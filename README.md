@@ -35,8 +35,8 @@ cargo build --release
   --llm-url http://192.168.50.185:8090/v1/chat/completions \
   --voicevox-url http://127.0.0.1:50021 \
   --obs-host 127.0.0.1 --obs-port 4455 \
-  --overlay-port 8765 \
+  --overlay-port 18765 \
   --subtitle-json /tmp/nice_boat_sub.json \
   --interval-sec 5
-# OBS のブラウザソース URL に http://127.0.0.1:8765/ を指定（LIVE / BEEP / NICE_BOAT 自動切替）
+# OBS のブラウザソース URL に http://127.0.0.1:18765/ を指定（LIVE / BEEP / NICE_BOAT 自動切替）
 ```

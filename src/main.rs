@@ -237,7 +237,7 @@ fn main() -> ExitCode {
                             r#"{{"state":"{}","scene":"{}","speaker":"{}","subtitle":"{}","wav_bytes":{},"obs_switched":{},"reason":"{}"}}"#,
                             r.state.as_str(),
                             r.scene,
-                            speaker.replace('"', "\\\""),
+                            r.speaker.replace('"', "\\\""),
                             r.subtitle.replace('"', "\\\""),
                             r.wav_bytes,
                             r.obs_switched,

@@ -18,7 +18,7 @@ VOICEVOX_URL="${VOICEVOX_URL:-http://127.0.0.1:50021}"
 OBS_HOST="${OBS_HOST:-127.0.0.1}"
 OBS_PORT="${OBS_PORT:-4455}"
 OBS_PASSWORD="${OBS_PASSWORD:-}"
-OVERLAY_PORT="${OVERLAY_PORT:-8765}"
+OVERLAY_PORT="${OVERLAY_PORT:-18765}"
 SUB_JSON="${SUB_JSON:-/tmp/nice_boat_sub.json}"
 
 echo "== 1/3 Build release binary =="

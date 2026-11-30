@@ -72,6 +72,7 @@ fn play_wav_file(path: &std::path::Path) -> bool {
 pub struct StepReport {
     pub state: BroadcastState,
     pub scene: String,
+    pub speaker: String,
     pub subtitle: String,
     pub beep_hits: Vec<&'static str>,
     pub beep_ranges_ms: Vec<(u32, u32)>,
@@ -165,6 +166,7 @@ impl BroadcastRunner {
                 StepReport {
                     state: BroadcastState::NiceBoat,
                     scene,
+                    speaker: String::new(),
                     subtitle: String::new(),
                     beep_hits: Vec::new(),
                     beep_ranges_ms: Vec::new(),
@@ -207,6 +209,7 @@ impl BroadcastRunner {
                                 return StepReport {
                                     state: BroadcastState::NiceBoat,
                                     scene: nb_scene,
+                                    speaker: String::new(),
                                     subtitle: String::new(),
                                     beep_hits: Vec::new(),
                                     beep_ranges_ms: Vec::new(),
@@ -238,6 +241,7 @@ impl BroadcastRunner {
                             return StepReport {
                                 state: BroadcastState::NiceBoat,
                                 scene: nb_scene,
+                                speaker: String::new(),
                                 subtitle: String::new(),
                                 beep_hits: Vec::new(),
                                 beep_ranges_ms: Vec::new(),
@@ -254,6 +258,7 @@ impl BroadcastRunner {
                 StepReport {
                     state: out.state,
                     scene,
+                    speaker,
                     subtitle,
                     beep_hits,
                     beep_ranges_ms,
