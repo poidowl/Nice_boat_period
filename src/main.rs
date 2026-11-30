@@ -101,6 +101,7 @@ fn main() -> ExitCode {
     let mut obs_host: Option<String> = None;
     let mut obs_port: u16 = 4455;
     let mut obs_password: Option<String> = None;
+    let mut obs_voice_input: Option<String> = None;
     let mut live_scene = "LIVE".to_string();
     let mut nice_boat_scene = "NICE_BOAT".to_string();
     let mut subtitle_json: Option<PathBuf> = None;
@@ -137,6 +138,7 @@ fn main() -> ExitCode {
             "--obs-host" if i + 1 < args.len() => { obs_host = Some(args[i + 1].clone()); i += 2; }
             "--obs-port" if i + 1 < args.len() => { obs_port = args[i + 1].parse().unwrap_or(4455); i += 2; }
             "--obs-password" if i + 1 < args.len() => { obs_password = Some(args[i + 1].clone()); i += 2; }
+            "--obs-voice-input" if i + 1 < args.len() => { obs_voice_input = Some(args[i + 1].clone()); i += 2; }
             "--live-scene" if i + 1 < args.len() => { live_scene = args[i + 1].clone(); i += 2; }
             "--nice-boat-scene" if i + 1 < args.len() => { nice_boat_scene = args[i + 1].clone(); i += 2; }
             "--subtitle-json" if i + 1 < args.len() => { subtitle_json = Some(PathBuf::from(&args[i + 1])); i += 2; }
@@ -147,7 +149,7 @@ fn main() -> ExitCode {
                      Single-line check:\n  nice_boat_period [--kind skit|comment|name] [--platform youtube|twitch|niconico] [--speaker NAME] [--text TEXT | stdin]\n\
                      Persistent JSONL stream:\n  nice_boat_period --jsonl [--live-scene LIVE --nice-boat-scene NICE_BOAT]\n\
                      3-Point Doctor Check (LLM / VOICEVOX / OBS v5):\n  nice_boat_period --doctor --llm-url URL [--voicevox-url URL] [--obs-host HOST --obs-port 4455 --obs-password PW]\n\
-                     Resilient Air Loop (LLM -> Shelf Fallback -> Shelter Scene + Auto-Recover):\n  nice_boat_period --air [--once] [--no-play] [--interval-sec 5] [--overlay-port 18765]\n    [--shelf DIR] [--shelf-only] [--auto-recover]\n    [--llm-url http://127.0.0.1:8090/v1/chat/completions --llm-model default_model]\n    [--voicevox-url http://127.0.0.1:50021 --speaker-id 3 --speaker-map 'ぬくみ=69,ロボ=3,実況=13']\n    [--obs-host 127.0.0.1 --obs-port 4455 --obs-password PW]\n    [--live-scene LIVE --nice-boat-scene NICE_BOAT] [--subtitle-json PATH] [--wav-dir DIR] [--topic TEXT]"
+                     Resilient Air Loop (LLM -> Shelf Fallback -> Shelter Scene + Auto-Recover):\n  nice_boat_period --air [--once] [--no-play] [--interval-sec 5] [--overlay-port 18765]\n    [--shelf DIR] [--shelf-only] [--auto-recover]\n    [--llm-url http://127.0.0.1:8090/v1/chat/completions --llm-model default_model]\n    [--voicevox-url http://127.0.0.1:50021 --speaker-id 3 --speaker-map 'ぬくみ=69,ロボ=3,実況=13']\n    [--obs-host 127.0.0.1 --obs-port 4455 --obs-password PW --obs-voice-input voice]\n    [--live-scene LIVE --nice-boat-scene NICE_BOAT] [--subtitle-json PATH] [--wav-dir DIR] [--topic TEXT]"
                 );
                 return ExitCode::SUCCESS;
             }
@@ -277,6 +279,7 @@ fn main() -> ExitCode {
                 password: obs_password,
                 timeout_ms: 5_000,
             }),
+            obs_voice_input,
             switcher: SwitcherConfig {
                 live_scene,
                 nice_boat_scene,

@@ -155,13 +155,30 @@ impl ObsClient {
     /// Sends an OBS `SetCurrentProgramScene` request (`op: 6`) and waits for
     /// the matching `RequestResponse` (`op: 7`), verifying `result: true`.
     pub fn set_current_program_scene(&mut self, scene_name: &str) -> Result<(), String> {
+        let data = format!(r#"{{"sceneName":"{}"}}"#, json_escape(scene_name));
+        self.send_request("SetCurrentProgramScene", &data)
+    }
+
+    /// Updates an OBS `ffmpeg_source` input's `local_file` via `SetInputSettings` (`op: 6`)
+    /// so generated VOICEVOX WAVs play directly into OBS's broadcast audio mixer.
+    pub fn set_input_local_file(&mut self, input_name: &str, local_file: &str) -> Result<(), String> {
+        let data = format!(
+            r#"{{"inputName":"{}","inputSettings":{{"local_file":"{}","is_local_file":true,"looping":false,"restart_on_activate":true}},"overlay":true}}"#,
+            json_escape(input_name),
+            json_escape(local_file)
+        );
+        self.send_request("SetInputSettings", &data)
+    }
+
+    fn send_request(&mut self, request_type: &str, request_data_json: &str) -> Result<(), String> {
         let req_id = format!("req-{}", self.next_request_id);
         self.next_request_id = self.next_request_id.wrapping_add(1);
 
         let payload = format!(
-            r#"{{"op":6,"d":{{"requestType":"SetCurrentProgramScene","requestId":"{}","requestData":{{"sceneName":"{}"}}}}}}"#,
+            r#"{{"op":6,"d":{{"requestType":"{}","requestId":"{}","requestData":{}}}}}"#,
+            json_escape(request_type),
             json_escape(&req_id),
-            json_escape(scene_name)
+            request_data_json
         );
         self.write_text_frame(&payload)?;
 
@@ -188,7 +205,7 @@ impl ObsClient {
                 .unwrap_or_else(|| "unknown".to_string());
             let comment = json_extract_string(&msg, "comment").unwrap_or_default();
             return Err(format!(
-                "SetCurrentProgramScene({scene_name:?}) failed (code={code}): {comment}"
+                "{request_type} failed (code={code}): {comment}"
             ));
         }
 
@@ -922,6 +939,28 @@ mod tests {
                 r#"{{"op":7,"d":{{"requestType":"SetCurrentProgramScene","requestId":"{req_id}","requestStatus":{{"result":true,"code":100}}}}}}"#
             );
             write_ws_frame(&mut stream, 0x1, resp_frame.as_bytes(), false).unwrap();
+
+            // 7. Read op: 6 SetInputSettings (ffmpeg_source voice local_file)
+            let (op2, payload2) = read_ws_frame(&mut stream).unwrap();
+            assert_eq!(op2, 0x1);
+            let req2 = String::from_utf8(payload2).unwrap();
+            assert_eq!(
+                json_extract_string(&req2, "requestType").as_deref(),
+                Some("SetInputSettings")
+            );
+            assert_eq!(
+                json_extract_string(&req2, "inputName").as_deref(),
+                Some("voice")
+            );
+            assert_eq!(
+                json_extract_string(&req2, "local_file").as_deref(),
+                Some("/tmp/nice_boat_obs_000001.wav")
+            );
+            let req_id2 = json_extract_string(&req2, "requestId").expect("requestId2 present");
+            let resp_frame2 = format!(
+                r#"{{"op":7,"d":{{"requestType":"SetInputSettings","requestId":"{req_id2}","requestStatus":{{"result":true,"code":100}}}}}}"#
+            );
+            write_ws_frame(&mut stream, 0x1, resp_frame2.as_bytes(), false).unwrap();
         });
 
         let cfg = ObsConfig {
@@ -935,6 +974,9 @@ mod tests {
         client
             .set_current_program_scene("NICE_BOAT")
             .expect("set_current_program_scene(NICE_BOAT)");
+        client
+            .set_input_local_file("voice", "/tmp/nice_boat_obs_000001.wav")
+            .expect("set_input_local_file(voice)");
 
         server_handle.join().expect("mock OBS server thread panicked");
     }

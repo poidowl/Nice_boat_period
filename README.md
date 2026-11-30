@@ -49,7 +49,8 @@ cargo build --release
   --voicevox-url http://127.0.0.1:50021 \
   --speaker-map "ぬくみ=69,ロボ=3,実況=13" \
   --obs-host 127.0.0.1 --obs-port 4455 \
-  --live-scene "LIVE" --nice-boat-scene "ナンセンスアニメ" \
+  --obs-voice-input voice \
+  --live-scene "ぬくみTV" --nice-boat-scene "カラーバー" \
   --overlay-port 18765 \
   --subtitle-json /tmp/nice_boat_sub.json \
   --auto-recover \

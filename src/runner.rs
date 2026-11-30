@@ -52,6 +52,7 @@ pub struct RunnerConfig {
     pub llm: LlmConfig,
     pub voicevox: Option<VoicevoxConfig>,
     pub obs: Option<ObsConfig>,
+    pub obs_voice_input: Option<String>,
     pub switcher: SwitcherConfig,
     pub default_speaker_id: u32,
     pub speaker_map: HashMap<String, u32>,
@@ -66,6 +67,7 @@ impl Default for RunnerConfig {
             llm: LlmConfig::default(),
             voicevox: None,
             obs: None,
+            obs_voice_input: None,
             switcher: SwitcherConfig::default(),
             default_speaker_id: 3, // VOICEVOX Zundamon normal
             speaker_map: default_speaker_map(),
@@ -122,6 +124,7 @@ pub struct BroadcastRunner {
     switcher: BroadcastSwitcher,
     obs_client: Option<ObsClient>,
     last_obs_scene: Option<String>,
+    last_obs_wav: Option<PathBuf>,
     seq: u64,
 }
 
@@ -133,6 +136,7 @@ impl BroadcastRunner {
             switcher: sw,
             obs_client: None,
             last_obs_scene: None,
+            last_obs_wav: None,
             seq: 0,
         }
     }
@@ -192,6 +196,36 @@ impl BroadcastRunner {
         }
     }
 
+    /// Route a generated WAV file directly into an OBS `ffmpeg_source` input (`SetInputSettings`),
+    /// reusing the persistent OBS WebSocket connection, then wait for the WAV duration when `play_audio` is true.
+    fn play_wav_via_obs(&mut self, input_name: &str, wav_path: &std::path::Path, wav: &[u8]) -> bool {
+        let Some(ref obs_cfg) = self.config.obs else {
+            return false;
+        };
+        let abs_str = wav_path.to_string_lossy().to_string();
+        let mut sent = false;
+        if let Some(ref mut client) = self.obs_client {
+            if client.set_input_local_file(input_name, &abs_str).is_ok() {
+                sent = true;
+            } else {
+                self.obs_client = None;
+            }
+        }
+        if !sent {
+            if let Ok(mut client) = ObsClient::connect(obs_cfg) {
+                if client.set_input_local_file(input_name, &abs_str).is_ok() {
+                    self.obs_client = Some(client);
+                    sent = true;
+                }
+            }
+        }
+        if sent && self.config.play_audio {
+            let dur_ms = crate::audio::wav_duration_ms(wav).unwrap_or(1_000);
+            std::thread::sleep(std::time::Duration::from_millis(dur_ms.saturating_add(150)));
+        }
+        sent
+    }
+
     fn write_subtitle_json(&self, state: BroadcastState, speaker: &str, subtitle: &str) {
         let Some(ref path) = self.config.subtitle_json_path else {
             return;
@@ -238,6 +272,7 @@ impl BroadcastRunner {
             } => {
                 let mut wav_bytes = 0usize;
                 let mut beep_ranges_ms = Vec::new();
+                let mut synthesized_wav: Option<Vec<u8>> = None;
                 if let Some(ref vv_cfg) = self.config.voicevox {
                     let mut readings: Vec<&str> = Vec::new();
                     for &w in &beep_hits {
@@ -275,19 +310,7 @@ impl BroadcastRunner {
                             }
                             wav_bytes = res.wav.len();
                             beep_ranges_ms = res.beep_ranges_ms;
-                            if let Some(ref dir) = self.config.wav_out_dir {
-                                let _ = fs::create_dir_all(dir);
-                                let wav_path = dir.join(format!("line_{:06}.wav", self.seq));
-                                if fs::write(&wav_path, &res.wav).is_ok() && self.config.play_audio {
-                                    let _ = play_wav_file(&wav_path);
-                                }
-                            } else if self.config.play_audio {
-                                let wav_path = std::env::temp_dir().join(format!("nice_boat_line_{:06}.wav", self.seq));
-                                if fs::write(&wav_path, &res.wav).is_ok() {
-                                    let _ = play_wav_file(&wav_path);
-                                    let _ = fs::remove_file(&wav_path);
-                                }
-                            }
+                            synthesized_wav = Some(res.wav);
                         }
                         Err(_) if out.state == BroadcastState::Beep => {
                             let nb_scene = self.config.switcher.nice_boat_scene.clone();
@@ -310,6 +333,40 @@ impl BroadcastRunner {
                 }
                 let obs_switched = self.switch_obs_scene(&scene);
                 self.write_subtitle_json(out.state, &speaker, &subtitle);
+                if let Some(wav) = synthesized_wav {
+                    if let Some(obs_input) = self.config.obs_voice_input.clone() {
+                        let using_temp = self.config.wav_out_dir.is_none();
+                        let wav_path = match &self.config.wav_out_dir {
+                            Some(dir) => {
+                                let _ = fs::create_dir_all(dir);
+                                dir.join(format!("line_{:06}.wav", self.seq))
+                            }
+                            None => std::env::temp_dir()
+                                .join(format!("nice_boat_obs_{:06}.wav", self.seq)),
+                        };
+                        if fs::write(&wav_path, &wav).is_ok() {
+                            if using_temp {
+                                if let Some(prev) = self.last_obs_wav.replace(wav_path.clone()) {
+                                    let _ = fs::remove_file(prev);
+                                }
+                            }
+                            let _ = self.play_wav_via_obs(&obs_input, &wav_path, &wav);
+                        }
+                    } else if let Some(ref dir) = self.config.wav_out_dir {
+                        let _ = fs::create_dir_all(dir);
+                        let wav_path = dir.join(format!("line_{:06}.wav", self.seq));
+                        if fs::write(&wav_path, &wav).is_ok() && self.config.play_audio {
+                            let _ = play_wav_file(&wav_path);
+                        }
+                    } else if self.config.play_audio {
+                        let wav_path = std::env::temp_dir()
+                            .join(format!("nice_boat_line_{:06}.wav", self.seq));
+                        if fs::write(&wav_path, &wav).is_ok() {
+                            let _ = play_wav_file(&wav_path);
+                            let _ = fs::remove_file(&wav_path);
+                        }
+                    }
+                }
                 StepReport {
                     state: out.state,
                     scene,

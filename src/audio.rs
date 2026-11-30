@@ -65,6 +65,21 @@ fn find_wav_chunks(wav: &[u8]) -> Result<(usize, usize, usize), &'static str> {
     }
 }
 
+/// Compute playback duration in milliseconds from a RIFF WAVE buffer's `fmt ` byte rate and `data` size.
+pub fn wav_duration_ms(wav: &[u8]) -> Option<u64> {
+    let (fmt_off, _data_off, data_len) = find_wav_chunks(wav).ok()?;
+    let byte_rate = u32::from_le_bytes([
+        wav[fmt_off + 8],
+        wav[fmt_off + 9],
+        wav[fmt_off + 10],
+        wav[fmt_off + 11],
+    ]);
+    if byte_rate == 0 {
+        return None;
+    }
+    Some((data_len as u64).saturating_mul(1000) / (byte_rate as u64))
+}
+
 /// Overwrite `[start_ms, end_ms)` in a mono 16-bit PCM WAV with a 1kHz beep + 3ms anti-click fade.
 pub fn splice_beep_into_wav(
     wav: &mut [u8],
@@ -157,5 +172,6 @@ mod tests {
 
         let replaced = splice_beep_into_wav(&mut wav, 50, 150, 1000.0, 0.4).unwrap();
         assert_eq!(replaced, 2_400);
+        assert_eq!(wav_duration_ms(&wav), Some(200));
     }
 }
