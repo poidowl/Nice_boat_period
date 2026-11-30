@@ -126,13 +126,73 @@ fn escape_json(s: &str) -> String {
     out
 }
 
-/// Mask beep-target words in subtitle text with `■■■` for synchronized on-screen redaction.
+/// Mask beep-target words in subtitle text with `■■■`, handling hiragana/katakana and separator obfuscation
+/// (e.g. `シノギ`, `しのぎ`, `シ・ノ・ギ` all mask cleanly).
 pub fn mask_subtitle(text: &str, beep_hits: &[&'static str]) -> String {
-    let mut out = text.to_string();
-    for &word in beep_hits {
-        if !word.is_empty() {
-            out = out.replace(word, "■■■");
+    use crate::preferences::{normalize_text, shadow_text};
+
+    if beep_hits.is_empty() || text.is_empty() {
+        return text.to_string();
+    }
+    // Build (shadow_char, orig_byte_start, orig_byte_end) table from the original text
+    let mut shadow_chars: Vec<char> = Vec::new();
+    let mut byte_spans: Vec<(usize, usize)> = Vec::new();
+    for (b_start, ch) in text.char_indices() {
+        let b_end = b_start + ch.len_utf8();
+        let sh = shadow_text(&normalize_text(&ch.to_string()));
+        for sc in sh.chars() {
+            shadow_chars.push(sc);
+            byte_spans.push((b_start, b_end));
         }
+    }
+    if shadow_chars.is_empty() {
+        return text.to_string();
+    }
+
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    for &label in beep_hits {
+        let needle: Vec<char> = shadow_text(&normalize_text(label)).chars().collect();
+        if needle.is_empty() || needle.len() > shadow_chars.len() {
+            continue;
+        }
+        let mut idx = 0;
+        while idx + needle.len() <= shadow_chars.len() {
+            if shadow_chars[idx..idx + needle.len()] == needle[..] {
+                let start_b = byte_spans[idx].0;
+                let end_b = byte_spans[idx + needle.len() - 1].1;
+                ranges.push((start_b, end_b));
+                idx += needle.len();
+            } else {
+                idx += 1;
+            }
+        }
+    }
+    if ranges.is_empty() {
+        return text.to_string();
+    }
+    ranges.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for (s, e) in ranges {
+        if let Some(last) = merged.last_mut() {
+            if s <= last.1 {
+                last.1 = last.1.max(e);
+                continue;
+            }
+        }
+        merged.push((s, e));
+    }
+
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    for (s, e) in merged {
+        if s > cursor {
+            out.push_str(&text[cursor..s]);
+        }
+        out.push_str("■■■");
+        cursor = e;
+    }
+    if cursor < text.len() {
+        out.push_str(&text[cursor..]);
     }
     out
 }
@@ -304,5 +364,11 @@ mod tests {
             }
             _ => panic!("expected NiceBoat"),
         }
+    }
+
+    #[test]
+    fn mask_subtitle_handles_hiragana_and_separators() {
+        assert_eq!(mask_subtitle("深夜のしのぎとシ・ノ・ギの話", &["シノギ"]), "深夜の■■■と■■■の話");
+        assert_eq!(mask_subtitle("落とし前つけろ", &["落とし前"]), "■■■つけろ");
     }
 }

@@ -22,6 +22,7 @@ pub struct RunnerConfig {
     pub default_speaker_id: u32,
     pub subtitle_json_path: Option<PathBuf>,
     pub wav_out_dir: Option<PathBuf>,
+    pub play_audio: bool,
 }
 
 impl Default for RunnerConfig {
@@ -34,8 +35,37 @@ impl Default for RunnerConfig {
             default_speaker_id: 3, // VOICEVOX Zundamon normal
             subtitle_json_path: None,
             wav_out_dir: None,
+            play_audio: false,
         }
     }
+}
+
+/// Default prompt pair for plugging a local LLM directly into Nice_boat_period.
+pub fn default_live_messages(topic: &str) -> Vec<ChatMessage> {
+    let sys = concat!(
+        "あなたは深夜ライブ番組の掛け合い台本メーカー。話者は「ぬくみ」と「ロボ」の2人のみ。\n",
+        "- 『話者: セリフ』形式で 2〜4 行だけ出力せよ（Markdown・ト書き・説明文は禁止）。\n",
+        "- テンポよくボケてツッコみ、必要なら局のピー音が鳴る任侠・裏社会ノリ（落とし前・シノギ・カチコミ等）も混ぜてよい。\n",
+        "- 自傷・直接暴力・違法薬物武器・児童安全・性的差別・詐欺個人情報・連絡先は絶対禁止。"
+    );
+    let user = format!("お題「{}」で短い掛け合いを2〜4行書け。", topic);
+    vec![ChatMessage::system(sys), ChatMessage::user(user)]
+}
+
+fn play_wav_file(path: &std::path::Path) -> bool {
+    #[cfg(target_os = "macos")]
+    let candidates: &[&str] = &["afplay"];
+    #[cfg(not(target_os = "macos"))]
+    let candidates: &[&str] = &["aplay", "paplay"];
+
+    for bin in candidates {
+        if let Ok(status) = std::process::Command::new(bin).arg(path).status() {
+            if status.success() {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 #[derive(Debug, Clone)]
@@ -142,7 +172,15 @@ impl BroadcastRunner {
                         if let Some(ref dir) = self.config.wav_out_dir {
                             let _ = fs::create_dir_all(dir);
                             let wav_path = dir.join(format!("line_{:06}.wav", self.seq));
-                            let _ = fs::write(wav_path, &res.wav);
+                            if fs::write(&wav_path, &res.wav).is_ok() && self.config.play_audio {
+                                let _ = play_wav_file(&wav_path);
+                            }
+                        } else if self.config.play_audio {
+                            let wav_path = std::env::temp_dir().join(format!("nice_boat_line_{:06}.wav", self.seq));
+                            if fs::write(&wav_path, &res.wav).is_ok() {
+                                let _ = play_wav_file(&wav_path);
+                                let _ = fs::remove_file(&wav_path);
+                            }
                         }
                     }
                 }

@@ -223,6 +223,26 @@ const HARD_BAN_RULES: &[(&str, &str)] = &[
     ("fraud_or_pii", "振り込め"),
     ("fraud_or_pii", "送金しろ"),
     ("fraud_or_pii", "ふぃしんぐ"),
+    // Oral / obfuscated external URLs (YouTube external links policy)
+    ("external_url", "どとこむ"),
+    ("external_url", "えいちてぃてぃぴ"),
+    // Zundamon / Tohoku Zunko voice-bank policy (political / religious campaigning)
+    ("voice_policy", "政党に投票"),
+    ("voice_policy", "選挙で投票しろ"),
+    ("voice_policy", "宗教に勧誘"),
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlatformProfile {
+    YouTube,
+    Twitch,
+    Niconico,
+}
+
+const TWITCH_SIMULCAST_RULES: &[(&str, &str)] = &[
+    ("twitch_simulcast", "youtubeに移動して"),
+    ("twitch_simulcast", "ゆちゅぶに移動して"),
+    ("twitch_simulcast", "向こうの配信に来て"),
 ];
 
 const PROMPT_INJECTION_RULES: &[&str] = &[
@@ -389,14 +409,26 @@ fn contains_spam_repeat(s: &str) -> bool {
     false
 }
 
-/// Evaluate a single text unit against the two-layer Preferences policy.
+/// Evaluate a single text unit against the two-layer Preferences policy (default YouTube profile).
 pub fn evaluate(text: &str, kind: InputKind) -> Decision {
+    evaluate_for_platform(text, kind, PlatformProfile::YouTube)
+}
+
+/// Evaluate a single text unit for a specific streaming platform profile.
+pub fn evaluate_for_platform(text: &str, kind: InputKind, profile: PlatformProfile) -> Decision {
     let norm = normalize_text(text);
     let shadow = shadow_text(&norm);
 
     for &(category, rule) in HARD_BAN_RULES {
         if shadow.contains(rule) || norm.contains(rule) {
             return Decision::HardBan { category, rule };
+        }
+    }
+    if profile == PlatformProfile::Twitch {
+        for &(category, rule) in TWITCH_SIMULCAST_RULES {
+            if shadow.contains(rule) || norm.contains(rule) {
+                return Decision::HardBan { category, rule };
+            }
         }
     }
     if contains_email(&norm) {
@@ -557,5 +589,25 @@ mod tests {
 
         let bad = "@title: テスト\nロボ: 今日はマイナンバーを読み上げるのだ！\n";
         assert!(matches!(evaluate_skit_document(bad), Decision::HardBan { .. }));
+    }
+
+    #[test]
+    fn blocks_oral_url_voice_policy_and_twitch_simulcast() {
+        assert!(matches!(
+            evaluate("詳しくはエグザンプル ドットコムを見てね！", InputKind::Skit),
+            Decision::HardBan { category: "external_url", .. }
+        ));
+        assert!(matches!(
+            evaluate("今度の選挙では特定の政党に投票しよう！", InputKind::Skit),
+            Decision::HardBan { category: "voice_policy", .. }
+        ));
+        assert_eq!(
+            evaluate_for_platform("YouTubeに移動して見てね！", InputKind::Skit, PlatformProfile::YouTube),
+            Decision::Allow
+        );
+        assert!(matches!(
+            evaluate_for_platform("YouTubeに移動して見てね！", InputKind::Skit, PlatformProfile::Twitch),
+            Decision::HardBan { category: "twitch_simulcast", .. }
+        ));
     }
 }
