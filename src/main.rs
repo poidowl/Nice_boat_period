@@ -108,6 +108,7 @@ fn main() -> ExitCode {
     let mut wav_dir: Option<PathBuf> = None;
     let mut overlay_port: Option<u16> = None;
     let mut shelf_dir: Option<PathBuf> = None;
+    let mut shelf_history: Option<PathBuf> = None;
     let mut shelf_only = false;
     let mut auto_recover = false;
     let mut play_audio = true;
@@ -123,6 +124,7 @@ fn main() -> ExitCode {
             "--shelf-only" => { shelf_only = true; i += 1; }
             "--auto-recover" => { auto_recover = true; i += 1; }
             "--shelf" if i + 1 < args.len() => { shelf_dir = Some(PathBuf::from(&args[i + 1])); i += 2; }
+            "--shelf-history" if i + 1 < args.len() => { shelf_history = Some(PathBuf::from(&args[i + 1])); i += 2; }
             "--interval-sec" if i + 1 < args.len() => { interval_sec = args[i + 1].parse().unwrap_or(5); i += 2; }
             "--overlay-port" if i + 1 < args.len() => { overlay_port = args[i + 1].parse().ok(); i += 2; }
             "--kind" if i + 1 < args.len() => { kind = parse_kind(&args[i + 1]); i += 2; }
@@ -149,7 +151,7 @@ fn main() -> ExitCode {
                      Single-line check:\n  nice_boat_period [--kind skit|comment|name] [--platform youtube|twitch|niconico] [--speaker NAME] [--text TEXT | stdin]\n\
                      Persistent JSONL stream:\n  nice_boat_period --jsonl [--live-scene LIVE --nice-boat-scene NICE_BOAT]\n\
                      3-Point Doctor Check (LLM / VOICEVOX / OBS v5):\n  nice_boat_period --doctor --llm-url URL [--voicevox-url URL] [--obs-host HOST --obs-port 4455 --obs-password PW]\n\
-                     Resilient Air Loop (LLM -> Shelf Fallback -> Shelter Scene + Auto-Recover):\n  nice_boat_period --air [--once] [--no-play] [--interval-sec 5] [--overlay-port 18765]\n    [--shelf DIR] [--shelf-only] [--auto-recover]\n    [--llm-url http://127.0.0.1:8090/v1/chat/completions --llm-model default_model]\n    [--voicevox-url http://127.0.0.1:50021 --speaker-id 3 --speaker-map 'ぬくみ=69,ロボ=3,実況=13']\n    [--obs-host 127.0.0.1 --obs-port 4455 --obs-password PW --obs-voice-input voice]\n    [--live-scene LIVE --nice-boat-scene NICE_BOAT] [--subtitle-json PATH] [--wav-dir DIR] [--topic TEXT]"
+                     Resilient Air Loop (LLM -> Shelf Fallback -> Shelter Scene + Auto-Recover):\n  nice_boat_period --air [--once] [--no-play] [--interval-sec 5] [--overlay-port 18765]\n    [--shelf DIR] [--shelf-history PATH] [--shelf-only] [--auto-recover]\n    [--llm-url http://127.0.0.1:8090/v1/chat/completions --llm-model default_model]\n    [--voicevox-url http://127.0.0.1:50021 --speaker-id 3 --speaker-map 'ぬくみ=69,ロボ=3,実況=13']\n    [--obs-host 127.0.0.1 --obs-port 4455 --obs-password PW --obs-voice-input voice]\n    [--live-scene LIVE --nice-boat-scene NICE_BOAT] [--subtitle-json PATH] [--wav-dir DIR] [--topic TEXT]"
                 );
                 return ExitCode::SUCCESS;
             }
@@ -220,7 +222,15 @@ fn main() -> ExitCode {
     if air_mode {
         let mut shelf = match shelf_dir {
             Some(ref dir) => match SkitShelf::load_dir(dir) {
-                Ok(sh) => {
+                Ok(mut sh) => {
+                    let seed = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_nanos() as u64)
+                        .unwrap_or(0x5eed_cafe);
+                    sh.shuffle_with_seed(seed);
+                    if let Some(hp) = shelf_history.clone() {
+                        sh = sh.with_history_file(hp);
+                    }
                     eprintln!(r#"{{"shelf_loaded":{},"dir":"{}"}}"#, sh.len(), esc_json(&dir.display().to_string()));
                     Some(sh)
                 }

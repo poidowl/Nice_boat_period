@@ -610,12 +610,107 @@ pub fn parse_dialogue_lines(raw: &str, default_speaker: &str) -> Vec<(String, St
     result
 }
 
+/// Detect broken/looping LLM skits (excessive repeated lines or 4x consecutive intra-line phrase loops).
+/// Mirrors the `kai` PR #1156 `duplicate_lines` gate so broken LLM outputs auto-fallback to `SkitShelf`.
+pub fn has_excessive_line_repetition(lines: &[(String, String)]) -> bool {
+    use crate::preferences::{normalize_text, shadow_text};
+    use std::collections::HashMap;
+
+    if lines.is_empty() {
+        return false;
+    }
+
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    let mut prev_norm = String::new();
+    let mut adjacent_dups = 0usize;
+    let mut non_empty = 0usize;
+
+    for (_sp, text) in lines {
+        let norm: String = shadow_text(&normalize_text(text))
+            .chars()
+            .filter(|c| !matches!(c, '、' | '。' | '!' | '?' | '！' | '？' | '…' | '・'))
+            .collect();
+        if norm.is_empty() {
+            continue;
+        }
+        non_empty += 1;
+
+        // Intra-line 4x consecutive phrase loop (3..=12 chars with >= 3 distinct chars)
+        let chars: Vec<char> = norm.chars().collect();
+        if chars.len() >= 12 {
+            for pat_len in 3..=12 {
+                if pat_len * 4 > chars.len() {
+                    break;
+                }
+                for start in 0..=(chars.len() - pat_len * 4) {
+                    let pat = &chars[start..start + pat_len];
+                    if chars[start + pat_len..start + pat_len * 2] == *pat
+                        && chars[start + pat_len * 2..start + pat_len * 3] == *pat
+                        && chars[start + pat_len * 3..start + pat_len * 4] == *pat
+                    {
+                        let mut uniq = pat.to_vec();
+                        uniq.sort_unstable();
+                        uniq.dedup();
+                        if uniq.len() >= 3 {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+
+        if chars.len() >= 6 {
+            if norm == prev_norm {
+                adjacent_dups += 1;
+                if adjacent_dups >= 2 {
+                    return true;
+                }
+            }
+            let c = counts.entry(norm.clone()).or_insert(0);
+            *c += 1;
+            if *c >= 3 {
+                return true;
+            }
+        }
+        prev_norm = norm;
+    }
+
+    if non_empty >= 4 && counts.len() * 2 <= non_empty && !counts.is_empty() {
+        return true;
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::thread;
+
+    #[test]
+    fn test_has_excessive_line_repetition() {
+        let normal = vec![
+            ("ぬくみ".into(), "今夜もぬるい暖房ニュースです。".into()),
+            ("ロボ".into(), "どれがほんまか当ててみせるのだ。".into()),
+            ("ぬくみ".into(), "では第1問から参りましょう。".into()),
+            ("ロボ".into(), "電気代は上がってるのだ。".into()),
+        ];
+        assert!(!has_excessive_line_repetition(&normal));
+
+        let repeated = vec![
+            ("ロボ".into(), "それってほんまに暖房ニュースなんですか。".into()),
+            ("ぬくみ".into(), "それってほんまに暖房ニュースなんですか！".into()),
+            ("ロボ".into(), "それってほんまに暖房ニュースなんですか？".into()),
+        ];
+        assert!(has_excessive_line_repetition(&repeated));
+
+        let intra_loop = vec![(
+            "ロボ".into(),
+            "暖房ニュース暖房ニュース暖房ニュース暖房ニュース".into(),
+        )];
+        assert!(has_excessive_line_repetition(&intra_loop));
+    }
 
     #[test]
     fn test_default_config() {

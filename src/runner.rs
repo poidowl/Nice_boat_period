@@ -396,6 +396,9 @@ impl BroadcastRunner {
         if lines.is_empty() {
             return Err("llm_returned_no_dialogue_lines".to_string());
         }
+        if crate::llm::has_excessive_line_repetition(&lines) {
+            return Err("llm_excessive_line_repetition".to_string());
+        }
         let mut reports = Vec::with_capacity(lines.len());
         for (speaker, text) in lines {
             let rep = self.step_event(&AirEvent {

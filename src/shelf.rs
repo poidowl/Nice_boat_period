@@ -59,6 +59,9 @@ pub fn parse_skit_txt(id: &str, raw: &str) -> Option<ShelfSkit> {
 pub struct SkitShelf {
     skits: Vec<ShelfSkit>,
     cursor: usize,
+    recent: Vec<String>,
+    recent_limit: usize,
+    history_path: Option<PathBuf>,
 }
 
 impl SkitShelf {
@@ -84,11 +87,50 @@ impl SkitShelf {
         if skits.is_empty() {
             return Err(format!("no valid .txt skits found in {}", dir.display()));
         }
-        Ok(Self { skits, cursor: 0 })
+        Ok(Self::from_skits(skits))
     }
 
     pub fn from_skits(skits: Vec<ShelfSkit>) -> Self {
-        Self { skits, cursor: 0 }
+        let recent_limit = (skits.len() / 2).min(256);
+        Self {
+            skits,
+            cursor: 0,
+            recent: Vec::new(),
+            recent_limit,
+            history_path: None,
+        }
+    }
+
+    /// Shuffle shelf order with a zero-dependency xorshift64 PRNG so restarts don't repeat from index 0.
+    pub fn shuffle_with_seed(&mut self, seed: u64) {
+        if self.skits.len() < 2 {
+            return;
+        }
+        let mut state = if seed == 0 { 0x9e37_79b9_7f4a_7c15 } else { seed };
+        for i in (1..self.skits.len()).rev() {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let j = (state as usize) % (i + 1);
+            self.skits.swap(i, j);
+        }
+        self.cursor = 0;
+    }
+
+    /// Attach a newline-delimited history file so recently played skit IDs are avoided across restarts.
+    pub fn with_history_file(mut self, path: PathBuf) -> Self {
+        if let Ok(raw) = fs::read_to_string(&path) {
+            let loaded: Vec<String> = raw
+                .lines()
+                .map(|l| l.trim().to_string())
+                .filter(|l| !l.is_empty())
+                .collect();
+            let keep = self.recent_limit.max(1);
+            let start = loaded.len().saturating_sub(keep);
+            self.recent = loaded[start..].to_vec();
+        }
+        self.history_path = Some(path);
+        self
     }
 
     pub fn len(&self) -> usize {
@@ -99,13 +141,45 @@ impl SkitShelf {
         self.skits.is_empty()
     }
 
-    /// Return the next skit in round-robin order.
+    /// Return the next skit, skipping recently played IDs when alternatives exist.
     pub fn next_skit(&mut self) -> Option<ShelfSkit> {
-        if self.skits.is_empty() {
+        let n = self.skits.len();
+        if n == 0 {
             return None;
         }
-        let skit = self.skits[self.cursor % self.skits.len()].clone();
-        self.cursor = (self.cursor + 1) % self.skits.len();
+
+        let mut chosen_idx = None;
+        for offset in 0..n {
+            let idx = (self.cursor + offset) % n;
+            if !self.recent.iter().any(|r| r == &self.skits[idx].id) {
+                chosen_idx = Some(idx);
+                break;
+            }
+        }
+        let idx = match chosen_idx {
+            Some(i) => i,
+            None => {
+                // Every skit was recently played; clear history window and continue.
+                self.recent.clear();
+                self.cursor % n
+            }
+        };
+
+        let skit = self.skits[idx].clone();
+        self.cursor = (idx + 1) % n;
+
+        if self.recent_limit > 0 {
+            self.recent.push(skit.id.clone());
+            while self.recent.len() > self.recent_limit {
+                self.recent.remove(0);
+            }
+            if let Some(ref hp) = self.history_path {
+                if let Some(parent) = hp.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                let _ = fs::write(hp, format!("{}\n", self.recent.join("\n")));
+            }
+        }
         Some(skit)
     }
 }
@@ -159,5 +233,33 @@ mod tests {
         assert_eq!(shelf.next_skit().unwrap().id, "a");
         assert_eq!(shelf.next_skit().unwrap().id, "b");
         assert_eq!(shelf.next_skit().unwrap().id, "a");
+    }
+
+    #[test]
+    fn shuffle_and_history_file_avoid_recent_replays() {
+        let skits: Vec<ShelfSkit> = ["s1", "s2", "s3", "s4"]
+            .iter()
+            .map(|id| ShelfSkit {
+                id: (*id).into(),
+                title: (*id).into(),
+                kind: String::new(),
+                lines: vec![("ロボ".into(), format!("{}なのだ", id))],
+            })
+            .collect();
+        let hist = std::env::temp_dir().join("nice_boat_shelf_hist_test.txt");
+        let _ = fs::remove_file(&hist);
+
+        let mut s1 = SkitShelf::from_skits(skits.clone()).with_history_file(hist.clone());
+        s1.shuffle_with_seed(42);
+        let first = s1.next_skit().unwrap().id;
+        let second = s1.next_skit().unwrap().id;
+        assert_ne!(first, second);
+
+        // New instance loading the same history skips `first` and `second`
+        let mut s2 = SkitShelf::from_skits(skits).with_history_file(hist.clone());
+        let third = s2.next_skit().unwrap().id;
+        assert_ne!(third, first);
+        assert_ne!(third, second);
+        let _ = fs::remove_file(&hist);
     }
 }
