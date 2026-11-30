@@ -59,4 +59,9 @@ cargo build --release
 curl -s -X POST http://127.0.0.1:18765/comment \
   -H 'Content-Type: application/json' \
   -d '{"speaker":"視聴者","text":"今夜もぬるい放送ありがと！"}'
+
+# honmaru/tmp/yt_inbox.json からの自動橋渡し（YouTube API クォータ追加消費ゼロ・標準ライブラリのみ）:
+python3 scripts/yt_inbox_bridge.py \
+  --inbox ~/nukumi_mac_sozai/honmaru/tmp/yt_inbox.json \
+  --target http://127.0.0.1:18765/comment
 ```
