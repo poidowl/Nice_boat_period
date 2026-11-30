@@ -134,12 +134,24 @@ pub fn mask_subtitle(text: &str, beep_hits: &[&'static str]) -> String {
     if beep_hits.is_empty() || text.is_empty() {
         return text.to_string();
     }
-    // Build (shadow_char, orig_byte_start, orig_byte_end) table from the original text
+    // Build (shadow_char, orig_byte_start, orig_byte_end) table, keeping halfwidth dakuten (ﾞ/ﾟ) combined
     let mut shadow_chars: Vec<char> = Vec::new();
     let mut byte_spans: Vec<(usize, usize)> = Vec::new();
-    for (b_start, ch) in text.char_indices() {
-        let b_end = b_start + ch.len_utf8();
-        let sh = shadow_text(&normalize_text(&ch.to_string()));
+    let char_pos: Vec<(usize, char)> = text.char_indices().collect();
+    let mut ci = 0usize;
+    while ci < char_pos.len() {
+        let (b_start, ch) = char_pos[ci];
+        let mut b_end = b_start + ch.len_utf8();
+        let mut chunk = String::new();
+        chunk.push(ch);
+        if ci + 1 < char_pos.len() && matches!(char_pos[ci + 1].1, 'ﾞ' | 'ﾟ') {
+            b_end = char_pos[ci + 1].0 + char_pos[ci + 1].1.len_utf8();
+            chunk.push(char_pos[ci + 1].1);
+            ci += 2;
+        } else {
+            ci += 1;
+        }
+        let sh = shadow_text(&normalize_text(&chunk));
         for sc in sh.chars() {
             shadow_chars.push(sc);
             byte_spans.push((b_start, b_end));
@@ -149,9 +161,18 @@ pub fn mask_subtitle(text: &str, beep_hits: &[&'static str]) -> String {
         return text.to_string();
     }
 
-    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    let mut needles: Vec<Vec<char>> = Vec::new();
     for &label in beep_hits {
-        let needle: Vec<char> = shadow_text(&normalize_text(label)).chars().collect();
+        needles.push(shadow_text(&normalize_text(label)).chars().collect());
+        if label == "落とし前" {
+            needles.push(shadow_text(&normalize_text("おとしまえ")).chars().collect());
+        } else if label == "スジを通す" {
+            needles.push(shadow_text(&normalize_text("すじをとおす")).chars().collect());
+        }
+    }
+
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    for needle in &needles {
         if needle.is_empty() || needle.len() > shadow_chars.len() {
             continue;
         }
@@ -415,8 +436,8 @@ mod tests {
 
     #[test]
     fn mask_subtitle_handles_hiragana_and_separators() {
-        assert_eq!(mask_subtitle("深夜のしのぎとシ・ノ・ギの話", &["シノギ"]), "深夜の■■■と■■■の話");
-        assert_eq!(mask_subtitle("落とし前つけろ", &["落とし前"]), "■■■つけろ");
+        assert_eq!(mask_subtitle("深夜のしのぎとシ・ノ・ギとｼﾉｷﾞの話", &["シノギ"]), "深夜の■■■と■■■と■■■の話");
+        assert_eq!(mask_subtitle("お・と・し・ま・えと落とし前", &["落とし前"]), "■■■と■■■");
     }
 
     #[test]

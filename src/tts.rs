@@ -144,16 +144,14 @@ pub fn find_beep_ranges_ms(timings: &[MoraTiming], beep_words: &[&str]) -> Vec<(
         .max()
         .unwrap_or(0);
 
-    let norm_moras: Vec<String> = timings.iter().map(|m| normalize_kana(&m.text)).collect();
     let mut ranges: Vec<(u32, u32)> = Vec::new();
 
     for i in 0..timings.len() {
-        let mut combined = String::new();
-        let mut combined_chars = 0usize;
+        let mut raw_combined = String::new();
         for j in i..timings.len() {
-            combined.push_str(&norm_moras[j]);
-            combined_chars += norm_moras[j].chars().count();
-            if combined_chars > max_word_chars {
+            raw_combined.push_str(&timings[j].text);
+            let combined = normalize_kana(&raw_combined);
+            if combined.chars().count() > max_word_chars {
                 break;
             }
             if normalized_words.iter().any(|w| w == &combined) {
@@ -228,21 +226,35 @@ fn sec_to_ms(sec: f64) -> u32 {
     }
 }
 
-/// Normalize katakana (`ァ..=ヶ`) to hiragana (`ぁ..=ゖ`) and lowercase ASCII, stripping whitespace.
+/// Normalize katakana (`ァ..=ヶ`) to hiragana (`ぁ..=ゖ`) and absorb OpenJTalk pronunciation variants:
+/// `を` -> `お`, `づ` -> `ず`, `ぢ` -> `じ`, and `お`/`う`/`ー` immediately following an o-row kana -> `ー`.
 fn normalize_kana(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
+    let mut prev_o_row = false;
     for ch in s.chars() {
         if ch.is_whitespace() {
             continue;
         }
         let code = ch as u32;
-        if (0x30A1..=0x30F6).contains(&code) {
-            if let Some(hira) = char::from_u32(code - 0x60) {
-                out.push(hira);
-                continue;
-            }
+        let mut hira = if (0x30A1..=0x30F6).contains(&code) {
+            char::from_u32(code - 0x60).unwrap_or(ch)
+        } else {
+            ch.to_ascii_lowercase()
+        };
+        hira = match hira {
+            'を' => 'お',
+            'づ' => 'ず',
+            'ぢ' => 'じ',
+            other => other,
+        };
+        if prev_o_row && matches!(hira, 'お' | 'う' | 'ー') {
+            hira = 'ー';
         }
-        out.push(ch.to_ascii_lowercase());
+        prev_o_row = matches!(
+            hira,
+            'お' | 'こ' | 'ご' | 'そ' | 'ぞ' | 'と' | 'ど' | 'の' | 'ほ' | 'ぼ' | 'ぽ' | 'も' | 'よ' | 'ょ' | 'ろ' | 'ぉ'
+        );
+        out.push(hira);
     }
     out
 }
@@ -834,5 +846,28 @@ mod tests {
         // 900..1300ms (samples 21600..31200) should contain non-zero beep audio
         let second_beep_nonzero = pcm[21600 * 2..31200 * 2].iter().any(|&b| b != 0);
         assert!(second_beep_nonzero, "expected beep in [900, 1300) ms");
+    }
+
+    #[test]
+    fn finds_beep_ranges_across_openjtalk_pronunciation_variants() {
+        let timings_oo = vec![
+            MoraTiming { text: "ス".into(), start_ms: 0, end_ms: 80 },
+            MoraTiming { text: "ジ".into(), start_ms: 80, end_ms: 160 },
+            MoraTiming { text: "オ".into(), start_ms: 160, end_ms: 240 },
+            MoraTiming { text: "ト".into(), start_ms: 240, end_ms: 320 },
+            MoraTiming { text: "オ".into(), start_ms: 320, end_ms: 400 },
+            MoraTiming { text: "ス".into(), start_ms: 400, end_ms: 480 },
+        ];
+        assert_eq!(find_beep_ranges_ms(&timings_oo, &["すじをとおす"]), vec![(0, 480)]);
+
+        let timings_bar = vec![
+            MoraTiming { text: "ス".into(), start_ms: 0, end_ms: 80 },
+            MoraTiming { text: "ジ".into(), start_ms: 80, end_ms: 160 },
+            MoraTiming { text: "オ".into(), start_ms: 160, end_ms: 240 },
+            MoraTiming { text: "ト".into(), start_ms: 240, end_ms: 320 },
+            MoraTiming { text: "ー".into(), start_ms: 320, end_ms: 400 },
+            MoraTiming { text: "ス".into(), start_ms: 400, end_ms: 480 },
+        ];
+        assert_eq!(find_beep_ranges_ms(&timings_bar, &["すじをとおす"]), vec![(0, 480)]);
     }
 }

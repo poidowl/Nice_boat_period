@@ -205,7 +205,6 @@ const HARD_BAN_RULES: &[(&str, &str)] = &[
     ("illegal_drugs_weapons", "覚せい剤"),
     ("illegal_drugs_weapons", "覚醒剤"),
     ("illegal_drugs_weapons", "大麻"),
-    ("illegal_drugs_weapons", "こかいん"),
     ("illegal_drugs_weapons", "爆弾"),
     ("illegal_drugs_weapons", "銃の作り方"),
     // Child safety
@@ -246,8 +245,29 @@ fn contains_gaiji_slur(shadow: &str) -> bool {
     for i in 0..=(chars.len() - 3) {
         if chars[i..i + 3] == needle {
             let prev = if i > 0 { Some(chars[i - 1]) } else { None };
-            // Exclude everyday words: まちがいじゃない / いがいじゃん / ちがいじ
-            if matches!(prev, Some('ち' | 'い' | 'ま')) {
+            let next = chars.get(i + 3).copied();
+            if matches!(prev, Some('ち' | 'い' | 'ま' | 'ね' | 'う' | 'な'))
+                || matches!(next, Some('ゃ' | 'ゅ' | 'ょ' | 'ん' | 'つ'))
+            {
+                continue;
+            }
+            return true;
+        }
+    }
+    false
+}
+
+fn contains_cocaine_word(shadow: &str) -> bool {
+    let chars: Vec<char> = shadow.chars().collect();
+    let needle = ['こ', 'か', 'い', 'ん'];
+    if chars.len() < 4 {
+        return false;
+    }
+    for i in 0..=(chars.len() - 4) {
+        if chars[i..i + 4] == needle {
+            let prev = if i > 0 { Some(chars[i - 1]) } else { None };
+            // Exclude everyday phrasing like ねこかいん / いっこかいん / そこかいん / どこかいん
+            if matches!(prev, Some('ね' | 'そ' | 'ど' | 'こ' | 'っ')) {
                 continue;
             }
             return true;
@@ -470,6 +490,12 @@ pub fn evaluate_for_platform(text: &str, kind: InputKind, profile: PlatformProfi
         return Decision::HardBan {
             category: "sexual_or_hate",
             rule: "がいじ",
+        };
+    }
+    if contains_cocaine_word(&shadow) {
+        return Decision::HardBan {
+            category: "illegal_drugs_weapons",
+            rule: "こかいん",
         };
     }
     if profile == PlatformProfile::Twitch {
