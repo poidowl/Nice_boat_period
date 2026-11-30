@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::env;
 use std::io::{self, Read};
 use std::path::PathBuf;
@@ -8,10 +9,11 @@ use std::time::Duration;
 
 use nice_boat_period::llm::LlmConfig;
 use nice_boat_period::obs::ObsConfig;
-use nice_boat_period::overlay::spawn_overlay_server;
+use nice_boat_period::overlay::{spawn_overlay_server_with_comments, CommentQueue};
 use nice_boat_period::preferences::{evaluate_for_platform, InputKind, PlatformProfile};
 use nice_boat_period::runner::{
-    default_live_messages, run_doctor, BroadcastRunner, CycleOutcome, RunnerConfig, StepReport,
+    default_live_messages, default_speaker_map, parse_speaker_map, run_doctor, BroadcastRunner,
+    CycleOutcome, RunnerConfig, StepReport,
 };
 use nice_boat_period::shelf::SkitShelf;
 use nice_boat_period::switcher::{AirEvent, BroadcastState, BroadcastSwitcher, SwitcherConfig};
@@ -95,6 +97,7 @@ fn main() -> ExitCode {
     let mut llm_model = "default_model".to_string();
     let mut voicevox_url: Option<String> = None;
     let mut speaker_id: u32 = 3;
+    let mut speaker_map = default_speaker_map();
     let mut obs_host: Option<String> = None;
     let mut obs_port: u16 = 4455;
     let mut obs_password: Option<String> = None;
@@ -125,6 +128,7 @@ fn main() -> ExitCode {
             "--platform" if i + 1 < args.len() => { platform = parse_platform(&args[i + 1]); i += 2; }
             "--speaker" if i + 1 < args.len() => { speaker = args[i + 1].clone(); i += 2; }
             "--speaker-id" if i + 1 < args.len() => { speaker_id = args[i + 1].parse().unwrap_or(3); i += 2; }
+            "--speaker-map" if i + 1 < args.len() => { speaker_map.extend(parse_speaker_map(&args[i + 1])); i += 2; }
             "--text" if i + 1 < args.len() => { text_arg = Some(args[i + 1].clone()); i += 2; }
             "--topic" if i + 1 < args.len() => { topic = args[i + 1].clone(); i += 2; }
             "--llm-url" if i + 1 < args.len() => { llm_url = args[i + 1].clone(); i += 2; }
@@ -143,7 +147,7 @@ fn main() -> ExitCode {
                      Single-line check:\n  nice_boat_period [--kind skit|comment|name] [--platform youtube|twitch|niconico] [--speaker NAME] [--text TEXT | stdin]\n\
                      Persistent JSONL stream:\n  nice_boat_period --jsonl [--live-scene LIVE --nice-boat-scene NICE_BOAT]\n\
                      3-Point Doctor Check (LLM / VOICEVOX / OBS v5):\n  nice_boat_period --doctor --llm-url URL [--voicevox-url URL] [--obs-host HOST --obs-port 4455 --obs-password PW]\n\
-                     Resilient Air Loop (LLM -> Shelf Fallback -> Shelter Scene + Auto-Recover):\n  nice_boat_period --air [--once] [--no-play] [--interval-sec 5] [--overlay-port 18765]\n    [--shelf DIR] [--shelf-only] [--auto-recover]\n    [--llm-url http://127.0.0.1:8090/v1/chat/completions --llm-model default_model]\n    [--voicevox-url http://127.0.0.1:50021 --speaker-id 3]\n    [--obs-host 127.0.0.1 --obs-port 4455 --obs-password PW]\n    [--live-scene LIVE --nice-boat-scene NICE_BOAT] [--subtitle-json PATH] [--wav-dir DIR] [--topic TEXT]"
+                     Resilient Air Loop (LLM -> Shelf Fallback -> Shelter Scene + Auto-Recover):\n  nice_boat_period --air [--once] [--no-play] [--interval-sec 5] [--overlay-port 18765]\n    [--shelf DIR] [--shelf-only] [--auto-recover]\n    [--llm-url http://127.0.0.1:8090/v1/chat/completions --llm-model default_model]\n    [--voicevox-url http://127.0.0.1:50021 --speaker-id 3 --speaker-map 'ぬくみ=69,ロボ=3,実況=13']\n    [--obs-host 127.0.0.1 --obs-port 4455 --obs-password PW]\n    [--live-scene LIVE --nice-boat-scene NICE_BOAT] [--subtitle-json PATH] [--wav-dir DIR] [--topic TEXT]"
                 );
                 return ExitCode::SUCCESS;
             }
@@ -238,10 +242,19 @@ fn main() -> ExitCode {
         let shared_state = Arc::new(Mutex::new(
             r#"{"state":"LIVE","speaker":"","subtitle":""}"#.to_string(),
         ));
+        let comment_queue: CommentQueue = Arc::new(Mutex::new(VecDeque::new()));
         if let Some(port) = overlay_port {
-            match spawn_overlay_server(port, Arc::clone(&shared_state), subtitle_json.clone()) {
+            match spawn_overlay_server_with_comments(
+                port,
+                Arc::clone(&shared_state),
+                subtitle_json.clone(),
+                Some(Arc::clone(&comment_queue)),
+            ) {
                 Ok(bound) => {
-                    eprintln!(r#"{{"overlay_url":"http://127.0.0.1:{}/"}}"#, bound);
+                    eprintln!(
+                        r#"{{"overlay_url":"http://127.0.0.1:{}/","comment_post_url":"http://127.0.0.1:{}/comment"}}"#,
+                        bound, bound
+                    );
                 }
                 Err(err) => {
                     eprintln!(r#"{{"overlay_error":"{}"}}"#, esc_json(&err));
@@ -270,6 +283,7 @@ fn main() -> ExitCode {
                 cooldown_threshold: 3,
             },
             default_speaker_id: speaker_id,
+            speaker_map,
             subtitle_json_path: subtitle_json,
             wav_out_dir: wav_dir,
             play_audio,
@@ -295,6 +309,18 @@ fn main() -> ExitCode {
         };
 
         loop {
+            // Drain up to 4 queued viewer comments per cycle through Preferences + Beep/NiceBoat gate
+            for _ in 0..4 {
+                let next_c = comment_queue.lock().ok().and_then(|mut q| q.pop_front());
+                let Some((c_sp, c_tx)) = next_c else { break };
+                let rep = runner.step_viewer_comment(&c_sp, &c_tx);
+                let hit_boat = rep.state == BroadcastState::NiceBoat;
+                emit_report(&rep, "comment");
+                if hit_boat {
+                    break;
+                }
+            }
+
             let llm_msgs = if shelf_only { None } else { Some(msgs.as_slice()) };
             let outcome = runner.step_cycle_resilient(
                 llm_msgs,

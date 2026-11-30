@@ -42,11 +42,12 @@ cargo build --release
   --overlay-port 18765 \
   --auto-recover
 
-# Lv.2: ローカルLLM直付け＋LLM障害時棚フォールバック＋退避シーン自動復帰
+# Lv.2: ローカルLLM直付け＋LLM障害時棚フォールバック＋退避シーン自動復帰＋話者声分け
 ./target/release/nice_boat_period --air \
   --llm-url http://192.168.50.185:8090/v1/chat/completions \
   --shelf /path/to/skits \
   --voicevox-url http://127.0.0.1:50021 \
+  --speaker-map "ぬくみ=69,ロボ=3,実況=13" \
   --obs-host 127.0.0.1 --obs-port 4455 \
   --live-scene "LIVE" --nice-boat-scene "ナンセンスアニメ" \
   --overlay-port 18765 \
@@ -54,4 +55,8 @@ cargo build --release
   --auto-recover \
   --interval-sec 5
 # OBS のブラウザソース URL に http://127.0.0.1:18765/ を指定（LIVE / BEEP / NICE_BOAT 自動切替）
+# 視聴者コメント投入（全件 Preferences 検品＋ピー音／NiceBoat ゲート経由）:
+curl -s -X POST http://127.0.0.1:18765/comment \
+  -H 'Content-Type: application/json' \
+  -d '{"speaker":"視聴者","text":"今夜もぬるい放送ありがと！"}'
 ```
