@@ -40,6 +40,13 @@ pub struct ObsClient {
     next_request_id: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamStatus {
+    pub active: bool,
+    pub reconnecting: bool,
+    pub duration_ms: u64,
+}
+
 impl ObsClient {
     /// Connects to the OBS WebSocket v5 server, performs the RFC 6455 HTTP
     /// upgrade handshake, reads `op: 0` (Hello), sends `op: 1` (Identify) with
@@ -170,7 +177,21 @@ impl ObsClient {
         self.send_request("SetInputSettings", &data)
     }
 
+    /// Queries OBS `GetStreamStatus` (`op: 6`) to inspect whether the live stream is active or reconnecting.
+    pub fn get_stream_status(&mut self) -> Result<StreamStatus, String> {
+        let msg = self.send_request_raw("GetStreamStatus", "{}")?;
+        Ok(StreamStatus {
+            active: json_extract_bool(&msg, "outputActive").unwrap_or(false),
+            reconnecting: json_extract_bool(&msg, "outputReconnecting").unwrap_or(false),
+            duration_ms: json_extract_i64(&msg, "outputDuration").unwrap_or(0).max(0) as u64,
+        })
+    }
+
     fn send_request(&mut self, request_type: &str, request_data_json: &str) -> Result<(), String> {
+        self.send_request_raw(request_type, request_data_json).map(|_| ())
+    }
+
+    fn send_request_raw(&mut self, request_type: &str, request_data_json: &str) -> Result<String, String> {
         let req_id = format!("req-{}", self.next_request_id);
         self.next_request_id = self.next_request_id.wrapping_add(1);
 
@@ -198,7 +219,7 @@ impl ObsClient {
             }
             let ok = json_extract_bool(&msg, "result").unwrap_or(false);
             if ok {
-                return Ok(());
+                return Ok(msg);
             }
             let code = json_extract_i64(&msg, "code")
                 .map(|c| c.to_string())
@@ -961,6 +982,20 @@ mod tests {
                 r#"{{"op":7,"d":{{"requestType":"SetInputSettings","requestId":"{req_id2}","requestStatus":{{"result":true,"code":100}}}}}}"#
             );
             write_ws_frame(&mut stream, 0x1, resp_frame2.as_bytes(), false).unwrap();
+
+            // 8. Read op: 6 GetStreamStatus
+            let (op3, payload3) = read_ws_frame(&mut stream).unwrap();
+            assert_eq!(op3, 0x1);
+            let req3 = String::from_utf8(payload3).unwrap();
+            assert_eq!(
+                json_extract_string(&req3, "requestType").as_deref(),
+                Some("GetStreamStatus")
+            );
+            let req_id3 = json_extract_string(&req3, "requestId").expect("requestId3 present");
+            let resp_frame3 = format!(
+                r#"{{"op":7,"d":{{"requestType":"GetStreamStatus","requestId":"{req_id3}","requestStatus":{{"result":true,"code":100}},"responseData":{{"outputActive":true,"outputReconnecting":false,"outputDuration":123456}}}}}}"#
+            );
+            write_ws_frame(&mut stream, 0x1, resp_frame3.as_bytes(), false).unwrap();
         });
 
         let cfg = ObsConfig {
@@ -977,6 +1012,10 @@ mod tests {
         client
             .set_input_local_file("voice", "/tmp/nice_boat_obs_000001.wav")
             .expect("set_input_local_file(voice)");
+        let st = client.get_stream_status().expect("get_stream_status");
+        assert!(st.active);
+        assert!(!st.reconnecting);
+        assert_eq!(st.duration_ms, 123456);
 
         server_handle.join().expect("mock OBS server thread panicked");
     }

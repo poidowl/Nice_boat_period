@@ -59,6 +59,8 @@ pub struct RunnerConfig {
     pub subtitle_json_path: Option<PathBuf>,
     pub wav_out_dir: Option<PathBuf>,
     pub play_audio: bool,
+    pub max_tts_latency_ms: u64,
+    pub consecutive_degraded_limit: u32,
 }
 
 impl Default for RunnerConfig {
@@ -74,6 +76,8 @@ impl Default for RunnerConfig {
             subtitle_json_path: None,
             wav_out_dir: None,
             play_audio: false,
+            max_tts_latency_ms: 12_000,
+            consecutive_degraded_limit: 3,
         }
     }
 }
@@ -141,6 +145,7 @@ pub struct BroadcastRunner {
     obs_client: Option<ObsClient>,
     last_obs_scene: Option<String>,
     last_obs_wav: Option<PathBuf>,
+    degraded_streak: u32,
     seq: u64,
 }
 
@@ -153,6 +158,7 @@ impl BroadcastRunner {
             obs_client: None,
             last_obs_scene: None,
             last_obs_wav: None,
+            degraded_streak: 0,
             seq: 0,
         }
     }
@@ -346,8 +352,15 @@ impl BroadcastRunner {
                         }
                     }
                     let spk_id = self.resolve_speaker_id(&speaker);
+                    let tts_started = std::time::Instant::now();
                     match synthesize_with_beeps(vv_cfg, spk_id, &text, &readings) {
                         Ok(res) => {
+                            let elapsed_ms = tts_started.elapsed().as_millis() as u64;
+                            if elapsed_ms > self.config.max_tts_latency_ms {
+                                self.degraded_streak = self.degraded_streak.saturating_add(1);
+                            } else {
+                                self.degraded_streak = 0;
+                            }
                             // P0-2 Fail-closed safety valve: if BEEP was required but no mora range matched,
                             // never emit raw un-beeped audio; switch to NICE_BOAT instead.
                             if out.state == BroadcastState::Beep && res.beep_ranges_ms.is_empty() {
@@ -371,6 +384,7 @@ impl BroadcastRunner {
                             synthesized_wav = Some(res.wav);
                         }
                         Err(_) if out.state == BroadcastState::Beep => {
+                            self.degraded_streak = self.degraded_streak.saturating_add(1);
                             let nb_scene = self.config.switcher.nice_boat_scene.clone();
                             let obs_switched = self.switch_obs_scene(&nb_scene);
                             self.write_subtitle_json(BroadcastState::NiceBoat, "", "");
@@ -386,7 +400,9 @@ impl BroadcastRunner {
                                 reason: "beep_tts_failed".to_string(),
                             };
                         }
-                        Err(_) => {}
+                        Err(_) => {
+                            self.degraded_streak = self.degraded_streak.saturating_add(1);
+                        }
                     }
                 }
                 let obs_switched = self.switch_obs_scene(&scene);
@@ -543,10 +559,38 @@ impl BroadcastRunner {
         true
     }
 
+    /// Self-watchdog (replaces external deadman/mihari loops):
+    /// returns a shelter reason if VOICEVOX has degraded/failed consecutively or OBS reports `outputReconnecting`.
+    pub fn check_self_watchdog(&mut self) -> Option<String> {
+        if self.config.consecutive_degraded_limit > 0
+            && self.degraded_streak >= self.config.consecutive_degraded_limit
+        {
+            return Some(format!("tts_degraded_streak:{}", self.degraded_streak));
+        }
+        if let Some(ref obs_cfg) = self.config.obs {
+            let status = if let Some(ref mut client) = self.obs_client {
+                client.get_stream_status().ok()
+            } else if let Ok(mut client) = ObsClient::connect(obs_cfg) {
+                let st = client.get_stream_status().ok();
+                self.obs_client = Some(client);
+                st
+            } else {
+                None
+            };
+            if let Some(st) = status {
+                if st.reconnecting {
+                    return Some("obs_stream_reconnecting".to_string());
+                }
+            }
+        }
+        None
+    }
+
     /// 3-tier resilient broadcast cycle:
     /// - When in `NICE_BOAT` (cooldown-locked or resting in shelter):
     ///   if `auto_recover` is true and health probes pass, resets to `LIVE` and returns `RecoveredToLive`;
     ///   otherwise stays safely in `NiceBoatShelter`.
+    /// - Self-watchdog check: if VOICEVOX degraded consecutively or OBS is reconnecting, shelters immediately.
     /// - Tier 1 (if `messages` is `Some`): runs `step_from_llm`.
     /// - Tier 2 (if LLM fails or `messages` is `None`, and `shelf` is `Some`): runs `step_from_shelf`.
     /// - Tier 3 (no healthy content source): switches to `NiceBoatShelter`.
@@ -564,6 +608,7 @@ impl BroadcastRunner {
                 let require_llm = messages.is_some() && shelf.is_none();
                 if self.check_recovery_health(require_llm) {
                     self.reset_to_live();
+                    self.degraded_streak = 0;
                     let live_scene = self.config.switcher.live_scene.clone();
                     let obs_switched = self.switch_obs_scene(&live_scene);
                     self.write_subtitle_json(BroadcastState::Live, "", "");
@@ -580,6 +625,11 @@ impl BroadcastRunner {
                     self.enter_nice_boat_shelter("cooldown_locked"),
                 );
             }
+        }
+
+        if let Some(reason) = self.check_self_watchdog() {
+            self.degraded_streak = 0;
+            return CycleOutcome::NiceBoatShelter(self.enter_nice_boat_shelter(&reason));
         }
 
         if let Some(msgs) = messages {
@@ -1203,5 +1253,42 @@ mod tests {
 
         llm_thread.join().unwrap();
         assert_eq!(llm_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn watchdog_triggers_shelter_after_consecutive_tts_failures() {
+        let dead_vv_port = {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let mut runner = BroadcastRunner::new(RunnerConfig {
+            voicevox: Some(VoicevoxConfig {
+                base_url: format!("http://127.0.0.1:{}", dead_vv_port),
+                timeout_ms: 300,
+            }),
+            switcher: SwitcherConfig {
+                live_scene: "ぬくみTV".into(),
+                nice_boat_scene: "カラーバー".into(),
+                cooldown_threshold: 3,
+            },
+            consecutive_degraded_limit: 2,
+            ..RunnerConfig::default()
+        });
+
+        // 2 failed TTS syntheses trip the self-watchdog
+        for _ in 0..2 {
+            let _ = runner.step_event(&AirEvent {
+                speaker: "ロボ".into(),
+                text: "テスト発話なのだ。".into(),
+                kind: InputKind::Skit,
+            });
+        }
+        match runner.step_cycle_resilient(None, None, "ロボ", 64, 0.5, true) {
+            CycleOutcome::NiceBoatShelter(rep) => {
+                assert_eq!(rep.scene, "カラーバー");
+                assert!(rep.reason.starts_with("tts_degraded_streak:"));
+            }
+            other => panic!("expected NiceBoatShelter from watchdog, got {:?}", other),
+        }
     }
 }

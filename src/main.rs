@@ -302,6 +302,7 @@ fn main() -> ExitCode {
             subtitle_json_path: subtitle_json,
             wav_out_dir: wav_dir,
             play_audio,
+            ..RunnerConfig::default()
         });
 
         let msgs = default_live_messages(&topic);
