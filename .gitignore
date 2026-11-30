@@ -1,0 +1,4 @@
+target/
+.env
+*.wav
+.DS_Store
