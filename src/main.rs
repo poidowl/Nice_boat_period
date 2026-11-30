@@ -13,7 +13,7 @@ use nice_boat_period::overlay::{spawn_overlay_server_with_comments, CommentQueue
 use nice_boat_period::preferences::{evaluate_for_platform, InputKind, PlatformProfile};
 use nice_boat_period::runner::{
     default_live_messages, default_speaker_map, parse_speaker_map, run_doctor, BroadcastRunner,
-    CycleOutcome, RunnerConfig, StepReport,
+    CycleOutcome, LlmPrefetcher, RunnerConfig, StepReport,
 };
 use nice_boat_period::shelf::SkitShelf;
 use nice_boat_period::switcher::{AirEvent, BroadcastState, BroadcastSwitcher, SwitcherConfig};
@@ -86,7 +86,7 @@ fn main() -> ExitCode {
     let mut doctor_mode = false;
     let mut jsonl_mode = false;
     let mut once = false;
-    let mut interval_sec: u64 = 5;
+    let mut interval_sec: u64 = 1;
     let mut kind = InputKind::Skit;
     let mut platform = PlatformProfile::YouTube;
     let mut speaker = "ロボ".to_string();
@@ -275,12 +275,13 @@ fn main() -> ExitCode {
                 }
             }
         }
+        let llm_cfg = LlmConfig {
+            url: llm_url,
+            model: llm_model,
+            timeout_ms: 15_000,
+        };
         let mut runner = BroadcastRunner::new(RunnerConfig {
-            llm: LlmConfig {
-                url: llm_url,
-                model: llm_model,
-                timeout_ms: 15_000,
-            },
+            llm: llm_cfg.clone(),
             voicevox: voicevox_url.map(|base_url| VoicevoxConfig {
                 base_url,
                 timeout_ms: 15_000,
@@ -306,6 +307,17 @@ fn main() -> ExitCode {
         });
 
         let msgs = default_live_messages(&topic);
+        let prefetcher = if !shelf_only && !once {
+            Some(LlmPrefetcher::spawn(
+                llm_cfg,
+                msgs.clone(),
+                speaker.clone(),
+                220,
+                0.7,
+            ))
+        } else {
+            None
+        };
         let emit_report = |r: &StepReport, source: &str| {
             use std::io::Write;
             let line_json = format!(
@@ -346,24 +358,30 @@ fn main() -> ExitCode {
                     break;
                 }
             }
-            // Hold shelter scene for at least one full interval before auto_recover probes
+            // Hold shelter scene for at least 5 seconds before auto_recover probes
             if comment_hit_boat {
                 if once {
                     return ExitCode::from(1);
                 }
-                thread::sleep(Duration::from_secs(interval_sec.max(1)));
+                thread::sleep(Duration::from_secs(interval_sec.max(5)));
                 continue;
             }
 
-            let llm_msgs = if shelf_only { None } else { Some(msgs.as_slice()) };
-            let outcome = runner.step_cycle_resilient(
-                llm_msgs,
-                shelf.as_mut(),
-                &speaker,
-                220,
-                0.7,
-                auto_recover,
-            );
+            let outcome = if let Some(ref pf) = prefetcher {
+                let batch = pf.next_batch();
+                runner.step_cycle_with_prefetched(Some(batch), shelf.as_mut(), auto_recover)
+            } else {
+                let llm_msgs = if shelf_only { None } else { Some(msgs.as_slice()) };
+                runner.step_cycle_resilient(
+                    llm_msgs,
+                    shelf.as_mut(),
+                    &speaker,
+                    220,
+                    0.7,
+                    auto_recover,
+                )
+            };
+            let mut hold_shelter = false;
             match outcome {
                 CycleOutcome::LlmLive(reports) => {
                     for r in &reports {
@@ -392,6 +410,7 @@ fn main() -> ExitCode {
                 }
                 CycleOutcome::NiceBoatShelter(rep) => {
                     emit_report(&rep, "shelter");
+                    hold_shelter = true;
                     if once {
                         return ExitCode::from(1);
                     }
@@ -416,7 +435,14 @@ fn main() -> ExitCode {
             if once {
                 return ExitCode::SUCCESS;
             }
-            thread::sleep(Duration::from_secs(interval_sec.max(1)));
+            let sleep_secs = if hold_shelter {
+                interval_sec.max(5)
+            } else {
+                interval_sec
+            };
+            if sleep_secs > 0 {
+                thread::sleep(Duration::from_secs(sleep_secs));
+            }
         }
     }
 

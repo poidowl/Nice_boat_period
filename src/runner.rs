@@ -465,14 +465,18 @@ impl BroadcastRunner {
         max_tokens: u32,
         temperature: f32,
     ) -> Result<Vec<StepReport>, String> {
-        let raw = ask_chat(&self.config.llm, messages, max_tokens, temperature)?;
-        let lines = parse_dialogue_lines(&raw, default_speaker);
-        if lines.is_empty() {
-            return Err("llm_returned_no_dialogue_lines".to_string());
-        }
-        if crate::llm::has_excessive_line_repetition(&lines) {
-            return Err("llm_excessive_line_repetition".to_string());
-        }
+        let lines = fetch_llm_lines(
+            &self.config.llm,
+            messages,
+            default_speaker,
+            max_tokens,
+            temperature,
+        )?;
+        Ok(self.step_dialogue_lines(lines))
+    }
+
+    /// Run pre-parsed `(speaker, text)` lines through `step_event`, aborting immediately on `NiceBoat`.
+    pub fn step_dialogue_lines(&mut self, lines: Vec<(String, String)>) -> Vec<StepReport> {
         let mut reports = Vec::with_capacity(lines.len());
         for (speaker, text) in lines {
             let rep = self.step_event(&AirEvent {
@@ -486,7 +490,7 @@ impl BroadcastRunner {
                 break;
             }
         }
-        Ok(reports)
+        reports
     }
 
     /// Play the next static `.txt` skit from `SkitShelf` through `step_event`.
@@ -664,6 +668,132 @@ impl BroadcastRunner {
         }
 
         CycleOutcome::NiceBoatShelter(self.enter_nice_boat_shelter("no_content_source"))
+    }
+
+    /// Zero-lag variant of `step_cycle_resilient` that consumes a background-prefetched LLM batch.
+    pub fn step_cycle_with_prefetched(
+        &mut self,
+        prefetched: Option<Result<Vec<(String, String)>, String>>,
+        shelf: Option<&mut SkitShelf>,
+        auto_recover: bool,
+    ) -> CycleOutcome {
+        if self.state() == BroadcastState::NiceBoat {
+            if auto_recover {
+                let require_llm = prefetched.is_some() && shelf.is_none();
+                if self.check_recovery_health(require_llm) {
+                    self.reset_to_live();
+                    self.degraded_streak = 0;
+                    let live_scene = self.config.switcher.live_scene.clone();
+                    let obs_switched = self.switch_obs_scene(&live_scene);
+                    self.write_subtitle_json(BroadcastState::Live, "", "");
+                    return CycleOutcome::RecoveredToLive {
+                        scene: live_scene,
+                        obs_switched,
+                    };
+                }
+                return CycleOutcome::NiceBoatShelter(
+                    self.enter_nice_boat_shelter("auto_recover_waiting"),
+                );
+            } else if self.switcher.is_cooldown_locked() {
+                return CycleOutcome::NiceBoatShelter(
+                    self.enter_nice_boat_shelter("cooldown_locked"),
+                );
+            }
+        }
+
+        if let Some(reason) = self.check_self_watchdog() {
+            self.degraded_streak = 0;
+            return CycleOutcome::NiceBoatShelter(self.enter_nice_boat_shelter(&reason));
+        }
+
+        if let Some(res) = prefetched {
+            match res {
+                Ok(lines) => return CycleOutcome::LlmLive(self.step_dialogue_lines(lines)),
+                Err(llm_error) => {
+                    if let Some(sh) = shelf {
+                        if let Ok((skit_id, reports)) = self.step_from_shelf(sh) {
+                            return CycleOutcome::ShelfFallback {
+                                llm_error,
+                                skit_id,
+                                reports,
+                            };
+                        }
+                    }
+                    return CycleOutcome::NiceBoatShelter(
+                        self.enter_nice_boat_shelter(&format!("llm_down:{}", llm_error)),
+                    );
+                }
+            }
+        }
+
+        if let Some(sh) = shelf {
+            match self.step_from_shelf(sh) {
+                Ok((skit_id, reports)) => return CycleOutcome::ShelfOnly { skit_id, reports },
+                Err(err) => {
+                    return CycleOutcome::NiceBoatShelter(
+                        self.enter_nice_boat_shelter(&format!("shelf_error:{}", err)),
+                    );
+                }
+            }
+        }
+
+        CycleOutcome::NiceBoatShelter(self.enter_nice_boat_shelter("no_content_source"))
+    }
+}
+
+/// Fetch and validate dialogue lines from a local LLM (runs repetition gate before returning).
+pub fn fetch_llm_lines(
+    cfg: &LlmConfig,
+    messages: &[ChatMessage],
+    default_speaker: &str,
+    max_tokens: u32,
+    temperature: f32,
+) -> Result<Vec<(String, String)>, String> {
+    let raw = ask_chat(cfg, messages, max_tokens, temperature)?;
+    let lines = parse_dialogue_lines(&raw, default_speaker);
+    if lines.is_empty() {
+        return Err("llm_returned_no_dialogue_lines".to_string());
+    }
+    if crate::llm::has_excessive_line_repetition(&lines) {
+        return Err("llm_excessive_line_repetition".to_string());
+    }
+    Ok(lines)
+}
+
+/// Background 1-slot LLM prefetcher (`sync_channel(1)`):
+/// generates the next 2–4 dialogue lines while the current batch is speaking,
+/// eliminating dead air between beats without ever over-buffering.
+pub struct LlmPrefetcher {
+    rx: std::sync::mpsc::Receiver<Result<Vec<(String, String)>, String>>,
+}
+
+impl LlmPrefetcher {
+    pub fn spawn(
+        cfg: LlmConfig,
+        messages: Vec<ChatMessage>,
+        default_speaker: String,
+        max_tokens: u32,
+        temperature: f32,
+    ) -> Self {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        std::thread::spawn(move || loop {
+            let res = fetch_llm_lines(&cfg, &messages, &default_speaker, max_tokens, temperature);
+            let is_err = res.is_err();
+            if tx.send(res).is_err() {
+                break;
+            }
+            if is_err {
+                // Back off briefly on LLM error so we don't spin-hammer a dead endpoint
+                std::thread::sleep(std::time::Duration::from_secs(2));
+            }
+        });
+        Self { rx }
+    }
+
+    pub fn next_batch(&self) -> Result<Vec<(String, String)>, String> {
+        self.rx
+            .recv()
+            .unwrap_or_else(|_| Err("prefetcher_stopped".to_string()))
     }
 }
 
@@ -1289,6 +1419,63 @@ mod tests {
                 assert!(rep.reason.starts_with("tts_degraded_streak:"));
             }
             other => panic!("expected NiceBoatShelter from watchdog, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn prefetcher_delivers_next_batch_and_step_cycle_consumes_it() {
+        let llm_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let llm_port = llm_listener.local_addr().unwrap().port();
+        thread::spawn(move || {
+            for idx in 0..2 {
+                let Ok((mut stream, _)) = llm_listener.accept() else { break };
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let body = format!(
+                    r#"{{"choices":[{{"message":{{"content":"ぬくみ: 第{}弾です。\nロボ: テンポいいのだ！"}}}}]}}"#,
+                    idx + 1
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let llm_cfg = LlmConfig {
+            url: format!("http://127.0.0.1:{}/v1/chat/completions", llm_port),
+            model: "test".into(),
+            timeout_ms: 2_000,
+        };
+        let prefetcher = LlmPrefetcher::spawn(
+            llm_cfg.clone(),
+            default_live_messages("テンポテスト"),
+            "ロボ".into(),
+            64,
+            0.5,
+        );
+        let mut runner = BroadcastRunner::new(RunnerConfig {
+            llm: llm_cfg,
+            ..RunnerConfig::default()
+        });
+
+        let b1 = prefetcher.next_batch();
+        match runner.step_cycle_with_prefetched(Some(b1), None, true) {
+            CycleOutcome::LlmLive(reps) => {
+                assert_eq!(reps.len(), 2);
+                assert_eq!(reps[0].subtitle, "第1弾です。");
+            }
+            other => panic!("expected LlmLive #1, got {:?}", other),
+        }
+        let b2 = prefetcher.next_batch();
+        match runner.step_cycle_with_prefetched(Some(b2), None, true) {
+            CycleOutcome::LlmLive(reps) => {
+                assert_eq!(reps.len(), 2);
+                assert_eq!(reps[0].subtitle, "第2弾です。");
+            }
+            other => panic!("expected LlmLive #2, got {:?}", other),
         }
     }
 }
