@@ -232,16 +232,17 @@ pub fn ask_chat(
         .read_to_end(&mut raw_resp)
         .map_err(|e| LlmError::Io(format!("read failed: {}", e)).to_string())?;
 
-    let resp_str = String::from_utf8_lossy(&raw_resp);
-    let (headers_part, body_part) = split_http_response(&resp_str)
+    let (headers_bytes, body_bytes) = split_http_response_bytes(&raw_resp)
         .ok_or_else(|| LlmError::InvalidResponse("malformed HTTP response".to_string()).to_string())?;
+    let headers_part = String::from_utf8_lossy(headers_bytes);
 
-    let status_code = parse_http_status_code(headers_part)?;
-    let decoded_body = if is_chunked_encoding(headers_part) {
-        decode_chunked(body_part)?
+    let status_code = parse_http_status_code(&headers_part)?;
+    let decoded_bytes = if is_chunked_encoding(&headers_part) {
+        decode_chunked_bytes(body_bytes)?
     } else {
-        body_part.to_string()
+        body_bytes.to_vec()
     };
+    let decoded_body = String::from_utf8_lossy(&decoded_bytes).into_owned();
 
     if !(200..300).contains(&status_code) {
         let snippet: String = decoded_body.chars().take(200).collect();
@@ -301,10 +302,10 @@ fn escape_json_into(s: &str, out: &mut String) {
     }
 }
 
-fn split_http_response(raw: &str) -> Option<(&str, &str)> {
-    if let Some(pos) = raw.find("\r\n\r\n") {
+fn split_http_response_bytes(raw: &[u8]) -> Option<(&[u8], &[u8])> {
+    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
         Some((&raw[..pos], &raw[pos + 4..]))
-    } else if let Some(pos) = raw.find("\n\n") {
+    } else if let Some(pos) = raw.windows(2).position(|w| w == b"\n\n") {
         Some((&raw[..pos], &raw[pos + 2..]))
     } else {
         None
@@ -339,18 +340,20 @@ fn is_chunked_encoding(headers: &str) -> bool {
     })
 }
 
-fn decode_chunked(body: &str) -> Result<String, String> {
-    let mut out = String::new();
+fn decode_chunked_bytes(body: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
     let mut rest = body;
     loop {
-        let (size_line, after_size) = match rest.find("\r\n") {
-            Some(pos) => (&rest[..pos], &rest[pos + 2..]),
-            None => match rest.find('\n') {
-                Some(pos) => (&rest[..pos], &rest[pos + 1..]),
-                None => break,
-            },
+        let (size_line, after_size) = if let Some(pos) = rest.windows(2).position(|w| w == b"\r\n") {
+            (&rest[..pos], &rest[pos + 2..])
+        } else if let Some(pos) = rest.iter().position(|&b| b == b'\n') {
+            (&rest[..pos], &rest[pos + 1..])
+        } else {
+            break;
         };
-        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        let size_str = std::str::from_utf8(size_line)
+            .map_err(|_| LlmError::InvalidResponse("non-utf8 chunk size".to_string()).to_string())?;
+        let size_hex = size_str.split(';').next().unwrap_or("").trim();
         let size = usize::from_str_radix(size_hex, 16)
             .map_err(|_| LlmError::InvalidResponse(format!("invalid chunk size '{}'", size_hex)).to_string())?;
         if size == 0 {
@@ -359,11 +362,11 @@ fn decode_chunked(body: &str) -> Result<String, String> {
         if after_size.len() < size {
             return Err(LlmError::InvalidResponse("truncated chunked body".to_string()).to_string());
         }
-        out.push_str(&after_size[..size]);
+        out.extend_from_slice(&after_size[..size]);
         rest = &after_size[size..];
-        if let Some(stripped) = rest.strip_prefix("\r\n") {
+        if let Some(stripped) = rest.strip_prefix(b"\r\n") {
             rest = stripped;
-        } else if let Some(stripped) = rest.strip_prefix('\n') {
+        } else if let Some(stripped) = rest.strip_prefix(b"\n") {
             rest = stripped;
         }
     }
@@ -756,5 +759,18 @@ mod tests {
         assert_eq!(reply, "<think>ok</think>\n司会: こんばんは！");
         let dialogue = parse_dialogue_lines(&reply, "デフォルト");
         assert_eq!(dialogue, vec![("司会".to_string(), "こんばんは！".to_string())]);
+    }
+
+    #[test]
+    fn test_decode_chunked_bytes_splits_multibyte_utf8_safely() {
+        // Split 3-byte UTF-8 'あ' (E3 81 82) across two HTTP chunks
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"2\r\n");
+        raw.extend_from_slice(&[0xE3, 0x81]);
+        raw.extend_from_slice(b"\r\n1\r\n");
+        raw.extend_from_slice(&[0x82]);
+        raw.extend_from_slice(b"\r\n0\r\n\r\n");
+        let decoded = decode_chunked_bytes(&raw).expect("decode split utf8");
+        assert_eq!(String::from_utf8(decoded).unwrap(), "あ");
     }
 }

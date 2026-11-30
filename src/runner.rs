@@ -83,6 +83,8 @@ pub struct StepReport {
 pub struct BroadcastRunner {
     config: RunnerConfig,
     switcher: BroadcastSwitcher,
+    obs_client: Option<ObsClient>,
+    last_obs_scene: Option<String>,
     seq: u64,
 }
 
@@ -92,6 +94,8 @@ impl BroadcastRunner {
         Self {
             config,
             switcher: sw,
+            obs_client: None,
+            last_obs_scene: None,
             seq: 0,
         }
     }
@@ -100,12 +104,35 @@ impl BroadcastRunner {
         self.switcher.state()
     }
 
-    fn switch_obs_scene(&self, scene: &str) -> bool {
+    pub fn reset_to_live(&mut self) {
+        self.switcher.reset_to_live();
+    }
+
+    /// Persistent OBS WebSocket v5 scene switcher: skips redundant requests when already on `scene`,
+    /// reuses the open connection, and reconnects once on transport error.
+    fn switch_obs_scene(&mut self, scene: &str) -> bool {
         let Some(ref obs_cfg) = self.config.obs else {
             return false;
         };
+        if self.last_obs_scene.as_deref() == Some(scene) && self.obs_client.is_some() {
+            return true;
+        }
+        if let Some(ref mut client) = self.obs_client {
+            if client.set_current_program_scene(scene).is_ok() {
+                self.last_obs_scene = Some(scene.to_string());
+                return true;
+            }
+            self.obs_client = None;
+        }
         match ObsClient::connect(obs_cfg) {
-            Ok(mut client) => client.set_current_program_scene(scene).is_ok(),
+            Ok(mut client) => {
+                let ok = client.set_current_program_scene(scene).is_ok();
+                if ok {
+                    self.last_obs_scene = Some(scene.to_string());
+                    self.obs_client = Some(client);
+                }
+                ok
+            }
             Err(_) => false,
         }
     }
@@ -156,32 +183,70 @@ impl BroadcastRunner {
                 let mut wav_bytes = 0usize;
                 let mut beep_ranges_ms = Vec::new();
                 if let Some(ref vv_cfg) = self.config.voicevox {
-                    let readings: Vec<&str> = beep_hits
-                        .iter()
-                        .map(|&w| match w {
-                            "落とし前" => "おとしまえ",
-                            "スジを通す" => "すじをとおす",
-                            other => other,
-                        })
-                        .collect();
-                    if let Ok(res) =
-                        synthesize_with_beeps(vv_cfg, self.config.default_speaker_id, &text, &readings)
-                    {
-                        wav_bytes = res.wav.len();
-                        beep_ranges_ms = res.beep_ranges_ms;
-                        if let Some(ref dir) = self.config.wav_out_dir {
-                            let _ = fs::create_dir_all(dir);
-                            let wav_path = dir.join(format!("line_{:06}.wav", self.seq));
-                            if fs::write(&wav_path, &res.wav).is_ok() && self.config.play_audio {
-                                let _ = play_wav_file(&wav_path);
+                    let mut readings: Vec<&str> = Vec::new();
+                    for &w in &beep_hits {
+                        match w {
+                            "落とし前" => readings.push("おとしまえ"),
+                            "スジを通す" => {
+                                // VOICEVOX pronounces particle を as オ and may use ー for long vowels
+                                readings.push("すじおとおす");
+                                readings.push("すじおとーす");
+                                readings.push("すじをとおす");
                             }
-                        } else if self.config.play_audio {
-                            let wav_path = std::env::temp_dir().join(format!("nice_boat_line_{:06}.wav", self.seq));
-                            if fs::write(&wav_path, &res.wav).is_ok() {
-                                let _ = play_wav_file(&wav_path);
-                                let _ = fs::remove_file(&wav_path);
+                            other => readings.push(other),
+                        }
+                    }
+                    match synthesize_with_beeps(vv_cfg, self.config.default_speaker_id, &text, &readings) {
+                        Ok(res) => {
+                            // P0-2 Fail-closed safety valve: if BEEP was required but no mora range matched,
+                            // never emit raw un-beeped audio; switch to NICE_BOAT instead.
+                            if out.state == BroadcastState::Beep && res.beep_ranges_ms.is_empty() {
+                                let nb_scene = self.config.switcher.nice_boat_scene.clone();
+                                let obs_switched = self.switch_obs_scene(&nb_scene);
+                                self.write_subtitle_json(BroadcastState::NiceBoat, "", "");
+                                return StepReport {
+                                    state: BroadcastState::NiceBoat,
+                                    scene: nb_scene,
+                                    subtitle: String::new(),
+                                    beep_hits: Vec::new(),
+                                    beep_ranges_ms: Vec::new(),
+                                    wav_bytes: 0,
+                                    obs_switched,
+                                    reason: "beep_splice_miss".to_string(),
+                                };
+                            }
+                            wav_bytes = res.wav.len();
+                            beep_ranges_ms = res.beep_ranges_ms;
+                            if let Some(ref dir) = self.config.wav_out_dir {
+                                let _ = fs::create_dir_all(dir);
+                                let wav_path = dir.join(format!("line_{:06}.wav", self.seq));
+                                if fs::write(&wav_path, &res.wav).is_ok() && self.config.play_audio {
+                                    let _ = play_wav_file(&wav_path);
+                                }
+                            } else if self.config.play_audio {
+                                let wav_path = std::env::temp_dir().join(format!("nice_boat_line_{:06}.wav", self.seq));
+                                if fs::write(&wav_path, &res.wav).is_ok() {
+                                    let _ = play_wav_file(&wav_path);
+                                    let _ = fs::remove_file(&wav_path);
+                                }
                             }
                         }
+                        Err(_) if out.state == BroadcastState::Beep => {
+                            let nb_scene = self.config.switcher.nice_boat_scene.clone();
+                            let obs_switched = self.switch_obs_scene(&nb_scene);
+                            self.write_subtitle_json(BroadcastState::NiceBoat, "", "");
+                            return StepReport {
+                                state: BroadcastState::NiceBoat,
+                                scene: nb_scene,
+                                subtitle: String::new(),
+                                beep_hits: Vec::new(),
+                                beep_ranges_ms: Vec::new(),
+                                wav_bytes: 0,
+                                obs_switched,
+                                reason: "beep_tts_failed".to_string(),
+                            };
+                        }
+                        Err(_) => {}
                     }
                 }
                 let obs_switched = self.switch_obs_scene(&scene);
@@ -201,6 +266,7 @@ impl BroadcastRunner {
     }
 
     /// Ask the configured local LLM for dialogue lines and run each line through `step_event`.
+    /// Aborts the remaining batch immediately if any line triggers `BroadcastState::NiceBoat`.
     pub fn step_from_llm(
         &mut self,
         messages: &[ChatMessage],
@@ -215,11 +281,16 @@ impl BroadcastRunner {
         }
         let mut reports = Vec::with_capacity(lines.len());
         for (speaker, text) in lines {
-            reports.push(self.step_event(&AirEvent {
+            let rep = self.step_event(&AirEvent {
                 speaker,
                 text,
                 kind: InputKind::Skit,
-            }));
+            });
+            let hit_boat = rep.state == BroadcastState::NiceBoat;
+            reports.push(rep);
+            if hit_boat {
+                break;
+            }
         }
         Ok(reports)
     }
@@ -252,14 +323,14 @@ mod tests {
 
     #[test]
     fn end_to_end_live_beep_and_nice_boat_without_calling_tts_on_ban() {
-        // 1. Mock Local LLM returning 3 lines: LIVE, BEEP, HARD_BAN
+        // 1. Mock Local LLM returning 4 lines: LIVE, BEEP, HARD_BAN, trailing line (must be aborted!)
         let llm_listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let llm_port = llm_listener.local_addr().unwrap().port();
         let llm_thread = thread::spawn(move || {
             let (mut stream, _) = llm_listener.accept().unwrap();
             let mut buf = [0u8; 4096];
             let _ = stream.read(&mut buf);
-            let body = r#"{"choices":[{"message":{"content":"ぬくみ: 今日もぬるい放送です。\nロボ: さっきの落とし前つけるのだ！\nロボ: 首・を・絞・め・る展開なのだ！"}}]}"#;
+            let body = r#"{"choices":[{"message":{"content":"ぬくみ: 今日もぬるい放送です。\nロボ: さっきの落とし前つけるのだ！\nロボ: 首・を・絞・め・る展開なのだ！\nぬくみ: この行は絶対喋ってはダメです。"}}]}"#;
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 body.len(),
@@ -268,7 +339,7 @@ mod tests {
             stream.write_all(resp.as_bytes()).unwrap();
         });
 
-        // 2. Mock VOICEVOX counting calls (must be called ONLY for lines 1 & 2, NEVER line 3!)
+        // 2. Mock VOICEVOX counting calls (must be called ONLY for lines 1 & 2, NEVER lines 3 or 4!)
         let vv_listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let vv_port = vv_listener.local_addr().unwrap().port();
         let vv_calls = Arc::new(AtomicUsize::new(0));
@@ -328,44 +399,41 @@ mod tests {
             }
         });
 
-        // 3. Mock OBS WebSocket v5 recording scene switches across 3 connections
+        // 3. Mock OBS WebSocket v5: 1 persistent connection receiving 2 switches (LIVE, then NICE_BOAT)
         let obs_listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let obs_port = obs_listener.local_addr().unwrap().port();
         let obs_scenes = Arc::new(Mutex::new(Vec::<String>::new()));
         let obs_scenes_c = Arc::clone(&obs_scenes);
         let obs_thread = thread::spawn(move || {
-            for _ in 0..3 {
-                let (mut stream, _) = obs_listener.accept().unwrap();
-                let mut req_buf = [0u8; 2048];
-                let n = stream.read(&mut req_buf).unwrap();
-                let req_str = String::from_utf8_lossy(&req_buf[..n]);
-                let ws_key = req_str
-                    .lines()
-                    .find_map(|l| {
-                        let (k, v) = l.split_once(':')?;
-                        if k.trim().eq_ignore_ascii_case("Sec-WebSocket-Key") {
-                            Some(v.trim().to_string())
-                        } else {
-                            None
-                        }
-                    })
-                    .unwrap();
-                let accept = crate::obs::base64_encode(&crate::obs::sha1(
-                    format!("{}258EAFA5-E914-47DA-95CA-C5AB0DC85B11", ws_key).as_bytes(),
-                ));
-                let hs = format!(
-                    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
-                    accept
-                );
-                stream.write_all(hs.as_bytes()).unwrap();
+            let (mut stream, _) = obs_listener.accept().unwrap();
+            let mut req_buf = [0u8; 2048];
+            let n = stream.read(&mut req_buf).unwrap();
+            let req_str = String::from_utf8_lossy(&req_buf[..n]);
+            let ws_key = req_str
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    if k.trim().eq_ignore_ascii_case("Sec-WebSocket-Key") {
+                        Some(v.trim().to_string())
+                    } else {
+                        None
+                    }
+                })
+                .unwrap();
+            let accept = crate::obs::base64_encode(&crate::obs::sha1(
+                format!("{}258EAFA5-E914-47DA-95CA-C5AB0DC85B11", ws_key).as_bytes(),
+            ));
+            let hs = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
+                accept
+            );
+            stream.write_all(hs.as_bytes()).unwrap();
 
-                // Send Hello (op 0)
-                write_unmasked_text(&mut stream, r#"{"op":0,"d":{"rpcVersion":1}}"#);
-                // Read Identify (op 1)
-                let _ = read_masked_text(&mut stream);
-                // Send Identified (op 2)
-                write_unmasked_text(&mut stream, r#"{"op":2,"d":{"negotiatedRpcVersion":1}}"#);
-                // Read Request (op 6)
+            write_unmasked_text(&mut stream, r#"{"op":0,"d":{"rpcVersion":1}}"#);
+            let _ = read_masked_text(&mut stream);
+            write_unmasked_text(&mut stream, r#"{"op":2,"d":{"negotiatedRpcVersion":1}}"#);
+
+            for _ in 0..2 {
                 let req_json = read_masked_text(&mut stream);
                 if let Some(pos) = req_json.find("\"sceneName\":\"") {
                     let rest = &req_json[pos + 13..];
@@ -413,6 +481,7 @@ mod tests {
         let reports = runner
             .step_from_llm(&[ChatMessage::user("テスト")], "ロボ", 128, 0.5)
             .unwrap();
+        // 4th line must be aborted immediately after 3rd line hits NICE_BOAT!
         assert_eq!(reports.len(), 3);
 
         // Line 1: LIVE
@@ -440,7 +509,7 @@ mod tests {
         assert_eq!(vv_calls.load(Ordering::SeqCst), 4); // Only lines 1 & 2!
         assert_eq!(
             *obs_scenes.lock().unwrap(),
-            vec!["LIVE".to_string(), "LIVE".to_string(), "NICE_BOAT".to_string()]
+            vec!["LIVE".to_string(), "NICE_BOAT".to_string()]
         );
         let sub_final = fs::read_to_string(&sub_path).unwrap();
         assert!(sub_final.contains(r#""state":"NICE_BOAT""#));

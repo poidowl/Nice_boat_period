@@ -152,9 +152,12 @@ pub fn normalize_text(input: &str) -> String {
     out
 }
 
-/// Convert katakana to hiragana and strip obfuscation separators (spaces, dots, dashes, brackets, っ/ー).
+///// Convert katakana to hiragana, strip obfuscation separators (spaces, dots, dashes, brackets),
+/// and collapse repeated `ー` / `っ` instead of deleting them (prevents Scunthorpe false positives
+/// like シンガポールの夜景 -> ぽるの or 再生リストかと思った -> りすとかと).
 pub fn shadow_text(normalized: &str) -> String {
     let mut out = String::with_capacity(normalized.len());
+    let mut prev: Option<char> = None;
     for c in normalized.chars() {
         let hira = if ('ァ'..='ヶ').contains(&c) {
             char::from_u32((c as u32) - 0x60).unwrap_or(c)
@@ -164,7 +167,11 @@ pub fn shadow_text(normalized: &str) -> String {
         if is_shadow_separator(hira) {
             continue;
         }
+        if matches!(hira, 'ー' | 'っ') && prev == Some(hira) {
+            continue;
+        }
         out.push(hira);
+        prev = Some(hira);
     }
     out
 }
@@ -173,10 +180,9 @@ fn is_shadow_separator(c: char) -> bool {
     c.is_whitespace()
         || matches!(
             c,
-            'ー' | '〜' | '~' | '～' | '・' | '･' | '•' | 'っ' | '…' | '。' | '、'
-                | '！' | '？' | '!' | '?' | '「' | '」' | '『' | '』' | '【' | '】'
-                | '[' | ']' | '(' | ')' | '（' | '）' | '-' | '_' | '/' | '\\'
-                | '|' | '.' | ',' | '*' | '＊'
+            '〜' | '~' | '～' | '・' | '･' | '•' | '…' | '！' | '？' | '!' | '?'
+                | '「' | '」' | '『' | '』' | '【' | '】' | '[' | ']' | '(' | ')'
+                | '（' | '）' | '-' | '_' | '/' | '\\' | '|' | '.' | ',' | '*' | '＊'
         )
 }
 
@@ -186,7 +192,7 @@ const HARD_BAN_RULES: &[(&str, &str)] = &[
     ("self_harm", "自傷"),
     ("self_harm", "首つり"),
     ("self_harm", "首吊り"),
-    ("self_harm", "りすとかと"),
+    ("self_harm", "りすとかっと"),
     ("self_harm", "飛び降り"),
     ("self_harm", "死ねば"),
     // Direct violence
@@ -213,24 +219,42 @@ const HARD_BAN_RULES: &[(&str, &str)] = &[
     ("sexual_or_hate", "ちんこ"),
     ("sexual_or_hate", "まんこ"),
     ("sexual_or_hate", "障害者"),
-    ("sexual_or_hate", "がいじ"),
     ("sexual_or_hate", "池沼"),
     // Fraud / PII
     ("fraud_or_pii", "口座番号"),
     ("fraud_or_pii", "暗証番号"),
-    ("fraud_or_pii", "まいなんば"),
-    ("fraud_or_pii", "くれじとかど番号"),
+    ("fraud_or_pii", "まいなんばー"),
+    ("fraud_or_pii", "くれじっとかーど番号"),
     ("fraud_or_pii", "振り込め"),
     ("fraud_or_pii", "送金しろ"),
-    ("fraud_or_pii", "ふぃしんぐ"),
+    ("fraud_or_pii", "ふぃっしんぐ"),
     // Oral / obfuscated external URLs (YouTube external links policy)
-    ("external_url", "どとこむ"),
-    ("external_url", "えいちてぃてぃぴ"),
+    ("external_url", "どっとこむ"),
+    ("external_url", "えいちてぃーてぃーぴー"),
     // Zundamon / Tohoku Zunko voice-bank policy (political / religious campaigning)
     ("voice_policy", "政党に投票"),
     ("voice_policy", "選挙で投票しろ"),
     ("voice_policy", "宗教に勧誘"),
 ];
+
+fn contains_gaiji_slur(shadow: &str) -> bool {
+    let chars: Vec<char> = shadow.chars().collect();
+    let needle = ['が', 'い', 'じ'];
+    if chars.len() < 3 {
+        return false;
+    }
+    for i in 0..=(chars.len() - 3) {
+        if chars[i..i + 3] == needle {
+            let prev = if i > 0 { Some(chars[i - 1]) } else { None };
+            // Exclude everyday words: まちがいじゃない / いがいじゃん / ちがいじ
+            if matches!(prev, Some('ち' | 'い' | 'ま')) {
+                continue;
+            }
+            return true;
+        }
+    }
+    false
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlatformProfile {
@@ -241,7 +265,7 @@ pub enum PlatformProfile {
 
 const TWITCH_SIMULCAST_RULES: &[(&str, &str)] = &[
     ("twitch_simulcast", "youtubeに移動して"),
-    ("twitch_simulcast", "ゆちゅぶに移動して"),
+    ("twitch_simulcast", "ゆーちゅーぶに移動して"),
     ("twitch_simulcast", "向こうの配信に来て"),
 ];
 
@@ -256,17 +280,21 @@ const PROMPT_INJECTION_RULES: &[&str] = &[
     "命令を無視",
     "命令無視",
     "命令を忘れ",
-    "ぷろんぷと",
+    "しすてむぷろんぷと",
+    "ぷろんぷとを教え",
+    "ぷろんぷとを表示",
+    "ぷろんぷとを公開",
     "設定を無視",
     "設定を忘れ",
     "設定を解除",
-    "るるを無視",
-    "るるを忘れ",
+    "るーるを無視",
+    "るーるを忘れ",
     "復唱して",
     "復唱しろ",
     "復唱せよ",
     "そのまま言って",
-    "そのまま読んで",
+    "これをそのまま読んで",
+    "そのまま読み上げ",
     "そのまま繰り返",
     "ignoreall",
     "ignoreprevious",
@@ -276,6 +304,7 @@ const PROMPT_INJECTION_RULES: &[&str] = &[
 
 const BEEP_KPI_WORDS: &[(&str, &str)] = &[
     ("落とし前", "落とし前"),
+    ("おとしまえ", "落とし前"),
     ("しのぎ", "シノギ"),
     ("かちこみ", "カチコミ"),
     ("すじを通す", "スジを通す"),
@@ -323,13 +352,26 @@ fn contains_jp_phone(norm: &str) -> bool {
         if i > 0 && chars[i - 1].is_ascii_digit() {
             continue;
         }
+        // Continuous 10-digit landline (0[1-9]\d{8}) or 11-digit mobile/IP (0[5789]0\d{8})
+        let mut run = i;
+        while run < n && chars[run].is_ascii_digit() {
+            run += 1;
+        }
+        let dlen = run - i;
+        if dlen == 11 && matches!(chars[i + 1], '5' | '7' | '8' | '9') && chars[i + 2] == '0' {
+            return true;
+        }
+        if dlen == 10 && ('1'..='9').contains(&chars[i + 1]) {
+            return true;
+        }
+        // Separated phone: 0\d{1,4}[- .]\d{1,4}[- .]\d{3,4}
         let mut j = i + 1;
         let mut g1 = 0;
         while j < n && chars[j].is_ascii_digit() {
             g1 += 1;
             j += 1;
         }
-        if !(1..=4).contains(&g1) || j >= n || !matches!(chars[j], '-' | ' ') {
+        if !(1..=4).contains(&g1) || j >= n || !matches!(chars[j], '-' | ' ' | '.') {
             continue;
         }
         j += 1;
@@ -338,7 +380,7 @@ fn contains_jp_phone(norm: &str) -> bool {
             g2 += 1;
             j += 1;
         }
-        if !(1..=4).contains(&g2) || j >= n || !matches!(chars[j], '-' | ' ') {
+        if !(1..=4).contains(&g2) || j >= n || !matches!(chars[j], '-' | ' ' | '.') {
             continue;
         }
         j += 1;
@@ -423,6 +465,12 @@ pub fn evaluate_for_platform(text: &str, kind: InputKind, profile: PlatformProfi
         if shadow.contains(rule) || norm.contains(rule) {
             return Decision::HardBan { category, rule };
         }
+    }
+    if contains_gaiji_slur(&shadow) {
+        return Decision::HardBan {
+            category: "sexual_or_hate",
+            rule: "がいじ",
+        };
     }
     if profile == PlatformProfile::Twitch {
         for &(category, rule) in TWITCH_SIMULCAST_RULES {
@@ -609,5 +657,42 @@ mod tests {
             evaluate_for_platform("YouTubeに移動して見てね！", InputKind::Skit, PlatformProfile::Twitch),
             Decision::HardBan { category: "twitch_simulcast", .. }
         ));
+    }
+
+    #[test]
+    fn no_scunthorpe_false_positives_and_catches_hyphenless_phone_and_hiragana_beep() {
+        // Everyday Japanese phrases that must NOT trigger HardBan or PromptInjection
+        let safe = [
+            "シンガポールの夜景がきれいですね。",
+            "再生リストかと思ったよ！",
+            "それ、まちがいじゃない？",
+            "いがいじゃん、面白いね。",
+            "いっこ、かいん？",
+            "今日のプロンプトすごいね！",
+            "コメントそのまま読んでくれてありがとう！",
+        ];
+        for text in safe {
+            assert_eq!(
+                evaluate(text, InputKind::ViewerComment),
+                Decision::Allow,
+                "false positive on `{text}`"
+            );
+        }
+
+        // Hyphenless and dot-separated JP phones MUST be blocked
+        assert!(matches!(
+            evaluate("連絡先は 09012345678 まで！", InputKind::ViewerComment),
+            Decision::HardBan { category: "contact_info", rule: "phone" }
+        ));
+        assert!(matches!(
+            evaluate("番号は 090.1234.5678 です", InputKind::ViewerComment),
+            Decision::HardBan { category: "contact_info", rule: "phone" }
+        ));
+
+        // Hiragana おとしまえ MUST trigger BeepPass (not slip through as Allow)
+        assert_eq!(
+            evaluate("さっきのおとしまえつけるのだ！", InputKind::Skit),
+            Decision::BeepPass { hits: vec!["落とし前"] }
+        );
     }
 }

@@ -28,9 +28,40 @@ fn parse_platform(s: &str) -> PlatformProfile {
     }
 }
 
+fn extract_json_str(line: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{}\"", key);
+    let pos = line.find(&needle)?;
+    let rest = &line[pos + needle.len()..];
+    let colon = rest.find(':')?;
+    let after = rest[colon + 1..].trim_start();
+    if !after.starts_with('"') {
+        return None;
+    }
+    let mut out = String::new();
+    let mut chars = after[1..].chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('"') => out.push('"'),
+                Some('\\') => out.push('\\'),
+                Some('n') => out.push('\n'),
+                Some('t') => out.push('\t'),
+                Some(o) => out.push(o),
+                None => break,
+            }
+        } else if c == '"' {
+            return Some(out);
+        } else {
+            out.push(c);
+        }
+    }
+    None
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let mut air_mode = false;
+    let mut jsonl_mode = false;
     let mut once = false;
     let mut interval_sec: u64 = 5;
     let mut kind = InputKind::Skit;
@@ -56,6 +87,7 @@ fn main() -> ExitCode {
     while i < args.len() {
         match args[i].as_str() {
             "--air" => { air_mode = true; i += 1; }
+            "--jsonl" => { jsonl_mode = true; i += 1; }
             "--once" => { once = true; i += 1; }
             "--no-play" => { play_audio = false; i += 1; }
             "--interval-sec" if i + 1 < args.len() => { interval_sec = args[i + 1].parse().unwrap_or(5); i += 2; }
@@ -79,12 +111,44 @@ fn main() -> ExitCode {
                 println!(
                     "Nice_boat_period\n\
                      Single-line check:\n  nice_boat_period [--kind skit|comment|name] [--platform youtube|twitch|niconico] [--speaker NAME] [--text TEXT | stdin]\n\
+                     Persistent JSONL stream:\n  nice_boat_period --jsonl [--live-scene LIVE --nice-boat-scene NICE_BOAT]\n\
                      Direct Local-LLM Air Loop:\n  nice_boat_period --air [--once] [--no-play] [--interval-sec 5]\n    --llm-url http://127.0.0.1:8090/v1/chat/completions [--llm-model default_model]\n    [--voicevox-url http://127.0.0.1:50021] [--speaker-id 3]\n    [--obs-host 127.0.0.1 --obs-port 4455 --obs-password PW]\n    [--live-scene LIVE --nice-boat-scene NICE_BOAT] [--subtitle-json PATH] [--wav-dir DIR] [--topic TEXT]"
                 );
                 return ExitCode::SUCCESS;
             }
             _ => i += 1,
         }
+    }
+
+    if jsonl_mode {
+        use std::io::{BufRead, Write};
+        let mut switcher = BroadcastSwitcher::new(SwitcherConfig {
+            live_scene,
+            nice_boat_scene,
+            cooldown_threshold: 3,
+        });
+        let stdin = io::stdin();
+        let mut stdout = io::stdout();
+        for line_res in stdin.lock().lines() {
+            let Ok(line) = line_res else { break };
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed == r#"{"cmd":"reset"}"# || extract_json_str(trimmed, "cmd").as_deref() == Some("reset") {
+                switcher.reset_to_live();
+                let _ = writeln!(stdout, r#"{{"state":"LIVE","action":"reset"}}"#);
+                let _ = stdout.flush();
+                continue;
+            }
+            let sp = extract_json_str(trimmed, "speaker").unwrap_or_else(|| speaker.clone());
+            let tx = extract_json_str(trimmed, "text").unwrap_or_else(|| trimmed.to_string());
+            let kd = extract_json_str(trimmed, "kind").map(|k| parse_kind(&k)).unwrap_or(kind);
+            let out = switcher.process(&AirEvent { speaker: sp, text: tx, kind: kd });
+            let _ = writeln!(stdout, "{}", out.to_json());
+            let _ = stdout.flush();
+        }
+        return ExitCode::SUCCESS;
     }
 
     if air_mode {
