@@ -291,6 +291,7 @@ fn main() -> ExitCode {
 
         let msgs = default_live_messages(&topic);
         let emit_report = |r: &StepReport, source: &str| {
+            use std::io::Write;
             let line_json = format!(
                 r#"{{"source":"{}","state":"{}","scene":"{}","speaker":"{}","subtitle":"{}","wav_bytes":{},"obs_switched":{},"reason":"{}"}}"#,
                 source,
@@ -306,10 +307,12 @@ fn main() -> ExitCode {
                 *g = line_json.clone();
             }
             println!("{}", line_json);
+            let _ = io::stdout().flush();
         };
 
         loop {
             // Drain up to 4 queued viewer comments per cycle through Preferences + Beep/NiceBoat gate
+            let mut comment_hit_boat = false;
             for _ in 0..4 {
                 let next_c = comment_queue.lock().ok().and_then(|mut q| q.pop_front());
                 let Some((c_sp, c_tx)) = next_c else { break };
@@ -317,8 +320,17 @@ fn main() -> ExitCode {
                 let hit_boat = rep.state == BroadcastState::NiceBoat;
                 emit_report(&rep, "comment");
                 if hit_boat {
+                    comment_hit_boat = true;
                     break;
                 }
+            }
+            // Hold shelter scene for at least one full interval before auto_recover probes
+            if comment_hit_boat {
+                if once {
+                    return ExitCode::from(1);
+                }
+                thread::sleep(Duration::from_secs(interval_sec.max(1)));
+                continue;
             }
 
             let llm_msgs = if shelf_only { None } else { Some(msgs.as_slice()) };
@@ -366,6 +378,7 @@ fn main() -> ExitCode {
                     scene,
                     obs_switched,
                 } => {
+                    use std::io::Write;
                     let rec_json = format!(
                         r#"{{"source":"recover","state":"LIVE","scene":"{}","speaker":"","subtitle":"","obs_switched":{}}}"#,
                         esc_json(&scene),
@@ -375,6 +388,7 @@ fn main() -> ExitCode {
                         *g = rec_json.clone();
                     }
                     println!("{}", rec_json);
+                    let _ = io::stdout().flush();
                 }
             }
             if once {
