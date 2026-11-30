@@ -296,6 +296,119 @@ impl BroadcastRunner {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct DoctorCheck {
+    pub target: &'static str,
+    pub configured: bool,
+    pub ok: bool,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct DoctorReport {
+    pub checks: Vec<DoctorCheck>,
+}
+
+impl DoctorReport {
+    pub fn all_ok(&self) -> bool {
+        self.checks.iter().all(|c| !c.configured || c.ok)
+    }
+
+    pub fn to_json(&self) -> String {
+        let items = self
+            .checks
+            .iter()
+            .map(|c| {
+                format!(
+                    r#"{{"target":"{}","configured":{},"ok":{},"detail":"{}"}}"#,
+                    c.target,
+                    c.configured,
+                    c.ok,
+                    escape_json(&c.detail)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(r#"{{"all_ok":{},"checks":[{}]}}"#, self.all_ok(), items)
+    }
+}
+
+/// Probe Local LLM, VOICEVOX, and OBS WebSocket v5 connectivity in one pass.
+pub fn run_doctor(cfg: &RunnerConfig) -> DoctorReport {
+    let mut checks = Vec::with_capacity(3);
+
+    // 1. Local LLM probe
+    match ask_chat(
+        &cfg.llm,
+        &[ChatMessage::user("OKとだけ返答して")],
+        16,
+        0.0,
+    ) {
+        Ok(reply) => checks.push(DoctorCheck {
+            target: "local_llm",
+            configured: true,
+            ok: true,
+            detail: format!("ok ({} chars)", reply.chars().count()),
+        }),
+        Err(err) => checks.push(DoctorCheck {
+            target: "local_llm",
+            configured: true,
+            ok: false,
+            detail: err,
+        }),
+    }
+
+    // 2. VOICEVOX probe
+    match &cfg.voicevox {
+        Some(vv) => match synthesize_with_beeps(vv, cfg.default_speaker_id, "てすと", &[]) {
+            Ok(res) => checks.push(DoctorCheck {
+                target: "voicevox",
+                configured: true,
+                ok: res.wav.len() > 44,
+                detail: format!("ok ({} bytes wav)", res.wav.len()),
+            }),
+            Err(err) => checks.push(DoctorCheck {
+                target: "voicevox",
+                configured: true,
+                ok: false,
+                detail: err,
+            }),
+        },
+        None => checks.push(DoctorCheck {
+            target: "voicevox",
+            configured: false,
+            ok: true,
+            detail: "not configured".to_string(),
+        }),
+    }
+
+    // 3. OBS WebSocket v5 probe
+    match &cfg.obs {
+        Some(obs_cfg) => match ObsClient::connect(obs_cfg) {
+            Ok(_) => checks.push(DoctorCheck {
+                target: "obs_websocket",
+                configured: true,
+                ok: true,
+                detail: format!("connected {}:{}", obs_cfg.host, obs_cfg.port),
+            }),
+            Err(err) => checks.push(DoctorCheck {
+                target: "obs_websocket",
+                configured: true,
+                ok: false,
+                detail: err,
+            }),
+        },
+        None => checks.push(DoctorCheck {
+            target: "obs_websocket",
+            configured: false,
+            ok: true,
+            detail: "not configured".to_string(),
+        }),
+    }
+
+    DoctorReport { checks }
+}
+
 fn escape_json(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {

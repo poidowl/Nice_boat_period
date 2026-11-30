@@ -2,13 +2,15 @@ use std::env;
 use std::io::{self, Read};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
 use nice_boat_period::llm::LlmConfig;
 use nice_boat_period::obs::ObsConfig;
+use nice_boat_period::overlay::spawn_overlay_server;
 use nice_boat_period::preferences::{evaluate_for_platform, InputKind, PlatformProfile};
-use nice_boat_period::runner::{default_live_messages, BroadcastRunner, RunnerConfig};
+use nice_boat_period::runner::{default_live_messages, run_doctor, BroadcastRunner, RunnerConfig};
 use nice_boat_period::switcher::{AirEvent, BroadcastState, BroadcastSwitcher, SwitcherConfig};
 use nice_boat_period::tts::VoicevoxConfig;
 
@@ -61,6 +63,7 @@ fn extract_json_str(line: &str, key: &str) -> Option<String> {
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let mut air_mode = false;
+    let mut doctor_mode = false;
     let mut jsonl_mode = false;
     let mut once = false;
     let mut interval_sec: u64 = 5;
@@ -81,16 +84,19 @@ fn main() -> ExitCode {
     let mut nice_boat_scene = "NICE_BOAT".to_string();
     let mut subtitle_json: Option<PathBuf> = None;
     let mut wav_dir: Option<PathBuf> = None;
+    let mut overlay_port: Option<u16> = None;
     let mut play_audio = true;
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--air" => { air_mode = true; i += 1; }
+            "--doctor" => { doctor_mode = true; i += 1; }
             "--jsonl" => { jsonl_mode = true; i += 1; }
             "--once" => { once = true; i += 1; }
             "--no-play" => { play_audio = false; i += 1; }
             "--interval-sec" if i + 1 < args.len() => { interval_sec = args[i + 1].parse().unwrap_or(5); i += 2; }
+            "--overlay-port" if i + 1 < args.len() => { overlay_port = args[i + 1].parse().ok(); i += 2; }
             "--kind" if i + 1 < args.len() => { kind = parse_kind(&args[i + 1]); i += 2; }
             "--platform" if i + 1 < args.len() => { platform = parse_platform(&args[i + 1]); i += 2; }
             "--speaker" if i + 1 < args.len() => { speaker = args[i + 1].clone(); i += 2; }
@@ -112,12 +118,42 @@ fn main() -> ExitCode {
                     "Nice_boat_period\n\
                      Single-line check:\n  nice_boat_period [--kind skit|comment|name] [--platform youtube|twitch|niconico] [--speaker NAME] [--text TEXT | stdin]\n\
                      Persistent JSONL stream:\n  nice_boat_period --jsonl [--live-scene LIVE --nice-boat-scene NICE_BOAT]\n\
-                     Direct Local-LLM Air Loop:\n  nice_boat_period --air [--once] [--no-play] [--interval-sec 5]\n    --llm-url http://127.0.0.1:8090/v1/chat/completions [--llm-model default_model]\n    [--voicevox-url http://127.0.0.1:50021] [--speaker-id 3]\n    [--obs-host 127.0.0.1 --obs-port 4455 --obs-password PW]\n    [--live-scene LIVE --nice-boat-scene NICE_BOAT] [--subtitle-json PATH] [--wav-dir DIR] [--topic TEXT]"
+                     3-Point Doctor Check (LLM / VOICEVOX / OBS v5):\n  nice_boat_period --doctor --llm-url URL [--voicevox-url URL] [--obs-host HOST --obs-port 4455 --obs-password PW]\n\
+                     Direct Local-LLM Air Loop:\n  nice_boat_period --air [--once] [--no-play] [--interval-sec 5] [--overlay-port 8765]\n    --llm-url http://127.0.0.1:8090/v1/chat/completions [--llm-model default_model]\n    [--voicevox-url http://127.0.0.1:50021] [--speaker-id 3]\n    [--obs-host 127.0.0.1 --obs-port 4455 --obs-password PW]\n    [--live-scene LIVE --nice-boat-scene NICE_BOAT] [--subtitle-json PATH] [--wav-dir DIR] [--topic TEXT]"
                 );
                 return ExitCode::SUCCESS;
             }
             _ => i += 1,
         }
+    }
+
+    if doctor_mode {
+        let cfg = RunnerConfig {
+            llm: LlmConfig {
+                url: llm_url,
+                model: llm_model,
+                timeout_ms: 8_000,
+            },
+            voicevox: voicevox_url.map(|base_url| VoicevoxConfig {
+                base_url,
+                timeout_ms: 8_000,
+            }),
+            obs: obs_host.map(|host| ObsConfig {
+                host,
+                port: obs_port,
+                password: obs_password,
+                timeout_ms: 5_000,
+            }),
+            default_speaker_id: speaker_id,
+            ..RunnerConfig::default()
+        };
+        let report = run_doctor(&cfg);
+        println!("{}", report.to_json());
+        return if report.all_ok() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(1)
+        };
     }
 
     if jsonl_mode {
@@ -152,6 +188,19 @@ fn main() -> ExitCode {
     }
 
     if air_mode {
+        let shared_state = Arc::new(Mutex::new(
+            r#"{"state":"LIVE","speaker":"","subtitle":""}"#.to_string(),
+        ));
+        if let Some(port) = overlay_port {
+            match spawn_overlay_server(port, Arc::clone(&shared_state), subtitle_json.clone()) {
+                Ok(bound) => {
+                    eprintln!(r#"{{"overlay_url":"http://127.0.0.1:{}/"}}"#, bound);
+                }
+                Err(err) => {
+                    eprintln!(r#"{{"overlay_error":"{}"}}"#, err.replace('"', "\\\""));
+                }
+            }
+        }
         let mut runner = BroadcastRunner::new(RunnerConfig {
             llm: LlmConfig {
                 url: llm_url,
@@ -184,15 +233,20 @@ fn main() -> ExitCode {
             match runner.step_from_llm(&msgs, &speaker, 220, 0.7) {
                 Ok(reports) => {
                     for r in reports {
-                        println!(
-                            r#"{{"state":"{}","scene":"{}","subtitle":"{}","wav_bytes":{},"obs_switched":{},"reason":"{}"}}"#,
+                        let line_json = format!(
+                            r#"{{"state":"{}","scene":"{}","speaker":"{}","subtitle":"{}","wav_bytes":{},"obs_switched":{},"reason":"{}"}}"#,
                             r.state.as_str(),
                             r.scene,
+                            speaker.replace('"', "\\\""),
                             r.subtitle.replace('"', "\\\""),
                             r.wav_bytes,
                             r.obs_switched,
                             r.reason
                         );
+                        if let Ok(mut g) = shared_state.lock() {
+                            *g = line_json.clone();
+                        }
+                        println!("{}", line_json);
                     }
                 }
                 Err(err) => {
