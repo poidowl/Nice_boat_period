@@ -10,7 +10,10 @@ use nice_boat_period::llm::LlmConfig;
 use nice_boat_period::obs::ObsConfig;
 use nice_boat_period::overlay::spawn_overlay_server;
 use nice_boat_period::preferences::{evaluate_for_platform, InputKind, PlatformProfile};
-use nice_boat_period::runner::{default_live_messages, run_doctor, BroadcastRunner, RunnerConfig};
+use nice_boat_period::runner::{
+    default_live_messages, run_doctor, BroadcastRunner, CycleOutcome, RunnerConfig, StepReport,
+};
+use nice_boat_period::shelf::SkitShelf;
 use nice_boat_period::switcher::{AirEvent, BroadcastState, BroadcastSwitcher, SwitcherConfig};
 use nice_boat_period::tts::VoicevoxConfig;
 
@@ -60,6 +63,21 @@ fn extract_json_str(line: &str, key: &str) -> Option<String> {
     None
 }
 
+fn esc_json(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let mut air_mode = false;
@@ -85,6 +103,9 @@ fn main() -> ExitCode {
     let mut subtitle_json: Option<PathBuf> = None;
     let mut wav_dir: Option<PathBuf> = None;
     let mut overlay_port: Option<u16> = None;
+    let mut shelf_dir: Option<PathBuf> = None;
+    let mut shelf_only = false;
+    let mut auto_recover = false;
     let mut play_audio = true;
 
     let mut i = 0;
@@ -95,6 +116,9 @@ fn main() -> ExitCode {
             "--jsonl" => { jsonl_mode = true; i += 1; }
             "--once" => { once = true; i += 1; }
             "--no-play" => { play_audio = false; i += 1; }
+            "--shelf-only" => { shelf_only = true; i += 1; }
+            "--auto-recover" => { auto_recover = true; i += 1; }
+            "--shelf" if i + 1 < args.len() => { shelf_dir = Some(PathBuf::from(&args[i + 1])); i += 2; }
             "--interval-sec" if i + 1 < args.len() => { interval_sec = args[i + 1].parse().unwrap_or(5); i += 2; }
             "--overlay-port" if i + 1 < args.len() => { overlay_port = args[i + 1].parse().ok(); i += 2; }
             "--kind" if i + 1 < args.len() => { kind = parse_kind(&args[i + 1]); i += 2; }
@@ -119,7 +143,7 @@ fn main() -> ExitCode {
                      Single-line check:\n  nice_boat_period [--kind skit|comment|name] [--platform youtube|twitch|niconico] [--speaker NAME] [--text TEXT | stdin]\n\
                      Persistent JSONL stream:\n  nice_boat_period --jsonl [--live-scene LIVE --nice-boat-scene NICE_BOAT]\n\
                      3-Point Doctor Check (LLM / VOICEVOX / OBS v5):\n  nice_boat_period --doctor --llm-url URL [--voicevox-url URL] [--obs-host HOST --obs-port 4455 --obs-password PW]\n\
-                     Direct Local-LLM Air Loop:\n  nice_boat_period --air [--once] [--no-play] [--interval-sec 5] [--overlay-port 8765]\n    --llm-url http://127.0.0.1:8090/v1/chat/completions [--llm-model default_model]\n    [--voicevox-url http://127.0.0.1:50021] [--speaker-id 3]\n    [--obs-host 127.0.0.1 --obs-port 4455 --obs-password PW]\n    [--live-scene LIVE --nice-boat-scene NICE_BOAT] [--subtitle-json PATH] [--wav-dir DIR] [--topic TEXT]"
+                     Resilient Air Loop (LLM -> Shelf Fallback -> Shelter Scene + Auto-Recover):\n  nice_boat_period --air [--once] [--no-play] [--interval-sec 5] [--overlay-port 18765]\n    [--shelf DIR] [--shelf-only] [--auto-recover]\n    [--llm-url http://127.0.0.1:8090/v1/chat/completions --llm-model default_model]\n    [--voicevox-url http://127.0.0.1:50021 --speaker-id 3]\n    [--obs-host 127.0.0.1 --obs-port 4455 --obs-password PW]\n    [--live-scene LIVE --nice-boat-scene NICE_BOAT] [--subtitle-json PATH] [--wav-dir DIR] [--topic TEXT]"
                 );
                 return ExitCode::SUCCESS;
             }
@@ -188,6 +212,29 @@ fn main() -> ExitCode {
     }
 
     if air_mode {
+        let mut shelf = match shelf_dir {
+            Some(ref dir) => match SkitShelf::load_dir(dir) {
+                Ok(sh) => {
+                    eprintln!(r#"{{"shelf_loaded":{},"dir":"{}"}}"#, sh.len(), esc_json(&dir.display().to_string()));
+                    Some(sh)
+                }
+                Err(err) => {
+                    eprintln!(r#"{{"shelf_error":"{}"}}"#, esc_json(&err));
+                    if shelf_only {
+                        return ExitCode::from(1);
+                    }
+                    None
+                }
+            },
+            None => {
+                if shelf_only {
+                    eprintln!(r#"{{"error":"--shelf-only requires --shelf DIR"}}"#);
+                    return ExitCode::from(1);
+                }
+                None
+            }
+        };
+
         let shared_state = Arc::new(Mutex::new(
             r#"{"state":"LIVE","speaker":"","subtitle":""}"#.to_string(),
         ));
@@ -197,7 +244,7 @@ fn main() -> ExitCode {
                     eprintln!(r#"{{"overlay_url":"http://127.0.0.1:{}/"}}"#, bound);
                 }
                 Err(err) => {
-                    eprintln!(r#"{{"overlay_error":"{}"}}"#, err.replace('"', "\\\""));
+                    eprintln!(r#"{{"overlay_error":"{}"}}"#, esc_json(&err));
                 }
             }
         }
@@ -229,31 +276,79 @@ fn main() -> ExitCode {
         });
 
         let msgs = default_live_messages(&topic);
+        let emit_report = |r: &StepReport, source: &str| {
+            let line_json = format!(
+                r#"{{"source":"{}","state":"{}","scene":"{}","speaker":"{}","subtitle":"{}","wav_bytes":{},"obs_switched":{},"reason":"{}"}}"#,
+                source,
+                r.state.as_str(),
+                esc_json(&r.scene),
+                esc_json(&r.speaker),
+                esc_json(&r.subtitle),
+                r.wav_bytes,
+                r.obs_switched,
+                esc_json(&r.reason)
+            );
+            if let Ok(mut g) = shared_state.lock() {
+                *g = line_json.clone();
+            }
+            println!("{}", line_json);
+        };
+
         loop {
-            match runner.step_from_llm(&msgs, &speaker, 220, 0.7) {
-                Ok(reports) => {
-                    for r in reports {
-                        let line_json = format!(
-                            r#"{{"state":"{}","scene":"{}","speaker":"{}","subtitle":"{}","wav_bytes":{},"obs_switched":{},"reason":"{}"}}"#,
-                            r.state.as_str(),
-                            r.scene,
-                            r.speaker.replace('"', "\\\""),
-                            r.subtitle.replace('"', "\\\""),
-                            r.wav_bytes,
-                            r.obs_switched,
-                            r.reason
-                        );
-                        if let Ok(mut g) = shared_state.lock() {
-                            *g = line_json.clone();
-                        }
-                        println!("{}", line_json);
+            let llm_msgs = if shelf_only { None } else { Some(msgs.as_slice()) };
+            let outcome = runner.step_cycle_resilient(
+                llm_msgs,
+                shelf.as_mut(),
+                &speaker,
+                220,
+                0.7,
+                auto_recover,
+            );
+            match outcome {
+                CycleOutcome::LlmLive(reports) => {
+                    for r in &reports {
+                        emit_report(r, "llm");
                     }
                 }
-                Err(err) => {
-                    eprintln!(r#"{{"error":"{}"}}"#, err.replace('"', "\\\""));
+                CycleOutcome::ShelfFallback {
+                    llm_error,
+                    skit_id,
+                    reports,
+                } => {
+                    eprintln!(
+                        r#"{{"fallback":"shelf","skit_id":"{}","llm_error":"{}"}}"#,
+                        esc_json(&skit_id),
+                        esc_json(&llm_error)
+                    );
+                    for r in &reports {
+                        emit_report(r, "shelf_fallback");
+                    }
+                }
+                CycleOutcome::ShelfOnly { skit_id, reports } => {
+                    eprintln!(r#"{{"shelf_skit":"{}"}}"#, esc_json(&skit_id));
+                    for r in &reports {
+                        emit_report(r, "shelf");
+                    }
+                }
+                CycleOutcome::NiceBoatShelter(rep) => {
+                    emit_report(&rep, "shelter");
                     if once {
                         return ExitCode::from(1);
                     }
+                }
+                CycleOutcome::RecoveredToLive {
+                    scene,
+                    obs_switched,
+                } => {
+                    let rec_json = format!(
+                        r#"{{"source":"recover","state":"LIVE","scene":"{}","speaker":"","subtitle":"","obs_switched":{}}}"#,
+                        esc_json(&scene),
+                        obs_switched
+                    );
+                    if let Ok(mut g) = shared_state.lock() {
+                        *g = rec_json.clone();
+                    }
+                    println!("{}", rec_json);
                 }
             }
             if once {

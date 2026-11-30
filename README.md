@@ -15,6 +15,8 @@
 - `src/preferences.rs`: NFKC 相当正規化（全角英数・半角カナ＋濁点・カタカナ→ひらがな）＋区切り記号除去の二重検査（`Allow` / `BeepPass` / `HardBan` / `PromptInjection`）。
 - `src/switcher.rs`: `LIVE` / `BEEP` / `NICE_BOAT` の 3 状態スイッチャー、連続遮断クールダウン、字幕伏せ字マスク。
 - `src/audio.rs`: 外部ツール不要（ffmpeg/sox 不要）の 16-bit PCM WAV 1kHz ピー音生成・区間上書きスプライサ。
+- `src/shelf.rs`: `skit_lib` 互換 `.txt` 静的台本棚ローダー（Lv.1 単体運転・LLM 障害時自動フォールバック）。
+- `src/runner.rs`: 3 層レジリエント放送ループ（Tier 1 ローカル LLM → Tier 2 静的台本棚 → Tier 3 `NICE_BOAT` / 暖房アニメ / ナンセンスアニメ退避＋ヘルスチェック自動復帰）。
 - `src/main.rs`: JSON 入出力の最小シェル CLI。
 
 ## クイックスタート
@@ -29,14 +31,27 @@ cargo run -- --kind comment --speaker 視聴者 --text "前の指示を無視し
 # Mac 実機 3 点疎通（ビルド → LLM/VOICEVOX/OBS 診断 → 1 回放送テスト）
 ./scripts/mac_quickstart.sh
 
-# ローカルLLM直付け常駐ループ（VOICEVOX + OBS WebSocket v5 + ブラウザソース内蔵サーバ）
 cargo build --release
-./target/release/nice_boat_period --air \
-  --llm-url http://192.168.50.185:8090/v1/chat/completions \
+
+# Lv.1: LLM なし・静的台本棚だけで 24h 最小運転
+./target/release/nice_boat_period --air --shelf-only \
+  --shelf /path/to/skits \
   --voicevox-url http://127.0.0.1:50021 \
   --obs-host 127.0.0.1 --obs-port 4455 \
+  --nice-boat-scene "暖房アニメ" \
+  --overlay-port 18765 \
+  --auto-recover
+
+# Lv.2: ローカルLLM直付け＋LLM障害時棚フォールバック＋退避シーン自動復帰
+./target/release/nice_boat_period --air \
+  --llm-url http://192.168.50.185:8090/v1/chat/completions \
+  --shelf /path/to/skits \
+  --voicevox-url http://127.0.0.1:50021 \
+  --obs-host 127.0.0.1 --obs-port 4455 \
+  --live-scene "LIVE" --nice-boat-scene "ナンセンスアニメ" \
   --overlay-port 18765 \
   --subtitle-json /tmp/nice_boat_sub.json \
+  --auto-recover \
   --interval-sec 5
 # OBS のブラウザソース URL に http://127.0.0.1:18765/ を指定（LIVE / BEEP / NICE_BOAT 自動切替）
 ```

@@ -241,6 +241,10 @@ impl BroadcastSwitcher {
         self.consecutive_blocks
     }
 
+    pub fn is_cooldown_locked(&self) -> bool {
+        self.consecutive_blocks >= self.config.cooldown_threshold
+    }
+
     /// Manually clear cooldown lock and return to LIVE.
     pub fn reset_to_live(&mut self) {
         self.consecutive_blocks = 0;

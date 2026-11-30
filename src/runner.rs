@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use crate::llm::{ask_chat, parse_dialogue_lines, ChatMessage, LlmConfig};
 use crate::obs::{ObsClient, ObsConfig};
 use crate::preferences::InputKind;
+use crate::shelf::SkitShelf;
 use crate::switcher::{AirAction, AirEvent, BroadcastState, BroadcastSwitcher, SwitcherConfig};
 use crate::tts::{synthesize_with_beeps, VoicevoxConfig};
 
@@ -299,6 +300,168 @@ impl BroadcastRunner {
         }
         Ok(reports)
     }
+
+    /// Play the next static `.txt` skit from `SkitShelf` through `step_event`.
+    /// Aborts the remaining batch immediately if any line triggers `BroadcastState::NiceBoat`.
+    pub fn step_from_shelf(&mut self, shelf: &mut SkitShelf) -> Result<(String, Vec<StepReport>), String> {
+        let Some(skit) = shelf.next_skit() else {
+            return Err("shelf_empty".to_string());
+        };
+        let mut reports = Vec::with_capacity(skit.lines.len());
+        for (speaker, text) in skit.lines {
+            let rep = self.step_event(&AirEvent {
+                speaker,
+                text,
+                kind: InputKind::Skit,
+            });
+            let hit_boat = rep.state == BroadcastState::NiceBoat;
+            reports.push(rep);
+            if hit_boat {
+                break;
+            }
+        }
+        Ok((skit.id, reports))
+    }
+
+    /// Switch OBS immediately to the configured shelter scene (`NICE_BOAT`, `暖房アニメ`, `ナンセンスアニメ`, etc.)
+    /// with a clean empty subtitle and 0 WAV bytes.
+    pub fn enter_nice_boat_shelter(&mut self, reason: &str) -> StepReport {
+        let scene = self.config.switcher.nice_boat_scene.clone();
+        let obs_switched = self.switch_obs_scene(&scene);
+        self.write_subtitle_json(BroadcastState::NiceBoat, "", "");
+        StepReport {
+            state: BroadcastState::NiceBoat,
+            scene,
+            speaker: String::new(),
+            subtitle: String::new(),
+            beep_hits: Vec::new(),
+            beep_ranges_ms: Vec::new(),
+            wav_bytes: 0,
+            obs_switched,
+            reason: reason.to_string(),
+        }
+    }
+
+    /// Probe configured downstream services for auto-recovery out of `NICE_BOAT`.
+    fn check_recovery_health(&self, require_llm: bool) -> bool {
+        if require_llm
+            && ask_chat(
+                &self.config.llm,
+                &[ChatMessage::user("OKとだけ返答して")],
+                16,
+                0.0,
+            )
+            .is_err()
+        {
+            return false;
+        }
+        if let Some(ref vv) = self.config.voicevox {
+            let ok = synthesize_with_beeps(vv, self.config.default_speaker_id, "てすと", &[])
+                .map(|r| r.wav.len() > 44)
+                .unwrap_or(false);
+            if !ok {
+                return false;
+            }
+        }
+        if let Some(ref obs_cfg) = self.config.obs {
+            if ObsClient::connect(obs_cfg).is_err() {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// 3-tier resilient broadcast cycle:
+    /// - When in `NICE_BOAT` (cooldown-locked or resting in shelter):
+    ///   if `auto_recover` is true and health probes pass, resets to `LIVE` and returns `RecoveredToLive`;
+    ///   otherwise stays safely in `NiceBoatShelter`.
+    /// - Tier 1 (if `messages` is `Some`): runs `step_from_llm`.
+    /// - Tier 2 (if LLM fails or `messages` is `None`, and `shelf` is `Some`): runs `step_from_shelf`.
+    /// - Tier 3 (no healthy content source): switches to `NiceBoatShelter`.
+    pub fn step_cycle_resilient(
+        &mut self,
+        messages: Option<&[ChatMessage]>,
+        shelf: Option<&mut SkitShelf>,
+        default_speaker: &str,
+        max_tokens: u32,
+        temperature: f32,
+        auto_recover: bool,
+    ) -> CycleOutcome {
+        if self.state() == BroadcastState::NiceBoat {
+            if auto_recover {
+                let require_llm = messages.is_some() && shelf.is_none();
+                if self.check_recovery_health(require_llm) {
+                    self.reset_to_live();
+                    let live_scene = self.config.switcher.live_scene.clone();
+                    let obs_switched = self.switch_obs_scene(&live_scene);
+                    self.write_subtitle_json(BroadcastState::Live, "", "");
+                    return CycleOutcome::RecoveredToLive {
+                        scene: live_scene,
+                        obs_switched,
+                    };
+                }
+                return CycleOutcome::NiceBoatShelter(
+                    self.enter_nice_boat_shelter("auto_recover_waiting"),
+                );
+            } else if self.switcher.is_cooldown_locked() {
+                return CycleOutcome::NiceBoatShelter(
+                    self.enter_nice_boat_shelter("cooldown_locked"),
+                );
+            }
+        }
+
+        if let Some(msgs) = messages {
+            match self.step_from_llm(msgs, default_speaker, max_tokens, temperature) {
+                Ok(reports) => return CycleOutcome::LlmLive(reports),
+                Err(llm_error) => {
+                    if let Some(sh) = shelf {
+                        if let Ok((skit_id, reports)) = self.step_from_shelf(sh) {
+                            return CycleOutcome::ShelfFallback {
+                                llm_error,
+                                skit_id,
+                                reports,
+                            };
+                        }
+                    }
+                    return CycleOutcome::NiceBoatShelter(
+                        self.enter_nice_boat_shelter(&format!("llm_down:{}", llm_error)),
+                    );
+                }
+            }
+        }
+
+        if let Some(sh) = shelf {
+            match self.step_from_shelf(sh) {
+                Ok((skit_id, reports)) => return CycleOutcome::ShelfOnly { skit_id, reports },
+                Err(err) => {
+                    return CycleOutcome::NiceBoatShelter(
+                        self.enter_nice_boat_shelter(&format!("shelf_error:{}", err)),
+                    );
+                }
+            }
+        }
+
+        CycleOutcome::NiceBoatShelter(self.enter_nice_boat_shelter("no_content_source"))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum CycleOutcome {
+    LlmLive(Vec<StepReport>),
+    ShelfFallback {
+        llm_error: String,
+        skit_id: String,
+        reports: Vec<StepReport>,
+    },
+    ShelfOnly {
+        skit_id: String,
+        reports: Vec<StepReport>,
+    },
+    NiceBoatShelter(StepReport),
+    RecoveredToLive {
+        scene: String,
+        obs_switched: bool,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -667,5 +830,133 @@ mod tests {
             *b ^= mask[i % 4];
         }
         String::from_utf8(payload).unwrap()
+    }
+
+    #[test]
+    fn resilient_cycle_falls_back_to_shelf_when_llm_down() {
+        use crate::shelf::parse_skit_txt;
+
+        // Bind then drop a listener to guarantee a refused local port
+        let dead_port = {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let mut runner = BroadcastRunner::new(RunnerConfig {
+            llm: LlmConfig {
+                url: format!("http://127.0.0.1:{}/v1/chat/completions", dead_port),
+                model: "dead".into(),
+                timeout_ms: 500,
+            },
+            switcher: SwitcherConfig {
+                live_scene: "LIVE".into(),
+                nice_boat_scene: "暖房アニメ".into(),
+                cooldown_threshold: 3,
+            },
+            ..RunnerConfig::default()
+        });
+        let skit = parse_skit_txt(
+            "sw_fallback_001",
+            "@title: テスト\nぬくみ: 今夜もぬるいね。\nロボ: 落とし前つけるのだ！\n",
+        )
+        .unwrap();
+        let mut shelf = SkitShelf::from_skits(vec![skit]);
+        let msgs = default_live_messages("テスト");
+
+        match runner.step_cycle_resilient(Some(&msgs), Some(&mut shelf), "ロボ", 64, 0.5, true) {
+            CycleOutcome::ShelfFallback {
+                skit_id, reports, ..
+            } => {
+                assert_eq!(skit_id, "sw_fallback_001");
+                assert_eq!(reports.len(), 2);
+                assert_eq!(reports[0].state, BroadcastState::Live);
+                assert_eq!(reports[1].state, BroadcastState::Beep);
+                assert_eq!(reports[1].subtitle, "■■■つけるのだ！");
+            }
+            other => panic!("expected ShelfFallback, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn resilient_cycle_enters_shelter_and_auto_recovers_from_cooldown() {
+        // 1. Mock healthy LLM for recovery check
+        let llm_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let llm_port = llm_listener.local_addr().unwrap().port();
+        let llm_thread = thread::spawn(move || {
+            let (mut stream, _) = llm_listener.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf);
+            let body = r#"{"choices":[{"message":{"content":"OK"}}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+        });
+
+        let mut runner = BroadcastRunner::new(RunnerConfig {
+            llm: LlmConfig {
+                url: format!("http://127.0.0.1:{}/v1/chat/completions", llm_port),
+                model: "test".into(),
+                timeout_ms: 2_000,
+            },
+            switcher: SwitcherConfig {
+                live_scene: "LIVE".into(),
+                nice_boat_scene: "ナンセンスアニメ".into(),
+                cooldown_threshold: 2,
+            },
+            ..RunnerConfig::default()
+        });
+
+        // Lock cooldown with 2 HardBan lines
+        for _ in 0..2 {
+            let rep = runner.step_event(&AirEvent {
+                speaker: "ロボ".into(),
+                text: "首を絞めるぞ".into(),
+                kind: InputKind::Skit,
+            });
+            assert_eq!(rep.state, BroadcastState::NiceBoat);
+            assert_eq!(rep.scene, "ナンセンスアニメ");
+        }
+        assert_eq!(runner.state(), BroadcastState::NiceBoat);
+
+        // With auto_recover=false, stays in shelter
+        let msgs = default_live_messages("復帰テスト");
+        match runner.step_cycle_resilient(Some(&msgs), None, "ロボ", 64, 0.5, false) {
+            CycleOutcome::NiceBoatShelter(rep) => {
+                assert_eq!(rep.scene, "ナンセンスアニメ");
+                assert_eq!(rep.reason, "cooldown_locked");
+            }
+            other => panic!("expected NiceBoatShelter, got {:?}", other),
+        }
+
+        // With auto_recover=true and healthy mock LLM, recovers cleanly to LIVE
+        match runner.step_cycle_resilient(Some(&msgs), None, "ロボ", 64, 0.5, true) {
+            CycleOutcome::RecoveredToLive { scene, .. } => {
+                assert_eq!(scene, "LIVE");
+                assert_eq!(runner.state(), BroadcastState::Live);
+            }
+            other => panic!("expected RecoveredToLive, got {:?}", other),
+        }
+        llm_thread.join().unwrap();
+    }
+
+    #[test]
+    fn resilient_cycle_shelf_only_mode() {
+        use crate::shelf::parse_skit_txt;
+
+        let mut runner = BroadcastRunner::new(RunnerConfig::default());
+        let skit = parse_skit_txt("sw_lv1", "ぬくみ: 棚だけで回せるのだ。").unwrap();
+        let mut shelf = SkitShelf::from_skits(vec![skit]);
+
+        match runner.step_cycle_resilient(None, Some(&mut shelf), "ロボ", 64, 0.5, true) {
+            CycleOutcome::ShelfOnly { skit_id, reports } => {
+                assert_eq!(skit_id, "sw_lv1");
+                assert_eq!(reports.len(), 1);
+                assert_eq!(reports[0].state, BroadcastState::Live);
+                assert_eq!(reports[0].speaker, "ぬくみ");
+            }
+            other => panic!("expected ShelfOnly, got {:?}", other),
+        }
     }
 }
