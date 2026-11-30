@@ -111,6 +111,7 @@ fn main() -> ExitCode {
     let mut shelf_history: Option<PathBuf> = None;
     let mut shelf_only = false;
     let mut auto_recover = false;
+    let mut no_comment_reply = false;
     let mut play_audio = true;
 
     let mut i = 0;
@@ -121,6 +122,7 @@ fn main() -> ExitCode {
             "--jsonl" => { jsonl_mode = true; i += 1; }
             "--once" => { once = true; i += 1; }
             "--no-play" => { play_audio = false; i += 1; }
+            "--no-comment-reply" => { no_comment_reply = true; i += 1; }
             "--shelf-only" => { shelf_only = true; i += 1; }
             "--auto-recover" => { auto_recover = true; i += 1; }
             "--shelf" if i + 1 < args.len() => { shelf_dir = Some(PathBuf::from(&args[i + 1])); i += 2; }
@@ -324,16 +326,22 @@ fn main() -> ExitCode {
         };
 
         loop {
-            // Drain up to 4 queued viewer comments per cycle through Preferences + Beep/NiceBoat gate
+            // Drain up to 4 queued viewer comments per cycle through Preferences + optional 1–2 line LLM reply
             let mut comment_hit_boat = false;
+            let use_llm_reply = !shelf_only && !no_comment_reply;
             for _ in 0..4 {
                 let next_c = comment_queue.lock().ok().and_then(|mut q| q.pop_front());
                 let Some((c_sp, c_tx)) = next_c else { break };
-                let rep = runner.step_viewer_comment(&c_sp, &c_tx);
-                let hit_boat = rep.state == BroadcastState::NiceBoat;
-                emit_report(&rep, "comment");
-                if hit_boat {
-                    comment_hit_boat = true;
+                let reps = runner.step_viewer_comment_with_reply(&c_sp, &c_tx, use_llm_reply);
+                for (idx, rep) in reps.iter().enumerate() {
+                    let src = if idx == 0 { "comment" } else { "comment_reply" };
+                    emit_report(rep, src);
+                    if rep.state == BroadcastState::NiceBoat {
+                        comment_hit_boat = true;
+                        break;
+                    }
+                }
+                if comment_hit_boat {
                     break;
                 }
             }
