@@ -9,3 +9,8 @@ work/air_log.jsonl
 work/now.txt
 work/.now.txt.tmp
 work/STOP
+work/deryou_state.json
+work/deryou_zh.json
+work/deryou_zh.txt
+work/.deryou_*
+*service_account*.json

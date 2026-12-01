@@ -65,6 +65,7 @@ main() {
   sync_live_assets "$repo_dir" "$live_work_dir"
 
   if [ "$deployed_sha" = "$head_sha" ] && [ -x "$bin_path" ]; then
+    run_deryou_tick "$repo_dir" "$live_work_dir"
     exit 0
   fi
 
@@ -105,6 +106,7 @@ main() {
 
   mkdir -p "$(dirname "$deployed_file")"
   printf "%s\n" "$head_sha" > "$deployed_file"
+  run_deryou_tick "$repo_dir" "$live_work_dir"
 }
 
 verify_tests() {
@@ -116,7 +118,20 @@ verify_tests() {
     if [ -f "scripts/yt_now_bridge.py" ]; then
       python3 scripts/yt_now_bridge.py --self-test >/dev/null
     fi
+    if [ -f "scripts/deryou_kritik.py" ]; then
+      python3 scripts/deryou_kritik.py --self-test >/dev/null
+    fi
   )
+}
+
+run_deryou_tick() {
+  local repo_dir="$1"
+  local live_work_dir="$2"
+  local script="$repo_dir/mini_bunshinkyoku/scripts/deryou_kritik.py"
+  [ -f "$script" ] || return 0
+  [ -f "$live_work_dir/air_log.jsonl" ] || return 0
+  [ ! -f "$live_work_dir/DERYOU_OFF" ] || return 0
+  python3 "$script" --work "$live_work_dir" --tick || true
 }
 
 sync_live_assets() {
@@ -193,7 +208,7 @@ PY
 
 secret_check_clean() {
   local range="$1"
-  if git diff "$range" | grep -iqE "(gh[opusr]_[0-9A-Za-z]{20,}|github_pat_[0-9A-Za-z_]{20,}|AIza[0-9A-Za-z_-]{20,}|\"server_password\"[[:space:]]*:[[:space:]]*\"[^\"]{4,}\")"; then
+  if git diff "$range" | grep -iqE "(gh[opusr]_[0-9A-Za-z]{20,}|github_pat_[0-9A-Za-z_]{20,}|AIza[0-9A-Za-z_-]{20,}|\"server_password\"[[:space:]]*:[[:space:]]*\"[^\"]{4,}\"|\"private_key\"[[:space:]]*:)"; then
     echo "[auto_sync] ABORT: potential secret detected in $range" >&2
     return 1
   fi
