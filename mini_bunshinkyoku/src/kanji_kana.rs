@@ -1,0 +1,400 @@
+//! Zero-dependency Kanji & number -> Hiragana reading converter for `tokiko` (`kuda`).
+//!
+//! - Pre-normalizes station beep words (`落とし前` -> `おとしまえ`, `スジを通す` -> `すじをとおす`, etc.)
+//!   so mora-span beep splicing never misses when kanji appears on the reading side.
+//! - Converts ASCII numbers (`0..=99999`) into Japanese hiragana readings (`37` -> `さんじゅうなな`).
+//! - On macOS, uses OS-native `CoreFoundation.framework` (`CFStringTokenizer` + `Latin-Hiragana`)
+//!   selectively on tokens containing CJK ideographs, preserving particles (`は`/`を`/`へ`) and punctuation.
+
+#[inline]
+pub fn contains_kanji(s: &str) -> bool {
+    s.chars().any(is_kanji_char)
+}
+
+#[inline]
+pub fn is_kanji_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{4E00}'..='\u{9FFF}'
+            | '\u{3400}'..='\u{4DBF}'
+            | '\u{F900}'..='\u{FAFF}'
+            | '々'
+            | '〆'
+            | 'ヵ'
+            | 'ヶ'
+    )
+}
+
+/// Convert arbitrary Japanese text (including kanji, katakana, and numbers) into `kuda`-ready kana,
+/// preserving punctuation (`、`, `。`, `！`, `？`, `ー`) and particle orthography.
+pub fn to_spoken_hiragana(input: &str) -> String {
+    if input.trim().is_empty() {
+        return String::new();
+    }
+    // 1. Deterministic pre-replacements for station beep phrases & common broadcast terms
+    let pre = input
+        .replace("落とし前", "おとしまえ")
+        .replace("おとし前", "おとしまえ")
+        .replace("スジを通す", "すじをとおす")
+        .replace("筋を通す", "すじをとおす")
+        .replace("すじを通す", "すじをとおす")
+        .replace("カチコミ", "かちこみ")
+        .replace("殴り込み", "かちこみ")
+        .replace("シノギ", "しのぎ")
+        .replace("文心局", "ぶんしんきょく")
+        .replace("OBS", "おーびーえす")
+        .replace("LLM", "えるえるえむ")
+        .replace("AI", "えーあい")
+        .replace("MV", "えむぶい")
+        .replace("TV", "てれび")
+        .replace("PC", "ぴーしー")
+        .replace("Rust", "らすと");
+
+    // 2. Expand ASCII integer runs into Japanese hiragana readings
+    let num_expanded = expand_ascii_numbers(&pre);
+
+    // 3. Convert any remaining CJK kanji tokens via OS tokenizer (macOS CoreFoundation)
+    let kanji_resolved = if contains_kanji(&num_expanded) {
+        convert_kanji_tokens(&num_expanded)
+    } else {
+        num_expanded
+    };
+
+    // 4. Normalize fullwidth katakana -> hiragana (preserving `ー`)
+    katakana_to_hiragana(&kanji_resolved)
+}
+
+fn katakana_to_hiragana(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if ('ァ'..='ヶ').contains(&c) {
+            out.push(char::from_u32((c as u32) - 0x60).unwrap_or(c));
+        } else if ('０'..='９').contains(&c) {
+            let d = (c as u32) - ('０' as u32);
+            out.push_str(digit_kana(d));
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn digit_kana(d: u32) -> &'static str {
+    match d {
+        0 => "ぜろ",
+        1 => "いち",
+        2 => "に",
+        3 => "さん",
+        4 => "よん",
+        5 => "ご",
+        6 => "ろく",
+        7 => "なな",
+        8 => "はち",
+        9 => "きゅう",
+        _ => "",
+    }
+}
+
+fn small_int_to_kana(mut n: u64) -> String {
+    if n == 0 {
+        return String::from("ぜろ");
+    }
+    let mut out = String::new();
+    if n >= 10_000 {
+        let man = n / 10_000;
+        n %= 10_000;
+        if man == 1 {
+            out.push_str("いちまん");
+        } else {
+            out.push_str(&small_int_to_kana(man));
+            out.push_str("まん");
+        }
+    }
+    if n >= 1_000 {
+        let sen = n / 1_000;
+        n %= 1_000;
+        match sen {
+            1 => out.push_str("せん"),
+            3 => out.push_str("さんぜん"),
+            8 => out.push_str("はっせん"),
+            d => {
+                out.push_str(digit_kana(d as u32));
+                out.push_str("せん");
+            }
+        }
+    }
+    if n >= 100 {
+        let hyaku = n / 100;
+        n %= 100;
+        match hyaku {
+            1 => out.push_str("ひゃく"),
+            3 => out.push_str("さんびゃく"),
+            6 => out.push_str("ろっぴゃく"),
+            8 => out.push_str("はっぴゃく"),
+            d => {
+                out.push_str(digit_kana(d as u32));
+                out.push_str("ひゃく");
+            }
+        }
+    }
+    if n >= 10 {
+        let ju = n / 10;
+        n %= 10;
+        if ju == 1 {
+            out.push_str("じゅう");
+        } else {
+            out.push_str(digit_kana(ju as u32));
+            out.push_str("じゅう");
+        }
+    }
+    if n > 0 {
+        out.push_str(digit_kana(n as u32));
+    }
+    out
+}
+
+fn expand_ascii_numbers(s: &str) -> String {
+    let normalized: String = s
+        .chars()
+        .map(|c| {
+            if ('０'..='９').contains(&c) {
+                char::from_u32((c as u32) - ('０' as u32) + ('0' as u32)).unwrap_or(c)
+            } else {
+                c
+            }
+        })
+        .collect();
+
+    let chars: Vec<char> = normalized.chars().collect();
+    let mut out = String::with_capacity(normalized.len());
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i].is_ascii_digit() {
+            let start = i;
+            while i < chars.len() && chars[i].is_ascii_digit() {
+                i += 1;
+            }
+            let len = i - start;
+            let slice: String = chars[start..i].iter().collect();
+            if len <= 5 {
+                if let Ok(val) = slice.parse::<u64>() {
+                    out.push_str(&small_int_to_kana(val));
+                    continue;
+                }
+            }
+            for ch in slice.chars() {
+                out.push_str(digit_kana((ch as u32) - ('0' as u32)));
+            }
+        } else {
+            out.push(chars[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+#[cfg(target_os = "macos")]
+fn convert_kanji_tokens(s: &str) -> String {
+    use std::ffi::c_void;
+    use std::ptr;
+
+    type CFIndex = isize;
+    type CFOptionFlags = usize;
+    type CFStringEncoding = u32;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CFRange {
+        location: CFIndex,
+        length: CFIndex,
+    }
+
+    const K_CF_STRING_ENCODING_UTF8: CFStringEncoding = 0x0800_0100;
+    const K_TOKEN_ATTR_LATIN: CFOptionFlags = 1usize << 16;
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFStringCreateWithBytes(
+            alloc: *const c_void,
+            bytes: *const u8,
+            num_bytes: CFIndex,
+            encoding: CFStringEncoding,
+            is_external_representation: u8,
+        ) -> *const c_void;
+        fn CFStringGetLength(the_string: *const c_void) -> CFIndex;
+        fn CFStringCreateMutableCopy(
+            alloc: *const c_void,
+            max_length: CFIndex,
+            the_string: *const c_void,
+        ) -> *mut c_void;
+        fn CFStringTransform(
+            string: *mut c_void,
+            range: *mut CFRange,
+            transform: *const c_void,
+            reverse: u8,
+        ) -> u8;
+        fn CFStringGetMaximumSizeForEncoding(
+            length: CFIndex,
+            encoding: CFStringEncoding,
+        ) -> CFIndex;
+        fn CFStringGetCString(
+            the_string: *const c_void,
+            buffer: *mut u8,
+            buffer_size: CFIndex,
+            encoding: CFStringEncoding,
+        ) -> u8;
+        fn CFStringTokenizerCreate(
+            alloc: *const c_void,
+            string: *const c_void,
+            range: CFRange,
+            options: CFOptionFlags,
+            locale: *const c_void,
+        ) -> *mut c_void;
+        fn CFStringTokenizerAdvanceToNextToken(tokenizer: *mut c_void) -> CFOptionFlags;
+        fn CFStringTokenizerGetCurrentTokenRange(tokenizer: *mut c_void) -> CFRange;
+        fn CFStringTokenizerCopyCurrentTokenAttribute(
+            tokenizer: *mut c_void,
+            attribute: CFOptionFlags,
+        ) -> *const c_void;
+        fn CFRelease(cf: *const c_void);
+    }
+
+    let u16_units: Vec<u16> = s.encode_utf16().collect();
+    if u16_units.is_empty() {
+        return String::new();
+    }
+
+    unsafe {
+        let cf_str = CFStringCreateWithBytes(
+            ptr::null(),
+            s.as_ptr(),
+            s.len() as CFIndex,
+            K_CF_STRING_ENCODING_UTF8,
+            0,
+        );
+        if cf_str.is_null() {
+            return s.to_string();
+        }
+
+        let transform_id = b"Latin-Hiragana";
+        let cf_transform = CFStringCreateWithBytes(
+            ptr::null(),
+            transform_id.as_ptr(),
+            transform_id.len() as CFIndex,
+            K_CF_STRING_ENCODING_UTF8,
+            0,
+        );
+        if cf_transform.is_null() {
+            CFRelease(cf_str);
+            return s.to_string();
+        }
+
+        let n16 = CFStringGetLength(cf_str);
+        let tok = CFStringTokenizerCreate(
+            ptr::null(),
+            cf_str,
+            CFRange {
+                location: 0,
+                length: n16,
+            },
+            0,
+            ptr::null(),
+        );
+        if tok.is_null() {
+            CFRelease(cf_transform);
+            CFRelease(cf_str);
+            return s.to_string();
+        }
+
+        let mut out = String::with_capacity(s.len() * 2);
+        let mut cursor: usize = 0;
+
+        while CFStringTokenizerAdvanceToNextToken(tok) != 0 {
+            let r = CFStringTokenizerGetCurrentTokenRange(tok);
+            if r.location < 0 || r.length <= 0 {
+                continue;
+            }
+            let start = (r.location as usize).min(u16_units.len());
+            let end = (start + (r.length as usize)).min(u16_units.len());
+            if start > cursor {
+                out.push_str(&String::from_utf16_lossy(&u16_units[cursor..start]));
+            }
+            let orig_tok = String::from_utf16_lossy(&u16_units[start..end]);
+            if contains_kanji(&orig_tok) {
+                let latin = CFStringTokenizerCopyCurrentTokenAttribute(tok, K_TOKEN_ATTR_LATIN);
+                if !latin.is_null() {
+                    let mutable = CFStringCreateMutableCopy(ptr::null(), 0, latin);
+                    let mut converted = None;
+                    if !mutable.is_null() {
+                        if CFStringTransform(mutable, ptr::null_mut(), cf_transform, 0) != 0 {
+                            let mlen = CFStringGetLength(mutable);
+                            let cap =
+                                (CFStringGetMaximumSizeForEncoding(mlen, K_CF_STRING_ENCODING_UTF8)
+                                    as usize)
+                                    .saturating_add(4);
+                            let mut buf = vec![0u8; cap];
+                            if CFStringGetCString(
+                                mutable,
+                                buf.as_mut_ptr(),
+                                cap as CFIndex,
+                                K_CF_STRING_ENCODING_UTF8,
+                            ) != 0
+                            {
+                                let nul = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+                                if let Ok(hira) = std::str::from_utf8(&buf[..nul]) {
+                                    converted = Some(hira.to_string());
+                                }
+                            }
+                        }
+                        CFRelease(mutable);
+                    }
+                    CFRelease(latin);
+                    out.push_str(converted.as_deref().unwrap_or(&orig_tok));
+                } else {
+                    out.push_str(&orig_tok);
+                }
+            } else {
+                out.push_str(&orig_tok);
+            }
+            cursor = end;
+        }
+
+        if cursor < u16_units.len() {
+            out.push_str(&String::from_utf16_lossy(&u16_units[cursor..]));
+        }
+
+        CFRelease(tok);
+        CFRelease(cf_transform);
+        CFRelease(cf_str);
+        out
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn convert_kanji_tokens(s: &str) -> String {
+    s.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn converts_numbers_beep_words_and_katakana() {
+        let out = to_spoken_hiragana("ロボが37度で落とし前をつけるのだ！");
+        assert!(out.contains("さんじゅうなな"));
+        assert!(out.contains("おとしまえ"));
+        assert!(!out.contains("ロボ"));
+        assert!(out.contains("ろぼ"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_corefoundation_converts_kanji_and_preserves_particles() {
+        let out = to_spoken_hiragana("初見です！さっきの影絵、二十七回やったのだ。");
+        assert!(!contains_kanji(&out), "leftover kanji in: {}", out);
+        assert!(out.contains("しょけんです！"));
+        assert!(out.contains("さっきのかげえ、"));
+        assert!(out.contains("やったのだ。"));
+    }
+}

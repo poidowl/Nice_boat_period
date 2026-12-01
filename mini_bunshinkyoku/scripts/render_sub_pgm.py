@@ -90,12 +90,13 @@ def render_with_macos_jxa(speaker: str, subtitle: str, state: str, out_ppm: str)
         return False
     png_tmp = out_ppm + ".tmp.png"
     jxa = r"""
+ObjC.import('Foundation');
 ObjC.import('AppKit');
 const args = $.NSProcessInfo.processInfo.arguments;
-const spk = ObjC.unwrap(args.objectAtIndex(4));
-const sub = ObjC.unwrap(args.objectAtIndex(5));
-const st  = ObjC.unwrap(args.objectAtIndex(6));
-const out = ObjC.unwrap(args.objectAtIndex(7));
+const spk = ObjC.unwrap(args.objectAtIndex(5));
+const sub = ObjC.unwrap(args.objectAtIndex(6));
+const st  = ObjC.unwrap(args.objectAtIndex(7));
+const out = ObjC.unwrap(args.objectAtIndex(8));
 const W = 1088, H = 148;
 const rep = $.NSBitmapImageRep.alloc.initWithBitmapDataPlanesPixelsWidePixelsHighBitsPerSampleSamplesPerPixelHasAlphaIsPlanarColorSpaceNameBytesPerRowBitsPerPixel(
   null, W, H, 8, 4, true, false, $.NSCalibratedRGBColorSpace, 0, 0
@@ -106,30 +107,20 @@ $.NSColor.blackColor.setFill;
 $.NSBezierPath.fillRect($.NSMakeRect(0, 0, W, H));
 const isBeep = (st === 'BEEP');
 const spkFont = $.NSFont.boldSystemFontOfSize(22);
-const subFont = $.NSFont.boldSystemFontOfSize(33);
+const subFont = $.NSFont.boldSystemFontOfSize(32);
 const spkCol = isBeep
   ? $.NSColor.colorWithCalibratedRedGreenBlueAlpha(1.0, 0.77, 0.24, 1.0)
   : (spk.indexOf('ぬくみ') >= 0
       ? $.NSColor.colorWithCalibratedRedGreenBlueAlpha(1.0, 0.62, 0.59, 1.0)
       : $.NSColor.colorWithCalibratedRedGreenBlueAlpha(0.61, 0.91, 1.0, 1.0));
-const subCol = $.NSColor.colorWithCalibratedRedGreenBlueAlpha(0.97, 0.98, 0.99, 1.0);
-const maskCol = $.NSColor.colorWithCalibratedRedGreenBlueAlpha(0.98, 0.75, 0.14, 1.0);
+const subCol = isBeep
+  ? $.NSColor.colorWithCalibratedRedGreenBlueAlpha(0.99, 0.88, 0.45, 1.0)
+  : $.NSColor.colorWithCalibratedRedGreenBlueAlpha(0.97, 0.98, 0.99, 1.0);
 const badgeLabel = isBeep ? '  [BEEP]' : '  [LIVE]';
-const d1 = $.NSDictionary.dictionaryWithObjectsForKeys([spkFont, spkCol], [$.NSFontAttributeName, $.NSForegroundColorAttributeName]);
-$.NSString.stringWithString(spk + badgeLabel).drawAtPointWithAttributes($.NSMakePoint(28, 106), d1);
-
-const attrSub = $.NSMutableAttributedString.alloc.initWithStringAttributes(
-  sub,
-  $.NSDictionary.dictionaryWithObjectsForKeys([subFont, subCol], [$.NSFontAttributeName, $.NSForegroundColorAttributeName])
-);
-let searchIdx = 0;
-while (true) {
-  const pos = sub.indexOf('■■■', searchIdx);
-  if (pos < 0) break;
-  attrSub.addAttributeValueRange($.NSForegroundColorAttributeName, maskCol, $.NSMakeRange(pos, 3));
-  searchIdx = pos + 3;
-}
-attrSub.drawInRect($.NSMakeRect(28, 10, W - 56, 88));
+const d1 = $({'NSFont': spkFont, 'NSColor': spkCol});
+$.NSString.stringWithString(spk + badgeLabel).drawAtPointWithAttributes($.NSMakePoint(28, 108), d1);
+const d2 = $({'NSFont': subFont, 'NSColor': subCol});
+$.NSString.stringWithString(sub).drawInRectWithAttributes($.NSMakeRect(28, 10, W - 56, 90), d2);
 $.NSGraphicsContext.restoreGraphicsState;
 const png = rep.representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $.NSDictionary.dictionary);
 png.writeToFileAtomically(out, true);

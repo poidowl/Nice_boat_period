@@ -394,16 +394,34 @@ pub fn mask_subtitle(text: &str, beep_labels: &[&'static str]) -> String {
     out
 }
 
-/// Split `"字幕用の漢字文｜ひらがな読み"` (supports `|` or `｜`).
+/// Split `"字幕用の漢字文｜ひらがな読み"` (supports `|` or `｜`), and ensure the spoken
+/// side is converted into phonetic hiragana via `kanji_kana::to_spoken_hiragana` so
+/// kanji-only skits, numbers, and imperfect LLM outputs never bypass the fuse or miss beep spans.
 pub fn split_display_and_kana(raw: &str) -> (String, String) {
-    if let Some((disp, kana)) = raw.split_once('｜').or_else(|| raw.split_once('|')) {
-        let d = disp.trim();
-        let k = kana.trim();
-        (d.to_string(), if k.is_empty() { d.to_string() } else { k.to_string() })
+    let (disp, raw_kana) = if let Some((d, k)) = raw.split_once('｜').or_else(|| raw.split_once('|')) {
+        let d_trim = d.trim();
+        let k_trim = k.trim();
+        (
+            d_trim.to_string(),
+            if k_trim.is_empty() {
+                d_trim.to_string()
+            } else {
+                k_trim.to_string()
+            },
+        )
     } else {
         let t = raw.trim().to_string();
         (t.clone(), t)
-    }
+    };
+    let resolved_kana = crate::kanji_kana::to_spoken_hiragana(&raw_kana);
+    (
+        disp,
+        if resolved_kana.trim().is_empty() {
+            raw_kana
+        } else {
+            resolved_kana
+        },
+    )
 }
 
 /// Gate an incoming line:

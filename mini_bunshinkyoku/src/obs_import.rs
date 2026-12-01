@@ -104,6 +104,24 @@ impl RtmpEndpoint {
         let key_part = &after_scheme[last_slash + 1..];
         Self::from_server_and_key(server_part, key_part, None)
     }
+
+    /// Upgrade plaintext YouTube RTMP (`rtmp://*.rtmp.youtube.com:1935/...`) to encrypted RTMPS (`:443`)
+    /// so `LocalRtmpRelay` + `openssl s_client` always protects the stream key on the wire.
+    pub fn upgrade_youtube_tls(mut self) -> Self {
+        if !self.tls && self.host.to_ascii_lowercase().ends_with(".rtmp.youtube.com") {
+            self.tls = true;
+            if self.port == 1935 {
+                self.port = 443;
+            }
+        }
+        self
+    }
+
+    /// Public `tcUrl` (`rtmp(s)://host:port/app`) safe to pass to `ffmpeg -rtmp_tcurl` (contains zero key).
+    pub fn public_tcurl(&self) -> String {
+        let scheme = if self.tls { "rtmps" } else { "rtmp" };
+        format!("{}://{}:{}/{}", scheme, self.host, self.port, self.app)
+    }
 }
 
 fn parse_host_port(host_port: &str, default_port: u16) -> Result<(String, u16), String> {
@@ -141,7 +159,12 @@ pub fn ensure_obs_not_running() -> Result<(), String> {
 
 pub fn is_obs_process_running() -> bool {
     // On macOS `/Applications/OBS.app/Contents/MacOS/OBS` has process name `OBS`; on Linux `obs`.
-    if let Ok(st) = Command::new("pgrep").args(["-ix", "obs"]).status() {
+    if let Ok(st) = Command::new("pgrep")
+        .args(["-ix", "obs"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+    {
         if st.success() {
             return true;
         }

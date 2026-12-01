@@ -42,6 +42,7 @@ struct ActiveClip {
 struct SharedQueue {
     mode: AirState,
     nice_boat_reason: Option<String>,
+    nice_boat_since: Option<Instant>,
     queue: VecDeque<Utterance>,
     current: Option<ActiveClip>,
     stop_stream: bool,
@@ -141,8 +142,10 @@ impl AirEngine {
                 cmd.args(["-movflags", "+faststart"]).arg(path);
             }
             AirTarget::ZeroKeyRtmp(endpoint) => {
+                let tcurl = endpoint.public_tcurl();
                 let r = LocalRtmpRelay::spawn(endpoint)?;
-                cmd.args(["-f", "flv"]).arg(r.local_ffmpeg_url());
+                cmd.args(["-rtmp_tcurl", &tcurl, "-f", "flv"])
+                    .arg(r.local_ffmpeg_url());
                 relay = Some(r);
             }
         }
@@ -189,6 +192,7 @@ impl AirEngine {
         let shared = Arc::new(Mutex::new(SharedQueue {
             mode: AirState::Live,
             nice_boat_reason: None,
+            nice_boat_since: None,
             queue: VecDeque::new(),
             current: None,
             stop_stream: false,
@@ -324,6 +328,7 @@ impl AirEngine {
         let mut st = self.shared.lock().unwrap();
         st.mode = AirState::NiceBoat;
         st.nice_boat_reason = Some(reason.to_string());
+        st.nice_boat_since = Some(Instant::now());
         st.current = None;
         st.queue.clear();
     }
@@ -336,9 +341,30 @@ impl AirEngine {
         {
             st.mode = AirState::Live;
             st.nice_boat_reason = None;
+            st.nice_boat_since = None;
             return true;
         }
         false
+    }
+
+    /// Auto-recover to `LIVE` once `cooldown` has elapsed for non-manual `NICE_BOAT` triggers.
+    pub fn recover_after_cooldown(&self, cooldown: Duration) -> Option<String> {
+        let mut st = self.shared.lock().unwrap();
+        if st.mode != AirState::NiceBoat {
+            return None;
+        }
+        if st.nice_boat_reason.as_deref() == Some("manual_stop_file") {
+            return None;
+        }
+        if let Some(since) = st.nice_boat_since {
+            if since.elapsed() >= cooldown {
+                let prev = st.nice_boat_reason.take().unwrap_or_default();
+                st.mode = AirState::Live;
+                st.nice_boat_since = None;
+                return Some(prev);
+            }
+        }
+        None
     }
 
     pub fn shutdown(mut self) {
