@@ -267,7 +267,7 @@ fn pump_client_to_upstream<W: Write>(
                         work.drain(..flush_len);
                     }
                     if !work.is_empty() {
-                        let _ = client_read.set_read_timeout(Some(Duration::from_millis(8)));
+                        let _ = client_read.set_read_timeout(Some(Duration::from_millis(500)));
                         timeout_armed = true;
                     }
                 } else {
@@ -392,18 +392,19 @@ mod tests {
 
         let mut client = TcpStream::connect(relay_addr).unwrap();
         client.set_nodelay(true).unwrap();
-        // Second connection attempt to the ephemeral port must fail (listener already dropped)
-        thread::sleep(Duration::from_millis(30));
-        assert!(TcpStream::connect(relay_addr).is_err());
 
         // Send 3073-byte C0+C1+C2 handshake
         client.write_all(&vec![0x03u8; RTMP_HANDSHAKE_BYTES]).unwrap();
-        // Send connect("live2") and wait for server reply (proves zero holdback deadlock!)
+        // Send connect("live2") and wait for server reply (proves zero holdback deadlock
+        // AND causally guarantees worker has already executed accept() + drop(listener)!)
         client.write_all(b"AMF0:connect:live2").unwrap();
         client.flush().unwrap();
         let mut ack = [0u8; 64];
         let a1 = client.read(&mut ack).unwrap();
         assert_eq!(&ack[..a1], b"_result_connect_ok");
+
+        // Second connection attempt to the ephemeral port must fail now that listener is dropped
+        assert!(TcpStream::connect(relay_addr).is_err());
 
         // Send releaseStream + FCPublish + createStream
         let cmd2 = format!("releaseStream({})|FCPublish({})|createStream", dummy_key, dummy_key);
@@ -418,7 +419,7 @@ mod tests {
         let part_b = format!("{},live)|FLV_MEDIA_DATA", &dummy_key[split_at..]);
         client.write_all(part_a.as_bytes()).unwrap();
         client.flush().unwrap();
-        thread::sleep(Duration::from_millis(2));
+        thread::sleep(Duration::from_millis(5));
         client.write_all(part_b.as_bytes()).unwrap();
         client.flush().unwrap();
         drop(client);

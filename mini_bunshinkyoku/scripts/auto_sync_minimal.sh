@@ -114,12 +114,13 @@ reload_running_mini() {
 import os, signal, subprocess
 
 pids = set()
-for cmd in (["pgrep", "-x", "mini_bunshinkyoku"], ["pgrep", "-f", "/mini_bunshinkyoku([[:space:]]|$)"]):
-    out = subprocess.run(cmd, capture_output=True, text=True)
-    for line in out.stdout.splitlines():
-        s = line.strip()
-        if s.isdigit():
-            pids.add(int(s))
+out = subprocess.run(["ps", "-ax", "-o", "pid=,comm="], capture_output=True, text=True)
+for line in out.stdout.splitlines():
+    parts = line.strip().split(None, 1)
+    if len(parts) == 2 and parts[0].isdigit():
+        base = os.path.basename(parts[1])
+        if base.startswith("mini_bunshinkyok"):
+            pids.add(int(parts[0]))
 
 pids.discard(os.getpid())
 for pid in sorted(pids):
