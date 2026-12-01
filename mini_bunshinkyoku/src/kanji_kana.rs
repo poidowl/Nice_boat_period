@@ -41,14 +41,32 @@ pub fn to_spoken_hiragana(input: &str) -> String {
         .replace("カチコミ", "かちこみ")
         .replace("殴り込み", "かちこみ")
         .replace("シノギ", "しのぎ")
+        .replace("ロボアンカ", "ろぼあんか")
         .replace("文心局", "ぶんしんきょく")
+        .replace("Wi-Fi", "わいふぁい")
+        .replace("YouTube", "ゆーちゅーぶ")
         .replace("OBS", "おーびーえす")
+        .replace("CPU", "しーぴーゆー")
+        .replace("GPU", "じーぴーゆー")
+        .replace("USB", "ゆーえすびー")
+        .replace("SNS", "えすえぬえす")
+        .replace("BGM", "びーじーえむ")
         .replace("LLM", "えるえるえむ")
+        .replace("Hz", "へるつ")
+        .replace("GB", "ぎがばいと")
+        .replace("MB", "めがばいと")
         .replace("AI", "えーあい")
         .replace("MV", "えむぶい")
         .replace("TV", "てれび")
         .replace("PC", "ぴーしー")
-        .replace("Rust", "らすと");
+        .replace("CM", "しーえむ")
+        .replace("SE", "えすいー")
+        .replace("OK", "おっけー")
+        .replace("NG", "えぬじー")
+        .replace("Rust", "らすと")
+        .replace('%', "ぱーせんと")
+        .replace('％', "ぱーせんと")
+        .replace('℃', "ど");
 
     // 2. Expand ASCII integer runs into Japanese hiragana readings
     let num_expanded = expand_ascii_numbers(&pre);

@@ -115,12 +115,20 @@ impl AirEngine {
             cmd.args([
                 "-c:v",
                 "h264_videotoolbox",
+                "-realtime",
+                "1",
+                "-prio_speed",
+                "1",
+                "-bf",
+                "0",
+                "-constant_bit_rate",
+                "1",
                 "-b:v",
-                "3500k",
+                "2500k",
                 "-maxrate",
-                "4000k",
+                "2500k",
                 "-bufsize",
-                "7000k",
+                "5000k",
             ]);
         } else {
             cmd.args([

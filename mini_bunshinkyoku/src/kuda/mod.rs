@@ -137,6 +137,23 @@ pub fn synth_utterance_pcm(
         }
     }
 
+    // Trim excess leading dead silence beyond 40ms so voice & lip-sync start on the exact frame
+    // the subtitle card appears, keeping `beep_ranges` shifted by the exact trimmed duration.
+    let first_sound = pcm.iter().position(|&s| s.unsigned_abs() > 24).unwrap_or(0);
+    let keep_lead = ((out.sr as usize) * 40) / 1000;
+    if first_sound > keep_lead {
+        let trim_samples = first_sound - keep_lead;
+        let trim_ms = ((trim_samples as u64) * 1000 / (out.sr as u64)) as u32;
+        let can_trim = beep_ranges.iter().all(|&(s, _)| s >= trim_ms);
+        if can_trim {
+            pcm.drain(..trim_samples);
+            for (s, e) in &mut beep_ranges {
+                *s -= trim_ms;
+                *e = e.saturating_sub(trim_ms).max(*s + 1);
+            }
+        }
+    }
+
     Ok((out.sr, pcm, beep_ranges))
 }
 
