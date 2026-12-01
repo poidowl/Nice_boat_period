@@ -138,7 +138,7 @@ for pid in sorted(pids):
 
 secret_check_clean() {
   local range="$1"
-  if git diff "$range" | grep -iqE "(gh[opusr]_[0-9A-Za-z]{20,}|github_pat_[0-9A-Za-z_]{20,}|AIza[0-9A-Zaz0-9_-]{20,}|\"server_password\"[[:space:]]*:[[:space:]]*\"[^\"]{4,}\")"; then
+  if git diff "$range" | grep -iqE "(gh[opusr]_[0-9A-Za-z]{20,}|github_pat_[0-9A-Za-z_]{20,}|AIza[0-9A-Za-z_-]{20,}|\"server_password\"[[:space:]]*:[[:space:]]*\"[^\"]{4,}\")"; then
     echo "[auto_sync] ABORT: potential secret detected in $range" >&2
     return 1
   fi
