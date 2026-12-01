@@ -33,6 +33,18 @@ if [ "$LOCAL_SHA" = "$REMOTE_SHA" ]; then
 fi
 
 reload_running_mini() {
+  local old_sha="${1:-}"
+  local new_sha="${2:-}"
+  if [ -n "$old_sha" ] && [ -n "$new_sha" ]; then
+    if git diff --name-only "$old_sha" "$new_sha" | grep -q "mini_bunshinkyoku/work/voices.json.example"; then
+      cp -f "$REPO_DIR/mini_bunshinkyoku/work/voices.json.example" "$HOME/nukumi_mac_sozai/mini_live_work/voices.json"
+      echo "[auto_sync] synced updated voices.json.example -> mini_live_work/voices.json"
+    fi
+    if git diff --name-only "$old_sha" "$new_sha" | grep -q "mini_bunshinkyoku/scripts/yt_now_bridge.py"; then
+      pkill -TERM -f "scripts/yt_now_bridge.py" 2>/dev/null || true
+      echo "[auto_sync] signaled yt_now_bridge.py for reload"
+    fi
+  fi
   python3 -c '
 import os, signal, subprocess
 out = subprocess.run(["pgrep", "-x", "mini_bunshinkyoku"], capture_output=True, text=True)
@@ -68,7 +80,7 @@ if git merge-base --is-ancestor "$LOCAL_SHA" "$REMOTE_SHA"; then
     cargo build --release --quiet
     rm -f Cargo.lock
   )
-  reload_running_mini
+  reload_running_mini "$LOCAL_SHA" "$REMOTE_SHA"
   echo "[auto_sync] hot-reloaded $REMOTE_SHA"
   exit 0
 fi
@@ -96,5 +108,5 @@ fi
 )
 secret_check_clean "origin/$BRANCH..HEAD"
 git push origin "$BRANCH"
-reload_running_mini
+reload_running_mini "$LOCAL_SHA" "$(git rev-parse HEAD)"
 echo "[auto_sync] rebased, pushed, and hot-reloaded $(git rev-parse --short HEAD)"
