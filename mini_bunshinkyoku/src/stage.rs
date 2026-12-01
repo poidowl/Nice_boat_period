@@ -206,6 +206,30 @@ pub fn render_frame(
     let rm_h = if robo_active { 6 + (mouth_open * 24.0) as i32 } else { 6 };
     fill_rect(buf, rx - 38, ry + 18, 76, rm_h, [250, 204, 21], 255);
 
+    let led_col = if state == AirState::Beep { [251, 191, 36] } else { [56, 189, 248] };
+    fill_rect(buf, rx - 98, ry - 40, 12, 70, [36, 78, 96], 255);
+    fill_rect(buf, rx + 86, ry - 40, 12, 70, [36, 78, 96], 255);
+    for k in 0..3 {
+        fill_circle(buf, rx - 92, ry - 26 + k * 20, 3, [103, 232, 249], 255);
+        fill_circle(buf, rx + 92, ry - 26 + k * 20, 3, [103, 232, 249], 255);
+    }
+    fill_rect(buf, rx - 52, ry - 74, 104, 4, [18, 28, 42], 255);
+    for k in 0..3 {
+        fill_circle(buf, rx - 20 + k * 20, ry - 72, 3, led_col, 255);
+    }
+    fill_rect(buf, rx - 30, ry + 66, 60, 20, [30, 60, 78], 255);
+    fill_rect(buf, rx - 46, ry + 100, 92, 40, [18, 28, 42], 255);
+    for k in 0..4 {
+        let h = if robo_active {
+            6 + (((frame_idx / 4) as i32 + k * 7) % 14)
+        } else {
+            6
+        };
+        fill_rect(buf, rx - 36 + k * 22, ry + 132 - h, 12, h, led_col, 255);
+    }
+    fill_rect(buf, rx + 28, ry - 116, 4, 34, [148, 163, 184], 255);
+    fill_circle(buf, rx + 30, ry - 122, 6, [250, 204, 21], 255);
+
     let (badge_bg, badge_txt) = if state == AirState::Beep {
         ([217, 119, 6], "BEEP")
     } else {
