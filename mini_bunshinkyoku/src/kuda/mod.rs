@@ -27,10 +27,25 @@ pub struct VoiceBank {
 impl VoiceBank {
     /// Load speaker presets from `voices.json` if present. Missing or unreadable file returns defaults.
     pub fn load_optional(path: &Path) -> Self {
-        let Ok(raw) = fs::read_to_string(path) else {
-            return Self::default();
-        };
-        Self::from_json_str(&raw)
+        Self::load_layered(&[path])
+    }
+
+    /// Layer multiple JSON preset files in order (later files override earlier ones).
+    pub fn load_layered(paths: &[&Path]) -> Self {
+        let mut overrides: HashMap<String, KudaOptions> = HashMap::new();
+        for p in paths {
+            let Ok(raw) = fs::read_to_string(p) else {
+                continue;
+            };
+            for (speaker, obj_str) in split_top_level_json_objects(&raw) {
+                let mut base = overrides
+                    .remove(&speaker)
+                    .unwrap_or_else(|| default_speaker_options(&speaker));
+                apply_voice_json_fields(&mut base, &obj_str);
+                overrides.insert(speaker, base);
+            }
+        }
+        Self { overrides }
     }
 
     pub fn from_json_str(raw: &str) -> Self {

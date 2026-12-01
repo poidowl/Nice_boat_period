@@ -44,6 +44,7 @@ const LIVE_TOPICS: &[&str] = &[
 ];
 
 struct Config {
+    repo_dir: PathBuf,
     work_dir: PathBuf,
     scripts_dir: PathBuf,
     shelf_dir: PathBuf,
@@ -57,9 +58,26 @@ struct Config {
     realtime: bool,
 }
 
+fn resolve_repo_dir() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        // `.../mini_bunshinkyoku/target/{release,debug}/mini_bunshinkyoku`
+        if let Some(root) = exe.parent().and_then(|p| p.parent()).and_then(|p| p.parent()) {
+            if root.join("Cargo.toml").is_file() {
+                return root.to_path_buf();
+            }
+        }
+    }
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    if manifest.is_dir() {
+        return manifest;
+    }
+    PathBuf::from(".")
+}
+
 fn parse_args() -> Result<Config, String> {
+    let repo_dir = resolve_repo_dir();
     let mut work_dir = PathBuf::from("./work");
-    let mut scripts_dir = PathBuf::from("./scripts");
+    let mut scripts_dir_override: Option<PathBuf> = None;
     let mut shelf_dir_override: Option<PathBuf> = None;
     let mut shelf_history: Option<PathBuf> = None;
     let mut out_mp4 = PathBuf::from("./work/air_preview.mp4");
@@ -85,7 +103,7 @@ fn parse_args() -> Result<Config, String> {
             }
             "--scripts" => {
                 if let Some(v) = args.next() {
-                    scripts_dir = PathBuf::from(v);
+                    scripts_dir_override = Some(PathBuf::from(v));
                 }
             }
             "--shelf-dir" | "--shelf" => {
@@ -200,9 +218,23 @@ fn parse_args() -> Result<Config, String> {
         }
     };
 
+    let scripts_dir = match scripts_dir_override {
+        Some(p) if p.join("render_sub_pgm.py").is_file() => p,
+        Some(p) if repo_dir.join("scripts/render_sub_pgm.py").is_file() => repo_dir.join("scripts"),
+        Some(p) => p,
+        None => {
+            let local = PathBuf::from("./scripts");
+            if local.join("render_sub_pgm.py").is_file() {
+                local
+            } else {
+                repo_dir.join("scripts")
+            }
+        }
+    };
     let shelf_dir = shelf_dir_override.unwrap_or_else(|| work_dir.join("shelf"));
 
     Ok(Config {
+        repo_dir,
         work_dir,
         scripts_dir,
         shelf_dir,
@@ -553,15 +585,35 @@ fn synth_utterance(
     })
 }
 
+fn load_live_topics(repo_dir: &Path, work_dir: &Path) -> Vec<String> {
+    for p in [work_dir.join("topics.txt"), repo_dir.join("work/topics.txt")] {
+        if let Ok(raw) = fs::read_to_string(&p) {
+            let items: Vec<String> = raw
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                .map(String::from)
+                .collect();
+            if !items.is_empty() {
+                return items;
+            }
+        }
+    }
+    LIVE_TOPICS.iter().map(|&s| s.to_string()).collect()
+}
+
 fn spawn_llm_prefetcher(
     llm_url: String,
     llm_model: String,
+    repo_dir: PathBuf,
+    work_dir: PathBuf,
 ) -> mpsc::Receiver<Vec<(String, String)>> {
     let (tx, rx) = mpsc::sync_channel::<Vec<(String, String)>>(1);
     thread::spawn(move || {
         let mut turn = 0usize;
         loop {
-            let topic = LIVE_TOPICS[turn % LIVE_TOPICS.len()];
+            let topics = load_live_topics(&repo_dir, &work_dir);
+            let topic = &topics[turn % topics.len()];
             turn = turn.wrapping_add(1);
             match fetch_llm_beat(&llm_url, &llm_model, topic, None) {
                 Some(lines) => {
@@ -593,7 +645,12 @@ fn main() {
             process::exit(1);
         });
 
-    let mut shelf = match SkitShelf::load_dir(&cfg.shelf_dir) {
+    let shelf_dirs = vec![
+        cfg.repo_dir.join("work/shelf"),
+        cfg.repo_dir.join("skits"),
+        cfg.shelf_dir.clone(),
+    ];
+    let mut shelf = match SkitShelf::load_dirs(&shelf_dirs) {
         Ok(mut sh) => {
             let seed = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -604,7 +661,7 @@ fn main() {
                 sh = sh.with_history_file(hp.clone());
             }
             eprintln!(
-                "[mini_bunshinkyoku] shelf loaded: {} skits from {}",
+                "[mini_bunshinkyoku] shelf loaded: {} skits (repo + {})",
                 sh.len(),
                 cfg.shelf_dir.display()
             );
@@ -616,10 +673,14 @@ fn main() {
         }
     };
 
-    let llm_prefetch_rx = cfg
-        .llm_url
-        .as_ref()
-        .map(|u| spawn_llm_prefetcher(u.clone(), cfg.llm_model.clone()));
+    let llm_prefetch_rx = cfg.llm_url.as_ref().map(|u| {
+        spawn_llm_prefetcher(
+            u.clone(),
+            cfg.llm_model.clone(),
+            cfg.repo_dir.clone(),
+            cfg.work_dir.clone(),
+        )
+    });
 
     let mut pending: VecDeque<(String, String, InputSource, &'static str)> = VecDeque::new();
     let cooldown = Duration::from_secs(cfg.auto_recover_sec.max(2));
@@ -636,8 +697,9 @@ fn main() {
             break;
         }
 
-        let stop_path = cfg.work_dir.join("STOP");
-        if stop_path.exists() {
+        let stop_active =
+            cfg.work_dir.join("STOP").exists() || cfg.repo_dir.join("work/STOP").exists();
+        if stop_active {
             let (mode, reason) = engine.current_mode();
             if mode != AirState::NiceBoat || reason.as_deref() != Some("manual_stop_file") {
                 pending.clear();
@@ -715,11 +777,17 @@ fn main() {
                     }
                     if pending.is_empty() {
                         if let Some(ref mut sh) = shelf {
+                            let added = sh.refresh_new_files();
+                            if added > 0 {
+                                eprintln!("[mini_bunshinkyoku] hot-loaded {} new shelf skit(s)", added);
+                            }
                             if let Some(skit) = sh.next_skit() {
                                 for (s, r) in skit.lines {
                                     pending.push_back((s, r, InputSource::Skit, "shelf"));
                                 }
                             }
+                        } else if let Ok(sh) = SkitShelf::load_dirs(&shelf_dirs) {
+                            shelf = Some(sh);
                         }
                     }
                 }
@@ -744,7 +812,10 @@ fn main() {
                         spoken_kana,
                         beep_readings,
                     } => {
-                        let voices = VoiceBank::load_optional(&cfg.work_dir.join("voices.json"));
+                        let repo_v_ex = cfg.repo_dir.join("work/voices.json.example");
+                        let repo_v = cfg.repo_dir.join("work/voices.json");
+                        let work_v = cfg.work_dir.join("voices.json");
+                        let voices = VoiceBank::load_layered(&[&repo_v_ex, &repo_v, &work_v]);
                         match synth_utterance(
                             &cfg.scripts_dir,
                             &cfg.work_dir,

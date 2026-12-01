@@ -1,16 +1,19 @@
 #!/usr/bin/env bash
 # Continuous two-way test-gated sync for `minimal` (`mini_bunshinkyoku`) on M1 Mac:
-# - Fetches `+refs/heads/minimal:refs/remotes/origin/minimal` explicitly (works even in worktrees
-#   or single-branch clones created from `main`), runs `cargo test --release` + `cargo build --release`,
-#   and hot-reloads `mini_bunshinkyoku` (and its child `ffmpeg`/`openssl`, never its parent supervisor).
-# - Tracks `target/release/.deployed_sha` so even if `git pull` was run manually without building,
-#   the next sync cycle still builds and hot-reloads the running broadcast.
+# - Every commit merged into `origin/minimal` (Rust code, newly added modules, new shelf skits,
+#   `voices.json*`, `topics.txt`, `scripts/*`) automatically reaches the live broadcast.
+# - Data/script-only updates (`voices.json*`, `topics.txt`, `work/shelf/*.txt`, `render_sub_pgm.py`)
+#   reflect on air with 0-second zero-blip hot-loading; Rust `src/` / `Cargo.toml` updates run
+#   `cargo test --release` + `cargo build --release` and hot-reload in ~1 second.
+# - Always compares against `.deployed_sha` and syncs files by content (`cmp -s`), so intermediate
+#   test failures never cause earlier file updates to be skipped.
 
 set -euo pipefail
 
 main() {
   local repo_dir="${MINI_REPO_DIR:-$HOME/Nice_boat_period_minimal}"
   local branch="${MINI_BRANCH:-minimal}"
+  local live_work_dir="${MINI_LIVE_WORK_DIR:-$HOME/nukumi_mac_sozai/mini_live_work}"
   local lock_dir="/tmp/nice_boat_minimal_sync.lock"
 
   export PATH="$HOME/.cargo/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
@@ -28,113 +31,164 @@ main() {
   cd "$repo_dir"
   git fetch --quiet origin "+refs/heads/$branch:refs/remotes/origin/$branch"
 
-  local local_sha remote_sha deployed_file deployed_sha
+  local local_sha remote_sha
   local_sha="$(git rev-parse HEAD)"
   remote_sha="$(git rev-parse "origin/$branch")"
+
+  if [ "$local_sha" != "$remote_sha" ]; then
+    if git merge-base --is-ancestor "$local_sha" "$remote_sha"; then
+      echo "[auto_sync] fast-forwarding $local_sha -> $remote_sha"
+      git merge --ff-only "origin/$branch"
+    elif git merge-base --is-ancestor "$remote_sha" "$local_sha"; then
+      secret_check_clean "origin/$branch..HEAD"
+      echo "[auto_sync] pushing local commits $remote_sha -> $local_sha"
+      git push origin "$branch"
+    else
+      echo "[auto_sync] rebasing local $local_sha onto $remote_sha"
+      if ! git rebase "origin/$branch"; then
+        git rebase --abort || true
+        echo "[auto_sync] rebase conflict; aborted cleanly without touching live broadcast" >&2
+        exit 1
+      fi
+      secret_check_clean "origin/$branch..HEAD"
+      git push origin "$branch"
+    fi
+  fi
+
+  local head_sha deployed_file deployed_sha bin_path
+  head_sha="$(git rev-parse HEAD)"
+  bin_path="$repo_dir/mini_bunshinkyoku/target/release/mini_bunshinkyoku"
   deployed_file="$repo_dir/mini_bunshinkyoku/target/release/.deployed_sha"
   deployed_sha="$(cat "$deployed_file" 2>/dev/null || true)"
 
-  if [ "$local_sha" = "$remote_sha" ]; then
-    if [ "$deployed_sha" != "$local_sha" ]; then
-      echo "[auto_sync] HEAD ($local_sha) not yet deployed ($deployed_sha); building & reloading"
-      build_and_verify "$repo_dir"
-      reload_running_mini "$repo_dir" "$deployed_sha" "$local_sha"
-      mkdir -p "$(dirname "$deployed_file")"
-      printf "%s\n" "$local_sha" > "$deployed_file"
-      echo "[auto_sync] deployed $local_sha"
+  # Always keep live runtime data files (voices.json, topics.txt, mirrored scripts) synced by content
+  sync_live_assets "$repo_dir" "$live_work_dir"
+
+  if [ "$deployed_sha" = "$head_sha" ] && [ -x "$bin_path" ]; then
+    exit 0
+  fi
+
+  verify_tests "$repo_dir"
+  sync_live_assets "$repo_dir" "$live_work_dir"
+
+  local need_bin_reload=0
+  local need_bridge_reload=0
+  if [ -z "$deployed_sha" ] || [ ! -x "$bin_path" ] || ! git cat-file -e "${deployed_sha}^{commit}" 2>/dev/null; then
+    need_bin_reload=1
+  else
+    local changed
+    changed="$(git diff --name-only "$deployed_sha" "$head_sha" || true)"
+    if printf "%s\n" "$changed" | grep -qE "^mini_bunshinkyoku/(Cargo\.toml|src/|assets/)"; then
+      need_bin_reload=1
     fi
-    exit 0
+    if printf "%s\n" "$changed" | grep -q "^mini_bunshinkyoku/scripts/yt_now_bridge\.py$"; then
+      need_bridge_reload=1
+    fi
   fi
 
-  # Case 1: Remote is strictly ahead -> fast-forward, test, build, hot-reload
-  if git merge-base --is-ancestor "$local_sha" "$remote_sha"; then
-    echo "[auto_sync] pulling $local_sha -> $remote_sha"
-    git merge --ff-only "origin/$branch"
-    build_and_verify "$repo_dir"
-    reload_running_mini "$repo_dir" "$local_sha" "$remote_sha"
-    mkdir -p "$(dirname "$deployed_file")"
-    printf "%s\n" "$remote_sha" > "$deployed_file"
-    echo "[auto_sync] hot-reloaded $remote_sha"
-    exit 0
+  if [ "$need_bridge_reload" = "1" ]; then
+    pkill -TERM -f "scripts/yt_now_bridge.py" 2>/dev/null || true
+    echo "[auto_sync] signaled yt_now_bridge.py for reload"
   fi
 
-  # Case 2: Local is strictly ahead -> push local commits to origin/minimal
-  if git merge-base --is-ancestor "$remote_sha" "$local_sha"; then
-    secret_check_clean "origin/$branch..HEAD"
-    echo "[auto_sync] pushing $remote_sha -> $local_sha"
-    git push origin "$branch"
-    exit 0
+  if [ "$need_bin_reload" = "1" ]; then
+    (
+      cd "$repo_dir/mini_bunshinkyoku"
+      cargo build --release --quiet
+      rm -f Cargo.lock
+    )
+    reload_running_mini "$bin_path"
+    echo "[auto_sync] built and hot-reloaded binary ($head_sha)"
+  else
+    echo "[auto_sync] synced data/scripts live with zero stream restart ($head_sha)"
   fi
 
-  # Case 3: Diverged -> rebase local commits onto origin/minimal, test, build, push, hot-reload
-  echo "[auto_sync] rebasing local $local_sha onto $remote_sha"
-  if ! git rebase "origin/$branch"; then
-    git rebase --abort || true
-    echo "[auto_sync] rebase conflict; aborted cleanly without touching live broadcast" >&2
-    exit 1
-  fi
-  build_and_verify "$repo_dir"
-  secret_check_clean "origin/$branch..HEAD"
-  git push origin "$branch"
-  local final_sha
-  final_sha="$(git rev-parse HEAD)"
-  reload_running_mini "$repo_dir" "$local_sha" "$final_sha"
   mkdir -p "$(dirname "$deployed_file")"
-  printf "%s\n" "$final_sha" > "$deployed_file"
-  echo "[auto_sync] rebased, pushed, and hot-reloaded $(git rev-parse --short HEAD)"
+  printf "%s\n" "$head_sha" > "$deployed_file"
 }
 
-build_and_verify() {
+verify_tests() {
   local repo_dir="$1"
   (
     cd "$repo_dir/mini_bunshinkyoku"
     cargo test --release --quiet
-    cargo build --release --quiet
     rm -f Cargo.lock
+    if [ -f "scripts/yt_now_bridge.py" ]; then
+      python3 scripts/yt_now_bridge.py --self-test >/dev/null
+    fi
   )
 }
 
-reload_running_mini() {
+sync_live_assets() {
   local repo_dir="$1"
-  local old_sha="${2:-}"
-  local new_sha="${3:-}"
-  if [ -n "$old_sha" ] && [ -n "$new_sha" ] && git cat-file -e "${old_sha}^{commit}" 2>/dev/null; then
-    if git diff --name-only "$old_sha" "$new_sha" | grep -q "mini_bunshinkyoku/work/voices.json.example"; then
-      if [ -d "$HOME/nukumi_mac_sozai/mini_live_work" ]; then
-        cp -f "$repo_dir/mini_bunshinkyoku/work/voices.json.example" "$HOME/nukumi_mac_sozai/mini_live_work/voices.json"
-        echo "[auto_sync] synced updated voices.json.example -> mini_live_work/voices.json"
-      fi
-    fi
-    if git diff --name-only "$old_sha" "$new_sha" | grep -q "mini_bunshinkyoku/scripts/yt_now_bridge.py"; then
-      pkill -TERM -f "scripts/yt_now_bridge.py" 2>/dev/null || true
-      echo "[auto_sync] signaled yt_now_bridge.py for reload"
-    fi
-  fi
-  python3 -c '
-import os, signal, subprocess
+  local live_work_dir="$2"
+  [ -d "$live_work_dir" ] || return 0
 
-pids = set()
+  # 1. Sync voices.json (prefer repo work/voices.json if committed, else voices.json.example)
+  local src_voices="$repo_dir/mini_bunshinkyoku/work/voices.json"
+  if [ ! -f "$src_voices" ]; then
+    src_voices="$repo_dir/mini_bunshinkyoku/work/voices.json.example"
+  fi
+  if [ -f "$src_voices" ] && ! cmp -s "$src_voices" "$live_work_dir/voices.json" 2>/dev/null; then
+    cp -f "$src_voices" "$live_work_dir/voices.json.tmp"
+    mv -f "$live_work_dir/voices.json.tmp" "$live_work_dir/voices.json"
+    echo "[auto_sync] updated $live_work_dir/voices.json"
+  fi
+
+  # 2. Sync topics.txt so repo topic additions apply live without restart
+  local src_topics="$repo_dir/mini_bunshinkyoku/work/topics.txt"
+  if [ -f "$src_topics" ] && ! cmp -s "$src_topics" "$live_work_dir/topics.txt" 2>/dev/null; then
+    cp -f "$src_topics" "$live_work_dir/topics.txt.tmp"
+    mv -f "$live_work_dir/topics.txt.tmp" "$live_work_dir/topics.txt"
+    echo "[auto_sync] updated $live_work_dir/topics.txt"
+  fi
+
+  # 3. If live_work_dir has its own mirrored scripts/ folder, sync all new & updated scripts
+  if [ -d "$live_work_dir/scripts" ] && command -v rsync >/dev/null 2>&1; then
+    rsync -a --delete "$repo_dir/mini_bunshinkyoku/scripts/" "$live_work_dir/scripts/"
+  fi
+}
+
+reload_running_mini() {
+  local built_bin="$1"
+  python3 - "$built_bin" <<'PY'
+import os, shutil, signal, subprocess, sys
+
+built_bin = os.path.realpath(sys.argv[1])
+pids = []
 out = subprocess.run(["ps", "-ax", "-o", "pid=,comm="], capture_output=True, text=True)
 for line in out.stdout.splitlines():
     parts = line.strip().split(None, 1)
     if len(parts) == 2 and parts[0].isdigit():
-        base = os.path.basename(parts[1])
+        cmd_path = parts[1].strip()
+        base = os.path.basename(cmd_path)
         if base.startswith("mini_bunshinkyok"):
-            pids.add(int(parts[0]))
+            pids.append((int(parts[0]), cmd_path))
 
-pids.discard(os.getpid())
-for pid in sorted(pids):
+for pid, cmd_path in pids:
+    if pid == os.getpid():
+        continue
+    # If supervisor launched mini_bunshinkyoku from a separate copied binary path, update that copy atomically too
+    if os.path.isabs(cmd_path) and os.path.exists(cmd_path):
+        real_running = os.path.realpath(cmd_path)
+        if real_running != built_bin and os.path.exists(built_bin):
+            tmp_dst = cmd_path + ".new"
+            shutil.copy2(built_bin, tmp_dst)
+            os.replace(tmp_dst, cmd_path)
+
     children = subprocess.run(["pgrep", "-P", str(pid)], capture_output=True, text=True)
     for cline in children.stdout.splitlines():
         cs = cline.strip()
         if cs.isdigit():
-            try: os.kill(int(cs), signal.SIGTERM)
-            except Exception: pass
+            try:
+                os.kill(int(cs), signal.SIGTERM)
+            except Exception:
+                pass
     try:
         os.kill(pid, signal.SIGTERM)
     except Exception:
         pass
-'
+PY
 }
 
 secret_check_clean() {

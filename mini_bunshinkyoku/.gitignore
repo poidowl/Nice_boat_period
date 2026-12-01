@@ -1,10 +1,11 @@
 target/
 Cargo.lock
-work/*.mp4
-work/*.ppm
-work/*.png
+work/air_preview.mp4
+work/tmp_*.ppm
+work/tmp_*.png
+work/tmp_*.wav
 work/state.json
+work/air_log.jsonl
 work/now.txt
-work/voices.json
+work/.now.txt.tmp
 work/STOP
-air_log.jsonl

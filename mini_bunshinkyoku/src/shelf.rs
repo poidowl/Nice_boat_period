@@ -71,6 +71,8 @@ pub fn parse_skit_txt(id: &str, raw: &str) -> Option<ShelfSkit> {
 }
 
 pub struct SkitShelf {
+    dirs: Vec<PathBuf>,
+    loaded_files: std::collections::HashSet<PathBuf>,
     skits: Vec<ShelfSkit>,
     cursor: usize,
     recent: VecDeque<String>,
@@ -80,10 +82,29 @@ pub struct SkitShelf {
 
 impl SkitShelf {
     pub fn load_dir(dir: &Path) -> Result<Self, String> {
+        Self::load_dirs(&[dir.to_path_buf()])
+    }
+
+    pub fn load_dirs(raw_dirs: &[PathBuf]) -> Result<Self, String> {
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        let mut canon_seen = std::collections::HashSet::new();
+        for d in raw_dirs {
+            if !d.is_dir() {
+                continue;
+            }
+            let key = fs::canonicalize(d).unwrap_or_else(|_| d.clone());
+            if canon_seen.insert(key) {
+                dirs.push(d.clone());
+            }
+        }
+
         let mut paths = Vec::new();
-        collect_txt_files(dir, &mut paths)?;
+        for d in &dirs {
+            let _ = collect_txt_files(d, &mut paths);
+        }
         paths.sort();
 
+        let mut loaded_files = std::collections::HashSet::new();
         let mut skits = Vec::new();
         for p in paths {
             let id = p
@@ -93,21 +114,59 @@ impl SkitShelf {
                 .to_string();
             if let Ok(raw) = fs::read_to_string(&p) {
                 if let Some(skit) = parse_skit_txt(&id, &raw) {
+                    loaded_files.insert(p);
                     skits.push(skit);
                 }
             }
         }
         if skits.is_empty() {
-            return Err(format!("no_valid_skits_in:{}", dir.display()));
+            return Err("no_valid_skits_found".to_string());
         }
         let cap = (skits.len() / 2).clamp(1, 256);
         Ok(Self {
+            dirs,
+            loaded_files,
             skits,
             cursor: 0,
             recent: VecDeque::new(),
             recent_cap: cap,
             history_path: None,
         })
+    }
+
+    /// Scan watched directories for any newly added `.txt` skit files and insert them immediately.
+    pub fn refresh_new_files(&mut self) -> usize {
+        let mut paths = Vec::new();
+        for d in &self.dirs {
+            if d.is_dir() {
+                let _ = collect_txt_files(d, &mut paths);
+            }
+        }
+        paths.sort();
+        let mut added = 0usize;
+        for p in paths {
+            if self.loaded_files.contains(&p) {
+                continue;
+            }
+            let id = p
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("skit")
+                .to_string();
+            if let Ok(raw) = fs::read_to_string(&p) {
+                if let Some(skit) = parse_skit_txt(&id, &raw) {
+                    self.loaded_files.insert(p);
+                    // Insert right at cursor so newly committed repo skits air promptly!
+                    let pos = self.cursor.min(self.skits.len());
+                    self.skits.insert(pos, skit);
+                    added += 1;
+                }
+            }
+        }
+        if added > 0 {
+            self.recent_cap = (self.skits.len() / 2).clamp(1, 256);
+        }
+        added
     }
 
     pub fn len(&self) -> usize {
@@ -216,5 +275,29 @@ mod tests {
             skit.lines[1],
             ("ロボアンカ".into(), "第1試合開始なのだ。".into())
         );
+    }
+
+    #[test]
+    fn hot_discovers_newly_added_repo_skit_files_across_multiple_dirs() {
+        let base = std::env::temp_dir().join(format!("nb_shelf_hot_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let dir_a = base.join("repo_shelf");
+        let dir_b = base.join("ext_shelf");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+        fs::write(dir_b.join("old.txt"), "ぬくみ：既存ネタだよ\n").unwrap();
+
+        let mut shelf = SkitShelf::load_dirs(&[dir_a.clone(), dir_b.clone()]).unwrap();
+        assert_eq!(shelf.len(), 1);
+
+        // Simulate git pull adding a brand-new .txt file in repo_shelf while broadcast is live
+        fs::write(dir_a.join("brand_new.txt"), "ロボ：新着ネタなのだ！\n").unwrap();
+        let added = shelf.refresh_new_files();
+        assert_eq!(added, 1);
+        assert_eq!(shelf.len(), 2);
+        let next = shelf.next_skit().unwrap();
+        assert_eq!(next.id, "brand_new");
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
