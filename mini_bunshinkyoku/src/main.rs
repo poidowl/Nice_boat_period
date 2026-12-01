@@ -765,7 +765,7 @@ fn is_simplified_chinese_or_hangul_char(c: char) -> bool {
             | '\u{3130}'..='\u{318F}' // Hangul Compatibility Jamo
             | '这' | '们' | '吗' | '呢' | '个' | '么' | '为' | '发'
             | '现' | '样' | '时' | '东' | '剧' | '节' | '电' | '买'
-            | '卖' | '开' | '关' | '应' | '觉' | '导' | '众' | '观'
+            | '卖' | '开' | '关' | '应' | '导' | '众'
             | '欢' | '还' | '进' | '师' | '无' | '灵' | '减' | '亲' | '卡'
     )
 }
@@ -841,6 +841,14 @@ fn has_persona_pronoun_drift(speaker: &str, line: &str) -> bool {
 fn is_too_similar_3gram(candidate: &str, recent_subtitle: &str) -> bool {
     let norm = |s: &str| -> Vec<char> {
         s.replace("■■■", "")
+            .replace("落とし前", "")
+            .replace("おとしまえ", "")
+            .replace("シノギ", "")
+            .replace("しのぎ", "")
+            .replace("カチコミ", "")
+            .replace("かちこみ", "")
+            .replace("スジを通す", "")
+            .replace("すじを通す", "")
             .chars()
             .filter(|c| !c.is_whitespace() && !matches!(c, '。' | '、' | '！' | '？' | '!' | '?' | '…' | '「' | '」' | '『' | '』'))
             .collect()
@@ -1250,6 +1258,94 @@ fn spawn_llm_prefetcher(
     rx
 }
 
+struct CommentReplyBatch {
+    lines: Vec<(String, String)>,
+    src_tag: &'static str,
+    meta: UtteranceMeta,
+}
+
+fn build_comment_fallback_line(subtitle: &str, spoken_kana: &str) -> String {
+    let fallback_kana = if mini_bunshinkyoku::kuda::parse_moras(spoken_kana)
+        .into_iter()
+        .any(|m| m != "、")
+    {
+        format!("おたより、{}、ありがとね！", spoken_kana)
+    } else {
+        String::from("おたより、とどいたよ、ありがとね！")
+    };
+    format!("お便り「{}」ありがとね！｜{}", subtitle, fallback_kana)
+}
+
+fn spawn_comment_worker(
+    llm_url: Option<String>,
+    llm_model: String,
+    repo_dir: PathBuf,
+    work_dir: PathBuf,
+    feedback: Arc<Mutex<AirFeedbackState>>,
+) -> (
+    mpsc::SyncSender<(String, String)>,
+    mpsc::Receiver<CommentReplyBatch>,
+) {
+    let (req_tx, req_rx) = mpsc::sync_channel::<(String, String)>(8);
+    let (rep_tx, rep_rx) = mpsc::sync_channel::<CommentReplyBatch>(8);
+    thread::spawn(move || {
+        while let Ok((subtitle, spoken_kana)) = req_rx.recv() {
+            let cur_dir = load_deryou_directive(&repo_dir, &work_dir);
+            let mut replied = false;
+            if let Some(ref url) = llm_url {
+                let recent_air = load_recent_air_lines(&work_dir, 16);
+                let (allow_beep, last_spk) = {
+                    let fb = feedback.lock().unwrap();
+                    (
+                        cur_dir.beep_policy != "suppress"
+                            && fb.live_since_last_beep >= cur_dir.min_live_between_beeps,
+                        fb.last_speaker.clone(),
+                    )
+                };
+                if let Some(lines) = fetch_llm_beat(
+                    url,
+                    &llm_model,
+                    LIVE_TOPICS[0],
+                    Some(&subtitle),
+                    &cur_dir,
+                    &recent_air,
+                    false,
+                    allow_beep,
+                    &last_spk,
+                ) {
+                    let batch = CommentReplyBatch {
+                        lines,
+                        src_tag: "comment_reply",
+                        meta: UtteranceMeta {
+                            deryou_row: cur_dir.row,
+                            kritik_id: cur_dir.kritik_id.clone(),
+                            focus: "comment_reply".into(),
+                            topic: truncate_chars(&subtitle, 24),
+                        },
+                    };
+                    let _ = rep_tx.send(batch);
+                    replied = true;
+                }
+            }
+            if !replied {
+                let fb_line = build_comment_fallback_line(&subtitle, &spoken_kana);
+                let batch = CommentReplyBatch {
+                    lines: vec![("ぬくみ".into(), fb_line)],
+                    src_tag: "comment_fallback",
+                    meta: UtteranceMeta {
+                        deryou_row: cur_dir.row,
+                        kritik_id: cur_dir.kritik_id.clone(),
+                        focus: "comment_fallback".into(),
+                        topic: truncate_chars(&subtitle, 24),
+                    },
+                };
+                let _ = rep_tx.send(batch);
+            }
+        }
+    });
+    (req_tx, rep_rx)
+}
+
 fn main() {
     let cfg = match parse_args() {
         Ok(c) => c,
@@ -1308,6 +1404,14 @@ fn main() {
         )
     });
 
+    let (comment_req_tx, comment_rep_rx) = spawn_comment_worker(
+        cfg.llm_url.clone(),
+        cfg.llm_model.clone(),
+        cfg.repo_dir.clone(),
+        cfg.work_dir.clone(),
+        Arc::clone(&feedback),
+    );
+
     let mut pending: VecDeque<(String, String, InputSource, &'static str, UtteranceMeta)> =
         VecDeque::new();
     let cooldown = Duration::from_secs(cfg.auto_recover_sec.max(2));
@@ -1330,6 +1434,7 @@ fn main() {
             let (mode, reason) = engine.current_mode();
             if mode != AirState::NiceBoat || reason.as_deref() != Some("manual_stop_file") {
                 pending.clear();
+                while comment_rep_rx.try_recv().is_ok() {}
                 engine.trigger_nice_boat("manual_stop_file");
                 write_state_json(&cfg.work_dir, AirState::NiceBoat, "", "", "manual_stop_file");
             }
@@ -1344,89 +1449,60 @@ fn main() {
         }
 
         let (mode, _) = engine.current_mode();
-        if mode != AirState::NiceBoat && engine.queued_len() < 1 {
-            if pending.is_empty() {
-                let cur_dir = load_deryou_directive(&cfg.repo_dir, &cfg.work_dir);
+        if mode != AirState::NiceBoat {
+            // Non-blocking intake of viewer comments -> async comment worker
+            if let Some(raw_comment) = take_viewer_comment(&cfg.work_dir) {
+                match inspect_event("視聴者", &raw_comment, InputSource::ViewerComment) {
+                    GateOutcome::SilentDrop { reason } => {
+                        eprintln!("[fuse] viewer comment silently dropped: {}", reason);
+                    }
+                    GateOutcome::Speak {
+                        subtitle,
+                        spoken_kana,
+                        ..
+                    } => {
+                        if comment_req_tx
+                            .try_send((subtitle.clone(), spoken_kana.clone()))
+                            .is_err()
+                        {
+                            let cur_dir = load_deryou_directive(&cfg.repo_dir, &cfg.work_dir);
+                            let fb_line = build_comment_fallback_line(&subtitle, &spoken_kana);
+                            let meta = UtteranceMeta {
+                                deryou_row: cur_dir.row,
+                                kritik_id: cur_dir.kritik_id.clone(),
+                                focus: "comment_fallback".into(),
+                                topic: truncate_chars(&subtitle, 24),
+                            };
+                            pending.push_back((
+                                "ぬくみ".into(),
+                                fb_line,
+                                InputSource::Skit,
+                                "comment_fallback",
+                                meta,
+                            ));
+                        }
+                    }
+                    GateOutcome::TriggerNiceBoat { .. } => {}
+                }
+            }
 
-                if let Some(raw_comment) = take_viewer_comment(&cfg.work_dir) {
-                    match inspect_event("視聴者", &raw_comment, InputSource::ViewerComment) {
-                        GateOutcome::SilentDrop { reason } => {
-                            eprintln!("[fuse] viewer comment silently dropped: {}", reason);
+            if engine.queued_len() < 1 {
+                if pending.is_empty() {
+                    if let Ok(c_batch) = comment_rep_rx.try_recv() {
+                        for (s, r) in c_batch.lines {
+                            pending.push_back((
+                                s,
+                                r,
+                                InputSource::Skit,
+                                c_batch.src_tag,
+                                c_batch.meta.clone(),
+                            ));
                         }
-                        GateOutcome::Speak {
-                            subtitle,
-                            spoken_kana,
-                            ..
-                        } => {
-                            if let Some(url) = cfg.llm_url.as_deref() {
-                                let recent_air = load_recent_air_lines(&cfg.work_dir, 16);
-                                let (allow_beep, last_spk) = {
-                                    let fb = feedback.lock().unwrap();
-                                    (
-                                        cur_dir.beep_policy != "suppress"
-                                            && fb.live_since_last_beep
-                                                >= cur_dir.min_live_between_beeps,
-                                        fb.last_speaker.clone(),
-                                    )
-                                };
-                                if let Some(lines) = fetch_llm_beat(
-                                    url,
-                                    &cfg.llm_model,
-                                    LIVE_TOPICS[0],
-                                    Some(&subtitle),
-                                    &cur_dir,
-                                    &recent_air,
-                                    false,
-                                    allow_beep,
-                                    &last_spk,
-                                ) {
-                                    let meta = UtteranceMeta {
-                                        deryou_row: cur_dir.row,
-                                        kritik_id: cur_dir.kritik_id.clone(),
-                                        focus: "comment_reply".into(),
-                                        topic: truncate_chars(&subtitle, 24),
-                                    };
-                                    for (s, r) in lines {
-                                        pending.push_back((
-                                            s,
-                                            r,
-                                            InputSource::Skit,
-                                            "comment_reply",
-                                            meta.clone(),
-                                        ));
-                                    }
-                                }
-                            }
-                            if pending.is_empty() {
-                                let fallback_kana =
-                                    if mini_bunshinkyoku::kuda::parse_moras(&spoken_kana)
-                                        .into_iter()
-                                        .any(|m| m != "、")
-                                    {
-                                        format!("おたより、{}、ありがとね！", spoken_kana)
-                                    } else {
-                                        String::from("おたより、とどいたよ、ありがとね！")
-                                    };
-                                let meta = UtteranceMeta {
-                                    deryou_row: cur_dir.row,
-                                    kritik_id: cur_dir.kritik_id.clone(),
-                                    focus: "comment_fallback".into(),
-                                    topic: truncate_chars(&subtitle, 24),
-                                };
-                                pending.push_back((
-                                    "ぬくみ".into(),
-                                    format!("お便り「{}」ありがとね！｜{}", subtitle, fallback_kana),
-                                    InputSource::Skit,
-                                    "comment_fallback",
-                                    meta,
-                                ));
-                            }
-                        }
-                        GateOutcome::TriggerNiceBoat { .. } => {}
                     }
                 }
 
                 if pending.is_empty() {
+                    let cur_dir = load_deryou_directive(&cfg.repo_dir, &cfg.work_dir);
                     let force_shelf = shelf.is_some()
                         && cur_dir.shelf_interleave_every > 0
                         && feedback.lock().unwrap().llm_beats_since_shelf
@@ -1492,94 +1568,94 @@ fn main() {
                         }
                     }
                 }
-            }
 
-            if let Some((spk, raw_line, src, src_tag, meta)) = pending.pop_front() {
-                match inspect_event(&spk, &raw_line, src) {
-                    GateOutcome::SilentDrop { reason } => {
-                        eprintln!("[fuse] dropped line: {}", reason);
-                    }
-                    GateOutcome::TriggerNiceBoat { reason } => {
-                        eprintln!("[fuse] EMERGENCY NICE_BOAT: {}", reason);
-                        pending.clear();
-                        engine.trigger_nice_boat(&reason);
-                        write_state_json(&cfg.work_dir, AirState::NiceBoat, "", "", &reason);
-                        append_air_log(
-                            &cfg.work_dir,
-                            src_tag,
-                            AirState::NiceBoat,
-                            "",
-                            &reason,
-                            &meta,
-                            &[],
-                        );
-                    }
-                    GateOutcome::Speak {
-                        state,
-                        speaker,
-                        subtitle,
-                        spoken_kana,
-                        beep_readings,
-                        beep_labels,
-                    } => {
-                        // Runtime safety gate: if LLM beat hits BEEP during suppress/cooldown, drop it cleanly
-                        if src_tag == "llm" && state == AirState::Beep {
-                            let cur_dir = load_deryou_directive(&cfg.repo_dir, &cfg.work_dir);
-                            let live_gap = feedback.lock().unwrap().live_since_last_beep;
-                            if cur_dir.beep_policy == "suppress"
-                                || live_gap < cur_dir.min_live_between_beeps
-                            {
-                                continue;
-                            }
+                if let Some((spk, raw_line, src, src_tag, meta)) = pending.pop_front() {
+                    match inspect_event(&spk, &raw_line, src) {
+                        GateOutcome::SilentDrop { reason } => {
+                            eprintln!("[fuse] dropped line: {}", reason);
                         }
-                        let repo_v_ex = cfg.repo_dir.join("work/voices.json.example");
-                        let repo_v = cfg.repo_dir.join("work/voices.json");
-                        let work_v = cfg.work_dir.join("voices.json");
-                        let voices = VoiceBank::load_layered(&[&repo_v_ex, &repo_v, &work_v]);
-                        match synth_utterance(
-                            &cfg.scripts_dir,
-                            &cfg.work_dir,
-                            &voices,
+                        GateOutcome::TriggerNiceBoat { reason } => {
+                            eprintln!("[fuse] EMERGENCY NICE_BOAT: {}", reason);
+                            pending.clear();
+                            engine.trigger_nice_boat(&reason);
+                            write_state_json(&cfg.work_dir, AirState::NiceBoat, "", "", &reason);
+                            append_air_log(
+                                &cfg.work_dir,
+                                src_tag,
+                                AirState::NiceBoat,
+                                "",
+                                &reason,
+                                &meta,
+                                &[],
+                            );
+                        }
+                        GateOutcome::Speak {
                             state,
-                            &speaker,
-                            &subtitle,
-                            &spoken_kana,
-                            &beep_readings,
-                        ) {
-                            Ok(utt) => {
+                            speaker,
+                            subtitle,
+                            spoken_kana,
+                            beep_readings,
+                            beep_labels,
+                        } => {
+                            // Runtime safety gate: if LLM beat hits BEEP during suppress/cooldown, drop it cleanly
+                            if src_tag == "llm" && state == AirState::Beep {
+                                let cur_dir = load_deryou_directive(&cfg.repo_dir, &cfg.work_dir);
+                                let live_gap = feedback.lock().unwrap().live_since_last_beep;
+                                if cur_dir.beep_policy == "suppress"
+                                    || live_gap < cur_dir.min_live_between_beeps
                                 {
-                                    let mut fb = feedback.lock().unwrap();
-                                    fb.last_speaker = speaker.clone();
-                                    if state == AirState::Beep {
-                                        fb.live_since_last_beep = 0;
-                                    } else {
-                                        fb.live_since_last_beep =
-                                            fb.live_since_last_beep.saturating_add(1);
-                                    }
+                                    continue;
                                 }
-                                write_state_json(
-                                    &cfg.work_dir,
-                                    state,
-                                    &speaker,
-                                    &subtitle,
-                                    "on_air",
-                                );
-                                append_air_log(
-                                    &cfg.work_dir,
-                                    src_tag,
-                                    state,
-                                    &speaker,
-                                    &subtitle,
-                                    &meta,
-                                    &beep_labels,
-                                );
-                                engine.enqueue(utt);
                             }
-                            Err(err) => {
-                                eprintln!(
-                                    "[fuse] skipped unpronounceable/beep-miss line ({}): {}",
-                                    err, subtitle
-                                );
+                            let repo_v_ex = cfg.repo_dir.join("work/voices.json.example");
+                            let repo_v = cfg.repo_dir.join("work/voices.json");
+                            let work_v = cfg.work_dir.join("voices.json");
+                            let voices = VoiceBank::load_layered(&[&repo_v_ex, &repo_v, &work_v]);
+                            match synth_utterance(
+                                &cfg.scripts_dir,
+                                &cfg.work_dir,
+                                &voices,
+                                state,
+                                &speaker,
+                                &subtitle,
+                                &spoken_kana,
+                                &beep_readings,
+                            ) {
+                                Ok(utt) => {
+                                    {
+                                        let mut fb = feedback.lock().unwrap();
+                                        fb.last_speaker = speaker.clone();
+                                        if state == AirState::Beep {
+                                            fb.live_since_last_beep = 0;
+                                        } else {
+                                            fb.live_since_last_beep =
+                                                fb.live_since_last_beep.saturating_add(1);
+                                        }
+                                    }
+                                    write_state_json(
+                                        &cfg.work_dir,
+                                        state,
+                                        &speaker,
+                                        &subtitle,
+                                        "on_air",
+                                    );
+                                    append_air_log(
+                                        &cfg.work_dir,
+                                        src_tag,
+                                        state,
+                                        &speaker,
+                                        &subtitle,
+                                        &meta,
+                                        &beep_labels,
+                                    );
+                                    engine.enqueue(utt);
+                                }
+                                Err(err) => {
+                                    eprintln!(
+                                        "[fuse] skipped unpronounceable/beep-miss line ({}): {}",
+                                        err, subtitle
+                                    );
+                                }
                             }
                         }
                     }
@@ -1616,6 +1692,74 @@ mod tests {
             clean_llm_subtitle("**ピー。データ上、室温は18度です。**"),
             "データ上、室温は18度です。"
         );
+    }
+
+    #[test]
+    fn adversarial_pronoun_drift_3gram_jaccard_and_expired_ttl_fail_open() {
+        assert!(has_persona_pronoun_drift("ロボアンカ", "ワシが計算したのだ。"));
+        assert!(has_persona_pronoun_drift("ぬくみ", "ボクは眠いんや。"));
+        assert!(!has_persona_pronoun_drift("ぬくみ", "ワシは眠いんや。"));
+
+        // Near-duplicate template with masked BEEP box must be caught by 3-gram Jaccard
+        assert!(is_too_similar_3gram(
+            "ワシがカチコミで冷蔵庫を守るぞ",
+            "ワシが■■■で冷蔵庫を守るで"
+        ));
+        assert!(!is_too_similar_3gram(
+            "今月の電気代は先月より安いのだ",
+            "ワシが■■■で冷蔵庫を守るで"
+        ));
+
+        let tmp = std::env::temp_dir().join(format!("mini_ttl_test_{}", process::id()));
+        let _ = fs::create_dir_all(&tmp);
+        fs::write(
+            tmp.join("deryou_zh.json"),
+            r#"{"schema_version":2,"row":99,"ts":1000,"ttl_sec":300,"beep_policy":"suppress","zh_text":"expired"}"#,
+        )
+        .unwrap();
+        let d = load_deryou_directive(&tmp, &tmp);
+        assert_eq!(d.row, 0);
+        assert_eq!(d.beep_policy, "normal");
+        assert!(d.zh_text.is_empty());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn async_comment_worker_never_blocks_caller_and_falls_back_on_error() {
+        let tmp = std::env::temp_dir().join(format!("mini_async_comment_{}", process::id()));
+        let _ = fs::create_dir_all(&tmp);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            thread::sleep(Duration::from_millis(250));
+            let mut b = [0u8; 1024];
+            let _ = s.read(&mut b);
+            let _ = s.write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n");
+        });
+
+        let fb = Arc::new(Mutex::new(AirFeedbackState::default()));
+        let (tx, rx) = spawn_comment_worker(
+            Some(format!("http://{}/v1/chat/completions", addr)),
+            DEFAULT_LLM_MODEL.into(),
+            tmp.clone(),
+            tmp.clone(),
+            fb,
+        );
+        let t0 = Instant::now();
+        tx.try_send(("初見です！".into(), "しょけんです".into()))
+            .unwrap();
+        assert!(
+            t0.elapsed() < Duration::from_millis(25),
+            "try_send must never block STOP loop"
+        );
+
+        let reply = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        srv.join().unwrap();
+        assert_eq!(reply.src_tag, "comment_fallback");
+        assert_eq!(reply.lines.len(), 1);
+        assert!(reply.lines[0].1.contains("初見です！"));
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]
