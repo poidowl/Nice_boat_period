@@ -1,0 +1,356 @@
+//! Built-in pure-Rust `tokiko` (KUDA) physical vocal-tract TTS engine,
+//! dynamic `voices.json` preset loader (for seamless JS-to-Rust parameter tuning),
+//! and strongly-typed mora-span beep range resolver.
+
+pub mod rng;
+pub mod score;
+pub mod synth;
+pub mod text;
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::Path;
+
+pub use rng::{make_rng, Rng};
+pub use score::{MoraEvent, M, MN, MP, MS};
+pub use synth::{encode_wav, synth_kuda, KudaOptions, KudaOutput, KudaPreset, PresetParams, SR};
+pub use text::{annotate, parse_moras, romaji_to_kata, to_kata, MoraKind};
+
+use crate::audio::SAMPLE_RATE;
+
+/// Collection of per-speaker `KudaOptions` loaded from optional `work/voices.json`.
+#[derive(Clone, Debug, Default)]
+pub struct VoiceBank {
+    overrides: HashMap<String, KudaOptions>,
+}
+
+impl VoiceBank {
+    /// Load speaker presets from `voices.json` if present. Missing or unreadable file returns defaults.
+    pub fn load_optional(path: &Path) -> Self {
+        let Ok(raw) = fs::read_to_string(path) else {
+            return Self::default();
+        };
+        Self::from_json_str(&raw)
+    }
+
+    pub fn from_json_str(raw: &str) -> Self {
+        let mut overrides = HashMap::new();
+        for (speaker, obj_str) in split_top_level_json_objects(raw) {
+            let mut base = default_speaker_options(&speaker);
+            apply_voice_json_fields(&mut base, &obj_str);
+            overrides.insert(speaker, base);
+        }
+        Self { overrides }
+    }
+
+    pub fn options_for(&self, speaker: &str) -> KudaOptions {
+        let trimmed = speaker.trim();
+        if let Some(exact) = self.overrides.get(trimmed) {
+            return exact.clone();
+        }
+        for (k, v) in &self.overrides {
+            if !k.is_empty() && trimmed.contains(k.as_str()) {
+                return v.clone();
+            }
+        }
+        default_speaker_options(trimmed)
+    }
+}
+
+pub fn default_speaker_options(speaker: &str) -> KudaOptions {
+    let mut opts = KudaOptions {
+        sr_out: SAMPLE_RATE,
+        seed: 42,
+        ..KudaOptions::default()
+    };
+    if speaker.contains("ロボ") {
+        opts.preset = KudaPreset::Genki;
+        opts.flat_hz = Some(212.0);
+    } else if speaker.contains("視聴者") {
+        opts.preset = KudaPreset::Amae;
+    } else {
+        opts.preset = KudaPreset::Kawaii;
+    }
+    opts
+}
+
+/// Synthesize 24 kHz mono `i16` PCM and resolve `[start_ms, end_ms]` spans for every `beep_readings` entry.
+/// Fails closed if `spoken_kana` has no pronounceable moras or if any `beep_readings` target cannot be aligned.
+pub fn synth_utterance_pcm(
+    spoken_kana: &str,
+    opts: &KudaOptions,
+    beep_readings: &[&str],
+) -> Result<(u32, Vec<i16>, Vec<(u32, u32)>), String> {
+    let check_moras: Vec<String> = parse_moras(spoken_kana)
+        .into_iter()
+        .filter(|m| m != "、")
+        .collect();
+    if check_moras.is_empty() {
+        return Err("empty_phonetic_moras".to_string());
+    }
+
+    let out = synth_kuda(spoken_kana, opts);
+    let mut pcm = Vec::with_capacity(out.samples.len());
+    for &s in &out.samples {
+        let v = (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+        pcm.push(v);
+    }
+
+    let spoken_events: Vec<&MoraEvent> = out
+        .events
+        .iter()
+        .filter(|ev| ev.kind != MoraKind::Pau && !ev.raw.is_empty())
+        .collect();
+
+    let mut beep_ranges = Vec::new();
+    for &target in beep_readings {
+        let needle: Vec<String> = parse_moras(target)
+            .into_iter()
+            .filter(|m| m != "、")
+            .collect();
+        if needle.is_empty() {
+            return Err("empty_beep_target".to_string());
+        }
+        let mut matched_this_target = false;
+        if needle.len() <= spoken_events.len() {
+            for i in 0..=(spoken_events.len() - needle.len()) {
+                let ok = (0..needle.len())
+                    .all(|j| mora_matches(&spoken_events[i + j].raw, &needle[j]));
+                if ok {
+                    let s_ms = ((spoken_events[i].a * 1000.0).floor() as i64 - 18).max(0) as u32;
+                    let e_ms = ((spoken_events[i + needle.len() - 1].e * 1000.0).ceil() as i64 + 28)
+                        .max((s_ms as i64) + 1) as u32;
+                    beep_ranges.push((s_ms, e_ms));
+                    matched_this_target = true;
+                }
+            }
+        }
+        if !matched_this_target {
+            return Err(format!("beep_splice_miss:{}", target));
+        }
+    }
+
+    Ok((out.sr, pcm, beep_ranges))
+}
+
+fn mora_matches(spoken: &str, target: &str) -> bool {
+    if spoken == target {
+        return true;
+    }
+    matches!(
+        (spoken, target),
+        ("ワ", "ハ")
+            | ("ハ", "ワ")
+            | ("ー", "ウ")
+            | ("ウ", "ー")
+            | ("ー", "イ")
+            | ("イ", "ー")
+            | ("ー", "オ")
+            | ("オ", "ー")
+    )
+}
+
+fn split_top_level_json_objects(raw: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() && bytes[i] != b'{' {
+        i += 1;
+    }
+    if i >= bytes.len() {
+        return out;
+    }
+    i += 1;
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b',') {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] == b'}' {
+            break;
+        }
+        let Some((key, next_i)) = parse_json_string_at(raw, i) else {
+            break;
+        };
+        i = next_i;
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b':') {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'{' {
+            break;
+        }
+        let obj_start = i;
+        let mut depth = 0usize;
+        let mut in_str = false;
+        let mut esc = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if in_str {
+                if esc {
+                    esc = false;
+                } else if b == b'\\' {
+                    esc = true;
+                } else if b == b'"' {
+                    in_str = false;
+                }
+            } else if b == b'"' {
+                in_str = true;
+            } else if b == b'{' {
+                depth += 1;
+            } else if b == b'}' {
+                depth -= 1;
+                if depth == 0 {
+                    i += 1;
+                    break;
+                }
+            }
+            i += 1;
+        }
+        if depth == 0 {
+            out.push((key, raw[obj_start..i].to_string()));
+        }
+    }
+    out
+}
+
+fn parse_json_string_at(s: &str, start_quote: usize) -> Option<(String, usize)> {
+    if s.as_bytes().get(start_quote).copied() != Some(b'"') {
+        return None;
+    }
+    let mut out = String::new();
+    let mut chars = s[start_quote + 1..].char_indices();
+    while let Some((off, ch)) = chars.next() {
+        if ch == '\\' {
+            if let Some((_, esc_ch)) = chars.next() {
+                out.push(esc_ch);
+            }
+        } else if ch == '"' {
+            return Some((out, start_quote + 1 + off + 1));
+        } else {
+            out.push(ch);
+        }
+    }
+    None
+}
+
+fn extract_str_field(obj: &str, key: &str) -> Option<String> {
+    let pat = format!("\"{}\"", key);
+    let pos = obj.find(&pat)?;
+    let rest = &obj[pos + pat.len()..];
+    let colon = rest.find(':')?;
+    let after = rest[colon + 1..].trim_start();
+    let (val, _) = parse_json_string_at(after, 0)?;
+    Some(val)
+}
+
+fn extract_num_field(obj: &str, keys: &[&str]) -> Option<f64> {
+    for &key in keys {
+        let pat = format!("\"{}\"", key);
+        let Some(pos) = obj.find(&pat) else {
+            continue;
+        };
+        let rest = &obj[pos + pat.len()..];
+        let Some(colon) = rest.find(':') else {
+            continue;
+        };
+        let after = rest[colon + 1..].trim_start();
+        if after.starts_with("null") {
+            continue;
+        }
+        let end = after
+            .find(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | '-' | '+' | 'e' | 'E')))
+            .unwrap_or(after.len());
+        if end > 0 {
+            if let Ok(v) = after[..end].parse::<f64>() {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+fn apply_voice_json_fields(opts: &mut KudaOptions, obj: &str) {
+    if let Some(p_str) = extract_str_field(obj, "preset") {
+        if let Some(p) = KudaPreset::from_name(p_str.trim()) {
+            opts.preset = p;
+        }
+    }
+    if let Some(v) = extract_num_field(obj, &["hz"]) {
+        opts.hz = Some(v);
+    }
+    if obj.contains("\"flat_hz\":null") || obj.contains("\"flat_hz\": null") || obj.contains("\"flatHz\":null") || obj.contains("\"flatHz\": null") {
+        opts.flat_hz = None;
+    } else if let Some(v) = extract_num_field(obj, &["flat_hz", "flatHz"]) {
+        opts.flat_hz = Some(v);
+    }
+    if let Some(v) = extract_num_field(obj, &["smile"]) {
+        opts.smile = Some(v);
+    }
+    if let Some(v) = extract_num_field(obj, &["rd_base", "rdBase"]) {
+        opts.rd_base = Some(v);
+    }
+    if let Some(v) = extract_num_field(obj, &["rd_tail", "rdTail"]) {
+        opts.rd_tail = Some(v);
+    }
+    if let Some(v) = extract_num_field(obj, &["scoop"]) {
+        opts.scoop = Some(v);
+    }
+    if let Some(v) = extract_num_field(obj, &["asp"]) {
+        opts.asp = Some(v);
+    }
+    if let Some(v) = extract_num_field(obj, &["asp_mid", "aspMid"]) {
+        opts.asp_mid = Some(v);
+    }
+    if let Some(v) = extract_num_field(obj, &["rate"]) {
+        opts.rate = Some(v);
+    }
+    if let Some(v) = extract_num_field(obj, &["bern_s", "bernS"]) {
+        opts.bern_s = v as f32;
+    }
+    if let Some(v) = extract_num_field(obj, &["pau_s", "pauS"]) {
+        opts.pau_s = v;
+    }
+    if let Some(v) = extract_num_field(obj, &["seed"]) {
+        opts.seed = v as i64;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_beep_span_even_across_comma_pause_and_rejects_partial_miss() {
+        let opts = default_speaker_options("ロボ");
+        // Previously broke in JS kuda_say.mjs because ev.kind === "pau" was compared to "pause"
+        let (sr, pcm, ranges) =
+            synth_utterance_pcm("きっちり、すじを、とおすのだ！", &opts, &["すじをとおす"])
+                .expect("should synth and align across comma pause");
+        assert_eq!(sr, 24_000);
+        assert!(pcm.len() > 24_000);
+        assert_eq!(ranges.len(), 1);
+        assert!(ranges[0].1 > ranges[0].0);
+
+        // If 2 beep words are required and 1 is missing from spoken_kana, must fail closed
+        let miss = synth_utterance_pcm("きょうのしのぎなのだ", &opts, &["しのぎ", "かちこみ"]);
+        assert!(miss.is_err());
+    }
+
+    #[test]
+    fn loads_js_tuned_voice_parameters_from_json() {
+        let js_export = r#"{
+            "ぬくみ": { "preset": "kawaii", "hz": 312.5, "smile": 0.62, "rdBase": 1.48, "rate": 0.98 },
+            "ロボ": { "preset": "genki", "flatHz": 198.0, "scoop": 1.1 }
+        }"#;
+        let bank = VoiceBank::from_json_str(js_export);
+        let nukumi = bank.options_for("ぬくみ");
+        assert_eq!(nukumi.preset, KudaPreset::Kawaii);
+        assert_eq!(nukumi.hz, Some(312.5));
+        assert_eq!(nukumi.smile, Some(0.62));
+        assert_eq!(nukumi.rd_base, Some(1.48));
+        assert_eq!(nukumi.rate, Some(0.98));
+
+        let robo = bank.options_for("ロボ");
+        assert_eq!(robo.flat_hz, Some(198.0));
+        assert_eq!(robo.scoop, Some(1.1));
+    }
+}

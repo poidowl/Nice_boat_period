@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Render lower-third Japanese speaker + subtitle overlay to binary P6 PPM (1088x148).
-Uses Pillow if available, or falls back to macOS built-in JXA AppKit (zero pip deps on Mac)."""
+"""Render Niceboat-style lower-third Japanese speaker + LIVE/BEEP badge + subtitle overlay to binary P6 PPM (1088x148).
+Uses Pillow if available, or falls back to macOS built-in JXA AppKit (zero pip deps on M1 Mac)."""
 import os
 import subprocess
 import sys
@@ -16,7 +16,7 @@ FONT_CANDIDATES = [
 ]
 
 
-def wrap_jp(text: str, max_chars: int = 28) -> list[str]:
+def wrap_jp(text: str, max_chars: int = 27) -> list[str]:
     lines = []
     buf = ""
     for ch in text:
@@ -43,29 +43,41 @@ def render_with_pillow(speaker: str, subtitle: str, state: str, out_ppm: str) ->
     if not font_path:
         return False
 
-    spk_font = ImageFont.truetype(font_path, 25)
+    spk_font = ImageFont.truetype(font_path, 22)
+    badge_font = ImageFont.truetype(font_path, 15)
     sub_font = ImageFont.truetype(font_path, 34)
 
     img = Image.new("RGB", (CARD_W, CARD_H), (0, 0, 0))
     draw = ImageDraw.Draw(img)
 
-    badge_col = (255, 196, 61) if state == "BEEP" else (
-        (255, 146, 138) if "ぬくみ" in speaker else (103, 232, 249)
+    is_beep = state == "BEEP"
+    spk_col = (255, 196, 61) if is_beep else (
+        (255, 158, 150) if "ぬくみ" in speaker else (155, 231, 255)
     )
-    draw.text((28, 14), f"◆ {speaker}", font=spk_font, fill=badge_col)
+    draw.text((28, 14), speaker, font=spk_font, fill=spk_col)
+    spk_w = int(draw.textlength(speaker, font=spk_font))
+
+    badge_txt = "BEEP" if is_beep else "LIVE"
+    badge_fg = (252, 211, 77) if is_beep else (125, 211, 252)
+    badge_border = (245, 158, 11) if is_beep else (56, 189, 248)
+    bx = 28 + spk_w + 14
+    draw.rounded_rectangle([bx, 15, bx + 66, 40], radius=12, fill=(18, 26, 40), outline=badge_border, width=2)
+    draw.text((bx + 13, 18), badge_txt, font=badge_font, fill=badge_fg)
 
     for row_idx, line in enumerate(wrap_jp(subtitle, 27)):
-        y = 54 + row_idx * 44
-        x = 30
+        y = 52 + row_idx * 44
+        x = 28
         parts = line.split("■■■")
         for idx, part in enumerate(parts):
             if part:
-                draw.text((x, y), part, font=sub_font, fill=(244, 247, 252))
+                draw.text((x, y), part, font=sub_font, fill=(248, 250, 252))
                 x += int(draw.textlength(part, font=sub_font))
             if idx + 1 < len(parts):
                 mask_tok = "■■■"
-                draw.text((x, y), mask_tok, font=sub_font, fill=(255, 191, 36))
-                x += int(draw.textlength(mask_tok, font=sub_font))
+                mw = int(draw.textlength(mask_tok, font=sub_font))
+                draw.rounded_rectangle([x + 2, y + 3, x + mw + 14, y + 41], radius=6, fill=(28, 24, 16), outline=(251, 191, 36), width=2)
+                draw.text((x + 8, y), mask_tok, font=sub_font, fill=(251, 191, 36))
+                x += mw + 16
 
     with open(out_ppm, "wb") as f:
         f.write(f"P6\n{CARD_W} {CARD_H}\n255\n".encode("ascii"))
@@ -92,16 +104,32 @@ $.NSGraphicsContext.saveGraphicsState;
 $.NSGraphicsContext.setCurrentContext($.NSGraphicsContext.graphicsContextWithBitmapImageRep(rep));
 $.NSColor.blackColor.setFill;
 $.NSBezierPath.fillRect($.NSMakeRect(0, 0, W, H));
-const spkFont = $.NSFont.boldSystemFontOfSize(25);
+const isBeep = (st === 'BEEP');
+const spkFont = $.NSFont.boldSystemFontOfSize(22);
 const subFont = $.NSFont.boldSystemFontOfSize(33);
-const spkCol = (st === 'BEEP')
+const spkCol = isBeep
   ? $.NSColor.colorWithCalibratedRedGreenBlueAlpha(1.0, 0.77, 0.24, 1.0)
-  : $.NSColor.colorWithCalibratedRedGreenBlueAlpha(0.42, 0.90, 0.98, 1.0);
-const subCol = $.NSColor.colorWithCalibratedRedGreenBlueAlpha(0.96, 0.97, 0.99, 1.0);
+  : (spk.indexOf('ぬくみ') >= 0
+      ? $.NSColor.colorWithCalibratedRedGreenBlueAlpha(1.0, 0.62, 0.59, 1.0)
+      : $.NSColor.colorWithCalibratedRedGreenBlueAlpha(0.61, 0.91, 1.0, 1.0));
+const subCol = $.NSColor.colorWithCalibratedRedGreenBlueAlpha(0.97, 0.98, 0.99, 1.0);
+const maskCol = $.NSColor.colorWithCalibratedRedGreenBlueAlpha(0.98, 0.75, 0.14, 1.0);
+const badgeLabel = isBeep ? '  [BEEP]' : '  [LIVE]';
 const d1 = $.NSDictionary.dictionaryWithObjectsForKeys([spkFont, spkCol], [$.NSFontAttributeName, $.NSForegroundColorAttributeName]);
-const d2 = $.NSDictionary.dictionaryWithObjectsForKeys([subFont, subCol], [$.NSFontAttributeName, $.NSForegroundColorAttributeName]);
-$.NSString.stringWithString('◆ ' + spk).drawAtPointWithAttributes($.NSMakePoint(28, 102), d1);
-$.NSString.stringWithString(sub).drawInRectWithAttributes($.NSMakeRect(30, 12, W - 60, 84), d2);
+$.NSString.stringWithString(spk + badgeLabel).drawAtPointWithAttributes($.NSMakePoint(28, 106), d1);
+
+const attrSub = $.NSMutableAttributedString.alloc.initWithStringAttributes(
+  sub,
+  $.NSDictionary.dictionaryWithObjectsForKeys([subFont, subCol], [$.NSFontAttributeName, $.NSForegroundColorAttributeName])
+);
+let searchIdx = 0;
+while (true) {
+  const pos = sub.indexOf('■■■', searchIdx);
+  if (pos < 0) break;
+  attrSub.addAttributeValueRange($.NSForegroundColorAttributeName, maskCol, $.NSMakeRange(pos, 3));
+  searchIdx = pos + 3;
+}
+attrSub.drawInRect($.NSMakeRect(28, 10, W - 56, 88));
 $.NSGraphicsContext.restoreGraphicsState;
 const png = rep.representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $.NSDictionary.dictionary);
 png.writeToFileAtomically(out, true);

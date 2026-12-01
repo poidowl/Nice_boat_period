@@ -1,5 +1,5 @@
-//! Direct FFmpeg dual-pipe broadcast muxer (`pipe:0` RGB24 video + `/tmp/*.pcm` FIFO 24 kHz s16le audio).
-//! Uses separate video and audio writer threads so UNIX FIFO open() and rawvideo probing never deadlock.
+//! Direct FFmpeg dual-pipe broadcast muxer (`pipe:0` RGB24 video + `/tmp/*.pcm` FIFO 24 kHz s16le audio)
+//! with independent video/audio writer threads and zero-`ps`-leakage RTMP/RTMPS relay (`LocalRtmpRelay`).
 
 use std::collections::VecDeque;
 use std::fs::OpenOptions;
@@ -13,6 +13,8 @@ use std::time::{Duration, Instant};
 
 use crate::audio::{chunk_mouth_open, SAMPLE_RATE};
 use crate::fuse::AirState;
+use crate::obs_import::RtmpEndpoint;
+use crate::rtmp_relay::LocalRtmpRelay;
 use crate::stage::{render_frame, SubtitleOverlay, FPS, FRAME_BYTES, HEIGHT, WIDTH};
 
 pub const SAMPLES_PER_FRAME: usize = (SAMPLE_RATE / FPS) as usize; // 800 samples @ 24 kHz / 30 fps
@@ -25,10 +27,10 @@ pub struct Utterance {
     pub post_pad_frames: u32,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub enum AirTarget {
     LocalMp4(PathBuf),
-    Rtmp(String),
+    ZeroKeyRtmp(RtmpEndpoint),
 }
 
 struct ActiveClip {
@@ -47,9 +49,11 @@ struct SharedQueue {
 
 pub struct AirEngine {
     shared: Arc<Mutex<SharedQueue>>,
+    mixer_worker: Option<JoinHandle<()>>,
     video_worker: Option<JoinHandle<()>>,
     audio_worker: Option<JoinHandle<()>>,
     ffmpeg: Child,
+    relay: Option<LocalRtmpRelay>,
     fifo_path: PathBuf,
 }
 
@@ -57,22 +61,77 @@ impl AirEngine {
     pub fn spawn(target: AirTarget, sw_encode: bool, realtime: bool) -> Result<Self, String> {
         let fifo_path = PathBuf::from(format!("/tmp/mini_bunshinkyoku_{}.pcm", std::process::id()));
         let _ = std::fs::remove_file(&fifo_path);
-        let mk = Command::new("mkfifo").arg(&fifo_path).status().map_err(|e| e.to_string())?;
+        let mk = Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status()
+            .map_err(|e| e.to_string())?;
         if !mk.success() {
             return Err("mkfifo_failed".into());
         }
 
+        let mut relay: Option<LocalRtmpRelay> = None;
+
         let mut cmd = Command::new("ffmpeg");
         cmd.args(["-y", "-loglevel", "warning"])
-            .args(["-f", "rawvideo", "-pix_fmt", "rgb24"])
-            .args(["-s", &format!("{}x{}", WIDTH, HEIGHT), "-r", &FPS.to_string(), "-i", "pipe:0"])
-            .args(["-thread_queue_size", "512", "-f", "s16le", "-ar", &SAMPLE_RATE.to_string(), "-ac", "1"])
-            .arg("-i").arg(&fifo_path);
+            .args([
+                "-thread_queue_size",
+                "64",
+                "-probesize",
+                "32",
+                "-analyzeduration",
+                "0",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "rgb24",
+            ])
+            .args([
+                "-s",
+                &format!("{}x{}", WIDTH, HEIGHT),
+                "-r",
+                &FPS.to_string(),
+                "-i",
+                "pipe:0",
+            ])
+            .args([
+                "-thread_queue_size",
+                "512",
+                "-probesize",
+                "32",
+                "-analyzeduration",
+                "0",
+                "-f",
+                "s16le",
+                "-ar",
+                &SAMPLE_RATE.to_string(),
+                "-ac",
+                "1",
+            ])
+            .arg("-i")
+            .arg(&fifo_path);
 
         if cfg!(target_os = "macos") && !sw_encode {
-            cmd.args(["-c:v", "h264_videotoolbox", "-b:v", "3500k", "-maxrate", "4000k", "-bufsize", "7000k"]);
+            cmd.args([
+                "-c:v",
+                "h264_videotoolbox",
+                "-b:v",
+                "3500k",
+                "-maxrate",
+                "4000k",
+                "-bufsize",
+                "7000k",
+            ]);
         } else {
-            cmd.args(["-c:v", "libx264", "-preset", "veryfast", "-tune", "zerolatency", "-crf", "21"]);
+            cmd.args([
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-tune",
+                "zerolatency",
+                "-crf",
+                "21",
+            ]);
         }
         cmd.args(["-pix_fmt", "yuv420p", "-g", "60"])
             .args(["-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2"]);
@@ -81,18 +140,45 @@ impl AirEngine {
             AirTarget::LocalMp4(path) => {
                 cmd.args(["-movflags", "+faststart"]).arg(path);
             }
-            AirTarget::Rtmp(url) => {
-                cmd.args(["-f", "flv"]).arg(url);
+            AirTarget::ZeroKeyRtmp(endpoint) => {
+                let r = LocalRtmpRelay::spawn(endpoint)?;
+                cmd.args(["-f", "flv"]).arg(r.local_ffmpeg_url());
+                relay = Some(r);
             }
         }
 
-        let mut ffmpeg = cmd.stdin(Stdio::piped()).stderr(Stdio::inherit()).spawn().map_err(|e| e.to_string())?;
+        let mut ffmpeg = match cmd
+            .stdin(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+        {
+            Ok(child) => child,
+            Err(e) => {
+                if let Some(r) = relay {
+                    r.shutdown();
+                }
+                let _ = std::fs::remove_file(&fifo_path);
+                return Err(format!("ffmpeg_spawn_failed: {}", e));
+            }
+        };
         let mut video_in = ffmpeg.stdin.take().ok_or("missing_ffmpeg_stdin")?;
 
-        let (audio_tx, audio_rx) = mpsc::sync_channel::<Vec<u8>>(32);
+        let (video_tx, video_rx) = mpsc::sync_channel::<Vec<u8>>(4);
+        let (audio_tx, audio_rx) = mpsc::sync_channel::<Vec<u8>>(64);
+
+        let video_worker = thread::spawn(move || {
+            while let Ok(frame) = video_rx.recv() {
+                if video_in.write_all(&frame).is_err() {
+                    break;
+                }
+            }
+        });
+
         let fifo_bg = fifo_path.clone();
         let audio_worker = thread::spawn(move || {
-            let Ok(mut audio_out) = OpenOptions::new().write(true).open(&fifo_bg) else { return; };
+            let Ok(mut audio_out) = OpenOptions::new().read(true).write(true).open(&fifo_bg) else {
+                return;
+            };
             while let Ok(pkt) = audio_rx.recv() {
                 if audio_out.write_all(&pkt).is_err() {
                     break;
@@ -109,8 +195,7 @@ impl AirEngine {
         }));
 
         let shared_bg = Arc::clone(&shared);
-        let video_worker = thread::spawn(move || {
-            let mut frame_buf = vec![0u8; FRAME_BYTES];
+        let mixer_worker = thread::spawn(move || {
             let mut pcm_chunk = vec![0i16; SAMPLES_PER_FRAME];
             let mut frame_idx = 0u64;
             let start_clock = Instant::now();
@@ -127,15 +212,21 @@ impl AirEngine {
                         if st.current.is_none() {
                             if let Some(next_utt) = st.queue.pop_front() {
                                 let pad = next_utt.post_pad_frames;
-                                st.current = Some(ActiveClip { utt: next_utt, sample_cursor: 0, pad_left: pad });
+                                st.current = Some(ActiveClip {
+                                    utt: next_utt,
+                                    sample_cursor: 0,
+                                    pad_left: pad,
+                                });
                             }
                         }
                         if let Some(active) = st.current.as_mut() {
                             pcm_chunk.fill(0);
                             if active.sample_cursor < active.utt.samples.len() {
-                                let end = (active.sample_cursor + SAMPLES_PER_FRAME).min(active.utt.samples.len());
+                                let end = (active.sample_cursor + SAMPLES_PER_FRAME)
+                                    .min(active.utt.samples.len());
                                 let n = end - active.sample_cursor;
-                                pcm_chunk[..n].copy_from_slice(&active.utt.samples[active.sample_cursor..end]);
+                                pcm_chunk[..n]
+                                    .copy_from_slice(&active.utt.samples[active.sample_cursor..end]);
                                 active.sample_cursor = end;
                             } else if active.pad_left > 0 {
                                 active.pad_left -= 1;
@@ -148,7 +239,9 @@ impl AirEngine {
                                 active.utt.overlay.clone(),
                                 false,
                             );
-                            if active.sample_cursor >= active.utt.samples.len() && active.pad_left == 0 {
+                            if active.sample_cursor >= active.utt.samples.len()
+                                && active.pad_left == 0
+                            {
                                 st.current = None;
                             }
                             out_tup
@@ -163,12 +256,21 @@ impl AirEngine {
                     break;
                 }
 
-                render_frame(&mut frame_buf, state, frame_idx, &speaker, mouth, overlay.as_ref());
+                let mut frame_buf = vec![0u8; FRAME_BYTES];
+                render_frame(
+                    &mut frame_buf,
+                    state,
+                    frame_idx,
+                    &speaker,
+                    mouth,
+                    overlay.as_ref(),
+                );
                 let mut pcm_bytes = Vec::with_capacity(SAMPLES_PER_FRAME * 2);
                 for &s in &pcm_chunk {
                     pcm_bytes.extend_from_slice(&s.to_le_bytes());
                 }
-                if video_in.write_all(&frame_buf).is_err() || audio_tx.send(pcm_bytes).is_err() {
+                // Send audio first (tiny 1.6 KB packet), then video (2.76 MB frame) onto independent queues
+                if audio_tx.send(pcm_bytes).is_err() || video_tx.send(frame_buf).is_err() {
                     break;
                 }
                 frame_idx += 1;
@@ -183,9 +285,11 @@ impl AirEngine {
 
         Ok(Self {
             shared,
+            mixer_worker: Some(mixer_worker),
             video_worker: Some(video_worker),
             audio_worker: Some(audio_worker),
             ffmpeg,
+            relay,
             fifo_path,
         })
     }
@@ -197,9 +301,18 @@ impl AirEngine {
         }
     }
 
+    pub fn queued_len(&self) -> usize {
+        let st = self.shared.lock().unwrap();
+        st.queue.len()
+    }
+
     pub fn queued_or_playing(&self) -> bool {
         let st = self.shared.lock().unwrap();
         st.current.is_some() || !st.queue.is_empty()
+    }
+
+    pub fn is_ffmpeg_alive(&mut self) -> bool {
+        matches!(self.ffmpeg.try_wait(), Ok(None))
     }
 
     pub fn current_mode(&self) -> (AirState, Option<String>) {
@@ -215,9 +328,25 @@ impl AirEngine {
         st.queue.clear();
     }
 
+    /// Resume `LIVE` if `NICE_BOAT` was held exclusively for `expected_reason` (e.g. `manual_stop_file`).
+    pub fn recover_if_reason(&self, expected_reason: &str) -> bool {
+        let mut st = self.shared.lock().unwrap();
+        if st.mode == AirState::NiceBoat
+            && st.nice_boat_reason.as_deref() == Some(expected_reason)
+        {
+            st.mode = AirState::Live;
+            st.nice_boat_reason = None;
+            return true;
+        }
+        false
+    }
+
     pub fn shutdown(mut self) {
         if let Ok(mut st) = self.shared.lock() {
             st.stop_stream = true;
+        }
+        if let Some(h) = self.mixer_worker.take() {
+            let _ = h.join();
         }
         if let Some(h) = self.video_worker.take() {
             let _ = h.join();
@@ -226,6 +355,9 @@ impl AirEngine {
             let _ = h.join();
         }
         let _ = self.ffmpeg.wait();
+        if let Some(r) = self.relay.take() {
+            r.shutdown();
+        }
         let _ = std::fs::remove_file(&self.fifo_path);
     }
 }

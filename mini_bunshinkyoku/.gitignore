@@ -1,0 +1,9 @@
+target/
+Cargo.lock
+work/*.mp4
+work/*.ppm
+work/*.png
+work/state.json
+work/now.txt
+work/voices.json
+work/STOP
