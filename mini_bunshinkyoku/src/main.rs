@@ -220,7 +220,7 @@ fn parse_args() -> Result<Config, String> {
 
     let scripts_dir = match scripts_dir_override {
         Some(p) if p.join("render_sub_pgm.py").is_file() => p,
-        Some(p) if repo_dir.join("scripts/render_sub_pgm.py").is_file() => repo_dir.join("scripts"),
+        Some(_) if repo_dir.join("scripts/render_sub_pgm.py").is_file() => repo_dir.join("scripts"),
         Some(p) => p,
         None => {
             let local = PathBuf::from("./scripts");
