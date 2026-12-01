@@ -31,13 +31,46 @@ pub fn to_spoken_hiragana(input: &str) -> String {
     if input.trim().is_empty() {
         return String::new();
     }
-    // 1. Deterministic pre-replacements for station beep phrases & common broadcast terms
+    // 1. Deterministic pre-replacements for station beep phrases & common broadcast terms.
+    //    Ordered longest-match-first so conjugated `スジを通す` (`通している`, `通した`, `通せ`,
+    //    `通さん`, `通そう`, plus `筋`/`すじ` and quoted `「スジ」を通...`) always resolve to
+    //    exact `kuda` hiragana readings on both macOS and Linux.
     let pre = input
         .replace("落とし前", "おとしまえ")
         .replace("おとし前", "おとしまえ")
+        .replace("スジを通そう", "すじをとおそう")
+        .replace("筋を通そう", "すじをとおそう")
+        .replace("すじを通そう", "すじをとおそう")
         .replace("スジを通す", "すじをとおす")
         .replace("筋を通す", "すじをとおす")
         .replace("すじを通す", "すじをとおす")
+        .replace("スジを通し", "すじをとおし")
+        .replace("筋を通し", "すじをとおし")
+        .replace("すじを通し", "すじをとおし")
+        .replace("スジを通せ", "すじをとおせ")
+        .replace("筋を通せ", "すじをとおせ")
+        .replace("すじを通せ", "すじをとおせ")
+        .replace("スジを通さ", "すじをとおさ")
+        .replace("筋を通さ", "すじをとおさ")
+        .replace("すじを通さ", "すじをとおさ")
+        .replace("スジを通そ", "すじをとおそ")
+        .replace("筋を通そ", "すじをとおそ")
+        .replace("すじを通そ", "すじをとおそ")
+        .replace("「筋」", "「すじ」")
+        .replace("『筋』", "『すじ』")
+        .replace("筋を", "すじを")
+        .replace("」を通そう", "」をとおそう")
+        .replace("」を通す", "」をとおす")
+        .replace("」を通し", "」をとおし")
+        .replace("」を通せ", "」をとおせ")
+        .replace("」を通さ", "」をとおさ")
+        .replace("」を通そ", "」をとおそ")
+        .replace("を通そう", "をとおそう")
+        .replace("を通す", "をとおす")
+        .replace("を通し", "をとおし")
+        .replace("を通せ", "をとおせ")
+        .replace("を通さ", "をとおさ")
+        .replace("を通そ", "をとおそ")
         .replace("カチコミ", "かちこみ")
         .replace("殴り込み", "かちこみ")
         .replace("シノギ", "しのぎ")
@@ -404,6 +437,54 @@ mod tests {
         assert!(out.contains("おとしまえ"));
         assert!(!out.contains("ロボ"));
         assert!(out.contains("ろぼ"));
+    }
+
+    #[test]
+    fn converts_conjugated_suji_wo_toosu_forms_without_leftover_beep_kanji() {
+        let cases = [
+            ("スジを通す", "すじをとおす", "すじをとおす"),
+            ("スジを通している", "すじをとおしている", "すじをとおし"),
+            ("スジを通した", "すじをとおした", "すじをとおし"),
+            ("スジを通せ", "すじをとおせ", "すじをとおせ"),
+            ("スジを通さん", "すじをとおさん", "すじをとおさ"),
+            ("スジを通そう", "すじをとおそう", "すじをとおそう"),
+            ("すじを通し", "すじをとおし", "すじをとおし"),
+            ("すじをとおし", "すじをとおし", "すじをとおし"),
+            ("筋を通す", "すじをとおす", "すじをとおす"),
+            ("筋を通している", "すじをとおしている", "すじをとおし"),
+            (
+                "ワシが「スジ」を通している。",
+                "わしが「すじ」をとおしている。",
+                "すじをとおし",
+            ),
+            (
+                "ワシが「筋」を通している。",
+                "わしが「すじ」をとおしている。",
+                "すじをとおし",
+            ),
+        ];
+        let opts = crate::kuda::default_speaker_options("ぬくみ");
+        for (raw, expected_kana, needle) in cases {
+            let hira = to_spoken_hiragana(raw);
+            assert_eq!(hira, expected_kana, "mismatch for {}", raw);
+            let (sr, pcm, ranges) = crate::kuda::synth_utterance_pcm(&hira, &opts, &[needle])
+                .unwrap_or_else(|e| panic!("kuda align failed for {} ({}): {}", raw, hira, e));
+            assert_eq!(sr, 24_000);
+            assert!(!pcm.is_empty());
+            assert_eq!(ranges.len(), 1);
+            assert!(ranges[0].1 > ranges[0].0);
+        }
+
+        let row4367 = to_spoken_hiragana("心の底でスジを通している。");
+        assert!(
+            row4367.ends_with("すじをとおしている。"),
+            "unexpected kana for Row 4367: {}",
+            row4367
+        );
+        let (_, _, ranges) = crate::kuda::synth_utterance_pcm(&row4367, &opts, &["すじをとおし"])
+            .expect("Row 4367 should align cleanly in kuda");
+        assert_eq!(ranges.len(), 1);
+        assert!(ranges[0].1 > ranges[0].0);
     }
 
     #[cfg(target_os = "macos")]

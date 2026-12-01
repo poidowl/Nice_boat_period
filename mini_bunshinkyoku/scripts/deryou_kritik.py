@@ -1,29 +1,37 @@
 #!/usr/bin/env python3
-"""Non-blocking broadcast telemetry -> デ量 (Chinese critique) feeder for mini_bunshinkyoku.
+"""Closed-loop PDCA broadcast telemetry -> デ量 (Chinese critique) -> 关亡婆 actuator for mini_bunshinkyoku.
 
 Architecture (zero new daemons; driven by existing `auto_sync_minimal.sh` 120s launchd tick):
-1. Collects real broadcast telemetry on M1 Mac (`work/air_log.jsonl`, `honmaru/tmp/yt_inbox.json`,
-   `honmaru/web/shin.json`, and optional `巫女` `'体の今'!C2` YouTube stats).
-2. Submits a single request (`状態 = ごー`, `考える = none`, Simplified Chinese showrunner `SYSTEM`)
-   to Google Sheet `巫女` (`Untitled` tab, watched by Windows PC `sheet_relay.py --watch` ->
-   `http://127.0.0.1:8080/v1/chat/completions` `qwen3.8-flash-next-q2_0`), or directly via HTTP
-   if `MINI_DERYOU_URL` / `--deryou-url` is set.
-   - Never appends if any row in `Untitled` is currently `ごー` or `送信中`.
-   - Uses pure Python stdlib + `/usr/bin/openssl` RSA-SHA256 JWT signing so any `python3` binary works
-     without external `pip` packages, while never logging or exposing credential contents.
-3. On a subsequent `--tick`, reads the completed `済` row and writes デ量's Simplified Chinese critique
-   atomically to `work/deryou_zh.txt` for **关亡婆** (`mini_bunshinkyoku` `fetch_llm_beat`) to pick up.
+1. CHECK: Reads `work/air_log.jsonl` (up to 256KB tail, backward-compatible across v1 5-field & v2 lines),
+   partitions post-critique utterances by `kritik_id`/`deryou_row` (with `ts > activated_air_ts` fallback),
+   filters `honmaru/tmp/yt_inbox.json` by `ts >= window_start_ts`, checks `巫女` `'体の今'!C2` staleness
+   (`> 7200s -> 参考・古い計測`), computes quantitative window metrics + calibrated `0..100` `quality_score`,
+   and evaluates before-vs-after PDCA delta (`IMPROVED` / `HELD` / `REGRESSED`).
+2. PLAN: Builds conditional `SYSTEM` (`beep_policy`: `suppress` / `normal` / `encourage_once`) and compact
+   `REQUEST` (`<= 1,800` total chars for `Strata` 8k ctx) including full `prev_deryou_zh[:360]`,
+   `【前回PDCA答え合わせ】`, and `【新お題】` tag instruction; yields (`sheet_busy_yield`) whenever any row in
+   `巫女` `'Untitled'` has `状態` in `("ごー", "送信中")`.
+3. ACT: Sanitizes `<think>`, `q2_0` script-mixing (`ぬく미->ぬくみ`, `ロボアン卡->ロボアンカ`), and stray Hangul,
+   validates Japanese `【新お題】` into `fresh_topic_ja`, applies deterministic auto-dampening on `REGRESSED`,
+   and writes `work/deryou_zh.txt` -> `work/deryou_zh.json` (v2) -> `work/deryou_state.json` (v2) atomically.
 """
 
 from __future__ import annotations
+
+import sys
+
+sys.dont_write_bytecode = True
 
 import argparse
 import base64
 import collections
 import datetime
+import hashlib
 import json
+import math
 import os
 import re
+import statistics
 import subprocess
 import tempfile
 import time
@@ -38,22 +46,166 @@ DEFAULT_KARADA_TAB = "体の今"
 DEFAULT_MODEL = "qwen3.8-flash-next-q2_0"
 DEFAULT_INTERVAL_SEC = 900  # 15 minutes between critiques
 PENDING_STALE_SEC = 900     # 15 minutes max wait on a pending sheet row
+KARADA_STALE_SEC = 7200     # 2 hours max age before marking YouTube stats stale
+DEFAULT_TTL_SEC = 2400      # 40 minutes directive TTL
+MAX_PROMPT_CHARS = 1800     # Hard ceiling on len(SYSTEM) + len(REQUEST) for Strata 8k context
 HTTP_TIMEOUT_SEC = 12
 WRITER_TAG = "mini_bunshinkyoku"
+STATE_HISTORY_MAX = 12
+MIN_PDCA_POST_N = 4
 
 JST = datetime.timezone(datetime.timedelta(hours=9))
 
-DERYOU_SYSTEM_ZH = (
-    "你是深夜自律直播电台「文心局（ミニマル文心局）」的总导演「デ量」。"
-    "台上只有两名搭档：「ぬくみ」（任侠亲分口吻、自称「ワシ」）与「ロボアンカ」（低音机器人搭档）。\n"
-    "请阅读下方真实播出数据，用简体中文写出简短犀利的导演批注（4〜6条、300字以内），"
-    "指导现场脚本引擎「关亡婆」接下来如何调整双人日文台词：\n"
-    "1. 现状诊断：只依据给定实测数据指出节奏、重复套路、角色反差或声源比例的问题；未提供的数据写「未計測」，绝不编造数字。\n"
-    "2. 话题与反转：指定1个具体新切入点，并设计第3句的意外反转（强弱互换、量化翻车或冷面拆台）。\n"
-    "3. 消音BEEP设计：自然设计1处能触发电视台1kHz消音哔声的局内任侠词（仅限：落とし前、シノギ、カチコミ、スジを通す）。\n"
-    "只输出简体中文批注正文，不要直接代写日文台词。\n"
-    "【安全边界】绝对禁止自伤、直接暴力、违法药物武器、儿童侵害、色情歧视、隐私联系方式或版权侵权。"
+CANONICAL_BEEP_WORDS: tuple[str, ...] = ("落とし前", "シノギ", "カチコミ", "スジを通す")
+SAFE_PERSONA_TOKENS: frozenset[str] = frozenset(
+    {
+        "ワシ",
+        "ワシは",
+        "ワシが",
+        "ワシの",
+        "ワシも",
+        "ワシら",
+        "お前",
+        "ぬくみ",
+        "ロボ",
+        "ロボアンカ",
+        "やで",
+        "じゃ",
+        "なのだ",
+    }
 )
+
+# 11 JIS X 0208-safe Simplified Chinese radical ranges (0 collisions with Japanese JIS Kanji;
+# stops 页 at U+98A7 before 風 U+98A8 and 风 at U+98DA before 飛 U+98DB).
+SIMPLIFIED_CN_RANGES: tuple[tuple[int, int], ...] = (
+    (0x8BA0, 0x8C36),  # 讠
+    (0x7E9F, 0x7F35),  # 纟
+    (0x9485, 0x9576),  # 钅
+    (0x9963, 0x9995),  # 饣
+    (0x95E8, 0x961B),  # 门
+    (0x8D1D, 0x8D63),  # 贝
+    (0x8F66, 0x8F9A),  # 车
+    (0x9875, 0x98A7),  # 页 (stops before U+98A8 風)
+    (0x98CE, 0x98DA),  # 风 (stops before U+98DB 飛)
+    (0x9A6C, 0x9AA7),  # 马
+    (0x9E1F, 0x9E74),  # 鸟
+)
+
+# Every character below is verified non-encodable in JIS X 0208 (`iso2022_jp`),
+# excluding Japanese Joyo/JIS characters such as 没, 着, 聴/听, 気/气, 個/个, 遥, 迹, 那.
+SIMPLIFIED_CN_CHARS: frozenset[str] = frozenset(
+    "这们吗呢么为发现样时东车马鸟剧节电视买卖开关应觉导众观欢还进师对过飞实"
+    "态产总务报严仅层习乡书亏亲亿仪优伙伤伦伪迟选适连逻遗邓郑邻酶酿衅张势长哪吧咱谁啥"
+)
+
+SIMP_RADICAL_AND_CHAR_RE = re.compile(
+    "["
+    "\u8BA0-\u8C36"
+    "\u7E9F-\u7F35"
+    "\u9485-\u9576"
+    "\u9963-\u9995"
+    "\u95E8-\u961B"
+    "\u8D1D-\u8D63"
+    "\u8F66-\u8F9A"
+    "\u9875-\u98A7"
+    "\u98CE-\u98DA"
+    "\u9A6C-\u9AA7"
+    "\u9E1F-\u9E74"
+    + "".join(sorted(SIMPLIFIED_CN_CHARS))
+    + "]"
+)
+
+# Shared-CJK disyllabic/polysyllabic Mandarin words (excludes Japanese broadcast terms like 消音).
+MANDARIN_SHARED_WORDS: tuple[str, ...] = (
+    "酸奶",
+    "冰箱",
+    "保质期",
+    "过期",
+    "台词",
+    "反转",
+    "拆台",
+    "虚张声势",
+    "独白",
+    "为什么",
+    "没有",
+    "没法",
+    "没事",
+    "没用",
+    "这个",
+    "那个",
+    "什么",
+    "怎么",
+    "因为",
+    "所以",
+    "已经",
+    "虽然",
+    "数据",
+    "套路",
+    "切入点",
+    "批注",
+    "导演",
+    "话轮",
+    "哔声",
+    "本轮",
+    "悖论",
+    "观众",
+    "听众",
+    "关亡婆",
+    "红笔批注",
+)
+SHARED_MANDARIN_WORDS = MANDARIN_SHARED_WORDS
+
+HANGUL_RE = re.compile(r"[\uAC00-\uD7AF\u1100-\u11FF\u3130-\u318F\uA960-\uA97F\uD7B0-\uD7FF]")
+JP_KANA_RE = re.compile(r"[\u3041-\u3096\u30A1-\u30FA]")
+PROMPT_TAG_LEAK_RE = re.compile(r"(?:deryou_zh|recent_air|viewer_comment)", re.IGNORECASE)
+
+# Strips ■■■, 伏字, whitespace, ellipses, Japanese/ASCII punctuation & brackets, preserving Katakana ー (U+30FC)
+NORM_3GRAM_STRIP_RE = re.compile(
+    r"(?:■+|伏字|[\s\u3000…‥・。、！？!?,.:;：；「」『』（）()\[\]【】〈〉《》\"'”’“‘〜～\-—_]+)"
+)
+CLEAN_CLAUSE_SPLIT_RE = re.compile(r"(?:■+|[…‥。、！？!?,.:;：；\s\u3000「」『』（）()\[\]【】]+)")
+TEMPLATE_OPENERS_RE = re.compile(r"(?:ワシ[がのは][「『]|おぬしの[「『]?|データ上、)")
+
+NUKUMI_DRIFT_RE = re.compile(r"(?:おぬし|貴様|拙者)")
+ROBO_PEE_PREFIX_RE = re.compile(r"^[…‥・\s\u3000「『（(]*ピー(?:[。！!？?…‥・、,\s\u3000]|$)")
+
+TOPIC_LINE_RE = re.compile(
+    r"^[\s\-\*•\d\.、）\)]*(?:【|\[\[?|［)\s*新(?:お[題题]|話題|话题)\s*(?:】|\]\]?|］)\s*[:：\-—]?\s*(.+?)\s*$"
+)
+INLINE_TOPIC_RE = re.compile(
+    r"(?:【|\[\[?|［)\s*新(?:お[題题]|話題|话题)\s*(?:】|\]\]?|］)\s*[:：\-—]?\s*([^\n]+?)\s*$"
+)
+
+_DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def ensure_tmpdir() -> str | None:
+    raw = os.environ.get("TMPDIR", "").strip()
+    if not raw:
+        return None
+    p = Path(raw).expanduser()
+    p.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(p, 0o700)
+    except OSError:
+        pass
+    return str(p)
+
+
+def is_loopback_url(url: str | None) -> bool:
+    if not url:
+        return False
+    try:
+        host = (urllib.parse.urlparse(url).hostname or "").lower()
+    except ValueError:
+        return False
+    return host in ("127.0.0.1", "localhost", "::1")
+
+
+def _urlopen(req: urllib.request.Request, timeout: float):
+    if is_loopback_url(req.full_url):
+        return _DIRECT_OPENER.open(req, timeout=timeout)
+    return urllib.request.urlopen(req, timeout=timeout)
 
 
 def b64url(data: bytes) -> str:
@@ -69,25 +221,18 @@ def col_letter(idx_0: int) -> str:
     return "".join(reversed(chars))
 
 
-def strip_think(text: str) -> str:
-    out: list[str] = []
-    rest = text
-    while "<think>" in rest:
-        before, after = rest.split("<think>", 1)
-        out.append(before)
-        if "</think>" in after:
-            _, rest = after.split("</think>", 1)
-        else:
-            return "".join(out).strip()
-    out.append(rest)
-    return "".join(out).strip()
-
-
 def write_atomic(path: Path, content: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
-    tmp.write_text(content, encoding="utf-8")
-    os.replace(tmp, path)
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}.{time.time_ns()}")
+    try:
+        tmp.write_text(content, encoding="utf-8")
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def load_json_safe(path: Path) -> dict:
@@ -96,11 +241,11 @@ def load_json_safe(path: Path) -> dict:
     try:
         obj = json.loads(path.read_text(encoding="utf-8"))
         return obj if isinstance(obj, dict) else {}
-    except (OSError, json.JSONDecodeError):
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return {}
 
 
-def read_tail_jsonl(path: Path, max_bytes: int = 65536) -> list[dict]:
+def read_tail_jsonl(path: Path, max_bytes: int = 262144) -> list[dict]:
     if not path.is_file():
         return []
     try:
@@ -131,13 +276,796 @@ def read_tail_jsonl(path: Path, max_bytes: int = 65536) -> list[dict]:
     return items
 
 
-def load_recent_inbox_comments(inbox_path: Path, limit: int = 5) -> tuple[int, list[str]]:
+# ---------------------------------------------------------------------------
+# F5: Script Sanitizer & Validated Japanese Topic Extractor
+# ---------------------------------------------------------------------------
+
+
+def strip_think(text: str) -> str:
+    if not text:
+        return ""
+    cleaned = re.sub(r"<think\b[^>]*>.*?</think\s*>", "", text, flags=re.IGNORECASE | re.DOTALL)
+    cleaned = re.sub(r"<think\b[^>]*>.*\Z", "", cleaned, flags=re.IGNORECASE | re.DOTALL)
+    if re.search(r"</think\s*>", cleaned, flags=re.IGNORECASE):
+        parts = re.split(r"</think\s*>", cleaned, flags=re.IGNORECASE)
+        tail = parts[-1].strip()
+        cleaned = tail if tail else "".join(parts).strip()
+    return cleaned.strip()
+
+
+def has_simplified_cn_char(text: str) -> bool:
+    for ch in text:
+        cp = ord(ch)
+        if ch in SIMPLIFIED_CN_CHARS or any(lo <= cp <= hi for lo, hi in SIMPLIFIED_CN_RANGES):
+            return True
+    return False
+
+
+def normalize_q2_glitches(text: str) -> str:
+    if not text:
+        return ""
+    s = re.sub(r"[\u200b-\u200f\ufeff]", "", text)
+    # Normalize q2_0 cast-name script mixing BEFORE stripping stray Hangul
+    s = (
+        s.replace("ぬく미", "ぬくみ")
+        .replace("ヌク미", "ぬくみ")
+        .replace("ぬ구미", "ぬくみ")
+        .replace("ロボアン卡", "ロボアンカ")
+        .replace("ロボアン카", "ロボアンカ")
+        .replace("ロボアン力", "ロボアンカ")
+        .replace("ロボアンヵ", "ロボアンカ")
+    )
+    return HANGUL_RE.sub("", s)
+
+
+def _clean_topic_candidate(raw: str) -> str:
+    cand = raw.strip()
+    pairs = (
+        ("「", "」"),
+        ("『", "』"),
+        ("“", "”"),
+        ('"', '"'),
+        ("'", "'"),
+        ("<", ">"),
+        ("＜", "＞"),
+        ("（", "）"),
+        ("(", ")"),
+        ("【", "】"),
+        ("[", "]"),
+    )
+    for _ in range(4):
+        prev = cand
+        cand = re.sub(r"^[\*`\s]+|[\*`\s]+$", "", cand)
+        cand = re.sub(r"[。．.！!？?、，；;…]+$", "", cand).strip()
+        for op, cl in pairs:
+            if len(cand) >= 2 and cand.startswith(op) and cand.endswith(cl):
+                cand = cand[len(op) : -len(cl)].strip()
+        if cand == prev:
+            break
+    m_paren = re.match(r"^(.+?)\s*[（\(]([^）\)]+)[）\)]\s*$", cand)
+    if m_paren:
+        inner = m_paren.group(2)
+        if has_simplified_cn_char(inner) or any(w in inner for w in MANDARIN_SHARED_WORDS):
+            cand = m_paren.group(1).strip()
+    cand = re.sub(r"^[「『“\"'＜<（\(]+|[」』”\"'＞>）\)]+$", "", cand).strip()
+    cand = re.sub(r"[。．.！!？?、，；;…]+$", "", cand)
+    return re.sub(r"\s+", " ", cand).strip()
+
+
+def is_valid_japanese_topic(topic: str) -> bool:
+    if not topic or len(topic) < 2 or len(topic) > 36:
+        return False
+    low = topic.lower()
+    if any(tok in low for tok in ("<think", "</think", "deryou_zh", "recent_air", "viewer_comment", "■■■")):
+        return False
+    if any(ph in topic for ph in ("字以内", "具体的な日本語お題", "日本語お題", "新お題", "新お题")):
+        return False
+    if HANGUL_RE.search(topic) or not JP_KANA_RE.search(topic):
+        return False
+    if has_simplified_cn_char(topic) or any(w in topic for w in MANDARIN_SHARED_WORDS):
+        return False
+    return True
+
+
+def sanitize_deryou_zh(raw_text: str) -> tuple[str, str]:
+    """Strips `<think>`, normalizes `q2_0` script-mixing & Hangul, and extracts validated `fresh_topic_ja`."""
+    s = normalize_q2_glitches(strip_think(raw_text))
+    if not s:
+        return "", ""
+
+    body_lines: list[str] = []
+    candidates: list[str] = []
+    for raw_line in s.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        m = TOPIC_LINE_RE.match(line)
+        if m:
+            candidates.append(m.group(1))
+            continue
+        m_in = INLINE_TOPIC_RE.search(line)
+        if m_in and m_in.start() > 0:
+            candidates.append(m_in.group(1))
+            prefix = line[: m_in.start()].rstrip(" 　。；;，,")
+            if prefix:
+                body_lines.append(prefix)
+            continue
+        body_lines.append(line)
+
+    fresh_topic_ja = ""
+    for raw_cand in reversed(candidates):
+        cand = _clean_topic_candidate(raw_cand)
+        if is_valid_japanese_topic(cand):
+            fresh_topic_ja = cand
+            break
+
+    clean_body = "\n".join(body_lines).strip()
+    if fresh_topic_ja:
+        clean_zh = f"{clean_body}\n【新お題】{fresh_topic_ja}".strip()
+    else:
+        clean_zh = clean_body
+    return clean_zh, fresh_topic_ja
+
+
+# ---------------------------------------------------------------------------
+# F2: Quantitative Window Telemetry & Calibrated 0..100 quality_score
+# ---------------------------------------------------------------------------
+
+
+def detect_cjk_hangul_leaks(text: str) -> list[str]:
+    if not text:
+        return []
+    hits: list[str] = []
+    m_h = HANGUL_RE.search(text)
+    if m_h:
+        hits.append(m_h.group(0))
+    for w in MANDARIN_SHARED_WORDS:
+        if w in text:
+            hits.append(w)
+    m_s = SIMP_RADICAL_AND_CHAR_RE.search(text)
+    if m_s and all(m_s.group(0) not in h for h in hits):
+        hits.append(m_s.group(0))
+    m_p = PROMPT_TAG_LEAK_RE.search(text)
+    if m_p:
+        hits.append(m_p.group(0))
+    return hits
+
+
+def normalize_for_3gram(subtitle: str) -> str:
+    return NORM_3GRAM_STRIP_RE.sub("", subtitle or "")
+
+
+def extract_top_repeated_phrases(subtitles: list[str], max_out: int = 6) -> list[str]:
+    clause_df: collections.Counter[str] = collections.Counter()
+    for sub in subtitles:
+        seen_in_line: set[str] = set()
+        for m in TEMPLATE_OPENERS_RE.finditer(sub):
+            tok = m.group(0).strip()
+            if 3 <= len(tok) <= 24 and tok not in SAFE_PERSONA_TOKENS:
+                seen_in_line.add(tok)
+        for chunk in CLEAN_CLAUSE_SPLIT_RE.split(sub):
+            chunk = chunk.strip()
+            if chunk in SAFE_PERSONA_TOKENS:
+                continue
+            if 4 <= len(chunk) <= 16:
+                seen_in_line.add(chunk)
+            elif len(chunk) > 16:
+                for k in range(0, len(chunk) - 7 + 1, 2):
+                    seg = chunk[k : k + 8]
+                    if seg not in SAFE_PERSONA_TOKENS:
+                        seen_in_line.add(seg)
+        for ph in seen_in_line:
+            clause_df[ph] += 1
+
+    candidates = [ph for ph, c in clause_df.items() if c >= 2 and 3 <= len(ph) <= 24]
+    candidates.sort(key=lambda ph: (-clause_df[ph], -len(ph), ph))
+    chosen: list[str] = []
+    for ph in candidates:
+        if any(ph in ex or ex in ph for ex in chosen):
+            continue
+        chosen.append(ph)
+        if len(chosen) >= max_out:
+            break
+    return chosen
+
+
+def compute_window_metrics(
+    air_items: list[dict],
+    new_inbox_count: int = 0,
+    active_cycle: dict | None = None,
+    topic_search_items: list[dict] | None = None,
+) -> dict:
+    """Computes quantitative broadcast telemetry & calibrated 0..100 `quality_score` over `air_items`."""
+    n = len(air_items)
+    if n == 0:
+        return {
+            "n": 0,
+            "beep_rate": 0.0,
+            "nukumi_share": 0.5,
+            "max_monologue_run": 0,
+            "char_3gram_rep": 0.0,
+            "len_mean": 0.0,
+            "len_std": 0.0,
+            "persona_drift_rate": 0.0,
+            "cjk_hangul_leaks": 0,
+            "shelf_share": 0.0,
+            "viewer_pickup_rate": 1.0,
+            "directive_obedience": 1.0,
+            "quality_score": 0.0,
+            "live_count": 0,
+            "beep_count": 0,
+            "nice_boat_count": 0,
+            "nukumi_count": 0,
+            "robo_count": 0,
+            "other_speaker_count": 0,
+            "llm_count": 0,
+            "shelf_count": 0,
+            "reply_count": 0,
+            "dup_exact_count": 0,
+            "pee_prefix_count": 0,
+            "onushi_count": 0,
+            "top_repeated_phrases": [],
+            "leaked_tokens": [],
+        }
+
+    src_counts: collections.Counter[str] = collections.Counter()
+    state_counts: collections.Counter[str] = collections.Counter()
+    spk_counts: collections.Counter[str] = collections.Counter()
+    spoken_subs: list[str] = []
+    lengths: list[int] = []
+    drift_count = 0
+    pee_prefix_count = 0
+    onushi_count = 0
+    leak_line_count = 0
+    leaked_tokens: list[str] = []
+    double_beep_lines = 0
+
+    max_run = 0
+    cur_spk: str | None = None
+    cur_run = 0
+
+    for it in air_items:
+        src = str(it.get("source", "unknown"))
+        st = str(it.get("state", "LIVE"))
+        spk = str(it.get("speaker", "")).strip()
+        sub = str(it.get("subtitle", "")).strip()
+
+        src_counts[src] += 1
+        state_counts[st] += 1
+
+        if spk and st != "NICE_BOAT":
+            spk_counts[spk] += 1
+            norm_spk = "ロボアンカ" if spk == "ロボ" else spk
+            if norm_spk == cur_spk:
+                cur_run += 1
+            else:
+                cur_spk = norm_spk
+                cur_run = 1
+            if cur_run > max_run:
+                max_run = cur_run
+
+        if st != "NICE_BOAT" and sub:
+            spoken_subs.append(sub)
+            lengths.append(len(sub))
+            if sub.count("■■■") >= 2:
+                double_beep_lines += 1
+
+            line_leaks = detect_cjk_hangul_leaks(sub)
+            if line_leaks:
+                leak_line_count += 1
+                for tok in line_leaks:
+                    if tok not in leaked_tokens and len(leaked_tokens) < 8:
+                        leaked_tokens.append(tok)
+
+            is_drift = False
+            if spk == "ぬくみ" and NUKUMI_DRIFT_RE.search(sub):
+                is_drift = True
+                onushi_count += 1
+            if spk in ("ロボアンカ", "ロボ") and ROBO_PEE_PREFIX_RE.search(sub):
+                is_drift = True
+                pee_prefix_count += 1
+            if src == "llm" and spk not in ("ぬくみ", "ロボアンカ", "ロボ"):
+                is_drift = True
+            if is_drift:
+                drift_count += 1
+
+    live_n = state_counts.get("LIVE", 0)
+    beep_n = state_counts.get("BEEP", 0)
+    nb_n = state_counts.get("NICE_BOAT", 0)
+    beep_rate = beep_n / n
+
+    nukumi_n = spk_counts.get("ぬくみ", 0)
+    robo_n = spk_counts.get("ロボアンカ", 0) + spk_counts.get("ロボ", 0)
+    other_spk_n = sum(v for k, v in spk_counts.items() if k not in ("ぬくみ", "ロボアンカ", "ロボ"))
+    duo_total = nukumi_n + robo_n
+    nukumi_share = (nukumi_n / duo_total) if duo_total > 0 else 0.5
+
+    # Cross-utterance 3-gram DF share (safe on <3-char and empty strings)
+    g3_sets: list[set[str]] = []
+    df: collections.Counter[str] = collections.Counter()
+    for sub in spoken_subs:
+        norm = normalize_for_3gram(sub)
+        if not norm:
+            continue
+        st_g3 = {norm} if len(norm) < 3 else {norm[k : k + 3] for k in range(len(norm) - 2)}
+        g3_sets.append(st_g3)
+        for g in st_g3:
+            df[g] += 1
+    total_g3 = sum(len(s) for s in g3_sets)
+    if len(g3_sets) <= 1 or total_g3 == 0:
+        char_3gram_rep = 0.0
+    else:
+        char_3gram_rep = sum(1 for s in g3_sets for g in s if df[g] >= 2) / total_g3
+
+    dup_exact_count = len(spoken_subs) - len(set(spoken_subs))
+    top_repeated = extract_top_repeated_phrases(spoken_subs, max_out=6)
+
+    len_mean = statistics.fmean(lengths) if lengths else 0.0
+    len_std = statistics.pstdev(lengths) if len(lengths) >= 2 else 0.0
+
+    spoken_n = max(1, len(spoken_subs))
+    persona_drift_rate = drift_count / spoken_n
+
+    llm_n = src_counts.get("llm", 0)
+    shelf_n = src_counts.get("shelf", 0)
+    reply_n = src_counts.get("comment_reply", 0) + src_counts.get("comment_fallback", 0)
+    shelf_share = shelf_n / n
+    viewer_pickup_rate = 1.0 if new_inbox_count <= 0 else min(1.0, reply_n / max(1, new_inbox_count))
+
+    # Directive obedience (0.0..1.0; 1.0 when no active_cycle directive is present)
+    directive_obedience = 1.0
+    if active_cycle and isinstance(active_cycle, dict):
+        checks: list[float] = []
+        bp = str(active_cycle.get("beep_policy", "normal") or "normal")
+        if bp == "suppress":
+            checks.append(1.0 if beep_rate <= 0.20 else (0.4 if beep_rate <= 0.30 else 0.0))
+        elif bp == "encourage_once":
+            checks.append(1.0 if 0.0 < beep_rate <= 0.25 else (0.3 if beep_rate == 0.0 else 0.0))
+        else:
+            checks.append(1.0 if beep_rate <= 0.25 else 0.0)
+
+        if active_cycle.get("force_alternating_speakers"):
+            checks.append(
+                1.0
+                if (max_run <= 2 and 0.38 <= nukumi_share <= 0.62)
+                else (0.5 if max_run == 3 else 0.0)
+            )
+
+        search_pool = topic_search_items if topic_search_items is not None else air_items
+        ft = str(active_cycle.get("fresh_topic_ja", "") or "").strip()
+        if ft:
+            toks = [t for t in re.findall(r"[一-龥ァ-ヶー]{2,}", ft) if len(t) >= 2]
+            hit = any(
+                str(it.get("focus", "")) in ("deryou_direct", "deryou_topic")
+                or ft in str(it.get("topic", ""))
+                or any(t in str(it.get("subtitle", "")) or t in str(it.get("topic", "")) for t in toks)
+                for it in search_pool
+            )
+            checks.append(1.0 if hit else 0.0)
+
+        pref_bw = str(active_cycle.get("preferred_beep_word", "") or "").strip()
+        if pref_bw and bp == "encourage_once":
+            bw_hit = any(
+                pref_bw in (it.get("beep_words") or []) or str(it.get("state", "")) == "BEEP"
+                for it in search_pool
+            )
+            checks.append(1.0 if bw_hit else 0.3)
+
+        banned = [str(b) for b in (active_cycle.get("banned_phrases") or []) if str(b).strip()]
+        if banned and spoken_subs:
+            viol = sum(1 for s in spoken_subs if any(b in s for b in banned))
+            checks.append(max(0.0, 1.0 - (viol / len(spoken_subs))))
+
+        if checks:
+            directive_obedience = sum(checks) / len(checks)
+
+    # Calibrated 0..100 quality_score
+    score = 100.0
+    if beep_rate == 0.0 and n >= 8:
+        score -= 7.0
+    elif beep_rate > 0.16:
+        score -= 60.0 * (beep_rate - 0.16)
+    score -= 1.5 * min(double_beep_lines, 6)
+
+    if char_3gram_rep > 0.15:
+        score -= 55.0 * (char_3gram_rep - 0.15)
+
+    skew = abs(nukumi_share - 0.50)
+    if skew > 0.05:
+        score -= 50.0 * (skew - 0.05)
+    if max_run >= 2:
+        score -= 3.5 * (max_run - 1)
+
+    score -= 28.0 * persona_drift_rate
+    score -= 12.0 * leak_line_count
+
+    if shelf_share == 0.0 and n >= 12:
+        score -= 4.0
+    elif shelf_share > 0.25:
+        score -= 45.0 * (shelf_share - 0.25)
+
+    if active_cycle and isinstance(active_cycle, dict):
+        score -= 8.0 * (1.0 - directive_obedience)
+
+    if new_inbox_count > 0 and viewer_pickup_rate < 0.8:
+        score -= 10.0 * (0.8 - viewer_pickup_rate)
+
+    score -= 25.0 * nb_n
+    if n >= 6 and len_std < 3.5:
+        score -= 4.0
+    if len_mean > 42.0:
+        score -= 1.0 * (len_mean - 42.0)
+
+    quality_score = round(max(0.0, min(100.0, score)), 1)
+
+    return {
+        "n": n,
+        "beep_rate": round(beep_rate, 4),
+        "nukumi_share": round(nukumi_share, 4),
+        "max_monologue_run": max_run,
+        "char_3gram_rep": round(char_3gram_rep, 4),
+        "len_mean": round(len_mean, 2),
+        "len_std": round(len_std, 2),
+        "persona_drift_rate": round(persona_drift_rate, 4),
+        "cjk_hangul_leaks": leak_line_count,
+        "shelf_share": round(shelf_share, 4),
+        "viewer_pickup_rate": round(viewer_pickup_rate, 4),
+        "directive_obedience": round(directive_obedience, 4),
+        "quality_score": quality_score,
+        "live_count": live_n,
+        "beep_count": beep_n,
+        "nice_boat_count": nb_n,
+        "nukumi_count": nukumi_n,
+        "robo_count": robo_n,
+        "other_speaker_count": other_spk_n,
+        "llm_count": llm_n,
+        "shelf_count": shelf_n,
+        "reply_count": reply_n,
+        "dup_exact_count": dup_exact_count,
+        "pee_prefix_count": pee_prefix_count,
+        "onushi_count": onushi_count,
+        "top_repeated_phrases": top_repeated,
+        "leaked_tokens": leaked_tokens,
+    }
+
+
+# ---------------------------------------------------------------------------
+# F3: Post-Critique Slicing, Before-vs-After PDCA Evaluator & State v2
+# ---------------------------------------------------------------------------
+
+
+def slice_post_critique_items(air_items: list[dict], active_cycle: dict | None) -> list[dict]:
+    """Extracts utterances aired under `active_cycle`, handling v2 provenance, legacy 5-field lines,
+    and mixed mid-cycle binary hot-reloads while excluding stale older-row beats."""
+    if not active_cycle or not isinstance(active_cycle, dict):
+        return []
+    cyc_kid = str(active_cycle.get("kritik_id") or active_cycle.get("bench") or "").strip()
+    cyc_row = int(active_cycle.get("row", 0) or 0)
+    act_air_ts = int(active_cycle.get("activated_air_ts", 0) or 0)
+
+    out: list[dict] = []
+    for it in air_items:
+        if not isinstance(it, dict):
+            continue
+        has_v2 = ("kritik_id" in it) or ("deryou_row" in it)
+        if has_v2:
+            it_kid = str(it.get("kritik_id", "") or "").strip()
+            it_row = int(it.get("deryou_row", 0) or 0)
+            # Explicitly exclude stale prefetched beats tagged with an older row or kritik_id
+            if it_row > 0 and cyc_row > 0 and it_row != cyc_row:
+                continue
+            if it_kid and cyc_kid and it_kid != cyc_kid:
+                continue
+            if (cyc_kid and it_kid == cyc_kid) or (cyc_row > 0 and it_row == cyc_row):
+                out.append(it)
+                continue
+            # v2 line with empty kritik_id & deryou_row == 0 (e.g. post-TTL shelf or NICE_BOAT)
+            if act_air_ts > 0 and int(it.get("ts", 0) or 0) > act_air_ts:
+                out.append(it)
+        else:
+            # Legacy 5-field JSONL fallback
+            if act_air_ts > 0 and int(it.get("ts", 0) or 0) > act_air_ts:
+                out.append(it)
+    return out
+
+
+slice_post_critique_window = slice_post_critique_items
+
+
+def evaluate_pdca_delta(
+    active_cycle: dict | None,
+    air_items: list[dict] | dict,
+    new_inbox_count: int = 0,
+    window_size: int = 30,
+    now_ts: int | None = None,
+) -> dict | None:
+    """Compares post-critique air slice (or pre-computed metrics dict) against `active_cycle['baseline_metrics']`
+    and returns a structured PDCA verdict (`IMPROVED` / `HELD` / `REGRESSED`)."""
+    if not active_cycle or not isinstance(active_cycle, dict):
+        return None
+    base = active_cycle.get("baseline_metrics")
+    if not isinstance(base, dict) or int(base.get("n", 0) or 0) <= 0:
+        return None
+
+    now_val = int(time.time()) if now_ts is None else int(now_ts)
+    score_before = float(base.get("quality_score", 0.0) or 0.0)
+    beep_before = float(base.get("beep_rate", 0.0) or 0.0)
+    rep_before = float(base.get("char_3gram_rep", 0.0) or 0.0)
+    nukumi_before = float(base.get("nukumi_share", 0.5) or 0.5)
+    drift_before = float(base.get("persona_drift_rate", 0.0) or 0.0)
+    leaks_before = int(base.get("cjk_hangul_leaks", 0) or 0)
+
+    if isinstance(air_items, dict):
+        post_m = dict(air_items)
+        post_n = int(post_m.get("n", 0) or 0)
+        total_post_n = post_n
+    else:
+        post_all = slice_post_critique_items(air_items, active_cycle)
+        eval_slice = post_all[-window_size:] if post_all else []
+        post_n = len(eval_slice)
+        total_post_n = len(post_all)
+        if post_n > 0:
+            post_m = compute_window_metrics(
+                eval_slice,
+                new_inbox_count=new_inbox_count,
+                active_cycle=active_cycle,
+                topic_search_items=post_all,
+            )
+        else:
+            post_m = {}
+
+    if post_n == 0:
+        return {
+            "row": int(active_cycle.get("row", 0) or 0),
+            "bench": str(active_cycle.get("bench") or active_cycle.get("kritik_id") or ""),
+            "kritik_id": str(active_cycle.get("kritik_id") or active_cycle.get("bench") or ""),
+            "evaluated_ts": now_val,
+            "post_n": 0,
+            "total_post_n": 0,
+            "insufficient_post": True,
+            "score_before": round(score_before, 1),
+            "prev_quality_score": round(score_before, 1),
+            "score_after": round(score_before, 1),
+            "delta_score": 0.0,
+            "beep_before": round(beep_before, 4),
+            "beep_after": round(beep_before, 4),
+            "rep_before": round(rep_before, 4),
+            "rep_after": round(rep_before, 4),
+            "nukumi_before": round(nukumi_before, 4),
+            "nukumi_after": round(nukumi_before, 4),
+            "leaks_after": 0,
+            "directive_obedience": 1.0,
+            "verdict": "HELD",
+            "summary_zh": "新批注生效后播出条数不足(0条)，维持上一轮基准观察",
+            "post_metrics": None,
+        }
+
+    score_after = float(post_m.get("quality_score", 0.0) or 0.0)
+    delta_score = round(score_after - score_before, 1)
+    beep_after = float(post_m.get("beep_rate", 0.0) or 0.0)
+    rep_after = float(post_m.get("char_3gram_rep", 0.0) or 0.0)
+    nukumi_after = float(post_m.get("nukumi_share", 0.5) or 0.5)
+    leaks_after = int(post_m.get("cjk_hangul_leaks", 0) or 0)
+    nb_after = int(post_m.get("nice_boat_count", 0) or 0)
+    obedience = float(post_m.get("directive_obedience", 1.0) or 1.0)
+    drift_after = float(post_m.get("persona_drift_rate", 0.0) or 0.0)
+
+    # Classification rules (with small post_n < MIN_PDCA_POST_N guard)
+    if post_n < MIN_PDCA_POST_N:
+        if nb_after > 0 or leaks_after > 0 or (beep_after > 0.50 and beep_before <= 0.25):
+            verdict = "REGRESSED"
+        else:
+            verdict = "HELD"
+    else:
+        is_regressed = (
+            delta_score <= -10.0
+            or (beep_after > 0.25 and beep_after > beep_before + 0.05)
+            or (rep_after >= 0.32 and rep_after > rep_before + 0.08)
+            or nb_after > 0
+            or (leaks_after > leaks_before and (leaks_after >= 2 or delta_score < 0.0))
+        )
+        if is_regressed:
+            verdict = "REGRESSED"
+        elif delta_score >= 5.0 or (
+            delta_score >= 2.0
+            and (
+                (beep_before > 0.22 and 0.04 <= beep_after <= 0.20)
+                or (rep_before >= 0.28 and rep_after <= rep_before - 0.08)
+                or (leaks_before > 0 and leaks_after == 0)
+                or (drift_before >= 0.25 and drift_after <= 0.10)
+            )
+        ):
+            verdict = "IMPROVED"
+        else:
+            verdict = "HELD"
+
+    notes: list[str] = [
+        f"总分{score_before:.1f}→{score_after:.1f}({delta_score:+.1f},{verdict})",
+        f"BEEP率{beep_before*100:.0f}%→{beep_after*100:.0f}%",
+        f"3gram重复{rep_before*100:.0f}%→{rep_after*100:.0f}%",
+        f"ぬくみ占比{nukumi_before*100:.0f}%→{nukumi_after*100:.0f}%",
+    ]
+    leaked_toks = list(post_m.get("leaked_tokens") or [])
+    if leaks_after > 0:
+        tok_note = f"({','.join(str(t) for t in leaked_toks[:3])})" if leaked_toks else ""
+        notes.append(f"中韩字符漏出{leaks_after}条{tok_note}")
+    if nb_after > 0:
+        notes.append(f"NICE_BOAT遮断{nb_after}次")
+
+    return {
+        "row": int(active_cycle.get("row", 0) or 0),
+        "bench": str(active_cycle.get("bench") or active_cycle.get("kritik_id") or ""),
+        "kritik_id": str(active_cycle.get("kritik_id") or active_cycle.get("bench") or ""),
+        "evaluated_ts": now_val,
+        "post_n": post_n,
+        "total_post_n": total_post_n,
+        "insufficient_post": post_n < MIN_PDCA_POST_N,
+        "score_before": round(score_before, 1),
+        "prev_quality_score": round(score_before, 1),
+        "score_after": round(score_after, 1),
+        "delta_score": delta_score,
+        "beep_before": round(beep_before, 4),
+        "beep_after": round(beep_after, 4),
+        "rep_before": round(rep_before, 4),
+        "rep_after": round(rep_after, 4),
+        "nukumi_before": round(nukumi_before, 4),
+        "nukumi_after": round(nukumi_after, 4),
+        "leaks_after": leaks_after,
+        "directive_obedience": round(obedience, 4),
+        "verdict": verdict,
+        "summary_zh": "、".join(notes),
+        "post_metrics": post_m,
+    }
+
+
+def compact_pdca_history_entry(pdca_eval: dict) -> dict:
+    return {
+        "row": int(pdca_eval.get("row", 0) or 0),
+        "bench": str(pdca_eval.get("bench") or pdca_eval.get("kritik_id") or ""),
+        "kritik_id": str(pdca_eval.get("kritik_id") or pdca_eval.get("bench") or ""),
+        "evaluated_ts": int(pdca_eval.get("evaluated_ts", 0) or 0),
+        "post_n": int(pdca_eval.get("post_n", 0) or 0),
+        "score_before": round(float(pdca_eval.get("score_before", 0.0) or 0.0), 1),
+        "score_after": round(float(pdca_eval.get("score_after", 0.0) or 0.0), 1),
+        "delta_score": round(float(pdca_eval.get("delta_score", 0.0) or 0.0), 1),
+        "beep_before": round(float(pdca_eval.get("beep_before", 0.0) or 0.0), 4),
+        "beep_after": round(float(pdca_eval.get("beep_after", 0.0) or 0.0), 4),
+        "rep_before": round(float(pdca_eval.get("rep_before", 0.0) or 0.0), 4),
+        "rep_after": round(float(pdca_eval.get("rep_after", 0.0) or 0.0), 4),
+        "directive_obedience": round(float(pdca_eval.get("directive_obedience", 1.0) or 1.0), 4),
+        "verdict": str(pdca_eval.get("verdict", "HELD") or "HELD"),
+        "summary_zh": str(pdca_eval.get("summary_zh", "") or ""),
+    }
+
+
+def upgrade_state_v2(st: dict, work_dir: Path) -> dict:
+    """Upgrades v1 or partial `deryou_state.json` to v2 in-place without losing pending/history state."""
+    out = dict(st) if isinstance(st, dict) else {}
+    out["schema_version"] = 2
+    hist = out.get("history")
+    out["history"] = [h for h in hist if isinstance(h, dict)][-STATE_HISTORY_MAX:] if isinstance(hist, list) else []
+
+    if isinstance(out.get("pending_row"), int) and "pending_air_ts" not in out:
+        out["pending_air_ts"] = int(out.get("last_submitted_air_ts", 0) or 0)
+    out.setdefault("pending_row", None)
+    out.setdefault("pending_bench", "")
+    out.setdefault("pending_since_ts", 0)
+    out.setdefault("pending_air_ts", 0)
+    out.setdefault("pending_beep_policy", "")
+    out.setdefault("pending_baseline_metrics", None)
+    out.setdefault("pending_pdca_eval", None)
+
+    if not isinstance(out.get("active_cycle"), dict):
+        last_row = int(out.get("last_done_row", 0) or 0)
+        zh_path = work_dir / "deryou_zh.txt"
+        if last_row >= 1 and zh_path.is_file():
+            zh_meta = load_json_safe(work_dir / "deryou_zh.json")
+            bench_str = str(zh_meta.get("kritik_id") or zh_meta.get("bench") or "").strip()
+            try:
+                zh_txt, f_top = sanitize_deryou_zh(zh_path.read_text(encoding="utf-8"))
+            except OSError:
+                zh_txt, f_top = "", ""
+            out["active_cycle"] = {
+                "row": last_row,
+                "bench": bench_str,
+                "kritik_id": bench_str,
+                "activated_ts": int(out.get("last_done_ts", 0) or 0),
+                "activated_air_ts": int(out.get("last_submitted_air_ts", 0) or 0),
+                "beep_policy": str(zh_meta.get("beep_policy") or "normal"),
+                "preferred_beep_word": str(zh_meta.get("preferred_beep_word") or ""),
+                "fresh_topic_ja": str(zh_meta.get("fresh_topic_ja") or f_top or ""),
+                "force_alternating_speakers": bool(zh_meta.get("force_alternating_speakers", True)),
+                "banned_phrases": list(zh_meta.get("banned_phrases") or []),
+                "zh_full": zh_txt,
+                "baseline_metrics": None,
+            }
+        else:
+            out["active_cycle"] = None
+    return out
+
+
+def make_unique_bench_id(now_dt: datetime.datetime, st: dict) -> str:
+    used: set[str] = set()
+    pb = str(st.get("pending_bench", "") or "").strip()
+    if pb:
+        used.add(pb)
+    ac = st.get("active_cycle")
+    if isinstance(ac, dict):
+        for k in ("bench", "kritik_id"):
+            v = str(ac.get(k, "") or "").strip()
+            if v:
+                used.add(v)
+    for h in st.get("history") or []:
+        if isinstance(h, dict):
+            for k in ("bench", "kritik_id"):
+                v = str(h.get(k, "") or "").strip()
+                if v:
+                    used.add(v)
+    dt = now_dt
+    for _ in range(120):
+        cand = f"mini_kritik_{dt.strftime('%Y%m%d_%H%M%S')}"
+        if cand not in used:
+            return cand
+        dt = dt + datetime.timedelta(seconds=1)
+    return f"mini_kritik_{dt.strftime('%Y%m%d_%H%M%S')}"
+
+
+# ---------------------------------------------------------------------------
+# F6: Fresh Inbox Window Filter & Stale `体の今` Telemetry Hygiene
+# ---------------------------------------------------------------------------
+
+
+def parse_item_epoch_ts(raw_ts: object) -> float:
+    if raw_ts is None or isinstance(raw_ts, bool):
+        return 0.0
+    if isinstance(raw_ts, (int, float)):
+        val = float(raw_ts)
+        if not math.isfinite(val) or val <= 0:
+            return 0.0
+        if val > 1e14:
+            return val / 1_000_000.0
+        if val > 1e11:
+            return val / 1000.0
+        return val
+    s = str(raw_ts).strip()
+    if not s:
+        return 0.0
+    if re.match(r"^[+-]?\d+(?:\.\d+)?$", s):
+        try:
+            val = float(s)
+        except ValueError:
+            return 0.0
+        if not math.isfinite(val) or val <= 0:
+            return 0.0
+        if val > 1e14:
+            return val / 1_000_000.0
+        if val > 1e11:
+            return val / 1000.0
+        return val
+    iso_s = s.replace("/", "-")
+    if iso_s.endswith("Z"):
+        iso_s = iso_s[:-1] + "+00:00"
+    try:
+        dt = datetime.datetime.fromisoformat(iso_s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=JST)
+        return max(0.0, dt.timestamp())
+    except ValueError:
+        return 0.0
+
+
+def load_inbox_comments_for_window(
+    inbox_path: Path,
+    window_start_ts: float | int = 0.0,
+    limit: int = 5,
+) -> tuple[int, int, list[str]]:
+    """Returns `(archive_total, new_inbox_count, new_comments)` filtered by `item_ts >= window_start_ts`."""
     if not inbox_path.is_file():
-        return 0, []
+        return 0, 0, []
     try:
         data = json.loads(inbox_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return 0, []
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return 0, 0, []
     rows = (
         data
         if isinstance(data, list)
@@ -145,31 +1073,220 @@ def load_recent_inbox_comments(inbox_path: Path, limit: int = 5) -> tuple[int, l
         if isinstance(data, dict)
         else []
     )
-    valid = [r for r in rows if isinstance(r, dict) and str(r.get("text", "")).strip()]
-    snippets: list[str] = []
-    for r in valid[-limit:]:
-        txt = re.sub(r"\s+", " ", str(r.get("text", "")).strip())[:60]
-        snippets.append(txt)
-    return len(valid), snippets
+    if not isinstance(rows, list):
+        return 0, 0, []
+
+    seen_fp: set[str] = set()
+    valid: list[tuple[float, str]] = []
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        txt = re.sub(r"\s+", " ", str(r.get("text", "")).strip())
+        if not txt:
+            continue
+        who = str(r.get("who", ""))
+        raw_t = r.get("ts", "")
+        fp = hashlib.sha256(f"{raw_t}\x1f{who}\x1f{txt}".encode("utf-8", errors="replace")).hexdigest()[:24]
+        if fp in seen_fp:
+            continue
+        seen_fp.add(fp)
+        valid.append((parse_item_epoch_ts(raw_t), txt[:60]))
+
+    cutoff = float(window_start_ts or 0.0)
+    if cutoff > 0.0:
+        fresh = [txt for ts_val, txt in valid if ts_val >= cutoff]
+    else:
+        fresh = [txt for _, txt in valid]
+    return len(valid), len(fresh), (fresh[-limit:] if limit > 0 else [])
 
 
-def parse_karada_yt_summary(karada_cell_json: str | None) -> str:
-    if not karada_cell_json:
+def load_recent_inbox_comments(inbox_path: Path, limit: int = 5) -> tuple[int, list[str]]:
+    archive_total, _, all_recent = load_inbox_comments_for_window(inbox_path, window_start_ts=0.0, limit=limit)
+    return archive_total, all_recent
+
+
+def parse_karada_timestamp_sec(raw_val: object, now_ts: float) -> tuple[float | None, str]:
+    if raw_val is None or isinstance(raw_val, bool):
+        return None, ""
+    if isinstance(raw_val, (int, float)):
+        ts = parse_item_epoch_ts(raw_val)
+        if ts >= 946684800.0:
+            return ts, datetime.datetime.fromtimestamp(ts, JST).strftime("%Y-%m-%d %H:%M")
+        return None, ""
+    s = str(raw_val).strip()
+    if not s:
+        return None, ""
+    if re.match(r"^\d+(?:\.\d+)?$", s):
+        ts = parse_item_epoch_ts(s)
+        if ts >= 946684800.0:
+            return ts, datetime.datetime.fromtimestamp(ts, JST).strftime("%Y-%m-%d %H:%M")
+        return None, s[:24]
+    m_ymd = re.search(r"(20\d{2})[-/](\d{1,2})[-/](\d{1,2})[T\s]+(\d{1,2}):(\d{2})(?::(\d{2}))?", s)
+    if m_ymd:
+        y, mo, d, hh, mm, ss = (
+            int(m_ymd.group(1)),
+            int(m_ymd.group(2)),
+            int(m_ymd.group(3)),
+            int(m_ymd.group(4)),
+            int(m_ymd.group(5)),
+            int(m_ymd.group(6) or 0),
+        )
+        try:
+            dt = datetime.datetime(y, mo, d, hh, mm, ss, tzinfo=JST)
+            return dt.timestamp(), f"{y:04d}-{mo:02d}-{d:02d} {hh:02d}:{mm:02d}"
+        except ValueError:
+            return None, s[:24]
+    m_md = re.search(r"(?<!\d)(\d{1,2})[-/](\d{1,2})\s+(\d{1,2}):(\d{2})(?::(\d{2}))?", s)
+    if m_md:
+        mo, d, hh, mm, ss = (
+            int(m_md.group(1)),
+            int(m_md.group(2)),
+            int(m_md.group(3)),
+            int(m_md.group(4)),
+            int(m_md.group(5) or 0),
+        )
+        now_dt = datetime.datetime.fromtimestamp(now_ts, JST)
+        for yr in (now_dt.year, now_dt.year - 1):
+            try:
+                cand = datetime.datetime(yr, mo, d, hh, mm, ss, tzinfo=JST)
+                if cand.timestamp() <= now_ts + 86400:
+                    return cand.timestamp(), f"{yr:04d}-{mo:02d}-{d:02d} {hh:02d}:{mm:02d}"
+            except ValueError:
+                continue
+    return None, s[:24]
+
+
+def parse_karada_yt_summary(
+    karada_cell_json: str | None,
+    now_ts: float | int | None = None,
+    stale_after_sec: int = KARADA_STALE_SEC,
+    fallback_text: str | None = None,
+) -> str:
+    eff_now = float(time.time() if now_ts is None else now_ts)
+    candidates = [c for c in (karada_cell_json, fallback_text) if c and str(c).strip()]
+    if not candidates:
         return "未計測"
-    try:
-        obj = json.loads(karada_cell_json)
-    except json.JSONDecodeError:
-        return "未計測"
-    if not isinstance(obj, dict):
-        return "未計測"
-    yt = obj.get("yt")
-    if not isinstance(yt, dict):
-        return "未計測"
-    t_str = str(yt.get("t", "")).strip() or "時刻不明"
-    lv = yt.get("live_viewers", "未計測")
-    subs = yt.get("subs", "未計測")
-    views = yt.get("views", "未計測")
-    return f"同時視聴={lv}, 登録者={subs}, 総再生={views} ({t_str}実測)"
+
+    for raw in candidates:
+        raw_s = str(raw).strip()
+        try:
+            obj = json.loads(raw_s)
+        except json.JSONDecodeError:
+            obj = None
+
+        if isinstance(obj, dict):
+            yt = obj.get("yt") if isinstance(obj.get("yt"), dict) else None
+            src = yt if yt is not None else (obj if any(k in obj for k in ("live_viewers", "subs", "views")) else None)
+            if src is not None:
+                lv = src.get("live_viewers", "未計測")
+                subs = src.get("subs", "未計測")
+                views = src.get("views", "未計測")
+                yt_ts, yt_lbl = parse_karada_timestamp_sec(src.get("t"), eff_now)
+                top_ts, top_lbl = parse_karada_timestamp_sec(obj.get("t"), eff_now)
+                moji_ts, moji_lbl = parse_karada_timestamp_sec(obj.get("t_moji"), eff_now)
+                valid_ts = [t for t in (yt_ts, top_ts) if t is not None]
+                sample_ts = min(valid_ts) if valid_ts else moji_ts
+                t_label = yt_lbl or top_lbl or moji_lbl or "時刻不明"
+                is_stale = sample_ts is None or (eff_now - sample_ts) > stale_after_sec
+                tag = f"{t_label}・参考・古い計測" if is_stale else f"{t_label}実測"
+                return f"同時視聴={lv}, 登録者={subs}, 総再生={views} ({tag})"
+
+        m_lv = re.search(r"同時視聴\s*[=:：]?\s*(\d+)", raw_s)
+        m_sb = re.search(r"登録者\s*[=:：]?\s*(\d+)", raw_s)
+        m_vw = re.search(r"総再生\s*[=:：]?\s*(\d+)", raw_s)
+        if m_lv or m_sb or m_vw:
+            lv = m_lv.group(1) if m_lv else "未計測"
+            subs = m_sb.group(1) if m_sb else "未計測"
+            views = m_vw.group(1) if m_vw else "未計測"
+            txt_ts, txt_lbl = parse_karada_timestamp_sec(raw_s, eff_now)
+            t_label = txt_lbl or "時刻不明"
+            is_stale = txt_ts is None or (eff_now - txt_ts) > stale_after_sec
+            tag = f"{t_label}・参考・古い計測" if is_stale else f"{t_label}実測"
+            return f"同時視聴={lv}, 登録者={subs}, 総再生={views} ({tag})"
+
+    return "未計測"
+
+
+# ---------------------------------------------------------------------------
+# F4: Conditional デ量 Prompting & <= 1,800-Char Budget
+# ---------------------------------------------------------------------------
+
+
+def determine_beep_policy(metrics: dict, pdca_delta: dict | None = None) -> str:
+    beep_rate = float(metrics.get("beep_rate", 0.0) or 0.0)
+    n = max(1, int(metrics.get("n", 0) or 0))
+    beep_count = int(metrics.get("beep_count", metrics.get("beep_n", round(beep_rate * n))) or 0)
+    if beep_rate > 0.20:
+        return "suppress"
+    if isinstance(pdca_delta, dict) and pdca_delta:
+        verdict = str(pdca_delta.get("verdict", ""))
+        b_before = float(pdca_delta.get("beep_before", 0.0) or 0.0)
+        b_after = float(pdca_delta.get("beep_after", beep_rate) or 0.0)
+        if verdict == "REGRESSED" or (b_after > b_before + 0.08 and b_after > 0.15):
+            return "suppress"
+    if beep_rate <= 0.0 or (beep_rate < 0.06 and beep_count == 0):
+        return "encourage_once"
+    return "normal"
+
+
+def build_system_zh(beep_policy: str = "normal") -> str:
+    if beep_policy == "suppress":
+        beep_rule = (
+            "3. 消音禁令：当前BEEP过密或恶化，本轮严禁埋设消音词，要求纯LIVE冷面拆台（严禁提及消音词或伏字）。\n"
+        )
+    elif beep_policy == "encourage_once":
+        beep_rule = (
+            "3. 消音埋点：近期0消音偏平淡，高潮处自然设计1处任侠词（仅限：落とし前、シノギ、カチコミ、スジを通す）。\n"
+        )
+    else:
+        beep_rule = (
+            "3. 消音节制：消音非必须；仅高潮自然契合时最多点缀1处任侠词（仅限：落とし前、シノギ、カチコミ、スジを通す）。\n"
+        )
+    return (
+        "你是深夜自律电台「文心局」总导演「デ量」。台上仅「ぬくみ」（任侠亲分、自称「ワシ」）与「ロボアンカ」（低音机器人，禁行头「ピー。」）。\n"
+        "请据实测写4〜5条简体中文批注（260字内）指导「关亡婆」：\n"
+        "1. 诊断：仅据实测与PDCA指出节奏、复读、反差或声源问题；未提供写「未計測」，标「参考・古い計測」勿当实时变化。\n"
+        "2. 话题与反转：切换全新切入点（禁重复上轮话题），设计第3句冷面拆台或量化反转。\n"
+        + beep_rule
+        + "勿代写日文台词（角色名写ぬくみ/ロボアンカ）；末行单独输出纯日文：【新お題】<22字以内の具体的な日本語お題>\n"
+        "【安全边界】严禁自伤、暴力、违法药物武器、儿童侵害、色情歧视、隐私或侵权。"
+    )
+
+
+DERYOU_SYSTEM_ZH = build_system_zh("normal")
+
+
+def _trunc_clean(text: str, cap: int) -> str:
+    s = re.sub(r"\s+", " ", str(text or "").strip())
+    if cap <= 0:
+        return ""
+    if len(s) <= cap:
+        return s
+    return s[: max(1, cap - 1)] + "…"
+
+
+def resolve_prev_deryou_zh(work_dir: Path, active_cycle: dict | None = None) -> str:
+    zh_path = work_dir / "deryou_zh.txt"
+    file_zh = ""
+    file_mtime = 0.0
+    if zh_path.is_file():
+        try:
+            file_mtime = zh_path.stat().st_mtime
+            file_zh, _ = sanitize_deryou_zh(zh_path.read_text(encoding="utf-8"))
+        except OSError:
+            file_zh = ""
+    cycle_zh = ""
+    act_ts = 0
+    if isinstance(active_cycle, dict):
+        act_ts = int(active_cycle.get("activated_ts", 0) or 0)
+        raw_c = str(active_cycle.get("zh_full", "")).strip()
+        if raw_c:
+            cycle_zh, _ = sanitize_deryou_zh(raw_c)
+    if cycle_zh:
+        if file_zh and act_ts > 0 and file_mtime > (act_ts + 10):
+            return file_zh
+        return cycle_zh
+    return file_zh
 
 
 def build_broadcast_report(
@@ -179,75 +1296,448 @@ def build_broadcast_report(
     prev_deryou_zh: str,
     yt_summary: str = "未計測",
     window_size: int = 30,
+    metrics: dict | None = None,
+    pdca_delta: dict | None = None,
+    active_cycle: dict | None = None,
+    beep_policy: str | None = None,
+    new_inbox_count: int | None = None,
+    max_total_chars: int = MAX_PROMPT_CHARS,
 ) -> tuple[str, int, int]:
-    """Returns `(request_text, latest_ts, window_count)`."""
-    window = air_items[-window_size:]
+    """Returns `(request_text, latest_ts, window_count)` with `len(system_zh) + len(request_text) <= max_total_chars`."""
+    window = air_items[-window_size:] if window_size > 0 else list(air_items)
     if not window:
         return "", 0, 0
 
-    latest_ts = max(int(x.get("ts", 0) or 0) for x in window)
-    earliest_ts = min(int(x.get("ts", 0) or 0) for x in window if int(x.get("ts", 0) or 0) > 0)
+    pos_ts = [int(x.get("ts", 0) or 0) for x in window if int(x.get("ts", 0) or 0) > 0]
+    latest_ts = max(pos_ts) if pos_ts else 0
+    earliest_ts = min(pos_ts) if pos_ts else 0
     span_min = max(1, round((latest_ts - earliest_ts) / 60.0)) if latest_ts > earliest_ts > 0 else 1
 
-    src_counts: collections.Counter[str] = collections.Counter()
-    state_counts: collections.Counter[str] = collections.Counter()
+    eff_new_inbox = len(inbox_recent) if new_inbox_count is None else max(0, int(new_inbox_count))
+
+    computed = (
+        dict(metrics)
+        if isinstance(metrics, dict)
+        else compute_window_metrics(window, new_inbox_count=eff_new_inbox, active_cycle=active_cycle)
+    )
     spk_counts: collections.Counter[str] = collections.Counter()
-    subs_seen: list[str] = []
-
     for it in window:
-        src_counts[str(it.get("source", "unknown"))] += 1
         st = str(it.get("state", "LIVE"))
-        state_counts[st] += 1
         spk = str(it.get("speaker", "")).strip()
-        if spk:
+        if spk and st != "NICE_BOAT":
             spk_counts[spk] += 1
-        sub = str(it.get("subtitle", "")).strip()
-        if sub and st != "NICE_BOAT":
-            subs_seen.append(sub)
 
-    dup_count = len(subs_seen) - len(set(subs_seen))
+    n = len(window)
+    llm_n = int(computed.get("llm_count", computed.get("llm_n", 0)))
+    shelf_n = int(computed.get("shelf_count", computed.get("shelf_n", 0)))
+    reply_n = int(computed.get("reply_count", computed.get("reply_n", 0)))
+    live_n = int(computed.get("live_count", computed.get("live_n", 0)))
+    beep_n = int(computed.get("beep_count", computed.get("beep_n", 0)))
+    nb_n = int(computed.get("nice_boat_count", computed.get("nice_boat_n", 0)))
+    beep_rate = float(computed.get("beep_rate", beep_n / max(1, n)))
+    shelf_share = float(computed.get("shelf_share", shelf_n / max(1, n)))
+    mono_run = int(computed.get("max_monologue_run", 1))
+    dup_count = int(computed.get("dup_exact_count", computed.get("dup_count", 0)))
+    rep_rate = float(computed.get("char_3gram_rep", 0.0))
+    drift_rate = float(computed.get("persona_drift_rate", 0.0))
+    leaks_n = int(computed.get("cjk_hangul_leaks", 0))
+    q_score = float(computed.get("quality_score", 100.0))
+    pickup_val = computed.get(
+        "viewer_pickup_rate",
+        min(1.0, reply_n / eff_new_inbox) if eff_new_inbox > 0 else 1.0,
+    )
 
-    tail_lines: list[str] = []
-    for it in window[-12:]:
-        src = str(it.get("source", "?"))
-        st = str(it.get("state", "LIVE"))
-        spk = str(it.get("speaker", "")).strip() or "局"
-        sub = re.sub(r"\s+", " ", str(it.get("subtitle", "")).strip())[:56]
-        tail_lines.append(f"- [{src}/{st}] {spk}：{sub}")
+    eff_policy = beep_policy or determine_beep_policy(computed, pdca_delta)
+    sys_zh = build_system_zh(eff_policy)
+    req_budget = max(320, max_total_chars - len(sys_zh))
 
     now_jst = datetime.datetime.now(JST).strftime("%Y-%m-%d %H:%M:%S JST")
-    llm_n = src_counts.get("llm", 0)
-    shelf_n = src_counts.get("shelf", 0)
-    reply_n = src_counts.get("comment_reply", 0) + src_counts.get("comment_fallback", 0)
-    live_n = state_counts.get("LIVE", 0)
-    beep_n = state_counts.get("BEEP", 0)
-    nb_n = state_counts.get("NICE_BOAT", 0)
     spk_str = ", ".join(f"{k}={v}" for k, v in spk_counts.most_common(4)) or "なし"
+    pickup_str = f"{round(float(pickup_val) * 100)}%" if eff_new_inbox > 0 else "新規0件"
+    raw_prev = prev_deryou_zh.strip() or str((active_cycle or {}).get("zh_full", "")).strip()
 
-    comments_block = (
-        " / ".join(f"「{c}」" for c in inbox_recent)
-        if inbox_recent
-        else "直近コメントなし"
-    )
-    prev_note = re.sub(r"\s+", " ", prev_deryou_zh.strip())[:160] if prev_deryou_zh.strip() else "なし（初回）"
+    if eff_policy == "suppress":
+        beep_tail = "本轮严禁埋设消音词，要求纯LIVE冷面拆台（严禁提及任何消音词）。"
+    elif eff_policy == "encourage_once":
+        beep_tail = "并在高潮自然设计1处触发1kHz消音BEEP的『落とし前・シノギ・カチコミ・スジを通す』埋点。"
+    else:
+        beep_tail = "消音非必须（仅高潮最多点缀1处『落とし前・シノギ・カチコミ・スジを通す』）。"
 
-    report = (
-        f"【ミニマル文心局 ライブ配信実測データ】({now_jst})\n"
-        f"・集計範囲: 直近 {len(window)} 発話（約 {span_min} 分間）\n"
-        f"・音源内訳: 关亡婆(llm)={llm_n}, 棚台本(shelf)={shelf_n}, コメント返し={reply_n}\n"
-        f"・放送状態: LIVE={live_n}, 消音BEEP={beep_n}, NICE_BOAT遮断={nb_n}\n"
-        f"・話者比率: {spk_str} / 重複セリフ数={dup_count}\n"
-        f"・YouTube指標: {yt_summary}\n"
-        f"・視聴者コメント箱(計{inbox_total}件・直近): {comments_block}\n"
-        f"・前回デ量批注(抜粋): {prev_note}\n\n"
-        f"【直近オンエア台詞（新しい順の末尾12行）】\n"
-        + "\n".join(tail_lines)
-        + "\n\n"
-        "请根据以上真实播出数据，用简体中文输出4〜6条导演批注（300字以内）："
-        "指出当前直播节奏或套路问题，并明确告诉「关亡婆」下一段双人日文台词该怎么改"
-        "（新话题切入点、第3句反转、以及触发消音BEEP的『落とし前・シノギ・カチコミ・スジを通す』埋点）。不要写日文台词正文。"
+    footer = (
+        f"\n\n请据以上实测与PDCA结果，用简体中文写4〜5条导演批注（260字以内）："
+        f"指出节奏或套路问题，切换全新话题并设计第3句反转；{beep_tail}勿代写日文台词。末行必须输出：\n"
+        f"【新お題】<22字以内の具体的な日本語お題>"
     )
-    return report, latest_ts, len(window)
+
+    tiers = (
+        # (tail_n, sub_cap, cmt_n, cmt_cap, prev_cap, yt_cap, rep_n, rep_cap)
+        (12, 52, 5, 48, 360, 88, 4, 16),
+        (12, 40, 4, 34, 360, 72, 4, 14),
+        (10, 34, 3, 26, 360, 64, 3, 12),
+        (8, 28, 3, 20, 360, 56, 3, 10),
+        (6, 24, 2, 18, 360, 48, 2, 10),
+        (4, 20, 1, 16, 220, 40, 2, 8),
+    )
+
+    rep_phrases = list(
+        computed.get("top_repeated_phrases")
+        or computed.get("repeated_phrases")
+        or computed.get("banned_phrases")
+        or []
+    )
+    last_body = ""
+    for tail_n, sub_cap, cmt_n, cmt_cap, prev_cap, yt_cap, rep_n, rep_cap in tiers:
+        yt_s = _trunc_clean(yt_summary, yt_cap)
+        if inbox_recent and eff_new_inbox > 0:
+            cmts = " / ".join(f"「{_trunc_clean(c, cmt_cap)}」" for c in inbox_recent[-cmt_n:])
+        elif inbox_total > 0:
+            cmts = "直近窓の新規コメントなし"
+        else:
+            cmts = "なし"
+
+        prev_s = _trunc_clean(raw_prev, prev_cap) if raw_prev else "なし（初回）"
+
+        pdca_block = ""
+        if isinstance(pdca_delta, dict) and pdca_delta:
+            verdict = str(pdca_delta.get("verdict", "HELD"))
+            sb = float(pdca_delta.get("score_before", pdca_delta.get("prev_quality_score", q_score)))
+            sa = float(pdca_delta.get("score_after", q_score))
+            ds = float(pdca_delta.get("delta_score", sa - sb))
+            bb = round(float(pdca_delta.get("beep_before", 0.0)) * 100)
+            ba = round(float(pdca_delta.get("beep_after", beep_rate)) * 100)
+            rb = round(float(pdca_delta.get("rep_before", 0.0)) * 100)
+            ra = round(float(pdca_delta.get("rep_after", rep_rate)) * 100)
+            nb_sh = round(float(pdca_delta.get("nukumi_before", 0.5)) * 100)
+            na_sh = round(float(pdca_delta.get("nukumi_after", 0.5)) * 100)
+            prev_top = _trunc_clean(str((active_cycle or {}).get("fresh_topic_ja", "") or "なし"), 24)
+            rep_s = " / ".join(f"「{_trunc_clean(p, rep_cap)}」" for p in rep_phrases[:rep_n]) or "なし"
+            pdca_block = (
+                f"【前回PDCA答え合わせ】判定={verdict} (品質{sb:.1f}→{sa:.1f}, {ds:+.1f} / 前回お題={prev_top})\n"
+                f"・変化: BEEP率{bb}%→{ba}%, ぬくみ比{nb_sh}%→{na_sh}%, 3gram反復{rb}%→{ra}% / 反復句: {rep_s}\n"
+            )
+        elif rep_phrases:
+            rep_s = " / ".join(f"「{_trunc_clean(p, rep_cap)}」" for p in rep_phrases[:rep_n])
+            pdca_block = f"・要注意の反復句: {rep_s}\n"
+
+        t_lines: list[str] = []
+        for it in window[-tail_n:]:
+            src = str(it.get("source", "?"))[:12]
+            st = str(it.get("state", "LIVE"))
+            spk = _trunc_clean(str(it.get("speaker", "")).strip() or "局", 8)
+            sub = _trunc_clean(str(it.get("subtitle", "")), sub_cap)
+            t_lines.append(f"- [{src}/{st}] {spk}：{sub}")
+
+        body = (
+            f"【ミニマル文心局 ライブ配信実測データ】({now_jst})\n"
+            f"・集計: 直近{n}発話(約{span_min}分) / 品質スコア={q_score:.1f}/100\n"
+            f"・音源: 关亡婆(llm)={llm_n}, 棚台本(shelf)={shelf_n}(比率{round(shelf_share * 100)}%), コメント返し={reply_n}\n"
+            f"・状態: LIVE={live_n}, 消音BEEP={beep_n}(率{round(beep_rate * 100)}%・方針={eff_policy}), NICE_BOAT={nb_n}\n"
+            f"・話者・反復: {spk_str}(連続独白={mono_run}) / 重複={dup_count}, 3gram反復={round(rep_rate * 100)}%, 口調崩れ={round(drift_rate * 100)}%, 中韓漏れ={leaks_n}\n"
+            f"・YouTube指標: {yt_s}\n"
+            f"・視聴者コメント箱(新規{eff_new_inbox}/累計{inbox_total}件・拾い率={pickup_str}): {cmts}\n"
+            f"・前回デ量批注: {prev_s}\n"
+            + pdca_block
+            + f"\n【直近オンエア台詞（末尾{len(t_lines)}行）】\n"
+            + "\n".join(t_lines)
+        )
+        last_body = body
+        candidate = body + footer
+        if len(candidate) <= req_budget:
+            return candidate, latest_ts, n
+
+    allow_body = max(1, req_budget - len(footer) - 1)
+    hard_trimmed = last_body[:allow_body] + "…" + footer
+    return hard_trimmed[:req_budget], latest_ts, n
+
+
+# ---------------------------------------------------------------------------
+# F7: Structured Control Actuation (`work/deryou_zh.json` v2) & Auto-Dampening
+# ---------------------------------------------------------------------------
+
+
+def extract_banned_phrases(
+    window: list[dict],
+    regressed: bool,
+    persona_drift_rate: float = 0.0,
+) -> list[str]:
+    """Extracts <=8 non-empty strings (2..=24 chars), free of '■■■', duplicates, and 4-gram overlap."""
+    out: list[str] = []
+    covered_4grams: set[str] = set()
+
+    def grams4(s: str) -> set[str]:
+        return {s[i : i + 4] for i in range(len(s) - 3)} if len(s) >= 4 else set()
+
+    def add_cand(raw: str, check_overlap: bool = True) -> None:
+        s = re.sub(r"[\r\n\t]+", " ", raw).strip()
+        if not (2 <= len(s) <= 24):
+            return
+        if "■■" in s or "伏字" in s or s in SAFE_PERSONA_TOKENS:
+            return
+        if s.count("「") < s.count("」") or s.count("『") < s.count("』"):
+            return
+        if s in out or len(out) >= 8:
+            return
+        g4 = grams4(s)
+        if check_overlap and g4 and (g4 & covered_4grams):
+            return
+        out.append(s)
+        covered_4grams.update(g4)
+
+    subs = [
+        str(x.get("subtitle", "")).strip()
+        for x in window
+        if str(x.get("state", "LIVE")) != "NICE_BOAT" and str(x.get("subtitle", "")).strip()
+    ]
+    if regressed or persona_drift_rate >= 0.15 or any(ROBO_PEE_PREFIX_RE.search(s) for s in subs):
+        add_cand("ピー。", check_overlap=False)
+    if regressed or any("おぬし" in s for s in subs):
+        add_cand("おぬし", check_overlap=False)
+    if any("貴様" in s for s in subs):
+        add_cand("貴様", check_overlap=False)
+
+    frag_doc_freq: collections.Counter[str] = collections.Counter()
+    for sub in subs:
+        cleaned_sub = ROBO_PEE_PREFIX_RE.sub("", sub)
+        seen_in_sub: set[str] = set()
+        for chunk in cleaned_sub.split("■■■"):
+            chunk = chunk.lstrip("」』）…・ 、。！？!?\u3000 ").rstrip("…・ 、。！？!?\u3000 ")
+            for clause in re.split(r"[。！？!?、\s]+", chunk):
+                clause = clause.lstrip("」』）…・ ").rstrip("…・ ")
+                for k in (8, 7, 6, 5, 4):
+                    if len(clause) >= k:
+                        cand = clause[:k].strip("、。…・ ")
+                        if 4 <= len(cand) <= 24 and cand not in SAFE_PERSONA_TOKENS and "■■" not in cand:
+                            seen_in_sub.add(cand)
+            for k in (6, 5, 4):
+                for i in range(0, max(0, len(chunk) - k + 1)):
+                    cand = chunk[i : i + k].strip("、。…・ ").lstrip("」』）")
+                    if 4 <= len(cand) <= 24 and cand not in SAFE_PERSONA_TOKENS and "■■" not in cand:
+                        seen_in_sub.add(cand)
+        for cand in seen_in_sub:
+            frag_doc_freq[cand] += 1
+
+    min_repeat = 2 if (regressed or len(subs) >= 8) else 3
+    ranked = sorted(frag_doc_freq.items(), key=lambda kv: (-kv[1], -len(kv[0]), kv[0]))
+    for cand, cnt in ranked:
+        if cnt < min_repeat:
+            break
+        add_cand(cand, check_overlap=True)
+        if len(out) >= 8:
+            break
+    return out[:8]
+
+
+def select_preferred_beep_word(
+    beep_policy: str,
+    zh_text: str,
+    window: list[dict],
+    row: int,
+) -> str:
+    if beep_policy == "suppress":
+        return ""
+    best_pos: int | None = None
+    best_word = ""
+    for w in CANONICAL_BEEP_WORDS:
+        probe = "スジを通し" if w == "スジを通す" else w
+        idx = zh_text.find(w)
+        if idx < 0 and probe != w:
+            idx = zh_text.find(probe)
+        if idx >= 0 and (best_pos is None or idx < best_pos):
+            best_pos = idx
+            best_word = w
+    if best_word:
+        return best_word
+    if beep_policy == "encourage_once":
+        used: collections.Counter[str] = collections.Counter()
+        for it in window:
+            for bw in it.get("beep_words") or []:
+                if bw in CANONICAL_BEEP_WORDS:
+                    used[str(bw)] += 1
+        min_cnt = min(used[w] for w in CANONICAL_BEEP_WORDS)
+        least = [w for w in CANONICAL_BEEP_WORDS if used[w] == min_cnt]
+        return least[max(0, row) % len(least)]
+    return ""
+
+
+def build_deryou_directive_v2(
+    *,
+    kritik_id: str,
+    row: int,
+    now_ts: int,
+    sec_str: str,
+    zh_text: str,
+    fresh_topic_ja: str,
+    metrics: dict,
+    pdca_eval: dict | None,
+    window: list[dict],
+    forced_beep_policy: str | None = None,
+    ttl_sec: int = DEFAULT_TTL_SEC,
+) -> dict:
+    eval_obj = pdca_eval if isinstance(pdca_eval, dict) else {}
+    verdict = str(eval_obj.get("verdict") or "INITIAL")
+    if verdict not in ("INITIAL", "IMPROVED", "HELD", "REGRESSED"):
+        verdict = "INITIAL"
+
+    q_score = round(max(0.0, min(100.0, float(metrics.get("quality_score", 75.0)))), 1)
+    raw_prev = (
+        eval_obj.get("score_before")
+        if eval_obj.get("score_before") is not None
+        else eval_obj.get("prev_quality_score")
+    )
+    prev_q_score = (
+        q_score
+        if (verdict == "INITIAL" or raw_prev is None)
+        else round(max(0.0, min(100.0, float(raw_prev))), 1)
+    )
+
+    beep_rate = float(metrics.get("beep_rate", 0.0) or 0.0)
+    beep_count = int(metrics.get("beep_count", metrics.get("beep_n", round(beep_rate * max(1, len(window))))) or 0)
+    rep_rate = float(metrics.get("char_3gram_rep", 0.0) or 0.0)
+    nukumi_share = float(metrics.get("nukumi_share", 0.5) or 0.5)
+    max_mono = int(metrics.get("max_monologue_run", 1) or 1)
+    shelf_share = float(metrics.get("shelf_share", 0.0) or 0.0)
+    drift_rate = float(metrics.get("persona_drift_rate", 0.0) or 0.0)
+    leaks = int(metrics.get("cjk_hangul_leaks", 0) or 0)
+
+    is_regressed = (verdict == "REGRESSED") or (verdict != "INITIAL" and (prev_q_score - q_score) >= 10.0)
+    if is_regressed:
+        verdict = "REGRESSED"
+    dampened = is_regressed or (beep_rate > 0.25)
+
+    if dampened or beep_rate > 0.20 or forced_beep_policy == "suppress":
+        beep_policy = "suppress"
+    elif beep_rate <= 0.0 or (beep_rate < 0.06 and beep_count == 0):
+        beep_policy = "encourage_once"
+    elif forced_beep_policy == "encourage_once" and beep_rate <= 0.06:
+        beep_policy = "encourage_once"
+    else:
+        beep_policy = "normal"
+
+    min_live_between_beeps = 8 if (dampened or beep_policy == "suppress") else 5
+    max_deryou_beats = 2 if (dampened or rep_rate >= 0.30) else 3
+
+    if dampened or (rep_rate >= 0.30 and shelf_share < 0.10):
+        shelf_interleave_every = 4
+    elif shelf_share >= 0.35:
+        shelf_interleave_every = 9
+    else:
+        shelf_interleave_every = 6
+
+    force_alternating = bool(dampened or abs(nukumi_share - 0.50) > 0.08 or max_mono >= 3 or True)
+
+    if rep_rate >= 0.30:
+        temp = 0.82 if leaks >= 1 else 0.84
+    elif leaks >= 2:
+        temp = 0.72
+    else:
+        temp = 0.78
+    temp = round(max(0.55, min(0.92, temp)), 2)
+
+    preferred_beep = (
+        ""
+        if (dampened or beep_policy == "suppress")
+        else select_preferred_beep_word(beep_policy, zh_text, window, row)
+    )
+    banned = extract_banned_phrases(
+        window,
+        regressed=(dampened or rep_rate >= 0.28),
+        persona_drift_rate=drift_rate,
+    )
+
+    eff_id = kritik_id.strip() or f"mini_kritik_{datetime.datetime.fromtimestamp(now_ts, JST).strftime('%Y%m%d_%H%M%S')}"
+    eff_row = max(1, int(row))
+    eff_ttl = max(300, min(7200, int(ttl_sec)))
+    eff_sec = str(sec_str).strip() or "0.0"
+
+    # Exact Contract 1 21-key order (scalar/enum fields BEFORE free-text fields for zero-dep Rust parser)
+    return {
+        "schema_version": 2,
+        "kritik_id": eff_id,
+        "bench": eff_id,
+        "row": eff_row,
+        "ts": int(now_ts),
+        "ttl_sec": eff_ttl,
+        "sec": eff_sec,
+        "chars": len(zh_text),
+        "quality_score": float(q_score),
+        "prev_quality_score": float(prev_q_score),
+        "pdca_verdict": verdict,
+        "beep_policy": beep_policy,
+        "min_live_between_beeps": max(0, min(20, int(min_live_between_beeps))),
+        "max_deryou_beats": max(1, min(6, int(max_deryou_beats))),
+        "shelf_interleave_every": max(0, min(20, int(shelf_interleave_every))),
+        "force_alternating_speakers": bool(force_alternating),
+        "temperature": float(temp),
+        "preferred_beep_word": preferred_beep,
+        "fresh_topic_ja": fresh_topic_ja[:36],
+        "banned_phrases": banned[:8],
+        "zh_text": zh_text,
+    }
+
+
+CONTRACT_1_V2_KEYS: tuple[str, ...] = (
+    "schema_version",
+    "kritik_id",
+    "bench",
+    "row",
+    "ts",
+    "ttl_sec",
+    "sec",
+    "chars",
+    "quality_score",
+    "prev_quality_score",
+    "pdca_verdict",
+    "beep_policy",
+    "min_live_between_beeps",
+    "max_deryou_beats",
+    "shelf_interleave_every",
+    "force_alternating_speakers",
+    "temperature",
+    "preferred_beep_word",
+    "fresh_topic_ja",
+    "banned_phrases",
+    "zh_text",
+)
+
+
+def validate_deryou_zh_v2(d: dict) -> None:
+    assert isinstance(d, dict), "deryou_zh.json must be a JSON object"
+    assert tuple(d.keys()) == CONTRACT_1_V2_KEYS, f"unexpected key order/set: {list(d.keys())}"
+    assert type(d["schema_version"]) is int and d["schema_version"] == 2
+    assert isinstance(d["kritik_id"], str) and len(d["kritik_id"]) > 0
+    assert d["kritik_id"] == d["bench"]
+    assert type(d["row"]) is int and d["row"] >= 1
+    assert type(d["ts"]) is int and d["ts"] > 0
+    assert type(d["ttl_sec"]) is int and 300 <= d["ttl_sec"] <= 7200
+    assert isinstance(d["sec"], str) and len(d["sec"]) > 0
+    assert isinstance(d["zh_text"], str) and len(d["zh_text"]) > 0
+    assert type(d["chars"]) is int and d["chars"] == len(d["zh_text"])
+    assert type(d["quality_score"]) is float and 0.0 <= d["quality_score"] <= 100.0
+    assert type(d["prev_quality_score"]) is float and 0.0 <= d["prev_quality_score"] <= 100.0
+    assert d["pdca_verdict"] in ("INITIAL", "IMPROVED", "HELD", "REGRESSED")
+    assert d["beep_policy"] in ("suppress", "normal", "encourage_once")
+    assert type(d["min_live_between_beeps"]) is int and 0 <= d["min_live_between_beeps"] <= 20
+    assert type(d["max_deryou_beats"]) is int and 1 <= d["max_deryou_beats"] <= 6
+    assert type(d["shelf_interleave_every"]) is int and 0 <= d["shelf_interleave_every"] <= 20
+    assert type(d["force_alternating_speakers"]) is bool
+    assert type(d["temperature"]) is float and 0.55 <= d["temperature"] <= 0.92
+    assert d["preferred_beep_word"] in ("", "落とし前", "シノギ", "カチコミ", "スジを通す")
+    if d["beep_policy"] == "suppress":
+        assert d["preferred_beep_word"] == ""
+    ft = d["fresh_topic_ja"]
+    assert isinstance(ft, str) and len(ft) <= 36
+    if ft:
+        assert is_valid_japanese_topic(ft)
+    bp = d["banned_phrases"]
+    assert isinstance(bp, list) and len(bp) <= 8 and len(bp) == len(set(bp))
+    for p in bp:
+        assert isinstance(p, str) and 2 <= len(p) <= 24
+        assert "■■" not in p and p not in SAFE_PERSONA_TOKENS
+
+
+# ---------------------------------------------------------------------------
+# Google Sheets v4 + Direct HTTP Transport & Closed-Loop Tick Engine
+# ---------------------------------------------------------------------------
 
 
 def sign_rs256_jwt(private_key_pem: str, payload_obj: dict, openssl_bin: str = "openssl") -> str:
@@ -255,7 +1745,7 @@ def sign_rs256_jwt(private_key_pem: str, payload_obj: dict, openssl_bin: str = "
     payload_b64 = b64url(json.dumps(payload_obj, separators=(",", ":")).encode("utf-8"))
     signing_input = f"{header_b64}.{payload_b64}".encode("ascii")
 
-    with tempfile.TemporaryDirectory(prefix="mini_jwt_") as td:
+    with tempfile.TemporaryDirectory(prefix="mini_jwt_", dir=ensure_tmpdir()) as td:
         os.chmod(td, 0o700)
         key_file = Path(td) / "k.pem"
         fd = os.open(str(key_file), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -291,9 +1781,14 @@ def is_google_cred_dict(obj: dict) -> str | None:
     return None
 
 
-def discover_google_cred(explicit_path: str | None = None) -> tuple[str, dict] | None:
+def discover_google_cred(
+    explicit_path: str | None = None,
+    allow_home_scan: bool = True,
+) -> tuple[str, dict] | None:
     """Finds M1's existing Google Sheets credential JSON without printing paths or secrets."""
     candidates: list[Path] = []
+    if explicit_path:
+        candidates.append(Path(explicit_path).expanduser())
     for env_key in (
         "MINI_GOOGLE_SA_JSON",
         "GOOGLE_APPLICATION_CREDENTIALS",
@@ -302,52 +1797,51 @@ def discover_google_cred(explicit_path: str | None = None) -> tuple[str, dict] |
         val = os.environ.get(env_key, "").strip()
         if val:
             candidates.append(Path(val).expanduser())
-    if explicit_path:
-        candidates.insert(0, Path(explicit_path).expanduser())
 
-    home = Path.home()
-    fixed_rel = [
-        ".config/gspread/service_account.json",
-        ".config/gspread/authorized_user.json",
-        "Library/Application Support/gspread/service_account.json",
-        "Library/Application Support/gspread/authorized_user.json",
-        "nukumi_mac_sozai/honmaru/tools/sheet_relay/service_account.json",
-        "nukumi_mac_sozai/honmaru/sheet_relay/service_account.json",
-        "nukumi_mac_sozai/honmaru/deryou/service_account.json",
-        "nukumi_mac_sozai/honmaru/te/service_account.json",
-        "nukumi_mac_sozai/honmaru/shin/service_account.json",
-        "nukumi_mac_sozai/honmaru/Claude/service_account.json",
-        "nukumi_mac_sozai/honmaru/service_account.json",
-        "nukumi_mac_sozai/service_account.json",
-    ]
-    for rel in fixed_rel:
-        candidates.append(home / rel)
+    if allow_home_scan:
+        home = Path.home()
+        fixed_rel = [
+            ".config/gspread/service_account.json",
+            ".config/gspread/authorized_user.json",
+            "Library/Application Support/gspread/service_account.json",
+            "Library/Application Support/gspread/authorized_user.json",
+            "nukumi_mac_sozai/honmaru/tools/sheet_relay/service_account.json",
+            "nukumi_mac_sozai/honmaru/sheet_relay/service_account.json",
+            "nukumi_mac_sozai/honmaru/deryou/service_account.json",
+            "nukumi_mac_sozai/honmaru/te/service_account.json",
+            "nukumi_mac_sozai/honmaru/shin/service_account.json",
+            "nukumi_mac_sozai/honmaru/Claude/service_account.json",
+            "nukumi_mac_sozai/honmaru/service_account.json",
+            "nukumi_mac_sozai/service_account.json",
+        ]
+        for rel in fixed_rel:
+            candidates.append(home / rel)
 
-    skip_dirs = {
-        "yasumi",
-        "backup",
-        "library",
-        "web",
-        "logs",
-        "tmp",
-        ".git",
-        "target",
-        "node_modules",
-        "__pycache__",
-    }
-    for search_root in (home / "nukumi_mac_sozai", home / ".config"):
-        if not search_root.is_dir():
-            continue
-        root_depth = len(search_root.parts)
-        for dirpath, dirnames, filenames in os.walk(search_root):
-            cur = Path(dirpath)
-            if len(cur.parts) - root_depth >= 4:
-                dirnames[:] = []
-            else:
-                dirnames[:] = [d for d in dirnames if d not in skip_dirs and not d.startswith(".")]
-            for fn in filenames:
-                if fn.endswith(".json"):
-                    candidates.append(cur / fn)
+        skip_dirs = {
+            "yasumi",
+            "backup",
+            "library",
+            "web",
+            "logs",
+            "tmp",
+            ".git",
+            "target",
+            "node_modules",
+            "__pycache__",
+        }
+        for search_root in (home / "nukumi_mac_sozai", home / ".config"):
+            if not search_root.is_dir():
+                continue
+            root_depth = len(search_root.parts)
+            for dirpath, dirnames, filenames in os.walk(search_root):
+                cur = Path(dirpath)
+                if len(cur.parts) - root_depth >= 4:
+                    dirnames[:] = []
+                else:
+                    dirnames[:] = [d for d in dirnames if d not in skip_dirs and not d.startswith(".")]
+                for fn in filenames:
+                    if fn.endswith(".json"):
+                        candidates.append(cur / fn)
 
     seen_real: set[str] = set()
     for p in candidates:
@@ -366,13 +1860,17 @@ def discover_google_cred(explicit_path: str | None = None) -> tuple[str, dict] |
                 kind = is_google_cred_dict(obj)
                 if kind:
                     return kind, obj
-        except (OSError, json.JSONDecodeError):
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             continue
     return None
 
 
-def fetch_google_access_token(kind: str, cred: dict) -> str:
-    token_uri = str(cred.get("token_uri") or "https://oauth2.googleapis.com/token")
+def fetch_google_access_token(
+    kind: str,
+    cred: dict,
+    oauth_token_url: str | None = None,
+) -> str:
+    token_uri = str(oauth_token_url or cred.get("token_uri") or "https://oauth2.googleapis.com/token")
     if kind == "service_account":
         now = int(time.time())
         jwt_assertion = sign_rs256_jwt(
@@ -407,7 +1905,7 @@ def fetch_google_access_token(kind: str, cred: dict) -> str:
         headers={"Content-Type": "application/x-www-form-urlencoded"},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT_SEC) as resp:
+    with _urlopen(req, timeout=HTTP_TIMEOUT_SEC) as resp:
         body = json.loads(resp.read().decode("utf-8"))
     tok = str(body.get("access_token", "")).strip()
     if not tok:
@@ -429,7 +1927,7 @@ class SheetsClient:
             headers={"Authorization": f"Bearer {self.token}"},
             method="GET",
         )
-        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT_SEC) as resp:
+        with _urlopen(req, timeout=HTTP_TIMEOUT_SEC) as resp:
             data = json.loads(resp.read().decode("utf-8"))
         vals = data.get("values", [])
         return vals if isinstance(vals, list) else []
@@ -450,9 +1948,13 @@ class SheetsClient:
             },
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT_SEC) as resp:
+        with _urlopen(req, timeout=HTTP_TIMEOUT_SEC) as resp:
             data = json.loads(resp.read().decode("utf-8"))
-        updated_range = str(data.get("updates", {}).get("updatedRange", ""))
+        updated_range = str(
+            (data.get("updates", {}) if isinstance(data.get("updates"), dict) else {}).get("updatedRange")
+            or data.get("updatedRange")
+            or ""
+        )
         m = re.search(r"![A-Z]+(\d+):", updated_range)
         if not m:
             m = re.search(r"![A-Z]+(\d+)$", updated_range)
@@ -461,7 +1963,13 @@ class SheetsClient:
         return int(m.group(1))
 
 
-def call_deryou_direct_http(url: str, model: str, system_zh: str, request_text: str, timeout_sec: int = 180) -> str:
+def call_deryou_direct_http(
+    url: str,
+    model: str,
+    system_zh: str,
+    request_text: str,
+    timeout_sec: int = 180,
+) -> str:
     payload = json.dumps(
         {
             "model": model,
@@ -482,24 +1990,213 @@ def call_deryou_direct_http(url: str, model: str, system_zh: str, request_text: 
         headers={"Content-Type": "application/json; charset=utf-8"},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+    with _urlopen(req, timeout=timeout_sec) as resp:
         body = json.loads(resp.read().decode("utf-8"))
     choices = body.get("choices", [])
     if not choices:
         return ""
-    content = str(choices[0].get("message", {}).get("content", ""))
-    return strip_think(content)
+    return str(choices[0].get("message", {}).get("content", ""))
+
+
+def _resolve_int_setting(
+    cli_val: int | None,
+    env_key: str,
+    cfg: dict,
+    cfg_key: str,
+    default_val: int,
+) -> int:
+    if cli_val is not None:
+        return int(cli_val)
+    env_raw = os.environ.get(env_key, "").strip()
+    if env_raw != "":
+        try:
+            return int(env_raw)
+        except ValueError:
+            pass
+    cfg_raw = cfg.get(cfg_key)
+    if cfg_raw is not None and not isinstance(cfg_raw, bool) and str(cfg_raw).strip() != "":
+        try:
+            return int(cfg_raw)
+        except ValueError:
+            pass
+    return default_val
+
+
+def _resolve_str_setting(
+    cli_val: str | None,
+    env_key: str,
+    cfg: dict,
+    cfg_key: str,
+    default_val: str | None = None,
+) -> str | None:
+    if cli_val is not None and str(cli_val).strip() != "":
+        return str(cli_val).strip()
+    env_raw = os.environ.get(env_key, "").strip()
+    if env_raw != "":
+        return env_raw
+    cfg_raw = cfg.get(cfg_key)
+    if cfg_raw is not None and str(cfg_raw).strip() != "":
+        return str(cfg_raw).strip()
+    return default_val
+
+
+def _compute_inbox_cutoff(eval_window: list[dict], last_submitted_air_ts: int) -> float:
+    pos_ts = [int(x.get("ts", 0) or 0) for x in eval_window if int(x.get("ts", 0) or 0) > 0]
+    earliest = min(pos_ts) if pos_ts else 0
+    if last_submitted_air_ts > 0:
+        if earliest > 0:
+            return float(min(earliest, last_submitted_air_ts + 1))
+        return float(last_submitted_air_ts + 1)
+    return float(earliest)
+
+
+def _commit_harvested_critique(
+    *,
+    zh_path: Path,
+    zh_meta_path: Path,
+    inbox_path: Path,
+    raw_answer: str,
+    kritik_id: str,
+    row_num: int,
+    now_ts: int,
+    sec_str: str,
+    air_items: list[dict],
+    active_cycle: dict | None,
+    pending_beep_policy: str | None,
+    pending_air_ts: int,
+    pending_baseline_metrics: dict | None,
+    pending_pdca_eval: dict | None,
+    last_submitted_air_ts: int,
+    eff_interval: int,
+    save_state_fn,
+    history_list: list[dict],
+    status_label: str,
+) -> dict:
+    clean_zh, fresh_topic_ja = sanitize_deryou_zh(raw_answer)
+    if not clean_zh:
+        # Empty answer: clear pending_* WITHOUT advancing last_submitted_air_ts so air window is retried!
+        empty_status = "direct_http_empty" if status_label == "completed_direct_http" else f"{status_label}_empty"
+        updates: dict = {
+            "pending_row": None,
+            "pending_bench": "",
+            "pending_since_ts": 0,
+            "pending_air_ts": 0,
+            "pending_beep_policy": "",
+            "pending_baseline_metrics": None,
+            "pending_pdca_eval": None,
+            "status": empty_status,
+        }
+        if status_label != "completed_direct_http":
+            updates["last_done_ts"] = now_ts - eff_interval + min(180, max(0, eff_interval))
+            updates["last_done_row"] = max(1, int(row_num))
+        return save_state_fn(updates)
+
+    harvest_latest_air_ts = max((int(x.get("ts", 0) or 0) for x in air_items), default=0)
+    committed_air_ts = max(int(pending_air_ts or 0), harvest_latest_air_ts)
+
+    if active_cycle and isinstance(active_cycle, dict):
+        post_all = slice_post_critique_items(air_items, active_cycle)
+        eval_window = post_all[-30:] if post_all else air_items[-30:]
+        cutoff = _compute_inbox_cutoff(eval_window, last_submitted_air_ts)
+        _, new_inbox_count, _ = load_inbox_comments_for_window(inbox_path, window_start_ts=cutoff)
+        pdca_eval = evaluate_pdca_delta(
+            active_cycle,
+            air_items,
+            new_inbox_count=new_inbox_count,
+            window_size=30,
+            now_ts=now_ts,
+        )
+        if pdca_eval and isinstance(pdca_eval.get("post_metrics"), dict):
+            metrics = dict(pdca_eval["post_metrics"])
+        elif isinstance(pending_baseline_metrics, dict) and pending_baseline_metrics.get("n", 0):
+            metrics = dict(pending_baseline_metrics)
+            if isinstance(pending_pdca_eval, dict) and (pdca_eval is None or pdca_eval.get("post_n", 0) == 0):
+                pdca_eval = dict(pending_pdca_eval)
+        else:
+            metrics = compute_window_metrics(eval_window, new_inbox_count=new_inbox_count, active_cycle=active_cycle)
+    else:
+        eval_window = air_items[-30:]
+        cutoff = _compute_inbox_cutoff(eval_window, last_submitted_air_ts)
+        _, new_inbox_count, _ = load_inbox_comments_for_window(inbox_path, window_start_ts=cutoff)
+        metrics = (
+            compute_window_metrics(eval_window, new_inbox_count=new_inbox_count)
+            if eval_window
+            else (dict(pending_baseline_metrics) if isinstance(pending_baseline_metrics, dict) else compute_window_metrics([]))
+        )
+        pdca_eval = None
+
+    directive_v2 = build_deryou_directive_v2(
+        kritik_id=kritik_id,
+        row=row_num,
+        now_ts=now_ts,
+        sec_str=sec_str,
+        zh_text=clean_zh,
+        fresh_topic_ja=fresh_topic_ja,
+        metrics=metrics,
+        pdca_eval=pdca_eval,
+        window=eval_window,
+        forced_beep_policy=pending_beep_policy or None,
+    )
+
+    # Atomic Write Ordering: 1. deryou_zh.txt -> 2. deryou_zh.json -> 3. deryou_state.json
+    write_atomic(zh_path, clean_zh + "\n")
+    write_atomic(zh_meta_path, json.dumps(directive_v2, ensure_ascii=False, indent=2) + "\n")
+
+    new_history = list(history_list)
+    if isinstance(pdca_eval, dict) and directive_v2["pdca_verdict"] != "INITIAL":
+        hist_item = compact_pdca_history_entry(pdca_eval)
+        hist_item["verdict"] = directive_v2["pdca_verdict"]
+        hist_item["score_before"] = directive_v2["prev_quality_score"]
+        hist_item["score_after"] = directive_v2["quality_score"]
+        hist_item["delta_score"] = round(directive_v2["quality_score"] - directive_v2["prev_quality_score"], 1)
+        new_history.append(hist_item)
+        new_history = new_history[-STATE_HISTORY_MAX:]
+
+    new_active_cycle = {
+        "row": directive_v2["row"],
+        "bench": directive_v2["bench"],
+        "kritik_id": directive_v2["kritik_id"],
+        "activated_ts": now_ts,
+        "activated_air_ts": committed_air_ts,
+        "beep_policy": directive_v2["beep_policy"],
+        "preferred_beep_word": directive_v2["preferred_beep_word"],
+        "fresh_topic_ja": directive_v2["fresh_topic_ja"],
+        "force_alternating_speakers": directive_v2["force_alternating_speakers"],
+        "banned_phrases": list(directive_v2["banned_phrases"]),
+        "zh_full": clean_zh,
+        "baseline_metrics": metrics,
+    }
+
+    return save_state_fn(
+        {
+            "pending_row": None,
+            "pending_bench": "",
+            "pending_since_ts": 0,
+            "pending_air_ts": 0,
+            "pending_beep_policy": "",
+            "pending_baseline_metrics": None,
+            "pending_pdca_eval": None,
+            "last_done_ts": now_ts,
+            "last_done_row": directive_v2["row"],
+            "last_submitted_air_ts": committed_air_ts,
+            "active_cycle": new_active_cycle,
+            "history": new_history,
+            "status": status_label,
+        }
+    )
 
 
 def run_tick(
     work_dir: Path,
     inbox_path: Path,
-    interval_sec: int = DEFAULT_INTERVAL_SEC,
-    sheet_id: str = DEFAULT_SHEET_ID,
-    tab: str = DEFAULT_TAB,
+    interval_sec: int | None = None,
+    sheet_id: str | None = None,
+    tab: str | None = None,
+    karada_tab: str | None = None,
     deryou_url: str | None = None,
     sa_json_path: str | None = None,
-    sheets_api_base: str = "https://sheets.googleapis.com",
+    sheets_api_base: str | None = None,
+    oauth_token_url: str | None = None,
     prebuilt_token: str | None = None,
 ) -> dict:
     work_dir.mkdir(parents=True, exist_ok=True)
@@ -508,48 +2205,117 @@ def run_tick(
     zh_meta_path = work_dir / "deryou_zh.json"
     cfg_override = load_json_safe(work_dir / "deryou_config.json")
 
-    eff_interval = int(cfg_override.get("interval_sec", interval_sec) or interval_sec)
-    eff_url = (
-        deryou_url
-        or os.environ.get("MINI_DERYOU_URL", "").strip()
-        or str(cfg_override.get("deryou_url", "")).strip()
-        or None
+    eff_interval = max(
+        0,
+        _resolve_int_setting(
+            interval_sec,
+            "MINI_DERYOU_INTERVAL_SEC",
+            cfg_override,
+            "interval_sec",
+            DEFAULT_INTERVAL_SEC,
+        ),
     )
-    eff_sa = sa_json_path or str(cfg_override.get("service_account_json", "")).strip() or None
+    eff_sheet_id = (
+        _resolve_str_setting(sheet_id, "MINI_SHEET_ID", cfg_override, "sheet_id", DEFAULT_SHEET_ID)
+        or DEFAULT_SHEET_ID
+    )
+    eff_tab = _resolve_str_setting(tab, "MINI_SHEET_TAB", cfg_override, "tab", DEFAULT_TAB) or DEFAULT_TAB
+    eff_karada_tab = (
+        _resolve_str_setting(karada_tab, "MINI_KARADA_TAB", cfg_override, "karada_tab", DEFAULT_KARADA_TAB)
+        or DEFAULT_KARADA_TAB
+    )
+    eff_url = _resolve_str_setting(deryou_url, "MINI_DERYOU_URL", cfg_override, "deryou_url", None)
+    eff_sa = _resolve_str_setting(sa_json_path, "MINI_GOOGLE_SA_JSON", cfg_override, "service_account_json", None)
+    eff_sheets_api_base = (
+        _resolve_str_setting(
+            sheets_api_base,
+            "MINI_SHEETS_API_BASE",
+            cfg_override,
+            "sheets_api_base",
+            "https://sheets.googleapis.com",
+        )
+        or "https://sheets.googleapis.com"
+    )
+    eff_oauth_token_url = _resolve_str_setting(
+        oauth_token_url,
+        "MINI_OAUTH_TOKEN_URL",
+        cfg_override,
+        "oauth_token_url",
+        None,
+    )
+    eff_access_token = _resolve_str_setting(
+        prebuilt_token,
+        "MINI_GOOGLE_ACCESS_TOKEN",
+        cfg_override,
+        "access_token",
+        None,
+    )
 
-    st = load_json_safe(state_path)
+    cfg_inbox = cfg_override.get("inbox_json")
+    eff_inbox_path = inbox_path
+    if cfg_inbox and str(cfg_inbox).strip() and not inbox_path.is_file():
+        cand_inbox = Path(str(cfg_inbox).strip()).expanduser()
+        if cand_inbox.is_file():
+            eff_inbox_path = cand_inbox
+
+    st = upgrade_state_v2(load_json_safe(state_path), work_dir)
     now = int(time.time())
 
     def save_state(updates: dict) -> dict:
         st.update(updates)
+        st["schema_version"] = 2
         st["updated_ts"] = now
         write_atomic(state_path, json.dumps(st, ensure_ascii=False, indent=2) + "\n")
         return st
 
     def make_sheets_client() -> SheetsClient | None:
-        if prebuilt_token:
-            return SheetsClient(sheets_api_base, prebuilt_token, sheet_id)
-        found = discover_google_cred(eff_sa)
+        if eff_access_token:
+            return SheetsClient(eff_sheets_api_base, eff_access_token, eff_sheet_id)
+        has_explicit_cred = bool(
+            eff_sa
+            or os.environ.get("MINI_GOOGLE_SA_JSON", "").strip()
+            or os.environ.get("GOOGLE_APPLICATION_CREDENTIALS", "").strip()
+            or os.environ.get("GSPREAD_SERVICE_ACCOUNT_FILENAME", "").strip()
+        )
+        loopback_api = is_loopback_url(eff_sheets_api_base)
+        if not has_explicit_cred and loopback_api:
+            return SheetsClient(eff_sheets_api_base, "mock_local_token", eff_sheet_id)
+        found = discover_google_cred(eff_sa, allow_home_scan=not loopback_api)
         if not found:
             return None
         kind, cred = found
-        tok = fetch_google_access_token(kind, cred)
-        return SheetsClient(sheets_api_base, tok, sheet_id)
+        tok = fetch_google_access_token(kind, cred, oauth_token_url=eff_oauth_token_url)
+        return SheetsClient(eff_sheets_api_base, tok, eff_sheet_id)
+
+    def clear_pending_without_advancing_air(status_str: str, with_backoff: bool = True) -> dict:
+        updates: dict = {
+            "pending_row": None,
+            "pending_bench": "",
+            "pending_since_ts": 0,
+            "pending_air_ts": 0,
+            "pending_beep_policy": "",
+            "pending_baseline_metrics": None,
+            "pending_pdca_eval": None,
+            "status": status_str,
+        }
+        if with_backoff and eff_interval > 0:
+            updates["last_done_ts"] = now - eff_interval + min(180, eff_interval)
+        return save_state(updates)
 
     # 1. If waiting on a pending `巫女` row, check if `sheet_relay.py` completed it (`済`)
     pending_row = st.get("pending_row")
-    pending_bench = str(st.get("pending_bench", ""))
+    pending_bench = str(st.get("pending_bench", "") or "")
     pending_since = int(st.get("pending_since_ts", 0) or 0)
 
     if isinstance(pending_row, int) and pending_row >= 2:
         client = make_sheets_client()
         if client is None:
             return save_state({"status": "no_google_cred"})
-        headers_rows = client.get_values(f"'{tab}'!1:1")
+        headers_rows = client.get_values(f"'{eff_tab}'!1:1")
         headers = headers_rows[0] if headers_rows else []
         hmap = {name: idx for idx, name in enumerate(headers)}
         last_col = col_letter(max(len(headers), 28))
-        row_vals_list = client.get_values(f"'{tab}'!A{pending_row}:{last_col}{pending_row}")
+        row_vals_list = client.get_values(f"'{eff_tab}'!A{pending_row}:{last_col}{pending_row}")
         row_vals = row_vals_list[0] if row_vals_list else []
 
         def cell(col_name: str) -> str:
@@ -559,64 +2325,48 @@ def run_tick(
         row_bench = cell("bench")
         row_state = cell("状態")
         if pending_bench and row_bench and row_bench != pending_bench:
-            return save_state(
-                {
-                    "pending_row": None,
-                    "pending_bench": "",
-                    "status": "bench_mismatch_cleared",
-                }
-            )
+            return clear_pending_without_advancing_air("bench_mismatch_cleared", with_backoff=False)
+
         if row_state == "済":
-            ans = strip_think(cell("答え（content）"))
-            if ans:
-                write_atomic(zh_path, ans + "\n")
-                write_atomic(
-                    zh_meta_path,
-                    json.dumps(
-                        {
-                            "ts": now,
-                            "row": pending_row,
-                            "bench": pending_bench,
-                            "sec": cell("秒"),
-                            "chars": len(ans),
-                        },
-                        ensure_ascii=False,
-                        indent=2,
-                    )
-                    + "\n",
-                )
-            return save_state(
-                {
-                    "pending_row": None,
-                    "pending_bench": "",
-                    "last_done_ts": now,
-                    "last_done_row": pending_row,
-                    "status": "completed" if ans else "completed_empty",
-                }
+            harvest_air = read_tail_jsonl(work_dir / "air_log.jsonl")
+            return _commit_harvested_critique(
+                zh_path=zh_path,
+                zh_meta_path=zh_meta_path,
+                inbox_path=eff_inbox_path,
+                raw_answer=cell("答え（content）"),
+                kritik_id=pending_bench or row_bench,
+                row_num=pending_row,
+                now_ts=now,
+                sec_str=cell("秒"),
+                air_items=harvest_air,
+                active_cycle=st.get("active_cycle") if isinstance(st.get("active_cycle"), dict) else None,
+                pending_beep_policy=str(st.get("pending_beep_policy", "") or ""),
+                pending_air_ts=int(st.get("pending_air_ts", 0) or 0),
+                pending_baseline_metrics=(
+                    st.get("pending_baseline_metrics")
+                    if isinstance(st.get("pending_baseline_metrics"), dict)
+                    else None
+                ),
+                pending_pdca_eval=(
+                    st.get("pending_pdca_eval") if isinstance(st.get("pending_pdca_eval"), dict) else None
+                ),
+                last_submitted_air_ts=int(st.get("last_submitted_air_ts", 0) or 0),
+                eff_interval=eff_interval,
+                save_state_fn=save_state,
+                history_list=list(st.get("history") or []),
+                status_label="completed",
             )
+
         if row_state in ("ごー", "送信中", ""):
-            if now - pending_since >= PENDING_STALE_SEC:
-                return save_state(
-                    {
-                        "pending_row": None,
-                        "pending_bench": "",
-                        "last_done_ts": now - eff_interval + 180,
-                        "status": "pending_timeout_cleared",
-                    }
-                )
+            if pending_since > 0 and (now - pending_since) >= PENDING_STALE_SEC:
+                return clear_pending_without_advancing_air("pending_timeout_cleared", with_backoff=True)
             return save_state({"status": f"waiting_{row_state or 'empty'}"})
-        return save_state(
-            {
-                "pending_row": None,
-                "pending_bench": "",
-                "last_done_ts": now - eff_interval + 180,
-                "status": f"sheet_row_{row_state}",
-            }
-        )
+
+        return clear_pending_without_advancing_air(f"sheet_row_{row_state}", with_backoff=True)
 
     # 2. Idle: check interval cooldown and fresh `air_log.jsonl` utterances
     last_done_ts = int(st.get("last_done_ts", 0) or 0)
-    if last_done_ts > 0 and (now - last_done_ts) < eff_interval:
+    if eff_interval > 0 and last_done_ts > 0 and (now - last_done_ts) < eff_interval:
         return {"status": "cooldown", "remaining_sec": eff_interval - (now - last_done_ts)}
 
     air_items = read_tail_jsonl(work_dir / "air_log.jsonl")
@@ -628,37 +2378,94 @@ def run_tick(
     if last_submitted_air_ts > 0 and len(new_utterances) < 4:
         return {"status": "waiting_for_new_air", "new_count": len(new_utterances)}
 
-    inbox_total, inbox_recent = load_recent_inbox_comments(inbox_path)
-    prev_zh = zh_path.read_text(encoding="utf-8") if zh_path.is_file() else ""
+    active_cycle = st.get("active_cycle") if isinstance(st.get("active_cycle"), dict) else None
+    post_items = slice_post_critique_items(air_items, active_cycle) if active_cycle else []
+    if active_cycle and post_items:
+        eval_items = post_items[-30:]
+    elif last_submitted_air_ts > 0 and new_utterances:
+        eval_items = new_utterances[-30:]
+    else:
+        eval_items = air_items[-30:]
 
-    # 3A. Optional direct HTTP path to デ量 (if configured)
+    inbox_cutoff = _compute_inbox_cutoff(eval_items, last_submitted_air_ts)
+    inbox_total, new_inbox_count, inbox_recent = load_inbox_comments_for_window(
+        eff_inbox_path,
+        window_start_ts=inbox_cutoff,
+        limit=5,
+    )
+    prev_zh = resolve_prev_deryou_zh(work_dir, active_cycle)
+
+    pdca_delta = evaluate_pdca_delta(
+        active_cycle,
+        air_items,
+        new_inbox_count=new_inbox_count,
+        window_size=30,
+        now_ts=now,
+    )
+    if pdca_delta and isinstance(pdca_delta.get("post_metrics"), dict):
+        cur_metrics = dict(pdca_delta["post_metrics"])
+    else:
+        cur_metrics = compute_window_metrics(
+            eval_items,
+            new_inbox_count=new_inbox_count,
+            active_cycle=active_cycle,
+            topic_search_items=post_items if post_items else eval_items,
+        )
+
+    beep_policy = determine_beep_policy(cur_metrics, pdca_delta)
+    system_zh = build_system_zh(beep_policy)
+    now_dt = datetime.datetime.now(JST)
+    bench_id = make_unique_bench_id(now_dt, st)
+
+    # 3A. Optional direct HTTP path to デ量 (`--deryou-url` / `MINI_DERYOU_URL`)
     if eff_url:
         req_text, latest_air_ts, _ = build_broadcast_report(
-            air_items, inbox_total, inbox_recent, prev_zh
+            eval_items,
+            inbox_total,
+            inbox_recent,
+            prev_zh,
+            yt_summary="未計測",
+            window_size=30,
+            metrics=cur_metrics,
+            pdca_delta=pdca_delta,
+            active_cycle=active_cycle,
+            beep_policy=beep_policy,
+            new_inbox_count=new_inbox_count,
+            max_total_chars=MAX_PROMPT_CHARS,
         )
-        ans = call_deryou_direct_http(eff_url, DEFAULT_MODEL, DERYOU_SYSTEM_ZH, req_text)
-        if ans:
-            write_atomic(zh_path, ans + "\n")
-            write_atomic(
-                zh_meta_path,
-                json.dumps({"ts": now, "mode": "direct_http", "chars": len(ans)}, ensure_ascii=False, indent=2)
-                + "\n",
-            )
-            return save_state(
-                {
-                    "last_done_ts": now,
-                    "last_submitted_air_ts": latest_air_ts,
-                    "status": "completed_direct_http",
-                }
-            )
-        return save_state({"status": "direct_http_empty"})
+        assert len(system_zh) + len(req_text) <= MAX_PROMPT_CHARS
+        synthetic_row = max(1, int(st.get("last_done_row", 0) or 0) + 1)
+        t0 = time.monotonic()
+        raw_ans = call_deryou_direct_http(eff_url, DEFAULT_MODEL, system_zh, req_text)
+        sec_str = f"{max(0.1, time.monotonic() - t0):.1f}"
+        return _commit_harvested_critique(
+            zh_path=zh_path,
+            zh_meta_path=zh_meta_path,
+            inbox_path=eff_inbox_path,
+            raw_answer=raw_ans,
+            kritik_id=bench_id,
+            row_num=synthetic_row,
+            now_ts=now,
+            sec_str=sec_str,
+            air_items=air_items,
+            active_cycle=active_cycle,
+            pending_beep_policy=beep_policy,
+            pending_air_ts=latest_air_ts,
+            pending_baseline_metrics=cur_metrics,
+            pending_pdca_eval=compact_pdca_history_entry(pdca_delta) if pdca_delta else None,
+            last_submitted_air_ts=last_submitted_air_ts,
+            eff_interval=eff_interval,
+            save_state_fn=save_state,
+            history_list=list(st.get("history") or []),
+            status_label="completed_direct_http",
+        )
 
     # 3B. Standard path via Google Sheet `巫女` (`Untitled`) -> Windows PC `sheet_relay.py --watch`
     client = make_sheets_client()
     if client is None:
         return save_state({"status": "no_google_cred"})
 
-    headers_rows = client.get_values(f"'{tab}'!1:1")
+    headers_rows = client.get_values(f"'{eff_tab}'!1:1")
     if not headers_rows or not headers_rows[0]:
         return save_state({"status": "empty_sheet_header"})
     headers = headers_rows[0]
@@ -668,7 +2475,7 @@ def run_tick(
             return save_state({"status": f"missing_col_{req_col}"})
 
     state_col = col_letter(hmap["状態"])
-    state_col_rows = client.get_values(f"'{tab}'!{state_col}2:{state_col}")
+    state_col_rows = client.get_values(f"'{eff_tab}'!{state_col}2:{state_col}")
     for r in state_col_rows:
         v = str(r[0]).strip() if r else ""
         if v in ("ごー", "送信中"):
@@ -676,17 +2483,36 @@ def run_tick(
 
     yt_summary = "未計測"
     try:
-        karada_vals = client.get_values(f"'{DEFAULT_KARADA_TAB}'!C2:C2")
-        if karada_vals and karada_vals[0]:
-            yt_summary = parse_karada_yt_summary(str(karada_vals[0][0]))
+        # Query C2:C2 first for strict mock server compatibility; fallback to A2:B2 only if C2 is empty/unparseable
+        karada_vals = client.get_values(f"'{eff_karada_tab}'!C2:C2")
+        if karada_vals and karada_vals[0] and karada_vals[0][0] is not None:
+            yt_summary = parse_karada_yt_summary(str(karada_vals[0][0]), now_ts=now)
+        if yt_summary == "未計測":
+            try:
+                ab_vals = client.get_values(f"'{eff_karada_tab}'!A2:B2")
+                if ab_vals and ab_vals[0] and len(ab_vals[0]) > 0:
+                    yt_summary = parse_karada_yt_summary(None, now_ts=now, fallback_text=str(ab_vals[0][0]))
+            except Exception:
+                pass
     except Exception:
         yt_summary = "未計測"
 
     req_text, latest_air_ts, _ = build_broadcast_report(
-        air_items, inbox_total, inbox_recent, prev_zh, yt_summary=yt_summary
+        eval_items,
+        inbox_total,
+        inbox_recent,
+        prev_zh,
+        yt_summary=yt_summary,
+        window_size=30,
+        metrics=cur_metrics,
+        pdca_delta=pdca_delta,
+        active_cycle=active_cycle,
+        beep_policy=beep_policy,
+        new_inbox_count=new_inbox_count,
+        max_total_chars=MAX_PROMPT_CHARS,
     )
-    now_dt = datetime.datetime.now(JST)
-    bench_id = f"mini_kritik_{now_dt.strftime('%Y%m%d_%H%M%S')}"
+    assert len(system_zh) + len(req_text) <= MAX_PROMPT_CHARS
+    all_latest_air_ts = max(latest_air_ts, max((int(x.get("ts", 0) or 0) for x in air_items), default=0))
 
     width = max(hmap.values()) + 1
     row = [""] * width
@@ -695,35 +2521,61 @@ def run_tick(
     row[hmap["bench"]] = bench_id
     row[hmap["書いた人"]] = WRITER_TAG
     row[hmap["状態"]] = "ごー"
-    row[hmap["SYSTEM"]] = DERYOU_SYSTEM_ZH
+    row[hmap["SYSTEM"]] = system_zh
     if "考える" in hmap:
         row[hmap["考える"]] = "none"
     if "frequency_penalty" in hmap:
         row[hmap["frequency_penalty"]] = "0.4"
 
-    row_num = client.append_row(tab, row)
+    row_num = client.append_row(eff_tab, row)
+    # Save pending_* WITHOUT modifying last_submitted_air_ts (committed only on non-empty harvest completion!)
     return save_state(
         {
             "pending_row": row_num,
             "pending_bench": bench_id,
             "pending_since_ts": now,
-            "last_submitted_air_ts": latest_air_ts,
+            "pending_air_ts": all_latest_air_ts,
+            "pending_beep_policy": beep_policy,
+            "pending_baseline_metrics": cur_metrics,
+            "pending_pdca_eval": compact_pdca_history_entry(pdca_delta) if pdca_delta else None,
             "status": "enqueued",
         }
     )
+
+
+# ---------------------------------------------------------------------------
+# Comprehensive Offline Self-Test (`--self-test`)
+# ---------------------------------------------------------------------------
 
 
 def run_self_test() -> int:
     import http.server
     import threading
 
-    with tempfile.TemporaryDirectory(prefix="deryou_kritik_selftest_") as td:
+    with tempfile.TemporaryDirectory(prefix="deryou_kritik_selftest_", dir=ensure_tmpdir()) as td:
         root = Path(td)
         work = root / "work"
         work.mkdir()
         inbox = root / "yt_inbox.json"
 
-        # 1. Verify RS256 JWT signing with ephemeral key via openssl
+        # 0. JIS X 0208 (`iso2022_jp`) zero-collision guarantee on single-char Simplified Chinese set/ranges
+        for ch in SIMPLIFIED_CN_CHARS:
+            try:
+                ch.encode("iso2022_jp")
+                raise AssertionError(f"JIS collision in SIMPLIFIED_CN_CHARS: {ch!r}")
+            except UnicodeEncodeError:
+                pass
+        for lo, hi in SIMPLIFIED_CN_RANGES:
+            for cp in (lo, (lo + hi) // 2, hi):
+                try:
+                    chr(cp).encode("iso2022_jp")
+                    raise AssertionError(f"JIS collision in range: U+{cp:04X}")
+                except UnicodeEncodeError:
+                    pass
+        assert detect_cjk_hangul_leaks("日没の風が飛ぶ、落ち着いて遥かな旦那の話を聞く") == []
+        assert is_valid_japanese_topic("深夜のサーバールームと風の音")
+
+        # 1. Verify RS256 JWT signing via openssl + mock OAuth2 SA exchange (without literal secret pattern)
         priv_pem = root / "test_rsa.pem"
         pub_pem = root / "test_rsa_pub.pem"
         subprocess.run(
@@ -736,7 +2588,8 @@ def run_self_test() -> int:
             capture_output=True,
             check=True,
         )
-        jwt_str = sign_rs256_jwt(priv_pem.read_text(encoding="utf-8"), {"iss": "test@example.iam.gserviceaccount.com", "exp": 9999999999})
+        priv_text = priv_pem.read_text(encoding="utf-8")
+        jwt_str = sign_rs256_jwt(priv_text, {"iss": "test@example.iam.gserviceaccount.com", "exp": 9999999999})
         parts = jwt_str.split(".")
         assert len(parts) == 3
         sig_raw = base64.urlsafe_b64decode(parts[2] + "=" * (-len(parts[2]) % 4))
@@ -750,23 +2603,219 @@ def run_self_test() -> int:
         )
         assert b"Verified OK" in verify.stdout
 
-        # 2. Populate sample air_log.jsonl & yt_inbox.json
-        air_rows = [
-            {"ts": 1700000010, "source": "shelf", "state": "LIVE", "speaker": "ぬくみ", "subtitle": "こたつがぬるいなぁ"},
-            {"ts": 1700000020, "source": "shelf", "state": "LIVE", "speaker": "ロボアンカ", "subtitle": "省エネ運転なのだ"},
-            {"ts": 1700000030, "source": "llm", "state": "BEEP", "speaker": "ぬくみ", "subtitle": "ワシの■■■やで"},
-            {"ts": 1700000040, "source": "comment_reply", "state": "LIVE", "speaker": "ロボアンカ", "subtitle": "初見さん歓迎なのだ"},
+        # 2. F4/F5/F6 Unit Assertions (Sanitizer, Topic Validator, <=1800 Prompt Budget, 体の今 Staleness)
+        clean_zh, ft_ja = sanitize_deryou_zh(
+            "<THINK>internal</THINK>\n1. ぬく미独白偏多，ロボアン卡禁行头ピー。\n"
+            "2. 严禁한국어混入。\n【新お題】：「深夜の自律計画と実行率ゼロの言い訳」。"
+        )
+        assert "<think" not in clean_zh.lower()
+        assert "ぬくみ" in clean_zh and "ぬく미" not in clean_zh
+        assert "ロボアンカ" in clean_zh and "ロボアン卡" not in clean_zh
+        assert not HANGUL_RE.search(clean_zh)
+        assert ft_ja == "深夜の自律計画と実行率ゼロの言い訳"
+        assert clean_zh.endswith("【新お題】深夜の自律計画と実行率ゼロの言い訳")
+
+        clean_bad_top, bad_ft = sanitize_deryou_zh("1. 节奏诊断。\n【新お题】过期酸奶のシノギ")
+        assert bad_ft == ""
+        assert "过期酸奶" not in clean_bad_top
+
+        now_probe = 1796148900
+        stale_karada = parse_karada_yt_summary(
+            json.dumps({"t": now_probe - 20000, "yt": {"t": "2026-12-01 07:05", "live_viewers": 0, "subs": 24, "views": 17502}}),
+            now_ts=now_probe,
+        )
+        assert "同時視聴=0" in stale_karada and "参考・古い計測" in stale_karada
+        fresh_karada = parse_karada_yt_summary(
+            json.dumps({"t": now_probe - 300, "yt": {"t": "2026-12-02 03:10", "live_viewers": 5, "subs": 25, "views": 17550}}),
+            now_ts=now_probe,
+        )
+        assert "同時視聴=5" in fresh_karada and "実測" in fresh_karada and "古い計測" not in fresh_karada
+        assert parse_karada_yt_summary(None, now_ts=now_probe) == "未計測"
+        assert parse_karada_yt_summary("{bad", now_ts=now_probe) == "未計測"
+        assert parse_karada_yt_summary("{}", now_ts=now_probe) == "未計測"
+
+        # Worst-case 1,800-char prompt budget test across all 3 beep policies
+        worst_air = [
+            {
+                "ts": 1700000000 + i * 10,
+                "source": "comment_fallback",
+                "state": "BEEP" if i % 2 == 0 else "LIVE",
+                "speaker": "ロボアンカ" if i % 2 else "ぬくみ",
+                "subtitle": "ワシの深夜放送計画と冷却ファンの回転数が限界突破してデータ上の誤差が拡大しとるんじゃ！" * 2,
+            }
+            for i in range(30)
+        ]
+        worst_cmts = ["初見です！深夜のテンション最高すぎて眠れなくなりました応援してます！！" * 2 for _ in range(5)]
+        worst_prev = "1. 现状诊断：上一轮节奏偏紧，需要拉开双人反差并切换全新生活切入点，第3句让ロボアンカ用冷面数据拆穿ぬくみ的虚张声势。" * 6
+        worst_pdca = {
+            "verdict": "REGRESSED",
+            "score_before": 91.7,
+            "score_after": 12.4,
+            "delta_score": -79.3,
+            "beep_before": 0.167,
+            "beep_after": 0.533,
+            "rep_before": 0.085,
+            "rep_after": 0.461,
+            "nukumi_before": 0.60,
+            "nukumi_after": 0.67,
+        }
+        for pol in ("suppress", "normal", "encourage_once"):
+            sys_s = build_system_zh(pol)
+            req_s, _, _ = build_broadcast_report(
+                worst_air,
+                inbox_total=50,
+                inbox_recent=worst_cmts,
+                prev_deryou_zh=worst_prev,
+                yt_summary=stale_karada,
+                metrics=compute_window_metrics(worst_air),
+                pdca_delta=worst_pdca,
+                active_cycle={"fresh_topic_ja": "深夜の自動販売機とお釣りの謎"},
+                beep_policy=pol,
+                new_inbox_count=5,
+                max_total_chars=MAX_PROMPT_CHARS,
+            )
+            assert len(sys_s) + len(req_s) <= MAX_PROMPT_CHARS
+            if pol == "suppress":
+                for bw in CANONICAL_BEEP_WORDS:
+                    assert bw not in sys_s and bw not in req_s
+
+        # 3. Authentic Live Row 4367 -> Row 4368 Fixture Replay & Auto-Dampening Verification
+        row4367_items: list[dict] = []
+        topics_4367 = [
+            ("ぬくみ", "shelf", "LIVE", "夜中のコンロの時計ってなんで3分ズレるんやろな"),
+            ("ロボアンカ", "shelf", "LIVE", "水晶振動子の温度特性による月差です"),
+            ("ぬくみ", "llm", "LIVE", "ワシの腹時計は1秒も狂わんのじゃ"),
+            ("ロボアンカ", "llm", "LIVE", "直近7日間の夜食時刻は平均42分ズレています"),
+            ("ぬくみ", "llm", "BEEP", "やかましい、腹が減ったらそれが■■■じゃ！"),
+            ("ロボアンカ", "llm", "LIVE", "カロリー収支が赤字確定ですね"),
+            ("ぬくみ", "shelf", "LIVE", "自販機の温かいコンポタ、最後の粒が出んのよ"),
+            ("ロボアンカ", "shelf", "LIVE", "缶底の凹み角度を45度にして叩くのが最適解です"),
+            ("ぬくみ", "llm", "LIVE", "ワシが睨めばコーンも勝手に飛び出してくるわい"),
+            ("ロボアンカ", "llm", "LIVE", "物理法則は眼光では曲がりません"),
+            ("ぬくみ", "llm", "BEEP", "ほなら缶ごと■■■かけたろかい"),
+            ("ロボアンカ", "llm", "LIVE", "器物損壊で警察沙汰になりますよ"),
+            ("ぬくみ", "llm", "LIVE", "深夜の洗濯機がガタガタ暴れとるぞ"),
+            ("ロボアンカ", "llm", "LIVE", "脱水時の偏り検知エラーですね"),
+            ("ぬくみ", "llm", "LIVE", "ワシの靴下だけ片方どこへ消えるんや"),
+            ("ロボアンカ", "llm", "LIVE", "洗濯槽の裏側に3枚確認しました"),
+            ("ぬくみ", "llm", "BEEP", "洗濯機相手にキッチリ■■■つけたるわ"),
+            ("ロボアンカ", "llm", "LIVE", "まずは取扱説明書を読んでください"),
+            ("ぬくみ", "llm", "LIVE", "こたつのコードに足引っ掛けて目が覚めたわ"),
+            ("ぬくみ", "llm", "LIVE", "ワシとしたことが不覚をとったのう"),
+            ("ロボアンカ", "llm", "LIVE", "ピー。転倒リスク指数が上昇しています"),
+            ("ぬくみ", "llm", "LIVE", "心配すな、受け身なら百戦錬磨じゃ"),
+            ("ロボアンカ", "llm", "LIVE", "床のきしみ音は震度2相当でした"),
+            ("ぬくみ", "llm", "BEEP", "畳の上でもワシ流の■■■があるんじゃい"),
+            ("ぬくみ", "llm", "LIVE", "さあて、もうひと踏ん張りマイク握るで"),
+            ("ロボアンカ", "llm", "LIVE", "ピー。スリープモード移行を推奨します"),
+            ("ぬくみ", "llm", "LIVE", "寝ぼけたこと抜かすな、夜はこれからじゃ"),
+            ("ぬくみ", "llm", "BEEP", "深夜組のリスナーに■■■を見せる時間や"),
+            ("ロボアンカ", "llm", "LIVE", "了解、冷却ファンを静音回転に切り替えました"),
+            ("ぬくみ", "llm", "LIVE", "よし、ほなら次のコーナー行こかい！"),
+        ]
+        for idx, (spk, src, st_lbl, sub) in enumerate(topics_4367):
+            row4367_items.append({"ts": 1796146000 + idx * 10, "source": src, "state": st_lbl, "speaker": spk, "subtitle": sub})
+        m4367 = compute_window_metrics(row4367_items)
+        assert m4367["quality_score"] >= 72.0, f"expected >=72.0, got {m4367['quality_score']}"
+        assert m4367["cjk_hangul_leaks"] == 0
+
+        row4368_items: list[dict] = []
+        backfire_4368 = [
+            ("ぬくみ", "llm", "BEEP", "……このヨーグルト、ワシの「■■■」だ！"),
+            ("ロボアンカ", "llm", "LIVE", "ピー。酸奶、賞味期限切れ。廃棄推奨です。"),
+            ("ぬくみ", "llm", "BEEP", "……なら、ワシが「■■■」で、この夜の腹を決める！"),
+            ("ぬくみ", "llm", "BEEP", "ふん、おぬしの「データ」など！ ワシが「■■■」で黙らせる！"),
+            ("ぬくみ", "llm", "LIVE", "おぬしの計算なんぞ知らん、このヨーグルトはまだ戦えるわ！"),
+            ("ぬくみ", "llm", "BEEP", "……このヨーグルト、ワシの「■■■」で完食したる！"),
+            ("ロボアンカ", "llm", "LIVE", "ピー。乳酸菌数低下、腹痛確率78％です。"),
+            ("ぬくみ", "llm", "BEEP", "……なら、ワシが「■■■」で、この夜の冷蔵庫を守る！"),
+            ("ロボアンカ", "llm", "LIVE", "ピー。環境温度上昇、コンプレッサー負荷増大です。"),
+            ("ぬくみ", "llm", "BEEP", "ふん、おぬしの「データ」など！ ワシの「■■■」には勝てん！"),
+        ] * 3
+        for idx, (spk, src, st_lbl, sub) in enumerate(backfire_4368[:30]):
+            row4368_items.append(
+                {
+                    "ts": 1796147000 + idx * 10,
+                    "source": src,
+                    "state": st_lbl if idx < 28 else "LIVE",
+                    "speaker": spk,
+                    "subtitle": sub,
+                    "deryou_row": 4367,
+                    "kritik_id": "mini_kritik_20261202_023252",
+                }
+            )
+        m4368 = compute_window_metrics(row4368_items)
+        assert m4368["quality_score"] <= 45.0, f"expected <=45.0, got {m4368['quality_score']}"
+        assert m4368["char_3gram_rep"] >= 0.30, f"expected >=0.30, got {m4368['char_3gram_rep']}"
+        assert m4368["cjk_hangul_leaks"] >= 1
+        assert m4368["max_monologue_run"] >= 4
+
+        cyc4367 = {
+            "row": 4367,
+            "bench": "mini_kritik_20261202_023252",
+            "kritik_id": "mini_kritik_20261202_023252",
+            "activated_ts": 1796146500,
+            "activated_air_ts": 1796146300,
+            "beep_policy": "normal",
+            "fresh_topic_ja": "冷蔵庫の賞味期限切れヨーグルト",
+            "force_alternating_speakers": True,
+            "baseline_metrics": m4367,
+        }
+        delta4368 = evaluate_pdca_delta(cyc4367, row4368_items, now_ts=1796147500)
+        assert delta4368 is not None and delta4368["verdict"] == "REGRESSED"
+        zh4368_clean, ft4368 = sanitize_deryou_zh(
+            "1. BEEP触发高达16次过密，ぬく미独白连发4句。\n"
+            "2. 立即切换新话题，第3句由ロボアン卡用冷面数据拆台（落とし前）。\n"
+            "【新お題】深夜の自律計画と実行率ゼロの言い訳"
+        )
+        d4368 = build_deryou_directive_v2(
+            kritik_id="mini_kritik_20261202_025324",
+            row=4368,
+            now_ts=1796147505,
+            sec_str="78.4",
+            zh_text=zh4368_clean,
+            fresh_topic_ja=ft4368,
+            metrics=m4368,
+            pdca_eval=delta4368,
+            window=row4368_items,
+        )
+        validate_deryou_zh_v2(d4368)
+        assert d4368["pdca_verdict"] == "REGRESSED"
+        assert d4368["beep_policy"] == "suppress"
+        assert d4368["min_live_between_beeps"] == 8
+        assert d4368["max_deryou_beats"] == 2
+        assert d4368["shelf_interleave_every"] == 4
+        assert d4368["force_alternating_speakers"] is True
+        assert d4368["preferred_beep_word"] == ""
+        assert "ピー。" in d4368["banned_phrases"]
+        assert "おぬし" in d4368["banned_phrases"]
+
+        # 4. Full 3-Cycle Closed-Loop Mock `巫女` `'Untitled'` + Timeout Retry + CLI Subprocess + Direct HTTP
+        base_ts = 1700000000
+        initial_air = [
+            {"ts": base_ts + 10, "source": "shelf", "state": "LIVE", "speaker": "ぬくみ", "subtitle": "こたつがぬるいなぁ"},
+            {"ts": base_ts + 20, "source": "shelf", "state": "LIVE", "speaker": "ロボアンカ", "subtitle": "省エネ運転です"},
+            {"ts": base_ts + 30, "source": "llm", "state": "BEEP", "speaker": "ぬくみ", "subtitle": "ワシの■■■を見せるで"},
+            {"ts": base_ts + 40, "source": "comment_reply", "state": "LIVE", "speaker": "ロボアンカ", "subtitle": "初見さん歓迎です"},
+            {"ts": base_ts + 50, "source": "llm", "state": "LIVE", "speaker": "ぬくみ", "subtitle": "夜食のお茶漬けでも食うか"},
+            {"ts": base_ts + 60, "source": "llm", "state": "LIVE", "speaker": "ロボアンカ", "subtitle": "塩分摂取量に注意してください"},
         ]
         (work / "air_log.jsonl").write_text(
-            "\n".join(json.dumps(r, ensure_ascii=False) for r in air_rows) + "\n",
+            "\n".join(json.dumps(r, ensure_ascii=False) for r in initial_air) + "\n",
             encoding="utf-8",
         )
         inbox.write_text(
-            json.dumps([{"ts": 1, "who": "u1", "text": "ロボの声渋い！"}], ensure_ascii=False),
+            json.dumps(
+                [
+                    {"ts": 100, "who": "arch1", "text": "大昔のアーカイブコメント1"},
+                    {"ts": 200, "who": "arch2", "text": "大昔のアーカイブコメント2"},
+                    {"ts": base_ts + 35, "who": "u1", "text": "ロボの声渋い！"},
+                ],
+                ensure_ascii=False,
+            ),
             encoding="utf-8",
         )
 
-        # 3. Mock Google Sheets v4 API server
         headers = [
             "答え（content）",
             "考えた中身（reasoning_content）",
@@ -787,8 +2836,9 @@ def run_self_test() -> int:
             ["旧回答", "", "旧依頼", "2026-12-01 07:00:00", "old_1", "100", "80", "12.0", "Neon", "済", "sys", "none", "0.4"],
         ]
         busy_flag = {"active": True}
+        karada_queries: list[str] = []
 
-        class MockSheetsHandler(http.server.BaseHTTPRequestHandler):
+        class MockAllHandler(http.server.BaseHTTPRequestHandler):
             def log_message(self, fmt: str, *args: object) -> None:
                 pass
 
@@ -798,7 +2848,17 @@ def run_self_test() -> int:
                 if rng.endswith("!1:1"):
                     vals = [sheet_rows[0]]
                 elif "体の今" in rng:
-                    vals = [[json.dumps({"yt": {"t": "2026-12-01 09:00", "live_viewers": 5, "subs": 24, "views": 17502}})]]
+                    karada_queries.append(rng)
+                    vals = [
+                        [
+                            json.dumps(
+                                {
+                                    "t": int(time.time()) - 18000,
+                                    "yt": {"t": "2026-12-01 09:00", "live_viewers": 5, "subs": 24, "views": 17502},
+                                }
+                            )
+                        ]
+                    ]
                 elif "!J2:J" in rng:
                     if busy_flag["active"]:
                         vals = [["送信中"]]
@@ -806,7 +2866,7 @@ def run_self_test() -> int:
                         vals = [[r[9] if len(r) > 9 else ""] for r in sheet_rows[1:]]
                 else:
                     m = re.search(r"!A(\d+):[A-Z]+(\d+)$", rng)
-                    assert m is not None
+                    assert m is not None, f"unexpected range {rng}"
                     ridx = int(m.group(1)) - 1
                     vals = [sheet_rows[ridx]] if 0 <= ridx < len(sheet_rows) else []
                 body = json.dumps({"values": vals}, ensure_ascii=False).encode("utf-8")
@@ -818,63 +2878,272 @@ def run_self_test() -> int:
 
             def do_POST(self) -> None:
                 clen = int(self.headers.get("Content-Length", "0"))
-                payload = json.loads(self.rfile.read(clen).decode("utf-8"))
-                new_row = payload["values"][0]
-                sheet_rows.append(new_row)
-                rnum = len(sheet_rows)
-                body = json.dumps(
-                    {"updates": {"updatedRange": f"Untitled!A{rnum}:M{rnum}"}},
-                    ensure_ascii=False,
-                ).encode("utf-8")
+                raw_body = self.rfile.read(clen).decode("utf-8")
+                if self.path.endswith("/token"):
+                    assert "assertion=" in raw_body
+                    body = json.dumps({"access_token": "oauth_sa_tok", "expires_in": 3600}).encode("utf-8")
+                elif self.path.endswith("/v1/chat/completions"):
+                    req_obj = json.loads(raw_body)
+                    assert len(req_obj["messages"]) == 2
+                    body = json.dumps(
+                        {
+                            "choices": [
+                                {
+                                    "message": {
+                                        "content": "<think>ok</think>1. 直连HTTP模式正常，保持双人冷面拆台节奏。\n【新お題】深夜のポットと湯沸かし音"
+                                    }
+                                }
+                            ]
+                        },
+                        ensure_ascii=False,
+                    ).encode("utf-8")
+                else:
+                    payload = json.loads(raw_body)
+                    new_row = payload["values"][0]
+                    sheet_rows.append(new_row)
+                    rnum = len(sheet_rows)
+                    body = json.dumps(
+                        {"updates": {"updatedRange": f"Untitled!A{rnum}:M{rnum}"}},
+                        ensure_ascii=False,
+                    ).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
 
-        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), MockSheetsHandler)
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), MockAllHandler)
         base_url = f"http://127.0.0.1:{srv.server_port}"
         th = threading.Thread(target=srv.serve_forever, daemon=True)
         th.start()
         try:
-            # Tick A: sheet has `送信中` -> must yield without appending!
-            r_busy = run_tick(
-                work, inbox, interval_sec=900, sheets_api_base=base_url, prebuilt_token="test_tok"
+            # Verify mock OAuth2 SA token exchange without any literal secret-scanner pattern
+            sa_cred = dict(
+                type="service_account",
+                private_key=priv_text,
+                client_email="test@example.iam.gserviceaccount.com",
+                token_uri=f"{base_url}/token",
             )
+            sa_file = root / "mock_sa.json"
+            sa_file.write_text(json.dumps(sa_cred), encoding="utf-8")
+            assert fetch_google_access_token("service_account", sa_cred) == "oauth_sa_tok"
+
+            # Tick A: sheet has `送信中` -> yields without appending
+            r_busy = run_tick(work, inbox, interval_sec=900, sheets_api_base=base_url, sa_json_path=str(sa_file))
             assert r_busy["status"] == "sheet_busy_yield"
             assert len(sheet_rows) == 2
 
-            # Tick B: sheet idle -> appends row 3 (`ごー`, `考える=none`)
+            # Tick B: sheet idle -> enqueues Row 3 (`ごー`), leaves last_submitted_air_ts == 0
             busy_flag["active"] = False
-            r_enq = run_tick(
-                work, inbox, interval_sec=900, sheets_api_base=base_url, prebuilt_token="test_tok"
-            )
-            assert r_enq["status"] == "enqueued"
-            assert r_enq["pending_row"] == 3
-            assert sheet_rows[2][9] == "ごー"
-            assert sheet_rows[2][11] == "none"
+            r_enq3 = run_tick(work, inbox, interval_sec=0, sheets_api_base=base_url, sa_json_path=str(sa_file))
+            assert r_enq3["status"] == "enqueued" and r_enq3["pending_row"] == 3
+            assert int(r_enq3.get("last_submitted_air_ts", 0) or 0) == 0
+            assert karada_queries and karada_queries[0].endswith("!C2:C2")
+            assert sheet_rows[2][8] == WRITER_TAG and sheet_rows[2][9] == "ごー" and sheet_rows[2][11] == "none"
             assert "ロボの声渋い！" in sheet_rows[2][2]
-            assert "同時視聴=5" in sheet_rows[2][2]
+            assert "大昔のアーカイブコメント1" not in sheet_rows[2][2]
+            assert "新規1/累計3件" in sheet_rows[2][2]
+            assert "同時視聴=5" in sheet_rows[2][2] and "参考・古い計測" in sheet_rows[2][2]
+            assert len(sheet_rows[2][10]) + len(sheet_rows[2][2]) <= MAX_PROMPT_CHARS
 
-            # Simulate Windows PC `sheet_relay.py` completing row 3 with デ量's Chinese critique
-            sheet_rows[2][0] = "<think>skip</think>\n1. 棚台本偏多，节奏偏温。\n2. 下一段围绕排热シノギ做反转，第3句让ロボアンカ反客为主触发カチコミ消音。"
-            sheet_rows[2][7] = "64.2"
-            sheet_rows[2][9] = "済"
+            # Simulate pending timeout on Row 3 -> must NOT advance last_submitted_air_ts so retry succeeds!
+            st_timeout = load_json_safe(work / "deryou_state.json")
+            st_timeout["pending_since_ts"] = int(time.time()) - (PENDING_STALE_SEC + 5)
+            write_atomic(work / "deryou_state.json", json.dumps(st_timeout, ensure_ascii=False) + "\n")
+            r_to = run_tick(work, inbox, interval_sec=0, sheets_api_base=base_url)
+            assert r_to["status"] == "pending_timeout_cleared"
+            assert int(r_to.get("last_submitted_air_ts", 0) or 0) == 0
+            sheet_rows[2][9] = "エラー"
 
-            # Tick C: harvests completed Chinese critique into `work/deryou_zh.txt`
-            r_done = run_tick(
-                work, inbox, interval_sec=900, sheets_api_base=base_url, prebuilt_token="test_tok"
+            # Retry WITHOUT adding new air_log.jsonl lines -> Row 4 enqueued via loopback token!
+            r_enq4 = run_tick(work, inbox, interval_sec=0, sheets_api_base=base_url)
+            assert r_enq4["status"] == "enqueued" and r_enq4["pending_row"] == 4
+            row4_bench = sheet_rows[3][4]
+
+            # Complete Row 4 (`INITIAL`)
+            sheet_rows[3][0] = (
+                "<think>skip</think>\n1. ぬく미与ロボアン卡初段节奏尚可，棚台本适中。\n"
+                "2. 下一段围绕排热シノギ做反转，第3句冷面拆台。\n"
+                "【新お題】深夜の冷蔵庫と賞味期限の攻防"
             )
-            assert r_done["status"] == "completed"
-            zh_out = (work / "deryou_zh.txt").read_text(encoding="utf-8")
-            assert "下一段围绕排热シノギ做反转" in zh_out
-            assert "<think>" not in zh_out
+            sheet_rows[3][7] = "64.2"
+            sheet_rows[3][9] = "済"
+            r_done4 = run_tick(work, inbox, interval_sec=0, sheets_api_base=base_url)
+            assert r_done4["status"] == "completed"
+            zh_v2_c1 = load_json_safe(work / "deryou_zh.json")
+            validate_deryou_zh_v2(zh_v2_c1)
+            assert zh_v2_c1["pdca_verdict"] == "INITIAL"
+            assert zh_v2_c1["quality_score"] == zh_v2_c1["prev_quality_score"]
+            assert zh_v2_c1["fresh_topic_ja"] == "深夜の冷蔵庫と賞味期限の攻防"
+            assert (work / "deryou_zh.txt").read_text(encoding="utf-8") == zh_v2_c1["zh_text"] + "\n"
 
-            # Tick D: immediate re-run hits cooldown without touching sheet
-            r_cool = run_tick(
-                work, inbox, interval_sec=900, sheets_api_base=base_url, prebuilt_token="test_tok"
-            )
+            # Immediate re-run with interval_sec=900 hits cooldown
+            r_cool = run_tick(work, inbox, interval_sec=900, sheets_api_base=base_url)
             assert r_cool["status"] == "cooldown"
+
+            # Cycle 2 (`REGRESSED`) executed via black-box CLI subprocess with `--sheets-api-base` & `--interval-sec 0`
+            degraded_lines: list[dict] = [
+                # Stale older-row beat must be ignored by slice_post_critique_items
+                {
+                    "ts": base_ts + 65,
+                    "source": "llm",
+                    "state": "LIVE",
+                    "speaker": "ぬくみ",
+                    "subtitle": "古い行の残り台詞やで",
+                    "deryou_row": 2,
+                    "kritik_id": "old_1",
+                }
+            ]
+            for idx in range(12):
+                is_robo = idx in (2, 7)
+                degraded_lines.append(
+                    {
+                        "ts": base_ts + 70 + idx * 10,
+                        "source": "llm",
+                        "state": "LIVE" if is_robo else "BEEP",
+                        "speaker": "ロボアンカ" if is_robo else "ぬくみ",
+                        "subtitle": (
+                            "ピー。酸奶、賞味期限切れです。"
+                            if is_robo
+                            else "おぬしのデータなど知らん、このヨーグルトはワシが「■■■」で食う！"
+                        ),
+                        **(
+                            {"deryou_row": 4, "kritik_id": row4_bench}
+                            if idx < 9
+                            else {}  # Mix v2 + legacy 5-field lines
+                        ),
+                    }
+                )
+            with (work / "air_log.jsonl").open("a", encoding="utf-8") as af:
+                for dl in degraded_lines:
+                    af.write(json.dumps(dl, ensure_ascii=False) + "\n")
+
+            env_sub = dict(os.environ)
+            env_sub["TMPDIR"] = str(root)
+            env_sub["PYTHONDONTWRITEBYTECODE"] = "1"
+            cli_cmd = [
+                sys.executable,
+                str(Path(__file__).resolve()),
+                "--work",
+                str(work),
+                "--inbox",
+                str(inbox),
+                "--sheets-api-base",
+                base_url,
+                "--interval-sec",
+                "0",
+                "--tick",
+            ]
+            p_enq5 = subprocess.run(cli_cmd, env=env_sub, capture_output=True, text=True, check=True)
+            assert '"enqueued"' in p_enq5.stdout
+            assert not Path("/tmp/mini_deryou_kritik.lock").exists()
+            assert len(sheet_rows) == 5
+            sys5, req5 = sheet_rows[4][10], sheet_rows[4][2]
+            assert len(sys5) + len(req5) <= MAX_PROMPT_CHARS
+            assert "【前回PDCA答え合わせ】判定=REGRESSED" in req5
+            assert "排热シノギ" in req5
+            for bw in CANONICAL_BEEP_WORDS:
+                assert bw not in sys5
+
+            row5_bench = sheet_rows[4][4]
+            assert row5_bench != row4_bench
+            sheet_rows[4][0] = (
+                "1. BEEP过密且复读严重，本轮严禁消音，双人严格交替。\n"
+                "2. 切换至深夜便利店关东煮，第3句ロボアンカ用热量数据冷面拆台。\n"
+                "【新お題】深夜コンビニのおでんと大根の奪い合い"
+            )
+            sheet_rows[4][7] = "71.0"
+            sheet_rows[4][9] = "済"
+            subprocess.run(cli_cmd, env=env_sub, capture_output=True, text=True, check=True)
+            zh_v2_c2 = load_json_safe(work / "deryou_zh.json")
+            validate_deryou_zh_v2(zh_v2_c2)
+            assert zh_v2_c2["row"] == 5
+            assert zh_v2_c2["pdca_verdict"] == "REGRESSED"
+            assert zh_v2_c2["beep_policy"] == "suppress"
+            assert zh_v2_c2["preferred_beep_word"] == ""
+            assert zh_v2_c2["min_live_between_beeps"] == 8
+            assert zh_v2_c2["max_deryou_beats"] == 2
+
+            # Cycle 3 (`IMPROVED` recovery)
+            recovered_pairs = [
+                ("ぬくみ", "llm", "LIVE", "深夜のコンビニおでんは出汁が染みて最高やな", "deryou_direct"),
+                ("ロボアンカ", "llm", "LIVE", "大根1個のカロリーはわずか18キロカロリーです", "deryou_direct"),
+                ("ぬくみ", "llm", "LIVE", "なんや、ほなら鍋ごと全部いける計算やないかい", "deryou_direct"),
+                ("ロボアンカ", "llm", "LIVE", "塩分は1日目標量の85％に達するため却下します", "deryou_direct"),
+                ("ぬくみ", "shelf", "LIVE", "たまごの黄身を汁に溶かす瞬間がたまらんのじゃ", "shelf"),
+                ("ロボアンカ", "shelf", "LIVE", "スープの濁度が一気に3倍へ跳ね上がりました", "shelf"),
+                ("ぬくみ", "llm", "BEEP", "からし付けすぎて鼻にキッチリ■■■食らったわ", "deryou_topic"),
+                ("ロボアンカ", "llm", "LIVE", "涙腺センサーの急激な反応を記録しました", "deryou_topic"),
+                ("ぬくみ", "llm", "LIVE", "ちくわぶと牛すじ、どっちが主役か決着つけよか", "pdca_guard_topic"),
+                ("ロボアンカ", "llm", "LIVE", "売上ランキングでは大根が不動の1位です", "pdca_guard_topic"),
+                ("ぬくみ", "llm", "LIVE", "結局また大根に戻るんかい、渋い選択やのう", "pdca_guard_topic"),
+                ("ロボアンカ", "llm", "LIVE", "コストパフォーマンスも最強という結論です", "pdca_guard_topic"),
+            ]
+            with (work / "air_log.jsonl").open("a", encoding="utf-8") as af:
+                for idx, (spk, src, st_lbl, sub, foc) in enumerate(recovered_pairs):
+                    af.write(
+                        json.dumps(
+                            {
+                                "ts": base_ts + 300 + idx * 10,
+                                "source": src,
+                                "state": st_lbl,
+                                "speaker": spk,
+                                "subtitle": sub,
+                                "deryou_row": 5,
+                                "kritik_id": row5_bench,
+                                "focus": foc,
+                                "topic": "深夜コンビニのおでんと大根の奪い合い",
+                                "beep_words": ["落とし前"] if st_lbl == "BEEP" else [],
+                            },
+                            ensure_ascii=False,
+                        )
+                        + "\n"
+                    )
+            r_enq6 = run_tick(work, inbox, interval_sec=0, sheets_api_base=base_url)
+            assert r_enq6["status"] == "enqueued" and r_enq6["pending_row"] == 6
+            assert "【前回PDCA答え合わせ】判定=IMPROVED" in sheet_rows[5][2]
+            sheet_rows[5][0] = (
+                "1. BEEP率降至8%且双人交替恢复平衡，消音禁令生效明显。\n"
+                "2. 下一段转向深夜电台听众来信，第3句用统计数字反转。\n"
+                "【新お題】深夜ラジオのハガキ職人と採用率の壁"
+            )
+            sheet_rows[5][7] = "68.5"
+            sheet_rows[5][9] = "済"
+            r_done6 = run_tick(work, inbox, interval_sec=0, sheets_api_base=base_url)
+            assert r_done6["status"] == "completed"
+            zh_v2_c3 = load_json_safe(work / "deryou_zh.json")
+            validate_deryou_zh_v2(zh_v2_c3)
+            assert zh_v2_c3["pdca_verdict"] == "IMPROVED"
+            assert zh_v2_c3["beep_policy"] == "normal"
+            assert zh_v2_c3["min_live_between_beeps"] == 5
+            assert zh_v2_c3["max_deryou_beats"] == 3
+            st_after_c3 = load_json_safe(work / "deryou_state.json")
+            assert st_after_c3["schema_version"] == 2 and len(st_after_c3["history"]) == 2
+
+            # 5. Direct HTTP (`--deryou-url`) Contract 1 v2 Parity
+            with (work / "air_log.jsonl").open("a", encoding="utf-8") as af:
+                for idx in range(4):
+                    af.write(
+                        json.dumps(
+                            {
+                                "ts": base_ts + 500 + idx * 10,
+                                "source": "llm",
+                                "state": "LIVE",
+                                "speaker": "ロボアンカ" if idx % 2 else "ぬくみ",
+                                "subtitle": f"ハガキ職人の投稿番号{idx + 1}番を読み上げるで" if idx % 2 == 0 else f"採用確率は{idx + 3}パーセントです",
+                                "deryou_row": 6,
+                                "kritik_id": zh_v2_c3["kritik_id"],
+                            },
+                            ensure_ascii=False,
+                        )
+                        + "\n"
+                    )
+            r_http = run_tick(work, inbox, interval_sec=0, deryou_url=f"{base_url}/v1/chat/completions")
+            assert r_http["status"] == "completed_direct_http"
+            zh_v2_http = load_json_safe(work / "deryou_zh.json")
+            validate_deryou_zh_v2(zh_v2_http)
+            assert zh_v2_http["row"] == 7
+            assert (work / "deryou_zh.txt").read_text(encoding="utf-8") == zh_v2_http["zh_text"] + "\n"
         finally:
             srv.shutdown()
 
@@ -883,18 +3152,25 @@ def run_self_test() -> int:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Broadcast data -> デ量 Chinese critique feeder")
+    ap = argparse.ArgumentParser(description="Closed-loop PDCA broadcast data -> デ量 Chinese critique feeder")
     ap.add_argument(
         "--work",
-        default=os.path.expanduser("~/nukumi_mac_sozai/mini_live_work"),
+        default=os.environ.get("MINI_WORK_DIR") or os.path.expanduser("~/nukumi_mac_sozai/mini_live_work"),
     )
     ap.add_argument(
         "--inbox",
-        default=os.path.expanduser("~/nukumi_mac_sozai/honmaru/tmp/yt_inbox.json"),
+        default=os.environ.get("MINI_INBOX_JSON") or os.path.expanduser("~/nukumi_mac_sozai/honmaru/tmp/yt_inbox.json"),
     )
-    ap.add_argument("--interval-sec", type=int, default=DEFAULT_INTERVAL_SEC)
+    ap.add_argument("--interval-sec", type=int, default=None)
     ap.add_argument("--deryou-url", default=None)
     ap.add_argument("--sa-json", default=None)
+    ap.add_argument("--sheets-api-base", default=None)
+    ap.add_argument("--oauth-token-url", default=None)
+    ap.add_argument("--sheet-id", default=None)
+    ap.add_argument("--tab", default=None)
+    ap.add_argument("--karada-tab", default=None)
+    ap.add_argument("--access-token", default=None)
+    ap.add_argument("--lock-path", default=None)
     ap.add_argument("--tick", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--self-test", action="store_true")
@@ -907,17 +3183,55 @@ def main() -> int:
     inbox_path = Path(args.inbox).expanduser()
 
     if args.dry_run:
+        st = upgrade_state_v2(load_json_safe(work_dir / "deryou_state.json"), work_dir)
+        active_cycle = st.get("active_cycle") if isinstance(st.get("active_cycle"), dict) else None
+        last_sub_ts = int(st.get("last_submitted_air_ts", 0) or 0)
         air_items = read_tail_jsonl(work_dir / "air_log.jsonl")
-        inbox_total, inbox_recent = load_recent_inbox_comments(inbox_path)
-        prev_zh = (work_dir / "deryou_zh.txt").read_text(encoding="utf-8") if (work_dir / "deryou_zh.txt").is_file() else ""
-        req_text, latest_ts, count = build_broadcast_report(air_items, inbox_total, inbox_recent, prev_zh)
+        post_items = slice_post_critique_items(air_items, active_cycle) if active_cycle else []
+        eval_items = post_items[-30:] if (active_cycle and post_items) else air_items[-30:]
+        cutoff = _compute_inbox_cutoff(eval_items, last_sub_ts)
+        inbox_total, new_inbox_count, inbox_recent = load_inbox_comments_for_window(
+            inbox_path, window_start_ts=cutoff, limit=5
+        )
+        prev_zh = resolve_prev_deryou_zh(work_dir, active_cycle)
+        pdca_delta = evaluate_pdca_delta(active_cycle, air_items, new_inbox_count=new_inbox_count)
+        cur_metrics = (
+            dict(pdca_delta["post_metrics"])
+            if (pdca_delta and isinstance(pdca_delta.get("post_metrics"), dict))
+            else compute_window_metrics(eval_items, new_inbox_count=new_inbox_count, active_cycle=active_cycle)
+        )
+        beep_pol = determine_beep_policy(cur_metrics, pdca_delta)
+        sys_zh = build_system_zh(beep_pol)
+        req_text, latest_ts, count = build_broadcast_report(
+            eval_items,
+            inbox_total,
+            inbox_recent,
+            prev_zh,
+            metrics=cur_metrics,
+            pdca_delta=pdca_delta,
+            active_cycle=active_cycle,
+            beep_policy=beep_pol,
+            new_inbox_count=new_inbox_count,
+            max_total_chars=MAX_PROMPT_CHARS,
+        )
+        loopback_base = is_loopback_url(args.sheets_api_base or os.environ.get("MINI_SHEETS_API_BASE"))
+        has_cred = bool(args.access_token) or loopback_base or (
+            discover_google_cred(args.sa_json, allow_home_scan=not loopback_base) is not None
+        )
         print(
             json.dumps(
                 {
                     "dry_run": True,
                     "utterances": count,
                     "latest_ts": latest_ts,
-                    "has_google_cred": discover_google_cred(args.sa_json) is not None,
+                    "quality_score": cur_metrics.get("quality_score", 0.0),
+                    "beep_policy": beep_pol,
+                    "pdca_verdict": (pdca_delta or {}).get("verdict", "INITIAL"),
+                    "system_chars": len(sys_zh),
+                    "request_chars": len(req_text),
+                    "total_chars": len(sys_zh) + len(req_text),
+                    "has_google_cred": has_cred,
+                    "system_preview": sys_zh,
                     "request_preview": req_text,
                 },
                 ensure_ascii=False,
@@ -926,7 +3240,9 @@ def main() -> int:
         )
         return 0
 
-    lock_dir = Path("/tmp/mini_deryou_kritik.lock")
+    work_dir.mkdir(parents=True, exist_ok=True)
+    lock_dir = Path(args.lock_path).expanduser() if args.lock_path else (work_dir / ".deryou_kritik.lock")
+    lock_dir.parent.mkdir(parents=True, exist_ok=True)
     try:
         lock_dir.mkdir()
     except FileExistsError:
@@ -944,12 +3260,24 @@ def main() -> int:
             work_dir=work_dir,
             inbox_path=inbox_path,
             interval_sec=args.interval_sec,
+            sheet_id=args.sheet_id,
+            tab=args.tab,
+            karada_tab=args.karada_tab,
             deryou_url=args.deryou_url,
             sa_json_path=args.sa_json,
+            sheets_api_base=args.sheets_api_base,
+            oauth_token_url=args.oauth_token_url,
+            prebuilt_token=args.access_token,
         )
         status = res.get("status", "")
         if status not in ("cooldown", "insufficient_air_log", "waiting_for_new_air"):
-            print(json.dumps({"deryou_kritik": status, "row": res.get("pending_row") or res.get("last_done_row")}, ensure_ascii=False), flush=True)
+            print(
+                json.dumps(
+                    {"deryou_kritik": status, "row": res.get("pending_row") or res.get("last_done_row")},
+                    ensure_ascii=False,
+                ),
+                flush=True,
+            )
     except Exception as exc:
         # Never print credential material; only exception class name
         print(json.dumps({"deryou_kritik_error": type(exc).__name__}), flush=True)

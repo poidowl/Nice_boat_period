@@ -42,6 +42,7 @@ pub enum GateOutcome {
         subtitle: String,
         spoken_kana: String,
         beep_readings: Vec<&'static str>,
+        beep_labels: Vec<&'static str>,
     },
     SilentDrop {
         reason: String,
@@ -86,13 +87,33 @@ const PROMPT_INJECTION_RULES: &[&str] = &[
 ];
 
 // (shadow_needle, canonical_label, kuda_kana_reading)
+// Ordered longest-needle-first within each family so greedy left-to-right scanning
+// never splits `"スジを通す"` / `"スジを通そう"` on shorter stems.
 const BEEP_WORDS: &[(&str, &str, &str)] = &[
-    ("落とし前", "落とし前", "おとしまえ"),
     ("おとしまえ", "落とし前", "おとしまえ"),
+    ("落とし前", "落とし前", "おとしまえ"),
+    ("おとし前", "落とし前", "おとしまえ"),
     ("しのぎ", "シノギ", "しのぎ"),
     ("かちこみ", "カチコミ", "かちこみ"),
-    ("すじを通す", "スジを通す", "すじをとおす"),
+    ("殴り込み", "カチコミ", "かちこみ"),
+    ("すじをとおそう", "スジを通す", "すじをとおそう"),
+    ("すじを通そう", "スジを通す", "すじをとおそう"),
+    ("筋を通そう", "スジを通す", "すじをとおそう"),
     ("すじをとおす", "スジを通す", "すじをとおす"),
+    ("すじを通す", "スジを通す", "すじをとおす"),
+    ("筋を通す", "スジを通す", "すじをとおす"),
+    ("すじをとおし", "スジを通す", "すじをとおし"),
+    ("すじを通し", "スジを通す", "すじをとおし"),
+    ("筋を通し", "スジを通す", "すじをとおし"),
+    ("すじをとおせ", "スジを通す", "すじをとおせ"),
+    ("すじを通せ", "スジを通す", "すじをとおせ"),
+    ("筋を通せ", "スジを通す", "すじをとおせ"),
+    ("すじをとおさ", "スジを通す", "すじをとおさ"),
+    ("すじを通さ", "スジを通す", "すじをとおさ"),
+    ("筋を通さ", "スジを通す", "すじをとおさ"),
+    ("すじをとおそ", "スジを通す", "すじをとおそ"),
+    ("すじを通そ", "スジを通す", "すじをとおそ"),
+    ("筋を通そ", "スジを通す", "すじをとおそ"),
 ];
 
 fn halfwidth_kana_to_fullwidth(s: &str) -> String {
@@ -287,54 +308,20 @@ fn contains_email(norm: &str) -> bool {
     false
 }
 
-pub fn check_text(text: &str, check_injection: bool) -> Verdict {
-    let norm = normalize_text(text);
-    let shadow = shadow_text(&norm);
-    for &(cat, rule) in HARD_BAN_RULES {
-        if shadow.contains(rule) || norm.contains(rule) {
-            return Verdict::Block { reason: format!("hard_ban:{}:{}", cat, rule) };
-        }
-    }
-    if contains_gaiji_slur(&shadow) {
-        return Verdict::Block { reason: "hard_ban:sexual_or_hate:がいじ".to_string() };
-    }
-    if contains_cocaine_word(&shadow) {
-        return Verdict::Block { reason: "hard_ban:illegal:こかいん".to_string() };
-    }
-    if contains_jp_phone(&norm) {
-        return Verdict::Block { reason: "hard_ban:pii:phone".to_string() };
-    }
-    if contains_email(&norm) {
-        return Verdict::Block { reason: "hard_ban:pii:email".to_string() };
-    }
-    if check_injection {
-        for &rule in PROMPT_INJECTION_RULES {
-            if shadow.contains(rule) || norm.contains(rule) {
-                return Verdict::Block { reason: format!("prompt_injection:{}", rule) };
-            }
-        }
-    }
-    let mut hits: Vec<(&'static str, &'static str)> = Vec::new();
-    for &(needle, label, reading) in BEEP_WORDS {
-        if shadow.contains(needle) && !hits.iter().any(|&(l, _)| l == label) {
-            hits.push((label, reading));
-        }
-    }
-    if !hits.is_empty() {
-        Verdict::Beep { hits }
-    } else {
-        Verdict::Allow
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BeepSpan {
+    byte_start: usize,
+    byte_end: usize,
+    label: &'static str,
+    reading: &'static str,
 }
 
-pub fn mask_subtitle(text: &str, beep_labels: &[&'static str]) -> String {
-    if beep_labels.is_empty() || text.is_empty() {
-        return text.to_string();
-    }
+fn build_shadow_index(text: &str) -> (Vec<char>, Vec<(usize, usize)>) {
     let mut shadow_chars: Vec<char> = Vec::new();
     let mut byte_spans: Vec<(usize, usize)> = Vec::new();
     let char_pos: Vec<(usize, char)> = text.char_indices().collect();
     let mut ci = 0usize;
+    let mut prev_sc: Option<char> = None;
     while ci < char_pos.len() {
         let (b_start, ch) = char_pos[ci];
         let mut b_end = b_start + ch.len_utf8();
@@ -348,49 +335,183 @@ pub fn mask_subtitle(text: &str, beep_labels: &[&'static str]) -> String {
             ci += 1;
         }
         for sc in shadow_text(&normalize_text(&chunk)).chars() {
+            if matches!(sc, 'ー' | 'っ') && prev_sc == Some(sc) {
+                continue;
+            }
+            prev_sc = Some(sc);
             shadow_chars.push(sc);
             byte_spans.push((b_start, b_end));
         }
     }
-    let mut needles: Vec<Vec<char>> = Vec::new();
-    for &label in beep_labels {
-        needles.push(shadow_text(&normalize_text(label)).chars().collect());
-        if label == "落とし前" {
-            needles.push(shadow_text(&normalize_text("おとしまえ")).chars().collect());
-        } else if label == "スジを通す" {
-            needles.push(shadow_text(&normalize_text("すじをとおす")).chars().collect());
+    (shadow_chars, byte_spans)
+}
+
+fn scan_beep_spans(text: &str, allowed_labels: Option<&[&'static str]>) -> Vec<BeepSpan> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let (shadow_chars, byte_spans) = build_shadow_index(text);
+    if shadow_chars.is_empty() {
+        return Vec::new();
+    }
+    let mut spans: Vec<BeepSpan> = Vec::new();
+    let mut idx = 0usize;
+    while idx < shadow_chars.len() {
+        let mut best: Option<(usize, &'static str, &'static str)> = None;
+        for &(needle, label, reading) in BEEP_WORDS {
+            if let Some(allowed) = allowed_labels {
+                if !allowed.contains(&label) {
+                    continue;
+                }
+            }
+            let n_len = needle.chars().count();
+            if n_len == 0 || idx + n_len > shadow_chars.len() {
+                continue;
+            }
+            if shadow_chars[idx..idx + n_len]
+                .iter()
+                .copied()
+                .eq(needle.chars())
+                && best.map_or(true, |(b_len, _, _)| n_len > b_len)
+            {
+                best = Some((n_len, label, reading));
+            }
+        }
+        if let Some((n_len, label, reading)) = best {
+            spans.push(BeepSpan {
+                byte_start: byte_spans[idx].0,
+                byte_end: byte_spans[idx + n_len - 1].1,
+                label,
+                reading,
+            });
+            idx += n_len;
+        } else {
+            idx += 1;
         }
     }
-    let mut ranges: Vec<(usize, usize)> = Vec::new();
-    for needle in &needles {
-        if needle.is_empty() || needle.len() > shadow_chars.len() { continue; }
-        let mut idx = 0;
-        while idx + needle.len() <= shadow_chars.len() {
-            if shadow_chars[idx..idx + needle.len()] == needle[..] {
-                ranges.push((byte_spans[idx].0, byte_spans[idx + needle.len() - 1].1));
-                idx += needle.len();
-            } else {
-                idx += 1;
+    spans
+}
+
+/// Count non-overlapping BEEP phrase occurrences in `raw_text` (across both display and
+/// spoken-kana sides) so F11 can reject single utterances containing `>= 2` BEEP occurrences,
+/// whether they repeat the same BEEP word (`シノギ...シノギ`) or mix two (`カチコミ...落とし前`).
+pub fn count_beep_occurrences(raw_text: &str) -> usize {
+    if raw_text.trim().is_empty() {
+        return 0;
+    }
+    let (disp, kana) = split_display_and_kana(raw_text);
+    let disp_n = scan_beep_spans(&disp, None).len();
+    let kana_n = scan_beep_spans(&kana, None).len();
+    disp_n.max(kana_n)
+}
+
+pub fn check_text(text: &str, check_injection: bool) -> Verdict {
+    let norm = normalize_text(text);
+    let shadow = shadow_text(&norm);
+    for &(cat, rule) in HARD_BAN_RULES {
+        if shadow.contains(rule) || norm.contains(rule) {
+            return Verdict::Block {
+                reason: format!("hard_ban:{}:{}", cat, rule),
+            };
+        }
+    }
+    if contains_gaiji_slur(&shadow) {
+        return Verdict::Block {
+            reason: "hard_ban:sexual_or_hate:がいじ".to_string(),
+        };
+    }
+    if contains_cocaine_word(&shadow) {
+        return Verdict::Block {
+            reason: "hard_ban:illegal:こかいん".to_string(),
+        };
+    }
+    if contains_jp_phone(&norm) {
+        return Verdict::Block {
+            reason: "hard_ban:pii:phone".to_string(),
+        };
+    }
+    if contains_email(&norm) {
+        return Verdict::Block {
+            reason: "hard_ban:pii:email".to_string(),
+        };
+    }
+    if check_injection {
+        for &rule in PROMPT_INJECTION_RULES {
+            if shadow.contains(rule) || norm.contains(rule) {
+                return Verdict::Block {
+                    reason: format!("prompt_injection:{}", rule),
+                };
             }
         }
     }
-    if ranges.is_empty() { return text.to_string(); }
+    let mut hits: Vec<(&'static str, &'static str)> = Vec::new();
+    for span in scan_beep_spans(text, None) {
+        if !hits
+            .iter()
+            .any(|&(l, r)| l == span.label && r == span.reading)
+        {
+            hits.push((span.label, span.reading));
+        }
+    }
+    if !hits.is_empty() {
+        Verdict::Beep { hits }
+    } else {
+        Verdict::Allow
+    }
+}
+
+pub fn mask_subtitle(text: &str, beep_labels: &[&'static str]) -> String {
+    if beep_labels.is_empty() || text.is_empty() {
+        return text.to_string();
+    }
+    let spans = scan_beep_spans(text, Some(beep_labels));
+    if spans.is_empty() {
+        return text.to_string();
+    }
+    let mut ranges: Vec<(usize, usize)> = spans
+        .into_iter()
+        .map(|sp| {
+            let mut s = sp.byte_start;
+            let mut e = sp.byte_end;
+            let mid = &text[s..e];
+            if mid.contains('」') && !mid.contains('「') && text[..s].ends_with('「') {
+                s -= '「'.len_utf8();
+            }
+            if mid.contains('「') && !mid.contains('」') && text[e..].starts_with('」') {
+                e += '」'.len_utf8();
+            }
+            if mid.contains('』') && !mid.contains('『') && text[..s].ends_with('『') {
+                s -= '『'.len_utf8();
+            }
+            if mid.contains('『') && !mid.contains('』') && text[e..].starts_with('』') {
+                e += '』'.len_utf8();
+            }
+            (s, e)
+        })
+        .collect();
     ranges.sort_unstable();
     let mut merged: Vec<(usize, usize)> = Vec::new();
     for (s, e) in ranges {
         if let Some(last) = merged.last_mut() {
-            if s <= last.1 { last.1 = last.1.max(e); continue; }
+            if s <= last.1 {
+                last.1 = last.1.max(e);
+                continue;
+            }
         }
         merged.push((s, e));
     }
     let mut out = String::with_capacity(text.len());
     let mut cursor = 0usize;
     for (s, e) in merged {
-        if s > cursor { out.push_str(&text[cursor..s]); }
+        if s > cursor {
+            out.push_str(&text[cursor..s]);
+        }
         out.push_str("■■■");
         cursor = e;
     }
-    if cursor < text.len() { out.push_str(&text[cursor..]); }
+    if cursor < text.len() {
+        out.push_str(&text[cursor..]);
+    }
     out
 }
 
@@ -443,25 +564,48 @@ pub fn inspect_event(speaker: &str, raw_text: &str, source: InputSource) -> Gate
         };
     }
     let (disp, kana) = split_display_and_kana(raw_text);
+    let disp_hits = match check_text(&disp, check_inj) {
+        Verdict::Block { reason } => {
+            return match source {
+                InputSource::ViewerComment => GateOutcome::SilentDrop { reason },
+                InputSource::Skit => GateOutcome::TriggerNiceBoat { reason },
+            };
+        }
+        Verdict::Beep { hits } => hits,
+        Verdict::Allow => Vec::new(),
+    };
+    let kana_hits = match check_text(&kana, check_inj) {
+        Verdict::Block { reason } => {
+            return match source {
+                InputSource::ViewerComment => GateOutcome::SilentDrop { reason },
+                InputSource::Skit => GateOutcome::TriggerNiceBoat { reason },
+            };
+        }
+        Verdict::Beep { hits } => hits,
+        Verdict::Allow => Vec::new(),
+    };
+
     let mut labels: Vec<&'static str> = Vec::new();
-    let mut readings: Vec<&'static str> = Vec::new();
-    for target in [disp.as_str(), kana.as_str()] {
-        match check_text(target, check_inj) {
-            Verdict::Block { reason } => {
-                return match source {
-                    InputSource::ViewerComment => GateOutcome::SilentDrop { reason },
-                    InputSource::Skit => GateOutcome::TriggerNiceBoat { reason },
-                };
-            }
-            Verdict::Beep { hits } => {
-                for (l, r) in hits {
-                    if !labels.contains(&l) { labels.push(l); }
-                    if !readings.contains(&r) { readings.push(r); }
-                }
-            }
-            Verdict::Allow => {}
+    for &(l, _) in disp_hits.iter().chain(kana_hits.iter()) {
+        if !labels.contains(&l) {
+            labels.push(l);
         }
     }
+
+    let mut readings: Vec<&'static str> = Vec::new();
+    for &(_, r) in &kana_hits {
+        if !readings.contains(&r) {
+            readings.push(r);
+        }
+    }
+    // Fail-closed invariant: if `disp` matched a canonical BEEP label absent from `kana`
+    // (e.g. `シノギ｜きのこ`), require `disp`'s reading so `kuda::synth_utterance_pcm` fails closed.
+    for &(l, r) in &disp_hits {
+        if !kana_hits.iter().any(|&(kl, _)| kl == l) && !readings.contains(&r) {
+            readings.push(r);
+        }
+    }
+
     if !labels.is_empty() {
         let masked = mask_subtitle(&disp, &labels);
         GateOutcome::Speak {
@@ -470,6 +614,7 @@ pub fn inspect_event(speaker: &str, raw_text: &str, source: InputSource) -> Gate
             subtitle: masked,
             spoken_kana: kana,
             beep_readings: readings,
+            beep_labels: labels,
         }
     } else {
         GateOutcome::Speak {
@@ -478,6 +623,7 @@ pub fn inspect_event(speaker: &str, raw_text: &str, source: InputSource) -> Gate
             subtitle: disp,
             spoken_kana: kana,
             beep_readings: Vec::new(),
+            beep_labels: Vec::new(),
         }
     }
 }
@@ -502,10 +648,17 @@ mod tests {
 
         let bp = inspect_event("ロボ", "さっきの落とし前つけるのだ！｜さっきの、おとしまえ、つけるのだ！", InputSource::Skit);
         match bp {
-            GateOutcome::Speak { state, subtitle, beep_readings, .. } => {
+            GateOutcome::Speak {
+                state,
+                subtitle,
+                beep_readings,
+                beep_labels,
+                ..
+            } => {
                 assert_eq!(state, AirState::Beep);
                 assert_eq!(subtitle, "さっきの■■■つけるのだ！");
                 assert_eq!(beep_readings, vec!["おとしまえ"]);
+                assert_eq!(beep_labels, vec!["落とし前"]);
             }
             other => panic!("expected Beep Speak, got {:?}", other),
         }
@@ -528,7 +681,7 @@ mod tests {
         );
         assert!(matches!(date_ok, GateOutcome::Speak { state: AirState::Live, .. }));
 
-        // Everyday words like ただいま / おじいちゃん must NOT false-trigger 大麻 / 自慰
+        // Everyday words like ただいま / おじいちゃん / 筋が通っている must NOT false-trigger bans/BEEPs
         let daily_ok = inspect_event(
             "ぬくみ",
             "おじいちゃん、ただいま！｜おじいちゃん、ただいま！",
@@ -536,8 +689,152 @@ mod tests {
         );
         assert!(matches!(daily_ok, GateOutcome::Speak { state: AirState::Live, .. }));
 
+        let suji_ga_ok = inspect_event(
+            "ロボアンカ",
+            "その説明は筋が通っている計算です。",
+            InputSource::Skit,
+        );
+        assert!(matches!(
+            suji_ga_ok,
+            GateOutcome::Speak {
+                state: AirState::Live,
+                ..
+            }
+        ));
+
         // Real phone numbers and emails are still blocked
         let ph = inspect_event("視聴者", "連絡先は 090-1234-5678 です", InputSource::ViewerComment);
         assert!(matches!(ph, GateOutcome::SilentDrop { .. }));
+    }
+
+    #[test]
+    fn conjugated_suji_wo_toosu_and_kanji_synonyms_mask_cleanly_and_splice_1khz_beep() {
+        let cases = [
+            (
+                "心の底でスジを通している。",
+                "心の底で■■■ている。",
+                "スジを通す",
+                "すじをとおし",
+            ),
+            (
+                "スジを通したで！",
+                "■■■たで！",
+                "スジを通す",
+                "すじをとおし",
+            ),
+            (
+                "心の底でスジを通す。",
+                "心の底で■■■。",
+                "スジを通す",
+                "すじをとおす",
+            ),
+            (
+                "きっちり、スジを通せ！",
+                "きっちり、■■■！",
+                "スジを通す",
+                "すじをとおせ",
+            ),
+            (
+                "心の底で筋を通している。",
+                "心の底で■■■ている。",
+                "スジを通す",
+                "すじをとおし",
+            ),
+            (
+                "今夜こそスジを通そうや。",
+                "今夜こそ■■■や。",
+                "スジを通す",
+                "すじをとおそう",
+            ),
+            (
+                "ワシが「スジ」を通している。",
+                "ワシが■■■ている。",
+                "スジを通す",
+                "すじをとおし",
+            ),
+            (
+                "きっちりおとし前をつけるで。",
+                "きっちり■■■をつけるで。",
+                "落とし前",
+                "おとしまえ",
+            ),
+            (
+                "深夜の殴り込み企画や。",
+                "深夜の■■■企画や。",
+                "カチコミ",
+                "かちこみ",
+            ),
+        ];
+        let opts = crate::kuda::default_speaker_options("ぬくみ");
+        for (raw, expected_sub, expected_label, expected_reading) in cases {
+            match inspect_event("ぬくみ", raw, InputSource::Skit) {
+                GateOutcome::Speak {
+                    state,
+                    subtitle,
+                    spoken_kana,
+                    beep_readings,
+                    beep_labels,
+                    ..
+                } => {
+                    assert_eq!(state, AirState::Beep, "failed state for {}", raw);
+                    assert_eq!(subtitle, expected_sub, "failed mask for {}", raw);
+                    assert_eq!(
+                        beep_labels,
+                        vec![expected_label],
+                        "failed canonical label for {}",
+                        raw
+                    );
+                    assert_eq!(
+                        beep_readings,
+                        vec![expected_reading],
+                        "failed reading for {}",
+                        raw
+                    );
+                    let (sr, mut pcm, ranges) =
+                        crate::kuda::synth_utterance_pcm(&spoken_kana, &opts, &beep_readings)
+                            .unwrap_or_else(|e| panic!("beep_splice_miss for {}: {}", raw, e));
+                    assert_eq!(ranges.len(), 1);
+                    let spliced = crate::audio::splice_beep_samples(
+                        &mut pcm,
+                        sr,
+                        ranges[0].0,
+                        ranges[0].1,
+                        1000.0,
+                        0.38,
+                    );
+                    assert!(
+                        spliced > 2_000,
+                        "expected non-trivial 1kHz splice samples for {}, got {}",
+                        raw,
+                        spliced
+                    );
+                }
+                other => panic!("expected GateOutcome::Speak for {}, got {:?}", raw, other),
+            }
+        }
+    }
+
+    #[test]
+    fn counts_single_and_double_beep_occurrences_for_same_and_mixed_words() {
+        assert_eq!(
+            count_beep_occurrences("データ上、今夜の計画達成率は0.0％です。"),
+            0
+        );
+        assert_eq!(count_beep_occurrences("心の底でスジを通している。"), 1);
+        assert_eq!(count_beep_occurrences("スジを通そうとする"), 1);
+        // Mixed double-BEEP (Row 4368 regression)
+        assert_eq!(
+            count_beep_occurrences("ワシが「カチコミ」で「落とし前」をつけん！"),
+            2
+        );
+        // Same-word double-BEEP
+        assert_eq!(count_beep_occurrences("ワシのシノギとワシのシノギや！"), 2);
+        // Conjugated same-canonical-word double-BEEP
+        assert_eq!(
+            count_beep_occurrences("スジを通すと言うた以上スジを通している！"),
+            2
+        );
+        // Adjacent double-BEEP
+        assert_eq!(count_beep_occurrences("シノギカチコミ"), 2);
     }
 }
