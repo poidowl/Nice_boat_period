@@ -65,7 +65,14 @@ pub fn default_speaker_options(speaker: &str) -> KudaOptions {
     };
     if speaker.contains("ロボ") {
         opts.preset = KudaPreset::Genki;
-        opts.flat_hz = Some(212.0);
+        opts.flat_hz = Some(136.0);
+        opts.smile = Some(0.34);
+        opts.rd_base = Some(1.92);
+        opts.rd_tail = Some(2.68);
+        opts.scoop = Some(1.20);
+        opts.asp = Some(0.135);
+        opts.asp_mid = Some(0.420);
+        opts.rate = Some(0.96);
     } else if speaker.contains("視聴者") {
         opts.preset = KudaPreset::Amae;
     } else {

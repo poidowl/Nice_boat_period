@@ -48,7 +48,12 @@ pub fn parse_skit_txt(id: &str, raw: &str) -> Option<ShelfSkit> {
             continue;
         }
         if let Some((spk, rest)) = s.split_once('：').or_else(|| s.split_once(':')) {
-            let speaker = spk.trim();
+            let raw_speaker = spk.trim();
+            let speaker = if raw_speaker == "ロボ" {
+                "ロボアンカ"
+            } else {
+                raw_speaker
+            };
             let utter = normalize_shelf_utterance(rest);
             if !speaker.is_empty() && speaker.chars().count() <= 20 && !utter.is_empty() {
                 lines.push((speaker.to_string(), utter));
@@ -209,7 +214,7 @@ mod tests {
         );
         assert_eq!(
             skit.lines[1],
-            ("ロボ".into(), "第1試合開始なのだ。".into())
+            ("ロボアンカ".into(), "第1試合開始なのだ。".into())
         );
     }
 }
