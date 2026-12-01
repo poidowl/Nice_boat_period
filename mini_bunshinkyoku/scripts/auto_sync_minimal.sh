@@ -1,44 +1,94 @@
 #!/usr/bin/env bash
 # Continuous two-way test-gated sync for `minimal` (`mini_bunshinkyoku`) on M1 Mac:
-# - Pulls new commits pushed by other agents on `origin/minimal`, runs `cargo test --release` +
-#   `cargo build --release`, and hot-reloads the running `mini_bunshinkyoku` process group ONLY on green.
+# - Fetches `+refs/heads/minimal:refs/remotes/origin/minimal` explicitly (works even in worktrees
+#   or single-branch clones created from `main`), runs `cargo test --release` + `cargo build --release`,
+#   and hot-reloads `mini_bunshinkyoku` (and its child `ffmpeg`/`openssl`, never its parent supervisor).
 # - Pushes any local commits on `minimal` back to `origin/minimal` (after a secret safety check).
 
 set -euo pipefail
 
-REPO_DIR="${MINI_REPO_DIR:-$HOME/Nice_boat_period_minimal}"
-BRANCH="${MINI_BRANCH:-minimal}"
-LOCK_DIR="/tmp/nice_boat_minimal_sync.lock"
+main() {
+  local repo_dir="${MINI_REPO_DIR:-$HOME/Nice_boat_period_minimal}"
+  local branch="${MINI_BRANCH:-minimal}"
+  local lock_dir="/tmp/nice_boat_minimal_sync.lock"
 
-export PATH="$HOME/.cargo/bin:$HOME/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+  export PATH="$HOME/.cargo/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 
-if ! mkdir "$LOCK_DIR" 2>/dev/null; then
-  if [ -n "$(find "$LOCK_DIR" -maxdepth 0 -mmin +15 2>/dev/null)" ]; then
-    rmdir "$LOCK_DIR" 2>/dev/null || true
-    mkdir "$LOCK_DIR" 2>/dev/null || exit 0
-  else
+  if ! mkdir "$lock_dir" 2>/dev/null; then
+    if [ -n "$(find "$lock_dir" -maxdepth 0 -mmin +15 2>/dev/null)" ]; then
+      rmdir "$lock_dir" 2>/dev/null || true
+      mkdir "$lock_dir" 2>/dev/null || exit 0
+    else
+      exit 0
+    fi
+  fi
+  trap 'rmdir "'"$lock_dir"'" 2>/dev/null || true' EXIT
+
+  cd "$repo_dir"
+  # Explicit refspec ensures `refs/remotes/origin/$branch` always updates even when
+  # `remote.origin.fetch` only maps `main` (e.g. worktree or single-branch clone).
+  git fetch --quiet origin "+refs/heads/$branch:refs/remotes/origin/$branch"
+
+  local local_sha remote_sha
+  local_sha="$(git rev-parse HEAD)"
+  remote_sha="$(git rev-parse "origin/$branch")"
+
+  if [ "$local_sha" = "$remote_sha" ]; then
     exit 0
   fi
-fi
-trap 'rmdir "$LOCK_DIR" 2>/dev/null || true' EXIT
 
-cd "$REPO_DIR"
-git fetch --quiet origin "$BRANCH"
+  # Case 1: Remote is strictly ahead -> fast-forward, test, build, hot-reload
+  if git merge-base --is-ancestor "$local_sha" "$remote_sha"; then
+    echo "[auto_sync] pulling $local_sha -> $remote_sha"
+    git merge --ff-only "origin/$branch"
+    (
+      cd "$repo_dir/mini_bunshinkyoku"
+      cargo test --release --quiet
+      cargo build --release --quiet
+      rm -f Cargo.lock
+    )
+    reload_running_mini "$repo_dir" "$local_sha" "$remote_sha"
+    echo "[auto_sync] hot-reloaded $remote_sha"
+    exit 0
+  fi
 
-LOCAL_SHA="$(git rev-parse HEAD)"
-REMOTE_SHA="$(git rev-parse "origin/$BRANCH")"
+  # Case 2: Local is strictly ahead -> push local commits to origin/minimal
+  if git merge-base --is-ancestor "$remote_sha" "$local_sha"; then
+    secret_check_clean "origin/$branch..HEAD"
+    echo "[auto_sync] pushing $remote_sha -> $local_sha"
+    git push origin "$branch"
+    exit 0
+  fi
 
-if [ "$LOCAL_SHA" = "$REMOTE_SHA" ]; then
-  exit 0
-fi
+  # Case 3: Diverged -> rebase local commits onto origin/minimal, test, build, push, hot-reload
+  echo "[auto_sync] rebasing local $local_sha onto $remote_sha"
+  if ! git rebase "origin/$branch"; then
+    git rebase --abort || true
+    echo "[auto_sync] rebase conflict; aborted cleanly without touching live broadcast" >&2
+    exit 1
+  fi
+  (
+    cd "$repo_dir/mini_bunshinkyoku"
+    cargo test --release --quiet
+    cargo build --release --quiet
+    rm -f Cargo.lock
+  )
+  secret_check_clean "origin/$branch..HEAD"
+  git push origin "$branch"
+  reload_running_mini "$repo_dir" "$local_sha" "$(git rev-parse HEAD)"
+  echo "[auto_sync] rebased, pushed, and hot-reloaded $(git rev-parse --short HEAD)"
+}
 
 reload_running_mini() {
-  local old_sha="${1:-}"
-  local new_sha="${2:-}"
+  local repo_dir="$1"
+  local old_sha="${2:-}"
+  local new_sha="${3:-}"
   if [ -n "$old_sha" ] && [ -n "$new_sha" ]; then
     if git diff --name-only "$old_sha" "$new_sha" | grep -q "mini_bunshinkyoku/work/voices.json.example"; then
-      cp -f "$REPO_DIR/mini_bunshinkyoku/work/voices.json.example" "$HOME/nukumi_mac_sozai/mini_live_work/voices.json"
-      echo "[auto_sync] synced updated voices.json.example -> mini_live_work/voices.json"
+      if [ -d "$HOME/nukumi_mac_sozai/mini_live_work" ]; then
+        cp -f "$repo_dir/mini_bunshinkyoku/work/voices.json.example" "$HOME/nukumi_mac_sozai/mini_live_work/voices.json"
+        echo "[auto_sync] synced updated voices.json.example -> mini_live_work/voices.json"
+      fi
     fi
     if git diff --name-only "$old_sha" "$new_sha" | grep -q "mini_bunshinkyoku/scripts/yt_now_bridge.py"; then
       pkill -TERM -f "scripts/yt_now_bridge.py" 2>/dev/null || true
@@ -47,17 +97,29 @@ reload_running_mini() {
   fi
   python3 -c '
 import os, signal, subprocess
-out = subprocess.run(["pgrep", "-x", "mini_bunshinkyoku"], capture_output=True, text=True)
-for line in out.stdout.splitlines():
-    line = line.strip()
-    if line.isdigit():
-        pid = int(line)
-        try:
-            pgid = os.getpgid(pid)
-            os.killpg(pgid, signal.SIGTERM)
-        except Exception:
-            try: os.kill(pid, signal.SIGTERM)
+
+pids = set()
+for cmd in (["pgrep", "-x", "mini_bunshinkyoku"], ["pgrep", "-f", "/mini_bunshinkyoku([[:space:]]|$)"]):
+    out = subprocess.run(cmd, capture_output=True, text=True)
+    for line in out.stdout.splitlines():
+        s = line.strip()
+        if s.isdigit():
+            pids.add(int(s))
+
+pids.discard(os.getpid())
+for pid in sorted(pids):
+    # Signal direct children (ffmpeg / openssl) and mini_bunshinkyoku itself,
+    # WITHOUT signaling the parent supervisor process group!
+    children = subprocess.run(["pgrep", "-P", str(pid)], capture_output=True, text=True)
+    for cline in children.stdout.splitlines():
+        cs = cline.strip()
+        if cs.isdigit():
+            try: os.kill(int(cs), signal.SIGTERM)
             except Exception: pass
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except Exception:
+        pass
 '
 }
 
@@ -70,43 +132,4 @@ secret_check_clean() {
   return 0
 }
 
-# Case 1: Remote is strictly ahead -> fast-forward, test, build, hot-reload
-if git merge-base --is-ancestor "$LOCAL_SHA" "$REMOTE_SHA"; then
-  echo "[auto_sync] pulling $LOCAL_SHA -> $REMOTE_SHA"
-  git pull --ff-only origin "$BRANCH"
-  (
-    cd "$REPO_DIR/mini_bunshinkyoku"
-    cargo test --release --quiet
-    cargo build --release --quiet
-    rm -f Cargo.lock
-  )
-  reload_running_mini "$LOCAL_SHA" "$REMOTE_SHA"
-  echo "[auto_sync] hot-reloaded $REMOTE_SHA"
-  exit 0
-fi
-
-# Case 2: Local is strictly ahead -> push local commits to origin/minimal
-if git merge-base --is-ancestor "$REMOTE_SHA" "$LOCAL_SHA"; then
-  secret_check_clean "origin/$BRANCH..HEAD"
-  echo "[auto_sync] pushing $REMOTE_SHA -> $LOCAL_SHA"
-  git push origin "$BRANCH"
-  exit 0
-fi
-
-# Case 3: Diverged -> rebase local commits onto origin/minimal, test, build, push, hot-reload
-echo "[auto_sync] rebasing local $LOCAL_SHA onto $REMOTE_SHA"
-if ! git rebase "origin/$BRANCH"; then
-  git rebase --abort || true
-  echo "[auto_sync] rebase conflict; aborted cleanly without touching live broadcast" >&2
-  exit 1
-fi
-(
-  cd "$REPO_DIR/mini_bunshinkyoku"
-  cargo test --release --quiet
-  cargo build --release --quiet
-  rm -f Cargo.lock
-)
-secret_check_clean "origin/$BRANCH..HEAD"
-git push origin "$BRANCH"
-reload_running_mini "$LOCAL_SHA" "$(git rev-parse HEAD)"
-echo "[auto_sync] rebased, pushed, and hot-reloaded $(git rev-parse --short HEAD)"
+main "$@"
