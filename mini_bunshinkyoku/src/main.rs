@@ -30,7 +30,7 @@ use mini_bunshinkyoku::obs_import::{
     ensure_obs_not_running, is_obs_process_running, load_obs_endpoint, RtmpEndpoint,
 };
 use mini_bunshinkyoku::shelf::SkitShelf;
-use mini_bunshinkyoku::stage::SubtitleOverlay;
+use mini_bunshinkyoku::stage::{SceneCue, SubtitleOverlay};
 
 const DEFAULT_LLM_MODEL: &str = "mlx-community/Qwen3-30B-A3B-Instruct-2507-4bit";
 
@@ -330,6 +330,8 @@ fn append_air_log(
     subtitle: &str,
     meta: &UtteranceMeta,
     beep_labels: &[&str],
+    cue: &SceneCue,
+    motion_pct: f32,
 ) {
     use std::fs::OpenOptions;
     let ts = SystemTime::now()
@@ -341,7 +343,7 @@ fn append_air_log(
         .map(|w| format!("\"{}\"", json_escape(w)))
         .collect();
     let line = format!(
-        "{{\"ts\":{},\"source\":\"{}\",\"state\":\"{}\",\"speaker\":\"{}\",\"subtitle\":\"{}\",\"deryou_row\":{},\"kritik_id\":\"{}\",\"focus\":\"{}\",\"topic\":\"{}\",\"beep_words\":[{}]}}\n",
+        "{{\"ts\":{},\"source\":\"{}\",\"state\":\"{}\",\"speaker\":\"{}\",\"subtitle\":\"{}\",\"deryou_row\":{},\"kritik_id\":\"{}\",\"focus\":\"{}\",\"topic\":\"{}\",\"beep_words\":[{}],\"theme\":\"{}\",\"mood\":\"{}\",\"prop\":\"{}\",\"motion_pct\":{:.1}}}\n",
         ts,
         json_escape(source),
         state.as_str(),
@@ -351,7 +353,11 @@ fn append_air_log(
         json_escape(&meta.kritik_id),
         json_escape(&meta.focus),
         json_escape(&meta.topic),
-        bw_json.join(",")
+        bw_json.join(","),
+        cue.theme.as_str(),
+        cue.mood.as_str(),
+        cue.prop.as_str(),
+        motion_pct
     );
     if let Ok(mut f) = OpenOptions::new()
         .create(true)
@@ -423,6 +429,19 @@ fn sanitize_cast_speaker(raw_spk: &str) -> Option<String> {
         Some("ぬくみ".into())
     } else if cleaned.contains("ロボ") {
         Some("ロボアンカ".into())
+    } else if let Some(rest) = cleaned
+        .strip_prefix("ゲスト・")
+        .or_else(|| cleaned.strip_prefix("ゲスト:"))
+        .or_else(|| cleaned.strip_prefix("ゲスト："))
+        .or_else(|| cleaned.strip_prefix("【ゲスト】"))
+    {
+        let g = rest.trim_matches(|c: char| matches!(c, '(' | ')' | '（' | '）' | ' ')).trim();
+        let n = g.chars().count();
+        if (2..=10).contains(&n) && !has_chinese_leak_or_no_kana(&format!("{}だよ", g)) {
+            Some(g.to_string())
+        } else {
+            None
+        }
     } else {
         None
     }
@@ -898,9 +917,9 @@ fn fetch_llm_beat(
 
     let sys_prompt = format!(
         concat!(
-            "あなたは深夜ライブ番組「文心局」の掛け合い台本係「关亡婆」。登場人物は「ぬくみ」（任侠映画の親分口調・一人称は「ワシ」）と「ロボアンカ」（冷徹なデータ論理でツッコむ低い声のロボット相棒・一人称は「ボク」）の2人のみ。\n",
-            "各行は必ず『ぬくみ：セリフ』または『ロボアンカ：セリフ』の形式で、ぬくみとロボアンカが必ず1行ずつ交互に話す短い自然な日本語（1行38字以内）を2〜4行だけ出力せよ。\n",
-            "・行頭は必ず「ぬくみ：」か「ロボアンカ：」のみとし、太字（**）、『ピー。』という口癖、『｜』記号、英単語、中国語の漢字語彙（酸奶・冰箱・算力・真人・直播など）、ハングル、ト書きは一切禁止。\n",
+            "あなたは深夜ライブ番組「文心局」の掛け合い台本係「关亡婆」。基本の登場人物は「ぬくみ」（任侠映画の親分口調・一人称は「ワシ」）と「ロボアンカ」（冷徹なデータ論理でツッコむ低い声のロボット相棒・一人称は「ボク」）。さらに話題を盛り上げる時だけ1行だけ『【ゲスト】キャラ名：セリフ』（例：『【ゲスト】深夜プリン：…』『【ゲスト】省エネ電球：…』、名前は日本語2〜8文字）として第3の即席ゲストを乱入させてよい。\n",
+            "各行は必ず『ぬくみ：セリフ』『ロボアンカ：セリフ』（または最大1行の『【ゲスト】キャラ名：セリフ』）の形式で、必ず1行ずつ話者を切り替えながら短い自然な日本語（1行38字以内）を3〜4行だけ出力せよ。\n",
+            "・太字（**）、『ピー。』という口癖、『｜』記号、英単語、中国語の漢字語彙（酸奶・冰箱・算力・真人・直播など）、ハングル、ト書きは一切禁止。\n",
             "{}",
             "・<deryou_zh> に総監督「デ量」の中国語批注がある場合は、演出意図だけを純粋な日本の日常語に翻訳して反映せよ（中国語の単語をそのまま音読み・直訳混入させるな）。\n",
             "・<recent_air> にある直近の台詞や同じ食べ物の話題を繰り返すな。\n",
@@ -1113,6 +1132,7 @@ fn synth_utterance(
     subtitle: &str,
     spoken_kana: &str,
     beep_readings: &[&'static str],
+    cue: SceneCue,
 ) -> Result<Utterance, String> {
     let opts = voices.options_for(speaker);
     let (sr, mut samples, ranges) = synth_utterance_pcm(spoken_kana, &opts, beep_readings)?;
@@ -1143,6 +1163,7 @@ fn synth_utterance(
         speaker: speaker.to_string(),
         samples,
         overlay,
+        cue,
         post_pad_frames: 6,
     })
 }
@@ -1587,6 +1608,8 @@ fn main() {
                                 &reason,
                                 &meta,
                                 &[],
+                                &SceneCue::default(),
+                                engine.last_motion_pct(),
                             );
                         }
                         GateOutcome::Speak {
@@ -1611,6 +1634,11 @@ fn main() {
                             let repo_v = cfg.repo_dir.join("work/voices.json");
                             let work_v = cfg.work_dir.join("voices.json");
                             let voices = VoiceBank::load_layered(&[&repo_v_ex, &repo_v, &work_v]);
+                            let stage_override = fs::read_to_string(cfg.work_dir.join("stage.json"))
+                                .ok()
+                                .and_then(|raw| extract_json_str_field(&raw, "theme"))
+                                .unwrap_or_default();
+                            let cue = SceneCue::infer(&speaker, &subtitle, state, &stage_override);
                             match synth_utterance(
                                 &cfg.scripts_dir,
                                 &cfg.work_dir,
@@ -1620,6 +1648,7 @@ fn main() {
                                 &subtitle,
                                 &spoken_kana,
                                 &beep_readings,
+                                cue.clone(),
                             ) {
                                 Ok(utt) => {
                                     {
@@ -1647,6 +1676,8 @@ fn main() {
                                         &subtitle,
                                         &meta,
                                         &beep_labels,
+                                        &cue,
+                                        engine.last_motion_pct(),
                                     );
                                     engine.enqueue(utt);
                                 }

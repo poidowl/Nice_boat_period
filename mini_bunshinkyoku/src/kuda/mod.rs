@@ -88,12 +88,44 @@ pub fn default_speaker_options(speaker: &str) -> KudaOptions {
         opts.asp = Some(0.135);
         opts.asp_mid = Some(0.420);
         opts.rate = Some(0.96);
+    } else if speaker.contains("ぬくみ") || trimmed_is_empty(speaker) {
+        opts.preset = KudaPreset::Kawaii;
     } else if speaker.contains("視聴者") {
         opts.preset = KudaPreset::Amae;
     } else {
-        opts.preset = KudaPreset::Kawaii;
+        // Procedural vocal DNA for guest characters (コンセントばあちゃん, BIOSチップ, LLM-spawned guests)
+        let mut h: u32 = 2166136261;
+        for b in speaker.as_bytes() {
+            h ^= *b as u32;
+            h = h.wrapping_mul(16777619);
+        }
+        opts.seed = h.max(1) as i64;
+        if speaker.contains("ばあ") || speaker.contains("爺") || speaker.contains("親分") {
+            opts.preset = KudaPreset::Amae;
+            opts.flat_hz = Some(158.0 + (h % 22) as f64);
+            opts.rate = Some(0.90);
+            opts.smile = Some(0.42);
+        } else if speaker.contains("チップ") || speaker.contains("AI") || speaker.contains("機") {
+            opts.preset = KudaPreset::Genki;
+            opts.flat_hz = Some(182.0 + (h % 45) as f64);
+            opts.scoop = Some(0.85);
+            opts.rate = Some(1.06);
+        } else {
+            opts.preset = match h % 3 {
+                0 => KudaPreset::Genki,
+                1 => KudaPreset::Amae,
+                _ => KudaPreset::Kawaii,
+            };
+            opts.flat_hz = Some(165.0 + (h % 95) as f64);
+            opts.smile = Some(0.35 + ((h >> 8) % 45) as f64 * 0.01);
+            opts.rate = Some(0.92 + ((h >> 16) % 20) as f64 * 0.01);
+        }
     }
     opts
+}
+
+fn trimmed_is_empty(s: &str) -> bool {
+    s.trim().is_empty()
 }
 
 /// Synthesize 24 kHz mono `i16` PCM and resolve `[start_ms, end_ms]` spans for every `beep_readings` entry.

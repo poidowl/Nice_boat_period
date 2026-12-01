@@ -1427,13 +1427,37 @@ def build_broadcast_report(
             sub = _trunc_clean(str(it.get("subtitle", "")), sub_cap)
             t_lines.append(f"- [{src}/{st}] {spk}：{sub}")
 
+        vis_themes: collections.Counter[str] = collections.Counter()
+        vis_moods: collections.Counter[str] = collections.Counter()
+        vis_props = 0
+        motions: list[float] = []
+        for it in window:
+            th = str(it.get("theme", "")).strip()
+            md = str(it.get("mood", "")).strip()
+            pr = str(it.get("prop", "")).strip()
+            if th:
+                vis_themes[th] += 1
+            if md:
+                vis_moods[md] += 1
+            if pr and pr != "none":
+                vis_props += 1
+            if isinstance(it.get("motion_pct"), (int, float)):
+                motions.append(float(it["motion_pct"]))
+        vis_line = ""
+        if vis_themes or vis_moods:
+            th_s = ",".join(f"{k}:{v}" for k, v in vis_themes.most_common(3)) or "固定"
+            md_s = ",".join(f"{k}:{v}" for k, v in vis_moods.most_common(3)) or "calm"
+            avg_m = f"{(sum(motions) / len(motions)):.1f}%" if motions else "計測中"
+            vis_line = f"・絵面実測: 背景({th_s}) / 芝居({md_s}) / 小物召喚={vis_props}回 / 画面運動率={avg_m}\n"
+
         body = (
             f"【ミニマル文心局 ライブ配信実測データ】({now_jst})\n"
             f"・集計: 直近{n}発話(約{span_min}分) / 品質スコア={q_score:.1f}/100\n"
             f"・音源: 关亡婆(llm)={llm_n}, 棚台本(shelf)={shelf_n}(比率{round(shelf_share * 100)}%), コメント返し={reply_n}\n"
             f"・状態: LIVE={live_n}, 消音BEEP={beep_n}(率{round(beep_rate * 100)}%・方針={eff_policy}), NICE_BOAT={nb_n}\n"
             f"・話者・反復: {spk_str}(連続独白={mono_run}) / 重複={dup_count}, 3gram反復={round(rep_rate * 100)}%, 口調崩れ={round(drift_rate * 100)}%, 中韓漏れ={leaks_n}\n"
-            f"・YouTube指標: {yt_s}\n"
+            + vis_line
+            + f"・YouTube指標: {yt_s}\n"
             f"・視聴者コメント箱(新規{eff_new_inbox}/累計{inbox_total}件・拾い率={pickup_str}): {cmts}\n"
             f"・前回デ量批注: {prev_s}\n"
             + pdca_block

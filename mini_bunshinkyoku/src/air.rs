@@ -15,7 +15,7 @@ use crate::audio::{chunk_mouth_open, SAMPLE_RATE};
 use crate::fuse::AirState;
 use crate::obs_import::RtmpEndpoint;
 use crate::rtmp_relay::LocalRtmpRelay;
-use crate::stage::{render_frame, SubtitleOverlay, FPS, FRAME_BYTES, HEIGHT, WIDTH};
+use crate::stage::{SceneCue, StageWorld, SubtitleOverlay, FPS, FRAME_BYTES, HEIGHT, WIDTH};
 
 pub const SAMPLES_PER_FRAME: usize = (SAMPLE_RATE / FPS) as usize; // 800 samples @ 24 kHz / 30 fps
 
@@ -24,6 +24,7 @@ pub struct Utterance {
     pub speaker: String,
     pub samples: Vec<i16>,
     pub overlay: Option<SubtitleOverlay>,
+    pub cue: SceneCue,
     pub post_pad_frames: u32,
 }
 
@@ -45,6 +46,7 @@ struct SharedQueue {
     nice_boat_since: Option<Instant>,
     queue: VecDeque<Utterance>,
     current: Option<ActiveClip>,
+    last_motion_pct: f32,
     stop_stream: bool,
 }
 
@@ -203,6 +205,7 @@ impl AirEngine {
             nice_boat_since: None,
             queue: VecDeque::new(),
             current: None,
+            last_motion_pct: 0.0,
             stop_stream: false,
         }));
 
@@ -210,16 +213,17 @@ impl AirEngine {
         let mixer_worker = thread::spawn(move || {
             let mut pcm_chunk = vec![0i16; SAMPLES_PER_FRAME];
             let mut frame_idx = 0u64;
+            let mut stage_world = StageWorld::new();
             let start_clock = Instant::now();
 
             loop {
-                let (state, speaker, mouth, overlay, should_stop) = {
+                let (state, speaker, mouth, cue, overlay, should_stop) = {
                     let mut st = shared_bg.lock().unwrap();
                     if st.stop_stream {
-                        (st.mode, String::new(), 0.0, None, true)
+                        (st.mode, String::new(), 0.0, SceneCue::default(), None, true)
                     } else if st.mode == AirState::NiceBoat {
                         pcm_chunk.fill(0);
-                        (AirState::NiceBoat, String::new(), 0.0, None, false)
+                        (AirState::NiceBoat, String::new(), 0.0, SceneCue::default(), None, false)
                     } else {
                         if st.current.is_none() {
                             if let Some(next_utt) = st.queue.pop_front() {
@@ -248,6 +252,7 @@ impl AirEngine {
                                 active.utt.state,
                                 active.utt.speaker.clone(),
                                 m,
+                                active.utt.cue.clone(),
                                 active.utt.overlay.clone(),
                                 false,
                             );
@@ -259,7 +264,14 @@ impl AirEngine {
                             out_tup
                         } else {
                             pcm_chunk.fill(0);
-                            (AirState::Live, String::from("ぬくみ"), 0.0, None, false)
+                            (
+                                AirState::Live,
+                                String::from("ぬくみ"),
+                                0.0,
+                                SceneCue::default(),
+                                None,
+                                false,
+                            )
                         }
                     }
                 };
@@ -269,14 +281,20 @@ impl AirEngine {
                 }
 
                 let mut frame_buf = vec![0u8; FRAME_BYTES];
-                render_frame(
+                stage_world.step_and_render(
                     &mut frame_buf,
                     state,
                     frame_idx,
                     &speaker,
                     mouth,
+                    &cue,
                     overlay.as_ref(),
                 );
+                if frame_idx % 8 == 0 {
+                    if let Ok(mut st) = shared_bg.lock() {
+                        st.last_motion_pct = stage_world.last_motion_pct;
+                    }
+                }
                 let mut pcm_bytes = Vec::with_capacity(SAMPLES_PER_FRAME * 2);
                 for &s in &pcm_chunk {
                     pcm_bytes.extend_from_slice(&s.to_le_bytes());
@@ -311,6 +329,10 @@ impl AirEngine {
         if st.mode != AirState::NiceBoat {
             st.queue.push_back(utt);
         }
+    }
+
+    pub fn last_motion_pct(&self) -> f32 {
+        self.shared.lock().map(|s| s.last_motion_pct).unwrap_or(0.0)
     }
 
     pub fn queued_len(&self) -> usize {
