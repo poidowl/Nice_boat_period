@@ -1,0 +1,6 @@
+[package]
+name = "mini_bunshinkyoku"
+version = "0.1.0"
+edition = "2021"
+description = "OBS-free, zero-dependency pure Rust minimal live broadcast engine with KUDA TTS + No Text, No Air fuse + direct FFmpeg muxing"
+license = "MIT"
