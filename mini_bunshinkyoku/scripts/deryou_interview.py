@@ -38,7 +38,7 @@ from deryou_kritik import (  # noqa: E402
     strip_think,
 )
 
-DEFAULT_TAB = "インタビュー"
+DEFAULT_TAB = "GrokBuildはチャランポラン"
 DEFAULT_SHEETS_API_BASE = "https://sheets.googleapis.com"
 INTERVIEW_INTERVAL_SEC = 3600
 STAGE_STALE_SEC = 1200
