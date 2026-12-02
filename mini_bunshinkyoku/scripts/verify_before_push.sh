@@ -29,6 +29,7 @@ rm -f Cargo.lock
 MIMI_ASR_CMD="printf 'ぜろいちわっとやで'" ./target/release/mimi_kansa --self-test
 ./target/release/yosouya_kouzu --self-test
 
+python3 scripts/render_sub_pgm.py --self-test
 python3 scripts/yt_now_bridge.py --self-test
 python3 scripts/deryou_kritik.py --self-test
 bash -n scripts/auto_sync_minimal.sh

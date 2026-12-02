@@ -1,5 +1,6 @@
 pub mod air;
 pub mod audio;
+pub mod factcheck;
 pub mod fuse;
 pub mod jsonl_io;
 pub mod kanji_kana;

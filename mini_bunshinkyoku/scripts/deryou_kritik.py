@@ -735,12 +735,41 @@ def summarize_yosou_kouzu(work_dir: Path | None, window_n: int = 8) -> dict:
     }
 
 
+FABRICATED_NOTE_JA = "LLMあるある、数値の捏造です"
+
+
+def strip_factcheck_note(text: str) -> str:
+    s = str(text or "")
+    if "\n" in s:
+        head, tail = s.rsplit("\n", 1)
+        t = tail.strip()
+        if t == FABRICATED_NOTE_JA or t.endswith("時点の実測値です"):
+            return head.rstrip()
+    return s
+
+
+def _infer_fact_status(item: dict) -> str:
+    tag = str(item.get("fact_status", "") or "").strip()
+    if tag in ("measured", "fabricated"):
+        return tag
+    sub = str(item.get("subtitle", "") or "")
+    if "時点の実測値です" in sub:
+        return "measured"
+    if FABRICATED_NOTE_JA in sub:
+        return "fabricated"
+    return "none"
+
+
 def summarize_mimi_kansa(work_dir: Path | None, window_n: int = 12) -> dict:
-    """Summarizes `mimi_kansa` (`mimi_kansa.jsonl`) phoneme/waveform & M1 on-device ASR audit."""
+    """Summarizes `mimi_kansa` (`mimi_kansa.jsonl`) phoneme/waveform, ASR, & number fact-check counts."""
     empty = {
         "audited_n": 0,
         "ok_n": 0,
         "fault_n": 0,
+        "measured_n": 0,
+        "fabricated_n": 0,
+        "total_measured_n": 0,
+        "total_fabricated_n": 0,
         "asr_mode": "未稼働",
         "avg_cer_pct": -1,
         "fault_samples": [],
@@ -751,7 +780,8 @@ def summarize_mimi_kansa(work_dir: Path | None, window_n: int = 12) -> dict:
     items = read_tail_jsonl(work_dir / "mimi_kansa.jsonl")
     if not items:
         return empty
-    scored = [x for x in items if x.get("verdict") in ("ok", "fault")][-window_n:]
+    all_non_skip = [x for x in items if x.get("verdict") in ("ok", "fault")]
+    scored = all_non_skip[-window_n:]
     if not scored:
         return empty
 
@@ -759,17 +789,23 @@ def summarize_mimi_kansa(work_dir: Path | None, window_n: int = 12) -> dict:
     ok_n = sum(1 for x in scored if x.get("verdict") == "ok")
     fault_items = [x for x in scored if x.get("verdict") == "fault"]
     fault_n = len(fault_items)
+    measured_n = sum(1 for x in scored if _infer_fact_status(x) == "measured")
+    fabricated_n = sum(1 for x in scored if _infer_fact_status(x) == "fabricated")
+    total_measured_n = sum(1 for x in all_non_skip if _infer_fact_status(x) == "measured")
+    total_fabricated_n = sum(1 for x in all_non_skip if _infer_fact_status(x) == "fabricated")
+
     modes = collections.Counter(str(x.get("asr_mode", "wave_only")) for x in scored if x.get("asr_mode"))
     dom_mode = modes.most_common(1)[0][0] if modes else "wave_only"
     cers = [int(x["cer_pct"]) for x in scored if isinstance(x.get("cer_pct"), (int, float)) and int(x["cer_pct"]) >= 0]
     avg_cer = round(sum(cers) / len(cers)) if cers else -1
     cer_str = f" / 平均CER={avg_cer}%" if avg_cer >= 0 else ""
+    fact_str = f" / 数字[実測={measured_n}・捏造={fabricated_n}]"
 
     fault_samples: list[str] = []
     for fx in fault_items[-2:]:
         sid = str(fx.get("scene_id", "?"))
         flist = ",".join(str(f) for f in (fx.get("faults") or [])[:2]) or "fault"
-        sub = _trunc_clean(str(fx.get("subtitle", "")), 14)
+        sub = _trunc_clean(strip_factcheck_note(str(fx.get("subtitle", ""))), 14)
         fault_samples.append(f"{sid}:{flist}「{sub}」")
     fault_disp = " / 不備=" + ", ".join(fault_samples) if fault_samples else ""
 
@@ -782,12 +818,16 @@ def summarize_mimi_kansa(work_dir: Path | None, window_n: int = 12) -> dict:
 
     line = (
         f"・耳監査(直近{tot}本・ASR={dom_mode}): 正常{ok_n}/{tot}, 不備{fault_n}件"
-        f"{cer_str}{fault_disp}{heard_disp}\n"
+        f"{fact_str}{cer_str}{fault_disp}{heard_disp}\n"
     )
     return {
         "audited_n": tot,
         "ok_n": ok_n,
         "fault_n": fault_n,
+        "measured_n": measured_n,
+        "fabricated_n": fabricated_n,
+        "total_measured_n": total_measured_n,
+        "total_fabricated_n": total_fabricated_n,
         "asr_mode": dom_mode,
         "avg_cer_pct": avg_cer,
         "fault_samples": fault_samples,
@@ -1139,12 +1179,13 @@ def detect_cjk_hangul_leaks(text: str) -> list[str]:
 
 
 def normalize_for_3gram(subtitle: str) -> str:
-    return NORM_3GRAM_STRIP_RE.sub("", subtitle or "")
+    return NORM_3GRAM_STRIP_RE.sub("", strip_factcheck_note(subtitle or ""))
 
 
 def extract_top_repeated_phrases(subtitles: list[str], max_out: int = 6) -> list[str]:
     clause_df: collections.Counter[str] = collections.Counter()
-    for sub in subtitles:
+    for raw_sub in subtitles:
+        sub = strip_factcheck_note(raw_sub)
         seen_in_line: set[str] = set()
         for m in TEMPLATE_OPENERS_RE.finditer(sub):
             tok = m.group(0).strip()
@@ -1235,7 +1276,7 @@ def compute_window_metrics(
         src = str(it.get("source", "unknown"))
         st = str(it.get("state", "LIVE"))
         spk = str(it.get("speaker", "")).strip()
-        sub = str(it.get("subtitle", "")).strip()
+        sub = strip_factcheck_note(str(it.get("subtitle", ""))).strip()
 
         src_counts[src] += 1
         state_counts[st] += 1
@@ -1912,6 +1953,63 @@ def parse_karada_yt_summary(
             return f"同時視聴={lv}, 登録者={subs}, 総再生={views} ({tag})"
 
     return "未計測"
+
+
+def sync_measured_yt_metrics(
+    work_dir: Path,
+    karada_cell_json: str | None,
+    now_ts: float | int | None = None,
+    stale_after_sec: int = KARADA_STALE_SEC,
+) -> int:
+    """Exports fresh verified YouTube metrics with their exact measurement timestamp (`measured_ts`)
+    into `work/measured_metrics.json` (one JSON object per line) for `MeasurementBank`."""
+    out_path = work_dir / "measured_metrics.json"
+    if not karada_cell_json or not str(karada_cell_json).strip():
+        return 0
+    eff_now = float(time.time() if now_ts is None else now_ts)
+    try:
+        obj = json.loads(str(karada_cell_json).strip())
+    except json.JSONDecodeError:
+        return 0
+    if not isinstance(obj, dict):
+        return 0
+    yt = obj.get("yt") if isinstance(obj.get("yt"), dict) else None
+    src = yt if yt is not None else (obj if any(k in obj for k in ("live_viewers", "subs", "views")) else None)
+    if src is None:
+        return 0
+    yt_ts, _ = parse_karada_timestamp_sec(src.get("t"), eff_now)
+    top_ts, _ = parse_karada_timestamp_sec(obj.get("t"), eff_now)
+    moji_ts, _ = parse_karada_timestamp_sec(obj.get("t_moji"), eff_now)
+    valid_ts = [t for t in (yt_ts, top_ts) if t is not None]
+    sample_ts = min(valid_ts) if valid_ts else moji_ts
+    if sample_ts is None or sample_ts <= 0 or (eff_now - sample_ts) > stale_after_sec:
+        try:
+            out_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return 0
+
+    mts = int(sample_ts)
+    rows: list[str] = []
+    for field, key, unit in (
+        ("live_viewers", "同時視聴", "人"),
+        ("subs", "登録者数", "人"),
+        ("views", "総再生数", "回"),
+    ):
+        raw_v = src.get(field)
+        if isinstance(raw_v, bool) or raw_v is None:
+            continue
+        if isinstance(raw_v, (int, float)) and raw_v >= 0:
+            rows.append(
+                json.dumps(
+                    {"key": key, "value": f"{int(raw_v)}{unit}", "measured_ts": mts},
+                    ensure_ascii=False,
+                )
+            )
+    if not rows:
+        return 0
+    write_atomic(out_path, "\n".join(rows) + "\n")
+    return len(rows)
 
 
 # ---------------------------------------------------------------------------
@@ -3266,7 +3364,12 @@ def run_tick(
         # Query C2:C2 first for strict mock server compatibility; fallback to A2:B2 only if C2 is empty/unparseable
         karada_vals = client.get_values(f"'{eff_karada_tab}'!C2:C2")
         if karada_vals and karada_vals[0] and karada_vals[0][0] is not None:
-            yt_summary = parse_karada_yt_summary(str(karada_vals[0][0]), now_ts=now)
+            raw_c2 = str(karada_vals[0][0])
+            yt_summary = parse_karada_yt_summary(raw_c2, now_ts=now)
+            try:
+                sync_measured_yt_metrics(eff_work, raw_c2, now_ts=now)
+            except Exception:
+                pass
         if yt_summary == "未計測":
             try:
                 ab_vals = client.get_values(f"'{eff_karada_tab}'!A2:B2")
@@ -3479,10 +3582,11 @@ def run_self_test() -> int:
                 "scene_seq": 8,
                 "scene_id": "sc_000008",
                 "verdict": "ok",
+                "fact_status": "fabricated",
                 "faults": [],
                 "asr_mode": "sfspeech:on_device_ok",
                 "cer_pct": 12,
-                "subtitle": "0.01Wなのだ。",
+                "subtitle": "0.01Wなのだ。\nLLMあるある、数値の捏造です",
                 "heard_text": "0.01ワットなのだ",
             },
         )
@@ -3492,27 +3596,38 @@ def run_self_test() -> int:
                 "scene_seq": 9,
                 "scene_id": "sc_000009",
                 "verdict": "fault",
+                "fact_status": "measured",
+                "measured_ts": 1796174940,
                 "faults": ["numeric_pause_split"],
                 "asr_mode": "sfspeech:on_device_ok",
                 "cer_pct": 35,
-                "subtitle": "3.14秒",
+                "subtitle": "3.14秒\n2026年12月2日10時29分時点の実測値です",
                 "heard_text": "3、14秒",
             },
         )
         mk_sum = summarize_mimi_kansa(exp_dir)
-        assert mk_sum["ok_n"] == 1 and mk_sum["fault_n"] == 1 and "numeric_pause_split" in mk_sum["report_line"]
+        assert (
+            mk_sum["ok_n"] == 1
+            and mk_sum["fault_n"] == 1
+            and mk_sum["measured_n"] == 1
+            and mk_sum["fabricated_n"] == 1
+            and "実測=1・捏造=1" in mk_sum["report_line"]
+            and "numeric_pause_split" in mk_sum["report_line"]
+        )
+        assert strip_factcheck_note("0.01Wなのだ。\nLLMあるある、数値の捏造です") == "0.01Wなのだ。"
+        assert strip_factcheck_note("14.2%なのだ。\n2026年12月2日10時29分時点の実測値です") == "14.2%なのだ。"
 
         now_probe = 1796148900
-        stale_karada = parse_karada_yt_summary(
-            json.dumps({"t": now_probe - 20000, "yt": {"t": "2026-12-01 07:05", "live_viewers": 0, "subs": 24, "views": 17502}}),
-            now_ts=now_probe,
-        )
+        stale_json = json.dumps({"t": now_probe - 20000, "yt": {"t": "2026-12-01 07:05", "live_viewers": 0, "subs": 24, "views": 17502}})
+        stale_karada = parse_karada_yt_summary(stale_json, now_ts=now_probe)
         assert "同時視聴=0" in stale_karada and "参考・古い計測" in stale_karada
-        fresh_karada = parse_karada_yt_summary(
-            json.dumps({"t": now_probe - 300, "yt": {"t": "2026-12-02 03:10", "live_viewers": 5, "subs": 25, "views": 17550}}),
-            now_ts=now_probe,
-        )
+        fresh_json = json.dumps({"t": now_probe - 300, "yt": {"t": "2026-12-02 03:10", "live_viewers": 5, "subs": 25, "views": 17550}})
+        fresh_karada = parse_karada_yt_summary(fresh_json, now_ts=now_probe)
         assert "同時視聴=5" in fresh_karada and "実測" in fresh_karada and "古い計測" not in fresh_karada
+        assert sync_measured_yt_metrics(exp_dir, fresh_json, now_ts=now_probe) == 3
+        assert (exp_dir / "measured_metrics.json").is_file()
+        assert sync_measured_yt_metrics(exp_dir, stale_json, now_ts=now_probe) == 0
+        assert not (exp_dir / "measured_metrics.json").exists()
         assert parse_karada_yt_summary(None, now_ts=now_probe) == "未計測"
         assert parse_karada_yt_summary("{bad", now_ts=now_probe) == "未計測"
         assert parse_karada_yt_summary("{}", now_ts=now_probe) == "未計測"

@@ -25,6 +25,10 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mini_bunshinkyoku::audio::decode_wav_mono16;
+use mini_bunshinkyoku::factcheck::{
+    contains_claim_number, has_unfilled_placeholder, infer_fact_status_from_subtitle,
+    strip_factcheck_note, FactStatus,
+};
 use mini_bunshinkyoku::jsonl_io::{cap_jsonl_keep_tail, read_jsonl_tail_with_backup};
 use mini_bunshinkyoku::kanji_kana::{contains_kanji, to_spoken_hiragana};
 
@@ -47,10 +51,13 @@ struct SpoolSlot {
     scene_seq: u64,
     scene_id: String,
     aired_ts_ms: u64,
+    source: String,
     state: String,
     speaker: String,
     subtitle: String,
     spoken_kana: String,
+    fact_status: String,
+    measured_ts: u64,
     wav_file: String,
 }
 
@@ -67,10 +74,13 @@ struct AuditReport {
     audited_ts_ms: u64,
     scene_seq: u64,
     scene_id: String,
+    source: String,
     state: String,
     speaker: String,
     subtitle: String,
     spoken_kana: String,
+    fact_status: String,
+    measured_ts: u64,
     verdict: &'static str, // "ok" | "fault" | "skip"
     faults: Vec<String>,
     asr_warnings: Vec<String>,
@@ -512,6 +522,10 @@ fn has_subtitle_decimal(subtitle: &str) -> bool {
 
 fn detect_phoneme_faults(subtitle: &str, spoken_kana: &str) -> Vec<String> {
     let mut faults = Vec::new();
+    let main_sub = strip_factcheck_note(subtitle);
+    if has_unfilled_placeholder(main_sub) || has_unfilled_placeholder(spoken_kana) {
+        faults.push("unfilled_placeholder_leak".to_string());
+    }
     if contains_kanji(spoken_kana) {
         faults.push("unconverted_kanji".to_string());
     }
@@ -538,9 +552,9 @@ fn detect_phoneme_faults(subtitle: &str, spoken_kana: &str) -> Vec<String> {
         faults.push("unconverted_ascii".to_string());
     }
 
-    // Check if subtitle had `<digit><sep><digit>` (decimal, ratio `1/2`, time `3:15`) and
+    // Check if main subtitle had `<digit><sep><digit>` (decimal, ratio `1/2`, time `3:15`) and
     // `spoken_kana` still kept a pause/separator character inside the reading!
-    let sub_norm: Vec<char> = subtitle
+    let sub_norm: Vec<char> = main_sub
         .chars()
         .map(|c| {
             if ('０'..='９').contains(&c) {
@@ -572,7 +586,7 @@ fn detect_phoneme_faults(subtitle: &str, spoken_kana: &str) -> Vec<String> {
             }
         }
     }
-    if has_subtitle_decimal(subtitle) && !spoken_kana.contains("てん") {
+    if has_subtitle_decimal(main_sub) && !spoken_kana.contains("てん") {
         faults.push("kana_decimal_missing".to_string());
     }
     faults
@@ -873,6 +887,14 @@ fn run_compact_asr(spool_dir: &Path, wav_path: &Path, backend: &AsrBackend<'_>) 
     }
 }
 
+fn resolve_slot_fact_status(slot: &SpoolSlot) -> FactStatus {
+    let tagged = FactStatus::from_tag(&slot.fact_status);
+    if tagged != FactStatus::None {
+        return tagged;
+    }
+    infer_fact_status_from_subtitle(&slot.subtitle)
+}
+
 fn audit_slot_with_asr(spool_dir: &Path, slot: &SpoolSlot, backend: &AsrBackend<'_>) -> AuditReport {
     let ts_ms = now_ms();
     if slot.state == "NICE_BOAT" {
@@ -880,10 +902,13 @@ fn audit_slot_with_asr(spool_dir: &Path, slot: &SpoolSlot, backend: &AsrBackend<
             audited_ts_ms: ts_ms,
             scene_seq: slot.scene_seq,
             scene_id: slot.scene_id.clone(),
+            source: slot.source.clone(),
             state: slot.state.clone(),
             speaker: slot.speaker.clone(),
             subtitle: slot.subtitle.clone(),
             spoken_kana: slot.spoken_kana.clone(),
+            fact_status: "none".into(),
+            measured_ts: 0,
             verdict: "skip",
             faults: Vec::new(),
             asr_warnings: Vec::new(),
@@ -898,7 +923,22 @@ fn audit_slot_with_asr(spool_dir: &Path, slot: &SpoolSlot, backend: &AsrBackend<
         };
     }
 
+    let eff_fact = resolve_slot_fact_status(slot);
+    let main_sub = strip_factcheck_note(&slot.subtitle);
     let mut faults = detect_phoneme_faults(&slot.subtitle, &slot.spoken_kana);
+    if (slot.source == "llm" || slot.source == "comment_reply")
+        && eff_fact == FactStatus::None
+        && contains_claim_number(main_sub)
+    {
+        faults.push("unmarked_llm_number".into());
+    }
+    if eff_fact == FactStatus::Measured
+        && slot.measured_ts == 0
+        && !slot.subtitle.contains("時点の実測値です")
+    {
+        faults.push("missing_measured_timestamp".into());
+    }
+
     let mut asr_warnings = Vec::new();
     let expected_moras = count_expected_moras(&slot.spoken_kana);
 
@@ -938,7 +978,7 @@ fn audit_slot_with_asr(spool_dir: &Path, slot: &SpoolSlot, backend: &AsrBackend<
             // ASR (`SFSpeechRecognizer`) may mishear `てん` even when `spoken_kana` & waveform are intact.
             // Hard decimal regressions are caught deterministically by `kana_decimal_missing` / `numeric_pause_split`;
             // ASR hearing differences are recorded in `asr_warnings` without flipping `verdict` to `fault`.
-            if has_subtitle_decimal(&slot.subtitle)
+            if has_subtitle_decimal(main_sub)
                 && cer < 0.65
                 && !heard_text.contains('.')
                 && !heard_text.contains('．')
@@ -961,10 +1001,13 @@ fn audit_slot_with_asr(spool_dir: &Path, slot: &SpoolSlot, backend: &AsrBackend<
         audited_ts_ms: ts_ms,
         scene_seq: slot.scene_seq,
         scene_id: slot.scene_id.clone(),
+        source: slot.source.clone(),
         state: slot.state.clone(),
         speaker: slot.speaker.clone(),
         subtitle: slot.subtitle.clone(),
         spoken_kana: slot.spoken_kana.clone(),
+        fact_status: eff_fact.as_str().to_string(),
+        measured_ts: slot.measured_ts,
         verdict,
         faults,
         asr_warnings,
@@ -1015,10 +1058,13 @@ fn load_spool_slots(spool_dir: &Path) -> Vec<SpoolSlot> {
             scene_seq: seq,
             scene_id: extract_str(&raw, "scene_id").unwrap_or_else(|| format!("sc_{:06}", seq)),
             aired_ts_ms: extract_u64(&raw, "aired_ts_ms").unwrap_or(0),
+            source: extract_str(&raw, "source").unwrap_or_default(),
             state: extract_str(&raw, "state").unwrap_or_else(|| "LIVE".into()),
             speaker: extract_str(&raw, "speaker").unwrap_or_default(),
             subtitle: extract_str(&raw, "subtitle").unwrap_or_default(),
             spoken_kana: extract_str(&raw, "spoken_kana").unwrap_or_default(),
+            fact_status: extract_str(&raw, "fact_status").unwrap_or_default(),
+            measured_ts: extract_u64(&raw, "measured_ts").unwrap_or(0),
             wav_file: extract_str(&raw, "wav_file").unwrap_or_default(),
         });
     }
@@ -1041,13 +1087,16 @@ fn append_report(out_path: &Path, rep: &AuditReport) {
         .map(|w| format!("\"{}\"", json_escape(w)))
         .collect();
     let line = format!(
-        "{{\"ts\":{},\"audited_ts_ms\":{},\"scene_seq\":{},\"scene_id\":\"{}\",\"state\":\"{}\",\"speaker\":\"{}\",\"verdict\":\"{}\",\"faults\":[{}],\"asr_warnings\":[{}],\"expected_moras\":{},\"dur_ms\":{},\"voiced_ms\":{},\"rms_dbfs\":{:.1},\"asr_mode\":\"{}\",\"cer_pct\":{},\"subtitle\":\"{}\",\"spoken_kana\":\"{}\",\"heard_text\":\"{}\",\"heard_kana\":\"{}\"}}\n",
+        "{{\"ts\":{},\"audited_ts_ms\":{},\"scene_seq\":{},\"scene_id\":\"{}\",\"source\":\"{}\",\"state\":\"{}\",\"speaker\":\"{}\",\"fact_status\":\"{}\",\"measured_ts\":{},\"verdict\":\"{}\",\"faults\":[{}],\"asr_warnings\":[{}],\"expected_moras\":{},\"dur_ms\":{},\"voiced_ms\":{},\"rms_dbfs\":{:.1},\"asr_mode\":\"{}\",\"cer_pct\":{},\"subtitle\":\"{}\",\"spoken_kana\":\"{}\",\"heard_text\":\"{}\",\"heard_kana\":\"{}\"}}\n",
         rep.audited_ts_ms / 1000,
         rep.audited_ts_ms,
         rep.scene_seq,
         json_escape(&rep.scene_id),
+        json_escape(&rep.source),
         json_escape(&rep.state),
         json_escape(&rep.speaker),
+        json_escape(&rep.fact_status),
+        rep.measured_ts,
         rep.verdict,
         faults_json.join(","),
         warns_json.join(","),
@@ -1065,6 +1114,56 @@ fn append_report(out_path: &Path, rep: &AuditReport) {
     if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(out_path) {
         let _ = f.write_all(line.as_bytes());
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct FactCounts {
+    measured: usize,
+    fabricated: usize,
+    none: usize,
+    skip: usize,
+}
+
+/// Counts audited lines by `fact_status` (`"measured"` vs `"fabricated"` vs `"none"`, plus `"skip"`)
+/// across both `<out>.1` rotated backup and `<out>`, deduplicated by `scene_seq`.
+fn count_fact_statuses_in_log(out_path: &Path) -> FactCounts {
+    let mut counts = FactCounts::default();
+    let mut seen_seqs = HashSet::new();
+    let backup = PathBuf::from(format!("{}.1", out_path.display()));
+    for p in [&backup, out_path] {
+        let Ok(raw) = fs::read_to_string(p) else {
+            continue;
+        };
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(seq) = extract_u64(trimmed, "scene_seq") {
+                if seq > 0 && !seen_seqs.insert(seq) {
+                    continue;
+                }
+            }
+            let verdict = extract_str(trimmed, "verdict").unwrap_or_default();
+            if verdict == "skip" {
+                counts.skip += 1;
+                continue;
+            }
+            let fs_tag = extract_str(trimmed, "fact_status").unwrap_or_default();
+            let status = if !fs_tag.is_empty() {
+                FactStatus::from_tag(&fs_tag)
+            } else {
+                let sub = extract_str(trimmed, "subtitle").unwrap_or_default();
+                infer_fact_status_from_subtitle(&sub)
+            };
+            match status {
+                FactStatus::Measured => counts.measured += 1,
+                FactStatus::Fabricated => counts.fabricated += 1,
+                FactStatus::None => counts.none += 1,
+            }
+        }
+    }
+    counts
 }
 
 fn process_once_with_asr(spool_dir: &Path, out_path: &Path, backend: &AsrBackend<'_>) -> usize {
@@ -1122,7 +1221,7 @@ fn run_self_test() -> Result<(), String> {
     fs::create_dir_all(&spool).map_err(|e| e.to_string())?;
     let out_jsonl = tmp.join("mimi_kansa.jsonl");
 
-    // 1. Clean `c1dab06` synthesized utterance (`0.01Wなのだ。` -> `ぜろてんぜろいちわっとなのだ。`)
+    // 1. Clean `c1dab06` synthesized LLM fabricated-number utterance (`0.01Wなのだ。` + fabricated note)
     let opts = default_speaker_options("ロボアンカ");
     let clean_kana = to_spoken_hiragana("0.01Wなのだ。");
     let (sr, pcm, ten_ranges) = synth_utterance_pcm(&clean_kana, &opts, &["てん"])?;
@@ -1133,7 +1232,7 @@ fn run_self_test() -> Result<(), String> {
     fs::write(
         spool.join("slot_1.json"),
         format!(
-            "{{\"scene_seq\":1,\"scene_id\":\"sc_000001\",\"aired_ts_ms\":1000,\"state\":\"LIVE\",\"speaker\":\"ロボアンカ\",\"subtitle\":\"0.01Wなのだ。\",\"spoken_kana\":\"{}\",\"wav_file\":\"slot_1.wav\"}}",
+            "{{\"scene_seq\":1,\"scene_id\":\"sc_000001\",\"aired_ts_ms\":1000,\"source\":\"llm\",\"state\":\"LIVE\",\"speaker\":\"ロボアンカ\",\"subtitle\":\"0.01Wなのだ。\\nLLMあるある、数値の捏造です\",\"spoken_kana\":\"{}\",\"fact_status\":\"fabricated\",\"measured_ts\":0,\"wav_file\":\"slot_1.wav\"}}",
             clean_kana
         ),
     )
@@ -1148,22 +1247,38 @@ fn run_self_test() -> Result<(), String> {
     .map_err(|e| e.to_string())?;
     fs::write(
         spool.join("slot_2.json"),
-        "{\"scene_seq\":2,\"scene_id\":\"sc_000002\",\"aired_ts_ms\":2000,\"state\":\"LIVE\",\"speaker\":\"ロボアンカ\",\"subtitle\":\"0.01Wなのだ。\",\"spoken_kana\":\"ぜろ.いちWなのだ。\",\"wav_file\":\"slot_2.wav\"}",
+        "{\"scene_seq\":2,\"scene_id\":\"sc_000002\",\"aired_ts_ms\":2000,\"source\":\"shelf\",\"state\":\"LIVE\",\"speaker\":\"ロボアンカ\",\"subtitle\":\"0.01Wなのだ。\",\"spoken_kana\":\"ぜろ.いちWなのだ。\",\"fact_status\":\"none\",\"measured_ts\":0,\"wav_file\":\"slot_2.wav\"}",
+    )
+    .map_err(|e| e.to_string())?;
+
+    // 3. Clean measured telemetry utterance (`14.2%` + exact measurement timestamp)
+    let meas_kana = to_spoken_hiragana("CPU負荷は14.2%なのだ。");
+    let (sr3, pcm3, _) = synth_utterance_pcm(&meas_kana, &opts, &[])?;
+    fs::write(spool.join("slot_3.wav"), encode_wav_mono16(sr3, &pcm3))
+        .map_err(|e| e.to_string())?;
+    fs::write(
+        spool.join("slot_3.json"),
+        format!(
+            "{{\"scene_seq\":3,\"scene_id\":\"sc_000003\",\"aired_ts_ms\":3000,\"source\":\"llm\",\"state\":\"LIVE\",\"speaker\":\"ロボアンカ\",\"subtitle\":\"CPU負荷は14.2%なのだ。\\n2026年12月2日10時29分時点の実測値です\",\"spoken_kana\":\"{}\",\"fact_status\":\"measured\",\"measured_ts\":1796174940,\"wav_file\":\"slot_3.wav\"}}",
+            meas_kana
+        ),
     )
     .map_err(|e| e.to_string())?;
 
     // Self-test runs deterministically with AsrBackend::Disabled (immune to env-var races & OS TCC state)
     let processed = process_once_with_asr(&spool, &out_jsonl, &AsrBackend::Disabled);
-    if processed != 2 {
-        return Err(format!("expected 2 processed slots, got {}", processed));
+    if processed != 3 {
+        return Err(format!("expected 3 processed slots, got {}", processed));
     }
     let raw = fs::read_to_string(&out_jsonl).map_err(|e| e.to_string())?;
     let lines: Vec<&str> = raw.lines().collect();
-    if lines.len() != 2 {
-        return Err("expected 2 jsonl lines".into());
+    if lines.len() != 3 {
+        return Err("expected 3 jsonl lines".into());
     }
-    if !lines[0].contains("\"verdict\":\"ok\"") {
-        return Err(format!("slot 1 should be ok: {}", lines[0]));
+    if !lines[0].contains("\"verdict\":\"ok\"")
+        || !lines[0].contains("\"fact_status\":\"fabricated\"")
+    {
+        return Err(format!("slot 1 should be ok + fabricated: {}", lines[0]));
     }
     for must in [
         "\"verdict\":\"fault\"",
@@ -1176,6 +1291,17 @@ fn run_self_test() -> Result<(), String> {
             return Err(format!("slot 2 missing {}: {}", must, lines[1]));
         }
     }
+    if !lines[2].contains("\"verdict\":\"ok\"")
+        || !lines[2].contains("\"fact_status\":\"measured\"")
+        || !lines[2].contains("\"measured_ts\":1796174940")
+    {
+        return Err(format!("slot 3 should be ok + measured: {}", lines[2]));
+    }
+
+    let fc = count_fact_statuses_in_log(&out_jsonl);
+    if fc.measured != 1 || fc.fabricated != 1 || fc.none != 1 {
+        return Err(format!("unexpected fact counts: {:?}", fc));
+    }
 
     let _ = fs::remove_dir_all(&tmp);
     Ok(())
@@ -1185,6 +1311,7 @@ fn main() {
     let mut args = env::args().skip(1);
     let mut once = false;
     let mut self_test = false;
+    let mut count_facts = false;
     let mut spool_dir: Option<PathBuf> = None;
     let mut out_path: Option<PathBuf> = None;
 
@@ -1192,6 +1319,7 @@ fn main() {
         match arg.as_str() {
             "--once" => once = true,
             "--self-test" => self_test = true,
+            "--count-facts" => count_facts = true,
             "--spool" => spool_dir = args.next().map(PathBuf::from),
             "--out" => out_path = args.next().map(PathBuf::from),
             _ => {}
@@ -1213,6 +1341,15 @@ fn main() {
 
     let spool = spool_dir.unwrap_or_else(|| PathBuf::from("work/mimi_spool"));
     let out = out_path.unwrap_or_else(|| PathBuf::from("work/mimi_kansa.jsonl"));
+
+    if count_facts {
+        let fc = count_fact_statuses_in_log(&out);
+        println!(
+            "{{\"measured\":{},\"fabricated\":{},\"none\":{},\"skip\":{}}}",
+            fc.measured, fc.fabricated, fc.none, fc.skip
+        );
+        return;
+    }
 
     if once {
         let _ = process_once(&spool, &out);
@@ -1251,25 +1388,50 @@ mod tests {
             scene_seq: 9,
             scene_id: "sc_000009".into(),
             aired_ts_ms: 9000,
+            source: "llm".into(),
             state: "LIVE".into(),
             speaker: "ロボアンカ".into(),
-            subtitle: "0.01Wやで。".into(),
-            spoken_kana: valid_kana,
+            subtitle: "0.01Wやで。\nLLMあるある、数値の捏造です".into(),
+            spoken_kana: valid_kana.clone(),
+            fact_status: "fabricated".into(),
+            measured_ts: 0,
             wav_file: "slot_0.wav".into(),
         };
         let rep_ok = audit_slot_with_asr(&tmp, &valid_slot, &AsrBackend::MockText("ぜろいちわっとやで"));
         assert_eq!(rep_ok.verdict, "ok", "unexpected faults: {:?}", rep_ok.faults);
+        assert_eq!(rep_ok.fact_status, "fabricated");
         assert!(rep_ok.asr_warnings.iter().any(|w| w == "asr_decimal_unheard"));
 
         // Case B: `spoken_kana` itself dropped `てん` (`ぜろいちわっとやで。`) -> true `fault` (`kana_decimal_missing`)!
         let broken_slot = SpoolSlot {
             spoken_kana: "ぜろいちわっとやで。".into(),
-            ..valid_slot
+            ..valid_slot.clone()
         };
         let rep_fault =
             audit_slot_with_asr(&tmp, &broken_slot, &AsrBackend::MockText("ぜろいちわっとやで"));
         assert_eq!(rep_fault.verdict, "fault");
         assert!(rep_fault.faults.iter().any(|f| f == "kana_decimal_missing"));
+
+        // Case C: Unmarked LLM number or unfilled `{電力}` placeholder -> caught as deterministic faults!
+        let unmarked_llm = SpoolSlot {
+            scene_seq: 10,
+            subtitle: "0.01Wやで。".into(),
+            fact_status: "none".into(),
+            ..valid_slot.clone()
+        };
+        let rep_unmarked = audit_slot_with_asr(&tmp, &unmarked_llm, &AsrBackend::Disabled);
+        assert_eq!(rep_unmarked.verdict, "fault");
+        assert!(rep_unmarked.faults.iter().any(|f| f == "unmarked_llm_number"));
+
+        let placeholder_leak = SpoolSlot {
+            scene_seq: 11,
+            subtitle: "今の負荷は{電力}やで。".into(),
+            fact_status: "none".into(),
+            ..valid_slot
+        };
+        let rep_ph = audit_slot_with_asr(&tmp, &placeholder_leak, &AsrBackend::Disabled);
+        assert_eq!(rep_ph.verdict, "fault");
+        assert!(rep_ph.faults.iter().any(|f| f == "unfilled_placeholder_leak"));
 
         let _ = fs::remove_dir_all(&tmp);
     }
