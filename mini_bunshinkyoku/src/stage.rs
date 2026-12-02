@@ -12,6 +12,8 @@
 //! 4. **視覚テレメトリ**: Computes real frame-to-frame pixel motion (`last_motion_pct`) so text-only `デ量`
 //!    can audit visual liveness and steer stage themes in closed loop.
 
+use std::collections::VecDeque;
+
 use crate::fuse::AirState;
 
 pub const WIDTH: usize = 1280;
@@ -867,6 +869,7 @@ impl StageWorld {
         let pill_w = (hud_tag.len() as i32 * 12 + 32).max(168);
         fill_rect(buf, 184, 36, pill_w, 42, [15, 23, 42], 195);
         draw_ascii(buf, 198, 49, 2, &hud_tag, desk_line);
+        draw_llm_panel(buf, &llm_panel_snapshot(), frame_idx);
 
         // 7. Subtitle card (collision-safe lower third `y = 526..678`)
         let accent = if state == AirState::Beep {
@@ -1786,6 +1789,117 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
     }
 }
 
+const LLM_PANEL_HISTORY: usize = 16;
+const LLM_PANEL_MAX_MS: f32 = 12_000.0;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LlmPhase {
+    #[default]
+    Idle,
+    Calling,
+    Ok,
+    Fail,
+}
+
+/// Viewer-safe LLM telemetry: phase, latency and ok/fail only. Raw LLM text never reaches this state.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LlmPanelState {
+    pub phase: LlmPhase,
+    pub last_ms: u32,
+    history: VecDeque<(bool, u32)>,
+}
+
+impl LlmPanelState {
+    pub fn record_start(&mut self) {
+        self.phase = LlmPhase::Calling;
+    }
+
+    pub fn record_finish(&mut self, ok: bool, elapsed_ms: u32) {
+        self.phase = if ok { LlmPhase::Ok } else { LlmPhase::Fail };
+        self.last_ms = elapsed_ms;
+        if self.history.len() == LLM_PANEL_HISTORY {
+            self.history.pop_front();
+        }
+        self.history.push_back((ok, elapsed_ms));
+    }
+
+    fn ok_count(&self) -> usize {
+        self.history.iter().filter(|(ok, _)| *ok).count()
+    }
+}
+
+static LLM_PANEL: std::sync::OnceLock<std::sync::Mutex<LlmPanelState>> = std::sync::OnceLock::new();
+
+fn llm_panel() -> &'static std::sync::Mutex<LlmPanelState> {
+    LLM_PANEL.get_or_init(|| std::sync::Mutex::new(LlmPanelState::default()))
+}
+
+pub fn llm_call_started() {
+    if let Ok(mut p) = llm_panel().lock() {
+        p.record_start();
+    }
+}
+
+pub fn llm_call_finished(ok: bool, elapsed_ms: u32) {
+    if let Ok(mut p) = llm_panel().lock() {
+        p.record_finish(ok, elapsed_ms);
+    }
+}
+
+fn llm_panel_snapshot() -> LlmPanelState {
+    llm_panel().lock().map(|p| p.clone()).unwrap_or_default()
+}
+
+fn draw_llm_panel(buf: &mut [u8], panel: &LlmPanelState, frame_idx: u64) {
+    const X0: i32 = 968;
+    const Y0: i32 = 36;
+    const W: i32 = 264;
+    const H: i32 = 110;
+    const TEXT: [u8; 3] = [226, 232, 240];
+
+    fill_rect(buf, X0, Y0, W, H, [15, 23, 42], 200);
+    let (label, accent) = match panel.phase {
+        LlmPhase::Idle => ("IDLE", [100, 116, 139]),
+        LlmPhase::Calling => ("CALL", [56, 189, 248]),
+        LlmPhase::Ok => ("OK", [34, 197, 94]),
+        LlmPhase::Fail => ("FAIL", [239, 68, 68]),
+    };
+    fill_rect(buf, X0, Y0, 4, H, accent, 255);
+    draw_ascii(buf, X0 + 16, Y0 + 8, 2, "LLM", TEXT);
+
+    let dot_alpha = if panel.phase != LlmPhase::Calling || (frame_idx / 8) % 2 == 0 {
+        255
+    } else {
+        110
+    };
+    fill_circle(buf, X0 + W - 22, Y0 + 16, 7, accent, dot_alpha);
+
+    draw_ascii(buf, X0 + 16, Y0 + 28, 2, label, accent);
+    if !panel.history.is_empty() {
+        let latency = format!("{:.1}S", panel.last_ms as f32 / 1000.0);
+        draw_ascii(buf, X0 + 16 + 12 * label.len() as i32 + 16, Y0 + 28, 2, &latency, TEXT);
+    }
+    let count = format!("{}/{}", panel.ok_count(), panel.history.len());
+    draw_ascii(buf, X0 + W - 16 - 12 * count.len() as i32, Y0 + 28, 2, &count, TEXT);
+
+    let bar_base = Y0 + H - 8;
+    let max_h = (bar_base - (Y0 + 58)) as f32;
+    let slots = LLM_PANEL_HISTORY as i32;
+    let offset = slots - panel.history.len() as i32;
+    for i in 0..slots {
+        let x = X0 + 14 + i * 15;
+        let idx = i - offset;
+        let (h, col) = if idx < 0 {
+            (3, [51, 65, 85])
+        } else {
+            let (ok, ms) = panel.history[idx as usize];
+            let h = ((ms as f32 / LLM_PANEL_MAX_MS).clamp(0.08, 1.0) * max_h) as i32;
+            (h, if ok { [34, 197, 94] } else { [239, 68, 68] })
+        };
+        fill_rect(buf, x, bar_base - h, 10, h, col, 230);
+    }
+}
+
 static CHARACTER_BRAINS: std::sync::OnceLock<Vec<(String, String)>> = std::sync::OnceLock::new();
 
 /// `(speaker, brain)` pairs read once at startup. Brains are ASCII because the 5x7 font only covers ASCII.
@@ -1907,6 +2021,32 @@ fn bx_mast_buf(buf: &mut [u8]) -> &mut [u8] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn llm_panel_keeps_last_sixteen_calls_and_counts_ok() {
+        let mut p = LlmPanelState::default();
+        p.record_start();
+        assert_eq!(p.phase, LlmPhase::Calling);
+        for i in 0..20u32 {
+            p.record_finish(i % 4 != 0, 1000 + i);
+        }
+        assert_eq!(p.history.len(), LLM_PANEL_HISTORY);
+        assert_eq!(p.phase, LlmPhase::Ok);
+        assert_eq!(p.last_ms, 1019);
+        assert_eq!(p.ok_count(), 12);
+    }
+
+    #[test]
+    fn llm_panel_draws_without_touching_other_pixels_outside_box() {
+        let mut buf = vec![0u8; FRAME_BYTES];
+        let mut p = LlmPanelState::default();
+        p.record_finish(true, 2400);
+        draw_llm_panel(&mut buf, &p, 0);
+        let outside = (0..HEIGHT).flat_map(|y| (0..WIDTH).map(move |x| (x, y)))
+            .filter(|&(x, y)| !(968..1232).contains(&x) || !(36..146).contains(&y))
+            .all(|(x, y)| buf[(y * WIDTH + x) * 3..(y * WIDTH + x) * 3 + 3] == [0, 0, 0]);
+        assert!(outside);
+    }
 
     #[test]
     fn stage_world_animates_motion_spawns_guest_and_switches_themes() {

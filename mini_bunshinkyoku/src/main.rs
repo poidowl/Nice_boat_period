@@ -1246,7 +1246,8 @@ fn fetch_llm_beat(
 ) -> Option<Vec<(String, String)>> {
     let started = Instant::now();
     let origin = if comment_hint.is_some() { "comment" } else { "beat" };
-    match fetch_llm_beat_inner(
+    mini_bunshinkyoku::stage::llm_call_started();
+    let outcome = fetch_llm_beat_inner(
         url,
         model,
         topic,
@@ -1258,7 +1259,10 @@ fn fetch_llm_beat(
         allow_beep_now,
         last_speaker_hint,
         measurements,
-    ) {
+    );
+    let elapsed_ms = started.elapsed().as_millis().min(u32::MAX as u128) as u32;
+    mini_bunshinkyoku::stage::llm_call_finished(outcome.is_ok(), elapsed_ms);
+    match outcome {
         Ok(beats) => {
             let spoken = beats
                 .iter()
