@@ -20,8 +20,9 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use mini_bunshinkyoku::air::{AirEngine, AirTarget, Utterance};
+use mini_bunshinkyoku::air::{AirEngine, AirTarget, FlashFrame, Utterance};
 use mini_bunshinkyoku::audio::{encode_wav_mono16, splice_beep_samples, SAMPLE_RATE};
+use mini_bunshinkyoku::flash;
 use mini_bunshinkyoku::factcheck::{
     factcheck_llm_line, has_unfilled_placeholder, strip_factcheck_note, FactCheckOutcome,
     FactStatus, MeasurementBank,
@@ -30,7 +31,7 @@ use mini_bunshinkyoku::fuse::{
     check_text, inspect_event, AirState, GateOutcome, InputSource, Verdict,
 };
 use mini_bunshinkyoku::jsonl_io::{cap_jsonl_keep_tail, read_jsonl_tail_with_backup};
-use mini_bunshinkyoku::kuda::{synth_utterance_pcm, VoiceBank};
+use mini_bunshinkyoku::kuda::{synth_utterance_timed, VoiceBank};
 use mini_bunshinkyoku::obs_import::{
     ensure_obs_not_running, is_obs_process_running, load_obs_endpoint, RtmpEndpoint,
 };
@@ -1654,28 +1655,35 @@ fn synth_utterance(
     cue: SceneCue,
 ) -> Result<Utterance, String> {
     let opts = voices.options_for_with_gene(speaker, &cue.gene_spec);
-    let (sr, mut samples, ranges) = synth_utterance_pcm(spoken_kana, &opts, beep_readings)?;
+    let timed = synth_utterance_timed(spoken_kana, &opts, beep_readings)?;
+    let sr = timed.sr;
+    let total_ms = (timed.pcm.len() as u64 * 1000 / sr.max(1) as u64) as u32;
+    let mut samples = timed.pcm;
 
     if state == AirState::Beep {
-        if ranges.is_empty() {
+        if timed.beep_ranges.is_empty() {
             return Err("beep_splice_miss".into());
         }
-        for (s_ms, e_ms) in ranges {
+        for (s_ms, e_ms) in timed.beep_ranges {
             if splice_beep_samples(&mut samples, sr, s_ms, e_ms, 1000.0, 0.38) == 0 {
                 return Err("beep_splice_zero".into());
             }
         }
     }
 
-    let ppm_path = work_dir.join("tmp_sub.ppm");
-    let _ = Command::new("python3")
-        .arg(scripts_dir.join("render_sub_pgm.py"))
-        .args([speaker, subtitle, state.as_str()])
-        .arg(&ppm_path)
-        .status();
-    let overlay = fs::read(&ppm_path)
-        .ok()
-        .and_then(|b| SubtitleOverlay::from_pnm_bytes(&b));
+    let display = strip_factcheck_note(subtitle);
+    let note = if display.len() < subtitle.len() {
+        &subtitle[display.len() + 1..]
+    } else {
+        ""
+    };
+    let chunks = flash::plan_flash(display, spoken_kana, &timed.mora_starts_ms, total_ms);
+    let flash_frames = render_flash_frames(scripts_dir, work_dir, speaker, state, note, &chunks, sr);
+    let overlay = if flash_frames.is_empty() {
+        render_static_subtitle(scripts_dir, work_dir, speaker, subtitle, state)
+    } else {
+        None
+    };
 
     Ok(Utterance {
         air_id,
@@ -1683,9 +1691,75 @@ fn synth_utterance(
         speaker: speaker.to_string(),
         samples,
         overlay,
+        flash: flash_frames,
         cue,
         post_pad_frames: 6,
     })
+}
+
+fn render_flash_frames(
+    scripts_dir: &Path,
+    work_dir: &Path,
+    speaker: &str,
+    state: AirState,
+    note: &str,
+    chunks: &[flash::FlashChunk],
+    sr: u32,
+) -> Vec<FlashFrame> {
+    if chunks.is_empty() {
+        return Vec::new();
+    }
+    let dir = work_dir.join("flash_sub");
+    let _ = fs::remove_dir_all(&dir);
+    if fs::create_dir_all(&dir).is_err() {
+        return Vec::new();
+    }
+    let mut cmd = Command::new("python3");
+    cmd.arg(scripts_dir.join("render_sub_pgm.py"))
+        .arg("--flash")
+        .arg(&dir)
+        .args([speaker, state.as_str(), note]);
+    for c in chunks {
+        cmd.arg(&c.text);
+    }
+    let ok = cmd.status().map(|s| s.success()).unwrap_or(false);
+    let frames = if ok {
+        chunks
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| {
+                let bytes = fs::read(dir.join(format!("{:04}.ppm", i))).ok()?;
+                let overlay = SubtitleOverlay::from_pnm_bytes(&bytes)?;
+                Some(FlashFrame {
+                    start_sample: (c.start_ms as u64 * sr as u64 / 1000) as usize,
+                    overlay: Arc::new(overlay),
+                })
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let _ = fs::remove_dir_all(&dir);
+    frames
+}
+
+fn render_static_subtitle(
+    scripts_dir: &Path,
+    work_dir: &Path,
+    speaker: &str,
+    subtitle: &str,
+    state: AirState,
+) -> Option<Arc<SubtitleOverlay>> {
+    let ppm_path = work_dir.join("tmp_sub.ppm");
+    let _ = Command::new("python3")
+        .arg(scripts_dir.join("render_sub_pgm.py"))
+        .args([speaker, subtitle, state.as_str()])
+        .arg(&ppm_path)
+        .status();
+    fs::read(&ppm_path)
+        .ok()
+        .and_then(|b| SubtitleOverlay::from_pnm_bytes(&b))
+        .map(Arc::new)
 }
 
 fn load_live_topics(repo_dir: &Path, work_dir: &Path) -> Vec<String> {

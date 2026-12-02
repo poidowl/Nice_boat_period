@@ -172,6 +172,23 @@ pub fn synth_utterance_pcm(
     opts: &KudaOptions,
     beep_readings: &[&str],
 ) -> Result<(u32, Vec<i16>, Vec<(u32, u32)>), String> {
+    let t = synth_utterance_timed(spoken_kana, opts, beep_readings)?;
+    Ok((t.sr, t.pcm, t.beep_ranges))
+}
+
+/// PCM plus per-mora onsets (ms, on the same trimmed timeline as `pcm`).
+pub struct TimedUtterance {
+    pub sr: u32,
+    pub pcm: Vec<i16>,
+    pub beep_ranges: Vec<(u32, u32)>,
+    pub mora_starts_ms: Vec<u32>,
+}
+
+pub fn synth_utterance_timed(
+    spoken_kana: &str,
+    opts: &KudaOptions,
+    beep_readings: &[&str],
+) -> Result<TimedUtterance, String> {
     let check_moras: Vec<String> = parse_moras(spoken_kana)
         .into_iter()
         .filter(|m| m != "、")
@@ -225,12 +242,14 @@ pub fn synth_utterance_pcm(
     // the subtitle card appears, keeping `beep_ranges` shifted by the exact trimmed duration.
     let first_sound = pcm.iter().position(|&s| s.unsigned_abs() > 24).unwrap_or(0);
     let keep_lead = ((out.sr as usize) * 40) / 1000;
+    let mut applied_trim_ms = 0u32;
     if first_sound > keep_lead {
         let trim_samples = first_sound - keep_lead;
         let trim_ms = ((trim_samples as u64) * 1000 / (out.sr as u64)) as u32;
         let can_trim = beep_ranges.iter().all(|&(s, _)| s >= trim_ms);
         if can_trim {
             pcm.drain(..trim_samples);
+            applied_trim_ms = trim_ms;
             for (s, e) in &mut beep_ranges {
                 *s -= trim_ms;
                 *e = e.saturating_sub(trim_ms).max(*s + 1);
@@ -238,7 +257,17 @@ pub fn synth_utterance_pcm(
         }
     }
 
-    Ok((out.sr, pcm, beep_ranges))
+    let mora_starts_ms = spoken_events
+        .iter()
+        .map(|ev| ((ev.a * 1000.0).floor().max(0.0) as u32).saturating_sub(applied_trim_ms))
+        .collect();
+
+    Ok(TimedUtterance {
+        sr: out.sr,
+        pcm,
+        beep_ranges,
+        mora_starts_ms,
+    })
 }
 
 fn mora_matches(spoken: &str, target: &str) -> bool {
@@ -425,6 +454,22 @@ fn apply_voice_json_fields(opts: &mut KudaOptions, obj: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timed_synth_reports_monotone_mora_onsets_inside_clip() {
+        let opts = default_speaker_options("ロボ");
+        let text = "きっちり、すじを、とおすのだ！";
+        let t = synth_utterance_timed(text, &opts, &[]).expect("synth");
+        let total_ms = (t.pcm.len() as u64 * 1000 / t.sr as u64) as u32;
+        assert!(!t.mora_starts_ms.is_empty());
+        assert!(t.mora_starts_ms.windows(2).all(|w| w[0] <= w[1]));
+        assert!(t.mora_starts_ms.iter().all(|&ms| ms < total_ms));
+        let plan = crate::flash::plan_flash("きっちり、すじを、とおすのだ！", text, &t.mora_starts_ms, total_ms);
+        assert_eq!(plan.len(), 3);
+        assert_eq!(plan[0].start_ms, t.mora_starts_ms[0]);
+        assert!(plan.windows(2).all(|w| w[0].start_ms <= w[1].start_ms));
+        assert!(plan[2].start_ms > plan[1].start_ms);
+    }
 
     #[test]
     fn resolves_beep_span_even_across_comma_pause_and_rejects_partial_miss() {
