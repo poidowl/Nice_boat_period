@@ -2,6 +2,7 @@
 name = "mini_bunshinkyoku"
 version = "0.2.0"
 edition = "2021"
+default-run = "mini_bunshinkyoku"
 description = "OBS-free, VOICEVOX-free, zero-dependency pure Rust live broadcast engine with built-in KUDA vocal-tract TTS, No Text No Air fuse, and zero-ps-leakage RTMPS relay"
 license = "MIT"
 

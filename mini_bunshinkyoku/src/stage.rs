@@ -142,13 +142,17 @@ impl StageBlocking {
     }
 }
 
-/// Director stage & character-gene plan hot-reloaded from `work/stage.json` (`デ量` closed loop).
+/// Director stage, character-gene & 1-move experiment plan hot-reloaded from `work/stage.json`.
 #[derive(Clone, Debug, Default)]
 pub struct StagePlan {
+    pub exp_id: String,
+    pub stance: String,
     pub theme: String,
     pub mood: String,
     pub prop: String,
     pub blocking: String,
+    pub accent_line: u8,
+    pub accent_blocking: String,
     pub guest_name: String,
     pub gene: String,
 }
@@ -183,15 +187,25 @@ impl SceneCue {
             theme: theme_hint.to_string(),
             ..Default::default()
         };
-        Self::infer_with_plan(speaker, subtitle, state, &plan)
+        Self::infer_with_plan_at_line(speaker, subtitle, state, &plan, 0)
     }
 
-    /// Full stage & character-gene cue inference combining live text signals with `デ量`'s `StagePlan`.
     pub fn infer_with_plan(
         speaker: &str,
         subtitle: &str,
         state: AirState,
         plan: &StagePlan,
+    ) -> Self {
+        Self::infer_with_plan_at_line(speaker, subtitle, state, plan, 0)
+    }
+
+    /// Full stage, character-gene & beat-position blocking cue inference.
+    pub fn infer_with_plan_at_line(
+        speaker: &str,
+        subtitle: &str,
+        state: AirState,
+        plan: &StagePlan,
+        line_no: u8,
     ) -> Self {
         let mut theme = if !plan.theme.trim().is_empty() {
             StageTheme::from_tag(&plan.theme)
@@ -276,11 +290,20 @@ impl SceneCue {
             String::new()
         };
 
+        let eff_blocking = if plan.accent_line > 0
+            && line_no == plan.accent_line
+            && !plan.accent_blocking.trim().is_empty()
+        {
+            StageBlocking::from_tag(&plan.accent_blocking)
+        } else {
+            StageBlocking::from_tag(&plan.blocking)
+        };
+
         Self {
             theme,
             mood,
             prop,
-            blocking: StageBlocking::from_tag(&plan.blocking),
+            blocking: eff_blocking,
             gene_spec,
             data_tag,
         }
@@ -1865,21 +1888,34 @@ mod tests {
         world.step_and_render(&mut buf_a, AirState::Live, 0, "ぬくみ", 0.5, &cue_data, None);
         // Summon デ量-designed guest 省エネ電球 with custom DiamondSpirit gene + Swap blocking!
         let plan = StagePlan {
+            exp_id: "exp_test".into(),
+            stance: "break".into(),
             theme: "breeze".into(),
             mood: "hype".into(),
             prop: "watt".into(),
             blocking: "swap".into(),
+            accent_line: 3,
+            accent_blocking: "close".into(),
             guest_name: "省エネ電球".into(),
             gene: "spirit-cyan-pins".into(),
         };
-        let cue_guest = SceneCue::infer_with_plan(
+        let cue_guest = SceneCue::infer_with_plan_at_line(
             "省エネ電球",
             "おでんの出汁も省エネ保温やで！",
             AirState::Live,
             &plan,
+            1,
         );
         assert_eq!(cue_guest.theme, StageTheme::Breeze);
         assert_eq!(cue_guest.blocking, StageBlocking::Swap);
+        let cue_line3 = SceneCue::infer_with_plan_at_line(
+            "ぬくみ",
+            "ここが勝負の3言目や！",
+            AirState::Live,
+            &plan,
+            3,
+        );
+        assert_eq!(cue_line3.blocking, StageBlocking::Close);
         assert_eq!(cue_guest.gene_spec, "spirit-cyan-pins");
         assert_eq!(cue_guest.prop, PropKind::Oden);
 

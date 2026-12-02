@@ -181,6 +181,12 @@ STAGE_LINE_RE = re.compile(
 INLINE_STAGE_RE = re.compile(
     r"(?:【|\[\[?|［)\s*新(?:絵面|画面|绘面|舞台)\s*(?:】|\]\]?|］)\s*[:：\-—]?\s*([^\n]+?)\s*$"
 )
+EXP_LINE_RE = re.compile(
+    r"^[\s\-\*•\d\.、）\)]*(?:【|\[\[?|［)\s*(?:実験|实验|一手)\s*(?:】|\]\]?|］)\s*[:：\-—]?\s*(.+?)\s*$"
+)
+INLINE_EXP_RE = re.compile(
+    r"(?:【|\[\[?|［)\s*(?:実験|实验|一手)\s*(?:】|\]\]?|］)\s*[:：\-—]?\s*([^\n]+?)\s*$"
+)
 
 _DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
@@ -383,7 +389,7 @@ def is_valid_japanese_guest(name: str) -> bool:
         return False
     if re.search(r"[A-Za-z=;:/\|]", name):
         return False
-    if HANGUL_RE.search(name) or not JP_KANA_RE.search(name):
+    if HANGUL_RE.search(name) or not re.search(r"[\u3041-\u3096\u30A1-\u30FA\u4E00-\u9FFF]", name):
         return False
     if has_simplified_cn_char(name) or any(w in name for w in MANDARIN_SHARED_WORDS):
         return False
@@ -454,6 +460,29 @@ def _normalize_gene_spec(raw_gene: str, guest_name: str) -> str:
     return f"{shape}-{palette}-{crest}"
 
 
+_STANCE_ALIASES: dict[str, str] = {
+    "break": "break", "崩し": "break", "崩す": "break", "裏切り": "break", "変更": "break",
+    "tendon": "tendon", "天丼": "tendon", "温存": "tendon", "維持": "tendon",
+    "hold": "hold", "様子見": "hold", "据え置き": "hold",
+}
+_SUKI_KEYWORDS = (
+    "今の好き",
+    "いまの好き",
+    "今のすき",
+    "いまのすき",
+    "今のええ",
+    "いまのええ",
+    "今のオモロイ",
+    "今の最高",
+    "ナイス天丼",
+)
+
+
+def is_suki_comment(text: str) -> bool:
+    t = str(text or "").strip()
+    return any(kw in t for kw in _SUKI_KEYWORDS)
+
+
 def extract_stage_plan(
     raw_text: str,
     window: list[dict] | None = None,
@@ -463,13 +492,21 @@ def extract_stage_plan(
     kritik_id: str = "",
     ttl_sec: int = 2400,
 ) -> dict:
-    """Extracts validated `【新絵面】` stage & character-gene plan + applies anti-stagnation rotation."""
+    """Extracts `デ量`'s `【実験】` 1-move hypothesis & `【新絵面】` plan WITHOUT blind mechanical rotation (preserves 天丼!)."""
     s = normalize_q2_glitches(strip_think(raw_text))
     stage_lines: list[str] = []
+    exp_lines: list[str] = []
     for raw_line in s.splitlines():
         line = raw_line.strip()
         if not line:
             continue
+        m_ex = EXP_LINE_RE.match(line)
+        if m_ex:
+            exp_lines.append(m_ex.group(1))
+            continue
+        m_ex_in = INLINE_EXP_RE.search(line)
+        if m_ex_in:
+            exp_lines.append(m_ex_in.group(1))
         m_st = STAGE_LINE_RE.match(line)
         if m_st:
             stage_lines.append(m_st.group(1))
@@ -478,12 +515,53 @@ def extract_stage_plan(
         if m_in:
             stage_lines.append(m_in.group(1))
 
+    stance = ""
+    move_desc = ""
     theme = ""
     blocking = ""
+    accent_line = 0
+    accent_blocking = ""
     mood = ""
     prop = ""
     guest_name = ""
     raw_gene = ""
+
+    def _parse_accent(val_str: str) -> tuple[int, str]:
+        m_acc = re.match(r"^\s*([1-8])\s*[:：\-=]\s*(.+?)\s*$", val_str)
+        if m_acc:
+            ln = int(m_acc.group(1))
+            ab = _BLOCKING_ALIASES.get(m_acc.group(2).lower(), _BLOCKING_ALIASES.get(m_acc.group(2), ""))
+            if ab:
+                return ln, ab
+        return 0, ""
+
+    if exp_lines:
+        espec = exp_lines[-1]
+        for seg in re.split(r"[;；/｜|]+", espec):
+            seg = seg.strip()
+            if not seg:
+                continue
+            if "=" in seg or ":" in seg or "：" in seg:
+                k, v = re.split(r"[=:：]", seg, maxsplit=1)
+                kl = k.strip().lower()
+                vc = _clean_topic_candidate(v)
+                vl = vc.lower()
+                if kl in ("stance", "方針", "判断", "型"):
+                    stance = _STANCE_ALIASES.get(vl, _STANCE_ALIASES.get(vc, stance))
+                elif kl in ("move", "一手", "狙い", "実験", "实验"):
+                    move_desc = _trunc_clean(vc, 48)
+                elif kl in ("accent", "変化位置"):
+                    al, ab = _parse_accent(vc)
+                    if al > 0:
+                        accent_line, accent_blocking = al, ab
+            else:
+                vc = _clean_topic_candidate(seg)
+                if vc.lower() in _STANCE_ALIASES and not stance:
+                    stance = _STANCE_ALIASES[vc.lower()]
+                elif vc in _STANCE_ALIASES and not stance:
+                    stance = _STANCE_ALIASES[vc]
+                elif not move_desc:
+                    move_desc = _trunc_clean(vc, 48)
 
     if stage_lines:
         spec = stage_lines[-1]
@@ -500,6 +578,22 @@ def extract_stage_plan(
                     theme = _THEME_ALIASES.get(vl, _THEME_ALIASES.get(vc, theme))
                 elif kl in ("blocking", "cam", "構図", "立ち位置"):
                     blocking = _BLOCKING_ALIASES.get(vl, _BLOCKING_ALIASES.get(vc, blocking))
+                elif kl in ("accent", "変化位置", "オチ構図"):
+                    al, ab = _parse_accent(vc)
+                    if al > 0:
+                        accent_line, accent_blocking = al, ab
+                elif kl in ("accent_line",):
+                    if vl.isdigit() and 1 <= int(vl) <= 8:
+                        accent_line = int(vl)
+                elif kl in ("accent_blocking",):
+                    accent_blocking = _BLOCKING_ALIASES.get(vl, _BLOCKING_ALIASES.get(vc, accent_blocking))
+                elif re.match(r"^[1-8]言目$", k.strip()):
+                    ln_num = int(k.strip()[0])
+                    ab = _BLOCKING_ALIASES.get(vl, _BLOCKING_ALIASES.get(vc, ""))
+                    if ab:
+                        accent_line, accent_blocking = ln_num, ab
+                elif kl in ("stance", "方針", "型"):
+                    stance = _STANCE_ALIASES.get(vl, _STANCE_ALIASES.get(vc, stance))
                 elif kl in ("mood", "act", "芝居"):
                     mood = _MOOD_ALIASES.get(vl, mood)
                 elif kl in ("prop", "item", "小物"):
@@ -519,53 +613,48 @@ def extract_stage_plan(
                     raw_gene = low_seg
 
     win = list(window or [])
-    th_counts: collections.Counter[str] = collections.Counter()
-    bl_counts: collections.Counter[str] = collections.Counter()
-    motions: list[float] = []
-    for it in win:
-        th = str(it.get("theme", "")).strip()
-        bl = str(it.get("blocking", "")).strip()
-        if th:
-            th_counts[th] += 1
-        if bl:
-            bl_counts[bl] += 1
-        if isinstance(it.get("motion_pct"), (int, float)):
-            motions.append(float(it["motion_pct"]))
-
     prev_stage = (active_cycle or {}).get("stage_plan") if isinstance(active_cycle, dict) else None
-    prev_theme = str((prev_stage or {}).get("theme", "")).strip()
-    prev_block = str((prev_stage or {}).get("blocking", "")).strip()
+    if stance in ("tendon", "hold") and isinstance(prev_stage, dict):
+        # Preserve the active 型 intentionally when デ量 chooses 天丼/温存!
+        if not theme:
+            theme = str(prev_stage.get("theme", "") or "")
+        if not blocking:
+            blocking = str(prev_stage.get("blocking", "") or "")
+        if accent_line == 0 and int(prev_stage.get("accent_line", 0) or 0) > 0:
+            accent_line = int(prev_stage.get("accent_line", 0) or 0)
+            accent_blocking = str(prev_stage.get("accent_blocking", "") or "")
 
-    total_th = sum(th_counts.values())
-    if total_th >= 6:
-        dom_th, dom_cnt = th_counts.most_common(1)[0]
-        if (not theme and dom_cnt / total_th >= 0.70) or (theme and theme == dom_th and dom_cnt / total_th >= 0.85):
-            for cand_th in ("kotatsu", "cyber", "breeze", "ninkyo"):
-                if cand_th != dom_th and cand_th != prev_theme:
-                    theme = cand_th
-                    break
-
-    avg_motion = (sum(motions) / len(motions)) if motions else 2.0
-    total_bl = sum(bl_counts.values())
-    if not blocking and (
-        (motions and avg_motion < 1.5)
-        or (total_bl >= 6 and bl_counts.most_common(1)[0][1] / total_bl >= 0.80)
-    ):
-        dom_bl = bl_counts.most_common(1)[0][0] if total_bl > 0 else "std"
-        for cand_bl in ("close", "swap", "wide", "std"):
-            if cand_bl != dom_bl and cand_bl != prev_block:
-                blocking = cand_bl
-                break
+    eff_ts = int(now_ts) if now_ts > 0 else int(time.time())
+    eff_row = max(0, int(row))
+    last_sc = ""
+    for it in reversed(win):
+        sid = str(it.get("scene_id", "")).strip()
+        if sid:
+            last_sc = sid
+            break
+    exp_id = f"exp_r{eff_row}_{last_sc or eff_ts}"
+    if not stance:
+        stance = "break" if (blocking and blocking != "std") or accent_line > 0 else "hold"
+    if not move_desc:
+        if accent_line > 0 and accent_blocking:
+            move_desc = f"基本{blocking or 'std'}+{accent_line}言目{accent_blocking}({stance})"
+        else:
+            move_desc = f"構図={blocking or 'std'}({stance})"
 
     gene = _normalize_gene_spec(raw_gene, guest_name)
     return {
         "schema_version": 1,
-        "ts": int(now_ts) if now_ts > 0 else int(time.time()),
+        "exp_id": exp_id,
+        "stance": stance,
+        "move_desc": move_desc,
+        "ts": eff_ts,
         "ttl_sec": max(300, min(7200, int(ttl_sec))),
-        "row": max(0, int(row)),
+        "row": eff_row,
         "kritik_id": str(kritik_id or ""),
         "theme": theme,
         "blocking": blocking or "std",
+        "accent_line": int(accent_line) if accent_blocking else 0,
+        "accent_blocking": accent_blocking if accent_line > 0 else "",
         "mood": mood,
         "prop": prop,
         "guest_name": guest_name,
@@ -573,8 +662,348 @@ def extract_stage_plan(
     }
 
 
+def summarize_yosou_kouzu(work_dir: Path | None, window_n: int = 8) -> dict:
+    """Summarizes `yosouya_kouzu` (`yosou_kouzu.jsonl`) majority vs periodic/transition hit rates & read scenes."""
+    empty = {
+        "scored_n": 0,
+        "skip_n": 0,
+        "majority_hits": 0,
+        "pattern_hits": 0,
+        "maj_str": "0/0",
+        "pat_str": "0/0",
+        "pattern_desc": "未観測",
+        "hit_scenes": [],
+        "scene_range": [],
+        "report_line": "",
+    }
+    if work_dir is None:
+        return empty
+    items = read_tail_jsonl(work_dir / "yosou_kouzu.jsonl")
+    if not items:
+        return empty
+    grades = [x for x in items if x.get("kind") == "grade"]
+    if not grades:
+        return empty
+    tail_all = grades[-(window_n + 6) :]
+    skip_n = sum(1 for g in tail_all if g.get("verdict") == "skip")
+    scored = [g for g in grades if g.get("verdict") == "scored"][-window_n:]
+    if not scored:
+        empty["skip_n"] = skip_n
+        empty["report_line"] = f"・予想屋観測(構図): 判定確定0本 / 見送り={skip_n}本\n"
+        return empty
+
+    tot = len(scored)
+    maj_hits = sum(1 for g in scored if g.get("majority_hit") is True)
+    pat_hits = sum(1 for g in scored if g.get("pattern_hit") is True)
+    maj_preds = collections.Counter(str(g.get("majority_pred", "std")) for g in scored)
+    dom_maj = maj_preds.most_common(1)[0][0] if maj_preds else "std"
+
+    pat_descs = collections.Counter(
+        str(g.get("pattern_desc", "")).strip()
+        for g in scored
+        if g.get("pattern_hit") is True and str(g.get("pattern_desc", "")).strip()
+    )
+    if pat_descs:
+        pat_desc = pat_descs.most_common(1)[0][0]
+    else:
+        all_descs = collections.Counter(
+            str(g.get("pattern_desc", "")).strip() for g in scored if str(g.get("pattern_desc", "")).strip()
+        )
+        pat_desc = all_descs.most_common(1)[0][0] if all_descs else f"{dom_maj}優勢"
+
+    hit_scenes = [str(g.get("target_scene_id", "")) for g in scored if g.get("pattern_hit") is True and g.get("target_scene_id")]
+    sc_first = str(scored[0].get("target_scene_id", ""))
+    sc_last = str(scored[-1].get("target_scene_id", ""))
+    sc_disp = ",".join(hit_scenes[-4:]) if hit_scenes else "なし"
+    diff = pat_hits - maj_hits
+    line = (
+        f"・予想屋観測(構図・直近{tot}本/見送り{skip_n}): "
+        f"最多張り屋={maj_hits}/{tot}({dom_maj}) vs 周期読み屋={pat_hits}/{tot}(差{diff:+d}) / "
+        f"読まれた型: {pat_desc} [{sc_disp}]\n"
+    )
+    return {
+        "scored_n": tot,
+        "skip_n": skip_n,
+        "majority_hits": maj_hits,
+        "pattern_hits": pat_hits,
+        "maj_str": f"{maj_hits}/{tot}",
+        "pat_str": f"{pat_hits}/{tot}",
+        "pattern_desc": pat_desc,
+        "hit_scenes": hit_scenes[-6:],
+        "scene_range": [sc_first, sc_last] if sc_first else [],
+        "report_line": line,
+    }
+
+
+def _append_jsonl(path: Path, obj: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(obj, ensure_ascii=False) + "\n")
+
+
+def harvest_inbox_suki_marks(work_dir: Path, air_items: list[dict], inbox_path: Path) -> int:
+    """Matches live YouTube `今の好きやわ` praise in `yt_inbox.json` to aired `scene_id` in `jikken_kiroku.jsonl`."""
+    if not inbox_path.is_file() or not air_items:
+        return 0
+    try:
+        raw = json.loads(inbox_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return 0
+    items = raw if isinstance(raw, list) else (raw.get("items", []) if isinstance(raw, dict) else [])
+    kiroku_path = work_dir / "jikken_kiroku.jsonl"
+    existing = read_tail_jsonl(kiroku_path)
+    seen_notes = {
+        (int(x.get("comment_ts", 0) or 0), str(x.get("note", "")))
+        for x in existing
+        if x.get("phase") == "suki_mark"
+    }
+    scenes_with_id = [a for a in air_items if str(a.get("scene_id", "")).strip() and str(a.get("state", "")) != "NICE_BOAT"]
+    if not scenes_with_id:
+        return 0
+
+    added = 0
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        txt = str(it.get("text", "")).strip()
+        if not is_suki_comment(txt):
+            continue
+        cts = int(float(it.get("ts", 0) or 0))
+        if (cts, txt) in seen_notes:
+            continue
+        # Match the scene airing right before `cts` (within 90s), or latest scene if cts == 0
+        matched = None
+        if cts > 0:
+            cands = [a for a in scenes_with_id if 0 < int(a.get("ts", 0) or 0) <= cts + 5 and (cts - int(a.get("ts", 0) or 0)) <= 90]
+            if cands:
+                matched = cands[-1]
+        if matched is None and cts == 0:
+            matched = scenes_with_id[-1]
+        if matched is None:
+            continue
+        _append_jsonl(
+            kiroku_path,
+            {
+                "phase": "suki_mark",
+                "ts": int(time.time()),
+                "comment_ts": cts,
+                "scene_seq": int(matched.get("scene_seq", 0) or 0),
+                "scene_id": str(matched.get("scene_id", "")),
+                "exp_id": str(matched.get("exp_id", "")),
+                "line_no": int(matched.get("line_no", 0) or 0),
+                "theme": str(matched.get("theme", "")),
+                "blocking": str(matched.get("blocking", "std")),
+                "speaker": str(matched.get("speaker", "")),
+                "subtitle": _trunc_clean(str(matched.get("subtitle", "")), 40),
+                "channel": "yt_inbox",
+                "note": _trunc_clean(txt, 48),
+            },
+        )
+        seen_notes.add((cts, txt))
+        added += 1
+    return added
+
+
+def mark_suki_manual(work_dir: Path, scene_id: str = "", note: str = "今の好きやわ") -> dict:
+    """CLI/manual bookmark helper (`--mark-suki [scene_id]`) stamping `phase=suki_mark` in `jikken_kiroku.jsonl`."""
+    air_items = read_tail_jsonl(work_dir / "air_log.jsonl")
+    target = None
+    req_sid = scene_id.strip()
+    if req_sid and req_sid != "latest":
+        for a in reversed(air_items):
+            if str(a.get("scene_id", "")).strip() == req_sid:
+                target = a
+                break
+    else:
+        for a in reversed(air_items):
+            if str(a.get("scene_id", "")).strip() and str(a.get("state", "")) != "NICE_BOAT":
+                target = a
+                break
+    if target is None:
+        return {"suki_marked": False, "reason": "scene_not_found"}
+    rec = {
+        "phase": "suki_mark",
+        "ts": int(time.time()),
+        "scene_seq": int(target.get("scene_seq", 0) or 0),
+        "scene_id": str(target.get("scene_id", "")),
+        "exp_id": str(target.get("exp_id", "")),
+        "line_no": int(target.get("line_no", 0) or 0),
+        "theme": str(target.get("theme", "")),
+        "blocking": str(target.get("blocking", "std")),
+        "speaker": str(target.get("speaker", "")),
+        "subtitle": _trunc_clean(str(target.get("subtitle", "")), 40),
+        "channel": "cli_mark",
+        "note": _trunc_clean(note or "今の好きやわ", 48),
+    }
+    _append_jsonl(work_dir / "jikken_kiroku.jsonl", rec)
+    return {"suki_marked": True, "scene_id": rec["scene_id"], "exp_id": rec["exp_id"]}
+
+
+def verify_previous_experiments(
+    work_dir: Path,
+    air_items: list[dict],
+    yosou_summary: dict,
+    now_ts: int,
+) -> int:
+    """Closes the causal loop (`planned -> aired scenes -> verified`) in `jikken_kiroku.jsonl` with 0 score for predictor misses."""
+    kiroku_path = work_dir / "jikken_kiroku.jsonl"
+    entries = read_tail_jsonl(kiroku_path)
+    if not entries or not air_items:
+        return 0
+    verified_ids = {str(x.get("exp_id", "")) for x in entries if x.get("phase") == "verified"}
+    suki_scenes = {str(x.get("scene_id", "")) for x in entries if x.get("phase") == "suki_mark" and x.get("scene_id")}
+    suki_exps = {str(x.get("exp_id", "")) for x in entries if x.get("phase") == "suki_mark" and x.get("exp_id")}
+
+    closed_n = 0
+    for plan in entries:
+        if plan.get("phase") != "planned":
+            continue
+        exp_id = str(plan.get("exp_id", "")).strip()
+        if not exp_id or exp_id in verified_ids:
+            continue
+        base_seq = int(plan.get("based_on_scene_seq", 0) or 0)
+        aired = [
+            a
+            for a in air_items
+            if str(a.get("state", "")) != "NICE_BOAT"
+            and (
+                str(a.get("exp_id", "")) == exp_id
+                or (base_seq > 0 and int(a.get("scene_seq", 0) or 0) > base_seq)
+            )
+        ]
+        if len(aired) < 2:
+            continue
+        aired_sids = [str(a.get("scene_id", "")) for a in aired[:12] if a.get("scene_id")]
+        blk_seq = [str(a.get("blocking", "std")) for a in aired[:8]]
+        p_blk = str(plan.get("blocking", "std"))
+        p_acc_ln = int(plan.get("accent_line", 0) or 0)
+        p_acc_blk = str(plan.get("accent_blocking", ""))
+        if p_acc_ln > 0 and p_acc_blk:
+            act_ok = any(
+                int(a.get("line_no", 0) or 0) == p_acc_ln and str(a.get("blocking", "")) == p_acc_blk
+                for a in aired
+            )
+            plan_spec = f"{p_blk}+{p_acc_ln}言目{p_acc_blk}"
+        else:
+            act_ok = any(str(a.get("blocking", "")) == p_blk for a in aired)
+            plan_spec = p_blk
+
+        liked = bool(exp_id in suki_exps or any(sid in suki_scenes for sid in aired_sids))
+        before_desc = str((plan.get("read_before") or {}).get("pattern_desc", "未観測"))
+        sc_span = f"{aired_sids[0]}..{aired_sids[-1]}" if aired_sids else "なし"
+        effect = (
+            f"前:{before_desc} → 一手({plan.get('stance','hold')}:{plan_spec}) → "
+            f"実測[{sc_span}]=({','.join(blk_seq[:6])}) / 予想屋:最多{yosou_summary.get('maj_str','0/0')}・周期{yosou_summary.get('pat_str','0/0')}"
+        )
+        _append_jsonl(
+            kiroku_path,
+            {
+                "phase": "verified",
+                "ts": int(now_ts) if now_ts > 0 else int(time.time()),
+                "exp_id": exp_id,
+                "stance": str(plan.get("stance", "hold")),
+                "move_desc": str(plan.get("move_desc", "")),
+                "based_on_scene_id": str(plan.get("based_on_scene_id", "")),
+                "aired_scenes": aired_sids,
+                "actual_blockings": blk_seq,
+                "actuation_verified": act_ok,
+                "after_majority": str(yosou_summary.get("maj_str", "0/0")),
+                "after_pattern": str(yosou_summary.get("pat_str", "0/0")),
+                "after_pattern_desc": str(yosou_summary.get("pattern_desc", "")),
+                "effect_summary": effect,
+                "predictor_beat_score": 0,
+                "human_rating": "liked" if liked else "unscored",
+            },
+        )
+        verified_ids.add(exp_id)
+        closed_n += 1
+    return closed_n
+
+
+def append_planned_experiment(
+    work_dir: Path,
+    stage_plan: dict,
+    yosou_summary: dict,
+    air_items: list[dict],
+    now_ts: int,
+) -> None:
+    """Records `デ量`'s 1-move hypothesis (`phase=planned`) BEFORE `stage.json` airs."""
+    last_seq = 0
+    last_sid = ""
+    for a in reversed(air_items):
+        sq = int(a.get("scene_seq", 0) or 0)
+        if sq > 0:
+            last_seq = sq
+            last_sid = str(a.get("scene_id", "") or f"sc_{sq:06d}")
+            break
+    _append_jsonl(
+        work_dir / "jikken_kiroku.jsonl",
+        {
+            "phase": "planned",
+            "ts": int(now_ts) if now_ts > 0 else int(time.time()),
+            "exp_id": str(stage_plan.get("exp_id", "")),
+            "row": int(stage_plan.get("row", 0) or 0),
+            "based_on_scene_seq": last_seq,
+            "based_on_scene_id": last_sid,
+            "before_scene_range": list(yosou_summary.get("scene_range") or []),
+            "read_before": {
+                "majority": str(yosou_summary.get("maj_str", "0/0")),
+                "pattern": str(yosou_summary.get("pat_str", "0/0")),
+                "pattern_desc": str(yosou_summary.get("pattern_desc", "未観測")),
+                "hit_scenes": list(yosou_summary.get("hit_scenes") or []),
+            },
+            "stance": str(stage_plan.get("stance", "hold")),
+            "move_desc": str(stage_plan.get("move_desc", "")),
+            "theme": str(stage_plan.get("theme", "")),
+            "blocking": str(stage_plan.get("blocking", "std")),
+            "accent_line": int(stage_plan.get("accent_line", 0) or 0),
+            "accent_blocking": str(stage_plan.get("accent_blocking", "")),
+            "predictor_beat_score": 0,
+            "human_rating": "unscored",
+        },
+    )
+
+
+def summarize_experience_for_deryou(work_dir: Path | None) -> str:
+    """Returns compact experience lines (`前回実験検証` + `好き印レシピ`) from `jikken_kiroku.jsonl`."""
+    if work_dir is None:
+        return ""
+    entries = read_tail_jsonl(work_dir / "jikken_kiroku.jsonl")
+    if not entries:
+        return ""
+    plans_by_id = {str(x.get("exp_id", "")): x for x in entries if x.get("phase") == "planned" and x.get("exp_id")}
+    suki_marks = [x for x in entries if x.get("phase") == "suki_mark"]
+    suki_scenes = {str(x.get("scene_id", "")) for x in suki_marks if x.get("scene_id")}
+    verified = [x for x in entries if x.get("phase") == "verified"]
+
+    lines: list[str] = []
+    if verified:
+        v = verified[-1]
+        eid = str(v.get("exp_id", ""))
+        liked_now = v.get("human_rating") == "liked" or any(
+            sid in suki_scenes for sid in (v.get("aired_scenes") or [])
+        )
+        rate_ja = "好き印★" if liked_now else "未採点"
+        eff_s = _trunc_clean(str(v.get("effect_summary", "")), 78)
+        lines.append(f"・実験経験[{eid}]: {eff_s} (評価={rate_ja})")
+
+    if suki_marks:
+        sm = suki_marks[-1]
+        sid = str(sm.get("scene_id", ""))
+        eid = str(sm.get("exp_id", ""))
+        pl = plans_by_id.get(eid, {})
+        acc_l = int(pl.get("accent_line", 0) or sm.get("line_no", 0) or 0)
+        acc_b = str(pl.get("accent_blocking", "") or sm.get("blocking", "std"))
+        base_b = str(pl.get("blocking", "") or sm.get("blocking", "std"))
+        recipe = f"blocking={base_b};accent={acc_l}:{acc_b}" if acc_l > 0 and acc_b != base_b else f"blocking={acc_b}"
+        note_s = _trunc_clean(str(sm.get("note", "今の好きやわ")), 18)
+        lines.append(f"・おっちゃん好き印レシピ(再試行可): [{sid}] {recipe}「{note_s}」")
+
+    return ("\n".join(lines) + "\n") if lines else ""
+
+
 def sanitize_deryou_zh(raw_text: str) -> tuple[str, str]:
-    """Strips `<think>`, normalizes `q2_0` script-mixing & Hangul, strips `【新絵面】`, and extracts validated `fresh_topic_ja`."""
+    """Strips `<think>`, normalizes `q2_0` script-mixing & Hangul, strips `【実験】`/`【新絵面】`, and extracts `fresh_topic_ja`."""
     s = normalize_q2_glitches(strip_think(raw_text))
     if not s:
         return "", ""
@@ -585,8 +1014,13 @@ def sanitize_deryou_zh(raw_text: str) -> tuple[str, str]:
         line = raw_line.strip()
         if not line:
             continue
-        if STAGE_LINE_RE.match(line):
+        if STAGE_LINE_RE.match(line) or EXP_LINE_RE.match(line):
             continue
+        m_ex_in = INLINE_EXP_RE.search(line)
+        if m_ex_in and m_ex_in.start() > 0:
+            line = line[: m_ex_in.start()].rstrip(" 　。；;，,")
+            if not line:
+                continue
         m_st_in = INLINE_STAGE_RE.search(line)
         if m_st_in and m_st_in.start() > 0:
             line = line[: m_st_in.start()].rstrip(" 　。；;，,")
@@ -1456,13 +1890,15 @@ def build_system_zh(beep_policy: str = "normal") -> str:
             "3. 消音节制：消音非必须；仅高潮自然契合时最多点缀1处任侠词（仅限：落とし前、シノギ、カチコミ、スジを通す）。\n"
         )
     return (
-        "你是深夜自律直播「文心局」总导演兼舞台美术「デ量」。主角为「ぬくみ」（任侠亲分、自称「ワシ」）与「ロボアンカ」（低音机器人，禁行头「ピー。」），你还可设计第3名纯日文即席角色（ゲスト）与程序化基因（gene）登台！\n"
-        "请据实测写4条简体中文批注（220字内）指导「关亡婆」：\n"
-        "1. 诊断：据实测与絵面実測指出节奏、复读或画面固定问题；未提供写「未計測」，标「参考・古い計測」勿当实时变化。\n"
-        "2. 话题与舞台：切换全新切入点（禁重复上轮话题），设计第3句反转及舞台走位/新角色乱入。\n"
+        "你是深夜自律直播「文心局」总导演「デ量」（主角：ぬくみ/ワシ、ロボアンカ，可召纯日文即席ゲスト）。\n"
+        "局内有独立「予想屋」（最多張り屋 vs 周期読み屋）盲猜下一幕构图。被猜中代表已有「型」，打败予想屋得0分——你可以只下一手打破套路(break)，也可以故意保留观众期待的「天丼」(tendon)！\n"
+        "请写3〜4条中文批注（180字内）指导关亡婆：\n"
+        "1. 据实测与予想屋指出节奏或被看穿的型（未提供写未計測，参考・古い計測勿当实时）。\n"
+        "2. 每次只打一手实验（如保持std仅第3句切close，或温存天丼），切换新话题。\n"
         + beep_rule
-        + "勿代写日文台词；末尾两行按序输出：\n"
-        "【新絵面】theme=<kotatsu|cyber|ninkyo|breeze>;blocking=<std|close|wide|swap>;guest=<純日本語2〜8字の新キャラ名|none>;gene=<chip|plug|spirit|round>-<amber|emerald|violet|rose|cyan>-<prongs|halo|pins|ribbon>;mood=<calm|data|sleepy|hype>;prop=<pudding|stove|oden|tea|watt|none>\n"
+        + "勿代写台词；末尾三行输出：\n"
+        "【実験】stance=<break|tendon|hold>;move=<狙う一手>\n"
+        "【新絵面】theme=<kotatsu|cyber|ninkyo|breeze>;blocking=<std|close|wide|swap>;accent=<0または1..4:close|swap|wide>;guest=<純日本語2〜8字|none>;gene=<chip|plug|spirit|round>-<amber|emerald|violet|rose|cyan>-<prongs|halo|pins|ribbon>\n"
         "【新お題】<22字以内の具体的な日本語お題>\n"
         "【安全边界】严禁自伤、暴力、违法药物武器、儿童侵害、色情歧视、隐私或侵权。"
     )
@@ -1517,6 +1953,7 @@ def build_broadcast_report(
     beep_policy: str | None = None,
     new_inbox_count: int | None = None,
     max_total_chars: int = MAX_PROMPT_CHARS,
+    work_dir: Path | None = None,
 ) -> tuple[str, int, int]:
     """Returns `(request_text, latest_ts, window_count)` with `len(system_zh) + len(request_text) <= max_total_chars`."""
     window = air_items[-window_size:] if window_size > 0 else list(air_items)
@@ -1579,11 +2016,15 @@ def build_broadcast_report(
         beep_tail = "消音非必须（仅高潮最多点缀1处『落とし前・シノギ・カチコミ・スジを通す』）。"
 
     footer = (
-        f"\n\n请据以上实测与PDCA结果写4条中文导演批注（220字内）："
-        f"打破对话与画面套路并设计反转；{beep_tail}勿代写日文台词。末尾两行输出：\n"
-        f"【新絵面】theme=<kotatsu|cyber|ninkyo|breeze>;blocking=<std|close|wide|swap>;guest=<純日本語2〜8字の新キャラ名|none>;gene=<chip|plug|spirit|round>-<amber|emerald|violet|rose|cyan>-<prongs|halo|pins|ribbon>;mood=<calm|data|sleepy|hype>;prop=<pudding|stove|oden|tea|watt|none>\n"
+        f"\n\n请据实测与予想屋写3〜4条中文批注（180字内，只打一手实验，打败予想屋0分，天丼温存亦可；{beep_tail}勿代写台词）。末尾三行输出：\n"
+        f"【実験】stance=<break|tendon|hold>;move=<狙う一手>\n"
+        f"【新絵面】theme=<kotatsu|cyber|ninkyo|breeze>;blocking=<std|close|wide|swap>;accent=<0または1..4:close|swap|wide>;guest=<純日本語2〜8字|none>;gene=<chip|plug|spirit|round>-<amber|emerald|violet|rose|cyan>-<prongs|halo|pins|ribbon>\n"
         f"【新お題】<22字以内の具体的な日本語お題>"
     )
+
+    yosou_info = summarize_yosou_kouzu(work_dir)
+    yosou_line = yosou_info["report_line"]
+    exp_lines = summarize_experience_for_deryou(work_dir)
 
     tiers = (
         # (tail_n, sub_cap, cmt_n, cmt_cap, prev_cap, yt_cap, rep_n, rep_cap)
@@ -1592,7 +2033,7 @@ def build_broadcast_report(
         (10, 34, 3, 26, 360, 64, 3, 12),
         (8, 28, 3, 20, 360, 56, 3, 10),
         (6, 24, 2, 18, 360, 48, 2, 10),
-        (4, 20, 1, 16, 220, 40, 2, 8),
+        (4, 20, 1, 16, 180, 40, 2, 8),
     )
 
     rep_phrases = list(
@@ -1639,9 +2080,11 @@ def build_broadcast_report(
         for it in window[-tail_n:]:
             src = str(it.get("source", "?"))[:12]
             st = str(it.get("state", "LIVE"))
+            sid = str(it.get("scene_id", "")).strip()
+            sid_tag = f"{sid}:" if sid else ""
             spk = _trunc_clean(str(it.get("speaker", "")).strip() or "局", 8)
             sub = _trunc_clean(str(it.get("subtitle", "")), sub_cap)
-            t_lines.append(f"- [{src}/{st}] {spk}：{sub}")
+            t_lines.append(f"- [{sid_tag}{src}/{st}] {spk}：{sub}")
 
         vis_themes: collections.Counter[str] = collections.Counter()
         vis_blocks: collections.Counter[str] = collections.Counter()
@@ -1686,6 +2129,8 @@ def build_broadcast_report(
             f"・状態: LIVE={live_n}, 消音BEEP={beep_n}(率{round(beep_rate * 100)}%・方針={eff_policy}), NICE_BOAT={nb_n}\n"
             f"・話者・反復: {spk_str}(連続独白={mono_run}) / 重複={dup_count}, 3gram反復={round(rep_rate * 100)}%, 口調崩れ={round(drift_rate * 100)}%, 中韓漏れ={leaks_n}\n"
             + vis_line
+            + yosou_line
+            + exp_lines
             + f"・YouTube指標: {yt_s}\n"
             f"・視聴者コメント箱(新規{eff_new_inbox}/累計{inbox_total}件・拾い率={pickup_str}): {cmts}\n"
             f"・前回デ量批注: {prev_s}\n"
@@ -2391,6 +2836,11 @@ def _commit_harvested_critique(
         forced_beep_policy=pending_beep_policy or None,
     )
 
+    wdir = zh_path.parent
+    harvest_inbox_suki_marks(wdir, air_items, inbox_path)
+    yosou_now = summarize_yosou_kouzu(wdir)
+    verify_previous_experiments(wdir, air_items, yosou_now, now_ts)
+
     stage_plan = extract_stage_plan(
         raw_answer,
         window=eval_window,
@@ -2400,9 +2850,10 @@ def _commit_harvested_critique(
         kritik_id=directive_v2["kritik_id"],
         ttl_sec=directive_v2["ttl_sec"],
     )
+    append_planned_experiment(wdir, stage_plan, yosou_now, air_items, now_ts)
 
     # Atomic Write Ordering: 1. stage.json -> 2. deryou_zh.txt -> 3. deryou_zh.json -> 4. deryou_state.json
-    write_atomic(zh_path.parent / "stage.json", json.dumps(stage_plan, ensure_ascii=False, indent=2) + "\n")
+    write_atomic(wdir / "stage.json", json.dumps(stage_plan, ensure_ascii=False, indent=2) + "\n")
     write_atomic(zh_path, clean_zh + "\n")
     write_atomic(zh_meta_path, json.dumps(directive_v2, ensure_ascii=False, indent=2) + "\n")
 
@@ -2677,6 +3128,9 @@ def run_tick(
             topic_search_items=post_items if post_items else eval_items,
         )
 
+    harvest_inbox_suki_marks(work_dir, air_items, eff_inbox_path)
+    verify_previous_experiments(work_dir, air_items, summarize_yosou_kouzu(work_dir), now)
+
     beep_policy = determine_beep_policy(cur_metrics, pdca_delta)
     system_zh = build_system_zh(beep_policy)
     now_dt = datetime.datetime.now(JST)
@@ -2697,6 +3151,7 @@ def run_tick(
             beep_policy=beep_policy,
             new_inbox_count=new_inbox_count,
             max_total_chars=MAX_PROMPT_CHARS,
+            work_dir=work_dir,
         )
         assert len(system_zh) + len(req_text) <= MAX_PROMPT_CHARS
         synthetic_row = max(1, int(st.get("last_done_row", 0) or 0) + 1)
@@ -2775,6 +3230,7 @@ def run_tick(
         beep_policy=beep_policy,
         new_inbox_count=new_inbox_count,
         max_total_chars=MAX_PROMPT_CHARS,
+        work_dir=work_dir,
     )
     assert len(system_zh) + len(req_text) <= MAX_PROMPT_CHARS
     all_latest_air_ts = max(latest_air_ts, max((int(x.get("ts", 0) or 0) for x in air_items), default=0))
@@ -2885,27 +3341,77 @@ def run_self_test() -> int:
         assert "过期酸奶" not in clean_bad_top
 
         raw_with_stage = (
-            "1. 画面固定在kotatsu太久，切cyber走近景对决。\n"
-            "【新絵面】theme=cyber;blocking=close;guest=省エネ電球;gene=spirit-cyan-pins;mood=hype;prop=watt\n"
+            "1. 画面固定在kotatsu太久，只打一手：第3句切close。\n"
+            "【実験】stance=break;move=基本stdのまま3言目だけcloseドアップ\n"
+            "【新絵面】theme=cyber;blocking=std;accent=3:close;guest=省エネ電球;gene=spirit-cyan-pins;mood=hype;prop=watt\n"
             "【新お題】深夜の待機電力と電球の反乱"
         )
         cz_stage, ft_stage = sanitize_deryou_zh(raw_with_stage)
-        assert "【新絵面】" not in cz_stage and ft_stage == "深夜の待機電力と電球の反乱"
-        sp_ok = extract_stage_plan(raw_with_stage, now_ts=1796148900, row=4385, kritik_id="mk_test")
-        assert sp_ok["theme"] == "cyber" and sp_ok["blocking"] == "close"
+        assert "【新絵面】" not in cz_stage and "【実験】" not in cz_stage
+        assert ft_stage == "深夜の待機電力と電球の反乱"
+        sp_ok = extract_stage_plan(raw_with_stage, window=[{"scene_id": "sc_000010"}], now_ts=1796148900, row=4385, kritik_id="mk_test")
+        assert sp_ok["stance"] == "break" and sp_ok["exp_id"] == "exp_r4385_sc_000010"
+        assert sp_ok["theme"] == "cyber" and sp_ok["blocking"] == "std"
+        assert sp_ok["accent_line"] == 3 and sp_ok["accent_blocking"] == "close"
         assert sp_ok["guest_name"] == "省エネ電球" and sp_ok["gene"] == "spirit-cyan-pins"
-        assert sp_ok["mood"] == "hype" and sp_ok["prop"] == "watt"
 
-        # Reject Mandarin/beep guest names and auto-rotate stagnant kotatsu theme
+        # Verify 天丼 preservation: stagnant window NEVER blindly rotates behind デ量's back!
         stagnant_win = [{"theme": "kotatsu", "blocking": "std", "motion_pct": 0.8} for _ in range(8)]
-        sp_guard = extract_stage_plan(
-            "1. 调整画面。\n【新絵面】guest=过期酸奶;gene=chip",
+        prev_cyc = {"stage_plan": {"theme": "kotatsu", "blocking": "std", "accent_line": 3, "accent_blocking": "close"}}
+        sp_tendon = extract_stage_plan(
+            "1. 3句目close已经被猜中，但观众期待，继续天丼温存！\n【実験】stance=tendon;move=3言目closeの型を天丼温存\n【新絵面】guest=过期酸奶",
             window=stagnant_win,
+            active_cycle=prev_cyc,
             now_ts=1796148900,
         )
-        assert sp_guard["guest_name"] == ""
-        assert sp_guard["theme"] == "cyber", f"stagnant kotatsu must rotate: {sp_guard}"
-        assert sp_guard["blocking"] == "close", f"low motion std must rotate: {sp_guard}"
+        assert sp_tendon["guest_name"] == ""
+        assert sp_tendon["stance"] == "tendon"
+        assert sp_tendon["theme"] == "kotatsu" and sp_tendon["blocking"] == "std"
+        assert sp_tendon["accent_line"] == 3 and sp_tendon["accent_blocking"] == "close"
+
+        # Verify yosou_kouzu summary + jikken_kiroku causal ledger + 0 predictor score + 今の好きやわ bookmark
+        exp_dir = root / "exp_ledger_test"
+        exp_dir.mkdir(parents=True, exist_ok=True)
+        for seq in range(1, 7):
+            _append_jsonl(
+                exp_dir / "yosou_kouzu.jsonl",
+                {
+                    "kind": "grade",
+                    "target_scene_seq": seq,
+                    "target_scene_id": f"sc_{seq:06d}",
+                    "verdict": "scored",
+                    "majority_pred": "std",
+                    "majority_hit": (seq % 3 != 0),
+                    "pattern_pred": "close" if seq % 3 == 0 else "std",
+                    "pattern_hit": True,
+                    "pattern_rule": "period_3",
+                    "pattern_desc": "3拍周期(std→std→close)",
+                },
+            )
+        ys = summarize_yosou_kouzu(exp_dir)
+        assert ys["maj_str"] == "4/6" and ys["pat_str"] == "6/6" and "3拍周期" in ys["report_line"]
+        seed_air = [
+            {"ts": 100 + i, "scene_seq": i, "scene_id": f"sc_{i:06d}", "state": "LIVE", "speaker": "ぬくみ", "subtitle": "テスト", "blocking": "close" if i % 3 == 0 else "std", "line_no": ((i - 1) % 3) + 1}
+            for i in range(1, 7)
+        ]
+        append_planned_experiment(exp_dir, sp_ok, ys, seed_air, now_ts=200)
+        post_air = seed_air + [
+            {"ts": 210, "scene_seq": 7, "scene_id": "sc_000007", "exp_id": sp_ok["exp_id"], "line_no": 1, "state": "LIVE", "speaker": "ぬくみ", "subtitle": "1言目", "blocking": "std"},
+            {"ts": 214, "scene_seq": 8, "scene_id": "sc_000008", "exp_id": sp_ok["exp_id"], "line_no": 2, "state": "LIVE", "speaker": "ロボアンカ", "subtitle": "2言目", "blocking": "std"},
+            {"ts": 218, "scene_seq": 9, "scene_id": "sc_000009", "exp_id": sp_ok["exp_id"], "line_no": 3, "state": "LIVE", "speaker": "ぬくみ", "subtitle": "3言目ドアップ", "blocking": "close"},
+        ]
+        (exp_dir / "air_log.jsonl").write_text("\n".join(json.dumps(x, ensure_ascii=False) for x in post_air) + "\n", encoding="utf-8")
+        mk = mark_suki_manual(exp_dir, "sc_000009", "今の好きやわ")
+        assert mk["suki_marked"] is True and mk["scene_id"] == "sc_000009"
+        closed = verify_previous_experiments(exp_dir, post_air, ys, now_ts=230)
+        assert closed == 1
+        kiroku_items = read_tail_jsonl(exp_dir / "jikken_kiroku.jsonl")
+        ver_item = [x for x in kiroku_items if x.get("phase") == "verified"][0]
+        assert ver_item["actuation_verified"] is True
+        assert ver_item["predictor_beat_score"] == 0
+        assert ver_item["human_rating"] == "liked"
+        exp_txt = summarize_experience_for_deryou(exp_dir)
+        assert "好き印★" in exp_txt and "sc_000009" in exp_txt and "今の好きやわ" in exp_txt
 
         now_probe = 1796148900
         stale_karada = parse_karada_yt_summary(
@@ -3461,6 +3967,8 @@ def main() -> int:
     ap.add_argument("--lock-path", default=None)
     ap.add_argument("--tick", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--mark-suki", nargs="?", const="latest", default=None)
+    ap.add_argument("--suki-note", default="今の好きやわ")
     ap.add_argument("--self-test", action="store_true")
     args = ap.parse_args()
 
@@ -3469,6 +3977,11 @@ def main() -> int:
 
     work_dir = Path(args.work).expanduser()
     inbox_path = Path(args.inbox).expanduser()
+
+    if args.mark_suki is not None:
+        res_mark = mark_suki_manual(work_dir, scene_id=str(args.mark_suki), note=str(args.suki_note))
+        print(json.dumps(res_mark, ensure_ascii=False), flush=True)
+        return 0 if res_mark.get("suki_marked") else 1
 
     if args.dry_run:
         st = upgrade_state_v2(load_json_safe(work_dir / "deryou_state.json"), work_dir)
@@ -3501,6 +4014,7 @@ def main() -> int:
             beep_policy=beep_pol,
             new_inbox_count=new_inbox_count,
             max_total_chars=MAX_PROMPT_CHARS,
+            work_dir=work_dir,
         )
         loopback_base = is_loopback_url(args.sheets_api_base or os.environ.get("MINI_SHEETS_API_BASE"))
         has_cred = bool(args.access_token) or loopback_base or (

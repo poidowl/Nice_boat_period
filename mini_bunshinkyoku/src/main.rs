@@ -292,10 +292,18 @@ fn json_escape(s: &str) -> String {
     out
 }
 
-fn write_state_json(work_dir: &Path, state: AirState, speaker: &str, subtitle: &str, note: &str) {
+fn write_state_json(
+    work_dir: &Path,
+    state: AirState,
+    scene_id: &str,
+    speaker: &str,
+    subtitle: &str,
+    note: &str,
+) {
     let body = format!(
-        "{{\"state\":\"{}\",\"speaker\":\"{}\",\"subtitle\":\"{}\",\"note\":\"{}\"}}\n",
+        "{{\"state\":\"{}\",\"scene_id\":\"{}\",\"speaker\":\"{}\",\"subtitle\":\"{}\",\"note\":\"{}\"}}\n",
         state.as_str(),
+        json_escape(scene_id),
         json_escape(speaker),
         json_escape(subtitle),
         json_escape(note)
@@ -309,6 +317,8 @@ struct UtteranceMeta {
     kritik_id: String,
     focus: String,
     topic: String,
+    line_no: u8,
+    exp_id: String,
 }
 
 impl UtteranceMeta {
@@ -318,12 +328,62 @@ impl UtteranceMeta {
             kritik_id: String::new(),
             focus: focus.to_string(),
             topic: topic.to_string(),
+            line_no: 0,
+            exp_id: String::new(),
         }
     }
 }
 
+#[derive(Clone, Debug)]
+struct LastAiredScene {
+    scene_seq: u64,
+    scene_id: String,
+    exp_id: String,
+    speaker: String,
+    subtitle: String,
+    theme: String,
+    blocking: String,
+    line_no: u8,
+}
+
+struct InFlightLog {
+    src_tag: &'static str,
+    state: AirState,
+    speaker: String,
+    subtitle: String,
+    meta: UtteranceMeta,
+    beep_labels: Vec<&'static str>,
+    cue: SceneCue,
+}
+
+fn format_scene_id(seq: u64) -> String {
+    format!("sc_{:06}", seq)
+}
+
+/// Restores monotonic `scene_seq` across restarts from `work/air_log.jsonl`.
+fn load_last_scene_seq(work_dir: &Path) -> u64 {
+    let Ok(raw) = fs::read_to_string(work_dir.join("air_log.jsonl")) else {
+        return 0;
+    };
+    let mut max_seq = 0u64;
+    let mut line_count = 0u64;
+    for line in raw.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        line_count += 1;
+        if let Some(seq) = extract_json_num_field(line, "scene_seq") {
+            let s = seq as u64;
+            if s > max_seq {
+                max_seq = s;
+            }
+        }
+    }
+    max_seq.max(line_count)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn append_air_log(
     work_dir: &Path,
+    scene_seq: u64,
+    aired_ts_ms: u64,
     source: &str,
     state: AirState,
     speaker: &str,
@@ -332,19 +392,30 @@ fn append_air_log(
     beep_labels: &[&str],
     cue: &SceneCue,
     motion_pct: f32,
-) {
+) -> String {
     use std::fs::OpenOptions;
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+    let now_ms_val = if aired_ts_ms > 0 {
+        aired_ts_ms
+    } else {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    };
+    let ts = now_ms_val / 1000;
+    let scene_id = format_scene_id(scene_seq);
     let bw_json: Vec<String> = beep_labels
         .iter()
         .map(|w| format!("\"{}\"", json_escape(w)))
         .collect();
     let line = format!(
-        "{{\"ts\":{},\"source\":\"{}\",\"state\":\"{}\",\"speaker\":\"{}\",\"subtitle\":\"{}\",\"deryou_row\":{},\"kritik_id\":\"{}\",\"focus\":\"{}\",\"topic\":\"{}\",\"beep_words\":[{}],\"theme\":\"{}\",\"mood\":\"{}\",\"prop\":\"{}\",\"blocking\":\"{}\",\"gene\":\"{}\",\"motion_pct\":{:.1}}}\n",
+        "{{\"ts\":{},\"ts_ms\":{},\"scene_seq\":{},\"scene_id\":\"{}\",\"exp_id\":\"{}\",\"line_no\":{},\"source\":\"{}\",\"state\":\"{}\",\"speaker\":\"{}\",\"subtitle\":\"{}\",\"deryou_row\":{},\"kritik_id\":\"{}\",\"focus\":\"{}\",\"topic\":\"{}\",\"beep_words\":[{}],\"theme\":\"{}\",\"mood\":\"{}\",\"prop\":\"{}\",\"blocking\":\"{}\",\"gene\":\"{}\",\"motion_pct\":{:.1}}}\n",
         ts,
+        now_ms_val,
+        scene_seq,
+        json_escape(&scene_id),
+        json_escape(&meta.exp_id),
+        meta.line_no,
         json_escape(source),
         state.as_str(),
         json_escape(speaker),
@@ -368,10 +439,57 @@ fn append_air_log(
     {
         let _ = f.write_all(line.as_bytes());
     }
+    scene_id
 }
 
-fn take_viewer_comment(work_dir: &Path) -> Option<String> {
-    let p = work_dir.join("now.txt");
+fn is_suki_praise(text: &str) -> bool {
+    let t = text.trim();
+    [
+        "今の好き",
+        "いまの好き",
+        "今のすき",
+        "いまのすき",
+        "今のええ",
+        "いまのええ",
+        "今のオモロイ",
+        "今の最高",
+        "ナイス天丼",
+    ]
+    .iter()
+    .any(|kw| t.contains(kw))
+}
+
+fn append_suki_mark(work_dir: &Path, last_scene: &LastAiredScene, note: &str, channel: &str) {
+    use std::fs::OpenOptions;
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let rec = format!(
+        "{{\"phase\":\"suki_mark\",\"ts\":{},\"scene_seq\":{},\"scene_id\":\"{}\",\"exp_id\":\"{}\",\"line_no\":{},\"theme\":\"{}\",\"blocking\":\"{}\",\"speaker\":\"{}\",\"subtitle\":\"{}\",\"channel\":\"{}\",\"note\":\"{}\"}}\n",
+        ts,
+        last_scene.scene_seq,
+        json_escape(&last_scene.scene_id),
+        json_escape(&last_scene.exp_id),
+        last_scene.line_no,
+        json_escape(&last_scene.theme),
+        json_escape(&last_scene.blocking),
+        json_escape(&last_scene.speaker),
+        json_escape(&last_scene.subtitle),
+        json_escape(channel),
+        json_escape(note)
+    );
+    if let Ok(mut f) = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(work_dir.join("jikken_kiroku.jsonl"))
+    {
+        let _ = f.write_all(rec.as_bytes());
+    }
+}
+
+fn take_drop_file(work_dir: &Path, filename: &str) -> Option<String> {
+    let p = work_dir.join(filename);
     let txt = fs::read_to_string(&p).ok()?;
     let trimmed = txt.trim().to_string();
     if trimmed.is_empty() {
@@ -379,6 +497,40 @@ fn take_viewer_comment(work_dir: &Path) -> Option<String> {
     }
     let _ = fs::write(&p, "");
     Some(trimmed)
+}
+
+fn take_viewer_comment(work_dir: &Path) -> Option<String> {
+    take_drop_file(work_dir, "now.txt")
+}
+
+/// Spawns a fault-isolated background runner that invokes the standalone `yosouya_kouzu` binary
+/// passing ONLY `--air-log` and `--out` (never `stage.json` or `work_dir`).
+/// If `yosouya_kouzu` is absent, killed, or crashes, broadcast execution continues uninterrupted.
+fn spawn_yosouya_trigger(repo_dir: PathBuf, work_dir: PathBuf) -> mpsc::SyncSender<()> {
+    let (tx, rx) = mpsc::sync_channel::<()>(1);
+    thread::spawn(move || {
+        let air_log = work_dir.join("air_log.jsonl");
+        let out_log = work_dir.join("yosou_kouzu.jsonl");
+        while rx.recv().is_ok() {
+            let mut candidates = Vec::new();
+            if let Ok(exe) = std::env::current_exe() {
+                if let Some(dir) = exe.parent() {
+                    candidates.push(dir.join("yosouya_kouzu"));
+                }
+            }
+            candidates.push(repo_dir.join("target/release/yosouya_kouzu"));
+            if let Some(bin) = candidates.into_iter().find(|p| p.is_file()) {
+                let _ = Command::new(bin)
+                    .arg("--once")
+                    .arg("--air-log")
+                    .arg(&air_log)
+                    .arg("--out")
+                    .arg(&out_log)
+                    .status();
+            }
+        }
+    });
+    tx
 }
 
 fn decode_chunked_bytes(raw: &[u8]) -> Vec<u8> {
@@ -735,11 +887,18 @@ fn load_stage_plan(repo_dir: &Path, work_dir: &Path) -> StagePlan {
             if ts > 0 && now_sec > ts.saturating_add(ttl) {
                 return StagePlan::default();
             }
+            let accent_line =
+                (extract_json_num_field(&raw, "accent_line").unwrap_or(0.0) as u8).min(8);
             let mut plan = StagePlan {
+                exp_id: extract_json_str_field(&raw, "exp_id").unwrap_or_default(),
+                stance: extract_json_str_field(&raw, "stance").unwrap_or_default(),
                 theme: extract_json_str_field(&raw, "theme").unwrap_or_default(),
                 mood: extract_json_str_field(&raw, "mood").unwrap_or_default(),
                 prop: extract_json_str_field(&raw, "prop").unwrap_or_default(),
                 blocking: extract_json_str_field(&raw, "blocking").unwrap_or_default(),
+                accent_line,
+                accent_blocking: extract_json_str_field(&raw, "accent_blocking")
+                    .unwrap_or_default(),
                 guest_name: String::new(),
                 gene: extract_json_str_field(&raw, "gene").unwrap_or_default(),
             };
@@ -1180,7 +1339,9 @@ fn extract_assistant_content(json_body: &str) -> Option<String> {
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 fn synth_utterance(
+    air_id: u64,
     scripts_dir: &Path,
     work_dir: &Path,
     voices: &VoiceBank,
@@ -1216,6 +1377,7 @@ fn synth_utterance(
         .and_then(|b| SubtitleOverlay::from_pnm_bytes(&b));
 
     Ok(Utterance {
+        air_id,
         state,
         speaker: speaker.to_string(),
         samples,
@@ -1328,6 +1490,8 @@ fn spawn_llm_prefetcher(
                             kritik_id: dir.kritik_id.clone(),
                             focus: focus.to_string(),
                             topic: chosen_topic,
+                            line_no: 0,
+                            exp_id: stage_plan.exp_id.clone(),
                         },
                     };
                     if tx.send(batch).is_err() {
@@ -1407,6 +1571,8 @@ fn spawn_comment_worker(
                             kritik_id: cur_dir.kritik_id.clone(),
                             focus: "comment_reply".into(),
                             topic: truncate_chars(&subtitle, 24),
+                            line_no: 0,
+                            exp_id: String::new(),
                         },
                     };
                     let _ = rep_tx.send(batch);
@@ -1423,6 +1589,8 @@ fn spawn_comment_worker(
                         kritik_id: cur_dir.kritik_id.clone(),
                         focus: "comment_fallback".into(),
                         topic: truncate_chars(&subtitle, 24),
+                        line_no: 0,
+                        exp_id: String::new(),
                     },
                 };
                 let _ = rep_tx.send(batch);
@@ -1433,6 +1601,8 @@ fn spawn_comment_worker(
 }
 
 fn main() {
+    use std::collections::HashMap;
+
     let cfg = match parse_args() {
         Ok(c) => c,
         Err(e) => {
@@ -1441,6 +1611,13 @@ fn main() {
         }
     };
     let _ = fs::create_dir_all(&cfg.work_dir);
+    let mut scene_seq = load_last_scene_seq(&cfg.work_dir);
+    let yosouya_tx = spawn_yosouya_trigger(cfg.repo_dir.clone(), cfg.work_dir.clone());
+    if scene_seq > 0 {
+        // Pre-seal next scene prediction across restarts if air_log already has history
+        let _ = yosouya_tx.try_send(());
+    }
+
     let mut engine = AirEngine::spawn(cfg.target.clone(), cfg.sw_encode, cfg.realtime)
         .unwrap_or_else(|e| {
             eprintln!("[mini_bunshinkyoku] failed to start AirEngine: {}", e);
@@ -1500,10 +1677,59 @@ fn main() {
 
     let mut pending: VecDeque<(String, String, InputSource, &'static str, UtteranceMeta)> =
         VecDeque::new();
+    let mut next_air_id = 1u64;
+    let mut in_flight_logs: HashMap<u64, InFlightLog> = HashMap::new();
+    let mut last_aired: Option<LastAiredScene> = None;
     let cooldown = Duration::from_secs(cfg.auto_recover_sec.max(2));
     let started = Instant::now();
 
     loop {
+        // Harvest utterances that ACTUALLY started playing on air and notify yosouya_kouzu
+        for (aid, aired_ts_ms, motion_pct) in engine.drain_aired() {
+            if let Some(item) = in_flight_logs.remove(&aid) {
+                scene_seq = scene_seq.saturating_add(1);
+                let sid = append_air_log(
+                    &cfg.work_dir,
+                    scene_seq,
+                    aired_ts_ms,
+                    item.src_tag,
+                    item.state,
+                    &item.speaker,
+                    &item.subtitle,
+                    &item.meta,
+                    &item.beep_labels,
+                    &item.cue,
+                    motion_pct,
+                );
+                write_state_json(
+                    &cfg.work_dir,
+                    item.state,
+                    &sid,
+                    &item.speaker,
+                    &item.subtitle,
+                    "on_air",
+                );
+                last_aired = Some(LastAiredScene {
+                    scene_seq,
+                    scene_id: sid,
+                    exp_id: item.meta.exp_id.clone(),
+                    speaker: item.speaker,
+                    subtitle: item.subtitle,
+                    theme: item.cue.theme.as_str().to_string(),
+                    blocking: item.cue.blocking.as_str().to_string(),
+                    line_no: item.meta.line_no,
+                });
+                let _ = yosouya_tx.try_send(());
+            }
+        }
+
+        // Check explicit `work/suki.txt` bookmark drop-file ("今の好きやわ")
+        if let Some(suki_note) = take_drop_file(&cfg.work_dir, "suki.txt") {
+            if let Some(ref sc) = last_aired {
+                append_suki_mark(&cfg.work_dir, sc, &suki_note, "suki_txt");
+            }
+        }
+
         if let Some(limit_sec) = cfg.duration_sec {
             if started.elapsed().as_secs() >= limit_sec {
                 break;
@@ -1520,24 +1746,30 @@ fn main() {
             let (mode, reason) = engine.current_mode();
             if mode != AirState::NiceBoat || reason.as_deref() != Some("manual_stop_file") {
                 pending.clear();
+                in_flight_logs.clear();
                 while comment_rep_rx.try_recv().is_ok() {}
                 engine.trigger_nice_boat("manual_stop_file");
-                write_state_json(&cfg.work_dir, AirState::NiceBoat, "", "", "manual_stop_file");
+                write_state_json(&cfg.work_dir, AirState::NiceBoat, "", "", "", "manual_stop_file");
             }
         } else if engine.recover_if_reason("manual_stop_file") {
-            write_state_json(&cfg.work_dir, AirState::Live, "", "", "resumed_after_stop");
+            write_state_json(&cfg.work_dir, AirState::Live, "", "", "", "resumed_after_stop");
         } else if let Some(prev_reason) = engine.recover_after_cooldown(cooldown) {
             eprintln!(
                 "[mini_bunshinkyoku] auto-recovered from NICE_BOAT ({})",
                 prev_reason
             );
-            write_state_json(&cfg.work_dir, AirState::Live, "", "", "auto_recovered");
+            write_state_json(&cfg.work_dir, AirState::Live, "", "", "", "auto_recovered");
         }
 
         let (mode, _) = engine.current_mode();
         if mode != AirState::NiceBoat {
-            // Non-blocking intake of viewer comments -> async comment worker
+            // Non-blocking intake of viewer comments -> suki bookmark check + async comment worker
             if let Some(raw_comment) = take_viewer_comment(&cfg.work_dir) {
+                if is_suki_praise(&raw_comment) {
+                    if let Some(ref sc) = last_aired {
+                        append_suki_mark(&cfg.work_dir, sc, &raw_comment, "viewer_comment");
+                    }
+                }
                 match inspect_event("視聴者", &raw_comment, InputSource::ViewerComment) {
                     GateOutcome::SilentDrop { reason } => {
                         eprintln!("[fuse] viewer comment silently dropped: {}", reason);
@@ -1558,6 +1790,8 @@ fn main() {
                                 kritik_id: cur_dir.kritik_id.clone(),
                                 focus: "comment_fallback".into(),
                                 topic: truncate_chars(&subtitle, 24),
+                                line_no: 1,
+                                exp_id: String::new(),
                             };
                             pending.push_back((
                                 "ぬくみ".into(),
@@ -1575,20 +1809,17 @@ fn main() {
             if engine.queued_len() < 1 {
                 if pending.is_empty() {
                     if let Ok(c_batch) = comment_rep_rx.try_recv() {
-                        for (s, r) in c_batch.lines {
-                            pending.push_back((
-                                s,
-                                r,
-                                InputSource::Skit,
-                                c_batch.src_tag,
-                                c_batch.meta.clone(),
-                            ));
+                        for (idx, (s, r)) in c_batch.lines.into_iter().enumerate() {
+                            let mut m = c_batch.meta.clone();
+                            m.line_no = (idx + 1).min(8) as u8;
+                            pending.push_back((s, r, InputSource::Skit, c_batch.src_tag, m));
                         }
                     }
                 }
 
                 if pending.is_empty() {
                     let cur_dir = load_deryou_directive(&cfg.repo_dir, &cfg.work_dir);
+                    let cur_stage = load_stage_plan(&cfg.repo_dir, &cfg.work_dir);
                     let force_shelf = shelf.is_some()
                         && cur_dir.shelf_interleave_every > 0
                         && feedback.lock().unwrap().llm_beats_since_shelf
@@ -1597,7 +1828,6 @@ fn main() {
                     if !force_shelf {
                         if let Some(ref rx) = llm_prefetch_rx {
                             while let Ok(batch) = rx.try_recv() {
-                                // Flush stale prefetched beat if a newer デ量 row arrived
                                 if cur_dir.row > 0
                                     && batch.meta.deryou_row > 0
                                     && batch.meta.deryou_row != cur_dir.row
@@ -1611,14 +1841,13 @@ fn main() {
                                         fb.deryou_beats_consumed += 1;
                                     }
                                 }
-                                for (s, r) in batch.lines {
-                                    pending.push_back((
-                                        s,
-                                        r,
-                                        InputSource::Skit,
-                                        "llm",
-                                        batch.meta.clone(),
-                                    ));
+                                for (idx, (s, r)) in batch.lines.into_iter().enumerate() {
+                                    let mut m = batch.meta.clone();
+                                    m.line_no = (idx + 1).min(8) as u8;
+                                    if m.exp_id.is_empty() {
+                                        m.exp_id = cur_stage.exp_id.clone();
+                                    }
+                                    pending.push_back((s, r, InputSource::Skit, "llm", m));
                                 }
                                 break;
                             }
@@ -1639,14 +1868,11 @@ fn main() {
                                 let mut meta = UtteranceMeta::empty("shelf", &skit.id);
                                 meta.deryou_row = cur_dir.row;
                                 meta.kritik_id = cur_dir.kritik_id.clone();
-                                for (s, r) in skit.lines {
-                                    pending.push_back((
-                                        s,
-                                        r,
-                                        InputSource::Skit,
-                                        "shelf",
-                                        meta.clone(),
-                                    ));
+                                meta.exp_id = cur_stage.exp_id.clone();
+                                for (idx, (s, r)) in skit.lines.into_iter().enumerate() {
+                                    let mut m = meta.clone();
+                                    m.line_no = (idx + 1).min(8) as u8;
+                                    pending.push_back((s, r, InputSource::Skit, "shelf", m));
                                 }
                             }
                         } else if let Ok(sh) = SkitShelf::load_dirs(&shelf_dirs) {
@@ -1655,7 +1881,7 @@ fn main() {
                     }
                 }
 
-                if let Some((spk, raw_line, src, src_tag, meta)) = pending.pop_front() {
+                if let Some((spk, raw_line, src, src_tag, mut meta)) = pending.pop_front() {
                     match inspect_event(&spk, &raw_line, src) {
                         GateOutcome::SilentDrop { reason } => {
                             eprintln!("[fuse] dropped line: {}", reason);
@@ -1663,10 +1889,13 @@ fn main() {
                         GateOutcome::TriggerNiceBoat { reason } => {
                             eprintln!("[fuse] EMERGENCY NICE_BOAT: {}", reason);
                             pending.clear();
+                            in_flight_logs.clear();
                             engine.trigger_nice_boat(&reason);
-                            write_state_json(&cfg.work_dir, AirState::NiceBoat, "", "", &reason);
-                            append_air_log(
+                            scene_seq = scene_seq.saturating_add(1);
+                            let sid = append_air_log(
                                 &cfg.work_dir,
+                                scene_seq,
+                                0,
                                 src_tag,
                                 AirState::NiceBoat,
                                 "",
@@ -1676,6 +1905,8 @@ fn main() {
                                 &SceneCue::default(),
                                 engine.last_motion_pct(),
                             );
+                            write_state_json(&cfg.work_dir, AirState::NiceBoat, &sid, "", "", &reason);
+                            let _ = yosouya_tx.try_send(());
                         }
                         GateOutcome::Speak {
                             state,
@@ -1685,7 +1916,6 @@ fn main() {
                             beep_readings,
                             beep_labels,
                         } => {
-                            // Runtime safety gate: if LLM beat hits BEEP during suppress/cooldown, drop it cleanly
                             if src_tag == "llm" && state == AirState::Beep {
                                 let cur_dir = load_deryou_directive(&cfg.repo_dir, &cfg.work_dir);
                                 let live_gap = feedback.lock().unwrap().live_since_last_beep;
@@ -1700,8 +1930,20 @@ fn main() {
                             let work_v = cfg.work_dir.join("voices.json");
                             let voices = VoiceBank::load_layered(&[&repo_v_ex, &repo_v, &work_v]);
                             let stage_plan = load_stage_plan(&cfg.repo_dir, &cfg.work_dir);
-                            let cue = SceneCue::infer_with_plan(&speaker, &subtitle, state, &stage_plan);
+                            if meta.exp_id.is_empty() && !stage_plan.exp_id.is_empty() {
+                                meta.exp_id = stage_plan.exp_id.clone();
+                            }
+                            let cue = SceneCue::infer_with_plan_at_line(
+                                &speaker,
+                                &subtitle,
+                                state,
+                                &stage_plan,
+                                meta.line_no,
+                            );
+                            let air_id = next_air_id;
+                            next_air_id = next_air_id.saturating_add(1);
                             match synth_utterance(
+                                air_id,
                                 &cfg.scripts_dir,
                                 &cfg.work_dir,
                                 &voices,
@@ -1723,23 +1965,17 @@ fn main() {
                                                 fb.live_since_last_beep.saturating_add(1);
                                         }
                                     }
-                                    write_state_json(
-                                        &cfg.work_dir,
-                                        state,
-                                        &speaker,
-                                        &subtitle,
-                                        "on_air",
-                                    );
-                                    append_air_log(
-                                        &cfg.work_dir,
-                                        src_tag,
-                                        state,
-                                        &speaker,
-                                        &subtitle,
-                                        &meta,
-                                        &beep_labels,
-                                        &cue,
-                                        engine.last_motion_pct(),
+                                    in_flight_logs.insert(
+                                        air_id,
+                                        InFlightLog {
+                                            src_tag,
+                                            state,
+                                            speaker,
+                                            subtitle,
+                                            meta,
+                                            beep_labels,
+                                            cue,
+                                        },
                                     );
                                     engine.enqueue(utt);
                                 }
@@ -1755,7 +1991,28 @@ fn main() {
                 }
             }
         }
-        thread::sleep(Duration::from_millis(30));
+        let sleep_ms = if cfg.realtime { 25 } else { 4 };
+        thread::sleep(Duration::from_millis(sleep_ms));
+    }
+
+    for (aid, aired_ts_ms, motion_pct) in engine.drain_aired() {
+        if let Some(item) = in_flight_logs.remove(&aid) {
+            scene_seq = scene_seq.saturating_add(1);
+            let _ = append_air_log(
+                &cfg.work_dir,
+                scene_seq,
+                aired_ts_ms,
+                item.src_tag,
+                item.state,
+                &item.speaker,
+                &item.subtitle,
+                &item.meta,
+                &item.beep_labels,
+                &item.cue,
+                motion_pct,
+            );
+            let _ = yosouya_tx.try_send(());
+        }
     }
 
     engine.shutdown();

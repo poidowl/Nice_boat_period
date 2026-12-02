@@ -9,7 +9,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::audio::{chunk_mouth_open, SAMPLE_RATE};
 use crate::fuse::AirState;
@@ -20,6 +20,7 @@ use crate::stage::{SceneCue, StageWorld, SubtitleOverlay, FPS, FRAME_BYTES, HEIG
 pub const SAMPLES_PER_FRAME: usize = (SAMPLE_RATE / FPS) as usize; // 800 samples @ 24 kHz / 30 fps
 
 pub struct Utterance {
+    pub air_id: u64,
     pub state: AirState,
     pub speaker: String,
     pub samples: Vec<i16>,
@@ -46,6 +47,7 @@ struct SharedQueue {
     nice_boat_since: Option<Instant>,
     queue: VecDeque<Utterance>,
     current: Option<ActiveClip>,
+    aired_events: VecDeque<(u64, u64, f32)>,
     last_motion_pct: f32,
     stop_stream: bool,
 }
@@ -205,6 +207,7 @@ impl AirEngine {
             nice_boat_since: None,
             queue: VecDeque::new(),
             current: None,
+            aired_events: VecDeque::new(),
             last_motion_pct: 0.0,
             stop_stream: false,
         }));
@@ -227,6 +230,15 @@ impl AirEngine {
                     } else {
                         if st.current.is_none() {
                             if let Some(next_utt) = st.queue.pop_front() {
+                                let ts_ms = SystemTime::now()
+                                    .duration_since(UNIX_EPOCH)
+                                    .map(|d| d.as_millis() as u64)
+                                    .unwrap_or(0);
+                                let motion_now = st.last_motion_pct;
+                                if next_utt.air_id > 0 {
+                                    st.aired_events
+                                        .push_back((next_utt.air_id, ts_ms, motion_now));
+                                }
                                 let pad = next_utt.post_pad_frames;
                                 st.current = Some(ActiveClip {
                                     utt: next_utt,
@@ -329,6 +341,11 @@ impl AirEngine {
         if st.mode != AirState::NiceBoat {
             st.queue.push_back(utt);
         }
+    }
+
+    pub fn drain_aired(&self) -> Vec<(u64, u64, f32)> {
+        let mut st = self.shared.lock().unwrap();
+        st.aired_events.drain(..).collect()
     }
 
     pub fn last_motion_pct(&self) -> f32 {
