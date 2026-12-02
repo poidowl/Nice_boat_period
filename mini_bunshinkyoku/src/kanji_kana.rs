@@ -2,7 +2,9 @@
 //!
 //! - Pre-normalizes station beep words (`落とし前` -> `おとしまえ`, `スジを通す` -> `すじをとおす`, etc.)
 //!   so mora-span beep splicing never misses when kanji appears on the reading side.
-//! - Converts ASCII numbers (`0..=99999`) into Japanese hiragana readings (`37` -> `さんじゅうなな`).
+//! - Converts ASCII/fullwidth numbers (`0..=99999`), thousands commas (`17,502`), and decimal
+//!   points sandwiched between digits (`0.01W` -> `ぜろてんぜろいちわっと`, `3.14` -> `さんてんいちよん`)
+//!   while preserving non-decimal periods (`37.`) as sentence pauses.
 //! - On macOS, uses OS-native `CoreFoundation.framework` (`CFStringTokenizer` + `Latin-Hiragana`)
 //!   selectively on tokens containing CJK ideographs, preserving particles (`は`/`を`/`へ`) and punctuation.
 
@@ -85,9 +87,14 @@ pub fn to_spoken_hiragana(input: &str) -> String {
         .replace("SNS", "えすえぬえす")
         .replace("BGM", "びーじーえむ")
         .replace("LLM", "えるえるえむ")
+        .replace("GHz", "ぎがへるつ")
+        .replace("MHz", "めがへるつ")
+        .replace("kHz", "きろへるつ")
         .replace("Hz", "へるつ")
+        .replace("TB", "てらばいと")
         .replace("GB", "ぎがばいと")
         .replace("MB", "めがばいと")
+        .replace("KB", "きろばいと")
         .replace("AI", "えーあい")
         .replace("MV", "えむぶい")
         .replace("TV", "てれび")
@@ -204,8 +211,36 @@ fn small_int_to_kana(mut n: u64) -> String {
     out
 }
 
+fn is_thousands_comma(raw: &[char], idx: usize) -> bool {
+    if raw[idx] != ',' || idx == 0 || idx + 3 >= raw.len() {
+        return false;
+    }
+    if !(raw[idx + 1].is_ascii_digit()
+        && raw[idx + 2].is_ascii_digit()
+        && raw[idx + 3].is_ascii_digit())
+    {
+        return false;
+    }
+    if raw.get(idx + 4).map_or(false, |c| c.is_ascii_digit()) {
+        return false;
+    }
+    let mut back = idx;
+    let mut pre_digits = 0usize;
+    while back > 0 && raw[back - 1].is_ascii_digit() {
+        back -= 1;
+        pre_digits += 1;
+    }
+    if !(1..=3).contains(&pre_digits) {
+        return false;
+    }
+    if back > 0 && matches!(raw[back - 1], '.' | '．') {
+        return false;
+    }
+    true
+}
+
 fn expand_ascii_numbers(s: &str) -> String {
-    let normalized: String = s
+    let norm_chars: Vec<char> = s
         .chars()
         .map(|c| {
             if ('０'..='９').contains(&c) {
@@ -216,8 +251,14 @@ fn expand_ascii_numbers(s: &str) -> String {
         })
         .collect();
 
-    let chars: Vec<char> = normalized.chars().collect();
-    let mut out = String::with_capacity(normalized.len());
+    let mut chars = Vec::with_capacity(norm_chars.len());
+    for idx in 0..norm_chars.len() {
+        if !is_thousands_comma(&norm_chars, idx) {
+            chars.push(norm_chars[idx]);
+        }
+    }
+
+    let mut out = String::with_capacity(chars.len() * 2);
     let mut i = 0usize;
     while i < chars.len() {
         if chars[i].is_ascii_digit() {
@@ -227,14 +268,56 @@ fn expand_ascii_numbers(s: &str) -> String {
             }
             let len = i - start;
             let slice: String = chars[start..i].iter().collect();
-            if len <= 5 {
+            let mut emitted_int = false;
+            if len <= 5 && (len == 1 || !slice.starts_with('0')) {
                 if let Ok(val) = slice.parse::<u64>() {
                     out.push_str(&small_int_to_kana(val));
-                    continue;
+                    emitted_int = true;
                 }
             }
-            for ch in slice.chars() {
-                out.push_str(digit_kana((ch as u32) - ('0' as u32)));
+            if !emitted_int {
+                for ch in slice.chars() {
+                    out.push_str(digit_kana((ch as u32) - ('0' as u32)));
+                }
+            }
+
+            // Period (`.` or `．`) sandwiched between digits is a decimal point (or version dot),
+            // never a sentence pause (`。`). Read `"てん"` + fractional digits one-by-one.
+            while i + 1 < chars.len()
+                && matches!(chars[i], '.' | '．')
+                && chars[i + 1].is_ascii_digit()
+            {
+                out.push_str("てん");
+                i += 1;
+                while i < chars.len() && chars[i].is_ascii_digit() {
+                    out.push_str(digit_kana((chars[i] as u32) - ('0' as u32)));
+                    i += 1;
+                }
+            }
+
+            // Trailing wattage unit immediately after a number (`0.01W`, `0.5kW`, `10mW`),
+            // guarded so English words (`Wi-Fi`, `Web`) and lowercase slang (`100w`) are untouched.
+            let is_word_cont = |c: &char| c.is_ascii_alphabetic() || matches!(c, 'Ｗ' | 'ｗ');
+            if i + 1 < chars.len()
+                && matches!(chars[i], 'k' | 'K')
+                && matches!(chars[i + 1], 'W' | 'Ｗ')
+                && !chars.get(i + 2).map_or(false, is_word_cont)
+            {
+                out.push_str("きろわっと");
+                i += 2;
+            } else if i + 1 < chars.len()
+                && chars[i] == 'm'
+                && matches!(chars[i + 1], 'W' | 'Ｗ')
+                && !chars.get(i + 2).map_or(false, is_word_cont)
+            {
+                out.push_str("みりわっと");
+                i += 2;
+            } else if i < chars.len()
+                && matches!(chars[i], 'W' | 'Ｗ')
+                && !chars.get(i + 1).map_or(false, is_word_cont)
+            {
+                out.push_str("わっと");
+                i += 1;
             }
         } else {
             out.push(chars[i]);
@@ -483,6 +566,34 @@ mod tests {
         );
         let (_, _, ranges) = crate::kuda::synth_utterance_pcm(&row4367, &opts, &["すじをとおし"])
             .expect("Row 4367 should align cleanly in kuda");
+        assert_eq!(ranges.len(), 1);
+        assert!(ranges[0].1 > ranges[0].0);
+    }
+
+    #[test]
+    fn converts_decimal_points_fractional_zeros_units_and_keeps_sentence_periods() {
+        assert_eq!(to_spoken_hiragana("0.01W"), "ぜろてんぜろいちわっと");
+        assert_eq!(to_spoken_hiragana("0.5kW"), "ぜろてんごきろわっと");
+        assert_eq!(to_spoken_hiragana("3.14%"), "さんてんいちよんぱーせんと");
+        assert_eq!(to_spoken_hiragana("18.2℃"), "じゅうはちてんにど");
+        assert_eq!(to_spoken_hiragana("０．０５"), "ぜろてんぜろご");
+        assert_eq!(to_spoken_hiragana("6.2.1"), "ろくてんにてんいち");
+        assert_eq!(to_spoken_hiragana("17,502"), "いちまんななせんごひゃくに");
+        assert_eq!(to_spoken_hiragana("1,200.5W"), "せんにひゃくてんごわっと");
+        // Non-decimal periods (not sandwiched between digits) stay untouched as sentence pauses.
+        assert_eq!(to_spoken_hiragana("37."), "さんじゅうなな.");
+        assert_eq!(to_spoken_hiragana("...3"), "...さん");
+        // Lowercase net-slang `w` after digits is not misread as Watt.
+        assert_eq!(to_spoken_hiragana("100w"), "ひゃくw");
+
+        let opts = crate::kuda::default_speaker_options("ロボアンカ");
+        let hira = to_spoken_hiragana("0.01Wなのだ。");
+        assert_eq!(hira, "ぜろてんぜろいちわっとなのだ。");
+        let (sr, pcm, ranges) =
+            crate::kuda::synth_utterance_pcm(&hira, &opts, &["ぜろてんぜろいちわっと"])
+                .expect("decimal reading must synthesize without sentence-pause split in kuda");
+        assert_eq!(sr, 24_000);
+        assert!(!pcm.is_empty());
         assert_eq!(ranges.len(), 1);
         assert!(ranges[0].1 > ranges[0].0);
     }
