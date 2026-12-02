@@ -329,6 +329,7 @@ struct UtteranceMeta {
     exp_id: String,
     fact_status: FactStatus,
     measured_ts: u64,
+    english: String,
 }
 
 impl UtteranceMeta {
@@ -342,6 +343,7 @@ impl UtteranceMeta {
             exp_id: String::new(),
             fact_status: FactStatus::None,
             measured_ts: 0,
+            english: String::new(),
         }
     }
 }
@@ -1652,6 +1654,7 @@ fn synth_utterance(
     subtitle: &str,
     spoken_kana: &str,
     beep_readings: &[&'static str],
+    english: &str,
     cue: SceneCue,
 ) -> Result<Utterance, String> {
     let opts = voices.options_for_with_gene(speaker, &cue.gene_spec);
@@ -1678,7 +1681,17 @@ fn synth_utterance(
         ""
     };
     let chunks = flash::plan_flash(display, spoken_kana, &timed.mora_starts_ms, total_ms);
-    let flash_frames = render_flash_frames(scripts_dir, work_dir, speaker, state, note, &chunks, sr);
+    let english_line = flash::english_line(english).unwrap_or_default();
+    let flash_frames = render_flash_frames(
+        scripts_dir,
+        work_dir,
+        speaker,
+        state,
+        note,
+        &english_line,
+        &chunks,
+        sr,
+    );
     let overlay = if flash_frames.is_empty() {
         render_static_subtitle(scripts_dir, work_dir, speaker, subtitle, state)
     } else {
@@ -1703,6 +1716,7 @@ fn render_flash_frames(
     speaker: &str,
     state: AirState,
     note: &str,
+    english: &str,
     chunks: &[flash::FlashChunk],
     sr: u32,
 ) -> Vec<FlashFrame> {
@@ -1718,7 +1732,7 @@ fn render_flash_frames(
     cmd.arg(scripts_dir.join("render_sub_pgm.py"))
         .arg("--flash")
         .arg(&dir)
-        .args([speaker, state.as_str(), note]);
+        .args([speaker, state.as_str(), note, english]);
     for c in chunks {
         cmd.arg(&c.text);
     }
@@ -2391,6 +2405,7 @@ fn main() {
                                 for (idx, (s, r)) in skit.lines.into_iter().enumerate() {
                                     let mut m = meta.clone();
                                     m.line_no = (idx + 1).min(8) as u8;
+                                    m.english = skit.english.get(idx).cloned().unwrap_or_default();
                                     pending.push_back((s, r, InputSource::Skit, "shelf", m));
                                 }
                             }
@@ -2476,6 +2491,7 @@ fn main() {
                                 &subtitle,
                                 &spoken_kana,
                                 &beep_readings,
+                                &meta.english,
                                 cue.clone(),
                             ) {
                                 Ok(utt) => {

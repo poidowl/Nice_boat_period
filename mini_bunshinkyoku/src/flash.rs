@@ -12,6 +12,30 @@ pub struct FlashChunk {
     pub start_ms: u32,
 }
 
+/// Stopgap for English lines, which the Japanese fuse does not inspect. Matched per word, case-insensitively.
+const ENGLISH_BLOCKLIST: &[&str] = &[
+    "fuck", "fucking", "shit", "bitch", "asshole", "cunt", "dick", "nigger", "nigga", "faggot", "fag",
+    "retard", "retarded", "nazi", "porn", "rape", "suicide", "kill",
+];
+
+/// Display-ready English line from a skit tail, or `None` when it should not be shown.
+pub fn english_line(raw: &str) -> Option<String> {
+    let collapsed: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() || collapsed.chars().count() > 120 {
+        return None;
+    }
+    if collapsed.chars().any(|c| ('\u{3040}'..='\u{30FF}').contains(&c) || ('\u{4E00}'..='\u{9FFF}').contains(&c)) {
+        return None;
+    }
+    let blocked = collapsed
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .any(|w| ENGLISH_BLOCKLIST.iter().any(|b| w.eq_ignore_ascii_case(b)));
+    if blocked {
+        return None;
+    }
+    Some(collapsed)
+}
+
 fn is_clause_break(c: char) -> bool {
     matches!(c, '、' | '。' | '！' | '？' | '!' | '?' | '\n')
 }
@@ -169,6 +193,16 @@ mod tests {
         let chunks = plan_flash("一、二、三", "いち", &[0, 200, 400, 600], 800);
         assert_eq!(chunks.len(), 3);
         assert!(chunks.windows(2).all(|w| w[0].start_ms <= w[1].start_ms));
+    }
+
+    #[test]
+    fn english_line_keeps_plain_english_and_drops_blocked_or_japanese() {
+        assert_eq!(english_line("  Match   one begins. ").as_deref(), Some("Match one begins."));
+        assert_eq!(english_line(""), None);
+        assert_eq!(english_line("ただいま"), None);
+        assert_eq!(english_line("What the FUCK"), None);
+        assert_eq!(english_line("Skill up").as_deref(), Some("Skill up"));
+        assert_eq!(english_line("Kill count is up"), None);
     }
 
     #[test]
