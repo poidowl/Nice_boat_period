@@ -571,12 +571,12 @@ impl Default for StageWorld {
 impl StageWorld {
     pub fn new() -> Self {
         Self {
-            nukumi_x: 340.0,
+            nukumi_x: band_map(340.0),
             nukumi_y: 312.0,
-            nukumi_scale: 1.0,
-            robo_x: 940.0,
+            nukumi_scale: ACTOR_BAND_SCALE,
+            robo_x: band_map(940.0),
             robo_y: 306.0,
-            robo_scale: 1.0,
+            robo_scale: ACTOR_BAND_SCALE,
             guest_name: String::new(),
             guest_gene_spec: String::new(),
             guest_presence: 0.0,
@@ -738,10 +738,10 @@ impl StageWorld {
 
         self.nukumi_x += (target_nx - self.nukumi_x) * 0.18;
         self.nukumi_y += (target_ny - self.nukumi_y) * 0.18;
-        self.nukumi_scale += (target_ns - self.nukumi_scale) * 0.18;
+        self.nukumi_scale += (target_ns * ACTOR_BAND_SCALE - self.nukumi_scale) * 0.18;
         self.robo_x += (target_rx - self.robo_x) * 0.18;
         self.robo_y += (target_ry - self.robo_y) * 0.18;
-        self.robo_scale += (target_rs - self.robo_scale) * 0.18;
+        self.robo_scale += (target_rs * ACTOR_BAND_SCALE - self.robo_scale) * 0.18;
 
         // 1. Render living themed background + particles + spotlight cone
         render_themed_backdrop(
@@ -768,6 +768,7 @@ impl StageWorld {
             StageTheme::Breeze => [129, 140, 248],
         };
         fill_rect(buf, 0, 468, WIDTH as i32, 4, desk_line, 255);
+        paint_side_columns(buf);
         draw_thinking_columns(buf);
 
         let blink = (frame_idx % 96) >= 92;
@@ -832,7 +833,7 @@ impl StageWorld {
                 buf,
                 640 + if is_guest { shake_x } else { 0 },
                 gy,
-                0.92 + 0.16 * self.guest_presence,
+                (0.92 + 0.16 * self.guest_presence) * ACTOR_BAND_SCALE,
                 &gene,
                 is_guest,
                 blink,
@@ -846,7 +847,7 @@ impl StageWorld {
         if state == AirState::Beep {
             for k in 0..5 {
                 let gy = ((frame_idx * 37 + k * 131) % 440) as i32 + 20;
-                fill_rect(buf, 0, gy, WIDTH as i32, 3, [251, 191, 36], 95);
+                fill_rect(buf, CROP_CENTRE_X - CROP_HALF_W, gy, CROP_HALF_W * 2, 3, [251, 191, 36], 95);
             }
         }
 
@@ -1907,7 +1908,9 @@ fn draw_llm_panel(buf: &mut [u8], panel: &LlmPanelState, frame_idx: u64) {
 /// the wide columns on either side carry the LLM thinking overlay.
 pub const CROP_CENTRE_X: i32 = 640;
 pub const CROP_HALF_W: i32 = 203;
-const BAND_SQUEEZE: f32 = 0.42;
+const BAND_SQUEEZE: f32 = 0.30;
+/// Actors are authored for the full 1280px stage; this shrinks them so their bodies fit the 405px band.
+const ACTOR_BAND_SCALE: f32 = 0.8;
 const THINK_COL_Y0: i32 = 170;
 const THINK_COL_Y1: i32 = 496;
 const THINK_COLS: [(i32, i32); 2] = [(24, 413), (866, 1256)];
@@ -1915,6 +1918,17 @@ const THINK_COLS: [(i32, i32); 2] = [(24, 413), (866, 1256)];
 /// Compresses the stage's authored x-coordinates toward the centre so every actor fits the vertical crop.
 fn band_map(x: f32) -> f32 {
     CROP_CENTRE_X as f32 + (x - CROP_CENTRE_X as f32) * BAND_SQUEEZE
+}
+
+const SIDE_FILL: [u8; 3] = [8, 10, 18];
+
+/// Replaces the wide backdrop outside the vertical crop with a flat fill, so the studio is drawn
+/// only inside the band and the side columns carry just the thinking text.
+fn paint_side_columns(buf: &mut [u8]) {
+    let band_x0 = CROP_CENTRE_X - CROP_HALF_W;
+    let band_x1 = CROP_CENTRE_X + CROP_HALF_W;
+    fill_rect(buf, 0, 0, band_x0, HEIGHT as i32, SIDE_FILL, 255);
+    fill_rect(buf, band_x1, 0, WIDTH as i32 - band_x1, HEIGHT as i32, SIDE_FILL, 255);
 }
 
 static THINKING_OVERLAY: std::sync::OnceLock<std::sync::Mutex<Option<std::sync::Arc<SubtitleOverlay>>>> =
@@ -2089,6 +2103,33 @@ mod tests {
             );
         }
         assert_eq!(band_map(640.0) as i32, 640);
+    }
+
+    #[test]
+    fn side_columns_stay_flat_outside_the_vertical_crop() {
+        for speaker in ["ロボアンカ", "省エネ電球"] {
+            let mut world = StageWorld::new();
+            let mut buf = vec![0u8; FRAME_BYTES];
+            let cue = SceneCue::infer(speaker, "室温センサーは18.2度なのだ。", AirState::Live, "");
+            for frame in 0..90 {
+                world.step_and_render(&mut buf, AirState::Live, frame, speaker, 0.5, &cue, None);
+            }
+            let band_x0 = (CROP_CENTRE_X - CROP_HALF_W) as usize;
+            let band_x1 = (CROP_CENTRE_X + CROP_HALF_W) as usize;
+            for y in 150..700 {
+                for x in (0..band_x0).chain(band_x1..WIDTH) {
+                    let p = (y * WIDTH + x) * 3;
+                    assert_eq!(
+                        buf[p..p + 3],
+                        SIDE_FILL,
+                        "speaker={} side pixel at ({}, {}) not flat",
+                        speaker,
+                        x,
+                        y
+                    );
+                }
+            }
+        }
     }
 
     #[test]
