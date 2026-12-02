@@ -835,6 +835,123 @@ def summarize_mimi_kansa(work_dir: Path | None, window_n: int = 12) -> dict:
     }
 
 
+def load_mimi_scene_map(work_dir: Path | None) -> dict[str, dict]:
+    """Indexes `mimi_kansa.jsonl` (including `.1` backup if rotated) by `scene_id` and `seq:<N>`."""
+    if work_dir is None:
+        return {}
+    out: dict[str, dict] = {}
+    for p in (work_dir / "mimi_kansa.jsonl.1", work_dir / "mimi_kansa.jsonl"):
+        for it in read_tail_jsonl(p):
+            sid = str(it.get("scene_id", "") or "").strip()
+            seq = int(it.get("scene_seq", 0) or 0)
+            if sid:
+                out[sid] = it
+            if seq > 0:
+                out[f"seq:{seq}"] = it
+    return out
+
+
+def format_scene_mimi_badge(air_item: dict, mimi_map: dict[str, dict]) -> tuple[str, str]:
+    """Returns `(scene_id_label, ear_audit_badge)` for an aired utterance (`耳:未監査` when unaudited)."""
+    sid = str(air_item.get("scene_id", "") or "").strip()
+    seq = int(air_item.get("scene_seq", 0) or 0)
+    sid_label = sid if sid else (f"sc_{seq:06d}" if seq > 0 else "sc_未記録")
+    rec = mimi_map.get(sid) if sid else None
+    if rec is None and seq > 0:
+        rec = mimi_map.get(f"seq:{seq}")
+
+    fstat = _infer_fact_status(rec if rec is not None else air_item)
+    fact_sfx = "/実測" if fstat == "measured" else ("/捏造" if fstat == "fabricated" else "")
+
+    if rec is None:
+        return sid_label, f"耳:未監査{fact_sfx}"
+
+    verdict = str(rec.get("verdict", "") or "")
+    if verdict == "skip":
+        return sid_label, "耳:見送り"
+    if verdict == "fault":
+        flist = ",".join(str(f) for f in (rec.get("faults") or [])[:2]) or "fault"
+        return sid_label, f"耳:不備({flist}){fact_sfx}"
+
+    cer = rec.get("cer_pct")
+    cer_s = f"/CER{int(cer)}%" if isinstance(cer, (int, float)) and int(cer) >= 0 else ""
+    return sid_label, f"耳:正常{cer_s}{fact_sfx}"
+
+
+def select_contiguous_exchange(window: list[dict], max_turns: int = 4) -> list[dict]:
+    """Selects one contiguous multi-turn exchange (`2..=max_turns` utterances, preferring live LLM
+    dialogue involving >=2 speakers) so デ量 can critique turn-by-turn conversational pickup."""
+    cap = max(2, int(max_turns))
+    spoken_runs: list[list[dict]] = []
+    cur_run: list[dict] = []
+    for it in window:
+        if str(it.get("state", "LIVE")) != "NICE_BOAT" and strip_factcheck_note(str(it.get("subtitle", ""))).strip():
+            cur_run.append(it)
+        elif cur_run:
+            spoken_runs.append(cur_run)
+            cur_run = []
+    if cur_run:
+        spoken_runs.append(cur_run)
+    if not spoken_runs:
+        return []
+
+    def _norm_spk(x: dict) -> str:
+        s = str(x.get("speaker", "") or "").strip()
+        return "ロボアンカ" if s == "ロボ" else s
+
+    def _latest_two_speaker_slice(seq: list[dict]) -> list[dict] | None:
+        if len(seq) < 2:
+            return None
+        wlen = min(len(seq), cap)
+        for end in range(len(seq), 1, -1):
+            start = max(0, end - wlen)
+            cand = seq[start:end]
+            if len({_norm_spk(x) for x in cand if _norm_spk(x)}) >= 2:
+                return cand
+        return None
+
+    # 1. Prefer latest contiguous `llm` / `comment_reply` beat (respecting `line_no` beat boundaries when present)
+    llm_beats: list[list[dict]] = []
+    for run in spoken_runs:
+        cur_llm: list[dict] = []
+        prev_lno = 0
+        for it in run:
+            src = str(it.get("source", "") or "")
+            if src in ("llm", "comment_reply"):
+                lno = int(it.get("line_no", 0) or 0)
+                if cur_llm and lno > 0 and (lno == 1 or (prev_lno > 0 and lno <= prev_lno)):
+                    llm_beats.append(cur_llm)
+                    cur_llm = [it]
+                else:
+                    cur_llm.append(it)
+                prev_lno = lno
+            elif cur_llm:
+                llm_beats.append(cur_llm)
+                cur_llm = []
+                prev_lno = 0
+        if cur_llm:
+            llm_beats.append(cur_llm)
+
+    for beat in reversed(llm_beats):
+        if len(beat) >= 2 and len({_norm_spk(x) for x in beat if _norm_spk(x)}) >= 2:
+            head = beat[:cap]
+            if len({_norm_spk(x) for x in head if _norm_spk(x)}) >= 2:
+                return head
+            picked = _latest_two_speaker_slice(beat)
+            if picked:
+                return picked
+
+    # 2. Fallback: latest contiguous slice across any spoken run with >=2 speakers
+    for run in reversed(spoken_runs):
+        picked = _latest_two_speaker_slice(run)
+        if picked:
+            return picked
+
+    # 3. Single-speaker edge case: trailing spoken items
+    last_run = spoken_runs[-1]
+    return last_run[-min(len(last_run), cap) :]
+
+
 def _append_jsonl(path: Path, obj: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as f:
@@ -1084,7 +1201,7 @@ def summarize_experience_for_deryou(work_dir: Path | None) -> str:
             sid in suki_scenes for sid in (v.get("aired_scenes") or [])
         )
         rate_ja = "好き印★" if liked_now else "未採点"
-        eff_s = _trunc_clean(str(v.get("effect_summary", "")), 78)
+        eff_s = _trunc_clean(str(v.get("effect_summary", "")), 124)
         lines.append(f"・実験経験[{eid}]: {eff_s} (評価={rate_ja})")
 
     if suki_marks:
@@ -2036,29 +2153,23 @@ def determine_beep_policy(metrics: dict, pdca_delta: dict | None = None) -> str:
 
 def build_system_zh(beep_policy: str = "normal") -> str:
     if beep_policy == "suppress":
-        beep_rule = (
-            "3. 消音禁令：当前BEEP过密或恶化，本轮严禁埋设消音词，要求纯LIVE冷面拆台（严禁提及消音词或伏字）。\n"
-        )
+        beep_rule = "3. 消音禁令：本轮严禁埋设消音词，纯LIVE冷面拆台（严禁提及消音词或伏字）。\n"
     elif beep_policy == "encourage_once":
-        beep_rule = (
-            "3. 消音埋点：近期0消音偏平淡，高潮处自然设计1处任侠词（仅限：落とし前、シノギ、カチコミ、スジを通す）。\n"
-        )
+        beep_rule = "3. 消音埋点：高潮自然设计1处任侠词（仅限：落とし前、シノギ、カチコミ、スジを通す）。\n"
     else:
-        beep_rule = (
-            "3. 消音节制：消音非必须；仅高潮自然契合时最多点缀1处任侠词（仅限：落とし前、シノギ、カチコミ、スジを通す）。\n"
-        )
+        beep_rule = "3. 消音节制：仅高潮自然契合时最多点缀1处（落とし前、シノギ、カチコミ、スジを通す）。\n"
     return (
-        "你是深夜自律直播「文心局」总导演「デ量」（主角：ぬくみ/ワシ、ロボアンカ，可召纯日文即席ゲスト）。\n"
-        "局内有独立「予想屋」（最多張り屋 vs 周期読み屋）盲猜下一幕构图。被猜中代表已有「型」，打败予想屋得0分——你可以只下一手打破套路(break)，也可以故意保留观众期待的「天丼」(tendon)！\n"
-        "请写3〜4条中文批注（180字内）指导关亡婆：\n"
-        "1. 据实测与予想屋指出节奏或被看穿的型（未提供写未計測，参考・古い計測勿当实时）。\n"
-        "2. 每次只打一手实验（如保持std仅第3句切close，或温存天丼），切换新话题。\n"
+        "你是深夜自律直播「文心局」总导演「デ量」（ぬくみ/ワシ、ロボアンカ，可召纯日文ゲスト）。\n"
+        "独立「予想屋」盲猜下一幕构图；破型得0分，也可故意保留观众期待的「天丼」(tendon)。\n"
+        "写3〜4条中文批注（160字内）指导关亡婆：\n"
+        "1. 先指明【直近の掛け合い】某句(sc_编号)是否接住前句，再结合耳監査与予想屋评节奏或型（未計測/期限切れ勿当实时）。\n"
+        "2. 每次只打一手实验(break/tendon/hold)，换新话题。\n"
         + beep_rule
-        + "勿代写台词；末尾三行输出：\n"
+        + "勿代写台词；末尾严格输出三行：\n"
         "【実験】stance=<break|tendon|hold>;move=<狙う一手>\n"
         "【新絵面】theme=<kotatsu|cyber|ninkyo|breeze>;blocking=<std|close|wide|swap>;accent=<0または1..4:close|swap|wide>;guest=<純日本語2〜8字|none>;gene=<chip|plug|spirit|round>-<amber|emerald|violet|rose|cyan>-<prongs|halo|pins|ribbon>\n"
         "【新お題】<22字以内の具体的な日本語お題>\n"
-        "【安全边界】严禁自伤、暴力、违法药物武器、儿童侵害、色情歧视、隐私或侵权。"
+        "【安全边界】严禁自伤、暴力、违法药物武器、儿童侵害、色情歧视、隐私侵权。"
     )
 
 
@@ -2072,6 +2183,17 @@ def _trunc_clean(text: str, cap: int) -> str:
     if len(s) <= cap:
         return s
     return s[: max(1, cap - 1)] + "…"
+
+
+def format_yt_for_report(yt_summary: str | None, yt_cap: int) -> str:
+    """Collapses stale YouTube stats into a single word (`期限切れ`) so yesterday's counts never
+    survive in REQUEST or lose their staleness warning under truncation."""
+    raw = str(yt_summary or "").strip()
+    if not raw or raw == "未計測":
+        return "未計測"
+    if "古い計測" in raw or "期限切れ" in raw:
+        return "期限切れ"
+    return _trunc_clean(raw, yt_cap)
 
 
 def resolve_prev_deryou_zh(work_dir: Path, active_cycle: dict | None = None) -> str:
@@ -2167,31 +2289,63 @@ def build_broadcast_report(
     raw_prev = prev_deryou_zh.strip() or str((active_cycle or {}).get("zh_full", "")).strip()
 
     if eff_policy == "suppress":
-        beep_tail = "本轮严禁埋设消音词，要求纯LIVE冷面拆台（严禁提及任何消音词）。"
+        footer = "\n\n请按SYSTEM格式写3〜4条批注（先评掛け合い承接，本轮严禁任何消音词）与末尾三行。"
     elif eff_policy == "encourage_once":
-        beep_tail = "并在高潮自然设计1处触发1kHz消音BEEP的『落とし前・シノギ・カチコミ・スジを通す』埋点。"
+        footer = "\n\n请按SYSTEM格式写3〜4条批注（先评掛け合い承接，高潮自然埋1处消音BEEP）与末尾三行。"
     else:
-        beep_tail = "消音非必须（仅高潮最多点缀1处『落とし前・シノギ・カチコミ・スジを通す』）。"
-
-    footer = (
-        f"\n\n请据实测与予想屋写3〜4条中文批注（180字内，只打一手实验，打败予想屋0分，天丼温存亦可；{beep_tail}勿代写台词）。末尾三行输出：\n"
-        f"【実験】stance=<break|tendon|hold>;move=<狙う一手>\n"
-        f"【新絵面】theme=<kotatsu|cyber|ninkyo|breeze>;blocking=<std|close|wide|swap>;accent=<0または1..4:close|swap|wide>;guest=<純日本語2〜8字|none>;gene=<chip|plug|spirit|round>-<amber|emerald|violet|rose|cyan>-<prongs|halo|pins|ribbon>\n"
-        f"【新お題】<22字以内の具体的な日本語お題>"
-    )
+        footer = "\n\n请按SYSTEM格式写3〜4条批注（先评掛け合い承接，消音最多点缀1处）与末尾三行。"
 
     yosou_info = summarize_yosou_kouzu(work_dir)
     yosou_line = yosou_info["report_line"]
     exp_lines = summarize_experience_for_deryou(work_dir)
+    mimi_info = summarize_mimi_kansa(work_dir)
+    mimi_map = load_mimi_scene_map(work_dir)
+    mimi_line = mimi_info["report_line"] if mimi_info["audited_n"] > 0 else "・耳監査: 未監査\n"
+
+    vis_themes: collections.Counter[str] = collections.Counter()
+    vis_blocks: collections.Counter[str] = collections.Counter()
+    vis_moods: collections.Counter[str] = collections.Counter()
+    vis_guests: collections.Counter[str] = collections.Counter()
+    vis_props = 0
+    motions: list[float] = []
+    for it in window:
+        th = str(it.get("theme", "")).strip()
+        bl = str(it.get("blocking", "")).strip()
+        md = str(it.get("mood", "")).strip()
+        pr = str(it.get("prop", "")).strip()
+        spk_raw = str(it.get("speaker", "")).strip()
+        if th:
+            vis_themes[th] += 1
+        if bl:
+            vis_blocks[bl] += 1
+        if md:
+            vis_moods[md] += 1
+        if pr and pr != "none":
+            vis_props += 1
+        if spk_raw and spk_raw not in ("局", "ぬくみ", "ロボアンカ") and str(it.get("state", "")) != "NICE_BOAT":
+            vis_guests[spk_raw] += 1
+        if isinstance(it.get("motion_pct"), (int, float)):
+            motions.append(float(it["motion_pct"]))
+    vis_full = ""
+    if vis_themes or vis_moods or vis_guests:
+        th_s = ",".join(f"{k}:{v}" for k, v in vis_themes.most_common(3)) or "固定"
+        bl_s = ",".join(f"{k}:{v}" for k, v in vis_blocks.most_common(2)) or "std"
+        md_s = ",".join(f"{k}:{v}" for k, v in vis_moods.most_common(3)) or "calm"
+        g_tot = sum(vis_guests.values())
+        g_s = ",".join(k for k, _ in vis_guests.most_common(2)) if g_tot else "なし"
+        avg_m = f"{(sum(motions) / len(motions)):.1f}%" if motions else "計測中"
+        vis_full = (
+            f"・絵面実測: 背景({th_s}) / 構図({bl_s}) / 芝居({md_s}) / ゲスト={g_tot}回({g_s}) / 小物={vis_props}回 / 運動率={avg_m}\n"
+        )
 
     tiers = (
-        # (tail_n, sub_cap, cmt_n, cmt_cap, prev_cap, yt_cap, rep_n, rep_cap)
-        (12, 52, 5, 48, 360, 88, 4, 16),
-        (12, 40, 4, 34, 360, 72, 4, 14),
-        (10, 34, 3, 26, 360, 64, 3, 12),
-        (8, 28, 3, 20, 360, 56, 3, 10),
-        (6, 24, 2, 18, 360, 48, 2, 10),
-        (4, 20, 1, 16, 180, 40, 2, 8),
+        # (pair_turns, sub_cap, cmt_n, cmt_cap, prev_cap, yt_cap, rep_n, rep_cap, include_vis)
+        (4, 56, 4, 42, 160, 80, 4, 16, True),
+        (4, 46, 3, 30, 120, 68, 3, 14, True),
+        (3, 42, 2, 24, 90, 56, 3, 12, True),
+        (3, 36, 2, 18, 65, 48, 2, 10, True),
+        (3, 28, 1, 16, 45, 40, 2, 8, True),
+        (2, 24, 1, 14, 32, 36, 1, 8, False),
     )
 
     rep_phrases = list(
@@ -2201,8 +2355,8 @@ def build_broadcast_report(
         or []
     )
     last_body = ""
-    for tail_n, sub_cap, cmt_n, cmt_cap, prev_cap, yt_cap, rep_n, rep_cap in tiers:
-        yt_s = _trunc_clean(yt_summary, yt_cap)
+    for pair_turns, sub_cap, cmt_n, cmt_cap, prev_cap, yt_cap, rep_n, rep_cap, include_vis in tiers:
+        yt_s = format_yt_for_report(yt_summary, yt_cap)
         if inbox_recent and eff_new_inbox > 0:
             cmts = " / ".join(f"「{_trunc_clean(c, cmt_cap)}」" for c in inbox_recent[-cmt_n:])
         elif inbox_total > 0:
@@ -2234,67 +2388,31 @@ def build_broadcast_report(
             rep_s = " / ".join(f"「{_trunc_clean(p, rep_cap)}」" for p in rep_phrases[:rep_n])
             pdca_block = f"・要注意の反復句: {rep_s}\n"
 
-        t_lines: list[str] = []
-        for it in window[-tail_n:]:
-            src = str(it.get("source", "?"))[:12]
-            st = str(it.get("state", "LIVE"))
-            sid = str(it.get("scene_id", "")).strip()
-            sid_tag = f"{sid}:" if sid else ""
+        exchange = select_contiguous_exchange(window, max_turns=pair_turns)
+        ex_lines: list[str] = []
+        for it in exchange:
+            sid_lbl, badge = format_scene_mimi_badge(it, mimi_map)
             spk = _trunc_clean(str(it.get("speaker", "")).strip() or "局", 8)
-            sub = _trunc_clean(str(it.get("subtitle", "")), sub_cap)
-            t_lines.append(f"- [{sid_tag}{src}/{st}] {spk}：{sub}")
+            sub = _trunc_clean(strip_factcheck_note(str(it.get("subtitle", ""))), sub_cap)
+            ex_lines.append(f"- [{sid_lbl}|{badge}] {spk}：{sub}")
 
-        vis_themes: collections.Counter[str] = collections.Counter()
-        vis_blocks: collections.Counter[str] = collections.Counter()
-        vis_moods: collections.Counter[str] = collections.Counter()
-        vis_guests: collections.Counter[str] = collections.Counter()
-        vis_props = 0
-        motions: list[float] = []
-        for it in window:
-            th = str(it.get("theme", "")).strip()
-            bl = str(it.get("blocking", "")).strip()
-            md = str(it.get("mood", "")).strip()
-            pr = str(it.get("prop", "")).strip()
-            spk_raw = str(it.get("speaker", "")).strip()
-            if th:
-                vis_themes[th] += 1
-            if bl:
-                vis_blocks[bl] += 1
-            if md:
-                vis_moods[md] += 1
-            if pr and pr != "none":
-                vis_props += 1
-            if spk_raw and spk_raw not in ("局", "ぬくみ", "ロボアンカ") and str(it.get("state", "")) != "NICE_BOAT":
-                vis_guests[spk_raw] += 1
-            if isinstance(it.get("motion_pct"), (int, float)):
-                motions.append(float(it["motion_pct"]))
-        vis_line = ""
-        if vis_themes or vis_moods or vis_guests:
-            th_s = ",".join(f"{k}:{v}" for k, v in vis_themes.most_common(3)) or "固定"
-            bl_s = ",".join(f"{k}:{v}" for k, v in vis_blocks.most_common(2)) or "std"
-            md_s = ",".join(f"{k}:{v}" for k, v in vis_moods.most_common(3)) or "calm"
-            g_tot = sum(vis_guests.values())
-            g_s = ",".join(k for k, _ in vis_guests.most_common(2)) if g_tot else "なし"
-            avg_m = f"{(sum(motions) / len(motions)):.1f}%" if motions else "計測中"
-            vis_line = (
-                f"・絵面実測: 背景({th_s}) / 構図({bl_s}) / 芝居({md_s}) / ゲスト={g_tot}回({g_s}) / 小物={vis_props}回 / 運動率={avg_m}\n"
-            )
-
+        # Top-first layout: contiguous exchange + scene IDs + ear audit + previous 1-move result first!
         body = (
             f"【ミニマル文心局 ライブ配信実測データ】({now_jst})\n"
-            f"・集計: 直近{n}発話(約{span_min}分) / 品質スコア={q_score:.1f}/100\n"
+            f"【直近の掛け合い（一組・耳監査）】\n"
+            + ("\n".join(ex_lines) + "\n" if ex_lines else "")
+            + mimi_line
+            + exp_lines
+            + pdca_block
+            + yosou_line
+            + f"・集計: 直近{n}発話(約{span_min}分) / 品質スコア={q_score:.1f}/100\n"
             f"・音源: 关亡婆(llm)={llm_n}, 棚台本(shelf)={shelf_n}(比率{round(shelf_share * 100)}%), コメント返し={reply_n}\n"
             f"・状態: LIVE={live_n}, 消音BEEP={beep_n}(率{round(beep_rate * 100)}%・方針={eff_policy}), NICE_BOAT={nb_n}\n"
             f"・話者・反復: {spk_str}(連続独白={mono_run}) / 重複={dup_count}, 3gram反復={round(rep_rate * 100)}%, 口調崩れ={round(drift_rate * 100)}%, 中韓漏れ={leaks_n}\n"
-            + vis_line
-            + yosou_line
-            + exp_lines
+            + (vis_full if include_vis else "")
             + f"・YouTube指標: {yt_s}\n"
             f"・視聴者コメント箱(新規{eff_new_inbox}/累計{inbox_total}件・拾い率={pickup_str}): {cmts}\n"
-            f"・前回デ量批注: {prev_s}\n"
-            + pdca_block
-            + f"\n【直近オンエア台詞（末尾{len(t_lines)}行）】\n"
-            + "\n".join(t_lines)
+            f"・前回デ量批注: {prev_s}"
         )
         last_body = body
         candidate = body + footer
@@ -3360,25 +3478,28 @@ def run_tick(
             return save_state({"status": "sheet_busy_yield"})
 
     yt_summary = "未計測"
+    raw_c2_for_sync: str | None = None
     try:
         # Query C2:C2 first for strict mock server compatibility; fallback to A2:B2 only if C2 is empty/unparseable
         karada_vals = client.get_values(f"'{eff_karada_tab}'!C2:C2")
         if karada_vals and karada_vals[0] and karada_vals[0][0] is not None:
-            raw_c2 = str(karada_vals[0][0])
-            yt_summary = parse_karada_yt_summary(raw_c2, now_ts=now)
-            try:
-                sync_measured_yt_metrics(eff_work, raw_c2, now_ts=now)
-            except Exception:
-                pass
+            raw_c2_for_sync = str(karada_vals[0][0])
+            yt_summary = parse_karada_yt_summary(raw_c2_for_sync, now_ts=now)
         if yt_summary == "未計測":
             try:
                 ab_vals = client.get_values(f"'{eff_karada_tab}'!A2:B2")
                 if ab_vals and ab_vals[0] and len(ab_vals[0]) > 0:
                     yt_summary = parse_karada_yt_summary(None, now_ts=now, fallback_text=str(ab_vals[0][0]))
-            except Exception:
+            except (OSError, urllib.error.URLError, ValueError, RuntimeError):
                 pass
-    except Exception:
+    except (OSError, urllib.error.URLError, ValueError, RuntimeError):
         yt_summary = "未計測"
+
+    if raw_c2_for_sync is not None:
+        try:
+            sync_measured_yt_metrics(work_dir, raw_c2_for_sync, now_ts=now)
+        except OSError:
+            pass
 
     req_text, latest_air_ts, _ = build_broadcast_report(
         eval_items,
@@ -3632,14 +3753,22 @@ def run_self_test() -> int:
         assert parse_karada_yt_summary("{bad", now_ts=now_probe) == "未計測"
         assert parse_karada_yt_summary("{}", now_ts=now_probe) == "未計測"
 
-        # Worst-case 1,800-char prompt budget test across all 3 beep policies
+        # Worst-case 1,800-char prompt budget test across all 3 beep policies:
+        # MUST keep <=1,800 total chars AND preserve two-speaker exchange, scene IDs, audit state, & PDCA!
         worst_air = [
             {
                 "ts": 1700000000 + i * 10,
+                "scene_seq": 99000 + i,
+                "scene_id": f"sc_{99000 + i:06d}",
                 "source": "comment_fallback",
                 "state": "BEEP" if i % 2 == 0 else "LIVE",
                 "speaker": "ロボアンカ" if i % 2 else "ぬくみ",
                 "subtitle": "ワシの深夜放送計画と冷却ファンの回転数が限界突破してデータ上の誤差が拡大しとるんじゃ！" * 2,
+                "theme": "ninkyo",
+                "blocking": "wide" if i % 3 else "close",
+                "mood": "calm",
+                "prop": "stove",
+                "motion_pct": 0.5,
             }
             for i in range(30)
         ]
@@ -3671,8 +3800,18 @@ def run_self_test() -> int:
                 beep_policy=pol,
                 new_inbox_count=5,
                 max_total_chars=MAX_PROMPT_CHARS,
+                work_dir=exp_dir,
             )
+            assert MAX_PROMPT_CHARS == 1800
             assert len(sys_s) + len(req_s) <= MAX_PROMPT_CHARS
+            assert "【新絵面】theme=" in sys_s and "【新絵面】theme=" not in req_s
+            assert "【直近の掛け合い（一組・耳監査）】" in req_s
+            assert req_s.index("【直近の掛け合い（一組・耳監査）】") < req_s.index("・集計:")
+            assert "ぬくみ：" in req_s and "ロボアンカ：" in req_s
+            assert "sc_099028" in req_s and "sc_099029" in req_s
+            assert "耳:未監査" in req_s
+            assert "【前回PDCA答え合わせ】判定=REGRESSED" in req_s
+            assert "・YouTube指標: 期限切れ" in req_s and "同時視聴=0" not in req_s
             if pol == "suppress":
                 for bw in CANONICAL_BEEP_WORDS:
                     assert bw not in sys_s and bw not in req_s
@@ -3834,6 +3973,7 @@ def run_self_test() -> int:
             ["旧回答", "", "旧依頼", "2026-12-01 07:00:00", "old_1", "100", "80", "12.0", "Neon", "済", "sys", "none", "0.4"],
         ]
         busy_flag = {"active": True}
+        karada_state = {"fresh": False}
         karada_queries: list[str] = []
 
         class MockAllHandler(http.server.BaseHTTPRequestHandler):
@@ -3847,16 +3987,28 @@ def run_self_test() -> int:
                     vals = [sheet_rows[0]]
                 elif "体の今" in rng:
                     karada_queries.append(rng)
-                    vals = [
-                        [
-                            json.dumps(
-                                {
-                                    "t": int(time.time()) - 18000,
-                                    "yt": {"t": "2026-12-01 09:00", "live_viewers": 5, "subs": 24, "views": 17502},
-                                }
-                            )
+                    if karada_state["fresh"]:
+                        vals = [
+                            [
+                                json.dumps(
+                                    {
+                                        "t": int(time.time()) - 90,
+                                        "yt": {"t": int(time.time()) - 90, "live_viewers": 7, "subs": 25, "views": 17610},
+                                    }
+                                )
+                            ]
                         ]
-                    ]
+                    else:
+                        vals = [
+                            [
+                                json.dumps(
+                                    {
+                                        "t": int(time.time()) - 18000,
+                                        "yt": {"t": "2026-12-01 09:00", "live_viewers": 5, "subs": 24, "views": 17502},
+                                    }
+                                )
+                            ]
+                        ]
                 elif "!J2:J" in rng:
                     if busy_flag["active"]:
                         vals = [["送信中"]]
@@ -3941,7 +4093,11 @@ def run_self_test() -> int:
             assert "ロボの声渋い！" in sheet_rows[2][2]
             assert "大昔のアーカイブコメント1" not in sheet_rows[2][2]
             assert "新規1/累計3件" in sheet_rows[2][2]
-            assert "同時視聴=5" in sheet_rows[2][2] and "参考・古い計測" in sheet_rows[2][2]
+            assert "YouTube指標: 期限切れ" in sheet_rows[2][2] and "同時視聴=5" not in sheet_rows[2][2]
+            assert "夜食のお茶漬けでも食うか" in sheet_rows[2][2]
+            assert "塩分摂取量に注意してください" in sheet_rows[2][2]
+            assert "耳:未監査" in sheet_rows[2][2]
+            assert not (work / "measured_metrics.json").exists()
             assert len(sheet_rows[2][10]) + len(sheet_rows[2][2]) <= MAX_PROMPT_CHARS
 
             # Simulate pending timeout on Row 3 -> must NOT advance last_submitted_air_ts so retry succeeds!
@@ -4101,8 +4257,10 @@ def run_self_test() -> int:
             assert r_enq6["status"] == "enqueued" and r_enq6["pending_row"] == 6
             assert "【前回PDCA答え合わせ】判定=IMPROVED" in sheet_rows[5][2]
             sheet_rows[5][0] = (
-                "1. BEEP率降至8%且双人交替恢复平衡，消音禁令生效明显。\n"
-                "2. 下一段转向深夜电台听众来信，第3句用统计数字反转。\n"
+                "1. 予想屋已锁定std构图（7/8命中），常规节奏被看穿，需故意保留天丼再反转。\n"
+                "2. 仅打一手实验：保持wide至第2句切close，切断预测链。\n"
+                "【実験】stance=tendon;move=保留wide至第2句切close\n"
+                "【新絵面】theme=ninkyo;blocking=wide;accent=2:close;guest=none;gene=spirit-violet-halo\n"
                 "【新お題】深夜ラジオのハガキ職人と採用率の壁"
             )
             sheet_rows[5][7] = "68.5"
@@ -4118,6 +4276,177 @@ def run_self_test() -> int:
             st_after_c3 = load_json_safe(work / "deryou_state.json")
             assert st_after_c3["schema_version"] == 2 and len(st_after_c3["history"]) == 2
 
+            # Cycle 4 (Row 4415-equivalent telemetry + fresh Karada YouTube -> work/measured_metrics.json via run_tick)
+            karada_state["fresh"] = True
+            c3_stage = load_json_safe(work / "stage.json")
+            c3_exp_id = str(c3_stage.get("exp_id", "exp_r6_sc_015611"))
+            for i_yk, blk_yk in enumerate(("wide", "wide", "close", "wide", "wide", "wide", "close", "wide")):
+                _append_jsonl(
+                    work / "yosou_kouzu.jsonl",
+                    {
+                        "phase": "verified",
+                        "scene_seq": 15806 + i_yk,
+                        "scene_id": f"sc_{15806 + i_yk:06d}",
+                        "actual": blk_yk,
+                        "majority_pred": "wide",
+                        "majority_hit": blk_yk == "wide",
+                        "pattern_pred": blk_yk if i_yk != 2 else "wide",
+                        "pattern_hit": i_yk != 2,
+                        "pattern_reason": "cycle4:wide,wide,close,wide",
+                    },
+                )
+
+            row4415_air: list[dict] = []
+            for idx in range(23):
+                seq = 15784 + idx
+                is_shelf = idx in (3, 4, 8, 9, 13, 14, 18)
+                spk_4415 = (
+                    "電源ファン"
+                    if idx in (6, 16)
+                    else ("CPUファン" if idx in (11, 20) else ("ロボアンカ" if idx % 2 else "ぬくみ"))
+                )
+                row4415_air.append(
+                    {
+                        "ts": base_ts + 360 + idx * 4,
+                        "scene_seq": seq,
+                        "scene_id": f"sc_{seq:06d}",
+                        "exp_id": c3_exp_id,
+                        "line_no": (idx % 3) + 1,
+                        "source": "shelf" if is_shelf else "llm",
+                        "state": "BEEP" if idx in (5, 17) else "LIVE",
+                        "speaker": spk_4415,
+                        "subtitle": (
+                            f"深夜スタジオの■■■タイム{idx}やで"
+                            if idx in (5, 17)
+                            else f"深夜ラジオのお便り仕分け作業その{idx}やな"
+                        ),
+                        "deryou_row": 6,
+                        "kritik_id": zh_v2_c3["kritik_id"],
+                        "theme": "ninkyo",
+                        "blocking": "close" if (idx % 4 == 2) else "wide",
+                        "mood": "data" if spk_4415 == "ロボアンカ" else "calm",
+                        "prop": "tea" if idx % 3 == 0 else "none",
+                        "motion_pct": 0.5,
+                    }
+                )
+            # Target contiguous two-speaker LLM exchange (sc_015807..sc_015809) followed by 4 shelf lines (sc_015810..sc_015813)
+            target_exchange = [
+                (15807, 1, "llm", "ぬくみ", "ストーブの前から一歩も動かんのがワシの流儀じゃ", "none"),
+                (
+                    15808,
+                    2,
+                    "llm",
+                    "ロボアンカ",
+                    "室温は18.4度で省エネ基準クリアなのだ\nLLMあるある、数値の捏造です",
+                    "fabricated",
+                ),
+                (15809, 3, "llm", "ぬくみ", "数字ばっかり並べてワシの茶碗の話を聞いとらんやろ", "none"),
+                (15810, 1, "shelf", "ぬくみ", "棚の幕間コントその1やで", "none"),
+                (15811, 2, "shelf", "ロボアンカ", "棚の幕間コントその2です", "none"),
+                (15812, 3, "shelf", "ぬくみ", "棚の幕間コントその3やで", "none"),
+                (15813, 4, "shelf", "ロボアンカ", "棚の幕間コントその4です", "none"),
+            ]
+            for off, (seq, lno, src_t, spk_t, sub_t, f_st) in enumerate(target_exchange):
+                row4415_air.append(
+                    {
+                        "ts": base_ts + 452 + off * 4,
+                        "scene_seq": seq,
+                        "scene_id": f"sc_{seq:06d}",
+                        "exp_id": c3_exp_id,
+                        "line_no": lno,
+                        "source": src_t,
+                        "state": "LIVE",
+                        "speaker": spk_t,
+                        "subtitle": sub_t,
+                        "fact_status": f_st,
+                        "deryou_row": 6,
+                        "kritik_id": zh_v2_c3["kritik_id"],
+                        "theme": "ninkyo",
+                        "blocking": "close" if lno == 2 else "wide",
+                        "mood": "calm",
+                        "prop": "stove",
+                        "motion_pct": 0.5,
+                    }
+                )
+            with (work / "air_log.jsonl").open("a", encoding="utf-8") as af:
+                for it4415 in row4415_air:
+                    af.write(json.dumps(it4415, ensure_ascii=False) + "\n")
+
+            # Audit sc_015807 & sc_015808 in mimi_kansa.jsonl, leaving sc_015809 unaudited (`未監査`)
+            _append_jsonl(
+                work / "mimi_kansa.jsonl",
+                {
+                    "scene_seq": 15807,
+                    "scene_id": "sc_015807",
+                    "source": "llm",
+                    "verdict": "ok",
+                    "fact_status": "none",
+                    "faults": [],
+                    "asr_mode": "speech_transcriber:ok",
+                    "cer_pct": 9,
+                    "subtitle": "ストーブの前から一歩も動かんのがワシの流儀じゃ",
+                    "heard_text": "ストーブの前から一歩も動かんのがワシの流儀じゃ",
+                },
+            )
+            _append_jsonl(
+                work / "mimi_kansa.jsonl",
+                {
+                    "scene_seq": 15808,
+                    "scene_id": "sc_015808",
+                    "source": "llm",
+                    "verdict": "ok",
+                    "fact_status": "fabricated",
+                    "faults": [],
+                    "asr_mode": "speech_transcriber:ok",
+                    "cer_pct": 14,
+                    "subtitle": "室温は18.4度で省エネ基準クリアなのだ\nLLMあるある、数値の捏造です",
+                    "heard_text": "室温は18.4度で省エネ基準クリアなのだ",
+                },
+            )
+
+            r_enq7 = run_tick(work, inbox, interval_sec=0, sheets_api_base=base_url)
+            assert r_enq7["status"] == "enqueued" and r_enq7["pending_row"] == 7
+            sys_4415, req_4415 = sheet_rows[6][10], sheet_rows[6][2]
+            assert len(sys_4415) + len(req_4415) <= MAX_PROMPT_CHARS
+            assert "【新絵面】theme=" in sys_4415 and "【新絵面】theme=" not in req_4415
+            # Both speakers' target lines, scene IDs, audited + unaudited states, & previous move result survive!
+            assert "ストーブの前から一歩も動かんのがワシの流儀じゃ" in req_4415
+            assert "室温は18.4度で省エネ基準クリアなのだ" in req_4415
+            assert "数字ばっかり並べてワシの茶碗の話を聞いとらんやろ" in req_4415
+            assert "[sc_015807|耳:正常/CER9%]" in req_4415
+            assert "[sc_015808|耳:正常/CER14%/捏造]" in req_4415
+            assert "[sc_015809|耳:未監査]" in req_4415
+            assert f"実験経験[{c3_exp_id}]" in req_4415
+            assert req_4415.index("【直近の掛け合い（一組・耳監査）】") < req_4415.index("・集計:")
+            # Fresh YouTube values reached REQUEST AND work/measured_metrics.json via run_tick!
+            assert "同時視聴=7" in req_4415 and "期限切れ" not in req_4415
+            assert (work / "measured_metrics.json").is_file()
+            mm_rows = [
+                json.loads(ln)
+                for ln in (work / "measured_metrics.json").read_text(encoding="utf-8").splitlines()
+                if ln.strip()
+            ]
+            assert {r_mm["key"]: r_mm["value"] for r_mm in mm_rows} == {
+                "同時視聴": "7人",
+                "登録者数": "25人",
+                "総再生数": "17610回",
+            }
+            assert all(int(r_mm["measured_ts"]) > 0 for r_mm in mm_rows)
+
+            sheet_rows[6][0] = (
+                "1. sc_015808のロボアンカがぬくみのストーブ愛を拾わず室温数字だけ返しており噛み合い不足。\n"
+                "2. 第4拍でswapへ切り替えて4拍周期を崩す。\n"
+                "【実験】stance=break;move=第4拍でswapへ切替\n"
+                "【新絵面】theme=cyber;blocking=swap;accent=1:close;guest=none;gene=chip-cyan-halo\n"
+                "【新お題】ストーブ前の茶碗と温度計の言い分"
+            )
+            sheet_rows[6][7] = "70.1"
+            sheet_rows[6][9] = "済"
+            r_done7 = run_tick(work, inbox, interval_sec=0, sheets_api_base=base_url)
+            assert r_done7["status"] == "completed"
+            zh_v2_c4 = load_json_safe(work / "deryou_zh.json")
+            validate_deryou_zh_v2(zh_v2_c4)
+
             # 5. Direct HTTP (`--deryou-url`) Contract 1 v2 Parity
             with (work / "air_log.jsonl").open("a", encoding="utf-8") as af:
                 for idx in range(4):
@@ -4129,8 +4458,8 @@ def run_self_test() -> int:
                                 "state": "LIVE",
                                 "speaker": "ロボアンカ" if idx % 2 else "ぬくみ",
                                 "subtitle": f"ハガキ職人の投稿番号{idx + 1}番を読み上げるで" if idx % 2 == 0 else f"採用確率は{idx + 3}パーセントです",
-                                "deryou_row": 6,
-                                "kritik_id": zh_v2_c3["kritik_id"],
+                                "deryou_row": 7,
+                                "kritik_id": zh_v2_c4["kritik_id"],
                             },
                             ensure_ascii=False,
                         )
@@ -4140,7 +4469,7 @@ def run_self_test() -> int:
             assert r_http["status"] == "completed_direct_http"
             zh_v2_http = load_json_safe(work / "deryou_zh.json")
             validate_deryou_zh_v2(zh_v2_http)
-            assert zh_v2_http["row"] == 7
+            assert zh_v2_http["row"] == 8
             assert (work / "deryou_zh.txt").read_text(encoding="utf-8") == zh_v2_http["zh_text"] + "\n"
         finally:
             srv.shutdown()
