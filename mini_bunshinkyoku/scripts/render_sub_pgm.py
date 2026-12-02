@@ -53,7 +53,19 @@ def wrap_jp(text: str, max_chars: int = 14, max_rows: int = 4) -> list[str]:
     return lines[:max_rows]
 
 
-def render_with_pillow(speaker: str, subtitle: str, state: str, out_ppm: str) -> bool:
+EN_Y = 100
+
+
+def fit_latin(draw, text: str, font, max_w: int) -> str:
+    if draw.textlength(text, font=font) <= max_w:
+        return text
+    cut = text
+    while cut and draw.textlength(cut + "…", font=font) > max_w:
+        cut = cut[:-1]
+    return cut.rstrip() + "…"
+
+
+def render_with_pillow(speaker: str, subtitle: str, state: str, out_ppm: str, english: str = "") -> bool:
     try:
         from PIL import Image, ImageDraw, ImageFont
     except ImportError:
@@ -109,6 +121,10 @@ def render_with_pillow(speaker: str, subtitle: str, state: str, out_ppm: str) ->
                 draw.text((x + 8, y), mask_tok, font=sub_font, fill=(251, 191, 36))
                 x += mw + 16
 
+    if english:
+        en_font = ImageFont.truetype(font_path, 16)
+        draw.text((PAD, EN_Y), fit_latin(draw, english, en_font, CARD_W - 2 * PAD), font=en_font, fill=(203, 213, 225))
+
     if has_note:
         is_measured = fact_note.endswith("時点の実測値です")
         note_col = (110, 231, 183) if is_measured else (253, 186, 116)
@@ -120,7 +136,7 @@ def render_with_pillow(speaker: str, subtitle: str, state: str, out_ppm: str) ->
     return True
 
 
-def render_with_macos_jxa(speaker: str, subtitle: str, state: str, out_ppm: str) -> bool:
+def render_with_macos_jxa(speaker: str, subtitle: str, state: str, out_ppm: str, english: str = "") -> bool:
     if sys.platform != "darwin":
         return False
     main_sub, fact_note = split_subtitle_and_fact_note(subtitle)
@@ -134,6 +150,7 @@ const sub  = ObjC.unwrap(args.objectAtIndex(6));
 const note = ObjC.unwrap(args.objectAtIndex(7));
 const st   = ObjC.unwrap(args.objectAtIndex(8));
 const out  = ObjC.unwrap(args.objectAtIndex(9));
+const en   = ObjC.unwrap(args.objectAtIndex(10));
 const W = 386, H = 148;
 const hasNote = (note && note.length > 0);
 const rep = $.NSBitmapImageRep.alloc.initWithBitmapDataPlanesPixelsWidePixelsHighBitsPerSampleSamplesPerPixelHasAlphaIsPlanarColorSpaceNameBytesPerRowBitsPerPixel(
@@ -162,6 +179,12 @@ const d2 = $({'NSFont': subFont, 'NSColor': subCol});
 sub.split('\n').forEach((ln, i) => {
   $.NSString.stringWithString(ln).drawAtPointWithAttributes($.NSMakePoint(12, 74 - 25 * i), d2);
 });
+if (en && en.length > 0) {
+  const enFont = $.NSFont.systemFontOfSize(16);
+  const enCol = $.NSColor.colorWithCalibratedRedGreenBlueAlpha(0.8, 0.84, 0.88, 1.0);
+  const d4 = $({'NSFont': enFont, 'NSColor': enCol});
+  $.NSString.stringWithString(en).drawAtPointWithAttributes($.NSMakePoint(12, H - 100 - 20), d4);
+}
 if (hasNote) {
   const isMeas = (note.indexOf('時点の実測値です') >= 0);
   const noteCol = isMeas
@@ -175,7 +198,11 @@ const png = rep.representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $.
 png.writeToFileAtomically(out, true);
 """
     wrapped = "\n".join(wrap_jp(main_sub, 14, 3 if fact_note else 4))
-    subprocess.run(["osascript", "-l", "JavaScript", "-e", jxa, speaker, wrapped, fact_note, state, png_tmp], check=True)
+    en_line = english if len(english) <= 40 else english[:39].rstrip() + "…"
+    subprocess.run(
+        ["osascript", "-l", "JavaScript", "-e", jxa, speaker, wrapped, fact_note, state, png_tmp, en_line],
+        check=True,
+    )
     subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", png_tmp, "-f", "image2", "-vcodec", "ppm", out_ppm], check=True)
     if os.path.exists(png_tmp):
         os.remove(png_tmp)
@@ -207,7 +234,7 @@ def run_self_test() -> None:
             assert len(data) > CARD_W * CARD_H * 3
 
         flash_dir = os.path.join(td, "flash")
-        render_flash(flash_dir, "ロボアンカ", "LIVE", "", ["まず、", "Hello wrapping world"])
+        render_flash(flash_dir, "ロボアンカ", "LIVE", "", "Match one begins, with a long English tail that must be cut", ["まず、", "次は電力なのだ。"])
         for i in range(2):
             data = open(os.path.join(flash_dir, f"{i:04d}.ppm"), "rb").read()
             assert data.startswith(f"P6\n{CARD_W} {CARD_H}\n255\n".encode("ascii"))
@@ -218,18 +245,21 @@ def run_self_test() -> None:
     print("RENDER_SUB_PGM_SELF_TEST_OK")
 
 
-def render_card(speaker: str, subtitle: str, state: str, out_ppm: str) -> None:
-    if not (render_with_pillow(speaker, subtitle, state, out_ppm) or render_with_macos_jxa(speaker, subtitle, state, out_ppm)):
+def render_card(speaker: str, subtitle: str, state: str, out_ppm: str, english: str = "") -> None:
+    if not (
+        render_with_pillow(speaker, subtitle, state, out_ppm, english)
+        or render_with_macos_jxa(speaker, subtitle, state, out_ppm, english)
+    ):
         with open(out_ppm, "wb") as f:
             f.write(f"P6\n{CARD_W} {CARD_H}\n255\n".encode("ascii"))
             f.write(bytes(CARD_W * CARD_H * 3))
 
 
-def render_flash(out_dir: str, speaker: str, state: str, note: str, phrases: list[str]) -> None:
+def render_flash(out_dir: str, speaker: str, state: str, note: str, english: str, phrases: list[str]) -> None:
     os.makedirs(out_dir, exist_ok=True)
     for i, phrase in enumerate(phrases):
         subtitle = f"{phrase}\n{note}" if note else phrase
-        render_card(speaker, subtitle, state, os.path.join(out_dir, f"{i:04d}.ppm"))
+        render_card(speaker, subtitle, state, os.path.join(out_dir, f"{i:04d}.ppm"), english)
 
 
 def main() -> None:
@@ -237,7 +267,7 @@ def main() -> None:
         run_self_test()
         return
     if len(sys.argv) > 1 and sys.argv[1] == "--flash":
-        render_flash(sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6:])
+        render_flash(sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6], sys.argv[7:])
         return
     speaker = sys.argv[1] if len(sys.argv) > 1 else "ぬくみ"
     subtitle = sys.argv[2] if len(sys.argv) > 2 else ""

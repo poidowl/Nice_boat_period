@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 pub struct ShelfSkit {
     pub id: String,
     pub lines: Vec<(String, String)>,
+    /// Display-only English tail per line (same index as `lines`); empty when the line has none.
+    pub english: Vec<String>,
 }
 
 fn has_japanese_char(s: &str) -> bool {
@@ -40,8 +42,21 @@ pub fn normalize_shelf_utterance(raw: &str) -> String {
     trimmed.to_string()
 }
 
+/// Halfwidth `|` followed by an ASCII right side is the skit_lib English tail. It is kept for display only.
+pub fn english_tail(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.contains('｜') {
+        return String::new();
+    }
+    match trimmed.split_once('|') {
+        Some((_, right)) if !has_japanese_char(right) => right.trim().to_string(),
+        _ => String::new(),
+    }
+}
+
 pub fn parse_skit_txt(id: &str, raw: &str) -> Option<ShelfSkit> {
     let mut lines = Vec::new();
+    let mut english = Vec::new();
     for ln in raw.lines() {
         let s = ln.trim();
         if s.is_empty() || s.starts_with('#') || s.starts_with('@') || s.starts_with('[') {
@@ -57,6 +72,7 @@ pub fn parse_skit_txt(id: &str, raw: &str) -> Option<ShelfSkit> {
             let utter = normalize_shelf_utterance(rest);
             if !speaker.is_empty() && speaker.chars().count() <= 20 && !utter.is_empty() {
                 lines.push((speaker.to_string(), utter));
+                english.push(english_tail(rest));
             }
         }
     }
@@ -66,6 +82,7 @@ pub fn parse_skit_txt(id: &str, raw: &str) -> Option<ShelfSkit> {
         Some(ShelfSkit {
             id: id.to_string(),
             lines,
+            english,
         })
     }
 }
@@ -275,6 +292,7 @@ mod tests {
             skit.lines[1],
             ("ロボアンカ".into(), "第1試合開始なのだ。".into())
         );
+        assert_eq!(skit.english, vec![String::new(), "Match one begins.".to_string()]);
     }
 
     #[test]
