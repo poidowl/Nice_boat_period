@@ -810,6 +810,7 @@ impl StageWorld {
             cue,
             frame_idx,
         );
+        draw_brain_credits(buf);
 
         // 4. Render Center Prop Actor OR Summoned Guest Actor (sliding in from top/bottom wing!)
         if self.prop_presence > 0.05 {
@@ -1782,6 +1783,44 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
         '-' => [0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000],
         '.' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b01100, 0b01100],
         _ => [0; 7],
+    }
+}
+
+static CHARACTER_BRAINS: std::sync::OnceLock<Vec<(String, String)>> = std::sync::OnceLock::new();
+
+/// `(speaker, brain)` pairs read once at startup. Brains are ASCII because the 5x7 font only covers ASCII.
+pub fn set_character_brains(pairs: Vec<(String, String)>) {
+    let _ = CHARACTER_BRAINS.set(pairs);
+}
+
+fn brain_credit_label(speaker: &str) -> Option<&'static str> {
+    match speaker {
+        "ぬくみ" => Some("NUKUMI"),
+        "ロボアンカ" => Some("ROBO-ANKA"),
+        _ => None,
+    }
+}
+
+fn draw_brain_credits(buf: &mut [u8]) {
+    let Some(pairs) = CHARACTER_BRAINS.get() else {
+        return;
+    };
+    let color = [148, 163, 184];
+    for (speaker, brain) in pairs {
+        let Some(label) = brain_credit_label(speaker) else {
+            continue;
+        };
+        let text = format!("C.B. {}: {}", label, brain);
+        if !text.is_ascii() {
+            continue;
+        }
+        let width = (text.chars().count() as i32) * 6 * 2;
+        let x0 = if speaker == "ぬくみ" {
+            12
+        } else {
+            WIDTH as i32 - 12 - width
+        };
+        draw_ascii(buf, x0, HEIGHT as i32 - 20, 2, &text, color);
     }
 }
 
