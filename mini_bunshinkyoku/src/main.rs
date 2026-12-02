@@ -30,7 +30,7 @@ use mini_bunshinkyoku::obs_import::{
     ensure_obs_not_running, is_obs_process_running, load_obs_endpoint, RtmpEndpoint,
 };
 use mini_bunshinkyoku::shelf::SkitShelf;
-use mini_bunshinkyoku::stage::{SceneCue, SubtitleOverlay};
+use mini_bunshinkyoku::stage::{SceneCue, StagePlan, SubtitleOverlay};
 
 const DEFAULT_LLM_MODEL: &str = "mlx-community/Qwen3-30B-A3B-Instruct-2507-4bit";
 
@@ -343,7 +343,7 @@ fn append_air_log(
         .map(|w| format!("\"{}\"", json_escape(w)))
         .collect();
     let line = format!(
-        "{{\"ts\":{},\"source\":\"{}\",\"state\":\"{}\",\"speaker\":\"{}\",\"subtitle\":\"{}\",\"deryou_row\":{},\"kritik_id\":\"{}\",\"focus\":\"{}\",\"topic\":\"{}\",\"beep_words\":[{}],\"theme\":\"{}\",\"mood\":\"{}\",\"prop\":\"{}\",\"motion_pct\":{:.1}}}\n",
+        "{{\"ts\":{},\"source\":\"{}\",\"state\":\"{}\",\"speaker\":\"{}\",\"subtitle\":\"{}\",\"deryou_row\":{},\"kritik_id\":\"{}\",\"focus\":\"{}\",\"topic\":\"{}\",\"beep_words\":[{}],\"theme\":\"{}\",\"mood\":\"{}\",\"prop\":\"{}\",\"blocking\":\"{}\",\"gene\":\"{}\",\"motion_pct\":{:.1}}}\n",
         ts,
         json_escape(source),
         state.as_str(),
@@ -357,6 +357,8 @@ fn append_air_log(
         cue.theme.as_str(),
         cue.mood.as_str(),
         cue.prop.as_str(),
+        cue.blocking.as_str(),
+        json_escape(&cue.gene_spec),
         motion_pct
     );
     if let Ok(mut f) = OpenOptions::new()
@@ -417,7 +419,7 @@ fn strip_think_tags(s: &str) -> String {
     out
 }
 
-fn sanitize_cast_speaker(raw_spk: &str) -> Option<String> {
+fn sanitize_cast_speaker_with_guest(raw_spk: &str, expected_guest: &str) -> Option<String> {
     let cleaned = raw_spk
         .trim()
         .replace("**", "")
@@ -442,6 +444,8 @@ fn sanitize_cast_speaker(raw_spk: &str) -> Option<String> {
         } else {
             None
         }
+    } else if !expected_guest.is_empty() && cleaned == expected_guest {
+        Some(expected_guest.to_string())
     } else {
         None
     }
@@ -718,6 +722,46 @@ fn load_deryou_directive(repo_dir: &Path, work_dir: &Path) -> DeryouDirective {
     dir
 }
 
+fn load_stage_plan(repo_dir: &Path, work_dir: &Path) -> StagePlan {
+    let now_sec = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    for p in [work_dir.join("stage.json"), repo_dir.join("work/stage.json")] {
+        if let Ok(raw) = fs::read_to_string(&p) {
+            let ts = extract_json_num_field(&raw, "ts").unwrap_or(0.0) as u64;
+            let ttl = (extract_json_num_field(&raw, "ttl_sec").unwrap_or(2400.0) as u64)
+                .clamp(300, 7200);
+            if ts > 0 && now_sec > ts.saturating_add(ttl) {
+                return StagePlan::default();
+            }
+            let mut plan = StagePlan {
+                theme: extract_json_str_field(&raw, "theme").unwrap_or_default(),
+                mood: extract_json_str_field(&raw, "mood").unwrap_or_default(),
+                prop: extract_json_str_field(&raw, "prop").unwrap_or_default(),
+                blocking: extract_json_str_field(&raw, "blocking").unwrap_or_default(),
+                guest_name: String::new(),
+                gene: extract_json_str_field(&raw, "gene").unwrap_or_default(),
+            };
+            if let Some(g) = extract_json_str_field(&raw, "guest_name") {
+                let gt = g.trim();
+                let n = gt.chars().count();
+                if (2..=10).contains(&n)
+                    && gt != "ぬくみ"
+                    && !gt.contains("ロボ")
+                    && !matches!(gt, "なし" | "none" | "NONE")
+                    && !has_chinese_leak_or_no_kana(&format!("{}だよ", gt))
+                    && matches!(check_text(gt, false), Verdict::Allow)
+                {
+                    plan.guest_name = gt.to_string();
+                }
+            }
+            return plan;
+        }
+    }
+    StagePlan::default()
+}
+
 fn load_recent_air_lines(work_dir: &Path, max_lines: usize) -> Vec<String> {
     use std::io::{Seek, SeekFrom};
     let path = work_dir.join("air_log.jsonl");
@@ -897,6 +941,7 @@ fn fetch_llm_beat(
     topic: &str,
     comment_hint: Option<&str>,
     directive: &DeryouDirective,
+    stage_plan: Option<&StagePlan>,
     recent_air: &[String],
     use_deryou_zh: bool,
     allow_beep_now: bool,
@@ -938,6 +983,18 @@ fn fetch_llm_beat(
     } else {
         String::new()
     };
+    let expected_guest = stage_plan
+        .map(|p| p.guest_name.trim())
+        .unwrap_or("")
+        .to_string();
+    let guest_clause = if use_deryou_zh && !expected_guest.is_empty() {
+        format!(
+            " なお今回は監督デ量の新キャラ投入指示に従い、会話の途中に必ず1行だけ『【ゲスト】{}：セリフ』として新キャラを乱入させよ。",
+            expected_guest
+        )
+    } else {
+        String::new()
+    };
     let starter = if last_speaker_hint == "ぬくみ" {
         "最初の1行目は「ロボアンカ：」から始め、交互に話せ。"
     } else {
@@ -950,8 +1007,8 @@ fn fetch_llm_beat(
             recent_block, deryou_block, c, starter
         ),
         None if !deryou_block.is_empty() => format!(
-            "{}{}上の監督デ量の中国語批注を踏まえ、お題「{}」でぬくみとロボアンカの新しい掛け合いを3〜4行書け（3行目で予想を裏切り、最後は短く落とせ）。{}",
-            recent_block, deryou_block, topic, starter
+            "{}{}上の監督デ量の中国語批注を踏まえ、お題「{}」でぬくみとロボアンカの新しい掛け合いを3〜4行書け（3行目で予想を裏切り、最後は短く落とせ）。{}{}",
+            recent_block, deryou_block, topic, starter, guest_clause
         ),
         None => format!(
             "{}お題「{}」で、ぬくみとロボアンカのテンポよい掛け合いを3行書け（ロボアンカは冷静なデータで返し、最後は短く落とせ）。{}",
@@ -1005,7 +1062,7 @@ fn fetch_llm_beat(
 
     for l in cleaned_text.lines().map(str::trim).filter(|l| !l.is_empty()) {
         if let Some((s, r)) = l.split_once('：').or_else(|| l.split_once(':')) {
-            let Some(spk) = sanitize_cast_speaker(s) else {
+            let Some(spk) = sanitize_cast_speaker_with_guest(s, &expected_guest) else {
                 continue;
             };
             let raw_disp = r
@@ -1134,7 +1191,7 @@ fn synth_utterance(
     beep_readings: &[&'static str],
     cue: SceneCue,
 ) -> Result<Utterance, String> {
-    let opts = voices.options_for(speaker);
+    let opts = voices.options_for_with_gene(speaker, &cue.gene_spec);
     let (sr, mut samples, ranges) = synth_utterance_pcm(spoken_kana, &opts, beep_readings)?;
 
     if state == AirState::Beep {
@@ -1199,13 +1256,19 @@ fn spawn_llm_prefetcher(
         loop {
             let topics = load_live_topics(&repo_dir, &work_dir);
             let dir = load_deryou_directive(&repo_dir, &work_dir);
+            let stage_plan = load_stage_plan(&repo_dir, &work_dir);
             if !dir.zh_text.is_empty() {
-                let sig = format!("{}:{}:{}", dir.row, dir.beep_policy, dir.zh_text.len());
+                let sig = format!(
+                    "{}:{}:{}:{}:{}",
+                    dir.row, dir.beep_policy, dir.zh_text.len(), stage_plan.theme, stage_plan.guest_name
+                );
                 if sig != last_logged_sig {
                     eprintln!(
-                        "[mini_bunshinkyoku] 关亡婆 active デ量 directive row={} policy={} ({} chars)",
+                        "[mini_bunshinkyoku] 关亡婆 active デ量 directive row={} policy={} theme={} guest={} ({} chars)",
                         dir.row,
                         dir.beep_policy,
+                        if stage_plan.theme.is_empty() { "auto" } else { &stage_plan.theme },
+                        if stage_plan.guest_name.is_empty() { "none" } else { &stage_plan.guest_name },
                         dir.zh_text.chars().count()
                     );
                     last_logged_sig = sig;
@@ -1251,6 +1314,7 @@ fn spawn_llm_prefetcher(
                 &chosen_topic,
                 None,
                 &dir,
+                Some(&stage_plan),
                 &recent_air,
                 use_deryou_zh,
                 allow_beep_now,
@@ -1329,6 +1393,7 @@ fn spawn_comment_worker(
                     LIVE_TOPICS[0],
                     Some(&subtitle),
                     &cur_dir,
+                    None,
                     &recent_air,
                     false,
                     allow_beep,
@@ -1634,11 +1699,8 @@ fn main() {
                             let repo_v = cfg.repo_dir.join("work/voices.json");
                             let work_v = cfg.work_dir.join("voices.json");
                             let voices = VoiceBank::load_layered(&[&repo_v_ex, &repo_v, &work_v]);
-                            let stage_override = fs::read_to_string(cfg.work_dir.join("stage.json"))
-                                .ok()
-                                .and_then(|raw| extract_json_str_field(&raw, "theme"))
-                                .unwrap_or_default();
-                            let cue = SceneCue::infer(&speaker, &subtitle, state, &stage_override);
+                            let stage_plan = load_stage_plan(&cfg.repo_dir, &cfg.work_dir);
+                            let cue = SceneCue::infer_with_plan(&speaker, &subtitle, state, &stage_plan);
                             match synth_utterance(
                                 &cfg.scripts_dir,
                                 &cfg.work_dir,
@@ -1827,10 +1889,24 @@ mod tests {
         )
         .unwrap();
 
+        fs::write(
+            work_dir.join("stage.json"),
+            format!(
+                "{{\"schema_version\":1,\"ts\":{},\"ttl_sec\":2400,\"theme\":\"cyber\",\"blocking\":\"close\",\"guest_name\":\"待機電球\",\"gene\":\"spirit-cyan-halo\"}}",
+                now_sec
+            ),
+        )
+        .unwrap();
+
         let dir = load_deryou_directive(&repo_dir, &work_dir);
         assert_eq!(dir.row, 4381);
         assert_eq!(dir.beep_policy, "suppress");
         assert_eq!(dir.fresh_topic_ja, "深夜の省エネ会議");
+        let splan = load_stage_plan(&repo_dir, &work_dir);
+        assert_eq!(splan.theme, "cyber");
+        assert_eq!(splan.blocking, "close");
+        assert_eq!(splan.guest_name, "待機電球");
+        assert_eq!(splan.gene, "spirit-cyan-halo");
 
         let recent = load_recent_air_lines(&work_dir, 16);
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1866,7 +1942,8 @@ mod tests {
             }
             let req = String::from_utf8(buf).unwrap();
             assert!(req.contains("冷却期間中"));
-            let reply_json = r#"{"choices":[{"message":{"content":"ロボアンカ：ピー。酸奶は期限切れです。\nぬくみ：ワシのシノギやぞ！\nロボアンカ：**ピー。今月の待機電力は先月比マイナス12パーセントです。**\nぬくみ：ワシの根性より省エネ設定のほうが働いとるんかい！\nぬくみ：連投は無視や！"}}]}"#;
+            assert!(req.contains("【ゲスト】待機電球"));
+            let reply_json = r#"{"choices":[{"message":{"content":"ロボアンカ：ピー。酸奶は期限切れです。\nぬくみ：ワシのシノギやぞ！\nロボアンカ：**ピー。今月の待機電力は先月比マイナス12パーセントです。**\n待機電球：ボクは0.5ワットしか食っとらんで！\nぬくみ：ワシの根性より省エネ設定のほうが働いとるんかい！\nぬくみ：連投は無視や！"}}]}"#;
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 reply_json.len(),
@@ -1882,6 +1959,7 @@ mod tests {
             &dir.fresh_topic_ja,
             None,
             &dir,
+            Some(&splan),
             &recent,
             true,
             false,
@@ -1896,6 +1974,10 @@ mod tests {
                 (
                     "ロボアンカ".to_string(),
                     "今月の待機電力は先月比マイナス12パーセントです。".to_string()
+                ),
+                (
+                    "待機電球".to_string(),
+                    "ボクは0.5ワットしか食っとらんで！".to_string()
                 ),
                 (
                     "ぬくみ".to_string(),

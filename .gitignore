@@ -3,3 +3,4 @@ target/
 *.wav
 .DS_Store
 .agents/
+__pycache__/

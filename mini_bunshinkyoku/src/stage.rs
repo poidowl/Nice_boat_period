@@ -57,6 +57,17 @@ pub enum ActingMood {
 }
 
 impl ActingMood {
+    pub fn from_tag(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "calm" => Some(Self::Calm),
+            "rage" | "beep" => Some(Self::RageBeep),
+            "data" | "cold" => Some(Self::ColdData),
+            "sleepy" | "sink" => Some(Self::SleepySink),
+            "hype" | "jump" => Some(Self::HypeJump),
+            _ => None,
+        }
+    }
+
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Calm => "calm",
@@ -79,6 +90,18 @@ pub enum PropKind {
 }
 
 impl PropKind {
+    pub fn from_tag(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "pudding" => Some(Self::Pudding),
+            "stove" => Some(Self::Stove),
+            "oden" => Some(Self::Oden),
+            "tea" => Some(Self::Tea),
+            "watt" | "meter" => Some(Self::WattMeter),
+            "none" => Some(Self::None),
+            _ => None,
+        }
+    }
+
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::None => "none",
@@ -91,11 +114,52 @@ impl PropKind {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StageBlocking {
+    Standard,
+    Close,
+    Wide,
+    Swap,
+}
+
+impl StageBlocking {
+    pub fn from_tag(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "close" | "duel" | "zoom" => Self::Close,
+            "wide" | "far" | "drift" => Self::Wide,
+            "swap" | "flip" => Self::Swap,
+            _ => Self::Standard,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Standard => "std",
+            Self::Close => "close",
+            Self::Wide => "wide",
+            Self::Swap => "swap",
+        }
+    }
+}
+
+/// Director stage & character-gene plan hot-reloaded from `work/stage.json` (`デ量` closed loop).
+#[derive(Clone, Debug, Default)]
+pub struct StagePlan {
+    pub theme: String,
+    pub mood: String,
+    pub prop: String,
+    pub blocking: String,
+    pub guest_name: String,
+    pub gene: String,
+}
+
 #[derive(Clone, Debug)]
 pub struct SceneCue {
     pub theme: StageTheme,
     pub mood: ActingMood,
     pub prop: PropKind,
+    pub blocking: StageBlocking,
+    pub gene_spec: String,
     pub data_tag: String, // e.g. "0.01W" or "18.2C" for ColdData HUD
 }
 
@@ -105,6 +169,8 @@ impl Default for SceneCue {
             theme: StageTheme::Kotatsu,
             mood: ActingMood::Calm,
             prop: PropKind::None,
+            blocking: StageBlocking::Standard,
+            gene_spec: String::new(),
             data_tag: String::new(),
         }
     }
@@ -113,8 +179,22 @@ impl Default for SceneCue {
 impl SceneCue {
     /// Deterministic director inference from speaker, subtitle, state, and PDCA theme hint.
     pub fn infer(speaker: &str, subtitle: &str, state: AirState, theme_hint: &str) -> Self {
-        let mut theme = if !theme_hint.is_empty() {
-            StageTheme::from_tag(theme_hint)
+        let plan = StagePlan {
+            theme: theme_hint.to_string(),
+            ..Default::default()
+        };
+        Self::infer_with_plan(speaker, subtitle, state, &plan)
+    }
+
+    /// Full stage & character-gene cue inference combining live text signals with `デ量`'s `StagePlan`.
+    pub fn infer_with_plan(
+        speaker: &str,
+        subtitle: &str,
+        state: AirState,
+        plan: &StagePlan,
+    ) -> Self {
+        let mut theme = if !plan.theme.trim().is_empty() {
+            StageTheme::from_tag(&plan.theme)
         } else if subtitle.contains("データ")
             || subtitle.contains("計算")
             || subtitle.contains("センサー")
@@ -155,6 +235,8 @@ impl SceneCue {
                     || subtitle.contains("ゼロ")))
         {
             ActingMood::ColdData
+        } else if let Some(m) = ActingMood::from_tag(&plan.mood) {
+            m
         } else if subtitle.contains("眠")
             || subtitle.contains("ぬるい")
             || subtitle.contains("スリープ")
@@ -177,14 +259,29 @@ impl SceneCue {
             PropKind::Tea
         } else if !data_tag.is_empty() || subtitle.contains("電気") || subtitle.contains("電力") {
             PropKind::WattMeter
+        } else if let Some(p) = PropKind::from_tag(&plan.prop) {
+            p
         } else {
             PropKind::None
+        };
+
+        let spk = speaker.trim();
+        let is_guest = !spk.is_empty()
+            && !spk.contains("ぬくみ")
+            && !spk.contains("ロボ")
+            && spk != "局";
+        let gene_spec = if is_guest && !plan.gene.trim().is_empty() {
+            plan.gene.trim().to_ascii_lowercase()
+        } else {
+            String::new()
         };
 
         Self {
             theme,
             mood,
             prop,
+            blocking: StageBlocking::from_tag(&plan.blocking),
+            gene_spec,
             data_tag,
         }
     }
@@ -282,7 +379,7 @@ impl SubtitleOverlay {
     }
 }
 
-/// Procedural visual genome derived deterministically from any guest speaker's name.
+/// Procedural visual genome derived from speaker name and optional `デ量` gene DNA (`shape-palette-crest`).
 #[derive(Clone, Copy)]
 struct ActorGene {
     body_shape: u8, // 0=Round, 1=ChipBox, 2=CapsulePlug, 3=DiamondSpirit
@@ -294,24 +391,30 @@ struct ActorGene {
 }
 
 impl ActorGene {
+    fn palettes() -> &'static [([u8; 3], [u8; 3], [u8; 3])] {
+        &[
+            ([217, 119, 6], [254, 243, 199], [30, 41, 59]),   // 0: amber
+            ([16, 185, 129], [209, 250, 229], [15, 23, 42]),  // 1: emerald
+            ([168, 85, 247], [243, 232, 255], [30, 27, 75]),  // 2: violet
+            ([236, 72, 153], [252, 231, 243], [49, 16, 38]),  // 3: rose
+            ([56, 189, 248], [224, 242, 254], [15, 23, 42]),  // 4: cyan
+        ]
+    }
+
     fn from_name(name: &str) -> Self {
         let mut h: u32 = 2166136261;
         for b in name.as_bytes() {
             h ^= *b as u32;
             h = h.wrapping_mul(16777619);
         }
-        let palettes: &[([u8; 3], [u8; 3], [u8; 3])] = &[
-            ([217, 119, 6], [254, 243, 199], [30, 41, 59]),
-            ([16, 185, 129], [209, 250, 229], [15, 23, 42]),
-            ([168, 85, 247], [243, 232, 255], [30, 27, 75]),
-            ([236, 72, 153], [252, 231, 243], [49, 16, 38]),
-            ([59, 130, 246], [219, 234, 254], [15, 23, 42]),
-        ];
-        let (primary, secondary, eye_col) = palettes[(h as usize) % palettes.len()];
+        let pals = Self::palettes();
+        let (primary, secondary, eye_col) = pals[(h as usize) % pals.len()];
         let body_shape = if name.contains("チップ") || name.contains("BIOS") {
             1
         } else if name.contains("コンセント") || name.contains("ばあ") {
             2
+        } else if name.contains("霊") || name.contains("電球") || name.contains("星") {
+            3
         } else {
             ((h >> 5) % 4) as u8
         };
@@ -342,6 +445,74 @@ impl ActorGene {
             tag,
         }
     }
+
+    fn from_name_and_spec(name: &str, spec: &str) -> Self {
+        let mut g = Self::from_name(name);
+        if spec.trim().is_empty() {
+            return g;
+        }
+        let pals = Self::palettes();
+        for tok in spec
+            .split(|c: char| matches!(c, '-' | '_' | '/' | ':' | ' '))
+            .map(|t| t.trim().to_ascii_lowercase())
+            .filter(|t| !t.is_empty())
+        {
+            match tok.as_str() {
+                "round" => {
+                    g.body_shape = 0;
+                    g.tag = ['R', 'N', 'D', ' '];
+                }
+                "chip" => {
+                    g.body_shape = 1;
+                    g.tag = ['C', 'H', 'I', 'P'];
+                }
+                "plug" => {
+                    g.body_shape = 2;
+                    g.tag = ['P', 'L', 'U', 'G'];
+                }
+                "spirit" | "diamond" => {
+                    g.body_shape = 3;
+                    g.tag = ['S', 'P', 'R', 'T'];
+                }
+                "amber" | "gold" => {
+                    let (p, s, e) = pals[0];
+                    g.primary = p;
+                    g.secondary = s;
+                    g.eye_col = e;
+                }
+                "emerald" | "green" => {
+                    let (p, s, e) = pals[1];
+                    g.primary = p;
+                    g.secondary = s;
+                    g.eye_col = e;
+                }
+                "violet" | "purple" => {
+                    let (p, s, e) = pals[2];
+                    g.primary = p;
+                    g.secondary = s;
+                    g.eye_col = e;
+                }
+                "rose" | "pink" => {
+                    let (p, s, e) = pals[3];
+                    g.primary = p;
+                    g.secondary = s;
+                    g.eye_col = e;
+                }
+                "cyan" | "blue" => {
+                    let (p, s, e) = pals[4];
+                    g.primary = p;
+                    g.secondary = s;
+                    g.eye_col = e;
+                }
+                "prongs" => g.crest = 0,
+                "halo" => g.crest = 1,
+                "pins" => g.crest = 2,
+                "ribbon" => g.crest = 3,
+                _ => {}
+            }
+        }
+        g
+    }
 }
 
 /// Persistent 30fps spring-animated stage state across frames.
@@ -353,6 +524,7 @@ pub struct StageWorld {
     robo_y: f32,
     robo_scale: f32,
     guest_name: String,
+    guest_gene_spec: String,
     guest_presence: f32, // 0.0 (offstage) .. 1.0 (center stage)
     guest_hold_frames: u32,
     prop_presence: f32,
@@ -381,6 +553,7 @@ impl StageWorld {
             robo_y: 306.0,
             robo_scale: 1.0,
             guest_name: String::new(),
+            guest_gene_spec: String::new(),
             guest_presence: 0.0,
             guest_hold_frames: 0,
             prop_presence: 0.0,
@@ -417,6 +590,9 @@ impl StageWorld {
 
         if is_guest {
             self.guest_name = spk_trimmed.to_string();
+            if !cue.gene_spec.is_empty() {
+                self.guest_gene_spec = cue.gene_spec.clone();
+            }
             self.guest_hold_frames = 75; // stay on stage ~2.5s after speaking
         } else if self.guest_hold_frames > 0 {
             self.guest_hold_frames -= 1;
@@ -452,12 +628,34 @@ impl StageWorld {
         self.bg_g += (tg - self.bg_g) * 0.08;
         self.bg_b += (tb - self.bg_b) * 0.08;
 
-        // Dynamic blocking targets (step forward when speaking; part wider if guest enters center!)
+        // Dynamic blocking choreography (`std` / `close` 詰め寄り / `wide` 引き / `swap` 左右交代)
         let guest_spread = self.guest_presence * 95.0;
-        let target_nx = if is_nukumi { 385.0 } else { 315.0 } - guest_spread;
-        let target_rx = if is_robo { 895.0 } else { 965.0 } + guest_spread;
-        let mut target_ns = if is_nukumi { 1.12 } else { 0.88 };
-        let mut target_rs = if is_robo { 1.12 } else { 0.88 };
+        let (base_nx, base_rx, block_scale) = match cue.blocking {
+            StageBlocking::Standard => (
+                if is_nukumi { 385.0 } else { 315.0 } - guest_spread,
+                if is_robo { 895.0 } else { 965.0 } + guest_spread,
+                1.0f32,
+            ),
+            StageBlocking::Close => (
+                if is_nukumi { 452.0 } else { 402.0 } - guest_spread * 1.25,
+                if is_robo { 828.0 } else { 878.0 } + guest_spread * 1.25,
+                1.10f32,
+            ),
+            StageBlocking::Wide => (
+                if is_nukumi { 285.0 } else { 235.0 } - guest_spread * 0.5,
+                if is_robo { 995.0 } else { 1045.0 } + guest_spread * 0.5,
+                0.90f32,
+            ),
+            StageBlocking::Swap => (
+                if is_nukumi { 895.0 } else { 965.0 } + guest_spread,
+                if is_robo { 385.0 } else { 315.0 } - guest_spread,
+                1.0f32,
+            ),
+        };
+        let target_nx = base_nx;
+        let target_rx = base_rx;
+        let mut target_ns = (if is_nukumi { 1.12 } else { 0.88 }) * block_scale;
+        let mut target_rs = (if is_robo { 1.12 } else { 0.88 }) * block_scale;
         let mut target_ny = if is_nukumi { 300.0 } else { 324.0 };
         let mut target_ry = if is_robo { 296.0 } else { 320.0 };
 
@@ -466,14 +664,15 @@ impl StageWorld {
         let amp = mouth_open.clamp(0.0, 1.0);
         let mut shake_x = 0i32;
         let mut shake_y = 0i32;
+        let mut guest_dy = 0i32;
 
         match cue.mood {
             ActingMood::RageBeep => {
                 if is_nukumi {
-                    target_ns = 1.20;
+                    target_ns = 1.20 * block_scale;
                     target_ny -= 10.0;
                 } else if is_robo {
-                    target_rs = 1.18;
+                    target_rs = 1.18 * block_scale;
                 }
                 shake_x = (((frame_idx * 7) % 9) as i32 - 4) * if state == AirState::Beep { 2 } else { 1 };
                 shake_y = ((frame_idx * 11) % 7) as i32 - 3;
@@ -481,10 +680,12 @@ impl StageWorld {
             ActingMood::SleepySink => {
                 if is_nukumi {
                     target_ny += 24.0;
-                    target_ns = 0.94;
+                    target_ns = 0.94 * block_scale;
                 } else if is_robo {
                     target_ry += 20.0;
-                    target_rs = 0.94;
+                    target_rs = 0.94 * block_scale;
+                } else if is_guest {
+                    guest_dy = 18;
                 }
             }
             ActingMood::HypeJump => {
@@ -493,11 +694,13 @@ impl StageWorld {
                     target_ny -= hop;
                 } else if is_robo {
                     target_ry -= hop;
+                } else if is_guest {
+                    guest_dy = -(hop as i32);
                 }
             }
             ActingMood::ColdData => {
                 if is_robo {
-                    target_rs = 1.15;
+                    target_rs = 1.15 * block_scale;
                     target_ry -= 6.0;
                 }
             }
@@ -592,8 +795,12 @@ impl StageWorld {
         }
         if self.guest_presence > 0.04 && !self.guest_name.is_empty() {
             let gy = 308 - ((1.0 - self.guest_presence) * 260.0) as i32
-                + if is_guest { -voice_bob / 2 } else { 0 };
-            let gene = ActorGene::from_name(&self.guest_name);
+                + if is_guest {
+                    guest_dy - voice_bob / 2
+                } else {
+                    0
+                };
+            let gene = ActorGene::from_name_and_spec(&self.guest_name, &self.guest_gene_spec);
             draw_guest_actor(
                 buf,
                 640 + if is_guest { shake_x } else { 0 },
@@ -603,6 +810,7 @@ impl StageWorld {
                 is_guest,
                 blink,
                 mouth_open,
+                cue.mood,
                 frame_idx,
             );
         }
@@ -615,7 +823,7 @@ impl StageWorld {
             }
         }
 
-        // 6. Top-left LIVE/BEEP + active theme HUD pill
+        // 6. Top-left LIVE/BEEP + active theme + blocking HUD pill
         let (badge_bg, badge_txt) = if state == AirState::Beep {
             ([217, 119, 6], "BEEP")
         } else {
@@ -623,15 +831,18 @@ impl StageWorld {
         };
         fill_rect(buf, 48, 36, 128, 42, badge_bg, 240);
         draw_ascii(buf, 68, 47, 3, badge_txt, [255, 255, 255]);
-        fill_rect(buf, 184, 36, 168, 42, [15, 23, 42], 195);
-        draw_ascii(
-            buf,
-            198,
-            49,
-            2,
-            &cue.theme.as_str().to_ascii_uppercase(),
-            desk_line,
-        );
+        let hud_tag = if cue.blocking == StageBlocking::Standard {
+            cue.theme.as_str().to_ascii_uppercase()
+        } else {
+            format!(
+                "{}-{}",
+                cue.theme.as_str().to_ascii_uppercase(),
+                cue.blocking.as_str().to_ascii_uppercase()
+            )
+        };
+        let pill_w = (hud_tag.len() as i32 * 12 + 32).max(168);
+        fill_rect(buf, 184, 36, pill_w, 42, [15, 23, 42], 195);
+        draw_ascii(buf, 198, 49, 2, &hud_tag, desk_line);
 
         // 7. Subtitle card (collision-safe lower third `y = 526..678`)
         let accent = if state == AirState::Beep {
@@ -1166,12 +1377,12 @@ fn draw_guest_actor(
     active: bool,
     blink: bool,
     mouth_open: f32,
+    mood: ActingMood,
     frame_idx: u64,
 ) {
-    // Crest / prongs / halo
+    // Crest: 0=Prongs, 1=Halo, 2=TwinPins, 3=Ribbon
     match gene.crest {
         0 => {
-            // Power-plug prongs (e.g. コンセントばあちゃん!)
             fill_rect(
                 buf,
                 gx - scale_i(28, scale),
@@ -1203,22 +1414,58 @@ fn draw_guest_actor(
                 235,
             );
         }
+        2 => {
+            // Twin cyber antenna pins with pulsing orb tips
+            let pulse = if (frame_idx / 8) % 2 == 0 {
+                [56, 189, 248]
+            } else {
+                [250, 204, 21]
+            };
+            for sx in [-32i32, 26i32] {
+                fill_rect(
+                    buf,
+                    gx + scale_i(sx, scale),
+                    gy - scale_i(114, scale),
+                    scale_i(6, scale),
+                    scale_i(40, scale),
+                    [148, 163, 184],
+                    255,
+                );
+                fill_circle(
+                    buf,
+                    gx + scale_i(sx + 3, scale),
+                    gy - scale_i(118, scale),
+                    scale_i(9, scale),
+                    pulse,
+                    255,
+                );
+            }
+        }
         _ => {
+            // Ribbon headband bow
+            fill_rect(
+                buf,
+                gx - scale_i(46, scale),
+                gy - scale_i(84, scale),
+                scale_i(92, scale),
+                scale_i(14, scale),
+                [225, 29, 72],
+                255,
+            );
             fill_circle(
                 buf,
                 gx,
-                gy - scale_i(96, scale),
-                scale_i(14, scale),
-                gene.primary,
+                gy - scale_i(86, scale),
+                scale_i(16, scale),
+                [251, 191, 36],
                 255,
             );
         }
     }
 
-    // Body silhouette from gene
+    // Body silhouette from gene (0=Round, 1=ChipBox, 2=CapsulePlug, 3=DiamondSpirit)
     match gene.body_shape {
         1 => {
-            // Microchip / BIOS silhouette with gold pins!
             for p in 0..4 {
                 let py = gy - scale_i(48, scale) + p * scale_i(28, scale);
                 fill_rect(
@@ -1260,7 +1507,6 @@ fn draw_guest_actor(
             );
         }
         2 => {
-            // Rounded plug / elder silhouette
             fill_rect(
                 buf,
                 gx - scale_i(68, scale),
@@ -1278,6 +1524,21 @@ fn draw_guest_actor(
                 gene.secondary,
                 255,
             );
+        }
+        3 => {
+            // Floating stepped DiamondSpirit / crystal octahedron silhouette!
+            let float_y = (((frame_idx as f32) * 0.14).sin() * 6.0) as i32;
+            let cy = gy + float_y;
+            let max_r = scale_i(86, scale).max(16);
+            for dy in -max_r..=max_r {
+                let half = (max_r - dy.abs()).max(1);
+                fill_rect(buf, gx - half, cy + dy, half * 2, 1, gene.primary, 245);
+            }
+            let in_r = scale_i(62, scale).max(10);
+            for dy in -in_r..=in_r {
+                let half = (in_r - dy.abs()).max(1);
+                fill_rect(buf, gx - half, cy + dy, half * 2, 1, gene.secondary, 255);
+            }
         }
         _ => {
             fill_circle(
@@ -1301,7 +1562,7 @@ fn draw_guest_actor(
     }
 
     let ey = gy - scale_i(10, scale);
-    if blink {
+    if blink || (active && mood == ActingMood::SleepySink) {
         fill_rect(
             buf,
             gx - scale_i(30, scale),
@@ -1320,6 +1581,16 @@ fn draw_guest_actor(
             gene.eye_col,
             255,
         );
+        if active && mood == ActingMood::SleepySink {
+            draw_ascii(
+                buf,
+                gx + scale_i(52, scale),
+                gy - scale_i(64, scale),
+                2,
+                "ZZZ",
+                [199, 210, 254],
+            );
+        }
     } else {
         fill_circle(
             buf,
@@ -1337,6 +1608,36 @@ fn draw_guest_actor(
             gene.eye_col,
             255,
         );
+        if active && mood == ActingMood::RageBeep {
+            fill_rect(
+                buf,
+                gx - scale_i(32, scale),
+                ey - scale_i(12, scale),
+                scale_i(22, scale),
+                4,
+                [225, 29, 72],
+                255,
+            );
+            fill_rect(
+                buf,
+                gx + scale_i(10, scale),
+                ey - scale_i(12, scale),
+                scale_i(22, scale),
+                4,
+                [225, 29, 72],
+                255,
+            );
+        } else if active && mood == ActingMood::ColdData {
+            fill_rect(
+                buf,
+                gx - scale_i(42, scale),
+                ey - scale_i(6, scale),
+                scale_i(84, scale),
+                scale_i(12, scale),
+                [34, 211, 238],
+                145,
+            );
+        }
     }
     let mh = if active {
         4 + scale_i((mouth_open * 22.0) as i32, scale)
@@ -1562,26 +1863,43 @@ mod tests {
         assert_eq!(cue_data.data_tag, "18.2C");
 
         world.step_and_render(&mut buf_a, AirState::Live, 0, "ぬくみ", 0.5, &cue_data, None);
-        // Summon guest コンセントばあちゃん onto center stage
-        let cue_guest = SceneCue::infer(
-            "コンセントばあちゃん",
-            "おでんの出汁が温まったよ！",
+        // Summon デ量-designed guest 省エネ電球 with custom DiamondSpirit gene + Swap blocking!
+        let plan = StagePlan {
+            theme: "breeze".into(),
+            mood: "hype".into(),
+            prop: "watt".into(),
+            blocking: "swap".into(),
+            guest_name: "省エネ電球".into(),
+            gene: "spirit-cyan-pins".into(),
+        };
+        let cue_guest = SceneCue::infer_with_plan(
+            "省エネ電球",
+            "おでんの出汁も省エネ保温やで！",
             AirState::Live,
-            "kotatsu",
+            &plan,
         );
+        assert_eq!(cue_guest.theme, StageTheme::Breeze);
+        assert_eq!(cue_guest.blocking, StageBlocking::Swap);
+        assert_eq!(cue_guest.gene_spec, "spirit-cyan-pins");
         assert_eq!(cue_guest.prop, PropKind::Oden);
-        for f in 1..=12 {
+
+        let gene = ActorGene::from_name_and_spec("省エネ電球", &cue_guest.gene_spec);
+        assert_eq!(gene.body_shape, 3);
+        assert_eq!(gene.crest, 2);
+
+        for f in 1..=14 {
             world.step_and_render(
                 &mut buf_b,
                 AirState::Live,
                 f,
-                "コンセントばあちゃん",
+                "省エネ電球",
                 0.7,
                 &cue_guest,
                 None,
             );
         }
         assert!(world.guest_presence > 0.8, "guest must slide onto stage");
+        assert!(world.nukumi_x > 700.0 && world.robo_x < 550.0, "swap blocking must cross sides");
         assert!(
             world.last_motion_pct > 0.5,
             "living stage must produce measurable pixel motion"

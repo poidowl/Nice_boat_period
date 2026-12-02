@@ -175,6 +175,12 @@ TOPIC_LINE_RE = re.compile(
 INLINE_TOPIC_RE = re.compile(
     r"(?:【|\[\[?|［)\s*新(?:お[題题]|話題|话题)\s*(?:】|\]\]?|］)\s*[:：\-—]?\s*([^\n]+?)\s*$"
 )
+STAGE_LINE_RE = re.compile(
+    r"^[\s\-\*•\d\.、）\)]*(?:【|\[\[?|［)\s*新(?:絵面|画面|绘面|舞台)\s*(?:】|\]\]?|］)\s*[:：\-—]?\s*(.+?)\s*$"
+)
+INLINE_STAGE_RE = re.compile(
+    r"(?:【|\[\[?|［)\s*新(?:絵面|画面|绘面|舞台)\s*(?:】|\]\]?|］)\s*[:：\-—]?\s*([^\n]+?)\s*$"
+)
 
 _DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
@@ -367,8 +373,208 @@ def is_valid_japanese_topic(topic: str) -> bool:
     return True
 
 
+def is_valid_japanese_guest(name: str) -> bool:
+    if not name or len(name) < 2 or len(name) > 10:
+        return False
+    low = name.lower()
+    if low in ("none", "null", "auto") or name in ("なし", "無し", "不要", "ぬくみ", "ロボ", "ロボアンカ", "局"):
+        return False
+    if any(ph in name for ph in ("新キャラ", "キャラ名", "字以内", "日本語", "落とし前", "シノギ", "カチコミ", "スジを通", "筋を通", "■")):
+        return False
+    if re.search(r"[A-Za-z=;:/\|]", name):
+        return False
+    if HANGUL_RE.search(name) or not JP_KANA_RE.search(name):
+        return False
+    if has_simplified_cn_char(name) or any(w in name for w in MANDARIN_SHARED_WORDS):
+        return False
+    return True
+
+
+_THEME_ALIASES: dict[str, str] = {
+    "kotatsu": "kotatsu", "こたつ": "kotatsu", "暖炉": "kotatsu",
+    "cyber": "cyber", "data": "cyber", "サイバー": "cyber", "電脳": "cyber",
+    "ninkyo": "ninkyo", "crimson": "ninkyo", "任侠": "ninkyo", "熱血": "ninkyo",
+    "breeze": "breeze", "night": "breeze", "夜風": "breeze", "静寂": "breeze",
+}
+_BLOCKING_ALIASES: dict[str, str] = {
+    "std": "std", "standard": "std", "通常": "std",
+    "close": "close", "duel": "close", "zoom": "close", "寄り": "close", "ドアップ": "close", "詰め寄り": "close",
+    "wide": "wide", "far": "wide", "drift": "wide", "引き": "wide", "遠景": "wide",
+    "swap": "swap", "flip": "swap", "交代": "swap", "入れ替え": "swap", "逆": "swap",
+}
+_MOOD_ALIASES: dict[str, str] = {
+    "calm": "calm", "data": "data", "cold": "data",
+    "sleepy": "sleepy", "sink": "sleepy", "hype": "hype", "jump": "hype", "rage": "rage",
+}
+_PROP_ALIASES: dict[str, str] = {
+    "none": "none", "なし": "none",
+    "pudding": "pudding", "プリン": "pudding",
+    "stove": "stove", "ストーブ": "stove",
+    "oden": "oden", "おでん": "oden",
+    "tea": "tea", "お茶": "tea",
+    "watt": "watt", "meter": "watt", "電力": "watt",
+}
+_GENE_SHAPES = ("round", "chip", "plug", "spirit")
+_GENE_PALETTES = ("amber", "emerald", "violet", "rose", "cyan")
+_GENE_CRESTS = ("prongs", "halo", "pins", "ribbon")
+
+
+def _normalize_gene_spec(raw_gene: str, guest_name: str) -> str:
+    shape = ""
+    palette = ""
+    crest = ""
+    for tok in re.split(r"[\-_/:,\s]+", str(raw_gene or "").strip().lower()):
+        if tok in _GENE_SHAPES:
+            shape = tok
+        elif tok == "diamond":
+            shape = "spirit"
+        elif tok in _GENE_PALETTES:
+            palette = tok
+        elif tok == "gold":
+            palette = "amber"
+        elif tok == "green":
+            palette = "emerald"
+        elif tok == "purple":
+            palette = "violet"
+        elif tok == "pink":
+            palette = "rose"
+        elif tok == "blue":
+            palette = "cyan"
+        elif tok in _GENE_CRESTS:
+            crest = tok
+    if not (shape or palette or crest) and not guest_name:
+        return ""
+    h = sum((i + 1) * ord(ch) for i, ch in enumerate(guest_name or "guest"))
+    if not shape:
+        shape = _GENE_SHAPES[h % len(_GENE_SHAPES)]
+    if not palette:
+        palette = _GENE_PALETTES[(h >> 3) % len(_GENE_PALETTES)]
+    if not crest:
+        crest = _GENE_CRESTS[(h >> 6) % len(_GENE_CRESTS)]
+    return f"{shape}-{palette}-{crest}"
+
+
+def extract_stage_plan(
+    raw_text: str,
+    window: list[dict] | None = None,
+    active_cycle: dict | None = None,
+    now_ts: int = 0,
+    row: int = 0,
+    kritik_id: str = "",
+    ttl_sec: int = 2400,
+) -> dict:
+    """Extracts validated `【新絵面】` stage & character-gene plan + applies anti-stagnation rotation."""
+    s = normalize_q2_glitches(strip_think(raw_text))
+    stage_lines: list[str] = []
+    for raw_line in s.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        m_st = STAGE_LINE_RE.match(line)
+        if m_st:
+            stage_lines.append(m_st.group(1))
+            continue
+        m_in = INLINE_STAGE_RE.search(line)
+        if m_in:
+            stage_lines.append(m_in.group(1))
+
+    theme = ""
+    blocking = ""
+    mood = ""
+    prop = ""
+    guest_name = ""
+    raw_gene = ""
+
+    if stage_lines:
+        spec = stage_lines[-1]
+        for seg in re.split(r"[;；/｜|、,]+", spec):
+            seg = seg.strip()
+            if not seg:
+                continue
+            if "=" in seg or ":" in seg or "：" in seg:
+                k, v = re.split(r"[=:：]", seg, maxsplit=1)
+                kl = k.strip().lower()
+                vc = _clean_topic_candidate(v)
+                vl = vc.lower()
+                if kl in ("theme", "bg", "背景"):
+                    theme = _THEME_ALIASES.get(vl, _THEME_ALIASES.get(vc, theme))
+                elif kl in ("blocking", "cam", "構図", "立ち位置"):
+                    blocking = _BLOCKING_ALIASES.get(vl, _BLOCKING_ALIASES.get(vc, blocking))
+                elif kl in ("mood", "act", "芝居"):
+                    mood = _MOOD_ALIASES.get(vl, mood)
+                elif kl in ("prop", "item", "小物"):
+                    prop = _PROP_ALIASES.get(vl, _PROP_ALIASES.get(vc, prop))
+                elif kl in ("guest", "ゲスト", "新キャラ", "角色"):
+                    if is_valid_japanese_guest(vc):
+                        guest_name = vc
+                elif kl in ("gene", "dna", "遺伝子", "基因"):
+                    raw_gene = vc
+            else:
+                low_seg = _clean_topic_candidate(seg).lower()
+                if low_seg in _THEME_ALIASES and not theme:
+                    theme = _THEME_ALIASES[low_seg]
+                elif low_seg in _BLOCKING_ALIASES and not blocking:
+                    blocking = _BLOCKING_ALIASES[low_seg]
+                elif "-" in low_seg and not raw_gene:
+                    raw_gene = low_seg
+
+    win = list(window or [])
+    th_counts: collections.Counter[str] = collections.Counter()
+    bl_counts: collections.Counter[str] = collections.Counter()
+    motions: list[float] = []
+    for it in win:
+        th = str(it.get("theme", "")).strip()
+        bl = str(it.get("blocking", "")).strip()
+        if th:
+            th_counts[th] += 1
+        if bl:
+            bl_counts[bl] += 1
+        if isinstance(it.get("motion_pct"), (int, float)):
+            motions.append(float(it["motion_pct"]))
+
+    prev_stage = (active_cycle or {}).get("stage_plan") if isinstance(active_cycle, dict) else None
+    prev_theme = str((prev_stage or {}).get("theme", "")).strip()
+    prev_block = str((prev_stage or {}).get("blocking", "")).strip()
+
+    total_th = sum(th_counts.values())
+    if total_th >= 6:
+        dom_th, dom_cnt = th_counts.most_common(1)[0]
+        if (not theme and dom_cnt / total_th >= 0.70) or (theme and theme == dom_th and dom_cnt / total_th >= 0.85):
+            for cand_th in ("kotatsu", "cyber", "breeze", "ninkyo"):
+                if cand_th != dom_th and cand_th != prev_theme:
+                    theme = cand_th
+                    break
+
+    avg_motion = (sum(motions) / len(motions)) if motions else 2.0
+    total_bl = sum(bl_counts.values())
+    if not blocking and (
+        (motions and avg_motion < 1.5)
+        or (total_bl >= 6 and bl_counts.most_common(1)[0][1] / total_bl >= 0.80)
+    ):
+        dom_bl = bl_counts.most_common(1)[0][0] if total_bl > 0 else "std"
+        for cand_bl in ("close", "swap", "wide", "std"):
+            if cand_bl != dom_bl and cand_bl != prev_block:
+                blocking = cand_bl
+                break
+
+    gene = _normalize_gene_spec(raw_gene, guest_name)
+    return {
+        "schema_version": 1,
+        "ts": int(now_ts) if now_ts > 0 else int(time.time()),
+        "ttl_sec": max(300, min(7200, int(ttl_sec))),
+        "row": max(0, int(row)),
+        "kritik_id": str(kritik_id or ""),
+        "theme": theme,
+        "blocking": blocking or "std",
+        "mood": mood,
+        "prop": prop,
+        "guest_name": guest_name,
+        "gene": gene,
+    }
+
+
 def sanitize_deryou_zh(raw_text: str) -> tuple[str, str]:
-    """Strips `<think>`, normalizes `q2_0` script-mixing & Hangul, and extracts validated `fresh_topic_ja`."""
+    """Strips `<think>`, normalizes `q2_0` script-mixing & Hangul, strips `【新絵面】`, and extracts validated `fresh_topic_ja`."""
     s = normalize_q2_glitches(strip_think(raw_text))
     if not s:
         return "", ""
@@ -379,6 +585,13 @@ def sanitize_deryou_zh(raw_text: str) -> tuple[str, str]:
         line = raw_line.strip()
         if not line:
             continue
+        if STAGE_LINE_RE.match(line):
+            continue
+        m_st_in = INLINE_STAGE_RE.search(line)
+        if m_st_in and m_st_in.start() > 0:
+            line = line[: m_st_in.start()].rstrip(" 　。；;，,")
+            if not line:
+                continue
         m = TOPIC_LINE_RE.match(line)
         if m:
             candidates.append(m.group(1))
@@ -1243,12 +1456,14 @@ def build_system_zh(beep_policy: str = "normal") -> str:
             "3. 消音节制：消音非必须；仅高潮自然契合时最多点缀1处任侠词（仅限：落とし前、シノギ、カチコミ、スジを通す）。\n"
         )
     return (
-        "你是深夜自律电台「文心局」总导演「デ量」。台上仅「ぬくみ」（任侠亲分、自称「ワシ」）与「ロボアンカ」（低音机器人，禁行头「ピー。」）。\n"
-        "请据实测写4〜5条简体中文批注（260字内）指导「关亡婆」：\n"
-        "1. 诊断：仅据实测与PDCA指出节奏、复读、反差或声源问题；未提供写「未計測」，标「参考・古い計測」勿当实时变化。\n"
-        "2. 话题与反转：切换全新切入点（禁重复上轮话题），设计第3句冷面拆台或量化反转。\n"
+        "你是深夜自律直播「文心局」总导演兼舞台美术「デ量」。主角为「ぬくみ」（任侠亲分、自称「ワシ」）与「ロボアンカ」（低音机器人，禁行头「ピー。」），你还可设计第3名纯日文即席角色（ゲスト）与程序化基因（gene）登台！\n"
+        "请据实测写4条简体中文批注（220字内）指导「关亡婆」：\n"
+        "1. 诊断：据实测与絵面実測指出节奏、复读或画面固定问题；未提供写「未計測」，标「参考・古い計測」勿当实时变化。\n"
+        "2. 话题与舞台：切换全新切入点（禁重复上轮话题），设计第3句反转及舞台走位/新角色乱入。\n"
         + beep_rule
-        + "勿代写日文台词（角色名写ぬくみ/ロボアンカ）；末行单独输出纯日文：【新お題】<22字以内の具体的な日本語お題>\n"
+        + "勿代写日文台词；末尾两行按序输出：\n"
+        "【新絵面】theme=<kotatsu|cyber|ninkyo|breeze>;blocking=<std|close|wide|swap>;guest=<純日本語2〜8字の新キャラ名|none>;gene=<chip|plug|spirit|round>-<amber|emerald|violet|rose|cyan>-<prongs|halo|pins|ribbon>;mood=<calm|data|sleepy|hype>;prop=<pudding|stove|oden|tea|watt|none>\n"
+        "【新お題】<22字以内の具体的な日本語お題>\n"
         "【安全边界】严禁自伤、暴力、违法药物武器、儿童侵害、色情歧视、隐私或侵权。"
     )
 
@@ -1364,8 +1579,9 @@ def build_broadcast_report(
         beep_tail = "消音非必须（仅高潮最多点缀1处『落とし前・シノギ・カチコミ・スジを通す』）。"
 
     footer = (
-        f"\n\n请据以上实测与PDCA结果，用简体中文写4〜5条导演批注（260字以内）："
-        f"指出节奏或套路问题，切换全新话题并设计第3句反转；{beep_tail}勿代写日文台词。末行必须输出：\n"
+        f"\n\n请据以上实测与PDCA结果写4条中文导演批注（220字内）："
+        f"打破对话与画面套路并设计反转；{beep_tail}勿代写日文台词。末尾两行输出：\n"
+        f"【新絵面】theme=<kotatsu|cyber|ninkyo|breeze>;blocking=<std|close|wide|swap>;guest=<純日本語2〜8字の新キャラ名|none>;gene=<chip|plug|spirit|round>-<amber|emerald|violet|rose|cyan>-<prongs|halo|pins|ribbon>;mood=<calm|data|sleepy|hype>;prop=<pudding|stove|oden|tea|watt|none>\n"
         f"【新お題】<22字以内の具体的な日本語お題>"
     )
 
@@ -1428,27 +1644,40 @@ def build_broadcast_report(
             t_lines.append(f"- [{src}/{st}] {spk}：{sub}")
 
         vis_themes: collections.Counter[str] = collections.Counter()
+        vis_blocks: collections.Counter[str] = collections.Counter()
         vis_moods: collections.Counter[str] = collections.Counter()
+        vis_guests: collections.Counter[str] = collections.Counter()
         vis_props = 0
         motions: list[float] = []
         for it in window:
             th = str(it.get("theme", "")).strip()
+            bl = str(it.get("blocking", "")).strip()
             md = str(it.get("mood", "")).strip()
             pr = str(it.get("prop", "")).strip()
+            spk_raw = str(it.get("speaker", "")).strip()
             if th:
                 vis_themes[th] += 1
+            if bl:
+                vis_blocks[bl] += 1
             if md:
                 vis_moods[md] += 1
             if pr and pr != "none":
                 vis_props += 1
+            if spk_raw and spk_raw not in ("局", "ぬくみ", "ロボアンカ") and str(it.get("state", "")) != "NICE_BOAT":
+                vis_guests[spk_raw] += 1
             if isinstance(it.get("motion_pct"), (int, float)):
                 motions.append(float(it["motion_pct"]))
         vis_line = ""
-        if vis_themes or vis_moods:
+        if vis_themes or vis_moods or vis_guests:
             th_s = ",".join(f"{k}:{v}" for k, v in vis_themes.most_common(3)) or "固定"
+            bl_s = ",".join(f"{k}:{v}" for k, v in vis_blocks.most_common(2)) or "std"
             md_s = ",".join(f"{k}:{v}" for k, v in vis_moods.most_common(3)) or "calm"
+            g_tot = sum(vis_guests.values())
+            g_s = ",".join(k for k, _ in vis_guests.most_common(2)) if g_tot else "なし"
             avg_m = f"{(sum(motions) / len(motions)):.1f}%" if motions else "計測中"
-            vis_line = f"・絵面実測: 背景({th_s}) / 芝居({md_s}) / 小物召喚={vis_props}回 / 画面運動率={avg_m}\n"
+            vis_line = (
+                f"・絵面実測: 背景({th_s}) / 構図({bl_s}) / 芝居({md_s}) / ゲスト={g_tot}回({g_s}) / 小物={vis_props}回 / 運動率={avg_m}\n"
+            )
 
         body = (
             f"【ミニマル文心局 ライブ配信実測データ】({now_jst})\n"
@@ -2162,7 +2391,18 @@ def _commit_harvested_critique(
         forced_beep_policy=pending_beep_policy or None,
     )
 
-    # Atomic Write Ordering: 1. deryou_zh.txt -> 2. deryou_zh.json -> 3. deryou_state.json
+    stage_plan = extract_stage_plan(
+        raw_answer,
+        window=eval_window,
+        active_cycle=active_cycle,
+        now_ts=now_ts,
+        row=directive_v2["row"],
+        kritik_id=directive_v2["kritik_id"],
+        ttl_sec=directive_v2["ttl_sec"],
+    )
+
+    # Atomic Write Ordering: 1. stage.json -> 2. deryou_zh.txt -> 3. deryou_zh.json -> 4. deryou_state.json
+    write_atomic(zh_path.parent / "stage.json", json.dumps(stage_plan, ensure_ascii=False, indent=2) + "\n")
     write_atomic(zh_path, clean_zh + "\n")
     write_atomic(zh_meta_path, json.dumps(directive_v2, ensure_ascii=False, indent=2) + "\n")
 
@@ -2187,6 +2427,7 @@ def _commit_harvested_critique(
         "fresh_topic_ja": directive_v2["fresh_topic_ja"],
         "force_alternating_speakers": directive_v2["force_alternating_speakers"],
         "banned_phrases": list(directive_v2["banned_phrases"]),
+        "stage_plan": stage_plan,
         "zh_full": clean_zh,
         "baseline_metrics": metrics,
     }
@@ -2642,6 +2883,29 @@ def run_self_test() -> int:
         clean_bad_top, bad_ft = sanitize_deryou_zh("1. 节奏诊断。\n【新お题】过期酸奶のシノギ")
         assert bad_ft == ""
         assert "过期酸奶" not in clean_bad_top
+
+        raw_with_stage = (
+            "1. 画面固定在kotatsu太久，切cyber走近景对决。\n"
+            "【新絵面】theme=cyber;blocking=close;guest=省エネ電球;gene=spirit-cyan-pins;mood=hype;prop=watt\n"
+            "【新お題】深夜の待機電力と電球の反乱"
+        )
+        cz_stage, ft_stage = sanitize_deryou_zh(raw_with_stage)
+        assert "【新絵面】" not in cz_stage and ft_stage == "深夜の待機電力と電球の反乱"
+        sp_ok = extract_stage_plan(raw_with_stage, now_ts=1796148900, row=4385, kritik_id="mk_test")
+        assert sp_ok["theme"] == "cyber" and sp_ok["blocking"] == "close"
+        assert sp_ok["guest_name"] == "省エネ電球" and sp_ok["gene"] == "spirit-cyan-pins"
+        assert sp_ok["mood"] == "hype" and sp_ok["prop"] == "watt"
+
+        # Reject Mandarin/beep guest names and auto-rotate stagnant kotatsu theme
+        stagnant_win = [{"theme": "kotatsu", "blocking": "std", "motion_pct": 0.8} for _ in range(8)]
+        sp_guard = extract_stage_plan(
+            "1. 调整画面。\n【新絵面】guest=过期酸奶;gene=chip",
+            window=stagnant_win,
+            now_ts=1796148900,
+        )
+        assert sp_guard["guest_name"] == ""
+        assert sp_guard["theme"] == "cyber", f"stagnant kotatsu must rotate: {sp_guard}"
+        assert sp_guard["blocking"] == "close", f"low motion std must rotate: {sp_guard}"
 
         now_probe = 1796148900
         stale_karada = parse_karada_yt_summary(

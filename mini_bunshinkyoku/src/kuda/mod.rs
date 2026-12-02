@@ -70,6 +70,43 @@ impl VoiceBank {
         }
         default_speaker_options(trimmed)
     }
+
+    /// Synthesizes vocal DNA synced to `デ量`'s visual character gene (`chip` / `plug` / `spirit` / `round`).
+    pub fn options_for_with_gene(&self, speaker: &str, gene_spec: &str) -> KudaOptions {
+        let mut opts = self.options_for(speaker);
+        let trimmed = speaker.trim();
+        if gene_spec.trim().is_empty()
+            || trimmed.is_empty()
+            || trimmed.contains("ぬくみ")
+            || trimmed.contains("ロボ")
+            || self.overrides.contains_key(trimmed)
+        {
+            return opts;
+        }
+        let low = gene_spec.to_ascii_lowercase();
+        if low.contains("chip") {
+            opts.preset = KudaPreset::Genki;
+            opts.flat_hz = Some(192.0);
+            opts.scoop = Some(0.82);
+            opts.rate = Some(1.07);
+        } else if low.contains("plug") {
+            opts.preset = KudaPreset::Amae;
+            opts.flat_hz = Some(160.0);
+            opts.smile = Some(0.44);
+            opts.rate = Some(0.90);
+        } else if low.contains("spirit") || low.contains("diamond") {
+            opts.preset = KudaPreset::Amae;
+            opts.flat_hz = Some(246.0);
+            opts.smile = Some(0.56);
+            opts.rate = Some(0.96);
+        } else if low.contains("round") {
+            opts.preset = KudaPreset::Kawaii;
+            opts.flat_hz = Some(222.0);
+            opts.smile = Some(0.72);
+            opts.rate = Some(1.04);
+        }
+        opts
+    }
 }
 
 pub fn default_speaker_options(speaker: &str) -> KudaOptions {
