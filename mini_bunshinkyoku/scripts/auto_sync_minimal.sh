@@ -61,10 +61,8 @@ main() {
   deployed_file="$repo_dir/mini_bunshinkyoku/target/release/.deployed_sha"
   deployed_sha="$(cat "$deployed_file" 2>/dev/null || true)"
 
-  # Always keep live runtime data files (voices.json, topics.txt, mirrored scripts) synced by content
-  sync_live_assets "$repo_dir" "$live_work_dir"
-
   if [ "$deployed_sha" = "$head_sha" ] && [ -x "$bin_path" ]; then
+    sync_live_assets "$repo_dir" "$live_work_dir"
     run_deryou_tick "$repo_dir" "$live_work_dir"
     exit 0
   fi

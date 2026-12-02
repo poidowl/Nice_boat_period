@@ -18,5 +18,7 @@ work/suki.txt
 work/yosou_kouzu.jsonl
 work/jikken_kiroku.jsonl
 work/mimi_kansa.jsonl
+work/*.jsonl.1
+work/*.tmp
 work/mimi_spool/
 *service_account*.json

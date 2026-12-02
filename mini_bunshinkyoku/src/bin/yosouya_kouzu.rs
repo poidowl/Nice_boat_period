@@ -21,7 +21,12 @@ use std::process;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use mini_bunshinkyoku::jsonl_io::{cap_jsonl_keep_tail, read_jsonl_tail_with_backup};
+
 const VALID_BLOCKINGS: [&str; 4] = ["std", "close", "wide", "swap"];
+const AIR_TAIL_READ_BYTES: u64 = 128 * 1024;
+const YOSOU_LOG_MAX_BYTES: u64 = 384 * 1024;
+const YOSOU_LOG_KEEP_BYTES: u64 = 192 * 1024;
 
 #[derive(Clone, Debug)]
 struct AiredScene {
@@ -181,11 +186,9 @@ fn format_scene_id(seq: u64) -> String {
 }
 
 fn load_aired_scenes(air_log_path: &Path) -> Vec<AiredScene> {
-    let Ok(raw) = fs::read_to_string(air_log_path) else {
-        return Vec::new();
-    };
+    let lines = read_jsonl_tail_with_backup(air_log_path, AIR_TAIL_READ_BYTES);
     let mut out = Vec::new();
-    for line in raw.lines().map(str::trim).filter(|l| !l.is_empty()) {
+    for line in &lines {
         let Some(seq) = extract_u64(line, "scene_seq") else {
             continue;
         };
@@ -217,10 +220,8 @@ fn load_existing_ledger(
 ) -> (HashMap<String, SealedPrediction>, HashSet<String>) {
     let mut preds = HashMap::new();
     let mut graded = HashSet::new();
-    let Ok(raw) = fs::read_to_string(out_path) else {
-        return (preds, graded);
-    };
-    for line in raw.lines().map(str::trim).filter(|l| !l.is_empty()) {
+    let lines = read_jsonl_tail_with_backup(out_path, YOSOU_LOG_MAX_BYTES);
+    for line in &lines {
         let kind = extract_str(line, "kind").unwrap_or_default();
         if kind == "predict" {
             let Some(tid) = extract_str(line, "target_scene_id") else {
@@ -617,6 +618,8 @@ fn run_pass(air_log_path: &Path, out_path: &Path) -> Result<(usize, bool), Strin
         sealed_new = true;
     }
     f.flush().map_err(|e| e.to_string())?;
+    drop(f);
+    let _ = cap_jsonl_keep_tail(out_path, YOSOU_LOG_MAX_BYTES, YOSOU_LOG_KEEP_BYTES);
     Ok((new_grades, sealed_new))
 }
 

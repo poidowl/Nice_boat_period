@@ -25,7 +25,22 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mini_bunshinkyoku::audio::decode_wav_mono16;
+use mini_bunshinkyoku::jsonl_io::{cap_jsonl_keep_tail, read_jsonl_tail_with_backup};
 use mini_bunshinkyoku::kanji_kana::{contains_kanji, to_spoken_hiragana};
+
+const MIMI_LOG_MAX_BYTES: u64 = 256 * 1024;
+const MIMI_LOG_KEEP_BYTES: u64 = 128 * 1024;
+
+#[derive(Clone, Debug)]
+enum AsrBackend<'a> {
+    LiveAuto,
+    Disabled,
+    #[cfg(test)]
+    MockText(&'a str),
+    #[cfg(not(test))]
+    #[allow(dead_code)]
+    Unused(&'a ()),
+}
 
 #[derive(Clone, Debug, Default)]
 struct SpoolSlot {
@@ -58,6 +73,7 @@ struct AuditReport {
     spoken_kana: String,
     verdict: &'static str, // "ok" | "fault" | "skip"
     faults: Vec<String>,
+    asr_warnings: Vec<String>,
     expected_moras: usize,
     dur_ms: u32,
     voiced_ms: u32,
@@ -462,6 +478,9 @@ fn detect_phoneme_faults(subtitle: &str, spoken_kana: &str) -> Vec<String> {
             }
         }
     }
+    if has_subtitle_decimal(subtitle) && !spoken_kana.contains("てん") {
+        faults.push("kana_decimal_missing".to_string());
+    }
     faults
 }
 
@@ -598,7 +617,44 @@ fn ensure_macos_sfspeech_helper(spool_dir: &Path) -> Option<PathBuf> {
     Some(bin_path)
 }
 
-fn run_compact_asr(spool_dir: &Path, wav_path: &Path) -> (String, String, String) {
+fn parse_sfspeech_output(out: &str) -> (String, String, String) {
+    for line in out.lines() {
+        if let Some(rest) = line.strip_prefix("STATUS\t") {
+            let parts: Vec<&str> = rest.splitn(3, '\t').collect();
+            let st = parts.first().copied().unwrap_or("err").trim();
+            let txt = parts.get(1).copied().unwrap_or("").trim();
+            let kana = parts.get(2).copied().unwrap_or("").trim();
+            let resolved_kana = if !kana.is_empty() {
+                to_spoken_hiragana(kana)
+            } else if !txt.is_empty() {
+                to_spoken_hiragana(txt)
+            } else {
+                String::new()
+            };
+            return (format!("sfspeech:{}", st), txt.to_string(), resolved_kana);
+        }
+    }
+    ("sfspeech:parse_err".into(), String::new(), String::new())
+}
+
+fn run_compact_asr(spool_dir: &Path, wav_path: &Path, backend: &AsrBackend<'_>) -> (String, String, String) {
+    match backend {
+        AsrBackend::Disabled => {
+            return ("self_test_wave_only".into(), String::new(), String::new());
+        }
+        #[cfg(test)]
+        AsrBackend::MockText(mock) => {
+            let text = mock.trim().replace(['\r', '\n', '\t'], " ");
+            let hira = to_spoken_hiragana(&text);
+            return ("mock_ok".into(), text, hira);
+        }
+        #[cfg(not(test))]
+        AsrBackend::Unused(_) => {
+            return ("wave_only".into(), String::new(), String::new());
+        }
+        AsrBackend::LiveAuto => {}
+    }
+
     if let Ok(custom_cmd) = env::var("MIMI_ASR_CMD") {
         let trimmed = custom_cmd.trim();
         if !trimmed.is_empty() {
@@ -626,23 +682,7 @@ fn run_compact_asr(spool_dir: &Path, wav_path: &Path) -> (String, String, String
             let mut c = Command::new(&helper);
             c.arg(wav_path).arg(&flag);
             if let Some(out) = run_command_with_timeout(c, Duration::from_millis(5000)) {
-                for line in out.lines() {
-                    if let Some(rest) = line.strip_prefix("STATUS\t") {
-                        let parts: Vec<&str> = rest.splitn(3, '\t').collect();
-                        let st = parts.first().copied().unwrap_or("err").trim();
-                        let txt = parts.get(1).copied().unwrap_or("").trim();
-                        let kana = parts.get(2).copied().unwrap_or("").trim();
-                        let resolved_kana = if !kana.is_empty() {
-                            to_spoken_hiragana(kana)
-                        } else if !txt.is_empty() {
-                            to_spoken_hiragana(txt)
-                        } else {
-                            String::new()
-                        };
-                        return (format!("sfspeech:{}", st), txt.to_string(), resolved_kana);
-                    }
-                }
-                return ("sfspeech:parse_err".into(), String::new(), String::new());
+                return parse_sfspeech_output(&out);
             }
             return ("sfspeech:timeout".into(), String::new(), String::new());
         }
@@ -652,11 +692,12 @@ fn run_compact_asr(spool_dir: &Path, wav_path: &Path) -> (String, String, String
     #[cfg(not(target_os = "macos"))]
     {
         let _ = (spool_dir, wav_path);
+        let _ = parse_sfspeech_output;
         ("wave_only".into(), String::new(), String::new())
     }
 }
 
-fn audit_slot(spool_dir: &Path, slot: &SpoolSlot) -> AuditReport {
+fn audit_slot_with_asr(spool_dir: &Path, slot: &SpoolSlot, backend: &AsrBackend<'_>) -> AuditReport {
     let ts_ms = now_ms();
     if slot.state == "NICE_BOAT" {
         return AuditReport {
@@ -669,6 +710,7 @@ fn audit_slot(spool_dir: &Path, slot: &SpoolSlot) -> AuditReport {
             spoken_kana: slot.spoken_kana.clone(),
             verdict: "skip",
             faults: Vec::new(),
+            asr_warnings: Vec::new(),
             expected_moras: 0,
             dur_ms: 0,
             voiced_ms: 0,
@@ -681,6 +723,7 @@ fn audit_slot(spool_dir: &Path, slot: &SpoolSlot) -> AuditReport {
     }
 
     let mut faults = detect_phoneme_faults(&slot.subtitle, &slot.spoken_kana);
+    let mut asr_warnings = Vec::new();
     let expected_moras = count_expected_moras(&slot.spoken_kana);
 
     let wav_path = spool_dir.join(&slot.wav_file);
@@ -702,7 +745,7 @@ fn audit_slot(spool_dir: &Path, slot: &SpoolSlot) -> AuditReport {
     }
 
     let (asr_mode, heard_text, heard_kana) = if wave.dur_ms >= 240 && wave.voiced_ms > 0 {
-        run_compact_asr(spool_dir, &wav_path)
+        run_compact_asr(spool_dir, &wav_path, backend)
     } else {
         ("short_skip".into(), String::new(), String::new())
     };
@@ -715,8 +758,10 @@ fn audit_slot(spool_dir: &Path, slot: &SpoolSlot) -> AuditReport {
             let cer = hiragana_cer(&exp_vec, &hrd_vec);
             cer_pct = (cer * 100.0).round().clamp(0.0, 200.0) as i32;
 
-            // Decimal survival cross-check: if subtitle had `<digit>.<digit>`, ASR heard surrounding speech
-            // reasonably clearly (`cer < 0.65`), yet neither `.` nor `てん` survived in what was heard!
+            // `kuda` is a synthetic formant voice (especially 95Hz robotic `ロボアンカ`), so human-trained
+            // ASR (`SFSpeechRecognizer`) may mishear `てん` even when `spoken_kana` & waveform are intact.
+            // Hard decimal regressions are caught deterministically by `kana_decimal_missing` / `numeric_pause_split`;
+            // ASR hearing differences are recorded in `asr_warnings` without flipping `verdict` to `fault`.
             if has_subtitle_decimal(&slot.subtitle)
                 && cer < 0.65
                 && !heard_text.contains('.')
@@ -724,13 +769,13 @@ fn audit_slot(spool_dir: &Path, slot: &SpoolSlot) -> AuditReport {
                 && !heard_text.contains("点")
                 && !heard_kana.contains("てん")
             {
-                faults.push("asr_decimal_dropped".into());
+                asr_warnings.push("asr_decimal_unheard".into());
             } else if slot.state == "LIVE"
                 && expected_moras >= 8
                 && cer >= 0.80
                 && hrd_vec.len() * 3 < exp_vec.len()
             {
-                faults.push("asr_severe_dropout".into());
+                asr_warnings.push("asr_severe_dropout".into());
             }
         }
     }
@@ -746,6 +791,7 @@ fn audit_slot(spool_dir: &Path, slot: &SpoolSlot) -> AuditReport {
         spoken_kana: slot.spoken_kana.clone(),
         verdict,
         faults,
+        asr_warnings,
         expected_moras,
         dur_ms: wave.dur_ms,
         voiced_ms: wave.voiced_ms,
@@ -759,11 +805,9 @@ fn audit_slot(spool_dir: &Path, slot: &SpoolSlot) -> AuditReport {
 
 fn load_audited_seqs(out_path: &Path) -> HashSet<u64> {
     let mut set = HashSet::new();
-    if let Ok(raw) = fs::read_to_string(out_path) {
-        for line in raw.lines() {
-            if let Some(seq) = extract_u64(line, "scene_seq") {
-                set.insert(seq);
-            }
+    for line in read_jsonl_tail_with_backup(out_path, MIMI_LOG_KEEP_BYTES) {
+        if let Some(seq) = extract_u64(&line, "scene_seq") {
+            set.insert(seq);
         }
     }
     set
@@ -815,8 +859,13 @@ fn append_report(out_path: &Path, rep: &AuditReport) {
         .iter()
         .map(|f| format!("\"{}\"", json_escape(f)))
         .collect();
+    let warns_json: Vec<String> = rep
+        .asr_warnings
+        .iter()
+        .map(|w| format!("\"{}\"", json_escape(w)))
+        .collect();
     let line = format!(
-        "{{\"ts\":{},\"audited_ts_ms\":{},\"scene_seq\":{},\"scene_id\":\"{}\",\"state\":\"{}\",\"speaker\":\"{}\",\"verdict\":\"{}\",\"faults\":[{}],\"expected_moras\":{},\"dur_ms\":{},\"voiced_ms\":{},\"rms_dbfs\":{:.1},\"asr_mode\":\"{}\",\"cer_pct\":{},\"subtitle\":\"{}\",\"spoken_kana\":\"{}\",\"heard_text\":\"{}\",\"heard_kana\":\"{}\"}}\n",
+        "{{\"ts\":{},\"audited_ts_ms\":{},\"scene_seq\":{},\"scene_id\":\"{}\",\"state\":\"{}\",\"speaker\":\"{}\",\"verdict\":\"{}\",\"faults\":[{}],\"asr_warnings\":[{}],\"expected_moras\":{},\"dur_ms\":{},\"voiced_ms\":{},\"rms_dbfs\":{:.1},\"asr_mode\":\"{}\",\"cer_pct\":{},\"subtitle\":\"{}\",\"spoken_kana\":\"{}\",\"heard_text\":\"{}\",\"heard_kana\":\"{}\"}}\n",
         rep.audited_ts_ms / 1000,
         rep.audited_ts_ms,
         rep.scene_seq,
@@ -825,6 +874,7 @@ fn append_report(out_path: &Path, rep: &AuditReport) {
         json_escape(&rep.speaker),
         rep.verdict,
         faults_json.join(","),
+        warns_json.join(","),
         rep.expected_moras,
         rep.dur_ms,
         rep.voiced_ms,
@@ -841,7 +891,7 @@ fn append_report(out_path: &Path, rep: &AuditReport) {
     }
 }
 
-fn process_once(spool_dir: &Path, out_path: &Path) -> usize {
+fn process_once_with_asr(spool_dir: &Path, out_path: &Path, backend: &AsrBackend<'_>) -> usize {
     let done = load_audited_seqs(out_path);
     let slots = load_spool_slots(spool_dir);
     let mut count = 0usize;
@@ -850,11 +900,23 @@ fn process_once(spool_dir: &Path, out_path: &Path) -> usize {
             continue;
         }
         let _ = slot.aired_ts_ms;
-        let rep = audit_slot(spool_dir, &slot);
+        let rep = audit_slot_with_asr(spool_dir, &slot, backend);
         append_report(out_path, &rep);
         count += 1;
     }
+    let _ = cap_jsonl_keep_tail(out_path, MIMI_LOG_MAX_BYTES, MIMI_LOG_KEEP_BYTES);
     count
+}
+
+fn process_once(spool_dir: &Path, out_path: &Path) -> usize {
+    process_once_with_asr(spool_dir, out_path, &AsrBackend::LiveAuto)
+}
+
+fn unique_test_dir(prefix: &str) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    env::temp_dir().join(format!("{}_{}_{}_{}", prefix, std::process::id(), now_ms(), n))
 }
 
 fn run_self_test() -> Result<(), String> {
@@ -864,17 +926,24 @@ fn run_self_test() -> Result<(), String> {
     assert!(SFSPEECH_INFO_PLIST.contains("NSSpeechRecognitionUsageDescription"));
     assert!(SFSPEECH_OBJC_SRC.contains("SFSpeechURLRecognitionRequest"));
     let _ = fnv1a_32(SFSPEECH_OBJC_SRC.as_bytes());
+    let parsed = parse_sfspeech_output("STATUS\ton_device_ok\t0.01ワットなのだ\tぜろてんぜろいちわっとなのだ\n");
+    if parsed.0 != "sfspeech:on_device_ok" || !parsed.2.contains("てん") {
+        return Err(format!("unexpected sfspeech parse: {:?}", parsed));
+    }
 
-    let tmp = env::temp_dir().join(format!("mimi_kansa_selftest_{}", std::process::id()));
+    let tmp = unique_test_dir("mimi_kansa_selftest");
     let _ = fs::remove_dir_all(&tmp);
     let spool = tmp.join("mimi_spool");
     fs::create_dir_all(&spool).map_err(|e| e.to_string())?;
     let out_jsonl = tmp.join("mimi_kansa.jsonl");
 
-    // 1. Clean synthesized utterance (`0.01Wなのだ。`)
+    // 1. Clean `c1dab06` synthesized utterance (`0.01Wなのだ。` -> `ぜろてんぜろいちわっとなのだ。`)
     let opts = default_speaker_options("ロボアンカ");
     let clean_kana = to_spoken_hiragana("0.01Wなのだ。");
-    let (sr, pcm, _) = synth_utterance_pcm(&clean_kana, &opts, &[])?;
+    let (sr, pcm, ten_ranges) = synth_utterance_pcm(&clean_kana, &opts, &["てん"])?;
+    if ten_ranges.len() != 1 || ten_ranges[0].1 <= ten_ranges[0].0 {
+        return Err("kuda failed to synthesize contiguous てん span".into());
+    }
     fs::write(spool.join("slot_1.wav"), encode_wav_mono16(sr, &pcm)).map_err(|e| e.to_string())?;
     fs::write(
         spool.join("slot_1.json"),
@@ -898,7 +967,8 @@ fn run_self_test() -> Result<(), String> {
     )
     .map_err(|e| e.to_string())?;
 
-    let processed = process_once(&spool, &out_jsonl);
+    // Self-test runs deterministically with AsrBackend::Disabled (immune to env-var races & OS TCC state)
+    let processed = process_once_with_asr(&spool, &out_jsonl, &AsrBackend::Disabled);
     if processed != 2 {
         return Err(format!("expected 2 processed slots, got {}", processed));
     }
@@ -910,7 +980,13 @@ fn run_self_test() -> Result<(), String> {
     if !lines[0].contains("\"verdict\":\"ok\"") {
         return Err(format!("slot 1 should be ok: {}", lines[0]));
     }
-    for must in ["\"verdict\":\"fault\"", "unconverted_ascii", "numeric_pause_split", "dead_silence"] {
+    for must in [
+        "\"verdict\":\"fault\"",
+        "unconverted_ascii",
+        "numeric_pause_split",
+        "kana_decimal_missing",
+        "dead_silence",
+    ] {
         if !lines[1].contains(must) {
             return Err(format!("slot 2 missing {}: {}", must, lines[1]));
         }
@@ -973,37 +1049,43 @@ mod tests {
     }
 
     #[test]
-    fn asr_decimal_drop_detector_flags_missing_ten_when_subtitle_had_decimal() {
-        let tmp = env::temp_dir().join(format!("mimi_kansa_asr_ut_{}", std::process::id()));
+    fn asr_mock_separates_formant_asr_warning_from_true_kana_decimal_fault_without_env_mutation() {
+        let tmp = unique_test_dir("mimi_kansa_asr_ut");
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
-        let opts = mini_bunshinkyoku::kuda::default_speaker_options("ぬくみ");
-        let kana = to_spoken_hiragana("0.01Wやで。");
+        let opts = mini_bunshinkyoku::kuda::default_speaker_options("ロボアンカ");
+        let valid_kana = to_spoken_hiragana("0.01Wやで。");
         let (sr, pcm, _) =
-            mini_bunshinkyoku::kuda::synth_utterance_pcm(&kana, &opts, &[]).unwrap();
+            mini_bunshinkyoku::kuda::synth_utterance_pcm(&valid_kana, &opts, &[]).unwrap();
         let wav = mini_bunshinkyoku::audio::encode_wav_mono16(sr, &pcm);
         fs::write(tmp.join("slot_0.wav"), wav).unwrap();
 
-        // Simulate ASR hearing `"ぜろいちわっとやで"` (decimal `"てん"` dropped!)
-        env::set_var("MIMI_ASR_CMD", "printf 'ぜろいちわっとやで'");
-        let slot = SpoolSlot {
+        // Case A: `c1dab06` produced valid `ぜろてんぜろいちわっとやで。`, but formant-intolerant ASR missed `てん`
+        // -> must stay `verdict == "ok"` while recording observational `asr_decimal_unheard` warning!
+        let valid_slot = SpoolSlot {
             scene_seq: 9,
             scene_id: "sc_000009".into(),
             aired_ts_ms: 9000,
             state: "LIVE".into(),
-            speaker: "ぬくみ".into(),
+            speaker: "ロボアンカ".into(),
             subtitle: "0.01Wやで。".into(),
-            spoken_kana: kana,
+            spoken_kana: valid_kana,
             wav_file: "slot_0.wav".into(),
         };
-        let rep = audit_slot(&tmp, &slot);
-        env::remove_var("MIMI_ASR_CMD");
-        assert_eq!(rep.verdict, "fault");
-        assert!(
-            rep.faults.iter().any(|f| f == "asr_decimal_dropped"),
-            "expected asr_decimal_dropped in {:?}",
-            rep.faults
-        );
+        let rep_ok = audit_slot_with_asr(&tmp, &valid_slot, &AsrBackend::MockText("ぜろいちわっとやで"));
+        assert_eq!(rep_ok.verdict, "ok", "unexpected faults: {:?}", rep_ok.faults);
+        assert!(rep_ok.asr_warnings.iter().any(|w| w == "asr_decimal_unheard"));
+
+        // Case B: `spoken_kana` itself dropped `てん` (`ぜろいちわっとやで。`) -> true `fault` (`kana_decimal_missing`)!
+        let broken_slot = SpoolSlot {
+            spoken_kana: "ぜろいちわっとやで。".into(),
+            ..valid_slot
+        };
+        let rep_fault =
+            audit_slot_with_asr(&tmp, &broken_slot, &AsrBackend::MockText("ぜろいちわっとやで"));
+        assert_eq!(rep_fault.verdict, "fault");
+        assert!(rep_fault.faults.iter().any(|f| f == "kana_decimal_missing"));
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }

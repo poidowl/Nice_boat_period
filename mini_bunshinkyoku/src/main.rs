@@ -25,6 +25,7 @@ use mini_bunshinkyoku::audio::{encode_wav_mono16, splice_beep_samples, SAMPLE_RA
 use mini_bunshinkyoku::fuse::{
     check_text, inspect_event, AirState, GateOutcome, InputSource, Verdict,
 };
+use mini_bunshinkyoku::jsonl_io::{cap_jsonl_keep_tail, read_jsonl_tail_with_backup};
 use mini_bunshinkyoku::kuda::{synth_utterance_pcm, VoiceBank};
 use mini_bunshinkyoku::obs_import::{
     ensure_obs_not_running, is_obs_process_running, load_obs_endpoint, RtmpEndpoint,
@@ -33,6 +34,8 @@ use mini_bunshinkyoku::shelf::SkitShelf;
 use mini_bunshinkyoku::stage::{SceneCue, StagePlan, SubtitleOverlay};
 
 const DEFAULT_LLM_MODEL: &str = "mlx-community/Qwen3-30B-A3B-Instruct-2507-4bit";
+const AIR_LOG_MAX_BYTES: u64 = 512 * 1024;
+const AIR_LOG_KEEP_BYTES: u64 = 256 * 1024;
 
 const LIVE_TOPICS: &[&str] = &[
     "深夜のぬるい放送局とストーブの音",
@@ -362,14 +365,12 @@ fn format_scene_id(seq: u64) -> String {
     format!("sc_{:06}", seq)
 }
 
-/// Restores monotonic `scene_seq` across restarts from `work/air_log.jsonl`.
+/// Restores monotonic `scene_seq` across restarts from trailing 32 KB of `work/air_log.jsonl`.
 fn load_last_scene_seq(work_dir: &Path) -> u64 {
-    let Ok(raw) = fs::read_to_string(work_dir.join("air_log.jsonl")) else {
-        return 0;
-    };
+    let lines = read_jsonl_tail_with_backup(&work_dir.join("air_log.jsonl"), 32 * 1024);
     let mut max_seq = 0u64;
     let mut line_count = 0u64;
-    for line in raw.lines().map(str::trim).filter(|l| !l.is_empty()) {
+    for line in &lines {
         line_count += 1;
         if let Some(seq) = extract_json_num_field(line, "scene_seq") {
             let s = seq as u64;
@@ -434,13 +435,15 @@ fn append_air_log(
         json_escape(&cue.gene_spec),
         motion_pct
     );
+    let air_path = work_dir.join("air_log.jsonl");
     if let Ok(mut f) = OpenOptions::new()
         .create(true)
         .append(true)
-        .open(work_dir.join("air_log.jsonl"))
+        .open(&air_path)
     {
         let _ = f.write_all(line.as_bytes());
     }
+    let _ = cap_jsonl_keep_tail(&air_path, AIR_LOG_MAX_BYTES, AIR_LOG_KEEP_BYTES);
     scene_id
 }
 
@@ -2363,6 +2366,56 @@ mod tests {
                 ),
             ]
         );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn air_log_rotates_past_512kb_and_preserves_monotonic_scene_seq() {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp = std::env::temp_dir().join(format!("mini_airlog_cap_ut_{}_{}", process::id(), ts));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        // Pre-seed ~530 KB of air_log.jsonl up to scene_seq 7843
+        let mut seed = String::with_capacity(550_000);
+        for seq in 6200..=7843u64 {
+            seed.push_str(&format!(
+                "{{\"ts\":1796180000,\"ts_ms\":1796180000000,\"scene_seq\":{},\"scene_id\":\"sc_{:06}\",\"exp_id\":\"exp_r4390\",\"line_no\":1,\"source\":\"llm\",\"state\":\"LIVE\",\"speaker\":\"ぬくみ\",\"subtitle\":\"深夜のストーブとプリンの実験やで。\",\"deryou_row\":4390,\"kritik_id\":\"k\",\"focus\":\"f\",\"topic\":\"t\",\"beep_words\":[],\"theme\":\"ninkyo\",\"mood\":\"calm\",\"prop\":\"pudding\",\"blocking\":\"close\",\"gene\":\"\",\"motion_pct\":3.1}}\n",
+                seq, seq
+            ));
+        }
+        let air_path = tmp.join("air_log.jsonl");
+        fs::write(&air_path, seed.as_bytes()).unwrap();
+        assert!(fs::metadata(&air_path).unwrap().len() > AIR_LOG_MAX_BYTES);
+
+        // Next append_air_log (scene_seq 7844) must rotate cleanly without losing scene_seq 7844
+        let meta = UtteranceMeta::empty("llm", "t");
+        let sid = append_air_log(
+            &tmp,
+            7844,
+            1796180005000,
+            "llm",
+            AirState::Live,
+            "ロボアンカ",
+            "0.01Wなのだ。",
+            &meta,
+            &[],
+            &SceneCue::default(),
+            2.4,
+        );
+        assert_eq!(sid, "sc_007844");
+        let post_len = fs::metadata(&air_path).unwrap().len();
+        assert!(
+            post_len <= AIR_LOG_KEEP_BYTES + 1024 && post_len > 100 * 1024,
+            "unexpected post-rotation air_log size: {}",
+            post_len
+        );
+        assert!(tmp.join("air_log.jsonl.1").is_file());
+        assert_eq!(load_last_scene_seq(&tmp), 7844);
 
         let _ = fs::remove_dir_all(&tmp);
     }
