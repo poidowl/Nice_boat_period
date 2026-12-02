@@ -137,7 +137,7 @@ $.NSColor.blackColor.setFill;
 $.NSBezierPath.fillRect($.NSMakeRect(0, 0, W, H));
 const isBeep = (st === 'BEEP');
 const spkFont = $.NSFont.boldSystemFontOfSize(hasNote ? 21 : 22);
-const subFont = $.NSFont.boldSystemFontOfSize(hasNote ? 27 : 32);
+const subFont = $.NSFont.boldSystemFontOfSize(24);
 const noteFont = $.NSFont.boldSystemFontOfSize(20);
 const spkCol = isBeep
   ? $.NSColor.colorWithCalibratedRedGreenBlueAlpha(1.0, 0.77, 0.24, 1.0)
@@ -151,7 +151,9 @@ const badgeLabel = isBeep ? '  [BEEP]' : '  [LIVE]';
 const d1 = $({'NSFont': spkFont, 'NSColor': spkCol});
 $.NSString.stringWithString(spk + badgeLabel).drawAtPointWithAttributes($.NSMakePoint(12, hasNote ? 114 : 108), d1);
 const d2 = $({'NSFont': subFont, 'NSColor': subCol});
-$.NSString.stringWithString(sub).drawInRectWithAttributes($.NSMakeRect(12, hasNote ? 38 : 10, W - 24, hasNote ? 72 : 90), d2);
+sub.split('\n').forEach((ln, i) => {
+  $.NSString.stringWithString(ln).drawAtPointWithAttributes($.NSMakePoint(12, 74 - 25 * i), d2);
+});
 if (hasNote) {
   const isMeas = (note.indexOf('時点の実測値です') >= 0);
   const noteCol = isMeas
@@ -164,7 +166,8 @@ $.NSGraphicsContext.restoreGraphicsState;
 const png = rep.representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $.NSDictionary.dictionary);
 png.writeToFileAtomically(out, true);
 """
-    subprocess.run(["osascript", "-l", "JavaScript", "-e", jxa, speaker, main_sub, fact_note, state, png_tmp], check=True)
+    wrapped = "\n".join(wrap_jp(main_sub, 14, 3 if fact_note else 4))
+    subprocess.run(["osascript", "-l", "JavaScript", "-e", jxa, speaker, wrapped, fact_note, state, png_tmp], check=True)
     subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", png_tmp, "-f", "image2", "-vcodec", "ppm", out_ppm], check=True)
     if os.path.exists(png_tmp):
         os.remove(png_tmp)
