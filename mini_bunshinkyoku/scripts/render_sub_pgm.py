@@ -28,20 +28,28 @@ def split_subtitle_and_fact_note(subtitle: str) -> tuple[str, str]:
     return subtitle, ""
 
 
+def _break_point(buf: str, max_chars: int) -> int:
+    sp = buf.rfind(" ")
+    if sp >= max_chars // 2:
+        return sp + 1
+    return len(buf)
+
+
 def wrap_jp(text: str, max_chars: int = 14, max_rows: int = 4) -> list[str]:
     lines = []
     buf = ""
     for ch in text:
         if ch == "\n":
-            lines.append(buf)
+            lines.append(buf.rstrip())
             buf = ""
             continue
         buf += ch
         if len(buf) >= max_chars:
-            lines.append(buf)
-            buf = ""
-    if buf or not lines:
-        lines.append(buf)
+            cut = _break_point(buf, max_chars)
+            lines.append(buf[:cut].rstrip())
+            buf = buf[cut:].lstrip()
+    if buf.strip() or not lines:
+        lines.append(buf.strip())
     return lines[:max_rows]
 
 
@@ -197,21 +205,45 @@ def run_self_test() -> None:
             data = open(out, "rb").read()
             assert data.startswith(f"P6\n{CARD_W} {CARD_H}\n255\n".encode("ascii"))
             assert len(data) > CARD_W * CARD_H * 3
+
+        flash_dir = os.path.join(td, "flash")
+        render_flash(flash_dir, "ロボアンカ", "LIVE", "", ["まず、", "Hello wrapping world"])
+        for i in range(2):
+            data = open(os.path.join(flash_dir, f"{i:04d}.ppm"), "rb").read()
+            assert data.startswith(f"P6\n{CARD_W} {CARD_H}\n255\n".encode("ascii"))
+
+    latin = wrap_jp("Hello wrapping world again", 14, 4)
+    assert all(len(line) <= 14 for line in latin), latin
+    assert "wrapping" in " ".join(latin).split(), latin
     print("RENDER_SUB_PGM_SELF_TEST_OK")
+
+
+def render_card(speaker: str, subtitle: str, state: str, out_ppm: str) -> None:
+    if not (render_with_pillow(speaker, subtitle, state, out_ppm) or render_with_macos_jxa(speaker, subtitle, state, out_ppm)):
+        with open(out_ppm, "wb") as f:
+            f.write(f"P6\n{CARD_W} {CARD_H}\n255\n".encode("ascii"))
+            f.write(bytes(CARD_W * CARD_H * 3))
+
+
+def render_flash(out_dir: str, speaker: str, state: str, note: str, phrases: list[str]) -> None:
+    os.makedirs(out_dir, exist_ok=True)
+    for i, phrase in enumerate(phrases):
+        subtitle = f"{phrase}\n{note}" if note else phrase
+        render_card(speaker, subtitle, state, os.path.join(out_dir, f"{i:04d}.ppm"))
 
 
 def main() -> None:
     if len(sys.argv) > 1 and sys.argv[1] == "--self-test":
         run_self_test()
         return
+    if len(sys.argv) > 1 and sys.argv[1] == "--flash":
+        render_flash(sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6:])
+        return
     speaker = sys.argv[1] if len(sys.argv) > 1 else "ぬくみ"
     subtitle = sys.argv[2] if len(sys.argv) > 2 else ""
     state = sys.argv[3] if len(sys.argv) > 3 else "LIVE"
     out_ppm = sys.argv[4] if len(sys.argv) > 4 else "/tmp/sub.ppm"
-    if not (render_with_pillow(speaker, subtitle, state, out_ppm) or render_with_macos_jxa(speaker, subtitle, state, out_ppm)):
-        with open(out_ppm, "wb") as f:
-            f.write(f"P6\n{CARD_W} {CARD_H}\n255\n".encode("ascii"))
-            f.write(bytes(CARD_W * CARD_H * 3))
+    render_card(speaker, subtitle, state, out_ppm)
 
 
 if __name__ == "__main__":
