@@ -84,6 +84,100 @@ struct AuditReport {
     cer_pct: i32, // -1 when ASR did not run / empty
 }
 
+const SPEECH_TRANSCRIBER_SWIFT_SRC: &str = r#"import Foundation
+import Speech
+import AVFoundation
+
+func sanitizeField(_ s: String) -> String {
+    return s
+        .replacingOccurrences(of: "\t", with: " ")
+        .replacingOccurrences(of: "\r", with: " ")
+        .replacingOccurrences(of: "\n", with: " ")
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+}
+
+@main
+struct MimiSpeechTranscriberMain {
+    static func main() async {
+        guard CommandLine.arguments.count >= 2 else {
+            print("STATUS\tspeech_transcriber:bad_args\t\t")
+            return
+        }
+        let wavURL = URL(fileURLWithPath: CommandLine.arguments[1])
+        let ja = Locale(identifier: "ja-JP")
+
+        do {
+            if SpeechTranscriber.isAvailable,
+               let locale = await SpeechTranscriber.supportedLocale(equivalentTo: ja) {
+                let t = SpeechTranscriber(
+                    locale: locale,
+                    transcriptionOptions: [],
+                    reportingOptions: [],
+                    attributeOptions: []
+                )
+                if let req = try await AssetInventory.assetInstallationRequest(supporting: [t]) {
+                    try await req.downloadAndInstall()
+                }
+                let analyzer = SpeechAnalyzer(modules: [t])
+                let collector = Task<String, Error> {
+                    var out = ""
+                    for try await res in t.results where res.isFinal {
+                        out += String(res.text.characters)
+                    }
+                    return out
+                }
+                let file = try AVAudioFile(forReading: wavURL)
+                if let last = try await analyzer.analyzeSequence(from: file) {
+                    try await analyzer.finalizeAndFinish(through: last)
+                } else {
+                    await analyzer.cancelAndFinishNow()
+                }
+                let text = sanitizeField(try await collector.value)
+                if !text.isEmpty {
+                    print("STATUS\tspeech_transcriber:ok\t\(text)\t")
+                    return
+                }
+                print("STATUS\tspeech_transcriber:empty\t\t")
+                return
+            }
+
+            if let locale = await DictationTranscriber.supportedLocale(equivalentTo: ja) {
+                let d = DictationTranscriber(locale: locale, preset: .shortDictation)
+                if let req = try await AssetInventory.assetInstallationRequest(supporting: [d]) {
+                    try await req.downloadAndInstall()
+                }
+                let analyzer = SpeechAnalyzer(modules: [d])
+                let collector = Task<String, Error> {
+                    var out = ""
+                    for try await res in d.results where res.isFinal {
+                        out += String(res.text.characters)
+                    }
+                    return out
+                }
+                let file = try AVAudioFile(forReading: wavURL)
+                if let last = try await analyzer.analyzeSequence(from: file) {
+                    try await analyzer.finalizeAndFinish(through: last)
+                } else {
+                    await analyzer.cancelAndFinishNow()
+                }
+                let text = sanitizeField(try await collector.value)
+                if !text.isEmpty {
+                    print("STATUS\tdictation_transcriber:ok\t\(text)\t")
+                    return
+                }
+                print("STATUS\tdictation_transcriber:empty\t\t")
+                return
+            }
+
+            print("STATUS\tspeech_transcriber:unsupported\t\t")
+        } catch {
+            let errTag = sanitizeField(String(describing: error))
+            print("STATUS\tspeech_transcriber:err\t\(errTag)\t")
+        }
+    }
+}
+"#;
+
 const SFSPEECH_INFO_PLIST: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -567,6 +661,60 @@ fn run_command_with_timeout(mut cmd: Command, timeout: Duration) -> Option<Strin
 }
 
 #[cfg(target_os = "macos")]
+fn ensure_macos_speech_transcriber_helper(spool_dir: &Path) -> Option<PathBuf> {
+    let hash = fnv1a_32(SPEECH_TRANSCRIBER_SWIFT_SRC.as_bytes());
+    let bin_path = spool_dir.join(format!("mimi_speech_transcriber_{:08x}", hash));
+    if bin_path.is_file() {
+        return Some(bin_path);
+    }
+    let neg_marker = spool_dir.join(format!("mimi_speech_transcriber_{:08x}.unsupported", hash));
+    if let Ok(meta) = fs::metadata(&neg_marker) {
+        let fresh = meta
+            .modified()
+            .ok()
+            .and_then(|m| SystemTime::now().duration_since(m).ok())
+            .map(|d| d.as_secs() < 600)
+            .unwrap_or(false);
+        if fresh {
+            return None;
+        }
+    }
+
+    let _ = fs::create_dir_all(spool_dir);
+    let src_path = spool_dir.join("mimi_speech_transcriber.swift");
+    let tmp_bin = spool_dir.join(format!("mimi_speech_transcriber_{:08x}.tmp", hash));
+    fs::write(&src_path, SPEECH_TRANSCRIBER_SWIFT_SRC).ok()?;
+
+    let try_build = |dev_dir: Option<&str>| -> bool {
+        let _ = fs::remove_file(&tmp_bin);
+        let mut cmd = Command::new("/usr/bin/xcrun");
+        if let Some(d) = dev_dir {
+            cmd.env("DEVELOPER_DIR", d);
+        }
+        cmd.args(["swiftc", "-parse-as-library", "-O"])
+            .arg(&src_path)
+            .arg("-o")
+            .arg(&tmp_bin)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        cmd.status().map(|s| s.success()).unwrap_or(false) && tmp_bin.is_file()
+    };
+
+    let built = try_build(None)
+        || (Path::new("/Applications/Xcode.app/Contents/Developer").is_dir()
+            && try_build(Some("/Applications/Xcode.app/Contents/Developer")));
+    if !built {
+        let _ = fs::remove_file(&tmp_bin);
+        let _ = fs::write(&neg_marker, b"sdk_lt_26\n");
+        return None;
+    }
+    let _ = fs::remove_file(&neg_marker);
+    fs::rename(&tmp_bin, &bin_path).ok()?;
+    Some(bin_path)
+}
+
+#[cfg(target_os = "macos")]
 fn ensure_macos_sfspeech_helper(spool_dir: &Path) -> Option<PathBuf> {
     let hash = fnv1a_32(SFSPEECH_OBJC_SRC.as_bytes()) ^ fnv1a_32(SFSPEECH_INFO_PLIST.as_bytes());
     let bin_path = spool_dir.join(format!("mimi_sfspeech_{:08x}", hash));
@@ -617,7 +765,7 @@ fn ensure_macos_sfspeech_helper(spool_dir: &Path) -> Option<PathBuf> {
     Some(bin_path)
 }
 
-fn parse_sfspeech_output(out: &str) -> (String, String, String) {
+fn parse_speech_helper_output(out: &str) -> (String, String, String) {
     for line in out.lines() {
         if let Some(rest) = line.strip_prefix("STATUS\t") {
             let parts: Vec<&str> = rest.splitn(3, '\t').collect();
@@ -631,10 +779,15 @@ fn parse_sfspeech_output(out: &str) -> (String, String, String) {
             } else {
                 String::new()
             };
-            return (format!("sfspeech:{}", st), txt.to_string(), resolved_kana);
+            let mode = if st.contains(':') {
+                st.to_string()
+            } else {
+                format!("sfspeech:{}", st)
+            };
+            return (mode, txt.to_string(), resolved_kana);
         }
     }
-    ("sfspeech:parse_err".into(), String::new(), String::new())
+    ("speech:parse_err".into(), String::new(), String::new())
 }
 
 fn run_compact_asr(spool_dir: &Path, wav_path: &Path, backend: &AsrBackend<'_>) -> (String, String, String) {
@@ -677,12 +830,35 @@ fn run_compact_asr(spool_dir: &Path, wav_path: &Path, backend: &AsrBackend<'_>) 
 
     #[cfg(target_os = "macos")]
     {
+        let asset_flag = spool_dir.join("speech_asset_ready.flag");
+        // 1. Prefer macOS 26+ `SpeechTranscriber` (`SpeechAnalyzer` on Apple Silicon Neural Engine;
+        //    zero TCC dialog required, auto-installs `ja-JP` asset via `AssetInventory` on first run).
+        if let Some(st_helper) = ensure_macos_speech_transcriber_helper(spool_dir) {
+            let wait_ms = if asset_flag.is_file() { 5000 } else { 42_000 };
+            let mut c = Command::new(&st_helper);
+            c.arg(wav_path);
+            if let Some(out) = run_command_with_timeout(c, Duration::from_millis(wait_ms)) {
+                let parsed = parse_speech_helper_output(&out);
+                if parsed.0.ends_with(":ok") || parsed.0.ends_with(":empty") {
+                    let _ = fs::write(&asset_flag, b"1\n");
+                    return parsed;
+                }
+                if !parsed.0.ends_with(":unsupported") {
+                    return parsed;
+                }
+            } else {
+                return ("speech_transcriber:timeout".into(), String::new(), String::new());
+            }
+        }
+
+        // 2. Automatic fallback to legacy `SFSpeechRecognizer` when SDK < 26 or unsupported
+        let _ = fs::write(&asset_flag, b"sfspeech_fallback\n");
         if let Some(helper) = ensure_macos_sfspeech_helper(spool_dir) {
             let flag = spool_dir.join("sfspeech_auth_asked.flag");
             let mut c = Command::new(&helper);
             c.arg(wav_path).arg(&flag);
             if let Some(out) = run_command_with_timeout(c, Duration::from_millis(5000)) {
-                return parse_sfspeech_output(&out);
+                return parse_speech_helper_output(&out);
             }
             return ("sfspeech:timeout".into(), String::new(), String::new());
         }
@@ -692,7 +868,7 @@ fn run_compact_asr(spool_dir: &Path, wav_path: &Path, backend: &AsrBackend<'_>) 
     #[cfg(not(target_os = "macos"))]
     {
         let _ = (spool_dir, wav_path);
-        let _ = parse_sfspeech_output;
+        let _ = parse_speech_helper_output;
         ("wave_only".into(), String::new(), String::new())
     }
 }
@@ -923,10 +1099,19 @@ fn run_self_test() -> Result<(), String> {
     use mini_bunshinkyoku::audio::{encode_wav_mono16, SAMPLE_RATE};
     use mini_bunshinkyoku::kuda::{default_speaker_options, synth_utterance_pcm};
 
+    assert!(SPEECH_TRANSCRIBER_SWIFT_SRC.contains("SpeechTranscriber"));
+    assert!(SPEECH_TRANSCRIBER_SWIFT_SRC.contains("SpeechAnalyzer"));
+    assert!(SPEECH_TRANSCRIBER_SWIFT_SRC.contains("AssetInventory.assetInstallationRequest"));
     assert!(SFSPEECH_INFO_PLIST.contains("NSSpeechRecognitionUsageDescription"));
     assert!(SFSPEECH_OBJC_SRC.contains("SFSpeechURLRecognitionRequest"));
+    let _ = fnv1a_32(SPEECH_TRANSCRIBER_SWIFT_SRC.as_bytes());
     let _ = fnv1a_32(SFSPEECH_OBJC_SRC.as_bytes());
-    let parsed = parse_sfspeech_output("STATUS\ton_device_ok\t0.01ワットなのだ\tぜろてんぜろいちわっとなのだ\n");
+
+    let parsed_st = parse_speech_helper_output("STATUS\tspeech_transcriber:ok\t0.01ワットなのだ\t\n");
+    if parsed_st.0 != "speech_transcriber:ok" || !parsed_st.2.contains("ぜろてんぜろいち") {
+        return Err(format!("unexpected speech_transcriber parse: {:?}", parsed_st));
+    }
+    let parsed = parse_speech_helper_output("STATUS\ton_device_ok\t0.01ワットなのだ\tぜろてんぜろいちわっとなのだ\n");
     if parsed.0 != "sfspeech:on_device_ok" || !parsed.2.contains("てん") {
         return Err(format!("unexpected sfspeech parse: {:?}", parsed));
     }

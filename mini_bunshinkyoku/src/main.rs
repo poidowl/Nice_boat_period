@@ -595,6 +595,12 @@ fn spawn_mimi_kansa_trigger(repo_dir: PathBuf, work_dir: PathBuf) -> mpsc::SyncS
             }
             candidates.push(repo_dir.join("target/release/mimi_kansa"));
             if let Some(bin) = candidates.into_iter().find(|p| p.is_file()) {
+                let asset_ready = spool_dir.join("speech_asset_ready.flag").is_file();
+                let max_wait = if asset_ready {
+                    Duration::from_secs(8)
+                } else {
+                    Duration::from_secs(55)
+                };
                 if let Ok(mut child) = Command::new(bin)
                     .arg("--once")
                     .arg("--spool")
@@ -608,7 +614,7 @@ fn spawn_mimi_kansa_trigger(repo_dir: PathBuf, work_dir: PathBuf) -> mpsc::SyncS
                         match child.try_wait() {
                             Ok(Some(_)) => break,
                             Ok(None) => {
-                                if started.elapsed() >= Duration::from_secs(8) {
+                                if started.elapsed() >= max_wait {
                                     let _ = child.kill();
                                     let _ = child.wait();
                                     break;
