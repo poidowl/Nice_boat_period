@@ -1,0 +1,1009 @@
+//! Standalone compact ear auditor (`耳の監査係` — `mimi_kansa`).
+//!
+//! Runs in a fault-isolated child process outside `mini_bunshinkyoku`'s 30fps RTMPS loop:
+//! 1. **Deterministic Phoneme & Waveform-Mora Audit (<1 ms, 0 MB)**:
+//!    - Catches unconverted CJK kanji or ASCII digits/units left in `spoken_kana` (which `kuda`
+//!      silently skips or mispronounces).
+//!    - Catches pause-delimiter splits inside numeric/symbol tokens (e.g. `0.01` -> `ぜろ.いち`
+//!      inserting a sentence `Pau` instead of `てん`, or `1/2` / `3:15` pause splits).
+//!    - Verifies actual 24 kHz WAV acoustic energy (`voiced_ms`, `rms_dbfs`, `peak_dbfs`) against
+//!      expected mora count to detect silent dropouts, severe truncation, or clipping.
+//! 2. **Compact On-Device ASR Round-Trip (`Speech.framework` `SFSpeechRecognizer` `ja-JP` on M1 Mac)**:
+//!    - Zero extra model downloads or Python dependencies; compiles a ~40 KB native Objective-C
+//!      helper (`Speech.framework` + `CoreFoundation` Hiragana normalizer + embedded Info.plist)
+//!      once into `<spool>/mimi_sfspeech_<hash>` and transcribes aired WAVs asynchronously.
+//!    - Also supports custom `MIMI_ASR_CMD` override (e.g. `whisper-cli`).
+//!    - Cross-checks decimal/number survival (`てん` in `heard_kana`) and Hiragana CER.
+
+use std::collections::HashSet;
+use std::env;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use mini_bunshinkyoku::audio::decode_wav_mono16;
+use mini_bunshinkyoku::kanji_kana::{contains_kanji, to_spoken_hiragana};
+
+#[derive(Clone, Debug, Default)]
+struct SpoolSlot {
+    scene_seq: u64,
+    scene_id: String,
+    aired_ts_ms: u64,
+    state: String,
+    speaker: String,
+    subtitle: String,
+    spoken_kana: String,
+    wav_file: String,
+}
+
+#[derive(Clone, Debug, Default)]
+struct WaveMetrics {
+    dur_ms: u32,
+    voiced_ms: u32,
+    rms_dbfs: f32,
+    clipped_pct: f32,
+}
+
+#[derive(Clone, Debug)]
+struct AuditReport {
+    audited_ts_ms: u64,
+    scene_seq: u64,
+    scene_id: String,
+    state: String,
+    speaker: String,
+    subtitle: String,
+    spoken_kana: String,
+    verdict: &'static str, // "ok" | "fault" | "skip"
+    faults: Vec<String>,
+    expected_moras: usize,
+    dur_ms: u32,
+    voiced_ms: u32,
+    rms_dbfs: f32,
+    asr_mode: String,
+    heard_text: String,
+    heard_kana: String,
+    cer_pct: i32, // -1 when ASR did not run / empty
+}
+
+const SFSPEECH_INFO_PLIST: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key>
+  <string>jp.poidowl.nukumi.mimi-kansa</string>
+  <key>CFBundleName</key>
+  <string>mimi_kansa</string>
+  <key>CFBundleVersion</key>
+  <string>1.0</string>
+  <key>NSSpeechRecognitionUsageDescription</key>
+  <string>文心局オンエア音声の読み上げ不備をオンデバイス監査するために使用します。</string>
+</dict>
+</plist>
+"#;
+
+const SFSPEECH_OBJC_SRC: &str = r#"#import <Foundation/Foundation.h>
+#import <Speech/Speech.h>
+#import <CoreFoundation/CoreFoundation.h>
+#include <stdio.h>
+
+static NSString *sanitizeTab(NSString *s) {
+    if (!s) return @"";
+    NSString *a = [s stringByReplacingOccurrencesOfString:@"\t" withString:@" "];
+    a = [a stringByReplacingOccurrencesOfString:@"\r" withString:@" "];
+    return [a stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
+}
+
+static BOOL hasKanji(NSString *s) {
+    for (NSUInteger i = 0; i < s.length; i++) {
+        unichar c = [s characterAtIndex:i];
+        if ((c >= 0x4E00 && c <= 0x9FFF) || (c >= 0x3400 && c <= 0x4DBF) || c == 0x3005) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+static NSString *kataToHira(NSString *s) {
+    NSMutableString *out = [NSMutableString stringWithCapacity:s.length];
+    for (NSUInteger i = 0; i < s.length; i++) {
+        unichar c = [s characterAtIndex:i];
+        if (c >= 0x30A1 && c <= 0x30F6) {
+            unichar h = c - 0x60;
+            [out appendString:[NSString stringWithCharacters:&h length:1]];
+        } else if (c >= 0xFF10 && c <= 0xFF19) {
+            unichar d = c - 0xFF10 + '0';
+            [out appendString:[NSString stringWithCharacters:&d length:1]];
+        } else if (c != ' ' && c != 0x3000) {
+            [out appendString:[NSString stringWithCharacters:&c length:1]];
+        }
+    }
+    return out;
+}
+
+static NSString *toHiragana(NSString *s) {
+    if (!s || s.length == 0) return @"";
+    CFLocaleRef loc = CFLocaleCreate(kCFAllocatorDefault, CFSTR("ja"));
+    CFStringTokenizerRef tok = CFStringTokenizerCreate(
+        kCFAllocatorDefault,
+        (__bridge CFStringRef)s,
+        CFRangeMake(0, (CFIndex)s.length),
+        kCFStringTokenizerUnitWordBoundary,
+        loc
+    );
+    NSMutableString *acc = [NSMutableString string];
+    NSUInteger cursor = 0;
+    while (CFStringTokenizerAdvanceToNextToken(tok) != kCFStringTokenizerTokenNone) {
+        CFRange r = CFStringTokenizerGetCurrentTokenRange(tok);
+        if (r.location > (CFIndex)cursor) {
+            [acc appendString:[s substringWithRange:NSMakeRange(cursor, (NSUInteger)r.location - cursor)]];
+        }
+        NSString *sub = [s substringWithRange:NSMakeRange((NSUInteger)r.location, (NSUInteger)r.length)];
+        if (hasKanji(sub)) {
+            CFTypeRef lat = CFStringTokenizerCopyCurrentTokenAttribute(tok, kCFStringTokenizerAttributeLatinTranscription);
+            if (lat) {
+                CFMutableStringRef mut = CFStringCreateMutableCopy(kCFAllocatorDefault, 0, (CFStringRef)lat);
+                CFStringTransform(mut, NULL, kCFStringTransformLatinHiragana, false);
+                [acc appendString:(__bridge NSString *)mut];
+                CFRelease(mut);
+                CFRelease(lat);
+            } else {
+                [acc appendString:sub];
+            }
+        } else {
+            [acc appendString:sub];
+        }
+        cursor = (NSUInteger)(r.location + r.length);
+    }
+    if (cursor < s.length) {
+        [acc appendString:[s substringFromIndex:cursor]];
+    }
+    if (tok) CFRelease(tok);
+    if (loc) CFRelease(loc);
+    return kataToHira(acc);
+}
+
+static NSDictionary *recognizeOnce(SFSpeechRecognizer *rec, NSURL *wavURL, BOOL forceOnDevice, NSTimeInterval timeoutSec) {
+    SFSpeechURLRecognitionRequest *req = [[SFSpeechURLRecognitionRequest alloc] initWithURL:wavURL];
+    req.shouldReportPartialResults = NO;
+    if (forceOnDevice) {
+        req.requiresOnDeviceRecognition = YES;
+    }
+    __block BOOL done = NO;
+    __block NSString *bestText = @"";
+    __block BOOL hadErr = NO;
+    SFSpeechRecognitionTask *task = [rec recognitionTaskWithRequest:req resultHandler:^(SFSpeechRecognitionResult * _Nullable result, NSError * _Nullable error) {
+        if (result != nil && result.bestTranscription != nil) {
+            bestText = result.bestTranscription.formattedString ?: @"";
+            if (result.isFinal) {
+                done = YES;
+            }
+        }
+        if (error != nil) {
+            hadErr = YES;
+            done = YES;
+        }
+    }];
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:timeoutSec];
+    while (!done && [[NSDate date] compare:deadline] == NSOrderedAscending) {
+        [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.04]];
+    }
+    [task cancel];
+    return @{@"text": bestText ?: @"", @"err": @(hadErr)};
+}
+
+int main(int argc, const char *argv[]) {
+    @autoreleasepool {
+        if (argc < 3) {
+            printf("STATUS\tbad_args\t\t\n");
+            return 0;
+        }
+        NSString *wavPath = [NSString stringWithUTF8String:argv[1]];
+        NSString *flagPath = [NSString stringWithUTF8String:argv[2]];
+        SFSpeechRecognizerAuthorizationStatus st = [SFSpeechRecognizer authorizationStatus];
+        if (st == SFSpeechRecognizerAuthorizationStatusNotDetermined) {
+            if (![[NSFileManager defaultManager] fileExistsAtPath:flagPath]) {
+                [@"1\n" writeToFile:flagPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+                __block BOOL authDone = NO;
+                __block SFSpeechRecognizerAuthorizationStatus newSt = st;
+                [SFSpeechRecognizer requestAuthorization:^(SFSpeechRecognizerAuthorizationStatus status) {
+                    newSt = status;
+                    authDone = YES;
+                }];
+                NSDate *authDeadline = [NSDate dateWithTimeIntervalSinceNow:2.5];
+                while (!authDone && [[NSDate date] compare:authDeadline] == NSOrderedAscending) {
+                    [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.04]];
+                }
+                st = newSt;
+            }
+            if (st != SFSpeechRecognizerAuthorizationStatusAuthorized) {
+                printf("STATUS\tauth_pending\t\t\n");
+                return 0;
+            }
+        }
+        if (st != SFSpeechRecognizerAuthorizationStatusAuthorized) {
+            printf("STATUS\tunauthorized\t\t\n");
+            return 0;
+        }
+        NSLocale *loc = [[NSLocale alloc] initWithLocaleIdentifier:@"ja-JP"];
+        SFSpeechRecognizer *rec = [[SFSpeechRecognizer alloc] initWithLocale:loc];
+        if (rec == nil || !rec.isAvailable) {
+            printf("STATUS\tunavailable\t\t\n");
+            return 0;
+        }
+        NSURL *wavURL = [NSURL fileURLWithPath:wavPath];
+        if (rec.supportsOnDeviceRecognition) {
+            NSDictionary *r1 = recognizeOnce(rec, wavURL, YES, 3.2);
+            NSString *t1 = r1[@"text"];
+            if (t1.length > 0) {
+                NSString *h1 = toHiragana(t1);
+                printf("STATUS\ton_device_ok\t%s\t%s\n", sanitizeTab(t1).UTF8String, sanitizeTab(h1).UTF8String);
+                return 0;
+            }
+        }
+        NSDictionary *r2 = recognizeOnce(rec, wavURL, NO, 3.2);
+        NSString *t2 = r2[@"text"];
+        if (t2.length > 0) {
+            NSString *h2 = toHiragana(t2);
+            printf("STATUS\tok\t%s\t%s\n", sanitizeTab(t2).UTF8String, sanitizeTab(h2).UTF8String);
+            return 0;
+        }
+        printf("STATUS\tempty\t\t\n");
+        return 0;
+    }
+}
+"#;
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn fnv1a_32(bytes: &[u8]) -> u32 {
+    let mut h: u32 = 0x811c_9dc5;
+    for &b in bytes {
+        h ^= b as u32;
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    h
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn extract_str(line: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{}\":", key);
+    let idx = line.find(&needle)?;
+    let rest = line[idx + needle.len()..].trim_start();
+    if !rest.starts_with('"') {
+        return None;
+    }
+    let mut out = String::new();
+    let mut chars = rest[1..].chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            if let Some(esc) = chars.next() {
+                match esc {
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    other => out.push(other),
+                }
+            }
+        } else if c == '"' {
+            return Some(out);
+        } else {
+            out.push(c);
+        }
+    }
+    None
+}
+
+fn extract_u64(line: &str, key: &str) -> Option<u64> {
+    let needle = format!("\"{}\":", key);
+    let idx = line.find(&needle)?;
+    let rest = line[idx + needle.len()..].trim_start();
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        None
+    } else {
+        digits.parse::<u64>().ok()
+    }
+}
+
+fn count_expected_moras(spoken_kana: &str) -> usize {
+    let mut count = 0usize;
+    for c in spoken_kana.chars() {
+        let is_small = matches!(
+            c,
+            'ぁ' | 'ぃ' | 'ぅ' | 'ぇ' | 'ぉ' | 'ゃ' | 'ゅ' | 'ょ' | 'ゎ'
+                | 'ァ' | 'ィ' | 'ゥ' | 'ェ' | 'ォ' | 'ャ' | 'ュ' | 'ョ' | 'ヮ'
+        );
+        if is_small {
+            continue;
+        }
+        if ('\u{3041}'..='\u{3096}').contains(&c)
+            || ('\u{30A1}'..='\u{30FA}').contains(&c)
+            || c == 'ー'
+        {
+            count += 1;
+        }
+    }
+    count
+}
+
+fn normalize_kana_for_cer(s: &str) -> Vec<char> {
+    let hira = to_spoken_hiragana(s);
+    hira.chars()
+        .filter(|&c| ('\u{3041}'..='\u{3096}').contains(&c) || c == 'ー')
+        .collect()
+}
+
+fn hiragana_cer(expected: &[char], heard: &[char]) -> f32 {
+    if expected.is_empty() {
+        return if heard.is_empty() { 0.0 } else { 1.0 };
+    }
+    if heard.is_empty() {
+        return 1.0;
+    }
+    let m = expected.len();
+    let n = heard.len();
+    let mut prev: Vec<usize> = (0..=n).collect();
+    let mut curr = vec![0usize; n + 1];
+    for i in 1..=m {
+        curr[0] = i;
+        for j in 1..=n {
+            let cost = usize::from(expected[i - 1] != heard[j - 1]);
+            curr[j] = (prev[j] + 1).min(curr[j - 1] + 1).min(prev[j - 1] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    (prev[n] as f32) / (m as f32)
+}
+
+fn has_subtitle_decimal(subtitle: &str) -> bool {
+    let chars: Vec<char> = subtitle
+        .chars()
+        .map(|c| {
+            if ('０'..='９').contains(&c) {
+                char::from_u32((c as u32) - ('０' as u32) + ('0' as u32)).unwrap_or(c)
+            } else {
+                c
+            }
+        })
+        .collect();
+    for i in 1..chars.len().saturating_sub(1) {
+        if matches!(chars[i], '.' | '．')
+            && chars[i - 1].is_ascii_digit()
+            && chars[i + 1].is_ascii_digit()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn detect_phoneme_faults(subtitle: &str, spoken_kana: &str) -> Vec<String> {
+    let mut faults = Vec::new();
+    if contains_kanji(spoken_kana) {
+        faults.push("unconverted_kanji".to_string());
+    }
+    let has_ascii_digit = spoken_kana.chars().any(|c| c.is_ascii_digit());
+    let has_ascii_alpha = {
+        let sk_chars: Vec<char> = spoken_kana.chars().collect();
+        let mut found = false;
+        for idx in 0..sk_chars.len() {
+            let c = sk_chars[idx];
+            if c.is_ascii_alphabetic() {
+                // Allow trailing net-slang lowercase `w` right after hiragana (e.g. `ひゃくw`),
+                // flag any uppercase unit (`W`, `V`, `A`) or multi-letter English word!
+                let next_alpha = sk_chars.get(idx + 1).map_or(false, |n| n.is_ascii_alphabetic());
+                let prev_alpha = idx > 0 && sk_chars[idx - 1].is_ascii_alphabetic();
+                if c != 'w' || next_alpha || prev_alpha {
+                    found = true;
+                    break;
+                }
+            }
+        }
+        found
+    };
+    if has_ascii_digit || has_ascii_alpha {
+        faults.push("unconverted_ascii".to_string());
+    }
+
+    // Check if subtitle had `<digit><sep><digit>` (decimal, ratio `1/2`, time `3:15`) and
+    // `spoken_kana` still kept a pause/separator character inside the reading!
+    let sub_norm: Vec<char> = subtitle
+        .chars()
+        .map(|c| {
+            if ('０'..='９').contains(&c) {
+                char::from_u32((c as u32) - ('０' as u32) + ('0' as u32)).unwrap_or(c)
+            } else {
+                c
+            }
+        })
+        .collect();
+    let mut sub_seps = Vec::new();
+    for i in 1..sub_norm.len().saturating_sub(1) {
+        if matches!(sub_norm[i], '.' | '．' | '/' | ':')
+            && sub_norm[i - 1].is_ascii_digit()
+            && sub_norm[i + 1].is_ascii_digit()
+        {
+            sub_seps.push(sub_norm[i]);
+        }
+    }
+    if !sub_seps.is_empty() {
+        let kana_chars: Vec<char> = spoken_kana.chars().collect();
+        for i in 1..kana_chars.len().saturating_sub(1) {
+            if matches!(kana_chars[i], '.' | '．' | '/' | ':') {
+                let prev_k = ('\u{3041}'..='\u{3096}').contains(&kana_chars[i - 1]);
+                let next_k = ('\u{3041}'..='\u{3096}').contains(&kana_chars[i + 1]);
+                if prev_k && next_k {
+                    faults.push("numeric_pause_split".to_string());
+                    break;
+                }
+            }
+        }
+    }
+    faults
+}
+
+fn analyze_wav(wav_path: &Path) -> Result<WaveMetrics, String> {
+    let bytes = fs::read(wav_path).map_err(|e| format!("wav_read_err:{}", e))?;
+    let (sr, samples) = decode_wav_mono16(&bytes).map_err(String::from)?;
+    if samples.is_empty() || sr == 0 {
+        return Ok(WaveMetrics {
+            dur_ms: 0,
+            voiced_ms: 0,
+            rms_dbfs: -96.0,
+            clipped_pct: 0.0,
+        });
+    }
+    let dur_ms = ((samples.len() as u64) * 1000 / (sr as u64)) as u32;
+    let mut sum_sq = 0.0f64;
+    let mut clipped = 0usize;
+    for &s in &samples {
+        let a = (s as i32).abs();
+        if a >= 32_700 {
+            clipped += 1;
+        }
+        let norm = (s as f64) / 32768.0;
+        sum_sq += norm * norm;
+    }
+    let rms = (sum_sq / (samples.len() as f64)).sqrt();
+    let rms_dbfs = if rms > 1e-5 {
+        (20.0 * rms.log10()) as f32
+    } else {
+        -96.0
+    };
+
+    let win = ((sr as usize) * 20 / 1000).max(1); // 20ms frame
+    let mut voiced_frames = 0u32;
+    for chunk in samples.chunks(win) {
+        let mut c_sq = 0.0f64;
+        for &s in chunk {
+            let v = s as f64;
+            c_sq += v * v;
+        }
+        let c_rms = (c_sq / (chunk.len() as f64)).sqrt();
+        if c_rms >= 180.0 {
+            voiced_frames += 1;
+        }
+    }
+    let voiced_ms = voiced_frames * 20;
+    let clipped_pct = (clipped as f32) * 100.0 / (samples.len() as f32);
+
+    Ok(WaveMetrics {
+        dur_ms,
+        voiced_ms,
+        rms_dbfs,
+        clipped_pct,
+    })
+}
+
+fn run_command_with_timeout(mut cmd: Command, timeout: Duration) -> Option<String> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = cmd.spawn().ok()?;
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                let out = child.wait_with_output().ok()?;
+                return Some(String::from_utf8_lossy(&out.stdout).to_string());
+            }
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                thread::sleep(Duration::from_millis(35));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn ensure_macos_sfspeech_helper(spool_dir: &Path) -> Option<PathBuf> {
+    let hash = fnv1a_32(SFSPEECH_OBJC_SRC.as_bytes()) ^ fnv1a_32(SFSPEECH_INFO_PLIST.as_bytes());
+    let bin_path = spool_dir.join(format!("mimi_sfspeech_{:08x}", hash));
+    if bin_path.is_file() {
+        return Some(bin_path);
+    }
+    let _ = fs::create_dir_all(spool_dir);
+    let src_path = spool_dir.join("mimi_sfspeech.m");
+    let plist_path = spool_dir.join("mimi_sfspeech_Info.plist");
+    let tmp_bin = spool_dir.join(format!("mimi_sfspeech_{:08x}.tmp", hash));
+    fs::write(&src_path, SFSPEECH_OBJC_SRC).ok()?;
+    fs::write(&plist_path, SFSPEECH_INFO_PLIST).ok()?;
+
+    // Pass sectcreate as exact 4 linker args so paths with spaces/utf8 work cleanly
+    let mut link_cmd = Command::new("/usr/bin/clang");
+    link_cmd
+        .args(["-O2", "-fobjc-arc"])
+        .arg(&src_path)
+        .args([
+            "-framework",
+            "Foundation",
+            "-framework",
+            "Speech",
+            "-framework",
+            "CoreFoundation",
+            "-Xlinker",
+            "-sectcreate",
+            "-Xlinker",
+            "__TEXT",
+            "-Xlinker",
+            "__info_plist",
+            "-Xlinker",
+        ])
+        .arg(&plist_path)
+        .arg("-o")
+        .arg(&tmp_bin);
+    let status = link_cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .ok()?;
+    if !status.success() || !tmp_bin.is_file() {
+        let _ = fs::remove_file(&tmp_bin);
+        return None;
+    }
+    fs::rename(&tmp_bin, &bin_path).ok()?;
+    Some(bin_path)
+}
+
+fn run_compact_asr(spool_dir: &Path, wav_path: &Path) -> (String, String, String) {
+    if let Ok(custom_cmd) = env::var("MIMI_ASR_CMD") {
+        let trimmed = custom_cmd.trim();
+        if !trimmed.is_empty() {
+            let mut c = Command::new("sh");
+            c.arg("-c")
+                .arg(format!("{} \"$1\"", trimmed))
+                .arg("--")
+                .arg(wav_path);
+            if let Some(raw_out) = run_command_with_timeout(c, Duration::from_millis(4500)) {
+                let text = raw_out.trim().replace(['\r', '\n', '\t'], " ");
+                if !text.is_empty() {
+                    let hira = to_spoken_hiragana(&text);
+                    return ("cmd_ok".into(), text, hira);
+                }
+                return ("cmd_empty".into(), String::new(), String::new());
+            }
+            return ("cmd_timeout".into(), String::new(), String::new());
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(helper) = ensure_macos_sfspeech_helper(spool_dir) {
+            let flag = spool_dir.join("sfspeech_auth_asked.flag");
+            let mut c = Command::new(&helper);
+            c.arg(wav_path).arg(&flag);
+            if let Some(out) = run_command_with_timeout(c, Duration::from_millis(5000)) {
+                for line in out.lines() {
+                    if let Some(rest) = line.strip_prefix("STATUS\t") {
+                        let parts: Vec<&str> = rest.splitn(3, '\t').collect();
+                        let st = parts.first().copied().unwrap_or("err").trim();
+                        let txt = parts.get(1).copied().unwrap_or("").trim();
+                        let kana = parts.get(2).copied().unwrap_or("").trim();
+                        let resolved_kana = if !kana.is_empty() {
+                            to_spoken_hiragana(kana)
+                        } else if !txt.is_empty() {
+                            to_spoken_hiragana(txt)
+                        } else {
+                            String::new()
+                        };
+                        return (format!("sfspeech:{}", st), txt.to_string(), resolved_kana);
+                    }
+                }
+                return ("sfspeech:parse_err".into(), String::new(), String::new());
+            }
+            return ("sfspeech:timeout".into(), String::new(), String::new());
+        }
+        return ("sfspeech:compile_err".into(), String::new(), String::new());
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (spool_dir, wav_path);
+        ("wave_only".into(), String::new(), String::new())
+    }
+}
+
+fn audit_slot(spool_dir: &Path, slot: &SpoolSlot) -> AuditReport {
+    let ts_ms = now_ms();
+    if slot.state == "NICE_BOAT" {
+        return AuditReport {
+            audited_ts_ms: ts_ms,
+            scene_seq: slot.scene_seq,
+            scene_id: slot.scene_id.clone(),
+            state: slot.state.clone(),
+            speaker: slot.speaker.clone(),
+            subtitle: slot.subtitle.clone(),
+            spoken_kana: slot.spoken_kana.clone(),
+            verdict: "skip",
+            faults: Vec::new(),
+            expected_moras: 0,
+            dur_ms: 0,
+            voiced_ms: 0,
+            rms_dbfs: -96.0,
+            asr_mode: "skip".into(),
+            heard_text: String::new(),
+            heard_kana: String::new(),
+            cer_pct: -1,
+        };
+    }
+
+    let mut faults = detect_phoneme_faults(&slot.subtitle, &slot.spoken_kana);
+    let expected_moras = count_expected_moras(&slot.spoken_kana);
+
+    let wav_path = spool_dir.join(&slot.wav_file);
+    let wave = match analyze_wav(&wav_path) {
+        Ok(w) => w,
+        Err(e) => {
+            faults.push(e);
+            WaveMetrics::default()
+        }
+    };
+
+    if expected_moras >= 2 && wave.voiced_ms == 0 {
+        faults.push("dead_silence".into());
+    } else if expected_moras >= 5 && (wave.voiced_ms as usize) < expected_moras * 25 {
+        faults.push("mora_truncation".into());
+    }
+    if wave.clipped_pct > 8.0 {
+        faults.push("audio_clipping".into());
+    }
+
+    let (asr_mode, heard_text, heard_kana) = if wave.dur_ms >= 240 && wave.voiced_ms > 0 {
+        run_compact_asr(spool_dir, &wav_path)
+    } else {
+        ("short_skip".into(), String::new(), String::new())
+    };
+
+    let mut cer_pct: i32 = -1;
+    if !heard_kana.is_empty() && expected_moras >= 3 {
+        let exp_vec = normalize_kana_for_cer(&slot.spoken_kana);
+        let hrd_vec = normalize_kana_for_cer(&heard_kana);
+        if !exp_vec.is_empty() && !hrd_vec.is_empty() {
+            let cer = hiragana_cer(&exp_vec, &hrd_vec);
+            cer_pct = (cer * 100.0).round().clamp(0.0, 200.0) as i32;
+
+            // Decimal survival cross-check: if subtitle had `<digit>.<digit>`, ASR heard surrounding speech
+            // reasonably clearly (`cer < 0.65`), yet neither `.` nor `てん` survived in what was heard!
+            if has_subtitle_decimal(&slot.subtitle)
+                && cer < 0.65
+                && !heard_text.contains('.')
+                && !heard_text.contains('．')
+                && !heard_text.contains("点")
+                && !heard_kana.contains("てん")
+            {
+                faults.push("asr_decimal_dropped".into());
+            } else if slot.state == "LIVE"
+                && expected_moras >= 8
+                && cer >= 0.80
+                && hrd_vec.len() * 3 < exp_vec.len()
+            {
+                faults.push("asr_severe_dropout".into());
+            }
+        }
+    }
+
+    let verdict = if faults.is_empty() { "ok" } else { "fault" };
+    AuditReport {
+        audited_ts_ms: ts_ms,
+        scene_seq: slot.scene_seq,
+        scene_id: slot.scene_id.clone(),
+        state: slot.state.clone(),
+        speaker: slot.speaker.clone(),
+        subtitle: slot.subtitle.clone(),
+        spoken_kana: slot.spoken_kana.clone(),
+        verdict,
+        faults,
+        expected_moras,
+        dur_ms: wave.dur_ms,
+        voiced_ms: wave.voiced_ms,
+        rms_dbfs: wave.rms_dbfs,
+        asr_mode,
+        heard_text,
+        heard_kana,
+        cer_pct,
+    }
+}
+
+fn load_audited_seqs(out_path: &Path) -> HashSet<u64> {
+    let mut set = HashSet::new();
+    if let Ok(raw) = fs::read_to_string(out_path) {
+        for line in raw.lines() {
+            if let Some(seq) = extract_u64(line, "scene_seq") {
+                set.insert(seq);
+            }
+        }
+    }
+    set
+}
+
+fn load_spool_slots(spool_dir: &Path) -> Vec<SpoolSlot> {
+    let mut slots = Vec::new();
+    let Ok(entries) = fs::read_dir(spool_dir) else {
+        return slots;
+    };
+    for ent in entries.flatten() {
+        let p = ent.path();
+        let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if !name.starts_with("slot_") || !name.ends_with(".json") {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&p) else {
+            continue;
+        };
+        let Some(seq) = extract_u64(&raw, "scene_seq") else {
+            continue;
+        };
+        if seq == 0 {
+            continue;
+        }
+        slots.push(SpoolSlot {
+            scene_seq: seq,
+            scene_id: extract_str(&raw, "scene_id").unwrap_or_else(|| format!("sc_{:06}", seq)),
+            aired_ts_ms: extract_u64(&raw, "aired_ts_ms").unwrap_or(0),
+            state: extract_str(&raw, "state").unwrap_or_else(|| "LIVE".into()),
+            speaker: extract_str(&raw, "speaker").unwrap_or_default(),
+            subtitle: extract_str(&raw, "subtitle").unwrap_or_default(),
+            spoken_kana: extract_str(&raw, "spoken_kana").unwrap_or_default(),
+            wav_file: extract_str(&raw, "wav_file").unwrap_or_default(),
+        });
+    }
+    slots.sort_by_key(|s| s.scene_seq);
+    slots
+}
+
+fn append_report(out_path: &Path, rep: &AuditReport) {
+    if let Some(parent) = out_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let faults_json: Vec<String> = rep
+        .faults
+        .iter()
+        .map(|f| format!("\"{}\"", json_escape(f)))
+        .collect();
+    let line = format!(
+        "{{\"ts\":{},\"audited_ts_ms\":{},\"scene_seq\":{},\"scene_id\":\"{}\",\"state\":\"{}\",\"speaker\":\"{}\",\"verdict\":\"{}\",\"faults\":[{}],\"expected_moras\":{},\"dur_ms\":{},\"voiced_ms\":{},\"rms_dbfs\":{:.1},\"asr_mode\":\"{}\",\"cer_pct\":{},\"subtitle\":\"{}\",\"spoken_kana\":\"{}\",\"heard_text\":\"{}\",\"heard_kana\":\"{}\"}}\n",
+        rep.audited_ts_ms / 1000,
+        rep.audited_ts_ms,
+        rep.scene_seq,
+        json_escape(&rep.scene_id),
+        json_escape(&rep.state),
+        json_escape(&rep.speaker),
+        rep.verdict,
+        faults_json.join(","),
+        rep.expected_moras,
+        rep.dur_ms,
+        rep.voiced_ms,
+        rep.rms_dbfs,
+        json_escape(&rep.asr_mode),
+        rep.cer_pct,
+        json_escape(&rep.subtitle),
+        json_escape(&rep.spoken_kana),
+        json_escape(&rep.heard_text),
+        json_escape(&rep.heard_kana),
+    );
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(out_path) {
+        let _ = f.write_all(line.as_bytes());
+    }
+}
+
+fn process_once(spool_dir: &Path, out_path: &Path) -> usize {
+    let done = load_audited_seqs(out_path);
+    let slots = load_spool_slots(spool_dir);
+    let mut count = 0usize;
+    for slot in slots {
+        if done.contains(&slot.scene_seq) {
+            continue;
+        }
+        let _ = slot.aired_ts_ms;
+        let rep = audit_slot(spool_dir, &slot);
+        append_report(out_path, &rep);
+        count += 1;
+    }
+    count
+}
+
+fn run_self_test() -> Result<(), String> {
+    use mini_bunshinkyoku::audio::{encode_wav_mono16, SAMPLE_RATE};
+    use mini_bunshinkyoku::kuda::{default_speaker_options, synth_utterance_pcm};
+
+    assert!(SFSPEECH_INFO_PLIST.contains("NSSpeechRecognitionUsageDescription"));
+    assert!(SFSPEECH_OBJC_SRC.contains("SFSpeechURLRecognitionRequest"));
+    let _ = fnv1a_32(SFSPEECH_OBJC_SRC.as_bytes());
+
+    let tmp = env::temp_dir().join(format!("mimi_kansa_selftest_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let spool = tmp.join("mimi_spool");
+    fs::create_dir_all(&spool).map_err(|e| e.to_string())?;
+    let out_jsonl = tmp.join("mimi_kansa.jsonl");
+
+    // 1. Clean synthesized utterance (`0.01Wなのだ。`)
+    let opts = default_speaker_options("ロボアンカ");
+    let clean_kana = to_spoken_hiragana("0.01Wなのだ。");
+    let (sr, pcm, _) = synth_utterance_pcm(&clean_kana, &opts, &[])?;
+    fs::write(spool.join("slot_1.wav"), encode_wav_mono16(sr, &pcm)).map_err(|e| e.to_string())?;
+    fs::write(
+        spool.join("slot_1.json"),
+        format!(
+            "{{\"scene_seq\":1,\"scene_id\":\"sc_000001\",\"aired_ts_ms\":1000,\"state\":\"LIVE\",\"speaker\":\"ロボアンカ\",\"subtitle\":\"0.01Wなのだ。\",\"spoken_kana\":\"{}\",\"wav_file\":\"slot_1.wav\"}}",
+            clean_kana
+        ),
+    )
+    .map_err(|e| e.to_string())?;
+
+    // 2. Simulated pre-fix broken decimal + unconverted unit (`0.01W` -> `ぜろ.いちW`) + dead silence
+    let silent_pcm = vec![0i16; (SAMPLE_RATE / 2) as usize];
+    fs::write(
+        spool.join("slot_2.wav"),
+        encode_wav_mono16(SAMPLE_RATE, &silent_pcm),
+    )
+    .map_err(|e| e.to_string())?;
+    fs::write(
+        spool.join("slot_2.json"),
+        "{\"scene_seq\":2,\"scene_id\":\"sc_000002\",\"aired_ts_ms\":2000,\"state\":\"LIVE\",\"speaker\":\"ロボアンカ\",\"subtitle\":\"0.01Wなのだ。\",\"spoken_kana\":\"ぜろ.いちWなのだ。\",\"wav_file\":\"slot_2.wav\"}",
+    )
+    .map_err(|e| e.to_string())?;
+
+    let processed = process_once(&spool, &out_jsonl);
+    if processed != 2 {
+        return Err(format!("expected 2 processed slots, got {}", processed));
+    }
+    let raw = fs::read_to_string(&out_jsonl).map_err(|e| e.to_string())?;
+    let lines: Vec<&str> = raw.lines().collect();
+    if lines.len() != 2 {
+        return Err("expected 2 jsonl lines".into());
+    }
+    if !lines[0].contains("\"verdict\":\"ok\"") {
+        return Err(format!("slot 1 should be ok: {}", lines[0]));
+    }
+    for must in ["\"verdict\":\"fault\"", "unconverted_ascii", "numeric_pause_split", "dead_silence"] {
+        if !lines[1].contains(must) {
+            return Err(format!("slot 2 missing {}: {}", must, lines[1]));
+        }
+    }
+
+    let _ = fs::remove_dir_all(&tmp);
+    Ok(())
+}
+
+fn main() {
+    let mut args = env::args().skip(1);
+    let mut once = false;
+    let mut self_test = false;
+    let mut spool_dir: Option<PathBuf> = None;
+    let mut out_path: Option<PathBuf> = None;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--once" => once = true,
+            "--self-test" => self_test = true,
+            "--spool" => spool_dir = args.next().map(PathBuf::from),
+            "--out" => out_path = args.next().map(PathBuf::from),
+            _ => {}
+        }
+    }
+
+    if self_test {
+        match run_self_test() {
+            Ok(()) => {
+                println!("MIMI_KANSA_SELF_TEST_OK");
+                return;
+            }
+            Err(e) => {
+                eprintln!("MIMI_KANSA_SELF_TEST_FAIL: {}", e);
+                std::process::exit(1);
+            }
+        }
+    }
+
+    let spool = spool_dir.unwrap_or_else(|| PathBuf::from("work/mimi_spool"));
+    let out = out_path.unwrap_or_else(|| PathBuf::from("work/mimi_kansa.jsonl"));
+
+    if once {
+        let _ = process_once(&spool, &out);
+    } else {
+        loop {
+            let _ = process_once(&spool, &out);
+            thread::sleep(Duration::from_secs(2));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn self_test_catches_decimal_pause_split_ascii_leak_and_dead_silence() {
+        run_self_test().expect("mimi_kansa self-test must pass");
+    }
+
+    #[test]
+    fn asr_decimal_drop_detector_flags_missing_ten_when_subtitle_had_decimal() {
+        let tmp = env::temp_dir().join(format!("mimi_kansa_asr_ut_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let opts = mini_bunshinkyoku::kuda::default_speaker_options("ぬくみ");
+        let kana = to_spoken_hiragana("0.01Wやで。");
+        let (sr, pcm, _) =
+            mini_bunshinkyoku::kuda::synth_utterance_pcm(&kana, &opts, &[]).unwrap();
+        let wav = mini_bunshinkyoku::audio::encode_wav_mono16(sr, &pcm);
+        fs::write(tmp.join("slot_0.wav"), wav).unwrap();
+
+        // Simulate ASR hearing `"ぜろいちわっとやで"` (decimal `"てん"` dropped!)
+        env::set_var("MIMI_ASR_CMD", "printf 'ぜろいちわっとやで'");
+        let slot = SpoolSlot {
+            scene_seq: 9,
+            scene_id: "sc_000009".into(),
+            aired_ts_ms: 9000,
+            state: "LIVE".into(),
+            speaker: "ぬくみ".into(),
+            subtitle: "0.01Wやで。".into(),
+            spoken_kana: kana,
+            wav_file: "slot_0.wav".into(),
+        };
+        let rep = audit_slot(&tmp, &slot);
+        env::remove_var("MIMI_ASR_CMD");
+        assert_eq!(rep.verdict, "fault");
+        assert!(
+            rep.faults.iter().any(|f| f == "asr_decimal_dropped"),
+            "expected asr_decimal_dropped in {:?}",
+            rep.faults
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

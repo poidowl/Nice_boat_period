@@ -183,19 +183,20 @@ for line in out.stdout.splitlines():
 for pid, cmd_path in pids:
     if pid == os.getpid():
         continue
-    # If supervisor launched mini_bunshinkyoku from a separate copied binary path, update that copy (and sibling yosouya_kouzu) atomically too
+    # If supervisor launched mini_bunshinkyoku from a separate copied binary path, update that copy (and sibling sidecars) atomically too
     if os.path.isabs(cmd_path) and os.path.exists(cmd_path):
         real_running = os.path.realpath(cmd_path)
         if real_running != built_bin and os.path.exists(built_bin):
             tmp_dst = cmd_path + ".new"
             shutil.copy2(built_bin, tmp_dst)
             os.replace(tmp_dst, cmd_path)
-            built_yosou = os.path.join(os.path.dirname(built_bin), "yosouya_kouzu")
-            if os.path.exists(built_yosou):
-                dst_yosou = os.path.join(os.path.dirname(cmd_path), "yosouya_kouzu")
-                tmp_y = dst_yosou + ".new"
-                shutil.copy2(built_yosou, tmp_y)
-                os.replace(tmp_y, dst_yosou)
+            for sidecar in ("yosouya_kouzu", "mimi_kansa"):
+                built_sc = os.path.join(os.path.dirname(built_bin), sidecar)
+                if os.path.exists(built_sc):
+                    dst_sc = os.path.join(os.path.dirname(cmd_path), sidecar)
+                    tmp_sc = dst_sc + ".new"
+                    shutil.copy2(built_sc, tmp_sc)
+                    os.replace(tmp_sc, dst_sc)
 
     children = subprocess.run(["pgrep", "-P", str(pid)], capture_output=True, text=True)
     for cline in children.stdout.splitlines():

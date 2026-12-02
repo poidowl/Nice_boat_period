@@ -735,6 +735,66 @@ def summarize_yosou_kouzu(work_dir: Path | None, window_n: int = 8) -> dict:
     }
 
 
+def summarize_mimi_kansa(work_dir: Path | None, window_n: int = 12) -> dict:
+    """Summarizes `mimi_kansa` (`mimi_kansa.jsonl`) phoneme/waveform & M1 on-device ASR audit."""
+    empty = {
+        "audited_n": 0,
+        "ok_n": 0,
+        "fault_n": 0,
+        "asr_mode": "未稼働",
+        "avg_cer_pct": -1,
+        "fault_samples": [],
+        "report_line": "",
+    }
+    if work_dir is None:
+        return empty
+    items = read_tail_jsonl(work_dir / "mimi_kansa.jsonl")
+    if not items:
+        return empty
+    scored = [x for x in items if x.get("verdict") in ("ok", "fault")][-window_n:]
+    if not scored:
+        return empty
+
+    tot = len(scored)
+    ok_n = sum(1 for x in scored if x.get("verdict") == "ok")
+    fault_items = [x for x in scored if x.get("verdict") == "fault"]
+    fault_n = len(fault_items)
+    modes = collections.Counter(str(x.get("asr_mode", "wave_only")) for x in scored if x.get("asr_mode"))
+    dom_mode = modes.most_common(1)[0][0] if modes else "wave_only"
+    cers = [int(x["cer_pct"]) for x in scored if isinstance(x.get("cer_pct"), (int, float)) and int(x["cer_pct"]) >= 0]
+    avg_cer = round(sum(cers) / len(cers)) if cers else -1
+    cer_str = f" / 平均CER={avg_cer}%" if avg_cer >= 0 else ""
+
+    fault_samples: list[str] = []
+    for fx in fault_items[-2:]:
+        sid = str(fx.get("scene_id", "?"))
+        flist = ",".join(str(f) for f in (fx.get("faults") or [])[:2]) or "fault"
+        sub = _trunc_clean(str(fx.get("subtitle", "")), 14)
+        fault_samples.append(f"{sid}:{flist}「{sub}」")
+    fault_disp = " / 不備=" + ", ".join(fault_samples) if fault_samples else ""
+
+    heard_samples = [
+        _trunc_clean(str(x.get("heard_text", "")), 14)
+        for x in scored
+        if str(x.get("heard_text", "")).strip()
+    ]
+    heard_disp = f" / 聞き取り例「{heard_samples[-1]}」" if heard_samples and not fault_samples else ""
+
+    line = (
+        f"・耳監査(直近{tot}本・ASR={dom_mode}): 正常{ok_n}/{tot}, 不備{fault_n}件"
+        f"{cer_str}{fault_disp}{heard_disp}\n"
+    )
+    return {
+        "audited_n": tot,
+        "ok_n": ok_n,
+        "fault_n": fault_n,
+        "asr_mode": dom_mode,
+        "avg_cer_pct": avg_cer,
+        "fault_samples": fault_samples,
+        "report_line": line,
+    }
+
+
 def _append_jsonl(path: Path, obj: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as f:
@@ -3412,6 +3472,35 @@ def run_self_test() -> int:
         assert ver_item["human_rating"] == "liked"
         exp_txt = summarize_experience_for_deryou(exp_dir)
         assert "好き印★" in exp_txt and "sc_000009" in exp_txt and "今の好きやわ" in exp_txt
+
+        _append_jsonl(
+            exp_dir / "mimi_kansa.jsonl",
+            {
+                "scene_seq": 8,
+                "scene_id": "sc_000008",
+                "verdict": "ok",
+                "faults": [],
+                "asr_mode": "sfspeech:on_device_ok",
+                "cer_pct": 12,
+                "subtitle": "0.01Wなのだ。",
+                "heard_text": "0.01ワットなのだ",
+            },
+        )
+        _append_jsonl(
+            exp_dir / "mimi_kansa.jsonl",
+            {
+                "scene_seq": 9,
+                "scene_id": "sc_000009",
+                "verdict": "fault",
+                "faults": ["numeric_pause_split"],
+                "asr_mode": "sfspeech:on_device_ok",
+                "cer_pct": 35,
+                "subtitle": "3.14秒",
+                "heard_text": "3、14秒",
+            },
+        )
+        mk_sum = summarize_mimi_kansa(exp_dir)
+        assert mk_sum["ok_n"] == 1 and mk_sum["fault_n"] == 1 and "numeric_pause_split" in mk_sum["report_line"]
 
         now_probe = 1796148900
         stale_karada = parse_karada_yt_summary(

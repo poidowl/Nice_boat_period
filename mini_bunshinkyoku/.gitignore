@@ -13,4 +13,10 @@ work/deryou_state.json
 work/deryou_zh.json
 work/deryou_zh.txt
 work/.deryou_*
+work/stage.json
+work/suki.txt
+work/yosou_kouzu.jsonl
+work/jikken_kiroku.jsonl
+work/mimi_kansa.jsonl
+work/mimi_spool/
 *service_account*.json

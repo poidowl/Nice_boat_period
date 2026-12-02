@@ -5,6 +5,30 @@ use std::f64::consts::PI;
 
 pub const SAMPLE_RATE: u32 = 24_000;
 
+/// Encode `i16` mono PCM samples into a 44-byte header RIFF WAVE byte buffer.
+pub fn encode_wav_mono16(sample_rate: u32, samples: &[i16]) -> Vec<u8> {
+    let data_bytes = (samples.len() as u32).saturating_mul(2);
+    let riff_size = 36u32.saturating_add(data_bytes);
+    let byte_rate = sample_rate.saturating_mul(2);
+    let mut out = Vec::with_capacity(44 + samples.len() * 2);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&riff_size.to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    out.extend_from_slice(&1u16.to_le_bytes()); // mono
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&byte_rate.to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes()); // block align
+    out.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_bytes.to_le_bytes());
+    for &s in samples {
+        out.extend_from_slice(&s.to_le_bytes());
+    }
+    out
+}
+
 /// Parse a mono 16-bit PCM RIFF WAVE byte buffer into `i16` samples.
 pub fn decode_wav_mono16(wav: &[u8]) -> Result<(u32, Vec<i16>), &'static str> {
     if wav.len() < 44 || &wav[0..4] != b"RIFF" || &wav[8..12] != b"WAVE" {

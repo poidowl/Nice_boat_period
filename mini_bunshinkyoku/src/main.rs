@@ -21,7 +21,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mini_bunshinkyoku::air::{AirEngine, AirTarget, Utterance};
-use mini_bunshinkyoku::audio::splice_beep_samples;
+use mini_bunshinkyoku::audio::{encode_wav_mono16, splice_beep_samples, SAMPLE_RATE};
 use mini_bunshinkyoku::fuse::{
     check_text, inspect_event, AirState, GateOutcome, InputSource, Verdict,
 };
@@ -351,6 +351,8 @@ struct InFlightLog {
     state: AirState,
     speaker: String,
     subtitle: String,
+    spoken_kana: String,
+    samples: Vec<i16>,
     meta: UtteranceMeta,
     beep_labels: Vec<&'static str>,
     cue: SceneCue,
@@ -527,6 +529,97 @@ fn spawn_yosouya_trigger(repo_dir: PathBuf, work_dir: PathBuf) -> mpsc::SyncSend
                     .arg("--out")
                     .arg(&out_log)
                     .status();
+            }
+        }
+    });
+    tx
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_mimi_spool_slot(
+    work_dir: &Path,
+    scene_seq: u64,
+    scene_id: &str,
+    aired_ts_ms: u64,
+    state: AirState,
+    speaker: &str,
+    subtitle: &str,
+    spoken_kana: &str,
+    samples: &[i16],
+) {
+    let spool_dir = work_dir.join("mimi_spool");
+    if fs::create_dir_all(&spool_dir).is_err() {
+        return;
+    }
+    let slot_idx = scene_seq % 4;
+    let wav_name = format!("slot_{}.wav", slot_idx);
+    let wav_tmp = spool_dir.join(format!("slot_{}.wav.tmp", slot_idx));
+    let wav_dst = spool_dir.join(&wav_name);
+    if fs::write(&wav_tmp, encode_wav_mono16(SAMPLE_RATE, samples)).is_ok() {
+        let _ = fs::rename(&wav_tmp, &wav_dst);
+    }
+    let meta_json = format!(
+        "{{\"scene_seq\":{},\"scene_id\":\"{}\",\"aired_ts_ms\":{},\"state\":\"{}\",\"speaker\":\"{}\",\"subtitle\":\"{}\",\"spoken_kana\":\"{}\",\"wav_file\":\"{}\"}}\n",
+        scene_seq,
+        json_escape(scene_id),
+        aired_ts_ms,
+        state.as_str(),
+        json_escape(speaker),
+        json_escape(subtitle),
+        json_escape(spoken_kana),
+        wav_name
+    );
+    let json_tmp = spool_dir.join(format!("slot_{}.json.tmp", slot_idx));
+    let json_dst = spool_dir.join(format!("slot_{}.json", slot_idx));
+    if fs::write(&json_tmp, meta_json.as_bytes()).is_ok() {
+        let _ = fs::rename(&json_tmp, &json_dst);
+    }
+}
+
+/// Spawns a fault-isolated background runner for `mimi_kansa` (`耳の監査係`) with an 8-second
+/// watchdog so Speech.framework / ASR delays or crashes never affect the 30fps RTMPS broadcast.
+fn spawn_mimi_kansa_trigger(repo_dir: PathBuf, work_dir: PathBuf) -> mpsc::SyncSender<()> {
+    let (tx, rx) = mpsc::sync_channel::<()>(1);
+    thread::spawn(move || {
+        let spool_dir = work_dir.join("mimi_spool");
+        let out_log = work_dir.join("mimi_kansa.jsonl");
+        while rx.recv().is_ok() {
+            let mut candidates = Vec::new();
+            if let Ok(exe) = std::env::current_exe() {
+                if let Some(dir) = exe.parent() {
+                    candidates.push(dir.join("mimi_kansa"));
+                }
+            }
+            candidates.push(repo_dir.join("target/release/mimi_kansa"));
+            if let Some(bin) = candidates.into_iter().find(|p| p.is_file()) {
+                if let Ok(mut child) = Command::new(bin)
+                    .arg("--once")
+                    .arg("--spool")
+                    .arg(&spool_dir)
+                    .arg("--out")
+                    .arg(&out_log)
+                    .spawn()
+                {
+                    let started = Instant::now();
+                    loop {
+                        match child.try_wait() {
+                            Ok(Some(_)) => break,
+                            Ok(None) => {
+                                if started.elapsed() >= Duration::from_secs(8) {
+                                    let _ = child.kill();
+                                    let _ = child.wait();
+                                    break;
+                                }
+                                thread::sleep(Duration::from_millis(80));
+                            }
+                            Err(_) => {
+                                let _ = child.kill();
+                                let _ = child.wait();
+                                break;
+                            }
+                        }
+                    }
+                }
             }
         }
     });
@@ -1613,6 +1706,7 @@ fn main() {
     let _ = fs::create_dir_all(&cfg.work_dir);
     let mut scene_seq = load_last_scene_seq(&cfg.work_dir);
     let yosouya_tx = spawn_yosouya_trigger(cfg.repo_dir.clone(), cfg.work_dir.clone());
+    let mimi_tx = spawn_mimi_kansa_trigger(cfg.repo_dir.clone(), cfg.work_dir.clone());
     if scene_seq > 0 {
         // Pre-seal next scene prediction across restarts if air_log already has history
         let _ = yosouya_tx.try_send(());
@@ -1684,7 +1778,7 @@ fn main() {
     let started = Instant::now();
 
     loop {
-        // Harvest utterances that ACTUALLY started playing on air and notify yosouya_kouzu
+        // Harvest utterances that ACTUALLY started playing on air and notify yosouya_kouzu + mimi_kansa
         for (aid, aired_ts_ms, motion_pct) in engine.drain_aired() {
             if let Some(item) = in_flight_logs.remove(&aid) {
                 scene_seq = scene_seq.saturating_add(1);
@@ -1700,6 +1794,17 @@ fn main() {
                     &item.beep_labels,
                     &item.cue,
                     motion_pct,
+                );
+                write_mimi_spool_slot(
+                    &cfg.work_dir,
+                    scene_seq,
+                    &sid,
+                    aired_ts_ms,
+                    item.state,
+                    &item.speaker,
+                    &item.subtitle,
+                    &item.spoken_kana,
+                    &item.samples,
                 );
                 write_state_json(
                     &cfg.work_dir,
@@ -1720,6 +1825,7 @@ fn main() {
                     line_no: item.meta.line_no,
                 });
                 let _ = yosouya_tx.try_send(());
+                let _ = mimi_tx.try_send(());
             }
         }
 
@@ -1965,6 +2071,7 @@ fn main() {
                                                 fb.live_since_last_beep.saturating_add(1);
                                         }
                                     }
+                                    let samples_copy = utt.samples.clone();
                                     in_flight_logs.insert(
                                         air_id,
                                         InFlightLog {
@@ -1972,6 +2079,8 @@ fn main() {
                                             state,
                                             speaker,
                                             subtitle,
+                                            spoken_kana,
+                                            samples: samples_copy,
                                             meta,
                                             beep_labels,
                                             cue,
@@ -1998,7 +2107,7 @@ fn main() {
     for (aid, aired_ts_ms, motion_pct) in engine.drain_aired() {
         if let Some(item) = in_flight_logs.remove(&aid) {
             scene_seq = scene_seq.saturating_add(1);
-            let _ = append_air_log(
+            let sid = append_air_log(
                 &cfg.work_dir,
                 scene_seq,
                 aired_ts_ms,
@@ -2011,7 +2120,19 @@ fn main() {
                 &item.cue,
                 motion_pct,
             );
+            write_mimi_spool_slot(
+                &cfg.work_dir,
+                scene_seq,
+                &sid,
+                aired_ts_ms,
+                item.state,
+                &item.speaker,
+                &item.subtitle,
+                &item.spoken_kana,
+                &item.samples,
+            );
             let _ = yosouya_tx.try_send(());
+            let _ = mimi_tx.try_send(());
         }
     }
 
