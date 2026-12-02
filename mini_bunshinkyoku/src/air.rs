@@ -2,10 +2,13 @@
 //! with independent video/audio writer threads and zero-`ps`-leakage RTMP/RTMPS relay (`LocalRtmpRelay`).
 
 use std::collections::VecDeque;
-use std::fs::OpenOptions;
-use std::io::Write;
-use std::path::PathBuf;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Write};
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -18,6 +21,14 @@ use crate::rtmp_relay::LocalRtmpRelay;
 use crate::stage::{SceneCue, StageWorld, SubtitleOverlay, FPS, FRAME_BYTES, HEIGHT, WIDTH};
 
 pub const SAMPLES_PER_FRAME: usize = (SAMPLE_RATE / FPS) as usize; // 800 samples @ 24 kHz / 30 fps
+const FFMPEG_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+static NEXT_FIFO_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(target_os = "macos")]
+const O_NONBLOCK_FLAG: i32 = 0x0004;
+
+#[cfg(all(unix, not(target_os = "macos")))]
+const O_NONBLOCK_FLAG: i32 = 0x0800;
 
 pub struct Utterance {
     pub air_id: u64,
@@ -54,6 +65,8 @@ struct SharedQueue {
 
 pub struct AirEngine {
     shared: Arc<Mutex<SharedQueue>>,
+    stop_flag: Arc<AtomicBool>,
+    abort_io: Arc<AtomicBool>,
     mixer_worker: Option<JoinHandle<()>>,
     video_worker: Option<JoinHandle<()>>,
     audio_worker: Option<JoinHandle<()>>,
@@ -64,7 +77,12 @@ pub struct AirEngine {
 
 impl AirEngine {
     pub fn spawn(target: AirTarget, sw_encode: bool, realtime: bool) -> Result<Self, String> {
-        let fifo_path = PathBuf::from(format!("/tmp/mini_bunshinkyoku_{}.pcm", std::process::id()));
+        let seq = NEXT_FIFO_SEQ.fetch_add(1, Ordering::Relaxed);
+        let fifo_path = PathBuf::from(format!(
+            "/tmp/mini_bunshinkyoku_{}_{}.pcm",
+            std::process::id(),
+            seq
+        ));
         let _ = std::fs::remove_file(&fifo_path);
         let mk = Command::new("mkfifo")
             .arg(&fifo_path)
@@ -178,6 +196,8 @@ impl AirEngine {
         };
         let mut video_in = ffmpeg.stdin.take().ok_or("missing_ffmpeg_stdin")?;
 
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let abort_io = Arc::new(AtomicBool::new(false));
         let (video_tx, video_rx) = mpsc::sync_channel::<Vec<u8>>(4);
         let (audio_tx, audio_rx) = mpsc::sync_channel::<Vec<u8>>(64);
 
@@ -189,13 +209,16 @@ impl AirEngine {
             }
         });
 
+        // Open the audio FIFO write-only + non-blocking (never O_RDWR): keeping a read fd open
+        // in this process prevents EPIPE when ffmpeg dies and wedges write_all forever at 0% CPU.
         let fifo_bg = fifo_path.clone();
+        let abort_audio = Arc::clone(&abort_io);
         let audio_worker = thread::spawn(move || {
-            let Ok(mut audio_out) = OpenOptions::new().read(true).write(true).open(&fifo_bg) else {
+            let Some(mut audio_out) = open_fifo_write_only(&fifo_bg, &abort_audio) else {
                 return;
             };
             while let Ok(pkt) = audio_rx.recv() {
-                if audio_out.write_all(&pkt).is_err() {
+                if !write_nonblocking_with_stop(&mut audio_out, &pkt, &abort_audio) {
                     break;
                 }
             }
@@ -213,6 +236,7 @@ impl AirEngine {
         }));
 
         let shared_bg = Arc::clone(&shared);
+        let stop_mixer = Arc::clone(&stop_flag);
         let mixer_worker = thread::spawn(move || {
             let mut pcm_chunk = vec![0i16; SAMPLES_PER_FRAME];
             let mut frame_idx = 0u64;
@@ -312,7 +336,9 @@ impl AirEngine {
                     pcm_bytes.extend_from_slice(&s.to_le_bytes());
                 }
                 // Send audio first (tiny 1.6 KB packet), then video (2.76 MB frame) onto independent queues
-                if audio_tx.send(pcm_bytes).is_err() || video_tx.send(frame_buf).is_err() {
+                if !send_with_stop(&audio_tx, pcm_bytes, &stop_mixer)
+                    || !send_with_stop(&video_tx, frame_buf, &stop_mixer)
+                {
                     break;
                 }
                 frame_idx += 1;
@@ -327,6 +353,8 @@ impl AirEngine {
 
         Ok(Self {
             shared,
+            stop_flag,
+            abort_io,
             mixer_worker: Some(mixer_worker),
             video_worker: Some(video_worker),
             audio_worker: Some(audio_worker),
@@ -415,22 +443,163 @@ impl AirEngine {
     }
 
     pub fn shutdown(mut self) {
+        let ffmpeg_dead = !matches!(self.ffmpeg.try_wait(), Ok(None));
+        self.stop_flag.store(true, Ordering::Relaxed);
+        if ffmpeg_dead {
+            self.abort_io.store(true, Ordering::Relaxed);
+        }
         if let Ok(mut st) = self.shared.lock() {
             st.stop_stream = true;
         }
         if let Some(h) = self.mixer_worker.take() {
             let _ = h.join();
         }
+        // Let ffmpeg finish flushing once mixer drops both channel senders; force-kill after grace
+        // so wedged ffmpeg cannot keep video_worker/audio_worker blocked in pipe writes.
+        let deadline = Instant::now() + FFMPEG_SHUTDOWN_GRACE;
+        loop {
+            match self.ffmpeg.try_wait() {
+                Ok(Some(_)) | Err(_) => break,
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        self.abort_io.store(true, Ordering::Relaxed);
+                        let _ = self.ffmpeg.kill();
+                        let _ = self.ffmpeg.wait();
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(25));
+                }
+            }
+        }
+        self.abort_io.store(true, Ordering::Relaxed);
         if let Some(h) = self.video_worker.take() {
             let _ = h.join();
         }
         if let Some(h) = self.audio_worker.take() {
             let _ = h.join();
         }
-        let _ = self.ffmpeg.wait();
         if let Some(r) = self.relay.take() {
             r.shutdown();
         }
         let _ = std::fs::remove_file(&self.fifo_path);
+    }
+}
+
+fn open_fifo_write_only(path: &Path, abort_io: &AtomicBool) -> Option<File> {
+    loop {
+        if abort_io.load(Ordering::Relaxed) {
+            return None;
+        }
+        let mut opts = OpenOptions::new();
+        opts.write(true);
+        #[cfg(unix)]
+        opts.custom_flags(O_NONBLOCK_FLAG);
+        match opts.open(path) {
+            Ok(f) => return Some(f),
+            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(ref e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                return None;
+            }
+            Err(_) => thread::sleep(Duration::from_millis(10)),
+        }
+    }
+}
+
+fn write_nonblocking_with_stop(out: &mut File, buf: &[u8], abort_io: &AtomicBool) -> bool {
+    let mut written = 0usize;
+    while written < buf.len() {
+        if abort_io.load(Ordering::Relaxed) {
+            return false;
+        }
+        match out.write(&buf[written..]) {
+            Ok(0) => return false,
+            Ok(n) => written += n,
+            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(2));
+            }
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
+fn send_with_stop<T>(tx: &mpsc::SyncSender<T>, mut item: T, stop: &AtomicBool) -> bool {
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return false;
+        }
+        match tx.try_send(item) {
+            Ok(()) => return true,
+            Err(mpsc::TrySendError::Full(returned)) => {
+                item = returned;
+                thread::sleep(Duration::from_millis(2));
+            }
+            Err(mpsc::TrySendError::Disconnected(_)) => return false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_mp4_path(tag: &str) -> PathBuf {
+        let seq = NEXT_FIFO_SEQ.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "mini_bunshinkyoku_test_{}_{}_{}.mp4",
+            tag,
+            std::process::id(),
+            seq
+        ))
+    }
+
+    #[test]
+    fn shutdown_returns_promptly_when_ffmpeg_dies_mid_stream() {
+        let out = temp_mp4_path("dead_ffmpeg");
+        let mut engine = AirEngine::spawn(AirTarget::LocalMp4(out.clone()), true, false).unwrap();
+
+        // Let ffmpeg open both pipes and consume enough frames to fill the FIFO if wedged.
+        thread::sleep(Duration::from_millis(400));
+        let _ = engine.ffmpeg.kill();
+        let wait_dead = Instant::now();
+        while engine.is_ffmpeg_alive() && wait_dead.elapsed() < Duration::from_secs(2) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!engine.is_ffmpeg_alive());
+        // Give mixer/audio worker time to attempt writing after ffmpeg is gone (reproduces FIFO hang).
+        thread::sleep(Duration::from_millis(200));
+
+        let t0 = Instant::now();
+        engine.shutdown();
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "shutdown hung after ffmpeg exited: {:?}",
+            t0.elapsed()
+        );
+        let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn shutdown_completes_cleanly_on_normal_mp4_run() {
+        let out = temp_mp4_path("normal_mp4");
+        let engine = AirEngine::spawn(AirTarget::LocalMp4(out.clone()), true, false).unwrap();
+        thread::sleep(Duration::from_millis(400));
+
+        let t0 = Instant::now();
+        engine.shutdown();
+        assert!(
+            t0.elapsed() < Duration::from_secs(5),
+            "normal shutdown took too long: {:?}",
+            t0.elapsed()
+        );
+        let meta = std::fs::metadata(&out).expect("mp4 written");
+        assert!(meta.len() > 0);
+        let _ = std::fs::remove_file(&out);
     }
 }

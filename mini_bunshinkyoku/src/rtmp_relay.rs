@@ -192,7 +192,12 @@ fn run_tcp_upstream(
     });
 
     pump_client_to_upstream(client, upstream, dummy, endpoint.key.as_bytes(), stop_flag);
-    let _ = up_shutdown.shutdown(Shutdown::Write);
+    let how = if stop_flag.load(Ordering::Relaxed) {
+        Shutdown::Both
+    } else {
+        Shutdown::Write
+    };
+    let _ = up_shutdown.shutdown(how);
     let _ = down_worker.join();
 }
 
@@ -212,6 +217,7 @@ fn pump_client_to_upstream<W: Write>(
     let mut total_in = 0usize;
     let mut work: Vec<u8> = Vec::new();
     let mut timeout_armed = false;
+    let _ = client_read.set_read_timeout(Some(Duration::from_millis(500)));
 
     loop {
         if stop_flag.load(Ordering::Relaxed) {
@@ -227,10 +233,7 @@ fn pump_client_to_upstream<W: Write>(
                 break;
             }
             Ok(n) => {
-                if timeout_armed {
-                    let _ = client_read.set_read_timeout(None);
-                    timeout_armed = false;
-                }
+                timeout_armed = false;
                 let mut slice = &raw_buf[..n];
 
                 // 1. Pass C0 + C1 + C2 (3073 bytes) straight through without buffering.
@@ -267,7 +270,6 @@ fn pump_client_to_upstream<W: Write>(
                         work.drain(..flush_len);
                     }
                     if !work.is_empty() {
-                        let _ = client_read.set_read_timeout(Some(Duration::from_millis(500)));
                         timeout_armed = true;
                     }
                 } else {
@@ -285,21 +287,21 @@ fn pump_client_to_upstream<W: Write>(
                 }
             }
             Err(ref e)
-                if timeout_armed
-                    && matches!(
-                        e.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                    ) =>
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
             {
-                let _ = client_read.set_read_timeout(None);
-                timeout_armed = false;
-                if !work.is_empty() {
-                    if upstream_write.write_all(&work).is_err()
-                        || upstream_write.flush().is_err()
-                    {
-                        break;
+                if timeout_armed {
+                    timeout_armed = false;
+                    if !work.is_empty() {
+                        if upstream_write.write_all(&work).is_err()
+                            || upstream_write.flush().is_err()
+                        {
+                            break;
+                        }
+                        work.clear();
                     }
-                    work.clear();
                 }
             }
             Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -436,5 +438,38 @@ mod tests {
         let expected_pub = format!("publish({},live)|FLV_MEDIA_DATA", real_key);
         assert!(after_hs.contains(&expected_sub), "got: {}", after_hs);
         assert!(after_hs.contains(&expected_pub), "got: {}", after_hs);
+    }
+
+    #[test]
+    fn shutdown_unblocks_even_with_idle_connected_client() {
+        let upstream_listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let upstream_port = upstream_listener.local_addr().unwrap().port();
+        let srv = thread::spawn(move || {
+            let (mut s, _) = upstream_listener.accept().unwrap();
+            let mut buf = [0u8; 64];
+            let _ = s.read(&mut buf);
+        });
+
+        let ep = RtmpEndpoint {
+            tls: false,
+            host: "127.0.0.1".into(),
+            port: upstream_port,
+            app: "live2".into(),
+            key: "yt-idle-key-1234-5678".into(),
+        };
+        let relay = LocalRtmpRelay::spawn(ep).unwrap();
+        let stripped = relay.local_ffmpeg_url().strip_prefix("rtmp://").unwrap();
+        let (relay_addr, _) = stripped.split_once('/').unwrap();
+        let _idle_client = TcpStream::connect(relay_addr).unwrap();
+        thread::sleep(Duration::from_millis(50));
+
+        let t0 = Instant::now();
+        relay.shutdown();
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "relay.shutdown hung on idle client: {:?}",
+            t0.elapsed()
+        );
+        let _ = srv.join();
     }
 }

@@ -1947,6 +1947,7 @@ fn main() {
     let mut in_flight_logs: HashMap<u64, InFlightLog> = HashMap::new();
     let mut last_aired: Option<LastAiredScene> = None;
     let cooldown = Duration::from_secs(cfg.auto_recover_sec.max(2));
+    let mut ffmpeg_failed = false;
 
     loop {
         // Harvest utterances that ACTUALLY started playing on air and notify yosouya_kouzu + mimi_kansa
@@ -2032,6 +2033,7 @@ fn main() {
         }
         if !engine.is_ffmpeg_alive() {
             eprintln!("[mini_bunshinkyoku] ffmpeg exited; shutting down.");
+            ffmpeg_failed = true;
             break;
         }
 
@@ -2335,6 +2337,9 @@ fn main() {
     }
 
     engine.shutdown();
+    if ffmpeg_failed {
+        process::exit(1);
+    }
 }
 
 #[cfg(test)]
