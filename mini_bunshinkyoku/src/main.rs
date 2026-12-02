@@ -1292,6 +1292,62 @@ fn fetch_llm_beat(
     }
 }
 
+static THINK_RENDER_DIRS: std::sync::OnceLock<(PathBuf, PathBuf)> = std::sync::OnceLock::new();
+static THINK_RENDER_LOCK: Mutex<()> = Mutex::new(());
+
+/// Raw, unfiltered thinking as chosen for the broadcast: every `<think>` block, or the whole reply when the model emits none.
+fn llm_thinking_text(raw: &str) -> String {
+    let mut out = String::new();
+    let mut rest = raw;
+    while let Some(start) = rest.find("<think>") {
+        let after = &rest[start + "<think>".len()..];
+        match after.find("</think>") {
+            Some(end) => {
+                out.push_str(&after[..end]);
+                rest = &after[end + "</think>".len()..];
+            }
+            None => {
+                out.push_str(after);
+                break;
+            }
+        }
+        out.push('\n');
+    }
+    if out.trim().is_empty() {
+        out = raw.to_string();
+    }
+    out.trim().to_string()
+}
+
+fn publish_llm_thinking(raw: &str) {
+    let Some((scripts_dir, work_dir)) = THINK_RENDER_DIRS.get() else {
+        return;
+    };
+    let text = llm_thinking_text(raw);
+    if text.is_empty() {
+        return;
+    }
+    let Ok(_guard) = THINK_RENDER_LOCK.lock() else {
+        return;
+    };
+    let txt_path = work_dir.join("tmp_thinking.txt");
+    let ppm_path = work_dir.join("tmp_thinking.ppm");
+    if fs::write(&txt_path, &text).is_err() {
+        return;
+    }
+    let status = Command::new("python3")
+        .arg(scripts_dir.join("render_thinking_pgm.py"))
+        .arg(&txt_path)
+        .arg(&ppm_path)
+        .status();
+    if !matches!(status, Ok(s) if s.success()) {
+        return;
+    }
+    if let Ok(bytes) = fs::read(&ppm_path) {
+        mini_bunshinkyoku::stage::set_thinking_overlay(Some(&bytes));
+    }
+}
+
 /// Minimal zero-dependency HTTP/1.1 client for 关亡婆 (`/v1/chat/completions`),
 /// enforcing closed-loop PDCA `DeryouDirective`, `beep_policy`, `MeasurementBank` fact-check rules,
 /// and anti-repeat/CJK guards.
@@ -1450,6 +1506,7 @@ fn fetch_llm_beat_inner(
     let json_body = String::from_utf8_lossy(&decoded);
     let raw_text = extract_assistant_content(&json_body)
         .ok_or_else(|| format!("no_assistant_content body_bytes={}", json_body.len()))?;
+    publish_llm_thinking(&raw_text);
     let cleaned_text = strip_think_tags(&raw_text);
 
     let mut beats: Vec<(String, String)> = Vec::new();
@@ -2011,6 +2068,7 @@ fn main() {
         ..Default::default()
     }));
     spawn_measurement_sampler(cfg.work_dir.clone(), Arc::clone(&feedback), started);
+    let _ = THINK_RENDER_DIRS.set((cfg.scripts_dir.clone(), cfg.work_dir.clone()));
 
     let llm_prefetch_rx = cfg.llm_url.as_ref().map(|u| {
         spawn_llm_prefetcher(
@@ -2435,6 +2493,14 @@ fn main() {
 mod tests {
     use super::*;
     use std::net::TcpListener;
+
+    #[test]
+    fn llm_thinking_text_takes_every_think_block_or_the_whole_reply() {
+        let with_think = "<think>まず使い道を考える</think>ぬくみ：こんばんは\n<think>次は data</think>";
+        assert_eq!(llm_thinking_text(with_think), "まず使い道を考える\n次は data");
+        assert_eq!(llm_thinking_text("ぬくみ：そのまま"), "ぬくみ：そのまま");
+        assert_eq!(llm_thinking_text("<think>途中で切れた"), "途中で切れた");
+    }
 
     #[test]
     fn guards_block_mandarin_shared_vocab_hangul_fake_beep_and_strip_markdown_tics() {

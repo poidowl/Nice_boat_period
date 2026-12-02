@@ -5,7 +5,8 @@ import os
 import subprocess
 import sys
 
-CARD_W = 1088
+CARD_W = 386
+PAD = 12
 CARD_H = 148
 
 FONT_CANDIDATES = [
@@ -13,6 +14,8 @@ FONT_CANDIDATES = [
     "/System/Library/Fonts/Hiragino Sans GB.ttc",
     "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
     "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+    "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
 ]
 
 
@@ -25,7 +28,7 @@ def split_subtitle_and_fact_note(subtitle: str) -> tuple[str, str]:
     return subtitle, ""
 
 
-def wrap_jp(text: str, max_chars: int = 27) -> list[str]:
+def wrap_jp(text: str, max_chars: int = 14, max_rows: int = 4) -> list[str]:
     lines = []
     buf = ""
     for ch in text:
@@ -39,7 +42,7 @@ def wrap_jp(text: str, max_chars: int = 27) -> list[str]:
             buf = ""
     if buf or not lines:
         lines.append(buf)
-    return lines[:2]
+    return lines[:max_rows]
 
 
 def render_with_pillow(speaker: str, subtitle: str, state: str, out_ppm: str) -> bool:
@@ -57,7 +60,7 @@ def render_with_pillow(speaker: str, subtitle: str, state: str, out_ppm: str) ->
 
     spk_font = ImageFont.truetype(font_path, 21 if has_note else 22)
     badge_font = ImageFont.truetype(font_path, 14 if has_note else 15)
-    sub_size = 28 if has_note else 34
+    sub_size = 24
     sub_font = ImageFont.truetype(font_path, sub_size)
     note_font = ImageFont.truetype(font_path, 20)
 
@@ -69,23 +72,23 @@ def render_with_pillow(speaker: str, subtitle: str, state: str, out_ppm: str) ->
         (255, 158, 150) if "ぬくみ" in speaker else (155, 231, 255)
     )
     top_y = 10 if has_note else 14
-    draw.text((28, top_y), speaker, font=spk_font, fill=spk_col)
+    draw.text((PAD, top_y), speaker, font=spk_font, fill=spk_col)
     spk_w = int(draw.textlength(speaker, font=spk_font))
 
     badge_txt = "BEEP" if is_beep else "LIVE"
     badge_fg = (252, 211, 77) if is_beep else (125, 211, 252)
     badge_border = (245, 158, 11) if is_beep else (56, 189, 248)
-    bx = 28 + spk_w + 14
+    bx = PAD + spk_w + 14
     draw.rounded_rectangle([bx, top_y + 1, bx + 66, top_y + 25], radius=12, fill=(18, 26, 40), outline=badge_border, width=2)
     draw.text((bx + 13, top_y + 4), badge_txt, font=badge_font, fill=badge_fg)
 
-    wrapped = wrap_jp(main_sub, 32 if has_note else 27)
-    base_y = 42 if has_note else 52
-    row_step = 34 if has_note else 44
-    box_h = 32 if has_note else 38
+    wrapped = wrap_jp(main_sub, 14, 3 if has_note else 4)
+    base_y = 46
+    row_step = 25
+    box_h = 26
     for row_idx, line in enumerate(wrapped):
         y = base_y + row_idx * row_step
-        x = 28
+        x = PAD
         parts = line.split("■■■")
         for idx, part in enumerate(parts):
             if part:
@@ -101,7 +104,7 @@ def render_with_pillow(speaker: str, subtitle: str, state: str, out_ppm: str) ->
     if has_note:
         is_measured = fact_note.endswith("時点の実測値です")
         note_col = (110, 231, 183) if is_measured else (253, 186, 116)
-        draw.text((28, 114), f"※{fact_note}", font=note_font, fill=note_col)
+        draw.text((PAD, 124), f"※{fact_note}", font=note_font, fill=note_col)
 
     with open(out_ppm, "wb") as f:
         f.write(f"P6\n{CARD_W} {CARD_H}\n255\n".encode("ascii"))
@@ -123,7 +126,7 @@ const sub  = ObjC.unwrap(args.objectAtIndex(6));
 const note = ObjC.unwrap(args.objectAtIndex(7));
 const st   = ObjC.unwrap(args.objectAtIndex(8));
 const out  = ObjC.unwrap(args.objectAtIndex(9));
-const W = 1088, H = 148;
+const W = 386, H = 148;
 const hasNote = (note && note.length > 0);
 const rep = $.NSBitmapImageRep.alloc.initWithBitmapDataPlanesPixelsWidePixelsHighBitsPerSampleSamplesPerPixelHasAlphaIsPlanarColorSpaceNameBytesPerRowBitsPerPixel(
   null, W, H, 8, 4, true, false, $.NSCalibratedRGBColorSpace, 0, 0
@@ -146,16 +149,16 @@ const subCol = isBeep
   : $.NSColor.colorWithCalibratedRedGreenBlueAlpha(0.97, 0.98, 0.99, 1.0);
 const badgeLabel = isBeep ? '  [BEEP]' : '  [LIVE]';
 const d1 = $({'NSFont': spkFont, 'NSColor': spkCol});
-$.NSString.stringWithString(spk + badgeLabel).drawAtPointWithAttributes($.NSMakePoint(28, hasNote ? 114 : 108), d1);
+$.NSString.stringWithString(spk + badgeLabel).drawAtPointWithAttributes($.NSMakePoint(12, hasNote ? 114 : 108), d1);
 const d2 = $({'NSFont': subFont, 'NSColor': subCol});
-$.NSString.stringWithString(sub).drawInRectWithAttributes($.NSMakeRect(28, hasNote ? 38 : 10, W - 56, hasNote ? 72 : 90), d2);
+$.NSString.stringWithString(sub).drawInRectWithAttributes($.NSMakeRect(12, hasNote ? 38 : 10, W - 24, hasNote ? 72 : 90), d2);
 if (hasNote) {
   const isMeas = (note.indexOf('時点の実測値です') >= 0);
   const noteCol = isMeas
     ? $.NSColor.colorWithCalibratedRedGreenBlueAlpha(0.43, 0.91, 0.72, 1.0)
     : $.NSColor.colorWithCalibratedRedGreenBlueAlpha(0.99, 0.73, 0.45, 1.0);
   const d3 = $({'NSFont': noteFont, 'NSColor': noteCol});
-  $.NSString.stringWithString('※' + note).drawAtPointWithAttributes($.NSMakePoint(28, 10), d3);
+  $.NSString.stringWithString('※' + note).drawAtPointWithAttributes($.NSMakePoint(12, 10), d3);
 }
 $.NSGraphicsContext.restoreGraphicsState;
 const png = rep.representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $.NSDictionary.dictionary);

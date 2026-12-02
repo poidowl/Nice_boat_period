@@ -677,8 +677,8 @@ impl StageWorld {
                 1.0f32,
             ),
         };
-        let target_nx = base_nx;
-        let target_rx = base_rx;
+        let target_nx = band_map(base_nx);
+        let target_rx = band_map(base_rx);
         let mut target_ns = (if is_nukumi { 1.12 } else { 0.88 }) * block_scale;
         let mut target_rs = (if is_robo { 1.12 } else { 0.88 }) * block_scale;
         let mut target_ny = if is_nukumi { 300.0 } else { 324.0 };
@@ -768,6 +768,7 @@ impl StageWorld {
             StageTheme::Breeze => [129, 140, 248],
         };
         fill_rect(buf, 0, 468, WIDTH as i32, 4, desk_line, 255);
+        draw_thinking_columns(buf);
 
         let blink = (frame_idx % 96) >= 92;
         let voice_bob = (amp * 10.0) as i32;
@@ -877,16 +878,18 @@ impl StageWorld {
         } else {
             desk_line
         };
-        fill_rect(buf, 92, 526, 1096, 152, [12, 16, 28], 232);
-        fill_rect(buf, 92, 526, 8, 152, accent, 255);
+        let card_x = CROP_CENTRE_X - CROP_HALF_W;
+        let card_w = CROP_HALF_W * 2;
+        fill_rect(buf, card_x, 526, card_w, 152, [12, 16, 28], 232);
+        fill_rect(buf, card_x, 526, 8, 152, accent, 255);
         if let Some(ov) = overlay {
             for oy in 0..ov.height.min(148) {
-                for ox in 0..ov.width.min(1088) {
+                for ox in 0..ov.width.min((card_w - 8) as usize) {
                     let s = (oy * ov.width + ox) * 3;
                     let (r, g, b) = (ov.rgb[s], ov.rgb[s + 1], ov.rgb[s + 2]);
                     let a = r.max(g).max(b);
                     if a > 8 {
-                        blend_px(buf, 100 + ox as i32, 528 + oy as i32, [r, g, b], a);
+                        blend_px(buf, card_x + 8 + ox as i32, 528 + oy as i32, [r, g, b], a);
                     }
                 }
             }
@@ -1900,6 +1903,58 @@ fn draw_llm_panel(buf: &mut [u8], panel: &LlmPanelState, frame_idx: u64) {
     }
 }
 
+/// Vertical crop for short-form viewers: the centre 405px of the 1280px frame. Actors live inside it;
+/// the wide columns on either side carry the LLM thinking overlay.
+pub const CROP_CENTRE_X: i32 = 640;
+pub const CROP_HALF_W: i32 = 203;
+const BAND_SQUEEZE: f32 = 0.42;
+const THINK_COL_Y0: i32 = 170;
+const THINK_COL_Y1: i32 = 496;
+const THINK_COLS: [(i32, i32); 2] = [(24, 413), (866, 1256)];
+
+/// Compresses the stage's authored x-coordinates toward the centre so every actor fits the vertical crop.
+fn band_map(x: f32) -> f32 {
+    CROP_CENTRE_X as f32 + (x - CROP_CENTRE_X as f32) * BAND_SQUEEZE
+}
+
+static THINKING_OVERLAY: std::sync::OnceLock<std::sync::Mutex<Option<std::sync::Arc<SubtitleOverlay>>>> =
+    std::sync::OnceLock::new();
+
+fn thinking_overlay_slot() -> &'static std::sync::Mutex<Option<std::sync::Arc<SubtitleOverlay>>> {
+    THINKING_OVERLAY.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+/// Installs a full-frame thinking overlay (PNM, brightness-as-alpha). Pass `None` to clear it.
+pub fn set_thinking_overlay(ppm: Option<&[u8]>) {
+    let next = ppm
+        .and_then(SubtitleOverlay::from_pnm_bytes)
+        .map(std::sync::Arc::new);
+    if let Ok(mut slot) = thinking_overlay_slot().lock() {
+        *slot = next;
+    }
+}
+
+fn draw_thinking_columns(buf: &mut [u8]) {
+    let overlay = match thinking_overlay_slot().lock() {
+        Ok(slot) => slot.clone(),
+        Err(_) => return,
+    };
+    let Some(ov) = overlay else { return };
+    let w = ov.width;
+    for y in THINK_COL_Y0..THINK_COL_Y1.min(ov.height as i32) {
+        for &(x0, x1) in &THINK_COLS {
+            for x in x0..x1.min(w as i32) {
+                let s = ((y as usize) * w + x as usize) * 3;
+                let (r, g, b) = (ov.rgb[s], ov.rgb[s + 1], ov.rgb[s + 2]);
+                let a = r.max(g).max(b);
+                if a > 8 {
+                    blend_px(buf, x, y, [r, g, b], a);
+                }
+            }
+        }
+    }
+}
+
 static CHARACTER_BRAINS: std::sync::OnceLock<Vec<(String, String)>> = std::sync::OnceLock::new();
 
 /// `(speaker, brain)` pairs read once at startup. Brains are ASCII because the 5x7 font only covers ASCII.
@@ -2021,6 +2076,20 @@ fn bx_mast_buf(buf: &mut [u8]) -> &mut [u8] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn band_map_keeps_authored_actor_positions_inside_the_vertical_crop() {
+        for x in [315.0f32, 385.0, 895.0, 965.0, 235.0, 1045.0] {
+            let mapped = band_map(x) as i32;
+            assert!(
+                (CROP_CENTRE_X - CROP_HALF_W..CROP_CENTRE_X + CROP_HALF_W).contains(&mapped),
+                "x={} mapped to {} outside crop",
+                x,
+                mapped
+            );
+        }
+        assert_eq!(band_map(640.0) as i32, 640);
+    }
 
     #[test]
     fn llm_panel_keeps_last_sixteen_calls_and_counts_ok() {
