@@ -30,14 +30,34 @@ const O_NONBLOCK_FLAG: i32 = 0x0004;
 #[cfg(all(unix, not(target_os = "macos")))]
 const O_NONBLOCK_FLAG: i32 = 0x0800;
 
+pub struct FlashFrame {
+    pub start_sample: usize,
+    pub overlay: Arc<SubtitleOverlay>,
+}
+
 pub struct Utterance {
     pub air_id: u64,
     pub state: AirState,
     pub speaker: String,
     pub samples: Vec<i16>,
-    pub overlay: Option<SubtitleOverlay>,
+    pub overlay: Option<Arc<SubtitleOverlay>>,
+    pub flash: Vec<FlashFrame>,
     pub cue: SceneCue,
     pub post_pad_frames: u32,
+}
+
+impl Utterance {
+    /// Subtitle card to show at `cursor`: the latest flash frame that has started, else the static overlay.
+    pub fn overlay_at(&self, cursor: usize) -> Option<Arc<SubtitleOverlay>> {
+        if self.flash.is_empty() {
+            return self.overlay.clone();
+        }
+        self.flash
+            .iter()
+            .take_while(|f| f.start_sample <= cursor)
+            .last()
+            .map(|f| Arc::clone(&f.overlay))
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -273,6 +293,7 @@ impl AirEngine {
                         }
                         if let Some(active) = st.current.as_mut() {
                             pcm_chunk.fill(0);
+                            let frame_cursor = active.sample_cursor;
                             if active.sample_cursor < active.utt.samples.len() {
                                 let end = (active.sample_cursor + SAMPLES_PER_FRAME)
                                     .min(active.utt.samples.len());
@@ -289,7 +310,7 @@ impl AirEngine {
                                 active.utt.speaker.clone(),
                                 m,
                                 active.utt.cue.clone(),
-                                active.utt.overlay.clone(),
+                                active.utt.overlay_at(frame_cursor),
                                 false,
                             );
                             if active.sample_cursor >= active.utt.samples.len()
@@ -324,7 +345,7 @@ impl AirEngine {
                     &speaker,
                     mouth,
                     &cue,
-                    overlay.as_ref(),
+                    overlay.as_deref(),
                 );
                 if frame_idx % 8 == 0 {
                     if let Ok(mut st) = shared_bg.lock() {
@@ -548,6 +569,50 @@ fn send_with_stop<T>(tx: &mpsc::SyncSender<T>, mut item: T, stop: &AtomicBool) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn card(tag: u8) -> Arc<SubtitleOverlay> {
+        Arc::new(SubtitleOverlay {
+            width: 1,
+            height: 1,
+            rgb: vec![tag, tag, tag],
+        })
+    }
+
+    #[test]
+    fn flash_overlay_follows_phrase_onsets() {
+        let utt = Utterance {
+            air_id: 0,
+            state: AirState::Live,
+            speaker: String::new(),
+            samples: vec![0; 10_000],
+            overlay: None,
+            flash: vec![
+                FlashFrame { start_sample: 2_000, overlay: card(1) },
+                FlashFrame { start_sample: 5_000, overlay: card(2) },
+            ],
+            cue: SceneCue::default(),
+            post_pad_frames: 0,
+        };
+        assert!(utt.overlay_at(0).is_none());
+        assert_eq!(utt.overlay_at(2_000).unwrap().rgb[0], 1);
+        assert_eq!(utt.overlay_at(4_999).unwrap().rgb[0], 1);
+        assert_eq!(utt.overlay_at(9_999).unwrap().rgb[0], 2);
+    }
+
+    #[test]
+    fn static_overlay_used_when_no_flash_frames() {
+        let utt = Utterance {
+            air_id: 0,
+            state: AirState::Live,
+            speaker: String::new(),
+            samples: Vec::new(),
+            overlay: Some(card(7)),
+            flash: Vec::new(),
+            cue: SceneCue::default(),
+            post_pad_frames: 0,
+        };
+        assert_eq!(utt.overlay_at(123).unwrap().rgb[0], 7);
+    }
 
     fn temp_mp4_path(tag: &str) -> PathBuf {
         let seq = NEXT_FIFO_SEQ.fetch_add(1, Ordering::Relaxed);
