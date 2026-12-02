@@ -12,6 +12,8 @@
 //! 4. **視覚テレメトリ**: Computes real frame-to-frame pixel motion (`last_motion_pct`) so text-only `デ量`
 //!    can audit visual liveness and steer stage themes in closed loop.
 
+use std::collections::VecDeque;
+
 use crate::fuse::AirState;
 
 pub const WIDTH: usize = 1280;
@@ -675,8 +677,8 @@ impl StageWorld {
                 1.0f32,
             ),
         };
-        let target_nx = base_nx;
-        let target_rx = base_rx;
+        let target_nx = band_map(base_nx);
+        let target_rx = band_map(base_rx);
         let mut target_ns = (if is_nukumi { 1.12 } else { 0.88 }) * block_scale;
         let mut target_rs = (if is_robo { 1.12 } else { 0.88 }) * block_scale;
         let mut target_ny = if is_nukumi { 300.0 } else { 324.0 };
@@ -766,6 +768,7 @@ impl StageWorld {
             StageTheme::Breeze => [129, 140, 248],
         };
         fill_rect(buf, 0, 468, WIDTH as i32, 4, desk_line, 255);
+        draw_thinking_columns(buf);
 
         let blink = (frame_idx % 96) >= 92;
         let voice_bob = (amp * 10.0) as i32;
@@ -867,6 +870,7 @@ impl StageWorld {
         let pill_w = (hud_tag.len() as i32 * 12 + 32).max(168);
         fill_rect(buf, 184, 36, pill_w, 42, [15, 23, 42], 195);
         draw_ascii(buf, 198, 49, 2, &hud_tag, desk_line);
+        draw_llm_panel(buf, &llm_panel_snapshot(), frame_idx);
 
         // 7. Subtitle card (collision-safe lower third `y = 526..678`)
         let accent = if state == AirState::Beep {
@@ -874,16 +878,18 @@ impl StageWorld {
         } else {
             desk_line
         };
-        fill_rect(buf, 92, 526, 1096, 152, [12, 16, 28], 232);
-        fill_rect(buf, 92, 526, 8, 152, accent, 255);
+        let card_x = CROP_CENTRE_X - CROP_HALF_W;
+        let card_w = CROP_HALF_W * 2;
+        fill_rect(buf, card_x, 526, card_w, 152, [12, 16, 28], 232);
+        fill_rect(buf, card_x, 526, 8, 152, accent, 255);
         if let Some(ov) = overlay {
             for oy in 0..ov.height.min(148) {
-                for ox in 0..ov.width.min(1088) {
+                for ox in 0..ov.width.min((card_w - 8) as usize) {
                     let s = (oy * ov.width + ox) * 3;
                     let (r, g, b) = (ov.rgb[s], ov.rgb[s + 1], ov.rgb[s + 2]);
                     let a = r.max(g).max(b);
                     if a > 8 {
-                        blend_px(buf, 100 + ox as i32, 528 + oy as i32, [r, g, b], a);
+                        blend_px(buf, card_x + 8 + ox as i32, 528 + oy as i32, [r, g, b], a);
                     }
                 }
             }
@@ -1786,6 +1792,169 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
     }
 }
 
+const LLM_PANEL_HISTORY: usize = 16;
+const LLM_PANEL_MAX_MS: f32 = 12_000.0;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LlmPhase {
+    #[default]
+    Idle,
+    Calling,
+    Ok,
+    Fail,
+}
+
+/// Viewer-safe LLM telemetry: phase, latency and ok/fail only. Raw LLM text never reaches this state.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LlmPanelState {
+    pub phase: LlmPhase,
+    pub last_ms: u32,
+    history: VecDeque<(bool, u32)>,
+}
+
+impl LlmPanelState {
+    pub fn record_start(&mut self) {
+        self.phase = LlmPhase::Calling;
+    }
+
+    pub fn record_finish(&mut self, ok: bool, elapsed_ms: u32) {
+        self.phase = if ok { LlmPhase::Ok } else { LlmPhase::Fail };
+        self.last_ms = elapsed_ms;
+        if self.history.len() == LLM_PANEL_HISTORY {
+            self.history.pop_front();
+        }
+        self.history.push_back((ok, elapsed_ms));
+    }
+
+    fn ok_count(&self) -> usize {
+        self.history.iter().filter(|(ok, _)| *ok).count()
+    }
+}
+
+static LLM_PANEL: std::sync::OnceLock<std::sync::Mutex<LlmPanelState>> = std::sync::OnceLock::new();
+
+fn llm_panel() -> &'static std::sync::Mutex<LlmPanelState> {
+    LLM_PANEL.get_or_init(|| std::sync::Mutex::new(LlmPanelState::default()))
+}
+
+pub fn llm_call_started() {
+    if let Ok(mut p) = llm_panel().lock() {
+        p.record_start();
+    }
+}
+
+pub fn llm_call_finished(ok: bool, elapsed_ms: u32) {
+    if let Ok(mut p) = llm_panel().lock() {
+        p.record_finish(ok, elapsed_ms);
+    }
+}
+
+fn llm_panel_snapshot() -> LlmPanelState {
+    llm_panel().lock().map(|p| p.clone()).unwrap_or_default()
+}
+
+fn draw_llm_panel(buf: &mut [u8], panel: &LlmPanelState, frame_idx: u64) {
+    const X0: i32 = 968;
+    const Y0: i32 = 36;
+    const W: i32 = 264;
+    const H: i32 = 110;
+    const TEXT: [u8; 3] = [226, 232, 240];
+
+    fill_rect(buf, X0, Y0, W, H, [15, 23, 42], 200);
+    let (label, accent) = match panel.phase {
+        LlmPhase::Idle => ("IDLE", [100, 116, 139]),
+        LlmPhase::Calling => ("CALL", [56, 189, 248]),
+        LlmPhase::Ok => ("OK", [34, 197, 94]),
+        LlmPhase::Fail => ("FAIL", [239, 68, 68]),
+    };
+    fill_rect(buf, X0, Y0, 4, H, accent, 255);
+    draw_ascii(buf, X0 + 16, Y0 + 8, 2, "LLM", TEXT);
+
+    let dot_alpha = if panel.phase != LlmPhase::Calling || (frame_idx / 8) % 2 == 0 {
+        255
+    } else {
+        110
+    };
+    fill_circle(buf, X0 + W - 22, Y0 + 16, 7, accent, dot_alpha);
+
+    draw_ascii(buf, X0 + 16, Y0 + 28, 2, label, accent);
+    if !panel.history.is_empty() {
+        let latency = format!("{:.1}S", panel.last_ms as f32 / 1000.0);
+        draw_ascii(buf, X0 + 16 + 12 * label.len() as i32 + 16, Y0 + 28, 2, &latency, TEXT);
+    }
+    let count = format!("{}/{}", panel.ok_count(), panel.history.len());
+    draw_ascii(buf, X0 + W - 16 - 12 * count.len() as i32, Y0 + 28, 2, &count, TEXT);
+
+    let bar_base = Y0 + H - 8;
+    let max_h = (bar_base - (Y0 + 58)) as f32;
+    let slots = LLM_PANEL_HISTORY as i32;
+    let offset = slots - panel.history.len() as i32;
+    for i in 0..slots {
+        let x = X0 + 14 + i * 15;
+        let idx = i - offset;
+        let (h, col) = if idx < 0 {
+            (3, [51, 65, 85])
+        } else {
+            let (ok, ms) = panel.history[idx as usize];
+            let h = ((ms as f32 / LLM_PANEL_MAX_MS).clamp(0.08, 1.0) * max_h) as i32;
+            (h, if ok { [34, 197, 94] } else { [239, 68, 68] })
+        };
+        fill_rect(buf, x, bar_base - h, 10, h, col, 230);
+    }
+}
+
+/// Vertical crop for short-form viewers: the centre 405px of the 1280px frame. Actors live inside it;
+/// the wide columns on either side carry the LLM thinking overlay.
+pub const CROP_CENTRE_X: i32 = 640;
+pub const CROP_HALF_W: i32 = 203;
+const BAND_SQUEEZE: f32 = 0.42;
+const THINK_COL_Y0: i32 = 170;
+const THINK_COL_Y1: i32 = 496;
+const THINK_COLS: [(i32, i32); 2] = [(24, 413), (866, 1256)];
+
+/// Compresses the stage's authored x-coordinates toward the centre so every actor fits the vertical crop.
+fn band_map(x: f32) -> f32 {
+    CROP_CENTRE_X as f32 + (x - CROP_CENTRE_X as f32) * BAND_SQUEEZE
+}
+
+static THINKING_OVERLAY: std::sync::OnceLock<std::sync::Mutex<Option<std::sync::Arc<SubtitleOverlay>>>> =
+    std::sync::OnceLock::new();
+
+fn thinking_overlay_slot() -> &'static std::sync::Mutex<Option<std::sync::Arc<SubtitleOverlay>>> {
+    THINKING_OVERLAY.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+/// Installs a full-frame thinking overlay (PNM, brightness-as-alpha). Pass `None` to clear it.
+pub fn set_thinking_overlay(ppm: Option<&[u8]>) {
+    let next = ppm
+        .and_then(SubtitleOverlay::from_pnm_bytes)
+        .map(std::sync::Arc::new);
+    if let Ok(mut slot) = thinking_overlay_slot().lock() {
+        *slot = next;
+    }
+}
+
+fn draw_thinking_columns(buf: &mut [u8]) {
+    let overlay = match thinking_overlay_slot().lock() {
+        Ok(slot) => slot.clone(),
+        Err(_) => return,
+    };
+    let Some(ov) = overlay else { return };
+    let w = ov.width;
+    for y in THINK_COL_Y0..THINK_COL_Y1.min(ov.height as i32) {
+        for &(x0, x1) in &THINK_COLS {
+            for x in x0..x1.min(w as i32) {
+                let s = ((y as usize) * w + x as usize) * 3;
+                let (r, g, b) = (ov.rgb[s], ov.rgb[s + 1], ov.rgb[s + 2]);
+                let a = r.max(g).max(b);
+                if a > 8 {
+                    blend_px(buf, x, y, [r, g, b], a);
+                }
+            }
+        }
+    }
+}
+
 static CHARACTER_BRAINS: std::sync::OnceLock<Vec<(String, String)>> = std::sync::OnceLock::new();
 
 /// `(speaker, brain)` pairs read once at startup. Brains are ASCII because the 5x7 font only covers ASCII.
@@ -1907,6 +2076,46 @@ fn bx_mast_buf(buf: &mut [u8]) -> &mut [u8] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn band_map_keeps_authored_actor_positions_inside_the_vertical_crop() {
+        for x in [315.0f32, 385.0, 895.0, 965.0, 235.0, 1045.0] {
+            let mapped = band_map(x) as i32;
+            assert!(
+                (CROP_CENTRE_X - CROP_HALF_W..CROP_CENTRE_X + CROP_HALF_W).contains(&mapped),
+                "x={} mapped to {} outside crop",
+                x,
+                mapped
+            );
+        }
+        assert_eq!(band_map(640.0) as i32, 640);
+    }
+
+    #[test]
+    fn llm_panel_keeps_last_sixteen_calls_and_counts_ok() {
+        let mut p = LlmPanelState::default();
+        p.record_start();
+        assert_eq!(p.phase, LlmPhase::Calling);
+        for i in 0..20u32 {
+            p.record_finish(i % 4 != 0, 1000 + i);
+        }
+        assert_eq!(p.history.len(), LLM_PANEL_HISTORY);
+        assert_eq!(p.phase, LlmPhase::Ok);
+        assert_eq!(p.last_ms, 1019);
+        assert_eq!(p.ok_count(), 12);
+    }
+
+    #[test]
+    fn llm_panel_draws_without_touching_other_pixels_outside_box() {
+        let mut buf = vec![0u8; FRAME_BYTES];
+        let mut p = LlmPanelState::default();
+        p.record_finish(true, 2400);
+        draw_llm_panel(&mut buf, &p, 0);
+        let outside = (0..HEIGHT).flat_map(|y| (0..WIDTH).map(move |x| (x, y)))
+            .filter(|&(x, y)| !(968..1232).contains(&x) || !(36..146).contains(&y))
+            .all(|(x, y)| buf[(y * WIDTH + x) * 3..(y * WIDTH + x) * 3 + 3] == [0, 0, 0]);
+        assert!(outside);
+    }
 
     #[test]
     fn stage_world_animates_motion_spawns_guest_and_switches_themes() {

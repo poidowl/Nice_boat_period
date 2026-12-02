@@ -1230,9 +1230,6 @@ fn is_too_similar_3gram(candidate: &str, recent_subtitle: &str) -> bool {
     union > 0 && (inter as f64 / union as f64) >= 0.48
 }
 
-/// Minimal zero-dependency HTTP/1.1 client for 关亡婆 (`/v1/chat/completions`),
-/// enforcing closed-loop PDCA `DeryouDirective`, `beep_policy`, `MeasurementBank` fact-check rules,
-/// and anti-repeat/CJK guards.
 #[allow(clippy::too_many_arguments)]
 fn fetch_llm_beat(
     url: &str,
@@ -1247,7 +1244,130 @@ fn fetch_llm_beat(
     last_speaker_hint: &str,
     measurements: &MeasurementBank,
 ) -> Option<Vec<(String, String)>> {
-    let stripped = url.strip_prefix("http://")?;
+    let started = Instant::now();
+    let origin = if comment_hint.is_some() { "comment" } else { "beat" };
+    mini_bunshinkyoku::stage::llm_call_started();
+    let outcome = fetch_llm_beat_inner(
+        url,
+        model,
+        topic,
+        comment_hint,
+        directive,
+        stage_plan,
+        recent_air,
+        use_deryou_zh,
+        allow_beep_now,
+        last_speaker_hint,
+        measurements,
+    );
+    let elapsed_ms = started.elapsed().as_millis().min(u32::MAX as u128) as u32;
+    mini_bunshinkyoku::stage::llm_call_finished(outcome.is_ok(), elapsed_ms);
+    match outcome {
+        Ok(beats) => {
+            let spoken = beats
+                .iter()
+                .map(|(spk, text)| format!("{}：{}", spk, text))
+                .collect::<Vec<_>>()
+                .join(" / ");
+            eprintln!(
+                "[llm] {} ok {:.1}s lines={} topic={} => {}",
+                origin,
+                started.elapsed().as_secs_f32(),
+                beats.len(),
+                truncate_chars(topic, 24),
+                truncate_chars(&spoken, 240)
+            );
+            Some(beats)
+        }
+        Err(reason) => {
+            eprintln!(
+                "[llm] {} fail {:.1}s url={} reason={}",
+                origin,
+                started.elapsed().as_secs_f32(),
+                url,
+                truncate_chars(&reason, 240)
+            );
+            None
+        }
+    }
+}
+
+static THINK_RENDER_DIRS: std::sync::OnceLock<(PathBuf, PathBuf)> = std::sync::OnceLock::new();
+static THINK_RENDER_LOCK: Mutex<()> = Mutex::new(());
+
+/// Raw, unfiltered thinking as chosen for the broadcast: every `<think>` block, or the whole reply when the model emits none.
+fn llm_thinking_text(raw: &str) -> String {
+    let mut out = String::new();
+    let mut rest = raw;
+    while let Some(start) = rest.find("<think>") {
+        let after = &rest[start + "<think>".len()..];
+        match after.find("</think>") {
+            Some(end) => {
+                out.push_str(&after[..end]);
+                rest = &after[end + "</think>".len()..];
+            }
+            None => {
+                out.push_str(after);
+                break;
+            }
+        }
+        out.push('\n');
+    }
+    if out.trim().is_empty() {
+        out = raw.to_string();
+    }
+    out.trim().to_string()
+}
+
+fn publish_llm_thinking(raw: &str) {
+    let Some((scripts_dir, work_dir)) = THINK_RENDER_DIRS.get() else {
+        return;
+    };
+    let text = llm_thinking_text(raw);
+    if text.is_empty() {
+        return;
+    }
+    let Ok(_guard) = THINK_RENDER_LOCK.lock() else {
+        return;
+    };
+    let txt_path = work_dir.join("tmp_thinking.txt");
+    let ppm_path = work_dir.join("tmp_thinking.ppm");
+    if fs::write(&txt_path, &text).is_err() {
+        return;
+    }
+    let status = Command::new("python3")
+        .arg(scripts_dir.join("render_thinking_pgm.py"))
+        .arg(&txt_path)
+        .arg(&ppm_path)
+        .status();
+    if !matches!(status, Ok(s) if s.success()) {
+        return;
+    }
+    if let Ok(bytes) = fs::read(&ppm_path) {
+        mini_bunshinkyoku::stage::set_thinking_overlay(Some(&bytes));
+    }
+}
+
+/// Minimal zero-dependency HTTP/1.1 client for 关亡婆 (`/v1/chat/completions`),
+/// enforcing closed-loop PDCA `DeryouDirective`, `beep_policy`, `MeasurementBank` fact-check rules,
+/// and anti-repeat/CJK guards.
+#[allow(clippy::too_many_arguments)]
+fn fetch_llm_beat_inner(
+    url: &str,
+    model: &str,
+    topic: &str,
+    comment_hint: Option<&str>,
+    directive: &DeryouDirective,
+    stage_plan: Option<&StagePlan>,
+    recent_air: &[String],
+    use_deryou_zh: bool,
+    allow_beep_now: bool,
+    last_speaker_hint: &str,
+    measurements: &MeasurementBank,
+) -> Result<Vec<(String, String)>, String> {
+    let stripped = url
+        .strip_prefix("http://")
+        .ok_or_else(|| "url_not_http".to_string())?;
     let (host_port, path) = stripped
         .split_once('/')
         .unwrap_or((stripped, "v1/chat/completions"));
@@ -1338,10 +1458,19 @@ fn fetch_llm_beat(
         json_escape(&user_prompt)
     );
 
-    let addr = host_port.to_socket_addrs().ok()?.next()?;
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3)).ok()?;
-    stream.set_read_timeout(Some(Duration::from_secs(12))).ok()?;
-    stream.set_write_timeout(Some(Duration::from_secs(4))).ok()?;
+    let addr = host_port
+        .to_socket_addrs()
+        .map_err(|e| format!("resolve_failed: {}", e))?
+        .next()
+        .ok_or_else(|| "resolve_empty".to_string())?;
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3))
+        .map_err(|e| format!("connect_failed: {}", e))?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(12)))
+        .map_err(|e| format!("socket_setup_failed: {}", e))?;
+    stream
+        .set_write_timeout(Some(Duration::from_secs(4)))
+        .map_err(|e| format!("socket_setup_failed: {}", e))?;
     let req = format!(
         "POST /{} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
         path,
@@ -1349,13 +1478,24 @@ fn fetch_llm_beat(
         payload.len(),
         payload
     );
-    stream.write_all(req.as_bytes()).ok()?;
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| format!("send_failed: {}", e))?;
     let mut raw_resp = Vec::new();
-    stream.read_to_end(&mut raw_resp).ok()?;
-    let sep = raw_resp.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let read_result = stream.read_to_end(&mut raw_resp);
+    if let Err(e) = read_result {
+        if raw_resp.is_empty() {
+            return Err(format!("recv_failed: {}", e));
+        }
+    }
+    let sep = raw_resp
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| format!("no_http_headers bytes={}", raw_resp.len()))?;
     let head = String::from_utf8_lossy(&raw_resp[..sep]);
-    if !head.lines().next().unwrap_or("").contains("200") {
-        return None;
+    let status_line = head.lines().next().unwrap_or("").to_string();
+    if !status_line.contains("200") {
+        return Err(format!("http_status: {}", status_line));
     }
     let body_bytes = &raw_resp[sep + 4..];
     let decoded = if head.to_ascii_lowercase().contains("transfer-encoding: chunked") {
@@ -1364,7 +1504,9 @@ fn fetch_llm_beat(
         body_bytes.to_vec()
     };
     let json_body = String::from_utf8_lossy(&decoded);
-    let raw_text = extract_assistant_content(&json_body)?;
+    let raw_text = extract_assistant_content(&json_body)
+        .ok_or_else(|| format!("no_assistant_content body_bytes={}", json_body.len()))?;
+    publish_llm_thinking(&raw_text);
     let cleaned_text = strip_think_tags(&raw_text);
 
     let mut beats: Vec<(String, String)> = Vec::new();
@@ -1443,9 +1585,13 @@ fn fetch_llm_beat(
         }
     }
     if beats.len() < 2 {
-        None
+        Err(format!(
+            "too_few_usable_lines={} raw={}",
+            beats.len(),
+            truncate_chars(&cleaned_text.replace('\n', " / "), 200)
+        ))
     } else {
-        Some(beats)
+        Ok(beats)
     }
 }
 
@@ -1922,6 +2068,7 @@ fn main() {
         ..Default::default()
     }));
     spawn_measurement_sampler(cfg.work_dir.clone(), Arc::clone(&feedback), started);
+    let _ = THINK_RENDER_DIRS.set((cfg.scripts_dir.clone(), cfg.work_dir.clone()));
 
     let llm_prefetch_rx = cfg.llm_url.as_ref().map(|u| {
         spawn_llm_prefetcher(
@@ -2346,6 +2493,14 @@ fn main() {
 mod tests {
     use super::*;
     use std::net::TcpListener;
+
+    #[test]
+    fn llm_thinking_text_takes_every_think_block_or_the_whole_reply() {
+        let with_think = "<think>まず使い道を考える</think>ぬくみ：こんばんは\n<think>次は data</think>";
+        assert_eq!(llm_thinking_text(with_think), "まず使い道を考える\n次は data");
+        assert_eq!(llm_thinking_text("ぬくみ：そのまま"), "ぬくみ：そのまま");
+        assert_eq!(llm_thinking_text("<think>途中で切れた"), "途中で切れた");
+    }
 
     #[test]
     fn guards_block_mandarin_shared_vocab_hangul_fake_beep_and_strip_markdown_tics() {
