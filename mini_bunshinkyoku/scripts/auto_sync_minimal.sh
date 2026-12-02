@@ -130,6 +130,7 @@ run_deryou_tick() {
   [ -f "$live_work_dir/air_log.jsonl" ] || return 0
   [ ! -f "$live_work_dir/DERYOU_OFF" ] || return 0
   python3 "$script" --work "$live_work_dir" --tick || true
+  python3 "$repo_dir/mini_bunshinkyoku/scripts/deryou_interview.py" --work "$live_work_dir" || true
 }
 
 sync_live_assets() {
