@@ -2017,6 +2017,23 @@ struct FactCheckedSpeak {
     measured_ts: u64,
 }
 
+/// Sources whose numbers must pass `factcheck_llm_line` (so the on-air `LLMあるある、数値の捏造です`
+/// footnote can fire). `interview` is a shelf skit written by the LLM from デ量's answer.
+fn src_is_factchecked(src_tag: &str) -> bool {
+    matches!(src_tag, "llm" | "comment_reply" | "interview")
+}
+
+/// The factcheck source for a queued line. Interview skits (`interview_*` shelf ids) are LLM output
+/// that reaches the air through the shelf, so they are factchecked; other shelf skits are not.
+/// The air log keeps the original tag (`shelf`).
+fn factcheck_tag(src_tag: &'static str, topic: &str) -> &'static str {
+    if src_tag == "shelf" && topic.starts_with("interview_") {
+        "interview"
+    } else {
+        src_tag
+    }
+}
+
 fn gate_and_factcheck_utterance(
     spk: &str,
     raw_line: &str,
@@ -2024,7 +2041,7 @@ fn gate_and_factcheck_utterance(
     src_tag: &str,
     bank: &MeasurementBank,
 ) -> FactCheckedSpeak {
-    if src_tag == "llm" || src_tag == "comment_reply" {
+    if src_is_factchecked(src_tag) {
         match factcheck_llm_line(raw_line, bank) {
             FactCheckOutcome::Drop { reason } => {
                 return FactCheckedSpeak {
@@ -2405,8 +2422,13 @@ fn main() {
 
                 if let Some((spk, raw_line, src, src_tag, mut meta)) = pending.pop_front() {
                     let meas_snap = feedback.lock().unwrap().measurements.clone();
-                    let checked =
-                        gate_and_factcheck_utterance(&spk, &raw_line, src, src_tag, &meas_snap);
+                    let checked = gate_and_factcheck_utterance(
+                        &spk,
+                        &raw_line,
+                        src,
+                        factcheck_tag(src_tag, &meta.topic),
+                        &meas_snap,
+                    );
                     meta.fact_status = checked.fact_status;
                     meta.measured_ts = checked.measured_ts;
                     match checked.outcome {
@@ -2935,6 +2957,31 @@ mod tests {
                 bad_line,
                 dropped.outcome
             );
+        }
+
+        // 3b. Interview skits come through the shelf but are LLM output: they must be factchecked
+        // and a number the bank does not hold must carry the tsukkomi footnote.
+        assert_eq!(factcheck_tag("shelf", "interview_1796264252"), "interview");
+        assert_eq!(factcheck_tag("shelf", "gd_0003"), "shelf");
+        assert_eq!(factcheck_tag("llm", "interview_x"), "llm");
+        for (topic, expect_note) in [("interview_20261204_000218", true), ("h009_danbou_keiji", false)] {
+            let out = gate_and_factcheck_utterance(
+                "ロボアンカ",
+                "待機電力は0.01Wしか食っとらんぞ！",
+                InputSource::Skit,
+                factcheck_tag("shelf", topic),
+                &bank,
+            );
+            assert_eq!(
+                out.fact_status == FactStatus::Fabricated,
+                expect_note,
+                "topic {topic}"
+            );
+            if let GateOutcome::Speak { subtitle, .. } = out.outcome {
+                assert_eq!(subtitle.ends_with("\nLLMあるある、数値の捏造です"), expect_note);
+            } else {
+                panic!("expected Speak for {topic}");
+            }
         }
 
         // 4. Shared footnotes must NEVER cause false-positive 3-gram similarity between distinct lines

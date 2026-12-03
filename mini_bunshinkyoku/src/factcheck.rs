@@ -422,6 +422,10 @@ fn is_num_char(c: char) -> bool {
 
 /// Everyday non-quantitative Japanese idioms/names containing Kanji number glyphs (`一`, `七`, `十`, `万`, etc.).
 const NON_NUMERIC_IDIOMS: &[&str] = &[
+    // Interview skits (LLM-written) use these as plain words, not quantities.
+    "統一",
+    "兆候",
+    "前兆",
     "七味唐辛子",
     "七味",
     "三味線",
@@ -775,6 +779,8 @@ mod tests {
             "今夜のおでんが一番うまいんや。",
             "七味唐辛子を一振りで十分ぬるい夜やな。",
             "あと一歩で夜が明けるぞ。",
+            "病歴を統一本体にマッピングする。",
+            "防御の兆候を、言語で発見する。",
         ] {
             match factcheck_llm_line(line, &bank) {
                 FactCheckOutcome::Pass { fact_status, .. } => {

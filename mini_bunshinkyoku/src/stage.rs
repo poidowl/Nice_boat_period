@@ -2001,12 +2001,19 @@ pub const LLM_PANEL_X: i32 = 12;
 pub const LLM_PANEL_Y: i32 = CB_LINEUP_Y + CB_LINEUP_H + 6; // 222
 pub const LLM_PANEL_W: i32 = 264;
 pub const LLM_PANEL_H: i32 = 110;
-/// (x0, x1, y0, y1) of each thinking column. The left one starts below the LLM panel;
+/// The interview progress badge ("デ量が答えを考え中" ...), directly under the LLM panel in the left
+/// column. It is up to 252 wide (x 12..264) and 32 tall. P asked for it under the C.B. lineup.
+pub const BADGE_X: i32 = 12;
+pub const BADGE_Y: i32 = LLM_PANEL_Y + LLM_PANEL_H + 6; // 338
+pub const BADGE_H: i32 = 32;
+/// Bottom of the left thinking column; the M1 meter starts at y 570.
+const LEFT_THINK_BOTTOM: i32 = 560;
+/// (x0, x1, y0, y1) of each thinking column. The left one starts below the badge;
 /// the right one sits in the gap between the JST clock (ends y 34) and Rust ぬくみ (y 150),
 /// so the text never crosses her face. Keep in step with `COLUMNS` in
 /// `scripts/render_thinking_pgm.py`.
 const THINK_COLS: [(i32, i32, i32, i32); 2] = [
-    (24, 413, LLM_PANEL_Y + LLM_PANEL_H + 8, 496), // 340..496
+    (24, 413, BADGE_Y + BADGE_H + 8, LEFT_THINK_BOTTOM), // 378..560
     (866, 1256, 40, 146),
 ];
 
@@ -2641,6 +2648,7 @@ mod tests {
         y >= 500
             || in_box(CB_LINEUP_X, CB_LINEUP_Y, 416, CB_LINEUP_H)
             || in_box(LLM_PANEL_X, LLM_PANEL_Y, LLM_PANEL_W, LLM_PANEL_H)
+            || in_box(BADGE_X, BADGE_Y, 252, BADGE_H)
     }
 
     fn assert_side_columns_flat(buf: &[u8]) {
@@ -2711,6 +2719,97 @@ mod tests {
                         x,
                         y
                     );
+                }
+            }
+        }
+    }
+
+    /// Renders a subtitle card (speaker, line, optional program footnote) the way the air loop does.
+    fn render_card_overlay(subtitle: &str) -> Option<SubtitleOverlay> {
+        let out = std::env::temp_dir().join(format!("tsukkomi_card_{}.ppm", std::process::id()));
+        let ok = std::process::Command::new("python3")
+            .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/render_sub_pgm.py"))
+            .args(["ロボアンカ", subtitle, "LIVE"])
+            .arg(&out)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        let bytes = if ok { std::fs::read(&out).ok() } else { None };
+        let _ = std::fs::remove_file(&out);
+        bytes.and_then(|b| SubtitleOverlay::from_pnm_bytes(&b))
+    }
+
+    /// Pixels of the tsukkomi footnote colour (orange 253,186,116) in the subtitle card.
+    fn tsukkomi_ink(buf: &[u8]) -> usize {
+        let x0 = (CROP_CENTRE_X - CROP_HALF_W) as usize;
+        let x1 = (CROP_CENTRE_X + CROP_HALF_W) as usize;
+        let mut n = 0;
+        for y in 526..678usize {
+            for x in x0..x1 {
+                let p = (y * WIDTH + x) * 3;
+                if colors_near([buf[p], buf[p + 1], buf[p + 2]], [253, 186, 116], 40) {
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
+
+    fn render_with_card(card: Option<&SubtitleOverlay>, badge: Option<u8>) -> Vec<u8> {
+        let mut world = StageWorld::new();
+        let mut buf = vec![0u8; FRAME_BYTES];
+        let cue = SceneCue::default();
+        for frame in 0..6 {
+            world.step_and_render(&mut buf, AirState::Live, frame, "ロボアンカ", 0.5, &cue, card, OTHER_LINE_BRAIN);
+        }
+        // Same order as the air loop: stage, then the badge.
+        if let Some(index) = badge {
+            crate::interview_status::set_caption_for_test(index);
+            crate::interview_status::draw(&mut buf);
+            crate::interview_status::set_caption_for_test(0);
+        }
+        buf
+    }
+
+    #[test]
+    fn tsukkomi_footnote_draws_when_triggered_and_no_badge_covers_it() {
+        let note_card = render_card_overlay("待機電力は0.01Wぞ！\nLLMあるある、数値の捏造です");
+        let plain_card = render_card_overlay("待機電力はひみつなのだ。");
+        let (Some(note_card), Some(plain_card)) = (note_card, plain_card) else {
+            eprintln!("skipped: render_sub_pgm.py has no CJK font here");
+            return;
+        };
+        // Without the footnote the card carries no footnote ink.
+        let quiet = render_with_card(Some(&plain_card), Some(2));
+        assert_eq!(tsukkomi_ink(&quiet), 0, "orange ink without a trigger");
+
+        // With the footnote: it is inside the card at the bottom of the centre column.
+        let bare = render_with_card(Some(&note_card), None);
+        let shown = tsukkomi_ink(&bare);
+        assert!(shown > 300, "tsukkomi footnote did not draw: {shown} px");
+        // Every footnote pixel lies in the card's footnote strip (not clipped by the frame bottom).
+        let x0 = (CROP_CENTRE_X - CROP_HALF_W) as usize;
+        let x1 = (CROP_CENTRE_X + CROP_HALF_W) as usize;
+        let (mut ymin, mut ymax) = (usize::MAX, 0);
+        for y in 526..678usize {
+            for x in x0..x1 {
+                let p = (y * WIDTH + x) * 3;
+                if colors_near([bare[p], bare[p + 1], bare[p + 2]], [253, 186, 116], 40) {
+                    ymin = ymin.min(y);
+                    ymax = ymax.max(y);
+                }
+            }
+        }
+        assert!(ymin >= 640 && ymax <= 677, "footnote strip y {ymin}..{ymax}");
+
+        // Drawing every interview badge afterwards (as the air loop does) must not touch it.
+        for badge in 0..4u8 {
+            let with_badge = render_with_card(Some(&note_card), Some(badge));
+            assert_eq!(tsukkomi_ink(&with_badge), shown, "badge {badge} covers the footnote");
+            for y in 526..678usize {
+                for x in x0..x1 {
+                    let p = (y * WIDTH + x) * 3;
+                    assert_eq!(&with_badge[p..p + 3], &bare[p..p + 3], "badge {badge} changed the card at ({x},{y})");
                 }
             }
         }

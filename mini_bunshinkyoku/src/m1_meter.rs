@@ -581,7 +581,7 @@ mod tests {
         paint_meter(&mut buf, &M1Snapshot::default(), None);
         let (x0, y0, x1, y1) = changed_bounds(&before, &buf).unwrap();
         assert!(x0 >= 0 && x1 < CROP_L - 20, "meter x {x0}..{x1}");
-        // Bottom-left, below the thinking text (ends y496) and clear of the frame's bottom edge.
+        // Bottom-left, below the thinking text (ends y560) and clear of the frame's bottom edge.
         assert!(y0 >= 500 && y1 <= 700, "meter y {y0}..{y1}");
     }
 
@@ -592,7 +592,9 @@ mod tests {
         assert!(CB_LINEUP_X + 416 <= CROP_L, "lineup reaches the crop");
         assert_eq!(CB_LINEUP_Y, 0, "lineup sits in the top-left corner");
         assert!(CB_LINEUP_Y + CB_LINEUP_H <= crate::stage::LLM_PANEL_Y, "LLM panel sits under the lineup");
-        assert!(crate::stage::LLM_PANEL_Y + crate::stage::LLM_PANEL_H + 8 <= 340);
+        assert!(crate::stage::LLM_PANEL_Y + crate::stage::LLM_PANEL_H <= crate::stage::BADGE_Y);
+        assert!(crate::stage::BADGE_Y + crate::stage::BADGE_H + 8 <= 378);
+        assert!(560 + 10 <= METER_Y, "thinking column must end above the meter");
         assert!(crate::stage::LLM_PANEL_X + crate::stage::LLM_PANEL_W < CROP_L);
         // The meter now lives where the lineup used to be (y500..716).
         assert!(METER_Y >= 500 && METER_Y + METER_H <= 716);
@@ -715,6 +717,17 @@ mod tests {
         if ok {
             crate::stage::set_thinking_overlay(Some(&std::fs::read(&ppm).unwrap()));
         }
+        // Optional card: `M1_HUD_SUBTITLE="line\nLLMあるある、数値の捏造です"` forces the tsukkomi on.
+        let card = std::env::var("M1_HUD_SUBTITLE").ok().and_then(|sub| {
+            let ppm = std::env::temp_dir().join("m1_hud_card.ppm");
+            Command::new("python3")
+                .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/render_sub_pgm.py"))
+                .args(["ロボアンカ", &sub.replace("\\n", "\n"), "LIVE"])
+                .arg(&ppm)
+                .status()
+                .ok()?;
+            crate::stage::SubtitleOverlay::from_pnm_bytes(&std::fs::read(&ppm).ok()?)
+        });
         let mut world = StageWorld::new();
         world.enable_rust_nukumi();
         let mut buf = vec![0u8; WIDTH * HEIGHT * 3];
@@ -726,10 +739,12 @@ mod tests {
                 "ぬくみ",
                 0.6,
                 &SceneCue::default(),
-                None,
+                card.as_ref(),
                 OTHER_LINE_BRAIN,
             );
         }
+        crate::interview_status::set_caption_for_test(2);
+        crate::interview_status::draw(&mut buf);
         let s = M1Snapshot { level: Some(1), free_pct: Some(66), cpu_pct: Some(32), swap_mb: Some(0) };
         paint_meter(&mut buf, &s, Some(3.4));
         paint_clock(&mut buf, &jst_from_unix(1_796_322_245));
