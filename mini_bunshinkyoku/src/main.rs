@@ -1696,6 +1696,7 @@ fn synth_utterance(
         cue,
         brain: brain.to_string(),
         post_pad_frames: 6,
+        mouth: Arc::new(timed.mouth),
     })
 }
 
@@ -2102,6 +2103,7 @@ fn main() {
     }
 
     mini_bunshinkyoku::interview_status::watch(cfg.work_dir.clone());
+    mini_bunshinkyoku::stage::set_rust_nukumi_off_file(cfg.work_dir.join("rust_nukumi.off"));
     let mut engine = AirEngine::spawn(cfg.target.clone(), cfg.sw_encode, cfg.realtime)
         .unwrap_or_else(|e| {
             eprintln!("[mini_bunshinkyoku] failed to start AirEngine: {}", e);
