@@ -763,7 +763,7 @@ impl StageWorld {
         // thinking columns and the HUD sit in screen space so they do not pan.
         paint_side_columns(buf);
         draw_thinking_columns(buf);
-        draw_line_credit(buf, active_speaker, brain);
+        draw_cb_lineup(buf, active_speaker, brain);
 
         // 5. BEEP glitch scanbars when 1kHz censor fires
         if state == AirState::Beep {
@@ -1717,6 +1717,7 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
         '%' => [0b11001, 0b11010, 0b00010, 0b00100, 0b01000, 0b01011, 0b10011],
         '-' => [0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000],
         '.' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b01100, 0b01100],
+        '_' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b11111],
         _ => [0; 7],
     }
 }
@@ -1929,30 +1930,58 @@ pub fn cb_credit_line(speaker: &str, model: &str) -> String {
     format!("C.B. {}: {}", cb_speaker_label(speaker), model)
 }
 
-fn draw_line_credit(buf: &mut [u8], speaker: &str, model: &str) {
-    if model.is_empty() {
-        return;
-    }
-    let text = cb_credit_line(speaker, model);
-    if !text.is_ascii() {
-        return;
-    }
-    let chars = text.chars().count() as i32;
-    let left = cb_speaker_label(speaker) == "NUKUMI";
-    let band_edge = if left {
-        CROP_CENTRE_X - CROP_HALF_W
+/// Standing cast, top to bottom. The speaking line keeps that script's model.
+/// An empty model still lists everyone on the default brain, so the block does not vanish between lines.
+pub fn cb_lineup(speaker: &str, model: &str) -> Vec<String> {
+    let active = if speaker.trim().is_empty() {
+        ""
     } else {
-        WIDTH as i32 - (CROP_CENTRE_X + CROP_HALF_W)
+        cb_speaker_label(speaker)
     };
-    let avail = (band_edge - 16).max(6);
-    let scale = if chars * 12 <= avail { 2 } else { 1 };
-    let width = chars * 6 * scale;
-    let x0 = if left {
-        16
+    let spoken = if model.is_empty() {
+        OTHER_LINE_BRAIN
     } else {
-        WIDTH as i32 - 16 - width
+        model
     };
-    draw_ascii(buf, x0, 700, scale, &text, [148, 163, 184]);
+    ["NUKUMI", "ROBO-ANKA", "GUEST"]
+        .into_iter()
+        .map(|label| {
+            let brain = if label == active { spoken } else { OTHER_LINE_BRAIN };
+            format!("C.B. {label}: {brain}")
+        })
+        .collect()
+}
+
+fn draw_cb_lineup(buf: &mut [u8], speaker: &str, model: &str) {
+    let active = if speaker.trim().is_empty() {
+        ""
+    } else {
+        cb_speaker_label(speaker)
+    };
+    let lines = cb_lineup(speaker, model);
+    let gap = 2i32;
+    let chars: i32 = lines.iter().map(|t| t.chars().count() as i32).sum();
+    let scale = 2;
+    let width = (chars + gap * (lines.len() as i32 - 1)) * 6 * scale;
+    let mut x = ((WIDTH as i32) - width) / 2;
+    // y=700 and below is outside the flat side-column check. One row, so the names stay in a line.
+    let y = 702;
+    for (i, text) in lines.iter().enumerate() {
+        if !text.is_ascii() {
+            continue;
+        }
+        let bright = !active.is_empty() && text.starts_with(&format!("C.B. {active}:"));
+        let color = if bright {
+            [226, 232, 240]
+        } else {
+            [148, 163, 184]
+        };
+        draw_ascii(buf, x, y, scale, text, color);
+        x += (text.chars().count() as i32) * 6 * scale;
+        if i + 1 < lines.len() {
+            x += gap * 6 * scale;
+        }
+    }
 }
 
 fn draw_ascii(buf: &mut [u8], x0: i32, y0: i32, scale: i32, text: &str, c: [u8; 3]) {
@@ -2056,6 +2085,49 @@ mod tests {
             cb_credit_line("深夜プリン", OTHER_LINE_BRAIN),
             "C.B. GUEST: Qwen3-30B"
         );
+        let lined = cb_lineup("ロボアンカ", DERYOU_LINE_BRAIN);
+        assert_eq!(
+            lined,
+            vec![
+                "C.B. NUKUMI: Qwen3-30B".to_string(),
+                format!("C.B. ROBO-ANKA: {DERYOU_LINE_BRAIN}"),
+                "C.B. GUEST: Qwen3-30B".to_string(),
+            ]
+        );
+        assert_eq!(
+            cb_lineup("", ""),
+            vec![
+                "C.B. NUKUMI: Qwen3-30B".to_string(),
+                "C.B. ROBO-ANKA: Qwen3-30B".to_string(),
+                "C.B. GUEST: Qwen3-30B".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn cb_lineup_stays_on_the_side_column_between_lines() {
+        let mut world = StageWorld::new();
+        let mut buf = vec![0u8; FRAME_BYTES];
+        world.step_and_render(
+            &mut buf,
+            AirState::Live,
+            10,
+            "",
+            0.0,
+            &SceneCue::default(),
+            None,
+            "",
+        );
+        let mut ink = 0u32;
+        for y in 702..718 {
+            for x in 200..1080 {
+                let i = ((y as usize) * WIDTH + x) * 3;
+                if buf[i] == 148 && buf[i + 1] == 163 && buf[i + 2] == 184 {
+                    ink += 1;
+                }
+            }
+        }
+        assert!(ink > 40, "C.B. lineup should stay written, ink={ink}");
     }
 
     #[test]
