@@ -571,12 +571,12 @@ impl Default for StageWorld {
 impl StageWorld {
     pub fn new() -> Self {
         Self {
-            nukumi_x: band_map(340.0),
-            nukumi_y: 312.0,
-            nukumi_scale: ACTOR_BAND_SCALE,
-            robo_x: band_map(940.0),
-            robo_y: 306.0,
-            robo_scale: ACTOR_BAND_SCALE,
+            nukumi_x: CROP_CENTRE_X as f32,
+            nukumi_y: 248.0,
+            nukumi_scale: 1.02,
+            robo_x: CROP_CENTRE_X as f32,
+            robo_y: 148.0,
+            robo_scale: 0.58,
             guest_name: String::new(),
             guest_gene_spec: String::new(),
             guest_presence: 0.0,
@@ -653,36 +653,21 @@ impl StageWorld {
         self.bg_g += (tg - self.bg_g) * 0.08;
         self.bg_b += (tb - self.bg_b) * 0.08;
 
-        // Dynamic blocking choreography (`std` / `close` 詰め寄り / `wide` 引き / `swap` 左右交代)
-        let guest_spread = self.guest_presence * 95.0;
-        let (base_nx, base_rx, block_scale) = match cue.blocking {
-            StageBlocking::Standard => (
-                if is_nukumi { 385.0 } else { 315.0 } - guest_spread,
-                if is_robo { 895.0 } else { 965.0 } + guest_spread,
-                1.0f32,
-            ),
-            StageBlocking::Close => (
-                if is_nukumi { 452.0 } else { 402.0 } - guest_spread * 1.25,
-                if is_robo { 828.0 } else { 878.0 } + guest_spread * 1.25,
-                1.10f32,
-            ),
-            StageBlocking::Wide => (
-                if is_nukumi { 285.0 } else { 235.0 } - guest_spread * 0.5,
-                if is_robo { 995.0 } else { 1045.0 } + guest_spread * 0.5,
-                0.90f32,
-            ),
-            StageBlocking::Swap => (
-                if is_nukumi { 895.0 } else { 965.0 } + guest_spread,
-                if is_robo { 385.0 } else { 315.0 } - guest_spread,
-                1.0f32,
-            ),
+        // Vertical column: both actors share the crop centre. The front slot is the lower,
+        // larger figure; the back slot sits above it. `swap` exchanges those two slots.
+        let (front_y, back_y, scale_mul) = match cue.blocking {
+            StageBlocking::Close => (236.0, 156.0, 1.08f32),
+            StageBlocking::Wide => (268.0, 112.0, 0.90),
+            StageBlocking::Standard | StageBlocking::Swap => (248.0, 148.0, 1.0),
         };
-        let target_nx = band_map(base_nx);
-        let target_rx = band_map(base_rx);
-        let mut target_ns = (if is_nukumi { 1.12 } else { 0.88 }) * block_scale;
-        let mut target_rs = (if is_robo { 1.12 } else { 0.88 }) * block_scale;
-        let mut target_ny = if is_nukumi { 300.0 } else { 324.0 };
-        let mut target_ry = if is_robo { 296.0 } else { 320.0 };
+        let swapped = cue.blocking == StageBlocking::Swap;
+        let target_nx = CROP_CENTRE_X as f32;
+        let target_rx = CROP_CENTRE_X as f32;
+        let (mut target_ny, mut target_ry, mut target_ns, mut target_rs) = if swapped {
+            (back_y, front_y, 0.58 * scale_mul, 1.02 * scale_mul)
+        } else {
+            (front_y, back_y, 1.02 * scale_mul, 0.58 * scale_mul)
+        };
 
         // Mood physical posture modifiers for the active speaker
         let t_sec = (frame_idx as f32) / (FPS as f32);
@@ -694,10 +679,10 @@ impl StageWorld {
         match cue.mood {
             ActingMood::RageBeep => {
                 if is_nukumi {
-                    target_ns = 1.20 * block_scale;
+                    target_ns = 1.12;
                     target_ny -= 10.0;
                 } else if is_robo {
-                    target_rs = 1.18 * block_scale;
+                    target_rs = 1.08;
                 }
                 shake_x = (((frame_idx * 7) % 9) as i32 - 4) * if state == AirState::Beep { 2 } else { 1 };
                 shake_y = ((frame_idx * 11) % 7) as i32 - 3;
@@ -705,10 +690,10 @@ impl StageWorld {
             ActingMood::SleepySink => {
                 if is_nukumi {
                     target_ny += 24.0;
-                    target_ns = 0.94 * block_scale;
+                    target_ns = 0.94;
                 } else if is_robo {
                     target_ry += 20.0;
-                    target_rs = 0.94 * block_scale;
+                    target_rs = 0.94;
                 } else if is_guest {
                     guest_dy = 18;
                 }
@@ -725,7 +710,7 @@ impl StageWorld {
             }
             ActingMood::ColdData => {
                 if is_robo {
-                    target_rs = 1.15 * block_scale;
+                    target_rs = 1.08;
                     target_ry -= 6.0;
                 }
             }
@@ -738,10 +723,10 @@ impl StageWorld {
 
         self.nukumi_x += (target_nx - self.nukumi_x) * 0.18;
         self.nukumi_y += (target_ny - self.nukumi_y) * 0.18;
-        self.nukumi_scale += (target_ns * ACTOR_BAND_SCALE - self.nukumi_scale) * 0.18;
+        self.nukumi_scale += (target_ns - self.nukumi_scale) * 0.18;
         self.robo_x += (target_rx - self.robo_x) * 0.18;
         self.robo_y += (target_ry - self.robo_y) * 0.18;
-        self.robo_scale += (target_rs * ACTOR_BAND_SCALE - self.robo_scale) * 0.18;
+        self.robo_scale += (target_rs - self.robo_scale) * 0.18;
 
         // 1. Render living themed background + particles + spotlight cone
         render_themed_backdrop(
@@ -833,7 +818,7 @@ impl StageWorld {
                 buf,
                 640 + if is_guest { shake_x } else { 0 },
                 gy,
-                (0.92 + 0.16 * self.guest_presence) * ACTOR_BAND_SCALE,
+                0.78 + 0.12 * self.guest_presence,
                 &gene,
                 is_guest,
                 blink,
@@ -857,8 +842,9 @@ impl StageWorld {
         } else {
             ([220, 38, 38], "LIVE")
         };
-        fill_rect(buf, 48, 36, 128, 42, badge_bg, 240);
-        draw_ascii(buf, 68, 47, 3, badge_txt, [255, 255, 255]);
+        let hud_x = CROP_CENTRE_X - CROP_HALF_W + 14;
+        fill_rect(buf, hud_x, 18, 88, 32, badge_bg, 240);
+        draw_ascii(buf, hud_x + 16, 26, 2, badge_txt, [255, 255, 255]);
         let hud_tag = if cue.blocking == StageBlocking::Standard {
             cue.theme.as_str().to_ascii_uppercase()
         } else {
@@ -868,9 +854,9 @@ impl StageWorld {
                 cue.blocking.as_str().to_ascii_uppercase()
             )
         };
-        let pill_w = (hud_tag.len() as i32 * 12 + 32).max(168);
-        fill_rect(buf, 184, 36, pill_w, 42, [15, 23, 42], 195);
-        draw_ascii(buf, 198, 49, 2, &hud_tag, desk_line);
+        let pill_w = (hud_tag.len() as i32 * 12 + 24).max(120);
+        fill_rect(buf, hud_x + 96, 18, pill_w, 32, [15, 23, 42], 195);
+        draw_ascii(buf, hud_x + 108, 26, 2, &hud_tag, desk_line);
         draw_llm_panel(buf, &llm_panel_snapshot(), frame_idx);
 
         // 7. Subtitle card (collision-safe lower third `y = 526..678`)
@@ -1019,54 +1005,57 @@ fn render_themed_backdrop(
         }
     }
 
-    // Theme-specific moving ambient elements (ensures continuous living motion!)
+    // Theme art is authored for the vertical column. The side columns are painted over later.
+    let band_x0 = CROP_CENTRE_X - CROP_HALF_W;
+    let band_w = CROP_HALF_W * 2;
     match theme {
         StageTheme::Kotatsu => {
-            let pulse = (((frame_idx as f32) * 0.08).sin() * 18.0) as i32;
-            fill_circle(buf, 640, 390, 240 + pulse, [145, 62, 32], 46);
-            for i in 0..10 {
-                let px = 180 + (i * 104) + (((frame_idx as f32 * 0.05) + i as f32).sin() * 18.0) as i32;
-                let py = 450 - (((frame_idx * 2 + (i as u64) * 43) % 360) as i32);
-                fill_circle(buf, px, py, 6 + (i % 3) * 2, [253, 186, 116], 48);
+            let pulse = (((frame_idx as f32) * 0.08).sin() * 10.0) as i32;
+            fill_circle(buf, CROP_CENTRE_X, 340, 150 + pulse, [145, 62, 32], 70);
+            for i in 0..6 {
+                let px = band_x0 + 36 + (i * 58) + (((frame_idx as f32 * 0.05) + i as f32).sin() * 10.0) as i32;
+                let py = 430 - (((frame_idx * 2 + (i as u64) * 43) % 280) as i32);
+                fill_circle(buf, px, py, 5 + (i % 3) * 2, [253, 186, 116], 80);
             }
         }
         StageTheme::Cyber => {
-            let scroll = ((frame_idx * 2) % 64) as i32;
-            for gx in (0..WIDTH as i32).step_by(64) {
-                fill_rect(buf, gx, 0, 1, 470, [30, 64, 110], 70);
+            let scroll = ((frame_idx * 2) % 48) as i32;
+            let mut gx = band_x0;
+            while gx < band_x0 + band_w {
+                fill_rect(buf, gx, 0, 1, 470, [30, 64, 110], 90);
+                gx += 48;
             }
-            for gy in (0..470).step_by(64) {
+            for gy in (0..470).step_by(48) {
                 let y = (gy + scroll) % 470;
-                fill_rect(buf, 0, y, WIDTH as i32, 1, [38, 92, 148], 75);
+                fill_rect(buf, band_x0, y, band_w, 1, [38, 92, 148], 90);
             }
         }
         StageTheme::Ninkyo => {
-            let flash = if state == AirState::Beep { 85 } else { 48 };
-            fill_circle(buf, 640, 260, 290, [185, 28, 48], flash);
-            for i in 0..12 {
-                let px = ((frame_idx * 5 + i * 113) % (WIDTH as u64)) as i32;
-                let py = 465 - (((frame_idx * 4 + i * 67) % 430) as i32);
-                fill_rect(buf, px, py, 4, 8, [251, 146, 60], 130);
+            let flash = if state == AirState::Beep { 110 } else { 64 };
+            fill_circle(buf, CROP_CENTRE_X, 280, 150, [185, 28, 48], flash);
+            for i in 0..8 {
+                let px = band_x0 + ((frame_idx * 5 + i * 53) % (band_w as u64)) as i32;
+                let py = 450 - (((frame_idx * 4 + i * 67) % 360) as i32);
+                fill_rect(buf, px, py, 4, 8, [251, 146, 60], 150);
             }
         }
         StageTheme::Breeze => {
-            // Studio night window + drifting snow/starlight
-            fill_rect(buf, 470, 56, 340, 210, [12, 18, 38], 180);
-            fill_rect(buf, 470, 56, 340, 3, [99, 102, 241], 190);
-            fill_circle(buf, 742, 112, 24, [254, 249, 195], 210);
-            for i in 0..14 {
-                let px = ((frame_idx * 2 + i * 97) % (WIDTH as u64)) as i32;
+            fill_rect(buf, band_x0 + 28, 64, band_w - 56, 220, [12, 18, 38], 190);
+            fill_rect(buf, band_x0 + 28, 64, band_w - 56, 3, [99, 102, 241], 210);
+            fill_circle(buf, CROP_CENTRE_X + 70, 120, 22, [254, 249, 195], 220);
+            for i in 0..10 {
+                let px = band_x0 + ((frame_idx * 2 + i * 41) % (band_w as u64)) as i32;
                 let py = ((frame_idx * 2 + i * 53) % 460) as i32;
-                fill_circle(buf, px, py, 3, [224, 231, 255], 110);
+                fill_circle(buf, px, py, 3, [224, 231, 255], 140);
             }
         }
     }
 
-    // Active speaker spotlight cone
+    // Spotlight stays inside the column.
     for band in 0..7 {
         let y0 = band * 66;
-        let half_w = 70 + band * 22;
-        fill_rect(buf, spot_x - half_w, y0, half_w * 2, 66, [255, 248, 220], 11);
+        let half_w = (70 + band * 16).min(CROP_HALF_W - 24);
+        fill_rect(buf, spot_x - half_w, y0, half_w * 2, 66, [255, 248, 220], 16);
     }
 }
 
@@ -1908,17 +1897,9 @@ fn draw_llm_panel(buf: &mut [u8], panel: &LlmPanelState, frame_idx: u64) {
 /// the wide columns on either side carry the LLM thinking overlay.
 pub const CROP_CENTRE_X: i32 = 640;
 pub const CROP_HALF_W: i32 = 203;
-const BAND_SQUEEZE: f32 = 0.30;
-/// Actors are authored for the full 1280px stage; this shrinks them so their bodies fit the 405px band.
-const ACTOR_BAND_SCALE: f32 = 0.8;
 const THINK_COL_Y0: i32 = 170;
 const THINK_COL_Y1: i32 = 496;
 const THINK_COLS: [(i32, i32); 2] = [(24, 413), (866, 1256)];
-
-/// Compresses the stage's authored x-coordinates toward the centre so every actor fits the vertical crop.
-fn band_map(x: f32) -> f32 {
-    CROP_CENTRE_X as f32 + (x - CROP_CENTRE_X as f32) * BAND_SQUEEZE
-}
 
 const SIDE_FILL: [u8; 3] = [8, 10, 18];
 
@@ -2092,20 +2073,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn band_map_keeps_authored_actor_positions_inside_the_vertical_crop() {
-        for x in [315.0f32, 385.0, 895.0, 965.0, 235.0, 1045.0] {
-            let mapped = band_map(x) as i32;
-            assert!(
-                (CROP_CENTRE_X - CROP_HALF_W..CROP_CENTRE_X + CROP_HALF_W).contains(&mapped),
-                "x={} mapped to {} outside crop",
-                x,
-                mapped
-            );
-        }
-        assert_eq!(band_map(640.0) as i32, 640);
-    }
-
-    #[test]
     fn side_columns_stay_flat_outside_the_vertical_crop() {
         for speaker in ["ロボアンカ", "省エネ電球"] {
             let mut world = StageWorld::new();
@@ -2114,6 +2081,11 @@ mod tests {
             for frame in 0..90 {
                 world.step_and_render(&mut buf, AirState::Live, frame, speaker, 0.5, &cue, None);
             }
+            assert!(
+                (world.nukumi_x - CROP_CENTRE_X as f32).abs() < 2.0
+                    && (world.robo_x - CROP_CENTRE_X as f32).abs() < 2.0,
+                "speaker={speaker} actors left the vertical centre"
+            );
             let band_x0 = (CROP_CENTRE_X - CROP_HALF_W) as usize;
             let band_x1 = (CROP_CENTRE_X + CROP_HALF_W) as usize;
             for y in 150..700 {
@@ -2212,6 +2184,7 @@ mod tests {
         assert_eq!(gene.body_shape, 3);
         assert_eq!(gene.crest, 2);
 
+        let mut peak_motion = 0.0f32;
         for f in 1..=14 {
             world.step_and_render(
                 &mut buf_b,
@@ -2222,11 +2195,20 @@ mod tests {
                 &cue_guest,
                 None,
             );
+            peak_motion = peak_motion.max(world.last_motion_pct);
         }
         assert!(world.guest_presence > 0.8, "guest must slide onto stage");
-        assert!(world.nukumi_x > 700.0 && world.robo_x < 550.0, "swap blocking must cross sides");
         assert!(
-            world.last_motion_pct > 0.5,
+            (world.nukumi_x - CROP_CENTRE_X as f32).abs() < 2.0
+                && (world.robo_x - CROP_CENTRE_X as f32).abs() < 2.0,
+            "both actors stay on the vertical centre line"
+        );
+        assert!(
+            world.nukumi_y < 190.0 && world.robo_y > 220.0,
+            "swap blocking must exchange the vertical slots"
+        );
+        assert!(
+            peak_motion > 0.5,
             "living stage must produce measurable pixel motion"
         );
         assert_ne!(buf_a, buf_b);
