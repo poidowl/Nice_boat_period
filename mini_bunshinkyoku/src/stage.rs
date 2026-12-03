@@ -1888,10 +1888,10 @@ fn llm_panel_snapshot() -> LlmPanelState {
 }
 
 fn draw_llm_panel(buf: &mut [u8], panel: &LlmPanelState, frame_idx: u64) {
-    const X0: i32 = 968;
-    const Y0: i32 = 36;
-    const W: i32 = 264;
-    const H: i32 = 110;
+    const X0: i32 = LLM_PANEL_X;
+    const Y0: i32 = LLM_PANEL_Y;
+    const W: i32 = LLM_PANEL_W;
+    const H: i32 = LLM_PANEL_H;
     const TEXT: [u8; 3] = [226, 232, 240];
 
     fill_rect(buf, X0, Y0, W, H, [15, 23, 42], 200);
@@ -1991,15 +1991,23 @@ fn sample_bilinear(src: &[u8], x: f32, y: f32) -> [u8; 3] {
     out
 }
 const THINK_COL_Y1: i32 = 496;
-/// (x0, x1, y0) of each thinking column. The left one starts below the C.B. lineup (y 0..216);
-/// keep these in step with `COLUMNS` in `scripts/render_thinking_pgm.py`.
-const THINK_COLS: [(i32, i32, i32); 2] = [(24, 413, CB_LINEUP_Y + CB_LINEUP_H + 6), (866, 1256, 170)];
 /// The C.B. lineup sits in the top-left corner (the stream admin screen hides the top of the
 /// frame from the operator, and the bottom-left now carries the M1 meter).
 pub const CB_LINEUP_X: i32 = 12;
 pub const CB_LINEUP_Y: i32 = 0;
 /// Height of the picture drawn by `scripts/render_cb_pgm.py`.
 pub const CB_LINEUP_H: i32 = 216;
+/// The 关亡婆 / デ量 one-line indicator, directly under the C.B. lineup in the left column.
+pub const LLM_PANEL_X: i32 = 12;
+pub const LLM_PANEL_Y: i32 = CB_LINEUP_Y + CB_LINEUP_H + 6; // 222
+pub const LLM_PANEL_W: i32 = 264;
+pub const LLM_PANEL_H: i32 = 110;
+/// (x0, x1, y0) of each thinking column. The left one starts below the LLM panel;
+/// keep these in step with `COLUMNS` in `scripts/render_thinking_pgm.py`.
+const THINK_COLS: [(i32, i32, i32); 2] = [
+    (24, 413, LLM_PANEL_Y + LLM_PANEL_H + 8), // 340
+    (866, 1256, 170),
+];
 
 const SIDE_FILL: [u8; 3] = [8, 10, 18];
 
@@ -2620,12 +2628,26 @@ mod tests {
         assert!(!colors_near([217, 119, 3], amber, 2));
     }
 
+    /// Left-column HUD: C.B. lineup, the LLM panel under it, and the M1 meter at the bottom.
+    fn left_column_hud(x: usize, y: usize) -> bool {
+        let left = x < (CROP_CENTRE_X - CROP_HALF_W) as usize;
+        if !left {
+            return false;
+        }
+        let in_box = |x0: i32, y0: i32, w: i32, h: i32| {
+            (x0 as usize..(x0 + w) as usize).contains(&x) && (y0 as usize..(y0 + h) as usize).contains(&y)
+        };
+        y >= 500
+            || in_box(CB_LINEUP_X, CB_LINEUP_Y, 416, CB_LINEUP_H)
+            || in_box(LLM_PANEL_X, LLM_PANEL_Y, LLM_PANEL_W, LLM_PANEL_H)
+    }
+
     fn assert_side_columns_flat(buf: &[u8]) {
         let band_x0 = (CROP_CENTRE_X - CROP_HALF_W) as usize;
         let band_x1 = (CROP_CENTRE_X + CROP_HALF_W) as usize;
         for y in 150..700 {
             for x in (0..band_x0).chain(band_x1..WIDTH) {
-                if y >= 500 && x < band_x0 {
+                if left_column_hud(x, y) {
                     continue;
                 }
                 let p = (y * WIDTH + x) * 3;
@@ -2676,7 +2698,7 @@ mod tests {
             let band_x1 = (CROP_CENTRE_X + CROP_HALF_W) as usize;
             for y in 150..700 {
                 for x in (0..band_x0).chain(band_x1..WIDTH) {
-                    if y >= 500 && x < band_x0 {
+                    if left_column_hud(x, y) {
                         continue;
                     }
                     let p = (y * WIDTH + x) * 3;
@@ -2713,9 +2735,17 @@ mod tests {
         let mut p = LlmPanelState::default();
         p.record_finish(true, 2400);
         draw_llm_panel(&mut buf, &p, 0);
+        let (x0, y0, x1, y1) = (
+            LLM_PANEL_X as usize,
+            LLM_PANEL_Y as usize,
+            (LLM_PANEL_X + LLM_PANEL_W) as usize,
+            (LLM_PANEL_Y + LLM_PANEL_H) as usize,
+        );
         let outside = (0..HEIGHT).flat_map(|y| (0..WIDTH).map(move |x| (x, y)))
-            .filter(|&(x, y)| !(968..1232).contains(&x) || !(36..146).contains(&y))
+            .filter(|&(x, y)| !(x0..x1).contains(&x) || !(y0..y1).contains(&y))
             .all(|(x, y)| buf[(y * WIDTH + x) * 3..(y * WIDTH + x) * 3 + 3] == [0, 0, 0]);
+        assert!(x1 < 437, "LLM panel must stay left of the vertical crop");
+        assert!(y1 <= 570, "LLM panel must stay above the M1 meter");
         assert!(outside);
     }
 
