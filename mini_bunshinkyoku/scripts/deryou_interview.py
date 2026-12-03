@@ -9,7 +9,9 @@
   answering_N  デ量の回答（中国語・長めに語らせる）
   translating  関亡婆が、デ量の回答を ロボアンカの日本語の台詞にする（セリフおこし）
 
-完了したら work/shelf/interview_<時刻>.txt として書く。以降の放送は既存の fuse 検品を通る。
+完了して安全な日本語が取れたときだけ work/shelf/interview_<時刻>.txt として書く。
+ローカル状態が idle に戻っていても、シート上の未完了の連鎖は次の tick で再開する。
+応答が「済」にならない、空、中国語の混ざった翻訳は、同じ段をやり直す。完了扱いにしない。
 中国語は work の外に出さない。放送に出るのは日本語の行だけ。
 """
 from __future__ import annotations
@@ -113,7 +115,14 @@ def _is_safe_ja(line: str) -> bool:
 
 
 def _empty_state() -> dict:
-    return {"stage": "idle", "row": None, "since": 0.0, "last_done": 0.0, "transcript": []}
+    return {
+        "stage": "idle",
+        "row": None,
+        "since": 0.0,
+        "last_done": 0.0,
+        "transcript": [],
+        "finished_bench": "",
+    }
 
 
 def _load_state(path: Path) -> dict:
@@ -143,13 +152,6 @@ def _header_map(sheet, tab: str) -> dict[str, int]:
     rows = sheet.get_values(f"'{tab}'!1:1")
     headers = rows[0] if rows else []
     return {str(name).strip(): idx for idx, name in enumerate(headers)}
-
-
-def _read_row(sheet, tab: str, row_num: int, hmap: dict[str, int]) -> dict[str, str]:
-    last = col_letter(max(hmap.values()))
-    vals = sheet.get_values(f"'{tab}'!A{row_num}:{last}{row_num}")
-    cells = vals[0] if vals else []
-    return {name: (str(cells[i]).strip() if i < len(cells) else "") for name, i in hmap.items()}
 
 
 def _build_row(hmap: dict[str, int], request_text: str, system_zh: str, now: float, bench: str) -> list[str]:
@@ -192,11 +194,122 @@ def _enqueue(state: dict, now: float, sheet, tab: str, hmap: dict[str, int], sta
         "since": now,
         "last_done": state.get("last_done", 0.0),
         "transcript": transcript,
+        "finished_bench": state.get("finished_bench", ""),
     }
 
 
-def _reset(state: dict, now: float) -> dict:
-    return {"stage": "idle", "row": None, "since": 0.0, "last_done": now, "transcript": []}
+_BENCH_RE = re.compile(r"^interview_(asking|answering|translating)(?:_(\d+))?_(\d+)$")
+
+
+def _stage_of_bench(bench: str) -> str | None:
+    m = _BENCH_RE.match(bench.strip())
+    if not m:
+        return None
+    kind, rnd = m.group(1), m.group(2)
+    return f"{kind}_{rnd}" if rnd else kind
+
+
+def _bench_time(bench: str) -> float:
+    m = re.search(r"_(\d+)$", bench.strip())
+    return float(m.group(1)) if m else 0.0
+
+
+def _interview_rows(sheet, tab: str, hmap: dict[str, int]) -> list[tuple[int, dict[str, str]]]:
+    last = col_letter(max(hmap.values()))
+    vals = sheet.get_values(f"'{tab}'!A2:{last}")
+    out = []
+    for offset, cells in enumerate(vals):
+        rec = {name: (str(cells[i]).strip() if i < len(cells) else "") for name, i in hmap.items()}
+        if _stage_of_bench(rec.get("bench", "")):
+            out.append((offset + 2, rec))
+    return out
+
+
+def _chains(rows: list[tuple[int, dict[str, str]]]) -> list[list[tuple[int, str, dict[str, str]]]]:
+    chains: list[list[tuple[int, str, dict[str, str]]]] = []
+    cur: list[tuple[int, str, dict[str, str]]] = []
+    for row_num, rec in rows:
+        stage = _stage_of_bench(rec.get("bench", ""))
+        if not stage:
+            continue
+        if stage in ("asking_1", "asking") and cur:
+            chains.append(cur)
+            cur = []
+        cur.append((row_num, stage, rec))
+    if cur:
+        chains.append(cur)
+    return chains
+
+
+def _transcript_from_chain(chain: list[tuple[int, str, dict[str, str]]]) -> list[str]:
+    out: list[str] = []
+    for _row, stage, rec in chain:
+        if rec.get("状態") != "済":
+            continue
+        kind = _kind(stage)
+        if kind not in _KIND_SPEC or kind == "translating":
+            continue
+        _system, prefix, limit = _KIND_SPEC[kind]
+        lines = _pick_lines(rec.get("答え（content）", ""), prefix, limit)
+        if kind == "asking":
+            if lines:
+                out.append(f"问：{lines[0]}")
+        else:
+            out.extend(f"答：{x}" for x in lines)
+    return out
+
+
+def _finish_ok(now: float, bench: str) -> dict:
+    done = _empty_state()
+    done["last_done"] = now
+    done["finished_bench"] = bench
+    return done
+
+
+def _resume_chain(state: dict, now: float, sheet, tab: str, hmap: dict[str, int], chain):
+    row_num, stage, rec = chain[-1]
+    status = rec.get("状態", "")
+    bench = rec.get("bench", "")
+    since = _bench_time(bench) or float(state.get("since", 0.0) or now)
+    if stage == "translating" and status == "済" and state.get("finished_bench") == bench:
+        return None
+
+    if status == "済":
+        kind = _kind(stage)
+        if kind not in _KIND_SPEC:
+            return None
+        _system, prefix, limit = _KIND_SPEC[kind]
+        picked = _pick_lines(rec.get("答え（content）", ""), prefix, limit)
+        if not picked:
+            return _enqueue(state, now, sheet, tab, hmap, stage, _transcript_from_chain(chain[:-1])), [], f"{stage}_empty_retry"
+        if kind == "translating":
+            shelf = [ln for ln in picked if _is_safe_ja(ln)][:MAX_LINES]
+            if not shelf:
+                return _enqueue(state, now, sheet, tab, hmap, "translating", _transcript_from_chain(chain)), [], "translating_unsafe_retry"
+            return _finish_ok(now, bench), shelf, "done"
+        transcript = _transcript_from_chain(chain)
+        if stage in STAGE_ORDER and stage != STAGE_ORDER[-1]:
+            nxt = STAGE_ORDER[STAGE_ORDER.index(stage) + 1]
+        elif stage == "asking":
+            nxt = "answering"
+        elif stage == "answering":
+            nxt = "translating"
+        else:
+            return None
+        return _enqueue(state, now, sheet, tab, hmap, nxt, transcript), [], f"{stage}_done"
+
+    if status == "エラー" or now - since >= STAGE_STALE_SEC:
+        return _enqueue(state, now, sheet, tab, hmap, stage, _transcript_from_chain(chain[:-1])), [], f"{stage}_retry"
+
+    waiting = {
+        "stage": stage,
+        "row": row_num,
+        "since": since,
+        "last_done": state.get("last_done", 0.0),
+        "transcript": _transcript_from_chain(chain[:-1]),
+        "finished_bench": state.get("finished_bench", ""),
+    }
+    return waiting, [], f"waiting_{status or 'empty'}"
 
 
 def step(
@@ -206,45 +319,20 @@ def step(
     tab: str,
     due: bool,
 ) -> tuple[dict, list[str], str]:
-    stage = state.get("stage", "idle")
     hmap = _header_map(sheet, tab)
     missing = [c for c in REQUIRED_COLS if c not in hmap]
     if missing:
         return state, [], "missing_cols:" + ",".join(missing)
 
-    if stage == "idle":
-        if not due:
-            return state, [], "idle"
-        return _enqueue(state, now, sheet, tab, hmap, STAGE_ORDER[0], []), [], "asked"
+    chain = _chains(_interview_rows(sheet, tab, hmap))
+    if chain:
+        resumed = _resume_chain(state, now, sheet, tab, hmap, chain[-1])
+        if resumed is not None:
+            return resumed
 
-    if stage not in STAGE_ORDER:
-        return _reset(state, now), [], f"unknown_stage_reset:{stage}"
-
-    row = _read_row(sheet, tab, int(state["row"]), hmap)
-    row_state = row.get("状態", "")
-    if row_state != "済":
-        if now - float(state.get("since", 0.0)) >= STAGE_STALE_SEC:
-            return _reset(state, now), [], f"{stage}_stale_reset"
-        return state, [], f"waiting_{row_state or 'empty'}"
-
-    kind = _kind(stage)
-    _, prefix, limit = _KIND_SPEC[kind]
-    lines = _pick_lines(row.get("答え（content）", ""), prefix, limit)
-    if not lines:
-        return _reset(state, now), [], f"{stage}_empty"
-
-    if kind == "translating":
-        shelf = [ln for ln in lines if _is_safe_ja(ln)][:MAX_LINES]
-        return _reset(state, now), shelf, "done"
-
-    transcript = list(state.get("transcript", []))
-    if kind == "asking":
-        transcript.append(f"问：{lines[0]}")
-    else:
-        transcript.extend(f"答：{x}" for x in lines)
-
-    next_stage = STAGE_ORDER[STAGE_ORDER.index(stage) + 1]
-    return _enqueue(state, now, sheet, tab, hmap, next_stage, transcript), [], f"{stage}_done"
+    if not due:
+        return state, [], "idle"
+    return _enqueue(state, now, sheet, tab, hmap, STAGE_ORDER[0], []), [], "asked"
 
 
 def write_shelf_file(shelf_dir: Path, lines: list[str], now: _dt.datetime) -> Path | None:
@@ -289,8 +377,6 @@ def main(argv: list[str] | None = None) -> int:
     now = time.time()
     state = _load_state(state_path)
     due = args.force or _due(state, now)
-    if state.get("stage", "idle") == "idle" and not due:
-        return 0
 
     sheet = _make_sheet(args.sheet_id, os.environ.get("MINI_GOOGLE_SA_JSON", "").strip(), args.sheets_api_base)
     if sheet is None:
@@ -305,7 +391,8 @@ def main(argv: list[str] | None = None) -> int:
 
     _save_state(state_path, new_state)
     path = write_shelf_file(args.work / "shelf", lines, _dt.datetime.now())
-    print(f"interview: {msg}")
+    if msg != "idle":
+        print(f"interview: {msg}")
     if path:
         print(f"interview: wrote {path}")
     return 0
@@ -320,6 +407,17 @@ class _FakeSheet:
     def get_values(self, range_a1: str) -> list[list[str]]:
         if "!1:1" in range_a1:
             return [list(self.headers)]
+        if re.search(r"!A2:", range_a1):
+            if not self.rows:
+                return []
+            width = len(self.headers)
+            out = []
+            for r in range(2, max(self.rows) + 1):
+                cells = list(self.rows.get(r, []))
+                if len(cells) < width:
+                    cells.extend([""] * (width - len(cells)))
+                out.append(cells)
+            return out
         m = re.search(r"!A(\d+):", range_a1)
         if not m:
             return []
@@ -404,11 +502,38 @@ def _self_test() -> int:
     state, lines, msg = step(state, now + 1400, sheet, "タブ", True)
     assert msg == "done" and lines == ["テストです"]
     assert state["stage"] == "idle" and state["last_done"] == now + 1400
+    finished_bench = state["finished_bench"]
+    assert finished_bench.startswith("interview_translating_")
+    parked = _empty_state()
+    parked["last_done"] = now + 1400
+    parked["finished_bench"] = finished_bench
+    state, lines, msg = step(parked, now + 1500, sheet, "タブ", False)
+    assert msg == "idle" and lines == []
 
-    sheet.set_cell(2, "状態", "送信中")
-    state = {"stage": "asking_1", "row": 2, "since": now, "last_done": 0.0, "transcript": []}
-    state, lines, msg = step(state, now + STAGE_STALE_SEC + 1, sheet, "タブ", True)
-    assert msg == "asking_1_stale_reset" and state["stage"] == "idle"
+    hmap = {name: i for i, name in enumerate(headers)}
+    stale_sheet = _FakeSheet(headers)
+    stale_sheet.rows[2] = _build_row(hmap, INTERVIEW_TOPIC, SYSTEM_ASK_ZH, now, f"interview_asking_1_{int(now)}")
+    stale_sheet.next_row = 3
+    state, lines, msg = step(_empty_state(), now + STAGE_STALE_SEC + 1, stale_sheet, "タブ", False)
+    assert msg == "asking_1_retry" and state["stage"] == "asking_1" and lines == [] and state["row"] != 2
+
+    lost_sheet = _FakeSheet(headers)
+    lost_sheet.rows[2] = _build_row(hmap, INTERVIEW_TOPIC, SYSTEM_ASK_ZH, now, f"interview_asking_1_{int(now)}")
+    lost_sheet.next_row = 3
+    _finish(lost_sheet, 2, "问：掘る")
+    lost = _empty_state()
+    lost["last_done"] = now
+    state, lines, msg = step(lost, now + 10, lost_sheet, "タブ", False)
+    assert msg == "asking_1_done" and lines == [] and state["stage"] == "answering_1"
+    assert lost_sheet.rows[state["row"]][hmap["REQUEST"]] == "问：掘る"
+
+    assert not _is_safe_ja("这は駄目です")
+    bad = _FakeSheet(headers)
+    bad.rows[2] = _build_row(hmap, "答：甲", SYSTEM_TRANSLATE_JA, now, f"interview_translating_{int(now)}")
+    bad.next_row = 3
+    _finish(bad, 2, "ロボアンカ：这は駄目です")
+    state, lines, msg = step(_empty_state(), now + 10, bad, "タブ", False)
+    assert msg == "translating_unsafe_retry" and lines == [] and state["stage"] == "translating"
 
     assert not _due({"last_done": now}, now + 10)
     assert _due({"last_done": now}, now + INTERVIEW_INTERVAL_SEC)
