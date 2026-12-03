@@ -17,8 +17,8 @@ from PIL import Image, ImageDraw, ImageFont
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 LOOKS = os.path.join(HERE, '..', 'assets', 'rust_nukumi', 'looks.txt')
-CELL = 16
-BASELINE = 13
+CELL = 24
+BASELINE = 20
 FONT = "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc"
 
 
