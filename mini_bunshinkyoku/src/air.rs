@@ -420,6 +420,7 @@ impl AirEngine {
 
                 let mut frame_buf = vec![0u8; FRAME_BYTES];
                 stage_world.set_lip(lip_now);
+                let render_t0 = Instant::now();
                 stage_world.step_and_render(
                     &mut frame_buf,
                     state,
@@ -430,7 +431,9 @@ impl AirEngine {
                     overlay.as_deref(),
                     &brain,
                 );
+                crate::m1_meter::note_render(render_t0.elapsed());
                 crate::interview_status::draw(&mut frame_buf);
+                crate::m1_meter::draw(&mut frame_buf, frame_idx);
                 if frame_idx % 8 == 0 {
                     if let Ok(mut st) = shared_bg.lock() {
                         st.last_motion_pct = stage_world.last_motion_pct;

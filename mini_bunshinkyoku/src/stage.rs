@@ -981,7 +981,7 @@ fn scale_i(v: i32, s: f32) -> i32 {
 }
 
 #[inline]
-fn blend_px(buf: &mut [u8], x: i32, y: i32, c: [u8; 3], alpha: u8) {
+pub(crate) fn blend_px(buf: &mut [u8], x: i32, y: i32, c: [u8; 3], alpha: u8) {
     if x < 0 || y < 0 || x >= WIDTH as i32 || y >= HEIGHT as i32 || alpha == 0 {
         return;
     }
@@ -999,7 +999,7 @@ fn blend_px(buf: &mut [u8], x: i32, y: i32, c: [u8; 3], alpha: u8) {
     }
 }
 
-fn fill_rect(buf: &mut [u8], x0: i32, y0: i32, w: i32, h: i32, c: [u8; 3], alpha: u8) {
+pub(crate) fn fill_rect(buf: &mut [u8], x0: i32, y0: i32, w: i32, h: i32, c: [u8; 3], alpha: u8) {
     let xs = x0.max(0);
     let ys = y0.max(0);
     let xe = (x0 + w).min(WIDTH as i32);
@@ -1990,9 +1990,16 @@ fn sample_bilinear(src: &[u8], x: f32, y: f32) -> [u8; 3] {
     }
     out
 }
-const THINK_COL_Y0: i32 = 170;
 const THINK_COL_Y1: i32 = 496;
-const THINK_COLS: [(i32, i32); 2] = [(24, 413), (866, 1256)];
+/// (x0, x1, y0) of each thinking column. The left one starts below the C.B. lineup (y 0..216);
+/// keep these in step with `COLUMNS` in `scripts/render_thinking_pgm.py`.
+const THINK_COLS: [(i32, i32, i32); 2] = [(24, 413, CB_LINEUP_Y + CB_LINEUP_H + 6), (866, 1256, 170)];
+/// The C.B. lineup sits in the top-left corner (the stream admin screen hides the top of the
+/// frame from the operator, and the bottom-left now carries the M1 meter).
+pub const CB_LINEUP_X: i32 = 12;
+pub const CB_LINEUP_Y: i32 = 0;
+/// Height of the picture drawn by `scripts/render_cb_pgm.py`.
+pub const CB_LINEUP_H: i32 = 216;
 
 const SIDE_FILL: [u8; 3] = [8, 10, 18];
 
@@ -2029,8 +2036,8 @@ fn draw_thinking_columns(buf: &mut [u8]) {
     };
     let Some(ov) = overlay else { return };
     let w = ov.width;
-    for y in THINK_COL_Y0..THINK_COL_Y1.min(ov.height as i32) {
-        for &(x0, x1) in &THINK_COLS {
+    for &(x0, x1, y0) in &THINK_COLS {
+        for y in y0..THINK_COL_Y1.min(ov.height as i32) {
             for x in x0..x1.min(w as i32) {
                 let s = ((y as usize) * w + x as usize) * 3;
                 let (r, g, b) = (ov.rgb[s], ov.rgb[s + 1], ov.rgb[s + 2]);
@@ -2199,11 +2206,11 @@ fn draw_cb_lineup(buf: &mut [u8], speaker: &str, model: &str) {
         .map(|(name, brain)| (name.clone(), brain, !active.is_empty() && name == active))
         .collect();
     if let Some(overlay) = cb_picture(&rows) {
-        // Left column, under the thinking text. 32pt, two lines per name, so it can be read.
-        blit_keyed(buf, &overlay, 12, 500);
+        // Top-left corner, above the thinking text. 32pt, two lines per name, so it can be read.
+        blit_keyed(buf, &overlay, CB_LINEUP_X, CB_LINEUP_Y);
         return;
     }
-    let y0 = 508;
+    let y0 = CB_LINEUP_Y + 8;
     for (i, (name, brain, on)) in rows.iter().enumerate() {
         let color = if *on { [226, 232, 240] } else { [148, 163, 184] };
         draw_ascii(
@@ -2217,7 +2224,7 @@ fn draw_cb_lineup(buf: &mut [u8], speaker: &str, model: &str) {
     }
 }
 
-fn draw_ascii(buf: &mut [u8], x0: i32, y0: i32, scale: i32, text: &str, c: [u8; 3]) {
+pub(crate) fn draw_ascii(buf: &mut [u8], x0: i32, y0: i32, scale: i32, text: &str, c: [u8; 3]) {
     let mut cx = x0;
     for ch in text.chars() {
         let rows = glyph_5x7(ch);
@@ -2355,15 +2362,26 @@ mod tests {
             "",
         );
         let mut ink = 0u32;
-        for y in 500..710 {
-            for x in 12..420 {
-                let i = (y * WIDTH + x) * 3;
+        let (mut min_y, mut max_y) = (i32::MAX, -1);
+        for y in 0..CB_LINEUP_Y + CB_LINEUP_H {
+            for x in CB_LINEUP_X..420 {
+                let i = (y as usize * WIDTH + x as usize) * 3;
                 if buf[i..i + 3] != SIDE_FILL {
                     ink += 1;
+                    min_y = min_y.min(y);
+                    max_y = max_y.max(y);
                 }
             }
         }
-        assert!(ink > 40, "C.B. lineup should stay written, ink={ink}");
+        assert!(ink > 40, "C.B. lineup should stay written in the top-left, ink={ink}");
+        assert!(max_y < CB_LINEUP_Y + CB_LINEUP_H, "lineup ink {min_y}..{max_y}");
+        // The old spot (bottom-left, y500..) is free for the M1 meter.
+        for y in 500..716usize {
+            for x in 12..420usize {
+                let i = (y * WIDTH + x) * 3;
+                assert_eq!(buf[i..i + 3], SIDE_FILL, "bottom-left ({x},{y}) should be empty now");
+            }
+        }
     }
 
     #[test]

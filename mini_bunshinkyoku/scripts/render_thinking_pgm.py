@@ -18,7 +18,8 @@ FRAME_W = 1280
 FRAME_H = 720
 FONT_SIZE = 19
 LINE_H = 26
-COLUMNS = [(24, 170, 413, 496), (866, 170, 1256, 496)]
+# The left column starts below the C.B. lineup (y 0..216); keep in step with THINK_COLS in stage.rs.
+COLUMNS = [(24, 222, 413, 496), (866, 170, 1256, 496)]
 LABEL_XY = (24, 146)
 TEXT_COL = (203, 213, 225)
 LABEL_COL = (56, 189, 248)
@@ -105,7 +106,7 @@ def run_self_test():
         if ok:
             has_left_ink = any(
                 any(center[(y * FRAME_W + 24) * 3:(y * FRAME_W + 413) * 3])
-                for y in range(170, 230)
+                for y in range(222, 282)
             )
             assert has_left_ink, "left column should contain text"
     print("RENDER_THINKING_PGM_SELF_TEST_OK")

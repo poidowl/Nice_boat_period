@@ -2104,6 +2104,7 @@ fn main() {
 
     mini_bunshinkyoku::interview_status::watch(cfg.work_dir.clone());
     mini_bunshinkyoku::stage::set_rust_nukumi_off_file(cfg.work_dir.join("rust_nukumi.off"));
+    mini_bunshinkyoku::m1_meter::start(cfg.work_dir.clone());
     let mut engine = AirEngine::spawn(cfg.target.clone(), cfg.sw_encode, cfg.realtime)
         .unwrap_or_else(|e| {
             eprintln!("[mini_bunshinkyoku] failed to start AirEngine: {}", e);
