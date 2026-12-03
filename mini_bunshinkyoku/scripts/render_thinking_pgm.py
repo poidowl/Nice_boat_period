@@ -18,8 +18,12 @@ FRAME_W = 1280
 FRAME_H = 720
 FONT_SIZE = 19
 LINE_H = 26
-COLUMNS = [(24, 170, 413, 496), (866, 170, 1256, 496)]
-LABEL_XY = (24, 146)
+# Left: below the C.B. lineup and the LLM panel (y 0..332).
+# Right: the gap between the JST clock (ends y 34) and Rust ぬくみ (y 150),
+# so the text never crosses her face. Keep in step with THINK_COLS in stage.rs.
+# No THINK label: the left slot is the LLM panel, the right slot is only four lines.
+COLUMNS = [(24, 340, 413, 496), (866, 40, 1256, 146)]
+LABEL_XY = None
 TEXT_COL = (203, 213, 225)
 LABEL_COL = (56, 189, 248)
 
@@ -64,7 +68,8 @@ def render(text, out_path):
         draw = ImageDraw.Draw(img)
         font = load_font()
     if font is not None:
-        draw.text(LABEL_XY, "THINK", font=font, fill=LABEL_COL)
+        if LABEL_XY is not None:
+            draw.text(LABEL_XY, "THINK", font=font, fill=LABEL_COL)
         slots = []
         for x0, y0, x1, y1 in COLUMNS:
             rows = (y1 - y0) // LINE_H
@@ -105,9 +110,18 @@ def run_self_test():
         if ok:
             has_left_ink = any(
                 any(center[(y * FRAME_W + 24) * 3:(y * FRAME_W + 413) * 3])
-                for y in range(170, 230)
+                for y in range(340, 400)
             )
             assert has_left_ink, "left column should contain text"
+            has_right_ink = any(
+                any(center[(y * FRAME_W + 866) * 3:(y * FRAME_W + 1256) * 3])
+                for y in range(40, 146)
+            )
+            assert has_right_ink, "right strip above ぬくみ should contain text"
+            # Rust ぬくみ's box is x 851..1271, y 150..720 — must stay empty.
+            for y in range(150, FRAME_H):
+                row = center[y * FRAME_W * 3:(y + 1) * FRAME_W * 3]
+                assert row[851 * 3:] == bytes((FRAME_W - 851) * 3), f"ink over ぬくみ at y={y}"
     print("RENDER_THINKING_PGM_SELF_TEST_OK")
 
 

@@ -981,7 +981,7 @@ fn scale_i(v: i32, s: f32) -> i32 {
 }
 
 #[inline]
-fn blend_px(buf: &mut [u8], x: i32, y: i32, c: [u8; 3], alpha: u8) {
+pub(crate) fn blend_px(buf: &mut [u8], x: i32, y: i32, c: [u8; 3], alpha: u8) {
     if x < 0 || y < 0 || x >= WIDTH as i32 || y >= HEIGHT as i32 || alpha == 0 {
         return;
     }
@@ -999,7 +999,7 @@ fn blend_px(buf: &mut [u8], x: i32, y: i32, c: [u8; 3], alpha: u8) {
     }
 }
 
-fn fill_rect(buf: &mut [u8], x0: i32, y0: i32, w: i32, h: i32, c: [u8; 3], alpha: u8) {
+pub(crate) fn fill_rect(buf: &mut [u8], x0: i32, y0: i32, w: i32, h: i32, c: [u8; 3], alpha: u8) {
     let xs = x0.max(0);
     let ys = y0.max(0);
     let xe = (x0 + w).min(WIDTH as i32);
@@ -1888,10 +1888,10 @@ fn llm_panel_snapshot() -> LlmPanelState {
 }
 
 fn draw_llm_panel(buf: &mut [u8], panel: &LlmPanelState, frame_idx: u64) {
-    const X0: i32 = 968;
-    const Y0: i32 = 36;
-    const W: i32 = 264;
-    const H: i32 = 110;
+    const X0: i32 = LLM_PANEL_X;
+    const Y0: i32 = LLM_PANEL_Y;
+    const W: i32 = LLM_PANEL_W;
+    const H: i32 = LLM_PANEL_H;
     const TEXT: [u8; 3] = [226, 232, 240];
 
     fill_rect(buf, X0, Y0, W, H, [15, 23, 42], 200);
@@ -1990,9 +1990,25 @@ fn sample_bilinear(src: &[u8], x: f32, y: f32) -> [u8; 3] {
     }
     out
 }
-const THINK_COL_Y0: i32 = 170;
-const THINK_COL_Y1: i32 = 496;
-const THINK_COLS: [(i32, i32); 2] = [(24, 413), (866, 1256)];
+/// The C.B. lineup sits in the top-left corner (the stream admin screen hides the top of the
+/// frame from the operator, and the bottom-left now carries the M1 meter).
+pub const CB_LINEUP_X: i32 = 12;
+pub const CB_LINEUP_Y: i32 = 0;
+/// Height of the picture drawn by `scripts/render_cb_pgm.py`.
+pub const CB_LINEUP_H: i32 = 216;
+/// The 关亡婆 / デ量 one-line indicator, directly under the C.B. lineup in the left column.
+pub const LLM_PANEL_X: i32 = 12;
+pub const LLM_PANEL_Y: i32 = CB_LINEUP_Y + CB_LINEUP_H + 6; // 222
+pub const LLM_PANEL_W: i32 = 264;
+pub const LLM_PANEL_H: i32 = 110;
+/// (x0, x1, y0, y1) of each thinking column. The left one starts below the LLM panel;
+/// the right one sits in the gap between the JST clock (ends y 34) and Rust ぬくみ (y 150),
+/// so the text never crosses her face. Keep in step with `COLUMNS` in
+/// `scripts/render_thinking_pgm.py`.
+const THINK_COLS: [(i32, i32, i32, i32); 2] = [
+    (24, 413, LLM_PANEL_Y + LLM_PANEL_H + 8, 496), // 340..496
+    (866, 1256, 40, 146),
+];
 
 const SIDE_FILL: [u8; 3] = [8, 10, 18];
 
@@ -2029,8 +2045,8 @@ fn draw_thinking_columns(buf: &mut [u8]) {
     };
     let Some(ov) = overlay else { return };
     let w = ov.width;
-    for y in THINK_COL_Y0..THINK_COL_Y1.min(ov.height as i32) {
-        for &(x0, x1) in &THINK_COLS {
+    for &(x0, x1, y0, y1) in &THINK_COLS {
+        for y in y0..y1.min(ov.height as i32) {
             for x in x0..x1.min(w as i32) {
                 let s = ((y as usize) * w + x as usize) * 3;
                 let (r, g, b) = (ov.rgb[s], ov.rgb[s + 1], ov.rgb[s + 2]);
@@ -2199,11 +2215,11 @@ fn draw_cb_lineup(buf: &mut [u8], speaker: &str, model: &str) {
         .map(|(name, brain)| (name.clone(), brain, !active.is_empty() && name == active))
         .collect();
     if let Some(overlay) = cb_picture(&rows) {
-        // Left column, under the thinking text. 32pt, two lines per name, so it can be read.
-        blit_keyed(buf, &overlay, 12, 500);
+        // Top-left corner, above the thinking text. 32pt, two lines per name, so it can be read.
+        blit_keyed(buf, &overlay, CB_LINEUP_X, CB_LINEUP_Y);
         return;
     }
-    let y0 = 508;
+    let y0 = CB_LINEUP_Y + 8;
     for (i, (name, brain, on)) in rows.iter().enumerate() {
         let color = if *on { [226, 232, 240] } else { [148, 163, 184] };
         draw_ascii(
@@ -2217,7 +2233,7 @@ fn draw_cb_lineup(buf: &mut [u8], speaker: &str, model: &str) {
     }
 }
 
-fn draw_ascii(buf: &mut [u8], x0: i32, y0: i32, scale: i32, text: &str, c: [u8; 3]) {
+pub(crate) fn draw_ascii(buf: &mut [u8], x0: i32, y0: i32, scale: i32, text: &str, c: [u8; 3]) {
     let mut cx = x0;
     for ch in text.chars() {
         let rows = glyph_5x7(ch);
@@ -2355,15 +2371,26 @@ mod tests {
             "",
         );
         let mut ink = 0u32;
-        for y in 500..710 {
-            for x in 12..420 {
-                let i = (y * WIDTH + x) * 3;
+        let (mut min_y, mut max_y) = (i32::MAX, -1);
+        for y in 0..CB_LINEUP_Y + CB_LINEUP_H {
+            for x in CB_LINEUP_X..420 {
+                let i = (y as usize * WIDTH + x as usize) * 3;
                 if buf[i..i + 3] != SIDE_FILL {
                     ink += 1;
+                    min_y = min_y.min(y);
+                    max_y = max_y.max(y);
                 }
             }
         }
-        assert!(ink > 40, "C.B. lineup should stay written, ink={ink}");
+        assert!(ink > 40, "C.B. lineup should stay written in the top-left, ink={ink}");
+        assert!(max_y < CB_LINEUP_Y + CB_LINEUP_H, "lineup ink {min_y}..{max_y}");
+        // The old spot (bottom-left, y500..) is free for the M1 meter.
+        for y in 500..716usize {
+            for x in 12..420usize {
+                let i = (y * WIDTH + x) * 3;
+                assert_eq!(buf[i..i + 3], SIDE_FILL, "bottom-left ({x},{y}) should be empty now");
+            }
+        }
     }
 
     #[test]
@@ -2602,12 +2629,26 @@ mod tests {
         assert!(!colors_near([217, 119, 3], amber, 2));
     }
 
+    /// Left-column HUD: C.B. lineup, the LLM panel under it, and the M1 meter at the bottom.
+    fn left_column_hud(x: usize, y: usize) -> bool {
+        let left = x < (CROP_CENTRE_X - CROP_HALF_W) as usize;
+        if !left {
+            return false;
+        }
+        let in_box = |x0: i32, y0: i32, w: i32, h: i32| {
+            (x0 as usize..(x0 + w) as usize).contains(&x) && (y0 as usize..(y0 + h) as usize).contains(&y)
+        };
+        y >= 500
+            || in_box(CB_LINEUP_X, CB_LINEUP_Y, 416, CB_LINEUP_H)
+            || in_box(LLM_PANEL_X, LLM_PANEL_Y, LLM_PANEL_W, LLM_PANEL_H)
+    }
+
     fn assert_side_columns_flat(buf: &[u8]) {
         let band_x0 = (CROP_CENTRE_X - CROP_HALF_W) as usize;
         let band_x1 = (CROP_CENTRE_X + CROP_HALF_W) as usize;
         for y in 150..700 {
             for x in (0..band_x0).chain(band_x1..WIDTH) {
-                if y >= 500 && x < band_x0 {
+                if left_column_hud(x, y) {
                     continue;
                 }
                 let p = (y * WIDTH + x) * 3;
@@ -2658,7 +2699,7 @@ mod tests {
             let band_x1 = (CROP_CENTRE_X + CROP_HALF_W) as usize;
             for y in 150..700 {
                 for x in (0..band_x0).chain(band_x1..WIDTH) {
-                    if y >= 500 && x < band_x0 {
+                    if left_column_hud(x, y) {
                         continue;
                     }
                     let p = (y * WIDTH + x) * 3;
@@ -2673,6 +2714,45 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn right_thinking_column_does_not_touch_rust_nukumi() {
+        use crate::rust_nukumi::{BOX_X, BOX_Y};
+        let (x0, x1, y0, y1) = THINK_COLS[1];
+        assert!(x0 >= CROP_CENTRE_X + CROP_HALF_W, "right thinking enters the crop at x={x0}");
+        assert!(x1 <= WIDTH as i32);
+        assert!(y0 >= 36, "right thinking overlaps the clock: y0={y0}");
+        assert!(
+            y1 <= BOX_Y,
+            "right thinking ({y0}..{y1}) must end at or above Rust ぬくみ (y {BOX_Y})"
+        );
+        let nuc_x1 = BOX_X + 420;
+        let overlaps = x0 < nuc_x1 && x1 > BOX_X && y0 < HEIGHT as i32 && y1 > BOX_Y;
+        assert!(!overlaps, "right thinking intersects the ぬくみ box");
+
+        // A solid overlay must still leave her box untouched: the blit clips to THINK_COLS.
+        let mut ppm = format!("P6\n{} {}\n255\n", WIDTH, HEIGHT).into_bytes();
+        ppm.extend(std::iter::repeat(200u8).take(WIDTH * HEIGHT * 3));
+        set_thinking_overlay(Some(&ppm));
+        let mut buf = vec![7u8; FRAME_BYTES];
+        draw_thinking_columns(&mut buf);
+        set_thinking_overlay(None);
+        for y in BOX_Y as usize..HEIGHT {
+            for x in BOX_X as usize..(BOX_X + 420).min(WIDTH as i32) as usize {
+                let p = (y * WIDTH + x) * 3;
+                assert_eq!(
+                    &buf[p..p + 3],
+                    &[7, 7, 7],
+                    "thinking ink at ({x},{y}) in the ぬくみ box"
+                );
+            }
+        }
+        // The gap above her head should have received the overlay.
+        let mid_y = ((y0 + y1) / 2) as usize;
+        let mid_x = ((x0 + x1) / 2) as usize;
+        let p = (mid_y * WIDTH + mid_x) * 3;
+        assert_ne!(&buf[p..p + 3], &[7, 7, 7], "right thinking strip was empty");
     }
 
     #[test]
@@ -2695,9 +2775,17 @@ mod tests {
         let mut p = LlmPanelState::default();
         p.record_finish(true, 2400);
         draw_llm_panel(&mut buf, &p, 0);
+        let (x0, y0, x1, y1) = (
+            LLM_PANEL_X as usize,
+            LLM_PANEL_Y as usize,
+            (LLM_PANEL_X + LLM_PANEL_W) as usize,
+            (LLM_PANEL_Y + LLM_PANEL_H) as usize,
+        );
         let outside = (0..HEIGHT).flat_map(|y| (0..WIDTH).map(move |x| (x, y)))
-            .filter(|&(x, y)| !(968..1232).contains(&x) || !(36..146).contains(&y))
+            .filter(|&(x, y)| !(x0..x1).contains(&x) || !(y0..y1).contains(&y))
             .all(|(x, y)| buf[(y * WIDTH + x) * 3..(y * WIDTH + x) * 3 + 3] == [0, 0, 0]);
+        assert!(x1 < 437, "LLM panel must stay left of the vertical crop");
+        assert!(y1 <= 570, "LLM panel must stay above the M1 meter");
         assert!(outside);
     }
 

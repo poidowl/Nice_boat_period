@@ -20,8 +20,8 @@ use crate::stage::{HEIGHT, WIDTH};
 const LAYERS_TXT: &str = include_str!("../assets/rust_nukumi/gingham.rnk");
 const PARTS_TXT: &str = include_str!("../assets/rust_nukumi/gingham_parts.txt");
 
-/// Where the bust sits: the right-hand side column (x 843..1280), under the LLM panel
-/// (which ends at y 146), standing on the bottom edge of the frame.
+/// Where the bust sits: the right-hand side column (x 843..1280), under the JST clock
+/// and the short thinking strip (which ends at y 146), standing on the bottom of the frame.
 pub const BOX_X: i32 = 851;
 pub const BOX_Y: i32 = 150;
 
