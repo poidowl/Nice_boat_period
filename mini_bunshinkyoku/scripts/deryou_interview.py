@@ -104,6 +104,33 @@ def _pick_lines(raw: str, prefix: str, limit: int = 3) -> list[str]:
     return out[:limit]
 
 
+def _question_from_reply(raw: str) -> str:
+    """One question, normalized to 问：. Empty when the reply is not one question.
+
+    A line that starts with 问 or 問 counts. A reply that is a single line and
+    has no prefix counts too. Several lines and no 问/問 line do not.
+    """
+    cleaned = strip_think(raw or "")
+    nonempty = [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
+    saw_prefix = False
+    for ln in nonempty:
+        if not (ln.startswith("问") or ln.startswith("問")):
+            continue
+        saw_prefix = True
+        body = ln[1:].strip(" ：:")
+        if body:
+            return f"问：{body}"
+    if saw_prefix or len(nonempty) != 1:
+        return ""
+    body = nonempty[0].strip(" ：:")
+    return f"问：{body}" if body else ""
+
+
+def _log_empty_reply(raw: str) -> None:
+    text = (raw or "").replace("\r\n", "\n").replace("\r", "\n")
+    print("interview: empty_question_reply " + text.replace("\n", "\\n"))
+
+
 def _is_safe_ja(line: str) -> bool:
     if not line or len(line) > MAX_JA_LINE_CHARS:
         return False
@@ -193,17 +220,19 @@ def _enqueue_answer(state: dict, now: float, sheet, tab: str, hmap: dict[str, in
     return _state_after(state, now, stage, row_num, transcript)
 
 
-def _ask_question(ask, transcript: list[str]) -> str:
+def _ask_question(ask, transcript: list[str]) -> tuple[str, str]:
     user = INTERVIEW_TOPIC if not transcript else "【これまでの問答】\n" + "\n".join(transcript)
-    lines = _pick_lines(ask(SYSTEM_ASK_ZH, user), "问", 1)
-    return f"问：{lines[0]}" if lines else ""
+    raw = ask(SYSTEM_ASK_ZH, user)
+    text = raw if isinstance(raw, str) else str(raw)
+    return _question_from_reply(text), text
 
 
 def _ask_then_enqueue(state, now, sheet, tab, hmap, rnd: int, transcript: list[str], ask, checkpoint=None):
     if checkpoint:
         checkpoint(_state_after(state, now, f"asking_{rnd}", None, transcript))
-    question = _ask_question(ask, transcript)
+    question, raw = _ask_question(ask, transcript)
     if not question:
+        _log_empty_reply(raw)
         return _state_after(state, now, f"asking_{rnd}", None, transcript), [], f"asking_{rnd}_empty"
     return _enqueue_answer(state, now, sheet, tab, hmap, rnd, question, transcript + [question]), [], f"asking_{rnd}_done"
 
@@ -327,9 +356,9 @@ def _transcript_from_chain(chain: list[tuple[int, str, dict[str, str]]]) -> list
             continue
         kind = _kind(stage)
         if kind == "asking":
-            lines = _pick_lines(rec.get("答え（content）", ""), "问", 1)
-            if lines:
-                out.append(f"问：{lines[0]}")
+            question = _question_from_reply(rec.get("答え（content）", ""))
+            if question:
+                out.append(question)
         elif kind == "answering":
             req = rec.get("REQUEST", "").strip()
             if req.startswith("问："):
@@ -356,11 +385,10 @@ def _resume_chain(state: dict, now: float, sheet, tab: str, hmap: dict[str, int]
         rnd = _round_of(stage)
         before = _transcript_from_chain(chain[:-1])
         if status == "済":
-            question = ""
-            picked = _pick_lines(rec.get("答え（content）", ""), "问", 1)
-            if picked:
-                question = f"问：{picked[0]}"
+            raw = rec.get("答え（content）", "")
+            question = _question_from_reply(raw)
             if not question:
+                _log_empty_reply(raw)
                 return _ask_then_enqueue(state, now, sheet, tab, hmap, rnd, before, ask, checkpoint)
             return _enqueue_answer(state, now, sheet, tab, hmap, rnd, question, before + [question]), [], f"asking_{rnd}_done"
         if status == "エラー" or now - since >= STAGE_STALE_SEC:
@@ -675,6 +703,64 @@ def _self_test() -> int:
         _save_state(sp, {"stage": "answering_2", "row": 7, "since": 1.0, "last_done": 0.0, "transcript": ["问：x"]})
         loaded = _load_state(sp)
         assert loaded["row"] == 7 and loaded["transcript"] == ["问：x"]
+    assert _question_from_reply("問：一つだけ聞く") == "问：一つだけ聞く"
+    assert _question_from_reply("问:半角") == "问：半角"
+    assert _question_from_reply("量化で精度は落ちるか") == "问：量化で精度は落ちるか"
+    assert _question_from_reply("前置きです\nまだ質問ではない") == ""
+    assert _question_from_reply("问：") == ""
+
+    def kanji_q(system: str, user: str) -> str:
+        return "問：一つだけ聞く"
+
+    kanji_sheet = _FakeSheet(headers)
+    state, lines, msg = step(_empty_state(), now, kanji_sheet, "タブ", True, kanji_q)
+    assert msg == "asking_1_done" and lines == [], msg
+    assert kanji_sheet.rows[state["row"]][hmap["REQUEST"]] == "问：一つだけ聞く"
+
+    def bare_q(system: str, user: str) -> str:
+        return "量化で精度は落ちるか"
+
+    bare_sheet = _FakeSheet(headers)
+    state, lines, msg = step(_empty_state(), now, bare_sheet, "タブ", True, bare_q)
+    assert msg == "asking_1_done", msg
+    assert bare_sheet.rows[state["row"]][hmap["REQUEST"]] == "问：量化で精度は落ちるか"
+
+    import io
+    from contextlib import redirect_stdout
+
+    def chatty(system: str, user: str) -> str:
+        return "前置きです\nまだ質問ではない"
+
+    chatty_sheet = _FakeSheet(headers)
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        state, lines, msg = step(_empty_state(), now, chatty_sheet, "タブ", True, chatty)
+    assert msg == "asking_1_empty" and state["row"] is None and chatty_sheet.next_row == 2
+    assert "interview: empty_question_reply 前置きです\\nまだ質問ではない" in buf.getvalue()
+
+    resumed = _FakeSheet(headers)
+    resumed.rows[2] = _build_row(hmap, INTERVIEW_TOPIC, SYSTEM_ASK_ZH, now, f"interview_asking_1_{int(now)}")
+    resumed.next_row = 3
+    _finish(resumed, 2, "問：漢字の問")
+    state, lines, msg = step(_empty_state(), now + 5, resumed, "タブ", False, lambda system, user: "使わない")
+    assert msg == "asking_1_done", msg
+    assert resumed.rows[state["row"]][hmap["REQUEST"]] == "问：漢字の問"
+
+    missed = _FakeSheet(headers)
+    missed.rows[2] = _build_row(hmap, INTERVIEW_TOPIC, SYSTEM_ASK_ZH, now, f"interview_asking_1_{int(now)}")
+    missed.next_row = 3
+    _finish(missed, 2, "説明だけ\nもう一行")
+
+    def real_q(system: str, user: str) -> str:
+        return "问：次の問い"
+
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        state, lines, msg = step(_empty_state(), now + 6, missed, "タブ", False, real_q)
+    assert msg == "asking_1_done", msg
+    assert "interview: empty_question_reply 説明だけ\\nもう一行" in buf.getvalue()
+    assert missed.rows[state["row"]][hmap["REQUEST"]] == "问：次の問い"
+
     print("DERYOU_INTERVIEW_SELF_TEST_OK")
     return 0
 

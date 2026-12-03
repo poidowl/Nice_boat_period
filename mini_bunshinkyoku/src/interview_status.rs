@@ -77,7 +77,10 @@ pub(crate) fn draw(buf: &mut [u8]) {
     let index = usize::from(CAPTION.load(Ordering::Relaxed));
     let width = WIDTHS[index];
     let mask = &MASKS[index * 960..][..960];
-    let x0 = WIDTH - width - 24;
+    // Vertical crop is x in 437..843 (stage CROP_CENTRE_X ± CROP_HALF_W).
+    // Sit on the bottom of that window instead of the full frame's bottom-right.
+    let box_w = width + 12;
+    let x0 = 843 - box_w;
     let y0 = HEIGHT - 48;
     for y in 0..32 {
         for x in 0..width + 12 {
@@ -116,5 +119,32 @@ mod tests {
         }
         fs::remove_file(&path).unwrap();
         assert_eq!(read_caption(&path), 0);
+    }
+
+    #[test]
+    fn progress_caption_sits_inside_the_vertical_crop() {
+        use crate::stage::{HEIGHT, WIDTH};
+        const CROP_LEFT: usize = 437;
+        const CROP_RIGHT: usize = 843;
+        for index in 0..4u8 {
+            CAPTION.store(index, Ordering::Relaxed);
+            let mut buf = vec![0u8; WIDTH * HEIGHT * 3];
+            draw(&mut buf);
+            let box_w = WIDTHS[index as usize] + 12;
+            let x0 = CROP_RIGHT - box_w;
+            let y0 = HEIGHT - 48;
+            assert!(x0 >= CROP_LEFT, "badge {index} starts at {x0}");
+            assert!(x0 + box_w <= CROP_RIGHT);
+            let at = |x: usize| -> [u8; 3] {
+                let p = (y0 * WIDTH + x) * 3;
+                [buf[p], buf[p + 1], buf[p + 2]]
+            };
+            assert_eq!(at(x0), [15, 23, 42]);
+            let right = at(x0 + box_w - 1);
+            assert!(right == [15, 23, 42] || right == [241, 245, 249], "{right:?}");
+            assert_eq!(at(x0 + box_w), [0, 0, 0]);
+            assert_eq!(at(x0 - 1), [0, 0, 0]);
+        }
+        CAPTION.store(0, Ordering::Relaxed);
     }
 }
