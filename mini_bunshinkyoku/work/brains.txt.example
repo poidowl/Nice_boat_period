@@ -1,0 +1,4 @@
+# キャラクターブレイン（C.B.）。work/brains.txt にコピーして書き換える。無ければ画面に出ない。
+# 形: 話者=脳の名前（ASCII のみ。接続先の URL や鍵は書かない）
+# ぬくみ=qwen3.8-flash-next
+# ロボアンカ=qwen3.8-flash-next

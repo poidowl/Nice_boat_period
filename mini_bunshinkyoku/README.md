@@ -1,0 +1,45 @@
+# mini_bunshinkyoku（ミニマル文心局 v0.2）
+
+`ローカルLLM → Nice_boat_period → OBS` から **OBS・VOICEVOX・Node.js をすべて撤去**し、純Rust単一バイナリ（外部クレート `0`）＋内蔵物理声道TTS `tokiko`（`src/kuda/`）＋`ffmpeg` / `openssl` 直送だけで番組映像・口パク・Niceboat字幕・1kHzピー音・緊急避難（`NICE_BOAT`）・鍵ゼロ露出RTMPS送出を完結させる最小放送エンジンです。
+
+## ディレクトリ構成（外部クレート `0`）
+
+- `src/kuda/` — **純Rust内蔵 `tokiko`（KUDA）4分岐ケリー・ロックバウム声道TTS**（0バイト重み・24kHz合成 約90ms・`work/voices.json` ホットリロード対応）
+- `src/fuse.rs` — **No Text, No Air 安全ヒューズ**（漢字＋ひらがな二重検品・境界ガード・`■■■` 伏字・`ViewerComment` の `SilentDrop` 分離）
+- `src/obs_import.rs` — **`--from-obs` 設定引き継ぎ＆OBS稼働インターロック**（`global.ini` の `ProfileDir` から `service.json` をメモリ直読み・`pgrep -ix obs` で二重配信阻止）
+- `src/rtmp_relay.rs` — **`ps aux` 鍵ゼロ化ローカルRTMP→RTMPS中継**（`ffmpeg` には同長ダミー鍵を渡し、`releaseStream` / `FCPublish` / `publish` のダミー鍵をメモリ内で本物に置換して `openssl s_client` へ中継）
+- `src/audio.rs` — 3ms フェード付き 1kHz ピー音スプライサ、フレーム単位の口パク RMS 解析
+- `src/stage.rs` & `scripts/render_sub_pgm.py` — 1280x720 @ 30fps RGB24 スタジオ描画＋Niceboat字幕カード（LIVE/BEEPバッジ・`■■■` アンバー伏字）＋`NICE_BOAT` 避難画面
+- `src/air.rs` — `pipe:0`（映像）＋`/tmp/*.pcm` FIFO（音声）の無音途切れゼロ `ffmpeg` 直送エンジン
+- `src/main.rs` — `work/` 平文ファイル血流ループ（`work/STOP` 退避＆削除復帰、`work/now.txt` お便り、`work/voices.json` 声パラメータ、`work/shelf/*.txt` 棚）
+
+## 使い方
+
+### 1. 安全なローカル `.mp4` 試運転（デフォルト：外へは一切飛びません）
+
+```bash
+cargo test
+cargo run --release
+# -> ./work/air_preview.mp4 に20秒プレビューを生成
+```
+
+### 2. JS版 `tokiko` で作った声パラメータの反映（再ビルド不要）
+
+`work/voices.json.example` を `work/voices.json` にコピーして数値（`hz`, `flatHz`, `smile`, `rdBase`, `scoop`, `rate` 等）を書き換えるだけで、配信中でも次のセリフから即時反映されます。
+
+### 3. M1 Mac での OBS 設定事前チェック（鍵の中身は一切表示しません）
+
+```bash
+cargo run --release -- --doctor-obs
+# -> {"ok":true,"obs_running":true,"scheme":"rtmps","host":"a.rtmp.youtube.com","port":443,"app":"live2","key_len":24}
+```
+
+### 4. OBS を閉じて本番 YouTube Live 送出（`--from-obs`）
+
+```bash
+# OBS起動中ならインターロックで自動アボートします。OBS終了後に実行：
+cargo run --release -- --from-obs --work ./work --scripts ./scripts
+```
+
+- **物理緊急退避＆復帰**: `touch ./work/STOP` で即座にキュー破棄＋`NICE_BOAT` 無音避難、`rm ./work/STOP` で `LIVE` 復帰。
+- **視聴者コメント投入**: `echo "今夜もぬるいね！｜こんやもぬるいね！" > ./work/now.txt`

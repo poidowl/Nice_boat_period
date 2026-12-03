@@ -1,0 +1,436 @@
+//! Direct FFmpeg dual-pipe broadcast muxer (`pipe:0` RGB24 video + `/tmp/*.pcm` FIFO 24 kHz s16le audio)
+//! with independent video/audio writer threads and zero-`ps`-leakage RTMP/RTMPS relay (`LocalRtmpRelay`).
+
+use std::collections::VecDeque;
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use crate::audio::{chunk_mouth_open, SAMPLE_RATE};
+use crate::fuse::AirState;
+use crate::obs_import::RtmpEndpoint;
+use crate::rtmp_relay::LocalRtmpRelay;
+use crate::stage::{SceneCue, StageWorld, SubtitleOverlay, FPS, FRAME_BYTES, HEIGHT, WIDTH};
+
+pub const SAMPLES_PER_FRAME: usize = (SAMPLE_RATE / FPS) as usize; // 800 samples @ 24 kHz / 30 fps
+
+pub struct Utterance {
+    pub air_id: u64,
+    pub state: AirState,
+    pub speaker: String,
+    pub samples: Vec<i16>,
+    pub overlay: Option<SubtitleOverlay>,
+    pub cue: SceneCue,
+    pub post_pad_frames: u32,
+}
+
+#[derive(Clone, Debug)]
+pub enum AirTarget {
+    LocalMp4(PathBuf),
+    ZeroKeyRtmp(RtmpEndpoint),
+}
+
+struct ActiveClip {
+    utt: Utterance,
+    sample_cursor: usize,
+    pad_left: u32,
+}
+
+struct SharedQueue {
+    mode: AirState,
+    nice_boat_reason: Option<String>,
+    nice_boat_since: Option<Instant>,
+    queue: VecDeque<Utterance>,
+    current: Option<ActiveClip>,
+    aired_events: VecDeque<(u64, u64, f32)>,
+    last_motion_pct: f32,
+    stop_stream: bool,
+}
+
+pub struct AirEngine {
+    shared: Arc<Mutex<SharedQueue>>,
+    mixer_worker: Option<JoinHandle<()>>,
+    video_worker: Option<JoinHandle<()>>,
+    audio_worker: Option<JoinHandle<()>>,
+    ffmpeg: Child,
+    relay: Option<LocalRtmpRelay>,
+    fifo_path: PathBuf,
+}
+
+impl AirEngine {
+    pub fn spawn(target: AirTarget, sw_encode: bool, realtime: bool) -> Result<Self, String> {
+        let fifo_path = PathBuf::from(format!("/tmp/mini_bunshinkyoku_{}.pcm", std::process::id()));
+        let _ = std::fs::remove_file(&fifo_path);
+        let mk = Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status()
+            .map_err(|e| e.to_string())?;
+        if !mk.success() {
+            return Err("mkfifo_failed".into());
+        }
+
+        let mut relay: Option<LocalRtmpRelay> = None;
+
+        let mut cmd = Command::new("ffmpeg");
+        cmd.args(["-y", "-loglevel", "warning"])
+            .args([
+                "-thread_queue_size",
+                "64",
+                "-probesize",
+                "32",
+                "-analyzeduration",
+                "0",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "rgb24",
+            ])
+            .args([
+                "-s",
+                &format!("{}x{}", WIDTH, HEIGHT),
+                "-r",
+                &FPS.to_string(),
+                "-i",
+                "pipe:0",
+            ])
+            .args([
+                "-thread_queue_size",
+                "512",
+                "-probesize",
+                "32",
+                "-analyzeduration",
+                "0",
+                "-f",
+                "s16le",
+                "-ar",
+                &SAMPLE_RATE.to_string(),
+                "-ac",
+                "1",
+            ])
+            .arg("-i")
+            .arg(&fifo_path);
+
+        if cfg!(target_os = "macos") && !sw_encode {
+            cmd.args([
+                "-c:v",
+                "h264_videotoolbox",
+                "-realtime",
+                "1",
+                "-prio_speed",
+                "1",
+                "-bf",
+                "0",
+                "-constant_bit_rate",
+                "1",
+                "-b:v",
+                "2500k",
+                "-maxrate",
+                "2500k",
+                "-bufsize",
+                "5000k",
+            ]);
+        } else {
+            cmd.args([
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-tune",
+                "zerolatency",
+                "-crf",
+                "21",
+            ]);
+        }
+        cmd.args(["-pix_fmt", "yuv420p", "-g", "60"])
+            .args(["-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2"]);
+
+        match target {
+            AirTarget::LocalMp4(path) => {
+                cmd.args(["-movflags", "+faststart"]).arg(path);
+            }
+            AirTarget::ZeroKeyRtmp(endpoint) => {
+                let tcurl = endpoint.public_tcurl();
+                let r = LocalRtmpRelay::spawn(endpoint)?;
+                cmd.args(["-rtmp_tcurl", &tcurl, "-f", "flv"])
+                    .arg(r.local_ffmpeg_url());
+                relay = Some(r);
+            }
+        }
+
+        let mut ffmpeg = match cmd
+            .stdin(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+        {
+            Ok(child) => child,
+            Err(e) => {
+                if let Some(r) = relay {
+                    r.shutdown();
+                }
+                let _ = std::fs::remove_file(&fifo_path);
+                return Err(format!("ffmpeg_spawn_failed: {}", e));
+            }
+        };
+        let mut video_in = ffmpeg.stdin.take().ok_or("missing_ffmpeg_stdin")?;
+
+        let (video_tx, video_rx) = mpsc::sync_channel::<Vec<u8>>(4);
+        let (audio_tx, audio_rx) = mpsc::sync_channel::<Vec<u8>>(64);
+
+        let video_worker = thread::spawn(move || {
+            while let Ok(frame) = video_rx.recv() {
+                if video_in.write_all(&frame).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let fifo_bg = fifo_path.clone();
+        let audio_worker = thread::spawn(move || {
+            let Ok(mut audio_out) = OpenOptions::new().read(true).write(true).open(&fifo_bg) else {
+                return;
+            };
+            while let Ok(pkt) = audio_rx.recv() {
+                if audio_out.write_all(&pkt).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let shared = Arc::new(Mutex::new(SharedQueue {
+            mode: AirState::Live,
+            nice_boat_reason: None,
+            nice_boat_since: None,
+            queue: VecDeque::new(),
+            current: None,
+            aired_events: VecDeque::new(),
+            last_motion_pct: 0.0,
+            stop_stream: false,
+        }));
+
+        let shared_bg = Arc::clone(&shared);
+        let mixer_worker = thread::spawn(move || {
+            let mut pcm_chunk = vec![0i16; SAMPLES_PER_FRAME];
+            let mut frame_idx = 0u64;
+            let mut stage_world = StageWorld::new();
+            let start_clock = Instant::now();
+
+            loop {
+                let (state, speaker, mouth, cue, overlay, should_stop) = {
+                    let mut st = shared_bg.lock().unwrap();
+                    if st.stop_stream {
+                        (st.mode, String::new(), 0.0, SceneCue::default(), None, true)
+                    } else if st.mode == AirState::NiceBoat {
+                        pcm_chunk.fill(0);
+                        (AirState::NiceBoat, String::new(), 0.0, SceneCue::default(), None, false)
+                    } else {
+                        if st.current.is_none() {
+                            if let Some(next_utt) = st.queue.pop_front() {
+                                let ts_ms = SystemTime::now()
+                                    .duration_since(UNIX_EPOCH)
+                                    .map(|d| d.as_millis() as u64)
+                                    .unwrap_or(0);
+                                let motion_now = st.last_motion_pct;
+                                if next_utt.air_id > 0 {
+                                    st.aired_events
+                                        .push_back((next_utt.air_id, ts_ms, motion_now));
+                                }
+                                let pad = next_utt.post_pad_frames;
+                                st.current = Some(ActiveClip {
+                                    utt: next_utt,
+                                    sample_cursor: 0,
+                                    pad_left: pad,
+                                });
+                            }
+                        }
+                        if let Some(active) = st.current.as_mut() {
+                            pcm_chunk.fill(0);
+                            if active.sample_cursor < active.utt.samples.len() {
+                                let end = (active.sample_cursor + SAMPLES_PER_FRAME)
+                                    .min(active.utt.samples.len());
+                                let n = end - active.sample_cursor;
+                                pcm_chunk[..n]
+                                    .copy_from_slice(&active.utt.samples[active.sample_cursor..end]);
+                                active.sample_cursor = end;
+                            } else if active.pad_left > 0 {
+                                active.pad_left -= 1;
+                            }
+                            let m = chunk_mouth_open(&pcm_chunk);
+                            let out_tup = (
+                                active.utt.state,
+                                active.utt.speaker.clone(),
+                                m,
+                                active.utt.cue.clone(),
+                                active.utt.overlay.clone(),
+                                false,
+                            );
+                            if active.sample_cursor >= active.utt.samples.len()
+                                && active.pad_left == 0
+                            {
+                                st.current = None;
+                            }
+                            out_tup
+                        } else {
+                            pcm_chunk.fill(0);
+                            (
+                                AirState::Live,
+                                String::from("ぬくみ"),
+                                0.0,
+                                SceneCue::default(),
+                                None,
+                                false,
+                            )
+                        }
+                    }
+                };
+
+                if should_stop {
+                    break;
+                }
+
+                let mut frame_buf = vec![0u8; FRAME_BYTES];
+                stage_world.step_and_render(
+                    &mut frame_buf,
+                    state,
+                    frame_idx,
+                    &speaker,
+                    mouth,
+                    &cue,
+                    overlay.as_ref(),
+                );
+                if frame_idx % 8 == 0 {
+                    if let Ok(mut st) = shared_bg.lock() {
+                        st.last_motion_pct = stage_world.last_motion_pct;
+                    }
+                }
+                let mut pcm_bytes = Vec::with_capacity(SAMPLES_PER_FRAME * 2);
+                for &s in &pcm_chunk {
+                    pcm_bytes.extend_from_slice(&s.to_le_bytes());
+                }
+                // Send audio first (tiny 1.6 KB packet), then video (2.76 MB frame) onto independent queues
+                if audio_tx.send(pcm_bytes).is_err() || video_tx.send(frame_buf).is_err() {
+                    break;
+                }
+                frame_idx += 1;
+                if realtime {
+                    let target_t = Duration::from_nanos(frame_idx * 1_000_000_000 / (FPS as u64));
+                    if let Some(rem) = target_t.checked_sub(start_clock.elapsed()) {
+                        thread::sleep(rem);
+                    }
+                }
+            }
+        });
+
+        Ok(Self {
+            shared,
+            mixer_worker: Some(mixer_worker),
+            video_worker: Some(video_worker),
+            audio_worker: Some(audio_worker),
+            ffmpeg,
+            relay,
+            fifo_path,
+        })
+    }
+
+    pub fn enqueue(&self, utt: Utterance) {
+        let mut st = self.shared.lock().unwrap();
+        if st.mode != AirState::NiceBoat {
+            st.queue.push_back(utt);
+        }
+    }
+
+    pub fn drain_aired(&self) -> Vec<(u64, u64, f32)> {
+        let mut st = self.shared.lock().unwrap();
+        st.aired_events.drain(..).collect()
+    }
+
+    pub fn last_motion_pct(&self) -> f32 {
+        self.shared.lock().map(|s| s.last_motion_pct).unwrap_or(0.0)
+    }
+
+    pub fn queued_len(&self) -> usize {
+        let st = self.shared.lock().unwrap();
+        st.queue.len()
+    }
+
+    pub fn queued_or_playing(&self) -> bool {
+        let st = self.shared.lock().unwrap();
+        st.current.is_some() || !st.queue.is_empty()
+    }
+
+    pub fn is_ffmpeg_alive(&mut self) -> bool {
+        matches!(self.ffmpeg.try_wait(), Ok(None))
+    }
+
+    pub fn current_mode(&self) -> (AirState, Option<String>) {
+        let st = self.shared.lock().unwrap();
+        (st.mode, st.nice_boat_reason.clone())
+    }
+
+    pub fn trigger_nice_boat(&self, reason: &str) {
+        let mut st = self.shared.lock().unwrap();
+        st.mode = AirState::NiceBoat;
+        st.nice_boat_reason = Some(reason.to_string());
+        st.nice_boat_since = Some(Instant::now());
+        st.current = None;
+        st.queue.clear();
+    }
+
+    /// Resume `LIVE` if `NICE_BOAT` was held exclusively for `expected_reason` (e.g. `manual_stop_file`).
+    pub fn recover_if_reason(&self, expected_reason: &str) -> bool {
+        let mut st = self.shared.lock().unwrap();
+        if st.mode == AirState::NiceBoat
+            && st.nice_boat_reason.as_deref() == Some(expected_reason)
+        {
+            st.mode = AirState::Live;
+            st.nice_boat_reason = None;
+            st.nice_boat_since = None;
+            return true;
+        }
+        false
+    }
+
+    /// Auto-recover to `LIVE` once `cooldown` has elapsed for non-manual `NICE_BOAT` triggers.
+    pub fn recover_after_cooldown(&self, cooldown: Duration) -> Option<String> {
+        let mut st = self.shared.lock().unwrap();
+        if st.mode != AirState::NiceBoat {
+            return None;
+        }
+        if st.nice_boat_reason.as_deref() == Some("manual_stop_file") {
+            return None;
+        }
+        if let Some(since) = st.nice_boat_since {
+            if since.elapsed() >= cooldown {
+                let prev = st.nice_boat_reason.take().unwrap_or_default();
+                st.mode = AirState::Live;
+                st.nice_boat_since = None;
+                return Some(prev);
+            }
+        }
+        None
+    }
+
+    pub fn shutdown(mut self) {
+        if let Ok(mut st) = self.shared.lock() {
+            st.stop_stream = true;
+        }
+        if let Some(h) = self.mixer_worker.take() {
+            let _ = h.join();
+        }
+        if let Some(h) = self.video_worker.take() {
+            let _ = h.join();
+        }
+        if let Some(h) = self.audio_worker.take() {
+            let _ = h.join();
+        }
+        let _ = self.ffmpeg.wait();
+        if let Some(r) = self.relay.take() {
+            r.shutdown();
+        }
+        let _ = std::fs::remove_file(&self.fifo_path);
+    }
+}

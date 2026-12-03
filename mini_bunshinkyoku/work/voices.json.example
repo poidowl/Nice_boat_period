@@ -1,0 +1,24 @@
+{
+  "ぬくみ": {
+    "preset": "kawaii",
+    "hz": 296.0,
+    "smile": 0.54,
+    "rdBase": 1.40,
+    "rdTail": 2.14,
+    "scoop": 1.54,
+    "asp": 0.044,
+    "aspMid": 0.178,
+    "rate": 1.00
+  },
+  "ロボアンカ": {
+    "preset": "genki",
+    "flatHz": 136.0,
+    "smile": 0.34,
+    "rdBase": 1.92,
+    "rdTail": 2.68,
+    "scoop": 1.20,
+    "asp": 0.135,
+    "aspMid": 0.420,
+    "rate": 0.96
+  }
+}
