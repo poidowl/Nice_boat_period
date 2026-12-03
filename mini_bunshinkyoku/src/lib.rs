@@ -8,6 +8,7 @@ pub mod jsonl_io;
 pub mod kanji_kana;
 pub mod kuda;
 pub mod m1_meter;
+pub mod nukumi_outfit;
 pub mod obs_import;
 pub mod rtmp_relay;
 pub mod rust_nukumi;
