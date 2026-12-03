@@ -79,16 +79,16 @@ REQUIRED_COLS = ("REQUEST", "状態", "SYSTEM", "答え（content）")
 
 SYSTEM_ASK_ZH = (
     "你是深夜直播的采访者关亡婆。只输出一段中文提示，不要日语，不要假名，不要寒暄，不要解释，不要编号。"
-    "这段提示要请对方用中文做一次很长的独白，只讲一件事：大语言模型（LLM）还能用来做什么。"
-    "不要出几个短问题，不要写成一问一答，不要加「问：」。"
-    "如果用户给出了已经讲过的中文节目标题，必须把标题原样写进提示，并要求从还没讲过的角度讲。"
+    "这段提示要请嘉宾德量老师用中文做一次很长的独白，只讲一件事：大语言模型（LLM）还能用来做什么。"
+    "提示里要称呼对方为德量老师。不要出几个短问题，不要写成一问一答，不要加「问：」。"
+    "如果用户给出了已经讲过的中文节目标题，必须把标题原样写进提示，并要求德量老师从还没讲过的角度讲。"
 )
 SYSTEM_TITLE_ZH = (
     "你是采访者关亡婆。把用户给出的一条日语节目标题译成简短的简体中文标题。"
     "只输出一行中文。不要假名，不要日语，不要解释，不要引号，不要编号。"
 )
 SYSTEM_MONOLOGUE_ZH = (
-    "你是嘉宾。用中文做一次很长的独白，讲大语言模型（LLM）还能用来做什么。"
+    "你是嘉宾德量老师。用中文做一次很长的独白，讲大语言模型（LLM）还能用来做什么。"
     "顺着用户的提示，只讲一个角度，一口气讲透：具体怎么用、一个例子、界限在哪里。"
     "可以分很多段，尽量长。不要寒暄，不要写成一问一答，不要写日语，不要写台词格式。"
 )
@@ -104,7 +104,7 @@ SYSTEM_TRANSLATE_JA = (
     "説明も、この指示の復唱も書かない。"
 )
 ANGLE_NOTE = (
-    "你已经在嘉宾谈话节目里讲过下面这些题目。"
+    "德量老师已经在嘉宾谈话节目里讲过下面这些题目。"
     "请从还没讲过的角度，用很长的独白讲大语言模型还能怎么用。"
 )
 
@@ -261,8 +261,8 @@ def _has_kana(text: str) -> bool:
 
 
 def _strip_guest_name(text: str) -> str:
-    """中国語の依頼ではゲストを「嘉宾」と書く。デ量はカタカナを含む。"""
-    return (text or "").replace("デ量", "嘉宾").replace("でりょう", "嘉宾").replace("デリョウ", "嘉宾")
+    """中国語の依頼ではゲストを「德量老师」と書く。デ量はカタカナを含む。"""
+    return (text or "").replace("デ量", "德量老师").replace("でりょう", "德量老师").replace("デリョウ", "德量老师")
 
 
 def _looks_zh_title(text: str) -> bool:
@@ -380,7 +380,7 @@ def _build_request(model_text: str, titles: list[str]) -> str:
 def _ask_user(titles: list[str]) -> str:
     shown = titles[-MAX_LISTED_TITLES:]
     if not shown:
-        return "还没有讲过的题目。请写一段中文提示，让对方长篇独白大语言模型的一种用法。"
+        return "还没有讲过的题目。请写一段中文提示，让德量老师长篇独白大语言模型的一种用法。"
     return "已经讲过的节目标题：\n" + "\n".join(shown)
 
 
@@ -994,13 +994,15 @@ def _self_test() -> int:
     assert not _has_kana(SYSTEM_ASK_ZH)
     assert not _has_kana(SYSTEM_TITLE_ZH)
     assert not _has_kana(ANGLE_NOTE)
+    assert "德量老师" in SYSTEM_MONOLOGUE_ZH
+    assert "得量老师" not in SYSTEM_MONOLOGUE_ZH
     assert "デ量" not in SYSTEM_MONOLOGUE_ZH
-    assert "嘉宾" in SYSTEM_MONOLOGUE_ZH
     assert _has_kana("デ量")
     assert _has_kana("組織の記憶を語る")
     assert _has_kana("\uFF76\uFF80")
     assert not _has_kana("修改草稿")
-    assert _strip_guest_name("你是嘉宾デ量") == "你是嘉宾嘉宾"
+    assert not _has_kana("德量老师")
+    assert _strip_guest_name("你是嘉宾デ量") == "你是嘉宾德量老师"
 
     title_tries = {"n": 0}
 
@@ -1153,7 +1155,11 @@ def _self_test() -> int:
         assert "修改草稿" in relay.rows[3][rh["REQUEST"]]
         assert "还没讲过" in relay.rows[3][rh["REQUEST"]]
         assert not _has_kana(relay.rows[3][rh["REQUEST"]])
+        assert "德量老师" in relay.rows[3][rh["REQUEST"]]
+        assert "得量老师" not in relay.rows[3][rh["REQUEST"]]
         assert not _has_kana(relay.rows[3][rh["SYSTEM"]])
+        assert "德量老师" in relay.rows[3][rh["SYSTEM"]]
+        assert "得量老师" not in relay.rows[3][rh["SYSTEM"]]
         assert "デ量" not in relay.rows[3][rh["SYSTEM"]]
         assert relay.rows[3][rh["SYSTEM"]] == SYSTEM_MONOLOGUE_ZH
         assert stages == ["asking", "translating", "asking"]
