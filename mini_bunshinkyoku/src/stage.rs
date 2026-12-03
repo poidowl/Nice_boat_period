@@ -1927,12 +1927,12 @@ pub fn cb_speaker_label(speaker: &str) -> &'static str {
 }
 
 pub fn cb_credit_line(speaker: &str, model: &str) -> String {
-    format!("C.B. {}: {}", cb_speaker_label(speaker), model)
+    format!("{} C.B. {}", cb_speaker_label(speaker), model)
 }
 
 /// Standing cast, top to bottom. The speaking line keeps that script's model.
 /// An empty model still lists everyone on the default brain, so the block does not vanish between lines.
-pub fn cb_lineup(speaker: &str, model: &str) -> Vec<String> {
+pub fn cb_lineup(speaker: &str, model: &str) -> Vec<(String, String)> {
     let active = if speaker.trim().is_empty() {
         ""
     } else {
@@ -1943,14 +1943,100 @@ pub fn cb_lineup(speaker: &str, model: &str) -> Vec<String> {
     } else {
         model
     };
-    // Pad to the longest label so the colons sit on one vertical line.
     ["NUKUMI", "ROBO-ANKA", "GUEST"]
         .into_iter()
-        .map(|label| {
-            let brain = if label == active { spoken } else { OTHER_LINE_BRAIN };
-            format!("C.B. {label:<9}: {brain}")
+        .map(|name| {
+            let brain = if name == active { spoken } else { OTHER_LINE_BRAIN };
+            (name.to_string(), brain.to_string())
         })
         .collect()
+}
+
+fn cb_script_path() -> Option<std::path::PathBuf> {
+    let mut dir = std::env::current_exe().ok()?;
+    dir.pop();
+    for _ in 0..6 {
+        let direct = dir.join("scripts/render_cb_pgm.py");
+        if direct.is_file() {
+            return Some(direct);
+        }
+        let nested = dir.join("mini_bunshinkyoku/scripts/render_cb_pgm.py");
+        if nested.is_file() {
+            return Some(nested);
+        }
+        if !dir.pop() {
+            break;
+        }
+    }
+    None
+}
+
+fn render_cb_overlay(rows: &[(String, String, bool)]) -> Option<SubtitleOverlay> {
+    let script = cb_script_path()?;
+    let mut payload = String::new();
+    for (name, model, on) in rows {
+        payload.push_str(name);
+        payload.push('\t');
+        payload.push_str(model);
+        payload.push('\t');
+        payload.push(if *on { '1' } else { '0' });
+        payload.push('\n');
+    }
+    let out = std::process::Command::new("/usr/bin/python3")
+        .arg(&script)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    SubtitleOverlay::from_pnm_bytes(&out.stdout)
+}
+
+struct CbPic {
+    key: String,
+    overlay: std::sync::Arc<SubtitleOverlay>,
+}
+
+static CB_PIC: std::sync::OnceLock<std::sync::Mutex<Option<CbPic>>> = std::sync::OnceLock::new();
+
+fn cb_picture(rows: &[(String, String, bool)]) -> Option<std::sync::Arc<SubtitleOverlay>> {
+    let key = rows
+        .iter()
+        .map(|(name, model, on)| format!("{name}\t{model}\t{on}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let slot = CB_PIC.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(guard) = slot.lock() {
+        if let Some(pic) = guard.as_ref() {
+            if pic.key == key {
+                return Some(std::sync::Arc::clone(&pic.overlay));
+            }
+        }
+    }
+    let overlay = std::sync::Arc::new(render_cb_overlay(rows)?);
+    if let Ok(mut guard) = slot.lock() {
+        *guard = Some(CbPic {
+            key,
+            overlay: std::sync::Arc::clone(&overlay),
+        });
+    }
+    Some(overlay)
+}
+
+fn blit_keyed(buf: &mut [u8], overlay: &SubtitleOverlay, x0: i32, y0: i32) {
+    for y in 0..overlay.height {
+        for x in 0..overlay.width {
+            let s = (y * overlay.width + x) * 3;
+            let rgb = [overlay.rgb[s], overlay.rgb[s + 1], overlay.rgb[s + 2]];
+            let a = rgb[0].max(rgb[1]).max(rgb[2]);
+            if a > 8 {
+                blend_px(buf, x0 + x as i32, y0 + y as i32, rgb, a);
+            }
+        }
+    }
 }
 
 fn draw_cb_lineup(buf: &mut [u8], speaker: &str, model: &str) {
@@ -1959,20 +2045,26 @@ fn draw_cb_lineup(buf: &mut [u8], speaker: &str, model: &str) {
     } else {
         cb_speaker_label(speaker)
     };
-    // Upper left column: above the thinking overlay (y=170) and above the flat-side check (y=150).
+    let rows: Vec<(String, String, bool)> = cb_lineup(speaker, model)
+        .into_iter()
+        .map(|(name, brain)| (name.clone(), brain, !active.is_empty() && name == active))
+        .collect();
+    if let Some(overlay) = cb_picture(&rows) {
+        // Upper left, above the flat side-column check (y=150) and inside the side column (x<437).
+        blit_keyed(buf, &overlay, 12, 16);
+        return;
+    }
     let y0 = 24;
-    let pitch = 14;
-    for (i, text) in cb_lineup(speaker, model).iter().enumerate() {
-        if !text.is_ascii() {
-            continue;
-        }
-        let bright = !active.is_empty() && text.starts_with(&format!("C.B. {active}"));
-        let color = if bright {
-            [226, 232, 240]
-        } else {
-            [148, 163, 184]
-        };
-        draw_ascii(buf, 16, y0 + (i as i32) * pitch, 1, text, color);
+    for (i, (name, brain, on)) in rows.iter().enumerate() {
+        let color = if *on { [226, 232, 240] } else { [148, 163, 184] };
+        draw_ascii(
+            buf,
+            16,
+            y0 + (i as i32) * 14,
+            1,
+            &format!("{name} C.B. {brain}"),
+            color,
+        );
     }
 }
 
@@ -2067,32 +2159,34 @@ mod tests {
         assert_eq!(line_brain_model(""), OTHER_LINE_BRAIN);
         assert_eq!(
             cb_credit_line("ロボアンカ", line_brain_model("interview_a")),
-            "C.B. ROBO-ANKA: qwen3.8-flash-next-q2_0"
+            "ROBO-ANKA C.B. qwen3.8-flash-next-q2_0"
         );
         assert_eq!(
             cb_credit_line("ぬくみ", line_brain_model("kotatsu_01")),
-            "C.B. NUKUMI: Qwen3-30B"
+            "NUKUMI C.B. Qwen3-30B"
         );
         assert_eq!(
             cb_credit_line("深夜プリン", OTHER_LINE_BRAIN),
-            "C.B. GUEST: Qwen3-30B"
+            "GUEST C.B. Qwen3-30B"
         );
         let lined = cb_lineup("ロボアンカ", DERYOU_LINE_BRAIN);
         assert_eq!(
             lined,
             vec![
-                "C.B. NUKUMI   : Qwen3-30B".to_string(),
-                format!("C.B. ROBO-ANKA: {DERYOU_LINE_BRAIN}"),
-                "C.B. GUEST    : Qwen3-30B".to_string(),
+                ("NUKUMI".to_string(), "Qwen3-30B".to_string()),
+                ("ROBO-ANKA".to_string(), DERYOU_LINE_BRAIN.to_string()),
+                ("GUEST".to_string(), "Qwen3-30B".to_string()),
             ]
         );
-        assert!(lined.iter().all(|t| t.find(':') == Some(14)));
+        assert!(lined.iter().all(|(name, brain)| {
+            !format!("{name} C.B. {brain}").contains(':')
+        }));
         assert_eq!(
             cb_lineup("", ""),
             vec![
-                "C.B. NUKUMI   : Qwen3-30B".to_string(),
-                "C.B. ROBO-ANKA: Qwen3-30B".to_string(),
-                "C.B. GUEST    : Qwen3-30B".to_string(),
+                ("NUKUMI".to_string(), "Qwen3-30B".to_string()),
+                ("ROBO-ANKA".to_string(), "Qwen3-30B".to_string()),
+                ("GUEST".to_string(), "Qwen3-30B".to_string()),
             ]
         );
     }
@@ -2112,10 +2206,10 @@ mod tests {
             "",
         );
         let mut ink = 0u32;
-        for y in 24..66 {
-            for x in 16..260 {
-                let i = ((y as usize) * WIDTH + x) * 3;
-                if buf[i] == 148 && buf[i + 1] == 163 && buf[i + 2] == 184 {
+        for y in 16..88 {
+            for x in 12..420 {
+                let i = (y * WIDTH + x) * 3;
+                if buf[i..i + 3] != SIDE_FILL {
                     ink += 1;
                 }
             }
