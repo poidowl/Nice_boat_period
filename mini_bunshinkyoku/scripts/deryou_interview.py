@@ -12,6 +12,7 @@
 その tick の中で関亡婆が終える。シートに積む行は answering_N だけ。
 
 完了して安全な日本語が取れたときだけ work/shelf/interview_<時刻>.txt として書く。
+待ち時間は置かない。1本が棚に書けたら、同じ tick で次の質問をデ量に積む。
 ローカル状態が idle に戻っていても、シート上の未完了の連鎖は次の tick で再開する。
 デ量の応答が「済」にならない、空、関亡婆が安全な日本語を返せない、は完了にしない。
 中国語は work の外に出さない。放送に出るのは日本語の行だけ。
@@ -47,7 +48,7 @@ DEFAULT_TAB = "GrokBuildはチャランポラン"
 DEFAULT_SHEETS_API_BASE = "https://sheets.googleapis.com"
 DEFAULT_KANBOUBA_URL = "http://192.168.50.185:8090/v1/chat/completions"
 DEFAULT_KANBOUBA_MODEL = "mlx-community/Qwen3-30B-A3B-Instruct-2507-4bit"
-INTERVIEW_INTERVAL_SEC = 3600
+INTERVIEW_INTERVAL_SEC = 0
 STAGE_STALE_SEC = 1200
 STATE_NAME = ".deryou_interview_pipeline.json"
 MAX_JA_LINE_CHARS = 40
@@ -442,6 +443,8 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         new_state, lines, msg = step(state, now, sheet, args.tab, due, ask)
+        if msg == "done":
+            new_state, _, msg = step(new_state, now, sheet, args.tab, True, ask)
     except (OSError, urllib.error.URLError, ValueError, RuntimeError) as exc:
         print(f"interview: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 1
@@ -609,8 +612,8 @@ def _self_test() -> int:
     state, lines, msg = step(state, now + 10, empty_sheet, "タブ", False, ask)
     assert msg == "asking_1_done" and state["stage"] == "answering_1" and empty_sheet.rows[state["row"]][hmap["REQUEST"]] == "问：質問1"
 
-    assert not _due({"last_done": now}, now + 10)
-    assert _due({"last_done": now}, now + INTERVIEW_INTERVAL_SEC)
+    assert _due({"last_done": now}, now)
+    assert INTERVIEW_INTERVAL_SEC == 0
 
     import tempfile
 
