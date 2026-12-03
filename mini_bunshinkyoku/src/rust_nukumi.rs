@@ -1,6 +1,6 @@
 //! ハイスピードRustぬくみ (experiment): Canvasぬくみ's look, drawn by the std-only CPU stage.
 //!
-//! "決め打ち": `scripts/bake_rust_nukumi.py` renders one outfit of Canvasぬくみ once, on a dev box.
+//! "決め打ち": `scripts/bake_rust_nukumi.py` renders each Canvasぬくみ look once, on a dev box.
 //! Everything that does not move is baked into two RGBA layers (`under` behind the face parts,
 //! `over` = front hair and headset). The eyes/brows and the mouth are recorded as flattened
 //! polygons (fills, gradients, clips) for each key shape. Each frame this module blits the two
@@ -8,14 +8,49 @@
 //! keeps Canvasぬくみ's detail while the cost stays a fraction of a millisecond.
 //!
 //! The mouth follows the mora timeline of the line ぬくみ is speaking (`kuda::MouthSpan`), and
-//! falls back to the volume-driven opening when there is no timeline. Assets are compiled in;
-//! if they fail to parse, nothing is drawn.
+//! falls back to the volume-driven opening when there is no timeline. The current outfit's
+//! layers are loaded on demand (gingham is also compiled in as a fallback). Changing outfit
+//! swaps the layer reference only; it adds no per-frame work. The look name is drawn at her
+//! chest from baked glyphs (`nukumi_outfit`).
 
 use std::collections::HashMap;
-use std::sync::{Arc, OnceLock};
+use std::path::Path;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::kuda::MouthSpan;
+use crate::nukumi_outfit::{self, NukumiPaths, OutfitCursor};
 use crate::stage::{HEIGHT, WIDTH};
+
+static WARDROBE_PATHS: Mutex<Option<NukumiPaths>> = Mutex::new(None);
+
+/// Air-loop paths for outfit rotation, persistence, and the name-label kill switch.
+/// Call once before `StageWorld::enable_rust_nukumi`.
+pub fn set_wardrobe_paths(paths: NukumiPaths) {
+    *WARDROBE_PATHS.lock().unwrap() = Some(paths);
+}
+
+pub fn wardrobe_paths() -> Option<NukumiPaths> {
+    WARDROBE_PATHS.lock().unwrap().clone()
+}
+
+/// Load one look's layers + face parts. Falls back to the compiled-in gingham assets
+/// when the files are missing or fail to parse and `key == "gingham"`.
+pub fn load_look(assets_dir: &Path, key: &str) -> Option<Arc<Assets>> {
+    let rnk = assets_dir.join(format!("{key}.rnk"));
+    let parts = assets_dir.join(format!("{key}_parts.txt"));
+    if let (Ok(layers), Ok(part_txt)) = (
+        std::fs::read_to_string(&rnk),
+        std::fs::read_to_string(&parts),
+    ) {
+        if let Some(a) = parse_assets(&layers, &part_txt) {
+            return Some(Arc::new(a));
+        }
+    }
+    if key == "gingham" {
+        return parse_assets(LAYERS_TXT, PARTS_TXT).map(Arc::new);
+    }
+    None
+}
 
 const LAYERS_TXT: &str = include_str!("../assets/rust_nukumi/gingham.rnk");
 const PARTS_TXT: &str = include_str!("../assets/rust_nukumi/gingham_parts.txt");
@@ -785,6 +820,8 @@ pub struct LipInput<'a> {
 /// Per-stage animation state for the Rust ぬくみ.
 pub struct RustNukumi {
     assets: Arc<Assets>,
+    outfit: Option<OutfitCursor>,
+    label_off: bool,
     mouth_w: [f32; MOUTH_KEYS.len()],
     open: f32,
     level: f32,
@@ -803,10 +840,28 @@ fn key_index(k: &str) -> usize {
 
 impl RustNukumi {
     pub fn new(assets: Arc<Assets>) -> Self {
+        Self::from_assets(assets, None)
+    }
+
+    /// Load the persisted (or first baked) look and take a wardrobe cursor.
+    pub fn with_wardrobe(paths: NukumiPaths) -> Option<Self> {
+        let cur = OutfitCursor::load(paths);
+        let assets = load_look(&cur.paths.assets_dir, cur.key())?;
+        Some(Self::from_assets(assets, Some(cur)))
+    }
+
+    fn from_assets(assets: Arc<Assets>, outfit: Option<OutfitCursor>) -> Self {
         let mut mouth_w = [0.0; MOUTH_KEYS.len()];
         mouth_w[0] = 1.0;
+        let label_off = outfit
+            .as_ref()
+            .map(|c| c.paths.label_off_file.exists())
+            .unwrap_or(false)
+            || !nukumi_outfit::label_env_allows();
         Self {
             assets,
+            outfit,
+            label_off,
             mouth_w,
             open: 1.0,
             level: 0.0,
@@ -814,6 +869,29 @@ impl RustNukumi {
             blink_t: -1.0,
             next_blink: 1.5,
             rng: 0x9E37_79B9,
+        }
+    }
+
+    pub fn look(&self) -> nukumi_outfit::Look {
+        self.outfit
+            .as_ref()
+            .map(|c| c.look())
+            .unwrap_or(nukumi_outfit::Look {
+                key: "gingham",
+                name: "ギンガムチェック",
+            })
+    }
+
+    /// When a new on-air script starts, advance the outfit (one step, wrap) and swap
+    /// the baked layer reference. No extra work on subsequent frames.
+    pub fn note_script(&mut self, script_id: &str) {
+        let Some(cur) = self.outfit.as_mut() else {
+            return;
+        };
+        if cur.note_script(script_id) {
+            if let Some(a) = load_look(&cur.paths.assets_dir, cur.key()) {
+                self.assets = a;
+            }
         }
     }
 
@@ -926,6 +1004,12 @@ impl RustNukumi {
         self.brow += (brow_to - self.brow) * if brow_to > self.brow { 0.25 } else { 0.06 };
 
         // Breath and a slow sway move the whole bust; parts ride the same offset.
+        if frame_idx % 30 == 0 {
+            if let Some(cur) = self.outfit.as_ref() {
+                self.label_off =
+                    cur.paths.label_off_file.exists() || !nukumi_outfit::label_env_allows();
+            }
+        }
         let ox = x + (1.6 * (t * 0.9).sin()).round() as i32;
         let oy = y + (1.2 * (t * std::f32::consts::TAU / 7.0).sin()).round() as i32;
         self.draw(buf, ox, oy, blink, self.brow);
@@ -972,11 +1056,16 @@ impl RustNukumi {
         }
 
         blit_layer(buf, &a.over, ox, oy);
+
+        if !self.label_off {
+            nukumi_outfit::draw_outfit_name(buf, ox, oy, self.look().name);
+        }
     }
 
     /// Draws one mouth key at a fixed face (for tests / contact sheets).
     pub fn draw_key(&self, buf: &mut [u8], ox: i32, oy: i32, key: &str, blink: f32, brow: f32) {
-        let mut me = Self::new(Arc::clone(&self.assets));
+        let mut me = Self::from_assets(Arc::clone(&self.assets), self.outfit.clone());
+        me.label_off = self.label_off;
         me.mouth_w = [0.0; MOUTH_KEYS.len()];
         me.mouth_w[key_index(key)] = 1.0;
         me.open = 1.0;
@@ -988,6 +1077,7 @@ impl RustNukumi {
 mod tests {
     use super::*;
     use crate::stage::FRAME_BYTES;
+    use std::path::PathBuf;
     use std::sync::Arc;
 
     fn region_sum(buf: &[u8], x0: i32, y0: i32, x1: i32, y1: i32) -> u64 {
@@ -1238,5 +1328,138 @@ mod tests {
             }
         }
         assert!(changed > 50_000, "she is visible ({changed} px)");
+    }
+
+    #[test]
+    fn script_change_swaps_outfit_layers_without_touching_the_centre_band() {
+        let baked = nukumi_outfit::baked_looks(
+            &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/rust_nukumi"),
+        );
+        if baked.len() < 2 {
+            return;
+        }
+        let work = nukumi_outfit::test_work_dir("swap");
+        let mut rn = RustNukumi::with_wardrobe(nukumi_outfit::NukumiPaths::for_tests(&work))
+            .expect("wardrobe");
+        let first = rn.look();
+        rn.note_script("shelf:script_one");
+        assert_eq!(rn.look().key, first.key);
+        let mut a = vec![8u8; FRAME_BYTES];
+        rn.draw_key(&mut a, BOX_X, BOX_Y, "-", 0.0, 0.0);
+        rn.note_script("shelf:script_two");
+        let second = rn.look();
+        assert_ne!(second.key, first.key, "second script must change the look");
+        assert_ne!(second.name, first.name);
+        let mut b = vec![8u8; FRAME_BYTES];
+        rn.draw_key(&mut b, BOX_X, BOX_Y, "-", 0.0, 0.0);
+        let mut body = 0u32;
+        for y in 0..HEIGHT {
+            for x in 0..WIDTH {
+                let d = (y * WIDTH + x) * 3;
+                if a[d..d + 3] != b[d..d + 3] {
+                    assert!(
+                        x >= 843,
+                        "outfit change spilled into the centre/left at {x},{y}"
+                    );
+                    // Chest and clothes live in the lower half of the box.
+                    if (y as i32) > BOX_Y + 300 {
+                        body += 1;
+                    }
+                }
+            }
+        }
+        assert!(
+            body > 1_000,
+            "clothes should change ({body} px below the chest line)"
+        );
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn label_kill_switch_file_hides_the_name() {
+        let work = nukumi_outfit::test_work_dir("label_off");
+        let paths = nukumi_outfit::NukumiPaths::for_tests(&work);
+        std::fs::write(&paths.label_off_file, b"").unwrap();
+        let rn = RustNukumi::with_wardrobe(paths).expect("wardrobe");
+        assert!(rn.label_off);
+        let mut buf = vec![8u8; FRAME_BYTES];
+        rn.draw_key(&mut buf, BOX_X, BOX_Y, "-", 0.0, 0.0);
+        // The chest label band should stay at the clear-buffer value if the name is hidden.
+        // (The bust itself may occupy this band; compare against a draw with the label on.)
+        let work2 = nukumi_outfit::test_work_dir("label_on");
+        let rn_on = RustNukumi::with_wardrobe(nukumi_outfit::NukumiPaths::for_tests(&work2))
+            .expect("wardrobe");
+        assert!(!rn_on.label_off);
+        let mut on = vec![8u8; FRAME_BYTES];
+        rn_on.draw_key(&mut on, BOX_X, BOX_Y, "-", 0.0, 0.0);
+        let y0 = BOX_Y + nukumi_outfit::LABEL_BASELINE_IN_BOX - 13;
+        let y1 = y0 + nukumi_outfit::GLYPH_CELL as i32 + 1;
+        let mut diff = 0u32;
+        for y in y0..y1 {
+            for x in BOX_X..BOX_X + 420 {
+                let d = ((y as usize) * WIDTH + x as usize) * 3;
+                if buf[d..d + 3] != on[d..d + 3] {
+                    diff += 1;
+                }
+            }
+        }
+        assert!(
+            diff > 20,
+            "turning the label off should change the chest band ({diff})"
+        );
+        let _ = std::fs::remove_dir_all(&work);
+        let _ = std::fs::remove_dir_all(&work2);
+    }
+
+    /// `RUST_NUKUMI_DUMP=/dir cargo test --release dump_two_script_outfits -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn dump_two_script_outfits() {
+        let Some(dir) = std::env::var_os("RUST_NUKUMI_DUMP") else {
+            return;
+        };
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let work = nukumi_outfit::test_work_dir("dump_scripts");
+        let mut world = crate::stage::StageWorld::new();
+        let rn = RustNukumi::with_wardrobe(nukumi_outfit::NukumiPaths::for_tests(&work))
+            .expect("wardrobe");
+        world.set_rust_nukumi_for_test(rn);
+
+        let render = |world: &mut crate::stage::StageWorld, script: &str| {
+            world.note_script(script);
+            let spans = vec![MouthSpan {
+                start_ms: 0,
+                end_ms: 5_000,
+                shape: "-",
+                depth: 1.0,
+            }];
+            let mut buf = vec![0u8; FRAME_BYTES];
+            for f in 0..8u64 {
+                world.set_lip(Some((Arc::new(spans.clone()), (f * 33) as u32)));
+                world.step_and_render(
+                    &mut buf,
+                    crate::fuse::AirState::Live,
+                    f,
+                    "ぬくみ",
+                    0.0,
+                    &crate::stage::SceneCue::default(),
+                    None,
+                    crate::stage::OTHER_LINE_BRAIN,
+                );
+            }
+            (buf, world.rust_nukumi_look().expect("enabled"))
+        };
+
+        let (a, look_a) = render(&mut world, "shelf:script_one");
+        let (b, look_b) = render(&mut world, "shelf:script_two");
+        println!("DUMP_LOOK_A {} {}", look_a.key, look_a.name);
+        println!("DUMP_LOOK_B {} {}", look_b.key, look_b.name);
+        for (name, buf) in [("script_a", a), ("script_b", b)] {
+            let mut out = format!("P6\n{} {}\n255\n", WIDTH, HEIGHT).into_bytes();
+            out.extend_from_slice(&buf);
+            std::fs::write(dir.join(format!("{name}.ppm")), out).unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&work);
     }
 }

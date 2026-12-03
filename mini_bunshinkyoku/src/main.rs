@@ -332,6 +332,8 @@ struct UtteranceMeta {
     fact_status: FactStatus,
     measured_ts: u64,
     english: String,
+    /// Identity of the on-air 台本 this line belongs to (see nukumi_outfit::script_id_for).
+    script_id: String,
 }
 
 impl UtteranceMeta {
@@ -346,6 +348,7 @@ impl UtteranceMeta {
             fact_status: FactStatus::None,
             measured_ts: 0,
             english: String::new(),
+            script_id: String::new(),
         }
     }
 }
@@ -1697,6 +1700,7 @@ fn synth_utterance(
         brain: brain.to_string(),
         post_pad_frames: 6,
         mouth: Arc::new(timed.mouth),
+        script_id: String::new(),
     })
 }
 
@@ -2121,6 +2125,9 @@ fn main() {
 
     mini_bunshinkyoku::interview_status::watch(cfg.work_dir.clone());
     mini_bunshinkyoku::stage::set_rust_nukumi_off_file(cfg.work_dir.join("rust_nukumi.off"));
+    mini_bunshinkyoku::rust_nukumi::set_wardrobe_paths(
+        mini_bunshinkyoku::nukumi_outfit::NukumiPaths::for_air(&cfg.repo_dir, &cfg.work_dir),
+    );
     mini_bunshinkyoku::m1_meter::start(cfg.work_dir.clone());
     let mut engine = AirEngine::spawn(cfg.target.clone(), cfg.sw_encode, cfg.realtime)
         .unwrap_or_else(|e| {
@@ -2184,6 +2191,7 @@ fn main() {
     let mut pending: VecDeque<(String, String, InputSource, &'static str, UtteranceMeta)> =
         VecDeque::new();
     let mut next_air_id = 1u64;
+    let mut llm_script_batch = 0u64;
     let mut in_flight_logs: HashMap<u64, InFlightLog> = HashMap::new();
     let mut last_aired: Option<LastAiredScene> = None;
     let cooldown = Duration::from_secs(cfg.auto_recover_sec.max(2));
@@ -2379,9 +2387,16 @@ fn main() {
                                         fb.deryou_beats_consumed += 1;
                                     }
                                 }
+                                llm_script_batch = llm_script_batch.saturating_add(1);
+                                let script_id = mini_bunshinkyoku::nukumi_outfit::script_id_for(
+                                    "llm",
+                                    &batch.meta.topic,
+                                    llm_script_batch,
+                                );
                                 for (idx, (s, r)) in batch.lines.into_iter().enumerate() {
                                     let mut m = batch.meta.clone();
                                     m.line_no = (idx + 1).min(8) as u8;
+                                    m.script_id = script_id.clone();
                                     if m.exp_id.is_empty() {
                                         m.exp_id = cur_stage.exp_id.clone();
                                     }
@@ -2407,6 +2422,11 @@ fn main() {
                                 meta.deryou_row = cur_dir.row;
                                 meta.kritik_id = cur_dir.kritik_id.clone();
                                 meta.exp_id = cur_stage.exp_id.clone();
+                                meta.script_id = mini_bunshinkyoku::nukumi_outfit::script_id_for(
+                                    "shelf",
+                                    &skit.id,
+                                    0,
+                                );
                                 for (idx, (s, r)) in skit.lines.into_iter().enumerate() {
                                     let mut m = meta.clone();
                                     m.line_no = (idx + 1).min(8) as u8;
@@ -2505,7 +2525,8 @@ fn main() {
                                 cue.clone(),
                                 mini_bunshinkyoku::stage::line_brain_model(&meta.topic),
                             ) {
-                                Ok(utt) => {
+                                Ok(mut utt) => {
+                                    utt.script_id = meta.script_id.clone();
                                     {
                                         let mut fb = feedback.lock().unwrap();
                                         fb.last_speaker = speaker.clone();
