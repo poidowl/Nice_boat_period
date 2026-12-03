@@ -145,6 +145,8 @@ run_deryou_tick() {
   [ ! -f "$live_work_dir/DERYOU_OFF" ] || return 0
   # デ量はインタビューの回答だけ。批評（deryou_kritik.py）は積まない。
   python3 "$repo_dir/mini_bunshinkyoku/scripts/deryou_interview.py" --work "$live_work_dir" || true
+  # 番組タブ: 済んだ台本にサブタイトルを付け、次の1本を積む。
+  python3 "$repo_dir/mini_bunshinkyoku/scripts/deryou_bangumi.py" || true
 }
 
 sync_live_assets() {
