@@ -7,6 +7,7 @@ pub mod interview_status;
 pub mod jsonl_io;
 pub mod kanji_kana;
 pub mod kuda;
+pub mod m1_meter;
 pub mod obs_import;
 pub mod rtmp_relay;
 pub mod rust_nukumi;
