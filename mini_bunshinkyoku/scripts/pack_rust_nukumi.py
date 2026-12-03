@@ -9,7 +9,7 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ASSETS = os.path.join(HERE, '..', 'assets', 'rust_nukumi')
-SHARDS = 4
+SHARDS = 8
 
 
 def looks():
