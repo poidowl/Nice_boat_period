@@ -560,6 +560,10 @@ pub struct StageWorld {
     bg_b: f32,
     /// World-x the viewfinder is looking at. Actors stay on their marks; this pans.
     camera_x: f32,
+    /// Lens on that same viewfinder. 1.0 holds; close pushes in, wide pulls out.
+    camera_zoom: f32,
+    /// Reused copy of the frame while the lens resamples the viewfinder.
+    zoom_scratch: Vec<u8>,
     prev_subsample: Vec<u8>,
     pub last_motion_pct: f32,
 }
@@ -590,6 +594,8 @@ impl StageWorld {
             bg_g: 22.0,
             bg_b: 36.0,
             camera_x: CROP_CENTRE_X as f32,
+            camera_zoom: ZOOM_NEUTRAL,
+            zoom_scratch: Vec::new(),
             prev_subsample: Vec::new(),
             last_motion_pct: 0.0,
         }
@@ -657,7 +663,8 @@ impl StageWorld {
         self.bg_g += (tg - self.bg_g) * 0.08;
         self.bg_b += (tb - self.bg_b) * 0.08;
 
-        // Actors hold their marks and face each other. The viewfinder pans to whoever is speaking.
+        // Actors hold their marks and face each other. The viewfinder pans to whoever is
+        // speaking. The stage blocking rides the same camera and pushes in or pulls out.
         self.nukumi_x = NUKUMI_MARK_X;
         self.nukumi_y = FACING_Y;
         self.nukumi_scale = FACING_SCALE;
@@ -672,6 +679,8 @@ impl StageWorld {
             NUKUMI_MARK_X
         };
         self.camera_x += (look_at - self.camera_x) * CAMERA_EASE;
+        let zoom_target = zoom_for_blocking(cue.blocking);
+        self.camera_zoom += (zoom_target - self.camera_zoom) * CAMERA_EASE;
         let pan = (CROP_CENTRE_X as f32 - self.camera_x).round() as i32;
 
         // 1. Render living themed background + particles + spotlight cone
@@ -759,8 +768,10 @@ impl StageWorld {
             );
         }
 
-        // The viewfinder is the centre band. Spill from the pan is covered, then the
-        // thinking columns and the HUD sit in screen space so they do not pan.
+        // The viewfinder is the centre band. Pan already slid the set; zoom resamples
+        // that picture. Spill is covered, then the thinking columns and the HUD sit in
+        // screen space so they do not pan or zoom.
+        self.apply_viewfinder_zoom(buf);
         paint_side_columns(buf);
         draw_thinking_columns(buf);
         draw_cb_lineup(buf, active_speaker, brain);
@@ -845,6 +856,33 @@ impl StageWorld {
             *slot = luma;
         }
         self.last_motion_pct = (changed as f32 * 100.0) / (n_samples.max(1) as f32);
+    }
+
+    /// Magnify or shrink the picture already framed by the pan. The face mark stays put
+    /// because the lens is centred on the viewfinder. Screen-space layers are drawn later.
+    fn apply_viewfinder_zoom(&mut self, buf: &mut [u8]) {
+        let zoom = self.camera_zoom;
+        if (zoom - ZOOM_NEUTRAL).abs() < 0.0005 {
+            return;
+        }
+        self.zoom_scratch.clear();
+        self.zoom_scratch.extend_from_slice(buf);
+        let inv = 1.0 / zoom;
+        let ax = CROP_CENTRE_X as f32;
+        let ay = FACING_Y;
+        let x0 = (CROP_CENTRE_X - CROP_HALF_W).max(0);
+        let x1 = (CROP_CENTRE_X + CROP_HALF_W).min(WIDTH as i32);
+        for y in 0..HEIGHT as i32 {
+            let sy = ay + (y as f32 - ay) * inv;
+            for x in x0..x1 {
+                let sx = ax + (x as f32 - ax) * inv;
+                let px = sample_bilinear(&self.zoom_scratch, sx, sy);
+                let d = ((y as usize) * WIDTH + (x as usize)) * 3;
+                buf[d] = px[0];
+                buf[d + 1] = px[1];
+                buf[d + 2] = px[2];
+            }
+        }
     }
 }
 
@@ -1844,9 +1882,47 @@ const GUEST_MARK_X: f32 = 640.0;
 const FACING_Y: f32 = 268.0;
 const FACING_SCALE: f32 = 0.9;
 const CAMERA_EASE: f32 = 0.07;
+/// Held lens. Close / zoom pushes the broadcast picture in; wide pulls it out.
+const ZOOM_NEUTRAL: f32 = 1.0;
+const ZOOM_PUSH: f32 = 1.65;
+const ZOOM_PULL: f32 = 0.62;
+
+fn zoom_for_blocking(blocking: StageBlocking) -> f32 {
+    match blocking {
+        StageBlocking::Close => ZOOM_PUSH,
+        StageBlocking::Wide => ZOOM_PULL,
+        StageBlocking::Standard | StageBlocking::Swap => ZOOM_NEUTRAL,
+    }
+}
 
 fn view_x(world_x: f32, camera_x: f32) -> i32 {
     (world_x + CROP_CENTRE_X as f32 - camera_x).round() as i32
+}
+
+fn sample_bilinear(src: &[u8], x: f32, y: f32) -> [u8; 3] {
+    let max_x = (WIDTH - 1) as f32;
+    let max_y = (HEIGHT - 1) as f32;
+    let x = x.clamp(0.0, max_x);
+    let y = y.clamp(0.0, max_y);
+    let x0 = x.floor() as usize;
+    let y0 = y.floor() as usize;
+    let x1 = (x0 + 1).min(WIDTH - 1);
+    let y1 = (y0 + 1).min(HEIGHT - 1);
+    let tx = x - x0 as f32;
+    let ty = y - y0 as f32;
+    let mut out = [0u8; 3];
+    for c in 0..3 {
+        let i00 = (y0 * WIDTH + x0) * 3 + c;
+        let i10 = (y0 * WIDTH + x1) * 3 + c;
+        let i01 = (y1 * WIDTH + x0) * 3 + c;
+        let i11 = (y1 * WIDTH + x1) * 3 + c;
+        let v = src[i00] as f32 * (1.0 - tx) * (1.0 - ty)
+            + src[i10] as f32 * tx * (1.0 - ty)
+            + src[i01] as f32 * (1.0 - tx) * ty
+            + src[i11] as f32 * tx * ty;
+        out[c] = v.round().clamp(0.0, 255.0) as u8;
+    }
+    out
 }
 const THINK_COL_Y0: i32 = 170;
 const THINK_COL_Y1: i32 = 496;
@@ -2275,6 +2351,173 @@ mod tests {
             cyan_r > 1500 && skin_r < 400,
             "ロボアンカ should fill the viewfinder, skin={skin_r} cyan={cyan_r}"
         );
+    }
+
+    #[test]
+    fn camera_zooms_in_and_out_on_the_same_viewfinder_as_the_pan() {
+        assert_eq!(zoom_for_blocking(StageBlocking::from_tag("zoom")), ZOOM_PUSH);
+        assert_eq!(zoom_for_blocking(StageBlocking::from_tag("close")), ZOOM_PUSH);
+        assert_eq!(zoom_for_blocking(StageBlocking::from_tag("wide")), ZOOM_PULL);
+        assert_eq!(zoom_for_blocking(StageBlocking::from_tag("std")), ZOOM_NEUTRAL);
+        assert_eq!(zoom_for_blocking(StageBlocking::Swap), ZOOM_NEUTRAL);
+
+        let plan = StagePlan {
+            blocking: "wide".into(),
+            accent_line: 2,
+            accent_blocking: "zoom".into(),
+            ..StagePlan::default()
+        };
+        let wide_cue = SceneCue::infer_with_plan_at_line("ぬくみ", "引きの絵", AirState::Live, &plan, 1);
+        let push_cue = SceneCue::infer_with_plan_at_line("ぬくみ", "寄りの絵", AirState::Live, &plan, 2);
+        assert_eq!(wide_cue.blocking, StageBlocking::Wide);
+        assert_eq!(push_cue.blocking, StageBlocking::Close);
+
+        let mut world = StageWorld::new();
+        let mut buf = vec![0u8; FRAME_BYTES];
+        assert!((world.camera_zoom - ZOOM_NEUTRAL).abs() < 0.001);
+        let neutral = SceneCue::default();
+        for frame in 0..40 {
+            world.step_and_render(
+                &mut buf,
+                AirState::Live,
+                frame,
+                "ぬくみ",
+                0.4,
+                &neutral,
+                None,
+                OTHER_LINE_BRAIN,
+            );
+        }
+        assert!((world.camera_zoom - ZOOM_NEUTRAL).abs() < 0.001);
+        assert!((world.camera_x - NUKUMI_MARK_X).abs() < 20.0);
+        let (skin_neutral, _) = band_masses(&buf);
+
+        for frame in 40..120 {
+            world.step_and_render(
+                &mut buf,
+                AirState::Live,
+                frame,
+                "ぬくみ",
+                0.4,
+                &push_cue,
+                None,
+                OTHER_LINE_BRAIN,
+            );
+        }
+        assert!(
+            (world.nukumi_x - NUKUMI_MARK_X).abs() < 0.1 && (world.robo_x - ROBO_MARK_X).abs() < 0.1,
+            "zoom must not walk the actors off their marks"
+        );
+        assert!(
+            (world.camera_x - NUKUMI_MARK_X).abs() < 20.0,
+            "pan still frames ぬくみ while the lens pushes in"
+        );
+        assert!(
+            (world.camera_zoom - ZOOM_PUSH).abs() < 0.05,
+            "stage close/zoom should push in, zoom={}",
+            world.camera_zoom
+        );
+        let (skin_in, cyan_in) = band_masses(&buf);
+        assert!(
+            skin_in > skin_neutral + skin_neutral / 2 && cyan_in < 800,
+            "push-in enlarges ぬくみ, neutral={skin_neutral} in={skin_in} cyan={cyan_in}"
+        );
+        let pinned = pinned_subtitle_pixel(&buf);
+        assert_eq!(pinned, [217, 119, 6], "subtitle bar stays put, pixel={pinned:?}");
+
+        let eased_from = world.camera_zoom;
+        world.step_and_render(
+            &mut buf,
+            AirState::Live,
+            120,
+            "ぬくみ",
+            0.4,
+            &wide_cue,
+            None,
+            OTHER_LINE_BRAIN,
+        );
+        assert!(
+            world.camera_zoom < eased_from - 0.01,
+            "the lens eases out instead of cutting"
+        );
+
+        for frame in 121..220 {
+            world.step_and_render(
+                &mut buf,
+                AirState::Live,
+                frame,
+                "ぬくみ",
+                0.4,
+                &wide_cue,
+                None,
+                OTHER_LINE_BRAIN,
+            );
+        }
+        assert!(
+            (world.camera_zoom - ZOOM_PULL).abs() < 0.05,
+            "stage wide should pull out, zoom={}",
+            world.camera_zoom
+        );
+        assert!((world.camera_x - NUKUMI_MARK_X).abs() < 20.0);
+        let (skin_out, _) = band_masses(&buf);
+        assert!(
+            skin_out + 500 < skin_neutral,
+            "pull-out shrinks ぬくみ, neutral={skin_neutral} out={skin_out}"
+        );
+        assert_eq!(pinned_subtitle_pixel(&buf), pinned, "subtitle bar does not zoom");
+        assert_side_columns_flat(&buf);
+
+        let on_nukumi = world.camera_x;
+        for frame in 220..300 {
+            world.step_and_render(
+                &mut buf,
+                AirState::Live,
+                frame,
+                "ロボアンカ",
+                0.4,
+                &wide_cue,
+                None,
+                OTHER_LINE_BRAIN,
+            );
+        }
+        assert!(
+            world.camera_x > on_nukumi + 200.0,
+            "pan still crosses to ロボアンカ while the lens stays wide"
+        );
+        assert!(
+            (world.camera_x - ROBO_MARK_X).abs() < 20.0,
+            "wide lens still settles on ロボアンカ, camera_x={}",
+            world.camera_x
+        );
+        assert!((world.camera_zoom - ZOOM_PULL).abs() < 0.05);
+        let (skin_robo, cyan_robo) = band_masses(&buf);
+        assert!(
+            skin_robo < skin_out && cyan_robo > 100,
+            "pulled-out pan leaves ぬくみ and shows ロボアンカ, skin={skin_robo} cyan={cyan_robo} was={skin_out}"
+        );
+        assert_side_columns_flat(&buf);
+    }
+
+    fn pinned_subtitle_pixel(buf: &[u8]) -> [u8; 3] {
+        let x = (CROP_CENTRE_X - CROP_HALF_W + 2) as usize;
+        let y = 560usize;
+        let i = (y * WIDTH + x) * 3;
+        [buf[i], buf[i + 1], buf[i + 2]]
+    }
+
+    fn assert_side_columns_flat(buf: &[u8]) {
+        let band_x0 = (CROP_CENTRE_X - CROP_HALF_W) as usize;
+        let band_x1 = (CROP_CENTRE_X + CROP_HALF_W) as usize;
+        for y in 150..700 {
+            for x in (0..band_x0).chain(band_x1..WIDTH) {
+                let p = (y * WIDTH + x) * 3;
+                assert_eq!(
+                    buf[p..p + 3],
+                    SIDE_FILL,
+                    "zoom spilled outside the viewfinder at ({x}, {y})"
+                );
+            }
+        }
     }
 
     fn band_masses(buf: &[u8]) -> (u32, u32) {
