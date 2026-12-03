@@ -705,4 +705,34 @@ mod tests {
         let peak = timed.pcm.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
         assert!(peak > 8_000, "clear preset PCM peak too low: {}", peak);
     }
+
+    #[test]
+    fn deryou_guest_voice_from_example_is_audible() {
+        let ex_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("work/voices.json.example");
+        let bank = VoiceBank::load_optional(&ex_path);
+        let guest = bank.options_for("デ量");
+        let hashed = default_speaker_options("デ量");
+        assert_eq!(guest.preset, KudaPreset::Clear);
+        assert_eq!(guest.hz, Some(168.0));
+        assert!(guest.flat_hz.is_none());
+        assert!(hashed.flat_hz.is_some(), "unnamed guest still uses the hash voice");
+        assert_ne!(guest.hz, hashed.hz);
+
+        let phrase = "ことばのかたちを、したかきに、つかいます。";
+        let guest_pcm = synth_utterance_timed(phrase, &guest, &[])
+            .expect("デ量 voice synth")
+            .pcm;
+        let host = bank.options_for("ロボアンカ");
+        let host_pcm = synth_utterance_timed(phrase, &host, &[])
+            .expect("ロボアンカ voice synth")
+            .pcm;
+        let peak = |pcm: &[i16]| pcm.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
+        let guest_peak = peak(&guest_pcm);
+        let host_peak = peak(&host_pcm);
+        assert!(guest_peak > 8_000, "デ量 peak too low: {guest_peak}");
+        assert!(
+            guest_peak * 3 > host_peak,
+            "デ量 peak {guest_peak} is far below ロボアンカ {host_peak}"
+        );
+    }
 }

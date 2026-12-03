@@ -2943,12 +2943,13 @@ def call_deryou_direct_http(
     system_zh: str,
     request_text: str,
     timeout_sec: int = 180,
+    max_tokens: int = 900,
 ) -> str:
     payload = json.dumps(
         {
             "model": model,
             "temperature": 0.7,
-            "max_tokens": 900,
+            "max_tokens": max_tokens,
             "reasoning_effort": "none",
             "frequency_penalty": 0.4,
             "messages": [
