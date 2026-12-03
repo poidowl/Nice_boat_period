@@ -420,6 +420,7 @@ impl AirEngine {
                     overlay.as_deref(),
                     &brain,
                 );
+                crate::interview_status::draw(&mut frame_buf);
                 if frame_idx % 8 == 0 {
                     if let Ok(mut st) = shared_bg.lock() {
                         st.last_motion_pct = stage_world.last_motion_pct;

@@ -2099,6 +2099,7 @@ fn main() {
         let _ = yosouya_tx.try_send(());
     }
 
+    mini_bunshinkyoku::interview_status::watch(cfg.work_dir.clone());
     let mut engine = AirEngine::spawn(cfg.target.clone(), cfg.sw_encode, cfg.realtime)
         .unwrap_or_else(|e| {
             eprintln!("[mini_bunshinkyoku] failed to start AirEngine: {}", e);
