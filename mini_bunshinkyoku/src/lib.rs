@@ -9,3 +9,4 @@ pub mod obs_import;
 pub mod rtmp_relay;
 pub mod shelf;
 pub mod stage;
+pub mod workshop;

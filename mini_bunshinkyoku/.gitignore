@@ -21,4 +21,5 @@ work/mimi_kansa.jsonl
 work/*.jsonl.1
 work/*.tmp
 work/mimi_spool/
+work/shelf/kobo_*.txt
 *service_account*.json
