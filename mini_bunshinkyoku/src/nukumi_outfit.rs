@@ -1,4 +1,4 @@
-//! Canvasぬくみ outfit catalog, rotation, and the chest-name label for Rust ぬくみ.
+//! Canvasぬくみ outfit catalog, rotation, and the outfit-name subtitle for Rust ぬくみ.
 //!
 //! Look keys and names come from `assets/rust_nukumi/looks.txt`, copied from Canvasぬくみ's
 //! `LOOKS` object (`nukumi_opus.html`) in `Object.keys` order. Names are used exactly;
@@ -20,7 +20,7 @@ const LOOKS_TXT: &str = include_str!("../assets/rust_nukumi/looks.txt");
 const GLYPH_HEX: &str = include_str!("../assets/rust_nukumi/outfit_glyphs.hex");
 
 /// Coverage cell size used by `scripts/bake_outfit_glyphs.py`.
-pub const GLYPH_CELL: usize = 16;
+pub const GLYPH_CELL: usize = 24;
 
 /// Look key + Japanese name, in Canvasぬくみ's `LOOKS` insertion order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,7 +36,7 @@ pub struct NukumiPaths {
     pub assets_dir: PathBuf,
     /// Small persistence file (`look=...` / `script=...`).
     pub state_file: PathBuf,
-    /// Kill switch for the chest name only (`<work>/rust_nukumi_label.off`).
+    /// Kill switch for the outfit-name caption only (`<work>/rust_nukumi_label.off`).
     pub label_off_file: PathBuf,
     /// Kill switch that freezes the current outfit (`<work>/rust_nukumi_rotate.off`).
     pub rotate_off_file: PathBuf,
@@ -110,7 +110,7 @@ pub fn rotate_env_allows() -> bool {
     env_allows("RUST_NUKUMI_ROTATE")
 }
 
-/// One `wardrobe_N.rnp` shard: a text header plus concatenated baked files.
+/// One `wardrobe_N.rnpz` shard: zlib of a text header plus concatenated baked files.
 struct PackShard {
     data: Vec<u8>,
     files: HashMap<String, (usize, usize)>,
@@ -127,8 +127,10 @@ impl PackShard {
 }
 
 fn parse_pack(data: Vec<u8>) -> Option<PackShard> {
-    if !data.starts_with(b"RNKPACK1
-") {
+    if !data.starts_with(
+        b"RNKPACK1
+",
+    ) {
         return None;
     }
     let marker = b"
@@ -161,31 +163,111 @@ struct PackCache {
     shards: Vec<Arc<PackShard>>,
 }
 
+/// Gather bytes for one wardrobe shard: a single `wardrobe_N.rnpz` / `.rnp`,
+/// or `wardrobe_N.rnpz.00` + `.01` + … concatenated in order.
+fn read_shard_bytes(assets_dir: &Path) -> Vec<Vec<u8>> {
+    let Ok(rd) = std::fs::read_dir(assets_dir) else {
+        return Vec::new();
+    };
+    let mut complete: Vec<PathBuf> = Vec::new();
+    let mut parts: HashMap<String, Vec<(u32, PathBuf)>> = HashMap::new();
+    let mut raw: Vec<PathBuf> = Vec::new();
+    for e in rd.flatten() {
+        let p = e.path();
+        let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let Some(rest) = name.strip_prefix("wardrobe_") else {
+            continue;
+        };
+        if let Some((stem, part)) = rest.split_once(".rnpz.") {
+            if let Ok(n) = part.parse::<u32>() {
+                parts.entry(stem.to_string()).or_default().push((n, p));
+            }
+            continue;
+        }
+        if rest.ends_with(".rnpz") {
+            complete.push(p);
+            continue;
+        }
+        if rest.ends_with(".rnp") && !rest.contains(".rnpz") {
+            raw.push(p);
+        }
+    }
+    let mut out = Vec::new();
+    complete.sort();
+    for p in &complete {
+        if let Ok(bytes) = std::fs::read(p) {
+            out.push(bytes);
+        }
+        if let Some(stem) = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| n.strip_prefix("wardrobe_"))
+            .and_then(|n| n.strip_suffix(".rnpz"))
+        {
+            parts.remove(stem);
+        }
+    }
+    let mut keys: Vec<_> = parts.keys().cloned().collect();
+    keys.sort();
+    for k in keys {
+        if let Some(mut list) = parts.remove(&k) {
+            list.sort_by_key(|(n, _)| *n);
+            let mut bytes = Vec::new();
+            let mut ok = true;
+            for (_, p) in list {
+                match std::fs::read(&p) {
+                    Ok(b) => bytes.extend_from_slice(&b),
+                    Err(_) => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok && !bytes.is_empty() {
+                out.push(bytes);
+            }
+        }
+    }
+    // Uncompressed `.rnp` is only for local bakes when no zlib shard is present.
+    if complete.is_empty() && out.is_empty() {
+        raw.sort();
+        for p in raw {
+            if let Ok(bytes) = std::fs::read(&p) {
+                out.push(bytes);
+            }
+        }
+    }
+    out
+}
+
+/// Decode one shard payload: zlib if it looks like zlib, otherwise raw RNKPACK1.
+fn decode_shard(bytes: Vec<u8>) -> Option<PackShard> {
+    if bytes.len() >= 2
+        && bytes[0] == 0x78
+        && (bytes[1] == 0x01 || bytes[1] == 0x9c || bytes[1] == 0xda)
+    {
+        let inflated = crate::inflate::zlib_inflate(&bytes)?;
+        return parse_pack(inflated);
+    }
+    parse_pack(bytes)
+}
+
 fn pack_shards(assets_dir: &Path) -> Vec<Arc<PackShard>> {
     static CACHE: Mutex<Option<PackCache>> = Mutex::new(None);
-    let mut guard = CACHE.lock().unwrap();
+    let mut guard = match CACHE.lock() {
+        Ok(g) => g,
+        Err(_) => return Vec::new(),
+    };
     if let Some(c) = guard.as_ref() {
         if c.dir == assets_dir {
             return c.shards.clone();
         }
     }
-    let mut paths: Vec<PathBuf> = Vec::new();
-    if let Ok(rd) = std::fs::read_dir(assets_dir) {
-        for e in rd.flatten() {
-            let p = e.path();
-            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if name.starts_with("wardrobe_") && name.ends_with(".rnp") {
-                paths.push(p);
-            }
-        }
-    }
-    paths.sort();
     let mut shards = Vec::new();
-    for p in paths {
-        if let Ok(bytes) = std::fs::read(&p) {
-            if let Some(s) = parse_pack(bytes) {
-                shards.push(Arc::new(s));
-            }
+    for bytes in read_shard_bytes(assets_dir) {
+        // Corrupt or truncated shards are skipped; the compiled-in gingham remains.
+        if let Some(s) = decode_shard(bytes) {
+            shards.push(Arc::new(s));
         }
     }
     let out = shards.clone();
@@ -416,15 +498,20 @@ pub fn label_width(name: &str) -> i32 {
         .sum()
 }
 
-/// Baseline of the name, in ぬくみ-box coordinates (0 = top of the 420x570 box).
+/// Top of the subtitle band, in ぬくみ-box coordinates (0 = top of the 420x570 box).
 ///
-/// The mouth sits below y≈200 in the box (see rust_nukumi tests). The chest is further
-/// down; 378 places the 16px type on the clothing, clear of the face and mouth, and
-/// still inside the 570-tall box.
-pub const LABEL_BASELINE_IN_BOX: i32 = 378;
+/// The face and mouth sit in the upper half (mouth below y≈200, face ends around y 290).
+/// ぬくみ's hands and the paper occupy roughly y 450..570. The band sits on the hands
+/// (it may overlap them) and stays clear of the face and mouth.
+pub const LABEL_BAND_Y_IN_BOX: i32 = 508;
+pub const LABEL_BAND_H: i32 = 48;
+/// Bake baseline inside each 24px glyph cell (`scripts/bake_outfit_glyphs.py`).
+pub const GLYPH_BASELINE: i32 = 20;
 
-const LABEL_FG: [u8; 3] = [250, 246, 236];
-const LABEL_SHADOW: [u8; 3] = [20, 16, 12];
+const LABEL_FG: [u8; 3] = [255, 255, 255];
+const LABEL_OUTLINE: [u8; 3] = [10, 10, 14];
+const LABEL_BAND: [u8; 3] = [12, 14, 22];
+const LABEL_BAND_A: u8 = 230;
 
 fn blend_px(buf: &mut [u8], x: i32, y: i32, c: [u8; 3], a: u8) {
     if x < 0 || y < 0 || x >= WIDTH as i32 || y >= HEIGHT as i32 || a == 0 {
@@ -450,8 +537,9 @@ fn draw_glyph(buf: &mut [u8], i: usize, x: i32, y: i32, c: [u8; 3], a_scale: u8)
     }
 }
 
-/// Draws the outfit name at chest height, centred in the ぬくみ box, clamped to x 851..1271.
-/// Returns the label's top-left and size `(x, y, w, h)` in screen pixels, or `None` if empty.
+/// Draws a prominent subtitle-style caption of the outfit name over ぬくみ's hands.
+/// A solid dark band plus a dark outline around white type, clamped to x 851..1271.
+/// Returns the band rectangle `(x, y, w, h)` in screen pixels, or `None` if empty.
 pub fn draw_outfit_name(
     buf: &mut [u8],
     box_x: i32,
@@ -461,28 +549,52 @@ pub fn draw_outfit_name(
     if name.is_empty() {
         return None;
     }
-    let w = label_width(name);
     let box_w = 420;
-    let mut x = box_x + (box_w - w) / 2;
-    let min_x = box_x + 4;
-    let max_x = box_x + box_w - 4 - w;
-    if w > box_w - 8 {
-        x = min_x;
-    } else {
-        x = x.clamp(min_x, max_x.max(min_x));
+    let col0 = crate::rust_nukumi::BOX_X;
+    let col1 = col0 + box_w;
+    let band_x = box_x.max(col0) + 6;
+    let band_w = (box_x + box_w - 6).min(col1) - band_x;
+    if band_w <= 0 {
+        return None;
     }
-    // Keep every glyph inside the Rust ぬくみ column (x 851..1271).
-    x = x.max(crate::rust_nukumi::BOX_X);
-    if x + w > crate::rust_nukumi::BOX_X + box_w {
-        x = crate::rust_nukumi::BOX_X + box_w - w;
+    let band_y = box_y + LABEL_BAND_Y_IN_BOX;
+    let band_h = LABEL_BAND_H;
+    // Solid caption band first, so the type stays readable over any shirt or hands.
+    for yy in 0..band_h {
+        for xx in 0..band_w {
+            blend_px(buf, band_x + xx, band_y + yy, LABEL_BAND, LABEL_BAND_A);
+        }
     }
-    let y = box_y + LABEL_BASELINE_IN_BOX - 13; // 13 = bake baseline
-                                                // Shadow first, then the cream type, so it stays readable on any shirt.
-    let mut cx = x;
-    for ch in name.chars() {
-        if let Some(i) = glyph_index(ch) {
-            draw_glyph(buf, i, cx + 1, y + 1, LABEL_SHADOW, 220);
-            cx += glyph_advance(i);
+    let text_w = label_width(name);
+    let mut x = band_x + (band_w - text_w) / 2;
+    x = x.clamp(band_x + 2, (band_x + band_w - 2 - text_w).max(band_x + 2));
+    let y = band_y + (band_h - GLYPH_CELL as i32) / 2;
+    // Dark outline (8-neighbour, plus a 2px cross) then white type.
+    const OFF: [(i32, i32); 16] = [
+        (-1, 0),
+        (1, 0),
+        (0, -1),
+        (0, 1),
+        (-1, -1),
+        (1, -1),
+        (-1, 1),
+        (1, 1),
+        (-2, 0),
+        (2, 0),
+        (0, -2),
+        (0, 2),
+        (-2, -1),
+        (2, -1),
+        (-2, 1),
+        (2, 1),
+    ];
+    for (dx, dy) in OFF {
+        let mut cx = x;
+        for ch in name.chars() {
+            if let Some(i) = glyph_index(ch) {
+                draw_glyph(buf, i, cx + dx, y + dy, LABEL_OUTLINE, 255);
+                cx += glyph_advance(i);
+            }
         }
     }
     let mut cx = x;
@@ -492,7 +604,7 @@ pub fn draw_outfit_name(
             cx += glyph_advance(i);
         }
     }
-    Some((x, y, w, GLYPH_CELL as i32 + 1))
+    Some((band_x, band_y, band_w, band_h))
 }
 
 /// Unique work-dir for tests (std-only; no tempfile crate).
@@ -521,14 +633,31 @@ mod tests {
         for e in std::fs::read_dir(&src).unwrap().flatten() {
             let p = e.path();
             let name = p.file_name().unwrap().to_string_lossy();
-            if name.ends_with(".rnp") || name == "looks.txt" {
+            if name.contains(".rnpz") || name.ends_with(".rnp") || name == "looks.txt" {
                 std::fs::copy(&p, work.join(name.as_ref())).unwrap();
             }
         }
         assert!(!work.join("itsumo.rnk").is_file());
         assert!(look_is_baked(&work, "itsumo"));
         assert!(look_is_baked(&work, "april"));
+        assert!(crate::rust_nukumi::load_look(&work, "itsumo").is_some());
+        assert!(crate::rust_nukumi::load_look(&work, "april").is_some());
         assert_eq!(baked_looks(&work).len(), 64);
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn missing_or_corrupt_pack_falls_back_to_gingham_without_panic() {
+        let work = test_work_dir("corrupt_pack");
+        std::fs::write(work.join("wardrobe_0.rnpz"), b"this is not zlib").unwrap();
+        std::fs::write(work.join("wardrobe_1.rnpz"), [0x78, 0xda]).unwrap();
+        assert!(!look_is_baked(&work, "itsumo"));
+        assert!(look_is_baked(&work, "gingham"));
+        let baked = baked_looks(&work);
+        assert_eq!(baked.len(), 1);
+        assert_eq!(baked[0].key, "gingham");
+        assert!(crate::rust_nukumi::load_look(&work, "itsumo").is_none());
+        assert!(crate::rust_nukumi::load_look(&work, "gingham").is_some());
         let _ = std::fs::remove_dir_all(&work);
     }
 
@@ -538,7 +667,7 @@ mod tests {
         let shards = pack_shards(&dir);
         assert!(
             !shards.is_empty() || dir.join("itsumo.rnk").is_file(),
-            "need wardrobe_*.rnp or loose baked looks"
+            "need wardrobe_*.rnpz / wardrobe_*.rnp or loose baked looks"
         );
         for look in looks() {
             assert!(
@@ -690,7 +819,7 @@ mod tests {
     }
 
     #[test]
-    fn label_sits_on_the_chest_inside_the_nukumi_box() {
+    fn label_sits_on_the_hands_as_a_subtitle_band() {
         let mut buf = vec![40u8; WIDTH * HEIGHT * 3];
         let name = "ギンガムチェック";
         let (x, y, w, h) = draw_outfit_name(
@@ -703,21 +832,32 @@ mod tests {
         assert!(x >= crate::rust_nukumi::BOX_X);
         assert!(x + w <= crate::rust_nukumi::BOX_X + 420);
         assert!(
-            y >= crate::rust_nukumi::BOX_Y + 300,
-            "must sit below the face/mouth, got y={y}"
+            y >= crate::rust_nukumi::BOX_Y + 450,
+            "must sit on the hands, not the collar, got y={y}"
         );
         assert!(y + h <= crate::rust_nukumi::BOX_Y + 570);
-        // The cream type actually painted something in that rectangle.
+        // White type on the dark band should actually paint something in that rectangle.
         let mut lit = 0u32;
+        let mut dark = 0u32;
         for yy in y..y + h {
             for xx in x..x + w {
                 let i = ((yy as usize) * WIDTH + xx as usize) * 3;
-                if buf[i] > 80 {
+                if buf[i] > 200 && buf[i + 1] > 200 && buf[i + 2] > 200 {
                     lit += 1;
+                }
+                if buf[i] < 40 && buf[i + 1] < 40 && buf[i + 2] < 50 {
+                    dark += 1;
                 }
             }
         }
-        assert!(lit > 40, "name should be visible ({lit} lit px)");
+        assert!(
+            lit > 40,
+            "name should be visible as white type ({lit} lit px)"
+        );
+        assert!(
+            dark > 200,
+            "subtitle band should be a solid dark caption ({dark} dark px)"
+        );
         // Nothing in the face/mouth band (box y 0..280) should have been touched.
         let face_y1 = crate::rust_nukumi::BOX_Y + 280;
         for yy in crate::rust_nukumi::BOX_Y..face_y1 {

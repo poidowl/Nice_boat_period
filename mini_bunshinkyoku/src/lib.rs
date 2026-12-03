@@ -3,6 +3,7 @@ pub mod audio;
 pub mod factcheck;
 pub mod flash;
 pub mod fuse;
+pub mod inflate;
 pub mod interview_status;
 pub mod jsonl_io;
 pub mod kanji_kana;

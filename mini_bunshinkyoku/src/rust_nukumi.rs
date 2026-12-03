@@ -1383,16 +1383,16 @@ mod tests {
         assert!(rn.label_off);
         let mut buf = vec![8u8; FRAME_BYTES];
         rn.draw_key(&mut buf, BOX_X, BOX_Y, "-", 0.0, 0.0);
-        // The chest label band should stay at the clear-buffer value if the name is hidden.
-        // (The bust itself may occupy this band; compare against a draw with the label on.)
+        // The hand caption band should stay at the clear-buffer value if the name is hidden.
+        // (The hands themselves may occupy this band; compare against a draw with the label on.)
         let work2 = nukumi_outfit::test_work_dir("label_on");
         let rn_on = RustNukumi::with_wardrobe(nukumi_outfit::NukumiPaths::for_tests(&work2))
             .expect("wardrobe");
         assert!(!rn_on.label_off);
         let mut on = vec![8u8; FRAME_BYTES];
         rn_on.draw_key(&mut on, BOX_X, BOX_Y, "-", 0.0, 0.0);
-        let y0 = BOX_Y + nukumi_outfit::LABEL_BASELINE_IN_BOX - 13;
-        let y1 = y0 + nukumi_outfit::GLYPH_CELL as i32 + 1;
+        let y0 = BOX_Y + nukumi_outfit::LABEL_BAND_Y_IN_BOX;
+        let y1 = y0 + nukumi_outfit::LABEL_BAND_H;
         let mut diff = 0u32;
         for y in y0..y1 {
             for x in BOX_X..BOX_X + 420 {
@@ -1404,7 +1404,7 @@ mod tests {
         }
         assert!(
             diff > 20,
-            "turning the label off should change the chest band ({diff})"
+            "turning the label off should change the hand caption band ({diff})"
         );
         let _ = std::fs::remove_dir_all(&work);
         let _ = std::fs::remove_dir_all(&work2);
