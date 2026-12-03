@@ -18,7 +18,9 @@ use crate::audio::{chunk_mouth_open, SAMPLE_RATE};
 use crate::fuse::AirState;
 use crate::obs_import::RtmpEndpoint;
 use crate::rtmp_relay::LocalRtmpRelay;
-use crate::stage::{SceneCue, StageWorld, SubtitleOverlay, FPS, FRAME_BYTES, HEIGHT, WIDTH};
+use crate::stage::{
+    SceneCue, StageWorld, SubtitleOverlay, FPS, FRAME_BYTES, HEIGHT, OTHER_LINE_BRAIN, WIDTH,
+};
 
 pub const SAMPLES_PER_FRAME: usize = (SAMPLE_RATE / FPS) as usize; // 800 samples @ 24 kHz / 30 fps
 const FFMPEG_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
@@ -94,6 +96,7 @@ pub struct Utterance {
     pub overlay: Option<Arc<SubtitleOverlay>>,
     pub flash: Vec<FlashFrame>,
     pub cue: SceneCue,
+    pub brain: String,
     pub post_pad_frames: u32,
 }
 
@@ -315,13 +318,29 @@ impl AirEngine {
             let start_clock = Instant::now();
 
             loop {
-                let (state, speaker, mouth, cue, overlay, should_stop) = {
+                let (state, speaker, mouth, cue, overlay, brain, should_stop) = {
                     let mut st = shared_bg.lock().unwrap();
                     if st.stop_stream {
-                        (st.mode, String::new(), 0.0, SceneCue::default(), None, true)
+                        (
+                            st.mode,
+                            String::new(),
+                            0.0,
+                            SceneCue::default(),
+                            None,
+                            String::new(),
+                            true,
+                        )
                     } else if st.mode == AirState::NiceBoat {
                         pcm_chunk.fill(0);
-                        (AirState::NiceBoat, String::new(), 0.0, SceneCue::default(), None, false)
+                        (
+                            AirState::NiceBoat,
+                            String::new(),
+                            0.0,
+                            SceneCue::default(),
+                            None,
+                            String::new(),
+                            false,
+                        )
                     } else {
                         if st.current.is_none() {
                             if let Some(next_utt) = st.queue.pop_front() {
@@ -362,6 +381,7 @@ impl AirEngine {
                                 m,
                                 active.utt.cue.clone(),
                                 active.utt.overlay_at(frame_cursor),
+                                active.utt.brain.clone(),
                                 false,
                             );
                             if active.sample_cursor >= active.utt.samples.len()
@@ -378,6 +398,7 @@ impl AirEngine {
                                 0.0,
                                 SceneCue::default(),
                                 None,
+                                OTHER_LINE_BRAIN.to_string(),
                                 false,
                             )
                         }
@@ -397,6 +418,7 @@ impl AirEngine {
                     mouth,
                     &cue,
                     overlay.as_deref(),
+                    &brain,
                 );
                 if frame_idx % 8 == 0 {
                     if let Ok(mut st) = shared_bg.lock() {
@@ -642,6 +664,7 @@ mod tests {
                 FlashFrame { start_sample: 5_000, overlay: card(2) },
             ],
             cue: SceneCue::default(),
+            brain: String::new(),
             post_pad_frames: 0,
         };
         assert!(utt.overlay_at(0).is_none());
@@ -660,6 +683,7 @@ mod tests {
             overlay: Some(card(7)),
             flash: Vec::new(),
             cue: SceneCue::default(),
+            brain: String::new(),
             post_pad_frames: 0,
         };
         assert_eq!(utt.overlay_at(123).unwrap().rgb[0], 7);

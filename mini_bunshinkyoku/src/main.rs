@@ -377,21 +377,6 @@ fn format_scene_id(seq: u64) -> String {
 }
 
 /// Restores monotonic `scene_seq` across restarts from trailing 32 KB of `work/air_log.jsonl`.
-fn load_character_brains(work_dir: &Path) -> Vec<(String, String)> {
-    let Ok(raw) = fs::read_to_string(work_dir.join("brains.txt")) else {
-        return Vec::new();
-    };
-    raw.lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
-        .filter_map(|l| {
-            let (spk, brain) = l.split_once('=')?;
-            let (spk, brain) = (spk.trim(), brain.trim());
-            (!spk.is_empty() && !brain.is_empty()).then(|| (spk.to_string(), brain.to_string()))
-        })
-        .collect()
-}
-
 fn load_last_scene_seq(work_dir: &Path) -> u64 {
     let lines = read_jsonl_tail_with_backup(&work_dir.join("air_log.jsonl"), 32 * 1024);
     let mut max_seq = 0u64;
@@ -1656,6 +1641,7 @@ fn synth_utterance(
     beep_readings: &[&'static str],
     english: &str,
     cue: SceneCue,
+    brain: &str,
 ) -> Result<Utterance, String> {
     let opts = voices.options_for_with_gene(speaker, &cue.gene_spec);
     let timed = synth_utterance_timed(spoken_kana, &opts, beep_readings)?;
@@ -1706,6 +1692,7 @@ fn synth_utterance(
         overlay,
         flash: flash_frames,
         cue,
+        brain: brain.to_string(),
         post_pad_frames: 6,
     })
 }
@@ -2104,7 +2091,6 @@ fn main() {
         }
     };
     let _ = fs::create_dir_all(&cfg.work_dir);
-    mini_bunshinkyoku::stage::set_character_brains(load_character_brains(&cfg.work_dir));
     let mut scene_seq = load_last_scene_seq(&cfg.work_dir);
     let yosouya_tx = spawn_yosouya_trigger(cfg.repo_dir.clone(), cfg.work_dir.clone());
     let mimi_tx = spawn_mimi_kansa_trigger(cfg.repo_dir.clone(), cfg.work_dir.clone());
@@ -2489,6 +2475,7 @@ fn main() {
                                 &beep_readings,
                                 &meta.english,
                                 cue.clone(),
+                                mini_bunshinkyoku::stage::line_brain_model(&meta.topic),
                             ) {
                                 Ok(utt) => {
                                     {
