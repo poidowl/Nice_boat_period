@@ -43,6 +43,12 @@ fn read_caption(path: &Path) -> u8 {
     }
 }
 
+/// Pick the caption without the watcher thread (stage tests and sample renders).
+#[cfg(test)]
+pub(crate) fn set_caption_for_test(index: u8) {
+    CAPTION.store(index, Ordering::Relaxed);
+}
+
 pub fn watch(work_dir: PathBuf) {
     // A failed/missing observer leaves the default caption in place.
     let _ = thread::Builder::new()
@@ -73,15 +79,14 @@ pub fn watch(work_dir: PathBuf) {
 }
 
 pub(crate) fn draw(buf: &mut [u8]) {
-    use crate::stage::{HEIGHT, WIDTH};
+    use crate::stage::{BADGE_X, BADGE_Y, WIDTH};
     let index = usize::from(CAPTION.load(Ordering::Relaxed));
     let width = WIDTHS[index];
     let mask = &MASKS[index * 960..][..960];
-    // Vertical crop is x in 437..843 (stage CROP_CENTRE_X ± CROP_HALF_W).
-    // Sit on the bottom of that window instead of the full frame's bottom-right.
-    let box_w = width + 12;
-    let x0 = 843 - box_w;
-    let y0 = HEIGHT - 48;
+    // Left column, directly under the LLM panel (P: 「C.B.の下でいいね」). That is outside the
+    // vertical crop and leaves the centre-bottom subtitle card, with its footnote, uncovered.
+    let x0 = BADGE_X as usize;
+    let y0 = BADGE_Y as usize;
     for y in 0..32 {
         for x in 0..width + 12 {
             let ink = x >= 6
@@ -122,28 +127,48 @@ mod tests {
     }
 
     #[test]
-    fn progress_caption_sits_inside_the_vertical_crop() {
-        use crate::stage::{HEIGHT, WIDTH};
-        const CROP_LEFT: usize = 437;
-        const CROP_RIGHT: usize = 843;
+    fn progress_caption_sits_under_the_llm_panel_clear_of_crop_card_and_meter() {
+        use crate::m1_meter::{METER_H, METER_W, METER_X, METER_Y};
+        use crate::stage::{
+            BADGE_H, BADGE_X, BADGE_Y, CROP_CENTRE_X, CROP_HALF_W, HEIGHT, LLM_PANEL_H,
+            LLM_PANEL_W, LLM_PANEL_X, LLM_PANEL_Y, WIDTH,
+        };
+        let crop_left = (CROP_CENTRE_X - CROP_HALF_W) as usize;
         for index in 0..4u8 {
             CAPTION.store(index, Ordering::Relaxed);
             let mut buf = vec![0u8; WIDTH * HEIGHT * 3];
             draw(&mut buf);
+            // Bounding box of everything the badge painted.
+            let (mut x_min, mut y_min, mut x_max, mut y_max) = (usize::MAX, usize::MAX, 0, 0);
+            for y in 0..HEIGHT {
+                for x in 0..WIDTH {
+                    if buf[(y * WIDTH + x) * 3..][..3] != [0, 0, 0] {
+                        x_min = x_min.min(x);
+                        x_max = x_max.max(x + 1);
+                        y_min = y_min.min(y);
+                        y_max = y_max.max(y + 1);
+                    }
+                }
+            }
             let box_w = WIDTHS[index as usize] + 12;
-            let x0 = CROP_RIGHT - box_w;
-            let y0 = HEIGHT - 48;
-            assert!(x0 >= CROP_LEFT, "badge {index} starts at {x0}");
-            assert!(x0 + box_w <= CROP_RIGHT);
-            let at = |x: usize| -> [u8; 3] {
-                let p = (y0 * WIDTH + x) * 3;
-                [buf[p], buf[p + 1], buf[p + 2]]
-            };
-            assert_eq!(at(x0), [15, 23, 42]);
-            let right = at(x0 + box_w - 1);
-            assert!(right == [15, 23, 42] || right == [241, 245, 249], "{right:?}");
-            assert_eq!(at(x0 + box_w), [0, 0, 0]);
-            assert_eq!(at(x0 - 1), [0, 0, 0]);
+            assert_eq!((x_min, y_min), (BADGE_X as usize, BADGE_Y as usize), "badge {index}");
+            assert_eq!((x_max - x_min, y_max - y_min), (box_w, BADGE_H as usize));
+            // Left column, entirely outside the vertical crop (and so outside the subtitle card
+            // y 526..678 that holds the tsukkomi footnote).
+            assert!(x_max <= crop_left, "badge {index} enters the crop: x_max={x_max}");
+            // Directly under the LLM panel, not touching it.
+            assert!(y_min >= (LLM_PANEL_Y + LLM_PANEL_H) as usize);
+            assert!(y_min <= (LLM_PANEL_Y + LLM_PANEL_H) as usize + 12, "gap too big: {y_min}");
+            assert!(x_min >= LLM_PANEL_X as usize && x_max <= (LLM_PANEL_X + LLM_PANEL_W) as usize + 12);
+            // Clear of the M1 meter.
+            let meter_hit = x_min < (METER_X + METER_W) as usize
+                && x_max > METER_X as usize
+                && y_min < (METER_Y + METER_H) as usize
+                && y_max > METER_Y as usize;
+            assert!(!meter_hit, "badge {index} overlaps the M1 meter");
+            assert!(y_max < METER_Y as usize);
+            // The ink is drawn: a solid box with light glyph pixels.
+            assert_eq!(buf[(y_min * WIDTH + x_min) * 3..][..3], [15, 23, 42]);
         }
         CAPTION.store(0, Ordering::Relaxed);
     }
