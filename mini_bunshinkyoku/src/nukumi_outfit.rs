@@ -9,8 +9,9 @@
 //! The index (look key + last script id) is persisted in a small work-dir file so a restart
 //! does not always jump back to the first outfit.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::stage::{HEIGHT, WIDTH};
@@ -109,13 +110,121 @@ pub fn rotate_env_allows() -> bool {
     env_allows("RUST_NUKUMI_ROTATE")
 }
 
-/// Whether `<key>.rnk` and `<key>_parts.txt` are present, or the look is the compiled-in gingham.
+/// One `wardrobe_N.rnp` shard: a text header plus concatenated baked files.
+struct PackShard {
+    data: Vec<u8>,
+    files: HashMap<String, (usize, usize)>,
+}
+
+impl PackShard {
+    fn get(&self, name: &str) -> Option<&[u8]> {
+        let &(off, n) = self.files.get(name)?;
+        self.data.get(off..off + n)
+    }
+    fn contains(&self, name: &str) -> bool {
+        self.files.contains_key(name)
+    }
+}
+
+fn parse_pack(data: Vec<u8>) -> Option<PackShard> {
+    if !data.starts_with(b"RNKPACK1
+") {
+        return None;
+    }
+    let marker = b"
+END
+";
+    let pos = data.windows(marker.len()).position(|w| w == marker)?;
+    let header = std::str::from_utf8(&data[..=pos]).ok()?;
+    let mut off = pos + marker.len();
+    let mut files = HashMap::new();
+    for line in header.lines().skip(1) {
+        if line == "END" {
+            break;
+        }
+        let (name, n) = line.rsplit_once(' ')?;
+        let n: usize = n.parse().ok()?;
+        if off.checked_add(n)? > data.len() {
+            return None;
+        }
+        files.insert(name.to_string(), (off, n));
+        off += n;
+    }
+    if off != data.len() {
+        return None;
+    }
+    Some(PackShard { data, files })
+}
+
+struct PackCache {
+    dir: PathBuf,
+    shards: Vec<Arc<PackShard>>,
+}
+
+fn pack_shards(assets_dir: &Path) -> Vec<Arc<PackShard>> {
+    static CACHE: Mutex<Option<PackCache>> = Mutex::new(None);
+    let mut guard = CACHE.lock().unwrap();
+    if let Some(c) = guard.as_ref() {
+        if c.dir == assets_dir {
+            return c.shards.clone();
+        }
+    }
+    let mut paths: Vec<PathBuf> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(assets_dir) {
+        for e in rd.flatten() {
+            let p = e.path();
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if name.starts_with("wardrobe_") && name.ends_with(".rnp") {
+                paths.push(p);
+            }
+        }
+    }
+    paths.sort();
+    let mut shards = Vec::new();
+    for p in paths {
+        if let Ok(bytes) = std::fs::read(&p) {
+            if let Some(s) = parse_pack(bytes) {
+                shards.push(Arc::new(s));
+            }
+        }
+    }
+    let out = shards.clone();
+    *guard = Some(PackCache {
+        dir: assets_dir.to_path_buf(),
+        shards,
+    });
+    out
+}
+
+/// Bytes of `<name>` from a loose file or a wardrobe pack shard.
+pub fn outfit_file(assets_dir: &Path, name: &str) -> Option<Vec<u8>> {
+    let path = assets_dir.join(name);
+    if path.is_file() {
+        return std::fs::read(path).ok();
+    }
+    for shard in pack_shards(assets_dir) {
+        if let Some(b) = shard.get(name) {
+            return Some(b.to_vec());
+        }
+    }
+    None
+}
+
+/// Whether `<name>` is a loose file or inside a wardrobe pack.
+pub fn outfit_file_exists(assets_dir: &Path, name: &str) -> bool {
+    if assets_dir.join(name).is_file() {
+        return true;
+    }
+    pack_shards(assets_dir).iter().any(|s| s.contains(name))
+}
+
+/// Whether `<key>.rnk` and `<key>_parts.txt` are present (loose or packed), or the look is the compiled-in gingham.
 pub fn look_is_baked(assets_dir: &Path, key: &str) -> bool {
     if key == "gingham" {
         return true;
     }
-    assets_dir.join(format!("{key}.rnk")).is_file()
-        && assets_dir.join(format!("{key}_parts.txt")).is_file()
+    outfit_file_exists(assets_dir, &format!("{key}.rnk"))
+        && outfit_file_exists(assets_dir, &format!("{key}_parts.txt"))
 }
 
 /// Baked looks in Canvas order. Season is ignored. `gingham` is always included
@@ -404,6 +513,45 @@ pub fn test_work_dir(tag: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn looks_load_from_packs_without_loose_files() {
+        let src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/rust_nukumi");
+        let work = test_work_dir("pack_only");
+        for e in std::fs::read_dir(&src).unwrap().flatten() {
+            let p = e.path();
+            let name = p.file_name().unwrap().to_string_lossy();
+            if name.ends_with(".rnp") || name == "looks.txt" {
+                std::fs::copy(&p, work.join(name.as_ref())).unwrap();
+            }
+        }
+        assert!(!work.join("itsumo.rnk").is_file());
+        assert!(look_is_baked(&work, "itsumo"));
+        assert!(look_is_baked(&work, "april"));
+        assert_eq!(baked_looks(&work).len(), 64);
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn wardrobe_packs_contain_every_canvas_look() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/rust_nukumi");
+        let shards = pack_shards(&dir);
+        assert!(
+            !shards.is_empty() || dir.join("itsumo.rnk").is_file(),
+            "need wardrobe_*.rnp or loose baked looks"
+        );
+        for look in looks() {
+            assert!(
+                look_is_baked(&dir, look.key),
+                "missing baked look {}",
+                look.key
+            );
+        }
+        // Pack parser rejects a truncated shard.
+        assert!(parse_pack(b"RNKPACK1\nfoo.rnk 4\nEND\nab".to_vec()).is_none());
+        let ok = parse_pack(b"RNKPACK1\nfoo.rnk 4\nEND\nabcd".to_vec()).unwrap();
+        assert_eq!(ok.get("foo.rnk"), Some(b"abcd".as_ref()));
+    }
 
     #[test]
     fn catalog_has_canvas_looks_in_source_order_with_exact_names() {

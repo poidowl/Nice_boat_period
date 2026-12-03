@@ -36,12 +36,11 @@ pub fn wardrobe_paths() -> Option<NukumiPaths> {
 /// Load one look's layers + face parts. Falls back to the compiled-in gingham assets
 /// when the files are missing or fail to parse and `key == "gingham"`.
 pub fn load_look(assets_dir: &Path, key: &str) -> Option<Arc<Assets>> {
-    let rnk = assets_dir.join(format!("{key}.rnk"));
-    let parts = assets_dir.join(format!("{key}_parts.txt"));
-    if let (Ok(layers), Ok(part_txt)) = (
-        std::fs::read_to_string(&rnk),
-        std::fs::read_to_string(&parts),
-    ) {
+    let layers = nukumi_outfit::outfit_file(assets_dir, &format!("{key}.rnk"))
+        .and_then(|b| String::from_utf8(b).ok());
+    let parts = nukumi_outfit::outfit_file(assets_dir, &format!("{key}_parts.txt"))
+        .and_then(|b| String::from_utf8(b).ok());
+    if let (Some(layers), Some(part_txt)) = (layers, parts) {
         if let Some(a) = parse_assets(&layers, &part_txt) {
             return Some(Arc::new(a));
         }
