@@ -4,11 +4,11 @@
 //!   render time of the last frames. A background thread samples macOS every few seconds with
 //!   cheap read-only commands (`sysctl`, `memory_pressure -Q`, `top`); the render loop only copies
 //!   a small struct, so it never blocks. A failed read shows `--`; off macOS nothing is sampled.
-//! * **JST clock** (top right, y 2..34): `2026年12月4日(金)03:24:05 JST` from the system
+//! * **JST clock** (top right, y 2..34): `2026年12月4日（金）03:24 JST` from the system
 //!   clock, drawn from baked glyph cells (`assets/clock_glyphs.hex`, see
 //!   `scripts/bake_clock_glyphs.py`).
 //!
-//! Both stay outside the vertical crop (x 437..843), the LLM panel and the Rust ぬくみ.
+//! Both stay outside the vertical crop (x 437..843) and clear of Rust ぬくみ. The LLM panel sits under the C.B. lineup in the left column.
 //! Kill switches, each independent: `M1_METER=0` / `M1_CLOCK=0` at start, or the file
 //! `<work>/m1_meter.off` / `<work>/m1_clock.off` (checked about once a second, so a live
 //! stream can be toggled without a restart). Nothing is drawn until [`start`] is called.
@@ -249,7 +249,7 @@ pub fn jst_now() -> JstTime {
     jst_from_unix(secs)
 }
 
-const GLYPHS: &str = "0123456789:年月日火水木金土()";
+const GLYPHS: &str = "0123456789:年月日火水木金土（）";
 const CELL: usize = 24;
 const GLYPH_HEX: &str = include_str!("../assets/clock_glyphs.hex");
 
@@ -278,7 +278,7 @@ fn glyph_cell(i: usize) -> Option<&'static [u8]> {
     glyph_bytes().get(start..start + CELL * CELL)
 }
 
-/// Glyph indices of `2026年12月4日(金)03:24:05`.
+/// Glyph indices of `2026年12月4日（金）03:24`.
 pub fn clock_glyphs(t: &JstTime) -> Vec<usize> {
     let mut out = Vec::with_capacity(24);
     let num = |out: &mut Vec<usize>, s: String| out.extend(s.chars().map(glyph_index));
@@ -288,14 +288,14 @@ pub fn clock_glyphs(t: &JstTime) -> Vec<usize> {
     out.push(glyph_index('月'));
     num(&mut out, t.day.to_string());
     out.push(glyph_index('日'));
-    out.push(glyph_index('('));
+    out.push(glyph_index('（'));
     out.push(WEEKDAY_GLYPH[(t.weekday % 7) as usize]);
-    out.push(glyph_index(')'));
+    out.push(glyph_index('）'));
     out
 }
 
 pub fn clock_time_glyphs(t: &JstTime) -> Vec<usize> {
-    format!("{:02}:{:02}:{:02}", t.hour, t.minute, t.second)
+    format!("{:02}:{:02}", t.hour, t.minute)
         .chars()
         .map(glyph_index)
         .collect()
@@ -538,12 +538,12 @@ mod tests {
             .iter()
             .map(|&i| GLYPHS.chars().nth(i).unwrap())
             .collect();
-        assert_eq!(text, "2026年12月4日(金)");
+        assert_eq!(text, "2026年12月4日（金）");
         let time: String = clock_time_glyphs(&t)
             .iter()
             .map(|&i| GLYPHS.chars().nth(i).unwrap())
             .collect();
-        assert_eq!(time, "03:24:05");
+        assert_eq!(time, "03:24");
         for (wd, ch) in "日月火水木金土".chars().enumerate() {
             assert_eq!(GLYPHS.chars().nth(WEEKDAY_GLYPH[wd]), Some(ch));
         }
@@ -568,7 +568,7 @@ mod tests {
             let (x0, y0, x1, y1) = changed_bounds(&before, &buf).unwrap();
             assert!(x0 >= CROP_R + 4, "clock reaches into the vertical crop: x0={x0}");
             assert!(x1 < WIDTH as i32 && y0 >= 0);
-            assert!(y1 < 36, "clock must end above the LLM panel (y36): y1={y1}");
+            assert!(y1 < 40, "clock stays in the top strip: y1={y1}");
             assert_eq!(pill.1 + pill.3 - 1, y1);
             assert!(y1 < 150, "above Rust ぬくみ (y150)");
         }
@@ -591,7 +591,9 @@ mod tests {
         // The C.B. picture is 416 wide; it must stay out of the vertical crop.
         assert!(CB_LINEUP_X + 416 <= CROP_L, "lineup reaches the crop");
         assert_eq!(CB_LINEUP_Y, 0, "lineup sits in the top-left corner");
-        assert!(CB_LINEUP_Y + CB_LINEUP_H <= 222, "thinking text starts at y222 on the left");
+        assert!(CB_LINEUP_Y + CB_LINEUP_H <= crate::stage::LLM_PANEL_Y, "LLM panel sits under the lineup");
+        assert!(crate::stage::LLM_PANEL_Y + crate::stage::LLM_PANEL_H + 8 <= 340);
+        assert!(crate::stage::LLM_PANEL_X + crate::stage::LLM_PANEL_W < CROP_L);
         // The meter now lives where the lineup used to be (y500..716).
         assert!(METER_Y >= 500 && METER_Y + METER_H <= 716);
     }

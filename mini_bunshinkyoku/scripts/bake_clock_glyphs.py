@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Bake the glyphs of the on-air JST clock into assets/clock_glyphs.hex.
 
-The Rust side has no font, so the clock (2026年12月4日(金)03:24:05) is drawn from
+The Rust side has no font, so the clock (2026年12月4日（金）03:24) is drawn from
 anti-aliased 8-bit coverage cells. Layout of the decoded bytes (the file is their hex text):
   21 bytes   advance width in px of each glyph, in GLYPHS order
   21 x 576   24x24 coverage cells (row-major), baseline on row 20
@@ -12,7 +12,7 @@ import sys
 
 from PIL import Image, ImageDraw, ImageFont
 
-GLYPHS = "0123456789:年月日火水木金土()"
+GLYPHS = "0123456789:年月日火水木金土（）"
 CELL = 24
 BASELINE = 20
 FONT = "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc"
