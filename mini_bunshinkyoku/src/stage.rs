@@ -2137,7 +2137,7 @@ fn draw_cb_lineup(buf: &mut [u8], speaker: &str, model: &str) {
         blit_keyed(buf, &overlay, 12, 500);
         return;
     }
-    let y0 = 24;
+    let y0 = 508;
     for (i, (name, brain, on)) in rows.iter().enumerate() {
         let color = if *on { [226, 232, 240] } else { [148, 163, 184] };
         draw_ascii(
@@ -2541,6 +2541,9 @@ mod tests {
         let band_x1 = (CROP_CENTRE_X + CROP_HALF_W) as usize;
         for y in 150..700 {
             for x in (0..band_x0).chain(band_x1..WIDTH) {
+                if y >= 500 && x < band_x0 {
+                    continue;
+                }
                 let p = (y * WIDTH + x) * 3;
                 let got = [buf[p], buf[p + 1], buf[p + 2]];
                 assert!(

@@ -126,7 +126,7 @@ pub fn default_speaker_options(speaker: &str) -> KudaOptions {
         opts.asp_mid = Some(0.420);
         opts.rate = Some(0.96);
     } else if speaker.contains("ぬくみ") || trimmed_is_empty(speaker) {
-        opts.preset = KudaPreset::Kawaii;
+        opts.preset = KudaPreset::Clear;
     } else if speaker.contains("視聴者") {
         opts.preset = KudaPreset::Amae;
     } else {
@@ -405,10 +405,63 @@ fn extract_num_field(obj: &str, keys: &[&str]) -> Option<f64> {
     None
 }
 
+fn extract_bool_field(obj: &str, keys: &[&str]) -> Option<bool> {
+    for &key in keys {
+        let pat = format!("\"{}\"", key);
+        let Some(pos) = obj.find(&pat) else {
+            continue;
+        };
+        let rest = &obj[pos + pat.len()..];
+        let Some(colon) = rest.find(':') else {
+            continue;
+        };
+        let after = rest[colon + 1..].trim_start();
+        if after.starts_with("true") {
+            return Some(true);
+        } else if after.starts_with("false") {
+            return Some(false);
+        }
+    }
+    None
+}
+
+fn reset_preset_overrides(opts: &mut KudaOptions) {
+    opts.hz = None;
+    opts.smile = None;
+    opts.rd_base = None;
+    opts.rd_tail = None;
+    opts.scoop = None;
+    opts.asp = None;
+    opts.asp_mid = None;
+    opts.rate = None;
+    opts.epi_len = None;
+    opts.epi_area = None;
+    opts.mp_len = None;
+    opts.sin_on_nasal = None;
+    opts.wall_loss = None;
+    opts.cheek_loss = None;
+    opts.epi_loss = None;
+    opts.flesh_yield = None;
+    opts.rg_closed = None;
+    opts.rg_open_drop = None;
+    opts.oq_floor = None;
+    opts.closure_sharpness = None;
+    opts.return_time_scale = None;
+    opts.chink_scale = None;
+    opts.jitter_scale = None;
+    opts.visc_alpha = None;
+    opts.room_scale = None;
+    opts.vowel_contrast = None;
+    opts.clear_artic = None;
+}
+
 fn apply_voice_json_fields(opts: &mut KudaOptions, obj: &str) {
     if let Some(p_str) = extract_str_field(obj, "preset") {
         if let Some(p) = KudaPreset::from_name(p_str.trim()) {
-            opts.preset = p;
+            if opts.preset != p {
+                reset_preset_overrides(opts);
+                opts.preset = p;
+            }
         }
     }
     if let Some(v) = extract_num_field(obj, &["hz"]) {
@@ -448,6 +501,63 @@ fn apply_voice_json_fields(opts: &mut KudaOptions, obj: &str) {
     }
     if let Some(v) = extract_num_field(obj, &["seed"]) {
         opts.seed = v as i64;
+    }
+    if let Some(v) = extract_num_field(obj, &["epi_len", "epiLen"]) {
+        opts.epi_len = Some((v.round() as isize).clamp(4, 12) as usize);
+    }
+    if let Some(v) = extract_num_field(obj, &["epi_area", "epiArea"]) {
+        opts.epi_area = Some(v);
+    }
+    if let Some(v) = extract_num_field(obj, &["mp_len", "mpLen"]) {
+        opts.mp_len = Some((v.round() as isize).clamp(1, 8) as usize);
+    }
+    if let Some(b) = extract_bool_field(obj, &["sin_on_nasal", "sinOnNasal"]) {
+        opts.sin_on_nasal = Some(b);
+    }
+    if let Some(v) = extract_num_field(obj, &["wall_loss", "wallLoss"]) {
+        opts.wall_loss = Some(v as f32);
+    }
+    if let Some(v) = extract_num_field(obj, &["cheek_loss", "cheekLoss"]) {
+        opts.cheek_loss = Some(v as f32);
+    }
+    if let Some(v) = extract_num_field(obj, &["epi_loss", "epiLoss"]) {
+        opts.epi_loss = Some(v as f32);
+    }
+    if let Some(v) = extract_num_field(obj, &["flesh_yield", "fleshYield"]) {
+        opts.flesh_yield = Some(v as f32);
+    }
+    if let Some(v) = extract_num_field(obj, &["rg_closed", "rgClosed"]) {
+        opts.rg_closed = Some(v as f32);
+    }
+    if let Some(v) = extract_num_field(obj, &["rg_open_drop", "rgOpenDrop"]) {
+        opts.rg_open_drop = Some(v as f32);
+    }
+    if let Some(v) = extract_num_field(obj, &["oq_floor", "oqFloor"]) {
+        opts.oq_floor = Some(v as f32);
+    }
+    if let Some(v) = extract_num_field(obj, &["closure_sharpness", "closureSharpness"]) {
+        opts.closure_sharpness = Some(v as f32);
+    }
+    if let Some(v) = extract_num_field(obj, &["return_time_scale", "returnTimeScale"]) {
+        opts.return_time_scale = Some(v as f32);
+    }
+    if let Some(v) = extract_num_field(obj, &["chink_scale", "chinkScale"]) {
+        opts.chink_scale = Some(v);
+    }
+    if let Some(v) = extract_num_field(obj, &["jitter_scale", "jitterScale"]) {
+        opts.jitter_scale = Some(v as f32);
+    }
+    if let Some(v) = extract_num_field(obj, &["visc_alpha", "viscAlpha"]) {
+        opts.visc_alpha = Some(v as f32);
+    }
+    if let Some(v) = extract_num_field(obj, &["room_scale", "roomScale"]) {
+        opts.room_scale = Some(v as f32);
+    }
+    if let Some(v) = extract_num_field(obj, &["vowel_contrast", "vowelContrast"]) {
+        opts.vowel_contrast = Some(v);
+    }
+    if let Some(b) = extract_bool_field(obj, &["clear_artic", "clearArtic"]) {
+        opts.clear_artic = Some(b);
     }
 }
 
@@ -505,5 +615,47 @@ mod tests {
         let robo = bank.options_for("ロボ");
         assert_eq!(robo.flat_hz, Some(198.0));
         assert_eq!(robo.scoop, Some(1.1));
+        assert_eq!(robo.rd_base, Some(1.92));
+    }
+
+    #[test]
+    fn nukumi_defaults_and_voices_json_example_use_tokiko_v014_clear_preset() {
+        let nukumi_def = default_speaker_options("ぬくみ");
+        assert_eq!(nukumi_def.preset, KudaPreset::Clear);
+
+        let ex_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("work/voices.json.example");
+        let bank = VoiceBank::load_optional(&ex_path);
+        let nukumi_ex = bank.options_for("ぬくみ");
+        assert_eq!(nukumi_ex.preset, KudaPreset::Clear);
+        assert_eq!(nukumi_ex.rd_base, Some(1.28));
+        assert_eq!(nukumi_ex.rd_tail, Some(1.96));
+        assert_eq!(nukumi_ex.asp, Some(0.020));
+        assert_eq!(nukumi_ex.asp_mid, Some(0.058));
+
+        // Exact parity with upstream `node kuda.mjs --preset clear --sr 24000 --seed 42`:
+        // 115,920 samples (231,884 WAV bytes) and ~0.081 RMS with zero NaNs.
+        let phrase = "きょうは、がっこうで、ちゃっかり、じゅんびして、がんばるよ！";
+        let raw_out = synth_kuda(phrase, &nukumi_def);
+        assert_eq!(raw_out.samples.len(), 115_920);
+        assert_eq!(raw_out.wav.len(), 231_884);
+        assert!(raw_out.samples.iter().all(|x| x.is_finite()));
+        let rms = (raw_out.samples.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>()
+            / (raw_out.samples.len() as f64))
+            .sqrt();
+        assert!(
+            (0.075..=0.088).contains(&rms),
+            "unexpected clear preset RMS: {rms}"
+        );
+
+        // Synthesize timed utterance with beep alignment under Clear preset
+        // (epi_len=6 -> M_cur=33, mp_len=5, sin_on_nasal=true, clear_artic=true)
+        let timed = synth_utterance_timed(phrase, &nukumi_ex, &["ちゃっかり"])
+            .expect("clear preset utterance synth");
+        assert_eq!(timed.sr, 24_000);
+        assert!(timed.pcm.len() > 24_000);
+        assert_eq!(timed.beep_ranges.len(), 1);
+        assert!(timed.beep_ranges[0].1 > timed.beep_ranges[0].0);
+        let peak = timed.pcm.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
+        assert!(peak > 8_000, "clear preset PCM peak too low: {}", peak);
     }
 }

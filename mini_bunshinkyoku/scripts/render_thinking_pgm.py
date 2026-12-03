@@ -103,8 +103,11 @@ def run_self_test():
             row = center[y * FRAME_W * 3:(y + 1) * FRAME_W * 3]
             assert row[band_start:band_end] == bytes(band_end - band_start), "centre band must stay empty"
         if ok:
-            left = center[(200 * FRAME_W + 24) * 3:(200 * FRAME_W + 413) * 3]
-            assert any(left), "left column should contain text"
+            has_left_ink = any(
+                any(center[(y * FRAME_W + 24) * 3:(y * FRAME_W + 413) * 3])
+                for y in range(170, 230)
+            )
+            assert has_left_ink, "left column should contain text"
     print("RENDER_THINKING_PGM_SELF_TEST_OK")
 
 

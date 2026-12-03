@@ -1,13 +1,13 @@
 {
   "ぬくみ": {
-    "preset": "kawaii",
+    "preset": "clear",
     "hz": 296.0,
     "smile": 0.54,
-    "rdBase": 1.40,
-    "rdTail": 2.14,
+    "rdBase": 1.28,
+    "rdTail": 1.96,
     "scoop": 1.54,
-    "asp": 0.044,
-    "aspMid": 0.178,
+    "asp": 0.020,
+    "aspMid": 0.058,
     "rate": 1.00
   },
   "ロボアンカ": {

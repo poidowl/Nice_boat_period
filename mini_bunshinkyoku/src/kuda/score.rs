@@ -11,6 +11,7 @@ use super::text::{
 };
 
 pub const M: usize = 31;
+pub const MAX_M: usize = 40;
 pub const MN: usize = 23;
 pub const MS: usize = 10;
 pub const MP: usize = 3;
@@ -19,28 +20,29 @@ pub const SIN_J: usize = 15;
 pub const PIR_J: usize = 4;
 pub const FP: f64 = 5.0;
 
-/// 32-byte aligned fixed-length 32-lane `f32` vector for stack SIMD scattering.
+/// 32-byte aligned fixed-length 40-lane `f32` vector for stack SIMD scattering
+/// (supports elongated epilarynx presets such as `clear` where `M_cur = 33 > 32`).
 #[repr(C, align(32))]
 #[derive(Clone, Copy, Debug)]
-pub struct Aligned32(pub [f32; 32]);
+pub struct Aligned40(pub [f32; MAX_M]);
 
-impl Default for Aligned32 {
+impl Default for Aligned40 {
     #[inline]
     fn default() -> Self {
-        Self([0.0; 32])
+        Self([0.0; MAX_M])
     }
 }
 
 /// 6 cross-sectional areas needed inside the 44.1 kHz waveguide loop
-/// (at the 3 branch junctions `PIR_J`, `VEL_J`, `SIN_J` and lip exit `M-1`).
+/// (at the 3 branch junctions `pir_j`, `vel_j`, `sin_j` and lip exit `m_cur - 1`).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct JunctionAreas {
-    pub a_pir_a: f32, // A[4]
-    pub a_pir_b: f32, // A[5]
-    pub a_vel_a: f32, // A[14]
-    pub a_vel_b: f32, // A[15] (also a_sin_a)
-    pub a_sin_b: f32, // A[16]
-    pub a_lip: f32,   // A[30]
+    pub a_pir_a: f32, // A[pir_j]
+    pub a_pir_b: f32, // A[pir_j + 1]
+    pub a_vel_a: f32, // A[vel_j]
+    pub a_vel_b: f32, // A[vel_j + 1] (also A[sin_j])
+    pub a_sin_b: f32, // A[sin_j + 1]
+    pub a_lip: f32,   // A[m_cur - 1]
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -114,6 +116,11 @@ pub struct ScoreOptions {
     pub scoop: f64,
     pub flat_timing: bool,
     pub seed: i64,
+    pub epi_len: usize,
+    pub epi_area: f64,
+    pub vowel_contrast: f64,
+    pub chink_scale: f64,
+    pub clear_artic: bool,
 }
 
 impl Default for ScoreOptions {
@@ -130,6 +137,11 @@ impl Default for ScoreOptions {
             scoop: 1.54,
             flat_timing: false,
             seed: 2024,
+            epi_len: 4,
+            epi_area: 0.33,
+            vowel_contrast: 1.0,
+            chink_scale: 1.0,
+            clear_artic: false,
         }
     }
 }
@@ -137,8 +149,13 @@ impl Default for ScoreOptions {
 pub struct Score {
     pub n: usize,
     pub fpz: f64,
-    /// Precomputed 200 Hz reflection coefficients `k[0..M-1]` per frame.
-    pub k_tr: Vec<Aligned32>,
+    pub m_cur: usize,
+    pub epi_len: usize,
+    pub pir_j: usize,
+    pub vel_j: usize,
+    pub sin_j: usize,
+    /// Precomputed 200 Hz reflection coefficients `k[0..m_cur-1]` per frame.
+    pub k_tr: Vec<Aligned40>,
     /// Branch-junction and lip exit areas per frame.
     pub junc_a: Vec<JunctionAreas>,
     pub vel_sm: Vec<f32>,
@@ -493,9 +510,18 @@ fn gauss(j: usize, c: f64, w: f64) -> f64 {
     (-0.5 * d * d).exp()
 }
 
-/// Anatomical 5-vowel cross-sectional area function (`M = 31` sections, cm²).
-pub fn build_vowel_area(v: Option<Vowel>, smile: f64) -> [f64; M] {
-    let mut area = [0.0_f64; M];
+/// Anatomical 5-vowel cross-sectional area function (`M_cur = M + (epi_len - 4)` sections, cm²).
+pub fn build_vowel_area(
+    v: Option<Vowel>,
+    smile: f64,
+    contrast: f64,
+    epi_len: usize,
+    epi_area: f64,
+) -> [f64; MAX_M] {
+    let epi_len = epi_len.clamp(4, 12);
+    let extra_epi = epi_len - 4;
+    let m_cur = M + extra_epi;
+    let mut area = [0.0_f64; MAX_M];
     let sm = smile.clamp(0.0, 1.5);
     let epi_scale = match v {
         Some(Vowel::A) => 0.88,
@@ -505,13 +531,19 @@ pub fn build_vowel_area(v: Option<Vowel>, smile: f64) -> [f64; M] {
         Some(Vowel::O) => 1.04,
         None => 1.0,
     };
-    for j in 0..M {
-        let a = if j <= 3 {
-            (0.33 + 0.054 * (j as f64)) * epi_scale
-        } else if j == 4 {
+    for j_full in 0..m_cur {
+        let a = if j_full < epi_len {
+            let je = if epi_len == 4 {
+                j_full as f64
+            } else {
+                3.0 * (j_full as f64) / ((epi_len - 1).max(1) as f64)
+            };
+            (epi_area + 0.054 * je) * epi_scale
+        } else if j_full == epi_len {
             1.82 * (0.62 + 0.38 * epi_scale)
         } else {
-            match v {
+            let j = j_full - extra_epi;
+            let mut av = match v {
                 Some(Vowel::A) => {
                     2.50 - 2.12 * gauss(j, 9.6, 3.6)
                         + 3.05 * gauss(j, 21.5, 4.5)
@@ -539,23 +571,36 @@ pub fn build_vowel_area(v: Option<Vowel>, smile: f64) -> [f64; M] {
                         - (1.98 - 0.15 * sm) * gauss(j, 29.6, 2.3)
                 }
                 None => 2.35,
+            };
+            if (contrast - 1.0).abs() > 1e-12 && v.is_some() {
+                av = 2.35 * (av.max(1e-6) / 2.35).powf(contrast);
             }
+            av
         };
-        area[j] = a.max(0.22);
+        area[j_full] = a.max(0.22);
     }
     area
 }
 
 /// 7 consonant whole-tract postures: `[lab, alv, pal, vel, velA, velF, r]`.
-fn build_cons_postures() -> [[f64; M]; 7] {
-    let mut out = [[0.0_f64; M]; 7];
+fn build_cons_postures(epi_len: usize, epi_area: f64, clear_artic: bool) -> [[f64; MAX_M]; 7] {
+    let epi_len = epi_len.clamp(4, 12);
+    let extra_epi = epi_len - 4;
+    let m_cur = M + extra_epi;
+    let mut out = [[0.0_f64; MAX_M]; 7];
     for (pl_idx, arr) in out.iter_mut().enumerate() {
-        for j in 0..M {
-            arr[j] = if j <= 3 {
-                0.36 + 0.055 * (j as f64)
-            } else if j == 4 {
+        for j_full in 0..m_cur {
+            arr[j_full] = if j_full < epi_len {
+                let je = if epi_len == 4 {
+                    j_full as f64
+                } else {
+                    3.0 * (j_full as f64) / ((epi_len - 1).max(1) as f64)
+                };
+                epi_area + 0.055 * je
+            } else if j_full == epi_len {
                 1.82
             } else {
+                let j = j_full - extra_epi;
                 match pl_idx {
                     0 => (2.50 - 2.08 * gauss(j, 12.0, 3.3) + 3.45 * gauss(j, 22.5, 3.4)
                         - 2.60 * gauss(j, 29.6, 2.3))
@@ -566,14 +611,32 @@ fn build_cons_postures() -> [[f64; M]; 7] {
                     2 => (2.55 + 2.95 * gauss(j, 10.5, 4.2) - 2.30 * gauss(j, 22.8, 3.5)
                         + 1.25 * gauss(j, 30.2, 1.8))
                     .max(0.26), // pal
-                    3 => (2.40 + 2.05 * gauss(j, 8.8, 3.2) - 2.05 * gauss(j, 15.8, 2.8)
-                        + 1.45 * gauss(j, 23.5, 3.0)
-                        - 1.32 * gauss(j, 29.8, 2.2))
-                    .max(0.30), // vel
-                    4 => (2.35 + 1.20 * gauss(j, 9.5, 3.4) - 1.95 * gauss(j, 17.8, 2.6)
-                        + 1.65 * gauss(j, 24.8, 3.0)
-                        + 0.45 * gauss(j, 30.0, 2.0))
-                    .max(0.30), // velA
+                    3 => {
+                        if clear_artic {
+                            (2.40 + 2.45 * gauss(j, 8.6, 3.1) - 2.28 * gauss(j, 15.6, 2.5)
+                                + 2.15 * gauss(j, 22.8, 2.9)
+                                - 1.68 * gauss(j, 29.8, 2.3))
+                            .max(0.22)
+                        } else {
+                            (2.40 + 2.05 * gauss(j, 8.8, 3.2) - 2.05 * gauss(j, 15.8, 2.8)
+                                + 1.45 * gauss(j, 23.5, 3.0)
+                                - 1.32 * gauss(j, 29.8, 2.2))
+                            .max(0.30)
+                        }
+                    } // vel
+                    4 => {
+                        if clear_artic {
+                            (2.25 + 1.85 * gauss(j, 9.0, 3.2) - 2.18 * gauss(j, 17.0, 2.4)
+                                + 2.35 * gauss(j, 23.8, 2.7)
+                                + 0.35 * gauss(j, 30.0, 2.0))
+                            .max(0.22)
+                        } else {
+                            (2.35 + 1.20 * gauss(j, 9.5, 3.4) - 1.95 * gauss(j, 17.8, 2.6)
+                                + 1.65 * gauss(j, 24.8, 3.0)
+                                + 0.45 * gauss(j, 30.0, 2.0))
+                            .max(0.30)
+                        }
+                    } // velA
                     5 => (2.40 + 1.85 * gauss(j, 10.5, 4.0) - 1.75 * gauss(j, 20.0, 3.2)
                         + 0.85 * gauss(j, 29.8, 2.2))
                     .max(0.32), // velF
@@ -858,20 +921,26 @@ pub fn build_score(text: &str, opts: &ScoreOptions) -> Score {
     let fpz = FP / 1000.0;
     let n = ((total_t / fpz).ceil() as usize).max(1);
 
-    let varea: [[f64; M]; 5] = [
-        build_vowel_area(Some(Vowel::A), opts.smile),
-        build_vowel_area(Some(Vowel::I), opts.smile),
-        build_vowel_area(Some(Vowel::U), opts.smile),
-        build_vowel_area(Some(Vowel::E), opts.smile),
-        build_vowel_area(Some(Vowel::O), opts.smile),
-    ];
-    let cpost = build_cons_postures();
+    let epi_len = opts.epi_len.clamp(4, 12);
+    let extra_epi = epi_len - 4;
+    let m_cur = M + extra_epi;
+    let chink_scale = opts.chink_scale;
+    let clear_artic = opts.clear_artic;
 
-    let mut a_tr = vec![[0.0_f64; M]; n];
+    let varea: [[f64; MAX_M]; 5] = [
+        build_vowel_area(Some(Vowel::A), opts.smile, opts.vowel_contrast, epi_len, opts.epi_area),
+        build_vowel_area(Some(Vowel::I), opts.smile, opts.vowel_contrast, epi_len, opts.epi_area),
+        build_vowel_area(Some(Vowel::U), opts.smile, opts.vowel_contrast, epi_len, opts.epi_area),
+        build_vowel_area(Some(Vowel::E), opts.smile, opts.vowel_contrast, epi_len, opts.epi_area),
+        build_vowel_area(Some(Vowel::O), opts.smile, opts.vowel_contrast, epi_len, opts.epi_area),
+    ];
+    let cpost = build_cons_postures(epi_len, opts.epi_area + 0.03, clear_artic);
+
+    let mut a_tr = vec![[0.0_f64; MAX_M]; n];
     let mut vel_tr = vec![0.0_f64; n];
     let mut vo_tr = vec![0.0_f64; n];
     let mut rd_tr = vec![opts.rd_base; n];
-    let mut chink_tr = vec![0.36_f64; n];
+    let mut chink_tr = vec![0.36 * chink_scale; n];
     let mut p_lung_tr = vec![0.0_f64; n];
     let mut fric_tr = vec![0.0_f64; n];
     let mut sib_alv_fric_tr = vec![0.0_f64; n];
@@ -915,7 +984,7 @@ pub fn build_score(text: &str, opts: &ScoreOptions) -> Score {
         }
     }
 
-    let mut raw_a = vec![vec![0.0_f64; n]; M];
+    let mut raw_a = vec![vec![0.0_f64; n]; m_cur];
     for t in 0..n {
         let sec = (t as f64 + 0.5) * fpz;
         let ei = ev_idx[t];
@@ -972,9 +1041,13 @@ pub fn build_score(text: &str, opts: &ScoreOptions) -> Score {
                         if let Some(cpi) = pl_val.cpost_index() {
                             c_post_idx = Some(cpi);
                             let is_alv = pl_val == Place::Alv;
+                            let is_vel_p = clear_artic
+                                && matches!(pl_val, Place::Vel | Place::VelA | Place::VelF);
                             let is_stop_nas = matches!(mn, Some(Manner::Stop | Manner::Nas));
                             let trans_dur = if is_alv {
                                 0.026
+                            } else if is_vel_p {
+                                0.048
                             } else if is_stop_nas {
                                 0.036
                             } else {
@@ -982,6 +1055,8 @@ pub fn build_score(text: &str, opts: &ScoreOptions) -> Score {
                             };
                             let peak_w = if is_alv {
                                 0.55
+                            } else if is_vel_p {
+                                0.88
                             } else if is_stop_nas {
                                 0.76
                             } else {
@@ -1039,11 +1114,22 @@ pub fn build_score(text: &str, opts: &ScoreOptions) -> Score {
         let base = &varea[v.index()];
         let cp = c_post_idx.map(|idx| &cpost[idx]);
         let v_i = &varea[Vowel::I.index()];
-        for j in 0..M {
+        let is_pure_lab = clear_artic
+            && c_post_idx == Some(0)
+            && !(ei >= 0 && events[ei as usize].c == Consonant::W);
+        for j in 0..m_cur {
             let mut val = base[j];
             if let Some(cp_arr) = cp {
                 if c_post_w > 0.001 {
-                    val = val * (1.0 - c_post_w) + cp_arr[j] * c_post_w;
+                    let w_lab = if is_pure_lab {
+                        ((j as f64 - (24.0 + extra_epi as f64)) / 3.5).clamp(0.0, 1.0)
+                    } else {
+                        1.0
+                    };
+                    let w_eff = c_post_w * w_lab;
+                    if w_eff > 0.001 {
+                        val = val * (1.0 - w_eff) + cp_arr[j] * w_eff;
+                    }
                 }
             }
             if pal_w > 0.001 {
@@ -1053,11 +1139,12 @@ pub fn build_score(text: &str, opts: &ScoreOptions) -> Score {
         }
     }
 
-    for j in 0..M {
+    for j in 0..m_cur {
         let sm = smooth1(&raw_a[j], 18.0);
-        let sway_amp = if j <= 4 { 0.095 } else { 0.030 };
-        let sway_freq = 2.0 * PI * (0.65 + 0.032 * (j as f64));
-        let sway_ph = (j as f64) * 0.72;
+        let j_ref = j.saturating_sub(extra_epi);
+        let sway_amp = if j <= epi_len { 0.095 } else { 0.030 };
+        let sway_freq = 2.0 * PI * (0.65 + 0.032 * (j_ref as f64));
+        let sway_ph = (j_ref as f64) * 0.72;
         for t in 0..n {
             let sec = (t as f64) * fpz;
             let sway = 1.0 + sway_amp * (sway_freq * sec + sway_ph).sin();
@@ -1131,7 +1218,10 @@ pub fn build_score(text: &str, opts: &ScoreOptions) -> Score {
             if is_pal_sib {
                 sib_pal_cav_tr[t] = 1.0;
             }
-            if pl_val != Place::Lab && pl_val != Place::Glot {
+            let is_rounded_vel = clear_artic
+                && pl_val == Place::Vel
+                && matches!(ev.v, Some(Vowel::O | Vowel::U));
+            if pl_val != Place::Lab && pl_val != Place::Glot && !is_rounded_vel {
                 lip_part_tr[t] = 1.0;
             }
 
@@ -1163,6 +1253,8 @@ pub fn build_score(text: &str, opts: &ScoreOptions) -> Score {
                 let is_vel = matches!(pl_val, Place::Vel | Place::VelA | Place::VelF);
                 let hold_end = if is_vl {
                     if is_vel { 0.50 } else { 0.56 }
+                } else if clear_artic && is_vel {
+                    0.52
                 } else {
                     0.60
                 };
@@ -1178,8 +1270,12 @@ pub fn build_score(text: &str, opts: &ScoreOptions) -> Score {
                     fric_j_tr[t] = CONS_LOC[li].inj;
                 } else {
                     let rel = (u - hold_end) / (1.0 - hold_end);
-                    let vl_start = if is_vel { 0.70 } else { 0.65 };
-                    let vd_wait = 0.15;
+                    let vl_start = if is_vel {
+                        if clear_artic { 0.75 } else { 0.70 }
+                    } else {
+                        0.65
+                    };
+                    let vd_wait = if clear_artic && is_vel { 0.26 } else { 0.15 };
                     vo_tr[t] = if is_vl {
                         if rel > vl_start {
                             (rel - vl_start) / (1.0 - vl_start)
@@ -1194,20 +1290,39 @@ pub fn build_score(text: &str, opts: &ScoreOptions) -> Score {
                     if !is_vl || rel > vl_start {
                         voiced_bool[t] = true;
                     }
-                    cons_amt[li][t] = (1.0 - 1.85 * rel).max(0.0);
-                    cons_min_a[li][t] = 0.18 + 0.68 * rel;
-                    let b_env = (PI * (rel * 1.18).min(1.0)).sin();
+                    let rel_rate = if clear_artic && is_vel { 1.28 } else { 1.85 };
+                    cons_amt[li][t] = (1.0 - rel_rate * rel).max(0.0);
+                    cons_min_a[li][t] = if clear_artic && is_vel {
+                        0.12 + 0.52 * rel
+                    } else {
+                        0.18 + 0.68 * rel
+                    };
+                    let b_env =
+                        (PI * (rel * if clear_artic && is_vel { 1.02 } else { 1.18 }).min(1.0))
+                            .sin();
                     if pl_val == Place::Lab {
                         lip_part_tr[t] = (rel * 1.18).min(0.70);
-                        lab_pop_tr[t] = 0.44 * b_env;
+                        lab_pop_tr[t] = (if clear_artic {
+                            if is_vl { 0.52 } else { 0.38 }
+                        } else {
+                            0.44
+                        }) * b_env;
                         if is_vl && rel < vl_start {
                             glot_fric_tr[t] = 0.38 * b_env;
                         }
                     } else {
                         let b_amp = if is_vl {
-                            if pl_val == Place::Alv { 0.96 } else { 0.70 }
+                            if pl_val == Place::Alv {
+                                0.96
+                            } else if clear_artic {
+                                0.82
+                            } else {
+                                0.70
+                            }
                         } else if pl_val == Place::Alv {
                             0.86
+                        } else if clear_artic {
+                            0.74
                         } else {
                             0.56
                         };
@@ -1218,28 +1333,58 @@ pub fn build_score(text: &str, opts: &ScoreOptions) -> Score {
             } else if mn == Some(Manner::Affr) {
                 let li = pl_val.cons_loc_index().unwrap();
                 vo_tr[t] = 0.0;
-                if u < 0.14 {
-                    cons_amt[li][t] = 1.0;
-                    cons_min_a[li][t] = 0.010;
-                    stop_tr[t] = 0.85;
-                    let toe = 0.26 * (u / 0.14).powf(1.4);
-                    fric_tr[t] = toe;
+                let hold_affr = if clear_artic {
                     if is_alv_sib {
-                        sib_alv_fric_tr[t] = toe;
+                        0.44
+                    } else if ev.v == Some(Vowel::I) {
+                        0.28
                     } else {
-                        sib_pal_fric_tr[t] = toe;
+                        0.35
                     }
                 } else {
-                    let fr = (u - 0.14) / 0.86;
+                    0.14
+                };
+                if u < hold_affr {
+                    cons_amt[li][t] = 1.0;
+                    cons_min_a[li][t] = if clear_artic { 0.005 } else { 0.010 };
+                    stop_tr[t] = if clear_artic { 1.0 } else { 0.85 };
+                    if !clear_artic {
+                        let toe = 0.26 * (u / 0.14).powf(1.4);
+                        fric_tr[t] = toe;
+                        if is_alv_sib {
+                            sib_alv_fric_tr[t] = toe;
+                        } else {
+                            sib_pal_fric_tr[t] = toe;
+                        }
+                    }
+                } else {
+                    let fr = (u - hold_affr) / (1.0 - hold_affr);
                     cons_amt[li][t] = 0.94 - 0.16 * fr;
                     cons_min_a[li][t] = 0.08 + 0.05 * fr;
-                    let af = 0.26 * (1.0 - fr * 2.5).max(0.0)
-                        + 0.96 * (PI * fr.min(1.0)).sin().powf(1.75);
-                    fric_tr[t] = af;
-                    if is_alv_sib {
-                        sib_alv_fric_tr[t] = af;
+                    if clear_artic {
+                        if fr < 0.24 {
+                            burst_tr[t] = (if is_alv_sib { 0.76 } else { 0.46 })
+                                * (PI * (fr / 0.24)).sin();
+                        }
+                        let af = (if is_alv_sib { 1.18 } else { 1.08 })
+                            * (PI * fr.min(1.0).powf(if is_alv_sib { 0.46 } else { 0.58 }))
+                                .sin()
+                                .powf(1.25);
+                        fric_tr[t] = af;
+                        if is_alv_sib {
+                            sib_alv_fric_tr[t] = af;
+                        } else {
+                            sib_pal_fric_tr[t] = af;
+                        }
                     } else {
-                        sib_pal_fric_tr[t] = af;
+                        let af = 0.26 * (1.0 - fr * 2.5).max(0.0)
+                            + 0.96 * (PI * fr.min(1.0)).sin().powf(1.75);
+                        fric_tr[t] = af;
+                        if is_alv_sib {
+                            sib_alv_fric_tr[t] = af;
+                        } else {
+                            sib_pal_fric_tr[t] = af;
+                        }
                     }
                 }
                 fric_j_tr[t] = CONS_LOC[li].inj;
@@ -1247,18 +1392,34 @@ pub fn build_score(text: &str, opts: &ScoreOptions) -> Score {
                 let li = pl_val.cons_loc_index().unwrap();
                 let is_vl = ev.c.is_voiceless();
                 let prev_ev = if eiu > 0 { Some(&events[eiu - 1]) } else { None };
+                let after_pau_or_n = prev_ev
+                    .map(|p| p.kind == MoraKind::Pau || p.kind == MoraKind::N)
+                    .unwrap_or(true);
+                let is_dzu = clear_artic && (ev.raw.starts_with('ヅ') || ev.raw.starts_with('ヂ'));
                 let is_affr_start = !is_vl
-                    && prev_ev
-                        .map(|p| p.kind == MoraKind::Pau || p.kind == MoraKind::N)
-                        .unwrap_or(true);
-                let affr_cut = if ev.c == Consonant::J { 0.22 } else { 0.14 };
+                    && if clear_artic {
+                        ev.c == Consonant::J || is_dzu || after_pau_or_n
+                    } else {
+                        after_pau_or_n
+                    };
+                let affr_cut = if clear_artic {
+                    if ev.c == Consonant::J || is_dzu {
+                        if after_pau_or_n { 0.34 } else { 0.25 }
+                    } else {
+                        0.24
+                    }
+                } else if ev.c == Consonant::J {
+                    0.22
+                } else {
+                    0.14
+                };
                 if is_affr_start && u < affr_cut {
                     vo_tr[t] = 0.34;
                     p_lung_tr[t] *= 0.80;
                     voiced_bool[t] = true;
                     cons_amt[li][t] = 1.0;
                     cons_min_a[li][t] = 0.008;
-                    stop_tr[t] = 0.90;
+                    stop_tr[t] = if clear_artic { 1.0 } else { 0.90 };
                     fric_j_tr[t] = CONS_LOC[li].inj;
                 } else {
                     let fu = if is_affr_start {
@@ -1270,9 +1431,16 @@ pub fn build_score(text: &str, opts: &ScoreOptions) -> Score {
                     if !is_vl {
                         voiced_bool[t] = true;
                     }
-                    let env_f = (PI * fu.min(1.0))
-                        .sin()
-                        .powf(if is_vl { 1.75 } else { 1.45 });
+                    if clear_artic && is_affr_start && fu < 0.24 {
+                        burst_tr[t] = 0.44 * (PI * (fu / 0.24)).sin();
+                    }
+                    let env_f = if is_vl {
+                        (PI * fu.min(1.0)).sin().powf(1.75)
+                    } else {
+                        let fu_s =
+                            fu.min(1.0).powf(if clear_artic && is_affr_start { 0.65 } else { 1.0 });
+                        (PI * fu_s).sin().powf(1.40)
+                    };
                     cons_amt[li][t] = 0.96;
                     cons_min_a[li][t] = if ev.c == Consonant::F { 0.16 } else { 0.08 };
                     let fv = (if is_vl {
@@ -1319,8 +1487,8 @@ pub fn build_score(text: &str, opts: &ScoreOptions) -> Score {
                 vo_tr[t] = (0.92 - 0.44 * flap) * soft;
                 p_lung_tr[t] *= (1.00 - 0.38 * flap) * soft;
                 voiced_bool[t] = true;
-                cons_amt[li][t] = (flap * 1.04).min(1.0);
-                cons_min_a[li][t] = 0.060;
+                cons_amt[li][t] = (flap * if clear_artic { 1.12 } else { 1.04 }).min(1.0);
+                cons_min_a[li][t] = if clear_artic { 0.042 } else { 0.060 };
             } else if mn == Some(Manner::Glide) {
                 let soft = if ev.is_phrase_start {
                     0.28 + 0.72 * ((sec - ev.a) / 0.028).min(1.0)
@@ -1405,10 +1573,10 @@ pub fn build_score(text: &str, opts: &ScoreOptions) -> Score {
                     soft_on * onset_ramp * (0.87 + 0.19 * nuc_shape) * vowel_plung(ev.v);
 
                 if ev.v == Some(Vowel::A) {
-                    chink_tr[t] = 0.24;
+                    chink_tr[t] = 0.24 * chink_scale;
                     rd_tr[t] -= 0.10;
                 } else {
-                    chink_tr[t] = 0.36;
+                    chink_tr[t] = 0.36 * chink_scale;
                 }
                 if long_end && v_u > 0.58 {
                     p_lung_tr[t] *= 1.0
@@ -1423,17 +1591,17 @@ pub fn build_score(text: &str, opts: &ScoreOptions) -> Score {
     for t in 0..n {
         let lp = lip_part_sm[t];
         if lp > 0.01 {
-            for j in 27..M {
+            for j in (27 + extra_epi)..m_cur {
                 let target = a_tr[t][j].max(2.15);
                 a_tr[t][j] = a_tr[t][j] * (1.0 - lp) + target * lp;
             }
         }
         let scv = sib_pal_cav_sm[t];
         if scv > 0.01 {
-            for j in 25..=27 {
+            for j in (25 + extra_epi)..=(27 + extra_epi) {
                 a_tr[t][j] = a_tr[t][j] * (1.0 - scv) + 1.85 * scv;
             }
-            for j in 28..M {
+            for j in (28 + extra_epi)..m_cur {
                 a_tr[t][j] = a_tr[t][j] * (1.0 - scv) + 2.15 * scv;
             }
         }
@@ -1442,9 +1610,10 @@ pub fn build_score(text: &str, opts: &ScoreOptions) -> Score {
     for li in 0..7 {
         let sm_amt = smooth1(&cons_amt[li], 10.0);
         let loc = CONS_LOC[li];
-        let mut g_tab = [0.0_f64; M];
-        for j in 5..M {
-            let d = (j as f64 - loc.c) / loc.w;
+        let loc_c = loc.c + (extra_epi as f64);
+        let mut g_tab = [0.0_f64; MAX_M];
+        for j in (5 + extra_epi)..m_cur {
+            let d = (j as f64 - loc_c) / loc.w;
             g_tab[j] = (-0.5 * d * d).exp();
         }
         for t in 0..n {
@@ -1453,7 +1622,7 @@ pub fn build_score(text: &str, opts: &ScoreOptions) -> Score {
                 continue;
             }
             let target_min = cons_min_a[li][t];
-            for j in 5..M {
+            for j in (5 + extra_epi)..m_cur {
                 let w = (a * g_tab[j]).min(1.0);
                 if w > 0.001 {
                     a_tr[t][j] = a_tr[t][j] * (1.0 - w) + target_min * w;
@@ -1463,22 +1632,25 @@ pub fn build_score(text: &str, opts: &ScoreOptions) -> Score {
     }
 
     // Precompute 200 Hz reflection coefficients k_tr and branch-junction areas
+    let pir_j = PIR_J + extra_epi;
+    let vel_j = VEL_J + extra_epi;
+    let sin_j = SIN_J + extra_epi;
     let mut k_tr = Vec::with_capacity(n);
     let mut junc_a = Vec::with_capacity(n);
     for t in 0..n {
         let a = &a_tr[t];
-        let mut kt = Aligned32::default();
-        for j in 0..(M - 1) {
+        let mut kt = Aligned40::default();
+        for j in 0..(m_cur - 1) {
             kt.0[j] = ((a[j] - a[j + 1]) / (a[j] + a[j + 1])) as f32;
         }
         k_tr.push(kt);
         junc_a.push(JunctionAreas {
-            a_pir_a: a[PIR_J] as f32,
-            a_pir_b: a[PIR_J + 1] as f32,
-            a_vel_a: a[VEL_J] as f32,
-            a_vel_b: a[VEL_J + 1] as f32,
-            a_sin_b: a[SIN_J + 1] as f32,
-            a_lip: a[M - 1] as f32,
+            a_pir_a: a[pir_j] as f32,
+            a_pir_b: a[pir_j + 1] as f32,
+            a_vel_a: a[vel_j] as f32,
+            a_vel_b: a[vel_j + 1] as f32,
+            a_sin_b: a[sin_j + 1] as f32,
+            a_lip: a[m_cur - 1] as f32,
         });
     }
 
@@ -1511,17 +1683,32 @@ pub fn build_score(text: &str, opts: &ScoreOptions) -> Score {
             }
             filled[t] = if best_d < 9999 { best } else { 27 };
         }
-        fric_j_tr = filled;
+        for t in 0..n {
+            fric_j_tr[t] = if filled[t] > 4 {
+                filled[t] + (extra_epi as i32)
+            } else {
+                filled[t]
+            };
+        }
     }
 
-    let fric_sm = smooth1(&fric_tr, 46.0);
-    let sib_alv_fric_sm = smooth1(&smooth1(&sib_alv_fric_tr, 32.0), 32.0);
-    let sib_pal_fric_sm = smooth1(&smooth1(&sib_pal_fric_tr, 36.0), 36.0);
-    let broad_fric_sm = smooth1(&broad_fric_tr, 36.0);
+    let mut fric_sm = smooth1(&fric_tr, 46.0);
+    let mut sib_alv_fric_sm = smooth1(&smooth1(&sib_alv_fric_tr, 32.0), 32.0);
+    let mut sib_pal_fric_sm = smooth1(&smooth1(&sib_pal_fric_tr, 36.0), 36.0);
+    let mut broad_fric_sm = smooth1(&broad_fric_tr, 36.0);
     let glot_fric_sm = smooth1(&glot_fric_tr, 38.0);
-    let burst_sm = smooth1(&burst_tr, 14.0);
-    let lab_pop_sm = smooth1(&lab_pop_tr, 14.0);
-    let stop_sm = smooth1(&stop_tr, 10.0);
+    let burst_sm = smooth1(&burst_tr, if clear_artic { 10.0 } else { 14.0 });
+    let lab_pop_sm = smooth1(&lab_pop_tr, if clear_artic { 10.0 } else { 14.0 });
+    let stop_sm = smooth1(&stop_tr, if clear_artic { 8.0 } else { 10.0 });
+    if clear_artic {
+        for t in 0..n {
+            let open_gate = ((0.78 - stop_sm[t]) / 0.48).clamp(0.0, 1.0);
+            sib_alv_fric_sm[t] *= open_gate;
+            sib_pal_fric_sm[t] *= open_gate;
+            broad_fric_sm[t] *= open_gate;
+            fric_sm[t] *= open_gate;
+        }
+    }
     let sigh_sm = smooth1(&sigh_tr, 30.0);
     let scoop_sm = smooth1(&scoop_tr, 16.0);
 
@@ -1612,6 +1799,11 @@ pub fn build_score(text: &str, opts: &ScoreOptions) -> Score {
     Score {
         n,
         fpz,
+        m_cur,
+        epi_len,
+        pir_j,
+        vel_j,
+        sin_j,
         k_tr,
         junc_a,
         vel_sm: to_f32(vel_sm),
