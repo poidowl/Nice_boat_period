@@ -184,6 +184,60 @@ pub struct TimedUtterance {
     pub pcm: Vec<i16>,
     pub beep_ranges: Vec<(u32, u32)>,
     pub mora_starts_ms: Vec<u32>,
+    /// Mouth shapes over the same timeline, for lip-sync (Rust ぬくみ).
+    pub mouth: Vec<MouthSpan>,
+}
+
+/// One mouth shape on the spoken timeline (ms). `shape` is a Canvasぬくみ key:
+/// a/i/u/e/o vowels, `n` closed lips, `-` rest, or a consonant mouth (f w s sh t r).
+/// `depth` < 1 opens the mouth less (k/g/h/y consonants, devoiced vowels).
+#[derive(Clone, Debug, PartialEq)]
+pub struct MouthSpan {
+    pub start_ms: u32,
+    pub end_ms: u32,
+    pub shape: &'static str,
+    pub depth: f32,
+}
+
+fn consonant_mouth(c: text::Consonant) -> Option<&'static str> {
+    use text::Consonant as C;
+    match c {
+        C::F => Some("f"),
+        C::W => Some("w"),
+        C::S | C::Z | C::Ts => Some("s"),
+        C::Sh | C::Ch | C::J => Some("sh"),
+        C::T | C::D | C::N => Some("t"),
+        C::R => Some("r"),
+        C::M | C::B | C::P => Some("n"),
+        C::K | C::G | C::H | C::Y | C::None => None,
+    }
+}
+
+/// Mouth spans for the spoken (non-pause) events, shifted by `trim_ms`.
+pub fn mouth_spans(events: &[MoraEvent], trim_ms: u32) -> Vec<MouthSpan> {
+    let ms = |t: f64| ((t * 1000.0).floor().max(0.0) as u32).saturating_sub(trim_ms);
+    let mut out = Vec::new();
+    for ev in events.iter().filter(|e| e.kind != MoraKind::Pau && !e.raw.is_empty()) {
+        let (a, c_end, e) = (ms(ev.a), ms(ev.c_end), ms(ev.e));
+        match ev.kind {
+            MoraKind::N | MoraKind::Q => {
+                out.push(MouthSpan { start_ms: a, end_ms: e.max(a + 1), shape: "n", depth: 1.0 });
+            }
+            _ => {
+                let vowel = ev.v.map(|v| v.as_str()).unwrap_or("-");
+                let depth = if ev.devoiced { 0.4 } else { 1.0 };
+                if c_end > a {
+                    let (shape, d) = match consonant_mouth(ev.c) {
+                        Some(s) => (s, 1.0),
+                        None => (vowel, 0.55),
+                    };
+                    out.push(MouthSpan { start_ms: a, end_ms: c_end, shape, depth: d * depth });
+                }
+                out.push(MouthSpan { start_ms: c_end.max(a), end_ms: e.max(c_end + 1), shape: vowel, depth });
+            }
+        }
+    }
+    out
 }
 
 pub fn synth_utterance_timed(
@@ -263,12 +317,14 @@ pub fn synth_utterance_timed(
         .iter()
         .map(|ev| ((ev.a * 1000.0).floor().max(0.0) as u32).saturating_sub(applied_trim_ms))
         .collect();
+    let mouth = mouth_spans(&out.events, applied_trim_ms);
 
     Ok(TimedUtterance {
         sr: out.sr,
         pcm,
         beep_ranges,
         mora_starts_ms,
+        mouth,
     })
 }
 
@@ -591,6 +647,21 @@ fn migrate_legacy_nukumi_kawaii_template(speaker: &str, opts: &mut KudaOptions) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timed_synth_reports_mouth_shapes_for_lip_sync() {
+        let opts = default_speaker_options("ぬくみ");
+        let text = "ふわっと、すしを、たべます";
+        let t = synth_utterance_timed(text, &opts, &[]).expect("synth");
+        let total_ms = (t.pcm.len() as u64 * 1000 / t.sr as u64) as u32;
+        assert!(t.mouth.len() >= t.mora_starts_ms.len());
+        assert!(t.mouth.windows(2).all(|w| w[0].start_ms <= w[1].start_ms));
+        assert!(t.mouth.iter().all(|m| m.start_ms < m.end_ms && m.start_ms <= total_ms + 50));
+        let shapes: Vec<&str> = t.mouth.iter().map(|m| m.shape).collect();
+        for want in ["f", "u", "w", "a", "s", "i", "o", "t", "e", "n"] {
+            assert!(shapes.contains(&want), "{want} missing from {shapes:?}");
+        }
+    }
 
     #[test]
     fn timed_synth_reports_monotone_mora_onsets_inside_clip() {

@@ -9,6 +9,7 @@ pub mod kanji_kana;
 pub mod kuda;
 pub mod obs_import;
 pub mod rtmp_relay;
+pub mod rust_nukumi;
 pub mod shelf;
 pub mod stage;
 pub mod workshop;

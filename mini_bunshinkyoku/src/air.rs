@@ -16,6 +16,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::audio::{chunk_mouth_open, SAMPLE_RATE};
 use crate::fuse::AirState;
+use crate::kuda::MouthSpan;
 use crate::obs_import::RtmpEndpoint;
 use crate::rtmp_relay::LocalRtmpRelay;
 use crate::stage::{
@@ -98,6 +99,8 @@ pub struct Utterance {
     pub cue: SceneCue,
     pub brain: String,
     pub post_pad_frames: u32,
+    /// Mora mouth shapes on the `samples` timeline (empty = volume-driven mouth).
+    pub mouth: Arc<Vec<MouthSpan>>,
 }
 
 impl Utterance {
@@ -315,9 +318,11 @@ impl AirEngine {
             let mut pcm_chunk = vec![0i16; SAMPLES_PER_FRAME];
             let mut frame_idx = 0u64;
             let mut stage_world = StageWorld::new();
+            stage_world.enable_rust_nukumi();
             let start_clock = Instant::now();
 
             loop {
+                let mut lip_now: Option<(Arc<Vec<MouthSpan>>, u32)> = None;
                 let (state, speaker, mouth, cue, overlay, brain, should_stop) = {
                     let mut st = shared_bg.lock().unwrap();
                     if st.stop_stream {
@@ -375,6 +380,10 @@ impl AirEngine {
                                 active.pad_left -= 1;
                             }
                             let m = chunk_mouth_open(&pcm_chunk);
+                            if frame_cursor < active.utt.samples.len() {
+                                let t_ms = (frame_cursor as u64 * 1000 / SAMPLE_RATE as u64) as u32;
+                                lip_now = Some((Arc::clone(&active.utt.mouth), t_ms));
+                            }
                             let out_tup = (
                                 active.utt.state,
                                 active.utt.speaker.clone(),
@@ -410,6 +419,7 @@ impl AirEngine {
                 }
 
                 let mut frame_buf = vec![0u8; FRAME_BYTES];
+                stage_world.set_lip(lip_now);
                 stage_world.step_and_render(
                     &mut frame_buf,
                     state,
@@ -667,6 +677,7 @@ mod tests {
             cue: SceneCue::default(),
             brain: String::new(),
             post_pad_frames: 0,
+            mouth: Arc::new(Vec::new()),
         };
         assert!(utt.overlay_at(0).is_none());
         assert_eq!(utt.overlay_at(2_000).unwrap().rgb[0], 1);
@@ -686,6 +697,7 @@ mod tests {
             cue: SceneCue::default(),
             brain: String::new(),
             post_pad_frames: 0,
+            mouth: Arc::new(Vec::new()),
         };
         assert_eq!(utt.overlay_at(123).unwrap().rgb[0], 7);
     }

@@ -10,6 +10,7 @@
 - `src/rtmp_relay.rs` — **`ps aux` 鍵ゼロ化ローカルRTMP→RTMPS中継**（`ffmpeg` には同長ダミー鍵を渡し、`releaseStream` / `FCPublish` / `publish` のダミー鍵をメモリ内で本物に置換して `openssl s_client` へ中継）
 - `src/audio.rs` — 3ms フェード付き 1kHz ピー音スプライサ、フレーム単位の口パク RMS 解析
 - `src/stage.rs` & `scripts/render_sub_pgm.py` — 1280x720 @ 30fps RGB24 スタジオ描画＋Niceboat字幕カード（LIVE/BEEPバッジ・`■■■` アンバー伏字）＋`NICE_BOAT` 避難画面
+- `src/rust_nukumi.rs` & `assets/rust_nukumi/` & `scripts/bake_rust_nukumi.py` — **ハイスピードRustぬくみ（実験）**: Canvasぬくみ（gingham）の動かん部分を一回だけ焼いた RGBA 層と、目・眉・口の形の多角形データを、毎フレーム CPU で貼る・塗る（約1.4ms/フレーム）。口は tokiko のモーラ時刻表（`kuda::MouthSpan`）に合わせる。右の側柱（x 851..1271, y 150..720）に出る。止める: 起動時 `RUST_NUKUMI=0`、配信中は `<--work>/rust_nukumi.off` を置く（1秒以内に消える、消せば戻る）
 - `src/air.rs` — `pipe:0`（映像）＋`/tmp/*.pcm` FIFO（音声）の無音途切れゼロ `ffmpeg` 直送エンジン
 - `src/main.rs` — `work/` 平文ファイル血流ループ（`work/STOP` 退避＆削除復帰、`work/now.txt` お便り、`work/voices.json` 声パラメータ、`work/shelf/*.txt` 棚）
 
