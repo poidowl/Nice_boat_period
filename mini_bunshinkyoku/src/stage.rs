@@ -2423,7 +2423,7 @@ mod tests {
             "push-in enlarges ぬくみ, neutral={skin_neutral} in={skin_in} cyan={cyan_in}"
         );
         let pinned = pinned_subtitle_pixel(&buf);
-        assert_eq!(pinned, [217, 119, 6], "subtitle bar stays put, pixel={pinned:?}");
+        assert_colors_near(pinned, [217, 119, 6], "subtitle bar stays put");
 
         let eased_from = world.camera_zoom;
         world.step_and_render(
@@ -2464,7 +2464,11 @@ mod tests {
             skin_out + 500 < skin_neutral,
             "pull-out shrinks ぬくみ, neutral={skin_neutral} out={skin_out}"
         );
-        assert_eq!(pinned_subtitle_pixel(&buf), pinned, "subtitle bar does not zoom");
+        assert_colors_near(
+            pinned_subtitle_pixel(&buf),
+            pinned,
+            "subtitle bar does not zoom",
+        );
         assert_side_columns_flat(&buf);
 
         let on_nukumi = world.camera_x;
@@ -2505,16 +2509,43 @@ mod tests {
         [buf[i], buf[i + 1], buf[i + 2]]
     }
 
+    /// Exact RGB equality is too strict: Linux and the M1 Mac can disagree by a
+    /// couple of levels on the same painted pixel. Two per channel still counts.
+    fn colors_near(got: [u8; 3], expect: [u8; 3], tol: u8) -> bool {
+        got.iter()
+            .zip(expect.iter())
+            .all(|(got_c, expect_c)| got_c.abs_diff(*expect_c) <= tol)
+    }
+
+    fn assert_colors_near(got: [u8; 3], expect: [u8; 3], what: &str) {
+        const TOL: u8 = 2;
+        assert!(
+            colors_near(got, expect, TOL),
+            "{what}: got={got:?} expect={expect:?} (each channel within {TOL})"
+        );
+    }
+
+    #[test]
+    fn color_compare_passes_when_each_channel_differs_by_at_most_two() {
+        let amber = [217u8, 119, 6];
+        assert!(colors_near(amber, amber, 2));
+        assert!(colors_near([219, 117, 8], amber, 2));
+        assert!(colors_near([215, 121, 4], amber, 2));
+        assert!(!colors_near([220, 119, 6], amber, 2));
+        assert!(!colors_near([217, 122, 6], amber, 2));
+        assert!(!colors_near([217, 119, 3], amber, 2));
+    }
+
     fn assert_side_columns_flat(buf: &[u8]) {
         let band_x0 = (CROP_CENTRE_X - CROP_HALF_W) as usize;
         let band_x1 = (CROP_CENTRE_X + CROP_HALF_W) as usize;
         for y in 150..700 {
             for x in (0..band_x0).chain(band_x1..WIDTH) {
                 let p = (y * WIDTH + x) * 3;
-                assert_eq!(
-                    buf[p..p + 3],
-                    SIDE_FILL,
-                    "zoom spilled outside the viewfinder at ({x}, {y})"
+                let got = [buf[p], buf[p + 1], buf[p + 2]];
+                assert!(
+                    colors_near(got, SIDE_FILL, 2),
+                    "zoom spilled outside the viewfinder at ({x}, {y}): got={got:?} fill={SIDE_FILL:?}"
                 );
             }
         }
