@@ -37,8 +37,7 @@ use mini_bunshinkyoku::obs_import::{
 };
 use mini_bunshinkyoku::shelf::SkitShelf;
 use mini_bunshinkyoku::stage::{SceneCue, StagePlan, SubtitleOverlay};
-
-const DEFAULT_LLM_MODEL: &str = "mlx-community/Qwen3-30B-A3B-Instruct-2507-4bit";
+use mini_bunshinkyoku::workshop::DEFAULT_LLM_MODEL;
 const AIR_LOG_MAX_BYTES: u64 = 512 * 1024;
 const AIR_LOG_KEEP_BYTES: u64 = 256 * 1024;
 
@@ -280,7 +279,10 @@ fn print_usage() {
            --duration-sec <SEC>     Run duration in seconds (0 = unlimited)\n\
            --auto-recover-sec <SEC> Auto-recover from non-manual NICE_BOAT after SEC seconds (default: 8)\n\
            --sw-encode              Force software libx264 instead of macOS h264_videotoolbox\n\
-           --offline-fast           Disable wall-clock frame sleep (for fast local MP4 tests)"
+           --offline-fast           Disable wall-clock frame sleep (for fast local MP4 tests)\n\
+         \n\
+         台本を磨くときは daihon_kobo を使います（配信は起動しません）。\n\
+           daihon_kobo --llm-url http://127.0.0.1:8090/v1/chat/completions --work <同じwork>"
     );
 }
 

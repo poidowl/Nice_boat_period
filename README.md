@@ -66,3 +66,7 @@ python3 scripts/yt_inbox_bridge.py \
   --inbox ~/nukumi_mac_sozai/honmaru/tmp/yt_inbox.json \
   --target http://127.0.0.1:18765/comment
 ```
+
+## 台本を足す
+
+長時間配信の画面はそのまま、今ある台本の言い回しだけを磨いて `mini_bunshinkyoku` の棚とお題ファイルへ置きます。手順は `mini_bunshinkyoku/README.md` の「台本を磨く」です。
