@@ -1943,11 +1943,12 @@ pub fn cb_lineup(speaker: &str, model: &str) -> Vec<String> {
     } else {
         model
     };
+    // Pad to the longest label so the colons sit on one vertical line.
     ["NUKUMI", "ROBO-ANKA", "GUEST"]
         .into_iter()
         .map(|label| {
             let brain = if label == active { spoken } else { OTHER_LINE_BRAIN };
-            format!("C.B. {label}: {brain}")
+            format!("C.B. {label:<9}: {brain}")
         })
         .collect()
 }
@@ -1958,29 +1959,20 @@ fn draw_cb_lineup(buf: &mut [u8], speaker: &str, model: &str) {
     } else {
         cb_speaker_label(speaker)
     };
-    let lines = cb_lineup(speaker, model);
-    let gap = 2i32;
-    let chars: i32 = lines.iter().map(|t| t.chars().count() as i32).sum();
-    let scale = 2;
-    let width = (chars + gap * (lines.len() as i32 - 1)) * 6 * scale;
-    let mut x = ((WIDTH as i32) - width) / 2;
-    // y=700 and below is outside the flat side-column check. One row, so the names stay in a line.
-    let y = 702;
-    for (i, text) in lines.iter().enumerate() {
+    // Upper left column: above the thinking overlay (y=170) and above the flat-side check (y=150).
+    let y0 = 24;
+    let pitch = 14;
+    for (i, text) in cb_lineup(speaker, model).iter().enumerate() {
         if !text.is_ascii() {
             continue;
         }
-        let bright = !active.is_empty() && text.starts_with(&format!("C.B. {active}:"));
+        let bright = !active.is_empty() && text.starts_with(&format!("C.B. {active}"));
         let color = if bright {
             [226, 232, 240]
         } else {
             [148, 163, 184]
         };
-        draw_ascii(buf, x, y, scale, text, color);
-        x += (text.chars().count() as i32) * 6 * scale;
-        if i + 1 < lines.len() {
-            x += gap * 6 * scale;
-        }
+        draw_ascii(buf, 16, y0 + (i as i32) * pitch, 1, text, color);
     }
 }
 
@@ -2089,17 +2081,18 @@ mod tests {
         assert_eq!(
             lined,
             vec![
-                "C.B. NUKUMI: Qwen3-30B".to_string(),
+                "C.B. NUKUMI   : Qwen3-30B".to_string(),
                 format!("C.B. ROBO-ANKA: {DERYOU_LINE_BRAIN}"),
-                "C.B. GUEST: Qwen3-30B".to_string(),
+                "C.B. GUEST    : Qwen3-30B".to_string(),
             ]
         );
+        assert!(lined.iter().all(|t| t.find(':') == Some(14)));
         assert_eq!(
             cb_lineup("", ""),
             vec![
-                "C.B. NUKUMI: Qwen3-30B".to_string(),
+                "C.B. NUKUMI   : Qwen3-30B".to_string(),
                 "C.B. ROBO-ANKA: Qwen3-30B".to_string(),
-                "C.B. GUEST: Qwen3-30B".to_string(),
+                "C.B. GUEST    : Qwen3-30B".to_string(),
             ]
         );
     }
@@ -2119,8 +2112,8 @@ mod tests {
             "",
         );
         let mut ink = 0u32;
-        for y in 702..718 {
-            for x in 200..1080 {
+        for y in 24..66 {
+            for x in 16..260 {
                 let i = ((y as usize) * WIDTH + x) * 3;
                 if buf[i] == 148 && buf[i + 1] == 163 && buf[i + 2] == 184 {
                     ink += 1;
