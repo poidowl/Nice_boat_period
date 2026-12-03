@@ -54,6 +54,19 @@ def wrap_jp(text: str, max_chars: int = 14, max_rows: int = 4) -> list[str]:
 
 
 EN_Y = 100
+FLASH_SUB_MIN = 24
+FLASH_SUB_MAX = 48
+FLASH_SUB_MAX_WITH_EN = 36
+FLASH_SUB_MAX_W = CARD_W - 2 * PAD - 16
+
+
+def flash_sub_size_pillow(font_path: str, text: str, english: str) -> int:
+    from PIL import ImageFont
+
+    size = FLASH_SUB_MAX_WITH_EN if english else FLASH_SUB_MAX
+    while size > FLASH_SUB_MIN and ImageFont.truetype(font_path, size).getlength(text) > FLASH_SUB_MAX_W:
+        size -= 2
+    return size
 
 
 def fit_latin(draw, text: str, font, max_w: int) -> str:
@@ -65,7 +78,7 @@ def fit_latin(draw, text: str, font, max_w: int) -> str:
     return cut.rstrip() + "…"
 
 
-def render_with_pillow(speaker: str, subtitle: str, state: str, out_ppm: str, english: str = "") -> bool:
+def render_with_pillow(speaker: str, subtitle: str, state: str, out_ppm: str, english: str = "", big: bool = False) -> bool:
     try:
         from PIL import Image, ImageDraw, ImageFont
     except ImportError:
@@ -80,7 +93,7 @@ def render_with_pillow(speaker: str, subtitle: str, state: str, out_ppm: str, en
 
     spk_font = ImageFont.truetype(font_path, 21 if has_note else 22)
     badge_font = ImageFont.truetype(font_path, 14 if has_note else 15)
-    sub_size = 24
+    sub_size = flash_sub_size_pillow(font_path, main_sub, english) if big else 24
     sub_font = ImageFont.truetype(font_path, sub_size)
     note_font = ImageFont.truetype(font_path, 20)
 
@@ -106,8 +119,8 @@ def render_with_pillow(speaker: str, subtitle: str, state: str, out_ppm: str, en
     draw.rounded_rectangle([bx, top_y + 1, bx + 66, top_y + 25], radius=12, fill=(18, 26, 40), outline=badge_border, width=2)
     draw.text((bx + 13, top_y + 4), badge_txt, font=badge_font, fill=badge_fg)
 
-    wrapped = wrap_jp(main_sub, 14, 3 if has_note else 4)
-    base_y = 46
+    wrapped = wrap_jp(main_sub, 14, 1 if big else (3 if has_note else 4))
+    base_y = 44 if big else 46
     row_step = 25
     box_h = 26
     for row_idx, line in enumerate(wrapped):
@@ -148,7 +161,7 @@ def render_with_pillow(speaker: str, subtitle: str, state: str, out_ppm: str, en
     return True
 
 
-def render_with_macos_jxa(speaker: str, subtitle: str, state: str, out_ppm: str, english: str = "") -> bool:
+def render_with_macos_jxa(speaker: str, subtitle: str, state: str, out_ppm: str, english: str = "", big: bool = False) -> bool:
     if sys.platform != "darwin":
         return False
     main_sub, fact_note = split_subtitle_and_fact_note(subtitle)
@@ -163,6 +176,7 @@ const note = ObjC.unwrap(args.objectAtIndex(7));
 const st   = ObjC.unwrap(args.objectAtIndex(8));
 const out  = ObjC.unwrap(args.objectAtIndex(9));
 const en   = ObjC.unwrap(args.objectAtIndex(10));
+const isBig = (ObjC.unwrap(args.objectAtIndex(11)) === '1');
 const W = 386, H = 148;
 const hasNote = (note && note.length > 0);
 const rep = $.NSBitmapImageRep.alloc.initWithBitmapDataPlanesPixelsWidePixelsHighBitsPerSampleSamplesPerPixelHasAlphaIsPlanarColorSpaceNameBytesPerRowBitsPerPixel(
@@ -174,7 +188,8 @@ $.NSColor.blackColor.setFill;
 $.NSBezierPath.fillRect($.NSMakeRect(0, 0, W, H));
 const isBeep = (st === 'BEEP');
 const spkFont = $.NSFont.boldSystemFontOfSize(hasNote ? 21 : 22);
-const subFont = $.NSFont.boldSystemFontOfSize(24);
+const subSize = isBig ? fitFlashSize(sub, (en && en.length > 0) ? 36 : 48) : 24;
+const subFont = $.NSFont.boldSystemFontOfSize(subSize);
 const noteFont = $.NSFont.boldSystemFontOfSize(20);
 const spkCol = isBeep
   ? $.NSColor.colorWithCalibratedRedGreenBlueAlpha(1.0, 0.77, 0.24, 1.0)
@@ -188,10 +203,17 @@ const badgeLabel = isBeep ? '  [BEEP]' : '  [LIVE]';
 const d1 = $({'NSFont': spkFont, 'NSColor': spkCol});
 function widthOf(s, attrs) { return $.NSString.stringWithString(s).sizeWithAttributes(attrs).width; }
 function cx(w) { return Math.max(12, (W - w) / 2); }
+function fitFlashSize(s, cap) {
+  for (let z = cap; z > 24; z -= 2) {
+    if (widthOf(s, $({'NSFont': $.NSFont.boldSystemFontOfSize(z)})) <= W - 24 - 16) return z;
+  }
+  return 24;
+}
 $.NSString.stringWithString(spk + badgeLabel).drawAtPointWithAttributes($.NSMakePoint(cx(widthOf(spk + badgeLabel, d1)), hasNote ? 114 : 108), d1);
 const d2 = $({'NSFont': subFont, 'NSColor': subCol});
 sub.split('\n').forEach((ln, i) => {
-  $.NSString.stringWithString(ln).drawAtPointWithAttributes($.NSMakePoint(cx(widthOf(ln, d2)), 74 - 25 * i), d2);
+  const y = isBig ? H - 44 - 1.2 * subSize : 74 - 25 * i;
+  $.NSString.stringWithString(ln).drawAtPointWithAttributes($.NSMakePoint(cx(widthOf(ln, d2)), y), d2);
 });
 if (en && en.length > 0) {
   const enFont = $.NSFont.systemFontOfSize(16);
@@ -211,10 +233,10 @@ $.NSGraphicsContext.restoreGraphicsState;
 const png = rep.representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $.NSDictionary.dictionary);
 png.writeToFileAtomically(out, true);
 """
-    wrapped = "\n".join(wrap_jp(main_sub, 14, 3 if fact_note else 4))
+    wrapped = "\n".join(wrap_jp(main_sub, 14, 1 if big else (3 if fact_note else 4)))
     en_line = english if len(english) <= 40 else english[:39].rstrip() + "…"
     subprocess.run(
-        ["osascript", "-l", "JavaScript", "-e", jxa, speaker, wrapped, fact_note, state, png_tmp, en_line],
+        ["osascript", "-l", "JavaScript", "-e", jxa, speaker, wrapped, fact_note, state, png_tmp, en_line, "1" if big else "0"],
         check=True,
     )
     subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", png_tmp, "-f", "image2", "-vcodec", "ppm", out_ppm], check=True)
@@ -261,16 +283,24 @@ def run_self_test() -> None:
             data = open(os.path.join(flash_dir, f"{i:04d}.ppm"), "rb").read()
             assert data.startswith(f"P6\n{CARD_W} {CARD_H}\n255\n".encode("ascii"))
 
+        big_ppm = os.path.join(td, "big.ppm")
+        if render_with_pillow("ロボアンカ", "あいうえおかき", "LIVE", big_ppm, big=True):
+            from PIL import Image
+            im = Image.open(big_ppm)
+            px = im.load()
+            ys = [y for y in range(30, 112) for x in range(im.width) if px[x, y][0] > 240 and px[x, y][1] > 240]
+            assert ys and max(ys) - min(ys) >= 30, (min(ys, default=-1), max(ys, default=-1))
+
     latin = wrap_jp("Hello wrapping world again", 14, 4)
     assert all(len(line) <= 14 for line in latin), latin
     assert "wrapping" in " ".join(latin).split(), latin
     print("RENDER_SUB_PGM_SELF_TEST_OK")
 
 
-def render_card(speaker: str, subtitle: str, state: str, out_ppm: str, english: str = "") -> None:
+def render_card(speaker: str, subtitle: str, state: str, out_ppm: str, english: str = "", big: bool = False) -> None:
     if not (
-        render_with_pillow(speaker, subtitle, state, out_ppm, english)
-        or render_with_macos_jxa(speaker, subtitle, state, out_ppm, english)
+        render_with_pillow(speaker, subtitle, state, out_ppm, english, big)
+        or render_with_macos_jxa(speaker, subtitle, state, out_ppm, english, big)
     ):
         with open(out_ppm, "wb") as f:
             f.write(f"P6\n{CARD_W} {CARD_H}\n255\n".encode("ascii"))
@@ -281,7 +311,7 @@ def render_flash(out_dir: str, speaker: str, state: str, note: str, english: str
     os.makedirs(out_dir, exist_ok=True)
     for i, phrase in enumerate(phrases):
         subtitle = f"{phrase}\n{note}" if note else phrase
-        render_card(speaker, subtitle, state, os.path.join(out_dir, f"{i:04d}.ppm"), english)
+        render_card(speaker, subtitle, state, os.path.join(out_dir, f"{i:04d}.ppm"), english, big=True)
 
 
 def main() -> None:
