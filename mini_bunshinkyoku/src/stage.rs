@@ -604,6 +604,7 @@ impl StageWorld {
         mouth_open: f32,
         cue: &SceneCue,
         overlay: Option<&SubtitleOverlay>,
+        brain: &str,
     ) {
         if state == AirState::NiceBoat {
             render_nice_boat(buf, frame_idx);
@@ -762,7 +763,7 @@ impl StageWorld {
         // thinking columns and the HUD sit in screen space so they do not pan.
         paint_side_columns(buf);
         draw_thinking_columns(buf);
-        draw_brain_credits(buf);
+        draw_line_credit(buf, active_speaker, brain);
 
         // 5. BEEP glitch scanbars when 1kHz censor fires
         if state == AirState::Beep {
@@ -866,6 +867,7 @@ pub fn render_frame(
         mouth_open,
         &cue,
         overlay,
+        OTHER_LINE_BRAIN,
     );
 }
 
@@ -1898,42 +1900,59 @@ fn draw_thinking_columns(buf: &mut [u8]) {
     }
 }
 
-static CHARACTER_BRAINS: std::sync::OnceLock<Vec<(String, String)>> = std::sync::OnceLock::new();
+/// Model name on a line whose script is デ量's interview underlay.
+pub const DERYOU_LINE_BRAIN: &str = "qwen3.8-flash-next-q2_0";
+/// Model name on every other spoken line.
+pub const OTHER_LINE_BRAIN: &str = "Qwen3-30B";
 
-/// `(speaker, brain)` pairs read once at startup. Brains are ASCII because the 5x7 font only covers ASCII.
-pub fn set_character_brains(pairs: Vec<(String, String)>) {
-    let _ = CHARACTER_BRAINS.set(pairs);
-}
-
-fn brain_credit_label(speaker: &str) -> Option<&'static str> {
-    match speaker {
-        "ぬくみ" => Some("NUKUMI"),
-        "ロボアンカ" => Some("ROBO-ANKA"),
-        _ => None,
+/// `interview_` shelf ids are the Japanese lines written from デ量's answers.
+pub fn line_brain_model(script_id: &str) -> &'static str {
+    if script_id.starts_with("interview_") {
+        DERYOU_LINE_BRAIN
+    } else {
+        OTHER_LINE_BRAIN
     }
 }
 
-fn draw_brain_credits(buf: &mut [u8]) {
-    let Some(pairs) = CHARACTER_BRAINS.get() else {
+pub fn cb_speaker_label(speaker: &str) -> &'static str {
+    let s = speaker.trim();
+    if s.contains("ロボ") {
+        "ROBO-ANKA"
+    } else if s.is_empty() || s.contains("ぬくみ") || s == "局" {
+        "NUKUMI"
+    } else {
+        "GUEST"
+    }
+}
+
+pub fn cb_credit_line(speaker: &str, model: &str) -> String {
+    format!("C.B. {}: {}", cb_speaker_label(speaker), model)
+}
+
+fn draw_line_credit(buf: &mut [u8], speaker: &str, model: &str) {
+    if model.is_empty() {
         return;
-    };
-    let color = [148, 163, 184];
-    for (speaker, brain) in pairs {
-        let Some(label) = brain_credit_label(speaker) else {
-            continue;
-        };
-        let text = format!("C.B. {}: {}", label, brain);
-        if !text.is_ascii() {
-            continue;
-        }
-        let width = (text.chars().count() as i32) * 6 * 2;
-        let x0 = if speaker == "ぬくみ" {
-            12
-        } else {
-            WIDTH as i32 - 12 - width
-        };
-        draw_ascii(buf, x0, HEIGHT as i32 - 20, 2, &text, color);
     }
+    let text = cb_credit_line(speaker, model);
+    if !text.is_ascii() {
+        return;
+    }
+    let chars = text.chars().count() as i32;
+    let left = cb_speaker_label(speaker) == "NUKUMI";
+    let band_edge = if left {
+        CROP_CENTRE_X - CROP_HALF_W
+    } else {
+        WIDTH as i32 - (CROP_CENTRE_X + CROP_HALF_W)
+    };
+    let avail = (band_edge - 16).max(6);
+    let scale = if chars * 12 <= avail { 2 } else { 1 };
+    let width = chars * 6 * scale;
+    let x0 = if left {
+        16
+    } else {
+        WIDTH as i32 - 16 - width
+    };
+    draw_ascii(buf, x0, 700, scale, &text, [148, 163, 184]);
 }
 
 fn draw_ascii(buf: &mut [u8], x0: i32, y0: i32, scale: i32, text: &str, c: [u8; 3]) {
@@ -2021,13 +2040,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cb_credit_uses_deryou_model_only_for_interview_scripts() {
+        assert_eq!(line_brain_model("interview_1796264252"), DERYOU_LINE_BRAIN);
+        assert_eq!(line_brain_model("other_skit"), OTHER_LINE_BRAIN);
+        assert_eq!(line_brain_model(""), OTHER_LINE_BRAIN);
+        assert_eq!(
+            cb_credit_line("ロボアンカ", line_brain_model("interview_a")),
+            "C.B. ROBO-ANKA: qwen3.8-flash-next-q2_0"
+        );
+        assert_eq!(
+            cb_credit_line("ぬくみ", line_brain_model("kotatsu_01")),
+            "C.B. NUKUMI: Qwen3-30B"
+        );
+        assert_eq!(
+            cb_credit_line("深夜プリン", OTHER_LINE_BRAIN),
+            "C.B. GUEST: Qwen3-30B"
+        );
+    }
+
+    #[test]
     fn camera_pans_between_speakers_while_they_hold_their_marks() {
         let mut world = StageWorld::new();
         let mut buf = vec![0u8; FRAME_BYTES];
         let cue = SceneCue::infer("ぬくみ", "こんやもぬるいね", AirState::Live, "");
         assert!((world.camera_x - CROP_CENTRE_X as f32).abs() < 0.1);
         for frame in 0..50 {
-            world.step_and_render(&mut buf, AirState::Live, frame, "ぬくみ", 0.4, &cue, None);
+            world.step_and_render(&mut buf, AirState::Live, frame, "ぬくみ", 0.4, &cue, None, OTHER_LINE_BRAIN);
         }
         assert!((world.nukumi_x - NUKUMI_MARK_X).abs() < 0.1);
         assert!((world.robo_x - ROBO_MARK_X).abs() < 0.1);
@@ -2052,6 +2090,7 @@ mod tests {
                 0.4,
                 &robo_cue,
                 None,
+                OTHER_LINE_BRAIN,
             );
         }
         assert!((world.nukumi_x - NUKUMI_MARK_X).abs() < 0.1);
@@ -2099,7 +2138,7 @@ mod tests {
             let mut buf = vec![0u8; FRAME_BYTES];
             let cue = SceneCue::infer(speaker, "室温センサーは18.2度なのだ。", AirState::Live, "");
             for frame in 0..90 {
-                world.step_and_render(&mut buf, AirState::Live, frame, speaker, 0.5, &cue, None);
+                world.step_and_render(&mut buf, AirState::Live, frame, speaker, 0.5, &cue, None, OTHER_LINE_BRAIN);
             }
             assert!(
                 (world.nukumi_x - NUKUMI_MARK_X).abs() < 0.1
@@ -2166,7 +2205,7 @@ mod tests {
         assert_eq!(cue_data.theme, StageTheme::Cyber);
         assert_eq!(cue_data.data_tag, "18.2C");
 
-        world.step_and_render(&mut buf_a, AirState::Live, 0, "ぬくみ", 0.5, &cue_data, None);
+        world.step_and_render(&mut buf_a, AirState::Live, 0, "ぬくみ", 0.5, &cue_data, None, OTHER_LINE_BRAIN);
         // Summon デ量-designed guest 省エネ電球 with custom DiamondSpirit gene + Swap blocking!
         let plan = StagePlan {
             exp_id: "exp_test".into(),
@@ -2214,6 +2253,7 @@ mod tests {
                 0.7,
                 &cue_guest,
                 None,
+                OTHER_LINE_BRAIN,
             );
             peak_motion = peak_motion.max(world.last_motion_pct);
         }
