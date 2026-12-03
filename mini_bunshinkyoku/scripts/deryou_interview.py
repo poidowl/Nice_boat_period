@@ -216,11 +216,42 @@ def _answers_text(chain, transcript: list[str]) -> str:
     return ""
 
 
+def _fit_ja_lines(raw: str) -> list[str]:
+    pieces: list[str] = []
+    for ln in strip_think(raw).splitlines():
+        s = ln.strip()
+        if s.startswith("ロボアンカ"):
+            s = s[len("ロボアンカ"):].lstrip(" ：:")
+        buf = ""
+        for ch in s:
+            buf += ch
+            if ch in "。！？!?" or len(buf) >= MAX_JA_LINE_CHARS:
+                if buf.strip():
+                    pieces.append(buf.strip())
+                buf = ""
+        if buf.strip():
+            pieces.append(buf.strip())
+    out: list[str] = []
+    for piece in pieces:
+        if len(piece) > MAX_JA_LINE_CHARS:
+            piece = piece[:MAX_JA_LINE_CHARS]
+        if _is_safe_ja(piece):
+            out.append(piece)
+        if len(out) >= MAX_LINES:
+            break
+    return out
+
+
 def _translate(ask, answers: str) -> list[str]:
     if not answers.strip():
         return []
-    picked = _pick_lines(ask(SYSTEM_TRANSLATE_JA, answers), "ロボアンカ", MAX_LINES)
-    return [ln for ln in picked if _is_safe_ja(ln)][:MAX_LINES]
+    lines = _fit_ja_lines(ask(SYSTEM_TRANSLATE_JA, answers))
+    if lines:
+        return lines
+    short = "\n".join(answers.splitlines()[:4])
+    if short == answers:
+        return []
+    return _fit_ja_lines(ask(SYSTEM_TRANSLATE_JA, short))
 
 
 def _translate_then_finish(state, now, chain, transcript: list[str], ask):
@@ -439,7 +470,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     def ask(system: str, user: str) -> str:
-        return call_deryou_direct_http(args.kanbouba_url.strip(), args.kanbouba_model.strip(), system, user, timeout_sec=120)
+        return call_deryou_direct_http(args.kanbouba_url.strip(), args.kanbouba_model.strip(), system, user, timeout_sec=300)
 
     try:
         new_state, lines, msg = step(state, now, sheet, args.tab, due, ask)
@@ -513,6 +544,10 @@ def _self_test() -> int:
     assert _pick_lines(raw, "答") == ["一个", "两个"]
     assert _pick_lines("答：a\n答：b\n答：c\n答：d", "答", 2) == ["a", "b"]
     assert _pick_lines("ロボアンカ：テストです\n他", "ロボアンカ") == ["テストです"]
+    long = "あ" * 20 + "。" + "い" * 20 + "。"
+    fitted = _fit_ja_lines("ロボアンカ：" + long + "这は駄目\nロボアンカ：残る")
+    assert fitted == ["あ" * 20 + "。", "い" * 20 + "。", "残る"], fitted
+    assert all(_is_safe_ja(x) for x in fitted)
 
     headers = ["REQUEST", "日時（JST）", "bench", "書いた人", "状態", "SYSTEM", "答え（content）", "考える"]
     hmap = {name: i for i, name in enumerate(headers)}
