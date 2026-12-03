@@ -1793,6 +1793,7 @@ fn load_live_topics(repo_dir: &Path, work_dir: &Path) -> Vec<String> {
     LIVE_TOPICS.iter().map(|&s| s.to_string()).collect()
 }
 
+#[allow(dead_code)] // 掛け合いは停止中。インタビュー以外で关亡婆を呼ばない。
 fn spawn_llm_prefetcher(
     llm_url: String,
     llm_model: String,
@@ -2158,18 +2159,13 @@ fn main() {
     spawn_measurement_sampler(cfg.work_dir.clone(), Arc::clone(&feedback), started);
     let _ = THINK_RENDER_DIRS.set((cfg.scripts_dir.clone(), cfg.work_dir.clone()));
 
-    let llm_prefetch_rx = cfg.llm_url.as_ref().map(|u| {
-        spawn_llm_prefetcher(
-            u.clone(),
-            cfg.llm_model.clone(),
-            cfg.repo_dir.clone(),
-            cfg.work_dir.clone(),
-            Arc::clone(&feedback),
-        )
-    });
+    if cfg.llm_url.is_some() {
+        eprintln!("[mini_bunshinkyoku] 关亡婆の掛け合いとコメント返しは停止。呼ぶのはインタビューだけ");
+    }
+    let llm_prefetch_rx: Option<mpsc::Receiver<PrefetchedBeat>> = None;
 
     let (comment_req_tx, comment_rep_rx) = spawn_comment_worker(
-        cfg.llm_url.clone(),
+        None,
         cfg.llm_model.clone(),
         cfg.repo_dir.clone(),
         cfg.work_dir.clone(),

@@ -141,11 +141,9 @@ verify_scripts() {
 run_deryou_tick() {
   local repo_dir="$1"
   local live_work_dir="$2"
-  local script="$repo_dir/mini_bunshinkyoku/scripts/deryou_kritik.py"
-  [ -f "$script" ] || return 0
   [ -f "$live_work_dir/air_log.jsonl" ] || return 0
   [ ! -f "$live_work_dir/DERYOU_OFF" ] || return 0
-  python3 "$script" --work "$live_work_dir" --tick || true
+  # デ量はインタビューの回答だけ。批評（deryou_kritik.py）は積まない。
   python3 "$repo_dir/mini_bunshinkyoku/scripts/deryou_interview.py" --work "$live_work_dir" || true
 }
 
