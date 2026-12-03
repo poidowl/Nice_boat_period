@@ -10,8 +10,8 @@
 //! The mouth follows the mora timeline of the line ぬくみ is speaking (`kuda::MouthSpan`), and
 //! falls back to the volume-driven opening when there is no timeline. The current outfit's
 //! layers are loaded on demand (gingham is also compiled in as a fallback). Changing outfit
-//! swaps the layer reference only; it adds no per-frame work. The look name is drawn at her
-//! chest from baked glyphs (`nukumi_outfit`).
+//! swaps the layer reference only; it adds no per-frame work. The look name is drawn over her
+//! hands as a subtitle caption from baked glyphs (`nukumi_outfit`).
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -124,7 +124,7 @@ pub fn assets() -> Option<Arc<Assets>> {
         .clone()
 }
 
-fn b64_decode(s: &str) -> Option<Vec<u8>> {
+pub(crate) fn b64_decode(s: &str) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(s.len() * 3 / 4);
     let mut acc = 0u32;
     let mut bits = 0u32;

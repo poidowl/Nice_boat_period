@@ -163,14 +163,16 @@ struct PackCache {
     shards: Vec<Arc<PackShard>>,
 }
 
-/// Gather bytes for one wardrobe shard: a single `wardrobe_N.rnpz` / `.rnp`,
-/// or `wardrobe_N.rnpz.00` + `.01` + … concatenated in order.
+/// Gather bytes for one wardrobe shard: a single `wardrobe_N.rnpz` / `.rnpz.b64` / `.rnp`,
+/// or numbered parts (`wardrobe_N.rnpz.00`, `wardrobe_N.rnpz.b64.00`, …) concatenated in order.
 fn read_shard_bytes(assets_dir: &Path) -> Vec<Vec<u8>> {
     let Ok(rd) = std::fs::read_dir(assets_dir) else {
         return Vec::new();
     };
-    let mut complete: Vec<PathBuf> = Vec::new();
-    let mut parts: HashMap<String, Vec<(u32, PathBuf)>> = HashMap::new();
+    let mut complete_bin: Vec<PathBuf> = Vec::new();
+    let mut complete_b64: Vec<PathBuf> = Vec::new();
+    let mut parts_bin: HashMap<String, Vec<(u32, PathBuf)>> = HashMap::new();
+    let mut parts_b64: HashMap<String, Vec<(u32, PathBuf)>> = HashMap::new();
     let mut raw: Vec<PathBuf> = Vec::new();
     for e in rd.flatten() {
         let p = e.path();
@@ -178,14 +180,27 @@ fn read_shard_bytes(assets_dir: &Path) -> Vec<Vec<u8>> {
         let Some(rest) = name.strip_prefix("wardrobe_") else {
             continue;
         };
-        if let Some((stem, part)) = rest.split_once(".rnpz.") {
+        if let Some((stem, part)) = rest.split_once(".rnpz.b64.") {
             if let Ok(n) = part.parse::<u32>() {
-                parts.entry(stem.to_string()).or_default().push((n, p));
+                parts_b64.entry(stem.to_string()).or_default().push((n, p));
             }
             continue;
         }
+        if let Some((stem, part)) = rest.split_once(".rnpz.") {
+            // "0.rnpz.b64" also splits here (part == "b64"); let it fall through.
+            if !rest.contains(".rnpz.b64") {
+                if let Ok(n) = part.parse::<u32>() {
+                    parts_bin.entry(stem.to_string()).or_default().push((n, p));
+                }
+                continue;
+            }
+        }
+        if rest.ends_with(".rnpz.b64") {
+            complete_b64.push(p);
+            continue;
+        }
         if rest.ends_with(".rnpz") {
-            complete.push(p);
+            complete_bin.push(p);
             continue;
         }
         if rest.ends_with(".rnp") && !rest.contains(".rnpz") {
@@ -193,43 +208,73 @@ fn read_shard_bytes(assets_dir: &Path) -> Vec<Vec<u8>> {
         }
     }
     let mut out = Vec::new();
-    complete.sort();
-    for p in &complete {
-        if let Ok(bytes) = std::fs::read(p) {
-            out.push(bytes);
-        }
-        if let Some(stem) = p
-            .file_name()
+    let mut taken: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    let take_stem = |p: &PathBuf| -> Option<String> {
+        p.file_name()
             .and_then(|n| n.to_str())
             .and_then(|n| n.strip_prefix("wardrobe_"))
-            .and_then(|n| n.strip_suffix(".rnpz"))
-        {
-            parts.remove(stem);
+            .map(|n| {
+                n.trim_end_matches(".rnpz.b64")
+                    .trim_end_matches(".rnpz")
+                    .to_string()
+            })
+    };
+
+    complete_bin.sort();
+    for p in &complete_bin {
+        if let Ok(bytes) = std::fs::read(p) {
+            out.push(bytes);
+            if let Some(s) = take_stem(p) {
+                taken.insert(s);
+            }
         }
     }
-    let mut keys: Vec<_> = parts.keys().cloned().collect();
-    keys.sort();
-    for k in keys {
-        if let Some(mut list) = parts.remove(&k) {
-            list.sort_by_key(|(n, _)| *n);
-            let mut bytes = Vec::new();
-            let mut ok = true;
-            for (_, p) in list {
-                match std::fs::read(&p) {
-                    Ok(b) => bytes.extend_from_slice(&b),
-                    Err(_) => {
-                        ok = false;
-                        break;
+    complete_b64.sort();
+    for p in &complete_b64 {
+        let Some(s) = take_stem(p) else { continue };
+        if taken.contains(&s) {
+            continue;
+        }
+        if let Ok(bytes) = std::fs::read(p) {
+            out.push(bytes);
+            taken.insert(s);
+        }
+    }
+
+    let concat_parts = |map: &mut HashMap<String, Vec<(u32, PathBuf)>>,
+                        taken: &mut std::collections::HashSet<String>,
+                        out: &mut Vec<Vec<u8>>| {
+        let mut keys: Vec<_> = map.keys().cloned().collect();
+        keys.sort();
+        for k in keys {
+            if taken.contains(&k) {
+                continue;
+            }
+            if let Some(mut list) = map.remove(&k) {
+                list.sort_by_key(|(n, _)| *n);
+                let mut bytes = Vec::new();
+                let mut ok = true;
+                for (_, p) in list {
+                    match std::fs::read(&p) {
+                        Ok(b) => bytes.extend_from_slice(&b),
+                        Err(_) => {
+                            ok = false;
+                            break;
+                        }
                     }
                 }
-            }
-            if ok && !bytes.is_empty() {
-                out.push(bytes);
+                if ok && !bytes.is_empty() {
+                    out.push(bytes);
+                    taken.insert(k);
+                }
             }
         }
-    }
-    // Uncompressed `.rnp` is only for local bakes when no zlib shard is present.
-    if complete.is_empty() && out.is_empty() {
+    };
+    concat_parts(&mut parts_bin, &mut taken, &mut out);
+    concat_parts(&mut parts_b64, &mut taken, &mut out);
+
+    if out.is_empty() {
         raw.sort();
         for p in raw {
             if let Ok(bytes) = std::fs::read(&p) {
@@ -240,16 +285,25 @@ fn read_shard_bytes(assets_dir: &Path) -> Vec<Vec<u8>> {
     out
 }
 
-/// Decode one shard payload: zlib if it looks like zlib, otherwise raw RNKPACK1.
+/// Decode one shard payload: optional base64, then zlib if it looks like zlib, otherwise raw RNKPACK1.
 fn decode_shard(bytes: Vec<u8>) -> Option<PackShard> {
-    if bytes.len() >= 2
-        && bytes[0] == 0x78
-        && (bytes[1] == 0x01 || bytes[1] == 0x9c || bytes[1] == 0xda)
-    {
+    let bytes = if looks_like_zlib(&bytes) || bytes.starts_with(b"RNKPACK1") {
+        bytes
+    } else {
+        let s = std::str::from_utf8(&bytes).ok()?;
+        crate::rust_nukumi::b64_decode(s)?
+    };
+    if looks_like_zlib(&bytes) {
         let inflated = crate::inflate::zlib_inflate(&bytes)?;
         return parse_pack(inflated);
     }
     parse_pack(bytes)
+}
+
+fn looks_like_zlib(bytes: &[u8]) -> bool {
+    bytes.len() >= 2
+        && bytes[0] == 0x78
+        && (bytes[1] == 0x01 || bytes[1] == 0x9c || bytes[1] == 0xda)
 }
 
 fn pack_shards(assets_dir: &Path) -> Vec<Arc<PackShard>> {
@@ -625,6 +679,27 @@ pub fn test_work_dir(tag: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn looks_load_from_b64_packs_without_loose_files() {
+        let src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/rust_nukumi");
+        let work = test_work_dir("pack_b64_only");
+        for e in std::fs::read_dir(&src).unwrap().flatten() {
+            let p = e.path();
+            let name = p.file_name().unwrap().to_string_lossy();
+            if name.ends_with(".rnpz.b64") || name == "looks.txt" {
+                std::fs::copy(&p, work.join(name.as_ref())).unwrap();
+            }
+        }
+        assert!(!work.join("itsumo.rnk").is_file());
+        assert!(!work.join("wardrobe_0.rnpz").is_file());
+        assert!(look_is_baked(&work, "itsumo"));
+        assert!(look_is_baked(&work, "april"));
+        assert!(crate::rust_nukumi::load_look(&work, "itsumo").is_some());
+        assert!(crate::rust_nukumi::load_look(&work, "april").is_some());
+        assert_eq!(baked_looks(&work).len(), 64);
+        let _ = std::fs::remove_dir_all(&work);
+    }
 
     #[test]
     fn looks_load_from_packs_without_loose_files() {

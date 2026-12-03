@@ -41,27 +41,39 @@ def pack_raw(keys):
     return ('\n'.join(header) + '\n').encode('ascii') + b''.join(blobs)
 
 
-def write_zlib(path, raw, max_part):
-    z = zlib.compress(raw, 9)
-    # Drop leftover part files for this stem so a complete shard wins cleanly.
-    stem = os.path.basename(path)
-    d = os.path.dirname(path)
+def write_b64_parts(path, data, max_part):
+    """Write ASCII base64 so push_files can transport the pack (it cannot read binary)."""
+    import base64
+    text = base64.b64encode(data).decode('ascii')
+    b64_path = path + '.b64'
+    # Drop leftover part files for this stem.
+    stem = os.path.basename(b64_path)
+    d = os.path.dirname(b64_path)
     for name in os.listdir(d):
         if name.startswith(stem + '.'):
             os.remove(os.path.join(d, name))
-    if max_part and len(z) > max_part:
+    if max_part and len(text) > max_part:
         n = 0
-        for i, off in enumerate(range(0, len(z), max_part)):
-            part = z[off:off + max_part]
-            with open(f'{path}.{i:02d}', 'wb') as f:
+        for i, off in enumerate(range(0, len(text), max_part)):
+            part = text[off:off + max_part]
+            with open(f'{b64_path}.{i:02d}', 'w') as f:
                 f.write(part)
             n += 1
-        if os.path.exists(path):
-            os.remove(path)
-        return len(z), n
+        if os.path.exists(b64_path):
+            os.remove(b64_path)
+        return len(text), n
+    with open(b64_path, 'w') as f:
+        f.write(text)
+    return len(text), 1
+
+
+def write_zlib(path, raw, max_part):
+    z = zlib.compress(raw, 9)
+    # Always keep a local binary .rnpz for dev; the repo transport uses .rnpz.b64.
     with open(path, 'wb') as f:
         f.write(z)
-    return len(z), 1
+    tlen, nparts = write_b64_parts(path, z, max_part)
+    return len(z), tlen, nparts
 
 
 def main():
@@ -82,10 +94,10 @@ def main():
             with open(raw_path, 'wb') as f:
                 f.write(raw)
         path = os.path.join(ASSETS, f'wardrobe_{i}.rnpz')
-        zlen, nparts = write_zlib(path, raw, args.max_part)
+        zlen, tlen, nparts = write_zlib(path, raw, args.max_part)
         total_z += zlen
         parts += nparts
-        print(f'{os.path.basename(path)} looks={len(shard_keys)} raw={len(raw)} zlib={zlen} parts={nparts}')
+        print(f'{os.path.basename(path)} looks={len(shard_keys)} raw={len(raw)} zlib={zlen} b64={tlen} parts={nparts}')
     print(f'total_zlib={total_z} parts={parts}')
     return 0
 
