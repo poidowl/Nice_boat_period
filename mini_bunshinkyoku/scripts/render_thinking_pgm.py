@@ -18,9 +18,11 @@ FRAME_W = 1280
 FRAME_H = 720
 FONT_SIZE = 19
 LINE_H = 26
-# The left column starts below the C.B. lineup and the LLM panel (y 0..332);
-# keep in step with THINK_COLS in stage.rs. No left THINK label: that slot is the panel.
-COLUMNS = [(24, 340, 413, 496), (866, 170, 1256, 496)]
+# Left: below the C.B. lineup and the LLM panel (y 0..332).
+# Right: the gap between the JST clock (ends y 34) and Rust ぬくみ (y 150),
+# so the text never crosses her face. Keep in step with THINK_COLS in stage.rs.
+# No THINK label: the left slot is the LLM panel, the right slot is only four lines.
+COLUMNS = [(24, 340, 413, 496), (866, 40, 1256, 146)]
 LABEL_XY = None
 TEXT_COL = (203, 213, 225)
 LABEL_COL = (56, 189, 248)
@@ -111,6 +113,15 @@ def run_self_test():
                 for y in range(340, 400)
             )
             assert has_left_ink, "left column should contain text"
+            has_right_ink = any(
+                any(center[(y * FRAME_W + 866) * 3:(y * FRAME_W + 1256) * 3])
+                for y in range(40, 146)
+            )
+            assert has_right_ink, "right strip above ぬくみ should contain text"
+            # Rust ぬくみ's box is x 851..1271, y 150..720 — must stay empty.
+            for y in range(150, FRAME_H):
+                row = center[y * FRAME_W * 3:(y + 1) * FRAME_W * 3]
+                assert row[851 * 3:] == bytes((FRAME_W - 851) * 3), f"ink over ぬくみ at y={y}"
     print("RENDER_THINKING_PGM_SELF_TEST_OK")
 
 

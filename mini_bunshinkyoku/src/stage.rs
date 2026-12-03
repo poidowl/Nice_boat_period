@@ -1990,7 +1990,6 @@ fn sample_bilinear(src: &[u8], x: f32, y: f32) -> [u8; 3] {
     }
     out
 }
-const THINK_COL_Y1: i32 = 496;
 /// The C.B. lineup sits in the top-left corner (the stream admin screen hides the top of the
 /// frame from the operator, and the bottom-left now carries the M1 meter).
 pub const CB_LINEUP_X: i32 = 12;
@@ -2002,11 +2001,13 @@ pub const LLM_PANEL_X: i32 = 12;
 pub const LLM_PANEL_Y: i32 = CB_LINEUP_Y + CB_LINEUP_H + 6; // 222
 pub const LLM_PANEL_W: i32 = 264;
 pub const LLM_PANEL_H: i32 = 110;
-/// (x0, x1, y0) of each thinking column. The left one starts below the LLM panel;
-/// keep these in step with `COLUMNS` in `scripts/render_thinking_pgm.py`.
-const THINK_COLS: [(i32, i32, i32); 2] = [
-    (24, 413, LLM_PANEL_Y + LLM_PANEL_H + 8), // 340
-    (866, 1256, 170),
+/// (x0, x1, y0, y1) of each thinking column. The left one starts below the LLM panel;
+/// the right one sits in the gap between the JST clock (ends y 34) and Rust ぬくみ (y 150),
+/// so the text never crosses her face. Keep in step with `COLUMNS` in
+/// `scripts/render_thinking_pgm.py`.
+const THINK_COLS: [(i32, i32, i32, i32); 2] = [
+    (24, 413, LLM_PANEL_Y + LLM_PANEL_H + 8, 496), // 340..496
+    (866, 1256, 40, 146),
 ];
 
 const SIDE_FILL: [u8; 3] = [8, 10, 18];
@@ -2044,8 +2045,8 @@ fn draw_thinking_columns(buf: &mut [u8]) {
     };
     let Some(ov) = overlay else { return };
     let w = ov.width;
-    for &(x0, x1, y0) in &THINK_COLS {
-        for y in y0..THINK_COL_Y1.min(ov.height as i32) {
+    for &(x0, x1, y0, y1) in &THINK_COLS {
+        for y in y0..y1.min(ov.height as i32) {
             for x in x0..x1.min(w as i32) {
                 let s = ((y as usize) * w + x as usize) * 3;
                 let (r, g, b) = (ov.rgb[s], ov.rgb[s + 1], ov.rgb[s + 2]);
@@ -2713,6 +2714,45 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn right_thinking_column_does_not_touch_rust_nukumi() {
+        use crate::rust_nukumi::{BOX_X, BOX_Y};
+        let (x0, x1, y0, y1) = THINK_COLS[1];
+        assert!(x0 >= CROP_CENTRE_X + CROP_HALF_W, "right thinking enters the crop at x={x0}");
+        assert!(x1 <= WIDTH as i32);
+        assert!(y0 >= 36, "right thinking overlaps the clock: y0={y0}");
+        assert!(
+            y1 <= BOX_Y,
+            "right thinking ({y0}..{y1}) must end at or above Rust ぬくみ (y {BOX_Y})"
+        );
+        let nuc_x1 = BOX_X + 420;
+        let overlaps = x0 < nuc_x1 && x1 > BOX_X && y0 < HEIGHT as i32 && y1 > BOX_Y;
+        assert!(!overlaps, "right thinking intersects the ぬくみ box");
+
+        // A solid overlay must still leave her box untouched: the blit clips to THINK_COLS.
+        let mut ppm = format!("P6\n{} {}\n255\n", WIDTH, HEIGHT).into_bytes();
+        ppm.extend(std::iter::repeat(200u8).take(WIDTH * HEIGHT * 3));
+        set_thinking_overlay(Some(&ppm));
+        let mut buf = vec![7u8; FRAME_BYTES];
+        draw_thinking_columns(&mut buf);
+        set_thinking_overlay(None);
+        for y in BOX_Y as usize..HEIGHT {
+            for x in BOX_X as usize..(BOX_X + 420).min(WIDTH as i32) as usize {
+                let p = (y * WIDTH + x) * 3;
+                assert_eq!(
+                    &buf[p..p + 3],
+                    &[7, 7, 7],
+                    "thinking ink at ({x},{y}) in the ぬくみ box"
+                );
+            }
+        }
+        // The gap above her head should have received the overlay.
+        let mid_y = ((y0 + y1) / 2) as usize;
+        let mid_x = ((x0 + x1) / 2) as usize;
+        let p = (mid_y * WIDTH + mid_x) * 3;
+        assert_ne!(&buf[p..p + 3], &[7, 7, 7], "right thinking strip was empty");
     }
 
     #[test]
