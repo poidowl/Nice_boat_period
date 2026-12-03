@@ -13,8 +13,12 @@
 //!    can audit visual liveness and steer stage themes in closed loop.
 
 use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::Arc;
 
 use crate::fuse::AirState;
+use crate::kuda::MouthSpan;
+use crate::rust_nukumi::{self, LipInput, RustNukumi};
 
 pub const WIDTH: usize = 1280;
 pub const HEIGHT: usize = 720;
@@ -566,6 +570,30 @@ pub struct StageWorld {
     zoom_scratch: Vec<u8>,
     prev_subsample: Vec<u8>,
     pub last_motion_pct: f32,
+    /// ハイスピードRustぬくみ in the right column (experiment). `None` = not drawn.
+    rust_nukumi: Option<RustNukumi>,
+    rust_nukumi_off: bool,
+    /// Mouth timeline of the line on air and the time into it (ms).
+    lip: Option<(Arc<Vec<MouthSpan>>, u32)>,
+}
+
+/// Kill switch file for the Rust ぬくみ experiment, checked once a second (`<work>/rust_nukumi.off`).
+static RUST_NUKUMI_OFF_FILE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+pub fn set_rust_nukumi_off_file(path: PathBuf) {
+    let _ = RUST_NUKUMI_OFF_FILE.set(path);
+}
+
+fn rust_nukumi_off_now() -> bool {
+    RUST_NUKUMI_OFF_FILE.get().is_some_and(|p| p.exists())
+}
+
+/// `RUST_NUKUMI=0` (or off/false/no) at start keeps the experiment off for the whole run.
+fn rust_nukumi_env_allows() -> bool {
+    match std::env::var("RUST_NUKUMI") {
+        Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"),
+        Err(_) => true,
+    }
 }
 
 impl Default for StageWorld {
@@ -598,7 +626,27 @@ impl StageWorld {
             zoom_scratch: Vec::new(),
             prev_subsample: Vec::new(),
             last_motion_pct: 0.0,
+            rust_nukumi: None,
+            rust_nukumi_off: false,
+            lip: None,
         }
+    }
+
+    /// Turns on the Rust ぬくみ in the right column unless `RUST_NUKUMI=0`. If the compiled-in
+    /// assets do not parse, this silently leaves her off and the stage draws as before.
+    pub fn enable_rust_nukumi(&mut self) {
+        if rust_nukumi_env_allows() {
+            self.rust_nukumi = rust_nukumi::assets().map(RustNukumi::new);
+        }
+    }
+
+    pub fn rust_nukumi_enabled(&self) -> bool {
+        self.rust_nukumi.is_some()
+    }
+
+    /// Mouth timeline of the clip on air this frame (`None` between lines).
+    pub fn set_lip(&mut self, lip: Option<(Arc<Vec<MouthSpan>>, u32)>) {
+        self.lip = lip;
     }
 
     pub fn step_and_render(
@@ -773,6 +821,24 @@ impl StageWorld {
         // screen space so they do not pan or zoom.
         self.apply_viewfinder_zoom(buf);
         paint_side_columns(buf);
+        if let Some(rn) = self.rust_nukumi.as_mut() {
+            if frame_idx % (FPS as u64) == 0 {
+                self.rust_nukumi_off = rust_nukumi_off_now();
+            }
+            if !self.rust_nukumi_off {
+                let (spans, t_ms): (&[MouthSpan], Option<u32>) = match self.lip.as_ref() {
+                    Some((s, t)) if is_nukumi => (s.as_slice(), Some(*t)),
+                    _ => (&[], None),
+                };
+                let lip = LipInput {
+                    speaking: is_nukumi && self.lip.is_some(),
+                    level: if is_nukumi { mouth_open } else { 0.0 },
+                    spans,
+                    t_ms,
+                };
+                rn.step_and_draw(buf, rust_nukumi::BOX_X, rust_nukumi::BOX_Y, frame_idx, &lip);
+            }
+        }
         draw_thinking_columns(buf);
         draw_cb_lineup(buf, active_speaker, brain);
 
