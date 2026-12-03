@@ -3,8 +3,8 @@
 
 use crate::kuda::parse_moras;
 
-/// Widest phrase shown in one flash frame (two rows of 14 characters on the card).
-pub const FLASH_MAX_CHARS: usize = 28;
+/// Longest phrase in one flash frame. Matches the kai vertical flash cut (`tate_flash.html`).
+pub const FLASH_MAX_CHARS: usize = 10;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FlashChunk {
@@ -63,6 +63,56 @@ fn flush_clause(out: &mut Vec<String>, buf: &mut String) {
         out.push(t.to_string());
     }
     buf.clear();
+}
+
+fn is_kana_break(c: char) -> bool {
+    matches!(c, '、' | '。' | '！' | '？' | '!' | '?' | '」')
+}
+
+fn is_hiragana(c: char) -> bool {
+    ('\u{3041}'..='\u{309F}').contains(&c)
+}
+
+/// Cuts one clause into flash phrases with the kai vertical flash rule: a phrase ends at
+/// punctuation once it has 3 characters, after a case particle once it has 5 (unless kana follows),
+/// and at the last kana-to-kanji boundary once it reaches `FLASH_MAX_CHARS`.
+fn kai_cut(clause: &str) -> Vec<String> {
+    let s: Vec<char> = clause.chars().filter(|c| !c.is_whitespace()).collect();
+    let mut out: Vec<Vec<char>> = Vec::new();
+    let mut cur: Vec<char> = Vec::new();
+    for (ii, &ch) in s.iter().enumerate() {
+        let nx = s.get(ii + 1).copied();
+        if cur.is_empty() && !out.is_empty() && is_kana_break(ch) {
+            out.last_mut().expect("checked non-empty").push(ch);
+            continue;
+        }
+        cur.push(ch);
+        let next_is_kana = nx.is_some_and(|n| is_hiragana(n) || n == '\u{30FC}');
+        if is_kana_break(ch) && cur.len() >= 3 {
+            out.push(std::mem::take(&mut cur));
+        } else if cur.len() >= 5 && "はがをにでともへ".contains(ch) && !next_is_kana {
+            out.push(std::mem::take(&mut cur));
+        } else if cur.len() >= FLASH_MAX_CHARS {
+            let k = (3..cur.len()).rev().find(|&j| is_hiragana(cur[j - 1]) && !is_hiragana(cur[j]));
+            match k {
+                Some(k) => {
+                    let rest = cur.split_off(k);
+                    out.push(std::mem::replace(&mut cur, rest));
+                }
+                None => out.push(std::mem::take(&mut cur)),
+            }
+        }
+    }
+    if !cur.is_empty() {
+        match out.last_mut() {
+            Some(last) if cur.len() < 3 => last.extend(cur),
+            _ => out.push(cur),
+        }
+    }
+    out.into_iter()
+        .map(|p| p.into_iter().collect::<String>())
+        .filter(|p| p.chars().any(|c| !matches!(c, '、' | '。' | '！' | '？' | '!' | '?' | '」')))
+        .collect()
 }
 
 fn display_weight(clause: &str) -> usize {
@@ -136,20 +186,15 @@ pub fn plan_flash(
             None => total_ms,
         }
         .max(c_start);
-        let chars: Vec<char> = clause.chars().collect();
-        let pieces = chars.len().div_ceil(FLASH_MAX_CHARS).max(1);
-        let piece_len = chars.len().div_ceil(pieces).max(1);
+        let pieces = kai_cut(clause);
+        let total: usize = pieces.iter().map(|p| p.chars().count()).sum::<usize>().max(1);
         let span = c_end - c_start;
-        for p in 0..pieces {
-            let from = p * piece_len;
-            if from >= chars.len() {
-                break;
-            }
-            let to = (from + piece_len).min(chars.len());
-            let text: String = chars[from..to].iter().collect();
-            let offset = (span as u64 * from as u64 / chars.len() as u64) as u32;
+        let mut from = 0usize;
+        for text in pieces {
+            let offset = (span as u64 * from as u64 / total as u64) as u32;
             let start = (c_start + offset).max(last_start);
             last_start = start;
+            from += text.chars().count();
             out.push(FlashChunk { text, start_ms: start });
         }
     }
@@ -172,9 +217,17 @@ mod tests {
     fn long_clause_is_cut_into_flash_sized_pieces() {
         let long = "あ".repeat(60);
         let chunks = plan_flash(&long, "あ", &[0, 100, 200], 1000);
-        assert_eq!(chunks.len(), 3);
+        assert_eq!(chunks.len(), 6);
         assert!(chunks.iter().all(|c| c.text.chars().count() <= FLASH_MAX_CHARS));
         assert!(chunks.windows(2).all(|w| w[0].start_ms <= w[1].start_ms));
+    }
+
+    #[test]
+    fn kai_cut_breaks_after_particle_and_at_kana_kanji_boundary() {
+        assert_eq!(kai_cut("東京都庁に行くのだ"), vec!["東京都庁に", "行くのだ"]);
+        assert_eq!(kai_cut("あいうえおかきくけ漢字語句")[0], "あいうえおかきくけ");
+        assert_eq!(kai_cut("まず、"), vec!["まず、"]);
+        assert_eq!(kai_cut("。"), Vec::<String>::new());
     }
 
     #[test]
