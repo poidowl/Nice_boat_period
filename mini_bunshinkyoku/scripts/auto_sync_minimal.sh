@@ -67,8 +67,18 @@ main() {
     exit 0
   fi
 
-  verify_tests "$repo_dir"
+  local rust_ok=1
+  if ! verify_rust_tests "$repo_dir"; then
+    rust_ok=0
+  fi
+  verify_scripts "$repo_dir"
   sync_live_assets "$repo_dir" "$live_work_dir"
+
+  if [ "$rust_ok" = "0" ]; then
+    echo "[auto_sync] cargo test failed at $head_sha: running binary stays on $deployed_sha; scripts/assets synced and Deryou tick still runs" >&2
+    run_deryou_tick "$repo_dir" "$live_work_dir"
+    exit 1
+  fi
 
   local need_bin_reload=0
   local need_bridge_reload=0
@@ -107,12 +117,18 @@ main() {
   run_deryou_tick "$repo_dir" "$live_work_dir"
 }
 
-verify_tests() {
+verify_rust_tests() {
+  local repo_dir="$1"
+  local rc=0
+  (cd "$repo_dir/mini_bunshinkyoku" && cargo test --release --quiet) || rc=$?
+  rm -f "$repo_dir/mini_bunshinkyoku/Cargo.lock"
+  return "$rc"
+}
+
+verify_scripts() {
   local repo_dir="$1"
   (
     cd "$repo_dir/mini_bunshinkyoku"
-    cargo test --release --quiet
-    rm -f Cargo.lock
     if [ -f "scripts/yt_now_bridge.py" ]; then
       python3 scripts/yt_now_bridge.py --self-test >/dev/null
     fi

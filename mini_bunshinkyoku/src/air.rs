@@ -24,6 +24,57 @@ pub const SAMPLES_PER_FRAME: usize = (SAMPLE_RATE / FPS) as usize; // 800 sample
 const FFMPEG_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 static NEXT_FIFO_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// Finds the `ffmpeg` the broadcast uses. `MINI_FFMPEG` wins, then `PATH`, then the Hermes tools
+/// directory and the usual Homebrew locations, so a minimal `PATH` (cron/launchd) still resolves it.
+pub fn resolve_ffmpeg() -> Option<PathBuf> {
+    fn is_exe(p: &Path) -> bool {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(p)
+            .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
+    }
+    fn search(dir: &Path, depth: u32) -> Option<PathBuf> {
+        let direct = dir.join("ffmpeg");
+        if is_exe(&direct) {
+            return Some(direct);
+        }
+        if depth == 0 {
+            return None;
+        }
+        let mut subdirs: Vec<PathBuf> = std::fs::read_dir(dir)
+            .ok()?
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect();
+        subdirs.sort();
+        subdirs.into_iter().find_map(|d| search(&d, depth - 1))
+    }
+
+    if let Some(p) = std::env::var_os("MINI_FFMPEG").map(PathBuf::from) {
+        if is_exe(&p) {
+            return Some(p);
+        }
+    }
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let cand = dir.join("ffmpeg");
+            if is_exe(&cand) {
+                return Some(cand);
+            }
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        if let Some(p) = search(&home.join(".hermes").join("tools"), 5) {
+            return Some(p);
+        }
+    }
+    ["/opt/homebrew/bin", "/usr/local/bin"]
+        .iter()
+        .map(|d| Path::new(d).join("ffmpeg"))
+        .find(|p| is_exe(p))
+}
+
 #[cfg(target_os = "macos")]
 const O_NONBLOCK_FLAG: i32 = 0x0004;
 
@@ -114,7 +165,7 @@ impl AirEngine {
 
         let mut relay: Option<LocalRtmpRelay> = None;
 
-        let mut cmd = Command::new("ffmpeg");
+        let mut cmd = Command::new(resolve_ffmpeg().unwrap_or_else(|| PathBuf::from("ffmpeg")));
         cmd.args(["-y", "-loglevel", "warning"])
             .args([
                 "-thread_queue_size",
@@ -626,6 +677,10 @@ mod tests {
 
     #[test]
     fn shutdown_returns_promptly_when_ffmpeg_dies_mid_stream() {
+        if resolve_ffmpeg().is_none() {
+            eprintln!("skipped: ffmpeg not found");
+            return;
+        }
         let out = temp_mp4_path("dead_ffmpeg");
         let mut engine = AirEngine::spawn(AirTarget::LocalMp4(out.clone()), true, false).unwrap();
 
@@ -652,6 +707,10 @@ mod tests {
 
     #[test]
     fn shutdown_completes_cleanly_on_normal_mp4_run() {
+        if resolve_ffmpeg().is_none() {
+            eprintln!("skipped: ffmpeg not found");
+            return;
+        }
         let out = temp_mp4_path("normal_mp4");
         let engine = AirEngine::spawn(AirTarget::LocalMp4(out.clone()), true, false).unwrap();
         thread::sleep(Duration::from_millis(400));
