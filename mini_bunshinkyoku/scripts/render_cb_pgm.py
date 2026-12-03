@@ -2,15 +2,15 @@
 """Render the C.B. credit block to a binary P6 PPM on stdout.
 
 stdin: one credit per line, tab-separated: name, model, 1 if that row is speaking.
-The row is "{name} C.B. 🧠 {model}". Names are padded so C.B. and the brain line up.
+Each credit is two lines: "{name} C.B. 🧠" then the model. Type starts at 32pt and will not go below 24pt.
 Background is black so the stage can treat darkness as transparent.
 """
 import subprocess
 import sys
 import zlib
 
-W = 410
-H = 72
+W = 416
+H = 216
 
 
 def _chunks(data: bytes):
@@ -87,11 +87,13 @@ ObjC.import('AppKit');
 const args = $.NSProcessInfo.processInfo.arguments;
 const spec = ObjC.unwrap(args.objectAtIndex(5));
 const out = ObjC.unwrap(args.objectAtIndex(6));
-const W = 410, H = 72;
+const W = 416;
 const rows = spec.split('\n').filter(s => s.length > 0).map(s => {
   const p = s.split('\t');
   return { name: p[0], model: p[1], on: p[2] === '1' };
 });
+const rowH = 72;
+const H = rowH * rows.length;
 const rep = $.NSBitmapImageRep.alloc.initWithBitmapDataPlanesPixelsWidePixelsHighBitsPerSampleSamplesPerPixelHasAlphaIsPlanarColorSpaceNameBytesPerRowBitsPerPixel(
   null, W, H, 8, 4, true, false, $.NSCalibratedRGBColorSpace, 0, 0
 );
@@ -102,35 +104,37 @@ $.NSBezierPath.fillRect($.NSMakeRect(0, 0, W, H));
 function widthOf(s, font) {
   return $.NSString.stringWithString(s).sizeWithAttributes($({'NSFont': font})).width;
 }
-let size = 15;
-let textFont, emojiFont, nameW, cbW, emojiW;
-for (; size >= 11; size -= 1) {
+let size = 32;
+let textFont, emojiFont, nameW, cbW, emojiW, modelW;
+for (; size >= 24; size -= 1) {
   textFont = $.NSFont.boldSystemFontOfSize(size);
   emojiFont = $.NSFont.fontWithNameSize('Apple Color Emoji', size);
   nameW = 0;
   rows.forEach(r => { nameW = Math.max(nameW, widthOf(r.name, textFont)); });
   cbW = widthOf('C.B.', textFont);
   emojiW = widthOf('\u{1F9E0}', emojiFont);
-  const modelW = Math.max.apply(null, rows.map(r => widthOf(r.model, textFont)));
-  if (8 + nameW + 8 + cbW + 6 + emojiW + 6 + modelW <= W - 8) break;
+  modelW = Math.max.apply(null, rows.map(r => widthOf(r.model, textFont)));
+  const nameLine = 8 + nameW + 8 + cbW + 6 + emojiW + 8;
+  const modelLine = 8 + modelW + 8;
+  if (nameLine <= W && modelLine <= W) break;
 }
-const lineH = Math.floor(H / rows.length);
 rows.forEach((r, i) => {
-  const y = H - (i + 1) * lineH + Math.floor((lineH - size) / 2);
+  const rowBottom = (rows.length - 1 - i) * rowH;
   const col = r.on
     ? $.NSColor.colorWithCalibratedRedGreenBlueAlpha(0.93, 0.95, 0.97, 1)
     : $.NSColor.colorWithCalibratedRedGreenBlueAlpha(0.58, 0.64, 0.72, 1);
   const d = $({'NSFont': textFont, 'NSColor': col});
+  const yName = rowBottom + 34;
   const xName = 8 + nameW - widthOf(r.name, textFont);
-  $.NSString.stringWithString(r.name).drawAtPointWithAttributes($.NSMakePoint(xName, y), d);
+  $.NSString.stringWithString(r.name).drawAtPointWithAttributes($.NSMakePoint(xName, yName), d);
   const xCb = 8 + nameW + 8;
-  $.NSString.stringWithString('C.B.').drawAtPointWithAttributes($.NSMakePoint(xCb, y), d);
+  $.NSString.stringWithString('C.B.').drawAtPointWithAttributes($.NSMakePoint(xCb, yName), d);
   const xEmoji = xCb + cbW + 6;
   $.NSString.stringWithString('\u{1F9E0}').drawAtPointWithAttributes(
-    $.NSMakePoint(xEmoji, y), $({'NSFont': emojiFont})
+    $.NSMakePoint(xEmoji, yName - 2), $({'NSFont': emojiFont})
   );
   $.NSString.stringWithString(r.model).drawAtPointWithAttributes(
-    $.NSMakePoint(xEmoji + emojiW + 6, y), d
+    $.NSMakePoint(8, rowBottom + 4), d
   );
 });
 $.NSGraphicsContext.restoreGraphicsState;

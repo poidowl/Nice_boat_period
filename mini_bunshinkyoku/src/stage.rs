@@ -1955,7 +1955,7 @@ pub fn cb_lineup(speaker: &str, model: &str) -> Vec<(String, String)> {
 fn cb_script_path() -> Option<std::path::PathBuf> {
     let mut dir = std::env::current_exe().ok()?;
     dir.pop();
-    for _ in 0..6 {
+    for _ in 0..8 {
         let direct = dir.join("scripts/render_cb_pgm.py");
         if direct.is_file() {
             return Some(direct);
@@ -1982,13 +1982,20 @@ fn render_cb_overlay(rows: &[(String, String, bool)]) -> Option<SubtitleOverlay>
         payload.push(if *on { '1' } else { '0' });
         payload.push('\n');
     }
-    let out = std::process::Command::new("/usr/bin/python3")
+    let mut child = std::process::Command::new("/usr/bin/python3")
         .arg(&script)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
-        .output()
+        .spawn()
         .ok()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        use std::io::Write;
+        if stdin.write_all(payload.as_bytes()).is_err() {
+            return None;
+        }
+    }
+    let out = child.wait_with_output().ok()?;
     if !out.status.success() {
         return None;
     }
@@ -2050,8 +2057,8 @@ fn draw_cb_lineup(buf: &mut [u8], speaker: &str, model: &str) {
         .map(|(name, brain)| (name.clone(), brain, !active.is_empty() && name == active))
         .collect();
     if let Some(overlay) = cb_picture(&rows) {
-        // Upper left, above the flat side-column check (y=150) and inside the side column (x<437).
-        blit_keyed(buf, &overlay, 12, 16);
+        // Left column, under the thinking text. 32pt, two lines per name, so it can be read.
+        blit_keyed(buf, &overlay, 12, 500);
         return;
     }
     let y0 = 24;
@@ -2206,7 +2213,7 @@ mod tests {
             "",
         );
         let mut ink = 0u32;
-        for y in 16..88 {
+        for y in 500..710 {
             for x in 12..420 {
                 let i = (y * WIDTH + x) * 3;
                 if buf[i..i + 3] != SIDE_FILL {
@@ -2308,6 +2315,9 @@ mod tests {
             let band_x1 = (CROP_CENTRE_X + CROP_HALF_W) as usize;
             for y in 150..700 {
                 for x in (0..band_x0).chain(band_x1..WIDTH) {
+                    if y >= 500 && x < band_x0 {
+                        continue;
+                    }
                     let p = (y * WIDTH + x) * 3;
                     assert_eq!(
                         buf[p..p + 3],
