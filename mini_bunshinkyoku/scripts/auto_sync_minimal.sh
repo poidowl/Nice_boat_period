@@ -345,10 +345,22 @@ run_deryou_tick() {
   local live_work_dir="$2"
   [ -f "$live_work_dir/air_log.jsonl" ] || return 0
   [ ! -f "$live_work_dir/DERYOU_OFF" ] || return 0
-  # デ量はインタビューの回答だけ。批評（deryou_kritik.py）は積まない。
-  python3 "$repo_dir/mini_bunshinkyoku/scripts/deryou_interview.py" --work "$live_work_dir" || true
-  # 番組タブ: 済んだ台本にサブタイトルを付け、次の1本を積む。
-  python3 "$repo_dir/mini_bunshinkyoku/scripts/deryou_bangumi.py" || true
+  # デ量はチャランポラン経由の長い独演だけ。批評（deryou_kritik.py）は積まない。
+  # 台本は配信プロセスの --shelf-dir へ置く。work/shelf には置かない。
+  local scripts="$repo_dir/mini_bunshinkyoku/scripts"
+  local shelf=""
+  shelf="$(python3 -c '
+import os, sys
+sys.path.insert(0, sys.argv[1])
+from deryou_interview import resolve_live_shelf
+print(resolve_live_shelf(sys.argv[2], os.environ.get("MINI_SHELF_DIR", "")))
+' "$scripts" "$live_work_dir" || true)"
+  if [ -z "$shelf" ]; then
+    shelf="$live_work_dir/shelf"
+  fi
+  python3 "$scripts/deryou_interview.py" --work "$live_work_dir" --shelf-dir "$shelf" || true
+  # 番組タブへはインタビューが「済」で書く。ここは本数を見るだけで、ごーは積まない。
+  python3 "$scripts/deryou_bangumi.py" || true
 }
 
 sync_live_assets() {

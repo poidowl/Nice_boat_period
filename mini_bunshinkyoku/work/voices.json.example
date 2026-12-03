@@ -20,5 +20,17 @@
     "asp": 0.135,
     "aspMid": 0.420,
     "rate": 0.96
+  },
+  "デ量": {
+    "preset": "clear",
+    "flatHz": null,
+    "hz": 168.0,
+    "smile": 0.28,
+    "rdBase": 1.36,
+    "rdTail": 2.05,
+    "scoop": 1.05,
+    "asp": 0.030,
+    "aspMid": 0.080,
+    "rate": 0.94
   }
 }
