@@ -356,10 +356,17 @@ sync_live_assets() {
   local live_work_dir="$2"
   [ -d "$live_work_dir" ] || return 0
 
-  # 1. Sync voices.json (prefer repo work/voices.json if committed, else voices.json.example)
-  local src_voices="$repo_dir/mini_bunshinkyoku/work/voices.json"
-  if [ ! -f "$src_voices" ]; then
-    src_voices="$repo_dir/mini_bunshinkyoku/work/voices.json.example"
+  # 1. Sync voices.json (prefer repo work/voices.json ONLY if committed in git, else voices.json.example;
+  #    also migrate untracked repo work/voices.json if it still holds the legacy v0.1.3 kawaii template)
+  local repo_voices="$repo_dir/mini_bunshinkyoku/work/voices.json"
+  local ex_voices="$repo_dir/mini_bunshinkyoku/work/voices.json.example"
+  local src_voices="$ex_voices"
+  if git -C "$repo_dir" ls-files --error-unmatch mini_bunshinkyoku/work/voices.json >/dev/null 2>&1 && [ -f "$repo_voices" ]; then
+    src_voices="$repo_voices"
+  elif [ -f "$repo_voices" ] && [ -f "$ex_voices" ] && grep -q '"rdBase"[[:space:]]*:[[:space:]]*1\.40' "$repo_voices" && grep -q '"aspMid"[[:space:]]*:[[:space:]]*0\.178' "$repo_voices"; then
+    cp -f "$ex_voices" "$repo_voices.tmp"
+    mv -f "$repo_voices.tmp" "$repo_voices"
+    echo "[auto_sync] migrated untracked $repo_voices from legacy kawaii template to clear"
   fi
   if [ -f "$src_voices" ] && ! cmp -s "$src_voices" "$live_work_dir/voices.json" 2>/dev/null; then
     cp -f "$src_voices" "$live_work_dir/voices.json.tmp"

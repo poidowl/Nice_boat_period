@@ -42,6 +42,7 @@ impl VoiceBank {
                     .remove(&speaker)
                     .unwrap_or_else(|| default_speaker_options(&speaker));
                 apply_voice_json_fields(&mut base, &obj_str);
+                migrate_legacy_nukumi_kawaii_template(&speaker, &mut base);
                 overrides.insert(speaker, base);
             }
         }
@@ -53,6 +54,7 @@ impl VoiceBank {
         for (speaker, obj_str) in split_top_level_json_objects(raw) {
             let mut base = default_speaker_options(&speaker);
             apply_voice_json_fields(&mut base, &obj_str);
+            migrate_legacy_nukumi_kawaii_template(&speaker, &mut base);
             overrides.insert(speaker, base);
         }
         Self { overrides }
@@ -561,6 +563,31 @@ fn apply_voice_json_fields(opts: &mut KudaOptions, obj: &str) {
     }
 }
 
+/// If a local untracked `work/voices.json` still carries the byte-for-byte unedited v0.1.3
+/// `voices.json.example` boilerplate for `ぬくみ` (`kawaii` + default numbers), upgrade it to `Clear`
+/// so stale local template copies cannot silently revert `ぬくみ` back to `kawaii`.
+fn migrate_legacy_nukumi_kawaii_template(speaker: &str, opts: &mut KudaOptions) {
+    let eq = |a: Option<f64>, b: f64| a.map(|v| (v - b).abs() < 1e-9).unwrap_or(false);
+    if speaker.contains("ぬくみ")
+        && opts.preset == KudaPreset::Kawaii
+        && opts.flat_hz.is_none()
+        && eq(opts.hz, 296.0)
+        && eq(opts.smile, 0.54)
+        && eq(opts.rd_base, 1.40)
+        && eq(opts.rd_tail, 2.14)
+        && eq(opts.scoop, 1.54)
+        && eq(opts.asp, 0.044)
+        && eq(opts.asp_mid, 0.178)
+        && eq(opts.rate, 1.00)
+    {
+        opts.preset = KudaPreset::Clear;
+        opts.rd_base = Some(1.28);
+        opts.rd_tail = Some(1.96);
+        opts.asp = Some(0.020);
+        opts.asp_mid = Some(0.058);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -631,6 +658,26 @@ mod tests {
         assert_eq!(nukumi_ex.rd_tail, Some(1.96));
         assert_eq!(nukumi_ex.asp, Some(0.020));
         assert_eq!(nukumi_ex.asp_mid, Some(0.058));
+
+        // Stale v0.1.3 `work/voices.json` copied earlier from old `voices.json.example` must NOT
+        // silently revert `ぬくみ` back to `kawaii`:
+        let stale_v013 = r#"{
+            "ぬくみ": {
+                "preset": "kawaii",
+                "hz": 296.0,
+                "smile": 0.54,
+                "rdBase": 1.40,
+                "rdTail": 2.14,
+                "scoop": 1.54,
+                "asp": 0.044,
+                "aspMid": 0.178,
+                "rate": 1.00
+            }
+        }"#;
+        let migrated = VoiceBank::from_json_str(stale_v013).options_for("ぬくみ");
+        assert_eq!(migrated.preset, KudaPreset::Clear);
+        assert_eq!(migrated.rd_base, Some(1.28));
+        assert_eq!(migrated.asp_mid, Some(0.058));
 
         // Exact parity with upstream `node kuda.mjs --preset clear --sr 24000 --seed 42`:
         // 115,920 samples (231,884 WAV bytes) and ~0.081 RMS with zero NaNs.
