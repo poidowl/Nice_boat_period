@@ -8,7 +8,8 @@
      デ量は Windows 側の sheet_relay がそこだけを見て中国語で返す。HTTP では呼ばない。
   3. 関亡婆が独演を、司会ロボアンカとゲストデ量が交互に話す日本語の台本にし、題を付ける。
   4. 題と台本をタブ「番組」に状態「済」で書く。放送の棚（--shelf-dir）へも書く。
-  5. 次の回は、番組タブに既にある題を渡して、まだ語っていない角度を中国語で頼む。
+  5. 次の回は、番組タブの日本語の題を関亡婆が短い簡体字に訳し、その中国語だけを
+     チャランポランの REQUEST と SYSTEM に載せる。訳は work の状態ファイルに覚えておく。
 
 画面の進捗は work/.deryou_interview_pipeline.json の stage を見る。
 使う stage は asking / answering / translating / idle だけ。
@@ -77,13 +78,17 @@ STAGE_STALE_SEC = 1200
 REQUIRED_COLS = ("REQUEST", "状態", "SYSTEM", "答え（content）")
 
 SYSTEM_ASK_ZH = (
-    "你是深夜直播的采访者关亡婆。只输出一段中文提示，不要日语，不要寒暄，不要解释，不要编号。"
-    "这段提示要请对方用中文做一次很长的独白，只讲一件事：大语言模型（LLM）还能用来做什么。"
-    "不要出几个短问题，不要写成一问一答，不要加「问：」。"
-    "如果用户给出了已经讲过的节目标题，必须把标题原样写进提示，并要求从还没讲过的角度讲。"
+    "你是深夜直播的采访者关亡婆。只输出一段中文提示，不要日语，不要假名，不要寒暄，不要解释，不要编号。"
+    "这段提示要请嘉宾德量老师用中文做一次很长的独白，只讲一件事：大语言模型（LLM）还能用来做什么。"
+    "提示里要称呼对方为德量老师。不要出几个短问题，不要写成一问一答，不要加「问：」。"
+    "如果用户给出了已经讲过的中文节目标题，必须把标题原样写进提示，并要求德量老师从还没讲过的角度讲。"
+)
+SYSTEM_TITLE_ZH = (
+    "你是采访者关亡婆。把用户给出的一条日语节目标题译成简短的简体中文标题。"
+    "只输出一行中文。不要假名，不要日语，不要解释，不要引号，不要编号。"
 )
 SYSTEM_MONOLOGUE_ZH = (
-    "你是嘉宾デ量。用中文做一次很长的独白，讲大语言模型（LLM）还能用来做什么。"
+    "你是嘉宾德量老师。用中文做一次很长的独白，讲大语言模型（LLM）还能用来做什么。"
     "顺着用户的提示，只讲一个角度，一口气讲透：具体怎么用、一个例子、界限在哪里。"
     "可以分很多段，尽量长。不要寒暄，不要写成一问一答，不要写日语，不要写台词格式。"
 )
@@ -99,7 +104,7 @@ SYSTEM_TRANSLATE_JA = (
     "説明も、この指示の復唱も書かない。"
 )
 ANGLE_NOTE = (
-    "你已经在嘉宾谈话节目里讲过下面这些题目。"
+    "德量老师已经在嘉宾谈话节目里讲过下面这些题目。"
     "请从还没讲过的角度，用很长的独白讲大语言模型还能怎么用。"
 )
 
@@ -113,6 +118,7 @@ def _empty_state() -> dict:
         "prompt": "",
         "monologue": "",
         "covered": [],
+        "title_zh": {},
         "finished_bench": "",
         "answer_tries": 0,
     }
@@ -136,6 +142,7 @@ def _load_state(path: Path) -> dict:
         base["covered"] = []
     else:
         base["covered"] = [str(x).strip() for x in base["covered"] if str(x).strip()]
+    base["title_zh"] = _clean_title_cache(base.get("title_zh"))
     for key in ("prompt", "monologue", "finished_bench"):
         if not isinstance(base[key], str):
             base[key] = ""
@@ -177,6 +184,7 @@ def _state_after(state: dict, now: float, stage: str, row, prompt: str, monologu
         "prompt": prompt,
         "monologue": monologue,
         "covered": list(state.get("covered") or []),
+        "title_zh": dict(state.get("title_zh") or {}),
         "finished_bench": state.get("finished_bench", ""),
         "answer_tries": state.get("answer_tries", 0) if tries is None else tries,
     }
@@ -189,6 +197,10 @@ def _header_map(sheet, tab: str) -> dict[str, int]:
 
 
 def _build_row(hmap: dict[str, int], request_text: str, system_zh: str, now: float, bench: str) -> list[str]:
+    request_text = _strip_guest_name(request_text)
+    system_zh = _strip_guest_name(system_zh)
+    if _has_kana(request_text) or _has_kana(system_zh):
+        raise ValueError("kana_in_relay_prompt")
     row = [""] * (max(hmap.values()) + 1)
     stamp = _dt.datetime.fromtimestamp(now).strftime("%Y-%m-%d %H:%M:%S")
     values = {
@@ -239,10 +251,109 @@ def _clean_block(raw: str) -> str:
     return "\n".join(lines).strip()
 
 
+def _has_kana(text: str) -> bool:
+    """ひらがな・カタカナ・半角カナ。中国語向けの依頼にこれが残っていたら送らない。"""
+    for ch in text or "":
+        o = ord(ch)
+        if 0x3040 <= o <= 0x30FF or 0x31F0 <= o <= 0x31FF or 0xFF65 <= o <= 0xFF9F:
+            return True
+    return False
+
+
+def _strip_guest_name(text: str) -> str:
+    """中国語の依頼ではゲストを「德量老师」と書く。デ量はカタカナを含む。"""
+    return (text or "").replace("デ量", "德量老师").replace("でりょう", "德量老师").replace("デリョウ", "德量老师")
+
+
+def _looks_zh_title(text: str) -> bool:
+    if not text or len(text) < 2 or len(text) > 30:
+        return False
+    if _has_kana(text):
+        return False
+    return re.search(r"[\u4e00-\u9fff]", text) is not None
+
+
+def _clean_title_zh(raw: str) -> str:
+    text = _clean_block(raw)
+    if not text:
+        return ""
+    line = text.splitlines()[0].strip()
+    for prefix in ("标题：", "标题:", "題：", "中文：", "中文:"):
+        if line.startswith(prefix):
+            line = line[len(prefix):].strip()
+    line = line.strip("「」『』\"' ")
+    line = re.sub(r"[。．.！!？?、，,；;：:\s]+$", "", line).strip()
+    return line
+
+
+def _clean_title_cache(raw) -> dict[str, str]:
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, str] = {}
+    for key, val in raw.items():
+        ja = str(key).strip()
+        zh = str(val).strip()
+        if ja and _looks_zh_title(zh):
+            out[ja] = zh
+    return out
+
+
+def _translate_one_title(ja: str, ask) -> str:
+    """関亡婆に1回訳させ、仮名が残ればもう1回だけ訳す。"""
+    for _ in range(2):
+        got = _clean_title_zh(ask(SYSTEM_TITLE_ZH, ja))
+        if _looks_zh_title(got):
+            return got
+    return ""
+
+
+def _zh_titles_for(ja_titles: list[str], cache: dict, ask) -> tuple[list[str], dict[str, str], list[str]]:
+    stored = _clean_title_cache(cache)
+    zh_titles: list[str] = []
+    dropped: list[str] = []
+    for ja in ja_titles[-MAX_LISTED_TITLES:]:
+        cached = stored.get(ja, "")
+        if _looks_zh_title(cached):
+            zh_titles.append(cached)
+            continue
+        got = _translate_one_title(ja, ask)
+        if got:
+            stored[ja] = got
+            zh_titles.append(got)
+            continue
+        stored.pop(ja, None)
+        dropped.append(ja)
+        print(f"interview: drop_title {ja}")
+    return zh_titles, stored, dropped
+
+
+def _ask_prompt_body(zh_titles: list[str], ask) -> str:
+    user = _ask_user(zh_titles)
+    for extra in ("", "\n不要假名，不要日语。"):
+        body = _strip_guest_name(_clean_block(ask(SYSTEM_ASK_ZH, user + extra)))
+        if _prompt_ok(body):
+            return body
+    return ""
+
+
+def compose_relay_prompt(ja_titles: list[str], cache: dict, ask) -> tuple[str, dict[str, str], list[str]]:
+    """チャランポランへ置く REQUEST。仮名が残る題は落とす。仮名が残る文は置かない。"""
+    zh_titles, stored, dropped = _zh_titles_for(ja_titles, cache, ask)
+    body = _ask_prompt_body(zh_titles, ask)
+    if not body:
+        print("interview: request_has_kana")
+        return "", stored, dropped
+    request = _strip_guest_name(_build_request(body, zh_titles))
+    if not request or _has_kana(request) or _has_kana(SYSTEM_MONOLOGUE_ZH):
+        print("interview: request_has_kana")
+        return "", stored, dropped
+    return request, stored, dropped
+
+
 def _prompt_ok(text: str) -> bool:
     if len(text) < MIN_PROMPT_CHARS:
         return False
-    if len(JP_KANA_RE.findall(text)) > 6:
+    if _has_kana(text):
         return False
     if not re.search(r"[\u4e00-\u9fff]", text):
         return False
@@ -269,7 +380,7 @@ def _build_request(model_text: str, titles: list[str]) -> str:
 def _ask_user(titles: list[str]) -> str:
     shown = titles[-MAX_LISTED_TITLES:]
     if not shown:
-        return "还没有讲过的题目。请写一段中文提示，让对方长篇独白大语言模型的一种用法。"
+        return "还没有讲过的题目。请写一段中文提示，让德量老师长篇独白大语言模型的一种用法。"
     return "已经讲过的节目标题：\n" + "\n".join(shown)
 
 
@@ -501,10 +612,13 @@ def _mono_rows(sheet, tab: str, hmap: dict[str, int]) -> list[tuple[int, dict[st
 
 
 def _enqueue(state, now, sheet, tab, hmap, prompt: str, tries: int, existing: int) -> dict:
+    prompt = _strip_guest_name(prompt)
+    if _has_kana(prompt) or _has_kana(SYSTEM_MONOLOGUE_ZH):
+        print("interview: request_has_kana")
+        return _state_after(state, now, "asking", None, "", "", tries)
     bench = f"{BENCH_PREFIX}{int(now)}_{existing + 1}"
     row_num = sheet.append_row(tab, _build_row(hmap, prompt, SYSTEM_MONOLOGUE_ZH, now, bench))
-    nxt = _state_after(state, now, "answering", row_num, prompt, "", tries)
-    return nxt
+    return _state_after(state, now, "answering", row_num, prompt, "", tries)
 
 
 def _abandon(state, now, bench: str) -> dict:
@@ -512,10 +626,11 @@ def _abandon(state, now, bench: str) -> dict:
     done["last_done"] = now
     done["finished_bench"] = bench
     done["covered"] = list(state.get("covered") or [])
+    done["title_zh"] = dict(state.get("title_zh") or {})
     return done
 
 
-def _finish_episode(state, now, bench, prompt, title, summary, lines, covered, shelf_dir, program, program_tab, clock):
+def _finish_episode(state, now, bench, prompt, title, summary, lines, covered, shelf_dir, program, program_tab, clock, ask=None):
     reason = validate_script(title, summary, lines, covered)
     if reason:
         return _state_after(state, now, "translating", None, prompt, state.get("monologue", "")), "translating_unsafe", None
@@ -524,21 +639,29 @@ def _finish_episode(state, now, bench, prompt, title, summary, lines, covered, s
     body = format_skit(title, lines)
     if not _final_gate(body):
         return _state_after(state, now, "translating", None, prompt, state.get("monologue", "")), "translating_unsafe", None
+    cache = dict(state.get("title_zh") or {})
+    zh_title = ""
+    if ask is not None and title:
+        zh_list, cache, _dropped = _zh_titles_for([title], cache, ask)
+        zh_title = zh_list[0] if zh_list else ""
     path = None
     if shelf_dir is not None:
         path = write_shelf_file(Path(shelf_dir), title, lines, clock)
         if path is None:
-            return _state_after(state, now, "translating", None, prompt, state.get("monologue", "")), "translating_unsafe", None
+            held = _state_after(state, now, "translating", None, prompt, state.get("monologue", ""))
+            held["title_zh"] = cache
+            return held, "translating_unsafe", None
     record_status = "no_program_sheet"
     if program is not None:
         try:
-            record_status = record_program(program, program_tab, now, title, summary, body)
+            record_status = record_program(program, program_tab, now, title, summary, body, zh_title=zh_title)
         except (OSError, urllib.error.URLError, ValueError, RuntimeError, KeyError):
             record_status = "program_tab_error"
     done = _empty_state()
     done["last_done"] = now
     done["finished_bench"] = bench
     done["covered"] = _merge_titles(covered, [title])
+    done["title_zh"] = cache
     msg = "done" if record_status == "recorded" else f"done {record_status}"
     return done, msg, path
 
@@ -551,7 +674,7 @@ def _translate(state, now, bench, prompt, monologue, ask, checkpoint, shelf_dir,
     raw = ask(SYSTEM_TRANSLATE_JA, "【中国語の独演】\n" + monologue)
     title, summary, lines = parse_guest_talk(raw)
     return _finish_episode(
-        pending, now, bench, prompt, title, summary, lines, covered, shelf_dir, program, program_tab, clock
+        pending, now, bench, prompt, title, summary, lines, covered, shelf_dir, program, program_tab, clock, ask
     )
 
 
@@ -560,16 +683,30 @@ def _ask_and_enqueue(state, now, sheet, tab, hmap, existing, ask, checkpoint, pr
     pending = _state_after(state, now, "asking", None, "", "", 0)
     if checkpoint:
         checkpoint(pending)
-    prompt = _build_request(ask(SYSTEM_ASK_ZH, _ask_user(titles)), titles)
+    prompt, cache, _dropped = compose_relay_prompt(titles, state.get("title_zh") or {}, ask)
+    held = dict(state)
+    held["title_zh"] = cache
     if not prompt:
-        return pending, "asking_empty", None
-    return _enqueue(state, now, sheet, tab, hmap, prompt, 0, existing), "asking_done", None
+        empty = _state_after(held, now, "asking", None, "", "", 0)
+        return empty, "asking_empty", None
+    nxt = _enqueue(held, now, sheet, tab, hmap, prompt, 0, existing)
+    nxt["title_zh"] = cache
+    if nxt["stage"] != "answering":
+        return nxt, "asking_empty", None
+    return nxt, "asking_done", None
+
+
+def _prompt_for_retry(prompt: str) -> str:
+    cleaned = _strip_guest_name(prompt or "")
+    if not cleaned or _has_kana(cleaned):
+        return ""
+    return cleaned
 
 
 def _resume_answer(state, now, sheet, tab, hmap, row_num, rec, rows, ask, checkpoint, shelf_dir, program, program_tab, clock):
     status = rec.get("状態", "")
     bench = rec.get("bench", "")
-    prompt = rec.get("REQUEST", "").strip() or str(state.get("prompt") or "")
+    prompt = _prompt_for_retry(rec.get("REQUEST", "").strip() or str(state.get("prompt") or ""))
     since = _bench_time(bench) or float(state.get("since") or now)
     if status == "済":
         monologue = _monologue_text(rec.get("答え（content）", ""))
@@ -582,14 +719,20 @@ def _resume_answer(state, now, sheet, tab, hmap, row_num, rec, rows, ask, checkp
             held = dict(state)
             held["answer_tries"] = tries
             held["prompt"] = prompt
-            return _enqueue(held, now, sheet, tab, hmap, prompt, tries, len(rows)), "answering_not_zh", None
+            nxt = _enqueue(held, now, sheet, tab, hmap, prompt, tries, len(rows))
+            if nxt["stage"] != "answering":
+                return nxt, "asking_empty", None
+            return nxt, "answering_not_zh", None
         return _translate(
             state, now, bench, prompt, monologue, ask, checkpoint, shelf_dir, program, program_tab, clock
         )
     if status == "エラー" or now - since >= STAGE_STALE_SEC:
         if not prompt:
             return _ask_and_enqueue(state, now, sheet, tab, hmap, len(rows), ask, checkpoint, program, program_tab)
-        return _enqueue(state, now, sheet, tab, hmap, prompt, int(state.get("answer_tries") or 0), len(rows)), "answering_retry", None
+        nxt = _enqueue(state, now, sheet, tab, hmap, prompt, int(state.get("answer_tries") or 0), len(rows))
+        if nxt["stage"] != "answering":
+            return nxt, "asking_empty", None
+        return nxt, "answering_retry", None
     waiting = _state_after(state, since, "answering", row_num, prompt, "", state.get("answer_tries", 0))
     return waiting, f"waiting_{status or 'empty'}", None
 
@@ -847,6 +990,82 @@ def _self_test() -> int:
     assert resolve_live_shelf("/work", "", commands=[], known_exists=False) == str(Path("/work") / "shelf")
     assert "://" not in resolve_live_shelf("/work", "http://example.invalid/secret", commands=[], known_exists=False)
 
+    assert not _has_kana(SYSTEM_MONOLOGUE_ZH)
+    assert not _has_kana(SYSTEM_ASK_ZH)
+    assert not _has_kana(SYSTEM_TITLE_ZH)
+    assert not _has_kana(ANGLE_NOTE)
+    assert "德量老师" in SYSTEM_MONOLOGUE_ZH
+    assert "得量老师" not in SYSTEM_MONOLOGUE_ZH
+    assert "デ量" not in SYSTEM_MONOLOGUE_ZH
+    assert _has_kana("デ量")
+    assert _has_kana("組織の記憶を語る")
+    assert _has_kana("\uFF76\uFF80")
+    assert not _has_kana("修改草稿")
+    assert not _has_kana("德量老师")
+    assert _strip_guest_name("你是嘉宾デ量") == "你是嘉宾德量老师"
+
+    title_tries = {"n": 0}
+
+    def title_then_prompt(system: str, user: str) -> str:
+        if system == SYSTEM_TITLE_ZH:
+            title_tries["n"] += 1
+            if title_tries["n"] == 1:
+                return "下書きの直し"
+            return "修改草稿"
+        if system == SYSTEM_ASK_ZH:
+            assert not _has_kana(user)
+            assert "修改草稿" in user
+            return "请用很长的独白，讲大语言模型还能用来做什么。讲透一个用法。"
+        raise AssertionError(system[:24])
+
+    req, cache, dropped = compose_relay_prompt(["下書きの直し方"], {}, title_then_prompt)
+    assert dropped == [] and title_tries["n"] == 2, (dropped, title_tries)
+    assert "修改草稿" in req and "下書き" not in req and not _has_kana(req)
+    assert cache["下書きの直し方"] == "修改草稿"
+
+    def always_kana(system: str, user: str) -> str:
+        if system == SYSTEM_TITLE_ZH:
+            return "隠性知識のデジタル化"
+        if system == SYSTEM_ASK_ZH:
+            assert "デジタル" not in user
+            return "请用很长的独白，讲大语言模型还能用来做什么。讲透一个用法。"
+        raise AssertionError(system[:24])
+
+    import io
+    from contextlib import redirect_stdout
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        req, cache, dropped = compose_relay_prompt(["隠性知識のデジタル化"], {}, always_kana)
+    assert dropped == ["隠性知識のデジタル化"]
+    assert "デジタル" not in req and "隠性" not in req and not _has_kana(req)
+    assert "语言模型" in req
+    assert "interview: drop_title 隠性知識のデジタル化" in buf.getvalue()
+
+    def echo_kana(system: str, user: str) -> str:
+        if system == SYSTEM_TITLE_ZH:
+            return "组织记忆"
+        if system == SYSTEM_ASK_ZH:
+            return "请讲組織の記憶，用很长的独白讲大语言模型的用法。"
+        raise AssertionError(system[:24])
+
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        req, cache, dropped = compose_relay_prompt(["組織の記憶を語る"], {}, echo_kana)
+    assert req == "" and dropped == []
+    assert "interview: request_has_kana" in buf.getvalue()
+
+    cached_calls = {"n": 0}
+
+    def cached_ask(system: str, user: str) -> str:
+        cached_calls["n"] += 1
+        if system == SYSTEM_TITLE_ZH:
+            raise AssertionError("cached title was translated again")
+        assert "修改草稿" in user and not _has_kana(user)
+        return "请用很长的独白，讲大语言模型还能用来做什么。讲透一个用法。"
+
+    req, cache, dropped = compose_relay_prompt(["下書きの直し方"], {"下書きの直し方": "修改草稿"}, cached_ask)
+    assert cached_calls["n"] == 1 and dropped == [] and "修改草稿" in req and not _has_kana(req)
+
     relay_headers = ["REQUEST", "日時（JST）", "bench", "書いた人", "状態", "SYSTEM", "答え（content）", "考える", "frequency_penalty"]
     from deryou_bangumi import HEADERS
 
@@ -861,7 +1080,10 @@ def _self_test() -> int:
 
     def ask(system: str, user: str) -> str:
         calls["n"] += 1
+        if system == SYSTEM_TITLE_ZH:
+            return "修改草稿"
         if system == SYSTEM_ASK_ZH:
+            assert not _has_kana(user)
             return "请用很长的独白，讲大语言模型还能用来做什么。从一个具体的用法讲透，不要分成几个短问题。"
         if system == SYSTEM_TRANSLATE_JA:
             assert "大语言" in user
@@ -910,6 +1132,7 @@ def _self_test() -> int:
         assert msg == "done" and path is not None, msg
         assert state["stage"] == "idle"
         assert state["covered"] == ["下書きの直し方"]
+        assert state["title_zh"].get("下書きの直し方") == "修改草稿"
         assert state["finished_bench"] == relay.rows[2][rh["bench"]]
         body = path.read_text(encoding="utf-8")
         assert path.parent == shelf
@@ -928,8 +1151,16 @@ def _self_test() -> int:
 
         state, msg, path = step(state, now + 30, relay, "タブ", program, "番組", True, ask, shelf, checkpoint)
         assert msg == "asking_done" and state["stage"] == "answering" and state["row"] == 3
-        assert "下書きの直し方" in relay.rows[3][rh["REQUEST"]]
+        assert "下書き" not in relay.rows[3][rh["REQUEST"]]
+        assert "修改草稿" in relay.rows[3][rh["REQUEST"]]
         assert "还没讲过" in relay.rows[3][rh["REQUEST"]]
+        assert not _has_kana(relay.rows[3][rh["REQUEST"]])
+        assert "德量老师" in relay.rows[3][rh["REQUEST"]]
+        assert "得量老师" not in relay.rows[3][rh["REQUEST"]]
+        assert not _has_kana(relay.rows[3][rh["SYSTEM"]])
+        assert "德量老师" in relay.rows[3][rh["SYSTEM"]]
+        assert "得量老师" not in relay.rows[3][rh["SYSTEM"]]
+        assert "デ量" not in relay.rows[3][rh["SYSTEM"]]
         assert relay.rows[3][rh["SYSTEM"]] == SYSTEM_MONOLOGUE_ZH
         assert stages == ["asking", "translating", "asking"]
 
@@ -950,6 +1181,8 @@ def _self_test() -> int:
         assert bad_program.next_row == 2
 
         def good(system: str, user: str) -> str:
+            if system == SYSTEM_TITLE_ZH:
+                return "打磨笔记"
             return _sample_script("メモの磨き方")
 
         state, msg, path = step(state, now + 50, bad_relay, "タブ", bad_program, "番組", False, good, shelf)
@@ -958,7 +1191,8 @@ def _self_test() -> int:
         assert bad_program.rows[2][ph["サブタイトル"]] == "メモの磨き方"
 
     legacy = _FakeSheet(relay_headers)
-    legacy.rows[2] = _build_row(rh, "问：古い短い質問", SYSTEM_MONOLOGUE_ZH, now, f"interview_answering_1_{int(now)}")
+    legacy.rows[2] = _build_row(rh, "请讲大语言模型", SYSTEM_MONOLOGUE_ZH, now, f"interview_answering_1_{int(now)}")
+    legacy.set_cell(2, "REQUEST", "问：古い短い質問")
     legacy.next_row = 3
     state, msg, path = step(_empty_state(), now + 5, legacy, "タブ", _FakeSheet(program_headers), "番組", False, ask, None)
     assert msg == "idle" and legacy.next_row == 3, msg

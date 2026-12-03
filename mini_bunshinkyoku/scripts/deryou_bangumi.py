@@ -10,7 +10,7 @@
   2. デ量がチャランポラン経由で中国語の独演を返す
   3. 関亡婆が日本語のゲストトーク台本とタイトルを書く
   4. そのタイトルと台本を、このタブへ状態「済」で足す
-  5. 次の独演のプロンプトに、ここにあるサブタイトルを渡す
+  5. 次の独演では、日本語のサブタイトルを中国語に訳してから渡す
 
 このスクリプトを単体で叩くと、本数と、放置された古い「ごー」の数を出すだけ。
 新しい「ごー」は足さない。古い行も消さない。
@@ -38,6 +38,8 @@ DEFAULT_TAB = "番組"
 DEFAULT_SHEETS_API_BASE = "https://sheets.googleapis.com"
 BENCH_PREFIX = "bangumi_"
 DONE_BENCH_PREFIX = "bangumi_done_"
+# 既にある列だけ使う。新しい列は足さない。
+ZH_TITLE_HEADERS = ("中文标题", "中文題", "中国語タイトル", "中国語題", "簡体タイトル", "简体标题")
 
 HEADERS = (
     "回番号",
@@ -87,7 +89,14 @@ def covered_titles(sheet, tab: str) -> list[str]:
     return titles
 
 
-def record_program(sheet, tab: str, now: float, title: str, summary: str, script: str) -> str:
+def zh_title_header(hmap: dict[str, int]) -> str | None:
+    for name in ZH_TITLE_HEADERS:
+        if name in hmap:
+            return name
+    return None
+
+
+def record_program(sheet, tab: str, now: float, title: str, summary: str, script: str, zh_title: str = "") -> str:
     """完成した日本語の回を1行足す。状態は「済」。継電は拾わない。"""
     hmap = _header_map(sheet, tab)
     missing = [c for c in ("サブタイトル", "台本全文", "状態") if c not in hmap]
@@ -110,6 +119,9 @@ def record_program(sheet, tab: str, now: float, title: str, summary: str, script
         "考える": "none",
         "frequency_penalty": "0.4",
     }
+    col = zh_title_header(hmap)
+    if col and zh_title:
+        values[col] = zh_title
     for name, val in values.items():
         if name in hmap:
             row[hmap[name]] = val
@@ -221,6 +233,14 @@ def _self_test() -> int:
     assert stuck.rows[3][hmap["状態"]] == "済"
     assert covered_titles(stuck, "番組") == ["新しい回"]
     assert "ごー" not in stuck.rows[3][hmap["状態"]]
+
+    with_zh = _FakeSheet(list(HEADERS) + ["中文标题"])
+    zh_map = {name: i for i, name in enumerate(with_zh.headers)}
+    assert record_program(with_zh, "番組", 10_040.0, "下書きの直し方", "要約。", script, zh_title="修改草稿") == "recorded"
+    assert with_zh.rows[2][zh_map["サブタイトル"]] == "下書きの直し方"
+    assert with_zh.rows[2][zh_map["中文标题"]] == "修改草稿"
+    assert zh_title_header(hmap) is None
+    assert zh_title_header(zh_map) == "中文标题"
 
     thin = _FakeSheet(["REQUEST", "状態"])
     assert report(thin, "番組") == "missing_cols:サブタイトル"
