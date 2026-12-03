@@ -91,14 +91,18 @@ def render_with_pillow(speaker: str, subtitle: str, state: str, out_ppm: str, en
     spk_col = (255, 196, 61) if is_beep else (
         (255, 158, 150) if "ぬくみ" in speaker else (155, 231, 255)
     )
-    top_y = 10 if has_note else 14
-    draw.text((PAD, top_y), speaker, font=spk_font, fill=spk_col)
-    spk_w = int(draw.textlength(speaker, font=spk_font))
+    def center_x(width: int) -> int:
+        return max(PAD, (CARD_W - width) // 2)
 
+    top_y = 10 if has_note else 14
+    spk_w = int(draw.textlength(speaker, font=spk_font))
     badge_txt = "BEEP" if is_beep else "LIVE"
     badge_fg = (252, 211, 77) if is_beep else (125, 211, 252)
     badge_border = (245, 158, 11) if is_beep else (56, 189, 248)
-    bx = PAD + spk_w + 14
+    header_w = spk_w + 14 + 66
+    hx = center_x(header_w)
+    draw.text((hx, top_y), speaker, font=spk_font, fill=spk_col)
+    bx = hx + spk_w + 14
     draw.rounded_rectangle([bx, top_y + 1, bx + 66, top_y + 25], radius=12, fill=(18, 26, 40), outline=badge_border, width=2)
     draw.text((bx + 13, top_y + 4), badge_txt, font=badge_font, fill=badge_fg)
 
@@ -108,8 +112,14 @@ def render_with_pillow(speaker: str, subtitle: str, state: str, out_ppm: str, en
     box_h = 26
     for row_idx, line in enumerate(wrapped):
         y = base_y + row_idx * row_step
-        x = PAD
         parts = line.split("■■■")
+        widths = []
+        for idx, part in enumerate(parts):
+            if part:
+                widths.append(int(draw.textlength(part, font=sub_font)))
+            if idx + 1 < len(parts):
+                widths.append(int(draw.textlength("■■■", font=sub_font)) + 16)
+        x = center_x(sum(widths))
         for idx, part in enumerate(parts):
             if part:
                 draw.text((x, y), part, font=sub_font, fill=(248, 250, 252))
@@ -123,12 +133,14 @@ def render_with_pillow(speaker: str, subtitle: str, state: str, out_ppm: str, en
 
     if english:
         en_font = ImageFont.truetype(font_path, 16)
-        draw.text((PAD, EN_Y), fit_latin(draw, english, en_font, CARD_W - 2 * PAD), font=en_font, fill=(203, 213, 225))
+        en_text = fit_latin(draw, english, en_font, CARD_W - 2 * PAD)
+        draw.text((center_x(int(draw.textlength(en_text, font=en_font))), EN_Y), en_text, font=en_font, fill=(203, 213, 225))
 
     if has_note:
         is_measured = fact_note.endswith("時点の実測値です")
         note_col = (110, 231, 183) if is_measured else (253, 186, 116)
-        draw.text((PAD, 124), f"※{fact_note}", font=note_font, fill=note_col)
+        note_text = f"※{fact_note}"
+        draw.text((center_x(int(draw.textlength(note_text, font=note_font))), 124), note_text, font=note_font, fill=note_col)
 
     with open(out_ppm, "wb") as f:
         f.write(f"P6\n{CARD_W} {CARD_H}\n255\n".encode("ascii"))
@@ -174,16 +186,18 @@ const subCol = isBeep
   : $.NSColor.colorWithCalibratedRedGreenBlueAlpha(0.97, 0.98, 0.99, 1.0);
 const badgeLabel = isBeep ? '  [BEEP]' : '  [LIVE]';
 const d1 = $({'NSFont': spkFont, 'NSColor': spkCol});
-$.NSString.stringWithString(spk + badgeLabel).drawAtPointWithAttributes($.NSMakePoint(12, hasNote ? 114 : 108), d1);
+function widthOf(s, attrs) { return $.NSString.stringWithString(s).sizeWithAttributes(attrs).width; }
+function cx(w) { return Math.max(12, (W - w) / 2); }
+$.NSString.stringWithString(spk + badgeLabel).drawAtPointWithAttributes($.NSMakePoint(cx(widthOf(spk + badgeLabel, d1)), hasNote ? 114 : 108), d1);
 const d2 = $({'NSFont': subFont, 'NSColor': subCol});
 sub.split('\n').forEach((ln, i) => {
-  $.NSString.stringWithString(ln).drawAtPointWithAttributes($.NSMakePoint(12, 74 - 25 * i), d2);
+  $.NSString.stringWithString(ln).drawAtPointWithAttributes($.NSMakePoint(cx(widthOf(ln, d2)), 74 - 25 * i), d2);
 });
 if (en && en.length > 0) {
   const enFont = $.NSFont.systemFontOfSize(16);
   const enCol = $.NSColor.colorWithCalibratedRedGreenBlueAlpha(0.8, 0.84, 0.88, 1.0);
   const d4 = $({'NSFont': enFont, 'NSColor': enCol});
-  $.NSString.stringWithString(en).drawAtPointWithAttributes($.NSMakePoint(12, H - 100 - 20), d4);
+  $.NSString.stringWithString(en).drawAtPointWithAttributes($.NSMakePoint(cx(widthOf(en, d4)), H - 100 - 20), d4);
 }
 if (hasNote) {
   const isMeas = (note.indexOf('時点の実測値です') >= 0);
@@ -191,7 +205,7 @@ if (hasNote) {
     ? $.NSColor.colorWithCalibratedRedGreenBlueAlpha(0.43, 0.91, 0.72, 1.0)
     : $.NSColor.colorWithCalibratedRedGreenBlueAlpha(0.99, 0.73, 0.45, 1.0);
   const d3 = $({'NSFont': noteFont, 'NSColor': noteCol});
-  $.NSString.stringWithString('※' + note).drawAtPointWithAttributes($.NSMakePoint(12, 10), d3);
+  $.NSString.stringWithString('※' + note).drawAtPointWithAttributes($.NSMakePoint(cx(widthOf('※' + note, d3)), 10), d3);
 }
 $.NSGraphicsContext.restoreGraphicsState;
 const png = rep.representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $.NSDictionary.dictionary);
@@ -232,6 +246,14 @@ def run_self_test() -> None:
             data = open(out, "rb").read()
             assert data.startswith(f"P6\n{CARD_W} {CARD_H}\n255\n".encode("ascii"))
             assert len(data) > CARD_W * CARD_H * 3
+
+        short = os.path.join(td, "short.ppm")
+        if render_with_pillow("ロボアンカ", "あ", "LIVE", short):
+            from PIL import Image
+            im = Image.open(short)
+            px = im.load()
+            xs = [x for y in range(46, 80) for x in range(im.width) if px[x, y][0] > 200]
+            assert xs and min(xs) > 80 and max(xs) < CARD_W - 80, (min(xs, default=-1), max(xs, default=-1))
 
         flash_dir = os.path.join(td, "flash")
         render_flash(flash_dir, "ロボアンカ", "LIVE", "", "Match one begins, with a long English tail that must be cut", ["まず、", "次は電力なのだ。"])
