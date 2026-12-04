@@ -22,7 +22,11 @@ ROW_H_3 = 100  # header + model + detail line
 MANZAI_MAX_H = 548
 MANZAI_MAX_PT = 48
 MANZAI_MIN_PT = 22
-MANZAI_GAP = 8
+MANZAI_GAP = 8  # unused floor; the gap between entries is one blank line (P asked)
+
+
+def gap_h(size: int) -> int:
+    return line_h(size)
 
 
 def line_h(size: int) -> int:
@@ -72,7 +76,7 @@ def manzai_layout(rows, width_of, header_w):
             out.append(m + d)
         else:
             n = len(rows) + sum(len(x) for x in out)
-            total = n * line_h(size) + MANZAI_GAP * (len(rows) - 1)
+            total = n * line_h(size) + gap_h(size) * (len(rows) - 1)
             if total <= MANZAI_MAX_H:
                 return size, out
     return None
@@ -212,7 +216,7 @@ def render_pil_manzai(rows, path, Image, ImageDraw, ImageFont) -> bytes:
         size, lines = lay
     f = font(size)
     lh = line_h(size)
-    total = sum((1 + len(x)) * lh for x in lines) + MANZAI_GAP * (len(rows) - 1)
+    total = sum((1 + len(x)) * lh for x in lines) + gap_h(size) * (len(rows) - 1)
     img = Image.new("RGB", (W, total), (0, 0, 0))
     d = ImageDraw.Draw(img)
     name_w = max(wl(r[0], size) for r in rows)
@@ -225,7 +229,7 @@ def render_pil_manzai(rows, path, Image, ImageDraw, ImageFont) -> bytes:
         d.text((8 + name_w + 8 + cb_w + 6, top), "\u25cf", font=f, fill=col)
         for k, text in enumerate(body):
             d.text((8, top + (k + 1) * lh), text, font=f, fill=col)
-        top += (1 + len(body)) * lh + MANZAI_GAP
+        top += (1 + len(body)) * lh + gap_h(size)
     return f"P6\n{img.width} {img.height}\n255\n".encode() + img.tobytes()
 
 
@@ -291,13 +295,13 @@ if (manzai) {
     }
     if (!ok) continue;
     const n = rows.length + bodies.reduce((a, b) => a + b.length, 0);
-    if (n * lineH(sz) + GAP * (rows.length - 1) <= MAXH) pick = { sz, bodies };
+    if (n * lineH(sz) + lineH(sz) * (rows.length - 1) <= MAXH) pick = { sz, bodies };
   }
   if (!pick) pick = { sz: MINPT, bodies: rows.map(r => [r.model].concat(r.detail ? [r.detail] : [])) };
   const sz = pick.sz, lh = lineH(sz);
   const f = $.NSFont.boldSystemFontOfSize(sz);
   const ef = $.NSFont.fontWithNameSize('Apple Color Emoji', sz);
-  const H = pick.bodies.reduce((a, b) => a + (1 + b.length) * lh, 0) + GAP * (rows.length - 1);
+  const H = pick.bodies.reduce((a, b) => a + (1 + b.length) * lh, 0) + lh * (rows.length - 1);
   const rep = $.NSBitmapImageRep.alloc.initWithBitmapDataPlanesPixelsWidePixelsHighBitsPerSampleSamplesPerPixelHasAlphaIsPlanarColorSpaceNameBytesPerRowBitsPerPixel(
     null, W, H, 8, 4, true, false, $.NSCalibratedRGBColorSpace, 0, 0
   );
@@ -320,7 +324,7 @@ if (manzai) {
     pick.bodies[i].forEach((t, k) => {
       $.NSString.stringWithString(t).drawAtPointWithAttributes($.NSMakePoint(8, yOf(k + 1)), d);
     });
-    top += (1 + pick.bodies[i].length) * lh + GAP;
+    top += (1 + pick.bodies[i].length) * lh + lh;  // one blank line between entries
   });
   $.NSGraphicsContext.restoreGraphicsState;
   const png = rep.representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $.NSDictionary.dictionary);
