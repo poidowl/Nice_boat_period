@@ -12,8 +12,9 @@
 //!   character (ロボアンカ / centre ぬくみ) moves its mouth and lends its voice.
 //! * The air loop takes the lowest `seq` when it is ready for the next line, removes the file,
 //!   and answers in `<work>/manzai_ack.jsonl`: `queued` (synthesized and queued), `aired`
-//!   (started playing, with `aired_ts_ms` and `dur_ms`), `dropped` (fuse/factcheck/TTS refused
-//!   it; the orchestrator regenerates), or `skipped` (kill switch).
+//!   (started playing, with `aired_ts_ms` and `dur_ms`), `dropped` (the fuse tripped and
+//!   NICE_BOAT fired, or factcheck/TTS refused the line; the orchestrator stops waiting),
+//!   or `skipped` (kill switch).
 //! * While lines keep coming, the shelf waits. If nothing new arrives for [`HOLD`] (30 s) the
 //!   shelf comes back on its own. With an empty spool the whole thing is inert.
 //!
@@ -107,7 +108,7 @@ impl VoiceOverride {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LineKind {
-    /// Written by a local LLM (factchecked; banned words drop the line instead of NICE_BOAT).
+    /// Written by a local LLM (factchecked; banned words trip the fuse and fire NICE_BOAT).
     Llm,
     /// MC template line with measured numbers only.
     Mc,
@@ -444,6 +445,20 @@ impl ManzaiGate {
             let _ = f.write_all(line.as_bytes());
         }
     }
+
+    /// Ack every manzai seq that will never air because NICE_BOAT just fired, so the
+    /// orchestrator does not wait forever. Each ack is `dropped` with reason
+    /// `nice_boat:<reason>`. `seq == 0` is ignored; a seq is written once.
+    pub fn ack_cleared_for_nice_boat(&self, seqs: impl IntoIterator<Item = u64>, reason: &str) {
+        let why = format!("nice_boat:{}", reason);
+        let mut seen = Vec::new();
+        for seq in seqs {
+            if seq > 0 && !seen.contains(&seq) {
+                seen.push(seq);
+                self.ack(seq, "dropped", &why, 0, 0);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -655,6 +670,23 @@ mod tests {
             .unwrap()
             .next()
             .is_none());
+        let _ = fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn nice_boat_clears_ack_the_tripped_line_and_other_queued_seqs() {
+        let work = tmp_work("nb");
+        let g = ManzaiGate::new(&work);
+        g.ack_cleared_for_nice_boat([7, 0, 8, 7], "banned_word");
+        let ack = fs::read_to_string(work.join("manzai_ack.jsonl")).unwrap();
+        let lines: Vec<_> = ack.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains(
+            "\"seq\":7,\"status\":\"dropped\",\"reason\":\"nice_boat:banned_word\""
+        ));
+        assert!(lines[1].contains(
+            "\"seq\":8,\"status\":\"dropped\",\"reason\":\"nice_boat:banned_word\""
+        ));
         let _ = fs::remove_dir_all(&work);
     }
 

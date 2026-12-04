@@ -2620,20 +2620,17 @@ fn main() {
                                 manzai_gate.ack(meta.manzai_seq, "dropped", &reason, 0, 0);
                             }
                         }
-                        // A local-LLM manzai line that trips the fuse is dropped and regenerated
-                        // by the orchestrator. Everything else keeps the emergency NICE_BOAT.
-                        GateOutcome::TriggerNiceBoat { reason } if src_tag == "manzai_llm" => {
-                            eprintln!("[fuse] manzai line dropped (no NICE_BOAT): {}", reason);
-                            manzai_gate.ack(
-                                meta.manzai_seq,
-                                "dropped",
-                                &format!("banned:{}", reason),
-                                0,
-                                0,
-                            );
-                        }
                         GateOutcome::TriggerNiceBoat { reason } => {
                             eprintln!("[fuse] EMERGENCY NICE_BOAT: {}", reason);
+                            // Ack the tripped line and any other manzai seqs about to be
+                            // discarded (still in pending, or already synthesized in
+                            // in_flight_logs) so the orchestrator does not wait forever.
+                            manzai_gate.ack_cleared_for_nice_boat(
+                                std::iter::once(meta.manzai_seq)
+                                    .chain(pending.iter().map(|(_, _, _, _, m)| m.manzai_seq))
+                                    .chain(in_flight_logs.values().map(|item| item.meta.manzai_seq)),
+                                &reason,
+                            );
                             pending.clear();
                             in_flight_logs.clear();
                             engine.trigger_nice_boat(&reason);
@@ -2821,12 +2818,12 @@ mod tests {
     }
 
     #[test]
-    fn manzai_llm_lines_are_factchecked_and_banned_words_are_classified_for_drop() {
+    fn manzai_llm_lines_are_factchecked_and_banned_words_trigger_nice_boat() {
         assert!(src_is_factchecked("manzai_llm"));
         assert!(!src_is_factchecked("manzai_mc"));
         let bank = MeasurementBank::new();
-        // Banned reading: the gate reports TriggerNiceBoat; the air loop turns that into a
-        // dropped line (ack) for manzai_llm only.
+        // Banned reading: the gate reports TriggerNiceBoat, and the air loop fires the
+        // emergency NICE_BOAT for manzai_llm the same as for any other skit.
         let bad = gate_and_factcheck_utterance(
             "ぬくみ",
             "元気な挨拶｜じさつとかくせいざい",
@@ -2835,6 +2832,14 @@ mod tests {
             &bank,
         );
         assert!(matches!(bad.outcome, GateOutcome::TriggerNiceBoat { .. }));
+        let other_skit = gate_and_factcheck_utterance(
+            "ぬくみ",
+            "元気な挨拶｜じさつとかくせいざい",
+            InputSource::Skit,
+            "llm",
+            &bank,
+        );
+        assert!(matches!(other_skit.outcome, GateOutcome::TriggerNiceBoat { .. }));
         let ok = gate_and_factcheck_utterance(
             "司会",
             "ただいまの返しは1.2秒でした",
