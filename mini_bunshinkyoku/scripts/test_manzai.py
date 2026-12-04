@@ -1,0 +1,451 @@
+"""漫才オーケストレーター（manzai_loop / manzai_mc / manzai_guard）のテスト。
+
+    python3 scripts/test_manzai.py        # 外部への通信なし（モックの llama.cpp を 127.0.0.1 に立てる）
+"""
+from __future__ import annotations
+
+import json
+import os
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import manzai_guard as guard  # noqa: E402
+import manzai_loop as L  # noqa: E402
+import manzai_mc as mc  # noqa: E402
+
+L.apply_cast(L.build_args(["--work", tempfile.gettempdir()]))
+
+# 試走（「時差ボケ団」の回）で実際に出た行
+TRIAL_LATIN = [
+    "うちツッコミ入れた頃には、あいつの名前が already Wikiに載っとるわ。",
+    "せやな、0.14秒の差は also 音痴やろ、あいつ。",
+    "0.14秒早かってもう音源 released やんか、うちはツッコミ入れとる間に chart in されとるねん。",
+]
+TRIAL_ZH = "せやせや、あいつの0.04秒やと「え、そんな早就い？」ってツッコミたわ。"
+MEAS = {
+    "robo": {"ok": True, "ttft_ms": 1270, "tok_s": 29.6, "gen_ms": 3100, "machine": "PC"},
+    "maru3": {"ok": True, "ttft_ms": 290, "tok_s": 42.0, "gen_ms": 1400, "machine": "关亡婆"},
+}
+
+
+class GuardTest(unittest.TestCase):
+    def test_trial_latin_words_are_caught_and_stripped(self):
+        self.assertEqual(guard.latin_words(TRIAL_LATIN[0]), ["already"])
+        self.assertEqual(guard.latin_words(TRIAL_LATIN[1]), ["also"])
+        self.assertEqual(guard.latin_words(TRIAL_LATIN[2]), ["released", "chart", "in"])
+        s = guard.strip_latin(TRIAL_LATIN[2])
+        self.assertFalse(guard.latin_words(s))
+        self.assertIn("音源", s)
+        self.assertEqual(guard.strip_latin(TRIAL_LATIN[0]), "うちツッコミ入れた頃には、あいつの名前がWikiに載っとるわ。")
+
+    def test_allowlist_keeps_names_tags_and_digits(self):
+        for ok in ("くえんPCふぉーとQwenまっく4", "LLMのCMをWikiで見た", "M6とM1、0.29秒", "Macでも動く"):
+            self.assertEqual(guard.latin_words(ok), [], ok)
+
+    def test_chinese_leak_is_caught(self):
+        self.assertTrue(guard.has_leak(TRIAL_ZH))
+        self.assertEqual(guard.reject_reason(TRIAL_ZH.replace("うち", ""), [], None), "lang_leak")
+        self.assertFalse(guard.has_leak("せやな、0.14秒の差は別次元やろ。"))
+
+    def test_pronouns_are_kept_apart(self):
+        # 試走では二人とも「うち」だった → 両方とも落とす
+        self.assertTrue(guard.has_persona_pronoun_drift("robo", "うちはツッコミで確定やわ"))
+        self.assertTrue(guard.has_persona_pronoun_drift("maru3", "うちが言えへん間にオチ決まってるやんか"))
+        self.assertTrue(guard.has_persona_pronoun_drift("robo", "ワシが先にしゃべるで"))
+        self.assertTrue(guard.has_persona_pronoun_drift("maru3", "ボクはツッコミです"))
+        self.assertFalse(guard.has_persona_pronoun_drift("robo", "ボクはツッコミで確定です"))
+        self.assertFalse(guard.has_persona_pronoun_drift("maru3", "ワシがボケたる"))
+        self.assertEqual(guard.reject_reason(TRIAL_LATIN[0], [], None, who="maru3"), "pronoun")
+
+    def test_reject_order_and_repeat(self):
+        self.assertEqual(guard.reject_reason("ワシの名前が already 載っとるわ", [], None, who="maru3"), "latin")
+        line = "ボクの計算では、きみの返事はいつも早すぎます"
+        self.assertEqual(guard.reject_reason(line, [line], None, who="robo"), "repeat")
+        self.assertIsNone(guard.reject_reason("ワシは冷蔵庫の中で寝とるんや", [line], line, who="maru3"))
+
+    def test_clean_line_strips_new_and_old_name_tags(self):
+        self.assertEqual(guard.clean_line("Qwenまっく4：ワシの番や"), "ワシの番や")
+        self.assertEqual(guard.clean_line("【くえんPCふぉー】: ボクです"), "ボクです")
+        self.assertEqual(guard.clean_line("<think>x</think>PC：ボクです\n次の行"), "ボクです")
+
+    def test_tts_reading_spells_names_and_allowlisted_words(self):
+        names = {mc.CHAR[k]: mc.KANA[k] for k in L.KEYS}
+        self.assertEqual(guard.tts_reading("くえんPCふぉーとQwenまっく4", names), "くえんぴーしーふぉーとくえんまっくふぉー")
+        self.assertEqual(guard.tts_reading("M6のLLMは0.3秒", names), "えむしっくすのえるえるえむは0.3秒")
+
+    def test_rut(self):
+        same = ["ワシは冷蔵庫や、冷蔵庫の中で寝とるんや"] * 10
+        self.assertTrue(guard.in_rut(same))
+        varied = [f"ワシは{n}の話がしたいんや" for n in "春夏秋冬朝昼晩山川海"]
+        self.assertFalse(guard.in_rut(varied[:5]))
+
+
+class McTest(unittest.TestCase):
+    def test_measure_line_names_whose_number_and_uses_only_measured_values(self):
+        s = mc.measure_line("maru3", MEAS["maru3"])
+        self.assertTrue(s.startswith("Qwenまっく4、あんた（关亡婆）は"), s)
+        self.assertIn("0.3秒", s)
+        self.assertIn("毎秒42トークン", s)
+        self.assertNotIn("1.3秒", s)  # 相方の数字は混ぜない
+        self.assertIn("測れへんかった", mc.measure_line("robo", {"ok": False}))
+        self.assertNotIn("秒", mc.measure_line("robo", {"ok": False}))
+
+    def test_identity_line_has_name_tag_pronoun_and_both_numbers(self):
+        s = mc.identity_line("maru3", MEAS)
+        self.assertIn("あなたはQwenまっく4（略してまっく、一人称ワシ、关亡婆で動く）", s)
+        self.assertIn("あなたの最初の一言までは0.3秒", s)
+        self.assertIn("相方はくえんPCふぉー（略してPC、一人称ボク、PCで動く）", s)
+        self.assertIn("相方の最初の一言までは1.3秒", s)
+        self.assertNotIn("Qwen4", s)
+
+    def test_context_blocks_are_attributed_to_the_mc_and_label_addressees(self):
+        s = mc.mc_context(MEAS, [{"text": "PCがんばれ", "to": "robo"}, {"text": "二人ともおもろい", "to": "both"}], "maru3")
+        self.assertIn("司会が", s)
+        self.assertIn("あんた＝Qwenまっく4（关亡婆）", s)
+        self.assertIn("相方＝くえんPCふぉー（PC）", s)
+        self.assertIn("（相方宛て）PCがんばれ", s)
+        self.assertIn("（二人宛て）二人ともおもろい", s)
+        self.assertIn("くえんPCふぉー宛て", mc.comment_read({"text": "がんばれ", "to": "robo"}))
+
+    def test_voice_round_note_only_when_off_center(self):
+        c = {"rate": 1.0, "hz": 1.0, "breath": 1.0}
+        self.assertIsNone(mc.voice_round_note("robo", dict(c), c, 28.0))
+        s = mc.voice_round_note("robo", {"rate": 0.97, "hz": 0.985, "breath": 1.0}, c, 22.4)
+        self.assertEqual(s, "今日のくえんPCふぉーは、書き出しが毎秒22トークン。少し声が低め、ゆっくりめです。")
+
+
+class DecisionTest(unittest.TestCase):
+    def test_who_of_names_tags_and_old_names(self):
+        for v, k in (("くえんPCふぉー", "robo"), ("PC", "robo"), ("ロボアンカ", "robo"),
+                     ("Qwenまっく4", "maru3"), ("まっく", "maru3"), ("丸三つぬくみ", "maru3"), ("关亡婆", "maru3")):
+            self.assertEqual(L.who_of(v), k, v)
+        self.assertIsNone(L.who_of("だれか"))
+        self.assertEqual(L.parse_to("??"), "both")
+
+    def test_parse_decision(self):
+        d = L.parse_decision('はい {"combo_name": "時差ボケ団", "boke": "Qwenまっく4", "tsukkomi": "くえんPCふぉー"}')
+        self.assertEqual(d, {"combo_name": "時差ボケ団", "boke": "maru3", "tsukkomi": "robo"})
+        self.assertIsNone(L.parse_decision("決められへん"))
+        self.assertIsNone(L.parse_decision('{"combo_name": "x", "boke": "PC", "tsukkomi": "PC"}'))
+        self.assertIsNone(L.parse_decision('{"combo_name": "Super Combo", "boke": "PC"}'))
+
+    def test_self_decide_may_overrule_the_ttft_rule(self):
+        # 試走: 速い关亡婆（まっく）がボケ、遅い PC がツッコミ ＝ 測定の決まりとは逆。それを残す。
+        d = {"combo_name": "時差ボケ団", "boke": "maru3", "tsukkomi": "robo"}
+        c = L.resolve_decision(d, dict(d), MEAS)
+        self.assertEqual((c["boke"], c["tsukkomi"], c["decided_by"]), ("maru3", "robo", "self_decide"))
+        self.assertEqual(L.fastest_ttft_tsukkomi(MEAS), ("robo", "maru3"))
+
+    def test_disagreement_falls_back_to_fastest_ttft(self):
+        a = {"combo_name": "時差ボケ団", "boke": "maru3", "tsukkomi": "robo"}
+        b = {"combo_name": "早口団", "boke": "robo", "tsukkomi": "maru3"}
+        c = L.resolve_decision(a, b, MEAS)
+        self.assertEqual((c["boke"], c["tsukkomi"], c["decided_by"]), ("robo", "maru3", "fallback_fastest_ttft"))
+        self.assertEqual(c["combo_name"], "早口団")  # ツッコミ側の案
+        c = L.resolve_decision(None, None, MEAS)
+        self.assertEqual(c["decided_by"], "fallback_fastest_ttft")
+
+
+class VoiceMapTest(unittest.TestCase):
+    def test_typical_round_is_exactly_the_center(self):
+        vm = L.VoiceMap()
+        for k, m in (("robo", {"tok_s": 28.0, "ttft_ms": 1270}), ("maru3", {"tok_s": 41.0, "ttft_ms": 300})):
+            v = vm.start_round(k, m)
+            self.assertEqual(v, vm.center(k), k)
+
+    def test_outliers_drift_a_little_and_stay_inside_narrow_clamps(self):
+        vm = L.VoiceMap()
+        slow = vm.target("robo", {"tok_s": 14.0, "ttft_ms": 4000, "surprise": 3.0, "regen": 0.6})
+        self.assertLess(slow["rate"], 1.0)
+        self.assertLess(slow["hz"], 1.0)
+        self.assertGreater(slow["breath"], 1.0)
+        for v in (slow, vm.target("maru3", {"tok_s": 400.0, "ttft_ms": 10, "surprise": 9.0, "regen": 1.0})):
+            self.assertTrue(0.92 - 1e-9 <= v["rate"] <= 1.08 + 1e-9, v)
+            self.assertTrue(0.96 - 1e-9 <= v["hz"] <= 1.04 + 1e-9, v)
+            self.assertTrue(0.88 - 1e-9 <= v["breath"] <= 1.12 + 1e-9, v)
+
+    def test_each_character_moves_around_its_own_center_and_by_small_steps(self):
+        vm = L.VoiceMap({"center": {"maru3": {"hz": 1.02}}})
+        a = vm.start_round("maru3", {"tok_s": 400.0, "ttft_ms": 10})
+        self.assertAlmostEqual(a["hz"] - 1.02, 0.015)  # 1回で動けるのは max_step まで
+        for _ in range(10):
+            b = vm.start_round("maru3", {"tok_s": 400.0, "ttft_ms": 10})
+        self.assertAlmostEqual(b["hz"], 1.06)  # 自分の真ん中 1.02 ±0.04 で止まる
+        self.assertEqual(vm.start_round("robo", {"tok_s": 28.0})["hz"], 1.0)
+
+    def test_ema_mode_changes_slowly(self):
+        vm = L.VoiceMap(mode="ema")
+        prev = vm.center("robo")["rate"]
+        for _ in range(5):
+            v = vm.observe_line("robo", {"tok_s": 10.0})
+            self.assertLessEqual(abs(v["rate"] - prev), 0.03 + 1e-9)
+            prev = v["rate"]
+        self.assertLess(prev, 1.0)
+
+    def test_fields_and_off(self):
+        vm = L.VoiceMap()
+        self.assertEqual(vm.fields("robo"), {})
+        vm.start_round("robo", {"tok_s": 28.0})
+        self.assertEqual(vm.fields("robo"), {"voice_rate": 1.0, "voice_hz_scale": 1.0, "voice_breath_scale": 1.0})
+        off = L.VoiceMap(on=False)
+        off.start_round("robo", {"tok_s": 10.0})
+        self.assertEqual(off.fields("robo"), {})
+
+    def test_llama_timings_preferred_over_wall_clock(self):
+        self.assertEqual(L.tok_s_from({"predicted_per_second": 41.7}, 30.0), (41.7, "llama_timings"))
+        self.assertEqual(L.tok_s_from({}, 30.0), (30.0, "wall_clock"))
+        self.assertEqual(L.tok_s_from({"predicted_per_second": "x"}, None), (None, ""))
+
+    def test_logprobs_both_formats(self):
+        import math
+
+        oai = {"choices": [{"delta": {"content": "あ"}, "logprobs": {"content": [{"token": "あ", "logprob": -0.5}]}}]}
+        self.assertEqual(L._logprobs_of(oai), [-0.5])
+        old = {"completion_probabilities": [{"content": "x", "probs": [{"tok_str": "y", "prob": 0.5},
+                                                                       {"tok_str": "x", "prob": 0.25}]}]}
+        self.assertAlmostEqual(L._logprobs_of(old)[0], math.log(0.25))
+        self.assertEqual(L._logprobs_of({"choices": [{"delta": {"content": "x"}}]}), [])
+
+
+class InjectTest(unittest.TestCase):
+    def test_off_by_default_and_addressees(self):
+        self.assertFalse(L.build_args(["--work", "/tmp"]).inject)
+        with tempfile.TemporaryDirectory() as d:
+            q = L.InjectQueue(Path(d))
+            q.put("PCがんばれ", "たろう", "PC")
+            q.put("まっく早すぎ already", "", "まっく")
+            q.put("ふたりとも好き", "", "both")
+            (Path(d) / "manzai_inject").mkdir()
+            (Path(d) / "manzai_inject" / "a.json").write_text(json.dumps({"text": "ファイルから", "to": "maru3"}))
+            got = q.pop_comments()
+            self.assertEqual(len(got), 2)
+            self.assertEqual(got[0], {"text": "PCがんばれ", "from": "たろう", "to": "robo"})
+            self.assertEqual(got[1]["to"], "maru3")
+            self.assertNotIn("already", got[1]["text"])
+            got = q.pop_comments()
+            self.assertEqual([c["to"] for c in got], ["both", "maru3"])
+
+
+# ---------------------------------------------------------------------------- end to end
+
+
+class MockLlama:
+    """llama.cpp の /v1/chat/completions（SSE）を真似る。返す行は台本どおり。"""
+
+    def __init__(self, lines: list[str], decision: dict, tps: float, fail: bool = False,
+                 no_logprobs: bool = False):
+        # 演じるキャラごとの台本（代役のときは相方の台本を使う）
+        self.by_char = {"くえんPCふぉー": list(ROBO_LINES), "Qwenまっく4": list(MARU_LINES)}
+        self.lines, self.decision, self.tps, self.fail = list(lines), decision, tps, fail
+        self.no_logprobs = no_logprobs
+        self.prompts: list[dict] = []
+        me = self
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                me.prompts.append(body)
+                if me.fail or (me.no_logprobs and "logprobs" in body):
+                    self.send_response(400 if not me.fail else 503)
+                    self.end_headers()
+                    return
+                sys_p, user = body["messages"][0]["content"], body["messages"][1]["content"]
+                if "JSONだけ" in sys_p:
+                    text = json.dumps(me.decision, ensure_ascii=False)
+                elif "簡潔に答える" in sys_p:
+                    text = "春。夏。秋。冬。"
+                else:
+                    who = next((n for n in me.by_char if sys_p.startswith(f"あなたは{n}")), None)
+                    pool = me.lines if me.lines and who and me.lines[0][:2] == me.by_char[who][0][:2] else me.by_char.get(who, [])
+                    text = pool.pop(0) if pool else "ほな、次いこか"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                pieces = [text[i:i + 3] for i in range(0, len(text), 3)]
+                for p in pieces:
+                    ch = {"delta": {"content": p}}
+                    if body.get("logprobs"):
+                        ch["logprobs"] = {"content": [{"token": p, "logprob": -1.2}]}
+                    self.wfile.write(b"data: " + json.dumps({"choices": [ch]}).encode() + b"\n\n")
+                fin = {"choices": [], "usage": {"completion_tokens": len(pieces)},
+                       "timings": {"predicted_per_second": me.tps, "prompt_ms": 12.0}}
+                self.wfile.write(b"data: " + json.dumps(fin).encode() + b"\n\n")
+                self.wfile.write(b"data: [DONE]\n\n")
+
+        self.srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.url = f"http://127.0.0.1:{self.srv.server_address[1]}/v1"
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+
+
+class FakeAir(threading.Thread):
+    """M1 の放送ループの代わり: スプールを拾って aired（または指定 seq を dropped）を返す。"""
+
+    def __init__(self, work: Path, drop_text: str | None = None):
+        super().__init__(daemon=True)
+        self.work, self.drop_text, self.stop, self.seen = work, drop_text, False, []
+
+    def run(self):
+        sp = self.work / "manzai_spool"
+        while not self.stop:
+            for f in sorted(sp.glob("*.json")):
+                obj = json.loads(f.read_text(encoding="utf-8"))
+                f.unlink()
+                self.seen.append(obj)
+                st = "aired"
+                if self.drop_text and obj["kind"] == "llm" and self.drop_text in obj["text"]:
+                    st, self.drop_text = "dropped", None
+                ack = {"seq": obj["seq"], "status": st, "reason": "fuse" if st == "dropped" else "",
+                       "aired_ts_ms": L.now_ms(), "dur_ms": 50}
+                with (self.work / "manzai_ack.jsonl").open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(ack) + "\n")
+            time.sleep(0.02)
+
+
+DECISION = {"combo_name": "時差ボケ団", "boke": "Qwenまっく4", "tsukkomi": "くえんPCふぉー"}
+ROBO_LINES = ["ボクの計算では、話し合いが必要です", "ボクがツッコミで決まりですね",
+              "ボクは冷蔵庫の温度を毎朝見ています", "ボクの冷蔵庫には、プリンが三つ入っています",
+              "ボクは散歩の道順を最適化しました", "ボクの靴は左右で重さが違います"]
+MARU_LINES = ["ワシがボケたるわ、まかしとき", "ワシは時差ボケ団でええと思うで",
+              "ワシの冷蔵庫は開けたら歌いだすんや", "ワシなんか冷凍庫で昼寝しとったで",
+              "ワシは散歩の途中で迷子の鳩を拾うたんや", "ワシのサンダルは片方だけ演歌が好きなんや"]
+
+
+class EndToEndTest(unittest.TestCase):
+    def _show(self, work, robo, maru, *extra):
+        a = L.build_args(["--work", str(work), "--robo-url", robo.url, "--maru3-url", maru.url,
+                          "--rounds", "1", "--lines-per-round", "4", "--decide-lines", "2",
+                          "--ahead", "1", "--filler-after", "30", "--air-timeout", "10", "--drain",
+                          *extra])
+        L.apply_cast(a)
+        return L.Show(a)
+
+    def test_opening_decides_saves_measurements_and_streams_voice_overrides(self):
+        robo = MockLlama(ROBO_LINES + ["ボクのwifiは already 遅い"], DECISION, 28.0, no_logprobs=False)
+        maru = MockLlama(MARU_LINES, DECISION, 42.0)
+        with tempfile.TemporaryDirectory() as d:
+            work = Path(d)
+            air = FakeAir(work)
+            air.start()
+            try:
+                self._show(work, robo, maru).run(rounds=1)
+            finally:
+                air.stop = True
+                air.join(2)
+                robo.close()
+                maru.close()
+            combo = json.loads((work / "manzai_combo.json").read_text(encoding="utf-8"))
+            self.assertEqual((combo["combo_name"], combo["boke"], combo["tsukkomi"]), ("時差ボケ団", "maru3", "robo"))
+            self.assertEqual(combo["decided_by"], "self_decide")
+            self.assertEqual(combo["boke_name"], "Qwenまっく4")
+            self.assertTrue(combo["measurements"]["robo"]["ok"])
+            self.assertEqual(combo["measurements"]["maru3"]["tok_s"], 42.0)
+            self.assertEqual(combo["robo"]["name"], "くえんPCふぉー")
+
+            mc_lines = [o["text"] for o in air.seen if o["role"] == "mc"]
+            self.assertTrue(any(t.startswith("Qwenまっく4、あんた（关亡婆）は") for t in mc_lines), mc_lines)
+            llm = [o for o in air.seen if o["kind"] == "llm" and o["role"] in ("robo", "maru3")]
+            self.assertTrue(llm)
+            rnd = [o for o in llm if o["round"] == 1]
+            self.assertTrue(rnd)
+            for k in ("robo", "maru3"):
+                vals = {(o["voice_rate"], o["voice_hz_scale"], o["voice_breath_scale"]) for o in rnd if o["role"] == k}
+                self.assertEqual(len(vals), 1, (k, vals))  # ラウンド中は固定
+            for o in llm:
+                self.assertEqual(o["speaker"], mc.CHAR[o["role"]])
+                self.assertNotIn("already", o["text"])
+                self.assertNotIn("うち", o["text"])
+            log = [json.loads(x) for x in (work / "manzai_loop.log.jsonl").read_text(encoding="utf-8").splitlines()]
+            self.assertTrue(any(e["ev"] == "voice_round" for e in log))
+            lines = [e for e in log if e["ev"] == "line"]
+            self.assertTrue(all(e.get("surprise") == 1.2 for e in lines), lines[:2])
+
+            # 毎ターンのプロンプトに名前・略称・一人称・自分と相方の秒数、履歴はフルネームの名札
+            turn = [p for p in maru.prompts if "次のセリフ" in p["messages"][1]["content"]]
+            self.assertTrue(turn)
+            for p in turn:
+                sys_p, user = p["messages"][0]["content"], p["messages"][1]["content"]
+                self.assertIn("あなたはQwenまっく4（略してまっく、一人称ワシ", sys_p)
+                self.assertIn("相方はくえんPCふぉー（略してPC、一人称ボク", user)
+                self.assertFalse(p["chat_template_kwargs"]["enable_thinking"])
+                self.assertLessEqual(p["max_tokens"], 80)
+            self.assertTrue(any("くえんPCふぉー：ボク" in p["messages"][1]["content"] for p in turn))
+            first = [p for p in maru.prompts if "話し合って" in p["messages"][1]["content"]]
+            self.assertTrue(first and "あんた＝Qwenまっく4（关亡婆）" in first[0]["messages"][1]["content"])
+
+    def test_kill_switch_file_drops_voice_overrides_and_notes(self):
+        robo = MockLlama(ROBO_LINES, DECISION, 28.0)
+        maru = MockLlama(MARU_LINES, DECISION, 42.0)
+        with tempfile.TemporaryDirectory() as d:
+            work = Path(d)
+            (work / "manzai_voice_map.off").write_text("")
+            air = FakeAir(work)
+            air.start()
+            try:
+                self._show(work, robo, maru).run(rounds=1)
+            finally:
+                air.stop = True
+                air.join(2)
+                robo.close()
+                maru.close()
+            self.assertTrue(air.seen)
+            self.assertFalse(any("voice_rate" in o for o in air.seen))
+            self.assertFalse(any(o["text"].startswith("今日の") for o in air.seen))
+
+    def test_dropped_line_is_regenerated_and_dead_machine_gets_a_standin(self):
+        robo = MockLlama(ROBO_LINES, DECISION, 28.0, fail=True)
+        maru = MockLlama(MARU_LINES, DECISION, 42.0)
+        with tempfile.TemporaryDirectory() as d:
+            work = Path(d)
+            air = FakeAir(work, drop_text="冷蔵庫")
+            air.start()
+            try:
+                show = self._show(work, robo, maru, "--reset-combo")
+                show.run(rounds=1)
+            finally:
+                air.stop = True
+                air.join(2)
+                robo.close()
+                maru.close()
+            self.assertIn("robo", show.down)
+            log = [json.loads(x) for x in (work / "manzai_loop.log.jsonl").read_text(encoding="utf-8").splitlines()]
+            self.assertTrue(any(e["ev"] == "dropped" for e in log))
+            self.assertTrue(any(e["ev"] == "line" and e.get("standin") for e in log))
+            combo = json.loads((work / "manzai_combo.json").read_text(encoding="utf-8"))
+            self.assertFalse(combo["measurements"]["robo"]["ok"])
+
+    def test_server_without_logprobs_is_skipped_quietly(self):
+        robo = MockLlama(ROBO_LINES, DECISION, 28.0, no_logprobs=True)
+        maru = MockLlama(MARU_LINES, DECISION, 42.0, no_logprobs=True)
+        with tempfile.TemporaryDirectory() as d:
+            work = Path(d)
+            air = FakeAir(work)
+            air.start()
+            try:
+                show = self._show(work, robo, maru)
+                show.run(rounds=1)
+            finally:
+                air.stop = True
+                air.join(2)
+                robo.close()
+                maru.close()
+            self.assertFalse(show.down)
+            self.assertFalse(show.brains["robo"].logprobs_ok)
+            self.assertTrue(any(o["kind"] == "llm" and o["role"] == "robo" for o in air.seen))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=1)

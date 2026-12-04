@@ -52,6 +52,20 @@ pub fn register_cast(name: &str, role: Role) {
 }
 
 /// Role of a manzai comedian's on-air name, if it is one.
+/// Every known comedian stage name (defaults + registered), longest first.
+pub fn cast_names() -> Vec<String> {
+    let mut v = vec![DEFAULT_ROBO_NAME.to_string(), DEFAULT_MARU3_NAME.to_string()];
+    if let Ok(c) = CAST.read() {
+        for (n, _) in c.iter() {
+            if !v.contains(n) {
+                v.push(n.clone());
+            }
+        }
+    }
+    v.sort_by_key(|n| std::cmp::Reverse(n.chars().count()));
+    v
+}
+
 pub fn cast_role(name: &str) -> Option<Role> {
     let name = name.trim();
     if name == DEFAULT_ROBO_NAME {

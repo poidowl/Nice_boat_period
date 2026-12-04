@@ -338,6 +338,8 @@ struct UtteranceMeta {
     manzai_seq: u64,
     /// C.B. credit for a manzai line (the model that wrote it); empty = default brain.
     manzai_brain: String,
+    /// Per-line voice override from the manzai spool (tok/s → speed / pitch); None = bank voice.
+    manzai_voice: Option<mini_bunshinkyoku::manzai::VoiceOverride>,
 }
 
 impl UtteranceMeta {
@@ -355,6 +357,7 @@ impl UtteranceMeta {
             script_id: String::new(),
             manzai_seq: 0,
             manzai_brain: String::new(),
+            manzai_voice: None,
         }
     }
 }
@@ -1655,8 +1658,12 @@ fn synth_utterance(
     english: &str,
     cue: SceneCue,
     brain: &str,
+    voice_override: Option<mini_bunshinkyoku::manzai::VoiceOverride>,
 ) -> Result<Utterance, String> {
-    let opts = voices.options_for_with_gene(speaker, &cue.gene_spec);
+    let mut opts = voices.options_for_with_gene(speaker, &cue.gene_spec);
+    if let Some(v) = voice_override {
+        mini_bunshinkyoku::kuda::apply_voice_override(&mut opts, v.rate, v.hz_scale, v.breath_scale);
+    }
     let timed = synth_utterance_timed(spoken_kana, &opts, beep_readings)?;
     let sr = timed.sr;
     let total_ms = (timed.pcm.len() as u64 * 1000 / sr.max(1) as u64) as u32;
@@ -2049,6 +2056,16 @@ fn factcheck_tag(src_tag: &'static str, topic: &str) -> &'static str {
     }
 }
 
+/// (stage name, private-use mask) for each manzai stage name in `line`.
+fn cast_name_masks(line: &str) -> Vec<(String, String)> {
+    mini_bunshinkyoku::roles::cast_names()
+        .into_iter()
+        .filter(|n| line.contains(n.as_str()))
+        .enumerate()
+        .map(|(i, n)| (n, char::from_u32(0xE000 + i as u32).unwrap_or('\u{E000}').to_string()))
+        .collect()
+}
+
 fn gate_and_factcheck_utterance(
     spk: &str,
     raw_line: &str,
@@ -2057,7 +2074,18 @@ fn gate_and_factcheck_utterance(
     bank: &MeasurementBank,
 ) -> FactCheckedSpeak {
     if src_is_factchecked(src_tag) {
-        match factcheck_llm_line(raw_line, bank) {
+        // Manzai stage names may carry digits (「Qwenまっく4」); they are names, not claims, so
+        // mask them before the number factcheck and put them back afterwards.
+        let masks = if src_tag == "manzai_llm" {
+            cast_name_masks(raw_line)
+        } else {
+            Vec::new()
+        };
+        let mut masked_line = raw_line.to_string();
+        for (name, mask) in &masks {
+            masked_line = masked_line.replace(name.as_str(), mask);
+        }
+        match factcheck_llm_line(&masked_line, bank) {
             FactCheckOutcome::Drop { reason } => {
                 return FactCheckedSpeak {
                     outcome: GateOutcome::SilentDrop {
@@ -2074,6 +2102,10 @@ fn gate_and_factcheck_utterance(
                 measured_ts,
                 ..
             } => {
+                let mut dialogue = dialogue;
+                for (name, mask) in &masks {
+                    dialogue = dialogue.replace(mask.as_str(), name);
+                }
                 let mut out = inspect_event(spk, &dialogue, src);
                 if let GateOutcome::Speak {
                     ref mut subtitle, ..
@@ -2404,6 +2436,11 @@ fn main() {
                         meta.script_id = ml.script_id();
                         meta.manzai_seq = ml.seq;
                         meta.manzai_brain = ml.brain.clone();
+                        meta.manzai_voice = if manzai_gate.voice_map_on(Instant::now()) {
+                            ml.voice
+                        } else {
+                            None
+                        };
                         meta.line_no = 1;
                         meta.exp_id = cur_stage.exp_id.clone();
                         pending.push_back((
@@ -2597,6 +2634,7 @@ fn main() {
                                 } else {
                                     meta.manzai_brain.as_str()
                                 },
+                                meta.manzai_voice,
                             ) {
                                 Ok(mut utt) => {
                                     utt.script_id = meta.script_id.clone();
@@ -2734,6 +2772,29 @@ mod tests {
             &bank,
         );
         assert!(matches!(ok.outcome, GateOutcome::Speak { .. }));
+    }
+
+    #[test]
+    fn manzai_stage_name_digits_are_not_counted_as_fabricated_numbers() {
+        let bank = MeasurementBank::new();
+        let maru3 = mini_bunshinkyoku::roles::DEFAULT_MARU3_NAME;
+        let line = format!("{}はほんまにのんびりやな｜くえんまっくふぉーはほんまにのんびりやな", maru3);
+        let out = gate_and_factcheck_utterance(
+            mini_bunshinkyoku::roles::DEFAULT_ROBO_NAME,
+            &line,
+            InputSource::Skit,
+            "manzai_llm",
+            &bank,
+        );
+        assert_eq!(out.fact_status, FactStatus::None);
+        match out.outcome {
+            GateOutcome::Speak { subtitle, .. } => assert!(subtitle.contains(maru3), "{}", subtitle),
+            _ => panic!("stage name line should speak"),
+        }
+        // A real number in the same line is still flagged.
+        let line = format!("{}は3秒遅いで", maru3);
+        let out = gate_and_factcheck_utterance("x", &line, InputSource::Skit, "manzai_llm", &bank);
+        assert_eq!(out.fact_status, FactStatus::Fabricated);
     }
 
     #[test]
