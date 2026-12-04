@@ -104,9 +104,16 @@ pub struct Utterance {
     /// On-air script identity (shelf:<id>, llm:<batch>, or empty). A change advances
     /// Rust ぬくみ's outfit when the clip starts playing.
     pub script_id: String,
+    /// Sample index at which the panda appears (Chinese line + gong); None = no panda.
+    pub fx_panda_sample: Option<usize>,
 }
 
 impl Utterance {
+    /// True when the panda cue falls inside `[from, to)` (one frame's worth of samples).
+    pub fn panda_cue_in(&self, from: usize, to: usize) -> bool {
+        matches!(self.fx_panda_sample, Some(s) if s >= from && s < to)
+    }
+
     /// Subtitle card to show at `cursor`: the latest flash frame that has started, else the static overlay.
     pub fn overlay_at(&self, cursor: usize) -> Option<Arc<SubtitleOverlay>> {
         if self.flash.is_empty() {
@@ -398,6 +405,7 @@ impl AirEngine {
 
             loop {
                 let mut lip_now: Option<(Arc<Vec<MouthSpan>>, u32)> = None;
+                let mut panda_now = false;
                 let mut starting_script = String::new();
                 let (state, speaker, mouth, cue, overlay, brain, should_stop) = {
                     let mut st = shared_bg.lock().unwrap();
@@ -454,6 +462,7 @@ impl AirEngine {
                                     &active.utt.samples[active.sample_cursor..end],
                                 );
                                 active.sample_cursor = end;
+                                panda_now = active.utt.panda_cue_in(frame_cursor, end);
                             } else if active.pad_left > 0 {
                                 active.pad_left -= 1;
                             }
@@ -502,6 +511,9 @@ impl AirEngine {
 
                 let mut frame_buf = vec![0u8; FRAME_BYTES];
                 stage_world.set_lip(lip_now);
+                if panda_now {
+                    stage_world.trigger_panda();
+                }
                 let render_t0 = Instant::now();
                 stage_world.step_and_render(
                     &mut frame_buf,
@@ -773,6 +785,7 @@ mod tests {
             cue: SceneCue::default(),
             brain: String::new(),
             post_pad_frames: 0,
+            fx_panda_sample: None,
             mouth: Arc::new(Vec::new()),
             script_id: String::new(),
         };
@@ -794,6 +807,7 @@ mod tests {
             cue: SceneCue::default(),
             brain: String::new(),
             post_pad_frames: 0,
+            fx_panda_sample: None,
             mouth: Arc::new(Vec::new()),
             script_id: String::new(),
         };

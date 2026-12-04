@@ -144,6 +144,9 @@ pub struct ManzaiLine {
     pub spec: String,
     pub machine: String,
     pub tok_s: f64,
+    /// Where the Chinese part of a comedian line starts, as a fraction (0..=1) of the subtitle
+    /// (`zh_start` from the orchestrator). Drives the gong (銅鑼) and the panda. None = no Chinese.
+    pub zh_start: Option<f64>,
 }
 
 impl ManzaiLine {
@@ -280,6 +283,11 @@ pub fn parse_line(body: &str) -> Option<ManzaiLine> {
         spec: json_str(body, "spec").unwrap_or_default(),
         machine: json_str(body, "machine").unwrap_or_default(),
         tok_s: json_f64(body, "tok_s").filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.0),
+        zh_start: if kind == LineKind::Llm {
+            json_f64(body, "zh_start").filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 1.0))
+        } else {
+            None
+        },
         voice: if kind == LineKind::Llm {
             VoiceOverride::new(
                 json_f64(body, "voice_rate"),
@@ -494,6 +502,18 @@ mod tests {
         assert!((l.tok_s - 23.4).abs() < 1e-9);
         let old = parse_line(r#"{"seq":1,"speaker":"司会","text":"はい","kind":"mc","brain":"","topic":"","role":"mc"}"#).unwrap();
         assert_eq!((old.model.as_str(), old.spec.as_str(), old.tok_s), ("", "", 0.0));
+    }
+
+    #[test]
+    fn zh_start_is_read_for_comedian_lines_only_and_clamped() {
+        let l = parse_line(r#"{"seq":1,"speaker":"Mac","text":"ワシ这个ええやろ","kind":"llm","zh_start":0.25}"#).unwrap();
+        assert_eq!(l.zh_start, Some(0.25));
+        let l = parse_line(r#"{"seq":2,"speaker":"Mac","text":"ワシ这个","kind":"llm","zh_start":1.7}"#).unwrap();
+        assert_eq!(l.zh_start, Some(1.0));
+        let l = parse_line(r#"{"seq":3,"speaker":"Mac","text":"ふつうやで","kind":"llm"}"#).unwrap();
+        assert_eq!(l.zh_start, None);
+        let l = parse_line(r#"{"seq":4,"speaker":"司会","text":"次いこか","kind":"mc","zh_start":0.5}"#).unwrap();
+        assert_eq!(l.zh_start, None);
     }
 
     #[test]

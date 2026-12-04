@@ -23,7 +23,11 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mini_bunshinkyoku::air::{AirEngine, AirTarget, FlashFrame, Utterance};
-use mini_bunshinkyoku::audio::{encode_wav_mono16, splice_beep_samples, SAMPLE_RATE};
+use mini_bunshinkyoku::audio::{encode_wav_mono16, mix_gong_samples, splice_beep_samples, SAMPLE_RATE};
+
+/// Gong (銅鑼) peak level and how far past the line's end its ring may run (ms).
+const GONG_LEVEL: f64 = 0.42;
+const GONG_TAIL_MS: u32 = 1_200;
 use mini_bunshinkyoku::flash;
 use mini_bunshinkyoku::factcheck::{
     factcheck_llm_line, has_unfilled_placeholder, strip_factcheck_note, FactCheckOutcome,
@@ -399,6 +403,8 @@ struct UtteranceMeta {
     manzai_brain: String,
     /// Per-line voice override from the manzai spool (tok/s → speed / pitch); None = bank voice.
     manzai_voice: Option<mini_bunshinkyoku::manzai::VoiceOverride>,
+    /// Chinese starts at this fraction of a manzai line → gong + panda there. None = no Chinese.
+    manzai_zh_start: Option<f64>,
 }
 
 impl UtteranceMeta {
@@ -417,6 +423,7 @@ impl UtteranceMeta {
             manzai_seq: 0,
             manzai_brain: String::new(),
             manzai_voice: None,
+            manzai_zh_start: None,
         }
     }
 }
@@ -1703,6 +1710,25 @@ fn extract_assistant_content(json_body: &str) -> Option<String> {
     None
 }
 
+/// Mix the gong in at the mora onset found at `frac` of the line and return the sample the
+/// panda appears on. None when the clip is empty.
+fn place_gong(
+    samples: &mut Vec<i16>,
+    sr: u32,
+    mora_starts_ms: &[u32],
+    total_ms: u32,
+    frac: f64,
+) -> Option<usize> {
+    if samples.is_empty() || !frac.is_finite() {
+        return None;
+    }
+    let at_ms = flash::time_at_fraction(frac, mora_starts_ms, total_ms);
+    if mix_gong_samples(samples, sr, at_ms, GONG_LEVEL, GONG_TAIL_MS) == 0 {
+        return None;
+    }
+    Some(((sr as u64 * at_ms as u64 / 1000) as usize).min(samples.len() - 1))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn synth_utterance(
     air_id: u64,
@@ -1718,6 +1744,7 @@ fn synth_utterance(
     cue: SceneCue,
     brain: &str,
     voice_override: Option<mini_bunshinkyoku::manzai::VoiceOverride>,
+    zh_start: Option<f64>,
 ) -> Result<Utterance, String> {
     let mut opts = voices.options_for_with_gene(speaker, &cue.gene_spec);
     if let Some(v) = voice_override {
@@ -1738,6 +1765,15 @@ fn synth_utterance(
             }
         }
     }
+
+    // Chinese slipped into a manzai line: gong at about where it is spoken (its position in the
+    // subtitle → the mora onset at that fraction; rough by design), panda from the same sample.
+    let fx_panda_sample = match zh_start {
+        Some(frac) if state != AirState::NiceBoat => {
+            place_gong(&mut samples, sr, &timed.mora_starts_ms, total_ms, frac)
+        }
+        _ => None,
+    };
 
     let display = strip_factcheck_note(subtitle);
     let note = if display.len() < subtitle.len() {
@@ -1775,6 +1811,7 @@ fn synth_utterance(
         post_pad_frames: 6,
         mouth: Arc::new(timed.mouth),
         script_id: String::new(),
+        fx_panda_sample,
     })
 }
 
@@ -2495,6 +2532,7 @@ fn main() {
                         meta.script_id = ml.script_id();
                         meta.manzai_seq = ml.seq;
                         meta.manzai_brain = ml.brain.clone();
+                        meta.manzai_zh_start = ml.zh_start;
                         mini_bunshinkyoku::stage::cb_manzai_note(
                             &ml.role,
                             &ml.speaker,
@@ -2703,6 +2741,7 @@ fn main() {
                                     meta.manzai_brain.as_str()
                                 },
                                 meta.manzai_voice,
+                                meta.manzai_zh_start,
                             ) {
                                 Ok(mut utt) => {
                                     utt.script_id = meta.script_id.clone();
@@ -2815,6 +2854,35 @@ mod tests {
         assert!(!has_persona_pronoun_drift(robo, "ボクの計算では一秒です"));
         assert!(has_persona_pronoun_drift(maru3, "ボクは速いで"));
         assert!(!has_persona_pronoun_drift(maru3, "ワシは速いで"));
+    }
+
+    #[test]
+    fn chinese_and_english_mixed_manzai_lines_still_hit_the_fuse() {
+        // Mixed lines now air, but the fuse path is the same: a banned word still means NICE_BOAT.
+        let bank = MeasurementBank::new();
+        for line in ["这个就是自殺やがな", "already じさつ とか言うなや"] {
+            let out = gate_and_factcheck_utterance("丸三つ", line, InputSource::Skit, "manzai_llm", &bank);
+            assert!(matches!(out.outcome, GateOutcome::TriggerNiceBoat { .. }), "{line}");
+        }
+        let ok = gate_and_factcheck_utterance("丸三つ", "这个ええやろ、already 載っとるがな", InputSource::Skit, "manzai_llm", &bank);
+        assert!(matches!(ok.outcome, GateOutcome::Speak { state: AirState::Live, .. }));
+    }
+
+    #[test]
+    fn gong_lands_on_the_mora_at_the_chinese_fraction_and_the_panda_follows() {
+        let sr = 24_000u32;
+        let mut pcm = vec![0i16; 48_000]; // 2.0 s of silence
+        let moras: Vec<u32> = (0..20).map(|i| i * 100).collect(); // one mora every 100 ms
+        let s = place_gong(&mut pcm, sr, &moras, 2_000, 0.5).unwrap();
+        assert_eq!(s, 24_000); // 50 % → mora 10 → 1000 ms
+        assert!(pcm[..s].iter().all(|&v| v == 0));
+        assert!(pcm[s..s + 2_400].iter().any(|&v| v != 0));
+        assert!(pcm.len() > 48_000); // the ring runs a little past the line
+        assert!(pcm.len() <= 48_000 + (sr as usize * GONG_TAIL_MS as usize / 1000));
+        assert!(place_gong(&mut Vec::new(), sr, &moras, 0, 0.5).is_none());
+        // the start of the line rounds to the first mora
+        let mut pcm2 = vec![0i16; 48_000];
+        assert_eq!(place_gong(&mut pcm2, sr, &moras, 2_000, 0.0), Some(0));
     }
 
     #[test]
