@@ -62,6 +62,35 @@ class GuardTest(unittest.TestCase):
             self.assertEqual(guard.reject_reason(line, [], None, allow_mix=True), "banned_name")
             self.assertEqual(guard.reject_reason(line, [], None), "banned_name")
 
+    def test_everyday_japanese_kanji_are_not_detected_as_chinese(self):
+        # 会・写・没 は日本語と同じ文字コード。簡体字の表に入れると誤検出する。
+        for s in (
+            "博覧会かどっちやねん",
+            "博覧会開く気やろが",
+            "会社",
+            "写真",
+            "会う",
+            "没頭",
+            "没収",
+            "写す",
+        ):
+            self.assertIsNone(guard.zh_span(s), s)
+            self.assertFalse(guard.has_zh(s), s)
+            self.assertFalse(guard.has_leak(s), s)
+        # かなのある本番行は再生成にもかからない（漢字だけの短い語は no_kana で別判定）
+        for s in ("博覧会かどっちやねん", "博覧会開く気やろが"):
+            self.assertIsNone(guard.reject_reason(s, [], None), s)
+
+        # 真の簡体字は今までどおり中国語（铜鑼・赤字・has_zh）。
+        # 镜・头・线 は JIS 外。们 は簡体字の表。has_leak は表の字だけ（allow_mix=False の再生成）。
+        for s in ("镜", "头", "线", "们"):
+            self.assertTrue(guard.has_zh(s), s)
+            self.assertIsNotNone(guard.zh_span(s), s)
+        self.assertTrue(guard.has_leak("们"))
+        for s in ("镜", "头", "线"):
+            self.assertTrue(guard.has_non_jis_kanji(s), s)
+            self.assertFalse(guard.has_leak(s), s)
+
 
 class SubtitleRedGoldTest(unittest.TestCase):
     def _render(self, text, big=True):
