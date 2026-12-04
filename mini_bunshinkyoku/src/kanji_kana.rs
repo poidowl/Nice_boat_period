@@ -30,6 +30,174 @@ pub fn is_kanji_char(c: char) -> bool {
 /// Convert arbitrary Japanese text (including kanji, katakana, and numbers) into `kuda`-ready kana,
 /// preserving punctuation (`、`, `。`, `！`, `？`, `ー`) and particle orthography.
 pub fn to_spoken_hiragana(input: &str) -> String {
+    to_spoken_core(input)
+}
+
+/// Marker for a topic particle は (rendered `わ`) / direction particle へ (rendered `え`).
+/// Private-use code points: they survive the kanji tokenizer as ordinary non-kanji symbols.
+const MARK_WA: char = '\u{E0F0}';
+const MARK_E: char = '\u{E0F1}';
+
+/// Same as [`to_spoken_hiragana`], but additionally rewrites *particle* は -> わ and へ -> え so the
+/// TTS says "wa"/"e" (`ボケはまっく` -> `ぼけわまっく`). Intended ONLY for the audio path:
+/// the fuse keeps inspecting the plain `to_spoken_hiragana` output, so ban detection and beep
+/// readings never see the rewritten text.
+///
+/// The decision is made on the *original* text (before kanji/katakana are flattened to
+/// hiragana) because the character in front of は is the best evidence of a particle:
+/// kanji / katakana / Latin / closing quote + は is virtually always the topic particle.
+/// After plain hiragana only a conservative whitelist applies (see [`mark_particles`]).
+/// If the tokenizer swallows a marker (macOS CFStringTokenizer), fall back to the plain reading.
+pub fn to_spoken_hiragana_tts(input: &str) -> String {
+    let (marked, n) = mark_particles(input);
+    if n == 0 {
+        return to_spoken_core(input);
+    }
+    let out = to_spoken_core(&marked);
+    let kept = out.chars().filter(|&c| c == MARK_WA || c == MARK_E).count();
+    if kept != n {
+        return to_spoken_core(input);
+    }
+    out.chars()
+        .map(|c| match c {
+            MARK_WA => 'わ',
+            MARK_E => 'え',
+            o => o,
+        })
+        .collect()
+}
+
+fn is_strong_particle_prev(c: char) -> bool {
+    is_kanji_char(c)
+        || ('ァ'..='ヶ').contains(&c)
+        || c == 'ー'
+        || c.is_ascii_alphanumeric()
+        || ('Ａ'..='Ｚ').contains(&c)
+        || ('ａ'..='ｚ').contains(&c)
+        || ('０'..='９').contains(&c)
+        || matches!(c, '」' | '』' | '）' | ')' | '】' | '］' | ']' | '"' | '”' | '〉' | '》')
+}
+
+fn is_pause_char(c: char) -> bool {
+    matches!(
+        c,
+        '、' | '。' | '！' | '？' | '!' | '?' | '…' | ',' | '.' | '，' | '．' | ' ' | '　' | '\n' | '/' | '|' | '｜' | '〜' | '~' | '」' | '』' | '）' | ')'
+    )
+}
+
+fn chars_end_with(prefix: &[char], suffixes: &[&str]) -> bool {
+    suffixes.iter().any(|w| {
+        let wc: Vec<char> = w.chars().collect();
+        prefix.len() >= wc.len() && prefix[prefix.len() - wc.len()..] == wc[..]
+    })
+}
+
+fn chars_start_with(rest: &[char], prefixes: &[&str]) -> bool {
+    prefixes.iter().any(|w| {
+        let wc: Vec<char> = w.chars().collect();
+        rest.len() >= wc.len() && rest[..wc.len()] == wc[..]
+    })
+}
+
+/// Hiragana words that are (almost) always followed by the topic particle は.
+const WA_AFTER_WORDS: &[&str] = &[
+    "これ", "それ", "あれ", "どれ", "ここ", "そこ", "あそこ", "どこ", "こっち", "そっち", "あっち", "どっち",
+    "こちら", "そちら", "あちら", "どちら", "わし", "ぼく", "おれ", "うち", "わたし", "あたし", "あなた",
+    "あんた", "きみ", "おまえ", "あいつ", "こいつ", "そいつ", "だれ", "なに", "いま", "きょう", "あした",
+    "きのう", "けさ", "さっき", "じぶん", "みんな", "ぼくら", "おれら", "わたしら", "あんたら", "こと",
+    "とき", "ところ", "わけ", "ほう", "まっく", "ぴーしー", "まるみっつ", "ぬくみ", "ろぼ",
+    // adverbial / case-like endings that take は ("まずは", "それだけは", "ここからは")
+    "から", "まで", "より", "だけ", "ほど", "なんか", "まず",
+];
+
+/// Words that may follow `のは` for it to read as nominalizer + topic は.
+const WA_AFTER_NO_FOLLOW: &[&str] = &[
+    "ええ", "いい", "よい", "あかん", "だめ", "ちゃう", "ちがう", "ほんま", "ほんと", "もう", "まだ", "ちょっと",
+    "めっちゃ", "めちゃ", "なぜ", "なんで", "どう", "どない", "そう", "こう", "ああ", "そんな", "こんな",
+    "あんな", "おまえ", "あんた", "きみ", "わし", "ぼく", "おれ", "これ", "それ", "あれ", "ここ", "そこ",
+    "いつ", "だれ", "なに", "なん", "すご", "あほ", "ばか", "やっぱ", "さすが", "よく", "かなり", "おもろ",
+    "おもし", "つら", "つまら", "ひど", "きつ", "むずかし", "むり", "たいへん", "だいじ", "たいせつ", "えらい",
+];
+
+/// Locative words that take direction へ.
+const E_AFTER_WORDS: &[&str] = &[
+    "ここ", "そこ", "あそこ", "どこ", "こっち", "そっち", "あっち", "どっち", "こちら", "そちら", "あちら",
+    "どちら", "うち", "ほう", "みんな",
+];
+
+/// Lexical continuations that must NOT be treated as particle + word even after kanji/katakana.
+const WA_LEXICAL_FOLLOW: &[&str] = &["はしゃぎ", "はしゃぐ", "はしゃい", "はじめ", "はじま", "はんぱ", "はんぶん", "はんたい", "はんめん"];
+const E_LEXICAL_FOLLOW: &[&str] = &["へん", "へや", "へそ", "へび", "へた", "へこ", "へら", "へる", "へっ"];
+
+/// Returns `(text with particle markers, marker count)`. Conservative by design: when unsure
+/// the character is left alone (status quo: は stays "ha", へ stays "he").
+fn mark_particles(input: &str) -> (String, usize) {
+    let chars: Vec<char> = input.chars().collect();
+    let mut out = String::with_capacity(input.len() + 8);
+    let mut n = 0usize;
+    for (i, &c) in chars.iter().enumerate() {
+        let prev = if i > 0 { Some(chars[i - 1]) } else { None };
+        let rest = &chars[i + 1..];
+        let end_or_pause = rest.first().map_or(true, |&r| is_pause_char(r));
+        let strong = prev.map_or(false, is_strong_particle_prev);
+        let mark = match c {
+            'は' => {
+                let laugh = prev == Some('は')
+                    || prev == Some('っ')
+                    || prev == Some('ッ')
+                    || rest.first() == Some(&'は');
+                if laugh || prev.is_none() {
+                    false
+                } else if strong {
+                    !chars_start_with(&chars[i..], WA_LEXICAL_FOLLOW)
+                } else {
+                    let pre = &chars[..i];
+                    let pv = prev.unwrap_or(' ');
+                    // こんにちは / こんばんは anywhere in the line
+                    if chars_end_with(pre, &["こんにち", "こんばん"]) {
+                        true
+                    } else if end_or_pause {
+                        // sentence/phrase-final は after kana: ほぼ助詞 (はな|は、 etc. is still は,
+                        // lexical *ending* は like うは are covered by the laugh guard above)
+                        true
+                    } else if pv == 'の' {
+                        chars_start_with(rest, WA_AFTER_NO_FOLLOW)
+                    } else if matches!(pv, 'に' | 'で' | 'と' | 'て' | 'ず' | 'へ') {
+                        // には / では / とは / ては ... but not a following 早い (ほんとにはやい)
+                        // or 入る (部屋にはいる / ではいって), which are the usual lexical は-words.
+                        !chars_start_with(
+                            rest,
+                            &["やい", "やく", "やっ", "やさ", "いる", "いっ", "いり", "いれ", "いら"],
+                        )
+                    } else {
+                        chars_end_with(pre, WA_AFTER_WORDS)
+                    }
+                }
+            }
+            'へ' => {
+                if prev.is_none() || prev == Some('へ') || rest.first() == Some(&'へ') {
+                    false
+                } else if strong {
+                    !chars_start_with(&chars[i..], E_LEXICAL_FOLLOW)
+                } else if end_or_pause {
+                    true
+                } else {
+                    chars_end_with(&chars[..i], E_AFTER_WORDS)
+                }
+            }
+            _ => false,
+        };
+        if mark {
+            out.push(if c == 'は' { MARK_WA } else { MARK_E });
+            n += 1;
+        } else {
+            out.push(c);
+        }
+    }
+    (out, n)
+}
+
+fn to_spoken_core(input: &str) -> String {
     if input.trim().is_empty() {
         return String::new();
     }
@@ -620,5 +788,164 @@ mod tests {
         assert!(out.contains("しょけんです！"));
         assert!(out.contains("さっきのかげえ、"));
         assert!(out.contains("やったのだ。"));
+    }
+
+    // ---- particle は/へ -> わ/え (audio path only) ----
+
+    /// Platform-neutral view of the particle decision: markers rendered as わ / え.
+    fn mk(s: &str) -> String {
+        mark_particles(s)
+            .0
+            .chars()
+            .map(|c| match c {
+                MARK_WA => 'わ',
+                MARK_E => 'え',
+                o => o,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn particle_wa_mc_line_boke_mac_tsukkomi_pc() {
+        // Exactly what scripts/manzai_mc.py + guard.tts_reading hand to Rust.
+        assert_eq!(
+            to_spoken_hiragana_tts("ボケはまっく、ツッコミはぴーしーです"),
+            "ぼけわまっく、つっこみわぴーしーです"
+        );
+        // Without the Python reading (Latin still in the line) the Rust pre-replacement
+        // turns PC into ぴーしー; は after Latin Mac is a particle too.
+        assert_eq!(mk("ボケはMac、ツッコミはPCです"), "ボケわMac、ツッコミわPCです");
+        // 第N回 form
+        assert_eq!(
+            mk("第3回、お題は「猫」。ボケはMac、ツッコミはPCです。"),
+            "第3回、お題わ「猫」。ボケわMac、ツッコミわPCです。"
+        );
+        // Plain reading (what the fuse sees) is untouched.
+        assert_eq!(
+            to_spoken_hiragana("ボケはまっく、ツッコミはぴーしーです"),
+            "ぼけはまっく、つっこみはぴーしーです"
+        );
+    }
+
+    #[test]
+    fn particle_wa_positive_cases() {
+        let cases = [
+            ("ワシの冷蔵庫はこの中や", "ワシの冷蔵庫わこの中や"),
+            ("今日はええ天気や", "今日わええ天気や"),
+            ("学校へ行く", "学校え行く"),
+            ("家へ帰る", "家え帰る"),
+            ("東京へは行かん", "東京えわ行かん"),
+            ("彼は早いで", "彼わ早いで"),
+            ("明日は雨や", "明日わ雨や"),
+            ("ボクは歌いだすんです", "ボクわ歌いだすんです"),
+            ("コーヒーは苦い", "コーヒーわ苦い"),
+            ("Macはええで", "Macわええで"),
+            ("PCは重い", "PCわ重い"),
+            ("3人は仲良し", "3人わ仲良し"),
+            ("「ボケ」は私や", "「ボケ」わ私や"),
+            ("これはええな", "これわええな"),
+            ("それは何やねん", "それわ何やねん"),
+            ("わしはええで", "わしわええで"),
+            ("ぼくはいかん", "ぼくわいかん"),
+            ("ここへ来い", "ここえ来い"),
+            ("こんにちはええ天気", "こんにちわええ天気"),
+            ("こんばんは、どうも", "こんばんわ、どうも"),
+            ("こんにちは", "こんにちわ"),
+            ("まずはええとこ見せたる", "まずわええとこ見せたる"),
+            ("それだけはあかん", "それだけわあかん"),
+            ("ここからはワシの番や", "ここからわワシの番や"),
+            ("それではどうぞ", "それでわどうぞ"),
+            ("ワシにはわからん", "ワシにわわからん"),
+            ("見てはいけません", "見てわいけません"),
+            ("行くのはええけど", "行くのわええけど"),
+            ("ワシは、ええで", "ワシわ、ええで"),
+            ("はなしは、おわり", "はなしわ、おわり"),
+        ];
+        for (inp, want) in cases {
+            assert_eq!(mk(inp), want, "input: {inp}");
+        }
+    }
+
+    #[test]
+    fn particle_wa_negative_cases_lexical_ha_and_he_stay() {
+        // は / へ that are part of a word must be left exactly as they were.
+        let cases = [
+            "はじめまして",
+            "はしを渡る",
+            "はやいで",
+            "はなしがある",
+            "はなが咲く",
+            "おはよう",
+            "ごはんたべた",
+            "はは、わらった",
+            "ははは",
+            "あはは",
+            "わはははは",
+            "ワハハ",
+            "ハンバーグ",
+            "はい、どうぞ",
+            "はる",
+            "のはらで遊ぶ",
+            "へやに入る",
+            "へんなやつ",
+            "へそがかゆい",
+            "へびがおる",
+            "このへんや",
+            "へたくそ",
+            "大はしゃぎ",
+            "初めはじめて",
+            "ワシのはなしを聞け",
+            "ほんとにはやい",
+            "部屋にはいる",
+            "はんぶんこ",
+        ];
+        for inp in cases {
+            // `初めはじめて`: kanji + はじめ is excluded by the lexical-follow list.
+            let got = mk(inp);
+            assert_eq!(got, inp, "must stay untouched: {inp}");
+        }
+    }
+
+    #[test]
+    fn particle_wa_known_misreads_are_documented() {
+        // Hiragana-only ambiguity the heuristic knowingly gets wrong (と/に/で + はXXX words).
+        // Kanji spelling (人肌 / 庭 / 早い) avoids it. Kept as a test so a change is deliberate.
+        assert_eq!(mk("ひとはだぬぐ"), "ひとわだぬぐ"); // 人肌
+        assert_eq!(mk("おとはうるさい"), "おとわうるさい"); // 音は: correct
+        assert_eq!(mk("ほんとにはやい"), "ほんとにはやい"); // guarded, stays ha
+    }
+
+    #[test]
+    fn particle_wa_kana_only_end_to_end() {
+        // kana/katakana-only lines run through the whole to_spoken_hiragana_tts pipeline.
+        assert_eq!(to_spoken_hiragana_tts("ワシはええで"), "わしわええで");
+        assert_eq!(to_spoken_hiragana_tts("ボクはうたう"), "ぼくわうたう");
+        assert_eq!(to_spoken_hiragana_tts("はじめまして、ワシは、ぬくみや"), "はじめまして、わしわ、ぬくみや");
+        assert_eq!(to_spoken_hiragana_tts("ここへきて"), "ここえきて");
+        // nothing to do -> identical to the plain reading
+        let plain = "ええ天気やなあ、おはよう";
+        assert_eq!(to_spoken_hiragana_tts(plain), to_spoken_hiragana(plain));
+    }
+
+    #[test]
+    fn particle_wa_tts_differs_from_plain_only_at_ha_he() {
+        for line in [
+            "ボケはMac、ツッコミはPCです",
+            "今日は学校へ行くで",
+            "ワシのはなしはおはようや",
+            "こんにちは、はじめまして",
+        ] {
+            let a: Vec<char> = to_spoken_hiragana(line).chars().collect();
+            let b: Vec<char> = to_spoken_hiragana_tts(line).chars().collect();
+            assert_eq!(a.len(), b.len(), "{line}");
+            for (x, y) in a.iter().zip(b.iter()) {
+                if x != y {
+                    assert!(
+                        (*x == 'は' && *y == 'わ') || (*x == 'へ' && *y == 'え'),
+                        "unexpected diff {x}->{y} in {line}"
+                    );
+                }
+            }
+        }
     }
 }

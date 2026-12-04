@@ -71,19 +71,28 @@ def allow_latin_in(name: str) -> None:
 
 
 def tts_reading(text: str, name_kana: dict[str, str]) -> str:
-    """読み上げ用: 芸名をかなに、許可リストの英字をかなにする（数字はそのまま、M1 が読む）。"""
+    """読み上げ用: 芸名をかなに、許可リストの英字をかなにする（数字はそのまま、M1 が読む）。
+
+    置き換えた語（芸名・許可英字）の直後の「は」「へ」は助詞なので「わ」「え」で渡す
+    （「ボケはMac」→「ボケはまっく」、「LLMは」→「えるえるえむわ」）。それ以外の「は」の判定は
+    Rust 側（kanji_kana::to_spoken_hiragana_tts）が元の文字種を見て行う。表示字幕は変えない。
+    """
     import unicodedata
 
-    out = text
+    mark = "\x00"  # 置き換えた語の終わり（助詞判定用、最後に必ず消す）
+    out = text.replace(mark, "")
     for name, kana in sorted(name_kana.items(), key=lambda kv: -len(kv[0])):
         if name and kana:
-            out = out.replace(name, kana)
+            out = out.replace(name, kana + mark)
 
     def rep(m):
         w = unicodedata.normalize("NFKC", m.group(0)).upper()
-        return LATIN_READING.get(w, m.group(0))
+        r = LATIN_READING.get(w)
+        return m.group(0) if r is None else r + mark
 
-    return re.sub(r"[A-Za-zＡ-Ｚａ-ｚ0-9０-９]+", lambda m: rep(m) if re.search(r"[A-Za-zＡ-Ｚａ-ｚ]", m.group(0)) else m.group(0), out)
+    out = re.sub(r"[A-Za-zＡ-Ｚａ-ｚ0-9０-９]+", lambda m: rep(m) if re.search(r"[A-Za-zＡ-Ｚａ-ｚ]", m.group(0)) else m.group(0), out)
+    out = out.replace(mark + "は", "わ").replace(mark + "へ", "え")
+    return out.replace(mark, "")
 
 
 _HANGUL = re.compile(r"[\uac00-\ud7af\u1100-\u11ff]")
