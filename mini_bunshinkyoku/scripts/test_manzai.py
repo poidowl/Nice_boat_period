@@ -31,7 +31,7 @@ TRIAL_LATIN = [
 TRIAL_ZH = "せやせや、あいつの0.04秒やと「え、そんな早就い？」ってツッコミたわ。"
 MEAS = {
     "robo": {"ok": True, "ttft_ms": 1270, "tok_s": 29.6, "gen_ms": 3100, "machine": "PC"},
-    "maru3": {"ok": True, "ttft_ms": 290, "tok_s": 42.0, "gen_ms": 1400, "machine": "关亡婆"},
+    "maru3": {"ok": True, "ttft_ms": 290, "tok_s": 42.0, "gen_ms": 1400, "machine": "Mac"},
 }
 
 
@@ -90,7 +90,7 @@ class GuardTest(unittest.TestCase):
 class McTest(unittest.TestCase):
     def test_measure_line_names_whose_number_and_uses_only_measured_values(self):
         s = mc.measure_line("maru3", MEAS["maru3"])
-        self.assertTrue(s.startswith("Qwenまっく4、あんた（关亡婆）は"), s)
+        self.assertTrue(s.startswith("Qwenまっく4、あんた（Mac）は"), s)
         self.assertIn("0.3秒", s)
         self.assertIn("毎秒42トークン", s)
         self.assertNotIn("1.3秒", s)  # 相方の数字は混ぜない
@@ -99,7 +99,7 @@ class McTest(unittest.TestCase):
 
     def test_identity_line_has_name_tag_pronoun_and_both_numbers(self):
         s = mc.identity_line("maru3", MEAS)
-        self.assertIn("あなたはQwenまっく4（略してまっく、一人称ワシ、关亡婆で動く）", s)
+        self.assertIn("あなたはQwenまっく4（略してまっく、一人称ワシ、Macで動く）", s)
         self.assertIn("あなたの最初の一言までは0.3秒", s)
         self.assertIn("相方はくえんPCふぉー（略してPC、一人称ボク、PCで動く）", s)
         self.assertIn("相方の最初の一言までは1.3秒", s)
@@ -108,7 +108,7 @@ class McTest(unittest.TestCase):
     def test_context_blocks_are_attributed_to_the_mc_and_label_addressees(self):
         s = mc.mc_context(MEAS, [{"text": "PCがんばれ", "to": "robo"}, {"text": "二人ともおもろい", "to": "both"}], "maru3")
         self.assertIn("司会が", s)
-        self.assertIn("あんた＝Qwenまっく4（关亡婆）", s)
+        self.assertIn("あんた＝Qwenまっく4（Mac）", s)
         self.assertIn("相方＝くえんPCふぉー（PC）", s)
         self.assertIn("（相方宛て）PCがんばれ", s)
         self.assertIn("（二人宛て）二人ともおもろい", s)
@@ -356,7 +356,7 @@ class EndToEndTest(unittest.TestCase):
             self.assertEqual(combo["robo"]["name"], "くえんPCふぉー")
 
             mc_lines = [o["text"] for o in air.seen if o["role"] == "mc"]
-            self.assertTrue(any(t.startswith("Qwenまっく4、あんた（关亡婆）は") for t in mc_lines), mc_lines)
+            self.assertTrue(any(t.startswith("Qwenまっく4、あんた（Mac）は") for t in mc_lines), mc_lines)
             llm = [o for o in air.seen if o["kind"] == "llm" and o["role"] in ("robo", "maru3")]
             self.assertTrue(llm)
             rnd = [o for o in llm if o["round"] == 1]
@@ -384,7 +384,7 @@ class EndToEndTest(unittest.TestCase):
                 self.assertLessEqual(p["max_tokens"], 80)
             self.assertTrue(any("くえんPCふぉー：ボク" in p["messages"][1]["content"] for p in turn))
             first = [p for p in maru.prompts if "話し合って" in p["messages"][1]["content"]]
-            self.assertTrue(first and "あんた＝Qwenまっく4（关亡婆）" in first[0]["messages"][1]["content"])
+            self.assertTrue(first and "あんた＝Qwenまっく4（Mac）" in first[0]["messages"][1]["content"])
 
     def test_kill_switch_file_drops_voice_overrides_and_notes(self):
         robo = MockLlama(ROBO_LINES, DECISION, 28.0)

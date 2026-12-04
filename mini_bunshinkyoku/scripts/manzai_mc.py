@@ -12,7 +12,7 @@ import random
 CHAR = {"robo": "くえんPCふぉー", "maru3": "Qwenまっく4"}
 TAG = {"robo": "PC", "maru3": "まっく"}
 PRONOUN = {"robo": "ボク", "maru3": "ワシ"}
-MACHINE = {"robo": "PC", "maru3": "关亡婆"}
+MACHINE = {"robo": "PC", "maru3": "Mac"}
 KANA = {"robo": "くえんぴーしーふぉー", "maru3": "くえんまっくふぉー"}
 
 
@@ -59,7 +59,7 @@ def _nums(m: dict | None) -> list[str]:
 
 
 def measure_line(k: str, m: dict | None) -> str:
-    """1台ぶんの計測結果を、本人に名指しで読み上げる文（「Qwenまっく4、あんた（关亡婆）は…」）。"""
+    """1台ぶんの計測結果を、本人に名指しで読み上げる文（「Qwenまっく4、あんた（Mac）は…」）。"""
     head = f"{CHAR[k]}、あんた（{MACHINE[k]}）は"
     if not m or not m.get("ok"):
         return f"{CHAR[k]}、あんた（{MACHINE[k]}）は、いま測れへんかった。"

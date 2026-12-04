@@ -622,7 +622,7 @@ class Show:
         self.work = Path(args.work)
         self.brains = brains or {
             "robo": Brain("robo", args.robo_url, args.robo_model, "PC", args.timeout),
-            "maru3": Brain("maru3", args.maru3_url, args.maru3_model, "关亡婆", args.timeout),
+            "maru3": Brain("maru3", args.maru3_url, args.maru3_model, "Mac", args.timeout),
         }
         self.spool = spool or Spool(self.work)
         self.stop = Stopper(self.work)
@@ -913,7 +913,7 @@ class Show:
             robo={"name": mc.CHAR["robo"], "tag": mc.TAG["robo"], "pronoun": mc.PRONOUN["robo"], "drawn_as": "ロボアンカ",
                   "machine": "PC", "url": self.brains["robo"].url, "model": self.brains["robo"].model},
             maru3={"name": mc.CHAR["maru3"], "tag": mc.TAG["maru3"], "pronoun": mc.PRONOUN["maru3"], "drawn_as": "丸三つぬくみ",
-                   "machine": "关亡婆", "url": self.brains["maru3"].url, "model": self.brains["maru3"].model},
+                   "machine": "Mac", "url": self.brains["maru3"].url, "model": self.brains["maru3"].model},
             boke_name=mc.CHAR[combo["boke"]], tsukkomi_name=mc.CHAR[combo["tsukkomi"]],
         )
         save_combo(self.work, combo)
