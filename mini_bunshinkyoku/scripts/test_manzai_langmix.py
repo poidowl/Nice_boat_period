@@ -17,6 +17,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import test_manzai as T  # noqa: E402  （MockLlama / FakeAir と、お題生成オフの設定を借りる）
 import manzai_guard as guard  # noqa: E402
 import manzai_loop as L  # noqa: E402
+import render_sub_pgm as R  # noqa: E402
 
 ZH_LINE = "ワシの冷蔵庫は这个ええやろ"
 LATIN_LINE = "ワシの名前が already 載っとるがな"
@@ -35,6 +36,15 @@ class GuardTest(unittest.TestCase):
         for s in (ZH_LINE, "満足やな、顶上やで", "それ可以やろ", "ワシの冷蔵庫は歌いだすんや"):
             self.assertEqual(guard.has_zh(s), guard.has_leak(s) or guard.has_non_jis_kanji(s), s)
 
+    def test_zh_flags_marks_every_chinese_char_and_matches_the_span(self):
+        line = "ワシ这个ええ顶上やで"
+        flags = guard.zh_flags(line)
+        self.assertEqual([c for c, f in zip(line, flags) if f], ["这", "个", "顶"])  # 離れた2か所も全部
+        self.assertEqual(guard.zh_span(line), (2, 7))  # 銅鑼は最初の字から
+        self.assertEqual(guard.zh_flags("ワシの冷蔵庫は歌いだすんや"), [False] * 13)
+        self.assertEqual(sum(guard.zh_flags("ほな我们いこか")), 2)
+        self.assertEqual(sum(guard.zh_flags("それ可以やろ")), 2)  # 言い回しは2字とも
+
     def test_allow_mix_lets_chinese_and_latin_through_but_keeps_other_reasons(self):
         self.assertIn(guard.reject_reason(ZH_LINE, [], None), ("lang_leak", "non_jis_kanji"))
         self.assertEqual(guard.reject_reason(LATIN_LINE, [], None), "latin")
@@ -51,6 +61,55 @@ class GuardTest(unittest.TestCase):
             line = f"ワシは{name}に会うたで"
             self.assertEqual(guard.reject_reason(line, [], None, allow_mix=True), "banned_name")
             self.assertEqual(guard.reject_reason(line, [], None), "banned_name")
+
+
+class SubtitleRedGoldTest(unittest.TestCase):
+    def _render(self, text, big=True):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            out = os.path.join(d, "s.ppm")
+            if not R.render_with_pillow("丸三つ", text, "LIVE", out, big=big):
+                self.skipTest("Pillow / CJK font not available")
+            from PIL import Image
+            return Image.open(out).convert("RGB")
+
+    @staticmethod
+    def _count(im, rows=(30, 112)):
+        px = im.load()
+        red = gold = white = 0
+        for y in range(*rows):
+            for x in range(im.width):
+                r, g, b = px[x, y]
+                if r > 220 and g < 90 and b < 90:
+                    red += 1
+                elif r > 220 and 170 < g < 230 and b < 110:
+                    gold += 1
+                elif min(r, g, b) > 235:
+                    white += 1
+        return red, gold, white
+
+    def test_chinese_chars_are_red_with_gold_edge_and_japanese_stays_white(self):
+        red, gold, white = self._count(self._render("ワシ这个ええやろ"))
+        self.assertGreater(red, 150)
+        self.assertGreater(gold, 100)
+        self.assertGreater(white, 150)
+        red, gold, white = self._count(self._render("ワシの冷蔵庫は歌いだすんや"))
+        self.assertEqual((red, gold), (0, 0))
+        self.assertGreater(white, 150)
+
+    def test_chinese_next_to_a_beep_mask_and_in_wrapped_rows_is_still_marked(self):
+        im = self._render("ワシ■■■つけたら顶上や", big=False)
+        red, gold, _ = self._count(im, (40, 80))
+        self.assertGreater(red, 20)
+        self.assertGreater(gold, 20)
+        im = self._render("ワシの冷蔵庫はなんでも歌いだすんやで我们も见とる", big=False)
+        red, _, _ = self._count(im, (40, 110))
+        self.assertGreater(red, 20)
+
+    def test_jxa_markers_wrap_only_the_chinese_runs(self):
+        self.assertEqual(R.mark_zh("ワシ这个ええ顶上"),
+                         f"ワシ{R.ZH_MARK_ON}这个{R.ZH_MARK_OFF}ええ{R.ZH_MARK_ON}顶{R.ZH_MARK_OFF}上")
+        self.assertEqual(R.mark_zh("ふつうの日本語"), "ふつうの日本語")  # 印なし → 今までと同じ描き方
 
 
 class ShowLangMixTest(unittest.TestCase):
