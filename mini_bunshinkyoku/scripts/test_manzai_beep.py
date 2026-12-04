@@ -70,24 +70,28 @@ class BeepRowdyTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             show = self._show(d)
             plain, _ = show.prompt_for("maru3", "boke", "回転寿司", "")
-            self.assertTrue(plain.startswith("あなたは"))
+            self.assertTrue(plain.startswith("You are"))
             self.assertNotIn("今回だけの役作り", plain)
-            self.assertIn("抱腹絶倒のボケ", plain)
-            self.assertNotIn("容赦のないツッコミ", plain)  # ボケ担当にはボケの煽りだけ
+            self.assertIn("gut-busting boke", plain)
+            self.assertNotIn("merciless tsukkomi", plain)  # ボケ担当にはボケの煽りだけ
             tsk, _ = show.prompt_for("robo", "tsukkomi", "回転寿司", "")
-            self.assertIn("昭和の大御所漫才師も震え上がる、容赦のないツッコミ", tsk)
-            self.assertTrue(plain.endswith(L.RULES))
+            self.assertIn("merciless tsukkomi that would make a Showa-era master flinch", tsk)
+            self.assertTrue(plain.endswith(L.RULES_EN))
+            # ピー音の言葉は英語の生成文には出さず、関西弁への訳しにだけ足す
             nudged, _ = show.prompt_for("maru3", "boke", "回転寿司", "", "落とし前")
-            self.assertTrue(nudged.startswith(plain))
-            self.assertEqual(nudged.count("「落とし前」"), 3)
+            self.assertEqual(nudged, plain)
+            self.assertNotIn("落とし前", nudged)
+            ja = L.ja_system_for("maru3", "落とし前")
+            self.assertEqual(ja.count("「落とし前」"), 3)
             for w in L.BEEP_WORDS:
                 if w != "落とし前":
-                    self.assertNotIn(w, nudged)
+                    self.assertNotIn(w, ja)
 
     def test_prompts_have_no_real_names_and_no_hard_ban_stems(self):
         stems = self._hard_ban_stems()
         self.assertGreater(len(stems), 40)
-        texts = [L.EDGY_STYLE, *L.EDGY_ROLE.values(), *(L.beep_nudge_text(w) for w in L.BEEP_WORDS)]
+        texts = [L.EDGY_STYLE, *L.EDGY_ROLE.values(), L.EDGY_STYLE_EN, *L.EDGY_ROLE_EN.values(),
+                 L.RULES_EN, L.JA_SYSTEM, *(L.beep_nudge_text(w) for w in L.BEEP_WORDS)]
         for t in texts:
             h = self._hira(t)
             for st in stems:
@@ -137,13 +141,13 @@ class BeepRowdyTest(unittest.TestCase):
     def test_edgy_switches(self):
         with tempfile.TemporaryDirectory() as d:
             show = self._show(d)
-            self.assertIn("MacとPCの張り合い", show.prompt_for("robo", "boke", "傘", "")[0])
+            self.assertIn("Mac vs PC", show.prompt_for("robo", "boke", "傘", "")[0])
             (Path(d) / "manzai_edgy.off").write_text("")
             off, _ = show.prompt_for("robo", "boke", "傘", "")
-            self.assertEqual(off, L.persona("robo") + L.mc.identity_line("robo", MEAS) + L.ROLE_HINT["boke"] + L.RULES)
+            self.assertEqual(off, L.persona_en("robo") + L.mc.identity_line_en("robo", MEAS) + L.ROLE_HINT_EN["boke"] + L.RULES_EN)
             (Path(d) / "manzai_edgy.off").unlink()
-            self.assertIn("MacとPCの張り合い", show.prompt_for("robo", "boke", "傘", "")[0])
-            self.assertNotIn("MacとPCの張り合い", self._show(d, "--no-edgy").prompt_for("robo", "boke", "傘", "")[0])
+            self.assertIn("Mac vs PC", show.prompt_for("robo", "boke", "傘", "")[0])
+            self.assertNotIn("Mac vs PC", self._show(d, "--no-edgy").prompt_for("robo", "boke", "傘", "")[0])
 
     def test_two_beep_words_in_one_line_are_rejected_and_regenerated(self):
         robo = MockLlama(["ボクがカチコミで落とし前や", "ボクのシノギは電卓です"], DECISION, 28.0)
@@ -155,18 +159,24 @@ class BeepRowdyTest(unittest.TestCase):
                 L.apply_cast(a)
                 show = L.Show(a)
                 show.meas = MEAS
-                r = show.gen_line("robo", "boke", "電卓", "")
+                ok = show.air_llm("robo", "boke", "電卓", "")
             finally:
                 robo.close()
                 maru.close()
-            self.assertEqual(r["text"], "ボクのシノギは電卓です")
+            self.assertTrue(ok)
+            files = list((Path(d) / "manzai_spool").glob("*.json"))
+            obj = json.loads(files[-1].read_text(encoding="utf-8"))
+            self.assertEqual(obj["text"].split("｜")[0], "ボクのシノギは電卓です")
             log = [json.loads(x) for x in (Path(d) / "manzai_loop.log.jsonl").read_text(encoding="utf-8").splitlines()]
             self.assertTrue(any(e["ev"] == "reject" and e["why"] == "beep_multi" for e in log))
             self.assertTrue(any(e["ev"] == "beep_nudge" and e["who"] == "robo" for e in log))
-            # 送った温度は既定の 0.8、システムプロンプトにピー音の指示が1語だけ入っている
+            # 英語の生成は既定温度 0.8。ピー音の1語は関西弁への訳し（グァン＝maru）にだけ入る
             body = robo.prompts[-1]
             self.assertEqual(body["temperature"], 0.8)
-            self.assertEqual(sum(w in body["messages"][0]["content"] for w in L.BEEP_WORDS), 1)
+            self.assertEqual(sum(w in body["messages"][0]["content"] for w in L.BEEP_WORDS), 0)
+            ja_sys = [p["messages"][0]["content"] for p in maru.prompts if not p.get("stream", True)]
+            self.assertTrue(ja_sys)
+            self.assertEqual(sum(w in ja_sys[-1] for w in L.BEEP_WORDS), 1)
 
     def test_temperature_flag_reaches_the_request(self):
         robo = MockLlama(ROBO_LINES, DECISION, 28.0)

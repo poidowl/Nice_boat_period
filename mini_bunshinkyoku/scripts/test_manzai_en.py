@@ -64,33 +64,35 @@ class CleanEnTest(unittest.TestCase):
 
 
 class TranslateTest(unittest.TestCase):
-    def test_translate_en_sends_a_small_non_streaming_request_and_cleans_the_reply(self):
-        srv = EnServer(["\"Honestly, my fridge is quiet.\""])
+    def test_translate_ja_sends_a_small_non_streaming_request_and_cleans_the_reply(self):
+        srv = EnServer(['「ワシの冷蔵庫は静かやで」'])
         try:
             b = L.Brain("maru3", srv.url, "Qwen4-35B-A3B", "Mac")
-            self.assertEqual(b.translate_en("ワシの冷蔵庫は静かやで", "ほんまかいな"), "Honestly, my fridge is quiet.")
+            self.assertEqual(b.translate_ja("Honestly, my fridge is quiet.", "maru3", "No way."), "ワシの冷蔵庫は静かやで")
         finally:
             srv.close()
         body = srv.bodies[0]
         self.assertFalse(body["stream"])
-        self.assertLessEqual(body["max_tokens"], 64)
+        self.assertLessEqual(body["max_tokens"], 80)
         self.assertFalse(body["chat_template_kwargs"]["enable_thinking"])
         self.assertEqual(body["reasoning_format"], "none")
-        self.assertIn("ワシの冷蔵庫は静かやで", body["messages"][1]["content"])
-        self.assertIn("ほんまかいな", body["messages"][1]["content"])
+        self.assertIn("Honestly, my fridge is quiet.", body["messages"][1]["content"])
+        self.assertIn("No way.", body["messages"][1]["content"])
+        self.assertIn("こってこての関西弁", body["messages"][0]["content"])
+        self.assertIn("「ワシ」", body["messages"][0]["content"])
 
-    def test_failures_and_unusable_replies_give_no_english(self):
-        srv = EnServer(["ワシの冷蔵庫"])
+    def test_failures_and_unusable_replies_give_no_japanese(self):
+        srv = EnServer([""])
         try:
-            self.assertEqual(L.Brain("m", srv.url, "x", "Mac").translate_en("ワシの冷蔵庫"), "")
+            self.assertEqual(L.Brain("m", srv.url, "x", "Mac").translate_ja("Hi", "maru3"), "")
         finally:
             srv.close()
         bad = EnServer(["x"], status=503)
         try:
-            self.assertEqual(L.Brain("m", bad.url, "x", "Mac").translate_en("ワシの冷蔵庫"), "")
+            self.assertEqual(L.Brain("m", bad.url, "x", "Mac").translate_ja("Hi", "maru3"), "")
         finally:
             bad.close()
-        self.assertEqual(L.Brain("m", "http://127.0.0.1:9/v1", "x", "Mac").translate_en("ワシの冷蔵庫", timeout=0.5), "")
+        self.assertEqual(L.Brain("m", "http://127.0.0.1:9/v1", "x", "Mac").translate_ja("Hi", "maru3", timeout=0.5), "")
 
 
 class SpoolTest(unittest.TestCase):
@@ -110,45 +112,62 @@ class ShowTest(unittest.TestCase):
         L.apply_cast(a)
         return L.Show(a)
 
-    def test_english_comes_from_the_mac_server_and_off_switches_skip_the_call(self):
-        srv = EnServer(["Fine, whatever.", "Not again."])
+    def test_kansai_comes_from_the_mac_server_and_falls_back_when_it_is_down(self):
+        srv = EnServer(["ええわ、もう。", "ほなな。"])
         try:
             with tempfile.TemporaryDirectory() as d:
                 show = self._show(d, srv.url)
-                self.assertEqual(show.en_for("ええわ、もう", None), "Fine, whatever.")
+                self.assertEqual(show.ja_for("Fine, whatever.", "maru3", None, None), "ええわ、もう。")
                 self.assertEqual(len(srv.bodies), 1)
-                show.down.add("maru3")  # Mac が落ちている間は訳さない（PC には頼まない）
-                self.assertEqual(show.en_for("ええわ、もう", None), "")
-                show.down.clear()
-                (Path(d) / "manzai_en.off").write_text("")
-                self.assertEqual(show.en_for("ええわ、もう", None), "")
-                self.assertEqual(self._show(d, srv.url, "--no-en").en_for("ええわ", None), "")
-                self.assertEqual(len(srv.bodies), 1)
+                show.down.add("maru3")  # Mac が落ちている間は PC（同じテストでは同じ URL）が代役
+                self.assertEqual(show.ja_for("Fine, whatever.", "maru3", None, None), "ほなな。")
+                self.assertEqual(len(srv.bodies), 2)
+                show.down.add("robo")
+                self.assertEqual(show.ja_for("Fine, whatever.", "maru3", None, None), "")
+                self.assertEqual(len(srv.bodies), 2)
         finally:
             srv.close()
 
+    def test_no_en_still_allows_translation_but_hides_the_flash(self):
+        self.assertFalse(self._show(tempfile.mkdtemp(), "http://127.0.0.1:9/v1", "--no-en").en_on())
+
 
 class AirLineTest(unittest.TestCase):
-    def test_the_spooled_line_carries_the_english_and_a_failed_translation_just_leaves_it_out(self):
+    def test_the_spooled_line_is_kansai_and_carries_the_original_english(self):
         import test_manzai as T  # noqa: E402  （MockLlama を借りる）
 
-        for en, want in (("Fine, whatever.", "Fine, whatever."), ("", None)):
-            maru = T.MockLlama(list(T.MARU_LINES), T.DECISION, 42.0)
-            try:
-                with tempfile.TemporaryDirectory() as d:
-                    a = L.build_args(["--work", d, "--maru3-url", maru.url, "--robo-url", maru.url, "--no-topic-gen"])
-                    L.apply_cast(a)
-                    show = L.Show(a)
-                    calls = []
-                    show.brains["maru3"].translate_en = lambda text, prev=None, timeout=6.0: (calls.append((text, prev)), en)[1]
-                    self.assertTrue(show.air_llm("maru3", "boke", "傘"))
-                    files = sorted((Path(d) / "manzai_spool").glob("*.json"))
-                    obj = json.loads(files[-1].read_text(encoding="utf-8"))
-                    self.assertEqual(obj.get("en"), want)
-                    self.assertEqual(len(calls), 1)
-                    self.assertEqual(calls[0][0], T.MARU_LINES[0])  # 日本語の行（読み付きの「｜」の前）を訳す
-            finally:
-                maru.close()
+        T.JA_POOL["Mac"] = list(T.MARU_LINES)
+        T.JA_POOL["PC"] = list(T.ROBO_LINES)
+        maru = T.MockLlama(list(T.MARU_LINES), T.DECISION, 42.0)
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                a = L.build_args(["--work", d, "--maru3-url", maru.url, "--robo-url", maru.url, "--no-topic-gen"])
+                L.apply_cast(a)
+                show = L.Show(a)
+                self.assertTrue(show.air_llm("maru3", "boke", "傘"))
+                files = sorted((Path(d) / "manzai_spool").glob("*.json"))
+                obj = json.loads(files[-1].read_text(encoding="utf-8"))
+                self.assertEqual(obj["text"].split("｜")[0], T.MARU_LINES[0])
+                self.assertEqual(obj.get("en"), T.EN_MARU_LINES[0])
+        finally:
+            maru.close()
+
+    def test_a_failed_kansai_translation_drops_the_line(self):
+        import test_manzai as T  # noqa: E402
+
+        T.JA_POOL["Mac"] = list(T.MARU_LINES)
+        maru = T.MockLlama(list(T.MARU_LINES), T.DECISION, 42.0)
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                a = L.build_args(["--work", d, "--maru3-url", maru.url, "--robo-url", maru.url, "--no-topic-gen"])
+                L.apply_cast(a)
+                show = L.Show(a)
+                show.brains["maru3"].translate_ja = lambda *a, **k: ""
+                show.brains["robo"].translate_ja = lambda *a, **k: ""
+                self.assertFalse(show.air_llm("maru3", "boke", "傘"))
+                self.assertFalse(list((Path(d) / "manzai_spool").glob("*.json")))
+        finally:
+            maru.close()
 
 
 class RenderEnFlashTest(unittest.TestCase):
