@@ -18,5 +18,7 @@ pub mod roles;
 pub mod rtmp_relay;
 pub mod rust_nukumi;
 pub mod shelf;
+pub mod selfportrait;
+pub mod selfportrait_font;
 pub mod stage;
 pub mod workshop;
