@@ -1,13 +1,20 @@
 //! Bake the on-air build stamp (`#N · sha`) from this checkout's git history.
 //!
-//! The M1 live tree is a full git clone (`auto_sync_minimal.sh` fetches and
+//! The M1 live tree is a git *worktree* (`auto_sync_minimal.sh` fetches and
 //! fast-forwards `origin/minimal`, then `cargo build --release` in this crate).
+//! Its `.git` is a file pointing at the main repository, so `<checkout>/.git/HEAD`
+//! does not exist. Watch paths must come from `git rev-parse --absolute-git-dir`
+//! (and the common dir, for branch refs). See `src/build_stamp_watch.rs`.
+//!
 //! The PR number is taken from the merge commit subject
 //! `Merge pull request #N from ...`, or a squash subject ending in `(#N)`,
 //! of HEAD or the latest such commit on first-parent history.
 //!
 //! Git missing, a detached or shallow checkout, or a failed command must never
 //! fail the build: the crate just gets empty strings and draws nothing.
+
+#[path = "src/build_stamp_watch.rs"]
+mod build_stamp_watch;
 
 fn main() {
     let (pr, sha) = read_stamp();
@@ -16,13 +23,10 @@ fn main() {
     println!("cargo:rerun-if-env-changed=BUILD_STAMP_PR");
     println!("cargo:rerun-if-env-changed=BUILD_STAMP_SHA");
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=src/build_stamp_watch.rs");
     if let Ok(manifest) = std::env::var("CARGO_MANIFEST_DIR") {
-        let repo = std::path::Path::new(&manifest);
-        for rel in ["../.git/HEAD", "../.git/logs/HEAD", ".git/HEAD"] {
-            let p = repo.join(rel);
-            if p.exists() {
-                println!("cargo:rerun-if-changed={}", p.display());
-            }
+        for p in build_stamp_watch::git_watch_paths(std::path::Path::new(&manifest)) {
+            println!("cargo:rerun-if-changed={}", p.display());
         }
     }
 }
@@ -104,10 +108,4 @@ fn pr_from_subject(subject: &str) -> Option<u32> {
         }
     }
     None
-}
-
-#[cfg(test)]
-mod tests {
-    // build.rs unit tests are not run by `cargo test` of the crate; the
-    // canonical cases live in `src/build_stamp.rs`.
 }
