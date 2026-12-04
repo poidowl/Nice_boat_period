@@ -1,0 +1,205 @@
+#!/usr/bin/env python3
+"""司会（着替えぬくみ）のテンプレ台詞。LLMは使わない。
+
+決まり: 数字は実測値だけを差し込む。測れていない値は文ごと省く（でっち上げない）。
+"""
+from __future__ import annotations
+
+import random
+
+# 芸名・略称・一人称・機械名（configure() で差し替え可。既定は P 命名 13:43）。
+# 絵と声は芸名に関係なく robo＝ロボアンカ、maru3＝丸三つぬくみ（M1 側 src/roles.rs の芸名表）。
+CHAR = {"robo": "くえんPCふぉー", "maru3": "Qwenまっく4"}
+TAG = {"robo": "PC", "maru3": "まっく"}
+PRONOUN = {"robo": "ボク", "maru3": "ワシ"}
+MACHINE = {"robo": "PC", "maru3": "关亡婆"}
+KANA = {"robo": "くえんぴーしーふぉー", "maru3": "くえんまっくふぉー"}
+
+
+def configure(names: dict | None = None, tags: dict | None = None, kana: dict | None = None) -> None:
+    for d, src in ((CHAR, names), (TAG, tags), (KANA, kana)):
+        for k, v in (src or {}).items():
+            if v:
+                d[k] = v
+
+
+def header(k: str) -> str:
+    """「くえんPCふぉー（略してPC、一人称ボク、PCで動く）」"""
+    return f"{CHAR[k]}（略して{TAG[k]}、一人称{PRONOUN[k]}、{MACHINE[k]}で動く）"
+
+
+def sec(ms) -> str | None:
+    if ms is None:
+        return None
+    # 0.1秒未満は「0.0秒」にならないよう小数2桁（試走の会話中 TTFT は 0.04秒）
+    return f"{ms / 1000:.2f}秒" if ms < 95 else f"{ms / 1000:.1f}秒"
+
+
+def tps(v) -> str | None:
+    if v is None:
+        return None
+    return f"毎秒{v:.0f}トークン"
+
+
+def _who(k: str) -> str:
+    return CHAR[k]
+
+
+def _nums(m: dict | None) -> list[str]:
+    if not m or not m.get("ok"):
+        return []
+    parts = []
+    if sec(m.get("ttft_ms")):
+        parts.append(f"最初の一言まで{sec(m['ttft_ms'])}")
+    if tps(m.get("tok_s")):
+        parts.append(f"書き出しは{tps(m['tok_s'])}")
+    if sec(m.get("gen_ms")):
+        parts.append(f"言い終わりまで{sec(m['gen_ms'])}")
+    return parts
+
+
+def measure_line(k: str, m: dict | None) -> str:
+    """1台ぶんの計測結果を、本人に名指しで読み上げる文（「Qwenまっく4、あんた（关亡婆）は…」）。"""
+    head = f"{CHAR[k]}、あんた（{MACHINE[k]}）は"
+    if not m or not m.get("ok"):
+        return f"{CHAR[k]}、あんた（{MACHINE[k]}）は、いま測れへんかった。"
+    parts = _nums(m)
+    if not parts:
+        return f"{CHAR[k]}、あんた（{MACHINE[k]}）は返事はあったけど、数字は取れへんかった。"
+    return head + "、".join(parts) + "。"
+
+
+def identity_line(me: str, meas: dict) -> str:
+    """毎ターン入れる「あなたは誰で、どっちの数字か」（試走で丸三つが相方の秒数を名乗った対策）。"""
+    you, partner = meas.get(me), meas.get(OTHER[me])
+
+    def ttft(m):
+        return sec(m.get("ttft_ms")) if m and m.get("ok") else None
+
+    a = f"あなたは{header(me)}"
+    a += f"、あなたの最初の一言までは{ttft(you)}。" if ttft(you) else "。"
+    b = f"相方は{header(OTHER[me])}"
+    b += f"、相方の最初の一言までは{ttft(partner)}。" if ttft(partner) else "。"
+    return a + b + "自分と相方の名前と数字を取り違えないこと。名前はいつもフルネームで区別する。"
+
+
+OTHER = {"robo": "maru3", "maru3": "robo"}
+
+
+def measurements_context(meas: dict, me: str | None = None) -> str:
+    """LLMのプロンプトに入れる計測結果（司会が測った、と明記し、どっちの数字か名指しする）。"""
+    rows = []
+    for k in ("robo", "maru3"):
+        parts = _nums(meas.get(k))
+        who = f"{CHAR[k]}（{MACHINE[k]}）"
+        if me is not None:
+            who = ("あんた＝" if k == me else "相方＝") + who
+        rows.append(f"・{who}：" + ("、".join(parts) if parts else "測れず"))
+    return "司会が、さっき二台を測った結果を教えてくれた。\n" + "\n".join(rows)
+
+
+def mc_context(meas: dict, comments: list[dict] | None = None, me: str | None = None) -> str:
+    """司会から二人へ渡すブロック {計測結果, 視聴者コメント0〜2件（宛先つき）}。第2段階の差し込み口用。"""
+    out = [measurements_context(meas, me)]
+    cs = (comments or [])[:2]
+    if cs:
+        out.append("司会が、視聴者さんのコメントを拾ってくれた。話に取り入れて。")
+        for c in cs:
+            to = c.get("to", "both")
+            if to == "both":
+                label = "二人宛て"
+            elif me is None:
+                label = f"{CHAR[to]}宛て"
+            else:
+                label = "あんた宛て" if to == me else "相方宛て"
+            out.append(f"・（{label}）{c['text']}")
+    return "\n".join(out)
+
+
+def comment_read(c: dict) -> str:
+    """拾ったコメントの読み上げ（コメントは外部由来なので、この行は kind=llm で流す）。"""
+    who = f"{c['from']}さん" if c.get("from") else "視聴者さん"
+    to = c.get("to", "both")
+    dest = "お二人" if to == "both" else CHAR[to]
+    return f"ここで{who}から、{dest}宛てのコメントです。「{c['text']}」。{dest}、どうですか。"
+
+
+def opening_intro() -> str:
+    return "はいどうも、司会の着替えぬくみです。今日はローカルLLM二台に、漫才をしてもらいます。"
+
+
+def opening_measure_intro() -> str:
+    return "まずは二人の反応の速さを測ってきました。読み上げます。"
+
+
+def opening_handoff() -> str:
+    return "この数字をネタに、コンビ名と、ボケとツッコミの分担を、二人で決めてください。"
+
+
+def combo_announce(combo: dict) -> str:
+    """コンビ名入りの紹介。コンビ名はLLM由来なので、この行は kind=llm で流す（数字は入れない）。"""
+    b, t = combo["boke"], combo["tsukkomi"]
+    how = {
+        "self_decide": "二人の話し合いで決まりました。",
+        "fallback_fastest_ttft": "話がまとまらなかったので、最初の一言が速いほうをツッコミにしました。",
+    }.get(combo.get("decided_by", ""), "")
+    return f"決まりました。コンビ名は「{combo['combo_name']}」。ボケは{_who(b)}、ツッコミは{_who(t)}。{how}"
+
+
+def round_intro(n: int, topic: str, boke: str, tsukkomi: str) -> str:
+    return f"第{n}回、お題は「{topic}」。ボケは{_who(boke)}、ツッコミは{_who(tsukkomi)}です。"
+
+
+def thinking_filler(k: str, elapsed_ms: int) -> str:
+    return random.choice([
+        f"ただいま{CHAR[k]}（{MACHINE[k]}）が考え中、{sec(elapsed_ms)}経過です。",
+        f"{CHAR[k]}、まだ考えてます。ここまで{sec(elapsed_ms)}。",
+    ])
+
+
+def rut_break() -> str:
+    return "おっと、さっきから同じ話がぐるぐるしてますね。ここで次のお題にいきましょう。"
+
+
+def standin_start(down: str, up: str) -> str:
+    return f"{MACHINE[down]}が応答しないので、しばらく{MACHINE[up]}が{CHAR[down]}の分も二役でしゃべります。"
+
+
+def standin_end(back: str) -> str:
+    return f"{MACHINE[back]}が戻ってきました。{CHAR[back]}は、ここから本人がしゃべります。"
+
+
+def round_wrap(n: int, stats: dict) -> str:
+    """ラウンドの締め。stats = {robo:{ttft_ms,tok_s,lines}, maru3:{...}, gap_ms}。測れた数字だけ言う。"""
+    out = [f"第{n}回はここまで。"]
+    for k in ("robo", "maru3"):
+        s = stats.get(k) or {}
+        parts = []
+        if sec(s.get("ttft_ms")):
+            parts.append(f"最初の一言まで平均{sec(s['ttft_ms'])}")
+        if tps(s.get("tok_s")):
+            parts.append(f"平均{tps(s['tok_s'])}")
+        if parts:
+            out.append(f"{CHAR[k]}（{MACHINE[k]}）は" + "、".join(parts) + "。")
+    if sec(stats.get("gap_ms")):
+        out.append(f"セリフとセリフの間は平均{sec(stats['gap_ms'])}でした。")
+    return "".join(out)
+
+
+def voice_round_note(k: str, v: dict, center: dict, tok_s=None) -> str | None:
+    """「今日のくえんPCふぉーは、書き出しが毎秒26トークン。少し声が低めです。」（真ん中とほぼ同じなら言わない）"""
+    parts = []
+    if v["hz"] <= center["hz"] - 0.01:
+        parts.append("少し声が低め")
+    elif v["hz"] >= center["hz"] + 0.01:
+        parts.append("少し声が高め")
+    if v["rate"] <= center["rate"] - 0.02:
+        parts.append("ゆっくりめ")
+    elif v["rate"] >= center["rate"] + 0.02:
+        parts.append("ちょっと早口")
+    if v["breath"] >= center["breath"] + 0.03:
+        parts.append("ちょっと息まじり")
+    if not parts:
+        return None
+    head = f"今日の{CHAR[k]}は、" + (f"書き出しが{tps(tok_s)}。" if tps(tok_s) else "")
+    return head + "、".join(parts) + "です。"
