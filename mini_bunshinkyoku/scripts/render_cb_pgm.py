@@ -17,6 +17,65 @@ W = 416
 H = 216
 ROW_H_2 = 72  # header + model
 ROW_H_3 = 100  # header + model + detail line
+# Manzai lineup (any row has a detail line): type as large as fits in MANZAI_MAX_H, wrapping the
+# model and detail at spaces when a line is too wide. P found the fixed 22pt layout too small.
+MANZAI_MAX_H = 548
+MANZAI_MAX_PT = 48
+MANZAI_MIN_PT = 22
+MANZAI_GAP = 8
+
+
+def line_h(size: int) -> int:
+    return (size * 5 + 3) // 4  # 1.25 em
+
+
+def wrap(text: str, width_of, room: float) -> list[str] | None:
+    """Greedy wrap at spaces. None if a single word is wider than room."""
+    if not text:
+        return []
+    lines, cur = [], ""
+    for word in text.split(" "):
+        cand = word if not cur else cur + " " + word
+        if width_of(cand) <= room:
+            cur = cand
+            continue
+        if not cur or width_of(word) > room:
+            return None
+        lines.append(cur)
+        cur = word
+    if cur:
+        lines.append(cur)
+    if len(lines) == 2:
+        # Balance a two-line wrap ("RAM 32GB +" / "GeForce 4060", not a lone "4060").
+        words = text.split(" ")
+        best = min(
+            (max(width_of(" ".join(words[:k])), width_of(" ".join(words[k:]))), k)
+            for k in range(1, len(words))
+        )
+        lines = [" ".join(words[: best[1]]), " ".join(words[best[1] :])]
+    return lines
+
+
+def manzai_layout(rows, width_of, header_w):
+    """Pick the largest size where every row fits. Returns (size, [lines per row]) or None.
+    width_of(text, size) and header_w(name, size) measure in pixels."""
+    for size in range(MANZAI_MAX_PT, MANZAI_MIN_PT - 1, -1):
+        room = W - 16
+        if any(header_w(r[0], size) > room for r in rows):
+            continue
+        out = []
+        for r in rows:
+            m = wrap(r[1], lambda t: width_of(t, size), room)
+            d = wrap(r[3], lambda t: width_of(t, size), room)
+            if m is None or d is None:
+                break
+            out.append(m + d)
+        else:
+            n = len(rows) + sum(len(x) for x in out)
+            total = n * line_h(size) + MANZAI_GAP * (len(rows) - 1)
+            if total <= MANZAI_MAX_H:
+                return size, out
+    return None
 
 
 def _chunks(data: bytes):
@@ -104,6 +163,8 @@ def render_pil(rows) -> bytes | None:
     )
     if path is None:
         return None
+    if any(r[3] for r in rows):
+        return render_pil_manzai(rows, path, Image, ImageDraw, ImageFont)
     heights = row_heights(rows)
     total = sum(heights)
     img = Image.new("RGB", (W, total), (0, 0, 0))
@@ -132,6 +193,42 @@ def render_pil(rows) -> bytes | None:
     return f"P6\n{img.width} {img.height}\n255\n".encode() + img.tobytes()
 
 
+def render_pil_manzai(rows, path, Image, ImageDraw, ImageFont) -> bytes:
+    fonts = {}
+
+    def font(size):
+        if size not in fonts:
+            fonts[size] = ImageFont.truetype(path, size)
+        return fonts[size]
+
+    probe = ImageDraw.Draw(Image.new("RGB", (1, 1)))
+    wl = lambda t, size: probe.textlength(t, font=font(size))
+    hw = lambda name, size: max(wl(r[0], size) for r in rows) + 8 + wl("C.B.", size) + 6 + wl("\u25cf", size)
+    lay = manzai_layout(rows, wl, hw)
+    if lay is None:
+        size = MANZAI_MIN_PT
+        lines = [[r[1]] + ([r[3]] if r[3] else []) for r in rows]
+    else:
+        size, lines = lay
+    f = font(size)
+    lh = line_h(size)
+    total = sum((1 + len(x)) * lh for x in lines) + MANZAI_GAP * (len(rows) - 1)
+    img = Image.new("RGB", (W, total), (0, 0, 0))
+    d = ImageDraw.Draw(img)
+    name_w = max(wl(r[0], size) for r in rows)
+    cb_w = wl("C.B.", size)
+    top = 0
+    for (name, _model, on, _detail), body in zip(rows, lines):
+        col = (237, 242, 247) if on else (148, 163, 184)
+        d.text((8 + name_w - wl(name, size), top), name, font=f, fill=col)
+        d.text((8 + name_w + 8, top), "C.B.", font=f, fill=col)
+        d.text((8 + name_w + 8 + cb_w + 6, top), "\u25cf", font=f, fill=col)
+        for k, text in enumerate(body):
+            d.text((8, top + (k + 1) * lh), text, font=f, fill=col)
+        top += (1 + len(body)) * lh + MANZAI_GAP
+    return f"P6\n{img.width} {img.height}\n255\n".encode() + img.tobytes()
+
+
 def render(rows: list[tuple[str, str, bool, str]]) -> bytes:
     import shutil
 
@@ -151,6 +248,84 @@ const rows = spec.split('\n').filter(s => s.length > 0).map(s => {
   const p = s.split('\t');
   return { name: p[0], model: p[1], on: p[2] === '1', detail: p[3] || '' };
 });
+function widthOf(s, font) {
+  return $.NSString.stringWithString(s).sizeWithAttributes($({'NSFont': font})).width;
+}
+const manzai = rows.some(r => r.detail.length > 0);
+if (manzai) {
+  const MAXH = %(MAXH)d, MAXPT = %(MAXPT)d, MINPT = %(MINPT)d, GAP = %(GAP)d;
+  const lineH = sz => Math.floor((sz * 5 + 3) / 4);
+  const wrap = (text, f, room) => {
+    if (!text) return [];
+    const out = []; let cur = '';
+    for (const w of text.split(' ')) {
+      const cand = cur ? cur + ' ' + w : w;
+      if (widthOf(cand, f) <= room) { cur = cand; continue; }
+      if (!cur || widthOf(w, f) > room) return null;
+      out.push(cur); cur = w;
+    }
+    if (cur) out.push(cur);
+    if (out.length === 2) {
+      const ws = text.split(' ');
+      let bk = 1, bw = Infinity;
+      for (let k = 1; k < ws.length; k++) {
+        const m = Math.max(widthOf(ws.slice(0, k).join(' '), f), widthOf(ws.slice(k).join(' '), f));
+        if (m < bw) { bw = m; bk = k; }
+      }
+      return [ws.slice(0, bk).join(' '), ws.slice(bk).join(' ')];
+    }
+    return out;
+  };
+  let pick = null;
+  for (let sz = MAXPT; sz >= MINPT && !pick; sz -= 1) {
+    const f = $.NSFont.boldSystemFontOfSize(sz);
+    const ef = $.NSFont.fontWithNameSize('Apple Color Emoji', sz);
+    const nW = Math.max.apply(null, rows.map(r => widthOf(r.name, f)));
+    if (8 + nW + 8 + widthOf('C.B.', f) + 6 + widthOf('\u{1F9E0}', ef) + 8 > W) continue;
+    const bodies = [];
+    let ok = true;
+    for (const r of rows) {
+      const m = wrap(r.model, f, W - 16), d = wrap(r.detail, f, W - 16);
+      if (m === null || d === null) { ok = false; break; }
+      bodies.push(m.concat(d));
+    }
+    if (!ok) continue;
+    const n = rows.length + bodies.reduce((a, b) => a + b.length, 0);
+    if (n * lineH(sz) + GAP * (rows.length - 1) <= MAXH) pick = { sz, bodies };
+  }
+  if (!pick) pick = { sz: MINPT, bodies: rows.map(r => [r.model].concat(r.detail ? [r.detail] : [])) };
+  const sz = pick.sz, lh = lineH(sz);
+  const f = $.NSFont.boldSystemFontOfSize(sz);
+  const ef = $.NSFont.fontWithNameSize('Apple Color Emoji', sz);
+  const H = pick.bodies.reduce((a, b) => a + (1 + b.length) * lh, 0) + GAP * (rows.length - 1);
+  const rep = $.NSBitmapImageRep.alloc.initWithBitmapDataPlanesPixelsWidePixelsHighBitsPerSampleSamplesPerPixelHasAlphaIsPlanarColorSpaceNameBytesPerRowBitsPerPixel(
+    null, W, H, 8, 4, true, false, $.NSCalibratedRGBColorSpace, 0, 0
+  );
+  $.NSGraphicsContext.saveGraphicsState;
+  $.NSGraphicsContext.setCurrentContext($.NSGraphicsContext.graphicsContextWithBitmapImageRep(rep));
+  $.NSColor.blackColor.setFill;
+  $.NSBezierPath.fillRect($.NSMakeRect(0, 0, W, H));
+  const nW = Math.max.apply(null, rows.map(r => widthOf(r.name, f)));
+  const cbW = widthOf('C.B.', f);
+  let top = 0;  // distance from the picture's top edge; AppKit's y grows upward
+  rows.forEach((r, i) => {
+    const col = r.on
+      ? $.NSColor.colorWithCalibratedRedGreenBlueAlpha(0.93, 0.95, 0.97, 1)
+      : $.NSColor.colorWithCalibratedRedGreenBlueAlpha(0.58, 0.64, 0.72, 1);
+    const d = $({'NSFont': f, 'NSColor': col});
+    const yOf = k => H - top - (k + 1) * lh;  // baseline box of line k inside this entry
+    $.NSString.stringWithString(r.name).drawAtPointWithAttributes($.NSMakePoint(8 + nW - widthOf(r.name, f), yOf(0)), d);
+    $.NSString.stringWithString('C.B.').drawAtPointWithAttributes($.NSMakePoint(8 + nW + 8, yOf(0)), d);
+    $.NSString.stringWithString('\u{1F9E0}').drawAtPointWithAttributes($.NSMakePoint(8 + nW + 8 + cbW + 6, yOf(0) - 2), $({'NSFont': ef}));
+    pick.bodies[i].forEach((t, k) => {
+      $.NSString.stringWithString(t).drawAtPointWithAttributes($.NSMakePoint(8, yOf(k + 1)), d);
+    });
+    top += (1 + pick.bodies[i].length) * lh + GAP;
+  });
+  $.NSGraphicsContext.restoreGraphicsState;
+  const png = rep.representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $.NSDictionary.dictionary);
+  png.writeToFileAtomically(out, true);
+} else {
 const rowHs = rows.map(r => r.detail.length > 0 ? 100 : 72);
 const H = rowHs.reduce((a, b) => a + b, 0);
 const rep = $.NSBitmapImageRep.alloc.initWithBitmapDataPlanesPixelsWidePixelsHighBitsPerSampleSamplesPerPixelHasAlphaIsPlanarColorSpaceNameBytesPerRowBitsPerPixel(
@@ -160,9 +335,6 @@ $.NSGraphicsContext.saveGraphicsState;
 $.NSGraphicsContext.setCurrentContext($.NSGraphicsContext.graphicsContextWithBitmapImageRep(rep));
 $.NSColor.blackColor.setFill;
 $.NSBezierPath.fillRect($.NSMakeRect(0, 0, W, H));
-function widthOf(s, font) {
-  return $.NSString.stringWithString(s).sizeWithAttributes($({'NSFont': font})).width;
-}
 let size = 32;
 let textFont, emojiFont, nameW, cbW, emojiW, modelW;
 for (; size >= 22; size -= 1) {
@@ -204,7 +376,10 @@ rows.forEach((r, i) => {
 $.NSGraphicsContext.restoreGraphicsState;
 const png = rep.representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $.NSDictionary.dictionary);
 png.writeToFileAtomically(out, true);
+}
 """
+    jxa = jxa.replace("%(MAXH)d", str(MANZAI_MAX_H)).replace("%(MAXPT)d", str(MANZAI_MAX_PT))
+    jxa = jxa.replace("%(MINPT)d", str(MANZAI_MIN_PT)).replace("%(GAP)d", str(MANZAI_GAP))
     png_path = "/tmp/cb_credit.png"
     subprocess.run(
         ["osascript", "-l", "JavaScript", "-e", jxa, payload, png_path],
