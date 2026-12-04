@@ -4,7 +4,10 @@
 //! * The orchestrator writes one JSON object per file into `<work>/manzai_spool/`, named
 //!   `<seq>.json` (zero-padded, written as `.tmp` then renamed). Fields:
 //!   `seq`, `round`, `speaker`, `text` (`字幕` or `字幕｜かな`), `kind` (`llm` | `mc`),
-//!   `brain` (credit for the C.B. lineup), `topic`, and `role` (`robo` | `maru3` | `mc`): the
+//!   `brain` (credit for the C.B. lineup), optional `model` / `spec` / `machine` / `tok_s` (the
+//!   comedian's own model id with quant, machine spec line, machine tag and measured speed; the
+//!   C.B. lineup in manzai mode shows model + spec, see [`crate::stage::cb_manzai_note`]),
+//!   `topic`, and `role` (`robo` | `maru3` | `mc`): the
 //!   comedians use their own on-air names, and `role` tells [`crate::roles`] which drawn
 //!   character (ロボアンカ / centre ぬくみ) moves its mouth and lends its voice.
 //! * The air loop takes the lowest `seq` when it is ready for the next line, removes the file,
@@ -113,6 +116,13 @@ pub struct ManzaiLine {
     pub role: String,
     /// Optional per-line voice override (`voice_rate` / `voice_hz_scale`), comedian lines only.
     pub voice: Option<VoiceOverride>,
+    /// C.B. detail from the comedian's own machine (all optional; empty = unknown, the lineup uses
+    /// its defaults): the model id with quant (`model`), the machine spec line (`spec`), the machine
+    /// tag (`machine`: PC / Mac) and the line's measured speed (`tok_s`, 0 = unknown).
+    pub model: String,
+    pub spec: String,
+    pub machine: String,
+    pub tok_s: f64,
 }
 
 impl ManzaiLine {
@@ -245,6 +255,10 @@ pub fn parse_line(body: &str) -> Option<ManzaiLine> {
         brain: json_str(body, "brain").unwrap_or_default(),
         topic: json_str(body, "topic").unwrap_or_default(),
         role: json_str(body, "role").unwrap_or_default(),
+        model: json_str(body, "model").unwrap_or_default(),
+        spec: json_str(body, "spec").unwrap_or_default(),
+        machine: json_str(body, "machine").unwrap_or_default(),
+        tok_s: json_f64(body, "tok_s").filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.0),
         voice: if kind == LineKind::Llm {
             VoiceOverride::new(
                 json_f64(body, "voice_rate"),
@@ -424,6 +438,17 @@ mod tests {
     }
 
     #[test]
+    fn parses_cb_detail_fields_and_stays_compatible_without_them() {
+        let l = parse_line(r#"{"seq":9,"round":1,"speaker":"PC","text":"せやな","kind":"llm","brain":"Qwen4-35B-A3B UD-Q4_K_XL PC","topic":"t","role":"robo","model":"Qwen4-35B-A3B UD-Q4_K_XL","spec":"RAM 32GB + GeForce 4060","machine":"PC","tok_s":23.4}"#).unwrap();
+        assert_eq!(l.model, "Qwen4-35B-A3B UD-Q4_K_XL");
+        assert_eq!(l.spec, "RAM 32GB + GeForce 4060");
+        assert_eq!(l.machine, "PC");
+        assert!((l.tok_s - 23.4).abs() < 1e-9);
+        let old = parse_line(r#"{"seq":1,"speaker":"司会","text":"はい","kind":"mc","brain":"","topic":"","role":"mc"}"#).unwrap();
+        assert_eq!((old.model.as_str(), old.spec.as_str(), old.tok_s), ("", "", 0.0));
+    }
+
+    #[test]
     fn parses_spool_lines() {
         let l = parse_line(r#"{"seq":7,"round":2,"speaker":"ロボアンカ","text":"それは冷蔵庫や\u3002","kind":"llm","brain":"Qwen4-35B-A3B","topic":"冷蔵庫"}"#).unwrap();
         assert_eq!(l.seq, 7);
@@ -442,7 +467,7 @@ mod tests {
 
     #[test]
     fn voice_overrides_parse_clamp_and_only_apply_to_comedian_lines() {
-        let l = parse_line(r#"{"seq":1,"speaker":"Qwenまっく4","text":"ワシや","kind":"llm","role":"maru3","voice_rate":1.045,"voice_hz_scale":1.02,"voice_breath_scale":1.1,"voice_tok_s":42.0}"#).unwrap();
+        let l = parse_line(r#"{"seq":1,"speaker":"Mac","text":"ワシや","kind":"llm","role":"maru3","voice_rate":1.045,"voice_hz_scale":1.02,"voice_breath_scale":1.1,"voice_tok_s":42.0}"#).unwrap();
         let v = l.voice.unwrap();
         assert!((v.rate - 1.045).abs() < 1e-9 && (v.hz_scale - 1.02).abs() < 1e-9);
         assert!((v.breath_scale - 1.1).abs() < 1e-9);

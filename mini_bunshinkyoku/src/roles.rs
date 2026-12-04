@@ -16,7 +16,7 @@
 //! `ぬくみ` lines together with the centre ぬくみ, and `司会` lines move both of them.
 //!
 //! Manzai cast: the two local-LLM comedians speak under their own on-air names (defaults
-//! [`DEFAULT_ROBO_NAME`] drawn as ロボアンカ, [`DEFAULT_MARU3_NAME`] drawn as the centre ぬくみ).
+//! [`DEFAULT_ROBO_NAME`] `PC` drawn as ロボアンカ, [`DEFAULT_MARU3_NAME`] `Mac` drawn as the centre ぬくみ).
 //! Those names deliberately contain neither `ロボ` nor `ぬくみ`, so they are mapped here through a
 //! small cast table: the defaults are always known, and each spool line's `role` field registers
 //! its speaker name ([`register_cast`]) so renamed comedians keep the right mouth and voice.
@@ -25,10 +25,10 @@ use std::sync::{OnceLock, RwLock};
 
 /// The MC speaker name written by the manzai orchestrator and the templates.
 pub const MC_NAME: &str = "司会";
-/// Default on-air name of the PC comedian (drawn and voiced as ロボアンカ).
-pub const DEFAULT_ROBO_NAME: &str = "くえんPCふぉー";
-/// Default on-air name of the M6 comedian (drawn and voiced as the centre ぬくみ).
-pub const DEFAULT_MARU3_NAME: &str = "Qwenまっく4";
+/// Default on-air name of the PC comedian (drawn and voiced as ロボアンカ). No stage name: just `PC`.
+pub const DEFAULT_ROBO_NAME: &str = "PC";
+/// Default on-air name of the Mac comedian (drawn and voiced as the centre ぬくみ). Just `Mac`.
+pub const DEFAULT_MARU3_NAME: &str = "Mac";
 
 static CAST: RwLock<Vec<(String, Role)>> = RwLock::new(Vec::new());
 const CAST_MAX: usize = 16;
@@ -188,6 +188,15 @@ mod tests {
         assert_eq!(role_of(""), Role::Station);
         assert_eq!(role_of(" 局 "), Role::Station);
         assert_eq!(role_of("デ量"), Role::Guest);
+        // Manzai comedians: plain `PC` / `Mac`, matched exactly (no substring), so nothing else
+        // that merely mentions a PC or a Mac turns into ロボアンカ / ぬくみ.
+        assert_eq!(role_of("PC"), Role::Robo);
+        assert_eq!(role_of(" Mac "), Role::Maru3);
+        assert_eq!(voice_key("PC"), "ロボアンカ");
+        assert_eq!(voice_key("Mac"), "ぬくみ");
+        assert_eq!(role_of("MacBook"), Role::Guest);
+        assert_eq!(role_of("PC98"), Role::Guest);
+        assert_eq!(role_of("mac"), Role::Guest);
         assert_eq!(role_of("省エネ電球"), Role::Guest);
     }
 

@@ -901,7 +901,9 @@ impl StageWorld {
         let pill_w = (hud_tag.len() as i32 * 12 + 24).max(120);
         fill_rect(buf, hud_x + 96, 18, pill_w, 32, [15, 23, 42], 195);
         draw_ascii(buf, hud_x + 108, 26, 2, &hud_tag, desk_line);
-        draw_llm_panel(buf, &llm_panel_snapshot(), frame_idx);
+        if left_status_on() {
+            draw_llm_panel(buf, &llm_panel_snapshot(), frame_idx);
+        }
 
         // 7. Subtitle card (collision-safe lower third `y = 526..678`)
         let accent = if state == AirState::Beep {
@@ -2145,6 +2147,145 @@ pub fn cb_lineup(speaker: &str, model: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+// ---------------------------------------------------------------------------------------------
+// Manzai C.B. lineup. While the manzai orchestrator is feeding lines, the C.B. block lists the two
+// comedians by on-air name (just `PC` / `Mac`) with their own model + machine, and the MC as a no-LLM script. Each
+// comedian entry is the stage name header, the model line and the machine-spec line.
+
+/// How long after the last manzai line the manzai lineup stays up (the shelf takes over after 30 s).
+const CB_MANZAI_HOLD: std::time::Duration = std::time::Duration::from_secs(60);
+pub const CB_MC_DETAIL: &str = "台本（LLMなし）";
+/// Defaults, overridden by the spool fields `model` / `spec` the orchestrator writes.
+pub const CB_PC_MODEL: &str = "Qwen4-35B-A3B UD-Q4_K_XL";
+pub const CB_PC_SPEC: &str = "RAM 32GB + GeForce 4060";
+pub const CB_MAC_MODEL: &str = "Qwen4-35B-A3B UD-Q3_K_XL";
+pub const CB_MAC_SPEC: &str = "M6 Mac mini 32GB";
+/// Height of the manzai C.B. picture (two 100 px comedian entries + a 72 px MC entry).
+pub const CB_MANZAI_H: i32 = 272;
+
+/// `CB_MANZAI=0` at start keeps the plain lineup even while manzai runs.
+fn cb_manzai_env_allows() -> bool {
+    match std::env::var("CB_MANZAI") {
+        Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"),
+        Err(_) => true,
+    }
+}
+
+/// Restore switch for the left-column status widgets P retired (the LLM one-line panel and the
+/// interview progress badge): `LEFT_STATUS=1` at start draws them again. Off by default.
+pub fn left_status_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        matches!(
+            std::env::var("LEFT_STATUS").unwrap_or_default().trim().to_ascii_lowercase().as_str(),
+            "1" | "on" | "true" | "yes"
+        )
+    })
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+struct CbPerformer {
+    name: String,
+    model: String,
+    spec: String,
+}
+
+#[derive(Default)]
+struct CbManzai {
+    last: Option<std::time::Instant>,
+    robo: CbPerformer,
+    maru3: CbPerformer,
+}
+
+static CB_MANZAI: std::sync::Mutex<Option<CbManzai>> = std::sync::Mutex::new(None);
+
+/// One C.B. entry: header name, model line and (manzai only) a detail line.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CbRow {
+    pub name: String,
+    /// ASCII-only stand-in for `name` when the Japanese renderer is unavailable.
+    pub tag: String,
+    pub line1: String,
+    pub line2: String,
+    pub on: bool,
+}
+
+/// Called by the air loop for every manzai line it takes. `role` is the spool role (`robo` / `maru3`
+/// / `mc`). A comedian line carries its own model and spec; empty fields keep the previous value.
+pub fn cb_manzai_note(role: &str, speaker: &str, model: &str, spec: &str, now: std::time::Instant) {
+    if !cb_manzai_env_allows() {
+        return;
+    }
+    let Ok(mut g) = CB_MANZAI.lock() else { return };
+    let st = g.get_or_insert_with(CbManzai::default);
+    st.last = Some(now);
+    let slot = match role {
+        "robo" => &mut st.robo,
+        "maru3" => &mut st.maru3,
+        _ => return,
+    };
+    if !speaker.trim().is_empty() {
+        slot.name = speaker.trim().to_string();
+    }
+    if !model.trim().is_empty() {
+        slot.model = model.trim().to_string();
+    }
+    if !spec.trim().is_empty() {
+        slot.spec = spec.trim().to_string();
+    }
+}
+
+/// The on-air name itself if it is ASCII, else the machine tag (the ASCII fallback font has no kana).
+fn ascii_tag(name: &str, machine: &str) -> String {
+    if name.is_ascii() { name.to_string() } else { machine.to_string() }
+}
+
+fn or_default(v: &str, d: &str) -> String {
+    if v.is_empty() { d.to_string() } else { v.to_string() }
+}
+
+/// The manzai C.B. rows (two comedians, then the MC) while manzai lines are fresh; `None` otherwise.
+pub fn cb_manzai_rows(speaker: &str, now: std::time::Instant) -> Option<Vec<CbRow>> {
+    let g = CB_MANZAI.lock().ok()?;
+    manzai_rows_from(g.as_ref()?, speaker, now)
+}
+
+fn manzai_rows_from(st: &CbManzai, speaker: &str, now: std::time::Instant) -> Option<Vec<CbRow>> {
+    if now.saturating_duration_since(st.last?) >= CB_MANZAI_HOLD {
+        return None;
+    }
+    let speaking = if speaker.trim().is_empty() {
+        crate::roles::Role::Station
+    } else {
+        crate::roles::role_of(speaker)
+    };
+    use crate::roles::Role;
+    let rows = vec![
+        CbRow {
+            name: or_default(&st.robo.name, crate::roles::DEFAULT_ROBO_NAME),
+            tag: ascii_tag(&or_default(&st.robo.name, crate::roles::DEFAULT_ROBO_NAME), "PC"),
+            line1: or_default(&st.robo.model, CB_PC_MODEL),
+            line2: or_default(&st.robo.spec, CB_PC_SPEC),
+            on: speaking == Role::Robo,
+        },
+        CbRow {
+            name: or_default(&st.maru3.name, crate::roles::DEFAULT_MARU3_NAME),
+            tag: ascii_tag(&or_default(&st.maru3.name, crate::roles::DEFAULT_MARU3_NAME), "Mac"),
+            line1: or_default(&st.maru3.model, CB_MAC_MODEL),
+            line2: or_default(&st.maru3.spec, CB_MAC_SPEC),
+            on: speaking == Role::Maru3,
+        },
+        CbRow {
+            name: crate::roles::MC_NAME.to_string(),
+            tag: "MC".into(),
+            line1: CB_MC_DETAIL.to_string(),
+            line2: String::new(),
+            on: speaking == Role::Mc,
+        },
+    ];
+    Some(rows)
+}
+
 fn cb_script_path() -> Option<std::path::PathBuf> {
     let mut dir = std::env::current_exe().ok()?;
     dir.pop();
@@ -2164,15 +2305,17 @@ fn cb_script_path() -> Option<std::path::PathBuf> {
     None
 }
 
-fn render_cb_overlay(rows: &[(String, String, bool)]) -> Option<SubtitleOverlay> {
+fn render_cb_overlay(rows: &[CbRow]) -> Option<SubtitleOverlay> {
     let script = cb_script_path()?;
     let mut payload = String::new();
-    for (name, model, on) in rows {
-        payload.push_str(name);
+    for r in rows {
+        payload.push_str(&r.name);
         payload.push('\t');
-        payload.push_str(model);
+        payload.push_str(&r.line1);
         payload.push('\t');
-        payload.push(if *on { '1' } else { '0' });
+        payload.push(if r.on { '1' } else { '0' });
+        payload.push('\t');
+        payload.push_str(&r.line2);
         payload.push('\n');
     }
     let mut child = std::process::Command::new("/usr/bin/python3")
@@ -2202,10 +2345,10 @@ struct CbPic {
 
 static CB_PIC: std::sync::OnceLock<std::sync::Mutex<Option<CbPic>>> = std::sync::OnceLock::new();
 
-fn cb_picture(rows: &[(String, String, bool)]) -> Option<std::sync::Arc<SubtitleOverlay>> {
+fn cb_picture(rows: &[CbRow]) -> Option<std::sync::Arc<SubtitleOverlay>> {
     let key = rows
         .iter()
-        .map(|(name, model, on)| format!("{name}\t{model}\t{on}"))
+        .map(|r| format!("{}\t{}\t{}\t{}", r.name, r.line1, r.line2, r.on))
         .collect::<Vec<_>>()
         .join("\n");
     let slot = CB_PIC.get_or_init(|| std::sync::Mutex::new(None));
@@ -2239,32 +2382,55 @@ fn blit_keyed(buf: &mut [u8], overlay: &SubtitleOverlay, x0: i32, y0: i32) {
     }
 }
 
-fn draw_cb_lineup(buf: &mut [u8], speaker: &str, model: &str) {
+/// The rows to draw now: the manzai lineup while manzai lines are fresh, else the plain lineup.
+fn cb_rows_now(speaker: &str, model: &str) -> Vec<CbRow> {
+    if let Some(rows) = cb_manzai_rows(speaker, std::time::Instant::now()) {
+        return rows;
+    }
+    cb_plain_rows(speaker, model)
+}
+
+fn cb_plain_rows(speaker: &str, model: &str) -> Vec<CbRow> {
     let active = if speaker.trim().is_empty() {
         ""
     } else {
         cb_speaker_label(speaker)
     };
-    let rows: Vec<(String, String, bool)> = cb_lineup(speaker, model)
+    cb_lineup(speaker, model)
         .into_iter()
-        .map(|(name, brain)| (name.clone(), brain, !active.is_empty() && name == active))
-        .collect();
-    if let Some(overlay) = cb_picture(&rows) {
-        // Top-left corner, above the thinking text. 32pt, two lines per name, so it can be read.
+        .map(|(name, brain)| CbRow {
+            on: !active.is_empty() && name == active,
+            tag: name.clone(),
+            name,
+            line1: brain,
+            line2: String::new(),
+        })
+        .collect()
+}
+
+fn draw_cb_lineup(buf: &mut [u8], speaker: &str, model: &str) {
+    draw_cb_rows(buf, &cb_rows_now(speaker, model));
+}
+
+fn draw_cb_rows(buf: &mut [u8], rows: &[CbRow]) {
+    if let Some(overlay) = cb_picture(rows) {
+        // Top-left corner. 32pt (down to 22pt), two or three lines per entry, so it can be read.
         blit_keyed(buf, &overlay, CB_LINEUP_X, CB_LINEUP_Y);
         return;
     }
-    let y0 = CB_LINEUP_Y + 8;
-    for (i, (name, brain, on)) in rows.iter().enumerate() {
-        let color = if *on { [226, 232, 240] } else { [148, 163, 184] };
-        draw_ascii(
-            buf,
-            16,
-            y0 + (i as i32) * 14,
-            1,
-            &format!("{name} C.B. {brain}"),
-            color,
-        );
+    // No Japanese renderer (not a Mac): ASCII 5x7 stand-in, tag instead of the stage name.
+    let mut y = CB_LINEUP_Y + 8;
+    for r in rows {
+        let color = if r.on { [226, 232, 240] } else { [148, 163, 184] };
+        draw_ascii(buf, 16, y, 1, &format!("{} C.B.", r.tag), color);
+        y += 12;
+        draw_ascii(buf, 16, y, 1, &r.line1, color);
+        y += 12;
+        if !r.line2.is_empty() {
+            draw_ascii(buf, 16, y, 1, &r.line2, color);
+            y += 12;
+        }
+        y += 8;
     }
 }
 
@@ -2880,6 +3046,100 @@ mod tests {
         let mid_x = ((x0 + x1) / 2) as usize;
         let p = (mid_y * WIDTH + mid_x) * 3;
         assert_ne!(&buf[p..p + 3], &[7, 7, 7], "right thinking strip was empty");
+    }
+
+    fn manzai_state(now: std::time::Instant) -> CbManzai {
+        CbManzai {
+            last: Some(now),
+            robo: CbPerformer { name: "PC".into(), model: "Qwen4-35B-A3B UD-Q4_K_XL".into(), spec: "RAM 32GB + GeForce 4060".into() },
+            maru3: CbPerformer::default(),
+        }
+    }
+
+    #[test]
+    fn manzai_lineup_names_both_comedians_with_model_and_machine_and_the_mc_as_script() {
+        let now = std::time::Instant::now();
+        let st = manzai_state(now);
+        let rows = manzai_rows_from(&st, "PC", now).unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(
+            (rows[0].name.as_str(), rows[0].line1.as_str(), rows[0].line2.as_str(), rows[0].on),
+            ("PC", "Qwen4-35B-A3B UD-Q4_K_XL", "RAM 32GB + GeForce 4060", true)
+        );
+        // The Mac comedian has not spoken yet: plain name and Q3 defaults, not speaking.
+        assert_eq!(
+            (rows[1].name.as_str(), rows[1].line1.as_str(), rows[1].line2.as_str(), rows[1].on),
+            ("Mac", "Qwen4-35B-A3B UD-Q3_K_XL", "M6 Mac mini 32GB", false)
+        );
+        assert_eq!((rows[2].name.as_str(), rows[2].line1.as_str(), rows[2].line2.as_str()), ("司会", "台本（LLMなし）", ""));
+        assert!(!rows.iter().any(|r| r.line1.contains("Qwen3")));
+        // Highlight follows whoever speaks, including the MC.
+        let mc = manzai_rows_from(&st, crate::roles::MC_NAME, now).unwrap();
+        assert_eq!(mc.iter().map(|r| r.on).collect::<Vec<_>>(), [false, false, true]);
+        // Between lines nobody is highlighted but the block stays.
+        let idle = manzai_rows_from(&st, "", now).unwrap();
+        assert!(idle.iter().all(|r| !r.on));
+        // 60 s without a manzai line: plain lineup again.
+        assert!(manzai_rows_from(&st, "", now + CB_MANZAI_HOLD).is_none());
+        assert!(manzai_rows_from(&CbManzai::default(), "", now).is_none());
+    }
+
+    #[test]
+    fn manzai_lineup_block_stays_in_the_left_column_clear_of_the_thinking_text() {
+        let now = std::time::Instant::now();
+        let rows = manzai_rows_from(&manzai_state(now), "Mac", now).unwrap();
+        let mut buf = vec![0u8; FRAME_BYTES];
+        draw_cb_rows(&mut buf, &rows);
+        let (mut max_y, mut max_x, mut ink) = (-1i32, -1i32, 0u32);
+        for y in 0..HEIGHT as i32 {
+            for x in 0..WIDTH as i32 {
+                let i = (y as usize * WIDTH + x as usize) * 3;
+                if buf[i..i + 3] != [0, 0, 0] {
+                    ink += 1;
+                    max_y = max_y.max(y);
+                    max_x = max_x.max(x);
+                }
+            }
+        }
+        assert!(ink > 40, "manzai C.B. block is drawn, ink={ink}");
+        assert!(max_y < CB_LINEUP_Y + CB_MANZAI_H, "block ink bottom {max_y}");
+        assert!(CB_LINEUP_Y + CB_MANZAI_H <= THINK_COLS[0].2, "block must end above the left thinking column");
+        assert!(max_x < CROP_CENTRE_X - CROP_HALF_W, "block must stay left of the vertical crop, x={max_x}");
+    }
+
+    #[test]
+    fn left_status_widgets_are_off_unless_restored() {
+        assert!(!left_status_on(), "LLM IDLE panel and interview badge are retired by default");
+        let mut world = StageWorld::new();
+        let mut buf = vec![0u8; FRAME_BYTES];
+        world.step_and_render(&mut buf, AirState::Live, 10, "", 0.0, &SceneCue::default(), None, "");
+        for y in LLM_PANEL_Y..LLM_PANEL_Y + LLM_PANEL_H {
+            for x in LLM_PANEL_X..LLM_PANEL_X + LLM_PANEL_W {
+                let i = (y as usize * WIDTH + x as usize) * 3;
+                assert_eq!(buf[i..i + 3], SIDE_FILL, "({x},{y}) should be empty without the LLM panel");
+            }
+        }
+    }
+
+    /// Full frame in manzai mode as PPM when `MANZAI_PREVIEW_DIR` is set (offline preview only).
+    #[test]
+    #[ignore]
+    fn dump_manzai_cb_preview() {
+        let Ok(dir) = std::env::var("MANZAI_PREVIEW_DIR") else { return };
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let now = std::time::Instant::now();
+        cb_manzai_note("mc", "司会", "", "", now);
+        cb_manzai_note("robo", "PC", "", "", now);
+        cb_manzai_note("maru3", "Mac", "", "", now);
+        for (name, spk) in [("cb_pc_line", "PC"), ("cb_mac_line", "Mac"), ("cb_mc_line", crate::roles::MC_NAME)] {
+            let mut world = StageWorld::new();
+            let mut buf = vec![0u8; FRAME_BYTES];
+            world.step_and_render(&mut buf, AirState::Live, 12, spk, 0.5, &SceneCue::default(), None, "Qwen4-35B-A3B");
+            let mut out = format!("P6\n{} {}\n255\n", WIDTH, HEIGHT).into_bytes();
+            out.extend_from_slice(&buf);
+            std::fs::write(dir.join(format!("{name}.ppm")), out).unwrap();
+        }
     }
 
     #[test]
