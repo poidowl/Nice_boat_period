@@ -87,6 +87,27 @@ class LlmError(Exception):
     pass
 
 
+def _logprobs_of(obj: dict) -> list[float]:
+    """SSE 1チャンクから、選ばれたトークンの log 確率を取り出す（OpenAI 形式 / llama.cpp 形式）。"""
+    import math
+
+    out: list[float] = []
+    for ch in obj.get("choices") or []:
+        for t in ((ch.get("logprobs") or {}).get("content") or []):
+            v = t.get("logprob")
+            if isinstance(v, (int, float)) and math.isfinite(v):
+                out.append(float(v))
+    for t in obj.get("completion_probabilities") or []:
+        v = t.get("logprob")
+        if not isinstance(v, (int, float)):
+            # 古い llama.cpp: {"content": "x", "probs": [{"tok_str": "x", "prob": 0.3}, ...]}
+            hit = next((p for p in t.get("probs") or [] if p.get("tok_str") == t.get("content")), None)
+            v = math.log(hit["prob"]) if hit and hit.get("prob", 0) > 0 else None
+        if isinstance(v, (int, float)) and math.isfinite(v):
+            out.append(float(v))
+    return out
+
+
 def tok_s_from(timings: dict, wall_tps):
     """llama.cpp の timings.predicted_per_second を優先、なければ実時間から。→ (tok/s, 出どころ)"""
     try:
@@ -100,29 +121,122 @@ def tok_s_from(timings: dict, wall_tps):
     return None, ""
 
 
-class VoiceMap:
-    """その行を書いた速さ（tok/s）→ 喋る速さと声の高さの倍率（キャラの元の声に上乗せ）。
+VOICE_DEFAULTS = {
+    # 各キャラの「ええ声の真ん中」（VoiceBank の声に掛ける倍率）。1.0 = voices.json の声そのまま。
+    # 元の声（丸三つ 高め約296Hz、ロボ 低め約136Hz、司会はその間）は動かさず、真ん中のまわりで少し揺れるだけ。
+    "center": {"robo": {"rate": 1.0, "hz": 1.0, "breath": 1.0},
+               "maru3": {"rate": 1.0, "hz": 1.0, "breath": 1.0}},
+    # 普段の値（ここから外れた分だけ真ん中から寄せる）。実測: 关亡婆 約42 tok/s・0.29秒、PC 26〜30 tok/s・1.27秒。
+    "typical": {"robo": {"tok_s": 28.0, "ttft_ms": 1270.0, "surprise": 1.2, "regen": 0.1},
+                "maru3": {"tok_s": 42.0, "ttft_ms": 290.0, "surprise": 1.2, "regen": 0.1}},
+    # 真ん中からの最大のずれ（狭く: 速さ ±8%、高さ ±4%、息 ±12%）
+    "max_dev": {"rate": 0.08, "hz": 0.04, "breath": 0.12},
+    # ずれの効き（指標のずれ1単位あたり）と、普段どおりとみなす幅（この内側は真ん中のまま＝キレイな声）
+    "gain": {"rate": 0.15, "hz": 0.06, "breath": 0.10, "regen_bump": 0.04},
+    "dead": {"rate": 0.08, "hz": 0.08, "breath": 0.15},
+    # 同じキャラの次の値までに動ける最大量（回ごと／行ごと）
+    "max_step": {"rate": 0.03, "hz": 0.015, "breath": 0.04},
+    # ema モードの平滑化（だいたい直近10行）
+    "ema_lines": 10,
+}
 
-    倍率 = 1 + gain × ln(tok/s ÷ center)、[min, max] で頭打ち。
-    center 33 tok/s は実測（关亡婆 約42、PC 26〜30）の真ん中あたり。
-    rate は「速さ」（1.2 = 2割早口）。M1 側で KudaOptions.rate（音の長さ倍率）を 1/rate 倍にする。
+
+def _merge(base: dict, over: dict) -> dict:
+    out = json.loads(json.dumps(base))
+    for k, v in (over or {}).items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = _merge(out[k], v)
+        else:
+            out[k] = v
+    return out
+
+
+def _shrink(z: float, dead: float) -> float:
+    """普段どおり（|z| <= dead）なら 0、外れた分だけ線形に伸びる。"""
+    import math
+
+    if not math.isfinite(z) or abs(z) <= dead:
+        return 0.0
+    return math.copysign(abs(z) - dead, z)
+
+
+class VoiceMap:
+    """声の上乗せ = キャラごとの「ええ声の真ん中」＋小さなずれ。
+
+    mode:
+      per_round（既定）: ラウンドの頭に1回だけ、司会の測定（tok/s・最初の一言まで）と直近の意外さ・作り直し率から決め、
+                         そのラウンド中は固定。
+      ema:               行ごとの指標を約10行の指数移動平均にしてから決める（1行ごとの変化は max_step まで）。
+    速さ  ← ln(tok/s ÷ 普段)            速いほど少し早口
+    高さ  ← ln(tok/s ÷ 普段) − 0.5·ln(最初の一言 ÷ 普段)   キビキビしてるほど少し高め
+    息漏れ ← 平均の意外さ − 普段 ＋ 作り直し率×bump        ボケてる・言い間違えかけた分だけ少し息っぽく
     """
 
-    def __init__(self, center_tps=33.0, rate_gain=0.6, hz_gain=0.4,
-                 rate_min=0.8, rate_max=1.3, hz_min=0.85, hz_max=1.2, on=True):
-        self.center_tps, self.rate_gain, self.hz_gain = center_tps, rate_gain, hz_gain
-        self.rate_min, self.rate_max, self.hz_min, self.hz_max = rate_min, rate_max, hz_min, hz_max
-        self.on = on
+    KEYS3 = ("rate", "hz", "breath")
 
-    def for_tps(self, tps) -> dict:
+    def __init__(self, cfg: dict | None = None, mode: str = "per_round", on: bool = True):
+        self.cfg = _merge(VOICE_DEFAULTS, cfg or {})
+        self.mode, self.on = mode, on
+        self.cur: dict[str, dict] = {}   # 今の値（キャラごと）
+        self.ema: dict[str, dict] = {}   # ema モードの平滑化した指標
+
+    def center(self, k: str) -> dict:
+        return self.cfg["center"][k]
+
+    def target(self, k: str, m: dict) -> dict:
         import math
 
-        if not self.on or not tps or tps <= 0 or self.center_tps <= 0:
+        c, t, g, d, dev = (self.cfg[x] for x in ("center", "typical", "gain", "dead", "max_dev"))
+        c, t = c[k], t[k]
+
+        def ln(a, b):
+            try:
+                return math.log(float(a) / float(b)) if a and b else 0.0
+            except (TypeError, ValueError, ZeroDivisionError):
+                return 0.0
+
+        z_speed = ln(m.get("tok_s"), t["tok_s"])
+        z_snap = z_speed - 0.5 * ln(m.get("ttft_ms"), t["ttft_ms"])
+        sur = m.get("surprise")
+        z_boke = (float(sur) - t["surprise"]) if isinstance(sur, (int, float)) else 0.0
+        regen = m.get("regen")
+        bump = g["regen_bump"] * max(0.0, float(regen) - t["regen"]) * 10 if isinstance(regen, (int, float)) else 0.0
+        off = {
+            "rate": g["rate"] * _shrink(z_speed, d["rate"]),
+            "hz": g["hz"] * _shrink(z_snap, d["hz"]),
+            "breath": g["breath"] * _shrink(z_boke, d["breath"]) + bump,
+        }
+        return {p: min(c[p] + dev[p], max(c[p] - dev[p], c[p] + off[p])) for p in self.KEYS3}
+
+    def step(self, k: str, tgt: dict) -> dict:
+        """前の値から max_step までしか動かさない。"""
+        prev = self.cur.get(k) or self.center(k)
+        ms = self.cfg["max_step"]
+        out = {p: prev[p] + max(-ms[p], min(ms[p], tgt[p] - prev[p])) for p in self.KEYS3}
+        self.cur[k] = out
+        return out
+
+    def start_round(self, k: str, m: dict) -> dict:
+        """per_round: ラウンドの頭に1回。"""
+        return self.step(k, self.target(k, m))
+
+    def observe_line(self, k: str, m: dict) -> dict:
+        """ema: 行ごとの指標を平滑化してから。"""
+        n = max(1, int(self.cfg.get("ema_lines", 10)))
+        alpha = 2.0 / (n + 1)
+        e = self.ema.setdefault(k, {})
+        for key in ("tok_s", "ttft_ms", "surprise", "regen"):
+            v = m.get(key)
+            if isinstance(v, (int, float)):
+                e[key] = v if key not in e else e[key] + alpha * (v - e[key])
+        return self.step(k, self.target(k, e))
+
+    def fields(self, k: str) -> dict:
+        v = self.cur.get(k)
+        if not self.on or not v:
             return {}
-        x = math.log(tps / self.center_tps)
-        rate = min(self.rate_max, max(self.rate_min, 1.0 + self.rate_gain * x))
-        hz = min(self.hz_max, max(self.hz_min, 1.0 + self.hz_gain * x))
-        return {"voice_rate": round(rate, 3), "voice_hz_scale": round(hz, 3), "voice_tok_s": round(tps, 1)}
+        return {"voice_rate": round(v["rate"], 3), "voice_hz_scale": round(v["hz"], 3),
+                "voice_breath_scale": round(v["breath"], 3)}
 
 
 class Brain:
@@ -130,6 +244,7 @@ class Brain:
 
     def __init__(self, key: str, url: str, model: str, label: str, timeout: float = 25.0):
         self.key, self.url, self.model, self.label, self.timeout = key, url.rstrip("/"), model, label, timeout
+        self.logprobs_ok = True  # 断られたら以後は頼まない（意外さなしで続ける）
 
     def chat(self, system: str, user: str, max_tokens: int = 80, temperature: float = 0.8,
              presence_penalty: float = 0.3) -> dict:
@@ -147,6 +262,20 @@ class Brain:
             "chat_template_kwargs": {"enable_thinking": False, "reasoning_effort": "off"},
             "reasoning_format": "none",
         }
+        if self.logprobs_ok:
+            # 書いた各トークンの確率（意外さ＝ボケ度の材料）。OpenAI 形式と llama.cpp 形式の両方を頼む。
+            body.update(logprobs=True, top_logprobs=1, n_probs=1)
+        try:
+            return self._chat(body)
+        except LlmError as e:
+            if self.logprobs_ok and getattr(e, "http_code", None) in (400, 422, 500):
+                self.logprobs_ok = False
+                for k in ("logprobs", "top_logprobs", "n_probs"):
+                    body.pop(k, None)
+                return self._chat(body)
+            raise
+
+    def _chat(self, body: dict) -> dict:
         req = urllib.request.Request(
             self.url + "/chat/completions",
             data=json.dumps(body).encode(),
@@ -158,6 +287,7 @@ class Brain:
         text = []
         usage_tokens = None
         timings = {}
+        lps: list[float] = []
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as r:
                 for raw in r:
@@ -179,6 +309,7 @@ class Brain:
                     u = obj.get("usage") or {}
                     if u.get("completion_tokens"):
                         usage_tokens = int(u["completion_tokens"])
+                    lps.extend(_logprobs_of(obj))
                     for ch in obj.get("choices") or []:
                         piece = (ch.get("delta") or {}).get("content") or ""
                         if piece:
@@ -186,6 +317,10 @@ class Brain:
                                 t_first = time.monotonic()
                             chunks += 1
                             text.append(piece)
+        except urllib.error.HTTPError as e:
+            err = LlmError(f"http {e.code}")
+            err.http_code = e.code
+            raise err from e
         except (urllib.error.URLError, OSError, ValueError) as e:
             raise LlmError(str(e)) from e
         t_end = time.monotonic()
@@ -202,6 +337,8 @@ class Brain:
             "tokens": toks,
             "tok_s": tps,
             "tok_s_src": src,
+            # 1行の平均の意外さ（−log p の平均、nats）。取れなければ None
+            "surprise": round(-sum(lps) / len(lps), 3) if lps else None,
         }
         if timings.get("prompt_ms") is not None:
             out["prompt_ms"] = timings.get("prompt_ms")
@@ -250,7 +387,7 @@ class Spool:
         obj = {"seq": seq, "round": rnd, "speaker": speaker, "text": text, "kind": kind,
                "brain": brain, "topic": topic, "role": role}
         for kk, v in (extra or {}).items():
-            if kk in ("voice_rate", "voice_hz_scale", "voice_tok_s") and isinstance(v, (int, float)):
+            if kk in ("voice_rate", "voice_hz_scale", "voice_breath_scale") and isinstance(v, (int, float)):
                 obj[kk] = v
         tmp = self.dir / f"{seq:016d}.tmp"
         tmp.write_text(json.dumps(obj, ensure_ascii=False), encoding="utf-8")
@@ -500,10 +637,14 @@ class Show:
         # 第2段階の差し込み口（既定オフ）
         self.inject: InjectQueue | None = InjectQueue(self.work) if args.inject else None
         self.log_path = self.work / "manzai_loop.log.jsonl"
-        self.voice = VoiceMap(args.voice_center_tps, args.voice_rate_gain, args.voice_hz_gain,
-                              args.voice_rate_min, args.voice_rate_max, args.voice_hz_min, args.voice_hz_max,
-                              on=not args.no_voice_map)
-        self.voice_lines = 0
+        vcfg = {}
+        if args.voice_config:
+            try:
+                vcfg = json.loads(Path(args.voice_config).read_text(encoding="utf-8"))
+            except (OSError, ValueError) as e:
+                print(f"voice config ignored: {e}", file=sys.stderr)
+        self.voice = VoiceMap(vcfg, args.voice_mode, on=not args.no_voice_map)
+        self.recent: dict[str, list[dict]] = {k: [] for k in KEYS}  # 直近の行の指標（意外さ・作り直し）
 
     def voice_map_on(self) -> bool:
         """MANZAI_VOICE_MAP=0 か <work>/manzai_voice_map.off で止まる（M1 側も同じスイッチを見る）。"""
@@ -596,6 +737,7 @@ class Show:
         recent = [t for _, t in self.lines]
         prev_other = next((t for kk, t in reversed(self.lines) if kk != k), None)
         last_latin = None
+        regen = False  # 英字・中国語混じり・取り違えで作り直した（息漏れを一段足す材料）
         for attempt in range(self.a.retries + 1):
             brain, standin = self.brain_for(k)
             system, user = self.prompt_for(k, role, topic, extra)
@@ -614,10 +756,12 @@ class Show:
             why = guard.reject_reason(text, recent, prev_other, who=k)
             if why:
                 self.log("reject", who=k, why=why, text=text, attempt=attempt)
+                if why in ("latin", "lang_leak", "pronoun"):
+                    regen = True
                 if why == "latin":
                     last_latin = (text, brain, standin, r)
                 continue
-            return {"text": text, "brain": brain, "standin": standin, **r}
+            return {"text": text, "brain": brain, "standin": standin, "regen": regen, **r}
         # 英字だけが理由で全部ダメだったら、最後の案から英字を消して使う（消してもダメなら落とす）
         if last_latin:
             text, brain, standin, r = last_latin
@@ -625,7 +769,7 @@ class Show:
             why = guard.reject_reason(fixed, recent, prev_other, who=k)
             self.log("latin_strip", who=k, before=text, after=fixed, ok=why is None)
             if why is None:
-                return {"text": fixed, "brain": brain, "standin": standin, **r}
+                return {"text": fixed, "brain": brain, "standin": standin, "regen": True, **r}
         return None
 
     def gen_with_filler(self, k: str, role: str | None, topic: str, extra="") -> dict | None:
@@ -647,7 +791,15 @@ class Show:
         brain = r["brain"]
         credit = f"{brain.model} {brain.label}" + (" 代役" if r["standin"] else "")
         self._pace()
-        vo = self.voice.for_tps(r.get("tok_s")) if self.voice_map_on() else {}
+        rec = self.recent[k]
+        rec.append({"tok_s": r.get("tok_s"), "ttft_ms": r.get("ttft_ms"), "surprise": r.get("surprise"),
+                    "regen": 1.0 if r.get("regen") else 0.0})
+        del rec[:-10]
+        vo = {}
+        if self.voice_map_on():
+            if self.voice.mode == "ema":
+                self.voice.observe_line(k, rec[-1])
+            vo = self.voice.fields(k)
         seq = self.spool.write(self.round, SPEAKER[k], r["text"], "llm", credit, topic, k, vo)
         self.last_seq.append(seq)
         self.inflight[seq] = (k, role, r["text"])
@@ -658,14 +810,33 @@ class Show:
         st["seqs"].append(seq)
         self.log("line", seq=seq, who=k, machine=brain.label, standin=r["standin"], text=r["text"],
                  ttft_ms=r["ttft_ms"], gen_ms=r["gen_ms"], tok_s=r["tok_s"],
-                 tok_s_src=r.get("tok_s_src", ""), **vo)
+                 tok_s_src=r.get("tok_s_src", ""), surprise=r.get("surprise"), regen=r.get("regen", False), **vo)
         self.lines.append((k, r["text"]))
-        if vo:
-            self.voice_lines += 1
-            n = self.a.voice_note_every
-            if n > 0 and self.voice_lines % n == 0:
-                self.say_mc(mc.voice_note(k, r["tok_s"], vo, r["standin"]), topic)
         return True
+
+    def round_voice(self, topic: str) -> None:
+        """per_round: 司会の測定と直近の意外さ・作り直し率から、このラウンドの声を1回だけ決める。"""
+        if not self.voice_map_on() or self.voice.mode != "per_round":
+            return
+        notes = []
+        for k in KEYS:
+            m = self.meas.get(k) or {}
+            rec = self.recent[k]
+            sur = [x["surprise"] for x in rec if isinstance(x.get("surprise"), (int, float))]
+            metrics = {
+                "tok_s": m.get("tok_s") if m.get("ok") else None,
+                "ttft_ms": m.get("ttft_ms") if m.get("ok") else None,
+                "surprise": sum(sur) / len(sur) if sur else None,
+                "regen": sum(x["regen"] for x in rec) / len(rec) if rec else None,
+            }
+            v = self.voice.start_round(k, metrics)
+            self.log("voice_round", who=k, metrics=metrics, **self.voice.fields(k))
+            if self.a.voice_note:
+                note = mc.voice_round_note(k, v, self.voice.center(k), metrics.get("tok_s"))
+                if note:
+                    notes.append(note)
+        for n in notes[:1]:  # 言うのは1人ぶんまで（毎回しつこく言わない）
+            self.say_mc(n, topic)
 
     def reap_drops(self) -> list[tuple[str, str | None]]:
         """M1 側が落とした（禁止語・ファクトチェック・TTS拒否）行を見つけて、会話の記録から消す。
@@ -792,11 +963,14 @@ class Show:
     def one_round(self, combo: dict | None) -> None:
         self.round += 1
         self.round_stats = {}
-        if self.a.role_mode == "fastest_ttft_tsukkomi" or self.down or self.round % self.a.remeasure_every == 0:
+        per_round_voice = self.voice_map_on() and self.voice.mode == "per_round"
+        if (self.a.role_mode == "fastest_ttft_tsukkomi" or self.down or per_round_voice
+                or self.round % self.a.remeasure_every == 0):
             self.measure()
         boke, tsk = self.roles_for_round(combo)
         topic = self.draw_topic()
         self.say_mc(mc.round_intro(self.round, topic, boke, tsk), topic)
+        self.round_voice(topic)
         # 第2段階の差し込み口（既定オフ）: 司会がコメントを拾って読み、計測結果と一緒に二人へ渡す。
         # コメントは外部由来の文字列なので、読み上げ行は kind=llm（禁止語でも NICE_BOAT にせず落とすだけ）。
         extra = ""
@@ -903,17 +1077,13 @@ def build_args(argv=None):
     # 書き出しの速さ → 声（その行の tok/s。llama.cpp の timings.predicted_per_second 優先）
     p.add_argument("--no-voice-map", action="store_true",
                    default=e("MANZAI_VOICE_MAP", "1").strip().lower() in ("0", "off", "false", "no"),
-                   help="tok/s で声の速さ・高さを変えない（<work>/manzai_voice_map.off でも止まる）")
-    p.add_argument("--voice-center-tps", type=float, default=float(e("MANZAI_VOICE_CENTER_TPS", "33")),
-                   help="この tok/s で倍率 1.0（実測 关亡婆≈42、PC≈26〜30 の間）")
-    p.add_argument("--voice-rate-gain", type=float, default=float(e("MANZAI_VOICE_RATE_GAIN", "0.6")))
-    p.add_argument("--voice-hz-gain", type=float, default=float(e("MANZAI_VOICE_HZ_GAIN", "0.4")))
-    p.add_argument("--voice-rate-min", type=float, default=float(e("MANZAI_VOICE_RATE_MIN", "0.8")))
-    p.add_argument("--voice-rate-max", type=float, default=float(e("MANZAI_VOICE_RATE_MAX", "1.3")))
-    p.add_argument("--voice-hz-min", type=float, default=float(e("MANZAI_VOICE_HZ_MIN", "0.85")))
-    p.add_argument("--voice-hz-max", type=float, default=float(e("MANZAI_VOICE_HZ_MAX", "1.2")))
-    p.add_argument("--voice-note-every", type=int, default=int(e("MANZAI_VOICE_NOTE_EVERY", "6")),
-                   help="漫才の行 N 本ごとに司会が声の速さに触れる（0 で言わない）")
+                   help="声の上乗せをしない（<work>/manzai_voice_map.off でも止まる）")
+    p.add_argument("--voice-mode", choices=("per_round", "ema"), default=e("MANZAI_VOICE_MODE", "per_round"),
+                   help="per_round＝ラウンドの頭に1回決めて固定（既定）、ema＝約10行の平均でゆっくり")
+    p.add_argument("--voice-config", default=e("MANZAI_VOICE_CONFIG", ""),
+                   help="声の真ん中・普段の値・幅などの JSON（VOICE_DEFAULTS に上書き）")
+    p.add_argument("--no-voice-note", dest="voice_note", action="store_false",
+                   help="ラウンドの頭に司会が声の調子に触れない")
     p.add_argument("--inject", action="store_true", default=e("MANZAI_INJECT", "0") in ("1", "on", "true"),
                    help="第2段階用: <work>/manzai_inject/ の視聴者コメントを司会が拾う（既定オフ）")
     p.add_argument("--drain", action="store_true", help="--rounds 指定時、最後の行の放送を待って終わる")

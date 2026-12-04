@@ -186,14 +186,20 @@ def round_wrap(n: int, stats: dict) -> str:
     return "".join(out)
 
 
-def voice_note(k: str, tok_s, vo: dict, standin: bool = False) -> str:
-    """「今のくえんPCふぉーは毎秒30トークンやから、ゆっくり低めの声です。」（数字は実測のみ）"""
-    rate = vo.get("voice_rate", 1.0)
-    if rate >= 1.05:
-        how = "早口で高めの声"
-    elif rate <= 0.95:
-        how = "ゆっくり低めの声"
-    else:
-        how = "ふつうの声"
-    who = CHAR[k] + ("（代役）" if standin else "")
-    return f"今の{who}は、書き出しが{tps(tok_s)}。せやから{how}です。"
+def voice_round_note(k: str, v: dict, center: dict, tok_s=None) -> str | None:
+    """「今日のくえんPCふぉーは、書き出しが毎秒26トークン。少し声が低めです。」（真ん中とほぼ同じなら言わない）"""
+    parts = []
+    if v["hz"] <= center["hz"] - 0.01:
+        parts.append("少し声が低め")
+    elif v["hz"] >= center["hz"] + 0.01:
+        parts.append("少し声が高め")
+    if v["rate"] <= center["rate"] - 0.02:
+        parts.append("ゆっくりめ")
+    elif v["rate"] >= center["rate"] + 0.02:
+        parts.append("ちょっと早口")
+    if v["breath"] >= center["breath"] + 0.03:
+        parts.append("ちょっと息まじり")
+    if not parts:
+        return None
+    head = f"今日の{CHAR[k]}は、" + (f"書き出しが{tps(tok_s)}。" if tps(tok_s) else "")
+    return head + "、".join(parts) + "です。"

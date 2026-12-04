@@ -114,11 +114,11 @@ class McTest(unittest.TestCase):
         self.assertIn("（二人宛て）二人ともおもろい", s)
         self.assertIn("くえんPCふぉー宛て", mc.comment_read({"text": "がんばれ", "to": "robo"}))
 
-    def test_voice_note(self):
-        vm = L.VoiceMap()
-        s = mc.voice_note("robo", 29.6, vm.for_tps(29.6))
-        self.assertEqual(s, "今のくえんPCふぉーは、書き出しが毎秒30トークン。せやからゆっくり低めの声です。")
-        self.assertIn("早口で高め", mc.voice_note("maru3", 42.0, vm.for_tps(42.0)))
+    def test_voice_round_note_only_when_off_center(self):
+        c = {"rate": 1.0, "hz": 1.0, "breath": 1.0}
+        self.assertIsNone(mc.voice_round_note("robo", dict(c), c, 28.0))
+        s = mc.voice_round_note("robo", {"rate": 0.97, "hz": 0.985, "breath": 1.0}, c, 22.4)
+        self.assertEqual(s, "今日のくえんPCふぉーは、書き出しが毎秒22トークン。少し声が低め、ゆっくりめです。")
 
 
 class DecisionTest(unittest.TestCase):
@@ -154,31 +154,64 @@ class DecisionTest(unittest.TestCase):
 
 
 class VoiceMapTest(unittest.TestCase):
-    def test_typical_speeds_stay_inside_the_clamp(self):
+    def test_typical_round_is_exactly_the_center(self):
         vm = L.VoiceMap()
-        m6, pc = vm.for_tps(42.0), vm.for_tps(28.0)
-        for v in (m6, pc):
-            self.assertTrue(0.8 < v["voice_rate"] < 1.3, v)
-            self.assertTrue(0.85 < v["voice_hz_scale"] < 1.2, v)
-        self.assertGreater(m6["voice_rate"], 1.0)
-        self.assertGreater(m6["voice_hz_scale"], 1.0)
-        self.assertLess(pc["voice_rate"], 1.0)
-        self.assertLess(pc["voice_hz_scale"], 1.0)
-        self.assertEqual(vm.for_tps(33.0)["voice_rate"], 1.0)
+        for k, m in (("robo", {"tok_s": 28.0, "ttft_ms": 1270}), ("maru3", {"tok_s": 41.0, "ttft_ms": 300})):
+            v = vm.start_round(k, m)
+            self.assertEqual(v, vm.center(k), k)
 
-    def test_clamp_and_off(self):
+    def test_outliers_drift_a_little_and_stay_inside_narrow_clamps(self):
         vm = L.VoiceMap()
-        self.assertEqual(vm.for_tps(500)["voice_rate"], 1.3)
-        self.assertEqual(vm.for_tps(500)["voice_hz_scale"], 1.2)
-        self.assertEqual(vm.for_tps(1)["voice_rate"], 0.8)
-        self.assertEqual(vm.for_tps(1)["voice_hz_scale"], 0.85)
-        self.assertEqual(vm.for_tps(None), {})
-        self.assertEqual(L.VoiceMap(on=False).for_tps(40), {})
+        slow = vm.target("robo", {"tok_s": 14.0, "ttft_ms": 4000, "surprise": 3.0, "regen": 0.6})
+        self.assertLess(slow["rate"], 1.0)
+        self.assertLess(slow["hz"], 1.0)
+        self.assertGreater(slow["breath"], 1.0)
+        for v in (slow, vm.target("maru3", {"tok_s": 400.0, "ttft_ms": 10, "surprise": 9.0, "regen": 1.0})):
+            self.assertTrue(0.92 - 1e-9 <= v["rate"] <= 1.08 + 1e-9, v)
+            self.assertTrue(0.96 - 1e-9 <= v["hz"] <= 1.04 + 1e-9, v)
+            self.assertTrue(0.88 - 1e-9 <= v["breath"] <= 1.12 + 1e-9, v)
+
+    def test_each_character_moves_around_its_own_center_and_by_small_steps(self):
+        vm = L.VoiceMap({"center": {"maru3": {"hz": 1.02}}})
+        a = vm.start_round("maru3", {"tok_s": 400.0, "ttft_ms": 10})
+        self.assertAlmostEqual(a["hz"] - 1.02, 0.015)  # 1回で動けるのは max_step まで
+        for _ in range(10):
+            b = vm.start_round("maru3", {"tok_s": 400.0, "ttft_ms": 10})
+        self.assertAlmostEqual(b["hz"], 1.06)  # 自分の真ん中 1.02 ±0.04 で止まる
+        self.assertEqual(vm.start_round("robo", {"tok_s": 28.0})["hz"], 1.0)
+
+    def test_ema_mode_changes_slowly(self):
+        vm = L.VoiceMap(mode="ema")
+        prev = vm.center("robo")["rate"]
+        for _ in range(5):
+            v = vm.observe_line("robo", {"tok_s": 10.0})
+            self.assertLessEqual(abs(v["rate"] - prev), 0.03 + 1e-9)
+            prev = v["rate"]
+        self.assertLess(prev, 1.0)
+
+    def test_fields_and_off(self):
+        vm = L.VoiceMap()
+        self.assertEqual(vm.fields("robo"), {})
+        vm.start_round("robo", {"tok_s": 28.0})
+        self.assertEqual(vm.fields("robo"), {"voice_rate": 1.0, "voice_hz_scale": 1.0, "voice_breath_scale": 1.0})
+        off = L.VoiceMap(on=False)
+        off.start_round("robo", {"tok_s": 10.0})
+        self.assertEqual(off.fields("robo"), {})
 
     def test_llama_timings_preferred_over_wall_clock(self):
         self.assertEqual(L.tok_s_from({"predicted_per_second": 41.7}, 30.0), (41.7, "llama_timings"))
         self.assertEqual(L.tok_s_from({}, 30.0), (30.0, "wall_clock"))
         self.assertEqual(L.tok_s_from({"predicted_per_second": "x"}, None), (None, ""))
+
+    def test_logprobs_both_formats(self):
+        import math
+
+        oai = {"choices": [{"delta": {"content": "あ"}, "logprobs": {"content": [{"token": "あ", "logprob": -0.5}]}}]}
+        self.assertEqual(L._logprobs_of(oai), [-0.5])
+        old = {"completion_probabilities": [{"content": "x", "probs": [{"tok_str": "y", "prob": 0.5},
+                                                                       {"tok_str": "x", "prob": 0.25}]}]}
+        self.assertAlmostEqual(L._logprobs_of(old)[0], math.log(0.25))
+        self.assertEqual(L._logprobs_of({"choices": [{"delta": {"content": "x"}}]}), [])
 
 
 class InjectTest(unittest.TestCase):
@@ -206,10 +239,12 @@ class InjectTest(unittest.TestCase):
 class MockLlama:
     """llama.cpp の /v1/chat/completions（SSE）を真似る。返す行は台本どおり。"""
 
-    def __init__(self, lines: list[str], decision: dict, tps: float, fail: bool = False):
+    def __init__(self, lines: list[str], decision: dict, tps: float, fail: bool = False,
+                 no_logprobs: bool = False):
         # 演じるキャラごとの台本（代役のときは相方の台本を使う）
         self.by_char = {"くえんPCふぉー": list(ROBO_LINES), "Qwenまっく4": list(MARU_LINES)}
         self.lines, self.decision, self.tps, self.fail = list(lines), decision, tps, fail
+        self.no_logprobs = no_logprobs
         self.prompts: list[dict] = []
         me = self
 
@@ -220,8 +255,8 @@ class MockLlama:
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 me.prompts.append(body)
-                if me.fail:
-                    self.send_response(503)
+                if me.fail or (me.no_logprobs and "logprobs" in body):
+                    self.send_response(400 if not me.fail else 503)
                     self.end_headers()
                     return
                 sys_p, user = body["messages"][0]["content"], body["messages"][1]["content"]
@@ -238,7 +273,10 @@ class MockLlama:
                 self.end_headers()
                 pieces = [text[i:i + 3] for i in range(0, len(text), 3)]
                 for p in pieces:
-                    self.wfile.write(b"data: " + json.dumps({"choices": [{"delta": {"content": p}}]}).encode() + b"\n\n")
+                    ch = {"delta": {"content": p}}
+                    if body.get("logprobs"):
+                        ch["logprobs"] = {"content": [{"token": p, "logprob": -1.2}]}
+                    self.wfile.write(b"data: " + json.dumps({"choices": [ch]}).encode() + b"\n\n")
                 fin = {"choices": [], "usage": {"completion_tokens": len(pieces)},
                        "timings": {"predicted_per_second": me.tps, "prompt_ms": 12.0}}
                 self.wfile.write(b"data: " + json.dumps(fin).encode() + b"\n\n")
@@ -291,12 +329,12 @@ class EndToEndTest(unittest.TestCase):
         a = L.build_args(["--work", str(work), "--robo-url", robo.url, "--maru3-url", maru.url,
                           "--rounds", "1", "--lines-per-round", "4", "--decide-lines", "2",
                           "--ahead", "1", "--filler-after", "30", "--air-timeout", "10", "--drain",
-                          "--voice-note-every", "3", *extra])
+                          *extra])
         L.apply_cast(a)
         return L.Show(a)
 
     def test_opening_decides_saves_measurements_and_streams_voice_overrides(self):
-        robo = MockLlama(ROBO_LINES + ["ボクのwifiは already 遅い"], DECISION, 28.0)
+        robo = MockLlama(ROBO_LINES + ["ボクのwifiは already 遅い"], DECISION, 28.0, no_logprobs=False)
         maru = MockLlama(MARU_LINES, DECISION, 42.0)
         with tempfile.TemporaryDirectory() as d:
             work = Path(d)
@@ -319,20 +357,21 @@ class EndToEndTest(unittest.TestCase):
 
             mc_lines = [o["text"] for o in air.seen if o["role"] == "mc"]
             self.assertTrue(any(t.startswith("Qwenまっく4、あんた（关亡婆）は") for t in mc_lines), mc_lines)
-            self.assertTrue(any("毎秒28トークン" in t and "ゆっくり" in t for t in mc_lines)
-                            or any("毎秒42トークン" in t and "早口" in t for t in mc_lines), mc_lines)
             llm = [o for o in air.seen if o["kind"] == "llm" and o["role"] in ("robo", "maru3")]
             self.assertTrue(llm)
+            rnd = [o for o in llm if o["round"] == 1]
+            self.assertTrue(rnd)
+            for k in ("robo", "maru3"):
+                vals = {(o["voice_rate"], o["voice_hz_scale"], o["voice_breath_scale"]) for o in rnd if o["role"] == k}
+                self.assertEqual(len(vals), 1, (k, vals))  # ラウンド中は固定
             for o in llm:
                 self.assertEqual(o["speaker"], mc.CHAR[o["role"]])
-                self.assertIn("voice_rate", o)
-                if o["role"] == "maru3":
-                    self.assertGreater(o["voice_rate"], 1.0)
-                    self.assertGreater(o["voice_hz_scale"], 1.0)
-                else:
-                    self.assertLess(o["voice_rate"], 1.0)
                 self.assertNotIn("already", o["text"])
                 self.assertNotIn("うち", o["text"])
+            log = [json.loads(x) for x in (work / "manzai_loop.log.jsonl").read_text(encoding="utf-8").splitlines()]
+            self.assertTrue(any(e["ev"] == "voice_round" for e in log))
+            lines = [e for e in log if e["ev"] == "line"]
+            self.assertTrue(all(e.get("surprise") == 1.2 for e in lines), lines[:2])
 
             # 毎ターンのプロンプトに名前・略称・一人称・自分と相方の秒数、履歴はフルネームの名札
             turn = [p for p in maru.prompts if "次のセリフ" in p["messages"][1]["content"]]
@@ -364,7 +403,7 @@ class EndToEndTest(unittest.TestCase):
                 maru.close()
             self.assertTrue(air.seen)
             self.assertFalse(any("voice_rate" in o for o in air.seen))
-            self.assertFalse(any("トークン。せやから" in o["text"] for o in air.seen))
+            self.assertFalse(any(o["text"].startswith("今日の") for o in air.seen))
 
     def test_dropped_line_is_regenerated_and_dead_machine_gets_a_standin(self):
         robo = MockLlama(ROBO_LINES, DECISION, 28.0, fail=True)
@@ -387,6 +426,25 @@ class EndToEndTest(unittest.TestCase):
             self.assertTrue(any(e["ev"] == "line" and e.get("standin") for e in log))
             combo = json.loads((work / "manzai_combo.json").read_text(encoding="utf-8"))
             self.assertFalse(combo["measurements"]["robo"]["ok"])
+
+    def test_server_without_logprobs_is_skipped_quietly(self):
+        robo = MockLlama(ROBO_LINES, DECISION, 28.0, no_logprobs=True)
+        maru = MockLlama(MARU_LINES, DECISION, 42.0, no_logprobs=True)
+        with tempfile.TemporaryDirectory() as d:
+            work = Path(d)
+            air = FakeAir(work)
+            air.start()
+            try:
+                show = self._show(work, robo, maru)
+                show.run(rounds=1)
+            finally:
+                air.stop = True
+                air.join(2)
+                robo.close()
+                maru.close()
+            self.assertFalse(show.down)
+            self.assertFalse(show.brains["robo"].logprobs_ok)
+            self.assertTrue(any(o["kind"] == "llm" and o["role"] == "robo" for o in air.seen))
 
 
 if __name__ == "__main__":
