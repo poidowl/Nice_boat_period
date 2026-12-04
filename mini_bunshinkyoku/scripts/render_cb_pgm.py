@@ -1,19 +1,82 @@
 #!/usr/bin/env python3
-"""Render the C.B. credit block to a binary P6 PPM on stdout.
+"""Render the compact C.B. roster bar to a binary P6 PPM on stdout.
 
 stdin: one credit per line, tab-separated: name, model, 1 if that row is speaking, and an optional
-4th column (a second detail line, e.g. the machine spec during manzai).
-Each credit is two lines, "{name} C.B. 🧠" then the model, or three with the 4th column (the model line
-and then the detail line). Type starts at 32pt and will not go below 22pt.
+4th column (ignored on the bar; the machine spec lives in the spool, and the full model already
+sits on the Mac/PC subtitle). Output is a 406x48 horizontal bar (three columns): name + on/off
+mark on the first line, a short caption (quant like Q4_K_XL, or 台本) on the second.
 Background is black so the stage can treat darkness as transparent.
-On a Mac the picture is drawn with AppKit via osascript; elsewhere (offline previews, CI) Pillow with
-Noto CJK is used when it is installed. Both use the same row layout (ROW_H_2 / ROW_H_3).
+On a Mac the picture is drawn with AppKit via osascript; elsewhere (offline previews, CI) Pillow
+with Noto CJK is used when it is installed.
 """
 from __future__ import annotations
 
 import subprocess
 import sys
 import zlib
+import re
+
+BAR_W = 406
+BAR_H = 48
+_QUANT_RE = re.compile(r"(?:UD-)?((?:IQ|Q)[1-8](?:_[A-Z0-9]+)+)", re.I)
+
+
+def bar_caption(model: str, detail: str = "") -> str:
+    """Short second-line label: quant if present, otherwise 台本, otherwise a short model."""
+    for raw in (model or "", detail or ""):
+        s = " ".join(raw.split())
+        if "デ量" in s or any(ord(c) == 0x5173 for c in s):
+            return ""
+        if "台本" in s:
+            return "台本"
+        m = _QUANT_RE.search(s)
+        if m:
+            return m.group(1).upper()
+    s = " ".join((model or "").split())
+    return s[:16] if s else ""
+
+
+def _font_path() -> str | None:
+    import os
+    for p in (
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+        "/System/Library/Fonts/ヒラギノ角ゴシック W6.ttc",
+    ):
+        if os.path.exists(p):
+            return p
+    return None
+
+
+def render_pil_bar(rows: list[tuple[str, str, bool, str]]) -> bytes | None:
+    try:
+        from PIL import Image, ImageDraw, ImageFont
+    except ImportError:
+        return None
+    path = _font_path()
+    if path is None:
+        return None
+    img = Image.new("RGB", (BAR_W, BAR_H), (0, 0, 0))
+    d = ImageDraw.Draw(img)
+    name_font = ImageFont.truetype(path, 15)
+    cap_font = ImageFont.truetype(path, 11)
+    n = max(1, len(rows))
+    col_w = BAR_W / n
+    for i, (name, model, on, detail) in enumerate(rows):
+        col = (237, 242, 247) if on else (148, 163, 184)
+        mark = "\u25cf" if on else "\u25cb"
+        head = f"{name} {mark}"
+        cap = bar_caption(model, detail)
+        x0 = i * col_w
+        hw = d.textlength(head, font=name_font)
+        hx = round(x0 + (col_w - hw) / 2)
+        d.text((hx, 4), head, font=name_font, fill=col)
+        if cap:
+            cw = d.textlength(cap, font=cap_font)
+            cx = round(x0 + (col_w - cw) / 2)
+            d.text((cx, 26), cap, font=cap_font, fill=col)
+    return f"P6\n{BAR_W} {BAR_H}\n255\n".encode() + img.tobytes()
+
+
 
 W = 416
 H = 216
@@ -239,161 +302,82 @@ def render(rows: list[tuple[str, str, bool, str]]) -> bytes:
     import shutil
 
     if shutil.which("osascript") is None:
-        out = render_pil(rows)
+        out = render_pil_bar(rows)
         if out is not None:
             return out
+        raise RuntimeError("no C.B. renderer (need osascript or Pillow+Noto CJK)")
     payload = "\n".join(f"{name}\t{model}\t{1 if on else 0}\t{detail}" for name, model, on, detail in rows)
     jxa = r"""
 ObjC.import('Foundation');
 ObjC.import('AppKit');
 const args = $.NSProcessInfo.processInfo.arguments;
 const spec = ObjC.unwrap(args.objectAtIndex(5));
-const out = ObjC.unwrap(args.objectAtIndex(6));
-const W = 416;
-const rows = spec.split('\n').filter(s => s.length > 0).map(s => {
-  const p = s.split('\t');
-  return { name: p[0], model: p[1], on: p[2] === '1', detail: p[3] || '' };
+const outPath = ObjC.unwrap(args.objectAtIndex(6));
+const W = 406, H = 48;
+const rows = spec.split('\n').filter(function(s){ return s.length; }).map(function(line){
+  const p = line.split('\t');
+  return {name: p[0]||'', model: p[1]||'', on: p[2]==='1', detail: p[3]||''};
 });
-function widthOf(s, font) {
-  return $.NSString.stringWithString(s).sizeWithAttributes($({'NSFont': font})).width;
-}
-const manzai = rows.some(r => r.detail.length > 0);
-if (manzai) {
-  const MAXH = %(MAXH)d, MAXPT = %(MAXPT)d, MINPT = %(MINPT)d, GAP = %(GAP)d;
-  const lineH = sz => Math.floor((sz * 5 + 3) / 4);
-  const wrap = (text, f, room) => {
-    if (!text) return [];
-    const out = []; let cur = '';
-    for (const w of text.split(' ')) {
-      const cand = cur ? cur + ' ' + w : w;
-      if (widthOf(cand, f) <= room) { cur = cand; continue; }
-      if (!cur || widthOf(w, f) > room) return null;
-      out.push(cur); cur = w;
-    }
-    if (cur) out.push(cur);
-    if (out.length === 2) {
-      const ws = text.split(' ');
-      let bk = 1, bw = Infinity;
-      for (let k = 1; k < ws.length; k++) {
-        const m = Math.max(widthOf(ws.slice(0, k).join(' '), f), widthOf(ws.slice(k).join(' '), f));
-        if (m < bw) { bw = m; bk = k; }
-      }
-      return [ws.slice(0, bk).join(' '), ws.slice(bk).join(' ')];
-    }
-    return out;
-  };
-  let pick = null;
-  for (let sz = MAXPT; sz >= MINPT && !pick; sz -= 1) {
-    const f = $.NSFont.boldSystemFontOfSize(sz);
-    const ef = $.NSFont.fontWithNameSize('Apple Color Emoji', sz);
-    const nW = Math.max.apply(null, rows.map(r => widthOf(r.name, f)));
-    if (8 + nW + 8 + widthOf('C.B.', f) + 6 + widthOf('\u{1F9E0}', ef) + 8 > W) continue;
-    const bodies = [];
-    let ok = true;
-    for (const r of rows) {
-      const m = wrap(r.model, f, W - 16), d = wrap(r.detail, f, W - 16);
-      if (m === null || d === null) { ok = false; break; }
-      bodies.push(m.concat(d));
-    }
-    if (!ok) continue;
-    const n = rows.length + bodies.reduce((a, b) => a + b.length, 0);
-    if (n * lineH(sz) + lineH(sz) * (rows.length - 1) <= MAXH) pick = { sz, bodies };
+function caption(model, detail) {
+  function one(s) {
+    if (!s) return '';
+    if (s.indexOf('\u30c7\u91cf') >= 0) return '';
+    if (s.indexOf('\u53f0\u672c') >= 0) return '\u53f0\u672c';
+    const m = s.match(/(?:UD-)?((?:IQ|Q)[1-8](?:_[A-Z0-9]+)+)/i);
+    if (m) return m[1].toUpperCase();
+    return '';
   }
-  if (!pick) pick = { sz: MINPT, bodies: rows.map(r => [r.model].concat(r.detail ? [r.detail] : [])) };
-  const sz = pick.sz, lh = lineH(sz);
-  const f = $.NSFont.boldSystemFontOfSize(sz);
-  const ef = $.NSFont.fontWithNameSize('Apple Color Emoji', sz);
-  const H = pick.bodies.reduce((a, b) => a + (1 + b.length) * lh, 0) + lh * (rows.length - 1);
-  const rep = $.NSBitmapImageRep.alloc.initWithBitmapDataPlanesPixelsWidePixelsHighBitsPerSampleSamplesPerPixelHasAlphaIsPlanarColorSpaceNameBytesPerRowBitsPerPixel(
-    null, W, H, 8, 4, true, false, $.NSCalibratedRGBColorSpace, 0, 0
-  );
-  $.NSGraphicsContext.saveGraphicsState;
-  $.NSGraphicsContext.setCurrentContext($.NSGraphicsContext.graphicsContextWithBitmapImageRep(rep));
-  $.NSColor.blackColor.setFill;
-  $.NSBezierPath.fillRect($.NSMakeRect(0, 0, W, H));
-  const nW = Math.max.apply(null, rows.map(r => widthOf(r.name, f)));
-  const cbW = widthOf('C.B.', f);
-  let top = 0;  // distance from the picture's top edge; AppKit's y grows upward
-  rows.forEach((r, i) => {
-    const col = r.on
-      ? $.NSColor.colorWithCalibratedRedGreenBlueAlpha(0.93, 0.95, 0.97, 1)
-      : $.NSColor.colorWithCalibratedRedGreenBlueAlpha(0.58, 0.64, 0.72, 1);
-    const d = $({'NSFont': f, 'NSColor': col});
-    const yOf = k => H - top - (k + 1) * lh;  // baseline box of line k inside this entry
-    $.NSString.stringWithString(r.name).drawAtPointWithAttributes($.NSMakePoint(8 + nW - widthOf(r.name, f), yOf(0)), d);
-    $.NSString.stringWithString('C.B.').drawAtPointWithAttributes($.NSMakePoint(8 + nW + 8, yOf(0)), d);
-    $.NSString.stringWithString('\u{1F9E0}').drawAtPointWithAttributes($.NSMakePoint(8 + nW + 8 + cbW + 6, yOf(0) - 2), $({'NSFont': ef}));
-    pick.bodies[i].forEach((t, k) => {
-      $.NSString.stringWithString(t).drawAtPointWithAttributes($.NSMakePoint(8, yOf(k + 1)), d);
-    });
-    top += (1 + pick.bodies[i].length) * lh + lh;  // one blank line between entries
-  });
-  $.NSGraphicsContext.restoreGraphicsState;
-  const png = rep.representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $.NSDictionary.dictionary);
-  png.writeToFileAtomically(out, true);
-} else {
-const rowHs = rows.map(r => r.detail.length > 0 ? 100 : 72);
-const H = rowHs.reduce((a, b) => a + b, 0);
-const rep = $.NSBitmapImageRep.alloc.initWithBitmapDataPlanesPixelsWidePixelsHighBitsPerSampleSamplesPerPixelHasAlphaIsPlanarColorSpaceNameBytesPerRowBitsPerPixel(
-  null, W, H, 8, 4, true, false, $.NSCalibratedRGBColorSpace, 0, 0
-);
-$.NSGraphicsContext.saveGraphicsState;
-$.NSGraphicsContext.setCurrentContext($.NSGraphicsContext.graphicsContextWithBitmapImageRep(rep));
-$.NSColor.blackColor.setFill;
-$.NSBezierPath.fillRect($.NSMakeRect(0, 0, W, H));
-let size = 32;
-let textFont, emojiFont, nameW, cbW, emojiW, modelW;
-for (; size >= 22; size -= 1) {
-  textFont = $.NSFont.boldSystemFontOfSize(size);
-  emojiFont = $.NSFont.fontWithNameSize('Apple Color Emoji', size);
-  nameW = 0;
-  rows.forEach(r => { nameW = Math.max(nameW, widthOf(r.name, textFont)); });
-  cbW = widthOf('C.B.', textFont);
-  emojiW = widthOf('\u{1F9E0}', emojiFont);
-  modelW = Math.max.apply(null, rows.map(r => Math.max(widthOf(r.model, textFont), widthOf(r.detail, textFont))));
-  const nameLine = 8 + nameW + 8 + cbW + 6 + emojiW + 8;
-  const modelLine = 8 + modelW + 8;
-  if (nameLine <= W && modelLine <= W) break;
+  return one(model) || one(detail) || (model || '').slice(0, 16);
 }
-rows.forEach((r, i) => {
-  let rowBottom = 0;
-  for (let j = i + 1; j < rows.length; j++) { rowBottom += rowHs[j]; }
-  const three = r.detail.length > 0;
+function widthOf(t, f) {
+  const a = $.NSAttributedString.alloc.initWithStringAttributes(t, {NSFont: f});
+  return a.size.width;
+}
+const font = $.NSFont.boldSystemFontOfSize(15);
+const small = $.NSFont.systemFontOfSize(11);
+const img = $.NSImage.alloc.initWithSize({width: W, height: H});
+img.lockFocus;
+$.NSColor.blackColor.set;
+$.NSBezierPath.fillRect({x:0, y:0, width:W, height:H});
+const n = Math.max(1, rows.length);
+const colW = W / n;
+rows.forEach(function(r, i) {
   const col = r.on
-    ? $.NSColor.colorWithCalibratedRedGreenBlueAlpha(0.93, 0.95, 0.97, 1)
-    : $.NSColor.colorWithCalibratedRedGreenBlueAlpha(0.58, 0.64, 0.72, 1);
-  const d = $({'NSFont': textFont, 'NSColor': col});
-  const yName = rowBottom + (three ? 64 : 34);
-  const xName = 8 + nameW - widthOf(r.name, textFont);
-  $.NSString.stringWithString(r.name).drawAtPointWithAttributes($.NSMakePoint(xName, yName), d);
-  const xCb = 8 + nameW + 8;
-  $.NSString.stringWithString('C.B.').drawAtPointWithAttributes($.NSMakePoint(xCb, yName), d);
-  const xEmoji = xCb + cbW + 6;
-  $.NSString.stringWithString('\u{1F9E0}').drawAtPointWithAttributes(
-    $.NSMakePoint(xEmoji, yName - 2), $({'NSFont': emojiFont})
-  );
-  if (three) {
-    $.NSString.stringWithString(r.detail).drawAtPointWithAttributes($.NSMakePoint(8, rowBottom + 4), d);
+    ? $.NSColor.colorWithRedGreenBlueAlpha(237/255, 242/255, 247/255, 1)
+    : $.NSColor.colorWithRedGreenBlueAlpha(148/255, 163/255, 184/255, 1);
+  const mark = r.on ? '\u25cf' : '\u25cb';
+  const head = r.name + ' ' + mark;
+  const cap = caption(r.model, r.detail);
+  const x0 = i * colW;
+  const hx = Math.round(x0 + (colW - widthOf(head, font)) / 2);
+  const attrs = {NSFont: font, NSForegroundColor: col};
+  $.NSAttributedString.alloc.initWithStringAttributes(head, attrs).drawAtPoint({x: hx, y: 22});
+  if (cap) {
+    const cattrs = {NSFont: small, NSForegroundColor: col};
+    const cx = Math.round(x0 + (colW - widthOf(cap, small)) / 2);
+    $.NSAttributedString.alloc.initWithStringAttributes(cap, cattrs).drawAtPoint({x: cx, y: 6});
   }
-  $.NSString.stringWithString(r.model).drawAtPointWithAttributes(
-    $.NSMakePoint(8, rowBottom + (three ? 34 : 4)), d
-  );
 });
-$.NSGraphicsContext.restoreGraphicsState;
-const png = rep.representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $.NSDictionary.dictionary);
-png.writeToFileAtomically(out, true);
-}
+img.unlockFocus;
+const tiff = img.TIFFRepresentation;
+const rep = $.NSBitmapImageRep.imageRepWithData(tiff);
+const png = rep.representationUsingTypeProperties($.NSPNGFileType, null);
+png.writeToFileAtomically(outPath, true);
 """
-    jxa = jxa.replace("%(MAXH)d", str(MANZAI_MAX_H)).replace("%(MAXPT)d", str(MANZAI_MAX_PT))
-    jxa = jxa.replace("%(MINPT)d", str(MANZAI_MIN_PT)).replace("%(GAP)d", str(MANZAI_GAP))
     png_path = "/tmp/cb_credit.png"
-    subprocess.run(
-        ["osascript", "-l", "JavaScript", "-e", jxa, payload, png_path],
-        check=True,
-        capture_output=True,
-    )
-    w, h, rgb = png_rgb(open(png_path, "rb").read())
-    return f"P6\n{w} {h}\n255\n".encode() + rgb
+    try:
+        subprocess.run(
+            ["osascript", "-l", "JavaScript", "-e", jxa, payload, png_path],
+            check=True,
+            capture_output=True,
+        )
+        w, h, rgb = png_rgb(open(png_path, "rb").read())
+        return f"P6\n{w} {h}\n255\n".encode() + rgb
+    except Exception:
+        out = render_pil_bar(rows)
+        if out is not None:
+            return out
+        raise
 
 
 def main() -> None:
