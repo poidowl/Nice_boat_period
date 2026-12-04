@@ -95,6 +95,20 @@ def identity_line(me: str, meas: dict) -> str:
     return a + b + "自分と相方の名前と数字を取り違えないこと。名前（PC / Mac）はいつもはっきり区別する。"
 
 
+def identity_line_en(me: str, meas: dict) -> str:
+    """English-generation prompt: who you are, and whose numbers are whose."""
+    you, partner = meas.get(me), meas.get(OTHER[me])
+
+    def ttft(m):
+        return sec(m.get("ttft_ms")) if m and m.get("ok") else None
+
+    a = f"You are {header(me)}"
+    a += f", and your time to first token is {ttft(you)}." if ttft(you) else "."
+    b = f" Your partner is {header(OTHER[me])}"
+    b += f", and your partner's time to first token is {ttft(partner)}." if ttft(partner) else "."
+    return a + b + " Do not mix up your name or numbers with your partner's. Always keep the names PC and Mac clearly distinct."
+
+
 OTHER = {"robo": "maru3", "maru3": "robo"}
 
 

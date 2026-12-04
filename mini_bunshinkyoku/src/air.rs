@@ -96,6 +96,8 @@ pub struct Utterance {
     pub samples: Vec<i16>,
     pub overlay: Option<Arc<SubtitleOverlay>>,
     pub flash: Vec<FlashFrame>,
+    /// English flash subtitle cards for the top centre of the screen (empty = none). Same clock as `flash`.
+    pub en_flash: Vec<FlashFrame>,
     pub cue: SceneCue,
     pub brain: String,
     pub post_pad_frames: u32,
@@ -112,6 +114,15 @@ impl Utterance {
     /// True when the panda cue falls inside `[from, to)` (one frame's worth of samples).
     pub fn panda_cue_in(&self, from: usize, to: usize) -> bool {
         matches!(self.fx_panda_sample, Some(s) if s >= from && s < to)
+    }
+
+    /// English flash card to show at `cursor`: the latest one that has started (it stays up to the end of the clip).
+    pub fn en_overlay_at(&self, cursor: usize) -> Option<Arc<SubtitleOverlay>> {
+        self.en_flash
+            .iter()
+            .take_while(|f| f.start_sample <= cursor)
+            .last()
+            .map(|f| Arc::clone(&f.overlay))
     }
 
     /// Subtitle card to show at `cursor`: the latest flash frame that has started, else the static overlay.
@@ -406,6 +417,7 @@ impl AirEngine {
             loop {
                 let mut lip_now: Option<(Arc<Vec<MouthSpan>>, u32)> = None;
                 let mut panda_now = false;
+                let mut en_now: Option<Arc<SubtitleOverlay>> = None;
                 let mut starting_script = String::new();
                 let (state, speaker, mouth, cue, overlay, brain, should_stop) = {
                     let mut st = shared_bg.lock().unwrap();
@@ -470,6 +482,7 @@ impl AirEngine {
                             if frame_cursor < active.utt.samples.len() {
                                 let t_ms = (frame_cursor as u64 * 1000 / SAMPLE_RATE as u64) as u32;
                                 lip_now = Some((Arc::clone(&active.utt.mouth), t_ms));
+                                en_now = active.utt.en_overlay_at(frame_cursor);
                             }
                             let out_tup = (
                                 active.utt.state,
@@ -525,6 +538,11 @@ impl AirEngine {
                     overlay.as_deref(),
                     &brain,
                 );
+                if state != AirState::NiceBoat {
+                    if let Some(en) = en_now.as_deref() {
+                        crate::stage::draw_en_flash(&mut frame_buf, en);
+                    }
+                }
                 crate::m1_meter::note_render(render_t0.elapsed());
                 if crate::stage::left_status_on() {
                     crate::interview_status::draw(&mut frame_buf);
@@ -772,6 +790,7 @@ mod tests {
             speaker: String::new(),
             samples: vec![0; 10_000],
             overlay: None,
+            en_flash: Vec::new(),
             flash: vec![
                 FlashFrame {
                     start_sample: 2_000,
@@ -803,6 +822,7 @@ mod tests {
             speaker: String::new(),
             samples: Vec::new(),
             overlay: Some(card(7)),
+            en_flash: Vec::new(),
             flash: Vec::new(),
             cue: SceneCue::default(),
             brain: String::new(),

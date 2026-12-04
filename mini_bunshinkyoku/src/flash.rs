@@ -12,13 +12,34 @@ pub struct FlashChunk {
     pub start_ms: u32,
 }
 
-/// Stopgap for English lines, which the Japanese fuse does not inspect. Matched per word, case-insensitively.
-const ENGLISH_BLOCKLIST: &[&str] = &[
-    "fuck", "fucking", "shit", "bitch", "asshole", "cunt", "dick", "nigger", "nigga", "faggot", "fag",
-    "retard", "retarded", "nazi", "porn", "rape", "suicide", "kill",
+/// Mild English words that air with two inner letters masked (P 2026-12-04: 「二文字伏せたらええんとちゃうか」).
+/// Word-boundary, case-insensitive. Hard-ban words (rape, suicide, slurs, …) are not in this list:
+/// they trip `fuse::check_english` and NICE_BOAT the whole line before anything is drawn.
+const ENGLISH_MILD: &[&str] = &[
+    "fuck", "fucking", "shit", "bitch", "asshole", "cunt", "fag", "nazi", "kill",
 ];
 
-/// Display-ready English line from a skit tail, or `None` when it should not be shown.
+/// Mask up to two inner letters, keep the first and last (`fuck` → `f**k`, `fucking` → `f**king`, `fag` → `f*g`).
+pub fn mask_mild_word(word: &str) -> String {
+    let chars: Vec<char> = word.chars().collect();
+    let n = chars.len();
+    if n <= 2 {
+        return word.to_string();
+    }
+    let inner = (n - 2).min(2);
+    let mut out = chars;
+    for slot in out.iter_mut().skip(1).take(inner) {
+        *slot = '*';
+    }
+    out.into_iter().collect()
+}
+
+fn is_mild_word(w: &str) -> bool {
+    ENGLISH_MILD.iter().any(|b| w.eq_ignore_ascii_case(b))
+}
+
+/// Display-ready English line, or `None` when it should not be shown.
+/// Mild words are kept and masked (`What the FUCK` → `What the F**K`); Japanese script is dropped.
 pub fn english_line(raw: &str) -> Option<String> {
     let collapsed: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     if collapsed.is_empty() || collapsed.chars().count() > 120 {
@@ -27,13 +48,106 @@ pub fn english_line(raw: &str) -> Option<String> {
     if collapsed.chars().any(|c| ('\u{3040}'..='\u{30FF}').contains(&c) || ('\u{4E00}'..='\u{9FFF}').contains(&c)) {
         return None;
     }
-    let blocked = collapsed
-        .split(|c: char| !c.is_ascii_alphabetic())
-        .any(|w| ENGLISH_BLOCKLIST.iter().any(|b| w.eq_ignore_ascii_case(b)));
-    if blocked {
+    let mut out = String::with_capacity(collapsed.len());
+    let mut word = String::new();
+    for c in collapsed.chars() {
+        if c.is_ascii_alphabetic() {
+            word.push(c);
+            continue;
+        }
+        if !word.is_empty() {
+            out.push_str(&if is_mild_word(&word) { mask_mild_word(&word) } else { word.clone() });
+            word.clear();
+        }
+        out.push(c);
+    }
+    if !word.is_empty() {
+        out.push_str(&if is_mild_word(&word) { mask_mild_word(&word) } else { word });
+    }
+    Some(out)
+}
+
+/// How long the small "pop" card of a word stays up before the full-size card (kai `fcap.js`: scale .9 → 1 in 1/9 s).
+pub const EN_POP_MS: u32 = 66;
+
+/// One step of the English flash: from `start_ms` the card for `words[word]` is up (`pop` = the small first frame).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnStep {
+    pub start_ms: u32,
+    pub word: usize,
+    pub pop: bool,
+}
+
+/// English flash subtitle plan for one line: the words (flashed one at a time) and when each shows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnPlan {
+    pub words: Vec<String>,
+    pub steps: Vec<EnStep>,
+}
+
+/// kai `fcap.js` word cut: one word per flash, except that a short word (3 letters or fewer, no trailing
+/// punctuation) rides with the next one while the pair stays within 14 characters.
+pub fn en_words(text: &str) -> Vec<String> {
+    let raw: Vec<&str> = text.split_whitespace().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < raw.len() {
+        let w = raw[i];
+        let letters = w.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '*').count();
+        let ends_punct = w.ends_with(['.', '!', '?', ',', ';', ':']);
+        if letters <= 3 && !ends_punct && i + 1 < raw.len() && w.chars().count() + 1 + raw[i + 1].chars().count() <= 14 {
+            out.push(format!("{w} {}", raw[i + 1]));
+            i += 2;
+        } else {
+            out.push(w.to_string());
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Timing of the English flash, ported from kai `fcap.js` (`enStart` / `kizami` / `draw`): each word gets a share of the
+/// voice length (`.94` of it) by weight (longer words and sentence / clause ends hold longer); when the voice is long
+/// the whole sentence is flashed again, up to 3 laps at 0.17 s per weight unit; the last word stays up to the end.
+pub fn plan_en_flash(text: &str, total_ms: u32) -> Option<EnPlan> {
+    let words = en_words(text);
+    if words.is_empty() {
         return None;
     }
-    Some(collapsed)
+    let weights: Vec<f64> = words
+        .iter()
+        .map(|w| {
+            let pause = if w.ends_with(['.', '!', '?']) {
+                0.9
+            } else if w.ends_with([',', ';', ':']) {
+                0.45
+            } else {
+                0.0
+            };
+            1.0 + (w.chars().count().min(12) as f64) / 6.0 + pause
+        })
+        .collect();
+    let sum: f64 = weights.iter().sum();
+    let dur = (total_ms as f64 * 0.94).max(1200.0);
+    let one_lap = (sum * 170.0).max(300.0);
+    let laps = ((dur / one_lap).floor() as u32).clamp(1, 3);
+    let per = dur / laps as f64;
+    let mut steps: Vec<EnStep> = Vec::new();
+    for lap in 0..laps {
+        let mut acc = 0.0;
+        for (i, w) in weights.iter().enumerate() {
+            let start = (lap as f64 * per + acc / sum * per) as u32;
+            let span = (w / sum * per) as u32;
+            acc += w;
+            // a word long enough pops in small first, then settles; a very short one shows full size at once
+            let pops = span > 3 * EN_POP_MS;
+            steps.push(EnStep { start_ms: start, word: i, pop: pops });
+            if pops {
+                steps.push(EnStep { start_ms: start + EN_POP_MS, word: i, pop: false });
+            }
+        }
+    }
+    Some(EnPlan { words, steps })
 }
 
 fn is_clause_break(c: char) -> bool {
@@ -343,13 +457,58 @@ mod tests {
     }
 
     #[test]
-    fn english_line_keeps_plain_english_and_drops_blocked_or_japanese() {
+    fn en_words_pair_short_words_like_kai() {
+        assert_eq!(en_words("I am the Mac, not a PC."), vec!["I am", "the Mac,", "not a", "PC."]);
+        assert_eq!(en_words("  Honestly   no. "), vec!["Honestly", "no."]);
+        assert!(en_words("   ").is_empty());
+    }
+
+    #[test]
+    fn en_flash_spreads_the_words_over_the_voice_and_repeats_a_long_one() {
+        let p = plan_en_flash("That is a fridge, not a hat.", 4_000).unwrap();
+        assert_eq!(p.words, vec!["That", "is a", "fridge,", "not a", "hat."]);
+        // every word shows, in order, inside the voice (94 %), and the steps never go backwards
+        assert!(p.steps.windows(2).all(|w| w[0].start_ms <= w[1].start_ms));
+        assert_eq!(p.steps[0].start_ms, 0);
+        assert!(p.steps.iter().all(|s| s.start_ms < 4_000));
+        let first_lap: Vec<usize> = p.steps.iter().filter(|s| !s.pop).map(|s| s.word).take(5).collect();
+        assert_eq!(first_lap, vec![0, 1, 2, 3, 4]);
+        // each long enough word pops in small first, then the full card follows 66 ms later
+        assert!(p.steps[0].pop && !p.steps[1].pop && p.steps[1].word == 0);
+        assert_eq!(p.steps[1].start_ms, EN_POP_MS);
+        // a 4 s voice has room for two laps of this sentence (a lap is about 1.8 s at 0.17 s a weight unit)
+        assert!(p.steps.iter().filter(|s| s.word == 0 && !s.pop).count() >= 2);
+        // a short voice is one lap, and a tiny one still gets the 1.2 s floor
+        let q = plan_en_flash("Fine, whatever.", 900).unwrap();
+        assert_eq!(q.steps.iter().filter(|s| s.word == 0 && !s.pop).count(), 1);
+        assert!(plan_en_flash("", 1_000).is_none());
+    }
+
+    #[test]
+    fn mask_mild_word_keeps_first_and_last_and_stars_two_inner() {
+        assert_eq!(mask_mild_word("fuck"), "f**k");
+        assert_eq!(mask_mild_word("shit"), "s**t");
+        assert_eq!(mask_mild_word("kill"), "k**l");
+        assert_eq!(mask_mild_word("nazi"), "n**i");
+        assert_eq!(mask_mild_word("FUCK"), "F**K");
+        assert_eq!(mask_mild_word("fucking"), "f**king");
+        assert_eq!(mask_mild_word("asshole"), "a**hole");
+        assert_eq!(mask_mild_word("bitch"), "b**ch");
+        assert_eq!(mask_mild_word("fag"), "f*g");
+        assert_eq!(mask_mild_word("ab"), "ab");
+    }
+
+    #[test]
+    fn english_line_keeps_plain_english_masks_mild_words_and_drops_japanese() {
         assert_eq!(english_line("  Match   one begins. ").as_deref(), Some("Match one begins."));
         assert_eq!(english_line(""), None);
         assert_eq!(english_line("ただいま"), None);
-        assert_eq!(english_line("What the FUCK"), None);
+        assert_eq!(english_line("What the FUCK").as_deref(), Some("What the F**K"));
         assert_eq!(english_line("Skill up").as_deref(), Some("Skill up"));
-        assert_eq!(english_line("Kill count is up"), None);
+        assert_eq!(english_line("Kill count is up").as_deref(), Some("K**l count is up"));
+        assert_eq!(english_line("That fucking fridge, shit.").as_deref(), Some("That f**king fridge, s**t."));
+        // a masked word stays one flash token and is not glued to the next short word
+        assert_eq!(en_words("What the f**k, Mac."), vec!["What", "the f**k,", "Mac."]);
     }
 
     #[test]

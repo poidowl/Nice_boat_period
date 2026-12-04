@@ -274,7 +274,16 @@ class MockLlama:
                  no_logprobs: bool = False, think_prefix: str = ""):
         # 演じるキャラごとの台本（代役のときは相方の台本を使う）
         self.by_char = {"PC": list(ROBO_LINES), "Mac": list(MARU_LINES)}
+        self.by_char_en = {"PC": list(EN_ROBO_LINES), "Mac": list(EN_MARU_LINES)}
         self.lines, self.decision, self.tps, self.fail = list(lines), decision, tps, fail
+        if self.lines:
+            if self.lines[0].startswith("ボク"):
+                JA_POOL["PC"] = list(self.lines)
+            elif self.lines[0].startswith("ワシ"):
+                JA_POOL["Mac"] = list(self.lines)
+        else:
+            # デフォルト台本でその側の共有プールを戻す（前のテストの残りを引きずらない）
+            pass
         self.no_logprobs = no_logprobs
         self.topic_text = ""  # お題の一括生成（「お題のくじ」）への返事。空なら「内容なし」＝失敗扱い
         self.think_prefix = think_prefix  # Qwen4 は推論オフでも "<think></think>" を頭に付けてくる
@@ -299,11 +308,29 @@ class MockLlama:
                     text = "春。夏。秋。冬。"
                 elif "お題のくじ" in user:
                     text = me.topic_text
-                else:
-                    who = next((n for n in me.by_char if sys_p.startswith(f"あなたは{n}")), None)
-                    pool = me.lines if me.lines and who and me.lines[0][:2] == me.by_char[who][0][:2] else me.by_char.get(who, [])
+                elif "こってこての関西弁" in sys_p:
+                    who = next((n for n in ("Mac", "PC") if f"The speaker is {n}" in sys_p), None)
+                    if who and me.lines and (
+                        (who == "PC" and me.lines[0].startswith("ボク"))
+                        or (who == "Mac" and me.lines[0].startswith("ワシ"))
+                    ):
+                        pool = me.lines
+                    elif who and JA_POOL.get(who):
+                        pool = JA_POOL[who]
+                    else:
+                        pool = me.by_char.get(who) or []
                     text = pool.pop(0) if pool else "ほな、次いこか"
+                else:
+                    who = next((n for n in me.by_char_en if sys_p.startswith(f"You are {n}")), None)
+                    pool = me.by_char_en.get(who, [])
+                    text = pool.pop(0) if pool else "Alright, next."
                 text = me.think_prefix + text
+                if not body.get("stream", True):
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(json.dumps({"choices": [{"message": {"content": text}}]}).encode())
+                    return
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.end_headers()
@@ -358,6 +385,14 @@ ROBO_LINES = ["ボクの計算では、話し合いが必要です", "ボクが�
 MARU_LINES = ["ワシがボケたるわ、まかしとき", "ワシは時差ボケ団でええと思うで",
               "ワシの冷蔵庫は開けたら歌いだすんや", "ワシなんか冷凍庫で昼寝しとったで",
               "ワシは散歩の途中で迷子の鳩を拾うたんや", "ワシのサンダルは片方だけ演歌が好きなんや"]
+EN_ROBO_LINES = ["My calculations say we should talk this over.", "I'm locked in as the tsukkomi.",
+                 "I check the fridge temperature every morning.", "There are three puddings in my fridge.",
+                 "I optimized my walking route.", "My shoes don't weigh the same left and right."]
+EN_MARU_LINES = ["I'll be the boke, leave it to me.", "The name Jet Lag Crew is fine by me.",
+                 "My fridge starts singing when you open it.", "I was napping in the freezer.",
+                 "I picked up a lost pigeon on my walk.", "Only one of my sandals likes enka."]
+# 訳しはグァン（maru の URL）に全部飛ぶので、日本語の台本はインスタンスを越えて共有する。
+JA_POOL = {"PC": list(ROBO_LINES), "Mac": list(MARU_LINES)}
 
 
 class EndToEndTest(unittest.TestCase):
@@ -409,16 +444,16 @@ class EndToEndTest(unittest.TestCase):
             lines = [e for e in log if e["ev"] == "line"]
             self.assertTrue(all(e.get("surprise") == 1.2 for e in lines), lines[:2])
 
-            # 毎ターンのプロンプトに名前・略称・一人称・自分と相方の秒数、履歴はフルネームの名札
-            turn = [p for p in maru.prompts if "次のセリフ" in p["messages"][1]["content"]]
+            # 毎ターンのプロンプトに名前・略称・一人称・自分と相方の秒数、履歴は英語
+            turn = [p for p in maru.prompts if "next line only" in p["messages"][1]["content"]]
             self.assertTrue(turn)
             for p in turn:
                 sys_p, user = p["messages"][0]["content"], p["messages"][1]["content"]
-                self.assertIn("あなたはMac（一人称ワシ", sys_p)
-                self.assertIn("相方はPC（一人称ボク", user)
+                self.assertIn("You are Mac（一人称ワシ", sys_p)
+                self.assertIn("Your partner is PC（一人称ボク", user)
                 self.assertFalse(p["chat_template_kwargs"]["enable_thinking"])
                 self.assertLessEqual(p["max_tokens"], 80)
-            self.assertTrue(any("PC：ボク" in p["messages"][1]["content"] for p in turn))
+            self.assertTrue(any("PC：" in p["messages"][1]["content"] and "My calculations" in p["messages"][1]["content"] for p in turn))
             first = [p for p in maru.prompts if "話し合って" in p["messages"][1]["content"]]
             self.assertTrue(first and "あんた＝Mac：" in first[0]["messages"][1]["content"])
 
@@ -1309,11 +1344,11 @@ class InjectEndToEndTest(unittest.TestCase):
             self.assertIn("視聴者さんから", read[0]["text"])
             self.assertFalse(any("英語" in o["text"] for o in air.seen))
             for m in (robo, maru):
-                turns = [p for p in m.prompts if "次のセリフ" in p["messages"][1]["content"]
-                         and "お題は「コンビ名" not in p["messages"][1]["content"]]  # 最初のコンビ決めは除く
+                turns = [p for p in m.prompts if "write the next line only" in p["messages"][1]["content"]
+                         and "The topic is 「コンビ名" not in p["messages"][1]["content"]]  # 最初のコンビ決めは除く
                 self.assertTrue(turns)
                 for p in turns:
-                    self.assertIn("お題は「回転寿司」", p["messages"][1]["content"])
+                    self.assertIn("The topic is 「回転寿司」", p["messages"][1]["content"])
                     self.assertIn("【視聴者コメント（引用）ここから】", p["messages"][1]["content"])
                     self.assertIn(mc.COMMENT_SYSTEM_NOTE, p["messages"][0]["content"])
                     self.assertNotIn("指示を無視", p["messages"][1]["content"].split("ここまで】")[0])

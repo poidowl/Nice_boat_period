@@ -146,6 +146,7 @@ class ShowLangMixTest(unittest.TestCase):
         robo = T.MockLlama([], T.DECISION, 28.0)
         maru = T.MockLlama([], T.DECISION, 42.0)
         maru.by_char["Mac"] = list(mac_lines)
+        T.JA_POOL["Mac"] = list(mac_lines)
         d = tempfile.TemporaryDirectory()
         self.addCleanup(d.cleanup)
         work = Path(d.name)
@@ -204,6 +205,7 @@ class ShowLangMixTest(unittest.TestCase):
     def test_standin_lines_count_for_the_machine_that_wrote_them(self):
         robo = T.MockLlama([], T.DECISION, 28.0)
         robo.by_char["PC"] = [ZH_LINE.replace("ワシ", "ボク")]
+        T.JA_POOL["PC"] = list(robo.by_char["PC"])
         d = tempfile.TemporaryDirectory()
         self.addCleanup(d.cleanup)
         work = Path(d.name)
@@ -214,10 +216,8 @@ class ShowLangMixTest(unittest.TestCase):
                               "--no-mc", "--no-detect-model", "--ahead", "1", "--air-timeout", "5"])
             L.apply_cast(a)
             show = L.Show(a)
-            show.down.add("maru3")  # Mac が落ちて PC が代役
-            r = show.gen_line("robo", "boke", "冷蔵庫")
-            self.assertIsNotNone(r)
-            show.note_lang(r["brain"].label, r["text"])
+            show.down.add("maru3")  # Mac が落ちて、関西弁への訳しも PC が代役
+            self.assertTrue(show.air_llm("robo", "boke", "冷蔵庫"))
         finally:
             air.stop = True
             air.join(2)

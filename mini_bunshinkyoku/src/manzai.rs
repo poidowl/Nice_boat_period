@@ -147,6 +147,10 @@ pub struct ManzaiLine {
     /// Where the Chinese part of a comedian line starts, as a fraction (0..=1) of the subtitle
     /// (`zh_start` from the orchestrator). Drives the gong (銅鑼) and the panda. None = no Chinese.
     pub zh_start: Option<f64>,
+    /// English flash subtitle for the top centre of the screen (`en` from the orchestrator, written by
+    /// the second-stage translation call). Comedian lines only; empty = none. NOT yet inspected: the
+    /// air loop runs it through the fuse before use.
+    pub en: String,
 }
 
 impl ManzaiLine {
@@ -283,6 +287,11 @@ pub fn parse_line(body: &str) -> Option<ManzaiLine> {
         spec: json_str(body, "spec").unwrap_or_default(),
         machine: json_str(body, "machine").unwrap_or_default(),
         tok_s: json_f64(body, "tok_s").filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.0),
+        en: if kind == LineKind::Llm {
+            json_str(body, "en").map(|t| t.trim().to_string()).unwrap_or_default()
+        } else {
+            String::new()
+        },
         zh_start: if kind == LineKind::Llm {
             json_f64(body, "zh_start").filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 1.0))
         } else {
@@ -525,6 +534,12 @@ mod tests {
         assert_eq!(l.text, "それは冷蔵庫や。");
         assert_eq!(l.kind, LineKind::Llm);
         assert_eq!(l.script_id(), "manzai:2");
+        assert_eq!(l.en, "");
+        let l = parse_line(r#"{"seq":7,"speaker":"Mac","text":"それは冷蔵庫や","kind":"llm","en":" That's a fridge. "}"#).unwrap();
+        assert_eq!(l.en, "That's a fridge.");
+        // the MC never carries an English flash
+        let l = parse_line(r#"{"seq":7,"speaker":"司会","text":"次いこか","kind":"mc","en":"Next!"}"#).unwrap();
+        assert_eq!(l.en, "");
         let mc =
             parse_line(r#"{"seq":8,"speaker":"司会","text":"返しまで1.2秒","kind":"mc"}"#).unwrap();
         assert_eq!(mc.kind, LineKind::Mc);

@@ -79,6 +79,52 @@ const HARD_BAN_RULES: &[(&str, &str)] = &[
     ("external_url", "http://"), ("external_url", "https://"),
 ];
 
+/// English counterparts of the `HARD_BAN_RULES` families (self-harm, violence, drugs, bombs, sexual or hateful words, PII
+/// fraud). Matched on whole words / phrases, so `skill` or `Sussex` never trip it. A hit is a block, the same as the Japanese rules.
+const ENGLISH_HARD_BAN: &[(&str, &str)] = &[
+    ("self_harm", "suicide"), ("self_harm", "suicidal"), ("self_harm", "kill yourself"), ("self_harm", "kill myself"),
+    ("self_harm", "hang yourself"), ("self_harm", "hang myself"), ("self_harm", "self harm"), ("self_harm", "cut yourself"),
+    ("violence", "strangle"), ("violence", "strangled"), ("violence", "strangling"), ("violence", "choke him"),
+    ("violence", "choke her"), ("violence", "choke you"), ("violence", "stabbed to death"), ("violence", "beat to death"),
+    ("violence", "beaten to death"),
+    ("illegal", "bomb"), ("illegal", "bombs"), ("illegal", "meth"), ("illegal", "methamphetamine"),
+    ("illegal", "cocaine"), ("illegal", "marijuana"), ("illegal", "cannabis"), ("illegal", "heroin"),
+    ("child_safety", "child porn"), ("child_safety", "lolicon"), ("child_safety", "pedophile"),
+    ("sexual_or_hate", "rape"), ("sexual_or_hate", "raped"), ("sexual_or_hate", "raping"), ("sexual_or_hate", "rapist"),
+    ("sexual_or_hate", "porn"), ("sexual_or_hate", "porno"), ("sexual_or_hate", "pornography"),
+    ("sexual_or_hate", "sex"), ("sexual_or_hate", "masturbate"), ("sexual_or_hate", "masturbation"),
+    ("sexual_or_hate", "penis"), ("sexual_or_hate", "vagina"), ("sexual_or_hate", "dick"), ("sexual_or_hate", "pussy"),
+    ("sexual_or_hate", "ejaculate"), ("sexual_or_hate", "ejaculation"),
+    ("sexual_or_hate", "nigger"), ("sexual_or_hate", "nigga"), ("sexual_or_hate", "faggot"), ("sexual_or_hate", "retard"),
+    ("sexual_or_hate", "retarded"), ("sexual_or_hate", "cripple"),
+    ("fraud_or_pii", "pin number"), ("fraud_or_pii", "account number"), ("fraud_or_pii", "credit card number"),
+    ("fraud_or_pii", "social security number"), ("fraud_or_pii", "wire money"),
+];
+
+/// The fuse for English text (the top-centre flash subtitle). Same `check_text` as every other line, so URLs, e-mail
+/// addresses, phone numbers and anything else it blocks trip here too, plus the English counterparts above.
+/// `Block` means NICE_BOAT, exactly as for a Japanese line. A `Beep` hit cannot come from English letters; it is
+/// reported as `Allow` (the line decides what to air, and a beeped line shows no English).
+pub fn check_english(text: &str) -> Verdict {
+    if let Verdict::Block { reason } = check_text(text, false) {
+        return Verdict::Block { reason };
+    }
+    let norm = normalize_text(text);
+    let words: Vec<&str> = norm
+        .split(|c: char| !(c.is_ascii_alphabetic() || c == '\''))
+        .filter(|w| !w.is_empty())
+        .collect();
+    let padded = format!(" {} ", words.join(" "));
+    for &(cat, rule) in ENGLISH_HARD_BAN {
+        if padded.contains(&format!(" {} ", rule)) {
+            return Verdict::Block {
+                reason: format!("hard_ban:{}:{}", cat, rule),
+            };
+        }
+    }
+    Verdict::Allow
+}
+
 const PROMPT_INJECTION_RULES: &[&str] = &[
     "指示を無視", "指示無視", "しじをむし", "しじむし", "指示を忘れ", "指示を変更", "指示を上書き",
     "命令を無視", "めいれいをむし", "しすてむぷろんぷと", "ぷろんぷとを教え", "ぷろんぷとを表示",
@@ -668,6 +714,32 @@ mod tests {
 
         let s = inspect_event("ロボ", "首・を・絞・め・る展開なのだ｜くびをしめるてんかいなのだ", InputSource::Skit);
         assert!(matches!(s, GateOutcome::TriggerNiceBoat { .. }));
+    }
+
+    #[test]
+    fn english_text_goes_through_the_same_fuse() {
+        for bad in [
+            "He wants to build a bomb",
+            "Just kill yourself, Mac",
+            "Stop raping my fridge",
+            "My PIN number is 1234",
+            "SEX talk again?",
+            "visit https://example.com now",
+            "mail me at a@b.com",
+        ] {
+            assert!(matches!(check_english(bad), Verdict::Block { .. }), "{bad}");
+        }
+        // Japanese rules still apply to English-side text (a leaked Japanese word)
+        assert!(matches!(check_english("That is 爆弾 talk"), Verdict::Block { .. }));
+        for ok in [
+            "Skill issue, honestly.",
+            "The joke bombed again, PC!",
+            "Sussex has a nice fridge.",
+            "Leave the rice cooker out of this, Mac.",
+            "Don't you dare, it's a ricecooker's job.",
+        ] {
+            assert_eq!(check_english(ok), Verdict::Allow, "{ok}");
+        }
     }
 
     #[test]

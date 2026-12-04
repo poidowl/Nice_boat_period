@@ -2426,6 +2426,29 @@ fn cb_picture(rows: &[CbRow]) -> Option<std::sync::Arc<SubtitleOverlay>> {
     Some(overlay)
 }
 
+/// Top of the English flash subtitle plate. It sits just under the LIVE / theme pills (y 18..50) and above the actors.
+pub const EN_FLASH_Y: i32 = 56;
+const EN_FLASH_RADIUS: i32 = 14;
+
+/// English flash subtitle at the top centre: the word card (bright text on black, keyed) on a dark rounded plate
+/// (kai `fcap.js`: `rgba(18,28,22,.82)`). The card is `render_sub_pgm.py --enflash`'s size, centred on the stream's
+/// vertical-crop column so it also fits the short-form crop.
+pub fn draw_en_flash(buf: &mut [u8], card: &SubtitleOverlay) {
+    let (w, h) = (card.width as i32, card.height as i32);
+    let x0 = CROP_CENTRE_X - w / 2;
+    for dy in 0..h {
+        let edge = dy.min(h - 1 - dy);
+        let inset = if edge < EN_FLASH_RADIUS {
+            let k = (EN_FLASH_RADIUS - edge) as f32;
+            EN_FLASH_RADIUS - ((EN_FLASH_RADIUS * EN_FLASH_RADIUS) as f32 - k * k).max(0.0).sqrt().round() as i32
+        } else {
+            0
+        };
+        fill_rect(buf, x0 + inset, EN_FLASH_Y + dy, w - 2 * inset, 1, [18, 28, 22], 210);
+    }
+    blit_keyed(buf, card, x0, EN_FLASH_Y);
+}
+
 fn blit_keyed(buf: &mut [u8], overlay: &SubtitleOverlay, x0: i32, y0: i32) {
     for y in 0..overlay.height {
         for x in 0..overlay.width {
@@ -3596,5 +3619,25 @@ mod frame_cost_t24 {
             total += t0.elapsed();
         }
         println!("STAGE_FRAME_MS {spk} {:.3}", total.as_secs_f64() * 1000.0 / n as f64);
+    }
+    #[test]
+    fn english_flash_plate_sits_top_centre_and_stays_off_everything_else() {
+        let card = SubtitleOverlay { width: 396, height: 92, rgb: vec![0; 396 * 92 * 3] };
+        let mut buf = vec![0u8; WIDTH * HEIGHT * 3];
+        draw_en_flash(&mut buf, &card);
+        let at = |x: i32, y: i32| buf[((y as usize) * WIDTH + x as usize) * 3 + 1];
+        assert!(at(CROP_CENTRE_X, EN_FLASH_Y + 46) > 0, "plate centre is drawn");
+        assert_eq!(at(CROP_CENTRE_X - 198, EN_FLASH_Y), 0, "corner is rounded off");
+        assert_eq!(at(CROP_CENTRE_X, EN_FLASH_Y - 1), 0, "nothing above the plate");
+        assert_eq!(at(CROP_CENTRE_X, EN_FLASH_Y + 92), 0, "nothing below the plate");
+        assert_eq!(at(CROP_CENTRE_X - 200, EN_FLASH_Y + 46), 0, "nothing left of the plate");
+        // a lit word pixel is blended over the plate
+        let mut lit = card.clone();
+        let s = (46 * 396 + 198) * 3;
+        lit.rgb[s..s + 3].copy_from_slice(&[255, 230, 128]);
+        let mut buf2 = vec![0u8; WIDTH * HEIGHT * 3];
+        draw_en_flash(&mut buf2, &lit);
+        let i = ((EN_FLASH_Y as usize + 46) * WIDTH + CROP_CENTRE_X as usize) * 3;
+        assert!(buf2[i] > buf[i] + 100);
     }
 }

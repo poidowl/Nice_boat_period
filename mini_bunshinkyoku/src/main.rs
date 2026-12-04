@@ -34,7 +34,7 @@ use mini_bunshinkyoku::factcheck::{
     FactStatus, MeasurementBank,
 };
 use mini_bunshinkyoku::fuse::{
-    check_text, inspect_event, AirState, GateOutcome, InputSource, Verdict,
+    check_english, check_text, inspect_event, AirState, GateOutcome, InputSource, Verdict,
 };
 use mini_bunshinkyoku::jsonl_io::{cap_jsonl_keep_tail, read_jsonl_tail_with_backup};
 use mini_bunshinkyoku::kuda::{synth_utterance_timed, VoiceBank};
@@ -395,6 +395,8 @@ struct UtteranceMeta {
     fact_status: FactStatus,
     measured_ts: u64,
     english: String,
+    /// English flash subtitle for the top centre (manzai lines; written by the orchestrator's translation call).
+    manzai_en: String,
     /// Identity of the on-air 台本 this line belongs to (see nukumi_outfit::script_id_for).
     script_id: String,
     /// Manzai spool sequence number (0 = not a manzai line). Drives `manzai_ack.jsonl`.
@@ -419,6 +421,7 @@ impl UtteranceMeta {
             fact_status: FactStatus::None,
             measured_ts: 0,
             english: String::new(),
+            manzai_en: String::new(),
             script_id: String::new(),
             manzai_seq: 0,
             manzai_brain: String::new(),
@@ -1745,6 +1748,7 @@ fn synth_utterance(
     brain: &str,
     voice_override: Option<mini_bunshinkyoku::manzai::VoiceOverride>,
     zh_start: Option<f64>,
+    en_flash_text: &str,
 ) -> Result<Utterance, String> {
     let mut opts = voices.options_for_with_gene(speaker, &cue.gene_spec);
     if let Some(v) = voice_override {
@@ -1832,6 +1836,12 @@ fn synth_utterance(
     } else {
         None
     };
+    // English flash at the top centre. A beeped line shows none (the English would spell out the masked word).
+    let en_flash = if state == AirState::Live {
+        render_en_flash_frames(scripts_dir, work_dir, en_flash_text, total_ms, sr)
+    } else {
+        Vec::new()
+    };
 
     Ok(Utterance {
         air_id,
@@ -1840,6 +1850,7 @@ fn synth_utterance(
         samples,
         overlay,
         flash: flash_frames,
+        en_flash,
         cue,
         brain: brain.to_string(),
         post_pad_frames: 6,
@@ -1894,6 +1905,64 @@ fn render_flash_frames(
     };
     let _ = fs::remove_dir_all(&dir);
     frames
+}
+
+/// Cards for the English flash at the top centre (`render_sub_pgm.py --enflash`): one card per distinct (word, pop),
+/// shared by every lap. Empty when there is no usable English or the renderer cannot draw it (the line airs without).
+fn render_en_flash_frames(
+    scripts_dir: &Path,
+    work_dir: &Path,
+    english: &str,
+    total_ms: u32,
+    sr: u32,
+) -> Vec<FlashFrame> {
+    let Some(text) = flash::english_line(english) else {
+        return Vec::new();
+    };
+    let Some(plan) = flash::plan_en_flash(&text, total_ms) else {
+        return Vec::new();
+    };
+    let mut cards: Vec<(usize, bool)> = Vec::new();
+    for st in &plan.steps {
+        if !cards.contains(&(st.word, st.pop)) {
+            cards.push((st.word, st.pop));
+        }
+    }
+    let dir = work_dir.join("flash_en");
+    let _ = fs::remove_dir_all(&dir);
+    if fs::create_dir_all(&dir).is_err() {
+        return Vec::new();
+    }
+    let mut cmd = Command::new("python3");
+    cmd.arg(scripts_dir.join("render_sub_pgm.py")).arg("--enflash").arg(&dir);
+    for &(w, pop) in &cards {
+        cmd.arg(&plan.words[w]).arg(if pop { "1" } else { "0" });
+    }
+    let ok = cmd.status().map(|s| s.success()).unwrap_or(false);
+    let overlays: Option<Vec<Arc<SubtitleOverlay>>> = if ok {
+        (0..cards.len())
+            .map(|i| {
+                let bytes = fs::read(dir.join(format!("{:04}.ppm", i))).ok()?;
+                Some(Arc::new(SubtitleOverlay::from_pnm_bytes(&bytes)?))
+            })
+            .collect()
+    } else {
+        None
+    };
+    let _ = fs::remove_dir_all(&dir);
+    let Some(overlays) = overlays else {
+        return Vec::new();
+    };
+    plan.steps
+        .iter()
+        .filter_map(|st| {
+            let i = cards.iter().position(|&c| c == (st.word, st.pop))?;
+            Some(FlashFrame {
+                start_sample: (st.start_ms as u64 * sr as u64 / 1000) as usize,
+                overlay: Arc::clone(&overlays[i]),
+            })
+        })
+        .collect()
 }
 
 /// Cards for the Chinese-hold subtitle (`render_sub_pgm.py --hold`), one per step.
@@ -2235,6 +2304,20 @@ fn cast_name_masks(line: &str) -> Vec<(String, String)> {
         .enumerate()
         .map(|(i, n)| (n, char::from_u32(0xE000 + i as u32).unwrap_or('\u{E000}').to_string()))
         .collect()
+}
+
+/// A line that would air is only as clean as its English too: if any of the English texts (the skit tail shown in
+/// the card, the top-centre flash) trips the fuse, the whole line becomes a NICE_BOAT trigger. No path is exempt.
+fn english_through_fuse(outcome: GateOutcome, english: &[&str]) -> GateOutcome {
+    if !matches!(outcome, GateOutcome::Speak { .. }) {
+        return outcome;
+    }
+    for en in english.iter().filter(|e| !e.trim().is_empty()) {
+        if let Verdict::Block { reason } = check_english(en) {
+            return GateOutcome::TriggerNiceBoat { reason: format!("english:{reason}") };
+        }
+    }
+    outcome
 }
 
 fn gate_and_factcheck_utterance(
@@ -2608,6 +2691,7 @@ fn main() {
                         meta.manzai_seq = ml.seq;
                         meta.manzai_brain = ml.brain.clone();
                         meta.manzai_zh_start = ml.zh_start;
+                        meta.manzai_en = ml.en.clone();
                         mini_bunshinkyoku::stage::cb_manzai_note(
                             &ml.role,
                             &ml.speaker,
@@ -2726,7 +2810,9 @@ fn main() {
                     );
                     meta.fact_status = checked.fact_status;
                     meta.measured_ts = checked.measured_ts;
-                    match checked.outcome {
+                    // The English side texts go through the same fuse: a block is NICE_BOAT like any line.
+                    let outcome = english_through_fuse(checked.outcome, &[&meta.english, &meta.manzai_en]);
+                    match outcome {
                         GateOutcome::SilentDrop { reason } => {
                             eprintln!("[fuse] dropped line: {}", reason);
                             if meta.manzai_seq > 0 {
@@ -2817,6 +2903,7 @@ fn main() {
                                 },
                                 meta.manzai_voice,
                                 meta.manzai_zh_start,
+                                &meta.manzai_en,
                             ) {
                                 Ok(mut utt) => {
                                     utt.script_id = meta.script_id.clone();
@@ -2944,6 +3031,64 @@ mod tests {
     }
 
     #[test]
+    fn english_flash_text_trips_nice_boat_like_any_line() {
+        let bank = MeasurementBank::new();
+        let line = "ワシの冷蔵庫は静かやで";
+        let speak = || gate_and_factcheck_utterance("丸三つ", line, InputSource::Skit, "manzai_llm", &bank).outcome;
+        assert!(matches!(speak(), GateOutcome::Speak { .. }));
+        // clean English (or none) leaves the line alone
+        assert!(matches!(english_through_fuse(speak(), &["", "My fridge is quiet."]), GateOutcome::Speak { .. }));
+        // a banned English word anywhere (the manzai flash or the skit-tail English) is NICE_BOAT
+        for en in ["Time to build a bomb, Mac", "Honestly, kill yourself"] {
+            for slot in 0..2 {
+                let mut t = ["", ""];
+                t[slot] = en;
+                match english_through_fuse(speak(), &t) {
+                    GateOutcome::TriggerNiceBoat { reason } => assert!(reason.starts_with("english:hard_ban:"), "{reason}"),
+                    other => panic!("{en}: {other:?}"),
+                }
+            }
+        }
+        // mild words (fuck / shit / kill / nazi) are masked on the card, they do not NICE_BOAT
+        assert!(matches!(english_through_fuse(speak(), &["What the fuck, Mac"]), GateOutcome::Speak { .. }));
+        assert!(matches!(english_through_fuse(speak(), &["Kill count is up"]), GateOutcome::Speak { .. }));
+        // a line the fuse already dropped or tripped is left as it is
+        let dropped = GateOutcome::SilentDrop { reason: "x".into() };
+        assert!(matches!(english_through_fuse(dropped, &["bomb"]), GateOutcome::SilentDrop { .. }));
+    }
+
+    #[test]
+    fn english_flash_cards_follow_the_plan_when_the_renderer_can_draw() {
+        let tmp = std::env::temp_dir().join(format!("en_flash_ut_{}", process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let scripts = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts");
+        let sr = 24_000u32;
+        let frames = render_en_flash_frames(&scripts, &tmp, "That is a fridge, not a hat.", 4_000, sr);
+        let none = render_en_flash_frames(&scripts, &tmp, "ただいま", 4_000, sr);
+        let mild = render_en_flash_frames(&scripts, &tmp, "What the fuck", 4_000, sr);
+        let _ = fs::remove_dir_all(&tmp);
+        assert!(none.is_empty(), "Japanese shows no English flash");
+        if frames.is_empty() {
+            eprintln!("skipped: render_sub_pgm.py --enflash needs Pillow and a font here");
+            return;
+        }
+        let plan = flash::plan_en_flash("That is a fridge, not a hat.", 4_000).unwrap();
+        assert_eq!(frames.len(), plan.steps.len());
+        assert!(frames.windows(2).all(|w| w[0].start_sample <= w[1].start_sample));
+        // the pop card and the full card of one word are different pictures; the second lap reuses the first lap's card
+        assert!(!Arc::ptr_eq(&frames[0].overlay, &frames[1].overlay));
+        let again = plan.steps.iter().position(|s| s.word == 0 && !s.pop && s.start_ms > 1_000).unwrap();
+        assert!(Arc::ptr_eq(&frames[1].overlay, &frames[again].overlay));
+        assert!(!mild.is_empty(), "mild words air with two letters masked, they do not hide the line");
+        let mild_plan = flash::plan_en_flash(flash::english_line("What the fuck").unwrap().as_str(), 4_000).unwrap();
+        assert!(mild_plan.words.iter().any(|w| w.contains("f**k") || w.contains("F**K")), "{:?}", mild_plan.words);
+        assert_eq!(mild.len(), mild_plan.steps.len());
+        let (w, h) = (frames[0].overlay.width, frames[0].overlay.height);
+        assert!(w <= 405 && h > 40, "the card fits the 405 px vertical crop: {w}x{h}");
+    }
+
+    #[test]
     fn gong_lands_on_the_mora_at_the_chinese_fraction_and_the_panda_follows() {
         let sr = 24_000u32;
         let mut pcm = vec![0i16; 48_000]; // 2.0 s of silence
@@ -2993,6 +3138,7 @@ mod tests {
             samples: vec![0; 4 * sr as usize],
             overlay: None,
             flash: frames,
+            en_flash: Vec::new(),
             cue: SceneCue::default(),
             brain: String::new(),
             post_pad_frames: 6,

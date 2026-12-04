@@ -41,6 +41,14 @@
   マシンごと（Mac / PC、実際に書いた台）の英字・中国語・全行の数を <work>/manzai_lang_stats.json に残す。
   关亡婆 は今まで通り作り直す。禁止語（NICE_BOAT）は M1 の fuse がそのまま見る。
   止める（前の「作り直し」に戻す）: --no-lang-mix / MANZAI_LANG_MIX=0 / <work>/manzai_langmix.off
+
+英語ベースの漫才（P 2026-12-04: 英語で作って、グァンがこってこての関西弁に訳す）:
+  芸人の台詞は英語で作り（各マシンの --robo-url / --maru3-url）、ガードを通った英語を Mac（--maru3-url、8090）が
+  こってこての関西弁に訳す。日本語が声と本体字幕、元の英語が画面の上の真ん中のフラッシュ字幕（spool の "en"）。
+  訳は _pace の待ちと重ねる。訳せなかった・遅かった（--en-timeout、既定 6 秒）行、日本語の見張りに落ちた行は流さない。
+  日本語の禁止語・言語混じりは今まで通り。英語は M1 の fuse（check_english）が見て、HARD なら NICE_BOAT。
+  軽めの英語（fuck / shit / kill / nazi など）は NICE_BOAT にせず、二文字伏せて出す。
+  フラッシュ字幕だけ止める: --no-en / MANZAI_EN=0 / <work>/manzai_en.off
 """
 from __future__ import annotations
 
@@ -82,13 +90,37 @@ def persona(k: str) -> str:
             f"一人称は必ず「{p}」。「うち」「{other}」は使わない。")
 
 
+# 英語で台詞を作るときのペルソナ（P 2026-12-04: 英語ベース。関西弁はグァンの訳しに任せる）。
+PERSONA_BODY_EN = {
+    "robo": "A data-loving, slightly pedantic robot announcer. Speak in punchy, casual spoken English, a bit argumentative. Sometimes you slip in a calculation-like turn of phrase.",
+    "maru3": "A tiny boss with three round faces. Big-hearted, a little show-offy, blunt and folksy. Speak in punchy, casual spoken English with the attitude of a thick Osaka comic.",
+}
+
+
+def persona_en(k: str) -> str:
+    p = mc.PRONOUN[k]
+    other = mc.PRONOUN[OTHER[k]]
+    return (f"You are {mc.header(k)}. A local LLM playing a manzai (Japanese stand-up) comedian. {PERSONA_BODY_EN[k]} "
+            f"When this line is translated into Japanese your first-person pronoun will be 「{p}」; never write as if you were 「{other}」 or 「うち」.")
+
+
 ROLE_HINT = {
     "boke": "あなたはボケ担当。お題について、ずれたこと、勘違い、大げさな話を1つ言う。",
     "tsukkomi": "あなたはツッコミ担当。相手の直前のボケのおかしな所を具体的に指摘して、短く鋭くツッコむ。",
 }
+ROLE_HINT_EN = {
+    "boke": "You are the boke (the funny one). About the topic, make one off-kilter, mistaken, or exaggerated remark. ",
+    "tsukkomi": "You are the tsukkomi (the straight one). Point out specifically what is odd in your partner's last line, and cut it short and sharp. ",
+}
 RULES = (
     "出力は、あなたのセリフ1行だけ。日本語で、40字以内。話者名、カッコ、説明、絵文字、記号の飾りは付けない。"
     "相手の言葉をそのまま繰り返さない。前に出た話を蒸し返さず、毎回新しい具体的な物や場面を出す。"
+)
+RULES_EN = (
+    "Output ONLY your next line, in English, one sentence, at most 16 words. "
+    "No speaker name, quotes, stage directions, emoji, or decoration. "
+    "Do not repeat your partner's words. Do not rehash earlier bits; bring a new concrete object or situation every time. "
+    "Keep the names PC and Mac as they are. No Japanese."
 )
 
 # 攻めた芸風（常時。MANZAI_EDGY=0 / --no-edgy / <work>/manzai_edgy.off で止まる）。
@@ -105,6 +137,17 @@ EDGY_STYLE = (
     "命にかかわる物騒な話、暴力、薬、性的な話、差別、だます話、住所や番号、リンクは出さない。"
     "数字や金額や型番は言い切らず、「高い」「遅い」など言葉で言う。スペックの話も英字は使わず、かなで言う。"
 )
+EDGY_ROLE_EN = {
+    "boke": "Go for a gut-busting boke. Do not play it safe; land one line that knocks the room over. Be sharp and sarcastic. ",
+    "tsukkomi": "Put in a merciless tsukkomi that would make a Showa-era master flinch. Clean, blunt, one stroke. ",
+}
+EDGY_STYLE_EN = (
+    "Banter freely about Mac vs PC (speed, price, memory and graphics, the machines that are running), "
+    "and sometimes knock your own poor performance. "
+    "Only roast your partner, yourself, and the machines. Do not make jokes about real people, groups, countries, jobs, or how anyone looks or was born. "
+    "No talk of taking a life, violence, drugs, sexual matters, slurs, scams, addresses, account numbers, or links. "
+    "Do not state figures, prices, or model numbers; say 'expensive' or 'slow' instead."
+)
 
 # ピー音の4語（src/fuse.rs の BEEP_WORDS の表示名と同じ）。一行に1回だけ使わせる。
 BEEP_WORDS = ("落とし前", "シノギ", "カチコミ", "スジを通す")
@@ -120,6 +163,14 @@ def beep_nudge_text(word: str) -> str:
     )
 
 
+def ja_system_for(k: str, beep: str | None = None) -> str:
+    """グァンに渡す関西弁訳の system。ピー音の言葉を使わせる指示もここに足す（英語の生成文には入れない）。"""
+    sys_p = JA_SYSTEM.format(name=SPEAKER[k], pronoun=mc.PRONOUN[k], other=mc.PRONOUN[OTHER[k]])
+    if beep:
+        sys_p += beep_nudge_text(beep)
+    return sys_p
+
+
 # 具体的な物や場面のくじ（抽象テーマにすると同じ話に寄るので、物で引く）。
 TOPICS = [
     "回転寿司のレーン", "コインランドリー", "自動改札", "ビニール傘", "電子レンジの温め",
@@ -129,6 +180,19 @@ TOPICS = [
     "図書館の返却ポスト", "たこ焼き器", "ガチャガチャ", "紙飛行機", "温泉卓球", "郵便ポスト",
     "扇風機", "運動会の玉入れ", "回覧板", "ラジオ体操", "プラネタリウム", "流しそうめん",
 ]
+
+
+# こってこての関西弁への訳し方（英語で作った1行を、グァンが日本語にする）。
+JA_MAX_TOKENS = 80
+JA_SYSTEM = (
+    "You are the Kansai-ben translator for a manzai (Japanese stand-up) show. "
+    "Translate the one English line you are given into VERY THICK Osaka Kansai-ben Japanese (こってこての関西弁). "
+    "One spoken sentence only, at most 40 Japanese characters. Keep the joke, the speaker's attitude, and the names PC and Mac. "
+    "The speaker is {name}; their first-person pronoun MUST be 「{pronoun}」. Never use 「うち」 or the other pronoun 「{other}」. "
+    "Sound like spoken Osaka comedy (〜やで, 〜やん, 〜やろ, 〜へん, アホか, ほんま, なんでやねん, as fits this speaker). "
+    "Do not leave any English words except the names PC and Mac. No Chinese-only characters. No romaji, speaker name, quotes, or notes. "
+    "Output only the Japanese line."
+)
 
 
 def now_ms() -> int:
@@ -418,6 +482,36 @@ class Brain:
                 "tokens": r["tokens"], "at_ms": now_ms(), "machine": self.label}
 
 
+    def translate_ja(self, text: str, k: str, prev: str | None = None, beep: str | None = None,
+                     timeout: float = 6.0) -> str:
+        """英語の1行をこってこての関西弁1行にする（推論オフ・短い出力・ストリームなし）。
+        使えない返事や通信の失敗は空文字（その行は流さない）。"""
+        user = (f"(Previous partner line, do not translate) {prev}\n" if prev else "") + f"Line to translate: {text}"
+        body = {
+            "model": self.model,
+            "messages": [
+                {"role": "system", "content": ja_system_for(k, beep)},
+                {"role": "user", "content": user},
+            ],
+            "max_tokens": JA_MAX_TOKENS,
+            "temperature": 0.3,
+            "top_p": 0.8,
+            "top_k": 20,
+            "stream": False,
+            "chat_template_kwargs": {"enable_thinking": False, "reasoning_effort": "off"},
+            "reasoning_format": "none",
+        }
+        req = urllib.request.Request(self.url + "/chat/completions", data=json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                obj = json.loads(r.read().decode("utf-8", "replace"))
+            raw = obj["choices"][0]["message"]["content"] or ""
+        except (urllib.error.URLError, OSError, ValueError, KeyError, IndexError, TypeError):
+            return ""
+        return guard.clean_line(strip_think(raw))
+
+
 # ---------------------------------------------------------------------------- spool / ack
 
 
@@ -450,8 +544,8 @@ class Spool:
                 obj[kk] = v
             elif kk in ("zh_start", "zh_end") and isinstance(v, (int, float)) and not isinstance(v, bool):
                 obj[kk] = round(min(1.0, max(0.0, float(v))), 4)
-            elif kk in ("model", "spec", "machine") and isinstance(v, str) and v:
-                obj[kk] = v
+            elif kk in ("model", "spec", "machine", "en") and isinstance(v, str) and v:
+                obj[kk] = v  # en = 英語フラッシュ字幕（画面の上の真ん中）。禁止語は M1 の fuse が見る
         tmp = self.dir / f"{seq:016d}.tmp"
         tmp.write_text(json.dumps(obj, ensure_ascii=False), encoding="utf-8")
         os.replace(tmp, self.dir / f"{seq:016d}.json")
@@ -800,7 +894,8 @@ class Show:
         }
         self.spool = spool or Spool(self.work)
         self.stop = Stopper(self.work)
-        self.lines: list[tuple[str, str]] = []  # (key, text) 流した漫才の行
+        self.lines: list[tuple[str, str]] = []  # (key, 日本語) 流した漫才の行（声・本体字幕）
+        self.en_lines: list[tuple[str, str]] = []  # (key, English) 同じ順の英語（次の生成の履歴・フラッシュ字幕）
         self.down: set[str] = set()
         self.round = 0
         self.meas: dict = {}
@@ -994,13 +1089,30 @@ class Show:
 
     # -- one LLM line
     def transcript(self, n: int) -> str:
-        return "\n".join(f"{SPEAKER[k]}：{t}" for k, t in self.lines[-n:]) or "（まだ誰もしゃべっていない）"
+        src = self.en_lines or self.lines
+        return "\n".join(f"{SPEAKER[k]}：{t}" for k, t in src[-n:]) or "(nobody has spoken yet)"
 
     def edgy_on(self) -> bool:
         """MANZAI_EDGY=0 か <work>/manzai_edgy.off で、攻めた芸風の指示を外す。"""
         if os.environ.get("MANZAI_EDGY", "1").strip().lower() in ("0", "off", "false", "no"):
             return False
         return not getattr(self.a, "no_edgy", False) and not (self.work / "manzai_edgy.off").exists()
+
+    def en_on(self) -> bool:
+        """英語フラッシュ字幕を出す。--no-en / MANZAI_EN=0 / <work>/manzai_en.off で、英語は作るが画面には出さない。"""
+        if os.environ.get("MANZAI_EN", "1").strip().lower() in ("0", "off", "false", "no"):
+            return False
+        return not getattr(self.a, "no_en", False) and not (self.work / "manzai_en.off").exists()
+
+    def ja_for(self, text: str, k: str, prev: str | None, beep: str | None) -> str:
+        """グァン（Mac の 8090）で英語をこってこての関西弁に訳す。Mac が落ちていれば PC が代役。失敗・遅すぎは空（その行は流さない）。"""
+        if "maru3" in self.down and "robo" in self.down:
+            return ""
+        brain = self.brains["maru3"] if "maru3" not in self.down else self.brains["robo"]
+        t0 = time.monotonic()
+        ja = brain.translate_ja(text, k, prev, beep, self.a.en_timeout)
+        self.log("ja", ms=int((time.monotonic() - t0) * 1000), ok=bool(ja), en=text, ja=ja, machine=brain.label)
+        return ja
 
     def lang_mix_on(self) -> bool:
         """言語混じりの行を流す。--no-lang-mix / MANZAI_LANG_MIX=0 / <work>/manzai_langmix.off で前の作り直しに戻る。"""
@@ -1058,13 +1170,12 @@ class Show:
 
     def prompt_for(self, k: str, role: str | None, topic: str, extra="",
                    beep: str | None = None) -> tuple[str, str]:
-        ident = mc.identity_line(k, self.meas)
-        system = persona(k) + ident + (ROLE_HINT[role] if role else "")
+        # beep は英語の生成には入れず、関西弁への訳し（ja_system_for）に回す。
+        ident = mc.identity_line_en(k, self.meas)
+        system = persona_en(k) + ident + (ROLE_HINT_EN[role] if role else "")
         if self.edgy_on():
-            system += EDGY_ROLE.get(role or "", "") + EDGY_STYLE
-        system += RULES
-        if beep:
-            system += beep_nudge_text(beep)
+            system += EDGY_ROLE_EN.get(role or "", "") + EDGY_STYLE_EN
+        system += RULES_EN
         partner = SPEAKER[OTHER[k]]
         extra = extra(k) if callable(extra) else extra
         if mc.COMMENT_BLOCK_LABEL in (extra or ""):
@@ -1072,18 +1183,16 @@ class Show:
         user = (
             (extra + "\n\n" if extra else "")
             + ident + "\n"
-            + f"相方は{partner}。お題は「{topic}」。\n直近のやりとり:\n{self.transcript(self.a.history)}\n\n"
-            + f"{SPEAKER[k]}として、次のセリフを1行だけ。"
+            + f"Your partner is {partner}. The topic is 「{topic}」.\nRecent exchange:\n{self.transcript(self.a.history)}\n\n"
+            + f"As {SPEAKER[k]}, write the next line only."
         )
         return system, user
 
     def gen_line(self, k: str, role: str | None, topic: str, extra="") -> dict | None:
-        """生成→掃除→見張り。最大 retries 回やり直し。ダメなら None。"""
-        recent = [t for _, t in self.lines]
-        prev_other = next((t for kk, t in reversed(self.lines) if kk != k), None)
-        last_latin = None
-        regen = False  # 英字・中国語混じり・取り違えで作り直した（息漏れを一段足す材料）
-        beep = self.pick_beep_word(k, extra)  # このターンのピー音の言葉（作り直しでも同じ）
+        """英語で生成→掃除。最大 retries 回やり直し。ダメなら None。関西弁への訳しは air_llm でする。"""
+        recent_en = [t for _, t in self.en_lines]
+        regen = False
+        beep = self.pick_beep_word(k, extra)  # このターンのピー音の言葉（訳しに渡す。作り直しでも同じ）
         for attempt in range(self.a.retries + 1):
             brain, standin = self.brain_for(k)
             system, user = self.prompt_for(k, role, topic, extra, beep)
@@ -1099,26 +1208,17 @@ class Show:
                         return None
                     continue
                 return None
-            text = guard.clean_line(r["text"], self.a.max_chars)
-            why = guard.reject_reason(text, recent, prev_other, who=k, allow_mix=self.lang_mix_on())
-            if not why and guard.beep_count(text) >= 2:
-                why = "beep_multi"  # 一行にピー音の言葉が2つ以上（M1 の F11 でも落ちる）
+            en = guard.clean_en(r["text"])
+            why = None
+            if not en:
+                why = "en_empty"
+            elif en in recent_en or (self.en_lines and en == self.en_lines[-1][1]):
+                why = "repeat"
             if why:
-                self.log("reject", who=k, why=why, text=text, attempt=attempt)
-                if why in ("latin", "lang_leak", "non_jis_kanji", "pronoun"):
-                    regen = True
-                if why == "latin":
-                    last_latin = (text, brain, standin, r)
+                self.log("reject", who=k, why=why, text=en or r["text"][:80], attempt=attempt)
+                regen = True
                 continue
-            return {**r, "text": text, "brain": brain, "standin": standin, "regen": regen}
-        # 英字だけが理由で全部ダメだったら、最後の案から英字を消して使う（消してもダメなら落とす）
-        if last_latin:
-            text, brain, standin, r = last_latin
-            fixed = guard.strip_latin(text)
-            why = guard.reject_reason(fixed, recent, prev_other, who=k)
-            self.log("latin_strip", who=k, before=text, after=fixed, ok=why is None)
-            if why is None:
-                return {**r, "text": fixed, "brain": brain, "standin": standin, "regen": True}
+            return {**r, "en": en, "brain": brain, "standin": standin, "regen": regen, "beep": beep}
         return None
 
     def gen_with_filler(self, k: str, role: str | None, topic: str, extra="") -> dict | None:
@@ -1133,6 +1233,27 @@ class Show:
         th.join()
         return box.get("r")
 
+    def _accept_ja(self, k: str, ja: str) -> tuple[str | None, str | None]:
+        """訳した関西弁を見張りに通す。通れば (text, None)、ダメなら (None, why)。英字だけなら消して再判定。"""
+        recent = [t for _, t in self.lines]
+        prev_other = next((t for kk, t in reversed(self.lines) if kk != k), None)
+        text = guard.clean_line(ja or "", self.a.max_chars)
+        if not text:
+            return None, "ja_empty"
+        why = guard.reject_reason(text, recent, prev_other, who=k, allow_mix=self.lang_mix_on())
+        if not why and guard.beep_count(text) >= 2:
+            why = "beep_multi"
+        if why == "latin":
+            fixed = guard.strip_latin(text)
+            why2 = guard.reject_reason(fixed, recent, prev_other, who=k)
+            self.log("latin_strip", who=k, before=text, after=fixed, ok=why2 is None)
+            if why2 is None:
+                return fixed, None
+            return None, why
+        if why:
+            return None, why
+        return text, None
+
     def air_llm(self, k: str, role: str | None, topic: str, extra="") -> bool:
         self.beat()
         r = self.gen_with_filler(k, role, topic, extra)
@@ -1140,7 +1261,25 @@ class Show:
             return False
         brain = r["brain"]
         credit = f"{brain.model} {brain.label}" + (" 代役" if r["standin"] else "")
+        # 関西弁への訳しを待ち（_pace）と重ねる。訳に落ちたら同じ英語でもう一度、それでもダメなら行を落とす。
+        prev_en = next((t for kk, t in reversed(self.en_lines) if kk != k), None)
+        ja_box: dict = {}
+        ja_th = threading.Thread(
+            target=lambda: ja_box.setdefault("ja", self.ja_for(r["en"], k, prev_en, r.get("beep"))),
+            daemon=True,
+        )
+        ja_th.start()
         self._pace()
+        ja_th.join(self.a.en_timeout + 1.0)
+        text, why = self._accept_ja(k, ja_box.get("ja", ""))
+        if text is None:
+            self.log("reject", who=k, why=why or "ja_empty", text=ja_box.get("ja", ""), attempt=0, stage="ja")
+            again = self.ja_for(r["en"], k, prev_en, r.get("beep"))
+            text, why = self._accept_ja(k, again)
+            if text is None:
+                self.log("reject", who=k, why=why or "ja_empty", text=again, attempt=1, stage="ja")
+                return False
+        r = {**r, "text": text}
         rec = self.recent[k]
         rec.append({"tok_s": r.get("tok_s"), "ttft_ms": r.get("ttft_ms"), "surprise": r.get("surprise"),
                     "regen": 1.0 if r.get("regen") else 0.0})
@@ -1154,6 +1293,8 @@ class Show:
         mix = self.note_lang(brain.label, r["text"])
         if mix and self.lang_mix_on():
             spool_extra.update(mix)  # M1 が銅鑼とパンダを出す位置（字幕の何割目か）
+        if self.en_on() and r.get("en"):
+            spool_extra["en"] = r["en"]
         if not r["standin"]:
             # C.B. 用: この芸人自身のマシン・モデル・実測の速さ（代役の行は相方のマシンなので付けない）
             spool_extra.update(model=brain.cb_model, spec=brain.cb_spec, machine=brain.label)
@@ -1169,9 +1310,10 @@ class Show:
             st["tps"].append(r["tok_s"])
         st["seqs"].append(seq)
         self.log("line", seq=seq, who=k, machine=brain.label, standin=r["standin"], text=r["text"],
-                 ttft_ms=r["ttft_ms"], gen_ms=r["gen_ms"], tok_s=r["tok_s"],
+                 en=r.get("en", ""), ttft_ms=r["ttft_ms"], gen_ms=r["gen_ms"], tok_s=r["tok_s"],
                  tok_s_src=r.get("tok_s_src", ""), surprise=r.get("surprise"), regen=r.get("regen", False), **vo)
         self.lines.append((k, r["text"]))
+        self.en_lines.append((k, r.get("en") or ""))
         return True
 
     def round_voice(self, topic: str) -> None:
@@ -1211,7 +1353,18 @@ class Show:
             elif st == "dropped":
                 k, role, text = self.inflight.pop(seq)
                 self.seq_meta.pop(seq, None)
-                self.lines = [(kk, t) for kk, t in self.lines if not (kk == k and t == text)]
+                kept_lines, kept_en = [], []
+                dropped = False
+                for (kk, t), (ek, et) in zip(self.lines, self.en_lines):
+                    if not dropped and kk == k and t == text:
+                        dropped = True
+                        continue
+                    kept_lines.append((kk, t))
+                    kept_en.append((ek, et))
+                if not dropped:
+                    kept_lines = [(kk, t) for kk, t in self.lines if not (kk == k and t == text)]
+                    kept_en = list(self.en_lines)
+                self.lines, self.en_lines = kept_lines, kept_en
                 self.log("dropped", seq=seq, who=k, text=text,
                          reason=(self.spool.acks.get(seq) or {}).get("reason", ""))
                 redo.append((k, role))
@@ -1456,6 +1609,7 @@ class Show:
         self.say_mc(mc.round_wrap(self.round, self._wrap_stats()), topic)
         # 次のお題に古い話を引きずらない
         self.lines = self.lines[-2:]
+        self.en_lines = self.en_lines[-2:]
 
     def run(self, rounds: int | None = None) -> None:
         if self.inject is not None:
@@ -1562,6 +1716,10 @@ def build_args(argv=None):
     p.add_argument("--no-edgy", action="store_true",
                    default=e("MANZAI_EDGY", "1").strip().lower() in ("0", "off", "false", "no"),
                    help="攻めた芸風の指示を付けない（<work>/manzai_edgy.off でも止まる）")
+    p.add_argument("--no-en", action="store_true",
+                   help="英語フラッシュ字幕を出さない（台詞は英語で作り関西弁に訳す。MANZAI_EN=0 / <work>/manzai_en.off でも止まる）")
+    p.add_argument("--en-timeout", type=float, default=float(e("MANZAI_EN_TIMEOUT", "6")),
+                   help="英訳を待つ秒数。過ぎたら英語なしで流す")
     p.add_argument("--no-lang-mix", action="store_true",
                    default=e("MANZAI_LANG_MIX", "1").strip().lower() in ("0", "off", "false", "no"),
                    help="中国語・英字混じりの行を前のように作り直す（<work>/manzai_langmix.off でも戻る）")
