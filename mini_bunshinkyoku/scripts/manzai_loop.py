@@ -1143,7 +1143,7 @@ class Show:
         )
         save_combo(self.work, combo)
         self.log("combo", combo={k: combo[k] for k in ("combo_name", "boke", "tsukkomi", "decided_by")})
-        self.say_mc(mc.combo_announce(combo), kind="llm")  # コンビ名はLLM由来なので kind=llm（禁止語に当たったら NICE_BOAT）
+        self.say_mc(mc.combo_announce(combo), kind="llm")  # コンビ名はLLM由来 → 禁止語でも NICE_BOAT にしない
         return combo
 
     def ask_decision(self, k: str, ctx: str) -> dict | None:
@@ -1197,7 +1197,7 @@ class Show:
         # 第2段階（視聴者コメ拾い、--inject のときだけ）。ラウンドの頭で最大2件、まとめて拾う。
         #   ・「お題：〇〇」→ このラウンドのお題（即興漫才）。司会が「視聴者さんからのお題」と紹介する。
         #   ・ほかのコメント → 司会が読み、「視聴者コメント（引用）」ブロックとして二人のプロンプトに入る。
-        # コメントとお題は外部由来の文字列なので、司会の行は kind=llm（禁止語に当たったら NICE_BOAT）。
+        # コメントとお題は外部由来の文字列なので、司会の行は kind=llm（禁止語でも NICE_BOAT にせず落とすだけ）。
         # 拾うのは常にラウンドの頭だけ。ラウンドの途中に来たコメントは次の頭まで待つだけで、待ち時間は増えない。
         viewer_topic, comments = self.inject.pop_round() if self.inject else (None, [])
         if viewer_topic:
