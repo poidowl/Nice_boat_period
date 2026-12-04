@@ -1,0 +1,224 @@
+"""英語フラッシュ字幕（画面の上の真ん中）の Python 側のテスト。
+
+    python3 -m unittest test_manzai_en     # 外部への通信なし（ローカルの偽サーバーだけ）
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import manzai_guard as guard  # noqa: E402
+import manzai_loop as L  # noqa: E402
+import render_sub_pgm as R  # noqa: E402
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+class EnServer:
+    """llama.cpp の /v1/chat/completions（ストリームなし）の偽物。返事は replies の順。"""
+
+    def __init__(self, replies, status=200):
+        self.replies, self.status, self.bodies = list(replies), status, []
+        me = self
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                me.bodies.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+                self.send_response(me.status)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                text = me.replies.pop(0) if me.replies else ""
+                self.wfile.write(json.dumps({"choices": [{"message": {"content": text}}]}).encode())
+
+        self.srv = HTTPServer(("127.0.0.1", 0), H)
+        self.url = f"http://127.0.0.1:{self.srv.server_address[1]}/v1"
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+
+
+class CleanEnTest(unittest.TestCase):
+    def test_keeps_one_plain_english_line(self):
+        self.assertEqual(guard.clean_en("English: \"My fridge sings, Mac.\""), "My fridge sings, Mac.")
+        self.assertEqual(guard.clean_en("<think></think>\nWell\u2026 that\u2019s a fridge.\nextra"), "Well... that's a fridge.")
+        self.assertEqual(guard.clean_en("**Fine, whatever.**"), "Fine, whatever.")
+
+    def test_drops_anything_that_is_not_plain_english(self):
+        for bad in ("", "   ", "ワシの冷蔵庫", "That is 爆弾", "你好 friend", "Café au lait", "12345", "x" * 101):
+            self.assertEqual(guard.clean_en(bad), "", bad)
+
+
+class TranslateTest(unittest.TestCase):
+    def test_translate_en_sends_a_small_non_streaming_request_and_cleans_the_reply(self):
+        srv = EnServer(["\"Honestly, my fridge is quiet.\""])
+        try:
+            b = L.Brain("maru3", srv.url, "Qwen4-35B-A3B", "Mac")
+            self.assertEqual(b.translate_en("ワシの冷蔵庫は静かやで", "ほんまかいな"), "Honestly, my fridge is quiet.")
+        finally:
+            srv.close()
+        body = srv.bodies[0]
+        self.assertFalse(body["stream"])
+        self.assertLessEqual(body["max_tokens"], 64)
+        self.assertFalse(body["chat_template_kwargs"]["enable_thinking"])
+        self.assertEqual(body["reasoning_format"], "none")
+        self.assertIn("ワシの冷蔵庫は静かやで", body["messages"][1]["content"])
+        self.assertIn("ほんまかいな", body["messages"][1]["content"])
+
+    def test_failures_and_unusable_replies_give_no_english(self):
+        srv = EnServer(["ワシの冷蔵庫"])
+        try:
+            self.assertEqual(L.Brain("m", srv.url, "x", "Mac").translate_en("ワシの冷蔵庫"), "")
+        finally:
+            srv.close()
+        bad = EnServer(["x"], status=503)
+        try:
+            self.assertEqual(L.Brain("m", bad.url, "x", "Mac").translate_en("ワシの冷蔵庫"), "")
+        finally:
+            bad.close()
+        self.assertEqual(L.Brain("m", "http://127.0.0.1:9/v1", "x", "Mac").translate_en("ワシの冷蔵庫", timeout=0.5), "")
+
+
+class SpoolTest(unittest.TestCase):
+    def test_spool_carries_the_english_line_for_the_comedian_only_when_given(self):
+        with tempfile.TemporaryDirectory() as d:
+            sp = L.Spool(Path(d))
+            seq = sp.write(1, "Mac", "ワシの冷蔵庫は静かやで", "llm", "x", "t", "maru3", {"en": "My fridge is quiet."})
+            obj = json.loads((sp.dir / f"{seq:016d}.json").read_text(encoding="utf-8"))
+            self.assertEqual(obj["en"], "My fridge is quiet.")
+            seq = sp.write(1, "Mac", "ワシの冷蔵庫は静かやで", "llm", "x", "t", "maru3", {"en": ""})
+            self.assertNotIn("en", json.loads((sp.dir / f"{seq:016d}.json").read_text(encoding="utf-8")))
+
+
+class ShowTest(unittest.TestCase):
+    def _show(self, d, maru_url, *argv):
+        a = L.build_args(["--work", d, "--maru3-url", maru_url, "--robo-url", maru_url, "--no-topic-gen", "--en-timeout", "2", *argv])
+        L.apply_cast(a)
+        return L.Show(a)
+
+    def test_english_comes_from_the_mac_server_and_off_switches_skip_the_call(self):
+        srv = EnServer(["Fine, whatever.", "Not again."])
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                show = self._show(d, srv.url)
+                self.assertEqual(show.en_for("ええわ、もう", None), "Fine, whatever.")
+                self.assertEqual(len(srv.bodies), 1)
+                show.down.add("maru3")  # Mac が落ちている間は訳さない（PC には頼まない）
+                self.assertEqual(show.en_for("ええわ、もう", None), "")
+                show.down.clear()
+                (Path(d) / "manzai_en.off").write_text("")
+                self.assertEqual(show.en_for("ええわ、もう", None), "")
+                self.assertEqual(self._show(d, srv.url, "--no-en").en_for("ええわ", None), "")
+                self.assertEqual(len(srv.bodies), 1)
+        finally:
+            srv.close()
+
+
+class AirLineTest(unittest.TestCase):
+    def test_the_spooled_line_carries_the_english_and_a_failed_translation_just_leaves_it_out(self):
+        import test_manzai as T  # noqa: E402  （MockLlama を借りる）
+
+        for en, want in (("Fine, whatever.", "Fine, whatever."), ("", None)):
+            maru = T.MockLlama(list(T.MARU_LINES), T.DECISION, 42.0)
+            try:
+                with tempfile.TemporaryDirectory() as d:
+                    a = L.build_args(["--work", d, "--maru3-url", maru.url, "--robo-url", maru.url, "--no-topic-gen"])
+                    L.apply_cast(a)
+                    show = L.Show(a)
+                    calls = []
+                    show.brains["maru3"].translate_en = lambda text, prev=None, timeout=6.0: (calls.append((text, prev)), en)[1]
+                    self.assertTrue(show.air_llm("maru3", "boke", "傘"))
+                    files = sorted((Path(d) / "manzai_spool").glob("*.json"))
+                    obj = json.loads(files[-1].read_text(encoding="utf-8"))
+                    self.assertEqual(obj.get("en"), want)
+                    self.assertEqual(len(calls), 1)
+                    self.assertEqual(calls[0][0], T.MARU_LINES[0])  # 日本語の行（読み付きの「｜」の前）を訳す
+            finally:
+                maru.close()
+
+
+class RenderEnFlashTest(unittest.TestCase):
+    def test_orp_and_fit(self):
+        self.assertEqual([R.en_orp_index(w) for w in ("a", "That", "fridge,", "Honestly")], [0, 1, 2, 2])
+        wide = lambda t, z: len(t) * z * 0.6  # noqa: E731
+        z = R.en_fit_size(wide, "supercalifragilisticexpialidocious", False)
+        self.assertLess(z, R.EN_SIZE)
+        self.assertLessEqual(wide("supercalifragilisticexpialidocious", z), R.EN_W - 36)
+        self.assertEqual(R.en_fit_size(wide, "Hi", False), R.EN_SIZE)
+        self.assertEqual(R.en_fit_size(wide, "Hi", True), int(R.EN_SIZE * R.EN_POP_SCALE))
+
+    def test_cli_pillow_writes_one_card_per_word_and_exits_3_when_it_cannot(self):
+        try:
+            import PIL  # noqa: F401
+        except ImportError:
+            self.skipTest("Pillow が無い")
+        with tempfile.TemporaryDirectory() as td:
+            r = subprocess.run([sys.executable, os.path.join(HERE, "render_sub_pgm.py"), "--enflash", td,
+                                "That", "1", "That", "0", "fridge,", "0"], capture_output=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            files = sorted(f for f in os.listdir(td) if f.endswith(".ppm"))
+            self.assertEqual(files, ["0000.ppm", "0001.ppm", "0002.ppm"])
+            with open(os.path.join(td, files[0]), "rb") as fh:
+                head = fh.read(20)
+            self.assertTrue(head.startswith(f"P6\n{R.EN_W} {R.EN_H}\n255\n".encode()))
+            # pop は小さい字なので、光っている画素が少ない
+            def lit(f):
+                with open(os.path.join(td, f), "rb") as fh:
+                    return sum(1 for b in fh.read()[15:] if b > 128)
+
+            self.assertLess(lit("0000.ppm"), lit("0001.ppm"))
+            r = subprocess.run([sys.executable, os.path.join(HERE, "render_sub_pgm.py"), "--enflash", td], capture_output=True)
+            self.assertEqual(r.returncode, 3)  # 描くカードが無い
+
+
+@unittest.skipUnless(shutil.which("node"), "node が無い")
+class JxaEnFlashTest(unittest.TestCase):
+    """Mac の AppKit を偽物に差し替えて JXA を node で走らせる。実機（M1）では未確認。"""
+
+    def _run(self, cards):
+        td = tempfile.mkdtemp(prefix="jxa_en_")
+        self.addCleanup(lambda: shutil.rmtree(td, ignore_errors=True))
+        path = os.path.join(td, "en.js")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(R.JXA_EN_FLASH)
+        subprocess.run(["node", "--check", path], check=True)
+        spec = "\n".join(f"{w}\t{p}" for w, p in cards)
+        return json.loads(subprocess.check_output(["node", os.path.join(HERE, "test_jxa_en_harness.js"), path, "/out", spec]))
+
+    def test_one_png_per_card_in_order_with_the_anchor_letter_in_yellow_at_the_centre(self):
+        ev = self._run([("That", 1), ("That", 0), ("fridge,", 0)])
+        self.assertEqual([e["file"] for e in ev], [f"/out/{i:04d}.png" for i in range(3)])
+        self.assertTrue(all(e["size"] == [R.EN_W, R.EN_H] for e in ev))
+        for e, word in zip(ev, ("That", "That", "fridge,")):
+            o = R.en_orp_index(word)
+            self.assertEqual("".join(d["text"] for d in e["draws"]), word)
+            anchor = next(d for d in e["draws"] if d["color"]["g"] < 0.95 and d["color"]["b"] < 0.6)
+            self.assertEqual(anchor["text"], word[o])  # アンカーの字が黄色
+            self.assertAlmostEqual(anchor["x"] + 0.55 * anchor["size"] / 2, R.EN_W / 2, delta=0.5)  # その字が箱の真ん中
+        self.assertLess(ev[0]["draws"][0]["size"], ev[1]["draws"][0]["size"])  # pop は 0.9 倍
+
+    def test_a_long_word_shrinks_to_fit_the_plate(self):
+        ev = self._run([("supercalifragilisticexpialidocious", 0)])
+        d = ev[0]["draws"]
+        self.assertLess(d[0]["size"], R.EN_SIZE)
+        xs = [(x["x"], x["x"] + 0.55 * x["size"] * len(x["text"])) for x in d]
+        self.assertGreaterEqual(min(a for a, _ in xs), 0)
+        self.assertLessEqual(max(b for _, b in xs), R.EN_W)
+
+
+if __name__ == "__main__":
+    unittest.main()

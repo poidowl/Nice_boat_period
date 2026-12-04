@@ -706,6 +706,149 @@ def render_hold(out_dir: str, speaker: str, state: str, text: str, counts: list)
     return render_hold_pillow(out_dir, speaker, state, text, counts)
 
 
+# --- 英語フラッシュ字幕（画面の上の真ん中、--enflash）。kai の web/fcap.js の見た目を移したもの -------------
+# 英語の台詞を一語ずつ大きく出す。字の色は #eef3ea、アンカーの1字（語の頭から35%）だけ #ffe680 で、その字を箱の真ん中に置く。
+# 長い語は箱に収まるまで縮める。出た瞬間は0.9倍（pop）。暗い板は Rust 側が敷くので、ここは黒地に字だけ（黒=透明）。
+# 1回の呼び出しで全カードを書く。引数: out_dir  word1 pop1  word2 pop2 ...（pop は 0 / 1）
+EN_W, EN_H = 396, 92          # 舞台の縦長の窓（幅405）に収まる大きさ。kai は 480x116 で字 74px
+EN_SIZE = 60
+EN_POP_SCALE = 0.9
+EN_FG, EN_ORP_FG = (238, 243, 234), (255, 230, 128)
+
+
+def en_orp_index(word: str) -> int:
+    """アンカーにする字の位置（kai: floor((len-1)*.35)）。"""
+    return min(len(word) - 1, max(0, int((len(word) - 1) * 0.35)))
+
+
+def en_fit_size(width_of, word: str, pop: bool) -> int:
+    """箱に収まる字の大きさ。width_of(text, size) は字の幅。kai の fcap.js と同じ縮め方（全体が W-36、アンカーから左右が W/2-18）。"""
+    size = EN_SIZE
+    full = width_of(word, size)
+    if full > EN_W - 36:
+        size = int(size * (EN_W - 36) / full)
+    o = en_orp_index(word)
+    pre, cw = (width_of(word[:o], size) if o else 0), width_of(word[o], size)
+    half = max(pre + cw / 2, width_of(word, size) - pre - cw / 2)
+    room = EN_W / 2 - 18
+    if half > room:
+        size = int(size * room / half)
+    return max(14, int(size * (EN_POP_SCALE if pop else 1.0)))
+
+
+def render_en_flash_pillow(out_dir: str, cards: list) -> bool:
+    try:
+        from PIL import Image, ImageDraw, ImageFont
+    except ImportError:
+        return False
+    font_path = next((p for p in FONT_CANDIDATES if os.path.exists(p)), None)
+    if not font_path:
+        return False
+    os.makedirs(out_dir, exist_ok=True)
+    fonts = {}
+
+    def font(z):
+        if z not in fonts:
+            fonts[z] = ImageFont.truetype(font_path, z)
+        return fonts[z]
+
+    probe = ImageDraw.Draw(Image.new("RGB", (4, 4)))
+    width_of = lambda t, z: probe.textlength(t, font=font(z))  # noqa: E731
+    for i, (word, pop) in enumerate(cards):
+        img = Image.new("RGB", (EN_W, EN_H), (0, 0, 0))
+        d = ImageDraw.Draw(img)
+        z = en_fit_size(width_of, word, pop)
+        o = en_orp_index(word)
+        pre, cw = (width_of(word[:o], z) if o else 0), width_of(word[o], z)
+        x = EN_W / 2 - pre - cw / 2
+        y = EN_H / 2
+        d.text((x, y), word[:o], font=font(z), fill=EN_FG, anchor="lm")
+        d.text((x + pre, y), word[o], font=font(z), fill=EN_ORP_FG, anchor="lm")
+        d.text((x + pre + cw, y), word[o + 1:], font=font(z), fill=EN_FG, anchor="lm")
+        with open(os.path.join(out_dir, f"{i:04d}.ppm"), "wb") as f:
+            f.write(f"P6\n{EN_W} {EN_H}\n255\n".encode("ascii"))
+            f.write(img.tobytes())
+    return True
+
+
+# macOS（JXA）。M1 はこちらを通る。render_hold_jxa と同じく osascript 1回 + ffmpeg 1回。引数: outDir cards（"word\tpop" を改行で並べたもの）
+JXA_EN_FLASH = r"""
+ObjC.import('Foundation');
+ObjC.import('AppKit');
+const args = $.NSProcessInfo.processInfo.arguments;
+const outDir = ObjC.unwrap(args.objectAtIndex(5));
+const cards = ObjC.unwrap(args.objectAtIndex(6)).split('\n').map((l) => l.split('\t'));
+const W = %(W)d, H = %(H)d, SIZE0 = %(SIZE)d, POP = %(POP)s;
+const FG = $.NSColor.colorWithCalibratedRedGreenBlueAlpha(238 / 255, 243 / 255, 234 / 255, 1.0);
+const ORP = $.NSColor.colorWithCalibratedRedGreenBlueAlpha(1.0, 230 / 255, 128 / 255, 1.0);
+function attrs(size, col) { return $({'NSFont': $.NSFont.boldSystemFontOfSize(size), 'NSColor': col}); }
+function widthOf(s, size) { return s.length === 0 ? 0 : $.NSString.stringWithString(s).sizeWithAttributes(attrs(size, FG)).width; }
+function heightOf(s, size) { const h = $.NSString.stringWithString(s).sizeWithAttributes(attrs(size, FG)).height; return h > 0 ? h : size * 1.2; }
+function pad4(n) { return ('0000' + n).slice(-4); }
+cards.forEach((c, idx) => {
+  const word = c[0], pop = (c[1] === '1');
+  const o = Math.min(word.length - 1, Math.max(0, Math.floor((word.length - 1) * 0.35)));
+  let size = SIZE0;
+  const full = widthOf(word, size);
+  if (full > W - 36) { size = Math.floor(size * (W - 36) / full); }
+  const pre0 = widthOf(word.slice(0, o), size), cw0 = widthOf(word.charAt(o), size);
+  const half = Math.max(pre0 + cw0 / 2, widthOf(word, size) - pre0 - cw0 / 2);
+  if (half > W / 2 - 18) { size = Math.floor(size * (W / 2 - 18) / half); }
+  size = Math.max(14, Math.floor(size * (pop ? POP : 1.0)));
+  const pre = widthOf(word.slice(0, o), size), cw = widthOf(word.charAt(o), size);
+  const x = W / 2 - pre - cw / 2;
+  const y = (H - heightOf(word, size)) / 2;
+  const rep = $.NSBitmapImageRep.alloc.initWithBitmapDataPlanesPixelsWidePixelsHighBitsPerSampleSamplesPerPixelHasAlphaIsPlanarColorSpaceNameBytesPerRowBitsPerPixel(
+    null, W, H, 8, 4, true, false, $.NSCalibratedRGBColorSpace, 0, 0
+  );
+  $.NSGraphicsContext.saveGraphicsState;
+  $.NSGraphicsContext.setCurrentContext($.NSGraphicsContext.graphicsContextWithBitmapImageRep(rep));
+  $.NSColor.blackColor.setFill;
+  $.NSBezierPath.fillRect($.NSMakeRect(0, 0, W, H));
+  if (o > 0) { $.NSString.stringWithString(word.slice(0, o)).drawAtPointWithAttributes($.NSMakePoint(x, y), attrs(size, FG)); }
+  $.NSString.stringWithString(word.charAt(o)).drawAtPointWithAttributes($.NSMakePoint(x + pre, y), attrs(size, ORP));
+  if (word.length > o + 1) { $.NSString.stringWithString(word.slice(o + 1)).drawAtPointWithAttributes($.NSMakePoint(x + pre + cw, y), attrs(size, FG)); }
+  $.NSGraphicsContext.restoreGraphicsState;
+  const png = rep.representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $.NSDictionary.dictionary);
+  png.writeToFileAtomically(outDir + '/' + pad4(idx) + '.png', true);
+});
+""" % {"W": EN_W, "H": EN_H, "SIZE": EN_SIZE, "POP": repr(EN_POP_SCALE)}
+
+
+def en_flash_jxa_command(out_dir: str, cards: list) -> list:
+    spec = "\n".join(f"{w}\t{1 if pop else 0}" for w, pop in cards)
+    return ["osascript", "-l", "JavaScript", "-e", JXA_EN_FLASH, out_dir, spec]
+
+
+def render_en_flash_jxa(out_dir: str, cards: list, run=subprocess.run) -> bool:
+    if not ON_MAC or not cards:
+        return False
+    os.makedirs(out_dir, exist_ok=True)
+    try:
+        run(en_flash_jxa_command(out_dir, cards), check=True)
+        run(hold_ppm_command(out_dir), check=True)
+    except (subprocess.CalledProcessError, OSError):
+        return False
+    ok = all(os.path.exists(os.path.join(out_dir, f"{i:04d}.ppm")) for i in range(len(cards)))
+    for i in range(len(cards)):
+        try:
+            os.remove(os.path.join(out_dir, f"{i:04d}.png"))
+        except OSError:
+            pass
+    return ok
+
+
+def render_en_flash(out_dir: str, cards: list) -> bool:
+    """Mac は JXA が先（Pillow は JXA が失敗したときだけ）。それ以外は Pillow。どちらも駄目なら False（英語なしで流す）。"""
+    cards = [(w, bool(p)) for w, p in cards if w]
+    if not cards:
+        return False
+    if ON_MAC:
+        return render_en_flash_jxa(out_dir, cards) or render_en_flash_pillow(out_dir, cards)
+    return render_en_flash_pillow(out_dir, cards)
+
+
+
 def main() -> None:
     if len(sys.argv) > 1 and sys.argv[1] == "--self-test":
         run_self_test()
@@ -713,6 +856,11 @@ def main() -> None:
     if len(sys.argv) > 1 and sys.argv[1] == "--hold":
         # --hold <out_dir> <speaker> <state> <text> <n1> <n2> ...  （Pillow が無ければ exit 3）
         ok = render_hold(sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5], [int(a) for a in sys.argv[6:]])
+        sys.exit(0 if ok else 3)
+    if len(sys.argv) > 1 and sys.argv[1] == "--enflash":
+        # --enflash <out_dir> <word1> <pop1> <word2> <pop2> ...  （描けなければ exit 3）
+        rest = sys.argv[3:]
+        ok = render_en_flash(sys.argv[2], [(rest[i], rest[i + 1] == "1") for i in range(0, len(rest) - 1, 2)])
         sys.exit(0 if ok else 3)
     if len(sys.argv) > 1 and sys.argv[1] == "--flash":
         render_flash(sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6], sys.argv[7:])

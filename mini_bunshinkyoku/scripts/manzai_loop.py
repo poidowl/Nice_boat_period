@@ -41,6 +41,12 @@
   マシンごと（Mac / PC、実際に書いた台）の英字・中国語・全行の数を <work>/manzai_lang_stats.json に残す。
   关亡婆 は今まで通り作り直す。禁止語（NICE_BOAT）は M1 の fuse がそのまま見る。
   止める（前の「作り直し」に戻す）: --no-lang-mix / MANZAI_LANG_MIX=0 / <work>/manzai_langmix.off
+
+英語フラッシュ字幕（既定オン。画面の上の真ん中に、英語の台詞を一語ずつ出す）:
+  日本語の行が見張りを通ったあと、Mac（--maru3-url、日本語の台詞と同じ 8090）に別の呼び出しで英訳させ、spool の "en" に入れる。
+  訳すのは _pace の待ちと重ねる。訳せなかった・遅かった（--en-timeout、既定 6 秒）行は英語なしで流す。
+  禁止語は Python では見ない。M1 の fuse が "en" も日本語と同じに検査し、当たれば NICE_BOAT。
+  止める: --no-en / MANZAI_EN=0 / <work>/manzai_en.off
 """
 from __future__ import annotations
 
@@ -129,6 +135,18 @@ TOPICS = [
     "図書館の返却ポスト", "たこ焼き器", "ガチャガチャ", "紙飛行機", "温泉卓球", "郵便ポスト",
     "扇風機", "運動会の玉入れ", "回覧板", "ラジオ体操", "プラネタリウム", "流しそうめん",
 ]
+
+
+# 英語フラッシュ字幕（画面の上の真ん中）の訳し方。日本語の台詞を作ったあと、別の呼び出しで訳す（日本語側は変えない）。
+EN_MAX_TOKENS = 60
+EN_SYSTEM = (
+    "You are the subtitle translator for a Japanese manzai (stand-up comedy) show. "
+    "Translate the one Japanese line you are given into ONE short, natural English subtitle: "
+    "a single line, at most 12 words, keeping the joke and the speaker's attitude (Kansai-dialect banter becomes casual, punchy English). "
+    "Keep the names PC and Mac as they are. Keep it family-friendly: no profanity, and no violent, sexual, drug or hateful words; "
+    "if the line seems to need one, say it mildly instead. "
+    "Output only the English subtitle: no quotes, no notes, no Japanese, no speaker name."
+)
 
 
 def now_ms() -> int:
@@ -418,6 +436,34 @@ class Brain:
                 "tokens": r["tokens"], "at_ms": now_ms(), "machine": self.label}
 
 
+    def translate_en(self, text: str, prev: str | None = None, timeout: float = 6.0) -> str:
+        """日本語の1行を英語の字幕1行にする（推論オフ・短い出力・ストリームなし）。
+        使えない返事（日本語が残る・長すぎる・空）や通信の失敗は空文字。"""
+        body = {
+            "model": self.model,
+            "messages": [
+                {"role": "system", "content": EN_SYSTEM},
+                {"role": "user", "content": (f"（直前の相手のセリフ。訳さない）{prev}\n" if prev else "") + f"訳すセリフ：{text}"},
+            ],
+            "max_tokens": EN_MAX_TOKENS,
+            "temperature": 0.3,
+            "top_p": 0.8,
+            "top_k": 20,
+            "stream": False,
+            "chat_template_kwargs": {"enable_thinking": False, "reasoning_effort": "off"},
+            "reasoning_format": "none",
+        }
+        req = urllib.request.Request(self.url + "/chat/completions", data=json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                obj = json.loads(r.read().decode("utf-8", "replace"))
+            raw = obj["choices"][0]["message"]["content"] or ""
+        except (urllib.error.URLError, OSError, ValueError, KeyError, IndexError, TypeError):
+            return ""
+        return guard.clean_en(strip_think(raw))
+
+
 # ---------------------------------------------------------------------------- spool / ack
 
 
@@ -450,8 +496,8 @@ class Spool:
                 obj[kk] = v
             elif kk in ("zh_start", "zh_end") and isinstance(v, (int, float)) and not isinstance(v, bool):
                 obj[kk] = round(min(1.0, max(0.0, float(v))), 4)
-            elif kk in ("model", "spec", "machine") and isinstance(v, str) and v:
-                obj[kk] = v
+            elif kk in ("model", "spec", "machine", "en") and isinstance(v, str) and v:
+                obj[kk] = v  # en = 英語フラッシュ字幕（画面の上の真ん中）。禁止語は M1 の fuse が見る
         tmp = self.dir / f"{seq:016d}.tmp"
         tmp.write_text(json.dumps(obj, ensure_ascii=False), encoding="utf-8")
         os.replace(tmp, self.dir / f"{seq:016d}.json")
@@ -1002,6 +1048,21 @@ class Show:
             return False
         return not getattr(self.a, "no_edgy", False) and not (self.work / "manzai_edgy.off").exists()
 
+    def en_on(self) -> bool:
+        """英語フラッシュ字幕。--no-en / MANZAI_EN=0 / <work>/manzai_en.off で止める。"""
+        if os.environ.get("MANZAI_EN", "1").strip().lower() in ("0", "off", "false", "no"):
+            return False
+        return not getattr(self.a, "no_en", False) and not (self.work / "manzai_en.off").exists()
+
+    def en_for(self, text: str, prev: str | None) -> str:
+        """グァン（Mac の 8090、日本語の台詞を作るのと同じサーバー）で英訳。止めてある・Mac が落ちている・失敗・遅すぎなら空（英語なしで流す）。"""
+        if not self.en_on() or "maru3" in self.down:
+            return ""
+        t0 = time.monotonic()
+        en = self.brains["maru3"].translate_en(text, prev, self.a.en_timeout)
+        self.log("en", ms=int((time.monotonic() - t0) * 1000), ok=bool(en), en=en)
+        return en
+
     def lang_mix_on(self) -> bool:
         """言語混じりの行を流す。--no-lang-mix / MANZAI_LANG_MIX=0 / <work>/manzai_langmix.off で前の作り直しに戻る。"""
         if os.environ.get("MANZAI_LANG_MIX", "1").strip().lower() in ("0", "off", "false", "no"):
@@ -1140,7 +1201,14 @@ class Show:
             return False
         brain = r["brain"]
         credit = f"{brain.model} {brain.label}" + (" 代役" if r["standin"] else "")
+        # 英訳は日本語の行が通ってから別の呼び出しで（日本語の生成は変えない）。待ち（_pace）のあいだに訳して時間をかくす。
+        prev_other = next((t for kk, t in reversed(self.lines) if kk != k), None)
+        en_box: dict = {}
+        en_th = threading.Thread(target=lambda: en_box.setdefault("en", self.en_for(r["text"], prev_other)), daemon=True)
+        en_th.start()
         self._pace()
+        en_th.join(self.a.en_timeout + 1.0)
+        en = en_box.get("en", "")
         rec = self.recent[k]
         rec.append({"tok_s": r.get("tok_s"), "ttft_ms": r.get("ttft_ms"), "surprise": r.get("surprise"),
                     "regen": 1.0 if r.get("regen") else 0.0})
@@ -1154,6 +1222,8 @@ class Show:
         mix = self.note_lang(brain.label, r["text"])
         if mix and self.lang_mix_on():
             spool_extra.update(mix)  # M1 が銅鑼とパンダを出す位置（字幕の何割目か）
+        if en:
+            spool_extra["en"] = en
         if not r["standin"]:
             # C.B. 用: この芸人自身のマシン・モデル・実測の速さ（代役の行は相方のマシンなので付けない）
             spool_extra.update(model=brain.cb_model, spec=brain.cb_spec, machine=brain.label)
@@ -1562,6 +1632,10 @@ def build_args(argv=None):
     p.add_argument("--no-edgy", action="store_true",
                    default=e("MANZAI_EDGY", "1").strip().lower() in ("0", "off", "false", "no"),
                    help="攻めた芸風の指示を付けない（<work>/manzai_edgy.off でも止まる）")
+    p.add_argument("--no-en", action="store_true",
+                   help="英語フラッシュ字幕（画面の上の真ん中）を出さない（MANZAI_EN=0 / <work>/manzai_en.off でも止まる）")
+    p.add_argument("--en-timeout", type=float, default=float(e("MANZAI_EN_TIMEOUT", "6")),
+                   help="英訳を待つ秒数。過ぎたら英語なしで流す")
     p.add_argument("--no-lang-mix", action="store_true",
                    default=e("MANZAI_LANG_MIX", "1").strip().lower() in ("0", "off", "false", "no"),
                    help="中国語・英字混じりの行を前のように作り直す（<work>/manzai_langmix.off でも戻る）")
