@@ -40,12 +40,18 @@ pub fn decode_wav_mono16(wav: &[u8]) -> Result<(u32, Vec<i16>), &'static str> {
 
     while pos + 8 <= wav.len() {
         let id = &wav[pos..pos + 4];
-        let size = u32::from_le_bytes([wav[pos + 4], wav[pos + 5], wav[pos + 6], wav[pos + 7]]) as usize;
+        let size =
+            u32::from_le_bytes([wav[pos + 4], wav[pos + 5], wav[pos + 6], wav[pos + 7]]) as usize;
         let start = pos + 8;
         let end = start.saturating_add(size).min(wav.len());
         if id == b"fmt " && end - start >= 16 {
             let ch = u16::from_le_bytes([wav[start + 2], wav[start + 3]]);
-            let rate = u32::from_le_bytes([wav[start + 4], wav[start + 5], wav[start + 6], wav[start + 7]]);
+            let rate = u32::from_le_bytes([
+                wav[start + 4],
+                wav[start + 5],
+                wav[start + 6],
+                wav[start + 7],
+            ]);
             let bits = u16::from_le_bytes([wav[start + 14], wav[start + 15]]);
             if ch != 1 || bits != 16 || rate == 0 {
                 return Err("expected_mono_16bit_pcm");
@@ -165,8 +171,9 @@ pub fn gong_samples(sample_rate: u32, amplitude: f64) -> Vec<f32> {
 }
 
 /// Mix the gong additively into `samples` starting at `start_ms`, extending the clip with silence
-/// first if the ring would run past its end (by at most `max_tail_ms`). The gong level is lowered
-/// just enough that voice + gong never exceeds the clip ceiling, so nothing clips. Returns the
+/// first if the ring would run past its end (by at most `max_tail_ms`). The gong stays at the
+/// requested amplitude; where voice + gong would exceed the clip ceiling, the voice is limited
+/// for that sample only, so the strike and the tail stay audible over loud speech. Returns the
 /// number of samples the gong touched.
 pub fn mix_gong_samples(
     samples: &mut Vec<i16>,
@@ -191,22 +198,19 @@ pub fn mix_gong_samples(
     }
     const CEIL: f32 = 32_000.0;
     let full = i16::MAX as f32;
-    // Largest gong gain k (<= 1) with |voice + k*gong| <= CEIL wherever the voice itself is below it.
-    let mut k = 1.0f32;
-    for (j, &g) in gong.iter().enumerate().take(end - s_idx) {
-        let v = samples[s_idx + j] as f32;
-        let gv = g * full;
-        if gv == 0.0 || v.abs() >= CEIL {
-            continue;
-        }
-        if (v + gv).abs() > CEIL && v.signum() == gv.signum() {
-            k = k.min((CEIL - v.abs()) / gv.abs());
-        }
-    }
-    let k = k.max(0.0);
+    // Per-sample: keep the gong, duck the voice only where the sum would clip.
+    // A single global k (the previous approach) made one loud vowel silence the
+    // whole ring, including the tail after the line.
     for (j, &g) in gong.iter().enumerate().take(end - s_idx) {
         let i = s_idx + j;
-        let m = samples[i] as f32 + k * g * full;
+        let gv = g * full;
+        let v = samples[i] as f32;
+        let m = if (v + gv).abs() > CEIL {
+            let room = (CEIL - gv.abs()).max(0.0);
+            v.clamp(-room, room) + gv
+        } else {
+            v + gv
+        };
         samples[i] = m.round().clamp(-(i16::MAX as f32), i16::MAX as f32) as i16;
     }
     end - s_idx
@@ -238,7 +242,9 @@ mod tests {
     #[test]
     #[ignore]
     fn dump_gong_preview() {
-        let Ok(path) = std::env::var("GONG_PREVIEW_WAV") else { return };
+        let Ok(path) = std::env::var("GONG_PREVIEW_WAV") else {
+            return;
+        };
         let mut pcm = vec![0i16; 4_800];
         mix_gong_samples(&mut pcm, SAMPLE_RATE, 100, 0.42, GONG_MS);
         std::fs::write(path, encode_wav_mono16(SAMPLE_RATE, &pcm)).unwrap();
@@ -250,7 +256,9 @@ mod tests {
         assert_eq!(g.len(), 24_000 * GONG_MS as usize / 1000);
         let peak = g.iter().fold(0f32, |m, &x| m.max(x.abs()));
         assert!((peak - 0.5).abs() < 1e-3, "peak {peak}");
-        let rms = |a: &[f32]| (a.iter().map(|x| (*x as f64).powi(2)).sum::<f64>() / a.len() as f64).sqrt();
+        let rms = |a: &[f32]| {
+            (a.iter().map(|x| (*x as f64).powi(2)).sum::<f64>() / a.len() as f64).sqrt()
+        };
         let head = rms(&g[..4_800]);
         let tail = rms(&g[g.len() - 4_800..]);
         assert!(head > 0.05 && tail < head * 0.25, "head {head} tail {tail}");
@@ -266,9 +274,14 @@ mod tests {
         assert!(n > 0);
         assert_eq!(&pcm[..12_000], &before[..12_000]);
         assert_eq!(pcm.len(), 24_000 + 24_000); // 0.5 s + 1.8 s ring, capped at +1.0 s tail
-        assert!(pcm[12_000..14_400].iter().zip(&before[12_000..14_400]).any(|(a, b)| a != b));
-        // loud voice near full scale: the gong is turned down so the sum stays under the ceiling
-        let mut loud: Vec<i16> = (0..24_000).map(|i| if i % 2 == 0 { 30_000 } else { -30_000 }).collect();
+        assert!(pcm[12_000..14_400]
+            .iter()
+            .zip(&before[12_000..14_400])
+            .any(|(a, b)| a != b));
+        // loud voice near full scale: the sum stays under the ceiling; the gong is still mixed in
+        let mut loud: Vec<i16> = (0..24_000)
+            .map(|i| if i % 2 == 0 { 30_000 } else { -30_000 })
+            .collect();
         mix_gong_samples(&mut loud, 24_000, 0, 0.9, 0);
         assert_eq!(loud.len(), 24_000);
         assert!(loud.iter().all(|&s| s.unsigned_abs() <= 32_000));
@@ -277,6 +290,35 @@ mod tests {
         let mut short = vec![0i16; 100];
         assert_eq!(mix_gong_samples(&mut short, 24_000, 10_000, 0.5, 500), 0);
         assert_eq!(short.len(), 100);
+    }
+
+    #[test]
+    fn gong_stays_audible_on_the_tail_even_when_the_voice_is_loud() {
+        // Kuda peak-normalizes speech to ~0.85 of full scale. A global gong gain k
+        // computed from one such peak (the old mixer) would also silence the tail.
+        let sr = 24_000u32;
+        let voice_n = sr as usize; // 1 s
+        let mut pcm: Vec<i16> = (0..voice_n)
+            .map(|i| if i % 2 == 0 { 27_852 } else { -27_852 })
+            .collect();
+        // Start the gong 100 ms before the voice ends so the strike overlaps speech
+        // and the peak still falls in the silent tail (not 1 s into a decayed ring).
+        let n = mix_gong_samples(&mut pcm, sr, 900, 0.42, 1_200);
+        assert!(n > 0);
+        assert!(pcm.len() > voice_n);
+        assert!(pcm.iter().all(|&s| s.unsigned_abs() <= 32_000));
+        // 100 ms into the ring the peak has decayed from 0.42 FS, but it must stay
+        // clearly louder than the ~2.5k a global-k mixer would leave (k ≈ 0.30 from
+        // a 0.85 FS vowel, applied to the whole tail).
+        let tail_peak = pcm[voice_n..]
+            .iter()
+            .map(|s| s.unsigned_abs())
+            .max()
+            .unwrap_or(0);
+        assert!(
+            tail_peak > 7_000,
+            "gong tail peak {tail_peak} too quiet (global-k would be ~2.5k)"
+        );
     }
 
     #[test]
