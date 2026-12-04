@@ -1184,6 +1184,28 @@ fn render_themed_backdrop(
     }
 }
 
+/// Rounded rectangle, one row at a time (corner inset from the circle). Used by the Mac and PC bodies.
+#[allow(clippy::too_many_arguments)]
+fn fill_round_rect(buf: &mut [u8], x: i32, y: i32, w: i32, h: i32, r: i32, c: [u8; 3], alpha: u8) {
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let r = r.min(w / 2).min(h / 2).max(0);
+    for dy in 0..h {
+        let edge = dy.min(h - 1 - dy);
+        let inset = if edge < r {
+            let k = (r - edge) as f32;
+            r - (((r * r) as f32 - k * k).max(0.0).sqrt().round() as i32)
+        } else {
+            0
+        };
+        fill_rect(buf, x + inset, y + dy, w - 2 * inset, 1, c, alpha);
+    }
+}
+
+/// The Mac: a short, wide, rounded silver all-in-one with a dark screen for a face (eyes, a mouth bar that
+/// follows `mouth_open`) and a plain ring on the chin. No logo of any kind. Anchor `(nx, ny)` is the top of
+/// the body; the feet end about 198 units below it. Idle (`!active`) is slightly see-through, as before.
 #[allow(clippy::too_many_arguments)]
 fn draw_nukumi(
     buf: &mut [u8],
@@ -1196,126 +1218,93 @@ fn draw_nukumi(
     mood: ActingMood,
     frame_idx: u64,
 ) {
+    // The all-in-one is drawn a little larger than the tower's unit so the pair reads at stream size.
+    let scale = scale * MAC_SIZE_BOOST;
+    let s = |v: i32| scale_i(v, scale);
     let dim_alpha = if active { 255 } else { 215 };
-    fill_circle(
-        buf,
-        nx,
-        ny + scale_i(125, scale),
-        scale_i(96, scale),
-        [224, 108, 98],
-        dim_alpha,
-    );
-    fill_circle(buf, nx, ny, scale_i(86, scale), [235, 122, 110], dim_alpha);
-    fill_circle(
-        buf,
-        nx,
-        ny + scale_i(6, scale),
-        scale_i(68, scale),
-        [253, 234, 218],
-        dim_alpha,
-    );
-    let cheek_col = if active && mood == ActingMood::RageBeep {
-        [239, 68, 68]
-    } else {
-        [248, 158, 152]
-    };
-    fill_circle(
-        buf,
-        nx - scale_i(38, scale),
-        ny + scale_i(18, scale),
-        scale_i(13, scale),
-        cheek_col,
-        190,
-    );
-    fill_circle(
-        buf,
-        nx + scale_i(38, scale),
-        ny + scale_i(18, scale),
-        scale_i(13, scale),
-        cheek_col,
-        190,
-    );
+    let alu = [226, 230, 236];
+    let alu_shade = [196, 202, 211];
 
-    let eye_y = ny - scale_i(6, scale);
+    // Feet, then the shell (a darker lower band gives the aluminium a bevel without a second full layer).
+    fill_round_rect(buf, nx - s(76), ny + s(166), s(36), s(32), s(7), alu_shade, dim_alpha);
+    fill_round_rect(buf, nx + s(40), ny + s(166), s(36), s(32), s(7), alu_shade, dim_alpha);
+    fill_round_rect(buf, nx - s(112), ny, s(224), s(176), s(38), alu, dim_alpha);
+    fill_round_rect(buf, nx - s(100), ny + s(150), s(200), s(22), s(14), alu_shade, dim_alpha);
+
+    // Screen face.
+    let rage = active && mood == ActingMood::RageBeep;
+    let edge = if rage { [127, 29, 29] } else { [60, 66, 78] };
+    fill_round_rect(buf, nx - s(92), ny + s(16), s(184), s(112), s(18), edge, 255);
+    fill_round_rect(buf, nx - s(88), ny + s(20), s(176), s(104), s(15), [30, 34, 42], 255);
+
+    let eye_y = ny + s(58);
+    let eye_c = [232, 236, 240];
     if blink || (active && mood == ActingMood::SleepySink) {
-        fill_rect(
-            buf,
-            nx - scale_i(34, scale),
-            eye_y,
-            scale_i(18, scale),
-            4,
-            [45, 36, 42],
-            255,
-        );
-        fill_rect(
-            buf,
-            nx + scale_i(16, scale),
-            eye_y,
-            scale_i(18, scale),
-            4,
-            [45, 36, 42],
-            255,
-        );
+        fill_rect(buf, nx - s(46), eye_y, s(24), 4, eye_c, 255);
+        fill_rect(buf, nx + s(22), eye_y, s(24), 4, eye_c, 255);
         if active && mood == ActingMood::SleepySink {
-            let zy = ny - scale_i(82, scale) - ((frame_idx % 45) as i32);
-            draw_ascii(buf, nx + scale_i(56, scale), zy, 2, "ZZZ", [199, 210, 254]);
+            let zy = ny - s(8) - ((frame_idx % 45) as i32);
+            draw_ascii(buf, nx + s(92), zy, 2, "ZZZ", [199, 210, 254]);
         }
     } else {
-        fill_circle(
-            buf,
-            nx - scale_i(25, scale),
-            eye_y,
-            scale_i(8, scale),
-            [42, 34, 40],
-            255,
-        );
-        fill_circle(
-            buf,
-            nx + scale_i(25, scale),
-            eye_y,
-            scale_i(8, scale),
-            [42, 34, 40],
-            255,
-        );
-        if active && mood == ActingMood::RageBeep {
-            // Fierce ninkyo eyebrows!
-            fill_rect(
-                buf,
-                nx - scale_i(36, scale),
-                eye_y - scale_i(14, scale),
-                scale_i(22, scale),
-                5,
-                [153, 27, 27],
-                255,
-            );
-            fill_rect(
-                buf,
-                nx + scale_i(14, scale),
-                eye_y - scale_i(14, scale),
-                scale_i(22, scale),
-                5,
-                [153, 27, 27],
-                255,
-            );
+        fill_circle(buf, nx - s(34), eye_y, s(10), eye_c, 255);
+        fill_circle(buf, nx + s(34), eye_y, s(10), eye_c, 255);
+        if rage {
+            // Angry brows on the screen.
+            fill_rect(buf, nx - s(52), eye_y - s(24), s(36), 5, [239, 68, 68], 255);
+            fill_rect(buf, nx + s(16), eye_y - s(24), s(36), 5, [239, 68, 68], 255);
         }
     }
 
-    let nm_h = if active {
-        4 + scale_i((mouth_open * 24.0) as i32, scale)
-    } else {
-        4
-    };
-    fill_rect(
-        buf,
-        nx - scale_i(14, scale),
-        ny + scale_i(24, scale) - nm_h / 3,
-        scale_i(28, scale),
-        nm_h.max(3),
-        [196, 68, 76],
-        255,
-    );
+    // Mouth: a bar on the screen whose height follows the voice.
+    let mh = if active { 5 + s((mouth_open * 20.0) as i32) } else { 5 };
+    let mouth_c = if rage { [248, 113, 113] } else { [200, 206, 214] };
+    fill_round_rect(buf, nx - s(24), ny + s(88), s(48), mh.max(4), (mh / 4).max(1), mouth_c, 255);
+
+    // Chin: a plain ring and a tiny status light (red when raging).
+    let (cx, cy) = (nx, ny + s(150));
+    fill_circle(buf, cx, cy, s(14), [150, 156, 166], dim_alpha);
+    fill_circle(buf, cx, cy, s(9), alu_shade, dim_alpha);
+    fill_circle(buf, cx, cy, s(4), if rage { [239, 68, 68] } else { [56, 189, 248] }, 255);
 }
 
+#[cfg(test)]
+#[path = "stage_chardesign_tests.rs"]
+mod chardesign_t37;
+
+const MAC_SIZE_BOOST: f32 = 1.12;
+const PC_RGB: [[u8; 3]; 7] = [
+    [34, 211, 238],
+    [56, 189, 248],
+    [129, 140, 248],
+    [167, 139, 250],
+    [192, 132, 252],
+    [232, 121, 249],
+    [244, 114, 182],
+];
+const PC_AMBER: [[u8; 3]; 7] = [
+    [253, 224, 71],
+    [251, 191, 36],
+    [245, 158, 11],
+    [251, 191, 36],
+    [253, 224, 71],
+    [245, 158, 11],
+    [251, 191, 36],
+];
+const PC_COLD: [[u8; 3]; 7] = [
+    [103, 232, 249],
+    [34, 211, 238],
+    [6, 182, 212],
+    [34, 211, 238],
+    [103, 232, 249],
+    [34, 211, 238],
+    [6, 182, 212],
+];
+
+/// The PC: a tall black mid-tower. Intake fan on top, LED-bar face with eyes and a mouth bar that follows
+/// `mouth_open`, a graphics-card window, a vent jaw and an RGB strip down the side. No logo. Anchor `(rx, ry)`
+/// is the middle of the face; the case runs from -118 to +196 units around it, which keeps the top under the
+/// English flash plate. BEEP turns the lights amber, ColdData squints the eyes and keeps the laser HUD.
 #[allow(clippy::too_many_arguments)]
 fn draw_robo_anka(
     buf: &mut [u8],
@@ -1329,176 +1318,96 @@ fn draw_robo_anka(
     cue: &SceneCue,
     frame_idx: u64,
 ) {
+    let s = |v: i32| scale_i(v, scale);
+    let cold = active && cue.mood == ActingMood::ColdData;
     let led_col = if state == AirState::Beep {
         [251, 191, 36]
-    } else if active && cue.mood == ActingMood::ColdData {
+    } else if cold {
         [34, 211, 238]
     } else {
         [56, 189, 248]
     };
-
-    fill_rect(
-        buf,
-        rx - scale_i(4, scale),
-        ry - scale_i(116, scale),
-        scale_i(8, scale).max(4),
-        scale_i(34, scale),
-        [148, 163, 184],
-        255,
-    );
-    fill_circle(
-        buf,
-        rx,
-        ry - scale_i(122, scale),
-        scale_i(12, scale),
-        led_col,
-        255,
-    );
-    fill_rect(
-        buf,
-        rx + scale_i(28, scale),
-        ry - scale_i(116, scale),
-        scale_i(4, scale).max(2),
-        scale_i(34, scale),
-        [148, 163, 184],
-        255,
-    );
-    fill_circle(
-        buf,
-        rx + scale_i(30, scale),
-        ry - scale_i(122, scale),
-        scale_i(6, scale),
-        [250, 204, 21],
-        255,
-    );
-
-    fill_rect(
-        buf,
-        rx - scale_i(88, scale),
-        ry + scale_i(86, scale),
-        scale_i(176, scale),
-        scale_i(95, scale),
-        [42, 96, 118],
-        255,
-    );
-    fill_rect(
-        buf,
-        rx - scale_i(78, scale),
-        ry - scale_i(82, scale),
-        scale_i(156, scale),
-        scale_i(148, scale),
-        [56, 126, 152],
-        255,
-    );
-    fill_rect(
-        buf,
-        rx - scale_i(62, scale),
-        ry - scale_i(58, scale),
-        scale_i(124, scale),
-        scale_i(54, scale),
-        [18, 28, 42],
-        255,
-    );
-
-    let eye_h = if blink {
-        4
-    } else if active && cue.mood == ActingMood::ColdData {
-        scale_i(9, scale).max(5) // sharp analytical squint!
+    let palette = if state == AirState::Beep {
+        &PC_AMBER
+    } else if cold {
+        &PC_COLD
     } else {
-        scale_i(18, scale).max(6)
+        &PC_RGB
     };
-    fill_rect(
-        buf,
-        rx - scale_i(42, scale),
-        ry - scale_i(38, scale),
-        scale_i(26, scale),
-        eye_h,
-        [103, 232, 249],
-        255,
-    );
-    fill_rect(
-        buf,
-        rx + scale_i(16, scale),
-        ry - scale_i(38, scale),
-        scale_i(26, scale),
-        eye_h,
-        [103, 232, 249],
-        255,
-    );
 
-    let rm_h = if active {
-        6 + scale_i((mouth_open * 24.0) as i32, scale)
-    } else {
-        6
-    };
-    fill_rect(
-        buf,
-        rx - scale_i(38, scale),
-        ry + scale_i(18, scale),
-        scale_i(76, scale),
-        rm_h.max(4),
-        [250, 204, 21],
-        255,
-    );
+    // Side handles, case, inner panel.
+    fill_round_rect(buf, rx - s(94), ry - s(78), s(18), s(22), s(4), [50, 54, 64], 255);
+    fill_round_rect(buf, rx + s(76), ry - s(78), s(18), s(22), s(4), [50, 54, 64], 255);
+    fill_round_rect(buf, rx - s(78), ry - s(118), s(156), s(314), s(10), [28, 30, 38], 255);
+    fill_round_rect(buf, rx - s(72), ry - s(112), s(130), s(302), s(8), [18, 20, 26], 255);
 
-    // Side pods & chest equalizer
-    fill_rect(
-        buf,
-        rx - scale_i(98, scale),
-        ry - scale_i(40, scale),
-        scale_i(12, scale),
-        scale_i(70, scale),
-        [36, 78, 96],
-        255,
-    );
-    fill_rect(
-        buf,
-        rx + scale_i(86, scale),
-        ry - scale_i(40, scale),
-        scale_i(12, scale),
-        scale_i(70, scale),
-        [36, 78, 96],
-        255,
-    );
-    fill_rect(
-        buf,
-        rx - scale_i(30, scale),
-        ry + scale_i(66, scale),
-        scale_i(60, scale),
-        scale_i(20, scale),
-        [30, 60, 78],
-        255,
-    );
-    fill_rect(
-        buf,
-        rx - scale_i(46, scale),
-        ry + scale_i(100, scale),
-        scale_i(92, scale),
-        scale_i(40, scale),
-        [18, 28, 42],
-        255,
-    );
-    for k in 0..4 {
-        let h = if active {
-            6 + (((frame_idx / 3) as i32 + k * 7) % 24)
-        } else {
-            6
-        };
-        fill_rect(
+    // RGB strip: it flows while the PC is talking, and sits still when it is not.
+    let shift = if active { (frame_idx / 4) as usize } else { 0 };
+    for i in 0..7usize {
+        fill_round_rect(
             buf,
-            rx - scale_i(36, scale) + k * scale_i(22, scale),
-            ry + scale_i(134, scale) - h,
-            scale_i(12, scale).max(6),
-            h,
-            led_col,
+            rx + s(62),
+            ry - s(104) + (i as i32) * s(28),
+            s(10),
+            s(22),
+            s(3),
+            palette[(i + shift) % 7],
             255,
         );
     }
 
-    // ColdData laser HUD panel floating beside ロボアンカ!
-    if active && cue.mood == ActingMood::ColdData {
-        let hx = rx - scale_i(230, scale);
-        let hy = ry - scale_i(92, scale);
+    // Intake fan: seven curved blades, spinning while the PC talks.
+    let (fx, fy, fr) = (rx - s(6), ry - s(70), s(38));
+    fill_circle(buf, fx, fy, fr, led_col, 255);
+    fill_circle(buf, fx, fy, fr - 2, [12, 14, 20], 255);
+    let spin = if active { frame_idx as f32 * 0.14 } else { 0.0 };
+    for k in 0..7 {
+        let a0 = spin + (k as f32) * std::f32::consts::TAU / 7.0;
+        for j in 1..=6 {
+            let t = j as f32 / 6.0;
+            let r = 7.0 + t * (fr as f32 - 11.0);
+            let a = a0 + t * 0.9;
+            let px = fx + (r * a.cos()).round() as i32;
+            let py = fy + (r * a.sin()).round() as i32;
+            fill_circle(buf, px, py, (1.0 + t * 2.2 * scale).round() as i32, [86, 94, 110], 255);
+        }
+    }
+    fill_circle(buf, fx, fy, s(8), [48, 52, 62], 255);
+
+    // Face: LED eyes and a mouth bar.
+    let eye_h = if blink {
+        3
+    } else if cold {
+        s(7).max(4)
+    } else {
+        s(14).max(5)
+    };
+    let eye_c = [103, 232, 249];
+    fill_round_rect(buf, rx - s(40), ry - s(6), s(26), eye_h, 2, eye_c, 255);
+    fill_round_rect(buf, rx + s(6), ry - s(6), s(26), eye_h, 2, eye_c, 255);
+    let rm_h = if active { 6 + s((mouth_open * 20.0) as i32) } else { 6 };
+    fill_round_rect(buf, rx - s(26), ry + s(22), s(56), rm_h.max(4), (rm_h / 4).max(1), [250, 204, 21], 255);
+
+    // Power light, then the graphics-card window with two small fans.
+    fill_circle(buf, rx - s(54), ry + s(72), s(5), led_col, 255);
+    fill_round_rect(buf, rx - s(56), ry + s(88), s(106), s(48), s(6), [10, 12, 16], 255);
+    for fcx in [rx - s(24), rx + s(22)] {
+        let fcy = ry + s(112);
+        fill_circle(buf, fcx, fcy, s(15), [44, 48, 58], 255);
+        fill_circle(buf, fcx, fcy, s(12), [14, 16, 22], 255);
+        fill_circle(buf, fcx, fcy, s(4), [70, 78, 94], 255);
+    }
+
+    // Vent jaw.
+    fill_round_rect(buf, rx - s(58), ry + s(148), s(112), s(38), s(5), [10, 12, 16], 255);
+    for i in 0..5 {
+        fill_rect(buf, rx - s(50), ry + s(154) + i * s(6), s(96), 2, [80, 86, 98], 255);
+    }
+
+    // ColdData laser HUD panel floating beside the PC.
+    if cold {
+        let hx = rx - s(250);
+        let hy = ry - s(92);
         fill_rect(buf, hx, hy, 132, 64, [8, 22, 38], 215);
         fill_rect(buf, hx, hy, 132, 3, [34, 211, 238], 255);
         let label = if cue.data_tag.is_empty() {

@@ -165,6 +165,18 @@ def fit_latin(draw, text: str, font, max_w: int) -> str:
     return cut.rstrip() + "…"
 
 
+def speaker_rgb(speaker: str) -> tuple:
+    """話者の名前の色（BEEP の金はここでは扱わない）。司会は薄紫、Mac は暖かい銀、ぬくみは鮭色、PC などはシアン。
+    JXA 側の spkRgb と同じ値にしておくこと。"""
+    if "司会" in speaker or speaker == "着替えぬくみ":
+        return (196, 181, 253)
+    if speaker.strip() == "Mac":
+        return (232, 222, 204)
+    if "ぬくみ" in speaker:
+        return (255, 158, 150)
+    return (155, 231, 255)
+
+
 def render_with_pillow(speaker: str, subtitle: str, state: str, out_ppm: str, english: str = "", big: bool = False, model: str = "") -> bool:
     try:
         from PIL import Image, ImageDraw, ImageFont
@@ -188,9 +200,7 @@ def render_with_pillow(speaker: str, subtitle: str, state: str, out_ppm: str, en
     draw = ImageDraw.Draw(img)
 
     is_beep = state == "BEEP"
-    spk_col = (255, 196, 61) if is_beep else (
-        (255, 158, 150) if "ぬくみ" in speaker else (155, 231, 255)
-    )
+    spk_col = (255, 196, 61) if is_beep else speaker_rgb(speaker)
     def center_x(width: int) -> int:
         return max(PAD, (CARD_W - width) // 2)
 
@@ -326,11 +336,17 @@ const subPlain = sub.replace(/[\uE000\uE001]/g, '');
 const subSize = isBig ? fitFlashSize(subPlain, (en && en.length > 0) ? 36 : 48) : 24;
 const subFont = $.NSFont.boldSystemFontOfSize(subSize);
 const noteFont = $.NSFont.boldSystemFontOfSize(20);
+// 話者の名前の色（render_with_pillow の speaker_rgb と同じ。BEEP の金は別）
+function spkRgb(s) {
+  if (s.indexOf('司会') >= 0 || s === '着替えぬくみ') return [0.77, 0.71, 0.99];
+  if (s.trim() === 'Mac') return [0.91, 0.87, 0.80];
+  if (s.indexOf('ぬくみ') >= 0) return [1.0, 0.62, 0.59];
+  return [0.61, 0.91, 1.0];
+}
+const spkC = spkRgb(spk);
 const spkCol = isBeep
   ? $.NSColor.colorWithCalibratedRedGreenBlueAlpha(1.0, 0.77, 0.24, 1.0)
-  : (spk.indexOf('ぬくみ') >= 0
-      ? $.NSColor.colorWithCalibratedRedGreenBlueAlpha(1.0, 0.62, 0.59, 1.0)
-      : $.NSColor.colorWithCalibratedRedGreenBlueAlpha(0.61, 0.91, 1.0, 1.0));
+  : $.NSColor.colorWithCalibratedRedGreenBlueAlpha(spkC[0], spkC[1], spkC[2], 1.0);
 const subCol = isBeep
   ? $.NSColor.colorWithCalibratedRedGreenBlueAlpha(0.99, 0.88, 0.45, 1.0)
   : $.NSColor.colorWithCalibratedRedGreenBlueAlpha(0.97, 0.98, 0.99, 1.0);
@@ -704,11 +720,17 @@ const blockX = cx(widest);  // 全行の左端をそろえる（1行だけなら
 // 色・フォントは render_with_macos_jxa と同じ
 const isBeep = (st === 'BEEP');
 const spkFont = $.NSFont.boldSystemFontOfSize(22);
+// 話者の名前の色（render_with_pillow の speaker_rgb と同じ。BEEP の金は別）
+function spkRgb(s) {
+  if (s.indexOf('司会') >= 0 || s === '着替えぬくみ') return [0.77, 0.71, 0.99];
+  if (s.trim() === 'Mac') return [0.91, 0.87, 0.80];
+  if (s.indexOf('ぬくみ') >= 0) return [1.0, 0.62, 0.59];
+  return [0.61, 0.91, 1.0];
+}
+const spkC = spkRgb(spk);
 const spkCol = isBeep
   ? $.NSColor.colorWithCalibratedRedGreenBlueAlpha(1.0, 0.77, 0.24, 1.0)
-  : (spk.indexOf('ぬくみ') >= 0
-      ? $.NSColor.colorWithCalibratedRedGreenBlueAlpha(1.0, 0.62, 0.59, 1.0)
-      : $.NSColor.colorWithCalibratedRedGreenBlueAlpha(0.61, 0.91, 1.0, 1.0));
+  : $.NSColor.colorWithCalibratedRedGreenBlueAlpha(spkC[0], spkC[1], spkC[2], 1.0);
 const subCol = isBeep
   ? $.NSColor.colorWithCalibratedRedGreenBlueAlpha(0.99, 0.88, 0.45, 1.0)
   : $.NSColor.colorWithCalibratedRedGreenBlueAlpha(0.97, 0.98, 0.99, 1.0);
