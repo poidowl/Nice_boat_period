@@ -334,6 +334,10 @@ struct UtteranceMeta {
     english: String,
     /// Identity of the on-air 台本 this line belongs to (see nukumi_outfit::script_id_for).
     script_id: String,
+    /// Manzai spool sequence number (0 = not a manzai line). Drives `manzai_ack.jsonl`.
+    manzai_seq: u64,
+    /// C.B. credit for a manzai line (the model that wrote it); empty = default brain.
+    manzai_brain: String,
 }
 
 impl UtteranceMeta {
@@ -349,6 +353,8 @@ impl UtteranceMeta {
             measured_ts: 0,
             english: String::new(),
             script_id: String::new(),
+            manzai_seq: 0,
+            manzai_brain: String::new(),
         }
     }
 }
@@ -1181,6 +1187,8 @@ fn clean_llm_subtitle(raw: &str) -> String {
 }
 
 fn has_persona_pronoun_drift(speaker: &str, line: &str) -> bool {
+    // Manzai comedians (くえんPCふぉー = ボク, Qwenまっく4 = ワシ) follow their drawn character.
+    let speaker = mini_bunshinkyoku::roles::voice_key(speaker.trim());
     if speaker == "ロボアンカ" && (line.contains("ワシ") || line.contains("わしは")) {
         return true;
     }
@@ -2024,7 +2032,10 @@ struct FactCheckedSpeak {
 /// Sources whose numbers must pass `factcheck_llm_line` (so the on-air `LLMあるある、数値の捏造です`
 /// footnote can fire). `interview` is a shelf skit written by the LLM from デ量's answer.
 fn src_is_factchecked(src_tag: &str) -> bool {
-    matches!(src_tag, "llm" | "comment_reply" | "interview")
+    matches!(
+        src_tag,
+        "llm" | "comment_reply" | "interview" | "manzai_llm"
+    )
 }
 
 /// The factcheck source for a queued line. Interview skits (`interview_*` shelf ids) are LLM output
@@ -2191,6 +2202,7 @@ fn main() {
 
     let mut pending: VecDeque<(String, String, InputSource, &'static str, UtteranceMeta)> =
         VecDeque::new();
+    let mut manzai_gate = mini_bunshinkyoku::manzai::ManzaiGate::new(&cfg.work_dir);
     let mut next_air_id = 1u64;
     let mut llm_script_batch = 0u64;
     let mut in_flight_logs: HashMap<u64, InFlightLog> = HashMap::new();
@@ -2203,6 +2215,11 @@ fn main() {
         for (aid, aired_ts_ms, motion_pct) in engine.drain_aired() {
             if let Some(item) = in_flight_logs.remove(&aid) {
                 scene_seq = scene_seq.saturating_add(1);
+                if item.meta.manzai_seq > 0 {
+                    let dur_ms = item.samples.len() as u64 * 1000
+                        / mini_bunshinkyoku::audio::SAMPLE_RATE as u64;
+                    manzai_gate.ack(item.meta.manzai_seq, "aired", "", aired_ts_ms, dur_ms);
+                }
                 {
                     let mut fb = feedback.lock().unwrap();
                     fb.scene_seq_hint = scene_seq;
@@ -2364,7 +2381,43 @@ fn main() {
                     }
                 }
 
+                // Manzai spool first (inert when empty). While lines keep coming the shelf
+                // waits; 30 s without a new line and the shelf takes over again.
                 if pending.is_empty() {
+                    if let Some(ml) = manzai_gate
+                        .take_next(Instant::now())
+                        .and_then(|ml| {
+                            // Backstop for the orchestrator's own pronoun guard.
+                            let disp = ml.text.split_once('｜').map(|(d, _)| d).unwrap_or(&ml.text);
+                            if ml.kind == mini_bunshinkyoku::manzai::LineKind::Llm
+                                && has_persona_pronoun_drift(&ml.speaker, disp)
+                            {
+                                manzai_gate.ack(ml.seq, "dropped", "persona_drift", 0, 0);
+                                None
+                            } else {
+                                Some(ml)
+                            }
+                        })
+                    {
+                        let cur_stage = load_stage_plan(&cfg.repo_dir, &cfg.work_dir);
+                        let mut meta = UtteranceMeta::empty("manzai", &ml.topic);
+                        meta.script_id = ml.script_id();
+                        meta.manzai_seq = ml.seq;
+                        meta.manzai_brain = ml.brain.clone();
+                        meta.line_no = 1;
+                        meta.exp_id = cur_stage.exp_id.clone();
+                        pending.push_back((
+                            ml.speaker.clone(),
+                            ml.text.clone(),
+                            InputSource::Skit,
+                            ml.kind.src_tag(),
+                            meta,
+                        ));
+                    }
+                }
+                let manzai_hold = pending.is_empty() && manzai_gate.holding(Instant::now());
+
+                if pending.is_empty() && !manzai_hold {
                     let cur_dir = load_deryou_directive(&cfg.repo_dir, &cfg.work_dir);
                     let cur_stage = load_stage_plan(&cfg.repo_dir, &cfg.work_dir);
                     let force_shelf = shelf.is_some()
@@ -2455,6 +2508,21 @@ fn main() {
                     match checked.outcome {
                         GateOutcome::SilentDrop { reason } => {
                             eprintln!("[fuse] dropped line: {}", reason);
+                            if meta.manzai_seq > 0 {
+                                manzai_gate.ack(meta.manzai_seq, "dropped", &reason, 0, 0);
+                            }
+                        }
+                        // A local-LLM manzai line that trips the fuse is dropped and regenerated
+                        // by the orchestrator. Everything else keeps the emergency NICE_BOAT.
+                        GateOutcome::TriggerNiceBoat { reason } if src_tag == "manzai_llm" => {
+                            eprintln!("[fuse] manzai line dropped (no NICE_BOAT): {}", reason);
+                            manzai_gate.ack(
+                                meta.manzai_seq,
+                                "dropped",
+                                &format!("banned:{}", reason),
+                                0,
+                                0,
+                            );
                         }
                         GateOutcome::TriggerNiceBoat { reason } => {
                             eprintln!("[fuse] EMERGENCY NICE_BOAT: {}", reason);
@@ -2524,10 +2592,17 @@ fn main() {
                                 &beep_readings,
                                 &meta.english,
                                 cue.clone(),
-                                mini_bunshinkyoku::stage::line_brain_model(&meta.topic),
+                                if meta.manzai_brain.is_empty() {
+                                    mini_bunshinkyoku::stage::line_brain_model(&meta.topic)
+                                } else {
+                                    meta.manzai_brain.as_str()
+                                },
                             ) {
                                 Ok(mut utt) => {
                                     utt.script_id = meta.script_id.clone();
+                                    if meta.manzai_seq > 0 {
+                                        manzai_gate.ack(meta.manzai_seq, "queued", "", 0, 0);
+                                    }
                                     {
                                         let mut fb = feedback.lock().unwrap();
                                         fb.last_speaker = speaker.clone();
@@ -2560,6 +2635,15 @@ fn main() {
                                         "[fuse] skipped unpronounceable/beep-miss line ({}): {}",
                                         err, subtitle
                                     );
+                                    if meta.manzai_seq > 0 {
+                                        manzai_gate.ack(
+                                            meta.manzai_seq,
+                                            "dropped",
+                                            &format!("tts:{}", err),
+                                            0,
+                                            0,
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -2616,6 +2700,41 @@ fn main() {
 mod tests {
     use super::*;
     use std::net::TcpListener;
+
+    #[test]
+    fn manzai_comedians_inherit_their_drawn_characters_pronoun_rules() {
+        let robo = mini_bunshinkyoku::roles::DEFAULT_ROBO_NAME;
+        let maru3 = mini_bunshinkyoku::roles::DEFAULT_MARU3_NAME;
+        assert!(has_persona_pronoun_drift(robo, "ワシが決めたる"));
+        assert!(!has_persona_pronoun_drift(robo, "ボクの計算では一秒です"));
+        assert!(has_persona_pronoun_drift(maru3, "ボクは速いで"));
+        assert!(!has_persona_pronoun_drift(maru3, "ワシは速いで"));
+    }
+
+    #[test]
+    fn manzai_llm_lines_are_factchecked_and_banned_words_are_classified_for_drop() {
+        assert!(src_is_factchecked("manzai_llm"));
+        assert!(!src_is_factchecked("manzai_mc"));
+        let bank = MeasurementBank::new();
+        // Banned reading: the gate reports TriggerNiceBoat; the air loop turns that into a
+        // dropped line (ack) for manzai_llm only.
+        let bad = gate_and_factcheck_utterance(
+            "ぬくみ",
+            "元気な挨拶｜じさつとかくせいざい",
+            InputSource::Skit,
+            "manzai_llm",
+            &bank,
+        );
+        assert!(matches!(bad.outcome, GateOutcome::TriggerNiceBoat { .. }));
+        let ok = gate_and_factcheck_utterance(
+            "司会",
+            "ただいまの返しは1.2秒でした",
+            InputSource::Skit,
+            "manzai_mc",
+            &bank,
+        );
+        assert!(matches!(ok.outcome, GateOutcome::Speak { .. }));
+    }
 
     #[test]
     fn llm_thinking_text_takes_every_think_block_or_the_whole_reply() {
