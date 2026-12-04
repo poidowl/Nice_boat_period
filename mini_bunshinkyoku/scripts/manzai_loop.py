@@ -21,6 +21,12 @@
   fixed                 … --boke で固定。
 
 止め方: <work>/manzai.off（Rust 側も止まる）、または Ctrl-C。
+
+攻めた芸風（既定オン）:
+  ・常時: 毒舌・張り合い・自虐の指示を足す（--no-edgy / MANZAI_EDGY=0 / <work>/manzai_edgy.off で止める）。
+  ・ターンごと: 確率 --beep-rate（既定 0.3、MANZAI_BEEP_RATE）でピー音の言葉を1つだけ使うVシネ口調にする
+    （MANZAI_BEEP_NUDGE=0 / <work>/manzai_beep.off / --beep-rate 0 で止める）。
+  ・--temperature（MANZAI_TEMPERATURE、既定 0.8）で温度を変えられる。
 """
 from __future__ import annotations
 
@@ -67,6 +73,35 @@ RULES = (
     "出力は、あなたのセリフ1行だけ。日本語で、40字以内。話者名、カッコ、説明、絵文字、記号の飾りは付けない。"
     "相手の言葉をそのまま繰り返さない。前に出た話を蒸し返さず、毎回新しい具体的な物や場面を出す。"
 )
+
+# 攻めた芸風（常時。MANZAI_EDGY=0 / --no-edgy / <work>/manzai_edgy.off で止まる）。
+# 狙いは「相方・自分・機械」いじりだけ。禁止語（fuse.rs の HARD_BAN）の分類に寄らないよう、
+# 言葉そのものはプロンプトに書かない（test_manzai.py が HARD_BAN の語幹を含まないことを確かめる）。
+EDGY_ROLE = {
+    "boke": "抱腹絶倒のボケを狙って、全力で振り切る。無難にまとめず、客席が崩れ落ちる一言を出す。毒舌と皮肉で攻める。",
+    "tsukkomi": "昭和の大御所漫才師も震え上がる、容赦のないツッコミを入れる。キレよく、遠慮なく、一言で仕留める。",
+}
+EDGY_STYLE = (
+    "MacとPCの張り合い（速さ、値段の高さ、メモリやグラフィックの性能、動いているマシンのこと）を遠慮なくいじり合い、"
+    "ときどき自分の出来の悪さを自虐で落とす。"
+    "攻める相手は、相方と自分と機械だけ。実在の人物や団体、国、職業、見た目や生まれのことは笑いにしない。"
+    "命にかかわる物騒な話、暴力、薬、性的な話、差別、だます話、住所や番号、リンクは出さない。"
+    "数字や金額や型番は言い切らず、「高い」「遅い」など言葉で言う。スペックの話も英字は使わず、かなで言う。"
+)
+
+# ピー音の4語（src/fuse.rs の BEEP_WORDS の表示名と同じ）。一行に1回だけ使わせる。
+BEEP_WORDS = ("落とし前", "シノギ", "カチコミ", "スジを通す")
+
+
+def beep_nudge_text(word: str) -> str:
+    """そのターンだけのVシネ口調の指示。物騒に見える言葉はこの1語だけ（殺す・殴る系は HARD_BAN で NICE_BOAT になる）。"""
+    return (
+        f"【今回だけの役作り】この一言は、Vシネ（ヤクザ映画）の登場人物のような口調に急に切り替えて、"
+        f"「{word}」という言葉を1回だけ自然に使う。お題の物や場面にからめて、大げさな勘違いで笑わせる。"
+        f"物騒に聞こえてよい言葉は「{word}」だけ。ほかに命にかかわる言葉、暴力の言葉、悪口は使わない。"
+        f"「{word}」を2回言わない。"
+    )
+
 
 # 具体的な物や場面のくじ（抽象テーマにすると同じ話に寄るので、物で引く）。
 TOPICS = [
@@ -753,6 +788,7 @@ class Show:
         self.topics_used: list[str] = []
         self.last_seq: list[int] = []
         self.round_stats: dict = {}
+        self.beep_last: str | None = None  # 直近に狙わせたピー音の言葉（連続で同じ言葉にしない）
         self.inflight: dict[int, tuple[str, str | None, str]] = {}
         # seq -> (書いた時刻 monotonic, 書いたラウンド)。迷子の待ち時間を切る用。
         self.seq_meta: dict[int, tuple[float, int]] = {}
@@ -932,9 +968,48 @@ class Show:
     def transcript(self, n: int) -> str:
         return "\n".join(f"{SPEAKER[k]}：{t}" for k, t in self.lines[-n:]) or "（まだ誰もしゃべっていない）"
 
-    def prompt_for(self, k: str, role: str | None, topic: str, extra="") -> tuple[str, str]:
+    def edgy_on(self) -> bool:
+        """MANZAI_EDGY=0 か <work>/manzai_edgy.off で、攻めた芸風の指示を外す。"""
+        if os.environ.get("MANZAI_EDGY", "1").strip().lower() in ("0", "off", "false", "no"):
+            return False
+        return not getattr(self.a, "no_edgy", False) and not (self.work / "manzai_edgy.off").exists()
+
+    def beep_rate(self) -> float:
+        """このターンでピー音の言葉を狙わせる確率。MANZAI_BEEP_NUDGE=0 か <work>/manzai_beep.off で 0。"""
+        if os.environ.get("MANZAI_BEEP_NUDGE", "1").strip().lower() in ("0", "off", "false", "no"):
+            return 0.0
+        if (self.work / "manzai_beep.off").exists():
+            return 0.0
+        try:
+            return min(1.0, max(0.0, float(getattr(self.a, "beep_rate", 0.0))))
+        except (TypeError, ValueError):
+            return 0.0
+
+    def pick_beep_word(self, k: str, extra="") -> str | None:
+        """このターンで使わせるピー音の言葉（なければ None）。視聴者コメントへの返事の回は狙わない。"""
+        rate = self.beep_rate()
+        if rate <= 0.0:
+            return None
+        ex = extra(k) if callable(extra) else extra
+        if mc.COMMENT_BLOCK_LABEL in (ex or ""):
+            return None
+        if random.random() >= rate:
+            return None
+        pool = [w for w in BEEP_WORDS if w != self.beep_last] or list(BEEP_WORDS)
+        w = random.choice(pool)
+        self.beep_last = w
+        self.log("beep_nudge", who=k, word=w)
+        return w
+
+    def prompt_for(self, k: str, role: str | None, topic: str, extra="",
+                   beep: str | None = None) -> tuple[str, str]:
         ident = mc.identity_line(k, self.meas)
-        system = persona(k) + ident + (ROLE_HINT[role] if role else "") + RULES
+        system = persona(k) + ident + (ROLE_HINT[role] if role else "")
+        if self.edgy_on():
+            system += EDGY_ROLE.get(role or "", "") + EDGY_STYLE
+        system += RULES
+        if beep:
+            system += beep_nudge_text(beep)
         partner = SPEAKER[OTHER[k]]
         extra = extra(k) if callable(extra) else extra
         if mc.COMMENT_BLOCK_LABEL in (extra or ""):
@@ -953,11 +1028,13 @@ class Show:
         prev_other = next((t for kk, t in reversed(self.lines) if kk != k), None)
         last_latin = None
         regen = False  # 英字・中国語混じり・取り違えで作り直した（息漏れを一段足す材料）
+        beep = self.pick_beep_word(k, extra)  # このターンのピー音の言葉（作り直しでも同じ）
         for attempt in range(self.a.retries + 1):
             brain, standin = self.brain_for(k)
-            system, user = self.prompt_for(k, role, topic, extra)
+            system, user = self.prompt_for(k, role, topic, extra, beep)
             try:
                 r = brain.chat(system, user, max_tokens=self.a.max_tokens,
+                               temperature=self.a.temperature,
                                presence_penalty=self.a.presence_penalty)
             except LlmError as e:
                 self.log("llm_error", who=k, machine=brain.label, err=str(e)[:120])
@@ -969,6 +1046,8 @@ class Show:
                 return None
             text = guard.clean_line(r["text"], self.a.max_chars)
             why = guard.reject_reason(text, recent, prev_other, who=k)
+            if not why and guard.beep_count(text) >= 2:
+                why = "beep_multi"  # 一行にピー音の言葉が2つ以上（M1 の F11 でも落ちる）
             if why:
                 self.log("reject", who=k, why=why, text=text, attempt=attempt)
                 if why in ("latin", "lang_leak", "non_jis_kanji", "pronoun"):
@@ -1326,6 +1405,14 @@ def build_args(argv=None):
     p.add_argument("--max-tokens", type=int, default=80)
     p.add_argument("--max-chars", type=int, default=60)
     p.add_argument("--presence-penalty", type=float, default=0.3)
+    p.add_argument("--temperature", type=float, default=float(e("MANZAI_TEMPERATURE", "0.8")),
+                   help="セリフ生成の温度（既定 0.8 のまま。上げると英字・中国語の混入が増える）")
+    p.add_argument("--beep-rate", type=float, default=float(e("MANZAI_BEEP_RATE", "0.3")),
+                   help="1ターンごとに、ピー音の言葉（落とし前/シノギ/カチコミ/スジを通す）を1つ狙わせる確率"
+                        "（既定 0.3。0 で止まる。MANZAI_BEEP_NUDGE=0 や <work>/manzai_beep.off でも止まる）")
+    p.add_argument("--no-edgy", action="store_true",
+                   default=e("MANZAI_EDGY", "1").strip().lower() in ("0", "off", "false", "no"),
+                   help="攻めた芸風の指示を付けない（<work>/manzai_edgy.off でも止まる）")
     p.add_argument("--retries", type=int, default=2)
     p.add_argument("--drop-retries", type=int, default=1,
                    help="M1 側で落とされた行（禁止語など）を1ラウンドで作り直す回数の目安（行数あたり）")
@@ -1353,6 +1440,9 @@ def build_args(argv=None):
     a = p.parse_args(argv)
     if a.remeasure_every < 1:
         a.remeasure_every = 1
+    if not 0.0 <= a.temperature <= 2.0:
+        p.error("--temperature は 0〜2")
+    a.beep_rate = min(1.0, max(0.0, a.beep_rate))
     for n in (a.robo_name, a.maru3_name):
         if "ロボ" in n or "ぬくみ" in n or "司会" in n:
             p.error(f"芸名 {n} に ロボ/ぬくみ/司会 は入れられない（M1 の古い名前判定に引っかかる）")
