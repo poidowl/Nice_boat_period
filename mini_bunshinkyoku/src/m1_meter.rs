@@ -1,16 +1,18 @@
 //! On-air HUD for the M1 Mac mini that runs the broadcast.
 //!
-//! * **M1 meter** (bottom-left, y 570..682, where the C.B. lineup used to be): memory pressure, free memory, CPU, swap and the
-//!   render time of the last frames. A background thread samples macOS every few seconds with
-//!   cheap read-only commands (`sysctl`, `memory_pressure -Q`, `top`); the render loop only copies
-//!   a small struct, so it never blocks. A failed read shows `--`; off macOS nothing is sampled.
+//! * **M1 meter** (right column, y 570..682, over ぬくみ's lower torso and hands): memory pressure, free memory, CPU, swap and the
+//!   render time of the last frames. Right-aligned with the JST clock. It overlaps the host
+//!   character but stays below the face and mouth (face ends around y 430). A background thread
+//!   samples macOS every few seconds with cheap read-only commands (`sysctl`,
+//!   `memory_pressure -Q`, `top`); the render loop only copies a small struct, so it never
+//!   blocks. A failed read shows `--`; off macOS nothing is sampled.
 //! * **JST clock** (top right, y 2..34): `2026年12月4日（金）03:24 JST` from the system
 //!   clock, drawn from baked glyph cells (`assets/clock_glyphs.hex`, see
 //!   `scripts/bake_clock_glyphs.py`).
 //! * **Build stamp** (bottom right, under the YouTube channel-icon watermark):
-//!   `#36 · 5a9ee77`, from the same glyph table, scaled to 12px and sat just
-//!   below Rust ぬくみ's outfit-name caption. Kill switch: `BUILD_STAMP=0` or
-//!   `<work>/build_stamp.off`.
+//!   `#36 · 5a9ee77`, from the same glyph table, scaled to 12px. The outfit-name
+//!   caption sits just under the clock, so the stamp no longer has to clear it
+//!   vertically. Kill switch: `BUILD_STAMP=0` or `<work>/build_stamp.off`.
 //!
 //! The meter and clock stay outside the vertical crop (x 437..843). The stamp
 //! sits in the bottom-right corner, over ぬくみ, clear of the caption, the
@@ -378,9 +380,10 @@ pub fn paint_clock(buf: &mut [u8], t: &JstTime) -> (i32, i32, i32, i32) {
 
 // ------------------------------------------------------------------- meter
 
-pub const METER_X: i32 = 12;
-pub const METER_Y: i32 = 570;
 pub const METER_W: i32 = 400;
+/// Right-aligned with [`CLOCK_RIGHT`], over ぬくみ (box x 851..1271) but clear of the face.
+pub const METER_X: i32 = CLOCK_RIGHT - METER_W; // 870
+pub const METER_Y: i32 = 570;
 pub const METER_H: i32 = 112;
 
 const GREEN: [u8; 3] = [34, 197, 94];
@@ -494,12 +497,11 @@ pub fn paint_meter(buf: &mut [u8], s: &M1Snapshot, render_ms: Option<f32>) {
 
 /// Right edge of the stamp text (same column as the clock).
 pub const STAMP_RIGHT: i32 = 1270;
-/// Top of the stamp backing: just below the outfit-name caption
-/// (`BOX_Y` 150 + `LABEL_BAND_Y_IN_BOX` 508 + `LABEL_BAND_H` 48 = 706).
+/// Top of the stamp backing, in the bottom-right watermark corner, under the M1 meter.
 pub const STAMP_Y: i32 = 706;
 pub const STAMP_H: i32 = 14;
-/// Drawn size of each baked 24px glyph, so the stamp fits under the caption
-/// in the last 14px of the frame (YouTube's channel-icon watermark corner).
+/// Drawn size of each baked 24px glyph, so the stamp fits in the last 14px of
+/// the frame (YouTube's channel-icon watermark corner).
 const STAMP_CELL: i32 = 12;
 const STAMP_TEXT: [u8; 3] = [226, 232, 240];
 const STAMP_BACK: [u8; 3] = [15, 23, 42];
@@ -751,18 +753,24 @@ mod tests {
     }
 
     #[test]
-    fn meter_sits_in_the_bottom_left_outside_the_crop() {
+    fn meter_sits_in_the_bottom_right_over_nukumi_below_the_face() {
+        use crate::rust_nukumi::{BOX_X, BOX_Y};
         let before = blank();
         let mut buf = before.clone();
         paint_meter(&mut buf, &M1Snapshot::default(), None);
         let (x0, y0, x1, y1) = changed_bounds(&before, &buf).unwrap();
-        assert!(x0 >= 0 && x1 < CROP_L - 20, "meter x {x0}..{x1}");
-        // Bottom-left, below the thinking text (ends y560) and clear of the frame's bottom edge.
+        assert!(x0 > CROP_R, "meter must stay right of the vertical crop: x {x0}..{x1}");
+        assert!(x1 <= WIDTH as i32, "meter clipped the right edge: x1={x1}");
+        assert!(x0 >= BOX_X, "meter should overlap ぬくみ, x0={x0}");
+        assert!(x1 > BOX_X && x0 < BOX_X + 420, "meter must overlap the ぬくみ box");
+        // Below the face/mouth (face ends around box y + 280) and clear of the stamp (y 706).
+        assert!(y0 >= BOX_Y + 280, "meter covers the face/mouth: y0={y0}");
         assert!(y0 >= 500 && y1 <= 700, "meter y {y0}..{y1}");
+        assert!(y1 < crate::m1_meter::STAMP_Y, "meter overlaps the build stamp");
     }
 
     #[test]
-    fn cb_lineup_moved_to_the_top_left_and_the_meter_took_its_old_place() {
+    fn cb_lineup_stays_top_left_and_the_meter_is_on_the_right() {
         use crate::stage::{CB_LINEUP_H, CB_LINEUP_X, CB_LINEUP_Y};
         // The C.B. picture is 416 wide; it must stay out of the vertical crop.
         assert!(CB_LINEUP_X + 416 <= CROP_L, "lineup reaches the crop");
@@ -773,13 +781,12 @@ mod tests {
         );
         assert!(crate::stage::LLM_PANEL_Y + crate::stage::LLM_PANEL_H <= crate::stage::BADGE_Y);
         assert!(crate::stage::BADGE_Y + crate::stage::BADGE_H + 8 <= 378);
-        assert!(
-            560 + 10 <= METER_Y,
-            "thinking column must end above the meter"
-        );
         assert!(crate::stage::LLM_PANEL_X + crate::stage::LLM_PANEL_W < CROP_L);
-        // The meter now lives where the lineup used to be (y500..716).
+        // Meter is in the right column, overlapping ぬくみ below the face, above the stamp.
+        assert_eq!(METER_X, CLOCK_RIGHT - METER_W);
+        assert!(METER_X > CROP_R);
         assert!(METER_Y >= 500 && METER_Y + METER_H <= 716);
+        assert!(METER_Y + METER_H < STAMP_Y);
     }
 
     #[test]
@@ -899,11 +906,10 @@ mod tests {
 
     #[test]
     fn build_stamp_sits_under_the_youtube_watermark_clear_of_the_outfit_caption() {
-        let label = crate::nukumi_outfit::LABEL_BAND_Y_IN_BOX;
-        let label_h = crate::nukumi_outfit::LABEL_BAND_H;
-        let label_y = crate::rust_nukumi::BOX_Y + label;
-        let label_y1 = label_y + label_h;
-        assert_eq!(label_y1, STAMP_Y, "stamp must start just below the caption");
+        // Outfit caption now sits under the clock; the stamp stays in the bottom-right
+        // watermark corner and must not climb into the top blind zone or the caption.
+        assert!(crate::nukumi_outfit::LABEL_Y + crate::nukumi_outfit::LABEL_BAND_H < 80);
+        assert!(STAMP_Y > crate::nukumi_outfit::LABEL_Y + crate::nukumi_outfit::LABEL_BAND_H);
 
         let before = blank();
         let mut buf = before.clone();
@@ -1004,18 +1010,30 @@ mod tests {
         if ok {
             crate::stage::set_thinking_overlay(Some(&std::fs::read(&ppm).unwrap()));
         }
-        // Optional card: `M1_HUD_SUBTITLE="line\nLLMあるある、数値の捏造です"` forces the tsukkomi on.
+        // Optional card: `M1_HUD_SUBTITLE="line\n..."`.
+        // `M1_HUD_SPEAKER` (default ぬくみ on the stage, ロボアンカ on the card) and
+        // `M1_HUD_MODEL` (Mac/PC subtitle credit) are read once here, not per frame.
+        // `M1_HUD_BADGE=0` skips the retired interview caption.
+        let speaker = std::env::var("M1_HUD_SPEAKER").unwrap_or_else(|_| "ぬくみ".into());
+        let card_speaker = if speaker == "ぬくみ" {
+            "ロボアンカ".to_string()
+        } else {
+            speaker.clone()
+        };
+        let model = std::env::var("M1_HUD_MODEL").unwrap_or_default();
         let card = std::env::var("M1_HUD_SUBTITLE").ok().and_then(|sub| {
             let ppm = std::env::temp_dir().join("m1_hud_card.ppm");
-            Command::new("python3")
-                .arg(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/scripts/render_sub_pgm.py"
-                ))
-                .args(["ロボアンカ", &sub.replace("\\n", "\n"), "LIVE"])
-                .arg(&ppm)
-                .status()
-                .ok()?;
+            let mut cmd = Command::new("python3");
+            cmd.arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/scripts/render_sub_pgm.py"
+            ))
+            .args([&card_speaker, &sub.replace("\\n", "\n"), "LIVE"])
+            .arg(&ppm);
+            if matches!(card_speaker.as_str(), "Mac" | "PC") && !model.trim().is_empty() {
+                cmd.arg("--model").arg(&model);
+            }
+            cmd.status().ok()?;
             crate::stage::SubtitleOverlay::from_pnm_bytes(&std::fs::read(&ppm).ok()?)
         });
         let mut world = StageWorld::new();
@@ -1026,15 +1044,17 @@ mod tests {
                 &mut buf,
                 crate::fuse::AirState::Live,
                 f,
-                "ぬくみ",
+                &speaker,
                 0.6,
                 &SceneCue::default(),
                 card.as_ref(),
                 OTHER_LINE_BRAIN,
             );
         }
-        crate::interview_status::set_caption_for_test(2);
-        crate::interview_status::draw(&mut buf);
+        if std::env::var("M1_HUD_BADGE").ok().as_deref() != Some("0") {
+            crate::interview_status::set_caption_for_test(2);
+            crate::interview_status::draw(&mut buf);
+        }
         let s = M1Snapshot {
             level: Some(1),
             free_pct: Some(66),
