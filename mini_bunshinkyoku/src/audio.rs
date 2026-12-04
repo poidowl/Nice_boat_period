@@ -170,11 +170,16 @@ pub fn gong_samples(sample_rate: u32, amplitude: f64) -> Vec<f32> {
     out
 }
 
+/// How long the voice-side duck takes to return after the gong no longer needs the room (ms).
+/// Instant downward, smooth upward: this avoids chopping the voice on every glottal pulse
+/// (which sounded wrong under a loud vowel), while still keeping the gong at full level.
+pub const GONG_DUCK_RELEASE_MS: u32 = 80;
+
 /// Mix the gong additively into `samples` starting at `start_ms`, extending the clip with silence
 /// first if the ring would run past its end (by at most `max_tail_ms`). The gong stays at the
-/// requested amplitude; where voice + gong would exceed the clip ceiling, the voice is limited
-/// for that sample only, so the strike and the tail stay audible over loud speech. Returns the
-/// number of samples the gong touched.
+/// requested amplitude. Where voice + gong would exceed the clip ceiling, the voice is ducked
+/// with a one-pole release (`GONG_DUCK_RELEASE_MS`) so the reduction holds across a vowel
+/// instead of switching on and off each sample. Returns the number of samples the gong touched.
 pub fn mix_gong_samples(
     samples: &mut Vec<i16>,
     sample_rate: u32,
@@ -198,19 +203,31 @@ pub fn mix_gong_samples(
     }
     const CEIL: f32 = 32_000.0;
     let full = i16::MAX as f32;
-    // Per-sample: keep the gong, duck the voice only where the sum would clip.
-    // A single global k (the previous approach) made one loud vowel silence the
-    // whole ring, including the tail after the line.
+    let rel = if sample_rate == 0 {
+        1.0
+    } else {
+        let tau = (sample_rate as f32) * (GONG_DUCK_RELEASE_MS as f32) / 1000.0;
+        1.0 - (-1.0 / tau.max(1.0)).exp()
+    };
+    let mut env = 1.0f32;
     for (j, &g) in gong.iter().enumerate().take(end - s_idx) {
         let i = s_idx + j;
         let gv = g * full;
         let v = samples[i] as f32;
-        let m = if (v + gv).abs() > CEIL {
-            let room = (CEIL - gv.abs()).max(0.0);
-            v.clamp(-room, room) + gv
+        let need = if v.abs() < 1.0 {
+            1.0
+        } else if (v + gv).abs() <= CEIL {
+            1.0
         } else {
-            v + gv
+            let room = (CEIL - gv.abs()).max(0.0);
+            (room / v.abs()).clamp(0.0, 1.0)
         };
+        if need < env {
+            env = need;
+        } else {
+            env += (need - env) * rel;
+        }
+        let m = v * env + gv;
         samples[i] = m.round().clamp(-(i16::MAX as f32), i16::MAX as f32) as i16;
     }
     end - s_idx
@@ -319,6 +336,45 @@ mod tests {
             tail_peak > 7_000,
             "gong tail peak {tail_peak} too quiet (global-k would be ~2.5k)"
         );
+    }
+
+    #[test]
+    fn loud_vowel_is_ducked_smoothly_not_chopped_on_each_cycle() {
+        // A 180 Hz vowel at kuda's ~0.85 FS peak: per-sample clamping would pin hundreds
+        // of samples to the ceiling and inject harsh AM at the glottal rate. The smoothed
+        // duck should hold a nearly steady voice gain, leave the gong audible, and stay
+        // under the ceiling without sitting on the rail.
+        let sr = 24_000u32;
+        let n = sr as usize * 2;
+        let mut pcm: Vec<i16> = (0..n)
+            .map(|i| {
+                let t = i as f64 / sr as f64;
+                (27_852.0 * (2.0 * std::f64::consts::PI * 180.0 * t).sin()).round() as i16
+            })
+            .collect();
+        mix_gong_samples(&mut pcm, sr, 200, 0.42, 0);
+        assert!(pcm.iter().all(|&s| s.unsigned_abs() <= 32_000));
+        let rail = pcm.iter().filter(|s| s.unsigned_abs() >= 32_000).count();
+        assert!(rail < 40, "too many samples pinned to the ceiling: {rail}");
+        let gong_add_peak = {
+            // Residual vs the original sine, around the strike (200–280 ms)
+            let orig: Vec<i16> = (0..n)
+                .map(|i| {
+                    let t = i as f64 / sr as f64;
+                    (27_852.0 * (2.0 * std::f64::consts::PI * 180.0 * t).sin()).round() as i16
+                })
+                .collect();
+            let a = (sr as usize) * 200 / 1000;
+            let b = (sr as usize) * 280 / 1000;
+            pcm[a..b]
+                .iter()
+                .zip(&orig[a..b])
+                .map(|(m, v)| (*m as i32 - *v as i32).unsigned_abs())
+                .max()
+                .unwrap_or(0)
+        };
+        // Full-level gong peak is ~13762; a held duck should keep most of that.
+        assert!(gong_add_peak > 10_000, "gong add peak {gong_add_peak}");
     }
 
     #[test]
