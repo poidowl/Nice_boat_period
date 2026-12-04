@@ -952,22 +952,25 @@ mod tests {
 
     #[test]
     fn manzai_cast_voices_from_example() {
-        // P 2026-12-04: 司会 = Carbon 333 Hz, Mac = Neon above it with less breath,
-        // PC = Neon in the 200s Hz with more breath. Own rate 1 so everyone gets the same talk speed.
+        // P 2026-12-04: 司会 = plain Carbon, Mac = plain Neon, PC = Neon at 140 Hz
+        // with breath (asp/aspMid) doubled from Neon defaults. Own rate 1 so everyone
+        // gets the same talk speed (TALK_SPEED_DEFAULT 1.15 divides this rate).
         let ex_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("work/voices.json.example");
         let bank = VoiceBank::load_optional(&ex_path);
         let mc = bank.options_for(crate::roles::MC_NAME);
         let mac = bank.options_for("Mac");
         let pc = bank.options_for("PC");
+        let neon = KudaPreset::Kawaii.defaults();
         assert_eq!(mc.preset, KudaPreset::Clear);
         assert_eq!(mac.preset, KudaPreset::Kawaii);
         assert_eq!(pc.preset, KudaPreset::Kawaii);
-        assert_eq!(mc.hz, Some(333.0));
-        assert!(mac.hz.unwrap() > 333.0);
-        assert!((200.0..300.0).contains(&pc.hz.unwrap()));
+        // Unset fields fall through to the preset (Carbon 296 Hz / Neon 296 Hz).
+        assert!(mc.hz.is_none() && mc.asp.is_none() && mc.asp_mid.is_none());
+        assert!(mac.hz.is_none() && mac.asp.is_none() && mac.asp_mid.is_none());
+        assert_eq!(pc.hz, Some(140.0));
         assert!(pc.flat_hz.is_none());
-        assert!(mac.asp.unwrap() < mc.asp.unwrap() && mc.asp.unwrap() < pc.asp.unwrap());
-        assert!(mac.asp_mid.unwrap() < mc.asp_mid.unwrap() && mc.asp_mid.unwrap() < pc.asp_mid.unwrap());
+        assert_eq!(pc.asp, Some(neon.asp * 2.0));
+        assert_eq!(pc.asp_mid, Some(neon.asp_mid * 2.0));
         for o in [&mc, &mac, &pc] {
             assert_eq!(o.rate, Some(1.0));
         }

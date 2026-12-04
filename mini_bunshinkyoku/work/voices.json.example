@@ -36,36 +36,18 @@
   },
   "司会": {
     "preset": "Carbon",
-    "hz": 333,
-    "smile": 0.68,
-    "rdBase": 1.24,
-    "rdTail": 1.92,
-    "scoop": 1.3,
-    "asp": 0.04,
-    "aspMid": 0.1,
     "rate": 1
   },
   "Mac": {
     "preset": "Neon",
-    "hz": 390,
-    "smile": 0.54,
-    "rdBase": 1.4,
-    "rdTail": 2.14,
-    "scoop": 1.54,
-    "asp": 0.022,
-    "aspMid": 0.09,
     "rate": 1
   },
   "PC": {
     "preset": "Neon",
     "flatHz": null,
-    "hz": 250,
-    "smile": 0.54,
-    "rdBase": 1.4,
-    "rdTail": 2.14,
-    "scoop": 1.54,
-    "asp": 0.075,
-    "aspMid": 0.3,
+    "hz": 140,
+    "asp": 0.088,
+    "aspMid": 0.356,
     "rate": 1
   }
 }
