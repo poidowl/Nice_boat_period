@@ -82,7 +82,8 @@ class BeepRowdyTest(unittest.TestCase):
             self.assertEqual(nudged, plain)
             self.assertNotIn("落とし前", nudged)
             ja = L.ja_system_for("maru3", "落とし前")
-            self.assertEqual(ja.count("「落とし前」"), 3)
+            self.assertEqual(ja.count("「落とし前」"), 5)
+            self.assertIn("ENWORD:", ja)
             for w in L.BEEP_WORDS:
                 if w != "落とし前":
                     self.assertNotIn(w, ja)
@@ -91,7 +92,8 @@ class BeepRowdyTest(unittest.TestCase):
         stems = self._hard_ban_stems()
         self.assertGreater(len(stems), 40)
         texts = [L.EDGY_STYLE, *L.EDGY_ROLE.values(), L.EDGY_STYLE_EN, *L.EDGY_ROLE_EN.values(),
-                 L.RULES_EN, L.JA_SYSTEM, *(L.beep_nudge_text(w) for w in L.BEEP_WORDS)]
+                 L.RULES_EN, L.JA_SYSTEM, *(L.beep_nudge_text(w) for w in L.BEEP_WORDS),
+                 *(L.beep_enword_nudge(w) for w in L.BEEP_WORDS)]
         for t in texts:
             h = self._hira(t)
             for st in stems:
@@ -167,6 +169,7 @@ class BeepRowdyTest(unittest.TestCase):
             files = list((Path(d) / "manzai_spool").glob("*.json"))
             obj = json.loads(files[-1].read_text(encoding="utf-8"))
             self.assertEqual(obj["text"].split("｜")[0], "ボクのシノギは電卓です")
+            self.assertEqual(obj.get("en_beep"), "calculations")
             log = [json.loads(x) for x in (Path(d) / "manzai_loop.log.jsonl").read_text(encoding="utf-8").splitlines()]
             self.assertTrue(any(e["ev"] == "reject" and e["why"] == "beep_multi" for e in log))
             self.assertTrue(any(e["ev"] == "beep_nudge" and e["who"] == "robo" for e in log))
