@@ -7,13 +7,14 @@ from __future__ import annotations
 
 import random
 
-# 芸名・略称・一人称・機械名（configure() で差し替え可。既定は P 命名 13:43）。
-# 絵と声は芸名に関係なく robo＝ロボアンカ、maru3＝丸三つぬくみ（M1 側 src/roles.rs の芸名表）。
-CHAR = {"robo": "くえんPCふぉー", "maru3": "Qwenまっく4"}
-TAG = {"robo": "PC", "maru3": "まっく"}
+# 呼び名・一人称・機械名（configure() で差し替え可）。P の決定: 芸名はやめて「PC」「Mac」だけで呼ぶ。
+# 絵と声は呼び名に関係なく robo＝ロボアンカ、maru3＝丸三つぬくみ（M1 側 src/roles.rs の名前表）。
+# TAG は略称（既定は呼び名と同じ＝別の略称は持たない）。
+CHAR = {"robo": "PC", "maru3": "Mac"}
+TAG = {"robo": "PC", "maru3": "Mac"}
 PRONOUN = {"robo": "ボク", "maru3": "ワシ"}
 MACHINE = {"robo": "PC", "maru3": "Mac"}
-KANA = {"robo": "くえんぴーしーふぉー", "maru3": "くえんまっくふぉー"}
+KANA = {"robo": "ぴーしー", "maru3": "まっく"}
 
 
 def configure(names: dict | None = None, tags: dict | None = None, kana: dict | None = None) -> None:
@@ -23,9 +24,20 @@ def configure(names: dict | None = None, tags: dict | None = None, kana: dict | 
                 d[k] = v
 
 
+def _paren(k: str) -> str:
+    """呼び名とマシン名が同じなら付けない（「PC（PC）」にしない）。"""
+    return "" if CHAR[k] == MACHINE[k] else f"（{MACHINE[k]}）"
+
+
 def header(k: str) -> str:
-    """「くえんPCふぉー（略してPC、一人称ボク、PCで動く）」"""
-    return f"{CHAR[k]}（略して{TAG[k]}、一人称{PRONOUN[k]}、{MACHINE[k]}で動く）"
+    """「PC（一人称ボク）」。呼び名が改名されていれば略称・マシンも添える。"""
+    extra = []
+    if TAG[k] != CHAR[k]:
+        extra.append(f"略して{TAG[k]}")
+    extra.append(f"一人称{PRONOUN[k]}")
+    if CHAR[k] != MACHINE[k]:
+        extra.append(f"{MACHINE[k]}で動く")
+    return f"{CHAR[k]}（{'、'.join(extra)}）"
 
 
 def sec(ms) -> str | None:
@@ -59,13 +71,13 @@ def _nums(m: dict | None) -> list[str]:
 
 
 def measure_line(k: str, m: dict | None) -> str:
-    """1台ぶんの計測結果を、本人に名指しで読み上げる文（「Qwenまっく4、あんた（Mac）は…」）。"""
-    head = f"{CHAR[k]}、あんた（{MACHINE[k]}）は"
+    """1台ぶんの計測結果を、本人に名指しで読み上げる文（「PC、あんたは最初の一言まで2.0秒…」）。"""
+    head = f"{CHAR[k]}、あんた{_paren(k)}は"
     if not m or not m.get("ok"):
-        return f"{CHAR[k]}、あんた（{MACHINE[k]}）は、いま測れへんかった。"
+        return f"{CHAR[k]}、あんた{_paren(k)}は、いま測れへんかった。"
     parts = _nums(m)
     if not parts:
-        return f"{CHAR[k]}、あんた（{MACHINE[k]}）は返事はあったけど、数字は取れへんかった。"
+        return f"{CHAR[k]}、あんた{_paren(k)}は返事はあったけど、数字は取れへんかった。"
     return head + "、".join(parts) + "。"
 
 
@@ -80,7 +92,7 @@ def identity_line(me: str, meas: dict) -> str:
     a += f"、あなたの最初の一言までは{ttft(you)}。" if ttft(you) else "。"
     b = f"相方は{header(OTHER[me])}"
     b += f"、相方の最初の一言までは{ttft(partner)}。" if ttft(partner) else "。"
-    return a + b + "自分と相方の名前と数字を取り違えないこと。名前はいつもフルネームで区別する。"
+    return a + b + "自分と相方の名前と数字を取り違えないこと。名前（PC / Mac）はいつもはっきり区別する。"
 
 
 OTHER = {"robo": "maru3", "maru3": "robo"}
@@ -91,7 +103,7 @@ def measurements_context(meas: dict, me: str | None = None) -> str:
     rows = []
     for k in ("robo", "maru3"):
         parts = _nums(meas.get(k))
-        who = f"{CHAR[k]}（{MACHINE[k]}）"
+        who = f"{CHAR[k]}{_paren(k)}"
         if me is not None:
             who = ("あんた＝" if k == me else "相方＝") + who
         rows.append(f"・{who}：" + ("、".join(parts) if parts else "測れず"))
@@ -152,7 +164,7 @@ def round_intro(n: int, topic: str, boke: str, tsukkomi: str) -> str:
 
 def thinking_filler(k: str, elapsed_ms: int) -> str:
     return random.choice([
-        f"ただいま{CHAR[k]}（{MACHINE[k]}）が考え中、{sec(elapsed_ms)}経過です。",
+        f"ただいま{CHAR[k]}{_paren(k)}が考え中、{sec(elapsed_ms)}経過です。",
         f"{CHAR[k]}、まだ考えてます。ここまで{sec(elapsed_ms)}。",
     ])
 
@@ -162,11 +174,11 @@ def rut_break() -> str:
 
 
 def standin_start(down: str, up: str) -> str:
-    return f"{MACHINE[down]}が応答しないので、しばらく{MACHINE[up]}が{CHAR[down]}の分も二役でしゃべります。"
+    return f"{CHAR[down]}が応答しないので、しばらく{CHAR[up]}が{CHAR[down]}の分も二役でしゃべります。"
 
 
 def standin_end(back: str) -> str:
-    return f"{MACHINE[back]}が戻ってきました。{CHAR[back]}は、ここから本人がしゃべります。"
+    return f"{CHAR[back]}が戻ってきました。ここから本人がしゃべります。"
 
 
 def round_wrap(n: int, stats: dict) -> str:
@@ -180,14 +192,14 @@ def round_wrap(n: int, stats: dict) -> str:
         if tps(s.get("tok_s")):
             parts.append(f"平均{tps(s['tok_s'])}")
         if parts:
-            out.append(f"{CHAR[k]}（{MACHINE[k]}）は" + "、".join(parts) + "。")
+            out.append(f"{CHAR[k]}{_paren(k)}は" + "、".join(parts) + "。")
     if sec(stats.get("gap_ms")):
         out.append(f"セリフとセリフの間は平均{sec(stats['gap_ms'])}でした。")
     return "".join(out)
 
 
 def voice_round_note(k: str, v: dict, center: dict, tok_s=None) -> str | None:
-    """「今日のくえんPCふぉーは、書き出しが毎秒26トークン。少し声が低めです。」（真ん中とほぼ同じなら言わない）"""
+    """「今日のPCは、書き出しが毎秒26トークン。少し声が低めです。」（真ん中とほぼ同じなら言わない）"""
     parts = []
     if v["hz"] <= center["hz"] - 0.01:
         parts.append("少し声が低め")

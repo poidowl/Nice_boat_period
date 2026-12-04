@@ -49,8 +49,7 @@ def tts_reading(text: str, name_kana: dict[str, str]) -> str:
 _HANGUL = re.compile(r"[\uac00-\ud7af\u1100-\u11ff]")
 _KANA = re.compile(r"[\u3040-\u30ff]")
 _THINK = re.compile(r"<think>.*?</think>", re.S)
-SPEAKER_NAMES = ["くえんPCふぉー", "Qwenまっく4", "ロボアンカ", "ロボ", "丸三つぬくみ", "丸三つ", "着替えぬくみ", "ぬくみ", "司会",
-                 "PC", "まっく"]
+SPEAKER_NAMES = ["PC", "Mac", "ロボアンカ", "ロボ", "丸三つぬくみ", "丸三つ", "着替えぬくみ", "ぬくみ", "司会", "まっく"]
 
 
 def add_speaker_names(*names: str) -> None:
@@ -151,6 +150,32 @@ def has_persona_pronoun_drift(who: str, line: str) -> bool:
     return any(r.search(line) for r in _PRONOUN_BANNED.get(who, ()))
 
 
+def has_unfilled_placeholder(s: str) -> bool:
+    """M1 の factcheck.rs has_unfilled_placeholder と同じ判定（{ } ｛ ｝、〇〇/◯◯、短い <..> ＜..＞）。
+    これに当たる行は M1 が unfilled_placeholder で落とす。"""
+    if any(c in s for c in "{}｛｝"):
+        return True
+    if "〇〇" in s or "◯◯" in s:
+        return True
+    for o, c in (("<", ">"), ("＜", "＞")):
+        i = s.find(o)
+        if i >= 0:
+            j = s.find(c, i + 1)
+            if j >= 0:
+                inner = s[i + 1:j].strip()
+                if inner and len(inner) <= 12:
+                    return True
+    return False
+
+
+_YEAR = re.compile(r"[0-9０-９]{4}\s*年")
+
+
+def has_datetime_or_measured_claim(s: str) -> bool:
+    """M1 が llm_wrote_datetime_or_fake_measured で落とす典型（「実測値」を名乗る、2026年 のような西暦）。"""
+    return "実測値" in s or "時点の実測" in s or bool(_YEAR.search(s))
+
+
 def reject_reason(line: str, recent: list[str], prev_other: str | None,
                   sim_max: float = 0.35, echo_max: float = 0.5, who: str | None = None) -> str | None:
     """この行を流さない理由。None なら流してよい。"""
@@ -158,6 +183,10 @@ def reject_reason(line: str, recent: list[str], prev_other: str | None,
         return "empty"
     if not _KANA.search(line):
         return "no_kana"
+    if has_unfilled_placeholder(line):
+        return "placeholder"
+    if has_datetime_or_measured_claim(line):
+        return "datetime_claim"
     if has_leak(line):
         return "lang_leak"
     if who and has_persona_pronoun_drift(who, line):
