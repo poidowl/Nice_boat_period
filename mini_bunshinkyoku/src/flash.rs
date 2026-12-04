@@ -36,6 +36,89 @@ pub fn english_line(raw: &str) -> Option<String> {
     Some(collapsed)
 }
 
+/// How long the small "pop" card of a word stays up before the full-size card (kai `fcap.js`: scale .9 → 1 in 1/9 s).
+pub const EN_POP_MS: u32 = 66;
+
+/// One step of the English flash: from `start_ms` the card for `words[word]` is up (`pop` = the small first frame).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnStep {
+    pub start_ms: u32,
+    pub word: usize,
+    pub pop: bool,
+}
+
+/// English flash subtitle plan for one line: the words (flashed one at a time) and when each shows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnPlan {
+    pub words: Vec<String>,
+    pub steps: Vec<EnStep>,
+}
+
+/// kai `fcap.js` word cut: one word per flash, except that a short word (3 letters or fewer, no trailing
+/// punctuation) rides with the next one while the pair stays within 14 characters.
+pub fn en_words(text: &str) -> Vec<String> {
+    let raw: Vec<&str> = text.split_whitespace().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < raw.len() {
+        let w = raw[i];
+        let letters = w.chars().filter(|c| c.is_ascii_alphanumeric()).count();
+        let ends_punct = w.ends_with(['.', '!', '?', ',', ';', ':']);
+        if letters <= 3 && !ends_punct && i + 1 < raw.len() && w.chars().count() + 1 + raw[i + 1].chars().count() <= 14 {
+            out.push(format!("{w} {}", raw[i + 1]));
+            i += 2;
+        } else {
+            out.push(w.to_string());
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Timing of the English flash, ported from kai `fcap.js` (`enStart` / `kizami` / `draw`): each word gets a share of the
+/// voice length (`.94` of it) by weight (longer words and sentence / clause ends hold longer); when the voice is long
+/// the whole sentence is flashed again, up to 3 laps at 0.17 s per weight unit; the last word stays up to the end.
+pub fn plan_en_flash(text: &str, total_ms: u32) -> Option<EnPlan> {
+    let words = en_words(text);
+    if words.is_empty() {
+        return None;
+    }
+    let weights: Vec<f64> = words
+        .iter()
+        .map(|w| {
+            let pause = if w.ends_with(['.', '!', '?']) {
+                0.9
+            } else if w.ends_with([',', ';', ':']) {
+                0.45
+            } else {
+                0.0
+            };
+            1.0 + (w.chars().count().min(12) as f64) / 6.0 + pause
+        })
+        .collect();
+    let sum: f64 = weights.iter().sum();
+    let dur = (total_ms as f64 * 0.94).max(1200.0);
+    let one_lap = (sum * 170.0).max(300.0);
+    let laps = ((dur / one_lap).floor() as u32).clamp(1, 3);
+    let per = dur / laps as f64;
+    let mut steps: Vec<EnStep> = Vec::new();
+    for lap in 0..laps {
+        let mut acc = 0.0;
+        for (i, w) in weights.iter().enumerate() {
+            let start = (lap as f64 * per + acc / sum * per) as u32;
+            let span = (w / sum * per) as u32;
+            acc += w;
+            // a word long enough pops in small first, then settles; a very short one shows full size at once
+            let pops = span > 3 * EN_POP_MS;
+            steps.push(EnStep { start_ms: start, word: i, pop: pops });
+            if pops {
+                steps.push(EnStep { start_ms: start + EN_POP_MS, word: i, pop: false });
+            }
+        }
+    }
+    Some(EnPlan { words, steps })
+}
+
 fn is_clause_break(c: char) -> bool {
     matches!(c, '、' | '。' | '！' | '？' | '!' | '?' | '\n')
 }
@@ -340,6 +423,34 @@ mod tests {
         let chunks = plan_flash("一、二、三", "いち", &[0, 200, 400, 600], 800);
         assert_eq!(chunks.len(), 3);
         assert!(chunks.windows(2).all(|w| w[0].start_ms <= w[1].start_ms));
+    }
+
+    #[test]
+    fn en_words_pair_short_words_like_kai() {
+        assert_eq!(en_words("I am the Mac, not a PC."), vec!["I am", "the Mac,", "not a", "PC."]);
+        assert_eq!(en_words("  Honestly   no. "), vec!["Honestly", "no."]);
+        assert!(en_words("   ").is_empty());
+    }
+
+    #[test]
+    fn en_flash_spreads_the_words_over_the_voice_and_repeats_a_long_one() {
+        let p = plan_en_flash("That is a fridge, not a hat.", 4_000).unwrap();
+        assert_eq!(p.words, vec!["That", "is a", "fridge,", "not a", "hat."]);
+        // every word shows, in order, inside the voice (94 %), and the steps never go backwards
+        assert!(p.steps.windows(2).all(|w| w[0].start_ms <= w[1].start_ms));
+        assert_eq!(p.steps[0].start_ms, 0);
+        assert!(p.steps.iter().all(|s| s.start_ms < 4_000));
+        let first_lap: Vec<usize> = p.steps.iter().filter(|s| !s.pop).map(|s| s.word).take(5).collect();
+        assert_eq!(first_lap, vec![0, 1, 2, 3, 4]);
+        // each long enough word pops in small first, then the full card follows 66 ms later
+        assert!(p.steps[0].pop && !p.steps[1].pop && p.steps[1].word == 0);
+        assert_eq!(p.steps[1].start_ms, EN_POP_MS);
+        // a 4 s voice has room for two laps of this sentence (a lap is about 1.8 s at 0.17 s a weight unit)
+        assert!(p.steps.iter().filter(|s| s.word == 0 && !s.pop).count() >= 2);
+        // a short voice is one lap, and a tiny one still gets the 1.2 s floor
+        let q = plan_en_flash("Fine, whatever.", 900).unwrap();
+        assert_eq!(q.steps.iter().filter(|s| s.word == 0 && !s.pop).count(), 1);
+        assert!(plan_en_flash("", 1_000).is_none());
     }
 
     #[test]
