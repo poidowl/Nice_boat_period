@@ -23,7 +23,7 @@ LINE_H = 26
 # and Rust ぬくみ (y 150), so the text never crosses her face or the caption.
 # Keep in step with THINK_COLS in stage.rs.
 # No THINK label: the left slot is the LLM panel, the right slot is only a few lines.
-COLUMNS = [(866, 72, 1256, 146)]  # right strip only; left of the crop stays empty
+COLUMNS = [(24, 378, 413, 560), (866, 72, 1256, 146)]
 LABEL_XY = None
 TEXT_COL = (203, 213, 225)
 LABEL_COL = (56, 189, 248)
@@ -109,15 +109,16 @@ def run_self_test():
             row = center[y * FRAME_W * 3:(y + 1) * FRAME_W * 3]
             assert row[band_start:band_end] == bytes(band_end - band_start), "centre band must stay empty"
         if ok:
+            has_left_ink = any(
+                any(center[(y * FRAME_W + 24) * 3:(y * FRAME_W + 413) * 3])
+                for y in range(378, 438)
+            )
+            assert has_left_ink, "left column should contain text"
             has_right_ink = any(
                 any(center[(y * FRAME_W + 866) * 3:(y * FRAME_W + 1256) * 3])
                 for y in range(72, 146)
             )
             assert has_right_ink, "right strip above ぬくみ should contain text"
-            # Left of the crop must stay empty (live-coding panel).
-            for y in range(FRAME_H):
-                row = center[y * FRAME_W * 3:(y + 1) * FRAME_W * 3]
-                assert row[:437 * 3] == bytes(437 * 3), f"ink in the left column at y={y}"
             # Rust ぬくみ's box is x 851..1271, y 150..720 — must stay empty.
             for y in range(150, FRAME_H):
                 row = center[y * FRAME_W * 3:(y + 1) * FRAME_W * 3]

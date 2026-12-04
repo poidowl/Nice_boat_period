@@ -2019,9 +2019,8 @@ fn draw_llm_panel(buf: &mut [u8], panel: &LlmPanelState, frame_idx: u64) {
     }
 }
 
-/// Vertical crop for short-form viewers: the centre 406px of the 1280px frame (x 437..843). Actors
-/// live inside it. The left column (x 0..437) is kept empty for a future live-coding panel; the
-/// right column carries the thinking overlay above ぬくみ, plus the clock, outfit caption, and meter.
+/// Vertical crop for short-form viewers: the centre 405px of the 1280px frame. Actors live inside it;
+/// the wide columns on either side carry the LLM thinking overlay.
 pub const CROP_CENTRE_X: i32 = 640;
 pub const CROP_HALF_W: i32 = 203;
 /// Fixed marks. ぬくみ stands on the left, ロボアンカ on the right, the guest between them.
@@ -2077,34 +2076,37 @@ fn sample_bilinear(src: &[u8], x: f32, y: f32) -> [u8; 3] {
     }
     out
 }
-/// Compact C.B. roster just above the subtitle card, inside the vertical crop. Mac/PC already show
-/// the full model on the subtitle, so the bar is only the speaker plus the quant (or 台本). This
-/// leaves x 0..437 empty. The bar sits below the desk line (y 468) and flush with the subtitle (y 526).
-pub const CB_LINEUP_X: i32 = CROP_CENTRE_X - CROP_HALF_W; // 437
-pub const CB_LINEUP_Y: i32 = 478;
-/// Width / height of the picture drawn by `scripts/render_cb_pgm.py`.
-pub const CB_LINEUP_W: i32 = CROP_HALF_W * 2; // 406
-pub const CB_LINEUP_H: i32 = 48;
-/// Retired left-column widgets (LLM IDLE / interview badge). Positions stay at the old left slot so
-/// `LEFT_STATUS=1` still draws them there; they are off by default and are not part of the C.B. move.
+/// The C.B. lineup sits in the top-left corner (the stream admin screen hides the top of the
+/// frame from the operator). The M1 meter sits in the right column, over ぬくみ.
+pub const CB_LINEUP_X: i32 = 12;
+pub const CB_LINEUP_Y: i32 = 0;
+/// Height of the picture drawn by `scripts/render_cb_pgm.py`.
+pub const CB_LINEUP_H: i32 = 216;
+/// The 关亡婆 / デ量 one-line indicator, directly under the C.B. lineup in the left column.
 pub const LLM_PANEL_X: i32 = 12;
-pub const LLM_PANEL_Y: i32 = 222;
+pub const LLM_PANEL_Y: i32 = CB_LINEUP_Y + CB_LINEUP_H + 6; // 222
 pub const LLM_PANEL_W: i32 = 264;
 pub const LLM_PANEL_H: i32 = 110;
-/// The interview progress badge, directly under the LLM panel in the left column (retired).
+/// The interview progress badge ("デ量が答えを考え中" ...), directly under the LLM panel in the left
+/// column. It is up to 252 wide (x 12..264) and 32 tall. P asked for it under the C.B. lineup.
 pub const BADGE_X: i32 = 12;
 pub const BADGE_Y: i32 = LLM_PANEL_Y + LLM_PANEL_H + 6; // 338
 pub const BADGE_H: i32 = 32;
-/// (x0, x1, y0, y1) of each thinking column. One strip only: the gap between the outfit-name
-/// caption (under the JST clock, ends y 68) and Rust ぬくみ (y 150) in the right column, so the
-/// text never crosses her face, the caption, the clock, or the meter. Keep in step with `COLUMNS`
-/// in `scripts/render_thinking_pgm.py`.
-const THINK_COLS: [(i32, i32, i32, i32); 1] = [(866, 1256, 72, 146)];
+/// Bottom of the left thinking column (the left side below this is kept clear).
+const LEFT_THINK_BOTTOM: i32 = 560;
+/// (x0, x1, y0, y1) of each thinking column. The left one starts below the badge;
+/// the right one sits in the gap between the outfit-name caption (under the JST clock,
+/// ends y 68) and Rust ぬくみ (y 150), so the text never crosses her face or the caption.
+/// Keep in step with `COLUMNS` in `scripts/render_thinking_pgm.py`.
+const THINK_COLS: [(i32, i32, i32, i32); 2] = [
+    (24, 413, BADGE_Y + BADGE_H + 8, LEFT_THINK_BOTTOM), // 378..560
+    (866, 1256, 72, 146),
+];
 
 const SIDE_FILL: [u8; 3] = [8, 10, 18];
 
 /// Replaces the wide backdrop outside the vertical crop with a flat fill, so the studio is drawn
-/// only inside the band. The left column stays empty; the right column carries the thinking text.
+/// only inside the band and the side columns carry just the thinking text.
 fn paint_side_columns(buf: &mut [u8]) {
     let band_x0 = CROP_CENTRE_X - CROP_HALF_W;
     let band_x1 = CROP_CENTRE_X + CROP_HALF_W;
@@ -2212,8 +2214,11 @@ pub const CB_PC_MODEL: &str = "Qwen4-35B-A3B UD-Q4_K_XL";
 pub const CB_PC_SPEC: &str = "RAM 32GB + GeForce 4060";
 pub const CB_MAC_MODEL: &str = "Qwen4-35B-A3B UD-Q3_K_XL";
 pub const CB_MAC_SPEC: &str = "M6 Mac mini 32GB";
-/// Height of the compact manzai C.B. bar (same as the plain lineup). The old tall left block is gone.
-pub const CB_MANZAI_H: i32 = CB_LINEUP_H;
+/// Max height of the manzai C.B. picture: the renderer picks the largest type that fits (MANZAI_MAX_H
+/// in scripts/render_cb_pgm.py). P found the 272 px block too small to read, so during manzai it may
+/// run down over the left thinking column (to y 548, above the M1 meter at 570); the block paints the
+/// side fill under itself so thinking text does not show through.
+pub const CB_MANZAI_H: i32 = 548;
 
 /// `CB_MANZAI=0` at start keeps the plain lineup even while manzai runs.
 fn cb_manzai_env_allows() -> bool {
@@ -2339,15 +2344,6 @@ fn manzai_rows_from(st: &CbManzai, speaker: &str, now: std::time::Instant) -> Op
 }
 
 fn cb_script_path() -> Option<std::path::PathBuf> {
-    // cargo test / preview dumps run the exe from CARGO_TARGET_DIR, so a walk from
-    // current_exe never reaches the crate scripts. The live Mac binary still finds
-    // them by walking up from itself; this just covers the test/preview path.
-    if let Ok(dir) = std::env::var("CARGO_MANIFEST_DIR") {
-        let direct = std::path::PathBuf::from(dir).join("scripts/render_cb_pgm.py");
-        if direct.is_file() {
-            return Some(direct);
-        }
-    }
     let mut dir = std::env::current_exe().ok()?;
     dir.pop();
     for _ in 0..8 {
@@ -2496,59 +2492,29 @@ fn draw_cb_lineup(buf: &mut [u8], speaker: &str, model: &str) {
     draw_cb_rows(buf, &cb_rows_now(speaker, model));
 }
 
-fn cb_bar_caption(line1: &str) -> String {
-    // Compact label for the ASCII stand-in (and as a last resort). Skip names we must not show.
-    if line1.contains("デ量") || line1.chars().any(|c| c as u32 == 0x5173) {
-        return String::new();
-    }
-    if line1.contains("台本") {
-        return "script".to_string();
-    }
-    // Pull a quant like Q4_K_XL / IQ4_XS out of the model string.
-    let upper = line1.to_ascii_uppercase();
-    if let Some(at) = upper.find("IQ").or_else(|| {
-        ["Q2", "Q3", "Q4", "Q5", "Q6", "Q8"].iter().filter_map(|q| upper.find(q)).min()
-    }) {
-        let rest = &upper[at..];
-        let end = rest
-            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-            .unwrap_or(rest.len());
-        let tok = &rest[..end];
-        if tok.contains('_') || tok.starts_with("IQ") {
-            return tok.to_string();
-        }
-    }
-    line1.chars().take(12).collect()
-}
-
 fn draw_cb_rows(buf: &mut [u8], rows: &[CbRow]) {
-    // Dark backing so the two-line roster stays readable over the desk, without using the
-    // side-column fill on the crop. The Python overlay is keyed on black, so this shows through.
-    fill_rect(
-        buf,
-        CB_LINEUP_X,
-        CB_LINEUP_Y,
-        CB_LINEUP_W,
-        CB_LINEUP_H,
-        [12, 16, 28],
-        230,
-    );
     if let Some(overlay) = cb_picture(rows) {
+        if rows.iter().any(|r| !r.line2.is_empty()) {
+            // Manzai block reaches into the thinking column: cover it so the two never overlap.
+            fill_rect(buf, CB_LINEUP_X, CB_LINEUP_Y, overlay.width as i32, overlay.height as i32, SIDE_FILL, 255);
+        }
+        // Top-left corner. 32pt (down to 22pt), two or three lines per entry, so it can be read.
         blit_keyed(buf, &overlay, CB_LINEUP_X, CB_LINEUP_Y);
         return;
     }
-    // No Japanese renderer: ASCII 5x7 stand-in, three columns, tag + quant.
-    let n = rows.len().max(1) as i32;
-    let col_w = CB_LINEUP_W / n;
-    for (i, r) in rows.iter().enumerate() {
+    // No Japanese renderer (not a Mac): ASCII 5x7 stand-in, tag instead of the stage name.
+    let mut y = CB_LINEUP_Y + 8;
+    for r in rows {
         let color = if r.on { [226, 232, 240] } else { [148, 163, 184] };
-        let x = CB_LINEUP_X + i as i32 * col_w + 6;
-        let mark = if r.on { "*" } else { "-" };
-        draw_ascii(buf, x, CB_LINEUP_Y + 8, 1, &format!("{} {}", r.tag, mark), color);
-        let cap = cb_bar_caption(&r.line1);
-        if !cap.is_empty() {
-            draw_ascii(buf, x, CB_LINEUP_Y + 26, 1, &cap, color);
+        draw_ascii(buf, 16, y, 1, &format!("{} C.B.", r.tag), color);
+        y += 12;
+        draw_ascii(buf, 16, y, 1, &r.line1, color);
+        y += 12;
+        if !r.line2.is_empty() {
+            draw_ascii(buf, 16, y, 1, &r.line2, color);
+            y += 12;
         }
+        y += 8;
     }
 }
 
@@ -2676,7 +2642,7 @@ mod tests {
     }
 
     #[test]
-    fn cb_lineup_sits_above_the_subtitle_in_the_crop() {
+    fn cb_lineup_stays_on_the_side_column_between_lines() {
         let mut world = StageWorld::new();
         let mut buf = vec![0u8; FRAME_BYTES];
         world.step_and_render(
@@ -2689,62 +2655,25 @@ mod tests {
             None,
             "",
         );
-        let crop_l = (CROP_CENTRE_X - CROP_HALF_W) as usize;
         let mut ink = 0u32;
-        let (mut min_y, mut max_y, mut min_x, mut max_x) = (i32::MAX, -1i32, i32::MAX, -1i32);
-        for y in CB_LINEUP_Y..CB_LINEUP_Y + CB_LINEUP_H {
-            for x in CB_LINEUP_X..CB_LINEUP_X + CB_LINEUP_W {
+        let (mut min_y, mut max_y) = (i32::MAX, -1);
+        for y in 0..CB_LINEUP_Y + CB_LINEUP_H {
+            for x in CB_LINEUP_X..420 {
                 let i = (y as usize * WIDTH + x as usize) * 3;
                 if buf[i..i + 3] != SIDE_FILL {
                     ink += 1;
                     min_y = min_y.min(y);
                     max_y = max_y.max(y);
-                    min_x = min_x.min(x);
-                    max_x = max_x.max(x);
                 }
             }
         }
-        assert!(ink > 40, "C.B. bar should be drawn above the subtitle, ink={ink}");
-        assert!(min_y >= CB_LINEUP_Y && max_y < CB_LINEUP_Y + CB_LINEUP_H, "lineup ink {min_y}..{max_y}");
-        assert!(min_x >= CB_LINEUP_X && max_x < CB_LINEUP_X + CB_LINEUP_W, "lineup ink x {min_x}..{max_x}");
-        assert_eq!(CB_LINEUP_X, CROP_CENTRE_X - CROP_HALF_W);
-        assert_eq!(CB_LINEUP_W, CROP_HALF_W * 2);
-        assert_eq!(CB_LINEUP_Y + CB_LINEUP_H, 526, "bar must sit flush with the subtitle card");
-        assert!(CB_LINEUP_Y >= 472, "bar covers the desk line");
-        // Real typography (Pillow / JXA), not the ASCII stand-in, when the script is on the path.
-        if cb_script_path().is_some() {
-            let rows = [
-                CbRow {
-                    name: "PC".into(),
-                    tag: "PC".into(),
-                    line1: CB_PC_MODEL.into(),
-                    line2: CB_PC_SPEC.into(),
-                    on: false,
-                },
-                CbRow {
-                    name: "Mac".into(),
-                    tag: "MAC".into(),
-                    line1: CB_MAC_MODEL.into(),
-                    line2: CB_MAC_SPEC.into(),
-                    on: true,
-                },
-                CbRow {
-                    name: "司会".into(),
-                    tag: "MC".into(),
-                    line1: CB_MC_DETAIL.into(),
-                    line2: String::new(),
-                    on: false,
-                },
-            ];
-            let ov = render_cb_overlay(&rows).expect("C.B. script should render the compact bar");
-            assert_eq!(ov.width, CB_LINEUP_W as usize, "bar width");
-            assert_eq!(ov.height, CB_LINEUP_H as usize, "bar height");
-        }
-        // The whole left column (x 0..437) stays empty for the live-coding panel.
-        for y in 0..HEIGHT {
-            for x in 0..crop_l {
+        assert!(ink > 40, "C.B. lineup should stay written in the top-left, ink={ink}");
+        assert!(max_y < CB_LINEUP_Y + CB_LINEUP_H, "lineup ink {min_y}..{max_y}");
+        // The old spot (bottom-left, y500..) is free for the M1 meter.
+        for y in 500..716usize {
+            for x in 12..420usize {
                 let i = (y * WIDTH + x) * 3;
-                assert_eq!(buf[i..i + 3], SIDE_FILL, "left of crop ({x},{y}) should be empty");
+                assert_eq!(buf[i..i + 3], SIDE_FILL, "bottom-left ({x},{y}) should be empty now");
             }
         }
     }
@@ -2985,8 +2914,8 @@ mod tests {
         assert!(!colors_near([217, 119, 3], amber, 2));
     }
 
-    /// Left-column HUD that may still appear if LEFT_STATUS is restored: the LLM panel and badge.
-    /// The C.B. roster and the thinking overlay no longer live here.
+    /// Left-column HUD: C.B. lineup (short or manzai block), the LLM panel, and the badge.
+    /// The M1 meter no longer lives here.
     fn left_column_hud(x: usize, y: usize) -> bool {
         let left = x < (CROP_CENTRE_X - CROP_HALF_W) as usize;
         if !left {
@@ -2995,7 +2924,8 @@ mod tests {
         let in_box = |x0: i32, y0: i32, w: i32, h: i32| {
             (x0 as usize..(x0 + w) as usize).contains(&x) && (y0 as usize..(y0 + h) as usize).contains(&y)
         };
-        in_box(LLM_PANEL_X, LLM_PANEL_Y, LLM_PANEL_W, LLM_PANEL_H)
+        in_box(CB_LINEUP_X, CB_LINEUP_Y, 416, CB_MANZAI_H)
+            || in_box(LLM_PANEL_X, LLM_PANEL_Y, LLM_PANEL_W, LLM_PANEL_H)
             || in_box(BADGE_X, BADGE_Y, 252, BADGE_H)
     }
 
@@ -3020,16 +2950,9 @@ mod tests {
     fn band_masses(buf: &[u8]) -> (u32, u32) {
         let x0 = (CROP_CENTRE_X - CROP_HALF_W) as usize;
         let x1 = (CROP_CENTRE_X + CROP_HALF_W) as usize;
-        // The compact C.B. bar sits in this band (y 478..526) and its light glyphs
-        // match the skin predicate; skip it so the count is only the characters.
-        let bar_y0 = CB_LINEUP_Y as usize;
-        let bar_y1 = (CB_LINEUP_Y + CB_LINEUP_H) as usize;
         let mut skin = 0u32;
         let mut cyan = 0u32;
         for y in 80..640 {
-            if y >= bar_y0 && y < bar_y1 {
-                continue;
-            }
             for x in x0..x1 {
                 let i = (y * WIDTH + x) * 3;
                 let (r, g, b) = (buf[i], buf[i + 1], buf[i + 2]);
@@ -3173,7 +3096,7 @@ mod tests {
     #[test]
     fn right_thinking_column_does_not_touch_rust_nukumi() {
         use crate::rust_nukumi::{BOX_X, BOX_Y};
-        let (x0, x1, y0, y1) = THINK_COLS[0];
+        let (x0, x1, y0, y1) = THINK_COLS[1];
         assert!(x0 >= CROP_CENTRE_X + CROP_HALF_W, "right thinking enters the crop at x={x0}");
         assert!(x1 <= WIDTH as i32);
         assert!(y0 >= 36, "right thinking overlaps the clock: y0={y0}");
@@ -3266,13 +3189,10 @@ mod tests {
                 }
             }
         }
-        assert!(ink > 40, "manzai C.B. bar is drawn, ink={ink}");
-        assert!(max_y < CB_LINEUP_Y + CB_LINEUP_H, "block ink bottom {max_y}");
-        assert!(max_y >= CB_LINEUP_Y, "block ink starts above the bar, y={max_y}");
-        assert!(max_x < CB_LINEUP_X + CB_LINEUP_W, "block must stay inside the crop bar, x={max_x}");
-        assert!(CB_LINEUP_X >= CROP_CENTRE_X - CROP_HALF_W);
-        assert!(CB_LINEUP_X + CB_LINEUP_W <= CROP_CENTRE_X + CROP_HALF_W);
-        assert!(CB_LINEUP_Y + CB_LINEUP_H <= 526, "bar must stay above the subtitle card");
+        assert!(ink > 40, "manzai C.B. block is drawn, ink={ink}");
+        assert!(max_y < CB_LINEUP_Y + CB_MANZAI_H, "block ink bottom {max_y}");
+        assert!(CB_LINEUP_Y + CB_MANZAI_H <= LEFT_THINK_BOTTOM, "block must end above the left gap");
+        assert!(max_x < CROP_CENTRE_X - CROP_HALF_W, "block must stay left of the vertical crop, x={max_x}");
     }
 
     #[test]
