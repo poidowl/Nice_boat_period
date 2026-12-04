@@ -51,6 +51,7 @@ cargo run --release -- --doctor-obs
 cargo run --release -- --from-obs --work ./work --scripts ./scripts
 ```
 
+- **X 同時配信（任意）**: 同じ `service.json` の `settings` に `"x_server"`（`rtmps://…` か `rtmp://…`）と `"x_key"` を手で足すと、エンコードは1回のまま ffmpeg の `tee` で YouTube と X の両方へ送ります（X の鍵も YouTube と同じ `LocalRtmpRelay` 経由で `ps` に出ません）。どちらかが空・無しなら今まで通り YouTube のみ。X が落ちても YouTube は止まらず、X は再接続しません（再起動で復帰）。`--doctor-obs` で X の host/port と鍵の長さだけ確認できます。`--rtmp-url2 <URL>` でも指定可（鍵が `ps` に見えるので非推奨）。
 - **物理緊急退避＆復帰**: `touch ./work/STOP` で即座にキュー破棄＋`NICE_BOAT` 無音避難、`rm ./work/STOP` で `LIVE` 復帰。
 - **視聴者コメント投入**: `echo "今夜もぬるいね！｜こんやもぬるいね！" > ./work/now.txt`
 

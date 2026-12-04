@@ -124,6 +124,55 @@ impl Utterance {
 pub enum AirTarget {
     LocalMp4(PathBuf),
     ZeroKeyRtmp(RtmpEndpoint),
+    /// One encode fanned out by ffmpeg's `tee` muxer to `primary` (YouTube) and `extra` (X).
+    /// Each destination gets its own `LocalRtmpRelay`, so neither real key ever reaches `ps`.
+    ZeroKeyRtmpTee {
+        primary: RtmpEndpoint,
+        extra: RtmpEndpoint,
+    },
+}
+
+/// Backslash-escape `chars` (and `\\` itself) for one level of FFmpeg `av_get_token`-style parsing.
+fn escape_level(s: &str, chars: &[char]) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for c in s.chars() {
+        if c == '\\' || chars.contains(&c) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Escape a slave *option value* for the tee muxer output string: first for the `[k=v:k=v]` option
+/// parser (`:` `]` `'`), then for the outer `|`-separated slave tokenizer (`|` `'`).
+fn tee_escape_option_value(v: &str) -> String {
+    escape_level(&escape_level(v, &[':', ']', '\'']), &['|', '\''])
+}
+
+/// Escape a slave *URL* for the outer `|`-separated slave tokenizer.
+fn tee_escape_url(u: &str) -> String {
+    escape_level(u, &['|', '\''])
+}
+
+/// Builds the ffmpeg `-f tee` output string for YouTube + X from public tcUrls and relay-local URLs
+/// (both contain only dummy keys). YouTube keeps ffmpeg's default failure policy (a YouTube failure
+/// ends ffmpeg exactly as in single-output mode so the supervisor restarts the broadcaster), while X is
+/// `onfail=ignore` behind a drop-on-overflow fifo thread so a failing or stalled X can never stop or
+/// stall the encoder that feeds YouTube.
+fn tee_dual_output_spec(
+    primary_tcurl: &str,
+    primary_local_url: &str,
+    extra_tcurl: &str,
+    extra_local_url: &str,
+) -> String {
+    format!(
+        "[f=flv:rtmp_tcurl={}]{}|[f=flv:onfail=ignore:use_fifo=1:fifo_options=drop_pkts_on_overflow=1\\\\:queue_size=600:rtmp_tcurl={}]{}",
+        tee_escape_option_value(primary_tcurl),
+        tee_escape_url(primary_local_url),
+        tee_escape_option_value(extra_tcurl),
+        tee_escape_url(extra_local_url),
+    )
 }
 
 struct ActiveClip {
@@ -152,6 +201,7 @@ pub struct AirEngine {
     audio_worker: Option<JoinHandle<()>>,
     ffmpeg: Child,
     relay: Option<LocalRtmpRelay>,
+    relay_extra: Option<LocalRtmpRelay>,
     fifo_path: PathBuf,
 }
 
@@ -173,6 +223,7 @@ impl AirEngine {
         }
 
         let mut relay: Option<LocalRtmpRelay> = None;
+        let mut relay_extra: Option<LocalRtmpRelay> = None;
 
         let mut cmd = Command::new(resolve_ffmpeg().unwrap_or_else(|| PathBuf::from("ffmpeg")));
         cmd.args(["-y", "-loglevel", "warning"])
@@ -258,12 +309,37 @@ impl AirEngine {
                     .arg(r.local_ffmpeg_url());
                 relay = Some(r);
             }
+            AirTarget::ZeroKeyRtmpTee { primary, extra } => {
+                let primary_tcurl = primary.public_tcurl();
+                let extra_tcurl = extra.public_tcurl();
+                let r = LocalRtmpRelay::spawn(primary)?;
+                let r_extra = match LocalRtmpRelay::spawn(extra) {
+                    Ok(x) => x,
+                    Err(e) => {
+                        r.shutdown();
+                        return Err(e);
+                    }
+                };
+                let spec = tee_dual_output_spec(
+                    &primary_tcurl,
+                    r.local_ffmpeg_url(),
+                    &extra_tcurl,
+                    r_extra.local_ffmpeg_url(),
+                );
+                cmd.args(["-map", "0:v:0", "-map", "1:a:0", "-f", "tee"])
+                    .arg(spec);
+                relay = Some(r);
+                relay_extra = Some(r_extra);
+            }
         }
 
         let mut ffmpeg = match cmd.stdin(Stdio::piped()).stderr(Stdio::inherit()).spawn() {
             Ok(child) => child,
             Err(e) => {
                 if let Some(r) = relay {
+                    r.shutdown();
+                }
+                if let Some(r) = relay_extra {
                     r.shutdown();
                 }
                 let _ = std::fs::remove_file(&fifo_path);
@@ -476,6 +552,7 @@ impl AirEngine {
             audio_worker: Some(audio_worker),
             ffmpeg,
             relay,
+            relay_extra,
             fifo_path,
         })
     }
@@ -594,6 +671,9 @@ impl AirEngine {
             let _ = h.join();
         }
         if let Some(r) = self.relay.take() {
+            r.shutdown();
+        }
+        if let Some(r) = self.relay_extra.take() {
             r.shutdown();
         }
         let _ = std::fs::remove_file(&self.fifo_path);
@@ -728,6 +808,183 @@ mod tests {
             std::process::id(),
             seq
         ))
+    }
+
+    const FAKE_YT_KEY: &str = "fake-yt-key-1111-2222-3333";
+    const FAKE_X_KEY: &str = "fake_x_key_AbCdEf123456";
+
+    fn fake_endpoint(tls: bool, host: &str, port: u16, app: &str, key: &str) -> RtmpEndpoint {
+        RtmpEndpoint {
+            tls,
+            host: host.into(),
+            port,
+            app: app.into(),
+            key: key.into(),
+        }
+    }
+
+    #[test]
+    fn tee_escape_handles_colons_pipes_quotes_and_backslashes() {
+        assert_eq!(
+            tee_escape_option_value("rtmps://x.example.com:443/x"),
+            "rtmps\\\\://x.example.com\\\\:443/x"
+        );
+        assert_eq!(tee_escape_url("rtmp://127.0.0.1:1935/a|b'c"), "rtmp://127.0.0.1:1935/a\\|b\\'c");
+        // option value level: `]` is escaped for the option parser, `|` only for the outer tokenizer.
+        assert_eq!(tee_escape_option_value("a]b|c"), "a\\\\]b\\|c");
+    }
+
+    #[test]
+    fn tee_dual_spec_has_both_slaves_x_ignores_failure_and_youtube_aborts() {
+        let yt = fake_endpoint(true, "a.rtmp.youtube.com", 443, "live2", FAKE_YT_KEY);
+        let x = fake_endpoint(true, "x-ingest.example.com", 443, "x", FAKE_X_KEY);
+        // Local URLs only ever carry same-length dummy keys, never the real ones.
+        let yt_local = format!("rtmp://127.0.0.1:41001/live2/{}", "D".repeat(FAKE_YT_KEY.len()));
+        let x_local = format!("rtmp://127.0.0.1:41002/x/{}", "E".repeat(FAKE_X_KEY.len()));
+        let spec = tee_dual_output_spec(&yt.public_tcurl(), &yt_local, &x.public_tcurl(), &x_local);
+
+        let slaves: Vec<&str> = spec.split('|').collect();
+        assert_eq!(slaves.len(), 2, "{}", spec);
+        assert!(slaves[0].starts_with("[f=flv:rtmp_tcurl=rtmps\\\\://a.rtmp.youtube.com\\\\:443/live2]rtmp://127.0.0.1:41001/live2/DDD"));
+        assert!(!slaves[0].contains("onfail"), "YouTube must keep the default (abort) policy");
+        assert!(slaves[1].starts_with("[f=flv:onfail=ignore:use_fifo=1:fifo_options=drop_pkts_on_overflow=1\\\\:queue_size=600:rtmp_tcurl=rtmps\\\\://x-ingest.example.com\\\\:443/x]rtmp://127.0.0.1:41002/x/EEE"));
+        assert!(!spec.contains(FAKE_YT_KEY));
+        assert!(!spec.contains(FAKE_X_KEY));
+    }
+
+    #[test]
+    fn tee_dual_spec_uses_the_extra_scheme_as_is_for_plain_rtmp() {
+        let x = fake_endpoint(false, "x-ingest.example.com", 80, "live", FAKE_X_KEY);
+        let spec = tee_dual_output_spec("rtmps://a.rtmp.youtube.com:443/live2", "rtmp://127.0.0.1:1/live2/k", &x.public_tcurl(), "rtmp://127.0.0.1:2/live/k2");
+        assert!(spec.contains("rtmp_tcurl=rtmp\\\\://x-ingest.example.com\\\\:80/live]"), "{}", spec);
+    }
+
+    #[test]
+    fn air_target_debug_masks_both_keys() {
+        let t = AirTarget::ZeroKeyRtmpTee {
+            primary: fake_endpoint(true, "a.rtmp.youtube.com", 443, "live2", FAKE_YT_KEY),
+            extra: fake_endpoint(true, "x-ingest.example.com", 443, "x", FAKE_X_KEY),
+        };
+        let dbg = format!("{:?}", t);
+        assert!(!dbg.contains(FAKE_YT_KEY) && !dbg.contains(FAKE_X_KEY), "{}", dbg);
+        assert!(dbg.contains("REDACTED"));
+    }
+
+    fn free_local_port() -> u16 {
+        std::net::TcpListener::bind(("127.0.0.1", 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    }
+
+    fn process_args(pid: u32) -> String {
+        let out = Command::new("ps")
+            .args(["-o", "args=", "-p", &pid.to_string()])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    /// End to end with fake local RTMP ingests: one encode is tee'd to two relays; killing the X
+    /// ingest mid-stream must leave the primary output streaming, and `ps` must show no real key.
+    #[test]
+    fn dual_output_primary_keeps_streaming_when_x_ingest_dies() {
+        let Some(ffmpeg_bin) = resolve_ffmpeg() else {
+            eprintln!("skipped: ffmpeg not found");
+            return;
+        };
+        let (p_port, x_port) = (free_local_port(), free_local_port());
+        let p_out = temp_mp4_path("dual_primary").with_extension("flv");
+        let x_out = temp_mp4_path("dual_x").with_extension("flv");
+        let listen = |port: u16, out: &Path| {
+            Command::new(&ffmpeg_bin)
+                .args(["-y", "-loglevel", "error", "-analyzeduration", "1000000", "-listen", "1", "-i"])
+                .arg(format!("rtmp://127.0.0.1:{}/live2/ingest", port))
+                .args(["-c", "copy", "-f", "flv"])
+                .arg(out)
+                .stdin(Stdio::null())
+                .spawn()
+                .unwrap()
+        };
+        let mut p_srv = listen(p_port, &p_out);
+        let mut x_srv = listen(x_port, &x_out);
+        thread::sleep(Duration::from_millis(600));
+
+        let target = AirTarget::ZeroKeyRtmpTee {
+            primary: fake_endpoint(false, "127.0.0.1", p_port, "live2", FAKE_YT_KEY),
+            extra: fake_endpoint(false, "127.0.0.1", x_port, "live2", FAKE_X_KEY),
+        };
+        let mut engine = AirEngine::spawn(target, true, true).unwrap();
+        let args = process_args(engine.ffmpeg.id());
+        assert!(args.contains("-f tee"), "{}", args);
+        assert!(!args.contains(FAKE_YT_KEY) && !args.contains(FAKE_X_KEY), "key leaked in ps: {}", args);
+
+        // The fake ingests analyze ~1 s of stream before they start writing their file.
+        thread::sleep(Duration::from_millis(4500));
+        let x_size_before = std::fs::metadata(&x_out).map(|m| m.len()).unwrap_or(0);
+        assert!(x_size_before > 0, "X ingest never received data");
+        let p_size_mid = std::fs::metadata(&p_out).map(|m| m.len()).unwrap_or(0);
+        assert!(p_size_mid > 0, "primary ingest never received data");
+
+        let _ = x_srv.kill();
+        let _ = x_srv.wait();
+        // Static test frames encode to little data and the fake ingest buffers its file writes, so poll.
+        let waited = Instant::now();
+        let mut p_size_after = p_size_mid;
+        while p_size_after <= p_size_mid && waited.elapsed() < Duration::from_secs(12) {
+            thread::sleep(Duration::from_millis(250));
+            p_size_after = std::fs::metadata(&p_out).map(|m| m.len()).unwrap_or(0);
+        }
+        assert!(engine.is_ffmpeg_alive(), "ffmpeg must survive an X ingest failure");
+        assert!(p_size_after > p_size_mid, "primary stopped growing after X died");
+
+        let t0 = Instant::now();
+        engine.shutdown();
+        assert!(t0.elapsed() < Duration::from_secs(8), "shutdown too slow: {:?}", t0.elapsed());
+        let _ = p_srv.kill();
+        let _ = p_srv.wait();
+        let _ = std::fs::remove_file(&p_out);
+        let _ = std::fs::remove_file(&x_out);
+    }
+
+    /// X ingest unreachable from the very start (wrong host/port): YouTube still goes live.
+    #[test]
+    fn dual_output_primary_streams_when_x_ingest_is_down_from_the_start() {
+        let Some(ffmpeg_bin) = resolve_ffmpeg() else {
+            eprintln!("skipped: ffmpeg not found");
+            return;
+        };
+        let (p_port, x_port) = (free_local_port(), free_local_port()); // nothing ever listens on x_port
+        let p_out = temp_mp4_path("dual_down_primary").with_extension("flv");
+        let mut p_srv = Command::new(&ffmpeg_bin)
+            .args(["-y", "-loglevel", "error", "-analyzeduration", "1000000", "-listen", "1", "-i"])
+            .arg(format!("rtmp://127.0.0.1:{}/live2/ingest", p_port))
+            .args(["-c", "copy", "-f", "flv"])
+            .arg(&p_out)
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap();
+        thread::sleep(Duration::from_millis(600));
+
+        let target = AirTarget::ZeroKeyRtmpTee {
+            primary: fake_endpoint(false, "127.0.0.1", p_port, "live2", FAKE_YT_KEY),
+            extra: fake_endpoint(false, "127.0.0.1", x_port, "live2", FAKE_X_KEY),
+        };
+        let mut engine = AirEngine::spawn(target, true, true).unwrap();
+        let waited = Instant::now();
+        let mut size = 0;
+        while size == 0 && waited.elapsed() < Duration::from_secs(12) {
+            thread::sleep(Duration::from_millis(250));
+            size = std::fs::metadata(&p_out).map(|m| m.len()).unwrap_or(0);
+        }
+        assert!(engine.is_ffmpeg_alive(), "ffmpeg must survive an unreachable X ingest");
+        assert!(size > 0, "primary ingest received nothing while X was down");
+
+        engine.shutdown();
+        let _ = p_srv.kill();
+        let _ = p_srv.wait();
+        let _ = std::fs::remove_file(&p_out);
     }
 
     #[test]

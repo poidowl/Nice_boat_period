@@ -7,6 +7,8 @@
 //! - `fuse.rs` "No Text, No Air" gate (`ViewerComment` -> `SilentDrop`, `Skit` -> `NICE_BOAT` + auto-recover)
 //! - `--from-obs` reads OBS `global.ini` (`ProfileDir`) -> `service.json` into memory with `pgrep -ix obs` interlock
 //!   and upgrades YouTube RTMP to encrypted RTMPS (`:443`) automatically
+//! - optional X simulcast: `service.json` `settings.x_server` + `settings.x_key` (or `--rtmp-url2`) adds a second
+//!   output; ffmpeg encodes once and `tee`s to YouTube and X (X is `onfail=ignore`)
 //! - `LocalRtmpRelay` feeds `ffmpeg` a dummy key + public `-rtmp_tcurl` and swaps the real key
 //!   in-memory into `openssl s_client` (`ps aux` zero key)
 
@@ -33,7 +35,7 @@ use mini_bunshinkyoku::fuse::{
 use mini_bunshinkyoku::jsonl_io::{cap_jsonl_keep_tail, read_jsonl_tail_with_backup};
 use mini_bunshinkyoku::kuda::{synth_utterance_timed, VoiceBank};
 use mini_bunshinkyoku::obs_import::{
-    ensure_obs_not_running, is_obs_process_running, load_obs_endpoint, RtmpEndpoint,
+    ensure_obs_not_running, is_obs_process_running, load_obs_service, RtmpEndpoint,
 };
 use mini_bunshinkyoku::shelf::SkitShelf;
 use mini_bunshinkyoku::stage::{SceneCue, StagePlan, SubtitleOverlay};
@@ -95,6 +97,7 @@ fn parse_args() -> Result<Config, String> {
     let mut plain_rtmp = false;
     let mut obs_config_dir: Option<PathBuf> = None;
     let mut rtmp_url: Option<String> = None;
+    let mut rtmp_url2: Option<String> = None;
     let mut llm_url: Option<String> = None;
     let mut llm_model = String::from(DEFAULT_LLM_MODEL);
     let mut explicit_duration: Option<u64> = None;
@@ -139,6 +142,7 @@ fn parse_args() -> Result<Config, String> {
                 }
             }
             "--rtmp-url" => rtmp_url = args.next(),
+            "--rtmp-url2" => rtmp_url2 = args.next(),
             "--llm-url" => llm_url = args.next(),
             "--llm-model" => {
                 if let Some(v) = args.next() {
@@ -169,19 +173,34 @@ fn parse_args() -> Result<Config, String> {
 
     if doctor_obs {
         let obs_running = is_obs_process_running();
-        match load_obs_endpoint(obs_config_dir.as_deref()) {
-            Ok(mut ep) => {
+        match load_obs_service(obs_config_dir.as_deref()) {
+            Ok(svc) => {
+                let mut ep = svc.primary;
                 if !plain_rtmp {
                     ep = ep.upgrade_youtube_tls();
                 }
+                // X destination (service.json x_server/x_key): metadata only, never the key.
+                let x_json = match &svc.extra {
+                    Ok(Some(x)) => format!(
+                        ",\"x_scheme\":\"{}\",\"x_host\":\"{}\",\"x_port\":{},\"x_app\":\"{}\",\"x_key_len\":{}",
+                        if x.tls { "rtmps" } else { "rtmp" },
+                        json_escape(&x.host),
+                        x.port,
+                        json_escape(&x.app),
+                        x.key.len()
+                    ),
+                    Ok(None) => String::new(),
+                    Err(e) => format!(",\"x_error\":\"{}\"", json_escape(e)),
+                };
                 println!(
-                    "{{\"ok\":true,\"obs_running\":{},\"scheme\":\"{}\",\"host\":\"{}\",\"port\":{},\"app\":\"{}\",\"key_len\":{}}}",
+                    "{{\"ok\":true,\"obs_running\":{},\"scheme\":\"{}\",\"host\":\"{}\",\"port\":{},\"app\":\"{}\",\"key_len\":{}{}}}",
                     obs_running,
                     if ep.tls { "rtmps" } else { "rtmp" },
                     json_escape(&ep.host),
                     ep.port,
                     json_escape(&ep.app),
-                    ep.key.len()
+                    ep.key.len(),
+                    x_json
                 );
                 process::exit(0);
             }
@@ -199,18 +218,26 @@ fn parse_args() -> Result<Config, String> {
     let is_live_rtmp = from_obs || rtmp_url.is_some();
     let target = if from_obs {
         ensure_obs_not_running()?;
-        let mut ep = load_obs_endpoint(obs_config_dir.as_deref())?;
+        let svc = load_obs_service(obs_config_dir.as_deref())?;
+        let mut ep = svc.primary;
         if !plain_rtmp {
             ep = ep.upgrade_youtube_tls();
         }
-        AirTarget::ZeroKeyRtmp(ep)
+        let extra = match svc.extra {
+            Ok(x) => x,
+            Err(e) => {
+                eprintln!("[mini_bunshinkyoku] X output disabled (YouTube only): {}", e);
+                None
+            }
+        };
+        air_target_with_extra(ep, extra, rtmp_url2.as_deref())
     } else if let Some(url) = rtmp_url {
         ensure_obs_not_running()?;
         let mut ep = RtmpEndpoint::from_full_url(&url)?;
         if !plain_rtmp {
             ep = ep.upgrade_youtube_tls();
         }
-        AirTarget::ZeroKeyRtmp(ep)
+        air_target_with_extra(ep, None, rtmp_url2.as_deref())
     } else {
         AirTarget::LocalMp4(out_mp4)
     };
@@ -258,6 +285,36 @@ fn parse_args() -> Result<Config, String> {
     })
 }
 
+/// Single output (unchanged) unless a second RTMP(S) destination (X) is configured via `service.json`
+/// `x_server`+`x_key` or `--rtmp-url2` (CLI wins). The extra endpoint never gets the YouTube rtmps
+/// upgrade; an invalid `--rtmp-url2` is logged (without the key) and the broadcast stays single-output.
+fn air_target_with_extra(
+    primary: RtmpEndpoint,
+    service_extra: Option<RtmpEndpoint>,
+    cli_url2: Option<&str>,
+) -> AirTarget {
+    let mut extra = service_extra;
+    if let Some(url) = cli_url2 {
+        match RtmpEndpoint::from_full_url(url) {
+            Ok(x) => extra = Some(x),
+            Err(e) => eprintln!("[mini_bunshinkyoku] --rtmp-url2 ignored (YouTube only): {}", e),
+        }
+    }
+    match extra {
+        Some(extra) => {
+            eprintln!(
+                "[mini_bunshinkyoku] simulcast: second output {}://{}:{}/{} (key masked); one encode, tee to both",
+                if extra.tls { "rtmps" } else { "rtmp" },
+                extra.host,
+                extra.port,
+                extra.app
+            );
+            AirTarget::ZeroKeyRtmpTee { primary, extra }
+        }
+        None => AirTarget::ZeroKeyRtmp(primary),
+    }
+}
+
 fn print_usage() {
     eprintln!(
         "Usage: mini_bunshinkyoku [OPTIONS]\n\
@@ -267,6 +324,8 @@ fn print_usage() {
          Options:\n\
            --from-obs               Read server+key from OBS service.json (aborts if OBS is running)\n\
            --doctor-obs             Inspect OBS service.json metadata safely (never prints key)\n\
+           --rtmp-url2 <URL>        Optional second output (X) as rtmp(s)://host/app/key; same encode, tee to both.\n\
+                                    (key is visible in ps; prefer service.json x_server/x_key)\n\
            --plain-rtmp             Do not auto-upgrade YouTube rtmp://:1935 to rtmps://:443\n\
            --obs-config-dir <DIR>   Override OBS Studio config directory\n\
            --out <MP4>              Local preview MP4 output path (default: ./work/air_preview.mp4)\n\

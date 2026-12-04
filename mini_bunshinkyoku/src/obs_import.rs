@@ -183,6 +183,12 @@ pub fn default_obs_config_dir() -> Option<PathBuf> {
 
 /// Read OBS `global.ini` (`ProfileDir` preferred over `Profile`) and load `service.json`.
 pub fn load_obs_endpoint(obs_config_dir: Option<&Path>) -> Result<RtmpEndpoint, String> {
+    load_obs_service(obs_config_dir).map(|svc| svc.primary)
+}
+
+/// Same lookup as [`load_obs_endpoint`], but also returns the optional second (X) destination
+/// taken from the same `service.json` `settings` (`x_server` + `x_key`).
+pub fn load_obs_service(obs_config_dir: Option<&Path>) -> Result<ObsService, String> {
     let base = match obs_config_dir {
         Some(p) => p.to_path_buf(),
         None => default_obs_config_dir().ok_or_else(|| String::from("obs_home_dir_not_found"))?,
@@ -235,12 +241,23 @@ pub fn load_obs_endpoint(obs_config_dir: Option<&Path>) -> Result<RtmpEndpoint, 
                 continue;
             }
         };
-        match parse_service_json(&raw) {
-            Ok(ep) => return Ok(ep),
+        match parse_service_json_with_x(&raw) {
+            Ok(svc) => return Ok(svc),
             Err(e) => last_err = e,
         }
     }
     Err(last_err)
+}
+
+/// Primary (YouTube) endpoint plus the optional extra (X) endpoint from the same `service.json`.
+///
+/// `extra` is `Ok(None)` when `x_server`/`x_key` are absent or empty (single-output behaviour), and
+/// `Err(code)` when they are present but invalid; callers must then stream the primary output only.
+/// Error codes never contain the key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ObsService {
+    pub primary: RtmpEndpoint,
+    pub extra: Result<Option<RtmpEndpoint>, String>,
 }
 
 fn parse_global_ini_basic_profile(ini: &str) -> (Option<String>, Option<String>) {
@@ -277,11 +294,34 @@ fn parse_global_ini_basic_profile(ini: &str) -> (Option<String>, Option<String>)
 }
 
 pub fn parse_service_json(raw: &str) -> Result<RtmpEndpoint, String> {
+    parse_service_json_with_x(raw).map(|svc| svc.primary)
+}
+
+/// Parse `service.json` `settings.server`/`settings.key` plus optional `settings.x_server`/`settings.x_key`.
+/// The X destination is used verbatim (no YouTube rtmps upgrade is ever applied to it).
+pub fn parse_service_json_with_x(raw: &str) -> Result<ObsService, String> {
     let scope = extract_json_object(raw, "settings").unwrap_or(raw);
     let server = extract_json_string(scope, "server").unwrap_or_default();
     let key = extract_json_string(scope, "key").unwrap_or_default();
     let service = extract_json_string(scope, "service");
-    RtmpEndpoint::from_server_and_key(&server, &key, service.as_deref())
+    let primary = RtmpEndpoint::from_server_and_key(&server, &key, service.as_deref())?;
+
+    let x_server = extract_json_string(scope, "x_server").unwrap_or_default();
+    let x_key = extract_json_string(scope, "x_key").unwrap_or_default();
+    let extra = if x_server.trim().is_empty() || x_key.trim().is_empty() {
+        if x_server.trim().is_empty() != x_key.trim().is_empty() {
+            Err(String::from(
+                "x_service_incomplete: set both x_server and x_key (X output disabled)",
+            ))
+        } else {
+            Ok(None)
+        }
+    } else if x_server.trim().eq_ignore_ascii_case("auto") {
+        Err(String::from("x_service_auto_server: x_server must be an explicit rtmp(s):// URL"))
+    } else {
+        RtmpEndpoint::from_server_and_key(&x_server, &x_key, None).map(Some)
+    };
+    Ok(ObsService { primary, extra })
 }
 
 fn extract_json_object<'a>(raw: &'a str, field: &str) -> Option<&'a str> {
@@ -415,5 +455,108 @@ mod tests {
             r#"{"type":"rtmp_common","settings":{"service":"YouTube - RTMPS","server":"rtmps://a.rtmp.youtube.com:443/live2","key":""}}"#,
         );
         assert!(empty.is_err());
+    }
+
+    const FAKE_YT_KEY: &str = "fake-yt-1111-2222-3333";
+    const FAKE_X_KEY: &str = "fake_x_key_ABCDEF123456";
+
+    fn service_json(extra: &str) -> String {
+        format!(
+            r#"{{"type":"rtmp_common","settings":{{"service":"YouTube - RTMPS","server":"rtmps://a.rtmp.youtube.com:443/live2","key":"{}"{}}}}}"#,
+            FAKE_YT_KEY, extra
+        )
+    }
+
+    #[test]
+    fn service_json_without_x_fields_is_single_output() {
+        let svc = parse_service_json_with_x(&service_json("")).unwrap();
+        assert_eq!(svc.extra, Ok(None));
+        assert_eq!(svc.primary.host, "a.rtmp.youtube.com");
+        // Same primary as the legacy parser.
+        assert_eq!(svc.primary, parse_service_json(&service_json("")).unwrap());
+        // Empty x fields behave like absent ones.
+        let empty = parse_service_json_with_x(&service_json(r#","x_server":"","x_key":"""#)).unwrap();
+        assert_eq!(empty.extra, Ok(None));
+    }
+
+    #[test]
+    fn service_json_with_x_fields_parses_rtmps_and_rtmp_without_youtube_upgrade() {
+        let extra = format!(r#","x_server":"rtmps://x-ingest.example.com:443/x","x_key":"{}""#, FAKE_X_KEY);
+        let svc = parse_service_json_with_x(&service_json(&extra)).unwrap();
+        let x = svc.extra.unwrap().expect("x endpoint");
+        assert!(x.tls);
+        assert_eq!((x.host.as_str(), x.port, x.app.as_str()), ("x-ingest.example.com", 443, "x"));
+        assert_eq!(x.key, FAKE_X_KEY);
+        // primary is unaffected by x fields (and `"key"` does not match `"x_key"`).
+        assert_eq!(svc.primary.key, FAKE_YT_KEY);
+
+        let plain = format!(r#","x_server":"rtmp://x-ingest.example.com:80/live/","x_key":"{}""#, FAKE_X_KEY);
+        let x = parse_service_json_with_x(&service_json(&plain)).unwrap().extra.unwrap().unwrap();
+        assert!(!x.tls);
+        assert_eq!(x.port, 80);
+        // Even a YouTube-looking X host is never upgraded unless the caller asks (main only upgrades primary).
+        assert_eq!(x.public_tcurl(), "rtmp://x-ingest.example.com:80/live");
+    }
+
+    #[test]
+    fn service_json_x_fields_before_key_order_and_partial_or_bad_x_never_break_primary() {
+        // x fields placed before server/key must not confuse the primary parse.
+        let raw = format!(
+            r#"{{"settings":{{"x_key":"{}","x_server":"rtmps://x-ingest.example.com/x","server":"rtmps://a.rtmp.youtube.com:443/live2","key":"{}"}}}}"#,
+            FAKE_X_KEY, FAKE_YT_KEY
+        );
+        let svc = parse_service_json_with_x(&raw).unwrap();
+        assert_eq!(svc.primary.key, FAKE_YT_KEY);
+        let x = svc.extra.unwrap().unwrap();
+        assert_eq!(x.port, 443);
+        assert_eq!(x.key, FAKE_X_KEY);
+
+        let only_server = parse_service_json_with_x(&service_json(r#","x_server":"rtmps://x-ingest.example.com/x""#)).unwrap();
+        assert!(only_server.extra.as_ref().unwrap_err().starts_with("x_service_incomplete"));
+        let only_key = parse_service_json_with_x(&service_json(&format!(r#","x_key":"{}""#, FAKE_X_KEY))).unwrap();
+        assert!(only_key.extra.as_ref().unwrap_err().starts_with("x_service_incomplete"));
+        assert!(!only_key.extra.as_ref().unwrap_err().contains(FAKE_X_KEY));
+
+        let bad_scheme = parse_service_json_with_x(&service_json(&format!(
+            r#","x_server":"http://x-ingest.example.com/x","x_key":"{}""#,
+            FAKE_X_KEY
+        )))
+        .unwrap();
+        assert!(bad_scheme.extra.is_err());
+        assert_eq!(bad_scheme.primary.key, FAKE_YT_KEY);
+        let auto = parse_service_json_with_x(&service_json(&format!(r#","x_server":"auto","x_key":"{}""#, FAKE_X_KEY))).unwrap();
+        assert!(auto.extra.is_err());
+    }
+
+    #[test]
+    fn obs_service_debug_never_prints_either_key() {
+        let extra = format!(r#","x_server":"rtmps://x-ingest.example.com:443/x","x_key":"{}""#, FAKE_X_KEY);
+        let svc = parse_service_json_with_x(&service_json(&extra)).unwrap();
+        let dbg = format!("{:?}", svc);
+        assert!(!dbg.contains(FAKE_X_KEY), "{}", dbg);
+        assert!(!dbg.contains(FAKE_YT_KEY), "{}", dbg);
+        assert!(dbg.contains(&format!("<REDACTED:{}B>", FAKE_X_KEY.len())));
+        let x_only = format!("{:?}", svc.extra.unwrap().unwrap());
+        assert!(!x_only.contains("fake_x_key"));
+    }
+
+    #[test]
+    fn load_obs_service_reads_x_fields_via_directory_scan_fallback_without_global_ini() {
+        // OBS here keeps ProfileDir in user.ini, so global.ini has no [Basic] ProfileDir: the scan must still work.
+        let tmp = std::env::temp_dir().join(format!("nb_obs_x_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let prof_dir = tmp.join("basic/profiles/無題");
+        fs::create_dir_all(&prof_dir).unwrap();
+        fs::write(tmp.join("global.ini"), "[General]\nPre23Defaults=false\n").unwrap();
+        let extra = format!(r#","x_server":"rtmps://x-ingest.example.com:443/x","x_key":"{}""#, FAKE_X_KEY);
+        fs::write(prof_dir.join("service.json"), service_json(&extra)).unwrap();
+
+        let svc = load_obs_service(Some(&tmp)).expect("scan fallback");
+        assert_eq!(svc.primary.key, FAKE_YT_KEY);
+        assert_eq!(svc.extra.unwrap().unwrap().host, "x-ingest.example.com");
+        // Legacy entry point is unchanged.
+        assert_eq!(load_obs_endpoint(Some(&tmp)).unwrap().key, FAKE_YT_KEY);
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
