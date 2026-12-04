@@ -2146,8 +2146,11 @@ pub fn build_score(text: &str, opts: &ScoreOptions) -> Score {
             let st = (12.0 * (f0_macro[t].max(70.0) / med_f0.max(70.0)).log2()).clamp(-4.5, 6.0);
             effort[t] = (1.0 + a_lung * st).max(0.55);
             if voiced_bool[t] {
-                rd_sm[t] = (rd_sm[t] - 0.042 * st).max(0.92);
-                chink_sm[t]=(chink_sm[t]*(1.0-0.055*st)).max(0.04);
+                // v0.2.1: clear articulation keeps rd/chink fixed under accent effort.
+                if !opts.clear_artic {
+                    rd_sm[t] = (rd_sm[t] - 0.042 * st).max(0.92);
+                    chink_sm[t] = (chink_sm[t] * (1.0 - 0.055 * st)).max(0.04);
+                }
             }
         }
         let sm_effort = smooth1(&effort, 16.0);

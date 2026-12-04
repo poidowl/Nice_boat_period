@@ -66,9 +66,17 @@ impl VoiceBank {
         if let Some(exact) = self.overrides.get(trimmed) {
             return exact.clone();
         }
-        // A manzai comedian without its own voices.json entry uses its drawn character's entry.
+        // A renamed manzai comedian uses the `PC` / `Mac` entry first, then its drawn character's.
         let key = crate::roles::voice_key(trimmed);
         if key != trimmed {
+            let seat = match crate::roles::cast_role(trimmed) {
+                Some(crate::roles::Role::Robo) => crate::roles::DEFAULT_ROBO_NAME,
+                Some(crate::roles::Role::Maru3) => crate::roles::DEFAULT_MARU3_NAME,
+                _ => "",
+            };
+            if let Some(exact) = self.overrides.get(seat) {
+                return exact.clone();
+            }
             if let Some(exact) = self.overrides.get(key) {
                 return exact.clone();
             }
@@ -913,10 +921,10 @@ mod tests {
         }"#;
         let migrated = VoiceBank::from_json_str(stale_v013).options_for("ぬくみ");
         assert_eq!(migrated.preset, KudaPreset::Clear);
-        assert_eq!(migrated.rd_base, Some(1.36));
+        assert_eq!(migrated.rd_base, Some(KudaPreset::Clear.defaults().rd_base));
         assert_eq!(migrated.asp_mid, Some(0.068));
 
-        // tokiko main d5af5a7, Carbon, seed 42, 24 kHz: 116400 samples, RMS 0.08096.
+        // tokiko main e7b7ff4 (v0.2.1), Carbon, seed 42, 24 kHz: 116400 samples, RMS 0.08170.
         let phrase = "きょうは、がっこうで、ちゃっかり、じゅんびして、がんばるよ！";
         let raw_out = synth_kuda(phrase, &nukumi_def);
         assert_eq!(raw_out.samples.len(), 116_400);
@@ -940,6 +948,35 @@ mod tests {
         assert!(timed.beep_ranges[0].1 > timed.beep_ranges[0].0);
         let peak = timed.pcm.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
         assert!(peak > 8_000, "clear preset PCM peak too low: {}", peak);
+    }
+
+    #[test]
+    fn manzai_cast_voices_from_example() {
+        // P 2026-12-04: 司会 = plain Carbon, Mac = plain Neon, PC = Neon at 140 Hz
+        // with breath (asp/aspMid) doubled from Neon defaults. Own rate 1 so everyone
+        // gets the same talk speed (TALK_SPEED_DEFAULT 1.15 divides this rate).
+        let ex_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("work/voices.json.example");
+        let bank = VoiceBank::load_optional(&ex_path);
+        let mc = bank.options_for(crate::roles::MC_NAME);
+        let mac = bank.options_for("Mac");
+        let pc = bank.options_for("PC");
+        let neon = KudaPreset::Kawaii.defaults();
+        assert_eq!(mc.preset, KudaPreset::Clear);
+        assert_eq!(mac.preset, KudaPreset::Kawaii);
+        assert_eq!(pc.preset, KudaPreset::Kawaii);
+        // Unset fields fall through to the preset (Carbon 296 Hz / Neon 296 Hz).
+        assert!(mc.hz.is_none() && mc.asp.is_none() && mc.asp_mid.is_none());
+        assert!(mac.hz.is_none() && mac.asp.is_none() && mac.asp_mid.is_none());
+        assert_eq!(pc.hz, Some(140.0));
+        assert!(pc.flat_hz.is_none());
+        assert_eq!(pc.asp, Some(neon.asp * 2.0));
+        assert_eq!(pc.asp_mid, Some(neon.asp_mid * 2.0));
+        for o in [&mc, &mac, &pc] {
+            assert_eq!(o.rate, Some(1.0));
+        }
+        // A renamed comedian keeps its seat's voice.
+        crate::roles::register_cast("テスト改名ぴーしー", crate::roles::Role::Robo);
+        assert_eq!(bank.options_for("テスト改名ぴーしー").hz, pc.hz);
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! Articulation and phrase pitch from poidowl/tokiko main d5af5a7 (KUDA v0.2.0).
+//! Articulation from poidowl/tokiko main d5af5a7 (KUDA v0.2.0); phrase pitch from main e7b7ff4 (KUDA v0.2.1).
 use super::score::{MoraEvent, MAX_M};
 use super::text::{AccentPhrase, Consonant, Manner, MoraKind, Place, Vowel};
 use std::f64::consts::PI;
@@ -33,12 +33,29 @@ pub(super) fn pitch(
     hz: f64,
     question: bool,
 ) -> Vec<f64> {
+    // Fujisaki command-response F0 (KUDA v0.2.1): phrase/accent commands with downstep,
+    // a -0.13 ln declination across the utterance, then the voiced geometric mean is
+    // anchored to `hz * 1.012` so `hz` is the speaker's actual average pitch.
     let voiced: Vec<_> = events
         .iter()
         .enumerate()
         .filter(|(_, e)| e.kind != MoraKind::Pau)
         .collect();
-    let mut curve = vec![(hz * 0.855).max(90.0).ln(); n];
+    if voiced.is_empty() || phrases.is_empty() {
+        return vec![hz; n];
+    }
+    const ALPHA: f64 = 2.85;
+    const BETA: f64 = 19.0;
+    let ga = |dt: f64| {
+        if dt > 0.0 {
+            1.0 - (1.0 + BETA * dt) * (-BETA * dt).exp()
+        } else {
+            0.0
+        }
+    };
+    // (t0, Ap) phrase commands and (t1, t2, Aa) accent commands.
+    let mut p_cmds: Vec<(f64, f64)> = Vec::with_capacity(phrases.len());
+    let mut a_cmds: Vec<(f64, f64, f64)> = Vec::with_capacity(phrases.len() * 2);
     let mut prev_end = None;
     for (i, p) in phrases.iter().enumerate() {
         let Some(&(begin, first)) = voiced.get(p.start) else {
@@ -46,55 +63,90 @@ pub(super) fn pitch(
         };
         let last_index = (p.start + p.len.saturating_sub(1)).min(voiced.len() - 1);
         let (end, last) = voiced[last_index];
-        let paused = prev_end.is_some_and(|prev: usize| {
-            events[prev + 1..begin]
-                .iter()
-                .any(|e| e.kind == MoraKind::Pau)
-        });
-        let amplitude = if i == 0 {
-            0.27
+        let paused = i == 0
+            || prev_end.is_some_and(|prev: usize| {
+                events[prev + 1..begin]
+                    .iter()
+                    .any(|e| e.kind == MoraKind::Pau)
+            });
+        prev_end = Some(end);
+        let downstep = if i == 0 {
+            1.0
         } else if paused {
-            0.23
+            0.9
+        } else {
+            0.84
+        };
+        let ap = if paused {
+            if i == 0 {
+                0.3
+            } else {
+                0.22
+            }
         } else {
             0.14
-        };
-        prev_end = Some(end);
+        } * downstep;
+        p_cmds.push((first.a - 0.068, ap));
+        let later = if i == 0 { 1.0 } else { 0.92 };
         let acc = p.accent.unwrap_or(0);
         let t1 = if acc == 1 || p.len == 1 {
             first.a - 0.032
         } else {
-            voiced[(p.start + 1).min(last_index)].1.a - 0.022
+            voiced[(p.start + 1).min(voiced.len() - 1)].1.a - 0.022
         };
-        let (t2, strength) = if acc > 0 && acc < p.len {
+        let (t2, aa) = if acc > 0 && acc < p.len {
             (
-                voiced[(p.start + acc - 1).min(last_index)].1.e - 0.015,
-                if acc == 1 { 0.235 } else { 0.220 },
+                voiced[(p.start + acc - 1).min(voiced.len() - 1)].1.e - 0.015,
+                if acc == 1 { 0.31 } else { 0.29 } * later,
             )
         } else {
-            (last.e + 0.035, 0.135)
+            (last.e + 0.035, 0.16 * later)
         };
-        let ga = |dt: f64| {
-            if dt > 0.0 {
-                1.0 - (1.0 + 19.0 * dt) * (-19.0 * dt).exp()
-            } else {
-                0.0
-            }
-        };
-        for (frame, y) in curve.iter_mut().enumerate() {
+        if t2 > t1 + 0.02 {
+            a_cmds.push((t1, t2, aa));
+        }
+        if p.question || (question && i + 1 == phrases.len()) {
+            a_cmds.push((first.a.max(last.e - 0.115), last.e + 0.18, 0.34));
+        }
+    }
+    let u_start = voiced[0].1.a;
+    let u_span = (voiced[voiced.len() - 1].1.e - u_start).max(0.4);
+    let mut curve: Vec<f64> = (0..n)
+        .map(|frame| {
             let sec = (frame as f64 + 0.5) * step;
-            let dt = sec - (first.a - 0.068);
-            if dt > 0.0 {
-                *y += amplitude * 2.85 * 2.85 * dt * (-2.85 * dt).exp();
+            let prog = ((sec - u_start) / u_span).clamp(0.0, 1.0);
+            let mut y = -0.13 * prog;
+            for &(t0, ap) in &p_cmds {
+                let dt = sec - t0;
+                if dt > 0.0 {
+                    y += ap * ALPHA * ALPHA * dt * (-ALPHA * dt).exp();
+                }
             }
-            if t2 > t1 + 0.02 {
-                *y += strength * (ga(sec - t1) - ga(sec - t2));
+            for &(t1, t2, aa) in &a_cmds {
+                y += aa * (ga(sec - t1) - ga(sec - t2));
             }
-            if p.question || (question && i + 1 == phrases.len()) {
-                *y += 0.30 * (ga(sec - first.a.max(last.e - 0.115)) - ga(sec - last.e - 0.18));
+            y
+        })
+        .collect();
+    let mut ln_sum = 0.0;
+    let mut ln_cnt = 0usize;
+    if n > 0 {
+        for (_, m) in &voiced {
+            let b = if m.c_end != 0.0 { m.c_end } else { m.a };
+            let t0 = (b / step).floor().max(0.0) as usize;
+            let t1 = ((m.e / step).ceil().max(0.0) as usize).min(n - 1);
+            for t in t0..=t1 {
+                ln_sum += curve[t];
+                ln_cnt += 1;
             }
         }
     }
-    curve.into_iter().map(f64::exp).collect()
+    let mean = if ln_cnt > 0 { ln_sum / ln_cnt as f64 } else { 0.0 };
+    let shift = (hz * 1.012).max(90.0).ln() - mean;
+    for y in curve.iter_mut() {
+        *y = (*y + shift).exp();
+    }
+    curve
 }
 
 // Return the consonant posture and its mixing weight, plus palatalization.
