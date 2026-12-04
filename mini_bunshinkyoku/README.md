@@ -4,7 +4,7 @@
 
 ## ディレクトリ構成（外部クレート `0`）
 
-- `src/kuda/` — **純Rust内蔵 `tokiko`（KUDA）4分岐ケリー・ロックバウム声道TTS**（0バイト重み・24kHz合成 約90ms・`work/voices.json` ホットリロード対応）。内蔵の **Clear（ぬくみ／話者なし）は tokiko Carbon `clear` v0.1.8（commit `7216349`）** に合わせてある。`kawaii` / `amae` / `genki` は v0.1.4 のまま。
+- `src/kuda/` — **純Rust内蔵 `tokiko`（KUDA）4分岐ケリー・ロックバウム声道TTS**（0バイト重み・24kHz合成 約90ms・`work/voices.json` ホットリロード対応）。ぬくみは tokiko main [v0.2.0](https://github.com/poidowl/tokiko/commit/d5af5a7) の Carbon 声道・藤崎モデル・文間吸気で合成する。設定名は `Carbon`（旧 `clear`）、`Neon`（旧 `kawaii`）に対応。
 - `src/fuse.rs` — **No Text, No Air 安全ヒューズ**（漢字＋ひらがな二重検品・境界ガード・文字数ぶんの `■` 伏字・`ViewerComment` の `SilentDrop` 分離）
 - `src/obs_import.rs` — **`--from-obs` 設定引き継ぎ＆OBS稼働インターロック**（`global.ini` の `ProfileDir` から `service.json` をメモリ直読み・`pgrep -ix obs` で二重配信阻止）
 - `src/rtmp_relay.rs` — **`ps aux` 鍵ゼロ化ローカルRTMP→RTMPS中継**（`ffmpeg` には同長ダミー鍵を渡し、`releaseStream` / `FCPublish` / `publish` のダミー鍵をメモリ内で本物に置換して `openssl s_client` へ中継）
