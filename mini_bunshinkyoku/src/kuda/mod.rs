@@ -523,6 +523,26 @@ fn reset_preset_overrides(opts: &mut KudaOptions) {
     opts.room_scale = None;
     opts.vowel_contrast = None;
     opts.clear_artic = None;
+    opts.phar_open = None;
+    opts.epi_flare = None;
+    opts.orifice_visc = None;
+    opts.neck_rad = None;
+    opts.thorax_rad = None;
+    opts.sync_asp = None;
+    opts.epi_sway = None;
+    opts.accent_lung = None;
+    opts.agc_depth = None;
+    opts.mucosal_ring = None;
+    opts.mucosal_detune = None;
+    opts.mucosal_direct = None;
+    opts.mucosal_drive = None;
+    opts.mucosal_fb = None;
+    opts.mucosal_cutoff_hz = None;
+    opts.mucosal_octave = None;
+    opts.mucosal_third = None;
+    opts.mucosal_attack_ms = None;
+    opts.chest_body = None;
+    opts.voice_attack_ms = None;
 }
 
 fn apply_voice_json_fields(opts: &mut KudaOptions, obj: &str) {
@@ -629,6 +649,66 @@ fn apply_voice_json_fields(opts: &mut KudaOptions, obj: &str) {
     if let Some(b) = extract_bool_field(obj, &["clear_artic", "clearArtic"]) {
         opts.clear_artic = Some(b);
     }
+    if let Some(v) = extract_num_field(obj, &["phar_open", "pharOpen"]) {
+        opts.phar_open = Some(v);
+    }
+    if let Some(v) = extract_num_field(obj, &["epi_flare", "epiFlare"]) {
+        opts.epi_flare = Some(v);
+    }
+    if let Some(v) = extract_num_field(obj, &["orifice_visc", "orificeVisc"]) {
+        opts.orifice_visc = Some(v as f32);
+    }
+    if let Some(v) = extract_num_field(obj, &["neck_rad", "neckRad"]) {
+        opts.neck_rad = Some(v as f32);
+    }
+    if let Some(v) = extract_num_field(obj, &["thorax_rad", "thoraxRad"]) {
+        opts.thorax_rad = Some(v as f32);
+    }
+    if let Some(b) = extract_bool_field(obj, &["sync_asp", "syncAsp"]) {
+        opts.sync_asp = Some(b);
+    }
+    if let Some(v) = extract_num_field(obj, &["epi_sway", "epiSway"]) {
+        opts.epi_sway = Some(v);
+    }
+    if let Some(v) = extract_num_field(obj, &["accent_lung", "accentLung"]) {
+        opts.accent_lung = Some(v);
+    }
+    if let Some(v) = extract_num_field(obj, &["agc_depth", "agcDepth"]) {
+        opts.agc_depth = Some(v);
+    }
+    if let Some(b) = extract_bool_field(obj, &["mucosal_ring", "mucosalRing"]) {
+        opts.mucosal_ring = Some(b);
+    }
+    if let Some(v) = extract_num_field(obj, &["mucosal_detune", "mucosalDetune"]) {
+        opts.mucosal_detune = Some(v as f32);
+    }
+    if let Some(v) = extract_num_field(obj, &["mucosal_direct", "mucosalDirect"]) {
+        opts.mucosal_direct = Some(v as f32);
+    }
+    if let Some(v) = extract_num_field(obj, &["mucosal_drive", "mucosalDrive"]) {
+        opts.mucosal_drive = Some(v as f32);
+    }
+    if let Some(v) = extract_num_field(obj, &["mucosal_fb", "mucosalFb"]) {
+        opts.mucosal_fb = Some(v as f32);
+    }
+    if let Some(v) = extract_num_field(obj, &["mucosal_cutoff_hz", "mucosalCutoffHz"]) {
+        opts.mucosal_cutoff_hz = Some(v as f32);
+    }
+    if let Some(v) = extract_num_field(obj, &["mucosal_octave", "mucosalOctave"]) {
+        opts.mucosal_octave = Some(v as f32);
+    }
+    if let Some(v) = extract_num_field(obj, &["mucosal_third", "mucosalThird"]) {
+        opts.mucosal_third = Some(v as f32);
+    }
+    if let Some(v) = extract_num_field(obj, &["mucosal_attack_ms", "mucosalAttackMs"]) {
+        opts.mucosal_attack_ms = Some(v as f32);
+    }
+    if let Some(v) = extract_num_field(obj, &["chest_body", "chestBody"]) {
+        opts.chest_body = Some(v as f32);
+    }
+    if let Some(v) = extract_num_field(obj, &["voice_attack_ms", "voiceAttackMs"]) {
+        opts.voice_attack_ms = Some(v as f32);
+    }
 }
 
 /// If a local untracked `work/voices.json` still carries the byte-for-byte unedited v0.1.3
@@ -649,10 +729,10 @@ fn migrate_legacy_nukumi_kawaii_template(speaker: &str, opts: &mut KudaOptions) 
         && eq(opts.rate, 1.00)
     {
         opts.preset = KudaPreset::Clear;
-        opts.rd_base = Some(1.28);
-        opts.rd_tail = Some(1.96);
-        opts.asp = Some(0.020);
-        opts.asp_mid = Some(0.058);
+        opts.rd_base = Some(1.24);
+        opts.rd_tail = Some(1.92);
+        opts.asp = Some(0.030);
+        opts.asp_mid = Some(0.090);
     }
 }
 
@@ -726,10 +806,19 @@ mod tests {
         assert_eq!(robo.flat_hz, Some(198.0));
         assert_eq!(robo.scoop, Some(1.1));
         assert_eq!(robo.rd_base, Some(1.92));
+        assert!(robo.voice_attack_ms.is_none());
+
+        let tuned = VoiceBank::from_json_str(
+            r#"{ "ぬくみ": { "preset": "clear", "voiceAttackMs": 40, "agcDepth": 0.1, "syncAsp": false } }"#,
+        );
+        let clear = tuned.options_for("ぬくみ");
+        assert_eq!(clear.voice_attack_ms, Some(40.0));
+        assert_eq!(clear.agc_depth, Some(0.1));
+        assert_eq!(clear.sync_asp, Some(false));
     }
 
     #[test]
-    fn nukumi_defaults_and_voices_json_example_use_tokiko_v014_clear_preset() {
+    fn nukumi_defaults_and_voices_json_example_use_tokiko_carbon_clear() {
         let nukumi_def = default_speaker_options("ぬくみ");
         assert_eq!(nukumi_def.preset, KudaPreset::Clear);
 
@@ -737,10 +826,11 @@ mod tests {
         let bank = VoiceBank::load_optional(&ex_path);
         let nukumi_ex = bank.options_for("ぬくみ");
         assert_eq!(nukumi_ex.preset, KudaPreset::Clear);
-        assert_eq!(nukumi_ex.rd_base, Some(1.28));
-        assert_eq!(nukumi_ex.rd_tail, Some(1.96));
-        assert_eq!(nukumi_ex.asp, Some(0.020));
-        assert_eq!(nukumi_ex.asp_mid, Some(0.058));
+        assert_eq!(nukumi_ex.rd_base, Some(1.24));
+        assert_eq!(nukumi_ex.rd_tail, Some(1.92));
+        assert_eq!(nukumi_ex.asp, Some(0.030));
+        assert_eq!(nukumi_ex.asp_mid, Some(0.090));
+        assert_eq!(nukumi_ex.voice_attack_ms, Some(74.0));
 
         // Stale v0.1.3 `work/voices.json` copied earlier from old `voices.json.example` must NOT
         // silently revert `ぬくみ` back to `kawaii`:
@@ -759,11 +849,11 @@ mod tests {
         }"#;
         let migrated = VoiceBank::from_json_str(stale_v013).options_for("ぬくみ");
         assert_eq!(migrated.preset, KudaPreset::Clear);
-        assert_eq!(migrated.rd_base, Some(1.28));
-        assert_eq!(migrated.asp_mid, Some(0.058));
+        assert_eq!(migrated.rd_base, Some(1.24));
+        assert_eq!(migrated.asp_mid, Some(0.090));
 
-        // Exact parity with upstream `node kuda.mjs --preset clear --sr 24000 --seed 42`:
-        // 115,920 samples (231,884 WAV bytes) and ~0.081 RMS with zero NaNs.
+        // Same duration as tokiko Carbon r3 `node kuda.mjs --preset clear --sr 24000 --seed 42`
+        // (115,920 samples). RMS is the leveled Carbon clear, not the v0.1.4 allpass/AGC voice.
         let phrase = "きょうは、がっこうで、ちゃっかり、じゅんびして、がんばるよ！";
         let raw_out = synth_kuda(phrase, &nukumi_def);
         assert_eq!(raw_out.samples.len(), 115_920);
@@ -773,7 +863,7 @@ mod tests {
             / (raw_out.samples.len() as f64))
             .sqrt();
         assert!(
-            (0.075..=0.088).contains(&rms),
+            (0.068..=0.076).contains(&rms),
             "unexpected clear preset RMS: {rms}"
         );
 
@@ -814,7 +904,7 @@ mod tests {
         let host_peak = peak(&host_pcm);
         assert!(guest_peak > 8_000, "デ量 peak too low: {guest_peak}");
         assert!(
-            guest_peak * 3 > host_peak,
+            u32::from(guest_peak) * 3 > u32::from(host_peak),
             "デ量 peak {guest_peak} is far below ロボアンカ {host_peak}"
         );
     }

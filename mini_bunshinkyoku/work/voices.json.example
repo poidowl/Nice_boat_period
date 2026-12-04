@@ -3,11 +3,12 @@
     "preset": "clear",
     "hz": 296.0,
     "smile": 0.54,
-    "rdBase": 1.28,
-    "rdTail": 1.96,
+    "rdBase": 1.24,
+    "rdTail": 1.92,
     "scoop": 1.54,
-    "asp": 0.020,
-    "aspMid": 0.058,
+    "asp": 0.030,
+    "aspMid": 0.090,
+    "voiceAttackMs": 74,
     "rate": 1.00
   },
   "ロボアンカ": {
