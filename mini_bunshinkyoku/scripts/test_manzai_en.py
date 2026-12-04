@@ -80,6 +80,31 @@ class TranslateTest(unittest.TestCase):
         self.assertIn("No way.", body["messages"][1]["content"])
         self.assertIn("こってこての関西弁", body["messages"][0]["content"])
         self.assertIn("「ワシ」", body["messages"][0]["content"])
+        self.assertNotIn("ENWORD", body["messages"][0]["content"])
+
+    def test_split_enword_and_resolve_en_beep(self):
+        self.assertEqual(L.split_enword("ワシのシノギは電卓や\nENWORD: calculations"), ("ワシのシノギは電卓や", "calculations"))
+        self.assertEqual(L.split_enword("ワシの冷蔵庫は静かやで。 ENWORD: fridge"), ("ワシの冷蔵庫は静かやで。", "fridge"))
+        self.assertEqual(L.split_enword("ええわ\nENWORD: NONE"), ("ええわ", ""))
+        self.assertEqual(L.split_enword("ええわ"), ("ええわ", ""))
+        self.assertEqual(L.resolve_en_beep("fridge", "That is a fridge, not a hat."), "fridge")
+        self.assertEqual(L.resolve_en_beep("side hustle", "My side hustle is a calculator."), "side hustle")
+        self.assertEqual(L.resolve_en_beep("FRIDGE", "That is a fridge, not a hat."), "fridge")
+        self.assertEqual(L.resolve_en_beep("Mac", "See you, Mac."), "")
+        self.assertEqual(L.resolve_en_beep("nope", "My fridge sings."), "")
+
+    def test_beep_translation_strips_enword_and_keeps_the_mapping(self):
+        srv = EnServer(["ワシのシノギは電卓やで\nENWORD: calculations"])
+        try:
+            b = L.Brain("maru3", srv.url, "Qwen4-35B-A3B", "Mac")
+            self.assertEqual(b.translate_ja("My calculations say hi.", "maru3", beep="シノギ"), "ワシのシノギは電卓やで")
+            self.assertEqual(b.last_en_beep, "calculations")
+        finally:
+            srv.close()
+        body = srv.bodies[0]
+        self.assertEqual(body["max_tokens"], L.JA_MAX_TOKENS_BEEP)
+        self.assertIn("ENWORD:", body["messages"][0]["content"])
+        self.assertIn("「シノギ」", body["messages"][0]["content"])
 
     def test_failures_and_unusable_replies_give_no_japanese(self):
         srv = EnServer([""])
@@ -104,6 +129,10 @@ class SpoolTest(unittest.TestCase):
             self.assertEqual(obj["en"], "My fridge is quiet.")
             seq = sp.write(1, "Mac", "ワシの冷蔵庫は静かやで", "llm", "x", "t", "maru3", {"en": ""})
             self.assertNotIn("en", json.loads((sp.dir / f"{seq:016d}.json").read_text(encoding="utf-8")))
+            seq = sp.write(1, "Mac", "ワシのシノギや", "llm", "x", "t", "maru3",
+                           {"en": "My fridge sings.", "en_beep": "fridge"})
+            obj = json.loads((sp.dir / f"{seq:016d}.json").read_text(encoding="utf-8"))
+            self.assertEqual(obj["en_beep"], "fridge")
 
 
 class ShowTest(unittest.TestCase):
