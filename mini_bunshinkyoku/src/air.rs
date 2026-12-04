@@ -438,7 +438,9 @@ impl AirEngine {
                     &brain,
                 );
                 crate::m1_meter::note_render(render_t0.elapsed());
-                crate::interview_status::draw(&mut frame_buf);
+                if crate::stage::left_status_on() {
+                    crate::interview_status::draw(&mut frame_buf);
+                }
                 crate::m1_meter::draw(&mut frame_buf, frame_idx);
                 if frame_idx % 8 == 0 {
                     if let Ok(mut st) = shared_bg.lock() {

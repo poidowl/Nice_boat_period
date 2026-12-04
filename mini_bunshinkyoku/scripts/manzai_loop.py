@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """ローカルLLM二台の掛け合い漫才オーケストレーター（標準ライブラリだけ）。
 
-  くえんPCふぉー（略 PC、一人称ボク） = PC     (llama.cpp, 既定 http://192.168.50.121:8080/v1, 16K)、絵と声はロボアンカ
-  Qwenまっく4（略 まっく、一人称ワシ）  = 关亡婆 (llama.cpp, 既定 http://192.168.50.185:8090/v1, 64K)、絵と声は丸三つぬくみ
-  芸名・略称・読みは --robo-name/--robo-tag/--robo-kana 等（または MANZAI_ROBO_NAME 等）で変えられる。
+  PC（一人称ボク）  = PC  (llama.cpp, 既定 http://192.168.50.121:8080/v1, 16K)、絵と声はロボアンカ
+  Mac（一人称ワシ） = Mac (llama.cpp, 既定 http://192.168.50.185:8090/v1, 64K)、絵と声は丸三つぬくみ
+  呼び名は「PC」「Mac」だけ（芸名はやめた）。変えたいときは --robo-name/--robo-tag/--robo-kana 等
+  （または MANZAI_ROBO_NAME 等）。
   司会         = 着替えぬくみ（テンプレ台詞。数字は実測値だけ）
 
 行は <work>/manzai_spool/<seq>.json に書き、M1 の mini_bunshinkyoku が拾って流す。
@@ -27,6 +28,7 @@ import argparse
 import json
 import os
 import random
+import re
 import sys
 import threading
 import time
@@ -242,8 +244,11 @@ class VoiceMap:
 class Brain:
     """llama.cpp の OpenAI 互換エンドポイント1台。ストリーミングで TTFT を測る。"""
 
-    def __init__(self, key: str, url: str, model: str, label: str, timeout: float = 25.0):
+    def __init__(self, key: str, url: str, model: str, label: str, timeout: float = 25.0,
+                 cb_model: str = "", cb_spec: str = ""):
         self.key, self.url, self.model, self.label, self.timeout = key, url.rstrip("/"), model, label, timeout
+        # C.B.（クレジット）に出す表示用: 1行目＝モデル名(量子化込み)、2行目＝マシンの構成
+        self.cb_model, self.cb_spec = cb_model, cb_spec
         self.logprobs_ok = True  # 断られたら以後は頼まない（意外さなしで続ける）
 
     def chat(self, system: str, user: str, max_tokens: int = 80, temperature: float = 0.8,
@@ -331,7 +336,8 @@ class Brain:
         wall_tps = (toks - 1) / gen_after_first if toks > 1 and gen_after_first > 0.05 else None
         tps, src = tok_s_from(timings, wall_tps)
         out = {
-            "text": "".join(text),
+            # Qwen4 は推論オフでも空の <think></think> を頭に付けてくる。M1 の数字チェックが「埋め忘れ」と見て落とすので、ここで剥がす
+            "text": strip_think("".join(text)),
             "ttft_ms": int((t_first - t0) * 1000),
             "gen_ms": int((t_end - t0) * 1000),
             "tokens": toks,
@@ -387,7 +393,9 @@ class Spool:
         obj = {"seq": seq, "round": rnd, "speaker": speaker, "text": text, "kind": kind,
                "brain": brain, "topic": topic, "role": role}
         for kk, v in (extra or {}).items():
-            if kk in ("voice_rate", "voice_hz_scale", "voice_breath_scale") and isinstance(v, (int, float)):
+            if kk in ("voice_rate", "voice_hz_scale", "voice_breath_scale", "tok_s") and isinstance(v, (int, float)):
+                obj[kk] = v
+            elif kk in ("model", "spec", "machine") and isinstance(v, str) and v:
                 obj[kk] = v
         tmp = self.dir / f"{seq:016d}.tmp"
         tmp.write_text(json.dumps(obj, ensure_ascii=False), encoding="utf-8")
@@ -444,7 +452,7 @@ class InjectQueue:
     """第2段階（視聴者コメ拾い）用の差し込み口。既定はオフで、第1段階では何も読まない。
 
     後で作るコメ拾い役は <work>/manzai_inject/<任意>.json に
-    {"text": "コメント", "from": "名前", "to": "robo" | "maru3" | "both"}（芸名や略称 PC/まっく でも可）を
+    {"text": "コメント", "from": "名前", "to": "robo" | "maru3" | "both"}（呼び名 PC/Mac でも可）を
     .tmp → rename で置くか、同じプロセスなら put() を呼ぶ。ラウンドの頭で最大2件拾い、
     司会（着替えぬくみ）が読み上げ、計測結果と一緒に「司会から」のブロックとして二人のプロンプトに入る。
     """
@@ -574,6 +582,57 @@ def _name_ok(name: str) -> bool:
     return 2 <= len(n) <= 12 and not guard.has_leak(n) and not guard.latin_words(n) and "\n" not in name
 
 
+_THINK_TAG = re.compile(r"</?think>", re.I)
+# Qwen4 が付けがちな HTML 風のタグ（<br> <b> </s> <|im_end|> など）。M1 は短い <..> を「埋め忘れ」で落とす
+_ANGLE_TAG = re.compile(r"</?[A-Za-z|][^<>\n]{0,20}>")
+
+
+def strip_think(raw: str) -> str:
+    """<think>…</think> の塊と、閉じ忘れ・はぐれの think タグ、短い HTML 風タグを消す。
+
+    Qwen4(llama.cpp) は推論オフでも毎回 `<think></think>` を頭に付ける。M1 の factcheck は
+    `<think>` のような短い `<..>` を未記入の穴あき（unfilled_placeholder）とみて行ごと落とす。
+    """
+    s = guard._THINK.sub("", raw or "")
+    s = _THINK_TAG.sub("", s)
+    s = _ANGLE_TAG.sub("", s)
+    return s.strip()
+
+
+_QUANT = re.compile(r"(?:UD-)?I?Q[1-8](?:_[A-Z0-9]+)+", re.I)
+
+
+def cb_label_from_model_id(model_id: str) -> str | None:
+    """llama.cpp の /v1/models の id（ファイル名）に量子化名があれば C.B. 用の表示名にする。
+
+    例: `/models/Qwen4-35B-A3B-UD-Q4_K_XL.gguf` → `Qwen4-35B-A3B UD-Q4_K_XL`。量子化名が無ければ None。
+    """
+    base = (model_id or "").replace("\\", "/").rsplit("/", 1)[-1]
+    base = re.sub(r"\.gguf$", "", base, flags=re.I)
+    base = re.sub(r"-GGUF$", "", base, flags=re.I)
+    m = _QUANT.search(base)
+    if not m or not (3 <= len(base) <= 40):
+        return None
+    head = base[: m.start()].rstrip("-_ ")
+    return f"{head} {m.group(0)}".strip() if head else m.group(0)
+
+
+def detect_cb_model(url: str, timeout: float = 3.0) -> str | None:
+    """GET <url>/models（読むだけ）。取れない・量子化名が無いときは None。"""
+    try:
+        with urllib.request.urlopen(url.rstrip("/") + "/models", timeout=timeout) as r:
+            obj = json.loads(r.read().decode("utf-8", "replace"))
+    except (urllib.error.URLError, OSError, ValueError):
+        return None
+    for item in (obj.get("data") or obj.get("models") or []) if isinstance(obj, dict) else []:
+        if isinstance(item, dict):
+            for key in ("id", "model", "name"):
+                lab = cb_label_from_model_id(str(item.get(key) or ""))
+                if lab:
+                    return lab
+    return None
+
+
 def parse_decision(raw: str) -> dict | None:
     """{"combo_name":..., "boke":..., "tsukkomi":...} を取り出して key に直す。"""
     s = guard._THINK.sub("", raw or "")
@@ -621,8 +680,10 @@ class Show:
         self.a = args
         self.work = Path(args.work)
         self.brains = brains or {
-            "robo": Brain("robo", args.robo_url, args.robo_model, "PC", args.timeout),
-            "maru3": Brain("maru3", args.maru3_url, args.maru3_model, "关亡婆", args.timeout),
+            "robo": Brain("robo", args.robo_url, args.robo_model, "PC", args.timeout,
+                          args.robo_cb_model, args.robo_spec),
+            "maru3": Brain("maru3", args.maru3_url, args.maru3_model, "Mac", args.timeout,
+                           args.maru3_cb_model, args.maru3_spec),
         }
         self.spool = spool or Spool(self.work)
         self.stop = Stopper(self.work)
@@ -761,7 +822,7 @@ class Show:
                 if why == "latin":
                     last_latin = (text, brain, standin, r)
                 continue
-            return {"text": text, "brain": brain, "standin": standin, "regen": regen, **r}
+            return {**r, "text": text, "brain": brain, "standin": standin, "regen": regen}
         # 英字だけが理由で全部ダメだったら、最後の案から英字を消して使う（消してもダメなら落とす）
         if last_latin:
             text, brain, standin, r = last_latin
@@ -769,7 +830,7 @@ class Show:
             why = guard.reject_reason(fixed, recent, prev_other, who=k)
             self.log("latin_strip", who=k, before=text, after=fixed, ok=why is None)
             if why is None:
-                return {"text": fixed, "brain": brain, "standin": standin, "regen": True, **r}
+                return {**r, "text": fixed, "brain": brain, "standin": standin, "regen": True}
         return None
 
     def gen_with_filler(self, k: str, role: str | None, topic: str, extra="") -> dict | None:
@@ -800,7 +861,13 @@ class Show:
             if self.voice.mode == "ema":
                 self.voice.observe_line(k, rec[-1])
             vo = self.voice.fields(k)
-        seq = self.spool.write(self.round, SPEAKER[k], r["text"], "llm", credit, topic, k, vo)
+        spool_extra = dict(vo)
+        if not r["standin"]:
+            # C.B. 用: この芸人自身のマシン・モデル・実測の速さ（代役の行は相方のマシンなので付けない）
+            spool_extra.update(model=brain.cb_model, spec=brain.cb_spec, machine=brain.label)
+            if r.get("tok_s"):
+                spool_extra["tok_s"] = round(float(r["tok_s"]), 1)
+        seq = self.spool.write(self.round, SPEAKER[k], r["text"], "llm", credit, topic, k, spool_extra)
         self.last_seq.append(seq)
         self.inflight[seq] = (k, role, r["text"])
         st = self._stat(k)
@@ -913,7 +980,7 @@ class Show:
             robo={"name": mc.CHAR["robo"], "tag": mc.TAG["robo"], "pronoun": mc.PRONOUN["robo"], "drawn_as": "ロボアンカ",
                   "machine": "PC", "url": self.brains["robo"].url, "model": self.brains["robo"].model},
             maru3={"name": mc.CHAR["maru3"], "tag": mc.TAG["maru3"], "pronoun": mc.PRONOUN["maru3"], "drawn_as": "丸三つぬくみ",
-                   "machine": "关亡婆", "url": self.brains["maru3"].url, "model": self.brains["maru3"].model},
+                   "machine": "Mac", "url": self.brains["maru3"].url, "model": self.brains["maru3"].model},
             boke_name=mc.CHAR[combo["boke"]], tsukkomi_name=mc.CHAR[combo["tsukkomi"]],
         )
         save_combo(self.work, combo)
@@ -931,7 +998,7 @@ class Show:
         for attempt in range(2):
             brain, _ = self.brain_for(k)
             try:
-                r = brain.chat(persona(k) + mc.identity_line(k, self.meas) + "質問にはJSONだけで答える。", q, max_tokens=80, temperature=0.3,
+                r = brain.chat(persona(k) + mc.identity_line(k, self.meas) + "質問にはJSONだけで答える。", q, max_tokens=120, temperature=0.3,
                                presence_penalty=0.0)
             except LlmError as e:
                 self.log("decision_error", who=k, err=str(e)[:120], attempt=attempt)
@@ -1047,12 +1114,20 @@ def build_args(argv=None):
     p.add_argument("--robo-model", default=e("MANZAI_ROBO_MODEL", "Qwen4-35B-A3B"))
     p.add_argument("--maru3-url", default=e("MANZAI_MARU3_URL", "http://192.168.50.185:8090/v1"))
     p.add_argument("--maru3-model", default=e("MANZAI_MARU3_MODEL", "Qwen4-35B-A3B"))
-    p.add_argument("--robo-name", default=e("MANZAI_ROBO_NAME", "くえんPCふぉー"), help="PC 側の芸名（絵と声はロボアンカ）")
-    p.add_argument("--robo-tag", default=e("MANZAI_ROBO_TAG", "PC"), help="PC 側の略称")
-    p.add_argument("--robo-kana", default=e("MANZAI_ROBO_KANA", "くえんぴーしーふぉー"), help="PC 側の芸名の読み")
-    p.add_argument("--maru3-name", default=e("MANZAI_MARU3_NAME", "Qwenまっく4"), help="关亡婆 側の芸名（絵と声は丸三つぬくみ）")
-    p.add_argument("--maru3-tag", default=e("MANZAI_MARU3_TAG", "まっく"), help="关亡婆 側の略称")
-    p.add_argument("--maru3-kana", default=e("MANZAI_MARU3_KANA", "くえんまっくふぉー"), help="关亡婆 側の芸名の読み")
+    p.add_argument("--robo-cb-model", default=e("MANZAI_ROBO_CB_MODEL", "Qwen4-35B-A3B UD-Q4_K_XL"),
+                   help="C.B. 1行目: PC 側のモデル名（量子化込み）。起動時に /v1/models に量子化名があればそちらを優先")
+    p.add_argument("--robo-spec", default=e("MANZAI_ROBO_SPEC", "RAM 32GB + GeForce 4060"), help="C.B. 2行目: PC のマシン構成")
+    p.add_argument("--maru3-cb-model", default=e("MANZAI_MARU3_CB_MODEL", "Qwen4-35B-A3B UD-Q3_K_XL"),
+                   help="C.B. 1行目: Mac 側のモデル名（量子化込み）")
+    p.add_argument("--maru3-spec", default=e("MANZAI_MARU3_SPEC", "M6 Mac mini 32GB"), help="C.B. 2行目: Mac のマシン構成")
+    p.add_argument("--no-detect-model", action="store_true",
+                   help="起動時に各サーバーの /v1/models からモデル名（量子化）を読まない")
+    p.add_argument("--robo-name", default=e("MANZAI_ROBO_NAME", "PC"), help="PC 側の呼び名（絵と声はロボアンカ）")
+    p.add_argument("--robo-tag", default=e("MANZAI_ROBO_TAG", "PC"), help="PC 側の略称（既定は呼び名と同じ）")
+    p.add_argument("--robo-kana", default=e("MANZAI_ROBO_KANA", "ぴーしー"), help="PC 側の呼び名の読み")
+    p.add_argument("--maru3-name", default=e("MANZAI_MARU3_NAME", "Mac"), help="Mac 側の呼び名（絵と声は丸三つぬくみ）")
+    p.add_argument("--maru3-tag", default=e("MANZAI_MARU3_TAG", "Mac"), help="Mac 側の略称（既定は呼び名と同じ）")
+    p.add_argument("--maru3-kana", default=e("MANZAI_MARU3_KANA", "まっく"), help="Mac 側の呼び名の読み")
     p.add_argument("--role-mode", default=e("MANZAI_ROLE_MODE", "self_decide"),
                    choices=["self_decide", "fastest_ttft_tsukkomi", "rotate", "fixed"])
     p.add_argument("--boke", default="robo", choices=list(KEYS), help="fixed/rotate の最初のボケ")
@@ -1114,6 +1189,11 @@ def main(argv=None) -> int:
         print(f"--work {work} がありません", file=sys.stderr)
         return 2
     apply_cast(a)
+    if not a.no_detect_model:
+        for key, url in (("robo_cb_model", a.robo_url), ("maru3_cb_model", a.maru3_url)):
+            lab = detect_cb_model(url)
+            if lab:
+                setattr(a, key, lab)
     show = Show(a)
     try:
         show.run(a.rounds)

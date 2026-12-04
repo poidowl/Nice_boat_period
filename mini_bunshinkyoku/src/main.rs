@@ -1190,7 +1190,7 @@ fn clean_llm_subtitle(raw: &str) -> String {
 }
 
 fn has_persona_pronoun_drift(speaker: &str, line: &str) -> bool {
-    // Manzai comedians (くえんPCふぉー = ボク, Qwenまっく4 = ワシ) follow their drawn character.
+    // Manzai comedians (PC = ボク, Mac = ワシ) follow their drawn character.
     let speaker = mini_bunshinkyoku::roles::voice_key(speaker.trim());
     if speaker == "ロボアンカ" && (line.contains("ワシ") || line.contains("わしは")) {
         return true;
@@ -2074,8 +2074,8 @@ fn gate_and_factcheck_utterance(
     bank: &MeasurementBank,
 ) -> FactCheckedSpeak {
     if src_is_factchecked(src_tag) {
-        // Manzai stage names may carry digits (「Qwenまっく4」); they are names, not claims, so
-        // mask them before the number factcheck and put them back afterwards.
+        // Manzai names are masked before the number factcheck and put back afterwards, so a
+        // renamed comedian whose name carries digits is never read as a number claim.
         let masks = if src_tag == "manzai_llm" {
             cast_name_masks(raw_line)
         } else {
@@ -2436,6 +2436,13 @@ fn main() {
                         meta.script_id = ml.script_id();
                         meta.manzai_seq = ml.seq;
                         meta.manzai_brain = ml.brain.clone();
+                        mini_bunshinkyoku::stage::cb_manzai_note(
+                            &ml.role,
+                            &ml.speaker,
+                            &ml.model,
+                            &ml.spec,
+                            Instant::now(),
+                        );
                         meta.manzai_voice = if manzai_gate.voice_map_on(Instant::now()) {
                             ml.voice
                         } else {
@@ -2777,7 +2784,8 @@ mod tests {
     #[test]
     fn manzai_stage_name_digits_are_not_counted_as_fabricated_numbers() {
         let bank = MeasurementBank::new();
-        let maru3 = mini_bunshinkyoku::roles::DEFAULT_MARU3_NAME;
+        let maru3 = "Qwenまっく4"; // a renamed comedian whose name carries a digit
+        mini_bunshinkyoku::roles::register_cast(maru3, mini_bunshinkyoku::roles::Role::Maru3);
         let line = format!("{}はほんまにのんびりやな｜くえんまっくふぉーはほんまにのんびりやな", maru3);
         let out = gate_and_factcheck_utterance(
             mini_bunshinkyoku::roles::DEFAULT_ROBO_NAME,

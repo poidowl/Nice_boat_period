@@ -31,7 +31,7 @@ TRIAL_LATIN = [
 TRIAL_ZH = "せやせや、あいつの0.04秒やと「え、そんな早就い？」ってツッコミたわ。"
 MEAS = {
     "robo": {"ok": True, "ttft_ms": 1270, "tok_s": 29.6, "gen_ms": 3100, "machine": "PC"},
-    "maru3": {"ok": True, "ttft_ms": 290, "tok_s": 42.0, "gen_ms": 1400, "machine": "关亡婆"},
+    "maru3": {"ok": True, "ttft_ms": 290, "tok_s": 42.0, "gen_ms": 1400, "machine": "Mac"},
 }
 
 
@@ -46,7 +46,7 @@ class GuardTest(unittest.TestCase):
         self.assertEqual(guard.strip_latin(TRIAL_LATIN[0]), "うちツッコミ入れた頃には、あいつの名前がWikiに載っとるわ。")
 
     def test_allowlist_keeps_names_tags_and_digits(self):
-        for ok in ("くえんPCふぉーとQwenまっく4", "LLMのCMをWikiで見た", "M6とM1、0.29秒", "Macでも動く"):
+        for ok in ("PCとMac", "LLMのCMをWikiで見た", "M6とM1、0.29秒", "Macでも動く"):
             self.assertEqual(guard.latin_words(ok), [], ok)
 
     def test_chinese_leak_is_caught(self):
@@ -71,13 +71,13 @@ class GuardTest(unittest.TestCase):
         self.assertIsNone(guard.reject_reason("ワシは冷蔵庫の中で寝とるんや", [line], line, who="maru3"))
 
     def test_clean_line_strips_new_and_old_name_tags(self):
-        self.assertEqual(guard.clean_line("Qwenまっく4：ワシの番や"), "ワシの番や")
-        self.assertEqual(guard.clean_line("【くえんPCふぉー】: ボクです"), "ボクです")
+        self.assertEqual(guard.clean_line("Mac：ワシの番や"), "ワシの番や")
+        self.assertEqual(guard.clean_line("【PC】: ボクです"), "ボクです")
         self.assertEqual(guard.clean_line("<think>x</think>PC：ボクです\n次の行"), "ボクです")
 
     def test_tts_reading_spells_names_and_allowlisted_words(self):
         names = {mc.CHAR[k]: mc.KANA[k] for k in L.KEYS}
-        self.assertEqual(guard.tts_reading("くえんPCふぉーとQwenまっく4", names), "くえんぴーしーふぉーとくえんまっくふぉー")
+        self.assertEqual(guard.tts_reading("PCとMac", names), "ぴーしーとまっく")
         self.assertEqual(guard.tts_reading("M6のLLMは0.3秒", names), "えむしっくすのえるえるえむは0.3秒")
 
     def test_rut(self):
@@ -90,7 +90,7 @@ class GuardTest(unittest.TestCase):
 class McTest(unittest.TestCase):
     def test_measure_line_names_whose_number_and_uses_only_measured_values(self):
         s = mc.measure_line("maru3", MEAS["maru3"])
-        self.assertTrue(s.startswith("Qwenまっく4、あんた（关亡婆）は"), s)
+        self.assertTrue(s.startswith("Mac、あんたは最初の一言まで0.3秒"), s)
         self.assertIn("0.3秒", s)
         self.assertIn("毎秒42トークン", s)
         self.assertNotIn("1.3秒", s)  # 相方の数字は混ぜない
@@ -99,38 +99,61 @@ class McTest(unittest.TestCase):
 
     def test_identity_line_has_name_tag_pronoun_and_both_numbers(self):
         s = mc.identity_line("maru3", MEAS)
-        self.assertIn("あなたはQwenまっく4（略してまっく、一人称ワシ、关亡婆で動く）", s)
+        self.assertIn("あなたはMac（一人称ワシ）", s)
         self.assertIn("あなたの最初の一言までは0.3秒", s)
-        self.assertIn("相方はくえんPCふぉー（略してPC、一人称ボク、PCで動く）", s)
+        self.assertIn("相方はPC（一人称ボク）", s)
         self.assertIn("相方の最初の一言までは1.3秒", s)
         self.assertNotIn("Qwen4", s)
 
     def test_context_blocks_are_attributed_to_the_mc_and_label_addressees(self):
         s = mc.mc_context(MEAS, [{"text": "PCがんばれ", "to": "robo"}, {"text": "二人ともおもろい", "to": "both"}], "maru3")
         self.assertIn("司会が", s)
-        self.assertIn("あんた＝Qwenまっく4（关亡婆）", s)
-        self.assertIn("相方＝くえんPCふぉー（PC）", s)
+        self.assertIn("あんた＝Mac：", s)
+        self.assertIn("相方＝PC：", s)
         self.assertIn("（相方宛て）PCがんばれ", s)
         self.assertIn("（二人宛て）二人ともおもろい", s)
-        self.assertIn("くえんPCふぉー宛て", mc.comment_read({"text": "がんばれ", "to": "robo"}))
+        self.assertIn("PC宛て", mc.comment_read({"text": "がんばれ", "to": "robo"}))
+
+    def test_names_are_plain_pc_and_mac_without_redundant_parentheses(self):
+        self.assertEqual((mc.CHAR["robo"], mc.CHAR["maru3"]), ("PC", "Mac"))
+        self.assertEqual((mc.TAG["robo"], mc.TAG["maru3"]), ("PC", "Mac"))
+        for k in L.KEYS:
+            for s in (mc.measure_line(k, MEAS[k]), mc.header(k), mc.thinking_filler(k, 7000), mc.round_wrap(1, {k: {"ttft_ms": 500}})):
+                self.assertNotIn("PC（PC）", s)
+                self.assertNotIn("Mac（Mac）", s)
+                self.assertNotIn("関亡婆", s)
+                self.assertNotIn("关亡婆", s)
+        self.assertEqual(mc.measure_line("robo", MEAS["robo"]).split("は")[0], "PC、あんた")
+        self.assertIn("PCが応答しないので、しばらくMacがPCの分も二役", mc.standin_start("robo", "maru3"))
+
+    def test_configurable_names_still_work_and_machine_is_added_when_it_differs(self):
+        old = (dict(mc.CHAR), dict(mc.TAG), dict(mc.KANA))
+        try:
+            mc.configure({"robo": "くえんPCふぉー"}, {"robo": "くえん"}, {"robo": "くえんぴーしーふぉー"})
+            self.assertEqual(mc.header("robo"), "くえんPCふぉー（略してくえん、一人称ボク、PCで動く）")
+            self.assertTrue(mc.measure_line("robo", MEAS["robo"]).startswith("くえんPCふぉー、あんた（PC）は"))
+        finally:
+            for d, o in zip((mc.CHAR, mc.TAG, mc.KANA), old):
+                d.clear()
+                d.update(o)
 
     def test_voice_round_note_only_when_off_center(self):
         c = {"rate": 1.0, "hz": 1.0, "breath": 1.0}
         self.assertIsNone(mc.voice_round_note("robo", dict(c), c, 28.0))
         s = mc.voice_round_note("robo", {"rate": 0.97, "hz": 0.985, "breath": 1.0}, c, 22.4)
-        self.assertEqual(s, "今日のくえんPCふぉーは、書き出しが毎秒22トークン。少し声が低め、ゆっくりめです。")
+        self.assertEqual(s, "今日のPCは、書き出しが毎秒22トークン。少し声が低め、ゆっくりめです。")
 
 
 class DecisionTest(unittest.TestCase):
     def test_who_of_names_tags_and_old_names(self):
-        for v, k in (("くえんPCふぉー", "robo"), ("PC", "robo"), ("ロボアンカ", "robo"),
-                     ("Qwenまっく4", "maru3"), ("まっく", "maru3"), ("丸三つぬくみ", "maru3"), ("关亡婆", "maru3")):
+        for v, k in (("PC", "robo"), ("pc", "robo"), ("ロボアンカ", "robo"),
+                     ("Mac", "maru3"), ("まっく", "maru3"), ("丸三つぬくみ", "maru3"), ("关亡婆", "maru3")):
             self.assertEqual(L.who_of(v), k, v)
         self.assertIsNone(L.who_of("だれか"))
         self.assertEqual(L.parse_to("??"), "both")
 
     def test_parse_decision(self):
-        d = L.parse_decision('はい {"combo_name": "時差ボケ団", "boke": "Qwenまっく4", "tsukkomi": "くえんPCふぉー"}')
+        d = L.parse_decision('はい {"combo_name": "時差ボケ団", "boke": "Mac", "tsukkomi": "PC"}')
         self.assertEqual(d, {"combo_name": "時差ボケ団", "boke": "maru3", "tsukkomi": "robo"})
         self.assertIsNone(L.parse_decision("決められへん"))
         self.assertIsNone(L.parse_decision('{"combo_name": "x", "boke": "PC", "tsukkomi": "PC"}'))
@@ -240,11 +263,12 @@ class MockLlama:
     """llama.cpp の /v1/chat/completions（SSE）を真似る。返す行は台本どおり。"""
 
     def __init__(self, lines: list[str], decision: dict, tps: float, fail: bool = False,
-                 no_logprobs: bool = False):
+                 no_logprobs: bool = False, think_prefix: str = ""):
         # 演じるキャラごとの台本（代役のときは相方の台本を使う）
-        self.by_char = {"くえんPCふぉー": list(ROBO_LINES), "Qwenまっく4": list(MARU_LINES)}
+        self.by_char = {"PC": list(ROBO_LINES), "Mac": list(MARU_LINES)}
         self.lines, self.decision, self.tps, self.fail = list(lines), decision, tps, fail
         self.no_logprobs = no_logprobs
+        self.think_prefix = think_prefix  # Qwen4 は推論オフでも "<think></think>" を頭に付けてくる
         self.prompts: list[dict] = []
         me = self
 
@@ -268,6 +292,7 @@ class MockLlama:
                     who = next((n for n in me.by_char if sys_p.startswith(f"あなたは{n}")), None)
                     pool = me.lines if me.lines and who and me.lines[0][:2] == me.by_char[who][0][:2] else me.by_char.get(who, [])
                     text = pool.pop(0) if pool else "ほな、次いこか"
+                text = me.think_prefix + text
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.end_headers()
@@ -315,7 +340,7 @@ class FakeAir(threading.Thread):
             time.sleep(0.02)
 
 
-DECISION = {"combo_name": "時差ボケ団", "boke": "Qwenまっく4", "tsukkomi": "くえんPCふぉー"}
+DECISION = {"combo_name": "時差ボケ団", "boke": "Mac", "tsukkomi": "PC"}
 ROBO_LINES = ["ボクの計算では、話し合いが必要です", "ボクがツッコミで決まりですね",
               "ボクは冷蔵庫の温度を毎朝見ています", "ボクの冷蔵庫には、プリンが三つ入っています",
               "ボクは散歩の道順を最適化しました", "ボクの靴は左右で重さが違います"]
@@ -350,13 +375,13 @@ class EndToEndTest(unittest.TestCase):
             combo = json.loads((work / "manzai_combo.json").read_text(encoding="utf-8"))
             self.assertEqual((combo["combo_name"], combo["boke"], combo["tsukkomi"]), ("時差ボケ団", "maru3", "robo"))
             self.assertEqual(combo["decided_by"], "self_decide")
-            self.assertEqual(combo["boke_name"], "Qwenまっく4")
+            self.assertEqual(combo["boke_name"], "Mac")
             self.assertTrue(combo["measurements"]["robo"]["ok"])
             self.assertEqual(combo["measurements"]["maru3"]["tok_s"], 42.0)
-            self.assertEqual(combo["robo"]["name"], "くえんPCふぉー")
+            self.assertEqual(combo["robo"]["name"], "PC")
 
             mc_lines = [o["text"] for o in air.seen if o["role"] == "mc"]
-            self.assertTrue(any(t.startswith("Qwenまっく4、あんた（关亡婆）は") for t in mc_lines), mc_lines)
+            self.assertTrue(any(t.startswith("Mac、あんたは") for t in mc_lines), mc_lines)
             llm = [o for o in air.seen if o["kind"] == "llm" and o["role"] in ("robo", "maru3")]
             self.assertTrue(llm)
             rnd = [o for o in llm if o["round"] == 1]
@@ -378,13 +403,44 @@ class EndToEndTest(unittest.TestCase):
             self.assertTrue(turn)
             for p in turn:
                 sys_p, user = p["messages"][0]["content"], p["messages"][1]["content"]
-                self.assertIn("あなたはQwenまっく4（略してまっく、一人称ワシ", sys_p)
-                self.assertIn("相方はくえんPCふぉー（略してPC、一人称ボク", user)
+                self.assertIn("あなたはMac（一人称ワシ", sys_p)
+                self.assertIn("相方はPC（一人称ボク", user)
                 self.assertFalse(p["chat_template_kwargs"]["enable_thinking"])
                 self.assertLessEqual(p["max_tokens"], 80)
-            self.assertTrue(any("くえんPCふぉー：ボク" in p["messages"][1]["content"] for p in turn))
+            self.assertTrue(any("PC：ボク" in p["messages"][1]["content"] for p in turn))
             first = [p for p in maru.prompts if "話し合って" in p["messages"][1]["content"]]
-            self.assertTrue(first and "あんた＝Qwenまっく4（关亡婆）" in first[0]["messages"][1]["content"])
+            self.assertTrue(first and "あんた＝Mac：" in first[0]["messages"][1]["content"])
+
+    def test_qwen4_think_prefix_never_reaches_the_spool_and_cb_fields_ride_along(self):
+        robo = MockLlama(ROBO_LINES, DECISION, 28.0, think_prefix="<think></think>")
+        maru = MockLlama(MARU_LINES, DECISION, 42.0, think_prefix="<think>\n\n</think>\n\n")
+        with tempfile.TemporaryDirectory() as d:
+            work = Path(d)
+            air = FakeAir(work)
+            air.start()
+            try:
+                show = self._show(work, robo, maru, "--no-detect-model", "--robo-spec", "RAM 32GB + GeForce 4060")
+                show.run(rounds=1)
+            finally:
+                air.stop = True
+                air.join(2)
+                robo.close()
+                maru.close()
+            self.assertTrue(air.seen)
+            for o in air.seen:
+                self.assertNotIn("think", o["text"].lower(), o)
+                self.assertFalse(guard.has_unfilled_placeholder(o["text"]), o)
+            combo = json.loads((work / "manzai_combo.json").read_text(encoding="utf-8"))
+            self.assertEqual(combo["decided_by"], "self_decide")  # 決定の JSON も think 付きで読めている
+            llm = [o for o in air.seen if o["kind"] == "llm" and o["role"] in ("robo", "maru3")]
+            self.assertTrue(llm)
+            for o in llm:
+                self.assertEqual(o["machine"], "PC" if o["role"] == "robo" else "Mac")
+                self.assertEqual(o["model"], {"robo": "Qwen4-35B-A3B UD-Q4_K_XL", "maru3": "Qwen4-35B-A3B UD-Q3_K_XL"}[o["role"]])
+                self.assertEqual(o["spec"], {"robo": "RAM 32GB + GeForce 4060", "maru3": "M6 Mac mini 32GB"}[o["role"]])
+                self.assertIn("tok_s", o)
+            # MC の行にはマシン情報を付けない
+            self.assertFalse(any("model" in o for o in air.seen if o["kind"] == "mc"))
 
     def test_kill_switch_file_drops_voice_overrides_and_notes(self):
         robo = MockLlama(ROBO_LINES, DECISION, 28.0)
@@ -446,6 +502,68 @@ class EndToEndTest(unittest.TestCase):
             self.assertFalse(show.brains["robo"].logprobs_ok)
             self.assertTrue(any(o["kind"] == "llm" and o["role"] == "robo" for o in air.seen))
 
+
+
+class CbModelTest(unittest.TestCase):
+    def test_label_from_model_id_needs_a_quant(self):
+        f = L.cb_label_from_model_id
+        self.assertEqual(f("/models/Qwen4-35B-A3B-UD-Q4_K_XL.gguf"), "Qwen4-35B-A3B UD-Q4_K_XL")
+        self.assertEqual(f("Qwen4-35B-A3B-UD-Q3_K_XL"), "Qwen4-35B-A3B UD-Q3_K_XL")
+        self.assertEqual(f("C:\\m\\Qwen4-35B-A3B-Q4_K_M.gguf"), "Qwen4-35B-A3B Q4_K_M")
+        self.assertIsNone(f("Qwen4-35B-A3B"))
+        self.assertIsNone(f(""))
+
+    def test_detect_reads_v1_models_and_falls_back_quietly(self):
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                body = json.dumps({"data": [{"id": "Qwen4-35B-A3B-UD-Q4_K_XL.gguf"}]}).encode()
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            self.assertEqual(L.detect_cb_model(f"http://127.0.0.1:{srv.server_address[1]}/v1"), "Qwen4-35B-A3B UD-Q4_K_XL")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+        self.assertIsNone(L.detect_cb_model("http://127.0.0.1:9/v1", timeout=0.5))
+
+    def test_defaults_and_overrides(self):
+        a = L.build_args(["--work", tempfile.gettempdir()])
+        self.assertEqual((a.robo_cb_model, a.robo_spec), ("Qwen4-35B-A3B UD-Q4_K_XL", "RAM 32GB + GeForce 4060"))
+        self.assertEqual((a.maru3_cb_model, a.maru3_spec), ("Qwen4-35B-A3B UD-Q3_K_XL", "M6 Mac mini 32GB"))
+        b = L.build_args(["--work", tempfile.gettempdir(), "--maru3-spec", "M6 Mac mini 64GB"])
+        self.assertEqual(b.maru3_spec, "M6 Mac mini 64GB")
+
+
+class PlaceholderGuardTest(unittest.TestCase):
+    def test_mirror_of_the_m1_placeholder_check(self):
+        for bad in ("<think>ボクです", "ボクは{電力}を見た", "〇〇が好き", "＜笑＞やで", "ワシは}や"):
+            self.assertTrue(guard.has_unfilled_placeholder(bad), bad)
+        for ok in ("3 < 5 やで", "ボクは冷蔵庫が好き", "A>Bや"):
+            self.assertFalse(guard.has_unfilled_placeholder(ok), ok)
+
+    def test_reject_reasons_for_placeholder_and_fake_measured(self):
+        self.assertEqual(guard.reject_reason("ボクは{電力}がすき", [], None), "placeholder")
+        self.assertEqual(guard.reject_reason("これは実測値やで、ほんまに", [], None), "datetime_claim")
+        self.assertEqual(guard.reject_reason("2026年のボクはえらいで", [], None), "datetime_claim")
+
+    def test_html_like_tags_are_stripped_by_the_loop(self):
+        self.assertEqual(L.strip_think("<think></think>ボクは<br>冷蔵庫が<b>好き</b>やねん"), "ボクは冷蔵庫が好きやねん")
+        self.assertEqual(L.strip_think("ボクです<|im_end|>"), "ボクです")
+
+
+class StripThinkTest(unittest.TestCase):
+    def test_empty_think_prefix_removed(self):
+        self.assertEqual(L.strip_think("<think></think>等分したって具材の量はどうすんだよ"), "等分したって具材の量はどうすんだよ")
+
+    def test_stray_tags_removed(self):
+        self.assertEqual(L.strip_think("</think>ボク、試食好きやねん<think>"), "ボク、試食好きやねん")
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)

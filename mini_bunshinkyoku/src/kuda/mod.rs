@@ -146,7 +146,7 @@ pub fn apply_voice_override(opts: &mut KudaOptions, speed: f64, hz_scale: f64, b
 }
 
 pub fn default_speaker_options(speaker: &str) -> KudaOptions {
-    // Manzai comedians (くえんPCふぉー / Qwenまっく4 …) borrow ロボアンカ's / ぬくみ's voice.
+    // Manzai comedians (PC / Mac, or renamed ones) borrow ロボアンカ's / ぬくみ's voice.
     let speaker = crate::roles::voice_key(speaker);
     let mut opts = KudaOptions {
         sr_out: SAMPLE_RATE,
