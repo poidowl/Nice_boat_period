@@ -126,6 +126,49 @@ def has_leak(s: str) -> bool:
     return bool(_HANGUL.search(s)) or any(c in _SIMPLIFIED for c in s) or any(b in s for b in _ZH_BIGRAMS)
 
 
+# 放送で言わせない名前（P の決まり）。言語混じりを流すときも、これだけは作り直す。
+BANNED_NAMES = ("关亡婆", "関亡婆")
+
+
+def has_banned_name(s: str) -> bool:
+    return any(n in (s or "") for n in BANNED_NAMES)
+
+
+def _is_zh_char(ch: str) -> bool:
+    """has_leak / has_non_jis_kanji と同じ基準で、中国語（とハングル）とみなす1文字。"""
+    if _HANGUL.match(ch) or ch in _SIMPLIFIED or ch in _CN_USAGE_KANJI:
+        return True
+    if _is_cjk_ideograph(ch):
+        try:
+            ch.encode("iso2022_jp")
+        except UnicodeEncodeError:
+            return True
+    return False
+
+
+def zh_span(s: str) -> tuple[int, int] | None:
+    """中国語が混ざっている位置（最初の文字の位置, 最後の文字の次の位置）。無ければ None。
+
+    判定は has_leak + has_non_jis_kanji と同じ（簡体字の表、中国語の言い回し、JIS X 0208 外の漢字、ハングル）。
+    """
+    idx = [i for i, ch in enumerate(s) if _is_zh_char(ch)]
+    for b in _ZH_BIGRAMS:
+        start = 0
+        while True:
+            j = s.find(b, start)
+            if j < 0:
+                break
+            idx.extend(range(j, j + len(b)))
+            start = j + 1
+    if not idx:
+        return None
+    return min(idx), max(idx) + 1
+
+
+def has_zh(s: str) -> bool:
+    return zh_span(s) is not None
+
+
 def latin_words(s: str) -> list[str]:
     """許可リスト外の英字の単語（already, also, released, chart in …）。"""
     import unicodedata
@@ -217,23 +260,30 @@ def has_datetime_or_measured_claim(s: str) -> bool:
 
 
 def reject_reason(line: str, recent: list[str], prev_other: str | None,
-                  sim_max: float = 0.35, echo_max: float = 0.5, who: str | None = None) -> str | None:
-    """この行を流さない理由。None なら流してよい。"""
+                  sim_max: float = 0.35, echo_max: float = 0.5, who: str | None = None,
+                  allow_mix: bool = False) -> str | None:
+    """この行を流さない理由。None なら流してよい。
+
+    allow_mix=True: 中国語・ハングル混じり（lang_leak / non_jis_kanji）と英字混じり（latin）は落とさない
+    （P: 言語混乱もモデル評価のうち）。关亡婆 は allow_mix でも落とす。
+    """
     if not line or len(norm(line)) < 2:
         return "empty"
+    if has_banned_name(line):
+        return "banned_name"
     if not _KANA.search(line):
         return "no_kana"
     if has_unfilled_placeholder(line):
         return "placeholder"
     if has_datetime_or_measured_claim(line):
         return "datetime_claim"
-    if has_leak(line):
+    if not allow_mix and has_leak(line):
         return "lang_leak"
-    if has_non_jis_kanji(line):
+    if not allow_mix and has_non_jis_kanji(line):
         return "non_jis_kanji"
     if who and has_persona_pronoun_drift(who, line):
         return "pronoun"
-    if latin_words(line):
+    if not allow_mix and latin_words(line):
         return "latin"
     if prev_other and jaccard4(line, prev_other) >= echo_max:
         return "echo"

@@ -573,6 +573,8 @@ pub struct StageWorld {
     mouth_split: bool,
     /// Mouth timeline of the line on air and the time into it (ms).
     lip: Option<(Arc<Vec<MouthSpan>>, u32)>,
+    /// Frames left for the panda between the two (Chinese line); 0 = hidden.
+    panda_frames: u32,
 }
 
 /// Kill switch file for the Rust ぬくみ experiment, checked once a second (`<work>/rust_nukumi.off`).
@@ -628,6 +630,7 @@ impl StageWorld {
             rust_nukumi_off: false,
             mouth_split: crate::roles::mouth_split_env_allows(),
             lip: None,
+            panda_frames: 0,
         }
     }
 
@@ -666,6 +669,15 @@ impl StageWorld {
     }
 
     /// Mouth timeline of the clip on air this frame (`None` between lines).
+    /// Show the panda between the two for `panda::PANDA_FRAMES` frames (restarts if already up).
+    pub fn trigger_panda(&mut self) {
+        self.panda_frames = crate::panda::PANDA_FRAMES;
+    }
+
+    pub fn panda_visible(&self) -> bool {
+        self.panda_frames > 0
+    }
+
     pub fn set_lip(&mut self, lip: Option<(Arc<Vec<MouthSpan>>, u32)>) {
         self.lip = lip;
     }
@@ -682,6 +694,7 @@ impl StageWorld {
         brain: &str,
     ) {
         if state == AirState::NiceBoat {
+            self.panda_frames = 0;
             render_nice_boat(buf, frame_idx);
             self.update_motion_metric(buf);
             return;
@@ -749,6 +762,9 @@ impl StageWorld {
         // The MC sits in the screen-fixed right column, so her lines hold the camera.
         let look_at = if role == crate::roles::Role::Mc && self.mouth_split {
             self.camera_x
+        } else if self.panda_frames > 0 {
+            // The panda pops up between the two: the camera swings to the centre mark.
+            GUEST_MARK_X
         } else if is_guest {
             GUEST_MARK_X
         } else if is_robo {
@@ -844,6 +860,21 @@ impl StageWorld {
                 cue.mood,
                 frame_idx,
             );
+        }
+
+        // 4b. Panda between the two (Chinese slipped into a line): on the desk at the centre mark,
+        // drawn before the zoom so it pans and zooms with the set.
+        if self.panda_frames > 0 {
+            let fade = crate::panda::fade_for(self.panda_frames);
+            crate::panda::draw_panda(
+                buf,
+                view_x(GUEST_MARK_X, self.camera_x),
+                468,
+                0.82,
+                frame_idx,
+                fade,
+            );
+            self.panda_frames -= 1;
         }
 
         // The viewfinder is the centre band. Pan already slid the set; zoom resamples
@@ -3143,6 +3174,88 @@ mod tests {
             let mut world = StageWorld::new();
             let mut buf = vec![0u8; FRAME_BYTES];
             world.step_and_render(&mut buf, AirState::Live, 12, spk, 0.5, &SceneCue::default(), None, "Qwen4-35B-A3B");
+            let mut out = format!("P6\n{} {}\n255\n", WIDTH, HEIGHT).into_bytes();
+            out.extend_from_slice(&buf);
+            std::fs::write(dir.join(format!("{name}.ppm")), out).unwrap();
+        }
+    }
+
+    fn panda_frame(world: &mut StageWorld, f: u64, state: AirState) -> Vec<u8> {
+        let mut buf = vec![0u8; FRAME_BYTES];
+        world.step_and_render(&mut buf, state, f, "Mac", 0.0, &SceneCue::default(), None, OTHER_LINE_BRAIN);
+        buf
+    }
+
+    #[test]
+    fn panda_shows_between_the_two_for_two_and_a_half_seconds_then_goes() {
+        // white fur pixels (neutral near-white) inside the viewfinder
+        fn fur(buf: &[u8]) -> usize {
+            let mut n = 0;
+            for y in 0..470usize {
+                for x in (CROP_CENTRE_X - CROP_HALF_W) as usize..(CROP_CENTRE_X + CROP_HALF_W) as usize {
+                    let i = (y * WIDTH + x) * 3;
+                    let (r, g, b) = (buf[i], buf[i + 1], buf[i + 2]);
+                    if r.min(g).min(b) > 236 && r.max(g).max(b) - r.min(g).min(b) < 10 {
+                        n += 1;
+                    }
+                }
+            }
+            n
+        }
+        let mut world = StageWorld::new();
+        let before = fur(&panda_frame(&mut world, 20, AirState::Live));
+        world.trigger_panda();
+        let mut shown = 0;
+        let mut peak = 0;
+        let mut cam_mid = 0.0;
+        for f in 21..21 + crate::panda::PANDA_FRAMES as u64 {
+            assert!(world.panda_visible());
+            let b = panda_frame(&mut world, f, AirState::Live);
+            peak = peak.max(fur(&b));
+            if f == 21 + 45 {
+                cam_mid = world.camera_x;
+            }
+            shown += 1;
+        }
+        assert_eq!(shown, crate::panda::PANDA_FRAMES);
+        assert!(peak > before + 3_000, "before {before} peak {peak}");
+        // the camera swung toward the centre mark (between the two) while the panda was up
+        assert!((cam_mid - GUEST_MARK_X).abs() < 30.0, "camera {cam_mid}");
+        assert!(!world.panda_visible());
+        let after = fur(&panda_frame(&mut world, 200, AirState::Live));
+        assert!(after < before + 100, "before {before} after {after}");
+    }
+
+    #[test]
+    fn nice_boat_clears_the_panda() {
+        let mut world = StageWorld::new();
+        world.trigger_panda();
+        panda_frame(&mut world, 1, AirState::Live);
+        assert!(world.panda_visible());
+        panda_frame(&mut world, 2, AirState::NiceBoat);
+        assert!(!world.panda_visible());
+    }
+
+    /// Manzai frame with and without the panda as PPM when `MANZAI_PREVIEW_DIR` is set.
+    #[test]
+    #[ignore]
+    fn dump_panda_preview() {
+        let Ok(dir) = std::env::var("MANZAI_PREVIEW_DIR") else { return };
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let now = std::time::Instant::now();
+        cb_manzai_note("robo", "PC", "", "", now);
+        cb_manzai_note("maru3", "Mac", "", "", now);
+        for (name, panda) in [("panda_on", true), ("panda_off", false)] {
+            let mut world = StageWorld::new();
+            let mut buf = vec![0u8; FRAME_BYTES];
+            for f in 0..60u64 {
+                if panda && f == 20 {
+                    world.trigger_panda();
+                }
+                buf.fill(0);
+                world.step_and_render(&mut buf, AirState::Live, f, "Mac", 0.5, &SceneCue::default(), None, "Qwen4-35B-A3B");
+            }
             let mut out = format!("P6\n{} {}\n255\n", WIDTH, HEIGHT).into_bytes();
             out.extend_from_slice(&buf);
             std::fs::write(dir.join(format!("{name}.ppm")), out).unwrap();

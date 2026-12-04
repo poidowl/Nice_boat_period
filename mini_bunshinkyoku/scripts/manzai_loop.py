@@ -34,6 +34,13 @@
   ・ターンごと: 確率 --beep-rate（既定 0.3、MANZAI_BEEP_RATE）でピー音の言葉を1つだけ使うVシネ口調にする
     （MANZAI_BEEP_NUDGE=0 / <work>/manzai_beep.off / --beep-rate 0 で止める）。
   ・--temperature（MANZAI_TEMPERATURE、既定 0.8）で温度を変えられる。
+
+言語混じり（既定オン。P: 言語混乱もモデル評価のうち）:
+  中国語・ハングル混じりと英字混じりの行は作り直さずに流す。中国語の行は spool に zh_start / zh_end
+  （字幕の何割目から何割目か）を付け、M1 がそのあたりで銅鑼を鳴らしてパンダを出す。
+  マシンごと（Mac / PC、実際に書いた台）の英字・中国語・全行の数を <work>/manzai_lang_stats.json に残す。
+  关亡婆 は今まで通り作り直す。禁止語（NICE_BOAT）は M1 の fuse がそのまま見る。
+  止める（前の「作り直し」に戻す）: --no-lang-mix / MANZAI_LANG_MIX=0 / <work>/manzai_langmix.off
 """
 from __future__ import annotations
 
@@ -441,6 +448,8 @@ class Spool:
         for kk, v in (extra or {}).items():
             if kk in ("voice_rate", "voice_hz_scale", "voice_breath_scale", "tok_s") and isinstance(v, (int, float)):
                 obj[kk] = v
+            elif kk in ("zh_start", "zh_end") and isinstance(v, (int, float)) and not isinstance(v, bool):
+                obj[kk] = round(min(1.0, max(0.0, float(v))), 4)
             elif kk in ("model", "spec", "machine") and isinstance(v, str) and v:
                 obj[kk] = v
         tmp = self.dir / f"{seq:016d}.tmp"
@@ -810,6 +819,8 @@ class Show:
         self._beat_t = 0.0
         self._beat_quit = threading.Event()
         self.log_path = self.work / "manzai_loop.log.jsonl"
+        self.lang_stats_path = self.work / LANG_STATS_NAME
+        self.lang_stats = load_lang_stats(self.lang_stats_path)
         vcfg = {}
         if args.voice_config:
             try:
@@ -991,6 +1002,33 @@ class Show:
             return False
         return not getattr(self.a, "no_edgy", False) and not (self.work / "manzai_edgy.off").exists()
 
+    def lang_mix_on(self) -> bool:
+        """言語混じりの行を流す。--no-lang-mix / MANZAI_LANG_MIX=0 / <work>/manzai_langmix.off で前の作り直しに戻る。"""
+        if os.environ.get("MANZAI_LANG_MIX", "1").strip().lower() in ("0", "off", "false", "no"):
+            return False
+        return not getattr(self.a, "no_lang_mix", False) and not (self.work / "manzai_langmix.off").exists()
+
+    def note_lang(self, machine: str, text: str) -> dict:
+        """流す行1本ぶん、書いた台（Mac / PC）の英字・中国語・全行を数えて保存する。中国語の位置も返す。"""
+        latin = guard.latin_words(text)
+        span = guard.zh_span(text)
+        st = self.lang_stats.setdefault("machines", {}).setdefault(machine or "?", {"lines": 0, "latin": 0, "zh": 0})
+        st["lines"] = st.get("lines", 0) + 1
+        if latin:
+            st["latin"] = st.get("latin", 0) + 1
+        if span:
+            st["zh"] = st.get("zh", 0) + 1
+        self.lang_stats["updated_ms"] = now_ms()
+        save_lang_stats(self.lang_stats_path, self.lang_stats)
+        out: dict = {}
+        if span and text:
+            n = len(text)
+            out = {"zh_start": span[0] / n, "zh_end": span[1] / n}
+        if latin or span:
+            self.log("lang_mix", machine=machine, latin=latin, zh=text[span[0]:span[1]] if span else "",
+                     text=text, **out)
+        return out
+
     def beep_rate(self) -> float:
         """このターンでピー音の言葉を狙わせる確率。MANZAI_BEEP_NUDGE=0 か <work>/manzai_beep.off で 0。"""
         if os.environ.get("MANZAI_BEEP_NUDGE", "1").strip().lower() in ("0", "off", "false", "no"):
@@ -1062,7 +1100,7 @@ class Show:
                     continue
                 return None
             text = guard.clean_line(r["text"], self.a.max_chars)
-            why = guard.reject_reason(text, recent, prev_other, who=k)
+            why = guard.reject_reason(text, recent, prev_other, who=k, allow_mix=self.lang_mix_on())
             if not why and guard.beep_count(text) >= 2:
                 why = "beep_multi"  # 一行にピー音の言葉が2つ以上（M1 の F11 でも落ちる）
             if why:
@@ -1113,6 +1151,9 @@ class Show:
                 self.voice.observe_line(k, rec[-1])
             vo = self.voice.fields(k)
         spool_extra = dict(vo)
+        mix = self.note_lang(brain.label, r["text"])
+        if mix and self.lang_mix_on():
+            spool_extra.update(mix)  # M1 が銅鑼とパンダを出す位置（字幕の何割目か）
         if not r["standin"]:
             # C.B. 用: この芸人自身のマシン・モデル・実測の速さ（代役の行は相方のマシンなので付けない）
             spool_extra.update(model=brain.cb_model, spec=brain.cb_spec, machine=brain.label)
@@ -1457,6 +1498,29 @@ class Show:
             self._wait_one(self.last_seq[0])
 
 
+LANG_STATS_NAME = "manzai_lang_stats.json"
+
+
+def load_lang_stats(path: Path) -> dict:
+    try:
+        d = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(d, dict) and isinstance(d.get("machines"), dict):
+            return d
+    except (OSError, ValueError):
+        pass
+    return {"machines": {}}
+
+
+def save_lang_stats(path: Path, stats: dict) -> None:
+    """一時ファイルに書いてから置き換える（読む側が半端な JSON を見ない）。"""
+    try:
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps(stats, ensure_ascii=False, indent=1), encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
 def build_args(argv=None):
     e = os.environ.get
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -1498,6 +1562,9 @@ def build_args(argv=None):
     p.add_argument("--no-edgy", action="store_true",
                    default=e("MANZAI_EDGY", "1").strip().lower() in ("0", "off", "false", "no"),
                    help="攻めた芸風の指示を付けない（<work>/manzai_edgy.off でも止まる）")
+    p.add_argument("--no-lang-mix", action="store_true",
+                   default=e("MANZAI_LANG_MIX", "1").strip().lower() in ("0", "off", "false", "no"),
+                   help="中国語・英字混じりの行を前のように作り直す（<work>/manzai_langmix.off でも戻る）")
     p.add_argument("--retries", type=int, default=2)
     p.add_argument("--drop-retries", type=int, default=1,
                    help="M1 側で落とされた行（禁止語など）を1ラウンドで作り直す回数の目安（行数あたり）")
