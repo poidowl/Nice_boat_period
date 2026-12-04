@@ -23,11 +23,14 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mini_bunshinkyoku::air::{AirEngine, AirTarget, FlashFrame, Utterance};
-use mini_bunshinkyoku::audio::{encode_wav_mono16, mix_gong_samples, splice_beep_samples, SAMPLE_RATE};
+use mini_bunshinkyoku::audio::{
+    encode_wav_mono16, mix_gong_samples, splice_beep_samples, GONG_MS, SAMPLE_RATE,
+};
 
 /// Gong (銅鑼) peak level and how far past the line's end its ring may run (ms).
+/// The tail cap matches `GONG_MS` so the 1.5 s recorded hit is not cut short.
 const GONG_LEVEL: f64 = 0.42;
-const GONG_TAIL_MS: u32 = 1_200;
+const GONG_TAIL_MS: u32 = GONG_MS;
 use mini_bunshinkyoku::flash;
 use mini_bunshinkyoku::factcheck::{
     factcheck_llm_line, has_unfilled_placeholder, strip_factcheck_note, FactCheckOutcome,
