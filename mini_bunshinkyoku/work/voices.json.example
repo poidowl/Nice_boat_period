@@ -32,5 +32,16 @@
     "asp": 0.030,
     "aspMid": 0.080,
     "rate": 0.94
+  },
+  "司会": {
+    "preset": "amae",
+    "hz": 216.0,
+    "smile": 0.48,
+    "rdBase": 1.40,
+    "rdTail": 2.10,
+    "scoop": 1.30,
+    "asp": 0.040,
+    "aspMid": 0.110,
+    "rate": 1.04
   }
 }

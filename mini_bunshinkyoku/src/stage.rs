@@ -285,11 +285,7 @@ impl SceneCue {
             PropKind::None
         };
 
-        let spk = speaker.trim();
-        let is_guest = !spk.is_empty()
-            && !spk.contains("ぬくみ")
-            && !spk.contains("ロボ")
-            && spk != "局";
+        let is_guest = crate::roles::role_of(speaker) == crate::roles::Role::Guest;
         let gene_spec = if is_guest && !plan.gene.trim().is_empty() {
             plan.gene.trim().to_ascii_lowercase()
         } else {
@@ -573,6 +569,8 @@ pub struct StageWorld {
     /// ハイスピードRustぬくみ in the right column (experiment). `None` = not drawn.
     rust_nukumi: Option<RustNukumi>,
     rust_nukumi_off: bool,
+    /// Per-speaker mouths (`MOUTH_SPLIT`); refreshed once a second.
+    mouth_split: bool,
     /// Mouth timeline of the line on air and the time into it (ms).
     lip: Option<(Arc<Vec<MouthSpan>>, u32)>,
 }
@@ -628,6 +626,7 @@ impl StageWorld {
             last_motion_pct: 0.0,
             rust_nukumi: None,
             rust_nukumi_off: false,
+            mouth_split: crate::roles::mouth_split_env_allows(),
             lip: None,
         }
     }
@@ -689,9 +688,15 @@ impl StageWorld {
         }
 
         let spk_trimmed = active_speaker.trim();
-        let is_robo = spk_trimmed.contains("ロボ");
-        let is_nukumi = spk_trimmed.is_empty() || spk_trimmed.contains("ぬくみ");
-        let is_guest = !is_robo && !is_nukumi && spk_trimmed != "局";
+        if frame_idx % (FPS as u64) == 0 {
+            self.mouth_split = crate::roles::mouth_split_on_now();
+        }
+        let role = crate::roles::role_of(spk_trimmed);
+        let mouths = crate::roles::mouths_for(role, self.mouth_split);
+        let is_robo = mouths.robo;
+        let is_nukumi = mouths.maru3;
+        let is_guest = mouths.guest;
+        let is_mc = mouths.mc;
 
         if is_guest {
             self.guest_name = spk_trimmed.to_string();
@@ -741,7 +746,10 @@ impl StageWorld {
         self.robo_x = ROBO_MARK_X;
         self.robo_y = FACING_Y;
         self.robo_scale = FACING_SCALE;
-        let look_at = if is_guest {
+        // The MC sits in the screen-fixed right column, so her lines hold the camera.
+        let look_at = if role == crate::roles::Role::Mc && self.mouth_split {
+            self.camera_x
+        } else if is_guest {
             GUEST_MARK_X
         } else if is_robo {
             ROBO_MARK_X
@@ -849,12 +857,12 @@ impl StageWorld {
             }
             if !self.rust_nukumi_off {
                 let (spans, t_ms): (&[MouthSpan], Option<u32>) = match self.lip.as_ref() {
-                    Some((s, t)) if is_nukumi => (s.as_slice(), Some(*t)),
+                    Some((s, t)) if is_mc => (s.as_slice(), Some(*t)),
                     _ => (&[], None),
                 };
                 let lip = LipInput {
-                    speaking: is_nukumi && self.lip.is_some(),
-                    level: if is_nukumi { mouth_open } else { 0.0 },
+                    speaking: is_mc && self.lip.is_some(),
+                    level: if is_mc { mouth_open } else { 0.0 },
                     spans,
                     t_ms,
                 };
@@ -2103,13 +2111,11 @@ pub fn line_brain_model(script_id: &str) -> &'static str {
 }
 
 pub fn cb_speaker_label(speaker: &str) -> &'static str {
-    let s = speaker.trim();
-    if s.contains("ロボ") {
-        "ROBO-ANKA"
-    } else if s.is_empty() || s.contains("ぬくみ") || s == "局" {
-        "NUKUMI"
-    } else {
-        "GUEST"
+    match crate::roles::role_of(speaker) {
+        crate::roles::Role::Robo => "ROBO-ANKA",
+        crate::roles::Role::Maru3 | crate::roles::Role::Station => "NUKUMI",
+        crate::roles::Role::Mc => "MC",
+        crate::roles::Role::Guest => "GUEST",
     }
 }
 
@@ -2994,5 +3000,145 @@ mod tests {
             "living stage must produce measurable pixel motion"
         );
         assert_ne!(buf_a, buf_b);
+    }
+
+    /// Renders `frames` frames of one line (`speaker`) with an あ mouth timeline running.
+    fn render_line(speaker: &str, lip: bool, frames: u64) -> (Vec<u8>, StageWorld) {
+        use crate::kuda::MouthSpan;
+        let mut world = StageWorld::new();
+        world.enable_rust_nukumi();
+        assert!(world.rust_nukumi_enabled());
+        let spans = vec![MouthSpan { start_ms: 0, end_ms: 5_000, shape: "a", depth: 1.0 }];
+        let mut buf = vec![0u8; FRAME_BYTES];
+        let cue = SceneCue::default();
+        for f in 0..frames {
+            world.set_lip(if lip { Some((Arc::new(spans.clone()), (f * 33) as u32)) } else { None });
+            let level = if lip { 0.7 } else { 0.0 };
+            world.step_and_render(&mut buf, AirState::Live, f, speaker, level, &cue, None, OTHER_LINE_BRAIN);
+        }
+        (buf, world)
+    }
+
+    /// Pixels that differ inside a rectangle.
+    fn diff_in(a: &[u8], b: &[u8], x0: i32, y0: i32, x1: i32, y1: i32) -> usize {
+        let mut n = 0;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let i = ((y as usize) * WIDTH + x as usize) * 3;
+                if a[i..i + 3] != b[i..i + 3] {
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
+
+    const RUST_FACE: (i32, i32, i32, i32) = (
+        crate::rust_nukumi::BOX_X,
+        crate::rust_nukumi::BOX_Y,
+        crate::rust_nukumi::BOX_X + 420,
+        crate::rust_nukumi::BOX_Y + 300,
+    );
+
+    #[test]
+    fn mc_line_moves_only_the_rust_nukumi_mouth_and_maru3_line_leaves_it_shut() {
+        let (x0, y0, x1, y1) = RUST_FACE;
+        let (idle, _) = render_line("", false, 12);
+        let (mc, mc_world) = render_line(crate::roles::MC_NAME, true, 12);
+        let (maru3, _) = render_line("ぬくみ", true, 12);
+        let (robo, _) = render_line("ロボアンカ", true, 12);
+        assert!(
+            diff_in(&idle, &mc, x0, y0, x1, y1) > 100,
+            "司会 opens the Rust ぬくみ mouth"
+        );
+        assert_eq!(diff_in(&idle, &maru3, x0, y0, x1, y1), 0, "丸三つ line leaves her mouth shut");
+        assert_eq!(diff_in(&idle, &robo, x0, y0, x1, y1), 0, "ロボ line leaves her mouth shut");
+        // The MC is not a guest: nobody slides in on her lines.
+        assert!(mc_world.guest_presence < 0.05, "司会 must not summon the guest actor");
+        assert!(mc_world.guest_name.is_empty());
+        // The MC holds the camera where it was (on ぬくみ's mark at start).
+        assert!((mc_world.camera_x - CROP_CENTRE_X as f32).abs() < 1.0);
+    }
+
+    #[test]
+    fn maru3_line_moves_the_centre_mouth_and_mc_line_does_not() {
+        let (idle, _) = render_line("", false, 12);
+        let (maru3, _) = render_line("ぬくみ", true, 12);
+        let (mc, _) = render_line(crate::roles::MC_NAME, true, 12);
+        // The MC holds the camera, so compare her talking line against her silent line.
+        let (mc_quiet, _) = render_line(crate::roles::MC_NAME, false, 12);
+        // Centre band around ぬくみ's face (camera stays on her mark in these renders).
+        let (cx0, cy0, cx1, cy1) = (CROP_CENTRE_X - CROP_HALF_W, 200, CROP_CENTRE_X + CROP_HALF_W, 470);
+        assert!(diff_in(&idle, &maru3, cx0, cy0, cx1, cy1) > 20, "丸三つ mouth opens on her line");
+        assert_eq!(diff_in(&mc_quiet, &mc, cx0, cy0, cx1, cy1), 0, "centre stage is still on a 司会 line");
+    }
+
+    /// Writes the preview frames as PPM when `MANZAI_PREVIEW_DIR` is set (offline preview only).
+    #[test]
+    #[ignore]
+    fn dump_mouth_split_preview() {
+        let Ok(dir) = std::env::var("MANZAI_PREVIEW_DIR") else { return };
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, spk, lip) in [
+            ("mc_line", crate::roles::MC_NAME, true),
+            ("maru3_line", "ぬくみ", true),
+            ("robo_line", "ロボアンカ", true),
+            ("idle", "", false),
+        ] {
+            let (buf, _) = render_line(spk, lip, 12);
+            let mut out = format!("P6\n{} {}\n255\n", WIDTH, HEIGHT).into_bytes();
+            out.extend_from_slice(&buf);
+            std::fs::write(dir.join(format!("{name}.ppm")), out).unwrap();
+        }
+    }
+
+    #[test]
+    fn mouth_split_off_brings_back_the_single_nukumi_mouth() {
+        use crate::kuda::MouthSpan;
+        let (x0, y0, x1, y1) = RUST_FACE;
+        let spans = vec![MouthSpan { start_ms: 0, end_ms: 5_000, shape: "a", depth: 1.0 }];
+        let render = |speaker: &str, lip: bool| {
+            let mut world = StageWorld::new();
+            world.enable_rust_nukumi();
+            world.mouth_split = false;
+            let mut buf = vec![0u8; FRAME_BYTES];
+            // Start at frame 1: frame 0 re-reads the env/off file.
+            for f in 1..13u64 {
+                world.set_lip(if lip { Some((Arc::new(spans.clone()), (f * 33) as u32)) } else { None });
+                let level = if lip { 0.7 } else { 0.0 };
+                world.step_and_render(&mut buf, AirState::Live, f, speaker, level, &SceneCue::default(), None, OTHER_LINE_BRAIN);
+            }
+            buf
+        };
+        let idle = render("", false);
+        let maru3 = render("ぬくみ", true);
+        assert!(diff_in(&idle, &maru3, x0, y0, x1, y1) > 100, "legacy: ぬくみ line moves the Rust ぬくみ too");
+    }
+}
+
+#[cfg(test)]
+mod frame_cost_t24 {
+    use super::*;
+    /// Full stage frame (`step_and_render`) cost, Rust ぬくみ on, speaker from `STAGE_COST_SPEAKER`.
+    #[test]
+    #[ignore]
+    fn stage_frame_cost() {
+        use crate::kuda::MouthSpan;
+        let spk = std::env::var("STAGE_COST_SPEAKER").unwrap_or_else(|_| "ぬくみ".into());
+        let mut world = StageWorld::new();
+        world.enable_rust_nukumi();
+        let spans = vec![MouthSpan { start_ms: 0, end_ms: 60_000, shape: "a", depth: 1.0 }];
+        let mut buf = vec![0u8; FRAME_BYTES];
+        let cue = SceneCue::default();
+        let n = 300u64;
+        let mut total = std::time::Duration::ZERO;
+        for f in 0..n {
+            world.set_lip(Some((Arc::new(spans.clone()), (f * 33) as u32)));
+            let t0 = std::time::Instant::now();
+            world.step_and_render(&mut buf, AirState::Live, f, &spk, 0.6, &cue, None, OTHER_LINE_BRAIN);
+            total += t0.elapsed();
+        }
+        println!("STAGE_FRAME_MS {spk} {:.3}", total.as_secs_f64() * 1000.0 / n as f64);
     }
 }

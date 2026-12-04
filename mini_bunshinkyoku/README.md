@@ -11,6 +11,7 @@
 - `src/audio.rs` — 3ms フェード付き 1kHz ピー音スプライサ、フレーム単位の口パク RMS 解析
 - `src/stage.rs` & `scripts/render_sub_pgm.py` — 1280x720 @ 30fps RGB24 スタジオ描画＋Niceboat字幕カード（LIVE/BEEPバッジ・`■■■` アンバー伏字）＋`NICE_BOAT` 避難画面
 - `src/rust_nukumi.rs` & `src/nukumi_outfit.rs` & `assets/rust_nukumi/` & `scripts/bake_rust_nukumi.py` — **ハイスピードRustぬくみ（実験）**: Canvasぬくみの動かん部分を衣装ごとに焼いた RGBA 層と、目・眉・口の形の多角形データを、毎フレーム CPU で貼る・塗る（約1.4ms/フレーム）。口は tokiko のモーラ時刻表（`kuda::MouthSpan`）に合わせる。右の側柱（x 851..1271, y 150..720）に出る。台本（shelf 寸劇・`interview_*`・LLM の1拍）が切り替わるたびに Canvasぬくみの `LOOKS` 順で一着進め、手元に目立つ字幕でその衣装名を出す。順番は `<--work>/rust_nukumi_outfit` に残す。止める: 起動時 `RUST_NUKUMI=0`、配信中は `<--work>/rust_nukumi.off`。名前だけ消す: `RUST_NUKUMI_LABEL=0` または `<--work>/rust_nukumi_label.off`。着替えを止める: `RUST_NUKUMI_ROTATE=0` または `<--work>/rust_nukumi_rotate.off`。
+- `src/roles.rs` — **話者ごとの口（口パク分離）**: 話者名から役を決める。`ぬくみ`＝中央の丸三つぬくみ、`ロボアンカ`、`司会`＝右の着替えぬくみ（Rustぬくみ・司会）。それぞれ自分の行だけ口が動く。司会の名前に `ぬくみ` は入れない（`司会ぬくみ` も司会として読む）。司会の行ではカメラは動かず、ゲストも出ない。司会の声は `司会`（丸三つとロボの中間、`work/voices.json.example`）。旧の一本口に戻す: 起動時 `MOUTH_SPLIT=0`、配信中は `<--work>/mouth_split.off`（約1秒ごとに確認）。
 - `src/air.rs` — `pipe:0`（映像）＋`/tmp/*.pcm` FIFO（音声）の無音途切れゼロ `ffmpeg` 直送エンジン
 - `src/main.rs` — `work/` 平文ファイル血流ループ（`work/STOP` 退避＆削除復帰、`work/now.txt` お便り、`work/voices.json` 声パラメータ、`work/shelf/*.txt` 棚）
 
