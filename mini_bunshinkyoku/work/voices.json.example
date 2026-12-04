@@ -35,7 +35,7 @@
     "rate": 0.94
   },
   "司会": {
-    "preset": "amae",
+    "preset": "clear",
     "hz": 216.0,
     "smile": 0.48,
     "rdBase": 1.40,
