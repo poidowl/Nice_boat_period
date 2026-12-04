@@ -24,6 +24,44 @@ CARD_W = 386
 PAD = 12
 CARD_H = 148
 
+
+_SUB_MODEL_UD = re.compile(r"\bUD-", re.I)
+
+
+def compact_sub_model(name: str) -> str:
+    """C.B. の 'Qwen4-35B-A3B UD-Q4_K_XL' を字幕向けの 'Qwen4-35B-A3B Q4_K_XL' にする。"""
+    s = " ".join((name or "").split())
+    if not s:
+        return ""
+    # On-air names that must never appear on the card.
+    if "デ量" in s or any(ord(ch) == 0x5173 for ch in s):
+        return ""
+    s = _SUB_MODEL_UD.sub("", s)
+    return s[:42]
+
+
+def subtitle_model_credit(speaker: str, model: str) -> str:
+    """Mac / PC の行だけ、短いモデル名を返す。司会や空の名前は出さない。"""
+    if (speaker or "").strip() not in ("Mac", "PC"):
+        return ""
+    return compact_sub_model(model)
+
+
+def take_opt_flag(argv: list, name: str) -> tuple:
+    """argv から `--name VALUE` を取り除き、(残りの argv, VALUE) を返す。"""
+    out = []
+    val = ""
+    i = 0
+    while i < len(argv):
+        if argv[i] == name and i + 1 < len(argv):
+            val = argv[i + 1]
+            i += 2
+            continue
+        out.append(argv[i])
+        i += 1
+    return out, val
+
+
 FONT_CANDIDATES = [
     "/System/Library/Fonts/ヒラギノ角ゴシック W6.ttc",
     "/System/Library/Fonts/Hiragino Sans GB.ttc",
@@ -127,7 +165,7 @@ def fit_latin(draw, text: str, font, max_w: int) -> str:
     return cut.rstrip() + "…"
 
 
-def render_with_pillow(speaker: str, subtitle: str, state: str, out_ppm: str, english: str = "", big: bool = False) -> bool:
+def render_with_pillow(speaker: str, subtitle: str, state: str, out_ppm: str, english: str = "", big: bool = False, model: str = "") -> bool:
     try:
         from PIL import Image, ImageDraw, ImageFont
     except ImportError:
@@ -161,12 +199,22 @@ def render_with_pillow(speaker: str, subtitle: str, state: str, out_ppm: str, en
     badge_txt = "BEEP" if is_beep else "LIVE"
     badge_fg = (252, 211, 77) if is_beep else (125, 211, 252)
     badge_border = (245, 158, 11) if is_beep else (56, 189, 248)
-    header_w = spk_w + 14 + 66
+    credit = subtitle_model_credit(speaker, model)
+    model_font = ImageFont.truetype(font_path, 13) if credit else None
+    model_col = (148, 163, 184)
+    credit_w = int(draw.textlength(credit, font=model_font)) if credit else 0
+    header_w = spk_w + 14 + 66 + ((8 + credit_w) if credit else 0)
     hx = center_x(header_w)
     draw.text((hx, top_y), speaker, font=spk_font, fill=spk_col)
     bx = hx + spk_w + 14
     draw.rounded_rectangle([bx, top_y + 1, bx + 66, top_y + 25], radius=12, fill=(18, 26, 40), outline=badge_border, width=2)
     draw.text((bx + 13, top_y + 4), badge_txt, font=badge_font, fill=badge_fg)
+    if credit:
+        mx = bx + 66 + 8
+        max_w = CARD_W - PAD - mx
+        if max_w > 24:
+            credit = fit_latin(draw, credit, model_font, max_w)
+            draw.text((mx, top_y + 6), credit, font=model_font, fill=model_col)
 
     wrapped = wrap_jp(main_sub, 14, 1 if big else (3 if has_note else 4))
     base_y = 44 if big else 46
@@ -246,7 +294,7 @@ def render_with_pillow(speaker: str, subtitle: str, state: str, out_ppm: str, en
     return True
 
 
-def render_with_macos_jxa(speaker: str, subtitle: str, state: str, out_ppm: str, english: str = "", big: bool = False) -> bool:
+def render_with_macos_jxa(speaker: str, subtitle: str, state: str, out_ppm: str, english: str = "", big: bool = False, model: str = "") -> bool:
     if sys.platform != "darwin":
         return False
     main_sub, fact_note = split_subtitle_and_fact_note(subtitle)
@@ -262,6 +310,7 @@ const st   = ObjC.unwrap(args.objectAtIndex(8));
 const out  = ObjC.unwrap(args.objectAtIndex(9));
 const en   = ObjC.unwrap(args.objectAtIndex(10));
 const isBig = (ObjC.unwrap(args.objectAtIndex(11)) === '1');
+const model = (args.count > 12) ? ObjC.unwrap(args.objectAtIndex(12)) : '';
 const W = 386, H = 148;
 const hasNote = (note && note.length > 0);
 const rep = $.NSBitmapImageRep.alloc.initWithBitmapDataPlanesPixelsWidePixelsHighBitsPerSampleSamplesPerPixelHasAlphaIsPlanarColorSpaceNameBytesPerRowBitsPerPixel(
@@ -295,7 +344,23 @@ function fitFlashSize(s, cap) {
   }
   return 24;
 }
-$.NSString.stringWithString(spk + badgeLabel).drawAtPointWithAttributes($.NSMakePoint(cx(widthOf(spk + badgeLabel, d1)), hasNote ? 114 : 108), d1);
+const headerY = hasNote ? 114 : 108;
+const mFont = $.NSFont.systemFontOfSize(13);
+const mCol = $.NSColor.colorWithCalibratedRedGreenBlueAlpha(0.58, 0.64, 0.72, 1.0);
+const dM = $({'NSFont': mFont, 'NSColor': mCol});
+let mTxt = '';
+if (model && model.length > 0 && (spk === 'Mac' || spk === 'PC')) {
+  mTxt = model.replace(/\bUD-/gi, '');
+  if (mTxt.indexOf('デ量') >= 0) mTxt = '';
+}
+const mGap = (mTxt && mTxt.length > 0) ? 8 : 0;
+const headerW = widthOf(spk + badgeLabel, d1) + mGap + (mTxt ? widthOf(mTxt, dM) : 0);
+const headerX = cx(headerW);
+$.NSString.stringWithString(spk + badgeLabel).drawAtPointWithAttributes($.NSMakePoint(headerX, headerY), d1);
+if (mTxt && mTxt.length > 0) {
+  const mX = headerX + widthOf(spk + badgeLabel, d1) + 8;
+  $.NSString.stringWithString(mTxt).drawAtPointWithAttributes($.NSMakePoint(mX, headerY + 4), dM);
+}
 const d2 = $({'NSFont': subFont, 'NSColor': subCol});
 // 中国語の区間（\uE000 … \uE001 で囲んである）は赤字に金縁: 金色を8方向にずらして描いてから、赤を重ねる。
 const dGold = $({'NSFont': subFont, 'NSColor': $.NSColor.colorWithCalibratedRedGreenBlueAlpha(1.0, 0.80, 0.25, 1.0)});
@@ -356,7 +421,7 @@ png.writeToFileAtomically(out, true);
 
     def run_osa(sub_text: str) -> None:
         subprocess.run(
-            ["osascript", "-l", "JavaScript", "-e", jxa, speaker, sub_text, fact_note, state, png_tmp, en_line, "1" if big else "0"],
+            ["osascript", "-l", "JavaScript", "-e", jxa, speaker, sub_text, fact_note, state, png_tmp, en_line, "1" if big else "0", subtitle_model_credit(speaker, model)],
             check=True,
         )
 
@@ -379,6 +444,14 @@ def run_self_test() -> None:
     assert m_head == "CPU負荷は14.2%なのだ。" and m_note == "2026年12月2日10時29分時点の実測値です"
     f_head, f_note = split_subtitle_and_fact_note("待機電力は0.01Wぞ！\nLLMあるある、数値の捏造です")
     assert f_head == "待機電力は0.01Wぞ！" and f_note == "LLMあるある、数値の捏造です"
+    assert compact_sub_model("Qwen4-35B-A3B UD-Q4_K_XL") == "Qwen4-35B-A3B Q4_K_XL"
+    assert compact_sub_model("Qwen4-35B-A3B UD-Q3_K_XL") == "Qwen4-35B-A3B Q3_K_XL"
+    assert subtitle_model_credit("Mac", "Qwen4-35B-A3B UD-Q3_K_XL") == "Qwen4-35B-A3B Q3_K_XL"
+    assert subtitle_model_credit("PC", "Qwen4-35B-A3B UD-Q4_K_XL") == "Qwen4-35B-A3B Q4_K_XL"
+    assert subtitle_model_credit("司会", "Qwen4-35B-A3B UD-Q4_K_XL") == ""
+    assert compact_sub_model("デ量") == ""
+    left, flag = take_opt_flag(["a", "--model", "Qwen4-35B-A3B UD-Q3_K_XL", "b"], "--model")
+    assert left == ["a", "b"] and flag == "Qwen4-35B-A3B UD-Q3_K_XL"
 
     with tempfile.TemporaryDirectory(prefix="render_sub_selftest_") as td:
         for idx, sub in enumerate(
@@ -403,6 +476,21 @@ def run_self_test() -> None:
             px = im.load()
             xs = [x for y in range(46, 80) for x in range(im.width) if px[x, y][0] > 200]
             assert xs and min(xs) > 80 and max(xs) < CARD_W - 80, (min(xs, default=-1), max(xs, default=-1))
+
+        mac_ppm = os.path.join(td, "mac_model.ppm")
+        if render_with_pillow("Mac", "せやな、それは冷蔵庫やで", "LIVE", mac_ppm, model="Qwen4-35B-A3B UD-Q3_K_XL"):
+            raw = open(mac_ppm, "rb").read()
+            assert b"P6" in raw[:16]
+            assert len(raw) > CARD_W * CARD_H * 3
+        pc_ppm = os.path.join(td, "pc_model.ppm")
+        if render_with_pillow("PC", "ちゃうちゃう、それは電子レンジや", "LIVE", pc_ppm, model="Qwen4-35B-A3B UD-Q4_K_XL"):
+            raw = open(pc_ppm, "rb").read()
+            assert len(raw) > CARD_W * CARD_H * 3
+        mc_ppm = os.path.join(td, "mc_nmodel.ppm")
+        if render_with_pillow("司会", "ほな次いくで", "LIVE", mc_ppm, model="Qwen4-35B-A3B UD-Q4_K_XL"):
+            # 司会のカードにはモデル名を出さない
+            raw = open(mc_ppm, "rb").read()
+            assert len(raw) > CARD_W * CARD_H * 3
 
         flash_dir = os.path.join(td, "flash")
         render_flash(flash_dir, "ロボアンカ", "LIVE", "", "Match one begins, with a long English tail that must be cut", ["まず、", "次は電力なのだ。"])
@@ -444,29 +532,29 @@ def run_self_test() -> None:
     print("RENDER_SUB_PGM_SELF_TEST_OK")
 
 
-def render_card(speaker: str, subtitle: str, state: str, out_ppm: str, english: str = "", big: bool = False) -> None:
+def render_card(speaker: str, subtitle: str, state: str, out_ppm: str, english: str = "", big: bool = False, model: str = "") -> None:
     # Mac は JXA が先（Pillow は JXA が失敗したときだけ試す）。Mac 以外（箱・テスト）は Pillow だけ。
     ok = False
     if ON_MAC:
         try:
-            ok = render_with_macos_jxa(speaker, subtitle, state, out_ppm, english, big)
+            ok = render_with_macos_jxa(speaker, subtitle, state, out_ppm, english, big, model)
         except (subprocess.CalledProcessError, OSError):
             ok = False
         if not ok:
-            ok = render_with_pillow(speaker, subtitle, state, out_ppm, english, big)
+            ok = render_with_pillow(speaker, subtitle, state, out_ppm, english, big, model)
     else:
-        ok = render_with_pillow(speaker, subtitle, state, out_ppm, english, big)
+        ok = render_with_pillow(speaker, subtitle, state, out_ppm, english, big, model)
     if not ok:
         with open(out_ppm, "wb") as f:
             f.write(f"P6\n{CARD_W} {CARD_H}\n255\n".encode("ascii"))
             f.write(bytes(CARD_W * CARD_H * 3))
 
 
-def render_flash(out_dir: str, speaker: str, state: str, note: str, english: str, phrases: list[str]) -> None:
+def render_flash(out_dir: str, speaker: str, state: str, note: str, english: str, phrases: list[str], model: str = "") -> None:
     os.makedirs(out_dir, exist_ok=True)
     for i, phrase in enumerate(phrases):
         subtitle = f"{phrase}\n{note}" if note else phrase
-        render_card(speaker, subtitle, state, os.path.join(out_dir, f"{i:04d}.ppm"), english, big=True)
+        render_card(speaker, subtitle, state, os.path.join(out_dir, f"{i:04d}.ppm"), english, big=True, model=model)
 
 
 # --- 中国語の字を鳴らしたフレーズ以降を、台詞が終わるまで残して1文字ずつ出す（--hold） ---------------
@@ -504,7 +592,7 @@ def _hold_max_rows(size: int) -> int:
     return max(1, (HOLD_BOTTOM - HOLD_Y - int(size * 1.3) - 2 * ZH_STROKE) // (size + 1) + 1)
 
 
-def render_hold_pillow(out_dir: str, speaker: str, state: str, text: str, counts: list) -> bool:
+def render_hold_pillow(out_dir: str, speaker: str, state: str, text: str, counts: list, model: str = "") -> bool:
     """text の先頭 n 文字ぶん（n は counts の各値）を出したカードを 0000.ppm から順に書く。
 
     赤＋金縁は render_with_pillow と同じ。文字の位置は全文の折り返しで固定で、行の左端に揃えて
@@ -519,7 +607,7 @@ def render_hold_pillow(out_dir: str, speaker: str, state: str, text: str, counts
         return False
     os.makedirs(out_dir, exist_ok=True)
     base_ppm = os.path.join(out_dir, "base.ppm")
-    if not render_with_pillow(speaker, "", state, base_ppm, "", True):  # 話者の行とバッジはいつもの描き方のまま
+    if not render_with_pillow(speaker, "", state, base_ppm, "", True, model):  # 話者の行とバッジはいつもの描き方のまま
         return False
     base = Image.open(base_ppm).convert("RGB")
     os.remove(base_ppm)
@@ -573,6 +661,7 @@ const st     = ObjC.unwrap(args.objectAtIndex(6));
 const marked = ObjC.unwrap(args.objectAtIndex(7));
 const outDir = ObjC.unwrap(args.objectAtIndex(8));
 const counts = ObjC.unwrap(args.objectAtIndex(9)).split(',').map((v) => parseInt(v, 10));
+const model = (args.count > 10) ? ObjC.unwrap(args.objectAtIndex(10)) : '';
 const W = 386, H = 148, PAD = 12, STROKE = 2;
 const HOLD_Y = 44, HOLD_BOTTOM = H - 2, SUB_MAX = 48, SUB_MIN = 22, MAX_W = W - 2 * PAD - 16;
 // 全文を字ごとに分ける（赤い字かどうかの印つき）
@@ -629,8 +718,18 @@ const subFont = $.NSFont.boldSystemFontOfSize(size);
 const d2 = $({'NSFont': subFont, 'NSColor': subCol});
 const dGold = $({'NSFont': subFont, 'NSColor': $.NSColor.colorWithCalibratedRedGreenBlueAlpha(1.0, 0.80, 0.25, 1.0)});
 const dRed = $({'NSFont': subFont, 'NSColor': $.NSColor.colorWithCalibratedRedGreenBlueAlpha(1.0, 0.19, 0.19, 1.0)});
+const mFont = $.NSFont.systemFontOfSize(13);
+const mCol = $.NSColor.colorWithCalibratedRedGreenBlueAlpha(0.58, 0.64, 0.72, 1.0);
+const dM = $({'NSFont': mFont, 'NSColor': mCol});
+let mTxt = '';
+if (model && model.length > 0 && (spk === 'Mac' || spk === 'PC')) {
+  mTxt = model.replace(/\bUD-/gi, '');
+  if (mTxt.indexOf('デ量') >= 0) mTxt = '';
+}
+const mGap = (mTxt && mTxt.length > 0) ? 8 : 0;
+const headerW = widthOf(spk + badgeLabel, d1) + mGap + (mTxt ? widthOf(mTxt, dM) : 0);
 const headerStr = $.NSString.stringWithString(spk + badgeLabel);
-const headerX = cx(widthOf(spk + badgeLabel, d1));
+const headerX = cx(headerW);
 const GOLD_OFFSETS = [[-2, 0], [2, 0], [0, -2], [0, 2], [-2, -2], [2, 2], [-2, 2], [2, -2]];
 function pad4(n) { return ('0000' + n).slice(-4); }
 counts.forEach((cnt, stepIdx) => {
@@ -643,6 +742,10 @@ counts.forEach((cnt, stepIdx) => {
   $.NSColor.blackColor.setFill;
   $.NSBezierPath.fillRect($.NSMakeRect(0, 0, W, H));
   headerStr.drawAtPointWithAttributes($.NSMakePoint(headerX, 108), d1);
+  if (mTxt && mTxt.length > 0) {
+    const mX = headerX + widthOf(spk + badgeLabel, d1) + 8;
+    $.NSString.stringWithString(mTxt).drawAtPointWithAttributes($.NSMakePoint(mX, 112), dM);
+  }
   const lastRow = n > 0 ? rowOf[n - 1] : 0;
   const firstRow = Math.max(0, lastRow - maxRows + 1);  // 入りきらない長さのときだけ古い行から外す
   for (let r = firstRow; r <= lastRow; r++) {
@@ -668,10 +771,10 @@ counts.forEach((cnt, stepIdx) => {
 """
 
 
-def hold_jxa_command(out_dir: str, speaker: str, state: str, text: str, counts: list) -> list:
+def hold_jxa_command(out_dir: str, speaker: str, state: str, text: str, counts: list, model: str = "") -> list:
     """osascript 1回ぶんのコマンド（全ステップの PNG を out_dir/0000.png … に書く）。"""
     return ["osascript", "-l", "JavaScript", "-e", JXA_HOLD, speaker, state, mark_zh(text), out_dir,
-            ",".join(str(int(n)) for n in counts)]
+            ",".join(str(int(n)) for n in counts), subtitle_model_credit(speaker, model)]
 
 
 def hold_ppm_command(out_dir: str) -> list:
@@ -680,13 +783,13 @@ def hold_ppm_command(out_dir: str) -> list:
             "-f", "image2", "-start_number", "0", "-vcodec", "ppm", os.path.join(out_dir, "%04d.ppm")]
 
 
-def render_hold_jxa(out_dir: str, speaker: str, state: str, text: str, counts: list, run=subprocess.run) -> bool:
+def render_hold_jxa(out_dir: str, speaker: str, state: str, text: str, counts: list, run=subprocess.run, model: str = "") -> bool:
     """macOS 用。osascript 1回 + ffmpeg 1回で 0000.ppm … を作る。失敗したら False（呼ぶ側は今までの字幕に戻す）。"""
     if not ON_MAC or not text or not counts:
         return False
     os.makedirs(out_dir, exist_ok=True)
     try:
-        run(hold_jxa_command(out_dir, speaker, state, text, counts), check=True)
+        run(hold_jxa_command(out_dir, speaker, state, text, counts, model), check=True)
         run(hold_ppm_command(out_dir), check=True)
     except (subprocess.CalledProcessError, OSError):
         return False
@@ -699,11 +802,11 @@ def render_hold_jxa(out_dir: str, speaker: str, state: str, text: str, counts: l
     return ok
 
 
-def render_hold(out_dir: str, speaker: str, state: str, text: str, counts: list) -> bool:
+def render_hold(out_dir: str, speaker: str, state: str, text: str, counts: list, model: str = "") -> bool:
     """1文字ずつ増やす字幕。Mac は JXA（Pillow は JXA が失敗したときだけ）、それ以外は Pillow。"""
     if ON_MAC:
-        return render_hold_jxa(out_dir, speaker, state, text, counts) or render_hold_pillow(out_dir, speaker, state, text, counts)
-    return render_hold_pillow(out_dir, speaker, state, text, counts)
+        return render_hold_jxa(out_dir, speaker, state, text, counts, model=model) or render_hold_pillow(out_dir, speaker, state, text, counts, model)
+    return render_hold_pillow(out_dir, speaker, state, text, counts, model)
 
 
 # --- 英語フラッシュ字幕（画面の上の真ん中、--enflash）。kai の web/fcap.js の見た目を移したもの -------------
@@ -850,26 +953,27 @@ def render_en_flash(out_dir: str, cards: list) -> bool:
 
 
 def main() -> None:
-    if len(sys.argv) > 1 and sys.argv[1] == "--self-test":
+    argv, model = take_opt_flag(sys.argv, "--model")
+    if len(argv) > 1 and argv[1] == "--self-test":
         run_self_test()
         return
-    if len(sys.argv) > 1 and sys.argv[1] == "--hold":
+    if len(argv) > 1 and argv[1] == "--hold":
         # --hold <out_dir> <speaker> <state> <text> <n1> <n2> ...  （Pillow が無ければ exit 3）
-        ok = render_hold(sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5], [int(a) for a in sys.argv[6:]])
+        ok = render_hold(argv[2], argv[3], argv[4], argv[5], [int(a) for a in argv[6:]], model)
         sys.exit(0 if ok else 3)
-    if len(sys.argv) > 1 and sys.argv[1] == "--enflash":
+    if len(argv) > 1 and argv[1] == "--enflash":
         # --enflash <out_dir> <word1> <pop1> <word2> <pop2> ...  （描けなければ exit 3）
-        rest = sys.argv[3:]
-        ok = render_en_flash(sys.argv[2], [(rest[i], rest[i + 1] == "1") for i in range(0, len(rest) - 1, 2)])
+        rest = argv[3:]
+        ok = render_en_flash(argv[2], [(rest[i], rest[i + 1] == "1") for i in range(0, len(rest) - 1, 2)])
         sys.exit(0 if ok else 3)
-    if len(sys.argv) > 1 and sys.argv[1] == "--flash":
-        render_flash(sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6], sys.argv[7:])
+    if len(argv) > 1 and argv[1] == "--flash":
+        render_flash(argv[2], argv[3], argv[4], argv[5], argv[6], argv[7:], model)
         return
-    speaker = sys.argv[1] if len(sys.argv) > 1 else "ぬくみ"
-    subtitle = sys.argv[2] if len(sys.argv) > 2 else ""
-    state = sys.argv[3] if len(sys.argv) > 3 else "LIVE"
-    out_ppm = sys.argv[4] if len(sys.argv) > 4 else "/tmp/sub.ppm"
-    render_card(speaker, subtitle, state, out_ppm)
+    speaker = argv[1] if len(argv) > 1 else "ぬくみ"
+    subtitle = argv[2] if len(argv) > 2 else ""
+    state = argv[3] if len(argv) > 3 else "LIVE"
+    out_ppm = argv[4] if len(argv) > 4 else "/tmp/sub.ppm"
+    render_card(speaker, subtitle, state, out_ppm, model=model)
 
 
 if __name__ == "__main__":
