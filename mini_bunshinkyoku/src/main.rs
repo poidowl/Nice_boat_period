@@ -3049,6 +3049,9 @@ mod tests {
                 }
             }
         }
+        // mild words (fuck / shit / kill / nazi) are masked on the card, they do not NICE_BOAT
+        assert!(matches!(english_through_fuse(speak(), &["What the fuck, Mac"]), GateOutcome::Speak { .. }));
+        assert!(matches!(english_through_fuse(speak(), &["Kill count is up"]), GateOutcome::Speak { .. }));
         // a line the fuse already dropped or tripped is left as it is
         let dropped = GateOutcome::SilentDrop { reason: "x".into() };
         assert!(matches!(english_through_fuse(dropped, &["bomb"]), GateOutcome::SilentDrop { .. }));
@@ -3063,9 +3066,9 @@ mod tests {
         let sr = 24_000u32;
         let frames = render_en_flash_frames(&scripts, &tmp, "That is a fridge, not a hat.", 4_000, sr);
         let none = render_en_flash_frames(&scripts, &tmp, "ただいま", 4_000, sr);
-        let blocked = render_en_flash_frames(&scripts, &tmp, "What the fuck", 4_000, sr);
+        let mild = render_en_flash_frames(&scripts, &tmp, "What the fuck", 4_000, sr);
         let _ = fs::remove_dir_all(&tmp);
-        assert!(none.is_empty() && blocked.is_empty(), "Japanese or mildly blocked English shows nothing");
+        assert!(none.is_empty(), "Japanese shows no English flash");
         if frames.is_empty() {
             eprintln!("skipped: render_sub_pgm.py --enflash needs Pillow and a font here");
             return;
@@ -3077,6 +3080,10 @@ mod tests {
         assert!(!Arc::ptr_eq(&frames[0].overlay, &frames[1].overlay));
         let again = plan.steps.iter().position(|s| s.word == 0 && !s.pop && s.start_ms > 1_000).unwrap();
         assert!(Arc::ptr_eq(&frames[1].overlay, &frames[again].overlay));
+        assert!(!mild.is_empty(), "mild words air with two letters masked, they do not hide the line");
+        let mild_plan = flash::plan_en_flash(flash::english_line("What the fuck").unwrap().as_str(), 4_000).unwrap();
+        assert!(mild_plan.words.iter().any(|w| w.contains("f**k") || w.contains("F**K")), "{:?}", mild_plan.words);
+        assert_eq!(mild.len(), mild_plan.steps.len());
         let (w, h) = (frames[0].overlay.width, frames[0].overlay.height);
         assert!(w <= 405 && h > 40, "the card fits the 405 px vertical crop: {w}x{h}");
     }

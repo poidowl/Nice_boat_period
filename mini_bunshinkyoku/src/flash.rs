@@ -12,13 +12,34 @@ pub struct FlashChunk {
     pub start_ms: u32,
 }
 
-/// Stopgap for English lines, which the Japanese fuse does not inspect. Matched per word, case-insensitively.
-const ENGLISH_BLOCKLIST: &[&str] = &[
-    "fuck", "fucking", "shit", "bitch", "asshole", "cunt", "dick", "nigger", "nigga", "faggot", "fag",
-    "retard", "retarded", "nazi", "porn", "rape", "suicide", "kill",
+/// Mild English words that air with two inner letters masked (P 2026-12-04: 「二文字伏せたらええんとちゃうか」).
+/// Word-boundary, case-insensitive. Hard-ban words (rape, suicide, slurs, …) are not in this list:
+/// they trip `fuse::check_english` and NICE_BOAT the whole line before anything is drawn.
+const ENGLISH_MILD: &[&str] = &[
+    "fuck", "fucking", "shit", "bitch", "asshole", "cunt", "fag", "nazi", "kill",
 ];
 
-/// Display-ready English line from a skit tail, or `None` when it should not be shown.
+/// Mask up to two inner letters, keep the first and last (`fuck` → `f**k`, `fucking` → `f**king`, `fag` → `f*g`).
+pub fn mask_mild_word(word: &str) -> String {
+    let chars: Vec<char> = word.chars().collect();
+    let n = chars.len();
+    if n <= 2 {
+        return word.to_string();
+    }
+    let inner = (n - 2).min(2);
+    let mut out = chars;
+    for slot in out.iter_mut().skip(1).take(inner) {
+        *slot = '*';
+    }
+    out.into_iter().collect()
+}
+
+fn is_mild_word(w: &str) -> bool {
+    ENGLISH_MILD.iter().any(|b| w.eq_ignore_ascii_case(b))
+}
+
+/// Display-ready English line, or `None` when it should not be shown.
+/// Mild words are kept and masked (`What the FUCK` → `What the F**K`); Japanese script is dropped.
 pub fn english_line(raw: &str) -> Option<String> {
     let collapsed: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     if collapsed.is_empty() || collapsed.chars().count() > 120 {
@@ -27,13 +48,23 @@ pub fn english_line(raw: &str) -> Option<String> {
     if collapsed.chars().any(|c| ('\u{3040}'..='\u{30FF}').contains(&c) || ('\u{4E00}'..='\u{9FFF}').contains(&c)) {
         return None;
     }
-    let blocked = collapsed
-        .split(|c: char| !c.is_ascii_alphabetic())
-        .any(|w| ENGLISH_BLOCKLIST.iter().any(|b| w.eq_ignore_ascii_case(b)));
-    if blocked {
-        return None;
+    let mut out = String::with_capacity(collapsed.len());
+    let mut word = String::new();
+    for c in collapsed.chars() {
+        if c.is_ascii_alphabetic() {
+            word.push(c);
+            continue;
+        }
+        if !word.is_empty() {
+            out.push_str(&if is_mild_word(&word) { mask_mild_word(&word) } else { word.clone() });
+            word.clear();
+        }
+        out.push(c);
     }
-    Some(collapsed)
+    if !word.is_empty() {
+        out.push_str(&if is_mild_word(&word) { mask_mild_word(&word) } else { word });
+    }
+    Some(out)
 }
 
 /// How long the small "pop" card of a word stays up before the full-size card (kai `fcap.js`: scale .9 → 1 in 1/9 s).
@@ -62,7 +93,7 @@ pub fn en_words(text: &str) -> Vec<String> {
     let mut i = 0;
     while i < raw.len() {
         let w = raw[i];
-        let letters = w.chars().filter(|c| c.is_ascii_alphanumeric()).count();
+        let letters = w.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '*').count();
         let ends_punct = w.ends_with(['.', '!', '?', ',', ';', ':']);
         if letters <= 3 && !ends_punct && i + 1 < raw.len() && w.chars().count() + 1 + raw[i + 1].chars().count() <= 14 {
             out.push(format!("{w} {}", raw[i + 1]));
@@ -454,13 +485,30 @@ mod tests {
     }
 
     #[test]
-    fn english_line_keeps_plain_english_and_drops_blocked_or_japanese() {
+    fn mask_mild_word_keeps_first_and_last_and_stars_two_inner() {
+        assert_eq!(mask_mild_word("fuck"), "f**k");
+        assert_eq!(mask_mild_word("shit"), "s**t");
+        assert_eq!(mask_mild_word("kill"), "k**l");
+        assert_eq!(mask_mild_word("nazi"), "n**i");
+        assert_eq!(mask_mild_word("FUCK"), "F**K");
+        assert_eq!(mask_mild_word("fucking"), "f**king");
+        assert_eq!(mask_mild_word("asshole"), "a**hole");
+        assert_eq!(mask_mild_word("bitch"), "b**ch");
+        assert_eq!(mask_mild_word("fag"), "f*g");
+        assert_eq!(mask_mild_word("ab"), "ab");
+    }
+
+    #[test]
+    fn english_line_keeps_plain_english_masks_mild_words_and_drops_japanese() {
         assert_eq!(english_line("  Match   one begins. ").as_deref(), Some("Match one begins."));
         assert_eq!(english_line(""), None);
         assert_eq!(english_line("ただいま"), None);
-        assert_eq!(english_line("What the FUCK"), None);
+        assert_eq!(english_line("What the FUCK").as_deref(), Some("What the F**K"));
         assert_eq!(english_line("Skill up").as_deref(), Some("Skill up"));
-        assert_eq!(english_line("Kill count is up"), None);
+        assert_eq!(english_line("Kill count is up").as_deref(), Some("K**l count is up"));
+        assert_eq!(english_line("That fucking fridge, shit.").as_deref(), Some("That f**king fridge, s**t."));
+        // a masked word stays one flash token and is not glued to the next short word
+        assert_eq!(en_words("What the f**k, Mac."), vec!["What", "the f**k,", "Mac."]);
     }
 
     #[test]
