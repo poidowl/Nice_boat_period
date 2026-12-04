@@ -37,6 +37,7 @@ import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import manzai_comments as cm  # noqa: E402
 import manzai_guard as guard  # noqa: E402
 import manzai_mc as mc  # noqa: E402
 
@@ -448,13 +449,23 @@ class Spool:
         return None
 
 
-class InjectQueue:
-    """第2段階（視聴者コメ拾い）用の差し込み口。既定はオフで、第1段階では何も読まない。
+# 「いま漫才が回っている」の合図（--inject のとき、ループが回るたびに更新）。
+# yt_now_bridge.py がこれの更新時刻を見て、新しいが 120 秒以内なら now.txt ではなくこちらへコメントを回す。
+ALIVE_NAME = "manzai_inject_alive"
+INJECT_STALE_SEC = 900  # これより古い差し込みファイルは拾わず捨てる（ライブのコメントなので鮮度が命）
 
-    後で作るコメ拾い役は <work>/manzai_inject/<任意>.json に
-    {"text": "コメント", "from": "名前", "to": "robo" | "maru3" | "both"}（呼び名 PC/Mac でも可）を
-    .tmp → rename で置くか、同じプロセスなら put() を呼ぶ。ラウンドの頭で最大2件拾い、
-    司会（着替えぬくみ）が読み上げ、計測結果と一緒に「司会から」のブロックとして二人のプロンプトに入る。
+
+class InjectQueue:
+    """視聴者コメ拾い（第2段階）の差し込み口。既定はオフ（--inject / MANZAI_INJECT=1 で有効）。
+
+    コメ拾い役（scripts/yt_now_bridge.py）が <work>/manzai_inject/<時刻>_<ハッシュ>.json に
+    {"text": "コメント", "from": "視聴者さん", "to": "robo" | "maru3" | "both"}（PC/Mac でも可）を
+    .tmp → rename で置く。同じプロセスなら put() でも入れられる。
+
+    ラウンドの頭で最大2件（MAX_PER_ROUND）拾う。拾ったものは検問（manzai_comments.screen）を通し、
+      ・「お題：〇〇」→ そのラウンドのお題（司会が「視聴者さんからのお題」と紹介）
+      ・それ以外      → 司会が読み上げ、「視聴者コメント（引用）」ブロックとして二人のプロンプトに入る。
+    検問に落ちたものは捨てる（読まない・待たない）。
     """
 
     MAX_PER_ROUND = 2
@@ -463,7 +474,7 @@ class InjectQueue:
         self.dir = work / "manzai_inject"
         self._mem: list[dict] = []
 
-    def put(self, text: str, source: str = "", to: str = "both") -> None:
+    def put(self, text: str, source: str = "", to: str | None = None) -> None:
         self._mem.append({"text": text, "from": source, "to": to})
 
     def _pop_one(self) -> dict | None:
@@ -475,7 +486,11 @@ class InjectQueue:
             return None
         for f in files:
             try:
-                obj = json.loads(f.read_text(encoding="utf-8"))
+                age = time.time() - f.stat().st_mtime
+            except OSError:
+                continue
+            try:
+                obj = json.loads(f.read_text(encoding="utf-8")) if age <= INJECT_STALE_SEC else None
             except (OSError, ValueError):
                 obj = None
             try:
@@ -486,15 +501,61 @@ class InjectQueue:
                 return {"text": str(obj["text"]), "from": str(obj.get("from") or ""), "to": obj.get("to")}
         return None
 
+    @staticmethod
+    def _to_of(item: dict, text: str) -> str:
+        """宛先。指定が無ければコメント本文から推す（PC/ロボ/アンカ → robo、Mac/まっく/丸三つ/ぬくみ → maru3、他は both）。"""
+        to = item.get("to")
+        return parse_to(to) if to else cm.infer_to(text)
+
+    @staticmethod
+    def _from_label(v: str) -> str:
+        """名前欄。ハッシュ化した ID のようなものや、検問に落ちる文字列は空（＝「視聴者さん」）にする。"""
+        v = (v or "").strip()
+        if re.fullmatch(r"[0-9A-Fa-f]{6,}", v) or re.fullmatch(r"[A-Za-z0-9_\-]{16,}", v):
+            return ""
+        ok, _ = cm.screen(v)
+        return (ok or "")[:12]
+
+    def pop_round(self, n: int = MAX_PER_ROUND) -> tuple[str | None, list[dict]]:
+        """ラウンドの頭に呼ぶ。→ (視聴者のお題 または None, 読み上げるコメント)。合計で最大 n（≤2）件。
+        お題は1ラウンドに1つだけ。2つ目以降のお題は次のラウンドまで取っておく。"""
+        topic: str | None = None
+        comments: list[dict] = []
+        deferred: list[dict] = []
+        taken = 0
+        cap = min(n, self.MAX_PER_ROUND)
+        scanned = 0
+        while taken < cap and scanned < 32:  # 検問に落ちたものは件数に数えず、ただし無限には読まない
+            item = self._pop_one()
+            if item is None:
+                break
+            scanned += 1
+            t = cm.extract_topic(item["text"])
+            if t:
+                if topic is None:
+                    topic = t
+                    taken += 1
+                else:
+                    deferred.append(item)
+                continue
+            ok, _why = cm.screen(item["text"])
+            if not ok:
+                continue
+            comments.append({"text": ok, "from": self._from_label(item["from"]), "to": self._to_of(item, ok)})
+            taken += 1
+        self._mem[0:0] = deferred
+        return topic, comments
+
     def pop_comments(self, n: int = MAX_PER_ROUND) -> list[dict]:
-        out = []
+        """（互換）お題を区別せず、検問を通ったコメントだけ。"""
+        out: list[dict] = []
         while len(out) < min(n, self.MAX_PER_ROUND):
             item = self._pop_one()
             if item is None:
                 break
-            t = clean_comment(item["text"])
-            if t:
-                out.append({"text": t, "from": item["from"][:20], "to": parse_to(item.get("to"))})
+            ok, _why = cm.screen(item["text"])
+            if ok:
+                out.append({"text": ok, "from": self._from_label(item["from"]), "to": self._to_of(item, ok)})
         return out
 
 
@@ -526,10 +587,8 @@ def parse_to(v) -> str:
 
 
 def clean_comment(t: str) -> str | None:
-    t = guard.strip_latin(guard.clean_line(t, 40))
-    if not t or guard.has_leak(t) or len(guard.norm(t)) < 2:
-        return None
-    return t
+    """検問（manzai_comments.screen）を通ったコメントだけ返す。落ちたら None。"""
+    return cm.screen(t)[0]
 
 
 class Stopper:
@@ -699,6 +758,8 @@ class Show:
         self.seq_meta: dict[int, tuple[float, int]] = {}
         # 第2段階の差し込み口（既定オフ）
         self.inject: InjectQueue | None = InjectQueue(self.work) if args.inject else None
+        self._beat_t = 0.0
+        self._beat_quit = threading.Event()
         self.log_path = self.work / "manzai_loop.log.jsonl"
         vcfg = {}
         if args.voice_config:
@@ -708,6 +769,39 @@ class Show:
                 print(f"voice config ignored: {e}", file=sys.stderr)
         self.voice = VoiceMap(vcfg, args.voice_mode, on=not args.no_voice_map)
         self.recent: dict[str, list[dict]] = {k: [] for k in KEYS}  # 直近の行の指標（意外さ・作り直し）
+
+    def beat(self, force: bool = False) -> None:
+        """--inject のとき、「いま漫才が回っている」の合図ファイルを更新する（5秒に1回まで）。
+        yt_now_bridge.py が見て、新しければコメントを now.txt ではなく manzai_inject/ に回す。
+        止まっている間（manzai.off）や全台ダウン中は更新しない＝コメントは従来の返事に戻る。"""
+        if self.inject is None:
+            return
+        now = time.monotonic()
+        if not force and now - self._beat_t < 5.0:
+            return
+        self._beat_t = now
+        p = self.work / ALIVE_NAME
+        try:
+            tmp = p.with_name("." + ALIVE_NAME + ".tmp")
+            tmp.write_text(json.dumps({"pid": os.getpid(), "ts_ms": now_ms(), "round": self.round}), encoding="utf-8")
+            os.replace(tmp, p)
+        except OSError:
+            pass
+
+    def _beater(self) -> None:
+        """生成や放送待ちで長くかかっても合図が切れないよう、10秒ごとに更新する（止まり中・全台ダウン中は更新しない）。"""
+        while not self.stop.stopped() and not self._beat_quit.is_set():
+            if self.stop.paused() or self.down >= set(KEYS):
+                self.beat_off()
+            else:
+                self.beat(force=True)
+            self._beat_quit.wait(10.0)
+
+    def beat_off(self) -> None:
+        try:
+            (self.work / ALIVE_NAME).unlink()
+        except OSError:
+            pass
 
     def voice_map_on(self) -> bool:
         """MANZAI_VOICE_MAP=0 か <work>/manzai_voice_map.off で止まる（M1 側も同じスイッチを見る）。"""
@@ -789,6 +883,7 @@ class Show:
 
     # -- pacing: keep at most `ahead` lines un-aired in front of the air loop
     def _pace(self) -> None:
+        self.beat()
         self.expire_stale_seqs()
         while len(self.last_seq) > self.a.ahead and not self.stop.stopped():
             self._wait_one(self.last_seq[0])
@@ -842,6 +937,8 @@ class Show:
         system = persona(k) + ident + (ROLE_HINT[role] if role else "") + RULES
         partner = SPEAKER[OTHER[k]]
         extra = extra(k) if callable(extra) else extra
+        if mc.COMMENT_BLOCK_LABEL in (extra or ""):
+            system += mc.COMMENT_SYSTEM_NOTE
         user = (
             (extra + "\n\n" if extra else "")
             + ident + "\n"
@@ -903,6 +1000,7 @@ class Show:
         return box.get("r")
 
     def air_llm(self, k: str, role: str | None, topic: str, extra="") -> bool:
+        self.beat()
         r = self.gen_with_filler(k, role, topic, extra)
         if not r:
             return False
@@ -1095,18 +1193,29 @@ class Show:
                 or self.round % self.a.remeasure_every == 0):
             self.measure()
         boke, tsk = self.roles_for_round(combo)
-        topic = self.draw_topic()
-        self.say_mc(mc.round_intro(self.round, topic, boke, tsk), topic)
+        self.beat(force=True)
+        # 第2段階（視聴者コメ拾い、--inject のときだけ）。ラウンドの頭で最大2件、まとめて拾う。
+        #   ・「お題：〇〇」→ このラウンドのお題（即興漫才）。司会が「視聴者さんからのお題」と紹介する。
+        #   ・ほかのコメント → 司会が読み、「視聴者コメント（引用）」ブロックとして二人のプロンプトに入る。
+        # コメントとお題は外部由来の文字列なので、司会の行は kind=llm（禁止語でも NICE_BOAT にせず落とすだけ）。
+        # 拾うのは常にラウンドの頭だけ。ラウンドの途中に来たコメントは次の頭まで待つだけで、待ち時間は増えない。
+        viewer_topic, comments = self.inject.pop_round() if self.inject else (None, [])
+        if viewer_topic:
+            topic = viewer_topic
+            self.topics_used.append(topic)
+            self.log("inject_topic", topic=topic)
+            self.say_mc(mc.round_intro_viewer(self.round, topic, boke, tsk), topic, kind="llm")
+        else:
+            topic = self.draw_topic()
+            self.say_mc(mc.round_intro(self.round, topic, boke, tsk), topic)
         self.round_voice(topic)
-        # 第2段階の差し込み口（既定オフ）: 司会がコメントを拾って読み、計測結果と一緒に二人へ渡す。
-        # コメントは外部由来の文字列なので、読み上げ行は kind=llm（禁止語でも NICE_BOAT にせず落とすだけ）。
         extra = ""
-        comments = self.inject.pop_comments() if self.inject else []
         if comments:
             self.log("inject", comments=comments)
             for c in comments:
                 self.say_mc(mc.comment_read(c), topic, kind="llm")
-            extra = lambda kk: mc.mc_context(self.meas, comments, kk)  # noqa: E731
+        if comments or viewer_topic:
+            extra = lambda kk: mc.mc_context(self.meas, comments, kk, viewer_topic)  # noqa: E731
         start = len(self.lines)
         turns = [(boke, "boke") if i % 2 == 0 else (tsk, "tsukkomi") for i in range(self.a.lines_per_round)]
         redo_budget = self.a.drop_retries * len(turns)
@@ -1144,6 +1253,15 @@ class Show:
         self.lines = self.lines[-2:]
 
     def run(self, rounds: int | None = None) -> None:
+        if self.inject is not None:
+            threading.Thread(target=self._beater, daemon=True).start()
+        try:
+            self._run(rounds)
+        finally:
+            self._beat_quit.set()
+            self.beat_off()
+
+    def _run(self, rounds: int | None = None) -> None:
         reset = self.work / "manzai_combo.reset"
         combo = None
         if self.a.role_mode == "self_decide":
@@ -1159,10 +1277,12 @@ class Show:
         done = 0
         while not self.stop.stopped() and (rounds is None or done < rounds):
             if self.stop.paused():
+                self.beat_off()
                 time.sleep(2.0)
                 continue
             if self.down >= set(KEYS):
                 self.log("all_down")
+                self.beat_off()
                 time.sleep(self.a.down_sleep)
                 self.measure()
                 continue
@@ -1227,7 +1347,8 @@ def build_args(argv=None):
     p.add_argument("--no-voice-note", dest="voice_note", action="store_false",
                    help="ラウンドの頭に司会が声の調子に触れない")
     p.add_argument("--inject", action="store_true", default=e("MANZAI_INJECT", "0") in ("1", "on", "true"),
-                   help="第2段階用: <work>/manzai_inject/ の視聴者コメントを司会が拾う（既定オフ）")
+                   help="視聴者コメ拾い: <work>/manzai_inject/ のコメントを司会が拾い（お題：〇〇 は次のお題に）、"
+                        "<work>/manzai_inject_alive を更新して yt_now_bridge にコメントを回してもらう（既定オフ）")
     p.add_argument("--drain", action="store_true", help="--rounds 指定時、最後の行の放送を待って終わる")
     a = p.parse_args(argv)
     if a.remeasure_every < 1:
