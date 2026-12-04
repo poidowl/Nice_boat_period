@@ -565,5 +565,135 @@ class StripThinkTest(unittest.TestCase):
     def test_stray_tags_removed(self):
         self.assertEqual(L.strip_think("</think>ボク、試食好きやねん<think>"), "ボク、試食好きやねん")
 
+class NonJisKanjiTest(unittest.TestCase):
+    def test_japanese_kanji_in_lines_are_kept(self):
+        for ok in ("頂上まで登るで", "銭湯の番や", "扇風機を買うんや", "腱鞘炎が治ったわ", "祠を祀るんや", "多わな、それ"):
+            self.assertFalse(guard.has_non_jis_kanji(ok), ok)
+            self.assertIsNone(guard.reject_reason(ok, [], None), ok)
+
+    def test_simplified_and_chinese_usage_kanji_are_rejected(self):
+        # 满・顶 は JIS X 0208 外。个・找 は JIS に載るが中国語用法なので明示リストで落とす。
+        cases = {
+            "满天やで": "满",
+            "一个新製品や": "个",
+            "硬貨を紙幣で出すのは找数0円だよ": "找",
+            "顶上まで行くで": "顶",
+        }
+        for line, ch in cases.items():
+            self.assertTrue(guard.has_non_jis_kanji(line), line)
+            self.assertEqual(guard.reject_reason(line, [], None), "non_jis_kanji", line)
+            self.assertTrue(guard.has_non_jis_kanji(ch), ch)
+        # 们・这 は既存の lang_leak 表でも、JIS 外でも落ちる
+        for line in ("他们は知らんで", "这个は違うで"):
+            why = guard.reject_reason(line, [], None)
+            self.assertIn(why, ("lang_leak", "non_jis_kanji"), (line, why))
+
+    def test_kana_punct_and_emoji_are_unchanged(self):
+        ok = "ええやん😊、ほんまに！"
+        self.assertFalse(guard.has_non_jis_kanji(ok), ok)
+        self.assertIsNone(guard.reject_reason(ok, [], None), ok)
+
+
+class LostInflightTest(unittest.TestCase):
+    """queued のまま消えた行を、ラウンド末の待ちで何度も 60 秒待たないこと。"""
+
+    def _show(self, air_timeout=0.4, ahead=2):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        work = Path(d.name)
+        a = L.build_args(["--work", str(work), "--no-mc", "--no-detect-model",
+                          "--air-timeout", str(air_timeout), "--ahead", str(ahead)])
+        L.apply_cast(a)
+        return L.Show(a), work
+
+    def _plant(self, show, seq, who="robo", role="boke", text="ボクです", age=0.0, rnd=None):
+        show.inflight[seq] = (who, role, text)
+        show.seq_meta[seq] = (time.monotonic() - age, show.round if rnd is None else rnd)
+        show.last_seq.append(seq)
+
+    def _ack(self, work, seq, status, reason=""):
+        with (work / "manzai_ack.jsonl").open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"seq": seq, "status": status, "reason": reason,
+                                 "aired_ts_ms": L.now_ms(), "dur_ms": 50}) + "\n")
+
+    def _lost_events(self, show):
+        if not show.log_path.exists():
+            return []
+        return [json.loads(x) for x in show.log_path.read_text(encoding="utf-8").splitlines()
+                if json.loads(x).get("ev") == "air_lost"]
+
+    def test_timeout_forgets_queued_seq_and_second_wait_is_instant(self):
+        show, work = self._show(air_timeout=0.4)
+        show.round = 7
+        self._plant(show, 101, text="硬貨を紙幣で出すのは找数0円だよ")
+        self._ack(work, 101, "queued")
+        t0 = time.monotonic()
+        self.assertIsNone(show._wait_one(101))
+        first = time.monotonic() - t0
+        self.assertGreaterEqual(first, 0.3)
+        self.assertNotIn(101, show.inflight)
+        self.assertNotIn(101, show.last_seq)
+        ev = self._lost_events(show)
+        self.assertTrue(ev and ev[0]["seq"] == 101 and ev[0]["who"] == "robo", ev)
+        t1 = time.monotonic()
+        show.expire_stale_seqs()
+        for seq in list(show.inflight):
+            show._wait_one(seq)
+        self.assertLess(time.monotonic() - t1, 0.15)
+        self.assertEqual(len(self._lost_events(show)), 1)
+
+    def test_already_stale_seq_is_forgotten_without_waiting(self):
+        show, work = self._show(air_timeout=2.0)
+        show.round = 8
+        self._plant(show, 202, age=2.5)
+        self._ack(work, 202, "queued")
+        t0 = time.monotonic()
+        show.expire_stale_seqs()
+        self.assertLess(time.monotonic() - t0, 0.15)
+        self.assertNotIn(202, show.inflight)
+        self.assertNotIn(202, show.last_seq)
+        ev = self._lost_events(show)
+        self.assertTrue(ev and ev[0]["seq"] == 202, ev)
+
+    def test_round_end_skips_previous_round_and_keeps_drop_redo(self):
+        show, work = self._show(air_timeout=2.0)
+        show.round = 9
+        # 前ラウンドの迷子: 若くても今ラウンド末では待たない
+        self._plant(show, 301, age=0.0, rnd=8, text="前の迷子")
+        self._ack(work, 301, "queued")
+        # 今ラウンドの最後の行は dropped → 作り直し対象のまま
+        self._plant(show, 302, age=0.0, rnd=9, text="ワシの冷蔵庫は歌いだすんや")
+        self._ack(work, 302, "dropped", reason="fuse")
+        t0 = time.monotonic()
+        show.expire_stale_seqs()
+        for seq in list(show.inflight):
+            rnd = (show.seq_meta.get(seq) or (0.0, show.round))[1]
+            if rnd != show.round:
+                continue
+            show._wait_one(seq)
+        redo = show.reap_drops()
+        self.assertLess(time.monotonic() - t0, 0.3)
+        self.assertEqual(redo, [("robo", "boke")])
+        self.assertNotIn(302, show.inflight)
+        self.assertIn(301, show.inflight)  # 今ラウンドの待ち対象ではないので残る
+        self.assertFalse(self._lost_events(show))
+
+    def test_pace_does_not_block_on_a_lost_last_seq(self):
+        show, work = self._show(air_timeout=0.4, ahead=0)
+        # MC 行は inflight に入らず last_seq だけ残る
+        show.last_seq = [401]
+        show.seq_meta[401] = (time.monotonic(), show.round)
+        self._ack(work, 401, "queued")
+        t0 = time.monotonic()
+        show._pace()  # ahead=0 なので last_seq を待つ
+        self.assertGreaterEqual(time.monotonic() - t0, 0.3)
+        self.assertEqual(show.last_seq, [])
+        ev = self._lost_events(show)
+        self.assertTrue(ev and ev[0]["seq"] == 401, ev)
+        t1 = time.monotonic()
+        show._pace()
+        self.assertLess(time.monotonic() - t1, 0.15)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

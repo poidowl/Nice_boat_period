@@ -695,6 +695,8 @@ class Show:
         self.last_seq: list[int] = []
         self.round_stats: dict = {}
         self.inflight: dict[int, tuple[str, str | None, str]] = {}
+        # seq -> (書いた時刻 monotonic, 書いたラウンド)。迷子の待ち時間を切る用。
+        self.seq_meta: dict[int, tuple[float, int]] = {}
         # 第2段階の差し込み口（既定オフ）
         self.inject: InjectQueue | None = InjectQueue(self.work) if args.inject else None
         self.log_path = self.work / "manzai_loop.log.jsonl"
@@ -728,20 +730,75 @@ class Show:
         except OSError:
             pass
 
+    def _seq_age(self, seq: int) -> float:
+        meta = self.seq_meta.get(seq)
+        if not meta:
+            return self.a.air_timeout
+        return time.monotonic() - meta[0]
+
+    def _drop_from_last(self, seq: int) -> None:
+        if seq in self.last_seq:
+            self.last_seq = [s for s in self.last_seq if s != seq]
+
+    def _forget_lost(self, seq: int) -> None:
+        """放送の返事が来なかった行を、二度と待たないように外す。"""
+        info = self.inflight.pop(seq, None)
+        self.seq_meta.pop(seq, None)
+        self._drop_from_last(seq)
+        self.log("air_lost", seq=seq, who=info[0] if info else None)
+
+    def _terminal(self, seq: int) -> str | None:
+        self.spool.poll_acks()
+        st = (self.spool.acks.get(seq) or {}).get("status")
+        return st if st in ("aired", "dropped", "skipped") else None
+
+    def expire_stale_seqs(self, max_age: float | None = None) -> None:
+        """air_timeout より前に書いたseqは待たずに捨てる（本体再起動で消えた行など）。
+        すでに返事の来た行は迷子ではない。inflight は reap_drops に残す。"""
+        limit = self.a.air_timeout if max_age is None else max_age
+        seen = list(dict.fromkeys(list(self.inflight) + list(self.last_seq)))
+        for seq in seen:
+            if self._terminal(seq):
+                self._drop_from_last(seq)
+            elif self._seq_age(seq) >= limit:
+                self._forget_lost(seq)
+
+    def _wait_one(self, seq: int) -> str | None:
+        """aired/dropped/skipped を、残りの待ち時間だけ待つ。タイムアウトなら inflight から外す。
+        返事が来た行の inflight は reap_drops（落とした行の作り直し）に残す。"""
+        st = self._terminal(seq)
+        if st:
+            self._drop_from_last(seq)
+            return st
+        remaining = self.a.air_timeout - self._seq_age(seq)
+        if remaining <= 0:
+            self._forget_lost(seq)
+            return None
+        st = self.spool.wait_done(seq, remaining, self.stop)
+        if st is None:
+            if self.stop.stopped():
+                return None
+            st = self._terminal(seq)
+            if st:
+                self._drop_from_last(seq)
+                return st
+            self._forget_lost(seq)
+            return None
+        self._drop_from_last(seq)
+        return st
+
     # -- pacing: keep at most `ahead` lines un-aired in front of the air loop
     def _pace(self) -> None:
+        self.expire_stale_seqs()
         while len(self.last_seq) > self.a.ahead and not self.stop.stopped():
-            seq = self.last_seq[0]
-            st = self.spool.wait_done(seq, self.a.air_timeout, self.stop)
-            if st is None:
-                self.log("air_timeout", seq=seq)
-            self.last_seq.pop(0)
+            self._wait_one(self.last_seq[0])
 
     def say_mc(self, text: str, topic: str = "", kind: str = "mc") -> int | None:
         if self.a.no_mc:
             return None
         self._pace()
         seq = self.spool.write(self.round, MC_SPEAKER, text, kind, "テンプレ台本", topic, "mc")
+        self.seq_meta[seq] = (time.monotonic(), self.round)
         self.last_seq.append(seq)
         self.log("mc", seq=seq, text=text, kind=kind)
         return seq
@@ -817,7 +874,7 @@ class Show:
             why = guard.reject_reason(text, recent, prev_other, who=k)
             if why:
                 self.log("reject", who=k, why=why, text=text, attempt=attempt)
-                if why in ("latin", "lang_leak", "pronoun"):
+                if why in ("latin", "lang_leak", "non_jis_kanji", "pronoun"):
                     regen = True
                 if why == "latin":
                     last_latin = (text, brain, standin, r)
@@ -868,6 +925,7 @@ class Show:
             if r.get("tok_s"):
                 spool_extra["tok_s"] = round(float(r["tok_s"]), 1)
         seq = self.spool.write(self.round, SPEAKER[k], r["text"], "llm", credit, topic, k, spool_extra)
+        self.seq_meta[seq] = (time.monotonic(), self.round)
         self.last_seq.append(seq)
         self.inflight[seq] = (k, role, r["text"])
         st = self._stat(k)
@@ -914,8 +972,10 @@ class Show:
             st = (self.spool.acks.get(seq) or {}).get("status")
             if st in ("aired", "skipped"):
                 self.inflight.pop(seq)
+                self.seq_meta.pop(seq, None)
             elif st == "dropped":
                 k, role, text = self.inflight.pop(seq)
+                self.seq_meta.pop(seq, None)
                 self.lines = [(kk, t) for kk, t in self.lines if not (kk == k and t == text)]
                 self.log("dropped", seq=seq, who=k, text=text,
                          reason=(self.spool.acks.get(seq) or {}).get("reason", ""))
@@ -1066,9 +1126,16 @@ class Show:
                 self.say_mc(mc.rut_break(), topic)
                 break
             if not turns and redo_budget > 0 and not self.stop.stopped():
-                # ラウンド最後の行が M1 で落とされていないか、放送の返事を待って確かめる
+                # ラウンド最後の行が M1 で落とされていないか、放送の返事を待って確かめる。
+                # 待つのは今ラウンドで書いた、まだ若い行だけ（本体再起動で消えた迷子は待たない）。
+                self.expire_stale_seqs()
                 for seq in list(self.inflight):
-                    self.spool.wait_done(seq, self.a.air_timeout, self.stop)
+                    if self.stop.stopped():
+                        break
+                    rnd = (self.seq_meta.get(seq) or (0.0, self.round))[1]
+                    if rnd != self.round:
+                        continue
+                    self._wait_one(seq)
                 redo = self.reap_drops()[:redo_budget]
                 redo_budget -= len(redo)
                 turns = redo
@@ -1103,7 +1170,7 @@ class Show:
             done += 1
         # 残りの行が流れ終わるまで待つ（テスト・単発実行用）
         while self.last_seq and not self.stop.stopped() and rounds is not None and self.a.drain:
-            self.spool.wait_done(self.last_seq.pop(0), self.a.air_timeout, self.stop)
+            self._wait_one(self.last_seq[0])
 
 
 def build_args(argv=None):
