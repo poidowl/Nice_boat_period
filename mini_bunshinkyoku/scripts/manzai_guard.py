@@ -8,9 +8,49 @@ from __future__ import annotations
 import re
 
 # 日本語で使わない簡体字の代表（deryou_kritik の検出と同じ方針の小さな表）。
+# 1文字の簡体字漏れ（满・顶など）は下の JIS X 0208 判定で拾う。
 _SIMPLIFIED = set("们这说为时对会过还没么让给们见门问东车长马鸟鱼龙书买卖钱银错话语谁读写听览观视觉亲")
 # 日本語にまず出てこない中国語の言い回し（例: 試走で出た「早就い」）。
 _ZH_BIGRAMS = ("早就", "已经", "什么", "怎么", "没有", "我们", "他们", "这个", "那个", "但是", "还是", "可以", "就是说", "的话", "了吧")
+# CJK 統合漢字（+ Ext. A / 互換漢字）。かな・約物・絵文字は範囲外で、今まで通り触らない。
+# 追加面（Ext. B 以降）も漢字として見る。
+def _is_cjk_ideograph(ch: str) -> bool:
+    cp = ord(ch)
+    return (
+        0x3400 <= cp <= 0x4DBF
+        or 0x4E00 <= cp <= 0x9FFF
+        or 0xF900 <= cp <= 0xFAFF
+        or 0x20000 <= cp <= 0x2A6DF
+        or 0x2A700 <= cp <= 0x2B73F
+        or 0x2B740 <= cp <= 0x2B81F
+        or 0x2B820 <= cp <= 0x2CEAF
+        or 0x30000 <= cp <= 0x3134F
+    )
+
+
+# JIS X 0208（iso2022_jp）に載っていても、日本語の台詞ではまず使わず中国語用法の字。
+# 実測: 找・个 は iso2022_jp でエンコードできる。满・顶・们・这・么・吗・呢 はできない
+# （呢 は euc_jp=JIS X 0212 では通るので、判定は iso2022_jp を使う）。
+# 的 は日本語でも使うので入れない。后・没・着・写・听 も日本語に出るので入れない。
+_CN_USAGE_KANJI = set("找个")
+
+
+def has_non_jis_kanji(s: str) -> bool:
+    """日本語で使わない漢字（JIS X 0208 外の CJK、または中国語用法の明示リスト）が混ざっているか。
+
+    deryou_kritik.py と同じく、JIS X 0208 可否は ch.encode("iso2022_jp") で見る。
+    """
+    for ch in s:
+        if ch in _CN_USAGE_KANJI:
+            return True
+        if not _is_cjk_ideograph(ch):
+            continue
+        try:
+            ch.encode("iso2022_jp")
+        except UnicodeEncodeError:
+            return True
+    return False
+
 # 英字の単語。許すのは配信で普通に読む略語・固有名だけ。
 _LATIN_WORD = re.compile(r"[A-Za-zＡ-Ｚａ-ｚ][A-Za-zＡ-Ｚａ-ｚ'’\-]*[0-9０-９]*")
 LATIN_ALLOW = {"LLM", "CM", "PC", "WIKI", "QWEN", "AI", "OK", "TV", "CPU", "GPU", "M1", "M6", "VS", "MAC"}
@@ -189,6 +229,8 @@ def reject_reason(line: str, recent: list[str], prev_other: str | None,
         return "datetime_claim"
     if has_leak(line):
         return "lang_leak"
+    if has_non_jis_kanji(line):
+        return "non_jis_kanji"
     if who and has_persona_pronoun_drift(who, line):
         return "pronoun"
     if latin_words(line):
