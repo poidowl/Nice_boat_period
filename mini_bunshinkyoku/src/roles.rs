@@ -14,11 +14,66 @@
 //! Kill switch (`MOUTH_SPLIT=0` at start, or the file `<work>/mouth_split.off`, checked about
 //! once a second): the old single mouth comes back. The Rust ぬくみ then moves her mouth on
 //! `ぬくみ` lines together with the centre ぬくみ, and `司会` lines move both of them.
+//!
+//! Manzai cast: the two local-LLM comedians speak under their own on-air names (defaults
+//! [`DEFAULT_ROBO_NAME`] drawn as ロボアンカ, [`DEFAULT_MARU3_NAME`] drawn as the centre ぬくみ).
+//! Those names deliberately contain neither `ロボ` nor `ぬくみ`, so they are mapped here through a
+//! small cast table: the defaults are always known, and each spool line's `role` field registers
+//! its speaker name ([`register_cast`]) so renamed comedians keep the right mouth and voice.
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{OnceLock, RwLock};
 
 /// The MC speaker name written by the manzai orchestrator and the templates.
 pub const MC_NAME: &str = "司会";
+/// Default on-air name of the PC comedian (drawn and voiced as ロボアンカ).
+pub const DEFAULT_ROBO_NAME: &str = "くえんPCふぉー";
+/// Default on-air name of the M6 comedian (drawn and voiced as the centre ぬくみ).
+pub const DEFAULT_MARU3_NAME: &str = "Qwenまっく4";
+
+static CAST: RwLock<Vec<(String, Role)>> = RwLock::new(Vec::new());
+const CAST_MAX: usize = 16;
+
+/// Remember that `name` is drawn/voiced as `role` (manzai comedians only: Robo / Maru3).
+pub fn register_cast(name: &str, role: Role) {
+    let name = name.trim();
+    if name.is_empty() || !matches!(role, Role::Robo | Role::Maru3) {
+        return;
+    }
+    if let Ok(mut cast) = CAST.write() {
+        if let Some(e) = cast.iter_mut().find(|(n, _)| n == name) {
+            e.1 = role;
+            return;
+        }
+        if cast.len() >= CAST_MAX {
+            cast.remove(0);
+        }
+        cast.push((name.to_string(), role));
+    }
+}
+
+/// Role of a manzai comedian's on-air name, if it is one.
+pub fn cast_role(name: &str) -> Option<Role> {
+    let name = name.trim();
+    if name == DEFAULT_ROBO_NAME {
+        return Some(Role::Robo);
+    }
+    if name == DEFAULT_MARU3_NAME {
+        return Some(Role::Maru3);
+    }
+    CAST.read()
+        .ok()
+        .and_then(|c| c.iter().find(|(n, _)| n == name).map(|(_, r)| *r))
+}
+
+/// The legacy speaker name whose voice a speaker uses (`ロボアンカ` / `ぬくみ` for the manzai
+/// comedians, the name itself otherwise).
+pub fn voice_key(speaker: &str) -> &str {
+    match cast_role(speaker) {
+        Some(Role::Robo) => "ロボアンカ",
+        Some(Role::Maru3) => "ぬくみ",
+        _ => speaker,
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
@@ -37,6 +92,9 @@ pub enum Role {
 /// Map a speaker name to its stage role. MC first, so `司会ぬくみ` is not read as the centre ぬくみ.
 pub fn role_of(speaker: &str) -> Role {
     let s = speaker.trim();
+    if let Some(r) = cast_role(s) {
+        return r;
+    }
     if s.is_empty() || s == "局" {
         Role::Station
     } else if s.contains(MC_NAME) || s == "着替えぬくみ" {
@@ -139,5 +197,25 @@ mod tests {
         assert!(mc.maru3 && mc.mc && !mc.guest);
         let r = mouths_for(Role::Robo, false);
         assert!(r.robo && !r.mc);
+    }
+
+    #[test]
+    fn manzai_cast_names_map_to_their_drawn_characters() {
+        for n in [DEFAULT_ROBO_NAME, DEFAULT_MARU3_NAME] {
+            assert!(!n.contains("ロボ") && !n.contains("ぬくみ") && !n.contains(MC_NAME));
+        }
+        assert_eq!(role_of(DEFAULT_ROBO_NAME), Role::Robo);
+        assert_eq!(role_of(DEFAULT_MARU3_NAME), Role::Maru3);
+        assert_eq!(voice_key(DEFAULT_ROBO_NAME), "ロボアンカ");
+        assert_eq!(voice_key(DEFAULT_MARU3_NAME), "ぬくみ");
+        assert_eq!(role_of("テスト芸人ぱぴぷ"), Role::Guest);
+        register_cast("テスト芸人ぱぴぷ", Role::Robo);
+        assert_eq!(role_of("テスト芸人ぱぴぷ"), Role::Robo);
+        register_cast("テスト芸人ぱぴぷ", Role::Maru3);
+        assert_eq!(role_of("テスト芸人ぱぴぷ"), Role::Maru3);
+        // Only comedian roles can be registered.
+        register_cast("テストかかし", Role::Mc);
+        assert_eq!(role_of("テストかかし"), Role::Guest);
+        assert_eq!(voice_key("ゲストさん"), "ゲストさん");
     }
 }

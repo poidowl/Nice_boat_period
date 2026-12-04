@@ -1,0 +1,460 @@
+//! Manzai spool: lines written by the manzai orchestrator (`scripts/manzai_loop.py`) for the
+//! two local-LLM comedians (丸三つぬくみ / ロボアンカ) and the template MC (`司会`).
+//!
+//! * The orchestrator writes one JSON object per file into `<work>/manzai_spool/`, named
+//!   `<seq>.json` (zero-padded, written as `.tmp` then renamed). Fields:
+//!   `seq`, `round`, `speaker`, `text` (`字幕` or `字幕｜かな`), `kind` (`llm` | `mc`),
+//!   `brain` (credit for the C.B. lineup), `topic`, and `role` (`robo` | `maru3` | `mc`): the
+//!   comedians use their own on-air names, and `role` tells [`crate::roles`] which drawn
+//!   character (ロボアンカ / centre ぬくみ) moves its mouth and lends its voice.
+//! * The air loop takes the lowest `seq` when it is ready for the next line, removes the file,
+//!   and answers in `<work>/manzai_ack.jsonl`: `queued` (synthesized and queued), `aired`
+//!   (started playing, with `aired_ts_ms` and `dur_ms`), `dropped` (fuse/factcheck/TTS refused
+//!   it; the orchestrator regenerates), or `skipped` (kill switch).
+//! * While lines keep coming, the shelf waits. If nothing new arrives for [`HOLD`] (30 s) the
+//!   shelf comes back on its own. With an empty spool the whole thing is inert.
+//!
+//! Kill switches, each independent, checked about once a second:
+//! `MANZAI=0` at start or `<work>/manzai.off` (no manzai lines at all; queued files are
+//! drained as `skipped`), and `MANZAI_MC=0` or `<work>/manzai_mc.off` (MC lines only).
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// How long the shelf waits for the next manzai line before it takes over again.
+pub const HOLD: Duration = Duration::from_secs(30);
+/// Spool directory scan interval.
+const POLL_EVERY: Duration = Duration::from_millis(200);
+const ACK_MAX_BYTES: u64 = 512 * 1024;
+const ACK_KEEP_BYTES: u64 = 128 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LineKind {
+    /// Written by a local LLM (factchecked; banned words drop the line instead of NICE_BOAT).
+    Llm,
+    /// MC template line with measured numbers only.
+    Mc,
+}
+
+impl LineKind {
+    /// Source tag used in the air log and the factcheck switch.
+    pub fn src_tag(self) -> &'static str {
+        match self {
+            LineKind::Llm => "manzai_llm",
+            LineKind::Mc => "manzai_mc",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ManzaiLine {
+    pub seq: u64,
+    pub round: u64,
+    pub speaker: String,
+    pub text: String,
+    pub kind: LineKind,
+    pub brain: String,
+    pub topic: String,
+    /// `robo` / `maru3` / `mc` from the spool (which drawn character speaks this on-air name).
+    pub role: String,
+}
+
+impl ManzaiLine {
+    /// 台本 identity for Rust ぬくみ's outfit: one outfit per manzai round.
+    pub fn script_id(&self) -> String {
+        format!("manzai:{}", self.round)
+    }
+}
+
+fn env_allows(name: &str) -> bool {
+    match std::env::var(name) {
+        Ok(v) => !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no"
+        ),
+        Err(_) => true,
+    }
+}
+
+pub fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Minimal JSON escape for the ack lines.
+pub fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// String field of a flat JSON object (handles the usual escapes and `\uXXXX`).
+pub fn json_str(obj: &str, field: &str) -> Option<String> {
+    let pat = format!("\"{}\"", field);
+    let mut from = 0usize;
+    while let Some(rel) = obj[from..].find(&pat) {
+        let pos = from + rel;
+        let after = obj[pos + pat.len()..].trim_start();
+        if let Some(rest) = after.strip_prefix(':') {
+            if let Some(body) = rest.trim_start().strip_prefix('"') {
+                let mut out = String::new();
+                let mut chars = body.chars();
+                while let Some(c) = chars.next() {
+                    match c {
+                        '\\' => match chars.next() {
+                            Some('n') => out.push('\n'),
+                            Some('r') => out.push('\r'),
+                            Some('t') => out.push('\t'),
+                            Some('u') => {
+                                let hex: String = chars.by_ref().take(4).collect();
+                                let cp = u32::from_str_radix(&hex, 16).ok()?;
+                                // Surrogate pairs (emoji) are not expected; skip them.
+                                if let Some(ch) = char::from_u32(cp) {
+                                    out.push(ch);
+                                }
+                            }
+                            Some(o) => out.push(o),
+                            None => return None,
+                        },
+                        '"' => return Some(out),
+                        c => out.push(c),
+                    }
+                }
+                return None;
+            }
+        }
+        from = pos + pat.len();
+    }
+    None
+}
+
+/// Unsigned integer field of a flat JSON object.
+pub fn json_u64(obj: &str, field: &str) -> Option<u64> {
+    let pat = format!("\"{}\"", field);
+    let pos = obj.find(&pat)?;
+    let after = obj[pos + pat.len()..]
+        .trim_start()
+        .strip_prefix(':')?
+        .trim_start();
+    let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse().ok()
+}
+
+/// Parse one spool file body. `None` = malformed (the file is removed and acked as dropped).
+pub fn parse_line(body: &str) -> Option<ManzaiLine> {
+    let seq = json_u64(body, "seq")?;
+    let speaker = json_str(body, "speaker")?.trim().to_string();
+    let text = json_str(body, "text")?.trim().to_string();
+    if speaker.is_empty() || text.is_empty() || speaker.chars().count() > 20 {
+        return None;
+    }
+    let kind = match json_str(body, "kind").as_deref() {
+        Some("mc") => LineKind::Mc,
+        Some("llm") | None => LineKind::Llm,
+        Some(_) => return None,
+    };
+    Some(ManzaiLine {
+        seq,
+        round: json_u64(body, "round").unwrap_or(0),
+        speaker,
+        text,
+        kind,
+        brain: json_str(body, "brain").unwrap_or_default(),
+        topic: json_str(body, "topic").unwrap_or_default(),
+        role: json_str(body, "role").unwrap_or_default(),
+    })
+}
+
+/// Spool reader, ack writer, shelf hold and kill switches for the air loop.
+pub struct ManzaiGate {
+    spool: PathBuf,
+    ack: PathBuf,
+    off_file: PathBuf,
+    mc_off_file: PathBuf,
+    env_on: bool,
+    env_mc_on: bool,
+    on: bool,
+    mc_on: bool,
+    last_switch_check: Option<Instant>,
+    last_poll: Option<Instant>,
+    last_line: Option<Instant>,
+}
+
+impl ManzaiGate {
+    pub fn new(work_dir: &Path) -> Self {
+        Self {
+            spool: work_dir.join("manzai_spool"),
+            ack: work_dir.join("manzai_ack.jsonl"),
+            off_file: work_dir.join("manzai.off"),
+            mc_off_file: work_dir.join("manzai_mc.off"),
+            env_on: env_allows("MANZAI"),
+            env_mc_on: env_allows("MANZAI_MC"),
+            on: true,
+            mc_on: true,
+            last_switch_check: None,
+            last_poll: None,
+            last_line: None,
+        }
+    }
+
+    fn refresh_switches(&mut self, now: Instant) {
+        if self
+            .last_switch_check
+            .is_some_and(|t| now.duration_since(t) < Duration::from_secs(1))
+        {
+            return;
+        }
+        self.last_switch_check = Some(now);
+        self.on = self.env_on && !self.off_file.exists();
+        self.mc_on = self.env_mc_on && !self.mc_off_file.exists();
+    }
+
+    pub fn enabled(&mut self, now: Instant) -> bool {
+        self.refresh_switches(now);
+        self.on
+    }
+
+    /// True while the shelf should wait for the next manzai line (a line was taken < HOLD ago).
+    pub fn holding(&mut self, now: Instant) -> bool {
+        self.refresh_switches(now);
+        self.on && self.last_line.is_some_and(|t| now.duration_since(t) < HOLD)
+    }
+
+    /// Lowest-seq spool files, sorted.
+    fn spool_files(&self) -> Vec<PathBuf> {
+        let Ok(rd) = fs::read_dir(&self.spool) else {
+            return Vec::new();
+        };
+        let mut v: Vec<PathBuf> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "json"))
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// Next line to air, or `None`. Rate-limited directory scan; inert when the spool is absent.
+    pub fn take_next(&mut self, now: Instant) -> Option<ManzaiLine> {
+        if self
+            .last_poll
+            .is_some_and(|t| now.duration_since(t) < POLL_EVERY)
+        {
+            return None;
+        }
+        self.last_poll = Some(now);
+        self.refresh_switches(now);
+        loop {
+            let files = self.spool_files();
+            let path = files.first()?.clone();
+            let body = fs::read_to_string(&path).unwrap_or_default();
+            let _ = fs::remove_file(&path);
+            let Some(line) = parse_line(&body) else {
+                let seq = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+                self.ack(seq, "dropped", "malformed_spool_file", 0, 0);
+                continue;
+            };
+            if !self.on {
+                self.ack(line.seq, "skipped", "killswitch_manzai", 0, 0);
+                continue;
+            }
+            if line.kind == LineKind::Mc && !self.mc_on {
+                self.ack(line.seq, "skipped", "killswitch_manzai_mc", 0, 0);
+                continue;
+            }
+            match line.role.as_str() {
+                "robo" => crate::roles::register_cast(&line.speaker, crate::roles::Role::Robo),
+                "maru3" => crate::roles::register_cast(&line.speaker, crate::roles::Role::Maru3),
+                _ => {}
+            }
+            self.last_line = Some(now);
+            return Some(line);
+        }
+    }
+
+    /// Append one ack line for the orchestrator.
+    pub fn ack(&self, seq: u64, status: &str, reason: &str, aired_ts_ms: u64, dur_ms: u64) {
+        let _ = crate::jsonl_io::cap_jsonl_keep_tail(&self.ack, ACK_MAX_BYTES, ACK_KEEP_BYTES);
+        let line = format!(
+            "{{\"seq\":{},\"status\":\"{}\",\"reason\":\"{}\",\"ts_ms\":{},\"aired_ts_ms\":{},\"dur_ms\":{}}}\n",
+            seq,
+            json_escape(status),
+            json_escape(reason),
+            now_ms(),
+            aired_ts_ms,
+            dur_ms
+        );
+        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&self.ack) {
+            let _ = f.write_all(line.as_bytes());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp_work(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "manzai_test_{}_{}_{}",
+            tag,
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(d.join("manzai_spool")).unwrap();
+        d
+    }
+
+    fn put(work: &Path, seq: u64, body: &str) {
+        fs::write(
+            work.join("manzai_spool").join(format!("{seq:012}.json")),
+            body,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn parses_spool_lines() {
+        let l = parse_line(r#"{"seq":7,"round":2,"speaker":"ロボアンカ","text":"それは冷蔵庫や\u3002","kind":"llm","brain":"Qwen4-35B-A3B","topic":"冷蔵庫"}"#).unwrap();
+        assert_eq!(l.seq, 7);
+        assert_eq!(l.round, 2);
+        assert_eq!(l.speaker, "ロボアンカ");
+        assert_eq!(l.text, "それは冷蔵庫や。");
+        assert_eq!(l.kind, LineKind::Llm);
+        assert_eq!(l.script_id(), "manzai:2");
+        let mc =
+            parse_line(r#"{"seq":8,"speaker":"司会","text":"返しまで1.2秒","kind":"mc"}"#).unwrap();
+        assert_eq!(mc.kind, LineKind::Mc);
+        assert!(parse_line(r#"{"seq":9,"speaker":"","text":"x"}"#).is_none());
+        assert!(parse_line(r#"{"speaker":"司会","text":"x"}"#).is_none());
+        assert!(parse_line(r#"{"seq":1,"speaker":"司会","text":"x","kind":"evil"}"#).is_none());
+    }
+
+    #[test]
+    fn empty_spool_is_inert_and_never_holds_the_shelf() {
+        let work = tmp_work("inert");
+        let mut g = ManzaiGate::new(&work);
+        let t = Instant::now();
+        assert!(g.take_next(t).is_none());
+        assert!(!g.holding(t));
+        // No spool dir at all is inert too.
+        let _ = fs::remove_dir_all(work.join("manzai_spool"));
+        assert!(g.take_next(t + Duration::from_secs(1)).is_none());
+        assert!(!work.join("manzai_ack.jsonl").exists());
+        let _ = fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn role_field_registers_renamed_comedians() {
+        let work = tmp_work("role");
+        put(
+            &work,
+            1,
+            r#"{"seq":1,"round":1,"speaker":"テスト改名まる","text":"ワシや","kind":"llm","role":"maru3"}"#,
+        );
+        let mut g = ManzaiGate::new(&work);
+        let l = g.take_next(Instant::now()).unwrap();
+        assert_eq!(l.role, "maru3");
+        assert_eq!(
+            crate::roles::role_of("テスト改名まる"),
+            crate::roles::Role::Maru3
+        );
+        assert_eq!(crate::roles::voice_key("テスト改名まる"), "ぬくみ");
+        let _ = fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn takes_lowest_seq_first_holds_the_shelf_then_releases_after_30s() {
+        let work = tmp_work("order");
+        put(
+            &work,
+            2,
+            r#"{"seq":2,"round":1,"speaker":"ぬくみ","text":"二番目","kind":"llm"}"#,
+        );
+        put(
+            &work,
+            1,
+            r#"{"seq":1,"round":1,"speaker":"司会","text":"一番目","kind":"mc"}"#,
+        );
+        let mut g = ManzaiGate::new(&work);
+        let t0 = Instant::now();
+        assert_eq!(g.take_next(t0).unwrap().seq, 1);
+        assert!(g.take_next(t0).is_none(), "rate-limited scan");
+        let t1 = t0 + Duration::from_millis(300);
+        assert_eq!(g.take_next(t1).unwrap().seq, 2);
+        assert!(g.holding(t1 + Duration::from_secs(29)));
+        assert!(
+            !g.holding(t1 + Duration::from_secs(31)),
+            "shelf comes back after 30 s"
+        );
+        let _ = fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn kill_switch_files_skip_lines_and_ack_them() {
+        let work = tmp_work("kill");
+        put(
+            &work,
+            1,
+            r#"{"seq":1,"speaker":"司会","text":"MC","kind":"mc"}"#,
+        );
+        put(
+            &work,
+            2,
+            r#"{"seq":2,"speaker":"ロボアンカ","text":"ボケ","kind":"llm"}"#,
+        );
+        fs::write(work.join("manzai_mc.off"), "").unwrap();
+        let mut g = ManzaiGate::new(&work);
+        let t = Instant::now();
+        let l = g.take_next(t).unwrap();
+        assert_eq!(l.seq, 2, "MC line skipped by manzai_mc.off");
+        put(
+            &work,
+            3,
+            r#"{"seq":3,"speaker":"ぬくみ","text":"ツッコミ","kind":"llm"}"#,
+        );
+        fs::write(work.join("manzai.off"), "").unwrap();
+        let t2 = t + Duration::from_secs(2);
+        assert!(g.take_next(t2).is_none());
+        assert!(!g.holding(t2), "off releases the shelf at once");
+        let ack = fs::read_to_string(work.join("manzai_ack.jsonl")).unwrap();
+        assert!(ack.contains("\"seq\":1,\"status\":\"skipped\""));
+        assert!(ack.contains("\"seq\":3,\"status\":\"skipped\""));
+        assert!(fs::read_dir(work.join("manzai_spool"))
+            .unwrap()
+            .next()
+            .is_none());
+        let _ = fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn malformed_file_is_removed_and_acked() {
+        let work = tmp_work("bad");
+        put(&work, 5, "not json");
+        let mut g = ManzaiGate::new(&work);
+        assert!(g.take_next(Instant::now()).is_none());
+        let ack = fs::read_to_string(work.join("manzai_ack.jsonl")).unwrap();
+        assert!(
+            ack.contains("\"seq\":5,\"status\":\"dropped\",\"reason\":\"malformed_spool_file\"")
+        );
+        let _ = fs::remove_dir_all(&work);
+    }
+}
