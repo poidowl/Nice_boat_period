@@ -16,8 +16,9 @@
 //!
 //! The meter and clock stay outside the vertical crop (x 437..843). The stamp
 //! sits in the bottom-right corner, over ぬくみ, clear of the caption, the
-//! centre-bottom subtitle card, and the top blind zone (y 0..70). The LLM panel
-//! sits under the C.B. lineup in the left column.
+//! centre-bottom subtitle card, and the top blind zone (y 0..70). The C.B. roster
+//! is a compact bar just above that subtitle card, inside the crop. The LLM
+//! panel stays at its retired left-column slot (off by default).
 //! Kill switches, each independent: `M1_METER=0` / `M1_CLOCK=0` / `BUILD_STAMP=0`
 //! at start, or the file `<work>/m1_meter.off` / `<work>/m1_clock.off` /
 //! `<work>/build_stamp.off` (checked about once a second, so a live stream can
@@ -770,15 +771,17 @@ mod tests {
     }
 
     #[test]
-    fn cb_lineup_stays_top_left_and_the_meter_is_on_the_right() {
-        use crate::stage::{CB_LINEUP_H, CB_LINEUP_X, CB_LINEUP_Y};
-        // The C.B. picture is 416 wide; it must stay out of the vertical crop.
-        assert!(CB_LINEUP_X + 416 <= CROP_L, "lineup reaches the crop");
-        assert_eq!(CB_LINEUP_Y, 0, "lineup sits in the top-left corner");
-        assert!(
-            CB_LINEUP_Y + CB_LINEUP_H <= crate::stage::LLM_PANEL_Y,
-            "LLM panel sits under the lineup"
-        );
+    fn cb_lineup_sits_above_the_subtitle_and_the_meter_is_on_the_right() {
+        use crate::stage::{CB_LINEUP_H, CB_LINEUP_W, CB_LINEUP_X, CB_LINEUP_Y};
+        // Compact bar lives in the crop, just above the subtitle (y 526), below the desk line.
+        assert_eq!(CB_LINEUP_X, CROP_L);
+        assert_eq!(CB_LINEUP_W, CROP_R - CROP_L);
+        assert_eq!(CB_LINEUP_Y, 478);
+        assert_eq!(CB_LINEUP_H, 48);
+        assert_eq!(CB_LINEUP_Y + CB_LINEUP_H, 526, "bar must sit flush with the subtitle card");
+        assert!(CB_LINEUP_Y >= 472, "bar covers the desk line");
+        // Retired left widgets keep their old slots and stay out of the crop.
+        assert_eq!(crate::stage::LLM_PANEL_Y, 222);
         assert!(crate::stage::LLM_PANEL_Y + crate::stage::LLM_PANEL_H <= crate::stage::BADGE_Y);
         assert!(crate::stage::BADGE_Y + crate::stage::BADGE_H + 8 <= 378);
         assert!(crate::stage::LLM_PANEL_X + crate::stage::LLM_PANEL_W < CROP_L);
@@ -787,6 +790,9 @@ mod tests {
         assert!(METER_X > CROP_R);
         assert!(METER_Y >= 500 && METER_Y + METER_H <= 716);
         assert!(METER_Y + METER_H < STAMP_Y);
+        // Bar must not cover the face, clock, outfit, or meter (those are all in the right column).
+        assert!(CB_LINEUP_X + CB_LINEUP_W <= CROP_R);
+        assert!(CB_LINEUP_Y + CB_LINEUP_H <= METER_Y);
     }
 
     #[test]
@@ -1036,6 +1042,18 @@ mod tests {
             cmd.status().ok()?;
             crate::stage::SubtitleOverlay::from_pnm_bytes(&std::fs::read(&ppm).ok()?)
         });
+        // Preview-only: `M1_HUD_MANZAI=1` fills the compact C.B. bar with the manzai roster.
+        if std::env::var("M1_HUD_MANZAI").ok().as_deref() == Some("1") {
+            let now = std::time::Instant::now();
+            crate::stage::cb_manzai_note("robo", "PC", crate::stage::CB_PC_MODEL, crate::stage::CB_PC_SPEC, now);
+            crate::stage::cb_manzai_note(
+                "maru3",
+                "Mac",
+                crate::stage::CB_MAC_MODEL,
+                crate::stage::CB_MAC_SPEC,
+                now,
+            );
+        }
         let mut world = StageWorld::new();
         world.enable_rust_nukumi();
         let mut buf = vec![0u8; WIDTH * HEIGHT * 3];
