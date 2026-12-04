@@ -83,7 +83,10 @@ class GuardTest(unittest.TestCase):
     def test_tts_reading_spells_names_and_allowlisted_words(self):
         names = {mc.CHAR[k]: mc.KANA[k] for k in L.KEYS}
         self.assertEqual(guard.tts_reading("PCとMac", names), "ぴーしーとまっく")
-        self.assertEqual(guard.tts_reading("M6のLLMは0.3秒", names), "えむしっくすのえるえるえむは0.3秒")
+        self.assertEqual(guard.tts_reading("ボケはMac、ツッコミはPCです", names), "ボケはまっく、ツッコミはぴーしーです")
+        self.assertEqual(guard.tts_reading("Macは強い、PCへ行く", names), "まっくわ強い、ぴーしーえ行く")
+        self.assertEqual(guard.tts_reading("Macの歯は強い", names), "まっくの歯は強い")
+        self.assertEqual(guard.tts_reading("M6のLLMは0.3秒", names), "えむしっくすのえるえるえむわ0.3秒")
 
     def test_rut(self):
         same = ["ワシは冷蔵庫や、冷蔵庫の中で寝とるんや"] * 10
