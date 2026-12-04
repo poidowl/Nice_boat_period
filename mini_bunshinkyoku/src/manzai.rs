@@ -51,6 +51,26 @@ pub const VOICE_HZ_MIN: f64 = 0.95;
 pub const VOICE_HZ_MAX: f64 = 1.05;
 pub const VOICE_BREATH_MIN: f64 = 0.8;
 pub const VOICE_BREATH_MAX: f64 = 1.3;
+/// Talking speed for every manzai voice (PC, Mac and the MC), multiplied on top of the per-line
+/// override. P asked for a bit faster talk (2026-12-04): there is token headroom to spare.
+/// Change it live with `<work>/manzai_speed` (a number such as 1.2), or `MANZAI_TALK_SPEED` at start.
+pub const TALK_SPEED_DEFAULT: f64 = 1.15;
+pub const TALK_SPEED_MIN: f64 = 0.8;
+pub const TALK_SPEED_MAX: f64 = 1.5;
+
+/// Apply the talking speed to a line's override (a line without one gets a speed-only override).
+pub fn with_talk_speed(v: Option<VoiceOverride>, speed: f64) -> Option<VoiceOverride> {
+    if !speed.is_finite() || (speed - 1.0).abs() < 1e-6 {
+        return v;
+    }
+    let mut o = v.unwrap_or(VoiceOverride { rate: 1.0, hz_scale: 1.0, breath_scale: 1.0 });
+    o.rate *= speed.clamp(TALK_SPEED_MIN, TALK_SPEED_MAX);
+    Some(o)
+}
+
+fn parse_speed(s: &str) -> Option<f64> {
+    s.trim().parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0)
+}
 
 /// Per-utterance voice override from the spool (speaking speed and pitch multipliers).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -278,6 +298,7 @@ pub struct ManzaiGate {
     off_file: PathBuf,
     mc_off_file: PathBuf,
     voice_off_file: PathBuf,
+    speed_file: PathBuf,
     env_on: bool,
     env_mc_on: bool,
     env_voice_on: bool,
@@ -301,6 +322,7 @@ impl ManzaiGate {
             env_voice_on: env_allows("MANZAI_VOICE_MAP"),
             voice_on: true,
             voice_off_file: work_dir.join("manzai_voice_map.off"),
+            speed_file: work_dir.join("manzai_speed"),
             on: true,
             mc_on: true,
             last_switch_check: None,
@@ -320,6 +342,17 @@ impl ManzaiGate {
         self.on = self.env_on && !self.off_file.exists();
         self.mc_on = self.env_mc_on && !self.mc_off_file.exists();
         self.voice_on = self.env_voice_on && !self.voice_off_file.exists();
+    }
+
+    /// Talking speed for all manzai voices: `<work>/manzai_speed`, else `MANZAI_TALK_SPEED`,
+    /// else [`TALK_SPEED_DEFAULT`]; clamped to [`TALK_SPEED_MIN`]..[`TALK_SPEED_MAX`].
+    pub fn talk_speed(&self) -> f64 {
+        std::fs::read_to_string(&self.speed_file)
+            .ok()
+            .and_then(|s| parse_speed(&s))
+            .or_else(|| std::env::var("MANZAI_TALK_SPEED").ok().and_then(|s| parse_speed(&s)))
+            .unwrap_or(TALK_SPEED_DEFAULT)
+            .clamp(TALK_SPEED_MIN, TALK_SPEED_MAX)
     }
 
     /// Whether per-line voice overrides apply (`MANZAI_VOICE_MAP=0` / `manzai_voice_map.off`).
@@ -636,5 +669,27 @@ mod tests {
             ack.contains("\"seq\":5,\"status\":\"dropped\",\"reason\":\"malformed_spool_file\"")
         );
         let _ = fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn talk_speed_speeds_up_every_line_and_reads_the_work_file() {
+        let none = with_talk_speed(None, 1.15).unwrap();
+        assert!((none.rate - 1.15).abs() < 1e-9 && none.hz_scale == 1.0);
+        let v = VoiceOverride { rate: 1.05, hz_scale: 1.02, breath_scale: 1.1 };
+        let sped = with_talk_speed(Some(v), 1.2).unwrap();
+        assert!((sped.rate - 1.26).abs() < 1e-9 && sped.hz_scale == 1.02);
+        assert_eq!(with_talk_speed(Some(v), 1.0), Some(v));
+        assert_eq!(with_talk_speed(None, 1.0), None);
+        let dir = std::env::temp_dir().join(format!("manzai_speed_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let gate = ManzaiGate::new(&dir);
+        if std::env::var("MANZAI_TALK_SPEED").is_err() {
+            assert_eq!(gate.talk_speed(), TALK_SPEED_DEFAULT);
+        }
+        std::fs::write(dir.join("manzai_speed"), "1.3\n").unwrap();
+        assert_eq!(gate.talk_speed(), 1.3);
+        std::fs::write(dir.join("manzai_speed"), "9").unwrap();
+        assert_eq!(gate.talk_speed(), TALK_SPEED_MAX);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
