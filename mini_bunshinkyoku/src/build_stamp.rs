@@ -6,6 +6,10 @@
 
 use std::sync::OnceLock;
 
+#[cfg(test)]
+#[path = "build_stamp_watch.rs"]
+mod build_stamp_watch;
+
 /// Parse a GitHub merge or squash subject into a PR number.
 ///
 /// Keep in sync with `build.rs`.
@@ -141,5 +145,196 @@ mod tests {
         let ok = t.starts_with('#') || (t.len() <= 12 && t.chars().all(|c| c.is_ascii_hexdigit()));
         assert!(ok, "unexpected baked stamp {t:?}");
         assert!(t.chars().all(|c| "0123456789#·abcdefABCDEF ".contains(c)));
+    }
+}
+
+#[cfg(test)]
+mod watch_tests {
+    use super::build_stamp_watch::*;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn git(cwd: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(cwd)
+            .stdin(Stdio::null())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@t")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@t")
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    struct Tmp {
+        root: PathBuf,
+    }
+    impl Drop for Tmp {
+        fn drop(&mut self) {
+            let _ = Command::new("git")
+                .args(["worktree", "prune"])
+                .current_dir(&self.root)
+                .output();
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn tmp(tag: &str) -> Tmp {
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "build_stamp_wt_{}_{}_{}",
+            tag,
+            std::process::id(),
+            n
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        Tmp { root }
+    }
+
+    fn init_repo(dir: &Path, branch: &str) {
+        git(dir, &["init", "-q"]);
+        git(dir, &["config", "user.name", "t"]);
+        git(dir, &["config", "user.email", "t@t"]);
+        git(dir, &["checkout", "-q", "-b", branch]);
+        fs::write(dir.join("README"), "x").unwrap();
+        git(dir, &["add", "README"]);
+        git(
+            dir,
+            &[
+                "commit",
+                "-q",
+                "-m",
+                "Merge pull request #39 from poidowl/x",
+            ],
+        );
+    }
+
+    fn has_ending(paths: &[PathBuf], suffix: &str) -> bool {
+        paths
+            .iter()
+            .any(|p| p.to_string_lossy().replace('\\', "/").ends_with(suffix))
+    }
+
+    #[test]
+    fn regular_checkout_watches_head_and_branch_ref() {
+        let t = tmp("plain");
+        let repo = t.root.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo, "minimal");
+        let crate_dir = repo.join("mini_bunshinkyoku");
+        fs::create_dir_all(&crate_dir).unwrap();
+
+        let paths = git_watch_paths(&crate_dir);
+        let git_dir = absolute_git_dir(&crate_dir).expect("git dir");
+        assert_eq!(
+            head_symbolic_ref(&git_dir).as_deref(),
+            Some("refs/heads/minimal")
+        );
+        assert!(git_dir.join("HEAD").is_file());
+        assert!(paths.contains(&git_dir.join("HEAD")));
+        assert!(paths.contains(&git_dir.join("logs").join("HEAD")));
+        assert!(has_ending(&paths, "refs/heads/minimal"));
+        assert!(has_ending(&paths, "packed-refs"));
+        // The naive path happens to exist in a regular clone; we still list the real git dir.
+        assert!(repo.join(".git").join("HEAD").is_file());
+    }
+
+    #[test]
+    fn worktree_does_not_have_dot_git_head_and_still_watches_real_git_dir() {
+        let t = tmp("wt");
+        let repo = t.root.join("main");
+        let live = t.root.join("Nice_boat_period_minimal");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo, "minimal");
+        // A branch can only be checked out in one worktree. Detach the main repo first,
+        // the way the M1 main checkout can sit on another branch while `minimal` is in the worktree.
+        git(&repo, &["checkout", "-q", "--detach", "HEAD"]);
+        git(
+            &repo,
+            &["worktree", "add", "-q", live.to_str().unwrap(), "minimal"],
+        );
+
+        // Matches the M1 layout: `.git` is a file, crate is a subdirectory.
+        let gitfile = fs::read_to_string(live.join(".git")).expect(".git file");
+        assert!(
+            gitfile.contains("gitdir:"),
+            "expected worktree gitfile, got {gitfile:?}"
+        );
+        assert!(
+            !live.join(".git").join("HEAD").exists(),
+            "the old candidate <worktree>/.git/HEAD must not exist"
+        );
+
+        let crate_dir = live.join("mini_bunshinkyoku");
+        fs::create_dir_all(&crate_dir).unwrap();
+        let paths = git_watch_paths(&crate_dir);
+        let git_dir = absolute_git_dir(&crate_dir).expect("worktree git dir");
+        let common = absolute_git_common_dir(&crate_dir).expect("common dir");
+
+        assert!(
+            git_dir.to_string_lossy().contains("worktrees"),
+            "expected a worktree git dir, got {git_dir:?}"
+        );
+        assert_ne!(
+            git_dir, common,
+            "worktree git dir must differ from the common dir"
+        );
+        assert!(git_dir.join("HEAD").is_file());
+        assert!(git_dir.join("logs").join("HEAD").is_file());
+        assert_eq!(
+            head_symbolic_ref(&git_dir).as_deref(),
+            Some("refs/heads/minimal")
+        );
+        assert!(common.join("refs/heads/minimal").is_file());
+
+        assert!(paths.contains(&git_dir.join("HEAD")));
+        assert!(paths.contains(&git_dir.join("logs").join("HEAD")));
+        assert!(paths.contains(&common.join("refs/heads/minimal")));
+        assert!(paths.contains(&common.join("packed-refs")));
+
+        // A fast-forward of `minimal` writes the common-dir ref; that path is watched,
+        // so Cargo would rerun build.rs. (We only check the path is the one that changes.)
+        fs::write(live.join("more"), "y").unwrap();
+        git(&live, &["add", "more"]);
+        git(
+            &live,
+            &[
+                "commit",
+                "-q",
+                "-m",
+                "Merge pull request #42 from poidowl/y",
+            ],
+        );
+        let dest = common.join("refs/heads/minimal");
+        assert!(paths.contains(&dest));
+        assert!(dest.is_file());
+    }
+
+    #[test]
+    fn detached_head_still_watches_worktree_head() {
+        let t = tmp("detach");
+        let repo = t.root.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo, "minimal");
+        let sha = git(&repo, &["rev-parse", "HEAD"]);
+        git(&repo, &["checkout", "-q", "--detach", &sha]);
+        let paths = git_watch_paths(&repo);
+        let git_dir = absolute_git_dir(&repo).unwrap();
+        assert!(head_symbolic_ref(&git_dir).is_none());
+        assert!(paths.contains(&git_dir.join("HEAD")));
+        assert!(!has_ending(&paths, "refs/heads/minimal"));
     }
 }
