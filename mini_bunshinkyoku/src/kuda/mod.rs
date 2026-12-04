@@ -81,6 +81,7 @@ impl VoiceBank {
             || trimmed.is_empty()
             || trimmed.contains("ぬくみ")
             || trimmed.contains("ロボ")
+            || trimmed.contains(crate::roles::MC_NAME)
             || self.overrides.contains_key(trimmed)
         {
             return opts;
@@ -117,7 +118,18 @@ pub fn default_speaker_options(speaker: &str) -> KudaOptions {
         seed: 42,
         ..KudaOptions::default()
     };
-    if speaker.contains("ロボ") {
+    if speaker.contains(crate::roles::MC_NAME) {
+        // 司会 (着替えぬくみ): between ぬくみ (clear, ~296 Hz) and ロボアンカ (flat 136 Hz).
+        opts.preset = KudaPreset::Amae;
+        opts.hz = Some(216.0);
+        opts.smile = Some(0.48);
+        opts.rd_base = Some(1.40);
+        opts.rd_tail = Some(2.10);
+        opts.scoop = Some(1.30);
+        opts.asp = Some(0.040);
+        opts.asp_mid = Some(0.110);
+        opts.rate = Some(1.04);
+    } else if speaker.contains("ロボ") {
         opts.preset = KudaPreset::Genki;
         opts.flat_hz = Some(136.0);
         opts.smile = Some(0.34);
