@@ -4,7 +4,7 @@
 
 ## ディレクトリ構成（外部クレート `0`）
 
-- `src/kuda/` — **純Rust内蔵 `tokiko`（KUDA）4分岐ケリー・ロックバウム声道TTS**（0バイト重み・24kHz合成 約90ms・`work/voices.json` ホットリロード対応）
+- `src/kuda/` — **純Rust内蔵 `tokiko`（KUDA）4分岐ケリー・ロックバウム声道TTS**（0バイト重み・24kHz合成 約90ms・`work/voices.json` ホットリロード対応）。内蔵の **Clear（ぬくみ／話者なし）は tokiko Carbon `clear` v0.1.8（commit `7216349`）** に合わせてある。`kawaii` / `amae` / `genki` は v0.1.4 のまま。
 - `src/fuse.rs` — **No Text, No Air 安全ヒューズ**（漢字＋ひらがな二重検品・境界ガード・`■■■` 伏字・`ViewerComment` の `SilentDrop` 分離）
 - `src/obs_import.rs` — **`--from-obs` 設定引き継ぎ＆OBS稼働インターロック**（`global.ini` の `ProfileDir` から `service.json` をメモリ直読み・`pgrep -ix obs` で二重配信阻止）
 - `src/rtmp_relay.rs` — **`ps aux` 鍵ゼロ化ローカルRTMP→RTMPS中継**（`ffmpeg` には同長ダミー鍵を渡し、`releaseStream` / `FCPublish` / `publish` のダミー鍵をメモリ内で本物に置換して `openssl s_client` へ中継）
@@ -27,7 +27,7 @@ cargo run --release
 
 ### 2. JS版 `tokiko` で作った声パラメータの反映（再ビルド不要）
 
-`work/voices.json.example` を `work/voices.json` にコピーして数値（`hz`, `flatHz`, `smile`, `rdBase`, `scoop`, `rate` 等）を書き換えるだけで、配信中でも次のセリフから即時反映されます。
+`work/voices.json.example` を `work/voices.json` にコピーして数値（`hz`, `flatHz`, `smile`, `rdBase`, `scoop`, `rate`, `voiceAttackMs` 等）を書き換えるだけで、配信中でも次のセリフから即時反映されます。
 
 ### 3. M1 Mac での OBS 設定事前チェック（鍵の中身は一切表示しません）
 

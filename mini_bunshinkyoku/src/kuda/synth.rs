@@ -24,7 +24,8 @@ impl Default for Aligned24 {
     }
 }
 
-/// Built-in voice presets matching `KUDA_PRESETS` in `kuda.mjs` (tokiko v0.1.4).
+/// Built-in voice presets. `kawaii` / `amae` / `genki` match tokiko v0.1.4.
+/// `clear` follows tokiko Carbon `clear` v0.1.8 (commit 7216349).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KudaPreset {
     Kawaii,
@@ -82,32 +83,72 @@ impl KudaPreset {
             room_scale: 1.0,
             vowel_contrast: 1.0,
             clear_artic: false,
+            phar_open: 1.0,
+            epi_flare: 0.0,
+            orifice_visc: 0.0,
+            neck_rad: 0.0,
+            thorax_rad: 0.0,
+            sync_asp: false,
+            epi_sway: 0.095,
+            accent_lung: 0.0,
+            agc_depth: 0.26,
+            mucosal_ring: false,
+            mucosal_detune: 1.0,
+            mucosal_direct: 0.50,
+            mucosal_drive: 0.24,
+            mucosal_fb: 0.265,
+            mucosal_cutoff_hz: 2350.0,
+            mucosal_octave: 0.12,
+            mucosal_third: 0.085,
+            mucosal_attack_ms: 46.0,
+            chest_body: 0.0,
+            voice_attack_ms: 0.0,
         };
         match self {
             Self::Kawaii => kawaii,
             Self::Clear => PresetParams {
                 epi_len: 6,
-                epi_area: 0.34,
+                epi_area: 0.205,
+                epi_flare: 0.24,
+                phar_open: 1.58,
                 mp_len: 5,
                 sin_on_nasal: true,
-                wall_loss: 0.9995,
-                cheek_loss: 0.9994,
-                epi_loss: 0.9995,
-                flesh_yield: 0.052,
-                rg_closed: 0.948,
-                rg_open_drop: 0.135,
-                rd_base: 1.28,
-                rd_tail: 1.96,
-                oq_floor: 0.63,
-                closure_sharpness: 2.35,
-                return_time_scale: 0.70,
-                chink_scale: 0.38,
-                asp: 0.020,
-                asp_mid: 0.058,
-                jitter_scale: 0.34,
-                visc_alpha: 0.74,
-                room_scale: 0.15,
-                vowel_contrast: 1.06,
+                wall_loss: 0.9996,
+                cheek_loss: 0.9995,
+                epi_loss: 0.9997,
+                orifice_visc: 0.010,
+                flesh_yield: 0.130,
+                neck_rad: 0.044,
+                thorax_rad: 0.011,
+                rg_closed: 0.958,
+                rg_open_drop: 0.145,
+                rd_base: 1.24,
+                rd_tail: 1.92,
+                oq_floor: 0.61,
+                closure_sharpness: 2.00,
+                return_time_scale: 0.71,
+                chink_scale: 0.28,
+                asp: 0.030,
+                asp_mid: 0.090,
+                sync_asp: true,
+                jitter_scale: 0.45,
+                epi_sway: 0.044,
+                accent_lung: 0.180,
+                agc_depth: 0.00,
+                mucosal_ring: true,
+                mucosal_detune: 0.996,
+                mucosal_direct: 0.80,
+                mucosal_drive: 0.14,
+                mucosal_fb: 0.11,
+                mucosal_cutoff_hz: 3850.0,
+                mucosal_octave: 0.12,
+                mucosal_third: 0.085,
+                mucosal_attack_ms: 46.0,
+                chest_body: 0.44,
+                voice_attack_ms: 74.0,
+                visc_alpha: 0.93,
+                room_scale: 0.05,
+                vowel_contrast: 1.02,
                 clear_artic: true,
                 ..kawaii
             },
@@ -166,6 +207,26 @@ pub struct PresetParams {
     pub room_scale: f32,
     pub vowel_contrast: f64,
     pub clear_artic: bool,
+    pub phar_open: f64,
+    pub epi_flare: f64,
+    pub orifice_visc: f32,
+    pub neck_rad: f32,
+    pub thorax_rad: f32,
+    pub sync_asp: bool,
+    pub epi_sway: f64,
+    pub accent_lung: f64,
+    pub agc_depth: f64,
+    pub mucosal_ring: bool,
+    pub mucosal_detune: f32,
+    pub mucosal_direct: f32,
+    pub mucosal_drive: f32,
+    pub mucosal_fb: f32,
+    pub mucosal_cutoff_hz: f32,
+    pub mucosal_octave: f32,
+    pub mucosal_third: f32,
+    pub mucosal_attack_ms: f32,
+    pub chest_body: f32,
+    pub voice_attack_ms: f32,
 }
 
 /// Synthesis options for [`synth_kuda`].
@@ -206,6 +267,26 @@ pub struct KudaOptions {
     pub room_scale: Option<f32>,
     pub vowel_contrast: Option<f64>,
     pub clear_artic: Option<bool>,
+    pub phar_open: Option<f64>,
+    pub epi_flare: Option<f64>,
+    pub orifice_visc: Option<f32>,
+    pub neck_rad: Option<f32>,
+    pub thorax_rad: Option<f32>,
+    pub sync_asp: Option<bool>,
+    pub epi_sway: Option<f64>,
+    pub accent_lung: Option<f64>,
+    pub agc_depth: Option<f64>,
+    pub mucosal_ring: Option<bool>,
+    pub mucosal_detune: Option<f32>,
+    pub mucosal_direct: Option<f32>,
+    pub mucosal_drive: Option<f32>,
+    pub mucosal_fb: Option<f32>,
+    pub mucosal_cutoff_hz: Option<f32>,
+    pub mucosal_octave: Option<f32>,
+    pub mucosal_third: Option<f32>,
+    pub mucosal_attack_ms: Option<f32>,
+    pub chest_body: Option<f32>,
+    pub voice_attack_ms: Option<f32>,
 }
 
 impl Default for KudaOptions {
@@ -246,6 +327,26 @@ impl Default for KudaOptions {
             room_scale: None,
             vowel_contrast: None,
             clear_artic: None,
+            phar_open: None,
+            epi_flare: None,
+            orifice_visc: None,
+            neck_rad: None,
+            thorax_rad: None,
+            sync_asp: None,
+            epi_sway: None,
+            accent_lung: None,
+            agc_depth: None,
+            mucosal_ring: None,
+            mucosal_detune: None,
+            mucosal_direct: None,
+            mucosal_drive: None,
+            mucosal_fb: None,
+            mucosal_cutoff_hz: None,
+            mucosal_octave: None,
+            mucosal_third: None,
+            mucosal_attack_ms: None,
+            chest_body: None,
+            voice_attack_ms: None,
         }
     }
 }
@@ -318,6 +419,31 @@ fn fast_log2(u: f32) -> f32 {
     let t2 = t * t;
     let log2_m = (2.0 * LOG2_E) * t * (1.0 + t2 * (0.333_333_34 + t2 * (0.2 + t2 * 0.142_857_15)));
     (exp as f32) + log2_m
+}
+
+/// Linear read of the 4096-sample mucosal delay line.
+#[inline(always)]
+fn muc_tap(buf: &[f32; 4096], write: usize, delay: f32) -> f32 {
+    let pos = (write as f32) + 4096.0 - delay;
+    let fl = pos.floor();
+    let i0 = (fl as usize) & 4095;
+    let i1 = (i0 + 1) & 4095;
+    buf[i0] + (buf[i1] - buf[i0]) * (pos - fl)
+}
+
+fn glottal_zipper_coeffs() -> ([f32; 7], [f32; 7]) {
+    let mut b0 = [0.0_f32; 7];
+    let mut b1 = [0.0_f32; 7];
+    for s in 0..7 {
+        let fc = 880.0 * (4650.0_f64 / 880.0).powf((s as f64) / 6.0);
+        let q = 1.40 + 0.35 * ((s % 2) as f64);
+        let w0 = 2.0 * PI64 * fc / (2.0 * SR_F64);
+        let alpha = w0.sin() / (2.0 * q);
+        let a0 = 1.0 + alpha;
+        b0[s] = ((1.0 - alpha) / a0) as f32;
+        b1[s] = ((-2.0 * w0.cos()) / a0) as f32;
+    }
+    (b0, b1)
 }
 
 /// Fast `u^p` for `u in [0, 1]`.
@@ -451,6 +577,22 @@ pub fn synth_kuda(text: &str, opts: &KudaOptions) -> KudaOutput {
     let one_m_visc = 1.0 - visc_alpha;
     let room_scale = opts.room_scale.unwrap_or(p.room_scale);
     let flesh_yield = opts.flesh_yield.unwrap_or(p.flesh_yield);
+    let orifice_visc = opts.orifice_visc.unwrap_or(p.orifice_visc);
+    let neck_rad = opts.neck_rad.unwrap_or(p.neck_rad);
+    let thorax_rad = opts.thorax_rad.unwrap_or(p.thorax_rad);
+    let sync_asp = opts.sync_asp.unwrap_or(p.sync_asp);
+    let voice_attack_ms = opts.voice_attack_ms.unwrap_or(p.voice_attack_ms);
+    let mucosal_ring = opts.mucosal_ring.unwrap_or(p.mucosal_ring);
+    let mucosal_detune = opts.mucosal_detune.unwrap_or(p.mucosal_detune);
+    let mucosal_direct = opts.mucosal_direct.unwrap_or(p.mucosal_direct);
+    let mucosal_drive = opts.mucosal_drive.unwrap_or(p.mucosal_drive);
+    let mucosal_fb = opts.mucosal_fb.unwrap_or(p.mucosal_fb);
+    let mucosal_cutoff_hz = opts.mucosal_cutoff_hz.unwrap_or(p.mucosal_cutoff_hz);
+    let mucosal_octave = opts.mucosal_octave.unwrap_or(p.mucosal_octave);
+    let mucosal_third = opts.mucosal_third.unwrap_or(p.mucosal_third);
+    let mucosal_attack_ms = opts.mucosal_attack_ms.unwrap_or(p.mucosal_attack_ms);
+    let chest_body = opts.chest_body.unwrap_or(p.chest_body);
+    let agc_depth = opts.agc_depth.unwrap_or(p.agc_depth);
     let sr_out = opts.sr_out;
 
     let score_opts = ScoreOptions {
@@ -470,6 +612,10 @@ pub fn synth_kuda(text: &str, opts: &KudaOptions) -> KudaOutput {
         vowel_contrast: opts.vowel_contrast.unwrap_or(p.vowel_contrast),
         chink_scale: opts.chink_scale.unwrap_or(p.chink_scale),
         clear_artic: opts.clear_artic.unwrap_or(p.clear_artic),
+        phar_open: opts.phar_open.unwrap_or(p.phar_open),
+        epi_flare: opts.epi_flare.unwrap_or(p.epi_flare),
+        epi_sway: opts.epi_sway.unwrap_or(p.epi_sway),
+        accent_lung: opts.accent_lung.unwrap_or(p.accent_lung),
     };
 
     let sc = build_score(text, &score_opts);
@@ -516,7 +662,7 @@ pub fn synth_kuda(text: &str, opts: &KudaOptions) -> KudaOutput {
         nk.0[q] = (na[q] - na[q + 1]) / (na[q] + na[q + 1]);
     }
 
-    const NASAL_LOSS: f32 = 0.9920;
+    let nasal_loss: f32 = if sin_on_nasal { 0.9780 } else { 0.9920 };
 
     // Precomputed per-section wall loss table for branchless SIMD main-tract scattering
     let mut main_loss = Aligned40([wall_loss; MAX_M]);
@@ -533,11 +679,15 @@ pub fn synth_kuda(text: &str, opts: &KudaOptions) -> KudaOutput {
     let nos_rad_gain: f32 = (na[MN - 1] / 3.0).sqrt() * 1.15;
     let inv_pi: f32 = 1.0 / PI32;
     let inv_frame_step: f32 = 1.0 / ((sc.fpz * SR_F64) as f32);
-    let p_step: f32 = if mp_len > 3 { 0.965 } else { 0.95 };
-    let p_end: f32 = if mp_len > 3 { 0.88 } else { 0.85 };
+    let (p_step, p_end, ac_pir) = if mp_len == 5 {
+        (0.935_f32, 0.18_f32, 0.014_f32)
+    } else if mp_len > 3 {
+        (0.965_f32, 0.88_f32, 0.25_f32)
+    } else {
+        (0.95_f32, 0.85_f32, 0.25_f32)
+    };
     let jit_k: f64 = 0.0148 * (jitter_scale as f64);
 
-    const AC_PIR: f32 = 0.25;
     const AC_SINUS: f32 = 0.18;
     const TA2: f32 = 0.0049;
     let inv_nas_sin: f32 = 2.0 / (na[6] + na[7] + AC_SINUS);
@@ -595,8 +745,75 @@ pub fn synth_kuda(text: &str, opts: &KudaOptions) -> KudaOutput {
     let mut wall_lp2 = 0.0_f32;
     let mut flesh_phar = 0.0_f32;
     let mut flesh_oral = 0.0_f32;
+    let mut flesh_sub_ph = 0.0_f32;
+    let mut flesh_sub_or = 0.0_f32;
     let mut room_lp1 = 0.0_f32;
     let mut room_lp2 = 0.0_f32;
+    let mut attack_phase = if voice_attack_ms > 0.0 { 0.0_f32 } else { 1.0 };
+    let attack_rise = if voice_attack_ms > 0.0 {
+        1.0 / (voice_attack_ms * 0.001 * WG_SR)
+    } else {
+        1.0
+    };
+    let mut muc_buf = [0.0_f32; 4096];
+    let mut muc_write = 0usize;
+    let mut muc_last = 0.0_f32;
+    let mut muc_lp = 0.0_f32;
+    let mut muc_exc_env = 0.0_f32;
+    let mut muc_delay_sm = 0.0_f32;
+    let (muc_alpha, muc_filter_delay, muc_exc_rise, gz_b0, gz_b1) = if mucosal_ring {
+        let alpha = 1.0 - (-2.0 * PI32 * mucosal_cutoff_hz / WG_SR).exp();
+        let delay = (0.15 + (1.0 - alpha) / alpha.max(0.08)).min(12.0);
+        let rise = if mucosal_attack_ms > 0.0 {
+            1.0 / (mucosal_attack_ms * 0.001 * WG_SR)
+        } else {
+            1.0
+        };
+        let (b0, b1) = glottal_zipper_coeffs();
+        (alpha, delay, rise, b0, b1)
+    } else {
+        (0.0, 0.0, 1.0, [0.0; 7], [0.0; 7])
+    };
+    let mut gz_x1 = [0.0_f32; 7];
+    let mut gz_x2 = [0.0_f32; 7];
+    let mut gz_y1 = [0.0_f32; 7];
+    let mut gz_y2 = [0.0_f32; 7];
+    let mut body_low = 0.0_f32;
+    let body_alpha = if chest_body > 0.0 {
+        1.0 - (-2.0 * PI32 * 510.0 / WG_SR).exp()
+    } else {
+        0.0
+    };
+    let mut thx_y1 = 0.0_f32;
+    let mut thx_y2 = 0.0_f32;
+    let (thx_a1, thx_a2, thx_gain) = if thorax_rad > 0.0 {
+        let thx_w0 = 2.0 * PI32 * 138.0 / WG_SR;
+        let thx_r = (-thx_w0 / 2.4).exp();
+        let a1 = 2.0 * thx_r * thx_w0.cos();
+        let a2 = -(thx_r * thx_r);
+        let gain = (1.0 - thx_r) * (1.0 - 2.0 * thx_r * (2.0 * thx_w0).cos() + thx_r * thx_r).sqrt();
+        (a1, a2, gain)
+    } else {
+        (0.0, 0.0, 0.0)
+    };
+    let live_tract = orifice_visc > 0.0 || score_opts.clear_artic;
+    let j_split_phar = 10 + extra_epi;
+    let j_split_oral = 24 + extra_epi;
+    let mut sharp_frame = vec![false; n];
+    if live_tract {
+        for t in 0..n {
+            let t1 = (t + 1).min(n - 1);
+            let a0 = &sc.a_tr[t].0;
+            let a1 = &sc.a_tr[t1].0;
+            for j in 0..m_cur {
+                let diff = a1[j] - a0[j];
+                if diff.abs() > 0.10 * (a0[j] + a1[j]) || a0[j] < 0.08 || a1[j] < 0.08 {
+                    sharp_frame[t] = true;
+                    break;
+                }
+            }
+        }
+    }
 
     for i in 0..big_n {
         let f_pos = (i as f32) * inv_frame_step;
@@ -609,6 +826,34 @@ pub fn synth_kuda(text: &str, opts: &KudaOptions) -> KudaOutput {
         let k1 = &sc.k_tr[f1_idx].0;
         for j in 0..MAX_M {
             k.0[j] = k0[j] + (k1[j] - k0[j]) * frac;
+        }
+        if live_tract && (sharp_frame[f0_idx] || orifice_visc > 0.0) {
+            let a0s = &sc.a_tr[f0_idx].0;
+            let a1s = &sc.a_tr[f1_idx].0;
+            if sharp_frame[f0_idx] {
+                for j in 0..(m_cur - 1) {
+                    let aj = a0s[j] + (a1s[j] - a0s[j]) * frac;
+                    let aj1 = a0s[j + 1] + (a1s[j + 1] - a0s[j + 1]) * frac;
+                    k.0[j] = (aj - aj1) / (aj + aj1);
+                }
+            }
+            if orifice_visc > 0.0 {
+                for j in (pir_j + 1)..(m_cur - 1) {
+                    let aj = a0s[j] + (a1s[j] - a0s[j]) * frac;
+                    let aj1 = a0s[j + 1] + (a1s[j + 1] - a0s[j + 1]) * frac;
+                    let base_l = if j < j_split_phar || j > j_split_oral {
+                        wall_loss
+                    } else {
+                        cheek_loss
+                    };
+                    let amin = aj.min(aj1);
+                    main_loss.0[j] = if amin < 0.75 {
+                        base_l * (1.0 - orifice_visc * (0.75 - amin) / (amin + 0.10))
+                    } else {
+                        base_l
+                    };
+                }
+            }
         }
 
         // Interpolate only the 6 areas used at branch junctions and lip radiation
@@ -666,7 +911,7 @@ pub fn synth_kuda(text: &str, opts: &KudaOptions) -> KudaOutput {
 
         let ac_vel = vel_a.max(0.0);
         let vel_gate = (vel_a * (1.0 / 0.12)).min(1.0);
-        let inv_pir = 2.0 / (a_pir_a + a_pir_b + AC_PIR);
+        let inv_pir = 2.0 / (a_pir_a + a_pir_b + ac_pir);
         let inv_vel = 2.0 / (a_vel_a + a_vel_b + ac_vel);
         let inv_sin = 2.0 / (a_vel_b + a_sin_b + AC_SINUS);
 
@@ -699,13 +944,45 @@ pub fn synth_kuda(text: &str, opts: &KudaOptions) -> KudaOutput {
                 cyc_shim = 0.46 * cyc_shim + 0.88 * (rng.random_f32() - 0.5) * 0.068;
             }
 
+            let mut att_env = 1.0_f32;
+            if voice_attack_ms > 0.0 {
+                let in_pause = p_lung < 0.18 && vo < 0.05;
+                let in_voiceless = vo < 0.18 || stop_w > 0.50;
+                let min_poise = if in_pause {
+                    0.0
+                } else if in_voiceless {
+                    0.06
+                } else {
+                    0.62
+                };
+                let delta_att = if vo > 0.28 && stop_w < 0.42 {
+                    attack_rise
+                } else if in_pause {
+                    -4.2 * attack_rise
+                } else {
+                    -3.8 * attack_rise
+                };
+                attack_phase += delta_att;
+                if attack_phase > 1.0 {
+                    attack_phase = 1.0;
+                } else if attack_phase < min_poise {
+                    attack_phase = min_poise;
+                }
+                att_env = attack_phase * attack_phase * (3.0 - 2.0 * attack_phase);
+            }
+
             let ph32 = ph as f32;
             let gp = if ph32 < te {
                 let bern = if ph32 < tp {
                     0.5 * (1.0 - fast_cos_pi(ph32 * inv_tp))
                 } else {
                     let u = (ph32 - tp) * inv_te_m_tp;
-                    1.0 - fast_pow_01(u, closure_exponent)
+                    let modal = 1.0 - fast_pow_01(u, closure_exponent);
+                    if voice_attack_ms > 0.0 {
+                        (1.0 - u * u) * (1.0 - att_env) + modal * att_env
+                    } else {
+                        modal
+                    }
                 };
                 let chink = chink_amp * fast_sin_pi(ph32 * inv_te);
                 bern + chink
@@ -713,8 +990,19 @@ pub fn synth_kuda(text: &str, opts: &KudaOptions) -> KudaOutput {
                 0.0
             };
 
-            lp_ret1 = (1.0 - a_ta1) * gp + a_ta1 * lp_ret1;
-            lp_ret2 = (1.0 - a_ta2) * lp_ret1 + a_ta2 * lp_ret2;
+            let vot_soft = if voice_attack_ms > 0.0 { 1.0 - att_env } else { 0.0 };
+            let a_ta1_use = if vot_soft > 0.001 {
+                a_ta1 + (0.962 - a_ta1) * (1.50 * vot_soft).min(1.0)
+            } else {
+                a_ta1
+            };
+            let a_ta2_use = if vot_soft > 0.001 {
+                a_ta2 + (0.934 - a_ta2) * (1.50 * vot_soft).min(1.0)
+            } else {
+                a_ta2
+            };
+            lp_ret1 = (1.0 - a_ta1_use) * gp + a_ta1_use * lp_ret1;
+            lp_ret2 = (1.0 - a_ta2_use) * lp_ret1 + a_ta2_use * lp_ret2;
 
             if wrapped {
                 period_ticks = (WG_SR as f64) / ((f0 as f64) * (1.0 + jit_k * (cyc_jit as f64))).max(70.0);
@@ -725,7 +1013,12 @@ pub fn synth_kuda(text: &str, opts: &KudaOptions) -> KudaOutput {
 
             let l0 = l.0[0];
             let p_load = fast_tanh(l0 * 1.3);
-            let u_glot = vo_p_lung * (1.0 + jitter_scale * cyc_shim) * lp_ret2 * (1.0 - 0.08 * p_load);
+            let u_glot = if voice_attack_ms > 0.0 {
+                let onset_scale = 0.14 + 0.86 * att_env;
+                vo * onset_scale * p_lung * (1.0 + jitter_scale * cyc_shim) * lp_ret2 * (1.0 - 0.08 * p_load)
+            } else {
+                vo_p_lung * (1.0 + jitter_scale * cyc_shim) * lp_ret2 * (1.0 - 0.08 * p_load)
+            };
 
             let w = rng.uniform_f32(-1.0, 1.0);
             let h1 = 0.72 * (hp1 + w - w_prev);
@@ -745,13 +1038,82 @@ pub fn synth_kuda(text: &str, opts: &KudaOptions) -> KudaOutput {
             m_lp2 = 0.14 * m_lp1 + 0.86 * m_lp2;
             m_lp3 = 0.14 * m_lp2 + 0.86 * m_lp3;
 
-            let open_mod = 0.26 + 0.74 * lp_ret2.min(1.4);
-            let glot_h = glot_h_scale * (0.72 * m_lp3 + 0.28 * lp_a2);
-            let glot_jet = vo_p_lung * open_mod * breath_mult * (asp * lp_a2 * 0.44 + asp_mid * m_lp3 * 0.78)
-                + glot_h;
+            let open_mod = if sync_asp {
+                let abduct = if voice_attack_ms > 0.0 {
+                    0.15 + 0.80 * (1.0 - att_env)
+                } else {
+                    0.03
+                };
+                abduct + (1.0 - abduct) * lp_ret2.min(1.3)
+            } else {
+                0.26 + 0.74 * lp_ret2.min(1.4)
+            };
+            let glot_h = if sync_asp {
+                (1.0 - 0.76 * vo) * glot_f * 1.50 * (0.72 * m_lp3 + 0.28 * lp_a2)
+            } else {
+                glot_h_scale * (0.72 * m_lp3 + 0.28 * lp_a2)
+            };
+            let asp_mix = asp * lp_a2 * 0.44 + asp_mid * m_lp3 * 0.78;
+            let glot_jet = if sync_asp && voice_attack_ms > 0.0 {
+                let vot_breath = 1.0 + 3.20 * (1.0 - att_env);
+                vo * p_lung * open_mod * breath_mult * vot_breath * asp_mix + glot_h
+            } else {
+                vo_p_lung * open_mod * breath_mult * asp_mix + glot_h
+            };
 
+            let mut src_flow = u_glot + glot_jet;
+            if mucosal_ring {
+                let f0_clamp = f0.max(70.0);
+                let mut target_d1 = (WG_SR / f0_clamp) * mucosal_detune - muc_filter_delay;
+                if target_d1 < 8.0 {
+                    target_d1 = 8.0;
+                } else if target_d1 > 4000.0 {
+                    target_d1 = 4000.0;
+                }
+                muc_delay_sm = if muc_delay_sm > 0.0 {
+                    muc_delay_sm + 0.008 * (target_d1 - muc_delay_sm)
+                } else {
+                    target_d1
+                };
+                let d1 = muc_delay_sm;
+                let t1 = muc_tap(&muc_buf, muc_write, d1);
+                let t2 = muc_tap(&muc_buf, muc_write, d1 * 0.5);
+                let t3 = muc_tap(&muc_buf, muc_write, d1 * (1.0 / 3.0));
+                let ret = t1 + mucosal_octave * (t2 - t1) + mucosal_third * (t3 - t1);
+                let vib = 0.85 * ret + 0.15 * muc_last;
+                muc_last = ret;
+                muc_lp += muc_alpha * (vib - muc_lp);
+                muc_exc_env += if vo > 0.16 && stop_w < 0.5 {
+                    muc_exc_rise
+                } else {
+                    -4.0 * muc_exc_rise
+                };
+                muc_exc_env = muc_exc_env.clamp(0.0, 1.0);
+                let fb = 0.68 + mucosal_fb * vo.min(1.0) * (1.0 - stop_w);
+                muc_buf[muc_write] = mucosal_drive * src_flow * muc_exc_env + fb * muc_lp;
+                muc_write = (muc_write + 1) & 4095;
+                src_flow = mucosal_direct * src_flow + muc_lp;
+            }
+            if chest_body > 0.0 {
+                body_low += body_alpha * (src_flow - body_low);
+                src_flow += chest_body * vo.min(1.0) * (1.0 - 0.5 * stop_w) * body_low;
+            }
+            if mucosal_ring {
+                let mut gx = src_flow;
+                for s in 0..7 {
+                    let b0 = gz_b0[s];
+                    let b1 = gz_b1[s];
+                    let gy = b0 * gx + b1 * gz_x1[s] + gz_x2[s] - b1 * gz_y1[s] - b0 * gz_y2[s];
+                    gz_x2[s] = gz_x1[s];
+                    gz_x1[s] = gx;
+                    gz_y2[s] = gz_y1[s];
+                    gz_y1[s] = gy;
+                    gx = gy;
+                }
+                src_flow = gx;
+            }
             let rg = rg_closed - rg_open_drop * vo * lp_ret2.min(1.2);
-            rn.0[0] = (u_glot + glot_jet) + rg * l0;
+            rn.0[0] = src_flow + rg * l0;
 
             // 4-band separated aerodynamic turbulence
             let tw = rng.uniform_f32(-1.0, 1.0);
@@ -795,7 +1157,7 @@ pub fn synth_kuda(text: &str, opts: &KudaOptions) -> KudaOutput {
                 let pa = r.0[pir_j];
                 let pb = l.0[pir_j + 1];
                 let pc = pl_buf[0];
-                let pj = (a_pir_a * pa + a_pir_b * pb + AC_PIR * pc) * inv_pir;
+                let pj = (a_pir_a * pa + a_pir_b * pb + ac_pir * pc) * inv_pir;
                 ln.0[pir_j] = (pj - pa) * wall_loss;
                 rn.0[pir_j + 1] = (pj - pb) * wall_loss;
                 let p_in = (pj - pc) * p_step;
@@ -815,7 +1177,7 @@ pub fn synth_kuda(text: &str, opts: &KudaOptions) -> KudaOutput {
                 let pj = (a_vel_a * pa + a_vel_b * pb + ac_vel * pc) * inv_vel;
                 ln.0[vel_j] = (pj - pa) * cheek_loss;
                 rn.0[vel_j + 1] = (pj - pb) * cheek_loss;
-                nrn.0[0] = vel_gate * (pj - pc) * NASAL_LOSS;
+                nrn.0[0] = vel_gate * (pj - pc) * nasal_loss;
             }
             if !sin_on_nasal {
                 let pa = r.0[sin_j];
@@ -846,16 +1208,16 @@ pub fn synth_kuda(text: &str, opts: &KudaOptions) -> KudaOutput {
                 let nrq = nr.0[q];
                 let nlq1 = nl.0[q + 1];
                 let wn = nk.0[q] * (nrq - nlq1);
-                nrn.0[q + 1] = (nrq + wn) * NASAL_LOSS;
-                nln.0[q] = (nlq1 + wn) * NASAL_LOSS;
+                nrn.0[q + 1] = (nrq + wn) * nasal_loss;
+                nln.0[q] = (nlq1 + wn) * nasal_loss;
             }
             if sin_on_nasal {
                 let pa = nr.0[6];
                 let pb = nl.0[7];
                 let pc = sl_buf[0];
                 let pj = (na[6] * pa + na[7] * pb + AC_SINUS * pc) * inv_nas_sin;
-                nln.0[6] = (pj - pa) * NASAL_LOSS;
-                nrn.0[7] = (pj - pb) * NASAL_LOSS;
+                nln.0[6] = (pj - pa) * nasal_loss;
+                nrn.0[7] = (pj - pb) * nasal_loss;
                 let s_in = (pj - pc) * 0.992;
                 for sq in (1..MS).rev() {
                     sr_buf[sq] = sr_buf[sq - 1] * 0.992;
@@ -879,24 +1241,39 @@ pub fn synth_kuda(text: &str, opts: &KudaOptions) -> KudaOutput {
             let p_rad_lip = (p_inc + p_refl) * lip_gain + lab_pop * b_lp2 * 0.30;
 
             if flesh_yield > 0.0 {
-                // Passive positive-real RC soft-tissue wall yielding (<600Hz damped, >2kHz rigid lossless; Flanagan 1975)
+                // Two-pole soft-tissue wall (Carbon clear). Skipped when flesh_yield is 0,
+                // which is every preset except clear.
                 let j_ph = 8 + extra_epi;
                 let j_or = 20 + extra_epi;
                 let p_ph = 0.5 * (r.0[j_ph] + l.0[j_ph]);
                 let p_or = 0.5 * (r.0[j_or] + l.0[j_or]);
-                flesh_phar = 0.042 * p_ph + 0.958 * flesh_phar;
-                flesh_oral = 0.042 * p_or + 0.958 * flesh_oral;
-                let fy_ph = flesh_yield * flesh_phar;
-                let fy_or = flesh_yield * flesh_oral;
-                rn.0[j_ph] -= fy_ph;
-                ln.0[j_ph] -= fy_ph;
-                rn.0[j_or] -= fy_or;
-                ln.0[j_or] -= fy_or;
+                flesh_phar = 0.074 * p_ph + 0.926 * flesh_phar;
+                flesh_sub_ph = 0.025 * p_ph + 0.975 * flesh_sub_ph;
+                flesh_oral = 0.074 * p_or + 0.926 * flesh_oral;
+                flesh_sub_or = 0.025 * p_or + 0.975 * flesh_sub_or;
+                let d_ph = flesh_yield * (flesh_phar - flesh_sub_ph);
+                let d_or = flesh_yield * (flesh_oral - flesh_sub_or);
+                rn.0[j_ph] -= d_ph;
+                ln.0[j_ph] -= d_ph;
+                rn.0[j_or] -= d_or;
+                ln.0[j_or] -= d_or;
             }
             let p_phar = 0.5 * (r.0[5 + extra_epi] + l.0[5 + extra_epi]);
             wall_lp1 = 0.020 * p_phar + 0.980 * wall_lp1;
             wall_lp2 = 0.020 * wall_lp1 + 0.980 * wall_lp2;
-            let p_wall = stop_w * vo * wall_lp2 * 0.048;
+            let mut p_thx = 0.0_f32;
+            if thorax_rad > 0.0 {
+                let thx_exc = vo * p_lung * (0.12 * w_prev + 0.88 * (u_glot * u_glot - 0.12));
+                let thx_y0 = thx_gain * thx_exc + thx_a1 * thx_y1 + thx_a2 * thx_y2;
+                thx_y2 = thx_y1;
+                thx_y1 = thx_y0;
+                p_thx = thorax_rad * thx_y0;
+            }
+            let p_wall = if neck_rad == 0.0 && thorax_rad == 0.0 {
+                stop_w * vo * wall_lp2 * 0.048
+            } else {
+                (stop_w * 0.048 + neck_rad * (1.0 - stop_w)) * vo * wall_lp2 + p_thx
+            };
 
             std::mem::swap(&mut r, &mut rn);
             std::mem::swap(&mut l, &mut ln);
@@ -912,94 +1289,108 @@ pub fn synth_kuda(text: &str, opts: &KudaOptions) -> KudaOutput {
         raw_out[i] = sample_out;
     }
 
-    // DC blocker
-    {
+    // clearArtic (Carbon r3): DC at 0.996 and no post allpass / AGC.
+    // Other presets keep the v0.1.4 DC (0.993) → 20-stage allpass → RMS leveler.
+    if score_opts.clear_artic {
         let mut dc_x = 0.0_f32;
         let mut dc_y = 0.0_f32;
         for sample in &mut raw_out {
             let x = *sample;
-            let y = x - dc_x + 0.993 * dc_y;
+            let y = x - dc_x + 0.996 * dc_y;
             dc_x = x;
             dc_y = y;
             *sample = y;
         }
-    }
-
-    // 20-stage static 2nd-order allpass phase dispersion
-    // Exploiting coefficient symmetry (b2 = 1, a1 = b1, a2 = b0):
-    //   yi = b0 * (xi - y2) + b1 * (x1 - y1) + x2  (2 multiplies instead of 5)
-    // Processed in L1-cache-resident chunks across all 20 stages.
-    {
-        let mut ap_b0 = [0.0_f32; 20];
-        let mut ap_b1 = [0.0_f32; 20];
-        let mut ap_state = [[0.0_f32; 4]; 20]; // [x1, x2, y1, y2]
-        for s in 0..20 {
-            let fc = 650.0 * (5800.0_f64 / 650.0).powf((s as f64) / 19.0);
-            let q = 1.5 + 0.6 * ((((s * 7) % 5) as f64) / 4.0);
-            let w0 = 2.0 * PI64 * fc / SR_F64;
-            let alpha = w0.sin() / (2.0 * q);
-            let cos_w = w0.cos();
-            let a0 = 1.0 + alpha;
-            ap_b0[s] = ((1.0 - alpha) / a0) as f32;
-            ap_b1[s] = ((-2.0 * cos_w) / a0) as f32;
+    } else {
+        // DC blocker
+        {
+            let mut dc_x = 0.0_f32;
+            let mut dc_y = 0.0_f32;
+            for sample in &mut raw_out {
+                let x = *sample;
+                let y = x - dc_x + 0.993 * dc_y;
+                dc_x = x;
+                dc_y = y;
+                *sample = y;
+            }
         }
-        const CHUNK: usize = 2048;
-        for chunk in raw_out.chunks_mut(CHUNK) {
+
+        // 20-stage static 2nd-order allpass phase dispersion
+        // Exploiting coefficient symmetry (b2 = 1, a1 = b1, a2 = b0):
+        //   yi = b0 * (xi - y2) + b1 * (x1 - y1) + x2  (2 multiplies instead of 5)
+        // Processed in L1-cache-resident chunks across all 20 stages.
+        {
+            let mut ap_b0 = [0.0_f32; 20];
+            let mut ap_b1 = [0.0_f32; 20];
+            let mut ap_state = [[0.0_f32; 4]; 20]; // [x1, x2, y1, y2]
             for s in 0..20 {
-                let b0 = ap_b0[s];
-                let b1 = ap_b1[s];
-                let [mut x1, mut x2, mut y1, mut y2] = ap_state[s];
-                for sample in chunk.iter_mut() {
-                    let xi = *sample;
-                    let yi = b0 * (xi - y2) + b1 * (x1 - y1) + x2;
-                    x2 = x1;
-                    x1 = xi;
-                    y2 = y1;
-                    y1 = yi;
-                    *sample = yi;
+                let fc = 650.0 * (5800.0_f64 / 650.0).powf((s as f64) / 19.0);
+                let q = 1.5 + 0.6 * ((((s * 7) % 5) as f64) / 4.0);
+                let w0 = 2.0 * PI64 * fc / SR_F64;
+                let alpha = w0.sin() / (2.0 * q);
+                let cos_w = w0.cos();
+                let a0 = 1.0 + alpha;
+                ap_b0[s] = ((1.0 - alpha) / a0) as f32;
+                ap_b1[s] = ((-2.0 * cos_w) / a0) as f32;
+            }
+            const CHUNK: usize = 2048;
+            for chunk in raw_out.chunks_mut(CHUNK) {
+                for s in 0..20 {
+                    let b0 = ap_b0[s];
+                    let b1 = ap_b1[s];
+                    let [mut x1, mut x2, mut y1, mut y2] = ap_state[s];
+                    for sample in chunk.iter_mut() {
+                        let xi = *sample;
+                        let yi = b0 * (xi - y2) + b1 * (x1 - y1) + x2;
+                        x2 = x1;
+                        x1 = xi;
+                        y2 = y1;
+                        y1 = yi;
+                        *sample = yi;
+                    }
+                    ap_state[s] = [x1, x2, y1, y2];
                 }
-                ap_state[s] = [x1, x2, y1, y2];
             }
         }
-    }
 
-    // Dynamic RMS leveling
-    {
-        let win = (0.065 * SR_F64).trunc() as usize;
-        let mut rms_arr = vec![0.0_f64; big_n];
-        let mut sq_sum = 0.0_f64;
-        for i in 0..big_n {
-            let x = raw_out[i] as f64;
-            sq_sum += x * x;
-            if i >= win {
-                let old = raw_out[i - win] as f64;
-                sq_sum -= old * old;
+        // Dynamic RMS leveling
+        {
+            let win = (0.065 * SR_F64).trunc() as usize;
+            let mut rms_arr = vec![0.0_f64; big_n];
+            let mut sq_sum = 0.0_f64;
+            for i in 0..big_n {
+                let x = raw_out[i] as f64;
+                sq_sum += x * x;
+                if i >= win {
+                    let old = raw_out[i - win] as f64;
+                    sq_sum -= old * old;
+                }
+                rms_arr[i] = (sq_sum.max(0.0) / ((i + 1).min(win) as f64)).sqrt();
             }
-            rms_arr[i] = (sq_sum.max(0.0) / ((i + 1).min(win) as f64)).sqrt();
-        }
-        let mut v_rms_list: Vec<f64> = Vec::new();
-        for t in 0..n {
-            if sc.voiced_bool[t] && sc.sigh_sm[t] < 0.2 {
-                let idx = (((t as f64 + 0.5) * sc.fpz * SR_F64).trunc() as usize).min(big_n - 1);
-                v_rms_list.push(rms_arr[idx]);
+            let mut v_rms_list: Vec<f64> = Vec::new();
+            for t in 0..n {
+                if sc.voiced_bool[t] && sc.sigh_sm[t] < 0.2 {
+                    let idx = (((t as f64 + 0.5) * sc.fpz * SR_F64).trunc() as usize).min(big_n - 1);
+                    v_rms_list.push(rms_arr[idx]);
+                }
             }
-        }
-        v_rms_list.sort_by(|a, b| a.total_cmp(b));
-        let ref_rms = if !v_rms_list.is_empty() {
-            v_rms_list[((v_rms_list.len() as f64 * 0.65).floor()) as usize]
-        } else {
-            0.1
-        };
-        let mut g_sm = 1.0_f64;
-        let inv_step = 1.0 / (sc.fpz * SR_F64);
-        for i in 0..big_n {
-            let f_idx = (((i as f64) * inv_step).floor() as usize).min(n - 1);
-            let active = ((sc.vo_sm[f_idx] + 0.85 * sc.fric_sm[f_idx]).min(1.0)
-                * (1.0 - 0.72 * sc.sigh_sm[f_idx])) as f64;
-            let ratio = (ref_rms / (rms_arr[i] + 0.24 * ref_rms)).clamp(0.76, 1.65);
-            let target_g = 1.0 + 0.26 * active * (ratio - 1.0);
-            g_sm = 0.9985 * g_sm + 0.0015 * target_g;
-            raw_out[i] *= g_sm as f32;
+            v_rms_list.sort_by(|a, b| a.total_cmp(b));
+            let ref_rms = if !v_rms_list.is_empty() {
+                v_rms_list[((v_rms_list.len() as f64 * 0.65).floor()) as usize]
+            } else {
+                0.1
+            };
+            let mut g_sm = 1.0_f64;
+            let inv_step = 1.0 / (sc.fpz * SR_F64);
+            for i in 0..big_n {
+                let f_idx = (((i as f64) * inv_step).floor() as usize).min(n - 1);
+                let active = ((sc.vo_sm[f_idx] + 0.85 * sc.fric_sm[f_idx]).min(1.0)
+                    * (1.0 - 0.72 * sc.sigh_sm[f_idx])) as f64;
+                let ratio = (ref_rms / (rms_arr[i] + 0.24 * ref_rms)).clamp(0.76, 1.65);
+                let target_g = 1.0 + agc_depth * active * (ratio - 1.0);
+                g_sm = 0.9985 * g_sm + 0.0015 * target_g;
+                raw_out[i] *= g_sm as f32;
+            }
         }
     }
 
