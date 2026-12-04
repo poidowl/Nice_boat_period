@@ -123,8 +123,10 @@ impl VoiceBank {
 /// Per-utterance voice override on top of a speaker's VoiceBank options (manzai: tok/s of the
 /// line → speaking speed and pitch). `speed` > 1 speaks faster: KudaOptions.rate is a duration
 /// multiplier, so it becomes `base_rate / speed`. `hz_scale` multiplies the base pitch (and a
-/// flat pitch, if one is set). The bank and `voices.json` are not touched.
-pub fn apply_voice_override(opts: &mut KudaOptions, speed: f64, hz_scale: f64) {
+/// flat pitch, if one is set); `breath_scale` multiplies the aspiration noise (`asp`, `asp_mid`).
+/// KudaOptions has no single "breathiness" knob; aspiration is the closest. The bank and
+/// `voices.json` are not touched.
+pub fn apply_voice_override(opts: &mut KudaOptions, speed: f64, hz_scale: f64, breath_scale: f64) {
     let p = opts.preset.defaults();
     if speed.is_finite() && speed > 0.0 {
         let base = opts.rate.unwrap_or(p.rate);
@@ -136,6 +138,10 @@ pub fn apply_voice_override(opts: &mut KudaOptions, speed: f64, hz_scale: f64) {
         if let Some(f) = opts.flat_hz {
             opts.flat_hz = Some(f * hz_scale);
         }
+    }
+    if breath_scale.is_finite() && breath_scale > 0.0 {
+        opts.asp = Some(opts.asp.unwrap_or(p.asp) * breath_scale);
+        opts.asp_mid = Some(opts.asp_mid.unwrap_or(p.asp_mid) * breath_scale);
     }
 }
 
@@ -694,18 +700,21 @@ mod tests {
         let base = default_speaker_options("ロボアンカ");
         let p = base.preset.defaults();
         let (r0, h0) = (base.rate.unwrap_or(p.rate), base.hz.unwrap_or(p.hz));
+        let a0 = base.asp.unwrap_or(p.asp);
         let mut fast = base.clone();
-        apply_voice_override(&mut fast, 1.25, 1.1);
+        apply_voice_override(&mut fast, 1.25, 1.1, 1.4);
         assert!((fast.rate.unwrap() - r0 / 1.25).abs() < 1e-9);
         assert!((fast.hz.unwrap() - h0 * 1.1).abs() < 1e-9);
+        assert!((fast.asp.unwrap() - a0 * 1.4).abs() < 1e-9);
         let mut same = base.clone();
-        apply_voice_override(&mut same, 1.0, 1.0);
+        apply_voice_override(&mut same, 1.0, 1.0, 1.0);
         assert!((same.rate.unwrap() - r0).abs() < 1e-9 && (same.hz.unwrap() - h0).abs() < 1e-9);
+        assert!((same.asp.unwrap() - a0).abs() < 1e-9);
         // Faster speech is shorter audio.
         let text = "ボクは、きょうも、げんきです";
         let slow_opts = {
             let mut o = base.clone();
-            apply_voice_override(&mut o, 0.8, 0.9);
+            apply_voice_override(&mut o, 0.8, 0.9, 1.0);
             o
         };
         let a = synth_utterance_timed(text, &fast, &[]).expect("fast");
