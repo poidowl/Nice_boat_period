@@ -40,7 +40,11 @@ def _font_path() -> str | None:
     import os
     for p in (
         "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
         "/System/Library/Fonts/ヒラギノ角ゴシック W6.ttc",
+        "/System/Library/Fonts/Hiragino Sans W6.ttc",
+        "/System/Library/Fonts/Hiragino Sans GB W6.ttc",
+        "/Library/Fonts/Arial Unicode.ttf",
     ):
         if os.path.exists(p):
             return p
@@ -61,19 +65,20 @@ def render_pil_bar(rows: list[tuple[str, str, bool, str]]) -> bytes | None:
     cap_font = ImageFont.truetype(path, 11)
     n = max(1, len(rows))
     col_w = BAR_W / n
-    for i, (name, model, on, detail) in enumerate(rows):
-        col = (237, 242, 247) if on else (148, 163, 184)
-        mark = "\u25cf" if on else "\u25cb"
-        head = f"{name} {mark}"
+    # White glyphs only; Rust tints each column and draws the on/off mark in the left 18px inset.
+    white = (255, 255, 255)
+    inset = 18
+    for i, (name, model, _on, detail) in enumerate(rows):
         cap = bar_caption(model, detail)
-        x0 = i * col_w
-        hw = d.textlength(head, font=name_font)
-        hx = round(x0 + (col_w - hw) / 2)
-        d.text((hx, 4), head, font=name_font, fill=col)
+        x0 = i * col_w + inset
+        room = col_w - inset
+        hw = d.textlength(name, font=name_font)
+        hx = round(x0 + (room - hw) / 2)
+        d.text((hx, 4), name, font=name_font, fill=white)
         if cap:
             cw = d.textlength(cap, font=cap_font)
-            cx = round(x0 + (col_w - cw) / 2)
-            d.text((cx, 26), cap, font=cap_font, fill=col)
+            cx = round(x0 + (room - cw) / 2)
+            d.text((cx, 26), cap, font=cap_font, fill=white)
     return f"P6\n{BAR_W} {BAR_H}\n255\n".encode() + img.tobytes()
 
 
@@ -301,11 +306,13 @@ def render_pil_manzai(rows, path, Image, ImageDraw, ImageFont) -> bytes:
 def render(rows: list[tuple[str, str, bool, str]]) -> bytes:
     import shutil
 
+    # Pillow first: typography is cached in Rust and must not take ~1s of osascript
+    # on a cache miss. AppKit is only the fallback when no CJK font is available.
+    out = render_pil_bar(rows)
+    if out is not None:
+        return out
     if shutil.which("osascript") is None:
-        out = render_pil_bar(rows)
-        if out is not None:
-            return out
-        raise RuntimeError("no C.B. renderer (need osascript or Pillow+Noto CJK)")
+        raise RuntimeError("no C.B. renderer (need Pillow+CJK font or osascript)")
     payload = "\n".join(f"{name}\t{model}\t{1 if on else 0}\t{detail}" for name, model, on, detail in rows)
     jxa = r"""
 ObjC.import('Foundation');
@@ -342,22 +349,21 @@ $.NSBezierPath.fillRect({x:0, y:0, width:W, height:H});
 const n = Math.max(1, rows.length);
 const colW = W / n;
 rows.forEach(function(r, i) {
-  const col = r.on
-    ? $.NSColor.colorWithRedGreenBlueAlpha(237/255, 242/255, 247/255, 1)
-    : $.NSColor.colorWithRedGreenBlueAlpha(148/255, 163/255, 184/255, 1);
-  const mark = r.on ? '\u25cf' : '\u25cb';
-  const head = r.name + ' ' + mark;
+  const col = $.NSColor.colorWithRedGreenBlueAlpha(1, 1, 1, 1);
   const cap = caption(r.model, r.detail);
-  const x0 = i * colW;
-  const hx = Math.round(x0 + (colW - widthOf(head, font)) / 2);
+  const inset = 18;
+  const x0 = i * colW + inset;
+  const room = colW - inset;
+  const hx = Math.round(x0 + (room - widthOf(r.name, font)) / 2);
   const attrs = {NSFont: font, NSForegroundColor: col};
-  $.NSAttributedString.alloc.initWithStringAttributes(head, attrs).drawAtPoint({x: hx, y: 22});
+  $.NSAttributedString.alloc.initWithStringAttributes(r.name, attrs).drawAtPoint({x: hx, y: 22});
   if (cap) {
     const cattrs = {NSFont: small, NSForegroundColor: col};
-    const cx = Math.round(x0 + (colW - widthOf(cap, small)) / 2);
+    const cx = Math.round(x0 + (room - widthOf(cap, small)) / 2);
     $.NSAttributedString.alloc.initWithStringAttributes(cap, cattrs).drawAtPoint({x: cx, y: 6});
   }
 });
+
 img.unlockFocus;
 const tiff = img.TIFFRepresentation;
 const rep = $.NSBitmapImageRep.imageRepWithData(tiff);
