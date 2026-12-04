@@ -1662,7 +1662,7 @@ fn synth_utterance(
 ) -> Result<Utterance, String> {
     let mut opts = voices.options_for_with_gene(speaker, &cue.gene_spec);
     if let Some(v) = voice_override {
-        mini_bunshinkyoku::kuda::apply_voice_override(&mut opts, v.rate, v.hz_scale);
+        mini_bunshinkyoku::kuda::apply_voice_override(&mut opts, v.rate, v.hz_scale, v.breath_scale);
     }
     let timed = synth_utterance_timed(spoken_kana, &opts, beep_readings)?;
     let sr = timed.sr;
