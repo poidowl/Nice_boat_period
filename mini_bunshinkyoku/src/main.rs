@@ -2982,6 +2982,39 @@ fn main() {
                 }
             }
         }
+        // Self-portrait (T-38): code lines from the left column go through the fuse inside `poll`. A trip is a
+        // NICE_BOAT exactly like a spoken line. Cheap when idle (one stat per 200 ms).
+        if let Some(reason) = mini_bunshinkyoku::selfportrait::poll(&cfg.work_dir, Instant::now()).nice_boat {
+            if engine.current_mode().0 != AirState::NiceBoat {
+                eprintln!("[fuse] EMERGENCY NICE_BOAT (self-portrait): {}", reason);
+                manzai_gate.ack_cleared_for_nice_boat(
+                    pending
+                        .iter()
+                        .map(|(_, _, _, _, m)| m.manzai_seq)
+                        .chain(in_flight_logs.values().map(|item| item.meta.manzai_seq)),
+                    &reason,
+                );
+                pending.clear();
+                in_flight_logs.clear();
+                engine.trigger_nice_boat(&reason);
+                scene_seq = scene_seq.saturating_add(1);
+                let sid = append_air_log(
+                    &cfg.work_dir,
+                    scene_seq,
+                    0,
+                    "selfportrait",
+                    AirState::NiceBoat,
+                    "",
+                    &reason,
+                    &UtteranceMeta::default(),
+                    &[],
+                    &SceneCue::default(),
+                    engine.last_motion_pct(),
+                );
+                write_state_json(&cfg.work_dir, AirState::NiceBoat, &sid, "", "", &reason);
+                let _ = yosouya_tx.try_send(());
+            }
+        }
         let sleep_ms = if cfg.realtime { 25 } else { 4 };
         thread::sleep(Duration::from_millis(sleep_ms));
     }
