@@ -2160,8 +2160,11 @@ pub const CB_PC_MODEL: &str = "Qwen4-35B-A3B UD-Q4_K_XL";
 pub const CB_PC_SPEC: &str = "RAM 32GB + GeForce 4060";
 pub const CB_MAC_MODEL: &str = "Qwen4-35B-A3B UD-Q3_K_XL";
 pub const CB_MAC_SPEC: &str = "M6 Mac mini 32GB";
-/// Height of the manzai C.B. picture (two 100 px comedian entries + a 72 px MC entry).
-pub const CB_MANZAI_H: i32 = 272;
+/// Max height of the manzai C.B. picture: the renderer picks the largest type that fits (MANZAI_MAX_H
+/// in scripts/render_cb_pgm.py). P found the 272 px block too small to read, so during manzai it may
+/// run down over the left thinking column (to y 548, above the M1 meter at 570); the block paints the
+/// side fill under itself so thinking text does not show through.
+pub const CB_MANZAI_H: i32 = 548;
 
 /// `CB_MANZAI=0` at start keeps the plain lineup even while manzai runs.
 fn cb_manzai_env_allows() -> bool {
@@ -2414,6 +2417,10 @@ fn draw_cb_lineup(buf: &mut [u8], speaker: &str, model: &str) {
 
 fn draw_cb_rows(buf: &mut [u8], rows: &[CbRow]) {
     if let Some(overlay) = cb_picture(rows) {
+        if rows.iter().any(|r| !r.line2.is_empty()) {
+            // Manzai block reaches into the thinking column: cover it so the two never overlap.
+            fill_rect(buf, CB_LINEUP_X, CB_LINEUP_Y, overlay.width as i32, overlay.height as i32, SIDE_FILL, 255);
+        }
         // Top-left corner. 32pt (down to 22pt), two or three lines per entry, so it can be read.
         blit_keyed(buf, &overlay, CB_LINEUP_X, CB_LINEUP_Y);
         return;
@@ -3103,7 +3110,7 @@ mod tests {
         }
         assert!(ink > 40, "manzai C.B. block is drawn, ink={ink}");
         assert!(max_y < CB_LINEUP_Y + CB_MANZAI_H, "block ink bottom {max_y}");
-        assert!(CB_LINEUP_Y + CB_MANZAI_H <= THINK_COLS[0].2, "block must end above the left thinking column");
+        assert!(CB_LINEUP_Y + CB_MANZAI_H <= LEFT_THINK_BOTTOM, "block must end above the M1 meter");
         assert!(max_x < CROP_CENTRE_X - CROP_HALF_W, "block must stay left of the vertical crop, x={max_x}");
     }
 
