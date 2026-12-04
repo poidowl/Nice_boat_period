@@ -2,6 +2,7 @@
 //! dynamic `voices.json` preset loader (for seamless JS-to-Rust parameter tuning),
 //! and strongly-typed mora-span beep range resolver.
 
+mod carbon;
 pub mod rng;
 pub mod score;
 pub mod synth;
@@ -42,7 +43,7 @@ impl VoiceBank {
                     .remove(&speaker)
                     .unwrap_or_else(|| default_speaker_options(&speaker));
                 apply_voice_json_fields(&mut base, &obj_str);
-                migrate_legacy_nukumi_kawaii_template(&speaker, &mut base);
+                migrate_legacy_nukumi_template(&speaker, &mut base);
                 overrides.insert(speaker, base);
             }
         }
@@ -54,7 +55,7 @@ impl VoiceBank {
         for (speaker, obj_str) in split_top_level_json_objects(raw) {
             let mut base = default_speaker_options(&speaker);
             apply_voice_json_fields(&mut base, &obj_str);
-            migrate_legacy_nukumi_kawaii_template(&speaker, &mut base);
+            migrate_legacy_nukumi_template(&speaker, &mut base);
             overrides.insert(speaker, base);
         }
         Self { overrides }
@@ -746,28 +747,25 @@ fn apply_voice_json_fields(opts: &mut KudaOptions, obj: &str) {
     }
 }
 
-/// If a local untracked `work/voices.json` still carries the byte-for-byte unedited v0.1.3
-/// `voices.json.example` boilerplate for `ぬくみ` (`kawaii` + default numbers), upgrade it to `Clear`
-/// so stale local template copies cannot silently revert `ぬくみ` back to `kawaii`.
-fn migrate_legacy_nukumi_kawaii_template(speaker: &str, opts: &mut KudaOptions) {
+/// Follow the current Carbon source settings when a local copy still uses old stock values.
+fn migrate_legacy_nukumi_template(speaker: &str, opts: &mut KudaOptions) {
     let eq = |a: Option<f64>, b: f64| a.map(|v| (v - b).abs() < 1e-9).unwrap_or(false);
-    if speaker.contains("ぬくみ")
-        && opts.preset == KudaPreset::Kawaii
-        && opts.flat_hz.is_none()
-        && eq(opts.hz, 296.0)
-        && eq(opts.smile, 0.54)
-        && eq(opts.rd_base, 1.40)
-        && eq(opts.rd_tail, 2.14)
-        && eq(opts.scoop, 1.54)
-        && eq(opts.asp, 0.044)
-        && eq(opts.asp_mid, 0.178)
-        && eq(opts.rate, 1.00)
+    let old_kawaii = opts.preset == KudaPreset::Kawaii
+        && eq(opts.rd_base, 1.40) && eq(opts.rd_tail, 2.14)
+        && eq(opts.asp, 0.044) && eq(opts.asp_mid, 0.178);
+    let old_clear = opts.preset == KudaPreset::Clear
+        && eq(opts.rd_base, 1.24) && eq(opts.rd_tail, 1.92)
+        && eq(opts.asp, 0.030) && eq(opts.asp_mid, 0.090);
+    if speaker.contains("ぬくみ") && (old_kawaii || old_clear)
+        && opts.flat_hz.is_none() && eq(opts.hz, 296.0) && eq(opts.smile, 0.54)
+        && eq(opts.scoop, 1.54) && eq(opts.rate, 1.00)
     {
         opts.preset = KudaPreset::Clear;
-        opts.rd_base = Some(1.24);
-        opts.rd_tail = Some(1.92);
-        opts.asp = Some(0.030);
-        opts.asp_mid = Some(0.090);
+        let p = KudaPreset::Clear.defaults();
+        opts.rd_base = Some(p.rd_base);
+        opts.rd_tail = Some(p.rd_tail);
+        opts.asp = Some(p.asp);
+        opts.asp_mid = Some(p.asp_mid);
     }
 }
 
@@ -892,10 +890,10 @@ mod tests {
         let bank = VoiceBank::load_optional(&ex_path);
         let nukumi_ex = bank.options_for("ぬくみ");
         assert_eq!(nukumi_ex.preset, KudaPreset::Clear);
-        assert_eq!(nukumi_ex.rd_base, Some(1.24));
-        assert_eq!(nukumi_ex.rd_tail, Some(1.92));
-        assert_eq!(nukumi_ex.asp, Some(0.030));
-        assert_eq!(nukumi_ex.asp_mid, Some(0.090));
+        assert_eq!(nukumi_ex.rd_base, Some(1.36));
+        assert_eq!(nukumi_ex.rd_tail, Some(2.02));
+        assert_eq!(nukumi_ex.asp, Some(0.024));
+        assert_eq!(nukumi_ex.asp_mid, Some(0.068));
         assert_eq!(nukumi_ex.voice_attack_ms, Some(74.0));
 
         // Stale v0.1.3 `work/voices.json` copied earlier from old `voices.json.example` must NOT
@@ -915,21 +913,20 @@ mod tests {
         }"#;
         let migrated = VoiceBank::from_json_str(stale_v013).options_for("ぬくみ");
         assert_eq!(migrated.preset, KudaPreset::Clear);
-        assert_eq!(migrated.rd_base, Some(1.24));
-        assert_eq!(migrated.asp_mid, Some(0.090));
+        assert_eq!(migrated.rd_base, Some(1.36));
+        assert_eq!(migrated.asp_mid, Some(0.068));
 
-        // Same duration as tokiko Carbon r3 `node kuda.mjs --preset clear --sr 24000 --seed 42`
-        // (115,920 samples). RMS is the leveled Carbon clear, not the v0.1.4 allpass/AGC voice.
+        // tokiko main d5af5a7, Carbon, seed 42, 24 kHz: 116400 samples, RMS 0.08096.
         let phrase = "きょうは、がっこうで、ちゃっかり、じゅんびして、がんばるよ！";
         let raw_out = synth_kuda(phrase, &nukumi_def);
-        assert_eq!(raw_out.samples.len(), 115_920);
-        assert_eq!(raw_out.wav.len(), 231_884);
+        assert_eq!(raw_out.samples.len(), 116_400);
+        assert_eq!(raw_out.wav.len(), 232_844);
         assert!(raw_out.samples.iter().all(|x| x.is_finite()));
         let rms = (raw_out.samples.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>()
             / (raw_out.samples.len() as f64))
             .sqrt();
         assert!(
-            (0.068..=0.076).contains(&rms),
+            (0.077..=0.085).contains(&rms),
             "unexpected clear preset RMS: {rms}"
         );
 

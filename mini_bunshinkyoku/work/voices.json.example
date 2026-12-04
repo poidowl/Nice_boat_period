@@ -1,48 +1,48 @@
 {
   "ぬくみ": {
-    "preset": "clear",
-    "hz": 296.0,
+    "preset": "Carbon",
+    "hz": 296,
     "smile": 0.54,
-    "rdBase": 1.24,
-    "rdTail": 1.92,
+    "rdBase": 1.36,
+    "rdTail": 2.02,
     "scoop": 1.54,
-    "asp": 0.030,
-    "aspMid": 0.090,
+    "asp": 0.024,
+    "aspMid": 0.068,
     "voiceAttackMs": 74,
-    "rate": 1.00
+    "rate": 1
   },
   "ロボアンカ": {
     "preset": "genki",
-    "flatHz": 136.0,
+    "flatHz": 136,
     "smile": 0.34,
     "rdBase": 1.92,
     "rdTail": 2.68,
-    "scoop": 1.20,
+    "scoop": 1.2,
     "asp": 0.135,
-    "aspMid": 0.420,
+    "aspMid": 0.42,
     "rate": 0.96
   },
   "デ量": {
     "preset": "clear",
     "flatHz": null,
-    "hz": 168.0,
+    "hz": 168,
     "smile": 0.28,
     "rdBase": 1.36,
     "rdTail": 2.05,
     "scoop": 1.05,
-    "asp": 0.030,
-    "aspMid": 0.080,
+    "asp": 0.03,
+    "aspMid": 0.08,
     "rate": 0.94
   },
   "司会": {
-    "preset": "clear",
-    "hz": 216.0,
-    "smile": 0.48,
-    "rdBase": 1.40,
-    "rdTail": 2.10,
-    "scoop": 1.30,
-    "asp": 0.040,
-    "aspMid": 0.110,
-    "rate": 1.04
+    "preset": "Carbon",
+    "hz": 333.3,
+    "smile": 0.68,
+    "rdBase": 1.24,
+    "rdTail": 1.92,
+    "scoop": 1.3,
+    "asp": 0.04,
+    "aspMid": 0.1,
+    "rate": 1.15
   }
 }
