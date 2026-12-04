@@ -20,11 +20,19 @@
   rotate                … 毎ラウンド入れ替え。
   fixed                 … --boke で固定。
 
+お題（manzai_topics.py）:
+  手書きの TOPICS ＋ LLM に出してもらった在庫（上限 300）から引く。引いた履歴と在庫は
+  <work>/manzai_topics_state.json に残る（立ち上げ直しても同じお題が続けて出ない）。在庫が減ると、
+  ラウンドの頭で Mac（落ちていれば PC）に新しいお題を頼む（別スレッド・時間切れあり・失敗したら固定リストだけ）。
+  LLM が出したお題の紹介行は kind=llm で流す（禁止語に当たったら NICE_BOAT。Python 側では禁止語を検査しない）。
+  止める: --no-topic-gen / MANZAI_TOPIC_GEN=0 / <work>/manzai_topic_gen.off
+
 止め方: <work>/manzai.off（Rust 側も止まる）、または Ctrl-C。
 """
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import os
 import random
@@ -40,6 +48,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import manzai_comments as cm  # noqa: E402
 import manzai_guard as guard  # noqa: E402
 import manzai_mc as mc  # noqa: E402
+import manzai_topics as tp  # noqa: E402
 
 KEYS = ("robo", "maru3")
 SPEAKER = mc.CHAR  # 芸名（configure で差し替わる同じ dict）
@@ -751,6 +760,9 @@ class Show:
         self.round = 0
         self.meas: dict = {}
         self.topics_used: list[str] = []
+        self.topic_src = "fixed"
+        self._topic_gen_thread: threading.Thread | None = None
+        self._topic_gen_next_ms = 0
         self.last_seq: list[int] = []
         self.round_stats: dict = {}
         self.inflight: dict[int, tuple[str, str | None, str]] = {}
@@ -769,6 +781,10 @@ class Show:
                 print(f"voice config ignored: {e}", file=sys.stderr)
         self.voice = VoiceMap(vcfg, args.voice_mode, on=not args.no_voice_map)
         self.recent: dict[str, list[dict]] = {k: [] for k in KEYS}  # 直近の行の指標（意外さ・作り直し）
+        self.topic_pool = tp.TopicPool(self.work, TOPICS, cap=args.topic_stock_cap, window=args.topic_window,
+                                       window_hours=args.topic_window_hours)
+        self.log("topic_state", path=str(self.topic_pool.path), loaded=self.topic_pool.loaded,
+                 error=self.topic_pool.load_error, gen=bool(args.topic_gen))
 
     def beat(self, force: bool = False) -> None:
         """--inject のとき、「いま漫才が回っている」の合図ファイルを更新する（5秒に1回まで）。
@@ -1180,10 +1196,71 @@ class Show:
         return fastest_ttft_tsukkomi(self.meas)
 
     def draw_topic(self) -> str:
-        pool = [t for t in TOPICS if t not in self.topics_used[-12:]] or TOPICS
-        t = random.choice(pool)
+        """固定リスト＋生成した在庫から、直近に出ていないお題を引く（履歴は <work> に保存）。出どころは self.topic_src。"""
+        t, src, info = self.topic_pool.draw(now_ms())
+        self.topic_src = src
         self.topics_used.append(t)
+        self.log("topic_draw", topic=t, source=src, **info)
         return t
+
+    # -- お題の在庫を増やす（ラウンドをふさがない: 別スレッド・時間切れ・失敗したら固定リストだけ）
+    def _topic_brain(self) -> Brain | None:
+        """お題を頼む台。既定は速い Mac（落ちていれば PC）。--topic-gen-machine で固定できる。"""
+        order = {"mac": ["maru3"], "pc": ["robo"]}.get(self.a.topic_gen_machine, ["maru3", "robo"])
+        for k in order:
+            if k not in self.down:
+                return self.brains[k]
+        return None
+
+    def maybe_grow_topics(self) -> bool:
+        """在庫（まだ出てないお題）が少なければ、バックグラウンドで足す。ラウンドごとに最大1回。始めたら True。"""
+        a = self.a
+        if not a.topic_gen or (self.work / "manzai_topic_gen.off").exists():
+            return False
+        th = self._topic_gen_thread
+        if th is not None and th.is_alive():
+            return False
+        if now_ms() < self._topic_gen_next_ms:
+            return False
+        if self.topic_pool.unused_stock() >= a.topic_gen_low:
+            return False
+        brain = self._topic_brain()
+        if brain is None:
+            return False
+        th = threading.Thread(target=self.grow_topics, args=(brain,), daemon=True)
+        self._topic_gen_thread = th
+        th.start()
+        return True
+
+    def grow_topics(self, brain: Brain) -> int:
+        """お題の一括生成を1回。形式（1行1個・長さ・文字・非JIS漢字・重複）だけ見て在庫に足す。
+        禁止語は見ない（読み上げ行を kind=llm にして M1 の見張りに任せる）。"""
+        a = self.a
+        t0 = time.monotonic()
+        added, why, err, got = 0, {}, "", 0
+        try:
+            b = copy.copy(brain)           # このスレッド用に、時間切れだけ短くした同じ台
+            b.timeout = float(a.topic_gen_timeout)
+            pool = self.topic_pool
+            avoid = pool.recent_topics(24) + pool.sample_stock(16)
+            system, user = tp.build_prompt(a.topic_gen_batch, random.sample(TOPICS, 8), avoid,
+                                           random.choice(tp.CATEGORY_HINTS))
+            r = b.chat(system, user, max_tokens=max(160, a.topic_gen_batch * 24), temperature=1.0,
+                       presence_penalty=0.6)
+            topics, why = tp.parse_topics(r["text"], pool.known_keys())
+            got = len(topics)
+            added = pool.add_stock(topics, brain.label, now_ms())
+        except LlmError as e:
+            err = str(e)[:120]
+        except Exception as e:  # noqa: BLE001  生成の失敗でループを止めない
+            err = f"{type(e).__name__}: {e}"[:120]
+        ms = int((time.monotonic() - t0) * 1000)
+        # 失敗・空振りのあとはしばらく頼まない（落ちている台を毎ラウンド叩かない）
+        self._topic_gen_next_ms = now_ms() + (0 if added else 180_000)
+        self.log("topic_gen", added=added, parsed=got, rejected=why, machine=brain.label, ms=ms,
+                 stock=self.topic_pool.stock_size(), unused=self.topic_pool.unused_stock(),
+                 ok=not err, err=err)
+        return added
 
     def one_round(self, combo: dict | None) -> None:
         self.round += 1
@@ -1203,11 +1280,18 @@ class Show:
         if viewer_topic:
             topic = viewer_topic
             self.topics_used.append(topic)
+            self.topic_pool.record_viewer(topic, now_ms())
+            self.topic_src = "viewer"
+            self.log("topic_draw", topic=topic, source="viewer")
             self.log("inject_topic", topic=topic)
             self.say_mc(mc.round_intro_viewer(self.round, topic, boke, tsk), topic, kind="llm")
         else:
             topic = self.draw_topic()
-            self.say_mc(mc.round_intro(self.round, topic, boke, tsk), topic)
+            # 固定リストのお題は従来どおり（kind=mc）。LLM が出したお題は外部由来の文字列なので kind=llm
+            # （禁止語に当たったら NICE_BOAT。Python 側では禁止語を検査しない）。
+            self.say_mc(mc.round_intro(self.round, topic, boke, tsk), topic,
+                        kind="llm" if self.topic_src == "gen" else "mc")
+        self.maybe_grow_topics()  # 足りなければ裏で頼む（ラウンドは待たない。1ラウンドに最大1回）
         self.round_voice(topic)
         extra = ""
         if comments:
@@ -1346,6 +1430,23 @@ def build_args(argv=None):
                    help="声の真ん中・普段の値・幅などの JSON（VOICE_DEFAULTS に上書き）")
     p.add_argument("--no-voice-note", dest="voice_note", action="store_false",
                    help="ラウンドの頭に司会が声の調子に触れない")
+    p.add_argument("--no-topic-gen", dest="topic_gen", action="store_false",
+                   default=e("MANZAI_TOPIC_GEN", "1").strip().lower() not in ("0", "off", "false", "no"),
+                   help="お題の自動生成をしない（固定リストだけ。履歴の保存は続く）。<work>/manzai_topic_gen.off でも止まる")
+    p.add_argument("--topic-gen-machine", choices=("auto", "mac", "pc"), default=e("MANZAI_TOPIC_GEN_MACHINE", "auto"),
+                   help="お題を頼む台。auto＝Mac を先に（落ちていれば PC）")
+    p.add_argument("--topic-gen-batch", type=int, default=int(e("MANZAI_TOPIC_GEN_BATCH", "20")),
+                   help="1回に頼むお題の数")
+    p.add_argument("--topic-gen-low", type=int, default=int(e("MANZAI_TOPIC_GEN_LOW", "15")),
+                   help="まだ出てない在庫がこれより少なくなったら頼む")
+    p.add_argument("--topic-gen-timeout", type=float, default=float(e("MANZAI_TOPIC_GEN_TIMEOUT", "20")),
+                   help="お題の生成の時間切れ（秒）。切れたら固定リスト＋今ある在庫で続ける")
+    p.add_argument("--topic-stock-cap", type=int, default=int(e("MANZAI_TOPIC_STOCK_CAP", "300")),
+                   help="生成したお題の在庫の上限（手書きの固定リストは数えず、常に残る）")
+    p.add_argument("--topic-window", type=int, default=int(e("MANZAI_TOPIC_WINDOW", "40")),
+                   help="直近この回数に出たお題は引かない（プールが小さければ、いちばん長く出てないものから）")
+    p.add_argument("--topic-window-hours", type=float, default=float(e("MANZAI_TOPIC_WINDOW_HOURS", "6")),
+                   help="この時間（時間）以内に出たお題は引かない")
     p.add_argument("--inject", action="store_true", default=e("MANZAI_INJECT", "0") in ("1", "on", "true"),
                    help="視聴者コメ拾い: <work>/manzai_inject/ のコメントを司会が拾い（お題：〇〇 は次のお題に）、"
                         "<work>/manzai_inject_alive を更新して yt_now_bridge にコメントを回してもらう（既定オフ）")
