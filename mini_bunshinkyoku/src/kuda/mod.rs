@@ -153,17 +153,20 @@ pub fn default_speaker_options(speaker: &str) -> KudaOptions {
         seed: 42,
         ..KudaOptions::default()
     };
-    if speaker.contains(crate::roles::MC_NAME) {
-        // 司会 (着替えぬくみ): between ぬくみ (clear, ~296 Hz) and ロボアンカ (flat 136 Hz).
-        opts.preset = KudaPreset::Amae;
+    if speaker.contains(crate::roles::MC_NAME) || speaker == "着替えぬくみ" {
+        // 司会 (着替えぬくみ): mid pitch between ぬくみ (Clear, ~296 Hz) and ロボアンカ (flat 136 Hz).
+        // Articulation is Carbon Clear (not Amae/kawaii): otherwise the mid pitch sits under a
+        // 2.3 kHz mucosal cap, room_scale 1.0 and the v0.1.4 allpass+AGC, and sounds muffled.
+        // Pitch and scoop stay as they were, so it is still a different person from ぬくみ.
+        opts.preset = KudaPreset::Clear;
         opts.hz = Some(216.0);
         opts.smile = Some(0.48);
-        opts.rd_base = Some(1.40);
-        opts.rd_tail = Some(2.10);
+        opts.rd_base = Some(1.24);
+        opts.rd_tail = Some(1.92);
         opts.scoop = Some(1.30);
-        opts.asp = Some(0.040);
-        opts.asp_mid = Some(0.110);
-        opts.rate = Some(1.04);
+        opts.asp = Some(0.030);
+        opts.asp_mid = Some(0.090);
+        opts.rate = Some(1.00);
     } else if speaker.contains("ロボ") {
         opts.preset = KudaPreset::Genki;
         opts.flat_hz = Some(136.0);
@@ -881,6 +884,97 @@ mod tests {
         assert_eq!(clear.voice_attack_ms, Some(40.0));
         assert_eq!(clear.agc_depth, Some(0.1));
         assert_eq!(clear.sync_asp, Some(false));
+    }
+
+    #[test]
+    fn mc_defaults_and_example_use_clear_at_mid_pitch() {
+        let mc = default_speaker_options("司会");
+        assert_eq!(mc.preset, KudaPreset::Clear, "司会 default must not stay on Amae");
+        assert_eq!(mc.hz, Some(216.0));
+        assert_eq!(mc.smile, Some(0.48));
+        assert_eq!(mc.rd_base, Some(1.24));
+        assert_eq!(mc.rd_tail, Some(1.92));
+        assert_eq!(mc.scoop, Some(1.30));
+        assert_eq!(mc.asp, Some(0.030));
+        assert_eq!(mc.asp_mid, Some(0.090));
+        assert_eq!(mc.rate, Some(1.00));
+        assert_eq!(default_speaker_options("着替えぬくみ").preset, KudaPreset::Clear);
+        assert_eq!(default_speaker_options("着替えぬくみ").hz, Some(216.0));
+
+        let ex_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("work/voices.json.example");
+        let bank = VoiceBank::load_optional(&ex_path);
+        let ex = bank.options_for("司会");
+        assert_eq!(ex.preset, KudaPreset::Clear);
+        assert_eq!(ex.hz, Some(216.0));
+        assert_eq!(ex.rd_base, Some(1.24));
+        assert_eq!(ex.asp, Some(0.030));
+        assert_eq!(ex.asp_mid, Some(0.090));
+        assert_eq!(ex.rate, Some(1.00));
+
+        // Personas are untouched: ぬくみ stays Clear at 296 Hz, ロボ stays Genki at flat 136 Hz.
+        let nukumi = default_speaker_options("ぬくみ");
+        assert_eq!(nukumi.preset, KudaPreset::Clear);
+        assert_eq!(nukumi.hz.or(Some(nukumi.preset.defaults().hz)), Some(296.0));
+        let robo = default_speaker_options("ロボアンカ");
+        assert_eq!(robo.preset, KudaPreset::Genki);
+        assert_eq!(robo.flat_hz, Some(136.0));
+        assert_eq!(robo.asp, Some(0.135));
+        let nukumi_ex = bank.options_for("ぬくみ");
+        let robo_ex = bank.options_for("ロボアンカ");
+        assert_eq!(nukumi_ex.preset, KudaPreset::Clear);
+        assert_eq!(robo_ex.preset, KudaPreset::Genki);
+        assert_eq!(robo_ex.flat_hz, Some(136.0));
+    }
+
+    /// Writes before/after MC lines as WAV when `MC_VOICE_PREVIEW_DIR` is set (offline preview only).
+    #[test]
+    fn dump_mc_voice_preview() {
+        let Ok(dir) = std::env::var("MC_VOICE_PREVIEW_DIR") else { return };
+        use crate::audio::encode_wav_mono16;
+        use crate::fuse::split_display_kana_tts;
+        let lines = [
+            ("round_intro", "第3回、お題は「回転寿司」。ボケはMac、ツッコミはPCです。"),
+            ("opening", "はいどうも、司会の着替えぬくみです。今日はローカルLLM二台に、漫才をしてもらいます。"),
+        ];
+        let before = {
+            let mut o = default_speaker_options("司会");
+            // The on-air / pre-change 司会: Clear mid-pitch (from voices.json.example since #51)
+            // still used the older breathier source and slower rate. Rebuild that exactly.
+            o.preset = KudaPreset::Clear;
+            o.hz = Some(216.0);
+            o.smile = Some(0.48);
+            o.rd_base = Some(1.40);
+            o.rd_tail = Some(2.10);
+            o.scoop = Some(1.30);
+            o.asp = Some(0.040);
+            o.asp_mid = Some(0.110);
+            o.rate = Some(1.04);
+            o
+        };
+        // Also the code default from before this change (Amae), in case live work/voices.json was missing.
+        let amae = {
+            let mut o = KudaOptions { sr_out: SAMPLE_RATE, seed: 42, ..KudaOptions::default() };
+            o.preset = KudaPreset::Amae;
+            o.hz = Some(216.0);
+            o.smile = Some(0.48);
+            o.rd_base = Some(1.40);
+            o.rd_tail = Some(2.10);
+            o.scoop = Some(1.30);
+            o.asp = Some(0.040);
+            o.asp_mid = Some(0.110);
+            o.rate = Some(1.04);
+            o
+        };
+        let after = default_speaker_options("司会");
+        let _ = std::fs::create_dir_all(&dir);
+        for (name, text) in lines {
+            let tts = split_display_kana_tts(text).2;
+            for (tag, opts) in [("before", &before), ("before_amae", &amae), ("after", &after)] {
+                let timed = synth_utterance_timed(&tts, opts, &[]).expect(tag);
+                let path = std::path::Path::new(&dir).join(format!("{name}_{tag}.wav"));
+                std::fs::write(&path, encode_wav_mono16(timed.sr, &timed.pcm)).unwrap();
+            }
+        }
     }
 
     #[test]

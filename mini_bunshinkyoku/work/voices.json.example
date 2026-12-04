@@ -38,11 +38,11 @@
     "preset": "clear",
     "hz": 216.0,
     "smile": 0.48,
-    "rdBase": 1.40,
-    "rdTail": 2.10,
+    "rdBase": 1.24,
+    "rdTail": 1.92,
     "scoop": 1.30,
-    "asp": 0.040,
-    "aspMid": 0.110,
-    "rate": 1.04
+    "asp": 0.030,
+    "aspMid": 0.090,
+    "rate": 1.00
   }
 }
