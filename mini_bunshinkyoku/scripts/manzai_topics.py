@@ -46,6 +46,23 @@ CATEGORY_HINTS = [
     "道具と工具", "喫茶店と食堂", "冠婚葬祭", "趣味の道具", "冬の暮らし", "夏の暮らし", "ゲームセンター",
 ]
 
+# P の指示（2026-12-04）: お題は「最新テクノロジー」寄りに煽る。生成のたびに TECH_RATE の確率でこちらから選ぶ。
+# 英字・数字はお題に使えないので、ヒントもかな・漢字で書く（AI→人工知能 など）。
+TECH_HINTS = [
+    "最新テクノロジー", "人工知能とロボット", "スマホと最新ガジェット", "自動運転と未来の乗り物",
+    "仮想空間とゲーム機", "宇宙開発とロケット", "家庭の最新家電", "ネット通販と配達ドローン",
+    "キャッシュレス決済", "スマート家電と音声アシスタント",
+]
+TECH_RATE = 0.5
+
+
+def pick_hint(rng=None, tech_rate: float = TECH_RATE) -> str:
+    """お題生成のジャンルのヒントを1つ選ぶ。tech_rate の確率で最新テクノロジー系から。"""
+    r = rng or random
+    if r.random() < tech_rate:
+        return r.choice(TECH_HINTS)
+    return r.choice(CATEGORY_HINTS)
+
 
 def _key(s: str) -> str:
     return unicodedata.normalize("NFKC", s).strip()

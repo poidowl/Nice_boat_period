@@ -1324,7 +1324,7 @@ class Show:
             pool = self.topic_pool
             avoid = pool.recent_topics(24) + pool.sample_stock(16)
             system, user = tp.build_prompt(a.topic_gen_batch, random.sample(TOPICS, 8), avoid,
-                                           random.choice(tp.CATEGORY_HINTS))
+                                           tp.pick_hint())
             r = b.chat(system, user, max_tokens=max(160, a.topic_gen_batch * 24), temperature=1.0,
                        presence_penalty=0.6)
             topics, why = tp.parse_topics(r["text"], pool.known_keys())
