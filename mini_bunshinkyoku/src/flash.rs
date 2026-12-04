@@ -123,7 +123,7 @@ fn spoken_morae(clause: &str) -> usize {
     parse_moras(clause).iter().filter(|m| m.as_str() != "、").count()
 }
 
-fn time_at_fraction(frac: f64, mora_starts_ms: &[u32], total_ms: u32) -> u32 {
+pub fn time_at_fraction(frac: f64, mora_starts_ms: &[u32], total_ms: u32) -> u32 {
     if mora_starts_ms.is_empty() {
         return (frac.clamp(0.0, 1.0) * total_ms as f64) as u32;
     }
