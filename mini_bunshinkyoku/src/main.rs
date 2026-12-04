@@ -410,6 +410,8 @@ struct UtteranceMeta {
     manzai_voice: Option<mini_bunshinkyoku::manzai::VoiceOverride>,
     /// Chinese starts at this fraction of a manzai line → gong + panda there. None = no Chinese.
     manzai_zh_start: Option<f64>,
+    /// Model id (with quant) for the Mac/PC subtitle credit; empty = none (司会, or unknown).
+    manzai_model: String,
 }
 
 impl UtteranceMeta {
@@ -430,6 +432,7 @@ impl UtteranceMeta {
             manzai_brain: String::new(),
             manzai_voice: None,
             manzai_zh_start: None,
+            manzai_model: String::new(),
         }
     }
 }
@@ -1752,6 +1755,7 @@ fn synth_utterance(
     voice_override: Option<mini_bunshinkyoku::manzai::VoiceOverride>,
     zh_start: Option<f64>,
     en_flash_text: &str,
+    sub_model: &str,
 ) -> Result<Utterance, String> {
     let mut opts = voices.options_for_with_gene(speaker, &cue.gene_spec);
     if let Some(v) = voice_override {
@@ -1814,11 +1818,12 @@ fn synth_utterance(
             &english_line,
             &chunks[..h.chunk_idx],
             sr,
+            sub_model,
         );
         if frames.len() != h.chunk_idx {
             return None;
         }
-        frames.extend(render_hold_frames(scripts_dir, work_dir, speaker, state, h, sr)?);
+        frames.extend(render_hold_frames(scripts_dir, work_dir, speaker, state, h, sr, sub_model)?);
         Some(frames)
     });
     let flash_frames = match held_frames {
@@ -1832,10 +1837,11 @@ fn synth_utterance(
             &english_line,
             &chunks,
             sr,
+            sub_model,
         ),
     };
     let overlay = if flash_frames.is_empty() {
-        render_static_subtitle(scripts_dir, work_dir, speaker, subtitle, state)
+        render_static_subtitle(scripts_dir, work_dir, speaker, subtitle, state, sub_model)
     } else {
         None
     };
@@ -1863,6 +1869,13 @@ fn synth_utterance(
     })
 }
 
+fn push_sub_model(cmd: &mut Command, speaker: &str, model: &str) {
+    let m = model.trim();
+    if matches!(speaker, "Mac" | "PC") && !m.is_empty() {
+        cmd.arg("--model").arg(m);
+    }
+}
+
 fn render_flash_frames(
     scripts_dir: &Path,
     work_dir: &Path,
@@ -1872,6 +1885,7 @@ fn render_flash_frames(
     english: &str,
     chunks: &[flash::FlashChunk],
     sr: u32,
+    sub_model: &str,
 ) -> Vec<FlashFrame> {
     if chunks.is_empty() {
         return Vec::new();
@@ -1886,6 +1900,7 @@ fn render_flash_frames(
         .arg("--flash")
         .arg(&dir)
         .args([speaker, state.as_str(), note, english]);
+    push_sub_model(&mut cmd, speaker, sub_model);
     for c in chunks {
         cmd.arg(&c.text);
     }
@@ -1977,6 +1992,7 @@ fn render_hold_frames(
     state: AirState,
     hold: &flash::ZhHold,
     sr: u32,
+    sub_model: &str,
 ) -> Option<Vec<FlashFrame>> {
     let dir = work_dir.join("flash_hold");
     let _ = fs::remove_dir_all(&dir);
@@ -1986,6 +2002,7 @@ fn render_hold_frames(
         .arg("--hold")
         .arg(&dir)
         .args([speaker, state.as_str(), hold.text.as_str()]);
+    push_sub_model(&mut cmd, speaker, sub_model);
     for st in &hold.steps {
         cmd.arg(st.shown.to_string());
     }
@@ -2015,13 +2032,15 @@ fn render_static_subtitle(
     speaker: &str,
     subtitle: &str,
     state: AirState,
+    sub_model: &str,
 ) -> Option<Arc<SubtitleOverlay>> {
     let ppm_path = work_dir.join("tmp_sub.ppm");
-    let _ = Command::new("python3")
-        .arg(scripts_dir.join("render_sub_pgm.py"))
+    let mut cmd = Command::new("python3");
+    cmd.arg(scripts_dir.join("render_sub_pgm.py"))
         .args([speaker, subtitle, state.as_str()])
-        .arg(&ppm_path)
-        .status();
+        .arg(&ppm_path);
+    push_sub_model(&mut cmd, speaker, sub_model);
+    let _ = cmd.status();
     fs::read(&ppm_path)
         .ok()
         .and_then(|b| SubtitleOverlay::from_pnm_bytes(&b))
@@ -2695,6 +2714,7 @@ fn main() {
                         meta.manzai_brain = ml.brain.clone();
                         meta.manzai_zh_start = ml.zh_start;
                         meta.manzai_en = ml.en.clone();
+                        meta.manzai_model = ml.model.clone();
                         mini_bunshinkyoku::stage::cb_manzai_note(
                             &ml.role,
                             &ml.speaker,
@@ -2907,6 +2927,7 @@ fn main() {
                                 meta.manzai_voice,
                                 meta.manzai_zh_start,
                                 &meta.manzai_en,
+                                &meta.manzai_model,
                             ) {
                                 Ok(mut utt) => {
                                     utt.script_id = meta.script_id.clone();
@@ -3120,7 +3141,7 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
         let scripts = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts");
-        let frames = render_hold_frames(&scripts, &tmp, "ロボアンカ", AirState::Live, &hold, sr);
+        let frames = render_hold_frames(&scripts, &tmp, "ロボアンカ", AirState::Live, &hold, sr, "");
         let _ = fs::remove_dir_all(&tmp);
         let Some(frames) = frames else {
             eprintln!("skipped: render_sub_pgm.py --hold needs Pillow and a CJK font here");

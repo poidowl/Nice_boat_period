@@ -600,13 +600,12 @@ pub fn label_width(name: &str) -> i32 {
         .sum()
 }
 
-/// Top of the subtitle band, in ぬくみ-box coordinates (0 = top of the 420x570 box).
+/// Top of the outfit-name caption, just under the JST clock (y 2..34).
 ///
-/// The face and mouth sit in the upper half (mouth below y≈200, face ends around y 290).
-/// ぬくみ's hands and the paper occupy roughly y 450..570. The band sits on the hands
-/// (it may overlap them) and stays clear of the face and mouth.
-pub const LABEL_BAND_Y_IN_BOX: i32 = 508;
-pub const LABEL_BAND_H: i32 = 48;
+/// The band is in the right column, right-aligned with the clock, and stays above
+/// the right thinking strip and clear of ぬくみ's face and mouth (box y 150..430).
+pub const LABEL_Y: i32 = 36;
+pub const LABEL_BAND_H: i32 = 32;
 /// Bake baseline inside each 24px glyph cell (`scripts/bake_outfit_glyphs.py`).
 pub const GLYPH_BASELINE: i32 = 20;
 
@@ -639,7 +638,7 @@ fn draw_glyph(buf: &mut [u8], i: usize, x: i32, y: i32, c: [u8; 3], a_scale: u8)
     }
 }
 
-/// Draws a prominent subtitle-style caption of the outfit name over ぬくみ's hands.
+/// Draws a prominent caption of the outfit name just under the JST clock.
 /// A solid dark band plus a dark outline around white type, clamped to x 851..1271.
 /// Returns the band rectangle `(x, y, w, h)` in screen pixels, or `None` if empty.
 pub fn draw_outfit_name(
@@ -659,9 +658,10 @@ pub fn draw_outfit_name(
     if band_w <= 0 {
         return None;
     }
-    let band_y = box_y + LABEL_BAND_Y_IN_BOX;
+    let _ = box_y; // horizontal clamp still uses the ぬくみ column; y is under the clock.
+    let band_y = LABEL_Y;
     let band_h = LABEL_BAND_H;
-    // Solid caption band first, so the type stays readable over any shirt or hands.
+    // Solid caption band first, so the type stays readable over the side column.
     for yy in 0..band_h {
         for xx in 0..band_w {
             blend_px(buf, band_x + xx, band_y + yy, LABEL_BAND, LABEL_BAND_A);
@@ -998,7 +998,7 @@ mod tests {
     }
 
     #[test]
-    fn label_sits_on_the_hands_as_a_subtitle_band() {
+    fn label_sits_just_under_the_clock() {
         let mut buf = vec![40u8; WIDTH * HEIGHT * 3];
         let name = "ギンガムチェック";
         let (x, y, w, h) = draw_outfit_name(
@@ -1010,11 +1010,10 @@ mod tests {
         .unwrap();
         assert!(x >= crate::rust_nukumi::BOX_X);
         assert!(x + w <= crate::rust_nukumi::BOX_X + 420);
-        assert!(
-            y >= crate::rust_nukumi::BOX_Y + 450,
-            "must sit on the hands, not the collar, got y={y}"
-        );
-        assert!(y + h <= crate::rust_nukumi::BOX_Y + 570);
+        assert_eq!(y, LABEL_Y, "must sit just under the clock, got y={y}");
+        assert_eq!(h, LABEL_BAND_H);
+        assert!(y + h <= 72, "must end above the right thinking strip");
+        assert!(y + h <= crate::rust_nukumi::BOX_Y, "must stay above ぬくみ");
         // White type on the dark band should actually paint something in that rectangle.
         let mut lit = 0u32;
         let mut dark = 0u32;

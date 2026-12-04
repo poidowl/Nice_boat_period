@@ -2077,7 +2077,7 @@ fn sample_bilinear(src: &[u8], x: f32, y: f32) -> [u8; 3] {
     out
 }
 /// The C.B. lineup sits in the top-left corner (the stream admin screen hides the top of the
-/// frame from the operator, and the bottom-left now carries the M1 meter).
+/// frame from the operator). The M1 meter sits in the right column, over ぬくみ.
 pub const CB_LINEUP_X: i32 = 12;
 pub const CB_LINEUP_Y: i32 = 0;
 /// Height of the picture drawn by `scripts/render_cb_pgm.py`.
@@ -2092,15 +2092,15 @@ pub const LLM_PANEL_H: i32 = 110;
 pub const BADGE_X: i32 = 12;
 pub const BADGE_Y: i32 = LLM_PANEL_Y + LLM_PANEL_H + 6; // 338
 pub const BADGE_H: i32 = 32;
-/// Bottom of the left thinking column; the M1 meter starts at y 570.
+/// Bottom of the left thinking column (the left side below this is kept clear).
 const LEFT_THINK_BOTTOM: i32 = 560;
 /// (x0, x1, y0, y1) of each thinking column. The left one starts below the badge;
-/// the right one sits in the gap between the JST clock (ends y 34) and Rust ぬくみ (y 150),
-/// so the text never crosses her face. Keep in step with `COLUMNS` in
-/// `scripts/render_thinking_pgm.py`.
+/// the right one sits in the gap between the outfit-name caption (under the JST clock,
+/// ends y 68) and Rust ぬくみ (y 150), so the text never crosses her face or the caption.
+/// Keep in step with `COLUMNS` in `scripts/render_thinking_pgm.py`.
 const THINK_COLS: [(i32, i32, i32, i32); 2] = [
     (24, 413, BADGE_Y + BADGE_H + 8, LEFT_THINK_BOTTOM), // 378..560
-    (866, 1256, 40, 146),
+    (866, 1256, 72, 146),
 ];
 
 const SIDE_FILL: [u8; 3] = [8, 10, 18];
@@ -2914,7 +2914,8 @@ mod tests {
         assert!(!colors_near([217, 119, 3], amber, 2));
     }
 
-    /// Left-column HUD: C.B. lineup, the LLM panel under it, and the M1 meter at the bottom.
+    /// Left-column HUD: C.B. lineup (short or manzai block), the LLM panel, and the badge.
+    /// The M1 meter no longer lives here.
     fn left_column_hud(x: usize, y: usize) -> bool {
         let left = x < (CROP_CENTRE_X - CROP_HALF_W) as usize;
         if !left {
@@ -2923,8 +2924,7 @@ mod tests {
         let in_box = |x0: i32, y0: i32, w: i32, h: i32| {
             (x0 as usize..(x0 + w) as usize).contains(&x) && (y0 as usize..(y0 + h) as usize).contains(&y)
         };
-        y >= 500
-            || in_box(CB_LINEUP_X, CB_LINEUP_Y, 416, CB_LINEUP_H)
+        in_box(CB_LINEUP_X, CB_LINEUP_Y, 416, CB_MANZAI_H)
             || in_box(LLM_PANEL_X, LLM_PANEL_Y, LLM_PANEL_W, LLM_PANEL_H)
             || in_box(BADGE_X, BADGE_Y, 252, BADGE_H)
     }
@@ -3101,6 +3101,10 @@ mod tests {
         assert!(x1 <= WIDTH as i32);
         assert!(y0 >= 36, "right thinking overlaps the clock: y0={y0}");
         assert!(
+            y0 >= crate::nukumi_outfit::LABEL_Y + crate::nukumi_outfit::LABEL_BAND_H,
+            "right thinking overlaps the outfit caption: y0={y0}"
+        );
+        assert!(
             y1 <= BOX_Y,
             "right thinking ({y0}..{y1}) must end at or above Rust ぬくみ (y {BOX_Y})"
         );
@@ -3187,7 +3191,7 @@ mod tests {
         }
         assert!(ink > 40, "manzai C.B. block is drawn, ink={ink}");
         assert!(max_y < CB_LINEUP_Y + CB_MANZAI_H, "block ink bottom {max_y}");
-        assert!(CB_LINEUP_Y + CB_MANZAI_H <= LEFT_THINK_BOTTOM, "block must end above the M1 meter");
+        assert!(CB_LINEUP_Y + CB_MANZAI_H <= LEFT_THINK_BOTTOM, "block must end above the left gap");
         assert!(max_x < CROP_CENTRE_X - CROP_HALF_W, "block must stay left of the vertical crop, x={max_x}");
     }
 
