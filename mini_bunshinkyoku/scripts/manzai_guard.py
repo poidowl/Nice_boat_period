@@ -243,6 +243,23 @@ def reject_reason(line: str, recent: list[str], prev_other: str | None,
     return None
 
 
+# src/fuse.rs の BEEP_WORDS（落とし前 / シノギ / カチコミ(殴り込み) / スジを通す）の表示側の写し。
+# 片仮名は平仮名にそろえて数える。しのぎ は「ワシのぎょく…」のように語の境目でも並ぶので、
+# fuse.rs と同じく「わ」の直後と、ゃゅょ の直前は数えない。
+_BEEP_RE = re.compile(
+    r"おとしまえ|落とし前|おとし前|(?<!わ)しのぎ(?![ゃゅょ])|かちこみ|殴り込み|(?:すじ|筋)を(?:通|とお)"
+)
+
+
+def _kata_to_hira(s: str) -> str:
+    return "".join(chr(ord(c) - 0x60) if "ァ" <= c <= "ヶ" else c for c in s)
+
+
+def beep_count(text: str) -> int:
+    """一行に入っているピー音の言葉の数（fuse.rs の count_beep_occurrences の表示側。2つ以上は流さない）。"""
+    return len(_BEEP_RE.findall(_kata_to_hira(norm(text))))
+
+
 def rut_score(lines: list[str], window: int = 16) -> float:
     """直近の行の distinct-4gram 比（1.0 = 全部新しい、低いほどループ気味）。"""
     tail = lines[-window:]

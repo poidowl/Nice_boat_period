@@ -346,6 +346,20 @@ fn build_shadow_index(text: &str) -> (Vec<char>, Vec<(usize, usize)>) {
     (shadow_chars, byte_spans)
 }
 
+/// `しのぎ` is short enough to appear by accident inside other words. The one that actually aired was the
+/// maru3 first person: ワシ + の + ぎょく… (`ワシの玉将` = わしのぎょくしょう) hides し・の・ぎ across the
+/// ワシ / の / ぎょ boundary. Real シノギ never follows `わ` (that would be ワシノギ) and is never followed by a
+/// small ゃゅょ (`ぎょ` is a different mora, so kuda could never splice it → `beep_splice_miss:しのぎ`).
+/// Only the short シノギ stem needs this; the other BEEP needles are long enough to be unambiguous.
+fn straddles_word_boundary(shadow: &[char], idx: usize, n_len: usize, label: &str) -> bool {
+    if label != "シノギ" {
+        return false;
+    }
+    let after_wa = idx > 0 && shadow[idx - 1] == 'わ';
+    let small_ya = matches!(shadow.get(idx + n_len), Some('ゃ' | 'ゅ' | 'ょ'));
+    after_wa || small_ya
+}
+
 fn scan_beep_spans(text: &str, allowed_labels: Option<&[&'static str]>) -> Vec<BeepSpan> {
     if text.is_empty() {
         return Vec::new();
@@ -375,6 +389,11 @@ fn scan_beep_spans(text: &str, allowed_labels: Option<&[&'static str]>) -> Vec<B
                 && best.map_or(true, |(b_len, _, _)| n_len > b_len)
             {
                 best = Some((n_len, label, reading));
+            }
+        }
+        if let Some((n_len, _, _)) = best {
+            if straddles_word_boundary(&shadow_chars, idx, n_len, best.map_or("", |b| b.1)) {
+                best = None;
             }
         }
         if let Some((n_len, label, reading)) = best {
@@ -811,6 +830,44 @@ mod tests {
                 }
                 other => panic!("expected GateOutcome::Speak for {}, got {:?}", raw, other),
             }
+        }
+    }
+
+    /// 2026-12-04 round 16 regression: 「ワシの玉将は…」 is read わしのぎょくしょう, whose kana contains
+    /// し・の・ぎ across the ワシ / の / ぎょく boundary. That is not シノギ: the BEEP fired, kuda could not find
+    /// the mora sequence しのぎ (the spoken mora is ぎょ), and the whole line was dropped as
+    /// `tts:beep_splice_miss:しのぎ`.
+    #[test]
+    fn washi_no_gyoku_is_not_a_shinogi_false_positive() {
+        let raw = "ワシの玉将は金庫より固い金でできてはるからな｜わしのぎょくしょうはきんこよりかたいきんでできてはるからな";
+        match inspect_event("Mac", raw, InputSource::Skit) {
+            GateOutcome::Speak { state, beep_labels, beep_readings, .. } => {
+                assert_eq!(state, AirState::Live);
+                assert!(beep_labels.is_empty() && beep_readings.is_empty());
+            }
+            other => panic!("expected Live Speak, got {:?}", other),
+        }
+        // ワシ + の + ぎ… with a plain ぎ (義理 / 技) used to splice a bogus beep over し・の・ぎ.
+        for (disp, kana) in [("ワシの義理や", "わしのぎりや"), ("ワシの技を見ろ", "わしのわざをみろ"), ("ワシの技や", "わしのぎや")] {
+            let raw = format!("{}｜{}", disp, kana);
+            assert_eq!(count_beep_occurrences(&raw), 0, "{}", raw);
+            assert!(
+                matches!(inspect_event("Mac", &raw, InputSource::Skit), GateOutcome::Speak { state: AirState::Live, .. }),
+                "{}",
+                raw
+            );
+        }
+        // Real シノギ stays a BEEP, including right after ワシの and when ぎ is followed by a vowel kana.
+        for raw in ["ワシのシノギは回転寿司や｜わしのしのぎはかいてんずしや", "シノギの話や｜しのぎのはなしや", "ワシのシノギ｜わしのしのぎ"] {
+            match inspect_event("Mac", raw, InputSource::Skit) {
+                GateOutcome::Speak { state, beep_labels, beep_readings, .. } => {
+                    assert_eq!(state, AirState::Beep, "{}", raw);
+                    assert_eq!(beep_labels, vec!["シノギ"]);
+                    assert_eq!(beep_readings, vec!["しのぎ"]);
+                }
+                other => panic!("expected Beep Speak for {}, got {:?}", raw, other),
+            }
+            assert_eq!(count_beep_occurrences(raw), 1, "{}", raw);
         }
     }
 
