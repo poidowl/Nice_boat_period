@@ -2370,12 +2370,11 @@ fn render_cb_overlay(rows: &[CbRow]) -> Option<SubtitleOverlay> {
     let script = cb_script_path()?;
     let mut payload = String::new();
     for r in rows {
+        // Highlight is composited in Rust; the typography spawn must not depend on it.
         payload.push_str(&r.name);
         payload.push('\t');
         payload.push_str(&r.line1);
-        payload.push('\t');
-        payload.push(if r.on { '1' } else { '0' });
-        payload.push('\t');
+        payload.push_str("\t0\t");
         payload.push_str(&r.line2);
         payload.push('\n');
     }
@@ -2401,33 +2400,75 @@ fn render_cb_overlay(rows: &[CbRow]) -> Option<SubtitleOverlay> {
 
 struct CbPic {
     key: String,
-    overlay: std::sync::Arc<SubtitleOverlay>,
+    kind: CbPicKind,
+}
+
+enum CbPicKind {
+    Ready(std::sync::Arc<SubtitleOverlay>),
+    Failed,
 }
 
 static CB_PIC: std::sync::OnceLock<std::sync::Mutex<Option<CbPic>>> = std::sync::OnceLock::new();
+fn cb_spawns_map() -> &'static std::sync::Mutex<std::collections::HashMap<String, u32>> {
+    static MAP: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, u32>>> =
+        std::sync::OnceLock::new();
+    MAP.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Visible typography only: names + short captions. Highlight (`on`) and the raw
+/// machine-spec line are left out so a tick or speaker change does not respawn
+/// python / osascript.
+fn cb_visible_key(rows: &[CbRow]) -> String {
+    rows.iter()
+        .map(|r| format!("{}\t{}", r.name, cb_bar_caption(&r.line1)))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn cb_picture_store(key: String, kind: CbPicKind) {
+    let slot = CB_PIC.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(mut guard) = slot.lock() {
+        *guard = Some(CbPic { key, kind });
+    }
+}
 
 fn cb_picture(rows: &[CbRow]) -> Option<std::sync::Arc<SubtitleOverlay>> {
-    let key = rows
-        .iter()
-        .map(|r| format!("{}\t{}\t{}\t{}", r.name, r.line1, r.line2, r.on))
-        .collect::<Vec<_>>()
-        .join("\n");
+    let key = cb_visible_key(rows);
     let slot = CB_PIC.get_or_init(|| std::sync::Mutex::new(None));
     if let Ok(guard) = slot.lock() {
         if let Some(pic) = guard.as_ref() {
             if pic.key == key {
-                return Some(std::sync::Arc::clone(&pic.overlay));
+                return match &pic.kind {
+                    CbPicKind::Ready(overlay) => Some(std::sync::Arc::clone(overlay)),
+                    CbPicKind::Failed => None,
+                };
             }
         }
     }
-    let overlay = std::sync::Arc::new(render_cb_overlay(rows)?);
-    if let Ok(mut guard) = slot.lock() {
-        *guard = Some(CbPic {
-            key,
-            overlay: std::sync::Arc::clone(&overlay),
-        });
+    if let Ok(mut map) = cb_spawns_map().lock() {
+        *map.entry(key.clone()).or_insert(0) += 1;
     }
-    Some(overlay)
+    match render_cb_overlay(rows) {
+        Some(overlay) => {
+            let overlay = std::sync::Arc::new(overlay);
+            cb_picture_store(key, CbPicKind::Ready(std::sync::Arc::clone(&overlay)));
+            Some(overlay)
+        }
+        None => {
+            cb_picture_store(key, CbPicKind::Failed);
+            None
+        }
+    }
+}
+
+
+#[cfg(test)]
+fn cb_spawns_for(key: &str) -> u32 {
+    cb_spawns_map()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(key).copied())
+        .unwrap_or(0)
 }
 
 /// Top of the English flash subtitle plate. It sits just under the LIVE / theme pills (y 18..50) and above the actors.
@@ -2466,7 +2507,32 @@ fn blit_keyed(buf: &mut [u8], overlay: &SubtitleOverlay, x0: i32, y0: i32) {
     }
 }
 
-/// The rows to draw now: the manzai lineup while manzai lines are fresh, else the plain lineup.
+/// Blit one column of a white-on-black typography overlay, tinted to `color`.
+fn blit_keyed_tinted_col(
+    buf: &mut [u8],
+    overlay: &SubtitleOverlay,
+    dest_x: i32,
+    dest_y: i32,
+    col_x: i32,
+    col_w: i32,
+    color: [u8; 3],
+) {
+    let x_min = col_x.max(0) as usize;
+    let x_max = (col_x + col_w).max(0) as usize;
+    for y in 0..overlay.height {
+        for x in 0..overlay.width {
+            if x < x_min || x >= x_max {
+                continue;
+            }
+            let s = (y * overlay.width + x) * 3;
+            let a = overlay.rgb[s].max(overlay.rgb[s + 1]).max(overlay.rgb[s + 2]);
+            if a > 8 {
+                blend_px(buf, dest_x + x as i32, dest_y + y as i32, color, a);
+            }
+        }
+    }
+}
+
 fn cb_rows_now(speaker: &str, model: &str) -> Vec<CbRow> {
     if let Some(rows) = cb_manzai_rows(speaker, std::time::Instant::now()) {
         return rows;
@@ -2534,7 +2600,30 @@ fn draw_cb_rows(buf: &mut [u8], rows: &[CbRow]) {
         230,
     );
     if let Some(overlay) = cb_picture(rows) {
-        blit_keyed(buf, &overlay, CB_LINEUP_X, CB_LINEUP_Y);
+        let n = rows.len().max(1) as i32;
+        let col_w = CB_LINEUP_W / n;
+        for (i, r) in rows.iter().enumerate() {
+            let color = if r.on { [237, 242, 247] } else { [148, 163, 184] };
+            let col_x = i as i32 * col_w;
+            blit_keyed_tinted_col(
+                buf,
+                &overlay,
+                CB_LINEUP_X,
+                CB_LINEUP_Y,
+                col_x,
+                col_w,
+                color,
+            );
+            // Small on/off mark at the left of the chip; typography is inset so it stays clear.
+            let cx = CB_LINEUP_X + col_x + 9;
+            let cy = CB_LINEUP_Y + 14;
+            if r.on {
+                fill_circle(buf, cx, cy, 4, color, 255);
+            } else {
+                fill_circle(buf, cx, cy, 4, color, 220);
+                fill_circle(buf, cx, cy, 2, [12, 16, 28], 255);
+            }
+        }
         return;
     }
     // No Japanese renderer: ASCII 5x7 stand-in, three columns, tag + quant.
@@ -2746,6 +2835,72 @@ mod tests {
                 let i = (y * WIDTH + x) * 3;
                 assert_eq!(buf[i..i + 3], SIDE_FILL, "left of crop ({x},{y}) should be empty");
             }
+        }
+    }
+
+    #[test]
+    fn cb_bar_does_not_respawn_when_visible_content_is_unchanged() {
+        // Unique names so a parallel stage test cannot share this typography key.
+        let rows_mac = [
+            CbRow {
+                name: "PC◇cache".into(),
+                tag: "PC".into(),
+                line1: CB_PC_MODEL.into(),
+                line2: CB_PC_SPEC.into(),
+                on: false,
+            },
+            CbRow {
+                name: "Mac◇cache".into(),
+                tag: "MAC".into(),
+                line1: CB_MAC_MODEL.into(),
+                line2: CB_MAC_SPEC.into(),
+                on: true,
+            },
+            CbRow {
+                name: "司会◇cache".into(),
+                tag: "MC".into(),
+                line1: CB_MC_DETAIL.into(),
+                line2: String::new(),
+                on: false,
+            },
+        ];
+        let key = cb_visible_key(&rows_mac);
+        let before = cb_spawns_for(&key);
+        let mut buf = vec![0u8; FRAME_BYTES];
+        draw_cb_rows(&mut buf, &rows_mac);
+        let after_first = cb_spawns_for(&key);
+        draw_cb_rows(&mut buf, &rows_mac);
+        assert_eq!(
+            cb_spawns_for(&key),
+            after_first,
+            "same visible content must not respawn python"
+        );
+        let mut rows_pc = rows_mac.clone();
+        rows_pc[0].on = true;
+        rows_pc[1].on = false;
+        draw_cb_rows(&mut buf, &rows_pc);
+        assert_eq!(
+            cb_spawns_for(&key),
+            after_first,
+            "highlight-only change must not respawn python"
+        );
+        rows_pc[0].line2 = "tok_s 99.9 · changed".into();
+        draw_cb_rows(&mut buf, &rows_pc);
+        assert_eq!(
+            cb_spawns_for(&key),
+            after_first,
+            "spec-only change must not respawn python"
+        );
+        if cb_script_path().is_some() {
+            assert_eq!(after_first, before + 1, "first draw should spawn typography once");
+            rows_pc[0].line1 = "Qwen4-35B-A3B UD-Q5_K_M".into();
+            let key2 = cb_visible_key(&rows_pc);
+            let before2 = cb_spawns_for(&key2);
+            draw_cb_rows(&mut buf, &rows_pc);
+            assert_eq!(cb_spawns_for(&key2), before2 + 1, "a new quant should spawn once more");
+            assert_eq!(cb_spawns_for(&key), after_first, "old key must stay cached");
+        } else {
+            assert_eq!(after_first, before, "no typography script, so no spawn");
         }
     }
 
