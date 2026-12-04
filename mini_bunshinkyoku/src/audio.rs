@@ -110,6 +110,9 @@ pub fn splice_beep_samples(
 /// Length of the synthesized gong (銅鑼) ring, in ms.
 pub const GONG_MS: u32 = 2500;
 
+/// Length of the original (pre-gong-jaan) layer; it is zero-padded to `GONG_MS`.
+const GONG_OLD_MS: u32 = 1_800;
+
 #[inline]
 fn xorshift32(state: &mut u32) -> u32 {
     let mut x = *state;
@@ -125,17 +128,72 @@ fn rand_f32(state: &mut u32) -> f32 {
     (xorshift32(state) as f32) / (u32::MAX as f32)
 }
 
-/// A synthesized gong (銅鑼, the comedy "ジャーン"): a low-body strike plus a delayed
-/// high-band shimmer bloom (Carbon's sound design). Peak-normalized to `amplitude`
-/// (0..0.95 of full scale). Deterministic (fixed-seed xorshift, no RNG state).
-pub fn gong_samples(sample_rate: u32, amplitude: f64) -> Vec<f32> {
+fn normalize_unit_peak(out: &mut [f32]) {
+    let peak = out.iter().fold(0.0_f32, |acc, &x| acc.max(x.abs()));
+    if peak > 1e-6 {
+        let scale = 1.0 / peak;
+        for s in out {
+            *s *= scale;
+        }
+    }
+}
+
+/// Original 1.8s gong (temple-bell-like partials). Peak-normalized to 1.0; not padded.
+fn gong_old_layer(sample_rate: u32) -> Vec<f32> {
     if sample_rate == 0 {
         return Vec::new();
     }
-    let amplitude = amplitude.clamp(0.0, 0.95) as f32;
+    let n = (sample_rate as u64 * GONG_OLD_MS as u64 / 1000) as usize;
+    let sr = sample_rate as f64;
+    // (frequency ratio, level, decay time constant s)
+    const PARTIALS: &[(f64, f64, f64)] = &[
+        (1.00, 1.00, 0.95),
+        (1.52, 0.70, 0.75),
+        (2.00, 0.45, 0.60),
+        (2.41, 0.55, 0.50),
+        (2.94, 0.40, 0.40),
+        (3.56, 0.32, 0.32),
+        (4.21, 0.26, 0.25),
+        (5.43, 0.20, 0.18),
+        (6.79, 0.14, 0.12),
+        (8.12, 0.10, 0.09),
+    ];
+    let f0 = 196.0;
+    let mut out = vec![0f32; n];
+    let mut seed: u32 = 0x2545_F491;
+    let mut lp = 0f64;
+    for (i, o) in out.iter_mut().enumerate() {
+        let t = i as f64 / sr;
+        let attack = (t / 0.004).min(1.0);
+        // pitch sags ~2% over the first 0.4 s (struck metal relaxing)
+        let sag = 1.0 - 0.02 * (1.0 - (-t / 0.4).exp());
+        let mut v = 0.0;
+        for (k, &(ratio, level, tau)) in PARTIALS.iter().enumerate() {
+            let f = f0 * ratio * sag;
+            let beat = 1.0 + 0.35 * (2.0 * PI * (0.9 + 0.37 * k as f64) * t).cos();
+            v += level * (-t / tau).exp() * beat * (2.0 * PI * f * t + k as f64 * 0.7).sin();
+        }
+        // noise strike, low-passed, ~25 ms
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        let white = (seed as f64 / u32::MAX as f64) * 2.0 - 1.0;
+        lp += 0.35 * (white - lp);
+        v += 1.6 * lp * (-t / 0.025).exp();
+        *o = (v * attack) as f32;
+    }
+    normalize_unit_peak(&mut out);
+    out
+}
+
+/// Carbon's 2.5s bloom gong. Peak-normalized to 1.0.
+fn gong_new_layer(sample_rate: u32) -> Vec<f32> {
+    if sample_rate == 0 {
+        return Vec::new();
+    }
     let num_samples = ((sample_rate as u64 * GONG_MS as u64) / 1000) as usize;
-    if num_samples == 0 || amplitude <= 0.0 {
-        return vec![0.0; num_samples];
+    if num_samples == 0 {
+        return Vec::new();
     }
 
     let mut rng: u32 = 0xC046_2026; // 固定seed（毎回完全に同一波形）
@@ -224,7 +282,36 @@ pub fn gong_samples(sample_rate: u32, amplitude: f64) -> Vec<f32> {
         *sample = (body_val * 0.85 + strike_noise + shimmer_val * 0.32) * tail_fade;
     }
 
-    // ピークを amplitude に正規化（mix_gong_samples 側で音割れしない仕様を維持）
+    normalize_unit_peak(&mut out);
+    out
+}
+
+/// Layered gong (P's idea): the original 1.8s synthesis and Carbon's 2.5s bloom,
+/// each peak-normalized, summed start-aligned (old layer zero-padded to `GONG_MS`),
+/// then peak-normalized to `amplitude` (0..0.95 of full scale). Deterministic
+/// (fixed-seed xorshift, no RNG state).
+pub fn gong_samples(sample_rate: u32, amplitude: f64) -> Vec<f32> {
+    if sample_rate == 0 {
+        return Vec::new();
+    }
+    let amplitude = amplitude.clamp(0.0, 0.95) as f32;
+    let num_samples = ((sample_rate as u64 * GONG_MS as u64) / 1000) as usize;
+    if num_samples == 0 || amplitude <= 0.0 {
+        return vec![0.0; num_samples];
+    }
+
+    let old = gong_old_layer(sample_rate);
+    let new = gong_new_layer(sample_rate);
+    let mut out = vec![0.0_f32; num_samples];
+    for (i, s) in out.iter_mut().enumerate() {
+        if i < old.len() {
+            *s += old[i];
+        }
+        if i < new.len() {
+            *s += new[i];
+        }
+    }
+
     let peak = out.iter().fold(0.0_f32, |acc, &x| acc.max(x.abs()));
     if peak > 1e-6 {
         let scale = amplitude / peak;
@@ -232,7 +319,6 @@ pub fn gong_samples(sample_rate: u32, amplitude: f64) -> Vec<f32> {
             *s *= scale;
         }
     }
-
     out
 }
 
