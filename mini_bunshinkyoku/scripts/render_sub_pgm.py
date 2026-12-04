@@ -5,6 +5,17 @@ import os
 import subprocess
 import sys
 
+try:  # 中国語（簡体字・JIS 外の漢字・ハングル）の字を赤＋金縁で出す。判定は漫才ループの見張りと同じ。
+    import manzai_guard as _guard
+except Exception:  # noqa: BLE001 -- 見つからなくても字幕は出す（色が付かないだけ）
+    _guard = None
+
+# 中国語の字: 赤字に金縁（金縁の赤字）。キー合成（明るさ＝透明度）でも赤・金のまま出る明るさにしてある。
+ZH_FILL = (255, 48, 48)
+ZH_EDGE = (255, 205, 64)
+ZH_STROKE = 2
+ZH_MARK_ON, ZH_MARK_OFF = "\ue000", "\ue001"  # JXA（Mac の代替描画）に赤い範囲を渡す印（私用領域）
+
 CARD_W = 386
 PAD = 12
 CARD_H = 148
@@ -26,6 +37,32 @@ def split_subtitle_and_fact_note(subtitle: str) -> tuple[str, str]:
         if t.endswith("時点の実測値です") or t == "LLMあるある、数値の捏造です":
             return head.strip(), t
     return subtitle, ""
+
+
+def zh_flags(s: str) -> list:
+    if _guard is None:
+        return [False] * len(s)
+    try:
+        return _guard.zh_flags(s)
+    except Exception:  # noqa: BLE001
+        return [False] * len(s)
+
+
+def zh_runs(s: str) -> list:
+    """s を (文字列, 中国語か) の連続区間に分ける。"""
+    flags = zh_flags(s)
+    out: list = []
+    for ch, f in zip(s, flags):
+        if out and out[-1][1] == f:
+            out[-1][0] += ch
+        else:
+            out.append([ch, f])
+    return [(t, f) for t, f in out]
+
+
+def mark_zh(s: str) -> str:
+    """中国語の区間を ZH_MARK_ON / ZH_MARK_OFF で囲む（JXA 用）。"""
+    return "".join(f"{ZH_MARK_ON}{t}{ZH_MARK_OFF}" if f else t for t, f in zh_runs(s))
 
 
 def _break_point(buf: str, max_chars: int) -> int:
@@ -126,17 +163,37 @@ def render_with_pillow(speaker: str, subtitle: str, state: str, out_ppm: str, en
     for row_idx, line in enumerate(wrapped):
         y = base_y + row_idx * row_step
         parts = line.split("■■■")
+        # 中国語の字は赤＋金縁（縁の分、幅を少し足す）。位置は行全体の判定を部分に切って使う。
+        line_flags = zh_flags(line)
+        part_runs = []
+        off = 0
+        for part in parts:
+            runs, k = [], off
+            for ch in part:
+                f = line_flags[k]
+                k += 1
+                if runs and runs[-1][1] == f:
+                    runs[-1] = (runs[-1][0] + ch, f)
+                else:
+                    runs.append((ch, f))
+            part_runs.append(runs)
+            off += len(part) + 3  # "■■■" の3文字
+        def run_w(t, f):
+            return int(draw.textlength(t, font=sub_font)) + (2 * ZH_STROKE if f else 0)
         widths = []
-        for idx, part in enumerate(parts):
-            if part:
-                widths.append(int(draw.textlength(part, font=sub_font)))
+        for idx, runs in enumerate(part_runs):
+            widths.extend(run_w(t, f) for t, f in runs)
             if idx + 1 < len(parts):
                 widths.append(int(draw.textlength("■■■", font=sub_font)) + 16)
         x = center_x(sum(widths))
         for idx, part in enumerate(parts):
-            if part:
-                draw.text((x, y), part, font=sub_font, fill=(248, 250, 252))
-                x += int(draw.textlength(part, font=sub_font))
+            for t, f in part_runs[idx]:
+                if f:
+                    draw.text((x + ZH_STROKE, y), t, font=sub_font, fill=ZH_FILL,
+                              stroke_width=ZH_STROKE, stroke_fill=ZH_EDGE)
+                else:
+                    draw.text((x, y), t, font=sub_font, fill=(248, 250, 252))
+                x += run_w(t, f)
             if idx + 1 < len(parts):
                 mask_tok = "■■■"
                 mw = int(draw.textlength(mask_tok, font=sub_font))
@@ -188,7 +245,8 @@ $.NSColor.blackColor.setFill;
 $.NSBezierPath.fillRect($.NSMakeRect(0, 0, W, H));
 const isBeep = (st === 'BEEP');
 const spkFont = $.NSFont.boldSystemFontOfSize(hasNote ? 21 : 22);
-const subSize = isBig ? fitFlashSize(sub, (en && en.length > 0) ? 36 : 48) : 24;
+const subPlain = sub.replace(/[\uE000\uE001]/g, '');
+const subSize = isBig ? fitFlashSize(subPlain, (en && en.length > 0) ? 36 : 48) : 24;
 const subFont = $.NSFont.boldSystemFontOfSize(subSize);
 const noteFont = $.NSFont.boldSystemFontOfSize(20);
 const spkCol = isBeep
@@ -211,9 +269,39 @@ function fitFlashSize(s, cap) {
 }
 $.NSString.stringWithString(spk + badgeLabel).drawAtPointWithAttributes($.NSMakePoint(cx(widthOf(spk + badgeLabel, d1)), hasNote ? 114 : 108), d1);
 const d2 = $({'NSFont': subFont, 'NSColor': subCol});
+// 中国語の区間（\uE000 … \uE001 で囲んである）は赤字に金縁: 金色を8方向にずらして描いてから、赤を重ねる。
+const dGold = $({'NSFont': subFont, 'NSColor': $.NSColor.colorWithCalibratedRedGreenBlueAlpha(1.0, 0.80, 0.25, 1.0)});
+const dRed = $({'NSFont': subFont, 'NSColor': $.NSColor.colorWithCalibratedRedGreenBlueAlpha(1.0, 0.19, 0.19, 1.0)});
+function runsOf(ln) {
+  const out = [];
+  let cur = '';
+  let red = false;
+  Array.from(ln).forEach((ch) => {
+    if (ch === '\uE000') { if (cur) out.push([cur, false]); cur = ''; red = true; }
+    else if (ch === '\uE001') { if (cur) out.push([cur, true]); cur = ''; red = false; }
+    else { cur += ch; }
+  });
+  if (cur) out.push([cur, red]);
+  return out;
+}
 sub.split('\n').forEach((ln, i) => {
   const y = isBig ? H - 44 - 1.2 * subSize : 74 - 25 * i;
-  $.NSString.stringWithString(ln).drawAtPointWithAttributes($.NSMakePoint(cx(widthOf(ln, d2)), y), d2);
+  const runs = runsOf(ln);
+  let total = 0;
+  runs.forEach((r) => { total += widthOf(r[0], d2) + (r[1] ? 4 : 0); });
+  let x = cx(total);
+  runs.forEach((r) => {
+    const str = $.NSString.stringWithString(r[0]);
+    if (r[1]) {
+      [[-2, 0], [2, 0], [0, -2], [0, 2], [-2, -2], [2, 2], [-2, 2], [2, -2]].forEach((o) => {
+        str.drawAtPointWithAttributes($.NSMakePoint(x + 2 + o[0], y + o[1]), dGold);
+      });
+      str.drawAtPointWithAttributes($.NSMakePoint(x + 2, y), dRed);
+    } else {
+      str.drawAtPointWithAttributes($.NSMakePoint(x, y), d2);
+    }
+    x += widthOf(r[0], d2) + (r[1] ? 4 : 0);
+  });
 });
 if (en && en.length > 0) {
   const enFont = $.NSFont.systemFontOfSize(16);
@@ -233,12 +321,23 @@ $.NSGraphicsContext.restoreGraphicsState;
 const png = rep.representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $.NSDictionary.dictionary);
 png.writeToFileAtomically(out, true);
 """
-    wrapped = "\n".join(wrap_jp(main_sub, 14, 1 if big else (3 if fact_note else 4)))
+    rows = wrap_jp(main_sub, 14, 1 if big else (3 if fact_note else 4))
+    wrapped = "\n".join(rows)
+    marked = "\n".join(mark_zh(r) for r in rows)
     en_line = english if len(english) <= 40 else english[:39].rstrip() + "…"
-    subprocess.run(
-        ["osascript", "-l", "JavaScript", "-e", jxa, speaker, wrapped, fact_note, state, png_tmp, en_line, "1" if big else "0"],
-        check=True,
-    )
+
+    def run_osa(sub_text: str) -> None:
+        subprocess.run(
+            ["osascript", "-l", "JavaScript", "-e", jxa, speaker, sub_text, fact_note, state, png_tmp, en_line, "1" if big else "0"],
+            check=True,
+        )
+
+    try:
+        run_osa(marked)
+    except subprocess.CalledProcessError:
+        if marked == wrapped:
+            raise
+        run_osa(wrapped)  # 色付きで失敗したら、色なしの今までの描き方で必ず字幕を出す
     subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", png_tmp, "-f", "image2", "-vcodec", "ppm", out_ppm], check=True)
     if os.path.exists(png_tmp):
         os.remove(png_tmp)
@@ -290,6 +389,26 @@ def run_self_test() -> None:
             px = im.load()
             ys = [y for y in range(30, 112) for x in range(im.width) if px[x, y][0] > 240 and px[x, y][1] > 240]
             assert ys and max(ys) - min(ys) >= 30, (min(ys, default=-1), max(ys, default=-1))
+
+    # 中国語の字は赤＋金縁、日本語の字は白のまま。
+    assert mark_zh("ワシ这个やで") == f"ワシ{ZH_MARK_ON}这个{ZH_MARK_OFF}やで" or _guard is None
+    with tempfile.TemporaryDirectory(prefix="render_sub_zh_") as td:
+        zh_ppm = os.path.join(td, "zh.ppm")
+        if _guard is not None and render_with_pillow("丸三つ", "ワシ这个ええやろ", "LIVE", zh_ppm, big=True):
+            from PIL import Image
+            im = Image.open(zh_ppm).convert("RGB")
+            px = im.load()
+            red = gold = white = 0
+            for y in range(30, 112):
+                for x in range(im.width):
+                    r, g, b = px[x, y]
+                    if r > 220 and g < 90 and b < 90:
+                        red += 1
+                    elif r > 220 and 170 < g < 230 and b < 110:
+                        gold += 1
+                    elif min(r, g, b) > 235:
+                        white += 1
+            assert red > 150 and gold > 100 and white > 150, (red, gold, white)
 
     latin = wrap_jp("Hello wrapping world again", 14, 4)
     assert all(len(line) <= 14 for line in latin), latin

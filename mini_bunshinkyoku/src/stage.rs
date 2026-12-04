@@ -564,6 +564,10 @@ pub struct StageWorld {
     camera_zoom: f32,
     /// Reused copy of the frame while the lens resamples the viewfinder.
     zoom_scratch: Vec<u8>,
+    /// 0..1: how far the lens has locked onto the panda (eased in while it is up, out after).
+    panda_focus: f32,
+    /// Screen position (before zoom) the lens zooms about while locked onto the panda.
+    panda_anchor: (f32, f32),
     prev_subsample: Vec<u8>,
     pub last_motion_pct: f32,
     /// ハイスピードRustぬくみ in the right column (experiment). `None` = not drawn.
@@ -624,6 +628,8 @@ impl StageWorld {
             camera_x: CROP_CENTRE_X as f32,
             camera_zoom: ZOOM_NEUTRAL,
             zoom_scratch: Vec::new(),
+            panda_focus: 0.0,
+            panda_anchor: (CROP_CENTRE_X as f32, PANDA_FOCUS_Y),
             prev_subsample: Vec::new(),
             last_motion_pct: 0.0,
             rust_nukumi: None,
@@ -695,6 +701,7 @@ impl StageWorld {
     ) {
         if state == AirState::NiceBoat {
             self.panda_frames = 0;
+            self.panda_focus = 0.0;
             render_nice_boat(buf, frame_idx);
             self.update_motion_metric(buf);
             return;
@@ -773,8 +780,17 @@ impl StageWorld {
             NUKUMI_MARK_X
         };
         self.camera_x += (look_at - self.camera_x) * CAMERA_EASE;
-        let zoom_target = zoom_for_blocking(cue.blocking);
+        let zoom_target = if self.panda_frames > 0 {
+            ZOOM_PANDA
+        } else {
+            zoom_for_blocking(cue.blocking)
+        };
         self.camera_zoom += (zoom_target - self.camera_zoom) * CAMERA_EASE;
+        let focus_target = if self.panda_frames > 0 { 1.0 } else { 0.0 };
+        self.panda_focus += (focus_target - self.panda_focus) * (CAMERA_EASE * 1.5);
+        if self.panda_focus < 0.002 && focus_target == 0.0 {
+            self.panda_focus = 0.0;
+        }
         let pan = (CROP_CENTRE_X as f32 - self.camera_x).round() as i32;
 
         // 1. Render living themed background + particles + spotlight cone
@@ -866,6 +882,7 @@ impl StageWorld {
         // drawn before the zoom so it pans and zooms with the set.
         if self.panda_frames > 0 {
             let fade = crate::panda::fade_for(self.panda_frames);
+            self.panda_anchor = (view_x(GUEST_MARK_X, self.camera_x) as f32, PANDA_FOCUS_Y);
             crate::panda::draw_panda(
                 buf,
                 view_x(GUEST_MARK_X, self.camera_x),
@@ -997,8 +1014,10 @@ impl StageWorld {
         self.zoom_scratch.clear();
         self.zoom_scratch.extend_from_slice(buf);
         let inv = 1.0 / zoom;
-        let ax = CROP_CENTRE_X as f32;
-        let ay = FACING_Y;
+        // The lens zooms about the screen centre; locked onto the panda it zooms about the panda.
+        let f = self.panda_focus.clamp(0.0, 1.0);
+        let ax = CROP_CENTRE_X as f32 + (self.panda_anchor.0 - CROP_CENTRE_X as f32) * f;
+        let ay = FACING_Y + (self.panda_anchor.1 - FACING_Y) * f;
         let x0 = (CROP_CENTRE_X - CROP_HALF_W).max(0);
         let x1 = (CROP_CENTRE_X + CROP_HALF_W).min(WIDTH as i32);
         for y in 0..HEIGHT as i32 {
@@ -2015,6 +2034,10 @@ const CAMERA_EASE: f32 = 0.07;
 const ZOOM_NEUTRAL: f32 = 1.0;
 const ZOOM_PUSH: f32 = 1.65;
 const ZOOM_PULL: f32 = 0.62;
+/// While the panda is up the lens zooms in on it (about its own middle, so the feet stay above
+/// the subtitle card and the head stays in the viewfinder), then eases back.
+const ZOOM_PANDA: f32 = 1.7;
+const PANDA_FOCUS_Y: f32 = 380.0;
 
 fn zoom_for_blocking(blocking: StageBlocking) -> f32 {
     match blocking {
@@ -3208,12 +3231,14 @@ mod tests {
         let mut shown = 0;
         let mut peak = 0;
         let mut cam_mid = 0.0;
+        let mut zoom_mid = 0.0;
         for f in 21..21 + crate::panda::PANDA_FRAMES as u64 {
             assert!(world.panda_visible());
             let b = panda_frame(&mut world, f, AirState::Live);
             peak = peak.max(fur(&b));
             if f == 21 + 45 {
                 cam_mid = world.camera_x;
+                zoom_mid = world.camera_zoom;
             }
             shown += 1;
         }
@@ -3221,9 +3246,60 @@ mod tests {
         assert!(peak > before + 3_000, "before {before} peak {peak}");
         // the camera swung toward the centre mark (between the two) while the panda was up
         assert!((cam_mid - GUEST_MARK_X).abs() < 30.0, "camera {cam_mid}");
+        // ...and the lens zoomed in on it (not just panned)
+        assert!(zoom_mid > 1.5, "zoom {zoom_mid}");
         assert!(!world.panda_visible());
         let after = fur(&panda_frame(&mut world, 200, AirState::Live));
         assert!(after < before + 100, "before {before} after {after}");
+    }
+
+    #[test]
+    fn panda_zoom_eases_in_on_the_panda_and_back_out_to_the_held_lens() {
+        let mut world = StageWorld::new();
+        for f in 0..10 {
+            panda_frame(&mut world, f, AirState::Live);
+        }
+        assert!((world.camera_zoom - ZOOM_NEUTRAL).abs() < 0.001);
+        world.trigger_panda();
+        let mut last = world.camera_zoom;
+        let mut peak = 0.0f32;
+        for f in 10..10 + crate::panda::PANDA_FRAMES as u64 {
+            panda_frame(&mut world, f, AirState::Live);
+            assert!(world.camera_zoom >= last - 0.02 || f > 10 + 60, "monotone push-in at {f}");
+            last = world.camera_zoom;
+            peak = peak.max(world.camera_zoom);
+        }
+        assert!(peak > ZOOM_PANDA - 0.25, "peak {peak}");
+        assert!(world.panda_focus > 0.5);
+        // panda gone: zoom and focus ease back to neutral, smoothly
+        let mut prev = world.camera_zoom;
+        for f in 100..260 {
+            panda_frame(&mut world, f, AirState::Live);
+            assert!(world.camera_zoom <= prev + 1e-4);
+            prev = world.camera_zoom;
+        }
+        assert!((world.camera_zoom - ZOOM_NEUTRAL).abs() < 0.01, "{}", world.camera_zoom);
+        assert!(world.panda_focus < 0.01);
+    }
+
+    #[test]
+    fn zoomed_panda_stays_inside_the_viewfinder_above_the_subtitle_card() {
+        let mut world = StageWorld::new();
+        world.trigger_panda();
+        let mut buf = vec![0u8; FRAME_BYTES];
+        for f in 0..40u64 {
+            world.step_and_render(&mut buf, AirState::Live, f, "Mac", 0.0, &SceneCue::default(), None, OTHER_LINE_BRAIN);
+        }
+        // map the panda's un-zoomed box through the lens and check it fits (feet above the card at y=526)
+        let (x0, y0, x1, y1) = crate::panda::bounds(GUEST_MARK_X as i32, 468, 0.82);
+        let f = world.panda_focus;
+        let ax = CROP_CENTRE_X as f32 + (world.panda_anchor.0 - CROP_CENTRE_X as f32) * f;
+        let ay = FACING_Y + (world.panda_anchor.1 - FACING_Y) * f;
+        let z = world.camera_zoom;
+        let (sx0, sx1) = (ax + (x0 as f32 - ax) * z, ax + (x1 as f32 - ax) * z);
+        let (sy0, sy1) = (ay + (y0 as f32 - ay) * z, ay + (y1 as f32 - ay) * z);
+        assert!(sx0 >= (CROP_CENTRE_X - CROP_HALF_W) as f32 - 4.0 && sx1 <= (CROP_CENTRE_X + CROP_HALF_W) as f32 + 4.0, "x {sx0}..{sx1}");
+        assert!(sy0 >= 0.0 && sy1 <= 540.0, "y {sy0}..{sy1}");
     }
 
     #[test]

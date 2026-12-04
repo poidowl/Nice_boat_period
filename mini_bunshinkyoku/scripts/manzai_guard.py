@@ -146,23 +146,30 @@ def _is_zh_char(ch: str) -> bool:
     return False
 
 
-def zh_span(s: str) -> tuple[int, int] | None:
-    """中国語が混ざっている位置（最初の文字の位置, 最後の文字の次の位置）。無ければ None。
+def zh_flags(s: str) -> list[bool]:
+    """文字ごとに「中国語（とハングル）とみなす字か」。字幕で赤く出す位置。
 
     判定は has_leak + has_non_jis_kanji と同じ（簡体字の表、中国語の言い回し、JIS X 0208 外の漢字、ハングル）。
     """
-    idx = [i for i, ch in enumerate(s) if _is_zh_char(ch)]
+    flags = [_is_zh_char(ch) for ch in s]
     for b in _ZH_BIGRAMS:
         start = 0
         while True:
             j = s.find(b, start)
             if j < 0:
                 break
-            idx.extend(range(j, j + len(b)))
+            for k in range(j, j + len(b)):
+                flags[k] = True
             start = j + 1
+    return flags
+
+
+def zh_span(s: str) -> tuple[int, int] | None:
+    """中国語が混ざっている位置（最初の文字の位置, 最後の文字の次の位置）。無ければ None（銅鑼の位置の元）。"""
+    idx = [i for i, f in enumerate(zh_flags(s)) if f]
     if not idx:
         return None
-    return min(idx), max(idx) + 1
+    return idx[0], idx[-1] + 1
 
 
 def has_zh(s: str) -> bool:
