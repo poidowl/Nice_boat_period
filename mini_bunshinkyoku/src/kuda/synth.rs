@@ -25,7 +25,7 @@ impl Default for Aligned24 {
 }
 
 /// Built-in voice presets. `kawaii` / `amae` / `genki` match tokiko v0.1.4.
-/// `clear` follows tokiko Carbon `clear` v0.1.8 (commit 7216349).
+/// `clear` follows tokiko Carbon v0.2.1 (main e7b7ff4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KudaPreset {
     Kawaii,
@@ -118,13 +118,13 @@ impl KudaPreset {
                 epi_loss: 0.9997,
                 orifice_visc: 0.010,
                 flesh_yield: 0.110,
-                neck_rad: 0.066,
-                thorax_rad: 0.021,
+                neck_rad: 0.09,
+                thorax_rad: 0.038,
                 rg_closed: 0.954,
                 rg_open_drop: 0.140,
-                rd_base: 1.36,
+                rd_base: 1.4,
                 rd_tail: 2.02,
-                oq_floor: 0.64,
+                oq_floor: 0.66,
                 closure_sharpness: 1.76,
                 return_time_scale: 0.77,
                 chink_scale: 0.27,
@@ -133,7 +133,7 @@ impl KudaPreset {
                 sync_asp: true,
                 jitter_scale: 0.22,
                 epi_sway: 0.028,
-                accent_lung: 0.305,
+                accent_lung: 0.34,
                 agc_depth: 0.00,
                 mucosal_ring: true,
                 mucosal_detune: 1.000,
@@ -144,7 +144,7 @@ impl KudaPreset {
                 mucosal_octave: 0.08,
                 mucosal_third: 0.055,
                 mucosal_attack_ms: 46.0,
-                chest_body: 0.82,
+                chest_body: 1.36,
                 voice_attack_ms: 74.0,
                 visc_alpha: 0.91,
                 room_scale: 0.05,
@@ -748,6 +748,7 @@ pub fn synth_kuda(text: &str, opts: &KudaOptions) -> KudaOutput {
     let mut b_lp1 = 0.0_f32;
     let mut b_lp2 = 0.0_f32;
     let mut wall_lp1 = 0.0_f32;
+    let wall_alp: f32 = if mucosal_ring { 0.029 } else { 0.020 };
     let mut wall_lp2 = 0.0_f32;
     let mut flesh_phar = 0.0_f32;
     let mut flesh_oral = 0.0_f32;
@@ -786,7 +787,7 @@ pub fn synth_kuda(text: &str, opts: &KudaOptions) -> KudaOutput {
     let mut gz_y2 = [0.0_f32; 7];
     let mut body_low = 0.0_f32;
     let body_alpha = if chest_body > 0.0 {
-        1.0 - (-2.0 * PI32 * 510.0 / WG_SR).exp()
+        1.0 - (-2.0 * PI32 * 385.0 / WG_SR).exp()
     } else {
         0.0
     };
@@ -1265,8 +1266,8 @@ pub fn synth_kuda(text: &str, opts: &KudaOptions) -> KudaOutput {
                 ln.0[j_or] -= d_or;
             }
             let p_phar = 0.5 * (r.0[5 + extra_epi] + l.0[5 + extra_epi]);
-            wall_lp1 = 0.020 * p_phar + 0.980 * wall_lp1;
-            wall_lp2 = 0.020 * wall_lp1 + 0.980 * wall_lp2;
+            wall_lp1 += wall_alp * (p_phar - wall_lp1);
+            wall_lp2 += wall_alp * (wall_lp1 - wall_lp2);
             let mut p_thx = 0.0_f32;
             if thorax_rad > 0.0 {
                 let thx_exc = vo * p_lung * (0.12 * w_prev + 0.88 * (u_glot * u_glot - 0.12));
@@ -1275,8 +1276,12 @@ pub fn synth_kuda(text: &str, opts: &KudaOptions) -> KudaOutput {
                 thx_y1 = thx_y0;
                 p_thx = thorax_rad * thx_y0;
             }
+            // v0.2.1: mucosal-ring voices gate neck radiation by vo^3 and thorax by vo^2.
             let p_wall = if neck_rad == 0.0 && thorax_rad == 0.0 {
                 stop_w * vo * wall_lp2 * 0.048
+            } else if mucosal_ring {
+                (stop_w * 0.048 * vo + neck_rad * (1.0 - stop_w) * vo * vo * vo) * wall_lp2
+                    + p_thx * vo * vo
             } else {
                 (stop_w * 0.048 + neck_rad * (1.0 - stop_w)) * vo * wall_lp2 + p_thx
             };
