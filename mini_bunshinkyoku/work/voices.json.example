@@ -35,14 +35,14 @@
     "rate": 0.94
   },
   "司会": {
-    "preset": "clear",
-    "hz": 216.0,
-    "smile": 0.48,
+    "preset": "Carbon",
+    "hz": 333.3,
+    "smile": 0.68,
     "rdBase": 1.24,
     "rdTail": 1.92,
     "scoop": 1.30,
-    "asp": 0.030,
-    "aspMid": 0.090,
-    "rate": 1.00
+    "asp": 0.040,
+    "aspMid": 0.100,
+    "rate": 1.15
   }
 }
