@@ -69,6 +69,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import manzai_comments as cm  # noqa: E402
 import manzai_guard as guard  # noqa: E402
 import manzai_mc as mc  # noqa: E402
+import manzai_selfportrait as sp  # noqa: E402
 import manzai_topics as tp  # noqa: E402
 
 KEYS = ("robo", "maru3")
@@ -367,6 +368,8 @@ class Brain:
         # C.B.（クレジット）に出す表示用: 1行目＝モデル名(量子化込み)、2行目＝マシンの構成
         self.cb_model, self.cb_spec = cb_model, cb_spec
         self.logprobs_ok = True  # 断られたら以後は頼まない（意外さなしで続ける）
+        # 自画像（T-38）は同じモデルで漫才と並んで描く。漫才の呼び出し中は gate が使用中になり、絵は即座に止まる
+        self.gate = sp.BrainGate()
 
     def chat(self, system: str, user: str, max_tokens: int = 80, temperature: float = 0.8,
              presence_penalty: float = 0.3) -> dict:
@@ -411,7 +414,7 @@ class Brain:
         timings = {}
         lps: list[float] = []
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as r:
+            with self.gate.manzai(), urllib.request.urlopen(req, timeout=self.timeout) as r:
                 for raw in r:
                     if time.monotonic() - t0 > self.timeout:
                         raise LlmError("timeout")
@@ -504,7 +507,7 @@ class Brain:
         req = urllib.request.Request(self.url + "/chat/completions", data=json.dumps(body).encode(),
                                      headers={"Content-Type": "application/json"})
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as r:
+            with self.gate.manzai(), urllib.request.urlopen(req, timeout=timeout) as r:
                 obj = json.loads(r.read().decode("utf-8", "replace"))
             raw = obj["choices"][0]["message"]["content"] or ""
         except (urllib.error.URLError, OSError, ValueError, KeyError, IndexError, TypeError):
@@ -898,6 +901,9 @@ class Show:
         self.en_lines: list[tuple[str, str]] = []  # (key, English) 同じ順の英語（次の生成の履歴・フラッシュ字幕）
         self.down: set[str] = set()
         self.round = 0
+        # 自画像ライブコーディング（T-38）: 最初は起動から selfportrait_first 秒後、以後 selfportrait_every 秒ごと
+        self._sp_next = time.monotonic() + float(getattr(args, "selfportrait_first", 120.0) or 0.0)
+        self._sp_thread: threading.Thread | None = None
         self.meas: dict = {}
         self.topics_used: list[str] = []
         self.topic_src = "fixed"
@@ -1620,6 +1626,30 @@ class Show:
             self._beat_quit.set()
             self.beat_off()
 
+    def maybe_selfportrait(self) -> None:
+        """Mac → PC の順で一人ずつ自分を SVG で描く（左の列）。漫才は止めない（P 12/5「漫才をしたままやる」）。
+
+        描くのは別スレッド。同じモデルを漫才が使い始めたら絵の生成は即座に切れて、空いたら続きから書く
+        （Brain.gate と サーバーの /slots の両方を見る）。行はそのまま流し、禁止語は M1 の fuse が見る。"""
+        every = float(getattr(self.a, "selfportrait_every", 0) or 0)
+        if every <= 0 or sp.off(self.work) or time.monotonic() < self._sp_next:
+            return
+        if self._sp_thread is not None and self._sp_thread.is_alive():
+            return
+        self._sp_next = time.monotonic() + every
+        sp.Events(self.work).rotate_if_big()
+
+        def worker() -> None:
+            for k in sp.KEYS_ORDER:
+                if self.stop.stopped() or k in self.down:
+                    continue
+                b = self.brains[k]
+                st = sp.draw(self.work, k, b.url, b.model, should_stop=self.stop.stopped, gate=b.gate)
+                self.log("selfportrait", **st)
+
+        self._sp_thread = threading.Thread(target=worker, name="selfportrait", daemon=True)
+        self._sp_thread.start()
+
     def _run(self, rounds: int | None = None) -> None:
         reset = self.work / "manzai_combo.reset"
         combo = None
@@ -1647,6 +1677,7 @@ class Show:
                 continue
             self.one_round(combo)
             done += 1
+            self.maybe_selfportrait()
         # 残りの行が流れ終わるまで待つ（テスト・単発実行用）
         while self.last_seq and not self.stop.stopped() and rounds is not None and self.a.drain:
             self._wait_one(self.last_seq[0])
@@ -1703,6 +1734,11 @@ def build_args(argv=None):
     p.add_argument("--reset-combo", action="store_true", help="manzai_combo.json を無視して決め直す")
     p.add_argument("--rounds", type=int, default=None, help="指定回数で終わる（既定: 延々）")
     p.add_argument("--lines-per-round", type=int, default=10)
+    p.add_argument("--selfportrait-every", type=float, default=float(e("MANZAI_SELFPORTRAIT_EVERY_S", "1800")),
+                   help="自画像ライブコーディング（Mac→PC が自分を SVG で描く）の間隔（秒、既定 1800。0 で止まる。"
+                        "MANZAI_SELFPORTRAIT=0 や <work>/selfportrait.off でも止まる）")
+    p.add_argument("--selfportrait-first", type=float, default=float(e("MANZAI_SELFPORTRAIT_FIRST_S", "120")),
+                   help="起動から最初の自画像までの秒数（既定 120。ラウンドの切れ目で始まる）")
     p.add_argument("--decide-lines", type=int, default=4)
     p.add_argument("--history", type=int, default=8, help="プロンプトに入れる直近の行数（PCの16K窓対策）")
     p.add_argument("--max-tokens", type=int, default=80)
