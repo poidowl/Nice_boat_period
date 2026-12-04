@@ -120,6 +120,25 @@ impl VoiceBank {
     }
 }
 
+/// Per-utterance voice override on top of a speaker's VoiceBank options (manzai: tok/s of the
+/// line → speaking speed and pitch). `speed` > 1 speaks faster: KudaOptions.rate is a duration
+/// multiplier, so it becomes `base_rate / speed`. `hz_scale` multiplies the base pitch (and a
+/// flat pitch, if one is set). The bank and `voices.json` are not touched.
+pub fn apply_voice_override(opts: &mut KudaOptions, speed: f64, hz_scale: f64) {
+    let p = opts.preset.defaults();
+    if speed.is_finite() && speed > 0.0 {
+        let base = opts.rate.unwrap_or(p.rate);
+        opts.rate = Some(base / speed);
+    }
+    if hz_scale.is_finite() && hz_scale > 0.0 {
+        let base = opts.hz.unwrap_or(p.hz);
+        opts.hz = Some(base * hz_scale);
+        if let Some(f) = opts.flat_hz {
+            opts.flat_hz = Some(f * hz_scale);
+        }
+    }
+}
+
 pub fn default_speaker_options(speaker: &str) -> KudaOptions {
     // Manzai comedians (くえんPCふぉー / Qwenまっく4 …) borrow ロボアンカ's / ぬくみ's voice.
     let speaker = crate::roles::voice_key(speaker);
@@ -669,6 +688,34 @@ fn migrate_legacy_nukumi_kawaii_template(speaker: &str, opts: &mut KudaOptions) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn voice_override_scales_speed_and_pitch_on_top_of_the_bank_voice() {
+        let base = default_speaker_options("ロボアンカ");
+        let p = base.preset.defaults();
+        let (r0, h0) = (base.rate.unwrap_or(p.rate), base.hz.unwrap_or(p.hz));
+        let mut fast = base.clone();
+        apply_voice_override(&mut fast, 1.25, 1.1);
+        assert!((fast.rate.unwrap() - r0 / 1.25).abs() < 1e-9);
+        assert!((fast.hz.unwrap() - h0 * 1.1).abs() < 1e-9);
+        let mut same = base.clone();
+        apply_voice_override(&mut same, 1.0, 1.0);
+        assert!((same.rate.unwrap() - r0).abs() < 1e-9 && (same.hz.unwrap() - h0).abs() < 1e-9);
+        // Faster speech is shorter audio.
+        let text = "ボクは、きょうも、げんきです";
+        let slow_opts = {
+            let mut o = base.clone();
+            apply_voice_override(&mut o, 0.8, 0.9);
+            o
+        };
+        let a = synth_utterance_timed(text, &fast, &[]).expect("fast");
+        let b = synth_utterance_timed(text, &slow_opts, &[]).expect("slow");
+        assert!(a.pcm.len() < b.pcm.len(), "{} vs {}", a.pcm.len(), b.pcm.len());
+        // The bank options themselves are untouched (a fresh copy is still the base voice).
+        let again = default_speaker_options("ロボアンカ");
+        assert_eq!(again.rate, base.rate);
+        assert_eq!(again.hz, base.hz);
+    }
 
     #[test]
     fn timed_synth_reports_mouth_shapes_for_lip_sync() {

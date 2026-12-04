@@ -16,7 +16,14 @@
 //!
 //! Kill switches, each independent, checked about once a second:
 //! `MANZAI=0` at start or `<work>/manzai.off` (no manzai lines at all; queued files are
-//! drained as `skipped`), and `MANZAI_MC=0` or `<work>/manzai_mc.off` (MC lines only).
+//! drained as `skipped`), and `MANZAI_MC=0` or `<work>/manzai_mc.off` (MC lines only), and
+//! `MANZAI_VOICE_MAP=0` or `<work>/manzai_voice_map.off` (ignore the per-line voice overrides).
+//!
+//! Optional per-line voice overrides (comedian lines only), computed by the orchestrator from the
+//! tok/s of that generation: `voice_rate` (speaking speed, 1.2 = 20 % faster) and `voice_hz_scale`
+//! (pitch multiplier). They are applied on top of the speaker's VoiceBank options for that one
+//! utterance ([`crate::kuda::apply_voice_override`]); `voices.json` is never rewritten. Values are
+//! clamped to [`VOICE_RATE_MIN`]..[`VOICE_RATE_MAX`] and [`VOICE_HZ_MIN`]..[`VOICE_HZ_MAX`].
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -28,6 +35,35 @@ pub const HOLD: Duration = Duration::from_secs(30);
 const POLL_EVERY: Duration = Duration::from_millis(200);
 const ACK_MAX_BYTES: u64 = 512 * 1024;
 const ACK_KEEP_BYTES: u64 = 128 * 1024;
+/// Hard clamps for the per-line voice overrides (the orchestrator clamps first, from its config).
+pub const VOICE_RATE_MIN: f64 = 0.8;
+pub const VOICE_RATE_MAX: f64 = 1.3;
+pub const VOICE_HZ_MIN: f64 = 0.85;
+pub const VOICE_HZ_MAX: f64 = 1.2;
+
+/// Per-utterance voice override from the spool (speaking speed and pitch multipliers).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VoiceOverride {
+    /// Speaking speed: 1.0 = the character's base speed, 1.3 = 30 % faster.
+    pub rate: f64,
+    /// Pitch multiplier on the character's base hz.
+    pub hz_scale: f64,
+}
+
+impl VoiceOverride {
+    /// Clamp both values; `None` if neither is a usable number.
+    pub fn new(rate: Option<f64>, hz_scale: Option<f64>) -> Option<Self> {
+        let ok = |v: Option<f64>| v.filter(|x| x.is_finite() && *x > 0.0);
+        let (rate, hz) = (ok(rate), ok(hz_scale));
+        if rate.is_none() && hz.is_none() {
+            return None;
+        }
+        Some(Self {
+            rate: rate.unwrap_or(1.0).clamp(VOICE_RATE_MIN, VOICE_RATE_MAX),
+            hz_scale: hz.unwrap_or(1.0).clamp(VOICE_HZ_MIN, VOICE_HZ_MAX),
+        })
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LineKind {
@@ -58,6 +94,8 @@ pub struct ManzaiLine {
     pub topic: String,
     /// `robo` / `maru3` / `mc` from the spool (which drawn character speaks this on-air name).
     pub role: String,
+    /// Optional per-line voice override (`voice_rate` / `voice_hz_scale`), comedian lines only.
+    pub voice: Option<VoiceOverride>,
 }
 
 impl ManzaiLine {
@@ -153,6 +191,21 @@ pub fn json_u64(obj: &str, field: &str) -> Option<u64> {
     digits.parse().ok()
 }
 
+/// Number field of a flat JSON object.
+pub fn json_f64(obj: &str, field: &str) -> Option<f64> {
+    let pat = format!("\"{}\"", field);
+    let pos = obj.find(&pat)?;
+    let after = obj[pos + pat.len()..]
+        .trim_start()
+        .strip_prefix(':')?
+        .trim_start();
+    let num: String = after
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '+' | 'e' | 'E'))
+        .collect();
+    num.parse().ok()
+}
+
 /// Parse one spool file body. `None` = malformed (the file is removed and acked as dropped).
 pub fn parse_line(body: &str) -> Option<ManzaiLine> {
     let seq = json_u64(body, "seq")?;
@@ -175,6 +228,14 @@ pub fn parse_line(body: &str) -> Option<ManzaiLine> {
         brain: json_str(body, "brain").unwrap_or_default(),
         topic: json_str(body, "topic").unwrap_or_default(),
         role: json_str(body, "role").unwrap_or_default(),
+        voice: if kind == LineKind::Llm {
+            VoiceOverride::new(
+                json_f64(body, "voice_rate"),
+                json_f64(body, "voice_hz_scale"),
+            )
+        } else {
+            None
+        },
     })
 }
 
@@ -184,10 +245,13 @@ pub struct ManzaiGate {
     ack: PathBuf,
     off_file: PathBuf,
     mc_off_file: PathBuf,
+    voice_off_file: PathBuf,
     env_on: bool,
     env_mc_on: bool,
+    env_voice_on: bool,
     on: bool,
     mc_on: bool,
+    voice_on: bool,
     last_switch_check: Option<Instant>,
     last_poll: Option<Instant>,
     last_line: Option<Instant>,
@@ -202,6 +266,9 @@ impl ManzaiGate {
             mc_off_file: work_dir.join("manzai_mc.off"),
             env_on: env_allows("MANZAI"),
             env_mc_on: env_allows("MANZAI_MC"),
+            env_voice_on: env_allows("MANZAI_VOICE_MAP"),
+            voice_on: true,
+            voice_off_file: work_dir.join("manzai_voice_map.off"),
             on: true,
             mc_on: true,
             last_switch_check: None,
@@ -220,6 +287,13 @@ impl ManzaiGate {
         self.last_switch_check = Some(now);
         self.on = self.env_on && !self.off_file.exists();
         self.mc_on = self.env_mc_on && !self.mc_off_file.exists();
+        self.voice_on = self.env_voice_on && !self.voice_off_file.exists();
+    }
+
+    /// Whether per-line voice overrides apply (`MANZAI_VOICE_MAP=0` / `manzai_voice_map.off`).
+    pub fn voice_map_on(&mut self, now: Instant) -> bool {
+        self.refresh_switches(now);
+        self.voice_on
     }
 
     pub fn enabled(&mut self, now: Instant) -> bool {
@@ -346,6 +420,66 @@ mod tests {
         assert!(parse_line(r#"{"seq":9,"speaker":"","text":"x"}"#).is_none());
         assert!(parse_line(r#"{"speaker":"司会","text":"x"}"#).is_none());
         assert!(parse_line(r#"{"seq":1,"speaker":"司会","text":"x","kind":"evil"}"#).is_none());
+    }
+
+    #[test]
+    fn voice_overrides_parse_clamp_and_only_apply_to_comedian_lines() {
+        let l = parse_line(r#"{"seq":1,"speaker":"Qwenまっく4","text":"ワシや","kind":"llm","role":"maru3","voice_rate":1.145,"voice_hz_scale":1.096,"voice_tok_s":42.0}"#).unwrap();
+        let v = l.voice.unwrap();
+        assert!((v.rate - 1.145).abs() < 1e-9 && (v.hz_scale - 1.096).abs() < 1e-9);
+        // Out-of-range values are clamped, missing ones default to 1.0.
+        let l = parse_line(r#"{"seq":2,"speaker":"x","text":"y","kind":"llm","voice_rate":5}"#)
+            .unwrap();
+        assert_eq!(
+            l.voice,
+            Some(VoiceOverride {
+                rate: VOICE_RATE_MAX,
+                hz_scale: 1.0
+            })
+        );
+        let l =
+            parse_line(r#"{"seq":3,"speaker":"x","text":"y","kind":"llm","voice_hz_scale":0.1}"#)
+                .unwrap();
+        assert_eq!(
+            l.voice,
+            Some(VoiceOverride {
+                rate: 1.0,
+                hz_scale: VOICE_HZ_MIN
+            })
+        );
+        // No fields, garbage, or an MC line: no override.
+        assert!(
+            parse_line(r#"{"seq":4,"speaker":"x","text":"y","kind":"llm"}"#)
+                .unwrap()
+                .voice
+                .is_none()
+        );
+        assert!(parse_line(
+            r#"{"seq":5,"speaker":"x","text":"y","kind":"llm","voice_rate":"fast"}"#
+        )
+        .unwrap()
+        .voice
+        .is_none());
+        assert!(parse_line(
+            r#"{"seq":6,"speaker":"司会","text":"y","kind":"mc","voice_rate":1.2}"#
+        )
+        .unwrap()
+        .voice
+        .is_none());
+    }
+
+    #[test]
+    fn voice_map_kill_switch_file() {
+        let work = tmp_work("voicemap");
+        let mut g = ManzaiGate::new(&work);
+        let t = Instant::now();
+        assert!(g.voice_map_on(t));
+        fs::write(work.join("manzai_voice_map.off"), b"").unwrap();
+        // Re-checked about once a second.
+        assert!(!g.voice_map_on(t + Duration::from_secs(2)));
+        fs::remove_file(work.join("manzai_voice_map.off")).unwrap();
+        assert!(g.voice_map_on(t + Duration::from_secs(4)));
+        let _ = fs::remove_dir_all(&work);
     }
 
     #[test]
