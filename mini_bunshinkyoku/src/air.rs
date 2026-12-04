@@ -101,6 +101,9 @@ pub struct Utterance {
     pub post_pad_frames: u32,
     /// Mora mouth shapes on the `samples` timeline (empty = volume-driven mouth).
     pub mouth: Arc<Vec<MouthSpan>>,
+    /// On-air script identity (shelf:<id>, llm:<batch>, or empty). A change advances
+    /// Rust ぬくみ's outfit when the clip starts playing.
+    pub script_id: String,
 }
 
 impl Utterance {
@@ -257,11 +260,7 @@ impl AirEngine {
             }
         }
 
-        let mut ffmpeg = match cmd
-            .stdin(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-        {
+        let mut ffmpeg = match cmd.stdin(Stdio::piped()).stderr(Stdio::inherit()).spawn() {
             Ok(child) => child,
             Err(e) => {
                 if let Some(r) = relay {
@@ -323,6 +322,7 @@ impl AirEngine {
 
             loop {
                 let mut lip_now: Option<(Arc<Vec<MouthSpan>>, u32)> = None;
+                let mut starting_script = String::new();
                 let (state, speaker, mouth, cue, overlay, brain, should_stop) = {
                     let mut st = shared_bg.lock().unwrap();
                     if st.stop_stream {
@@ -358,6 +358,7 @@ impl AirEngine {
                                     st.aired_events
                                         .push_back((next_utt.air_id, ts_ms, motion_now));
                                 }
+                                starting_script = next_utt.script_id.clone();
                                 let pad = next_utt.post_pad_frames;
                                 st.current = Some(ActiveClip {
                                     utt: next_utt,
@@ -373,8 +374,9 @@ impl AirEngine {
                                 let end = (active.sample_cursor + SAMPLES_PER_FRAME)
                                     .min(active.utt.samples.len());
                                 let n = end - active.sample_cursor;
-                                pcm_chunk[..n]
-                                    .copy_from_slice(&active.utt.samples[active.sample_cursor..end]);
+                                pcm_chunk[..n].copy_from_slice(
+                                    &active.utt.samples[active.sample_cursor..end],
+                                );
                                 active.sample_cursor = end;
                             } else if active.pad_left > 0 {
                                 active.pad_left -= 1;
@@ -416,6 +418,10 @@ impl AirEngine {
 
                 if should_stop {
                     break;
+                }
+
+                if !starting_script.is_empty() {
+                    stage_world.note_script(&starting_script);
                 }
 
                 let mut frame_buf = vec![0u8; FRAME_BYTES];
@@ -519,8 +525,7 @@ impl AirEngine {
     /// Resume `LIVE` if `NICE_BOAT` was held exclusively for `expected_reason` (e.g. `manual_stop_file`).
     pub fn recover_if_reason(&self, expected_reason: &str) -> bool {
         let mut st = self.shared.lock().unwrap();
-        if st.mode == AirState::NiceBoat
-            && st.nice_boat_reason.as_deref() == Some(expected_reason)
+        if st.mode == AirState::NiceBoat && st.nice_boat_reason.as_deref() == Some(expected_reason)
         {
             st.mode = AirState::Live;
             st.nice_boat_reason = None;
@@ -674,13 +679,20 @@ mod tests {
             samples: vec![0; 10_000],
             overlay: None,
             flash: vec![
-                FlashFrame { start_sample: 2_000, overlay: card(1) },
-                FlashFrame { start_sample: 5_000, overlay: card(2) },
+                FlashFrame {
+                    start_sample: 2_000,
+                    overlay: card(1),
+                },
+                FlashFrame {
+                    start_sample: 5_000,
+                    overlay: card(2),
+                },
             ],
             cue: SceneCue::default(),
             brain: String::new(),
             post_pad_frames: 0,
             mouth: Arc::new(Vec::new()),
+            script_id: String::new(),
         };
         assert!(utt.overlay_at(0).is_none());
         assert_eq!(utt.overlay_at(2_000).unwrap().rgb[0], 1);
@@ -701,6 +713,7 @@ mod tests {
             brain: String::new(),
             post_pad_frames: 0,
             mouth: Arc::new(Vec::new()),
+            script_id: String::new(),
         };
         assert_eq!(utt.overlay_at(123).unwrap().rgb[0], 7);
     }

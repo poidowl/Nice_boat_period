@@ -634,14 +634,36 @@ impl StageWorld {
 
     /// Turns on the Rust ぬくみ in the right column unless `RUST_NUKUMI=0`. If the compiled-in
     /// assets do not parse, this silently leaves her off and the stage draws as before.
+    /// When wardrobe paths have been set (`rust_nukumi::set_wardrobe_paths`), she starts
+    /// in the persisted outfit and advances on `note_script`.
     pub fn enable_rust_nukumi(&mut self) {
         if rust_nukumi_env_allows() {
-            self.rust_nukumi = rust_nukumi::assets().map(RustNukumi::new);
+            self.rust_nukumi = match rust_nukumi::wardrobe_paths() {
+                Some(p) => RustNukumi::with_wardrobe(p),
+                None => rust_nukumi::assets().map(RustNukumi::new),
+            };
         }
     }
 
     pub fn rust_nukumi_enabled(&self) -> bool {
         self.rust_nukumi.is_some()
+    }
+
+    /// A new on-air script (shelf skit, interview, or LLM beat) has started playing.
+    pub fn note_script(&mut self, script_id: &str) {
+        if let Some(rn) = self.rust_nukumi.as_mut() {
+            rn.note_script(script_id);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_rust_nukumi_for_test(&mut self, rn: RustNukumi) {
+        self.rust_nukumi = Some(rn);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rust_nukumi_look(&self) -> Option<crate::nukumi_outfit::Look> {
+        self.rust_nukumi.as_ref().map(|r| r.look())
     }
 
     /// Mouth timeline of the clip on air this frame (`None` between lines).

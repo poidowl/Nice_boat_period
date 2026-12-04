@@ -98,10 +98,12 @@ def serve(dirpath):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--canvas-dir', default=os.environ.get('CANVAS_NUKUMI_DIR', '/workspace/shorts/nukumi/render'))
-    ap.add_argument('--look', default='gingham')
+    ap.add_argument('--look', default='gingham',
+                    help='Canvas look key, or "all" to bake every look in assets/rust_nukumi/looks.txt')
     ap.add_argument('--out', default=os.path.join(HERE, '..', 'assets', 'rust_nukumi'))
     ap.add_argument('--ref', default='')
     ap.add_argument('--chrome', default='/usr/bin/google-chrome')
+    ap.add_argument('--skip-existing', action='store_true')
     a = ap.parse_args()
     from playwright.sync_api import sync_playwright
 
@@ -122,9 +124,19 @@ def main():
         pg.on('pageerror', lambda e: errors.append(str(e)[:200]))
         pg.add_init_script(init)
         pg.add_init_script(hook)
-        pg.goto(f'http://127.0.0.1:{port}/nukumi_opus.html?clean&demo&an=0&lkwait=0&hour=12&shape=-&look={a.look}')
-        pg.wait_for_timeout(800)
-        pg.evaluate('([k,x,y])=>{__RN.install(); __RN.K=k; __RN.X0=x; __RN.Y0=y;}', [K, X0, Y0])
+
+        looks_path = os.path.join(HERE, '..', 'assets', 'rust_nukumi', 'looks.txt')
+        all_looks = []
+        with open(looks_path) as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith('#'):
+                    continue
+                all_looks.append(line.split('\t', 1)[0])
+        if a.look == 'all':
+            looks = all_looks
+        else:
+            looks = [a.look]
 
         def frame(mode, shape='-', blink=0.0, brow=0.0, rec_phase=0):
             js = '''([mode, shape, blink, brow, ph, W, H]) => {
@@ -140,48 +152,67 @@ def main():
             r['img'] = base64.b64decode(r['img'])
             return r
 
-        under = frame('under')['img']
-        over = frame('over')['img']
-        parts = [f'RNKPARTS1 {W} {H}', f'# baked from Canvasぬくみ look={a.look} scale={K} window_x0={X0:.2f} window_y0={Y0:.2f}']
-        unsupported = 0
-        for name, bl, br in EYE_KEYS:
-            r = frame('full', '-', bl, br, 1)
-            unsupported += r['unsupported']
-            parts.append(f'S eyes {name} 0 0')
-            parts.extend(r['rec'])
-            parts.append('end')
+        unsupported_total = 0
+        baked = []
+        for look in looks:
+            rnk_path = os.path.join(a.out, f'{look}.rnk')
+            parts_path = os.path.join(a.out, f'{look}_parts.txt')
+            if a.skip_existing and os.path.isfile(rnk_path) and os.path.isfile(parts_path):
+                print(f'skip {look}', flush=True)
+                baked.append(look)
+                continue
+            print(f'bake {look}', flush=True)
+            pg.goto(f'http://127.0.0.1:{port}/nukumi_opus.html?clean&demo&an=0&lkwait=0&hour=12&month=6&shape=-&look={look}')
+            pg.wait_for_timeout(500)
+            pg.evaluate('([k,x,y])=>{__RN.install(); __RN.K=k; __RN.X0=x; __RN.Y0=y;}', [K, X0, Y0])
+            under = frame('under')['img']
+            over = frame('over')['img']
+            parts = [f'RNKPARTS1 {W} {H}', f'# baked from Canvasぬくみ look={look} scale={K} window_x0={X0:.2f} window_y0={Y0:.2f}']
+            unsupported = 0
+            for name, bl, br in EYE_KEYS:
+                r = frame('full', '-', bl, br, 1)
+                unsupported += r['unsupported']
+                parts.append(f'S eyes {name} 0 0')
+                parts.extend(r['rec'])
+                parts.append('end')
+                if a.ref:
+                    save_png(os.path.join(a.ref, look, f'eyes_{name}.png'), r['img'])
+            for key in MOUTH_KEYS:
+                r = frame('full', key, 0.0, 0.0, 3)
+                unsupported += r['unsupported']
+                ax, ay = r['anchor']
+                parts.append(f'S mouth {key} {ax:.2f} {ay:.2f}')
+                parts.extend(r['rec'])
+                parts.append('end')
+                if a.ref:
+                    save_png(os.path.join(a.ref, look, f'mouth_{key}.png'), r['img'])
+            if unsupported:
+                print(f'unsupported {look}: {unsupported}', file=sys.stderr)
+            unsupported_total += unsupported
+            with open(rnk_path, 'w') as f:
+                f.write('RNK1\n')
+                for name, img in (('under', under), ('over', over)):
+                    enc = base64.b64encode(rle_encode(img)).decode('ascii')
+                    f.write(f'layer {name} {W} {H}\n')
+                    for i in range(0, len(enc), 100):
+                        f.write(enc[i:i + 100] + '\n')
+                    f.write('end\n')
+            with open(parts_path, 'w') as f:
+                f.write('\n'.join(parts) + '\n')
             if a.ref:
-                save_png(os.path.join(a.ref, f'eyes_{name}.png'), r['img'])
-        for key in MOUTH_KEYS:
-            r = frame('full', key, 0.0, 0.0, 3)
-            unsupported += r['unsupported']
-            ax, ay = r['anchor']
-            parts.append(f'S mouth {key} {ax:.2f} {ay:.2f}')
-            parts.extend(r['rec'])
-            parts.append('end')
-            if a.ref:
-                save_png(os.path.join(a.ref, f'mouth_{key}.png'), r['img'])
+                os.makedirs(os.path.join(a.ref, look), exist_ok=True)
+                save_png(os.path.join(a.ref, look, 'under.png'), under)
+                save_png(os.path.join(a.ref, look, 'over.png'), over)
+            baked.append(look)
         b.close()
     httpd.shutdown()
     shutil.rmtree(tmp, ignore_errors=True)
     if errors:
         print('pageerror:', errors, file=sys.stderr)
         return 1
-    with open(os.path.join(a.out, f'{a.look}.rnk'), 'w') as f:
-        f.write('RNK1\n')
-        for name, img in (('under', under), ('over', over)):
-            enc = base64.b64encode(rle_encode(img)).decode('ascii')
-            f.write(f'layer {name} {W} {H}\n')
-            for i in range(0, len(enc), 100):
-                f.write(enc[i:i + 100] + '\n')
-            f.write('end\n')
-    with open(os.path.join(a.out, f'{a.look}_parts.txt'), 'w') as f:
-        f.write('\n'.join(parts) + '\n')
-    if a.ref:
-        save_png(os.path.join(a.ref, 'under.png'), under)
-        save_png(os.path.join(a.ref, 'over.png'), over)
-    print(json.dumps({'out': os.path.abspath(a.out), 'unsupported_calls': unsupported}))
+    print(json.dumps({'out': os.path.abspath(a.out), 'baked': baked, 'unsupported_calls': unsupported_total}))
     return 0
+
 
 
 def save_png(path, rgba):
