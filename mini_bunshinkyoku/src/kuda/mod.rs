@@ -65,6 +65,13 @@ impl VoiceBank {
         if let Some(exact) = self.overrides.get(trimmed) {
             return exact.clone();
         }
+        // A manzai comedian without its own voices.json entry uses its drawn character's entry.
+        let key = crate::roles::voice_key(trimmed);
+        if key != trimmed {
+            if let Some(exact) = self.overrides.get(key) {
+                return exact.clone();
+            }
+        }
         for (k, v) in &self.overrides {
             if !k.is_empty() && trimmed.contains(k.as_str()) {
                 return v.clone();
@@ -82,6 +89,7 @@ impl VoiceBank {
             || trimmed.contains("ぬくみ")
             || trimmed.contains("ロボ")
             || trimmed.contains(crate::roles::MC_NAME)
+            || crate::roles::cast_role(trimmed).is_some()
             || self.overrides.contains_key(trimmed)
         {
             return opts;
@@ -113,6 +121,8 @@ impl VoiceBank {
 }
 
 pub fn default_speaker_options(speaker: &str) -> KudaOptions {
+    // Manzai comedians (くえんPCふぉー / Qwenまっく4 …) borrow ロボアンカ's / ぬくみ's voice.
+    let speaker = crate::roles::voice_key(speaker);
     let mut opts = KudaOptions {
         sr_out: SAMPLE_RATE,
         seed: 42,
