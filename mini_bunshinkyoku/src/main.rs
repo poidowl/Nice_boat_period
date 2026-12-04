@@ -2125,6 +2125,7 @@ fn main() {
 
     mini_bunshinkyoku::interview_status::watch(cfg.work_dir.clone());
     mini_bunshinkyoku::stage::set_rust_nukumi_off_file(cfg.work_dir.join("rust_nukumi.off"));
+    mini_bunshinkyoku::roles::set_mouth_split_off_file(cfg.work_dir.join("mouth_split.off"));
     mini_bunshinkyoku::rust_nukumi::set_wardrobe_paths(
         mini_bunshinkyoku::nukumi_outfit::NukumiPaths::for_air(&cfg.repo_dir, &cfg.work_dir),
     );

@@ -13,6 +13,7 @@ pub mod m1_meter;
 pub mod nukumi_outfit;
 pub mod obs_import;
 pub mod rtmp_relay;
+pub mod roles;
 pub mod rust_nukumi;
 pub mod shelf;
 pub mod stage;
