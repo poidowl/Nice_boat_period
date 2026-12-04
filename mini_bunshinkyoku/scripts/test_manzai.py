@@ -990,5 +990,91 @@ class InjectEndToEndTest(unittest.TestCase):
             self.assertEqual(len([o for o in air.seen if o["round"] == 1 and o["role"] in ("robo", "maru3")]), 4)
 
 
+class OdaiNoticeTest(unittest.TestCase):
+    """配信画面の「お題」案内（src/odai_notice.rs の NOTICE_TEXT）: 字が出るか、出す条件が bridge と同じか。"""
+
+    ROOT = Path(__file__).resolve().parent.parent
+    RS = (ROOT / "src" / "odai_notice.rs").read_text(encoding="utf-8")
+
+    def const(self, name: str) -> str:
+        import re
+        m = re.search(r'pub const %s: &str = "([^"]*)";' % name, self.RS)
+        self.assertIsNotNone(m, name)
+        return m.group(1)
+
+    def test_text_is_short_jis_and_mentions_odai(self):
+        text = self.const("NOTICE_TEXT")
+        self.assertIn("お題", text)
+        self.assertLessEqual(len(text), 40)  # 一行に収まる短さ
+        for ch in text:
+            try:
+                ch.encode("euc_jp")  # JIS X 0208 外（機種依存文字）が混ざっていないこと
+            except UnicodeEncodeError:
+                self.fail("not JIS: %r (U+%04X)" % (ch, ord(ch)))
+            self.assertNotEqual(ch.encode("euc_jp")[:1], b"\x8f", "JIS X 0212 char: %r" % ch)
+
+    def test_every_glyph_exists_in_the_font(self):
+        text = self.const("NOTICE_TEXT")
+        import render_odai_notice_pgm as r
+        path = r.font_path()
+        if path is None:
+            self.skipTest("no CJK font here")
+        try:
+            from fontTools.ttLib import TTCollection, TTFont
+        except ImportError:
+            self.skipTest("fontTools not installed")
+        fonts = TTCollection(path).fonts if path.endswith(".ttc") else [TTFont(path)]
+        # JP 字形が入っている最初のフォント（Noto の .ttc は 先頭が JP）
+        cmap = fonts[0].getBestCmap()
+        missing = [c for c in text if ord(c) not in cmap]
+        self.assertEqual(missing, [], "glyph missing from %s" % path)
+
+    def test_renderer_draws_a_short_bright_strip(self):
+        import subprocess
+        script = self.ROOT / "scripts" / "render_odai_notice_pgm.py"
+        text = self.const("NOTICE_TEXT")
+        w_max, h = int(self.const_int("NOTICE_MAX_W")), int(self.const_int("NOTICE_H"))
+        r = subprocess.run([sys.executable, str(script), text], capture_output=True)
+        if r.returncode != 0:
+            self.skipTest("renderer has no CJK font / Pillow here")
+        head, _, rest = r.stdout.partition(b"\n255\n")
+        magic, size = head.split(b"\n", 1)
+        w, hh = (int(x) for x in size.split())
+        self.assertEqual(magic, b"P6")
+        self.assertEqual(hh, h)
+        self.assertLessEqual(w, w_max)
+        self.assertEqual(len(rest), w * hh * 3)
+        bright = sum(1 for i in range(0, len(rest), 3) if max(rest[i:i + 3]) > 100)
+        self.assertGreater(bright, 500)
+        # 背景は真っ黒（キー抜き）のまま、左右の余白に字がはみ出さない
+        for y in range(hh):
+            row = rest[y * w * 3:(y + 1) * w * 3]
+            self.assertEqual(max(row[:6]), 0)
+            self.assertEqual(max(row[-6:]), 0)
+
+    def const_int(self, name: str) -> str:
+        import re
+        m = re.search(r"pub const %s: i32 = (\d+);" % name, self.RS)
+        self.assertIsNotNone(m, name)
+        return m.group(1)
+
+    def test_show_rule_is_the_same_as_the_comment_bridge(self):
+        # 同じ合図ファイル・止めスイッチ・120 秒（yt_now_bridge.manzai_active と食い違うと嘘の案内になる）
+        self.assertEqual(self.const("ALIVE_FILE"), bridge.MANZAI_ALIVE)
+        self.assertEqual(self.const("MANZAI_OFF_FILE"), bridge.MANZAI_OFF)
+        import re
+        self.assertEqual(int(re.search(r"ALIVE_MAX_AGE: Duration = Duration::from_secs\((\d+)\)", self.RS).group(1)), 120)
+        with tempfile.TemporaryDirectory() as d:
+            work = Path(d)
+            self.assertFalse(bridge.manzai_active(work))
+            (work / bridge.MANZAI_ALIVE).write_text("")
+            self.assertTrue(bridge.manzai_active(work))
+            (work / bridge.MANZAI_OFF).write_text("")
+            self.assertFalse(bridge.manzai_active(work))
+
+    def test_loop_writes_the_alive_file_the_notice_watches(self):
+        self.assertEqual(self.const("ALIVE_FILE"), L.ALIVE_NAME)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

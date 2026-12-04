@@ -2232,6 +2232,7 @@ fn main() {
         mini_bunshinkyoku::nukumi_outfit::NukumiPaths::for_air(&cfg.repo_dir, &cfg.work_dir),
     );
     mini_bunshinkyoku::m1_meter::start(cfg.work_dir.clone());
+    mini_bunshinkyoku::odai_notice::start(cfg.work_dir.clone(), cfg.scripts_dir.clone());
     let mut engine = AirEngine::spawn(cfg.target.clone(), cfg.sw_encode, cfg.realtime)
         .unwrap_or_else(|e| {
             eprintln!("[mini_bunshinkyoku] failed to start AirEngine: {}", e);

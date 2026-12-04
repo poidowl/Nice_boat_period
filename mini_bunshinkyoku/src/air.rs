@@ -502,6 +502,7 @@ impl AirEngine {
 
                 let mut frame_buf = vec![0u8; FRAME_BYTES];
                 stage_world.set_lip(lip_now);
+                stage_world.set_odai_notice(crate::odai_notice::current());
                 let render_t0 = Instant::now();
                 stage_world.step_and_render(
                     &mut frame_buf,
