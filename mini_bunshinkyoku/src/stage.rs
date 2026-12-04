@@ -568,6 +568,8 @@ pub struct StageWorld {
     pub last_motion_pct: f32,
     /// ハイスピードRustぬくみ in the right column (experiment). `None` = not drawn.
     rust_nukumi: Option<RustNukumi>,
+    /// The 「お題」 viewer guide while it is true (`odai_notice`); drawn under the subtitle card, never in NICE_BOAT.
+    odai_notice: Option<Arc<SubtitleOverlay>>,
     rust_nukumi_off: bool,
     /// Per-speaker mouths (`MOUTH_SPLIT`); refreshed once a second.
     mouth_split: bool,
@@ -625,6 +627,7 @@ impl StageWorld {
             prev_subsample: Vec::new(),
             last_motion_pct: 0.0,
             rust_nukumi: None,
+            odai_notice: None,
             rust_nukumi_off: false,
             mouth_split: crate::roles::mouth_split_env_allows(),
             lip: None,
@@ -663,6 +666,11 @@ impl StageWorld {
     #[cfg(test)]
     pub(crate) fn rust_nukumi_look(&self) -> Option<crate::nukumi_outfit::Look> {
         self.rust_nukumi.as_ref().map(|r| r.look())
+    }
+
+    /// The viewer guide picture to draw this frame (`None` = hidden). Set by the air loop.
+    pub fn set_odai_notice(&mut self, pic: Option<Arc<SubtitleOverlay>>) {
+        self.odai_notice = pic;
     }
 
     /// Mouth timeline of the clip on air this frame (`None` between lines).
@@ -926,6 +934,14 @@ impl StageWorld {
                     }
                 }
             }
+        }
+
+        // 8. 「お題」 viewer guide: bottom-left strip under the M1 meter and the subtitle card. NICE_BOAT
+        // returned at the top of this function, so it is never drawn over the Niceboat card.
+        if let Some(pic) = self.odai_notice.as_deref() {
+            use crate::odai_notice::{NOTICE_X, NOTICE_Y};
+            fill_rect(buf, NOTICE_X, NOTICE_Y, pic.width as i32, pic.height as i32, [15, 23, 42], 215);
+            blit_keyed(buf, pic, NOTICE_X, NOTICE_Y);
         }
 
         self.update_motion_metric(buf);
@@ -3407,5 +3423,153 @@ mod frame_cost_t24 {
             total += t0.elapsed();
         }
         println!("STAGE_FRAME_MS {spk} {:.3}", total.as_secs_f64() * 1000.0 / n as f64);
+    }
+}
+
+#[cfg(test)]
+mod odai_notice_t24 {
+    use super::*;
+    use crate::odai_notice::{NOTICE_H, NOTICE_MAX_W, NOTICE_X, NOTICE_Y};
+
+    fn solid_picture() -> Arc<SubtitleOverlay> {
+        // A worst-case wide guide (the full strip width) in bright type colour.
+        let (w, h) = (NOTICE_MAX_W as usize, NOTICE_H as usize);
+        Arc::new(SubtitleOverlay { width: w, height: h, rgb: [253u8, 224, 71].repeat(w * h) })
+    }
+
+    fn render(state: AirState, pic: Option<Arc<SubtitleOverlay>>, card: Option<&SubtitleOverlay>) -> Vec<u8> {
+        let mut world = StageWorld::new();
+        world.enable_rust_nukumi();
+        world.set_odai_notice(pic);
+        let mut buf = vec![0u8; FRAME_BYTES];
+        let cue = SceneCue::default();
+        for f in 1..8u64 {
+            world.step_and_render(&mut buf, state, f, "ロボアンカ", 0.0, &cue, card, OTHER_LINE_BRAIN);
+        }
+        buf
+    }
+
+    /// Bounding box (x0, y0, x1, y1) of the pixels that differ.
+    fn diff_bounds(a: &[u8], b: &[u8]) -> Option<(i32, i32, i32, i32)> {
+        let (mut x0, mut y0, mut x1, mut y1) = (i32::MAX, i32::MAX, -1, -1);
+        for y in 0..HEIGHT {
+            for x in 0..WIDTH {
+                let p = (y * WIDTH + x) * 3;
+                if a[p..p + 3] != b[p..p + 3] {
+                    x0 = x0.min(x as i32);
+                    y0 = y0.min(y as i32);
+                    x1 = x1.max(x as i32);
+                    y1 = y1.max(y as i32);
+                }
+            }
+        }
+        (x1 >= 0).then_some((x0, y0, x1, y1))
+    }
+
+    #[test]
+    fn guide_is_drawn_in_its_strip_and_touches_nothing_else() {
+        let bare = render(AirState::Live, None, None);
+        let with = render(AirState::Live, Some(solid_picture()), None);
+        let (x0, y0, x1, y1) = diff_bounds(&bare, &with).expect("the guide must show");
+        assert!(x0 >= NOTICE_X && y0 >= NOTICE_Y, "guide starts at its strip ({x0},{y0})");
+        assert!(x1 < NOTICE_X + NOTICE_MAX_W && y1 < NOTICE_Y + NOTICE_H, "guide stays in its strip ({x1},{y1})");
+        // Not over the subtitle card (y 526..678), the M1 meter (y 570..682), Rust ぬくみ or the build stamp.
+        assert!(y0 > 678, "below the subtitle card");
+        assert!(y0 > crate::m1_meter::METER_Y + crate::m1_meter::METER_H, "below the M1 meter");
+        assert!(x1 < crate::rust_nukumi::BOX_X, "left of Rust ぬくみ");
+    }
+
+    #[test]
+    fn guide_never_shows_during_nice_boat() {
+        let bare = render(AirState::NiceBoat, None, None);
+        let with = render(AirState::NiceBoat, Some(solid_picture()), None);
+        assert_eq!(bare, with, "NICE_BOAT frame must be identical with or without the guide");
+        // ...and it is back as soon as the state is live again.
+        let live = render(AirState::Live, Some(solid_picture()), None);
+        assert_ne!(live, render(AirState::Live, None, None));
+    }
+
+    #[test]
+    fn guide_leaves_subtitle_card_and_hud_badges_alone() {
+        let card = SubtitleOverlay { width: 380, height: 148, rgb: [255u8, 255, 255].repeat(380 * 148) };
+        let bare = render(AirState::Live, None, Some(&card));
+        let with = render(AirState::Live, Some(solid_picture()), Some(&card));
+        for (name, (cx0, cy0, cx1, cy1)) in [
+            ("subtitle card", (437, 526, 843, 679)),
+            ("LIVE badge row", (0, 0, WIDTH as i32, 60)),
+            ("Rust ぬくみ column", (crate::rust_nukumi::BOX_X, 0, WIDTH as i32, 700)),
+            ("M1 meter", (0, 540, 460, 684)),
+        ] {
+            for y in cy0..cy1 {
+                for x in cx0..cx1 {
+                    let p = (y as usize * WIDTH + x as usize) * 3;
+                    assert_eq!(&bare[p..p + 3], &with[p..p + 3], "{name} changed at ({x},{y})");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn real_picture_renders_when_a_cjk_font_is_here() {
+        let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/render_odai_notice_pgm.py");
+        let Some(pic) = crate::odai_notice::render_picture(&script, crate::odai_notice::NOTICE_TEXT) else {
+            eprintln!("skipped: render_odai_notice_pgm.py has no CJK font here");
+            return;
+        };
+        assert_eq!(pic.height as i32, NOTICE_H);
+        assert!(pic.width as i32 <= NOTICE_MAX_W);
+        let ink = pic.rgb.chunks(3).filter(|p| p[0].max(p[1]).max(p[2]) > 100).count();
+        assert!(ink > 500, "the picture must carry readable type ({ink} bright px)");
+        let bare = render(AirState::Live, None, None);
+        let with = render(AirState::Live, Some(Arc::new(pic)), None);
+        let (x0, y0, x1, y1) = diff_bounds(&bare, &with).unwrap();
+        assert!(x0 >= NOTICE_X && y0 >= NOTICE_Y && x1 < NOTICE_X + NOTICE_MAX_W && y1 < NOTICE_Y + NOTICE_H);
+    }
+
+    /// Writes one full frame as PPM (offline preview only):
+    /// `ODAI_PREVIEW=/path/odai.ppm cargo test dump_odai_notice_preview -- --ignored`
+    /// Worst case on purpose: manzai C.B. block, a 4-line subtitle, thinking text, meter, clock and stamp.
+    #[test]
+    #[ignore]
+    fn dump_odai_notice_preview() {
+        let Some(path) = std::env::var_os("ODAI_PREVIEW") else { return };
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts");
+        let run = |args: Vec<String>| std::process::Command::new("python3").args(args).output().unwrap();
+        let tmp = std::env::temp_dir();
+        let txt = tmp.join("odai_prev_think.txt");
+        let ppm = tmp.join("odai_prev_think.ppm");
+        std::fs::write(&txt, "まず、LLMの使い道を考える。\n業務の要約、下書き、翻訳。".repeat(40)).unwrap();
+        run(vec![dir.join("render_thinking_pgm.py").display().to_string(), txt.display().to_string(), ppm.display().to_string()]);
+        if let Ok(b) = std::fs::read(&ppm) {
+            set_thinking_overlay(Some(&b));
+        }
+        let card_ppm = tmp.join("odai_prev_card.ppm");
+        run(vec![
+            dir.join("render_sub_pgm.py").display().to_string(),
+            "PC".into(),
+            "ほんまにコメントで漫才のお題が決まるんか、ちょっと試してみようや".into(),
+            "LIVE".into(),
+            card_ppm.display().to_string(),
+        ]);
+        let card = std::fs::read(&card_ppm).ok().and_then(|b| SubtitleOverlay::from_pnm_bytes(&b));
+        let now = std::time::Instant::now();
+        cb_manzai_note("robo", "PC", CB_PC_MODEL, CB_PC_SPEC, now);
+        cb_manzai_note("maru3", "Mac", CB_MAC_MODEL, CB_MAC_SPEC, now);
+        let pic = crate::odai_notice::render_picture(&dir.join("render_odai_notice_pgm.py"), crate::odai_notice::NOTICE_TEXT)
+            .map(Arc::new);
+        let mut world = StageWorld::new();
+        world.enable_rust_nukumi();
+        world.set_odai_notice(pic);
+        let mut buf = vec![0u8; FRAME_BYTES];
+        for f in 1..20u64 {
+            world.step_and_render(&mut buf, AirState::Live, f, "PC", 0.6, &SceneCue::default(), card.as_ref(), OTHER_LINE_BRAIN);
+        }
+        let s = crate::m1_meter::M1Snapshot { level: Some(1), free_pct: Some(66), cpu_pct: Some(32), swap_mb: Some(0) };
+        crate::m1_meter::paint_meter(&mut buf, &s, Some(3.4));
+        crate::m1_meter::paint_clock(&mut buf, &crate::m1_meter::jst_from_unix(1_796_322_245));
+        crate::m1_meter::paint_build_stamp(&mut buf, "#54 · 6774d7a");
+        let mut out = format!("P6\n{} {}\n255\n", WIDTH, HEIGHT).into_bytes();
+        out.extend_from_slice(&buf);
+        std::fs::write(path, out).unwrap();
     }
 }

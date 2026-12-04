@@ -13,6 +13,7 @@ pub mod m1_meter;
 pub mod manzai;
 pub mod nukumi_outfit;
 pub mod obs_import;
+pub mod odai_notice;
 pub mod roles;
 pub mod rtmp_relay;
 pub mod rust_nukumi;
