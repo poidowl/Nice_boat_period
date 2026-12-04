@@ -2443,11 +2443,16 @@ fn main() {
                             &ml.spec,
                             Instant::now(),
                         );
-                        meta.manzai_voice = if manzai_gate.voice_map_on(Instant::now()) {
+                        let per_line = if manzai_gate.voice_map_on(Instant::now()) {
                             ml.voice
                         } else {
                             None
                         };
+                        // Everyone (PC, Mac, MC) talks a bit faster; <work>/manzai_speed tunes it live.
+                        meta.manzai_voice = mini_bunshinkyoku::manzai::with_talk_speed(
+                            per_line,
+                            manzai_gate.talk_speed(),
+                        );
                         meta.line_no = 1;
                         meta.exp_id = cur_stage.exp_id.clone();
                         pending.push_back((
