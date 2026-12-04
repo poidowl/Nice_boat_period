@@ -433,10 +433,106 @@ def render_flash(out_dir: str, speaker: str, state: str, note: str, english: str
         render_card(speaker, subtitle, state, os.path.join(out_dir, f"{i:04d}.ppm"), english, big=True)
 
 
+# --- 中国語の字を鳴らしたフレーズ以降を、台詞が終わるまで残して1文字ずつ出す（--hold） ---------------
+HOLD_Y = 44            # 字幕の1行目の位置（flash の大きい字幕と同じ）
+HOLD_BOTTOM = CARD_H - 2   # 字の下端がここを越えない
+HOLD_SUB_MIN = 22      # 行が増えるとここまで字を小さくする（通常の字幕の下限 24 より少し小さい）
+
+
+def _hold_layout(draw, font_path: str, text: str, flags: list):
+    """全文を先に1度だけ折り返して決める（字の位置は途中で動かない）。(字の大きさ, 行ごとの字の番号, 行の高さ)。"""
+    from PIL import ImageFont
+
+    best = None
+    for size in range(FLASH_SUB_MAX, HOLD_SUB_MIN - 1, -2):
+        font = ImageFont.truetype(font_path, size)
+        widths = [int(draw.textlength(ch, font=font)) + (2 * ZH_STROKE if f else 0) for ch, f in zip(text, flags)]
+        rows, cur, cur_w = [], [], 0
+        for i, w in enumerate(widths):
+            if cur and cur_w + w > FLASH_SUB_MAX_W:
+                rows.append(cur)
+                cur, cur_w = [], 0
+            cur.append(i)
+            cur_w += w
+        if cur:
+            rows.append(cur)
+        step = size + 1
+        best = (size, rows, step, widths)
+        if len(rows) <= _hold_max_rows(size):
+            break
+    return best
+
+
+def _hold_max_rows(size: int) -> int:
+    """この大きさの字が、下の端で切れずに縦に並べられる行数。"""
+    return max(1, (HOLD_BOTTOM - HOLD_Y - int(size * 1.3) - 2 * ZH_STROKE) // (size + 1) + 1)
+
+
+def render_hold(out_dir: str, speaker: str, state: str, text: str, counts: list) -> bool:
+    """text の先頭 n 文字ぶん（n は counts の各値）を出したカードを 0000.ppm から順に書く。
+
+    赤＋金縁は render_with_pillow と同じ。文字の位置は全文の折り返しで固定で、行の左端に揃えて
+    右へ伸ばす（1文字ずつ出しても字が横に動かない）。Pillow が無いときは False（呼ぶ側は今までの字幕に戻す）。
+    """
+    try:
+        from PIL import Image, ImageDraw, ImageFont
+    except ImportError:
+        return False
+    font_path = next((p for p in FONT_CANDIDATES if os.path.exists(p)), None)
+    if not font_path or not text:
+        return False
+    os.makedirs(out_dir, exist_ok=True)
+    base_ppm = os.path.join(out_dir, "base.ppm")
+    if not render_with_pillow(speaker, "", state, base_ppm, "", True):  # 話者の行とバッジはいつもの描き方のまま
+        return False
+    base = Image.open(base_ppm).convert("RGB")
+    os.remove(base_ppm)
+
+    flags = zh_flags(text)
+    scratch = ImageDraw.Draw(base)
+    size, rows, step, widths = _hold_layout(scratch, font_path, text, flags)
+    font = ImageFont.truetype(font_path, size)
+    row_of = {}
+    for r, idxs in enumerate(rows):
+        for i in idxs:
+            row_of[i] = r
+    # 行の左端は全行そろえる（いちばん長い行で中央寄せ）。1行だけなら普通の字幕と同じ中央寄せ。
+    block_x = max(PAD, (CARD_W - max(sum(widths[i] for i in idxs) for idxs in rows)) // 2)
+    row_x = [block_x] * len(rows)
+    max_rows = _hold_max_rows(size)
+    for n_idx, n in enumerate(counts):
+        n = max(0, min(int(n), len(text)))
+        img = base.copy()
+        draw = ImageDraw.Draw(img)
+        last_row = row_of[n - 1] if n else 0
+        first_row = max(0, last_row - max_rows + 1)  # 行が入りきらない長さのときだけ古い行から外す
+        for r in range(first_row, last_row + 1):
+            x = row_x[r]
+            y = HOLD_Y + (r - first_row) * step
+            for i in rows[r]:
+                if i >= n:
+                    break
+                ch = text[i]
+                if flags[i]:
+                    draw.text((x + ZH_STROKE, y), ch, font=font, fill=ZH_FILL,
+                              stroke_width=ZH_STROKE, stroke_fill=ZH_EDGE)
+                else:
+                    draw.text((x, y), ch, font=font, fill=(248, 250, 252))
+                x += widths[i]
+        with open(os.path.join(out_dir, f"{n_idx:04d}.ppm"), "wb") as f:
+            f.write(f"P6\n{CARD_W} {CARD_H}\n255\n".encode("ascii"))
+            f.write(img.tobytes())
+    return True
+
+
 def main() -> None:
     if len(sys.argv) > 1 and sys.argv[1] == "--self-test":
         run_self_test()
         return
+    if len(sys.argv) > 1 and sys.argv[1] == "--hold":
+        # --hold <out_dir> <speaker> <state> <text> <n1> <n2> ...  （Pillow が無ければ exit 3）
+        ok = render_hold(sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5], [int(a) for a in sys.argv[6:]])
+        sys.exit(0 if ok else 3)
     if len(sys.argv) > 1 and sys.argv[1] == "--flash":
         render_flash(sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6], sys.argv[7:])
         return
