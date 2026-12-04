@@ -201,6 +201,100 @@ pub fn plan_flash(
     out
 }
 
+/// One step of the Chinese-hold subtitle: from `start_ms` the card shows the first `shown`
+/// characters of [`ZhHold::text`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HoldStep {
+    pub start_ms: u32,
+    pub shown: usize,
+}
+
+/// Subtitle plan for a line with Chinese in it: the phrase holding the gong character, and every
+/// phrase after it, become one card that is never cleared. The text before the Chinese character
+/// shows at once; from the Chinese character on, one character is added at a time, timed to the
+/// same mora onsets the gong uses, until the line has been spoken.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ZhHold {
+    /// Index of the first flash chunk this plan replaces (chunks before it play as usual).
+    pub chunk_idx: usize,
+    /// The held text: the chunks from `chunk_idx` on, joined.
+    pub text: String,
+    pub steps: Vec<HoldStep>,
+}
+
+/// Longest held text. A longer one keeps the usual flash phrases (it would mean dozens of cards).
+pub const ZH_HOLD_MAX_CHARS: usize = 80;
+
+/// Plan the Chinese-hold subtitle. `zh_frac` is the orchestrator's `zh_start` (position of the first
+/// Chinese character in the display text, 0..1), the same value that places the gong, so the
+/// character shows up at the moment of the gong. None when the plan does not apply.
+pub fn plan_zh_hold(
+    display: &str,
+    chunks: &[FlashChunk],
+    zh_frac: f64,
+    mora_starts_ms: &[u32],
+    total_ms: u32,
+) -> Option<ZhHold> {
+    if !zh_frac.is_finite() || chunks.is_empty() {
+        return None;
+    }
+    let disp: Vec<char> = display.chars().collect();
+    let n = disp.len();
+    if n == 0 {
+        return None;
+    }
+    let p = (zh_frac.clamp(0.0, 1.0) * n as f64).round() as usize;
+
+    // The chunks are the display text without whitespace; find each chunk character's place in it.
+    let mut flat: Vec<(char, usize)> = Vec::new();
+    for (ci, c) in chunks.iter().enumerate() {
+        flat.extend(c.text.chars().map(|ch| (ch, ci)));
+    }
+    let mut at: Vec<usize> = Vec::with_capacity(flat.len());
+    let mut dp = 0usize;
+    for &(ch, _) in &flat {
+        while dp < n && disp[dp] != ch {
+            dp += 1;
+        }
+        if dp >= n {
+            return None;
+        }
+        at.push(dp);
+        dp += 1;
+    }
+
+    let q = at.iter().position(|&d| d >= p)?;
+    let k = flat[q].1;
+    let head = flat.iter().position(|&(_, ci)| ci == k)?;
+    let text: Vec<char> = flat[head..].iter().map(|&(ch, _)| ch).collect();
+    if text.len() > ZH_HOLD_MAX_CHARS {
+        return None;
+    }
+    let prefix = q - head;
+    let time_of = |flat_idx: usize| time_at_fraction(at[flat_idx] as f64 / n as f64, mora_starts_ms, total_ms);
+
+    let floor_ms = if k > 0 { chunks[k - 1].start_ms } else { 0 };
+    let t_zh = time_of(q).max(floor_ms);
+    // Text before the Chinese character shows with its phrase; with none, wait for the gong.
+    let first = if prefix > 0 { chunks[k].start_ms.min(t_zh).max(floor_ms) } else { t_zh };
+
+    let mut steps: Vec<HoldStep> = Vec::new();
+    if prefix > 0 {
+        steps.push(HoldStep { start_ms: first, shown: prefix });
+    }
+    let mut prev = first;
+    for (j, flat_idx) in (q..flat.len()).enumerate() {
+        let t = time_of(flat_idx).max(prev);
+        let shown = prefix + j + 1;
+        match steps.last_mut() {
+            Some(last) if last.start_ms == t => last.shown = shown, // same mora: the later card replaces it
+            _ => steps.push(HoldStep { start_ms: t, shown }),
+        }
+        prev = t;
+    }
+    Some(ZhHold { chunk_idx: k, text: text.into_iter().collect(), steps })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -261,5 +355,62 @@ mod tests {
     #[test]
     fn empty_display_yields_no_frames() {
         assert!(plan_flash("", "あ", &[0], 100).is_empty());
+    }
+
+    fn moras(n: u32, step: u32) -> Vec<u32> {
+        (0..n).map(|i| i * step).collect()
+    }
+
+    #[test]
+    fn zh_hold_keeps_the_gong_phrase_and_reveals_one_char_at_a_time_to_the_end() {
+        let display = "ワシの冷蔵庫は这个ええやろ、ほんまやで";
+        let n = display.chars().count();
+        let onsets = moras(40, 100); // 4 s
+        let chunks = plan_flash(display, "わしのれいぞうこはこのええやろ、ほんまやで", &onsets, 4000);
+        let frac = 7.0 / n as f64; // 这
+        let hold = plan_zh_hold(display, &chunks, frac, &onsets, 4000).expect("plan");
+        assert!(hold.text.starts_with("ワシの冷蔵庫は") || hold.text.contains("这个ええやろ"), "{}", hold.text);
+        assert!(hold.text.ends_with("ほんまやで"));
+        // never cleared: every step extends the previous one, the last shows everything
+        assert!(hold.steps.windows(2).all(|w| w[0].shown < w[1].shown && w[0].start_ms < w[1].start_ms));
+        assert_eq!(hold.steps.last().unwrap().shown, hold.text.chars().count());
+        // from the Chinese character on, one character per step
+        let zh_at = hold.text.chars().position(|c| c == '这').unwrap();
+        let after: Vec<&HoldStep> = hold.steps.iter().filter(|s| s.shown > zh_at).collect();
+        assert_eq!(after[0].shown, zh_at + 1, "the Chinese character appears alone, not with its neighbours");
+        assert!(after.windows(2).all(|w| w[1].shown - w[0].shown >= 1));
+        // the character shows at the gong's moment
+        assert_eq!(after[0].start_ms, time_at_fraction(frac, &onsets, 4000));
+        // all steps start inside the line
+        assert!(hold.steps.iter().all(|s| s.start_ms <= 4000));
+    }
+
+    #[test]
+    fn zh_hold_starts_after_the_previous_phrase_and_waits_for_the_gong_without_a_prefix() {
+        let display = "まず、这个ええやろ";
+        let onsets = moras(20, 100);
+        let chunks = plan_flash(display, "まず、このええやろ", &onsets, 2000);
+        assert!(chunks.len() >= 2, "{chunks:?}");
+        let frac = 3.0 / display.chars().count() as f64; // 这 is the first char of its phrase
+        let hold = plan_zh_hold(display, &chunks, frac, &onsets, 2000).unwrap();
+        assert_eq!(hold.chunk_idx, 1);
+        assert!(hold.text.starts_with('这'));
+        assert_eq!(hold.steps[0].shown, 1, "no blank card before the Chinese character");
+        assert!(hold.steps[0].start_ms >= chunks[0].start_ms);
+        assert_eq!(hold.steps[0].start_ms, time_at_fraction(frac, &onsets, 2000));
+    }
+
+    #[test]
+    fn zh_hold_declines_bad_input() {
+        let onsets = moras(10, 100);
+        let chunks = plan_flash("ええやろ", "ええやろ", &onsets, 1000);
+        assert!(plan_zh_hold("ええやろ", &chunks, f64::NAN, &onsets, 1000).is_none());
+        assert!(plan_zh_hold("", &[], 0.5, &onsets, 1000).is_none());
+        let long = "あ".repeat(ZH_HOLD_MAX_CHARS + 5);
+        let chunks = plan_flash(&long, "あ", &onsets, 1000);
+        assert!(plan_zh_hold(&long, &chunks, 0.0, &onsets, 1000).is_none());
+        // a chunk that is not in the display text cannot be placed
+        let alien = vec![FlashChunk { text: "xyz".into(), start_ms: 0 }];
+        assert!(plan_zh_hold("ええやろ", &alien, 0.0, &onsets, 1000).is_none());
     }
 }

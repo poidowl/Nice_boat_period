@@ -5,6 +5,9 @@ import os
 import subprocess
 import sys
 
+# macOS では最初から JXA で描く（M1 の python3 には Pillow が無いと分かっているので、毎回 import を試さない）。
+ON_MAC = sys.platform == "darwin"
+
 try:  # 中国語（簡体字・JIS 外の漢字・ハングル）の字を赤＋金縁で出す。判定は漫才ループの見張りと同じ。
     import manzai_guard as _guard
 except Exception:  # noqa: BLE001 -- 見つからなくても字幕は出す（色が付かないだけ）
@@ -417,10 +420,18 @@ def run_self_test() -> None:
 
 
 def render_card(speaker: str, subtitle: str, state: str, out_ppm: str, english: str = "", big: bool = False) -> None:
-    if not (
-        render_with_pillow(speaker, subtitle, state, out_ppm, english, big)
-        or render_with_macos_jxa(speaker, subtitle, state, out_ppm, english, big)
-    ):
+    # Mac は JXA が先（Pillow は JXA が失敗したときだけ試す）。Mac 以外（箱・テスト）は Pillow だけ。
+    ok = False
+    if ON_MAC:
+        try:
+            ok = render_with_macos_jxa(speaker, subtitle, state, out_ppm, english, big)
+        except (subprocess.CalledProcessError, OSError):
+            ok = False
+        if not ok:
+            ok = render_with_pillow(speaker, subtitle, state, out_ppm, english, big)
+    else:
+        ok = render_with_pillow(speaker, subtitle, state, out_ppm, english, big)
+    if not ok:
         with open(out_ppm, "wb") as f:
             f.write(f"P6\n{CARD_W} {CARD_H}\n255\n".encode("ascii"))
             f.write(bytes(CARD_W * CARD_H * 3))
@@ -433,10 +444,251 @@ def render_flash(out_dir: str, speaker: str, state: str, note: str, english: str
         render_card(speaker, subtitle, state, os.path.join(out_dir, f"{i:04d}.ppm"), english, big=True)
 
 
+# --- 中国語の字を鳴らしたフレーズ以降を、台詞が終わるまで残して1文字ずつ出す（--hold） ---------------
+HOLD_Y = 44            # 字幕の1行目の位置（flash の大きい字幕と同じ）
+HOLD_BOTTOM = CARD_H - 2   # 字の下端がここを越えない
+HOLD_SUB_MIN = 22      # 行が増えるとここまで字を小さくする（通常の字幕の下限 24 より少し小さい）
+
+
+def _hold_layout(draw, font_path: str, text: str, flags: list):
+    """全文を先に1度だけ折り返して決める（字の位置は途中で動かない）。(字の大きさ, 行ごとの字の番号, 行の高さ)。"""
+    from PIL import ImageFont
+
+    best = None
+    for size in range(FLASH_SUB_MAX, HOLD_SUB_MIN - 1, -2):
+        font = ImageFont.truetype(font_path, size)
+        widths = [int(draw.textlength(ch, font=font)) + (2 * ZH_STROKE if f else 0) for ch, f in zip(text, flags)]
+        rows, cur, cur_w = [], [], 0
+        for i, w in enumerate(widths):
+            if cur and cur_w + w > FLASH_SUB_MAX_W:
+                rows.append(cur)
+                cur, cur_w = [], 0
+            cur.append(i)
+            cur_w += w
+        if cur:
+            rows.append(cur)
+        step = size + 1
+        best = (size, rows, step, widths)
+        if len(rows) <= _hold_max_rows(size):
+            break
+    return best
+
+
+def _hold_max_rows(size: int) -> int:
+    """この大きさの字が、下の端で切れずに縦に並べられる行数。"""
+    return max(1, (HOLD_BOTTOM - HOLD_Y - int(size * 1.3) - 2 * ZH_STROKE) // (size + 1) + 1)
+
+
+def render_hold_pillow(out_dir: str, speaker: str, state: str, text: str, counts: list) -> bool:
+    """text の先頭 n 文字ぶん（n は counts の各値）を出したカードを 0000.ppm から順に書く。
+
+    赤＋金縁は render_with_pillow と同じ。文字の位置は全文の折り返しで固定で、行の左端に揃えて
+    右へ伸ばす（1文字ずつ出しても字が横に動かない）。Pillow が無いときは False（呼ぶ側は今までの字幕に戻す）。
+    """
+    try:
+        from PIL import Image, ImageDraw, ImageFont
+    except ImportError:
+        return False
+    font_path = next((p for p in FONT_CANDIDATES if os.path.exists(p)), None)
+    if not font_path or not text:
+        return False
+    os.makedirs(out_dir, exist_ok=True)
+    base_ppm = os.path.join(out_dir, "base.ppm")
+    if not render_with_pillow(speaker, "", state, base_ppm, "", True):  # 話者の行とバッジはいつもの描き方のまま
+        return False
+    base = Image.open(base_ppm).convert("RGB")
+    os.remove(base_ppm)
+
+    flags = zh_flags(text)
+    scratch = ImageDraw.Draw(base)
+    size, rows, step, widths = _hold_layout(scratch, font_path, text, flags)
+    font = ImageFont.truetype(font_path, size)
+    row_of = {}
+    for r, idxs in enumerate(rows):
+        for i in idxs:
+            row_of[i] = r
+    # 行の左端は全行そろえる（いちばん長い行で中央寄せ）。1行だけなら普通の字幕と同じ中央寄せ。
+    block_x = max(PAD, (CARD_W - max(sum(widths[i] for i in idxs) for idxs in rows)) // 2)
+    row_x = [block_x] * len(rows)
+    max_rows = _hold_max_rows(size)
+    for n_idx, n in enumerate(counts):
+        n = max(0, min(int(n), len(text)))
+        img = base.copy()
+        draw = ImageDraw.Draw(img)
+        last_row = row_of[n - 1] if n else 0
+        first_row = max(0, last_row - max_rows + 1)  # 行が入りきらない長さのときだけ古い行から外す
+        for r in range(first_row, last_row + 1):
+            x = row_x[r]
+            y = HOLD_Y + (r - first_row) * step
+            for i in rows[r]:
+                if i >= n:
+                    break
+                ch = text[i]
+                if flags[i]:
+                    draw.text((x + ZH_STROKE, y), ch, font=font, fill=ZH_FILL,
+                              stroke_width=ZH_STROKE, stroke_fill=ZH_EDGE)
+                else:
+                    draw.text((x, y), ch, font=font, fill=(248, 250, 252))
+                x += widths[i]
+        with open(os.path.join(out_dir, f"{n_idx:04d}.ppm"), "wb") as f:
+            f.write(f"P6\n{CARD_W} {CARD_H}\n255\n".encode("ascii"))
+            f.write(img.tobytes())
+    return True
+
+
+# --- macOS（JXA）で同じ「1文字ずつ増やす字幕」を描く。M1 はこちらを通る（実機では未確認） -------------------
+# 1回の osascript で全ステップの PNG を書く（カードごとに osascript を起こさない）。引数:
+#   spk state markedText outDir counts("4,5,6,...")   markedText は中国語の区間を \uE000 … \uE001 で囲んだ全文。
+JXA_HOLD = r"""
+ObjC.import('Foundation');
+ObjC.import('AppKit');
+const args = $.NSProcessInfo.processInfo.arguments;
+const spk    = ObjC.unwrap(args.objectAtIndex(5));
+const st     = ObjC.unwrap(args.objectAtIndex(6));
+const marked = ObjC.unwrap(args.objectAtIndex(7));
+const outDir = ObjC.unwrap(args.objectAtIndex(8));
+const counts = ObjC.unwrap(args.objectAtIndex(9)).split(',').map((v) => parseInt(v, 10));
+const W = 386, H = 148, PAD = 12, STROKE = 2;
+const HOLD_Y = 44, HOLD_BOTTOM = H - 2, SUB_MAX = 48, SUB_MIN = 22, MAX_W = W - 2 * PAD - 16;
+// 全文を字ごとに分ける（赤い字かどうかの印つき）
+const chars = [];
+(function () {
+  let red = false;
+  Array.from(marked).forEach((ch) => {
+    if (ch === '\uE000') { red = true; }
+    else if (ch === '\uE001') { red = false; }
+    else { chars.push({ch: ch, red: red, str: $.NSString.stringWithString(ch)}); }
+  });
+})();
+function widthOf(s, attrs) { return $.NSString.stringWithString(s).sizeWithAttributes(attrs).width; }
+function cx(w) { return Math.max(PAD, (W - w) / 2); }
+function maxRowsFor(size) {
+  return Math.max(1, Math.floor((HOLD_BOTTOM - HOLD_Y - Math.floor(size * 1.3) - 2 * STROKE) / (size + 1)) + 1);
+}
+// 全文を先に1度だけ折り返す（字の位置は途中で動かない）。入る最大の大きさを選ぶ。
+let size = SUB_MAX, rows = [], widths = [];
+for (let z = SUB_MAX; z >= SUB_MIN; z -= 2) {
+  const a = $({'NSFont': $.NSFont.boldSystemFontOfSize(z)});
+  size = z;
+  widths = chars.map((c) => Math.ceil(widthOf(c.ch, a)) + (c.red ? 2 * STROKE : 0));
+  rows = [];
+  let cur = [], curW = 0;
+  widths.forEach((w, i) => {
+    if (cur.length > 0 && curW + w > MAX_W) { rows.push(cur); cur = []; curW = 0; }
+    cur.push(i); curW += w;
+  });
+  if (cur.length > 0) rows.push(cur);
+  if (rows.length <= maxRowsFor(z)) break;
+}
+const step = size + 1;
+const maxRows = maxRowsFor(size);
+const rowOf = {};
+rows.forEach((idxs, r) => idxs.forEach((i) => { rowOf[i] = r; }));
+let widest = 0;
+rows.forEach((idxs) => { let t = 0; idxs.forEach((i) => { t += widths[i]; }); widest = Math.max(widest, t); });
+const blockX = cx(widest);  // 全行の左端をそろえる（1行だけなら普通の字幕と同じ中央寄せ）
+// 色・フォントは render_with_macos_jxa と同じ
+const isBeep = (st === 'BEEP');
+const spkFont = $.NSFont.boldSystemFontOfSize(22);
+const spkCol = isBeep
+  ? $.NSColor.colorWithCalibratedRedGreenBlueAlpha(1.0, 0.77, 0.24, 1.0)
+  : (spk.indexOf('ぬくみ') >= 0
+      ? $.NSColor.colorWithCalibratedRedGreenBlueAlpha(1.0, 0.62, 0.59, 1.0)
+      : $.NSColor.colorWithCalibratedRedGreenBlueAlpha(0.61, 0.91, 1.0, 1.0));
+const subCol = isBeep
+  ? $.NSColor.colorWithCalibratedRedGreenBlueAlpha(0.99, 0.88, 0.45, 1.0)
+  : $.NSColor.colorWithCalibratedRedGreenBlueAlpha(0.97, 0.98, 0.99, 1.0);
+const badgeLabel = isBeep ? '  [BEEP]' : '  [LIVE]';
+const d1 = $({'NSFont': spkFont, 'NSColor': spkCol});
+const subFont = $.NSFont.boldSystemFontOfSize(size);
+const d2 = $({'NSFont': subFont, 'NSColor': subCol});
+const dGold = $({'NSFont': subFont, 'NSColor': $.NSColor.colorWithCalibratedRedGreenBlueAlpha(1.0, 0.80, 0.25, 1.0)});
+const dRed = $({'NSFont': subFont, 'NSColor': $.NSColor.colorWithCalibratedRedGreenBlueAlpha(1.0, 0.19, 0.19, 1.0)});
+const headerStr = $.NSString.stringWithString(spk + badgeLabel);
+const headerX = cx(widthOf(spk + badgeLabel, d1));
+const GOLD_OFFSETS = [[-2, 0], [2, 0], [0, -2], [0, 2], [-2, -2], [2, 2], [-2, 2], [2, -2]];
+function pad4(n) { return ('0000' + n).slice(-4); }
+counts.forEach((cnt, stepIdx) => {
+  const n = Math.max(0, Math.min(cnt, chars.length));
+  const rep = $.NSBitmapImageRep.alloc.initWithBitmapDataPlanesPixelsWidePixelsHighBitsPerSampleSamplesPerPixelHasAlphaIsPlanarColorSpaceNameBytesPerRowBitsPerPixel(
+    null, W, H, 8, 4, true, false, $.NSCalibratedRGBColorSpace, 0, 0
+  );
+  $.NSGraphicsContext.saveGraphicsState;
+  $.NSGraphicsContext.setCurrentContext($.NSGraphicsContext.graphicsContextWithBitmapImageRep(rep));
+  $.NSColor.blackColor.setFill;
+  $.NSBezierPath.fillRect($.NSMakeRect(0, 0, W, H));
+  headerStr.drawAtPointWithAttributes($.NSMakePoint(headerX, 108), d1);
+  const lastRow = n > 0 ? rowOf[n - 1] : 0;
+  const firstRow = Math.max(0, lastRow - maxRows + 1);  // 入りきらない長さのときだけ古い行から外す
+  for (let r = firstRow; r <= lastRow; r++) {
+    const y = H - (HOLD_Y + (r - firstRow) * step) - 1.2 * size;
+    let x = blockX;
+    for (let k = 0; k < rows[r].length; k++) {
+      const i = rows[r][k];
+      if (i >= n) break;
+      const c = chars[i];
+      if (c.red) {
+        GOLD_OFFSETS.forEach((o) => { c.str.drawAtPointWithAttributes($.NSMakePoint(x + STROKE + o[0], y + o[1]), dGold); });
+        c.str.drawAtPointWithAttributes($.NSMakePoint(x + STROKE, y), dRed);
+      } else {
+        c.str.drawAtPointWithAttributes($.NSMakePoint(x, y), d2);
+      }
+      x += widths[i];
+    }
+  }
+  $.NSGraphicsContext.restoreGraphicsState;
+  const png = rep.representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $.NSDictionary.dictionary);
+  png.writeToFileAtomically(outDir + '/' + pad4(stepIdx) + '.png', true);
+});
+"""
+
+
+def hold_jxa_command(out_dir: str, speaker: str, state: str, text: str, counts: list) -> list:
+    """osascript 1回ぶんのコマンド（全ステップの PNG を out_dir/0000.png … に書く）。"""
+    return ["osascript", "-l", "JavaScript", "-e", JXA_HOLD, speaker, state, mark_zh(text), out_dir,
+            ",".join(str(int(n)) for n in counts)]
+
+
+def hold_ppm_command(out_dir: str) -> list:
+    """全 PNG を1回の ffmpeg で PPM に変える（カードごとに ffmpeg を起こさない）。"""
+    return ["ffmpeg", "-y", "-loglevel", "error", "-start_number", "0", "-i", os.path.join(out_dir, "%04d.png"),
+            "-f", "image2", "-start_number", "0", "-vcodec", "ppm", os.path.join(out_dir, "%04d.ppm")]
+
+
+def render_hold_jxa(out_dir: str, speaker: str, state: str, text: str, counts: list, run=subprocess.run) -> bool:
+    """macOS 用。osascript 1回 + ffmpeg 1回で 0000.ppm … を作る。失敗したら False（呼ぶ側は今までの字幕に戻す）。"""
+    if not ON_MAC or not text or not counts:
+        return False
+    os.makedirs(out_dir, exist_ok=True)
+    try:
+        run(hold_jxa_command(out_dir, speaker, state, text, counts), check=True)
+        run(hold_ppm_command(out_dir), check=True)
+    except (subprocess.CalledProcessError, OSError):
+        return False
+    ok = all(os.path.exists(os.path.join(out_dir, f"{i:04d}.ppm")) for i in range(len(counts)))
+    for i in range(len(counts)):
+        try:
+            os.remove(os.path.join(out_dir, f"{i:04d}.png"))
+        except OSError:
+            pass
+    return ok
+
+
+def render_hold(out_dir: str, speaker: str, state: str, text: str, counts: list) -> bool:
+    """1文字ずつ増やす字幕。Mac は JXA（Pillow は JXA が失敗したときだけ）、それ以外は Pillow。"""
+    if ON_MAC:
+        return render_hold_jxa(out_dir, speaker, state, text, counts) or render_hold_pillow(out_dir, speaker, state, text, counts)
+    return render_hold_pillow(out_dir, speaker, state, text, counts)
+
+
 def main() -> None:
     if len(sys.argv) > 1 and sys.argv[1] == "--self-test":
         run_self_test()
         return
+    if len(sys.argv) > 1 and sys.argv[1] == "--hold":
+        # --hold <out_dir> <speaker> <state> <text> <n1> <n2> ...  （Pillow が無ければ exit 3）
+        ok = render_hold(sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5], [int(a) for a in sys.argv[6:]])
+        sys.exit(0 if ok else 3)
     if len(sys.argv) > 1 and sys.argv[1] == "--flash":
         render_flash(sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6], sys.argv[7:])
         return

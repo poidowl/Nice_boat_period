@@ -1783,16 +1783,50 @@ fn synth_utterance(
     };
     let chunks = flash::plan_flash(display, spoken_kana, &timed.mora_starts_ms, total_ms);
     let english_line = flash::english_line(english).unwrap_or_default();
-    let flash_frames = render_flash_frames(
-        scripts_dir,
-        work_dir,
-        speaker,
-        state,
-        note,
-        &english_line,
-        &chunks,
-        sr,
-    );
+    // Chinese line (Live, no fact note, no English, no beep mask): the phrase with the gong character
+    // and what follows stay up, one character at a time, until the line is spoken. Anything else
+    // (and any failure here, e.g. no Pillow) keeps the usual flash phrases.
+    let hold = match zh_start {
+        Some(frac)
+            if state == AirState::Live
+                && note.is_empty()
+                && english_line.is_empty()
+                && !display.contains('■') =>
+        {
+            flash::plan_zh_hold(display, &chunks, frac, &timed.mora_starts_ms, total_ms)
+        }
+        _ => None,
+    };
+    let held_frames = hold.as_ref().and_then(|h| {
+        let mut frames = render_flash_frames(
+            scripts_dir,
+            work_dir,
+            speaker,
+            state,
+            note,
+            &english_line,
+            &chunks[..h.chunk_idx],
+            sr,
+        );
+        if frames.len() != h.chunk_idx {
+            return None;
+        }
+        frames.extend(render_hold_frames(scripts_dir, work_dir, speaker, state, h, sr)?);
+        Some(frames)
+    });
+    let flash_frames = match held_frames {
+        Some(frames) => frames,
+        None => render_flash_frames(
+            scripts_dir,
+            work_dir,
+            speaker,
+            state,
+            note,
+            &english_line,
+            &chunks,
+            sr,
+        ),
+    };
     let overlay = if flash_frames.is_empty() {
         render_static_subtitle(scripts_dir, work_dir, speaker, subtitle, state)
     } else {
@@ -1857,6 +1891,47 @@ fn render_flash_frames(
             .collect()
     } else {
         Vec::new()
+    };
+    let _ = fs::remove_dir_all(&dir);
+    frames
+}
+
+/// Cards for the Chinese-hold subtitle (`render_sub_pgm.py --hold`), one per step.
+/// None when the renderer cannot (no Pillow) or a card is missing.
+fn render_hold_frames(
+    scripts_dir: &Path,
+    work_dir: &Path,
+    speaker: &str,
+    state: AirState,
+    hold: &flash::ZhHold,
+    sr: u32,
+) -> Option<Vec<FlashFrame>> {
+    let dir = work_dir.join("flash_hold");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).ok()?;
+    let mut cmd = Command::new("python3");
+    cmd.arg(scripts_dir.join("render_sub_pgm.py"))
+        .arg("--hold")
+        .arg(&dir)
+        .args([speaker, state.as_str(), hold.text.as_str()]);
+    for st in &hold.steps {
+        cmd.arg(st.shown.to_string());
+    }
+    let ok = cmd.status().map(|s| s.success()).unwrap_or(false);
+    let frames: Option<Vec<FlashFrame>> = if ok {
+        hold.steps
+            .iter()
+            .enumerate()
+            .map(|(i, st)| {
+                let bytes = fs::read(dir.join(format!("{:04}.ppm", i))).ok()?;
+                Some(FlashFrame {
+                    start_sample: (st.start_ms as u64 * sr as u64 / 1000) as usize,
+                    overlay: Arc::new(SubtitleOverlay::from_pnm_bytes(&bytes)?),
+                })
+            })
+            .collect()
+    } else {
+        None
     };
     let _ = fs::remove_dir_all(&dir);
     frames
@@ -2883,6 +2958,54 @@ mod tests {
         // the start of the line rounds to the first mora
         let mut pcm2 = vec![0i16; 48_000];
         assert_eq!(place_gong(&mut pcm2, sr, &moras, 2_000, 0.0), Some(0));
+    }
+
+    #[test]
+    fn zh_hold_cards_grow_one_character_at_a_time_and_stay_to_the_end() {
+        let sr = 24_000u32;
+        let display = "ワシの冷蔵庫は这个ええやろ、ほんまやで";
+        let onsets: Vec<u32> = (0..40).map(|i| i * 100).collect();
+        let chunks = flash::plan_flash(display, "わしのれいぞうこはこのええやろ、ほんまやで", &onsets, 4_000);
+        let frac = 7.0 / display.chars().count() as f64;
+        let hold = flash::plan_zh_hold(display, &chunks, frac, &onsets, 4_000).unwrap();
+        let tmp = std::env::temp_dir().join(format!("zh_hold_ut_{}", process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let scripts = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts");
+        let frames = render_hold_frames(&scripts, &tmp, "ロボアンカ", AirState::Live, &hold, sr);
+        let _ = fs::remove_dir_all(&tmp);
+        let Some(frames) = frames else {
+            eprintln!("skipped: render_sub_pgm.py --hold needs Pillow and a CJK font here");
+            return;
+        };
+        assert_eq!(frames.len(), hold.steps.len());
+        let lit = |f: &FlashFrame| {
+            f.overlay.rgb.chunks(3).skip(44 * f.overlay.width).filter(|px| px[0] > 200 || px[1] > 200).count()
+        };
+        // each card shows more than the one before, none is ever blank after the first
+        assert!(frames.windows(2).all(|w| lit(&w[0]) < lit(&w[1])), "cards must only grow");
+        assert!(frames.windows(2).all(|w| w[0].start_sample < w[1].start_sample));
+        // as an utterance: the held card is up at the end of the clip (not cleared early)
+        let utt = Utterance {
+            air_id: 1,
+            state: AirState::Live,
+            speaker: "ロボアンカ".into(),
+            samples: vec![0; 4 * sr as usize],
+            overlay: None,
+            flash: frames,
+            cue: SceneCue::default(),
+            brain: String::new(),
+            post_pad_frames: 6,
+            mouth: Arc::new(Vec::new()),
+            script_id: String::new(),
+            fx_panda_sample: None,
+        };
+        let last = utt.overlay_at(4 * sr as usize - 1).unwrap();
+        assert_eq!(lit_px(&last), lit_px(&utt.overlay_at(usize::MAX).unwrap()));
+    }
+
+    fn lit_px(o: &SubtitleOverlay) -> usize {
+        o.rgb.chunks(3).skip(44 * o.width).filter(|px| px[0] > 200 || px[1] > 200).count()
     }
 
     #[test]
