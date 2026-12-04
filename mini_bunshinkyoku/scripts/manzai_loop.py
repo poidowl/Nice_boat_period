@@ -985,7 +985,7 @@ class Show:
         )
         save_combo(self.work, combo)
         self.log("combo", combo={k: combo[k] for k in ("combo_name", "boke", "tsukkomi", "decided_by")})
-        self.say_mc(mc.combo_announce(combo), kind="llm")  # コンビ名はLLM由来 → 禁止語でも NICE_BOAT にしない
+        self.say_mc(mc.combo_announce(combo), kind="llm")  # コンビ名はLLM由来なので kind=llm（禁止語に当たったら NICE_BOAT）
         return combo
 
     def ask_decision(self, k: str, ctx: str) -> dict | None:
@@ -1039,7 +1039,7 @@ class Show:
         self.say_mc(mc.round_intro(self.round, topic, boke, tsk), topic)
         self.round_voice(topic)
         # 第2段階の差し込み口（既定オフ）: 司会がコメントを拾って読み、計測結果と一緒に二人へ渡す。
-        # コメントは外部由来の文字列なので、読み上げ行は kind=llm（禁止語でも NICE_BOAT にせず落とすだけ）。
+        # コメントは外部由来の文字列なので、読み上げ行は kind=llm（禁止語に当たったら NICE_BOAT）。
         extra = ""
         comments = self.inject.pop_comments() if self.inject else []
         if comments:
