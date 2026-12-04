@@ -7,11 +7,19 @@
 //! * **JST clock** (top right, y 2..34): `2026年12月4日（金）03:24 JST` from the system
 //!   clock, drawn from baked glyph cells (`assets/clock_glyphs.hex`, see
 //!   `scripts/bake_clock_glyphs.py`).
+//! * **Build stamp** (bottom right, under the YouTube channel-icon watermark):
+//!   `#36 · 5a9ee77`, from the same glyph table, scaled to 12px and sat just
+//!   below Rust ぬくみ's outfit-name caption. Kill switch: `BUILD_STAMP=0` or
+//!   `<work>/build_stamp.off`.
 //!
-//! Both stay outside the vertical crop (x 437..843) and clear of Rust ぬくみ. The LLM panel sits under the C.B. lineup in the left column.
-//! Kill switches, each independent: `M1_METER=0` / `M1_CLOCK=0` at start, or the file
-//! `<work>/m1_meter.off` / `<work>/m1_clock.off` (checked about once a second, so a live
-//! stream can be toggled without a restart). Nothing is drawn until [`start`] is called.
+//! The meter and clock stay outside the vertical crop (x 437..843). The stamp
+//! sits in the bottom-right corner, over ぬくみ, clear of the caption, the
+//! centre-bottom subtitle card, and the top blind zone (y 0..70). The LLM panel
+//! sits under the C.B. lineup in the left column.
+//! Kill switches, each independent: `M1_METER=0` / `M1_CLOCK=0` / `BUILD_STAMP=0`
+//! at start, or the file `<work>/m1_meter.off` / `<work>/m1_clock.off` /
+//! `<work>/build_stamp.off` (checked about once a second, so a live stream can
+//! be toggled without a restart). Nothing is drawn until [`start`] is called.
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -41,15 +49,20 @@ static SNAPSHOT: Mutex<M1Snapshot> = Mutex::new(M1Snapshot {
 });
 static METER_ENV_ON: AtomicBool = AtomicBool::new(false);
 static CLOCK_ENV_ON: AtomicBool = AtomicBool::new(false);
+static STAMP_ENV_ON: AtomicBool = AtomicBool::new(false);
 static METER_FILE_OFF: AtomicBool = AtomicBool::new(false);
 static CLOCK_FILE_OFF: AtomicBool = AtomicBool::new(false);
+static STAMP_FILE_OFF: AtomicBool = AtomicBool::new(false);
 static WORK_DIR: OnceLock<PathBuf> = OnceLock::new();
 /// Smoothed `step_and_render` time in microseconds (0 = not measured yet).
 static RENDER_US: AtomicU32 = AtomicU32::new(0);
 
 fn env_allows(name: &str) -> bool {
     match std::env::var(name) {
-        Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"),
+        Ok(v) => !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no"
+        ),
         Err(_) => true,
     }
 }
@@ -64,6 +77,7 @@ pub fn start(work_dir: PathBuf) {
     let meter = env_allows("M1_METER");
     METER_ENV_ON.store(meter, Ordering::Relaxed);
     CLOCK_ENV_ON.store(env_allows("M1_CLOCK"), Ordering::Relaxed);
+    STAMP_ENV_ON.store(env_allows("BUILD_STAMP"), Ordering::Relaxed);
     refresh_file_switches();
     if meter && cfg!(target_os = "macos") {
         let _ = std::thread::Builder::new()
@@ -76,6 +90,7 @@ fn refresh_file_switches() {
     if let Some(dir) = WORK_DIR.get() {
         METER_FILE_OFF.store(file_off(dir, "m1_meter.off"), Ordering::Relaxed);
         CLOCK_FILE_OFF.store(file_off(dir, "m1_clock.off"), Ordering::Relaxed);
+        STAMP_FILE_OFF.store(file_off(dir, "build_stamp.off"), Ordering::Relaxed);
     }
 }
 
@@ -85,6 +100,10 @@ fn meter_on() -> bool {
 
 fn clock_on() -> bool {
     CLOCK_ENV_ON.load(Ordering::Relaxed) && !CLOCK_FILE_OFF.load(Ordering::Relaxed)
+}
+
+fn stamp_on() -> bool {
+    STAMP_ENV_ON.load(Ordering::Relaxed) && !STAMP_FILE_OFF.load(Ordering::Relaxed)
 }
 
 /// Records how long the last frame took to render (smoothed). Called by the air loop.
@@ -155,9 +174,10 @@ fn sample_once() -> M1Snapshot {
 
 /// `kern.memorystatus_vm_pressure_level: 1` -> `Some(1)`. Only 1, 2 and 4 are valid.
 pub fn parse_level(text: &str) -> Option<u8> {
-    let line = text
-        .lines()
-        .find(|l| l.trim_start().starts_with("kern.memorystatus_vm_pressure_level"))?;
+    let line = text.lines().find(|l| {
+        l.trim_start()
+            .starts_with("kern.memorystatus_vm_pressure_level")
+    })?;
     match line.rsplit(':').next()?.trim().parse::<u8>().ok()? {
         v @ (1 | 2 | 4) => Some(v),
         _ => None,
@@ -166,7 +186,9 @@ pub fn parse_level(text: &str) -> Option<u8> {
 
 /// `vm.swapusage: total = 2048.00M  used = 12.50M  free = ...` -> used MB.
 pub fn parse_swap_mb(text: &str) -> Option<u32> {
-    let line = text.lines().find(|l| l.trim_start().starts_with("vm.swapusage"))?;
+    let line = text
+        .lines()
+        .find(|l| l.trim_start().starts_with("vm.swapusage"))?;
     let after = line.split("used =").nth(1)?.trim_start();
     let token = after.split_whitespace().next()?;
     let (num, unit) = token.split_at(token.len().checked_sub(1)?);
@@ -186,7 +208,14 @@ pub fn parse_swap_mb(text: &str) -> Option<u32> {
 /// `System-wide memory free percentage: 66%` -> 66.
 pub fn parse_free_pct(text: &str) -> Option<u8> {
     let line = text.lines().find(|l| l.contains("free percentage"))?;
-    let v: u32 = line.rsplit(':').next()?.trim().trim_end_matches('%').trim().parse().ok()?;
+    let v: u32 = line
+        .rsplit(':')
+        .next()?
+        .trim()
+        .trim_end_matches('%')
+        .trim()
+        .parse()
+        .ok()?;
     (v <= 100).then_some(v as u8)
 }
 
@@ -249,7 +278,7 @@ pub fn jst_now() -> JstTime {
     jst_from_unix(secs)
 }
 
-const GLYPHS: &str = "0123456789:年月日火水木金土（）";
+const GLYPHS: &str = "0123456789:年月日火水木金土（）#·abcdef ";
 const CELL: usize = 24;
 const GLYPH_HEX: &str = include_str!("../assets/clock_glyphs.hex");
 
@@ -259,7 +288,9 @@ fn glyph_bytes() -> &'static [u8] {
     BYTES.get_or_init(|| {
         let h = GLYPH_HEX.trim().as_bytes();
         let nib = |c: u8| (c as char).to_digit(16).unwrap_or(0) as u8;
-        h.chunks_exact(2).map(|p| nib(p[0]) << 4 | nib(p[1])).collect()
+        h.chunks_exact(2)
+            .map(|p| nib(p[0]) << 4 | nib(p[1]))
+            .collect()
     })
 }
 /// Weekday (0 = Sunday) -> glyph index of 日月火水木金土.
@@ -400,7 +431,11 @@ pub fn meter_lines(s: &M1Snapshot, render_ms: Option<f32>) -> [String; 3] {
         .map_or("--".to_string(), |mb| format!("{:.1}G", mb as f32 / 1024.0));
     let frame = render_ms.map_or("--".to_string(), |ms| format!("{ms:.1}MS"));
     [
-        format!("M1 {} FREE {}", level_style(s.level).0, pct_text(s.free_pct)),
+        format!(
+            "M1 {} FREE {}",
+            level_style(s.level).0,
+            pct_text(s.free_pct)
+        ),
         format!("CPU {} SWAP {}", pct_text(s.cpu_pct), swap),
         format!("FRAME {frame}"),
     ]
@@ -422,8 +457,20 @@ pub fn paint_meter(buf: &mut [u8], s: &M1Snapshot, render_ms: Option<f32>) {
     draw_ascii(buf, x, y1, SCALE, "M1", TEXT);
     draw_ascii(buf, x + 18 * 3, y1, SCALE, word, level_col);
     let rest = format!(" FREE {}", pct_text(s.free_pct));
-    draw_ascii(buf, x + 18 * (3 + word.len() as i32), y1, SCALE, &rest, TEXT);
-    bar(buf, gauge(y1), s.free_pct.map(|f| (100 - f.min(100)) as f32 / 100.0), level_col);
+    draw_ascii(
+        buf,
+        x + 18 * (3 + word.len() as i32),
+        y1,
+        SCALE,
+        &rest,
+        TEXT,
+    );
+    bar(
+        buf,
+        gauge(y1),
+        s.free_pct.map(|f| (100 - f.min(100)) as f32 / 100.0),
+        level_col,
+    );
     // Row 2.
     draw_ascii(buf, x, y2, SCALE, &lines[1], TEXT);
     bar(
@@ -443,6 +490,92 @@ pub fn paint_meter(buf: &mut [u8], s: &M1Snapshot, render_ms: Option<f32>) {
     );
 }
 
+// ------------------------------------------------------------------- build stamp
+
+/// Right edge of the stamp text (same column as the clock).
+pub const STAMP_RIGHT: i32 = 1270;
+/// Top of the stamp backing: just below the outfit-name caption
+/// (`BOX_Y` 150 + `LABEL_BAND_Y_IN_BOX` 508 + `LABEL_BAND_H` 48 = 706).
+pub const STAMP_Y: i32 = 706;
+pub const STAMP_H: i32 = 14;
+/// Drawn size of each baked 24px glyph, so the stamp fits under the caption
+/// in the last 14px of the frame (YouTube's channel-icon watermark corner).
+const STAMP_CELL: i32 = 12;
+const STAMP_TEXT: [u8; 3] = [226, 232, 240];
+const STAMP_BACK: [u8; 3] = [15, 23, 42];
+
+fn stamp_advance(i: usize) -> i32 {
+    (glyph_advance(i) * STAMP_CELL + (CELL as i32) / 2) / CELL as i32
+}
+
+fn stamp_width(text: &str) -> i32 {
+    text.chars()
+        .filter_map(|ch| GLYPHS.chars().position(|c| c == ch))
+        .map(stamp_advance)
+        .sum()
+}
+
+fn draw_glyph_scaled(buf: &mut [u8], i: usize, x: i32, y: i32, c: [u8; 3]) {
+    let Some(cell) = glyph_cell(i) else { return };
+    let src = CELL as i32;
+    let dst = STAMP_CELL;
+    for oy in 0..dst {
+        let sy0 = oy * src / dst;
+        let sy1 = ((oy + 1) * src / dst).max(sy0 + 1);
+        for ox in 0..dst {
+            let sx0 = ox * src / dst;
+            let sx1 = ((ox + 1) * src / dst).max(sx0 + 1);
+            let mut sum = 0u32;
+            let mut n = 0u32;
+            for sy in sy0..sy1 {
+                for sx in sx0..sx1 {
+                    sum += cell[(sy * src + sx) as usize] as u32;
+                    n += 1;
+                }
+            }
+            let a = (sum / n.max(1)) as u8;
+            if a > 6 {
+                blend_px(buf, x + ox, y + oy, c, a);
+            }
+        }
+    }
+}
+
+/// Draws the quiet build stamp in the bottom-right corner. Returns the backing
+/// rectangle `(x, y, w, h)`, or `None` when `text` is empty (nothing is drawn).
+pub fn paint_build_stamp(buf: &mut [u8], text: &str) -> Option<(i32, i32, i32, i32)> {
+    if text.is_empty() {
+        return None;
+    }
+    let tw = stamp_width(text);
+    if tw <= 0 {
+        return None;
+    }
+    let pad_x = 4;
+    let pill_w = tw + pad_x * 2;
+    let pill_x = (STAMP_RIGHT - tw - pad_x).max(0);
+    let pill_y = STAMP_Y;
+    let pill_h = STAMP_H;
+    // Keep the backing inside the frame and to the right of the vertical crop.
+    let pill_x1 = (pill_x + pill_w).min(WIDTH as i32);
+    let pill_y1 = (pill_y + pill_h).min(HEIGHT as i32);
+    let pill_w = (pill_x1 - pill_x).max(0);
+    let pill_h = (pill_y1 - pill_y).max(0);
+    if pill_w <= 0 || pill_h <= 0 {
+        return None;
+    }
+    fill_rect(buf, pill_x, pill_y, pill_w, pill_h, STAMP_BACK, 220);
+    let gy = pill_y + (pill_h - STAMP_CELL).max(0) / 2;
+    let mut x = pill_x + pad_x;
+    for ch in text.chars() {
+        if let Some(i) = GLYPHS.chars().position(|c| c == ch) {
+            draw_glyph_scaled(buf, i, x, gy, STAMP_TEXT);
+            x += stamp_advance(i);
+        }
+    }
+    Some((pill_x, pill_y, pill_w, pill_h))
+}
+
 /// Draws whatever is switched on. Cheap: one tiny struct copy, two small blits.
 pub fn draw(buf: &mut [u8], frame_idx: u64) {
     if frame_idx % FPS as u64 == 0 {
@@ -453,6 +586,9 @@ pub fn draw(buf: &mut [u8], frame_idx: u64) {
     }
     if clock_on() {
         paint_clock(buf, &jst_now());
+    }
+    if stamp_on() {
+        paint_build_stamp(buf, crate::build_stamp::compiled_text());
     }
 }
 
@@ -493,21 +629,36 @@ mod tests {
         let sysctl = "kern.memorystatus_vm_pressure_level: 1\nvm.swapusage: total = 0.00M  used = 0.00M  free = 0.00M  (encrypted)\n";
         assert_eq!(parse_level(sysctl), Some(1));
         assert_eq!(parse_swap_mb(sysctl), Some(0));
-        assert_eq!(parse_level("kern.memorystatus_vm_pressure_level: 4"), Some(4));
+        assert_eq!(
+            parse_level("kern.memorystatus_vm_pressure_level: 4"),
+            Some(4)
+        );
         assert_eq!(parse_level("kern.memorystatus_vm_pressure_level: 3"), None);
         assert_eq!(parse_level("garbage"), None);
         assert_eq!(
-            parse_swap_mb("vm.swapusage: total = 4096.00M  used = 1536.25M  free = 2559.75M  (encrypted)"),
+            parse_swap_mb(
+                "vm.swapusage: total = 4096.00M  used = 1536.25M  free = 2559.75M  (encrypted)"
+            ),
             Some(1536)
         );
-        assert_eq!(parse_swap_mb("vm.swapusage: total = 4.00G  used = 1.50G  free = 2.50G"), Some(1536));
+        assert_eq!(
+            parse_swap_mb("vm.swapusage: total = 4.00G  used = 1.50G  free = 2.50G"),
+            Some(1536)
+        );
         assert_eq!(parse_swap_mb("vm.swapusage: total"), None);
         let mp = "The system has 8589934592 (524288 pages with a page size of 16384).\nSystem-wide memory free percentage: 66%\n";
         assert_eq!(parse_free_pct(mp), Some(66));
-        assert_eq!(parse_free_pct("System-wide memory free percentage: abc%"), None);
+        assert_eq!(
+            parse_free_pct("System-wide memory free percentage: abc%"),
+            None
+        );
         assert_eq!(parse_free_pct(""), None);
         let top = "CPU usage: 37.82% user, 17.94% sys, 44.23% idle \nProcesses: 1\nCPU usage: 25.23% user, 6.39% sys, 68.37% idle \n";
-        assert_eq!(parse_cpu_pct(top), Some(32), "uses the last (second) sample");
+        assert_eq!(
+            parse_cpu_pct(top),
+            Some(32),
+            "uses the last (second) sample"
+        );
         assert_eq!(parse_cpu_pct("nothing here"), None);
         assert_eq!(parse_cpu_pct("CPU usage: 1% user, 2% sys, 250% idle"), None);
     }
@@ -522,10 +673,16 @@ mod tests {
         );
         // New Year rolls over in JST before UTC: 2026-12-31 15:30 UTC = 2027-01-01 00:30 JST (Friday).
         let t = jst_from_unix(1_798_731_000);
-        assert_eq!((t.year, t.month, t.day, t.weekday, t.hour, t.minute), (2027, 1, 1, 5, 0, 30));
+        assert_eq!(
+            (t.year, t.month, t.day, t.weekday, t.hour, t.minute),
+            (2027, 1, 1, 5, 0, 30)
+        );
         // Epoch: 1970-01-01 09:00 JST, Thursday.
         let t = jst_from_unix(0);
-        assert_eq!((t.year, t.month, t.day, t.weekday, t.hour), (1970, 1, 1, 4, 9));
+        assert_eq!(
+            (t.year, t.month, t.day, t.weekday, t.hour),
+            (1970, 1, 1, 4, 9)
+        );
         // Leap day.
         let t = jst_from_unix(1_709_164_800 - 9 * 3600 + 3600); // 2024-02-29 01:00 JST
         assert_eq!((t.year, t.month, t.day, t.weekday), (2024, 2, 29, 4));
@@ -554,19 +711,38 @@ mod tests {
         let n = GLYPHS.chars().count();
         assert_eq!(glyph_bytes().len(), n + n * CELL * CELL);
         for i in 0..n {
-            assert!(glyph_cell(i).unwrap().iter().any(|&a| a > 128), "glyph {i} is blank");
+            if GLYPHS.chars().nth(i) == Some(' ') {
+                continue;
+            }
+            assert!(
+                glyph_cell(i).unwrap().iter().any(|&a| a > 128),
+                "glyph {i} is blank"
+            );
         }
+        // Stamp characters were appended after the clock set; clock indices stay put.
+        assert_eq!(GLYPHS.chars().nth(21), Some('#'));
+        assert_eq!(GLYPHS.chars().nth(22), Some('·'));
     }
 
     #[test]
     fn clock_stays_in_the_top_right_clear_of_everything() {
-        for secs in [0i64, 1_796_322_245, 1_798_731_000, 1_796_300_000 + 86_400 * 9, 1_798_642_799, 1_798_642_799 + 86_400 * 30] {
+        for secs in [
+            0i64,
+            1_796_322_245,
+            1_798_731_000,
+            1_796_300_000 + 86_400 * 9,
+            1_798_642_799,
+            1_798_642_799 + 86_400 * 30,
+        ] {
             let t = jst_from_unix(secs);
             let before = blank();
             let mut buf = before.clone();
             let pill = paint_clock(&mut buf, &t);
             let (x0, y0, x1, y1) = changed_bounds(&before, &buf).unwrap();
-            assert!(x0 >= CROP_R + 4, "clock reaches into the vertical crop: x0={x0}");
+            assert!(
+                x0 >= CROP_R + 4,
+                "clock reaches into the vertical crop: x0={x0}"
+            );
             assert!(x1 < WIDTH as i32 && y0 >= 0);
             assert!(y1 < 40, "clock stays in the top strip: y1={y1}");
             assert_eq!(pill.1 + pill.3 - 1, y1);
@@ -591,10 +767,16 @@ mod tests {
         // The C.B. picture is 416 wide; it must stay out of the vertical crop.
         assert!(CB_LINEUP_X + 416 <= CROP_L, "lineup reaches the crop");
         assert_eq!(CB_LINEUP_Y, 0, "lineup sits in the top-left corner");
-        assert!(CB_LINEUP_Y + CB_LINEUP_H <= crate::stage::LLM_PANEL_Y, "LLM panel sits under the lineup");
+        assert!(
+            CB_LINEUP_Y + CB_LINEUP_H <= crate::stage::LLM_PANEL_Y,
+            "LLM panel sits under the lineup"
+        );
         assert!(crate::stage::LLM_PANEL_Y + crate::stage::LLM_PANEL_H <= crate::stage::BADGE_Y);
         assert!(crate::stage::BADGE_Y + crate::stage::BADGE_H + 8 <= 378);
-        assert!(560 + 10 <= METER_Y, "thinking column must end above the meter");
+        assert!(
+            560 + 10 <= METER_Y,
+            "thinking column must end above the meter"
+        );
         assert!(crate::stage::LLM_PANEL_X + crate::stage::LLM_PANEL_W < CROP_L);
         // The meter now lives where the lineup used to be (y500..716).
         assert!(METER_Y >= 500 && METER_Y + METER_H <= 716);
@@ -606,7 +788,12 @@ mod tests {
         assert_eq!(lines[0], "M1 -- FREE --");
         assert_eq!(lines[1], "CPU -- SWAP --");
         assert_eq!(lines[2], "FRAME --");
-        let s = M1Snapshot { level: Some(2), free_pct: Some(12), cpu_pct: Some(93), swap_mb: Some(2048) };
+        let s = M1Snapshot {
+            level: Some(2),
+            free_pct: Some(12),
+            cpu_pct: Some(93),
+            swap_mb: Some(2048),
+        };
         let lines = meter_lines(&s, Some(3.14));
         assert_eq!(lines[0], "M1 WARN FREE 12%");
         assert_eq!(lines[1], "CPU 93% SWAP 2.0G");
@@ -625,7 +812,14 @@ mod tests {
         // The accent bar on the left edge of the meter carries the level colour.
         for (lvl, col) in [(Some(1u8), GREEN), (Some(2), AMBER), (Some(4), RED)] {
             let mut buf = blank();
-            paint_meter(&mut buf, &M1Snapshot { level: lvl, ..Default::default() }, None);
+            paint_meter(
+                &mut buf,
+                &M1Snapshot {
+                    level: lvl,
+                    ..Default::default()
+                },
+                None,
+            );
             let p = (((METER_Y + 50) as usize) * WIDTH + METER_X as usize + 1) * 3;
             assert_eq!(&buf[p..p + 3], &col);
         }
@@ -685,16 +879,100 @@ mod tests {
     fn hud_cost_per_frame_is_tiny() {
         let mut buf = blank();
         let t = jst_from_unix(1_796_322_245);
-        let s = M1Snapshot { level: Some(1), free_pct: Some(66), cpu_pct: Some(32), swap_mb: Some(0) };
+        let s = M1Snapshot {
+            level: Some(1),
+            free_pct: Some(66),
+            cpu_pct: Some(32),
+            swap_mb: Some(0),
+        };
         let n = 300;
         let t0 = std::time::Instant::now();
         for _ in 0..n {
             paint_meter(&mut buf, &s, Some(3.0));
             paint_clock(&mut buf, &t);
+            paint_build_stamp(&mut buf, "#36 · 5a9ee77");
         }
         let ms = t0.elapsed().as_secs_f64() * 1000.0 / n as f64;
         println!("M1_HUD_FRAME_MS {ms:.3}");
         assert!(ms < 10.0, "HUD took {ms} ms a frame");
+    }
+
+    #[test]
+    fn build_stamp_sits_under_the_youtube_watermark_clear_of_the_outfit_caption() {
+        let label = crate::nukumi_outfit::LABEL_BAND_Y_IN_BOX;
+        let label_h = crate::nukumi_outfit::LABEL_BAND_H;
+        let label_y = crate::rust_nukumi::BOX_Y + label;
+        let label_y1 = label_y + label_h;
+        assert_eq!(label_y1, STAMP_Y, "stamp must start just below the caption");
+
+        let before = blank();
+        let mut buf = before.clone();
+        // Outfit name first, as on air, then the stamp on top of ぬくみ.
+        let caption = crate::nukumi_outfit::draw_outfit_name(
+            &mut buf,
+            crate::rust_nukumi::BOX_X,
+            crate::rust_nukumi::BOX_Y,
+            "ギンガムチェック",
+        )
+        .unwrap();
+        let after_caption = buf.clone();
+        let pill = paint_build_stamp(&mut buf, "#36 · 5a9ee77").unwrap();
+        let (x0, y0, x1, y1) = changed_bounds(&after_caption, &buf).unwrap();
+
+        assert!(y0 >= STAMP_Y, "stamp y0={y0}");
+        assert!(y1 < HEIGHT as i32, "stamp clipped the bottom: y1={y1}");
+        assert!(y1 >= STAMP_Y && y1 < STAMP_Y + STAMP_H, "stamp y1={y1}");
+        assert!(y0 >= 70, "must stay out of the top blind zone");
+        assert!(x1 < WIDTH as i32);
+        assert!(
+            x0 > CROP_R,
+            "stamp must stay right of the vertical crop: x0={x0}"
+        );
+        assert!(
+            x0 < CROP_L || x0 > CROP_R,
+            "stamp entered the centre column"
+        );
+        // Right-aligned near x 1270, last ~100px.
+        assert!(x1 >= 1260 && x1 <= 1279, "right edge x1={x1}");
+        assert!(
+            x1 - x0 <= 130,
+            "stamp wider than the watermark corner: {}px",
+            x1 - x0
+        );
+        assert_eq!(pill.1, STAMP_Y);
+        assert!(pill.3 <= STAMP_H);
+
+        // No overlap with the outfit caption band.
+        let (cx, cy, cw, ch) = caption;
+        let overlap =
+            pill.0 < cx + cw && pill.0 + pill.2 > cx && pill.1 < cy + ch && pill.1 + pill.3 > cy;
+        assert!(!overlap, "stamp {pill:?} overlaps caption {caption:?}");
+        assert!(pill.1 >= cy + ch);
+
+        // Empty text is a no-op; SHA-only still paints.
+        let silent = after_caption.clone();
+        let mut tmp = silent.clone();
+        assert!(paint_build_stamp(&mut tmp, "").is_none());
+        assert_eq!(tmp, silent);
+        assert!(paint_build_stamp(&mut tmp, "5a9ee77").is_some());
+        assert_ne!(tmp, silent);
+    }
+
+    #[test]
+    fn build_stamp_obeys_the_off_file_and_env() {
+        STAMP_ENV_ON.store(true, Ordering::Relaxed);
+        STAMP_FILE_OFF.store(true, Ordering::Relaxed);
+        assert!(!stamp_on());
+        STAMP_FILE_OFF.store(false, Ordering::Relaxed);
+        assert!(stamp_on());
+        STAMP_ENV_ON.store(false, Ordering::Relaxed);
+        assert!(!stamp_on());
+        let dir = std::env::temp_dir().join(format!("build-stamp-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(!file_off(&dir, "build_stamp.off"));
+        std::fs::write(dir.join("build_stamp.off"), b"").unwrap();
+        assert!(file_off(&dir, "build_stamp.off"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Full-stage sample: `M1_METER_DUMP=/path/stage_full.ppm cargo test --release dump_m1_hud -- --ignored`
@@ -702,13 +980,22 @@ mod tests {
     #[ignore]
     fn dump_m1_hud() {
         use crate::stage::{SceneCue, StageWorld, OTHER_LINE_BRAIN};
-        let Some(path) = std::env::var_os("M1_METER_DUMP") else { return };
+        let Some(path) = std::env::var_os("M1_METER_DUMP") else {
+            return;
+        };
         // A full thinking overlay, as on air, so the columns are checked against the new layout.
         let txt = std::env::temp_dir().join("m1_hud_think.txt");
         let ppm = std::env::temp_dir().join("m1_hud_think.ppm");
-        std::fs::write(&txt, "まず、LLMの使い道を考える。\n業務の要約、下書き、翻訳。".repeat(40)).unwrap();
+        std::fs::write(
+            &txt,
+            "まず、LLMの使い道を考える。\n業務の要約、下書き、翻訳。".repeat(40),
+        )
+        .unwrap();
         let ok = Command::new("python3")
-            .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/render_thinking_pgm.py"))
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/scripts/render_thinking_pgm.py"
+            ))
             .arg(&txt)
             .arg(&ppm)
             .status()
@@ -721,7 +1008,10 @@ mod tests {
         let card = std::env::var("M1_HUD_SUBTITLE").ok().and_then(|sub| {
             let ppm = std::env::temp_dir().join("m1_hud_card.ppm");
             Command::new("python3")
-                .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/render_sub_pgm.py"))
+                .arg(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/scripts/render_sub_pgm.py"
+                ))
                 .args(["ロボアンカ", &sub.replace("\\n", "\n"), "LIVE"])
                 .arg(&ppm)
                 .status()
@@ -745,9 +1035,15 @@ mod tests {
         }
         crate::interview_status::set_caption_for_test(2);
         crate::interview_status::draw(&mut buf);
-        let s = M1Snapshot { level: Some(1), free_pct: Some(66), cpu_pct: Some(32), swap_mb: Some(0) };
+        let s = M1Snapshot {
+            level: Some(1),
+            free_pct: Some(66),
+            cpu_pct: Some(32),
+            swap_mb: Some(0),
+        };
         paint_meter(&mut buf, &s, Some(3.4));
         paint_clock(&mut buf, &jst_from_unix(1_796_322_245));
+        paint_build_stamp(&mut buf, "#36 · 5a9ee77");
         let mut out = format!("P6\n{} {}\n255\n", WIDTH, HEIGHT).into_bytes();
         out.extend_from_slice(&buf);
         std::fs::write(path, out).unwrap();

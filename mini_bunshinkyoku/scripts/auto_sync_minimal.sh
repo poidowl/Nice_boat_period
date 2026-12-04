@@ -78,7 +78,7 @@ main() {
   else
     local changed
     changed="$(git diff --name-only "$deployed_sha" "$head_sha" || true)"
-    if printf "%s\n" "$changed" | grep -qE "^mini_bunshinkyoku/(Cargo\.toml|src/|assets/)"; then
+    if printf "%s\n" "$changed" | grep -qE "^mini_bunshinkyoku/(Cargo\.toml|build\.rs|src/|assets/)"; then
       need_bin_reload=1
     fi
     if printf "%s\n" "$changed" | grep -q "^mini_bunshinkyoku/scripts/yt_now_bridge\.py$"; then
