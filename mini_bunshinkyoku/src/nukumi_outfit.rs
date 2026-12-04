@@ -44,9 +44,15 @@ pub struct NukumiPaths {
 
 impl NukumiPaths {
     /// Work-dir + repo-dir layout used by the air loop.
+    ///
+    /// `resolve_repo_dir()` in main.rs walks up from
+    /// `mini_bunshinkyoku/target/{release,debug}/mini_bunshinkyoku` and stops at
+    /// the crate's `Cargo.toml`, so `repo_dir` is the crate directory on the
+    /// live M1 box. (A workspace build that puts the binary under the git root
+    /// would instead pass the git root.) Look in both places.
     pub fn for_air(repo_dir: &Path, work_dir: &Path) -> Self {
         Self {
-            assets_dir: repo_dir.join("mini_bunshinkyoku/assets/rust_nukumi"),
+            assets_dir: resolve_assets_dir(repo_dir),
             state_file: work_dir.join("rust_nukumi_outfit"),
             label_off_file: work_dir.join("rust_nukumi_label.off"),
             rotate_off_file: work_dir.join("rust_nukumi_rotate.off"),
@@ -61,6 +67,22 @@ impl NukumiPaths {
             label_off_file: work_dir.join("rust_nukumi_label.off"),
             rotate_off_file: work_dir.join("rust_nukumi_rotate.off"),
         }
+    }
+}
+
+/// Wardrobe assets: `assets/rust_nukumi` under the crate, or
+/// `mini_bunshinkyoku/assets/rust_nukumi` under the git root.
+pub fn resolve_assets_dir(repo_dir: &Path) -> PathBuf {
+    let crate_rel = repo_dir.join("assets/rust_nukumi");
+    let monorepo_rel = repo_dir.join("mini_bunshinkyoku/assets/rust_nukumi");
+    if crate_rel.is_dir() {
+        crate_rel
+    } else if monorepo_rel.is_dir() {
+        monorepo_rel
+    } else {
+        // Prefer the crate-relative path that matches `resolve_repo_dir()`.
+        // `warn_if_wardrobe_unusable` will shout if the directory is missing.
+        crate_rel
     }
 }
 
@@ -324,12 +346,31 @@ fn pack_shards(assets_dir: &Path) -> Vec<Arc<PackShard>> {
             shards.push(Arc::new(s));
         }
     }
+    if shards.is_empty() {
+        warn_if_wardrobe_unusable(assets_dir);
+    }
     let out = shards.clone();
     *guard = Some(PackCache {
         dir: assets_dir.to_path_buf(),
         shards,
     });
     out
+}
+
+fn warn_if_wardrobe_unusable(assets_dir: &Path) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let hint = if !assets_dir.is_dir() {
+            "directory missing"
+        } else {
+            "no readable wardrobe_*.rnpz / .rnpz.b64 shards"
+        };
+        eprintln!(
+            "[mini_bunshinkyoku] nukumi wardrobe packs failed to load from {} ({}); falling back to gingham only",
+            assets_dir.display(),
+            hint
+        );
+    });
 }
 
 /// Bytes of `<name>` from a loose file or a wardrobe pack shard.
@@ -427,6 +468,7 @@ impl OutfitCursor {
             return false;
         }
         let first = self.last_script.is_empty();
+        let prev = self.key.clone();
         self.last_script = script_id.to_string();
         let advanced = if first {
             false
@@ -435,6 +477,12 @@ impl OutfitCursor {
         } else {
             false
         };
+        if advanced {
+            eprintln!(
+                "[mini_bunshinkyoku] nukumi outfit: {} -> {} ({})",
+                prev, self.key, script_id
+            );
+        }
         self.save();
         advanced
     }
@@ -816,6 +864,62 @@ mod tests {
             longest.1,
             longest.0
         );
+    }
+
+    #[test]
+    fn for_air_finds_packs_when_repo_dir_is_the_crate() {
+        // Live M1: resolve_repo_dir() returns the crate dir (the path with
+        // Cargo.toml three parents up from target/release/mini_bunshinkyoku).
+        // The old for_air joined "mini_bunshinkyoku/assets/rust_nukumi" onto
+        // that, missed the packs, baked_looks was only gingham, and every
+        // script change updated script= but left look=gingham.
+        let crate_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        assert!(
+            crate_dir.join("assets/rust_nukumi").is_dir(),
+            "crate assets must exist"
+        );
+        assert!(
+            !crate_dir
+                .join("mini_bunshinkyoku/assets/rust_nukumi")
+                .is_dir(),
+            "the buggy nested path must not exist on the crate dir"
+        );
+        let work = test_work_dir("for_air_crate");
+        let paths = NukumiPaths::for_air(&crate_dir, &work);
+        assert_eq!(paths.assets_dir, crate_dir.join("assets/rust_nukumi"));
+        assert!(
+            look_is_baked(&paths.assets_dir, "border"),
+            "packs must be visible via for_air(crate_dir)"
+        );
+        let mut cur = OutfitCursor::load(paths);
+        assert_eq!(cur.key(), "gingham");
+        assert!(!cur.note_script("shelf:one"));
+        assert_eq!(cur.key(), "gingham");
+        assert!(
+            cur.note_script("shelf:two"),
+            "must advance when packs live at <crate>/assets/rust_nukumi"
+        );
+        assert_eq!(cur.key(), "border");
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn for_air_finds_packs_when_repo_dir_is_the_git_root() {
+        let crate_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let Some(root) = crate_dir.parent() else {
+            return;
+        };
+        if !root.join("mini_bunshinkyoku/assets/rust_nukumi").is_dir() {
+            return;
+        }
+        let work = test_work_dir("for_air_root");
+        let paths = NukumiPaths::for_air(root, &work);
+        assert_eq!(
+            paths.assets_dir,
+            root.join("mini_bunshinkyoku/assets/rust_nukumi")
+        );
+        assert!(look_is_baked(&paths.assets_dir, "border"));
+        let _ = std::fs::remove_dir_all(&work);
     }
 
     #[test]
