@@ -1270,7 +1270,7 @@ fn has_persona_pronoun_drift(speaker: &str, line: &str) -> bool {
 fn is_too_similar_3gram(candidate: &str, recent_subtitle: &str) -> bool {
     let norm = |s: &str| -> Vec<char> {
         strip_factcheck_note(s)
-            .replace("■■■", "")
+            .replace("■", "")
             .replace("落とし前", "")
             .replace("おとしまえ", "")
             .replace("シノギ", "")

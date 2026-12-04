@@ -2,6 +2,7 @@
 """Render Niceboat-style lower-third Japanese speaker + LIVE/BEEP badge + subtitle overlay to binary P6 PPM (1088x148).
 Uses Pillow if available, or falls back to macOS built-in JXA AppKit (zero pip deps on M1 Mac)."""
 import os
+import re
 import subprocess
 import sys
 
@@ -69,6 +70,14 @@ def mark_zh(s: str) -> str:
 
 
 def _break_point(buf: str, max_chars: int) -> int:
+    # 伏字の ■ の並びは途中で切らない（長い言葉のぶんだけ並ぶので、行の幅に収まる限り一塊にする）。
+    if buf.endswith("■"):
+        i = len(buf)
+        while i > 0 and buf[i - 1] == "■":
+            i -= 1
+        if i > 0:
+            return i
+        return len(buf)
     sp = buf.rfind(" ")
     if sp >= max_chars // 2:
         return sp + 1
@@ -165,12 +174,27 @@ def render_with_pillow(speaker: str, subtitle: str, state: str, out_ppm: str, en
     box_h = 26
     for row_idx, line in enumerate(wrapped):
         y = base_y + row_idx * row_step
-        parts = line.split("■■■")
+        # 伏字は何文字の ■ でも一塊の金色の箱（文字数はヒューズ側で伏せた字の数）。
+        chunks = []  # (text, is_mask)
+        last = 0
+        for m in re.finditer(r"■+", line):
+            if m.start() > last:
+                chunks.append((line[last:m.start()], False))
+            chunks.append((m.group(), True))
+            last = m.end()
+        if last < len(line):
+            chunks.append((line[last:], False))
+        if not chunks:
+            chunks.append(("", False))
         # 中国語の字は赤＋金縁（縁の分、幅を少し足す）。位置は行全体の判定を部分に切って使う。
         line_flags = zh_flags(line)
         part_runs = []
         off = 0
-        for part in parts:
+        for part, is_mask in chunks:
+            if is_mask:
+                part_runs.append(None)
+                off += len(part)
+                continue
             runs, k = [], off
             for ch in part:
                 f = line_flags[k]
@@ -180,29 +204,30 @@ def render_with_pillow(speaker: str, subtitle: str, state: str, out_ppm: str, en
                 else:
                     runs.append((ch, f))
             part_runs.append(runs)
-            off += len(part) + 3  # "■■■" の3文字
+            off += len(part)
         def run_w(t, f):
             return int(draw.textlength(t, font=sub_font)) + (2 * ZH_STROKE if f else 0)
         widths = []
-        for idx, runs in enumerate(part_runs):
-            widths.extend(run_w(t, f) for t, f in runs)
-            if idx + 1 < len(parts):
-                widths.append(int(draw.textlength("■■■", font=sub_font)) + 16)
+        for (part, is_mask), runs in zip(chunks, part_runs):
+            if is_mask:
+                widths.append(int(draw.textlength(part, font=sub_font)) + 16)
+            else:
+                widths.extend(run_w(t, f) for t, f in runs)
         x = center_x(sum(widths))
-        for idx, part in enumerate(parts):
-            for t, f in part_runs[idx]:
+        for (part, is_mask), runs in zip(chunks, part_runs):
+            if is_mask:
+                mw = int(draw.textlength(part, font=sub_font))
+                draw.rounded_rectangle([x + 2, y + 2, x + mw + 14, y + box_h], radius=6, fill=(28, 24, 16), outline=(251, 191, 36), width=2)
+                draw.text((x + 8, y), part, font=sub_font, fill=(251, 191, 36))
+                x += mw + 16
+                continue
+            for t, f in runs:
                 if f:
                     draw.text((x + ZH_STROKE, y), t, font=sub_font, fill=ZH_FILL,
                               stroke_width=ZH_STROKE, stroke_fill=ZH_EDGE)
                 else:
                     draw.text((x, y), t, font=sub_font, fill=(248, 250, 252))
                 x += run_w(t, f)
-            if idx + 1 < len(parts):
-                mask_tok = "■■■"
-                mw = int(draw.textlength(mask_tok, font=sub_font))
-                draw.rounded_rectangle([x + 2, y + 2, x + mw + 14, y + box_h], radius=6, fill=(28, 24, 16), outline=(251, 191, 36), width=2)
-                draw.text((x + 8, y), mask_tok, font=sub_font, fill=(251, 191, 36))
-                x += mw + 16
 
     if english:
         en_font = ImageFont.truetype(font_path, 16)

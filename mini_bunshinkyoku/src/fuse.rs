@@ -1,7 +1,7 @@
 //! Sealed safety & subtitle redaction fuse ("No Text, No Air").
 //!
 //! Distilled from Nice_boat_period's core text normalization, morpheme-boundary guards,
-//! and byte-span `■■■` subtitle redaction — upgraded so untrusted viewer comments
+//! and byte-span subtitle redaction (one `■` per displayed character) — upgraded so untrusted viewer comments
 //! trigger `SilentDrop` instead of hijacking the broadcast into `NICE_BOAT`.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -479,6 +479,11 @@ pub fn check_text(text: &str, check_injection: bool) -> Verdict {
     }
 }
 
+/// Replace a hidden span with one `■` per displayed character (never empty).
+pub fn beep_mask_token(displayed: &str) -> String {
+    "■".repeat(displayed.chars().count().max(1))
+}
+
 pub fn mask_subtitle(text: &str, beep_labels: &[&'static str]) -> String {
     if beep_labels.is_empty() || text.is_empty() {
         return text.to_string();
@@ -525,7 +530,7 @@ pub fn mask_subtitle(text: &str, beep_labels: &[&'static str]) -> String {
         if s > cursor {
             out.push_str(&text[cursor..s]);
         }
-        out.push_str("■■■");
+        out.push_str(&beep_mask_token(&text[s..e]));
         cursor = e;
     }
     if cursor < text.len() {
@@ -666,6 +671,33 @@ mod tests {
     }
 
     #[test]
+    fn beep_mask_length_follows_displayed_char_count() {
+        // Helper: 1 character and the empty span still yield a visible mark.
+        assert_eq!(beep_mask_token("あ"), "■");
+        assert_eq!(beep_mask_token(""), "■");
+        assert_eq!(beep_mask_token("シノギ"), "■■■");
+        assert_eq!(beep_mask_token("スジを通す"), "■■■■■");
+
+        // 3-character word (シノギ) stays three squares — the old fixed width, now earned.
+        assert_eq!(mask_subtitle("それ、シノギやで", &["シノギ"]), "それ、■■■やで");
+
+        // 4-character word
+        assert_eq!(mask_subtitle("さっきの落とし前つけるのだ！", &["落とし前"]), "さっきの■■■■つけるのだ！");
+
+        // 5+ character words (display spelling, not the canonical label)
+        assert_eq!(mask_subtitle("心の底でスジを通す。", &["スジを通す"]), "心の底で■■■■■。");
+        assert_eq!(mask_subtitle("今夜こそスジを通そうや。", &["スジを通す"]), "今夜こそ■■■■■■や。");
+        assert_eq!(mask_subtitle("心の底で筋を通している。", &["スジを通す"]), "心の底で■■■■ている。");
+
+        // Each hit keeps its own length. (A live line with two BEEP words is dropped
+        // before it would air; this only checks the mask itself.)
+        assert_eq!(
+            mask_subtitle("シノギと落とし前", &["シノギ", "落とし前"]),
+            "■■■と■■■■"
+        );
+    }
+
+    #[test]
     fn masks_beep_words_and_preserves_scunthorpe_words() {
         let ok = inspect_event("ぬくみ", "シンガポールの夜景とねこかいん？｜しんがぽーるのやけいと、ねこかいん？", InputSource::Skit);
         assert!(matches!(ok, GateOutcome::Speak { state: AirState::Live, .. }));
@@ -680,7 +712,7 @@ mod tests {
                 ..
             } => {
                 assert_eq!(state, AirState::Beep);
-                assert_eq!(subtitle, "さっきの■■■つけるのだ！");
+                assert_eq!(subtitle, "さっきの■■■■つけるのだ！");
                 assert_eq!(beep_readings, vec!["おとしまえ"]);
                 assert_eq!(beep_labels, vec!["落とし前"]);
             }
@@ -736,55 +768,55 @@ mod tests {
         let cases = [
             (
                 "心の底でスジを通している。",
-                "心の底で■■■ている。",
+                "心の底で■■■■■ている。",
                 "スジを通す",
                 "すじをとおし",
             ),
             (
                 "スジを通したで！",
-                "■■■たで！",
+                "■■■■■たで！",
                 "スジを通す",
                 "すじをとおし",
             ),
             (
                 "心の底でスジを通す。",
-                "心の底で■■■。",
+                "心の底で■■■■■。",
                 "スジを通す",
                 "すじをとおす",
             ),
             (
                 "きっちり、スジを通せ！",
-                "きっちり、■■■！",
+                "きっちり、■■■■■！",
                 "スジを通す",
                 "すじをとおせ",
             ),
             (
                 "心の底で筋を通している。",
-                "心の底で■■■ている。",
+                "心の底で■■■■ている。",
                 "スジを通す",
                 "すじをとおし",
             ),
             (
                 "今夜こそスジを通そうや。",
-                "今夜こそ■■■や。",
+                "今夜こそ■■■■■■や。",
                 "スジを通す",
                 "すじをとおそう",
             ),
             (
                 "ワシが「スジ」を通している。",
-                "ワシが■■■ている。",
+                "ワシが■■■■■■■ている。",
                 "スジを通す",
                 "すじをとおし",
             ),
             (
                 "きっちりおとし前をつけるで。",
-                "きっちり■■■をつけるで。",
+                "きっちり■■■■をつけるで。",
                 "落とし前",
                 "おとしまえ",
             ),
             (
                 "深夜の殴り込み企画や。",
-                "深夜の■■■企画や。",
+                "深夜の■■■■企画や。",
                 "カチコミ",
                 "かちこみ",
             ),
@@ -967,7 +999,7 @@ mod tests {
         match inspect_event("ロボ", raw, InputSource::Skit) {
             GateOutcome::Speak { state, subtitle, spoken_kana, beep_readings, beep_labels, .. } => {
                 assert_eq!(state, AirState::Beep);
-                assert_eq!(subtitle, "ワシは■■■をつけるで");
+                assert_eq!(subtitle, "ワシは■■■■をつけるで");
                 assert_eq!(spoken_kana, "わしわおとしまえをつけるで");
                 assert_eq!(beep_labels, vec!["落とし前"]);
                 assert_eq!(beep_readings, vec!["おとしまえ"]);
