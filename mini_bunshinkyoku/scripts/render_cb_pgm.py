@@ -9,6 +9,8 @@ Background is black so the stage can treat darkness as transparent.
 On a Mac the picture is drawn with AppKit via osascript; elsewhere (offline previews, CI) Pillow with
 Noto CJK is used when it is installed. Both use the same row layout (ROW_H_2 / ROW_H_3).
 """
+from __future__ import annotations
+
 import subprocess
 import sys
 import zlib
