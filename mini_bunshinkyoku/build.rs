@@ -17,6 +17,7 @@
 mod build_stamp_watch;
 
 fn main() {
+    materialize_gong();
     let (pr, sha) = read_stamp();
     println!("cargo:rustc-env=BUILD_STAMP_PR={pr}");
     println!("cargo:rustc-env=BUILD_STAMP_SHA={sha}");
@@ -108,4 +109,73 @@ fn pr_from_subject(subject: &str) -> Option<u32> {
         }
     }
     None
+}
+
+
+/// Decode `assets/gong.wav.b64` (P's 1.5 s recording) into `$OUT_DIR/gong.wav`
+/// so `audio.rs` can `include_bytes!` it. The GitHub push path cannot take a
+/// binary `.wav` as a text argument; the base64 form is byte-identical after decode.
+fn materialize_gong() {
+    let manifest = match std::env::var("CARGO_MANIFEST_DIR") {
+        Ok(d) => d,
+        Err(_) => return,
+    };
+    let out = match std::env::var("OUT_DIR") {
+        Ok(d) => d,
+        Err(_) => panic!("OUT_DIR missing"),
+    };
+    let src = std::path::Path::new(&manifest).join("assets/gong.wav.b64");
+    println!("cargo:rerun-if-changed={}", src.display());
+    let text = std::fs::read_to_string(&src).expect("assets/gong.wav.b64");
+    let bytes = decode_base64(text.as_bytes()).expect("gong.wav.b64 is not valid base64");
+    assert!(
+        bytes.starts_with(b"RIFF") && bytes.len() == 144_044,
+        "decoded gong.wav is not the expected 144044-byte RIFF WAVE"
+    );
+    std::fs::write(std::path::Path::new(&out).join("gong.wav"), bytes)
+        .expect("write $OUT_DIR/gong.wav");
+}
+
+fn decode_base64(input: &[u8]) -> Result<Vec<u8>, &'static str> {
+    fn val(b: u8) -> Result<u8, &'static str> {
+        match b {
+            b'A'..=b'Z' => Ok(b - b'A'),
+            b'a'..=b'z' => Ok(b - b'a' + 26),
+            b'0'..=b'9' => Ok(b - b'0' + 52),
+            b'+' => Ok(62),
+            b'/' => Ok(63),
+            _ => Err("invalid_base64"),
+        }
+    }
+    let mut filtered = Vec::with_capacity(input.len());
+    let mut pad = 0usize;
+    for &b in input {
+        match b {
+            b' ' | b'\n' | b'\r' | b'\t' => {}
+            b'=' => pad += 1,
+            _ => {
+                if pad > 0 {
+                    return Err("invalid_base64_pad");
+                }
+                filtered.push(val(b)?);
+            }
+        }
+    }
+    if (filtered.len() + pad) % 4 != 0 || pad > 2 {
+        return Err("invalid_base64_len");
+    }
+    let mut out = Vec::with_capacity(filtered.len() * 3 / 4);
+    for chunk in filtered.chunks(4) {
+        if chunk.len() < 2 {
+            return Err("invalid_base64_len");
+        }
+        out.push((chunk[0] << 2) | (chunk[1] >> 4));
+        if chunk.len() >= 3 {
+            out.push((chunk[1] << 4) | (chunk[2] >> 2));
+        }
+        if chunk.len() >= 4 {
+            out.push((chunk[2] << 6) | chunk[3]);
+        }
+    }
+    Ok(out)
 }

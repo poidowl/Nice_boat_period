@@ -2,6 +2,7 @@
 //! and per-frame RMS mouth-opening analyzer for avatar lip-sync.
 
 use std::f64::consts::PI;
+use std::sync::OnceLock;
 
 pub const SAMPLE_RATE: u32 = 24_000;
 
@@ -113,59 +114,121 @@ pub fn splice_beep_samples(
     len
 }
 
-/// Length of the synthesized gong (銅鑼) ring, in ms.
-pub const GONG_MS: u32 = 1_800;
+/// Length of the recorded gong (銅鑼) ring, in ms. Matches the embedded 1.5 s hit.
+pub const GONG_MS: u32 = 1_500;
 
-/// A synthesized gong (銅鑼, the comedy "ジャーン"): inharmonic partials with per-partial decay,
-/// a slight downward pitch sag, slow beating from detuned pairs and a short noise strike.
-/// Peak-normalized to `amplitude` (0..0.95 of full scale). Deterministic (no RNG state).
+const GONG_WAV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gong.wav"));
+
+struct GongBank {
+    src_sr: u32,
+    pcm: Vec<f32>,
+}
+
+/// Decode the embedded recording once (no per-call file I/O).
+fn gong_bank() -> &'static GongBank {
+    static BANK: OnceLock<GongBank> = OnceLock::new();
+    BANK.get_or_init(|| {
+        let (src_sr, samples) =
+            decode_wav_mono16(GONG_WAV).expect("embedded gong.wav must be mono 16-bit PCM");
+        let pcm: Vec<f32> = samples.iter().map(|&s| s as f32 / 32767.0).collect();
+        GongBank { src_sr, pcm }
+    })
+}
+
+fn sinc(x: f64) -> f64 {
+    if x.abs() < 1e-12 {
+        1.0
+    } else {
+        (PI * x).sin() / (PI * x)
+    }
+}
+
+fn hann(t: i32, half: i32) -> f64 {
+    let n = (2 * half + 1) as f64;
+    let i = (t + half) as f64;
+    0.5 - 0.5 * (2.0 * PI * i / (n - 1.0)).cos()
+}
+
+/// Windowed-sinc resampler, used once when the 48 kHz hit is played at another rate.
+fn resample_sinc(src: &[f32], src_sr: u32, dst_sr: u32) -> Vec<f32> {
+    if src.is_empty() || src_sr == 0 || dst_sr == 0 {
+        return Vec::new();
+    }
+    if src_sr == dst_sr {
+        return src.to_vec();
+    }
+    let ratio = src_sr as f64 / dst_sr as f64;
+    let n_out = (src.len() as u64 * dst_sr as u64 / src_sr as u64) as usize;
+    let fc = 0.45 * (dst_sr as f64 / src_sr as f64).min(1.0);
+    const HALF: i32 = 12;
+    let mut out = vec![0f32; n_out];
+    for i in 0..n_out {
+        let pos = i as f64 * ratio;
+        let mid = pos.round() as i32;
+        let mut acc = 0.0;
+        let mut wsum = 0.0;
+        for tap in -HALF..=HALF {
+            let idx = mid + tap;
+            if idx < 0 || idx >= src.len() as i32 {
+                continue;
+            }
+            let x = pos - idx as f64;
+            let w = sinc(2.0 * fc * x) * hann(tap, HALF);
+            acc += src[idx as usize] as f64 * w;
+            wsum += w;
+        }
+        out[i] = if wsum.abs() > 1e-12 {
+            (acc / wsum) as f32
+        } else {
+            acc as f32
+        };
+    }
+    out
+}
+
+/// Unit-peak gong at `sample_rate`, decoded and resampled once, then reused.
+fn gong_unit_at(sample_rate: u32) -> Vec<f32> {
+    static AT: OnceLock<(u32, Vec<f32>)> = OnceLock::new();
+    fn prepare(sample_rate: u32) -> Vec<f32> {
+        let bank = gong_bank();
+        let mut out = if sample_rate == 0 {
+            Vec::new()
+        } else if sample_rate == bank.src_sr {
+            bank.pcm.clone()
+        } else {
+            resample_sinc(&bank.pcm, bank.src_sr, sample_rate)
+        };
+        let peak = out.iter().fold(0f32, |m, &x| m.max(x.abs())).max(1e-6);
+        for x in &mut out {
+            *x /= peak;
+        }
+        out
+    }
+    if sample_rate == 0 {
+        return Vec::new();
+    }
+    if let Some((sr, samples)) = AT.get() {
+        if *sr == sample_rate {
+            return samples.clone();
+        }
+        return prepare(sample_rate);
+    }
+    let out = prepare(sample_rate);
+    let _ = AT.set((sample_rate, out.clone()));
+    out
+}
+
+/// The recorded gong (銅鑼, P's hit from 2026-12-04), embedded in the binary and
+/// peak-normalized to `amplitude` (0..0.95 of full scale). Decoded and resampled
+/// once; later calls reuse the cached unit-peak buffer (no file I/O).
 pub fn gong_samples(sample_rate: u32, amplitude: f64) -> Vec<f32> {
     if sample_rate == 0 {
         return Vec::new();
     }
-    let n = (sample_rate as u64 * GONG_MS as u64 / 1000) as usize;
-    let sr = sample_rate as f64;
-    // (frequency ratio, level, decay time constant s)
-    const PARTIALS: &[(f64, f64, f64)] = &[
-        (1.00, 1.00, 0.95),
-        (1.52, 0.70, 0.75),
-        (2.00, 0.45, 0.60),
-        (2.41, 0.55, 0.50),
-        (2.94, 0.40, 0.40),
-        (3.56, 0.32, 0.32),
-        (4.21, 0.26, 0.25),
-        (5.43, 0.20, 0.18),
-        (6.79, 0.14, 0.12),
-        (8.12, 0.10, 0.09),
-    ];
-    let f0 = 196.0;
-    let mut out = vec![0f32; n];
-    let mut seed: u32 = 0x2545_F491;
-    let mut lp = 0f64;
-    for (i, o) in out.iter_mut().enumerate() {
-        let t = i as f64 / sr;
-        let attack = (t / 0.004).min(1.0);
-        // pitch sags ~2% over the first 0.4 s (struck metal relaxing)
-        let sag = 1.0 - 0.02 * (1.0 - (-t / 0.4).exp());
-        let mut v = 0.0;
-        for (k, &(ratio, level, tau)) in PARTIALS.iter().enumerate() {
-            let f = f0 * ratio * sag;
-            let beat = 1.0 + 0.35 * (2.0 * PI * (0.9 + 0.37 * k as f64) * t).cos();
-            v += level * (-t / tau).exp() * beat * (2.0 * PI * f * t + k as f64 * 0.7).sin();
-        }
-        // noise strike, low-passed, ~25 ms
-        seed ^= seed << 13;
-        seed ^= seed >> 17;
-        seed ^= seed << 5;
-        let white = (seed as f64 / u32::MAX as f64) * 2.0 - 1.0;
-        lp += 0.35 * (white - lp);
-        v += 1.6 * lp * (-t / 0.025).exp();
-        *o = (v * attack) as f32;
-    }
-    let peak = out.iter().fold(0f32, |m, &x| m.max(x.abs())).max(1e-6);
-    let gain = (amplitude.clamp(0.0, 0.95) as f32) / peak;
-    for o in &mut out {
-        *o *= gain;
+    let mut out = gong_unit_at(sample_rate);
+    let gain = amplitude.clamp(0.0, 0.95) as f32;
+    for x in &mut out {
+        *x *= gain;
     }
     out
 }
@@ -283,6 +346,22 @@ mod tests {
     }
 
     #[test]
+    fn embedded_gong_is_the_recorded_hit_resampled_once_and_not_truncated() {
+        let (sr, pcm) = decode_wav_mono16(GONG_WAV).expect("embedded wav");
+        assert_eq!(sr, 48_000);
+        assert_eq!(pcm.len(), 72_000); // 1.5 s at 48 kHz
+        let g = gong_samples(24_000, 0.42);
+        assert_eq!(g.len(), 24_000 * GONG_MS as usize / 1000);
+        assert_eq!(g, gong_samples(24_000, 0.42));
+        // A hit that starts at the end of a short clip still plays in full when the
+        // tail cap is GONG_MS (the old 1.2 s cap would have cut the last 300 ms).
+        let mut clip = vec![0i16; 240]; // 10 ms of voice, gong starts at the last sample
+        let n = mix_gong_samples(&mut clip, 24_000, 10, 0.42, GONG_MS);
+        assert_eq!(n, g.len());
+        assert_eq!(clip.len(), 240 + g.len());
+    }
+
+    #[test]
     fn gong_mix_is_additive_extends_the_tail_and_never_clips() {
         // quiet voice: gong is added on top, voice before the gong untouched
         let mut pcm: Vec<i16> = (0..24_000).map(|i| ((i % 50) as i16 - 25) * 40).collect();
@@ -290,7 +369,7 @@ mod tests {
         let n = mix_gong_samples(&mut pcm, 24_000, 500, 0.45, 1_000);
         assert!(n > 0);
         assert_eq!(&pcm[..12_000], &before[..12_000]);
-        assert_eq!(pcm.len(), 24_000 + 24_000); // 0.5 s + 1.8 s ring, capped at +1.0 s tail
+        assert_eq!(pcm.len(), 24_000 + 24_000); // 0.5 s + 1.5 s ring, fits in the +1.0 s tail cap
         assert!(pcm[12_000..14_400]
             .iter()
             .zip(&before[12_000..14_400])
