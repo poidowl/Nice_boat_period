@@ -109,6 +109,8 @@ pub struct ScoreOptions {
     pub pau_s: f64,
     pub flat_hz: Option<f64>,
     pub uta_hz: Option<Vec<f64>>,
+    pub uta_dur: Option<Vec<f64>>,
+    pub uta_portamento_sec: f64,
     pub hz: f64,
     pub smile: f64,
     pub rd_base: f64,
@@ -138,6 +140,8 @@ impl Default for ScoreOptions {
             pau_s: 0.24,
             flat_hz: None,
             uta_hz: None,
+            uta_dur: None,
+            uta_portamento_sec: 0.025,
             hz: 296.0,
             smile: 0.52,
             rd_base: 1.40,
@@ -723,6 +727,13 @@ fn vowel_plung(v: Option<Vowel>) -> f64 {
 }
 
 pub fn build_score(text: &str, opts: &ScoreOptions) -> Score {
+    let normalized;
+    let text = if opts.clear_artic && text.chars().any(|c| ('一'..='龯').contains(&c)) {
+        normalized = super::carbon::normalize(text);
+        &normalized
+    } else { text };
+    let (_, phrases) = annotate(text);
+    let singing = opts.uta_hz.as_ref().is_some_and(|notes| !notes.is_empty());
     let raw_ms = parse_moras(text);
     let dec: Vec<_> = raw_ms.iter().map(|m| decode_mora(m)).collect();
 
@@ -745,11 +756,29 @@ pub fn build_score(text: &str, opts: &ScoreOptions) -> Score {
         }
     }
 
+    let mut roles = vec![0_i8; dec.len()];
+    if opts.clear_artic && !opts.flat_timing && !singing {
+        let indices: Vec<_> = (0..dec.len()).filter(|&i| dec[i].kind != MoraKind::Pau).collect();
+        for p in &phrases {
+            if let Some(acc) = p.accent.filter(|&a| a > 0 && a <= p.len) {
+                if let Some(&i) = indices.get(p.start+acc-1) { roles[i] = 1; }
+                if acc < p.len {
+                    if let Some(&i) = indices.get(p.start+acc) { roles[i] = -1; }
+                }
+            }
+            if p.len >= 3 {
+                if let Some(&i) = indices.get(p.start+p.len-2) {
+                    if roles[i] == 0 { roles[i] = 2; }
+                }
+            }
+        }
+    }
     let pre = 0.42;
     let post = 0.36;
     let mut cur_t = pre;
     let mut events: Vec<MoraEvent> = Vec::with_capacity(dec.len());
 
+    let mut note_idx=0;
     for i in 0..dec.len() {
         let d = &dec[i];
         let prev = if i > 0 { Some(&dec[i - 1]) } else { None };
@@ -791,8 +820,10 @@ pub fn build_score(text: &str, opts: &ScoreOptions) -> Score {
             continue;
         }
 
+        let note = opts.uta_dur.as_ref().filter(|d| singing && !d.is_empty()).map(|d| d[note_idx.min(d.len()-1)]);
+        note_idx+=1;
         if d.kind == MoraKind::Q {
-            let dur = 0.084 * opts.rate;
+            let dur = note.map_or(0.084 * opts.rate, |d| d.max(0.045));
             let next_place = nxt
                 .and_then(|nx| eff_place(nx.c, nx.v, nx.pal))
                 .unwrap_or(Place::Alv);
@@ -825,6 +856,7 @@ pub fn build_score(text: &str, opts: &ScoreOptions) -> Score {
             } else {
                 0.096
             }) * opts.rate;
+            let dur=note.map_or(dur,|d|d.max(0.06));
             let next_place = nxt.and_then(|nx| {
                 if nx.kind == MoraKind::Cv {
                     eff_place(nx.c, nx.v, nx.pal)
@@ -867,6 +899,7 @@ pub fn build_score(text: &str, opts: &ScoreOptions) -> Score {
         if d.kind == MoraKind::Long {
             let prev_v = events.iter().rev().find_map(|e| e.v).unwrap_or(Vowel::A);
             let dur = (if opts.flat_timing { 0.098 } else { 0.100 }) * opts.rate;
+            let dur=note.map_or(dur,|d|d.max(0.06));
             events.push(MoraEvent {
                 raw: d.raw.clone(),
                 kind: d.kind,
@@ -888,7 +921,7 @@ pub fn build_score(text: &str, opts: &ScoreOptions) -> Score {
             continue;
         }
 
-        let cd = (if opts.flat_timing {
+        let mut cd = (if opts.flat_timing {
             if d.c != Consonant::None { 0.072 } else { 0.0 }
         } else {
             d.c.duration_s()
@@ -897,12 +930,18 @@ pub fn build_score(text: &str, opts: &ScoreOptions) -> Score {
         if !opts.flat_timing && is_phrase_start && p_len >= 2 {
             vd *= 0.94;
         }
+        vd *= match roles[i] { 1 if !is_phrase_end => 1.12, -1 if !is_phrase_end => 0.93, 2 => 1.07, _ => 1.0 };
         if is_utt_end {
-            vd *= 1.48;
+            vd *= if opts.clear_artic {1.54} else {1.48};
         } else if is_phrase_end && p_len >= 2 {
             vd *= 1.28;
         } else if is_phrase_end && p_len == 1 {
             vd *= 2.05;
+        }
+
+        if let Some(dur)=note {
+            cd=match d.c {Consonant::None=>0.0,Consonant::R=>cd.max(0.036),_=>(cd*0.92).min(0.30*dur)};
+            vd=(dur-cd).max(0.055);
         }
 
         let next_vl = nxt
@@ -918,7 +957,7 @@ pub fn build_score(text: &str, opts: &ScoreOptions) -> Score {
         let is_final_su = is_utt_end
             && matches!(d.c, Consonant::S | Consonant::Sh)
             && matches!(d.v, Some(Vowel::U | Vowel::I));
-        let devoiced = !opts.flat_timing
+        let devoiced = !singing && !opts.flat_timing
             && !prev_dev
             && matches!(d.v, Some(Vowel::I | Vowel::U))
             && d.c.is_voiceless()
@@ -1014,260 +1053,162 @@ pub fn build_score(text: &str, opts: &ScoreOptions) -> Score {
         }
     }
 
-    let mut raw_a = vec![vec![0.0_f64; n]; m_cur];
-    for t in 0..n {
-        let sec = (t as f64 + 0.5) * fpz;
-        let ei = ev_idx[t];
-        let v;
-        let mut c_post_idx: Option<usize> = None;
-        let mut c_post_w = 0.0_f64;
-        let mut pal_w = 0.0_f64;
+    if clear_artic {
+        super::carbon::tract(&events, &ev_idx, &varea, &cpost, &mut a_tr, m_cur, epi_len, opts.epi_sway, fpz);
+    } else {
+        let mut raw_a = vec![vec![0.0_f64; n]; m_cur];
+        for t in 0..n {
+            let sec = (t as f64 + 0.5) * fpz;
+            let ei = ev_idx[t];
+            let v;
+            let mut c_post_idx: Option<usize> = None;
+            let mut c_post_w = 0.0_f64;
+            let mut pal_w = 0.0_f64;
 
-        if ei >= 0 {
-            let eiu = ei as usize;
-            let ev = &events[eiu];
-            if let Some(ev_v) = ev.v {
-                v = ev_v;
-            } else if ev.kind == MoraKind::Q || ev.kind == MoraKind::N {
-                let nxt_v = events.get(eiu + 1).and_then(|e| e.v);
-                let prv_v = if eiu > 0 { events[eiu - 1].v } else { None };
-                v = nxt_v.or(prv_v).unwrap_or(Vowel::A);
-                if ev.kind == MoraKind::N {
-                    if let Some(np) = ev.n_place.and_then(|p| p.cpost_index()) {
-                        c_post_idx = Some(np);
-                        c_post_w = 0.72;
+            if ei >= 0 {
+                let eiu = ei as usize;
+                let ev = &events[eiu];
+                if let Some(ev_v) = ev.v {
+                    v = ev_v;
+                } else if ev.kind == MoraKind::Q || ev.kind == MoraKind::N {
+                    let nxt_v = events.get(eiu + 1).and_then(|e| e.v);
+                    let prv_v = if eiu > 0 { events[eiu - 1].v } else { None };
+                    v = nxt_v.or(prv_v).unwrap_or(Vowel::A);
+                    if ev.kind == MoraKind::N {
+                        if let Some(np) = ev.n_place.and_then(|p| p.cpost_index()) {
+                            c_post_idx = Some(np);
+                            c_post_w = 0.72;
+                        }
+                    }
+                } else {
+                    v = next_v_from[eiu + 1].or(prev_v_up_to[eiu]).unwrap_or(Vowel::A);
+                }
+
+                if ev.kind == MoraKind::Cv && ev.c != Consonant::None {
+                    let pl = eff_place(ev.c, ev.v, ev.pal);
+                    let mn = ev.c.manner();
+                    if ev.c == Consonant::Y {
+                        c_post_idx = Some(2); // pal
+                        c_post_w = if sec < ev.c_end {
+                            0.90
+                        } else {
+                            (0.90 * (1.0 - (sec - ev.c_end) / 0.034)).max(0.0)
+                        };
+                    } else if ev.c == Consonant::W {
+                        c_post_idx = Some(0); // lab
+                        c_post_w = if sec < ev.c_end {
+                            1.0
+                        } else {
+                            (1.0 - (sec - ev.c_end) / 0.042).max(0.0)
+                        };
+                    } else if mn == Some(Manner::Tap) {
+                        c_post_idx = Some(6); // r
+                        c_post_w = if sec < ev.c_end {
+                            0.85
+                        } else {
+                            (0.78 * (1.0 - (sec - ev.c_end) / 0.032).max(0.0).powf(1.3)).max(0.0)
+                        };
+                    } else if let Some(pl_val) = pl {
+                        if pl_val != Place::Glot {
+                            if let Some(cpi) = pl_val.cpost_index() {
+                                c_post_idx = Some(cpi);
+                                let is_alv = pl_val == Place::Alv;
+                                let is_stop_nas = matches!(mn, Some(Manner::Stop | Manner::Nas));
+                                let trans_dur = if is_alv {
+                                    0.026
+                                } else if is_stop_nas {
+                                    0.036
+                                } else {
+                                    0.028
+                                };
+                                let peak_w = if is_alv {
+                                    0.55
+                                } else if is_stop_nas {
+                                    0.76
+                                } else {
+                                    0.62
+                                };
+                                if sec < ev.c_end {
+                                    c_post_w = peak_w;
+                                } else {
+                                    let u = (sec - ev.c_end)
+                                        / trans_dur;
+                                    c_post_w = if u < 1.0 {
+                                        peak_w * (1.0 - u).powf(1.35)
+                                    } else {
+                                        0.0
+                                    };
+                                }
+                            }
+                        }
+                    }
+                    if ev.pal {
+                        let already_pal = pl == Some(Place::Pal);
+                        let is_back = matches!(ev.v, Some(Vowel::U | Vowel::O));
+                        if sec < ev.c_end {
+                            pal_w = if ev.c == Consonant::R {
+                                0.28
+                            } else if already_pal && is_back {
+                                0.65
+                            } else {
+                                0.86
+                            };
+                        } else {
+                            let p_dur = if already_pal {
+                                if is_back { 0.026 } else { 0.048 }
+                            } else {
+                                0.034
+                            };
+                            let p_peak = if already_pal {
+                                if is_back { 0.50 } else { 0.88 }
+                            } else {
+                                0.82
+                            };
+                            let u = (sec - ev.c_end) / p_dur;
+                            pal_w = if u < 1.0 {
+                                p_peak * (1.0 - u).powf(1.25)
+                            } else {
+                                0.0
+                            };
+                        }
                     }
                 }
             } else {
-                v = next_v_from[eiu + 1].or(prev_v_up_to[eiu]).unwrap_or(Vowel::A);
+                let ni = next_start_idx[t];
+                v = next_v_from[ni].or(prev_v_up_to[ni]).unwrap_or(Vowel::A);
             }
 
-            if ev.kind == MoraKind::Cv && ev.c != Consonant::None {
-                let pl = eff_place(ev.c, ev.v, ev.pal);
-                let mn = ev.c.manner();
-                if ev.c == Consonant::Y {
-                    c_post_idx = Some(2); // pal
-                    c_post_w = if sec < ev.c_end {
-                        0.90
-                    } else {
-                        (0.90 * (1.0 - (sec - ev.c_end) / 0.034)).max(0.0)
-                    };
-                } else if ev.c == Consonant::W {
-                    c_post_idx = Some(0); // lab
-                    c_post_w = if clear_artic {
-                        if sec < ev.c_end {
-                            0.85
-                        } else {
-                            0.85 * (0.5
-                                + 0.5 * (PI * ((sec - ev.c_end) / 0.052).min(1.0)).cos())
-                        }
-                    } else if sec < ev.c_end {
-                        1.0
-                    } else {
-                        (1.0 - (sec - ev.c_end) / 0.042).max(0.0)
-                    };
-                } else if mn == Some(Manner::Tap) {
-                    c_post_idx = Some(6); // r
-                    c_post_w = if sec < ev.c_end {
-                        0.85
-                    } else {
-                        (0.78 * (1.0 - (sec - ev.c_end) / 0.032).max(0.0).powf(1.3)).max(0.0)
-                    };
-                } else if let Some(pl_val) = pl {
-                    if pl_val != Place::Glot {
-                        if let Some(cpi) = pl_val.cpost_index() {
-                            c_post_idx = Some(cpi);
-                            let is_alv = pl_val == Place::Alv;
-                            let is_vel_p = clear_artic
-                                && matches!(pl_val, Place::Vel | Place::VelA | Place::VelF);
-                            let is_stop_nas = matches!(mn, Some(Manner::Stop | Manner::Nas));
-                            let trans_dur = if is_alv {
-                                0.026
-                            } else if is_vel_p {
-                                0.048
-                            } else if is_stop_nas {
-                                0.036
-                            } else {
-                                0.028
-                            };
-                            let peak_w = if is_alv {
-                                0.55
-                            } else if is_vel_p {
-                                0.88
-                            } else if is_stop_nas {
-                                0.76
-                            } else {
-                                0.62
-                            };
-                            if sec < ev.c_end {
-                                if clear_artic && !ev.is_phrase_start {
-                                    let span = 0.022_f64
-                                        .min((0.55 * (ev.c_end - ev.a)).max(0.010));
-                                    let entry_u = ((sec - ev.a) / span).min(1.0);
-                                    c_post_w = peak_w
-                                        * (0.45 + 0.55 * (0.5 - 0.5 * (PI * entry_u).cos()));
-                                } else {
-                                    c_post_w = peak_w;
-                                }
-                            } else {
-                                let u = (sec - ev.c_end)
-                                    / (if clear_artic { trans_dur * 1.25 } else { trans_dur });
-                                c_post_w = if u < 1.0 {
-                                    peak_w * (1.0 - u).powf(1.35)
-                                } else {
-                                    0.0
-                                };
-                            }
-                        }
+            let base = varea[v.index()];
+            let cp = c_post_idx.map(|idx| &cpost[idx]);
+
+            let v_i = &varea[Vowel::I.index()];
+            for j in 0..m_cur {
+                let mut val = base[j];
+                if let Some(cp_arr) = cp {
+                    if c_post_w > 0.001 {
+                        val = val * (1.0 - c_post_w) + cp_arr[j] * c_post_w;
                     }
                 }
-                if ev.pal {
-                    let already_pal = pl == Some(Place::Pal);
-                    let is_back = matches!(ev.v, Some(Vowel::U | Vowel::O));
-                    if sec < ev.c_end {
-                        pal_w = if ev.c == Consonant::R {
-                            0.28
-                        } else if already_pal && is_back {
-                            0.65
-                        } else {
-                            0.86
-                        };
-                    } else {
-                        let p_dur = if already_pal {
-                            if is_back { 0.026 } else { 0.048 }
-                        } else {
-                            0.034
-                        };
-                        let p_peak = if already_pal {
-                            if is_back { 0.50 } else { 0.88 }
-                        } else {
-                            0.82
-                        };
-                        let u = (sec - ev.c_end) / p_dur;
-                        pal_w = if u < 1.0 {
-                            p_peak * (1.0 - u).powf(1.25)
-                        } else {
-                            0.0
-                        };
-                    }
+                if pal_w > 0.001 {
+                    val = val * (1.0 - pal_w) + v_i[j] * pal_w;
                 }
+                raw_a[j][t] = val;
             }
-        } else {
-            let ni = next_start_idx[t];
-            v = next_v_from[ni].or(prev_v_up_to[ni]).unwrap_or(Vowel::A);
         }
 
-        let mut base = varea[v.index()];
-        let mut ant_idx: Option<usize> = None;
-        let mut ant_w = 0.0_f64;
-        if clear_artic && ei >= 0 {
-            let eiu = ei as usize;
-            let ev = &events[eiu];
-            if let Some(v_now) = ev.v {
-                if sec >= ev.c_end {
-                    if eiu > 0 {
-                        let prv = &events[eiu - 1];
-                        if prv.kind != MoraKind::Pau {
-                            if let Some(pv) = prv.v {
-                                if pv != v_now
-                                    && ev.c == Consonant::None
-                                    && (sec - ev.a) < 0.030
-                                {
-                                    let w_prev = 0.40
-                                        * (0.5 + 0.5 * (PI * ((sec - ev.a) / 0.030)).cos());
-                                    let b_prv = &varea[pv.index()];
-                                    for j in 0..m_cur {
-                                        base[j] = base[j] * (1.0 - w_prev) + b_prv[j] * w_prev;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if eiu + 1 < events.len() {
-                        let nxt = &events[eiu + 1];
-                        if nxt.kind != MoraKind::Pau {
-                            let rem = ev.e - sec;
-                            if let Some(nv) = nxt.v {
-                                if nv != v_now && rem < 0.036 {
-                                    let w_next =
-                                        0.40 * (0.5 - 0.5 * (PI * (1.0 - rem / 0.036)).cos());
-                                    let b_nxt = &varea[nv.index()];
-                                    for j in 0..m_cur {
-                                        base[j] = base[j] * (1.0 - w_next) + b_nxt[j] * w_next;
-                                    }
-                                }
-                            }
-                            if nxt.kind == MoraKind::Cv
-                                && nxt.c != Consonant::None
-                                && rem < 0.024
-                            {
-                                if let Some(npl) = eff_place(nxt.c, nxt.v, nxt.pal) {
-                                    if npl != Place::Glot
-                                        && !(v_now == Vowel::I && npl == Place::Alv)
-                                    {
-                                        if let Some(ai) = npl.cpost_index() {
-                                            ant_idx = Some(ai);
-                                            ant_w = 0.34
-                                                * (0.5
-                                                    - 0.5
-                                                        * (PI * (1.0 - rem / 0.024)).cos());
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        let cp = c_post_idx.map(|idx| &cpost[idx]);
-        let ant_cp = ant_idx.map(|idx| &cpost[idx]);
-        let v_i = &varea[Vowel::I.index()];
-        let is_pure_lab = clear_artic
-            && c_post_idx == Some(0)
-            && !(ei >= 0 && events[ei as usize].c == Consonant::W);
         for j in 0..m_cur {
-            let mut val = base[j];
-            if let Some(cp_arr) = cp {
-                if c_post_w > 0.001 {
-                    let w_lab = if is_pure_lab {
-                        ((j as f64 - (24.0 + extra_epi as f64)) / 3.5).clamp(0.0, 1.0)
-                    } else {
-                        1.0
-                    };
-                    let w_eff = c_post_w * w_lab;
-                    if w_eff > 0.001 {
-                        val = val * (1.0 - w_eff) + cp_arr[j] * w_eff;
-                    }
-                }
+            let sm = smooth1(&raw_a[j], 18.0);
+            let j_ref = j.saturating_sub(extra_epi);
+            let sway_amp = if j <= epi_len { opts.epi_sway } else { 0.030 };
+            let sway_freq = 2.0 * PI * (0.65 + 0.032 * (j_ref as f64));
+            let sway_ph = (j_ref as f64) * 0.72;
+            for t in 0..n {
+                let sec = (t as f64) * fpz;
+                let sway = 1.0 + sway_amp * (sway_freq * sec + sway_ph).sin();
+                a_tr[t][j] = (sm[t] * sway).max(0.20);
             }
-            if let Some(ant_arr) = ant_cp {
-                if ant_w > 0.001 {
-                    val = val * (1.0 - ant_w) + ant_arr[j] * ant_w;
-                }
-            }
-            if pal_w > 0.001 {
-                val = val * (1.0 - pal_w) + v_i[j] * pal_w;
-            }
-            raw_a[j][t] = val;
         }
-    }
 
-    for j in 0..m_cur {
-        let sm = if clear_artic {
-            smooth1(&smooth1(&raw_a[j], 22.0), 16.0)
-        } else {
-            smooth1(&raw_a[j], 18.0)
-        };
-        let j_ref = j.saturating_sub(extra_epi);
-        let sway_amp = if j <= epi_len { opts.epi_sway } else { 0.030 };
-        let sway_freq = 2.0 * PI * (0.65 + 0.032 * (j_ref as f64));
-        let sway_ph = (j_ref as f64) * 0.72;
-        for t in 0..n {
-            let sec = (t as f64) * fpz;
-            let sway = 1.0 + sway_amp * (sway_freq * sec + sway_ph).sin();
-            a_tr[t][j] = (sm[t] * sway).max(0.20);
-        }
     }
 
     let mut cons_amt = vec![vec![0.0_f64; n]; 7];
@@ -1280,6 +1221,19 @@ pub fn build_score(text: &str, opts: &ScoreOptions) -> Score {
             vo_tr[t] = 0.0;
             p_lung_tr[t] = 0.02;
             rd_tr[t] = opts.rd_tail;
+            if clear_artic && ei > 0 && (ei as usize)+1 < events.len() {
+                let e = &events[ei as usize];
+                if let Some(phase) = super::carbon::inhale(e,sec) {
+                    let bell = (PI*phase).sin().max(0.0).powf(1.45);
+                    p_lung_tr[t] = 0.17*bell;
+                    chink_tr[t] = (0.50+0.34*bell)*chink_scale;
+                    glot_fric_tr[t] = 0.105*bell;
+                    broad_fric_tr[t] = 0.020*bell;
+                    vel_tr[t] = 0.34*bell;
+                    lip_part_tr[t] = 0.50*bell;
+                    fric_j_tr[t] = VEL_J as i32;
+                }
+            }
             continue;
         }
         let eiu = ei as usize;
@@ -1411,9 +1365,9 @@ pub fn build_score(text: &str, opts: &ScoreOptions) -> Score {
                     };
                     stop_tr[t] = if clear_artic {
                         if is_vl {
-                            if u > 0.16 { 1.0 } else { u / 0.16 }
+                            (u / 0.18).min(1.0)
                         } else {
-                            0.80 * close_ramp
+                            if u > 0.20 && u < hold_end - 0.06 { 0.92 } else { 0.45 * close_ramp }
                         }
                     } else {
                         1.0
@@ -1678,8 +1632,8 @@ pub fn build_score(text: &str, opts: &ScoreOptions) -> Score {
                 vo_tr[t] = (if clear_artic { 0.86 } else { 0.84 }) * soft;
                 voiced_bool[t] = true;
                 vel_tr[t] = if clear_artic { 0.85 + 0.70 * bell } else { 1.85 };
-                cons_amt[li][t] = if clear_artic { 0.58 + 0.42 * bell } else { 1.0 };
-                cons_min_a[li][t] = if clear_artic { 0.028 } else { 0.010 };
+                cons_amt[li][t] = if clear_artic { if li==0 {0.76+0.24*bell} else {0.58 + 0.42 * bell} } else { 1.0 };
+                cons_min_a[li][t] = if clear_artic { if li==0 {0.016} else {0.046} } else { 0.010 };
                 rd_tr[t] = opts.rd_base + if clear_artic { 0.22 } else { 0.14 };
                 p_lung_tr[t] *= (if clear_artic {
                     if ev.is_utt_end { 0.94 } else { 0.72 }
@@ -1697,8 +1651,8 @@ pub fn build_score(text: &str, opts: &ScoreOptions) -> Score {
                 vo_tr[t] = (if clear_artic { 0.92 - 0.34 * flap } else { 0.92 - 0.44 * flap }) * soft;
                 p_lung_tr[t] *= (if clear_artic { 0.98 - 0.24 * flap } else { 1.00 - 0.38 * flap }) * soft;
                 voiced_bool[t] = true;
-                cons_amt[li][t] = (flap * if clear_artic { 1.08 } else { 1.04 }).min(1.0);
-                cons_min_a[li][t] = if clear_artic { 0.068 } else { 0.060 };
+                cons_amt[li][t] = (flap * if clear_artic { 1.22 } else { 1.04 }).min(1.0);
+                cons_min_a[li][t] = if clear_artic { 0.058 } else { 0.060 };
             } else if mn == Some(Manner::Glide) {
                 let soft = if ev.is_phrase_start {
                     0.28 + 0.72 * ((sec - ev.a) / 0.028).min(1.0)
@@ -1810,7 +1764,7 @@ pub fn build_score(text: &str, opts: &ScoreOptions) -> Score {
                             }
                         }
                     }
-                    (ramp, 0.0)
+                    (ramp, (PI*v_u.clamp(0.0,1.0)).sin())
                 } else {
                     let ramp = if after_soft_c {
                         (0.45 + 1.45 * v_u).min(1.0)
@@ -1826,9 +1780,9 @@ pub fn build_score(text: &str, opts: &ScoreOptions) -> Score {
                 };
                 let v_gain = if clear_artic {
                     if ev.v == Some(Vowel::A) {
-                        1.16
+                        1.04
                     } else if mn == Some(Manner::Nas) && !ev.is_utt_end {
-                        0.82
+                        0.85
                     } else {
                         1.00
                     }
@@ -1837,7 +1791,7 @@ pub fn build_score(text: &str, opts: &ScoreOptions) -> Score {
                 };
                 p_lung_tr[t] *= soft_on
                     * onset_ramp
-                    * (if clear_artic { 0.98 } else { 0.87 + 0.19 * nuc_shape })
+                    * (if clear_artic { 0.91+0.12*nuc_shape } else { 0.87 + 0.19 * nuc_shape })
                     * v_gain;
 
                 if ev.v == Some(Vowel::A) {
@@ -1846,14 +1800,33 @@ pub fn build_score(text: &str, opts: &ScoreOptions) -> Score {
                 } else {
                     chink_tr[t] = 0.36 * chink_scale;
                 }
-                if long_end && v_u > 0.58 {
-                    p_lung_tr[t] *= 1.0
-                        - (if ev.is_utt_end { 0.42 } else { 0.20 }) * ((v_u - 0.58) / 0.42);
+                let release = if clear_artic {0.44} else {0.58};
+                if long_end && v_u > release {
+                    let u=(v_u-release)/(1.0-release);
+                    let envelope=if clear_artic {0.5-0.5*(PI*u.min(1.0)).cos()} else {u};
+                    let depth=if ev.is_utt_end {if clear_artic {0.38} else {0.42}} else {0.20};
+                    p_lung_tr[t]*=1.0-depth*envelope;
+                    if clear_artic && ev.is_utt_end {vo_tr[t]*=1.0-0.14*envelope;}
                 }
             }
         }
     }
 
+    if clear_artic {
+        let mut lung = 0.94_f64;
+        for (t,&idx) in ev_idx.iter().enumerate() {
+            let Some(e) = usize::try_from(idx).ok().map(|i| &events[i]) else { continue };
+            if e.kind == MoraKind::Pau {
+                if idx>0 && (idx as usize)+1<events.len() && super::carbon::inhale(e,(t as f64+0.5)*fpz).is_some() {
+                    lung=(lung+0.58*fpz/(0.63*(e.e-e.a)).max(0.08)).min(0.95);
+                }
+            } else if vo_tr[t]>0.05 || fric_tr[t]>0.05 {
+                lung=(lung-(0.105*vo_tr[t]+0.15*fric_tr[t])*fpz).max(0.36);
+                p_lung_tr[t]*=0.89+0.13*lung;
+                if voiced_bool[t] { rd_tr[t]+=0.11*(0.92-lung); }
+            }
+        }
+    }
     let lip_part_sm = smooth1(&lip_part_tr, 14.0);
     let sib_pal_cav_sm = smooth1(&sib_pal_cav_tr, 14.0);
     for t in 0..n {
@@ -1896,8 +1869,8 @@ pub fn build_score(text: &str, opts: &ScoreOptions) -> Score {
                     filled_min[t] = best;
                 }
             }
-            let sm_win = 14.0;
-            (smooth1(&smooth1(&cons_amt[li], sm_win), 10.0), smooth1(&filled_min, 9.0))
+            let (tau,lead)=match li {0=>(0.0075,0.0095),1=>(0.0078,0.0095),_=>(0.014,0.0155)};
+            (super::carbon::damp(&cons_amt[li],fpz,tau,lead), smooth1(&filled_min, 9.0))
         } else {
             (smooth1(&cons_amt[li], 10.0), cons_min_a[li].clone())
         };
@@ -1981,7 +1954,7 @@ pub fn build_score(text: &str, opts: &ScoreOptions) -> Score {
         smooth1(&vo_tr, 12.0)
     };
     let mut rd_sm = smooth1(&rd_tr, 26.0);
-    let chink_sm = smooth1(&chink_tr, 26.0);
+    let mut chink_sm = smooth1(&chink_tr, 26.0);
     let mut p_lung_sm = if clear_artic {
         smooth1(&smooth1(&p_lung_tr, 24.0), 18.0)
     } else {
@@ -2046,8 +2019,7 @@ pub fn build_score(text: &str, opts: &ScoreOptions) -> Score {
 
     let mut f0_fr: Vec<f64> = if let Some(fh) = opts.flat_hz {
         vec![fh; n]
-    } else if let Some(ref uta) = opts.uta_hz {
-        if !uta.is_empty() {
+    } else if let Some(uta) = opts.uta_hz.as_ref().filter(|u| !u.is_empty()) {
             let mut v = vec![uta[0]; n];
             let non_pau: Vec<&MoraEvent> =
                 events.iter().filter(|e| e.kind != MoraKind::Pau).collect();
@@ -2065,22 +2037,25 @@ pub fn build_score(text: &str, opts: &ScoreOptions) -> Score {
                 }
                 v[t] = val;
             }
-            smooth1(&v, 45.0)
-        } else {
-            let (_, phrases) = annotate(text);
-            let trimmed = text.trim();
-            let question = trimmed.ends_with('?') || trimmed.ends_with('？');
-            let mut p = ACCENT_KAWAII;
-            p.reg = opts.hz;
-            f0_rule(&events, n, Some(&phrases), question, p)
-        }
+        if clear_artic {
+            for hz in &mut v { *hz=hz.max(80.0).ln(); }
+            let mut portamento=super::carbon::damp(&v,fpz,opts.uta_portamento_sec,opts.uta_portamento_sec*0.95);
+            for (t,f) in portamento.iter_mut().enumerate() {
+                *f=f.exp();
+                let high=12.0*(*f/opts.hz.max(120.0)).log2();
+                if high>2.5 && voiced_bool[t] { rd_sm[t]=(rd_sm[t]+0.028*(high-2.5)).min(2.05); }
+            }
+            portamento
+        } else { smooth1(&v,45.0) }
     } else {
-        let (_, phrases) = annotate(text);
-        let trimmed = text.trim();
-        let question = trimmed.ends_with('?') || trimmed.ends_with('？');
-        let mut p = ACCENT_KAWAII;
-        p.reg = opts.hz;
-        f0_rule(&events, n, Some(&phrases), question, p)
+        let question = text.trim_end().ends_with(['?', '？']);
+        if clear_artic {
+            super::carbon::pitch(&events,&phrases,n,fpz,opts.hz,question)
+        } else {
+            let mut p=ACCENT_KAWAII;
+            p.reg=opts.hz;
+            f0_rule(&events,n,Some(&phrases),question,p)
+        }
     };
 
     {
@@ -2135,13 +2110,14 @@ pub fn build_score(text: &str, opts: &ScoreOptions) -> Score {
                     last_v = cur_v;
                 }
                 ct_drift = 0.96 * ct_drift + 0.09 * mu1;
-                let vib_bloom = ((v_hold - 0.130) / 0.180).clamp(0.0, 1.0);
-                vib_phase += 2.0 * PI * (5.3 + 0.7 * ct_drift) * fpz;
-                0.24 * vib_bloom * vib_phase.sin() + 0.85 * mu1 + 0.95 * ct_drift
+                let (delay,rise,rate,drift,amp,noise,wander)=if singing {(0.145,0.165,5.45,0.65,0.31,0.55,0.65)} else {(0.130,0.180,5.3,0.7,0.24,0.85,0.95)};
+                let vib_bloom=((v_hold-delay)/rise).clamp(0.0,1.0);
+                vib_phase += 2.0 * PI * (rate + drift * ct_drift) * fpz;
+                amp * vib_bloom * vib_phase.sin() + noise * mu1 + wander * ct_drift
             } else {
                 0.40 * (2.0 * PI * 5.6 * sec + 0.4).sin() + mu1
             };
-            let sc_lift = opts.scoop * scoop_sm[t];
+            let sc_lift = (if singing && clear_artic {0.18} else {1.0}) * opts.scoop * scoop_sm[t];
             micro_st[t] = cf0 + micro_vib + sc_lift;
         }
         let sm_micro = smooth1(&micro_st, 6.0);
@@ -2170,7 +2146,8 @@ pub fn build_score(text: &str, opts: &ScoreOptions) -> Score {
             let st = (12.0 * (f0_macro[t].max(70.0) / med_f0.max(70.0)).log2()).clamp(-4.5, 6.0);
             effort[t] = (1.0 + a_lung * st).max(0.55);
             if voiced_bool[t] {
-                rd_sm[t] = (rd_sm[t] - 0.032 * st).max(0.88);
+                rd_sm[t] = (rd_sm[t] - 0.042 * st).max(0.92);
+                chink_sm[t]=(chink_sm[t]*(1.0-0.055*st)).max(0.04);
             }
         }
         let sm_effort = smooth1(&effort, 16.0);

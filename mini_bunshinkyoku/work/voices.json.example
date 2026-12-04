@@ -1,13 +1,13 @@
 {
   "ぬくみ": {
-    "preset": "clear",
+    "preset": "Carbon",
     "hz": 296.0,
     "smile": 0.54,
-    "rdBase": 1.24,
-    "rdTail": 1.92,
+    "rdBase": 1.36,
+    "rdTail": 2.02,
     "scoop": 1.54,
-    "asp": 0.030,
-    "aspMid": 0.090,
+    "asp": 0.024,
+    "aspMid": 0.068,
     "voiceAttackMs": 74,
     "rate": 1.00
   },
