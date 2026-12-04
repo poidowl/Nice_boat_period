@@ -20,8 +20,11 @@ import manzai_comments as cm  # noqa: E402
 import manzai_guard as guard  # noqa: E402
 import manzai_loop as L  # noqa: E402
 import manzai_mc as mc  # noqa: E402
+import manzai_topics as tp  # noqa: E402
 import yt_now_bridge as bridge  # noqa: E402
 
+# お題の自動生成は既定オン。既存のテストはモックの台本どおりに進むので、ここでは切っておく（TopicGen のテストだけ入れる）。
+os.environ.setdefault("MANZAI_TOPIC_GEN", "0")
 L.apply_cast(L.build_args(["--work", tempfile.gettempdir()]))
 
 # 試走（「時差ボケ団」の回）で実際に出た行
@@ -270,6 +273,7 @@ class MockLlama:
         self.by_char = {"PC": list(ROBO_LINES), "Mac": list(MARU_LINES)}
         self.lines, self.decision, self.tps, self.fail = list(lines), decision, tps, fail
         self.no_logprobs = no_logprobs
+        self.topic_text = ""  # お題の一括生成（「お題のくじ」）への返事。空なら「内容なし」＝失敗扱い
         self.think_prefix = think_prefix  # Qwen4 は推論オフでも "<think></think>" を頭に付けてくる
         self.prompts: list[dict] = []
         me = self
@@ -290,6 +294,8 @@ class MockLlama:
                     text = json.dumps(me.decision, ensure_ascii=False)
                 elif "簡潔に答える" in sys_p:
                     text = "春。夏。秋。冬。"
+                elif "お題のくじ" in user:
+                    text = me.topic_text
                 else:
                     who = next((n for n in me.by_char if sys_p.startswith(f"あなたは{n}")), None)
                     pool = me.lines if me.lines and who and me.lines[0][:2] == me.by_char[who][0][:2] else me.by_char.get(who, [])
@@ -504,6 +510,331 @@ class EndToEndTest(unittest.TestCase):
             self.assertFalse(show.brains["robo"].logprobs_ok)
             self.assertTrue(any(o["kind"] == "llm" and o["role"] == "robo" for o in air.seen))
 
+
+
+class TopicParseTest(unittest.TestCase):
+    def test_format_only_parsing(self):
+        raw = "\n".join([
+            "1. 傘立て", "2) 「ちゃぶ台」", "・マンホールの蓋", "- 縁側", "①ストーブ", "お題：湯たんぽ", "**回転扉**",
+            "、", "", "電話ボックス。",
+        ])
+        out, why = tp.parse_topics(raw, set())
+        self.assertEqual(out, ["傘立て", "ちゃぶ台", "マンホールの蓋", "縁側", "ストーブ", "湯たんぽ", "回転扉", "電話ボックス"])
+
+    def test_rejects_are_format_reasons_only(self):
+        raw = "\n".join([
+            "あ",                       # 短すぎ
+            "とてもとてもとてもながいおだいですよ",  # 長すぎ
+            "iPhone",                    # 英字
+            "3Dプリンター",              # 数字・英字
+            "满天の星",                  # JIS 外漢字
+            "안녕",                      # ハングル
+            "以下がお題です",            # 前置き
+            "これはいい例です",          # 文
+            "傘、立て",                  # 記号
+            "傘立て", "傘立て",          # 返事の中の重複
+            "コタツ",
+        ])
+        out, why = tp.parse_topics(raw, {tp._key("コタツ")})
+        self.assertEqual(out, ["傘立て"])
+        self.assertEqual(why.get("dup"), 2)
+        for k in ("length", "charset", "non_jis_kanji", "sentence"):
+            self.assertIn(k, why)
+
+    def test_banned_words_are_not_screened_in_python(self):
+        # 禁止語の検査はしない（読み上げ行を kind=llm にして M1 の見張りに任せる）。形式が合えばそのまま通る。
+        out, _ = tp.parse_topics("ストリームキー\n自殺", set())
+        self.assertEqual(out, ["ストリームキー", "自殺"])
+        with tempfile.TemporaryDirectory() as d:
+            pool = tp.TopicPool(Path(d), ["固定"], cap=10)
+            self.assertEqual(pool.add_stock(out, "Mac", 1), 2)
+
+    def test_prompt_asks_for_concrete_short_nouns_and_lists_avoids(self):
+        system, user = tp.build_prompt(20, ["雪かき", "体重計"], ["回覧板"], "駅と電車")
+        self.assertIn("具体的な物や場面", user)
+        self.assertIn("2〜12字", user)
+        self.assertIn("回覧板", user)
+        self.assertIn("駅と電車", user)
+        self.assertIn("お題のくじ", user)
+
+
+class TopicPoolTest(unittest.TestCase):
+    def _pool(self, d, fixed=None, **kw):
+        return tp.TopicPool(Path(d), fixed if fixed is not None else [f"固定{chr(0x3042 + i)}" for i in range(10)],
+                            rng=__import__("random").Random(7), **kw)
+
+    def test_history_and_stock_survive_a_restart(self):
+        with tempfile.TemporaryDirectory() as d:
+            p1 = tp.TopicPool(Path(d), L.TOPICS)
+            p1.add_stock(["傘立て", "ちゃぶ台"], "Mac", 5)
+            t1, src, _ = p1.draw(1000)
+            self.assertEqual(src, "fixed" if t1 in L.TOPICS else "gen")
+            self.assertTrue((Path(d) / "manzai_topics_state.json").exists())
+            p2 = tp.TopicPool(Path(d), L.TOPICS)  # 立ち上げ直し
+            self.assertEqual(p2.loaded, {"stock": 2, "history": 1})
+            self.assertEqual(p2.recent_topics(5), [t1])
+            for i in range(30):
+                self.assertNotEqual(p2.draw(2000 + i)[0], t1)  # 直近に出たお題は、窓の中では引かない（再起動後も）
+
+    def test_state_file_is_atomic_json_with_timestamps_and_no_tmp_left(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d)
+            p.add_stock(["傘立て"], "Mac", 5)
+            t, _, _ = p.draw(1234)
+            obj = json.loads((Path(d) / tp.STATE_NAME).read_text(encoding="utf-8"))
+            self.assertEqual(obj["used"][-1]["t"], t)
+            self.assertEqual(obj["used"][-1]["ts_ms"], 1234)
+            self.assertEqual(obj["stock"][0], {"t": "傘立て", "ts_ms": 5, "machine": "Mac"})
+            self.assertEqual([f.name for f in Path(d).iterdir()], [tp.STATE_NAME])
+
+    def test_corrupt_state_starts_empty_and_is_reported(self):
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / tp.STATE_NAME).write_text("{not json", encoding="utf-8")
+            p = self._pool(d)
+            self.assertTrue(p.load_error)
+            self.assertEqual(p.stock_size(), 0)
+            self.assertTrue(p.draw(1)[0])  # それでも引ける
+
+    def test_no_repeat_inside_the_window_when_the_pool_is_big_enough(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d, window=40, window_hours=0)
+            p.add_stock([f"在庫{chr(0x3042 + i)}{chr(0x3042 + j)}" for i in range(5) for j in range(10)], "Mac", 1)  # 固定10+在庫50
+            seq = [p.draw(i)[0] for i in range(200)]
+            for i, t in enumerate(seq):
+                self.assertNotIn(t, seq[max(0, i - 40):i], i)
+            self.assertGreaterEqual(len(set(seq[:60])), 59)  # まだ出てないお題から先に出る
+
+    def test_time_window_blocks_recent_topics_but_a_small_pool_still_draws(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d, ["あ一", "い二", "う三", "え四", "お五"], window=2, window_hours=6)
+            h = 3600 * 1000
+            first = [p.draw(i * 1000)[0] for i in range(5)]
+            self.assertEqual(sorted(first), sorted(["あ一", "い二", "う三", "え四", "お五"]))  # 5個全部が先に1回ずつ
+            # 全部が6時間の窓に入っている → 止まらずに、いちばん長く出てないほうから（直近3回は避ける）
+            for i in range(5, 40):
+                t, _, info = p.draw(i * 1000)
+                self.assertEqual(info["how"], "lru")
+                self.assertNotIn(t, [x["t"] for x in p.history[-4:-1]])
+            # 7時間たてば時間の窓は外れる
+            self.assertEqual(p.draw(40 * 1000 + 7 * h)[2]["how"], "window")
+
+    def test_cap_evicts_used_stock_first_and_keeps_fixed(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d, ["固定あ", "固定い"], cap=4, window=0, window_hours=0)
+            p.add_stock(["傘立て", "ちゃぶ台", "縁側", "湯たんぽ"], "Mac", 1)
+            p.history.append({"t": "ちゃぶ台", "ts_ms": 1, "src": "gen"})  # 出たことがあるもの
+            self.assertEqual(p.unused_stock(), 3)
+            self.assertEqual(p.add_stock(["ストーブ"], "Mac", 2), 1)
+            names = [s["t"] for s in p.stock]
+            self.assertEqual(len(names), 4)
+            self.assertNotIn("ちゃぶ台", names)  # 出たことのあるものが先に外れる
+            self.assertIn("ストーブ", names)
+            self.assertEqual(p.pool()[:2], ["固定あ", "固定い"])
+            # 固定・在庫・履歴と同じものは足さない
+            self.assertEqual(p.add_stock(["固定あ", "傘立て", "ちゃぶ台"], "Mac", 3), 0)
+
+    def test_viewer_topic_goes_to_history_not_stock(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._pool(d)
+            p.record_viewer("回転寿司", 10)
+            self.assertEqual(p.stock_size(), 0)
+            self.assertEqual(p.recent_topics(1), ["回転寿司"])
+            self.assertEqual(p.source_of("回転寿司"), "viewer")
+            self.assertEqual(p.source_of("固定あ"), "fixed")
+
+    def test_hand_edited_stock_is_format_checked_on_load(self):
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / tp.STATE_NAME).write_text(json.dumps(
+                {"version": 1, "used": [], "stock": [{"t": "傘立て"}, {"t": "abc"}, {"t": "固定あ"}, {"t": 5}]}), encoding="utf-8")
+            p = self._pool(d, ["固定あ"])
+            self.assertEqual([s["t"] for s in p.stock], ["傘立て"])
+
+
+class TopicGenTest(unittest.TestCase):
+    def _show(self, d, robo, maru, *extra):
+        a = L.build_args(["--work", d, "--robo-url", robo.url, "--maru3-url", maru.url, "--no-detect-model", *extra])
+        a.topic_gen = True
+        L.apply_cast(a)
+        return L.Show(a)
+
+    @staticmethod
+    def _events(work, ev):
+        p = Path(work) / "manzai_loop.log.jsonl"
+        return [json.loads(x) for x in p.read_text(encoding="utf-8").splitlines() if json.loads(x).get("ev") == ev]
+
+    def test_default_is_on_and_flags_and_env_tune_it(self):
+        env = dict(os.environ)
+        try:
+            os.environ.pop("MANZAI_TOPIC_GEN", None)
+            a = L.build_args(["--work", "/tmp"])
+            self.assertTrue(a.topic_gen)
+            self.assertEqual((a.topic_stock_cap, a.topic_window, a.topic_gen_batch, a.topic_gen_low, a.topic_gen_machine),
+                             (300, 40, 20, 15, "auto"))
+            self.assertFalse(L.build_args(["--work", "/tmp", "--no-topic-gen"]).topic_gen)
+            os.environ["MANZAI_TOPIC_GEN"] = "0"
+            self.assertFalse(L.build_args(["--work", "/tmp"]).topic_gen)
+            os.environ["MANZAI_TOPIC_STOCK_CAP"] = "50"
+            self.assertEqual(L.build_args(["--work", "/tmp"]).topic_stock_cap, 50)
+        finally:
+            os.environ.clear()
+            os.environ.update(env)
+
+    def test_grow_adds_parsed_topics_logs_machine_and_asks_the_mac(self):
+        robo = MockLlama([], DECISION, 28.0)
+        maru = MockLlama([], DECISION, 42.0)
+        maru.topic_text = "1. 傘立て\n2. ちゃぶ台\n3. iPhone\n4. マンホールの蓋\n5. 傘立て"
+        with tempfile.TemporaryDirectory() as d:
+            try:
+                show = self._show(d, robo, maru)
+                self.assertTrue(show.maybe_grow_topics())
+                show._topic_gen_thread.join(10)
+                self.assertEqual([s["t"] for s in show.topic_pool.stock], ["傘立て", "ちゃぶ台", "マンホールの蓋"])
+                ev = self._events(d, "topic_gen")[-1]
+                self.assertEqual((ev["added"], ev["machine"], ev["ok"]), (3, "Mac", True))
+                self.assertIn("ms", ev)
+                self.assertEqual(ev["rejected"], {"charset": 1, "dup": 1})
+                self.assertTrue(any("お題のくじ" in p["messages"][1]["content"] for p in maru.prompts))
+                self.assertFalse(any("お題のくじ" in p["messages"][1]["content"] for p in robo.prompts))
+                self.assertEqual(show.topic_pool.known_keys() >= {tp._key("傘立て")}, True)
+            finally:
+                robo.close()
+                maru.close()
+
+    def test_llm_down_keeps_fixed_list_and_backs_off(self):
+        robo = MockLlama([], DECISION, 28.0, fail=True)
+        maru = MockLlama([], DECISION, 42.0, fail=True)
+        with tempfile.TemporaryDirectory() as d:
+            try:
+                show = self._show(d, robo, maru)
+                self.assertTrue(show.maybe_grow_topics())
+                show._topic_gen_thread.join(10)
+                ev = self._events(d, "topic_gen")[-1]
+                self.assertEqual((ev["added"], ev["ok"]), (0, False))
+                self.assertTrue(ev["err"])
+                self.assertEqual(show.topic_pool.stock_size(), 0)
+                self.assertFalse(show.maybe_grow_topics())  # しばらく頼み直さない
+                self.assertIn(show.draw_topic(), L.TOPICS)  # 固定リストで続く
+                self.assertEqual(show.topic_src, "fixed")
+            finally:
+                robo.close()
+                maru.close()
+
+    def test_when_to_grow(self):
+        robo = MockLlama([], DECISION, 28.0)
+        maru = MockLlama([], DECISION, 42.0)
+        maru.topic_text = "傘立て\nちゃぶ台"
+        with tempfile.TemporaryDirectory() as d:
+            try:
+                show = self._show(d, robo, maru, "--topic-gen-low", "2")
+                # 在庫が足りていれば頼まない
+                show.topic_pool.add_stock(["縁側", "湯たんぽ"], "Mac", 1)
+                self.assertFalse(show.maybe_grow_topics())
+                # 足りなくなったら頼む。止めスイッチ・フラグ・両台ダウンでは頼まない
+                show.topic_pool.history.append({"t": "縁側", "ts_ms": 1, "src": "gen"})
+                (Path(d) / "manzai_topic_gen.off").write_text("", encoding="utf-8")
+                self.assertFalse(show.maybe_grow_topics())
+                (Path(d) / "manzai_topic_gen.off").unlink()
+                show.down = {"robo", "maru3"}
+                self.assertFalse(show.maybe_grow_topics())
+                show.a.topic_gen = False
+                show.down = set()
+                self.assertFalse(show.maybe_grow_topics())
+                show.a.topic_gen = True
+                # Mac が落ちていれば PC に頼む
+                show.down = {"maru3"}
+                self.assertTrue(show.maybe_grow_topics())
+                show._topic_gen_thread.join(10)
+                self.assertEqual(self._events(d, "topic_gen")[-1]["machine"], "PC")
+            finally:
+                robo.close()
+                maru.close()
+
+    def test_a_slow_llm_never_blocks_the_round_and_times_out(self):
+        class Slow(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                time.sleep(3)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), Slow)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        url = f"http://127.0.0.1:{srv.server_address[1]}/v1"
+        robo = MockLlama([], DECISION, 28.0)
+        with tempfile.TemporaryDirectory() as d:
+            try:
+                show = self._show(d, robo, type("M", (), {"url": url})(), "--topic-gen-timeout", "0.5")
+                t0 = time.monotonic()
+                self.assertTrue(show.maybe_grow_topics())
+                self.assertLess(time.monotonic() - t0, 0.4)  # 呼んだ側は待たない
+                show._topic_gen_thread.join(10)
+                ev = self._events(d, "topic_gen")[-1]
+                self.assertFalse(ev["ok"])
+                self.assertLess(ev["ms"], 2500)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                robo.close()
+
+
+class TopicRoundTest(unittest.TestCase):
+    """司会のお題紹介: 生成したお題は kind=llm（Rust の見張りで禁止語なら NICE_BOAT）、固定リストは従来どおり kind=mc。"""
+
+    def _run_round(self, pool_setup):
+        robo = MockLlama(ROBO_LINES, DECISION, 28.0)
+        maru = MockLlama(MARU_LINES, DECISION, 42.0)
+        with tempfile.TemporaryDirectory() as d:
+            work = Path(d)
+            air = FakeAir(work)
+            air.start()
+            a = L.build_args(["--work", d, "--robo-url", robo.url, "--maru3-url", maru.url, "--rounds", "1",
+                              "--lines-per-round", "4", "--decide-lines", "2", "--ahead", "1", "--filler-after", "30",
+                              "--air-timeout", "10", "--drain", "--no-detect-model"])
+            L.apply_cast(a)
+            show = L.Show(a)
+            pool_setup(show, work)
+            try:
+                show.run(rounds=1)
+            finally:
+                air.stop = True
+                air.join(2)
+                robo.close()
+                maru.close()
+            logs = [json.loads(x) for x in (work / "manzai_loop.log.jsonl").read_text(encoding="utf-8").splitlines()]
+            state = json.loads((work / tp.STATE_NAME).read_text(encoding="utf-8"))
+            return air.seen, logs, state
+
+    def test_generated_topic_intro_is_kind_llm_and_the_word_is_not_screened(self):
+        def setup(show, work):
+            show.topic_pool = tp.TopicPool(work, [], cap=10, window=0, window_hours=0)
+            show.topic_pool.add_stock(["ストリームキー"], "Mac", 1)  # 禁止語っぽくても Python は落とさない
+
+        seen, logs, state = self._run_round(setup)
+        intro = [o for o in seen if o["role"] == "mc" and "お題は「" in o["text"]]
+        self.assertEqual(len(intro), 1, [o["text"] for o in seen if o["role"] == "mc"])
+        self.assertIn("「ストリームキー」", intro[0]["text"])
+        self.assertEqual(intro[0]["kind"], "llm")
+        draw = [x for x in logs if x["ev"] == "topic_draw"]
+        self.assertEqual([(x["topic"], x["source"]) for x in draw], [("ストリームキー", "gen")])
+        self.assertEqual(state["used"][-1]["src"], "gen")
+        # 芸人の行は元から llm
+        self.assertTrue(all(o["kind"] == "llm" for o in seen if o["role"] in ("robo", "maru3")))
+
+    def test_fixed_topic_intro_stays_kind_mc_and_the_state_is_written(self):
+        seen, logs, state = self._run_round(lambda show, work: None)
+        intro = [o for o in seen if o["role"] == "mc" and "お題は「" in o["text"]]
+        self.assertEqual(len(intro), 1)
+        self.assertEqual(intro[0]["kind"], "mc")
+        draw = [x for x in logs if x["ev"] == "topic_draw"]
+        self.assertEqual(len(draw), 1)
+        self.assertEqual(draw[0]["source"], "fixed")
+        self.assertIn(draw[0]["topic"], L.TOPICS)
+        self.assertEqual(state["used"][-1]["t"], draw[0]["topic"])
+        self.assertEqual(state["used"][-1]["src"], "fixed")
+
+    def test_line_carryover_is_unchanged(self):
+        import inspect
+        self.assertIn("self.lines = self.lines[-2:]", inspect.getsource(L.Show.one_round))
 
 
 class CbModelTest(unittest.TestCase):
