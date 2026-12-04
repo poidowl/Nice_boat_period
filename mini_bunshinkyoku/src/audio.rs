@@ -108,59 +108,131 @@ pub fn splice_beep_samples(
 }
 
 /// Length of the synthesized gong (銅鑼) ring, in ms.
-pub const GONG_MS: u32 = 1_800;
+pub const GONG_MS: u32 = 2500;
 
-/// A synthesized gong (銅鑼, the comedy "ジャーン"): inharmonic partials with per-partial decay,
-/// a slight downward pitch sag, slow beating from detuned pairs and a short noise strike.
-/// Peak-normalized to `amplitude` (0..0.95 of full scale). Deterministic (no RNG state).
+#[inline]
+fn xorshift32(state: &mut u32) -> u32 {
+    let mut x = *state;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    *state = x;
+    x
+}
+
+#[inline]
+fn rand_f32(state: &mut u32) -> f32 {
+    (xorshift32(state) as f32) / (u32::MAX as f32)
+}
+
+/// A synthesized gong (銅鑼, the comedy "ジャーン"): a low-body strike plus a delayed
+/// high-band shimmer bloom (Carbon's sound design). Peak-normalized to `amplitude`
+/// (0..0.95 of full scale). Deterministic (fixed-seed xorshift, no RNG state).
 pub fn gong_samples(sample_rate: u32, amplitude: f64) -> Vec<f32> {
     if sample_rate == 0 {
         return Vec::new();
     }
-    let n = (sample_rate as u64 * GONG_MS as u64 / 1000) as usize;
-    let sr = sample_rate as f64;
-    // (frequency ratio, level, decay time constant s)
-    const PARTIALS: &[(f64, f64, f64)] = &[
-        (1.00, 1.00, 0.95),
-        (1.52, 0.70, 0.75),
-        (2.00, 0.45, 0.60),
-        (2.41, 0.55, 0.50),
-        (2.94, 0.40, 0.40),
-        (3.56, 0.32, 0.32),
-        (4.21, 0.26, 0.25),
-        (5.43, 0.20, 0.18),
-        (6.79, 0.14, 0.12),
-        (8.12, 0.10, 0.09),
+    let amplitude = amplitude.clamp(0.0, 0.95) as f32;
+    let num_samples = ((sample_rate as u64 * GONG_MS as u64) / 1000) as usize;
+    if num_samples == 0 || amplitude <= 0.0 {
+        return vec![0.0; num_samples];
+    }
+
+    let mut rng: u32 = 0xC046_2026; // 固定seed（毎回完全に同一波形）
+    let sr = sample_rate as f32;
+    let tau = core::f32::consts::TAU;
+
+    // 1. 低域〜中低域の円盤基本モード（打った瞬間の「ドン・ボワァン」）
+    let f0 = 108.0_f32;
+    let body_ratios: [(f32, f32, f32); 6] = [
+        // (周波数比, 振幅重み, 減衰時定数[秒])
+        (1.000, 1.00, 1.45),
+        (1.378, 0.65, 1.25),
+        (1.734, 0.48, 1.05),
+        (2.291, 0.35, 0.90),
+        (2.837, 0.25, 0.78),
+        (3.512, 0.18, 0.65),
     ];
-    let f0 = 196.0;
-    let mut out = vec![0f32; n];
-    let mut seed: u32 = 0x2545_F491;
-    let mut lp = 0f64;
-    for (i, o) in out.iter_mut().enumerate() {
-        let t = i as f64 / sr;
-        let attack = (t / 0.004).min(1.0);
-        // pitch sags ~2% over the first 0.4 s (struck metal relaxing)
-        let sag = 1.0 - 0.02 * (1.0 - (-t / 0.4).exp());
-        let mut v = 0.0;
-        for (k, &(ratio, level, tau)) in PARTIALS.iter().enumerate() {
-            let f = f0 * ratio * sag;
-            let beat = 1.0 + 0.35 * (2.0 * PI * (0.9 + 0.37 * k as f64) * t).cos();
-            v += level * (-t / tau).exp() * beat * (2.0 * PI * f * t + k as f64 * 0.7).sin();
+    let mut body_phases = [0.0_f32; 6];
+
+    // 2. 高域の密な非調和モード群（0.3〜0.8秒で膨らむ「シャ～」のブルーム層）
+    const SHIMMER_MODES: usize = 48;
+    let mut shimmer_freqs = [0.0_f32; SHIMMER_MODES];
+    let mut shimmer_amps = [0.0_f32; SHIMMER_MODES];
+    let mut shimmer_rises = [0.0_f32; SHIMMER_MODES];
+    let mut shimmer_decays = [0.0_f32; SHIMMER_MODES];
+    let mut shimmer_phases = [0.0_f32; SHIMMER_MODES];
+
+    for m in 0..SHIMMER_MODES {
+        // 1.0kHz 〜 6.0kHz に対数っぽく密に分布させる
+        let frac = (m as f32 + rand_f32(&mut rng) * 0.85) / (SHIMMER_MODES as f32);
+        let freq = 1000.0 * (6.0_f32).powf(frac);
+        shimmer_freqs[m] = freq;
+
+        // 2.5kHz〜4kHz あたりが一番きらびやかに響くよう重み付け
+        let band_shape = 1.0 / (1.0 + ((freq - 2800.0) / 1800.0).powi(2));
+        shimmer_amps[m] = (0.4 + 0.6 * rand_f32(&mut rng)) * band_shape;
+
+        // 高域ほど少し遅れて膨らみ（0.22〜0.48sの時定数 → 0.35〜0.75s付近でピーク）、ゆっくり消える
+        shimmer_rises[m] = 0.22 + 0.26 * frac;
+        shimmer_decays[m] = 1.15 - 0.45 * frac;
+        shimmer_phases[m] = rand_f32(&mut rng) * tau;
+    }
+
+    let mut out = vec![0.0_f32; num_samples];
+
+    for (i, sample) in out.iter_mut().enumerate() {
+        let t = (i as f32) / sr;
+
+        // 打撃直後のわずかなピッチ沈み込み（大振幅時の膜張力シフト）+ うねり
+        let pitch_bend = 1.0 + 0.035 * (-t / 0.055).exp() + 0.004 * (tau * 5.2 * t).sin();
+
+        // --- 低域コアの合成 ---
+        let attack = 1.0 - (-t / 0.003).exp(); // 3msソフトアタック（クリック防止）
+        let mut body_val = 0.0_f32;
+        for (k, &(ratio, weight, decay)) in body_ratios.iter().enumerate() {
+            let freq = f0 * ratio * pitch_bend;
+            body_phases[k] = (body_phases[k] + tau * freq / sr) % tau;
+            let env = attack * (-t / decay).exp();
+            body_val += weight * env * body_phases[k].sin();
         }
-        // noise strike, low-passed, ~25 ms
-        seed ^= seed << 13;
-        seed ^= seed >> 17;
-        seed ^= seed << 5;
-        let white = (seed as f64 / u32::MAX as f64) * 2.0 - 1.0;
-        lp += 0.35 * (white - lp);
-        v += 1.6 * lp * (-t / 0.025).exp();
-        *o = (v * attack) as f32;
+
+        // 打撃瞬間のマレット接触ノイズ（「ゴンッ」のアタック感、最初の十数msだけ）
+        let strike_noise = (rand_f32(&mut rng) * 2.0 - 1.0) * (-t / 0.012).exp() * 0.35;
+
+        // --- 高域ブルーム（シャ～）の合成 ---
+        // 低域の揺れが薄板を歪ませて高域をFM変調する（金属のザラッとした煌めき）
+        let fm_mod = 1.0 + 0.012 * body_val;
+        let mut shimmer_val = 0.0_f32;
+        for m in 0..SHIMMER_MODES {
+            let freq = shimmer_freqs[m] * fm_mod;
+            if freq >= sr * 0.47 {
+                continue; // エイリアシング防止
+            }
+            shimmer_phases[m] = (shimmer_phases[m] + tau * freq / sr) % tau;
+
+            // (1 - exp(-t/rise))^2 * exp(-t/decay) で 0.3〜0.8秒かけて膨らむ包絡線
+            let rise_term = 1.0 - (-t / shimmer_rises[m]).exp();
+            let env = (rise_term * rise_term) * (-t / shimmer_decays[m]).exp();
+            shimmer_val += shimmer_amps[m] * env * shimmer_phases[m].sin();
+        }
+
+        // 終端 150ms のスムーズなフェードアウト（ブツ切り防止）
+        let total_sec = (GONG_MS as f32) / 1000.0;
+        let tail_fade = ((total_sec - t) / 0.15).clamp(0.0, 1.0);
+
+        *sample = (body_val * 0.85 + strike_noise + shimmer_val * 0.32) * tail_fade;
     }
-    let peak = out.iter().fold(0f32, |m, &x| m.max(x.abs())).max(1e-6);
-    let gain = (amplitude.clamp(0.0, 0.95) as f32) / peak;
-    for o in &mut out {
-        *o *= gain;
+
+    // ピークを amplitude に正規化（mix_gong_samples 側で音割れしない仕様を維持）
+    let peak = out.iter().fold(0.0_f32, |acc, &x| acc.max(x.abs()));
+    if peak > 1e-6 {
+        let scale = amplitude / peak;
+        for s in &mut out {
+            *s *= scale;
+        }
     }
+
     out
 }
 
@@ -265,7 +337,7 @@ mod tests {
         let n = mix_gong_samples(&mut pcm, 24_000, 500, 0.45, 1_000);
         assert!(n > 0);
         assert_eq!(&pcm[..12_000], &before[..12_000]);
-        assert_eq!(pcm.len(), 24_000 + 24_000); // 0.5 s + 1.8 s ring, capped at +1.0 s tail
+        assert_eq!(pcm.len(), 24_000 + 24_000); // 0.5 s + 2.5 s ring, capped at +1.0 s tail
         assert!(pcm[12_000..14_400].iter().zip(&before[12_000..14_400]).any(|(a, b)| a != b));
         // loud voice near full scale: the gong is turned down so the sum stays under the ceiling
         let mut loud: Vec<i16> = (0..24_000).map(|i| if i % 2 == 0 { 30_000 } else { -30_000 }).collect();
