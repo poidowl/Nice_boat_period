@@ -594,13 +594,30 @@ def _last_change(piece: dict) -> list[str]:
     return []
 
 
-def pc_user(piece: dict, note: str = "") -> str:
+_FB_NOTE = ("A previous edit was rejected. Lines starting with // in CODE now are the rejected attempt "
+            "and the reason; they are not in the live scene. Line numbers skip them and are for EDIT hunks.")
+
+
+def _shown_code(piece: dict, numbered: bool) -> tuple[str, bool]:
+    """→ (表示するコード, フィードバック付きか)。piece['code'] は触らない。"""
+    rows = piece.get("feedback")
+    if rows:
+        return cc.format_feedback(rows, numbered=numbered), True
     code = piece.get("code") or ""
+    if numbered:
+        return (cc.numbered(code) if code else ""), False
+    return (cc.compact(code) if code else ""), False
+
+
+def pc_user(piece: dict, note: str = "") -> str:
+    shown, has_fb = _shown_code(piece, numbered=False)
     n, now = piece_line_target(piece), code_line_count(piece.get("code") or "")
     s = (f"GOAL: {piece['goal']}\nDONE WHEN: {piece['done_when']}\n"
          f"CODE LINES: {now} / {n} (the finished scene needs at least {n} non-empty lines; now {now}).\n"
          f"CYCLE {piece['turn'] + 1} of at most {MAX_TURNS}. You do not write. Read the code and give a short opinion.\n"
-         "CODE now (indentation removed):\n" + (cc.compact(code) or "(empty: nothing is drawn yet)") + "\n")
+         "CODE now (indentation removed):\n" + (shown or "(empty: nothing is drawn yet)") + "\n")
+    if has_fb:
+        s += _FB_NOTE + "\n"
     if note:
         s += note + "\n"
     last = _last_change(piece)
@@ -614,13 +631,20 @@ def pc_user(piece: dict, note: str = "") -> str:
 def mac_user(piece: dict, pc: dict, note: str = "") -> str:
     miss = " | ".join(pc.get("missing") or []) or ("NONE" if pc.get("none") else "(none given)")
     pick = pc.get("pick_text") or (str(pc.get("pick") or "") if pc.get("pick") else "")
-    code = piece.get("code") or ""
+    shown, has_fb = _shown_code(piece, numbered=True)
     n, now = piece_line_target(piece), code_line_count(piece.get("code") or "")
-    s = (f"GOAL: {piece['goal']}\nDONE WHEN: {piece['done_when']}\n"
-         f"CODE LINES: {now} / {n} (the finished scene needs at least {n} non-empty lines; now {now}).\n"
-         f"CYCLE {piece['turn'] + 1} of at most {MAX_TURNS}. You are the only one who writes.\n"
-         + ("CODE now (line numbers are for EDIT hunks; do not type them):\n" + cc.numbered(code) + "\n" if code
-            else "CODE now: (empty). Start with CODE: and the whole first version.\n"))
+    if shown:
+        s = (f"GOAL: {piece['goal']}\nDONE WHEN: {piece['done_when']}\n"
+             f"CODE LINES: {now} / {n} (the finished scene needs at least {n} non-empty lines; now {now}).\n"
+             f"CYCLE {piece['turn'] + 1} of at most {MAX_TURNS}. You are the only one who writes.\n"
+             "CODE now (line numbers are for EDIT hunks; do not type them):\n" + shown + "\n")
+    else:
+        s = (f"GOAL: {piece['goal']}\nDONE WHEN: {piece['done_when']}\n"
+             f"CODE LINES: {now} / {n} (the finished scene needs at least {n} non-empty lines; now {now}).\n"
+             f"CYCLE {piece['turn'] + 1} of at most {MAX_TURNS}. You are the only one who writes.\n"
+             "CODE now: (empty). Start with CODE: and the whole first version.\n")
+    if has_fb:
+        s += _FB_NOTE + "\n"
     if note:
         s += note + "\n"
     s += "--- PC's opinion ---\n"
@@ -783,18 +807,24 @@ class WriteParser:
 
 
 def edit_code(old: str, mac: dict) -> dict:
-    """Mac の編集を当てて、転写の検査に通す。→ {"ok", "code", "summary", "add"(左に出す行), "reason"}。
-    通らなければ ok=False（何も変えない）。モデルのコードはここでは動かさない（字句を読むだけ）。"""
+    """Mac の編集を当てて、転写の検査に通す。→ {"ok", "code", "summary", "add"(左に出す行), "reason", "feedback"}。
+    通らなければ ok=False（何も変えない）。落ちた行は feedback に // で残す（piece['code'] には入れない）。"""
     lines = list(mac.get("lines") or [])
+    mode = mac.get("mode") or "edit"
+
+    def _fail(reason: str, err) -> dict:
+        return {"ok": False, "reason": reason, "feedback": cc.feedback_rows(old or "", lines, mode, err),
+                "explain": cc.explain_reject(err)}
+
     if mac.get("over"):
-        return {"ok": False, "reason": "too_long"}
+        return _fail("too_long", "too_long")
     if not any(x.strip() for x in lines):
-        return {"ok": False, "reason": "no_edit"}
+        return _fail("no_edit", "no_edit")
     try:
-        new, info = cc.apply_edit(old or "", lines, mac.get("mode") or "edit")
+        new, info = cc.apply_edit(old or "", lines, mode)
         chk = cc.check(new)
     except (cc.EditError, cc.Reject) as e:
-        return {"ok": False, "reason": re.sub(r"[^A-Za-z0-9_:.@-]", "", str(e))[:48] or "rejected"}
+        return _fail(re.sub(r"[^A-Za-z0-9_:.@-]", "", str(e))[:48] or "rejected", e)
     shown = [cc.display_line(x) for x in info["added"]]
     shown = [x for x in shown if x][:SHOW_CODE_LINES]
     n_add = len(info["added"])
@@ -838,6 +868,9 @@ def apply_cycle(piece: dict, pc: dict, mac: dict) -> str | None:
     done = pc_none and agree and lines_met(piece)
     if not done and mac.get("code"):
         piece["code"] = mac["code"]
+        piece.pop("feedback", None)
+    elif mac.get("fumble") and mac.get("feedback") is not None:
+        piece["feedback"] = mac["feedback"]
     pick_text = mac.get("pick_text") or pc.get("pick_text") or ""
     piece["turns"].append({
         "t": piece["turn"], "who": "maru3", "jab": pc.get("jab") or "", "comment": mac.get("comment") or "",
@@ -1176,7 +1209,8 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                             mac_res.update(code=ed["code"], add=ed["add"], fumble=False)
                             put("# EDIT: " + ed["summary"])
                         else:
-                            mac_res.update(code=None, add=[], fumble=True, reason=ed["reason"])
+                            mac_res.update(code=None, add=[], fumble=True, reason=ed["reason"],
+                                           feedback=ed.get("feedback"))
                             put("!! Mac fumbled: nothing usable" if ed["reason"] == "no_edit"
                                 else "!! edit rejected: " + ed["reason"] + " (the picture stays)")
                     pick = mac_res["pick"] or pc_res["pick"]

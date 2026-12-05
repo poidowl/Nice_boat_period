@@ -778,6 +778,43 @@ class Card(unittest.TestCase):
         self.assertIn("# >> 1. a nose", rows)
         self.assertTrue(any(r.startswith("# LINES:") and "/ 20" in r for r in rows), rows)
 
+    def test_rejected_edit_feedback_is_in_the_next_prompt_not_in_piece_code(self):
+        p = C.new_piece("maru3")
+        p.update(goal="g", done_when="d", lines=40, code="const a = 1;\nscene.add(a);")
+        mac = C.parse_mac(
+            "COMMENT: add a url\nEDIT:\n@@ insert after 2\nconst s = 'https://example.com/x.png';\nscene.add(s);",
+            ["a texture"],
+        )
+        ed = C.edit_code(p["code"], mac)
+        self.assertFalse(ed["ok"])
+        self.assertIn("string_url", ed["reason"])
+        self.assertTrue(ed.get("feedback"))
+        self.assertIn("URLは使えん", ed["explain"])
+        p["feedback"] = ed["feedback"]
+        # 作品のコードはきれいなまま
+        self.assertEqual(p["code"], "const a = 1;\nscene.add(a);")
+        self.assertEqual(C.code_line_count(p["code"]), 2)
+        # 次のプロンプトにはコメントアウトした落ちた行と理由
+        mac_p = C.mac_user(p, {"missing": ["a texture"], "pick": 1, "pick_text": "a texture"})
+        pc_p = C.pc_user(p)
+        for text in (mac_p, pc_p):
+            self.assertIn("https://example.com/x.png", text)
+            self.assertIn("URLは使えん", text)
+            self.assertIn("A previous edit was rejected", text)
+        self.assertIn("  1| const a = 1;", mac_p)
+        self.assertIn("  2| scene.add(a);", mac_p)
+        self.assertIn("     // ", mac_p)
+        # 行番号はライブの2行だけ
+        self.assertNotIn("  3|", mac_p)
+        # 成功したらフィードバックは消える
+        C.apply_cycle(p, {"jab": "", "missing": ["a texture"], "none": False, "pick": 1, "pick_text": "a texture",
+                         "fumble": False},
+                     {"code": "const a = 1;\nscene.add(a);\nconst b = 2;", "agree": None, "fumble": False, "add": [],
+                      "comment": "", "pick_text": "a texture"})
+        self.assertNotIn("feedback", p)
+        self.assertEqual(p["code"], "const a = 1;\nscene.add(a);\nconst b = 2;")
+        self.assertNotIn("URLは使えん", C.mac_user(p, {"missing": ["x"], "pick": 1, "pick_text": "x"}))
+
 
 if __name__ == "__main__":
     unittest.main()

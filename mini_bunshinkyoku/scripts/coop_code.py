@@ -24,10 +24,15 @@
     （`.domElement.ownerDocument` でページへ届く）。`parent` はシーンの親を指す名前なので弾かない（裸の parent は let で
     閉じ込める）。音（Audio / AudioContext）は通す。ヘルパーは Chrome を `--mute-audio` で起動し、ffmpeg は JPEG だけを
     取るので、音は配信に乗らない。
-- 言語の形での NG（今まで通り）: 文字列リテラルは '#rrggbb'（色）だけ。テンプレートリテラル（`）、バックスラッシュ、正規表現、
-  `a[b]` / `a['x']`（数字以外の [] アクセスは実行時に整数だけ通す）、`...`、`?.`、this / class / do / try / with /
+- 言語の形での NG: ふつうの文字列リテラル（色 '#ff8800'、名前、'linear'、シェーダなど）は通す。文字列の中に URL
+  （http: / https: / data: / blob:、ホストに見える //）や '<' で始まるタグ、NG の名前があるものだけ弾く。
+  テンプレートリテラル（`）とバックスラッシュは弾く。`arr[i]` / `positions[i*3]` は通す（実行時は整数だけ）。
+  文字列キーは NG の名前や文字連結で名前を組み立てるものだけ弾く。`...`、`?.`、this / class / do / try / with /
   delete / async / await / yield は弾く。
-- 括弧の対応、大きさ（MAX_BYTES）、行数も見る。
+- `new` は THREE.* に加え、害のない組み込み（Float32Array などの typed array、Array、Map、Set、Date など）も通す
+  （ラッパーで let して影を作らない）。`top` はローカル変数・プロパティとして通す（bare のグローバル top / window.top は、
+  window 側を NG にし、bare の top は let で閉じ込めて届かないようにする）。
+- 括弧の対応、大きさ（MAX_BYTES）、行数も見る。Reject は行・桁・字句を持つ（次の手へのフィードバック用）。
 弾いたら共同制作では失敗（何も変えない、前の場面のまま）。
 
 ページ側（index.html）も同じ NG リストで、凍結した THREE / Math の写しを作る（NG の名前は写しに入らない）。さらに try/catch、
@@ -96,7 +101,7 @@ NG_ESCAPE = frozenset((
     "fromCharCode", "fromCodePoint", "atob", "btoa", "unescape", "escape",
     "decodeURI", "decodeURIComponent", "encodeURI", "encodeURIComponent",
     # (c) ページ・ブラウザへの脱出
-    "window", "Window", "document", "Document", "globalThis", "self", "top", "opener", "frames",
+    "window", "Window", "document", "Document", "globalThis", "self", "opener", "frames",
     "frameElement", "location", "history", "navigator", "postMessage",
     "localStorage", "sessionStorage", "indexedDB", "cookie",
     "constructor", "__proto__", "prototype", "__defineGetter__", "__defineSetter__",
@@ -127,10 +132,48 @@ ASSIGN_OPS = frozenset(("=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "**
 _NUM_RE = re.compile(r"(?:0[xX][0-9A-Fa-f]+|(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)")
 _IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _COLOR_RE = re.compile(r"#[0-9A-Fa-f]{3}(?:[0-9A-Fa-f]{3})?")
+# 文字列の中の URL / プロトコル相対（//example.com）。シェーダの // コメントや a < b は拾わない。
+_URL_IN_STR = re.compile(
+    "(?i)(?:https?|data|blob):|(?:^|[\\s='\x22(])//(?:localhost|\\d{1,3}(?:\\.\\d{1,3}){3}|[A-Za-z0-9.-]*\\.[A-Za-z])"
+)
+_TAG_IN_STR = re.compile(r"</?[A-Za-z]")
+
+# new の相手、およびラッパーで let しない害のない組み込み（P 12/5 20:25）
+SAFE_BUILTINS = frozenset((
+    "Float32Array", "Float64Array", "Int8Array", "Int16Array", "Int32Array",
+    "Uint8Array", "Uint8ClampedArray", "Uint16Array", "Uint32Array",
+    "BigInt64Array", "BigUint64Array", "ArrayBuffer", "SharedArrayBuffer", "DataView",
+    "Array", "Map", "Set", "WeakMap", "WeakSet", "Date",
+    "Image", "ImageData", "OffscreenCanvas", "Path2D", "AudioContext", "Audio",
+    "Blob", "URL", "JSON", "console", "parseInt", "parseFloat", "isNaN", "isFinite",
+    "createImageBitmap", "undefined", "NaN", "Infinity",
+))
 
 
 class Reject(Exception):
-    """検査で弾いた。メッセージは短い ASCII（ログ・モデルへの返事に使う。画面に出すときもヒューズを通る）。"""
+    """検査で弾いた。str() は短い ASCII（string_literal@53）。行・桁・字句も持つ（次の手へのフィードバック用）。"""
+
+    def __init__(self, code: str, line: int | None = None, col: int | None = None,
+                 token: str | None = None, detail: str | None = None):
+        self.line = line
+        self.col = col
+        self.token = token
+        self.detail = detail
+        self.code = code
+        if line is None and "@" in code:
+            head, _, tail = code.rpartition("@")
+            if head and (tail.isdigit() or tail == "end"):
+                self.code = head
+                self.line = int(tail) if tail.isdigit() else None
+                if tail == "end":
+                    self.detail = detail or "end"
+        if self.detail == "end" and self.line is None:
+            msg = f"{self.code}@end"
+        elif self.line is not None:
+            msg = f"{self.code}@{self.line}"
+        else:
+            msg = self.code
+        super().__init__(msg)
 
 
 # ---- 字句 ---------------------------------------------------------------------------------------------
@@ -175,6 +218,38 @@ def strip_comments(src: str) -> str:
     return "\n".join(lines)
 
 
+def _col(src: str, pos: int) -> int:
+    """1 始まりの桁（その行の先頭から）。"""
+    return pos - (src.rfind("\n", 0, pos) + 1) + 1
+
+
+def _ng(name: str) -> str | None:
+    if name in NG_TEXT:
+        return f"ng_text:{name}"
+    if name in NG_ESCAPE:
+        return f"ng:{name}"
+    for pat in _NG_PATTERNS:
+        if pat.search(name):
+            return f"ng:{name}"
+    return None
+
+
+def _string_reject(body: str, line: int, col: int) -> None:
+    """ふつうの文字列は通す。URL / '<' タグ / NG の名前 / バックスラッシュ / 非 ASCII だけ弾く。"""
+    if "\\" in body:
+        raise Reject("backslash", line=line, col=col, token=body)
+    if not all(ch.isascii() and (ch.isprintable() or ch in "\t") for ch in body):
+        raise Reject("bad_char", line=line, col=col, token=body)
+    if _URL_IN_STR.search(body):
+        raise Reject("string_url", line=line, col=col, token=body, detail=body)
+    if _TAG_IN_STR.search(body):
+        raise Reject("string_tag", line=line, col=col, token=body, detail=body)
+    for m in _IDENT_RE.finditer(body):
+        ng = _ng(m.group(0))
+        if ng:
+            raise Reject("string_ng:" + m.group(0), line=line, col=col, token=body, detail=m.group(0))
+
+
 def tokenize(code: str) -> list[tuple[str, str, int, int]]:
     """→ [(kind, text, line, pos)]。kind = id / num / str / p。おかしな文字があれば Reject。"""
     toks: list[tuple[str, str, int, int]] = []
@@ -189,29 +264,28 @@ def tokenize(code: str) -> list[tuple[str, str, int, int]]:
             i += 1
             continue
         if not (c.isascii() and c.isprintable()):
-            raise Reject(f"bad_char@{line}")
+            raise Reject("bad_char", line=line, col=_col(code, i), token=c)
         if c == "`":
-            raise Reject(f"template_literal@{line}")
+            raise Reject("template_literal", line=line, col=_col(code, i), token="`")
         if c == "\\":
-            raise Reject(f"backslash@{line}")
+            raise Reject("backslash", line=line, col=_col(code, i), token="\\")
         if c in "'\"":
             j = code.find(c, i + 1)
             nl = code.find("\n", i + 1)
             if j < 0 or (0 <= nl < j):
-                raise Reject(f"unclosed_string@{line}")
+                raise Reject("unclosed_string", line=line, col=_col(code, i))
             body = code[i + 1:j]
-            if not _COLOR_RE.fullmatch(body):
-                raise Reject(f"string_literal@{line}")
+            _string_reject(body, line, _col(code, i))
             toks.append(("str", body, line, i))
             i = j + 1
             continue
         if c.isdigit() or (c == "." and i + 1 < n and code[i + 1].isdigit()):
             m = _NUM_RE.match(code, i)
             if not m:
-                raise Reject(f"bad_number@{line}")
+                raise Reject("bad_number", line=line, col=_col(code, i), token=c)
             j = m.end()
             if j < n and (code[j].isalnum() or code[j] in "_$."):
-                raise Reject(f"bad_number@{line}")
+                raise Reject("bad_number", line=line, col=_col(code, i), token=c)
             toks.append(("num", m.group(0), line, i))
             i = j
             continue
@@ -219,34 +293,22 @@ def tokenize(code: str) -> list[tuple[str, str, int, int]]:
             m = _IDENT_RE.match(code, i)
             j = m.end()
             if j < n and code[j] == "$":
-                raise Reject(f"bad_name@{line}")
+                raise Reject("bad_name", line=line, col=_col(code, i))
             toks.append(("id", m.group(0), line, i))
             i = j
             continue
         for p in PUNCT:
             if code.startswith(p, i):
                 if p in REJECT_PUNCT:
-                    raise Reject(f"{REJECT_PUNCT[p]}@{line}")
+                    raise Reject(REJECT_PUNCT[p], line=line, col=_col(code, i), token=p)
                 toks.append(("p", p, line, i))
                 i += len(p)
                 break
         else:
-            raise Reject(f"bad_char:{c}@{line}" if c.isalnum() is False and c not in "$@#" else f"bad_char@{line}")
+            raise Reject(("bad_char:" + c) if c.isalnum() is False and c not in "$@#" else "bad_char", line=line, col=_col(code, i), token=c)
         if len(toks) > MAX_TOKENS:
             raise Reject("too_many_tokens")
     return toks
-
-
-def _ng(name: str) -> str | None:
-    if name in NG_TEXT:
-        return f"ng_text:{name}"
-    if name in NG_ESCAPE:
-        return f"ng:{name}"
-    for pat in _NG_PATTERNS:
-        if pat.search(name):
-            return f"ng:{name}"
-    return None
-
 
 # ---- 検査 ---------------------------------------------------------------------------------------------
 class Checked:
@@ -289,19 +351,24 @@ def check(src: str) -> Checked:
     body = strip_comments(src.replace("\r\n", "\n").replace("\r", "\n"))
     if not body.strip():
         raise Reject("empty")
-    if len(body.encode("utf-8", "replace")) > MAX_BYTES:
-        raise Reject("too_big")
-    if body.count("\n") + 1 > MAX_LINES:
-        raise Reject("too_many_lines")
+    nbytes = len(body.encode("utf-8", "replace"))
+    if nbytes > MAX_BYTES:
+        raise Reject("too_big", detail=f"{nbytes} bytes (limit {MAX_BYTES}, {nbytes - MAX_BYTES} over)")
+    nlines = body.count("\n") + 1
+    if nlines > MAX_LINES:
+        raise Reject("too_many_lines", detail=f"{nlines} lines (limit {MAX_LINES}, {nlines - MAX_LINES} over)")
     toks = tokenize(body)
     names: list[str] = []
     seen: set[str] = set()
-    stack: list[tuple[str, int, bool]] = []     # (開き括弧, 位置, 整数ガードが要る [ か)
+    # (開き括弧, 位置, 整数ガードが要る [ か, 行, トークン番号)
+    stack: list[tuple[str, int, bool, int, int]] = []
     guards: list[tuple[int, int]] = []
     pairs = {")": "(", "]": "[", "}": "{"}
+    host_like = HOST_PARAMS + tuple(SAFE_BUILTINS) + tuple(LITERAL_NAMES)
     for k, (kind, text, line, pos) in enumerate(toks):
         prev = toks[k - 1] if k else ("", "", 0, 0)
         nxt = toks[k + 1] if k + 1 < len(toks) else ("", "", 0, 0)
+        col = _col(body, pos)
         if kind == "p":
             if text in "([{":
                 # [ の直前が値（名前・) ・ ]）なら [] アクセス。数字の [n] はそのまま、それ以外は整数ガード
@@ -310,48 +377,68 @@ def check(src: str) -> Checked:
                 after = toks[k + 2] if k + 2 < len(toks) else ("", "", 0, 0)
                 need = computed and not (nxt[0] == "num" and after[1] == "]")
                 if computed and nxt[1] == "]":
-                    raise Reject(f"computed_access@{line}")
-                stack.append((text, pos, need))
+                    raise Reject("computed_access", line=line, col=col, token="[]")
+                stack.append((text, pos, need, line, k))
             elif text in ")]}":
                 if not stack or stack[-1][0] != pairs[text]:
-                    raise Reject(f"unbalanced@{line}")
-                _, start, need = stack.pop()
-                if need:
+                    raise Reject("unbalanced", line=line, col=col, token=text,
+                                 detail=f"extra {text}")
+                op, start, need, start_line, start_k = stack.pop()
+                if op == "[":
+                    inner = toks[start_k + 1:k]
+                    strs = [t for t in inner if t[0] == "str"]
+                    if strs:
+                        if len(inner) == 1 and inner[0][0] == "str":
+                            key = inner[0][1]
+                            if _ng(key):
+                                raise Reject("computed_access", line=line, col=col, token=key,
+                                             detail=f"string key {key!r}")
+                            # 静的で NG でない文字列キーは通す（整数ガードは付けない）
+                        else:
+                            raise Reject("computed_access", line=line, col=col,
+                                         token="".join(t[1] for t in inner if t[0] == "str"),
+                                         detail="string concat key")
+                    elif need:
+                        guards.append((start, pos))
+                elif need:
                     guards.append((start, pos))
             continue
         if kind != "id":
             continue
         ng = _ng(text)
         if ng:
-            raise Reject(f"{ng}@{line}")
+            raise Reject(ng, line=line, col=col, token=text)
         if text in REJECT_KEYWORDS:
-            raise Reject(f"keyword:{text}@{line}")
+            raise Reject("keyword:" + text, line=line, col=col, token=text)
         if prev[1] == ".":
-            # NG の名前は上で弾いた。ここまで来た `.名前` / `THREE.名前` / `Math.名前` は通す（NG リスト方式）
+            # NG の名前は上で弾いた。ここまで来た `.名前` / `THREE.名前` / `Math.名前` は通す
             base = toks[k - 2][1] if k >= 2 else ""
             if base in ("THREE", "Math") and nxt[1] in ASSIGN_OPS:
-                raise Reject(f"assign_host@{line}")
+                raise Reject("assign_host", line=line, col=col, token=text)
             continue
-        if nxt[1] == ":" and prev[1] in ("{", ","):      # オブジェクトの key（{ color: 0xff0000 }、{ speed: 1 }）
-            if text not in seen:                          # 三項演算子の中でも外へ届かないよう、念のため閉じ込める
+        if nxt[1] == ":" and prev[1] in ("{", ","):      # オブジェクトの key
+            if text not in host_like and text not in seen:
                 seen.add(text)
                 names.append(text)
             continue
         if text in KEYWORDS:
-            if text == "new" and nxt[0] != "id":      # new (式) / new 1 などは通さない。名前なら、その名前を NG で見る
-                raise Reject(f"new_not_name@{line}")
+            if text == "new" and nxt[0] != "id":
+                raise Reject("new_not_name", line=line, col=col, token=nxt[1] or "")
             continue
-        if text in HOST_PARAMS or text in LITERAL_NAMES:
-            if text in ("THREE", "Math", "scene", "camera") and nxt[1] in ASSIGN_OPS:
-                raise Reject(f"assign_host@{line}")
+        if text in host_like:
+            if text in ("THREE", "Math", "scene", "camera") or text in SAFE_BUILTINS:
+                if nxt[1] in ASSIGN_OPS:
+                    raise Reject("assign_host", line=line, col=col, token=text)
             continue
         if len(text) > 32:
-            raise Reject(f"long_name@{line}")
+            raise Reject("long_name", line=line, col=col, token=text)
         if text not in seen:
             seen.add(text)
             names.append(text)
     if stack:
-        raise Reject("unbalanced@end")
+        op, start, need, start_line, start_k = stack[-1]
+        raise Reject("unbalanced", line=start_line, col=_col(body, start), token=op,
+                     detail=f"unclosed {op}")
     return Checked(body, names, toks, guards)
 
 
@@ -423,6 +510,230 @@ def apply_edit(old: str, lines: list[str], mode: str) -> tuple[str, dict]:
         added = [l for l in body if l.strip()] + added
     return "\n".join(cur).strip("\n"), {"kind": "edit", "added": added, "removed": removed,
                                          "hunks": list(reversed(summ))}
+
+
+
+def as_comment(line: str) -> str:
+    """落ちた行を // でコメントアウトする。"""
+    return "// " + (line or "")
+
+
+def explain_reject(err) -> str:
+    """次の手に出す一行（// は付けない）。どこがアカンかを短く。"""
+    line = token = detail = None
+    if isinstance(err, Reject):
+        code, line, token, detail = err.code, err.line, err.token, err.detail
+    elif isinstance(err, EditError):
+        code = str(err)
+    else:
+        code = str(err or "rejected")
+        if "@" in code:
+            head, _, tail = code.rpartition("@")
+            if head and (tail.isdigit() or tail == "end"):
+                code = head
+                line = int(tail) if tail.isdigit() else None
+    shown = token or ""
+    if len(shown) > 60:
+        shown = shown[:57] + "..."
+
+    def q(s: str) -> str:
+        if not s:
+            return ""
+        if "\n" in s:
+            s = s.split("\n", 1)[0] + "..."
+        return "'" + s.replace("'", "\\'") + "'"
+
+    if code == "no_edit":
+        return "何も変わらんかった（EDIT も CODE も無かった）"
+    if code == "too_long":
+        return "書き込みが長すぎて途中で切れた"
+    if code == "too_big":
+        m = re.search(r"(\d+) bytes \(limit (\d+), (\d+) over\)", detail or "")
+        if m:
+            return f"大きすぎ: {m.group(1)} バイト（上限 {m.group(2)}、{m.group(3)} バイトオーバー）"
+        return f"大きすぎ（上限 {MAX_BYTES} バイト）"
+    if code == "too_many_lines":
+        m = re.search(r"(\d+) lines \(limit (\d+), (\d+) over\)", detail or "")
+        if m:
+            return f"行数が多すぎ: {m.group(1)} 行（上限 {m.group(2)}、{m.group(3)} 行オーバー）"
+        return f"行数が多すぎ（上限 {MAX_LINES} 行）"
+    if code == "unbalanced":
+        if detail and "unclosed" in str(detail):
+            where = f"{line}行目の " if line else ""
+            return f"括弧が合わん（{where}{token or '{'} に対応する閉じが無い）"
+        if detail and "extra" in str(detail):
+            where = f"{line}行目の " if line else ""
+            return f"括弧が合わん（{where}{token} が余っとる）"
+        where = f"{line}行目、" if line else ""
+        return f"括弧が合わん（{where}対応する開き・閉じを見て）"
+    if code == "string_url":
+        return f"NG(string_url): {q(shown)} ← URLは使えん"
+    if code == "string_tag":
+        return f"NG(string_tag): {q(shown)} ← HTMLタグは使えん"
+    if code.startswith("string_ng:"):
+        name = code.split(":", 1)[1]
+        return f"NG({name}): {q(shown) or name} ← この名前は使えん"
+    if code == "string_literal":
+        return f"NG(string_literal): {q(shown)} ← この文字列は使えん"
+    if code == "computed_access":
+        if detail and "concat" in str(detail):
+            return "NG(computed_access): 文字列をつないで名前を引くのは使えん"
+        if token and token != "[]":
+            return f"NG(computed_access): [{q(shown)}] ← この文字列キーは使えん"
+        return "NG(computed_access): この添字の引き方は使えん"
+    if code == "template_literal":
+        return "NG(template_literal): テンプレートリテラルは使えん"
+    if code == "backslash":
+        return "NG(backslash): バックスラッシュは使えん"
+    if code.startswith("ng_text:") or code.startswith("ng:"):
+        name = code.split(":", 1)[1]
+        return f"NG({name}): {name} ← この名前は使えん"
+    if code.startswith("keyword:"):
+        name = code.split(":", 1)[1]
+        return f"NG({name}): {name} ← 使えへん"
+    if code == "new_not_name":
+        return "new のあとは名前やないかん"
+    if code == "assign_host":
+        return f"{token or 'THREE / Math / scene / camera'} への代入はできん"
+    if code == "empty_code":
+        return "CODE が空や"
+    if code == "no_hunks":
+        return "EDIT の @@ ハンクが無かった"
+    if code == "text_before_hunk":
+        return "@@ の前に本文が来とる（ハンクが読めん）"
+    if code == "bad_range":
+        return "@@ の行番号が今のコードに合わん"
+    if code == "bad_insert":
+        return "@@ insert after の行番号が今のコードに合わん"
+    if code == "overlap":
+        return "@@ ハンクの範囲が重なっとる"
+    if code == "delete_with_lines":
+        return "@@ delete に本文は要らん"
+    if code == "unclosed_string":
+        return f"{line}行目の文字列が閉じとらん" if line else "文字列が閉じとらん"
+    if code == "empty":
+        return "コードが空や"
+    loc = f"{line}行目、" if line else ""
+    tokp = (q(shown) + " ") if shown else ""
+    return f"NG({code}): {loc}{tokp}← これアカン"
+
+
+def _parse_hunks_loose(lines: list[str]) -> list[tuple[str, int, int, list[str]]]:
+    """apply_edit と同じ読み方。範囲の検査はしない（フィードバック用）。"""
+    hunks: list[tuple[str, int, int, list[str]]] = []
+    for ln in lines or []:
+        m = _HUNK.match(ln.strip())
+        if m:
+            op = re.sub(r"\s+", " ", m.group(1).lower())
+            a = int(m.group(2))
+            b = int(m.group(3) or a)
+            hunks.append((op, a, b, []))
+        elif hunks:
+            op, a, b, body = hunks[-1]
+            body.append(ln)
+    return hunks
+
+
+def feedback_rows(old: str, edit_lines: list[str] | None, mode: str | None, err) -> list[dict]:
+    """落ちた編集を、今のコードの入る位置に // で差し込んだ行のリスト。
+    {no: 今のコードの行番号 or None（コメント行）, text: その行}。piece['code'] には入れない。"""
+    old_lines = (old or "").split("\n") if (old or "").strip() else []
+    notes: dict[int, list[str]] = {}
+
+    def add(after: int, texts: list[str]) -> None:
+        after = max(0, min(after, len(old_lines)))
+        notes.setdefault(after, []).extend(texts)
+
+    reason = as_comment(explain_reject(err))
+    lines = list(edit_lines or [])
+    mode = (mode or "edit").lower()
+    err_line = err.line if isinstance(err, Reject) else None
+
+    is_no_edit = (str(err) == "no_edit") or (isinstance(err, Reject) and err.code == "no_edit")
+    if is_no_edit or not any(x.strip() for x in lines):
+        add(len(old_lines), [reason])
+        return _merge_feedback(old_lines, notes)
+
+    is_code = mode == "code" or not any(_HUNK.match((l or "").strip()) for l in lines)
+    if is_code:
+        comments = [as_comment(l) for l in lines]
+        placed = False
+        out_c = []
+        for i, c in enumerate(comments, 1):
+            out_c.append(c)
+            if err_line == i:
+                out_c.append(reason)
+                placed = True
+        if not placed:
+            out_c.append(reason)
+        add(0, out_c)
+        return _merge_feedback(old_lines, notes)
+
+    hunks = _parse_hunks_loose(lines)
+    if not hunks:
+        add(len(old_lines), [as_comment(l) for l in lines if l.strip()] + [reason])
+        return _merge_feedback(old_lines, notes)
+
+    # どのハンクにエラー行が属するかを、apply できたときだけ new の行番号で見る
+    mapped = None
+    try:
+        new, _info = apply_edit(old or "", lines, "edit")
+        if err_line:
+            # new の err_line が、どの hunk の body に当たるかは粗く：各 hunk の body を順に見る
+            mapped = err_line
+    except EditError:
+        new = None
+
+    placed = False
+    for op, a, b, body in hunks:
+        comments = [as_comment(l) for l in body]
+        # replace / delete は対象範囲の直前、insert after はその行の直後
+        after = a if op == "insert after" else max(0, a - 1)
+        chunk = list(comments)
+        # エラー行がこの body の中なら、その直後に理由を置く
+        if err_line and new is not None and not placed and comments:
+            # 分からんときは最初のハンクの末尾に理由を置く（後でまとめて）
+            pass
+        add(after, chunk)
+    # 理由は最初の差し込みの末尾へ
+    if notes:
+        first = min(notes)
+        notes[first].append(reason)
+    else:
+        add(len(old_lines), [reason])
+    return _merge_feedback(old_lines, notes)
+
+
+def _merge_feedback(old_lines: list[str], notes: dict[int, list[str]]) -> list[dict]:
+    out: list[dict] = []
+    n = len(old_lines)
+    for i in range(0, n + 1):
+        for t in notes.get(i, []):
+            out.append({"no": None, "text": t})
+        if i < n:
+            out.append({"no": i + 1, "text": old_lines[i]})
+    return out
+
+
+def format_feedback(rows: list[dict], numbered: bool = True) -> str:
+    """Mac 用は numbered（コメント行は行番号なし）。PC 用は字下げだけ落とす。"""
+    if not rows:
+        return ""
+    out = []
+    if numbered:
+        for r in rows:
+            text = r.get("text") or ""
+            no = r.get("no")
+            if no is None:
+                out.append("     " + text)
+            else:
+                out.append(f"{int(no):3d}| {text}")
+        return "\n".join(out)
+    for r in rows:
+        text = r.get("text") or ""
+        out.append(text.strip() if r.get("no") is not None else text)
+    return "\n".join(x for x in out if x != "")
+
 
 
 # ---- 表示・要約（機械的に作る） ---------------------------------------------------------------------------

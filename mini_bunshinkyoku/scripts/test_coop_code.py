@@ -70,7 +70,6 @@ BYPASS = [
     ("window", "window.x;"),
     ("globalThis", "globalThis.x;"),
     ("self", "self.x;"),
-    ("top", "top.x;"),
     ("frames", "frames.x;"),
     ("postMessage", "postMessage(1);"),
     ("Worker", "const w = new Worker(1);"),
@@ -97,7 +96,6 @@ BYPASS = [
     ("computed string key", "const f = scene['constructor'];"),
     ("computed concat", "const f = scene['fe' + 'tch'];"),
     ("string literal word", "const s = 'fetch';"),
-    ("double-quoted word", 'const s = "hello";'),
     ("backslash escape", "const s = '\\u0066';"),
     ("unicode escape ident", "const \\u0066etch = 1;"),
     ("non-ascii", "const x = 1; // ok\nconst y = '\u3042';"),
@@ -149,7 +147,6 @@ BYPASS = [
     ("HTMLMesh", "const r = new THREE.HTMLMesh(1);"),
     ("ownerDocument", "const d = x.ownerDocument;"),
     ("domElement", "const d = x.domElement;"),
-    ("string key via THREE", "const f = THREE['Mesh'];"),
     ("typo-squat hiding in object key", "const o = { fetch: 1 };"),
     ("fetch as property", "x.fetch(1);"),
     ("eval as property", "x.eval(1);"),
@@ -177,7 +174,7 @@ HARMLESS = [
     ("Object3D fog + background colour", "scene.fog = new THREE.FogExp2(0x000000, 0.02);\nscene.background = new THREE.Color(0x101020);"),
     ("RectAreaLight / LightProbe", "scene.add(new THREE.RectAreaLight(0xffffff, 1, 2, 2));"),
     ("new on a free name (shadowed by let, fails safely in the page)", "const m = new foo();"),
-    ("new Map-style free name (shadowed by let)", "const m = new Map();"),
+    ("new Map is the real builtin (not let-pinned)", "const m = new Map();"),
     ("local helper constructor-style call", "function make(c) { return new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshBasicMaterial({ color: c })); }\nscene.add(make(0xff0000));"),
     # P 12/5 19:25: 危なくない画像・テクスチャ・canvas・音・シーンの parent は通す
     ("CanvasTexture + canvas 2D (no text)", "const c = new OffscreenCanvas(32, 32);\nconst g = c.getContext(2);\ng.fillRect(0, 0, 32, 32);\nconst t = new THREE.CanvasTexture(c);\nconst m = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), new THREE.MeshBasicMaterial({ map: t }));\nscene.add(m);"),
@@ -189,11 +186,21 @@ HARMLESS = [
     ("WebGLRenderTarget", "const r = new THREE.WebGLRenderTarget(64, 64);"),
     ("Audio / AudioContext / AudioListener (sound does not go to the stream)", "const a = new AudioContext();\nconst l = new THREE.AudioListener();\ncamera.add(l);\nconst s = new THREE.Audio(l);"),
     ("scene graph parent", "const g = new THREE.Group();\nscene.add(g);\nconst p = g.parent;"),
-    ("Date / Array / console names (let-pinned, not an escape)", "const d = Date.now();\nconst xs = Array.from(1);\nconsole.log(1);\nJSON.parse(1);"),
+    ("Date / Array / console / JSON are real builtins", "const d = Date.now();\nconst xs = Array.from(1);\nconsole.log(1);\nJSON.parse(1);"),
     ("createObjectURL / Blob", "const u = URL.createObjectURL(b);"),
     ("mesh events", "g.addEventListener(1, f);\ng.removeEventListener(1, f);"),
     ("Path2D and canvas name", "const p = new Path2D();\nconst canvas = new OffscreenCanvas(4, 4);"),
     ("Lensflare", "scene.add(new THREE.Lensflare());"),
+    # P 12/5 20:25: ふつうの文字列、typed array、添字、top、group キーは通す
+    ("string key via THREE (Mesh is not NG)", "const f = THREE['Mesh'];"),
+    ("ordinary strings: color, name, linear", "const m = new THREE.MeshStandardMaterial({ color: '#ff8800', name: 'hull', blending: 'linear' });"),
+    ("double-quoted hello", 'const s = "hello";'),
+    ("shader string with compare and // comment", "const m = new THREE.ShaderMaterial({ vertexShader: 'void main() { if (x < 1.0) gl_Position = vec4(1.0); }', fragmentShader: 'void main() { // color  gl_FragColor = vec4(1.0); }' });"),
+    ("Float32Array + BufferAttribute + string key position", "const g = new THREE.BufferGeometry();\nconst pos = new Float32Array([0, 0, 0, 1, 1, 0]);\ng.setAttribute('position', new THREE.BufferAttribute(pos, 3));\nconst arr = g.attributes;"),
+    ("computed ident and i*3", "const parts = [1, 2, 3];\nconst a = parts[i];\nconst b = positions[i * 3];"),
+    ("local and property top", "const top = 1;\nconst g = new THREE.Group();\ng.top = top;\ng.position.y = top;"),
+    ("object key group", "const o = { group: 1 };\nconst g = new THREE.Group();\nscene.add(g);"),
+    ("userData + background + AdditiveBlending", "scene.background = new THREE.Color('#101020');\nconst m = new THREE.MeshStandardMaterial({ color: 0xffffff });\nm.blending = THREE.AdditiveBlending;\nconst g = new THREE.Group();\ng.userData.speed = 1;"),
 ]
 
 
@@ -331,9 +338,76 @@ class Checker(unittest.TestCase):
     def test_ng_names_do_not_catch_ordinary_names(self):
         for n in ("mesh", "robot", "arm", "leg", "wheelRadius", "speed", "phase", "color", "light", "angle", "context",
                   "easeFunction", "frontWheel", "time", "bounce", "textile_unused_ok",
-                  "canvas", "texture", "sprite", "audio", "image", "parent"):
+                  "canvas", "texture", "sprite", "audio", "image", "parent", "top", "group", "background", "attributes", "userData"):
             with self.subTest(n):
                 self.assertIsNone(C._ng(n), n)
+
+
+
+    def test_safe_builtins_are_not_let_pinned(self):
+        c = C.check("const a = new Float32Array(3);\nconst m = new Map();\nconst d = Date.now();")
+        for n in ("Float32Array", "Map", "Date"):
+            self.assertNotIn(n, c.names, n)
+
+    def test_reject_carries_line_col_token(self):
+        with self.assertRaises(C.Reject) as cm:
+            C.check("const x = 1;\nfetch(1);")
+        e = cm.exception
+        self.assertEqual(e.code, "ng:fetch")
+        self.assertEqual(e.token, "fetch")
+        self.assertEqual(e.line, 2)
+        self.assertIsInstance(e.col, int)
+        self.assertGreaterEqual(e.col, 1)
+        self.assertIn("fetch", str(e))
+
+    def test_url_and_tag_strings_rejected_ordinary_ok(self):
+        C.check("const s = 'linear';")
+        with self.assertRaises(C.Reject) as cm:
+            C.check("const s = 'https://example.com/x.png';")
+        self.assertEqual(cm.exception.code, "string_url")
+        self.assertIn("https://example.com/x.png", cm.exception.token)
+        with self.assertRaises(C.Reject) as cm:
+            C.check("const s = '<script>x</script>';")
+        self.assertEqual(cm.exception.code, "string_tag")
+        self.assertTrue(C.explain_reject(cm.exception).startswith("NG(string_tag):"))
+
+    def test_feedback_rows_comment_out_rejected_lines_and_keep_live_numbers(self):
+        old = "const a = 1;\nscene.add(a);"
+        err = None
+        try:
+            C.check(old + "\nconst s = 'https://x.com/y';")
+        except C.Reject as e:
+            err = e
+        self.assertIsNotNone(err)
+        rows = C.feedback_rows(old, ["@@ insert after 2", "const s = 'https://x.com/y';"], "edit", err)
+        nos = [r["no"] for r in rows]
+        self.assertEqual([n for n in nos if n is not None], [1, 2])
+        texts = [r["text"] for r in rows]
+        self.assertTrue(any(r["no"] is None and r["text"].startswith("// ") and "https://x.com/y" in r["text"] for r in rows))
+        self.assertTrue(any("URLは使えん" in r["text"] for r in rows))
+        shown = C.format_feedback(rows, numbered=True)
+        self.assertIn("  1| const a = 1;", shown)
+        self.assertIn("  2| scene.add(a);", shown)
+        self.assertIn("     // ", shown)
+        # 全文置き換え（空の作品）
+        rows2 = C.feedback_rows("", ["const s = 'https://x.com/y';", "scene.add(1);"], "code", err)
+        self.assertTrue(all(r["no"] is None for r in rows2))
+        self.assertTrue(any("URLは使えん" in r["text"] for r in rows2))
+        # no_edit
+        rows3 = C.feedback_rows(old, [], "edit", "no_edit")
+        self.assertTrue(any("何も変わらんかった" in r["text"] for r in rows3))
+        self.assertEqual([r["no"] for r in rows3 if r["no"] is not None], [1, 2])
+
+    def test_explain_too_big_and_unbalanced(self):
+        with self.assertRaises(C.Reject) as cm:
+            C.check("const a = 1;\n" * 700)
+        msg = C.explain_reject(cm.exception)
+        self.assertIn("大きすぎ", msg)
+        self.assertIn("上限", msg)
+        with self.assertRaises(C.Reject) as cm:
+            C.check("scene.add((1);")
+        msg = C.explain_reject(cm.exception)
+        self.assertIn("括弧が合わん", msg)
 
 
 if __name__ == "__main__":
