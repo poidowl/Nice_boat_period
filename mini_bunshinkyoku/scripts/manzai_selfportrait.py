@@ -1771,7 +1771,7 @@ class LiveBoard:
             return "a planning meeting: they pitch text-only cooperative ideas and vote; the winner goes to the workshop list, not built live"
         if s.kind == "coop":
             i = getattr(s, "info", {}) or {}
-            what = i.get("goal") or "a piece of text"
+            what = i.get("goal") or "a small three.js scene"
             r = (getattr(s, "outcome", {}) or {}).get("result")
             tail = {"complete": " (finished: both said nothing was missing)", "cap": " (turn limit, the MC closed it)"}.get(r or "", "")
             return f"a piece of text they build together, taking turns: {what}{tail}"
@@ -1805,9 +1805,9 @@ class LiveBoard:
                 head = (f"LIVE CODING (on the left of the screen, right now): Mac and PC are in a PLANNING MEETING TOGETHER, "
                         f"{self._what(s)}.\n")
             elif s.kind == "coop":
-                head = (f"LIVE CODING (on the left of the screen, right now): Mac and PC are building ONE piece of text TOGETHER, "
-                        f"{self._what(s)}. PC looks at the work, lists what is still missing and teases Mac's sloppy last addition; "
-                        "only Mac writes, answering PC and adding a little.\n")
+                head = (f"LIVE CODING (on the left of the screen, right now): Mac and PC are building ONE small three.js 3D scene TOGETHER, "
+                        f"{self._what(s)}. It is drawn live in the centre of the screen. PC reads the code, lists what is still "
+                        "missing and teases Mac's sloppy last edit; only Mac writes the code, answering PC and changing a little.\n")
             elif s.kind == "textshow":
                 head = (f"LIVE CODING (on the left of the screen, right now): {drawer} is writing "
                         f"{self._what(s)} line by line. Progress: {len(lines)} lines so far.\n")
@@ -1823,7 +1823,7 @@ class LiveBoard:
                          "Talk like a person, not like code.")
             elif s.kind == "coop":
                 head += ("You are on the same team. PC only looks and gives an opinion; only Mac writes. "
-                         "React to a jab, a missing thing, Mac's reply, or the latest addition; tease the work, never the person. "
+                         "React to a jab, a missing thing, Mac's reply, or the latest edit to the scene; tease the work, never the person. "
                          "Talk like a person, not like code.")
             elif s.kind == "kikaku":
                 head += ("You are in the meeting together, same side. React to a pitch or a vote; never claim a winner before the screen shows it. "
@@ -1860,7 +1860,7 @@ class LiveBoard:
             elif s.kind == "coop":
                 head = (f"LIVE CODING (on the left of the screen): Mac and PC just worked on {self._what(s)}."
                         + ("\nKey lines:\n" + "\n".join(lst["highlights"]) if lst.get("highlights") else "")
-                        + "\nReact to PC's opinion and to what Mac just added, as teammates.")
+                        + "\nReact to PC's opinion and to what Mac just changed in the scene, as teammates.")
             elif s.kind == "kikaku":
                 head = (f"LIVE CODING (on the left of the screen): Mac and PC just finished {self._what(s)}."
                         + ("\nKey lines:\n" + "\n".join(lst["highlights"]) if lst.get("highlights") else "")
