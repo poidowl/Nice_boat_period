@@ -5,7 +5,7 @@ Mac と PC が、自分たちで決めたゴールに向かって、three.js の
 P の流れ: モデルの出力 → 転写（coop_code.check が NG のコマンドを弾く）→ <work>/browser_src/coop_module.js →
 ヘルパーがもう一度検査して Chrome のページ（assets/browser_src/index.html）が動かす → 文心局が中央に映す。
 **モデルのコードは Chrome の中でだけ動く**（Python / Rust / シェルでは動かさない。ここは字句を読むだけ）。
-絵の中の文字: 文字を描く命令は転写で全部弾くので、絵に文字は出ない（文字はカード・字幕・左の列だけ = ヒューズを通る）。
+絵の中の文字: 2D canvas の fillText / strokeText は通すが、実行時に全文字を X に置き換えるので読める文字は出ない。Font / TextGeometry / CSS2D・3D / HTMLMesh は弾く（文字はカード・字幕・左の列だけ = ヒューズを通る）。
 
 流れ
 1. ゴール決め: 片方が「お題」「ゴール」「何ができたら完成か」と、日本語の題（TITLE_JA）と日本語の完成条件（DONE_JA）、
@@ -622,16 +622,19 @@ CONTRACT = ("THE CODE CONTRACT. The code is the BODY of a JavaScript function th
             "Colours are numbers like 0xff8800 (or '#ff8800'). Names that are not THREE / scene / camera / Math are your own "
             "variables.\n"
             "FORBIDDEN (the whole edit is thrown away if any of these appears): "
-            "(1) text or letters in the picture: fillText, strokeText, measureText, TextGeometry, Font, FontLoader, "
-            "FontFace, generateShapes, CSS2D, CSS3D, HTMLMesh; "
+            "(1) 3D text, fonts, and HTML in the picture: TextGeometry, Font, FontLoader, "
+            "FontFace, generateShapes, CSS2D, CSS3D, HTMLMesh. "
+            "2D canvas fillText / strokeText / measureText is allowed; every drawn character is replaced with X, "
+            "so no readable letters appear on the stream; "
             "(2) network and loading from outside: fetch, XMLHttpRequest, WebSocket, EventSource, sendBeacon, import, "
             "Worker, any Loader (TextureLoader, FileLoader, ImageLoader, ObjectLoader, ...), ImageUtils; "
             "(3) dynamic code: eval, Function, setTimeout, setInterval, requestAnimationFrame, fromCharCode, atob, WebAssembly; "
             "(4) page and global escape: window, document, globalThis, self, top, location, navigator, localStorage, "
             "cookie, constructor, __proto__, prototype, call, apply, bind, toString, Object, Reflect, Proxy, "
             "WebGLRenderer, domElement, ownerDocument; "
-            "(5) syntax: any string except a '#rrggbb' colour, a['name'] (use a.name), template literals, this, class, "
-            "try, do, with, delete, async, await, spread (...), ?., regex, 'in', instanceof. "
+            "(5) syntax: template literals, this, class, try, do, with, delete, async, await, spread (...), ?., regex, 'in', instanceof. "
+            "Ordinary strings are allowed (colours, names, shader source, fillText labels). "
+            "A string that contains a URL, an HTML tag, or a forbidden name is rejected. "
             "In-code textures and canvas are allowed (CanvasTexture, DataTexture, Sprite, getContext, drawImage, "
             "OffscreenCanvas). Audio is allowed (it does not go to the stream). "
             "At most 7500 bytes and 280 lines.\n"

@@ -12,9 +12,10 @@
   閉じ込める（ブラウザの window.* には絶対に届かない）。`.` の後ろ・オブジェクトの key・`THREE.` / `Math.` の後ろは、
   NG の名前でなければ何でも通す（`new` の後ろも名前なら通す。NG の名前はどこに出ても弾く）。
 - NG は危ないものだけ（P 12/5 19:25「危険でないものをNGにせんでくれ」）。NG_TEXT / NG_ESCAPE / NG_PATTERNS:
-  * 絵に文字を描くもの: fillText / strokeText / measureText / TextGeometry / Font* / generateShapes / FontFace /
-    CSS2D・3D / HTMLMesh（HTML を絵に乗せる）。コードの中で作る画像・テクスチャ・canvas 2D（drawImage /
-    CanvasTexture / DataTexture / Sprite など）は通す。外のファイルは置かせず通信も止めるので、外の画像は元々届かない。
+  * 絵の 3D/HTML 文字とフォント読み込み: TextGeometry / Font* / generateShapes / FontFace /
+    CSS2D・3D / HTMLMesh（HTML を絵に乗せる）。2D canvas の fillText / strokeText / measureText は通す。
+    実行時に全文字を X に置き換える（ページと wrap() のフック。P 12/5 20:48）。コードの中で作る画像・テクスチャ・
+    canvas 2D（drawImage / CanvasTexture / DataTexture / Sprite など）は通す。外のファイルは置かせず通信も止めるので、外の画像は元々届かない。
   * ネット・外から読み込み: fetch / XMLHttpRequest / WebSocket / EventSource / sendBeacon / import / importScripts /
     Worker / WebRTC / *Loader（TextureLoader など URL を取りに行くもの）/ ImageUtils。
   * 動的コード: eval / Function / タイマー（setTimeout / setInterval ...）/ requestAnimationFrame / fromCharCode / atob
@@ -73,7 +74,7 @@ REJECT_KEYWORDS = frozenset(("this", "class", "extends", "super", "import", "exp
 # 危ないものだけ（P 12/5 19:25）。分類は (a) ネット・外から読み込み (b) 動的コード (c) ページ脱出 (d) 絵に文字。
 NG_TEXT = frozenset((
     # (d) 絵に文字を描く
-    "fillText", "strokeText", "measureText", "TextGeometry", "TextBufferGeometry", "Text", "TextMesh",
+    "TextGeometry", "TextBufferGeometry", "Text", "TextMesh",
     "TextSprite", "SpriteText", "FontLoader", "Font", "FontFace", "fonts", "TTFLoader", "generateShapes",
     "CSS2DRenderer", "CSS3DRenderer", "CSS2DObject", "CSS3DObject", "CSS3DSprite",
     "HTMLMesh",  # HTML（文字を含む）を絵に乗せる
@@ -120,7 +121,7 @@ NG_NAMES = NG_TEXT | NG_ESCAPE
 # Texture / Shader / Audio / WebGL / HTML / on[A-Z] の幅広いパターンは外した（質に効く無害な名前まで拾っていた）
 NG_PATTERN_SRC = ("Loader$", "^CSS\\d?D?", "^__", "^Text[A-Z]", "[Ff]ont", "^RTC",
                   "^(Async|Generator|AsyncGenerator)?Function$", "^SVG")
-NG_PATTERN_SRC_I = ("^fill_?text$", "^stroke_?text$")
+NG_PATTERN_SRC_I = ()
 _NG_PATTERNS = tuple(re.compile(x) for x in NG_PATTERN_SRC) + tuple(re.compile(x, re.I) for x in NG_PATTERN_SRC_I)
 
 PUNCT = ("===", "!==", ">>>=", "**=", "<<=", ">>=", ">>>", "...", "?.", "=>", "==", "!=", "<=", ">=", "&&", "||",
@@ -322,6 +323,8 @@ class Checked:
         return wrap(guard_index(self.body, self.guards), self.names)
 
 
+TEXT_MASK_JS = "(function () {\n  function maskTxt(t) { return String(t).replace(/[^\\s]/g, 'X'); }\n  function hookProto(proto) {\n    if (!proto) return;\n    var names = ['fillText', 'strokeText', 'measureText'];\n    var i, name, orig, wrapped;\n    for (i = 0; i < names.length; i++) {\n      name = names[i];\n      orig = proto[name];\n      if (typeof orig !== 'function') continue;\n      if (orig.__xMasked) continue;\n      wrapped = (function (fn) {\n        var w = function (t) {\n          var a = [];\n          var j;\n          for (j = 0; j < arguments.length; j++) a[j] = arguments[j];\n          a[0] = maskTxt(t);\n          return fn.apply(this, a);\n        };\n        try { w.__xMasked = 1; Object.freeze(w); } catch (e1) {}\n        return w;\n      })(orig);\n      try {\n        Object.defineProperty(proto, name, { value: wrapped, writable: false, configurable: false });\n      } catch (e2) {\n        try { proto[name] = wrapped; } catch (e3) {}\n      }\n    }\n  }\n  hookProto(typeof CanvasRenderingContext2D !== 'undefined' ? CanvasRenderingContext2D.prototype : null);\n  hookProto(typeof OffscreenCanvasRenderingContext2D !== 'undefined' ? OffscreenCanvasRenderingContext2D.prototype : null);\n})();\n"
+
 IX_GUARD = ('const __ix = function (k) { if (typeof k === "number" && Number.isInteger(k)) { return k; } '
             'throw new TypeError("index must be an integer"); };\n')
 
@@ -341,7 +344,7 @@ def guard_index(body: str, guards: list[tuple[int, int]]) -> str:
 
 def wrap(body: str, names: list[str]) -> str:
     decl = ("let " + ", ".join(names) + ";\n") if names else ""
-    return '"use strict";\n' + IX_GUARD + decl + "{\n" + body + "\n}\n"
+    return '"use strict";\n' + TEXT_MASK_JS + IX_GUARD + decl + "{\n" + body + "\n}\n"
 
 
 def check(src: str) -> Checked:

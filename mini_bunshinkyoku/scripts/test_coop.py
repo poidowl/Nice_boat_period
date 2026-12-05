@@ -325,7 +325,7 @@ class Context(unittest.TestCase):
     def test_contract_is_in_the_mac_prompt(self):
         s = C.mac_system()
         for w in ("build(THREE, scene, camera, Math)", "return function update(t, dt)", "FORBIDDEN", "fillText", "TextGeometry", "fix every other", "'#ff8800'",
-                  "@@ replace", "robots[i], legs[0]", "Skeleton:", "minimum CODE LINES"):
+                  "replaced with X", "@@ replace", "robots[i], legs[0]", "Skeleton:", "minimum CODE LINES"):
             self.assertIn(w, s)
         self.assertIn("LINES:", C.goal_system("maru3", 1))
         self.assertIn("ライブコンビ漫才コーディング", C.goal_system("maru3", 1) + C.mac_system() + C.pc_system())

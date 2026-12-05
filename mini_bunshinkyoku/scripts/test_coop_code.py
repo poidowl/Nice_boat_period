@@ -36,9 +36,7 @@ return function update(t, dt) {
 
 # (説明, コード) — どれも弾かれないといけない
 BYPASS = [
-    # 文字を絵に描く
-    ("fillText", "const c = scene.fillText(1, 2);"),
-    ("strokeText", "x.strokeText(1);"),
+    # 3D/HTML 文字とフォント（fillText は通して実行時に X へ）
     ("TextGeometry", "const g = new THREE.TextGeometry(1);"),
     ("FontLoader", "const l = new THREE.FontLoader();"),
     ("Font", "const f = new THREE.Font(1);"),
@@ -177,7 +175,8 @@ HARMLESS = [
     ("new Map is the real builtin (not let-pinned)", "const m = new Map();"),
     ("local helper constructor-style call", "function make(c) { return new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshBasicMaterial({ color: c })); }\nscene.add(make(0xff0000));"),
     # P 12/5 19:25: 危なくない画像・テクスチャ・canvas・音・シーンの parent は通す
-    ("CanvasTexture + canvas 2D (no text)", "const c = new OffscreenCanvas(32, 32);\nconst g = c.getContext(2);\ng.fillRect(0, 0, 32, 32);\nconst t = new THREE.CanvasTexture(c);\nconst m = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), new THREE.MeshBasicMaterial({ map: t }));\nscene.add(m);"),
+    ("CanvasTexture + canvas 2D", "const c = new OffscreenCanvas(32, 32);\nconst g = c.getContext(2);\ng.fillRect(0, 0, 32, 32);\nconst t = new THREE.CanvasTexture(c);\nconst m = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), new THREE.MeshBasicMaterial({ map: t }));\nscene.add(m);"),
+    ("fillText / strokeText / measureText (drawn as X at runtime)", "const c = new OffscreenCanvas(32, 32);\nconst g = c.getContext(2);\ng.fillText('hello', 2, 10);\ng.strokeText('hi', 2, 20);\nconst w = g.measureText('ab');\nconst t = new THREE.CanvasTexture(c);\nscene.add(new THREE.Mesh(new THREE.PlaneGeometry(1, 1), new THREE.MeshBasicMaterial({ map: t })));"),
     ("DataTexture + Texture", "const t = new THREE.DataTexture(1, 2, 2);\nconst u = new THREE.Texture();\nconst m = new THREE.MeshStandardMaterial({ map: t, envMap: u, normalMap: u, bumpMap: u, alphaMap: u });"),
     ("Sprite + SpriteMaterial", "scene.add(new THREE.Sprite(new THREE.SpriteMaterial({ color: 0xffffff })));"),
     ("drawImage / getImageData / putImageData / createImageBitmap", "const c = new OffscreenCanvas(8, 8);\nconst g = c.getContext(2);\ng.fillRect(0, 0, 8, 8);\nconst d = g.getImageData(0, 0, 8, 8);\ng.putImageData(d, 0, 0);\ng.drawImage(c, 0, 0);\ncreateImageBitmap(c);"),
@@ -213,8 +212,9 @@ class Checker(unittest.TestCase):
         for host in C.HOST_PARAMS:
             self.assertNotIn(host, c.names)
         w = c.wrapped()
-        self.assertTrue(w.startswith('"use strict";\n' + C.IX_GUARD + 'let '))
+        self.assertTrue(w.startswith('"use strict";\n' + C.TEXT_MASK_JS + C.IX_GUARD + 'let '))
         self.assertIn("{\n" + c.body + "\n}", w)
+        self.assertIn("replace(/[^\\s]/g, 'X')", C.TEXT_MASK_JS)
 
     def test_all_bypass_attempts_rejected(self):
         for why, src in BYPASS:
@@ -233,7 +233,7 @@ class Checker(unittest.TestCase):
         c = C.check("const a = name;\nlet b = status;\nscene.add(b);")
         self.assertIn("name", c.names)
         self.assertIn("status", c.names)
-        self.assertTrue(c.wrapped().startswith('"use strict";\n' + C.IX_GUARD + 'let a, name, b, status;'))
+        self.assertTrue(c.wrapped().startswith('"use strict";\n' + C.TEXT_MASK_JS + C.IX_GUARD + 'let a, name, b, status;'))
 
     def test_numeric_index_and_colour_strings_ok(self):
         C.check("const m = new THREE.MeshBasicMaterial({ color: '#ff0000' });\nconst xs = [1, 2];\nconst y = xs[1];")
@@ -316,6 +316,9 @@ class Checker(unittest.TestCase):
         self.assertIn("var NG_PATTERN_SRC = " + json.dumps(list(C.NG_PATTERN_SRC)) + ";", html)
         self.assertIn("var NG_PATTERN_SRC_I = " + json.dumps(list(C.NG_PATTERN_SRC_I)) + ";", html)
         self.assertIn("SAFE_THREE = frozenCopy(THREE)", html)
+        self.assertIn(C.TEXT_MASK_JS, html)
+        self.assertIn("CanvasRenderingContext2D", C.TEXT_MASK_JS)
+        self.assertIn("OffscreenCanvasRenderingContext2D", C.TEXT_MASK_JS)
 
     def test_no_allow_list_left(self):
         for name in ("THREE_MEMBERS", "MATH_MEMBERS", "PROPS", "ALLOWED_KEYWORDS"):
@@ -327,7 +330,7 @@ class Checker(unittest.TestCase):
                 C.check(src)
 
     def test_ng_list_still_covers_what_was_ng_before(self):
-        for n in ("fillText", "strokeText", "measureText", "TextGeometry", "FontLoader", "CSS2DRenderer", "document",
+        for n in ("TextGeometry", "FontLoader", "CSS2DRenderer", "document",
                   "TextureLoader", "fetch", "XMLHttpRequest", "WebSocket", "EventSource",
                   "import", "importScripts", "Worker", "eval", "Function", "constructor", "__proto__", "prototype",
                   "setTimeout", "setInterval", "window", "globalThis", "localStorage", "cookie", "WebGLRenderer", "Number", "TypeError",
@@ -343,6 +346,23 @@ class Checker(unittest.TestCase):
                 self.assertIsNone(C._ng(n), n)
 
 
+
+
+    def test_fill_text_names_are_allowed(self):
+        for n in ("fillText", "strokeText", "measureText", "fill_text", "stroke_text"):
+            with self.subTest(n):
+                self.assertIsNone(C._ng(n), n)
+
+    def test_text_geometry_and_fonts_still_rejected(self):
+        for why, src in (
+            ("TextGeometry", "const g = new THREE.TextGeometry(1);"),
+            ("FontLoader", "const l = new THREE.FontLoader();"),
+            ("Font", "const f = new THREE.Font(1);"),
+            ("HTMLMesh", "const m = new THREE.HTMLMesh(1);"),
+        ):
+            with self.subTest(why):
+                with self.assertRaises(C.Reject):
+                    C.check(src)
 
     def test_safe_builtins_are_not_let_pinned(self):
         c = C.check("const a = new Float32Array(3);\nconst m = new Map();\nconst d = Date.now();")
