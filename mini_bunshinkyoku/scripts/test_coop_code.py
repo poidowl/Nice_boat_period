@@ -125,10 +125,10 @@ BYPASS = [
     ("assign THREE member", "THREE.Mesh = 1;"),
     ("assign Math member", "Math.random = f;"),
     ("assign Math", "Math = 1;"),
-    ("new on non-THREE", "const m = new Map();"),
-    ("new on local", "const m = new foo();"),
     ("unknown THREE member", "const r = new THREE.WebGLRenderer();"),
-    ("unknown property", "scene.parent.x = 1;"),
+    ("parent property", "scene.parent.x = 1;"),
+    ("new with expression", "const m = new (f)();"),
+    ("new number", "const m = new 1;"),
     ("getter key", "const o = { constructor: 1 };"),
     ("call/apply/bind", "f.call(1);"),
     ("bind", "const g = f.bind(1);"),
@@ -149,6 +149,61 @@ BYPASS = [
     ("empty", "// nothing\n"),
     ("hidden in comment then code", "/* fetch */ fetch(1);"),
     ("unclosed comment hides nothing", "const a = 1; /* fetch(1);"),
+    # 12/5 19:13 追加の NG（NG リスト方式にしたので、許可リスト外れで落ちていたものを名前で止める）
+    ("sendBeacon bare", "x.sendBeacon(1);"),
+    ("BroadcastChannel", "const b = new BroadcastChannel(1);"),
+    ("RTCPeerConnection", "const r = new RTCPeerConnection();"),
+    ("AudioContext", "const a = new AudioContext();"),
+    ("THREE.Audio", "const a = new THREE.Audio(1);"),
+    ("THREE.AudioListener", "const a = new THREE.AudioListener();"),
+    ("WebGLRenderTarget", "const r = new THREE.WebGLRenderTarget(1, 2);"),
+    ("generateShapes (text outlines)", "const s = f.generateShapes(1, 2);"),
+    ("TextBufferGeometry", "const g = new THREE.TextBufferGeometry(1);"),
+    ("TextMesh", "const g = new TextMesh();"),
+    ("FontFace", "const f = new FontFace(1, 2);"),
+    ("drawImage", "g.drawImage(1);"),
+    ("getImageData", "g.getImageData(1);"),
+    ("createImageBitmap", "createImageBitmap(1);"),
+    ("fontSize name", "const fontSize = 3;"),
+    ("onClick-style handler", "m.onClick = f;"),
+    ("AsyncFunction", "const f = AsyncFunction;"),
+    ("sendBeacon via navigator", "navigator.sendBeacon(1);"),
+    ("removeEventListener", "m.removeEventListener(1, f);"),
+    ("SVGRenderer", "const r = new THREE.SVGRenderer();"),
+    ("HTMLMesh", "const r = new THREE.HTMLMesh(1);"),
+    ("createObjectURL", "x.createObjectURL(1);"),
+    ("ownerDocument", "const d = x.ownerDocument;"),
+    ("domElement", "const d = x.domElement;"),
+    ("string key via THREE", "const f = THREE['Mesh'];"),
+    ("typo-squat hiding in object key", "const o = { fetch: 1 };"),
+    ("fetch as property", "x.fetch(1);"),
+    ("eval as property", "x.eval(1);"),
+]
+
+
+
+# 以前は許可リストに無くて落ちていた、害のない three.js / JS（NG リスト方式では通る）
+HARMLESS = [
+    ("THREE.Clock-free helper: ArrowHelper", "scene.add(new THREE.ArrowHelper(new THREE.Vector3(0, 1, 0), new THREE.Vector3(0, 0, 0), 1, 0xff0000));"),
+    ("GridHelper + AxesHelper", "scene.add(new THREE.GridHelper(10, 10));\nscene.add(new THREE.AxesHelper(2));"),
+    ("BufferGeometry + attribute (no typed array)", "const g = new THREE.BufferGeometry();\ng.setFromPoints([new THREE.Vector3(0, 0, 0), new THREE.Vector3(1, 1, 0)]);\nscene.add(new THREE.Line(g, new THREE.LineBasicMaterial({ color: 0x00ff00 })));"),
+    ("PolyhedronGeometry / MeshMatcap-free", "const m = new THREE.Mesh(new THREE.PolyhedronGeometry([1, 1, 1, -1, -1, 1, -1, 1, -1, 1, -1, -1], [2, 1, 0, 0, 3, 2, 1, 3, 0, 2, 3, 1], 1, 0), new THREE.MeshDepthMaterial());\nscene.add(m);"),
+    ("Clock-style math: THREE.MathUtils.lerp, Math.cbrt, Math.sinh", "const a = THREE.MathUtils.lerp(0, 1, 0.5) + Math.cbrt(8) + Math.sinh(1) + Math.log2(8) + Math.fround(1.5);"),
+    ("Math.clz32 / Math.atanh", "const a = Math.clz32(1) + Math.atanh(0.5);"),
+    ("AnimationMixer-free: Raycaster math", "const r = new THREE.Raycaster();\nr.set(new THREE.Vector3(0, 0, 0), new THREE.Vector3(0, 1, 0));"),
+    ("Plane / Ray / Sphere / Triangle", "const p = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);\nconst s = new THREE.Sphere(new THREE.Vector3(), 1);\nconst t = new THREE.Triangle();"),
+    ("Matrix3 / Vector4 / Cylindrical", "const m = new THREE.Matrix3();\nconst v = new THREE.Vector4(1, 2, 3, 4);\nconst c = new THREE.Cylindrical(1, 0, 0);"),
+    ("less common Object3D members", "const g = new THREE.Group();\ng.updateMatrixWorld(true);\ng.getWorldQuaternion(new THREE.Quaternion());\ng.getWorldScale(new THREE.Vector3());\ng.layers.set(0);"),
+    ("less common geometry members", "const g = new THREE.BoxGeometry(1, 1, 1);\ng.computeVertexNormals();\ng.translate(0, 1, 0);\ng.rotateX(1);\ng.scale(1, 2, 1);\ng.center();\ng.computeBoundingBox();"),
+    ("material members", "const m = new THREE.MeshStandardMaterial({ color: 0x336699, metalness: 0.2, roughness: 0.4, emissive: 0x110000 });\nm.envMapIntensity = 1;\nm.polygonOffset = true;\nm.blending = THREE.AdditiveBlending;\nm.depthTest = false;"),
+    ("PolarGridHelper / BoxHelper / CameraHelper-free", "scene.add(new THREE.PolarGridHelper(5, 8));"),
+    ("Float arrays via map/sort/join-free methods", "const xs = [3, 1, 2];\nxs.sort(function (a, b) { return a - b; });\nconst ys = xs.concat([4]).map(function (v) { return v * 2; });\nconst z = ys.lastIndexOf(2) + ys.length;"),
+    ("number methods", "const a = (1.5).toFixed(1);\nconst b = Math.max(1, 2).toExponential();"),
+    ("Object3D fog + background colour", "scene.fog = new THREE.FogExp2(0x000000, 0.02);\nscene.background = new THREE.Color(0x101020);"),
+    ("RectAreaLight / LightProbe", "scene.add(new THREE.RectAreaLight(0xffffff, 1, 2, 2));"),
+    ("new on a free name (shadowed by let, fails safely in the page)", "const m = new foo();"),
+    ("new Map-style free name (shadowed by let)", "const m = new Map();"),
+    ("local helper constructor-style call", "function make(c) { return new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshBasicMaterial({ color: c })); }\nscene.add(make(0xff0000));"),
 ]
 
 
@@ -254,12 +309,39 @@ class Checker(unittest.TestCase):
     def test_fnv_matches_rust(self):
         self.assertEqual(C.fnv1a_64(b"a"), 0xaf63dc4c8601ec8c)
 
-    def test_page_allow_list_matches_checker(self):
+    def test_page_deny_list_matches_checker(self):
+        # ページ（index.html）の凍結コピーは、チェッカーと同じ NG リストで作る（許可リストは持たない）
+        import json
         html = (Path(__file__).resolve().parent.parent / "assets" / "browser_src" / "index.html").read_text()
-        for name in C.THREE_MEMBERS:
-            self.assertIn(f'"{name}"', html)
-        for name in C.MATH_MEMBERS:
-            self.assertIn(f'"{name}"', html)
+        self.assertNotIn("THREE_ALLOWED", html)
+        self.assertNotIn("MATH_ALLOWED", html)
+        self.assertIn("var NG_NAMES = " + json.dumps(sorted(C.NG_NAMES)) + ";", html)
+        self.assertIn("var NG_PATTERN_SRC = " + json.dumps(list(C.NG_PATTERN_SRC)) + ";", html)
+        self.assertIn("var NG_PATTERN_SRC_I = " + json.dumps(list(C.NG_PATTERN_SRC_I)) + ";", html)
+        self.assertIn("SAFE_THREE = frozenCopy(THREE)", html)
+
+    def test_no_allow_list_left(self):
+        for name in ("THREE_MEMBERS", "MATH_MEMBERS", "PROPS", "ALLOWED_KEYWORDS"):
+            self.assertFalse(hasattr(C, name), name)
+
+    def test_harmless_three_calls_not_on_the_old_allow_list_now_pass(self):
+        for why, src in HARMLESS:
+            with self.subTest(why):
+                C.check(src)
+
+    def test_ng_list_still_covers_what_was_ng_before(self):
+        for n in ("fillText", "strokeText", "TextGeometry", "FontLoader", "CSS2DRenderer", "document", "Sprite",
+                  "CanvasTexture", "TextureLoader", "ShaderMaterial", "fetch", "XMLHttpRequest", "WebSocket", "EventSource",
+                  "import", "importScripts", "Worker", "eval", "Function", "constructor", "__proto__", "prototype",
+                  "setTimeout", "setInterval", "window", "globalThis", "localStorage", "cookie", "WebGLRenderer"):
+            with self.subTest(n):
+                self.assertIsNotNone(C._ng(n), n)
+
+    def test_ng_names_do_not_catch_ordinary_names(self):
+        for n in ("mesh", "robot", "arm", "leg", "wheelRadius", "speed", "phase", "color", "light", "angle", "context",
+                  "easeFunction", "frontWheel", "time", "bounce", "textile_unused_ok"):
+            with self.subTest(n):
+                self.assertIsNone(C._ng(n), n)
 
 
 if __name__ == "__main__":

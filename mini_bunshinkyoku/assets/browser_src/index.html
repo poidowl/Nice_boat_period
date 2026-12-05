@@ -235,16 +235,34 @@
   // ---------------------------------------------------------------------------------------------
   // Co-op module (T-46). The body is model-written three.js code that already passed the transcription
   // checker (scripts/coop_code.py) twice (coop writer + helper). It is run here only, inside this page:
-  // frozen copies of THREE / Math, try/catch, build <= 200 ms, update <= 8 ms (30 slow frames in a row = drop).
+  // frozen copies of THREE / Math without the NG names, try/catch, build <= 200 ms, update <= 8 ms (30 slow frames in a row = drop).
   // On any failure the page drops the module and goes back to the last module that ran well (or the scene).
   // A true infinite loop freezes the page; the helper notices the frames stop and rebuilds Chrome.
   var BUILD_MS = 200, UPDATE_MS = 8, SLOW_FRAMES = 30;
-  var THREE_ALLOWED = ["AmbientLight", "BackSide", "Box3", "BoxGeometry", "CapsuleGeometry", "CatmullRomCurve3", "CircleGeometry", "Color", "ConeGeometry", "CubicBezierCurve3", "CylinderGeometry", "DirectionalLight", "DodecahedronGeometry", "DoubleSide", "EdgesGeometry", "Euler", "ExtrudeGeometry", "Fog", "FrontSide", "Group", "HemisphereLight", "IcosahedronGeometry", "InstancedMesh", "LatheGeometry", "Line", "LineBasicMaterial", "LineCurve3", "LineSegments", "MathUtils", "Matrix4", "Mesh", "MeshBasicMaterial", "MeshLambertMaterial", "MeshNormalMaterial", "MeshPhongMaterial", "MeshPhysicalMaterial", "MeshStandardMaterial", "MeshToonMaterial", "Object3D", "OctahedronGeometry", "Path", "PlaneGeometry", "PointLight", "Points", "PointsMaterial", "QuadraticBezierCurve3", "Quaternion", "RingGeometry", "Shape", "ShapeGeometry", "SphereGeometry", "Spherical", "SpotLight", "TetrahedronGeometry", "TorusGeometry", "TorusKnotGeometry", "TubeGeometry", "Vector2", "Vector3"];
-  var MATH_ALLOWED = ["E", "PI", "abs", "acos", "asin", "atan", "atan2", "ceil", "cos", "exp", "floor", "hypot", "log", "max", "min", "pow", "random", "round", "sign", "sin", "sqrt", "tan", "trunc"];
-  function frozenCopy(src, names) {
-    var o = {};
+  // NG list (P 12/5 19:13: deny-list, not allow-list). Same names / patterns as scripts/coop_code.py (NG_NAMES, NG_PATTERN_SRC*);
+  // test_coop_code.test_page_deny_list_matches_checker keeps the two in step. Everything else in THREE / Math is copied.
+  var NG_NAMES = ["Array", "AsyncFunction", "AsyncGeneratorFunction", "Atomics", "Audio", "AudioContext", "AudioWorklet", "Blob", "BroadcastChannel", "CSS2DObject", "CSS2DRenderer", "CSS3DObject", "CSS3DRenderer", "CSS3DSprite", "Cache", "CanvasTexture", "CompressedTexture", "CubeTexture", "CubeTextureLoader", "DOMParser", "DataTexture", "DataTextureLoader", "Date", "DefaultLoadingManager", "DepthTexture", "Document", "Error", "EventSource", "FileLoader", "FileReader", "FinalizationRegistry", "Font", "FontFace", "FontLoader", "FramebufferTexture", "Function", "GeneratorFunction", "HTMLCanvasElement", "HTMLMesh", "Image", "ImageBitmap", "ImageBitmapLoader", "ImageData", "ImageLoader", "ImageUtils", "InteractiveGroup", "IntersectionObserver", "JSON", "Lensflare", "LensflareElement", "Loader", "LoadingManager", "MessageChannel", "MessagePort", "MutationObserver", "Notification", "Number", "Object", "ObjectLoader", "OffscreenCanvas", "Path2D", "PerformanceObserver", "Promise", "Proxy", "RTCDataChannel", "RTCPeerConnection", "RawShaderMaterial", "Reflect", "ResizeObserver", "SVGLoader", "SVGObject", "SVGRenderer", "ServiceWorker", "ServiceWorkerRegistration", "ShaderMaterial", "ShapePath", "SharedArrayBuffer", "SharedWorker", "SpeechSynthesisUtterance", "Sprite", "SpriteMaterial", "SpriteText", "String", "Symbol", "TTFLoader", "Text", "TextBufferGeometry", "TextGeometry", "TextMesh", "TextSprite", "Texture", "TextureLoader", "TypeError", "URL", "VideoTexture", "WebAssembly", "WebGLRenderer", "WebSocket", "WebSocketStream", "WebTransport", "Window", "Worker", "XMLHttpRequest", "XMLSerializer", "__defineGetter__", "__defineSetter__", "__ix", "__lookupGetter__", "__noSuchMethod__", "__proto__", "addEventListener", "alert", "alphaMap", "apply", "atob", "bind", "btoa", "bumpMap", "caches", "call", "callee", "caller", "cancelAnimationFrame", "canvas", "chrome", "clipboard", "close", "console", "constructor", "contentDocument", "contentWindow", "cookie", "createElement", "createElementNS", "createImageBitmap", "createImageData", "createObjectURL", "crypto", "customElements", "decodeURI", "decodeURIComponent", "defaultView", "defineProperty", "dispatchEvent", "document", "documentElement", "domElement", "drawImage", "encodeURI", "encodeURIComponent", "envMap", "escape", "eval", "execScript", "fetch", "fetchLater", "fillText", "fonts", "fragmentShader", "frameElement", "frames", "fromCharCode", "fromCodePoint", "generateShapes", "getComputedStyle", "getContext", "getImageData", "getOwnPropertyDescriptor", "getOwnPropertyDescriptors", "getOwnPropertyNames", "getOwnPropertySymbols", "getPrototypeOf", "getRootNode", "getSelection", "globalThis", "hasEventListener", "hasOwnProperty", "import", "importScripts", "indexedDB", "innerHTML", "innerText", "insertAdjacentElement", "insertAdjacentHTML", "insertAdjacentText", "isPrototypeOf", "localStorage", "location", "matchMedia", "measureText", "navigator", "normalMap", "onBeforeCompile", "open", "opener", "outerHTML", "outerText", "ownerDocument", "parent", "parentElement", "parentNode", "performance", "postMessage", "print", "propertyIsEnumerable", "prototype", "putImageData", "queueMicrotask", "removeEventListener", "renderer", "requestAnimationFrame", "requestIdleCallback", "scrollBy", "scrollTo", "self", "sendBeacon", "sessionStorage", "setImmediate", "setInterval", "setPrototypeOf", "setTimeout", "setter", "speechSynthesis", "srcdoc", "strokeText", "textContent", "toLocaleString", "toSource", "toString", "top", "unescape", "valueOf", "vertexShader", "webkitAudioContext", "window"];
+  var NG_PATTERN_SRC = ["Loader$", "Texture", "^CSS\\d?D?", "^on[A-Z]", "^__", "Shader", "^Text[A-Z]", "[Ff]ont", "^WebGL", "^Audio", "^RTC", "^(Async|Generator|AsyncGenerator)?Function$", "^HTML"];
+  var NG_PATTERN_SRC_I = ["^html", "svg", "^fill_?text$", "^stroke_?text$"];
+  var NG_SET = {}, NG_RES = [];
+  (function () {
+    var i;
+    for (i = 0; i < NG_NAMES.length; i++) NG_SET["$" + NG_NAMES[i]] = true;
+    for (i = 0; i < NG_PATTERN_SRC.length; i++) NG_RES.push(new RegExp(NG_PATTERN_SRC[i]));
+    for (i = 0; i < NG_PATTERN_SRC_I.length; i++) NG_RES.push(new RegExp(NG_PATTERN_SRC_I[i], "i"));
+  })();
+  function isNg(name) {
+    if (NG_SET["$" + name]) return true;
+    for (var i = 0; i < NG_RES.length; i++) if (NG_RES[i].test(name)) return true;
+    return false;
+  }
+  function frozenCopy(src) {
+    var o = {}, names = Object.getOwnPropertyNames(src);
     for (var i = 0; i < names.length; i++) {
-      if (src[names[i]] !== undefined) o[names[i]] = src[names[i]];
+      var n = names[i], v;
+      if (isNg(n)) continue;
+      try { v = src[n]; } catch (e) { continue; }
+      if (v !== undefined) o[n] = v;
     }
     return Object.freeze(o);
   }
@@ -280,7 +298,7 @@
     mod = null;
   }
   function runModule(src, sig) {
-    if (!SAFE_THREE) { SAFE_THREE = frozenCopy(THREE, THREE_ALLOWED); SAFE_MATH = frozenCopy(Math, MATH_ALLOWED); }
+    if (!SAFE_THREE) { SAFE_THREE = frozenCopy(THREE); SAFE_MATH = frozenCopy(Math); }
     var root = new THREE.Group();
     var fn;
     try {

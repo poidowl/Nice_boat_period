@@ -278,7 +278,7 @@ class Context(unittest.TestCase):
 
     def test_contract_is_in_the_mac_prompt(self):
         s = C.mac_system()
-        for w in ("build(THREE, scene, camera, Math)", "return function update(t, dt)", "(fonts, canvas", "'#ff8800'",
+        for w in ("build(THREE, scene, camera, Math)", "return function update(t, dt)", "FORBIDDEN", "fillText", "TextGeometry", "fix every other", "'#ff8800'",
                   "@@ replace", "robots[i], legs[0]", "Skeleton:"):
             self.assertIn(w, s)
 

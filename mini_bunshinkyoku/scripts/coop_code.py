@@ -5,25 +5,29 @@
 `build(THREE, scene, camera, Math)` として Chrome の中だけで動かす。動きが欲しければ本体の最後で
 `return function update(t, dt) { ... };` を返す。Python / Rust / シェルでは一切動かさない（ここは字句を読むだけ）。
 
-転写の検査（check）— 字句に分けてから見る（素朴な部分一致だけにはしない）:
+転写の検査（check）— **NG リスト方式**（P 12/5 19:13「転写のスクリプトのNG条件を入れて。ホワイトリスト式をやめてほしい」）。
+字句に分けてから見る（素朴な部分一致だけにはしない）。NG に当たらないものは通す（許可リストは持たない）:
 - コメントは検査の前に取り除く（表示にも出さない）。
-- 使える名前は許可リスト方式:
-  * 外の名前は THREE / scene / camera / Math だけ。それ以外の自由な名前は全部、ラッパーの先頭で `let` 宣言して
-    閉じ込める（ブラウザの window.* には絶対に届かない）。
-  * `.` の後ろ（と オブジェクトの key）は許可リストの名前だけ。`THREE.` の後ろは許可した three.js の部品だけ。
-  * `new` の後ろは `THREE.<許可した部品>` だけ。
-- NG（どこに出ても弾く）: 文字を描くもの（fillText / TextGeometry / FontLoader / CSS2D/3D / document / innerHTML /
-  Sprite / テクスチャ / 画像 / Loader 全部 / new Image / SVG / data:）、ネット・脱出・動的コード
-  （fetch / XMLHttpRequest / WebSocket / import / window / globalThis / eval / Function / constructor / __proto__ /
-  prototype / タイマー / requestAnimationFrame / storage / cookie / fromCharCode / atob ...）。
-- 文字列リテラルは '#rrggbb'（色）だけ。テンプレートリテラル（`）、バックスラッシュ、正規表現、`a[b]` / `a['x']`
-  （数字以外の [] アクセス）、`...`、`?.`、this / class / while / do / try / with / delete / async / await / yield は弾く。
+- 外の名前は THREE / scene / camera / Math だけ。それ以外の自由な名前は全部、ラッパーの先頭で `let` 宣言して
+  閉じ込める（ブラウザの window.* には絶対に届かない）。`.` の後ろ・オブジェクトの key・`THREE.` / `Math.` の後ろは、
+  NG の名前でなければ何でも通す（`new` の後ろも名前なら通す。NG の名前はどこに出ても弾く）。
+- NG（どこに出ても弾く。NG_TEXT / NG_ESCAPE / NG_PATTERNS）:
+  * 絵に文字を描くもの: fillText / strokeText / TextGeometry / Font* / CSS2D・3D / Sprite / 全ての Texture・Loader /
+    canvas / 画像 / SVG / document / innerHTML / data: / Shader など。
+  * ネット: fetch / XMLHttpRequest / WebSocket / EventSource / sendBeacon / import / importScripts / Worker /
+    WebRTC など。
+  * 動的コード: eval / Function / タイマー（setTimeout / setInterval ...）/ requestAnimationFrame / fromCharCode / atob ...
+  * DOM・グローバルへの脱出: window / globalThis / self / top / parent / location / storage / cookie / constructor /
+    __proto__ / prototype / call / apply / bind / Object / Reflect / Proxy ...
+- 言語の形での NG（今まで通り）: 文字列リテラルは '#rrggbb'（色）だけ。テンプレートリテラル（`）、バックスラッシュ、正規表現、
+  `a[b]` / `a['x']`（数字以外の [] アクセスは実行時に整数だけ通す）、`...`、`?.`、this / class / do / try / with /
+  delete / async / await / yield は弾く。
 - 括弧の対応、大きさ（MAX_BYTES）、行数も見る。
 弾いたら共同制作では失敗（何も変えない、前の場面のまま）。
 
-ページ側（index.html）はさらに: 凍結した THREE / Math の写しを渡す、try/catch、build 200ms・update 8ms×連続 30 フレームで
-打ち切って最後に動いた版へ戻す。無限ループで固まったら、ヘルパーが絵の途切れを見つけて Chrome ごと作り直し、
-最後に動いた版から始める（その版は二度と入れない）。
+ページ側（index.html）も同じ NG リストで、凍結した THREE / Math の写しを作る（NG の名前は写しに入らない）。さらに try/catch、
+build 200ms・update 8ms×連続 30 フレームで打ち切って最後に動いた版へ戻す。無限ループで固まったら、ヘルパーが絵の途切れを
+見つけて Chrome ごと作り直し、最後に動いた版から始める（その版は二度と入れない）。
 """
 from __future__ import annotations
 
@@ -31,14 +35,14 @@ import os
 import re
 from pathlib import Path
 
-MAX_BYTES = 6000
-MAX_LINES = 220
-MAX_TOKENS = 5000
+MAX_BYTES = 7500      # 6000 -> 7500（P 12/5 19:13 Mac がいっぺんにたくさん書けるように。PC の 4K 枠に最大コードが収まる上限: test_pc_prompt_fits_its_4k_slot）
+MAX_LINES = 280       # 220 -> 280
+MAX_TOKENS = 6500     # 5000 -> 6500
 MODULE_REL = ("browser_src", "coop_module.js")
 STATUS_REL = ("browser_src", "module_status.json")
 HOST_PARAMS = ("THREE", "scene", "camera", "Math")
 
-# ---- 許可リスト --------------------------------------------------------------------------------------
+# ---- 絵の数え上げ用（summary_ja / summary_en。転写の許可リストではない） ----------------------------------
 GEOMETRIES = ("BoxGeometry", "SphereGeometry", "PlaneGeometry", "CylinderGeometry", "ConeGeometry", "TorusGeometry",
               "TorusKnotGeometry", "CircleGeometry", "RingGeometry", "CapsuleGeometry", "IcosahedronGeometry",
               "DodecahedronGeometry", "OctahedronGeometry", "TetrahedronGeometry", "LatheGeometry", "TubeGeometry",
@@ -46,49 +50,8 @@ GEOMETRIES = ("BoxGeometry", "SphereGeometry", "PlaneGeometry", "CylinderGeometr
 MATERIALS = ("MeshStandardMaterial", "MeshBasicMaterial", "MeshPhongMaterial", "MeshLambertMaterial",
              "MeshNormalMaterial", "MeshToonMaterial", "MeshPhysicalMaterial", "LineBasicMaterial")
 LIGHTS = ("AmbientLight", "DirectionalLight", "PointLight", "SpotLight", "HemisphereLight")
-THREE_MEMBERS = frozenset(GEOMETRIES + MATERIALS + LIGHTS + (
-    "Mesh", "Group", "Object3D", "InstancedMesh", "Line", "Color", "Vector2", "Vector3", "Euler", "Quaternion",
-    "Matrix4", "Shape", "Path", "CatmullRomCurve3", "QuadraticBezierCurve3", "CubicBezierCurve3", "LineCurve3",
-    "Fog", "MathUtils", "DoubleSide", "FrontSide", "BackSide", "LineSegments", "Points", "PointsMaterial",
-    "Spherical", "Box3"))
-MATH_MEMBERS = frozenset(("sin", "cos", "tan", "asin", "acos", "atan", "atan2", "PI", "abs", "floor", "ceil", "round",
-                          "min", "max", "sqrt", "pow", "random", "hypot", "sign", "exp", "log", "trunc", "E"))
-PROPS = frozenset((
-    # Object3D
-    "position", "rotation", "scale", "quaternion", "x", "y", "z", "w", "set", "add", "remove", "clear", "copy", "clone",
-    "lookAt", "children", "visible", "rotateX", "rotateY", "rotateZ", "translateX", "translateY", "translateZ",
-    "traverse", "castShadow", "receiveShadow", "material", "geometry", "count", "setMatrixAt", "instanceMatrix",
-    "needsUpdate", "updateMatrix", "matrix", "renderOrder", "frustumCulled",
-    # math
-    "setScalar", "setX", "setY", "setZ", "multiplyScalar", "addScalar", "addScaledVector", "normalize", "length",
-    "lerp", "lerpVectors", "applyAxisAngle", "applyEuler", "setFromEuler", "setFromAxisAngle", "makeTranslation",
-    "makeRotationY", "compose", "distanceTo", "sub", "multiply", "negate", "dot", "cross", "setLength", "angleTo",
-    "degToRad", "radToDeg", "clamp", "randFloat", "randFloatSpread", "randInt", "mapLinear", "smoothstep",
-    "damp", "pingpong", "euclideanModulo",
-    # colour / material / light
-    "color", "setHex", "setHSL", "setRGB", "offsetHSL", "lerpColors", "r", "g", "b", "emissive",
-    "emissiveIntensity", "metalness", "roughness", "opacity", "transparent", "side", "wireframe", "flatShading",
-    "shininess", "specular", "clearcoat", "intensity", "distance", "decay", "angle", "penumbra", "target",
-    "groundColor", "depthWrite", "vertexColors", "linewidth",
-    # camera (the host camera)
-    "fov", "near", "far", "zoom", "updateProjectionMatrix",
-    # shape / curve
-    "moveTo", "lineTo", "quadraticCurveTo", "bezierCurveTo", "absarc", "getPoints", "getPoint", "holes", "depth",
-    "bevelEnabled", "bevelThickness", "bevelSize", "bevelSegments", "steps", "curveSegments",
-    # arrays / misc
-    "push", "pop", "forEach", "dispose", "radius", "height", "width", "widthSegments", "heightSegments",
-    "radialSegments", "tubularSegments", "segments", "detail", "thetaStart", "thetaLength", "phiStart", "phiLength",
-    "radiusTop", "radiusBottom", "openEnded", "innerRadius", "outerRadius", "tube", "arc", "p", "q",
-    # common three.js scene idioms
-    "userData", "name", "up", "order", "matrixAutoUpdate", "getWorldPosition", "toneMapped", "fog",
-    "attach", "removeFromParent", "getObjectByName", "applyQuaternion", "setFromAxisAngle", "slerp", "premultiply",
-    "addVectors", "subVectors", "multiplyVectors", "divideScalar", "equals", "floor", "round", "ceil", "abs",
-    "setColorAt", "instanceColor", "shadow", "mapSize", "isMesh", "isGroup",
-    "map", "filter", "reduce", "some", "every", "indexOf", "includes", "slice", "splice", "fill", "reverse",
-    "shift", "unshift", "find", "findIndex", "flat", "keys", "values", "entries",
-))
 
-ALLOWED_KEYWORDS = frozenset(("const", "let", "var", "function", "return", "if", "else", "for", "while", "of", "break",
+KEYWORDS = frozenset(("const", "let", "var", "function", "return", "if", "else", "for", "while", "of", "break",
                               "continue", "new", "true", "false", "null", "switch", "case", "default", "typeof"))
 LITERAL_NAMES = frozenset(("undefined", "NaN", "Infinity"))
 REJECT_KEYWORDS = frozenset(("this", "class", "extends", "super", "import", "export", "with", "delete", "yield",
@@ -106,7 +69,12 @@ NG_TEXT = frozenset(("fillText", "strokeText", "measureText", "getContext", "Tex
                      "ImageLoader", "ImageBitmapLoader", "FileLoader", "ObjectLoader", "CubeTextureLoader",
                      "DataTextureLoader", "Loader", "LoadingManager", "Image", "ImageBitmap", "SVGLoader",
                      "OffscreenCanvas", "HTMLCanvasElement", "canvas", "alphaMap", "envMap", "normalMap", "bumpMap", "ShaderMaterial",
-                     "RawShaderMaterial", "onBeforeCompile", "fragmentShader", "vertexShader"))
+                     "RawShaderMaterial", "onBeforeCompile", "fragmentShader", "vertexShader",
+                     # 12/5 19:13 追加: 文字・画像を絵に入れる他の道
+                     "generateShapes", "TextBufferGeometry", "Text", "TextMesh", "SpriteText", "TextSprite", "FontFace",
+                     "fonts", "drawImage", "putImageData", "createImageData", "getImageData", "ImageData",
+                     "createImageBitmap", "Path2D", "createObjectURL", "SVGRenderer", "SVGObject", "HTMLMesh",
+                     "InteractiveGroup", "Lensflare", "LensflareElement", "ImageUtils", "ShapePath"))
 NG_ESCAPE = frozenset(("fetch", "XMLHttpRequest", "WebSocket", "EventSource", "import", "importScripts",
                        "navigator", "location", "window", "globalThis", "self", "top", "parent", "frames",
                        "postMessage", "Worker", "SharedWorker", "ServiceWorker", "eval", "Function", "constructor",
@@ -123,10 +91,27 @@ NG_ESCAPE = frozenset(("fetch", "XMLHttpRequest", "WebSocket", "EventSource", "i
                        "parent", "ownerDocument", "defaultView", "domElement", "contentWindow", "contentDocument",
                        "srcdoc", "getRootNode", "parentNode", "parentElement",
                        "documentElement", "caller", "callee",
-                       "__ix", "Number", "Error", "TypeError", "globalThis"))
+                       "__ix", "Number", "Error", "TypeError", "globalThis",
+                       # 12/5 19:13 追加: ネット・外への口・DOM
+                       "sendBeacon", "fetchLater", "BroadcastChannel", "MessageChannel",
+                       "MessagePort", "RTCPeerConnection", "RTCDataChannel", "WebTransport", "WebSocketStream",
+                       "ServiceWorkerRegistration", "Atomics", "SharedArrayBuffer", "FinalizationRegistry",
+                       "removeEventListener", "hasEventListener", "scrollTo", "scrollBy",
+                       "matchMedia", "getComputedStyle", "getSelection", "customElements",
+                       "MutationObserver", "ResizeObserver", "IntersectionObserver", "PerformanceObserver",
+                       "speechSynthesis", "SpeechSynthesisUtterance", "clipboard", "Notification", "FileReader",
+                       "DOMParser", "XMLSerializer", "Document", "Window",
+                       "AudioContext", "webkitAudioContext", "AudioWorklet", "Audio", "execScript", "AsyncFunction",
+                       "GeneratorFunction", "AsyncGeneratorFunction", "hasOwnProperty", "isPrototypeOf",
+                       "propertyIsEnumerable", "toLocaleString", "toSource", "getOwnPropertyNames",
+                       "getOwnPropertyDescriptor", "getOwnPropertyDescriptors", "getOwnPropertySymbols", "setter",
+                       "__noSuchMethod__"))
 NG_NAMES = NG_TEXT | NG_ESCAPE
-_NG_PATTERNS = (re.compile(r"Loader$"), re.compile(r"Texture"), re.compile(r"^CSS\d?D?"), re.compile(r"^on[A-Z]"),
-                re.compile(r"^__"), re.compile(r"Shader"), re.compile(r"(?i)^html"), re.compile(r"(?i)svg"))
+# 正規表現の NG（ページの index.html にも同じ文字列を持つ。test_page_deny_list_matches_checker が揃っているか見る）
+NG_PATTERN_SRC = ("Loader$", "Texture", "^CSS\\d?D?", "^on[A-Z]", "^__", "Shader", "^Text[A-Z]", "[Ff]ont", "^WebGL",
+                  "^Audio", "^RTC", "^(Async|Generator|AsyncGenerator)?Function$", "^HTML")
+NG_PATTERN_SRC_I = ("^html", "svg", "^fill_?text$", "^stroke_?text$")
+_NG_PATTERNS = tuple(re.compile(x) for x in NG_PATTERN_SRC) + tuple(re.compile(x, re.I) for x in NG_PATTERN_SRC_I)
 
 PUNCT = ("===", "!==", ">>>=", "**=", "<<=", ">>=", ">>>", "...", "?.", "=>", "==", "!=", "<=", ">=", "&&", "||",
          "??", "++", "--", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "**", "<<", ">>",
@@ -309,20 +294,13 @@ def check(src: str) -> Checked:
     stack: list[tuple[str, int, bool]] = []     # (開き括弧, 位置, 整数ガードが要る [ か)
     guards: list[tuple[int, int]] = []
     pairs = {")": "(", "]": "[", "}": "{"}
-    # 1 回目: モデルが自分で付けた名前（変数・オブジェクトの key）。`.名前` で引いてよいものに足す（NG は除く）
-    own: set[str] = set()
-    for k, t in enumerate(toks):
-        if t[0] != "id" or (k and toks[k - 1][1] == "."):
-            continue
-        if t[1] not in ALLOWED_KEYWORDS and t[1] not in HOST_PARAMS and t[1] not in LITERAL_NAMES and not _ng(t[1]):
-            own.add(t[1])
     for k, (kind, text, line, pos) in enumerate(toks):
         prev = toks[k - 1] if k else ("", "", 0, 0)
         nxt = toks[k + 1] if k + 1 < len(toks) else ("", "", 0, 0)
         if kind == "p":
             if text in "([{":
                 # [ の直前が値（名前・) ・ ]）なら [] アクセス。数字の [n] はそのまま、それ以外は整数ガード
-                computed = text == "[" and (prev[0] in ("id", "num", "str") and prev[1] not in ALLOWED_KEYWORDS
+                computed = text == "[" and (prev[0] in ("id", "num", "str") and prev[1] not in KEYWORDS
                                             or prev[1] in (")", "]"))
                 after = toks[k + 2] if k + 2 < len(toks) else ("", "", 0, 0)
                 need = computed and not (nxt[0] == "num" and after[1] == "]")
@@ -344,19 +322,8 @@ def check(src: str) -> Checked:
         if text in REJECT_KEYWORDS:
             raise Reject(f"keyword:{text}@{line}")
         if prev[1] == ".":
+            # NG の名前は上で弾いた。ここまで来た `.名前` / `THREE.名前` / `Math.名前` は通す（NG リスト方式）
             base = toks[k - 2][1] if k >= 2 else ""
-            base2 = toks[k - 4][1] if k >= 4 and toks[k - 3][1] == "." else ""
-            if base == "THREE" and toks[k - 2][0] == "id":
-                if text not in THREE_MEMBERS:
-                    raise Reject(f"not_allowed:THREE.{text}@{line}")
-            elif base == "Math":
-                if text not in MATH_MEMBERS:
-                    raise Reject(f"not_allowed:Math.{text}@{line}")
-            elif base == "MathUtils" and base2 == "THREE":
-                if text not in PROPS:
-                    raise Reject(f"not_allowed:MathUtils.{text}@{line}")
-            elif text not in PROPS and text not in own and base != "userData":
-                raise Reject(f"not_allowed:.{text}@{line}")
             if base in ("THREE", "Math") and nxt[1] in ASSIGN_OPS:
                 raise Reject(f"assign_host@{line}")
             continue
@@ -365,12 +332,9 @@ def check(src: str) -> Checked:
                 seen.add(text)
                 names.append(text)
             continue
-        if text in ALLOWED_KEYWORDS:
-            if text == "new":
-                if not (nxt[1] == "THREE" and k + 3 < len(toks) and toks[k + 2][1] == "."
-                        and toks[k + 3][1] in THREE_MEMBERS):
-                    target = toks[k + 3][1] if k + 3 < len(toks) and nxt[1] == "THREE" else nxt[1]
-                    raise Reject(f"{_ng(target) or 'new_not_three'}@{line}")
+        if text in KEYWORDS:
+            if text == "new" and nxt[0] != "id":      # new (式) / new 1 などは通さない。名前なら、その名前を NG で見る
+                raise Reject(f"new_not_name@{line}")
             continue
         if text in HOST_PARAMS or text in LITERAL_NAMES:
             if text in ("THREE", "Math", "scene", "camera") and nxt[1] in ASSIGN_OPS:

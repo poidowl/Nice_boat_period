@@ -141,6 +141,19 @@ class PageRuntime(unittest.TestCase):
         rgb = frame_rgb(self.work)
         self.assertTrue(any(rgb[i] > 200 for i in range(0, len(rgb), 3)), "the snowman (white) is on the frame")
 
+    def test_deny_list_page_copy_runs_things_the_old_allow_list_lacked(self):
+        # P 12/5 19:13: NG リスト方式。許可リストに無かった three.js（ArrowHelper / GridHelper / Raycaster / Math.cbrt）が
+        # 実ページで動く。NG の名前（Sprite など）はページの写しに入らないので、チェッカーをすり抜けても未定義で落ちる
+        src = ("const g = new THREE.GridHelper(6, 6);\nscene.add(g);\n"
+               "scene.add(new THREE.ArrowHelper(new THREE.Vector3(0, 1, 0), new THREE.Vector3(0, 0, 0), 1.5, 0xff8800));\n"
+               "const r = new THREE.Raycaster();\nr.set(new THREE.Vector3(0, 5, 0), new THREE.Vector3(0, -1, 0));\n"
+               "const k = Math.cbrt(27);\nconst b = new THREE.Mesh(new THREE.BoxGeometry(k, k, k), "
+               "new THREE.MeshStandardMaterial({ color: 0xffffff }));\nscene.add(b);\n"
+               "return function update(t, dt) { b.rotation.y = t; };\n")
+        sig = self.put(src)
+        self.start()
+        self.assertTrue(self.wait(lambda: self.status() == {"sig": sig, "state": "ok", "reason": ""}, 20), self.status())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
