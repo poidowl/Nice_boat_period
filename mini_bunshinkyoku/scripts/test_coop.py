@@ -1,4 +1,5 @@
-"""共同制作（T-46、役割は P 12/5 16:26）のテスト。モデルは偽の返事（台本）。外部への通信なし。
+"""共同制作（T-46、役割は P 12/5 16:26、three.js のコードは P 12/5 17:37）のテスト。モデルは偽の返事（台本）。外部への通信なし。
+モデルのコードはここでは一度も動かさない（字句の検査と、ファイルに書くところまで）。
 
     python3 -m unittest test_coop
 """
@@ -7,7 +8,6 @@ from __future__ import annotations
 import ast
 import json
 import os
-import re
 import sys
 import tempfile
 import unittest
@@ -16,6 +16,7 @@ from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+import coop_code as cc  # noqa: E402
 import manzai_coop as C  # noqa: E402
 import manzai_selfportrait as sp  # noqa: E402
 
@@ -29,39 +30,56 @@ def pc(jab, missing, pick=1):
     return body
 
 
-def mac(comment, add, pick=1, agree=None):
+def mac(comment, lines=(), pick=1, agree=None, mode="EDIT"):
     body = f"COMMENT: {comment}\n"
     if agree is True:
         return body + "AGREE: YES\n"
     if agree is False:
         body += "AGREE: NO\n"
-    if add:
-        body += f"PICK: {pick}\nADD:\n" + "\n".join(add) + "\n"
+    if lines:
+        body += f"PICK: {pick}\n{mode}:\n" + "\n".join(lines) + "\n"
     return body
 
 
 GOAL = [
-    "JAB: Your last piece had no ending, PC.\nTHEME: Burnt Toast\nGOAL: A recipe for burnt toast\n"
-    "DONE WHEN: title, two ingredients, three steps and a warning\nAGREE: YES",
-    "JAB: Mac, 'three ingredients' for toast is greedy.\nTHEME: Burnt Toast\nGOAL: A recipe for burnt toast\n"
-    "DONE WHEN: title, two ingredients, three steps and a warning\nAGREE: NO",
-    "JAB: Fine, but my wording was cleaner.\nTHEME: Burnt Toast\nGOAL: A recipe for burnt toast\n"
-    "DONE WHEN: title, two ingredients, three steps and a warning\nAGREE: YES",
+    "JAB: Your last scene was one lonely cube, PC.\nTHEME: Snowman\nGOAL: A snowman on a snowy hill\n"
+    "DONE WHEN: body, head, carrot nose and the head turns\nTITLE_JA: ゆきだるま\nDONE_JA: 体と頭と鼻、頭が動く\nAGREE: YES",
+    "JAB: Mac, 'snowy hill' with no hill is greedy.\nTHEME: Snowman\nGOAL: A snowman\n"
+    "DONE WHEN: body, head, carrot nose and the head turns\nTITLE_JA: ゆきだるま\nDONE_JA: 体と頭と鼻、頭が動く\nAGREE: NO",
+    "JAB: Fine, but my wording was cleaner.\nTHEME: Snowman\nGOAL: A snowman\n"
+    "DONE WHEN: body, head, carrot nose and the head turns\nTITLE_JA: ゆきだるま\nDONE_JA: 体と頭と鼻、頭が動く\nAGREE: YES",
 ]
-# 5 writing cycles, then PC says NONE and Mac agrees (cycle 6)
+CODE1 = ["// the body first",
+         "const snow = new THREE.MeshStandardMaterial({ color: 0xffffff });",
+         "const body = new THREE.Mesh(new THREE.SphereGeometry(0.8, 32, 20), snow);",
+         "body.position.set(0, -0.3, 0);",
+         "scene.add(body);"]
+HEAD = ["@@ insert after 4",
+        "const head = new THREE.Mesh(new THREE.SphereGeometry(0.5, 32, 20), snow);",
+        "head.position.set(0, 0.85, 0);",
+        "scene.add(head);"]
+BAD = ["@@ insert after 7", "const sign = new THREE.TextGeometry(1);", "scene.add(sign);"]
+NOSE = ["@@ insert after 7",
+        "const nose = new THREE.Mesh(new THREE.ConeGeometry(0.07, 0.4, 16), new THREE.MeshStandardMaterial({ color: 0xff8800 }));",
+        "nose.position.set(0, 0.85, 0.5);",
+        "nose.rotation.x = Math.PI / 2;",
+        "scene.add(nose);"]
+TURN = ["@@ replace 3", "body.position.set(0, -0.4, 0);",
+        "@@ insert after 11", "return function update(t, dt) { head.rotation.y = Math.sin(t) * 0.4; };"]
+# 5 cycles (one rejected edit), then PC says NONE and Mac agrees (cycle 6)
 CYCLES = [
-    (pc("Empty page, Mac? Brave.", ["title", "ingredients", "steps"], 1),
-     mac("Someone has to start, PC.", ["BURNT TOAST"], 1)),
-    (pc("Mac, ALL CAPS title, shouting at bread.", ["ingredients", "steps", "warning"], 1),
-     mac("It's a warning already.", ["Ingredients:", "- 2 slices bread", "- 1 pinch of regret"], 1)),
-    (pc("Mac, 'regret' is not a unit.", ["steps", "warning"], 1),
-     mac("It's a flavour, keep up.", ["Steps:", "1. Insert bread", "2. Set dial to 11"], 1)),
-    (pc("Your numbering skipped step 3 on purpose?", ["step 3", "warning"], 1),
-     mac("I was saving the good part.", ["3. Wait for smoke"], 1)),
-    (pc("The smoke step has no verb, sloppy.", ["warning"], 1),
-     mac("The smoke is the verb.", ["WARNING: the smoke alarm is not a timer"], 1)),
+    (pc("Empty scene, Mac? Very minimal.", ["a body", "a head", "a carrot nose"], 1),
+     mac("Someone has to start, PC.", CODE1, 1, mode="CODE")),
+    (pc("Mac, one ball is a pebble, not a snowman.", ["a head", "a carrot nose", "movement"], 1),
+     mac("Patience, the head is coming.", HEAD, 1)),
+    (pc("Mac, the head floats on nothing.", ["a carrot nose", "movement"], 1),
+     mac("A name sign will explain it.", BAD, 1)),
+    (pc("A sign? It was rejected, and the nose is still missing.", ["a carrot nose", "movement"], 1),
+     mac("Fine, a nose.", NOSE, 1)),
+    (pc("Mac, that nose points at the sky.", ["movement"], 1),
+     mac("It looks up to you.", TURN, 1)),
     (pc("Annoyingly complete, Mac.", None),
-     mac("I'll take that as a compliment.", [], agree=True)),
+     mac("I'll take that as a compliment.", agree=True)),
 ]
 
 
@@ -96,6 +114,11 @@ def flat(cycles):
     return out
 
 
+def module(work):
+    p = cc.module_path(work)
+    return p.read_text() if p.exists() else None
+
+
 class Env:
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -113,109 +136,111 @@ class Env:
 
 
 class Parsing(unittest.TestCase):
-    def test_goal(self):
-        g = C.parse_goal("```\nJAB: a\nTHEME: Toast Poem\nGOAL: write one\nDONE WHEN: has a title\nAGREE: yes\n```")
-        self.assertEqual((g["theme"], g["goal"], g["done_when"], g["agree"]), ("Toast Poem", "write one", "has a title", True))
+    def test_goal_has_japanese_title_and_done(self):
+        g = C.parse_goal("```\n" + GOAL[0] + "\n```")
+        self.assertEqual((g["theme"], g["goal"], g["agree"]), ("Snowman", "A snowman on a snowy hill", True))
+        self.assertEqual((g["title_ja"], g["done_ja"]), ("ゆきだるま", "体と頭と鼻、頭が動く"))
+        self.assertEqual(C.parse_goal("TITLE_JA: 「" + "あ" * 40 + "」")["title_ja"], "あ" * 16)
         self.assertIs(C.parse_goal("AGREE: NO")["agree"], False)
-        self.assertIsNone(C.parse_goal("hello")["agree"])
         self.assertEqual(C.parse_goal("GOAL: 詩を書く write a poem 🙂")["goal"], "write a poem")
 
-    def test_pc_opinion_has_no_add(self):
+    def test_pc_opinion_has_no_code(self):
         r = C.parse_pc(pc("j", ["a", "b", "c"], 2))
         self.assertEqual((r["missing"], r["pick"], r["pick_text"], r["add"], r["none"], r["fumble"]),
                          (["a", "b", "c"], 2, "b", [], False, False))
-        n = C.parse_pc("JAB: ok\nMISSING: NONE\nPICK: 1\nADD:\nstray line that must be ignored")
+        n = C.parse_pc("JAB: ok\nMISSING: NONE\nPICK: 1\nEDIT:\n@@ insert after 1\nfetch(1);")
         self.assertTrue(n["none"])
         self.assertEqual(n["add"], [])
-        r = C.parse_pc("MISSING: a|b|c|d|e\nPICK: 9")
-        self.assertEqual((len(r["missing"]), r["pick"]), (3, 1))
         self.assertTrue(C.parse_pc("blah blah")["fumble"])
-        # NEXT: as a suggestion
-        r = C.parse_pc("JAB: j\nMISSING: a title | a rhyme\nNEXT: 2 a rhyme")
-        self.assertEqual((r["pick"], r["pick_text"]), (2, "a rhyme"))
 
-    def test_mac_write_and_agree(self):
-        r = C.parse_mac("COMMENT: ok\nPICK: 2\nADD:\nGoal: to be done\n  and the end.\n", ["a", "b", "c"])
-        self.assertEqual((r["comment"], r["pick"], r["pick_text"], r["add"], r["agree"], r["fumble"]),
-                         ("ok", 2, "b", ["Goal: to be done", "  and the end."], None, False))
-        # no ADD: header; lines after PICK still count
-        self.assertEqual(C.parse_mac("COMMENT: j\nPICK: 1\nline one\nline two", ["a"])["add"], ["line one", "line two"])
-        yes = C.parse_mac("COMMENT: enough\nAGREE: YES\nPICK: 1\nADD:\nshould not land", ["a"], pc_none=True)
+    def test_mac_edit_code_and_agree(self):
+        r = C.parse_mac(mac("ok", HEAD, 2), ["a", "b", "c"])
+        self.assertEqual((r["comment"], r["pick"], r["pick_text"], r["mode"], r["agree"], r["fumble"]),
+                         ("ok", 2, "b", "edit", None, False))
+        self.assertEqual(r["lines"], HEAD)
+        r = C.parse_mac(mac("ok", CODE1, 1, mode="CODE"), ["a"])
+        self.assertEqual((r["mode"], r["lines"]), ("code", CODE1))
+        # everything after EDIT: is code (a line that looks like a key stays code), END stops it
+        r = C.parse_mac("COMMENT: c\nPICK: 1\nEDIT:\n@@ insert after 0\nconst x = 1;\nPICK: 2\nEND\nstray", ["a", "b"])
+        self.assertEqual(r["lines"], ["@@ insert after 0", "const x = 1;", "PICK: 2"])
+        # a bare hunk with no EDIT: header still counts
+        self.assertEqual(C.parse_mac("COMMENT: j\nPICK: 1\n@@ delete 1", ["a"])["mode"], "edit")
+        yes = C.parse_mac("COMMENT: enough\nAGREE: YES\nPICK: 1\nEDIT:\n@@ delete 1", ["a"], pc_none=True)
         self.assertIs(yes["agree"], True)
-        self.assertEqual(yes["add"], [])
-        no = C.parse_mac("COMMENT: not yet\nAGREE: NO\nPICK: 1\nADD:\nmore line", ["a"], pc_none=True)
-        self.assertIs(no["agree"], False)
-        self.assertEqual(no["add"], ["more line"])
-        # DONE: YES is accepted as agree
-        self.assertIs(C.parse_mac("COMMENT: x\nDONE: YES")["agree"], True)
-        # caps
-        r = C.parse_mac("COMMENT: x\nPICK: 1\nADD:\n" + "\n".join(["z" * 200] * 20), ["a"])
-        self.assertLessEqual(len(r["add"]), C.ADD_MAX_LINES)
-        self.assertTrue(all(len(x) <= C.ADD_MAX_COLS for x in r["add"]))
+        self.assertEqual(yes["lines"], [])
         self.assertTrue(C.parse_mac("COMMENT: x\nAGREE: NO")["fumble"])
         self.assertTrue(C.parse_mac("blah blah")["fumble"])
 
-    def test_text_is_never_executed(self):
-        evil = "__import__('os').system('touch /tmp/coop_pwn')"
-        r = C.parse_mac(f"COMMENT: {evil}\nPICK: 1\nADD:\n{evil}\nexec('1')", ["a"])
-        self.assertIn("__import__", r["add"][0])
-        self.assertFalse(os.path.exists("/tmp/coop_pwn"))
-        tree = ast.parse(Path(C.__file__).read_text())
-        for n in ast.walk(tree):
-            if isinstance(n, ast.Call) and isinstance(n.func, ast.Name):
-                self.assertNotIn(n.func.id, ("exec", "eval", "compile", "__import__", "open_code"))
-            if isinstance(n, (ast.Import, ast.ImportFrom)):
-                names = [a.name for a in n.names] + ([n.module] if isinstance(n, ast.ImportFrom) and n.module else [])
-                for nm in names:
-                    self.assertNotIn(nm.split(".")[0], ("subprocess", "importlib", "pickle", "socket", "ctypes", "marshal"))
+    def test_edit_code_checks_before_anything_lands(self):
+        base = cc.check("\n".join(CODE1)).body
+        ok = C.edit_code(base, C.parse_mac(mac("c", HEAD), ["a"]))
+        self.assertTrue(ok["ok"])
+        self.assertIn("const head", ok["code"])
+        self.assertTrue(ok["summary"].startswith("insert after 4 (+3 -0)"))
+        self.assertEqual(ok["add"][1], "+ " + HEAD[1][:54])
+        for lines, why in ((["@@ insert after 4"] + BAD[1:], "TextGeometry"), (["@@ insert after 4", "fetch(1);"], "fetch"),
+                           (["@@ insert after 4", "scene[k] = 1;"], "computed_access"),
+                           (["@@ replace 9", "x"], "bad_range"), (["@@ insert after 4", "const s = `${1}`;"], "template")):
+            r = C.edit_code(base, C.parse_mac(mac("c", lines), ["a"]))
+            self.assertFalse(r["ok"], lines)
+            self.assertIn(why, r["reason"])
+        self.assertEqual(C.edit_code(base, C.parse_mac("COMMENT: c", ["a"]))["reason"], "no_edit")
+
+    def test_model_code_is_never_executed_by_python(self):
+        for mod in (C, cc):
+            tree = ast.parse(Path(mod.__file__).read_text())
+            for n in ast.walk(tree):
+                if isinstance(n, ast.Call) and isinstance(n.func, ast.Name):
+                    self.assertNotIn(n.func.id, ("exec", "eval", "compile", "__import__", "open_code"))
+                if isinstance(n, (ast.Import, ast.ImportFrom)):
+                    names = [a.name for a in n.names] + ([n.module] if isinstance(n, ast.ImportFrom) and n.module else [])
+                    for nm in names:
+                        self.assertNotIn(nm.split(".")[0],
+                                         ("subprocess", "importlib", "pickle", "socket", "ctypes", "marshal"))
+
+    def test_helper_hands_code_to_the_page_only_as_checked_data(self):
+        src = (Path(C.__file__).parent / "browser_src_helper.py").read_text()
+        self.assertIn("checked_module(raw)", src)
+        self.assertIn('window.applyModule({json.dumps(wrapped, ensure_ascii=True)}', src)
+        self.assertIn("--proxy-server=http://127.0.0.1:9", src)
+        self.assertIn("--host-resolver-rules=MAP * ~NOTFOUND", src)
 
 
 class Rules(unittest.TestCase):
-    def piece(self):
+    def piece(self, code=""):
         p = C.new_piece("maru3")
-        p.update(goal="g", done_when="d", theme="t")
+        p.update(goal="g", done_when="d", theme="t", code=code)
         return p
 
     def pc_res(self, none=False, missing=("m",)):
         return {"jab": "j", "missing": [] if none else list(missing), "none": none, "pick": 0 if none else 1,
                 "pick_text": "" if none else missing[0], "add": [], "fumble": False}
 
-    def mac_res(self, add=("x",), agree=None):
-        return {"comment": "c", "agree": agree, "missing": [], "none": False, "pick": 1 if add else 0,
-                "pick_text": "m" if add else "", "add": [] if agree is True else list(add), "fumble": False}
+    def mac_res(self, code="const a = 1;", agree=None, fumble=False):
+        return {"comment": "c", "agree": agree, "missing": [], "none": False, "pick": 1, "pick_text": "m",
+                "add": [] if agree is True or fumble else ["EDIT new"], "code": None if fumble else code,
+                "fumble": fumble}
 
     def test_complete_only_when_pc_says_none_and_mac_agrees_in_the_same_cycle(self):
         p = self.piece()
         self.assertIsNone(C.apply_cycle(p, self.pc_res(), self.mac_res()))
-        self.assertEqual(p["turns"][-1]["who"], "maru3")
-        self.assertEqual(p["turns"][-1]["add"], ["x"])
-        # PC says NONE, Mac disagrees and keeps writing
-        self.assertIsNone(C.apply_cycle(p, self.pc_res(none=True), self.mac_res(add=("more",), agree=False)))
-        self.assertEqual(p["turns"][-1]["add"], ["more"])
-        self.assertIs(p["turns"][-1]["agree"], False)
-        # same cycle: NONE + YES
-        self.assertEqual(C.apply_cycle(p, self.pc_res(none=True), self.mac_res(add=(), agree=True)), "complete")
+        self.assertEqual(p["code"], "const a = 1;")
+        self.assertIsNone(C.apply_cycle(p, self.pc_res(none=True), self.mac_res(code="const b = 2;", agree=False)))
+        self.assertEqual(p["code"], "const b = 2;")
+        self.assertEqual(C.apply_cycle(p, self.pc_res(none=True), self.mac_res(agree=True)), "complete")
+        self.assertEqual(p["code"], "const b = 2;")
+
+    def test_none_on_an_empty_scene_does_not_count(self):
+        p = self.piece()
+        self.assertIsNone(C.apply_cycle(p, self.pc_res(none=True), self.mac_res(code=None, agree=True)))
+        self.assertFalse(p["turns"][-1]["none"])
+
+    def test_a_fumble_changes_nothing(self):
+        p = self.piece("const a = 1;")
+        C.apply_cycle(p, self.pc_res(), self.mac_res(fumble=True))
+        self.assertEqual(p["code"], "const a = 1;")
+        self.assertTrue(p["turns"][-1]["fumble"])
         self.assertEqual(p["turns"][-1]["add"], [])
-
-    def test_none_on_an_empty_work_does_not_count(self):
-        p = self.piece()
-        self.assertIsNone(C.apply_cycle(p, self.pc_res(none=True), self.mac_res(add=(), agree=True)))
-        self.assertNotEqual(p["turns"][-1].get("none") and "complete", "complete")
-        # apply_cycle returns None (not complete) because the work was empty
-        p2 = self.piece()
-        self.assertIsNone(C.apply_cycle(p2, self.pc_res(none=True), self.mac_res(add=(), agree=True)))
-        # after a real add, NONE+YES completes
-        p3 = self.piece()
-        C.apply_cycle(p3, self.pc_res(), self.mac_res())
-        self.assertEqual(C.apply_cycle(p3, self.pc_res(none=True), self.mac_res(add=(), agree=True)), "complete")
-
-    def test_pc_never_writes_even_if_apply_turn_is_called_as_pc(self):
-        p = self.piece()
-        C.apply_turn(p, "robo", {**self.pc_res(), "add": ["PC MUST NOT WRITE"]})
-        self.assertEqual(C.work_lines(p), [])
-        C.apply_turn(p, "maru3", self.mac_res())
-        self.assertEqual(C.work_lines(p), ["x"])
-        self.assertTrue(all(t["who"] == "maru3" for t in p["turns"]))
 
     def test_cycle_cap_closes_the_piece(self):
         p = self.piece()
@@ -223,247 +248,198 @@ class Rules(unittest.TestCase):
         for _ in range(C.MAX_TURNS):
             out = C.apply_cycle(p, self.pc_res(), self.mac_res())
         self.assertEqual(out, "cap")
-        self.assertEqual(p["turn"], C.MAX_TURNS)
-
-    def test_work_size_is_capped(self):
-        p = self.piece()
-        for _ in range(40):
-            C.apply_cycle(p, self.pc_res(), self.mac_res(add=["q" * 69] * 8))
-        self.assertLessEqual(len(C.work_text(p)), C.WORK_MAX_CHARS)
 
 
 class Context(unittest.TestCase):
-    def grown(self, cycles):
+    def big_code(self):
+        lines, i = [], 0
+        while len("\n".join(lines)) < cc.MAX_BYTES - 260:
+            lines.append(f"const box{i} = new THREE.Mesh(new THREE.BoxGeometry(0.3, 0.3, 0.3), mat);")
+            lines.append(f"box{i}.position.set({i % 7 - 3}, {i % 5 * 0.4}, 0); scene.add(box{i});")
+            i += 1
+        body = "const mat = new THREE.MeshStandardMaterial({ color: 0x4488ff });\n" + "\n".join(lines)
+        return cc.check(body).body
+
+    def test_pc_prompt_fits_its_4k_slot_with_the_biggest_code(self):
+        code = self.big_code()
+        self.assertGreater(len(code), cc.MAX_BYTES - 300)
         p = C.new_piece("maru3")
-        p.update(goal="A long saga in many chapters", done_when="ten chapters and an epilogue", theme="Saga")
-        for i in range(cycles):
-            C.apply_cycle(p,
-                          {"jab": "j", "missing": ["more"], "none": False, "pick": 1, "pick_text": "more",
-                           "add": [], "fumble": False},
-                          {"comment": "c", "agree": None, "pick": 1, "pick_text": "more",
-                           "add": [f"Chapter {i + 1}: " + "word " * 11] + [f"line {i}-{k} some padding text here and a bit more words" for k in range(7)],
-                           "fumble": False})
-        return p
+        p.update(goal="A city of many boxes", done_when="at least forty boxes in rows and a moving light", theme="City",
+                 code=code, turns=[{"t": 1, "add": ["EDIT insert after 3 (+12 -0)"] + ["+ " + "x" * 52] * 4}])
+        size = len(C.pc_system()) + len(C.pc_user(p, "NOTE: in the browser this code did NOT run: x. Fix that first."))
+        self.assertLess(size / 3 + C.PC_TOKENS, 3500, size)
 
-    def test_pc_prompt_fits_its_4k_slot_even_for_a_long_work(self):
-        for n in (0, 1, 4, 7):
-            p = self.grown(n)
-            size = len(C.pc_system()) + len(C.pc_user(p))
-            self.assertLess(size / 3 + C.PC_TOKENS, 3500, (n, size))
-            size_m = len(C.mac_system()) + len(C.mac_user(p, {"jab": "j", "missing": ["more"], "none": False, "pick": 1, "pick_text": "more"}))
-            self.assertLess(size_m / 3 + C.MAC_TOKENS, 8000, (n, size_m))
+    def test_pc_gets_compact_code_and_mac_gets_numbered_code(self):
+        p = C.new_piece("maru3")
+        p.update(goal="g", done_when="d", code="if (1) {\n    scene.add(a);\n}")
+        self.assertIn("\nif (1) {\nscene.add(a);\n}\n", C.pc_user(p))
+        self.assertIn("  2|     scene.add(a);", C.mac_user(p, {"missing": ["x"], "pick": 1, "pick_text": "x"}))
+        self.assertIn("Start with CODE:", C.mac_user(C.new_piece("maru3") | {"goal": "g", "done_when": "d"}, {}))
 
-    def test_pc_gets_an_outline_and_the_tail_but_mac_gets_everything(self):
-        p = self.grown(8)
-        full = C.work_text(p)
-        self.assertGreater(len(full), C.PC_FULL)
-        pcv, macv = C.work_view(p, True), C.work_view(p, False)
-        self.assertEqual(macv, full)          # under MAC_FULL, Mac sees every line including the last add
-        self.assertIn("summarised", pcv)
-        self.assertIn("#1 Chapter 1", pcv)
-        # last add is attached separately for PC, so the window is earlier cycles
-        self.assertLess(len(pcv), C.PC_FULL + 200)
+    def test_contract_is_in_the_mac_prompt(self):
+        s = C.mac_system()
+        for w in ("build(THREE, scene, camera, Math)", "return function update(t, dt)", "no fonts", "'#rrggbb'",
+                  "@@ replace", "a[i] with a variable index"):
+            self.assertIn(w, s)
 
-    def test_short_work_is_given_whole_to_both(self):
-        p = self.grown(2)
-        # PC's work_view drops the last add (attached separately); Mac's includes it
-        self.assertEqual(C.work_view(p, False), C.work_text(p))
-        earlier = "\n".join(p["turns"][0]["add"])
-        self.assertEqual(C.work_view(p, True), earlier)
+    def test_browser_note_only_for_this_code(self):
+        with tempfile.TemporaryDirectory() as td:
+            code = cc.check("\n".join(CODE1)).body
+            self.assertEqual(C.browser_note(td, code), "")
+            cc.status_path(td).parent.mkdir(parents=True)
+            cc.status_path(td).write_text(json.dumps({"sig": cc.sig_of(code + "\n"), "state": "dropped",
+                                                      "reason": "update_slow"}))
+            self.assertIn("too slow", C.browser_note(td, code))
+            self.assertEqual(C.browser_note(td, code + "\nscene.add(body);"), "")
 
 
 class Lifecycle(Env, unittest.TestCase):
     def test_goal_then_cycles_then_complete_then_next_goal(self):
-        sc = Script(GOAL + flat(CYCLES) + [GOAL[0]])
+        sc = Script(GOAL + flat(CYCLES))
         subj, st = self.take(sc)
-        self.assertEqual((st["result"], st["phase"], st["ok"]), ("goal", "goal", True))
+        self.assertEqual(st["result"], "goal")
         s = C.load_state(self.work)
-        self.assertEqual(s["phase"], "build")
-        self.assertEqual(s["piece"]["done_when"], "title, two ingredients, three steps and a warning")
-        self.assertEqual(s["next_actor"], "robo")
-        self.assertEqual(subj.outcome["result"], "goal")
-        # each build take is one cycle: 5 writes + 1 agree = 6 takes
-        results = []
-        for _ in range(6):
+        self.assertEqual((s["phase"], s["piece"]["title_ja"], s["piece"]["done_ja"]),
+                         ("build", "ゆきだるま", "体と頭と鼻、頭が動く"))
+        self.assertIsNone(module(self.work), "nothing to show before Mac's first edit")
+        seen = []
+        for i in range(6):
             subj, st = self.take(sc)
-            results.append(st["result"])
-        self.assertEqual(results, ["turns"] * 5 + ["complete"])
-        done = C.load_state(self.work)
-        self.assertEqual(done["phase"], "goal")
-        self.assertEqual(done["n"], 1)
-        self.assertEqual(done["piece"]["first"], "robo")
-        self.assertEqual(done["finished"][0]["result"], "complete")
-        self.assertEqual(done["finished"][0]["turns"], 6)
-        # only Mac's lines are in the work
-        arch = sorted((self.work / "coop_build" / "archive").glob("*.json"))
-        self.assertEqual(len(arch), 1)
-        rec = json.loads(arch[0].read_text())
-        self.assertEqual(rec["result"], "complete")
-        self.assertEqual(len(rec["turns"]), 6)
-        self.assertTrue(all(t["who"] == "maru3" for t in rec["turns"]))
-        txt = arch[0].with_suffix(".txt").read_text()
-        self.assertIn("WARNING: the smoke alarm", txt)
-        self.assertIn("BURNT TOAST", txt)
-        self.assertNotIn("Empty page", txt)          # PC jab is not part of the work
-        # next goal: the other one proposes, prompt mentions the previous piece
-        sc2 = Script([GOAL[0].replace("Burnt Toast", "Bad Poem")])
-        subj, st = self.take(sc2)
-        self.assertIn("Burnt Toast", sc2.calls[0]["system"])
-        self.assertIn("PC", sc2.calls[0]["system"].split("\n")[0].split("Your partner")[0])
+            seen.append(module(self.work))
+            if i == 0:
+                self.assertEqual(seen[-1], cc.check("\n".join(CODE1)).body + "\n")
+                self.assertNotIn("the body first", seen[-1], "comments are stripped")
+        self.assertEqual(st["result"], "complete")
+        self.assertEqual(seen[2], seen[1], "the rejected TextGeometry edit changed nothing")
+        self.assertNotIn("TextGeometry", seen[3])
+        self.assertIn("return function update", seen[4])
+        s = C.load_state(self.work)
+        self.assertEqual((s["n"], s["phase"], s["piece"]["first"], s["next_actor"]), (1, "goal", "robo", "robo"))
+        self.assertEqual(s["last_code"] + "\n", seen[4])
+        arch = sorted((self.work / "coop_build" / "archive").glob("*"))
+        self.assertEqual([a.suffix for a in arch], [".js", ".json", ".txt"])
+        rec = json.loads(arch[1].read_text())
+        self.assertEqual((rec["title_ja"], rec["result"]), ("ゆきだるま", "complete"))
+        self.assertTrue(rec["turns"][2]["fumble"])
+        self.assertIn("TextGeometry", rec["turns"][2]["reason"])
+        self.assertEqual(arch[0].read_text(), seen[4])
+        # the finished picture stays up during the next goal talk
+        self.take(Script(GOAL[:2]), key="robo")
+        self.assertEqual(module(self.work), seen[4])
+
+    def test_left_column_has_goal_on_top_then_this_turn(self):
+        sc = Script(GOAL + flat(CYCLES[:2]))
+        self.take(sc)
+        self.take(sc)
+        subj, st = self.take(sc)
+        ev = [e for e in events(self.work) if e.get("seg") == st["seg"]]
+        resets = [i for i, e in enumerate(ev) if e["t"] == "reset" and e.get("code")]
+        mac_part = [e["text"] for e in ev[resets[-1] + 1:] if e["t"] == "line" and not e.get("card")]
+        self.assertTrue(mac_part[0].startswith("# GOAL: A snowman"))
+        self.assertTrue(mac_part[1].startswith("# DONE: body, head"))
+        self.assertIn("# NEED:", mac_part)
+        self.assertIn("# >> 1. a head", mac_part)
+        self.assertIn("# cycle 2: Mac edits", mac_part)
+        self.assertIn("# COMMENT: Patience, the head is coming.", mac_part)
+        self.assertIn("# @@ insert after 4", mac_part)
+        self.assertIn("# EDIT: insert after 4 (+3 -0)", mac_part)
+        pc_part = [e["text"] for e in ev[resets[-2] + 1:resets[-1]] if e["t"] == "line" and not e.get("card")]
+        self.assertTrue(pc_part[0].startswith("# GOAL:"))
+        self.assertIn("# JAB: Mac, one ball is a pebble, not a snowman.", pc_part)
+        for e in ev:
+            if e["t"] == "line":
+                self.assertTrue(e["text"].isascii(), e["text"])
+                self.assertNotIn("//", e["text"])
+        card = [e["text"] for e in ev if e["t"] == "line" and e.get("card")]
+        self.assertIn("-- scene (from the code) --", card)
+        self.assertIn("| sphere x2", card)
+
+    def test_rejected_edit_is_shown_and_counts_as_a_fumble(self):
+        sc = Script(GOAL + flat(CYCLES[:3]))
+        for _ in range(4):
+            subj, st = self.take(sc)
+        texts = [e["text"] for e in events(self.work) if e.get("seg") == st["seg"] and e["t"] == "line"]
+        self.assertTrue(any(t.startswith("!! edit rejected: ng_text:TextGeometry") for t in texts), texts)
+        self.assertTrue(C.load_state(self.work)["piece"]["turns"][-1]["fumble"])
 
     def test_requests_go_to_each_machines_own_slot_and_pc_stays_short(self):
         sc = Script(GOAL + flat(CYCLES[:1]))
         self.take(sc)
         self.take(sc)
-        # last two calls of the build take: PC then Mac
-        build = sc.calls[-2:]
-        self.assertEqual(build[0]["url"], "http://pc:8080/v1")
-        self.assertEqual(build[0]["slot"], sp.DRAW_SLOT["robo"])
-        self.assertLessEqual(build[0]["max"], 100)
-        self.assertEqual(build[1]["url"], "http://mac:8090/v1")
-        self.assertEqual(build[1]["slot"], sp.DRAW_SLOT["maru3"])
-        self.assertLessEqual(build[1]["max"], 400)
-        self.assertIn("YOU DO NOT WRITE THE WORK", build[0]["system"])
-        self.assertIn("only one who writes", build[1]["system"])
-        self.assertTrue(all(c["max"] <= 400 for c in sc.calls))
+        pc_call, mac_call = sc.calls[-2], sc.calls[-1]
+        self.assertEqual((pc_call["url"], pc_call["slot"], pc_call["max"]), (BRAINS["robo"][0], sp.DRAW_SLOT["robo"], C.PC_TOKENS))
+        self.assertEqual((mac_call["url"], mac_call["slot"], mac_call["max"]), (BRAINS["maru3"][0], sp.DRAW_SLOT["maru3"], C.MAC_TOKENS))
 
-    def test_events_split_left_by_speaker_and_card_has_the_work(self):
-        sc = Script(GOAL + flat(CYCLES[:1]))
-        self.take(sc)
-        self.take(sc)
-        evs = events(self.work)
-        self.assertEqual([e for e in evs if e["t"] == "start"][0]["fmt"], "coop")
-        self.assertEqual([e for e in evs if e["t"] == "start"][0]["label_ja"], "ふたりのものづくり")
-        # the build take is the second start..end
-        ends = [i for i, e in enumerate(evs) if e["t"] == "end"]
-        build = evs[ends[0] + 1:]
-        code = [e for e in build if e["t"] == "line" and not e.get("card")]
-        card = [e for e in build if e.get("card") and e["t"] == "line"]
-        resets = [e for e in build if e["t"] == "reset" and e.get("code")]
-        self.assertGreaterEqual(len(resets), 2)                       # once for PC, once for Mac
-        # after the last code reset, left column is Mac only
-        last_reset = max(i for i, e in enumerate(build) if e["t"] == "reset" and e.get("code"))
-        mac_left = [e["text"] for e in build[last_reset:] if e["t"] == "line" and not e.get("card")]
-        self.assertTrue(any(t.startswith("# COMMENT:") for t in mac_left))
-        self.assertTrue(any(t == "BURNT TOAST" for t in mac_left))
-        self.assertFalse(any(t.startswith("# JAB:") for t in mac_left))
-        # PC's jab was on the left earlier in the take
-        earlier = [e["text"] for e in build[:last_reset] if e["t"] == "line" and not e.get("card")]
-        self.assertTrue(any(t.startswith("# JAB:") for t in earlier))
-        self.assertTrue(any(t.startswith("# MISSING 1.") for t in earlier))
-        # card: goal + missing + work, never the jab
-        last_card = [e["text"] for e in card][-C.CARD_ROWS:]
-        self.assertTrue(any(t.startswith("# GOAL:") for t in last_card))
-        self.assertTrue(any(t.startswith(">>") or t.startswith("| ") for t in last_card))
-        self.assertFalse(any("JAB" in e["text"] for e in card))
-        self.assertTrue(all(len(e["text"]) <= C.CARD_COLS for e in card))
-        self.assertTrue(all(e["text"].isascii() for e in evs if "text" in e))
+    def test_mc_summary_comes_from_the_code(self):
+        sc = Script(GOAL + flat(CYCLES[:2]))
+        for _ in range(3):
+            self.take(sc)
+        info = C.snapshot(self.work)
+        self.assertEqual(info["summary_ja"], "コードには球2つ")
+        text, kind = sp.mc_start(sp.Subject.coop("robo", info), {"maru3": "Mac", "robo": "PC"})
+        self.assertEqual(kind, "llm")
+        self.assertIn("いま作っているのは「ゆきだるま」", text)
+        self.assertIn("完成の条件は、体と頭と鼻、頭が動く", text)
+        self.assertIn("いまの様子は、コードには球2つ", text)
 
-    def test_cycle_cap_is_closed_by_the_mc(self):
-        one = (pc("j", ["more"], 1), mac("ok", [f"line"], 1))
-        sc = Script(GOAL + flat([one] * (C.MAX_TURNS + 2)))
+    def test_cap_is_closed_by_the_mc(self):
+        cyc = [(pc("again", ["more"]), mac("ok", ["@@ insert after 0", f"const k{i} = 1;"] if i else CODE1, mode="EDIT" if i else "CODE"))
+               for i in range(C.MAX_TURNS)]
+        sc = Script(GOAL + flat(cyc))
         self.take(sc)
-        res = []
         for _ in range(C.MAX_TURNS):
             subj, st = self.take(sc)
-            res.append(st["result"])
-        self.assertEqual(res[-1], "cap")
-        self.assertEqual([x for x in res if x == "cap"], ["cap"])
-        self.assertEqual(json.loads(next((self.work / "coop_build" / "archive").glob("*.json")).read_text())["result"], "cap")
-        text, kind = sp.mc_end({"subject": subj, "ok": True}, {"maru3": "Mac", "robo": "PC"})
-        self.assertIn("締めます", text)
-        self.assertIn("8回", text)
-        self.assertEqual(kind, "llm")
+        self.assertEqual(st["result"], "cap")
+        self.assertIn("8回に来たので", sp.mc_end({"subject": subj, "ok": True}, {"maru3": "Mac", "robo": "PC"})[0])
 
-    def test_mac_can_refuse_a_none_and_keep_writing(self):
-        refuse = (pc("Looks done to me.", None),
-                  mac("No, it still needs a warning.", ["WARNING: hot"], 1, agree=False))
-        then = (pc("Fine, now it is done.", None),
-                mac("Agreed.", [], agree=True))
-        sc = Script(GOAL + flat([CYCLES[0], refuse, then]))
+    def test_network_error_keeps_finished_cycles(self):
+        sc = Script(GOAL + flat(CYCLES[:1]) + [urllib.error.URLError("down")])
         self.take(sc)
-        self.take(sc)          # first add
-        subj, st = self.take(sc)
-        self.assertEqual(st["result"], "turns")
-        s = C.load_state(self.work)
-        self.assertIn("WARNING: hot", C.work_text(s["piece"]))
-        self.assertIs(s["piece"]["turns"][-1]["agree"], False)
-        subj, st = self.take(sc)
-        self.assertEqual(st["result"], "complete")
-
-    def test_goal_that_never_gets_fields_is_not_stuck(self):
-        sc = Script(["I do not follow the format"] * 3)
-        subj, st = self.take(sc)
-        self.assertEqual(st["result"], "goal_fail")
-        self.assertEqual(C.load_state(self.work)["phase"], "goal")
-
-    def test_network_error_keeps_finished_cycles_and_does_not_count_the_failed_one(self):
-        # error on Mac's call after PC already spoke
-        sc = Script(GOAL + [CYCLES[0][0], urllib.error.URLError("down")])
         self.take(sc)
+        before = module(self.work)
         subj, st = self.take(sc)
         self.assertFalse(st["ok"])
-        s = C.load_state(self.work)
-        self.assertEqual(s["piece"]["turn"], 0)
-        self.assertEqual(st["result"], "stopped")
-
-    def test_fumbled_cycle_counts_toward_the_cap_but_adds_nothing(self):
-        sc = Script(GOAL + ["gibberish", "also gibberish", *flat([CYCLES[1]])])
-        self.take(sc)
-        self.take(sc)          # fumble cycle
-        s = C.load_state(self.work)
-        self.assertEqual(s["piece"]["turn"], 1)
-        self.assertTrue(s["piece"]["turns"][0]["fumble"])
-        self.assertEqual(s["piece"]["turns"][0]["add"], [])
-        self.take(sc)
-        s = C.load_state(self.work)
-        self.assertEqual(s["piece"]["turn"], 2)
-        self.assertIn("Ingredients:", C.work_text(s["piece"]))
-
-    def test_state_survives_a_restart(self):
-        self.take(Script(GOAL + flat(CYCLES[:1])))
-        self.take(Script(flat(CYCLES[:1])))
-        first = C.load_state(self.work)
-        again = C.load_state(self.work)
-        self.assertEqual(first, again)
-        self.assertEqual(first["piece"]["turn"], 1)
-        self.assertEqual(C.snapshot(self.work)["turn"], 1)
-        self.assertEqual(C.snapshot(self.work)["cap"], 8)
+        self.assertEqual(C.load_state(self.work)["piece"]["turn"], 1)
+        self.assertEqual(module(self.work), before)
 
 
 class Fuse(Env, unittest.TestCase):
-    def test_a_take_the_fuse_stopped_is_rolled_back_at_the_next_take(self):
-        sc = Script(GOAL + flat(CYCLES[:3]))
+    def test_a_take_the_fuse_stopped_is_rolled_back_with_its_code(self):
+        sc = Script(GOAL + flat(CYCLES[:2]))
         self.take(sc)
-        subj, st = self.take(sc)
-        before = C.load_state(self.work)
-        self.assertEqual(before["piece"]["turn"], 1)
-        seg = before["last_seg"]
-        (self.work / "selfportrait").mkdir(exist_ok=True)
+        self.take(sc)
+        first = module(self.work)
+        self.take(sc)
+        self.assertIn("const head", module(self.work))
+        seg = C.load_state(self.work)["last_seg"]
         (self.work / "selfportrait" / "blocked.jsonl").write_text(json.dumps({"seg": seg, "reason": "x"}) + "\n")
         subj, st = self.take(Script(flat([CYCLES[1]])))
         self.assertTrue(st["rolled_back"])
-        after = C.load_state(self.work)
-        self.assertEqual(after["piece"]["turn"], 1)
-        self.assertNotEqual(after["last_seg"], seg)
-        self.assertEqual(after["piece"]["turns"][0]["add"][0], "Ingredients:")
+        s = C.load_state(self.work)
+        self.assertEqual(s["piece"]["turn"], 2)          # rolled back to 1, then this take ran cycle 2 again
+
+    def test_rollback_restores_the_module_file_before_anything_else(self):
+        sc = Script(GOAL + flat(CYCLES[:2]))
+        for _ in range(3):
+            self.take(sc)
+        seg = C.load_state(self.work)["last_seg"]
+        (self.work / "selfportrait" / "blocked.jsonl").write_text(json.dumps({"seg": seg}) + "\n")
+        first_code = cc.check("\n".join(CODE1)).body + "\n"
+        subj, st = self.take(Script([urllib.error.URLError("down")]))   # roll back, then the PC call fails
+        self.assertTrue(st["rolled_back"])
+        self.assertEqual(module(self.work), first_code)
 
     def test_a_tripped_completion_is_unarchived(self):
         sc = Script(GOAL + flat(CYCLES))
-        self.take(sc)
-        for _ in range(6):
+        for _ in range(7):
             self.take(sc)
-        self.assertEqual(len(list((self.work / "coop_build" / "archive").glob("*.json"))), 1)
+        self.assertEqual(len(list((self.work / "coop_build" / "archive").glob("*.js"))), 1)
         seg = C.load_state(self.work)["last_seg"]
         (self.work / "selfportrait" / "blocked.jsonl").write_text(json.dumps({"seg": seg}) + "\n")
-        # after rollback the piece is mid-build again (5 writes, waiting for the NONE+YES cycle)
-        subj, st = self.take(Script(flat([CYCLES[-1]])))
+        subj, st = self.take(Script([urllib.error.URLError("down")]))
         self.assertTrue(st["rolled_back"])
-        s = C.load_state(self.work)
-        self.assertEqual(s["n"], 1 if st["result"] == "complete" else 0)
-        if st["result"] == "complete":
-            # rolled back the tripped archive, then completed again in this take
-            self.assertEqual(len(list((self.work / "coop_build" / "archive").glob("*.json"))), 1)
+        self.assertEqual(list((self.work / "coop_build" / "archive").glob("*")), [])
+        self.assertEqual(C.load_state(self.work)["phase"], "build")
 
     def test_other_segs_do_not_roll_back(self):
         self.take(Script(GOAL))
@@ -531,37 +507,35 @@ class Rotation(unittest.TestCase):
 class Mc(unittest.TestCase):
     NAMES = {"maru3": "Mac", "robo": "PC"}
 
-    def test_start_lines_are_fixed_japanese_and_announce_the_take_number(self):
+    def test_start_lines(self):
         a = sp.mc_start(sp.Subject.coop("maru3", {"phase": "goal", "n": 0, "step": 1}), self.NAMES)
         self.assertEqual(a[1], "mc")
         self.assertIn("共同制作、第1回", a[0])
         b = sp.mc_start(sp.Subject.coop("robo", {"phase": "build", "n": 0, "step": 3}), self.NAMES)
         self.assertEqual(b[1], "mc")
         self.assertIn("共同制作、第3回", b[0])
-        self.assertIn("PCが", b[0])
-        self.assertIn("Macが", b[0])
-        self.assertIn("足りんもの", b[0])
-        self.assertNotIn("Toast", a[0] + b[0])
+        self.assertIn("まだ何もありません", b[0])
+        c = sp.mc_start(sp.Subject.coop("robo", {"phase": "build", "step": 4, "title_ja": "ゆきだるま",
+                                                  "done_ja": "鼻がある", "summary_ja": "コードには球2つ"}), self.NAMES)
+        self.assertEqual(c[1], "llm")
+        self.assertIn("「ゆきだるま」", c[0])
 
     def test_end_lines(self):
-        def end(result, ok=True, theme="Burnt Toast", turn=4):
+        def end(result, ok=True, theme="Snowman", turn=4, **kw):
             s = sp.Subject.coop("maru3", {})
-            s.outcome = {"result": result, "theme": theme, "turn": turn}
+            s.outcome = {"result": result, "theme": theme, "turn": turn, **kw}
             return sp.mc_end({"subject": s, "ok": ok}, self.NAMES)
-        t, k = end("goal")
-        self.assertIn("Burnt Toast", t)
+        t, k = end("goal", title_ja="ゆきだるま", done_ja="鼻がある")
+        self.assertIn("「ゆきだるま」", t)
+        self.assertIn("鼻がある", t)
         self.assertEqual(k, "llm")
-        t, k = end("complete")
-        self.assertIn("完成", t)
-        self.assertIn("PCが足りんもの、なし", t)
-        self.assertIn("Macも同意", t)
-        self.assertIn("次のお題", t)
+        t, k = end("goal")
+        self.assertIn("Snowman", t)
+        t, k = end("complete", summary_ja="コードには球3つ")
+        for w in ("完成", "PCが足りんもの、なし", "Macも同意", "次のお題", "球3つ"):
+            self.assertIn(w, t)
         self.assertEqual(k, "llm")
         t, k = end("turns")
-        self.assertEqual(k, "mc")
-        self.assertIn("回", t)
-        self.assertNotIn("Burnt", t)
-        t, k = end("goal_fail")
         self.assertEqual(k, "mc")
         t, k = end(None, ok=False)
         self.assertIn("止まって", t)
@@ -570,34 +544,36 @@ class Mc(unittest.TestCase):
         s = sp.Subject.coop("maru3", {})
         self.assertEqual(s.label_ja(), "ふたりのものづくり")
         self.assertTrue(sp.glyph_covered(s.label_ja()))
-        self.assertTrue(s.is_text)
         self.assertTrue(s.label_en().isascii())
 
     def test_board_context_mentions_the_roles(self):
         b = sp.LiveBoard()
-        s = sp.Subject.coop("maru3", {"goal": "A recipe for burnt toast"})
+        s = sp.Subject.coop("maru3", {"goal": "A snowman"})
         b.begin(s)
-        b.add_line("# JAB: Mac, ALL CAPS title, shouting at bread.")
+        b.add_line("# JAB: Mac, that nose points at the sky.")
         ctx = b.context_en("robo")
-        self.assertIn("TOGETHER", ctx)
-        self.assertIn("burnt toast", ctx)
-        self.assertIn("only Mac writes", ctx)
-        self.assertIn("never the person", ctx)
+        for w in ("TOGETHER", "A snowman", "only Mac writes", "never the person", "three.js"):
+            self.assertIn(w, ctx)
 
 
 class Card(unittest.TestCase):
     def test_card_fits_the_card(self):
         p = C.new_piece("maru3")
-        p.update(goal="g" * 90, done_when="word " * 40, theme="t")
-        for _ in range(8):
-            C.apply_cycle(p,
-                          {"jab": "j", "missing": ["a"], "none": False, "pick": 1, "pick_text": "a", "add": [], "fumble": False},
-                          {"comment": "c", "agree": None, "pick": 1, "pick_text": "a", "add": ["w" * 69, "second"], "fumble": False})
-        rows = C.card_rows(p, "cycle 8/8 Mac writes", [(">>", "1. one"), ("  ", "2. two"), ("  ", "3. three")])
+        p.update(goal="g" * 90, done_when="word " * 40, theme="t",
+                 code=Context().big_code())
+        rows = C.card_rows(p, "cycle 8/8 Mac edits", [(">>", "1. one"), ("  ", "2. two"), ("  ", "3. three")])
         self.assertLessEqual(len(rows), C.CARD_ROWS)
-        self.assertTrue(all(len(r) <= C.CARD_COLS for r in rows))
+        self.assertTrue(all(len(r) <= C.CARD_COLS and r.isascii() for r in rows))
         self.assertTrue(rows[0].startswith("# GOAL:"))
-        self.assertTrue(any(r.startswith("| ") for r in rows))
+        self.assertIn("| box x", "\n".join(rows))
+
+    def test_head_rows(self):
+        p = C.new_piece("maru3")
+        p.update(goal="A snowman on a hill " * 3, done_when="body head nose " * 4)
+        rows = C.head_rows(p, [(">>", "1. a nose"), ("  ", "2. a hat")])
+        self.assertEqual(rows[-1], "#" + "-" * 30)
+        self.assertTrue(all(len(r) <= C.HEAD_COLS + 6 for r in rows))
+        self.assertIn("# >> 1. a nose", rows)
 
 
 if __name__ == "__main__":

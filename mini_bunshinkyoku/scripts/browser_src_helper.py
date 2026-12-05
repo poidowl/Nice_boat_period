@@ -35,6 +35,12 @@ import time
 from pathlib import Path
 from typing import Any
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+try:  # the co-op transcription checker (the same one the coop writer uses); missing = co-op modules disabled
+    import coop_code as _coop_code
+except Exception:  # pragma: no cover
+    _coop_code = None
+
 CARD_W = 390
 CARD_H = 338
 RGB_BYTES = CARD_W * CARD_H * 3  # 395,460
@@ -285,6 +291,85 @@ def validate_scene_bytes(raw: bytes) -> dict[str, Any]:
 
     out["objects"] = objs_out
     return out
+
+
+# ---------------------------------------------------------------------------
+# Co-op module (model-written three.js, already checked; checked again here)
+# ---------------------------------------------------------------------------
+
+MODULE_FILE = "coop_module.js"
+MODULE_GOOD = "coop_module.good.js"
+MODULE_TRIAL = "coop_module.trial"
+MODULE_BAD = "coop_module.bad"
+MODULE_STATUS = "module_status.json"
+MODULE_HANG_S = 2.5     # no frame for this long while a new module is on trial = hang -> rebuild Chrome
+MODULE_TRIAL_S = 3.0    # frames kept coming this long after a new module = it is good
+
+
+def write_text_atomic(path: Path, text: str) -> None:
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def checked_module(raw: bytes) -> tuple[str, str]:
+    """-> (wrapped source for the page, sig). Raises ValueError if the checker refuses or is missing."""
+    if _coop_code is None:
+        raise ValueError("checker_unavailable")
+    try:
+        body = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError("invalid_utf8") from exc
+    try:
+        chk = _coop_code.check(body)
+    except _coop_code.Reject as exc:
+        raise ValueError(f"rejected:{exc}") from None
+    return chk.wrapped(), _coop_code.sig_of(body)
+
+
+def _bad_list(browser_dir: Path) -> list[str]:
+    try:
+        return [ln.strip() for ln in (browser_dir / MODULE_BAD).read_text().splitlines() if ln.strip()]
+    except OSError:
+        return []
+
+
+def bad_sigs(browser_dir: Path) -> set[str]:
+    return set(_bad_list(browser_dir))
+
+
+def mark_bad(browser_dir: Path, sig: str) -> None:
+    if not sig:
+        return
+    sigs = [s for s in _bad_list(browser_dir) if s != sig][-49:] + [sig]
+    try:
+        write_text_atomic(browser_dir / MODULE_BAD, "\n".join(sigs) + "\n")
+    except OSError:
+        pass
+
+
+def write_module_status(browser_dir: Path, status: dict) -> None:
+    try:
+        write_text_atomic(browser_dir / MODULE_STATUS, json.dumps(status, ensure_ascii=True, separators=(",", ":")))
+    except OSError:
+        pass
+
+
+def recover_trial(browser_dir: Path) -> str | None:
+    """A previous helper died while a module was on trial (hang / CDP timeout): that module is bad for good."""
+    trial = browser_dir / MODULE_TRIAL
+    try:
+        sig = trial.read_text().strip()
+    except OSError:
+        return None
+    mark_bad(browser_dir, sig)
+    try:
+        trial.unlink()
+    except OSError:
+        pass
+    write_module_status(browser_dir, {"sig": sig, "state": "hang", "reason": "page_froze"})
+    log_info(f"module {sig} froze the page last time; it will not be loaded again")
+    return sig
 
 
 # ---------------------------------------------------------------------------
@@ -733,6 +818,11 @@ def build_chrome_base_args(profile_dir: Path, disable_gpu: bool) -> list[str]:
         "--hide-scrollbars",
         f"--window-size={CARD_W},{CARD_H}",
         "--force-device-scale-factor=1",
+        # The page is local (file://). Model-written co-op code runs in it, so give it no network at all:
+        # every http(s)/ws request goes to a dead proxy (loopback included) and no host name resolves.
+        "--proxy-server=http://127.0.0.1:9",
+        "--proxy-bypass-list=<-loopback>",
+        "--host-resolver-rules=MAP * ~NOTFOUND",
     ]
     if disable_gpu:
         args.append("--disable-gpu")
@@ -1010,6 +1100,69 @@ def run_helper(args: argparse.Namespace) -> int:
         elif demo_scene.is_file():
             apply_scene_file(demo_scene)
 
+        # ---- co-op module (checked file -> page). Never via the command line or a URL.
+        module_path = browser_dir / MODULE_FILE
+        good_path = browser_dir / MODULE_GOOD
+        trial_path = browser_dir / MODULE_TRIAL
+        recover_trial(browser_dir)
+        last_module_sig: tuple[int, int] | None = None
+        trial: dict[str, Any] = {}
+
+        def apply_module_bytes(raw: bytes, label: str, on_trial: bool) -> bool:
+            try:
+                wrapped, sig = checked_module(raw)
+            except ValueError as exc:
+                log_info(f"module rejected by helper ({label}): {exc}")
+                write_module_status(browser_dir, {"sig": "", "state": "rejected", "reason": str(exc)[:80]})
+                return False
+            if sig in bad_sigs(browser_dir):
+                write_module_status(browser_dir, {"sig": sig, "state": "hang", "reason": "known_bad"})
+                return False
+            if on_trial:
+                write_text_atomic(trial_path, sig)
+                write_module_status(browser_dir, {"sig": sig, "state": "trial", "reason": ""})
+            res = cdp.call(
+                "Runtime.evaluate",
+                {"expression": f"window.applyModule({json.dumps(wrapped, ensure_ascii=True)}, {json.dumps(sig)})",
+                 "returnByValue": True},
+                session_id=session_id,
+                timeout=3.0,
+            )
+            val = res.get("result", {}).get("value")
+            ok = isinstance(val, dict) and bool(val.get("ok"))
+            if ok and on_trial:
+                trial.clear()
+                trial.update(sig=sig, raw=raw, t=time.monotonic())
+            else:
+                try:
+                    trial_path.unlink()
+                except OSError:
+                    pass
+            if not ok:
+                write_module_status(browser_dir, {"sig": sig, "state": "rejected",
+                                                  "reason": str((val or {}).get("reason", "page"))[:40]})
+            return ok
+
+        def load_module_file() -> None:
+            raw = b""
+            try:
+                raw = module_path.read_bytes()
+            except OSError:
+                return
+            if apply_module_bytes(raw, MODULE_FILE, True):
+                return
+            try:
+                good = good_path.read_bytes()
+            except OSError:
+                return
+            if good != raw:
+                apply_module_bytes(good, MODULE_GOOD, False)
+
+        if module_path.is_file():
+            st = module_path.stat()
+            last_module_sig = (st.st_mtime_ns, st.st_size)
+            load_module_file()
+
         every_nth = max(1, int(round(60.0 / max(1.0, float(args.target_fps)))))
         cdp.call(
             "Page.startScreencast",
@@ -1031,6 +1184,10 @@ def run_helper(args: argparse.Namespace) -> int:
         min_frame_gap = 1.0 / 16.0  # Cap decode rate at ~15 fps (target 12 +- 3 fps)
         last_decode_t = 0.0
         last_scene_poll = 0.0
+        last_frame_t = time.monotonic()
+        last_status_poll = 0.0
+        last_status: dict[str, Any] | None = None
+        last_status_t = 0.0
 
         while not stop_event.is_set():
             if cproc.poll() is not None:
@@ -1049,11 +1206,70 @@ def run_helper(args: argparse.Namespace) -> int:
                     if sig is not None and sig != last_scene_sig:
                         last_scene_sig = sig
                         apply_scene_file(validated_scene_path)
+                if module_path.is_file():
+                    try:
+                        st = module_path.stat()
+                        msig = (st.st_mtime_ns, st.st_size)
+                    except OSError:
+                        msig = None
+                    if msig is not None and msig != last_module_sig:
+                        last_module_sig = msig
+                        load_module_file()
+
+            # co-op module watchdog: frames must keep coming while a new module is on trial
+            if trial:
+                since = now_mono - trial["t"]
+                if now_mono - max(last_frame_t, trial["t"]) > MODULE_HANG_S:
+                    log_info(f"module {trial['sig']} froze the page; rebuilding Chrome with the last good module")
+                    mark_bad(browser_dir, trial["sig"])
+                    try:
+                        trial_path.unlink()
+                    except OSError:
+                        pass
+                    write_module_status(browser_dir, {"sig": trial["sig"], "state": "hang", "reason": "page_froze"})
+                    return 1
+                page = last_status or {}
+                if page.get("sig") == trial["sig"] and page.get("state") in ("dropped", "rejected"):
+                    try:
+                        trial_path.unlink()          # the page refused or dropped it by itself: not good, not a hang
+                    except OSError:
+                        pass
+                    trial.clear()
+                elif (since >= MODULE_TRIAL_S and last_frame_t > trial["t"] + MODULE_TRIAL_S * 0.5
+                      and page.get("sig") == trial["sig"] and page.get("state") == "ok"
+                      and last_status_t > trial["t"] + MODULE_TRIAL_S * 0.5):
+                    try:
+                        write_text_atomic(good_path, trial["raw"].decode("utf-8"))
+                        trial_path.unlink()
+                    except OSError:
+                        pass
+                    trial.clear()
+            if now_mono - last_status_poll >= 1.0:
+                last_status_poll = now_mono
+                try:
+                    res = cdp.call("Runtime.evaluate", {"expression": "window.__coopStatus", "returnByValue": True},
+                                   session_id=session_id, timeout=2.0)
+                    val = res.get("result", {}).get("value")
+                    if isinstance(val, dict):
+                        last_status_t = now_mono
+                    if isinstance(val, dict) and val != last_status and val.get("state") not in (None, "none"):
+                        last_status = val
+                        write_module_status(browser_dir, {k: str(val.get(k, ""))[:80] for k in ("sig", "state", "reason")})
+                except TimeoutError:
+                    if trial:
+                        mark_bad(browser_dir, trial["sig"])
+                        write_module_status(browser_dir, {"sig": trial["sig"], "state": "hang", "reason": "page_froze"})
+                        try:
+                            trial_path.unlink()
+                        except OSError:
+                            pass
+                    raise
 
             ev = cdp.pop_event(timeout=0.05)
             if ev is None:
                 continue
             if ev.get("method") == "Page.screencastFrame":
+                last_frame_t = time.monotonic()
                 params = ev.get("params", {})
                 ack_sid = params.get("sessionId")
                 if ack_sid is not None:
