@@ -12,7 +12,7 @@ P の流れ: モデルの出力 → 転写（coop_code.check が NG のコマン
    完成時のコード行数（LINES、空でない行の下限）を出す（P 12/5 19:32「完成条件にコードの行数、足してくれ。二人に提案させるのは同様」）。
    もう片方が直す。合意（AGREE: YES）で確定。三回目で締める。行数の決め方もゴールと同じ（交互に提案し、合意か三回目で固める）。
    M1 の CPU 負荷（1分負荷/CPU数。70%未満を余裕あり）をゴール決めのプロンプトに渡す（P 12/5 19:58）。
-   余裕があれば前回の行数×1.25を次の下限・デフォルトにする（上限280）。負荷があるときは上げない（同じか下げる）。
+   余裕があれば前回の行数×1.25を次の下限・デフォルトにする（上限は MAX_LINES と、MAX_BYTES から見た目安の小さいほう）。負荷があるときは上げない（同じか下げる）。
    ゴール決めには直近12本の題を渡し「これと被らんこと」と書き、毎回ランダムな手がかりを一つ足す。近い題は一度だけやり直し（P 12/5 20:43）。
 2. 制作の1サイクル（1回の take が1サイクル。P 12/5 20:52）:
    - Mac は毎回、ゴールに向けて新しいコードを書く（COMMENT + EDIT か CODE）。落ちた行の手直しはしない。
@@ -29,7 +29,7 @@ P の流れ: モデルの出力 → 転写（coop_code.check が NG のコマン
 呼び名（P 12/5 19:38「共同制作って呼ばずに「ライブコンビ漫才コーディング」にしてくれ」）: 視聴者に向けた呼び名は「ライブコンビ漫才コーディング」。
 
 置き場: <work>/coop_build/state.json（再起動しても続きから）。止めるスイッチ: <work>/coop.off か MANZAI_COOP=0。
-コンテキスト: PC は 16K を4枠で割るので1枠 4K。コードは最大 7500 バイト（PC には字下げを落として渡す）。
+コンテキスト: PC は 1枠 16K（4枠）。通ったコード全体は Mac に渡し、PC には直す行の前後数行と名前の一覧だけを渡す。コード上限 30000 バイト / 800 行。
 画面: 左の列 = 上にゴール・完成条件・行数（いま / 下限）・足りんもの（選んだものに >>）、その下にこの番の意見と、変わったコードの数行・差分の一行要約。
 中央のカード = ブラウザソースが ON なら three.js の絵。OFF（またはヘルパーが止まった）ときは ゴール・状態・足りんもの・コードの要約。
 ヒューズ: 画面に出る行はすべて M1 の Rust がヒューズに通す（当たれば NICE_BOAT、例外なし）。当たったら
@@ -57,13 +57,14 @@ TURNS_PER_TAKE = 1          # 1回（take）= 1サイクル（PC の意見また
 GOAL_CALLS = 3              # ゴール決めのやりとりの最大回数
 GOAL_TOKENS = 320
 PC_TOKENS = 100             # PC は短く（なじり＋足りんもの＋提案）
-PC_FIX_TOKENS = 800         # 落ちた行の手直し（最大約 20 行）。PC の 4K 枠に収める
+PC_FIX_TOKENS = 800         # 落ちた行の手直し（最大約 20 行と前後数行）。PC の 16K 枠に収める
 PENDING_FB_LINES = 20       # 手直し待ちのコメント行の上限（古いものから落とす）
-MAC_TOKENS = 4000           # Mac は返事＋差分（1500 -> 4000: 全文の書き直し〔MAX_BYTES 7500 ≒ 2.5k tokens〕や複数ハンクも入る長さ。P 12/5 19:13）
+MAC_TOKENS = 4000           # Mac は返事＋差分。全文プロンプトは 64K に収める（MAX_BYTES 30000）
 TURN_TOKENS = MAC_TOKENS    # Subject.max_tokens など互換
 ADD_MAX_LINES = cc.MAX_LINES
 LINES_MIN = 20              # 完成条件の行数の下限（空でない行。P 12/5 19:32）
-LINES_MAX = cc.MAX_LINES    # 転写の行数上限（280）まで
+LINES_MAX = cc.MAX_LINES    # 転写の行数上限まで
+BYTES_PER_LINE = 40         # 行数目標が MAX_BYTES を追い越さんための目安（バイト/行）
 LINES_DEFAULT = 40          # 提案が無い・取れないときの行数
 LINES_RISE = 1.25           # 余裕があるときの、前回行数に対する次の下限・デフォルト
 LOAD_HEADROOM = 0.70        # 1分負荷 / CPU数 がこれ未満なら余裕あり
@@ -338,8 +339,14 @@ def code_line_count(code: str) -> int:
     return sum(1 for ln in (code or "").splitlines() if ln.strip())
 
 
+def line_budget() -> int:
+    """完成条件の行数の上限。MAX_LINES と、MAX_BYTES から見た目安の小さいほう。"""
+    by_bytes = max(LINES_MIN, cc.MAX_BYTES // BYTES_PER_LINE)
+    return min(LINES_MAX, by_bytes)
+
+
 def clamp_lines(n: int) -> int:
-    return max(LINES_MIN, min(LINES_MAX, int(n)))
+    return max(LINES_MIN, min(line_budget(), int(n)))
 
 
 def parse_lines_value(v: str) -> int | None:
@@ -385,7 +392,7 @@ def cpu_load() -> dict:
 
 
 def raised_lines(last: int) -> int:
-    """ceil(last * LINES_RISE) を 20..280 に収める。"""
+    """ceil(last * LINES_RISE) を line_budget() までに収める。"""
     n = int(last) if isinstance(last, int) and last > 0 else 0
     if n <= 0:
         return LINES_DEFAULT
@@ -641,7 +648,7 @@ CONTRACT = ("THE CODE CONTRACT. The code is the BODY of a JavaScript function th
             "A string that contains a URL, an HTML tag, or a forbidden name is rejected. "
             "In-code textures and canvas are allowed (CanvasTexture, DataTexture, Sprite, getContext, drawImage, "
             "OffscreenCanvas). Audio is allowed (it does not go to the stream). "
-            "At most 7500 bytes and 280 lines.\n"
+            f"At most {cc.MAX_BYTES} bytes and {cc.MAX_LINES} lines.\n"
             "Skeleton:\n"
             "const items = [];\n"
             "for (let i = 0; i < 3; i++) {\n"
@@ -703,7 +710,7 @@ def goal_system(me: str, call: int, last_piece: str = "", last_lines: int = 0, l
             "DONE WHEN: what must be visible for it to count as finished, at most 16 words\n"
             "TITLE_JA: the scene's title in short Japanese, at most 12 characters\n"
             "DONE_JA: the DONE WHEN in short Japanese, at most 30 characters\n"
-            f"LINES: a number from {floor} to 280 (non-empty lines the finished code must have, at least)\n"
+            f"LINES: a number from {floor} to {line_budget()} (non-empty lines the finished code must have, at least)\n"
             "AGREE: YES or NO")
 
 
@@ -800,8 +807,8 @@ _FB_MAC_NOTE = ("Some earlier lines were rejected and are waiting for PC to fix;
                 "Do not retry them. Write new code toward the GOAL.")
 
 _SKIP_PENDING_REASONS = {"no_edit", "too_long"}
-_FIX_WINDOW = 24
-_FIX_LIVE_MAX = 60
+_FIX_WINDOW = 5   # PC に渡す、落ちた行の前後のライブ行数
+_IDENT = re.compile(r"\b(?:const|let|var|function)\s+([A-Za-z_][A-Za-z0-9_]*)")
 
 
 def _pending_groups(rows: list | None) -> list[tuple[int, list[str]]]:
@@ -907,19 +914,39 @@ def apply_pc_outcome(piece: dict, pc: dict) -> None:
         append_feedback(piece, pc["feedback"], pc.get("reason") or "")
 
 
+def code_identifiers(code: str, cap: int = 40) -> list[str]:
+    """通ったコードに出てくる const / let / var / function の名前（先に出たものから cap 個）。"""
+    seen: list[str] = []
+    got: set[str] = set()
+    for m in _IDENT.finditer(cc.strip_comments(code or "")):
+        n = m.group(1)
+        if n in got or n in ("THREE", "scene", "camera", "Math"):
+            continue
+        got.add(n)
+        seen.append(n)
+        if len(seen) >= cap:
+            break
+    return seen
+
+
+def _names_line(code: str) -> str:
+    names = code_identifiers(code)
+    return "NAMES: " + (", ".join(names) if names else "(none yet)")
+
+
 def _format_fix_code(piece: dict) -> str:
-    """PC の手直し用。行番号つき。コードが長いときは落ちた行のまわりだけ。"""
+    """PC の手直し用。行番号つき。落ちた行とその前後 _FIX_WINDOW 行だけ（通った本文は渡さない）。"""
     groups = pending_groups(piece)
     rows = _rebuild_feedback(piece.get("code") or "", groups)
     live_nos = [r.get("no") for r in rows if r.get("no") is not None]
     n_live = len(live_nos)
-    keep = None
-    if n_live > _FIX_LIVE_MAX:
-        keep = set()
-        for after, _texts in groups:
-            lo = max(1, int(after) - _FIX_WINDOW + 1)
-            hi = min(n_live, int(after) + _FIX_WINDOW)
-            keep.update(range(lo, hi + 1))
+    keep: set[int] = set()
+    for after, _texts in groups:
+        lo = max(1, int(after) - _FIX_WINDOW + 1)
+        hi = min(n_live, int(after) + _FIX_WINDOW)
+        keep.update(range(lo, hi + 1))
+    if not keep and n_live:
+        keep.update(range(1, min(n_live, _FIX_WINDOW) + 1))
     out: list[str] = []
     omitted = False
     for r in rows:
@@ -968,10 +995,13 @@ def pc_fix_system() -> str:
 def pc_fix_user(piece: dict, note: str = "") -> str:
     shown = _format_fix_code(piece)
     n, now = piece_line_target(piece), code_line_count(piece.get("code") or "")
+    code = piece.get("code") or ""
     s = (f"GOAL: {piece['goal']}\nDONE WHEN: {piece['done_when']}\n"
          f"CODE LINES: {now} / {n} (the finished scene needs at least {n} non-empty lines; now {now}).\n"
+         f"{_names_line(code)}\n"
          f"CYCLE {piece['turn'] + 1} of at most {MAX_TURNS}. Fix the rejected lines and add them.\n"
-         "CODE now (line numbers are for EDIT hunks; do not type them; // lines are the rejected attempt):\n"
+         "The live CODE is not shown in full. Below are the rejected lines and a few lines of context "
+         "(line numbers are for EDIT hunks; do not type them; // lines are the rejected attempt):\n"
          + (shown or "(empty: nothing is drawn yet)") + "\n"
          + _FB_FIX_NOTE + "\n")
     if note:
@@ -982,12 +1012,16 @@ def pc_fix_user(piece: dict, note: str = "") -> str:
 def pc_user(piece: dict, note: str = "") -> str:
     if has_pending(piece):
         return pc_fix_user(piece, note)
-    shown, _has_fb = _shown_code(piece, numbered=False)
-    n, now = piece_line_target(piece), code_line_count(piece.get("code") or "")
+    code = piece.get("code") or ""
+    n, now = piece_line_target(piece), code_line_count(code)
+    nbytes = len(code.encode("utf-8", "replace")) if code else 0
+    scene = "; ".join(cc.summary_en(code)[:3]) if code else "(empty: nothing is drawn yet)"
     s = (f"GOAL: {piece['goal']}\nDONE WHEN: {piece['done_when']}\n"
-         f"CODE LINES: {now} / {n} (the finished scene needs at least {n} non-empty lines; now {now}).\n"
-         f"CYCLE {piece['turn'] + 1} of at most {MAX_TURNS}. You do not write. Read the code and give a short opinion.\n"
-         "CODE now (indentation removed):\n" + (shown or "(empty: nothing is drawn yet)") + "\n")
+         f"CODE LINES: {now} / {n} (the finished scene needs at least {n} non-empty lines; now {now}; {nbytes} bytes).\n"
+         f"{_names_line(code)}\n"
+         f"SCENE: {scene}\n"
+         f"CYCLE {piece['turn'] + 1} of at most {MAX_TURNS}. You do not write. You do not get the full live CODE. "
+         "Give a short opinion from the summary, the names, and Mac's last edit.\n")
     if note:
         s += note + "\n"
     last = _last_change(piece)

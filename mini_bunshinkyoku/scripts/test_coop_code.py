@@ -126,7 +126,7 @@ BYPASS = [
     ("regex literal", "const r = /fetch/.source;"),
     ("bigint", "const n = 10n;"),
     ("dollar name", "const $x = 1;"),
-    ("too big", "const a = 1;\n" * 700),
+    ("too big", "const a = 1;\n" * (C.MAX_BYTES // 5)),
     ("empty", "// nothing\n"),
     ("hidden in comment then code", "/* fetch */ fetch(1);"),
     ("unclosed comment hides nothing", "const a = 1; /* fetch(1);"),
@@ -420,7 +420,7 @@ class Checker(unittest.TestCase):
 
     def test_explain_too_big_and_unbalanced(self):
         with self.assertRaises(C.Reject) as cm:
-            C.check("const a = 1;\n" * 700)
+            C.check("const a = 1;\n" * (C.MAX_BYTES // 5))
         msg = C.explain_reject(cm.exception)
         self.assertIn("大きすぎ", msg)
         self.assertIn("上限", msg)

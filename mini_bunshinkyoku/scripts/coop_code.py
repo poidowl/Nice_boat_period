@@ -46,9 +46,9 @@ import os
 import re
 from pathlib import Path
 
-MAX_BYTES = 7500      # 6000 -> 7500（P 12/5 19:13 Mac がいっぺんにたくさん書けるように。PC の 4K 枠に最大コードが収まる上限: test_pc_prompt_fits_its_4k_slot）
-MAX_LINES = 280       # 220 -> 280
-MAX_TOKENS = 6500     # 5000 -> 6500
+MAX_BYTES = 30000     # 7500 -> 30000（P 12/5 22:02。全体はもう PC の枠に渡さん。Mac の 64K に余裕を見る）
+MAX_LINES = 800       # 280 -> 800
+MAX_TOKENS = 26000    # 6500 -> 26000（MAX_BYTES に合わせて。字句の数。LLM のトークンではない）
 MODULE_REL = ("browser_src", "coop_module.js")
 STATUS_REL = ("browser_src", "module_status.json")
 HOST_PARAMS = ("THREE", "scene", "camera", "Math")

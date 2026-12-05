@@ -159,7 +159,7 @@ class Parsing(unittest.TestCase):
         self.assertIs(C.parse_goal("AGREE: NO")["agree"], False)
         self.assertEqual(C.parse_goal("GOAL: 詩を書く write a poem 🙂")["goal"], "write a poem")
         self.assertEqual(C.parse_lines_value("5"), C.LINES_MIN)
-        self.assertEqual(C.parse_lines_value("999 lines"), C.LINES_MAX)
+        self.assertEqual(C.parse_lines_value("999 lines"), C.line_budget())
         self.assertEqual(C.parse_lines_value("at least 48"), 48)
         self.assertIsNone(C.parse_lines_value("none"))
         self.assertIsNone(C.parse_goal("THEME: x")["lines"])
@@ -276,7 +276,9 @@ class Rules(unittest.TestCase):
     def test_line_target_defaults_and_clamps(self):
         self.assertEqual(C.piece_line_target(C.new_piece("maru3")), C.LINES_DEFAULT)
         self.assertEqual(C.clamp_lines(1), C.LINES_MIN)
-        self.assertEqual(C.clamp_lines(C.LINES_MAX + 10), C.LINES_MAX)
+        self.assertEqual(C.clamp_lines(C.LINES_MAX + 10), C.line_budget())
+        self.assertLessEqual(C.line_budget(), C.LINES_MAX)
+        self.assertLessEqual(C.line_budget() * C.BYTES_PER_LINE, cc.MAX_BYTES)
 
     def test_none_on_an_empty_scene_does_not_count(self):
         p = self.piece()
@@ -308,21 +310,32 @@ class Context(unittest.TestCase):
         body = "const mat = new THREE.MeshStandardMaterial({ color: 0x4488ff });\n" + "\n".join(lines)
         return cc.check(body).body
 
-    def test_pc_prompt_fits_its_4k_slot_with_the_biggest_code(self):
+    def test_pc_prompt_stays_small_even_when_the_code_is_huge(self):
         code = self.big_code()
         self.assertGreater(len(code), cc.MAX_BYTES - 300)
         p = C.new_piece("maru3")
         p.update(goal="A city of many boxes", done_when="at least forty boxes in rows and a moving light", theme="City",
                  code=code, turns=[{"t": 1, "add": ["EDIT insert after 3 (+12 -0)"] + ["+ " + "x" * 52] * 4}])
-        size = len(C.pc_system()) + len(C.pc_user(p, "NOTE: in the browser this code did NOT run: x. Fix that first."))
+        text = C.pc_user(p, "NOTE: in the browser this code did NOT run: x. Fix that first.")
+        size = len(C.pc_system()) + len(text)
         self.assertLess(size / 3 + C.PC_TOKENS, 3500, size)
+        self.assertNotIn("CODE now (indentation removed)", text)
+        # 通った本文は渡さない（途中の行がプロンプトに出てこない）
+        mid = [ln for ln in code.splitlines() if ln.startswith("const box50 ")]
+        if mid:
+            self.assertNotIn(mid[0], text)
+        self.assertIn("NAMES:", text)
+        self.assertIn("CODE LINES:", text)
 
-    def test_pc_gets_compact_code_and_mac_gets_numbered_code(self):
+    def test_pc_gets_a_summary_and_mac_gets_numbered_code(self):
         p = C.new_piece("maru3")
-        p.update(goal="g", done_when="d", code="if (1) {\n    scene.add(a);\n}")
-        self.assertIn("\nif (1) {\nscene.add(a);\n}\n", C.pc_user(p))
-        self.assertIn("  2|     scene.add(a);", C.mac_user(p, {"missing": ["x"], "pick": 1, "pick_text": "x"}))
-        self.assertIn("CODE LINES:", C.pc_user(p))
+        p.update(goal="g", done_when="d", code="const a = 1;\nif (1) {\n    scene.add(a);\n}")
+        pc_p = C.pc_user(p)
+        self.assertNotIn("scene.add(a);", pc_p)
+        self.assertNotIn("CODE now (indentation removed)", pc_p)
+        self.assertIn("NAMES: a", pc_p)
+        self.assertIn("CODE LINES:", pc_p)
+        self.assertIn("  3|     scene.add(a);", C.mac_user(p, {"missing": ["x"], "pick": 1, "pick_text": "x"}))
         self.assertIn("CODE LINES:", C.mac_user(p, {"missing": ["x"], "pick": 1, "pick_text": "x"}))
         self.assertIn("Start with CODE:", C.mac_user(C.new_piece("maru3") | {"goal": "g", "done_when": "d"}, {}))
 
@@ -606,8 +619,10 @@ class CpuLoad(Env, unittest.TestCase):
         free = {"pct": 25, "headroom": True, "load1": 2.0, "ncpu": 8}
         self.assertEqual(C.raised_lines(40), 50)
         self.assertEqual(C.raised_lines(50), 63)
-        self.assertEqual(C.raised_lines(250), C.LINES_MAX)
-        self.assertEqual(C.raised_lines(C.LINES_MAX), C.LINES_MAX)
+        self.assertEqual(C.raised_lines(250), 313)
+        self.assertEqual(C.raised_lines(C.line_budget()), C.line_budget())
+        self.assertEqual(C.raised_lines(C.line_budget() * 2), C.line_budget())
+        self.assertLessEqual(C.raised_lines(C.line_budget()), C.line_budget())
         self.assertEqual(C.line_bounds(40, free), (50, 50))
         self.assertEqual(C.line_bounds(40, busy), (C.LINES_MIN, 40))
         self.assertEqual(C.line_bounds(0, free), (C.LINES_MIN, C.LINES_DEFAULT))
@@ -635,7 +650,7 @@ class CpuLoad(Env, unittest.TestCase):
         self.assertIn("前回の行数は40。余裕があるので今回の行数は50以上。", user)
         self.assertIn("CPU load is 25% (headroom)", sys)
         self.assertIn("LINES must be at least 50", sys)
-        self.assertIn("from 50 to 280", sys)
+        self.assertIn(f"from 50 to {C.line_budget()}", sys)
         self.assertIn("ライブコンビ漫才コーディング", sys)
         self.assertNotIn("共同制作", sys)
         self.assertNotIn("共同制作", user)
@@ -644,10 +659,10 @@ class CpuLoad(Env, unittest.TestCase):
                             2, last_lines=40, load=busy)
         self.assertIn("M1のCPU負荷 90%（余裕なし）", user2)
         self.assertIn("負荷があるので行数は前回と同じか、下げてよい。", user2)
-        # 引数なしの既存形は 20..280 のまま（「8 lines」契約）
+        # 引数なしの既存形も「8 lines」契約。上限は line_budget()
         plain = C.goal_system("maru3", 1)
         self.assertIn("8 lines", plain)
-        self.assertIn("from 20 to 280", plain)
+        self.assertIn(f"from 20 to {C.line_budget()}", plain)
 
     def test_headroom_raises_a_too_low_proposal(self):
         self._set_load(25, True)
@@ -864,6 +879,20 @@ class Card(unittest.TestCase):
         self.assertLess(size / 3 + C.PC_FIX_TOKENS, 3500, size)
         self.assertIn("(... lines omitted ...)", C.pc_fix_user(p))
         self.assertIn("https://example.com/9.png", C.pc_fix_user(p))
+        self.assertIn("NAMES:", C.pc_fix_user(p))
+        # 落ちた行の前後数行だけ。巨大な本文は渡さない
+        mid = [ln for ln in code.splitlines() if ln.startswith("const box80 ")]
+        if mid:
+            self.assertNotIn(mid[0], C.pc_fix_user(p))
+
+    def test_mac_prompt_at_max_size_fits_64k(self):
+        code = Context().big_code()
+        p = C.new_piece("maru3")
+        p.update(goal="A city of many boxes", done_when="at least forty boxes in rows and a moving light",
+                 theme="City", code=code, turns=[])
+        size = len(C.mac_system()) + len(C.mac_user(p, {"missing": ["x"], "pick": 1, "pick_text": "x"}))
+        self.assertLess(size / 3 + C.MAC_TOKENS, 48000, size)
+        self.assertIn("  1| ", C.mac_user(p, {"missing": ["x"], "pick": 1, "pick_text": "x"}))
 
 
 class PastTitles(Env, unittest.TestCase):
