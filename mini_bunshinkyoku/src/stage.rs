@@ -19,6 +19,7 @@ use std::sync::Arc;
 use crate::fuse::AirState;
 use crate::kuda::MouthSpan;
 use crate::rust_nukumi::{self, LipInput, RustNukumi};
+use crate::selfportrait::Who;
 
 pub const WIDTH: usize = 1280;
 pub const HEIGHT: usize = 720;
@@ -577,6 +578,13 @@ pub struct StageWorld {
     mouth_split: bool,
     /// Mouth timeline of the line on air and the time into it (ms).
     lip: Option<(Arc<Vec<MouthSpan>>, u32)>,
+    /// T-43: figures that became their partner's drawing. Empty (and free) nearly always.
+    pub avatars: crate::avatar::Avatars,
+    /// The avatar kill switch as read once a second (`avatar.off` / `AVATAR_TRANSFORM=0`).
+    avatar_on: bool,
+    /// Tests pin the switch so the once-a-second re-read does not undo it.
+    #[cfg(test)]
+    avatar_pinned: bool,
     /// Frames left for the panda between the two (Chinese line); 0 = hidden.
     panda_frames: u32,
 }
@@ -598,6 +606,12 @@ fn rust_nukumi_env_allows() -> bool {
         Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"),
         Err(_) => true,
     }
+}
+
+/// Test helper: the PC's anchor x as the last frame drew it (camera-relative mark).
+#[cfg(test)]
+pub(crate) fn pc_anchor(world: &StageWorld) -> (i32, i32) {
+    (view_x(world.robo_x, world.camera_x), world.robo_y as i32)
 }
 
 impl Default for StageWorld {
@@ -636,8 +650,18 @@ impl StageWorld {
             rust_nukumi_off: false,
             mouth_split: crate::roles::mouth_split_env_allows(),
             lip: None,
+            avatars: crate::avatar::Avatars::default(),
+            avatar_on: crate::avatar::env_allows(),
+            #[cfg(test)]
+            avatar_pinned: false,
             panda_frames: 0,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_avatar_on_for_test(&mut self, on: bool) {
+        self.avatar_on = on;
+        self.avatar_pinned = true;
     }
 
     /// Turns on the Rust ぬくみ in the right column unless `RUST_NUKUMI=0`. If the compiled-in
@@ -710,6 +734,16 @@ impl StageWorld {
         let spk_trimmed = active_speaker.trim();
         if frame_idx % (FPS as u64) == 0 {
             self.mouth_split = crate::roles::mouth_split_on_now();
+            #[cfg(test)]
+            let pinned = self.avatar_pinned;
+            #[cfg(not(test))]
+            let pinned = false;
+            if !pinned {
+                self.avatar_on = crate::avatar::switch_on_now();
+            }
+        }
+        for cmd in crate::avatar::drain() {
+            self.avatars.apply(cmd);
         }
         let role = crate::roles::role_of(spk_trimmed);
         let mouths = crate::roles::mouths_for(role, self.mouth_split);
@@ -822,33 +856,68 @@ impl StageWorld {
         // 2. Render ぬくみ on her mark. The camera, not the actor, does the moving.
         let nx = view_x(self.nukumi_x, self.camera_x);
         let ny = self.nukumi_y as i32;
-        draw_nukumi(
-            buf,
-            nx,
-            ny,
-            self.nukumi_scale,
-            is_nukumi,
-            blink,
-            mouth_open,
-            cue.mood,
-            frame_idx,
-        );
+        // T-43: a figure that became its partner's drawing is blitted from its cached sprite instead.
+        let avatar_live = self.avatar_on && self.avatars.any();
+        let jaw_target = if avatar_live {
+            let (spans, t_ms): (&[MouthSpan], Option<u32>) = match self.lip.as_ref() {
+                Some((s, t)) => (s.as_slice(), Some(*t)),
+                None => (&[], None),
+            };
+            crate::avatar::mouth_target(true, spans, t_ms, mouth_open)
+        } else {
+            0.0
+        };
+        let mac_avatar = avatar_live
+            && self.avatars.draw(
+                buf,
+                Who::Mac,
+                nx,
+                ny,
+                self.nukumi_scale * MAC_SIZE_BOOST,
+                if is_nukumi { 255 } else { 215 },
+                if is_nukumi { jaw_target } else { 0.0 },
+            );
+        if !mac_avatar {
+            draw_nukumi(
+                buf,
+                nx,
+                ny,
+                self.nukumi_scale,
+                is_nukumi,
+                blink,
+                mouth_open,
+                cue.mood,
+                frame_idx,
+            );
+        }
 
         // 3. Render ロボアンカ with spring scale, ColdData HUD visor & audio equalizer
         let rx = view_x(self.robo_x, self.camera_x);
         let ry = self.robo_y as i32;
-        draw_robo_anka(
-            buf,
-            rx,
-            ry,
-            self.robo_scale,
-            is_robo,
-            blink,
-            mouth_open,
-            state,
-            cue,
-            frame_idx,
-        );
+        let pc_avatar = avatar_live
+            && self.avatars.draw(
+                buf,
+                Who::Pc,
+                rx,
+                ry,
+                self.robo_scale,
+                255,
+                if is_robo { jaw_target } else { 0.0 },
+            );
+        if !pc_avatar {
+            draw_robo_anka(
+                buf,
+                rx,
+                ry,
+                self.robo_scale,
+                is_robo,
+                blink,
+                mouth_open,
+                state,
+                cue,
+                frame_idx,
+            );
+        }
 
         // 4. Render Center Prop Actor OR Summoned Guest Actor (sliding in from top/bottom wing!)
         if self.prop_presence > 0.05 {

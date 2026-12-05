@@ -385,6 +385,29 @@ pub fn raster(img: &mut [u8], who: Who, e: &Elem) {
 /// Paint one element of a `vb` canvas into `who`'s slot.
 pub fn raster_vb(img: &mut [u8], who: Who, vb: (i32, i32), e: &Elem) {
     let (ox, oy, s) = who.place(vb);
+    raster_core(vb, ox, oy, s, PANEL_W, PANEL_H, e, |sx, sy, a| blend(img, sx, sy, e.fill, a));
+}
+
+/// Paint one element of a `vb` canvas into a premultiplied RGBA sprite of `w` x `h` pixels, canvas origin at
+/// (0, 0), `k` pixels per canvas unit. Used once per transformed figure (`avatar`), never per frame.
+pub fn raster_sprite(px: &mut [u8], w: i32, h: i32, k: f32, vb: (i32, i32), e: &Elem) {
+    raster_core(vb, 0.0, 0.0, k, w, h, e, |sx, sy, a| {
+        let i = ((sy * w + sx) * 4) as usize;
+        if i + 4 > px.len() {
+            return;
+        }
+        let sa = a as u32;
+        for c in 0..3 {
+            px[i + c] = ((e.fill[c] as u32 * sa + px[i + c] as u32 * (255 - sa)) / 255) as u8;
+        }
+        px[i + 3] = (sa + px[i + 3] as u32 * (255 - sa) / 255) as u8;
+    });
+}
+
+/// The shared 4-sample rasteriser: calls `put(x, y, coverage)` for every covered pixel inside the `w` x `h`
+/// target, clipped to the canvas `vb` so a runaway shape cannot cover its neighbours.
+#[allow(clippy::too_many_arguments)]
+fn raster_core(vb: (i32, i32), ox: f32, oy: f32, s: f32, w: i32, h: i32, e: &Elem, mut put: impl FnMut(i32, i32, u8)) {
     let (vw, vh) = vb;
     let Some(inv) = invert(e.xf) else { return };
     let (x0, y0, x1, y1) = local_bbox(&e.shape);
@@ -406,8 +429,8 @@ pub fn raster_vb(img: &mut [u8], who: Who, vb: (i32, i32), e: &Elem) {
     let sx1 = (ox + cx1 * s).ceil() as i32;
     let sy1 = (oy + cy1 * s).ceil() as i32;
     const SUB: [(f32, f32); 4] = [(0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)];
-    for sy in sy0.max(0)..sy1.min(PANEL_H) {
-        for sx in sx0.max(0)..sx1.min(PANEL_W) {
+    for sy in sy0.max(0)..sy1.min(h) {
+        for sx in sx0.max(0)..sx1.min(w) {
             let mut hits = 0u16;
             for (dx, dy) in SUB {
                 let ux = (sx as f32 + dx - ox) / s;
@@ -422,7 +445,7 @@ pub fn raster_vb(img: &mut [u8], who: Who, vb: (i32, i32), e: &Elem) {
                 }
             }
             if hits > 0 {
-                blend(img, sx, sy, e.fill, (hits * 255 / 4) as u8);
+                put(sx, sy, (hits * 255 / 4) as u8);
             }
         }
     }
@@ -667,8 +690,34 @@ pub struct Panel {
     await_punch: bool,
     caption_ja: String,
     caption_en: String,
+    /// Partner take in progress: the figure this drawing is a portrait of (`avatar` transform on a clean end).
+    take_target: Option<Who>,
+    /// Commands for `avatar`, applied by `poll` after the event batch (the panel itself stays unaware of the stage).
+    pending_avatar: Vec<AvatarCmd>,
     pub elems_drawn: usize,
     pub redraws: usize,
+}
+
+/// A finished partner portrait must have at least this many shapes to replace a figure (a stub is no portrait).
+pub const AVATAR_MIN_ELEMS: usize = 12;
+
+/// What the panel tells the stage's avatar transform (T-43).
+#[derive(Debug, Clone)]
+pub enum AvatarCmd {
+    /// A take started. `own_portrait` = the drawer's self-portrait (it reverts that drawer's figure).
+    TakeStart { drawer: Who, own_portrait: bool },
+    /// A partner portrait finished cleanly: `figure` becomes this drawing.
+    Install { figure: Who, elems: Vec<Elem>, vb: (i32, i32) },
+}
+
+/// `"portrait of Mac"` / `"portrait of PC"` drawn on that body's own canvas -> the figure it portrays.
+pub fn partner_target(subject: Option<&str>, vb: (i32, i32)) -> Option<Who> {
+    let target = match subject? {
+        "portrait of Mac" => Who::Mac,
+        "portrait of PC" => Who::Pc,
+        _ => return None,
+    };
+    (target.viewbox() == vb).then_some(target)
 }
 
 /// What a poll saw. `nice_boat` = a line tripped the fuse (the caller fires NICE_BOAT, as for any line).
@@ -700,6 +749,8 @@ impl Panel {
             await_punch: false,
             caption_ja: String::new(),
             caption_en: String::new(),
+            take_target: None,
+            pending_avatar: Vec::new(),
             elems_drawn: 0,
             redraws: 0,
         };
@@ -892,6 +943,7 @@ impl Panel {
                         if let Some(reason) = fuse_fail(t, eng) {
                             self.aborted_seg = Some(seg);
                             self.drawing = None;
+                            self.take_target = None;
                             self.subject = None;
                             self.text_mode = false;
                             self.term_lines.clear();
@@ -927,6 +979,11 @@ impl Panel {
                 self.visible = true;
                 self.drawing = Some((who, seg));
                 self.aborted_seg = None;
+                self.take_target = partner_target(self.subject.as_deref(), vb);
+                self.pending_avatar.push(AvatarCmd::TakeStart {
+                    drawer: who,
+                    own_portrait: self.subject.as_deref() == Some("self-portrait"),
+                });
                 self.text_mode = json_str(ev, "fmt").as_deref() == Some("text");
                 self.term_lines.clear();
                 self.await_punch = false;
@@ -964,6 +1021,7 @@ impl Panel {
                     Verdict::Block { reason } => {
                         self.aborted_seg = Some(seg);
                         self.drawing = None;
+                        self.take_target = None;
                         self.slot_mut(who).elems.clear();
                         self.text_mode = false;
                         self.term_lines.clear();
@@ -1019,6 +1077,14 @@ impl Panel {
                 if self.drawing.as_ref().map(|(w, s)| (*w, s.as_str())) == Some((who, seg.as_str())) {
                     self.drawing = None;
                     self.redraw_text();
+                    // T-43: a partner portrait that ended cleanly (the writer said ok, nothing aborted) becomes the figure.
+                    if let (Some(figure), true) = (self.take_target.take(), json_bool(ev, "ok") == Some(true)) {
+                        let slot = self.slot_mut(who);
+                        if slot.elems.len() >= AVATAR_MIN_ELEMS {
+                            let (elems, vb) = (slot.elems.clone(), slot.vb);
+                            self.pending_avatar.push(AvatarCmd::Install { figure, elems, vb });
+                        }
+                    }
                 }
                 None
             }
@@ -1028,6 +1094,10 @@ impl Panel {
 
     pub fn image(&self) -> &[u8] {
         &self.img
+    }
+    /// Commands for the avatar transform since the last call (empty most of the time, no allocation then).
+    pub fn take_avatar_cmds(&mut self) -> Vec<AvatarCmd> {
+        std::mem::take(&mut self.pending_avatar)
     }
     pub fn is_visible(&self) -> bool {
         self.visible
@@ -1044,6 +1114,20 @@ impl Panel {
         let last = &self.rows[self.rows.len() - 1].0;
         let col = (last.chars().count() as i32).min(CODE_COLS as i32 - 1);
         (CODE_X0 + col * font::CELL_W, CODE_Y0 + (shown as i32 - 1) * font::CELL_H)
+    }
+}
+
+/// `"key": true|false` for our own one-line events.
+pub fn json_bool(line: &str, key: &str) -> Option<bool> {
+    let pat = format!("\"{key}\"");
+    let at = line.find(&pat)? + pat.len();
+    let rest = line[at..].trim_start().strip_prefix(':')?.trim_start();
+    if rest.starts_with("true") {
+        Some(true)
+    } else if rest.starts_with("false") {
+        Some(false)
+    } else {
+        None
     }
 }
 
@@ -1131,6 +1215,9 @@ pub fn poll(work_dir: &Path, now: Instant) -> PollResult {
     if res.lines > 0 {
         publish(&p);
     }
+    let cmds = p.take_avatar_cmds();
+    drop(p);
+    crate::avatar::queue(cmds);
     res
 }
 
