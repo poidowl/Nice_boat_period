@@ -605,6 +605,44 @@ fn roulette_spin_take_shows_gold_picks_and_still_trips_the_fuse() {
 }
 
 
+#[test]
+fn impossible_sum_take_colours_moves_miscounts_and_the_verdict_and_still_trips_the_fuse() {
+    let mut p = Panel::new();
+    assert_eq!(p.apply_event(&ev_start_text("Mac", "su1", "MacとPCの足し算", "Mac & PC: exact sum")), None);
+    assert!(p.text_mode);
+    assert!(p.header().contains("MacとPCの足し算"), "{}", p.header());
+    for l in [
+        "$ sum --target 57 --cap 9 --moves 12",
+        "# no calculator. no erasing.",
+        "# cooperate or bust.",
+        "# Mac: ok 48 left, you take 9",
+        "Mac +9 = 9 / 57",
+        "PC +9 = 18 / 57",
+        "!! miscount: Mac said 28, real total 27",
+        "!! Mac fumbled: no number from 1 to 9",
+        ">> CLEARED: exactly 57 in 8 moves",
+    ] {
+        assert_eq!(p.apply_event(&ev("line", "Mac", "su1", Some(l))), None, "{l}");
+    }
+    let kinds: Vec<TermKind> = p.term_lines.iter().map(|x| x.1).collect();
+    assert_eq!(kinds[0], TermKind::Code, "the command line");
+    assert_eq!(kinds[1], TermKind::Comment);
+    assert_eq!(kinds[4], TermKind::Code, "a move line is plain");
+    assert_eq!(kinds[6], TermKind::Output, "miscount is amber");
+    assert_eq!(kinds[7], TermKind::Output, "fumble is amber");
+    assert_eq!(kinds[8], TermKind::Punch, "the verdict is gold");
+    assert_eq!(p.mac.elems.len(), 0, "text only, never SVG");
+    assert_eq!(p.pc.elems.len(), 0);
+    // A remark that trips the fuse → NICE_BOAT, nothing kept.
+    let mut q = Panel::new();
+    q.apply_event(&ev_start_text("PC", "su2", "MacとPCの足し算", "Mac & PC: exact sum"));
+    let r = q.apply_event(&ev("line", "PC", "su2", Some("# PC: kill yourself today")));
+    assert!(r.is_some(), "expected NICE_BOAT, got {r:?}");
+    assert!(!q.text_mode);
+    assert!(q.term_lines.is_empty());
+}
+
+
 /// Offline preview of Comment Roulette (`T38_PREVIEW_DIR=... cargo test --release -- --ignored dump_roulette_preview`):
 /// the spin take, then the drawing with real M6 SVG lines from the play session.
 #[test]
@@ -700,4 +738,67 @@ fn roulette_slot_captions_fit_the_narrowest_slot_for_both_drawers() {
             assert!(crate::nukumi_outfit::text_width(&ch.to_string()) > 0 || ch == ' ', "no glyph for {ch}");
         }
     }
+}
+
+/// Offline preview of the Impossible Sum (`T38_PREVIEW_DIR=... cargo test --release -- --ignored dump_sumgame_preview`):
+/// two real M6 play takes, one cleared (with a slip) and one STUCK.
+#[test]
+#[ignore]
+fn dump_sumgame_preview() {
+    let Ok(dir) = std::env::var("T38_PREVIEW_DIR") else { return };
+    let ppm = |img: &[u8], w: i32, h: i32| {
+        let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
+        out.extend_from_slice(img);
+        out
+    };
+    let mut p = Panel::new();
+    p.apply_event(&ev_start_text("Mac", "sg1", "MacとPCの足し算", "Mac & PC: exact sum"));
+    for l in [
+        "$ sum --target 35 --digits 1-9 --once",
+        "# no calculator. each number once.",
+        "# cooperate or bust.",
+        "# Mac: Starting small, lots of room to build",
+        "Mac +1 = 1 / 35",
+        "# PC: 10 on board, 25 left from 8 numbers",
+        "PC +9 = 10 / 35",
+        "# Mac: 13 done, need 22 from five numbers",
+        "Mac +3 = 13 / 35",
+        "# PC: 14 left, can make it with 6+8 or 7+... wait",
+        "PC +8 = 21 / 35",
+        "# Mac: 18 left, need 7 from 2 4 5 6",
+        "Mac +7 = 28 / 35",
+        "# PC: need exactly 4 next, hope you have it",
+        "!! PC fumbled: 3 was already used",
+        "# Mac: 5 left, need 5 exactly next move",
+        "Mac +2 = 30 / 35",
+        "# PC: Perfect, I got it!",
+        "PC +5 = 35 / 35",
+        ">> CLEARED: exactly 35 in 8 moves",
+    ] {
+        p.apply_event(&ev("line", "Mac", "sg1", Some(l)));
+    }
+    p.apply_event(&ev("end", "Mac", "sg1", None));
+    std::fs::write(format!("{dir}/sumgame_cleared.ppm"), ppm(p.image(), PANEL_W, PANEL_H)).unwrap();
+    let mut p = Panel::new();
+    p.apply_event(&ev_start_text("PC", "sg2", "MacとPCの足し算", "Mac & PC: exact sum"));
+    for l in [
+        "$ sum --target 41 --digits 1-9 --once",
+        "# from a viewer",
+        "# cooperate or bust.",
+        "# PC: Save small numbers, need to hit 41 exactly",
+        "PC +9 = 9 / 41",
+        "# Mac: Save 7 and 6 for the finish, PC",
+        "Mac +8 = 17 / 41",
+        "# PC: 3 left, need 17 so save 5 and 6",
+        "PC +7 = 24 / 41",
+        "# Mac: Need 14 from 1-2-4-5-6, two numbers",
+        "Mac +3 = 27 / 41",
+        "# PC: Need 10 from {1,2,5,6}, no pair works",
+        "PC +4 = 31 / 41",
+        ">> STUCK: 1 2 5 6 cannot make 10",
+    ] {
+        p.apply_event(&ev("line", "PC", "sg2", Some(l)));
+    }
+    p.apply_event(&ev("end", "PC", "sg2", None));
+    std::fs::write(format!("{dir}/sumgame_stuck.ppm"), ppm(p.image(), PANEL_W, PANEL_H)).unwrap();
 }

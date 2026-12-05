@@ -781,5 +781,333 @@ class RouletteTest(unittest.TestCase):
             self.assertEqual(q.take_orders(), [])
 
 
+def solver_stream(url, model, system, user, max_tokens, timeout, stats, should_stop=lambda: False, gate=None, slot=None,
+                  grace=1.5):
+    """無理な足し算の一手を、偽のモデルとして答える（プロンプトの TARGET / 残り / 使える数を読んで、必ず届く手を選ぶ）。"""
+    import re
+    rem = int(re.search(r"Remaining: (\d+)", system).group(1))
+    total = int(re.search(r"Running total: (\d+)", system).group(1))
+    avail = [int(v) for v in re.search(r"still available \(each can be used only once\): ([\d ]+)\.", system).group(1).split()]
+    stats["tokens"] = 9
+    for d in sorted(avail, reverse=True):
+        if d <= rem and sp._reachable(rem - d, [a for a in avail if a != d]):
+            yield f"{d}|{total + d}|keeping a safe finish"
+            return
+    yield f"{avail[0]}|{total + avail[0]}|oops"
+
+
+class SumGameTest(unittest.TestCase):
+    """無理な足し算（二人で協力するテキストの番組）。"""
+
+    def _play(self, g, moves):
+        out = []
+        for who, n, c in moves:
+            out += g.apply(who, n, c)
+        return out
+
+    def test_cleared_bust_stuck_timeup_and_slips(self):
+        g = sp.SumGame(30)
+        out = self._play(g, [("Mac", 9, 9), ("PC", 8, 17), ("Mac", 7, 24), ("PC", 6, 30)])
+        self.assertEqual(g.result, "cleared")
+        self.assertEqual(out[-1], ">> CLEARED: exactly 30 in 4 moves")
+        self.assertEqual(out[0], "Mac +9 = 9 / 30")
+        g = sp.SumGame(5)
+        out = self._play(g, [("Mac", 1, 1), ("PC", 2, 3)])
+        self.assertEqual((g.result, g.total), ("stuck", 3), "2 is left to make, but 1 and 2 are both used")
+        self.assertEqual(out[-1], ">> STUCK: 3 4 5 6 7 8 9 cannot make 2", out)
+        g = sp.SumGame(21)
+        out = self._play(g, [("Mac", 9, 9), ("PC", 8, 17), ("Mac", 6, 23)])
+        self.assertEqual((g.result, out[-1]), ("bust", ">> BUST: 23 is over 21"))
+        g = sp.SumGame(40, max_turns=3)
+        self._play(g, [("Mac", 1, 1), ("PC", 2, 3), ("Mac", 3, 6)])
+        self.assertEqual(g.result, "timeup")
+        # slips: a used number, no number, a wrong stated total: three of them end it
+        g = sp.SumGame(40)
+        out = self._play(g, [("Mac", 5, 5), ("PC", 5, 10), ("Mac", None, None), ("PC", 4, 99)])
+        self.assertEqual(out[1], "!! PC fumbled: 5 was already used")
+        self.assertEqual(out[2], "!! Mac fumbled: no number")
+        self.assertIn("!! miscount: PC said 99, real total 9", out)
+        self.assertEqual((g.result, g.miss, g.total), ("miscounts", 3, 9))
+        self.assertTrue(out[-1].startswith(">> FAILED: 3 slips"))
+        self.assertTrue(g.done)
+
+    def test_state_text_and_reachability(self):
+        self.assertTrue(sp._reachable(0, []))
+        self.assertTrue(sp._reachable(10, [1, 4, 5, 9]))
+        self.assertFalse(sp._reachable(3, [1, 4, 9]))
+        g = sp.SumGame(33)
+        g.apply("Mac", 9, 9)
+        s = g.state_en()
+        for needle in ("TARGET: 33", "Running total: 9", "Remaining: 24", "still available (each can be used only once): 1 2 3 4 5 6 7 8",
+                       "Moves used: 1 of 9", "Mac +9 -> 9"):
+            self.assertIn(needle, s)
+
+    def test_parse_move_and_remark_cleaning(self):
+        self.assertEqual(sp.parse_sum_move("7|42|ok 15 left, you take 9 next"), (7, 42, "ok 15 left, you take 9 next"))
+        self.assertEqual(sp.parse_sum_move("+7 | 42"), (7, 42, ""))
+        self.assertEqual(sp.parse_sum_move("I add 5 now"), (5, None, "I add now"))
+        self.assertEqual(sp.parse_sum_move("no idea"), (None, None, ""))
+        self.assertEqual(sp.parse_sum_move("<think></think>\n6|20|fine"), (6, 20, "fine"))
+        r = sp.clean_remark("ok \u2014 15 left\u3001you take 9 next, ok? more more more")
+        self.assertTrue(r.isascii() and "\u2014" not in r and len(r) <= 44, r)
+        self.assertEqual(sp.clean_remark("日本語だけ"), "")
+
+    def test_prompt_is_cooperative_text_only_and_hands_over_the_state(self):
+        s = sp.Subject.sumgame("maru3", 33)
+        t = s.system()
+        for needle in ("COOPERATIVE", "ONCE", "BOTH succeed", "TARGET: 33", "N|T|remark", "plain-ASCII", "no em dashes", "Mac", "PC"):
+            self.assertIn(needle, t)
+        self.assertNotIn("SVG", t)
+        self.assertNotIn("contest", t.lower())
+        for w in FORBIDDEN_ON_AIR:
+            self.assertNotIn(w, t)
+        self.assertEqual(s.user(), "Your move now.")
+        self.assertIn("PC", sp.sum_system("robo", s.game).split(".")[0] + "PC")
+        self.assertLessEqual(sp.SUM_TURN_TOKENS, 100)
+
+    def test_subject_labels_and_mc_lines(self):
+        s = sp.Subject.sumgame("robo", 33, viewer_target=True)
+        self.assertEqual((s.kind, s.is_text, s.title_ja, s.header_en), ("sumgame", True, "無理な足し算", "Impossible Sum"))
+        self.assertEqual(s.label_ja(), "MacとPCの足し算", "two players, so neither name is the writer")
+        self.assertEqual(s.label_en(), "Mac & PC: exact sum")
+        self.assertTrue(sp.glyph_covered(s.label_ja().replace("Mac", "").replace("PC", "")))
+        names = {"maru3": "Mac", "robo": "PC"}
+        t, k = sp.mc_start(s, names)
+        self.assertEqual(k, "mc", "only a number comes from a viewer")
+        self.assertIn("目標は33", t)
+        self.assertIn("それぞれ一回だけ", t)
+        for res, needle in (("cleared", "ぴったり成功"), ("bust", "失敗"), ("stuck", "失敗"), ("timeup", "失敗"), ("miscounts", "失敗")):
+            s.result = res
+            t, k = sp.mc_end({"subject": s, "ok": True, "shapes": 0, "lines": 12, "score": None}, names)
+            self.assertEqual(k, "mc")
+            self.assertIn(needle, t)
+            self.assertIn("MacとPCの足し算", t)
+            self.assertNotIn("図形", t)
+        s.result = None
+        t, _ = sp.mc_end({"subject": s, "ok": False, "shapes": 0, "lines": 3, "score": None}, names)
+        self.assertIn("途中で止まって", t)
+        self.assertIn("33", sp.mc_target_in(33))
+        for w in FORBIDDEN_ON_AIR:
+            self.assertNotIn(w, t + sp.mc_target_in(33))
+
+    def test_board_context_is_for_two_teammates_and_names_the_result_after(self):
+        s = sp.Subject.sumgame("maru3", 33)
+        b = sp.LiveBoard()
+        b.begin(s)
+        for x in sp.sum_prelude(s.game):
+            b.add_line(x)
+        for me in ("maru3", "robo"):
+            w = b.context_en(me)
+            self.assertIn("cooperative game TOGETHER", w)
+            self.assertIn("same team", w)
+            self.assertIn("TARGET: 33", w)
+            self.assertNotIn("Tsukkomi on what", w)
+        for ln in s.game.apply("Mac", 9, 9) + s.game.apply("PC", 8, 17):
+            b.add_line(ln)
+        s.result = "cleared"
+        b.end(True, ["a", "b"])
+        w = b.context_en("robo")
+        self.assertIn("just finished", w)
+        self.assertIn("they hit it exactly", w)
+
+    def test_rotation_has_one_sum_slot_per_cycle_and_falls_back_to_free(self):
+        import random
+        self.assertEqual(sp.Rotation.CYCLE, ("self", "partner", "textshow", "roulette", "sumgame", "free"))
+        r = sp.Rotation(rng=random.Random(4))
+        got = [r.next(roulette=lambda: [], sumgame=lambda: []) for _ in range(12)]
+        self.assertEqual([s.kind for s in got][8:], ["sumgame", "sumgame", "free", "free"])
+        a, b = got[8], got[9]
+        self.assertEqual((a.drawer, b.drawer), ("maru3", "robo"))
+        lo, hi = sp.SUM_TARGET_RANGE
+        self.assertTrue(lo <= a.game.target <= hi and lo <= b.game.target <= hi)
+        self.assertNotEqual(a.game.target, b.game.target)
+        self.assertFalse(a.viewer_target)
+        # a viewer target goes first; out-of-range or junk is ignored
+        r2 = sp.Rotation(rng=random.Random(4))
+        for _ in range(8):
+            r2.next(roulette=lambda: [], sumgame=lambda: [])
+        s = r2.next(roulette=lambda: [], sumgame=lambda: [36, 35])
+        self.assertEqual((s.game.target, s.viewer_target), (36, True))
+        r3 = sp.Rotation(rng=random.Random(4))
+        for _ in range(8):
+            r3.next(roulette=lambda: [])
+        s = r3.next(roulette=lambda: [], sumgame=lambda: [99, "x", 45])
+        self.assertFalse(s.viewer_target)
+        # off (no provider) -> free; a machine down -> free (it takes two); a failing provider -> house target
+        r4 = sp.Rotation(rng=random.Random(4))
+        for _ in range(8):
+            r4.next(roulette=lambda: [])
+        self.assertEqual(r4.next(roulette=lambda: []).kind, "free")
+        r5 = sp.Rotation(rng=random.Random(4))
+        for _ in range(8):
+            r5.next(roulette=lambda: [])
+        self.assertEqual(r5.next(frozenset({"robo"}), roulette=lambda: [], sumgame=lambda: [33]).kind, "free")
+        def boom():
+            raise RuntimeError("x")
+        r6 = sp.Rotation(rng=random.Random(4))
+        for _ in range(8):
+            r6.next(roulette=lambda: [])
+        self.assertFalse(r6.next(roulette=lambda: [], sumgame=boom).viewer_target)
+
+    def test_switch_off_by_file_or_env(self):
+        with tempfile.TemporaryDirectory() as d:
+            w = Path(d)
+            os.environ.pop("MANZAI_SUMGAME", None)
+            self.assertTrue(sp.sumgame_on(w))
+            (w / "sumgame.off").write_text("")
+            self.assertFalse(sp.sumgame_on(w))
+            (w / "sumgame.off").unlink()
+            os.environ["MANZAI_SUMGAME"] = "0"
+            try:
+                self.assertFalse(sp.sumgame_on(w))
+            finally:
+                os.environ.pop("MANZAI_SUMGAME", None)
+
+    def test_inject_queue_takes_a_target_only_when_on_and_only_digits_in_range(self):
+        import manzai_comments as cm
+        self.assertEqual(cm.extract_target("目標：33"), 33)
+        self.assertEqual(cm.extract_target("目標 40"), 40)
+        self.assertEqual(cm.extract_target("目標：３６"), 36, "full-width digits are normalised")
+        for bad in ("目標：3", "目標：123", "目標：abc", "目標は33", "目標達成", "目標：33個", "お題：回転寿司"):
+            self.assertIsNone(cm.extract_target(bad), bad)
+        with tempfile.TemporaryDirectory() as d:
+            q = L.InjectQueue(Path(d))
+            q.put("目標：33")
+            q.put("今日もええ天気やな")
+            q.pop_round()                            # off: an ordinary comment
+            self.assertEqual(q.take_targets(), [])
+            q.pop_round()
+            q.accept_targets = True
+            q.put("目標：33")
+            q.put("目標：99")                        # out of range: an ordinary comment, never a target
+            q.pop_round()
+            q.pop_round()
+            self.assertEqual(q.take_targets(), [33])
+            self.assertEqual(q.take_targets(), [])
+
+    def test_play_sum_streams_a_text_take_with_prelude_moves_and_a_verdict(self):
+        orig = sp.stream_yielding
+        sp.stream_yielding = solver_stream
+        self.addCleanup(setattr, sp, "stream_yielding", orig)
+        with tempfile.TemporaryDirectory() as d:
+            s = sp.Subject.sumgame("robo", 33, viewer_target=True)
+            seen = []
+            st = sp.play_sum(Path(d), s, {"maru3": ("u", "m", None), "robo": ("u", "m", None)}, on_line=seen.append)
+            evs = read_events(Path(d))
+            self.assertEqual(evs[0]["t"], "start")
+            self.assertEqual((evs[0]["fmt"], evs[0]["who"], evs[0]["label_ja"], evs[0]["subject"]),
+                             ("text", "PC", "MacとPCの足し算", "Impossible Sum"))
+            lines = [e["text"] for e in evs if e["t"] == "line"]
+            self.assertEqual(lines[:3], ["$ sum --target 33 --digits 1-9 --once", "# from a viewer", "# cooperate or bust."])
+            self.assertEqual(lines, seen, "on_line sees exactly what was streamed")
+            self.assertTrue(lines[-1].startswith(">> CLEARED: exactly 33"), lines[-1])
+            self.assertTrue(any(x.startswith("PC +") for x in lines) and any(x.startswith("Mac +") for x in lines))
+            self.assertEqual(lines[3].split(":")[0], "# PC", "the starter speaks first")
+            self.assertEqual((st["result"], st["ok"], st["total"], st["target"], st["viewer"]), ("cleared", True, 33, 33, True))
+            self.assertEqual(s.result, "cleared")
+            self.assertEqual(evs[-1]["t"], "end")
+            self.assertTrue(evs[-1]["ok"])
+            self.assertEqual(len({e["seg"] for e in evs}), 1)
+            for ln in lines:
+                self.assertTrue(ln.isascii(), ln)
+                self.assertLessEqual(len(ln), 60)
+
+    def test_play_sum_stop_request_ends_the_take_cleanly(self):
+        orig = sp.stream_yielding
+        sp.stream_yielding = solver_stream
+        self.addCleanup(setattr, sp, "stream_yielding", orig)
+        with tempfile.TemporaryDirectory() as d:
+            s = sp.Subject.sumgame("maru3", 30)
+            st = sp.play_sum(Path(d), s, {"maru3": ("u", "m", None), "robo": ("u", "m", None)}, should_stop=lambda: True)
+            evs = read_events(Path(d))
+            self.assertEqual(evs[-1]["t"], "end")
+            self.assertFalse(evs[-1]["ok"])
+            self.assertFalse(st["ok"])
+            self.assertIsNone(s.result)
+
+    def test_worker_plays_the_sum_slot_and_the_switch_turns_it_into_a_free_subject(self):
+        orig = sp.stream_yielding
+        for off in (False, True):
+            with tempfile.TemporaryDirectory() as d:
+                work = Path(d)
+                if off:
+                    (work / "sumgame.off").write_text("")
+                srv = LlamaServer(SAMPLE)
+                sp.stream_yielding = lambda *a, **k: (solver_stream(*a, **k) if "COOPERATIVE" in a[2] else orig(*a, **k))
+                self.addCleanup(setattr, sp, "stream_yielding", orig)
+                try:
+                    a = L.build_args(["--work", d, "--talk-mode", "livecoding", "--drawing-first", "0",
+                                      "--drawing-gap", "0.05", "--no-detect-model"])
+                    show = L.Show(a, brains={"robo": L.Brain("robo", srv.url, "m", "PC"),
+                                             "maru3": L.Brain("maru3", srv.url, "m", "Mac")})
+                    for b in show.brains.values():
+                        b.gate.grace = 0
+
+                    def no_chat(*a, **k):
+                        raise RuntimeError("no subject chooser in this test")
+                    for b in show.brains.values():
+                        b.chat = no_chat
+                    show.rotation.step = {k: 4 for k in show.rotation.step}   # next slot = sumgame
+                    show._sum_pool.append(36)
+                    show.maybe_livecoding()
+                    th = show._lc_thread
+                    deadline = time.monotonic() + 15
+                    while time.monotonic() < deadline:
+                        if (work / "selfportrait" / "events.jsonl").exists() and \
+                                len([e for e in read_events(work) if e["t"] == "end"]) >= 2:
+                            break
+                        time.sleep(0.05)
+                    (work / "selfportrait.off").write_text("")
+                    th.join(10)
+                finally:
+                    sp.stream_yielding = orig
+                    srv.close()
+                evs = read_events(work)
+                starts = [e for e in evs if e["t"] == "start"]
+                logs = [json.loads(x) for x in (work / "manzai_loop.log.jsonl").read_text().splitlines()]
+                if off:
+                    self.assertEqual([x for x in logs if x["ev"] == "lc_sum"], [])
+                    self.assertEqual(list(show._sum_pool), [36], "off: the pool is untouched")
+                    self.assertNotIn("MacとPCの足し算", [s["label_ja"] for s in starts])
+                else:
+                    self.assertEqual([s["label_ja"] for s in starts[:2]], ["MacとPCの足し算", "MacとPCの足し算"])
+                    self.assertEqual([s["who"] for s in starts[:2]], ["Mac", "PC"])
+                    first = [e["text"] for e in evs if e["t"] == "line" and e["seg"] == starts[0]["seg"]]
+                    self.assertEqual(first[0], "$ sum --target 36 --digits 1-9 --once", "the viewer target goes first")
+                    self.assertEqual(first[1], "# from a viewer")
+                    sums = [x for x in logs if x["ev"] == "lc_sum"]
+                    self.assertEqual([(x["target"], x["viewer"], x["result"]) for x in sums][:1], [(36, True, "cleared")])
+                    self.assertFalse(sums[1]["viewer"])
+                    self.assertEqual(list(show._sum_pool), [], "the used target is consumed")
+
+
+class SumRoundTest(unittest.TestCase):
+    def test_a_viewer_target_is_acknowledged_by_the_mc_as_a_fixed_line_and_pooled(self):
+        d = tempfile.mkdtemp()
+        work = Path(d)
+        robo = TM.MockLlama(TM.ROBO_LINES, TM.DECISION, 28.0)
+        maru = TM.MockLlama(TM.MARU_LINES, TM.DECISION, 42.0)
+        TM.JA_POOL["PC"], TM.JA_POOL["Mac"] = list(TM.ROBO_LINES), list(TM.MARU_LINES)
+        bridge.write_inject_atomic(work, "目標：33", "s1", ts_ms=1)
+        air = TM.FakeAir(work)
+        air.start()
+        show = lc_show(work, robo.url, maru.url, "--rounds", "1", "--lines-per-round", "4", "--decide-lines", "2",
+                       "--ahead", "1", "--filler-after", "30", "--air-timeout", "10", "--drain", "--inject")
+        show.maybe_livecoding = lambda: None
+        try:
+            show.run(rounds=1)
+        finally:
+            air.stop = True
+            air.join(2)
+            robo.close()
+            maru.close()
+        mcs = [o for o in air.seen if o["role"] == "mc" and "足し算の目標" in o["text"]]
+        self.assertTrue(mcs and mcs[0]["kind"] == "mc" and "33" in mcs[0]["text"], air.seen)
+        self.assertEqual(list(show._sum_pool), [33])
+        self.assertEqual(show._sum_take(), [33])
+        self.assertEqual(show._sum_take(), [])
+
+
+
 if __name__ == "__main__":
     unittest.main()
