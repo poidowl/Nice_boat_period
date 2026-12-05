@@ -151,9 +151,16 @@ class LiveBoardTest(unittest.TestCase):
         self.assertEqual(k, "llm", "viewer text on air goes through the fuse")
         self.assertIn("回転寿司", t)
         t, _ = sp.mc_end({"subject": sp.Subject.self_portrait("robo"), "shapes": 38, "score": (30, 38), "ok": True}, names)
+        self.assertTrue(t.startswith("PCが描いたPCが描き上がりました。"), t)
         self.assertIn("38個中30個", t)
+        t, _ = sp.mc_end({"subject": sp.Subject.partner_portrait("maru3"), "shapes": 38, "score": (38, 38), "ok": True}, names)
+        self.assertTrue(t.startswith("Macが描いたPCが描き上がりました。"), t)
         t, _ = sp.mc_end({"subject": sp.Subject.free("robo", "a penguin", "ペンギン"), "shapes": 9, "score": None, "ok": True}, names)
+        self.assertTrue(t.startswith("PCが描いたペンギンが描き上がりました。"), t)
         self.assertIn("9個", t)
+        self.assertEqual(sp.Subject.partner_portrait("maru3").label_en(), "PC, drawn by Mac")
+        self.assertEqual(sp.Subject.self_portrait("maru3").label_ja(), "Macが描いたMac")
+        self.assertEqual(sp.Subject.free("maru3", "a rubber duck", "アヒルのおもちゃ").label_ja(), "Macが描いたアヒル")
         for s in (t, L.LC_INTRO, sp.mc_viewer_subject("x")):
             for w in FORBIDDEN_ON_AIR:
                 self.assertNotIn(w, s)

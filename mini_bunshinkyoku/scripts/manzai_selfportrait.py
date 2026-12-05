@@ -325,7 +325,8 @@ def draw(work: Path, key: str, url: str, model: str, timeout: float = 400.0, sho
     stats: dict = {"who": WHO[key], "seg": seg, "lines": 0, "subject": subj.kind, "title": subj.title_en}
     if slot == -1:
         slot = DRAW_SLOT.get(key)
-    ev.put(t="start", who=WHO[key], seg=seg, vb=f"{subj.viewbox[0]} {subj.viewbox[1]}", subject=subj.header_en)
+    ev.put(t="start", who=WHO[key], seg=seg, vb=f"{subj.viewbox[0]} {subj.viewbox[1]}",
+           subject=subj.header_en, label_ja=subj.label_ja(), label_en=subj.label_en())
     try:
         for line in stream_yielding(url, model, subj.system(), subj.user(), subj.max_tokens, timeout, stats,
                                     should_stop, gate, slot, grace):
@@ -428,7 +429,7 @@ class Subject:
 
     @property
     def header_en(self) -> str:
-        """左の列の見出し（Rust が ASCII で出す。視聴者のお題の生の文字列は出さない）。"""
+        """左の列の英語見出し（ヒューズ用・互換）。視聴者のお題の生の文字列は出さない。"""
         if self.kind == "self":
             return "self-portrait"
         if self.kind == "partner":
@@ -436,6 +437,45 @@ class Subject:
         if self.kind == "viewer":
             return "viewer request"
         return self.title_en
+
+    def short_ja(self) -> str:
+        """「Macが描いた〜」に載せる短い対象名。長い自由画は枠に収まる短名にする。"""
+        if self.kind == "self":
+            return WHO[self.drawer]
+        if self.kind == "partner":
+            return WHO[self.spec_key]
+        if self.kind == "viewer":
+            return "視聴者"
+        return {
+            "アヒルのおもちゃ": "アヒル",
+            "マグカップ": "マグ",
+            "ネコの顔": "ネコ",
+            "いちごのショートケーキ": "ケーキ",
+            "小さな家": "家",
+            "ロボット犬": "ロボ犬",
+        }.get(self.title_ja, self.title_ja)
+
+    def short_en(self) -> str:
+        if self.kind == "self":
+            return WHO[self.drawer]
+        if self.kind == "partner":
+            return WHO[self.spec_key]
+        if self.kind == "viewer":
+            return "a viewer request"
+        t = self.title_en
+        for a in ("a ", "an ", "the "):
+            if t.startswith(a):
+                return t[len(a):]
+        return t
+
+    def label_ja(self, drawing: bool = False) -> str:
+        """画面・司会用。P 12/5「Macが描いたPC」。描いている最中の見出しだけ「が描く」。"""
+        verb = "が描く" if drawing else "が描いた"
+        return f"{WHO[self.drawer]}{verb}{self.short_ja()}"
+
+    def label_en(self, drawing: bool = False) -> str:
+        d, sub = WHO[self.drawer], self.short_en()
+        return f"{d} draws {sub}" if drawing else f"{sub}, drawn by {d}"
 
     @property
     def expected(self) -> int | None:
@@ -821,12 +861,13 @@ def mc_end(last: dict, name: dict) -> tuple[str, str] | None:
     if s is None:
         return None
     who = name[s.drawer]
+    done = s.label_ja()  # 「Macが描いたPC」
     if not last.get("ok") and last.get("shapes", 0) == 0:
-        return f"{who}の絵は、筆が止まってしまいました。", "mc"
+        return f"{done}は、筆が止まってしまいました。", "mc"
     if last.get("score"):
         m, t = last["score"]
-        return f"{who}の絵が描き上がりました。お手本どおりの図形は{t}個中{m}個です。", "mc"
-    return f"{who}の絵が描き上がりました。図形は{last.get('shapes', 0)}個です。", "mc"
+        return f"{done}が描き上がりました。お手本どおりの図形は{t}個中{m}個です。", "mc"
+    return f"{done}が描き上がりました。図形は{last.get('shapes', 0)}個です。", "mc"
 
 
 def mc_viewer_subject(text: str) -> str:

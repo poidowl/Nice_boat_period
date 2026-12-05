@@ -19,11 +19,11 @@ FRAME_H = 720
 FONT_SIZE = 19
 LINE_H = 26
 # Left: below the C.B. lineup, the LLM panel and the interview badge (y 0..370).
-# Right: the gap between the outfit-name caption under the JST clock (ends y 68)
-# and Rust ぬくみ (y 150), so the text never crosses her face or the caption.
+# Right: the gap between the JST clock (y 2..34) and the outfit-name caption
+# (just above Rust ぬくみ, starts y 72), so the text never crosses her face or the caption.
 # Keep in step with THINK_COLS in stage.rs.
 # No THINK label: the left slot is the LLM panel, the right slot is only a few lines.
-COLUMNS = [(866, 72, 1256, 146)]  # right strip only; left of the crop stays empty
+COLUMNS = [(866, 36, 1256, 70)]  # right strip only; left of the crop stays empty
 LABEL_XY = None
 TEXT_COL = (203, 213, 225)
 LABEL_COL = (56, 189, 248)
@@ -111,7 +111,7 @@ def run_self_test():
         if ok:
             has_right_ink = any(
                 any(center[(y * FRAME_W + 866) * 3:(y * FRAME_W + 1256) * 3])
-                for y in range(72, 146)
+                for y in range(36, 70)
             )
             assert has_right_ink, "right strip above ぬくみ should contain text"
             # Left of the crop must stay empty (live-coding panel).
