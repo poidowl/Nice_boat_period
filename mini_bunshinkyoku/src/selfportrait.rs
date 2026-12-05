@@ -23,7 +23,7 @@ const FRAME_W: usize = 1280;
 const SIDE: [u8; 3] = [8, 10, 18];
 const ART_BG: [u8; 3] = [14, 18, 28];
 const ART_EDGE: [u8; 3] = [40, 48, 64];
-const ART_Y0: i32 = 48; // 2-line bilingual header (JA + EN)
+const ART_Y0: i32 = 48; // text-show / roulette-spin header band (portrait mode leaves it empty)
 const ART_H: i32 = 300;
 const CODE_X0: i32 = 8;
 const CODE_Y0: i32 = ART_Y0 + ART_H + 8;
@@ -830,18 +830,22 @@ impl Panel {
         self.redraw_text();
     }
 
-    /// Header + code rows only (cheap: ~22 rows of glyphs).
+    /// Header (text-show and roulette spin only) + code rows (cheap: ~22 rows of glyphs).
+    /// Portrait mode keeps the top band empty: the bilingual slot captions already
+    /// say who drew what, and repeating them at y=2 looked like a duplicate title.
     fn redraw_text(&mut self) {
         fill(&mut self.img, 0, 0, PANEL_W, ART_Y0 - 1, SIDE);
-        let (head_ja, head_en) = self.header_pair();
-        let hc = [160, 170, 190];
-        if !head_ja.is_empty() {
-            crate::nukumi_outfit::draw_ui_text(&mut self.img, PANEL_W, PANEL_H, 10, 2, &head_ja, hc, None);
-            if !head_en.is_empty() {
-                crate::nukumi_outfit::draw_ui_text(&mut self.img, PANEL_W, PANEL_H, 10, 24, &head_en, hc, None);
+        if self.text_mode {
+            let (head_ja, head_en) = self.header_pair();
+            let hc = [160, 170, 190];
+            if !head_ja.is_empty() {
+                crate::nukumi_outfit::draw_ui_text(&mut self.img, PANEL_W, PANEL_H, 10, 2, &head_ja, hc, None);
+                if !head_en.is_empty() {
+                    crate::nukumi_outfit::draw_ui_text(&mut self.img, PANEL_W, PANEL_H, 10, 24, &head_en, hc, None);
+                }
+            } else {
+                crate::nukumi_outfit::draw_ui_text(&mut self.img, PANEL_W, PANEL_H, 10, 8, &head_en, hc, None);
             }
-        } else {
-            crate::nukumi_outfit::draw_ui_text(&mut self.img, PANEL_W, PANEL_H, 10, 8, &head_en, hc, None);
         }
         fill(&mut self.img, 0, CODE_Y0 - 2, PANEL_W, PANEL_H - CODE_Y0 + 2, SIDE);
         let start = self.rows.len().saturating_sub(CODE_ROWS);

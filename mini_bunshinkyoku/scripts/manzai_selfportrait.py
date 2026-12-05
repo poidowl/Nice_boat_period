@@ -624,8 +624,11 @@ class Subject:
         return t
 
     def label_ja(self, drawing: bool = False) -> str:
-        """画面・司会用。P 12/5「Macが描いたPC」。描いている最中の見出しだけ「が描く」。
-        テキスト番組（確率占い）は「書いた」。"""
+        """画面・司会用。自画像は「Macの自画像」。相方は P 12/5「Macが描いたPC」。
+        描いている最中の見出しだけ「が描く」。テキスト番組（確率占い）は「書いた」。
+        コメントルーレットの絵は「Macが描いた注文絵」。"""
+        if self.kind == "self":
+            return f"{WHO[self.drawer]}の自画像"
         if self.kind == "textshow":
             verb = "が書く" if drawing else "が書いた"
             return f"{WHO[self.drawer]}{verb}{self.short_ja()}"
@@ -634,6 +637,8 @@ class Subject:
 
     def label_en(self, drawing: bool = False) -> str:
         d, sub = WHO[self.drawer], self.short_en()
+        if self.kind == "self":
+            return f"{d} self-portrait"
         if self.kind == "textshow":
             return f"{d} writes {sub}" if drawing else f"{sub}, written by {d}"
         return f"{d} draws {sub}" if drawing else f"{sub}, drawn by {d}"
@@ -1246,7 +1251,7 @@ def mc_end(last: dict, name: dict) -> tuple[str, str] | None:
     if s is None:
         return None
     who = name[s.drawer]
-    done = s.label_ja()  # 「Macが描いたPC」／テキスト番組は「Macが書いた占い」
+    done = s.label_ja()  # 「Macの自画像」／「Macが描いたPC」／「Macが描いた注文絵」／テキスト番組は「Macが書いた占い」
     if s.kind == "textshow":
         if not last.get("ok"):
             return f"{done}は、途中で止まってしまいました。", "mc"
