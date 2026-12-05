@@ -11,6 +11,8 @@ P の流れ: モデルの出力 → 転写（coop_code.check が NG のコマン
 1. ゴール決め: 片方が「お題」「ゴール」「何ができたら完成か」と、日本語の題（TITLE_JA）と日本語の完成条件（DONE_JA）、
    完成時のコード行数（LINES、空でない行の下限）を出す（P 12/5 19:32「完成条件にコードの行数、足してくれ。二人に提案させるのは同様」）。
    もう片方が直す。合意（AGREE: YES）で確定。三回目で締める。行数の決め方もゴールと同じ（交互に提案し、合意か三回目で固める）。
+   M1 の CPU 負荷（1分負荷/CPU数。70%未満を余裕あり）をゴール決めのプロンプトに渡す（P 12/5 19:58）。
+   余裕があれば前回の行数×1.25を次の下限・デフォルトにする（上限280）。負荷があるときは上げない（同じか下げる）。
 2. 制作の1サイクル（1回の take が1サイクル）:
    - PC は手を動かさない。今のコード（字下げを落とした短い形）と Mac の直前の編集を見て、
      なじり（JAB）、「足りんもの」最大3つ（または NONE）、次に Mac がやるべき1つの提案（PICK）を短く言う（目安 100 トークン）。
@@ -58,6 +60,8 @@ ADD_MAX_LINES = cc.MAX_LINES
 LINES_MIN = 20              # 完成条件の行数の下限（空でない行。P 12/5 19:32）
 LINES_MAX = cc.MAX_LINES    # 転写の行数上限（280）まで
 LINES_DEFAULT = 40          # 提案が無い・取れないときの行数
+LINES_RISE = 1.25           # 余裕があるときの、前回行数に対する次の下限・デフォルト
+LOAD_HEADROOM = 0.70        # 1分負荷 / CPU数 がこれ未満なら余裕あり
 ADD_MAX_COLS = 160
 CODE_MAX = cc.MAX_BYTES     # コードの上限（バイト）
 SHOW_CODE_LINES = 4         # 左の列に出す、変わったコードの行数
@@ -137,7 +141,7 @@ def new_piece(first: str) -> dict:
 def new_state() -> dict:
     return {"v": 3, "phase": "goal", "n": 0, "next_actor": "maru3", "piece": new_piece("maru3"),
             "finished": [], "takes": 0, "last_seg": None, "last_archive": None, "prev": None,
-            "last_code": "", "last_coop_result": ""}
+            "last_code": "", "last_coop_result": "", "last_lines": 0}
 
 
 def load_state(work) -> dict:
@@ -298,6 +302,72 @@ def lines_status(piece: dict) -> str:
     return f"{code_line_count(piece.get('code') or '')} / {piece_line_target(piece)}"
 
 
+def cpu_load() -> dict:
+    """manzai_loop が動いているマシン（M1）自身の CPU 負荷。追加のプロセスは立てない。"""
+    ncpu = os.cpu_count() or 1
+    try:
+        load1 = float(os.getloadavg()[0])
+    except (AttributeError, OSError):
+        return {"pct": None, "headroom": False, "load1": None, "ncpu": ncpu}
+    frac = load1 / ncpu
+    pct = int(round(100.0 * frac))
+    if pct < 0:
+        pct = 0
+    return {"pct": pct, "headroom": frac < LOAD_HEADROOM, "load1": load1, "ncpu": ncpu}
+
+
+def raised_lines(last: int) -> int:
+    """ceil(last * LINES_RISE) を 20..280 に収める。"""
+    n = int(last) if isinstance(last, int) and last > 0 else 0
+    if n <= 0:
+        return LINES_DEFAULT
+    return clamp_lines((n * 5 + 3) // 4)
+
+
+def last_line_target(st: dict) -> int:
+    n = st.get("last_lines")
+    if isinstance(n, int) and n > 0:
+        return clamp_lines(n)
+    fin = (st.get("finished") or [])
+    if fin:
+        n = fin[-1].get("lines")
+        if isinstance(n, int) and n > 0:
+            return clamp_lines(n)
+    return 0
+
+
+def line_bounds(last_lines: int, load: dict | None = None) -> tuple[int, int]:
+    """次の作品の (floor, default)。余裕ありなら前回×1.25。負荷時は下限を上げない。"""
+    load = load if load is not None else cpu_load()
+    last = last_lines if isinstance(last_lines, int) and last_lines > 0 else 0
+    if last and load.get("headroom"):
+        n = raised_lines(last)
+        return n, n
+    floor = LINES_MIN
+    default = clamp_lines(last) if last else LINES_DEFAULT
+    return floor, default
+
+
+def apply_line_floor(n, floor: int, default: int) -> int:
+    if not isinstance(n, int) or n <= 0:
+        return default
+    return clamp_lines(max(floor, n))
+
+
+def cpu_hint_ja(load: dict | None, last_lines: int, floor: int) -> str:
+    """ゴール決めの user に足す一行。画面・司会には出さない。"""
+    bits = []
+    if load and load.get("pct") is not None:
+        tag = "余裕あり" if load.get("headroom") else "余裕なし"
+        bits.append(f"M1のCPU負荷 {load['pct']}%（{tag}）")
+    if last_lines:
+        if load and load.get("headroom"):
+            bits.append(f"前回の行数は{last_lines}。余裕があるので今回の行数は{floor}以上。")
+        else:
+            bits.append(f"前回の行数は{last_lines}。負荷があるので行数は前回と同じか、下げてよい。")
+    return " ".join(bits)
+
+
 # ---- ゴール決め -----------------------------------------------------------------------------------
 _KEY = re.compile(r"^\s*(TITLE_JA|DONE_JA|JAB|COMMENT|THEME|GOAL|DONE\s*WHEN|DONE|AGREE|MISSING|PICK|NEXT|EDIT|CODE|ADD|"
                   r"MIN\s*LINES|LINES)"
@@ -409,7 +479,7 @@ CONTRACT = ("THE CODE CONTRACT. The code is the BODY of a JavaScript function th
             "};")
 
 
-def goal_system(me: str, call: int, last_piece: str = "") -> str:
+def goal_system(me: str, call: int, last_piece: str = "", last_lines: int = 0, load: dict | None = None) -> str:
     name, partner = WHO[me], WHO[PARTNER[me]]
     if call == 1:
         role = ("YOU PROPOSE. Choose the scene freely and pitch a GOAL, what counts as DONE, and a minimum line count "
@@ -421,9 +491,22 @@ def goal_system(me: str, call: int, last_piece: str = "") -> str:
         role = ("Your partner revised the goal below. If you can live with it, repeat it with AGREE: YES. If not, counter ONCE with "
                 "AGREE: NO; the meeting closes after this, and the last version is the goal.")
     prior = f"\nThe last scene you two made was: {last_piece}. Choose something different." if last_piece else ""
+    floor, _default = line_bounds(last_lines, load if load is not None else {"pct": None, "headroom": False})
+    load_note = ""
+    if load and load.get("pct") is not None:
+        tag = "headroom" if load.get("headroom") else "loaded"
+        load_note = (f" The host Mac's CPU load is {load['pct']}% ({tag}). "
+                     "When there is headroom, set a higher GOAL and more LINES than the last piece; "
+                     "when it is loaded, keep LINES the same or lower.")
+        if last_lines and load.get("headroom"):
+            load_note += f" LINES must be at least {floor} (last piece was {last_lines})."
+        elif last_lines:
+            load_note += f" The last piece's LINES was {last_lines}."
+    elif last_lines:
+        load_note = f" The last piece's LINES was {last_lines}."
     return (BASE.format(me=name, partner=partner) + "\nFirst you two fix the GOAL, what counts as DONE, and LINES "
             "(how many non-empty lines of code the finished scene must have, a minimum). The scene is made "
-            "from simple 3D shapes, lights and movement (no text, no images)." + prior + "\n"
+            "from simple 3D shapes, lights and movement (no text, no images)." + prior + load_note + "\n"
             + TONE + "\n" + role + "\n"
             "Reply with EXACTLY these 8 lines and nothing else:\n"
             "JAB: one short tease about your partner's sloppy wording (or about their last piece if there was none yet)\n"
@@ -432,16 +515,21 @@ def goal_system(me: str, call: int, last_piece: str = "") -> str:
             "DONE WHEN: what must be visible for it to count as finished, at most 16 words\n"
             "TITLE_JA: the scene's title in short Japanese, at most 12 characters\n"
             "DONE_JA: the DONE WHEN in short Japanese, at most 30 characters\n"
-            "LINES: a number from 20 to 280 (non-empty lines the finished code must have, at least)\n"
+            f"LINES: a number from {floor} to 280 (non-empty lines the finished code must have, at least)\n"
             "AGREE: YES or NO")
 
 
-def goal_user(cur: dict, call: int) -> str:
+def goal_user(cur: dict, call: int, last_lines: int = 0, load: dict | None = None) -> str:
+    info = load if load is not None else {"pct": None, "headroom": False}
+    floor, _default = line_bounds(last_lines, info)
+    lead = cpu_hint_ja(info, last_lines, floor)
     if call == 1:
-        return "Propose the goal now."
-    return (f"THEME: {cur['theme']}\nGOAL: {cur['goal']}\nDONE WHEN: {cur['done_when']}\n"
-            f"TITLE_JA: {cur.get('title_ja') or ''}\nDONE_JA: {cur.get('done_ja') or ''}\n"
-            f"LINES: {cur['lines'] if cur.get('lines') else ''}\nYour answer now.")
+        body = "Propose the goal now."
+    else:
+        body = (f"THEME: {cur['theme']}\nGOAL: {cur['goal']}\nDONE WHEN: {cur['done_when']}\n"
+                f"TITLE_JA: {cur.get('title_ja') or ''}\nDONE_JA: {cur.get('done_ja') or ''}\n"
+                f"LINES: {cur['lines'] if cur.get('lines') else ''}\nYour answer now.")
+    return (lead + "\n" + body) if lead else body
 
 
 # ---- サイクル（PC が意見、Mac が書く） ----------------------------------------------------------
@@ -892,8 +980,9 @@ def finish_piece(work, st: dict, result: str) -> None:
     p = st["piece"]
     arch = archive_piece(work, st, result)
     st["last_archive"] = arch
+    st["last_lines"] = piece_line_target(p)
     st["finished"] = (st.get("finished") or [])[-(KEEP_FINISHED - 1):] + [
-        {"theme": p["theme"], "result": result, "turns": p["turn"]}]
+        {"theme": p["theme"], "result": result, "turns": p["turn"], "lines": piece_line_target(p)}]
     if p.get("code"):
         st["last_code"] = p["code"]      # 次の作品の最初の編集が通るまで、この絵を出しっぱなし
     st["n"] += 1
@@ -1084,11 +1173,14 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
     return stats
 
 
-def _goal_take(st: dict, work, ask, put, reset, show_card, should_stop, stats) -> str:
+def _goal_take(st: dict, work, ask, put, reset, show_card, should_stop, stats, load=None) -> str:
     piece = st["piece"]
     cur = {"theme": "", "goal": "", "done_when": "", "title_ja": "", "done_ja": "", "lines": 0}
     who = piece["first"]
     last_piece = (st.get("finished") or [{}])[-1].get("theme", "") if st.get("finished") else ""
+    load = cpu_load() if load is None else load
+    last_lines = last_line_target(st)
+    floor, default = line_bounds(last_lines, load)
     agreed = False
     for call in range(1, GOAL_CALLS + 1):
         if should_stop():
@@ -1107,9 +1199,11 @@ def _goal_take(st: dict, work, ask, put, reset, show_card, should_stop, stats) -
             if k in ("JAB", "THEME", "GOAL", "DONEWHEN", "LINES", "AGREE") and v:
                 put(("# JAB: " if k == "JAB" else f"{k}: ") + v)
 
-        ask(who, goal_system(who, call, last_piece), goal_user(cur, call), GOAL_TOKENS, route)
+        ask(who, goal_system(who, call, last_piece, last_lines, load), goal_user(cur, call, last_lines, load), GOAL_TOKENS, route)
         got = parse_goal("\n".join(buf))
         cur = merge_goal(cur, got)
+        if cur.get("lines"):
+            cur["lines"] = apply_line_floor(cur["lines"], floor, default)
         piece["goal_log"].append({"who": WHO[who], "call": call, "jab": got["jab"], "agree": got["agree"],
                                   "goal": got["goal"], "done_when": got["done_when"], "lines": got.get("lines")})
         piece.update(theme=cur["theme"], goal=cur["goal"], done_when=cur["done_when"], title_ja=cur.get("title_ja") or "",
@@ -1131,7 +1225,7 @@ def _goal_take(st: dict, work, ask, put, reset, show_card, should_stop, stats) -
         save_state(work, st)
         return "goal_fail"
     last_speaker = who if agreed else PARTNER[who]
-    piece["lines"] = cur.get("lines") or LINES_DEFAULT
+    piece["lines"] = apply_line_floor(cur.get("lines") or 0, floor, default)
     put(">> GOAL FIXED: " + short(cur["goal"], 36) + f"  LINES: {piece['lines']}")
     piece["theme"] = cur["theme"] or short(cur["goal"], 28)
     st["phase"] = "build"

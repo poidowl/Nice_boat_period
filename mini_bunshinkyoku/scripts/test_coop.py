@@ -364,6 +364,7 @@ class Lifecycle(Env, unittest.TestCase):
         self.assertIn("return function update", seen[4])
         s = C.load_state(self.work)
         self.assertEqual((s["n"], s["phase"], s["piece"]["first"], s["next_actor"]), (1, "goal", "robo", "robo"))
+        self.assertEqual(s["last_lines"], 20)
         self.assertEqual(s["last_code"] + "\n", seen[4])
         arch = sorted((self.work / "coop_build" / "archive").glob("*"))
         self.assertEqual([a.suffix for a in arch], [".js", ".json", ".txt"])
@@ -580,6 +581,103 @@ class Rotation(unittest.TestCase):
             os.environ.pop("MANZAI_KIKAKU_EVERY")
         self.assertEqual(ks[2], "kikaku")
         self.assertEqual(ks[3], "coop")
+
+
+class CpuLoad(Env, unittest.TestCase):
+    def tearDown(self):
+        C.cpu_load = self._orig_cpu_load
+        super().tearDown()
+
+    def setUp(self):
+        self._orig_cpu_load = C.cpu_load
+        super().setUp()
+
+    def _set_load(self, pct, headroom, ncpu=8):
+        load1 = (pct / 100.0) * ncpu
+        C.cpu_load = lambda: {"pct": pct, "headroom": headroom, "load1": load1, "ncpu": ncpu}
+        return C.cpu_load()
+
+    def test_line_bounds_rise_only_with_headroom(self):
+        busy = {"pct": 85, "headroom": False, "load1": 6.8, "ncpu": 8}
+        free = {"pct": 25, "headroom": True, "load1": 2.0, "ncpu": 8}
+        self.assertEqual(C.raised_lines(40), 50)
+        self.assertEqual(C.raised_lines(50), 63)
+        self.assertEqual(C.raised_lines(250), C.LINES_MAX)
+        self.assertEqual(C.raised_lines(C.LINES_MAX), C.LINES_MAX)
+        self.assertEqual(C.line_bounds(40, free), (50, 50))
+        self.assertEqual(C.line_bounds(40, busy), (C.LINES_MIN, 40))
+        self.assertEqual(C.line_bounds(0, free), (C.LINES_MIN, C.LINES_DEFAULT))
+        self.assertEqual(C.apply_line_floor(20, 50, 50), 50)
+        self.assertEqual(C.apply_line_floor(80, 50, 50), 80)
+        self.assertEqual(C.apply_line_floor(0, 50, 50), 50)
+        self.assertEqual(C.apply_line_floor(20, C.LINES_MIN, 40), 20)
+
+    def test_cpu_load_is_local_and_has_no_extra_process(self):
+        info = C.cpu_load()
+        self.assertIn("pct", info)
+        self.assertIn("headroom", info)
+        self.assertIsInstance(info["ncpu"], int)
+        self.assertGreaterEqual(info["ncpu"], 1)
+        src = Path(C.__file__).read_text()
+        self.assertIn("os.getloadavg()", src)
+        self.assertNotIn("subprocess", src)
+        self.assertNotIn("launchd", src)
+
+    def test_goal_prompts_carry_the_load_line(self):
+        load = {"pct": 25, "headroom": True, "load1": 2.0, "ncpu": 8}
+        sys = C.goal_system("maru3", 1, last_lines=40, load=load)
+        user = C.goal_user({"theme": "", "goal": "", "done_when": "", "lines": 0}, 1, last_lines=40, load=load)
+        self.assertIn("M1のCPU負荷 25%（余裕あり）", user)
+        self.assertIn("前回の行数は40。余裕があるので今回の行数は50以上。", user)
+        self.assertIn("CPU load is 25% (headroom)", sys)
+        self.assertIn("LINES must be at least 50", sys)
+        self.assertIn("from 50 to 280", sys)
+        self.assertIn("ライブコンビ漫才コーディング", sys)
+        self.assertNotIn("共同制作", sys)
+        self.assertNotIn("共同制作", user)
+        busy = {"pct": 90, "headroom": False, "load1": 7.2, "ncpu": 8}
+        user2 = C.goal_user({"theme": "t", "goal": "g", "done_when": "d", "title_ja": "", "done_ja": "", "lines": 40},
+                            2, last_lines=40, load=busy)
+        self.assertIn("M1のCPU負荷 90%（余裕なし）", user2)
+        self.assertIn("負荷があるので行数は前回と同じか、下げてよい。", user2)
+        # 引数なしの既存形は 20..280 のまま（「8 lines」契約）
+        plain = C.goal_system("maru3", 1)
+        self.assertIn("8 lines", plain)
+        self.assertIn("from 20 to 280", plain)
+
+    def test_headroom_raises_a_too_low_proposal(self):
+        self._set_load(25, True)
+        st = C.new_state()
+        st["last_lines"] = 40
+        C.save_state(self.work, st)
+        sc = Script(GOAL)
+        self.take(sc)
+        s = C.load_state(self.work)
+        self.assertEqual(s["piece"]["lines"], 50)
+        self.assertTrue(any("M1のCPU負荷 25%（余裕あり）" in c["user"] for c in sc.calls), sc.calls[0]["user"])
+        self.assertTrue(any("50%" not in c["user"] and "25%" in c["user"] for c in sc.calls))
+        for e in events(self.work):
+            if e["t"] == "line":
+                self.assertTrue(e["text"].isascii(), e["text"])
+
+    def test_loaded_cpu_keeps_or_lowers(self):
+        self._set_load(90, False)
+        st = C.new_state()
+        st["last_lines"] = 40
+        C.save_state(self.work, st)
+        sc = Script(GOAL)  # LINES: 20 を提案 = 下げてよい
+        self.take(sc)
+        s = C.load_state(self.work)
+        self.assertEqual(s["piece"]["lines"], 20)
+        self.assertTrue(any("M1のCPU負荷 90%（余裕なし）" in c["user"] for c in sc.calls))
+        # 提案が無いときは前回の行数を維持
+        st = C.new_state()
+        st["last_lines"] = 40
+        C.save_state(self.work, st)
+        no_lines = [x.replace("LINES: 20\n", "") for x in GOAL]
+        sc = Script(no_lines)
+        self.take(sc)
+        self.assertEqual(C.load_state(self.work)["piece"]["lines"], 40)
 
 
 class Mc(unittest.TestCase):
