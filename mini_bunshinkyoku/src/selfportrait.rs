@@ -693,6 +693,9 @@ pub struct Panel {
     pc: Slot,
     /// `fmt=text` start: the art box is a terminal, not two portrait slots.
     text_mode: bool,
+    /// `fmt=coop` (T-46): a text take whose lines are split — `card:true` lines go only to the centre card (`term_lines`),
+    /// the rest only to the left code column (`rows`). `reset` events clear either side.
+    coop_mode: bool,
     term_lines: Vec<(String, TermKind)>,
     await_punch: bool,
     caption_ja: String,
@@ -752,6 +755,7 @@ impl Panel {
             mac: Slot::new(Who::Mac),
             pc: Slot::new(Who::Pc),
             text_mode: false,
+            coop_mode: false,
             term_lines: Vec::new(),
             await_punch: false,
             caption_ja: String::new(),
@@ -953,6 +957,7 @@ impl Panel {
                             self.take_target = None;
                             self.subject = None;
                             self.text_mode = false;
+                            self.coop_mode = false;
                             self.term_lines.clear();
                             self.rows.clear();
                             self.redraw_all();
@@ -991,7 +996,9 @@ impl Panel {
                     drawer: who,
                     own_portrait: self.subject.as_deref() == Some("self-portrait"),
                 });
-                self.text_mode = json_str(ev, "fmt").as_deref() == Some("text");
+                let fmt = json_str(ev, "fmt");
+                self.text_mode = matches!(fmt.as_deref(), Some("text") | Some("coop"));
+                self.coop_mode = fmt.as_deref() == Some("coop");
                 self.term_lines.clear();
                 self.await_punch = false;
                 self.caption_ja = label_ja.clone();
@@ -1031,6 +1038,7 @@ impl Panel {
                         self.take_target = None;
                         self.slot_mut(who).elems.clear();
                         self.text_mode = false;
+                        self.coop_mode = false;
                         self.term_lines.clear();
                         self.rows.clear();
                         self.redraw_all();
@@ -1044,6 +1052,24 @@ impl Panel {
                     Verdict::Allow => {}
                 }
                 // 2. Text-show lines skip the SVG whitelist and go to the terminal.
+                if self.coop_mode {
+                    // T-46: one line goes to ONE side. The fuse already ran above on the raw line.
+                    if json_bool(ev, "card") == Some(true) {
+                        let term = term_display(&raw);
+                        let (tk, _) = term_kind(&term, false);
+                        if !term.trim().is_empty() {
+                            self.term_lines.push((term, tk));
+                            if self.term_lines.len() > 40 {
+                                self.term_lines.drain(..self.term_lines.len() - 40);
+                            }
+                        }
+                    } else {
+                        let (shown, rk) = code_row_for_text(&raw);
+                        self.push_rows(&shown, rk);
+                    }
+                    self.redraw_all();
+                    return None;
+                }
                 if self.text_mode {
                     let term = term_display(&raw);
                     let (tk, next_punch) = term_kind(&term, self.await_punch);
@@ -1078,6 +1104,23 @@ impl Panel {
                     Line::Reject => self.push_rows(&shown, RowKind::Reject),
                 }
                 self.redraw_text();
+                None
+            }
+            "reset" => {
+                // T-46 (coop only): clear the centre card and/or the left code column at the start of a turn.
+                if !self.coop_mode
+                    || self.aborted_seg.as_deref() == Some(seg.as_str())
+                    || self.drawing.as_ref().map(|(w, s)| (*w, s.as_str())) != Some((who, seg.as_str()))
+                {
+                    return None;
+                }
+                if json_bool(ev, "card") == Some(true) {
+                    self.term_lines.clear();
+                }
+                if json_bool(ev, "code") == Some(true) {
+                    self.rows.clear();
+                }
+                self.redraw_all();
                 None
             }
             "end" => {
@@ -1216,6 +1259,10 @@ pub fn poll(work_dir: &Path, now: Instant) -> PollResult {
     for ev in text.lines().filter(|l| !l.trim().is_empty()) {
         res.lines += 1;
         if let Some(reason) = p.apply_event(ev) {
+            // T-46: tell the writer which take tripped the fuse, so it can roll its saved state back (no replay of the same text).
+            if let Some(seg) = p.aborted_seg.as_deref() {
+                append_blocked(work_dir, seg, &reason);
+            }
             res.nice_boat.get_or_insert(reason);
         }
     }
@@ -1226,6 +1273,20 @@ pub fn poll(work_dir: &Path, now: Instant) -> PollResult {
     drop(p);
     crate::avatar::queue(cmds);
     res
+}
+
+/// `<work>/selfportrait/blocked.jsonl`: one line per take the fuse stopped (`seg` + reason). Only ids and the fuse's own reason; never the text.
+pub fn blocked_line(seg: &str, reason: &str) -> String {
+    let clean = |t: &str| -> String { t.chars().filter(|c| c.is_ascii_alphanumeric() || "-_:. ".contains(*c)).take(80).collect() };
+    format!("{{\"seg\": \"{}\", \"reason\": \"{}\"}}\n", clean(seg), clean(reason))
+}
+
+pub fn append_blocked(work_dir: &Path, seg: &str, reason: &str) {
+    use std::io::Write;
+    let path = work_dir.join("selfportrait").join("blocked.jsonl");
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = f.write_all(blocked_line(seg, reason).as_bytes());
+    }
 }
 
 fn read_from(path: &Path, pos: u64, n: u64) -> std::io::Result<Vec<u8>> {
@@ -1390,7 +1451,9 @@ impl Panel {
         let mut y = 50;
         for (line, kind) in self.term_lines.iter().rev().take(((h - 56) / 20) as usize).collect::<Vec<_>>().into_iter().rev() {
             let c = term_colour(*kind);
-            crate::nukumi_outfit::draw_ui_text(&mut img, w, h, 8, y, line, c, None);
+            // T-46: coop rows come from models; clip by pixel width so a wide line never spills out of the card.
+            let shown = if self.coop_mode { clip_to_width(line, w - 16) } else { line.clone() };
+            crate::nukumi_outfit::draw_ui_text(&mut img, w, h, 8, y, &shown, c, None);
             y += 20;
             if y + 18 > h - 4 {
                 break;
@@ -1430,6 +1493,19 @@ impl Panel {
         let col = (last.chars().count() as i32).min(CODE_COLS as i32 - 1);
         (CODE_X0 + col * font::CELL_W, CODE_TOP + (shown as i32 - 1) * font::CELL_H)
     }
+}
+
+/// Longest prefix of `s` that is at most `max_w` px wide (the font is proportional).
+fn clip_to_width(s: &str, max_w: i32) -> String {
+    let mut out = String::new();
+    for ch in s.chars() {
+        out.push(ch);
+        if crate::nukumi_outfit::text_width(&out) > max_w {
+            out.pop();
+            break;
+        }
+    }
+    out
 }
 
 fn card_fill(img: &mut [u8], bw: i32, bh: i32, x: i32, y: i32, w: i32, h: i32, c: [u8; 3]) {

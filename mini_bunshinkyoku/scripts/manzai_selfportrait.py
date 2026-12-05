@@ -22,6 +22,8 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+import manzai_coop as coopm
+
 KEYS_ORDER = ("maru3", "robo")  # Mac が先、PC が後（交代で一人ずつ。ブンが決めた順）
 WHO = {"maru3": "Mac", "robo": "PC"}
 VIEWBOX = {"maru3": "0 0 240 210", "robo": "0 0 200 330"}
@@ -1113,10 +1115,18 @@ class Subject:
         s.already = None
         return s
 
+    @classmethod
+    def coop(cls, key: str, info: dict | None = None) -> "Subject":
+        """共同制作（T-46）。info = coopm.snapshot(work)（司会の「第N回」用）。結果は play_coop が outcome に入れる。"""
+        s = cls("coop", key, coopm.TITLE_EN, coopm.TITLE_JA, FREE_VIEWBOX, None, coopm.TURN_TOKENS)
+        s.info = dict(info or {})
+        s.outcome = {}
+        return s
+
     @property
     def is_text(self) -> bool:
         """絵ではなくテキストだけの番組（左の枠が端末になる）。"""
-        return self.kind in ("textshow", "sumgame", "kikaku")
+        return self.kind in ("textshow", "sumgame", "kikaku", "coop")
 
     @property
     def header_en(self) -> str:
@@ -1143,6 +1153,8 @@ class Subject:
             return "足し算"
         if self.kind == "kikaku":
             return "きかく"
+        if self.kind == "coop":
+            return "ものづくり"
         if self.kind == "roulette":
             return "注文絵"
         return {
@@ -1167,6 +1179,8 @@ class Subject:
             return "an exact sum"
         if self.kind == "kikaku":
             return "a planning meeting"
+        if self.kind == "coop":
+            return "a piece built together"
         if self.kind == "roulette":
             return "orders"
         t = self.title_en
@@ -1185,6 +1199,8 @@ class Subject:
             return "MacとPCの足し算"          # 二人でやる。「が書いた」は付けない
         if self.kind == "kikaku":
             return KIKAKU_LABEL_JA            # 二人の会議。アトラスに 企/議 が無いので「かいぎ」
+        if self.kind == "coop":
+            return coopm.LABEL_JA             # 二人で作る。アトラスに 共/同/作 が無いのでかな
         if self.is_text:
             verb = "が書く" if drawing else "が書いた"
             return f"{WHO[self.drawer]}{verb}{self.short_ja()}"
@@ -1199,6 +1215,8 @@ class Subject:
             return "Mac & PC: exact sum"
         if self.kind == "kikaku":
             return "Mac & PC: planning"
+        if self.kind == "coop":
+            return coopm.LABEL_EN
         if self.is_text:
             return f"{d} writes {sub}" if drawing else f"{sub}, written by {d}"
         return f"{d} draws {sub}" if drawing else f"{sub}, drawn by {d}"
@@ -1223,6 +1241,8 @@ class Subject:
             return sum_system(self.drawer, self.game)
         if self.kind == "kikaku":
             return kikaku_pitch_system(self.drawer, [])
+        if self.kind == "coop":
+            return coopm.turn_system(self.drawer)
         if self.kind == "roulette":
             return roulette_system(self)
         task = TASK_FREE.replace("{TITLE}", self.title_en if self.kind == "free" else f"「{self.title_en}」 (a viewer's request)")
@@ -1242,6 +1262,8 @@ class Subject:
             return "Your move now."
         if self.kind == "kikaku":
             return "Pitch your 3 ideas now."
+        if self.kind == "coop":
+            return "Your turn now."
         if self.kind == "roulette":
             return "Start drawing all three orders now. No erasing."
         return "Start drawing now."
@@ -1514,6 +1536,7 @@ class Rotation:
         self.house_recent: deque = deque(maxlen=ROULETTE_HOUSE_POOL)
         self.sum_recent: deque = deque(maxlen=4)      # 最近の目標（同じ数を続けない）
         self.since_kikaku = 0                          # 企画会議のあとに進んだ通常のお題の数
+        self.since_coop = 0                            # 共同制作のあとに進んだ通常のお題の数
 
     def next_drawer(self, down: set | frozenset = frozenset()) -> str | None:
         k = KEYS_ORDER[self.turn % len(KEYS_ORDER)]
@@ -1522,10 +1545,12 @@ class Rotation:
         return None if k in down else k
 
     def next(self, down: set | frozenset = frozenset(), viewer: str | None = None,
-             pick_free=None, roulette=None, sumgame=None, kikaku: bool = False) -> Subject | None:
+             pick_free=None, roulette=None, sumgame=None, kikaku: bool = False, coop=None) -> Subject | None:
         """roulette: コメントルーレットの枠で呼ぶ関数（視聴者の注文のリストを返す）。None ならスイッチ off で、その枠は自由なお題。
         sumgame: 足し算の枠で呼ぶ関数（視聴者の目標の数のリストを返す）。None ならスイッチ off で、その枠は自由なお題。
-        kikaku: True なら、通常のお題が KIKAKU_EVERY 回進むごとに企画会議を1回はさむ（回転の枠は消費しない）。"""
+        kikaku: True なら、通常のお題が KIKAKU_EVERY 回進むごとに企画会議を1回はさむ（回転の枠は消費しない）。
+        coop: 共同制作の状態を返す関数（coopm.snapshot）。None ならスイッチ off。通常のお題が coop_every() 回進むごとに1回はさむ
+              （回転の枠は消費しない）。企画会議と重なったら企画会議が先で、共同制作は次の回に回る。"""
         k = self.next_drawer(down)
         self.turn += 1
         if k is None:
@@ -1535,8 +1560,16 @@ class Rotation:
         if kikaku and not down and self.since_kikaku >= kikaku_every():
             self.since_kikaku = 0
             return Subject.kikaku(k)
+        if coop is not None and not down and self.since_coop >= coopm.coop_every():
+            self.since_coop = 0
+            try:
+                info = dict(coop() or {})
+            except Exception:
+                info = {}
+            return Subject.coop(k, info)
         kind = self.CYCLE[self.step[k] % len(self.CYCLE)]
         self.since_kikaku += 1
+        self.since_coop += 1
         self.step[k] += 1
         if kind == "self":
             return Subject.self_portrait(k)
@@ -1596,7 +1629,7 @@ def _clip(line: str, n: int) -> str:
 def highlights(lines: list[str], n: int = 4, line_max: int = 90, kind: str | None = None) -> list[str]:
     """描き終わった絵から、話のネタになる行を最大 n 行。注釈（<!-- -->）を優先し、足りなければ末尾の図形で埋める。出た順。
     テキスト番組は末尾の行（パンチライン）を拾う。"""
-    if kind in ("textshow", "sumgame", "kikaku"):
+    if kind in ("textshow", "sumgame", "kikaku", "coop"):
         return [_clip(x, line_max) for x in (lines or [])[-n:]]
     remarks = [(i, x) for i, x in enumerate(lines or []) if remark_of(x)]
     shapes = [(i, x) for i, x in enumerate(lines or []) if is_shape(x)]
@@ -1610,7 +1643,7 @@ def highlights(lines: list[str], n: int = 4, line_max: int = 90, kind: str | Non
 
 def _score_note(rec: dict) -> str:
     subj = rec.get("subject")
-    if getattr(subj, "kind", None) in ("textshow", "sumgame", "kikaku"):
+    if getattr(subj, "kind", None) in ("textshow", "sumgame", "kikaku", "coop"):
         note = f"{rec.get('lines', 0)} lines"
     elif rec.get("score"):
         m, t = rec["score"]
@@ -1736,6 +1769,12 @@ class LiveBoard:
             if s.result == "empty":
                 return "a planning meeting that did not pick a winner"
             return "a planning meeting: they pitch text-only cooperative ideas and vote; the winner goes to the workshop list, not built live"
+        if s.kind == "coop":
+            i = getattr(s, "info", {}) or {}
+            what = i.get("goal") or "a piece of text"
+            r = (getattr(s, "outcome", {}) or {}).get("result")
+            tail = {"complete": " (finished: both said nothing was missing)", "cap": " (turn limit, the MC closed it)"}.get(r or "", "")
+            return f"a piece of text they build together, taking turns: {what}{tail}"
         if s.kind == "roulette":
             return ("a Comment Roulette scene that must contain all three drawn orders: "
                     + "; ".join(o.en for o in s.entries))
@@ -1765,18 +1804,26 @@ class LiveBoard:
             elif s.kind == "kikaku":
                 head = (f"LIVE CODING (on the left of the screen, right now): Mac and PC are in a PLANNING MEETING TOGETHER, "
                         f"{self._what(s)}.\n")
+            elif s.kind == "coop":
+                head = (f"LIVE CODING (on the left of the screen, right now): Mac and PC are building ONE piece of text TOGETHER, "
+                        f"{self._what(s)}. Each turn one lists what is still missing, picks one thing and adds it, "
+                        "and teases the other's sloppy last addition.\n")
             elif s.kind == "textshow":
                 head = (f"LIVE CODING (on the left of the screen, right now): {drawer} is writing "
                         f"{self._what(s)} line by line. Progress: {len(lines)} lines so far.\n")
             else:
                 head = (f"LIVE CODING (on the left of the screen, right now): {drawer} is drawing {self._what(s)} "
                         f"by writing SVG code line by line. Progress: {prog}.\n")
-            head += ("The last lines " + ("on the screen" if s.kind in ("sumgame", "kikaku") else drawer + " wrote") + ":\n"
+            head += ("The last lines " + ("on the screen" if s.kind in ("sumgame", "kikaku", "coop") else drawer + " wrote") + ":\n"
                      + "\n".join(tail) + "\n") if tail else (
                 drawer + " has not written a line yet.\n")
             if s.kind == "sumgame":
                 head += ("You are one of the two players, and you are on the same team. React to the teamwork, a miscount, the nerves, "
                          "or how close the total is; never claim the result before the screen shows it. "
+                         "Talk like a person, not like code.")
+            elif s.kind == "coop":
+                head += ("You are one of the two builders, on the same team, and you needle each other about sloppy work. "
+                         "React to a jab, a missing thing, or the latest addition; tease the work, never the person. "
                          "Talk like a person, not like code.")
             elif s.kind == "kikaku":
                 head += ("You are in the meeting together, same side. React to a pitch or a vote; never claim a winner before the screen shows it. "
@@ -1810,6 +1857,10 @@ class LiveBoard:
                         f"Final total {s.game.total} of {s.game.target}, {s.game.turn} moves, {s.game.miss} miscounts."
                         + ("\nKey lines:\n" + "\n".join(lst["highlights"]) if lst.get("highlights") else "")
                         + "\nReact to how the two of you did as a team (relief, blame, or a joke), in your own voice.")
+            elif s.kind == "coop":
+                head = (f"LIVE CODING (on the left of the screen): Mac and PC just worked on {self._what(s)}."
+                        + ("\nKey lines:\n" + "\n".join(lst["highlights"]) if lst.get("highlights") else "")
+                        + "\nReact to the work and to each other's jabs, as teammates.")
             elif s.kind == "kikaku":
                 head = (f"LIVE CODING (on the left of the screen): Mac and PC just finished {self._what(s)}."
                         + ("\nKey lines:\n" + "\n".join(lst["highlights"]) if lst.get("highlights") else "")
@@ -1865,6 +1916,8 @@ def mc_start(s: Subject, name: dict) -> tuple[str, str]:
         # 目標は整数だけ（ハウスも視聴者も）。決まった文言なので mc。
         return (f"続いては、MacとPCが力を合わせて「{s.title_ja}」。目標は{s.game.target}、"
                 f"一から{s.game.cap}までの数を、それぞれ一回だけ使って交互に足して、ぴったり届けられるか。"), "mc"
+    if s.kind == "coop":
+        return coopm.mc_start_line(getattr(s, "info", {}) or {})
     if s.kind == "kikaku":
         return ("続いては、MacとPCの企画会議です。できるかできないかわからないこと、テキストを出すとできること、"
                 "二人で協力してやること。この三つで、新しい遊びの案を出して、投票します。"), "mc"
@@ -1888,6 +1941,11 @@ def mc_end(last: dict, name: dict) -> tuple[str, str] | None:
         if last.get("ok") and s.result:
             return f"{done}、残念ながら失敗でした。", "mc"
         return f"{done}は、途中で止まってしまいました。", "mc"
+    if s.kind == "coop":
+        out = dict(getattr(s, "outcome", {}) or {})
+        if not last.get("ok") and out.get("result") not in ("complete", "cap"):
+            out["result"] = "stopped"
+        return coopm.mc_end_line(out)
     if s.kind == "kikaku":
         if not last.get("ok") or not s.result:
             return "企画会議は、途中で止まってしまいました。", "mc"
