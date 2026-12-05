@@ -1,5 +1,6 @@
 pub mod air;
 pub mod audio;
+pub mod avatar;
 pub mod build_stamp;
 pub mod factcheck;
 pub mod flash;
