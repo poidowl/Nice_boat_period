@@ -677,6 +677,16 @@ impl StageWorld {
     }
 
     #[cfg(test)]
+    pub(crate) fn camera_x_for_test(&self) -> f32 {
+        self.camera_x
+    }
+
+    #[cfg(test)]
+    pub(crate) fn camera_zoom_for_test(&self) -> f32 {
+        self.camera_zoom
+    }
+
+    #[cfg(test)]
     pub(crate) fn set_layout_on_for_test(&mut self, on: bool) {
         self.layout_on = on;
         self.layout_pinned = true;
@@ -854,20 +864,20 @@ impl StageWorld {
         let blink = (frame_idx % 96) >= 92;
 
         if self.layout_on {
-            // New layout is screen-space: no pan, no zoom, no studio actors in the centre.
-            self.camera_x = CROP_CENTRE_X as f32;
-            self.camera_zoom = ZOOM_NEUTRAL;
+            // New layout: the studio (with its camera) moved to the right column; the centre is the gallery.
             self.render_new_layout(
                 buf,
                 frame_idx,
                 state,
                 is_nukumi,
                 is_robo,
+                is_guest,
                 is_mc,
                 mouth_open,
                 cue,
                 overlay,
                 blink,
+                pan,
                 active_speaker,
                 brain,
             );
@@ -875,144 +885,10 @@ impl StageWorld {
             return;
         }
 
-        // 1. Render living themed background + particles + spotlight cone
-        render_themed_backdrop(
-            buf,
-            frame_idx,
-            (self.bg_r, self.bg_g, self.bg_b),
-            cue.theme,
-            state,
-            CROP_CENTRE_X,
-            pan,
+        // 1-4b. The studio: backdrop, desk, Mac / PC (or their drawings), prop, guest, panda, then the lens zoom.
+        self.draw_studio(
+            buf, 0, 0, frame_idx, state, cue, pan, blink, is_nukumi, is_robo, is_guest, mouth_open,
         );
-
-        // Studio desk
-        fill_rect(buf, 0, 470, WIDTH as i32, 250, [20, 24, 38], 228);
-        let desk_line = match cue.theme {
-            StageTheme::Kotatsu => [217, 119, 6],
-            StageTheme::Cyber => [56, 189, 248],
-            StageTheme::Ninkyo => [225, 29, 72],
-            StageTheme::Breeze => [129, 140, 248],
-        };
-        fill_rect(buf, 160 + pan, 468, 960, 4, desk_line, 255);
-        for mark in 0..9 {
-            fill_rect(buf, 220 + pan + mark * 100, 472, 2, 16, desk_line, 160);
-        }
-
-         // 2. Render ぬくみ on her mark. The camera, not the actor, does the moving.
-        let nx = view_x(self.nukumi_x, self.camera_x);
-        let ny = self.nukumi_y as i32;
-        // T-43: a figure that became its partner's drawing is blitted from its cached sprite instead.
-        let avatar_live = self.avatar_on && self.avatars.any();
-        let jaw_target = if avatar_live {
-            let (spans, t_ms): (&[MouthSpan], Option<u32>) = match self.lip.as_ref() {
-                Some((s, t)) => (s.as_slice(), Some(*t)),
-                None => (&[], None),
-            };
-            crate::avatar::mouth_target(true, spans, t_ms, mouth_open)
-        } else {
-            0.0
-        };
-        let mac_avatar = avatar_live
-            && self.avatars.draw(
-                buf,
-                Who::Mac,
-                nx,
-                ny,
-                self.nukumi_scale * MAC_SIZE_BOOST,
-                if is_nukumi { 255 } else { 215 },
-                if is_nukumi { jaw_target } else { 0.0 },
-            );
-        if !mac_avatar {
-            draw_nukumi(
-                buf,
-                nx,
-                ny,
-                self.nukumi_scale,
-                is_nukumi,
-                blink,
-                mouth_open,
-                cue.mood,
-                frame_idx,
-            );
-        }
-
-        // 3. Render ロボアンカ with spring scale, ColdData HUD visor & audio equalizer
-        let rx = view_x(self.robo_x, self.camera_x);
-        let ry = self.robo_y as i32;
-        let pc_avatar = avatar_live
-            && self.avatars.draw(
-                buf,
-                Who::Pc,
-                rx,
-                ry,
-                self.robo_scale,
-                255,
-                if is_robo { jaw_target } else { 0.0 },
-            );
-        if !pc_avatar {
-            draw_robo_anka(
-                buf,
-                rx,
-                ry,
-                self.robo_scale,
-                is_robo,
-                blink,
-                mouth_open,
-                state,
-                cue,
-                frame_idx,
-            );
-        }
-
-        // 4. Render Center Prop Actor OR Summoned Guest Actor (sliding in from top/bottom wing!)
-        if self.prop_presence > 0.05 {
-            let py = 452 + ((1.0 - self.prop_presence) * 90.0) as i32;
-            draw_desk_prop(
-                buf,
-                view_x(GUEST_MARK_X, self.camera_x),
-                py,
-                self.active_prop,
-                frame_idx,
-            );
-        }
-        if self.guest_presence > 0.04 && !self.guest_name.is_empty() {
-            let gy = 308 - ((1.0 - self.guest_presence) * 260.0) as i32;
-            let gene = ActorGene::from_name_and_spec(&self.guest_name, &self.guest_gene_spec);
-            draw_guest_actor(
-                buf,
-                view_x(GUEST_MARK_X, self.camera_x),
-                gy,
-                0.78 + 0.12 * self.guest_presence,
-                &gene,
-                is_guest,
-                blink,
-                mouth_open,
-                cue.mood,
-                frame_idx,
-            );
-        }
-
-        // 4b. Panda between the two (Chinese slipped into a line): on the desk at the centre mark,
-        // drawn before the zoom so it pans and zooms with the set.
-        if self.panda_frames > 0 {
-            let fade = crate::panda::fade_for(self.panda_frames);
-            self.panda_anchor = (view_x(GUEST_MARK_X, self.camera_x) as f32, PANDA_FOCUS_Y);
-            crate::panda::draw_panda(
-                buf,
-                view_x(GUEST_MARK_X, self.camera_x),
-                468,
-                0.82,
-                frame_idx,
-                fade,
-            );
-            self.panda_frames -= 1;
-        }
-
-        // The viewfinder is the centre band. Pan already slid the set; zoom resamples
-        // that picture. Spill is covered, then the thinking columns and the HUD sit in
-        // screen space so they do not pan or zoom.
-        self.apply_viewfinder_zoom(buf);
         paint_side_columns(buf);
         // Left column: the self-portrait panel (a cached picture; one row copy per frame, nothing parsed here).
         crate::selfportrait::draw_panel(buf, frame_idx);
@@ -1046,6 +922,7 @@ impl StageWorld {
         }
 
         // 6. Top-left LIVE/BEEP + active theme + blocking HUD pill
+        let desk_line = desk_line_for(cue.theme);
         let (badge_bg, badge_txt) = if state == AirState::Beep {
             ([217, 119, 6], "BEEP")
         } else {
@@ -1096,31 +973,49 @@ impl StageWorld {
         self.update_motion_metric(buf);
     }
 
-    /// T-45: left = live code, centre = artefacts, right = Mac & PC, MC pops up in the centre.
+    /// The studio picture (T-45: also the RIGHT column). `dx` slides the whole set sideways (0 = the old centre band
+    /// x 437..843); `col0` is the first screen column the full-width fills paint (0 = the whole frame, as before).
+    /// The same code draws both places, so pan, zoom, desk, guest, prop, panda and the avatars behave identically.
     #[allow(clippy::too_many_arguments)]
-    fn render_new_layout(
+    fn draw_studio(
         &mut self,
         buf: &mut [u8],
+        dx: i32,
+        col0: i32,
         frame_idx: u64,
         state: AirState,
+        cue: &SceneCue,
+        pan: i32,
+        blink: bool,
         is_nukumi: bool,
         is_robo: bool,
-        is_mc: bool,
+        is_guest: bool,
         mouth_open: f32,
-        cue: &SceneCue,
-        overlay: Option<&SubtitleOverlay>,
-        blink: bool,
-        active_speaker: &str,
-        brain: &str,
     ) {
-        use crate::layout::{self, CENTRE_X0, CENTRE_W, MAC_AX, MAC_AY, MC_SCALE, PC_AX, PC_AY};
+        // 1. Render living themed background + particles + spotlight cone
+        render_themed_backdrop(
+            buf,
+            frame_idx,
+            (self.bg_r, self.bg_g, self.bg_b),
+            cue.theme,
+            state,
+            CROP_CENTRE_X + dx,
+            pan,
+            col0,
+        );
 
-        // Flat sides + a dark gallery in the centre (no panning studio, no desk).
-        fill_rect(buf, 0, 0, WIDTH as i32, HEIGHT as i32, SIDE_FILL, 255);
-        layout::fill_gallery(buf);
-        layout::fill_right_floor(buf);
+        // Studio desk
+        fill_rect(buf, col0, 470, WIDTH as i32 - col0, 250, [20, 24, 38], 228);
+        let desk_line = desk_line_for(cue.theme);
+        fill_rect(buf, 160 + pan + dx, 468, 960, 4, desk_line, 255);
+        for mark in 0..9 {
+            fill_rect(buf, 220 + pan + dx + mark * 100, 472, 2, 16, desk_line, 160);
+        }
 
-        // Right column: Mac and PC (transformed avatar if one is installed).
+         // 2. Render ぬくみ on her mark. The camera, not the actor, does the moving.
+        let nx = view_x(self.nukumi_x, self.camera_x) + dx;
+        let ny = self.nukumi_y as i32;
+        // T-43: a figure that became its partner's drawing is blitted from its cached sprite instead.
         let avatar_live = self.avatar_on && self.avatars.any();
         let jaw_target = if avatar_live {
             let (spans, t_ms): (&[MouthSpan], Option<u32>) = match self.lip.as_ref() {
@@ -1135,18 +1030,18 @@ impl StageWorld {
             && self.avatars.draw(
                 buf,
                 Who::Mac,
-                MAC_AX,
-                MAC_AY,
-                FACING_SCALE * MAC_SIZE_BOOST,
+                nx,
+                ny,
+                self.nukumi_scale * MAC_SIZE_BOOST,
                 if is_nukumi { 255 } else { 215 },
                 if is_nukumi { jaw_target } else { 0.0 },
             );
         if !mac_avatar {
             draw_nukumi(
                 buf,
-                MAC_AX,
-                MAC_AY,
-                FACING_SCALE,
+                nx,
+                ny,
+                self.nukumi_scale,
                 is_nukumi,
                 blink,
                 mouth_open,
@@ -1154,22 +1049,26 @@ impl StageWorld {
                 frame_idx,
             );
         }
+
+        // 3. Render ロボアンカ with spring scale, ColdData HUD visor & audio equalizer
+        let rx = view_x(self.robo_x, self.camera_x) + dx;
+        let ry = self.robo_y as i32;
         let pc_avatar = avatar_live
             && self.avatars.draw(
                 buf,
                 Who::Pc,
-                PC_AX,
-                PC_AY,
-                FACING_SCALE,
+                rx,
+                ry,
+                self.robo_scale,
                 255,
                 if is_robo { jaw_target } else { 0.0 },
             );
         if !pc_avatar {
             draw_robo_anka(
                 buf,
-                PC_AX,
-                PC_AY,
-                FACING_SCALE,
+                rx,
+                ry,
+                self.robo_scale,
                 is_robo,
                 blink,
                 mouth_open,
@@ -1178,6 +1077,102 @@ impl StageWorld {
                 frame_idx,
             );
         }
+
+        // 4. Render Center Prop Actor OR Summoned Guest Actor (sliding in from top/bottom wing!)
+        if self.prop_presence > 0.05 {
+            let py = 452 + ((1.0 - self.prop_presence) * 90.0) as i32;
+            draw_desk_prop(
+                buf,
+                view_x(GUEST_MARK_X, self.camera_x) + dx,
+                py,
+                self.active_prop,
+                frame_idx,
+            );
+        }
+        if self.guest_presence > 0.04 && !self.guest_name.is_empty() {
+            let gy = 308 - ((1.0 - self.guest_presence) * 260.0) as i32;
+            let gene = ActorGene::from_name_and_spec(&self.guest_name, &self.guest_gene_spec);
+            draw_guest_actor(
+                buf,
+                view_x(GUEST_MARK_X, self.camera_x) + dx,
+                gy,
+                0.78 + 0.12 * self.guest_presence,
+                &gene,
+                is_guest,
+                blink,
+                mouth_open,
+                cue.mood,
+                frame_idx,
+            );
+        }
+
+        // 4b. Panda between the two (Chinese slipped into a line): on the desk at the centre mark,
+        // drawn before the zoom so it pans and zooms with the set.
+        if self.panda_frames > 0 {
+            let fade = crate::panda::fade_for(self.panda_frames);
+            self.panda_anchor = ((view_x(GUEST_MARK_X, self.camera_x) + dx) as f32, PANDA_FOCUS_Y);
+            crate::panda::draw_panda(
+                buf,
+                view_x(GUEST_MARK_X, self.camera_x) + dx,
+                468,
+                0.82,
+                frame_idx,
+                fade,
+            );
+            self.panda_frames -= 1;
+        }
+
+        // The viewfinder is the centre band. Pan already slid the set; zoom resamples
+        // that picture. Spill is covered, then the thinking columns and the HUD sit in
+        // screen space so they do not pan or zoom.
+        self.apply_viewfinder_zoom(buf, dx);
+    }
+
+    /// T-45: left = live code, centre = artefacts, right = Mac & PC, MC pops up in the centre.
+    #[allow(clippy::too_many_arguments)]
+    fn render_new_layout(
+        &mut self,
+        buf: &mut [u8],
+        frame_idx: u64,
+        state: AirState,
+        is_nukumi: bool,
+        is_robo: bool,
+        is_guest: bool,
+        is_mc: bool,
+        mouth_open: f32,
+        cue: &SceneCue,
+        overlay: Option<&SubtitleOverlay>,
+        blink: bool,
+        pan: i32,
+        active_speaker: &str,
+        brain: &str,
+    ) {
+        use crate::layout::{self, CENTRE_X0, CENTRE_W, MC_SCALE};
+
+        // RIGHT column: today's studio, drawn by the same code with a sideways offset (desk, camera pan and
+        // zoom, guest, prop, panda, Mac and PC or their drawings). It goes first so that whatever spills out of
+        // the column is wiped by the flat sides below. The old centre is no longer drawn, so this nets out.
+        self.draw_studio(
+            buf,
+            layout::STUDIO_DX,
+            layout::BACKDROP_COL0,
+            frame_idx,
+            state,
+            cue,
+            pan,
+            blink,
+            is_nukumi,
+            is_robo,
+            is_guest,
+            mouth_open,
+        );
+        // Flat sides: everything left of the studio, and the thin gutters beside it.
+        fill_rect(buf, 0, 0, layout::STUDIO_X0, HEIGHT as i32, SIDE_FILL, 255);
+        fill_rect(buf, layout::STUDIO_X1, 0, WIDTH as i32 - layout::STUDIO_X1, HEIGHT as i32, SIDE_FILL, 255);
+        // The M1 status display (meter, JST clock, build stamp) is drawn later by `m1_meter::draw`, exactly as
+        // before. Keep what is under it flat, as it was in the old right column, so its pixels do not change.
+        layout::flatten_under_m1_status(buf);
+        layout::fill_gallery(buf);
 
         // Left: live code. Centre: finished (and in-progress) artefacts. Cached; row memcpy only.
         crate::selfportrait::draw_code_column(buf, frame_idx);
@@ -1233,7 +1228,7 @@ impl StageWorld {
             ([220, 38, 38], "LIVE")
         };
         let hud_x = CROP_CENTRE_X - CROP_HALF_W + 14;
-        let desk_line = [129, 140, 248];
+        let desk_line = desk_line_for(cue.theme);
         fill_rect(buf, hud_x, 18, 88, 32, badge_bg, 240);
         draw_ascii(buf, hud_x + 16, 26, 2, badge_txt, [255, 255, 255]);
         let hud_tag = if cue.blocking == StageBlocking::Standard {
@@ -1303,7 +1298,7 @@ impl StageWorld {
 
     /// Magnify or shrink the picture already framed by the pan. The face mark stays put
     /// because the lens is centred on the viewfinder. Screen-space layers are drawn later.
-    fn apply_viewfinder_zoom(&mut self, buf: &mut [u8]) {
+    fn apply_viewfinder_zoom(&mut self, buf: &mut [u8], dx: i32) {
         let zoom = self.camera_zoom;
         if (zoom - ZOOM_NEUTRAL).abs() < 0.0005 {
             return;
@@ -1313,10 +1308,11 @@ impl StageWorld {
         let inv = 1.0 / zoom;
         // The lens zooms about the screen centre; locked onto the panda it zooms about the panda.
         let f = self.panda_focus.clamp(0.0, 1.0);
-        let ax = CROP_CENTRE_X as f32 + (self.panda_anchor.0 - CROP_CENTRE_X as f32) * f;
+        let cx = CROP_CENTRE_X + dx;
+        let ax = cx as f32 + (self.panda_anchor.0 - cx as f32) * f;
         let ay = FACING_Y + (self.panda_anchor.1 - FACING_Y) * f;
-        let x0 = (CROP_CENTRE_X - CROP_HALF_W).max(0);
-        let x1 = (CROP_CENTRE_X + CROP_HALF_W).min(WIDTH as i32);
+        let x0 = (cx - CROP_HALF_W).max(0);
+        let x1 = (cx + CROP_HALF_W).min(WIDTH as i32);
         for y in 0..HEIGHT as i32 {
             let sy = ay + (y as f32 - ay) * inv;
             for x in x0..x1 {
@@ -1404,6 +1400,15 @@ fn fill_circle(buf: &mut [u8], cx: i32, cy: i32, r: i32, c: [u8; 3], alpha: u8) 
     }
 }
 
+fn desk_line_for(theme: StageTheme) -> [u8; 3] {
+    match theme {
+        StageTheme::Kotatsu => [217, 119, 6],
+        StageTheme::Cyber => [56, 189, 248],
+        StageTheme::Ninkyo => [225, 29, 72],
+        StageTheme::Breeze => [129, 140, 248],
+    }
+}
+
 fn render_themed_backdrop(
     buf: &mut [u8],
     frame_idx: u64,
@@ -1412,14 +1417,16 @@ fn render_themed_backdrop(
     state: AirState,
     spot_x: i32,
     pan: i32,
+    col0: i32,
 ) {
+    let col0 = col0.clamp(0, WIDTH as i32) as usize;
     for y in 0..HEIGHT {
         let fy = (y as f32) / (HEIGHT as f32);
         let r = (base_rgb.0 + 18.0 * fy).clamp(6.0, 240.0) as u8;
         let g = (base_rgb.1 + 20.0 * fy).clamp(6.0, 240.0) as u8;
         let b = (base_rgb.2 + 30.0 * fy).clamp(10.0, 245.0) as u8;
         let row = y * WIDTH * 3;
-        for x in 0..WIDTH {
+        for x in col0..WIDTH {
             let p = row + x * 3;
             buf[p] = r;
             buf[p + 1] = g;
@@ -1428,12 +1435,12 @@ fn render_themed_backdrop(
     }
 
     // Theme art is authored on the set. `pan` slides it with the camera; the side columns are painted over later.
-    let band_x0 = CROP_CENTRE_X - CROP_HALF_W;
+    let band_x0 = spot_x - CROP_HALF_W;
     let band_w = CROP_HALF_W * 2;
     match theme {
         StageTheme::Kotatsu => {
             let pulse = (((frame_idx as f32) * 0.08).sin() * 10.0) as i32;
-            fill_circle(buf, CROP_CENTRE_X + pan, 340, 150 + pulse, [145, 62, 32], 70);
+            fill_circle(buf, spot_x + pan, 340, 150 + pulse, [145, 62, 32], 70);
             for i in 0..6 {
                 let px = band_x0 + pan + 36 + (i * 58) + (((frame_idx as f32 * 0.05) + i as f32).sin() * 10.0) as i32;
                 let py = 430 - (((frame_idx * 2 + (i as u64) * 43) % 280) as i32);
@@ -1454,7 +1461,7 @@ fn render_themed_backdrop(
         }
         StageTheme::Ninkyo => {
             let flash = if state == AirState::Beep { 110 } else { 64 };
-            fill_circle(buf, CROP_CENTRE_X + pan, 280, 150, [185, 28, 48], flash);
+            fill_circle(buf, spot_x + pan, 280, 150, [185, 28, 48], flash);
             for i in 0..8 {
                 let px = band_x0 + pan + ((frame_idx * 5 + i * 53) % (band_w as u64)) as i32;
                 let py = 450 - (((frame_idx * 4 + i * 67) % 360) as i32);
@@ -1464,7 +1471,7 @@ fn render_themed_backdrop(
         StageTheme::Breeze => {
             fill_rect(buf, band_x0 + pan + 28, 64, band_w - 56, 220, [12, 18, 38], 190);
             fill_rect(buf, band_x0 + pan + 28, 64, band_w - 56, 3, [99, 102, 241], 210);
-            fill_circle(buf, CROP_CENTRE_X + pan + 70, 120, 22, [254, 249, 195], 220);
+            fill_circle(buf, spot_x + pan + 70, 120, 22, [254, 249, 195], 220);
             for i in 0..10 {
                 let px = band_x0 + pan + ((frame_idx * 2 + i * 41) % (band_w as u64)) as i32;
                 let py = ((frame_idx * 2 + i * 53) % 460) as i32;
@@ -2307,7 +2314,7 @@ pub const BADGE_H: i32 = 32;
 /// Keep in step with `COLUMNS` in `scripts/render_thinking_pgm.py`.
 const THINK_COLS: [(i32, i32, i32, i32); 1] = [(866, 1256, 36, 70)];
 
-const SIDE_FILL: [u8; 3] = [8, 10, 18];
+pub(crate) const SIDE_FILL: [u8; 3] = [8, 10, 18];
 
 /// Replaces the wide backdrop outside the vertical crop with a flat fill, so the studio is drawn
 /// only inside the band. The left column stays empty; the right column carries the thinking text.
