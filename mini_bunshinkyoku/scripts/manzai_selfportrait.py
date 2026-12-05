@@ -325,8 +325,11 @@ def draw(work: Path, key: str, url: str, model: str, timeout: float = 400.0, sho
     stats: dict = {"who": WHO[key], "seg": seg, "lines": 0, "subject": subj.kind, "title": subj.title_en}
     if slot == -1:
         slot = DRAW_SLOT.get(key)
-    ev.put(t="start", who=WHO[key], seg=seg, vb=f"{subj.viewbox[0]} {subj.viewbox[1]}",
-           subject=subj.header_en, label_ja=subj.label_ja(), label_en=subj.label_en())
+    ev_start = dict(t="start", who=WHO[key], seg=seg, vb=f"{subj.viewbox[0]} {subj.viewbox[1]}",
+                    subject=subj.header_en, label_ja=subj.label_ja(), label_en=subj.label_en())
+    if subj.kind == "textshow":
+        ev_start["fmt"] = "text"
+    ev.put(**ev_start)
     try:
         for line in stream_yielding(url, model, subj.system(), subj.user(), subj.max_tokens, timeout, stats,
                                     should_stop, gate, slot, grace):
@@ -352,7 +355,7 @@ def off(work: Path) -> bool:
 #
 # 絵は途切れず描き続ける（Mac と PC が交代、描き終わって ~10 秒で次）。お題は
 #   自画像（寸法書あり・お手本と照合）→ 相方の似顔絵（相方の寸法書・照合）→ 自由なお題（寸法書なし・照合なし）
-# の順に回る。視聴者の「お題：〇〇」は次の絵のお題になる（先に司会が kind=llm で読み、M1 のヒューズを通ってから）。
+# の順に回る（相方のあと、各1回テキスト番組「確率占いの機械」）。視聴者の「お題：〇〇」は次の絵のお題になる（先に司会が kind=llm で読み、M1 のヒューズを通ってから）。
 # 漫才の各行のプロンプトに LiveBoard.context_en() を入れる（追加のモデル呼び出しはしない）。
 # ---------------------------------------------------------------------------
 import random
@@ -362,6 +365,10 @@ from collections import deque
 FREE_VIEWBOX = (240, 240)
 FREE_MAX_TOKENS = 1500
 FREE_SHAPES = "8 to 20"
+
+TEXTSHOW_MAX_TOKENS = 400
+TEXTSHOW_TITLE_EN = "Probability Oracle"
+TEXTSHOW_TITLE_JA = "確率占いの機械"
 
 # 自由なお題（丸・四角・楕円だけで描けるもの）。(英語の題, 司会が読む日本語)
 FREE_SUBJECTS = (
@@ -431,6 +438,10 @@ class Subject:
     def viewer(cls, key: str, text: str) -> "Subject":
         return cls("viewer", key, text, text, FREE_VIEWBOX, None, FREE_MAX_TOKENS)
 
+    @classmethod
+    def textshow(cls, key: str) -> "Subject":
+        return cls("textshow", key, TEXTSHOW_TITLE_EN, TEXTSHOW_TITLE_JA, FREE_VIEWBOX, None, TEXTSHOW_MAX_TOKENS)
+
     @property
     def header_en(self) -> str:
         """左の列の英語見出し（ヒューズ用・互換）。視聴者のお題の生の文字列は出さない。"""
@@ -450,6 +461,8 @@ class Subject:
             return WHO[self.spec_key]
         if self.kind == "viewer":
             return "視聴者"
+        if self.kind == "textshow":
+            return "占い"
         return {
             "アヒルのおもちゃ": "アヒル",
             "マグカップ": "マグ",
@@ -466,6 +479,8 @@ class Subject:
             return WHO[self.spec_key]
         if self.kind == "viewer":
             return "a viewer request"
+        if self.kind == "textshow":
+            return "a luck oracle"
         t = self.title_en
         for a in ("a ", "an ", "the "):
             if t.startswith(a):
@@ -473,12 +488,18 @@ class Subject:
         return t
 
     def label_ja(self, drawing: bool = False) -> str:
-        """画面・司会用。P 12/5「Macが描いたPC」。描いている最中の見出しだけ「が描く」。"""
+        """画面・司会用。P 12/5「Macが描いたPC」。描いている最中の見出しだけ「が描く」。
+        テキスト番組（確率占い）は「書いた」。"""
+        if self.kind == "textshow":
+            verb = "が書く" if drawing else "が書いた"
+            return f"{WHO[self.drawer]}{verb}{self.short_ja()}"
         verb = "が描く" if drawing else "が描いた"
         return f"{WHO[self.drawer]}{verb}{self.short_ja()}"
 
     def label_en(self, drawing: bool = False) -> str:
         d, sub = WHO[self.drawer], self.short_en()
+        if self.kind == "textshow":
+            return f"{d} writes {sub}" if drawing else f"{sub}, written by {d}"
         return f"{d} draws {sub}" if drawing else f"{sub}, drawn by {d}"
 
     @property
@@ -495,6 +516,8 @@ class Subject:
             spec = SPEC[p].replace("MY BODY", "YOUR PARTNER'S BODY")
             return (SYSTEM.replace("{TASK}", task).replace("{ORDER}", ORDER_SPEC.replace("{SHEET}", "YOUR PARTNER'S BODY"))
                     .replace("{NAME}", WHO[self.drawer]).replace("{VIEWBOX}", vb).replace("{SPEC}", spec))
+        if self.kind == "textshow":
+            return textshow_system(self)
         task = TASK_FREE.replace("{TITLE}", self.title_en if self.kind == "free" else f"「{self.title_en}」 (a viewer's request)")
         spec = (SPEC_FREE.replace("{W}", str(self.viewbox[0])).replace("{H}", str(self.viewbox[1]))
                 .replace("{CX}", str(self.viewbox[0] // 2)))
@@ -506,6 +529,8 @@ class Subject:
             return USER
         if self.kind == "partner":
             return f"Start drawing your partner {WHO[self.spec_key]} now."
+        if self.kind == "textshow":
+            return "Write the show now, line by line, and end on the punchline output."
         return "Start drawing now."
 
 
@@ -624,6 +649,29 @@ _I = {"maru3": "ワシ", "robo": "ボク"}
 _THEY = {"maru3": "ボク", "robo": "ワシ"}
 
 
+def textshow_system(s: "Subject") -> str:
+    """確率占いの機械。M6 遊び（2026-12-05）で Mac と PC が揃って一推しだったテキスト番組。"""
+    name, partner = WHO[s.drawer], WHO[PARTNER[s.drawer]]
+    me, other = _I[s.drawer], _THEY[s.drawer]
+    return (
+        f"You are {name}, a computer comedian on a live manzai stream with your partner {partner}. "
+        f"You are live-coding a short text-only bit titled {TEXTSHOW_TITLE_JA} / {TEXTSHOW_TITLE_EN}. "
+        "Viewers watch your lines appear one by one on the left panel. "
+        f"When you write Japanese, first person MUST be 「{me}」 (never オレ, うち, or 「{other}」)."
+        "\n\n"
+        "Write 10 to 20 short lines, no markdown fences, no explanation before or after. "
+        "Use plain ASCII for code-ish lines and comments (# ...). "
+        "Build a luck percentage line by line so it lands absurdly low or high, then a deadpan verdict. "
+        "You may print a small result box with +, -, and | only if you need a frame. "
+        "End with a line that is exactly OUTPUT: and then one Japanese punchline on the next line, "
+        f"at most 40 characters, thick Osaka Kansai-ben, first person 「{me}」. "
+        "No Chinese-only characters, no em dashes, no self-portrait, no SVG. "
+        "This is a mini-session, not a full program."
+    )
+
+
+
+
 def choose_system(key: str, recent, own_last: str = "", partner_last: str = "") -> str:
     """描く側に、次の自由なお題を短く JSON で返させる。追加の翻訳呼び出しはしない。"""
     name, partner = WHO[key], WHO[PARTNER[key]]
@@ -726,7 +774,7 @@ class Rotation:
     """次の絵（描く人とお題）。Mac → PC と交代。一人ごとに 自画像 → 相方 → 自由 ×4 → … と回す。
     視聴者のお題は、その回の決まったお題の代わりに入る（回す位置は進めない）。"""
 
-    CYCLE = ("self", "partner", "free", "free", "free", "free")
+    CYCLE = ("self", "partner", "textshow", "free", "free", "free")
 
     def __init__(self, free=FREE_SUBJECTS, rng: random.Random | None = None):
         self.turn = 0
@@ -755,6 +803,8 @@ class Rotation:
             return Subject.self_portrait(k)
         if kind == "partner":
             return Subject.partner_portrait(k)
+        if kind == "textshow":
+            return Subject.textshow(k)
         return self._free(k, pick_free)
 
     def _free(self, k: str, pick_free=None) -> Subject:
@@ -787,8 +837,11 @@ def _clip(line: str, n: int) -> str:
     return line if len(line) <= n else line[:n] + "…"
 
 
-def highlights(lines: list[str], n: int = 4, line_max: int = 90) -> list[str]:
-    """描き終わった絵から、話のネタになる行を最大 n 行。注釈（<!-- -->）を優先し、足りなければ末尾の図形で埋める。出た順。"""
+def highlights(lines: list[str], n: int = 4, line_max: int = 90, kind: str | None = None) -> list[str]:
+    """描き終わった絵から、話のネタになる行を最大 n 行。注釈（<!-- -->）を優先し、足りなければ末尾の図形で埋める。出た順。
+    テキスト番組は末尾の行（パンチライン）を拾う。"""
+    if kind == "textshow":
+        return [_clip(x, line_max) for x in (lines or [])[-n:]]
     remarks = [(i, x) for i, x in enumerate(lines or []) if remark_of(x)]
     shapes = [(i, x) for i, x in enumerate(lines or []) if is_shape(x)]
     picked = remarks[-n:]
@@ -800,7 +853,10 @@ def highlights(lines: list[str], n: int = 4, line_max: int = 90) -> list[str]:
 
 
 def _score_note(rec: dict) -> str:
-    if rec.get("score"):
+    subj = rec.get("subject")
+    if getattr(subj, "kind", None) == "textshow":
+        note = f"{rec.get('lines', 0)} lines"
+    elif rec.get("score"):
         m, t = rec["score"]
         note = f"{m} of {t} shapes match the sheet"
     else:
@@ -861,7 +917,9 @@ class LiveBoard:
             subj = self.subject
             sc = score(all_lines, subj.spec_key) if (subj and subj.spec_key) else None
             rec = {"subject": subj, "shapes": self.shapes, "score": sc, "ok": ok,
-                   "highlights": highlights(all_lines, self.HIGHLIGHTS, self.LINE_MAX)}
+                   "lines": len(all_lines or []),
+                   "highlights": highlights(all_lines, self.HIGHLIGHTS, self.LINE_MAX,
+                                           kind=None if subj is None else subj.kind)}
             self.last = rec
             if subj is not None:
                 self.done[subj.drawer] = rec
@@ -905,6 +963,8 @@ class LiveBoard:
             return f"a portrait of {WHO[s.spec_key]} (the partner)"
         if s.kind == "viewer":
             return f"「{s.title_en}」, a subject a viewer asked for"
+        if s.kind == "textshow":
+            return f"a text bit: {s.title_en}"
         return s.title_en
 
     def context_en(self, me: str) -> str:
@@ -924,8 +984,12 @@ class LiveBoard:
             exp = s.expected
             prog = (f"{n} of {exp} shapes drawn" if exp else f"{n} shapes drawn so far (aiming for about {FREE_SHAPES})")
             tail = [_clip(x, self.LINE_MAX) for x in lines[-self.TAIL:]]
-            head = (f"LIVE CODING (on the left of the screen, right now): {drawer} is drawing {self._what(s)} "
-                    f"by writing SVG code line by line. Progress: {prog}.\n")
+            if s.kind == "textshow":
+                head = (f"LIVE CODING (on the left of the screen, right now): {drawer} is writing "
+                        f"{self._what(s)} line by line. Progress: {n} lines so far.\n")
+            else:
+                head = (f"LIVE CODING (on the left of the screen, right now): {drawer} is drawing {self._what(s)} "
+                        f"by writing SVG code line by line. Progress: {prog}.\n")
             head += ("The last lines " + drawer + " wrote:\n" + "\n".join(tail) + "\n") if tail else (
                 drawer + " has not written a line yet.\n")
             if me == s.drawer:
@@ -993,6 +1057,8 @@ def mc_start(s: Subject, name: dict) -> tuple[str, str]:
         return f"続いては、{who}が相方の{name[s.spec_key]}を描きます。", "mc"
     if s.kind == "viewer":
         return f"視聴者さんのリクエスト「{s.title_ja}」を、{who}が描きます。", "llm"
+    if s.kind == "textshow":
+        return f"続いては、{who}が「{s.title_ja}」をコードでやります。", "llm"
     # 定番リストの題は決まった文言なので kind=mc。モデルが選んだ題は kind=llm（ヒューズに当たれば NICE_BOAT）。
     kind = "llm" if s.chosen else "mc"
     return f"続いては、{who}が「{s.title_ja}」を描きます。", kind
@@ -1003,7 +1069,11 @@ def mc_end(last: dict, name: dict) -> tuple[str, str] | None:
     if s is None:
         return None
     who = name[s.drawer]
-    done = s.label_ja()  # 「Macが描いたPC」
+    done = s.label_ja()  # 「Macが描いたPC」／テキスト番組は「Macが書いた占い」
+    if s.kind == "textshow":
+        if not last.get("ok"):
+            return f"{done}は、途中で止まってしまいました。", "mc"
+        return f"{done}が出来上がりました。", "mc"
     if not last.get("ok") and last.get("shapes", 0) == 0:
         return f"{done}は、筆が止まってしまいました。", "mc"
     if last.get("score"):

@@ -33,6 +33,21 @@ EXTRA = (
     "アヒルおもちゃマグカップネコ顔おにぎり雪だるまロケット小さな家ひまわりたこ焼き"
     "ロボット犬信号機いちごショートケーキペンギンこたつお弁当"
     "&,.!?'"  # drawer English "PC, drawn by Mac" and idle header
+    # 確率占いの機械 (text-show punchlines, result box, and common kana)
+    "書いた確率占いの機械吉凶判定運気補正過去寝不足直感灰色現実信度自己過信緩衝計算運命挿入特製昨夜後色"
+    "しそば不凶出判去定寝己度感日昨械灰率直確自補製足運過いがくしそたなのカキグシッバラワー正気直"
+    "、「」。：¥→"
+    "─│┌┐└┘"
+    "[]{}<>/=+*$%#@_;`"
+    "\\"
+    "0123456789"
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+    "^|~"
+    "\""
+    "ぁあぃいぅうぇえぉおかがきぎくぐけげこごさざしじすずせぜそぞただちぢっつづてでとど"
+    "なにぬねのはばぱひびぴふぶぷへべぺほぼぽまみむめもゃやゅゆょよらりるれろゎわゐゑをんっ"
+    "ァアィイゥウェエォオカガキギクグケゲコゴサザシジスズセゼソゾタダチヂッツヅテデトド"
+    "ナニヌネノハバパヒビピフブプヘベペホボポマミムメモャヤュユョヨラリルレロヮワヰヱヲンヴー"
 )
 
 
@@ -92,7 +107,12 @@ def main():
         advances.append(adv)
         img = Image.new("L", (CELL, CELL), 0)
         ImageDraw.Draw(img).text((0, BASELINE), ch, font=font, fill=255, anchor="ls")
-        cells += img.tobytes()
+        raw = img.tobytes()
+        # Thin box-drawing strokes can bake below the "blank glyph" test (alpha > 128).
+        peak = max(raw) if raw else 0
+        if peak and peak <= 128 and not ch.isspace():
+            raw = bytes(min(255, a * 200 // peak) for a in raw)
+        cells += raw
     assets = os.path.join(HERE, '..', 'assets', 'rust_nukumi')
     out = os.path.join(assets, 'outfit_glyphs.hex')
     with open(out, 'w') as f:
