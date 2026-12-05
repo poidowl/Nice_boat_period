@@ -63,8 +63,6 @@ BYPASS = [
     ("any Loader", "const l = new THREE.ObjectLoader();"),
     ("custom loader name", "const l = new THREE.GLTFLoader();"),
     ("new Image", "const i = new Image();"),
-    ("material map", "m.map = t;"),
-    ("material key map", "const m = new THREE.MeshBasicMaterial({ map: t });"),
     ("svg string", "const s = 'data:image/svg+xml,<svg></svg>';"),
     ("data uri", 'const u = "data:text/html,x";'),
     ("ShaderMaterial", "const m = new THREE.ShaderMaterial({});"),
@@ -106,11 +104,8 @@ BYPASS = [
     ("decodeURIComponent", "decodeURIComponent(1);"),
     ("template literal", "const s = `${1}`;"),
     ("plain template", "const s = `x`;"),
-    ("computed var key", "const f = scene[k];"),
     ("computed string key", "const f = scene['constructor'];"),
     ("computed concat", "const f = scene['fe' + 'tch'];"),
-    ("computed after call", "const f = g()[k];"),
-    ("computed expression", "const f = parts[1 + i];"),
     ("string literal word", "const s = 'fetch';"),
     ("double-quoted word", 'const s = "hello";'),
     ("backslash escape", "const s = '\\u0066';"),
@@ -118,7 +113,6 @@ BYPASS = [
     ("non-ascii", "const x = 1; // ok\nconst y = '\u3042';"),
     ("this", "this.x = 1;"),
     ("class", "class A {}"),
-    ("while", "while (true) {}"),
     ("do", "do {} while (true);"),
     ("try", "try { x(); } catch (e) {}"),
     ("with", "with (scene) { x; }"),
@@ -167,7 +161,7 @@ class Checker(unittest.TestCase):
         for host in C.HOST_PARAMS:
             self.assertNotIn(host, c.names)
         w = c.wrapped()
-        self.assertTrue(w.startswith('"use strict";\nlet '))
+        self.assertTrue(w.startswith('"use strict";\n' + C.IX_GUARD + 'let '))
         self.assertIn("{\n" + c.body + "\n}", w)
 
     def test_all_bypass_attempts_rejected(self):
@@ -187,7 +181,7 @@ class Checker(unittest.TestCase):
         c = C.check("const a = name;\nlet b = status;\nscene.add(b);")
         self.assertIn("name", c.names)
         self.assertIn("status", c.names)
-        self.assertTrue(c.wrapped().startswith('"use strict";\nlet a, name, b, status;'))
+        self.assertTrue(c.wrapped().startswith('"use strict";\n' + C.IX_GUARD + 'let a, name, b, status;'))
 
     def test_numeric_index_and_colour_strings_ok(self):
         C.check("const m = new THREE.MeshBasicMaterial({ color: '#ff0000' });\nconst xs = [1, 2];\nconst y = xs[1];")
@@ -198,8 +192,32 @@ class Checker(unittest.TestCase):
             C.check("const t = new THREE.TextGeometry(1);")
         self.assertIn("TextGeometry", str(cm.exception))
         with self.assertRaises(C.Reject) as cm:
-            C.check("const f = scene[k];")
-        self.assertIn("computed_access", str(cm.exception))
+            C.check("const f = scene['constructor'];")
+        self.assertIn("string", str(cm.exception))
+
+    def test_variable_index_is_guarded_to_integers(self):
+        # robots[i] は通る。ただし実行時に __ix で「整数だけ」に絞る（文字列キーで constructor 等に届かない）
+        for src in ("const f = scene[k];", "const f = g()[k];", "const f = parts[1 + i];", "const a = [1];\nconst b = a[a.length - 1];"):
+            with self.subTest(src):
+                c = C.check(src)
+                self.assertTrue(c.guards)
+                self.assertIn("__ix(", c.wrapped())
+        self.assertNotIn("__ix(", C.check("const a = [1, 2];\nconst b = a[1];").wrapped().split(C.IX_GUARD, 1)[1])
+        for src in ("const __ix = 1;", "const f = Number;", "const x = a.constructor;", "a.__proto__ = 1;", "const f = a[];"):
+            with self.subTest(src), self.assertRaises(C.Reject):
+                C.check(src)
+
+    def test_realistic_robot_parade_modules_pass(self):
+        here = Path(__file__).resolve().parent
+        for name in ("robot_parade_sample.js", "robot_parade_sample2.js"):
+            with self.subTest(name):
+                c = C.check((here / name).read_text())
+                self.assertIn("userData", c.body)
+                self.assertTrue(c.guards)
+
+    def test_mac_skeleton_passes(self):
+        import manzai_coop as M
+        C.check(M.CONTRACT.split("Skeleton:\n", 1)[1])
 
     def test_write_module_refuses_unchecked(self):
         import tempfile

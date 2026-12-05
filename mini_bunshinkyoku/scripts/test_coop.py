@@ -179,7 +179,7 @@ class Parsing(unittest.TestCase):
         self.assertTrue(ok["summary"].startswith("insert after 4 (+3 -0)"))
         self.assertEqual(ok["add"][1], "+ " + HEAD[1][:54])
         for lines, why in ((["@@ insert after 4"] + BAD[1:], "TextGeometry"), (["@@ insert after 4", "fetch(1);"], "fetch"),
-                           (["@@ insert after 4", "scene[k] = 1;"], "computed_access"),
+                           (["@@ insert after 4", "scene['constructor'] = 1;"], "string"),
                            (["@@ replace 9", "x"], "bad_range"), (["@@ insert after 4", "const s = `${1}`;"], "template")):
             r = C.edit_code(base, C.parse_mac(mac("c", lines), ["a"]))
             self.assertFalse(r["ok"], lines)
@@ -278,8 +278,8 @@ class Context(unittest.TestCase):
 
     def test_contract_is_in_the_mac_prompt(self):
         s = C.mac_system()
-        for w in ("build(THREE, scene, camera, Math)", "return function update(t, dt)", "no fonts", "'#rrggbb'",
-                  "@@ replace", "a[i] with a variable index"):
+        for w in ("build(THREE, scene, camera, Math)", "return function update(t, dt)", "(fonts, canvas", "'#ff8800'",
+                  "@@ replace", "robots[i], legs[0]", "Skeleton:"):
             self.assertIn(w, s)
 
     def test_browser_note_only_for_this_code(self):
