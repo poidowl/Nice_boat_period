@@ -2006,11 +2006,11 @@ pub const LLM_PANEL_H: i32 = 110;
 pub const BADGE_X: i32 = 12;
 pub const BADGE_Y: i32 = LLM_PANEL_Y + LLM_PANEL_H + 6; // 338
 pub const BADGE_H: i32 = 32;
-/// (x0, x1, y0, y1) of each thinking column. One strip only: the gap between the outfit-name
-/// caption (under the JST clock, ends y 68) and Rust ぬくみ (y 150) in the right column, so the
-/// text never crosses her face, the caption, the clock, or the meter. Keep in step with `COLUMNS`
-/// in `scripts/render_thinking_pgm.py`.
-const THINK_COLS: [(i32, i32, i32, i32); 1] = [(866, 1256, 72, 146)];
+/// (x0, x1, y0, y1) of each thinking column. One strip only: the gap between the JST clock
+/// (y 2..34) and the outfit-name caption (just above Rust ぬくみ, starts LABEL_Y = 72) in the
+/// right column, so the text never crosses her face, the caption, the clock, or the meter.
+/// Keep in step with `COLUMNS` in `scripts/render_thinking_pgm.py`.
+const THINK_COLS: [(i32, i32, i32, i32); 1] = [(866, 1256, 36, 70)];
 
 const SIDE_FILL: [u8; 3] = [8, 10, 18];
 
@@ -3244,8 +3244,9 @@ mod tests {
         assert!(x1 <= WIDTH as i32);
         assert!(y0 >= 36, "right thinking overlaps the clock: y0={y0}");
         assert!(
-            y0 >= crate::nukumi_outfit::LABEL_Y + crate::nukumi_outfit::LABEL_BAND_H,
-            "right thinking overlaps the outfit caption: y0={y0}"
+            y1 <= crate::nukumi_outfit::LABEL_Y,
+            "right thinking overlaps the outfit caption: y1={y1} label_y={}",
+            crate::nukumi_outfit::LABEL_Y
         );
         assert!(
             y1 <= BOX_Y,
