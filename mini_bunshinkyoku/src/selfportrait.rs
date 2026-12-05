@@ -19,6 +19,9 @@ use std::time::{Duration, Instant};
 
 pub const PANEL_W: i32 = 437;
 pub const PANEL_H: i32 = 720;
+/// T-45 centre-column artefact card (side by side, band y 132..478, 8 px gaps).
+pub const GALLERY_CARD_W: i32 = 191;
+pub const GALLERY_CARD_H: i32 = 338;
 const FRAME_W: usize = 1280;
 const SIDE: [u8; 3] = [8, 10, 18];
 const ART_BG: [u8; 3] = [14, 18, 28];
@@ -93,7 +96,7 @@ impl Who {
         let s = (bw / w).min(bh / h);
         (bx + (bw - w * s) / 2.0, floor - h * s, s)
     }
-    fn name_colour(self) -> [u8; 3] {
+    pub(crate) fn name_colour(self) -> [u8; 3] {
         match self {
             Who::Mac => [226, 230, 236],
             Who::Pc => [103, 232, 249],
@@ -385,6 +388,29 @@ pub fn raster(img: &mut [u8], who: Who, e: &Elem) {
 /// Paint one element of a `vb` canvas into `who`'s slot.
 pub fn raster_vb(img: &mut [u8], who: Who, vb: (i32, i32), e: &Elem) {
     let (ox, oy, s) = who.place(vb);
+    raster_core(vb, ox, oy, s, PANEL_W, PANEL_H, e, |sx, sy, a| blend(img, sx, sy, e.fill, a));
+}
+
+/// Paint one element of a `vb` canvas into a premultiplied RGBA sprite of `w` x `h` pixels, canvas origin at
+/// (0, 0), `k` pixels per canvas unit. Used once per transformed figure (`avatar`), never per frame.
+pub fn raster_sprite(px: &mut [u8], w: i32, h: i32, k: f32, vb: (i32, i32), e: &Elem) {
+    raster_core(vb, 0.0, 0.0, k, w, h, e, |sx, sy, a| {
+        let i = ((sy * w + sx) * 4) as usize;
+        if i + 4 > px.len() {
+            return;
+        }
+        let sa = a as u32;
+        for c in 0..3 {
+            px[i + c] = ((e.fill[c] as u32 * sa + px[i + c] as u32 * (255 - sa)) / 255) as u8;
+        }
+        px[i + 3] = (sa + px[i + 3] as u32 * (255 - sa) / 255) as u8;
+    });
+}
+
+/// The shared 4-sample rasteriser: calls `put(x, y, coverage)` for every covered pixel inside the `w` x `h`
+/// target, clipped to the canvas `vb` so a runaway shape cannot cover its neighbours.
+#[allow(clippy::too_many_arguments)]
+fn raster_core(vb: (i32, i32), ox: f32, oy: f32, s: f32, w: i32, h: i32, e: &Elem, mut put: impl FnMut(i32, i32, u8)) {
     let (vw, vh) = vb;
     let Some(inv) = invert(e.xf) else { return };
     let (x0, y0, x1, y1) = local_bbox(&e.shape);
@@ -406,8 +432,8 @@ pub fn raster_vb(img: &mut [u8], who: Who, vb: (i32, i32), e: &Elem) {
     let sx1 = (ox + cx1 * s).ceil() as i32;
     let sy1 = (oy + cy1 * s).ceil() as i32;
     const SUB: [(f32, f32); 4] = [(0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)];
-    for sy in sy0.max(0)..sy1.min(PANEL_H) {
-        for sx in sx0.max(0)..sx1.min(PANEL_W) {
+    for sy in sy0.max(0)..sy1.min(h) {
+        for sx in sx0.max(0)..sx1.min(w) {
             let mut hits = 0u16;
             for (dx, dy) in SUB {
                 let ux = (sx as f32 + dx - ox) / s;
@@ -422,7 +448,7 @@ pub fn raster_vb(img: &mut [u8], who: Who, vb: (i32, i32), e: &Elem) {
                 }
             }
             if hits > 0 {
-                blend(img, sx, sy, e.fill, (hits * 255 / 4) as u8);
+                put(sx, sy, (hits * 255 / 4) as u8);
             }
         }
     }
@@ -581,6 +607,10 @@ fn term_kind(s: &str, await_punch: bool) -> (TermKind, bool) {
     if t.starts_with(">>") {
         return (TermKind::Punch, false);
     }
+    // Impossible Sum: a "!!" line (a fumble or a miscount) is amber; the verdict line starts with ">>" and is gold.
+    if t.starts_with("!!") {
+        return (TermKind::Output, false);
+    }
     if t.starts_with('#') || t.starts_with("<!--") {
         return (TermKind::Comment, false);
     }
@@ -667,8 +697,34 @@ pub struct Panel {
     await_punch: bool,
     caption_ja: String,
     caption_en: String,
+    /// Partner take in progress: the figure this drawing is a portrait of (`avatar` transform on a clean end).
+    take_target: Option<Who>,
+    /// Commands for `avatar`, applied by `poll` after the event batch (the panel itself stays unaware of the stage).
+    pending_avatar: Vec<AvatarCmd>,
     pub elems_drawn: usize,
     pub redraws: usize,
+}
+
+/// A finished partner portrait must have at least this many shapes to replace a figure (a stub is no portrait).
+pub const AVATAR_MIN_ELEMS: usize = 12;
+
+/// What the panel tells the stage's avatar transform (T-43).
+#[derive(Debug, Clone)]
+pub enum AvatarCmd {
+    /// A take started. `own_portrait` = the drawer's self-portrait (it reverts that drawer's figure).
+    TakeStart { drawer: Who, own_portrait: bool },
+    /// A partner portrait finished cleanly: `figure` becomes this drawing.
+    Install { figure: Who, elems: Vec<Elem>, vb: (i32, i32) },
+}
+
+/// `"portrait of Mac"` / `"portrait of PC"` drawn on that body's own canvas -> the figure it portrays.
+pub fn partner_target(subject: Option<&str>, vb: (i32, i32)) -> Option<Who> {
+    let target = match subject? {
+        "portrait of Mac" => Who::Mac,
+        "portrait of PC" => Who::Pc,
+        _ => return None,
+    };
+    (target.viewbox() == vb).then_some(target)
 }
 
 /// What a poll saw. `nice_boat` = a line tripped the fuse (the caller fires NICE_BOAT, as for any line).
@@ -700,6 +756,8 @@ impl Panel {
             await_punch: false,
             caption_ja: String::new(),
             caption_en: String::new(),
+            take_target: None,
+            pending_avatar: Vec::new(),
             elems_drawn: 0,
             redraws: 0,
         };
@@ -892,6 +950,7 @@ impl Panel {
                         if let Some(reason) = fuse_fail(t, eng) {
                             self.aborted_seg = Some(seg);
                             self.drawing = None;
+                            self.take_target = None;
                             self.subject = None;
                             self.text_mode = false;
                             self.term_lines.clear();
@@ -927,6 +986,11 @@ impl Panel {
                 self.visible = true;
                 self.drawing = Some((who, seg));
                 self.aborted_seg = None;
+                self.take_target = partner_target(self.subject.as_deref(), vb);
+                self.pending_avatar.push(AvatarCmd::TakeStart {
+                    drawer: who,
+                    own_portrait: self.subject.as_deref() == Some("self-portrait"),
+                });
                 self.text_mode = json_str(ev, "fmt").as_deref() == Some("text");
                 self.term_lines.clear();
                 self.await_punch = false;
@@ -964,6 +1028,7 @@ impl Panel {
                     Verdict::Block { reason } => {
                         self.aborted_seg = Some(seg);
                         self.drawing = None;
+                        self.take_target = None;
                         self.slot_mut(who).elems.clear();
                         self.text_mode = false;
                         self.term_lines.clear();
@@ -1019,6 +1084,14 @@ impl Panel {
                 if self.drawing.as_ref().map(|(w, s)| (*w, s.as_str())) == Some((who, seg.as_str())) {
                     self.drawing = None;
                     self.redraw_text();
+                    // T-43: a partner portrait that ended cleanly (the writer said ok, nothing aborted) becomes the figure.
+                    if let (Some(figure), true) = (self.take_target.take(), json_bool(ev, "ok") == Some(true)) {
+                        let slot = self.slot_mut(who);
+                        if slot.elems.len() >= AVATAR_MIN_ELEMS {
+                            let (elems, vb) = (slot.elems.clone(), slot.vb);
+                            self.pending_avatar.push(AvatarCmd::Install { figure, elems, vb });
+                        }
+                    }
                 }
                 None
             }
@@ -1028,6 +1101,10 @@ impl Panel {
 
     pub fn image(&self) -> &[u8] {
         &self.img
+    }
+    /// Commands for the avatar transform since the last call (empty most of the time, no allocation then).
+    pub fn take_avatar_cmds(&mut self) -> Vec<AvatarCmd> {
+        std::mem::take(&mut self.pending_avatar)
     }
     pub fn is_visible(&self) -> bool {
         self.visible
@@ -1044,6 +1121,20 @@ impl Panel {
         let last = &self.rows[self.rows.len() - 1].0;
         let col = (last.chars().count() as i32).min(CODE_COLS as i32 - 1);
         (CODE_X0 + col * font::CELL_W, CODE_Y0 + (shown as i32 - 1) * font::CELL_H)
+    }
+}
+
+/// `"key": true|false` for our own one-line events.
+pub fn json_bool(line: &str, key: &str) -> Option<bool> {
+    let pat = format!("\"{key}\"");
+    let at = line.find(&pat)? + pat.len();
+    let rest = line[at..].trim_start().strip_prefix(':')?.trim_start();
+    if rest.starts_with("true") {
+        Some(true)
+    } else if rest.starts_with("false") {
+        Some(false)
+    } else {
+        None
     }
 }
 
@@ -1131,6 +1222,9 @@ pub fn poll(work_dir: &Path, now: Instant) -> PollResult {
     if res.lines > 0 {
         publish(&p);
     }
+    let cmds = p.take_avatar_cmds();
+    drop(p);
+    crate::avatar::queue(cmds);
     res
 }
 
@@ -1161,6 +1255,7 @@ fn publish(p: &Panel) {
         None
     };
     *SNAP.lock().unwrap_or_else(|e| e.into_inner()) = snap;
+    *GALLERY.lock().unwrap_or_else(|e| e.into_inner()) = Some(p.gallery_snap());
 }
 
 /// Per frame: copy the cached panel into the left column (row memcpy) and blink the cursor while drawing.
@@ -1191,6 +1286,275 @@ fn blit(buf: &mut [u8], img: &[u8]) {
             buf[d..d + rw].copy_from_slice(&img[y * rw..y * rw + rw]);
         }
     }
+}
+
+// ------------------------------------------------------------------------------------------------ T-45 gallery (cached; rebuilt only when a take changes)
+
+/// One artefact card (RGB), built once when the slot changes, then row-copied per frame.
+#[derive(Clone)]
+pub struct ArtifactCard {
+    pub img: std::sync::Arc<Vec<u8>>,
+    pub w: i32,
+    pub h: i32,
+}
+
+#[derive(Clone)]
+struct Gallery {
+    mac: Option<ArtifactCard>,
+    pc: Option<ArtifactCard>,
+    text: Option<ArtifactCard>,
+    /// Full-height left column: live code only. `PANEL_W` x `PANEL_H` RGB.
+    code: std::sync::Arc<Vec<u8>>,
+    drawing: bool,
+    /// Cursor in the code column (already offset to the full-height layout).
+    cursor: (i32, i32),
+}
+
+static GALLERY: Mutex<Option<Gallery>> = Mutex::new(None);
+
+const CODE_TOP: i32 = 40; // room for a 2-line header above the live code
+const CODE_BG: [u8; 3] = [8, 10, 18];
+
+impl Panel {
+    fn gallery_snap(&self) -> Gallery {
+        let text = if self.text_mode {
+            self.build_text_card()
+        } else {
+            None
+        };
+        Gallery {
+            mac: if self.text_mode { None } else { self.build_art_card(Who::Mac) },
+            pc: if self.text_mode { None } else { self.build_art_card(Who::Pc) },
+            text,
+            code: std::sync::Arc::new(self.build_code_column()),
+            drawing: self.is_drawing(),
+            cursor: self.code_cursor_full(),
+        }
+    }
+
+    fn build_art_card(&self, who: Who) -> Option<ArtifactCard> {
+        let slot = match who {
+            Who::Mac => &self.mac,
+            Who::Pc => &self.pc,
+        };
+        if slot.elems.is_empty() {
+            return None;
+        }
+        let (w, h) = (GALLERY_CARD_W, GALLERY_CARD_H);
+        let mut img = vec![0u8; (w * h * 3) as usize];
+        card_fill(&mut img, w, h, 0, 0, w, h, [16, 18, 28]);
+        card_fill(&mut img, w, h, 2, 2, w - 4, h - 4, [20, 22, 34]);
+        let cap_h = 44;
+        card_fill(&mut img, w, h, 2, 2, w - 4, cap_h, [12, 14, 22]);
+        let col = who.name_colour();
+        if !slot.label_ja.is_empty() {
+            crate::nukumi_outfit::draw_ui_text(&mut img, w, h, 8, 6, &slot.label_ja, col, None);
+        }
+        if !slot.label_en.is_empty() {
+            crate::nukumi_outfit::draw_ui_text(&mut img, w, h, 8, 24, &slot.label_en, col, None);
+        }
+        let art_y = cap_h + 4;
+        let art_h = h - art_y - 4;
+        let art_w = w - 8;
+        let (vw, vh) = slot.vb;
+        let k = (art_w as f32 / vw.max(1) as f32).min(art_h as f32 / vh.max(1) as f32);
+        let ox = 4.0 + (art_w as f32 - vw as f32 * k) / 2.0;
+        let oy = art_y as f32 + (art_h as f32 - vh as f32 * k) / 2.0;
+        // Raster into a tight RGBA sprite, then blit into the card (once per change, not per frame).
+        let sw = (vw as f32 * k).ceil() as i32 + 1;
+        let sh = (vh as f32 * k).ceil() as i32 + 1;
+        let mut px = vec![0u8; (sw * sh * 4).max(0) as usize];
+        for e in &slot.elems {
+            raster_sprite(&mut px, sw, sh, k, slot.vb, e);
+        }
+        blit_rgba_into_rgb(&mut img, w, h, ox.round() as i32, oy.round() as i32, &px, sw, sh);
+        Some(ArtifactCard { img: std::sync::Arc::new(img), w, h })
+    }
+
+    fn build_text_card(&self) -> Option<ArtifactCard> {
+        if self.term_lines.is_empty() && self.caption_ja.is_empty() && self.caption_en.is_empty() {
+            return None;
+        }
+        let w = (GALLERY_CARD_W * 2) + 8; // one full-width card
+        let h = GALLERY_CARD_H;
+        let mut img = vec![0u8; (w * h * 3) as usize];
+        card_fill(&mut img, w, h, 0, 0, w, h, [16, 18, 28]);
+        card_fill(&mut img, w, h, 2, 2, w - 4, h - 4, [12, 14, 20]);
+        let col = [226, 232, 240];
+        if !self.caption_ja.is_empty() {
+            crate::nukumi_outfit::draw_ui_text(&mut img, w, h, 8, 6, &self.caption_ja, col, None);
+        }
+        if !self.caption_en.is_empty() {
+            crate::nukumi_outfit::draw_ui_text(&mut img, w, h, 8, 24, &self.caption_en, col, None);
+        }
+        let mut y = 50;
+        for (line, kind) in self.term_lines.iter().rev().take(((h - 56) / 20) as usize).collect::<Vec<_>>().into_iter().rev() {
+            let c = term_colour(*kind);
+            crate::nukumi_outfit::draw_ui_text(&mut img, w, h, 8, y, line, c, None);
+            y += 20;
+            if y + 18 > h - 4 {
+                break;
+            }
+        }
+        Some(ArtifactCard { img: std::sync::Arc::new(img), w, h })
+    }
+
+    fn build_code_column(&self) -> Vec<u8> {
+        let mut img = vec![0u8; (PANEL_W * PANEL_H * 3) as usize];
+        fill(&mut img, 0, 0, PANEL_W, PANEL_H, CODE_BG);
+        let (ja, en) = self.header_pair();
+        let hc = [200, 206, 214];
+        if !ja.is_empty() {
+            crate::nukumi_outfit::draw_ui_text(&mut img, PANEL_W, PANEL_H, 10, 4, &ja, hc, None);
+        }
+        if !en.is_empty() {
+            crate::nukumi_outfit::draw_ui_text(&mut img, PANEL_W, PANEL_H, 10, 22, &en, hc, None);
+        }
+        let rows = ((PANEL_H - CODE_TOP - 4) / font::CELL_H) as usize;
+        let start = self.rows.len().saturating_sub(rows);
+        for (k, (text, kind)) in self.rows[start..].iter().enumerate() {
+            // draw_code_row writes at CODE_X0, y with PANEL_W stride — that's our buffer too.
+            draw_code_row(&mut img, CODE_TOP + k as i32 * font::CELL_H, text, *kind);
+        }
+        img
+    }
+
+    fn code_cursor_full(&self) -> (i32, i32) {
+        let rows = ((PANEL_H - CODE_TOP - 4) / font::CELL_H) as usize;
+        let start = self.rows.len().saturating_sub(rows);
+        let shown = self.rows.len() - start;
+        if shown == 0 {
+            return (CODE_X0, CODE_TOP);
+        }
+        let last = &self.rows[self.rows.len() - 1].0;
+        let col = (last.chars().count() as i32).min(CODE_COLS as i32 - 1);
+        (CODE_X0 + col * font::CELL_W, CODE_TOP + (shown as i32 - 1) * font::CELL_H)
+    }
+}
+
+fn card_fill(img: &mut [u8], bw: i32, bh: i32, x: i32, y: i32, w: i32, h: i32, c: [u8; 3]) {
+    for yy in y.max(0)..(y + h).min(bh) {
+        for xx in x.max(0)..(x + w).min(bw) {
+            let i = ((yy * bw + xx) * 3) as usize;
+            if i + 3 <= img.len() {
+                img[i..i + 3].copy_from_slice(&c);
+            }
+        }
+    }
+}
+
+fn blit_rgba_into_rgb(img: &mut [u8], bw: i32, bh: i32, ox: i32, oy: i32, px: &[u8], w: i32, h: i32) {
+    for sy in 0..h {
+        let y = oy + sy;
+        if y < 0 || y >= bh {
+            continue;
+        }
+        for sx in 0..w {
+            let x = ox + sx;
+            if x < 0 || x >= bw {
+                continue;
+            }
+            let s = ((sy * w + sx) * 4) as usize;
+            if s + 3 >= px.len() {
+                continue;
+            }
+            let a = px[s + 3] as u32;
+            if a == 0 {
+                continue;
+            }
+            let d = ((y * bw + x) * 3) as usize;
+            if a == 255 {
+                img[d..d + 3].copy_from_slice(&px[s..s + 3]);
+            } else {
+                for c in 0..3 {
+                    img[d + c] = ((px[s + c] as u32 * a + img[d + c] as u32 * (255 - a)) / 255) as u8;
+                }
+            }
+        }
+    }
+}
+
+/// Per frame, new layout: copy the cached code column into the left of the frame and blink the cursor.
+pub fn draw_code_column(buf: &mut [u8], frame_idx: u64) {
+    let g = GALLERY.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let Some(g) = g else { return };
+    let rw = (PANEL_W * 3) as usize;
+    for y in 0..PANEL_H as usize {
+        let d = y * crate::stage::WIDTH * 3;
+        if d + rw <= buf.len() {
+            buf[d..d + rw].copy_from_slice(&g.code[y * rw..y * rw + rw]);
+        }
+    }
+    if g.drawing && (frame_idx / 12) % 2 == 0 {
+        let (cx, cy) = (g.cursor.0 + font::CELL_W, g.cursor.1);
+        for y in cy + 2..cy + font::CELL_H - 2 {
+            if y < 0 || y >= PANEL_H { continue; }
+            let row = y as usize * crate::stage::WIDTH * 3;
+            for x in cx + 1..(cx + font::CELL_W - 1).min(PANEL_W) {
+                let i = row + x as usize * 3;
+                if i + 3 <= buf.len() {
+                    buf[i..i + 3].copy_from_slice(&[240, 240, 240]);
+                }
+            }
+        }
+    }
+}
+
+/// Per frame, new layout: copy the cached artefact cards into the centre column (row memcpy).
+pub fn draw_artifacts(buf: &mut [u8]) {
+    let g = GALLERY.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let Some(g) = g else { return };
+    if let Some(card) = g.text.as_ref() {
+        let x = (crate::stage::CROP_CENTRE_X - crate::stage::CROP_HALF_W) + 8;
+        blit_card(buf, card, x, 132);
+        return;
+    }
+    if let Some(card) = g.mac.as_ref() {
+        blit_card(buf, card, (crate::stage::CROP_CENTRE_X - crate::stage::CROP_HALF_W) + 8, 132);
+    }
+    if let Some(card) = g.pc.as_ref() {
+        blit_card(buf, card, (crate::stage::CROP_CENTRE_X - crate::stage::CROP_HALF_W) + 8 + 191 + 8, 132);
+    }
+}
+
+fn blit_card(buf: &mut [u8], card: &ArtifactCard, x: i32, y: i32) {
+    let rw = (card.w * 3) as usize;
+    for row in 0..card.h {
+        let fy = y + row;
+        if fy < 0 || fy >= crate::stage::HEIGHT as i32 {
+            continue;
+        }
+        let dest_x = x.max(0) as usize;
+        let src_off = (row * card.w * 3) as usize;
+        let dst = (fy as usize * crate::stage::WIDTH + dest_x) * 3;
+        let n = rw.min(buf.len().saturating_sub(dst)).min(card.img.len().saturating_sub(src_off));
+        if n > 0 {
+            buf[dst..dst + n].copy_from_slice(&card.img[src_off..src_off + n]);
+        }
+    }
+}
+
+
+/// Tests / previews: apply events to a fresh panel and publish the gallery (does not go through the file watch).
+#[cfg(test)]
+pub fn test_publish_events(events: &[String]) {
+    let mut p = Panel::new();
+    for ev in events {
+        let _ = p.apply_event(ev);
+    }
+    // Gallery only: do not write the old left-column SNAP, or later old-layout tests see leftover ink.
+    *SNAP.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *GALLERY.lock().unwrap_or_else(|e| e.into_inner()) = Some(p.gallery_snap());
+}
+
+/// Like [`test_publish_events`], but also writes the old left-column SNAP (for before/after previews).
+#[cfg(test)]
+pub fn test_publish_events_with_snap(events: &[String]) {
+    let mut p = Panel::new();
+    for ev in events {
+        let _ = p.apply_event(ev);
+    }
+    publish(&p);
 }
 
 #[cfg(test)]

@@ -704,9 +704,16 @@ class InjectQueue:
         # コメントルーレット: 「ルーレット：〇〇」を注文として別に取っておく（accept_orders が True のときだけ。off なら普通のコメント）。
         self.accept_orders = False
         self.orders: list[str] = []
+        # 無理な足し算: 「目標：〇〇」（二桁の数字だけ）。accept_targets が True のときだけ。off なら普通のコメント。
+        self.accept_targets = False
+        self.targets: list[int] = []
 
     def take_orders(self) -> list[str]:
         out, self.orders = self.orders, []
+        return out
+
+    def take_targets(self) -> list[int]:
+        out, self.targets = self.targets, []
         return out
 
     def put(self, text: str, source: str = "", to: str | None = None) -> None:
@@ -777,6 +784,12 @@ class InjectQueue:
                 o = cm.extract_order(item["text"])
                 if o:
                     self.orders = (self.orders + [o])[-6:]
+                    taken += 1
+                    continue
+            if self.accept_targets:
+                n = cm.extract_target(item["text"])
+                if n is not None and sp.SUM_VIEWER_RANGE[0] <= n <= sp.SUM_VIEWER_RANGE[1]:
+                    self.targets = (self.targets + [n])[-sp.SUM_VIEWER_MAX:]
                     taken += 1
                     continue
             ok, _why = cm.screen(item["text"])
@@ -1002,6 +1015,7 @@ class Show:
         self._viewer_pending: list[tuple[int, str, float]] = []                  # (司会の行の seq, お題, 書いた時刻)
         self._order_pending: list[tuple[int, str, float]] = []                   # (司会の行の seq, ルーレットの注文, 書いた時刻)
         self._roulette_pool: collections.deque = collections.deque(maxlen=6)     # ヒューズを通った視聴者の注文
+        self._sum_pool: collections.deque = collections.deque(maxlen=sp.SUM_VIEWER_MAX)  # 視聴者の「目標：〇〇」（数字だけ）
         self.meas: dict = {}
         self.topics_used: list[str] = []
         self.topic_src = "fixed"
@@ -1700,6 +1714,10 @@ class Show:
                 keep.append((seq, t, t0))
         self._order_pending = keep
 
+    def _sum_take(self) -> list[int]:
+        """足し算の枠が来たときに、たまった視聴者の目標を古い順に一つ渡す（渡したものは消える）。"""
+        return [self._sum_pool.popleft()] if self._sum_pool else []
+
     def _roulette_take(self) -> list[str]:
         """ルーレットの枠が来たときに、たまった視聴者の注文を古い順に最大3つ渡す（渡したものは消える）。"""
         out = []
@@ -1731,6 +1749,7 @@ class Show:
         topic = self.board.label_ja()
         if self.inject:
             self.inject.accept_orders = sp.roulette_on(self.work)
+            self.inject.accept_targets = sp.sumgame_on(self.work)
         viewer_topic, comments = self.inject.pop_round() if self.inject else (None, [])
         if self.inject:
             for o in self.inject.take_orders():
@@ -1738,6 +1757,12 @@ class Show:
                 seq = self.say_mc(sp.mc_order_in(o), topic, kind="llm")
                 if seq is not None:
                     self._order_pending.append((seq, o, time.monotonic()))
+        if self.inject:
+            for n in self.inject.take_targets():
+                # 数字だけ（二桁、範囲内）なので、ヒューズを待たずにためる。司会の行は決まった文言（kind=mc）。
+                self._sum_pool.append(n)
+                self.say_mc(sp.mc_target_in(n), topic, kind="mc")
+                self.log("lc_sum_target", target=n, pool=len(self._sum_pool))
         if viewer_topic:
             # 視聴者のお題は「次の絵のお題」。司会の行（kind=llm）が M1 のヒューズを通って流れたら使う。
             self.log("inject_topic", topic=viewer_topic, use="drawing")
@@ -1839,7 +1864,9 @@ class Show:
                 return parsed
 
             subj = self.rotation.next(frozenset(self.down), viewer, pick_free=pick_free,
-                                      roulette=self._roulette_take if sp.roulette_on(self.work) else None)
+                                      roulette=self._roulette_take if sp.roulette_on(self.work) else None,
+                                      sumgame=self._sum_take if sp.sumgame_on(self.work) else None,
+                                      kikaku=sp.kikaku_on(self.work))
             if subj is None:
                 self._lc_sleep(5.0)
                 continue
@@ -1857,8 +1884,22 @@ class Show:
                 n_spin = sp.spin(self.work, subj, should_stop=lambda: self.stop.stopped() or not self.livecoding_on())
                 self.log("lc_roulette", who=SPEAKER[subj.drawer], picks=[o.en for o in subj.entries],
                          viewers=sum(1 for o in subj.entries if o.viewer), spin_lines=n_spin)
-            st = sp.draw(self.work, subj.drawer, b.url, b.model, gate=b.gate, subject=subj, on_line=on_line,
-                         should_stop=lambda: self.stop.stopped() or not self.livecoding_on())
+            stop_now = lambda: self.stop.stopped() or not self.livecoding_on()  # noqa: E731
+            if subj.kind == "sumgame":
+                # 二人で一緒にやる足し算。一手ごとに交代でモデルを一回ずつ呼ぶ（毎フレームの呼び出しはなし）。
+                st = sp.play_sum(self.work, subj, {k: (bb.url, bb.model, bb.gate) for k, bb in self.brains.items()},
+                                 on_line=on_line, should_stop=stop_now)
+                self.log("lc_sum", target=st.get("target"), viewer=st.get("viewer"), result=st.get("result"),
+                         total=st.get("total"), moves=st.get("moves"), miscounts=st.get("miscounts"))
+            elif subj.kind == "kikaku":
+                # 企画会議。案出しと投票はモデル、当選は制作のリストへ（配信の中では作らない）。
+                st = sp.play_kikaku(self.work, subj, {k: (bb.url, bb.model, bb.gate) for k, bb in self.brains.items()},
+                                    on_line=on_line, should_stop=stop_now)
+                self.log("lc_kikaku", result=st.get("result"), winner=st.get("winner"), title_en=st.get("title_en"),
+                         tied=st.get("tied"), already=st.get("already"), filed=st.get("filed"), pitches=st.get("pitches"))
+            else:
+                st = sp.draw(self.work, subj.drawer, b.url, b.model, gate=b.gate, subject=subj, on_line=on_line,
+                             should_stop=stop_now)
             last = self.board.end(bool(st.get("ok")), lines)
             self.log("selfportrait", score=list(last["score"]) if last.get("score") else None,
                      shapes=last.get("shapes"), **st)

@@ -58,6 +58,8 @@ const PARTS_TXT: &str = include_str!("../assets/rust_nukumi/gingham_parts.txt");
 /// and the short thinking strip (which ends at y 146), standing on the bottom of the frame.
 pub const BOX_X: i32 = 851;
 pub const BOX_Y: i32 = 150;
+pub const SPRITE_W: i32 = 420;
+pub const SPRITE_H: i32 = 570;
 
 /// Mouth key shapes baked from Canvasぬくみ (`SH` vowels, `-` resting smile, `n` pressed lips,
 /// and the `CS` consonant mouths that have their own shape).
@@ -804,6 +806,75 @@ fn blit_patch(buf: &mut [u8], p: &Patch, ox: i32, oy: i32) {
     }
 }
 
+
+fn blit_layer_scaled(buf: &mut [u8], layer: &Layer, ox: i32, oy: i32, scale: f32, clip: Option<(i32, i32)>) {
+    if (scale - 1.0).abs() < 0.001 && clip.is_none() {
+        blit_layer(buf, layer, ox, oy);
+        return;
+    }
+    let dw = (layer.w as f32 * scale).round() as i32;
+    let dh = (layer.h as f32 * scale).round() as i32;
+    let (cx0, cx1) = clip.unwrap_or((0, WIDTH as i32));
+    for dy in 0..dh {
+        let fy = oy + dy;
+        if fy < 0 || fy >= HEIGHT as i32 { continue; }
+        let sy = ((dy as f32 + 0.5) / scale).floor() as usize;
+        if sy >= layer.h { continue; }
+        let (s0, s1) = layer.spans[sy];
+        let x0 = ((s0 as f32) * scale).floor() as i32;
+        let x1 = ((s1 as f32) * scale).ceil() as i32;
+        for dx in x0.max(0)..x1.min(dw) {
+            let fx = ox + dx;
+            if fx < cx0 || fx >= cx1 || fx < 0 || fx >= WIDTH as i32 { continue; }
+            let sx = ((dx as f32 + 0.5) / scale).floor() as usize;
+            if sx < s0 as usize || sx >= s1 as usize || sx >= layer.w { continue; }
+            let s = (sy * layer.w + sx) * 4;
+            let a = layer.rgba[s + 3] as u32;
+            if a == 0 { continue; }
+            let d = ((fy as usize) * WIDTH + fx as usize) * 3;
+            if a == 255 {
+                buf[d..d + 3].copy_from_slice(&layer.rgba[s..s + 3]);
+            } else {
+                for c in 0..3 {
+                    let v = layer.rgba[s + c] as u32 * a + buf[d + c] as u32 * (255 - a);
+                    buf[d + c] = ((v + 127) / 255) as u8;
+                }
+            }
+        }
+    }
+}
+
+fn blit_patch_scaled(buf: &mut [u8], p: &Patch, ox: i32, oy: i32, scale: f32, clip: Option<(i32, i32)>) {
+    if (scale - 1.0).abs() < 0.001 && clip.is_none() {
+        blit_patch(buf, p, ox, oy);
+        return;
+    }
+    let dw = (p.w as f32 * scale).round() as i32;
+    let dh = (p.h as f32 * scale).round() as i32;
+    let (cx0, cx1) = clip.unwrap_or((0, WIDTH as i32));
+    let oy2 = oy + (p.y0 as f32 * scale).round() as i32;
+    let ox2 = ox + (p.x0 as f32 * scale).round() as i32;
+    for dy in 0..dh {
+        let fy = oy2 + dy;
+        if fy < 0 || fy >= HEIGHT as i32 { continue; }
+        let sy = ((dy as f32 + 0.5) / scale).floor() as usize;
+        if sy >= p.h { continue; }
+        for dx in 0..dw {
+            let fx = ox2 + dx;
+            if fx < cx0 || fx >= cx1 || fx < 0 || fx >= WIDTH as i32 { continue; }
+            let sx = ((dx as f32 + 0.5) / scale).floor() as usize;
+            if sx >= p.w { continue; }
+            let s = p.px[sy * p.w + sx];
+            if s[3] <= 0.002 { continue; }
+            let d = ((fy as usize) * WIDTH + fx as usize) * 3;
+            let k = 1.0 - s[3].min(1.0);
+            for c in 0..3 {
+                buf[d + c] = (s[c] + buf[d + c] as f32 * k).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------- animation
 
 /// What the stage knows about ぬくみ's voice this frame.
@@ -869,6 +940,10 @@ impl RustNukumi {
             next_blink: 1.5,
             rng: 0x9E37_79B9,
         }
+    }
+
+    pub fn brow(&self) -> f32 {
+        self.brow
     }
 
     pub fn look(&self) -> nukumi_outfit::Look {
@@ -954,14 +1029,10 @@ impl RustNukumi {
     }
 
     /// Advances one frame (30 fps) and draws ぬくみ with her box origin at (`x`, `y`).
-    pub fn step_and_draw(
-        &mut self,
-        buf: &mut [u8],
-        x: i32,
-        y: i32,
-        frame_idx: u64,
-        lip: &LipInput<'_>,
-    ) {
+    /// Advances mouth, blink and brow. Returns the breath/sway origin and the blink amount.
+    /// Does not draw, so a hidden MC can keep lip-sync without a blit (T-45).
+    pub fn step(&mut self, frame_idx: u64, lip: &LipInput<'_>, x: i32, y: i32) -> (i32, i32, f32) {
+
         self.level += (lip.level - self.level) * 0.35;
         let (target, depth) = self.mouth_target(lip);
         // Open fast (30 ms), close slower (65 ms), as in Canvasぬくみ.
@@ -1012,13 +1083,42 @@ impl RustNukumi {
         }
         let ox = x + (1.6 * (t * 0.9).sin()).round() as i32;
         let oy = y + (1.2 * (t * std::f32::consts::TAU / 7.0).sin()).round() as i32;
+        (ox, oy, blink)
+    }
+
+    pub fn step_and_draw(
+        &mut self,
+        buf: &mut [u8],
+        x: i32,
+        y: i32,
+        frame_idx: u64,
+        lip: &LipInput<'_>,
+    ) {
+        let (ox, oy, blink) = self.step(frame_idx, lip, x, y);
         self.draw(buf, ox, oy, blink, self.brow);
     }
 
     /// Stateless draw with an explicit face (used by tests and the contact sheet).
     pub fn draw(&self, buf: &mut [u8], ox: i32, oy: i32, blink: f32, brow: f32) {
+        self.draw_ex(buf, ox, oy, 1.0, blink, brow, !self.label_off, None);
+    }
+
+    /// Draw at `scale` (1 = the compiled 420x570 sprite). `clip` is an optional [x0, x1) horizontal
+    /// clip (the centre-column popup must not spill onto the code or the figures). When `label` is
+    /// false the outfit caption is left to the caller (so it can follow a moving box).
+    pub fn draw_ex(
+        &self,
+        buf: &mut [u8],
+        ox: i32,
+        oy: i32,
+        scale: f32,
+        blink: f32,
+        brow: f32,
+        label: bool,
+        clip: Option<(i32, i32)>,
+    ) {
         let a = &self.assets;
-        blit_layer(buf, &a.under, ox, oy);
+        blit_layer_scaled(buf, &a.under, ox, oy, scale, clip);
 
         // Eyes + brows: blink picks open→half→closed, brow picks plain or raised.
         let (e0, e1, et) = if blink <= 0.5 {
@@ -1030,7 +1130,7 @@ impl RustNukumi {
         let name = |k: &str| if up { format!("{k}_up") } else { k.to_string() };
         if let (Some(sa), Some(sb)) = (a.eyes.get(&name(e0)), a.eyes.get(&name(e1))) {
             if let Some(p) = render_mix(sa, sb, et) {
-                blit_patch(buf, &p, ox, oy);
+                blit_patch_scaled(buf, &p, ox, oy, scale, clip);
             }
         }
 
@@ -1051,13 +1151,13 @@ impl RustNukumi {
                 (ma.clone(), mb.clone())
             };
             if let Some(p) = render_mix(&ma, &mb, mt) {
-                blit_patch(buf, &p, ox, oy);
+                blit_patch_scaled(buf, &p, ox, oy, scale, clip);
             }
         }
 
-        blit_layer(buf, &a.over, ox, oy);
+        blit_layer_scaled(buf, &a.over, ox, oy, scale, clip);
 
-        if !self.label_off {
+        if label {
             nukumi_outfit::draw_outfit_name(buf, ox, oy, self.look().name, self.look().name_en);
         }
     }
