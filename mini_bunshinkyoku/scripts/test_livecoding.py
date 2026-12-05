@@ -66,6 +66,72 @@ class RotationTest(unittest.TestCase):
         self.assertEqual(r.next(down={"maru3"}).drawer, "robo")
         self.assertIsNone(r.next(down={"maru3", "robo"}))
 
+    def test_pick_free_uses_the_model_choice_and_falls_back_on_garbage_or_repeats(self):
+        r = sp.Rotation(rng=__import__("random").Random(1))
+        # skip self+partner for both drawers
+        for _ in range(4):
+            r.next()
+        s = r.next(pick_free=lambda k, rec: ("a sunflower", "ひまわり", "yellow is nice"))
+        self.assertEqual((s.kind, s.drawer, s.title_en, s.title_ja), ("free", "maru3", "a sunflower", "ひまわり"))
+        self.assertTrue(s.chosen)
+        self.assertEqual(s.reason, "yellow is nice")
+        self.assertEqual(s.label_ja(), "Macが描いたひまわり")
+        self.assertEqual(s.label_en(), "sunflower, drawn by Mac")
+        t, k = sp.mc_start(s, {"maru3": "Mac", "robo": "PC"})
+        self.assertEqual(k, "llm", "model-chosen titles must go through the fuse")
+        self.assertIn("ひまわり", t)
+        # a repeat of the just-chosen subject falls back to the catalog
+        s2 = r.next(pick_free=lambda k, rec: ("a sunflower", "ひまわり"))
+        self.assertEqual(s2.drawer, "robo")
+        self.assertFalse(s2.chosen)
+        self.assertNotEqual((s2.title_en, s2.title_ja), ("a sunflower", "ひまわり"))
+        self.assertIn((s2.title_en, s2.title_ja), sp.FREE_SUBJECTS)
+        # garbage / missing chat → fallback, cycle still free
+        s3 = r.next(pick_free=lambda k, rec: None)
+        self.assertFalse(s3.chosen)
+        self.assertIn((s3.title_en, s3.title_ja), sp.FREE_SUBJECTS)
+        def boom(k, rec):
+            raise RuntimeError("down")
+        s4 = r.next(pick_free=boom)
+        self.assertFalse(s4.chosen)
+        # viewer still wins and does not call pick_free
+        called = []
+        s5 = r.next(viewer="回転寿司", pick_free=lambda k, rec: called.append(1) or ("a cat face", "ネコの顔"))
+        self.assertEqual(s5.kind, "viewer")
+        self.assertEqual(called, [])
+        # self/partner still ignore pick_free once the cycle wraps
+        r2 = sp.Rotation(rng=__import__("random").Random(1))
+        first = r2.next(pick_free=lambda k, rec: ("a rocket", "ロケット"))
+        self.assertEqual(first.kind, "self")
+        self.assertFalse(first.chosen)
+
+    def test_parse_choice_accepts_json_and_rejects_junk(self):
+        self.assertEqual(
+            sp.parse_choice('{"ja":"とけい","en":"alarm clock","reason":"I know the time."}'),
+            ("alarm clock", "とけい", "I know the time."),
+        )
+        self.assertEqual(
+            sp.parse_choice('```json\n{"ja":"ペンギン","en":"a penguin"}\n```'),
+            ("a penguin", "ペンギン", ""),
+        )
+        self.assertIsNone(sp.parse_choice("sure, a duck"))
+        self.assertIsNone(sp.parse_choice('{"ja":"自画像","en":"self-portrait"}'))
+        self.assertIsNone(sp.parse_choice('{"ja":"相方のPC","en":"portrait of PC"}'))
+        self.assertIsNone(sp.parse_choice('{"ja":"あ","en":"x"}'), "en too short")
+        self.assertTrue(sp.choice_is_recent("an alarm clock", "目覚まし", [("alarm clock", "とけい")]))
+        self.assertTrue(sp.choice_is_recent("flying fish", "とびうお", [("a flying fish", "とびうお")]))
+        self.assertFalse(sp.choice_is_recent("a rocket", "ロケット", [("alarm clock", "とけい")]))
+        prompt = sp.choose_system("maru3", [("alarm clock", "とけい")], "a self-portrait of Mac", "a rubber duck")
+        self.assertIn("240x240", prompt)
+        self.assertIn("You are Mac", prompt)
+        self.assertIn("Do not repeat these recent subjects: alarm clock / とけい", prompt)
+        self.assertNotIn("http://", prompt)
+        for w in FORBIDDEN_ON_AIR:
+            self.assertNotIn(w, prompt)
+        # catalog free announce stays kind=mc
+        t, k = sp.mc_start(sp.Subject.free("robo", "a penguin", "ペンギン"), {"maru3": "Mac", "robo": "PC"})
+        self.assertEqual(k, "mc")
+
 
 class SubjectPromptTest(unittest.TestCase):
     def test_prompts(self):

@@ -1767,7 +1767,36 @@ class Show:
                 self._lc_sleep(2.0)
                 continue
             viewer = self._viewer_subjects.popleft() if self._viewer_subjects else None
-            subj = self.rotation.next(frozenset(self.down), viewer)
+
+            def pick_free(k, recent, _self=self):
+                # 自由なお題だけ、描く側に一度聞く。失敗・繰り返しは Rotation が 16 件リストに戻す。
+                b = _self.brains.get(k)
+                if b is None:
+                    return None
+                own = _self.board.last_title(k)
+                partner = _self.board.last_title(sp.PARTNER[k])
+                try:
+                    r = b.chat(
+                        sp.choose_system(k, recent, own, partner),
+                        sp.CHOOSE_USER,
+                        max_tokens=sp.CHOOSE_MAX_TOKENS,
+                        temperature=0.8,
+                        presence_penalty=0.6,
+                    )
+                except Exception as e:  # noqa: BLE001  お題選びの失敗で絵を止めない
+                    _self.log("lc_choose", who=SPEAKER[k], ok=False, err=str(e)[:120])
+                    return None
+                parsed = sp.parse_choice(r.get("text") or "")
+                _self.log(
+                    "lc_choose", who=SPEAKER[k], ok=bool(parsed),
+                    ttft_ms=r.get("ttft_ms"), tokens=r.get("tokens"),
+                    ja="" if not parsed else parsed[1],
+                    en="" if not parsed else parsed[0],
+                    fallback=not parsed,
+                )
+                return parsed
+
+            subj = self.rotation.next(frozenset(self.down), viewer, pick_free=pick_free)
             if subj is None:
                 self._lc_sleep(5.0)
                 continue
