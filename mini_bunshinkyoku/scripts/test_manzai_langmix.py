@@ -157,7 +157,7 @@ class ShowLangMixTest(unittest.TestCase):
         air = T.FakeAir(work)
         air.start()
         try:
-            a = L.build_args(["--work", str(work), "--robo-url", robo.url, "--maru3-url", maru.url,
+            a = L.build_args(["--work", str(work), "--talk-mode", "topic", "--robo-url", robo.url, "--maru3-url", maru.url,
                               "--no-mc", "--no-detect-model", "--ahead", "1", "--air-timeout", "5",
                               "--retries", "1", *extra])
             L.apply_cast(a)
@@ -212,7 +212,7 @@ class ShowLangMixTest(unittest.TestCase):
         air = T.FakeAir(work)
         air.start()
         try:
-            a = L.build_args(["--work", str(work), "--robo-url", robo.url, "--maru3-url", "http://127.0.0.1:9/v1",
+            a = L.build_args(["--work", str(work), "--talk-mode", "topic", "--robo-url", robo.url, "--maru3-url", "http://127.0.0.1:9/v1",
                               "--no-mc", "--no-detect-model", "--ahead", "1", "--air-timeout", "5"])
             L.apply_cast(a)
             show = L.Show(a)
