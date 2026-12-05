@@ -1174,9 +1174,11 @@ impl StageWorld {
         layout::flatten_under_m1_status(buf);
         layout::fill_gallery(buf);
 
-        // Left: live code. Centre: finished (and in-progress) artefacts. Cached; row memcpy only.
+        // Left: live code. Centre: browser source (when on and fresh) else artefacts. Cached; row memcpy only.
         crate::selfportrait::draw_code_column(buf, frame_idx);
-        crate::selfportrait::draw_artifacts(buf);
+        if !crate::browser_src::blit(buf) {
+            crate::selfportrait::draw_artifacts(buf);
+        }
 
         draw_thinking_columns(buf);
 

@@ -1,0 +1,1242 @@
+#!/usr/bin/env python3
+"""Browser source helper for mini_bunshinkyoku (Python 3 stdlib only, zero Pillow).
+
+Spawns a dedicated headless Google Chrome instance (isolated profile under
+`<work>/browser_src/chrome-profile`, never touching user profile or port 9222),
+connects via CDP (`--remote-debugging-pipe` primary, `127.0.0.1` ephemeral WebSocket
+fallback), drives `Page.startScreencast` (JPEG ~12 fps) on the fixed local Three.js
+page (`assets/browser_src/index.html`), decodes JPEG -> 390x338 RGB24 through a
+single persistent `ffmpeg` pipe, and atomically updates `<work>/browser_src/frame.bin`.
+
+Scene updates are strictly JSON-only (`<work>/browser_src/validated_scene.json`
+staged by Rust after passing the safety fuse, validated again here before
+`window.applyScene(obj)`).
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import fcntl
+import hashlib
+import json
+import math
+import os
+import re
+import select
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+CARD_W = 390
+CARD_H = 338
+RGB_BYTES = CARD_W * CARD_H * 3  # 395,460
+HEADER_MAGIC = b"BSRC"
+HEADER_VERSION = 1
+HEADER_STRUCT = struct.Struct("<4sIQIIQ")  # magic(4), ver(4), gen(8), w(4), h(4), ts_ms(8) = 32 bytes
+FRAME_FILE_BYTES = HEADER_STRUCT.size + RGB_BYTES  # 395,492
+
+MAX_SCENE_BYTES = 32 * 1024
+MAX_OBJECTS = 32
+MAX_ID_LEN = 32
+NUM_MIN = -1000.0
+NUM_MAX = 1000.0
+
+DEFAULT_MAC_CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+EX_CONFIG = 78
+
+ALLOWED_TOP_KEYS = {"v", "title", "bg", "camera", "objects"}
+ALLOWED_CAM_KEYS = {"x", "y", "z", "lookAt"}
+ALLOWED_OBJ_KEYS = {
+    "id", "type", "w", "h", "d", "r",
+    "x", "y", "z", "rx", "ry", "rz",
+    "color", "spin", "label",
+}
+ALLOWED_TYPES = {"box", "sphere", "plane", "cylinder", "cone"}
+FORBIDDEN_KEYS = {"script", "js", "html", "url", "src"}
+
+_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
+_HEX_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
+_CODE_PATTERNS = ("javascript:", "<script", "function(", "function (", "=>", "eval(")
+
+
+def log_info(msg: str) -> None:
+    sys.stderr.write(f"[browser_src_helper] {msg}\n")
+    sys.stderr.flush()
+
+
+def now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+def env_truthy(val: str | None) -> bool:
+    return bool(val and val.strip().lower() in ("1", "on", "true", "yes"))
+
+
+def resolve_ffmpeg(explicit: str | None = None) -> str | None:
+    """Matches `air::resolve_ffmpeg()` resolution order."""
+    def is_exe(p: Path) -> bool:
+        try:
+            return p.is_file() and os.access(str(p), os.X_OK)
+        except OSError:
+            return False
+
+    if explicit:
+        p = Path(explicit)
+        if is_exe(p):
+            return str(p)
+
+    env_ff = os.environ.get("MINI_FFMPEG")
+    if env_ff and is_exe(Path(env_ff)):
+        return env_ff
+
+    which_ff = shutil.which("ffmpeg")
+    if which_ff:
+        return which_ff
+
+    home = os.environ.get("HOME")
+    if home:
+        hermes = Path(home) / ".hermes" / "tools"
+        if hermes.is_dir():
+            for root, dirs, files in os.walk(hermes):
+                dirs.sort()
+                rel = Path(root).relative_to(hermes)
+                if len(rel.parts) > 5:
+                    dirs[:] = []
+                    continue
+                if "ffmpeg" in files:
+                    cand = Path(root) / "ffmpeg"
+                    if is_exe(cand):
+                        return str(cand)
+
+    for prefix in ("/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"):
+        if is_exe(Path(prefix)):
+            return prefix
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Strict v1 Scene Schema Validator (defense-in-depth alongside Rust + fuse)
+# ---------------------------------------------------------------------------
+
+def _is_forbidden_key(k: str) -> bool:
+    low = k.strip().lower()
+    return low in FORBIDDEN_KEYS or low.startswith("on")
+
+
+def _check_safe_str(s: str, field: str, max_len: int = 120) -> str:
+    if not isinstance(s, str):
+        raise ValueError(f"not_string:{field}")
+    if len(s) > max_len:
+        raise ValueError(f"too_long:{field}")
+    low = s.lower()
+    for pat in _CODE_PATTERNS:
+        if pat in low:
+            raise ValueError(f"code_string:{field}")
+    return s
+
+
+def _check_num(v: Any, field: str) -> float:
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        raise ValueError(f"not_number:{field}")
+    fv = float(v)
+    if not math.isfinite(fv) or fv < NUM_MIN or fv > NUM_MAX:
+        raise ValueError(f"out_of_range:{field}")
+    return fv
+
+
+def _check_vec3(v: Any, field: str) -> list[float]:
+    if not isinstance(v, list) or len(v) != 3:
+        raise ValueError(f"invalid_vec3:{field}")
+    return [_check_num(v[i], f"{field}[{i}]") for i in range(3)]
+
+
+def validate_scene_bytes(raw: bytes) -> dict[str, Any]:
+    """Validates raw UTF-8 JSON scene bytes against v1 schema; returns canonical dict."""
+    if len(raw) > MAX_SCENE_BYTES:
+        raise ValueError("too_large")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError("invalid_utf8") from exc
+
+    def reject_dup_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for k, v in pairs:
+            if _is_forbidden_key(k):
+                raise ValueError(f"forbidden_key:{k}")
+            if k in out:
+                raise ValueError(f"duplicate_key:{k}")
+            out[k] = v
+        return out
+
+    try:
+        doc = json.loads(
+            text,
+            object_pairs_hook=reject_dup_pairs,
+            parse_constant=lambda c: (_ for _ in ()).throw(ValueError(f"non_finite:{c}")),
+        )
+    except ValueError:
+        raise
+    except Exception as exc:
+        raise ValueError("invalid_json") from exc
+
+    if not isinstance(doc, dict):
+        raise ValueError("root_not_object")
+
+    for k in doc:
+        if _is_forbidden_key(k):
+            raise ValueError(f"forbidden_key:{k}")
+        if k not in ALLOWED_TOP_KEYS:
+            raise ValueError(f"unknown_key:{k}")
+
+    v = doc.get("v")
+    if isinstance(v, bool) or v != 1:
+        raise ValueError("unsupported_version")
+
+    out: dict[str, Any] = {"v": 1}
+
+    if "title" in doc and doc["title"] is not None:
+        out["title"] = _check_safe_str(doc["title"], "title", max_len=120)
+
+    bg = doc.get("bg", "#10131A")
+    if not isinstance(bg, str) or not _HEX_RE.match(bg):
+        raise ValueError("invalid_bg")
+    out["bg"] = bg
+
+    cam_in = doc.get("camera")
+    if cam_in is not None:
+        if not isinstance(cam_in, dict):
+            raise ValueError("invalid_camera")
+        for ck in cam_in:
+            if _is_forbidden_key(ck):
+                raise ValueError(f"forbidden_key:camera.{ck}")
+            if ck not in ALLOWED_CAM_KEYS:
+                raise ValueError(f"unknown_key:camera.{ck}")
+        cam_out: dict[str, Any] = {
+            "x": _check_num(cam_in.get("x", 0.0), "camera.x"),
+            "y": _check_num(cam_in.get("y", 0.0), "camera.y"),
+            "z": _check_num(cam_in.get("z", 5.0), "camera.z"),
+            "lookAt": _check_vec3(cam_in.get("lookAt", [0.0, 0.0, 0.0]), "camera.lookAt"),
+        }
+        out["camera"] = cam_out
+    else:
+        out["camera"] = {"x": 0.0, "y": 0.0, "z": 5.0, "lookAt": [0.0, 0.0, 0.0]}
+
+    objs_in = doc.get("objects")
+    if not isinstance(objs_in, list):
+        raise ValueError("missing_objects")
+    if len(objs_in) > MAX_OBJECTS:
+        raise ValueError("too_many_objects")
+
+    objs_out: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for idx, item in enumerate(objs_in):
+        if not isinstance(item, dict):
+            raise ValueError(f"object_not_dict:{idx}")
+        for ok in item:
+            if _is_forbidden_key(ok):
+                raise ValueError(f"forbidden_key:objects[{idx}].{ok}")
+            if ok not in ALLOWED_OBJ_KEYS:
+                raise ValueError(f"unknown_key:objects[{idx}].{ok}")
+
+        oid = item.get("id")
+        if not isinstance(oid, str) or len(oid) > MAX_ID_LEN or not _ID_RE.match(oid):
+            raise ValueError(f"invalid_id:{idx}")
+        if oid in seen_ids:
+            raise ValueError(f"duplicate_id:{oid}")
+        seen_ids.add(oid)
+
+        otype = item.get("type")
+        if not isinstance(otype, str) or otype not in ALLOWED_TYPES:
+            raise ValueError(f"invalid_type:{idx}")
+
+        color = item.get("color", "#4F8BFF")
+        if not isinstance(color, str) or not _HEX_RE.match(color):
+            raise ValueError(f"invalid_color:{idx}")
+
+        clean_obj: dict[str, Any] = {
+            "id": oid,
+            "type": otype,
+            "w": _check_num(item.get("w", 1.0), f"objects[{idx}].w"),
+            "h": _check_num(item.get("h", 1.0), f"objects[{idx}].h"),
+            "d": _check_num(item.get("d", 1.0), f"objects[{idx}].d"),
+            "x": _check_num(item.get("x", 0.0), f"objects[{idx}].x"),
+            "y": _check_num(item.get("y", 0.0), f"objects[{idx}].y"),
+            "z": _check_num(item.get("z", 0.0), f"objects[{idx}].z"),
+            "rx": _check_num(item.get("rx", 0.0), f"objects[{idx}].rx"),
+            "ry": _check_num(item.get("ry", 0.0), f"objects[{idx}].ry"),
+            "rz": _check_num(item.get("rz", 0.0), f"objects[{idx}].rz"),
+            "color": color,
+            "spin": _check_vec3(item.get("spin", [0.0, 0.0, 0.0]), f"objects[{idx}].spin"),
+        }
+        if "r" in item and item["r"] is not None:
+            clean_obj["r"] = _check_num(item["r"], f"objects[{idx}].r")
+        if "label" in item and item["label"] is not None:
+            clean_obj["label"] = _check_safe_str(item["label"], f"objects[{idx}].label", max_len=64)
+        objs_out.append(clean_obj)
+
+    out["objects"] = objs_out
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Persistent FFmpeg MPJPEG -> RGB24 Decoder & Atomic Frame Buffer Writer
+# ---------------------------------------------------------------------------
+
+def pack_frame_file(gen: int, ts_ms: int, rgb: bytes) -> bytes:
+    if len(rgb) != RGB_BYTES:
+        raise ValueError(f"rgb length {len(rgb)} != {RGB_BYTES}")
+    hdr = HEADER_STRUCT.pack(HEADER_MAGIC, HEADER_VERSION, gen, CARD_W, CARD_H, ts_ms)
+    return hdr + rgb
+
+
+def write_frame_atomic(work_browser_dir: Path, gen: int, ts_ms: int, rgb: bytes) -> None:
+    tmp_path = work_browser_dir / "frame.tmp"
+    dst_path = work_browser_dir / "frame.bin"
+    payload = pack_frame_file(gen, ts_ms, rgb)
+    with open(tmp_path, "wb") as fh:
+        fh.write(payload)
+    os.replace(tmp_path, dst_path)
+
+
+class PersistentJpegDecoder:
+    """Single long-lived `ffmpeg` process converting JPEG frames -> 390x338 RGB24."""
+
+    def __init__(self, ffmpeg_bin: str) -> None:
+        self.ffmpeg_bin = ffmpeg_bin
+        self.proc: subprocess.Popen[bytes] | None = None
+        self._out_queue: list[bytes] = []
+        self._cond = threading.Condition()
+        self._warmed = False
+        self._closed = False
+        self._start()
+
+    def _start(self) -> None:
+        cmd = [
+            self.ffmpeg_bin,
+            "-loglevel", "error",
+            "-probesize", "32",
+            "-analyzeduration", "0",
+            "-fpsprobesize", "0",
+            "-fflags", "nobuffer",
+            "-flags", "low_delay",
+            "-threads", "1",
+            "-f", "mpjpeg",
+            "-i", "pipe:0",
+            "-threads", "1",
+            "-vf", f"scale={CARD_W}:{CARD_H}:flags=fast_bilinear",
+            "-f", "rawvideo",
+            "-pix_fmt", "rgb24",
+            "pipe:1",
+        ]
+        self.proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            bufsize=0,
+        )
+        assert self.proc.stdin is not None
+        self.proc.stdin.write(b"--ffboundary\r\n")
+        self.proc.stdin.flush()
+        t = threading.Thread(target=self._reader_loop, name="ffmpeg-rgb-reader", daemon=True)
+        t.start()
+
+    def _reader_loop(self) -> None:
+        proc = self.proc
+        if proc is None or proc.stdout is None:
+            return
+        out_fd = proc.stdout.fileno()
+        while not self._closed:
+            chunk = bytearray()
+            while len(chunk) < RGB_BYTES:
+                if self._closed:
+                    return
+                try:
+                    rdy, _, _ = select.select([out_fd], [], [], 0.25)
+                except (OSError, ValueError):
+                    return
+                if not rdy:
+                    continue
+                try:
+                    part = os.read(out_fd, RGB_BYTES - len(chunk))
+                except OSError:
+                    part = b""
+                if not part:
+                    with self._cond:
+                        self._closed = True
+                        self._cond.notify_all()
+                    return
+                chunk.extend(part)
+            with self._cond:
+                # Keep only the freshest decoded frame in queue (no backlog).
+                self._out_queue.clear()
+                self._out_queue.append(bytes(chunk))
+                self._cond.notify_all()
+
+    @staticmethod
+    def _mpjpeg_part(jpeg_bytes: bytes) -> bytes:
+        hdr = (
+            f"Content-Type: image/jpeg\r\n"
+            f"Content-Length: {len(jpeg_bytes)}\r\n\r\n"
+        ).encode("ascii")
+        return hdr + jpeg_bytes + b"\r\n--ffboundary\r\n"
+
+    def decode(self, jpeg_bytes: bytes, timeout: float = 0.5) -> bytes | None:
+        if not jpeg_bytes or self.proc is None or self.proc.stdin is None or self._closed:
+            return None
+        pkt = self._mpjpeg_part(jpeg_bytes)
+        try:
+            with self._cond:
+                self._out_queue.clear()
+            if not self._warmed:
+                # First packet resolves avformat_find_stream_info; duplicate yields immediate frame 1.
+                self.proc.stdin.write(pkt + pkt)
+                self._warmed = True
+            else:
+                self.proc.stdin.write(pkt)
+            self.proc.stdin.flush()
+        except OSError:
+            self._closed = True
+            return None
+
+        deadline = time.monotonic() + timeout
+        with self._cond:
+            while not self._out_queue and not self._closed:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    return None
+                self._cond.wait(rem)
+            if self._out_queue:
+                return self._out_queue.pop()
+        return None
+
+    def close(self) -> None:
+        self._closed = True
+        proc = self.proc
+        self.proc = None
+        if proc is not None:
+            try:
+                if proc.stdin:
+                    proc.stdin.close()
+            except OSError:
+                pass
+            try:
+                proc.terminate()
+                proc.wait(timeout=1.5)
+            except Exception:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=1.0)
+                except Exception:
+                    pass
+
+
+# ---------------------------------------------------------------------------
+# Minimal CDP Transports: Pipe (fd 3 / fd 4) & Loopback WebSocket (RFC 6455)
+# ---------------------------------------------------------------------------
+
+class CdpPipeTransport:
+    """`\0`-delimited UTF-8 JSON CDP transport over Chrome `--remote-debugging-pipe`."""
+
+    def __init__(self, write_fd: int, read_fd: int) -> None:
+        self._write_fd = write_fd
+        self._read_fd = read_fd
+        self._buf = bytearray()
+        self._write_lock = threading.Lock()
+        self._closed = False
+        flags = fcntl.fcntl(self._read_fd, fcntl.F_GETFL)
+        fcntl.fcntl(self._read_fd, fcntl.F_SETFL, flags | os.O_NONBLOCK)
+
+    def send(self, msg: dict[str, Any]) -> None:
+        raw = json.dumps(msg, separators=(",", ":")).encode("utf-8") + b"\x00"
+        with self._write_lock:
+            view = memoryview(raw)
+            sent = 0
+            while sent < len(raw):
+                if self._closed:
+                    raise OSError("cdp_pipe_closed")
+                n = os.write(self._write_fd, view[sent:])
+                if n <= 0:
+                    raise OSError("cdp_pipe_short_write")
+                sent += n
+
+    def recv(self, timeout: float = 0.2) -> dict[str, Any] | None:
+        deadline = time.monotonic() + timeout
+        while not self._closed:
+            nul = self._buf.find(0)
+            if nul >= 0:
+                frame = bytes(self._buf[:nul])
+                del self._buf[: nul + 1]
+                if not frame:
+                    continue
+                return json.loads(frame.decode("utf-8"))
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                return None
+            rlist, _, _ = select.select([self._read_fd], [], [], rem)
+            if not rlist:
+                return None
+            try:
+                chunk = os.read(self._read_fd, 65536)
+            except BlockingIOError:
+                continue
+            if not chunk:
+                self._closed = True
+                raise EOFError("cdp_pipe_eof")
+            self._buf.extend(chunk)
+        return None
+
+    def close(self) -> None:
+        self._closed = True
+        for fd in (self._write_fd, self._read_fd):
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        self._write_fd = -1
+        self._read_fd = -1
+
+
+def ws_encode_client_text(payload_text: str, mask_key: bytes = b"\x37\xfa\x21\x3d") -> bytes:
+    body = payload_text.encode("utf-8")
+    n = len(body)
+    header = bytearray([0x81])  # FIN=1, opcode=1 (text)
+    if n < 126:
+        header.append(0x80 | n)
+    elif n < 65536:
+        header.append(0x80 | 126)
+        header.extend(struct.pack("!H", n))
+    else:
+        header.append(0x80 | 127)
+        header.extend(struct.pack("!Q", n))
+    header.extend(mask_key)
+    masked = bytes(b ^ mask_key[i & 3] for i, b in enumerate(body))
+    return bytes(header) + masked
+
+
+class CdpLoopbackWsTransport:
+    """Fallback RFC 6455 WebSocket client bound strictly to 127.0.0.1."""
+
+    def __init__(self, ws_url: str) -> None:
+        # Format: ws://127.0.0.1:<port>/devtools/browser/<id>
+        if not ws_url.startswith("ws://127.0.0.1:"):
+            raise ValueError(f"refusing non-loopback ws url: {ws_url}")
+        rest = ws_url[len("ws://127.0.0.1:") :]
+        port_s, _, path = rest.partition("/")
+        port = int(port_s)
+        if port == 9222:
+            raise ValueError("port 9222 is forbidden")
+        req_path = "/" + path
+        self._sock = socket.create_connection(("127.0.0.1", port), timeout=5.0)
+        key = base64.b64encode(os.urandom(16)).decode("ascii")
+        handshake = (
+            f"GET {req_path} HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{port}\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {key}\r\n"
+            "Sec-WebSocket-Version: 13\r\n\r\n"
+        ).encode("ascii")
+        self._sock.sendall(handshake)
+        resp = bytearray()
+        while b"\r\n\r\n" not in resp:
+            chunk = self._sock.recv(4096)
+            if not chunk:
+                raise EOFError("ws_handshake_eof")
+            resp.extend(chunk)
+        hdr_end = resp.index(b"\r\n\r\n") + 4
+        hdr_text = resp[:hdr_end].decode("latin1")
+        if "101" not in hdr_text.splitlines()[0]:
+            raise RuntimeError(f"ws_handshake_rejected: {hdr_text.splitlines()[0]}")
+        expected = base64.b64encode(
+            hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode("ascii")).digest()
+        ).decode("ascii")
+        if expected.lower() not in hdr_text.lower():
+            raise RuntimeError("ws_accept_mismatch")
+        self._buf = bytearray(resp[hdr_end:])
+        self._sock.setblocking(False)
+        self._write_lock = threading.Lock()
+        self._closed = False
+
+    def send(self, msg: dict[str, Any]) -> None:
+        pkt = ws_encode_client_text(json.dumps(msg, separators=(",", ":")), os.urandom(4))
+        with self._write_lock:
+            view = memoryview(pkt)
+            sent = 0
+            while sent < len(pkt):
+                _, wlist, _ = select.select([], [self._sock], [], 2.0)
+                if not wlist:
+                    raise TimeoutError("ws_send_timeout")
+                sent += self._sock.send(view[sent:])
+
+    def _try_pop_frame(self) -> dict[str, Any] | None:
+        while len(self._buf) >= 2:
+            b0, b1 = self._buf[0], self._buf[1]
+            opcode = b0 & 0x0F
+            masked = (b1 & 0x80) != 0
+            length = b1 & 0x7F
+            idx = 2
+            if length == 126:
+                if len(self._buf) < 4:
+                    return None
+                length = struct.unpack("!H", self._buf[2:4])[0]
+                idx = 4
+            elif length == 127:
+                if len(self._buf) < 10:
+                    return None
+                length = struct.unpack("!Q", self._buf[2:10])[0]
+                idx = 10
+            mask_bytes = b""
+            if masked:
+                if len(self._buf) < idx + 4:
+                    return None
+                mask_bytes = bytes(self._buf[idx : idx + 4])
+                idx += 4
+            if len(self._buf) < idx + length:
+                return None
+            payload = bytearray(self._buf[idx : idx + length])
+            del self._buf[: idx + length]
+            if masked:
+                for i in range(length):
+                    payload[i] ^= mask_bytes[i & 3]
+            if opcode == 0x8:  # close
+                self._closed = True
+                raise EOFError("ws_closed")
+            if opcode == 0x9:  # ping -> pong
+                pong = bytearray([0x8A, 0x80 | min(len(payload), 125)]) + b"\x00\x00\x00\x00" + payload[:125]
+                try:
+                    self._sock.send(bytes(pong))
+                except OSError:
+                    pass
+                continue
+            if opcode == 0x1:  # text
+                return json.loads(payload.decode("utf-8"))
+        return None
+
+    def recv(self, timeout: float = 0.2) -> dict[str, Any] | None:
+        deadline = time.monotonic() + timeout
+        while not self._closed:
+            msg = self._try_pop_frame()
+            if msg is not None:
+                return msg
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                return None
+            rlist, _, _ = select.select([self._sock], [], [], rem)
+            if not rlist:
+                return None
+            try:
+                chunk = self._sock.recv(65536)
+            except BlockingIOError:
+                continue
+            if not chunk:
+                self._closed = True
+                raise EOFError("ws_eof")
+            self._buf.extend(chunk)
+        return None
+
+    def close(self) -> None:
+        self._closed = True
+        try:
+            self._sock.close()
+        except OSError:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# Chrome Session Driver
+# ---------------------------------------------------------------------------
+
+class CdpSession:
+    def __init__(self, transport: CdpPipeTransport | CdpLoopbackWsTransport) -> None:
+        self.transport = transport
+        self._next_id = 1
+        self.events: list[dict[str, Any]] = []
+
+    def call(
+        self,
+        method: str,
+        params: dict[str, Any] | None = None,
+        session_id: str | None = None,
+        timeout: float = 5.0,
+    ) -> dict[str, Any]:
+        req_id = self._next_id
+        self._next_id += 1
+        msg: dict[str, Any] = {"id": req_id, "method": method, "params": params or {}}
+        if session_id:
+            msg["sessionId"] = session_id
+        self.transport.send(msg)
+        deadline = time.monotonic() + timeout
+        while True:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise TimeoutError(f"cdp_timeout:{method}")
+            pkt = self.transport.recv(timeout=min(0.25, rem))
+            if pkt is None:
+                continue
+            if pkt.get("id") == req_id:
+                if "error" in pkt:
+                    raise RuntimeError(f"cdp_error:{method}:{pkt['error']}")
+                return pkt.get("result", {})
+            self.events.append(pkt)
+
+    def send_nowait(
+        self,
+        method: str,
+        params: dict[str, Any] | None = None,
+        session_id: str | None = None,
+    ) -> None:
+        req_id = self._next_id
+        self._next_id += 1
+        msg: dict[str, Any] = {"id": req_id, "method": method, "params": params or {}}
+        if session_id:
+            msg["sessionId"] = session_id
+        self.transport.send(msg)
+
+    def pop_event(self, timeout: float = 0.05) -> dict[str, Any] | None:
+        if self.events:
+            return self.events.pop(0)
+        while True:
+            pkt = self.transport.recv(timeout=timeout)
+            if pkt is None:
+                return None
+            if "id" in pkt and "method" not in pkt:
+                # Async ack response from send_nowait
+                continue
+            return pkt
+
+
+def build_chrome_base_args(profile_dir: Path, disable_gpu: bool) -> list[str]:
+    args = [
+        "--headless=new",
+        f"--user-data-dir={profile_dir}",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-extensions",
+        "--disable-background-networking",
+        "--disable-background-timer-throttling",
+        "--disable-renderer-backgrounding",
+        "--disable-backgrounding-occluded-windows",
+        "--disable-sync",
+        "--disable-translate",
+        "--mute-audio",
+        "--hide-scrollbars",
+        f"--window-size={CARD_W},{CARD_H}",
+        "--force-device-scale-factor=1",
+    ]
+    if disable_gpu:
+        args.append("--disable-gpu")
+    return args
+
+
+def launch_chrome_pipe(chrome_bin: str, profile_dir: Path, disable_gpu: bool) -> tuple[subprocess.Popen[bytes], CdpPipeTransport]:
+    in_r, in_w = os.pipe()
+    out_r, out_w = os.pipe()
+    # Relocate above fd 4 first so dup2(->3) and dup2(->4) can never clobber each other.
+    hi_in_r = fcntl.fcntl(in_r, fcntl.F_DUPFD, 10)
+    os.close(in_r)
+    hi_out_w = fcntl.fcntl(out_w, fcntl.F_DUPFD, 10)
+    os.close(out_w)
+
+    def child_setup() -> None:
+        os.dup2(hi_in_r, 3)
+        os.dup2(hi_out_w, 4)
+        os.close(hi_in_r)
+        os.close(hi_out_w)
+
+    cmd = [chrome_bin, "--remote-debugging-pipe", *build_chrome_base_args(profile_dir, disable_gpu), "about:blank"]
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            pass_fds=(3, 4),
+            preexec_fn=child_setup,
+        )
+    except Exception:
+        for fd in (hi_in_r, in_w, out_r, hi_out_w):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        raise
+
+    os.close(hi_in_r)
+    os.close(hi_out_w)
+    return proc, CdpPipeTransport(write_fd=in_w, read_fd=out_r)
+
+
+def launch_chrome_loopback_ws(
+    chrome_bin: str, profile_dir: Path, disable_gpu: bool
+) -> tuple[subprocess.Popen[bytes], CdpLoopbackWsTransport]:
+    active_port_file = profile_dir / "DevToolsActivePort"
+    try:
+        active_port_file.unlink()
+    except OSError:
+        pass
+    cmd = [
+        chrome_bin,
+        "--remote-debugging-address=127.0.0.1",
+        "--remote-debugging-port=0",
+        *build_chrome_base_args(profile_dir, disable_gpu),
+        "about:blank",
+    ]
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    deadline = time.monotonic() + 8.0
+    ws_url: str | None = None
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            raise RuntimeError(f"chrome_exited_early:{proc.returncode}")
+        if active_port_file.is_file():
+            lines = active_port_file.read_text(encoding="utf-8", errors="replace").splitlines()
+            if len(lines) >= 2 and lines[0].strip().isdigit():
+                port = int(lines[0].strip())
+                path = lines[1].strip()
+                ws_url = f"ws://127.0.0.1:{port}{path}"
+                break
+        time.sleep(0.05)
+    if not ws_url:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        raise TimeoutError("devtools_active_port_timeout")
+    return proc, CdpLoopbackWsTransport(ws_url)
+
+
+def run_helper(args: argparse.Namespace) -> int:
+    work_dir = Path(args.work).resolve()
+    repo_dir = Path(args.repo).resolve()
+    browser_dir = work_dir / "browser_src"
+    profile_dir = browser_dir / "chrome-profile"
+    browser_dir.mkdir(parents=True, exist_ok=True)
+    profile_dir.mkdir(parents=True, exist_ok=True)
+
+    ffmpeg_bin = resolve_ffmpeg(args.ffmpeg)
+    if not ffmpeg_bin:
+        log_info("ffmpeg not found; exiting for fallback to draw_artifacts")
+        return EX_CONFIG
+
+    index_html = repo_dir / "assets" / "browser_src" / "index.html"
+    demo_scene = repo_dir / "assets" / "browser_src" / "demo_scene.json"
+    if not index_html.is_file():
+        log_info(f"missing {index_html}")
+        return EX_CONFIG
+
+    stop_event = threading.Event()
+    children_lock = threading.Lock()
+    chrome_proc_ref: list[subprocess.Popen[bytes] | None] = [None]
+    decoder_ref: list[PersistentJpegDecoder | None] = [None]
+
+    def cleanup_all() -> None:
+        stop_event.set()
+        with children_lock:
+            dec = decoder_ref[0]
+            decoder_ref[0] = None
+            cproc = chrome_proc_ref[0]
+            chrome_proc_ref[0] = None
+        if dec is not None:
+            dec.close()
+        if cproc is not None:
+            try:
+                cproc.terminate()
+                cproc.wait(timeout=1.5)
+            except Exception:
+                try:
+                    cproc.kill()
+                    cproc.wait(timeout=1.0)
+                except Exception:
+                    pass
+        # If Rust launched us as our own process group leader (`process_group(0)`),
+        # ensure zero Chrome child renderer/GPU helpers remain.
+        try:
+            if os.getpgrp() == os.getpid():
+                signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                os.killpg(os.getpid(), signal.SIGTERM)
+        except OSError:
+            pass
+
+    def on_signal(_signum: int, _frame: Any) -> None:
+        stop_event.set()
+
+    signal.signal(signal.SIGTERM, on_signal)
+    signal.signal(signal.SIGINT, on_signal)
+
+    if args.watch_stdin:
+        def stdin_watchdog() -> None:
+            try:
+                while not stop_event.is_set():
+                    rdy, _, _ = select.select([0], [], [], 0.25)
+                    if not rdy:
+                        continue
+                    data = os.read(0, 256)
+                    if not data:
+                        stop_event.set()
+                        break
+            except Exception:
+                stop_event.set()
+
+        threading.Thread(target=stdin_watchdog, name="stdin-eof-watch", daemon=True).start()
+
+    # Optional synthetic mode (offline pipeline benchmark without Chrome, exercising real ffmpeg + frame.bin).
+    if args.synthetic_jpeg:
+        src_jpg = Path(args.synthetic_jpeg).read_bytes()
+        dec = PersistentJpegDecoder(ffmpeg_bin)
+        with children_lock:
+            decoder_ref[0] = dec
+        gen = 0
+        interval = 1.0 / max(1.0, float(args.target_fps))
+        try:
+            while not stop_event.is_set():
+                t0 = time.monotonic()
+                rgb = dec.decode(src_jpg)
+                if rgb is not None:
+                    gen += 1
+                    write_frame_atomic(browser_dir, gen, now_ms(), rgb)
+                rem = interval - (time.monotonic() - t0)
+                if rem > 0:
+                    stop_event.wait(rem)
+        finally:
+            cleanup_all()
+        return 0
+
+    chrome_bin = args.chrome or os.environ.get("BROWSER_SRC_CHROME") or DEFAULT_MAC_CHROME
+    if not (Path(chrome_bin).is_file() and os.access(chrome_bin, os.X_OK)):
+        log_info(f"Chrome binary not found at {chrome_bin}")
+        return EX_CONFIG
+
+    disable_gpu = bool(args.disable_gpu or env_truthy(os.environ.get("BROWSER_SRC_DISABLE_GPU")))
+
+    dec = PersistentJpegDecoder(ffmpeg_bin)
+    with children_lock:
+        decoder_ref[0] = dec
+
+    transport: CdpPipeTransport | CdpLoopbackWsTransport | None = None
+    try:
+        try:
+            cproc, transport = launch_chrome_pipe(chrome_bin, profile_dir, disable_gpu)
+            mode_label = "pipe"
+        except Exception as pipe_err:
+            log_info(f"pipe CDP unavailable ({pipe_err}); falling back to 127.0.0.1 ephemeral WebSocket")
+            cproc, transport = launch_chrome_loopback_ws(chrome_bin, profile_dir, disable_gpu)
+            mode_label = "loopback_ws"
+
+        with children_lock:
+            chrome_proc_ref[0] = cproc
+
+        cdp = CdpSession(transport)
+        targets_res = cdp.call("Target.getTargets")
+        page_target_id: str | None = None
+        for ti in targets_res.get("targetInfos", []):
+            if ti.get("type") == "page":
+                page_target_id = ti.get("targetId")
+                break
+        if not page_target_id:
+            # No width/height here: recent Chrome rejects them for a tab ("Target position can only be set for new
+            # windows"). The size is pinned by Emulation.setDeviceMetricsOverride below instead.
+            created = cdp.call("Target.createTarget", {"url": "about:blank"})
+            page_target_id = created["targetId"]
+
+        attached = cdp.call("Target.attachToTarget", {"targetId": page_target_id, "flatten": True})
+        session_id = attached["sessionId"]
+
+        cdp.call(
+            "Emulation.setDeviceMetricsOverride",
+            {"width": CARD_W, "height": CARD_H, "deviceScaleFactor": 1, "mobile": False},
+            session_id=session_id,
+        )
+        cdp.call("Page.enable", {}, session_id=session_id)
+        cdp.call("Runtime.enable", {}, session_id=session_id)
+
+        file_url = index_html.as_uri()
+        cdp.call("Page.navigate", {"url": file_url}, session_id=session_id)
+
+        # Wait until `window.applyScene` is ready on the local page.
+        ready = False
+        wait_deadline = time.monotonic() + 6.0
+        while time.monotonic() < wait_deadline and not stop_event.is_set():
+            res = cdp.call(
+                "Runtime.evaluate",
+                {"expression": "typeof window.applyScene === 'function'", "returnByValue": True},
+                session_id=session_id,
+            )
+            if res.get("result", {}).get("value") is True:
+                ready = True
+                break
+            time.sleep(0.04)
+        if not ready:
+            raise RuntimeError("page_load_timeout")
+
+        validated_scene_path = browser_dir / "validated_scene.json"
+        last_scene_sig: tuple[int, int] | None = None
+
+        def apply_scene_file(path: Path) -> bool:
+            try:
+                raw = path.read_bytes()
+                clean = validate_scene_bytes(raw)
+                payload = json.dumps(clean, ensure_ascii=False, separators=(",", ":"))
+                eval_res = cdp.call(
+                    "Runtime.evaluate",
+                    {"expression": f"window.applyScene({payload})", "returnByValue": True},
+                    session_id=session_id,
+                )
+                val = eval_res.get("result", {}).get("value")
+                return isinstance(val, dict) and bool(val.get("ok"))
+            except Exception as exc:
+                log_info(f"scene rejected by helper ({path.name}): {exc}")
+                return False
+
+        if validated_scene_path.is_file():
+            st = validated_scene_path.stat()
+            last_scene_sig = (st.st_mtime_ns, st.st_size)
+            if not apply_scene_file(validated_scene_path) and demo_scene.is_file():
+                apply_scene_file(demo_scene)
+        elif demo_scene.is_file():
+            apply_scene_file(demo_scene)
+
+        every_nth = max(1, int(round(60.0 / max(1.0, float(args.target_fps)))))
+        cdp.call(
+            "Page.startScreencast",
+            {
+                "format": "jpeg",
+                "quality": int(args.jpeg_quality),
+                "maxWidth": CARD_W,
+                "maxHeight": CARD_H,
+                "everyNthFrame": every_nth,
+            },
+            session_id=session_id,
+        )
+        log_info(
+            f"started mode={mode_label} gpu={'off' if disable_gpu else 'on'} "
+            f"size={CARD_W}x{CARD_H} target_fps={args.target_fps} everyNth={every_nth}"
+        )
+
+        gen = 0
+        min_frame_gap = 1.0 / 16.0  # Cap decode rate at ~15 fps (target 12 +- 3 fps)
+        last_decode_t = 0.0
+        last_scene_poll = 0.0
+
+        while not stop_event.is_set():
+            if cproc.poll() is not None:
+                log_info(f"Chrome exited with code {cproc.returncode}")
+                return 1
+
+            now_mono = time.monotonic()
+            if now_mono - last_scene_poll >= 0.2:
+                last_scene_poll = now_mono
+                if validated_scene_path.is_file():
+                    try:
+                        st = validated_scene_path.stat()
+                        sig = (st.st_mtime_ns, st.st_size)
+                    except OSError:
+                        sig = None
+                    if sig is not None and sig != last_scene_sig:
+                        last_scene_sig = sig
+                        apply_scene_file(validated_scene_path)
+
+            ev = cdp.pop_event(timeout=0.05)
+            if ev is None:
+                continue
+            if ev.get("method") == "Page.screencastFrame":
+                params = ev.get("params", {})
+                ack_sid = params.get("sessionId")
+                if ack_sid is not None:
+                    cdp.send_nowait(
+                        "Page.screencastFrameAck",
+                        {"sessionId": ack_sid},
+                        session_id=session_id,
+                    )
+                t_frame = time.monotonic()
+                if t_frame - last_decode_t < min_frame_gap:
+                    continue
+                b64 = params.get("data")
+                if isinstance(b64, str) and b64:
+                    jpeg_bytes = base64.b64decode(b64)
+                    rgb = dec.decode(jpeg_bytes)
+                    if rgb is not None:
+                        gen += 1
+                        last_decode_t = t_frame
+                        write_frame_atomic(browser_dir, gen, now_ms(), rgb)
+        return 0
+    except Exception as exc:
+        log_info(f"helper error: {exc}")
+        return 1
+    finally:
+        if transport is not None:
+            transport.close()
+        cleanup_all()
+
+
+# ---------------------------------------------------------------------------
+# Self-Test Suite (Zero Chrome, Zero Pillow, Runs on Stock M1 `/usr/bin/python3`)
+# ---------------------------------------------------------------------------
+
+_TEST_JPEG_BLUE_B64 = (
+    "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgMCAgMDAwMEAwMEBQgFBQQEBQoHBwYIDAoMDAsK"
+    "CwsNDhIQDQ4RDgsLEBYQERMUFRUVDA8XGBYUGBIUFRT/2wBDAQMEBAUEBQkFBQkUDQsNFBQUFBQU"
+    "FBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBT/wAARCAAIAAgDASIA"
+    "AhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQA"
+    "AAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3"
+    "ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWm"
+    "p6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEA"
+    "AwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSEx"
+    "BhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElK"
+    "U1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3"
+    "uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDQooor"
+    "+tT8XP/Z"
+)
+
+_TEST_JPEG_CORAL_B64 = (
+    "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgMCAgMDAwMEAwMEBQgFBQQEBQoHBwYIDAoMDAsK"
+    "CwsNDhIQDQ4RDgsLEBYQERMUFRUVDA8XGBYUGBIUFRT/2wBDAQMEBAUEBQkFBQkUDQsNFBQUFBQU"
+    "FBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBT/wAARCAAIAAgDASIA"
+    "AhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQA"
+    "AAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3"
+    "ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWm"
+    "p6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEA"
+    "AwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSEx"
+    "BhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElK"
+    "U1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3"
+    "uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDgqKKK"
+    "8c/ts//Z"
+)
+
+
+def run_self_test() -> int:
+    repo_dir = Path(__file__).resolve().parent.parent
+    demo_path = repo_dir / "assets" / "browser_src" / "demo_scene.json"
+    assert demo_path.is_file(), f"missing {demo_path}"
+    demo_clean = validate_scene_bytes(demo_path.read_bytes())
+    assert demo_clean["v"] == 1
+    assert demo_clean["objects"][0]["type"] == "box"
+
+    # All 5 whitelisted shapes pass
+    all_shapes = {
+        "v": 1,
+        "title": "Five Shapes",
+        "bg": "#10131A",
+        "camera": {"x": 0, "y": 2, "z": 6, "lookAt": [0, 0, 0]},
+        "objects": [
+            {"id": f"s_{t}", "type": t, "w": 1, "h": 1, "d": 1, "color": "#4F8BFF", "spin": [0, 0.01, 0]}
+            for t in ("box", "sphere", "plane", "cylinder", "cone")
+        ],
+    }
+    res = validate_scene_bytes(json.dumps(all_shapes).encode("utf-8"))
+    assert len(res["objects"]) == 5
+
+    # Rejects oversized (>32 KiB)
+    try:
+        validate_scene_bytes(b" " * (MAX_SCENE_BYTES + 1))
+        raise AssertionError("oversized scene should fail")
+    except ValueError as exc:
+        assert "too_large" in str(exc)
+
+    # Rejects forbidden keys, unknown keys, JS strings, >32 objects, bad colors, out-of-range numbers
+    bad_cases = [
+        {"v": 2, "objects": []},
+        {"v": 1, "script": "alert(1)", "objects": []},
+        {"v": 1, "js": "1+1", "objects": []},
+        {"v": 1, "html": "<b>x</b>", "objects": []},
+        {"v": 1, "url": "https://example.com", "objects": []},
+        {"v": 1, "src": "evil.js", "objects": []},
+        {"v": 1, "onclick": "evil()", "objects": []},
+        {"v": 1, "extra": 123, "objects": []},
+        {"v": 1, "title": "javascript:alert(1)", "objects": []},
+        {"v": 1, "title": "() => 1", "objects": []},
+        {"v": 1, "bg": "red", "objects": []},
+        {"v": 1, "camera": {"x": 1001, "y": 0, "z": 5, "lookAt": [0, 0, 0]}, "objects": []},
+        {"v": 1, "objects": [{"id": "bad id!", "type": "box"}]},
+        {"v": 1, "objects": [{"id": "ok", "type": "torus"}]},
+        {"v": 1, "objects": [{"id": f"c{i}", "type": "box"} for i in range(33)]},
+    ]
+    for bad in bad_cases:
+        failed = False
+        try:
+            validate_scene_bytes(json.dumps(bad).encode("utf-8"))
+        except ValueError:
+            failed = True
+        assert failed, f"expected rejection for {bad}"
+
+    # Pipe transport round-trip over OS pipe
+    r1, w1 = os.pipe()
+    r2, w2 = os.pipe()
+    t_a = CdpPipeTransport(write_fd=w1, read_fd=r2)
+    t_b = CdpPipeTransport(write_fd=w2, read_fd=r1)
+    try:
+        t_a.send({"id": 7, "method": "Page.enable", "params": {}})
+        got = t_b.recv(timeout=1.0)
+        assert got == {"id": 7, "method": "Page.enable", "params": {}}
+    finally:
+        t_a.close()
+        t_b.close()
+
+    # Persistent ffmpeg decode + atomic frame.bin test (when ffmpeg is installed)
+    ffmpeg_bin = resolve_ffmpeg()
+    if ffmpeg_bin:
+        with tempfile.TemporaryDirectory(prefix="bsrc_py_ut_") as td:
+            bdir = Path(td)
+            dec = PersistentJpegDecoder(ffmpeg_bin)
+            try:
+                j_blue = base64.b64decode(_TEST_JPEG_BLUE_B64)
+                j_coral = base64.b64decode(_TEST_JPEG_CORAL_B64)
+                rgb1 = dec.decode(j_blue, timeout=2.0)
+                assert rgb1 is not None and len(rgb1) == RGB_BYTES
+                assert rgb1[2] > 200 and rgb1[0] < 120, f"expected blue, got {list(rgb1[:3])}"
+                write_frame_atomic(bdir, 1, 123456789, rgb1)
+
+                rgb2 = dec.decode(j_coral, timeout=2.0)
+                assert rgb2 is not None and len(rgb2) == RGB_BYTES
+                assert rgb2[0] > 180 and rgb2[1] < 100, f"expected coral, got {list(rgb2[:3])}"
+                write_frame_atomic(bdir, 2, 123456999, rgb2)
+
+                raw_file = (bdir / "frame.bin").read_bytes()
+                assert len(raw_file) == FRAME_FILE_BYTES
+                magic, ver, gen, w, h, ts = HEADER_STRUCT.unpack(raw_file[: HEADER_STRUCT.size])
+                assert (magic, ver, gen, w, h, ts) == (b"BSRC", 1, 2, CARD_W, CARD_H, 123456999)
+            finally:
+                dec.close()
+
+    print("browser_src_helper: self-test ok")
+    return 0
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="mini_bunshinkyoku centre-column browser source helper")
+    p.add_argument("--work", default="./work", help="Broadcast work directory")
+    p.add_argument(
+        "--repo",
+        default=str(Path(__file__).resolve().parent.parent),
+        help="Path to mini_bunshinkyoku crate root",
+    )
+    p.add_argument("--chrome", default=None, help="Explicit Chrome executable path")
+    p.add_argument("--ffmpeg", default=None, help="Explicit ffmpeg executable path")
+    p.add_argument("--disable-gpu", action="store_true", help="Pass --disable-gpu to Chrome")
+    p.add_argument("--target-fps", type=float, default=12.0, help="Target screencast capture fps")
+    p.add_argument("--jpeg-quality", type=int, default=78, help="Screencast JPEG quality (70-80)")
+    p.add_argument("--watch-stdin", action="store_true", help="Exit immediately when stdin closes")
+    p.add_argument("--synthetic-jpeg", default=None, help="Feed a local JPEG for headless decode benchmark")
+    p.add_argument("--self-test", action="store_true", help="Run offline unit tests without Chrome")
+    return p
+
+
+if __name__ == "__main__":
+    parsed = build_arg_parser().parse_args()
+    if parsed.self_test:
+        sys.exit(run_self_test())
+    sys.exit(run_helper(parsed))

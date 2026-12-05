@@ -2451,6 +2451,7 @@ fn main() {
     mini_bunshinkyoku::roles::set_mouth_split_off_file(cfg.work_dir.join("mouth_split.off"));
     mini_bunshinkyoku::avatar::set_off_file(cfg.work_dir.join("avatar.off"));
     mini_bunshinkyoku::layout::set_off_file(cfg.work_dir.join("mc_popup.off"));
+    mini_bunshinkyoku::browser_src::set_on_file(cfg.work_dir.join("browser_src.on"));
     mini_bunshinkyoku::rust_nukumi::set_wardrobe_paths(
         mini_bunshinkyoku::nukumi_outfit::NukumiPaths::for_air(&cfg.repo_dir, &cfg.work_dir),
     );
@@ -3030,6 +3031,39 @@ fn main() {
                 let _ = yosouya_tx.try_send(());
             }
         }
+        // Centre-column browser source: off by default; when on, stages validated `scene.json`
+        // through the fuse (Block -> NICE_BOAT) and supervises `browser_src_helper.py`.
+        if let Some(reason) = mini_bunshinkyoku::browser_src::poll(&cfg.work_dir, &cfg.repo_dir, Instant::now()).nice_boat {
+            if engine.current_mode().0 != AirState::NiceBoat {
+                eprintln!("[fuse] EMERGENCY NICE_BOAT (browser_src): {}", reason);
+                manzai_gate.ack_cleared_for_nice_boat(
+                    pending
+                        .iter()
+                        .map(|(_, _, _, _, m)| m.manzai_seq)
+                        .chain(in_flight_logs.values().map(|item| item.meta.manzai_seq)),
+                    &reason,
+                );
+                pending.clear();
+                in_flight_logs.clear();
+                engine.trigger_nice_boat(&reason);
+                scene_seq = scene_seq.saturating_add(1);
+                let sid = append_air_log(
+                    &cfg.work_dir,
+                    scene_seq,
+                    0,
+                    "browser_src",
+                    AirState::NiceBoat,
+                    "",
+                    &reason,
+                    &UtteranceMeta::default(),
+                    &[],
+                    &SceneCue::default(),
+                    engine.last_motion_pct(),
+                );
+                write_state_json(&cfg.work_dir, AirState::NiceBoat, &sid, "", "", &reason);
+                let _ = yosouya_tx.try_send(());
+            }
+        }
         let sleep_ms = if cfg.realtime { 25 } else { 4 };
         thread::sleep(Duration::from_millis(sleep_ms));
     }
@@ -3070,6 +3104,7 @@ fn main() {
     }
 
     engine.shutdown();
+    mini_bunshinkyoku::browser_src::shutdown();
     if ffmpeg_failed {
         process::exit(1);
     }

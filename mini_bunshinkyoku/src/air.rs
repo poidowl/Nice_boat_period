@@ -221,6 +221,7 @@ pub struct AirEngine {
     relay: Option<LocalRtmpRelay>,
     relay_extra: Option<LocalRtmpRelay>,
     fifo_path: PathBuf,
+    _browser_src_guard: crate::browser_src::BrowserSrcGuard,
 }
 
 impl AirEngine {
@@ -543,7 +544,9 @@ impl AirEngine {
                         crate::stage::draw_en_flash(&mut frame_buf, en);
                     }
                 }
-                crate::m1_meter::note_render(render_t0.elapsed());
+                let render_dt = render_t0.elapsed();
+                crate::m1_meter::note_render(render_dt);
+                crate::browser_src::note_frame_render(render_dt);
                 if crate::stage::left_status_on() {
                     crate::interview_status::draw(&mut frame_buf);
                 }
@@ -584,6 +587,7 @@ impl AirEngine {
             relay,
             relay_extra,
             fifo_path,
+            _browser_src_guard: crate::browser_src::BrowserSrcGuard,
         })
     }
 
@@ -706,6 +710,7 @@ impl AirEngine {
         if let Some(r) = self.relay_extra.take() {
             r.shutdown();
         }
+        crate::browser_src::shutdown();
         let _ = std::fs::remove_file(&self.fifo_path);
     }
 }

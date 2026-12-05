@@ -35,6 +35,7 @@ python3 scripts/yt_now_bridge.py --self-test
 python3 scripts/deryou_kritik.py --self-test
 python3 scripts/deryou_interview.py --self-test
 python3 scripts/deryou_bangumi.py --self-test
+python3 scripts/browser_src_helper.py --self-test
 bash -n scripts/auto_sync_minimal.sh
 bash -n scripts/verify_before_push.sh
 
