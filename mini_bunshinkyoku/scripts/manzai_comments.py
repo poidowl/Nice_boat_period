@@ -196,6 +196,15 @@ _TOPIC_QUESTION = re.compile(
 _TOPIC_BAD_START = re.compile(r"^(?:を|が|も|って|に|へ|と|の|から|まで|です|だ|は)")
 
 
+_ORDER_HEAD = re.compile(r"^(?:ルーレット|るーれっと|注文|ちゅうもん)\s*(?::|、|,|-|は)?\s*(.+)$")
+
+
+def extract_order(raw) -> str | None:
+    """「ルーレット：猫に王冠」「注文 ラーメン」→ "猫に王冠" / "ラーメン"（コメントルーレットの注文）。
+    お題と同じ保守的な規則（2〜16 文字・検問を通って中身が変わらない・英単語なし・質問や募集は除く）。"""
+    return _extract_after(_ORDER_HEAD, raw)
+
+
 def extract_topic(raw) -> str | None:
     """「お題：回転寿司」「お題 コインランドリーでお願い」→ "回転寿司" / "コインランドリー"。
 
@@ -203,12 +212,16 @@ def extract_topic(raw) -> str | None:
     「お題ください」）、検問に落ちるもの、英単語入り、語尾の整形で変わるもの（途中で切れたもの）は None。
     None のコメントは普通のコメントとして扱われる（検問は別に通る）。
     """
+    return _extract_after(_TOPIC_HEAD, raw)
+
+
+def _extract_after(head_re, raw) -> str | None:
     if not isinstance(raw, str):
         return None
     t = unicodedata.normalize("NFKC", re.sub(r"[\r\n\t]+", " ", raw)).strip()
     if len(t) > MAX_RAW_CHARS:
         return None
-    m = _TOPIC_HEAD.match(t)
+    m = head_re.match(t)
     if not m:
         return None
     body = m.group(1).strip()
