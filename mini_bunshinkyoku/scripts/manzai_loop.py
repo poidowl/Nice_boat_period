@@ -2091,7 +2091,7 @@ def build_args(argv=None):
     p.add_argument("--maru3-model", default=e("MANZAI_MARU3_MODEL", "Qwen4-35B-A3B"))
     p.add_argument("--robo-cb-model", default=e("MANZAI_ROBO_CB_MODEL", "Qwen4-35B-A3B UD-Q4_K_XL"),
                    help="C.B. 1行目: PC 側のモデル名（量子化込み）。起動時に /v1/models に量子化名があればそちらを優先")
-    p.add_argument("--robo-spec", default=e("MANZAI_ROBO_SPEC", "RAM 32GB + GeForce 4060"), help="C.B. 2行目: PC のマシン構成")
+    p.add_argument("--robo-spec", default=e("MANZAI_ROBO_SPEC", "32GB RAM GF4060"), help="C.B. 2行目: PC のマシン構成")
     p.add_argument("--maru3-cb-model", default=e("MANZAI_MARU3_CB_MODEL", "Qwen4-35B-A3B UD-Q3_K_XL"),
                    help="C.B. 1行目: Mac 側のモデル名（量子化込み）")
     p.add_argument("--maru3-spec", default=e("MANZAI_MARU3_SPEC", "M6 Mac mini 32GB"), help="C.B. 2行目: Mac のマシン構成")

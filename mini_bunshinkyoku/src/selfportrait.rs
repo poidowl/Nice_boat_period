@@ -901,7 +901,7 @@ impl Panel {
             let (head_ja, head_en) = self.header_pair();
             let hc = [160, 170, 190];
             if !head_ja.is_empty() {
-                crate::nukumi_outfit::draw_ui_text(&mut self.img, PANEL_W, PANEL_H, 10, 2, &head_ja, hc, None);
+                crate::nukumi_outfit::draw_ui_text_fit(&mut self.img, PANEL_W, PANEL_H, 10, 2, &head_ja, hc, HEAD_MAX_W);
                 if !head_en.is_empty() {
                     crate::nukumi_outfit::draw_ui_text(&mut self.img, PANEL_W, PANEL_H, 10, 24, &head_en, hc, None);
                 }
@@ -936,7 +936,17 @@ impl Panel {
             "start" => {
                 // T-39/T-40: subject and bilingual captions are shown on air, so they go through the fuse.
                 let subject = json_str(ev, "subject").map(|s| subject_label(&s)).filter(|s| !s.is_empty());
-                let label_ja_raw = json_str(ev, "label_ja").filter(|s| !s.is_empty());
+                let mut label_ja_raw = json_str(ev, "label_ja").filter(|s| !s.is_empty());
+                let is_coop_start = json_str(ev, "fmt").as_deref() == Some("coop");
+                if is_coop_start {
+                    // The coop heading is the piece's お題 (model text) and is re-sent at the start of every turn: a hard-ban
+                    // hit must not abort every turn of the piece, so it is shown as BEEEP, never as the words themselves.
+                    if let Some(t) = label_ja_raw.as_deref() {
+                        if matches!(crate::fuse::check_text(t, false), Verdict::Block { .. }) {
+                            label_ja_raw = Some("BEEEP".to_string());
+                        }
+                    }
+                }
                 let label_en_raw = json_str(ev, "label_en").map(|s| subject_label(&s)).filter(|s| !s.is_empty());
                 let fuse_fail = |text: &str, english: bool| -> Option<String> {
                     let v = if english { check_english(text) } else { crate::fuse::check_text(text, false) };
@@ -1104,6 +1114,25 @@ impl Panel {
                     Line::Reject => self.push_rows(&shown, RowKind::Reject),
                 }
                 self.redraw_text();
+                None
+            }
+            "head" => {
+                // Coop only: the piece's お題 is fixed (or changed) in the middle of a turn, so the heading follows now.
+                if !self.coop_mode
+                    || self.aborted_seg.as_deref() == Some(seg.as_str())
+                    || self.drawing.as_ref().map(|(w, s)| (*w, s.as_str())) != Some((who, seg.as_str()))
+                {
+                    return None;
+                }
+                let raw = json_str(ev, "label_ja").filter(|s| !s.is_empty())?;
+                // Same rule as the start event: model text, hard ban or beep shows BEEEP, never the words.
+                let label_ja = match crate::fuse::check_text(&raw, false) {
+                    Verdict::Allow => raw,
+                    _ => "BEEEP".to_string(),
+                };
+                self.caption_ja = label_ja.clone();
+                self.slot_mut(who).label_ja = label_ja;
+                self.redraw_all();
                 None
             }
             "reset" => {
@@ -1374,6 +1403,8 @@ struct Gallery {
 static GALLERY: Mutex<Option<Gallery>> = Mutex::new(None);
 
 const CODE_TOP: i32 = 40; // room for a 2-line header above the live code
+/// Widest the Japanese heading may be in the left column (10 px margin each side); longer is shrunk, then cut with "…".
+const HEAD_MAX_W: i32 = PANEL_W - 20;
 const CODE_BG: [u8; 3] = [8, 10, 18];
 
 impl Panel {
@@ -1409,7 +1440,7 @@ impl Panel {
         card_fill(&mut img, w, h, 2, 2, w - 4, cap_h, [12, 14, 22]);
         let col = who.name_colour();
         if !slot.label_ja.is_empty() {
-            crate::nukumi_outfit::draw_ui_text(&mut img, w, h, 8, 6, &slot.label_ja, col, None);
+            crate::nukumi_outfit::draw_ui_text_fit(&mut img, w, h, 8, 6, &slot.label_ja, col, w - 16);
         }
         if !slot.label_en.is_empty() {
             crate::nukumi_outfit::draw_ui_text(&mut img, w, h, 8, 24, &slot.label_en, col, None);
@@ -1443,7 +1474,7 @@ impl Panel {
         card_fill(&mut img, w, h, 2, 2, w - 4, h - 4, [12, 14, 20]);
         let col = [226, 232, 240];
         if !self.caption_ja.is_empty() {
-            crate::nukumi_outfit::draw_ui_text(&mut img, w, h, 8, 6, &self.caption_ja, col, None);
+            crate::nukumi_outfit::draw_ui_text_fit(&mut img, w, h, 8, 6, &self.caption_ja, col, w - 16);
         }
         if !self.caption_en.is_empty() {
             crate::nukumi_outfit::draw_ui_text(&mut img, w, h, 8, 24, &self.caption_en, col, None);
@@ -1468,7 +1499,7 @@ impl Panel {
         let (ja, en) = self.header_pair();
         let hc = [200, 206, 214];
         if !ja.is_empty() {
-            crate::nukumi_outfit::draw_ui_text(&mut img, PANEL_W, PANEL_H, 10, 4, &ja, hc, None);
+            crate::nukumi_outfit::draw_ui_text_fit(&mut img, PANEL_W, PANEL_H, 10, 4, &ja, hc, HEAD_MAX_W);
         }
         if !en.is_empty() {
             crate::nukumi_outfit::draw_ui_text(&mut img, PANEL_W, PANEL_H, 10, 22, &en, hc, None);

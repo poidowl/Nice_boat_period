@@ -3,8 +3,8 @@
 //! * centre column: the two comedians' finished (and in-progress) artefacts, with their bilingual captions
 //! * right column: today's whole studio (desk, camera pan and zoom, guest, prop, panda, Mac and PC or their drawings),
 //!   drawn by the same code slid right (P, 12/5); the M1 status display stays as it is, over a flat strip
-//! * the MC slides up from the bottom of the *centre* column only while speaking, outfit caption travelling
-//!   with her at the same offset as today (78 px above the box)
+//! * the MC slides up from the bottom of the *right* column (P, 12/5 20:14: 司会がでる位置を右のカラムに) only while
+//!   speaking, outfit caption travelling with her at the same offset as today (78 px above the box)
 //!
 //! Japanese subtitle stays at centre-bottom (y 526..678), English flash at centre-top (y 56); both are drawn
 //! on top. The C.B. roster stays flush above the Japanese card (y 478).
@@ -61,15 +61,17 @@ pub const STUDIO_X0: i32 = CENTRE_X0 + STUDIO_DX; // 864
 /// side of the band centre (1067), so a little under that.
 pub const BACKDROP_COL0: i32 = 720;
 
-/// Parked MC box (top-left) in the centre: the top ~220 px of the scaled sprite sit above the roster,
-/// the rest runs under the Japanese subtitle (drawn later, on top).
+/// Gap between the MC and the right edge of the right column.
+pub const MC_RIGHT_MARGIN: i32 = 8;
+/// Top of the parked MC box in the right column (same height as when she stood in the centre).
+pub const MC_PARK_Y: i32 = ART_BOTTOM - 220;
+
+/// Parked MC box (top-left) in the RIGHT column, flush to its right edge so the figure in the middle of the
+/// studio picture (whoever the camera is on) stays mostly clear. She stands behind the M1 status display.
 pub fn mc_park() -> (i32, i32) {
     let w = (SPRITE_W as f32 * MC_SCALE).round() as i32;
     let _h = (SPRITE_H as f32 * MC_SCALE).round() as i32;
-    let x = CROP_CENTRE_X - w / 2;
-    // Show ~220 px of bust above the roster.
-    let y = ART_BOTTOM - 220;
-    (x, y)
+    (STUDIO_X1 - MC_RIGHT_MARGIN - w, MC_PARK_Y)
 }
 
 /// Fully hidden: the caption (78 px above the box) is also below the frame.
@@ -233,6 +235,12 @@ pub fn draw_caption_for(buf: &mut [u8], box_x: i32, box_y: i32, col0: i32, col1:
 /// Clip a subsequent MC blit to the centre column so she does not spill onto the code or the figures.
 pub fn centre_clip() -> (i32, i32) {
     (CENTRE_X0, CENTRE_X0 + CENTRE_W)
+}
+
+/// Clip for the MC blit and her caption: the right column (the studio picture), so she does not spill over
+/// the centre gallery or the right margin.
+pub fn mc_clip() -> (i32, i32) {
+    (STUDIO_X0, STUDIO_X1)
 }
 
 #[cfg(test)]

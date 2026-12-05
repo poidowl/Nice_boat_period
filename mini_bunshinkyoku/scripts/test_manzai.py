@@ -479,7 +479,7 @@ class EndToEndTest(unittest.TestCase):
             air = FakeAir(work)
             air.start()
             try:
-                show = self._show(work, robo, maru, "--no-detect-model", "--robo-spec", "RAM 32GB + GeForce 4060")
+                show = self._show(work, robo, maru, "--no-detect-model", "--robo-spec", "32GB RAM GF4060")
                 show.run(rounds=1)
             finally:
                 air.stop = True
@@ -497,7 +497,7 @@ class EndToEndTest(unittest.TestCase):
             for o in llm:
                 self.assertEqual(o["machine"], "PC" if o["role"] == "robo" else "Mac")
                 self.assertEqual(o["model"], {"robo": "Qwen4-35B-A3B UD-Q4_K_XL", "maru3": "Qwen4-35B-A3B UD-Q3_K_XL"}[o["role"]])
-                self.assertEqual(o["spec"], {"robo": "RAM 32GB + GeForce 4060", "maru3": "M6 Mac mini 32GB"}[o["role"]])
+                self.assertEqual(o["spec"], {"robo": "32GB RAM GF4060", "maru3": "M6 Mac mini 32GB"}[o["role"]])
                 self.assertIn("tok_s", o)
             # MC の行にはマシン情報を付けない
             self.assertFalse(any("model" in o for o in air.seen if o["kind"] == "mc"))
@@ -920,7 +920,7 @@ class CbModelTest(unittest.TestCase):
 
     def test_defaults_and_overrides(self):
         a = L.build_args(["--work", tempfile.gettempdir()])
-        self.assertEqual((a.robo_cb_model, a.robo_spec), ("Qwen4-35B-A3B UD-Q4_K_XL", "RAM 32GB + GeForce 4060"))
+        self.assertEqual((a.robo_cb_model, a.robo_spec), ("Qwen4-35B-A3B UD-Q4_K_XL", "32GB RAM GF4060"))
         self.assertEqual((a.maru3_cb_model, a.maru3_spec), ("Qwen4-35B-A3B UD-Q3_K_XL", "M6 Mac mini 32GB"))
         b = L.build_args(["--work", tempfile.gettempdir(), "--maru3-spec", "M6 Mac mini 64GB"])
         self.assertEqual(b.maru3_spec, "M6 Mac mini 64GB")
@@ -1371,6 +1371,32 @@ class InjectEndToEndTest(unittest.TestCase):
             self.assertFalse((work / L.ALIVE_NAME).exists())  # 終わったら合図を消す（bridge は従来に戻る）
             # 行は 4 本とも流れた（コメントで詰まらない）
             self.assertEqual(len([o for o in air.seen if o["round"] == 1 and o["role"] in ("robo", "maru3")]), 4)
+
+
+class CoopHeadingTest(unittest.TestCase):
+    """左の見出し: 決まったお題（title_ja）、決まる前は「お題を決めとるところ」。"""
+
+    def test_heading_follows_the_piece_and_events_carry_it(self):
+        import tempfile
+        import manzai_coop as C
+        import manzai_selfportrait as sp
+        with tempfile.TemporaryDirectory() as d:
+            work = Path(d)
+            self.assertEqual(sp.coop_heading_ja(work), "お題を決めとるところ")
+            st = C.new_state()
+            self.assertEqual(sp.coop_heading_ja(work), "お題を決めとるところ")
+            st["phase"] = "build"
+            st["piece"].update(goal="a lighthouse at night", title_ja="灯台と夜の海")
+            C.save_state(work, st)
+            self.assertEqual(sp.coop_heading_ja(work), "灯台と夜の海")
+            ev = sp.Events(work)
+            ev.put(t="start", who="Mac", seg="s", fmt="coop", label_ja="old")
+            ev.put(t="start", who="Mac", seg="t", fmt="text", label_ja="keep")
+            lines = [json.loads(x) for x in ev.path.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual([x["label_ja"] for x in lines], ["灯台と夜の海", "keep"])
+            st["piece"]["title_ja"] = "あ" * 80
+            C.save_state(work, st)
+            self.assertEqual(len(sp.coop_heading_ja(work)), sp.COOP_HEADING_MAX)
 
 
 if __name__ == "__main__":

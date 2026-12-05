@@ -1188,7 +1188,7 @@ impl StageWorld {
 
         draw_thinking_columns(buf);
 
-        // MC popup from the bottom of the centre column, over the artefacts, under the roster and subtitles.
+        // MC popup from the bottom of the right column (over the studio picture, behind the M1 status display).
         if let Some(rn) = self.rust_nukumi.as_mut() {
             if frame_idx % (FPS as u64) == 0 {
                 self.rust_nukumi_off = rust_nukumi_off_now();
@@ -1211,13 +1211,19 @@ impl StageWorld {
                 // step() wants the un-swayed origin; sway is applied inside.
                 let (_ox, _oy, blink_v) = rn.step(frame_idx, &lip, bx, by);
                 if !self.mc_popup.hidden() {
-                    let clip = layout::centre_clip();
+                    let clip = layout::mc_clip();
                     rn.draw_ex(buf, _ox, _oy, MC_SCALE, blink_v, rn.brow(), false, Some(clip));
                     let look = rn.look();
-                    layout::draw_caption_for(buf, bx, by, clip.0, clip.1, look.name, look.name_en);
+                    // The caption band is as wide as the column and centred over her (clamped to the column edges).
+                    let mc_w = (crate::rust_nukumi::SPRITE_W as f32 * MC_SCALE).round() as i32;
+                    let cap_x = (bx + mc_w / 2 - (clip.1 - clip.0) / 2).clamp(clip.0, clip.1);
+                    layout::draw_caption_for(buf, cap_x, by, clip.0, clip.1, look.name, look.name_en);
                 }
             }
         }
+
+        // Machine specs under Mac and PC, on top of the MC if she overlaps them.
+        self.draw_character_specs(buf, layout::STUDIO_DX);
 
         // Roster and Japanese subtitle sit on top of the MC (P: 字幕は今の場所のまま).
         draw_cb_lineup(buf, active_speaker, brain);
@@ -1268,6 +1274,58 @@ impl StageWorld {
                         blend_px(buf, card_x + 8 + ox as i32, 528 + oy as i32, [r, g, b], a);
                     }
                 }
+            }
+        }
+    }
+
+    /// Where a point of the studio picture ends up on screen after the lens zoom of `apply_viewfinder_zoom`.
+    fn zoomed_x(&self, dx: i32, x: i32) -> i32 {
+        let zoom = self.camera_zoom;
+        if (zoom - ZOOM_NEUTRAL).abs() < 0.0005 {
+            return x;
+        }
+        let f = self.panda_focus.clamp(0.0, 1.0);
+        let cx = CROP_CENTRE_X + dx;
+        let ax = cx as f32 + (self.panda_anchor.0 - cx as f32) * f;
+        (ax + (x as f32 - ax) * zoom).round() as i32
+    }
+
+    /// Machine spec under each character (P 12/5: `M6 Mac mini 32GB` / `32GB RAM GF4060`), in the right column. Drawn
+    /// after the MC and the zoom, so it is always readable, follows the figure sideways through pan and zoom, and is cut
+    /// at the column edges together with the figure it belongs to.
+    fn draw_character_specs(&self, buf: &mut [u8], dx: i32) {
+        let clip = (crate::layout::STUDIO_X0, crate::layout::STUDIO_X1);
+        let toks = CHAR_TOK_S.lock().map(|g| *g).unwrap_or([0.0; 2]);
+        for (who, world_x, spec, tok) in [
+            (Who::Mac, self.nukumi_x, CB_MAC_SPEC, toks[0]),
+            (Who::Pc, self.robo_x, CB_PC_SPEC, toks[1]),
+        ] {
+            let cx = self.zoomed_x(dx, view_x(world_x, self.camera_x) + dx);
+            let w = crate::nukumi_outfit::text_width(spec);
+            crate::nukumi_outfit::draw_ui_text_clip(
+                buf,
+                WIDTH as i32,
+                HEIGHT as i32,
+                cx - w / 2,
+                SPEC_LABEL_Y,
+                spec,
+                who.name_colour(),
+                Some([10, 10, 14]),
+                clip,
+            );
+            if let Some(t) = char_tok_s_text(tok) {
+                let tw = crate::nukumi_outfit::text_width(&t);
+                crate::nukumi_outfit::draw_ui_text_clip(
+                    buf,
+                    WIDTH as i32,
+                    HEIGHT as i32,
+                    cx - tw / 2,
+                    TOK_S_LABEL_Y,
+                    &t,
+                    who.name_colour(),
+                    Some([10, 10, 14]),
+                    clip,
+                );
             }
         }
     }
@@ -2262,6 +2320,41 @@ fn zoom_for_blocking(blocking: StageBlocking) -> f32 {
     }
 }
 
+/// Latest measured speed of each side's last line (tokens/s; 0 = not measured yet): [Mac, PC]. Fed from the manzai
+/// spool lines (`tok_s`, which the orchestrator already writes), drawn under the spec label.
+static CHAR_TOK_S: std::sync::Mutex<[f64; 2]> = std::sync::Mutex::new([0.0; 2]);
+
+/// Remember the speed of a comedian line. The machine tag wins over the role (when Mac stands in for PC the line is
+/// Mac's speed); MC lines and lines without a measurement change nothing.
+pub fn char_tok_s_note(role: &str, machine: &str, tok_s: f64) {
+    if !(tok_s.is_finite() && tok_s > 0.0 && tok_s < 10_000.0) {
+        return;
+    }
+    let side = if machine == "Mac" {
+        0
+    } else if machine == "PC" {
+        1
+    } else if role == "maru3" {
+        0
+    } else if role == "robo" {
+        1
+    } else {
+        return;
+    };
+    if let Ok(mut g) = CHAR_TOK_S.lock() {
+        g[side] = tok_s;
+    }
+}
+
+fn char_tok_s_text(v: f64) -> Option<String> {
+    if v > 0.0 { Some(format!("毎秒{}トークン", v.round() as i64)) } else { None }
+}
+
+/// y of the machine-spec labels: just under the desk ticks (desk line 468, ticks 472..488). Fixed on screen (not zoomed).
+pub const SPEC_LABEL_Y: i32 = 492;
+/// The tokens-per-second line sits right under the spec label.
+pub const TOK_S_LABEL_Y: i32 = SPEC_LABEL_Y + 24;
+
 fn view_x(world_x: f32, camera_x: f32) -> i32 {
     (world_x + CROP_CENTRE_X as f32 - camera_x).round() as i32
 }
@@ -2423,7 +2516,7 @@ const CB_MANZAI_HOLD: std::time::Duration = std::time::Duration::from_secs(60);
 pub const CB_MC_DETAIL: &str = "台本（LLMなし）";
 /// Defaults, overridden by the spool fields `model` / `spec` the orchestrator writes.
 pub const CB_PC_MODEL: &str = "Qwen4-35B-A3B UD-Q4_K_XL";
-pub const CB_PC_SPEC: &str = "RAM 32GB + GeForce 4060";
+pub const CB_PC_SPEC: &str = "32GB RAM GF4060";
 pub const CB_MAC_MODEL: &str = "Qwen4-35B-A3B UD-Q3_K_XL";
 pub const CB_MAC_SPEC: &str = "M6 Mac mini 32GB";
 /// Height of the compact manzai C.B. bar (same as the plain lineup). The old tall left block is gone.
@@ -3586,7 +3679,7 @@ mod tests {
     fn manzai_state(now: std::time::Instant) -> CbManzai {
         CbManzai {
             last: Some(now),
-            robo: CbPerformer { name: "PC".into(), model: "Qwen4-35B-A3B UD-Q4_K_XL".into(), spec: "RAM 32GB + GeForce 4060".into() },
+            robo: CbPerformer { name: "PC".into(), model: "Qwen4-35B-A3B UD-Q4_K_XL".into(), spec: "32GB RAM GF4060".into() },
             maru3: CbPerformer::default(),
         }
     }
@@ -3599,7 +3692,7 @@ mod tests {
         assert_eq!(rows.len(), 3);
         assert_eq!(
             (rows[0].name.as_str(), rows[0].line1.as_str(), rows[0].line2.as_str(), rows[0].on),
-            ("PC", "Qwen4-35B-A3B UD-Q4_K_XL", "RAM 32GB + GeForce 4060", true)
+            ("PC", "Qwen4-35B-A3B UD-Q4_K_XL", "32GB RAM GF4060", true)
         );
         // The Mac comedian has not spoken yet: plain name and Q3 defaults, not speaking.
         assert_eq!(
@@ -4093,5 +4186,26 @@ mod frame_cost_t24 {
         draw_en_flash(&mut buf2, &lit);
         let i = ((EN_FLASH_Y as usize + 46) * WIDTH + CROP_CENTRE_X as usize) * 3;
         assert!(buf2[i] > buf[i] + 100);
+    }
+}
+
+#[cfg(test)]
+mod char_tok_s_tests {
+    use super::*;
+
+    #[test]
+    fn tok_s_note_picks_the_side_by_machine_then_role_and_ignores_junk() {
+        *CHAR_TOK_S.lock().unwrap() = [0.0; 2];
+        char_tok_s_note("mc", "", 50.0);
+        char_tok_s_note("robo", "PC", 0.0);
+        char_tok_s_note("robo", "PC", f64::NAN);
+        assert_eq!(*CHAR_TOK_S.lock().unwrap(), [0.0, 0.0]);
+        char_tok_s_note("maru3", "Mac", 38.4);
+        char_tok_s_note("robo", "Mac", 41.0); // Mac standing in for PC: still Mac's speed
+        char_tok_s_note("robo", "", 16.2);
+        assert_eq!(*CHAR_TOK_S.lock().unwrap(), [41.0, 16.2]);
+        assert_eq!(char_tok_s_text(0.0), None);
+        assert_eq!(char_tok_s_text(38.4).as_deref(), Some("毎秒38トークン"));
+        *CHAR_TOK_S.lock().unwrap() = [0.0; 2];
     }
 }

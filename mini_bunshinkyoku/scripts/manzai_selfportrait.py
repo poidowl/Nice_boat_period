@@ -111,6 +111,24 @@ def strip_think_prefix(text: str) -> str:
     return text
 
 
+COOP_HEADING_WAIT_JA = "お題を決めとるところ"
+COOP_HEADING_MAX = 40
+
+
+def coop_heading_ja(work) -> str:
+    """ライブコンビ漫才コーディングの左見出し。お題が決まっていれば piece の title_ja（無ければ theme）、
+    まだなら「お題を決めとるところ」。state.json が読めないときも後者。"""
+    try:
+        st = coopm.load_state(work)
+        piece = st.get("piece") or {}
+        fixed = st.get("phase") == "build" and bool(piece.get("goal"))
+        title = (piece.get("title_ja") or piece.get("theme") or "").strip() if fixed else ""
+    except Exception:  # noqa: BLE001 - 見出しのために配信を止めない
+        title = ""
+    title = "".join(ch for ch in title if ch.isprintable())[:COOP_HEADING_MAX]
+    return title or COOP_HEADING_WAIT_JA
+
+
 class Events:
     """<work>/selfportrait/events.jsonl に1行1イベントで足す（Rust が末尾を追う）。"""
 
@@ -127,6 +145,9 @@ class Events:
             pass
 
     def put(self, **ev) -> None:
+        if ev.get("t") == "start" and ev.get("fmt") == "coop":
+            # 左の見出しは、いま作っている作品のお題（P 12/5 20:14）。ターンの頭ごとに state から引く。
+            ev["label_ja"] = coop_heading_ja(self.dir.parent) or ev.get("label_ja", "")
         line = json.dumps(ev, ensure_ascii=True) + "\n"
         with self.path.open("a", encoding="utf-8") as f:
             f.write(line)

@@ -1027,3 +1027,98 @@ fn the_coop_card_is_published_as_the_text_card_and_the_code_stays_in_the_left_co
     assert_eq!(p.term_lines.len(), 2);
     assert!(p.rows.iter().any(|(t, _)| t == "BURNT TOAST"));
 }
+
+#[test]
+fn extended_font_has_kanji_and_long_headings_fit() {
+    use crate::nukumi_outfit::{draw_ui_text_fit, text_width};
+    for ch in "漫才灯台虹転跳壊猫魚…！？".chars() {
+        assert!(text_width(&ch.to_string()) > 0, "no glyph for {ch}");
+    }
+    let (w, h) = (437, 40);
+    let mut img = vec![0u8; (w * h * 3) as usize];
+    let long = "虹色に光る回転ドーナツと跳ねる三つの球と夕焼けの空の大きな部屋と壊れた時計";
+    let drawn = draw_ui_text_fit(&mut img, w, h, 10, 4, long, [255, 255, 255], w - 20);
+    assert!(drawn <= w - 20, "heading drawn {drawn}px, max {}", w - 20);
+    assert!(img.iter().any(|&b| b > 0));
+}
+
+#[test]
+fn coop_head_event_changes_the_heading_and_hard_ban_shows_beeeep() {
+    let mut p = Panel::new();
+    p.apply_event("{\"t\": \"start\", \"who\": \"Mac\", \"seg\": \"c\", \"label_ja\": \"\\u304a\\u984c\\u3092\\u6c7a\\u3081\\u3068\\u308b\\u3068\\u3053\\u308d\", \"label_en\": \"x\", \"fmt\": \"coop\"}");
+    assert_eq!(p.header_pair().0, "お題を決めとるところ");
+    p.apply_event("{\"t\": \"head\", \"who\": \"Mac\", \"seg\": \"c\", \"label_ja\": \"\\u706f\\u53f0\"}");
+    assert_eq!(p.header_pair().0, "灯台");
+    // another seg is ignored
+    p.apply_event("{\"t\": \"head\", \"who\": \"Mac\", \"seg\": \"zzz\", \"label_ja\": \"\\u732b\"}");
+    assert_eq!(p.header_pair().0, "灯台");
+}
+
+/// Full on-air coop frame (heading, MC, spec labels) as PPM for a visual check
+/// (`BJOB_PREVIEW_DIR=... BJOB_HEAD=... cargo test --lib -- --ignored dump_binary_job_preview`).
+#[test]
+#[ignore]
+fn dump_binary_job_preview() {
+    use crate::fuse::AirState;
+    use crate::kuda::MouthSpan;
+    use crate::stage::{SceneCue, StageWorld, FRAME_BYTES, HEIGHT, OTHER_LINE_BRAIN, WIDTH};
+    let Ok(dir) = std::env::var("BJOB_PREVIEW_DIR") else { return };
+    let name = std::env::var("BJOB_NAME").unwrap_or_else(|_| "frame".into());
+    let head = std::env::var("BJOB_HEAD").unwrap_or_else(|_| "ふたりのものづくり".into());
+    let work = std::env::temp_dir().join(format!("bjob_frame_{}", std::process::id()));
+    std::fs::create_dir_all(work.join("selfportrait")).unwrap();
+    let path = events_path(&work);
+    std::fs::write(&path, "").unwrap();
+    let t0 = std::time::Instant::now();
+    poll(&work, t0);
+    let esc = |s: &str| {
+        s.chars().map(|c| if (c as u32) < 128 { c.to_string() } else { format!("\\u{:04x}", c as u32) }).collect::<String>()
+    };
+    let mut evs = vec![format!(
+        "{{\"t\": \"start\", \"who\": \"Mac\", \"seg\": \"c1\", \"vb\": \"240 210\", \"subject\": \"a piece built together\", \"label_ja\": \"{}\", \"label_en\": \"Mac & PC: building\", \"fmt\": \"coop\"}}",
+        esc(&head)
+    )];
+    for l in ["# GOAL: a red ball bouncing on a plane", "# DONE WHEN: it keeps bouncing", "# LINES >= 60  now 42/60", "cycle 3/12 PC: 2 missing"] {
+        evs.push(format!("{{\"t\": \"line\", \"who\": \"Mac\", \"seg\": \"c1\", \"text\": \"{l}\", \"card\": true}}"));
+    }
+    for l in ["const scene = new THREE.Scene();", "const ball = new THREE.Mesh(geo, mat);", "scene.add(ball);", "function tick(t) { ball.position.y = Math.abs(Math.sin(t)); }"] {
+        evs.push(ev("line", "Mac", "c1", Some(l)));
+    }
+    std::fs::write(&path, evs.join("\n") + "\n").unwrap();
+    let r = poll(&work, t0 + std::time::Duration::from_secs(1));
+    assert!(r.nice_boat.is_none(), "{r:?}");
+    crate::stage::cb_manzai_note("robo", "PC", crate::stage::CB_PC_MODEL, crate::stage::CB_PC_SPEC, std::time::Instant::now());
+    crate::stage::cb_manzai_note("maru3", "Mac", crate::stage::CB_MAC_MODEL, crate::stage::CB_MAC_SPEC, std::time::Instant::now());
+    if std::env::var("BJOB_TOK").is_ok() {
+        crate::stage::char_tok_s_note("maru3", "Mac", 38.4);
+        crate::stage::char_tok_s_note("robo", "PC", 16.2);
+    }
+    let mut world = StageWorld::new();
+    world.enable_rust_nukumi();
+    world.set_layout_on_for_test(true);
+    let spans = vec![MouthSpan { start_ms: 0, end_ms: 60_000, shape: "a", depth: 1.0 }];
+    let mut buf = vec![0u8; FRAME_BYTES];
+    // BJOB_PRE=<speaker> settles the camera on that speaker first (ぬくみ = Mac, ロボアンカ = PC); BJOB_MC=0 leaves the MC down.
+    let pre = std::env::var("BJOB_PRE").unwrap_or_default();
+    let mc_up = std::env::var("BJOB_MC").map(|v| v != "0").unwrap_or(true);
+    let mut f = 1u64;
+    if !pre.is_empty() {
+        while f < 160 {
+            world.set_lip(Some((std::sync::Arc::new(spans.clone()), (f * 33) as u32)));
+            world.step_and_render(&mut buf, AirState::Live, f, &pre, 0.6, &SceneCue::default(), None, OTHER_LINE_BRAIN);
+            f += 1;
+        }
+    }
+    let end = f + 60;
+    while f < end {
+        world.set_lip(Some((std::sync::Arc::new(spans.clone()), (f * 33) as u32)));
+        let who = if mc_up { crate::roles::MC_NAME } else if pre.is_empty() { "" } else { pre.as_str() };
+        world.step_and_render(&mut buf, AirState::Live, f, who, 0.6, &SceneCue::default(), None, OTHER_LINE_BRAIN);
+        f += 1;
+    }
+    let mut out = format!("P6\n{WIDTH} {HEIGHT}\n255\n").into_bytes();
+    out.extend_from_slice(&buf);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(format!("{dir}/{name}.ppm"), out).unwrap();
+    let _ = std::fs::remove_dir_all(&work);
+}

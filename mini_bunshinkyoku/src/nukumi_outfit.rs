@@ -20,6 +20,10 @@ const LOOKS_TXT: &str = include_str!("../assets/rust_nukumi/looks.txt");
 const GLYPH_HEX: &str = include_str!("../assets/rust_nukumi/outfit_glyphs.hex");
 /// Exact glyph string, same order as the hex (written by `scripts/bake_outfit_glyphs.py`).
 const GLYPH_LIST: &str = include_str!("../assets/rust_nukumi/outfit_glyphs.chars");
+/// Extended Japanese set (JIS X 0208 kanji + symbols the base set lacks), written by `scripts/bake_outfit_kanji.py`.
+/// Raw bytes (N advances + N cells, same layout as the base) and its sorted character list. The base set wins.
+const KANJI_BIN: &[u8] = include_bytes!("../assets/rust_nukumi/outfit_kanji.bin");
+const KANJI_LIST: &str = include_str!("../assets/rust_nukumi/outfit_kanji.chars");
 /// Colour 👇 (U+1F447) from Noto Color Emoji, scaled to 28x28 RGBA (no tofu).
 /// Hex twin of the baked sprite so the asset stays text in git.
 const FINGER_HEX: &str = include_str!("../assets/rust_nukumi/point_down.hex");
@@ -591,18 +595,45 @@ fn finger_rgba() -> &'static [u8] {
     BYTES.get_or_init(|| decode_hex(FINGER_HEX))
 }
 
+fn kanji_chars() -> &'static [char] {
+    static CHARS: OnceLock<Vec<char>> = OnceLock::new();
+    CHARS.get_or_init(|| KANJI_LIST.trim_end_matches(['\n', '\r']).chars().collect())
+}
+
+/// Glyph number: `0..base` is the base set, `base..` the extended set (kanji). Both lists are sorted by code point.
 fn glyph_index(ch: char) -> Option<usize> {
-    glyph_chars().iter().position(|&c| c == ch)
+    let base = glyph_chars();
+    if let Ok(i) = base.binary_search(&ch) {
+        return Some(i);
+    }
+    // The base list is sorted when baked; if someone re-bakes it unsorted, fall back to a scan rather than miss.
+    if let Some(i) = base.iter().position(|&c| c == ch) {
+        return Some(i);
+    }
+    kanji_chars().binary_search(&ch).ok().map(|j| base.len() + j)
 }
 
 fn glyph_advance(i: usize) -> i32 {
-    glyph_bytes().get(i).copied().unwrap_or(GLYPH_CELL as u8) as i32
+    let nb = glyph_chars().len();
+    if i < nb {
+        glyph_bytes().get(i).copied().unwrap_or(GLYPH_CELL as u8) as i32
+    } else {
+        KANJI_BIN.get(i - nb).copied().unwrap_or(GLYPH_CELL as u8) as i32
+    }
 }
 
 fn glyph_cell(i: usize) -> Option<&'static [u8]> {
-    let n = glyph_chars().len();
-    let start = n + i * GLYPH_CELL * GLYPH_CELL;
-    glyph_bytes().get(start..start + GLYPH_CELL * GLYPH_CELL)
+    let nb = glyph_chars().len();
+    let sq = GLYPH_CELL * GLYPH_CELL;
+    if i < nb {
+        let start = nb + i * sq;
+        glyph_bytes().get(start..start + sq)
+    } else {
+        let j = i - nb;
+        let n = kanji_chars().len();
+        let start = n + j * sq;
+        KANJI_BIN.get(start..start + sq)
+    }
 }
 
 /// Width of `name` in pixels (sum of advances).
@@ -701,6 +732,138 @@ pub fn draw_ui_text(
         if let Some(i) = glyph_index(ch) {
             draw_glyph_wh(buf, buf_w, buf_h, i, cx, y, c, 255);
             cx += glyph_advance(i);
+        }
+    }
+    cx - x
+}
+
+/// [`draw_ui_text`] restricted to the screen columns `clip.0 <= x < clip.1` (a label next to a figure that is cut off by
+/// its column must not spill into the neighbour). Draws into a scratch copy of the touched rows, then copies back
+/// only the allowed columns. Returns the advance width.
+pub fn draw_ui_text_clip(
+    buf: &mut [u8],
+    buf_w: i32,
+    buf_h: i32,
+    x: i32,
+    y: i32,
+    text: &str,
+    c: [u8; 3],
+    outline: Option<[u8; 3]>,
+    clip: (i32, i32),
+) -> i32 {
+    const PAD: i32 = 3;
+    let tw = text_width(text);
+    let (sw, sh) = (tw + 2 * PAD, GLYPH_CELL as i32 + 2 * PAD);
+    let (ox, oy) = (x - PAD, y - PAD);
+    let mut scratch = vec![0u8; (sw * sh * 3) as usize];
+    for yy in 0..sh {
+        for xx in 0..sw {
+            let (gx, gy) = (ox + xx, oy + yy);
+            if gx < 0 || gy < 0 || gx >= buf_w || gy >= buf_h {
+                continue;
+            }
+            let s = ((yy * sw + xx) * 3) as usize;
+            let g = ((gy as usize) * buf_w as usize + gx as usize) * 3;
+            if g + 2 < buf.len() {
+                scratch[s..s + 3].copy_from_slice(&buf[g..g + 3]);
+            }
+        }
+    }
+    let drawn = draw_ui_text(&mut scratch, sw, sh, PAD, PAD, text, c, outline);
+    for yy in 0..sh {
+        for xx in 0..sw {
+            let (gx, gy) = (ox + xx, oy + yy);
+            if gx < clip.0.max(0) || gx >= clip.1.min(buf_w) || gy < 0 || gy >= buf_h {
+                continue;
+            }
+            let s = ((yy * sw + xx) * 3) as usize;
+            let g = ((gy as usize) * buf_w as usize + gx as usize) * 3;
+            if g + 2 < buf.len() {
+                buf[g..g + 3].copy_from_slice(&scratch[s..s + 3]);
+            }
+        }
+    }
+    drawn
+}
+
+/// One glyph cell box-filtered down to `size` x `size` px (for headings that must fit a column).
+fn draw_glyph_scaled(buf: &mut [u8], buf_w: i32, buf_h: i32, i: usize, x: i32, y: i32, c: [u8; 3], size: i32) {
+    let Some(cell) = glyph_cell(i) else { return };
+    let size = size.clamp(1, GLYPH_CELL as i32);
+    let k = GLYPH_CELL as f32 / size as f32;
+    for dy in 0..size {
+        let (sy0, sy1) = (dy as f32 * k, (dy + 1) as f32 * k);
+        for dx in 0..size {
+            let (sx0, sx1) = (dx as f32 * k, (dx + 1) as f32 * k);
+            let (mut sum, mut area) = (0.0f32, 0.0f32);
+            let mut sy = sy0.floor() as i32;
+            while (sy as f32) < sy1 && sy < GLYPH_CELL as i32 {
+                let wy = ((sy + 1) as f32).min(sy1) - (sy as f32).max(sy0);
+                let mut sx = sx0.floor() as i32;
+                while (sx as f32) < sx1 && sx < GLYPH_CELL as i32 {
+                    let wx = ((sx + 1) as f32).min(sx1) - (sx as f32).max(sx0);
+                    let w = wx * wy;
+                    sum += cell[(sy as usize) * GLYPH_CELL + sx as usize] as f32 * w;
+                    area += w;
+                    sx += 1;
+                }
+                sy += 1;
+            }
+            let a = if area > 0.0 { (sum / area).round().clamp(0.0, 255.0) as u16 } else { 0 };
+            if a > 6 {
+                blend_px_wh(buf, buf_w, buf_h, x + dx, y + dy, c, a as u8);
+            }
+        }
+    }
+}
+
+/// Smallest size a heading is shrunk to before it is cut with an ellipsis instead.
+const FIT_MIN_SIZE: i32 = 16;
+
+/// Draw `text` so it never runs past `max_w` px: as is when it fits, else shrunk (glyph cell 24 down to
+/// `FIT_MIN_SIZE`), and if even that is too wide, cut with "…". Returns the width drawn. Missing glyphs are skipped.
+pub fn draw_ui_text_fit(
+    buf: &mut [u8],
+    buf_w: i32,
+    buf_h: i32,
+    x: i32,
+    y: i32,
+    text: &str,
+    c: [u8; 3],
+    max_w: i32,
+) -> i32 {
+    let full = text_width(text);
+    if full <= max_w {
+        return draw_ui_text(buf, buf_w, buf_h, x, y, text, c, None);
+    }
+    let cell = GLYPH_CELL as i32;
+    let mut size = (cell as f32 * max_w as f32 / full.max(1) as f32).floor() as i32;
+    let mut shown: Vec<char> = text.chars().filter(|&ch| glyph_index(ch).is_some()).collect();
+    if size < FIT_MIN_SIZE {
+        size = FIT_MIN_SIZE;
+        let scaled = |ch: char| -> i32 {
+            glyph_index(ch).map(|i| (glyph_advance(i) * size + cell - 1) / cell).unwrap_or(0)
+        };
+        let ell = scaled('…');
+        let mut w = 0;
+        let mut cut = 0;
+        for (n, &ch) in shown.iter().enumerate() {
+            let a = scaled(ch);
+            if w + a + ell > max_w {
+                break;
+            }
+            w += a;
+            cut = n + 1;
+        }
+        shown.truncate(cut);
+        shown.push('…');
+    }
+    let y0 = y + (cell - size) / 2;
+    let mut cx = x;
+    for ch in shown {
+        if let Some(i) = glyph_index(ch) {
+            draw_glyph_scaled(buf, buf_w, buf_h, i, cx, y0, c, size);
+            cx += (glyph_advance(i) * size + cell - 1) / cell;
         }
     }
     cx - x

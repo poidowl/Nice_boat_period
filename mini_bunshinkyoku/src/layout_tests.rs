@@ -35,7 +35,7 @@ fn caption_sits_78px_above_the_box_like_today() {
     assert_eq!(caption_y(150), 72, "default box_y 150 -> LABEL_Y 72");
     let (x, park) = mc_park();
     assert_eq!(caption_y(park), park - 78);
-    assert!(x >= CENTRE_X0 && x + 100 <= CENTRE_X0 + CENTRE_W);
+    assert!(x >= STUDIO_X0 && x + 100 <= STUDIO_X1, "MC parks in the right column");
 }
 
 #[test]
@@ -161,7 +161,7 @@ fn new_layout_moves_the_figures_and_hides_the_mc_when_silent() {
 }
 
 #[test]
-fn mc_rises_in_the_centre_on_her_own_line_and_leaves_subtitles_clear() {
+fn mc_rises_in_the_right_column_on_her_own_line_and_leaves_subtitles_clear() {
     let mut w = StageWorld::new();
     w.enable_rust_nukumi();
     w.set_layout_on_for_test(true);
@@ -176,11 +176,11 @@ fn mc_rises_in_the_centre_on_her_own_line_and_leaves_subtitles_clear() {
     assert!(sub[0] < 40 && sub[2] < 60, "JP subtitle plate still at y 526, got {sub:?}");
     // English-flash band (y 56..~100) is above the caption (caption at park-78).
     assert!(caption_y(by) > EN_FLASH_Y + 40, "caption stays below the English flash");
-    // She is in the centre column, not the right column box.
-    assert!(bx >= CENTRE_X0 && bx < CENTRE_X0 + CENTRE_W);
+    // She is in the right column (P 12/5 20:14), not the centre.
+    assert!(bx >= STUDIO_X0 && bx < STUDIO_X1);
     // A pixel inside the parked bust should have been painted (not the flat gallery only).
-    let ink = px(&up, CROP_CENTRE_X, by + 90);
-    assert!(ink != [14, 16, 26], "MC ink in the centre column, got {ink:?}");
+    let ink = px(&up, bx + 100, by + 90);
+    assert!(ink != [14, 16, 26] && ink != [8, 10, 18], "MC ink in the right column, got {ink:?}");
     // C.B. roster sits at 478, above the subtitle, still there.
     let _ = CB_LINEUP_Y;
 }
@@ -603,3 +603,20 @@ fn beep_scanbars_sit_on_the_right_studio_and_spare_the_centre_and_m1_status() {
     check();
 }
 
+
+#[test]
+fn mc_is_clipped_to_the_right_column_and_spec_labels_are_drawn() {
+    let mut w = StageWorld::new();
+    w.enable_rust_nukumi();
+    w.set_layout_on_for_test(true);
+    let up = render(&mut w, crate::roles::MC_NAME, 1..30, true);
+    let (bx, by) = mc_box_at(1.0);
+    let (x0, x1) = mc_clip();
+    assert_eq!((x0, x1), (STUDIO_X0, STUDIO_X1));
+    assert!(bx >= x0 && bx + (crate::rust_nukumi::SPRITE_W as f32 * MC_SCALE).round() as i32 <= x1);
+    // The centre column where she used to park holds no MC ink (gallery colour at her old spot).
+    assert_eq!(px(&up, CROP_CENTRE_X, by + 90), [14, 16, 26], "centre stays the gallery");
+    // The spec strings are exactly what P asked for.
+    assert_eq!(crate::stage::CB_MAC_SPEC, "M6 Mac mini 32GB");
+    assert_eq!(crate::stage::CB_PC_SPEC, "32GB RAM GF4060");
+}
