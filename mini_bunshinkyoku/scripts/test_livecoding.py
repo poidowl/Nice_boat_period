@@ -568,7 +568,7 @@ class LiveCodingRoundTest(unittest.TestCase):
         mcs = [o for o in air.seen if o["role"] == "mc"]
         texts = [o["text"] for o in mcs]
         self.assertFalse(any("お題は「" in t for t in texts), texts)
-        self.assertIn(L.LC_INTRO, texts)
+        self.assertEqual(L.LC_INTRO in texts, not L.cp.coop_on(show.work), texts)  # 共同制作中は「お題なし」を言わん
         self.assertTrue(any(t.startswith("続いては、Macが自分の姿をコードで描きます。") for t in texts), texts)
         vs = [o for o in mcs if "次の絵のお題にします" in o["text"]]
         self.assertTrue(vs and vs[0]["kind"] == "llm" and "回転寿司" in vs[0]["text"], texts)

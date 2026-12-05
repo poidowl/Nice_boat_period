@@ -1770,7 +1770,7 @@ class Show:
             seq = self.say_mc(sp.mc_viewer_subject(viewer_topic), topic, kind="llm")
             if seq is not None:
                 self._viewer_pending.append((seq, viewer_topic, time.monotonic()))
-        if self.round == 1:
+        if self.round == 1 and not cp.coop_on(self.work):
             self.say_mc(LC_INTRO, topic)
         self.round_voice(topic)
         extra = ""
