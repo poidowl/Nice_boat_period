@@ -47,7 +47,7 @@
   こってこての関西弁に訳す。日本語が声と本体字幕、元の英語が画面の上の真ん中のフラッシュ字幕（spool の "en"）。
   訳は _pace の待ちと重ねる。訳せなかった・遅かった（--en-timeout、既定 6 秒）行、日本語の見張りに落ちた行は流さない。
   日本語の禁止語・言語混じりは今まで通り。英語は M1 の fuse（check_english）が見て、HARD なら NICE_BOAT。
-  軽めの英語（fuck / shit / kill / nazi / meth など）は NICE_BOAT にせず、二文字伏せて出す。
+  軽めの英語（fuck / shit / kill / nazi など）は NICE_BOAT にせず、二文字伏せて出す。
   フラッシュ字幕だけ止める: --no-en / MANZAI_EN=0 / <work>/manzai_en.off
 """
 from __future__ import annotations

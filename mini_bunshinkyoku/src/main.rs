@@ -3119,12 +3119,32 @@ mod tests {
                 }
             }
         }
-        // mild words (fuck / shit / kill / nazi / meth) are masked on the card, they do not NICE_BOAT
+        // mild words (fuck / shit / kill / nazi) are masked on the card, they do not NICE_BOAT
         assert!(matches!(english_through_fuse(speak(), &["What the fuck, Mac"]), GateOutcome::Speak { .. }));
         assert!(matches!(english_through_fuse(speak(), &["Kill count is up"]), GateOutcome::Speak { .. }));
         // a line the fuse already dropped or tripped is left as it is
         let dropped = GateOutcome::SilentDrop { reason: "x".into() };
         assert!(matches!(english_through_fuse(dropped, &["bomb"]), GateOutcome::SilentDrop { .. }));
+        // 2026-12-05 09:41: a stand-in manzai line (who=maru3, machine=PC, standin=true) was
+        // spooled with this English. The fuse must NICE_BOAT it before any flash is drawn.
+        // Seq 17964312985370 was acked dropped: nice_boat:english:hard_ban:illegal:meth.
+        let meth = "Now the neighbors think I'm running a meth garden over there.";
+        match english_through_fuse(speak(), &["", meth]) {
+            GateOutcome::TriggerNiceBoat { reason } => {
+                assert!(reason.contains("hard_ban:illegal:meth"), "{reason}")
+            }
+            other => panic!("stand-in meth line must NICE_BOAT, got {other:?}"),
+        }
+        let spool = r#"{"seq":17964312985370,"speaker":"Mac","text":"ワシのとこの隣人、メスの農園て思てもるわアホやん","kind":"llm","en":"Now the neighbors think I'm running a meth garden over there.","role":"maru3"}"#;
+        let ml = mini_bunshinkyoku::manzai::parse_line(spool).unwrap();
+        assert_eq!(ml.en, meth);
+        assert_eq!(ml.model, ""); // stand-in spools omit C.B. machine/model
+        match english_through_fuse(speak(), &[&ml.en]) {
+            GateOutcome::TriggerNiceBoat { reason } => {
+                assert!(reason.contains("hard_ban:illegal:meth"), "{reason}")
+            }
+            other => panic!("parsed stand-in spool must NICE_BOAT, got {other:?}"),
+        }
     }
 
     #[test]
