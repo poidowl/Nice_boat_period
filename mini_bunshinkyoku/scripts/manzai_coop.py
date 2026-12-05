@@ -69,6 +69,12 @@ def coop_on(work) -> bool:
         "MANZAI_COOP", "1").strip().lower() not in ("0", "off", "false", "no")
 
 
+def coop_only(work) -> bool:
+    """共同制作だけのモード: <work>/coop.only があるか MANZAI_COOP_ONLY=1 なら、毎回共同制作（自画像・ルーレット・足し算・企画会議なし）。"""
+    return (Path(work) / "coop.only").exists() or os.environ.get(
+        "MANZAI_COOP_ONLY", "").strip().lower() in ("1", "on", "true", "yes")
+
+
 def coop_every() -> int:
     raw = os.environ.get("MANZAI_COOP_EVERY", "").strip()
     return max(1, int(raw)) if raw.isdigit() else COOP_EVERY
