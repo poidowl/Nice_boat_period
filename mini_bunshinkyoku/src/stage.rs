@@ -1301,7 +1301,7 @@ impl StageWorld {
             (Who::Pc, self.robo_x, CB_PC_SPEC, toks[1]),
         ] {
             let cx = self.zoomed_x(dx, view_x(world_x, self.camera_x) + dx);
-            let w = crate::nukumi_outfit::text_width(spec);
+            let w = crate::nukumi_outfit::text_width_cjk(spec);
             crate::nukumi_outfit::draw_ui_text_clip(
                 buf,
                 WIDTH as i32,
@@ -1314,7 +1314,7 @@ impl StageWorld {
                 clip,
             );
             if let Some(t) = char_tok_s_text(tok) {
-                let tw = crate::nukumi_outfit::text_width(&t);
+                let tw = crate::nukumi_outfit::text_width_cjk(&t);
                 crate::nukumi_outfit::draw_ui_text_clip(
                     buf,
                     WIDTH as i32,

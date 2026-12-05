@@ -24,6 +24,12 @@ const GLYPH_LIST: &str = include_str!("../assets/rust_nukumi/outfit_glyphs.chars
 /// Raw bytes (N advances + N cells, same layout as the base) and its sorted character list. The base set wins.
 const KANJI_BIN: &[u8] = include_bytes!("../assets/rust_nukumi/outfit_kanji.bin");
 const KANJI_LIST: &str = include_str!("../assets/rust_nukumi/outfit_kanji.chars");
+/// ASCII (U+0020..U+007E) baked at 24px so cap-height matches kana. Used for character captions
+/// and headings only; the centre-card English body keeps the 14px Latin in the base set.
+const LATIN_LG_BIN: &[u8] = include_bytes!("../assets/rust_nukumi/outfit_latin_lg.bin");
+const LATIN_LG_FIRST: u32 = 0x20;
+const LATIN_LG_LAST: u32 = 0x7E;
+const LATIN_LG_N: usize = (LATIN_LG_LAST - LATIN_LG_FIRST + 1) as usize;
 /// Colour 👇 (U+1F447) from Noto Color Emoji, scaled to 28x28 RGBA (no tofu).
 /// Hex twin of the baked sprite so the asset stays text in git.
 const FINGER_HEX: &str = include_str!("../assets/rust_nukumi/point_down.hex");
@@ -636,6 +642,31 @@ fn glyph_cell(i: usize) -> Option<&'static [u8]> {
     }
 }
 
+fn latin_lg_index(ch: char) -> Option<usize> {
+    let u = ch as u32;
+    if (LATIN_LG_FIRST..=LATIN_LG_LAST).contains(&u) {
+        Some((u - LATIN_LG_FIRST) as usize)
+    } else {
+        None
+    }
+}
+
+/// Advance + coverage cell. When `latin_lg` is set, ASCII uses the 24px Latin table so letters
+/// and digits sit at the same visual height as kana / kanji (P 12/5 20:53, 20:54).
+fn glyph_adv_cell(ch: char, latin_lg: bool) -> Option<(i32, &'static [u8])> {
+    let sq = GLYPH_CELL * GLYPH_CELL;
+    if latin_lg {
+        if let Some(i) = latin_lg_index(ch) {
+            let adv = LATIN_LG_BIN.get(i).copied().unwrap_or(GLYPH_CELL as u8) as i32;
+            let start = LATIN_LG_N + i * sq;
+            let cell = LATIN_LG_BIN.get(start..start + sq)?;
+            return Some((adv, cell));
+        }
+    }
+    let i = glyph_index(ch)?;
+    Some((glyph_advance(i), glyph_cell(i)?))
+}
+
 /// Width of `name` in pixels (sum of advances).
 pub fn label_width(name: &str) -> i32 {
     name.chars()
@@ -682,6 +713,10 @@ fn blend_px(buf: &mut [u8], x: i32, y: i32, c: [u8; 3], a: u8) {
 
 fn draw_glyph_wh(buf: &mut [u8], buf_w: i32, buf_h: i32, i: usize, x: i32, y: i32, c: [u8; 3], a_scale: u8) {
     let Some(cell) = glyph_cell(i) else { return };
+    draw_cell_wh(buf, buf_w, buf_h, cell, x, y, c, a_scale);
+}
+
+fn draw_cell_wh(buf: &mut [u8], buf_w: i32, buf_h: i32, cell: &[u8], x: i32, y: i32, c: [u8; 3], a_scale: u8) {
     for gy in 0..GLYPH_CELL {
         for gx in 0..GLYPH_CELL {
             let a = cell[gy * GLYPH_CELL + gx] as u16 * a_scale as u16 / 255;
@@ -698,6 +733,11 @@ pub fn text_width(text: &str) -> i32 {
     label_width(text)
 }
 
+/// Width when ASCII is drawn at the CJK visual height (character captions and headings).
+pub fn text_width_cjk(text: &str) -> i32 {
+    text.chars().map(|ch| glyph_adv_cell(ch, true).map(|(a, _)| a).unwrap_or(0)).sum()
+}
+
 /// Draw `text` with an optional dark outline. Missing glyphs are skipped (no tofu).
 /// Returns the advance width actually drawn.
 pub fn draw_ui_text(
@@ -710,6 +750,34 @@ pub fn draw_ui_text(
     c: [u8; 3],
     outline: Option<[u8; 3]>,
 ) -> i32 {
+    draw_ui_text_ex(buf, buf_w, buf_h, x, y, text, c, outline, false)
+}
+
+/// Same as [`draw_ui_text`], with ASCII letters and digits at the CJK visual height.
+pub fn draw_ui_text_cjk(
+    buf: &mut [u8],
+    buf_w: i32,
+    buf_h: i32,
+    x: i32,
+    y: i32,
+    text: &str,
+    c: [u8; 3],
+    outline: Option<[u8; 3]>,
+) -> i32 {
+    draw_ui_text_ex(buf, buf_w, buf_h, x, y, text, c, outline, true)
+}
+
+fn draw_ui_text_ex(
+    buf: &mut [u8],
+    buf_w: i32,
+    buf_h: i32,
+    x: i32,
+    y: i32,
+    text: &str,
+    c: [u8; 3],
+    outline: Option<[u8; 3]>,
+    latin_lg: bool,
+) -> i32 {
     const OFF: [(i32, i32); 16] = [
         (-1, 0), (1, 0), (0, -1), (0, 1),
         (-1, -1), (1, -1), (-1, 1), (1, 1),
@@ -720,18 +788,18 @@ pub fn draw_ui_text(
         for (dx, dy) in OFF {
             let mut cx = x;
             for ch in text.chars() {
-                if let Some(i) = glyph_index(ch) {
-                    draw_glyph_wh(buf, buf_w, buf_h, i, cx + dx, y + dy, oc, 255);
-                    cx += glyph_advance(i);
+                if let Some((adv, cell)) = glyph_adv_cell(ch, latin_lg) {
+                    draw_cell_wh(buf, buf_w, buf_h, cell, cx + dx, y + dy, oc, 255);
+                    cx += adv;
                 }
             }
         }
     }
     let mut cx = x;
     for ch in text.chars() {
-        if let Some(i) = glyph_index(ch) {
-            draw_glyph_wh(buf, buf_w, buf_h, i, cx, y, c, 255);
-            cx += glyph_advance(i);
+        if let Some((adv, cell)) = glyph_adv_cell(ch, latin_lg) {
+            draw_cell_wh(buf, buf_w, buf_h, cell, cx, y, c, 255);
+            cx += adv;
         }
     }
     cx - x
@@ -752,7 +820,8 @@ pub fn draw_ui_text_clip(
     clip: (i32, i32),
 ) -> i32 {
     const PAD: i32 = 3;
-    let tw = text_width(text);
+    // Captions next to the figures use the CJK-height Latin (P 12/5 20:53 / 20:54).
+    let tw = text_width_cjk(text);
     let (sw, sh) = (tw + 2 * PAD, GLYPH_CELL as i32 + 2 * PAD);
     let (ox, oy) = (x - PAD, y - PAD);
     let mut scratch = vec![0u8; (sw * sh * 3) as usize];
@@ -769,7 +838,7 @@ pub fn draw_ui_text_clip(
             }
         }
     }
-    let drawn = draw_ui_text(&mut scratch, sw, sh, PAD, PAD, text, c, outline);
+    let drawn = draw_ui_text_cjk(&mut scratch, sw, sh, PAD, PAD, text, c, outline);
     for yy in 0..sh {
         for xx in 0..sw {
             let (gx, gy) = (ox + xx, oy + yy);
@@ -789,6 +858,10 @@ pub fn draw_ui_text_clip(
 /// One glyph cell box-filtered down to `size` x `size` px (for headings that must fit a column).
 fn draw_glyph_scaled(buf: &mut [u8], buf_w: i32, buf_h: i32, i: usize, x: i32, y: i32, c: [u8; 3], size: i32) {
     let Some(cell) = glyph_cell(i) else { return };
+    draw_cell_scaled(buf, buf_w, buf_h, cell, x, y, c, size);
+}
+
+fn draw_cell_scaled(buf: &mut [u8], buf_w: i32, buf_h: i32, cell: &[u8], x: i32, y: i32, c: [u8; 3], size: i32) {
     let size = size.clamp(1, GLYPH_CELL as i32);
     let k = GLYPH_CELL as f32 / size as f32;
     for dy in 0..size {
@@ -832,17 +905,17 @@ pub fn draw_ui_text_fit(
     c: [u8; 3],
     max_w: i32,
 ) -> i32 {
-    let full = text_width(text);
+    let full = text_width_cjk(text);
     if full <= max_w {
-        return draw_ui_text(buf, buf_w, buf_h, x, y, text, c, None);
+        return draw_ui_text_cjk(buf, buf_w, buf_h, x, y, text, c, None);
     }
     let cell = GLYPH_CELL as i32;
     let mut size = (cell as f32 * max_w as f32 / full.max(1) as f32).floor() as i32;
-    let mut shown: Vec<char> = text.chars().filter(|&ch| glyph_index(ch).is_some()).collect();
+    let mut shown: Vec<char> = text.chars().filter(|&ch| glyph_adv_cell(ch, true).is_some()).collect();
     if size < FIT_MIN_SIZE {
         size = FIT_MIN_SIZE;
         let scaled = |ch: char| -> i32 {
-            glyph_index(ch).map(|i| (glyph_advance(i) * size + cell - 1) / cell).unwrap_or(0)
+            glyph_adv_cell(ch, true).map(|(a, _)| (a * size + cell - 1) / cell).unwrap_or(0)
         };
         let ell = scaled('…');
         let mut w = 0;
@@ -861,9 +934,9 @@ pub fn draw_ui_text_fit(
     let y0 = y + (cell - size) / 2;
     let mut cx = x;
     for ch in shown {
-        if let Some(i) = glyph_index(ch) {
-            draw_glyph_scaled(buf, buf_w, buf_h, i, cx, y0, c, size);
-            cx += (glyph_advance(i) * size + cell - 1) / cell;
+        if let Some((adv, cell_px)) = glyph_adv_cell(ch, true) {
+            draw_cell_scaled(buf, buf_w, buf_h, cell_px, cx, y0, c, size);
+            cx += (adv * size + cell - 1) / cell;
         }
     }
     cx - x
@@ -1335,4 +1408,49 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn latin_lg_digits_and_letters_match_kana_height_and_default_width_stays_small() {
+        // Centre-card English still uses the 14px Latin; only the caption/heading path is large.
+        assert!(text_width("0123456789") < text_width_cjk("0123456789"));
+        assert!(text_width("M6 Mac mini 32GB") < text_width_cjk("M6 Mac mini 32GB"));
+        // Both labels still fit the 406px right column.
+        assert!(text_width_cjk("M6 Mac mini 32GB") <= 406);
+        assert!(text_width_cjk("32GB RAM GF4060") <= 406);
+        assert!(text_width_cjk("毎秒38トークン") <= 406);
+
+        let (w, h) = (400, 40);
+        let mut img = vec![0u8; (w * h * 3) as usize];
+        draw_ui_text_cjk(&mut img, w, h, 4, 8, "毎秒38トークン M6 32GB", [255, 255, 255], None);
+        // Ink bounding box of a run: any pixel above 40.
+        let ink_y = |needle: &str, hay: &str| -> (i32, i32) {
+            let x0 = text_width_cjk(&hay[..hay.find(needle).unwrap()]);
+            let tw = text_width_cjk(needle);
+            let mut ys = Vec::new();
+            for y in 0..h {
+                for x in x0..(x0 + tw) {
+                    let i = ((y * w + x) * 3) as usize;
+                    if img[i] > 40 {
+                        ys.push(y);
+                        break;
+                    }
+                }
+            }
+            (*ys.iter().min().unwrap(), *ys.iter().max().unwrap())
+        };
+        let hay = "毎秒38トークン M6 32GB";
+        let (k0, k1) = ink_y("ト", hay);
+        let (d0, d1) = ink_y("38", hay);
+        let (l0, l1) = ink_y("M6", hay);
+        let (g0, g1) = ink_y("GB", hay);
+        let kana_h = k1 - k0 + 1;
+        for (name, a, b) in [("38", d0, d1), ("M6", l0, l1), ("GB", g0, g1)] {
+            let hgt = b - a + 1;
+            assert!(
+                (hgt - kana_h).abs() <= 4,
+                "{name} ink {hgt}px (y {a}..{b}) vs kana {kana_h}px (y {k0}..{k1})"
+            );
+        }
+    }
+
 }
