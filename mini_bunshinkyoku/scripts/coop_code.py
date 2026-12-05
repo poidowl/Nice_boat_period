@@ -445,6 +445,63 @@ def check(src: str) -> Checked:
     return Checked(body, names, toks, guards)
 
 
+# ---- 落ちた行だけ外して、通る部分を残す（P 12/6 7:02: 1行のNGで全部捨てるとゼロ行のまま止まる） --------------------
+_DECL = re.compile(r"\b(?:const|let|var|function)\s+([A-Za-z_$][\w$]*)")
+_CONT_END = ("=", ",", "+", "-", "*", "/", "&&", "||", "?", ":", "(", ".", "=>")
+
+
+def salvage(src: str, max_rounds: int = 80):
+    """check に落ちたコードから、落ちた行（行ごとに決まる理由）を外す／つり合いが崩れたら手前で切って、
+    通る一番大きい形を探す。→ (Checked, [(元の行番号, 外した行)]) か None。コメントは先に取り除く。"""
+    if not isinstance(src, str):
+        return None
+    body = strip_comments(src.replace("\r\n", "\n").replace("\r", "\n"))
+    if not body.strip():
+        return None
+    rows = list(enumerate(body.split("\n"), 1))
+    dropped: list[tuple[int, str]] = []
+    for _ in range(max_rounds):
+        while rows and not rows[-1][1].strip():
+            rows.pop()
+        while rows and not rows[0][1].strip():
+            dropped_blank = rows.pop(0)
+        if not rows:
+            return None
+        try:
+            chk = check("\n".join(t for _, t in rows))
+            return (chk, dropped) if dropped else None
+        except Reject as e:
+            if e.code in ("too_big", "too_many_lines"):
+                cut = max(1, int(len(rows) * 0.9))
+                if cut >= len(rows):
+                    cut = len(rows) - 1
+                dropped += [(n, t) for n, t in rows[cut:] if t.strip()]
+                rows = rows[:cut]
+            elif e.code == "unbalanced" or not e.line or not 1 <= e.line <= len(rows):
+                at = (e.line - 1) if e.line and 1 <= e.line <= len(rows) else len(rows) - 1
+                dropped += [(n, t) for n, t in rows[at:] if t.strip()]
+                rows = rows[:at]
+                while rows and (not rows[-1][1].strip() or rows[-1][1].rstrip().endswith(_CONT_END)):
+                    n, t = rows.pop()
+                    if t.strip():
+                        dropped.append((n, t))
+            else:
+                at = e.line - 1
+                n, t = rows.pop(at)
+                dropped.append((n, t))
+                # 外した行で作った名前を使う後ろの行も外す（無い名前を触って、シーンが実行時に落ちんように）
+                gone = set(_DECL.findall(t))
+                k = at
+                while k < len(rows) and gone:
+                    if any(re.search(r"(?<![\w$.])" + re.escape(g) + r"(?![\w$])", rows[k][1]) for g in gone):
+                        n2, t2 = rows.pop(k)
+                        dropped.append((n2, t2))
+                        gone |= set(_DECL.findall(t2))
+                    else:
+                        k += 1
+    return None
+
+
 # ---- Mac の編集（行番号つきの差分、または全文） -----------------------------------------------------
 _HUNK = re.compile(r"^@@\s*(replace|insert\s+after|delete)\s+(\d+)(?:\s*-\s*(\d+))?\s*$", re.I)
 

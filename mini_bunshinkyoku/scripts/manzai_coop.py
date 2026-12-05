@@ -1268,9 +1268,10 @@ class WriteParser:
                 "add": [], "fumble": agree is not True and not has, "over": self.over}
 
 
-def edit_code(old: str, mac: dict) -> dict:
+def edit_code(old: str, mac: dict, salvage: bool = False) -> dict:
     """Mac の編集を当てて、転写の検査に通す。→ {"ok", "code", "summary", "add"(左に出す行), "reason", "feedback"}。
-    通らなければ ok=False（何も変えない）。落ちた行は feedback に // で残す（piece['code'] には入れない）。"""
+    通らなければ ok=False（何も変えない）。落ちた行は feedback に // で残す（piece['code'] には入れない）。
+    salvage=True なら、検査に落ちた行だけ外して通る部分を入れる（外した行は feedback に // で残して PC の手直し待ちにする）。"""
     lines = list(mac.get("lines") or [])
     mode = mac.get("mode") or "edit"
 
@@ -1282,21 +1283,39 @@ def edit_code(old: str, mac: dict) -> dict:
         return _fail("too_long", "too_long")
     if not any(x.strip() for x in lines):
         return _fail("no_edit", "no_edit")
+    dropped: list[tuple[int, str]] = []
+    fb = None
     try:
         new, info = cc.apply_edit(old or "", lines, mode)
-        chk = cc.check(new)
-    except (cc.EditError, cc.Reject) as e:
+    except cc.EditError as e:
         return _fail(re.sub(r"[^A-Za-z0-9_:.@-]", "", str(e))[:48] or "rejected", e)
-    shown = [cc.display_line(x) for x in info["added"]]
+    try:
+        chk = cc.check(new)
+    except cc.Reject as e:
+        got = cc.salvage(new) if salvage else None
+        if not got or got[0].body.strip() == (old or "").strip():
+            return _fail(re.sub(r"[^A-Za-z0-9_:.@-]", "", str(e))[:48] or "rejected", e)
+        chk, dropped = got
+        why = cc.explain_reject(e)
+        texts = [cc.as_comment(t) for _, t in dropped[:PENDING_FB_LINES - 2]]
+        body_lines = chk.body.split("\n")
+        fb = _rebuild_feedback(chk.body, [(len(body_lines), texts + [cc.as_comment(why)])])
+    gone = {t for _, t in dropped}
+    added = [x for x in info["added"] if x not in gone]
+    shown = [cc.display_line(x) for x in added]
     shown = [x for x in shown if x][:SHOW_CODE_LINES]
-    n_add = len(info["added"])
+    n_add = len(added)
     if info["kind"] == "code":
         summary = f"new code: {len(chk.body.splitlines())} lines"
     else:
         summary = ", ".join(info["hunks"][:3]) + (" ..." if len(info["hunks"]) > 3 else "")
-    summary = ascii_line(f"{summary} (+{n_add} -{info['removed']})", 56)
+    summary = f"{summary} (+{n_add} -{info['removed']})"
+    if dropped:
+        summary += f" salvaged, {len(dropped)} lines left out"
+    summary = ascii_line(summary, 72 if dropped else 56)
     return {"ok": True, "code": chk.body, "summary": summary, "shown": shown,
-            "add": ["EDIT " + summary] + ["+ " + x for x in shown], "reason": ""}
+            "add": ["EDIT " + summary] + ["+ " + x for x in shown], "reason": "",
+            "salvaged": [t for _, t in dropped], "feedback": fb}
 
 
 def parse_pc(text: str) -> dict:
@@ -1368,6 +1387,8 @@ def apply_cycle(piece: dict, pc: dict, mac: dict) -> str | None:
     if mac.get("code"):
         piece["code"] = mac["code"]
         resync_feedback(piece)
+        if mac.get("salvage_feedback"):      # 落ちた行だけ外して通した分。外した行は PC の手直し待ちに足す
+            append_feedback(piece, mac["salvage_feedback"], "salvaged")
     elif mac.get("fumble") and mac.get("feedback") is not None:
         append_feedback(piece, mac["feedback"], mac.get("reason") or "")
     elif pc.get("fumble") and pc.get("feedback") is None:
@@ -1779,9 +1800,10 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                         ask("maru3", mac_system(), mac_user(piece, pc_res, note), MAC_TOKENS, route_mac)
                         mac_res = mac_p.result(pc_res["missing"], bool(pc_res["none"] and not empty))
                     if not finishing:
-                        ed = edit_code(piece.get("code") or "", mac_res)
+                        ed = edit_code(piece.get("code") or "", mac_res, salvage=True)
                         if ed["ok"]:
-                            mac_res.update(code=ed["code"], add=ed["add"], fumble=False)
+                            mac_res.update(code=ed["code"], add=ed["add"], fumble=False,
+                                           salvage_feedback=ed.get("feedback"))
                             put("# EDIT: " + ed["summary"])
                         else:
                             mac_res.update(code=None, add=[], fumble=True, reason=ed["reason"],
