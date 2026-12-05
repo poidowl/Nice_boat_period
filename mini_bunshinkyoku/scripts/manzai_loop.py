@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """ローカルLLM二台の掛け合い漫才オーケストレーター（標準ライブラリだけ）。
 
-  PC（一人称ボク）  = PC  (llama.cpp, 既定 http://192.168.50.121:8080/v1, 16K)、絵と声はロボアンカ
+  PC（一人称ボク）  = PC  (llama.cpp, 既定 http://192.168.50.228:8080/v1, 16K)、絵と声はロボアンカ
   Mac（一人称ワシ） = Mac (llama.cpp, 既定 http://192.168.50.185:8090/v1, 64K)、絵と声は丸三つぬくみ
   呼び名は「PC」「Mac」だけ（芸名はやめた）。変えたいときは --robo-name/--robo-tag/--robo-kana 等
   （または MANZAI_ROBO_NAME 等）。
@@ -2085,7 +2085,7 @@ def build_args(argv=None):
     e = os.environ.get
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--work", required=True, help="mini_bunshinkyoku の --work と同じディレクトリ")
-    p.add_argument("--robo-url", default=e("MANZAI_ROBO_URL", "http://192.168.50.121:8080/v1"))
+    p.add_argument("--robo-url", default=e("MANZAI_ROBO_URL", "http://192.168.50.228:8080/v1"))
     p.add_argument("--robo-model", default=e("MANZAI_ROBO_MODEL", "Qwen4-35B-A3B"))
     p.add_argument("--maru3-url", default=e("MANZAI_MARU3_URL", "http://192.168.50.185:8090/v1"))
     p.add_argument("--maru3-model", default=e("MANZAI_MARU3_MODEL", "Qwen4-35B-A3B"))
