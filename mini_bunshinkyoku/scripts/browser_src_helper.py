@@ -1107,6 +1107,7 @@ def run_helper(args: argparse.Namespace) -> int:
         recover_trial(browser_dir)
         last_module_sig: tuple[int, int] | None = None
         trial: dict[str, Any] = {}
+        module_active = [False]   # frames go to the stream only while a co-op module runs (no demo cube on air)
 
         def apply_module_bytes(raw: bytes, label: str, on_trial: bool) -> bool:
             try:
@@ -1130,6 +1131,8 @@ def run_helper(args: argparse.Namespace) -> int:
             )
             val = res.get("result", {}).get("value")
             ok = isinstance(val, dict) and bool(val.get("ok"))
+            if ok:
+                module_active[0] = True
             if ok and on_trial:
                 trial.clear()
                 trial.update(sig=sig, raw=raw, t=time.monotonic())
@@ -1247,9 +1250,13 @@ def run_helper(args: argparse.Namespace) -> int:
             if now_mono - last_status_poll >= 1.0:
                 last_status_poll = now_mono
                 try:
-                    res = cdp.call("Runtime.evaluate", {"expression": "window.__coopStatus", "returnByValue": True},
+                    res = cdp.call("Runtime.evaluate",
+                                   {"expression": "({s: window.__coopStatus, a: window.__coopActive()})",
+                                    "returnByValue": True},
                                    session_id=session_id, timeout=2.0)
-                    val = res.get("result", {}).get("value")
+                    both = res.get("result", {}).get("value") or {}
+                    val = both.get("s") if isinstance(both, dict) else None
+                    module_active[0] = bool(isinstance(both, dict) and both.get("a"))
                     if isinstance(val, dict):
                         last_status_t = now_mono
                     if isinstance(val, dict) and val != last_status and val.get("state") not in (None, "none"):
@@ -1279,6 +1286,8 @@ def run_helper(args: argparse.Namespace) -> int:
                         session_id=session_id,
                     )
                 t_frame = time.monotonic()
+                if not module_active[0]:
+                    continue          # no module yet: let frame.bin go stale so the renderer shows the text card
                 if t_frame - last_decode_t < min_frame_gap:
                     continue
                 b64 = params.get("data")

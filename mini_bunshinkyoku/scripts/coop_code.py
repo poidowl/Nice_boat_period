@@ -42,14 +42,15 @@ HOST_PARAMS = ("THREE", "scene", "camera", "Math")
 GEOMETRIES = ("BoxGeometry", "SphereGeometry", "PlaneGeometry", "CylinderGeometry", "ConeGeometry", "TorusGeometry",
               "TorusKnotGeometry", "CircleGeometry", "RingGeometry", "CapsuleGeometry", "IcosahedronGeometry",
               "DodecahedronGeometry", "OctahedronGeometry", "TetrahedronGeometry", "LatheGeometry", "TubeGeometry",
-              "ExtrudeGeometry", "ShapeGeometry")
+              "ExtrudeGeometry", "ShapeGeometry", "EdgesGeometry")
 MATERIALS = ("MeshStandardMaterial", "MeshBasicMaterial", "MeshPhongMaterial", "MeshLambertMaterial",
              "MeshNormalMaterial", "MeshToonMaterial", "MeshPhysicalMaterial", "LineBasicMaterial")
 LIGHTS = ("AmbientLight", "DirectionalLight", "PointLight", "SpotLight", "HemisphereLight")
 THREE_MEMBERS = frozenset(GEOMETRIES + MATERIALS + LIGHTS + (
     "Mesh", "Group", "Object3D", "InstancedMesh", "Line", "Color", "Vector2", "Vector3", "Euler", "Quaternion",
     "Matrix4", "Shape", "Path", "CatmullRomCurve3", "QuadraticBezierCurve3", "CubicBezierCurve3", "LineCurve3",
-    "Fog", "MathUtils", "DoubleSide", "FrontSide", "BackSide"))
+    "Fog", "MathUtils", "DoubleSide", "FrontSide", "BackSide", "LineSegments", "Points", "PointsMaterial",
+    "Spherical", "Box3"))
 MATH_MEMBERS = frozenset(("sin", "cos", "tan", "asin", "acos", "atan", "atan2", "PI", "abs", "floor", "ceil", "round",
                           "min", "max", "sqrt", "pow", "random", "hypot", "sign", "exp", "log", "trunc", "E"))
 PROPS = frozenset((
@@ -78,13 +79,20 @@ PROPS = frozenset((
     "push", "pop", "forEach", "dispose", "radius", "height", "width", "widthSegments", "heightSegments",
     "radialSegments", "tubularSegments", "segments", "detail", "thetaStart", "thetaLength", "phiStart", "phiLength",
     "radiusTop", "radiusBottom", "openEnded", "innerRadius", "outerRadius", "tube", "arc", "p", "q",
+    # common three.js scene idioms
+    "userData", "name", "up", "order", "matrixAutoUpdate", "getWorldPosition", "toneMapped", "fog",
+    "attach", "removeFromParent", "getObjectByName", "applyQuaternion", "setFromAxisAngle", "slerp", "premultiply",
+    "addVectors", "subVectors", "multiplyVectors", "divideScalar", "equals", "floor", "round", "ceil", "abs",
+    "setColorAt", "instanceColor", "shadow", "mapSize", "isMesh", "isGroup",
+    "map", "filter", "reduce", "some", "every", "indexOf", "includes", "slice", "splice", "fill", "reverse",
+    "shift", "unshift", "find", "findIndex", "flat", "keys", "values", "entries",
 ))
 
-ALLOWED_KEYWORDS = frozenset(("const", "let", "var", "function", "return", "if", "else", "for", "of", "break",
+ALLOWED_KEYWORDS = frozenset(("const", "let", "var", "function", "return", "if", "else", "for", "while", "of", "break",
                               "continue", "new", "true", "false", "null", "switch", "case", "default", "typeof"))
 LITERAL_NAMES = frozenset(("undefined", "NaN", "Infinity"))
 REJECT_KEYWORDS = frozenset(("this", "class", "extends", "super", "import", "export", "with", "delete", "yield",
-                             "async", "await", "try", "catch", "finally", "throw", "while", "do", "in",
+                             "async", "await", "try", "catch", "finally", "throw", "do", "in",
                              "instanceof", "void", "debugger", "enum", "implements", "interface", "package",
                              "private", "protected", "public", "static", "arguments", "eval", "let_", "of_"))
 
@@ -97,7 +105,7 @@ NG_TEXT = frozenset(("fillText", "strokeText", "measureText", "getContext", "Tex
                      "CompressedTexture", "CubeTexture", "DepthTexture", "FramebufferTexture", "TextureLoader",
                      "ImageLoader", "ImageBitmapLoader", "FileLoader", "ObjectLoader", "CubeTextureLoader",
                      "DataTextureLoader", "Loader", "LoadingManager", "Image", "ImageBitmap", "SVGLoader",
-                     "OffscreenCanvas", "HTMLCanvasElement", "canvas", "map", "alphaMap", "ShaderMaterial",
+                     "OffscreenCanvas", "HTMLCanvasElement", "canvas", "alphaMap", "envMap", "normalMap", "bumpMap", "ShaderMaterial",
                      "RawShaderMaterial", "onBeforeCompile", "fragmentShader", "vertexShader"))
 NG_ESCAPE = frozenset(("fetch", "XMLHttpRequest", "WebSocket", "EventSource", "import", "importScripts",
                        "navigator", "location", "window", "globalThis", "self", "top", "parent", "frames",
@@ -111,7 +119,11 @@ NG_ESCAPE = frozenset(("fetch", "XMLHttpRequest", "WebSocket", "EventSource", "i
                        "bind", "toString", "valueOf", "defineProperty", "getPrototypeOf", "setPrototypeOf",
                        "__defineGetter__", "__defineSetter__", "__lookupGetter__", "addEventListener",
                        "dispatchEvent", "WebGLRenderer", "renderer", "Cache", "DefaultLoadingManager",
-                       "WebAssembly", "Blob", "URL", "crypto", "caches", "chrome", "frameElement", "opener"))
+                       "WebAssembly", "Blob", "URL", "crypto", "caches", "chrome", "frameElement", "opener",
+                       "parent", "ownerDocument", "defaultView", "domElement", "contentWindow", "contentDocument",
+                       "srcdoc", "getRootNode", "parentNode", "parentElement",
+                       "documentElement", "caller", "callee",
+                       "__ix", "Number", "Error", "TypeError", "globalThis"))
 NG_NAMES = NG_TEXT | NG_ESCAPE
 _NG_PATTERNS = (re.compile(r"Loader$"), re.compile(r"Texture"), re.compile(r"^CSS\d?D?"), re.compile(r"^on[A-Z]"),
                 re.compile(r"^__"), re.compile(r"Shader"), re.compile(r"(?i)^html"), re.compile(r"(?i)svg"))
@@ -173,9 +185,9 @@ def strip_comments(src: str) -> str:
     return "\n".join(lines)
 
 
-def tokenize(code: str) -> list[tuple[str, str, int]]:
-    """→ [(kind, text, line)]。kind = id / num / str / p。おかしな文字があれば Reject。"""
-    toks: list[tuple[str, str, int]] = []
+def tokenize(code: str) -> list[tuple[str, str, int, int]]:
+    """→ [(kind, text, line, pos)]。kind = id / num / str / p。おかしな文字があれば Reject。"""
+    toks: list[tuple[str, str, int, int]] = []
     i, n, line = 0, len(code), 1
     while i < n:
         c = code[i]
@@ -200,7 +212,7 @@ def tokenize(code: str) -> list[tuple[str, str, int]]:
             body = code[i + 1:j]
             if not _COLOR_RE.fullmatch(body):
                 raise Reject(f"string_literal@{line}")
-            toks.append(("str", body, line))
+            toks.append(("str", body, line, i))
             i = j + 1
             continue
         if c.isdigit() or (c == "." and i + 1 < n and code[i + 1].isdigit()):
@@ -210,7 +222,7 @@ def tokenize(code: str) -> list[tuple[str, str, int]]:
             j = m.end()
             if j < n and (code[j].isalnum() or code[j] in "_$."):
                 raise Reject(f"bad_number@{line}")
-            toks.append(("num", m.group(0), line))
+            toks.append(("num", m.group(0), line, i))
             i = j
             continue
         if c.isalpha() or c == "_":
@@ -218,14 +230,14 @@ def tokenize(code: str) -> list[tuple[str, str, int]]:
             j = m.end()
             if j < n and code[j] == "$":
                 raise Reject(f"bad_name@{line}")
-            toks.append(("id", m.group(0), line))
+            toks.append(("id", m.group(0), line, i))
             i = j
             continue
         for p in PUNCT:
             if code.startswith(p, i):
                 if p in REJECT_PUNCT:
                     raise Reject(f"{REJECT_PUNCT[p]}@{line}")
-                toks.append(("p", p, line))
+                toks.append(("p", p, line, i))
                 i += len(p)
                 break
         else:
@@ -248,18 +260,36 @@ def _ng(name: str) -> str | None:
 
 # ---- 検査 ---------------------------------------------------------------------------------------------
 class Checked:
-    def __init__(self, body: str, names: list[str], toks: list):
+    def __init__(self, body: str, names: list[str], toks: list, guards: list[tuple[int, int]] | None = None):
         self.body = body          # コメントを除いた本体（ファイルに書くのも、表示に使うのもこれ）
         self.names = names        # ラッパーで let 宣言して閉じ込める自由な名前
         self.toks = toks
+        self.guards = guards or []  # a[式] の [ と ] の位置（ページでは a[__ix(式)] にして整数だけ通す）
 
     def wrapped(self) -> str:
-        return wrap(self.body, self.names)
+        return wrap(guard_index(self.body, self.guards), self.names)
+
+
+IX_GUARD = ('const __ix = function (k) { if (typeof k === "number" && Number.isInteger(k)) { return k; } '
+            'throw new TypeError("index must be an integer"); };\n')
+
+
+def guard_index(body: str, guards: list[tuple[int, int]]) -> str:
+    """a[式] → a[__ix(式)]。式の値が整数でなければページで例外（→ そのモジュールは捨てて前の版へ）。
+    文字列で名前を組み立てて [] で引く抜け道（'fe'+'tch'、typeof の文字を拾う等）は、ここで必ず止まる。"""
+    ins: list[tuple[int, str]] = []
+    for a, b in guards:
+        ins.append((a + 1, "__ix("))
+        ins.append((b, ")"))
+    out = body
+    for pos, txt in sorted(ins, key=lambda x: x[0], reverse=True):
+        out = out[:pos] + txt + out[pos:]
+    return out
 
 
 def wrap(body: str, names: list[str]) -> str:
     decl = ("let " + ", ".join(names) + ";\n") if names else ""
-    return '"use strict";\n' + decl + "{\n" + body + "\n}\n"
+    return '"use strict";\n' + IX_GUARD + decl + "{\n" + body + "\n}\n"
 
 
 def check(src: str) -> Checked:
@@ -276,23 +306,35 @@ def check(src: str) -> Checked:
     toks = tokenize(body)
     names: list[str] = []
     seen: set[str] = set()
-    stack: list[str] = []
+    stack: list[tuple[str, int, bool]] = []     # (開き括弧, 位置, 整数ガードが要る [ か)
+    guards: list[tuple[int, int]] = []
     pairs = {")": "(", "]": "[", "}": "{"}
-    for k, (kind, text, line) in enumerate(toks):
-        prev = toks[k - 1] if k else ("", "", 0)
-        nxt = toks[k + 1] if k + 1 < len(toks) else ("", "", 0)
+    # 1 回目: モデルが自分で付けた名前（変数・オブジェクトの key）。`.名前` で引いてよいものに足す（NG は除く）
+    own: set[str] = set()
+    for k, t in enumerate(toks):
+        if t[0] != "id" or (k and toks[k - 1][1] == "."):
+            continue
+        if t[1] not in ALLOWED_KEYWORDS and t[1] not in HOST_PARAMS and t[1] not in LITERAL_NAMES and not _ng(t[1]):
+            own.add(t[1])
+    for k, (kind, text, line, pos) in enumerate(toks):
+        prev = toks[k - 1] if k else ("", "", 0, 0)
+        nxt = toks[k + 1] if k + 1 < len(toks) else ("", "", 0, 0)
         if kind == "p":
             if text in "([{":
-                stack.append(text)
-                # [ の直前が値（名前・) ・ ]）なら [] アクセス。数字の [n] だけ許す
-                if text == "[" and (prev[0] in ("id", "num", "str") and prev[1] not in ALLOWED_KEYWORDS
-                                    or prev[1] in (")", "]")):
-                    after = toks[k + 2] if k + 2 < len(toks) else ("", "", 0)
-                    if not (nxt[0] == "num" and after[1] == "]"):
-                        raise Reject(f"computed_access@{line}")
+                # [ の直前が値（名前・) ・ ]）なら [] アクセス。数字の [n] はそのまま、それ以外は整数ガード
+                computed = text == "[" and (prev[0] in ("id", "num", "str") and prev[1] not in ALLOWED_KEYWORDS
+                                            or prev[1] in (")", "]"))
+                after = toks[k + 2] if k + 2 < len(toks) else ("", "", 0, 0)
+                need = computed and not (nxt[0] == "num" and after[1] == "]")
+                if computed and nxt[1] == "]":
+                    raise Reject(f"computed_access@{line}")
+                stack.append((text, pos, need))
             elif text in ")]}":
-                if not stack or stack.pop() != pairs[text]:
+                if not stack or stack[-1][0] != pairs[text]:
                     raise Reject(f"unbalanced@{line}")
+                _, start, need = stack.pop()
+                if need:
+                    guards.append((start, pos))
             continue
         if kind != "id":
             continue
@@ -313,14 +355,12 @@ def check(src: str) -> Checked:
             elif base == "MathUtils" and base2 == "THREE":
                 if text not in PROPS:
                     raise Reject(f"not_allowed:MathUtils.{text}@{line}")
-            elif text not in PROPS:
+            elif text not in PROPS and text not in own and base != "userData":
                 raise Reject(f"not_allowed:.{text}@{line}")
             if base in ("THREE", "Math") and nxt[1] in ASSIGN_OPS:
                 raise Reject(f"assign_host@{line}")
             continue
-        if nxt[1] == ":" and prev[1] in ("{", ","):      # オブジェクトの key（{ color: 0xff0000 }）
-            if text not in PROPS:
-                raise Reject(f"not_allowed_key:{text}@{line}")
+        if nxt[1] == ":" and prev[1] in ("{", ","):      # オブジェクトの key（{ color: 0xff0000 }、{ speed: 1 }）
             if text not in seen:                          # 三項演算子の中でも外へ届かないよう、念のため閉じ込める
                 seen.add(text)
                 names.append(text)
@@ -343,7 +383,7 @@ def check(src: str) -> Checked:
             names.append(text)
     if stack:
         raise Reject("unbalanced@end")
-    return Checked(body, names, toks)
+    return Checked(body, names, toks, guards)
 
 
 # ---- Mac の編集（行番号つきの差分、または全文） -----------------------------------------------------
