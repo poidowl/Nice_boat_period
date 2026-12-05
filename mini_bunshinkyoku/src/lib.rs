@@ -10,6 +10,7 @@ pub mod interview_status;
 pub mod jsonl_io;
 pub mod kanji_kana;
 pub mod kuda;
+pub mod layout;
 pub mod m1_meter;
 pub mod manzai;
 pub mod nukumi_outfit;
