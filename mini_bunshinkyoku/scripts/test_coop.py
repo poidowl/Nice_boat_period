@@ -30,6 +30,10 @@ def pc(jab, missing, pick=1):
     return body
 
 
+def pc_fix(comment, lines, mode="EDIT"):
+    return f"COMMENT: {comment}\n{mode}:\n" + "\n".join(lines) + "\n"
+
+
 def mac(comment, lines=(), pick=1, agree=None, mode="EDIT"):
     body = f"COMMENT: {comment}\n"
     if agree is True:
@@ -77,7 +81,7 @@ TURN = ["@@ replace 3", "body.position.set(0, -0.4, 0);",
         "camera.position.set(0, 1.6, 6);",
         "camera.lookAt(0, 0.4, 0);",
         "return function update(t, dt) { head.rotation.y = Math.sin(t) * 0.4; };"]
-# 5 cycles (one rejected edit), then PC says NONE and Mac agrees (cycle 6)
+# 5 cycles (one rejected edit + PC がその行を手直しして消す), then PC says NONE and Mac agrees (cycle 6)
 CYCLES = [
     (pc("Empty scene, Mac? Very minimal.", ["a body", "a head", "a carrot nose"], 1),
      mac("Someone has to start, PC.", CODE1, 1, mode="CODE")),
@@ -85,7 +89,7 @@ CYCLES = [
      mac("Patience, the head is coming.", HEAD, 1)),
     (pc("Mac, the head floats on nothing.", ["a carrot nose", "movement"], 1),
      mac("A name sign will explain it.", BAD, 1)),
-    (pc("A sign? It was rejected, and the nose is still missing.", ["a carrot nose", "movement"], 1),
+    (pc_fix("A sign is out. I drop it.", ["@@ replace 7", "scene.add(head);"]),
      mac("Fine, a nose.", NOSE, 1)),
     (pc("Mac, that nose points at the sky.", ["movement"], 1),
      mac("It looks up to you.", TURN, 1)),
@@ -753,7 +757,7 @@ class Mc(unittest.TestCase):
         b.begin(s)
         b.add_line("# JAB: Mac, that nose points at the sky.")
         ctx = b.context_en("robo")
-        for w in ("TOGETHER", "A snowman", "only Mac writes", "never the person", "three.js"):
+        for w in ("TOGETHER", "A snowman", "Mac writes new code", "never the person", "three.js"):
             self.assertIn(w, ctx)
 
 
@@ -790,30 +794,76 @@ class Card(unittest.TestCase):
         self.assertIn("string_url", ed["reason"])
         self.assertTrue(ed.get("feedback"))
         self.assertIn("URLは使えん", ed["explain"])
-        p["feedback"] = ed["feedback"]
+        C.append_feedback(p, ed["feedback"], ed["reason"])
         # 作品のコードはきれいなまま
         self.assertEqual(p["code"], "const a = 1;\nscene.add(a);")
         self.assertEqual(C.code_line_count(p["code"]), 2)
-        # 次のプロンプトにはコメントアウトした落ちた行と理由
-        mac_p = C.mac_user(p, {"missing": ["a texture"], "pick": 1, "pick_text": "a texture"})
+        self.assertTrue(C.has_pending(p))
+        # PC の次の手は手直し。落ちた行と理由が見える
         pc_p = C.pc_user(p)
-        for text in (mac_p, pc_p):
-            self.assertIn("https://example.com/x.png", text)
-            self.assertIn("URLは使えん", text)
-            self.assertIn("A previous edit was rejected", text)
+        self.assertIn("https://example.com/x.png", pc_p)
+        self.assertIn("URLは使えん", pc_p)
+        self.assertIn("YOUR JOB THIS TURN", pc_p)
+        self.assertIn("  1| const a = 1;", pc_p)
+        self.assertIn("  2| scene.add(a);", pc_p)
+        self.assertIn("     // ", pc_p)
+        self.assertNotIn("  3|", pc_p)
+        # Mac は新しいコードを書く。落ちた行は混ぜず、手直しは PC に任せる
+        mac_p = C.mac_user(p, {"missing": ["a texture"], "pick": 1, "pick_text": "a texture"})
+        self.assertNotIn("https://example.com/x.png", mac_p)
+        self.assertIn("waiting for PC to fix", mac_p)
+        self.assertIn("Write new code toward the GOAL", mac_p)
         self.assertIn("  1| const a = 1;", mac_p)
         self.assertIn("  2| scene.add(a);", mac_p)
-        self.assertIn("     // ", mac_p)
-        # 行番号はライブの2行だけ
-        self.assertNotIn("  3|", mac_p)
-        # 成功したらフィードバックは消える
+        # Mac が新しいコードを通しても、手直し待ちは残る
         C.apply_cycle(p, {"jab": "", "missing": ["a texture"], "none": False, "pick": 1, "pick_text": "a texture",
                          "fumble": False},
                      {"code": "const a = 1;\nscene.add(a);\nconst b = 2;", "agree": None, "fumble": False, "add": [],
                       "comment": "", "pick_text": "a texture"})
-        self.assertNotIn("feedback", p)
+        self.assertTrue(C.has_pending(p))
         self.assertEqual(p["code"], "const a = 1;\nscene.add(a);\nconst b = 2;")
-        self.assertNotIn("URLは使えん", C.mac_user(p, {"missing": ["x"], "pick": 1, "pick_text": "x"}))
+        self.assertIn("URLは使えん", C.pc_user(p))
+        self.assertIn("waiting for PC to fix", C.mac_user(p, {"missing": ["x"], "pick": 1, "pick_text": "x"}))
+        # PC の手直しが通ったら pending は消える
+        C.apply_cycle(p, {"code": "const a = 1;\nscene.add(a);\nconst b = 2;\nconst c = 3;",
+                         "jab": "", "missing": [], "none": False, "fumble": False, "add": [], "comment": "fixed"},
+                     {"agree": None, "fumble": False, "add": [], "comment": "", "pick_text": ""})
+        self.assertFalse(C.has_pending(p))
+        self.assertNotIn("feedback", p)
+        self.assertEqual(p["code"], "const a = 1;\nscene.add(a);\nconst b = 2;\nconst c = 3;")
+        self.assertNotIn("URLは使えん", C.pc_user(p))
+        self.assertNotIn("waiting for PC to fix", C.mac_user(p, {"missing": ["x"], "pick": 1, "pick_text": "x"}))
+
+    def test_pending_rejected_lines_are_capped_and_skip_no_edit(self):
+        p = C.new_piece("maru3")
+        p.update(goal="g", done_when="d", lines=40, code="const a = 1;")
+        for i in range(12):
+            rows = [{"no": None, "text": f"// const x{i} = {i};"},
+                    {"no": None, "text": f"// NG(string_url): 'u{i}'"},
+                    {"no": 1, "text": "const a = 1;"}]
+            C.append_feedback(p, rows, "string_url")
+        comments = [r for r in (p.get("feedback") or []) if r.get("no") is None]
+        self.assertEqual(len(comments), C.PENDING_FB_LINES)
+        self.assertTrue(any("x11" in (r.get("text") or "") for r in comments))
+        self.assertFalse(any("x0" in (r.get("text") or "") for r in comments))
+        before = list(comments)
+        C.append_feedback(p, [{"no": None, "text": "// 何も変わらんかった"}], "no_edit")
+        after = [r for r in (p.get("feedback") or []) if r.get("no") is None]
+        self.assertEqual([r["text"] for r in after], [r["text"] for r in before])
+
+    def test_pc_fix_prompt_fits_its_4k_slot_with_the_biggest_code(self):
+        code = Context().big_code()
+        p = C.new_piece("maru3")
+        p.update(goal="A city of many boxes", done_when="at least forty boxes in rows and a moving light",
+                 theme="City", code=code, turns=[])
+        rows = ([{"no": None, "text": f"// const s{i} = 'https://example.com/{i}.png';"} for i in range(10)]
+                + [{"no": None, "text": "// NG(string_url): 'https://example.com/x' ← URLは使えん"}]
+                + [{"no": 1, "text": "const mat = 1;"}])
+        C.append_feedback(p, rows, "string_url")
+        size = len(C.pc_fix_system()) + len(C.pc_fix_user(p, "NOTE: in the browser this code did NOT run: x. Fix that first."))
+        self.assertLess(size / 3 + C.PC_FIX_TOKENS, 3500, size)
+        self.assertIn("(... lines omitted ...)", C.pc_fix_user(p))
+        self.assertIn("https://example.com/9.png", C.pc_fix_user(p))
 
 
 class PastTitles(Env, unittest.TestCase):

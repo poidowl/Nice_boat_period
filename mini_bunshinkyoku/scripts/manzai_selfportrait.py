@@ -1854,8 +1854,9 @@ class LiveBoard:
                         f"{self._what(s)}.\n")
             elif s.kind == "coop":
                 head = (f"LIVE CODING (on the left of the screen, right now): Mac and PC are building ONE small three.js 3D scene TOGETHER, "
-                        f"{self._what(s)}. It is drawn live in the centre of the screen. PC reads the code, lists what is still "
-                        "missing and teases Mac's sloppy last edit; only Mac writes the code, answering PC and changing a little.\n")
+                        f"{self._what(s)}. It is drawn live in the centre of the screen. Mac always writes new code toward the goal. "
+                        "PC reads the code, lists what is still missing and teases Mac's sloppy last edit; "
+                        "when a previous edit was rejected, PC fixes those lines.\n")
             elif s.kind == "textshow":
                 head = (f"LIVE CODING (on the left of the screen, right now): {drawer} is writing "
                         f"{self._what(s)} line by line. Progress: {len(lines)} lines so far.\n")
@@ -1870,7 +1871,7 @@ class LiveBoard:
                          "or how close the total is; never claim the result before the screen shows it. "
                          "Talk like a person, not like code.")
             elif s.kind == "coop":
-                head += ("You are on the same team. PC only looks and gives an opinion; only Mac writes. "
+                head += ("You are on the same team. Mac writes new code; PC gives an opinion and fixes rejected lines. "
                          "React to a jab, a missing thing, Mac's reply, or the latest edit to the scene; tease the work, never the person. "
                          "Talk like a person, not like code.")
             elif s.kind == "kikaku":
