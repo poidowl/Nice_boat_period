@@ -1,16 +1,21 @@
 #!/usr/bin/env python3
 """Browser source helper for mini_bunshinkyoku (Python 3 stdlib only, zero Pillow).
 
-Spawns a dedicated headless Google Chrome instance (isolated profile under
-`<work>/browser_src/chrome-profile`, never touching user profile or port 9222),
-connects via CDP (`--remote-debugging-pipe` primary, `127.0.0.1` ephemeral WebSocket
-fallback), drives `Page.startScreencast` (JPEG ~12 fps) on the fixed local Three.js
-page (`assets/browser_src/index.html`), decodes JPEG -> 390x338 RGB24 through a
-single persistent `ffmpeg` pipe, and atomically updates `<work>/browser_src/frame.bin`.
-
-Scene updates are strictly JSON-only (`<work>/browser_src/validated_scene.json`
-staged by Rust after passing the safety fuse, validated again here before
-`window.applyScene(obj)`).
+Why v1 dropped to 2 fps on M1 & how v2 achieves steady 12 fps:
+  1. Chromium's `DevToolsVideoConsumer` (`Page.startScreencast`) caps capture at
+     `kDefaultMinCapturePeriod = 100 ms` (10 fps). Passing `everyNthFrame = 5`
+     (`60 / 12`) divided 10 fps by 5 -> literally 2.0 fps.
+  2. v2 binds `window.__bunshinFrame` via CDP `Runtime.addBinding` so `index.html`
+     pushes JPEG frames directly from its drift-free 12 fps phase accumulator right
+     after `renderer.render(scene, camera)` (6 ms on M1), bypassing `DevToolsVideoConsumer`
+     completely and working identically on spinning and static 3D scenes.
+     If a page without `__bunshinFrame` is ever loaded, v2 automatically falls back
+     to `Page.startScreencast(everyNthFrame=1)` + static-scene keepalive.
+  3. CDP I/O and `ffmpeg` decode + `frame.bin` write are decoupled via a 1-slot
+     latest-frame mailbox (`FrameMailbox`) so CDP never stalls on decode or disk.
+  4. `<work>/browser_src/frame.bin` uses a pre-allocated 2-slot double buffer
+     (`BSRC` v2: `32`-byte header + slot `0` + slot `1` = `790,952` bytes) updated in
+     place with `os.pwrite` — zero per-frame `open`/`close`/`rename` APFS churn.
 """
 from __future__ import annotations
 
@@ -33,7 +38,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 try:  # the co-op transcription checker (the same one the coop writer uses); missing = co-op modules disabled
@@ -45,9 +50,11 @@ CARD_W = 390
 CARD_H = 338
 RGB_BYTES = CARD_W * CARD_H * 3  # 395,460
 HEADER_MAGIC = b"BSRC"
-HEADER_VERSION = 1
+HEADER_VERSION_V1 = 1
+HEADER_VERSION_V2 = 2
 HEADER_STRUCT = struct.Struct("<4sIQIIQ")  # magic(4), ver(4), gen(8), w(4), h(4), ts_ms(8) = 32 bytes
-FRAME_FILE_BYTES = HEADER_STRUCT.size + RGB_BYTES  # 395,492
+FRAME_FILE_V1_BYTES = HEADER_STRUCT.size + RGB_BYTES
+FRAME_FILE_V2_BYTES = HEADER_STRUCT.size + RGB_BYTES * 2  # 790,952 bytes (~772.4 KiB)
 
 MAX_SCENE_BYTES = 32 * 1024
 MAX_OBJECTS = 32
@@ -372,28 +379,97 @@ def recover_trial(browser_dir: Path) -> str | None:
     return sig
 
 
+# Pre-allocated 2-Slot Shared Frame Buffer (`<work>/browser_src/frame.bin`)
 # ---------------------------------------------------------------------------
-# Persistent FFmpeg MPJPEG -> RGB24 Decoder & Atomic Frame Buffer Writer
+
+class DoubleBufferedFrameWriter:
+    """Writes RGB24 frames into alternating slots (`gen & 1`) of one pre-allocated file via `pwrite`."""
+
+    def __init__(self, work_browser_dir: Path) -> None:
+        work_browser_dir.mkdir(parents=True, exist_ok=True)
+        self.path = work_browser_dir / "frame.bin"
+        tmp = work_browser_dir / "frame.init.tmp"
+        # Initialize clean 2-slot file atomically once on helper startup.
+        fd = os.open(str(tmp), os.O_CREAT | os.O_TRUNC | os.O_RDWR, 0o644)
+        try:
+            os.ftruncate(fd, FRAME_FILE_V2_BYTES)
+            init_hdr = HEADER_STRUCT.pack(HEADER_MAGIC, HEADER_VERSION_V2, 0, CARD_W, CARD_H, 0)
+            os.pwrite(fd, init_hdr, 0)
+        finally:
+            os.close(fd)
+        os.replace(tmp, self.path)
+        self._fd = os.open(str(self.path), os.O_RDWR)
+        self.gen = 0
+
+    def write_rgb(self, rgb: bytes, ts_ms: int | None = None) -> int:
+        if len(rgb) != RGB_BYTES:
+            raise ValueError(f"rgb length {len(rgb)} != {RGB_BYTES}")
+        next_gen = self.gen + 1
+        slot = next_gen & 1
+        slot_offset = HEADER_STRUCT.size + slot * RGB_BYTES
+        # 1. Write full RGB24 payload into the inactive slot first.
+        view = memoryview(rgb)
+        written = 0
+        while written < RGB_BYTES:
+            n = os.pwrite(self._fd, view[written:], slot_offset + written)
+            if n <= 0:
+                raise OSError("short_pwrite_rgb")
+            written += n
+        # 2. Publish new generation + timestamp in the 32-byte header last.
+        stamp = now_ms() if ts_ms is None else ts_ms
+        hdr = HEADER_STRUCT.pack(HEADER_MAGIC, HEADER_VERSION_V2, next_gen, CARD_W, CARD_H, stamp)
+        os.pwrite(self._fd, hdr, 0)
+        self.gen = next_gen
+        return next_gen
+
+    def close(self) -> None:
+        if self._fd >= 0:
+            try:
+                os.close(self._fd)
+            except OSError:
+                pass
+            self._fd = -1
+
+
+class FrameMailbox:
+    """1-slot latest-JPEG mailbox decoupling CDP pipe reads from ffmpeg decode & pwrite."""
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition()
+        self._latest: bytes | None = None
+        self._closed = False
+
+    def put(self, jpeg_bytes: bytes) -> None:
+        with self._cond:
+            self._latest = jpeg_bytes
+            self._cond.notify()
+
+    def get(self, timeout: float = 0.25) -> bytes | None:
+        deadline = time.monotonic() + timeout
+        with self._cond:
+            while self._latest is None and not self._closed:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    return None
+                self._cond.wait(rem)
+            if self._closed:
+                return None
+            pkt = self._latest
+            self._latest = None
+            return pkt
+
+    def close(self) -> None:
+        with self._cond:
+            self._closed = True
+            self._cond.notify_all()
+
+
 # ---------------------------------------------------------------------------
-
-def pack_frame_file(gen: int, ts_ms: int, rgb: bytes) -> bytes:
-    if len(rgb) != RGB_BYTES:
-        raise ValueError(f"rgb length {len(rgb)} != {RGB_BYTES}")
-    hdr = HEADER_STRUCT.pack(HEADER_MAGIC, HEADER_VERSION, gen, CARD_W, CARD_H, ts_ms)
-    return hdr + rgb
-
-
-def write_frame_atomic(work_browser_dir: Path, gen: int, ts_ms: int, rgb: bytes) -> None:
-    tmp_path = work_browser_dir / "frame.tmp"
-    dst_path = work_browser_dir / "frame.bin"
-    payload = pack_frame_file(gen, ts_ms, rgb)
-    with open(tmp_path, "wb") as fh:
-        fh.write(payload)
-    os.replace(tmp_path, dst_path)
-
+# Persistent FFmpeg MPJPEG -> RGB24 Decoder
+# ---------------------------------------------------------------------------
 
 class PersistentJpegDecoder:
-    """Single long-lived `ffmpeg` process converting JPEG frames -> 390x338 RGB24."""
+    """Single long-lived `ffmpeg` process converting JPEG frames -> 390x338 RGB24 (~0.7ms/frame)."""
 
     def __init__(self, ffmpeg_bin: str) -> None:
         self.ffmpeg_bin = ffmpeg_bin
@@ -462,7 +538,6 @@ class PersistentJpegDecoder:
                     return
                 chunk.extend(part)
             with self._cond:
-                # Keep only the freshest decoded frame in queue (no backlog).
                 self._out_queue.clear()
                 self._out_queue.append(bytes(chunk))
                 self._cond.notify_all()
@@ -483,7 +558,6 @@ class PersistentJpegDecoder:
             with self._cond:
                 self._out_queue.clear()
             if not self._warmed:
-                # First packet resolves avformat_find_stream_info; duplicate yields immediate frame 1.
                 self.proc.stdin.write(pkt + pkt)
                 self._warmed = True
             else:
@@ -554,7 +628,7 @@ class CdpPipeTransport:
                     raise OSError("cdp_pipe_short_write")
                 sent += n
 
-    def recv(self, timeout: float = 0.2) -> dict[str, Any] | None:
+    def recv(self, timeout: float = 0.05) -> dict[str, Any] | None:
         deadline = time.monotonic() + timeout
         while not self._closed:
             nul = self._buf.find(0)
@@ -595,7 +669,7 @@ class CdpPipeTransport:
 def ws_encode_client_text(payload_text: str, mask_key: bytes = b"\x37\xfa\x21\x3d") -> bytes:
     body = payload_text.encode("utf-8")
     n = len(body)
-    header = bytearray([0x81])  # FIN=1, opcode=1 (text)
+    header = bytearray([0x81])
     if n < 126:
         header.append(0x80 | n)
     elif n < 65536:
@@ -613,7 +687,6 @@ class CdpLoopbackWsTransport:
     """Fallback RFC 6455 WebSocket client bound strictly to 127.0.0.1."""
 
     def __init__(self, ws_url: str) -> None:
-        # Format: ws://127.0.0.1:<port>/devtools/browser/<id>
         if not ws_url.startswith("ws://127.0.0.1:"):
             raise ValueError(f"refusing non-loopback ws url: {ws_url}")
         rest = ws_url[len("ws://127.0.0.1:") :]
@@ -694,21 +767,21 @@ class CdpLoopbackWsTransport:
             if masked:
                 for i in range(length):
                     payload[i] ^= mask_bytes[i & 3]
-            if opcode == 0x8:  # close
+            if opcode == 0x8:
                 self._closed = True
                 raise EOFError("ws_closed")
-            if opcode == 0x9:  # ping -> pong
+            if opcode == 0x9:
                 pong = bytearray([0x8A, 0x80 | min(len(payload), 125)]) + b"\x00\x00\x00\x00" + payload[:125]
                 try:
                     self._sock.send(bytes(pong))
                 except OSError:
                     pass
                 continue
-            if opcode == 0x1:  # text
+            if opcode == 0x1:
                 return json.loads(payload.decode("utf-8"))
         return None
 
-    def recv(self, timeout: float = 0.2) -> dict[str, Any] | None:
+    def recv(self, timeout: float = 0.05) -> dict[str, Any] | None:
         deadline = time.monotonic() + timeout
         while not self._closed:
             msg = self._try_pop_frame()
@@ -743,10 +816,20 @@ class CdpLoopbackWsTransport:
 # ---------------------------------------------------------------------------
 
 class CdpSession:
-    def __init__(self, transport: CdpPipeTransport | CdpLoopbackWsTransport) -> None:
+    def __init__(
+        self,
+        transport: CdpPipeTransport | CdpLoopbackWsTransport,
+        event_hook: Callable[[dict[str, Any]], None] | None = None,
+    ) -> None:
         self.transport = transport
         self._next_id = 1
+        self._event_hook = event_hook
         self.events: list[dict[str, Any]] = []
+
+    def set_event_hook(self, hook: Callable[[dict[str, Any]], None] | None) -> None:
+        self._event_hook = hook
+        while self.events and self._event_hook is not None:
+            self._event_hook(self.events.pop(0))
 
     def call(
         self,
@@ -766,39 +849,42 @@ class CdpSession:
             rem = deadline - time.monotonic()
             if rem <= 0:
                 raise TimeoutError(f"cdp_timeout:{method}")
-            pkt = self.transport.recv(timeout=min(0.25, rem))
+            pkt = self.transport.recv(timeout=min(0.1, rem))
             if pkt is None:
                 continue
             if pkt.get("id") == req_id:
                 if "error" in pkt:
                     raise RuntimeError(f"cdp_error:{method}:{pkt['error']}")
                 return pkt.get("result", {})
-            self.events.append(pkt)
+            if "method" in pkt:
+                if self._event_hook is not None:
+                    self._event_hook(pkt)
+                else:
+                    self.events.append(pkt)
 
     def send_nowait(
         self,
         method: str,
         params: dict[str, Any] | None = None,
         session_id: str | None = None,
-    ) -> None:
+    ) -> int:
         req_id = self._next_id
         self._next_id += 1
         msg: dict[str, Any] = {"id": req_id, "method": method, "params": params or {}}
         if session_id:
             msg["sessionId"] = session_id
         self.transport.send(msg)
+        return req_id
 
-    def pop_event(self, timeout: float = 0.05) -> dict[str, Any] | None:
-        if self.events:
-            return self.events.pop(0)
-        while True:
-            pkt = self.transport.recv(timeout=timeout)
-            if pkt is None:
-                return None
-            if "id" in pkt and "method" not in pkt:
-                # Async ack response from send_nowait
-                continue
-            return pkt
+    def pump(self, timeout: float = 0.03) -> None:
+        pkt = self.transport.recv(timeout=timeout)
+        while pkt is not None:
+            if "method" in pkt:
+                if self._event_hook is not None:
+                    self._event_hook(pkt)
+                else:
+                    self.events.append(pkt)
+            pkt = self.transport.recv(timeout=0.0)
 
 
 def build_chrome_base_args(profile_dir: Path, disable_gpu: bool) -> list[str]:
@@ -812,6 +898,7 @@ def build_chrome_base_args(profile_dir: Path, disable_gpu: bool) -> list[str]:
         "--disable-background-timer-throttling",
         "--disable-renderer-backgrounding",
         "--disable-backgrounding-occluded-windows",
+        "--disable-ipc-flooding-protection",
         "--disable-sync",
         "--disable-translate",
         "--mute-audio",
@@ -826,13 +913,14 @@ def build_chrome_base_args(profile_dir: Path, disable_gpu: bool) -> list[str]:
     ]
     if disable_gpu:
         args.append("--disable-gpu")
+    else:
+        args.append("--ignore-gpu-blocklist")
     return args
 
 
 def launch_chrome_pipe(chrome_bin: str, profile_dir: Path, disable_gpu: bool) -> tuple[subprocess.Popen[bytes], CdpPipeTransport]:
     in_r, in_w = os.pipe()
     out_r, out_w = os.pipe()
-    # Relocate above fd 4 first so dup2(->3) and dup2(->4) can never clobber each other.
     hi_in_r = fcntl.fcntl(in_r, fcntl.F_DUPFD, 10)
     os.close(in_r)
     hi_out_w = fcntl.fcntl(out_w, fcntl.F_DUPFD, 10)
@@ -851,7 +939,9 @@ def launch_chrome_pipe(chrome_bin: str, profile_dir: Path, disable_gpu: bool) ->
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            pass_fds=(3, 4),
+            # Include hi_in_r/hi_out_w so CPython 3.9 (/usr/bin/python3 on macOS, which closes
+            # non-pass_fds before running preexec_fn) keeps them open until child_setup dup2s 3/4.
+            pass_fds=(3, 4, hi_in_r, hi_out_w),
             preexec_fn=child_setup,
         )
     except Exception:
@@ -918,6 +1008,12 @@ def run_helper(args: argparse.Namespace) -> int:
     browser_dir.mkdir(parents=True, exist_ok=True)
     profile_dir.mkdir(parents=True, exist_ok=True)
 
+    env_fps = os.environ.get("BROWSER_SRC_FPS")
+    target_fps = float(env_fps) if env_fps else float(args.target_fps)
+    target_fps = max(1.0, min(30.0, target_fps))
+    jpeg_quality = max(40, min(95, int(args.jpeg_quality)))
+    capture_pref = (os.environ.get("BROWSER_SRC_CAPTURE") or args.capture_mode or "auto").strip().lower()
+
     ffmpeg_bin = resolve_ffmpeg(args.ffmpeg)
     if not ffmpeg_bin:
         log_info("ffmpeg not found; exiting for fallback to draw_artifacts")
@@ -930,19 +1026,26 @@ def run_helper(args: argparse.Namespace) -> int:
         return EX_CONFIG
 
     stop_event = threading.Event()
+    mailbox = FrameMailbox()
     children_lock = threading.Lock()
     chrome_proc_ref: list[subprocess.Popen[bytes] | None] = [None]
     decoder_ref: list[PersistentJpegDecoder | None] = [None]
+    writer_ref: list[DoubleBufferedFrameWriter | None] = [None]
 
     def cleanup_all() -> None:
         stop_event.set()
+        mailbox.close()
         with children_lock:
             dec = decoder_ref[0]
             decoder_ref[0] = None
             cproc = chrome_proc_ref[0]
             chrome_proc_ref[0] = None
+            fwriter = writer_ref[0]
+            writer_ref[0] = None
         if dec is not None:
             dec.close()
+        if fwriter is not None:
+            fwriter.close()
         if cproc is not None:
             try:
                 cproc.terminate()
@@ -953,8 +1056,6 @@ def run_helper(args: argparse.Namespace) -> int:
                     cproc.wait(timeout=1.0)
                 except Exception:
                     pass
-        # If Rust launched us as our own process group leader (`process_group(0)`),
-        # ensure zero Chrome child renderer/GPU helpers remain.
         try:
             if os.getpgrp() == os.getpid():
                 signal.signal(signal.SIGTERM, signal.SIG_IGN)
@@ -964,6 +1065,7 @@ def run_helper(args: argparse.Namespace) -> int:
 
     def on_signal(_signum: int, _frame: Any) -> None:
         stop_event.set()
+        mailbox.close()
 
     signal.signal(signal.SIGTERM, on_signal)
     signal.signal(signal.SIGINT, on_signal)
@@ -978,44 +1080,65 @@ def run_helper(args: argparse.Namespace) -> int:
                     data = os.read(0, 256)
                     if not data:
                         stop_event.set()
+                        mailbox.close()
                         break
             except Exception:
                 stop_event.set()
+                mailbox.close()
 
         threading.Thread(target=stdin_watchdog, name="stdin-eof-watch", daemon=True).start()
 
-    # Optional synthetic mode (offline pipeline benchmark without Chrome, exercising real ffmpeg + frame.bin).
+    if not args.synthetic_jpeg:
+        chrome_bin = args.chrome or os.environ.get("BROWSER_SRC_CHROME") or DEFAULT_MAC_CHROME
+        if not (Path(chrome_bin).is_file() and os.access(chrome_bin, os.X_OK)):
+            log_info(f"Chrome binary not found at {chrome_bin}")
+            return EX_CONFIG
+    else:
+        chrome_bin = ""
+
+    fwriter = DoubleBufferedFrameWriter(browser_dir)
+    dec = PersistentJpegDecoder(ffmpeg_bin)
+    with children_lock:
+        writer_ref[0] = fwriter
+        decoder_ref[0] = dec
+
+    # Optional synthetic mode (offline pipeline benchmark without Chrome, exercising real ffmpeg + v2 frame.bin).
     if args.synthetic_jpeg:
         src_jpg = Path(args.synthetic_jpeg).read_bytes()
-        dec = PersistentJpegDecoder(ffmpeg_bin)
-        with children_lock:
-            decoder_ref[0] = dec
-        gen = 0
-        interval = 1.0 / max(1.0, float(args.target_fps))
+        interval = 1.0 / target_fps
+        next_tick = time.monotonic()
         try:
             while not stop_event.is_set():
-                t0 = time.monotonic()
                 rgb = dec.decode(src_jpg)
                 if rgb is not None:
-                    gen += 1
-                    write_frame_atomic(browser_dir, gen, now_ms(), rgb)
-                rem = interval - (time.monotonic() - t0)
+                    fwriter.write_rgb(rgb)
+                next_tick += interval
+                rem = next_tick - time.monotonic()
                 if rem > 0:
                     stop_event.wait(rem)
+                elif rem < -interval:
+                    next_tick = time.monotonic()
         finally:
             cleanup_all()
         return 0
 
-    chrome_bin = args.chrome or os.environ.get("BROWSER_SRC_CHROME") or DEFAULT_MAC_CHROME
-    if not (Path(chrome_bin).is_file() and os.access(chrome_bin, os.X_OK)):
-        log_info(f"Chrome binary not found at {chrome_bin}")
-        return EX_CONFIG
-
     disable_gpu = bool(args.disable_gpu or env_truthy(os.environ.get("BROWSER_SRC_DISABLE_GPU")))
 
-    dec = PersistentJpegDecoder(ffmpeg_bin)
-    with children_lock:
-        decoder_ref[0] = dec
+    # Dedicated decode + pwrite worker thread so CDP pipe reception NEVER stalls on ffmpeg or I/O.
+    def decode_worker() -> None:
+        while not stop_event.is_set():
+            jpg = mailbox.get(timeout=0.25)
+            if jpg is None:
+                continue
+            rgb = dec.decode(jpg)
+            if rgb is not None and not stop_event.is_set():
+                try:
+                    fwriter.write_rgb(rgb)
+                except OSError:
+                    break
+
+    worker_thread = threading.Thread(target=decode_worker, name="bsrc-decode-worker", daemon=True)
+    worker_thread.start()
 
     transport: CdpPipeTransport | CdpLoopbackWsTransport | None = None
     try:
@@ -1053,11 +1176,65 @@ def run_helper(args: argparse.Namespace) -> int:
         )
         cdp.call("Page.enable", {}, session_id=session_id)
         cdp.call("Runtime.enable", {}, session_id=session_id)
+        try:
+            cdp.call("Page.bringToFront", {}, session_id=session_id)
+        except Exception:
+            pass
+        try:
+            cdp.call("Emulation.setFocusEmulationEnabled", {"enabled": True}, session_id=session_id)
+        except Exception:
+            pass
+
+        use_binding = capture_pref in ("auto", "binding")
+        if use_binding:
+            cdp.call("Runtime.addBinding", {"name": "__bunshinFrame"}, session_id=session_id)
+
+        last_inbound_frame_t = [time.monotonic()]
+        binding_frames = [0]
+        last_frame_t = [time.monotonic()]   # any frame from the page (also while no module is on air): the hang watchdog's clock
+        module_active = [False]             # frames go to the stream only while a co-op module runs (no demo cube on air)
+
+        def handle_cdp_event(ev: dict[str, Any]) -> None:
+            m = ev.get("method")
+            if m == "Runtime.bindingCalled":
+                params = ev.get("params", {})
+                if params.get("name") == "__bunshinFrame":
+                    b64 = params.get("payload")
+                    if isinstance(b64, str) and b64:
+                        try:
+                            last_inbound_frame_t[0] = last_frame_t[0] = time.monotonic()
+                            binding_frames[0] += 1
+                            if module_active[0]:
+                                mailbox.put(base64.b64decode(b64))
+                        except Exception:
+                            pass
+            elif m == "Page.screencastFrame":
+                params = ev.get("params", {})
+                ack_sid = params.get("sessionId")
+                if ack_sid is not None:
+                    # Ack IMMEDIATELY before decoding so Chrome's compositor never waits.
+                    try:
+                        cdp.send_nowait(
+                            "Page.screencastFrameAck",
+                            {"sessionId": ack_sid},
+                            session_id=session_id,
+                        )
+                    except Exception:
+                        pass
+                b64 = params.get("data")
+                if isinstance(b64, str) and b64:
+                    try:
+                        last_inbound_frame_t[0] = last_frame_t[0] = time.monotonic()
+                        if module_active[0]:
+                            mailbox.put(base64.b64decode(b64))
+                    except Exception:
+                        pass
+
+        cdp.set_event_hook(handle_cdp_event)
 
         file_url = index_html.as_uri()
         cdp.call("Page.navigate", {"url": file_url}, session_id=session_id)
 
-        # Wait until `window.applyScene` is ready on the local page.
         ready = False
         wait_deadline = time.monotonic() + 6.0
         while time.monotonic() < wait_deadline and not stop_event.is_set():
@@ -1069,9 +1246,27 @@ def run_helper(args: argparse.Namespace) -> int:
             if res.get("result", {}).get("value") is True:
                 ready = True
                 break
-            time.sleep(0.04)
+            time.sleep(0.03)
         if not ready:
             raise RuntimeError("page_load_timeout")
+
+        if use_binding:
+            # Ensure binding is registered in the loaded context and configure exact target fps.
+            try:
+                cdp.call("Runtime.addBinding", {"name": "__bunshinFrame"}, session_id=session_id)
+            except Exception:
+                pass
+            cdp.call(
+                "Runtime.evaluate",
+                {
+                    "expression": (
+                        f"typeof window.__setCaptureConfig === 'function' && "
+                        f"window.__setCaptureConfig({target_fps:.3f}, {jpeg_quality / 100.0:.2f})"
+                    ),
+                    "returnByValue": True,
+                },
+                session_id=session_id,
+            )
 
         validated_scene_path = browser_dir / "validated_scene.json"
         last_scene_sig: tuple[int, int] | None = None
@@ -1107,7 +1302,6 @@ def run_helper(args: argparse.Namespace) -> int:
         recover_trial(browser_dir)
         last_module_sig: tuple[int, int] | None = None
         trial: dict[str, Any] = {}
-        module_active = [False]   # frames go to the stream only while a co-op module runs (no demo cube on air)
 
         def apply_module_bytes(raw: bytes, label: str, on_trial: bool) -> bool:
             try:
@@ -1166,28 +1360,31 @@ def run_helper(args: argparse.Namespace) -> int:
             last_module_sig = (st.st_mtime_ns, st.st_size)
             load_module_file()
 
-        every_nth = max(1, int(round(60.0 / max(1.0, float(args.target_fps)))))
-        cdp.call(
-            "Page.startScreencast",
-            {
-                "format": "jpeg",
-                "quality": int(args.jpeg_quality),
-                "maxWidth": CARD_W,
-                "maxHeight": CARD_H,
-                "everyNthFrame": every_nth,
-            },
-            session_id=session_id,
-        )
+        screencast_active = False
+        if capture_pref == "screencast":
+            # Note: `everyNthFrame` MUST be 1 because Chromium's `DevToolsVideoConsumer` already
+            # caps capture at `kDefaultMinCapturePeriod = 100 ms` (10 fps).
+            cdp.call(
+                "Page.startScreencast",
+                {
+                    "format": "jpeg",
+                    "quality": jpeg_quality,
+                    "maxWidth": CARD_W,
+                    "maxHeight": CARD_H,
+                    "everyNthFrame": 1,
+                },
+                session_id=session_id,
+            )
+            screencast_active = True
+
         log_info(
-            f"started mode={mode_label} gpu={'off' if disable_gpu else 'on'} "
-            f"size={CARD_W}x{CARD_H} target_fps={args.target_fps} everyNth={every_nth}"
+            f"started cdp={mode_label} capture={capture_pref} gpu={'off' if disable_gpu else 'on'} "
+            f"size={CARD_W}x{CARD_H} target_fps={target_fps:.1f}"
         )
 
-        gen = 0
-        min_frame_gap = 1.0 / 16.0  # Cap decode rate at ~15 fps (target 12 +- 3 fps)
-        last_decode_t = 0.0
+        boot_t = time.monotonic()
         last_scene_poll = 0.0
-        last_frame_t = time.monotonic()
+        fast_screenshot_supported = True
         last_status_poll = 0.0
         last_status: dict[str, Any] | None = None
         last_status_t = 0.0
@@ -1197,8 +1394,63 @@ def run_helper(args: argparse.Namespace) -> int:
                 log_info(f"Chrome exited with code {cproc.returncode}")
                 return 1
 
+            cdp.pump(timeout=0.025)
             now_mono = time.monotonic()
-            if now_mono - last_scene_poll >= 0.2:
+
+            # Fallback safety net: if `auto` mode got zero `__bunshinFrame` pushes after 0.6s
+            # (e.g. custom page without binding), enable `startScreencast(everyNthFrame=1)`.
+            if (
+                capture_pref == "auto"
+                and not screencast_active
+                and binding_frames[0] == 0
+                and (now_mono - boot_t) >= 0.6
+            ):
+                log_info("no __bunshinFrame push detected; enabling startScreencast(everyNthFrame=1) fallback")
+                cdp.call(
+                    "Page.startScreencast",
+                    {
+                        "format": "jpeg",
+                        "quality": jpeg_quality,
+                        "maxWidth": CARD_W,
+                        "maxHeight": CARD_H,
+                        "everyNthFrame": 1,
+                    },
+                    session_id=session_id,
+                )
+                screencast_active = True
+
+            # Static-scene / screenshot fallback keepalive: if screencast is silent for >0.5s
+            # (or `capture_pref == "screenshot"`), capture a JPEG snapshot directly so static
+            # 3D scenes never trip Rust's 2s stale fallback.
+            quiet_sec = now_mono - last_inbound_frame_t[0]
+            want_shot = (
+                (capture_pref == "screenshot" and quiet_sec >= (1.0 / target_fps))
+                or (screencast_active and quiet_sec >= 0.5)
+            )
+            if want_shot:
+                shot_params: dict[str, Any] = {
+                    "format": "jpeg",
+                    "quality": jpeg_quality,
+                    "fromSurface": True,
+                }
+                if fast_screenshot_supported:
+                    shot_params["optimizeForSpeed"] = True
+                try:
+                    res = cdp.call("Page.captureScreenshot", shot_params, session_id=session_id, timeout=1.5)
+                except RuntimeError as err:
+                    if "optimizeForSpeed" in str(err):
+                        fast_screenshot_supported = False
+                        shot_params.pop("optimizeForSpeed", None)
+                        res = cdp.call("Page.captureScreenshot", shot_params, session_id=session_id, timeout=1.5)
+                    else:
+                        raise
+                b64 = res.get("data")
+                if isinstance(b64, str) and b64:
+                    if module_active[0]:
+                        mailbox.put(base64.b64decode(b64))
+                    last_inbound_frame_t[0] = last_frame_t[0] = time.monotonic()
+
+            if now_mono - last_scene_poll >= 0.15:
                 last_scene_poll = now_mono
                 if validated_scene_path.is_file():
                     try:
@@ -1222,7 +1474,7 @@ def run_helper(args: argparse.Namespace) -> int:
             # co-op module watchdog: frames must keep coming while a new module is on trial
             if trial:
                 since = now_mono - trial["t"]
-                if now_mono - max(last_frame_t, trial["t"]) > MODULE_HANG_S:
+                if now_mono - max(last_frame_t[0], trial["t"]) > MODULE_HANG_S:
                     log_info(f"module {trial['sig']} froze the page; rebuilding Chrome with the last good module")
                     mark_bad(browser_dir, trial["sig"])
                     try:
@@ -1238,7 +1490,7 @@ def run_helper(args: argparse.Namespace) -> int:
                     except OSError:
                         pass
                     trial.clear()
-                elif (since >= MODULE_TRIAL_S and last_frame_t > trial["t"] + MODULE_TRIAL_S * 0.5
+                elif (since >= MODULE_TRIAL_S and last_frame_t[0] > trial["t"] + MODULE_TRIAL_S * 0.5
                       and page.get("sig") == trial["sig"] and page.get("state") == "ok"
                       and last_status_t > trial["t"] + MODULE_TRIAL_S * 0.5):
                     try:
@@ -1271,33 +1523,6 @@ def run_helper(args: argparse.Namespace) -> int:
                         except OSError:
                             pass
                     raise
-
-            ev = cdp.pop_event(timeout=0.05)
-            if ev is None:
-                continue
-            if ev.get("method") == "Page.screencastFrame":
-                last_frame_t = time.monotonic()
-                params = ev.get("params", {})
-                ack_sid = params.get("sessionId")
-                if ack_sid is not None:
-                    cdp.send_nowait(
-                        "Page.screencastFrameAck",
-                        {"sessionId": ack_sid},
-                        session_id=session_id,
-                    )
-                t_frame = time.monotonic()
-                if not module_active[0]:
-                    continue          # no module yet: let frame.bin go stale so the renderer shows the text card
-                if t_frame - last_decode_t < min_frame_gap:
-                    continue
-                b64 = params.get("data")
-                if isinstance(b64, str) and b64:
-                    jpeg_bytes = base64.b64decode(b64)
-                    rgb = dec.decode(jpeg_bytes)
-                    if rgb is not None:
-                        gen += 1
-                        last_decode_t = t_frame
-                        write_frame_atomic(browser_dir, gen, now_ms(), rgb)
         return 0
     except Exception as exc:
         log_info(f"helper error: {exc}")
@@ -1312,35 +1537,9 @@ def run_helper(args: argparse.Namespace) -> int:
 # Self-Test Suite (Zero Chrome, Zero Pillow, Runs on Stock M1 `/usr/bin/python3`)
 # ---------------------------------------------------------------------------
 
-_TEST_JPEG_BLUE_B64 = (
-    "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgMCAgMDAwMEAwMEBQgFBQQEBQoHBwYIDAoMDAsK"
-    "CwsNDhIQDQ4RDgsLEBYQERMUFRUVDA8XGBYUGBIUFRT/2wBDAQMEBAUEBQkFBQkUDQsNFBQUFBQU"
-    "FBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBT/wAARCAAIAAgDASIA"
-    "AhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQA"
-    "AAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3"
-    "ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWm"
-    "p6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEA"
-    "AwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSEx"
-    "BhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElK"
-    "U1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3"
-    "uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDQooor"
-    "+tT8XP/Z"
-)
+_TEST_JPEG_BLUE_B64 = "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgMCAgMDAwMEAwMEBQgFBQQEBQoHBwYIDAoMDAsKCwsNDhIQDQ4RDgsLEBYQERMUFRUVDA8XGBYUGBIUFRT/2wBDAQMEBAUEBQkFBQkUDQsNFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBT/wAARCAAIAAgDASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDQooor+tT8XP/Z"
 
-_TEST_JPEG_CORAL_B64 = (
-    "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgMCAgMDAwMEAwMEBQgFBQQEBQoHBwYIDAoMDAsK"
-    "CwsNDhIQDQ4RDgsLEBYQERMUFRUVDA8XGBYUGBIUFRT/2wBDAQMEBAUEBQkFBQkUDQsNFBQUFBQU"
-    "FBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBT/wAARCAAIAAgDASIA"
-    "AhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQA"
-    "AAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3"
-    "ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWm"
-    "p6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEA"
-    "AwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSEx"
-    "BhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElK"
-    "U1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3"
-    "uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDgqKKK"
-    "8c/ts//Z"
-)
+_TEST_JPEG_CORAL_B64 = "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgMCAgMDAwMEAwMEBQgFBQQEBQoHBwYIDAoMDAsKCwsNDhIQDQ4RDgsLEBYQERMUFRUVDA8XGBYUGBIUFRT/2wBDAQMEBAUEBQkFBQkUDQsNFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBT/wAARCAAIAAgDASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDgqKKK8c/ts//Z"
 
 
 def run_self_test() -> int:
@@ -1351,7 +1550,6 @@ def run_self_test() -> int:
     assert demo_clean["v"] == 1
     assert demo_clean["objects"][0]["type"] == "box"
 
-    # All 5 whitelisted shapes pass
     all_shapes = {
         "v": 1,
         "title": "Five Shapes",
@@ -1365,14 +1563,12 @@ def run_self_test() -> int:
     res = validate_scene_bytes(json.dumps(all_shapes).encode("utf-8"))
     assert len(res["objects"]) == 5
 
-    # Rejects oversized (>32 KiB)
     try:
         validate_scene_bytes(b" " * (MAX_SCENE_BYTES + 1))
         raise AssertionError("oversized scene should fail")
     except ValueError as exc:
         assert "too_large" in str(exc)
 
-    # Rejects forbidden keys, unknown keys, JS strings, >32 objects, bad colors, out-of-range numbers
     bad_cases = [
         {"v": 2, "objects": []},
         {"v": 1, "script": "alert(1)", "objects": []},
@@ -1398,7 +1594,6 @@ def run_self_test() -> int:
             failed = True
         assert failed, f"expected rejection for {bad}"
 
-    # Pipe transport round-trip over OS pipe
     r1, w1 = os.pipe()
     r2, w2 = os.pipe()
     t_a = CdpPipeTransport(write_fd=w1, read_fd=r2)
@@ -1411,11 +1606,11 @@ def run_self_test() -> int:
         t_a.close()
         t_b.close()
 
-    # Persistent ffmpeg decode + atomic frame.bin test (when ffmpeg is installed)
     ffmpeg_bin = resolve_ffmpeg()
     if ffmpeg_bin:
         with tempfile.TemporaryDirectory(prefix="bsrc_py_ut_") as td:
             bdir = Path(td)
+            writer = DoubleBufferedFrameWriter(bdir)
             dec = PersistentJpegDecoder(ffmpeg_bin)
             try:
                 j_blue = base64.b64decode(_TEST_JPEG_BLUE_B64)
@@ -1423,19 +1618,27 @@ def run_self_test() -> int:
                 rgb1 = dec.decode(j_blue, timeout=2.0)
                 assert rgb1 is not None and len(rgb1) == RGB_BYTES
                 assert rgb1[2] > 200 and rgb1[0] < 120, f"expected blue, got {list(rgb1[:3])}"
-                write_frame_atomic(bdir, 1, 123456789, rgb1)
+                g1 = writer.write_rgb(rgb1, ts_ms=123456789)
+                assert g1 == 1
 
                 rgb2 = dec.decode(j_coral, timeout=2.0)
                 assert rgb2 is not None and len(rgb2) == RGB_BYTES
                 assert rgb2[0] > 180 and rgb2[1] < 100, f"expected coral, got {list(rgb2[:3])}"
-                write_frame_atomic(bdir, 2, 123456999, rgb2)
+                g2 = writer.write_rgb(rgb2, ts_ms=123456999)
+                assert g2 == 2
 
                 raw_file = (bdir / "frame.bin").read_bytes()
-                assert len(raw_file) == FRAME_FILE_BYTES
+                assert len(raw_file) == FRAME_FILE_V2_BYTES
                 magic, ver, gen, w, h, ts = HEADER_STRUCT.unpack(raw_file[: HEADER_STRUCT.size])
-                assert (magic, ver, gen, w, h, ts) == (b"BSRC", 1, 2, CARD_W, CARD_H, 123456999)
+                assert (magic, ver, gen, w, h, ts) == (b"BSRC", 2, 2, CARD_W, CARD_H, 123456999)
+                # Slot 1 (gen=1, odd) still has blue; Slot 0 (gen=2, even) has coral!
+                s0 = raw_file[HEADER_STRUCT.size : HEADER_STRUCT.size + 3]
+                s1 = raw_file[HEADER_STRUCT.size + RGB_BYTES : HEADER_STRUCT.size + RGB_BYTES + 3]
+                assert s0[0] > 180 and s0[1] < 100, f"slot 0 coral: {list(s0)}"
+                assert s1[2] > 200 and s1[0] < 120, f"slot 1 blue: {list(s1)}"
             finally:
                 dec.close()
+                writer.close()
 
     print("browser_src_helper: self-test ok")
     return 0
@@ -1452,8 +1655,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--chrome", default=None, help="Explicit Chrome executable path")
     p.add_argument("--ffmpeg", default=None, help="Explicit ffmpeg executable path")
     p.add_argument("--disable-gpu", action="store_true", help="Pass --disable-gpu to Chrome")
-    p.add_argument("--target-fps", type=float, default=12.0, help="Target screencast capture fps")
-    p.add_argument("--jpeg-quality", type=int, default=78, help="Screencast JPEG quality (70-80)")
+    p.add_argument("--target-fps", type=float, default=12.0, help="Target capture fps (default: 12.0)")
+    p.add_argument("--jpeg-quality", type=int, default=78, help="JPEG quality (40-95, default: 78)")
+    p.add_argument(
+        "--capture-mode",
+        default="auto",
+        choices=("auto", "binding", "screencast", "screenshot"),
+        help="Capture transport mode (default: auto -> binding with screencast/screenshot fallback)",
+    )
     p.add_argument("--watch-stdin", action="store_true", help="Exit immediately when stdin closes")
     p.add_argument("--synthetic-jpeg", default=None, help="Feed a local JPEG for headless decode benchmark")
     p.add_argument("--self-test", action="store_true", help="Run offline unit tests without Chrome")

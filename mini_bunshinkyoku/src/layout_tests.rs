@@ -39,8 +39,21 @@ fn caption_sits_78px_above_the_box_like_today() {
 }
 
 #[test]
-fn hidden_y_puts_the_caption_below_the_frame() {
-    assert!(caption_y(mc_hidden_y()) >= HEIGHT as i32);
+fn hidden_x_puts_the_mc_beyond_the_right_edge_and_her_height_never_changes() {
+    // P 12/5 21:52: 上下でなく右ハケ、右からの入り.
+    let (hx, hy) = mc_box_at(0.0);
+    assert_eq!(hx, mc_hidden_x());
+    assert!(hx >= WIDTH as i32, "hidden = the box starts at the right edge of the frame");
+    let (px_, py_) = mc_park();
+    assert_eq!(mc_box_at(1.0), (px_, py_));
+    let mut last_x = i32::MAX;
+    for i in 0..=20 {
+        let (x, y) = mc_box_at(i as f32 / 20.0);
+        assert_eq!(y, py_, "no vertical motion at visual {i}/20");
+        assert!(x <= last_x, "slides only leftwards while coming in");
+        last_x = x;
+    }
+    assert!(HEIGHT as i32 > py_ && caption_y(py_) > 0, "caption keeps its height too");
 }
 
 #[test]
@@ -161,14 +174,14 @@ fn new_layout_moves_the_figures_and_hides_the_mc_when_silent() {
 }
 
 #[test]
-fn mc_rises_in_the_right_column_on_her_own_line_and_leaves_subtitles_clear() {
+fn mc_slides_in_from_the_right_on_her_own_line_and_leaves_subtitles_clear() {
     let mut w = StageWorld::new();
     w.enable_rust_nukumi();
     w.set_layout_on_for_test(true);
     let up = render(&mut w, crate::roles::MC_NAME, 1..20, true);
     assert!((w.mc_popup.visual() - 1.0).abs() < 1e-3, "up after the rise, vis={}", w.mc_popup.visual());
     let (bx, by) = mc_box_at(w.mc_popup.visual());
-    assert_eq!(by, mc_park().1);
+    assert_eq!((bx, by), mc_park());
     // The caption travels with her.
     assert_eq!(caption_y(by), by - 78);
     // Japanese subtitle card (y 526, centre) is still the dark card, drawn on top of her.
@@ -605,6 +618,89 @@ fn beep_scanbars_sit_on_the_right_studio_and_spare_the_centre_and_m1_status() {
 
 
 #[test]
+fn mc_comes_in_from_the_right_and_leaves_to_the_right_with_no_vertical_motion() {
+    let mut w = StageWorld::new();
+    w.enable_rust_nukumi();
+    w.set_layout_on_for_test(true);
+    let spans = [span(0, 60_000, "a", 1.0)];
+    let mut buf = vec![0u8; FRAME_BYTES];
+    let mut xs: Vec<i32> = Vec::new();
+    let mut ys: Vec<i32> = Vec::new();
+    let mut frame_mid_in: Option<(i32, Vec<u8>)> = None;
+    let cue = crate::stage::SceneCue::default();
+    // MC speaks for 20 frames (the slide-in takes ~11), then a Mac line for 50 frames (1 s hold + ~11 out).
+    for f in 1..71u64 {
+        let mc = f <= 20;
+        w.set_lip(Some((Arc::new(spans.to_vec()), (f as u32) * 33)));
+        let who = if mc { crate::roles::MC_NAME } else { "ぬくみ" };
+        w.step_and_render(&mut buf, AirState::Live, f, who, 0.7, &cue, None, crate::stage::OTHER_LINE_BRAIN);
+        let (bx, by) = mc_box_at(w.mc_popup.visual());
+        xs.push(bx);
+        ys.push(by);
+        let v = w.mc_popup.visual();
+        if mc && frame_mid_in.is_none() && v > 0.3 && v < 0.8 {
+            frame_mid_in = Some((bx, buf.clone()));
+        }
+    }
+    assert!(ys.iter().all(|&y| y == mc_park().1), "her height never changes: {ys:?}");
+    // In: strictly leftwards until parked.  Out: strictly rightwards until she is beyond the edge.
+    let park_x = mc_park().0;
+    let first_parked = xs.iter().position(|&x| x == park_x).expect("she parks");
+    assert!(xs[..first_parked].windows(2).all(|p| p[1] <= p[0]), "slides in leftwards: {:?}", &xs[..first_parked]);
+    let last_parked = xs.iter().rposition(|&x| x == park_x).unwrap();
+    assert!(xs[last_parked..].windows(2).all(|p| p[1] >= p[0]), "slides out rightwards");
+    assert_eq!(*xs.last().unwrap(), mc_hidden_x(), "gone beyond the right edge at the end: {xs:?}");
+    assert!(w.mc_popup.hidden());
+    // Mid-slide frame: she is partly in the column and her ink is at her box (x between the parked and hidden spots).
+    let (bx, frame) = frame_mid_in.expect("a mid-slide frame");
+    assert!(bx > park_x && bx < mc_hidden_x(), "mid-slide x {bx}");
+    let (_, by) = mc_box_at(0.5);
+    let ink = px(&frame, (bx + 20).min(WIDTH as i32 - 2), by + 90);
+    assert!(ink != [14, 16, 26] && ink != [8, 10, 18], "MC ink while sliding, got {ink:?}");
+    // The centre column never holds her.
+    assert_eq!(px(&frame, CROP_CENTRE_X, by + 90), [14, 16, 26]);
+}
+
+/// Preview of the slide: `MC_POPUP_PREVIEW_DIR=... cargo test --lib -- --ignored dump_mc_slide_preview`.
+#[test]
+#[ignore]
+fn dump_mc_slide_preview() {
+    let Ok(dir) = std::env::var("MC_POPUP_PREVIEW_DIR") else { return };
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut w = StageWorld::new();
+    w.enable_rust_nukumi();
+    w.set_layout_on_for_test(true);
+    let spans = [span(0, 60_000, "a", 1.0)];
+    let cue = crate::stage::SceneCue::default();
+    let mut buf = vec![0u8; FRAME_BYTES];
+    let mut saved_in = false;
+    let mut saved_out = false;
+    for f in 1..80u64 {
+        let mc = f <= 20;
+        w.set_lip(Some((Arc::new(spans.to_vec()), (f as u32) * 33)));
+        let who = if mc { crate::roles::MC_NAME } else { "ぬくみ" };
+        w.step_and_render(&mut buf, AirState::Live, f, who, 0.7, &cue, None, crate::stage::OTHER_LINE_BRAIN);
+        let v = w.mc_popup.visual();
+        let name = if mc && !saved_in && v > 0.3 && v < 0.7 {
+            saved_in = true;
+            Some("mc_slide_in")
+        } else if !mc && !saved_out && v < 0.7 && v > 0.3 && w.mc_popup.progress < 0.9 && !w.mc_popup.rising {
+            saved_out = true;
+            Some("mc_slide_out")
+        } else if f == 19 {
+            Some("mc_parked")
+        } else {
+            None
+        };
+        if let Some(n) = name {
+            let mut o = format!("P6\n{WIDTH} {HEIGHT}\n255\n").into_bytes();
+            o.extend_from_slice(&buf);
+            std::fs::write(format!("{dir}/{n}.ppm"), o).unwrap();
+        }
+    }
+}
+
+#[test]
 fn mc_is_clipped_to_the_right_column_and_spec_labels_are_drawn() {
     let mut w = StageWorld::new();
     w.enable_rust_nukumi();
@@ -612,8 +708,10 @@ fn mc_is_clipped_to_the_right_column_and_spec_labels_are_drawn() {
     let up = render(&mut w, crate::roles::MC_NAME, 1..30, true);
     let (bx, by) = mc_box_at(1.0);
     let (x0, x1) = mc_clip();
-    assert_eq!((x0, x1), (STUDIO_X0, STUDIO_X1));
-    assert!(bx >= x0 && bx + (crate::rust_nukumi::SPRITE_W as f32 * MC_SCALE).round() as i32 <= x1);
+    // The figure may slide over the frame's right margin (she comes in from the very edge); she parks inside the column.
+    assert_eq!((x0, x1), (STUDIO_X0, WIDTH as i32));
+    assert_eq!(caption_clip(), (STUDIO_X0, STUDIO_X1));
+    assert!(bx >= x0 && bx + (crate::rust_nukumi::SPRITE_W as f32 * MC_SCALE).round() as i32 <= STUDIO_X1);
     // The centre column where she used to park holds no MC ink (gallery colour at her old spot).
     assert_eq!(px(&up, CROP_CENTRE_X, by + 90), [14, 16, 26], "centre stays the gallery");
     // The spec strings are exactly what P asked for.

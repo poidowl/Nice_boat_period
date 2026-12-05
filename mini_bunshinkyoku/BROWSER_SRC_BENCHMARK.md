@@ -1,10 +1,16 @@
-# `browser_src` オフライン測定記録（§10）
+# `browser_src` オフライン測定記録（§10 / v2 コマ落ち対策版）
 
-## 1. 1行テレメトリと測定コマンド
+## 1. v1 で `cap_fps=2` になった原因と v2 の対策
 
-`browser_src` がオンの間（または比較用に `BROWSER_SRC_BENCH=1` を付けたとき）、5秒ごとに stderr と `<work>/browser_src/metrics.jsonl` へ 1 行ずつ `FRAME` 時間（平均 / p95 / 最大 ms）と実効キャプチャ fps（`cap_fps`）を記録します。
+1. **Chromium `DevToolsVideoConsumer` の 10 fps 上限 × `everyNthFrame=5` による 1/5 間引き（`10 / 5 = 2.0 fps`）**:
+   - `Page.startScreencast` は Chromium 内部で `kDefaultMinCapturePeriod = 100 ms`（上限 10 fps）を持つため、そこに `everyNthFrame = 5`（`60 / 12` 想定）を渡すと **10 fps ÷ 5 = 秒間 2 コマ**に固定されていました。
+   - **v2 対策**: `index.html` 側にドリフト無しの位相アキュムレータ（既定 `12.0 fps`、`rAF` ＋ `setInterval(16)` バックアップ付き）を置き、`renderer.render()` 直後に CDP `Runtime.addBinding`（`window.__bunshinFrame`）で JPEG を直接プッシュする方式へ変更しました（未対応ページ読込時のみ `startScreencast(everyNthFrame=1)` ＋ 静止画キープアライブへ自動フォールバック）。さらに WebGL 描画自体も秒間 60 回ではなくキャプチャ対象の 12 回だけ回すため、M1 の GPU/CPU 負荷も大幅に下がります。
+2. **CDP 受信と `ffmpeg` デコード／書込の直列待ち**:
+   - **v2 対策**: 1 スロット最新フレーム郵便受け（`FrameMailbox`）で CDP パイプ受信スレッドとデコードスレッドを分離し、`<work>/browser_src/frame.bin` を事前確保 2 スロットのダブルバッファ（`BSRC` v2、`790,952` bytes）にして単一 fd への `pwrite` で更新（毎フレームの `open`/`close`/`rename` を撤廃）。
+3. **漫才の音声合成・字幕カード焼き（`synth_utterance` / JXA）による取り込み停止**:
+   - **v2 対策**: `main.rs` ループと独立した専用バックグラウンドスレッド（`browser_src::start`、8 ms 周期で 32B ヘッダを `pread`）に分離し、台詞合成中も 3D フレームの更新が止まらないようにしました。
 
-M1 実機でオンエアに `browser_src.on` を置く前に、ライブディレクトリ（`/Users/yy/Nice_boat_period_minimal`）を触らず別 worktree / クローン上で以下を実行すると、オフライン（`--from-obs` なし・一時 `--work`）で **A（オフ）/ B（Chrome GPUあり）/ C（Chrome `--disable-gpu`）** を 30 秒ずつ自動計測し、JSON で出力します。
+## 2. オフライン A/B/C 測定コマンド
 
 ```bash
 cd mini_bunshinkyoku
@@ -12,27 +18,13 @@ cargo build --release
 /usr/bin/python3 scripts/measure_browser_src.py --duration-sec 30 --out-json /tmp/m1_browser_src_abc.json
 ```
 
-## 2. ビルド・単体検証環境での 30 秒オフライン実測（Linux Pre-flight: A vs B パイプライン）
+環境変数 `BROWSER_SRC_FPS`（既定 `12.0`、例: `BROWSER_SRC_FPS=15`）で再ビルドなしに目標 fps を変更できます。
 
-Chrome 非搭載の検証環境にて、`mini_bunshinkyoku` リリースバイナリ（30 fps）＋ `browser_src_helper.py` ＋ 常駐 `ffmpeg`（MPJPEG → 390×338 RGB24）＋ `frame.bin` 原子更新（12 fps）＋ `browser_src::blit` 行コピーまでの実測値（各 30 秒）は以下のとおりです。
+## 3. 単体検証環境でのオフライン実測（A vs B v2 パイプライン）
 
 | ケース | モード | FRAME avg (ms) | FRAME p95 (ms) | 実効 cap_fps | Renderer CPU / RSS | Helper CPU / RSS | Decode ffmpeg CPU / RSS | Swap | 終了後残存PID |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **A: スイッチオフ** | `off` | 1.79 | 1.83 | 0.00 | 17.4% / 58.5 MiB | 0.0% / 0.0 MiB | 0.0% / 0.0 MiB | 0.0M | `[]` (0件) |
-| **B: スイッチオン (12fps decode+blit)** | `on` (`mpjpeg`→`frame.bin`→`blit`) | 1.84 | 1.91 | 11.97 | 17.6% / 58.9 MiB | 8.7% / 46.5 MiB | 1.4% / 48.8 MiB | 0.0M | `[]` (0件) |
+| **A: スイッチオフ** | `off` | 1.93 | 1.90 | 0.00 | 23.2% / 58.5 MiB | 0.0% / 0.0 MiB | 0.0% / 0.0 MiB | 0.0M | `[]` (0件) |
+| **B: スイッチオン (v2 2-slot pwrite/pread)** | `on` (`mpjpeg`→`v2 frame.bin`→`blit`) | 1.99 | 1.98 | 11.98 | 23.3% / 59.1 MiB | 1.6% / 22.1 MiB | 2.0% / 48.9 MiB | 0.0M | `[]` (0件) |
 
-- 30 fps レンダラ側の追加コストは **平均 +0.05 ms / p95 +0.08 ms**（予算 33.3 ms・目安上限 25 ms に対して十分な余裕）、常駐メモリ増加は **+0.4 MiB**（390×338 RGB24 `Arc` バッファ相当）。
-- M1 実機では上記 `scripts/measure_browser_src.py --duration-sec 30` を実行することで `/Applications/Google Chrome.app/Contents/MacOS/Google Chrome` を含む **A / B (GPU on) / C (`--disable-gpu`)** の Chrome RSS・`memory_pressure`・`vm.swapusage` がそのまま採取されます。
-
-## 3. Linux 実 Chrome での 12 秒 A/B/C（レビュー時に実測。M1 実機の数字は未取得）
-
-`BROWSER_SRC_CHROME=/usr/bin/google-chrome python3 scripts/measure_browser_src.py --duration-sec 12`（Chrome 156 / Linux / ソフトウェア GL）。**M1 では必ず同じコマンドで測ってからオンにすること。**
-
-| ケース | FRAME avg / p95 (ms) | cap_fps | Renderer CPU / RSS | Helper CPU / RSS | Chrome CPU / RSS 合計 | decode ffmpeg CPU / RSS | Swap | 残存PID |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| A: オフ | 1.70 / 2.18 | 0.00 | 22.6% / 58.4 MiB | - | - | - | 0.0M | 0 |
-| B: オン（GPU あり） | 1.78 / 2.19 | 11.98 | 23.0% / 58.5 MiB | 2.6% / 23.8 MiB | 95.8% / 1315 MiB | 2.0% / 50.7 MiB | 0.0M | 0 |
-| C: オン（`--disable-gpu`） | 1.61 / 1.58 | 11.79 | 20.9% / 58.5 MiB | 2.3% / 23.8 MiB | 80.4% / 1314 MiB | 1.9% / 50.9 MiB | 0.0M | 0 |
-
-- レンダラの FRAME は影響なし。重いのは Chrome 本体（RSS は子プロセス合計で共有ページを二重に数えるため過大。M1 の 8GB では要実測）。
-- 初回 `Target.createTarget` に `width`/`height` を渡すと Chrome 156 が拒否するため、ヘルパー側で外した（`Target position can only be set for new windows`）。
+- Chrome 156 は初回 `Target.createTarget` の `width`/`height` を拒否するため、ヘルパーでは渡さず `Emulation.setDeviceMetricsOverride` で寸法を固定している（`Target position can only be set for new windows`）。

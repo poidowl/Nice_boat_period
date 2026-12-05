@@ -2451,11 +2451,11 @@ fn main() {
     mini_bunshinkyoku::roles::set_mouth_split_off_file(cfg.work_dir.join("mouth_split.off"));
     mini_bunshinkyoku::avatar::set_off_file(cfg.work_dir.join("avatar.off"));
     mini_bunshinkyoku::layout::set_off_file(cfg.work_dir.join("mc_popup.off"));
-    mini_bunshinkyoku::browser_src::set_on_file(cfg.work_dir.join("browser_src.on"));
     mini_bunshinkyoku::rust_nukumi::set_wardrobe_paths(
         mini_bunshinkyoku::nukumi_outfit::NukumiPaths::for_air(&cfg.repo_dir, &cfg.work_dir),
     );
     mini_bunshinkyoku::m1_meter::start(cfg.work_dir.clone());
+    mini_bunshinkyoku::browser_src::start(cfg.repo_dir.clone(), cfg.work_dir.clone());
     let mut engine = AirEngine::spawn(cfg.target.clone(), cfg.sw_encode, cfg.realtime)
         .unwrap_or_else(|e| {
             eprintln!("[mini_bunshinkyoku] failed to start AirEngine: {}", e);

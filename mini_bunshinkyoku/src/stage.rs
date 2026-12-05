@@ -1188,7 +1188,7 @@ impl StageWorld {
 
         draw_thinking_columns(buf);
 
-        // MC popup from the bottom of the right column (over the studio picture, behind the M1 status display).
+        // MC popup: slides in from the right edge into the right column (over the studio picture, behind the M1 status display).
         if let Some(rn) = self.rust_nukumi.as_mut() {
             if frame_idx % (FPS as u64) == 0 {
                 self.rust_nukumi_off = rust_nukumi_off_now();
@@ -1214,10 +1214,12 @@ impl StageWorld {
                     let clip = layout::mc_clip();
                     rn.draw_ex(buf, _ox, _oy, MC_SCALE, blink_v, rn.brow(), false, Some(clip));
                     let look = rn.look();
-                    // The caption band is as wide as the column and centred over her (clamped to the column edges).
+                    // The caption band keeps the right column's own edges (as when she stood still); it is as wide as
+                    // the column and centred over her, so it wipes in and out at the column edge with her slide.
+                    let cclip = layout::caption_clip();
                     let mc_w = (crate::rust_nukumi::SPRITE_W as f32 * MC_SCALE).round() as i32;
-                    let cap_x = (bx + mc_w / 2 - (clip.1 - clip.0) / 2).clamp(clip.0, clip.1);
-                    layout::draw_caption_for(buf, cap_x, by, clip.0, clip.1, look.name, look.name_en);
+                    let cap_x = (bx + mc_w / 2 - (cclip.1 - cclip.0) / 2).clamp(cclip.0, cclip.1);
+                    layout::draw_caption_for(buf, cap_x, by, cclip.0, cclip.1, look.name, look.name_en);
                 }
             }
         }

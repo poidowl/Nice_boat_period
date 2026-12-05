@@ -3,8 +3,9 @@
 //! * centre column: the two comedians' finished (and in-progress) artefacts, with their bilingual captions
 //! * right column: today's whole studio (desk, camera pan and zoom, guest, prop, panda, Mac and PC or their drawings),
 //!   drawn by the same code slid right (P, 12/5); the M1 status display stays as it is, over a flat strip
-//! * the MC slides up from the bottom of the *right* column (P, 12/5 20:14: 司会がでる位置を右のカラムに) only while
-//!   speaking, outfit caption travelling with her at the same offset as today (78 px above the box)
+//! * the MC slides in from the right edge of the frame into the *right* column (P, 12/5 20:14: 司会がでる位置を右のカラムに;
+//!   12/5 21:52: 上下でなく右ハケ、右からの入り) only while speaking and leaves the same way, to the right, with no vertical
+//!   motion; her outfit caption travels with her at the same offset as today (78 px above the box)
 //!
 //! Japanese subtitle stays at centre-bottom (y 526..678), English flash at centre-top (y 56); both are drawn
 //! on top. The C.B. roster stays flush above the Japanese card (y 478).
@@ -20,7 +21,7 @@ use crate::rust_nukumi::{BOX_Y, SPRITE_H, SPRITE_W};
 use crate::selfportrait::Who;
 use crate::stage::{CROP_CENTRE_X, CROP_HALF_W, HEIGHT, WIDTH, CB_LINEUP_Y};
 
-/// Rise / fall duration (ms). Ease-out on the way up, ease-in on the way down.
+/// Slide-in / slide-out duration (ms). Ease-out on the way in, ease-in on the way out (the names are from the old rise).
 pub const RISE_MS: u32 = 360;
 pub const FALL_MS: u32 = 360;
 /// Stay fully up this long after the line ends (includes a 300 ms hold) so a follow-up MC line
@@ -74,9 +75,10 @@ pub fn mc_park() -> (i32, i32) {
     (STUDIO_X1 - MC_RIGHT_MARGIN - w, MC_PARK_Y)
 }
 
-/// Fully hidden: the caption (78 px above the box) is also below the frame.
-pub fn mc_hidden_y() -> i32 {
-    HEIGHT as i32 + CAPTION_ABOVE + LABEL_BAND_H
+/// Fully hidden: the box starts at the right edge of the frame, so she and her caption (centred over her) are
+/// beyond it. Hide / show is a pure sideways move: her height never changes.
+pub fn mc_hidden_x() -> i32 {
+    WIDTH as i32
 }
 
 /// Ease-out (up) / ease-in (down) mapping of a linear 0..1 progress to a visual 0..1.
@@ -94,12 +96,12 @@ pub fn eased(progress: f32, rising: bool) -> f32 {
     }
 }
 
-/// Box top-left for a given visual 0..1 (0 = hidden below, 1 = parked).
+/// Box top-left for a given visual 0..1 (0 = hidden beyond the right edge, 1 = parked). y never changes.
 pub fn mc_box_at(visual: f32) -> (i32, i32) {
-    let (x, park) = mc_park();
-    let hid = mc_hidden_y();
-    let y = hid as f32 + (park - hid) as f32 * visual.clamp(0.0, 1.0);
-    (x, y.round() as i32)
+    let (park_x, y) = mc_park();
+    let hid = mc_hidden_x();
+    let x = hid as f32 + (park_x - hid) as f32 * visual.clamp(0.0, 1.0);
+    (x.round() as i32, y)
 }
 
 /// Caption band top for a given MC box top (same 78 px gap as today).
@@ -237,9 +239,14 @@ pub fn centre_clip() -> (i32, i32) {
     (CENTRE_X0, CENTRE_X0 + CENTRE_W)
 }
 
-/// Clip for the MC blit and her caption: the right column (the studio picture), so she does not spill over
-/// the centre gallery or the right margin.
+/// Clip for the MC blit and her caption: from the left edge of the right column (the studio picture) to the right
+/// edge of the frame, so she does not spill over the centre gallery and slides in from the very edge.
 pub fn mc_clip() -> (i32, i32) {
+    (STUDIO_X0, WIDTH as i32)
+}
+
+/// Clip for her outfit caption: the right column proper (the band is as wide as the column).
+pub fn caption_clip() -> (i32, i32) {
     (STUDIO_X0, STUDIO_X1)
 }
 

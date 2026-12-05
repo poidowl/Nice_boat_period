@@ -58,6 +58,11 @@
 (function () {
   "use strict";
 
+  // The page's own title pill (captureCtx, below) draws text with the untouched canvas functions; the X mask below is for
+  // model-written module code only. These closure variables are not reachable from module code.
+  var rawFillText = (typeof CanvasRenderingContext2D !== "undefined") ? CanvasRenderingContext2D.prototype.fillText : null;
+  var rawMeasureText = (typeof CanvasRenderingContext2D !== "undefined") ? CanvasRenderingContext2D.prototype.measureText : null;
+
 (function () {
   function maskTxt(t) { return String(t).replace(/[^\s]/g, 'X'); }
   function hookProto(proto) {
@@ -100,6 +105,11 @@
   var HEX_RE = /^#[0-9A-Fa-f]{6}$/;
   var ID_RE = /^[A-Za-z0-9_-]{1,32}$/;
 
+  var targetFps = 12.0;
+  var jpegQuality = 0.78;
+  var currentBg = "#10131A";
+  var currentTitle = "";
+
   function clampNum(v, fb) {
     if (typeof v !== "number" || !Number.isFinite(v)) return fb;
     if (v < -1000) return -1000;
@@ -117,7 +127,10 @@
   }
 
   var scene = new THREE.Scene();
-  scene.background = new THREE.Color("#10131A");
+  scene.background = new THREE.Color(currentBg);
+
+  var sceneGroup = new THREE.Group();
+  scene.add(sceneGroup);
 
   var camera = new THREE.PerspectiveCamera(45, W / H, 0.1, 2000);
   camera.position.set(0, 1.35, 4.1);
@@ -139,8 +152,7 @@
     renderer = new THREE.WebGLRenderer({
       antialias: true,
       alpha: false,
-      powerPreference: "low-power",
-      preserveDrawingBuffer: false
+      preserveDrawingBuffer: true
     });
     renderer.setPixelRatio(1);
     renderer.setSize(W, H, false);
@@ -149,12 +161,88 @@
     renderer = null;
   }
 
+  // Offscreen 2D compositing canvas used when pushing frames directly over CDP `Runtime.addBinding`
+  // (`window.__bunshinFrame`), bypassing Chromium's 100ms (10fps) `DevToolsVideoConsumer` cap.
+  // `preserveDrawingBuffer: true` on `WebGLRenderer` ensures Apple Silicon ANGLE Metal IOSurfaces
+  // never clear to blank before `captureCtx.drawImage(...)`.
+  var captureCanvas = document.createElement("canvas");
+  captureCanvas.width = W;
+  captureCanvas.height = H;
+  var captureCtx = captureCanvas.getContext("2d", { alpha: false });
+
+  function roundRectPath(ctx, x, y, w, h, r) {
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.lineTo(x + w - r, y);
+    ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+    ctx.lineTo(x + w, y + h - r);
+    ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+    ctx.lineTo(x + r, y + h);
+    ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+    ctx.lineTo(x, y + r);
+    ctx.quadraticCurveTo(x, y, x + r, y);
+    ctx.closePath();
+  }
+
+  function compositeAndPushFrame() {
+    if (typeof window.__bunshinFrame !== "function" || !captureCtx) return;
+    if (renderer && renderer.domElement) {
+      captureCtx.drawImage(renderer.domElement, 0, 0, W, H);
+    } else {
+      captureCtx.fillStyle = currentBg;
+      captureCtx.fillRect(0, 0, W, H);
+    }
+    if (currentTitle.length > 0) {
+      captureCtx.font = '600 12px -apple-system, BlinkMacSystemFont, "Hiragino Sans", "Noto Sans CJK JP", sans-serif';
+      captureCtx.textBaseline = "middle";
+      var label = currentTitle;
+      var maxTextW = 348;
+      if (rawMeasureText.call(captureCtx, label).width > maxTextW) {
+        while (label.length > 1 && rawMeasureText.call(captureCtx, label + "…").width > maxTextW) {
+          label = label.slice(0, -1);
+        }
+        label = label + "…";
+      }
+      var pillW = Math.min(366, Math.ceil(rawMeasureText.call(captureCtx, label).width) + 18);
+      var pillH = 22;
+      roundRectPath(captureCtx, 10, 8, pillW, pillH, 4);
+      captureCtx.fillStyle = "rgba(12, 16, 28, 0.82)";
+      captureCtx.fill();
+      captureCtx.strokeStyle = "rgba(79, 139, 255, 0.45)";
+      captureCtx.lineWidth = 1;
+      captureCtx.stroke();
+      captureCtx.fillStyle = "#E2E8F0";
+      rawFillText.call(captureCtx, label, 19, 8 + pillH * 0.5 + 0.5);
+    }
+    // 1px inner frame matching #stage border
+    captureCtx.strokeStyle = "#283040";
+    captureCtx.lineWidth = 1;
+    captureCtx.strokeRect(0.5, 0.5, W - 1, H - 1);
+
+    var dataUrl = captureCanvas.toDataURL("image/jpeg", jpegQuality);
+    var comma = dataUrl.indexOf(",");
+    if (comma > 0) {
+      window.__bunshinFrame(dataUrl.slice(comma + 1));
+    }
+  }
+
+  window.__setCaptureConfig = function (fps, quality) {
+    if (typeof fps === "number" && Number.isFinite(fps) && fps >= 1 && fps <= 60) {
+      targetFps = fps;
+    }
+    if (typeof quality === "number" && Number.isFinite(quality) && quality >= 0.3 && quality <= 0.95) {
+      jpegQuality = quality;
+    }
+    nextCaptureAt = performance.now();
+    return { ok: true, targetFps: targetFps, jpegQuality: jpegQuality };
+  };
+
   var activeActors = [];
 
   function clearActors() {
     for (var i = 0; i < activeActors.length; i++) {
       var a = activeActors[i];
-      scene.remove(a.mesh);
+      sceneGroup.remove(a.mesh);
       if (a.mesh.geometry) a.mesh.geometry.dispose();
       if (a.mesh.material) a.mesh.material.dispose();
     }
@@ -193,14 +281,16 @@
       return { ok: false, error: "too_many_objects" };
     }
 
-    var bg = validHex(spec.bg, "#10131A");
-    scene.background = new THREE.Color(bg);
-    document.body.style.backgroundColor = bg;
+    currentBg = validHex(spec.bg, "#10131A");
+    scene.background = new THREE.Color(currentBg);
+    document.body.style.backgroundColor = currentBg;
 
     if (typeof spec.title === "string" && spec.title.trim().length > 0) {
-      titleEl.textContent = spec.title.trim().slice(0, 120);
+      currentTitle = spec.title.trim().slice(0, 120);
+      titleEl.textContent = currentTitle;
       titleEl.style.display = "block";
     } else {
+      currentTitle = "";
       titleEl.textContent = "";
       titleEl.style.display = "none";
     }
@@ -247,7 +337,7 @@
         clampNum(item.rz, 0)
       );
       var sp = Array.isArray(item.spin) && item.spin.length === 3 ? item.spin : [0, 0, 0];
-      scene.add(mesh);
+      sceneGroup.add(mesh);
       activeActors.push({
         id: item.id,
         mesh: mesh,
@@ -259,9 +349,14 @@
       });
     }
 
+    if (activeActors.length <= 1) {
+      sceneGroup.rotation.set(0, 0, 0);
+    }
+
     if (renderer) {
       renderer.render(scene, camera);
     }
+    compositeAndPushFrame();
     return { ok: true, count: activeActors.length };
   };
 
@@ -342,7 +437,7 @@
     var prevMod = mod;
     if (prevMod) scene.remove(prevMod.root);
     clearActors();
-    titleEl.textContent = ""; titleEl.style.display = "none";
+    currentTitle = ""; titleEl.textContent = ""; titleEl.style.display = "none";
     resetCamera();
     var t0 = performance.now(), upd;
     try {
@@ -435,12 +530,36 @@
     }]
   });
 
-  var lastTs = performance.now();
-  function tick(now) {
-    var dt = (now - lastTs) / (1000 / 60);
-    lastTs = now;
+  var lastStepTs = performance.now();
+  var nextCaptureAt = lastStepTs;
+
+  function stepScene() {
+    var now = performance.now();
+    var boundMode = (typeof window.__bunshinFrame === "function");
+    var periodMs = 1000.0 / targetFps;
+
+    if (boundMode) {
+      // Drift-free phase accumulator: fires on the exact VSync / timer tick matching `targetFps`
+      // (e.g. every 5th 60Hz tick = 83.33ms = 12.00 fps) without 83ms/100ms beat-frequency skips,
+      // and avoids rendering 48 unseen WebGL frames/sec in headless mode.
+      if (now < nextCaptureAt - 4.0) {
+        return;
+      }
+      nextCaptureAt += periodMs;
+      if (nextCaptureAt < now - periodMs) {
+        nextCaptureAt = now + periodMs;
+      }
+    }
+
+    var dt = (now - lastStepTs) / (1000.0 / 60.0);
+    lastStepTs = now;
     if (!Number.isFinite(dt) || dt < 0) dt = 1;
-    if (dt > 4) dt = 4;
+    if (dt > 12) dt = 12;
+
+    if (activeActors.length >= 2) {
+      // Gentle whole-sculpture turntable so multi-object works built by Mac & PC show full 3D depth.
+      sceneGroup.rotation.y += 0.009 * dt;
+    }
     for (var i = 0; i < activeActors.length; i++) {
       var a = activeActors[i];
       a.mesh.rotation.x += a.spin[0] * dt;
@@ -451,9 +570,20 @@
     if (renderer) {
       renderer.render(scene, camera);
     }
-    requestAnimationFrame(tick);
+    if (boundMode) {
+      compositeAndPushFrame();
+    }
   }
-  requestAnimationFrame(tick);
+
+  function rafLoop() {
+    stepScene();
+    requestAnimationFrame(rafLoop);
+  }
+  requestAnimationFrame(rafLoop);
+
+  // Backup 60Hz timer so even if headless Chromium ever throttles `requestAnimationFrame`
+  // on an unfocused surface, `stepScene` continues at exact `targetFps` without drops.
+  setInterval(stepScene, 16);
 })();
 </script>
 </body>

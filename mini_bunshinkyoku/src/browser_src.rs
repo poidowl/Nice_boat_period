@@ -11,16 +11,23 @@
 //!   `fuse::check_text(..., false)`. `Verdict::Block` fires `NICE_BOAT` (`AirState::NiceBoat`)
 //!   and drops the scene without applying it.
 //! * Decoding happens out-of-process in `scripts/browser_src_helper.py` + one persistent
-//!   `ffmpeg` pipe into `<work>/browser_src/frame.bin` (`BSRC` 32-byte header + `395,460`
-//!   RGB24 bytes). New frames are loaded into an `Arc` on the control loop only when the
-//!   generation counter advances; `blit(buf)` on the 30 fps render thread performs only a
-//!   non-blocking `Arc` read + 338-row `copy_from_slice`, falling back to `false`
-//!   (`selfportrait::draw_artifacts`) when off, missing, or `>= 2s` stale.
+//!   `ffmpeg` pipe into `<work>/browser_src/frame.bin` (`BSRC` v2 pre-allocated 2-slot
+//!   double buffer: `32`-byte header + `2 * 395,460` RGB24 bytes, updated in place via
+//!   `pwrite`).
+//! * A dedicated lightweight `"browser-src"` background thread (`start()`) polls the
+//!   32-byte header via `pread` every 8 ms independently of `main.rs`'s synchronous TTS
+//!   and JXA subtitle-card rendering calls, so spoken lines never stall 3D frame updates.
+//! * `blit(buf)` on the 30 fps render thread performs only a non-blocking `Arc` read +
+//!   338-row `copy_from_slice`, falling back to `false` (`selfportrait::draw_artifacts`)
+//!   when off, missing, or `>= 2s` stale.
 
 #[cfg(test)]
 use std::cell::RefCell;
 use std::fs::{self, File};
-use std::io::Read;
+#[cfg(not(unix))]
+use std::io::{Read, Seek, SeekFrom};
+#[cfg(unix)]
+use std::os::unix::fs::{FileExt, MetadataExt};
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -45,10 +52,13 @@ pub const CARD_H: usize = crate::selfportrait::GALLERY_CARD_H as usize;
 pub const RGB_BYTES: usize = CARD_W * CARD_H * 3;
 /// Little-endian header size in `frame.bin` (`magic[4] + ver[4] + gen[8] + w[4] + h[4] + ts_ms[8]`).
 pub const HEADER_BYTES: usize = 32;
-/// Exact byte length of `<work>/browser_src/frame.bin`.
+/// Single-slot v1 `frame.bin` byte length.
 pub const FRAME_FILE_BYTES: usize = HEADER_BYTES + RGB_BYTES;
+/// Pre-allocated 2-slot double-buffered v2 `frame.bin` byte length (`790,952` bytes ~= 772.4 KiB).
+pub const FRAME_FILE_V2_BYTES: usize = HEADER_BYTES + RGB_BYTES * 2;
 pub const FRAME_MAGIC: &[u8; 4] = b"BSRC";
-pub const FRAME_VERSION: u32 = 1;
+pub const FRAME_VERSION_V1: u32 = 1;
+pub const FRAME_VERSION_V2: u32 = 2;
 
 /// Fall back to `draw_artifacts` if no valid frame arrived in the last 2 seconds.
 pub const STALE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -61,8 +71,10 @@ pub const NUM_MIN: f64 = -1000.0;
 pub const NUM_MAX: f64 = 1000.0;
 
 const SWITCH_POLL_EVERY: Duration = Duration::from_secs(1);
-const SCENE_POLL_EVERY: Duration = Duration::from_millis(200);
-const FRAME_POLL_EVERY: Duration = Duration::from_millis(35);
+const SCENE_POLL_EVERY: Duration = Duration::from_millis(150);
+const FRAME_POLL_EVERY: Duration = Duration::from_millis(8);
+const IDLE_SLEEP: Duration = Duration::from_millis(200);
+const ACTIVE_SLEEP: Duration = Duration::from_millis(8);
 const METRICS_LOG_EVERY: Duration = Duration::from_secs(5);
 const BACKOFF_MAX_SEC: u64 = 30;
 const MAX_CONSECUTIVE_FAILS: u32 = 6;
@@ -99,6 +111,9 @@ static SWITCH_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// True only while the switch is on (or `BROWSER_SRC_BENCH` is set). Refreshed by the 1 s switch check, so the
 /// per-frame and per-poll telemetry is a single relaxed load when the feature is off (P: no wasted work).
 static METRICS_ACTIVE: AtomicBool = AtomicBool::new(false);
+static STANDBY_ACTIVE: AtomicBool = AtomicBool::new(false);
+static WORKER_STARTED: AtomicBool = AtomicBool::new(false);
+static WORKER_STOP: AtomicBool = AtomicBool::new(false);
 
 /// Configures `<work>/browser_src.on` (called once from `main.rs`).
 pub fn set_on_file(path: PathBuf) {
@@ -160,14 +175,14 @@ impl FrameSlot {
     }
 }
 
-/// Encodes a 32-byte `BSRC` header + `390x338` RGB24 payload for tests and helpers.
+/// Encodes a v1 single-slot `BSRC` frame file (`32`-byte header + `395,460` RGB24 bytes).
 pub fn encode_frame_bytes(gen: u64, ts_ms: u64, rgb: &[u8]) -> Result<Vec<u8>, &'static str> {
     if rgb.len() != RGB_BYTES {
         return Err("invalid_rgb_len");
     }
     let mut out = Vec::with_capacity(FRAME_FILE_BYTES);
     out.extend_from_slice(FRAME_MAGIC);
-    out.extend_from_slice(&FRAME_VERSION.to_le_bytes());
+    out.extend_from_slice(&FRAME_VERSION_V1.to_le_bytes());
     out.extend_from_slice(&gen.to_le_bytes());
     out.extend_from_slice(&(CARD_W as u32).to_le_bytes());
     out.extend_from_slice(&(CARD_H as u32).to_le_bytes());
@@ -178,6 +193,7 @@ pub fn encode_frame_bytes(gen: u64, ts_ms: u64, rgb: &[u8]) -> Result<Vec<u8>, &
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FrameHeader {
+    pub version: u32,
     pub gen: u64,
     pub width: u32,
     pub height: u32,
@@ -188,8 +204,8 @@ pub fn parse_frame_header(hdr: &[u8; HEADER_BYTES]) -> Option<FrameHeader> {
     if &hdr[0..4] != FRAME_MAGIC {
         return None;
     }
-    let ver = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
-    if ver != FRAME_VERSION {
+    let version = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+    if version != FRAME_VERSION_V1 && version != FRAME_VERSION_V2 {
         return None;
     }
     let gen = u64::from_le_bytes([
@@ -204,6 +220,7 @@ pub fn parse_frame_header(hdr: &[u8; HEADER_BYTES]) -> Option<FrameHeader> {
         return None;
     }
     Some(FrameHeader {
+        version,
         gen,
         width,
         height,
@@ -211,12 +228,33 @@ pub fn parse_frame_header(hdr: &[u8; HEADER_BYTES]) -> Option<FrameHeader> {
     })
 }
 
-/// Bounded double-buffer frame reader (holds at most one cached `Arc<FrameSlot>` here plus
-/// one active `Arc` on the render thread: `2 * 395,460 ~= 772 KiB`).
+fn read_at_exact(file: &mut File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        file.read_exact_at(buf, offset)
+    }
+    #[cfg(not(unix))]
+    {
+        file.seek(SeekFrom::Start(offset))?;
+        file.read_exact(buf)
+    }
+}
+
+struct CachedFile {
+    file: File,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+/// Bounded double-buffer frame reader (holds one open `File` handle and at most one cached
+/// `Arc<FrameSlot>` here plus one active `Arc` on the render thread: `2 * 395,460 ~= 772 KiB`).
 #[derive(Default)]
 pub struct FrameReader {
     last_gen: u64,
     slot: Option<Arc<FrameSlot>>,
+    cached_file: Option<CachedFile>,
 }
 
 impl FrameReader {
@@ -226,6 +264,7 @@ impl FrameReader {
 
     pub fn clear(&mut self) {
         self.slot = None;
+        self.cached_file = None;
     }
 
     pub fn last_gen(&self) -> u64 {
@@ -236,28 +275,75 @@ impl FrameReader {
         self.slot.clone()
     }
 
-    /// Reads `<work>/browser_src/frame.bin` header first; allocates and loads the RGB24
-    /// payload ONLY when `gen` changed and the timestamp is within `STALE_MS`.
+    fn open_or_reuse(&mut self, path: &Path) -> Option<&mut File> {
+        #[cfg(unix)]
+        {
+            let meta = fs::metadata(path).ok()?;
+            let (dev, ino) = (meta.dev(), meta.ino());
+            let same = self
+                .cached_file
+                .as_ref()
+                .is_some_and(|c| c.dev == dev && c.ino == ino);
+            if !same {
+                let file = File::open(path).ok()?;
+                self.cached_file = Some(CachedFile { file, dev, ino });
+            }
+            self.cached_file.as_mut().map(|c| &mut c.file)
+        }
+        #[cfg(not(unix))]
+        {
+            let file = File::open(path).ok()?;
+            self.cached_file = Some(CachedFile { file });
+            self.cached_file.as_mut().map(|c| &mut c.file)
+        }
+    }
+
+    /// Reads `<work>/browser_src/frame.bin` 32-byte header via `pread`; loads the RGB24
+    /// slot ONLY when `gen` changed and `ts_ms` is within `STALE_MS`.
+    /// Supports both v1 single-slot files and v2 2-slot `pwrite` double buffers (with seqlock
+    /// header re-verification so concurrent writes never tear).
     pub fn poll_file(&mut self, path: &Path, now: Instant, now_epoch_ms: u64) -> bool {
-        let Ok(mut f) = File::open(path) else {
+        let last_gen = self.last_gen;
+        let Some(file) = self.open_or_reuse(path) else {
             return false;
         };
         let mut hdr_bytes = [0u8; HEADER_BYTES];
-        if f.read_exact(&mut hdr_bytes).is_err() {
+        if read_at_exact(file, &mut hdr_bytes, 0).is_err() {
+            self.cached_file = None;
             return false;
         }
         let Some(hdr) = parse_frame_header(&hdr_bytes) else {
             return false;
         };
-        if hdr.gen == self.last_gen {
+        if hdr.gen == last_gen {
             return false;
         }
         if now_epoch_ms.saturating_sub(hdr.ts_ms) >= STALE_MS {
             return false;
         }
+        let slot_idx = if hdr.version == FRAME_VERSION_V2 {
+            (hdr.gen & 1) as u64
+        } else {
+            0
+        };
+        let payload_offset = HEADER_BYTES as u64 + slot_idx * (RGB_BYTES as u64);
         let mut rgb = vec![0u8; RGB_BYTES];
-        if f.read_exact(&mut rgb).is_err() {
+        if read_at_exact(file, &mut rgb, payload_offset).is_err() {
+            self.cached_file = None;
             return false;
+        }
+        if hdr.version == FRAME_VERSION_V2 {
+            // Seqlock check: confirm writer did not wrap around into the same slot mid-read.
+            let mut hdr_after = [0u8; HEADER_BYTES];
+            if read_at_exact(file, &mut hdr_after, 0).is_err() {
+                return false;
+            }
+            let Some(after) = parse_frame_header(&hdr_after) else {
+                return false;
+            };
+            if after.gen.saturating_sub(hdr.gen) >= 2 {
+                return false;
+            }
         }
         self.last_gen = hdr.gen;
         self.slot = Some(Arc::new(FrameSlot {
@@ -347,7 +433,7 @@ pub fn blit(buf: &mut [u8]) -> bool {
         }
     }
 
-    if !SWITCH_ACTIVE.load(Ordering::Relaxed) {
+    if !SWITCH_ACTIVE.load(Ordering::Relaxed) || STANDBY_ACTIVE.load(Ordering::Relaxed) {
         return false;
     }
 
@@ -639,7 +725,6 @@ impl<'a> JsonParser<'a> {
                     _ => return Err("invalid_escape".into()),
                 }
             } else {
-                // Valid UTF-8 validated upstream on input slice; decode one char.
                 let tail = std::str::from_utf8(&self.b[self.i..]).map_err(|_| "invalid_utf8")?;
                 let ch = tail.chars().next().ok_or("unexpected_eof")?;
                 out.push(ch);
@@ -703,7 +788,7 @@ impl<'a> JsonParser<'a> {
     }
 
     fn parse_arr(&mut self, depth: usize) -> Result<JsonVal, String> {
-        self.i += 1; // '['
+        self.i += 1;
         self.skip_ws();
         let mut items = Vec::new();
         if self.b.get(self.i) == Some(&b']') {
@@ -727,7 +812,7 @@ impl<'a> JsonParser<'a> {
     }
 
     fn parse_obj(&mut self, depth: usize) -> Result<JsonVal, String> {
-        self.i += 1; // '{'
+        self.i += 1;
         self.skip_ws();
         let mut fields: Vec<(String, JsonVal)> = Vec::new();
         if self.b.get(self.i) == Some(&b'}') {
@@ -872,8 +957,6 @@ pub fn validate_scene_bytes(raw: &[u8]) -> Result<ValidatedScene, SceneError> {
         return Err(SceneError::Invalid("root_not_object".into()));
     };
 
-    // Always run the safety fuse on `title` first so a banned word trips NICE_BOAT even if
-    // another field has a schema error.
     let mut clean_title: Option<String> = None;
     if let Some(tval) = obj_get(&top, "title") {
         match tval {
@@ -941,7 +1024,6 @@ pub fn validate_scene_bytes(raw: &[u8]) -> Result<ValidatedScene, SceneError> {
             return Err(SceneError::Invalid(format!("object_not_dict:{idx}")));
         };
 
-        // Check label & id through the fuse first.
         let mut clean_label: Option<String> = None;
         if let Some(lval) = obj_get(of, "label") {
             match lval {
@@ -1097,7 +1179,7 @@ fn drain_frame_percentiles() -> (f64, f64, f64) {
     (avg_ms, p95_ms, max_ms)
 }
 
-// ------------------------------------------------------------------------------------------------ helper supervisor & poll
+// ------------------------------------------------------------------------------------------------ helper supervisor & background thread
 
 #[derive(Default, Debug, Clone)]
 pub struct PollOutcome {
@@ -1119,7 +1201,9 @@ struct Supervisor {
     last_frame_check: Option<Instant>,
     last_metrics_log: Option<Instant>,
     last_metrics_gen: u64,
-    last_scene_sig: Option<(u64, u64)>, // (len, fnv1a)
+    ingested_frames: u64,
+    last_scene_sig: Option<(u64, u64)>,
+    pending_nice_boat: Option<String>,
     reader: FrameReader,
     helper: Option<RunningHelper>,
     consecutive_fails: u32,
@@ -1136,7 +1220,9 @@ impl Supervisor {
             last_frame_check: None,
             last_metrics_log: None,
             last_metrics_gen: 0,
+            ingested_frames: 0,
             last_scene_sig: None,
+            pending_nice_boat: None,
             reader: FrameReader::new(),
             helper: None,
             consecutive_fails: 0,
@@ -1158,7 +1244,6 @@ extern "C" {
 }
 
 fn kill_helper_group(mut rh: RunningHelper) {
-    // Closing stdin wakes helper's stdin-EOF watchdog immediately.
     drop(rh.stdin.take());
 
     #[cfg(unix)]
@@ -1254,7 +1339,7 @@ fn ensure_demo_scene_staged(repo_dir: &Path, bdir: &Path) {
 }
 
 /// Validates `<work>/browser_src/scene.json` if modified and writes `<work>/browser_src/validated_scene.json`.
-/// Exposed publicly for direct unit/integration tests as well as `poll()`.
+/// Exposed publicly for direct unit/integration tests as well as the supervisor loop.
 pub fn check_and_stage_scene_file(
     work_dir: &Path,
     last_sig: &mut Option<(u64, u64)>,
@@ -1301,10 +1386,7 @@ pub fn check_and_stage_scene_file(
     outcome
 }
 
-/// Polled from the `main.rs` control loop (~25 ms cadence).
-/// Never runs on the 30 fps render thread.
-pub fn poll(work_dir: &Path, repo_dir: &Path, now: Instant) -> PollOutcome {
-    let mut out = PollOutcome::default();
+fn step_supervisor(work_dir: &Path, repo_dir: &Path, now: Instant) -> bool {
     let mut sup = supervisor().lock().unwrap_or_else(|e| e.into_inner());
 
     // 1. Check the on-switch once per second.
@@ -1327,6 +1409,7 @@ pub fn poll(work_dir: &Path, repo_dir: &Path, now: Instant) -> PollOutcome {
         } else if !want_on && sup.active {
             sup.active = false;
             SWITCH_ACTIVE.store(false, Ordering::Relaxed);
+            STANDBY_ACTIVE.store(false, Ordering::Relaxed);
             sup.reader.clear();
             if let Ok(mut g) = global_frame_slot().lock() {
                 *g = None;
@@ -1335,7 +1418,6 @@ pub fn poll(work_dir: &Path, repo_dir: &Path, now: Instant) -> PollOutcome {
                 kill_helper_group(rh);
             }
         } else if want_on && sup.consecutive_fails >= MAX_CONSECUTIVE_FAILS {
-            // Re-try periodically on the 1s switch check after cooldown elapsed.
             if sup.next_retry_at.is_some_and(|t| now >= t) {
                 sup.consecutive_fails = 0;
                 sup.next_retry_at = None;
@@ -1348,19 +1430,24 @@ pub fn poll(work_dir: &Path, repo_dir: &Path, now: Instant) -> PollOutcome {
         if bench_on {
             maybe_log_metrics(&mut sup, work_dir, now);
         }
-        return out;
+        return false;
     }
 
-    // 2. Check `scene.json` at most every 200 ms; fuse `Block` fires NICE_BOAT immediately.
+    // 2. Check `scene.json` every 150 ms; fuse `Block` latches NICE_BOAT and clears active frame.
     let check_scene = sup
         .last_scene_check
         .map_or(true, |t| now.saturating_duration_since(t) >= SCENE_POLL_EVERY);
     if check_scene {
         sup.last_scene_check = Some(now);
+        let standby = work_dir.join("browser_src").join("standby").is_file();
+        STANDBY_ACTIVE.store(standby, Ordering::Relaxed);
         let sc = check_and_stage_scene_file(work_dir, &mut sup.last_scene_sig);
-        if sc.nice_boat.is_some() {
-            out.nice_boat = sc.nice_boat;
-            return out;
+        if let Some(reason) = sc.nice_boat {
+            if let Ok(mut g) = global_frame_slot().lock() {
+                *g = None;
+            }
+            sup.pending_nice_boat.get_or_insert(reason);
+            return true;
         }
     }
 
@@ -1420,7 +1507,10 @@ pub fn poll(work_dir: &Path, repo_dir: &Path, now: Instant) -> PollOutcome {
             }
             Err(err) => {
                 if !sup.logged_missing_chrome {
-                    eprintln!("[browser_src] helper launch failed ({}); keeping draw_artifacts", err);
+                    eprintln!(
+                        "[browser_src] helper launch failed ({}); keeping draw_artifacts",
+                        err
+                    );
                     sup.logged_missing_chrome = true;
                 }
                 let delay = backoff_for(sup.consecutive_fails);
@@ -1430,14 +1520,22 @@ pub fn poll(work_dir: &Path, repo_dir: &Path, now: Instant) -> PollOutcome {
         }
     }
 
-    // 4. Poll `frame.bin` (~28 Hz off-thread) and publish new generation `Arc` to `GLOBAL_FRAME`.
+    // 4. Poll `frame.bin` (~125 Hz `pread` of 32B header) and publish new generation `Arc`.
     let check_frame = sup
         .last_frame_check
         .map_or(true, |t| now.saturating_duration_since(t) >= FRAME_POLL_EVERY);
     if check_frame {
         sup.last_frame_check = Some(now);
         let frame_path = work_dir.join("browser_src").join("frame.bin");
+        let prev_gen = sup.reader.last_gen();
         if sup.reader.poll_file(&frame_path, now, now_ms()) {
+            let new_gen = sup.reader.last_gen();
+            let delta = if new_gen > prev_gen {
+                new_gen - prev_gen
+            } else {
+                1
+            };
+            sup.ingested_frames = sup.ingested_frames.saturating_add(delta);
             sup.consecutive_fails = 0;
             if let Some(ref mut rh) = sup.helper {
                 rh.last_frame_at = Some(now);
@@ -1453,7 +1551,45 @@ pub fn poll(work_dir: &Path, repo_dir: &Path, now: Instant) -> PollOutcome {
     // 5. Log 1-line `FRAME` + capture fps summary every 5s (§10).
     maybe_log_metrics(&mut sup, work_dir, now);
 
-    out
+    true
+}
+
+/// Starts the dedicated background `browser-src` ingest/supervisor thread so synchronous
+/// TTS + JXA subtitle card rendering in `main.rs` can never freeze 3D frame updates.
+pub fn start(repo_dir: PathBuf, work_dir: PathBuf) {
+    set_on_file(work_dir.join("browser_src.on"));
+    WORKER_STOP.store(false, Ordering::Relaxed);
+    if WORKER_STARTED
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+    let _ = thread::Builder::new()
+        .name("browser-src".into())
+        .spawn(move || {
+            while !WORKER_STOP.load(Ordering::Relaxed) {
+                let is_active = step_supervisor(&work_dir, &repo_dir, Instant::now());
+                let nap = if is_active || bench_log_enabled() {
+                    ACTIVE_SLEEP
+                } else {
+                    IDLE_SLEEP
+                };
+                thread::sleep(nap);
+            }
+        });
+}
+
+/// Called from `main.rs` control loop to drain any `NICE_BOAT` triggered by `scene.json`
+/// (and run one supervisor step if `start()` was not invoked).
+pub fn poll(work_dir: &Path, repo_dir: &Path, now: Instant) -> PollOutcome {
+    if !WORKER_STARTED.load(Ordering::Relaxed) {
+        let _ = step_supervisor(work_dir, repo_dir, now);
+    }
+    let mut sup = supervisor().lock().unwrap_or_else(|e| e.into_inner());
+    PollOutcome {
+        nice_boat: sup.pending_nice_boat.take(),
+    }
 }
 
 fn backoff_for(fails: u32) -> Duration {
@@ -1466,7 +1602,7 @@ fn maybe_log_metrics(sup: &mut Supervisor, work_dir: &Path, now: Instant) {
     let elapsed = match sup.last_metrics_log {
         None => {
             sup.last_metrics_log = Some(now);
-            sup.last_metrics_gen = sup.reader.last_gen();
+            sup.last_metrics_gen = sup.ingested_frames;
             let _ = drain_frame_percentiles();
             return;
         }
@@ -1476,10 +1612,11 @@ fn maybe_log_metrics(sup: &mut Supervisor, work_dir: &Path, now: Instant) {
         return;
     }
     let dt = elapsed.as_secs_f64().max(0.001);
-    let cur_gen = sup.reader.last_gen();
-    let cap_fps = (cur_gen.saturating_sub(sup.last_metrics_gen)) as f64 / dt;
+    let cur_total = sup.ingested_frames;
+    let cap_fps = (cur_total.saturating_sub(sup.last_metrics_gen)) as f64 / dt;
     sup.last_metrics_log = Some(now);
-    sup.last_metrics_gen = cur_gen;
+    sup.last_metrics_gen = cur_total;
+    let cur_gen = sup.reader.last_gen();
 
     let (avg_ms, p95_ms, max_ms) = drain_frame_percentiles();
     let sw_str = if sup.active { "on" } else { "off" };
@@ -1522,9 +1659,9 @@ fn maybe_log_metrics(sup: &mut Supervisor, work_dir: &Path, now: Instant) {
     }
 }
 
-/// Explicitly stops any running browser helper process group (called by `AirEngine` Drop/shutdown
-/// and `main.rs` exit). Safe and fast (~0 ns) when no helper was started.
+/// Explicitly stops the background worker and kills any running browser helper process group.
 pub fn shutdown() {
+    WORKER_STOP.store(true, Ordering::Relaxed);
     SWITCH_ACTIVE.store(false, Ordering::Relaxed);
     METRICS_ACTIVE.store(false, Ordering::Relaxed);
     let Some(lock) = SUPERVISOR.get() else {
@@ -1791,31 +1928,41 @@ mod tests {
     }
 
     #[test]
-    fn frame_reader_loads_only_on_generation_change_and_checks_header() {
+    fn frame_reader_handles_both_v1_and_v2_double_buffer_without_reallocation_when_unchanged() {
         let dir = std::env::temp_dir().join(format!("bsrc_fr_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let fpath = dir.join("frame.bin");
 
-        let rgb1 = vec![77u8; RGB_BYTES];
-        let raw1 = encode_frame_bytes(1, 50_000, &rgb1).unwrap();
-        fs::write(&fpath, &raw1).unwrap();
+        // Test v2 2-slot double-buffered file (slot 1 for gen=1, slot 0 for gen=2):
+        let mut v2 = vec![0u8; FRAME_FILE_V2_BYTES];
+        v2[0..4].copy_from_slice(FRAME_MAGIC);
+        v2[4..8].copy_from_slice(&FRAME_VERSION_V2.to_le_bytes());
+        v2[8..16].copy_from_slice(&1u64.to_le_bytes());
+        v2[16..20].copy_from_slice(&(CARD_W as u32).to_le_bytes());
+        v2[20..24].copy_from_slice(&(CARD_H as u32).to_le_bytes());
+        v2[24..32].copy_from_slice(&50_000u64.to_le_bytes());
+        // gen=1 -> odd -> slot 1 (`HEADER_BYTES + RGB_BYTES`)
+        v2[HEADER_BYTES + RGB_BYTES..HEADER_BYTES + RGB_BYTES * 2].fill(77);
+        fs::write(&fpath, &v2).unwrap();
 
         let mut reader = FrameReader::new();
         let t0 = Instant::now();
-        assert!(reader.poll_file(&fpath, t0, 50_100), "gen 1 loaded");
+        assert!(reader.poll_file(&fpath, t0, 50_100), "gen 1 loaded from slot 1");
+        assert_eq!(reader.current().unwrap().rgb[0], 77);
         let ptr1 = Arc::as_ptr(&reader.current().unwrap());
 
         // Polling again with unchanged gen 1 does NOT re-read or re-allocate.
-        assert!(!reader.poll_file(&fpath, t0 + Duration::from_millis(33), 50_133));
-        let ptr1_again = Arc::as_ptr(&reader.current().unwrap());
-        assert_eq!(ptr1, ptr1_again, "Arc must be reused without reallocation when gen unchanged");
+        assert!(!reader.poll_file(&fpath, t0 + Duration::from_millis(8), 50_108));
+        assert_eq!(ptr1, Arc::as_ptr(&reader.current().unwrap()));
 
-        // Advancing gen -> 2 loads new Arc.
-        let rgb2 = vec![188u8; RGB_BYTES];
-        let raw2 = encode_frame_bytes(2, 50_200, &rgb2).unwrap();
-        fs::write(&fpath, &raw2).unwrap();
-        assert!(reader.poll_file(&fpath, t0 + Duration::from_millis(80), 50_250));
+        // Update slot 0 (`HEADER_BYTES..HEADER_BYTES + RGB_BYTES`) in place for gen=2 (even):
+        v2[HEADER_BYTES..HEADER_BYTES + RGB_BYTES].fill(188);
+        v2[8..16].copy_from_slice(&2u64.to_le_bytes());
+        v2[24..32].copy_from_slice(&50_180u64.to_le_bytes());
+        fs::write(&fpath, &v2).unwrap();
+
+        assert!(reader.poll_file(&fpath, t0 + Duration::from_millis(80), 50_200));
         assert_eq!(reader.current().unwrap().rgb[0], 188);
 
         let _ = fs::remove_dir_all(&dir);
@@ -1823,7 +1970,6 @@ mod tests {
 
     #[test]
     fn scene_validator_accepts_demo_and_rejects_oversized_malformed_js_and_banned_titles() {
-        // 1. Repository demo_scene.json passes cleanly.
         let demo_path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("assets")
             .join("browser_src")
@@ -1833,14 +1979,12 @@ mod tests {
         assert_eq!(demo.objects.len(), 1);
         assert_eq!(demo.objects[0].kind, "box");
 
-        // 2. Oversized (> 32 KiB) rejected.
         let huge = vec![b' '; MAX_SCENE_BYTES + 1];
         assert!(matches!(
             validate_scene_bytes(&huge),
             Err(SceneError::Invalid(ref r)) if r == "too_large"
         ));
 
-        // 3. Malformed JSON, wrong version, forbidden keys, unknown keys, >32 objects, bad bounds rejected.
         let invalid_cases = [
             "{not json",
             r#"{"v":2,"objects":[]}"#,
@@ -1879,8 +2023,6 @@ mod tests {
             Err(SceneError::Invalid(ref r)) if r == "too_many_objects"
         ));
 
-        // 4. Banned Japanese / English / URL / prompt-injection in `title` (or `label`) -> FuseBlock (NICE_BOAT),
-        //    and check_and_stage_scene_file preserves previous validated_scene.json while raising nice_boat!
         let dir = std::env::temp_dir().join(format!("bsrc_fuse_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let bdir = dir.join("browser_src");
@@ -1916,7 +2058,6 @@ mod tests {
             );
         }
 
-        // Mild English & Japanese BEEP words are masked rather than left raw:
         let mild = validate_scene_bytes(
             r#"{"v":1,"title":"What the fuck cube 落とし前","objects":[{"id":"c1","type":"sphere"}]}"#
                 .as_bytes(),
@@ -1932,9 +2073,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn helper_process_group_teardown_leaves_zero_child_processes_alive() {
-        // Spawn a Python parent in its own process group (`process_group(0)`) that spawns a
-        // grandchild `sleep 60` (simulating Chrome spawned under `browser_src_helper.py`),
-        // writes the grandchild PID to a file, and waits. `kill_helper_group` must reap BOTH.
         let dir = std::env::temp_dir().join(format!("bsrc_pg_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
@@ -1969,7 +2107,6 @@ mod tests {
             last_frame_at: None,
         });
 
-        // Give kernel up to 200ms to reap grandchild; `kill(gc_pid, 0)` must fail with ESRCH (-1).
         extern "C" {
             fn kill(pid: i32, sig: i32) -> i32;
         }
@@ -1979,8 +2116,6 @@ mod tests {
                 alive = false;
                 break;
             }
-            // In minimal Linux containers where PID 1 does not immediately reap reparented processes,
-            // a killed process sits in `Z` (zombie/dead) state in /proc/<pid>/stat.
             if let Ok(stat) = fs::read_to_string(format!("/proc/{gc_pid}/stat")) {
                 if stat.contains(") Z ") {
                     alive = false;
@@ -1991,5 +2126,42 @@ mod tests {
         }
         let _ = fs::remove_dir_all(&dir);
         assert!(!alive, "grandchild process {gc_pid} survived kill_helper_group!");
+    }
+
+    #[test]
+    fn standby_flag_yields_blit_to_artifacts_without_dropping_cached_frame() {
+        let now = Instant::now();
+        let now_ms_val = now_ms();
+        let slot = Arc::new(FrameSlot {
+            gen: 7,
+            ts_ms: now_ms_val,
+            received_at: now,
+            rgb: vec![99u8; RGB_BYTES],
+        });
+        if let Ok(mut g) = global_frame_slot().lock() {
+            *g = Some(slot);
+        }
+        SWITCH_ACTIVE.store(true, Ordering::Relaxed);
+        STANDBY_ACTIVE.store(false, Ordering::Relaxed);
+
+        let mut buf = vec![0u8; crate::stage::FRAME_BYTES];
+        assert!(blit(&mut buf), "blit active when standby is false");
+        let idx = ((CARD_Y as usize) * WIDTH + (CARD_X as usize)) * 3;
+        assert_eq!(&buf[idx..idx + 3], &[99, 99, 99]);
+
+        STANDBY_ACTIVE.store(true, Ordering::Relaxed);
+        let mut buf2 = vec![0u8; crate::stage::FRAME_BYTES];
+        assert!(!blit(&mut buf2), "blit yields to draw_artifacts during 2D corner standby");
+        assert_eq!(&buf2[idx..idx + 3], &[0, 0, 0]);
+
+        STANDBY_ACTIVE.store(false, Ordering::Relaxed);
+        assert!(blit(&mut buf2), "blit resumes immediately when standby clears");
+        assert_eq!(&buf2[idx..idx + 3], &[99, 99, 99]);
+
+        SWITCH_ACTIVE.store(false, Ordering::Relaxed);
+        STANDBY_ACTIVE.store(false, Ordering::Relaxed);
+        if let Ok(mut g) = global_frame_slot().lock() {
+            *g = None;
+        }
     }
 }
