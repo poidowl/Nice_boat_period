@@ -607,6 +607,10 @@ fn term_kind(s: &str, await_punch: bool) -> (TermKind, bool) {
     if t.starts_with(">>") {
         return (TermKind::Punch, false);
     }
+    // Impossible Sum: a "!!" line (a fumble or a miscount) is amber; the verdict line starts with ">>" and is gold.
+    if t.starts_with("!!") {
+        return (TermKind::Output, false);
+    }
     if t.starts_with('#') || t.starts_with("<!--") {
         return (TermKind::Comment, false);
     }

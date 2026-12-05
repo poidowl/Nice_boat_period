@@ -142,10 +142,12 @@ fn new_layout_moves_the_figures_and_hides_the_mc_when_silent() {
     on.enable_rust_nukumi();
     on.set_layout_on_for_test(true);
     let quiet = render(&mut on, "ぬくみ", 1..8, true); // Mac speaking, MC silent
-    // Right column should now have a Mac (aluminium) near MAC_AX, MAC_AY.
-    // The aluminium shell is the sides of the body; the dark screen sits in the middle.
-    let body = px(&quiet, MAC_AX, MAC_AY + 8);
-    assert!(body[0] > 180 && body[1] > 180, "Mac body in the right column, got {body:?}");
+    // The right column is today's studio slid right: its desk line (Kotatsu amber, y 468) runs across it.
+    let desk = px(&quiet, 1000, 469);
+    assert!(desk[0] > 180 && desk[1] > 90 && desk[2] < 40, "studio desk line in the right column, got {desk:?}");
+    // ...and the old centre band no longer carries the studio: no desk line there.
+    let centre = px(&quiet, 640, 469);
+    assert!(!(centre[0] > 180 && centre[1] > 90 && centre[2] < 40), "no studio in the centre, got {centre:?}");
     // The old MC box (851, 150) should not have her sprite: the right column there is the dark fill or a figure, but
     // the centre-bottom (where she would park) is empty of the ぬくみ colours while she is hidden.
     let (px0, py0) = mc_park();
@@ -264,10 +266,14 @@ fn dump_layout_previews() {
             let _ = crate::selfportrait::poll(&work, std::time::Instant::now() + std::time::Duration::from_millis(300));
         }
     }
+    // Every frame here carries the M1 status display (meter, clock, stamp) painted exactly as on air; the
+    // `_m1` copy outlines its frozen rectangles in magenta (preview only) so it is easy to spot.
     let shot = |name: &str, buf: &[u8]| {
-        let mut o = format!("P6\n{WIDTH} {HEIGHT}\n255\n").into_bytes();
-        o.extend_from_slice(buf);
-        std::fs::write(format!("{dir}/{name}.ppm"), o).unwrap();
+        let mut b = buf.to_vec();
+        paint_m1_status(&mut b);
+        write_ppm(&dir, name, &b);
+        outline_m1_status(&mut b);
+        write_ppm(&dir, &format!("{name}_m1"), &b);
     };
     // Before: old layout, MC always visible on the right, Mac/PC in the centre.
     let mut before = StageWorld::new();
@@ -313,3 +319,210 @@ fn dump_layout_previews() {
 }
 
 use crate::stage::CROP_CENTRE_X;
+
+/// Batch preview (`MC_POPUP_PREVIEW_DIR=... cargo test --release -- --ignored dump_batch_sumgame`):
+/// `batch_sumgame` = a cleared Impossible Sum, finished (code in LEFT, one full-width result card in the CENTRE);
+/// `batch_sumgame_mid` = a second take still being typed.
+#[test]
+#[ignore]
+fn dump_batch_sumgame() {
+    let Ok(dir) = std::env::var("MC_POPUP_PREVIEW_DIR") else { return };
+    std::fs::create_dir_all(&dir).unwrap();
+    let start_text = |who: &str, seg: &str| format!("{{\"t\": \"start\", \"who\": \"{who}\", \"seg\": \"{seg}\", \"vb\": \"240 240\", \"label_ja\": \"MacとPCの足し算\", \"label_en\": \"Mac & PC: exact sum\", \"fmt\": \"text\"}}");
+    let shot = |name: &str, evs: &[String]| {
+        crate::selfportrait::test_publish_events(evs);
+        let mut w = StageWorld::new();
+        w.enable_rust_nukumi();
+        w.set_layout_on_for_test(true);
+        let buf = render(&mut w, "ぬくみ", 1..8, true);
+        let mut o = format!("P6\n{WIDTH} {HEIGHT}\n255\n").into_bytes();
+        o.extend_from_slice(&buf);
+        std::fs::write(format!("{dir}/{name}.ppm"), o).unwrap();
+    };
+    let mut evs = vec![start_text("Mac", "sg1")];
+    for l in [
+        "$ sum --target 35 --digits 1-9 --once", "# no calculator. each number once.", "# cooperate or bust.",
+        "# Mac: Starting small, lots of room to build", "Mac +1 = 1 / 35", "# PC: 10 on board, 25 left from 8 numbers",
+        "PC +9 = 10 / 35", "Mac +3 = 13 / 35", "PC +8 = 21 / 35", "Mac +7 = 28 / 35",
+        "!! PC fumbled: 3 was already used", "Mac +2 = 30 / 35", "PC +5 = 35 / 35", ">> CLEARED: exactly 35 in 8 moves",
+    ] {
+        evs.push(ev_line("Mac", "sg1", l));
+    }
+    evs.push(ev_end("Mac", "sg1", true));
+    shot("batch_sumgame", &evs);
+    let mut evs = vec![start_text("PC", "sg2")];
+    for l in ["$ sum --target 41 --digits 1-9 --once", "# from a viewer", "# cooperate or bust.", "# PC: Save small numbers, need to hit 41 exactly", "PC +9 = 9 / 41", "# Mac: Save 7 and 6 for the finish, PC", "Mac +8 = 17 / 41", "PC +7 = 24 / 41"] {
+        evs.push(ev_line("PC", "sg2", l));
+    }
+    shot("batch_sumgame_mid", &evs);
+}
+
+fn render_cue(world: &mut StageWorld, speaker: &str, frames: std::ops::Range<u64>, cue: &crate::stage::SceneCue) -> Vec<u8> {
+    let mut buf = vec![0u8; FRAME_BYTES];
+    let spans = [span(0, 60_000, "a", 1.0)];
+    for f in frames {
+        world.set_lip(Some((Arc::new(spans.to_vec()), (f as u32) * 33)));
+        world.step_and_render(&mut buf, AirState::Live, f, speaker, 0.7, cue, None, crate::stage::OTHER_LINE_BRAIN);
+    }
+    buf
+}
+
+fn region(buf: &[u8], x0: i32, x1: i32, y0: i32, y1: i32) -> Vec<u8> {
+    let mut out = Vec::new();
+    for y in y0..y1 {
+        out.extend_from_slice(&buf[(y as usize * WIDTH + x0 as usize) * 3..(y as usize * WIDTH + x1 as usize) * 3]);
+    }
+    out
+}
+
+/// Paint the M1 status display exactly as `m1_meter::draw` does, with fixed inputs.
+fn paint_m1_status(buf: &mut [u8]) {
+    use crate::m1_meter::{paint_build_stamp, paint_clock, paint_meter, JstTime, M1Snapshot};
+    let snap = M1Snapshot { level: Some(2), free_pct: Some(41), cpu_pct: Some(73), swap_mb: Some(1536) };
+    paint_meter(buf, &snap, Some(21.5));
+    paint_clock(buf, &JstTime { year: 2026, month: 12, day: 5, weekday: 6, hour: 15, minute: 28, second: 7 });
+    paint_build_stamp(buf, "T45 TEST 2026-12-05");
+}
+
+#[test]
+fn the_m1_status_display_is_pixel_identical_to_the_old_layout() {
+    // P (12/5 15:28): M1 status display stays exactly as it is. Old layout (flat side under it) vs new layout
+    // (studio + MC machinery around it), same inputs, whole right strip that the status display touches.
+    let mut old = StageWorld::new();
+    old.set_layout_on_for_test(false);
+    let mut a = render(&mut old, "ぬくみ", 1..30, true);
+    let mut new = StageWorld::new();
+    new.set_layout_on_for_test(true);
+    let mut b = render(&mut new, "ぬくみ", 1..30, true);
+    paint_m1_status(&mut a);
+    paint_m1_status(&mut b);
+    use crate::m1_meter::{CLOCK_H, CLOCK_Y, METER_H, METER_W, METER_X, METER_Y, STAMP_H, STAMP_Y};
+    assert_eq!(region(&a, METER_X, METER_X + METER_W, METER_Y, METER_Y + METER_H), region(&b, METER_X, METER_X + METER_W, METER_Y, METER_Y + METER_H), "meter box");
+    assert_eq!(region(&a, RIGHT_X0, WIDTH as i32, 0, CLOCK_Y + CLOCK_H), region(&b, RIGHT_X0, WIDTH as i32, 0, CLOCK_Y + CLOCK_H), "clock row");
+    assert_eq!(region(&a, RIGHT_X0, WIDTH as i32, STAMP_Y, STAMP_Y + STAMP_H), region(&b, RIGHT_X0, WIDTH as i32, STAMP_Y, STAMP_Y + STAMP_H), "build stamp row");
+}
+
+#[test]
+fn the_m1_status_display_stays_flat_under_every_camera_state_and_with_the_mc_up() {
+    use crate::m1_meter::{METER_H, METER_W, METER_X, METER_Y};
+    let mut reference = vec![0u8; FRAME_BYTES];
+    crate::stage::fill_rect(&mut reference, 0, 0, WIDTH as i32, HEIGHT as i32, crate::stage::SIDE_FILL, 255);
+    paint_m1_status(&mut reference);
+    let want = region(&reference, METER_X, METER_X + METER_W, METER_Y, METER_Y + METER_H);
+    for blocking in [crate::stage::StageBlocking::Standard, crate::stage::StageBlocking::Close, crate::stage::StageBlocking::Wide] {
+        for who in ["ぬくみ", crate::roles::MC_NAME] {
+            let mut w = StageWorld::new();
+            w.enable_rust_nukumi();
+            w.set_layout_on_for_test(true);
+            let cue = crate::stage::SceneCue { blocking, ..Default::default() };
+            let mut buf = render_cue(&mut w, who, 1..60, &cue);
+            paint_m1_status(&mut buf);
+            assert_eq!(region(&buf, METER_X, METER_X + METER_W, METER_Y, METER_Y + METER_H), want, "{blocking:?} / {who}");
+        }
+    }
+}
+
+#[test]
+fn right_column_studio_pans_to_the_speaker_and_zooms_while_the_centre_does_not() {
+    let cue = crate::stage::SceneCue::default();
+    let mut w = StageWorld::new();
+    w.set_layout_on_for_test(true);
+    let mac = render_cue(&mut w, "ぬくみ", 1..80, &cue);
+    let cam_mac = w.camera_x_for_test();
+    let pc = render_cue(&mut w, "ロボアンカ", 80..200, &cue);
+    let cam_pc = w.camera_x_for_test();
+    assert!(cam_pc > cam_mac + 100.0, "camera pans Mac -> PC: {cam_mac} -> {cam_pc}");
+    assert_ne!(region(&mac, STUDIO_X0, STUDIO_X1, 60, 460), region(&pc, STUDIO_X0, STUDIO_X1, 60, 460), "the right column pans");
+    // Close blocking zooms the lens: the right column changes, the left code column does not.
+    let mut z = StageWorld::new();
+    z.set_layout_on_for_test(true);
+    let close = crate::stage::SceneCue { blocking: crate::stage::StageBlocking::Close, ..Default::default() };
+    let flat = render_cue(&mut z, "ぬくみ", 1..120, &cue);
+    let mut z2 = StageWorld::new();
+    z2.set_layout_on_for_test(true);
+    let zoomed = render_cue(&mut z2, "ぬくみ", 1..120, &close);
+    assert!(z2.camera_zoom_for_test() > 1.3, "lens pushed in: {}", z2.camera_zoom_for_test());
+    assert_ne!(region(&flat, STUDIO_X0, STUDIO_X1, 60, 460), region(&zoomed, STUDIO_X0, STUDIO_X1, 60, 460), "the right column zooms");
+    assert_eq!(region(&flat, 0, LEFT_W, 0, 720), region(&zoomed, 0, LEFT_W, 0, 720), "the code column ignores the lens");
+}
+
+#[test]
+fn studio_offset_zero_is_the_old_stage_and_the_new_one_is_the_same_picture_shifted() {
+    // Same inputs, old layout vs new: the studio rows between the backdrop top and the desk match shifted by STUDIO_DX.
+    let cue = crate::stage::SceneCue::default();
+    let mut old = StageWorld::new();
+    old.set_layout_on_for_test(false);
+    let a = render_cue(&mut old, "ぬくみ", 1..40, &cue);
+    let mut new = StageWorld::new();
+    new.set_layout_on_for_test(true);
+    let b = render_cue(&mut new, "ぬくみ", 1..40, &cue);
+    // rows 300..460 (actors), old band 437..843 against new band 864..1270, outside the top strip and the thinking text.
+    let mut same = 0usize;
+    let mut total = 0usize;
+    for y in 300..460 {
+        for x in 0..406 {
+            let o = ((y as usize) * WIDTH + (437 + x)) * 3;
+            let n = ((y as usize) * WIDTH + (864 + x)) * 3;
+            total += 1;
+            if a[o..o + 3] == b[n..n + 3] {
+                same += 1;
+            }
+        }
+    }
+    assert!(same * 100 >= total * 99, "{same}/{total} identical");
+}
+
+fn write_ppm(dir: &str, name: &str, buf: &[u8]) {
+    let mut o = format!("P6\n{WIDTH} {HEIGHT}\n255\n").into_bytes();
+    o.extend_from_slice(buf);
+    std::fs::write(format!("{dir}/{name}.ppm"), o).unwrap();
+}
+
+/// Preview only: 1 px magenta frames around the three frozen M1 status rectangles.
+fn outline_m1_status(buf: &mut [u8]) {
+    use crate::m1_meter::{CLOCK_H, CLOCK_Y, METER_H, METER_W, METER_X, METER_Y, STAMP_H, STAMP_Y};
+    let mag = [255, 0, 220];
+    for (x, y, w, h) in [
+        (METER_X, METER_Y, METER_W, METER_H),
+        (RIGHT_X0 + 1, 0, WIDTH as i32 - RIGHT_X0 - 2, CLOCK_Y + CLOCK_H),
+        (RIGHT_X0 + 1, STAMP_Y, WIDTH as i32 - RIGHT_X0 - 2, STAMP_H),
+    ] {
+        for (rx, ry, rw, rh) in [(x, y, w, 1), (x, y + h - 1, w, 1), (x, y, 1, h), (x + w - 1, y, 1, h)] {
+            crate::stage::fill_rect(buf, rx, ry, rw, rh, mag, 255);
+        }
+    }
+}
+
+/// Pan / zoom / prop / guest / panda samples of the right-column studio
+/// (`MC_POPUP_PREVIEW_DIR=... cargo test --release -- --ignored dump_studio_samples`).
+#[test]
+#[ignore]
+fn dump_studio_samples() {
+    use crate::stage::{PropKind, StageBlocking};
+    let Ok(dir) = std::env::var("MC_POPUP_PREVIEW_DIR") else { return };
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut go = |name: &str, speaker: &str, frames: u64, cue: crate::stage::SceneCue, panda: bool| {
+        let mut w = StageWorld::new();
+        w.enable_rust_nukumi();
+        w.set_layout_on_for_test(true);
+        let mut buf = vec![0u8; FRAME_BYTES];
+        let spans = [span(0, 60_000, "a", 1.0)];
+        for f in 1..frames {
+            if panda && f == 2 {
+                w.trigger_panda();
+            }
+            w.set_lip(Some((Arc::new(spans.to_vec()), (f as u32) * 33)));
+            w.step_and_render(&mut buf, AirState::Live, f, speaker, 0.7, &cue, None, crate::stage::OTHER_LINE_BRAIN);
+        }
+        paint_m1_status(&mut buf);
+        write_ppm(&dir, name, &buf);
+    };
+    let std_cue = crate::stage::SceneCue::default();
+    go("studio_pan_mac", "ぬくみ", 120, std_cue.clone(), false);
+    go("studio_pan_pc", "ロボアンカ", 120, std_cue.clone(), false);
+    go("studio_zoom_close", "ぬくみ", 120, crate::stage::SceneCue { blocking: StageBlocking::Close, ..Default::default() }, false);
+    go("studio_zoom_wide", "ロボアンカ", 120, crate::stage::SceneCue { blocking: StageBlocking::Wide, ..Default::default() }, false);
+    go("studio_prop", "ぬくみ", 90, crate::stage::SceneCue { prop: PropKind::Oden, ..Default::default() }, false);
+    go("studio_guest", "ゲストたろう", 60, std_cue.clone(), false);
+    go("studio_panda", "ぬくみ", 60, std_cue, true);
+}

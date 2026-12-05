@@ -1,7 +1,8 @@
 //! T-45 stage layout (P, 12/5):
 //! * left column: the live code as it is written
 //! * centre column: the two comedians' finished (and in-progress) artefacts, with their bilingual captions
-//! * right column: Mac and PC, where the MC (着替えぬくみ) used to stand
+//! * right column: today's whole studio (desk, camera pan and zoom, guest, prop, panda, Mac and PC or their drawings),
+//!   drawn by the same code slid right (P, 12/5); the M1 status display stays as it is, over a flat strip
 //! * the MC slides up from the bottom of the *centre* column only while speaking, outfit caption travelling
 //!   with her at the same offset as today (78 px above the box)
 //!
@@ -50,12 +51,15 @@ const CARD_GAP: i32 = 8;
 pub const CARD_W: i32 = (CENTRE_W - CARD_GAP * 3) / 2; // 191
 pub const CARD_H: i32 = ART_BOTTOM - ART_TOP - CARD_GAP; // 338
 
-/// Right-column marks for the two figures (screen space, not camera-relative).
-/// Chosen so they stand side by side on a floor just above the M1 meter (y 570).
-pub const MAC_AX: i32 = 960;
-pub const MAC_AY: i32 = 348;
-pub const PC_AX: i32 = 1170;
-pub const PC_AY: i32 = 372;
+/// The right column carries today's whole studio (P, 12/5: with the camera pan and zoom). It is the old
+/// centre band (406 px wide, x 437..843) slid right so its right edge lines up with the M1 clock and meter
+/// (x 1270). Everything that draws the band takes this as a plain x offset.
+pub const STUDIO_X1: i32 = 1270;
+pub const STUDIO_DX: i32 = STUDIO_X1 - (CROP_CENTRE_X + CROP_HALF_W); // 427
+pub const STUDIO_X0: i32 = CENTRE_X0 + STUDIO_DX; // 864
+/// First column the studio's full-width backdrop paints: the zoomed-out lens samples about 330 px either
+/// side of the band centre (1067), so a little under that.
+pub const BACKDROP_COL0: i32 = 720;
 
 /// Parked MC box (top-left) in the centre: the top ~220 px of the scaled sprite sit above the roster,
 /// the rest runs under the Japanese subtitle (drawn later, on top).
@@ -188,7 +192,6 @@ pub fn switch_on_now() -> bool {
 
 const GALLERY_BG: [u8; 3] = [14, 16, 26];
 const GALLERY_EDGE: [u8; 3] = [36, 42, 58];
-const RIGHT_FLOOR: [u8; 3] = [40, 48, 70];
 
 fn fill(buf: &mut [u8], x0: i32, y0: i32, w: i32, h: i32, c: [u8; 3], a: u8) {
     crate::stage::fill_rect(buf, x0, y0, w, h, c, a);
@@ -200,9 +203,14 @@ pub fn fill_gallery(buf: &mut [u8]) {
     fill(buf, CENTRE_X0, ART_TOP - 6, CENTRE_W, 3, GALLERY_EDGE, 255);
 }
 
-/// A small floor under Mac and PC in the right column (just above the meter).
-pub fn fill_right_floor(buf: &mut [u8]) {
-    fill(buf, RIGHT_X0 + 8, 556, WIDTH as i32 - RIGHT_X0 - 16, 4, RIGHT_FLOOR, 220);
+/// Under the M1 status display: the meter box, the clock row and the build-stamp row, back to the flat side
+/// colour (what the old right column had there). `m1_meter::draw` paints over them afterwards, unchanged.
+pub fn flatten_under_m1_status(buf: &mut [u8]) {
+    use crate::m1_meter::{CLOCK_H, CLOCK_Y, METER_H, METER_W, METER_X, METER_Y, STAMP_H, STAMP_Y};
+    let side = crate::stage::SIDE_FILL;
+    fill(buf, METER_X, METER_Y, METER_W, METER_H, side, 255);
+    fill(buf, RIGHT_X0, 0, WIDTH as i32 - RIGHT_X0, CLOCK_Y + CLOCK_H, side, 255);
+    fill(buf, RIGHT_X0, STAMP_Y, WIDTH as i32 - RIGHT_X0, STAMP_H, side, 255);
 }
 
 /// Card origin (top-left) for `who`'s artefact. Text-show uses the full band (`text_mode`).
