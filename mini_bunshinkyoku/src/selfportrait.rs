@@ -1,0 +1,883 @@
+//! Live self-portrait in the left column (T-38, P 2026-12-05: 「二人には自分自身をコーディングで描いてもらおう」).
+//!
+//! Mac and PC take turns writing an SVG of their own body. `scripts/manzai_selfportrait.py` streams the model and
+//! appends each *completed* line to `<work>/selfportrait/events.jsonl`. Here every line:
+//! 1. goes through the fuse (`check_english`, which runs the full `check_text` first). A `Block` triggers NICE_BOAT
+//!    like any other line and throws that drawing away. No exemption for code or comments.
+//! 2. is parsed by a whitelist (rect / circle / ellipse, numeric and `#RRGGBB` attributes, `rotate/translate/scale`
+//!    transforms). Nothing is executed and nothing is passed through; anything else is shown greyed and not drawn.
+//! 3. if accepted, is rasterised ONCE into a cached 437x720 panel picture.
+//!
+//! Per frame the stage only copies the cached picture (`draw_panel`), plus a blinking cursor. No Python, no
+//! osascript, no re-parse per frame (the #69 lesson). The file is looked at no more than every 200 ms, and only
+//! read when its size changed.
+use crate::fuse::{check_english, Verdict};
+use crate::selfportrait_font as font;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+pub const PANEL_W: i32 = 437;
+pub const PANEL_H: i32 = 720;
+const FRAME_W: usize = 1280;
+const SIDE: [u8; 3] = [8, 10, 18];
+const ART_BG: [u8; 3] = [14, 18, 28];
+const ART_EDGE: [u8; 3] = [40, 48, 64];
+const ART_Y0: i32 = 28;
+const ART_H: i32 = 300;
+const CODE_X0: i32 = 8;
+const CODE_Y0: i32 = ART_Y0 + ART_H + 8;
+pub const CODE_COLS: usize = ((PANEL_W - 2 * CODE_X0) / font::CELL_W) as usize;
+pub const CODE_ROWS: usize = ((PANEL_H - CODE_Y0 - 4) / font::CELL_H) as usize;
+const MAX_LINE_CHARS: usize = 200;
+const MAX_ELEMS: usize = 80;
+const POLL_EVERY: Duration = Duration::from_millis(200);
+
+/// Which of the two is drawing. The canvas (viewBox) is fixed per body so the picture always fits its slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Who {
+    Mac,
+    Pc,
+}
+
+impl Who {
+    pub fn parse(s: &str) -> Option<Who> {
+        match s {
+            "Mac" | "mac" | "maru3" => Some(Who::Mac),
+            "PC" | "pc" | "robo" => Some(Who::Pc),
+            _ => None,
+        }
+    }
+    pub fn viewbox(self) -> (i32, i32) {
+        match self {
+            Who::Mac => (240, 210),
+            Who::Pc => (200, 330),
+        }
+    }
+    fn label(self) -> &'static str {
+        match self {
+            Who::Mac => "Mac",
+            Who::Pc => "PC",
+        }
+    }
+    fn file(self) -> &'static str {
+        match self {
+            Who::Mac => "mac.svg",
+            Who::Pc => "pc.svg",
+        }
+    }
+    /// (x, y, scale) of the slot's top-left on the panel. Mac left, PC right, both standing on the same floor.
+    fn slot(self) -> (f32, f32, f32) {
+        let s = 0.8;
+        let floor = (ART_Y0 + ART_H - 10) as f32;
+        let (w, h) = self.viewbox();
+        let _ = w;
+        match self {
+            Who::Mac => (16.0, floor - h as f32 * s, s),
+            Who::Pc => (16.0 + 240.0 * s + 40.0, floor - h as f32 * s, s),
+        }
+    }
+    fn name_colour(self) -> [u8; 3] {
+        match self {
+            Who::Mac => [226, 230, 236],
+            Who::Pc => [103, 232, 249],
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ whitelist parser
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Shape {
+    Rect { x: f32, y: f32, w: f32, h: f32, rx: f32, ry: f32 },
+    Circle { cx: f32, cy: f32, r: f32 },
+    Ellipse { cx: f32, cy: f32, rx: f32, ry: f32 },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Elem {
+    pub shape: Shape,
+    pub fill: [u8; 3],
+    /// Affine `[a b c d e f]` (SVG order) from the element's own coordinates to the canvas.
+    pub xf: [f32; 6],
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Line {
+    Head,
+    End,
+    Remark(String),
+    Elem(Elem),
+    Reject,
+}
+
+const IDENTITY: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+
+fn mul(m: [f32; 6], n: [f32; 6]) -> [f32; 6] {
+    [
+        m[0] * n[0] + m[2] * n[1],
+        m[1] * n[0] + m[3] * n[1],
+        m[0] * n[2] + m[2] * n[3],
+        m[1] * n[2] + m[3] * n[3],
+        m[0] * n[4] + m[2] * n[5] + m[4],
+        m[1] * n[4] + m[3] * n[5] + m[5],
+    ]
+}
+
+fn invert(m: [f32; 6]) -> Option<[f32; 6]> {
+    let det = m[0] * m[3] - m[1] * m[2];
+    if det.abs() < 1e-6 {
+        return None;
+    }
+    let (a, b, c, d) = (m[3] / det, -m[1] / det, -m[2] / det, m[0] / det);
+    Some([a, b, c, d, -(a * m[4] + c * m[5]), -(b * m[4] + d * m[5])])
+}
+
+/// Plain decimal: optional '-', 1..4 integer digits, optional '.' and 1..2 decimals. Nothing else (no exponent).
+fn num(s: &str) -> Option<f32> {
+    let t = s.trim();
+    let body = t.strip_prefix('-').unwrap_or(t);
+    let (ip, fp) = match body.split_once('.') {
+        Some((i, f)) => (i, Some(f)),
+        None => (body, None),
+    };
+    if ip.is_empty() || ip.len() > 4 || !ip.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if let Some(f) = fp {
+        if f.is_empty() || f.len() > 2 || !f.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+    }
+    t.parse::<f32>().ok()
+}
+
+fn hex_colour(s: &str) -> Option<[u8; 3]> {
+    let h = s.strip_prefix('#')?;
+    if h.len() != 6 || !h.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let p = |i: usize| u8::from_str_radix(&h[i..i + 2], 16).ok();
+    Some([p(0)?, p(2)?, p(4)?])
+}
+
+/// `rotate(a [cx cy])`, `translate(x [y])`, `scale(s [sy])`, at most three, applied left to right like SVG.
+fn transform(s: &str) -> Option<[f32; 6]> {
+    let mut m = IDENTITY;
+    let mut rest = s.trim();
+    let mut n = 0;
+    while !rest.is_empty() {
+        n += 1;
+        if n > 3 {
+            return None;
+        }
+        let open = rest.find('(')?;
+        let close = rest.find(')')?;
+        if close < open {
+            return None;
+        }
+        let name = rest[..open].trim();
+        let args: Vec<f32> = rest[open + 1..close]
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .filter(|a| !a.is_empty())
+            .map(num)
+            .collect::<Option<Vec<f32>>>()?;
+        let t = match (name, args.as_slice()) {
+            ("rotate", [a]) | ("rotate", [a, ..]) if args.len() == 1 || args.len() == 3 => {
+                let (sn, cs) = a.to_radians().sin_cos();
+                let r = [cs, sn, -sn, cs, 0.0, 0.0];
+                if args.len() == 3 {
+                    let (cx, cy) = (args[1], args[2]);
+                    mul(mul([1.0, 0.0, 0.0, 1.0, cx, cy], r), [1.0, 0.0, 0.0, 1.0, -cx, -cy])
+                } else {
+                    r
+                }
+            }
+            ("translate", [x]) => [1.0, 0.0, 0.0, 1.0, *x, 0.0],
+            ("translate", [x, y]) => [1.0, 0.0, 0.0, 1.0, *x, *y],
+            ("scale", [k]) if k.abs() <= 8.0 => [*k, 0.0, 0.0, *k, 0.0, 0.0],
+            ("scale", [kx, ky]) if kx.abs() <= 8.0 && ky.abs() <= 8.0 => [*kx, 0.0, 0.0, *ky, 0.0, 0.0],
+            _ => return None,
+        };
+        m = mul(m, t);
+        rest = rest[close + 1..].trim_start_matches([' ', ',']);
+    }
+    Some(m)
+}
+
+/// Attributes of `<tag a="v" b="v"/>`. `None` on anything unexpected (duplicates, missing quotes, stray text).
+fn attrs(s: &str) -> Option<Vec<(&str, &str)>> {
+    let mut out: Vec<(&str, &str)> = Vec::new();
+    let mut rest = s.trim();
+    while !rest.is_empty() {
+        let eq = rest.find('=')?;
+        let name = rest[..eq].trim();
+        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+            return None;
+        }
+        let after = rest[eq + 1..].trim_start();
+        let after = after.strip_prefix('"')?;
+        let end = after.find('"')?;
+        let val = &after[..end];
+        if out.iter().any(|(k, _)| *k == name) {
+            return None;
+        }
+        out.push((name, val));
+        rest = after[end + 1..].trim_start();
+    }
+    Some(out)
+}
+
+/// Strip a leading empty think block some chat templates emit even with thinking off.
+pub fn strip_think(line: &str) -> &str {
+    let t = line.trim();
+    match t.strip_prefix("<think>") {
+        Some(r) => match r.find("</think>") {
+            Some(i) => r[i + 8..].trim(),
+            None => t,
+        },
+        None => t,
+    }
+}
+
+/// Classify one completed line of the model's SVG for `who`.
+pub fn parse_line(raw: &str, who: Who) -> Line {
+    let line = strip_think(raw);
+    if line.chars().count() > MAX_LINE_CHARS {
+        return Line::Reject;
+    }
+    let (w, h) = who.viewbox();
+    if line == format!("<svg viewBox=\"0 0 {w} {h}\">") {
+        return Line::Head;
+    }
+    if line == "</svg>" {
+        return Line::End;
+    }
+    if let Some(inner) = line.strip_prefix("<!--").and_then(|r| r.strip_suffix("-->")) {
+        let inner = inner.trim();
+        let n = inner.chars().count();
+        if (1..=60).contains(&n) && !inner.contains(['<', '>']) {
+            return Line::Remark(inner.to_string());
+        }
+        return Line::Reject;
+    }
+    let Some(body) = line.strip_prefix('<').and_then(|r| r.strip_suffix("/>")) else {
+        return Line::Reject;
+    };
+    let (tag, rest) = body.split_once(char::is_whitespace).unwrap_or((body, ""));
+    let allowed: &[&str] = match tag {
+        "rect" => &["x", "y", "width", "height", "rx", "ry", "fill", "transform"],
+        "circle" => &["cx", "cy", "r", "fill", "transform"],
+        "ellipse" => &["cx", "cy", "rx", "ry", "fill", "transform"],
+        _ => return Line::Reject,
+    };
+    let Some(av) = attrs(rest) else { return Line::Reject };
+    let mut fill = None;
+    let mut xf = IDENTITY;
+    let mut nums: Vec<(&str, f32)> = Vec::new();
+    for (k, v) in av {
+        if !allowed.contains(&k) {
+            return Line::Reject;
+        }
+        match k {
+            "fill" => match hex_colour(v) {
+                Some(c) => fill = Some(c),
+                None => return Line::Reject,
+            },
+            "transform" => match transform(v) {
+                Some(m) => xf = m,
+                None => return Line::Reject,
+            },
+            _ => match num(v) {
+                Some(f) if f.abs() <= 2000.0 => nums.push((k, f)),
+                _ => return Line::Reject,
+            },
+        }
+    }
+    let g = |k: &str| nums.iter().find(|(n, _)| *n == k).map(|(_, v)| *v);
+    let Some(fill) = fill else { return Line::Reject };
+    let shape = match tag {
+        "rect" => {
+            let (x, y) = (g("x").unwrap_or(0.0), g("y").unwrap_or(0.0));
+            let (Some(rw), Some(rh)) = (g("width"), g("height")) else { return Line::Reject };
+            if rw <= 0.0 || rh <= 0.0 {
+                return Line::Reject;
+            }
+            let (rx, ry) = match (g("rx"), g("ry")) {
+                (Some(a), Some(b)) => (a, b),
+                (Some(a), None) | (None, Some(a)) => (a, a),
+                _ => (0.0, 0.0),
+            };
+            Shape::Rect { x, y, w: rw, h: rh, rx: rx.clamp(0.0, rw / 2.0), ry: ry.clamp(0.0, rh / 2.0) }
+        }
+        "circle" => match g("r") {
+            Some(r) if r > 0.0 && r <= 400.0 => Shape::Circle { cx: g("cx").unwrap_or(0.0), cy: g("cy").unwrap_or(0.0), r },
+            _ => return Line::Reject,
+        },
+        _ => match (g("rx"), g("ry")) {
+            (Some(rx), Some(ry)) if rx > 0.0 && ry > 0.0 && rx <= 400.0 && ry <= 400.0 => {
+                Shape::Ellipse { cx: g("cx").unwrap_or(0.0), cy: g("cy").unwrap_or(0.0), rx, ry }
+            }
+            _ => return Line::Reject,
+        },
+    };
+    Line::Elem(Elem { shape, fill, xf })
+}
+
+// ------------------------------------------------------------------------------------------------ raster
+
+fn inside(shape: &Shape, x: f32, y: f32) -> bool {
+    match *shape {
+        Shape::Circle { cx, cy, r } => (x - cx).powi(2) + (y - cy).powi(2) <= r * r,
+        Shape::Ellipse { cx, cy, rx, ry } => ((x - cx) / rx).powi(2) + ((y - cy) / ry).powi(2) <= 1.0,
+        Shape::Rect { x: x0, y: y0, w, h, rx, ry } => {
+            if x < x0 || y < y0 || x > x0 + w || y > y0 + h {
+                return false;
+            }
+            if rx <= 0.0 || ry <= 0.0 {
+                return true;
+            }
+            let qx = if x < x0 + rx { x0 + rx - x } else if x > x0 + w - rx { x - (x0 + w - rx) } else { 0.0 };
+            let qy = if y < y0 + ry { y0 + ry - y } else if y > y0 + h - ry { y - (y0 + h - ry) } else { 0.0 };
+            if qx == 0.0 || qy == 0.0 {
+                return true;
+            }
+            (qx / rx).powi(2) + (qy / ry).powi(2) <= 1.0
+        }
+    }
+}
+
+fn local_bbox(shape: &Shape) -> (f32, f32, f32, f32) {
+    match *shape {
+        Shape::Circle { cx, cy, r } => (cx - r, cy - r, cx + r, cy + r),
+        Shape::Ellipse { cx, cy, rx, ry } => (cx - rx, cy - ry, cx + rx, cy + ry),
+        Shape::Rect { x, y, w, h, .. } => (x, y, x + w, y + h),
+    }
+}
+
+/// Paint one element into `img` (PANEL_W x PANEL_H RGB) at the slot, 4 samples per pixel, clipped to the slot's
+/// canvas so a runaway shape cannot cover the code.
+pub fn raster(img: &mut [u8], who: Who, e: &Elem) {
+    let (ox, oy, s) = who.slot();
+    let (vw, vh) = who.viewbox();
+    let Some(inv) = invert(e.xf) else { return };
+    let (x0, y0, x1, y1) = local_bbox(&e.shape);
+    let mut bx = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+    for (px, py) in [(x0, y0), (x1, y0), (x0, y1), (x1, y1)] {
+        let cx = e.xf[0] * px + e.xf[2] * py + e.xf[4];
+        let cy = e.xf[1] * px + e.xf[3] * py + e.xf[5];
+        bx = (bx.0.min(cx), bx.1.min(cy), bx.2.max(cx), bx.3.max(cy));
+    }
+    let cx0 = bx.0.max(0.0);
+    let cy0 = bx.1.max(0.0);
+    let cx1 = bx.2.min(vw as f32);
+    let cy1 = bx.3.min(vh as f32);
+    if cx1 <= cx0 || cy1 <= cy0 {
+        return;
+    }
+    let sx0 = (ox + cx0 * s).floor() as i32;
+    let sy0 = (oy + cy0 * s).floor() as i32;
+    let sx1 = (ox + cx1 * s).ceil() as i32;
+    let sy1 = (oy + cy1 * s).ceil() as i32;
+    const SUB: [(f32, f32); 4] = [(0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)];
+    for sy in sy0.max(0)..sy1.min(PANEL_H) {
+        for sx in sx0.max(0)..sx1.min(PANEL_W) {
+            let mut hits = 0u16;
+            for (dx, dy) in SUB {
+                let ux = (sx as f32 + dx - ox) / s;
+                let uy = (sy as f32 + dy - oy) / s;
+                if ux < 0.0 || uy < 0.0 || ux > vw as f32 || uy > vh as f32 {
+                    continue;
+                }
+                let lx = inv[0] * ux + inv[2] * uy + inv[4];
+                let ly = inv[1] * ux + inv[3] * uy + inv[5];
+                if inside(&e.shape, lx, ly) {
+                    hits += 1;
+                }
+            }
+            if hits > 0 {
+                blend(img, sx, sy, e.fill, (hits * 255 / 4) as u8);
+            }
+        }
+    }
+}
+
+fn blend(img: &mut [u8], x: i32, y: i32, c: [u8; 3], a: u8) {
+    if x < 0 || y < 0 || x >= PANEL_W || y >= PANEL_H || a == 0 {
+        return;
+    }
+    let i = ((y * PANEL_W + x) * 3) as usize;
+    let a = a as u16;
+    for k in 0..3 {
+        img[i + k] = ((c[k] as u16 * a + img[i + k] as u16 * (255 - a)) / 255) as u8;
+    }
+}
+
+fn fill(img: &mut [u8], x: i32, y: i32, w: i32, h: i32, c: [u8; 3]) {
+    for yy in y.max(0)..(y + h).min(PANEL_H) {
+        for xx in x.max(0)..(x + w).min(PANEL_W) {
+            let i = ((yy * PANEL_W + xx) * 3) as usize;
+            img[i..i + 3].copy_from_slice(&c);
+        }
+    }
+}
+
+fn glyph_alpha(ch: char, x: i32, y: i32) -> u8 {
+    static ROWS: OnceLock<Vec<u8>> = OnceLock::new();
+    let rows = ROWS.get_or_init(|| {
+        font::ROWS
+            .iter()
+            .flat_map(|r| r.bytes().map(|b| (b as char).to_digit(16).unwrap_or(0) as u8 * 17))
+            .collect()
+    });
+    let code = ch as u32;
+    let code = if (font::FIRST..=font::LAST).contains(&code) { code } else { '?' as u32 };
+    let base = ((code - font::FIRST) as i32 * font::CELL_H + y) * font::CELL_W + x;
+    rows.get(base as usize).copied().unwrap_or(0)
+}
+
+pub fn draw_text(img: &mut [u8], x0: i32, y0: i32, text: &str, c: [u8; 3]) {
+    for (i, ch) in text.chars().enumerate() {
+        let cx = x0 + i as i32 * font::CELL_W;
+        if cx + font::CELL_W > PANEL_W {
+            break;
+        }
+        for y in 0..font::CELL_H {
+            for x in 0..font::CELL_W {
+                blend(img, cx + x, y0 + y, c, glyph_alpha(ch, x, y));
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ code view
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RowKind {
+    Code,
+    Remark,
+    Reject,
+}
+
+/// ASCII-only display copy of a line, mild English masked (f**k) exactly like the English flash.
+fn display_text(raw: &str) -> String {
+    let ascii: String = strip_think(raw).chars().map(|c| if c.is_ascii() && !c.is_ascii_control() { c } else { '?' }).collect();
+    crate::flash::english_line(&ascii).unwrap_or_else(|| ascii.chars().take(MAX_LINE_CHARS).collect())
+}
+
+/// Hard-wrap at `CODE_COLS`, continuation rows indented by two spaces.
+pub fn wrap_rows(text: &str) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= CODE_COLS {
+        return vec![text.to_string()];
+    }
+    let mut out = Vec::new();
+    let mut i = 0;
+    let mut first = true;
+    while i < chars.len() {
+        let room = if first { CODE_COLS } else { CODE_COLS - 2 };
+        let mut end = (i + room).min(chars.len());
+        if end < chars.len() {
+            if let Some(sp) = (i + 1..end).rev().find(|&k| chars[k] == ' ') {
+                end = sp + 1;
+            }
+        }
+        let piece: String = chars[i..end].iter().collect();
+        out.push(if first { piece.trim_end().to_string() } else { format!("  {}", piece.trim_end()) });
+        first = false;
+        i = end;
+    }
+    out
+}
+
+fn draw_code_row(img: &mut [u8], y: i32, text: &str, kind: RowKind) {
+    match kind {
+        RowKind::Remark => return draw_text(img, CODE_X0, y, text, [110, 200, 120]),
+        RowKind::Reject => return draw_text(img, CODE_X0, y, text, [90, 96, 110]),
+        RowKind::Code => {}
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        let (len, col) = if c == '#' && i + 7 <= chars.len() && chars[i + 1..i + 7].iter().all(|h| h.is_ascii_hexdigit()) {
+            let s: String = chars[i..i + 7].iter().collect();
+            let rgb = hex_colour(&s).unwrap_or([200, 200, 200]);
+            (7, [rgb[0].max(90), rgb[1].max(90), rgb[2].max(90)])
+        } else if c == '<' || c == '/' || c == '>' {
+            let mut n = 1;
+            while i + n < chars.len() && chars[i + n].is_ascii_alphabetic() {
+                n += 1;
+            }
+            (n, [125, 170, 255])
+        } else if c.is_ascii_alphabetic() {
+            let mut n = 1;
+            while i + n < chars.len() && (chars[i + n].is_ascii_alphanumeric() || chars[i + n] == '-') {
+                n += 1;
+            }
+            let attr = i + n < chars.len() && chars[i + n] == '=';
+            (n, if attr { [230, 190, 120] } else { [150, 160, 175] })
+        } else {
+            (1, [150, 160, 175])
+        };
+        let s: String = chars[i..i + len].iter().collect();
+        draw_text(img, CODE_X0 + i as i32 * font::CELL_W, y, &s, col);
+        i += len;
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ state
+
+#[derive(Default)]
+struct Slot {
+    elems: Vec<Elem>,
+}
+
+pub struct Panel {
+    img: Vec<u8>,
+    visible: bool,
+    drawing: Option<(Who, String)>,
+    aborted_seg: Option<String>,
+    rows: Vec<(String, RowKind)>,
+    mac: Slot,
+    pc: Slot,
+    pub elems_drawn: usize,
+    pub redraws: usize,
+}
+
+/// What a poll saw. `nice_boat` = a line tripped the fuse (the caller fires NICE_BOAT, as for any line).
+#[derive(Debug, Default, PartialEq)]
+pub struct PollResult {
+    pub lines: usize,
+    pub nice_boat: Option<String>,
+}
+
+impl Default for Panel {
+    fn default() -> Self {
+        Panel::new()
+    }
+}
+
+impl Panel {
+    pub fn new() -> Panel {
+        let mut p = Panel {
+            img: vec![0; (PANEL_W * PANEL_H * 3) as usize],
+            visible: false,
+            drawing: None,
+            aborted_seg: None,
+            rows: Vec::new(),
+            mac: Slot::default(),
+            pc: Slot::default(),
+            elems_drawn: 0,
+            redraws: 0,
+        };
+        p.redraw_all();
+        p
+    }
+
+    fn slot_mut(&mut self, who: Who) -> &mut Slot {
+        match who {
+            Who::Mac => &mut self.mac,
+            Who::Pc => &mut self.pc,
+        }
+    }
+
+    fn header(&self) -> String {
+        match &self.drawing {
+            Some((w, _)) => format!("{} is drawing itself  ~/{}", w.label(), w.file()),
+            None => "Mac & PC drew themselves (SVG)".to_string(),
+        }
+    }
+
+    /// Full repaint of the cached picture. Called on start/abort only; normal lines paint incrementally.
+    fn redraw_all(&mut self) {
+        self.redraws += 1;
+        let img = &mut self.img;
+        fill(img, 0, 0, PANEL_W, PANEL_H, SIDE);
+        fill(img, 6, ART_Y0, PANEL_W - 12, ART_H, ART_EDGE);
+        fill(img, 7, ART_Y0 + 1, PANEL_W - 14, ART_H - 2, ART_BG);
+        for who in [Who::Mac, Who::Pc] {
+            let (ox, _, s) = who.slot();
+            draw_text(&mut self.img, ox as i32, ART_Y0 + 6, who.label(), who.name_colour());
+            let _ = s;
+            let elems = match who {
+                Who::Mac => self.mac.elems.clone(),
+                Who::Pc => self.pc.elems.clone(),
+            };
+            for e in &elems {
+                raster(&mut self.img, who, e);
+            }
+        }
+        self.redraw_text();
+    }
+
+    /// Header + code rows only (cheap: ~22 rows of glyphs).
+    fn redraw_text(&mut self) {
+        fill(&mut self.img, 0, 0, PANEL_W, ART_Y0 - 1, SIDE);
+        let head = self.header();
+        draw_text(&mut self.img, 10, 5, &head, [160, 170, 190]);
+        fill(&mut self.img, 0, CODE_Y0 - 2, PANEL_W, PANEL_H - CODE_Y0 + 2, SIDE);
+        let start = self.rows.len().saturating_sub(CODE_ROWS);
+        let rows: Vec<(String, RowKind)> = self.rows[start..].to_vec();
+        for (k, (t, kind)) in rows.iter().enumerate() {
+            draw_code_row(&mut self.img, CODE_Y0 + k as i32 * font::CELL_H, t, *kind);
+        }
+    }
+
+    fn push_rows(&mut self, text: &str, kind: RowKind) {
+        for r in wrap_rows(text) {
+            self.rows.push((r, kind));
+        }
+        let keep = CODE_ROWS * 4;
+        if self.rows.len() > keep {
+            self.rows.drain(..self.rows.len() - keep);
+        }
+    }
+
+    /// Handle one event line from `events.jsonl`.
+    pub fn apply_event(&mut self, ev: &str) -> Option<String> {
+        let t = json_str(ev, "t")?;
+        let who = json_str(ev, "who").and_then(|w| Who::parse(&w))?;
+        let seg = json_str(ev, "seg").unwrap_or_default();
+        match t.as_str() {
+            "start" => {
+                self.visible = true;
+                self.drawing = Some((who, seg));
+                self.aborted_seg = None;
+                self.slot_mut(who).elems.clear();
+                self.rows.clear();
+                let (w, h) = who.viewbox();
+                // The pipeline supplies the namespace; the model starts with the viewBox line.
+                self.push_rows(&format!("<!-- {} draws itself, {}x{} -->", who.label(), w, h), RowKind::Remark);
+                self.redraw_all();
+                None
+            }
+            "line" => {
+                if self.aborted_seg.as_deref() == Some(seg.as_str()) {
+                    return None;
+                }
+                if self.drawing.as_ref().map(|(w, s)| (*w, s.as_str())) != Some((who, seg.as_str())) {
+                    return None;
+                }
+                let raw = json_str(ev, "text")?;
+                if raw.trim().is_empty() {
+                    return None;
+                }
+                // 1. The fuse first, on the raw line, before anything is drawn. No exemption.
+                match check_english(&raw) {
+                    Verdict::Block { reason } => {
+                        self.aborted_seg = Some(seg);
+                        self.drawing = None;
+                        self.slot_mut(who).elems.clear();
+                        self.rows.clear();
+                        self.redraw_all();
+                        return Some(format!("selfportrait:{reason}"));
+                    }
+                    Verdict::Beep { .. } => {
+                        self.push_rows("<!-- BEEEP -->", RowKind::Reject);
+                        self.redraw_text();
+                        return None;
+                    }
+                    Verdict::Allow => {}
+                }
+                // 2. Whitelist.
+                let shown = display_text(&raw);
+                match parse_line(&raw, who) {
+                    Line::Elem(e) => {
+                        if self.slot_mut(who).elems.len() < MAX_ELEMS {
+                            raster(&mut self.img, who, &e);
+                            self.slot_mut(who).elems.push(e);
+                            self.elems_drawn += 1;
+                            self.push_rows(&shown, RowKind::Code);
+                        } else {
+                            self.push_rows(&shown, RowKind::Reject);
+                        }
+                    }
+                    Line::Head | Line::End => self.push_rows(&shown, RowKind::Code),
+                    Line::Remark(_) => self.push_rows(&shown, RowKind::Remark),
+                    Line::Reject => self.push_rows(&shown, RowKind::Reject),
+                }
+                self.redraw_text();
+                None
+            }
+            "end" => {
+                if self.drawing.as_ref().map(|(w, s)| (*w, s.as_str())) == Some((who, seg.as_str())) {
+                    self.drawing = None;
+                    self.redraw_text();
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    pub fn image(&self) -> &[u8] {
+        &self.img
+    }
+    pub fn is_visible(&self) -> bool {
+        self.visible
+    }
+    pub fn is_drawing(&self) -> bool {
+        self.drawing.is_some()
+    }
+    fn cursor_pos(&self) -> (i32, i32) {
+        let start = self.rows.len().saturating_sub(CODE_ROWS);
+        let shown = self.rows.len() - start;
+        if shown == 0 {
+            return (CODE_X0, CODE_Y0);
+        }
+        let last = &self.rows[self.rows.len() - 1].0;
+        let col = (last.chars().count() as i32).min(CODE_COLS as i32 - 1);
+        (CODE_X0 + col * font::CELL_W, CODE_Y0 + (shown as i32 - 1) * font::CELL_H)
+    }
+}
+
+/// Minimal JSON string field reader for our own one-line events (`ensure_ascii` output from Python).
+pub fn json_str(line: &str, key: &str) -> Option<String> {
+    let pat = format!("\"{key}\"");
+    let at = line.find(&pat)? + pat.len();
+    let rest = line[at..].trim_start().strip_prefix(':')?.trim_start().strip_prefix('"')?;
+    let mut out = String::new();
+    let mut it = rest.chars();
+    while let Some(c) = it.next() {
+        match c {
+            '"' => return Some(out),
+            '\\' => match it.next()? {
+                'n' => out.push('\n'),
+                't' => out.push('\t'),
+                'r' => {}
+                'u' => {
+                    let h: String = it.by_ref().take(4).collect();
+                    let cp = u32::from_str_radix(&h, 16).ok()?;
+                    out.push(char::from_u32(cp).unwrap_or('?'));
+                }
+                o => out.push(o),
+            },
+            o => out.push(o),
+        }
+    }
+    None
+}
+
+// ------------------------------------------------------------------------------------------------ globals
+
+struct Watch {
+    path: PathBuf,
+    pos: u64,
+    last_poll: Option<Instant>,
+}
+
+static PANEL: OnceLock<Mutex<Panel>> = OnceLock::new();
+
+static WATCH: Mutex<Option<Watch>> = Mutex::new(None);
+
+fn panel() -> &'static Mutex<Panel> {
+    PANEL.get_or_init(|| Mutex::new(Panel::new()))
+}
+
+pub fn events_path(work_dir: &Path) -> PathBuf {
+    work_dir.join("selfportrait").join("events.jsonl")
+}
+
+/// Called from the control loop. Cheap when idle: at most one `stat` per 200 ms.
+pub fn poll(work_dir: &Path, now: Instant) -> PollResult {
+    let mut g = WATCH.lock().unwrap_or_else(|e| e.into_inner());
+    let w = g.get_or_insert_with(|| {
+        let path = events_path(work_dir);
+        // Start at the end: a restart does not replay an old drawing.
+        let pos = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        Watch { path, pos, last_poll: None }
+    });
+    if w.last_poll.is_some_and(|t| now.duration_since(t) < POLL_EVERY) {
+        return PollResult::default();
+    }
+    w.last_poll = Some(now);
+    let Ok(meta) = std::fs::metadata(&w.path) else { return PollResult::default() };
+    let len = meta.len();
+    if len < w.pos {
+        w.pos = 0; // the writer started a fresh file
+    }
+    if len == w.pos {
+        return PollResult::default();
+    }
+    let Ok(bytes) = read_from(&w.path, w.pos, (len - w.pos).min(1 << 20)) else { return PollResult::default() };
+    let Some(nl) = bytes.iter().rposition(|&b| b == b'\n') else { return PollResult::default() };
+    w.pos += nl as u64 + 1;
+    drop(g);
+    let text = String::from_utf8_lossy(&bytes[..nl + 1]).into_owned();
+    let mut res = PollResult::default();
+    let mut p = panel().lock().unwrap_or_else(|e| e.into_inner());
+    for ev in text.lines().filter(|l| !l.trim().is_empty()) {
+        res.lines += 1;
+        if let Some(reason) = p.apply_event(ev) {
+            res.nice_boat.get_or_insert(reason);
+        }
+    }
+    if res.lines > 0 {
+        publish(&p);
+    }
+    res
+}
+
+fn read_from(path: &Path, pos: u64, n: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path)?;
+    f.seek(SeekFrom::Start(pos))?;
+    let mut buf = vec![0u8; n as usize];
+    let got = f.read(&mut buf)?;
+    buf.truncate(got);
+    Ok(buf)
+}
+
+/// What the render thread sees: the last finished picture (shared, never copied per frame except into the frame).
+#[derive(Clone)]
+struct Snap {
+    img: std::sync::Arc<Vec<u8>>,
+    drawing: bool,
+    cursor: (i32, i32),
+}
+
+static SNAP: Mutex<Option<Snap>> = Mutex::new(None);
+
+fn publish(p: &Panel) {
+    let snap = if p.visible {
+        Some(Snap { img: std::sync::Arc::new(p.img.clone()), drawing: p.is_drawing(), cursor: p.cursor_pos() })
+    } else {
+        None
+    };
+    *SNAP.lock().unwrap_or_else(|e| e.into_inner()) = snap;
+}
+
+/// Per frame: copy the cached panel into the left column (row memcpy) and blink the cursor while drawing.
+/// Nothing is parsed or rasterised here; the lock is held only to clone an `Arc`.
+pub fn draw_panel(buf: &mut [u8], frame_idx: u64) {
+    let snap = SNAP.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let Some(snap) = snap else { return };
+    blit(buf, &snap.img);
+    if snap.drawing && (frame_idx / 12) % 2 == 0 {
+        let (cx, cy) = (snap.cursor.0 + font::CELL_W, snap.cursor.1);
+        for y in cy + 2..cy + font::CELL_H - 2 {
+            let row = y as usize * FRAME_W * 3;
+            for x in cx + 1..(cx + font::CELL_W - 1).min(PANEL_W) {
+                let i = row + x as usize * 3;
+                if i + 3 <= buf.len() {
+                    buf[i..i + 3].copy_from_slice(&[240, 240, 240]);
+                }
+            }
+        }
+    }
+}
+
+fn blit(buf: &mut [u8], img: &[u8]) {
+    let rw = (PANEL_W * 3) as usize;
+    for y in 0..PANEL_H as usize {
+        let d = y * FRAME_W * 3;
+        if d + rw <= buf.len() {
+            buf[d..d + rw].copy_from_slice(&img[y * rw..y * rw + rw]);
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "selfportrait_tests.rs"]
+mod tests;

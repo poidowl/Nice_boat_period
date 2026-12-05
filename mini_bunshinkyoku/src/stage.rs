@@ -899,6 +899,8 @@ impl StageWorld {
         // screen space so they do not pan or zoom.
         self.apply_viewfinder_zoom(buf);
         paint_side_columns(buf);
+        // Left column: the self-portrait panel (a cached picture; one row copy per frame, nothing parsed here).
+        crate::selfportrait::draw_panel(buf, frame_idx);
         if let Some(rn) = self.rust_nukumi.as_mut() {
             if frame_idx % (FPS as u64) == 0 {
                 self.rust_nukumi_off = rust_nukumi_off_now();

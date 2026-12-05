@@ -1,0 +1,227 @@
+//! Self-portrait panel: whitelist, fuse, raster and the no-per-frame-work contract.
+use super::*;
+
+fn ev(t: &str, who: &str, seg: &str, text: Option<&str>) -> String {
+    match text {
+        Some(x) => format!(
+            "{{\"t\": \"{t}\", \"who\": \"{who}\", \"seg\": \"{seg}\", \"text\": \"{}\"}}",
+            x.replace('\\', "\\\\").replace('"', "\\\"")
+        ),
+        None => format!("{{\"t\": \"{t}\", \"who\": \"{who}\", \"seg\": \"{seg}\"}}"),
+    }
+}
+
+#[test]
+fn whitelist_accepts_the_spec_shapes() {
+    let w = Who::Mac;
+    assert_eq!(parse_line("<svg viewBox=\"0 0 240 210\">", w), Line::Head);
+    assert_eq!(parse_line("<think></think><svg viewBox=\"0 0 240 210\">", w), Line::Head);
+    assert_eq!(parse_line("</svg>", w), Line::End);
+    assert!(matches!(parse_line("<!-- my big round body -->", w), Line::Remark(_)));
+    assert!(matches!(
+        parse_line("<rect x=\"8\" y=\"6\" width=\"224\" height=\"176\" rx=\"38\" ry=\"38\" fill=\"#E2E6EC\"/>", w),
+        Line::Elem(Elem { shape: Shape::Rect { .. }, fill: [226, 230, 236], .. })
+    ));
+    assert!(matches!(parse_line("<circle cx=\"86\" cy=\"64\" r=\"10\" fill=\"#E8ECF0\"/>", w), Line::Elem(_)));
+    let blade = "<ellipse cx=\"111\" cy=\"56\" rx=\"11\" ry=\"3\" fill=\"#565E6E\" transform=\"rotate(51 94 56) rotate(25 111 56)\"/>";
+    assert!(matches!(parse_line(blade, Who::Pc), Line::Elem(_)));
+    // The PC viewBox is not the Mac's.
+    assert_eq!(parse_line("<svg viewBox=\"0 0 240 210\">", Who::Pc), Line::Reject);
+}
+
+#[test]
+fn whitelist_rejects_everything_else() {
+    let w = Who::Pc;
+    for bad in [
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 200 330\">",
+        "<script>alert(1)</script>",
+        "<rect x=\"1\" y=\"1\" width=\"9\" height=\"9\" fill=\"#ff0000\" onload=\"x\"/>",
+        "<image href=\"file:///etc/passwd\" x=\"0\" y=\"0\"/>",
+        "<rect x=\"1\" y=\"1\" width=\"9\" height=\"9\" fill=\"url(#a)\"/>",
+        "<text x=\"1\" y=\"9\" fill=\"#ffffff\">hi</text>",
+        "<circle cx=\"5\" cy=\"5\" r=\"99999\" fill=\"#00ff00\"/>",
+        "<rect x=\"1e3\" y=\"1\" width=\"9\" height=\"9\" fill=\"#ff0000\"/>",
+        "<rect x=\"1\" x=\"2\" width=\"9\" height=\"9\" fill=\"#ff0000\"/>",
+        "<rect x=\"1\" y=\"1\" width=\"9\" height=\"9\"/>",
+        "<path d=\"M0 0 L9 9\" fill=\"#ff0000\"/>",
+        "<rect x=\"1\" y=\"1\" width=\"9\" height=\"9\" fill=\"#ff0000\" transform=\"matrix(1 0 0 1 0 0)\"/>",
+        "<rect x=\"1\" y=\"1\" width=\"9\" height=\"9\" fill=\"#ff0000\"",
+        "<!-- <b>no</b> -->",
+    ] {
+        assert_eq!(parse_line(bad, w), Line::Reject, "{bad}");
+    }
+}
+
+#[test]
+fn a_line_that_trips_the_fuse_fires_nice_boat_and_drops_the_drawing() {
+    let mut p = Panel::new();
+    assert_eq!(p.apply_event(&ev("start", "Mac", "s1", None)), None);
+    assert_eq!(p.apply_event(&ev("line", "Mac", "s1", Some("<rect x=\"8\" y=\"6\" width=\"224\" height=\"176\" rx=\"38\" ry=\"38\" fill=\"#E2E6EC\"/>"))), None);
+    assert_eq!(p.mac.elems.len(), 1);
+    // The namespace line the pipeline now supplies would trip the URL ban if a model typed it: NICE_BOAT.
+    let r = p.apply_event(&ev("line", "Mac", "s1", Some("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 240 210\">")));
+    assert!(r.as_deref().is_some_and(|s| s.starts_with("selfportrait:hard_ban")), "{r:?}");
+    assert!(p.mac.elems.is_empty(), "the drawing is thrown away");
+    assert!(!p.is_drawing());
+    // Later lines of the same take are ignored, even clean ones.
+    assert_eq!(p.apply_event(&ev("line", "Mac", "s1", Some("<circle cx=\"86\" cy=\"64\" r=\"10\" fill=\"#E8ECF0\"/>"))), None);
+    assert!(p.mac.elems.is_empty());
+    // Comments go through the fuse as well: no exemption for remarks.
+    p.apply_event(&ev("start", "PC", "s2", None));
+    let r = p.apply_event(&ev("line", "PC", "s2", Some("<!-- see http://example.com -->")));
+    assert!(r.is_some(), "a remark trips the fuse like any line");
+}
+
+#[test]
+fn mild_english_in_a_remark_is_masked_not_nice_boat() {
+    let mut p = Panel::new();
+    p.apply_event(&ev("start", "PC", "s3", None));
+    assert_eq!(p.apply_event(&ev("line", "PC", "s3", Some("<!-- this fan is shit -->"))), None);
+    let last = &p.rows.last().unwrap().0;
+    assert!(last.contains("s**t"), "{last}");
+}
+
+#[test]
+fn lines_paint_incrementally_and_only_a_start_repaints_everything() {
+    let mut p = Panel::new();
+    let base = p.redraws;
+    p.apply_event(&ev("start", "Mac", "a", None));
+    assert_eq!(p.redraws, base + 1);
+    let before = p.image().to_vec();
+    p.apply_event(&ev("line", "Mac", "a", Some("<rect x=\"8\" y=\"6\" width=\"224\" height=\"176\" rx=\"38\" ry=\"38\" fill=\"#E2E6EC\"/>")));
+    assert_eq!(p.redraws, base + 1, "an element does not trigger a full repaint");
+    let changed = before.iter().zip(p.image()).filter(|(a, b)| a != b).count();
+    assert!(changed > 20_000, "the shell was painted ({changed})");
+    // Rejected lines show in the code but draw nothing in the art area.
+    let art_before: Vec<u8> = p.image()[..(CODE_Y0 * PANEL_W * 3) as usize].to_vec();
+    p.apply_event(&ev("line", "Mac", "a", Some("<path d=\"M0 0\" fill=\"#ff0000\"/>")));
+    let art_after = &p.image()[..(CODE_Y0 * PANEL_W * 3) as usize];
+    let diff = art_before.iter().zip(art_after).filter(|(a, b)| a != b).count();
+    assert!(diff < 2000, "only the header text may change ({diff})");
+}
+
+#[test]
+fn shapes_stay_inside_their_slot() {
+    let mut p = Panel::new();
+    p.apply_event(&ev("start", "Mac", "b", None));
+    let code_before: Vec<u8> = p.image()[(CODE_Y0 * PANEL_W * 3) as usize..].to_vec();
+    // A huge circle is clipped to the Mac canvas: it never covers the code or the PC slot.
+    p.apply_event(&ev("line", "Mac", "b", Some("<circle cx=\"120\" cy=\"100\" r=\"400\" fill=\"#FF0000\"/>")));
+    let img = p.image();
+    let (ox, oy, s) = Who::Mac.slot();
+    let red = |x: i32, y: i32| {
+        let i = ((y * PANEL_W + x) * 3) as usize;
+        img[i] == 255 && img[i + 1] == 0
+    };
+    assert!(red(ox as i32 + 50, oy as i32 + 50));
+    assert!(!red((ox + 240.0 * s) as i32 + 6, oy as i32 + 50), "PC slot untouched");
+    let code_after = &img[(CODE_Y0 * PANEL_W * 3) as usize..];
+    let reds = code_after.chunks(3).zip(code_before.chunks(3)).filter(|(a, b)| a != b && a[0] == 255 && a[1] == 0).count();
+    assert_eq!(reds, 0, "code area untouched by the shape");
+}
+
+#[test]
+fn wraps_long_lines_with_an_indent() {
+    let l = "<rect x=\"44\" y=\"172\" width=\"36\" height=\"32\" rx=\"7\" ry=\"7\" fill=\"#C4CAD3\"/>";
+    let rows = wrap_rows(l);
+    assert!(rows.len() >= 2);
+    assert!(rows.iter().all(|r| r.chars().count() <= CODE_COLS), "{rows:?}");
+    assert!(rows[1].starts_with("  "));
+    assert_eq!(CODE_COLS, 46);
+    assert!(CODE_ROWS >= 20);
+}
+
+#[test]
+fn json_reader_handles_escapes() {
+    let line = r##"{"t": "line", "who": "PC", "seg": "x", "text": "<rect fill=\"#FFFFFF\"/> \u3042 \\"}"##;
+    assert_eq!(json_str(line, "text").as_deref(), Some("<rect fill=\"#FFFFFF\"/> \u{3042} \\"));
+    assert_eq!(json_str(line, "who").as_deref(), Some("PC"));
+}
+
+#[test]
+fn foreign_or_stale_lines_are_ignored() {
+    let mut p = Panel::new();
+    p.apply_event(&ev("start", "Mac", "m1", None));
+    // A line for another take or the other body does not draw.
+    p.apply_event(&ev("line", "PC", "m1", Some("<circle cx=\"86\" cy=\"64\" r=\"10\" fill=\"#E8ECF0\"/>")));
+    p.apply_event(&ev("line", "Mac", "old", Some("<circle cx=\"86\" cy=\"64\" r=\"10\" fill=\"#E8ECF0\"/>")));
+    assert!(p.mac.elems.is_empty() && p.pc.elems.is_empty());
+    p.apply_event(&ev("end", "Mac", "m1", None));
+    assert!(!p.is_drawing());
+    assert!(p.is_visible(), "the finished drawing stays up");
+}
+
+/// Offline previews (`T38_PREVIEW_DIR=... cargo test --release -- --ignored dump_selfportrait`): replays the real
+/// model outputs in `T38_RUNS` (mac_*.svg / pc_*.svg) through the panel and writes PPMs of the 437x720 column.
+#[test]
+#[ignore]
+fn dump_selfportrait_previews() {
+    let (Ok(dir), Ok(runs)) = (std::env::var("T38_PREVIEW_DIR"), std::env::var("T38_RUNS")) else { return };
+    let ppm = |img: &[u8], w: i32, h: i32| {
+        let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
+        out.extend_from_slice(img);
+        out
+    };
+    for n in 1..=3 {
+        let mac = std::fs::read_to_string(format!("{runs}/mac_{n}.svg")).unwrap_or_default();
+        let pc = std::fs::read_to_string(format!("{runs}/pc_{n}.svg")).unwrap_or_default();
+        let mut p = Panel::new();
+        p.apply_event(&ev("start", "Mac", "m", None));
+        for l in mac.lines() {
+            if let Some(r) = p.apply_event(&ev("line", "Mac", "m", Some(l))) {
+                println!("T38 mac_{n} NICE_BOAT {r}");
+            }
+        }
+        p.apply_event(&ev("end", "Mac", "m", None));
+        std::fs::write(format!("{dir}/panel_mac_done_{n}.ppm"), ppm(p.image(), PANEL_W, PANEL_H)).unwrap();
+        p.apply_event(&ev("start", "PC", "p", None));
+        let pl: Vec<&str> = pc.lines().collect();
+        for (i, l) in pl.iter().enumerate() {
+            if let Some(r) = p.apply_event(&ev("line", "PC", "p", Some(l))) {
+                println!("T38 pc_{n} NICE_BOAT {r}");
+            }
+            if i + 1 == pl.len() * 3 / 5 {
+                std::fs::write(format!("{dir}/panel_pc_mid_{n}.ppm"), ppm(p.image(), PANEL_W, PANEL_H)).unwrap();
+            }
+        }
+        p.apply_event(&ev("end", "PC", "p", None));
+        std::fs::write(format!("{dir}/panel_both_done_{n}.ppm"), ppm(p.image(), PANEL_W, PANEL_H)).unwrap();
+        println!("T38 run {n}: mac {} elems, pc {} elems", p.mac.elems.len(), p.pc.elems.len());
+    }
+}
+
+/// Full on-air frame with the panel, through the real stage renderer and the real `poll` path
+/// (`T38_PREVIEW_DIR=... T38_RUNS=... cargo test --release -- --ignored dump_selfportrait_frame`).
+#[test]
+#[ignore]
+fn dump_selfportrait_frame() {
+    use crate::fuse::AirState;
+    use crate::stage::{SceneCue, StageWorld, FRAME_BYTES, HEIGHT, OTHER_LINE_BRAIN, WIDTH};
+    let (Ok(dir), Ok(runs)) = (std::env::var("T38_PREVIEW_DIR"), std::env::var("T38_RUNS")) else { return };
+    let work = std::env::temp_dir().join(format!("t38_frame_{}", std::process::id()));
+    std::fs::create_dir_all(work.join("selfportrait")).unwrap();
+    let path = events_path(&work);
+    std::fs::write(&path, "").unwrap();
+    let t0 = std::time::Instant::now();
+    poll(&work, t0); // the watcher starts at the end of the file
+    let mac = std::fs::read_to_string(format!("{runs}/mac_1.svg")).unwrap();
+    let pc = std::fs::read_to_string(format!("{runs}/pc_1.svg")).unwrap();
+    let mut evs = vec![ev("start", "Mac", "m", None)];
+    evs.extend(mac.lines().map(|l| ev("line", "Mac", "m", Some(l))));
+    evs.push(ev("end", "Mac", "m", None));
+    evs.push(ev("start", "PC", "p", None));
+    let pl: Vec<&str> = pc.lines().collect();
+    evs.extend(pl[..pl.len() * 3 / 5].iter().map(|l| ev("line", "PC", "p", Some(l))));
+    std::fs::write(&path, evs.join("\n") + "\n").unwrap();
+    let r = poll(&work, t0 + std::time::Duration::from_secs(1));
+    assert!(r.nice_boat.is_none(), "{r:?}");
+    let mut world = StageWorld::new();
+    let mut buf = vec![0u8; FRAME_BYTES];
+    for f in 0..90u64 {
+        world.step_and_render(&mut buf, AirState::Live, f * 2, "PC", 0.5, &SceneCue::default(), None, OTHER_LINE_BRAIN);
+    }
+    let mut out = format!("P6\n{WIDTH} {HEIGHT}\n255\n").into_bytes();
+    out.extend_from_slice(&buf);
+    std::fs::write(format!("{dir}/onair_frame_pc_mid.ppm"), out).unwrap();
+    let _ = std::fs::remove_dir_all(&work);
+}
