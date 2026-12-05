@@ -239,7 +239,7 @@
   // On any failure the page drops the module and goes back to the last module that ran well (or the scene).
   // A true infinite loop freezes the page; the helper notices the frames stop and rebuilds Chrome.
   var BUILD_MS = 200, UPDATE_MS = 8, SLOW_FRAMES = 30;
-  var THREE_ALLOWED = ["AmbientLight", "BackSide", "BoxGeometry", "CapsuleGeometry", "CatmullRomCurve3", "CircleGeometry", "Color", "ConeGeometry", "CubicBezierCurve3", "CylinderGeometry", "DirectionalLight", "DodecahedronGeometry", "DoubleSide", "Euler", "ExtrudeGeometry", "Fog", "FrontSide", "Group", "HemisphereLight", "IcosahedronGeometry", "InstancedMesh", "LatheGeometry", "Line", "LineBasicMaterial", "LineCurve3", "MathUtils", "Matrix4", "Mesh", "MeshBasicMaterial", "MeshLambertMaterial", "MeshNormalMaterial", "MeshPhongMaterial", "MeshPhysicalMaterial", "MeshStandardMaterial", "MeshToonMaterial", "Object3D", "OctahedronGeometry", "Path", "PlaneGeometry", "PointLight", "QuadraticBezierCurve3", "Quaternion", "RingGeometry", "Shape", "ShapeGeometry", "SphereGeometry", "SpotLight", "TetrahedronGeometry", "TorusGeometry", "TorusKnotGeometry", "TubeGeometry", "Vector2", "Vector3"];
+  var THREE_ALLOWED = ["AmbientLight", "BackSide", "Box3", "BoxGeometry", "CapsuleGeometry", "CatmullRomCurve3", "CircleGeometry", "Color", "ConeGeometry", "CubicBezierCurve3", "CylinderGeometry", "DirectionalLight", "DodecahedronGeometry", "DoubleSide", "EdgesGeometry", "Euler", "ExtrudeGeometry", "Fog", "FrontSide", "Group", "HemisphereLight", "IcosahedronGeometry", "InstancedMesh", "LatheGeometry", "Line", "LineBasicMaterial", "LineCurve3", "LineSegments", "MathUtils", "Matrix4", "Mesh", "MeshBasicMaterial", "MeshLambertMaterial", "MeshNormalMaterial", "MeshPhongMaterial", "MeshPhysicalMaterial", "MeshStandardMaterial", "MeshToonMaterial", "Object3D", "OctahedronGeometry", "Path", "PlaneGeometry", "PointLight", "Points", "PointsMaterial", "QuadraticBezierCurve3", "Quaternion", "RingGeometry", "Shape", "ShapeGeometry", "SphereGeometry", "Spherical", "SpotLight", "TetrahedronGeometry", "TorusGeometry", "TorusKnotGeometry", "TubeGeometry", "Vector2", "Vector3"];
   var MATH_ALLOWED = ["E", "PI", "abs", "acos", "asin", "atan", "atan2", "ceil", "cos", "exp", "floor", "hypot", "log", "max", "min", "pow", "random", "round", "sign", "sin", "sqrt", "tan", "trunc"];
   function frozenCopy(src, names) {
     var o = {};
@@ -337,6 +337,8 @@
     if (renderer) renderer.render(scene, camera);
     return r;
   };
+  // The helper only sends frames to the stream while a co-op module is running (never the demo cube).
+  window.__coopActive = function () { return mod ? mod.sig : ""; };
   window.clearModule = function () {
     unloadModule();
     window.__coopStatus = { sig: "", state: "none", reason: "" };
