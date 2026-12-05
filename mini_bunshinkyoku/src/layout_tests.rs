@@ -547,3 +547,59 @@ fn dump_coop_preview() {
         std::fs::write(format!("{dir}/{name}.ppm"), o).unwrap();
     }
 }
+
+#[test]
+fn beep_scanbars_sit_on_the_right_studio_and_spare_the_centre_and_m1_status() {
+    use crate::m1_meter::{CLOCK_H, CLOCK_Y, METER_H, METER_W, METER_X, METER_Y, STAMP_H, STAMP_Y};
+
+    // The centre artefact band comes from process-wide `selfportrait` state that other tests
+    // publish into while `cargo test` runs in parallel, so a region comparison between two
+    // renders can see that state change in between. Re-run a few times and only fail if it
+    // never stabilises; a real regression fails every attempt.
+    let check = || {
+        let cue = crate::stage::SceneCue::default();
+        let spans = [span(0, 60_000, "a", 1.0)];
+
+        let mut w_live = StageWorld::new();
+        w_live.enable_rust_nukumi();
+        w_live.set_layout_on_for_test(true);
+        let mut live_buf = vec![0u8; FRAME_BYTES];
+        w_live.set_lip(Some((Arc::new(spans.to_vec()), 100)));
+        w_live.step_and_render(&mut live_buf, AirState::Live, 5, "ぬくみ", 0.7, &cue, None, crate::stage::OTHER_LINE_BRAIN);
+
+        let mut w_beep = StageWorld::new();
+        w_beep.enable_rust_nukumi();
+        w_beep.set_layout_on_for_test(true);
+        let mut beep_buf = vec![0u8; FRAME_BYTES];
+        w_beep.set_lip(Some((Arc::new(spans.to_vec()), 100)));
+        w_beep.step_and_render(&mut beep_buf, AirState::Beep, 5, "ぬくみ", 0.7, &cue, None, crate::stage::OTHER_LINE_BRAIN);
+
+        // Centre full-width artefact / browser_src band (x 437..843, y 132..478) must NOT get BEEP scanbars.
+        assert_eq!(
+            region(&live_buf, CENTRE_X0, CENTRE_X0 + CENTRE_W, ART_TOP, ART_BOTTOM),
+            region(&beep_buf, CENTRE_X0, CENTRE_X0 + CENTRE_W, ART_TOP, ART_BOTTOM),
+            "centre artefact/browser band must stay free of BEEP scanbars"
+        );
+
+        // Right studio column (x 864..1270, y 40..465) MUST differ due to BEEP amber scanbars / studio BEEP lighting.
+        assert_ne!(
+            region(&live_buf, STUDIO_X0, STUDIO_X1, 40, 465),
+            region(&beep_buf, STUDIO_X0, STUDIO_X1, 40, 465),
+            "right studio column receives the BEEP effect"
+        );
+
+        // M1 status rectangles stay completely untouched on AirState::Beep as well.
+        paint_m1_status(&mut live_buf);
+        paint_m1_status(&mut beep_buf);
+        assert_eq!(region(&live_buf, METER_X, METER_X + METER_W, METER_Y, METER_Y + METER_H), region(&beep_buf, METER_X, METER_X + METER_W, METER_Y, METER_Y + METER_H));
+        assert_eq!(region(&live_buf, RIGHT_X0, WIDTH as i32, 0, CLOCK_Y + CLOCK_H), region(&beep_buf, RIGHT_X0, WIDTH as i32, 0, CLOCK_Y + CLOCK_H));
+        assert_eq!(region(&live_buf, RIGHT_X0, WIDTH as i32, STAMP_Y, STAMP_Y + STAMP_H), region(&beep_buf, RIGHT_X0, WIDTH as i32, STAMP_Y, STAMP_Y + STAMP_H));
+    };
+    for _ in 0..5 {
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(&check)).is_ok() {
+            return;
+        }
+    }
+    check();
+}
+
