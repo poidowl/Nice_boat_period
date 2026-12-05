@@ -611,11 +611,53 @@ class Rotation:
 PLAIN_LINE = "Keep it to one short spoken sentence (at most 16 words), plain ASCII: no em dashes, no code, no quotes from the SVG."
 
 
+def _clip(line: str, n: int) -> str:
+    return line if len(line) <= n else line[:n] + "…"
+
+
+def highlights(lines: list[str], n: int = 4, line_max: int = 90) -> list[str]:
+    """描き終わった絵から、話のネタになる行を最大 n 行。注釈（<!-- -->）を優先し、足りなければ末尾の図形で埋める。出た順。"""
+    remarks = [(i, x) for i, x in enumerate(lines or []) if remark_of(x)]
+    shapes = [(i, x) for i, x in enumerate(lines or []) if is_shape(x)]
+    picked = remarks[-n:]
+    if len(picked) < n:
+        have = {i for i, _ in picked}
+        extra = [p for p in shapes if p[0] not in have][-(n - len(picked)):]
+        picked = sorted(picked + extra)
+    return [_clip(x, line_max) for _, x in picked]
+
+
+def _score_note(rec: dict) -> str:
+    if rec.get("score"):
+        m, t = rec["score"]
+        note = f"{m} of {t} shapes match the sheet"
+    else:
+        note = f"{rec.get('shapes', 0)} shapes"
+    if not rec.get("ok"):
+        note += ", unfinished"
+    return note
+
+
+def _finished_line(rec: dict) -> str:
+    s = rec.get("subject")
+    what = LiveBoard._what(s) if s is not None else "a picture"
+    return f"{what} ({_score_note(rec)})."
+
+
+def _finished_block(rec: dict, label: str) -> str:
+    body = f"{label}: {_finished_line(rec)}"
+    hs = rec.get("highlights") or []
+    if hs:
+        body += "\n" + "\n".join(hs)
+    return body
+
+
 class LiveBoard:
     """いま描いている絵の様子（描くスレッドが書き、漫才のスレッドが読む）。漫才のプロンプトに入れる文を作る。"""
 
     TAIL = 4          # プロンプトに入れる直近の行数
     LINE_MAX = 90     # 一行の長さの上限（長いコードは切る）
+    HIGHLIGHTS = 4    # 描き終わった絵から拾う、話のネタになる行（注釈を優先）
 
     def __init__(self):
         self.lock = threading.Lock()
@@ -623,7 +665,8 @@ class LiveBoard:
         self.lines: list[str] = []
         self.shapes = 0
         self.drawing = False
-        self.last: dict | None = None     # 描き終わった直前の絵 {subject, shapes, score, ok}
+        self.last: dict | None = None     # 描き終わった直前の絵 {subject, shapes, score, ok, highlights}
+        self.done: dict[str, dict] = {}   # 描く人ごとの、いちばん新しい描き終わり（再起動で消える。T-40）
         self.events: deque = deque()      # 司会が読む知らせ（("start"|"end", dict)）
 
     def begin(self, subj: Subject) -> None:
@@ -645,10 +688,14 @@ class LiveBoard:
         with self.lock:
             subj = self.subject
             sc = score(all_lines, subj.spec_key) if (subj and subj.spec_key) else None
-            self.last = {"subject": subj, "shapes": self.shapes, "score": sc, "ok": ok}
+            rec = {"subject": subj, "shapes": self.shapes, "score": sc, "ok": ok,
+                   "highlights": highlights(all_lines, self.HIGHLIGHTS, self.LINE_MAX)}
+            self.last = rec
+            if subj is not None:
+                self.done[subj.drawer] = rec
             self.drawing = False
-            self.events.append(("end", dict(self.last)))
-            return dict(self.last)
+            self.events.append(("end", dict(rec)))
+            return dict(rec)
 
     def pop_events(self) -> list:
         out = []
@@ -681,9 +728,14 @@ class LiveBoard:
         return s.title_en
 
     def context_en(self, me: str) -> str:
-        """漫才の一行のプロンプトに入れる「いま左で描いている絵」のブロック（英語）。"""
+        """漫才の一行のプロンプトに入れる「いま左で描いている絵」のブロック（英語）。
+
+        T-40（P 12/5「待ってる方はその前の相方の書いたものと自分があらたに書き加えたものをネタに」）:
+        見ている側は、いまの絵に加えて、相方の直前の絵と自分の直前の絵（要点の行と点数）も使える。
+        描いている側には、自分の直前の絵の一行だけ足す（短い）。追加の通信はしない。"""
         with self.lock:
             s, drawing, lines, n, last = self.subject, self.drawing, list(self.lines), self.shapes, self.last
+            done = dict(self.done)
         if s is None:
             return ("LIVE CODING: on the left of the screen, you two take turns drawing pictures in SVG code, live. "
                     "The first drawing is about to start. Talk about what you are going to draw.")
@@ -691,7 +743,7 @@ class LiveBoard:
         if drawing:
             exp = s.expected
             prog = (f"{n} of {exp} shapes drawn" if exp else f"{n} shapes drawn so far (aiming for about {FREE_SHAPES})")
-            tail = [x if len(x) <= self.LINE_MAX else x[: self.LINE_MAX] + "…" for x in lines[-self.TAIL:]]
+            tail = [_clip(x, self.LINE_MAX) for x in lines[-self.TAIL:]]
             head = (f"LIVE CODING (on the left of the screen, right now): {drawer} is drawing {self._what(s)} "
                     f"by writing SVG code line by line. Progress: {prog}.\n")
             head += ("The last lines " + drawer + " wrote:\n" + "\n".join(tail) + "\n") if tail else (
@@ -702,21 +754,54 @@ class LiveBoard:
             else:
                 head += (f"You are watching {drawer} draw. Tsukkomi on what {drawer} just drew: a shape, a colour, "
                          "a remark, the slow progress. Talk like a person, not like code.")
-            return head + "\n" + PLAIN_LINE
-        lst = last or {}
-        res = ""
-        if lst.get("score"):
-            m, t = lst["score"]
-            res = f" {m} of {t} shapes match the reference sheet."
-        elif lst:
-            res = f" It has {lst.get('shapes', 0)} shapes."
-        if lst and not lst.get("ok"):
-            res += " It stopped before it was finished."
-        nxt = "The next drawing starts in a moment."
-        tail = ("You drew it: brag about it or make excuses." if me == s.drawer
-                else f"Give your verdict on {drawer}'s drawing, tsukkomi style.")
-        return (f"LIVE CODING (on the left of the screen): {drawer} just finished drawing {self._what(s)} in SVG code."
-                f"{res} {nxt}\n{tail}\n{PLAIN_LINE}")
+        else:
+            lst = last or {}
+            res = ""
+            if lst.get("score"):
+                m, t = lst["score"]
+                res = f" {m} of {t} shapes match the reference sheet."
+            elif lst:
+                res = f" It has {lst.get('shapes', 0)} shapes."
+            if lst and not lst.get("ok"):
+                res += " It stopped before it was finished."
+            nxt = "The next drawing starts in a moment."
+            if lst.get("highlights"):
+                res += "\nKey lines:\n" + "\n".join(lst["highlights"])
+            cue = ("You drew it: brag about it or make excuses." if me == s.drawer
+                   else f"Give your verdict on {drawer}'s drawing, tsukkomi style.")
+            head = (f"LIVE CODING (on the left of the screen): {drawer} just finished drawing {self._what(s)} in SVG code."
+                    f"{res} {nxt}\n{cue}")
+        mem = self._memory_en(me, s.drawer, drawing, done, last)
+        if mem:
+            head += "\n" + mem
+        return head + "\n" + PLAIN_LINE
+
+    def _memory_en(self, me: str, current_drawer: str, drawing: bool, done: dict, last: dict | None) -> str:
+        """描き終わった絵の短い思い出。見ている側は相方の前回と自分の前回、描いている側は自分の前回の一行。"""
+        def rec_of(k: str) -> dict | None:
+            r = done.get(k)
+            # いま話題の「描き終わったばかり」は上の段で出したので、ここでは繰り返さない
+            if r is None or (not drawing and last is not None and r is last):
+                return None
+            return r
+
+        if drawing and me == current_drawer:
+            mine = rec_of(me)
+            return ("Your previous picture: " + _finished_line(mine)) if mine else ""
+        bits = []
+        if drawing:
+            prev = rec_of(current_drawer)
+            if prev:
+                bits.append(_finished_block(prev, WHO[current_drawer] + "'s previous picture"))
+        mine = rec_of(me)
+        if mine and me != current_drawer:
+            bits.append(_finished_block(mine, "Your previous picture"))
+        elif mine and not drawing:
+            bits.append(_finished_block(mine, "Your previous picture"))
+        if not bits:
+            return ""
+        return ("EARLIER (you may compare, brag, or get back at them, still in one sentence):\n"
+                + "\n".join(bits))
 
 
 # 司会の知らせ（日本語・テンプレ）。視聴者のお題を含む行は kind=llm で流す（M1 のヒューズを通す）。

@@ -158,6 +158,98 @@ class LiveBoardTest(unittest.TestCase):
             for w in FORBIDDEN_ON_AIR:
                 self.assertNotIn(w, s)
 
+    def test_highlights_prefer_remarks_and_cap(self):
+        lines = (
+            ['<svg viewBox="0 0 240 210">']
+            + [f'<circle cx="{i}" cy="10" r="2" fill="#111111"/>' for i in range(8)]
+            + ["<!-- first note -->", '<rect x="1" y="2" width="3" height="4" fill="#ABCDEF"/>',
+               "<!-- second note -->", "</svg>"]
+        )
+        h = sp.highlights(lines, n=4)
+        self.assertEqual(len(h), 4)
+        self.assertIn("<!-- first note -->", h)
+        self.assertIn("<!-- second note -->", h)
+        self.assertIn('<rect x="1" y="2" width="3" height="4" fill="#ABCDEF"/>', h)
+        self.assertNotIn('<circle cx="0" cy="10" r="2" fill="#111111"/>', h, "early shapes are dropped first")
+        # remarks and the filler shapes stay in the order they were drawn
+        self.assertLess(h.index("<!-- first note -->"), h.index("<!-- second note -->"))
+        self.assertTrue(all(len(x) <= 90 for x in h))
+        long = "<!-- " + ("x" * 120) + " -->"
+        self.assertTrue(sp.highlights([long], n=1)[0].endswith("…"))
+        self.assertEqual(sp.highlights([], n=4), [])
+
+    def test_watcher_sees_partners_previous_and_own_last_finished(self):
+        """T-40: 待っている側は、いまの絵に加えて、相方の前回と自分の前回をネタにできる。"""
+        b = sp.LiveBoard()
+        # Mac finishes a self-portrait
+        b.begin(sp.Subject.self_portrait("maru3"))
+        mac_lines = MAC_SPEC_SVG.split("\n")[:5] + ["<!-- my big round body -->"]
+        for line in mac_lines:
+            b.add_line(line)
+        b.end(True, mac_lines)
+        # PC finishes a free duck
+        duck = ['<svg viewBox="0 0 240 240">', "<!-- beak. it is orange. trust me -->",
+                '<ellipse cx="205" cy="95" rx="18" ry="8" fill="#F97316"/>']
+        b.begin(sp.Subject.free("robo", "a rubber duck", "アヒルのおもちゃ"))
+        for line in duck:
+            b.add_line(line)
+        b.end(True, duck)
+        # PC starts drawing Mac (partner portrait). Mac is waiting.
+        b.begin(sp.Subject.partner_portrait("robo"))
+        b.add_line('<svg viewBox="0 0 240 210">')
+        b.add_line("<!-- tiny feet first -->")
+        watcher, drawer = b.context_en("maru3"), b.context_en("robo")
+        # (a) what the partner is drawing now
+        self.assertIn("PC is drawing a portrait of Mac", watcher)
+        self.assertIn("<!-- tiny feet first -->", watcher)
+        self.assertIn("You are watching PC draw", watcher)
+        # (b) the partner's previous finished drawing
+        self.assertIn("PC's previous picture: a rubber duck", watcher)
+        self.assertIn("<!-- beak. it is orange. trust me -->", watcher)
+        # (c) the watcher's own last finished drawing, with the score
+        self.assertIn("Your previous picture: a self-portrait of Mac", watcher)
+        self.assertIn("match the sheet", watcher)
+        self.assertIn("<!-- my big round body -->", watcher)
+        self.assertIn("EARLIER", watcher)
+        self.assertIn("compare, brag, or get back", watcher)
+        # drawer gets only a one-line note of their own previous (no highlight dump)
+        self.assertIn("Your previous picture: a rubber duck", drawer)
+        self.assertNotIn("<!-- beak. it is orange. trust me -->", drawer)
+        self.assertNotIn("EARLIER", drawer)
+        self.assertNotIn("self-portrait of Mac", drawer, "the drawer is not handed the partner's last picture")
+        # compact: at most HIGHLIGHTS lines of code/remarks per past drawing in the watcher prompt
+        earlier = watcher.split("EARLIER", 1)[1]
+        past_code = [x for x in earlier.splitlines() if x.startswith("<") or x.startswith("<!--")]
+        self.assertLessEqual(len(past_code), 2 * sp.LiveBoard.HIGHLIGHTS, past_code)
+        for w in FORBIDDEN_ON_AIR:
+            self.assertNotIn(w, watcher)
+            self.assertNotIn(w, drawer)
+        # a fresh board (loop restart) has no memory
+        fresh = sp.LiveBoard()
+        fresh.begin(sp.Subject.self_portrait("robo"))
+        fresh.add_line('<svg viewBox="0 0 200 330">')
+        self.assertNotIn("EARLIER", fresh.context_en("maru3"))
+        self.assertNotIn("Your previous picture", fresh.context_en("robo"))
+
+    def test_just_finished_does_not_repeat_itself_in_earlier(self):
+        b = sp.LiveBoard()
+        mac_lines = MAC_SPEC_SVG.split("\n") + ["<!-- chin light -->"]
+        b.begin(sp.Subject.self_portrait("maru3"))
+        for line in mac_lines:
+            b.add_line(line)
+        last = b.end(True, mac_lines)
+        self.assertEqual(last["score"], (12, 12))
+        self.assertIn("<!-- chin light -->", last["highlights"])
+        after = b.context_en("robo")
+        self.assertIn("just finished", after)
+        self.assertIn("12 of 12 shapes match", after)
+        self.assertIn("Key lines:", after)
+        self.assertNotIn("EARLIER", after, "the just-finished picture is not also listed as earlier")
+        # the drawer of the just-finished picture also doesn't see it twice
+        mine = b.context_en("maru3")
+        self.assertNotIn("EARLIER", mine)
+        self.assertEqual(mine.count("self-portrait of Mac"), 1)
+
 
 def lc_show(work: Path, robo_url: str, maru_url: str, *extra) -> L.Show:
     a = L.build_args(["--work", str(work), "--talk-mode", "livecoding", "--robo-url", robo_url, "--maru3-url", maru_url,
