@@ -29,7 +29,7 @@ class BeepRowdyTest(unittest.TestCase):
     FUSE_RS = Path(__file__).resolve().parent.parent / "src" / "fuse.rs"
 
     def _show(self, d, *argv):
-        a = L.build_args(["--work", d, "--no-detect-model", *argv])
+        a = L.build_args(["--work", d, "--talk-mode", "topic", "--no-detect-model", *argv])
         L.apply_cast(a)
         show = L.Show(a)
         show.meas = MEAS
@@ -156,7 +156,7 @@ class BeepRowdyTest(unittest.TestCase):
         maru = MockLlama(MARU_LINES, DECISION, 42.0)
         with tempfile.TemporaryDirectory() as d:
             try:
-                a = L.build_args(["--work", d, "--robo-url", robo.url, "--maru3-url", maru.url, "--no-detect-model",
+                a = L.build_args(["--work", d, "--talk-mode", "topic", "--robo-url", robo.url, "--maru3-url", maru.url, "--no-detect-model",
                                   "--beep-rate", "1"])
                 L.apply_cast(a)
                 show = L.Show(a)
@@ -186,7 +186,7 @@ class BeepRowdyTest(unittest.TestCase):
         maru = MockLlama(MARU_LINES, DECISION, 42.0)
         with tempfile.TemporaryDirectory() as d:
             try:
-                a = L.build_args(["--work", d, "--robo-url", robo.url, "--maru3-url", maru.url, "--no-detect-model",
+                a = L.build_args(["--work", d, "--talk-mode", "topic", "--robo-url", robo.url, "--maru3-url", maru.url, "--no-detect-model",
                                   "--beep-rate", "0", "--temperature", "0.95"])
                 L.apply_cast(a)
                 show = L.Show(a)

@@ -137,7 +137,7 @@ class SpoolTest(unittest.TestCase):
 
 class ShowTest(unittest.TestCase):
     def _show(self, d, maru_url, *argv):
-        a = L.build_args(["--work", d, "--maru3-url", maru_url, "--robo-url", maru_url, "--no-topic-gen", "--en-timeout", "2", *argv])
+        a = L.build_args(["--work", d, "--talk-mode", "topic", "--maru3-url", maru_url, "--robo-url", maru_url, "--no-topic-gen", "--en-timeout", "2", *argv])
         L.apply_cast(a)
         return L.Show(a)
 
@@ -170,7 +170,7 @@ class AirLineTest(unittest.TestCase):
         maru = T.MockLlama(list(T.MARU_LINES), T.DECISION, 42.0)
         try:
             with tempfile.TemporaryDirectory() as d:
-                a = L.build_args(["--work", d, "--maru3-url", maru.url, "--robo-url", maru.url, "--no-topic-gen"])
+                a = L.build_args(["--work", d, "--talk-mode", "topic", "--maru3-url", maru.url, "--robo-url", maru.url, "--no-topic-gen"])
                 L.apply_cast(a)
                 show = L.Show(a)
                 self.assertTrue(show.air_llm("maru3", "boke", "傘"))
@@ -188,7 +188,7 @@ class AirLineTest(unittest.TestCase):
         maru = T.MockLlama(list(T.MARU_LINES), T.DECISION, 42.0)
         try:
             with tempfile.TemporaryDirectory() as d:
-                a = L.build_args(["--work", d, "--maru3-url", maru.url, "--robo-url", maru.url, "--no-topic-gen"])
+                a = L.build_args(["--work", d, "--talk-mode", "topic", "--maru3-url", maru.url, "--robo-url", maru.url, "--no-topic-gen"])
                 L.apply_cast(a)
                 show = L.Show(a)
                 show.brains["maru3"].translate_ja = lambda *a, **k: ""

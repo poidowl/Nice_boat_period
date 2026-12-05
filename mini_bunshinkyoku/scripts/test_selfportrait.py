@@ -203,7 +203,7 @@ class SelfPortraitTest(unittest.TestCase):
     def test_loop_starts_mac_then_pc_in_the_background_and_skips_a_down_machine(self):
         srv = LlamaServer(SAMPLE)
         try:
-            a = L.build_args(["--work", str(self.work), "--selfportrait-first", "0", "--selfportrait-every", "1800",
+            a = L.build_args(["--work", str(self.work), "--talk-mode", "topic", "--selfportrait-first", "0", "--selfportrait-every", "1800",
                               "--no-detect-model"])
             show = L.Show(a, brains={
                 "robo": L.Brain("robo", srv.url, "m", "PC"),
@@ -250,7 +250,7 @@ class SelfPortraitTest(unittest.TestCase):
         self.assertFalse(b.gate.busy())
 
     def test_every_zero_turns_it_off(self):
-        a = L.build_args(["--work", str(self.work), "--selfportrait-every", "0", "--selfportrait-first", "0",
+        a = L.build_args(["--work", str(self.work), "--talk-mode", "topic", "--selfportrait-every", "0", "--selfportrait-first", "0",
                           "--no-detect-model"])
         show = L.Show(a, brains={"robo": L.Brain("robo", "http://127.0.0.1:9/v1", "m", "PC"),
                                  "maru3": L.Brain("maru3", "http://127.0.0.1:9/v1", "m", "Mac")})

@@ -225,3 +225,66 @@ fn dump_selfportrait_frame() {
     std::fs::write(format!("{dir}/onair_frame_pc_mid.ppm"), out).unwrap();
     let _ = std::fs::remove_dir_all(&work);
 }
+
+// ------------------------------------------------------------------------------------------------ T-39 live coding
+
+fn ev_start(who: &str, seg: &str, vb: &str, subject: &str) -> String {
+    format!("{{\"t\": \"start\", \"who\": \"{who}\", \"seg\": \"{seg}\", \"vb\": \"{vb}\", \"subject\": \"{subject}\"}}")
+}
+
+#[test]
+fn start_event_sets_the_take_canvas_and_the_header_subject() {
+    let mut p = Panel::new();
+    // Mac draws its partner: PC's tall canvas in Mac's slot.
+    assert_eq!(p.apply_event(&ev_start("Mac", "a", "200 330", "portrait of PC")), None);
+    assert_eq!(p.mac.vb, (200, 330));
+    assert_eq!(p.header(), "Mac is drawing: portrait of PC");
+    assert_eq!(p.apply_event(&ev("line", "Mac", "a", Some("<svg viewBox=\"0 0 200 330\">"))), None);
+    assert_eq!(p.rows.last().unwrap().1, RowKind::Code, "header for the partner canvas is accepted");
+    p.apply_event(&ev("line", "Mac", "a", Some("<rect x=\"22\" y=\"8\" width=\"156\" height=\"314\" rx=\"10\" ry=\"10\" fill=\"#1C1E26\"/>")));
+    assert_eq!(p.mac.elems.len(), 1);
+    // The drawer's own header is now the wrong canvas for this take.
+    assert_eq!(parse_line_vb("<svg viewBox=\"0 0 240 210\">", p.mac.vb), Line::Reject);
+    p.apply_event(&ev("end", "Mac", "a", None));
+    assert_eq!(p.header(), "Mac & PC live coding (SVG)");
+    // Free subject 240x240 on PC; bad vb falls back to the drawer's body.
+    p.apply_event(&ev_start("PC", "b", "240 240", "a rubber duck"));
+    assert_eq!(p.pc.vb, (240, 240));
+    assert_eq!(p.mac.elems.len(), 1, "the other slot keeps its last picture");
+    p.apply_event(&ev_start("PC", "c", "9999 1", "x"));
+    assert_eq!(p.pc.vb, (200, 330));
+    assert_eq!(parse_vb(Some("240 240 1"), Who::Mac), (240, 210));
+    assert_eq!(parse_vb(None, Who::Pc), (200, 330));
+}
+
+#[test]
+fn every_canvas_fits_inside_its_own_slot_box() {
+    for who in [Who::Mac, Who::Pc] {
+        for vb in [(240, 210), (200, 330), (240, 240), (50, 600), (600, 50)] {
+            let (ox, oy, s) = who.place(vb);
+            let (bx, bw) = who.slot_box();
+            assert!(ox >= bx - 0.01 && ox + vb.0 as f32 * s <= bx + bw + 0.01, "{who:?} {vb:?}");
+            assert!(oy >= (ART_Y0 + 20) as f32 && oy + vb.1 as f32 * s <= (ART_Y0 + ART_H) as f32, "{who:?} {vb:?}");
+        }
+    }
+    // The two boxes never overlap.
+    let (mx, mw) = Who::Mac.slot_box();
+    let (px, _) = Who::Pc.slot_box();
+    assert!(mx + mw < px);
+}
+
+#[test]
+fn a_subject_that_trips_the_fuse_fires_nice_boat_before_anything_is_drawn() {
+    let mut p = Panel::new();
+    let r = p.apply_event(&ev_start("PC", "v", "240 240", "see http://example.com"));
+    assert!(r.as_deref().is_some_and(|s| s.starts_with("selfportrait:")), "{r:?}");
+    assert!(!p.is_drawing());
+    // The take's lines are ignored afterwards.
+    assert_eq!(p.apply_event(&ev("line", "PC", "v", Some("<circle cx=\"86\" cy=\"64\" r=\"10\" fill=\"#E8ECF0\"/>"))), None);
+    assert!(p.pc.elems.is_empty());
+    // A mild word in a subject is masked in the header, like a remark.
+    p.apply_event(&ev_start("Mac", "w", "240 240", "a shit cake"));
+    assert!(p.header().contains("s**t"), "{}", p.header());
+    // Non-ASCII never reaches the header font.
+    assert_eq!(subject_label("\u{304a}\u{306b}\u{304e}\u{308a} duck"), "???? duck");
+}

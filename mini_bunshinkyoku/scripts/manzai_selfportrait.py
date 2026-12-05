@@ -29,12 +29,12 @@ MAX_TOKENS = {"maru3": 1400, "robo": 2600}
 MAX_LINES = 120
 EVENTS_MAX_BYTES = 512 * 1024
 
-SYSTEM = """You are {NAME}, a computer who is a comedian on a live manzai stream. You are going to DRAW YOURSELF live, by writing an SVG, one line at a time, while viewers watch your code appear.
+SYSTEM = """You are {NAME}, a computer who is a comedian on a live manzai stream. {TASK}
 
 Rules:
 - Output ONLY the SVG. No markdown fences, no explanation before or after.
 - First line exactly: <svg viewBox="{VIEWBOX}">
-- Then ONE element per line, in the exact order given in MY BODY below, using the exact coordinates and hex colours. Draw what the sheet says; if you think you can improve a detail, you may, but keep the layout.
+{ORDER}
 - Allowed tags: rect, circle, ellipse. Allowed attributes: x y width height rx ry cx cy r fill transform. Use fill="#RRGGBB" only and plain numbers (no units). transform may use rotate(), translate(), scale() only. For rounded corners use rx and ry. No path, no stroke, no gradients, no filter, no style, no script, no text, no image, no use/href.
 - Before an element you may write a very short remark as an XML comment on its own line, in your own voice (English, at most 40 characters, at most 6 remarks in total), e.g. <!-- left foot, careful -->. Remarks are optional and must be about the drawing.
 - Last line exactly: </svg>
@@ -89,8 +89,14 @@ Draw in THIS ORDER (back to front). Colours are exact hex.
 }
 
 
+TASK_SELF = "You are going to DRAW YOURSELF live, by writing an SVG, one line at a time, while viewers watch your code appear."
+ORDER_SPEC = ("- Then ONE element per line, in the exact order given in {SHEET} below, using the exact coordinates and hex colours. "
+              "Draw what the sheet says; if you think you can improve a detail, you may, but keep the layout.")
+
+
 def system_for(key: str) -> str:
-    return SYSTEM.replace("{NAME}", WHO[key]).replace("{VIEWBOX}", VIEWBOX[key]).replace("{SPEC}", SPEC[key])
+    return (SYSTEM.replace("{TASK}", TASK_SELF).replace("{ORDER}", ORDER_SPEC.replace("{SHEET}", "MY BODY"))
+            .replace("{NAME}", WHO[key]).replace("{VIEWBOX}", VIEWBOX[key]).replace("{SPEC}", SPEC[key]))
 
 
 def strip_think_prefix(text: str) -> str:
@@ -309,19 +315,24 @@ DRAW_SLOT = {"maru3": 1, "robo": 3}  # 実測 12/5: Mac 8090 は2枠、PC 8080 �
 
 def draw(work: Path, key: str, url: str, model: str, timeout: float = 400.0, should_stop=lambda: False,
          events: Events | None = None, gate: BrainGate | None = None, slot: int | None = -1,
-         grace: float = 1.5) -> dict:
-    """key（maru3=Mac / robo=PC）に自分を描かせる。行はそのまま（直さず）events に流す。漫才が優先。"""
+         grace: float = 1.5, subject: "Subject | None" = None, on_line=None) -> dict:
+    """key（maru3=Mac / robo=PC）に subject（既定は自画像）を描かせる。行はそのまま（直さず）events に流す。漫才が優先。
+
+    on_line(line) は書き終わった行ごとに呼ぶ（漫才のプロンプトに今の絵の様子を入れるため。追加の通信はしない）。"""
     ev = events or Events(work)
+    subj = subject or Subject.self_portrait(key)
     seg = f"{int(time.time() * 1000)}-{key}"
-    stats: dict = {"who": WHO[key], "seg": seg, "lines": 0}
+    stats: dict = {"who": WHO[key], "seg": seg, "lines": 0, "subject": subj.kind, "title": subj.title_en}
     if slot == -1:
         slot = DRAW_SLOT.get(key)
-    ev.put(t="start", who=WHO[key], seg=seg)
+    ev.put(t="start", who=WHO[key], seg=seg, vb=f"{subj.viewbox[0]} {subj.viewbox[1]}", subject=subj.header_en)
     try:
-        for line in stream_yielding(url, model, system_for(key), USER, MAX_TOKENS[key], timeout, stats,
+        for line in stream_yielding(url, model, subj.system(), subj.user(), subj.max_tokens, timeout, stats,
                                     should_stop, gate, slot, grace):
             ev.put(t="line", who=WHO[key], seg=seg, text=line)
             stats["lines"] += 1
+            if on_line is not None:
+                on_line(line)
         stats["ok"] = True
     except (urllib.error.URLError, OSError, ValueError, KeyError) as e:
         stats["ok"] = False
@@ -333,3 +344,406 @@ def draw(work: Path, key: str, url: str, model: str, timeout: float = 400.0, sho
 def off(work: Path) -> bool:
     return (Path(work) / "selfportrait.off").exists() or os.environ.get("MANZAI_SELFPORTRAIT", "1").strip().lower() in (
         "0", "off", "false", "no")
+
+
+# ---------------------------------------------------------------------------
+# T-39 ライブコーディング実況（P 2026-12-05「お題にそって喋る必要がない。ライブコーディングを見ながら、そこに喋りをつけたす」）
+#
+# 絵は途切れず描き続ける（Mac と PC が交代、描き終わって ~10 秒で次）。お題は
+#   自画像（寸法書あり・お手本と照合）→ 相方の似顔絵（相方の寸法書・照合）→ 自由なお題（寸法書なし・照合なし）
+# の順に回る。視聴者の「お題：〇〇」は次の絵のお題になる（先に司会が kind=llm で読み、M1 のヒューズを通ってから）。
+# 漫才の各行のプロンプトに LiveBoard.context_en() を入れる（追加のモデル呼び出しはしない）。
+# ---------------------------------------------------------------------------
+import random
+import re
+from collections import deque
+
+FREE_VIEWBOX = (240, 240)
+FREE_MAX_TOKENS = 1500
+FREE_SHAPES = "8 to 20"
+
+# 自由なお題（丸・四角・楕円だけで描けるもの）。(英語の題, 司会が読む日本語)
+FREE_SUBJECTS = (
+    ("a rubber duck", "アヒルのおもちゃ"),
+    ("a coffee mug", "マグカップ"),
+    ("a cat face", "ネコの顔"),
+    ("an onigiri rice ball", "おにぎり"),
+    ("a snowman", "雪だるま"),
+    ("a rocket", "ロケット"),
+    ("a small house", "小さな家"),
+    ("a sunflower", "ひまわり"),
+    ("a takoyaki boat", "たこ焼き"),
+    ("a robot dog", "ロボット犬"),
+    ("a traffic light", "信号機"),
+    ("a strawberry shortcake", "いちごのショートケーキ"),
+    ("a penguin", "ペンギン"),
+    ("a kotatsu table", "こたつ"),
+    ("a daruma doll", "だるま"),
+    ("a bento box", "お弁当"),
+)
+
+TASK_PARTNER = ("You are going to DRAW YOUR PARTNER {PARTNER} live, by writing an SVG, one line at a time, "
+                "while viewers (and {PARTNER}) watch your code appear.")
+TASK_FREE = ("You are going to DRAW {TITLE} live, by writing an SVG, one line at a time, while viewers watch your code appear. "
+             "Nobody gave you a sheet: design it yourself, cute and readable, with " + FREE_SHAPES + " shapes.")
+ORDER_FREE = ("- Then ONE element per line, back to front (big background shapes first, small details last). "
+              "Keep everything inside the canvas.")
+SPEC_FREE = "CANVAS: viewBox=\"0 0 {W} {H}\" (x right, y down). Centre the subject on x={CX}. Everything is a plain filled shape."
+
+
+class Subject:
+    """一枚の絵のお題。kind: self / partner / free / viewer。"""
+
+    def __init__(self, kind: str, drawer: str, title_en: str, title_ja: str, viewbox: tuple[int, int],
+                 spec_key: str | None, max_tokens: int):
+        self.kind = kind
+        self.drawer = drawer
+        self.title_en = title_en
+        self.title_ja = title_ja
+        self.viewbox = viewbox
+        self.spec_key = spec_key      # 寸法書（照合のお手本）の体。自由なお題は None
+        self.max_tokens = max_tokens
+
+    @staticmethod
+    def _vb(key: str) -> tuple[int, int]:
+        _, _, w, h = VIEWBOX[key].split()
+        return int(w), int(h)
+
+    @classmethod
+    def self_portrait(cls, key: str) -> "Subject":
+        return cls("self", key, "myself", "自画像", cls._vb(key), key, MAX_TOKENS[key])
+
+    @classmethod
+    def partner_portrait(cls, key: str) -> "Subject":
+        p = PARTNER[key]
+        return cls("partner", key, f"my partner {WHO[p]}", f"相方の{WHO[p]}", cls._vb(p), p, MAX_TOKENS[p])
+
+    @classmethod
+    def free(cls, key: str, title_en: str, title_ja: str) -> "Subject":
+        return cls("free", key, title_en, title_ja, FREE_VIEWBOX, None, FREE_MAX_TOKENS)
+
+    @classmethod
+    def viewer(cls, key: str, text: str) -> "Subject":
+        return cls("viewer", key, text, text, FREE_VIEWBOX, None, FREE_MAX_TOKENS)
+
+    @property
+    def header_en(self) -> str:
+        """左の列の見出し（Rust が ASCII で出す。視聴者のお題の生の文字列は出さない）。"""
+        if self.kind == "self":
+            return "self-portrait"
+        if self.kind == "partner":
+            return f"portrait of {WHO[self.spec_key]}"
+        if self.kind == "viewer":
+            return "viewer request"
+        return self.title_en
+
+    @property
+    def expected(self) -> int | None:
+        return len(REF[self.spec_key]) if self.spec_key else None
+
+    def system(self) -> str:
+        vb = f"0 0 {self.viewbox[0]} {self.viewbox[1]}"
+        if self.kind == "self":
+            return system_for(self.drawer)
+        if self.kind == "partner":
+            p = self.spec_key
+            task = TASK_PARTNER.replace("{PARTNER}", WHO[p])
+            spec = SPEC[p].replace("MY BODY", "YOUR PARTNER'S BODY")
+            return (SYSTEM.replace("{TASK}", task).replace("{ORDER}", ORDER_SPEC.replace("{SHEET}", "YOUR PARTNER'S BODY"))
+                    .replace("{NAME}", WHO[self.drawer]).replace("{VIEWBOX}", vb).replace("{SPEC}", spec))
+        task = TASK_FREE.replace("{TITLE}", self.title_en if self.kind == "free" else f"「{self.title_en}」 (a viewer's request)")
+        spec = (SPEC_FREE.replace("{W}", str(self.viewbox[0])).replace("{H}", str(self.viewbox[1]))
+                .replace("{CX}", str(self.viewbox[0] // 2)))
+        return (SYSTEM.replace("{TASK}", task).replace("{ORDER}", ORDER_FREE)
+                .replace("{NAME}", WHO[self.drawer]).replace("{VIEWBOX}", vb).replace("{SPEC}", spec))
+
+    def user(self) -> str:
+        if self.kind == "self":
+            return USER
+        if self.kind == "partner":
+            return f"Start drawing your partner {WHO[self.spec_key]} now."
+        return "Start drawing now."
+
+
+PARTNER = {"maru3": "robo", "robo": "maru3"}
+
+
+# 照合のお手本（寸法書と同じ図形）。(tag, {属性: 値})。transform は数の並びで比べる。
+def _rr(x, y, w, h, r, fill):
+    return ("rect", {"x": x, "y": y, "width": w, "height": h, "rx": r, "ry": r, "fill": fill})
+
+
+def _c(cx, cy, r, fill):
+    return ("circle", {"cx": cx, "cy": cy, "r": r, "fill": fill})
+
+
+REF = {
+    "maru3": [
+        _rr(44, 172, 36, 32, 7, "#C4CAD3"), _rr(160, 172, 36, 32, 7, "#C4CAD3"),
+        _rr(8, 6, 224, 176, 38, "#E2E6EC"), _rr(20, 156, 200, 22, 14, "#C4CAD3"),
+        _rr(28, 22, 184, 112, 18, "#3C424E"), _rr(32, 26, 176, 104, 15, "#1E222A"),
+        _c(86, 64, 10, "#E8ECF0"), _c(154, 64, 10, "#E8ECF0"), _rr(96, 94, 48, 5, 1, "#C8CED6"),
+        _c(120, 156, 14, "#969CA6"), _c(120, 156, 9, "#C4CAD3"), _c(120, 156, 4, "#38BDF8"),
+    ],
+    "robo": (
+        [_rr(6, 48, 18, 22, 4, "#323640"), _rr(176, 48, 18, 22, 4, "#323640"),
+         _rr(22, 8, 156, 314, 10, "#1C1E26"), _rr(28, 14, 130, 302, 8, "#12141A")]
+        + [_rr(162, y, 10, 22, 3, f) for y, f in zip((22, 50, 78, 106, 134, 162, 190),
+                                                      ("#22D3EE", "#38BDF8", "#818CF8", "#A78BFA", "#C084FC", "#E879F9", "#F472B6"))]
+        + [_c(94, 56, 38, "#38BDF8"), _c(94, 56, 36, "#0C0E14")]
+        + [("ellipse", {"cx": 111, "cy": 56, "rx": 11, "ry": 3, "fill": "#565E6E",
+                        "transform": (a, 94, 56, 25, 111, 56)}) for a in (0, 51, 103, 154, 206, 257, 309)]
+        + [_c(94, 56, 8, "#30343E"), _rr(60, 120, 26, 14, 2, "#67E8F9"), _rr(106, 120, 26, 14, 2, "#67E8F9"),
+           _rr(74, 148, 56, 6, 1, "#FACC15"), _c(46, 198, 5, "#38BDF8"), _rr(44, 214, 106, 48, 6, "#0A0C10")]
+        + [_c(cx, 238, r, f) for cx in (76, 122) for r, f in ((15, "#2C303A"), (12, "#0E1016"), (4, "#464E5E"))]
+        + [_rr(42, 274, 112, 38, 5, "#0A0C10")]
+        + [("rect", {"x": 50, "y": y, "width": 96, "height": 2, "fill": "#505662"}) for y in (280, 286, 292, 298, 304)]
+    ),
+}
+
+_ELEM = re.compile(r"^\s*<(rect|circle|ellipse)\b(.*?)/?>\s*$")
+_ATTR = re.compile(r'([a-z]+)\s*=\s*"([^"]*)"')
+_NUM = re.compile(r"-?\d+(?:\.\d+)?")
+
+
+def parse_shape(line: str) -> tuple[str, dict] | None:
+    """図形の行を (tag, 属性) に。数えるのと照合用（描画はしない。描くのは Rust のホワイトリスト）。"""
+    m = _ELEM.match(line or "")
+    if not m:
+        return None
+    attrs: dict = {}
+    for k, v in _ATTR.findall(m.group(2)):
+        if k == "fill":
+            attrs[k] = v.strip().upper()
+        elif k == "transform":
+            attrs[k] = tuple(float(n) for n in _NUM.findall(v))
+        else:
+            try:
+                attrs[k] = float(v)
+            except ValueError:
+                attrs[k] = v
+    return m.group(1), attrs
+
+
+def _same(ref: tuple[str, dict], got: tuple[str, dict], tol: float = 2.0) -> bool:
+    rt, ra = ref
+    gt, ga = got
+    if rt != gt or ra.get("fill", "").upper() != ga.get("fill", ""):
+        return False
+    for k, v in ra.items():
+        if k == "fill":
+            continue
+        g = ga.get(k)
+        if k == "transform":
+            if not isinstance(g, tuple) or len(g) != len(v) or any(abs(a - b) > tol for a, b in zip(v, g)):
+                return False
+            continue
+        if k == "ry" and g is None:
+            g = ga.get("rx")
+        if not isinstance(g, float) or abs(g - v) > tol:
+            return False
+    return True
+
+
+def score(lines: list[str], spec_key: str) -> tuple[int, int]:
+    """お手本の図形のうち、描いた図形と（形・色・座標 ±2 で）一致した数。(一致, お手本の数)。"""
+    ref = REF[spec_key]
+    got = [s for s in (parse_shape(x) for x in lines) if s]
+    used = [False] * len(got)
+    hit = 0
+    for r in ref:
+        for i, g in enumerate(got):
+            if not used[i] and _same(r, g):
+                used[i] = True
+                hit += 1
+                break
+    return hit, len(ref)
+
+
+def is_shape(line: str) -> bool:
+    return parse_shape(line) is not None
+
+
+def remark_of(line: str) -> str | None:
+    m = re.match(r"^\s*<!--(.*?)-->\s*$", line or "")
+    return m.group(1).strip() if m else None
+
+
+class Rotation:
+    """次の絵（描く人とお題）。Mac → PC と交代。一人ごとに 自画像 → 相方 → 自由 ×4 → … と回す。
+    視聴者のお題は、その回の決まったお題の代わりに入る（回す位置は進めない）。"""
+
+    CYCLE = ("self", "partner", "free", "free", "free", "free")
+
+    def __init__(self, free=FREE_SUBJECTS, rng: random.Random | None = None):
+        self.turn = 0
+        self.step = {k: 0 for k in KEYS_ORDER}
+        self.free = list(free)
+        self.rng = rng or random.Random()
+        self.recent: deque = deque(maxlen=max(1, len(self.free) // 2))
+
+    def next_drawer(self, down: set | frozenset = frozenset()) -> str | None:
+        k = KEYS_ORDER[self.turn % len(KEYS_ORDER)]
+        if k in down:
+            k = PARTNER[k]
+        return None if k in down else k
+
+    def next(self, down: set | frozenset = frozenset(), viewer: str | None = None) -> Subject | None:
+        k = self.next_drawer(down)
+        self.turn += 1
+        if k is None:
+            return None
+        if viewer:
+            return Subject.viewer(k, viewer)
+        kind = self.CYCLE[self.step[k] % len(self.CYCLE)]
+        self.step[k] += 1
+        if kind == "self":
+            return Subject.self_portrait(k)
+        if kind == "partner":
+            return Subject.partner_portrait(k)
+        pool = [s for s in self.free if s not in self.recent] or self.free
+        t = self.rng.choice(pool)
+        self.recent.append(t)
+        return Subject.free(k, *t)
+
+
+# 実測（M6 12/5）: 絵の話になると長い一文や em dash を書きがちで、英語の掃除（ASCII だけ・100字まで）に落ちた。
+PLAIN_LINE = "Keep it to one short spoken sentence (at most 16 words), plain ASCII: no em dashes, no code, no quotes from the SVG."
+
+
+class LiveBoard:
+    """いま描いている絵の様子（描くスレッドが書き、漫才のスレッドが読む）。漫才のプロンプトに入れる文を作る。"""
+
+    TAIL = 4          # プロンプトに入れる直近の行数
+    LINE_MAX = 90     # 一行の長さの上限（長いコードは切る）
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.subject: Subject | None = None
+        self.lines: list[str] = []
+        self.shapes = 0
+        self.drawing = False
+        self.last: dict | None = None     # 描き終わった直前の絵 {subject, shapes, score, ok}
+        self.events: deque = deque()      # 司会が読む知らせ（("start"|"end", dict)）
+
+    def begin(self, subj: Subject) -> None:
+        with self.lock:
+            self.subject = subj
+            self.lines = []
+            self.shapes = 0
+            self.drawing = True
+            self.events.append(("start", {"subject": subj}))
+
+    def add_line(self, line: str) -> None:
+        with self.lock:
+            self.lines.append(line)
+            del self.lines[:-40]
+            if is_shape(line):
+                self.shapes += 1
+
+    def end(self, ok: bool, all_lines: list[str]) -> dict:
+        with self.lock:
+            subj = self.subject
+            sc = score(all_lines, subj.spec_key) if (subj and subj.spec_key) else None
+            self.last = {"subject": subj, "shapes": self.shapes, "score": sc, "ok": ok}
+            self.drawing = False
+            self.events.append(("end", dict(self.last)))
+            return dict(self.last)
+
+    def pop_events(self) -> list:
+        out = []
+        while True:
+            try:
+                out.append(self.events.popleft())
+            except IndexError:
+                return out
+
+    def drawer(self) -> str | None:
+        with self.lock:
+            return self.subject.drawer if (self.drawing and self.subject) else None
+
+    def label_ja(self) -> str:
+        """spool の topic 欄（ログ用）。"""
+        with self.lock:
+            s = self.subject if self.drawing else (self.last or {}).get("subject")
+        if not s:
+            return "ライブコーディング"
+        return f"ライブコーディング：{WHO[s.drawer]}が{s.title_ja}"
+
+    @staticmethod
+    def _what(s: Subject) -> str:
+        if s.kind == "self":
+            return f"a self-portrait of {WHO[s.drawer]}"
+        if s.kind == "partner":
+            return f"a portrait of {WHO[s.spec_key]} (the partner)"
+        if s.kind == "viewer":
+            return f"「{s.title_en}」, a subject a viewer asked for"
+        return s.title_en
+
+    def context_en(self, me: str) -> str:
+        """漫才の一行のプロンプトに入れる「いま左で描いている絵」のブロック（英語）。"""
+        with self.lock:
+            s, drawing, lines, n, last = self.subject, self.drawing, list(self.lines), self.shapes, self.last
+        if s is None:
+            return ("LIVE CODING: on the left of the screen, you two take turns drawing pictures in SVG code, live. "
+                    "The first drawing is about to start. Talk about what you are going to draw.")
+        drawer = WHO[s.drawer]
+        if drawing:
+            exp = s.expected
+            prog = (f"{n} of {exp} shapes drawn" if exp else f"{n} shapes drawn so far (aiming for about {FREE_SHAPES})")
+            tail = [x if len(x) <= self.LINE_MAX else x[: self.LINE_MAX] + "…" for x in lines[-self.TAIL:]]
+            head = (f"LIVE CODING (on the left of the screen, right now): {drawer} is drawing {self._what(s)} "
+                    f"by writing SVG code line by line. Progress: {prog}.\n")
+            head += ("The last lines " + drawer + " wrote:\n" + "\n".join(tail) + "\n") if tail else (
+                drawer + " has not written a line yet.\n")
+            if me == s.drawer:
+                head += ("You are the one drawing. In your line, explain, boast about, or make an excuse for what you just drew "
+                         "(a shape, a colour, a remark you wrote). Talk like a person, not like code.")
+            else:
+                head += (f"You are watching {drawer} draw. Tsukkomi on what {drawer} just drew: a shape, a colour, "
+                         "a remark, the slow progress. Talk like a person, not like code.")
+            return head + "\n" + PLAIN_LINE
+        lst = last or {}
+        res = ""
+        if lst.get("score"):
+            m, t = lst["score"]
+            res = f" {m} of {t} shapes match the reference sheet."
+        elif lst:
+            res = f" It has {lst.get('shapes', 0)} shapes."
+        if lst and not lst.get("ok"):
+            res += " It stopped before it was finished."
+        nxt = "The next drawing starts in a moment."
+        tail = ("You drew it: brag about it or make excuses." if me == s.drawer
+                else f"Give your verdict on {drawer}'s drawing, tsukkomi style.")
+        return (f"LIVE CODING (on the left of the screen): {drawer} just finished drawing {self._what(s)} in SVG code."
+                f"{res} {nxt}\n{tail}\n{PLAIN_LINE}")
+
+
+# 司会の知らせ（日本語・テンプレ）。視聴者のお題を含む行は kind=llm で流す（M1 のヒューズを通す）。
+def mc_start(s: Subject, name: dict) -> tuple[str, str]:
+    who = name[s.drawer]
+    if s.kind == "self":
+        return f"続いては、{who}が自分の姿をコードで描きます。", "mc"
+    if s.kind == "partner":
+        return f"続いては、{who}が相方の{name[s.spec_key]}を描きます。", "mc"
+    if s.kind == "viewer":
+        return f"視聴者さんのリクエスト「{s.title_ja}」を、{who}が描きます。", "llm"
+    return f"続いては、{who}が「{s.title_ja}」を描きます。", "mc"
+
+
+def mc_end(last: dict, name: dict) -> tuple[str, str] | None:
+    s = last.get("subject")
+    if s is None:
+        return None
+    who = name[s.drawer]
+    if not last.get("ok") and last.get("shapes", 0) == 0:
+        return f"{who}の絵は、筆が止まってしまいました。", "mc"
+    if last.get("score"):
+        m, t = last["score"]
+        return f"{who}の絵が描き上がりました。お手本どおりの図形は{t}個中{m}個です。", "mc"
+    return f"{who}の絵が描き上がりました。図形は{last.get('shapes', 0)}個です。", "mc"
+
+
+def mc_viewer_subject(text: str) -> str:
+    """視聴者の「お題：〇〇」を次の絵のお題として受ける（kind=llm。ヒューズに当たれば NICE_BOAT、お題には使わない）。"""
+    return f"視聴者さんからのお題「{text}」、次の絵のお題にします。"
