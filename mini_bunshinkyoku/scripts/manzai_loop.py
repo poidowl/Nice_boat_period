@@ -75,6 +75,7 @@ import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import manzai_coop as cp  # noqa: E402
 import manzai_comments as cm  # noqa: E402
 import manzai_guard as guard  # noqa: E402
 import manzai_mc as mc  # noqa: E402
@@ -1866,7 +1867,8 @@ class Show:
             subj = self.rotation.next(frozenset(self.down), viewer, pick_free=pick_free,
                                       roulette=self._roulette_take if sp.roulette_on(self.work) else None,
                                       sumgame=self._sum_take if sp.sumgame_on(self.work) else None,
-                                      kikaku=sp.kikaku_on(self.work))
+                                      kikaku=sp.kikaku_on(self.work),
+                                      coop=(lambda: cp.snapshot(self.work)) if cp.coop_on(self.work) else None)
             if subj is None:
                 self._lc_sleep(5.0)
                 continue
@@ -1891,6 +1893,12 @@ class Show:
                                  on_line=on_line, should_stop=stop_now)
                 self.log("lc_sum", target=st.get("target"), viewer=st.get("viewer"), result=st.get("result"),
                          total=st.get("total"), moves=st.get("moves"), miscounts=st.get("miscounts"))
+            elif subj.kind == "coop":
+                # 共同制作（T-46）。1ターン1回モデルを呼び、足りんものを選んで書き足す。何も実行しない。
+                st = cp.play_coop(self.work, subj, {k: (bb.url, bb.model, bb.gate) for k, bb in self.brains.items()},
+                                  on_line=on_line, should_stop=stop_now)
+                self.log("lc_coop", phase=st.get("phase"), result=st.get("result"), theme=st.get("theme"),
+                         turns=st.get("turns"), turn=st.get("turn"), rolled_back=st.get("rolled_back"))
             elif subj.kind == "kikaku":
                 # 企画会議。案出しと投票はモデル、当選は制作のリストへ（配信の中では作らない）。
                 st = sp.play_kikaku(self.work, subj, {k: (bb.url, bb.model, bb.gate) for k, bb in self.brains.items()},
