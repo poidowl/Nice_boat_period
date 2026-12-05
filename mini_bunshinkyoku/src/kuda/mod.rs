@@ -2,7 +2,6 @@
 //! dynamic `voices.json` preset loader (for seamless JS-to-Rust parameter tuning),
 //! and strongly-typed mora-span beep range resolver.
 
-mod carbon;
 pub mod rng;
 pub mod score;
 pub mod synth;
@@ -587,6 +586,12 @@ fn reset_preset_overrides(opts: &mut KudaOptions) {
     opts.mucosal_attack_ms = None;
     opts.chest_body = None;
     opts.voice_attack_ms = None;
+    opts.flute_mode = None;
+    opts.flute_bias = None;
+    opts.flute_chiff = None;
+    opts.flute_vib = None;
+    opts.wood_pole = None;
+    opts.homorganic_lab = None;
 }
 
 fn apply_voice_json_fields(opts: &mut KudaOptions, obj: &str) {
@@ -628,7 +633,7 @@ fn apply_voice_json_fields(opts: &mut KudaOptions, obj: &str) {
         opts.rate = Some(v);
     }
     if let Some(v) = extract_num_field(obj, &["bern_s", "bernS"]) {
-        opts.bern_s = v as f32;
+        opts.bern_s = v;
     }
     if let Some(v) = extract_num_field(obj, &["pau_s", "pauS"]) {
         opts.pau_s = v;
@@ -649,43 +654,43 @@ fn apply_voice_json_fields(opts: &mut KudaOptions, obj: &str) {
         opts.sin_on_nasal = Some(b);
     }
     if let Some(v) = extract_num_field(obj, &["wall_loss", "wallLoss"]) {
-        opts.wall_loss = Some(v as f32);
+        opts.wall_loss = Some(v);
     }
     if let Some(v) = extract_num_field(obj, &["cheek_loss", "cheekLoss"]) {
-        opts.cheek_loss = Some(v as f32);
+        opts.cheek_loss = Some(v);
     }
     if let Some(v) = extract_num_field(obj, &["epi_loss", "epiLoss"]) {
-        opts.epi_loss = Some(v as f32);
+        opts.epi_loss = Some(v);
     }
     if let Some(v) = extract_num_field(obj, &["flesh_yield", "fleshYield"]) {
-        opts.flesh_yield = Some(v as f32);
+        opts.flesh_yield = Some(v);
     }
     if let Some(v) = extract_num_field(obj, &["rg_closed", "rgClosed"]) {
-        opts.rg_closed = Some(v as f32);
+        opts.rg_closed = Some(v);
     }
     if let Some(v) = extract_num_field(obj, &["rg_open_drop", "rgOpenDrop"]) {
-        opts.rg_open_drop = Some(v as f32);
+        opts.rg_open_drop = Some(v);
     }
     if let Some(v) = extract_num_field(obj, &["oq_floor", "oqFloor"]) {
-        opts.oq_floor = Some(v as f32);
+        opts.oq_floor = Some(v);
     }
     if let Some(v) = extract_num_field(obj, &["closure_sharpness", "closureSharpness"]) {
-        opts.closure_sharpness = Some(v as f32);
+        opts.closure_sharpness = Some(v);
     }
     if let Some(v) = extract_num_field(obj, &["return_time_scale", "returnTimeScale"]) {
-        opts.return_time_scale = Some(v as f32);
+        opts.return_time_scale = Some(v);
     }
     if let Some(v) = extract_num_field(obj, &["chink_scale", "chinkScale"]) {
         opts.chink_scale = Some(v);
     }
     if let Some(v) = extract_num_field(obj, &["jitter_scale", "jitterScale"]) {
-        opts.jitter_scale = Some(v as f32);
+        opts.jitter_scale = Some(v);
     }
     if let Some(v) = extract_num_field(obj, &["visc_alpha", "viscAlpha"]) {
-        opts.visc_alpha = Some(v as f32);
+        opts.visc_alpha = Some(v);
     }
     if let Some(v) = extract_num_field(obj, &["room_scale", "roomScale"]) {
-        opts.room_scale = Some(v as f32);
+        opts.room_scale = Some(v);
     }
     if let Some(v) = extract_num_field(obj, &["vowel_contrast", "vowelContrast"]) {
         opts.vowel_contrast = Some(v);
@@ -700,13 +705,13 @@ fn apply_voice_json_fields(opts: &mut KudaOptions, obj: &str) {
         opts.epi_flare = Some(v);
     }
     if let Some(v) = extract_num_field(obj, &["orifice_visc", "orificeVisc"]) {
-        opts.orifice_visc = Some(v as f32);
+        opts.orifice_visc = Some(v);
     }
     if let Some(v) = extract_num_field(obj, &["neck_rad", "neckRad"]) {
-        opts.neck_rad = Some(v as f32);
+        opts.neck_rad = Some(v);
     }
     if let Some(v) = extract_num_field(obj, &["thorax_rad", "thoraxRad"]) {
-        opts.thorax_rad = Some(v as f32);
+        opts.thorax_rad = Some(v);
     }
     if let Some(b) = extract_bool_field(obj, &["sync_asp", "syncAsp"]) {
         opts.sync_asp = Some(b);
@@ -724,56 +729,83 @@ fn apply_voice_json_fields(opts: &mut KudaOptions, obj: &str) {
         opts.mucosal_ring = Some(b);
     }
     if let Some(v) = extract_num_field(obj, &["mucosal_detune", "mucosalDetune"]) {
-        opts.mucosal_detune = Some(v as f32);
+        opts.mucosal_detune = Some(v);
     }
     if let Some(v) = extract_num_field(obj, &["mucosal_direct", "mucosalDirect"]) {
-        opts.mucosal_direct = Some(v as f32);
+        opts.mucosal_direct = Some(v);
     }
     if let Some(v) = extract_num_field(obj, &["mucosal_drive", "mucosalDrive"]) {
-        opts.mucosal_drive = Some(v as f32);
+        opts.mucosal_drive = Some(v);
     }
     if let Some(v) = extract_num_field(obj, &["mucosal_fb", "mucosalFb"]) {
-        opts.mucosal_fb = Some(v as f32);
+        opts.mucosal_fb = Some(v);
     }
     if let Some(v) = extract_num_field(obj, &["mucosal_cutoff_hz", "mucosalCutoffHz"]) {
-        opts.mucosal_cutoff_hz = Some(v as f32);
+        opts.mucosal_cutoff_hz = Some(v);
     }
     if let Some(v) = extract_num_field(obj, &["mucosal_octave", "mucosalOctave"]) {
-        opts.mucosal_octave = Some(v as f32);
+        opts.mucosal_octave = Some(v);
     }
     if let Some(v) = extract_num_field(obj, &["mucosal_third", "mucosalThird"]) {
-        opts.mucosal_third = Some(v as f32);
+        opts.mucosal_third = Some(v);
     }
     if let Some(v) = extract_num_field(obj, &["mucosal_attack_ms", "mucosalAttackMs"]) {
-        opts.mucosal_attack_ms = Some(v as f32);
+        opts.mucosal_attack_ms = Some(v);
     }
     if let Some(v) = extract_num_field(obj, &["chest_body", "chestBody"]) {
-        opts.chest_body = Some(v as f32);
+        opts.chest_body = Some(v);
     }
     if let Some(v) = extract_num_field(obj, &["voice_attack_ms", "voiceAttackMs"]) {
-        opts.voice_attack_ms = Some(v as f32);
+        opts.voice_attack_ms = Some(v);
+    }
+    if let Some(v) = extract_num_field(obj, &["flute_mode", "fluteMode"]) {
+        opts.flute_mode = Some(v);
+    }
+    if let Some(v) = extract_num_field(obj, &["flute_bias", "fluteBias"]) {
+        opts.flute_bias = Some(v);
+    }
+    if let Some(v) = extract_num_field(obj, &["flute_chiff", "fluteChiff"]) {
+        opts.flute_chiff = Some(v);
+    }
+    if let Some(v) = extract_num_field(obj, &["flute_vib", "fluteVib"]) {
+        opts.flute_vib = Some(v);
+    }
+    if let Some(v) = extract_num_field(obj, &["wood_pole", "woodPole"]) {
+        opts.wood_pole = Some(v);
+    }
+    if let Some(b) = extract_bool_field(obj, &["homorganic_lab", "homorganicLab"]) {
+        opts.homorganic_lab = Some(b);
     }
 }
 
-/// Follow the current Carbon source settings when a local copy still uses old stock values.
+/// Follow the current Carbon v0.2.4 source settings when a local copy still uses old stock values.
 fn migrate_legacy_nukumi_template(speaker: &str, opts: &mut KudaOptions) {
     let eq = |a: Option<f64>, b: f64| a.map(|v| (v - b).abs() < 1e-9).unwrap_or(false);
     let old_kawaii = opts.preset == KudaPreset::Kawaii
         && eq(opts.rd_base, 1.40) && eq(opts.rd_tail, 2.14)
         && eq(opts.asp, 0.044) && eq(opts.asp_mid, 0.178);
-    let old_clear = opts.preset == KudaPreset::Clear
+    let old_clear_v014 = opts.preset == KudaPreset::Clear
+        && eq(opts.rd_base, 1.28) && eq(opts.rd_tail, 1.96)
+        && eq(opts.asp, 0.020) && eq(opts.asp_mid, 0.058);
+    let old_clear_v018 = opts.preset == KudaPreset::Clear
         && eq(opts.rd_base, 1.24) && eq(opts.rd_tail, 1.92)
         && eq(opts.asp, 0.030) && eq(opts.asp_mid, 0.090);
-    if speaker.contains("ぬくみ") && (old_kawaii || old_clear)
+    let old_carbon_v021 = opts.preset == KudaPreset::Clear
+        && eq(opts.rd_base, 1.36) && eq(opts.rd_tail, 2.02)
+        && eq(opts.asp, 0.024) && eq(opts.asp_mid, 0.068)
+        && eq(opts.voice_attack_ms, 74.0);
+    if speaker.contains("ぬくみ") && (old_kawaii || old_clear_v014 || old_clear_v018 || old_carbon_v021)
         && opts.flat_hz.is_none() && eq(opts.hz, 296.0) && eq(opts.smile, 0.54)
         && eq(opts.scoop, 1.54) && eq(opts.rate, 1.00)
     {
         opts.preset = KudaPreset::Clear;
         let p = KudaPreset::Clear.defaults();
+        opts.smile = Some(p.smile);
         opts.rd_base = Some(p.rd_base);
         opts.rd_tail = Some(p.rd_tail);
         opts.asp = Some(p.asp);
         opts.asp_mid = Some(p.asp_mid);
+        opts.voice_attack_ms = Some(p.voice_attack_ms);
     }
 }
 
@@ -898,14 +930,15 @@ mod tests {
         let bank = VoiceBank::load_optional(&ex_path);
         let nukumi_ex = bank.options_for("ぬくみ");
         assert_eq!(nukumi_ex.preset, KudaPreset::Clear);
-        assert_eq!(nukumi_ex.rd_base, Some(1.36));
+        assert_eq!(nukumi_ex.smile, Some(0.57));
+        assert_eq!(nukumi_ex.rd_base, Some(1.40));
         assert_eq!(nukumi_ex.rd_tail, Some(2.02));
         assert_eq!(nukumi_ex.asp, Some(0.024));
         assert_eq!(nukumi_ex.asp_mid, Some(0.068));
-        assert_eq!(nukumi_ex.voice_attack_ms, Some(74.0));
+        assert_eq!(nukumi_ex.voice_attack_ms, Some(82.0));
 
-        // Stale v0.1.3 `work/voices.json` copied earlier from old `voices.json.example` must NOT
-        // silently revert `ぬくみ` back to `kawaii`:
+        // Stale v0.1.3 `kawaii` and v0.2.1 `Carbon` `work/voices.json` copies must NOT
+        // silently hold `ぬくみ` back from Carbon v0.2.4:
         let stale_v013 = r#"{
             "ぬくみ": {
                 "preset": "kawaii",
@@ -921,10 +954,32 @@ mod tests {
         }"#;
         let migrated = VoiceBank::from_json_str(stale_v013).options_for("ぬくみ");
         assert_eq!(migrated.preset, KudaPreset::Clear);
+        assert_eq!(migrated.smile, Some(0.57));
         assert_eq!(migrated.rd_base, Some(KudaPreset::Clear.defaults().rd_base));
         assert_eq!(migrated.asp_mid, Some(0.068));
+        assert_eq!(migrated.voice_attack_ms, Some(82.0));
 
-        // tokiko main e7b7ff4 (v0.2.1), Carbon, seed 42, 24 kHz: 116400 samples, RMS 0.08170.
+        let stale_v021 = r#"{
+            "ぬくみ": {
+                "preset": "Carbon",
+                "hz": 296,
+                "smile": 0.54,
+                "rdBase": 1.36,
+                "rdTail": 2.02,
+                "scoop": 1.54,
+                "asp": 0.024,
+                "aspMid": 0.068,
+                "voiceAttackMs": 74,
+                "rate": 1
+            }
+        }"#;
+        let migrated_v021 = VoiceBank::from_json_str(stale_v021).options_for("ぬくみ");
+        assert_eq!(migrated_v021.preset, KudaPreset::Clear);
+        assert_eq!(migrated_v021.smile, Some(0.57));
+        assert_eq!(migrated_v021.rd_base, Some(1.40));
+        assert_eq!(migrated_v021.voice_attack_ms, Some(82.0));
+
+        // tokiko Carbon v0.2.4 (Sakura Wood Traverso), seed 42, 24 kHz: 116400 samples, RMS 0.08179.
         let phrase = "きょうは、がっこうで、ちゃっかり、じゅんびして、がんばるよ！";
         let raw_out = synth_kuda(phrase, &nukumi_def);
         assert_eq!(raw_out.samples.len(), 116_400);
@@ -935,19 +990,24 @@ mod tests {
             .sqrt();
         assert!(
             (0.077..=0.085).contains(&rms),
-            "unexpected clear preset RMS: {rms}"
+            "unexpected Carbon v0.2.4 preset RMS: {rms}"
         );
 
-        // Synthesize timed utterance with beep alignment under Clear preset
-        // (epi_len=6 -> M_cur=33, mp_len=5, sin_on_nasal=true, clear_artic=true)
+        // Homorganic nasal/geminate/hiatus phrase parity: 85320 samples (170684 WAV bytes)
+        let hom_out = synth_kuda("れんあい、しんぱい、きっぷ、ままごと", &nukumi_def);
+        assert_eq!(hom_out.samples.len(), 85_320);
+        assert_eq!(hom_out.wav.len(), 170_684);
+        assert!(hom_out.samples.iter().all(|x| x.is_finite()));
+
+        // Synthesize timed utterance with beep alignment under Carbon v0.2.4 preset
         let timed = synth_utterance_timed(phrase, &nukumi_ex, &["ちゃっかり"])
-            .expect("clear preset utterance synth");
+            .expect("Carbon v0.2.4 preset utterance synth");
         assert_eq!(timed.sr, 24_000);
         assert!(timed.pcm.len() > 24_000);
         assert_eq!(timed.beep_ranges.len(), 1);
         assert!(timed.beep_ranges[0].1 > timed.beep_ranges[0].0);
         let peak = timed.pcm.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
-        assert!(peak > 8_000, "clear preset PCM peak too low: {}", peak);
+        assert!(peak > 8_000, "Carbon v0.2.4 preset PCM peak too low: {}", peak);
     }
 
     #[test]
