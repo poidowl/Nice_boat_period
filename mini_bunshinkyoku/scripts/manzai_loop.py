@@ -1683,12 +1683,12 @@ class Show:
         names = {k: SPEAKER[k] for k in KEYS}
         for ev, d in self.board.pop_events():
             if ev == "start":
-                text, kind = sp.mc_start(d["subject"], names)
+                r = sp.mc_start(d["subject"], names)
             else:
                 r = sp.mc_end(d, names)
-                if not r:
-                    continue
-                text, kind = r
+            if not r:
+                continue
+            text, kind = r
             self.say_mc(text, topic, kind=kind)
         keep = []
         for seq, t, t0 in self._viewer_pending:

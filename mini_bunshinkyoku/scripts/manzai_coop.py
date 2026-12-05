@@ -8,20 +8,25 @@ P の流れ: モデルの出力 → 転写（coop_code.check が NG のコマン
 絵の中の文字: 文字を描く命令は転写で全部弾くので、絵に文字は出ない（文字はカード・字幕・左の列だけ = ヒューズを通る）。
 
 流れ
-1. ゴール決め: 片方が「お題」「ゴール」「何ができたら完成か」と、日本語の題（TITLE_JA）と日本語の完成条件（DONE_JA）を出す。
-   もう片方が直す。合意（AGREE: YES）で確定。三回目で締める。
+1. ゴール決め: 片方が「お題」「ゴール」「何ができたら完成か」と、日本語の題（TITLE_JA）と日本語の完成条件（DONE_JA）、
+   完成時のコード行数（LINES、空でない行の下限）を出す（P 12/5 19:32「完成条件にコードの行数、足してくれ。二人に提案させるのは同様」）。
+   もう片方が直す。合意（AGREE: YES）で確定。三回目で締める。行数の決め方もゴールと同じ（交互に提案し、合意か三回目で固める）。
 2. 制作の1サイクル（1回の take が1サイクル）:
    - PC は手を動かさない。今のコード（字下げを落とした短い形）と Mac の直前の編集を見て、
      なじり（JAB）、「足りんもの」最大3つ（または NONE）、次に Mac がやるべき1つの提案（PICK）を短く言う（目安 100 トークン）。
    - Mac だけが書く。PC の意見に一言返す（COMMENT）、1つ選んで、コードを直す（行番号つきの差分 EDIT か、全文 CODE）。
      転写の検査に通らなければ失敗（何も変えない。前の絵のまま）。
-3. 完成: そのサイクルで PC が NONE と言い、Mac が同じサイクルで同意（AGREE: YES）したとき。コードが空のときの NONE は数えない。
+3. 完成: そのサイクルで PC が NONE と言い、Mac が同じサイクルで同意（AGREE: YES）し、かつ転写済みコードの空でない行数が
+   決めた下限（LINES）以上のとき。コードが空のときの NONE は数えない。行数に届いていなければ完成にしない。
 4. 1本は最大 16 サイクル（P 12/5 19:02「16回までやるように」）。超えたら司会が締める。完成したら（または上限で）コードを archive/ にしまい、次のゴールを決める。
    提案者は交代。次の作品の最初の編集が通るまで、できあがった絵は出しっぱなし。
+5. 司会（P 12/5 19:37「司会が挟まりすぎるなぁ」）: 作品の境目だけ話す。新しい作品のゴール決めの最初、ゴール確定（goal）、決まらなかった（goal_fail）、完成、上限（cap）。
+   制作中の各サイクルの頭と、「ここまでN回。まだ足りんものが残っています」（turns）は言わない。ゴール確定の直後の最初の制作サイクルの頭も、司会が連続しないよう言わない。
+呼び名（P 12/5 19:38「共同制作って呼ばずに「ライブコンビ漫才コーディング」にしてくれ」）: 視聴者に向けた呼び名は「ライブコンビ漫才コーディング」。
 
 置き場: <work>/coop_build/state.json（再起動しても続きから）。止めるスイッチ: <work>/coop.off か MANZAI_COOP=0。
-コンテキスト: PC は 16K を4枠で割るので1枠 4K。コードは最大 6000 バイト（PC には字下げを落として渡す）。
-画面: 左の列 = 上にゴール・完成条件・足りんもの（選んだものに >>）、その下にこの番の意見と、変わったコードの数行・差分の一行要約。
+コンテキスト: PC は 16K を4枠で割るので1枠 4K。コードは最大 7500 バイト（PC には字下げを落として渡す）。
+画面: 左の列 = 上にゴール・完成条件・行数（いま / 下限）・足りんもの（選んだものに >>）、その下にこの番の意見と、変わったコードの数行・差分の一行要約。
 中央のカード = ブラウザソースが ON なら three.js の絵。OFF（またはヘルパーが止まった）ときは ゴール・状態・足りんもの・コードの要約。
 ヒューズ: 画面に出る行はすべて M1 の Rust がヒューズに通す（当たれば NICE_BOAT、例外なし）。当たったら
 selfportrait/blocked.jsonl に seg が残り、次の回の頭でその回の状態（とコード）を巻き戻す。
@@ -50,16 +55,20 @@ PC_TOKENS = 100             # PC は短く（なじり＋足りんもの＋提�
 MAC_TOKENS = 4000           # Mac は返事＋差分（1500 -> 4000: 全文の書き直し〔MAX_BYTES 7500 ≒ 2.5k tokens〕や複数ハンクも入る長さ。P 12/5 19:13）
 TURN_TOKENS = MAC_TOKENS    # Subject.max_tokens など互換
 ADD_MAX_LINES = cc.MAX_LINES
+LINES_MIN = 20              # 完成条件の行数の下限（空でない行。P 12/5 19:32）
+LINES_MAX = cc.MAX_LINES    # 転写の行数上限（280）まで
+LINES_DEFAULT = 40          # 提案が無い・取れないときの行数
 ADD_MAX_COLS = 160
 CODE_MAX = cc.MAX_BYTES     # コードの上限（バイト）
 SHOW_CODE_LINES = 4         # 左の列に出す、変わったコードの行数
 CARD_COLS = 40
 CARD_ROWS = 14
 HEAD_COLS = 50              # 左の列の見出し（ゴール・完成条件・足りんもの）の折り返し
-LABEL_JA = "ふたりのものづくり"   # アトラスに 共/同/作 が無いのでかな
+SHOW_JA = "ライブコンビ漫才コーディング"  # P 12/5 19:38。司会・題名・プロンプト用
+LABEL_JA = "ふたりのものづくり"   # 画面の短い見出し。焼き込みフォントに「漫」「才」が無く、フルネームは 193px に入らない
 LABEL_EN = "Mac & PC: build"
 TITLE_EN = "Coop Build"
-TITLE_JA = "共同制作"
+TITLE_JA = SHOW_JA
 KEEP_FINISHED = 6
 
 
@@ -121,14 +130,14 @@ def coop_dir(work) -> Path:
 
 
 def new_piece(first: str) -> dict:
-    return {"theme": "", "goal": "", "done_when": "", "title_ja": "", "done_ja": "", "first": first, "turn": 0,
+    return {"theme": "", "goal": "", "done_when": "", "title_ja": "", "done_ja": "", "lines": 0, "first": first, "turn": 0,
             "nones": 0, "step": 0, "turns": [], "goal_log": [], "code": ""}
 
 
 def new_state() -> dict:
     return {"v": 3, "phase": "goal", "n": 0, "next_actor": "maru3", "piece": new_piece("maru3"),
             "finished": [], "takes": 0, "last_seg": None, "last_archive": None, "prev": None,
-            "last_code": ""}
+            "last_code": "", "last_coop_result": ""}
 
 
 def load_state(work) -> dict:
@@ -235,7 +244,10 @@ def snapshot(work) -> dict:
     return {"phase": st["phase"], "n": st["n"], "step": p["step"] + 1, "turn": p["turn"], "cap": MAX_TURNS,
             "theme": p["theme"], "goal": p["goal"], "first": p["first"], "next_actor": st["next_actor"],
             "title_ja": p.get("title_ja") or "", "done_ja": p.get("done_ja") or "", "done_when": p.get("done_when") or "",
-            "summary_ja": cc.summary_ja(p.get("code") or "")}
+            "lines": piece_line_target(p) if (p.get("goal") or p.get("lines")) else 0, "code_lines": code_line_count(p.get("code") or ""),
+            "summary_ja": cc.summary_ja(p.get("code") or ""),
+            "goal_log_n": len(p.get("goal_log") or []),
+            "last_coop_result": st.get("last_coop_result") or ""}
 
 
 def work_lines(piece: dict) -> list[str]:
@@ -249,9 +261,46 @@ def work_text(piece: dict) -> str:
     return "\n".join(work_lines(piece))
 
 
+def code_line_count(code: str) -> int:
+    """転写済みコードの、空でない行の数（完成条件の行数はこれで見る）。"""
+    return sum(1 for ln in (code or "").splitlines() if ln.strip())
+
+
+def clamp_lines(n: int) -> int:
+    return max(LINES_MIN, min(LINES_MAX, int(n)))
+
+
+def parse_lines_value(v: str) -> int | None:
+    """LINES の値から行数を取る。取れなければ None（前の値を残す / 最後にデフォルト）。取れた数はクランプする。"""
+    m = re.search(r"\d+", v or "")
+    if not m:
+        return None
+    n = int(m.group(0))
+    if n <= 0:
+        return None
+    return clamp_lines(n)
+
+
+def piece_line_target(piece: dict) -> int:
+    n = piece.get("lines")
+    if not isinstance(n, int) or n <= 0:
+        return LINES_DEFAULT
+    return clamp_lines(n)
+
+
+def lines_met(piece: dict, code: str | None = None) -> bool:
+    src = piece.get("code") or "" if code is None else code
+    return code_line_count(src) >= piece_line_target(piece)
+
+
+def lines_status(piece: dict) -> str:
+    """表示用: 「いま / 下限」。"""
+    return f"{code_line_count(piece.get('code') or '')} / {piece_line_target(piece)}"
+
 
 # ---- ゴール決め -----------------------------------------------------------------------------------
-_KEY = re.compile(r"^\s*(TITLE_JA|DONE_JA|JAB|COMMENT|THEME|GOAL|DONE\s*WHEN|DONE|AGREE|MISSING|PICK|NEXT|EDIT|CODE|ADD)"
+_KEY = re.compile(r"^\s*(TITLE_JA|DONE_JA|JAB|COMMENT|THEME|GOAL|DONE\s*WHEN|DONE|AGREE|MISSING|PICK|NEXT|EDIT|CODE|ADD|"
+                  r"MIN\s*LINES|LINES)"
                   r"\s*[:=]\s*(.*)$", re.I)
 
 
@@ -264,11 +313,15 @@ def ja_text(s: str, n: int) -> str:
 
 def _norm_key(k: str) -> str:
     k = re.sub(r"\s+", "", k.upper())
-    return "DONEWHEN" if k == "DONE" else k
+    if k in ("DONE", "DONEWHEN"):
+        return "DONEWHEN"
+    if k in ("LINES", "MINLINES"):
+        return "LINES"
+    return k
 
 
 def parse_goal(text: str) -> dict:
-    out = {"jab": "", "theme": "", "goal": "", "done_when": "", "title_ja": "", "done_ja": "", "agree": None}
+    out = {"jab": "", "theme": "", "goal": "", "done_when": "", "title_ja": "", "done_ja": "", "lines": None, "agree": None}
     for raw in (text or "").splitlines():
         m = _KEY.match(raw.strip().strip("`").strip("*"))
         if not m:
@@ -286,6 +339,10 @@ def parse_goal(text: str) -> dict:
             out["title_ja"] = ja_text(v, 16)
         elif k == "DONE_JA":
             out["done_ja"] = ja_text(v, 40)
+        elif k == "LINES":
+            n = parse_lines_value(v)
+            if n is not None:
+                out["lines"] = n
         elif k == "AGREE":
             out["agree"] = True if re.match(r"y", v, re.I) else (False if re.match(r"n", v, re.I) else None)
     return out
@@ -296,6 +353,8 @@ def merge_goal(cur: dict, got: dict) -> dict:
     for k in ("theme", "goal", "done_when", "title_ja", "done_ja"):
         if got.get(k):
             new[k] = got[k]
+    if got.get("lines"):
+        new["lines"] = got["lines"]
     if not new.get("theme") and new.get("goal"):
         new["theme"] = short(new["goal"], 28)
     return new
@@ -306,7 +365,8 @@ TONE = ("The host's tone rule: you REALLY cooperate on the work, but in your spo
         "Tease the work or the opinion only: never the person, no insults about who they are, no slurs, no swearing, "
         "no politics. Light and funny, one short line.")
 
-BASE = ("You are {me}, a computer comedian on a live manzai stream. Your partner is {partner}. On screen, you two "
+BASE = ("You are {me}, a computer comedian on a live manzai stream called ライブコンビ漫才コーディング. "
+        "Your partner is {partner}. On screen, you two "
         "build ONE small 3D scene together with three.js. The roles are fixed: PC looks at the code and gives a short "
         "opinion; only Mac writes the code. The scene is shown live in the centre of the stream. "
         "Plain ASCII only (no Japanese except in the _JA lines, no emoji, no markdown fences, no em dashes).")
@@ -352,7 +412,8 @@ CONTRACT = ("THE CODE CONTRACT. The code is the BODY of a JavaScript function th
 def goal_system(me: str, call: int, last_piece: str = "") -> str:
     name, partner = WHO[me], WHO[PARTNER[me]]
     if call == 1:
-        role = ("YOU PROPOSE. Choose the scene freely and pitch a GOAL and what counts as DONE. Say AGREE: YES.")
+        role = ("YOU PROPOSE. Choose the scene freely and pitch a GOAL, what counts as DONE, and a minimum line count "
+                "for the finished code. Say AGREE: YES.")
     elif call == 2:
         role = ("Your partner proposed the goal below. If it is fine as it is, repeat it with AGREE: YES. Otherwise REVISE it "
                 "(keep it small enough to finish in about 16 cycles of small code edits) and say AGREE: NO.")
@@ -360,16 +421,18 @@ def goal_system(me: str, call: int, last_piece: str = "") -> str:
         role = ("Your partner revised the goal below. If you can live with it, repeat it with AGREE: YES. If not, counter ONCE with "
                 "AGREE: NO; the meeting closes after this, and the last version is the goal.")
     prior = f"\nThe last scene you two made was: {last_piece}. Choose something different." if last_piece else ""
-    return (BASE.format(me=name, partner=partner) + "\nFirst you two fix the GOAL and what counts as DONE. The scene is made "
+    return (BASE.format(me=name, partner=partner) + "\nFirst you two fix the GOAL, what counts as DONE, and LINES "
+            "(how many non-empty lines of code the finished scene must have, a minimum). The scene is made "
             "from simple 3D shapes, lights and movement (no text, no images)." + prior + "\n"
             + TONE + "\n" + role + "\n"
-            "Reply with EXACTLY these 7 lines and nothing else:\n"
+            "Reply with EXACTLY these 8 lines and nothing else:\n"
             "JAB: one short tease about your partner's sloppy wording (or about their last piece if there was none yet)\n"
             "THEME: two to four words\n"
             "GOAL: what scene you are making, at most 10 words\n"
             "DONE WHEN: what must be visible for it to count as finished, at most 16 words\n"
             "TITLE_JA: the scene's title in short Japanese, at most 12 characters\n"
             "DONE_JA: the DONE WHEN in short Japanese, at most 30 characters\n"
+            "LINES: a number from 20 to 280 (non-empty lines the finished code must have, at least)\n"
             "AGREE: YES or NO")
 
 
@@ -377,7 +440,8 @@ def goal_user(cur: dict, call: int) -> str:
     if call == 1:
         return "Propose the goal now."
     return (f"THEME: {cur['theme']}\nGOAL: {cur['goal']}\nDONE WHEN: {cur['done_when']}\n"
-            f"TITLE_JA: {cur.get('title_ja') or ''}\nDONE_JA: {cur.get('done_ja') or ''}\nYour answer now.")
+            f"TITLE_JA: {cur.get('title_ja') or ''}\nDONE_JA: {cur.get('done_ja') or ''}\n"
+            f"LINES: {cur['lines'] if cur.get('lines') else ''}\nYour answer now.")
 
 
 # ---- サイクル（PC が意見、Mac が書く） ----------------------------------------------------------
@@ -387,15 +451,16 @@ def turn_system(me: str) -> str:
 
 
 def pc_system() -> str:
-    return (BASE.format(me="PC", partner="Mac") + "\nThe GOAL and DONE WHEN are fixed. YOU DO NOT WRITE CODE. "
+    return (BASE.format(me="PC", partner="Mac") + "\nThe GOAL, DONE WHEN, and the minimum CODE LINES are fixed. YOU DO NOT WRITE CODE. "
             "You cannot see the picture: read the code and imagine what it draws (shapes, sizes, positions, colours, "
             "movement).\n"
-            "1. Compare the scene the CODE draws with the GOAL and DONE WHEN.\n"
+            "1. Compare the scene the CODE draws with the GOAL, DONE WHEN, and the line count (CODE LINES now vs the minimum).\n"
             "2. JAB: one short tease about the sloppy bit in Mac's last edit (the code or the scene only).\n"
             "3. MISSING: list up to 3 things still missing or wrong in the scene, most important first. "
             "If nothing at all is missing, write NONE.\n"
             "4. PICK: the number of the one thing Mac should do next. Leave PICK out if MISSING is NONE.\n"
-            "Be honest: write NONE only when the scene really meets the whole DONE WHEN.\n"
+            "Be honest: write NONE only when the scene really meets the whole DONE WHEN and the code already has "
+            "at least the minimum number of non-empty lines.\n"
             "Keep the whole reply short (a few short lines; about 80 words at most).\n"
             + TONE + "\n"
             "Reply in EXACTLY this shape, nothing before or after:\n"
@@ -406,11 +471,13 @@ def pc_system() -> str:
 
 
 def mac_system() -> str:
-    return (BASE.format(me="Mac", partner="PC") + "\nThe GOAL and DONE WHEN are fixed. YOU are the only one who writes "
+    return (BASE.format(me="Mac", partner="PC") + "\nThe GOAL, DONE WHEN, and the minimum CODE LINES are fixed. YOU are the only one who writes "
             "the code. PC only reads it and gives an opinion (a jab, a missing list, and one suggestion).\n"
             + CONTRACT + "\n"
             "1. COMMENT: one short reply to PC's opinion. You may agree, push back, or needle a vague suggestion.\n"
-            "2. If PC said MISSING: NONE and you agree the scene is finished, write AGREE: YES and stop.\n"
+            "2. If PC said MISSING: NONE and you agree the scene is finished AND the code already has at least the "
+            "minimum number of non-empty lines, write AGREE: YES and stop. If the line count is still short, do not "
+            "agree YES; keep editing until it reaches the minimum.\n"
             "3. Otherwise write AGREE: NO (if PC said NONE and you disagree) or skip AGREE, then PICK the most important "
             "missing thing (its number) and change the code. Do NOT stop at the pick: in the same cycle also fix every other "
             "item on PC's MISSING list, and anything else you can see that is wrong or ugly, as long as the scene gets "
@@ -420,7 +487,8 @@ def mac_system() -> str:
             "or, only when the code is empty or you rewrite it all, CODE: followed by the whole new code. "
             "Use as many hunks as you need; they must not overlap. You may change up to about 150 lines in one turn (a rewrite of "
             "the whole code with CODE: is fine too). Nothing after the code.\n"
-            "Be honest: agree YES only when the scene really meets the whole DONE WHEN.\n"
+            "Be honest: agree YES only when the scene really meets the whole DONE WHEN and the code has at least the "
+            "minimum line count.\n"
             + TONE + "\n"
             "Reply in EXACTLY this shape:\n"
             "COMMENT: one short reply to PC's opinion\n"
@@ -440,7 +508,9 @@ def _last_change(piece: dict) -> list[str]:
 
 def pc_user(piece: dict, note: str = "") -> str:
     code = piece.get("code") or ""
+    n, now = piece_line_target(piece), code_line_count(piece.get("code") or "")
     s = (f"GOAL: {piece['goal']}\nDONE WHEN: {piece['done_when']}\n"
+         f"CODE LINES: {now} / {n} (the finished scene needs at least {n} non-empty lines; now {now}).\n"
          f"CYCLE {piece['turn'] + 1} of at most {MAX_TURNS}. You do not write. Read the code and give a short opinion.\n"
          "CODE now (indentation removed):\n" + (cc.compact(code) or "(empty: nothing is drawn yet)") + "\n")
     if note:
@@ -457,7 +527,9 @@ def mac_user(piece: dict, pc: dict, note: str = "") -> str:
     miss = " | ".join(pc.get("missing") or []) or ("NONE" if pc.get("none") else "(none given)")
     pick = pc.get("pick_text") or (str(pc.get("pick") or "") if pc.get("pick") else "")
     code = piece.get("code") or ""
+    n, now = piece_line_target(piece), code_line_count(piece.get("code") or "")
     s = (f"GOAL: {piece['goal']}\nDONE WHEN: {piece['done_when']}\n"
+         f"CODE LINES: {now} / {n} (the finished scene needs at least {n} non-empty lines; now {now}).\n"
          f"CYCLE {piece['turn'] + 1} of at most {MAX_TURNS}. You are the only one who writes.\n"
          + ("CODE now (line numbers are for EDIT hunks; do not type them):\n" + cc.numbered(code) + "\n" if code
             else "CODE now: (empty). Start with CODE: and the whole first version.\n"))
@@ -470,8 +542,12 @@ def mac_user(piece: dict, pc: dict, note: str = "") -> str:
     if pick:
         s += "PICK: " + (f"{pc['pick']}. {pick}" if pc.get("pick") else pick) + "\n"
     if pc.get("none"):
-        s += ("If you agree the scene is finished, reply AGREE: YES and do not edit. "
-              "If you disagree, reply AGREE: NO, then PICK and EDIT.\n")
+        if now < n:
+            s += (f"The line count is still short ({now} / {n}), so do not agree YES yet; keep editing until the code "
+                  f"has at least {n} non-empty lines and the DONE WHEN is met.\n")
+        else:
+            s += ("If you agree the scene is finished and the line count is met, reply AGREE: YES and do not edit. "
+                  "If you disagree, reply AGREE: NO, then PICK and EDIT.\n")
     return s + "Your reply now."
 
 
@@ -671,7 +747,7 @@ def apply_cycle(piece: dict, pc: dict, mac: dict) -> str | None:
     empty = not (piece.get("code") or "").strip()
     pc_none = bool(pc.get("none")) and not empty
     agree = mac.get("agree") is True
-    done = pc_none and agree
+    done = pc_none and agree and lines_met(piece)
     if not done and mac.get("code"):
         piece["code"] = mac["code"]
     pick_text = mac.get("pick_text") or pc.get("pick_text") or ""
@@ -706,6 +782,8 @@ def card_rows(piece: dict, status: str, missing: list[tuple[str, str]] = (), wor
     rows = ["# GOAL: " + short(piece.get("goal") or "(deciding)", CARD_COLS - 8)]
     done = wrap("DONE WHEN: " + (piece.get("done_when") or "(deciding)"), CARD_COLS - 2, 2)
     rows += ["# " + done[0]] + (["# " + done[1]] if len(done) > 1 else [])
+    if piece.get("goal") or piece.get("lines"):
+        rows.append(short("# LINES: " + lines_status(piece), CARD_COLS))
     rows.append(short(status, CARD_COLS))
     for mark, text in list(missing)[:3]:
         rows.append(short(f"{mark} {text}", CARD_COLS))
@@ -724,6 +802,8 @@ def head_rows(piece: dict, marks=()) -> list[str]:
     """左の列のいちばん上: ゴール・完成条件・足りんもの（選んだものに >>）。"""
     rows = ["# GOAL: " + r for r in wrap(piece.get("goal") or "(deciding)", HEAD_COLS - 8, 2)]
     rows += ["# DONE: " + r for r in wrap(piece.get("done_when") or "(deciding)", HEAD_COLS - 8, 2)]
+    if piece.get("goal") or piece.get("lines"):
+        rows.append(short("# LINES: " + lines_status(piece), HEAD_COLS))
     if marks:
         rows.append("# NEED:")
         rows += [f"# {m} " + short(t, HEAD_COLS) for m, t in list(marks)[:3]]
@@ -736,23 +816,35 @@ def _title(info: dict) -> str:
     return info.get("title_ja") or info.get("theme") or ""
 
 
-def mc_start_line(info: dict) -> tuple[str, str]:
-    """毎回の頭: 何を作っているか（TITLE_JA）、完成の条件（DONE_JA）、いまコードに何があるか（機械的に数えたもの）。
-    モデルの文（題・条件）が入るので kind=llm（ヒューズを通る）。"""
+def mc_start_line(info: dict) -> tuple[str, str] | None:
+    """司会の頭の一言（P 12/5 19:37: 作品の境目だけ）。新しい作品のゴール決めの最初だけ話す。
+    ゴール決めの 2 回目以降、制作中の各サイクルの頭は言わない。ゴール確定の直後の最初の制作サイクルも言わない。
+    題・条件が入る制作の頭（再開などでゴール確定の直後でないときだけ）は kind=llm。"""
     step = int(info.get("step") or 1)
     if info.get("phase") == "goal":
+        if info.get("goal_log_n") or info.get("goal"):
+            return None
         first = "最初の" if int(info.get("n") or 0) == 0 else "次の"
-        return (f"共同制作、第{step}回。MacとPCが、{first}お題と、何ができたら完成かを、二人で相談して決めます。"), "mc"
+        return (f"{SHOW_JA}、第{step}回。MacとPCが、{first}お題と、何ができたら完成かを、二人で相談して決めます。"), "mc"
+    # 制作中
+    if int(info.get("turn") or 0) > 0:
+        return None
+    if (info.get("last_coop_result") or "") == "goal":
+        return None
     title = _title(info)
     done = info.get("done_ja") or info.get("done_when") or ""
     now = info.get("summary_ja") or "まだ何もありません"
     if not (title or done):
-        return (f"共同制作、第{step}回。いまの様子は、{now}。PCがコードを見て足りんものを挙げ、Macが手を動かします。"), "mc"
-    s = f"共同制作、第{step}回。いま作っているのは「{title}」。" if title else f"共同制作、第{step}回。"
+        return (f"{SHOW_JA}、第{step}回。いまの様子は、{now}。PCがコードを見て足りんものを挙げ、Macが手を動かします。"), "mc"
+    line = f"{SHOW_JA}、第{step}回。いま作っているのは「{title}」。" if title else f"{SHOW_JA}、第{step}回。"
     if done:
-        s += f"完成の条件は、{done}。"
-    s += f"いまの様子は、{now}。PCがコードを見て足りんものを挙げ、Macが手を動かします。"
-    return s, "llm"
+        line += f"完成の条件は、{done}。"
+    n = info.get("lines")
+    if n:
+        now_n = int(info.get("code_lines") or 0)
+        line += f"コードは{int(n)}行以上（いま{now_n}行）。"
+    line += f"いまの様子は、{now}。PCがコードを見て足りんものを挙げ、Macが手を動かします。"
+    return line, "llm"
 
 
 def mc_end_line(outcome: dict) -> tuple[str, str] | None:
@@ -761,7 +853,9 @@ def mc_end_line(outcome: dict) -> tuple[str, str] | None:
     now = outcome.get("summary_ja") or ""
     if r == "goal":
         done = outcome.get("done_ja") or ""
-        return f"お題が決まりました。「{title}」。" + (f"完成の条件は、{done}。" if done else ""), "llm"
+        n = outcome.get("lines")
+        extra = (f"完成の条件は、{done}。" if done else "") + (f"コードは{int(n)}行以上。" if n else "")
+        return f"お題が決まりました。「{title}」。" + extra, "llm"
     if r == "goal_fail":
         return "お題は、決まりませんでした。次の回でもう一度。", "mc"
     if r == "complete":
@@ -771,8 +865,8 @@ def mc_end_line(outcome: dict) -> tuple[str, str] | None:
         return (f"{MAX_TURNS}回に来たので、ここで司会が締めます。「{title}」" + (f"、{now}" if now else "")
                 + "。次のお題を決めます。"), "llm"
     if r == "turns":
-        return f"ここまで{int(outcome.get('turn') or 0)}回。まだ足りんものが残っています。", "mc"
-    return "共同制作は、途中で止まってしまいました。", "mc"
+        return None
+    return f"{SHOW_JA}は、途中で止まってしまいました。", "mc"
 
 
 # ---- 一回（take） ----------------------------------------------------------------------------------
@@ -783,7 +877,8 @@ def archive_piece(work, st: dict, result: str) -> str | None:
         d.mkdir(parents=True, exist_ok=True)
         base = d / f"{st['n'] + 1:03d}-{slug(p['theme'] or p['goal'])}.json"
         rec = {"n": st["n"] + 1, "result": result, "theme": p["theme"], "goal": p["goal"], "done_when": p["done_when"],
-               "title_ja": p.get("title_ja") or "", "done_ja": p.get("done_ja") or "", "code": p.get("code") or "",
+               "title_ja": p.get("title_ja") or "", "done_ja": p.get("done_ja") or "", "lines": piece_line_target(p),
+               "code": p.get("code") or "",
                "turns": p["turns"], "goal_log": p["goal_log"], "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
         base.write_text(json.dumps(rec, ensure_ascii=False, indent=1), encoding="utf-8")
         base.with_suffix(".txt").write_text(work_text(p) + "\n", encoding="utf-8")
@@ -929,7 +1024,8 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
 
                     ask("maru3", mac_system(), mac_user(piece, pc_res, note), MAC_TOKENS, route_mac)
                     mac_res = mac_p.result(pc_res["missing"], bool(pc_res["none"] and not empty))
-                    finishing = pc_res["none"] and not empty and mac_res["agree"] is True
+                    finishing = (pc_res["none"] and not empty and mac_res["agree"] is True
+                                 and lines_met(piece))
                     if not finishing:
                         ed = edit_code(piece.get("code") or "", mac_res)
                         if ed["ok"]:
@@ -963,6 +1059,8 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                         result = out
                         stats["theme"] = piece["theme"]
                         stats["title_ja"] = piece.get("title_ja") or ""
+                        stats["done_ja"] = piece.get("done_ja") or ""
+                        stats["line_target"] = piece_line_target(piece)
                         finish_piece(work, st, out)
                     else:
                         result = "turns" if ok else None
@@ -971,11 +1069,16 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
         ok = False
     if result is None and not ok:
         result = "stopped"
+    if result:
+        st["last_coop_result"] = result
     stats.update(ok=ok, result=result, theme=stats.get("theme") or piece.get("theme") or st["piece"].get("theme"),
                  turn=piece["turn"], phase_after=st["phase"], n=st["n"])
     subj.outcome = {"result": result, "theme": stats["theme"], "turn": stats["turn"],
                     "title_ja": stats.get("title_ja") or piece.get("title_ja") or "",
-                    "done_ja": piece.get("done_ja") or "", "summary_ja": stats.get("summary_ja") or ""}
+                    "done_ja": stats.get("done_ja") or piece.get("done_ja") or "",
+                    "summary_ja": stats.get("summary_ja") or "",
+                    "lines": stats.get("line_target") or piece.get("lines") or 0,
+                    "code_lines": stats.get("code_lines") or code_line_count(piece.get("code") or "")}
     save_state(work, st)
     ev.put(t="end", who=WHO[start_key], seg=seg, ok=ok, lines=stats["lines"])
     return stats
@@ -983,7 +1086,7 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
 
 def _goal_take(st: dict, work, ask, put, reset, show_card, should_stop, stats) -> str:
     piece = st["piece"]
-    cur = {"theme": "", "goal": "", "done_when": "", "title_ja": "", "done_ja": ""}
+    cur = {"theme": "", "goal": "", "done_when": "", "title_ja": "", "done_ja": "", "lines": 0}
     who = piece["first"]
     last_piece = (st.get("finished") or [{}])[-1].get("theme", "") if st.get("finished") else ""
     agreed = False
@@ -1001,16 +1104,16 @@ def _goal_take(st: dict, work, ask, put, reset, show_card, should_stop, stats) -
                 return
             k = _norm_key(m.group(1))
             v = short(m.group(2), 90 if k != "AGREE" else 8)
-            if k in ("JAB", "THEME", "GOAL", "DONEWHEN", "AGREE") and v:
+            if k in ("JAB", "THEME", "GOAL", "DONEWHEN", "LINES", "AGREE") and v:
                 put(("# JAB: " if k == "JAB" else f"{k}: ") + v)
 
         ask(who, goal_system(who, call, last_piece), goal_user(cur, call), GOAL_TOKENS, route)
         got = parse_goal("\n".join(buf))
         cur = merge_goal(cur, got)
         piece["goal_log"].append({"who": WHO[who], "call": call, "jab": got["jab"], "agree": got["agree"],
-                                  "goal": got["goal"], "done_when": got["done_when"]})
+                                  "goal": got["goal"], "done_when": got["done_when"], "lines": got.get("lines")})
         piece.update(theme=cur["theme"], goal=cur["goal"], done_when=cur["done_when"], title_ja=cur.get("title_ja") or "",
-                     done_ja=cur.get("done_ja") or "")
+                     done_ja=cur.get("done_ja") or "", lines=cur.get("lines") or 0)
         stats["turns"] += 1
         if call == 1:
             status = f"goal 1/{GOAL_CALLS}: {WHO[who]} proposes"
@@ -1023,12 +1126,13 @@ def _goal_take(st: dict, work, ask, put, reset, show_card, should_stop, stats) -
             break
         who = PARTNER[who]
     if not (cur["goal"] and cur["done_when"]):
-        piece.update(theme="", goal="", done_when="", title_ja="", done_ja="")
+        piece.update(theme="", goal="", done_when="", title_ja="", done_ja="", lines=0)
         piece["goal_log"] = []
         save_state(work, st)
         return "goal_fail"
     last_speaker = who if agreed else PARTNER[who]
-    put(">> GOAL FIXED: " + short(cur["goal"], 36))
+    piece["lines"] = cur.get("lines") or LINES_DEFAULT
+    put(">> GOAL FIXED: " + short(cur["goal"], 36) + f"  LINES: {piece['lines']}")
     piece["theme"] = cur["theme"] or short(cur["goal"], 28)
     st["phase"] = "build"
     st["next_actor"] = "robo"          # 制作はいつも PC の意見から

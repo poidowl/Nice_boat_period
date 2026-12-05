@@ -43,11 +43,11 @@ def mac(comment, lines=(), pick=1, agree=None, mode="EDIT"):
 
 GOAL = [
     "JAB: Your last scene was one lonely cube, PC.\nTHEME: Snowman\nGOAL: A snowman on a snowy hill\n"
-    "DONE WHEN: body, head, carrot nose and the head turns\nTITLE_JA: ゆきだるま\nDONE_JA: 体と頭と鼻、頭が動く\nAGREE: YES",
+    "DONE WHEN: body, head, carrot nose and the head turns\nTITLE_JA: ゆきだるま\nDONE_JA: 体と頭と鼻、頭が動く\nLINES: 20\nAGREE: YES",
     "JAB: Mac, 'snowy hill' with no hill is greedy.\nTHEME: Snowman\nGOAL: A snowman\n"
-    "DONE WHEN: body, head, carrot nose and the head turns\nTITLE_JA: ゆきだるま\nDONE_JA: 体と頭と鼻、頭が動く\nAGREE: NO",
+    "DONE WHEN: body, head, carrot nose and the head turns\nTITLE_JA: ゆきだるま\nDONE_JA: 体と頭と鼻、頭が動く\nLINES: 20\nAGREE: NO",
     "JAB: Fine, but my wording was cleaner.\nTHEME: Snowman\nGOAL: A snowman\n"
-    "DONE WHEN: body, head, carrot nose and the head turns\nTITLE_JA: ゆきだるま\nDONE_JA: 体と頭と鼻、頭が動く\nAGREE: YES",
+    "DONE WHEN: body, head, carrot nose and the head turns\nTITLE_JA: ゆきだるま\nDONE_JA: 体と頭と鼻、頭が動く\nLINES: 20\nAGREE: YES",
 ]
 CODE1 = ["// the body first",
          "const snow = new THREE.MeshStandardMaterial({ color: 0xffffff });",
@@ -65,7 +65,18 @@ NOSE = ["@@ insert after 7",
         "nose.rotation.x = Math.PI / 2;",
         "scene.add(nose);"]
 TURN = ["@@ replace 3", "body.position.set(0, -0.4, 0);",
-        "@@ insert after 11", "return function update(t, dt) { head.rotation.y = Math.sin(t) * 0.4; };"]
+        "@@ insert after 11",
+        "const ground = new THREE.Mesh(new THREE.CircleGeometry(4, 32), new THREE.MeshStandardMaterial({ color: 0xccf0ff }));",
+        "ground.rotation.x = -Math.PI / 2;",
+        "ground.position.y = -1.1;",
+        "scene.add(ground);",
+        "const sun = new THREE.DirectionalLight(0xfff2d0, 1.1);",
+        "sun.position.set(3, 6, 2);",
+        "scene.add(sun);",
+        "scene.add(new THREE.AmbientLight(0x88aacc, 0.5));",
+        "camera.position.set(0, 1.6, 6);",
+        "camera.lookAt(0, 0.4, 0);",
+        "return function update(t, dt) { head.rotation.y = Math.sin(t) * 0.4; };"]
 # 5 cycles (one rejected edit), then PC says NONE and Mac agrees (cycle 6)
 CYCLES = [
     (pc("Empty scene, Mac? Very minimal.", ["a body", "a head", "a carrot nose"], 1),
@@ -139,10 +150,18 @@ class Parsing(unittest.TestCase):
     def test_goal_has_japanese_title_and_done(self):
         g = C.parse_goal("```\n" + GOAL[0] + "\n```")
         self.assertEqual((g["theme"], g["goal"], g["agree"]), ("Snowman", "A snowman on a snowy hill", True))
-        self.assertEqual((g["title_ja"], g["done_ja"]), ("ゆきだるま", "体と頭と鼻、頭が動く"))
+        self.assertEqual((g["title_ja"], g["done_ja"], g["lines"]), ("ゆきだるま", "体と頭と鼻、頭が動く", 20))
         self.assertEqual(C.parse_goal("TITLE_JA: 「" + "あ" * 40 + "」")["title_ja"], "あ" * 16)
         self.assertIs(C.parse_goal("AGREE: NO")["agree"], False)
         self.assertEqual(C.parse_goal("GOAL: 詩を書く write a poem 🙂")["goal"], "write a poem")
+        self.assertEqual(C.parse_lines_value("5"), C.LINES_MIN)
+        self.assertEqual(C.parse_lines_value("999 lines"), C.LINES_MAX)
+        self.assertEqual(C.parse_lines_value("at least 48"), 48)
+        self.assertIsNone(C.parse_lines_value("none"))
+        self.assertIsNone(C.parse_goal("THEME: x")["lines"])
+        cur = {"theme": "t", "goal": "g", "done_when": "d", "title_ja": "", "done_ja": "", "lines": 40}
+        self.assertEqual(C.merge_goal(cur, {"goal": "", "lines": None})["lines"], 40)
+        self.assertEqual(C.merge_goal(cur, {"goal": "", "lines": 80})["lines"], 80)
 
     def test_pc_opinion_has_no_code(self):
         r = C.parse_pc(pc("j", ["a", "b", "c"], 2))
@@ -221,14 +240,39 @@ class Rules(unittest.TestCase):
                 "add": [] if agree is True or fumble else ["EDIT new"], "code": None if fumble else code,
                 "fumble": fumble}
 
+    def _n_lines(self, n):
+        return "\n".join(f"const a{i} = {i};" for i in range(n))
+
     def test_complete_only_when_pc_says_none_and_mac_agrees_in_the_same_cycle(self):
         p = self.piece()
+        p["lines"] = C.LINES_MIN
         self.assertIsNone(C.apply_cycle(p, self.pc_res(), self.mac_res()))
         self.assertEqual(p["code"], "const a = 1;")
         self.assertIsNone(C.apply_cycle(p, self.pc_res(none=True), self.mac_res(code="const b = 2;", agree=False)))
         self.assertEqual(p["code"], "const b = 2;")
-        self.assertEqual(C.apply_cycle(p, self.pc_res(none=True), self.mac_res(agree=True)), "complete")
-        self.assertEqual(p["code"], "const b = 2;")
+        p["code"] = self._n_lines(C.LINES_MIN)
+        self.assertEqual(C.apply_cycle(p, self.pc_res(none=True), self.mac_res(agree=True, code=None)), "complete")
+        self.assertEqual(p["code"], self._n_lines(C.LINES_MIN))
+
+    def test_complete_is_blocked_when_code_is_below_the_line_target(self):
+        p = self.piece("const a = 1;\nconst b = 2;")
+        p["lines"] = C.LINES_MIN
+        self.assertEqual(C.code_line_count(p["code"]), 2)
+        self.assertIsNone(C.apply_cycle(p, self.pc_res(none=True), self.mac_res(agree=True, code=None)))
+        self.assertEqual(p["code"], "const a = 1;\nconst b = 2;")
+
+    def test_complete_when_line_target_is_reached(self):
+        body = self._n_lines(C.LINES_MIN)
+        # 空行は行数に入らない
+        p = self.piece("\n".join(body.splitlines()[:10] + [""] + body.splitlines()[10:]))
+        p["lines"] = C.LINES_MIN
+        self.assertEqual(C.code_line_count(p["code"]), C.LINES_MIN)
+        self.assertEqual(C.apply_cycle(p, self.pc_res(none=True), self.mac_res(agree=True, code=None)), "complete")
+
+    def test_line_target_defaults_and_clamps(self):
+        self.assertEqual(C.piece_line_target(C.new_piece("maru3")), C.LINES_DEFAULT)
+        self.assertEqual(C.clamp_lines(1), C.LINES_MIN)
+        self.assertEqual(C.clamp_lines(C.LINES_MAX + 10), C.LINES_MAX)
 
     def test_none_on_an_empty_scene_does_not_count(self):
         p = self.piece()
@@ -274,13 +318,18 @@ class Context(unittest.TestCase):
         p.update(goal="g", done_when="d", code="if (1) {\n    scene.add(a);\n}")
         self.assertIn("\nif (1) {\nscene.add(a);\n}\n", C.pc_user(p))
         self.assertIn("  2|     scene.add(a);", C.mac_user(p, {"missing": ["x"], "pick": 1, "pick_text": "x"}))
+        self.assertIn("CODE LINES:", C.pc_user(p))
+        self.assertIn("CODE LINES:", C.mac_user(p, {"missing": ["x"], "pick": 1, "pick_text": "x"}))
         self.assertIn("Start with CODE:", C.mac_user(C.new_piece("maru3") | {"goal": "g", "done_when": "d"}, {}))
 
     def test_contract_is_in_the_mac_prompt(self):
         s = C.mac_system()
         for w in ("build(THREE, scene, camera, Math)", "return function update(t, dt)", "FORBIDDEN", "fillText", "TextGeometry", "fix every other", "'#ff8800'",
-                  "@@ replace", "robots[i], legs[0]", "Skeleton:"):
+                  "@@ replace", "robots[i], legs[0]", "Skeleton:", "minimum CODE LINES"):
             self.assertIn(w, s)
+        self.assertIn("LINES:", C.goal_system("maru3", 1))
+        self.assertIn("ライブコンビ漫才コーディング", C.goal_system("maru3", 1) + C.mac_system() + C.pc_system())
+        self.assertIn("8 lines", C.goal_system("maru3", 1))
 
     def test_browser_note_only_for_this_code(self):
         with tempfile.TemporaryDirectory() as td:
@@ -299,8 +348,8 @@ class Lifecycle(Env, unittest.TestCase):
         subj, st = self.take(sc)
         self.assertEqual(st["result"], "goal")
         s = C.load_state(self.work)
-        self.assertEqual((s["phase"], s["piece"]["title_ja"], s["piece"]["done_ja"]),
-                         ("build", "ゆきだるま", "体と頭と鼻、頭が動く"))
+        self.assertEqual((s["phase"], s["piece"]["title_ja"], s["piece"]["done_ja"], s["piece"]["lines"]),
+                         ("build", "ゆきだるま", "体と頭と鼻、頭が動く", 20))
         self.assertIsNone(module(self.work), "nothing to show before Mac's first edit")
         seen = []
         for i in range(6):
@@ -376,10 +425,19 @@ class Lifecycle(Env, unittest.TestCase):
             self.take(sc)
         info = C.snapshot(self.work)
         self.assertEqual(info["summary_ja"], "コードには球2つ")
-        text, kind = sp.mc_start(sp.Subject.coop("robo", info), {"maru3": "Mac", "robo": "PC"})
+        self.assertEqual(info["lines"], 20)
+        # 制作中（2サイクル目以降）の頭は司会が言わない
+        self.assertGreater(info["turn"], 0)
+        self.assertIsNone(sp.mc_start(sp.Subject.coop("robo", info), {"maru3": "Mac", "robo": "PC"}))
+        spoken = dict(info)
+        spoken["turn"] = 0
+        spoken["last_coop_result"] = ""
+        text, kind = sp.mc_start(sp.Subject.coop("robo", spoken), {"maru3": "Mac", "robo": "PC"})
         self.assertEqual(kind, "llm")
+        self.assertIn("ライブコンビ漫才コーディング、第", text)
         self.assertIn("いま作っているのは「ゆきだるま」", text)
         self.assertIn("完成の条件は、体と頭と鼻、頭が動く", text)
+        self.assertIn("コードは20行以上", text)
         self.assertIn("いまの様子は、コードには球2つ", text)
 
     def test_cap_is_closed_by_the_mc(self):
@@ -530,14 +588,24 @@ class Mc(unittest.TestCase):
     def test_start_lines(self):
         a = sp.mc_start(sp.Subject.coop("maru3", {"phase": "goal", "n": 0, "step": 1}), self.NAMES)
         self.assertEqual(a[1], "mc")
-        self.assertIn("共同制作、第1回", a[0])
-        b = sp.mc_start(sp.Subject.coop("robo", {"phase": "build", "n": 0, "step": 3}), self.NAMES)
+        self.assertIn("ライブコンビ漫才コーディング、第1回", a[0])
+        # ゴール決めの 2 回目は言わない
+        self.assertIsNone(sp.mc_start(sp.Subject.coop("maru3", {"phase": "goal", "n": 0, "step": 1, "goal_log_n": 1}), self.NAMES))
+        self.assertIsNone(sp.mc_start(sp.Subject.coop("maru3", {"phase": "goal", "n": 0, "step": 1, "goal": "x"}), self.NAMES))
+        # 制作中の途中サイクルは言わない
+        self.assertIsNone(sp.mc_start(sp.Subject.coop("robo", {"phase": "build", "turn": 2, "step": 3, "title_ja": "ゆきだるま"}), self.NAMES))
+        # ゴール確定の直後の最初の制作サイクルも言わない
+        self.assertIsNone(sp.mc_start(sp.Subject.coop("robo", {"phase": "build", "turn": 0, "step": 3, "last_coop_result": "goal",
+                                                                "title_ja": "ゆきだるま"}), self.NAMES))
+        b = sp.mc_start(sp.Subject.coop("robo", {"phase": "build", "n": 0, "step": 3, "turn": 0, "last_coop_result": ""}), self.NAMES)
         self.assertEqual(b[1], "mc")
-        self.assertIn("共同制作、第3回", b[0])
+        self.assertIn("ライブコンビ漫才コーディング、第3回", b[0])
         self.assertIn("まだ何もありません", b[0])
-        c = sp.mc_start(sp.Subject.coop("robo", {"phase": "build", "step": 4, "title_ja": "ゆきだるま",
+        c = sp.mc_start(sp.Subject.coop("robo", {"phase": "build", "step": 4, "turn": 0, "last_coop_result": "",
+                                                  "title_ja": "ゆきだるま",
                                                   "done_ja": "鼻がある", "summary_ja": "コードには球2つ"}), self.NAMES)
         self.assertEqual(c[1], "llm")
+        self.assertIn("ライブコンビ漫才コーディング、第4回", c[0])
         self.assertIn("「ゆきだるま」", c[0])
 
     def test_end_lines(self):
@@ -555,10 +623,10 @@ class Mc(unittest.TestCase):
         for w in ("完成", "PCが足りんもの、なし", "Macも同意", "次のお題", "球3つ"):
             self.assertIn(w, t)
         self.assertEqual(k, "llm")
-        t, k = end("turns")
-        self.assertEqual(k, "mc")
+        self.assertIsNone(end("turns"))
         t, k = end(None, ok=False)
         self.assertIn("止まって", t)
+        self.assertIn("ライブコンビ漫才コーディング", t)
 
     def test_label_is_kana_and_covered_by_the_glyph_atlas(self):
         s = sp.Subject.coop("maru3", {})
@@ -590,10 +658,12 @@ class Card(unittest.TestCase):
     def test_head_rows(self):
         p = C.new_piece("maru3")
         p.update(goal="A snowman on a hill " * 3, done_when="body head nose " * 4)
+        p["lines"] = 20
         rows = C.head_rows(p, [(">>", "1. a nose"), ("  ", "2. a hat")])
         self.assertEqual(rows[-1], "#" + "-" * 30)
         self.assertTrue(all(len(r) <= C.HEAD_COLS + 6 for r in rows))
         self.assertIn("# >> 1. a nose", rows)
+        self.assertTrue(any(r.startswith("# LINES:") and "/ 20" in r for r in rows), rows)
 
 
 if __name__ == "__main__":

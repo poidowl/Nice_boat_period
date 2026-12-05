@@ -1913,7 +1913,7 @@ class LiveBoard:
 
 
 # 司会の知らせ（日本語・テンプレ）。視聴者のお題を含む行は kind=llm で流す（M1 のヒューズを通す）。
-def mc_start(s: Subject, name: dict) -> tuple[str, str]:
+def mc_start(s: Subject, name: dict) -> tuple[str, str] | None:
     who = name[s.drawer]
     if s.kind == "self":
         return f"続いては、{who}が自分の姿をコードで描きます。", "mc"
