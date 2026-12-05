@@ -53,6 +53,9 @@ PARTNER = {"maru3": "robo", "robo": "maru3"}
 
 COOP_EVERY = 4              # 通常のお題がこの回数進むごとに1回（回転の枠は消費しない）
 MAX_TURNS = 16              # 1本あたりのサイクル上限（超えたら司会が締める。昔の12ターン≒双方6回書き足しと同じくらいの尺）
+MAX_PIECE_SECS = 15 * 60    # 1本の制作時間の上限。超えたら通った最後のコードで完成して次のお題へ
+MAX_FUMBLES_WHEN_LINES_MET = 3  # 行の目標を満たしたあと、連続でこの回数落ちたら完成
+MAX_IDENTICAL_REJECTS = 2   # 同じ落ち理由がこの回数になったら、その pending を外す
 TURNS_PER_TAKE = 1          # 1回（take）= 1サイクル（PC の意見または手直し、続けて Mac の新しいコード）
 GOAL_CALLS = 3              # ゴール決めのやりとりの最大回数
 GOAL_TOKENS = 320
@@ -896,10 +899,65 @@ def resync_feedback(piece: dict) -> None:
     piece["feedback"] = _rebuild_feedback(piece.get("code") or "", groups)
 
 
+def _reject_texts(extra) -> list[str]:
+    """append_feedback の group、feedback の dict、生の行、どれからでも落ちたコメントを拾う。"""
+    out: list[str] = []
+    for item in extra or []:
+        if isinstance(item, str):
+            if item.rstrip():
+                out.append(item.rstrip())
+        elif isinstance(item, tuple) and len(item) >= 2:
+            for t in (item[1] or []):
+                if isinstance(t, str) and t.rstrip():
+                    out.append(t.rstrip())
+        elif isinstance(item, dict):
+            if item.get("no") is not None:
+                continue
+            t = item.get("text") or ""
+            if str(t).strip():
+                out.append(str(t).rstrip())
+    return out
+
+
+def reject_key(reason: str, extra=None) -> str:
+    """同じ落ちを数えるキー。理由と落ちたコメントの中身。同じ理由でも中身が違えば別件。"""
+    body = "\n".join(_reject_texts(extra))[:240]
+    r = (reason or "").strip()
+    if r and body:
+        return r + "\n" + body
+    return r or body
+
+
+def drop_repeated_pending(piece: dict, reason: str, extra=None) -> bool:
+    """同じ落ちが MAX_IDENTICAL_REJECTS 回目なら、その pending を外して True。"""
+    texts = _reject_texts(extra)
+    key = reject_key(reason, texts)
+    if not key:
+        return False
+    counts = piece.setdefault("reject_counts", {})
+    counts[key] = int(counts.get(key) or 0) + 1
+    if counts[key] < MAX_IDENTICAL_REJECTS:
+        return False
+    sig = set(texts)
+    kept = []
+    for after, ts in pending_groups(piece):
+        if sig and any(t in sig for t in ts):
+            continue
+        kept.append((after, ts))
+    if kept:
+        piece["feedback"] = _rebuild_feedback(piece.get("code") or "", kept)
+    else:
+        piece.pop("feedback", None)
+    return True
+
+
 def append_feedback(piece: dict, rows, reason: str = "") -> None:
-    """新しい落ちた行を pending に足す。直るまで残し、PENDING_FB_LINES を超えたら古い行から落とす。"""
+    """新しい落ちた行を pending に足す。直るまで残し、PENDING_FB_LINES を超えたら古い行から落とす。
+    同じ落ちが MAX_IDENTICAL_REJECTS 回目なら足さず、その pending を外す。"""
     extra = _usable_new_comments(rows or [], reason)
     if not extra:
+        return
+    if drop_repeated_pending(piece, reason, extra):
         return
     piece["feedback"] = _rebuild_feedback(piece.get("code") or "", _cap_groups(pending_groups(piece) + extra))
 
@@ -1262,30 +1320,76 @@ def parse_turn(text: str) -> dict:
     return parse_pc(text)
 
 
+def turn_reason(pc: dict, mac: dict, fumble: bool) -> str:
+    """落ちた手には必ず理由を残す。Mac が通って PC が落ちたときは PC の理由。"""
+    for r in (mac.get("reason"), pc.get("reason")):
+        if (r or "").strip():
+            return str(r).strip()
+    if not fumble:
+        return ""
+    if pc.get("fumble"):
+        return "pc_fumble"
+    if mac.get("fumble"):
+        return "mac_fumble"
+    return "unknown"
+
+
+def consecutive_fumbles(piece: dict) -> int:
+    n = 0
+    for t in reversed(piece.get("turns") or []):
+        if t.get("fumble"):
+            n += 1
+        else:
+            break
+    return n
+
+
+def should_close(piece: dict, now=None) -> str | None:
+    """完成にする理由。行の目標を満たしたあとの連続落ち、または制作時間の上限。"""
+    now = time.time() if now is None else now
+    if lines_met(piece) and consecutive_fumbles(piece) >= MAX_FUMBLES_WHEN_LINES_MET:
+        return "fumbles"
+    t0 = piece.get("started_at")
+    if isinstance(t0, (int, float)) and t0 > 0 and (now - t0) >= MAX_PIECE_SECS:
+        return "time"
+    return None
+
+
 def apply_cycle(piece: dict, pc: dict, mac: dict) -> str | None:
     """1サイクルを作品に入れる。→ "complete" / "cap" / None。
     pc["code"] があれば（検査済みの手直し）先に入れる。mac["code"] があればそれが新しいコード。
-    落ちた行は直るか置き換わるまで pending に残す（Mac の成功では消さない）。"""
+    落ちた行は直るか置き換わるまで pending に残す（Mac の成功では消さない）。
+    完成は、行の目標を満たして PC が NONE と言ったとき（Mac の同意は要らない）。
+    行の目標を満たしたあと連続で落ちたか、制作時間が MAX_PIECE_SECS を超えたときも完成。"""
     piece["turn"] += 1
     empty = not (piece.get("code") or "").strip()
     pc_none = bool(pc.get("none")) and not empty
-    agree = mac.get("agree") is True
-    done = pc_none and agree and lines_met(piece)
     apply_pc_outcome(piece, pc)
-    if not done and mac.get("code"):
+    if mac.get("code"):
         piece["code"] = mac["code"]
         resync_feedback(piece)
     elif mac.get("fumble") and mac.get("feedback") is not None:
         append_feedback(piece, mac["feedback"], mac.get("reason") or "")
+    elif pc.get("fumble") and pc.get("feedback") is None:
+        drop_repeated_pending(piece, (pc.get("reason") or "").strip() or "pc_fumble",
+                              list(piece.get("feedback") or []))
+    done = pc_none and lines_met(piece)
+    fumble = bool((pc.get("fumble") or mac.get("fumble")) and not done)
+    reason = turn_reason(pc, mac, fumble)
     pick_text = mac.get("pick_text") or pc.get("pick_text") or ""
     piece["turns"].append({
         "t": piece["turn"], "who": "maru3", "jab": pc.get("jab") or "", "comment": mac.get("comment") or "",
         "missing": list(pc.get("missing") or []), "none": pc_none, "agree": mac.get("agree"),
         "pick": pick_text, "add": [] if done else list(mac.get("add") or []),
-        "reason": mac.get("reason") or "",
-        "fumble": bool((pc.get("fumble") or mac.get("fumble")) and not done),
+        "reason": reason,
+        "fumble": fumble,
     })
     if done:
+        piece["close_why"] = "none"
+        return "complete"
+    why = should_close(piece)
+    if why:
+        piece["close_why"] = why
         return "complete"
     if piece["turn"] >= MAX_TURNS:
         return "cap"
@@ -1435,8 +1539,11 @@ def mc_end_line(outcome: dict) -> tuple[str, str] | None:
     if r == "goal_fail":
         return "お題は、決まりませんでした。次の回でもう一度。", "mc"
     if r == "complete":
-        line = (f"完成です。PCが足りんもの、なし、Macも同意しました。「{title}」" + (f"、{now}" if now else "")
-                + "。")
+        if outcome.get("close_why") in ("time", "fumbles"):
+            line = (f"完成です。「{title}」" + (f"、{now}" if now else "") + "。")
+        else:
+            line = (f"完成です。PCが足りんもの、なし、Macも同意しました。「{title}」" + (f"、{now}" if now else "")
+                    + "。")
         clause = tok_s_clause(outcome.get("tok_s"))
         if clause:
             line += clause
@@ -1542,6 +1649,18 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
         else:
             if should_stop():
                 ok = False
+            elif (why := should_close(piece)):
+                piece["close_why"] = why
+                put(">> DONE: " + ("time cap" if why == "time" else "line goal met, repeated fumbles"))
+                result = "complete"
+                stats["theme"] = piece["theme"]
+                stats["title_ja"] = piece.get("title_ja") or ""
+                stats["done_ja"] = piece.get("done_ja") or ""
+                stats["line_target"] = piece_line_target(piece)
+                stats["code_lines"] = code_line_count(piece.get("code") or "")
+                stats["close_why"] = why
+                stats["tok_s"] = piece_tok_s(piece)
+                finish_piece(work, st, "complete")
             else:
                 n = piece["turn"] + 1
                 note = browser_note(work, piece.get("code") or "")
@@ -1621,38 +1740,44 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                 if should_stop():
                     ok = False
                 else:
-                    # -- Mac writes new code --
-                    mac_p = WriteParser()
-                    reset(code=True)
-                    for ln in head_rows(piece, marks):
-                        put(ln)
-                    put(f"# cycle {n}: Mac edits")
-                    shown = {"code": 0}
+                    # 行の目標を満たして PC が NONE なら、Mac には聞かずに完成
+                    if pc_res.get("none") and not empty and lines_met(piece):
+                        mac_res = {"comment": "", "agree": True, "missing": [], "none": False, "pick": 0,
+                                   "pick_text": "", "add": [], "code": None, "fumble": False, "reason": ""}
+                        finishing = True
+                    else:
+                        finishing = False
+                    if not finishing:
+                        # -- Mac writes new code --
+                        mac_p = WriteParser()
+                        reset(code=True)
+                        for ln in head_rows(piece, marks):
+                            put(ln)
+                        put(f"# cycle {n}: Mac edits")
+                        shown = {"code": 0}
 
-                    def route_mac(line, _p=mac_p, _shown=shown):
-                        for kind, text in _p.feed(line):
-                            if kind == "comment":
-                                put("# COMMENT: " + text)
-                            elif kind == "agree":
-                                put("# AGREE: " + text)
-                            elif kind == "pick":
-                                put("# PICK: " + text)
-                            elif kind == "hunk":
-                                put("# " + text)
-                            elif kind == "code":
-                                t = cc.display_line(text)
-                                if not t:
-                                    continue
-                                _shown["code"] += 1
-                                if _shown["code"] <= SHOW_CODE_LINES:
-                                    put("+ " + t)
-                                elif _shown["code"] == SHOW_CODE_LINES + 1:
-                                    put("+ ...")
+                        def route_mac(line, _p=mac_p, _shown=shown):
+                            for kind, text in _p.feed(line):
+                                if kind == "comment":
+                                    put("# COMMENT: " + text)
+                                elif kind == "agree":
+                                    put("# AGREE: " + text)
+                                elif kind == "pick":
+                                    put("# PICK: " + text)
+                                elif kind == "hunk":
+                                    put("# " + text)
+                                elif kind == "code":
+                                    t = cc.display_line(text)
+                                    if not t:
+                                        continue
+                                    _shown["code"] += 1
+                                    if _shown["code"] <= SHOW_CODE_LINES:
+                                        put("+ " + t)
+                                    elif _shown["code"] == SHOW_CODE_LINES + 1:
+                                        put("+ ...")
 
-                    ask("maru3", mac_system(), mac_user(piece, pc_res, note), MAC_TOKENS, route_mac)
-                    mac_res = mac_p.result(pc_res["missing"], bool(pc_res["none"] and not empty))
-                    finishing = (pc_res["none"] and not empty and mac_res["agree"] is True
-                                 and lines_met(piece))
+                        ask("maru3", mac_system(), mac_user(piece, pc_res, note), MAC_TOKENS, route_mac)
+                        mac_res = mac_p.result(pc_res["missing"], bool(pc_res["none"] and not empty))
                     if not finishing:
                         ed = edit_code(piece.get("code") or "", mac_res)
                         if ed["ok"]:
@@ -1682,13 +1807,20 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                         heal_module(work, st)    # 検査に通ったコードだけ、状態を書いた後に転写
                     stats["summary_ja"] = cc.summary_ja(piece.get("code") or "")
                     if out:
-                        put(">> DONE: PC said NONE, Mac agreed" if out == "complete"
-                            else "!! cycle cap: the MC closes this piece")
+                        why = piece.get("close_why") or ""
+                        if out == "complete":
+                            put(">> DONE: " + ({
+                                "time": "time cap",
+                                "fumbles": "line goal met, repeated fumbles",
+                            }.get(why, "PC said NONE, line goal met")))
+                        else:
+                            put("!! cycle cap: the MC closes this piece")
                         result = out
                         stats["theme"] = piece["theme"]
                         stats["title_ja"] = piece.get("title_ja") or ""
                         stats["done_ja"] = piece.get("done_ja") or ""
                         stats["line_target"] = piece_line_target(piece)
+                        stats["close_why"] = why
                         finish_piece(work, st, out)
                     else:
                         result = "turns" if ok else None
@@ -1709,7 +1841,8 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                     "summary_ja": stats.get("summary_ja") or "",
                     "lines": stats.get("line_target") or piece.get("lines") or 0,
                     "code_lines": stats.get("code_lines") or code_line_count(piece.get("code") or ""),
-                    "tok_s": stats.get("tok_s") or {}}
+                    "tok_s": stats.get("tok_s") or {},
+                    "close_why": stats.get("close_why") or piece.get("close_why") or ""}
     save_state(work, st)
     ev.put(t="end", who=WHO[start_key], seg=seg, ok=ok, lines=stats["lines"])
     return stats
@@ -1782,6 +1915,7 @@ def _goal_take(st: dict, work, ask, put, reset, show_card, should_stop, stats, l
     piece["theme"] = cur["theme"] or short(cur["goal"], 28)
     st["phase"] = "build"
     st["next_actor"] = "robo"          # 制作はいつも PC から（意見、または落ちた行の手直し）
+    piece["started_at"] = time.time()
     show_card(piece, "goal fixed. build starts", [])
     save_state(work, st)
     return "goal"

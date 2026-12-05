@@ -10,6 +10,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 import urllib.error
 from pathlib import Path
@@ -257,6 +258,51 @@ class Rules(unittest.TestCase):
         p["code"] = self._n_lines(C.LINES_MIN)
         self.assertEqual(C.apply_cycle(p, self.pc_res(none=True), self.mac_res(agree=True, code=None)), "complete")
         self.assertEqual(p["code"], self._n_lines(C.LINES_MIN))
+
+    def test_complete_when_pc_says_none_and_lines_are_met_without_mac_agree(self):
+        p = self.piece(self._n_lines(C.LINES_MIN))
+        p["lines"] = C.LINES_MIN
+        self.assertEqual(C.apply_cycle(p, self.pc_res(none=True), self.mac_res(agree=False, code=None)), "complete")
+
+    def test_fumble_always_records_a_reason(self):
+        p = self.piece("const a = 1;")
+        C.apply_cycle(p, self.pc_res(), self.mac_res(fumble=True))
+        self.assertTrue(p["turns"][-1]["fumble"])
+        self.assertTrue(p["turns"][-1]["reason"])
+        C.apply_cycle(p, {**self.pc_res(), "fumble": True, "reason": "requestAnimationFrame"},
+                      self.mac_res(code="const b = 2;"))
+        self.assertTrue(p["turns"][-1]["fumble"])
+        self.assertEqual(p["turns"][-1]["reason"], "requestAnimationFrame")
+        self.assertEqual(p["code"], "const b = 2;")
+
+    def test_three_fumbles_after_lines_met_completes(self):
+        p = self.piece(self._n_lines(C.LINES_MIN))
+        p["lines"] = C.LINES_MIN
+        p["started_at"] = time.time()
+        out = None
+        for _ in range(C.MAX_FUMBLES_WHEN_LINES_MET):
+            out = C.apply_cycle(p, self.pc_res(), self.mac_res(fumble=True))
+        self.assertEqual(out, "complete")
+        self.assertEqual(p["close_why"], "fumbles")
+        self.assertEqual(p["code"], self._n_lines(C.LINES_MIN))
+
+    def test_time_cap_completes_with_last_passing_code(self):
+        p = self.piece("const a = 1;")
+        p["started_at"] = time.time() - C.MAX_PIECE_SECS - 1
+        out = C.apply_cycle(p, self.pc_res(), self.mac_res(fumble=True))
+        self.assertEqual(out, "complete")
+        self.assertEqual(p["close_why"], "time")
+        self.assertEqual(p["code"], "const a = 1;")
+
+    def test_identical_reject_is_dropped_on_the_second_try(self):
+        p = self.piece("const a = 1;")
+        rows = [{"no": None, "text": "// const ember = new THREE.Float32Array(12);"},
+                {"no": None, "text": "// NG(unbalanced@117): 括弧が合わん"},
+                {"no": 1, "text": "const a = 1;"}]
+        C.append_feedback(p, rows, "unbalanced@117")
+        self.assertTrue(C.has_pending(p))
+        C.append_feedback(p, rows, "unbalanced@117")
+        self.assertFalse(C.has_pending(p))
 
     def test_complete_is_blocked_when_code_is_below_the_line_target(self):
         p = self.piece("const a = 1;\nconst b = 2;")
@@ -755,6 +801,12 @@ class Mc(unittest.TestCase):
         C.record_tok_s(piece, "robo", {"tok_s": 40})
         C.record_tok_s(piece, "maru3", {"tok_s": 42})
         self.assertEqual(C.piece_tok_s(piece), {"robo": 30, "maru3": 42})
+        t, k = end("complete", close_why="time", title_ja="焚き火のキャンプ場")
+        self.assertIn("完成", t)
+        self.assertIn("焚き火のキャンプ場", t)
+        self.assertIn("次のお題", t)
+        self.assertNotIn("足りんもの", t)
+        self.assertEqual(k, "llm")
         self.assertIsNone(end("turns"))
         t, k = end(None, ok=False)
         self.assertIn("止まって", t)
@@ -893,6 +945,44 @@ class Card(unittest.TestCase):
         size = len(C.mac_system()) + len(C.mac_user(p, {"missing": ["x"], "pick": 1, "pick_text": "x"}))
         self.assertLess(size / 3 + C.MAC_TOKENS, 48000, size)
         self.assertIn("  1| ", C.mac_user(p, {"missing": ["x"], "pick": 1, "pick_text": "x"}))
+
+
+class CloseRules(Env, unittest.TestCase):
+    def _built(self, n_lines=20, target=20, fumbles=0, started_at=None, title="焚き火のキャンプ場"):
+        st = C.new_state()
+        st["phase"] = "build"
+        p = st["piece"]
+        p.update(theme="Campfire", goal="g", done_when="d", title_ja=title,
+                 lines=target, turn=8,
+                 code="\n".join(f"const a{i} = {i};" for i in range(n_lines)))
+        p["turns"] = [{"t": i + 1, "fumble": i >= (8 - fumbles),
+                       "reason": "unbalanced@117" if i >= (8 - fumbles) else "",
+                       "add": [], "none": False, "agree": None, "jab": "", "comment": "",
+                       "missing": [], "pick": ""} for i in range(8)]
+        if started_at is not None:
+            p["started_at"] = started_at
+        C.save_state(self.work, st)
+
+    def test_play_coop_closes_on_time_cap_without_models(self):
+        self._built(fumbles=0, started_at=time.time() - C.MAX_PIECE_SECS - 5)
+        script = Script(["SHOULD NOT BE CALLED"])
+        subj, st = self.take(script)
+        self.assertEqual(st["result"], "complete")
+        self.assertEqual(script.calls, [])
+        self.assertEqual(C.load_state(self.work)["phase"], "goal")
+        line, kind = C.mc_end_line(subj.outcome)
+        self.assertIn("完成", line)
+        self.assertIn("焚き火のキャンプ場", line)
+        self.assertIn("次のお題", line)
+        self.assertEqual(kind, "llm")
+
+    def test_play_coop_closes_on_repeated_fumbles_when_lines_met(self):
+        self._built(fumbles=3, started_at=time.time())
+        script = Script(["SHOULD NOT BE CALLED"])
+        subj, st = self.take(script)
+        self.assertEqual(st["result"], "complete")
+        self.assertEqual(script.calls, [])
+        self.assertEqual(subj.outcome.get("close_why"), "fumbles")
 
 
 class PastTitles(Env, unittest.TestCase):
