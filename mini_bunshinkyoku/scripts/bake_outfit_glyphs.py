@@ -25,11 +25,13 @@ FONT = "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc"
 EMOJI_FONT = "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf"
 FINGER_SIZE = 28
 
-# Drawn as prefixes, plus the left-panel drawer→subject labels (Macが描いたPC, が描く, free subjects).
+# Drawn as prefixes, plus the left-panel drawer→subject labels
+# (Macの自画像, Macが描いたPC, が描く, free subjects, 注文絵).
 EXTRA = (
     "衣装："  # fullwidth colon
     "Outfit: "  # ASCII space and colon
     "が描いた描く視聴者のリクエスト"
+    "自画像"
     "アヒルおもちゃマグカップネコ顔おにぎり雪だるまロケット小さな家ひまわりたこ焼き"
     "ロボット犬信号機いちごショートケーキペンギンこたつお弁当"
     "&,.!?'"  # drawer English "PC, drawn by Mac" and idle header

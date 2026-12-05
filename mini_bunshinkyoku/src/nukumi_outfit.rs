@@ -922,7 +922,7 @@ mod tests {
     #[test]
     fn every_name_character_has_a_baked_glyph() {
         let n = glyph_chars().len();
-        assert_eq!(n, 477);
+        assert_eq!(n, 479);
         assert_eq!(
             glyph_bytes().len(),
             n + n * GLYPH_CELL * GLYPH_CELL,
@@ -936,7 +936,7 @@ mod tests {
             assert!(glyph_advance(i) > 0 && glyph_advance(i) <= GLYPH_CELL as i32);
         }
         // Prefixes, English, and drawer labels all have glyphs (no tofu).
-        for ch in "衣装：Outfit: Travel show Macが描いたPC Macが書いた占いその確率、ワシが出したくないな。".chars() {
+        for ch in "衣装：Outfit: Travel show Macの自画像 Macが描いたPC コメントルーレット Macが描いた注文絵 Macが書いた占いその確率、ワシが出したくないな。".chars() {
             assert!(glyph_index(ch).is_some(), "missing glyph for {ch}");
         }
         // Longest bilingual caption still fits in the 420px box.
