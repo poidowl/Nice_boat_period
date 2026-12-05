@@ -31,6 +31,12 @@ pub const CODE_COLS: usize = ((PANEL_W - 2 * CODE_X0) / font::CELL_W) as usize;
 pub const CODE_ROWS: usize = ((PANEL_H - CODE_Y0 - 4) / font::CELL_H) as usize;
 const MAX_LINE_CHARS: usize = 200;
 const MAX_ELEMS: usize = 80;
+/// Tallest picture in a slot (the name label sits above it).
+const SLOT_H: i32 = ART_H - 10 - 28;
+/// Accepted canvas sizes from a `start` event (anything else falls back to the drawer's own body).
+const VB_MIN: i32 = 50;
+const VB_MAX: i32 = 600;
+const SUBJECT_MAX: usize = 32;
 const POLL_EVERY: Duration = Duration::from_millis(200);
 
 /// Which of the two is drawing. The canvas (viewBox) is fixed per body so the picture always fits its slot.
@@ -66,16 +72,26 @@ impl Who {
             Who::Pc => "pc.svg",
         }
     }
-    /// (x, y, scale) of the slot's top-left on the panel. Mac left, PC right, both standing on the same floor.
-    fn slot(self) -> (f32, f32, f32) {
-        let s = 0.8;
-        let floor = (ART_Y0 + ART_H - 10) as f32;
-        let (w, h) = self.viewbox();
-        let _ = w;
+    /// The slot's box on the panel `(x, width)`. Mac left, PC right; both stand on the same floor.
+    fn slot_box(self) -> (f32, f32) {
         match self {
-            Who::Mac => (16.0, floor - h as f32 * s, s),
-            Who::Pc => (16.0 + 240.0 * s + 40.0, floor - h as f32 * s, s),
+            Who::Mac => (12.0, 206.0),
+            Who::Pc => (232.0, 193.0),
         }
+    }
+    /// (x, y, scale) of the canvas top-left for this drawer's own body.
+    pub fn slot(self) -> (f32, f32, f32) {
+        self.place(self.viewbox())
+    }
+    /// (x, y, scale) of a `vb` canvas in this drawer's slot: fit inside the box, centred, on the floor.
+    /// T-39: the drawer may draw the partner (partner's canvas) or a free subject (240x240).
+    pub fn place(self, vb: (i32, i32)) -> (f32, f32, f32) {
+        let floor = (ART_Y0 + ART_H - 10) as f32;
+        let (bx, bw) = self.slot_box();
+        let bh = SLOT_H as f32;
+        let (w, h) = (vb.0.max(1) as f32, vb.1.max(1) as f32);
+        let s = (bw / w).min(bh / h);
+        (bx + (bw - w * s) / 2.0, floor - h * s, s)
     }
     fn name_colour(self) -> [u8; 3] {
         match self {
@@ -242,11 +258,16 @@ pub fn strip_think(line: &str) -> &str {
 
 /// Classify one completed line of the model's SVG for `who`.
 pub fn parse_line(raw: &str, who: Who) -> Line {
+    parse_line_vb(raw, who.viewbox())
+}
+
+/// Same whitelist; the header must match the take's canvas `vb` exactly.
+pub fn parse_line_vb(raw: &str, vb: (i32, i32)) -> Line {
     let line = strip_think(raw);
     if line.chars().count() > MAX_LINE_CHARS {
         return Line::Reject;
     }
-    let (w, h) = who.viewbox();
+    let (w, h) = vb;
     if line == format!("<svg viewBox=\"0 0 {w} {h}\">") {
         return Line::Head;
     }
@@ -358,8 +379,13 @@ fn local_bbox(shape: &Shape) -> (f32, f32, f32, f32) {
 /// Paint one element into `img` (PANEL_W x PANEL_H RGB) at the slot, 4 samples per pixel, clipped to the slot's
 /// canvas so a runaway shape cannot cover the code.
 pub fn raster(img: &mut [u8], who: Who, e: &Elem) {
-    let (ox, oy, s) = who.slot();
-    let (vw, vh) = who.viewbox();
+    raster_vb(img, who, who.viewbox(), e)
+}
+
+/// Paint one element of a `vb` canvas into `who`'s slot.
+pub fn raster_vb(img: &mut [u8], who: Who, vb: (i32, i32), e: &Elem) {
+    let (ox, oy, s) = who.place(vb);
+    let (vw, vh) = vb;
     let Some(inv) = invert(e.xf) else { return };
     let (x0, y0, x1, y1) = local_bbox(&e.shape);
     let mut bx = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
@@ -528,15 +554,40 @@ fn draw_code_row(img: &mut [u8], y: i32, text: &str, kind: RowKind) {
 
 // ------------------------------------------------------------------------------------------------ state
 
-#[derive(Default)]
 struct Slot {
     elems: Vec<Elem>,
+    /// Canvas of the take in this slot (T-39: own body, partner's body, or a free 240x240).
+    vb: (i32, i32),
+}
+
+impl Slot {
+    fn new(who: Who) -> Slot {
+        Slot { elems: Vec::new(), vb: who.viewbox() }
+    }
+}
+
+/// `"W H"` from a start event; out-of-range or malformed falls back to the drawer's own canvas.
+pub fn parse_vb(s: Option<&str>, who: Who) -> (i32, i32) {
+    let Some(s) = s else { return who.viewbox() };
+    let mut it = s.split_whitespace().map(|n| n.parse::<i32>().ok());
+    match (it.next().flatten(), it.next().flatten(), it.next()) {
+        (Some(w), Some(h), None) if (VB_MIN..=VB_MAX).contains(&w) && (VB_MIN..=VB_MAX).contains(&h) => (w, h),
+        _ => who.viewbox(),
+    }
+}
+
+/// Header-safe subject: printable ASCII only (the font has nothing else), trimmed and capped.
+pub fn subject_label(s: &str) -> String {
+    let t: String = s.chars().map(|c| if (' '..='~').contains(&c) { c } else { '?' }).collect();
+    let t = t.split_whitespace().collect::<Vec<_>>().join(" ");
+    t.chars().take(SUBJECT_MAX).collect()
 }
 
 pub struct Panel {
     img: Vec<u8>,
     visible: bool,
     drawing: Option<(Who, String)>,
+    subject: Option<String>,
     aborted_seg: Option<String>,
     rows: Vec<(String, RowKind)>,
     mac: Slot,
@@ -564,10 +615,11 @@ impl Panel {
             img: vec![0; (PANEL_W * PANEL_H * 3) as usize],
             visible: false,
             drawing: None,
+            subject: None,
             aborted_seg: None,
             rows: Vec::new(),
-            mac: Slot::default(),
-            pc: Slot::default(),
+            mac: Slot::new(Who::Mac),
+            pc: Slot::new(Who::Pc),
             elems_drawn: 0,
             redraws: 0,
         };
@@ -583,9 +635,10 @@ impl Panel {
     }
 
     fn header(&self) -> String {
-        match &self.drawing {
-            Some((w, _)) => format!("{} is drawing itself  ~/{}", w.label(), w.file()),
-            None => "Mac & PC drew themselves (SVG)".to_string(),
+        match (&self.drawing, &self.subject) {
+            (Some((w, _)), Some(sub)) => format!("{} is drawing: {}", w.label(), sub),
+            (Some((w, _)), None) => format!("{} is drawing itself  ~/{}", w.label(), w.file()),
+            (None, _) => "Mac & PC live coding (SVG)".to_string(),
         }
     }
 
@@ -600,12 +653,12 @@ impl Panel {
             let (ox, _, s) = who.slot();
             draw_text(&mut self.img, ox as i32, ART_Y0 + 6, who.label(), who.name_colour());
             let _ = s;
-            let elems = match who {
-                Who::Mac => self.mac.elems.clone(),
-                Who::Pc => self.pc.elems.clone(),
+            let (elems, vb) = match who {
+                Who::Mac => (self.mac.elems.clone(), self.mac.vb),
+                Who::Pc => (self.pc.elems.clone(), self.pc.vb),
             };
             for e in &elems {
-                raster(&mut self.img, who, e);
+                raster_vb(&mut self.img, who, vb, e);
             }
         }
         self.redraw_text();
@@ -641,14 +694,38 @@ impl Panel {
         let seg = json_str(ev, "seg").unwrap_or_default();
         match t.as_str() {
             "start" => {
+                // T-39: the subject is shown on air (header), so it goes through the fuse like any line.
+                let subject = json_str(ev, "subject").map(|s| subject_label(&s)).filter(|s| !s.is_empty());
+                if let Some(sub) = &subject {
+                    match check_english(sub) {
+                        Verdict::Block { reason } => {
+                            self.aborted_seg = Some(seg);
+                            self.drawing = None;
+                            self.subject = None;
+                            self.rows.clear();
+                            self.redraw_all();
+                            return Some(format!("selfportrait:{reason}"));
+                        }
+                        Verdict::Beep { .. } => {
+                            // Never print the word; the take still runs.
+                            self.subject = Some("BEEEP".to_string());
+                        }
+                        Verdict::Allow => self.subject = Some(subject_label(&display_text(sub))),
+                    }
+                } else {
+                    self.subject = None;
+                }
+                let vb = parse_vb(json_str(ev, "vb").as_deref(), who);
                 self.visible = true;
                 self.drawing = Some((who, seg));
                 self.aborted_seg = None;
-                self.slot_mut(who).elems.clear();
+                let slot = self.slot_mut(who);
+                slot.elems.clear();
+                slot.vb = vb;
                 self.rows.clear();
-                let (w, h) = who.viewbox();
                 // The pipeline supplies the namespace; the model starts with the viewBox line.
-                self.push_rows(&format!("<!-- {} draws itself, {}x{} -->", who.label(), w, h), RowKind::Remark);
+                let what = self.subject.clone().unwrap_or_else(|| "itself".to_string());
+                self.push_rows(&format!("<!-- {} draws {}, {}x{} -->", who.label(), what, vb.0, vb.1), RowKind::Remark);
                 self.redraw_all();
                 None
             }
@@ -682,10 +759,11 @@ impl Panel {
                 }
                 // 2. Whitelist.
                 let shown = display_text(&raw);
-                match parse_line(&raw, who) {
+                let vb = self.slot_mut(who).vb;
+                match parse_line_vb(&raw, vb) {
                     Line::Elem(e) => {
                         if self.slot_mut(who).elems.len() < MAX_ELEMS {
-                            raster(&mut self.img, who, &e);
+                            raster_vb(&mut self.img, who, vb, &e);
                             self.slot_mut(who).elems.push(e);
                             self.elems_drawn += 1;
                             self.push_rows(&shown, RowKind::Code);
