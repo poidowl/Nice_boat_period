@@ -751,20 +751,37 @@ pub fn draw_outfit_name(
     name: &str,
     name_en: &str,
 ) -> Option<(i32, i32, i32, i32)> {
+    let col0 = crate::rust_nukumi::BOX_X;
+    draw_outfit_name_in(buf, box_x, box_y, col0, col0 + 420, name, name_en)
+}
+
+/// Same caption as [`draw_outfit_name`], but the band sits `BOX_Y - LABEL_Y` (78 px) above `box_y`
+/// and is clamped to `[col0, col1)`. Used when the MC pops up in the centre column.
+pub fn draw_outfit_name_in(
+    buf: &mut [u8],
+    box_x: i32,
+    box_y: i32,
+    col0: i32,
+    col1: i32,
+    name: &str,
+    name_en: &str,
+) -> Option<(i32, i32, i32, i32)> {
     if name.is_empty() {
         return None;
     }
-    let _ = box_y;
     let (ja, en) = outfit_caption_parts(name, name_en);
-    let box_w = 420;
-    let col0 = crate::rust_nukumi::BOX_X;
-    let col1 = col0 + box_w;
+    let box_w = (col1 - col0).max(0);
+    // Default path (right column, box_y == BOX_Y) must keep the band at LABEL_Y for byte-identical frames.
+    let band_y = if box_y == crate::rust_nukumi::BOX_Y && col0 == crate::rust_nukumi::BOX_X {
+        LABEL_Y
+    } else {
+        box_y - (crate::rust_nukumi::BOX_Y - LABEL_Y)
+    };
     let band_x = box_x.max(col0) + 6;
     let band_w = (box_x + box_w - 6).min(col1) - band_x;
     if band_w <= 0 {
         return None;
     }
-    let band_y = LABEL_Y;
     let band_h = LABEL_BAND_H;
     for yy in 0..band_h {
         for xx in 0..band_w {
