@@ -607,6 +607,10 @@ class Rotation:
         return Subject.free(k, *t)
 
 
+# 実測（M6 12/5）: 絵の話になると長い一文や em dash を書きがちで、英語の掃除（ASCII だけ・100字まで）に落ちた。
+PLAIN_LINE = "Keep it to one short spoken sentence (at most 16 words), plain ASCII: no em dashes, no code, no quotes from the SVG."
+
+
 class LiveBoard:
     """いま描いている絵の様子（描くスレッドが書き、漫才のスレッドが読む）。漫才のプロンプトに入れる文を作る。"""
 
@@ -698,7 +702,7 @@ class LiveBoard:
             else:
                 head += (f"You are watching {drawer} draw. Tsukkomi on what {drawer} just drew: a shape, a colour, "
                          "a remark, the slow progress. Talk like a person, not like code.")
-            return head
+            return head + "\n" + PLAIN_LINE
         lst = last or {}
         res = ""
         if lst.get("score"):
@@ -712,7 +716,7 @@ class LiveBoard:
         tail = ("You drew it: brag about it or make excuses." if me == s.drawer
                 else f"Give your verdict on {drawer}'s drawing, tsukkomi style.")
         return (f"LIVE CODING (on the left of the screen): {drawer} just finished drawing {self._what(s)} in SVG code."
-                f"{res} {nxt}\n{tail}")
+                f"{res} {nxt}\n{tail}\n{PLAIN_LINE}")
 
 
 # 司会の知らせ（日本語・テンプレ）。視聴者のお題を含む行は kind=llm で流す（M1 のヒューズを通す）。
