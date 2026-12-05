@@ -816,5 +816,96 @@ class Card(unittest.TestCase):
         self.assertNotIn("URLは使えん", C.mac_user(p, {"missing": ["x"], "pick": 1, "pick_text": "x"}))
 
 
+class PastTitles(Env, unittest.TestCase):
+    def _archive(self, n, theme, title_ja="", goal=""):
+        d = self.work / "coop_build" / "archive"
+        d.mkdir(parents=True, exist_ok=True)
+        rec = {"n": n, "result": "cap", "theme": theme, "goal": goal or theme,
+               "title_ja": title_ja, "done_when": "", "done_ja": "", "lines": 40,
+               "code": "", "turns": [], "goal_log": []}
+        slug = theme.lower().replace(" ", "-")
+        (d / f"{n:03d}-{slug}.json").write_text(
+            json.dumps(rec, ensure_ascii=False), encoding="utf-8")
+
+    def test_recent_past_titles_reads_archive_and_finished(self):
+        themes = [
+            "Absurd Dictionary", "Tiny Robot Parade", "Floating Lantern Festival",
+            "Underwater Coral Reef", "Northern Lights Sky", "Floating Island Village",
+            "Underwater Coral Reef", "Solar System Orbit", "Lighthouse on a Cliff",
+            "Windmill on a Hill", "Tea Shop Night", "Clock Tower Noon",
+            "Paper Plane Flock", "Night Market Stall",
+        ]
+        for i, theme in enumerate(themes, 1):
+            # 14本。同じ Underwater Coral Reef は一度だけ残り、一番古い1本が落ちて12
+            ja = {4: "深海サンゴ礁", 7: "海底サンゴ礁", 9: "崖上の灯台", 10: "丘の上の風車"}.get(i, "")
+            self._archive(i, theme, ja)
+        # archive に無い finished 1本
+        st = C.new_state()
+        st["finished"] = [{"theme": "Solar System Orbit", "result": "cap", "turns": 8}]
+        # 008 が archive にあっても重複は一度だけ
+        got = C.recent_past_titles(self.work, st, n=12)
+        self.assertEqual(len(got), 12, got)
+        self.assertTrue(any("崖上の灯台" in x and "Lighthouse" in x for x in got), got)
+        self.assertTrue(any("丘の上の風車" in x for x in got), got)
+        self.assertTrue(any("Underwater Coral Reef" in x for x in got), got)
+        self.assertEqual(sum("Underwater Coral Reef" in x for x in got), 1, got)
+        self.assertTrue(any("Solar System Orbit" in x for x in got), got)
+        self.assertTrue(any("Paper Plane Flock" in x for x in got), got)
+        self.assertFalse(any("Absurd Dictionary" in x for x in got), got)
+
+    def test_goal_prompts_list_past_and_a_hint(self):
+        past = ["崖上の灯台 / Lighthouse on a Cliff", "丘の上の風車 / Windmill on a Hill"]
+        sys = C.goal_system("maru3", 1, past_titles=past, seed_hint="a teapot")
+        user = C.goal_user({"theme": "", "goal": "", "done_when": "", "lines": 0}, 1,
+                           past_titles=past, seed_hint="a teapot")
+        self.assertIn("Recent scenes (do not repeat or closely echo these):", sys)
+        self.assertIn("崖上の灯台 / Lighthouse on a Cliff", sys)
+        self.assertIn("a teapot", sys)
+        self.assertIn("これと被らんこと", user)
+        self.assertIn("手がかり: a teapot。", user)
+        self.assertIn("これまでのお題:", user)
+        # last_piece だけでも同じ「Recent scenes」の形。8行契約は維持
+        plain = C.goal_system("maru3", 1, last_piece="Windmill on a Hill")
+        self.assertIn("Recent scenes (do not repeat or closely echo these): Windmill on a Hill.", plain)
+        self.assertIn("8 lines", plain)
+
+    def test_goal_too_close_catches_lighthouse_and_coral(self):
+        past = ["崖上の灯台 / Lighthouse on a Cliff", "海底サンゴ礁 / Underwater Coral Reef"]
+        self.assertTrue(C.goal_too_close(
+            {"theme": "Lighthouse at Dusk", "title_ja": "夕暮れの灯台",
+             "goal": "A rotating lighthouse beam sweeping over dark ocean waves"}, past))
+        self.assertTrue(C.goal_too_close(
+            {"theme": "Underwater Coral Reef", "title_ja": "深海サンゴ礁",
+             "goal": "A small coral reef with fish"}, past))
+        self.assertFalse(C.goal_too_close(
+            {"theme": "Tea Kettle Still Life", "title_ja": "やかん",
+             "goal": "A kettle on a wooden table"}, past))
+
+    def test_goal_take_retries_once_when_too_close(self):
+        self._archive(9, "Lighthouse on a Cliff", "崖上の灯台",
+                      "A lighthouse with rotating beam on a rocky cliff by the sea")
+        st = C.new_state()
+        st["finished"] = [{"theme": "Lighthouse on a Cliff", "result": "complete", "turns": 13, "lines": 60}]
+        st["n"] = 9
+        C.save_state(self.work, st)
+        close = (
+            "JAB: Windmill again?\nTHEME: Lighthouse at Dusk\n"
+            "GOAL: A rotating lighthouse beam sweeping over dark ocean waves\n"
+            "DONE WHEN: lighthouse, rotating beam, waves, dusk sky\n"
+            "TITLE_JA: 夕暮れの灯台\nDONE_JA: 灯台の光が回る\nLINES: 20\nAGREE: YES"
+        )
+        sc = Script([close, GOAL[0], GOAL[2]])
+        self.take(sc)
+        s = C.load_state(self.work)
+        self.assertEqual(s["piece"]["theme"], "Snowman")
+        self.assertEqual(s["piece"]["title_ja"], "ゆきだるま")
+        self.assertEqual(len(sc.calls), 3, "call 1 retried once, then partner agreed")
+        self.assertIn("今の案は最近のお題と被っとる", sc.calls[1]["user"])
+        self.assertIn("これと被らんこと", sc.calls[0]["user"])
+        ev = "\n".join(e.get("text", "") for e in events(self.work) if e.get("t") == "line")
+        self.assertIn("too close to a recent title", ev)
+
+
+
 if __name__ == "__main__":
     unittest.main()

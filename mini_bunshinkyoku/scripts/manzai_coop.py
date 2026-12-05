@@ -13,6 +13,7 @@ P の流れ: モデルの出力 → 転写（coop_code.check が NG のコマン
    もう片方が直す。合意（AGREE: YES）で確定。三回目で締める。行数の決め方もゴールと同じ（交互に提案し、合意か三回目で固める）。
    M1 の CPU 負荷（1分負荷/CPU数。70%未満を余裕あり）をゴール決めのプロンプトに渡す（P 12/5 19:58）。
    余裕があれば前回の行数×1.25を次の下限・デフォルトにする（上限280）。負荷があるときは上げない（同じか下げる）。
+   ゴール決めには直近12本の題を渡し「これと被らんこと」と書き、毎回ランダムな手がかりを一つ足す。近い題は一度だけやり直し（P 12/5 20:43）。
 2. 制作の1サイクル（1回の take が1サイクル）:
    - PC は手を動かさない。今のコード（字下げを落とした短い形）と Mac の直前の編集を見て、
      なじり（JAB）、「足りんもの」最大3つ（または NONE）、次に Mac がやるべき1つの提案（PICK）を短く言う（目安 100 トークン）。
@@ -38,6 +39,7 @@ from __future__ import annotations
 import copy
 import json
 import os
+import random
 import re
 import time
 import urllib.error
@@ -74,6 +76,69 @@ LABEL_EN = "Mac & PC: build"
 TITLE_EN = "Coop Build"
 TITLE_JA = SHOW_JA
 KEEP_FINISHED = 6
+PAST_TITLES = 12          # ゴール決めに渡す直近の題の数（P 12/5 20:43）
+GOAL_HINTS = (
+    "a kettle on a wood stove",
+    "a marble run",
+    "meshing gears in a clock",
+    "a subway car interior",
+    "origami cranes in a breeze",
+    "a potter's wheel",
+    "a pinball table",
+    "a greenhouse at noon",
+    "a suspension bridge",
+    "a carnival carousel",
+    "a cat in a windowsill",
+    "rain on a cobbled street",
+    "a construction crane",
+    "a field of satellite dishes",
+    "a bubbling pot of soup",
+    "a loom weaving cloth",
+    "an observatory dome",
+    "a spiral staircase",
+    "a conveyor of parcels",
+    "a desert oasis",
+    "a bamboo grove",
+    "a record player",
+    "a desk lamp and a book",
+    "a chess endgame",
+    "a flock of paper airplanes",
+    "a waterfall into a pool",
+    "a ferris wheel",
+    "a hot-air balloon",
+    "a volcano at night",
+    "a sundial in a garden",
+    "a steam locomotive",
+    "a scarecrow in a field",
+    "a water wheel at a mill",
+    "a telescope on a roof",
+    "a swing set",
+    "a bakery oven",
+    "a grand piano",
+    "a drum kit",
+    "a spinning top",
+    "a kite over a park",
+    "a campfire and tent",
+    "an hourglass",
+    "a metronome",
+    "a fountain in a square",
+    "a climbing vine on a trellis",
+    "one slow orbiting camera",
+    "a pile of bouncing rigid bodies",
+    "recursive branching stems",
+    "a lattice of instanced boxes",
+    "a single sweeping spotlight",
+    "cloth-like hanging strips",
+    "low-poly faceted stone",
+    "a looping conveyor belt",
+    "stacked rotating rings",
+    "a cutaway room interior",
+    "vertex-colored terrain",
+    "a helix of small spheres",
+    "shadows from one hard light",
+    "a pendulum and escapement",
+    "dominoes about to fall",
+)
 
 
 # ---- スイッチ -------------------------------------------------------------------------------------
@@ -368,6 +433,112 @@ def cpu_hint_ja(load: dict | None, last_lines: int, floor: int) -> str:
     return " ".join(bits)
 
 
+_STOP = {"on", "a", "the", "of", "at", "in", "and", "with", "by", "over", "for", "to", "an", "from"}
+
+
+def _past_label(theme: str, title_ja: str = "") -> str:
+    """題の表示。short() は日本語を落とすので使わない。"""
+    theme = " ".join((theme or "").split())
+    theme = "".join(c for c in theme if c.isprintable())[:40].strip()
+    ja = ja_text(title_ja or "", 16)
+    if ja and theme:
+        return f"{ja} / {theme}"
+    return ja or theme
+
+
+def _title_tokens(s: str) -> set[str]:
+    s = s or ""
+    en = set(re.findall(r"[a-z0-9]{3,}", s.lower()))
+    ja = set(re.findall(r"[぀-ヿ一-鿿]{2,}", s))
+    return (en | ja) - _STOP
+
+
+def _theme_key(theme: str, title_ja: str = "", label: str = "") -> str:
+    """同じ英題は日本語が違っても同一とみなす（深海サンゴ礁と海底サンゴ礁など）。"""
+    toks = _title_tokens(theme)
+    if not toks and " / " in (label or ""):
+        toks = _title_tokens(label.rsplit(" / ", 1)[-1])
+    if not toks:
+        toks = _title_tokens(title_ja or label)
+    return " ".join(sorted(toks)) or (theme or label or "").lower()
+
+
+def recent_past_titles(work, st: dict | None = None, n: int = PAST_TITLES) -> list[str]:
+    """archive/*.json と state.finished から、直近 n 本の題（古い順、同じ題は一度だけ）。"""
+    tagged: list[tuple[int, str, str]] = []
+    arch = coop_dir(work) / "archive"
+    try:
+        files = sorted(arch.glob("*.json"))
+    except OSError:
+        files = []
+    for fp in files:
+        try:
+            rec = json.loads(fp.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(rec, dict):
+            continue
+        theme = rec.get("theme") or rec.get("goal") or ""
+        ja = rec.get("title_ja") or ""
+        lab = _past_label(theme, ja)
+        if not lab:
+            continue
+        order = rec.get("n") if isinstance(rec.get("n"), int) else 0
+        tagged.append((order, lab, _theme_key(theme, ja, lab)))
+    base = max((t[0] for t in tagged), default=0)
+    if st:
+        for i, rec in enumerate(st.get("finished") or []):
+            if not isinstance(rec, dict):
+                continue
+            theme = rec.get("theme") or ""
+            ja = rec.get("title_ja") or ""
+            lab = _past_label(theme, ja)
+            if not lab:
+                continue
+            tagged.append((base + 1 + i, lab, _theme_key(theme, ja, lab)))
+    out: list[str] = []
+    seen: set[str] = set()
+    for _order, lab, key in reversed(tagged):
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(lab)
+        if len(out) >= n:
+            break
+    out.reverse()
+    return out
+
+
+def goal_too_close(got: dict, past: list[str]) -> bool:
+    """新しい THEME / TITLE_JA / GOAL が直近の題に近いか。"""
+    cand = set()
+    for b in (got.get("theme") or "", got.get("title_ja") or "", got.get("goal") or ""):
+        cand |= _title_tokens(b)
+    if not cand or not past:
+        return False
+    for p in past:
+        prev = _title_tokens(p)
+        if not prev:
+            continue
+        inter = cand & prev
+        if len(inter) >= 2:
+            return True
+        if len(inter) == 1:
+            w = next(iter(inter))
+            if len(w) >= 5 or not w.isascii():
+                return True
+    return False
+
+
+def past_hint_ja(past: list[str], seed_hint: str = "") -> str:
+    bits = []
+    if past:
+        bits.append("これまでのお題: " + "、".join(past) + "。これと被らんこと。")
+    if seed_hint:
+        bits.append(f"手がかり: {seed_hint}。")
+    return " ".join(bits)
+
+
 # ---- ゴール決め -----------------------------------------------------------------------------------
 _KEY = re.compile(r"^\s*(TITLE_JA|DONE_JA|JAB|COMMENT|THEME|GOAL|DONE\s*WHEN|DONE|AGREE|MISSING|PICK|NEXT|EDIT|CODE|ADD|"
                   r"MIN\s*LINES|LINES)"
@@ -479,7 +650,8 @@ CONTRACT = ("THE CODE CONTRACT. The code is the BODY of a JavaScript function th
             "};")
 
 
-def goal_system(me: str, call: int, last_piece: str = "", last_lines: int = 0, load: dict | None = None) -> str:
+def goal_system(me: str, call: int, last_piece: str = "", last_lines: int = 0, load: dict | None = None,
+               past_titles: list[str] | None = None, seed_hint: str = "") -> str:
     name, partner = WHO[me], WHO[PARTNER[me]]
     if call == 1:
         role = ("YOU PROPOSE. Choose the scene freely and pitch a GOAL, what counts as DONE, and a minimum line count "
@@ -490,7 +662,16 @@ def goal_system(me: str, call: int, last_piece: str = "", last_lines: int = 0, l
     else:
         role = ("Your partner revised the goal below. If you can live with it, repeat it with AGREE: YES. If not, counter ONCE with "
                 "AGREE: NO; the meeting closes after this, and the last version is the goal.")
-    prior = f"\nThe last scene you two made was: {last_piece}. Choose something different." if last_piece else ""
+    if past_titles is None:
+        past = [last_piece] if last_piece else []
+    else:
+        past = [t for t in past_titles if t]
+    prior = ""
+    if past:
+        prior = ("\nRecent scenes (do not repeat or closely echo these): " + "; ".join(past) + ".")
+    if seed_hint:
+        prior += (" A hint to widen the space this time (use it or riff on it, but stay original): "
+                  + seed_hint + ".")
     floor, _default = line_bounds(last_lines, load if load is not None else {"pct": None, "headroom": False})
     load_note = ""
     if load and load.get("pct") is not None:
@@ -519,10 +700,15 @@ def goal_system(me: str, call: int, last_piece: str = "", last_lines: int = 0, l
             "AGREE: YES or NO")
 
 
-def goal_user(cur: dict, call: int, last_lines: int = 0, load: dict | None = None) -> str:
+def goal_user(cur: dict, call: int, last_lines: int = 0, load: dict | None = None,
+             past_titles: list[str] | None = None, seed_hint: str = "", retried: bool = False) -> str:
     info = load if load is not None else {"pct": None, "headroom": False}
     floor, _default = line_bounds(last_lines, info)
     lead = cpu_hint_ja(info, last_lines, floor)
+    extra = past_hint_ja(list(past_titles or []), seed_hint)
+    if retried:
+        extra = (extra + " " if extra else "") + "今の案は最近のお題と被っとる。別の場面を出して。"
+    lead = " ".join(x for x in (lead, extra) if x)
     if call == 1:
         body = "Propose the goal now."
     else:
@@ -1270,6 +1456,8 @@ def _goal_take(st: dict, work, ask, put, reset, show_card, should_stop, stats, l
     cur = {"theme": "", "goal": "", "done_when": "", "title_ja": "", "done_ja": "", "lines": 0}
     who = piece["first"]
     last_piece = (st.get("finished") or [{}])[-1].get("theme", "") if st.get("finished") else ""
+    past = recent_past_titles(work, st)
+    seed_hint = random.choice(GOAL_HINTS)
     load = cpu_load() if load is None else load
     last_lines = last_line_target(st)
     floor, default = line_bounds(last_lines, load)
@@ -1277,22 +1465,30 @@ def _goal_take(st: dict, work, ask, put, reset, show_card, should_stop, stats, l
     for call in range(1, GOAL_CALLS + 1):
         if should_stop():
             return "stopped"
-        reset(code=True)
-        put(f"# {WHO[who]} {'proposes' if call == 1 else 'answers'} the goal (a three.js scene)")
-        buf: list[str] = []
+        retried = False
+        while True:
+            reset(code=True)
+            put(f"# {WHO[who]} {'proposes' if call == 1 else 'answers'} the goal (a three.js scene)")
+            buf: list[str] = []
 
-        def route(line):
-            buf.append(line)
-            m = _KEY.match(line.strip().strip("`").strip("*"))
-            if not m:
-                return
-            k = _norm_key(m.group(1))
-            v = short(m.group(2), 90 if k != "AGREE" else 8)
-            if k in ("JAB", "THEME", "GOAL", "DONEWHEN", "LINES", "AGREE") and v:
-                put(("# JAB: " if k == "JAB" else f"{k}: ") + v)
+            def route(line):
+                buf.append(line)
+                m = _KEY.match(line.strip().strip("`").strip("*"))
+                if not m:
+                    return
+                k = _norm_key(m.group(1))
+                v = short(m.group(2), 90 if k != "AGREE" else 8)
+                if k in ("JAB", "THEME", "GOAL", "DONEWHEN", "LINES", "AGREE") and v:
+                    put(("# JAB: " if k == "JAB" else f"{k}: ") + v)
 
-        ask(who, goal_system(who, call, last_piece, last_lines, load), goal_user(cur, call, last_lines, load), GOAL_TOKENS, route)
-        got = parse_goal("\n".join(buf))
+            ask(who, goal_system(who, call, last_piece, last_lines, load, past, seed_hint),
+                goal_user(cur, call, last_lines, load, past, seed_hint, retried), GOAL_TOKENS, route)
+            got = parse_goal("\n".join(buf))
+            if call == 1 and not retried and goal_too_close(got, past):
+                put("!! too close to a recent title, propose another")
+                retried = True
+                continue
+            break
         cur = merge_goal(cur, got)
         if cur.get("lines"):
             cur["lines"] = apply_line_floor(cur["lines"], floor, default)
