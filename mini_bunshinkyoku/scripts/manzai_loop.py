@@ -27,6 +27,14 @@
   LLM が出したお題の紹介行は kind=llm で流す（禁止語に当たったら NICE_BOAT。Python 側では禁止語を検査しない）。
   止める: --no-topic-gen / MANZAI_TOPIC_GEN=0 / <work>/manzai_topic_gen.off
 
+ライブコーディング実況（T-39、既定。--talk-mode livecoding / MANZAI_TALK_MODE）:
+  お題で漫才はしない。左の列で Mac と PC が交代で絵を SVG で描き続け（描き終わって --drawing-gap 秒、既定 10 で次）、
+  二人はそれを見ながらしゃべる（描いている側が説明・自慢・言い訳、相方がツッコミ）。絵のお題は
+  自画像 → 相方の似顔絵 → 自由なお題、と回る。視聴者の「お題：〇〇」は次の絵のお題になる（司会が kind=llm で
+  読んで M1 のヒューズを通ったものだけ）。司会は次に描くものと描き上がりを知らせる。
+  絵を止める（--selfportrait-every 0 / MANZAI_SELFPORTRAIT=0 / <work>/selfportrait.off）と、従来のお題の漫才に戻る。
+  --talk-mode topic で従来どおり（自画像は --selfportrait-every 秒ごと）。
+
 止め方: <work>/manzai.off（Rust 側も止まる）、または Ctrl-C。
 
 攻めた芸風（既定オン）:
@@ -53,6 +61,7 @@
 from __future__ import annotations
 
 import argparse
+import collections
 import copy
 import json
 import os
@@ -84,6 +93,9 @@ PERSONA_BODY = {
 }
 
 
+LC_INTRO = "今日はお題なしです。二人がコードで絵を描くので、描きながら、見ながら、しゃべってもらいます。"
+
+
 def persona(k: str) -> str:
     p = mc.PRONOUN[k]
     other = mc.PRONOUN[OTHER[k]]
@@ -112,7 +124,11 @@ ROLE_HINT = {
 ROLE_HINT_EN = {
     "boke": "You are the boke (the funny one). About the topic, make one off-kilter, mistaken, or exaggerated remark. ",
     "tsukkomi": "You are the tsukkomi (the straight one). Point out specifically what is odd in your partner's last line, and cut it short and sharp. ",
+    # ライブコーディング実況（T-39）: 描いている側と見ている側
+    "drawer": "You are the one drawing right now (the boke). Explain, boast about, or make a silly excuse for what you just drew. ",
+    "watcher": "You are watching your partner draw (the tsukkomi). Point out specifically what is odd in the drawing or in your partner's last line, short and sharp. ",
 }
+LC_EDGY_ROLE = {"drawer": "boke", "watcher": "tsukkomi"}
 RULES = (
     "出力は、あなたのセリフ1行だけ。日本語で、40字以内。話者名、カッコ、説明、絵文字、記号の飾りは付けない。"
     "相手の言葉をそのまま繰り返さない。前に出た話を蒸し返さず、毎回新しい具体的な物や場面を出す。"
@@ -965,6 +981,12 @@ class Show:
         # 自画像ライブコーディング（T-38）: 最初は起動から selfportrait_first 秒後、以後 selfportrait_every 秒ごと
         self._sp_next = time.monotonic() + float(getattr(args, "selfportrait_first", 120.0) or 0.0)
         self._sp_thread: threading.Thread | None = None
+        # ライブコーディング実況（T-39）: 描き続けるスレッドと、いまの絵の様子
+        self.board = sp.LiveBoard()
+        self.rotation = sp.Rotation()
+        self._lc_thread: threading.Thread | None = None
+        self._viewer_subjects: collections.deque = collections.deque(maxlen=3)  # ヒューズを通った視聴者のお題
+        self._viewer_pending: list[tuple[int, str, float]] = []                  # (司会の行の seq, お題, 書いた時刻)
         self.meas: dict = {}
         self.topics_used: list[str] = []
         self.topic_src = "fixed"
@@ -1249,16 +1271,21 @@ class Show:
         ident = mc.identity_line_en(k, self.meas)
         system = persona_en(k) + ident + (ROLE_HINT_EN[role] if role else "")
         if self.edgy_on():
-            system += EDGY_ROLE_EN.get(role or "", "") + EDGY_STYLE_EN
+            system += EDGY_ROLE_EN.get(LC_EDGY_ROLE.get(role or "", role or ""), "") + EDGY_STYLE_EN
         system += RULES_EN
         partner = SPEAKER[OTHER[k]]
         extra = extra(k) if callable(extra) else extra
         if mc.COMMENT_BLOCK_LABEL in (extra or ""):
             system += mc.COMMENT_SYSTEM_NOTE
+        if role in ("drawer", "watcher"):
+            # お題の代わりに「いま左で描いている絵」（T-39）。絵のスレッドが書いた分を読むだけ（通信なし）。
+            about = f"Your partner is {partner}.\n{self.board.context_en(k)}\n"
+        else:
+            about = f"Your partner is {partner}. The topic is 「{topic}」.\n"
         user = (
             (extra + "\n\n" if extra else "")
             + ident + "\n"
-            + f"Your partner is {partner}. The topic is 「{topic}」.\nRecent exchange:\n{self.transcript(self.a.history)}\n\n"
+            + about + f"Recent exchange:\n{self.transcript(self.a.history)}\n\n"
             + f"As {SPEAKER[k]}, write the next line only."
         )
         return system, user
@@ -1615,7 +1642,155 @@ class Show:
                  ok=not err, err=err)
         return added
 
+    def livecoding_on(self) -> bool:
+        """お題の漫才の代わりに、ライブコーディングの実況をする（絵を止めると従来のお題に戻る）。"""
+        if getattr(self.a, "talk_mode", "topic") != "livecoding":
+            return False
+        return float(getattr(self.a, "selfportrait_every", 0) or 0) > 0 and not sp.off(self.work)
+
+    def lc_tick(self, topic: str) -> None:
+        """行の合間に、絵のスレッドからの知らせを司会が読み、視聴者のお題がヒューズを通ったか確かめる。"""
+        names = {k: SPEAKER[k] for k in KEYS}
+        for ev, d in self.board.pop_events():
+            if ev == "start":
+                text, kind = sp.mc_start(d["subject"], names)
+            else:
+                r = sp.mc_end(d, names)
+                if not r:
+                    continue
+                text, kind = r
+            self.say_mc(text, topic, kind=kind)
+        keep = []
+        for seq, t, t0 in self._viewer_pending:
+            st = self._terminal(seq)
+            if st == "aired":
+                self._viewer_subjects.append(t)
+                self.log("lc_viewer_subject", seq=seq, subject=t, ok=True)
+            elif st or time.monotonic() - t0 > self.a.air_timeout:
+                # dropped / skipped（ヒューズ・NICE_BOAT など）か返事なし → お題には使わない
+                self.log("lc_viewer_subject", seq=seq, subject=t, ok=False, status=st or "timeout")
+            else:
+                keep.append((seq, t, t0))
+        self._viewer_pending = keep
+
+    def lc_turn(self, i: int, boke: str, tsk: str) -> tuple[str, str]:
+        """実況のターン: 描いている側が偶数番、見ている相方が奇数番。描いていない合間は前の絵の描き手から。"""
+        d = self.board.drawer()
+        if d is None:
+            last = (self.board.last or {}).get("subject")
+            d = last.drawer if last else boke
+        if d in self.down and OTHER[d] not in self.down:
+            d = OTHER[d]
+        return (d, "drawer") if i % 2 == 0 else (OTHER[d], "watcher")
+
+    def one_round_livecoding(self, combo: dict | None) -> None:
+        """T-39: お題なしで、左の絵を見ながらしゃべる一ラウンド（行数・測定・コメント・ピー音・見張りは従来どおり）。"""
+        self.round += 1
+        self.round_stats = {}
+        per_round_voice = self.voice_map_on() and self.voice.mode == "per_round"
+        if (self.a.role_mode == "fastest_ttft_tsukkomi" or self.down or per_round_voice
+                or self.round % self.a.remeasure_every == 0):
+            self.measure()
+        boke, tsk = self.roles_for_round(combo)
+        self.beat(force=True)
+        self.maybe_livecoding()
+        topic = self.board.label_ja()
+        viewer_topic, comments = self.inject.pop_round() if self.inject else (None, [])
+        if viewer_topic:
+            # 視聴者のお題は「次の絵のお題」。司会の行（kind=llm）が M1 のヒューズを通って流れたら使う。
+            self.log("inject_topic", topic=viewer_topic, use="drawing")
+            seq = self.say_mc(sp.mc_viewer_subject(viewer_topic), topic, kind="llm")
+            if seq is not None:
+                self._viewer_pending.append((seq, viewer_topic, time.monotonic()))
+        if self.round == 1:
+            self.say_mc(LC_INTRO, topic)
+        self.round_voice(topic)
+        extra = ""
+        if comments:
+            self.log("inject", comments=comments)
+            for c in comments:
+                self.say_mc(mc.comment_read(c), topic, kind="llm")
+            extra = lambda kk: mc.mc_context(self.meas, comments, kk, None)  # noqa: E731
+        start = len(self.lines)
+        n = self.a.lines_per_round
+        i = 0
+        redo: list[tuple[str, str]] = []
+        redo_budget = self.a.drop_retries * n
+        while i < n or redo:
+            if self.stop.stopped() or self.stop.paused():
+                break
+            self.lc_tick(self.board.label_ja())
+            more = self.reap_drops()[:max(redo_budget, 0)]
+            redo_budget -= len(more)
+            redo += more
+            if redo:
+                # 落とされた行は、そのときの絵に合わせて作り直す（役は同じ）
+                k, role = redo.pop(0)
+            else:
+                k, role = self.lc_turn(i, boke, tsk)
+                i += 1
+            topic = self.board.label_ja()
+            if not self.air_llm(k, role, topic, extra):
+                self.log("line_failed", who=k)
+                if self.down >= set(KEYS):
+                    break
+            if guard.in_rut([t for _, t in self.lines[start:]]):
+                self.log("rut", score=guard.rut_score([t for _, t in self.lines[start:]]))
+                self.say_mc(mc.rut_break(), topic)
+                break
+        self.lc_tick(self.board.label_ja())
+        self.say_mc(mc.round_wrap(self.round, self._wrap_stats()), topic)
+        self.lines = self.lines[-2:]
+        self.en_lines = self.en_lines[-2:]
+
+    def maybe_livecoding(self) -> None:
+        """描き続けるスレッドを（なければ）立てる。漫才は止めない。絵は漫才に譲る（Brain.gate と /slots）。"""
+        if not self.livecoding_on():
+            return
+        if self._lc_thread is not None and self._lc_thread.is_alive():
+            return
+        if self._sp_thread is not None and self._sp_thread.is_alive():
+            return  # 従来の自画像がまだ描いている
+        self._lc_thread = threading.Thread(target=self._livecoding_worker, name="livecoding", daemon=True)
+        self._lc_thread.start()
+
+    def _lc_sleep(self, secs: float) -> None:
+        end = time.monotonic() + secs
+        while not self.stop.stopped() and time.monotonic() < end:
+            time.sleep(min(0.5, max(0.0, end - time.monotonic())))
+
+    def _livecoding_worker(self) -> None:
+        """Mac と PC が交代で描き続ける。一枚描き終わったら drawing_gap 秒おいて次。絵を止めたら抜ける。"""
+        self._lc_sleep(float(getattr(self.a, "drawing_first", 5.0) or 0.0))
+        while not self.stop.stopped() and self.livecoding_on():
+            if self.stop.paused():
+                self._lc_sleep(2.0)
+                continue
+            viewer = self._viewer_subjects.popleft() if self._viewer_subjects else None
+            subj = self.rotation.next(frozenset(self.down), viewer)
+            if subj is None:
+                self._lc_sleep(5.0)
+                continue
+            sp.Events(self.work).rotate_if_big()
+            b = self.brains[subj.drawer]
+            lines: list[str] = []
+
+            def on_line(line: str, _lines=lines) -> None:
+                _lines.append(line)
+                self.board.add_line(line)
+
+            self.board.begin(subj)
+            st = sp.draw(self.work, subj.drawer, b.url, b.model, gate=b.gate, subject=subj, on_line=on_line,
+                         should_stop=lambda: self.stop.stopped() or not self.livecoding_on())
+            last = self.board.end(bool(st.get("ok")), lines)
+            self.log("selfportrait", score=list(last["score"]) if last.get("score") else None,
+                     shapes=last.get("shapes"), **st)
+            self._lc_sleep(float(getattr(self.a, "drawing_gap", 10.0)))
+
     def one_round(self, combo: dict | None) -> None:
+        if self.livecoding_on():
+            self.one_round_livecoding(combo)
+            return
         self.round += 1
         self.round_stats = {}
         per_round_voice = self.voice_map_on() and self.voice.mode == "per_round"
@@ -1750,7 +1925,8 @@ class Show:
                 continue
             self.one_round(combo)
             done += 1
-            self.maybe_selfportrait()
+            if getattr(self.a, "talk_mode", "topic") != "livecoding":
+                self.maybe_selfportrait()
         # 残りの行が流れ終わるまで待つ（テスト・単発実行用）
         while self.last_seq and not self.stop.stopped() and rounds is not None and self.a.drain:
             self._wait_one(self.last_seq[0])
@@ -1812,6 +1988,12 @@ def build_args(argv=None):
                         "MANZAI_SELFPORTRAIT=0 や <work>/selfportrait.off でも止まる）")
     p.add_argument("--selfportrait-first", type=float, default=float(e("MANZAI_SELFPORTRAIT_FIRST_S", "120")),
                    help="起動から最初の自画像までの秒数（既定 120。ラウンドの切れ目で始まる）")
+    p.add_argument("--talk-mode", default=e("MANZAI_TALK_MODE", "livecoding"), choices=["livecoding", "topic"],
+                   help="livecoding（既定）: 絵を描き続けて、それを見ながらしゃべる。topic: 従来のお題の漫才")
+    p.add_argument("--drawing-gap", type=float, default=float(e("MANZAI_DRAWING_GAP_S", "10")),
+                   help="livecoding: 一枚描き終わってから次の絵までの秒数（既定 10）")
+    p.add_argument("--drawing-first", type=float, default=float(e("MANZAI_DRAWING_FIRST_S", "5")),
+                   help="livecoding: 起動から最初の絵までの秒数（既定 5）")
     p.add_argument("--decide-lines", type=int, default=4)
     p.add_argument("--history", type=int, default=8, help="プロンプトに入れる直近の行数（PCの16K窓対策）")
     p.add_argument("--max-tokens", type=int, default=80)

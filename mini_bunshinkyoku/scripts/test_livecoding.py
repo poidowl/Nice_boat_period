@@ -1,0 +1,319 @@
+"""ライブコーディング実況（T-39）のテスト。外部への通信なし（ローカルの偽サーバーだけ）。
+
+    python3 -m unittest test_livecoding
+"""
+from __future__ import annotations
+
+import json
+import os
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import manzai_loop as L  # noqa: E402
+import manzai_selfportrait as sp  # noqa: E402
+import test_manzai as TM  # noqa: E402
+import yt_now_bridge as bridge  # noqa: E402
+from test_selfportrait import LlamaServer, SAMPLE, read_events  # noqa: E402
+
+FORBIDDEN_ON_AIR = ("关亡婆", "デ量")
+MAC_SPEC_SVG = "\n".join(
+    ['<svg viewBox="0 0 240 210">']
+    + [(f'<{t} ' + " ".join(f'{k}="{v}"' for k, v in a.items()) + "/>") for t, a in sp.REF["maru3"]]
+    + ["</svg>"])
+
+
+def pc_spec_svg() -> str:
+    out = ['<svg viewBox="0 0 200 330">']
+    for t, a in sp.REF["robo"]:
+        a = dict(a)
+        xf = a.pop("transform", None)
+        s = f"<{t} " + " ".join(f'{k}="{v}"' for k, v in a.items())
+        if xf:
+            s += f' transform="rotate({xf[0]} {xf[1]} {xf[2]}) rotate({xf[3]} {xf[4]} {xf[5]})"'
+        out.append(s + "/>")
+    return "\n".join(out + ["</svg>"])
+
+
+class RotationTest(unittest.TestCase):
+    def test_self_then_partner_then_free_alternating_mac_and_pc(self):
+        r = sp.Rotation(rng=__import__("random").Random(1))
+        got = [r.next() for _ in range(12)]
+        self.assertEqual([s.drawer for s in got], ["maru3", "robo"] * 6)
+        self.assertEqual([s.kind for s in got[:4]], ["self", "self", "partner", "partner"])
+        self.assertTrue(all(s.kind == "free" for s in got[4:]))
+        self.assertEqual(got[2].spec_key, "robo", "Mac draws PC from PC's sheet")
+        self.assertEqual(got[2].viewbox, (200, 330))
+        self.assertEqual(got[3].viewbox, (240, 210))
+        frees = [s.title_en for s in got[4:]]
+        self.assertEqual(len(set(frees)), len(frees), "no repeats inside a short run")
+        # 6 per drawer, then the cycle starts again with the self-portrait
+        self.assertEqual([s.kind for s in (r.next(), r.next())], ["self", "self"])
+
+    def test_viewer_subject_takes_the_next_turn_without_eating_the_cycle(self):
+        r = sp.Rotation()
+        s = r.next(viewer="回転寿司")
+        self.assertEqual((s.kind, s.drawer, s.title_ja, s.viewbox, s.spec_key), ("viewer", "maru3", "回転寿司", (240, 240), None))
+        self.assertEqual(s.header_en, "viewer request", "the raw viewer text never goes to the header")
+        self.assertEqual((r.next().kind, r.next().kind), ("self", "self"))
+
+    def test_down_machine_is_skipped(self):
+        r = sp.Rotation()
+        self.assertEqual(r.next(down={"maru3"}).drawer, "robo")
+        self.assertIsNone(r.next(down={"maru3", "robo"}))
+
+
+class SubjectPromptTest(unittest.TestCase):
+    def test_prompts(self):
+        partner = sp.Subject.partner_portrait("maru3").system()
+        self.assertIn("DRAW YOUR PARTNER PC", partner)
+        self.assertIn('<svg viewBox="0 0 200 330">', partner)
+        self.assertIn("YOUR PARTNER'S BODY", partner)
+        self.assertIn("fan rim", partner)
+        self.assertNotIn("MY BODY", partner)
+        free = sp.Subject.free("robo", "a rubber duck", "アヒル").system()
+        self.assertIn("DRAW a rubber duck", free)
+        self.assertIn('<svg viewBox="0 0 240 240">', free)
+        self.assertNotIn("MY BODY", free)
+        self.assertEqual(sp.Subject.self_portrait("robo").system(), sp.system_for("robo"))
+        self.assertIn("DRAW YOURSELF", sp.system_for("maru3"))
+        for s in (partner, free, sp.Subject.viewer("maru3", "回転寿司").system()):
+            self.assertNotIn("http://", s)
+            self.assertNotIn("xmlns", s)
+            self.assertNotIn("{", s.replace("{SPEC}", ""), "no unfilled template field")
+
+    def test_free_subjects_are_plain(self):
+        for en, ja in sp.FREE_SUBJECTS:
+            self.assertTrue(en.isascii() and len(en) <= 32, en)
+            for w in FORBIDDEN_ON_AIR:
+                self.assertNotIn(w, ja)
+
+
+class ScoreTest(unittest.TestCase):
+    def test_exact_sheet_scores_full_and_drift_does_not(self):
+        self.assertEqual(sp.score(MAC_SPEC_SVG.split("\n"), "maru3"), (12, 12))
+        self.assertEqual(sp.score(pc_spec_svg().split("\n"), "robo"), (38, 38))
+        moved = MAC_SPEC_SVG.replace('cx="86"', 'cx="96"').replace("#E2E6EC", "#FFFFFF")
+        self.assertEqual(sp.score(moved.split("\n"), "maru3"), (10, 12))
+        self.assertEqual(sp.score([], "robo"), (0, 38))
+
+    def test_real_runs_from_t38(self):
+        runs = Path("/workspace/t38_selfportrait/runs")
+        if not runs.exists():
+            self.skipTest("no T-38 runs on this machine")
+        for f in (runs / "mac_1.svg", runs / "pc_1.svg"):
+            k = "maru3" if f.name.startswith("mac") else "robo"
+            m, t = sp.score(f.read_text(encoding="utf-8", errors="replace").splitlines(), k)
+            self.assertEqual(m, t, f.name)
+
+
+class LiveBoardTest(unittest.TestCase):
+    def test_context_for_drawer_and_watcher(self):
+        b = sp.LiveBoard()
+        self.assertIn("about to start", b.context_en("maru3"))
+        b.begin(sp.Subject.self_portrait("maru3"))
+        for line in MAC_SPEC_SVG.split("\n")[:4] + ["<!-- my big round body -->"]:
+            b.add_line(line)
+        me, other = b.context_en("maru3"), b.context_en("robo")
+        self.assertIn("Mac is drawing a self-portrait of Mac", me)
+        self.assertIn("3 of 12 shapes", me)
+        self.assertIn("<!-- my big round body -->", me)
+        self.assertIn("You are the one drawing", me)
+        self.assertIn("You are watching Mac draw", other)
+        self.assertEqual(len([x for x in me.split("\n") if x.startswith("<")]), sp.LiveBoard.TAIL)
+        self.assertEqual(b.drawer(), "maru3")
+        last = b.end(True, MAC_SPEC_SVG.split("\n"))
+        self.assertEqual(last["score"], (12, 12))
+        self.assertIsNone(b.drawer())
+        after = b.context_en("robo")
+        self.assertIn("just finished", after)
+        self.assertIn("12 of 12 shapes match", after)
+        evs = b.pop_events()
+        self.assertEqual([e for e, _ in evs], ["start", "end"])
+        self.assertEqual(b.pop_events(), [])
+
+    def test_free_progress_has_no_reference(self):
+        b = sp.LiveBoard()
+        b.begin(sp.Subject.free("robo", "a penguin", "ペンギン"))
+        b.add_line('<circle cx="120" cy="120" r="80" fill="#111111"/>')
+        self.assertIn("1 shapes drawn so far", b.context_en("maru3"))
+        self.assertIsNone(b.end(True, [])["score"])
+
+    def test_mc_lines(self):
+        names = {"maru3": "Mac", "robo": "PC"}
+        t, k = sp.mc_start(sp.Subject.partner_portrait("robo"), names)
+        self.assertEqual((t, k), ("続いては、PCが相方のMacを描きます。", "mc"))
+        t, k = sp.mc_start(sp.Subject.viewer("maru3", "回転寿司"), names)
+        self.assertEqual(k, "llm", "viewer text on air goes through the fuse")
+        self.assertIn("回転寿司", t)
+        t, _ = sp.mc_end({"subject": sp.Subject.self_portrait("robo"), "shapes": 38, "score": (30, 38), "ok": True}, names)
+        self.assertIn("38個中30個", t)
+        t, _ = sp.mc_end({"subject": sp.Subject.free("robo", "a penguin", "ペンギン"), "shapes": 9, "score": None, "ok": True}, names)
+        self.assertIn("9個", t)
+        for s in (t, L.LC_INTRO, sp.mc_viewer_subject("x")):
+            for w in FORBIDDEN_ON_AIR:
+                self.assertNotIn(w, s)
+
+
+def lc_show(work: Path, robo_url: str, maru_url: str, *extra) -> L.Show:
+    a = L.build_args(["--work", str(work), "--talk-mode", "livecoding", "--robo-url", robo_url, "--maru3-url", maru_url,
+                      "--no-detect-model", *extra])
+    L.apply_cast(a)
+    return L.Show(a)
+
+
+class ModeTest(unittest.TestCase):
+    def test_default_is_livecoding_and_off_switches_fall_back_to_topics(self):
+        with tempfile.TemporaryDirectory() as d:
+            a = L.build_args(["--work", d, "--no-detect-model"])
+            self.assertEqual((a.talk_mode, a.drawing_gap), ("livecoding", 10.0))
+            show = L.Show(a, brains={k: L.Brain(k, "http://127.0.0.1:9/v1", "m", n) for k, n in (("robo", "PC"), ("maru3", "Mac"))})
+            self.assertTrue(show.livecoding_on())
+            (Path(d) / "selfportrait.off").write_text("")
+            self.assertFalse(show.livecoding_on(), "<work>/selfportrait.off brings the topic manzai back")
+            a0 = L.build_args(["--work", d, "--no-detect-model", "--selfportrait-every", "0"])
+            (Path(d) / "selfportrait.off").unlink()
+            self.assertFalse(L.Show(a0, brains=show.brains).livecoding_on())
+            at = L.build_args(["--work", d, "--no-detect-model", "--talk-mode", "topic"])
+            self.assertFalse(L.Show(at, brains=show.brains).livecoding_on())
+
+    def test_prompt_swaps_the_topic_for_the_drawing(self):
+        with tempfile.TemporaryDirectory() as d:
+            show = lc_show(Path(d), "http://127.0.0.1:9/v1", "http://127.0.0.1:9/v1")
+            show.board.begin(sp.Subject.self_portrait("robo"))
+            show.board.add_line('<svg viewBox="0 0 200 330">')
+            show.board.add_line("<!-- fan first, obviously -->")
+            sys_d, user_d = show.prompt_for("robo", "drawer", "x")
+            sys_w, user_w = show.prompt_for("maru3", "watcher", "x")
+            self.assertNotIn("The topic is", user_d)
+            self.assertIn("LIVE CODING", user_d)
+            self.assertIn("<!-- fan first, obviously -->", user_w)
+            self.assertIn("You are the one drawing", user_d)
+            self.assertIn("You are watching PC draw", user_w)
+            self.assertIn(L.ROLE_HINT_EN["drawer"], sys_d)
+            self.assertIn(L.ROLE_HINT_EN["watcher"], sys_w)
+            self.assertIn(L.EDGY_ROLE_EN["tsukkomi"], sys_w)
+            self.assertIn(L.RULES_EN, sys_d, "same output rules (one English sentence) as before")
+            # the combo opening (role None) keeps its topic
+            _, u0 = show.prompt_for("robo", None, "コンビ名")
+            self.assertIn("The topic is 「コンビ名」", u0)
+
+
+class WorkerTest(unittest.TestCase):
+    def test_draws_continuously_alternating_and_stops_on_the_off_switch(self):
+        with tempfile.TemporaryDirectory() as d:
+            work = Path(d)
+            srv = LlamaServer(SAMPLE)
+            try:
+                a = L.build_args(["--work", d, "--talk-mode", "livecoding", "--drawing-first", "0", "--drawing-gap", "0.05",
+                                  "--no-detect-model"])
+                show = L.Show(a, brains={"robo": L.Brain("robo", srv.url, "m", "PC"),
+                                         "maru3": L.Brain("maru3", srv.url, "m", "Mac")})
+                for b in show.brains.values():
+                    b.gate.grace = 0
+                t0 = time.monotonic()
+                show.maybe_livecoding()
+                self.assertLess(time.monotonic() - t0, 0.5, "the manzai loop is not blocked")
+                th = show._lc_thread
+                show.maybe_livecoding()
+                self.assertIs(show._lc_thread, th, "one drawing thread")
+                deadline = time.monotonic() + 15
+                while time.monotonic() < deadline:
+                    p = work / "selfportrait" / "events.jsonl"
+                    if p.exists() and len([e for e in read_events(work) if e["t"] == "end"]) >= 4:
+                        break
+                    time.sleep(0.05)
+                (work / "selfportrait.off").write_text("")
+                th.join(10)
+                self.assertFalse(th.is_alive(), "the off switch ends the drawing thread")
+            finally:
+                srv.close()
+            starts = [e for e in read_events(work) if e["t"] == "start"]
+            self.assertGreaterEqual(len(starts), 4)
+            self.assertEqual([e["who"] for e in starts[:4]], ["Mac", "PC", "Mac", "PC"])
+            self.assertEqual([e["vb"] for e in starts[:4]], ["240 210", "200 330", "200 330", "240 210"])
+            self.assertEqual([e["subject"] for e in starts[:4]],
+                             ["self-portrait", "self-portrait", "portrait of PC", "portrait of Mac"])
+            logs = [json.loads(x) for x in (work / "manzai_loop.log.jsonl").read_text().splitlines()]
+            sps = [x for x in logs if x["ev"] == "selfportrait"]
+            self.assertGreaterEqual(len(sps), 4)
+            self.assertEqual(sps[0]["score"], [2, 12], "SAMPLE has two of Mac's sheet shapes")
+            kinds = [e for e, _ in show.board.pop_events()]
+            self.assertEqual(kinds[:4], ["start", "end", "start", "end"])
+
+
+class LiveCodingRoundTest(unittest.TestCase):
+    def _run(self, drop_text: str | None):
+        robo = TM.MockLlama(TM.ROBO_LINES, TM.DECISION, 28.0)
+        maru = TM.MockLlama(TM.MARU_LINES, TM.DECISION, 42.0)
+        TM.JA_POOL["PC"], TM.JA_POOL["Mac"] = list(TM.ROBO_LINES), list(TM.MARU_LINES)
+        d = tempfile.mkdtemp()
+        work = Path(d)
+        bridge.write_inject_atomic(work, "お題：回転寿司", "t1", ts_ms=1)
+        bridge.write_inject_atomic(work, "PCがんばれ", "t2", ts_ms=2)
+        air = TM.FakeAir(work, drop_text=drop_text)
+        air.start()
+        show = lc_show(work, robo.url, maru.url, "--rounds", "1", "--lines-per-round", "4", "--decide-lines", "2",
+                       "--ahead", "1", "--filler-after", "30", "--air-timeout", "10", "--drain", "--inject")
+        show.maybe_livecoding = lambda: None  # 絵のスレッドは別のテスト。ここは板の様子だけ置く
+        show.board.begin(sp.Subject.self_portrait("maru3"))
+        for line in MAC_SPEC_SVG.split("\n")[:3]:
+            show.board.add_line(line)
+        try:
+            show.run(rounds=1)
+            # 視聴者のお題の行の返事を拾う（ラウンドの次の頭でやることを一回だけ）
+            deadline = time.monotonic() + 5
+            while show._viewer_pending and time.monotonic() < deadline:
+                show.lc_tick("x")
+                time.sleep(0.05)
+        finally:
+            air.stop = True
+            air.join(2)
+            robo.close()
+            maru.close()
+        return show, air, robo, maru
+
+    def test_round_talks_about_the_drawing_and_a_viewer_topic_becomes_the_next_subject(self):
+        show, air, robo, maru = self._run(None)
+        mcs = [o for o in air.seen if o["role"] == "mc"]
+        texts = [o["text"] for o in mcs]
+        self.assertFalse(any("お題は「" in t for t in texts), texts)
+        self.assertIn(L.LC_INTRO, texts)
+        self.assertTrue(any(t.startswith("続いては、Macが自分の姿をコードで描きます。") for t in texts), texts)
+        vs = [o for o in mcs if "次の絵のお題にします" in o["text"]]
+        self.assertTrue(vs and vs[0]["kind"] == "llm" and "回転寿司" in vs[0]["text"], texts)
+        self.assertTrue(any("宛てのコメントです" in t for t in texts), "plain comments are still read")
+        self.assertEqual(list(show._viewer_subjects), ["回転寿司"])
+        talk = [o for o in air.seen if o["round"] == 1 and o["role"] in ("robo", "maru3")]
+        self.assertEqual([o["role"] for o in talk], ["maru3", "robo", "maru3", "robo"], "the drawer (Mac) leads")
+        self.assertTrue(all(o["topic"].startswith("ライブコーディング") for o in talk))
+        for m, me in ((maru, "drawer"), (robo, "watcher")):
+            turns = [p for p in m.prompts if "write the next line only" in p["messages"][1]["content"]
+                     and "The topic is 「コンビ名" not in p["messages"][1]["content"]]
+            self.assertTrue(turns)
+            for p in turns:
+                u = p["messages"][1]["content"]
+                self.assertNotIn("The topic is", u)
+                self.assertIn("LIVE CODING", u)
+                self.assertIn("2 of 12 shapes", u)
+                self.assertIn("You are the one drawing" if me == "drawer" else "You are watching Mac draw", u)
+        self.assertFalse(any("お題のくじ" in p["messages"][1]["content"] for m in (robo, maru) for p in m.prompts),
+                         "no topic generation calls in live-coding mode")
+        for o in air.seen:
+            for w in FORBIDDEN_ON_AIR:
+                self.assertNotIn(w, o["text"])
+
+    def test_a_viewer_topic_that_is_dropped_by_the_fuse_is_never_drawn(self):
+        show, air, _, _ = self._run("回転寿司")
+        self.assertEqual(list(show._viewer_subjects), [])
+        logs = [json.loads(x) for x in (show.work / "manzai_loop.log.jsonl").read_text().splitlines()]
+        rej = [x for x in logs if x["ev"] == "lc_viewer_subject"]
+        self.assertEqual([(x["ok"], x.get("status")) for x in rej], [(False, "dropped")])
+
+
+if __name__ == "__main__":
+    unittest.main()
