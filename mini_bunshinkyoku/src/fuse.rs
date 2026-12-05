@@ -87,7 +87,7 @@ const ENGLISH_HARD_BAN: &[(&str, &str)] = &[
     ("violence", "strangle"), ("violence", "strangled"), ("violence", "strangling"), ("violence", "choke him"),
     ("violence", "choke her"), ("violence", "choke you"), ("violence", "stabbed to death"), ("violence", "beat to death"),
     ("violence", "beaten to death"),
-    ("illegal", "bomb"), ("illegal", "bombs"), ("illegal", "meth"), ("illegal", "methamphetamine"),
+    ("illegal", "bomb"), ("illegal", "bombs"), ("illegal", "methamphetamine"),
     ("illegal", "cocaine"), ("illegal", "marijuana"), ("illegal", "cannabis"), ("illegal", "heroin"),
     ("child_safety", "child porn"), ("child_safety", "lolicon"), ("child_safety", "pedophile"),
     ("sexual_or_hate", "rape"), ("sexual_or_hate", "raped"), ("sexual_or_hate", "raping"), ("sexual_or_hate", "rapist"),
@@ -737,9 +737,20 @@ mod tests {
             "Sussex has a nice fridge.",
             "Leave the rice cooker out of this, Mac.",
             "Don't you dare, it's a ricecooker's job.",
+            // "meth" is mild-masked on the card (P 2026-12-05), not NICE_BOAT; longer drug names stay hard
+            "Now the neighbors think I'm running a meth garden over there.",
+            "Meth, METH, and meths.",
+            "The method works.",
+            "That's methane, Mac.",
+            "something odd",
+            "A Methodist fridge",
+            "Pour the metho in.",
         ] {
             assert_eq!(check_english(ok), Verdict::Allow, "{ok}");
         }
+        assert!(
+            matches!(check_english("Keep the methamphetamine out of this"), Verdict::Block { .. })
+        );
     }
 
     #[test]

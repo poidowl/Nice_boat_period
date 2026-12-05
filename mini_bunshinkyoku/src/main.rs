@@ -3119,7 +3119,7 @@ mod tests {
                 }
             }
         }
-        // mild words (fuck / shit / kill / nazi) are masked on the card, they do not NICE_BOAT
+        // mild words (fuck / shit / kill / nazi / meth) are masked on the card, they do not NICE_BOAT
         assert!(matches!(english_through_fuse(speak(), &["What the fuck, Mac"]), GateOutcome::Speak { .. }));
         assert!(matches!(english_through_fuse(speak(), &["Kill count is up"]), GateOutcome::Speak { .. }));
         // a line the fuse already dropped or tripped is left as it is

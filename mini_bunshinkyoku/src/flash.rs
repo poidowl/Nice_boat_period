@@ -16,7 +16,7 @@ pub struct FlashChunk {
 /// Word-boundary, case-insensitive. Hard-ban words (rape, suicide, slurs, …) are not in this list:
 /// they trip `fuse::check_english` and NICE_BOAT the whole line before anything is drawn.
 const ENGLISH_MILD: &[&str] = &[
-    "fuck", "fucking", "shit", "bitch", "asshole", "cunt", "fag", "nazi", "kill",
+    "fuck", "fucking", "shit", "bitch", "asshole", "cunt", "fag", "nazi", "kill", "meth", "meths",
 ];
 
 /// Mask up to two inner letters, keep the first and last (`fuck` → `f**k`, `fucking` → `f**king`, `fag` → `f*g`).
@@ -570,6 +570,10 @@ mod tests {
         assert_eq!(mask_mild_word("bitch"), "b**ch");
         assert_eq!(mask_mild_word("fag"), "f*g");
         assert_eq!(mask_mild_word("ab"), "ab");
+        assert_eq!(mask_mild_word("meth"), "m**h");
+        assert_eq!(mask_mild_word("Meth"), "M**h");
+        assert_eq!(mask_mild_word("METH"), "M**H");
+        assert_eq!(mask_mild_word("meths"), "m**hs");
     }
 
     #[test]
@@ -618,6 +622,21 @@ mod tests {
         assert_eq!(english_line("That fucking fridge, shit.").as_deref(), Some("That f**king fridge, s**t."));
         // a masked word stays one flash token and is not glued to the next short word
         assert_eq!(en_words("What the f**k, Mac."), vec!["What", "the f**k,", "Mac."]);
+        assert_eq!(
+            english_line("Now the neighbors think I'm running a meth garden over there.").as_deref(),
+            Some("Now the neighbors think I'm running a m**h garden over there."),
+        );
+        assert_eq!(english_line("Meth, METH, and meths.").as_deref(), Some("M**h, M**H, and m**hs."));
+        // whole-word only: method / methane / Methodist / something / metho are not "meth"
+        for ok in [
+            "The method works.",
+            "That's methane, Mac.",
+            "something odd",
+            "A Methodist fridge",
+            "Pour the metho in.",
+        ] {
+            assert_eq!(english_line(ok).as_deref(), Some(ok), "{ok}");
+        }
     }
 
     #[test]
