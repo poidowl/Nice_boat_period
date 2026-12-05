@@ -478,6 +478,26 @@ class Rotation(unittest.TestCase):
         self.assertEqual(with_coop.count("coop"), 3)
         self.assertEqual([i for i, k in enumerate(with_coop) if k == "coop"], [4, 9, 14])
 
+    def test_coop_only_mode_is_coop_every_take(self):
+        ks, _ = self.kinds(12, coop=lambda: {"phase": "build", "step": 2}, coop_only=True, viewer="cats",
+                           roulette=lambda: [], sumgame=lambda: [], kikaku=True)
+        self.assertEqual(ks, ["coop"] * 12)
+        r = sp.Rotation(rng=__import__("random").Random(1))
+        self.assertIsNone(r.next(coop=None, coop_only=True), "coop off -> nothing, never a self-portrait")
+        self.assertIsNone(r.next(down=frozenset({"robo"}), coop=lambda: {}, coop_only=True))
+
+    def test_coop_only_switch(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            self.assertFalse(C.coop_only(td))
+            (Path(td) / "coop.only").write_text("")
+            self.assertTrue(C.coop_only(td))
+        os.environ["MANZAI_COOP_ONLY"] = "1"
+        try:
+            self.assertTrue(C.coop_only("/nonexistent"))
+        finally:
+            os.environ.pop("MANZAI_COOP_ONLY")
+
     def test_off_means_never(self):
         ks, _ = self.kinds(30)
         self.assertNotIn("coop", ks)

@@ -1868,7 +1868,8 @@ class Show:
                                       roulette=self._roulette_take if sp.roulette_on(self.work) else None,
                                       sumgame=self._sum_take if sp.sumgame_on(self.work) else None,
                                       kikaku=sp.kikaku_on(self.work),
-                                      coop=(lambda: cp.snapshot(self.work)) if cp.coop_on(self.work) else None)
+                                      coop=(lambda: cp.snapshot(self.work)) if cp.coop_on(self.work) else None,
+                                      coop_only=cp.coop_only(self.work))
             if subj is None:
                 self._lc_sleep(5.0)
                 continue

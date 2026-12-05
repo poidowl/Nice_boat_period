@@ -1545,7 +1545,8 @@ class Rotation:
         return None if k in down else k
 
     def next(self, down: set | frozenset = frozenset(), viewer: str | None = None,
-             pick_free=None, roulette=None, sumgame=None, kikaku: bool = False, coop=None) -> Subject | None:
+             pick_free=None, roulette=None, sumgame=None, kikaku: bool = False, coop=None,
+             coop_only: bool = False) -> Subject | None:
         """roulette: コメントルーレットの枠で呼ぶ関数（視聴者の注文のリストを返す）。None ならスイッチ off で、その枠は自由なお題。
         sumgame: 足し算の枠で呼ぶ関数（視聴者の目標の数のリストを返す）。None ならスイッチ off で、その枠は自由なお題。
         kikaku: True なら、通常のお題が KIKAKU_EVERY 回進むごとに企画会議を1回はさむ（回転の枠は消費しない）。
@@ -1555,6 +1556,16 @@ class Rotation:
         self.turn += 1
         if k is None:
             return None
+        if coop_only:
+            # 共同制作だけのモード: 毎回共同制作。それ以外（自画像・視聴者のお題・ルーレット・足し算・企画会議）は出さない。
+            # 二人でやるので、どちらかが落ちている、または共同制作が off なら何もしない（None）。
+            if coop is None or down:
+                return None
+            try:
+                info = dict(coop() or {})
+            except Exception:
+                info = {}
+            return Subject.coop(k, info)
         if viewer:
             return Subject.viewer(k, viewer)
         if kikaku and not down and self.since_kikaku >= kikaku_every():
