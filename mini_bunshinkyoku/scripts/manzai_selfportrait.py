@@ -1806,8 +1806,8 @@ class LiveBoard:
                         f"{self._what(s)}.\n")
             elif s.kind == "coop":
                 head = (f"LIVE CODING (on the left of the screen, right now): Mac and PC are building ONE piece of text TOGETHER, "
-                        f"{self._what(s)}. Each turn one lists what is still missing, picks one thing and adds it, "
-                        "and teases the other's sloppy last addition.\n")
+                        f"{self._what(s)}. PC looks at the work, lists what is still missing and teases Mac's sloppy last addition; "
+                        "only Mac writes, answering PC and adding a little.\n")
             elif s.kind == "textshow":
                 head = (f"LIVE CODING (on the left of the screen, right now): {drawer} is writing "
                         f"{self._what(s)} line by line. Progress: {len(lines)} lines so far.\n")
@@ -1822,8 +1822,8 @@ class LiveBoard:
                          "or how close the total is; never claim the result before the screen shows it. "
                          "Talk like a person, not like code.")
             elif s.kind == "coop":
-                head += ("You are one of the two builders, on the same team, and you needle each other about sloppy work. "
-                         "React to a jab, a missing thing, or the latest addition; tease the work, never the person. "
+                head += ("You are on the same team. PC only looks and gives an opinion; only Mac writes. "
+                         "React to a jab, a missing thing, Mac's reply, or the latest addition; tease the work, never the person. "
                          "Talk like a person, not like code.")
             elif s.kind == "kikaku":
                 head += ("You are in the meeting together, same side. React to a pitch or a vote; never claim a winner before the screen shows it. "
@@ -1860,7 +1860,7 @@ class LiveBoard:
             elif s.kind == "coop":
                 head = (f"LIVE CODING (on the left of the screen): Mac and PC just worked on {self._what(s)}."
                         + ("\nKey lines:\n" + "\n".join(lst["highlights"]) if lst.get("highlights") else "")
-                        + "\nReact to the work and to each other's jabs, as teammates.")
+                        + "\nReact to PC's opinion and to what Mac just added, as teammates.")
             elif s.kind == "kikaku":
                 head = (f"LIVE CODING (on the left of the screen): Mac and PC just finished {self._what(s)}."
                         + ("\nKey lines:\n" + "\n".join(lst["highlights"]) if lst.get("highlights") else "")

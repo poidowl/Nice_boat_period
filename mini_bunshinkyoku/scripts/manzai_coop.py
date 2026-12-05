@@ -1,20 +1,24 @@
 #!/usr/bin/env python3
-"""共同制作（coop、T-46、P 12/5「二台に協力させてなにかつくっていこう」）。
+"""共同制作（coop、T-46、P 12/5「二台に協力させてなにかつくっていこう」。役割は P 12/5 16:26）。
 
-Mac と PC が、自分たちで決めたゴールに向かって、文章（テキスト）を交代で少しずつ書き足していく。
+Mac と PC が、自分たちで決めたゴールに向かって、文章（テキスト）を少しずつ書いていく。
 **何も実行しない**（モデルが書いたものは、ただの文字として左の列と中央のカードに出すだけ）。
 
-流れ（P 12/5 16:00 に決めた）
-1. ゴール決め: 片方が「ゴール」と「何ができたら完成か」を出す。もう片方が直す。合意（AGREE: YES）で確定。三回目で締める。
-2. 毎ターン（PC と Mac が交代）: ゴールと今の作品を見比べて「足りんもの」を3つまで挙げ、1個だけ選んで少し書き足す。
-   セリフ（JAB 行）では、相方の直前の書き足しの不出来をなじる（作品のことだけ。人のことは言わない。ヒューズは常に有効）。
-3. 相方がそれを見て「足りんもの」を挙げ直す。二人続けて「足りんもの、なし（NONE）」で完成。
-4. 完成したら（またはターン上限で司会が締めたら）作品を archive/ にしまい、次のゴールを同じ方法で決める。
+流れ
+1. ゴール決め（以前どおり）: 片方が「ゴール」と「何ができたら完成か」を出す。もう片方が直す。合意（AGREE: YES）で確定。三回目で締める。
+2. 制作の1サイクル（1回の take が1サイクル）:
+   - PC は手を動かさない。作品（長いときは目次＋末尾の窓）と Mac の直前の書き足しを見て、
+     なじり（JAB、作品のことだけ）、「足りんもの」最大3つ（または NONE）、次に Mac がやるべき1つの提案（PICK）を短く言う（目安 100 トークンまで）。
+   - Mac だけが書く。PC の意見に一言返す（COMMENT。押し戻してもよいし、意見の雑さをなじってもよい）、1つ選んで、最大8行を足す。
+3. 完成: そのサイクルで PC が「足りんもの、なし（NONE）」と言い、Mac が同じサイクルで同意（AGREE: YES）したとき。
+   Mac が不同意なら書き足して続ける。作品が空のときの NONE は数えない。
+4. 1本は最大 8 サイクル（昔の「12ターン・双方6回書き足し」と同じくらいの尺）。超えたら司会が締める。
+   完成したら（または上限で）作品を archive/ にしまい、次のゴールを同じ方法で決める。提案者は交代。
 
 置き場: <work>/coop_build/state.json（再起動しても続きから）。止めるスイッチ: <work>/coop.off か MANZAI_COOP=0。
-コンテキスト: PC は 16K を4枠で割るので1枠 4K。作品が伸びたら PC には「各ターンの最初の一行の目次＋末尾の窓」だけ渡し、
+コンテキスト: PC は 16K を4枠で割るので1枠 4K。作品が伸びたら PC には「各サイクルの最初の一行の目次＋末尾の窓」だけ渡し、
 全文は Mac に渡す（全文は state.json に常にある）。
-画面: 左の列 = そのターンに書いている行（jab・足りんもの・書き足し）。中央のカード = ゴール・完成条件・足りんもの・作品の末尾。
+画面: 左の列 = いま話している側の行（PC の番は意見、Mac の番は返事と書き足し）。中央のカード = ゴール・完成条件・足りんもの・作品の末尾。
 ヒューズ: 画面に出る行はすべて M1 の Rust がヒューズに通す（当たれば NICE_BOAT、例外なし）。当たったら
 selfportrait/blocked.jsonl に seg が残り、次の回の頭でその回の状態を巻き戻す。
 """
@@ -32,11 +36,13 @@ WHO = {"maru3": "Mac", "robo": "PC"}
 PARTNER = {"maru3": "robo", "robo": "maru3"}
 
 COOP_EVERY = 4              # 通常のお題がこの回数進むごとに1回（回転の枠は消費しない）
-MAX_TURNS = 12              # 1本あたりのターン上限（超えたら司会が締める）
-TURNS_PER_TAKE = 2          # 1回（take）で進めるターン数（PC → Mac など）
+MAX_TURNS = 8               # 1本あたりのサイクル上限（超えたら司会が締める。昔の12ターン≒双方6回書き足しと同じくらいの尺）
+TURNS_PER_TAKE = 1          # 1回（take）= 1サイクル（PC の意見、続けて Mac の返事と書き足し）
 GOAL_CALLS = 3              # ゴール決めのやりとりの最大回数
 GOAL_TOKENS = 260
-TURN_TOKENS = 400
+PC_TOKENS = 100             # PC は短く（なじり＋足りんもの＋提案）
+MAC_TOKENS = 400            # Mac は返事＋最大8行
+TURN_TOKENS = MAC_TOKENS    # Subject.max_tokens など互換
 ADD_MAX_LINES = 8
 ADD_MAX_COLS = 70
 WORK_MAX_CHARS = 6000       # 1本の作品の最大文字数
@@ -110,7 +116,7 @@ def new_piece(first: str) -> dict:
 
 
 def new_state() -> dict:
-    return {"v": 1, "phase": "goal", "n": 0, "next_actor": "maru3", "piece": new_piece("maru3"),
+    return {"v": 2, "phase": "goal", "n": 0, "next_actor": "maru3", "piece": new_piece("maru3"),
             "finished": [], "takes": 0, "last_seg": None, "last_archive": None, "prev": None}
 
 
@@ -118,7 +124,7 @@ def load_state(work) -> dict:
     p = coop_dir(work) / "state.json"
     try:
         st = json.loads(p.read_text(encoding="utf-8"))
-        if st.get("v") == 1 and isinstance(st.get("piece"), dict) and st.get("phase") in ("goal", "build"):
+        if st.get("v") in (1, 2) and isinstance(st.get("piece"), dict) and st.get("phase") in ("goal", "build"):
             return st
     except (OSError, ValueError):
         pass
@@ -191,34 +197,9 @@ def work_text(piece: dict) -> str:
     return "\n".join(work_lines(piece))
 
 
-def work_view(piece: dict, pc: bool) -> str:
-    """モデルに渡す作品。最後の書き足しは別の見出しで付けるので、ここには入れない。
-    PC（1枠 4K）は長くなったら 目次（各ターンの最初の一行）＋末尾の窓。Mac は全文。"""
-    turns = piece["turns"][:-1] if piece["turns"] else []
-    full = "\n".join("\n".join(t.get("add") or []) for t in turns).strip("\n")
-    limit = PC_FULL if pc else MAC_FULL
-    if len(full) <= limit:
-        return full or "(nothing yet)"
-    tail = full[-PC_TAIL:]
-    tail = tail[tail.find("\n") + 1:] if "\n" in tail else tail
-    outline: list[str] = []
-    size = 0
-    for t in turns:
-        add = t.get("add") or []
-        if not add:
-            continue
-        ln = f"#{t['t']} {short(add[0], 50)}"
-        if size + len(ln) > PC_OUTLINE:
-            outline.append("...")
-            break
-        outline.append(ln)
-        size += len(ln) + 1
-    return ("(the earlier part is summarised: the first line of each earlier turn)\n" + "\n".join(outline)
-            + "\n(the end of the work so far, in full:)\n" + tail)
-
 
 # ---- ゴール決め -----------------------------------------------------------------------------------
-_KEY = re.compile(r"^\s*(JAB|THEME|GOAL|DONE\s*WHEN|DONE|AGREE|MISSING|PICK|ADD)\s*[:=]\s*(.*)$", re.I)
+_KEY = re.compile(r"^\s*(JAB|COMMENT|THEME|GOAL|DONE\s*WHEN|DONE|AGREE|MISSING|PICK|NEXT|ADD)\s*[:=]\s*(.*)$", re.I)
 
 
 def _norm_key(k: str) -> str:
@@ -256,15 +237,16 @@ def merge_goal(cur: dict, got: dict) -> dict:
     return new
 
 
-TONE = ("The host's tone rule: you REALLY cooperate on the work, but in your JAB line you needle your partner about the "
-        "sloppiness of their WORK: vague wording, padding, repeats, a hole they left, a typo, a clumsy name, an ugly layout, "
-        "the slip they just made. Tease the work only: never the person, no insults about who they are, no slurs, no swearing, "
+TONE = ("The host's tone rule: you REALLY cooperate on the work, but in your spoken lines you needle sloppy WORK: "
+        "vague wording, padding, repeats, a hole left behind, a typo, a clumsy name, an ugly layout, a weak suggestion. "
+        "Tease the work or the opinion only: never the person, no insults about who they are, no slurs, no swearing, "
         "no politics. Light and funny, one short line.")
 
 BASE = ("You are {me}, a computer comedian on a live manzai stream. Your partner is {partner}. In a terminal on screen, you two "
-        "build ONE small piece of TEXT together, taking turns to add to it. Anything made of text is fine: a poem, a recipe, a "
-        "tiny story, a menu, a rule book, a dictionary, a short play, a list, a small program listing. Nothing is ever run or "
-        "executed; it is just text. Plain ASCII only (no Japanese, no emoji, no markdown fences, no em dashes).")
+        "build ONE small piece of TEXT together. The roles are fixed: PC looks at the work and gives a short opinion; "
+        "only Mac writes the next lines. Anything made of text is fine: a poem, a recipe, a tiny story, a menu, a rule book, "
+        "a dictionary, a short play, a list, a small program listing. Nothing is ever run or executed; it is just text. "
+        "Plain ASCII only (no Japanese, no emoji, no markdown fences, no em dashes).")
 
 
 def goal_system(me: str, call: int, last_piece: str = "") -> str:
@@ -273,7 +255,8 @@ def goal_system(me: str, call: int, last_piece: str = "") -> str:
         role = ("YOU PROPOSE. Choose the theme freely and pitch a GOAL and what counts as DONE. Say AGREE: YES.")
     elif call == 2:
         role = ("Your partner proposed the goal below. If it is fine as it is, repeat it with AGREE: YES. Otherwise REVISE it "
-                "(change the goal or the DONE WHEN, keep it small enough to finish in about 8 turns) and say AGREE: NO.")
+                "(change the goal or the DONE WHEN, keep it small enough to finish in about 8 cycles, with Mac writing each time) "
+                "and say AGREE: NO.")
     else:
         role = ("Your partner revised the goal below. If you can live with it, repeat it with AGREE: YES. If not, counter ONCE with "
                 "AGREE: NO; the meeting closes after this, and the last version is the goal.")
@@ -294,78 +277,150 @@ def goal_user(cur: dict, call: int) -> str:
     return (f"THEME: {cur['theme']}\nGOAL: {cur['goal']}\nDONE WHEN: {cur['done_when']}\nYour answer now.")
 
 
-# ---- ターン ---------------------------------------------------------------------------------------
+# ---- サイクル（PC が意見、Mac が書く） ----------------------------------------------------------
 def turn_system(me: str) -> str:
-    name, partner = WHO[me], WHO[PARTNER[me]]
-    return (BASE.format(me=name, partner=partner) + "\nThe GOAL and DONE WHEN are fixed. Each turn you do this:\n"
+    """互換: Subject.system 用。制作中の本文は pc_system / mac_system。"""
+    return pc_system() if me == "robo" else mac_system()
+
+
+def pc_system() -> str:
+    return (BASE.format(me="PC", partner="Mac") + "\nThe GOAL and DONE WHEN are fixed. YOU DO NOT WRITE THE WORK. "
+            "You only look at what Mac has written and give a short opinion.\n"
             "1. Compare the WORK so far with the GOAL and DONE WHEN.\n"
-            "2. List up to 3 things still MISSING (most important first). If nothing at all is missing, write NONE.\n"
-            f"3. PICK exactly one of them (its number) and ADD a little to the work: at most {ADD_MAX_LINES} lines, at most "
-            f"{ADD_MAX_COLS} characters per line. Do not rewrite the work; only add, or put right a small slip of your partner's.\n"
-            "Be honest: write NONE only when the work really meets the whole DONE WHEN. Two NONEs in a row finish the piece.\n"
+            "2. JAB: one short tease about the sloppy bit in Mac's last addition (the work only).\n"
+            "3. MISSING: list up to 3 things still missing, most important first. If nothing at all is missing, write NONE.\n"
+            "4. PICK: the number of the one thing Mac should do next. Leave PICK out if MISSING is NONE.\n"
+            "Be honest: write NONE only when the work really meets the whole DONE WHEN.\n"
+            "Keep the whole reply short (a few short lines; about 80 words at most).\n"
             + TONE + "\n"
             "Reply in EXACTLY this shape, nothing before or after:\n"
-            "JAB: one short tease about the sloppy bit in your partner's last addition\n"
+            "JAB: one short tease about Mac's last addition\n"
             "MISSING: first thing | second thing | third thing      (or: MISSING: NONE)\n"
+            "PICK: 1\n"
+            "Do not write ADD lines. Do not write the work.")
+
+
+def mac_system() -> str:
+    return (BASE.format(me="Mac", partner="PC") + "\nThe GOAL and DONE WHEN are fixed. YOU are the only one who writes the work. "
+            "PC does not write; PC only looks and gives an opinion (a jab, a missing list, and one suggestion).\n"
+            "1. COMMENT: one short reply to PC's opinion. You may agree, push back, or needle a sloppy or vague suggestion "
+            "(the opinion or the work only, never the person).\n"
+            "2. If PC said MISSING: NONE and you agree the work is finished, write AGREE: YES and stop. Do not ADD.\n"
+            "3. Otherwise write AGREE: NO (if PC said NONE and you disagree) or skip AGREE, then PICK one missing thing "
+            f"(its number) and ADD a little: at most {ADD_MAX_LINES} lines, at most {ADD_MAX_COLS} characters per line. "
+            "Do not rewrite the work; only add, or put right a small slip.\n"
+            "Be honest: agree YES only when the work really meets the whole DONE WHEN.\n"
+            + TONE + "\n"
+            "Reply in EXACTLY this shape, nothing before or after:\n"
+            "COMMENT: one short reply to PC's opinion\n"
+            "AGREE: YES or NO\n"
             "PICK: 1\n"
             "ADD:\n"
             "the lines you add, one per line\n"
-            "If MISSING is NONE, leave out PICK and ADD.")
+            "If you agree YES, leave out PICK and ADD.")
 
 
-def turn_user(piece: dict, me: str) -> str:
-    pc = me == "robo"
-    turns = piece["turns"]
-    last = turns[-1] if turns else None
+def _last_add(piece: dict) -> list[str]:
+    for t in reversed(piece.get("turns") or []):
+        if t.get("add"):
+            return list(t["add"])
+    return []
+
+
+def pc_user(piece: dict) -> str:
+    last = _last_add(piece)
     s = (f"GOAL: {piece['goal']}\nDONE WHEN: {piece['done_when']}\n"
-         f"TURN {piece['turn'] + 1} of at most {MAX_TURNS}.\n")
+         f"CYCLE {piece['turn'] + 1} of at most {MAX_TURNS}. You do not write. Look and give a short opinion.\n"
+         "WORK so far:\n" + work_view(piece, True) + "\n")
     if last:
-        miss = " | ".join(last.get("missing") or []) or "NONE"
-        s += f"{WHO[last['who']]}'s MISSING list last turn: {miss}\n"
-    s += "WORK so far:\n" + work_view(piece, pc) + "\n"
-    if last and last.get("add"):
-        s += f"--- {WHO[last['who']]}'s last addition (tease this) ---\n" + "\n".join(last["add"]) + "\n"
-    elif not turns:
-        s += "(You go first: nothing has been added yet.)\n"
-    return s + "Your turn now."
+        s += "--- Mac's last addition (tease this) ---\n" + "\n".join(last) + "\n"
+    else:
+        s += "(Nothing has been written yet. Say what is missing so Mac can start.)\n"
+    return s + "Your opinion now. Keep it short."
 
 
-class TurnParser:
-    """JAB / MISSING / PICK / ADD を一行ずつ受ける。ストリームの途中でも、同じものを後でまとめて読んでも同じ結果。"""
+def mac_user(piece: dict, pc: dict) -> str:
+    miss = " | ".join(pc.get("missing") or []) or ("NONE" if pc.get("none") else "(none given)")
+    pick = pc.get("pick_text") or (str(pc.get("pick") or "") if pc.get("pick") else "")
+    s = (f"GOAL: {piece['goal']}\nDONE WHEN: {piece['done_when']}\n"
+         f"CYCLE {piece['turn'] + 1} of at most {MAX_TURNS}. You are the only one who writes.\n"
+         "WORK so far:\n" + work_view(piece, False) + "\n")
+    last = _last_add(piece)
+    if last and last != (piece["turns"][-1].get("add") if piece["turns"] else None):
+        pass  # work_view already dropped the last turn for the window; attach it in full for Mac too
+    if last:
+        # Mac gets the last addition in the full work when it is short; when work_view drops it, attach it.
+        body = work_view(piece, False)
+        if last[0] not in body:
+            s += "--- your last addition ---\n" + "\n".join(last) + "\n"
+    s += "--- PC's opinion ---\n"
+    if pc.get("jab"):
+        s += "JAB: " + pc["jab"] + "\n"
+    s += "MISSING: " + miss + "\n"
+    if pick:
+        s += "PICK: " + (f"{pc['pick']}. {pick}" if pc.get("pick") else pick) + "\n"
+    if pc.get("none"):
+        s += ("If you agree the work is finished, reply AGREE: YES and do not ADD. "
+              "If you disagree, reply AGREE: NO, then PICK and ADD.\n")
+    return s + "Your reply now."
+
+
+def work_view(piece: dict, pc: bool) -> str:
+    """モデルに渡す作品。最後の書き足しは別の見出しで付けるので、ここには入れない。
+    PC（1枠 4K）は長くなったら 目次（各サイクルの最初の一行）＋末尾の窓。Mac は全文（最後の書き足し以外。最後は別掲）。"""
+    turns = piece["turns"][:-1] if piece["turns"] else []
+    # Mac には最後の書き足しも含めた全文の方が自然。長いときだけ最後を別掲にする。
+    if not pc:
+        full_all = "\n".join("\n".join(t.get("add") or []) for t in piece["turns"]).strip("\n")
+        if len(full_all) <= MAC_FULL:
+            return full_all or "(nothing yet)"
+    full = "\n".join("\n".join(t.get("add") or []) for t in turns).strip("\n")
+    limit = PC_FULL if pc else MAC_FULL
+    if len(full) <= limit:
+        return full or "(nothing yet)"
+    tail = full[-PC_TAIL:]
+    tail = tail[tail.find("\n") + 1:] if "\n" in tail else tail
+    outline: list[str] = []
+    size = 0
+    for t in turns:
+        add = t.get("add") or []
+        if not add:
+            continue
+        ln = f"#{t['t']} {short(add[0], 50)}"
+        if size + len(ln) > PC_OUTLINE:
+            outline.append("...")
+            break
+        outline.append(ln)
+        size += len(ln) + 1
+    return ("(the earlier part is summarised: the first line of each earlier cycle)\n" + "\n".join(outline)
+            + "\n(the end of the work so far, in full:)\n" + tail)
+
+
+class OpinionParser:
+    """PC の返事: JAB / MISSING / PICK（または NEXT）。ADD は無視する（PC は作品に書かない）。"""
 
     def __init__(self):
         self.jab = ""
         self.missing: list[str] = []
         self.none = False
         self.pick = 0
-        self.add: list[str] = []
-        self.in_add = False
+        self.pick_text = ""
         self.seen_missing = False
-        self.chars = 0
 
     def feed(self, raw: str) -> list[tuple[str, str]]:
-        """→ [(kind, text)]。kind: jab / missing / pick / add"""
         line = (raw or "").rstrip()
         if line.strip().startswith("```"):
             return []
         m = _KEY.match(line.strip().strip("*"))
-        if m:
-            k = _norm_key(m.group(1))
-            # ADD の中では、作品の行が "Goal: ..." などで始まっても本文として読む（制御語は JAB / MISSING / PICK だけ）
-            if not self.in_add or k in ("JAB", "MISSING", "PICK") or (k == "ADD" and not self.add):
-                return self._control(k, m.group(2).strip())
-        if self.in_add:
-            return self._add(line)
-        return []
-
-    def _control(self, k: str, v: str) -> list[tuple[str, str]]:
+        if not m:
+            return []
+        k, v = _norm_key(m.group(1)), m.group(2).strip()
         ev: list[tuple[str, str]] = []
         if k == "JAB" and not self.jab:
             self.jab = short(v, 90)
             ev.append(("jab", self.jab))
         elif k == "MISSING":
             self.seen_missing = True
-            self.in_add = False
             if not v or re.match(r"\W*(none|nothing)\b", v, re.I):
                 self.none = bool(v)
                 self.missing = []
@@ -375,17 +430,83 @@ class TurnParser:
                 self.missing = [x for x in items if x][:3]
                 for i, x in enumerate(self.missing, 1):
                     ev.append(("missing", f"{i}. {x}"))
+        elif k in ("PICK", "NEXT"):
+            n = re.search(r"\d", v)
+            if n and not self.pick:
+                self.pick = int(n.group(0))
+            rest = short(re.sub(r"^\s*\d+[.)]?\s*", "", v), 40)
+            if rest and not self.pick_text:
+                self.pick_text = rest
+            shown = f"{self.pick}. {self.pick_text}" if self.pick and self.pick_text else (self.pick_text or str(self.pick or v))
+            ev.append(("pick", shown))
+        # ADD / COMMENT などは捨てる
+        return ev
+
+    def result(self) -> dict:
+        n = len(self.missing)
+        pick = self.pick if 1 <= self.pick <= n else (1 if n else 0)
+        none = self.none and not self.missing
+        pick_text = self.pick_text if (pick and self.pick_text) else (self.missing[pick - 1] if pick else "")
+        return {"jab": self.jab, "missing": list(self.missing), "none": none, "pick": pick,
+                "pick_text": pick_text, "add": [], "fumble": not (none or self.missing)}
+
+
+class WriteParser:
+    """Mac の返事: COMMENT / AGREE / PICK / ADD。"""
+
+    def __init__(self):
+        self.comment = ""
+        self.agree = None
+        self.pick = 0
+        self.missing_hint: list[str] = []
+        self.add: list[str] = []
+        self.in_add = False
+        self.chars = 0
+
+    def feed(self, raw: str) -> list[tuple[str, str]]:
+        line = (raw or "").rstrip()
+        if line.strip().startswith("```"):
+            return []
+        m = _KEY.match(line.strip().strip("*"))
+        if m:
+            k = _norm_key(m.group(1))
+            if not self.in_add or k in ("COMMENT", "JAB", "AGREE", "PICK", "MISSING") or (k == "ADD" and not self.add):
+                return self._control(k, m.group(2).strip())
+        if self.in_add:
+            return self._add(line)
+        return []
+
+    def _control(self, k: str, v: str) -> list[tuple[str, str]]:
+        ev: list[tuple[str, str]] = []
+        if k in ("COMMENT", "JAB") and not self.comment:
+            self.comment = short(v, 90)
+            ev.append(("comment", self.comment))
+        elif k in ("AGREE",) or (k == "DONEWHEN" and re.match(r"^(yes|no)\b", v, re.I)):
+            if re.match(r"y", v, re.I):
+                self.agree = True
+            elif re.match(r"n", v, re.I):
+                self.agree = False
+            if self.agree is not None:
+                ev.append(("agree", "YES" if self.agree else "NO"))
+            if self.agree is True:
+                self.in_add = False
         elif k == "PICK":
             n = re.search(r"\d", v)
             self.pick = int(n.group(0)) if n else 0
-            self.in_add = True          # PICK のあとの行は ADD: が無くても足す行として読む
+            self.in_add = True
+            ev.append(("pick", v.strip() or str(self.pick or "")))
         elif k == "ADD":
             self.in_add = True
             if v:
                 ev += self._add(v)
+        elif k == "MISSING" and v:
+            items = [short(x, 40) for x in re.split(r"\s*\|\s*|\s*;\s*", v)]
+            self.missing_hint = [x for x in items if x][:3]
         return ev
 
     def _add(self, raw: str) -> list[tuple[str, str]]:
+        if self.agree is True:
+            return []
         t = ascii_line(raw, ADD_MAX_COLS)
         if not t.strip() or len(self.add) >= ADD_MAX_LINES or self.chars + len(t) > 700:
             return []
@@ -393,30 +514,49 @@ class TurnParser:
         self.chars += len(t) + 1
         return [("add", t)]
 
-    def result(self) -> dict:
-        n = len(self.missing)
-        pick = self.pick if 1 <= self.pick <= n else (1 if n else 0)
-        none = self.none and not self.missing
-        if none:
-            self.add = []
-        return {"jab": self.jab, "missing": list(self.missing), "none": none, "pick": pick,
-                "pick_text": self.missing[pick - 1] if pick else "", "add": list(self.add),
-                "fumble": not (none or (self.missing and self.add))}
+    def result(self, pc_missing: list | None = None, pc_none: bool = False) -> dict:
+        opts = list(pc_missing or self.missing_hint)
+        n = len(opts)
+        pick = self.pick if 1 <= self.pick <= n else (1 if n and self.add else 0)
+        agree = self.agree
+        add = [] if agree is True else list(self.add)
+        # 完成に同意したときは書き足さない。不同意または足りんものがあるときは書き足しが要る。
+        if agree is True:
+            fumble = False
+        else:
+            fumble = not bool(add)
+        return {"comment": self.comment, "agree": agree, "jab": self.comment, "missing": opts, "none": False,
+                "pick": pick, "pick_text": opts[pick - 1] if pick else "", "add": add, "fumble": fumble}
 
 
-def parse_turn(text: str) -> dict:
-    p = TurnParser()
+def parse_pc(text: str) -> dict:
+    p = OpinionParser()
     for ln in (text or "").splitlines():
         p.feed(ln)
     return p.result()
 
 
-def apply_turn(piece: dict, who: str, res: dict) -> str | None:
-    """一ターンを作品に入れる。→ "complete" / "cap" / None。"""
+def parse_mac(text: str, pc_missing: list | None = None, pc_none: bool = False) -> dict:
+    p = WriteParser()
+    for ln in (text or "").splitlines():
+        p.feed(ln)
+    return p.result(pc_missing, pc_none)
+
+
+def parse_turn(text: str) -> dict:
+    """互換: 古いテストや汎用の呼び出し用。ADD があれば Mac、なければ PC として読む。"""
+    if re.search(r"^\s*(ADD|COMMENT)\s*:", text or "", re.I | re.M):
+        return parse_mac(text)
+    return parse_pc(text)
+
+
+def apply_cycle(piece: dict, pc: dict, mac: dict) -> str | None:
+    """1サイクルを作品に入れる。→ "complete" / "cap" / None。書くのは Mac だけ。"""
     piece["turn"] += 1
     empty = not work_lines(piece)
-    none = bool(res["none"]) and not empty        # 何も無いのに「なし」は数えない
-    add = list(res["add"])
+    pc_none = bool(pc.get("none")) and not empty
+    agree = mac.get("agree") is True
+    add = [] if (pc_none and agree) else list(mac.get("add") or [])
     room = WORK_MAX_CHARS - len("\n".join(work_lines(piece)))
     keep: list[str] = []
     for ln in add:
@@ -424,14 +564,28 @@ def apply_turn(piece: dict, who: str, res: dict) -> str | None:
             break
         keep.append(ln)
         room -= len(ln) + 1
-    piece["turns"].append({"t": piece["turn"], "who": who, "jab": res["jab"], "missing": res["missing"],
-                           "none": none, "pick": res["pick_text"], "add": keep, "fumble": bool(res.get("fumble")) and not none})
-    piece["nones"] = piece["nones"] + 1 if none else 0
-    if piece["nones"] >= 2:
+    pick_text = mac.get("pick_text") or pc.get("pick_text") or ""
+    piece["turns"].append({
+        "t": piece["turn"], "who": "maru3", "jab": pc.get("jab") or "", "comment": mac.get("comment") or "",
+        "missing": list(pc.get("missing") or []), "none": pc_none, "agree": mac.get("agree"),
+        "pick": pick_text, "add": keep,
+        "fumble": bool((pc.get("fumble") or mac.get("fumble")) and not (pc_none and agree)),
+    })
+    if pc_none and agree:
         return "complete"
     if piece["turn"] >= MAX_TURNS:
         return "cap"
     return None
+
+
+def apply_turn(piece: dict, who: str, res: dict) -> str | None:
+    """互換。who が PC なら意見だけ（書き足さない）。Mac ならその意見なしで書き足す（単体テスト用）。"""
+    if who == "robo":
+        piece.setdefault("_pending_pc", res)
+        return None
+    pc = piece.pop("_pending_pc", {"jab": "", "missing": res.get("missing") or [], "none": False,
+                                   "pick": res.get("pick") or 0, "pick_text": res.get("pick_text") or "", "fumble": False})
+    return apply_cycle(piece, pc, res)
 
 
 # ---- 中央のカード ---------------------------------------------------------------------------------
@@ -461,8 +615,8 @@ def mc_start_line(info: dict) -> tuple[str, str]:
     if info.get("phase") == "goal":
         first = "最初の" if int(info.get("n") or 0) == 0 else "次の"
         return (f"共同制作、第{step}回。MacとPCが、{first}お題と、何ができたら完成かを、二人で相談して決めます。"), "mc"
-    return (f"共同制作、第{step}回。ゴールと見比べて、足りんものを探して、一つ選んで足します。"
-            f"二人続けて、足りんもの、なし、と言えば完成です。"), "mc"
+    return (f"共同制作、第{step}回。PCが作品を見て足りんものを挙げ、Macがそれに答えながら手を動かします。"
+            f"PCが足りんもの、なし、と言って、Macが同意すれば完成です。"), "mc"
 
 
 def mc_end_line(outcome: dict) -> tuple[str, str] | None:
@@ -473,11 +627,11 @@ def mc_end_line(outcome: dict) -> tuple[str, str] | None:
     if r == "goal_fail":
         return "お題は、決まりませんでした。次の回でもう一度。", "mc"
     if r == "complete":
-        return f"完成です。二人とも、足りんもの、なし、でした。「{theme}」。次のお題を決めます。", "llm"
+        return f"完成です。PCが足りんもの、なし、Macも同意しました。「{theme}」。次のお題を決めます。", "llm"
     if r == "cap":
-        return f"{MAX_TURNS}ターンに来たので、ここで司会が締めます。「{theme}」。次のお題を決めます。", "llm"
+        return f"{MAX_TURNS}回に来たので、ここで司会が締めます。「{theme}」。次のお題を決めます。", "llm"
     if r == "turns":
-        return f"ここまで{int(outcome.get('turn') or 0)}ターン。まだ足りんものが残っています。", "mc"
+        return f"ここまで{int(outcome.get('turn') or 0)}回。まだ足りんものが残っています。", "mc"
     return "共同制作は、途中で止まってしまいました。", "mc"
 
 
@@ -512,8 +666,8 @@ def finish_piece(work, st: dict, result: str) -> None:
 def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, on_line=None, timeout: float = 90.0,
               grace: float = 1.5, streamer=None) -> dict:
     """共同制作を一回。brains = {"maru3": (url, model, gate), "robo": (...)}。
-    ゴール決めの回: 最大 GOAL_CALLS 回のやりとり。ターンの回: TURNS_PER_TAKE ターン（交代）。モデルは1ターン1回だけ呼ぶ。
-    状態は一ターンごとに <work>/coop_build/state.json へ。→ stats。"""
+    ゴール決めの回: 最大 GOAL_CALLS 回のやりとり。制作の回: 1サイクル（PC の意見、続けて Mac の返事と書き足し）。
+    状態は1サイクルごとに <work>/coop_build/state.json へ。→ stats。"""
     import manzai_selfportrait as sp  # 循環を避けるため関数の中で（sp は import 時にこのモジュールを読む）
     ev = events or sp.Events(work)
     streamer = streamer or sp.stream_yielding
@@ -563,47 +717,85 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
             result = _goal_take(st, work, ask, put, reset, show_card, should_stop, stats)
             ok = result in ("goal", "goal_fail")
         else:
-            for _ in range(TURNS_PER_TAKE):
-                if should_stop():
-                    ok = False
-                    break
-                who = st["next_actor"]
-                tp = TurnParser()
+            if should_stop():
+                ok = False
+            else:
+                n = piece["turn"] + 1
+                # -- PC looks, does not write --
+                pc_p = OpinionParser()
                 reset(code=True)
-                put(f"# turn {piece['turn'] + 1}: {WHO[who]}")
+                put(f"# cycle {n}: PC looks")
 
-                def route(line, _tp=tp):
-                    for kind, text in _tp.feed(line):
+                def route_pc(line, _p=pc_p):
+                    for kind, text in _p.feed(line):
                         if kind == "jab":
                             put("# JAB: " + text)
                         elif kind == "missing":
                             put("# MISSING " + text)
-                        else:
-                            put(text)
+                        elif kind == "pick":
+                            put("# PICK: " + text)
 
-                ask(who, turn_system(who), turn_user(piece, who), TURN_TOKENS, route)
-                res = tp.result()
-                if res["fumble"]:
-                    put("!! fumbled: nothing usable")
-                out = apply_turn(piece, who, res)
-                stats["turns"] += 1
-                st["next_actor"] = PARTNER[who]
-                if res["none"] and piece["turns"][-1]["none"]:
-                    status = f"turn {piece['turn']}/{MAX_TURNS} {WHO[who]}: NOTHING MISSING ({piece['nones']} in a row)"
+                ask("robo", pc_system(), pc_user(piece), PC_TOKENS, route_pc)
+                pc_res = pc_p.result()
+                if pc_res["fumble"]:
+                    put("!! PC fumbled: nothing usable")
+                empty = not work_lines(piece)
+                if pc_res["none"] and not empty:
+                    status = f"cycle {n}/{MAX_TURNS} PC: NOTHING MISSING"
                     marks = []
                 else:
-                    status = f"turn {piece['turn']}/{MAX_TURNS} {WHO[who]}: {len(res['missing'])} missing"
-                    marks = [(">>" if i == res["pick"] else "  ", f"{i}. {m}") for i, m in enumerate(res["missing"], 1)]
+                    status = f"cycle {n}/{MAX_TURNS} PC: {len(pc_res['missing'])} missing"
+                    marks = [(">>" if i == pc_res["pick"] else "  ", f"{i}. {m}")
+                             for i, m in enumerate(pc_res["missing"], 1)]
                 show_card(piece, status, marks)
-                save_state(work, st)
-                if out:
-                    put(">> DONE: two NONEs in a row" if out == "complete" else "!! turn cap: the MC closes this piece")
-                    result = out
-                    stats["theme"] = piece["theme"]
-                    finish_piece(work, st, out)
-                    break
-            if result is None:
-                result = "turns" if ok else None
+                if should_stop():
+                    ok = False
+                else:
+                    # -- Mac replies and writes --
+                    mac_p = WriteParser()
+                    reset(code=True)
+                    put(f"# cycle {n}: Mac writes")
+
+                    def route_mac(line, _p=mac_p):
+                        for kind, text in _p.feed(line):
+                            if kind == "comment":
+                                put("# COMMENT: " + text)
+                            elif kind == "agree":
+                                put("# AGREE: " + text)
+                            elif kind == "pick":
+                                put("# PICK: " + text)
+                            else:
+                                put(text)
+
+                    ask("maru3", mac_system(), mac_user(piece, pc_res), MAC_TOKENS, route_mac)
+                    mac_res = mac_p.result(pc_res["missing"], bool(pc_res["none"] and not empty))
+                    if mac_res["fumble"] and not (pc_res["none"] and not empty and mac_res["agree"] is True):
+                        put("!! Mac fumbled: nothing usable")
+                    # Mac's pick marks the card (falls back to PC's suggestion)
+                    pick = mac_res["pick"] or pc_res["pick"]
+                    if pc_res["none"] and not empty and mac_res["agree"] is True:
+                        status = f"cycle {n}/{MAX_TURNS} Mac agrees: NOTHING MISSING"
+                        marks = []
+                    elif pc_res["none"] and not empty:
+                        status = f"cycle {n}/{MAX_TURNS} Mac: not done yet"
+                        marks = []
+                    else:
+                        status = f"cycle {n}/{MAX_TURNS} Mac writes"
+                        marks = [(">>" if i == pick else "  ", f"{i}. {m}")
+                                 for i, m in enumerate(pc_res["missing"], 1)]
+                    out = apply_cycle(piece, pc_res, mac_res)
+                    stats["turns"] += 1
+                    show_card(piece, status, marks)
+                    save_state(work, st)
+                    if out:
+                        put(">> DONE: PC said NONE, Mac agreed" if out == "complete"
+                            else "!! cycle cap: the MC closes this piece")
+                        result = out
+                        stats["theme"] = piece["theme"]
+                        finish_piece(work, st, out)
+                    else:
+                        result = "turns" if ok else None
+
     except (urllib.error.URLError, OSError, ValueError, KeyError):
         ok = False
     if result is None and not ok:
@@ -665,7 +857,7 @@ def _goal_take(st: dict, work, ask, put, reset, show_card, should_stop, stats) -
     put(">> GOAL FIXED: " + short(cur["goal"], 36))
     piece["theme"] = cur["theme"] or short(cur["goal"], 28)
     st["phase"] = "build"
-    st["next_actor"] = PARTNER[last_speaker]
+    st["next_actor"] = "robo"          # 制作はいつも PC の意見から
     show_card(piece, "goal fixed. build starts", [])
     save_state(work, st)
     return "goal"

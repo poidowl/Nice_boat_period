@@ -1894,7 +1894,7 @@ class Show:
                 self.log("lc_sum", target=st.get("target"), viewer=st.get("viewer"), result=st.get("result"),
                          total=st.get("total"), moves=st.get("moves"), miscounts=st.get("miscounts"))
             elif subj.kind == "coop":
-                # 共同制作（T-46）。1ターン1回モデルを呼び、足りんものを選んで書き足す。何も実行しない。
+                # 共同制作（T-46）。1回で1サイクル: PC が意見、Mac だけが書き足す。何も実行しない。
                 st = cp.play_coop(self.work, subj, {k: (bb.url, bb.model, bb.gate) for k, bb in self.brains.items()},
                                   on_line=on_line, should_stop=stop_now)
                 self.log("lc_coop", phase=st.get("phase"), result=st.get("result"), theme=st.get("theme"),
