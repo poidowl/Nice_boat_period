@@ -526,3 +526,24 @@ fn dump_studio_samples() {
     go("studio_guest", "ゲストたろう", 60, std_cue.clone(), false);
     go("studio_panda", "ぬくみ", 60, std_cue, true);
 }
+
+/// T-46 preview: `COOP_EVENTS_1`/`COOP_EVENTS_2` = events.jsonl text of two moments (step 1 and step 3 of a piece), written by the
+/// Python tests' fake run. `MC_POPUP_PREVIEW_DIR=... cargo test --release -- --ignored dump_coop_preview`.
+#[test]
+#[ignore]
+fn dump_coop_preview() {
+    let Ok(dir) = std::env::var("MC_POPUP_PREVIEW_DIR") else { return };
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, var) in [("coop_step1", "COOP_EVENTS_1"), ("coop_step3", "COOP_EVENTS_2")] {
+        let Ok(path) = std::env::var(var) else { continue };
+        let evs: Vec<String> = std::fs::read_to_string(path).unwrap().lines().map(|s| s.to_string()).collect();
+        crate::selfportrait::test_publish_events(&evs);
+        let mut w = StageWorld::new();
+        w.enable_rust_nukumi();
+        w.set_layout_on_for_test(true);
+        let buf = render(&mut w, "ぬくみ", 1..8, true);
+        let mut o = format!("P6\n{WIDTH} {HEIGHT}\n255\n").into_bytes();
+        o.extend_from_slice(&buf);
+        std::fs::write(format!("{dir}/{name}.ppm"), o).unwrap();
+    }
+}

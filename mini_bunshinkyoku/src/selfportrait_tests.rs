@@ -897,3 +897,133 @@ fn dump_kikaku_preview() {
     p.apply_event(&ev("end", "Mac", "kk1", None));
     std::fs::write(format!("{dir}/kikaku_preview.ppm"), ppm(p.image(), PANEL_W, PANEL_H)).unwrap();
 }
+
+// ------------------------------------------------------------------------------------------------ T-46 coop build (fmt=coop)
+
+fn ev_start_coop(who: &str, seg: &str) -> String {
+    format!(
+        "{{\"t\": \"start\", \"who\": \"{who}\", \"seg\": \"{seg}\", \"vb\": \"240 240\", \"subject\": \"Coop Build\", \"label_ja\": \"ふたりのものづくり\", \"label_en\": \"Mac & PC: build\", \"fmt\": \"coop\"}}"
+    )
+}
+
+fn ev_card(who: &str, seg: &str, text: &str) -> String {
+    format!("{{\"t\": \"line\", \"who\": \"{who}\", \"seg\": \"{seg}\", \"text\": \"{}\", \"card\": true}}", text.replace('"', "\\\""))
+}
+
+fn ev_reset(who: &str, seg: &str, card: bool, code: bool) -> String {
+    format!("{{\"t\": \"reset\", \"who\": \"{who}\", \"seg\": \"{seg}\", \"card\": {card}, \"code\": {code}}}")
+}
+
+#[test]
+fn coop_lines_go_to_one_side_only() {
+    let mut p = Panel::new();
+    assert_eq!(p.apply_event(&ev_start_coop("PC", "c1")), None);
+    assert!(p.text_mode && p.coop_mode);
+    let rows0 = p.rows.len();
+    assert_eq!(p.apply_event(&ev("line", "PC", "c1", Some("# JAB: Mac, that title is shouting"))), None);
+    assert_eq!(p.apply_event(&ev("line", "PC", "c1", Some("Ingredients:"))), None);
+    assert_eq!(p.rows.len(), rows0 + 2, "code lines land in the left column");
+    assert!(p.term_lines.is_empty(), "and not on the card");
+    assert_eq!(p.rows.last().unwrap().0, "Ingredients:");
+    assert_eq!(p.apply_event(&ev_card("PC", "c1", "# GOAL: a recipe for burnt toast")), None);
+    assert_eq!(p.apply_event(&ev_card("PC", "c1", ">> 1. a title")), None);
+    assert_eq!(p.term_lines.len(), 2, "card lines land on the centre card");
+    assert_eq!(p.rows.len(), rows0 + 2, "and not in the code column");
+    assert_eq!(p.term_lines[0].1, TermKind::Comment);
+    assert_eq!(p.term_lines[1].1, TermKind::Punch);
+    // the card text does not keep the old "await punch" state that text shows use
+    assert!(!p.await_punch);
+}
+
+#[test]
+fn coop_reset_clears_the_card_or_the_code_and_is_ignored_elsewhere() {
+    let mut p = Panel::new();
+    p.apply_event(&ev_start_coop("Mac", "c2"));
+    p.apply_event(&ev("line", "Mac", "c2", Some("line a")));
+    p.apply_event(&ev_card("Mac", "c2", "card a"));
+    p.apply_event(&ev_reset("Mac", "c2", false, true));
+    assert!(p.rows.is_empty() && p.term_lines.len() == 1);
+    p.apply_event(&ev("line", "Mac", "c2", Some("line b")));
+    p.apply_event(&ev_reset("Mac", "c2", true, false));
+    assert!(p.term_lines.is_empty() && p.rows.len() == 1);
+    // a reset of another seg does nothing
+    p.apply_event(&ev_card("Mac", "c2", "card b"));
+    p.apply_event(&ev_reset("Mac", "other", true, true));
+    assert_eq!(p.term_lines.len(), 1);
+    assert_eq!(p.rows.len(), 1);
+    // a plain text take ignores reset events
+    p.apply_event(&ev_start_text("PC", "t9", "PCが書いた占い", "a luck oracle, written by PC"));
+    p.apply_event(&ev("line", "PC", "t9", Some("# hello")));
+    p.apply_event(&ev_reset("PC", "t9", true, true));
+    assert_eq!(p.term_lines.len(), 1);
+}
+
+#[test]
+fn a_coop_card_line_or_code_line_that_trips_the_fuse_is_nice_boat_and_ends_the_take() {
+    for card in [true, false] {
+        let mut p = Panel::new();
+        p.apply_event(&ev_start_coop("Mac", "c3"));
+        p.apply_event(&ev("line", "Mac", "c3", Some("fine line")));
+        p.apply_event(&ev_card("Mac", "c3", "fine card"));
+        let bad = "see http://example.com for more";
+        let r = if card { p.apply_event(&ev_card("Mac", "c3", bad)) } else { p.apply_event(&ev("line", "Mac", "c3", Some(bad))) };
+        assert!(r.as_deref().is_some_and(|s| s.starts_with("selfportrait:")), "{r:?}");
+        assert_eq!(p.aborted_seg.as_deref(), Some("c3"), "the poller reads this to write blocked.jsonl");
+        assert!(p.term_lines.is_empty() && p.rows.is_empty() && !p.coop_mode, "everything of the take is dropped");
+        // later lines of the same take are ignored
+        assert_eq!(p.apply_event(&ev_card("Mac", "c3", "later")), None);
+        assert!(p.term_lines.is_empty());
+    }
+}
+
+#[test]
+fn the_blocked_file_names_the_take_and_never_the_text() {
+    let l = blocked_line("1764900000000-maru3-coop", "hard_ban:external_url");
+    assert_eq!(l, "{\"seg\": \"1764900000000-maru3-coop\", \"reason\": \"hard_ban:external_url\"}\n");
+    let l = blocked_line("a\"b\\c\nd", "x\"y");
+    assert!(!l.contains('\\') && l.matches('"').count() == 8 && l.ends_with("}\n"), "{l}");
+    let dir = std::env::temp_dir().join(format!("coop_blocked_{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("selfportrait")).unwrap();
+    append_blocked(&dir, "s1", "r1");
+    append_blocked(&dir, "s2", "r2");
+    let got = std::fs::read_to_string(dir.join("selfportrait").join("blocked.jsonl")).unwrap();
+    assert_eq!(got.lines().count(), 2);
+    assert!(got.contains("\"s2\""));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_coop_caption_fits_its_card_and_a_full_card_row_fits_the_card() {
+    // 193 px is the width of a slot caption (T-40); the kana label has to fit it.
+    assert!(crate::nukumi_outfit::text_width("ふたりのものづくり") <= 193, "{}", crate::nukumi_outfit::text_width("ふたりのものづくり"));
+    assert!(crate::nukumi_outfit::text_width("Mac & PC: build") <= 193);
+    // CARD_COLS (40) of digits / capitals (the widest ASCII, ~9 px) still fits inside the one full-width text card (382 - 16 px).
+    let inner = GALLERY_CARD_W * 2 + 8 - 16;
+    let digits = "0123456789".repeat(4);
+    assert!(crate::nukumi_outfit::text_width(&digits) <= inner, "{}", crate::nukumi_outfit::text_width(&digits));
+    // Whatever arrives, a coop card row is clipped to the card by pixel width (never spills into the next column).
+    let wide = "W".repeat(60);
+    let c = clip_to_width(&wide, inner);
+    assert!(crate::nukumi_outfit::text_width(&c) <= inner && !c.is_empty() && c.len() < 60, "{c}");
+    assert_eq!(clip_to_width("short", inner), "short");
+}
+
+#[test]
+fn the_coop_card_is_published_as_the_text_card_and_the_code_stays_in_the_left_column() {
+    let evs = vec![
+        ev_start_coop("PC", "c4"),
+        ev("line", "PC", "c4", Some("# JAB: Mac, sloppy")),
+        ev("line", "PC", "c4", Some("BURNT TOAST")),
+        ev_card("PC", "c4", "# GOAL: a recipe for burnt toast"),
+        ev_card("PC", "c4", "| BURNT TOAST"),
+    ];
+    let mut p = Panel::new();
+    for e in &evs {
+        p.apply_event(e);
+    }
+    let g = p.gallery_snap();
+    assert!(g.text.is_some(), "centre card exists");
+    assert!(g.mac.is_none() && g.pc.is_none());
+    assert_eq!(p.term_lines.len(), 2);
+    assert!(p.rows.iter().any(|(t, _)| t == "BURNT TOAST"));
+}
