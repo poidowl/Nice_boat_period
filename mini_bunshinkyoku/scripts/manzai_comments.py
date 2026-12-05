@@ -205,6 +205,21 @@ def extract_order(raw) -> str | None:
     return _extract_after(_ORDER_HEAD, raw)
 
 
+_TARGET_HEAD = re.compile(r"^(?:目標|もくひょう|ターゲット)(?:\s*[:、,\-]\s*|\s+)(\d{2})$")
+
+
+def extract_target(raw) -> int | None:
+    """「目標：57」「目標 40」→ 57 / 40（無理な足し算の目標の数。二桁の数字だけ。範囲は呼び出し側で見る）。
+    数字しか通さないので、ヒューズに当たる文字列が入り込む余地はない。"""
+    if not isinstance(raw, str):
+        return None
+    t = unicodedata.normalize("NFKC", re.sub(r"[\r\n\t]+", " ", raw)).strip()
+    if len(t) > MAX_RAW_CHARS:
+        return None
+    m = _TARGET_HEAD.match(t)
+    return int(m.group(1)) if m else None
+
+
 def extract_topic(raw) -> str | None:
     """「お題：回転寿司」「お題 コインランドリーでお願い」→ "回転寿司" / "コインランドリー"。
 

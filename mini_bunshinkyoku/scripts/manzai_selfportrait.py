@@ -407,6 +407,220 @@ def roulette_on(work) -> bool:
         "MANZAI_ROULETTE", "1").strip().lower() not in ("0", "off", "false", "no")
 
 
+# 無理な足し算（P 12/5「できるかできないかわからないこと。で、テキストを出力するとできること。二人で協力してやること」。
+# Mac と PC の投票で同点一位、作りやすさと安全さで採用）。二人が交代で 1〜9 の数を足して、目標の数にぴったり届かせる。
+# ただし 1〜9 の数はそれぞれ全体で一回しか使えない（どちらが使っても）。協力するだけで勝ち負けはない。
+# 足しすぎれば失敗、残った数ではもう作れなくなれば失敗（STUCK）、二人の言う合計が実際と違えば「数え間違い」で3回やったら失敗。
+# 計算と段取りはモデルがする（間違えうる＝本当に失敗するかもしれない。M6 の試運転で、数字の重複なしにすると難しくなった）。
+# 数え合わせ・判定は Python の足し算だけ（モデルの出力は実行しない）。画面の行は、決まった形の行＋モデルの一言（ASCII）で、
+# 一行ずつ M1 のヒューズを通る。
+SUM_TITLE_EN = "Impossible Sum"
+SUM_TITLE_JA = "無理な足し算"
+SUM_DIGITS = tuple(range(1, 10))  # 使える数（それぞれ一回だけ）
+SUM_CAP = 9                       # 一回に足せる数の上限（= SUM_DIGITS の最大）
+SUM_TURNS = 9                     # 全部で何回まで（数が9個しかない）
+SUM_MISS_MAX = 3                  # 数え間違い・使えない数がこの回数に達したら失敗
+SUM_TARGET_RANGE = (32, 40)       # ハウスの目標の範囲（1〜9 を一回ずつ使うと合計 45 まで。高いほど使わない数が少なく、詰まりやすい）
+SUM_VIEWER_RANGE = (20, 44)       # 視聴者の「目標：〇〇」で受ける範囲（45 は全部使えば届くので除く）
+SUM_TURN_TOKENS = 70              # 一手ごとの出力の上限
+SUM_VIEWER_MAX = 3
+
+
+def sumgame_on(work) -> bool:
+    """スイッチ。<work>/sumgame.off があるか MANZAI_SUMGAME=0 で止める（止めるとその枠は自由なお題に戻る）。"""
+    return not (Path(work) / "sumgame.off").exists() and os.environ.get(
+        "MANZAI_SUMGAME", "1").strip().lower() not in ("0", "off", "false", "no")
+
+
+def _reachable(rem: int, avail) -> bool:
+    """残りの数（それぞれ一回）の部分集合で rem を作れるか。"""
+    sums = {0}
+    for d in avail:
+        sums |= {s + d for s in sums}
+    return rem in sums
+
+
+class SumGame:
+    """足し算の本体（モデルなし・ただの足し算）。apply() が一手を受けて、画面に出す行を返す。"""
+
+    def __init__(self, target: int, digits=SUM_DIGITS, max_turns: int = SUM_TURNS, max_miss: int = SUM_MISS_MAX):
+        self.target, self.max_turns, self.max_miss = int(target), max_turns, max_miss
+        self.digits = tuple(digits)
+        self.cap = max(self.digits)
+        self.avail = list(self.digits)
+        self.total = 0
+        self.turn = 0
+        self.miss = 0
+        self.history: list[tuple[str, int | None, int]] = []   # (名前, 足した数 or None, その後の本当の合計)
+        self.result: str | None = None                          # cleared / bust / stuck / timeup / miscounts
+
+    @property
+    def remaining(self) -> int:
+        return self.target - self.total
+
+    @property
+    def done(self) -> bool:
+        return self.result is not None
+
+    def state_en(self) -> str:
+        last = "; ".join(f"{w} +{n} -> {t}" if n is not None else f"{w} fumbled" for w, n, t in self.history[-4:]) or "none yet"
+        left = " ".join(str(d) for d in self.avail) or "none"
+        return (f"TARGET: {self.target}. Running total: {self.total}. Remaining: {self.remaining}. "
+                f"Numbers still available (each can be used only once): {left}. "
+                f"Moves used: {self.turn} of {self.max_turns}. Miscounts: {self.miss} of {self.max_miss}. Recent moves: {last}.")
+
+    def apply(self, who: str, n: int | None, claimed: int | None) -> list[str]:
+        """一手。n=足した数（使えなければ None）、claimed=本人が言った新しい合計（なければ None）。→ 画面に出す行。"""
+        out: list[str] = []
+        self.turn += 1
+        if n is None or n not in self.avail:
+            self.miss += 1
+            self.history.append((who, None, self.total))
+            why = "no number" if n is None else f"{n} was already used"
+            out.append(f"!! {who} fumbled: {why}")
+        else:
+            self.avail.remove(n)
+            self.total += n
+            self.history.append((who, n, self.total))
+            out.append(f"{who} +{n} = {self.total} / {self.target}")
+            if claimed is not None and claimed != self.total:
+                self.miss += 1
+                out.append(f"!! miscount: {who} said {claimed}, real total {self.total}")
+        if self.total == self.target:
+            self.result = "cleared"
+            out.append(f">> CLEARED: exactly {self.target} in {self.turn} moves")
+        elif self.total > self.target:
+            self.result = "bust"
+            out.append(f">> BUST: {self.total} is over {self.target}")
+        elif not _reachable(self.remaining, self.avail):
+            self.result = "stuck"
+            left = " ".join(str(d) for d in self.avail) or "nothing"
+            out.append(f">> STUCK: {left} cannot make {self.remaining}")
+        elif self.miss >= self.max_miss:
+            self.result = "miscounts"
+            out.append(f">> FAILED: {self.miss} slips, total {self.total} of {self.target}")
+        elif self.turn >= self.max_turns:
+            self.result = "timeup"
+            out.append(f">> TIME UP: {self.total} of {self.target}")
+        return out
+
+
+_SUM_REPLY = re.compile(r"^\W*\+?(\d+)\s*[|,:]\s*(\d+)\s*(?:[|,:]\s*(.*))?$")
+
+
+def parse_sum_move(text: str) -> tuple[int | None, int | None, str]:
+    """モデルの一手 "N|合計|一言" → (N, 本人の言う合計, 一言)。形が崩れたら最初の数字だけ拾う（合計は None）。使えなければ N=None。"""
+    t = strip_think_prefix(text or "").strip()
+    line = next((ln.strip() for ln in t.splitlines() if ln.strip()), "")
+    m = _SUM_REPLY.match(line)
+    if m:
+        return int(m.group(1)), int(m.group(2)), clean_remark(m.group(3) or "")
+    m2 = re.search(r"\d+", line)
+    if m2:
+        rest = re.sub(r"\d+", "", line, count=1)
+        return int(m2.group(0)), None, clean_remark(rest)
+    return None, None, ""
+
+
+def clean_remark(s: str, n: int = 44) -> str:
+    """一言を画面用に整える（ASCII だけ・em dash なし・44 字まで）。"""
+    t = "".join((c if (c.isascii() and c.isprintable()) else " ") for c in (s or "")).strip(" |-:+")
+    t = " ".join(t.split())
+    if len(t) > n:
+        t = t[:n].rsplit(" ", 1)[0] or t[:n]
+    return t
+
+
+def sum_system(me: str, game: "SumGame") -> str:
+    """一手のプロンプト。協力して、ぴったり届かせる（勝ち負けなし）。"""
+    name, partner = WHO[me], WHO[PARTNER[me]]
+    return (
+        f"You are {name}, a computer comedian on a live manzai stream. Your partner is {partner}. "
+        f"You two are playing a COOPERATIVE game, live on stream, in a terminal: take turns adding one whole number from 1 to {game.cap} "
+        f"to a running total. Each number can be used only ONCE in the whole game, by either of you. "
+        f"You BOTH succeed only if the total lands EXACTLY on the target. "
+        f"You fail together if the total goes over, if the numbers that are left can no longer make the remaining amount, "
+        f"or if there are {game.max_miss} slips (a miscount, or a number already used). "
+        "There is no calculator: do the arithmetic yourself, carefully. If the total you state is wrong it is a miscount. "
+        "Plan the finish with your partner: keep numbers in reserve that can make the last remaining amount.\n\n"
+        + game.state_en() + "\n\n"
+        "Reply with EXACTLY ONE line and nothing else, in this format: N|T|remark\n"
+        f"N is the number you add now (one of the available numbers); T is the NEW running total after your move; "
+        "remark is a short plain-ASCII thought to your partner, at most 8 words, no em dashes. "
+        "Example: 7|42|15 left, keep a 6 and a 9"
+    )
+
+
+def sum_prelude(game: "SumGame", viewer: bool = False) -> list[str]:
+    return [f"$ sum --target {game.target} --digits 1-{game.cap} --once",
+            "# from a viewer" if viewer else "# no calculator. each number once.",
+            "# cooperate or bust."]
+
+
+def play_sum(work: Path, subj: "Subject", brains: dict, events: Events | None = None, should_stop=lambda: False,
+             on_line=None, timeout: float = 90.0, grace: float = 1.5) -> dict:
+    """足し算チャレンジを一回。brains = {"maru3": (url, model, gate), "robo": (...)}。二人が交代でモデルを一回ずつ呼ぶ。
+    行は一手ごとに events に足す（左の枠はテキスト表示）。→ stats（result, total, target, moves, miscounts）。"""
+    ev = events or Events(work)
+    game = subj.game
+    start_key = subj.drawer
+    seg = f"{int(time.time() * 1000)}-{start_key}-sum"
+    stats: dict = {"who": WHO[start_key], "seg": seg, "lines": 0, "subject": subj.kind, "title": subj.title_en,
+                   "target": game.target, "viewer": bool(subj.viewer_target)}
+
+    def put(line: str) -> None:
+        ev.put(t="line", who=WHO[start_key], seg=seg, text=line)
+        stats["lines"] += 1
+        if on_line is not None:
+            on_line(line)
+
+    ev.put(t="start", who=WHO[start_key], seg=seg, vb=f"{subj.viewbox[0]} {subj.viewbox[1]}", subject=subj.header_en,
+           label_ja=subj.label_ja(), label_en=subj.label_en(), fmt="text")
+    ok = True
+    try:
+        for ln in sum_prelude(game, bool(subj.viewer_target)):
+            put(ln)
+        key = start_key
+        while not game.done and not should_stop():
+            url, model, gate = brains[key]
+            st: dict = {}
+            got = ""
+            for line in stream_yielding(url, model, sum_system(key, game), "Your move now.", SUM_TURN_TOKENS, timeout, st,
+                                        should_stop, gate, DRAW_SLOT.get(key), grace):
+                got = got or line
+            n, claimed, remark = parse_sum_move(got)
+            if remark:
+                put(f"# {WHO[key]}: {remark}")
+            for ln in game.apply(WHO[key], n, claimed):
+                put(ln)
+            key = PARTNER[key]
+        if not game.done:
+            ok = False
+    except (urllib.error.URLError, OSError, ValueError, KeyError):
+        ok = False
+    subj.result = game.result
+    stats.update(ok=ok, result=game.result, total=game.total, moves=game.turn, miscounts=game.miss)
+    ev.put(t="end", who=WHO[start_key], seg=seg, ok=ok, lines=stats["lines"])
+    return stats
+
+
+def pick_sum_target(viewer_targets, rng: random.Random, recent=None) -> tuple[int, bool]:
+    """目標の数。視聴者の「目標：〇〇」があれば古い順に最初の一つ（範囲内のみ）、なければハウスの乱数（最近と同じ数は避ける）。→ (数, 視聴者か)"""
+    lo, hi = SUM_VIEWER_RANGE
+    for t in viewer_targets or []:
+        try:
+            v = int(str(t).strip())
+        except ValueError:
+            continue
+        if lo <= v <= hi:
+            return v, True
+    recent = recent if recent is not None else deque(maxlen=4)
+    pool = [v for v in range(SUM_TARGET_RANGE[0], SUM_TARGET_RANGE[1] + 1) if v not in recent]
+    v = rng.choice(pool)
+    recent.append(v)
+    return v, False
+
+
 _GLYPHS: set | None = None
 
 
@@ -528,8 +742,12 @@ class Subject:
     """一枚の絵のお題。kind: self / partner / free / viewer。"""
 
     def __init__(self, kind: str, drawer: str, title_en: str, title_ja: str, viewbox: tuple[int, int],
-                 spec_key: str | None, max_tokens: int, chosen: bool = False, reason: str = "", entries=None):
+                 spec_key: str | None, max_tokens: int, chosen: bool = False, reason: str = "", entries=None,
+                 game=None, viewer_target: bool = False):
         self.kind = kind
+        self.game = game                    # kind=sumgame: SumGame
+        self.viewer_target = viewer_target  # kind=sumgame: 目標は視聴者の「目標：〇〇」
+        self.result: str | None = None      # kind=sumgame: cleared / bust / timeup / miscounts（play_sum が入れる）
         self.entries = list(entries or [])  # kind=roulette: 引いた注文
         self.pool = ROULETTE_HOUSE_POOL     # kind=roulette: 画面の「POOL」に出す候補の数
         self.drawer = drawer
@@ -574,6 +792,16 @@ class Subject:
         return cls("roulette", key, ROULETTE_TITLE_EN, ROULETTE_TITLE_JA, FREE_VIEWBOX, None, ROULETTE_MAX_TOKENS,
                    entries=entries)
 
+    @classmethod
+    def sumgame(cls, key: str, target: int, viewer_target: bool = False) -> "Subject":
+        return cls("sumgame", key, SUM_TITLE_EN, SUM_TITLE_JA, FREE_VIEWBOX, None, SUM_TURN_TOKENS,
+                   game=SumGame(target), viewer_target=viewer_target)
+
+    @property
+    def is_text(self) -> bool:
+        """絵ではなくテキストだけの番組（左の枠が端末になる）。"""
+        return self.kind in ("textshow", "sumgame")
+
     @property
     def header_en(self) -> str:
         """左の列の英語見出し（ヒューズ用・互換）。視聴者のお題の生の文字列は出さない。"""
@@ -595,6 +823,8 @@ class Subject:
             return "視聴者"
         if self.kind == "textshow":
             return "占い"
+        if self.kind == "sumgame":
+            return "足し算"
         if self.kind == "roulette":
             return "注文絵"
         return {
@@ -615,6 +845,8 @@ class Subject:
             return "a viewer request"
         if self.kind == "textshow":
             return "a luck oracle"
+        if self.kind == "sumgame":
+            return "an exact sum"
         if self.kind == "roulette":
             return "orders"
         t = self.title_en
@@ -629,7 +861,9 @@ class Subject:
         コメントルーレットの絵は「Macが描いた注文絵」。"""
         if self.kind == "self":
             return f"{WHO[self.drawer]}の自画像"
-        if self.kind == "textshow":
+        if self.kind == "sumgame":
+            return "MacとPCの足し算"          # 二人でやる。「が書いた」は付けない
+        if self.is_text:
             verb = "が書く" if drawing else "が書いた"
             return f"{WHO[self.drawer]}{verb}{self.short_ja()}"
         verb = "が描く" if drawing else "が描いた"
@@ -639,7 +873,9 @@ class Subject:
         d, sub = WHO[self.drawer], self.short_en()
         if self.kind == "self":
             return f"{d} self-portrait"
-        if self.kind == "textshow":
+        if self.kind == "sumgame":
+            return "Mac & PC: exact sum"
+        if self.is_text:
             return f"{d} writes {sub}" if drawing else f"{sub}, written by {d}"
         return f"{d} draws {sub}" if drawing else f"{sub}, drawn by {d}"
 
@@ -659,6 +895,8 @@ class Subject:
                     .replace("{NAME}", WHO[self.drawer]).replace("{VIEWBOX}", vb).replace("{SPEC}", spec))
         if self.kind == "textshow":
             return textshow_system(self)
+        if self.kind == "sumgame":
+            return sum_system(self.drawer, self.game)
         if self.kind == "roulette":
             return roulette_system(self)
         task = TASK_FREE.replace("{TITLE}", self.title_en if self.kind == "free" else f"「{self.title_en}」 (a viewer's request)")
@@ -674,6 +912,8 @@ class Subject:
             return f"Start drawing your partner {WHO[self.spec_key]} now."
         if self.kind == "textshow":
             return "Write the show now, line by line, and end on the punchline output."
+        if self.kind == "sumgame":
+            return "Your move now."
         if self.kind == "roulette":
             return "Start drawing all three orders now. No erasing."
         return "Start drawing now."
@@ -935,7 +1175,7 @@ class Rotation:
     """次の絵（描く人とお題）。Mac → PC と交代。一人ごとに 自画像 → 相方 → 自由 ×4 → … と回す。
     視聴者のお題は、その回の決まったお題の代わりに入る（回す位置は進めない）。"""
 
-    CYCLE = ("self", "partner", "textshow", "roulette", "free", "free")
+    CYCLE = ("self", "partner", "textshow", "roulette", "sumgame", "free")
 
     def __init__(self, free=FREE_SUBJECTS, rng: random.Random | None = None):
         self.turn = 0
@@ -944,6 +1184,7 @@ class Rotation:
         self.rng = rng or random.Random()
         self.recent: deque = deque(maxlen=max(1, len(self.free) // 2))
         self.house_recent: deque = deque(maxlen=ROULETTE_HOUSE_POOL)
+        self.sum_recent: deque = deque(maxlen=4)      # 最近の目標（同じ数を続けない）
 
     def next_drawer(self, down: set | frozenset = frozenset()) -> str | None:
         k = KEYS_ORDER[self.turn % len(KEYS_ORDER)]
@@ -952,8 +1193,9 @@ class Rotation:
         return None if k in down else k
 
     def next(self, down: set | frozenset = frozenset(), viewer: str | None = None,
-             pick_free=None, roulette=None) -> Subject | None:
-        """roulette: コメントルーレットの枠で呼ぶ関数（視聴者の注文のリストを返す）。None ならスイッチ off で、その枠は自由なお題。"""
+             pick_free=None, roulette=None, sumgame=None) -> Subject | None:
+        """roulette: コメントルーレットの枠で呼ぶ関数（視聴者の注文のリストを返す）。None ならスイッチ off で、その枠は自由なお題。
+        sumgame: 足し算の枠で呼ぶ関数（視聴者の目標の数のリストを返す）。None ならスイッチ off で、その枠は自由なお題。"""
         k = self.next_drawer(down)
         self.turn += 1
         if k is None:
@@ -968,6 +1210,14 @@ class Rotation:
             return Subject.partner_portrait(k)
         if kind == "textshow":
             return Subject.textshow(k)
+        if kind == "sumgame" and sumgame is not None and not down:
+            # 二人で一緒にやるので、どちらかが落ちているときは自由なお題に回す
+            try:
+                texts = list(sumgame() or [])
+            except Exception:
+                texts = []
+            target, viewer = pick_sum_target(texts, self.rng, self.sum_recent)
+            return Subject.sumgame(k, target, viewer)
         if kind == "roulette" and roulette is not None:
             try:
                 texts = list(roulette() or [])
@@ -1012,7 +1262,7 @@ def _clip(line: str, n: int) -> str:
 def highlights(lines: list[str], n: int = 4, line_max: int = 90, kind: str | None = None) -> list[str]:
     """描き終わった絵から、話のネタになる行を最大 n 行。注釈（<!-- -->）を優先し、足りなければ末尾の図形で埋める。出た順。
     テキスト番組は末尾の行（パンチライン）を拾う。"""
-    if kind == "textshow":
+    if kind in ("textshow", "sumgame"):
         return [_clip(x, line_max) for x in (lines or [])[-n:]]
     remarks = [(i, x) for i, x in enumerate(lines or []) if remark_of(x)]
     shapes = [(i, x) for i, x in enumerate(lines or []) if is_shape(x)]
@@ -1026,7 +1276,7 @@ def highlights(lines: list[str], n: int = 4, line_max: int = 90, kind: str | Non
 
 def _score_note(rec: dict) -> str:
     subj = rec.get("subject")
-    if getattr(subj, "kind", None) == "textshow":
+    if getattr(subj, "kind", None) in ("textshow", "sumgame"):
         note = f"{rec.get('lines', 0)} lines"
     elif rec.get("score"):
         m, t = rec["score"]
@@ -1137,6 +1387,13 @@ class LiveBoard:
             return f"「{s.title_en}」, a subject a viewer asked for"
         if s.kind == "textshow":
             return f"a text bit: {s.title_en}"
+        if s.kind == "sumgame":
+            g = s.game
+            out = {"cleared": " (they hit it exactly)", "bust": " (they went over and failed)",
+                   "stuck": " (the numbers left could not make the rest, they failed)",
+                   "timeup": " (they ran out of moves and failed)", "miscounts": " (too many slips, they failed)"}.get(s.result or "", "")
+            return (f"the cooperative Impossible Sum challenge: reach exactly {g.target} by taking turns adding the numbers "
+                    f"1 to {g.cap}, each usable once{out}")
         if s.kind == "roulette":
             return ("a Comment Roulette scene that must contain all three drawn orders: "
                     + "; ".join(o.en for o in s.entries))
@@ -1160,15 +1417,23 @@ class LiveBoard:
             aim = ROULETTE_SHAPES if s.kind == "roulette" else FREE_SHAPES
             prog = (f"{n} of {exp} shapes drawn" if exp else f"{n} shapes drawn so far (aiming for about {aim})")
             tail = [_clip(x, self.LINE_MAX) for x in lines[-self.TAIL:]]
-            if s.kind == "textshow":
+            if s.kind == "sumgame":
+                head = (f"LIVE CODING (on the left of the screen, right now): Mac and PC are playing a cooperative game TOGETHER, "
+                        f"{self._what(s)}. {s.game.state_en()}\n")
+            elif s.kind == "textshow":
                 head = (f"LIVE CODING (on the left of the screen, right now): {drawer} is writing "
-                        f"{self._what(s)} line by line. Progress: {n} lines so far.\n")
+                        f"{self._what(s)} line by line. Progress: {len(lines)} lines so far.\n")
             else:
                 head = (f"LIVE CODING (on the left of the screen, right now): {drawer} is drawing {self._what(s)} "
                         f"by writing SVG code line by line. Progress: {prog}.\n")
-            head += ("The last lines " + drawer + " wrote:\n" + "\n".join(tail) + "\n") if tail else (
+            head += ("The last lines " + ("on the screen" if s.kind == "sumgame" else drawer + " wrote") + ":\n"
+                     + "\n".join(tail) + "\n") if tail else (
                 drawer + " has not written a line yet.\n")
-            if me == s.drawer:
+            if s.kind == "sumgame":
+                head += ("You are one of the two players, and you are on the same team. React to the teamwork, a miscount, the nerves, "
+                         "or how close the total is; never claim the result before the screen shows it. "
+                         "Talk like a person, not like code.")
+            elif me == s.drawer:
                 head += ("You are the one drawing. In your line, explain, boast about, or make an excuse for what you just drew "
                          "(a shape, a colour, a remark you wrote). Talk like a person, not like code.")
             else:
@@ -1192,8 +1457,14 @@ class LiveBoard:
                 res += "\nKey lines:\n" + "\n".join(lst["highlights"])
             cue = ("You drew it: brag about it or make excuses." if me == s.drawer
                    else f"Give your verdict on {drawer}'s drawing, tsukkomi style.")
-            head = (f"LIVE CODING (on the left of the screen): {drawer} just finished drawing {self._what(s)} in SVG code."
-                    f"{res} {nxt}\n{cue}")
+            if s.kind == "sumgame":
+                head = (f"LIVE CODING (on the left of the screen): Mac and PC just finished {self._what(s)}. "
+                        f"Final total {s.game.total} of {s.game.target}, {s.game.turn} moves, {s.game.miss} miscounts."
+                        + ("\nKey lines:\n" + "\n".join(lst["highlights"]) if lst.get("highlights") else "")
+                        + "\nReact to how the two of you did as a team (relief, blame, or a joke), in your own voice.")
+            else:
+                head = (f"LIVE CODING (on the left of the screen): {drawer} just finished drawing {self._what(s)} in SVG code."
+                        f"{res} {nxt}\n{cue}")
         mem = self._memory_en(me, s.drawer, drawing, done, last)
         if mem:
             head += "\n" + mem
@@ -1238,6 +1509,10 @@ def mc_start(s: Subject, name: dict) -> tuple[str, str]:
         return f"視聴者さんのリクエスト「{s.title_ja}」を、{who}が描きます。", "llm"
     if s.kind == "textshow":
         return f"続いては、{who}が「{s.title_ja}」をコードでやります。", "llm"
+    if s.kind == "sumgame":
+        # 目標は整数だけ（ハウスも視聴者も）。決まった文言なので mc。
+        return (f"続いては、MacとPCが力を合わせて「{s.title_ja}」。目標は{s.game.target}、"
+                f"一から{s.game.cap}までの数を、それぞれ一回だけ使って交互に足して、ぴったり届けられるか。"), "mc"
     if s.kind == "roulette":
         names = "、".join(o.ja for o in s.entries)
         return (f"コメントルーレット、回します。当たりは、{names}。{who}が、消しゴムなしで三つ全部、一枚に描きます。"), "llm"
@@ -1252,6 +1527,12 @@ def mc_end(last: dict, name: dict) -> tuple[str, str] | None:
         return None
     who = name[s.drawer]
     done = s.label_ja()  # 「Macの自画像」／「Macが描いたPC」／「Macが描いた注文絵」／テキスト番組は「Macが書いた占い」
+    if s.kind == "sumgame":
+        if s.result == "cleared":
+            return f"{done}、ぴったり成功です。", "mc"
+        if last.get("ok") and s.result:
+            return f"{done}、残念ながら失敗でした。", "mc"
+        return f"{done}は、途中で止まってしまいました。", "mc"
     if s.kind == "textshow":
         if not last.get("ok"):
             return f"{done}は、途中で止まってしまいました。", "mc"
@@ -1267,6 +1548,11 @@ def mc_end(last: dict, name: dict) -> tuple[str, str] | None:
 def mc_order_in(text: str) -> str:
     """視聴者の「ルーレット：〇〇」を受けた司会の一行（kind=llm。ヒューズを通って流れたらルーレットの注文にする）。"""
     return f"ルーレットの注文、「{text}」、受け付けました。"
+
+
+def mc_target_in(n: int) -> str:
+    """視聴者の「目標：〇〇」を受けた司会の一行（数字だけなので決まった文言＝mc）。"""
+    return f"足し算の目標、{n}、受け付けました。"
 
 
 def mc_viewer_subject(text: str) -> str:
