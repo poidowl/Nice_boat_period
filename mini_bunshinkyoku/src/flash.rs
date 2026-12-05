@@ -67,6 +67,80 @@ pub fn english_line(raw: &str) -> Option<String> {
     Some(out)
 }
 
+/// Length-matched beep cover: `B` + `E` repeated + `P`. Letter count 1 or 2 still becomes `BEP`.
+/// `fridge` (6) → `BEEEEP`.
+pub fn beep_token(letter_count: usize) -> String {
+    let n = letter_count.max(3);
+    let mut s = String::from("B");
+    s.extend(std::iter::repeat('E').take(n.saturating_sub(2)));
+    s.push('P');
+    s
+}
+
+fn is_beep_skip_word(w: &str) -> bool {
+    w.eq_ignore_ascii_case("pc") || w.eq_ignore_ascii_case("mac")
+}
+
+fn letters_only(w: &str) -> String {
+    w.chars().filter(|c| c.is_ascii_alphabetic()).collect()
+}
+
+/// Overwrite the first consecutive span of `mapped` English words in `english` with B+E…+P tokens
+/// of the same letter count (minimum 3). Punctuation is kept. `None` when nothing hits.
+/// `PC` / `Mac` are never overwritten. Apply this before `english_line` (mild mask).
+pub fn apply_beep_mask(english: &str, mapped: &str) -> Option<String> {
+    let needles: Vec<String> = mapped
+        .split(|c: char| !c.is_ascii_alphabetic() && c != '\'')
+        .filter(|w| !w.is_empty() && !is_beep_skip_word(w))
+        .map(|w| w.to_string())
+        .collect();
+    if needles.is_empty() || english.trim().is_empty() || needles.len() > 6 {
+        return None;
+    }
+    // tokenize: each run of letters/apostrophes is a word, everything else is kept as-is
+    let mut parts: Vec<(bool, String)> = Vec::new();
+    let mut word = String::new();
+    for c in english.chars() {
+        if c.is_ascii_alphabetic() || c == '\'' {
+            word.push(c);
+            continue;
+        }
+        if !word.is_empty() {
+            parts.push((true, std::mem::take(&mut word)));
+        }
+        if let Some((false, last)) = parts.last_mut() {
+            last.push(c);
+        } else {
+            parts.push((false, c.to_string()));
+        }
+    }
+    if !word.is_empty() {
+        parts.push((true, word));
+    }
+    let words: Vec<usize> = parts.iter().enumerate().filter(|(_, (is_w, _))| *is_w).map(|(i, _)| i).collect();
+    if words.len() < needles.len() {
+        return None;
+    }
+    let mut hit_at: Option<usize> = None;
+    for start in 0..=words.len() - needles.len() {
+        let ok = needles.iter().enumerate().all(|(j, n)| {
+            parts[words[start + j]].1.eq_ignore_ascii_case(n)
+                || letters_only(&parts[words[start + j]].1).eq_ignore_ascii_case(&letters_only(n))
+        });
+        if ok {
+            hit_at = Some(start);
+            break;
+        }
+    }
+    let start = hit_at?;
+    for (j, _) in needles.iter().enumerate() {
+        let idx = words[start + j];
+        let letters = letters_only(&parts[idx].1).chars().count();
+        parts[idx].1 = beep_token(letters);
+    }
+    Some(parts.into_iter().map(|(_, t)| t).collect())
+}
+
 /// How long the small "pop" card of a word stays up before the full-size card (kai `fcap.js`: scale .9 → 1 in 1/9 s).
 pub const EN_POP_MS: u32 = 66;
 
@@ -496,6 +570,41 @@ mod tests {
         assert_eq!(mask_mild_word("bitch"), "b**ch");
         assert_eq!(mask_mild_word("fag"), "f*g");
         assert_eq!(mask_mild_word("ab"), "ab");
+    }
+
+    #[test]
+    fn beep_token_matches_letter_count_and_floors_at_bep() {
+        assert_eq!(beep_token(6), "BEEEEP"); // fridge
+        assert_eq!(beep_token(4), "BEEP");
+        assert_eq!(beep_token(3), "BEP");
+        assert_eq!(beep_token(2), "BEP");
+        assert_eq!(beep_token(1), "BEP");
+        assert_eq!(beep_token(0), "BEP");
+        assert_eq!(beep_token(8), "BEEEEEEP");
+    }
+
+    #[test]
+    fn apply_beep_mask_overwrites_the_mapped_span_and_keeps_punctuation() {
+        assert_eq!(
+            apply_beep_mask("That is a fridge, not a hat.", "fridge").as_deref(),
+            Some("That is a BEEEEP, not a hat.")
+        );
+        assert_eq!(
+            apply_beep_mask("My side hustle is a calculator.", "side hustle").as_deref(),
+            Some("My BEEP BEEEEP is a calculator.")
+        );
+        assert_eq!(apply_beep_mask("Kill count is up", "Kill").as_deref(), Some("BEEP count is up"));
+        assert_eq!(apply_beep_mask("See you, Mac.", "Mac"), None);
+        assert_eq!(apply_beep_mask("See you, Mac.", "you").as_deref(), Some("See BEP, Mac."));
+        assert_eq!(apply_beep_mask("What the fuck, Mac", "nope"), None);
+        assert_eq!(apply_beep_mask("A fridge sings.", ""), None);
+        // mild mask still applies to other words after the beep overwrite
+        let masked = apply_beep_mask("What the fuck fridge, Mac", "fridge").unwrap();
+        assert_eq!(english_line(&masked).as_deref(), Some("What the f**k BEEEEP, Mac"));
+        // flash plan keeps the same word count as the unmasked line
+        let raw = "That is a fridge, not a hat.";
+        let covered = apply_beep_mask(raw, "fridge").unwrap();
+        assert_eq!(en_words(&covered).len(), en_words(raw).len());
     }
 
     #[test]
