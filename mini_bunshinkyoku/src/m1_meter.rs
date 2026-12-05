@@ -912,9 +912,9 @@ mod tests {
 
     #[test]
     fn build_stamp_sits_under_the_youtube_watermark_clear_of_the_outfit_caption() {
-        // Outfit caption now sits under the clock; the stamp stays in the bottom-right
-        // watermark corner and must not climb into the top blind zone or the caption.
-        assert!(crate::nukumi_outfit::LABEL_Y + crate::nukumi_outfit::LABEL_BAND_H < 80);
+        // Outfit caption sits just above ぬくみ; the stamp stays in the bottom-right
+        // watermark corner and must not climb into the caption.
+        assert!(crate::nukumi_outfit::LABEL_Y + crate::nukumi_outfit::LABEL_BAND_H <= crate::rust_nukumi::BOX_Y);
         assert!(STAMP_Y > crate::nukumi_outfit::LABEL_Y + crate::nukumi_outfit::LABEL_BAND_H);
 
         let before = blank();
@@ -925,6 +925,7 @@ mod tests {
             crate::rust_nukumi::BOX_X,
             crate::rust_nukumi::BOX_Y,
             "ギンガムチェック",
+            "Gingham",
         )
         .unwrap();
         let after_caption = buf.clone();

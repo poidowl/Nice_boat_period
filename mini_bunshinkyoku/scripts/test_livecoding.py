@@ -66,6 +66,72 @@ class RotationTest(unittest.TestCase):
         self.assertEqual(r.next(down={"maru3"}).drawer, "robo")
         self.assertIsNone(r.next(down={"maru3", "robo"}))
 
+    def test_pick_free_uses_the_model_choice_and_falls_back_on_garbage_or_repeats(self):
+        r = sp.Rotation(rng=__import__("random").Random(1))
+        # skip self+partner for both drawers
+        for _ in range(4):
+            r.next()
+        s = r.next(pick_free=lambda k, rec: ("a sunflower", "ひまわり", "yellow is nice"))
+        self.assertEqual((s.kind, s.drawer, s.title_en, s.title_ja), ("free", "maru3", "a sunflower", "ひまわり"))
+        self.assertTrue(s.chosen)
+        self.assertEqual(s.reason, "yellow is nice")
+        self.assertEqual(s.label_ja(), "Macが描いたひまわり")
+        self.assertEqual(s.label_en(), "sunflower, drawn by Mac")
+        t, k = sp.mc_start(s, {"maru3": "Mac", "robo": "PC"})
+        self.assertEqual(k, "llm", "model-chosen titles must go through the fuse")
+        self.assertIn("ひまわり", t)
+        # a repeat of the just-chosen subject falls back to the catalog
+        s2 = r.next(pick_free=lambda k, rec: ("a sunflower", "ひまわり"))
+        self.assertEqual(s2.drawer, "robo")
+        self.assertFalse(s2.chosen)
+        self.assertNotEqual((s2.title_en, s2.title_ja), ("a sunflower", "ひまわり"))
+        self.assertIn((s2.title_en, s2.title_ja), sp.FREE_SUBJECTS)
+        # garbage / missing chat → fallback, cycle still free
+        s3 = r.next(pick_free=lambda k, rec: None)
+        self.assertFalse(s3.chosen)
+        self.assertIn((s3.title_en, s3.title_ja), sp.FREE_SUBJECTS)
+        def boom(k, rec):
+            raise RuntimeError("down")
+        s4 = r.next(pick_free=boom)
+        self.assertFalse(s4.chosen)
+        # viewer still wins and does not call pick_free
+        called = []
+        s5 = r.next(viewer="回転寿司", pick_free=lambda k, rec: called.append(1) or ("a cat face", "ネコの顔"))
+        self.assertEqual(s5.kind, "viewer")
+        self.assertEqual(called, [])
+        # self/partner still ignore pick_free once the cycle wraps
+        r2 = sp.Rotation(rng=__import__("random").Random(1))
+        first = r2.next(pick_free=lambda k, rec: ("a rocket", "ロケット"))
+        self.assertEqual(first.kind, "self")
+        self.assertFalse(first.chosen)
+
+    def test_parse_choice_accepts_json_and_rejects_junk(self):
+        self.assertEqual(
+            sp.parse_choice('{"ja":"とけい","en":"alarm clock","reason":"I know the time."}'),
+            ("alarm clock", "とけい", "I know the time."),
+        )
+        self.assertEqual(
+            sp.parse_choice('```json\n{"ja":"ペンギン","en":"a penguin"}\n```'),
+            ("a penguin", "ペンギン", ""),
+        )
+        self.assertIsNone(sp.parse_choice("sure, a duck"))
+        self.assertIsNone(sp.parse_choice('{"ja":"自画像","en":"self-portrait"}'))
+        self.assertIsNone(sp.parse_choice('{"ja":"相方のPC","en":"portrait of PC"}'))
+        self.assertIsNone(sp.parse_choice('{"ja":"あ","en":"x"}'), "en too short")
+        self.assertTrue(sp.choice_is_recent("an alarm clock", "目覚まし", [("alarm clock", "とけい")]))
+        self.assertTrue(sp.choice_is_recent("flying fish", "とびうお", [("a flying fish", "とびうお")]))
+        self.assertFalse(sp.choice_is_recent("a rocket", "ロケット", [("alarm clock", "とけい")]))
+        prompt = sp.choose_system("maru3", [("alarm clock", "とけい")], "a self-portrait of Mac", "a rubber duck")
+        self.assertIn("240x240", prompt)
+        self.assertIn("You are Mac", prompt)
+        self.assertIn("Do not repeat these recent subjects: alarm clock / とけい", prompt)
+        self.assertNotIn("http://", prompt)
+        for w in FORBIDDEN_ON_AIR:
+            self.assertNotIn(w, prompt)
+        # catalog free announce stays kind=mc
+        t, k = sp.mc_start(sp.Subject.free("robo", "a penguin", "ペンギン"), {"maru3": "Mac", "robo": "PC"})
+        self.assertEqual(k, "mc")
+
 
 class SubjectPromptTest(unittest.TestCase):
     def test_prompts(self):
@@ -151,12 +217,111 @@ class LiveBoardTest(unittest.TestCase):
         self.assertEqual(k, "llm", "viewer text on air goes through the fuse")
         self.assertIn("回転寿司", t)
         t, _ = sp.mc_end({"subject": sp.Subject.self_portrait("robo"), "shapes": 38, "score": (30, 38), "ok": True}, names)
+        self.assertTrue(t.startswith("PCが描いたPCが描き上がりました。"), t)
         self.assertIn("38個中30個", t)
+        t, _ = sp.mc_end({"subject": sp.Subject.partner_portrait("maru3"), "shapes": 38, "score": (38, 38), "ok": True}, names)
+        self.assertTrue(t.startswith("Macが描いたPCが描き上がりました。"), t)
         t, _ = sp.mc_end({"subject": sp.Subject.free("robo", "a penguin", "ペンギン"), "shapes": 9, "score": None, "ok": True}, names)
+        self.assertTrue(t.startswith("PCが描いたペンギンが描き上がりました。"), t)
         self.assertIn("9個", t)
+        self.assertEqual(sp.Subject.partner_portrait("maru3").label_en(), "PC, drawn by Mac")
+        self.assertEqual(sp.Subject.self_portrait("maru3").label_ja(), "Macが描いたMac")
+        self.assertEqual(sp.Subject.free("maru3", "a rubber duck", "アヒルのおもちゃ").label_ja(), "Macが描いたアヒル")
         for s in (t, L.LC_INTRO, sp.mc_viewer_subject("x")):
             for w in FORBIDDEN_ON_AIR:
                 self.assertNotIn(w, s)
+
+    def test_highlights_prefer_remarks_and_cap(self):
+        lines = (
+            ['<svg viewBox="0 0 240 210">']
+            + [f'<circle cx="{i}" cy="10" r="2" fill="#111111"/>' for i in range(8)]
+            + ["<!-- first note -->", '<rect x="1" y="2" width="3" height="4" fill="#ABCDEF"/>',
+               "<!-- second note -->", "</svg>"]
+        )
+        h = sp.highlights(lines, n=4)
+        self.assertEqual(len(h), 4)
+        self.assertIn("<!-- first note -->", h)
+        self.assertIn("<!-- second note -->", h)
+        self.assertIn('<rect x="1" y="2" width="3" height="4" fill="#ABCDEF"/>', h)
+        self.assertNotIn('<circle cx="0" cy="10" r="2" fill="#111111"/>', h, "early shapes are dropped first")
+        # remarks and the filler shapes stay in the order they were drawn
+        self.assertLess(h.index("<!-- first note -->"), h.index("<!-- second note -->"))
+        self.assertTrue(all(len(x) <= 90 for x in h))
+        long = "<!-- " + ("x" * 120) + " -->"
+        self.assertTrue(sp.highlights([long], n=1)[0].endswith("…"))
+        self.assertEqual(sp.highlights([], n=4), [])
+
+    def test_watcher_sees_partners_previous_and_own_last_finished(self):
+        """T-40: 待っている側は、いまの絵に加えて、相方の前回と自分の前回をネタにできる。"""
+        b = sp.LiveBoard()
+        # Mac finishes a self-portrait
+        b.begin(sp.Subject.self_portrait("maru3"))
+        mac_lines = MAC_SPEC_SVG.split("\n")[:5] + ["<!-- my big round body -->"]
+        for line in mac_lines:
+            b.add_line(line)
+        b.end(True, mac_lines)
+        # PC finishes a free duck
+        duck = ['<svg viewBox="0 0 240 240">', "<!-- beak. it is orange. trust me -->",
+                '<ellipse cx="205" cy="95" rx="18" ry="8" fill="#F97316"/>']
+        b.begin(sp.Subject.free("robo", "a rubber duck", "アヒルのおもちゃ"))
+        for line in duck:
+            b.add_line(line)
+        b.end(True, duck)
+        # PC starts drawing Mac (partner portrait). Mac is waiting.
+        b.begin(sp.Subject.partner_portrait("robo"))
+        b.add_line('<svg viewBox="0 0 240 210">')
+        b.add_line("<!-- tiny feet first -->")
+        watcher, drawer = b.context_en("maru3"), b.context_en("robo")
+        # (a) what the partner is drawing now
+        self.assertIn("PC is drawing a portrait of Mac", watcher)
+        self.assertIn("<!-- tiny feet first -->", watcher)
+        self.assertIn("You are watching PC draw", watcher)
+        # (b) the partner's previous finished drawing
+        self.assertIn("PC's previous picture: a rubber duck", watcher)
+        self.assertIn("<!-- beak. it is orange. trust me -->", watcher)
+        # (c) the watcher's own last finished drawing, with the score
+        self.assertIn("Your previous picture: a self-portrait of Mac", watcher)
+        self.assertIn("match the sheet", watcher)
+        self.assertIn("<!-- my big round body -->", watcher)
+        self.assertIn("EARLIER", watcher)
+        self.assertIn("compare, brag, or get back", watcher)
+        # drawer gets only a one-line note of their own previous (no highlight dump)
+        self.assertIn("Your previous picture: a rubber duck", drawer)
+        self.assertNotIn("<!-- beak. it is orange. trust me -->", drawer)
+        self.assertNotIn("EARLIER", drawer)
+        self.assertNotIn("self-portrait of Mac", drawer, "the drawer is not handed the partner's last picture")
+        # compact: at most HIGHLIGHTS lines of code/remarks per past drawing in the watcher prompt
+        earlier = watcher.split("EARLIER", 1)[1]
+        past_code = [x for x in earlier.splitlines() if x.startswith("<") or x.startswith("<!--")]
+        self.assertLessEqual(len(past_code), 2 * sp.LiveBoard.HIGHLIGHTS, past_code)
+        for w in FORBIDDEN_ON_AIR:
+            self.assertNotIn(w, watcher)
+            self.assertNotIn(w, drawer)
+        # a fresh board (loop restart) has no memory
+        fresh = sp.LiveBoard()
+        fresh.begin(sp.Subject.self_portrait("robo"))
+        fresh.add_line('<svg viewBox="0 0 200 330">')
+        self.assertNotIn("EARLIER", fresh.context_en("maru3"))
+        self.assertNotIn("Your previous picture", fresh.context_en("robo"))
+
+    def test_just_finished_does_not_repeat_itself_in_earlier(self):
+        b = sp.LiveBoard()
+        mac_lines = MAC_SPEC_SVG.split("\n") + ["<!-- chin light -->"]
+        b.begin(sp.Subject.self_portrait("maru3"))
+        for line in mac_lines:
+            b.add_line(line)
+        last = b.end(True, mac_lines)
+        self.assertEqual(last["score"], (12, 12))
+        self.assertIn("<!-- chin light -->", last["highlights"])
+        after = b.context_en("robo")
+        self.assertIn("just finished", after)
+        self.assertIn("12 of 12 shapes match", after)
+        self.assertIn("Key lines:", after)
+        self.assertNotIn("EARLIER", after, "the just-finished picture is not also listed as earlier")
+        # the drawer of the just-finished picture also doesn't see it twice
+        mine = b.context_en("maru3")
+        self.assertNotIn("EARLIER", mine)
+        self.assertEqual(mine.count("self-portrait of Mac"), 1)
 
 
 def lc_show(work: Path, robo_url: str, maru_url: str, *extra) -> L.Show:

@@ -878,6 +878,7 @@ impl RustNukumi {
             .unwrap_or(nukumi_outfit::Look {
                 key: "gingham",
                 name: "ギンガムチェック",
+                name_en: "Gingham",
             })
     }
 
@@ -1057,7 +1058,7 @@ impl RustNukumi {
         blit_layer(buf, &a.over, ox, oy);
 
         if !self.label_off {
-            nukumi_outfit::draw_outfit_name(buf, ox, oy, self.look().name);
+            nukumi_outfit::draw_outfit_name(buf, ox, oy, self.look().name, self.look().name_en);
         }
     }
 
@@ -1386,7 +1387,7 @@ mod tests {
         assert!(rn.label_off);
         let mut buf = vec![8u8; FRAME_BYTES];
         rn.draw_key(&mut buf, BOX_X, BOX_Y, "-", 0.0, 0.0);
-        // The under-clock caption band should stay at the clear-buffer value if the name is hidden.
+        // The outfit caption band should stay at the clear-buffer value if the name is hidden.
         let work2 = nukumi_outfit::test_work_dir("label_on");
         let rn_on = RustNukumi::with_wardrobe(nukumi_outfit::NukumiPaths::for_tests(&work2))
             .expect("wardrobe");
@@ -1406,7 +1407,7 @@ mod tests {
         }
         assert!(
             diff > 20,
-            "turning the label off should change the under-clock caption band ({diff})"
+            "turning the label off should change the outfit caption band ({diff})"
         );
         let _ = std::fs::remove_dir_all(&work);
         let _ = std::fs::remove_dir_all(&work2);

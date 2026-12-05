@@ -325,7 +325,8 @@ def draw(work: Path, key: str, url: str, model: str, timeout: float = 400.0, sho
     stats: dict = {"who": WHO[key], "seg": seg, "lines": 0, "subject": subj.kind, "title": subj.title_en}
     if slot == -1:
         slot = DRAW_SLOT.get(key)
-    ev.put(t="start", who=WHO[key], seg=seg, vb=f"{subj.viewbox[0]} {subj.viewbox[1]}", subject=subj.header_en)
+    ev.put(t="start", who=WHO[key], seg=seg, vb=f"{subj.viewbox[0]} {subj.viewbox[1]}",
+           subject=subj.header_en, label_ja=subj.label_ja(), label_en=subj.label_en())
     try:
         for line in stream_yielding(url, model, subj.system(), subj.user(), subj.max_tokens, timeout, stats,
                                     should_stop, gate, slot, grace):
@@ -395,7 +396,7 @@ class Subject:
     """一枚の絵のお題。kind: self / partner / free / viewer。"""
 
     def __init__(self, kind: str, drawer: str, title_en: str, title_ja: str, viewbox: tuple[int, int],
-                 spec_key: str | None, max_tokens: int):
+                 spec_key: str | None, max_tokens: int, chosen: bool = False, reason: str = ""):
         self.kind = kind
         self.drawer = drawer
         self.title_en = title_en
@@ -403,6 +404,8 @@ class Subject:
         self.viewbox = viewbox
         self.spec_key = spec_key      # 寸法書（照合のお手本）の体。自由なお題は None
         self.max_tokens = max_tokens
+        self.chosen = chosen          # 描く側のモデルが決めた自由なお題
+        self.reason = reason
 
     @staticmethod
     def _vb(key: str) -> tuple[int, int]:
@@ -419,8 +422,10 @@ class Subject:
         return cls("partner", key, f"my partner {WHO[p]}", f"相方の{WHO[p]}", cls._vb(p), p, MAX_TOKENS[p])
 
     @classmethod
-    def free(cls, key: str, title_en: str, title_ja: str) -> "Subject":
-        return cls("free", key, title_en, title_ja, FREE_VIEWBOX, None, FREE_MAX_TOKENS)
+    def free(cls, key: str, title_en: str, title_ja: str, chosen: bool = False,
+             reason: str = "") -> "Subject":
+        return cls("free", key, title_en, title_ja, FREE_VIEWBOX, None, FREE_MAX_TOKENS,
+                   chosen=chosen, reason=reason)
 
     @classmethod
     def viewer(cls, key: str, text: str) -> "Subject":
@@ -428,7 +433,7 @@ class Subject:
 
     @property
     def header_en(self) -> str:
-        """左の列の見出し（Rust が ASCII で出す。視聴者のお題の生の文字列は出さない）。"""
+        """左の列の英語見出し（ヒューズ用・互換）。視聴者のお題の生の文字列は出さない。"""
         if self.kind == "self":
             return "self-portrait"
         if self.kind == "partner":
@@ -436,6 +441,45 @@ class Subject:
         if self.kind == "viewer":
             return "viewer request"
         return self.title_en
+
+    def short_ja(self) -> str:
+        """「Macが描いた〜」に載せる短い対象名。長い自由画は枠に収まる短名にする。"""
+        if self.kind == "self":
+            return WHO[self.drawer]
+        if self.kind == "partner":
+            return WHO[self.spec_key]
+        if self.kind == "viewer":
+            return "視聴者"
+        return {
+            "アヒルのおもちゃ": "アヒル",
+            "マグカップ": "マグ",
+            "ネコの顔": "ネコ",
+            "いちごのショートケーキ": "ケーキ",
+            "小さな家": "家",
+            "ロボット犬": "ロボ犬",
+        }.get(self.title_ja, self.title_ja)
+
+    def short_en(self) -> str:
+        if self.kind == "self":
+            return WHO[self.drawer]
+        if self.kind == "partner":
+            return WHO[self.spec_key]
+        if self.kind == "viewer":
+            return "a viewer request"
+        t = self.title_en
+        for a in ("a ", "an ", "the "):
+            if t.startswith(a):
+                return t[len(a):]
+        return t
+
+    def label_ja(self, drawing: bool = False) -> str:
+        """画面・司会用。P 12/5「Macが描いたPC」。描いている最中の見出しだけ「が描く」。"""
+        verb = "が描く" if drawing else "が描いた"
+        return f"{WHO[self.drawer]}{verb}{self.short_ja()}"
+
+    def label_en(self, drawing: bool = False) -> str:
+        d, sub = WHO[self.drawer], self.short_en()
+        return f"{d} draws {sub}" if drawing else f"{sub}, drawn by {d}"
 
     @property
     def expected(self) -> int | None:
@@ -569,6 +613,115 @@ def remark_of(line: str) -> str | None:
     return m.group(1).strip() if m else None
 
 
+
+# 自由なお題を描く側のモデルに一度だけ聞いている（P 12/5「何をライブコーディングしたいのか、Qwen4に決めさせてみて」）。
+# 返事が空・壊れている、または最近の題の繰り返しなら、従来の 16 件リストに戻す。
+# 禁止語の判定は Python ではしない。選ばれた題は start イベントの見出しと、司会の kind=llm の行に載る。
+# ヒューズに当たれば NICE_BOAT（黙って別の題に差し替えない）。
+CHOOSE_MAX_TOKENS = 80
+CHOOSE_USER = "What do you want to live-code and draw next? Reply with the JSON now."
+_I = {"maru3": "ワシ", "robo": "ボク"}
+_THEY = {"maru3": "ボク", "robo": "ワシ"}
+
+
+def choose_system(key: str, recent, own_last: str = "", partner_last: str = "") -> str:
+    """描く側に、次の自由なお題を短く JSON で返させる。追加の翻訳呼び出しはしない。"""
+    name, partner = WHO[key], WHO[PARTNER[key]]
+    own = own_last or "you have not finished a picture yet"
+    prev = partner_last or f"{partner} has not finished a picture yet"
+    avoid = ""
+    if recent:
+        listed = "; ".join(
+            f"{en} / {ja}" if isinstance(en, str) else f"{en[0]} / {en[1]}"
+            for en, ja in _recent_pairs(recent)
+        )
+        avoid = f"\nDo not repeat these recent subjects: {listed}."
+    return (
+        f"You are {name}, a computer who is a comedian on a live manzai stream. "
+        f"First person: {_I[key]}. Your partner is {partner} (first person {_THEY[key]}). "
+        f"Do not mix up the names.\n\n"
+        "You draw live by writing SVG, one line at a time, while viewers watch the code appear. "
+        "Free pictures use a 240x240 canvas (x right, y down). Allowed tags: rect, circle, ellipse. "
+        'Allowed attributes: x y width height rx ry cx cy r fill transform. fill="#RRGGBB" only, '
+        "plain numbers, no units. No path, no stroke, no gradients, no text, no image, no filters.\n\n"
+        f"Your last finished drawing: {own}.\n"
+        f"{partner}'s last finished drawing: {prev}.\n\n"
+        "It is your turn. Choose what YOU want to live-code / draw next as a free picture "
+        "(no reference sheet). Pick one cute, simple subject that can be read clearly with only "
+        "those filled shapes, in about 8 to 20 shapes. Do not pick a self-portrait or a portrait "
+        f"of {partner}.{avoid}\n\n"
+        "Reply with ONE line of JSON only, no markdown fences, no extra text:\n"
+        '{"ja":"short Japanese title","en":"short English subject",'
+        '"reason":"one short spoken sentence in plain ASCII, at most 16 words, why you want this"}'
+    )
+
+
+def _recent_pairs(recent) -> list[tuple[str, str]]:
+    out = []
+    for item in recent or []:
+        if isinstance(item, (tuple, list)) and len(item) >= 2:
+            out.append((str(item[0]), str(item[1])))
+        elif isinstance(item, dict):
+            out.append((str(item.get("en") or ""), str(item.get("ja") or "")))
+    return out
+
+
+def norm_en(en: str) -> str:
+    t = (en or "").strip().lower()
+    for a in ("a ", "an ", "the "):
+        if t.startswith(a):
+            t = t[len(a):]
+            break
+    return " ".join(t.split())
+
+
+def choice_is_recent(en: str, ja: str, recent) -> bool:
+    ne, nj = norm_en(en), (ja or "").strip()
+    if not ne and not nj:
+        return False
+    for een, jja in _recent_pairs(recent):
+        if (ne and norm_en(een) == ne) or (nj and jja.strip() == nj):
+            return True
+    return False
+
+
+def choice_usable(en: str, ja: str) -> bool:
+    """壊れた返事や自画像・相方の似顔絵は使わない（禁止語かどうかはここでは見ない）。"""
+    if not ja or not en or "\n" in ja or "\n" in en:
+        return False
+    if not en.isascii() or not (2 <= len(en) <= 40) or not (1 <= len(ja) <= 16):
+        return False
+    e = norm_en(en)
+    if e in {"myself", "me", "self", "self-portrait", "self portrait"} or "self-portrait" in e or "self portrait" in e:
+        return False
+    if "portrait of mac" in e or "portrait of pc" in e:
+        return False
+    if any(x in ja for x in ("自画像", "自分の姿", "相方")):
+        return False
+    return True
+
+
+def parse_choice(text: str) -> tuple[str, str, str] | None:
+    """モデルの短文から (en, ja, reason) を取る。使えない返事は None（呼び出し側がリストに戻す）。"""
+    raw = strip_think_prefix(text or "").strip()
+    raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.I | re.S)
+    m = re.search(r"\{.*\}", raw, re.S)
+    if not m:
+        return None
+    try:
+        obj = json.loads(m.group(0))
+    except ValueError:
+        return None
+    if not isinstance(obj, dict):
+        return None
+    ja = str(obj.get("ja") or obj.get("title_ja") or "").strip()
+    en = str(obj.get("en") or obj.get("title_en") or obj.get("subject") or "").strip()
+    reason = str(obj.get("reason") or obj.get("why") or "").strip()
+    if not choice_usable(en, ja):
+        return None
+    return en, ja, reason
+
+
 class Rotation:
     """次の絵（描く人とお題）。Mac → PC と交代。一人ごとに 自画像 → 相方 → 自由 ×4 → … と回す。
     視聴者のお題は、その回の決まったお題の代わりに入る（回す位置は進めない）。"""
@@ -588,7 +741,8 @@ class Rotation:
             k = PARTNER[k]
         return None if k in down else k
 
-    def next(self, down: set | frozenset = frozenset(), viewer: str | None = None) -> Subject | None:
+    def next(self, down: set | frozenset = frozenset(), viewer: str | None = None,
+             pick_free=None) -> Subject | None:
         k = self.next_drawer(down)
         self.turn += 1
         if k is None:
@@ -601,14 +755,73 @@ class Rotation:
             return Subject.self_portrait(k)
         if kind == "partner":
             return Subject.partner_portrait(k)
-        pool = [s for s in self.free if s not in self.recent] or self.free
-        t = self.rng.choice(pool)
+        return self._free(k, pick_free)
+
+    def _free(self, k: str, pick_free=None) -> Subject:
+        chosen, reason, t = False, "", None
+        if pick_free is not None:
+            try:
+                got = pick_free(k, list(self.recent))
+            except Exception:
+                got = None
+            if isinstance(got, (tuple, list)) and len(got) >= 2:
+                en, ja = str(got[0]), str(got[1])
+                reason = str(got[2]) if len(got) > 2 else ""
+                if choice_usable(en, ja) and not choice_is_recent(en, ja, self.recent):
+                    t = (en, ja)
+                    chosen = True
+        if t is None:
+            pool = [s for s in self.free if not choice_is_recent(s[0], s[1], self.recent)] or list(self.free)
+            t = self.rng.choice(pool)
+            reason = ""
+            chosen = False
         self.recent.append(t)
-        return Subject.free(k, *t)
+        return Subject.free(k, t[0], t[1], chosen=chosen, reason=reason)
 
 
 # 実測（M6 12/5）: 絵の話になると長い一文や em dash を書きがちで、英語の掃除（ASCII だけ・100字まで）に落ちた。
 PLAIN_LINE = "Keep it to one short spoken sentence (at most 16 words), plain ASCII: no em dashes, no code, no quotes from the SVG."
+
+
+def _clip(line: str, n: int) -> str:
+    return line if len(line) <= n else line[:n] + "…"
+
+
+def highlights(lines: list[str], n: int = 4, line_max: int = 90) -> list[str]:
+    """描き終わった絵から、話のネタになる行を最大 n 行。注釈（<!-- -->）を優先し、足りなければ末尾の図形で埋める。出た順。"""
+    remarks = [(i, x) for i, x in enumerate(lines or []) if remark_of(x)]
+    shapes = [(i, x) for i, x in enumerate(lines or []) if is_shape(x)]
+    picked = remarks[-n:]
+    if len(picked) < n:
+        have = {i for i, _ in picked}
+        extra = [p for p in shapes if p[0] not in have][-(n - len(picked)):]
+        picked = sorted(picked + extra)
+    return [_clip(x, line_max) for _, x in picked]
+
+
+def _score_note(rec: dict) -> str:
+    if rec.get("score"):
+        m, t = rec["score"]
+        note = f"{m} of {t} shapes match the sheet"
+    else:
+        note = f"{rec.get('shapes', 0)} shapes"
+    if not rec.get("ok"):
+        note += ", unfinished"
+    return note
+
+
+def _finished_line(rec: dict) -> str:
+    s = rec.get("subject")
+    what = LiveBoard._what(s) if s is not None else "a picture"
+    return f"{what} ({_score_note(rec)})."
+
+
+def _finished_block(rec: dict, label: str) -> str:
+    body = f"{label}: {_finished_line(rec)}"
+    hs = rec.get("highlights") or []
+    if hs:
+        body += "\n" + "\n".join(hs)
+    return body
 
 
 class LiveBoard:
@@ -616,6 +829,7 @@ class LiveBoard:
 
     TAIL = 4          # プロンプトに入れる直近の行数
     LINE_MAX = 90     # 一行の長さの上限（長いコードは切る）
+    HIGHLIGHTS = 4    # 描き終わった絵から拾う、話のネタになる行（注釈を優先）
 
     def __init__(self):
         self.lock = threading.Lock()
@@ -623,7 +837,8 @@ class LiveBoard:
         self.lines: list[str] = []
         self.shapes = 0
         self.drawing = False
-        self.last: dict | None = None     # 描き終わった直前の絵 {subject, shapes, score, ok}
+        self.last: dict | None = None     # 描き終わった直前の絵 {subject, shapes, score, ok, highlights}
+        self.done: dict[str, dict] = {}   # 描く人ごとの、いちばん新しい描き終わり（再起動で消える。T-40）
         self.events: deque = deque()      # 司会が読む知らせ（("start"|"end", dict)）
 
     def begin(self, subj: Subject) -> None:
@@ -645,10 +860,14 @@ class LiveBoard:
         with self.lock:
             subj = self.subject
             sc = score(all_lines, subj.spec_key) if (subj and subj.spec_key) else None
-            self.last = {"subject": subj, "shapes": self.shapes, "score": sc, "ok": ok}
+            rec = {"subject": subj, "shapes": self.shapes, "score": sc, "ok": ok,
+                   "highlights": highlights(all_lines, self.HIGHLIGHTS, self.LINE_MAX)}
+            self.last = rec
+            if subj is not None:
+                self.done[subj.drawer] = rec
             self.drawing = False
-            self.events.append(("end", dict(self.last)))
-            return dict(self.last)
+            self.events.append(("end", dict(rec)))
+            return dict(rec)
 
     def pop_events(self) -> list:
         out = []
@@ -661,6 +880,14 @@ class LiveBoard:
     def drawer(self) -> str | None:
         with self.lock:
             return self.subject.drawer if (self.drawing and self.subject) else None
+
+    def last_title(self, k: str) -> str:
+        """描く人 k の直前の絵の短い英語の説明（お題選びのプロンプト用）。"""
+        with self.lock:
+            rec = self.done.get(k)
+        if not rec or rec.get("subject") is None:
+            return ""
+        return self._what(rec["subject"])
 
     def label_ja(self) -> str:
         """spool の topic 欄（ログ用）。"""
@@ -681,9 +908,14 @@ class LiveBoard:
         return s.title_en
 
     def context_en(self, me: str) -> str:
-        """漫才の一行のプロンプトに入れる「いま左で描いている絵」のブロック（英語）。"""
+        """漫才の一行のプロンプトに入れる「いま左で描いている絵」のブロック（英語）。
+
+        T-40（P 12/5「待ってる方はその前の相方の書いたものと自分があらたに書き加えたものをネタに」）:
+        見ている側は、いまの絵に加えて、相方の直前の絵と自分の直前の絵（要点の行と点数）も使える。
+        描いている側には、自分の直前の絵の一行だけ足す（短い）。追加の通信はしない。"""
         with self.lock:
             s, drawing, lines, n, last = self.subject, self.drawing, list(self.lines), self.shapes, self.last
+            done = dict(self.done)
         if s is None:
             return ("LIVE CODING: on the left of the screen, you two take turns drawing pictures in SVG code, live. "
                     "The first drawing is about to start. Talk about what you are going to draw.")
@@ -691,7 +923,7 @@ class LiveBoard:
         if drawing:
             exp = s.expected
             prog = (f"{n} of {exp} shapes drawn" if exp else f"{n} shapes drawn so far (aiming for about {FREE_SHAPES})")
-            tail = [x if len(x) <= self.LINE_MAX else x[: self.LINE_MAX] + "…" for x in lines[-self.TAIL:]]
+            tail = [_clip(x, self.LINE_MAX) for x in lines[-self.TAIL:]]
             head = (f"LIVE CODING (on the left of the screen, right now): {drawer} is drawing {self._what(s)} "
                     f"by writing SVG code line by line. Progress: {prog}.\n")
             head += ("The last lines " + drawer + " wrote:\n" + "\n".join(tail) + "\n") if tail else (
@@ -702,21 +934,54 @@ class LiveBoard:
             else:
                 head += (f"You are watching {drawer} draw. Tsukkomi on what {drawer} just drew: a shape, a colour, "
                          "a remark, the slow progress. Talk like a person, not like code.")
-            return head + "\n" + PLAIN_LINE
-        lst = last or {}
-        res = ""
-        if lst.get("score"):
-            m, t = lst["score"]
-            res = f" {m} of {t} shapes match the reference sheet."
-        elif lst:
-            res = f" It has {lst.get('shapes', 0)} shapes."
-        if lst and not lst.get("ok"):
-            res += " It stopped before it was finished."
-        nxt = "The next drawing starts in a moment."
-        tail = ("You drew it: brag about it or make excuses." if me == s.drawer
-                else f"Give your verdict on {drawer}'s drawing, tsukkomi style.")
-        return (f"LIVE CODING (on the left of the screen): {drawer} just finished drawing {self._what(s)} in SVG code."
-                f"{res} {nxt}\n{tail}\n{PLAIN_LINE}")
+        else:
+            lst = last or {}
+            res = ""
+            if lst.get("score"):
+                m, t = lst["score"]
+                res = f" {m} of {t} shapes match the reference sheet."
+            elif lst:
+                res = f" It has {lst.get('shapes', 0)} shapes."
+            if lst and not lst.get("ok"):
+                res += " It stopped before it was finished."
+            nxt = "The next drawing starts in a moment."
+            if lst.get("highlights"):
+                res += "\nKey lines:\n" + "\n".join(lst["highlights"])
+            cue = ("You drew it: brag about it or make excuses." if me == s.drawer
+                   else f"Give your verdict on {drawer}'s drawing, tsukkomi style.")
+            head = (f"LIVE CODING (on the left of the screen): {drawer} just finished drawing {self._what(s)} in SVG code."
+                    f"{res} {nxt}\n{cue}")
+        mem = self._memory_en(me, s.drawer, drawing, done, last)
+        if mem:
+            head += "\n" + mem
+        return head + "\n" + PLAIN_LINE
+
+    def _memory_en(self, me: str, current_drawer: str, drawing: bool, done: dict, last: dict | None) -> str:
+        """描き終わった絵の短い思い出。見ている側は相方の前回と自分の前回、描いている側は自分の前回の一行。"""
+        def rec_of(k: str) -> dict | None:
+            r = done.get(k)
+            # いま話題の「描き終わったばかり」は上の段で出したので、ここでは繰り返さない
+            if r is None or (not drawing and last is not None and r is last):
+                return None
+            return r
+
+        if drawing and me == current_drawer:
+            mine = rec_of(me)
+            return ("Your previous picture: " + _finished_line(mine)) if mine else ""
+        bits = []
+        if drawing:
+            prev = rec_of(current_drawer)
+            if prev:
+                bits.append(_finished_block(prev, WHO[current_drawer] + "'s previous picture"))
+        mine = rec_of(me)
+        if mine and me != current_drawer:
+            bits.append(_finished_block(mine, "Your previous picture"))
+        elif mine and not drawing:
+            bits.append(_finished_block(mine, "Your previous picture"))
+        if not bits:
+            return ""
+        return ("EARLIER (you may compare, brag, or get back at them, still in one sentence):\n"
+                + "\n".join(bits))
 
 
 # 司会の知らせ（日本語・テンプレ）。視聴者のお題を含む行は kind=llm で流す（M1 のヒューズを通す）。
@@ -728,7 +993,9 @@ def mc_start(s: Subject, name: dict) -> tuple[str, str]:
         return f"続いては、{who}が相方の{name[s.spec_key]}を描きます。", "mc"
     if s.kind == "viewer":
         return f"視聴者さんのリクエスト「{s.title_ja}」を、{who}が描きます。", "llm"
-    return f"続いては、{who}が「{s.title_ja}」を描きます。", "mc"
+    # 定番リストの題は決まった文言なので kind=mc。モデルが選んだ題は kind=llm（ヒューズに当たれば NICE_BOAT）。
+    kind = "llm" if s.chosen else "mc"
+    return f"続いては、{who}が「{s.title_ja}」を描きます。", kind
 
 
 def mc_end(last: dict, name: dict) -> tuple[str, str] | None:
@@ -736,12 +1003,13 @@ def mc_end(last: dict, name: dict) -> tuple[str, str] | None:
     if s is None:
         return None
     who = name[s.drawer]
+    done = s.label_ja()  # 「Macが描いたPC」
     if not last.get("ok") and last.get("shapes", 0) == 0:
-        return f"{who}の絵は、筆が止まってしまいました。", "mc"
+        return f"{done}は、筆が止まってしまいました。", "mc"
     if last.get("score"):
         m, t = last["score"]
-        return f"{who}の絵が描き上がりました。お手本どおりの図形は{t}個中{m}個です。", "mc"
-    return f"{who}の絵が描き上がりました。図形は{last.get('shapes', 0)}個です。", "mc"
+        return f"{done}が描き上がりました。お手本どおりの図形は{t}個中{m}個です。", "mc"
+    return f"{done}が描き上がりました。図形は{last.get('shapes', 0)}個です。", "mc"
 
 
 def mc_viewer_subject(text: str) -> str:

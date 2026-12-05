@@ -1,65 +1,66 @@
-# Canvasぬくみ LOOKS (nukumi_opus.html Object.keys order). Names are exact; do not invent.
-itsumo	いつもの
-kyoku	局の制服
-fuyu	冬の赤ブレザー
-yawaraka	やわらかカーディガン
-shikku	シック黒
-idol	パステル
-wa	和の暖色
-showa1	昭和初期（モガ）
-showa2	昭和中期（テレビ黎明期）
-heisei	平成
-reiwa	令和
-news_navy	正統派ネイビースーツ
-news_gray	グレーのパンツスーツ
-white_jacket	白ジャケット
-news_black	黒スーツに真珠
-bowtie	ボウタイブラウス
-vneck_dress	Vネックのワンピース
-senkyo	選挙特番の赤
-bousai	災害報道の防災服
-shinya	深夜ニュースのチャコール
-kaigai	海外キャスター風
-lemon	レモンイエロー
-mint	ミントグリーン
-lavender	ラベンダーのニット
-flower_blouse	花柄ブラウス
-gingham	ギンガムチェック
-border	ボーダーのTシャツ
-orange	オレンジのセットアップ
-pink_tweed	ピンクのツイード
-denim	デニムのジャケット
-puff	パフスリーブ
-polo	スポーツ番組のポロシャツ
-happi	野球中継のはっぴ
-olympic	冬季五輪のダウン
-soccer	サッカー中継のユニフォーム風
-windbreaker	マラソン中継のウインドブレーカー
-keiba	競馬中継
-golf	ゴルフ中継
-rain	雨の中継（レインコート）
-sakura	春の桜色
-nyugaku	入学式スーツ
-ajisai	梅雨の紫陽花
-yukata	夏の浴衣
-sleeveless	夏のノースリーブ
-hanabi	花火大会の中継
-bordeaux	秋のボルドー
-halloween	ハロウィン
-fur_coat	冬のファー付きコート
-xmas	クリスマス
-kohaku	紅白の司会（金ラメ）
-furisode	正月の振袖
-bubble	昭和後期の肩パッド
-idol80	80年代アイドル司会
-bodycon	90年代ボディコン
-ebi	2000年代エビちゃん系
-taisho	大正ロマン（矢絣）
-utaban	歌番組の司会
-evening	授賞式のイブニングドレス
-weather	お天気の人
-cooking	料理コーナー
-rika	理科・実験コーナー
-tabi	旅番組
-shunen	局の周年記念
-april	エイプリルフール（執事）
+# Canvasぬくみ LOOKS (nukumi_opus.html Object.keys order). Japanese names are exact; do not invent.
+# Third column: English caption (T-40 labels). Prefixes 衣装： / Outfit: are added at draw time.
+itsumo	いつもの	Usual look
+kyoku	局の制服	Station uniform
+fuyu	冬の赤ブレザー	Winter red blazer
+yawaraka	やわらかカーディガン	Soft cardigan
+shikku	シック黒	Chic black
+idol	パステル	Pastel
+wa	和の暖色	Warm wa-style
+showa1	昭和初期（モガ）	Early Showa (moga)
+showa2	昭和中期（テレビ黎明期）	Mid-Showa (early TV)
+heisei	平成	Heisei
+reiwa	令和	Reiwa
+news_navy	正統派ネイビースーツ	Classic navy suit
+news_gray	グレーのパンツスーツ	Grey trouser suit
+white_jacket	白ジャケット	White jacket
+news_black	黒スーツに真珠	Black suit and pearls
+bowtie	ボウタイブラウス	Bow-tie blouse
+vneck_dress	Vネックのワンピース	V-neck dress
+senkyo	選挙特番の赤	Election-special red
+bousai	災害報道の防災服	Disaster-news turnout
+shinya	深夜ニュースのチャコール	Late-night news charcoal
+kaigai	海外キャスター風	Foreign-desk style
+lemon	レモンイエロー	Lemon yellow
+mint	ミントグリーン	Mint green
+lavender	ラベンダーのニット	Lavender knit
+flower_blouse	花柄ブラウス	Floral blouse
+gingham	ギンガムチェック	Gingham
+border	ボーダーのTシャツ	Striped T-shirt
+orange	オレンジのセットアップ	Orange set-up
+pink_tweed	ピンクのツイード	Pink tweed
+denim	デニムのジャケット	Denim jacket
+puff	パフスリーブ	Puff sleeves
+polo	スポーツ番組のポロシャツ	Sports-show polo
+happi	野球中継のはっぴ	Baseball-broadcast happi
+olympic	冬季五輪のダウン	Winter-Olympics down
+soccer	サッカー中継のユニフォーム風	Soccer-broadcast kit
+windbreaker	マラソン中継のウインドブレーカー	Marathon windbreaker
+keiba	競馬中継	Horse-racing broadcast
+golf	ゴルフ中継	Golf broadcast
+rain	雨の中継（レインコート）	Rain-coat broadcast
+sakura	春の桜色	Spring sakura
+nyugaku	入学式スーツ	Entrance-ceremony suit
+ajisai	梅雨の紫陽花	Rainy-season hydrangea
+yukata	夏の浴衣	Summer yukata
+sleeveless	夏のノースリーブ	Summer sleeveless
+hanabi	花火大会の中継	Fireworks broadcast
+bordeaux	秋のボルドー	Autumn bordeaux
+halloween	ハロウィン	Halloween
+fur_coat	冬のファー付きコート	Winter fur-trim coat
+xmas	クリスマス	Christmas
+kohaku	紅白の司会（金ラメ）	Kohaku host (gold lame)
+furisode	正月の振袖	New Year furisode
+bubble	昭和後期の肩パッド	Late-Showa shoulder pads
+idol80	80年代アイドル司会	80s idol host
+bodycon	90年代ボディコン	90s bodycon
+ebi	2000年代エビちゃん系	2000s ebi-chan style
+taisho	大正ロマン（矢絣）	Taisho romance (yagasuri)
+utaban	歌番組の司会	Song-show host
+evening	授賞式のイブニングドレス	Awards evening dress
+weather	お天気の人	Weather presenter
+cooking	料理コーナー	Cooking corner
+rika	理科・実験コーナー	Science-and-lab corner
+tabi	旅番組	Travel show
+shunen	局の周年記念	Station anniversary
+april	エイプリルフール（執事）	April Fool (butler)

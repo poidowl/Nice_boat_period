@@ -3160,8 +3160,8 @@ mod tests {
         let panel_w = mini_bunshinkyoku::selfportrait::PANEL_W;
         assert!((x0 as i32) >= panel_w, "plate x {x0} overlaps the self-portrait panel 0..{panel_w}");
         let band = mini_bunshinkyoku::nukumi_outfit::draw_outfit_name(
-            &mut buf, mini_bunshinkyoku::rust_nukumi::BOX_X, mini_bunshinkyoku::rust_nukumi::BOX_Y, "テスト").unwrap();
-        // outfit caption (and the clock above it, same right column) never meets the plate
+            &mut buf, mini_bunshinkyoku::rust_nukumi::BOX_X, mini_bunshinkyoku::rust_nukumi::BOX_Y, "テスト", "Test").unwrap();
+        // outfit caption (same right column, just above ぬくみ) never meets the plate
         assert!((x1 as i32) < band.0, "plate x..{x1} hits caption x {}", band.0);
         if let Ok(out) = std::env::var("EN_BEEP_PREVIEW") {
             // paint the left column so the gap to the plate is visible in the preview frame
