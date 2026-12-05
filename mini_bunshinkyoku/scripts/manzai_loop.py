@@ -1360,7 +1360,8 @@ class Show:
         t0 = time.monotonic()
         th.start()
         th.join(self.a.filler_after)
-        if th.is_alive() and not self.a.no_mc:
+        # ライブコンビ漫才コーディング中は「考え中・N秒」も言わない（P 12/5 20:09 / 20:19）
+        if th.is_alive() and not self.a.no_mc and not cp.coop_on(self.work):
             self.say_mc(mc.thinking_filler(k, int((time.monotonic() - t0) * 1000)), topic)
         th.join()
         return box.get("r")
@@ -1469,12 +1470,8 @@ class Show:
             }
             v = self.voice.start_round(k, metrics)
             self.log("voice_round", who=k, metrics=metrics, **self.voice.fields(k))
-            if self.a.voice_note:
-                note = mc.voice_round_note(k, v, self.voice.center(k), metrics.get("tok_s"))
-                if note:
-                    notes.append(note)
-        for n in notes[:1]:  # 言うのは1人ぶんまで（毎回しつこく言わない）
-            self.say_mc(n, topic)
+            # P 12/5 20:10: 声の高さを tok/s に連動させる仕組みは止める。司会も声の調子を言わない。
+        # (notes / voice_round_note は呼ばない)
 
     def reap_drops(self) -> list[tuple[str, str | None]]:
         """M1 側が落とした（禁止語・ファクトチェック・TTS拒否）行を見つけて、会話の記録から消す。
@@ -1807,7 +1804,9 @@ class Show:
                 self.say_mc(mc.rut_break(), topic)
                 break
         self.lc_tick(self.board.label_ja())
-        self.say_mc(mc.round_wrap(self.round, self._wrap_stats()), topic)
+        # ライブコンビ漫才コーディング中は、トークン毎秒は作品完成時だけ言う（P 12/5 20:09）
+        if not cp.coop_on(self.work):
+            self.say_mc(mc.round_wrap(self.round, self._wrap_stats()), topic)
         self.lines = self.lines[-2:]
         self.en_lines = self.en_lines[-2:]
 
@@ -2151,10 +2150,10 @@ def build_args(argv=None):
     p.add_argument("--timeout", type=float, default=25.0)
     p.add_argument("--down-sleep", type=float, default=30.0)
     p.add_argument("--no-mc", action="store_true")
-    # 書き出しの速さ → 声（その行の tok/s。llama.cpp の timings.predicted_per_second 優先）
+    # 書き出しの速さ → 声は停止（P 12/5 20:10）。既定オフ。声は voices.json の固定の高さ。
     p.add_argument("--no-voice-map", action="store_true",
-                   default=e("MANZAI_VOICE_MAP", "1").strip().lower() in ("0", "off", "false", "no"),
-                   help="声の上乗せをしない（<work>/manzai_voice_map.off でも止まる）")
+                   default=e("MANZAI_VOICE_MAP", "0").strip().lower() in ("0", "off", "false", "no"),
+                   help="声の上乗せをしない（既定オフ。MANZAI_VOICE_MAP=1 で以前の連動を戻す。<work>/manzai_voice_map.off でも止まる）")
     p.add_argument("--voice-mode", choices=("per_round", "ema"), default=e("MANZAI_VOICE_MODE", "per_round"),
                    help="per_round＝ラウンドの頭に1回決めて固定（既定）、ema＝約10行の平均でゆっくり")
     p.add_argument("--voice-config", default=e("MANZAI_VOICE_CONFIG", ""),

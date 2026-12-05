@@ -280,6 +280,15 @@ def stream_yielding(url: str, model: str, system: str, user: str, max_tokens: in
                     if j.get("stop"):
                         finished = True
                         stats["tokens"] = used
+                        timings = j.get("timings") or {}
+                        if timings:
+                            stats["timings"] = timings
+                        try:
+                            pps = float((timings or {}).get("predicted_per_second") or 0)
+                        except (TypeError, ValueError):
+                            pps = 0.0
+                        if 0 < pps < 10000:
+                            stats["tok_s"] = pps
                     # 書き終わった行を出す
                     while True:
                         nl = text.find("\n", emitted)
@@ -310,6 +319,13 @@ def stream_yielding(url: str, model: str, system: str, user: str, max_tokens: in
     stats.setdefault("tokens", used)
     stats["gen_s"] = round(gen_s, 2)
     stats["wall_s"] = round(time.monotonic() - t0, 2)
+    if not stats.get("tok_s") and stats.get("tokens") and stats["gen_s"]:
+        try:
+            v = float(stats["tokens"]) / float(stats["gen_s"])
+            if 0 < v < 10000:
+                stats["tok_s"] = v
+        except (TypeError, ValueError, ZeroDivisionError):
+            pass
 
 
 DRAW_SLOT = {"maru3": 1, "robo": 3}  # 実測 12/5: Mac 8090 は2枠、PC 8080 は4枠。最後の枠を絵の専用にする

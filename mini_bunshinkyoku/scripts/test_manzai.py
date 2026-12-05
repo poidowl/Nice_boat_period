@@ -145,7 +145,14 @@ class McTest(unittest.TestCase):
                 d.clear()
                 d.update(o)
 
+    def test_round_wrap_omits_the_gap_sentence(self):
+        s = mc.round_wrap(3, {"robo": {"ttft_ms": 500, "tok_s": 28}, "maru3": {"tok_s": 42}, "gap_ms": 1200})
+        self.assertIn("第3回はここまで", s)
+        self.assertNotIn("セリフとセリフの間", s)
+        self.assertNotIn("間は平均", s)
+
     def test_voice_round_note_only_when_off_center(self):
+
         c = {"rate": 1.0, "hz": 1.0, "breath": 1.0}
         self.assertIsNone(mc.voice_round_note("robo", dict(c), c, 28.0))
         s = mc.voice_round_note("robo", {"rate": 0.97, "hz": 0.985, "breath": 1.0}, c, 22.4)
@@ -439,15 +446,15 @@ class EndToEndTest(unittest.TestCase):
             self.assertTrue(llm)
             rnd = [o for o in llm if o["round"] == 1]
             self.assertTrue(rnd)
-            for k in ("robo", "maru3"):
-                vals = {(o["voice_rate"], o["voice_hz_scale"], o["voice_breath_scale"]) for o in rnd if o["role"] == k}
-                self.assertEqual(len(vals), 1, (k, vals))  # ラウンド中は固定
+            # P 12/5 20:10: 声の高さの tok/s 連動は既定オフ。行に上乗せは乗らない。
+            self.assertFalse(any("voice_rate" in o or "voice_hz_scale" in o for o in rnd), rnd[:1])
             for o in llm:
                 self.assertEqual(o["speaker"], mc.CHAR[o["role"]])
                 self.assertNotIn("already", o["text"])
                 self.assertNotIn("うち", o["text"])
             log = [json.loads(x) for x in (work / "manzai_loop.log.jsonl").read_text(encoding="utf-8").splitlines()]
-            self.assertTrue(any(e["ev"] == "voice_round" for e in log))
+            self.assertFalse(any(e["ev"] == "voice_round" for e in log))
+            self.assertFalse(any(o.get("text", "").startswith("今日の") and "声が" in o.get("text", "") for o in air.seen))
             lines = [e for e in log if e["ev"] == "line"]
             self.assertTrue(all(e.get("surprise") == 1.2 for e in lines), lines[:2])
 

@@ -231,7 +231,7 @@ def standin_end(back: str) -> str:
 
 
 def round_wrap(n: int, stats: dict) -> str:
-    """ラウンドの締め。stats = {robo:{ttft_ms,tok_s,lines}, maru3:{...}, gap_ms}。測れた数字だけ言う。"""
+    """ラウンドの締め。stats = {robo:{ttft_ms,tok_s,lines}, maru3:{...}}。測れた数字だけ言う。セリフ間の秒数は言わない（P 12/5 20:19）。"""
     out = [f"第{n}回はここまで。"]
     for k in ("robo", "maru3"):
         s = stats.get(k) or {}
@@ -242,8 +242,7 @@ def round_wrap(n: int, stats: dict) -> str:
             parts.append(f"平均{tps(s['tok_s'])}")
         if parts:
             out.append(f"{CHAR[k]}{_paren(k)}は" + "、".join(parts) + "。")
-    if sec(stats.get("gap_ms")):
-        out.append(f"セリフとセリフの間は平均{sec(stats['gap_ms'])}でした。")
+    # P 12/5 20:19: セリフとセリフの間の秒数は言わない（全モード）
     return "".join(out)
 
 

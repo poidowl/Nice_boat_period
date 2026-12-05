@@ -900,6 +900,55 @@ def head_rows(piece: dict, marks=()) -> list[str]:
 
 
 # ---- 司会（日本語の決まった文。題が入るものだけ kind=llm でヒューズを通す） ---------------------------------
+def tok_s_of(stt: dict) -> float | None:
+    """1回の生成の tok/s。llama.cpp の timings を優先し、なければ tokens/gen_s。"""
+    try:
+        v = float((stt.get("timings") or {}).get("predicted_per_second") or stt.get("tok_s") or 0)
+    except (TypeError, ValueError):
+        v = 0.0
+    if 0 < v < 10000:
+        return v
+    tokens, gen_s = stt.get("tokens"), stt.get("gen_s")
+    try:
+        if tokens and gen_s and float(gen_s) > 0:
+            v = float(tokens) / float(gen_s)
+            if 0 < v < 10000:
+                return v
+    except (TypeError, ValueError):
+        pass
+    return None
+
+
+def record_tok_s(piece: dict, who: str, stt: dict) -> None:
+    v = tok_s_of(stt)
+    if v is None or who not in ("robo", "maru3"):
+        return
+    samples = piece.setdefault("tok_s_samples", {"robo": [], "maru3": []})
+    samples.setdefault(who, []).append(v)
+
+
+def piece_tok_s(piece: dict) -> dict:
+    out = {}
+    samples = piece.get("tok_s_samples") or {}
+    for k in ("robo", "maru3"):
+        xs = [x for x in (samples.get(k) or []) if isinstance(x, (int, float)) and x > 0]
+        if xs:
+            out[k] = sum(xs) / len(xs)
+    return out
+
+
+def tok_s_clause(toks) -> str:
+    """「PCは毎秒28トークン、Macは毎秒42トークン。」測れた側だけ。数字は実測のみ。"""
+    if not toks:
+        return ""
+    parts = []
+    for k, name in (("robo", "PC"), ("maru3", "Mac")):
+        v = toks.get(k) if isinstance(toks, dict) else None
+        if isinstance(v, (int, float)) and v > 0:
+            parts.append(f"{name}は毎秒{v:.0f}トークン")
+    return ("、".join(parts) + "。") if parts else ""
+
+
 def _title(info: dict) -> str:
     return info.get("title_ja") or info.get("theme") or ""
 
@@ -947,8 +996,13 @@ def mc_end_line(outcome: dict) -> tuple[str, str] | None:
     if r == "goal_fail":
         return "お題は、決まりませんでした。次の回でもう一度。", "mc"
     if r == "complete":
-        return (f"完成です。PCが足りんもの、なし、Macも同意しました。「{title}」" + (f"、{now}" if now else "")
-                + "。次のお題を決めます。"), "llm"
+        line = (f"完成です。PCが足りんもの、なし、Macも同意しました。「{title}」" + (f"、{now}" if now else "")
+                + "。")
+        clause = tok_s_clause(outcome.get("tok_s"))
+        if clause:
+            line += clause
+        line += "次のお題を決めます。"
+        return line, "llm"
     if r == "cap":
         return (f"{MAX_TURNS}回に来たので、ここで司会が締めます。「{title}」" + (f"、{now}" if now else "")
                 + "。次のお題を決めます。"), "llm"
@@ -1035,6 +1089,7 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
         for line in streamer(url, model, system, user, tokens, timeout, stt, should_stop, gate,
                              sp.DRAW_SLOT.get(key), grace):
             route(line)
+        record_tok_s(st["piece"], key, stt)
 
     ev.put(t="start", who=WHO[start_key], seg=seg, vb=f"{subj.viewbox[0]} {subj.viewbox[1]}", subject=subj.header_en,
            label_ja=subj.label_ja(), label_en=subj.label_en(), fmt="coop")
@@ -1162,12 +1217,15 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
         st["last_coop_result"] = result
     stats.update(ok=ok, result=result, theme=stats.get("theme") or piece.get("theme") or st["piece"].get("theme"),
                  turn=piece["turn"], phase_after=st["phase"], n=st["n"])
+    if result == "complete":
+        stats["tok_s"] = piece_tok_s(piece)
     subj.outcome = {"result": result, "theme": stats["theme"], "turn": stats["turn"],
                     "title_ja": stats.get("title_ja") or piece.get("title_ja") or "",
                     "done_ja": stats.get("done_ja") or piece.get("done_ja") or "",
                     "summary_ja": stats.get("summary_ja") or "",
                     "lines": stats.get("line_target") or piece.get("lines") or 0,
-                    "code_lines": stats.get("code_lines") or code_line_count(piece.get("code") or "")}
+                    "code_lines": stats.get("code_lines") or code_line_count(piece.get("code") or ""),
+                    "tok_s": stats.get("tok_s") or {}}
     save_state(work, st)
     ev.put(t="end", who=WHO[start_key], seg=seg, ok=ok, lines=stats["lines"])
     return stats
