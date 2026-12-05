@@ -390,7 +390,7 @@ class Lifecycle(Env, unittest.TestCase):
         for _ in range(C.MAX_TURNS):
             subj, st = self.take(sc)
         self.assertEqual(st["result"], "cap")
-        self.assertIn("8回に来たので", sp.mc_end({"subject": subj, "ok": True}, {"maru3": "Mac", "robo": "PC"})[0])
+        self.assertIn("16回に来たので", sp.mc_end({"subject": subj, "ok": True}, {"maru3": "Mac", "robo": "PC"})[0])
 
     def test_network_error_keeps_finished_cycles(self):
         sc = Script(GOAL + flat(CYCLES[:1]) + [urllib.error.URLError("down")])
