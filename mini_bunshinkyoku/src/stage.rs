@@ -1147,7 +1147,7 @@ impl StageWorld {
         active_speaker: &str,
         brain: &str,
     ) {
-        use crate::layout::{self, CENTRE_X0, CENTRE_W, MC_SCALE};
+        use crate::layout::{self, CENTRE_W, MC_SCALE};
 
         // RIGHT column: today's studio, drawn by the same code with a sideways offset (desk, camera pan and
         // zoom, guest, prop, panda, Mac and PC or their drawings). It goes first so that whatever spills out of
@@ -1169,6 +1169,12 @@ impl StageWorld {
         // Flat sides: everything left of the studio, and the thin gutters beside it.
         fill_rect(buf, 0, 0, layout::STUDIO_X0, HEIGHT as i32, SIDE_FILL, 255);
         fill_rect(buf, layout::STUDIO_X1, 0, WIDTH as i32 - layout::STUDIO_X1, HEIGHT as i32, SIDE_FILL, 255);
+        if state == AirState::Beep {
+            for k in 0..5 {
+                let gy = ((frame_idx * 37 + k * 131) % 440) as i32 + 20;
+                fill_rect(buf, layout::STUDIO_X0, gy, CENTRE_W, 3, [251, 191, 36], 95);
+            }
+        }
         // The M1 status display (meter, JST clock, build stamp) is drawn later by `m1_meter::draw`, exactly as
         // before. Keep what is under it flat, as it was in the old right column, so its pixels do not change.
         layout::flatten_under_m1_status(buf);
@@ -1215,13 +1221,6 @@ impl StageWorld {
 
         // Roster and Japanese subtitle sit on top of the MC (P: 字幕は今の場所のまま).
         draw_cb_lineup(buf, active_speaker, brain);
-
-        if state == AirState::Beep {
-            for k in 0..5 {
-                let gy = ((frame_idx * 37 + k * 131) % 440) as i32 + 20;
-                fill_rect(buf, CENTRE_X0, gy, CENTRE_W, 3, [251, 191, 36], 95);
-            }
-        }
 
         // HUD (LIVE / theme) stays at the top of the centre column, as today.
         let (badge_bg, badge_txt) = if state == AirState::Beep {
