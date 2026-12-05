@@ -229,16 +229,25 @@ fn dump_selfportrait_frame() {
 // ------------------------------------------------------------------------------------------------ T-39 live coding
 
 fn ev_start(who: &str, seg: &str, vb: &str, subject: &str) -> String {
-    format!("{{\"t\": \"start\", \"who\": \"{who}\", \"seg\": \"{seg}\", \"vb\": \"{vb}\", \"subject\": \"{subject}\"}}")
+    ev_start_labels(who, seg, vb, subject, "", "")
+}
+
+fn ev_start_labels(who: &str, seg: &str, vb: &str, subject: &str, ja: &str, en: &str) -> String {
+    format!(
+        "{{\"t\": \"start\", \"who\": \"{who}\", \"seg\": \"{seg}\", \"vb\": \"{vb}\", \"subject\": \"{subject}\", \"label_ja\": \"{ja}\", \"label_en\": \"{en}\"}}"
+    )
 }
 
 #[test]
 fn start_event_sets_the_take_canvas_and_the_header_subject() {
     let mut p = Panel::new();
     // Mac draws its partner: PC's tall canvas in Mac's slot.
-    assert_eq!(p.apply_event(&ev_start("Mac", "a", "200 330", "portrait of PC")), None);
+    assert_eq!(p.apply_event(&ev_start_labels("Mac", "a", "200 330", "portrait of PC", "Macが描いたPC", "PC, drawn by Mac")), None);
     assert_eq!(p.mac.vb, (200, 330));
-    assert_eq!(p.header(), "Mac is drawing: portrait of PC");
+    assert_eq!(p.mac.label_ja, "Macが描いたPC");
+    assert_eq!(p.mac.label_en, "PC, drawn by Mac");
+    assert!(p.header().contains("Macが描いたPC"), "{}", p.header());
+    assert!(p.header().contains("PC, drawn by Mac"), "{}", p.header());
     assert_eq!(p.apply_event(&ev("line", "Mac", "a", Some("<svg viewBox=\"0 0 200 330\">"))), None);
     assert_eq!(p.rows.last().unwrap().1, RowKind::Code, "header for the partner canvas is accepted");
     p.apply_event(&ev("line", "Mac", "a", Some("<rect x=\"22\" y=\"8\" width=\"156\" height=\"314\" rx=\"10\" ry=\"10\" fill=\"#1C1E26\"/>")));
@@ -287,4 +296,79 @@ fn a_subject_that_trips_the_fuse_fires_nice_boat_before_anything_is_drawn() {
     assert!(p.header().contains("s**t"), "{}", p.header());
     // Non-ASCII never reaches the header font.
     assert_eq!(subject_label("\u{304a}\u{306b}\u{304e}\u{308a} duck"), "???? duck");
+}
+
+#[test]
+fn bilingual_slot_captions_say_who_drew_what() {
+    let mut p = Panel::new();
+    p.apply_event(&ev_start_labels("Mac", "a", "200 330", "portrait of PC", "Macが描いたPC", "PC, drawn by Mac"));
+    p.apply_event(&ev("end", "Mac", "a", None));
+    p.apply_event(&ev_start_labels("PC", "b", "240 210", "portrait of Mac", "PCが描いたMac", "Mac, drawn by PC"));
+    assert_eq!(p.mac.label_ja, "Macが描いたPC");
+    assert_eq!(p.pc.label_ja, "PCが描いたMac");
+    assert!(p.header().contains("PCが描いたMac"), "{}", p.header());
+    let r = p.apply_event(&ev_start_labels("Mac", "v", "240 240", "viewer request", "see http://example.com", "duck, drawn by Mac"));
+    assert!(r.as_deref().is_some_and(|s| s.starts_with("selfportrait:")), "{r:?}");
+}
+
+/// Preview of bilingual drawer labels and the 3-line outfit caption
+/// (`T38_PREVIEW_DIR=... cargo test --release -- --ignored dump_labels_preview`).
+#[test]
+#[ignore]
+fn dump_labels_preview() {
+    use crate::nukumi_outfit::{draw_outfit_name, look_by_key, LABEL_BAND_H, LABEL_Y};
+    use crate::rust_nukumi::{BOX_X, BOX_Y};
+    use crate::stage::{HEIGHT, WIDTH};
+    let Ok(dir) = std::env::var("T38_PREVIEW_DIR") else { return };
+    let ppm = |img: &[u8], w: i32, h: i32| {
+        let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
+        out.extend_from_slice(img);
+        out
+    };
+    // 1. Left panel: Mac has finished a portrait of PC; PC is drawing Mac.
+    let mut p = Panel::new();
+    p.apply_event(&ev_start_labels("Mac", "a", "200 330", "portrait of PC", "Macが描いたPC", "PC, drawn by Mac"));
+    if let Ok(runs) = std::env::var("T38_RUNS") {
+        if let Ok(pc) = std::fs::read_to_string(format!("{runs}/pc_1.svg")) {
+            for l in pc.lines() {
+                p.apply_event(&ev("line", "Mac", "a", Some(l)));
+            }
+        }
+    } else {
+        p.apply_event(&ev("line", "Mac", "a", Some("<rect x=\"22\" y=\"8\" width=\"156\" height=\"314\" rx=\"10\" ry=\"10\" fill=\"#1C1E26\"/>")));
+    }
+    p.apply_event(&ev("end", "Mac", "a", None));
+    p.apply_event(&ev_start_labels("PC", "b", "240 210", "portrait of Mac", "PCが描いたMac", "Mac, drawn by PC"));
+    p.apply_event(&ev("line", "PC", "b", Some("<rect x=\"8\" y=\"6\" width=\"224\" height=\"176\" rx=\"38\" ry=\"38\" fill=\"#E2E6EC\"/>")));
+    std::fs::write(format!("{dir}/panel_labels.ppm"), ppm(p.image(), PANEL_W, PANEL_H)).unwrap();
+
+    // 2. Right-column outfit caption on a dark column, just above ぬくみ's box.
+    let mut buf = vec![8u8; WIDTH * HEIGHT * 3];
+    // Hint the ぬくみ box so the finger's target is visible.
+    for y in BOX_Y..BOX_Y + 40 {
+        for x in BOX_X..BOX_X + 420 {
+            let i = ((y as usize) * WIDTH + x as usize) * 3;
+            buf[i] = 30; buf[i + 1] = 34; buf[i + 2] = 48;
+        }
+    }
+    let tabi = look_by_key("tabi").expect("tabi");
+    let band = draw_outfit_name(&mut buf, BOX_X, BOX_Y, tabi.name, tabi.name_en).unwrap();
+    std::fs::write(format!("{dir}/onair_outfit_caption.ppm"), ppm(&buf, WIDTH as i32, HEIGHT as i32)).unwrap();
+    // Tight crop around the caption + a sliver of the box it points at.
+    let cx0 = band.0.max(0);
+    let cy0 = (band.1 - 8).max(0);
+    let cx1 = (band.0 + band.2).min(WIDTH as i32);
+    let cy1 = (BOX_Y + 36).min(HEIGHT as i32);
+    let cw = cx1 - cx0;
+    let ch = cy1 - cy0;
+    let mut crop = vec![0u8; (cw * ch * 3) as usize];
+    for y in 0..ch {
+        for x in 0..cw {
+            let s = (((cy0 + y) as usize) * WIDTH + (cx0 + x) as usize) * 3;
+            let d = ((y * cw + x) * 3) as usize;
+            crop[d..d + 3].copy_from_slice(&buf[s..s + 3]);
+        }
+    }
+    std::fs::write(format!("{dir}/outfit_caption_crop.ppm"), ppm(&crop, cw, ch)).unwrap();
+    let _ = (LABEL_Y, LABEL_BAND_H);
 }

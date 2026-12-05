@@ -18,15 +18,23 @@ use crate::stage::{HEIGHT, WIDTH};
 
 const LOOKS_TXT: &str = include_str!("../assets/rust_nukumi/looks.txt");
 const GLYPH_HEX: &str = include_str!("../assets/rust_nukumi/outfit_glyphs.hex");
+/// Exact glyph string, same order as the hex (written by `scripts/bake_outfit_glyphs.py`).
+const GLYPH_LIST: &str = include_str!("../assets/rust_nukumi/outfit_glyphs.chars");
+/// Colour 👇 (U+1F447) from Noto Color Emoji, scaled to 28x28 RGBA (no tofu).
+/// Hex twin of the baked sprite so the asset stays text in git.
+const FINGER_HEX: &str = include_str!("../assets/rust_nukumi/point_down.hex");
+pub const FINGER_SIZE: i32 = 28;
 
 /// Coverage cell size used by `scripts/bake_outfit_glyphs.py`.
 pub const GLYPH_CELL: usize = 24;
 
-/// Look key + Japanese name, in Canvasぬくみ's `LOOKS` insertion order.
+/// Look key + Japanese name + English caption, in Canvasぬくみ's `LOOKS` insertion order.
+/// Japanese names are exact from Canvasぬくみ; English is our caption (T-40, P 12/5 日英対応).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Look {
     pub key: &'static str,
     pub name: &'static str,
+    pub name_en: &'static str,
 }
 
 /// Files the air loop (or a test) hands to the wardrobe.
@@ -97,11 +105,14 @@ pub fn looks() -> &'static [Look] {
                 if line.is_empty() || line.starts_with('#') {
                     return None;
                 }
-                let (key, name) = line.split_once('\t')?;
+                let mut it = line.split('\t');
+                let key = it.next()?;
+                let name = it.next()?;
+                let name_en = it.next().unwrap_or("");
                 if key.is_empty() || name.is_empty() {
                     return None;
                 }
-                Some(Look { key, name })
+                Some(Look { key, name, name_en })
             })
             .collect()
     })
@@ -447,6 +458,7 @@ impl OutfitCursor {
         look_by_key(&self.key).unwrap_or(Look {
             key: "gingham",
             name: "ギンガムチェック",
+            name_en: "Gingham",
         })
     }
 
@@ -557,22 +569,26 @@ pub fn script_id_for(src_tag: &str, topic: &str, llm_batch: u64) -> String {
 fn glyph_chars() -> &'static [char] {
     static CHARS: OnceLock<Vec<char>> = OnceLock::new();
     CHARS.get_or_init(|| {
-        let mut s: Vec<char> = looks().iter().flat_map(|l| l.name.chars()).collect();
-        s.sort_unstable();
-        s.dedup();
-        s
+        GLYPH_LIST.trim_end_matches(['\n', '\r']).chars().collect()
     })
+}
+
+fn decode_hex(hex: &str) -> Vec<u8> {
+    let h = hex.trim().as_bytes();
+    let nib = |c: u8| (c as char).to_digit(16).unwrap_or(0) as u8;
+    h.chunks_exact(2)
+        .map(|p| nib(p[0]) << 4 | nib(p[1]))
+        .collect()
 }
 
 fn glyph_bytes() -> &'static [u8] {
     static BYTES: OnceLock<Vec<u8>> = OnceLock::new();
-    BYTES.get_or_init(|| {
-        let h = GLYPH_HEX.trim().as_bytes();
-        let nib = |c: u8| (c as char).to_digit(16).unwrap_or(0) as u8;
-        h.chunks_exact(2)
-            .map(|p| nib(p[0]) << 4 | nib(p[1]))
-            .collect()
-    })
+    BYTES.get_or_init(|| decode_hex(GLYPH_HEX))
+}
+
+fn finger_rgba() -> &'static [u8] {
+    static BYTES: OnceLock<Vec<u8>> = OnceLock::new();
+    BYTES.get_or_init(|| decode_hex(FINGER_HEX))
 }
 
 fn glyph_index(ch: char) -> Option<usize> {
@@ -595,17 +611,17 @@ pub fn label_width(name: &str) -> i32 {
         .map(|ch| {
             glyph_index(ch)
                 .map(glyph_advance)
-                .unwrap_or(GLYPH_CELL as i32)
+                .unwrap_or(0)
         })
         .sum()
 }
 
-/// Top of the outfit-name caption, just under the JST clock (y 2..34).
-///
-/// The band is in the right column, right-aligned with the clock, and stays above
-/// the right thinking strip and clear of ぬくみ's face and mouth (box y 150..430).
-pub const LABEL_Y: i32 = 36;
-pub const LABEL_BAND_H: i32 = 32;
+/// Top of the outfit-name caption. It sits just above Rust ぬくみ (y 150) so the
+/// pointing-down finger aims at her. The right thinking strip uses the gap between
+/// the JST clock (y 2..34) and this band. Keep in step with `THINK_COLS` in `stage.rs`
+/// and `COLUMNS` in `scripts/render_thinking_pgm.py`.
+pub const LABEL_Y: i32 = 72;
+pub const LABEL_BAND_H: i32 = 76;
 /// Bake baseline inside each 24px glyph cell (`scripts/bake_outfit_glyphs.py`).
 pub const GLYPH_BASELINE: i32 = 20;
 
@@ -614,11 +630,14 @@ const LABEL_OUTLINE: [u8; 3] = [10, 10, 14];
 const LABEL_BAND: [u8; 3] = [12, 14, 22];
 const LABEL_BAND_A: u8 = 230;
 
-fn blend_px(buf: &mut [u8], x: i32, y: i32, c: [u8; 3], a: u8) {
-    if x < 0 || y < 0 || x >= WIDTH as i32 || y >= HEIGHT as i32 || a == 0 {
+fn blend_px_wh(buf: &mut [u8], buf_w: i32, buf_h: i32, x: i32, y: i32, c: [u8; 3], a: u8) {
+    if x < 0 || y < 0 || x >= buf_w || y >= buf_h || a == 0 {
         return;
     }
-    let i = ((y as usize) * WIDTH + x as usize) * 3;
+    let i = ((y as usize) * buf_w as usize + x as usize) * 3;
+    if i + 2 >= buf.len() {
+        return;
+    }
     let aa = a as u16;
     let ia = 255 - aa;
     buf[i] = ((c[0] as u16 * aa + buf[i] as u16 * ia) / 255) as u8;
@@ -626,30 +645,117 @@ fn blend_px(buf: &mut [u8], x: i32, y: i32, c: [u8; 3], a: u8) {
     buf[i + 2] = ((c[2] as u16 * aa + buf[i + 2] as u16 * ia) / 255) as u8;
 }
 
-fn draw_glyph(buf: &mut [u8], i: usize, x: i32, y: i32, c: [u8; 3], a_scale: u8) {
+fn blend_px(buf: &mut [u8], x: i32, y: i32, c: [u8; 3], a: u8) {
+    blend_px_wh(buf, WIDTH as i32, HEIGHT as i32, x, y, c, a);
+}
+
+fn draw_glyph_wh(buf: &mut [u8], buf_w: i32, buf_h: i32, i: usize, x: i32, y: i32, c: [u8; 3], a_scale: u8) {
     let Some(cell) = glyph_cell(i) else { return };
     for gy in 0..GLYPH_CELL {
         for gx in 0..GLYPH_CELL {
             let a = cell[gy * GLYPH_CELL + gx] as u16 * a_scale as u16 / 255;
             if a > 6 {
-                blend_px(buf, x + gx as i32, y + gy as i32, c, a as u8);
+                blend_px_wh(buf, buf_w, buf_h, x + gx as i32, y + gy as i32, c, a as u8);
             }
         }
     }
 }
 
-/// Draws a prominent caption of the outfit name just under the JST clock.
+
+/// Width of baked-glyph text. Missing characters contribute nothing (no tofu).
+pub fn text_width(text: &str) -> i32 {
+    label_width(text)
+}
+
+/// Draw `text` with an optional dark outline. Missing glyphs are skipped (no tofu).
+/// Returns the advance width actually drawn.
+pub fn draw_ui_text(
+    buf: &mut [u8],
+    buf_w: i32,
+    buf_h: i32,
+    x: i32,
+    y: i32,
+    text: &str,
+    c: [u8; 3],
+    outline: Option<[u8; 3]>,
+) -> i32 {
+    const OFF: [(i32, i32); 16] = [
+        (-1, 0), (1, 0), (0, -1), (0, 1),
+        (-1, -1), (1, -1), (-1, 1), (1, 1),
+        (-2, 0), (2, 0), (0, -2), (0, 2),
+        (-2, -1), (2, -1), (-2, 1), (2, 1),
+    ];
+    if let Some(oc) = outline {
+        for (dx, dy) in OFF {
+            let mut cx = x;
+            for ch in text.chars() {
+                if let Some(i) = glyph_index(ch) {
+                    draw_glyph_wh(buf, buf_w, buf_h, i, cx + dx, y + dy, oc, 255);
+                    cx += glyph_advance(i);
+                }
+            }
+        }
+    }
+    let mut cx = x;
+    for ch in text.chars() {
+        if let Some(i) = glyph_index(ch) {
+            draw_glyph_wh(buf, buf_w, buf_h, i, cx, y, c, 255);
+            cx += glyph_advance(i);
+        }
+    }
+    cx - x
+}
+
+fn blit_rgba(buf: &mut [u8], buf_w: i32, buf_h: i32, x: i32, y: i32, rgba: &[u8], w: i32, h: i32) {
+    for py in 0..h {
+        for px in 0..w {
+            let i = ((py * w + px) * 4) as usize;
+            if i + 3 >= rgba.len() {
+                continue;
+            }
+            let a = rgba[i + 3];
+            if a == 0 {
+                continue;
+            }
+            blend_px_wh(buf, buf_w, buf_h, x + px, y + py, [rgba[i], rgba[i + 1], rgba[i + 2]], a);
+        }
+    }
+}
+
+/// Japanese + English captions for one look, with the 衣装： / Outfit: prefixes (P 12/5 t394u).
+pub fn outfit_caption(look: Look) -> (String, String) {
+    outfit_caption_parts(look.name, look.name_en)
+}
+
+pub fn outfit_caption_parts(name: &str, name_en: &str) -> (String, String) {
+    let ja = format!("衣装：{name}");
+    let en = if name_en.is_empty() {
+        String::new()
+    } else {
+        format!("Outfit: {name_en}")
+    };
+    (ja, en)
+}
+
+/// Draws a 3-line outfit caption just above ぬくみ:
+///   衣装：旅番組
+///   Outfit: Travel show
+///   👇
 /// A solid dark band plus a dark outline around white type, clamped to x 851..1271.
+/// The finger is a colour-emoji sprite (Noto Color Emoji), not a font glyph.
 /// Returns the band rectangle `(x, y, w, h)` in screen pixels, or `None` if empty.
 pub fn draw_outfit_name(
     buf: &mut [u8],
     box_x: i32,
     box_y: i32,
     name: &str,
+    name_en: &str,
 ) -> Option<(i32, i32, i32, i32)> {
     if name.is_empty() {
         return None;
     }
+    let _ = box_y;
+    let (ja, en) = outfit_caption_parts(name, name_en);
     let box_w = 420;
     let col0 = crate::rust_nukumi::BOX_X;
     let col1 = col0 + box_w;
@@ -658,54 +764,27 @@ pub fn draw_outfit_name(
     if band_w <= 0 {
         return None;
     }
-    let _ = box_y; // horizontal clamp still uses the ぬくみ column; y is under the clock.
     let band_y = LABEL_Y;
     let band_h = LABEL_BAND_H;
-    // Solid caption band first, so the type stays readable over the side column.
     for yy in 0..band_h {
         for xx in 0..band_w {
             blend_px(buf, band_x + xx, band_y + yy, LABEL_BAND, LABEL_BAND_A);
         }
     }
-    let text_w = label_width(name);
-    let mut x = band_x + (band_w - text_w) / 2;
-    x = x.clamp(band_x + 2, (band_x + band_w - 2 - text_w).max(band_x + 2));
-    let y = band_y + (band_h - GLYPH_CELL as i32) / 2;
-    // Dark outline (8-neighbour, plus a 2px cross) then white type.
-    const OFF: [(i32, i32); 16] = [
-        (-1, 0),
-        (1, 0),
-        (0, -1),
-        (0, 1),
-        (-1, -1),
-        (1, -1),
-        (-1, 1),
-        (1, 1),
-        (-2, 0),
-        (2, 0),
-        (0, -2),
-        (0, 2),
-        (-2, -1),
-        (2, -1),
-        (-2, 1),
-        (2, 1),
-    ];
-    for (dx, dy) in OFF {
-        let mut cx = x;
-        for ch in name.chars() {
-            if let Some(i) = glyph_index(ch) {
-                draw_glyph(buf, i, cx + dx, y + dy, LABEL_OUTLINE, 255);
-                cx += glyph_advance(i);
-            }
-        }
+    let mut centre = |text: &str, y: i32| {
+        let tw = label_width(text);
+        let mut x = band_x + (band_w - tw) / 2;
+        x = x.clamp(band_x + 2, (band_x + band_w - 2 - tw).max(band_x + 2));
+        draw_ui_text(buf, WIDTH as i32, HEIGHT as i32, x, y, text, LABEL_FG, Some(LABEL_OUTLINE));
+    };
+    // 3 stacked lines (P t395u): Japanese, English, pointing-down finger.
+    centre(&ja, band_y + 1);
+    if !en.is_empty() {
+        centre(&en, band_y + 20);
     }
-    let mut cx = x;
-    for ch in name.chars() {
-        if let Some(i) = glyph_index(ch) {
-            draw_glyph(buf, i, cx, y, LABEL_FG, 255);
-            cx += glyph_advance(i);
-        }
-    }
+    let fx = band_x + (band_w - FINGER_SIZE) / 2;
+    let fy = band_y + band_h - FINGER_SIZE - 2;
+    blit_rgba(buf, WIDTH as i32, HEIGHT as i32, fx, fy, finger_rgba(), FINGER_SIZE, FINGER_SIZE);
     Some((band_x, band_y, band_w, band_h))
 }
 
@@ -813,7 +892,8 @@ mod tests {
             l[0],
             Look {
                 key: "itsumo",
-                name: "いつもの"
+                name: "いつもの",
+                name_en: "Usual look",
             }
         );
         assert_eq!(
@@ -828,7 +908,8 @@ mod tests {
             l.last().copied(),
             Some(Look {
                 key: "april",
-                name: "エイプリルフール（執事）"
+                name: "エイプリルフール（執事）",
+                name_en: "April Fool (butler)",
             })
         );
         // No invented aliases: every name is the Canvas string, and keys are unique.
@@ -841,7 +922,7 @@ mod tests {
     #[test]
     fn every_name_character_has_a_baked_glyph() {
         let n = glyph_chars().len();
-        assert_eq!(n, 186);
+        assert_eq!(n, 274);
         assert_eq!(
             glyph_bytes().len(),
             n + n * GLYPH_CELL * GLYPH_CELL,
@@ -849,13 +930,22 @@ mod tests {
         );
         for (i, &ch) in glyph_chars().iter().enumerate() {
             let cell = glyph_cell(i).expect("cell");
-            assert!(cell.iter().any(|&a| a > 128), "glyph for {ch} is blank");
+            if !ch.is_whitespace() {
+                assert!(cell.iter().any(|&a| a > 128), "glyph for {ch} is blank");
+            }
             assert!(glyph_advance(i) > 0 && glyph_advance(i) <= GLYPH_CELL as i32);
         }
-        // Longest Canvas name still fits in the 420px box.
+        // Prefixes, English, and drawer labels all have glyphs (no tofu).
+        for ch in "衣装：Outfit: Travel show Macが描いたPC".chars() {
+            assert!(glyph_index(ch).is_some(), "missing glyph for {ch}");
+        }
+        // Longest bilingual caption still fits in the 420px box.
         let longest = looks()
             .iter()
-            .map(|l| (label_width(l.name), l.name))
+            .map(|l| {
+                let (ja, en) = outfit_caption(*l);
+                (label_width(&ja).max(label_width(&en)), ja)
+            })
             .max_by_key(|x| x.0)
             .unwrap();
         assert!(
@@ -998,7 +1088,7 @@ mod tests {
     }
 
     #[test]
-    fn label_sits_just_under_the_clock() {
+    fn label_sits_just_above_nukumi_with_bilingual_caption_and_finger() {
         let mut buf = vec![40u8; WIDTH * HEIGHT * 3];
         let name = "ギンガムチェック";
         let (x, y, w, h) = draw_outfit_name(
@@ -1006,14 +1096,34 @@ mod tests {
             crate::rust_nukumi::BOX_X,
             crate::rust_nukumi::BOX_Y,
             name,
+            "Gingham",
         )
         .unwrap();
         assert!(x >= crate::rust_nukumi::BOX_X);
         assert!(x + w <= crate::rust_nukumi::BOX_X + 420);
-        assert_eq!(y, LABEL_Y, "must sit just under the clock, got y={y}");
+        assert_eq!(y, LABEL_Y, "must sit just above ぬくみ, got y={y}");
         assert_eq!(h, LABEL_BAND_H);
-        assert!(y + h <= 72, "must end above the right thinking strip");
-        assert!(y + h <= crate::rust_nukumi::BOX_Y, "must stay above ぬくみ");
+        assert!(y >= 36, "must sit below the clock");
+        assert!(
+            y + h <= crate::rust_nukumi::BOX_Y,
+            "must stay above ぬくみ (finger points at her)"
+        );
+        // The pointing-down finger (colour emoji sprite) is in the bottom of the band,
+        // on its own line below the English caption (no overlap with the type).
+        let mut finger = 0u32;
+        let fy0 = y + h - FINGER_SIZE - 4;
+        let en_bottom = y + 20 + 24; // English line's 24px cell
+        assert!(fy0 >= en_bottom - 2, "finger overlaps English line: fy0={fy0} en_bottom={en_bottom}");
+        for yy in fy0..y + h {
+            for xx in x..x + w {
+                let i = ((yy as usize) * WIDTH + xx as usize) * 3;
+                // Noto 👇 is yellow/orange; not the dark band and not white type.
+                if buf[i] > 180 && buf[i + 1] > 120 && buf[i + 2] < 80 {
+                    finger += 1;
+                }
+            }
+        }
+        assert!(finger > 20, "pointing-down finger should be visible ({finger} px)");
         // White type on the dark band should actually paint something in that rectangle.
         let mut lit = 0u32;
         let mut dark = 0u32;

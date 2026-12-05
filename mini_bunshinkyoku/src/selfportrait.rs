@@ -23,7 +23,7 @@ const FRAME_W: usize = 1280;
 const SIDE: [u8; 3] = [8, 10, 18];
 const ART_BG: [u8; 3] = [14, 18, 28];
 const ART_EDGE: [u8; 3] = [40, 48, 64];
-const ART_Y0: i32 = 28;
+const ART_Y0: i32 = 48; // 2-line bilingual header (JA + EN)
 const ART_H: i32 = 300;
 const CODE_X0: i32 = 8;
 const CODE_Y0: i32 = ART_Y0 + ART_H + 8;
@@ -32,7 +32,7 @@ pub const CODE_ROWS: usize = ((PANEL_H - CODE_Y0 - 4) / font::CELL_H) as usize;
 const MAX_LINE_CHARS: usize = 200;
 const MAX_ELEMS: usize = 80;
 /// Tallest picture in a slot (the name label sits above it).
-const SLOT_H: i32 = ART_H - 10 - 28;
+const SLOT_H: i32 = ART_H - 10 - 40; // room for 2-line slot captions (が描いた + drawn by)
 /// Accepted canvas sizes from a `start` event (anything else falls back to the drawer's own body).
 const VB_MIN: i32 = 50;
 const VB_MAX: i32 = 600;
@@ -558,11 +558,14 @@ struct Slot {
     elems: Vec<Elem>,
     /// Canvas of the take in this slot (T-39: own body, partner's body, or a free 240x240).
     vb: (i32, i32),
+    /// Bilingual caption for this slot, e.g. 「Macが描いたPC」 / "PC, drawn by Mac".
+    label_ja: String,
+    label_en: String,
 }
 
 impl Slot {
     fn new(who: Who) -> Slot {
-        Slot { elems: Vec::new(), vb: who.viewbox() }
+        Slot { elems: Vec::new(), vb: who.viewbox(), label_ja: String::new(), label_en: String::new() }
     }
 }
 
@@ -634,12 +637,24 @@ impl Panel {
         }
     }
 
-    fn header(&self) -> String {
-        match (&self.drawing, &self.subject) {
-            (Some((w, _)), Some(sub)) => format!("{} is drawing: {}", w.label(), sub),
-            (Some((w, _)), None) => format!("{} is drawing itself  ~/{}", w.label(), w.file()),
-            (None, _) => "Mac & PC live coding (SVG)".to_string(),
+    fn header_pair(&self) -> (String, String) {
+        if let Some((w, _)) = self.drawing {
+            let sl = match w {
+                Who::Mac => &self.mac,
+                Who::Pc => &self.pc,
+            };
+            if !sl.label_en.is_empty() || !sl.label_ja.is_empty() {
+                return (sl.label_ja.clone(), sl.label_en.clone());
+            }
+            let fallback = self.subject.clone().unwrap_or_else(|| format!("{} is drawing", w.label()));
+            return (String::new(), fallback);
         }
+        (String::new(), "Mac & PC live coding (SVG)".to_string())
+    }
+
+    fn header(&self) -> String {
+        let (ja, en) = self.header_pair();
+        if ja.is_empty() { en } else if en.is_empty() { ja } else { format!("{ja}  {en}") }
     }
 
     /// Full repaint of the cached picture. Called on start/abort only; normal lines paint incrementally.
@@ -651,8 +666,29 @@ impl Panel {
         fill(img, 7, ART_Y0 + 1, PANEL_W - 14, ART_H - 2, ART_BG);
         for who in [Who::Mac, Who::Pc] {
             let (ox, _, s) = who.slot();
-            draw_text(&mut self.img, ox as i32, ART_Y0 + 6, who.label(), who.name_colour());
             let _ = s;
+            let sl = match who {
+                Who::Mac => &self.mac,
+                Who::Pc => &self.pc,
+            };
+            let (ja, en) = if sl.label_ja.is_empty() && sl.label_en.is_empty() {
+                (String::new(), who.label().to_string())
+            } else {
+                (sl.label_ja.clone(), sl.label_en.clone())
+            };
+            let col = who.name_colour();
+            if !ja.is_empty() {
+                crate::nukumi_outfit::draw_ui_text(
+                    &mut self.img, PANEL_W, PANEL_H, ox as i32, ART_Y0 + 2, &ja, col, None,
+                );
+                if !en.is_empty() {
+                    crate::nukumi_outfit::draw_ui_text(
+                        &mut self.img, PANEL_W, PANEL_H, ox as i32, ART_Y0 + 22, &en, col, None,
+                    );
+                }
+            } else {
+                draw_text(&mut self.img, ox as i32, ART_Y0 + 6, &en, col);
+            }
             let (elems, vb) = match who {
                 Who::Mac => (self.mac.elems.clone(), self.mac.vb),
                 Who::Pc => (self.pc.elems.clone(), self.pc.vb),
@@ -667,8 +703,16 @@ impl Panel {
     /// Header + code rows only (cheap: ~22 rows of glyphs).
     fn redraw_text(&mut self) {
         fill(&mut self.img, 0, 0, PANEL_W, ART_Y0 - 1, SIDE);
-        let head = self.header();
-        draw_text(&mut self.img, 10, 5, &head, [160, 170, 190]);
+        let (head_ja, head_en) = self.header_pair();
+        let hc = [160, 170, 190];
+        if !head_ja.is_empty() {
+            crate::nukumi_outfit::draw_ui_text(&mut self.img, PANEL_W, PANEL_H, 10, 2, &head_ja, hc, None);
+            if !head_en.is_empty() {
+                crate::nukumi_outfit::draw_ui_text(&mut self.img, PANEL_W, PANEL_H, 10, 24, &head_en, hc, None);
+            }
+        } else {
+            crate::nukumi_outfit::draw_ui_text(&mut self.img, PANEL_W, PANEL_H, 10, 8, &head_en, hc, None);
+        }
         fill(&mut self.img, 0, CODE_Y0 - 2, PANEL_W, PANEL_H - CODE_Y0 + 2, SIDE);
         let start = self.rows.len().saturating_sub(CODE_ROWS);
         let rows: Vec<(String, RowKind)> = self.rows[start..].to_vec();
@@ -694,11 +738,24 @@ impl Panel {
         let seg = json_str(ev, "seg").unwrap_or_default();
         match t.as_str() {
             "start" => {
-                // T-39: the subject is shown on air (header), so it goes through the fuse like any line.
+                // T-39/T-40: subject and bilingual captions are shown on air, so they go through the fuse.
                 let subject = json_str(ev, "subject").map(|s| subject_label(&s)).filter(|s| !s.is_empty());
-                if let Some(sub) = &subject {
-                    match check_english(sub) {
-                        Verdict::Block { reason } => {
+                let label_ja_raw = json_str(ev, "label_ja").filter(|s| !s.is_empty());
+                let label_en_raw = json_str(ev, "label_en").map(|s| subject_label(&s)).filter(|s| !s.is_empty());
+                let fuse_fail = |text: &str, english: bool| -> Option<String> {
+                    let v = if english { check_english(text) } else { crate::fuse::check_text(text, false) };
+                    match v {
+                        Verdict::Block { reason } => Some(reason),
+                        _ => None,
+                    }
+                };
+                for (txt, eng) in [
+                    (subject.as_deref(), true),
+                    (label_en_raw.as_deref(), true),
+                    (label_ja_raw.as_deref(), false),
+                ] {
+                    if let Some(t) = txt {
+                        if let Some(reason) = fuse_fail(t, eng) {
                             self.aborted_seg = Some(seg);
                             self.drawing = None;
                             self.subject = None;
@@ -706,11 +763,26 @@ impl Panel {
                             self.redraw_all();
                             return Some(format!("selfportrait:{reason}"));
                         }
-                        Verdict::Beep { .. } => {
-                            // Never print the word; the take still runs.
-                            self.subject = Some("BEEEP".to_string());
-                        }
-                        Verdict::Allow => self.subject = Some(subject_label(&display_text(sub))),
+                    }
+                }
+                let label_en = match label_en_raw.as_deref() {
+                    Some(t) => match check_english(t) {
+                        Verdict::Beep { .. } => "BEEEP".to_string(),
+                        _ => subject_label(&display_text(t)),
+                    },
+                    None => String::new(),
+                };
+                let label_ja = match label_ja_raw.as_deref() {
+                    Some(t) => match crate::fuse::check_text(t, false) {
+                        Verdict::Beep { .. } => "BEEEP".to_string(),
+                        _ => t.to_string(),
+                    },
+                    None => String::new(),
+                };
+                if let Some(sub) = &subject {
+                    match check_english(sub) {
+                        Verdict::Beep { .. } => self.subject = Some("BEEEP".to_string()),
+                        _ => self.subject = Some(subject_label(&display_text(sub))),
                     }
                 } else {
                     self.subject = None;
@@ -722,6 +794,8 @@ impl Panel {
                 let slot = self.slot_mut(who);
                 slot.elems.clear();
                 slot.vb = vb;
+                slot.label_ja = label_ja;
+                slot.label_en = label_en;
                 self.rows.clear();
                 // The pipeline supplies the namespace; the model starts with the viewBox line.
                 let what = self.subject.clone().unwrap_or_else(|| "itself".to_string());
