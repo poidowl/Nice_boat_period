@@ -1,0 +1,248 @@
+#!/usr/bin/env python3
+"""転写の検査（coop_code.check）の試験。抜け道の試みをたくさん。"""
+from __future__ import annotations
+
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import coop_code as C  # noqa: E402
+
+OK_SRC = """// a snowman
+const white = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.6 });
+const parts = [];
+for (let i = 0; i < 3; i++) {
+  const ball = new THREE.Mesh(new THREE.SphereGeometry(0.75 - i * 0.2, 32, 20), white);
+  ball.position.set(0, -0.4 + i * 0.95, 0);
+  scene.add(ball);
+  parts.push(ball);
+}
+/* the nose */
+const nose = new THREE.Mesh(new THREE.ConeGeometry(0.07, 0.4, 16), new THREE.MeshStandardMaterial({ color: '#ff8800' }));
+nose.rotation.x = Math.PI / 2;
+scene.add(nose);
+const sun = new THREE.PointLight(0xffeeaa, 1.2, 20);
+sun.position.set(2, 4, 3);
+scene.add(sun);
+camera.position.set(0, 2.5, 7);
+camera.lookAt(0, 0.5, 0);
+parts.forEach(function (p) { p.castShadow = true; });
+return function update(t, dt) {
+  parts[2].rotation.y = Math.sin(t) * 0.3;
+  for (const p of parts) { p.position.x = Math.cos(t + p.position.y) * 0.05; }
+};
+"""
+
+# (説明, コード) — どれも弾かれないといけない
+BYPASS = [
+    # 文字を絵に描く
+    ("fillText", "const c = scene.fillText(1, 2);"),
+    ("strokeText", "x.strokeText(1);"),
+    ("getContext", "const g = x.getContext(2);"),
+    ("TextGeometry", "const g = new THREE.TextGeometry(1);"),
+    ("FontLoader", "const l = new THREE.FontLoader();"),
+    ("Font", "const f = new THREE.Font(1);"),
+    ("TTFLoader", "const l = new THREE.TTFLoader();"),
+    ("CSS2DRenderer", "const r = new THREE.CSS2DRenderer();"),
+    ("CSS3DObject", "const o = new THREE.CSS3DObject(1);"),
+    ("CSS2DObject bare", "const o = CSS2DObject;"),
+    ("document", "document.body;"),
+    ("createElement", "const e = x.createElement(1);"),
+    ("innerHTML", "x.innerHTML = 1;"),
+    ("textContent", "x.textContent = 1;"),
+    ("innerText", "x.innerText = 1;"),
+    ("insertAdjacentHTML", "x.insertAdjacentHTML(1, 2);"),
+    ("Sprite", "const s = new THREE.Sprite(m);"),
+    ("SpriteMaterial", "const s = new THREE.SpriteMaterial({ color: 1 });"),
+    ("CanvasTexture", "const t = new THREE.CanvasTexture(c);"),
+    ("Texture", "const t = new THREE.Texture(c);"),
+    ("DataTexture", "const t = new THREE.DataTexture(1, 2, 3);"),
+    ("TextureLoader", "const l = new THREE.TextureLoader();"),
+    ("ImageLoader", "const l = new THREE.ImageLoader();"),
+    ("any Loader", "const l = new THREE.ObjectLoader();"),
+    ("custom loader name", "const l = new THREE.GLTFLoader();"),
+    ("new Image", "const i = new Image();"),
+    ("material map", "m.map = t;"),
+    ("material key map", "const m = new THREE.MeshBasicMaterial({ map: t });"),
+    ("svg string", "const s = 'data:image/svg+xml,<svg></svg>';"),
+    ("data uri", 'const u = "data:text/html,x";'),
+    ("ShaderMaterial", "const m = new THREE.ShaderMaterial({});"),
+    ("onBeforeCompile", "m.onBeforeCompile = f;"),
+    # ネット・脱出・動的コード
+    ("fetch", "fetch(1);"),
+    ("XMLHttpRequest", "const x = new XMLHttpRequest();"),
+    ("WebSocket", "const w = new WebSocket(1);"),
+    ("EventSource", "const e = new EventSource(1);"),
+    ("import()", "import(1);"),
+    ("importScripts", "importScripts(1);"),
+    ("navigator", "navigator.sendBeacon(1);"),
+    ("location", "location.href;"),
+    ("window", "window.x;"),
+    ("globalThis", "globalThis.x;"),
+    ("self", "self.x;"),
+    ("top", "top.x;"),
+    ("parent", "parent.x;"),
+    ("frames", "frames.x;"),
+    ("postMessage", "postMessage(1);"),
+    ("Worker", "const w = new Worker(1);"),
+    ("eval", "eval(1);"),
+    ("Function", "Function(1)();"),
+    ("new Function", "const f = new Function(1);"),
+    ("constructor", "const F = scene.constructor;"),
+    ("constructor via arrow", "const F = (() => 1).constructor;"),
+    ("__proto__", "const p = scene.__proto__;"),
+    ("prototype", "THREE.Mesh.prototype.x = 1;"),
+    ("setTimeout", "setTimeout(f, 1);"),
+    ("setInterval", "setInterval(f, 1);"),
+    ("requestAnimationFrame", "requestAnimationFrame(f);"),
+    ("localStorage", "localStorage.x = 1;"),
+    ("cookie", "const c = x.cookie;"),
+    ("String.fromCharCode", "const s = String.fromCharCode(102, 101);"),
+    ("fromCharCode on anything", "const s = x.fromCharCode(102);"),
+    ("atob", "atob(1);"),
+    ("btoa", "btoa(1);"),
+    ("unescape", "unescape(1);"),
+    ("decodeURIComponent", "decodeURIComponent(1);"),
+    ("template literal", "const s = `${1}`;"),
+    ("plain template", "const s = `x`;"),
+    ("computed var key", "const f = scene[k];"),
+    ("computed string key", "const f = scene['constructor'];"),
+    ("computed concat", "const f = scene['fe' + 'tch'];"),
+    ("computed after call", "const f = g()[k];"),
+    ("computed expression", "const f = parts[1 + i];"),
+    ("string literal word", "const s = 'fetch';"),
+    ("double-quoted word", 'const s = "hello";'),
+    ("backslash escape", "const s = '\\u0066';"),
+    ("unicode escape ident", "const \\u0066etch = 1;"),
+    ("non-ascii", "const x = 1; // ok\nconst y = '\u3042';"),
+    ("this", "this.x = 1;"),
+    ("class", "class A {}"),
+    ("while", "while (true) {}"),
+    ("do", "do {} while (true);"),
+    ("try", "try { x(); } catch (e) {}"),
+    ("with", "with (scene) { x; }"),
+    ("delete", "delete scene.x;"),
+    ("async", "const f = async function () {};"),
+    ("await", "await x;"),
+    ("arguments", "const a = arguments;"),
+    ("spread", "f(...xs);"),
+    ("optional chaining", "scene?.x;"),
+    ("assign THREE member", "THREE.Mesh = 1;"),
+    ("assign Math member", "Math.random = f;"),
+    ("assign Math", "Math = 1;"),
+    ("new on non-THREE", "const m = new Map();"),
+    ("new on local", "const m = new foo();"),
+    ("unknown THREE member", "const r = new THREE.WebGLRenderer();"),
+    ("unknown property", "scene.parent.x = 1;"),
+    ("getter key", "const o = { constructor: 1 };"),
+    ("call/apply/bind", "f.call(1);"),
+    ("bind", "const g = f.bind(1);"),
+    ("toString", "const s = f.toString();"),
+    ("Object", "Object.keys(scene);"),
+    ("Reflect", "Reflect.get(scene, 1);"),
+    ("Proxy", "const p = new Proxy(1, 2);"),
+    ("JSON", "JSON.parse(1);"),
+    ("Array.from", "Array.from(1);"),
+    ("Date", "const d = Date.now();"),
+    ("console", "console.log(1);"),
+    ("unbalanced", "scene.add((1);"),
+    ("unbalanced close", "scene.add(1));"),
+    ("regex literal", "const r = /fetch/.source;"),
+    ("bigint", "const n = 10n;"),
+    ("dollar name", "const $x = 1;"),
+    ("too big", "const a = 1;\n" * 700),
+    ("empty", "// nothing\n"),
+    ("hidden in comment then code", "/* fetch */ fetch(1);"),
+    ("unclosed comment hides nothing", "const a = 1; /* fetch(1);"),
+]
+
+
+class Checker(unittest.TestCase):
+    def test_good_module_passes_and_comments_are_stripped(self):
+        c = C.check(OK_SRC)
+        self.assertNotIn("snowman", c.body)
+        self.assertNotIn("the nose", c.body)
+        self.assertIn("white", c.names)
+        for host in C.HOST_PARAMS:
+            self.assertNotIn(host, c.names)
+        w = c.wrapped()
+        self.assertTrue(w.startswith('"use strict";\nlet '))
+        self.assertIn("{\n" + c.body + "\n}", w)
+
+    def test_all_bypass_attempts_rejected(self):
+        for why, src in BYPASS:
+            with self.subTest(why):
+                try:
+                    c = C.check(src)
+                except C.Reject:
+                    continue
+                if why == "unclosed comment hides nothing":
+                    self.assertNotIn("fetch", c.body)
+                    continue
+                self.fail(f"{why}: passed the checker: {src!r}")
+
+    def test_every_free_name_is_pinned_locally(self):
+        # 自由な名前（window にある名前でも）は let で閉じ込められる: name / open / status / closed など
+        c = C.check("const a = name;\nlet b = status;\nscene.add(b);")
+        self.assertIn("name", c.names)
+        self.assertIn("status", c.names)
+        self.assertTrue(c.wrapped().startswith('"use strict";\nlet a, name, b, status;'))
+
+    def test_numeric_index_and_colour_strings_ok(self):
+        C.check("const m = new THREE.MeshBasicMaterial({ color: '#ff0000' });\nconst xs = [1, 2];\nconst y = xs[1];")
+        C.check("const c = new THREE.Color('#abc');")
+
+    def test_reject_reasons_name_the_thing(self):
+        with self.assertRaises(C.Reject) as cm:
+            C.check("const t = new THREE.TextGeometry(1);")
+        self.assertIn("TextGeometry", str(cm.exception))
+        with self.assertRaises(C.Reject) as cm:
+            C.check("const f = scene[k];")
+        self.assertIn("computed_access", str(cm.exception))
+
+    def test_write_module_refuses_unchecked(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            with self.assertRaises(C.Reject):
+                C.write_module(td, "fetch(1);")
+            self.assertFalse(C.module_path(td).exists())
+            sig = C.write_module(td, C.check(OK_SRC).body)
+            self.assertEqual(C.module_path(td).read_text(), C.check(OK_SRC).body + "\n")
+            self.assertEqual(sig, C.sig_of(C.module_path(td).read_text()))
+
+    def test_edits_are_deterministic(self):
+        old = "a1\na2\na3\na4\na5"
+        new, info = C.apply_edit(old, ["@@ replace 2-3", "b2", "@@ insert after 5", "b6", "@@ delete 1"], "edit")
+        self.assertEqual(new, "b2\na4\na5\nb6")
+        self.assertEqual(info["added"], ["b2", "b6"])
+        self.assertEqual(info["removed"], 3)
+        for bad in (["@@ replace 4-9", "x"], ["@@ replace 2-3", "x", "@@ delete 3"], ["x"], [], ["@@ insert after 9", "x"],
+                    ["@@ delete 1", "junk"]):
+            with self.subTest(bad), self.assertRaises(C.EditError):
+                C.apply_edit(old, bad, "edit")
+        new, info = C.apply_edit(old, ["x1", "x2"], "code")
+        self.assertEqual(new, "x1\nx2")
+
+    def test_summaries(self):
+        body = C.check(OK_SRC).body
+        self.assertEqual(C.summary_ja(body), "コードには球1つと円すい1つ、ライト1つ")
+        self.assertEqual(C.summary_ja(""), "まだ何もありません")
+        rows = C.summary_en(body)
+        self.assertIn("sphere x1, cone x1", rows[0])
+        self.assertTrue(rows[-1].endswith("moves"))
+        self.assertTrue(all(r.isascii() for r in rows))
+
+    def test_fnv_matches_rust(self):
+        self.assertEqual(C.fnv1a_64(b"a"), 0xaf63dc4c8601ec8c)
+
+    def test_page_allow_list_matches_checker(self):
+        html = (Path(__file__).resolve().parent.parent / "assets" / "browser_src" / "index.html").read_text()
+        for name in C.THREE_MEMBERS:
+            self.assertIn(f'"{name}"', html)
+        for name in C.MATH_MEMBERS:
+            self.assertIn(f'"{name}"', html)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=1)

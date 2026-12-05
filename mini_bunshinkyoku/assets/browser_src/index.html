@@ -185,6 +185,8 @@
       clampNum(la[2], 0)
     );
 
+    if (typeof unloadModule === "function") { unloadModule(); }
+    lastSpec = spec;
     clearActors();
     for (var i = 0; i < spec.objects.length; i++) {
       var item = spec.objects[i];
@@ -230,6 +232,139 @@
     return { ok: true, count: activeActors.length };
   };
 
+  // ---------------------------------------------------------------------------------------------
+  // Co-op module (T-46). The body is model-written three.js code that already passed the transcription
+  // checker (scripts/coop_code.py) twice (coop writer + helper). It is run here only, inside this page:
+  // frozen copies of THREE / Math, try/catch, build <= 200 ms, update <= 8 ms (30 slow frames in a row = drop).
+  // On any failure the page drops the module and goes back to the last module that ran well (or the scene).
+  // A true infinite loop freezes the page; the helper notices the frames stop and rebuilds Chrome.
+  var BUILD_MS = 200, UPDATE_MS = 8, SLOW_FRAMES = 30;
+  var THREE_ALLOWED = ["AmbientLight", "BackSide", "BoxGeometry", "CapsuleGeometry", "CatmullRomCurve3", "CircleGeometry", "Color", "ConeGeometry", "CubicBezierCurve3", "CylinderGeometry", "DirectionalLight", "DodecahedronGeometry", "DoubleSide", "Euler", "ExtrudeGeometry", "Fog", "FrontSide", "Group", "HemisphereLight", "IcosahedronGeometry", "InstancedMesh", "LatheGeometry", "Line", "LineBasicMaterial", "LineCurve3", "MathUtils", "Matrix4", "Mesh", "MeshBasicMaterial", "MeshLambertMaterial", "MeshNormalMaterial", "MeshPhongMaterial", "MeshPhysicalMaterial", "MeshStandardMaterial", "MeshToonMaterial", "Object3D", "OctahedronGeometry", "Path", "PlaneGeometry", "PointLight", "QuadraticBezierCurve3", "Quaternion", "RingGeometry", "Shape", "ShapeGeometry", "SphereGeometry", "SpotLight", "TetrahedronGeometry", "TorusGeometry", "TorusKnotGeometry", "TubeGeometry", "Vector2", "Vector3"];
+  var MATH_ALLOWED = ["E", "PI", "abs", "acos", "asin", "atan", "atan2", "ceil", "cos", "exp", "floor", "hypot", "log", "max", "min", "pow", "random", "round", "sign", "sin", "sqrt", "tan", "trunc"];
+  function frozenCopy(src, names) {
+    var o = {};
+    for (var i = 0; i < names.length; i++) {
+      if (src[names[i]] !== undefined) o[names[i]] = src[names[i]];
+    }
+    return Object.freeze(o);
+  }
+  var SAFE_THREE = null, SAFE_MATH = null;
+  var mod = null;        // { root, update, sig, src, slow, t0 }
+  var lastGood = null;   // { src, sig }  the last module that ran well for GOOD_FRAMES frames
+  var pendingGood = null;
+  var GOOD_FRAMES = 120;
+  var lastSpec = null;
+  window.__coopStatus = { sig: "", state: "none", reason: "" };
+
+  function disposeTree(obj) {
+    obj.traverse(function (o) {
+      if (o.geometry && o.geometry.dispose) o.geometry.dispose();
+      if (o.material) {
+        var ms = Array.isArray(o.material) ? o.material : [o.material];
+        for (var i = 0; i < ms.length; i++) if (ms[i] && ms[i].dispose) ms[i].dispose();
+      }
+    });
+  }
+  function resetCamera() {
+    if (camera.parent) camera.parent.remove(camera);
+    camera.fov = 45; camera.near = 0.1; camera.far = 2000; camera.zoom = 1;
+    camera.position.set(0, 2, 6);
+    camera.rotation.set(0, 0, 0);
+    camera.lookAt(0, 0.5, 0);
+    camera.updateProjectionMatrix();
+  }
+  function unloadModule() {
+    if (!mod) return;
+    scene.remove(mod.root);
+    try { disposeTree(mod.root); } catch (e) {}
+    mod = null;
+  }
+  function runModule(src, sig) {
+    if (!SAFE_THREE) { SAFE_THREE = frozenCopy(THREE, THREE_ALLOWED); SAFE_MATH = frozenCopy(Math, MATH_ALLOWED); }
+    var root = new THREE.Group();
+    var fn;
+    try {
+      fn = new Function("THREE", "scene", "camera", "Math", src);
+    } catch (e) {
+      return { ok: false, reason: "syntax" };
+    }
+    var prevMod = mod;
+    if (prevMod) scene.remove(prevMod.root);
+    clearActors();
+    titleEl.textContent = ""; titleEl.style.display = "none";
+    resetCamera();
+    var t0 = performance.now(), upd;
+    try {
+      upd = fn(SAFE_THREE, root, camera, SAFE_MATH);
+    } catch (e) {
+      try { disposeTree(root); } catch (e2) {}
+      if (prevMod) scene.add(prevMod.root);
+      return { ok: false, reason: "build_error" };
+    }
+    var took = performance.now() - t0;
+    if (took > BUILD_MS || (upd !== undefined && typeof upd !== "function")) {
+      try { disposeTree(root); } catch (e3) {}
+      if (prevMod) scene.add(prevMod.root);
+      return { ok: false, reason: took > BUILD_MS ? "build_slow" : "bad_return" };
+    }
+    if (prevMod) { try { disposeTree(prevMod.root); } catch (e4) {} }
+    scene.add(root);
+    mod = { root: root, update: upd || null, sig: sig, src: src, slow: 0, frames: 0, t0: performance.now() };
+    return { ok: true, ms: Math.round(took) };
+  }
+  function fallBack(reason) {
+    var badSig = mod ? mod.sig : "";
+    unloadModule();
+    if (pendingGood && pendingGood.sig === badSig) pendingGood = null;
+    window.__coopStatus = { sig: badSig, state: "dropped", reason: reason };
+    if (lastGood && lastGood.sig !== badSig) {
+      var r = runModule(lastGood.src, lastGood.sig);
+      if (r.ok) return;
+    }
+    resetCamera();
+    if (lastSpec) window.applyScene(lastSpec);
+  }
+  window.applyModule = function (src, sig) {
+    if (typeof src !== "string" || src.length > 20000) return { ok: false, reason: "bad_src" };
+    var r = runModule(src, String(sig || ""));
+    if (r.ok) {
+      pendingGood = { src: src, sig: String(sig || "") };
+      window.__coopStatus = { sig: String(sig || ""), state: "ok", reason: "" };
+    } else {
+      window.__coopStatus = { sig: String(sig || ""), state: "rejected", reason: r.reason };
+      if (!mod) { resetCamera(); if (lastSpec) window.applyScene(lastSpec); }
+    }
+    if (renderer) renderer.render(scene, camera);
+    return r;
+  };
+  window.clearModule = function () {
+    unloadModule();
+    window.__coopStatus = { sig: "", state: "none", reason: "" };
+    return { ok: true };
+  };
+  function tickModule(nowMs, dt) {
+    if (!mod) return;
+    mod.frames += 1;
+    if (pendingGood && mod.frames >= GOOD_FRAMES && pendingGood.sig === mod.sig) {
+      lastGood = pendingGood;
+      pendingGood = null;
+    }
+    if (!mod.update) return;
+    var t0 = performance.now();
+    try {
+      mod.update((nowMs - mod.t0) / 1000, dt / 60);
+    } catch (e) {
+      fallBack("update_error");
+      return;
+    }
+    if (performance.now() - t0 > UPDATE_MS) {
+      mod.slow += 1;
+      if (mod.slow >= SLOW_FRAMES) fallBack("update_slow");
+    } else {
+      mod.slow = 0;
+    }
+  }
+
   // Boot with initial rotating cube matching demo_scene.json before CDP sends the first applyScene.
   window.applyScene({
     v: 1,
@@ -259,6 +394,7 @@
       a.mesh.rotation.y += a.spin[1] * dt;
       a.mesh.rotation.z += a.spin[2] * dt;
     }
+    tickModule(now, dt);
     if (renderer) {
       renderer.render(scene, camera);
     }
