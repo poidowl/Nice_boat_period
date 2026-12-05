@@ -229,6 +229,21 @@ fn dump_selfportrait_frame() {
 
 // ------------------------------------------------------------------------------------------------ T-39 live coding
 
+fn band_ink(img: &[u8], y0: i32, y1: i32) -> u32 {
+    let mut ink = 0u32;
+    for y in y0..y1 {
+        for x in 0..PANEL_W {
+            let i = ((y * PANEL_W + x) * 3) as usize;
+            let (r, g, b) = (img[i], img[i + 1], img[i + 2]);
+            // SIDE is [8, 10, 18]; caption ink is much lighter.
+            if (r as u16) + (g as u16) + (b as u16) > 80 {
+                ink += 1;
+            }
+        }
+    }
+    ink
+}
+
 fn ev_start(who: &str, seg: &str, vb: &str, subject: &str) -> String {
     ev_start_labels(who, seg, vb, subject, "", "")
 }
@@ -319,6 +334,39 @@ fn bilingual_slot_captions_say_who_drew_what() {
     assert!(r.as_deref().is_some_and(|s| s.starts_with("selfportrait:")), "{r:?}");
 }
 
+#[test]
+fn portrait_mode_does_not_repeat_the_slot_caption_at_the_top() {
+    let mut p = Panel::new();
+    p.apply_event(&ev_start_labels(
+        "Mac", "a", "240 210", "self-portrait", "Macの自画像", "Mac self-portrait",
+    ));
+    p.apply_event(&ev("end", "Mac", "a", None));
+    p.apply_event(&ev_start_labels(
+        "PC", "b", "200 330", "self-portrait", "PCの自画像", "PC self-portrait",
+    ));
+    let img = p.image();
+    let top = band_ink(img, 0, ART_Y0 - 1);
+    assert_eq!(top, 0, "top of the panel must stay empty while drawing, got {top} ink px");
+    let slots = band_ink(img, ART_Y0, ART_Y0 + 44);
+    assert!(slots > 200, "slot captions should be drawn, got {slots}");
+    p.apply_event(&ev("end", "PC", "b", None));
+    let top2 = band_ink(p.image(), 0, ART_Y0 - 1);
+    assert_eq!(top2, 0, "idle title must not come back after end, got {top2}");
+}
+
+#[test]
+fn partner_and_free_slot_captions_stay_on_the_slots() {
+    let mut p = Panel::new();
+    p.apply_event(&ev_start_labels("Mac", "a", "200 330", "portrait of PC", "Macが描いたPC", "PC, drawn by Mac"));
+    p.apply_event(&ev("end", "Mac", "a", None));
+    p.apply_event(&ev_start_labels("PC", "b", "240 240", "an onigiri", "PCが描いたおにぎり", "Onigiri, drawn by PC"));
+    assert_eq!(p.mac.label_ja, "Macが描いたPC");
+    assert_eq!(p.pc.label_ja, "PCが描いたおにぎり");
+    assert_eq!(p.pc.label_en, "Onigiri, drawn by PC");
+    assert_eq!(band_ink(p.image(), 0, ART_Y0 - 1), 0);
+    assert!(band_ink(p.image(), ART_Y0, ART_Y0 + 44) > 200);
+}
+
 /// Preview of bilingual drawer labels and the 3-line outfit caption
 /// (`T38_PREVIEW_DIR=... cargo test --release -- --ignored dump_labels_preview`).
 #[test]
@@ -333,22 +381,48 @@ fn dump_labels_preview() {
         out.extend_from_slice(img);
         out
     };
-    // 1. Left panel: Mac has finished a portrait of PC; PC is drawing Mac.
-    let mut p = Panel::new();
-    p.apply_event(&ev_start_labels("Mac", "a", "200 330", "portrait of PC", "Macが描いたPC", "PC, drawn by Mac"));
-    if let Ok(runs) = std::env::var("T38_RUNS") {
-        if let Ok(pc) = std::fs::read_to_string(format!("{runs}/pc_1.svg")) {
-            for l in pc.lines() {
-                p.apply_event(&ev("line", "Mac", "a", Some(l)));
+    let feed_svg = |p: &mut Panel, who: &str, seg: &str, path: &str, fallback: &str| {
+        if let Ok(runs) = std::env::var("T38_RUNS") {
+            if let Ok(svg) = std::fs::read_to_string(format!("{runs}/{path}")) {
+                for l in svg.lines() {
+                    p.apply_event(&ev("line", who, seg, Some(l)));
+                }
+                return;
             }
         }
-    } else {
-        p.apply_event(&ev("line", "Mac", "a", Some("<rect x=\"22\" y=\"8\" width=\"156\" height=\"314\" rx=\"10\" ry=\"10\" fill=\"#1C1E26\"/>")));
-    }
+        p.apply_event(&ev("line", who, seg, Some(fallback)));
+    };
+    let mac_body = "<rect x=\"8\" y=\"6\" width=\"224\" height=\"176\" rx=\"38\" ry=\"38\" fill=\"#E2E6EC\"/>";
+    let pc_body = "<rect x=\"22\" y=\"8\" width=\"156\" height=\"314\" rx=\"10\" ry=\"10\" fill=\"#1C1E26\"/>";
+    let onigiri = "<ellipse cx=\"120\" cy=\"140\" rx=\"70\" ry=\"62\" fill=\"#F5F0E6\"/><rect x=\"95\" y=\"175\" width=\"50\" height=\"28\" fill=\"#2A2A2A\"/>";
+
+    // 1a. Self-portrait round: both bodies, no title at the very top of the panel.
+    let mut p = Panel::new();
+    p.apply_event(&ev_start_labels("Mac", "a", "240 210", "self-portrait", "Macの自画像", "Mac self-portrait"));
+    feed_svg(&mut p, "Mac", "a", "mac_1.svg", mac_body);
+    p.apply_event(&ev("end", "Mac", "a", None));
+    p.apply_event(&ev_start_labels("PC", "b", "200 330", "self-portrait", "PCの自画像", "PC self-portrait"));
+    feed_svg(&mut p, "PC", "b", "pc_1.svg", pc_body);
+    std::fs::write(format!("{dir}/panel_self.ppm"), ppm(p.image(), PANEL_W, PANEL_H)).unwrap();
+
+    // 1b. Partner round.
+    let mut p = Panel::new();
+    p.apply_event(&ev_start_labels("Mac", "a", "200 330", "portrait of PC", "Macが描いたPC", "PC, drawn by Mac"));
+    feed_svg(&mut p, "Mac", "a", "pc_1.svg", pc_body);
     p.apply_event(&ev("end", "Mac", "a", None));
     p.apply_event(&ev_start_labels("PC", "b", "240 210", "portrait of Mac", "PCが描いたMac", "Mac, drawn by PC"));
-    p.apply_event(&ev("line", "PC", "b", Some("<rect x=\"8\" y=\"6\" width=\"224\" height=\"176\" rx=\"38\" ry=\"38\" fill=\"#E2E6EC\"/>")));
+    feed_svg(&mut p, "PC", "b", "mac_1.svg", mac_body);
+    std::fs::write(format!("{dir}/panel_partner.ppm"), ppm(p.image(), PANEL_W, PANEL_H)).unwrap();
     std::fs::write(format!("{dir}/panel_labels.ppm"), ppm(p.image(), PANEL_W, PANEL_H)).unwrap();
+
+    // 1c. Free subject (おにぎり) after a self-portrait remains in the other slot.
+    let mut p = Panel::new();
+    p.apply_event(&ev_start_labels("Mac", "a", "240 210", "self-portrait", "Macの自画像", "Mac self-portrait"));
+    feed_svg(&mut p, "Mac", "a", "mac_1.svg", mac_body);
+    p.apply_event(&ev("end", "Mac", "a", None));
+    p.apply_event(&ev_start_labels("PC", "c", "240 240", "an onigiri", "PCが描いたおにぎり", "Onigiri, drawn by PC"));
+    p.apply_event(&ev("line", "PC", "c", Some(onigiri)));
+    std::fs::write(format!("{dir}/panel_free.ppm"), ppm(p.image(), PANEL_W, PANEL_H)).unwrap();
 
     // 2. Right-column outfit caption on a dark column, just above ぬくみ's box.
     let mut buf = vec![8u8; WIDTH * HEIGHT * 3];
@@ -421,6 +495,8 @@ fn text_show_start_uses_written_by_and_skips_the_svg_whitelist() {
     assert!(!p.is_drawing());
     assert!(p.text_mode, "finished show stays on the panel");
     assert!(p.header().contains("Macが書いた占い"), "header stays after end: {}", p.header());
+    let top = band_ink(p.image(), 0, ART_Y0 - 1);
+    assert!(top > 200, "text-show caption stays at the top of the panel, got {top}");
 
     // A later SVG start leaves text mode.
     p.apply_event(&ev_start_labels("PC", "b", "240 210", "portrait of Mac", "PCが描いたMac", "Mac, drawn by PC"));
@@ -481,4 +557,147 @@ OUTPUT:
     }
     p.apply_event(&ev("end", "Mac", "play1", None));
     std::fs::write(format!("{dir}/textshow_preview.ppm"), ppm(p.image(), PANEL_W, PANEL_H)).unwrap();
+}
+
+
+#[test]
+fn roulette_spin_take_shows_gold_picks_and_still_trips_the_fuse() {
+    let mut p = Panel::new();
+    assert_eq!(
+        p.apply_event(&ev_start_text("Mac", "s1", "コメントルーレット", "Comment Roulette")),
+        None
+    );
+    assert!(p.text_mode);
+    assert!(p.header().contains("コメントルーレット"), "{}", p.header());
+    for l in [
+        "$ comment-roulette --pick 3",
+        "# no edits. no second try.",
+        "POOL: 8 orders (1 from viewers)",
+        "SPIN 1/3 ......",
+        ">> 1. a snail",
+        "SPIN 2/3 ......",
+        ">> 2. ラーメン",
+        "# Mac draws all 3 in one picture",
+    ] {
+        assert_eq!(p.apply_event(&ev("line", "Mac", "s1", Some(l))), None, "{l}");
+    }
+    let picks: Vec<_> = p.term_lines.iter().filter(|(_, k)| *k == TermKind::Punch).collect();
+    assert_eq!(picks.len(), 2, "{:?}", p.term_lines);
+    assert!(picks[1].0.contains("ラーメン"));
+    assert_eq!(p.mac.elems.len(), 0, "spin lines are text, never SVG");
+    // The next SVG take leaves the terminal.
+    let spin_top = band_ink(p.image(), 0, ART_Y0 - 1);
+    assert!(spin_top > 200, "roulette spin caption stays at the top, got {spin_top}");
+    p.apply_event("{\"t\": \"start\", \"who\": \"Mac\", \"seg\": \"d1\", \"vb\": \"240 240\", \"subject\": \"comment roulette\", \"label_ja\": \"Macが描いた注文絵\", \"label_en\": \"orders, drawn by Mac\"}");
+    assert!(!p.text_mode);
+    assert!(p.term_lines.is_empty());
+    assert!(p.header().contains("注文絵"), "{}", p.header());
+    assert_eq!(band_ink(p.image(), 0, ART_Y0 - 1), 0, "drawing take must not repeat the slot caption at the top");
+    assert!(band_ink(p.image(), ART_Y0, ART_Y0 + 44) > 200, "roulette drawing caption sits on the slot");
+
+    // A bad pick line (a viewer order that trips the fuse) → NICE_BOAT, nothing kept.
+    let mut q = Panel::new();
+    q.apply_event(&ev_start_text("PC", "s2", "コメントルーレット", "Comment Roulette"));
+    let r = q.apply_event(&ev("line", "PC", "s2", Some(">> 1. kill yourself today")));
+    assert!(r.is_some(), "expected NICE_BOAT, got {r:?}");
+    assert!(!q.text_mode);
+    assert!(q.term_lines.is_empty());
+}
+
+
+/// Offline preview of Comment Roulette (`T38_PREVIEW_DIR=... cargo test --release -- --ignored dump_roulette_preview`):
+/// the spin take, then the drawing with real M6 SVG lines from the play session.
+#[test]
+#[ignore]
+fn dump_roulette_preview() {
+    let Ok(dir) = std::env::var("T38_PREVIEW_DIR") else { return };
+    let ppm = |img: &[u8], w: i32, h: i32| {
+        let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
+        out.extend_from_slice(img);
+        out
+    };
+    let mut p = Panel::new();
+    p.apply_event(&ev_start_text("Mac", "sp", "コメントルーレット", "Comment Roulette"));
+    for l in [
+        "$ comment-roulette --pick 3",
+        "# no edits. no second try.",
+        "POOL: 8 orders (2 from viewers)",
+        "SPIN 1/3 ......",
+        ">> 1. viewer order",
+        "SPIN 2/3 ......",
+        ">> 2. ラーメン",
+        "SPIN 3/3 ......",
+        ">> 3. a snail / カタツムリ",
+        "# Mac draws all 3 in one picture",
+    ] {
+        p.apply_event(&ev("line", "Mac", "sp", Some(l)));
+    }
+    p.apply_event(&ev("end", "Mac", "sp", None));
+    std::fs::write(format!("{dir}/roulette_spin.ppm"), ppm(p.image(), PANEL_W, PANEL_H)).unwrap();
+
+    let mac = r##"<svg viewBox="0 0 240 240">
+<rect x="0" y="0" width="240" height="240" fill="#FFF5E6"/>
+<!-- cat body -->
+<ellipse cx="70" cy="185" rx="42" ry="38" fill="#FF9944"/>
+<!-- cat head -->
+<circle cx="70" cy="130" r="30" fill="#FF9944"/>
+<!-- left ear -->
+<ellipse cx="50" cy="105" rx="10" ry="16" fill="#FFBB77" transform="rotate(-15 50 105)"/>
+<!-- right ear -->
+<ellipse cx="90" cy="105" rx="10" ry="16" fill="#FFBB77" transform="rotate(15 90 105)"/>
+<!-- crown -->
+<rect x="50" y="92" width="40" height="12" fill="#FFD700" rx="2"/>
+<!-- ramen bowl -->
+<ellipse cx="180" cy="150" rx="45" ry="30" fill="#EE4444"/>
+<!-- ramen noodles -->
+<ellipse cx="180" cy="130" rx="38" ry="18" fill="#FFEEAA"/>
+<!-- eating person head -->
+<circle cx="180" cy="80" r="22" fill="#FFD5A8"/>
+<!-- snail shell -->
+<circle cx="120" cy="60" r="20" fill="#CC8844"/>
+<!-- snail"##;
+    let pc = r##"<svg viewBox="0 0 240 240">
+<!-- dark space background -->
+<rect x="0" y="0" width="240" height="240" rx="15" fill="#0B0B3A"/>
+<!-- moon in space -->
+<circle cx="55" cy="45" r="20" fill="#F5E6B8"/>
+<!-- planet ring -->
+<ellipse cx="190" cy="38" rx="22" ry="7" fill="#8B6FC0"/>
+<!-- planet body -->
+<circle cx="190" cy="38" r="14" fill="#C9A0FF"/>
+<!-- scarf wrap around neck -->
+<ellipse cx="120" cy="175" rx="55" ry="12" fill="#E84393"/>
+<!-- scarf hanging end -->
+<rect x="155" y="175" width="14" height="55" rx="7" fill="#E84393"/>
+<!-- lucky star -->
+<ellipse cx="120" cy="100" rx="40" ry="16" fill="#FFD700" transform="rotate(0 120 100)"/>
+<ellipse cx="120" cy="100" rx="40" ry="16" fill="#FFD700" transform="rotate(60 120 100)"/>
+<ellipse cx="120" cy="100" rx="40" ry="16" fill="#FFD700" transform="rotate(120 120 100)"/>
+<!-- star"##;
+    p.apply_event("{\"t\": \"start\", \"who\": \"Mac\", \"seg\": \"d1\", \"vb\": \"240 240\", \"subject\": \"comment roulette\", \"label_ja\": \"Macが描いた注文絵\", \"label_en\": \"orders, drawn by Mac\"}");
+    for l in mac.lines() {
+        p.apply_event(&ev("line", "Mac", "d1", Some(l)));
+    }
+    p.apply_event(&ev("end", "Mac", "d1", None));
+    p.apply_event("{\"t\": \"start\", \"who\": \"PC\", \"seg\": \"d2\", \"vb\": \"240 240\", \"subject\": \"comment roulette\", \"label_ja\": \"PCが描いた注文絵\", \"label_en\": \"orders, drawn by PC\"}");
+    for l in pc.lines() {
+        p.apply_event(&ev("line", "PC", "d2", Some(l)));
+    }
+    p.apply_event(&ev("end", "PC", "d2", None));
+    std::fs::write(format!("{dir}/roulette_draw.ppm"), ppm(p.image(), PANEL_W, PANEL_H)).unwrap();
+}
+
+
+#[test]
+fn roulette_slot_captions_fit_the_narrowest_slot_for_both_drawers() {
+    // PC's slot is the narrowest (193px); the JA and EN captions must both fit in it.
+    for (ja, en) in [("Macが描いた注文絵", "orders, drawn by Mac"), ("PCが描いた注文絵", "orders, drawn by PC")] {
+        let wj = crate::nukumi_outfit::text_width(ja);
+        let we = crate::nukumi_outfit::text_width(en);
+        assert!(wj <= 193, "{ja} is {wj}px");
+        assert!(we <= 193, "{en} is {we}px");
+        for ch in ja.chars().chain(en.chars()) {
+            assert!(crate::nukumi_outfit::text_width(&ch.to_string()) > 0 || ch == ' ', "no glyph for {ch}");
+        }
+    }
 }

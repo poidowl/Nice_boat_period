@@ -701,6 +701,13 @@ class InjectQueue:
     def __init__(self, work: Path):
         self.dir = work / "manzai_inject"
         self._mem: list[dict] = []
+        # コメントルーレット: 「ルーレット：〇〇」を注文として別に取っておく（accept_orders が True のときだけ。off なら普通のコメント）。
+        self.accept_orders = False
+        self.orders: list[str] = []
+
+    def take_orders(self) -> list[str]:
+        out, self.orders = self.orders, []
+        return out
 
     def put(self, text: str, source: str = "", to: str | None = None) -> None:
         self._mem.append({"text": text, "from": source, "to": to})
@@ -766,6 +773,12 @@ class InjectQueue:
                 else:
                     deferred.append(item)
                 continue
+            if self.accept_orders:
+                o = cm.extract_order(item["text"])
+                if o:
+                    self.orders = (self.orders + [o])[-6:]
+                    taken += 1
+                    continue
             ok, _why = cm.screen(item["text"])
             if not ok:
                 continue
@@ -987,6 +1000,8 @@ class Show:
         self._lc_thread: threading.Thread | None = None
         self._viewer_subjects: collections.deque = collections.deque(maxlen=3)  # ヒューズを通った視聴者のお題
         self._viewer_pending: list[tuple[int, str, float]] = []                  # (司会の行の seq, お題, 書いた時刻)
+        self._order_pending: list[tuple[int, str, float]] = []                   # (司会の行の seq, ルーレットの注文, 書いた時刻)
+        self._roulette_pool: collections.deque = collections.deque(maxlen=6)     # ヒューズを通った視聴者の注文
         self.meas: dict = {}
         self.topics_used: list[str] = []
         self.topic_src = "fixed"
@@ -1672,6 +1687,25 @@ class Show:
             else:
                 keep.append((seq, t, t0))
         self._viewer_pending = keep
+        keep = []
+        for seq, t, t0 in self._order_pending:
+            st = self._terminal(seq)
+            if st == "aired":
+                if t not in self._roulette_pool:
+                    self._roulette_pool.append(t)
+                self.log("lc_order", seq=seq, order=t, ok=True, pool=len(self._roulette_pool))
+            elif st or time.monotonic() - t0 > self.a.air_timeout:
+                self.log("lc_order", seq=seq, order=t, ok=False, status=st or "timeout")
+            else:
+                keep.append((seq, t, t0))
+        self._order_pending = keep
+
+    def _roulette_take(self) -> list[str]:
+        """ルーレットの枠が来たときに、たまった視聴者の注文を古い順に最大3つ渡す（渡したものは消える）。"""
+        out = []
+        while self._roulette_pool and len(out) < sp.ROULETTE_PICKS:
+            out.append(self._roulette_pool.popleft())
+        return out
 
     def lc_turn(self, i: int, boke: str, tsk: str) -> tuple[str, str]:
         """実況のターン: 描いている側が偶数番、見ている相方が奇数番。描いていない合間は前の絵の描き手から。"""
@@ -1695,7 +1729,15 @@ class Show:
         self.beat(force=True)
         self.maybe_livecoding()
         topic = self.board.label_ja()
+        if self.inject:
+            self.inject.accept_orders = sp.roulette_on(self.work)
         viewer_topic, comments = self.inject.pop_round() if self.inject else (None, [])
+        if self.inject:
+            for o in self.inject.take_orders():
+                # 視聴者の注文は外部由来の文字列なので、司会の行は kind=llm。流れたものだけルーレットの注文になる。
+                seq = self.say_mc(sp.mc_order_in(o), topic, kind="llm")
+                if seq is not None:
+                    self._order_pending.append((seq, o, time.monotonic()))
         if viewer_topic:
             # 視聴者のお題は「次の絵のお題」。司会の行（kind=llm）が M1 のヒューズを通って流れたら使う。
             self.log("inject_topic", topic=viewer_topic, use="drawing")
@@ -1796,7 +1838,8 @@ class Show:
                 )
                 return parsed
 
-            subj = self.rotation.next(frozenset(self.down), viewer, pick_free=pick_free)
+            subj = self.rotation.next(frozenset(self.down), viewer, pick_free=pick_free,
+                                      roulette=self._roulette_take if sp.roulette_on(self.work) else None)
             if subj is None:
                 self._lc_sleep(5.0)
                 continue
@@ -1809,6 +1852,11 @@ class Show:
                 self.board.add_line(line)
 
             self.board.begin(subj)
+            if subj.kind == "roulette":
+                # 絵の前の「回転」（モデルなし・決まった行を左の枠に出す）。そのあと同じ注文で絵を描く。
+                n_spin = sp.spin(self.work, subj, should_stop=lambda: self.stop.stopped() or not self.livecoding_on())
+                self.log("lc_roulette", who=SPEAKER[subj.drawer], picks=[o.en for o in subj.entries],
+                         viewers=sum(1 for o in subj.entries if o.viewer), spin_lines=n_spin)
             st = sp.draw(self.work, subj.drawer, b.url, b.model, gate=b.gate, subject=subj, on_line=on_line,
                          should_stop=lambda: self.stop.stopped() or not self.livecoding_on())
             last = self.board.end(bool(st.get("ok")), lines)
