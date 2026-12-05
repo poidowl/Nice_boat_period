@@ -577,6 +577,10 @@ fn term_kind(s: &str, await_punch: bool) -> (TermKind, bool) {
     if t.starts_with("OUTPUT") {
         return (TermKind::Output, true);
     }
+    // Comment Roulette: a pick line (">> 2. a snail") is gold, like the punchline.
+    if t.starts_with(">>") {
+        return (TermKind::Punch, false);
+    }
     if t.starts_with('#') || t.starts_with("<!--") {
         return (TermKind::Comment, false);
     }

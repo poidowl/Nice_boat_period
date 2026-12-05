@@ -922,7 +922,7 @@ mod tests {
     #[test]
     fn every_name_character_has_a_baked_glyph() {
         let n = glyph_chars().len();
-        assert_eq!(n, 424);
+        assert_eq!(n, 477);
         assert_eq!(
             glyph_bytes().len(),
             n + n * GLYPH_CELL * GLYPH_CELL,

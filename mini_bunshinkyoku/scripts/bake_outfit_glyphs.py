@@ -48,6 +48,8 @@ EXTRA = (
     "なにぬねのはばぱひびぴふぶぷへべぺほぼぽまみむめもゃやゅゆょよらりるれろゎわゐゑをんっ"
     "ァアィイゥウェエォオカガキギクグケゲコゴサザシジスズセゼソゾタダチヂッツヅテデトド"
     "ナニヌネノハバパヒビピフブプヘベペホボポマミムメモャヤュユョヨラリルレロヮワヰヱヲンヴー"
+    # コメントルーレット: 注文絵、よく来そうな視聴者の注文の漢字
+    "注文絵猫犬鳥魚花山川海空星月雨雪火水木森車船電天寿司麺飯肉卵茶酒本人子女男王冠帽笑顔手足目口耳鼻心宇宙猿馬牛虎竜象鹿熊兎蛇桜雲虹橋城家塔"
 )
 
 
@@ -95,7 +97,8 @@ def bake_finger(out_path):
 
 
 def main():
-    path = sys.argv[1] if len(sys.argv) > 1 else FONT
+    args = [a for a in sys.argv[1:] if not a.startswith('--')]
+    path = args[0] if args else FONT
     glyphs = glyphs_from_looks()
     font_cjk = ImageFont.truetype(path, 20, index=0)  # index 0 = JP
     font_latin = ImageFont.truetype(path, 14, index=0)
@@ -121,7 +124,8 @@ def main():
     pathlib.Path(chars_path).write_text(glyphs + '\n', encoding='utf-8')
     print(out, 'glyphs', len(glyphs), 'bytes', len(advances) + len(cells))
     print('GLYPHS=' + glyphs)
-    bake_finger(os.path.join(assets, 'point_down.rgba'))
+    if '--no-finger' not in sys.argv:  # the finger asset is unchanged by a glyph-only rebake
+        bake_finger(os.path.join(assets, 'point_down.rgba'))
 
 
 if __name__ == '__main__':
