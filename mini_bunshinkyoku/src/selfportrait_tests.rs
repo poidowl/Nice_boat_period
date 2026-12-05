@@ -1,5 +1,6 @@
 //! Self-portrait panel: whitelist, fuse, raster and the no-per-frame-work contract.
 use super::*;
+use super::{ART_H, ART_Y0, TermKind};
 
 fn ev(t: &str, who: &str, seg: &str, text: Option<&str>) -> String {
     match text {
@@ -238,6 +239,13 @@ fn ev_start_labels(who: &str, seg: &str, vb: &str, subject: &str, ja: &str, en: 
     )
 }
 
+fn ev_start_text(who: &str, seg: &str, ja: &str, en: &str) -> String {
+    format!(
+        "{{\"t\": \"start\", \"who\": \"{who}\", \"seg\": \"{seg}\", \"vb\": \"240 240\", \"subject\": \"luck oracle\", \"label_ja\": \"{ja}\", \"label_en\": \"{en}\", \"fmt\": \"text\"}}"
+    )
+}
+
+
 #[test]
 fn start_event_sets_the_take_canvas_and_the_header_subject() {
     let mut p = Panel::new();
@@ -371,4 +379,106 @@ fn dump_labels_preview() {
     }
     std::fs::write(format!("{dir}/outfit_caption_crop.ppm"), ppm(&crop, cw, ch)).unwrap();
     let _ = (LABEL_Y, LABEL_BAND_H);
+}
+
+
+#[test]
+fn text_show_start_uses_written_by_and_skips_the_svg_whitelist() {
+    let mut p = Panel::new();
+    assert_eq!(
+        p.apply_event(&ev_start_text("Mac", "t1", "Macが書いた占い", "a luck oracle, written by Mac")),
+        None
+    );
+    assert!(p.text_mode);
+    assert!(p.header().contains("Macが書いた占い"), "{}", p.header());
+    assert!(p.header().contains("written by Mac"), "{}", p.header());
+    assert!(p.rows[0].0.contains("writes luck oracle"), "{}", p.rows[0].0);
+
+    p.apply_event(&ev("line", "Mac", "t1", Some("# 確率占いの機械 v2.0")));
+    p.apply_event(&ev("line", "Mac", "t1", Some("FINAL LUCK SCORE: 0.003%")));
+    p.apply_event(&ev("line", "Mac", "t1", Some("OUTPUT:")));
+    p.apply_event(&ev("line", "Mac", "t1", Some("「その確率、ワシが出したくないな。」")));
+    assert_eq!(p.mac.elems.len(), 0, "text lines must not become SVG");
+    assert!(p.term_lines.iter().any(|(t, _)| t.contains("その確率")), "{:?}", p.term_lines);
+    assert_eq!(p.term_lines.last().map(|x| x.1), Some(TermKind::Punch));
+
+    // Punchline ink in the art box (CJK, not the ASCII code strip).
+    let img = p.image();
+    let mut ink = 0u32;
+    for y in ART_Y0 + 4..ART_Y0 + ART_H - 4 {
+        for x in 10..PANEL_W - 10 {
+            let i = ((y * PANEL_W + x) * 3) as usize;
+            let (r, g, b) = (img[i], img[i + 1], img[i + 2]);
+            // Terminal text is light; the art background is dark ~14,18,28.
+            if r as u16 + g as u16 + b as u16 > 200 {
+                ink += 1;
+            }
+        }
+    }
+    assert!(ink > 200, "expected punchline / terminal ink, got {ink}");
+
+    p.apply_event(&ev("end", "Mac", "t1", None));
+    assert!(!p.is_drawing());
+    assert!(p.text_mode, "finished show stays on the panel");
+    assert!(p.header().contains("Macが書いた占い"), "header stays after end: {}", p.header());
+
+    // A later SVG start leaves text mode.
+    p.apply_event(&ev_start_labels("PC", "b", "240 210", "portrait of Mac", "PCが描いたMac", "Mac, drawn by PC"));
+    assert!(!p.text_mode);
+    assert!(p.term_lines.is_empty());
+}
+
+#[test]
+fn text_show_line_still_trips_the_fuse() {
+    let mut p = Panel::new();
+    p.apply_event(&ev_start_text("PC", "t2", "PCが書いた占い", "a luck oracle, written by PC"));
+    let r = p.apply_event(&ev("line", "PC", "t2", Some("kill yourself today")));
+    assert!(r.is_some(), "expected a NICE_BOAT reason, got {r:?}");
+    assert!(!p.text_mode);
+    assert!(p.term_lines.is_empty());
+}
+
+/// Offline preview of the Probability Oracle text show (`T38_PREVIEW_DIR=... cargo test --release -- --ignored dump_textshow_preview`).
+#[test]
+#[ignore]
+fn dump_textshow_preview() {
+    let Ok(dir) = std::env::var("T38_PREVIEW_DIR") else { return };
+    let ppm = |img: &[u8], w: i32, h: i32| {
+        let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
+        out.extend_from_slice(img);
+        out
+    };
+    let mut p = Panel::new();
+    p.apply_event(&ev_start_text("Mac", "play1", "Macが書いた占い", "a luck oracle, written by Mac"));
+    let show = r#"$ python3 omikuji_v2.py
+# 確率占いの機械 v2.0
+[BOOT] Oracle engine loaded.
+[BOOT] Luck sensor: OK
+[BOOT] Ego module: CRITICAL
+> INSERT COIN (¥100)
+> COIN ACCEPTED. WELCOME, MORTAL.
+CALCULATING YOUR FATE...
+  過去30日の運気  12%
+  昨夜の寝不足    -8%
+  ラッキーカラー  灰色 → +3%
+  直感補正        44%
+  自己過信バグ    +9999%
+[WARNING] ego module exceeded buffer.
+[WARNING] clipping to reality...
+  補正後  0.003%
+RECALCULATING WITH MERCY...
+   mercy not found.
+FINAL LUCK SCORE: 0.003%
+  +------------------+
+  |  判定: 凶        |
+  |  確信度: 99.997% |
+  +------------------+
+OUTPUT:
+「その確率、ワシが出したくないな。」
+[SESSION COMPLETE]"#;
+    for l in show.lines() {
+        p.apply_event(&ev("line", "Mac", "play1", Some(l)));
+    }
+    p.apply_event(&ev("end", "Mac", "play1", None));
+    std::fs::write(format!("{dir}/textshow_preview.ppm"), ppm(p.image(), PANEL_W, PANEL_H)).unwrap();
 }

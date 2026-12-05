@@ -1,6 +1,6 @@
 //! Live self-portrait in the left column (T-38, P 2026-12-05: 「二人には自分自身をコーディングで描いてもらおう」).
 //!
-//! Mac and PC take turns writing an SVG of their own body. `scripts/manzai_selfportrait.py` streams the model and
+//! Mac and PC take turns writing an SVG of their own body, and once per cycle a text-only bit (`fmt=text`, 確率占いの機械). `scripts/manzai_selfportrait.py` streams the model and
 //! appends each *completed* line to `<work>/selfportrait/events.jsonl`. Here every line:
 //! 1. goes through the fuse (`check_english`, which runs the full `check_text` first). A `Block` triggers NICE_BOAT
 //!    like any other line and throws that drawing away. No exemption for code or comments.
@@ -552,6 +552,68 @@ fn draw_code_row(img: &mut [u8], y: i32, text: &str, kind: RowKind) {
     }
 }
 
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TermKind {
+    Code,
+    Comment,
+    Output,
+    Punch,
+}
+
+fn term_display(raw: &str) -> String {
+    strip_think(raw)
+        .chars()
+        .filter(|c| *c == '\t' || !c.is_control())
+        .take(80)
+        .collect()
+}
+
+fn term_kind(s: &str, await_punch: bool) -> (TermKind, bool) {
+    let t = s.trim();
+    if await_punch && !t.is_empty() {
+        return (TermKind::Punch, false);
+    }
+    if t.starts_with("OUTPUT") {
+        return (TermKind::Output, true);
+    }
+    if t.starts_with('#') || t.starts_with("<!--") {
+        return (TermKind::Comment, false);
+    }
+    if t.starts_with('「') || t.ends_with('」') {
+        return (TermKind::Punch, false);
+    }
+    (TermKind::Code, false)
+}
+
+fn term_colour(k: TermKind) -> [u8; 3] {
+    match k {
+        TermKind::Comment => [110, 200, 120],
+        TermKind::Code => [210, 220, 230],
+        TermKind::Output => [240, 200, 90],
+        TermKind::Punch => [255, 230, 140],
+    }
+}
+
+fn code_row_for_text(raw: &str) -> (String, RowKind) {
+    let t = strip_think(raw);
+    let has_cjk = t.chars().any(|c| !c.is_ascii());
+    if has_cjk {
+        if t.trim().starts_with("OUTPUT") {
+            return ("OUTPUT:".to_string(), RowKind::Remark);
+        }
+        // The art terminal shows the Japanese; the ASCII strip does not.
+        return ("(ja)".to_string(), RowKind::Remark);
+    }
+    let ascii = display_text(raw);
+    let kind = if ascii.trim_start().starts_with('#') || ascii.trim_start().starts_with("<!--") {
+        RowKind::Remark
+    } else {
+        RowKind::Code
+    };
+    (ascii, kind)
+}
+
 // ------------------------------------------------------------------------------------------------ state
 
 struct Slot {
@@ -595,6 +657,12 @@ pub struct Panel {
     rows: Vec<(String, RowKind)>,
     mac: Slot,
     pc: Slot,
+    /// `fmt=text` start: the art box is a terminal, not two portrait slots.
+    text_mode: bool,
+    term_lines: Vec<(String, TermKind)>,
+    await_punch: bool,
+    caption_ja: String,
+    caption_en: String,
     pub elems_drawn: usize,
     pub redraws: usize,
 }
@@ -623,6 +691,11 @@ impl Panel {
             rows: Vec::new(),
             mac: Slot::new(Who::Mac),
             pc: Slot::new(Who::Pc),
+            text_mode: false,
+            term_lines: Vec::new(),
+            await_punch: false,
+            caption_ja: String::new(),
+            caption_en: String::new(),
             elems_drawn: 0,
             redraws: 0,
         };
@@ -649,6 +722,9 @@ impl Panel {
             let fallback = self.subject.clone().unwrap_or_else(|| format!("{} is drawing", w.label()));
             return (String::new(), fallback);
         }
+        if self.text_mode && (!self.caption_ja.is_empty() || !self.caption_en.is_empty()) {
+            return (self.caption_ja.clone(), self.caption_en.clone());
+        }
         (String::new(), "Mac & PC live coding (SVG)".to_string())
     }
 
@@ -658,12 +734,62 @@ impl Panel {
     }
 
     /// Full repaint of the cached picture. Called on start/abort only; normal lines paint incrementally.
+    fn wrap_term_line(t: &str, max_w: i32) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut acc = String::new();
+        for ch in t.chars() {
+            let trial = format!("{acc}{ch}");
+            if !acc.is_empty() && crate::nukumi_outfit::text_width(&trial) > max_w {
+                out.push(std::mem::take(&mut acc));
+            }
+            acc.push(ch);
+        }
+        if !acc.is_empty() {
+            out.push(acc);
+        }
+        if out.is_empty() {
+            out.push(String::new());
+        }
+        out
+    }
+
+    fn redraw_terminal(&mut self) {
+        const TERM_X: i32 = 12;
+        const TERM_Y0: i32 = ART_Y0 + 6;
+        const TERM_LH: i32 = 22;
+        let max_rows = ((ART_H - 12) / TERM_LH) as usize;
+        let max_w = PANEL_W - 24;
+        // Wrap first, then keep the last rows so a long box never eats the punchline.
+        let mut rows: Vec<(String, TermKind)> = Vec::new();
+        for (t, kind) in &self.term_lines {
+            for piece in Self::wrap_term_line(t, max_w) {
+                rows.push((piece, *kind));
+            }
+        }
+        let start = rows.len().saturating_sub(max_rows);
+        let mut y = TERM_Y0;
+        for (piece, kind) in &rows[start..] {
+            if y + 20 > ART_Y0 + ART_H {
+                break;
+            }
+            crate::nukumi_outfit::draw_ui_text(
+                &mut self.img, PANEL_W, PANEL_H, TERM_X, y, piece, term_colour(*kind), None,
+            );
+            y += TERM_LH;
+        }
+    }
+
     fn redraw_all(&mut self) {
         self.redraws += 1;
         let img = &mut self.img;
         fill(img, 0, 0, PANEL_W, PANEL_H, SIDE);
         fill(img, 6, ART_Y0, PANEL_W - 12, ART_H, ART_EDGE);
         fill(img, 7, ART_Y0 + 1, PANEL_W - 14, ART_H - 2, ART_BG);
+        if self.text_mode {
+            self.redraw_terminal();
+            self.redraw_text();
+            return;
+        }
         for who in [Who::Mac, Who::Pc] {
             let (ox, _, s) = who.slot();
             let _ = s;
@@ -759,6 +885,8 @@ impl Panel {
                             self.aborted_seg = Some(seg);
                             self.drawing = None;
                             self.subject = None;
+                            self.text_mode = false;
+                            self.term_lines.clear();
                             self.rows.clear();
                             self.redraw_all();
                             return Some(format!("selfportrait:{reason}"));
@@ -791,6 +919,11 @@ impl Panel {
                 self.visible = true;
                 self.drawing = Some((who, seg));
                 self.aborted_seg = None;
+                self.text_mode = json_str(ev, "fmt").as_deref() == Some("text");
+                self.term_lines.clear();
+                self.await_punch = false;
+                self.caption_ja = label_ja.clone();
+                self.caption_en = label_en.clone();
                 let slot = self.slot_mut(who);
                 slot.elems.clear();
                 slot.vb = vb;
@@ -799,7 +932,11 @@ impl Panel {
                 self.rows.clear();
                 // The pipeline supplies the namespace; the model starts with the viewBox line.
                 let what = self.subject.clone().unwrap_or_else(|| "itself".to_string());
-                self.push_rows(&format!("<!-- {} draws {}, {}x{} -->", who.label(), what, vb.0, vb.1), RowKind::Remark);
+                if self.text_mode {
+                    self.push_rows(&format!("<!-- {} writes {} -->", who.label(), what), RowKind::Remark);
+                } else {
+                    self.push_rows(&format!("<!-- {} draws {}, {}x{} -->", who.label(), what, vb.0, vb.1), RowKind::Remark);
+                }
                 self.redraw_all();
                 None
             }
@@ -820,6 +957,8 @@ impl Panel {
                         self.aborted_seg = Some(seg);
                         self.drawing = None;
                         self.slot_mut(who).elems.clear();
+                        self.text_mode = false;
+                        self.term_lines.clear();
                         self.rows.clear();
                         self.redraw_all();
                         return Some(format!("selfportrait:{reason}"));
@@ -831,7 +970,23 @@ impl Panel {
                     }
                     Verdict::Allow => {}
                 }
-                // 2. Whitelist.
+                // 2. Text-show lines skip the SVG whitelist and go to the terminal.
+                if self.text_mode {
+                    let term = term_display(&raw);
+                    let (tk, next_punch) = term_kind(&term, self.await_punch);
+                    self.await_punch = next_punch;
+                    if !term.trim().is_empty() {
+                        self.term_lines.push((term, tk));
+                        if self.term_lines.len() > 40 {
+                            self.term_lines.drain(..self.term_lines.len() - 40);
+                        }
+                    }
+                    let (shown, rk) = code_row_for_text(&raw);
+                    self.push_rows(&shown, rk);
+                    self.redraw_all();
+                    return None;
+                }
+                // 3. Whitelist.
                 let shown = display_text(&raw);
                 let vb = self.slot_mut(who).vb;
                 match parse_line_vb(&raw, vb) {

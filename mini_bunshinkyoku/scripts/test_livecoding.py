@@ -45,11 +45,15 @@ class RotationTest(unittest.TestCase):
         got = [r.next() for _ in range(12)]
         self.assertEqual([s.drawer for s in got], ["maru3", "robo"] * 6)
         self.assertEqual([s.kind for s in got[:4]], ["self", "self", "partner", "partner"])
-        self.assertTrue(all(s.kind == "free" for s in got[4:]))
+        self.assertEqual([s.kind for s in got[4:6]], ["textshow", "textshow"])
+        self.assertTrue(all(s.kind == "free" for s in got[6:]))
         self.assertEqual(got[2].spec_key, "robo", "Mac draws PC from PC's sheet")
         self.assertEqual(got[2].viewbox, (200, 330))
         self.assertEqual(got[3].viewbox, (240, 210))
-        frees = [s.title_en for s in got[4:]]
+        self.assertEqual(got[4].title_ja, "確率占いの機械")
+        self.assertEqual(got[4].label_ja(), "Macが書いた占い")
+        self.assertEqual(got[5].label_en(), "a luck oracle, written by PC")
+        frees = [s.title_en for s in got[6:]]
         self.assertEqual(len(set(frees)), len(frees), "no repeats inside a short run")
         # 6 per drawer, then the cycle starts again with the self-portrait
         self.assertEqual([s.kind for s in (r.next(), r.next())], ["self", "self"])
@@ -68,8 +72,8 @@ class RotationTest(unittest.TestCase):
 
     def test_pick_free_uses_the_model_choice_and_falls_back_on_garbage_or_repeats(self):
         r = sp.Rotation(rng=__import__("random").Random(1))
-        # skip self+partner for both drawers
-        for _ in range(4):
+        # skip self+partner+textshow for both drawers
+        for _ in range(6):
             r.next()
         s = r.next(pick_free=lambda k, rec: ("a sunflower", "ひまわり", "yellow is nice"))
         self.assertEqual((s.kind, s.drawer, s.title_en, s.title_ja), ("free", "maru3", "a sunflower", "ひまわり"))
@@ -131,6 +135,30 @@ class RotationTest(unittest.TestCase):
         # catalog free announce stays kind=mc
         t, k = sp.mc_start(sp.Subject.free("robo", "a penguin", "ペンギン"), {"maru3": "Mac", "robo": "PC"})
         self.assertEqual(k, "mc")
+
+
+    def test_textshow_oracle_is_announced_as_llm_and_uses_wrote(self):
+        s = sp.Subject.textshow("maru3")
+        self.assertEqual(s.kind, "textshow")
+        self.assertEqual(s.label_ja(), "Macが書いた占い")
+        self.assertEqual(s.label_en(), "a luck oracle, written by Mac")
+        t, k = sp.mc_start(s, {"maru3": "Mac", "robo": "PC"})
+        self.assertEqual(k, "llm")
+        self.assertIn("確率占いの機械", t)
+        sys_t = s.system()
+        self.assertIn("OUTPUT:", sys_t)
+        self.assertIn("ワシ", sys_t)
+        self.assertNotIn("http://", sys_t)
+        for w in FORBIDDEN_ON_AIR:
+            self.assertNotIn(w, t)
+            self.assertNotIn(w, sys_t)
+        self.assertEqual(sp.LiveBoard._what(s), "a text bit: Probability Oracle")
+        rec = {"subject": s, "ok": True, "shapes": 0, "lines": 18, "score": None}
+        t, k = sp.mc_end(rec, {"maru3": "Mac", "robo": "PC"})
+        self.assertEqual(k, "mc")
+        self.assertIn("書いた占い", t)
+        self.assertIn("出来上がり", t)
+        self.assertNotIn("図形", t)
 
 
 class SubjectPromptTest(unittest.TestCase):
