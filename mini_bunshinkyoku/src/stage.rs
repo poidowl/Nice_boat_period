@@ -585,6 +585,11 @@ pub struct StageWorld {
     /// Tests pin the switch so the once-a-second re-read does not undo it.
     #[cfg(test)]
     avatar_pinned: bool,
+    /// T-45 layout (MC popup + relayout). Off switch restores the old stage byte-identically.
+    pub mc_popup: crate::layout::McPopup,
+    layout_on: bool,
+    #[cfg(test)]
+    layout_pinned: bool,
     /// Frames left for the panda between the two (Chinese line); 0 = hidden.
     panda_frames: u32,
 }
@@ -654,6 +659,13 @@ impl StageWorld {
             avatar_on: crate::avatar::env_allows(),
             #[cfg(test)]
             avatar_pinned: false,
+            mc_popup: crate::layout::McPopup::default(),
+            #[cfg(test)]
+            layout_on: false,
+            #[cfg(not(test))]
+            layout_on: crate::layout::env_allows(),
+            #[cfg(test)]
+            layout_pinned: true,
             panda_frames: 0,
         }
     }
@@ -662,6 +674,12 @@ impl StageWorld {
     pub(crate) fn set_avatar_on_for_test(&mut self, on: bool) {
         self.avatar_on = on;
         self.avatar_pinned = true;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_layout_on_for_test(&mut self, on: bool) {
+        self.layout_on = on;
+        self.layout_pinned = true;
     }
 
     /// Turns on the Rust ぬくみ in the right column unless `RUST_NUKUMI=0`. If the compiled-in
@@ -740,6 +758,13 @@ impl StageWorld {
             let pinned = false;
             if !pinned {
                 self.avatar_on = crate::avatar::switch_on_now();
+            }
+            #[cfg(test)]
+            let layout_pinned = self.layout_pinned;
+            #[cfg(not(test))]
+            let layout_pinned = false;
+            if !layout_pinned {
+                self.layout_on = crate::layout::switch_on_now();
             }
         }
         for cmd in crate::avatar::drain() {
@@ -826,6 +851,29 @@ impl StageWorld {
             self.panda_focus = 0.0;
         }
         let pan = (CROP_CENTRE_X as f32 - self.camera_x).round() as i32;
+        let blink = (frame_idx % 96) >= 92;
+
+        if self.layout_on {
+            // New layout is screen-space: no pan, no zoom, no studio actors in the centre.
+            self.camera_x = CROP_CENTRE_X as f32;
+            self.camera_zoom = ZOOM_NEUTRAL;
+            self.render_new_layout(
+                buf,
+                frame_idx,
+                state,
+                is_nukumi,
+                is_robo,
+                is_mc,
+                mouth_open,
+                cue,
+                overlay,
+                blink,
+                active_speaker,
+                brain,
+            );
+            self.update_motion_metric(buf);
+            return;
+        }
 
         // 1. Render living themed background + particles + spotlight cone
         render_themed_backdrop(
@@ -851,9 +899,7 @@ impl StageWorld {
             fill_rect(buf, 220 + pan + mark * 100, 472, 2, 16, desk_line, 160);
         }
 
-        let blink = (frame_idx % 96) >= 92;
-
-        // 2. Render ぬくみ on her mark. The camera, not the actor, does the moving.
+         // 2. Render ぬくみ on her mark. The camera, not the actor, does the moving.
         let nx = view_x(self.nukumi_x, self.camera_x);
         let ny = self.nukumi_y as i32;
         // T-43: a figure that became its partner's drawing is blitted from its cached sprite instead.
@@ -1048,6 +1094,186 @@ impl StageWorld {
         }
 
         self.update_motion_metric(buf);
+    }
+
+    /// T-45: left = live code, centre = artefacts, right = Mac & PC, MC pops up in the centre.
+    #[allow(clippy::too_many_arguments)]
+    fn render_new_layout(
+        &mut self,
+        buf: &mut [u8],
+        frame_idx: u64,
+        state: AirState,
+        is_nukumi: bool,
+        is_robo: bool,
+        is_mc: bool,
+        mouth_open: f32,
+        cue: &SceneCue,
+        overlay: Option<&SubtitleOverlay>,
+        blink: bool,
+        active_speaker: &str,
+        brain: &str,
+    ) {
+        use crate::layout::{self, CENTRE_X0, CENTRE_W, MAC_AX, MAC_AY, MC_SCALE, PC_AX, PC_AY};
+
+        // Flat sides + a dark gallery in the centre (no panning studio, no desk).
+        fill_rect(buf, 0, 0, WIDTH as i32, HEIGHT as i32, SIDE_FILL, 255);
+        layout::fill_gallery(buf);
+        layout::fill_right_floor(buf);
+
+        // Right column: Mac and PC (transformed avatar if one is installed).
+        let avatar_live = self.avatar_on && self.avatars.any();
+        let jaw_target = if avatar_live {
+            let (spans, t_ms): (&[MouthSpan], Option<u32>) = match self.lip.as_ref() {
+                Some((s, t)) => (s.as_slice(), Some(*t)),
+                None => (&[], None),
+            };
+            crate::avatar::mouth_target(true, spans, t_ms, mouth_open)
+        } else {
+            0.0
+        };
+        let mac_avatar = avatar_live
+            && self.avatars.draw(
+                buf,
+                Who::Mac,
+                MAC_AX,
+                MAC_AY,
+                FACING_SCALE * MAC_SIZE_BOOST,
+                if is_nukumi { 255 } else { 215 },
+                if is_nukumi { jaw_target } else { 0.0 },
+            );
+        if !mac_avatar {
+            draw_nukumi(
+                buf,
+                MAC_AX,
+                MAC_AY,
+                FACING_SCALE,
+                is_nukumi,
+                blink,
+                mouth_open,
+                cue.mood,
+                frame_idx,
+            );
+        }
+        let pc_avatar = avatar_live
+            && self.avatars.draw(
+                buf,
+                Who::Pc,
+                PC_AX,
+                PC_AY,
+                FACING_SCALE,
+                255,
+                if is_robo { jaw_target } else { 0.0 },
+            );
+        if !pc_avatar {
+            draw_robo_anka(
+                buf,
+                PC_AX,
+                PC_AY,
+                FACING_SCALE,
+                is_robo,
+                blink,
+                mouth_open,
+                state,
+                cue,
+                frame_idx,
+            );
+        }
+
+        // Left: live code. Centre: finished (and in-progress) artefacts. Cached; row memcpy only.
+        crate::selfportrait::draw_code_column(buf, frame_idx);
+        crate::selfportrait::draw_artifacts(buf);
+
+        draw_thinking_columns(buf);
+
+        // MC popup from the bottom of the centre column, over the artefacts, under the roster and subtitles.
+        if let Some(rn) = self.rust_nukumi.as_mut() {
+            if frame_idx % (FPS as u64) == 0 {
+                self.rust_nukumi_off = rust_nukumi_off_now();
+            }
+            if !self.rust_nukumi_off {
+                let (spans, t_ms): (&[MouthSpan], Option<u32>) = match self.lip.as_ref() {
+                    Some((s, t)) if is_mc => (s.as_slice(), Some(*t)),
+                    _ => (&[], None),
+                };
+                let lip = LipInput {
+                    speaking: is_mc && self.lip.is_some(),
+                    level: if is_mc { mouth_open } else { 0.0 },
+                    spans,
+                    t_ms,
+                };
+                self.mc_popup.tick(is_mc, t_ms, frame_idx);
+                // Keep lip-sync running even while she is off-screen.
+                let vis = self.mc_popup.visual();
+                let (bx, by) = layout::mc_box_at(vis);
+                // step() wants the un-swayed origin; sway is applied inside.
+                let (_ox, _oy, blink_v) = rn.step(frame_idx, &lip, bx, by);
+                if !self.mc_popup.hidden() {
+                    let clip = layout::centre_clip();
+                    rn.draw_ex(buf, _ox, _oy, MC_SCALE, blink_v, rn.brow(), false, Some(clip));
+                    let look = rn.look();
+                    layout::draw_caption_for(buf, bx, by, clip.0, clip.1, look.name, look.name_en);
+                }
+            }
+        }
+
+        // Roster and Japanese subtitle sit on top of the MC (P: 字幕は今の場所のまま).
+        draw_cb_lineup(buf, active_speaker, brain);
+
+        if state == AirState::Beep {
+            for k in 0..5 {
+                let gy = ((frame_idx * 37 + k * 131) % 440) as i32 + 20;
+                fill_rect(buf, CENTRE_X0, gy, CENTRE_W, 3, [251, 191, 36], 95);
+            }
+        }
+
+        // HUD (LIVE / theme) stays at the top of the centre column, as today.
+        let (badge_bg, badge_txt) = if state == AirState::Beep {
+            ([217, 119, 6], "BEEP")
+        } else {
+            ([220, 38, 38], "LIVE")
+        };
+        let hud_x = CROP_CENTRE_X - CROP_HALF_W + 14;
+        let desk_line = [129, 140, 248];
+        fill_rect(buf, hud_x, 18, 88, 32, badge_bg, 240);
+        draw_ascii(buf, hud_x + 16, 26, 2, badge_txt, [255, 255, 255]);
+        let hud_tag = if cue.blocking == StageBlocking::Standard {
+            cue.theme.as_str().to_ascii_uppercase()
+        } else {
+            format!(
+                "{}-{}",
+                cue.theme.as_str().to_ascii_uppercase(),
+                cue.blocking.as_str().to_ascii_uppercase()
+            )
+        };
+        let pill_w = (hud_tag.len() as i32 * 12 + 24).max(120);
+        fill_rect(buf, hud_x + 96, 18, pill_w, 32, [15, 23, 42], 195);
+        draw_ascii(buf, hud_x + 108, 26, 2, &hud_tag, desk_line);
+        if left_status_on() {
+            draw_llm_panel(buf, &llm_panel_snapshot(), frame_idx);
+        }
+
+        // Japanese subtitle card stays at y 526..678, drawn last so the popping MC and the artefacts sit under it.
+        let accent = if state == AirState::Beep {
+            [251, 191, 36]
+        } else {
+            desk_line
+        };
+        let card_x = CROP_CENTRE_X - CROP_HALF_W;
+        let card_w = CROP_HALF_W * 2;
+        fill_rect(buf, card_x, 526, card_w, 152, [12, 16, 28], 232);
+        fill_rect(buf, card_x, 526, 8, 152, accent, 255);
+        if let Some(ov) = overlay {
+            for oy in 0..ov.height.min(148) {
+                for ox in 0..ov.width.min((card_w - 8) as usize) {
+                    let s = (oy * ov.width + ox) * 3;
+                    let (r, g, b) = (ov.rgb[s], ov.rgb[s + 1], ov.rgb[s + 2]);
+                    let a = r.max(g).max(b);
+                    if a > 8 {
+                        blend_px(buf, card_x + 8 + ox as i32, 528 + oy as i32, [r, g, b], a);
+                    }
+                }
+            }
+        }
     }
 
     fn update_motion_metric(&mut self, buf: &[u8]) {
@@ -2133,7 +2359,7 @@ fn draw_thinking_columns(buf: &mut [u8]) {
 /// Model name on a line whose script is デ量's interview underlay.
 pub const DERYOU_LINE_BRAIN: &str = "qwen3.8-flash-next-q2_0";
 /// Model name on every other spoken line.
-pub const OTHER_LINE_BRAIN: &str = "Qwen3-30B";
+pub const OTHER_LINE_BRAIN: &str = "Qwen4-35B-A3B";
 
 /// `interview_` shelf ids are the Japanese lines written from デ量's answers.
 pub fn line_brain_model(script_id: &str) -> &'static str {
@@ -2716,19 +2942,19 @@ mod tests {
         );
         assert_eq!(
             cb_credit_line("ぬくみ", line_brain_model("kotatsu_01")),
-            "NUKUMI C.B. Qwen3-30B"
+            "NUKUMI C.B. Qwen4-35B-A3B"
         );
         assert_eq!(
             cb_credit_line("深夜プリン", OTHER_LINE_BRAIN),
-            "GUEST C.B. Qwen3-30B"
+            "GUEST C.B. Qwen4-35B-A3B"
         );
         let lined = cb_lineup("ロボアンカ", DERYOU_LINE_BRAIN);
         assert_eq!(
             lined,
             vec![
-                ("NUKUMI".to_string(), "Qwen3-30B".to_string()),
+                ("NUKUMI".to_string(), "Qwen4-35B-A3B".to_string()),
                 ("ROBO-ANKA".to_string(), DERYOU_LINE_BRAIN.to_string()),
-                ("GUEST".to_string(), "Qwen3-30B".to_string()),
+                ("GUEST".to_string(), "Qwen4-35B-A3B".to_string()),
             ]
         );
         assert!(lined.iter().all(|(name, brain)| {
@@ -2737,9 +2963,9 @@ mod tests {
         assert_eq!(
             cb_lineup("", ""),
             vec![
-                ("NUKUMI".to_string(), "Qwen3-30B".to_string()),
-                ("ROBO-ANKA".to_string(), "Qwen3-30B".to_string()),
-                ("GUEST".to_string(), "Qwen3-30B".to_string()),
+                ("NUKUMI".to_string(), "Qwen4-35B-A3B".to_string()),
+                ("ROBO-ANKA".to_string(), "Qwen4-35B-A3B".to_string()),
+                ("GUEST".to_string(), "Qwen4-35B-A3B".to_string()),
             ]
         );
     }
