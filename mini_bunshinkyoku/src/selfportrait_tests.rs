@@ -643,6 +643,58 @@ fn impossible_sum_take_colours_moves_miscounts_and_the_verdict_and_still_trips_t
 }
 
 
+#[test]
+fn planning_meeting_take_colours_the_ballot_and_still_trips_the_fuse() {
+    let mut p = Panel::new();
+    assert_eq!(p.apply_event(&ev_start_text("Mac", "kk1", "MacとPCのかいぎ", "Mac & PC: planning")), None);
+    assert!(p.text_mode);
+    assert!(p.header().contains("MacとPCのかいぎ"), "{}", p.header());
+    for l in [
+        "$ kikaku --brief uncertain,text,cooperate",
+        "# winner goes to the workshop. not built live.",
+        "# Mac pitches",
+        "A1 Silent Movie Subs [corner]",
+        "# Alternate subtitles; CUT if they clash",
+        "# votes",
+        "# Mac: B1 B3 -- locked room and the sum",
+        ">> TALLY: B1:2 B3:2",
+        ">> TIE: pick the lighter one",
+        ">> WINNER: B3 Impossible Sum",
+        "# already in the lineup: Impossible Sum",
+        ">> FILED: sent to the workshop list",
+    ] {
+        assert_eq!(p.apply_event(&ev("line", "Mac", "kk1", Some(l))), None, "{l}");
+    }
+    let kinds: Vec<TermKind> = p.term_lines.iter().map(|x| x.1).collect();
+    assert_eq!(kinds[0], TermKind::Code, "the command line");
+    assert_eq!(kinds[1], TermKind::Comment);
+    assert_eq!(kinds[3], TermKind::Code, "a pitch line is plain");
+    assert_eq!(kinds[7], TermKind::Punch, "the tally is gold");
+    assert_eq!(kinds[9], TermKind::Punch, "the winner is gold");
+    assert_eq!(kinds[11], TermKind::Punch, "filed is gold");
+    assert_eq!(p.mac.elems.len(), 0, "text only, never SVG");
+    assert_eq!(p.pc.elems.len(), 0);
+    let mut q = Panel::new();
+    q.apply_event(&ev_start_text("PC", "kk2", "MacとPCのかいぎ", "Mac & PC: planning"));
+    let r = q.apply_event(&ev("line", "PC", "kk2", Some("# PC: kill yourself today")));
+    assert!(r.is_some(), "expected NICE_BOAT, got {r:?}");
+    assert!(!q.text_mode);
+    assert!(q.term_lines.is_empty());
+}
+
+#[test]
+fn planning_meeting_captions_fit_the_narrowest_slot() {
+    for (ja, en) in [("MacとPCのかいぎ", "Mac & PC: planning")] {
+        let wj = crate::nukumi_outfit::text_width(ja);
+        let we = crate::nukumi_outfit::text_width(en);
+        assert!(wj <= 193, "{ja} is {wj}px");
+        assert!(we <= 193, "{en} is {we}px");
+        for ch in ja.chars().chain(en.chars()) {
+            assert!(crate::nukumi_outfit::text_width(&ch.to_string()) > 0 || ch == ' ', "no glyph for {ch}");
+        }
+    }
+}
+
 /// Offline preview of Comment Roulette (`T38_PREVIEW_DIR=... cargo test --release -- --ignored dump_roulette_preview`):
 /// the spin take, then the drawing with real M6 SVG lines from the play session.
 #[test]
@@ -801,4 +853,47 @@ fn dump_sumgame_preview() {
     }
     p.apply_event(&ev("end", "PC", "sg2", None));
     std::fs::write(format!("{dir}/sumgame_stuck.ppm"), ppm(p.image(), PANEL_W, PANEL_H)).unwrap();
+}
+
+/// Offline preview of the Planning Meeting (`T38_PREVIEW_DIR=... cargo test --release -- --ignored dump_kikaku_preview`).
+#[test]
+#[ignore]
+fn dump_kikaku_preview() {
+    let Ok(dir) = std::env::var("T38_PREVIEW_DIR") else { return };
+    let ppm = |img: &[u8], w: i32, h: i32| {
+        let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
+        out.extend_from_slice(img);
+        out
+    };
+    let mut p = Panel::new();
+    p.apply_event(&ev_start_text("Mac", "kk1", "MacとPCのかいぎ", "Mac & PC: planning"));
+    for l in [
+        "$ kikaku --brief uncertain,text,cooperate",
+        "# winner goes to the workshop. not built live.",
+        "# pitch 3 each, then vote.",
+        "# Mac pitches",
+        "A1 Ghost Story Relay [format]",
+        "# We alternate sentences building one story;",
+        "A2 Blind Map Coords [corner]",
+        "# I describe a maze verbally; PC navigates",
+        "A3 Two-Word Cinema [gag]",
+        "# We each type two words per turn building a",
+        "# PC pitches",
+        "B1 Chain Reaction Poem [format]",
+        "# Alternate one word per line to build a",
+        "B2 Simultaneous Confessions [gag]",
+        "# We each write a secret without seeing the",
+        "B3 Blind Recipe Duel [corner]",
+        "# One gives instructions, other follows",
+        "# votes",
+        "# Mac: A3 B3 -- Two-word cinema plus blind cooking? Chaos",
+        "# PC: A1 B3 -- Your ghost stories always end with me dead.",
+        ">> TALLY: A1:1 A3:1 B3:2",
+        ">> WINNER: B3 Blind Recipe Duel",
+        ">> FILED: sent to the workshop list",
+    ] {
+        p.apply_event(&ev("line", "Mac", "kk1", Some(l)));
+    }
+    p.apply_event(&ev("end", "Mac", "kk1", None));
+    std::fs::write(format!("{dir}/kikaku_preview.ppm"), ppm(p.image(), PANEL_W, PANEL_H)).unwrap();
 }

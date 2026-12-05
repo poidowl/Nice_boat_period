@@ -1109,5 +1109,313 @@ class SumRoundTest(unittest.TestCase):
 
 
 
+
+def kikaku_stream(url, model, system, user, max_tokens, timeout, stats, should_stop=lambda: False, gate=None, slot=None,
+                  grace=1.5):
+    """企画会議の偽モデル。Mac と PC が3案と2票を出す（同票で Impossible Sum が手軽なほうになる）。"""
+    stats["tokens"] = 40
+    if "Pitch your" in user or "EXACTLY 3 lines" in system:
+        if "You are Mac" in system:
+            text = ("1|Silent Movie Subs|corner|Alternate subtitles; CUT if they clash for 10 lines\n"
+                    "2|Two-Person Haiku|corner|Build one shared story; fail if it no longer coheres\n"
+                    "3|Blind Map Relay|gag|Walk a hidden map; 15 wrong steps and you fail")
+        else:
+            text = ("1|Locked-Room Text|corner|Escape in twelve moves or the room wins\n"
+                    "2|Blind Story Relay|corner|Reach a hidden ending or the plot collapses\n"
+                    "3|Impossible Sum|gag|Add to a target, each digit once, or bust")
+        yield from text.splitlines()
+        return
+    if "You are Mac" in system:
+        yield from "PICK: B1, B3\nSAY: locked room and the sum".splitlines()
+    else:
+        yield from "PICK: B1, B3\nSAY: genius or a total disaster".splitlines()
+
+
+class KikakuTest(unittest.TestCase):
+    """企画会議（案を出して投票し、当選を制作のリストに足す）。"""
+
+    def test_parse_pitches_votes_and_tie_break_prefers_the_lighter_idea(self):
+        raw = ("1|Silent Movie Subs|corner|Alternate subtitles; CUT if they clash\n"
+               "2|Two-Person Haiku|corner|One shared story must still cohere\n"
+               "3|Blind Map Relay|gag|Walk a hidden map or fail")
+        ps = sp.parse_kikaku_pitches(raw, "Mac")
+        self.assertEqual([p["en"] for p in ps], ["Silent Movie Subs", "Two-Person Haiku", "Blind Map Relay"])
+        self.assertEqual([p["type"] for p in ps], ["corner", "corner", "gag"])
+        self.assertTrue(all(p["what"] and p["what"].isascii() for p in ps))
+        # 古い5欄（日本語の題が入っていても英語だけ残す）
+        mixed = sp.parse_kikaku_pitches("1|Locked Room|閉室脱出|corner|Escape in 12 moves", "PC")
+        self.assertEqual((mixed[0]["en"], mixed[0]["type"], mixed[0]["what"]), ("Locked Room", "corner", "Escape in 12 moves"))
+        # 番号付きの崩れ行
+        loose = sp.parse_kikaku_pitches("1. A Quiet List - they take turns naming things", "Mac")
+        self.assertEqual(loose[0]["en"], "A Quiet List")
+        for i, p in enumerate(ps, 1):
+            p["id"] = f"A{i}"
+        for i, p in enumerate(sp.parse_kikaku_pitches(
+                "1|Locked-Room Text|corner|Escape in twelve moves\n"
+                "2|Blind Story Relay|corner|Hidden ending or collapse\n"
+                "3|Impossible Sum|gag|Add to a target or bust", "PC"), 1):
+            p["id"] = f"B{i}"
+            ps.append(p)
+        v1 = sp.parse_kikaku_vote("PICK: B1, B3\nSAY: locked room and the sum", ps)
+        v2 = sp.parse_kikaku_vote("B1 B3|genius or disaster", ps)
+        self.assertEqual(v1["ids"], ["B1", "B3"])
+        self.assertEqual(v2["ids"], ["B1", "B3"])
+        self.assertIn("locked room", v1["say"])
+        winner, tally, tied = sp.pick_kikaku_winner(ps, [v1, v2])
+        self.assertTrue(tied)
+        self.assertEqual((winner["id"], winner["en"], tally["B1"], tally["B3"]), ("B3", "Impossible Sum", 2, 2))
+        # 単独首位
+        v3 = sp.parse_kikaku_vote("PICK: A3, B1", ps)
+        winner, tally, tied = sp.pick_kikaku_winner(ps, [v1, v3])
+        self.assertFalse(tied)
+        self.assertEqual(winner["id"], "B1")
+        empty, tally, tied = sp.pick_kikaku_winner(ps, [{"ids": [], "say": ""}])
+        self.assertIsNone(empty)
+        self.assertFalse(tied)
+
+    def test_known_lineup_match_and_title_cleaning(self):
+        self.assertEqual(sp.match_kikaku_known({"en": "Impossible Sum", "what": "add to a target"}), "sumgame")
+        self.assertEqual(sp.match_kikaku_known({"en": "Comment Roulette", "what": "three orders"}), "roulette")
+        self.assertEqual(sp.match_kikaku_known({"en": "The Luck Oracle", "what": "a probability oracle show"}), "textshow")
+        self.assertIsNone(sp.match_kikaku_known({"en": "Silent Movie Subs", "what": "alternate subtitles"}))
+        t = sp.clean_kikaku_title("Silent Movie Subs \u2014 a long extra title here yes")
+        self.assertTrue(t.isascii() and "\u2014" not in t and len(t) <= 28, t)
+        self.assertEqual(sp.clean_remark("日本語だけ"), "")
+
+    def test_file_appends_jsonl_and_survives_a_second_winner(self):
+        with tempfile.TemporaryDirectory() as d:
+            w = Path(d)
+            a = {"winner_id": "B3", "title_en": "Impossible Sum"}
+            b = {"winner_id": "A1", "title_en": "Silent Movie Subs"}
+            self.assertTrue(sp.file_kikaku_winner(w, a))
+            self.assertTrue(sp.file_kikaku_winner(w, b))
+            recs = [json.loads(x) for x in (w / "kikaku_winners.jsonl").read_text().splitlines()]
+            self.assertEqual([r["winner_id"] for r in recs], ["B3", "A1"])
+
+    def test_prompts_are_cooperative_text_only_and_name_the_three_conditions(self):
+        t = sp.kikaku_pitch_system("maru3", [])
+        for needle in ("PLANNING MEETING", "UNCERTAIN", "OUTPUTTING TEXT", "TOGETHER", "NOT a contest",
+                       "workshop list", "plain ASCII", "Mac", "PC", "EXACTLY 3 lines"):
+            self.assertIn(needle, t)
+        self.assertNotIn("contest between", t.lower())
+        v = sp.kikaku_vote_system("robo", [{"id": "A1", "en": "X", "type": "gag", "who": "Mac", "what": "y"}])
+        self.assertIn("PICK:", v)
+        self.assertIn("not a contest", v.lower())
+        for w in FORBIDDEN_ON_AIR:
+            self.assertNotIn(w, t + v)
+        self.assertLessEqual(sp.KIKAKU_PITCH_TOKENS, 400)
+        self.assertLessEqual(sp.KIKAKU_VOTE_TOKENS, 400)
+
+    def test_subject_labels_mc_lines_and_glyphs(self):
+        s = sp.Subject.kikaku("robo")
+        self.assertEqual((s.kind, s.is_text, s.title_ja, s.header_en),
+                         ("kikaku", True, "企画会議", "Planning Meeting"))
+        self.assertEqual(s.label_ja(), "MacとPCのかいぎ")
+        self.assertEqual(s.label_en(), "Mac & PC: planning")
+        self.assertTrue(sp.glyph_covered(s.label_ja().replace("Mac", "").replace("PC", "")))
+        names = {"maru3": "Mac", "robo": "PC"}
+        t, k = sp.mc_start(s, names)
+        self.assertEqual(k, "mc")
+        self.assertIn("企画会議", t)
+        self.assertIn("できるかできないかわからないこと", t)
+        self.assertIn("テキストを出すとできること", t)
+        self.assertIn("二人で協力してやること", t)
+        last = {"subject": s, "ok": True, "shapes": 0, "lines": 12, "score": None}
+        s.result, s.winner, s.tied, s.already = "filed", {"en": "Silent Movie Subs"}, False, None
+        t, k = sp.mc_end(last, names)
+        self.assertEqual(k, "llm")
+        self.assertIn("Silent Movie Subs", t)
+        self.assertIn("制作のリストに入れました", t)
+        self.assertNotIn("今から作り", t)
+        s.result, s.tied = "filed", True
+        t, k = sp.mc_end(last, names)
+        self.assertIn("同票", t)
+        s.result, s.already, s.winner = "already", "sumgame", {"en": "Impossible Sum"}
+        t, k = sp.mc_end(last, names)
+        self.assertEqual(k, "mc")
+        self.assertIn("無理な足し算", t)
+        self.assertIn("もう番組に入っています", t)
+        s.result = "empty"
+        t, k = sp.mc_end(last, names)
+        self.assertEqual(k, "mc")
+        self.assertIn("案がまとまりませんでした", t)
+        s.result = None
+        last["ok"] = False
+        t, k = sp.mc_end(last, names)
+        self.assertIn("途中で止まって", t)
+        for w in FORBIDDEN_ON_AIR:
+            self.assertNotIn(w, t)
+
+    def test_board_context_is_a_meeting_and_does_not_claim_a_live_build(self):
+        s = sp.Subject.kikaku("maru3")
+        b = sp.LiveBoard()
+        b.begin(s)
+        for x in sp.kikaku_prelude():
+            b.add_line(x)
+        for me in ("maru3", "robo"):
+            w = b.context_en(me)
+            self.assertIn("PLANNING MEETING TOGETHER", w)
+            self.assertIn("workshop list", w)
+            self.assertNotIn("Tsukkomi on what", w)
+        s.result = "filed"
+        s.winner = {"en": "Silent Movie Subs"}
+        b.end(True, ["a"])
+        w = b.context_en("robo")
+        self.assertIn("just finished", w)
+        self.assertIn("workshop list", w)
+        self.assertIn("not being built now", w)
+
+    def test_rotation_inserts_a_meeting_every_n_regular_takes_without_consuming_a_slot(self):
+        import random
+        self.assertEqual(sp.KIKAKU_EVERY, 12)
+        r = sp.Rotation(rng=random.Random(4))
+        # スイッチ off（既定）では、今までどおり
+        kinds = [r.next(roulette=lambda: [], sumgame=lambda: []).kind for _ in range(12)]
+        self.assertEqual(kinds[8:], ["sumgame", "sumgame", "free", "free"])
+        self.assertNotIn("kikaku", kinds)
+        r2 = sp.Rotation(rng=random.Random(4))
+        got = [r2.next(roulette=lambda: [], sumgame=lambda: [], kikaku=True) for _ in range(13)]
+        kinds = [s.kind for s in got]
+        self.assertEqual(kinds[8:12], ["sumgame", "sumgame", "free", "free"])
+        self.assertEqual(kinds[12], "kikaku")
+        self.assertEqual(got[12].drawer, "maru3")
+        # 会議は中身の回転枠は消費しない（Mac の step は会議の前後で同じ）。描く人の交代はそのまま進む。
+        self.assertEqual(r2.step["maru3"], 6)
+        nxt = r2.next(roulette=lambda: [], sumgame=lambda: [], kikaku=True)
+        self.assertEqual((nxt.kind, nxt.drawer), ("self", "robo"))
+        self.assertEqual(r2.step["maru3"], 6)
+        mac = r2.next(roulette=lambda: [], sumgame=lambda: [], kikaku=True)
+        self.assertEqual((mac.kind, mac.drawer), ("self", "maru3"))
+        # 片方落ち → 会議は出さない
+        r3 = sp.Rotation(rng=random.Random(4))
+        for _ in range(12):
+            r3.next(roulette=lambda: [], sumgame=lambda: [], kikaku=True)
+        self.assertNotEqual(r3.next(frozenset({"robo"}), roulette=lambda: [], sumgame=lambda: [], kikaku=True).kind, "kikaku")
+
+    def test_switch_off_by_file_or_env(self):
+        with tempfile.TemporaryDirectory() as d:
+            w = Path(d)
+            os.environ.pop("MANZAI_KIKAKU", None)
+            self.assertTrue(sp.kikaku_on(w))
+            (w / "kikaku.off").write_text("")
+            self.assertFalse(sp.kikaku_on(w))
+            (w / "kikaku.off").unlink()
+            os.environ["MANZAI_KIKAKU"] = "0"
+            try:
+                self.assertFalse(sp.kikaku_on(w))
+            finally:
+                os.environ.pop("MANZAI_KIKAKU", None)
+            os.environ["MANZAI_KIKAKU_EVERY"] = "3"
+            try:
+                self.assertEqual(sp.kikaku_every(), 3)
+            finally:
+                os.environ.pop("MANZAI_KIKAKU_EVERY", None)
+            self.assertEqual(sp.kikaku_every(), 12)
+
+    def test_play_kikaku_streams_pitches_votes_files_a_winner_and_notes_the_lineup(self):
+        orig = sp.stream_yielding
+        sp.stream_yielding = kikaku_stream
+        self.addCleanup(setattr, sp, "stream_yielding", orig)
+        with tempfile.TemporaryDirectory() as d:
+            s = sp.Subject.kikaku("maru3")
+            seen = []
+            st = sp.play_kikaku(Path(d), s, {"maru3": ("u", "m", None), "robo": ("u", "m", None)}, on_line=seen.append)
+            evs = read_events(Path(d))
+            self.assertEqual(evs[0]["t"], "start")
+            self.assertEqual((evs[0]["fmt"], evs[0]["who"], evs[0]["label_ja"], evs[0]["subject"]),
+                             ("text", "Mac", "MacとPCのかいぎ", "Planning Meeting"))
+            lines = [e["text"] for e in evs if e["t"] == "line"]
+            self.assertEqual(lines, seen)
+            self.assertEqual(lines[:3], sp.kikaku_prelude())
+            self.assertIn("# Mac pitches", lines)
+            self.assertIn("# PC pitches", lines)
+            self.assertTrue(any(x.startswith("A1 ") for x in lines) and any(x.startswith("B3 ") for x in lines))
+            self.assertIn("# votes", lines)
+            self.assertTrue(any(x.startswith("# Mac:") and "B1" in x and "B3" in x for x in lines))
+            self.assertIn(">> TIE: pick the lighter one", lines)
+            self.assertEqual(lines[lines.index(">> TIE: pick the lighter one") + 1], ">> WINNER: B3 Impossible Sum")
+            self.assertIn("# already in the lineup: Impossible Sum", lines)
+            self.assertEqual(lines[-1], ">> FILED: sent to the workshop list")
+            self.assertEqual((st["result"], st["ok"], st["winner"], st["tied"], st["already"], st["filed"]),
+                             ("already", True, "B3", True, "sumgame", True))
+            self.assertEqual(s.result, "already")
+            self.assertEqual(evs[-1]["t"], "end")
+            recs = [json.loads(x) for x in (Path(d) / "kikaku_winners.jsonl").read_text().splitlines()]
+            self.assertEqual(recs[0]["winner_id"], "B3")
+            self.assertEqual(recs[0]["already"], "sumgame")
+            self.assertTrue(recs[0]["tied"])
+            for ln in lines:
+                self.assertTrue(ln.isascii(), ln)
+                self.assertLessEqual(len(ln), 60, ln)
+
+    def test_play_kikaku_stop_request_ends_the_take_cleanly(self):
+        orig = sp.stream_yielding
+        sp.stream_yielding = kikaku_stream
+        self.addCleanup(setattr, sp, "stream_yielding", orig)
+        with tempfile.TemporaryDirectory() as d:
+            s = sp.Subject.kikaku("maru3")
+            st = sp.play_kikaku(Path(d), s, {"maru3": ("u", "m", None), "robo": ("u", "m", None)},
+                                should_stop=lambda: True)
+            evs = read_events(Path(d))
+            self.assertEqual(evs[-1]["t"], "end")
+            self.assertFalse(evs[-1]["ok"])
+            self.assertFalse(st["ok"])
+            self.assertIsNone(s.result)
+            self.assertFalse((Path(d) / "kikaku_winners.jsonl").exists())
+
+    def test_worker_plays_the_meeting_and_the_switch_turns_it_off(self):
+        orig = sp.stream_yielding
+        for off in (False, True):
+            with tempfile.TemporaryDirectory() as d:
+                work = Path(d)
+                if off:
+                    (work / "kikaku.off").write_text("")
+                srv = LlamaServer(SAMPLE)
+                def route(*a, **k):
+                    if "PLANNING MEETING" in a[2]:
+                        return kikaku_stream(*a, **k)
+                    if "COOPERATIVE" in a[2] and "TARGET:" in a[2]:
+                        return solver_stream(*a, **k)
+                    return orig(*a, **k)
+                sp.stream_yielding = route
+                self.addCleanup(setattr, sp, "stream_yielding", orig)
+                try:
+                    a = L.build_args(["--work", d, "--talk-mode", "livecoding", "--drawing-first", "0",
+                                      "--drawing-gap", "0.05", "--no-detect-model"])
+                    show = L.Show(a, brains={"robo": L.Brain("robo", srv.url, "m", "PC"),
+                                             "maru3": L.Brain("maru3", srv.url, "m", "Mac")})
+                    for b in show.brains.values():
+                        b.gate.grace = 0
+                    def no_chat(*a, **k):
+                        raise RuntimeError("no subject chooser in this test")
+                    for b in show.brains.values():
+                        b.chat = no_chat
+                    show.rotation.since_kikaku = sp.kikaku_every()
+                    show.maybe_livecoding()
+                    th = show._lc_thread
+                    deadline = time.monotonic() + 15
+                    while time.monotonic() < deadline:
+                        if (work / "selfportrait" / "events.jsonl").exists() and \
+                                any(e.get("t") == "end" for e in read_events(work)):
+                            break
+                        time.sleep(0.05)
+                    (work / "selfportrait.off").write_text("")
+                    th.join(10)
+                finally:
+                    sp.stream_yielding = orig
+                    srv.close()
+                evs = read_events(work)
+                starts = [e for e in evs if e["t"] == "start"]
+                logs = [json.loads(x) for x in (work / "manzai_loop.log.jsonl").read_text().splitlines() if x.strip()]
+                if off:
+                    self.assertEqual([x for x in logs if x["ev"] == "lc_kikaku"], [])
+                    self.assertNotIn("MacとPCのかいぎ", [s.get("label_ja") for s in starts])
+                else:
+                    self.assertTrue(starts and starts[0]["label_ja"] == "MacとPCのかいぎ", starts)
+                    kik = [x for x in logs if x["ev"] == "lc_kikaku"]
+                    self.assertTrue(kik and kik[0]["result"] == "already" and kik[0]["winner"] == "B3", kik)
+                    self.assertTrue((work / "kikaku_winners.jsonl").exists())
+
+
 if __name__ == "__main__":
     unittest.main()

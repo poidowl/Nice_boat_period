@@ -621,6 +621,314 @@ def pick_sum_target(viewer_targets, rng: random.Random, recent=None) -> tuple[in
     return v, False
 
 
+
+KIKAKU_TITLE_EN = "Planning Meeting"
+KIKAKU_TITLE_JA = "企画会議"
+KIKAKU_LABEL_JA = "MacとPCのかいぎ"  # アトラスに 企/議 が無い（「MacとPCのきかくかいぎ」は 218px で枠に収まらない）
+KIKAKU_PITCH_TOKENS = 400
+KIKAKU_VOTE_TOKENS = 120
+KIKAKU_EVERY = 12            # 通常のお題がこの回数進んだら、1回はさむ（1周ぶん）
+KIKAKU_TYPES = ("corner", "gag", "format", "viewer", "other")
+KIKAKU_LIGHT = frozenset({"gag", "format"})
+# もう番組に入っている遊び（当たり判定は題と説明の英語を見る）
+KIKAKU_KNOWN = (
+    ("sumgame", ("impossible sum", "exact sum", "無理な足し算")),
+    ("roulette", ("comment roulette", "コメントルーレット")),
+    ("textshow", ("probability oracle", "luck oracle", "fortune oracle", "確率占い")),
+)
+KIKAKU_KNOWN_JA = {"sumgame": "無理な足し算", "roulette": "コメントルーレット", "textshow": "確率占い"}
+KIKAKU_KNOWN_EN = {"sumgame": "Impossible Sum", "roulette": "Comment Roulette", "textshow": "Probability Oracle"}
+
+
+def kikaku_on(work) -> bool:
+    """スイッチ。<work>/kikaku.off があるか MANZAI_KIKAKU=0 で止める（止めるとその回は通常のお題のまま）。"""
+    return not (Path(work) / "kikaku.off").exists() and os.environ.get(
+        "MANZAI_KIKAKU", "1").strip().lower() not in ("0", "off", "false", "no")
+
+
+def kikaku_every() -> int:
+    raw = os.environ.get("MANZAI_KIKAKU_EVERY", "").strip()
+    if raw.isdigit():
+        return max(1, int(raw))
+    return KIKAKU_EVERY
+
+
+def clean_kikaku_title(s: str, n: int = 28) -> str:
+    """題を画面用に整える（ASCII だけ・28 字まで）。"""
+    return clean_remark(s, n)
+
+
+def parse_kikaku_pitches(text: str, who: str) -> list[dict]:
+    """モデルの3案 "N|English title|type|one sentence" → 最大3件。形が崩れても行を拾う。日本語は捨てる。"""
+    out: list[dict] = []
+    for raw in strip_think_prefix(text or "").splitlines():
+        line = raw.strip().strip("`").strip()
+        if not line or line.lower().startswith(("example", "reply", "format")):
+            continue
+        parts = [p.strip() for p in line.split("|")]
+        typ, en, what = "other", "", ""
+        if len(parts) >= 4 and re.match(r"^\W*\d", parts[0]):
+            # 4欄（題|type|説明）または古い5欄（題|日本語|type|説明）
+            typ = parts[2].lower() if parts[2].lower() in KIKAKU_TYPES else (
+                parts[3].lower() if len(parts) >= 5 and parts[3].lower() in KIKAKU_TYPES else "other")
+            en = parts[1]
+            what = " | ".join(parts[4:] if typ == (parts[3].lower() if len(parts) >= 5 else "") else parts[3:])
+        elif len(parts) >= 3 and re.match(r"^\W*\d", parts[0]):
+            mid = [p.lower() for p in parts[1:]]
+            typ = next((p for p in mid if p in KIKAKU_TYPES), "other")
+            rest = [p for p in parts[1:] if p.lower() != typ]
+            en = rest[0] if rest else ""
+            what = " | ".join(rest[1:])
+        else:
+            m = re.match(r"^\W*\d+[.):]?\s*(.+?)\s*[-:]\s*(.+)$", line)
+            if not m:
+                continue
+            en, typ, what = m.group(1), "other", m.group(2)
+        if typ not in KIKAKU_TYPES:
+            typ = "other"
+        en, what = clean_kikaku_title(en), clean_remark(what, 44)
+        if en:
+            out.append({"who": who, "en": en, "type": typ, "what": what})
+    if not out:
+        t = clean_kikaku_title(" ".join((text or "").split()), 40)
+        if t:
+            out.append({"who": who, "en": t, "type": "other", "what": ""})
+    return out[:3]
+
+
+def parse_kikaku_vote(text: str, pitches) -> dict:
+    """投票 "PICK: A1, B3" / "A1 B3|reason" → {ids, say}。ids は有効なもの最大2つ。"""
+    raw = strip_think_prefix(text or "").strip()
+    valid = {p["id"] for p in pitches}
+    ids: list[str] = []
+    m = re.search(r"PICK\s*:\s*(.+)", raw, re.I)
+    blob = m.group(1) if m else raw
+    ids = [i for i in dict.fromkeys(re.findall(r"\b([AB][1-3])\b", blob.upper())) if i in valid][:2]
+    say = ""
+    m2 = re.search(r"SAY\s*:\s*(.+)", raw, re.I)
+    if m2:
+        say = clean_remark(m2.group(1), 44)
+    if not say:
+        # 一行形式 "A1 B3|reason" または残りの英文
+        if "|" in raw:
+            say = clean_remark(raw.split("|", 1)[1], 44)
+        elif not m:
+            say = clean_remark(re.sub(r"\b[AB][1-3]\b", " ", raw, flags=re.I), 44)
+    return {"ids": ids, "say": say}
+
+
+def pick_kikaku_winner(pitches, votes) -> tuple[dict | None, dict, bool]:
+    """得票が一番多い案。同票なら gag/format（手軽なほう）を優先し、それでも同じなら ID 順。→ (案, 得票, 同票だったか)"""
+    tally = {p["id"]: 0 for p in pitches}
+    for v in votes:
+        for i in v["ids"]:
+            if i in tally:
+                tally[i] += 1
+    if not any(tally.values()):
+        return None, tally, False
+    top = max(tally.values())
+    tied = [p for p in pitches if tally[p["id"]] == top]
+    if len(tied) == 1:
+        return tied[0], tally, False
+    tied.sort(key=lambda p: (0 if p["type"] in KIKAKU_LIGHT else 1, p["id"]))
+    return tied[0], tally, True
+
+
+def match_kikaku_known(pitch) -> str | None:
+    """もう番組に入っている遊びか。題と説明を見る。"""
+    blob = f"{pitch.get('en') or ''} {pitch.get('what') or ''}".lower()
+    for kind, keys in KIKAKU_KNOWN:
+        if any(k in blob for k in keys):
+            return kind
+    return None
+
+
+def file_kikaku_winner(work: Path, rec: dict) -> bool:
+    """当選案を <work>/kikaku_winners.jsonl に1行足す（制作のリスト。配信では作らない）。"""
+    path = Path(work) / "kikaku_winners.jsonl"
+    line = json.dumps(rec, ensure_ascii=False, separators=(",", ":")) + "\n"
+    try:
+        with path.open("a", encoding="utf-8") as f:
+            f.write(line)
+            f.flush()
+            os.fsync(f.fileno())
+        return True
+    except OSError:
+        return False
+
+
+def kikaku_pitch_system(me: str, already: list) -> str:
+    """3案を出すプロンプト。3条件を守り、ASCII の3行だけ返す。"""
+    name, partner = WHO[me], WHO[PARTNER[me]]
+    lined = ("WHAT IS ALREADY ON THE STREAM (do not only re-pitch these; a new idea is better):\n"
+             "- SVG drawings: self-portrait, partner portrait, free subjects, viewer requests.\n"
+             "- Probability Oracle (text luck show).\n"
+             "- Comment Roulette (three orders drawn in one picture).\n"
+             "- Impossible Sum (cooperative exact-sum challenge, numbers 1-9 each used once).\n")
+    if already:
+        lined += "Your partner already pitched (do not repeat): " + "; ".join(p["en"] for p in already) + "\n"
+    return (
+        f"You are {name}, a computer comedian on a live manzai stream. Your partner is {partner}. "
+        "You two are in a PLANNING MEETING, live, in a terminal. You will each pitch 3 ideas for a NEW show, then both vote. "
+        "The winner is not built live: it is filed to the workshop list for later.\n\n"
+        "The host's brief: a new show must meet ALL THREE conditions:\n"
+        "(1) It is genuinely UNCERTAIN whether you two can pull it off: a real challenge that could FAIL on air.\n"
+        "(2) It can be done purely by OUTPUTTING TEXT in the left terminal box. No drawing, no SVG.\n"
+        "(3) You two do it TOGETHER, cooperating toward one shared goal. It is NOT a contest; no winner and loser between you.\n"
+        "It must work with zero viewers (viewer input is only a bonus). No code execution. "
+        "No model call per video frame. Success or failure must be visible in the text itself.\n\n"
+        + lined + "\n"
+        "Reply with EXACTLY 3 lines and nothing else, plain ASCII only, no Japanese, no markdown, no em dashes. "
+        "Each line has 4 fields separated by | :\n"
+        "N|short English title|type|what appears in the terminal, what counts as success, and how it can fail; at most 20 words\n"
+        "type is one of: corner, gag, format, viewer, other.\n"
+        "Example: 1|Silent Movie Subs|corner|You alternate subtitles; the MC calls CUT if they clash for 10 lines"
+    )
+
+
+def kikaku_vote_system(me: str, pitches) -> str:
+    name, partner = WHO[me], WHO[PARTNER[me]]
+    catalog = "\n".join(f"{p['id']}. {p['en']} [{p['type']}] ({p['who']}): {p['what']}" for p in pitches)
+    return (
+        f"You are {name}, a computer comedian on a live manzai stream. Your partner is {partner}. "
+        "You two are voting in a PLANNING MEETING. Pick the TWO ideas that best meet all three conditions "
+        "(uncertain whether you can pull it off, text only, you two cooperate) and would be the most fun on air. "
+        "You may pick your own or your partner's. Pick two different ids. This is not a contest between you.\n\n"
+        "Ballot:\n" + catalog + "\n\n"
+        "Reply with EXACTLY 2 lines and nothing else, plain ASCII only, no em dashes:\n"
+        "PICK: <id>, <id>\n"
+        "SAY: one short remark to your partner, at most 8 words"
+    )
+
+
+def kikaku_prelude() -> list[str]:
+    return ["$ kikaku --brief uncertain,text,cooperate",
+            "# winner goes to the workshop. not built live.",
+            "# pitch 3 each, then vote."]
+
+
+def play_kikaku(work: Path, subj: "Subject", brains: dict, events: Events | None = None, should_stop=lambda: False,
+                on_line=None, timeout: float = 90.0, grace: float = 1.5) -> dict:
+    """企画会議を一回。brains = {"maru3": (url, model, gate), "robo": (...)}。
+    Mac と PC が3案ずつ出し、2票ずつ入れて、当選を制作のリスト（kikaku_winners.jsonl）に足す。
+    配信の中では実装しない。行は一手ごとに events に足す（左の枠はテキスト表示）。"""
+    ev = events or Events(work)
+    start_key = subj.drawer
+    seg = f"{int(time.time() * 1000)}-{start_key}-kikaku"
+    stats: dict = {"who": WHO[start_key], "seg": seg, "lines": 0, "subject": subj.kind, "title": subj.title_en}
+    order = [start_key, PARTNER[start_key]]
+
+    def put(line: str) -> None:
+        ev.put(t="line", who=WHO[start_key], seg=seg, text=line)
+        stats["lines"] += 1
+        if on_line is not None:
+            on_line(line)
+
+    def ask(key: str, system: str, user: str, tokens: int) -> str:
+        url, model, gate = brains[key]
+        st: dict = {}
+        chunks: list[str] = []
+        for line in stream_yielding(url, model, system, user, tokens, timeout, st,
+                                    should_stop, gate, DRAW_SLOT.get(key), grace):
+            chunks.append(line)
+        return "\n".join(chunks)
+
+    ev.put(t="start", who=WHO[start_key], seg=seg, vb=f"{subj.viewbox[0]} {subj.viewbox[1]}", subject=subj.header_en,
+           label_ja=subj.label_ja(), label_en=subj.label_en(), fmt="text")
+    ok = True
+    pitches: list[dict] = []
+    votes: list[dict] = []
+    winner = None
+    tied = False
+    already = None
+    filed = False
+    result = None
+    try:
+        for ln in kikaku_prelude():
+            put(ln)
+        if should_stop():
+            ok = False
+        for key in order:
+            if not ok or should_stop():
+                ok = False
+                break
+            put(f"# {WHO[key]} pitches")
+            got = ask(key, kikaku_pitch_system(key, pitches), "Pitch your 3 ideas now.", KIKAKU_PITCH_TOKENS)
+            parsed = parse_kikaku_pitches(got, WHO[key])
+            tag = "A" if key == "maru3" else "B"
+            for i, p in enumerate(parsed, 1):
+                p["id"] = f"{tag}{i}"
+            if not parsed:
+                put(f"!! {WHO[key]} fumbled: no pitch")
+            for p in parsed:
+                put(f"{p['id']} {p['en']} [{p['type']}]")
+                if p["what"]:
+                    put(f"# {p['what']}")
+            pitches += parsed
+        if ok and not should_stop() and pitches:
+            put("# votes")
+            for key in order:
+                if should_stop():
+                    ok = False
+                    break
+                got = ask(key, kikaku_vote_system(key, pitches), "Cast your vote now.", KIKAKU_VOTE_TOKENS)
+                v = parse_kikaku_vote(got, pitches)
+                v["who"] = WHO[key]
+                votes.append(v)
+                ids = " ".join(v["ids"]) or "no pick"
+                remark = f" -- {v['say']}" if v["say"] else ""
+                put(f"# {WHO[key]}: {ids}{remark}")
+        if ok and not should_stop():
+            winner, tally, tied = pick_kikaku_winner(pitches, votes)
+            shown = " ".join(f"{i}:{n}" for i, n in tally.items() if n) or "none"
+            put(f">> TALLY: {shown}")
+            if winner is None:
+                result = "empty"
+                put(">> NO WINNER")
+            else:
+                if tied:
+                    put(">> TIE: pick the lighter one")
+                put(f">> WINNER: {winner['id']} {winner['en']}")
+                already = match_kikaku_known(winner)
+                if already:
+                    put(f"# already in the lineup: {KIKAKU_KNOWN_EN[already]}")
+                rec = {
+                    "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+                    "starter": WHO[start_key],
+                    "winner_id": winner["id"],
+                    "title_en": winner["en"],
+                    "type": winner["type"],
+                    "blurb": winner["what"],
+                    "by": winner["who"],
+                    "tied": tied,
+                    "already": already,
+                    "tally": tally,
+                    "votes": [{"who": v["who"], "ids": v["ids"], "say": v["say"]} for v in votes],
+                    "pitches": [{"id": p["id"], "who": p["who"], "en": p["en"], "type": p["type"], "what": p["what"]}
+                                for p in pitches],
+                }
+                filed = file_kikaku_winner(work, rec)
+                if filed:
+                    put(">> FILED: sent to the workshop list")
+                else:
+                    put("!! could not write the workshop list")
+                result = "already" if already else "filed"
+        else:
+            ok = False
+    except (urllib.error.URLError, OSError, ValueError, KeyError):
+        ok = False
+    subj.result = result
+    subj.winner = winner
+    subj.tied = tied
+    subj.already = already
+    stats.update(ok=ok, result=result, winner=(None if winner is None else winner["id"]),
+                 title_en=(None if winner is None else winner["en"]), tied=tied, already=already, filed=filed,
+                 pitches=len(pitches))
+    ev.put(t="end", who=WHO[start_key], seg=seg, ok=ok, lines=stats["lines"])
+    return stats
+
+
+
 _GLYPHS: set | None = None
 
 
@@ -797,10 +1105,18 @@ class Subject:
         return cls("sumgame", key, SUM_TITLE_EN, SUM_TITLE_JA, FREE_VIEWBOX, None, SUM_TURN_TOKENS,
                    game=SumGame(target), viewer_target=viewer_target)
 
+    @classmethod
+    def kikaku(cls, key: str) -> "Subject":
+        s = cls("kikaku", key, KIKAKU_TITLE_EN, KIKAKU_TITLE_JA, FREE_VIEWBOX, None, KIKAKU_PITCH_TOKENS)
+        s.winner = None
+        s.tied = False
+        s.already = None
+        return s
+
     @property
     def is_text(self) -> bool:
         """絵ではなくテキストだけの番組（左の枠が端末になる）。"""
-        return self.kind in ("textshow", "sumgame")
+        return self.kind in ("textshow", "sumgame", "kikaku")
 
     @property
     def header_en(self) -> str:
@@ -825,6 +1141,8 @@ class Subject:
             return "占い"
         if self.kind == "sumgame":
             return "足し算"
+        if self.kind == "kikaku":
+            return "きかく"
         if self.kind == "roulette":
             return "注文絵"
         return {
@@ -847,6 +1165,8 @@ class Subject:
             return "a luck oracle"
         if self.kind == "sumgame":
             return "an exact sum"
+        if self.kind == "kikaku":
+            return "a planning meeting"
         if self.kind == "roulette":
             return "orders"
         t = self.title_en
@@ -863,6 +1183,8 @@ class Subject:
             return f"{WHO[self.drawer]}の自画像"
         if self.kind == "sumgame":
             return "MacとPCの足し算"          # 二人でやる。「が書いた」は付けない
+        if self.kind == "kikaku":
+            return KIKAKU_LABEL_JA            # 二人の会議。アトラスに 企/議 が無いので「かいぎ」
         if self.is_text:
             verb = "が書く" if drawing else "が書いた"
             return f"{WHO[self.drawer]}{verb}{self.short_ja()}"
@@ -875,6 +1197,8 @@ class Subject:
             return f"{d} self-portrait"
         if self.kind == "sumgame":
             return "Mac & PC: exact sum"
+        if self.kind == "kikaku":
+            return "Mac & PC: planning"
         if self.is_text:
             return f"{d} writes {sub}" if drawing else f"{sub}, written by {d}"
         return f"{d} draws {sub}" if drawing else f"{sub}, drawn by {d}"
@@ -897,6 +1221,8 @@ class Subject:
             return textshow_system(self)
         if self.kind == "sumgame":
             return sum_system(self.drawer, self.game)
+        if self.kind == "kikaku":
+            return kikaku_pitch_system(self.drawer, [])
         if self.kind == "roulette":
             return roulette_system(self)
         task = TASK_FREE.replace("{TITLE}", self.title_en if self.kind == "free" else f"「{self.title_en}」 (a viewer's request)")
@@ -914,6 +1240,8 @@ class Subject:
             return "Write the show now, line by line, and end on the punchline output."
         if self.kind == "sumgame":
             return "Your move now."
+        if self.kind == "kikaku":
+            return "Pitch your 3 ideas now."
         if self.kind == "roulette":
             return "Start drawing all three orders now. No erasing."
         return "Start drawing now."
@@ -1185,6 +1513,7 @@ class Rotation:
         self.recent: deque = deque(maxlen=max(1, len(self.free) // 2))
         self.house_recent: deque = deque(maxlen=ROULETTE_HOUSE_POOL)
         self.sum_recent: deque = deque(maxlen=4)      # 最近の目標（同じ数を続けない）
+        self.since_kikaku = 0                          # 企画会議のあとに進んだ通常のお題の数
 
     def next_drawer(self, down: set | frozenset = frozenset()) -> str | None:
         k = KEYS_ORDER[self.turn % len(KEYS_ORDER)]
@@ -1193,16 +1522,21 @@ class Rotation:
         return None if k in down else k
 
     def next(self, down: set | frozenset = frozenset(), viewer: str | None = None,
-             pick_free=None, roulette=None, sumgame=None) -> Subject | None:
+             pick_free=None, roulette=None, sumgame=None, kikaku: bool = False) -> Subject | None:
         """roulette: コメントルーレットの枠で呼ぶ関数（視聴者の注文のリストを返す）。None ならスイッチ off で、その枠は自由なお題。
-        sumgame: 足し算の枠で呼ぶ関数（視聴者の目標の数のリストを返す）。None ならスイッチ off で、その枠は自由なお題。"""
+        sumgame: 足し算の枠で呼ぶ関数（視聴者の目標の数のリストを返す）。None ならスイッチ off で、その枠は自由なお題。
+        kikaku: True なら、通常のお題が KIKAKU_EVERY 回進むごとに企画会議を1回はさむ（回転の枠は消費しない）。"""
         k = self.next_drawer(down)
         self.turn += 1
         if k is None:
             return None
         if viewer:
             return Subject.viewer(k, viewer)
+        if kikaku and not down and self.since_kikaku >= kikaku_every():
+            self.since_kikaku = 0
+            return Subject.kikaku(k)
         kind = self.CYCLE[self.step[k] % len(self.CYCLE)]
+        self.since_kikaku += 1
         self.step[k] += 1
         if kind == "self":
             return Subject.self_portrait(k)
@@ -1262,7 +1596,7 @@ def _clip(line: str, n: int) -> str:
 def highlights(lines: list[str], n: int = 4, line_max: int = 90, kind: str | None = None) -> list[str]:
     """描き終わった絵から、話のネタになる行を最大 n 行。注釈（<!-- -->）を優先し、足りなければ末尾の図形で埋める。出た順。
     テキスト番組は末尾の行（パンチライン）を拾う。"""
-    if kind in ("textshow", "sumgame"):
+    if kind in ("textshow", "sumgame", "kikaku"):
         return [_clip(x, line_max) for x in (lines or [])[-n:]]
     remarks = [(i, x) for i, x in enumerate(lines or []) if remark_of(x)]
     shapes = [(i, x) for i, x in enumerate(lines or []) if is_shape(x)]
@@ -1276,7 +1610,7 @@ def highlights(lines: list[str], n: int = 4, line_max: int = 90, kind: str | Non
 
 def _score_note(rec: dict) -> str:
     subj = rec.get("subject")
-    if getattr(subj, "kind", None) in ("textshow", "sumgame"):
+    if getattr(subj, "kind", None) in ("textshow", "sumgame", "kikaku"):
         note = f"{rec.get('lines', 0)} lines"
     elif rec.get("score"):
         m, t = rec["score"]
@@ -1394,6 +1728,14 @@ class LiveBoard:
                    "timeup": " (they ran out of moves and failed)", "miscounts": " (too many slips, they failed)"}.get(s.result or "", "")
             return (f"the cooperative Impossible Sum challenge: reach exactly {g.target} by taking turns adding the numbers "
                     f"1 to {g.cap}, each usable once{out}")
+        if s.kind == "kikaku":
+            if s.result == "filed" and s.winner:
+                return f"a planning meeting; they filed {s.winner.get('en') or 'an idea'} to the workshop list"
+            if s.result == "already" and s.winner:
+                return f"a planning meeting; the winner {s.winner.get('en') or ''} is already in the lineup"
+            if s.result == "empty":
+                return "a planning meeting that did not pick a winner"
+            return "a planning meeting: they pitch text-only cooperative ideas and vote; the winner goes to the workshop list, not built live"
         if s.kind == "roulette":
             return ("a Comment Roulette scene that must contain all three drawn orders: "
                     + "; ".join(o.en for o in s.entries))
@@ -1420,18 +1762,24 @@ class LiveBoard:
             if s.kind == "sumgame":
                 head = (f"LIVE CODING (on the left of the screen, right now): Mac and PC are playing a cooperative game TOGETHER, "
                         f"{self._what(s)}. {s.game.state_en()}\n")
+            elif s.kind == "kikaku":
+                head = (f"LIVE CODING (on the left of the screen, right now): Mac and PC are in a PLANNING MEETING TOGETHER, "
+                        f"{self._what(s)}.\n")
             elif s.kind == "textshow":
                 head = (f"LIVE CODING (on the left of the screen, right now): {drawer} is writing "
                         f"{self._what(s)} line by line. Progress: {len(lines)} lines so far.\n")
             else:
                 head = (f"LIVE CODING (on the left of the screen, right now): {drawer} is drawing {self._what(s)} "
                         f"by writing SVG code line by line. Progress: {prog}.\n")
-            head += ("The last lines " + ("on the screen" if s.kind == "sumgame" else drawer + " wrote") + ":\n"
+            head += ("The last lines " + ("on the screen" if s.kind in ("sumgame", "kikaku") else drawer + " wrote") + ":\n"
                      + "\n".join(tail) + "\n") if tail else (
                 drawer + " has not written a line yet.\n")
             if s.kind == "sumgame":
                 head += ("You are one of the two players, and you are on the same team. React to the teamwork, a miscount, the nerves, "
                          "or how close the total is; never claim the result before the screen shows it. "
+                         "Talk like a person, not like code.")
+            elif s.kind == "kikaku":
+                head += ("You are in the meeting together, same side. React to a pitch or a vote; never claim a winner before the screen shows it. "
                          "Talk like a person, not like code.")
             elif me == s.drawer:
                 head += ("You are the one drawing. In your line, explain, boast about, or make an excuse for what you just drew "
@@ -1462,6 +1810,10 @@ class LiveBoard:
                         f"Final total {s.game.total} of {s.game.target}, {s.game.turn} moves, {s.game.miss} miscounts."
                         + ("\nKey lines:\n" + "\n".join(lst["highlights"]) if lst.get("highlights") else "")
                         + "\nReact to how the two of you did as a team (relief, blame, or a joke), in your own voice.")
+            elif s.kind == "kikaku":
+                head = (f"LIVE CODING (on the left of the screen): Mac and PC just finished {self._what(s)}."
+                        + ("\nKey lines:\n" + "\n".join(lst["highlights"]) if lst.get("highlights") else "")
+                        + "\nReact to the meeting. The winner is only filed to the workshop list; it is not being built now.")
             else:
                 head = (f"LIVE CODING (on the left of the screen): {drawer} just finished drawing {self._what(s)} in SVG code."
                         f"{res} {nxt}\n{cue}")
@@ -1513,6 +1865,9 @@ def mc_start(s: Subject, name: dict) -> tuple[str, str]:
         # 目標は整数だけ（ハウスも視聴者も）。決まった文言なので mc。
         return (f"続いては、MacとPCが力を合わせて「{s.title_ja}」。目標は{s.game.target}、"
                 f"一から{s.game.cap}までの数を、それぞれ一回だけ使って交互に足して、ぴったり届けられるか。"), "mc"
+    if s.kind == "kikaku":
+        return ("続いては、MacとPCの企画会議です。できるかできないかわからないこと、テキストを出すとできること、"
+                "二人で協力してやること。この三つで、新しい遊びの案を出して、投票します。"), "mc"
     if s.kind == "roulette":
         names = "、".join(o.ja for o in s.entries)
         return (f"コメントルーレット、回します。当たりは、{names}。{who}が、消しゴムなしで三つ全部、一枚に描きます。"), "llm"
@@ -1533,6 +1888,20 @@ def mc_end(last: dict, name: dict) -> tuple[str, str] | None:
         if last.get("ok") and s.result:
             return f"{done}、残念ながら失敗でした。", "mc"
         return f"{done}は、途中で止まってしまいました。", "mc"
+    if s.kind == "kikaku":
+        if not last.get("ok") or not s.result:
+            return "企画会議は、途中で止まってしまいました。", "mc"
+        if s.result == "empty":
+            return "企画会議は、案がまとまりませんでした。", "mc"
+        title = (s.winner or {}).get("en") or ""
+        if s.result == "already":
+            known = KIKAKU_KNOWN_JA.get(s.already)
+            if known:
+                return f"企画会議の結果、上がった案は、「{known}」。これは、もう番組に入っています。", "mc"
+            return f"企画会議の結果、上がった案は、「{title}」。これは、もう番組に入っています。", "llm"
+        # 題はモデル由来の ASCII。ヒューズを通す。
+        tie = "同票でした。手軽なほうを、" if s.tied else ""
+        return f"企画会議の結果、{tie}上がった案は、「{title}」。制作のリストに入れました。", "llm"
     if s.kind == "textshow":
         if not last.get("ok"):
             return f"{done}は、途中で止まってしまいました。", "mc"

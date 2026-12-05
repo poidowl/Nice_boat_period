@@ -1865,7 +1865,8 @@ class Show:
 
             subj = self.rotation.next(frozenset(self.down), viewer, pick_free=pick_free,
                                       roulette=self._roulette_take if sp.roulette_on(self.work) else None,
-                                      sumgame=self._sum_take if sp.sumgame_on(self.work) else None)
+                                      sumgame=self._sum_take if sp.sumgame_on(self.work) else None,
+                                      kikaku=sp.kikaku_on(self.work))
             if subj is None:
                 self._lc_sleep(5.0)
                 continue
@@ -1890,6 +1891,12 @@ class Show:
                                  on_line=on_line, should_stop=stop_now)
                 self.log("lc_sum", target=st.get("target"), viewer=st.get("viewer"), result=st.get("result"),
                          total=st.get("total"), moves=st.get("moves"), miscounts=st.get("miscounts"))
+            elif subj.kind == "kikaku":
+                # 企画会議。案出しと投票はモデル、当選は制作のリストへ（配信の中では作らない）。
+                st = sp.play_kikaku(self.work, subj, {k: (bb.url, bb.model, bb.gate) for k, bb in self.brains.items()},
+                                    on_line=on_line, should_stop=stop_now)
+                self.log("lc_kikaku", result=st.get("result"), winner=st.get("winner"), title_en=st.get("title_en"),
+                         tied=st.get("tied"), already=st.get("already"), filed=st.get("filed"), pitches=st.get("pitches"))
             else:
                 st = sp.draw(self.work, subj.drawer, b.url, b.model, gate=b.gate, subject=subj, on_line=on_line,
                              should_stop=stop_now)
