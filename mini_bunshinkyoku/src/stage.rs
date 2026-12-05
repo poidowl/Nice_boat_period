@@ -1292,7 +1292,7 @@ impl StageWorld {
         (ax + (x as f32 - ax) * zoom).round() as i32
     }
 
-    /// Machine spec under each character (P 12/5: `M6 Mac mini 32GB` / `32GB RAM GF4060`), in the right column. Drawn
+    /// Machine spec under each character (P 12/5: `M6 Mac mini 32GB` / `32GB RAM Gefo4060`), in the right column. Drawn
     /// after the MC and the zoom, so it is always readable, follows the figure sideways through pan and zoom, and is cut
     /// at the column edges together with the figure it belongs to.
     fn draw_character_specs(&self, buf: &mut [u8], dx: i32) {
@@ -2349,7 +2349,7 @@ pub fn char_tok_s_note(role: &str, machine: &str, tok_s: f64) {
 }
 
 fn char_tok_s_text(v: f64) -> Option<String> {
-    if v > 0.0 { Some(format!("毎秒{}トークン", v.round() as i64)) } else { None }
+    if v > 0.0 { Some(format!("{:.1} tok/s", v)) } else { None }
 }
 
 /// y of the machine-spec labels: just under the desk ticks (desk line 468, ticks 472..488). Fixed on screen (not zoomed).
@@ -2518,7 +2518,7 @@ const CB_MANZAI_HOLD: std::time::Duration = std::time::Duration::from_secs(60);
 pub const CB_MC_DETAIL: &str = "台本（LLMなし）";
 /// Defaults, overridden by the spool fields `model` / `spec` the orchestrator writes.
 pub const CB_PC_MODEL: &str = "Qwen4-35B-A3B UD-Q4_K_XL";
-pub const CB_PC_SPEC: &str = "32GB RAM GF4060";
+pub const CB_PC_SPEC: &str = "32GB RAM Gefo4060";
 pub const CB_MAC_MODEL: &str = "Qwen4-35B-A3B UD-Q3_K_XL";
 pub const CB_MAC_SPEC: &str = "M6 Mac mini 32GB";
 /// Height of the compact manzai C.B. bar (same as the plain lineup). The old tall left block is gone.
@@ -3681,7 +3681,7 @@ mod tests {
     fn manzai_state(now: std::time::Instant) -> CbManzai {
         CbManzai {
             last: Some(now),
-            robo: CbPerformer { name: "PC".into(), model: "Qwen4-35B-A3B UD-Q4_K_XL".into(), spec: "32GB RAM GF4060".into() },
+            robo: CbPerformer { name: "PC".into(), model: "Qwen4-35B-A3B UD-Q4_K_XL".into(), spec: "32GB RAM Gefo4060".into() },
             maru3: CbPerformer::default(),
         }
     }
@@ -3694,7 +3694,7 @@ mod tests {
         assert_eq!(rows.len(), 3);
         assert_eq!(
             (rows[0].name.as_str(), rows[0].line1.as_str(), rows[0].line2.as_str(), rows[0].on),
-            ("PC", "Qwen4-35B-A3B UD-Q4_K_XL", "32GB RAM GF4060", true)
+            ("PC", "Qwen4-35B-A3B UD-Q4_K_XL", "32GB RAM Gefo4060", true)
         );
         // The Mac comedian has not spoken yet: plain name and Q3 defaults, not speaking.
         assert_eq!(
@@ -4207,7 +4207,7 @@ mod char_tok_s_tests {
         char_tok_s_note("robo", "", 16.2);
         assert_eq!(*CHAR_TOK_S.lock().unwrap(), [41.0, 16.2]);
         assert_eq!(char_tok_s_text(0.0), None);
-        assert_eq!(char_tok_s_text(38.4).as_deref(), Some("毎秒38トークン"));
+        assert_eq!(char_tok_s_text(38.4).as_deref(), Some("38.4 tok/s"));
         *CHAR_TOK_S.lock().unwrap() = [0.0; 2];
     }
 }

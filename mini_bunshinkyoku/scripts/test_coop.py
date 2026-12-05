@@ -841,11 +841,11 @@ class Mc(unittest.TestCase):
         self.assertNotIn("トークン", t)
         t, k = end("complete", summary_ja="コードには球3つ",
                     tok_s={"robo": 28.4, "maru3": 41.6})
-        self.assertIn("PCは毎秒28トークン、Macは毎秒42トークン。", t)
+        self.assertIn("PCは毎秒28.4トークン、Macは毎秒41.6トークン。", t)
         self.assertIn("次のお題を決めます。", t)
         self.assertNotIn("最初の一言", t)
         self.assertNotIn("声が", t)
-        self.assertEqual(C.tok_s_clause({"robo": 28.0}), "PCは毎秒28トークン。")
+        self.assertEqual(C.tok_s_clause({"robo": 28.0}), "PCは毎秒28.0トークン。")
         self.assertEqual(C.tok_s_of({"tok_s": 30, "timings": {"predicted_per_second": 40}}), 40)
         self.assertEqual(C.tok_s_of({"tokens": 20, "gen_s": 0.5}), 40)
         piece = C.new_piece("maru3")

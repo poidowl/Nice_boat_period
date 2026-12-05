@@ -512,9 +512,9 @@ mod tests {
 
     #[test]
     fn parses_cb_detail_fields_and_stays_compatible_without_them() {
-        let l = parse_line(r#"{"seq":9,"round":1,"speaker":"PC","text":"せやな","kind":"llm","brain":"Qwen4-35B-A3B UD-Q4_K_XL PC","topic":"t","role":"robo","model":"Qwen4-35B-A3B UD-Q4_K_XL","spec":"32GB RAM GF4060","machine":"PC","tok_s":23.4}"#).unwrap();
+        let l = parse_line(r#"{"seq":9,"round":1,"speaker":"PC","text":"せやな","kind":"llm","brain":"Qwen4-35B-A3B UD-Q4_K_XL PC","topic":"t","role":"robo","model":"Qwen4-35B-A3B UD-Q4_K_XL","spec":"32GB RAM Gefo4060","machine":"PC","tok_s":23.4}"#).unwrap();
         assert_eq!(l.model, "Qwen4-35B-A3B UD-Q4_K_XL");
-        assert_eq!(l.spec, "32GB RAM GF4060");
+        assert_eq!(l.spec, "32GB RAM Gefo4060");
         assert_eq!(l.machine, "PC");
         assert!((l.tok_s - 23.4).abs() < 1e-9);
         let old = parse_line(r#"{"seq":1,"speaker":"司会","text":"はい","kind":"mc","brain":"","topic":"","role":"mc"}"#).unwrap();

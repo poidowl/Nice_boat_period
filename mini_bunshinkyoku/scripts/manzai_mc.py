@@ -50,7 +50,7 @@ def sec(ms) -> str | None:
 def tps(v) -> str | None:
     if v is None:
         return None
-    return f"毎秒{v:.0f}トークン"
+    return f"毎秒{v:.1f}トークン"
 
 
 def _who(k: str) -> str:

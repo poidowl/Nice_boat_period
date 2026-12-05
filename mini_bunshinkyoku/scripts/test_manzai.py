@@ -100,7 +100,7 @@ class McTest(unittest.TestCase):
         s = mc.measure_line("maru3", MEAS["maru3"])
         self.assertTrue(s.startswith("Mac、あんたは最初の一言まで0.3秒"), s)
         self.assertIn("0.3秒", s)
-        self.assertIn("毎秒42トークン", s)
+        self.assertIn("毎秒42.0トークン", s)
         self.assertNotIn("1.3秒", s)  # 相方の数字は混ぜない
         self.assertIn("測れへんかった", mc.measure_line("robo", {"ok": False}))
         self.assertNotIn("秒", mc.measure_line("robo", {"ok": False}))
@@ -156,7 +156,7 @@ class McTest(unittest.TestCase):
         c = {"rate": 1.0, "hz": 1.0, "breath": 1.0}
         self.assertIsNone(mc.voice_round_note("robo", dict(c), c, 28.0))
         s = mc.voice_round_note("robo", {"rate": 0.97, "hz": 0.985, "breath": 1.0}, c, 22.4)
-        self.assertEqual(s, "今日のPCは、書き出しが毎秒22トークン。少し声が低め、ゆっくりめです。")
+        self.assertEqual(s, "今日のPCは、書き出しが毎秒22.4トークン。少し声が低め、ゆっくりめです。")
 
 
 class DecisionTest(unittest.TestCase):
@@ -479,7 +479,7 @@ class EndToEndTest(unittest.TestCase):
             air = FakeAir(work)
             air.start()
             try:
-                show = self._show(work, robo, maru, "--no-detect-model", "--robo-spec", "32GB RAM GF4060")
+                show = self._show(work, robo, maru, "--no-detect-model", "--robo-spec", "32GB RAM Gefo4060")
                 show.run(rounds=1)
             finally:
                 air.stop = True
@@ -497,7 +497,7 @@ class EndToEndTest(unittest.TestCase):
             for o in llm:
                 self.assertEqual(o["machine"], "PC" if o["role"] == "robo" else "Mac")
                 self.assertEqual(o["model"], {"robo": "Qwen4-35B-A3B UD-Q4_K_XL", "maru3": "Qwen4-35B-A3B UD-Q3_K_XL"}[o["role"]])
-                self.assertEqual(o["spec"], {"robo": "32GB RAM GF4060", "maru3": "M6 Mac mini 32GB"}[o["role"]])
+                self.assertEqual(o["spec"], {"robo": "32GB RAM Gefo4060", "maru3": "M6 Mac mini 32GB"}[o["role"]])
                 self.assertIn("tok_s", o)
             # MC の行にはマシン情報を付けない
             self.assertFalse(any("model" in o for o in air.seen if o["kind"] == "mc"))
@@ -920,7 +920,7 @@ class CbModelTest(unittest.TestCase):
 
     def test_defaults_and_overrides(self):
         a = L.build_args(["--work", tempfile.gettempdir()])
-        self.assertEqual((a.robo_cb_model, a.robo_spec), ("Qwen4-35B-A3B UD-Q4_K_XL", "32GB RAM GF4060"))
+        self.assertEqual((a.robo_cb_model, a.robo_spec), ("Qwen4-35B-A3B UD-Q4_K_XL", "32GB RAM Gefo4060"))
         self.assertEqual((a.maru3_cb_model, a.maru3_spec), ("Qwen4-35B-A3B UD-Q3_K_XL", "M6 Mac mini 32GB"))
         b = L.build_args(["--work", tempfile.gettempdir(), "--maru3-spec", "M6 Mac mini 64GB"])
         self.assertEqual(b.maru3_spec, "M6 Mac mini 64GB")

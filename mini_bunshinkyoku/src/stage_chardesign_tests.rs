@@ -105,7 +105,7 @@ fn dump_chardesign_previews() {
     };
     let now = std::time::Instant::now();
     cb_manzai_note("mc", "司会", "", "", now);
-    cb_manzai_note("robo", "PC", "Qwen4-35B-A3B UD-Q4_K_XL", "32GB RAM GF4060", now);
+    cb_manzai_note("robo", "PC", "Qwen4-35B-A3B UD-Q4_K_XL", "32GB RAM Gefo4060", now);
     cb_manzai_note("maru3", "Mac", "Qwen4-35B-A3B UD-Q3_K_XL", "M6 Mac mini 32GB", now);
     for (name, spk, env) in [
         ("impl_mac_line", "Mac", "CARD_PPM_MAC"),

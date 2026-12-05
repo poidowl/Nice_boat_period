@@ -1416,8 +1416,8 @@ mod tests {
         assert!(text_width("M6 Mac mini 32GB") < text_width_cjk("M6 Mac mini 32GB"));
         // Both labels still fit the 406px right column.
         assert!(text_width_cjk("M6 Mac mini 32GB") <= 406);
-        assert!(text_width_cjk("32GB RAM GF4060") <= 406);
-        assert!(text_width_cjk("毎秒38トークン") <= 406);
+        assert!(text_width_cjk("32GB RAM Gefo4060") <= 406);
+        assert!(text_width_cjk("38.4 tok/s") <= 406);
 
         let (w, h) = (400, 40);
         let mut img = vec![0u8; (w * h * 3) as usize];

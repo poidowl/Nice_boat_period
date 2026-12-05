@@ -716,5 +716,5 @@ fn mc_is_clipped_to_the_right_column_and_spec_labels_are_drawn() {
     assert_eq!(px(&up, CROP_CENTRE_X, by + 90), [14, 16, 26], "centre stays the gallery");
     // The spec strings are exactly what P asked for.
     assert_eq!(crate::stage::CB_MAC_SPEC, "M6 Mac mini 32GB");
-    assert_eq!(crate::stage::CB_PC_SPEC, "32GB RAM GF4060");
+    assert_eq!(crate::stage::CB_PC_SPEC, "32GB RAM Gefo4060");
 }

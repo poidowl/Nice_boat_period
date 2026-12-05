@@ -1502,14 +1502,14 @@ def piece_tok_s(piece: dict) -> dict:
 
 
 def tok_s_clause(toks) -> str:
-    """「PCは毎秒28トークン、Macは毎秒42トークン。」測れた側だけ。数字は実測のみ。"""
+    """「PCは毎秒28.0トークン、Macは毎秒42.0トークン。」測れた側だけ。数字は実測のみ。"""
     if not toks:
         return ""
     parts = []
     for k, name in (("robo", "PC"), ("maru3", "Mac")):
         v = toks.get(k) if isinstance(toks, dict) else None
         if isinstance(v, (int, float)) and v > 0:
-            parts.append(f"{name}は毎秒{v:.0f}トークン")
+            parts.append(f"{name}は毎秒{v:.1f}トークン")
     return ("、".join(parts) + "。") if parts else ""
 
 
