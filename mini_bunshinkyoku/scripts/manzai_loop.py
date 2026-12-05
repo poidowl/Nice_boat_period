@@ -1895,8 +1895,12 @@ class Show:
                          total=st.get("total"), moves=st.get("moves"), miscounts=st.get("miscounts"))
             elif subj.kind == "coop":
                 # 共同制作（T-46）。1回で1サイクル: PC が意見、Mac だけが書き足す。何も実行しない。
-                st = cp.play_coop(self.work, subj, {k: (bb.url, bb.model, bb.gate) for k, bb in self.brains.items()},
-                                  on_line=on_line, should_stop=stop_now)
+                # 片方が落ちとるときは相方のモデルが代役（PC が応答せんのに待ち続けて、作品がゼロ行のまま止まらんように）
+                cbr = {k: (bb.url, bb.model, bb.gate) for k, bb in self.brains.items()}
+                for k in self.down:
+                    if k in cbr and OTHER[k] not in self.down:
+                        cbr[k] = cbr[OTHER[k]]
+                st = cp.play_coop(self.work, subj, cbr, on_line=on_line, should_stop=stop_now)
                 self.log("lc_coop", phase=st.get("phase"), result=st.get("result"), theme=st.get("theme"),
                          turns=st.get("turns"), turn=st.get("turn"), rolled_back=st.get("rolled_back"))
             elif subj.kind == "kikaku":
