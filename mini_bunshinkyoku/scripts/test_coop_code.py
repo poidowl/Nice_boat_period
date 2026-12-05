@@ -39,7 +39,6 @@ BYPASS = [
     # 文字を絵に描く
     ("fillText", "const c = scene.fillText(1, 2);"),
     ("strokeText", "x.strokeText(1);"),
-    ("getContext", "const g = x.getContext(2);"),
     ("TextGeometry", "const g = new THREE.TextGeometry(1);"),
     ("FontLoader", "const l = new THREE.FontLoader();"),
     ("Font", "const f = new THREE.Font(1);"),
@@ -53,20 +52,12 @@ BYPASS = [
     ("textContent", "x.textContent = 1;"),
     ("innerText", "x.innerText = 1;"),
     ("insertAdjacentHTML", "x.insertAdjacentHTML(1, 2);"),
-    ("Sprite", "const s = new THREE.Sprite(m);"),
-    ("SpriteMaterial", "const s = new THREE.SpriteMaterial({ color: 1 });"),
-    ("CanvasTexture", "const t = new THREE.CanvasTexture(c);"),
-    ("Texture", "const t = new THREE.Texture(c);"),
-    ("DataTexture", "const t = new THREE.DataTexture(1, 2, 3);"),
     ("TextureLoader", "const l = new THREE.TextureLoader();"),
     ("ImageLoader", "const l = new THREE.ImageLoader();"),
     ("any Loader", "const l = new THREE.ObjectLoader();"),
     ("custom loader name", "const l = new THREE.GLTFLoader();"),
-    ("new Image", "const i = new Image();"),
     ("svg string", "const s = 'data:image/svg+xml,<svg></svg>';"),
     ("data uri", 'const u = "data:text/html,x";'),
-    ("ShaderMaterial", "const m = new THREE.ShaderMaterial({});"),
-    ("onBeforeCompile", "m.onBeforeCompile = f;"),
     # ネット・脱出・動的コード
     ("fetch", "fetch(1);"),
     ("XMLHttpRequest", "const x = new XMLHttpRequest();"),
@@ -80,7 +71,6 @@ BYPASS = [
     ("globalThis", "globalThis.x;"),
     ("self", "self.x;"),
     ("top", "top.x;"),
-    ("parent", "parent.x;"),
     ("frames", "frames.x;"),
     ("postMessage", "postMessage(1);"),
     ("Worker", "const w = new Worker(1);"),
@@ -126,7 +116,6 @@ BYPASS = [
     ("assign Math member", "Math.random = f;"),
     ("assign Math", "Math = 1;"),
     ("unknown THREE member", "const r = new THREE.WebGLRenderer();"),
-    ("parent property", "scene.parent.x = 1;"),
     ("new with expression", "const m = new (f)();"),
     ("new number", "const m = new 1;"),
     ("getter key", "const o = { constructor: 1 };"),
@@ -136,10 +125,6 @@ BYPASS = [
     ("Object", "Object.keys(scene);"),
     ("Reflect", "Reflect.get(scene, 1);"),
     ("Proxy", "const p = new Proxy(1, 2);"),
-    ("JSON", "JSON.parse(1);"),
-    ("Array.from", "Array.from(1);"),
-    ("Date", "const d = Date.now();"),
-    ("console", "console.log(1);"),
     ("unbalanced", "scene.add((1);"),
     ("unbalanced close", "scene.add(1));"),
     ("regex literal", "const r = /fetch/.source;"),
@@ -153,25 +138,15 @@ BYPASS = [
     ("sendBeacon bare", "x.sendBeacon(1);"),
     ("BroadcastChannel", "const b = new BroadcastChannel(1);"),
     ("RTCPeerConnection", "const r = new RTCPeerConnection();"),
-    ("AudioContext", "const a = new AudioContext();"),
-    ("THREE.Audio", "const a = new THREE.Audio(1);"),
-    ("THREE.AudioListener", "const a = new THREE.AudioListener();"),
-    ("WebGLRenderTarget", "const r = new THREE.WebGLRenderTarget(1, 2);"),
     ("generateShapes (text outlines)", "const s = f.generateShapes(1, 2);"),
     ("TextBufferGeometry", "const g = new THREE.TextBufferGeometry(1);"),
     ("TextMesh", "const g = new TextMesh();"),
     ("FontFace", "const f = new FontFace(1, 2);"),
-    ("drawImage", "g.drawImage(1);"),
-    ("getImageData", "g.getImageData(1);"),
-    ("createImageBitmap", "createImageBitmap(1);"),
     ("fontSize name", "const fontSize = 3;"),
-    ("onClick-style handler", "m.onClick = f;"),
     ("AsyncFunction", "const f = AsyncFunction;"),
     ("sendBeacon via navigator", "navigator.sendBeacon(1);"),
-    ("removeEventListener", "m.removeEventListener(1, f);"),
     ("SVGRenderer", "const r = new THREE.SVGRenderer();"),
     ("HTMLMesh", "const r = new THREE.HTMLMesh(1);"),
-    ("createObjectURL", "x.createObjectURL(1);"),
     ("ownerDocument", "const d = x.ownerDocument;"),
     ("domElement", "const d = x.domElement;"),
     ("string key via THREE", "const f = THREE['Mesh'];"),
@@ -204,6 +179,21 @@ HARMLESS = [
     ("new on a free name (shadowed by let, fails safely in the page)", "const m = new foo();"),
     ("new Map-style free name (shadowed by let)", "const m = new Map();"),
     ("local helper constructor-style call", "function make(c) { return new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshBasicMaterial({ color: c })); }\nscene.add(make(0xff0000));"),
+    # P 12/5 19:25: 危なくない画像・テクスチャ・canvas・音・シーンの parent は通す
+    ("CanvasTexture + canvas 2D (no text)", "const c = new OffscreenCanvas(32, 32);\nconst g = c.getContext(2);\ng.fillRect(0, 0, 32, 32);\nconst t = new THREE.CanvasTexture(c);\nconst m = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), new THREE.MeshBasicMaterial({ map: t }));\nscene.add(m);"),
+    ("DataTexture + Texture", "const t = new THREE.DataTexture(1, 2, 2);\nconst u = new THREE.Texture();\nconst m = new THREE.MeshStandardMaterial({ map: t, envMap: u, normalMap: u, bumpMap: u, alphaMap: u });"),
+    ("Sprite + SpriteMaterial", "scene.add(new THREE.Sprite(new THREE.SpriteMaterial({ color: 0xffffff })));"),
+    ("drawImage / getImageData / putImageData / createImageBitmap", "const c = new OffscreenCanvas(8, 8);\nconst g = c.getContext(2);\ng.fillRect(0, 0, 8, 8);\nconst d = g.getImageData(0, 0, 8, 8);\ng.putImageData(d, 0, 0);\ng.drawImage(c, 0, 0);\ncreateImageBitmap(c);"),
+    ("new Image and ImageData", "const i = new Image();\nconst d = new ImageData(8, 8);"),
+    ("ShaderMaterial empty + onBeforeCompile name", "const m = new THREE.ShaderMaterial({});\nm.onBeforeCompile = f;"),
+    ("WebGLRenderTarget", "const r = new THREE.WebGLRenderTarget(64, 64);"),
+    ("Audio / AudioContext / AudioListener (sound does not go to the stream)", "const a = new AudioContext();\nconst l = new THREE.AudioListener();\ncamera.add(l);\nconst s = new THREE.Audio(l);"),
+    ("scene graph parent", "const g = new THREE.Group();\nscene.add(g);\nconst p = g.parent;"),
+    ("Date / Array / console names (let-pinned, not an escape)", "const d = Date.now();\nconst xs = Array.from(1);\nconsole.log(1);\nJSON.parse(1);"),
+    ("createObjectURL / Blob", "const u = URL.createObjectURL(b);"),
+    ("mesh events", "g.addEventListener(1, f);\ng.removeEventListener(1, f);"),
+    ("Path2D and canvas name", "const p = new Path2D();\nconst canvas = new OffscreenCanvas(4, 4);"),
+    ("Lensflare", "scene.add(new THREE.Lensflare());"),
 ]
 
 
@@ -330,16 +320,18 @@ class Checker(unittest.TestCase):
                 C.check(src)
 
     def test_ng_list_still_covers_what_was_ng_before(self):
-        for n in ("fillText", "strokeText", "TextGeometry", "FontLoader", "CSS2DRenderer", "document", "Sprite",
-                  "CanvasTexture", "TextureLoader", "ShaderMaterial", "fetch", "XMLHttpRequest", "WebSocket", "EventSource",
+        for n in ("fillText", "strokeText", "measureText", "TextGeometry", "FontLoader", "CSS2DRenderer", "document",
+                  "TextureLoader", "fetch", "XMLHttpRequest", "WebSocket", "EventSource",
                   "import", "importScripts", "Worker", "eval", "Function", "constructor", "__proto__", "prototype",
-                  "setTimeout", "setInterval", "window", "globalThis", "localStorage", "cookie", "WebGLRenderer"):
+                  "setTimeout", "setInterval", "window", "globalThis", "localStorage", "cookie", "WebGLRenderer", "Number", "TypeError",
+                  "generateShapes", "FontFace", "HTMLMesh", "fromCharCode", "domElement", "ownerDocument"):
             with self.subTest(n):
                 self.assertIsNotNone(C._ng(n), n)
 
     def test_ng_names_do_not_catch_ordinary_names(self):
         for n in ("mesh", "robot", "arm", "leg", "wheelRadius", "speed", "phase", "color", "light", "angle", "context",
-                  "easeFunction", "frontWheel", "time", "bounce", "textile_unused_ok"):
+                  "easeFunction", "frontWheel", "time", "bounce", "textile_unused_ok",
+                  "canvas", "texture", "sprite", "audio", "image", "parent"):
             with self.subTest(n):
                 self.assertIsNone(C._ng(n), n)
 

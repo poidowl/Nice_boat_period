@@ -11,14 +11,19 @@
 - 外の名前は THREE / scene / camera / Math だけ。それ以外の自由な名前は全部、ラッパーの先頭で `let` 宣言して
   閉じ込める（ブラウザの window.* には絶対に届かない）。`.` の後ろ・オブジェクトの key・`THREE.` / `Math.` の後ろは、
   NG の名前でなければ何でも通す（`new` の後ろも名前なら通す。NG の名前はどこに出ても弾く）。
-- NG（どこに出ても弾く。NG_TEXT / NG_ESCAPE / NG_PATTERNS）:
-  * 絵に文字を描くもの: fillText / strokeText / TextGeometry / Font* / CSS2D・3D / Sprite / 全ての Texture・Loader /
-    canvas / 画像 / SVG / document / innerHTML / data: / Shader など。
-  * ネット: fetch / XMLHttpRequest / WebSocket / EventSource / sendBeacon / import / importScripts / Worker /
-    WebRTC など。
-  * 動的コード: eval / Function / タイマー（setTimeout / setInterval ...）/ requestAnimationFrame / fromCharCode / atob ...
-  * DOM・グローバルへの脱出: window / globalThis / self / top / parent / location / storage / cookie / constructor /
-    __proto__ / prototype / call / apply / bind / Object / Reflect / Proxy ...
+- NG は危ないものだけ（P 12/5 19:25「危険でないものをNGにせんでくれ」）。NG_TEXT / NG_ESCAPE / NG_PATTERNS:
+  * 絵に文字を描くもの: fillText / strokeText / measureText / TextGeometry / Font* / generateShapes / FontFace /
+    CSS2D・3D / HTMLMesh（HTML を絵に乗せる）。コードの中で作る画像・テクスチャ・canvas 2D（drawImage /
+    CanvasTexture / DataTexture / Sprite など）は通す。外のファイルは置かせず通信も止めるので、外の画像は元々届かない。
+  * ネット・外から読み込み: fetch / XMLHttpRequest / WebSocket / EventSource / sendBeacon / import / importScripts /
+    Worker / WebRTC / *Loader（TextureLoader など URL を取りに行くもの）/ ImageUtils。
+  * 動的コード: eval / Function / タイマー（setTimeout / setInterval ...）/ requestAnimationFrame / fromCharCode / atob
+    （文字列を組み立てて URL やコードにする抜け道）/ WebAssembly。
+  * DOM・グローバルへの脱出: window / document / globalThis / self / top / location / navigator / storage / cookie /
+    constructor / __proto__ / prototype / call / apply / bind / Object / Reflect / Proxy / WebGLRenderer
+    （`.domElement.ownerDocument` でページへ届く）。`parent` はシーンの親を指す名前なので弾かない（裸の parent は let で
+    閉じ込める）。音（Audio / AudioContext）は通す。ヘルパーは Chrome を `--mute-audio` で起動し、ffmpeg は JPEG だけを
+    取るので、音は配信に乗らない。
 - 言語の形での NG（今まで通り）: 文字列リテラルは '#rrggbb'（色）だけ。テンプレートリテラル（`）、バックスラッシュ、正規表現、
   `a[b]` / `a['x']`（数字以外の [] アクセスは実行時に整数だけ通す）、`...`、`?.`、this / class / do / try / with /
   delete / async / await / yield は弾く。
@@ -59,58 +64,58 @@ REJECT_KEYWORDS = frozenset(("this", "class", "extends", "super", "import", "exp
                              "instanceof", "void", "debugger", "enum", "implements", "interface", "package",
                              "private", "protected", "public", "static", "arguments", "eval", "let_", "of_"))
 
-# NG の名前（どこに出ても。理由を分かりやすく出すため、許可リストより先に見る）
-NG_TEXT = frozenset(("fillText", "strokeText", "measureText", "getContext", "TextGeometry", "FontLoader", "Font",
-                     "TTFLoader", "CSS2DRenderer", "CSS3DRenderer", "CSS2DObject", "CSS3DObject", "CSS3DSprite",
-                     "document", "createElement", "createElementNS", "innerHTML", "outerHTML", "textContent",
-                     "innerText", "outerText", "insertAdjacentHTML", "insertAdjacentText", "insertAdjacentElement",
-                     "Sprite", "SpriteMaterial", "CanvasTexture", "Texture", "DataTexture", "VideoTexture",
-                     "CompressedTexture", "CubeTexture", "DepthTexture", "FramebufferTexture", "TextureLoader",
-                     "ImageLoader", "ImageBitmapLoader", "FileLoader", "ObjectLoader", "CubeTextureLoader",
-                     "DataTextureLoader", "Loader", "LoadingManager", "Image", "ImageBitmap", "SVGLoader",
-                     "OffscreenCanvas", "HTMLCanvasElement", "canvas", "alphaMap", "envMap", "normalMap", "bumpMap", "ShaderMaterial",
-                     "RawShaderMaterial", "onBeforeCompile", "fragmentShader", "vertexShader",
-                     # 12/5 19:13 追加: 文字・画像を絵に入れる他の道
-                     "generateShapes", "TextBufferGeometry", "Text", "TextMesh", "SpriteText", "TextSprite", "FontFace",
-                     "fonts", "drawImage", "putImageData", "createImageData", "getImageData", "ImageData",
-                     "createImageBitmap", "Path2D", "createObjectURL", "SVGRenderer", "SVGObject", "HTMLMesh",
-                     "InteractiveGroup", "Lensflare", "LensflareElement", "ImageUtils", "ShapePath"))
-NG_ESCAPE = frozenset(("fetch", "XMLHttpRequest", "WebSocket", "EventSource", "import", "importScripts",
-                       "navigator", "location", "window", "globalThis", "self", "top", "parent", "frames",
-                       "postMessage", "Worker", "SharedWorker", "ServiceWorker", "eval", "Function", "constructor",
-                       "__proto__", "prototype", "setTimeout", "setInterval", "setImmediate", "requestAnimationFrame",
-                       "cancelAnimationFrame", "requestIdleCallback", "queueMicrotask", "localStorage",
-                       "sessionStorage", "indexedDB", "cookie", "fromCharCode", "fromCodePoint", "atob", "btoa",
-                       "unescape", "escape", "decodeURI", "decodeURIComponent", "encodeURI", "encodeURIComponent",
-                       "String", "Object", "Reflect", "Proxy", "JSON", "Symbol", "Promise", "Array", "Date",
-                       "performance", "console", "alert", "open", "opener", "close", "print", "call", "apply",
-                       "bind", "toString", "valueOf", "defineProperty", "getPrototypeOf", "setPrototypeOf",
-                       "__defineGetter__", "__defineSetter__", "__lookupGetter__", "addEventListener",
-                       "dispatchEvent", "WebGLRenderer", "renderer", "Cache", "DefaultLoadingManager",
-                       "WebAssembly", "Blob", "URL", "crypto", "caches", "chrome", "frameElement", "opener",
-                       "parent", "ownerDocument", "defaultView", "domElement", "contentWindow", "contentDocument",
-                       "srcdoc", "getRootNode", "parentNode", "parentElement",
-                       "documentElement", "caller", "callee",
-                       "__ix", "Number", "Error", "TypeError", "globalThis",
-                       # 12/5 19:13 追加: ネット・外への口・DOM
-                       "sendBeacon", "fetchLater", "BroadcastChannel", "MessageChannel",
-                       "MessagePort", "RTCPeerConnection", "RTCDataChannel", "WebTransport", "WebSocketStream",
-                       "ServiceWorkerRegistration", "Atomics", "SharedArrayBuffer", "FinalizationRegistry",
-                       "removeEventListener", "hasEventListener", "scrollTo", "scrollBy",
-                       "matchMedia", "getComputedStyle", "getSelection", "customElements",
-                       "MutationObserver", "ResizeObserver", "IntersectionObserver", "PerformanceObserver",
-                       "speechSynthesis", "SpeechSynthesisUtterance", "clipboard", "Notification", "FileReader",
-                       "DOMParser", "XMLSerializer", "Document", "Window",
-                       "AudioContext", "webkitAudioContext", "AudioWorklet", "Audio", "execScript", "AsyncFunction",
-                       "GeneratorFunction", "AsyncGeneratorFunction", "hasOwnProperty", "isPrototypeOf",
-                       "propertyIsEnumerable", "toLocaleString", "toSource", "getOwnPropertyNames",
-                       "getOwnPropertyDescriptor", "getOwnPropertyDescriptors", "getOwnPropertySymbols", "setter",
-                       "__noSuchMethod__"))
+# NG の名前（どこに出ても。理由を分かりやすく出すため、リストより先に見る）
+# 危ないものだけ（P 12/5 19:25）。分類は (a) ネット・外から読み込み (b) 動的コード (c) ページ脱出 (d) 絵に文字。
+NG_TEXT = frozenset((
+    # (d) 絵に文字を描く
+    "fillText", "strokeText", "measureText", "TextGeometry", "TextBufferGeometry", "Text", "TextMesh",
+    "TextSprite", "SpriteText", "FontLoader", "Font", "FontFace", "fonts", "TTFLoader", "generateShapes",
+    "CSS2DRenderer", "CSS3DRenderer", "CSS2DObject", "CSS3DObject", "CSS3DSprite",
+    "HTMLMesh",  # HTML（文字を含む）を絵に乗せる
+    # (c) DOM を作る・文字を DOM に書く（絵の文字と同じ口、ページへも届く）
+    "document", "createElement", "createElementNS", "innerHTML", "outerHTML", "textContent",
+    "innerText", "outerText", "insertAdjacentHTML", "insertAdjacentText", "insertAdjacentElement",
+    # (a) URL を取りに行くローダー（ファイルは置けず文字列も色だけだが、ローダー自体が外への口）
+    "TextureLoader", "ImageLoader", "ImageBitmapLoader", "FileLoader", "ObjectLoader",
+    "CubeTextureLoader", "DataTextureLoader", "SVGLoader", "Loader", "LoadingManager",
+    "DefaultLoadingManager", "ImageUtils",
+    # (d)+(c) DOM / 文字を出せるレンダラー
+    "SVGRenderer", "SVGObject",
+))
+NG_ESCAPE = frozenset((
+    # (a) ネット・外への口
+    "fetch", "fetchLater", "XMLHttpRequest", "WebSocket", "WebSocketStream", "EventSource",
+    "sendBeacon", "import", "importScripts", "Worker", "SharedWorker", "ServiceWorker",
+    "ServiceWorkerRegistration", "BroadcastChannel", "RTCPeerConnection", "RTCDataChannel",
+    "WebTransport", "caches", "Cache",
+    # (b) 動的コード・タイマー（update の 8ms 制限の外で動く / モジュール破棄後も残る）
+    "eval", "Function", "AsyncFunction", "GeneratorFunction", "AsyncGeneratorFunction", "execScript",
+    "setTimeout", "setInterval", "setImmediate", "requestAnimationFrame", "cancelAnimationFrame",
+    "requestIdleCallback", "queueMicrotask", "WebAssembly",
+    # 文字列を組み立てて URL やコードにする抜け道（Image.src や評価へ渡せる）
+    "fromCharCode", "fromCodePoint", "atob", "btoa", "unescape", "escape",
+    "decodeURI", "decodeURIComponent", "encodeURI", "encodeURIComponent",
+    # (c) ページ・ブラウザへの脱出
+    "window", "Window", "document", "Document", "globalThis", "self", "top", "opener", "frames",
+    "frameElement", "location", "history", "navigator", "postMessage",
+    "localStorage", "sessionStorage", "indexedDB", "cookie",
+    "constructor", "__proto__", "prototype", "__defineGetter__", "__defineSetter__",
+    "__lookupGetter__", "__noSuchMethod__", "call", "apply", "bind", "toString", "valueOf",
+    "defineProperty", "getPrototypeOf", "setPrototypeOf",
+    "getOwnPropertyNames", "getOwnPropertyDescriptor", "getOwnPropertyDescriptors", "getOwnPropertySymbols",
+    "Object", "Reflect", "Proxy",
+    "WebGLRenderer",  # renderer.domElement.ownerDocument でページへ届く
+    "ownerDocument", "defaultView", "domElement", "contentWindow", "contentDocument",
+    "srcdoc", "getRootNode", "parentNode", "parentElement", "documentElement",
+    "caller", "callee", "__ix", "chrome",
+    "Number", "TypeError",  # wrap() の __ix が使う。let で閉じ込めると整数ガードが壊れる
+))
 NG_NAMES = NG_TEXT | NG_ESCAPE
 # 正規表現の NG（ページの index.html にも同じ文字列を持つ。test_page_deny_list_matches_checker が揃っているか見る）
-NG_PATTERN_SRC = ("Loader$", "Texture", "^CSS\\d?D?", "^on[A-Z]", "^__", "Shader", "^Text[A-Z]", "[Ff]ont", "^WebGL",
-                  "^Audio", "^RTC", "^(Async|Generator|AsyncGenerator)?Function$", "^HTML")
-NG_PATTERN_SRC_I = ("^html", "svg", "^fill_?text$", "^stroke_?text$")
+# Texture / Shader / Audio / WebGL / HTML / on[A-Z] の幅広いパターンは外した（質に効く無害な名前まで拾っていた）
+NG_PATTERN_SRC = ("Loader$", "^CSS\\d?D?", "^__", "^Text[A-Z]", "[Ff]ont", "^RTC",
+                  "^(Async|Generator|AsyncGenerator)?Function$", "^SVG")
+NG_PATTERN_SRC_I = ("^fill_?text$", "^stroke_?text$")
 _NG_PATTERNS = tuple(re.compile(x) for x in NG_PATTERN_SRC) + tuple(re.compile(x, re.I) for x in NG_PATTERN_SRC_I)
 
 PUNCT = ("===", "!==", ">>>=", "**=", "<<=", ">>=", ">>>", "...", "?.", "=>", "==", "!=", "<=", ">=", "&&", "||",
