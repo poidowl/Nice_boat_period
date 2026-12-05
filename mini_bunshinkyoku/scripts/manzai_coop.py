@@ -16,7 +16,7 @@ P の流れ: モデルの出力 → 転写（coop_code.check が NG のコマン
    - Mac だけが書く。PC の意見に一言返す（COMMENT）、1つ選んで、コードを直す（行番号つきの差分 EDIT か、全文 CODE）。
      転写の検査に通らなければ失敗（何も変えない。前の絵のまま）。
 3. 完成: そのサイクルで PC が NONE と言い、Mac が同じサイクルで同意（AGREE: YES）したとき。コードが空のときの NONE は数えない。
-4. 1本は最大 8 サイクル。超えたら司会が締める。完成したら（または上限で）コードを archive/ にしまい、次のゴールを決める。
+4. 1本は最大 16 サイクル（P 12/5 19:02「16回までやるように」）。超えたら司会が締める。完成したら（または上限で）コードを archive/ にしまい、次のゴールを決める。
    提案者は交代。次の作品の最初の編集が通るまで、できあがった絵は出しっぱなし。
 
 置き場: <work>/coop_build/state.json（再起動しても続きから）。止めるスイッチ: <work>/coop.off か MANZAI_COOP=0。
@@ -42,7 +42,7 @@ WHO = {"maru3": "Mac", "robo": "PC"}
 PARTNER = {"maru3": "robo", "robo": "maru3"}
 
 COOP_EVERY = 4              # 通常のお題がこの回数進むごとに1回（回転の枠は消費しない）
-MAX_TURNS = 8               # 1本あたりのサイクル上限（超えたら司会が締める。昔の12ターン≒双方6回書き足しと同じくらいの尺）
+MAX_TURNS = 16              # 1本あたりのサイクル上限（超えたら司会が締める。昔の12ターン≒双方6回書き足しと同じくらいの尺）
 TURNS_PER_TAKE = 1          # 1回（take）= 1サイクル（PC の意見、続けて Mac の返事と書き足し）
 GOAL_CALLS = 3              # ゴール決めのやりとりの最大回数
 GOAL_TOKENS = 320
@@ -345,7 +345,7 @@ def goal_system(me: str, call: int, last_piece: str = "") -> str:
         role = ("YOU PROPOSE. Choose the scene freely and pitch a GOAL and what counts as DONE. Say AGREE: YES.")
     elif call == 2:
         role = ("Your partner proposed the goal below. If it is fine as it is, repeat it with AGREE: YES. Otherwise REVISE it "
-                "(keep it small enough to finish in about 8 cycles of small code edits) and say AGREE: NO.")
+                "(keep it small enough to finish in about 16 cycles of small code edits) and say AGREE: NO.")
     else:
         role = ("Your partner revised the goal below. If you can live with it, repeat it with AGREE: YES. If not, counter ONCE with "
                 "AGREE: NO; the meeting closes after this, and the last version is the goal.")
