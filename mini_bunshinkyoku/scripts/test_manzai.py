@@ -320,6 +320,13 @@ class MockLlama:
                     else:
                         pool = me.by_char.get(who) or []
                     text = pool.pop(0) if pool else "ほな、次いこか"
+                    if "ENWORD:" in sys_p:
+                        src = user.split("Line to translate:", 1)[-1]
+                        words = __import__("re").findall(r"[A-Za-z']+", src)
+                        skip = {"that", "this", "with", "from", "have", "just", "will", "they", "them", "then"}
+                        pick = next((w for w in words if len(w) >= 4 and w.lower() not in skip), words[0] if words else "")
+                        if pick:
+                            text = f"{text}\nENWORD: {pick}"
                 else:
                     who = next((n for n in me.by_char_en if sys_p.startswith(f"You are {n}")), None)
                     pool = me.by_char_en.get(who, [])

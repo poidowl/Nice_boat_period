@@ -400,6 +400,8 @@ struct UtteranceMeta {
     english: String,
     /// English flash subtitle for the top centre (manzai lines; written by the orchestrator's translation call).
     manzai_en: String,
+    /// Mapped English word(s) for a Japanese beep word (`en_beep` from the spool). Empty = no mapping.
+    manzai_en_beep: String,
     /// Identity of the on-air 台本 this line belongs to (see nukumi_outfit::script_id_for).
     script_id: String,
     /// Manzai spool sequence number (0 = not a manzai line). Drives `manzai_ack.jsonl`.
@@ -427,6 +429,7 @@ impl UtteranceMeta {
             measured_ts: 0,
             english: String::new(),
             manzai_en: String::new(),
+            manzai_en_beep: String::new(),
             script_id: String::new(),
             manzai_seq: 0,
             manzai_brain: String::new(),
@@ -1845,8 +1848,9 @@ fn synth_utterance(
     } else {
         None
     };
-    // English flash at the top centre. A beeped line shows none (the English would spell out the masked word).
-    let en_flash = if state == AirState::Live {
+    // English flash at the top centre. Live uses the original English (mild-masked in the renderer).
+    // Beep uses the already B+E…+P-covered text (empty when the mapping missed → no flash).
+    let en_flash = if matches!(state, AirState::Live | AirState::Beep) {
         render_en_flash_frames(scripts_dir, work_dir, en_flash_text, total_ms, sr)
     } else {
         Vec::new()
@@ -2715,6 +2719,7 @@ fn main() {
                         meta.manzai_zh_start = ml.zh_start;
                         meta.manzai_en = ml.en.clone();
                         meta.manzai_model = ml.model.clone();
+                        meta.manzai_en_beep = ml.en_beep.clone();
                         mini_bunshinkyoku::stage::cb_manzai_note(
                             &ml.role,
                             &ml.speaker,
@@ -2907,6 +2912,14 @@ fn main() {
                             );
                             let air_id = next_air_id;
                             next_air_id = next_air_id.saturating_add(1);
+                            // Beep lines still flash English, with the mapped word overwritten as B+E…+P.
+                            // No mapping (or a miss) hides the flash so the beeped word is not spelled out.
+                            let en_flash_text = match state {
+                                AirState::Live => meta.manzai_en.clone(),
+                                AirState::Beep => flash::apply_beep_mask(&meta.manzai_en, &meta.manzai_en_beep)
+                                    .unwrap_or_default(),
+                                _ => String::new(),
+                            };
                             match synth_utterance(
                                 air_id,
                                 &cfg.scripts_dir,
@@ -2926,7 +2939,7 @@ fn main() {
                                 },
                                 meta.manzai_voice,
                                 meta.manzai_zh_start,
-                                &meta.manzai_en,
+                                &en_flash_text,
                                 &meta.manzai_model,
                             ) {
                                 Ok(mut utt) => {
@@ -3115,6 +3128,58 @@ mod tests {
     }
 
     #[test]
+    fn beep_flash_plate_stays_clear_of_the_selfportrait_panel_and_the_outfit_caption() {
+        use mini_bunshinkyoku::stage::{draw_en_flash, EN_FLASH_Y, HEIGHT, WIDTH};
+        let tmp = std::env::temp_dir().join(format!("en_beep_ut_{}", process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let scripts = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts");
+        let covered = flash::apply_beep_mask("That is a fridge, not a hat.", "fridge").unwrap();
+        let frames = render_en_flash_frames(&scripts, &tmp, &covered, 4_000, 24_000);
+        let _ = fs::remove_dir_all(&tmp);
+        let plan = flash::plan_en_flash(&covered, 4_000).unwrap();
+        let bi = plan.steps.iter().position(|st| !st.pop && plan.words[st.word].contains("BEEEEP"));
+        let Some(card) = bi.and_then(|i| frames.get(i)) else {
+            eprintln!("skipped: no renderer");
+            return;
+        };
+        let mut buf = vec![0u8; WIDTH * HEIGHT * 3];
+        draw_en_flash(&mut buf, &card.overlay);
+        // plate bounding box
+        let (mut x0, mut x1, mut y0, mut y1) = (WIDTH, 0, HEIGHT, 0);
+        for y in 0..HEIGHT {
+            for x in 0..WIDTH {
+                let i = (y * WIDTH + x) * 3;
+                if buf[i] | buf[i + 1] | buf[i + 2] != 0 {
+                    x0 = x0.min(x); x1 = x1.max(x); y0 = y0.min(y); y1 = y1.max(y);
+                }
+            }
+        }
+        assert!(y0 as i32 >= EN_FLASH_Y);
+        // left column is the self-portrait panel (x 0..PANEL_W); the plate must stay to its right
+        let panel_w = mini_bunshinkyoku::selfportrait::PANEL_W;
+        assert!((x0 as i32) >= panel_w, "plate x {x0} overlaps the self-portrait panel 0..{panel_w}");
+        let band = mini_bunshinkyoku::nukumi_outfit::draw_outfit_name(
+            &mut buf, mini_bunshinkyoku::rust_nukumi::BOX_X, mini_bunshinkyoku::rust_nukumi::BOX_Y, "テスト").unwrap();
+        // outfit caption (and the clock above it, same right column) never meets the plate
+        assert!((x1 as i32) < band.0, "plate x..{x1} hits caption x {}", band.0);
+        if let Ok(out) = std::env::var("EN_BEEP_PREVIEW") {
+            // paint the left column so the gap to the plate is visible in the preview frame
+            for y in 0..HEIGHT {
+                for x in 0..panel_w as usize {
+                    let i = (y * WIDTH + x) * 3;
+                    buf[i] = 22; buf[i + 1] = 28; buf[i + 2] = 36;
+                }
+                let e = (y * WIDTH + (panel_w as usize - 1)) * 3;
+                buf[e] = 80; buf[e + 1] = 90; buf[e + 2] = 110;
+            }
+            let mut ppm = format!("P6\n{WIDTH} {HEIGHT}\n255\n").into_bytes();
+            ppm.extend_from_slice(&buf);
+            fs::write(out, ppm).unwrap();
+        }
+    }
+
+    #[test]
     fn english_flash_cards_follow_the_plan_when_the_renderer_can_draw() {
         let tmp = std::env::temp_dir().join(format!("en_flash_ut_{}", process::id()));
         let _ = fs::remove_dir_all(&tmp);
@@ -3124,10 +3189,12 @@ mod tests {
         let frames = render_en_flash_frames(&scripts, &tmp, "That is a fridge, not a hat.", 4_000, sr);
         let none = render_en_flash_frames(&scripts, &tmp, "ただいま", 4_000, sr);
         let mild = render_en_flash_frames(&scripts, &tmp, "What the fuck", 4_000, sr);
-        let _ = fs::remove_dir_all(&tmp);
         assert!(none.is_empty(), "Japanese shows no English flash");
+        let covered = flash::apply_beep_mask("That is a fridge, not a hat.", "fridge").unwrap();
+        assert_eq!(covered, "That is a BEEEEP, not a hat.");
         if frames.is_empty() {
             eprintln!("skipped: render_sub_pgm.py --enflash needs Pillow and a font here");
+            let _ = fs::remove_dir_all(&tmp);
             return;
         }
         let plan = flash::plan_en_flash("That is a fridge, not a hat.", 4_000).unwrap();
@@ -3143,6 +3210,14 @@ mod tests {
         assert_eq!(mild.len(), mild_plan.steps.len());
         let (w, h) = (frames[0].overlay.width, frames[0].overlay.height);
         assert!(w <= 405 && h > 40, "the card fits the 405 px vertical crop: {w}x{h}");
+        // a beep line flashes English with the mapped word covered; no mapping hides the flash
+        let beep_frames = render_en_flash_frames(&scripts, &tmp, &covered, 4_000, sr);
+        assert!(!beep_frames.is_empty(), "mapped beep lines still draw an English flash");
+        let beep_plan = flash::plan_en_flash(&covered, 4_000).unwrap();
+        assert!(beep_plan.words.iter().any(|w| w.contains("BEEEEP")), "{:?}", beep_plan.words);
+        assert_eq!(beep_frames.len(), beep_plan.steps.len());
+        assert!(render_en_flash_frames(&scripts, &tmp, "", 4_000, sr).is_empty());
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]

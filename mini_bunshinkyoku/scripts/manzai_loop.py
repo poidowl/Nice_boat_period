@@ -164,11 +164,65 @@ def beep_nudge_text(word: str) -> str:
     )
 
 
+def beep_enword_nudge(word: str) -> str:
+    """訳しと同じ呼び出しで、ピー音の語に当たる英語を印してもらう（追加の通信はしない）。"""
+    return (
+        f" After the Japanese line, on a new line write ENWORD: and the exact English word or short phrase "
+        f"from the source line that you rendered as 「{word}」. If you did not use 「{word}」, write ENWORD: NONE. "
+        "Do not put ENWORD on the Japanese line."
+    )
+
+
+_ENWORD_LINE = re.compile(r"(?im)^ENWORD:\s*(.*)$")
+_ENWORD_TAIL = re.compile(r"(?i)\s+ENWORD:\s*(.+?)\s*$")
+_EN_BEEP_TOKEN = re.compile(r"[A-Za-z']+")
+_EN_BEEP_SKIP = {"pc", "mac"}
+
+
+def split_enword(raw: str) -> tuple[str, str]:
+    """訳しの本文と ENWORD 行を分ける。印が無ければ mapped は空。"""
+    text = (raw or "").strip()
+    if not text:
+        return "", ""
+    mapped = ""
+    lines = text.splitlines()
+    kept: list[str] = []
+    for line in lines:
+        m = _ENWORD_LINE.match(line.strip())
+        if m:
+            mapped = m.group(1).strip().strip('「」' + chr(34) + chr(39))
+            continue
+        kept.append(line)
+    ja = "\n".join(kept).strip()
+    if not mapped:
+        m = _ENWORD_TAIL.search(ja)
+        if m:
+            mapped = m.group(1).strip().strip('「」' + chr(34) + chr(39))
+            ja = ja[:m.start()].strip()
+    if mapped.upper() in ("NONE", "N/A", "NA", "NULL", "-"):
+        mapped = ""
+    return ja, mapped
+
+
+def resolve_en_beep(mapped: str, en: str) -> str:
+    """印された英語が原文に連続して出てくるときだけ、原文の綴りで返す。PC / Mac は対象にしない。"""
+    needles = [w for w in _EN_BEEP_TOKEN.findall(mapped or "") if w.lower() not in _EN_BEEP_SKIP]
+    words = _EN_BEEP_TOKEN.findall(en or "")
+    if not needles or not words or len(needles) > 6:
+        return ""
+    low = [w.lower() for w in words]
+    want = [w.lower() for w in needles]
+    for i in range(len(low) - len(want) + 1):
+        if low[i:i + len(want)] == want:
+            return " ".join(words[i:i + len(want)])
+    return ""
+
+
 def ja_system_for(k: str, beep: str | None = None) -> str:
     """グァンに渡す関西弁訳の system。ピー音の言葉を使わせる指示もここに足す（英語の生成文には入れない）。"""
     sys_p = JA_SYSTEM.format(name=SPEAKER[k], pronoun=mc.PRONOUN[k], other=mc.PRONOUN[OTHER[k]])
     if beep:
-        sys_p += beep_nudge_text(beep)
+        sys_p += beep_nudge_text(beep) + beep_enword_nudge(beep)
     return sys_p
 
 
@@ -185,6 +239,7 @@ TOPICS = [
 
 # こってこての関西弁への訳し方（英語で作った1行を、グァンが日本語にする）。
 JA_MAX_TOKENS = 80
+JA_MAX_TOKENS_BEEP = 100  # ENWORD 行を切らないよう、ピー音の訳しだけ少し足す
 JA_SYSTEM = (
     "You are the Kansai-ben translator for a manzai (Japanese stand-up) show. "
     "Translate the one English line you are given into VERY THICK Osaka Kansai-ben Japanese (こってこての関西弁). "
@@ -370,6 +425,7 @@ class Brain:
         self.logprobs_ok = True  # 断られたら以後は頼まない（意外さなしで続ける）
         # 自画像（T-38）は同じモデルで漫才と並んで描く。漫才の呼び出し中は gate が使用中になり、絵は即座に止まる
         self.gate = sp.BrainGate()
+        self.last_en_beep = ""  # 直近の訳しが印した、ピー音に当たる英語（無ければ空）
 
     def chat(self, system: str, user: str, max_tokens: int = 80, temperature: float = 0.8,
              presence_penalty: float = 0.3) -> dict:
@@ -488,7 +544,8 @@ class Brain:
     def translate_ja(self, text: str, k: str, prev: str | None = None, beep: str | None = None,
                      timeout: float = 6.0) -> str:
         """英語の1行をこってこての関西弁1行にする（推論オフ・短い出力・ストリームなし）。
-        使えない返事や通信の失敗は空文字（その行は流さない）。"""
+        使えない返事や通信の失敗は空文字（その行は流さない）。ピー音の語に当たる英語は last_en_beep に残す。"""
+        self.last_en_beep = ""
         user = (f"(Previous partner line, do not translate) {prev}\n" if prev else "") + f"Line to translate: {text}"
         body = {
             "model": self.model,
@@ -496,7 +553,7 @@ class Brain:
                 {"role": "system", "content": ja_system_for(k, beep)},
                 {"role": "user", "content": user},
             ],
-            "max_tokens": JA_MAX_TOKENS,
+            "max_tokens": JA_MAX_TOKENS_BEEP if beep else JA_MAX_TOKENS,
             "temperature": 0.3,
             "top_p": 0.8,
             "top_k": 20,
@@ -512,7 +569,11 @@ class Brain:
             raw = obj["choices"][0]["message"]["content"] or ""
         except (urllib.error.URLError, OSError, ValueError, KeyError, IndexError, TypeError):
             return ""
-        return guard.clean_line(strip_think(raw))
+        ja, mapped = split_enword(strip_think(raw))
+        ja = guard.clean_line(ja)
+        if ja and beep:
+            self.last_en_beep = resolve_en_beep(mapped, text)
+        return ja
 
 
 # ---------------------------------------------------------------------------- spool / ack
@@ -547,8 +608,8 @@ class Spool:
                 obj[kk] = v
             elif kk in ("zh_start", "zh_end") and isinstance(v, (int, float)) and not isinstance(v, bool):
                 obj[kk] = round(min(1.0, max(0.0, float(v))), 4)
-            elif kk in ("model", "spec", "machine", "en") and isinstance(v, str) and v:
-                obj[kk] = v  # en = 英語フラッシュ字幕（画面の上の真ん中）。禁止語は M1 の fuse が見る
+            elif kk in ("model", "spec", "machine", "en", "en_beep") and isinstance(v, str) and v:
+                obj[kk] = v  # en = 元の英語（fuse が見る）。en_beep = ピー音に当たる英単語（M1 が B+E…+P に替える）
         tmp = self.dir / f"{seq:016d}.tmp"
         tmp.write_text(json.dumps(obj, ensure_ascii=False), encoding="utf-8")
         os.replace(tmp, self.dir / f"{seq:016d}.json")
@@ -1110,15 +1171,23 @@ class Show:
             return False
         return not getattr(self.a, "no_en", False) and not (self.work / "manzai_en.off").exists()
 
-    def ja_for(self, text: str, k: str, prev: str | None, beep: str | None) -> str:
-        """グァン（Mac の 8090）で英語をこってこての関西弁に訳す。Mac が落ちていれば PC が代役。失敗・遅すぎは空（その行は流さない）。"""
+    def _ja_pack(self, text: str, k: str, prev: str | None, beep: str | None) -> tuple[str, str]:
+        """関西弁と、ピー音に当たる英語の印（無ければ空）を返す。"""
         if "maru3" in self.down and "robo" in self.down:
-            return ""
+            return "", ""
         brain = self.brains["maru3"] if "maru3" not in self.down else self.brains["robo"]
         t0 = time.monotonic()
         ja = brain.translate_ja(text, k, prev, beep, self.a.en_timeout)
-        self.log("ja", ms=int((time.monotonic() - t0) * 1000), ok=bool(ja), en=text, ja=ja, machine=brain.label)
-        return ja
+        mapped = getattr(brain, "last_en_beep", "") or ""
+        if beep and ja and not mapped:
+            self.log("en_beep_unmap", en=text, ja=ja, machine=brain.label)
+        self.log("ja", ms=int((time.monotonic() - t0) * 1000), ok=bool(ja), en=text, ja=ja,
+                 en_beep=mapped, machine=brain.label)
+        return ja, mapped
+
+    def ja_for(self, text: str, k: str, prev: str | None, beep: str | None) -> str:
+        """グァン（Mac の 8090）で英語をこってこての関西弁に訳す。Mac が落ちていれば PC が代役。失敗・遅すぎは空（その行は流さない）。"""
+        return self._ja_pack(text, k, prev, beep)[0]
 
     def lang_mix_on(self) -> bool:
         """言語混じりの行を流す。--no-lang-mix / MANZAI_LANG_MIX=0 / <work>/manzai_langmix.off で前の作り直しに戻る。"""
@@ -1270,22 +1339,24 @@ class Show:
         # 関西弁への訳しを待ち（_pace）と重ねる。訳に落ちたら同じ英語でもう一度、それでもダメなら行を落とす。
         prev_en = next((t for kk, t in reversed(self.en_lines) if kk != k), None)
         ja_box: dict = {}
-        ja_th = threading.Thread(
-            target=lambda: ja_box.setdefault("ja", self.ja_for(r["en"], k, prev_en, r.get("beep"))),
-            daemon=True,
-        )
+        def _pack():
+            ja, mapped = self._ja_pack(r["en"], k, prev_en, r.get("beep"))
+            ja_box["ja"] = ja
+            ja_box["en_beep"] = mapped
+        ja_th = threading.Thread(target=_pack, daemon=True)
         ja_th.start()
         self._pace()
         ja_th.join(self.a.en_timeout + 1.0)
         text, why = self._accept_ja(k, ja_box.get("ja", ""))
+        en_beep = ja_box.get("en_beep", "") or ""
         if text is None:
             self.log("reject", who=k, why=why or "ja_empty", text=ja_box.get("ja", ""), attempt=0, stage="ja")
-            again = self.ja_for(r["en"], k, prev_en, r.get("beep"))
+            again, en_beep = self._ja_pack(r["en"], k, prev_en, r.get("beep"))
             text, why = self._accept_ja(k, again)
             if text is None:
                 self.log("reject", who=k, why=why or "ja_empty", text=again, attempt=1, stage="ja")
                 return False
-        r = {**r, "text": text}
+        r = {**r, "text": text, "en_beep": en_beep}
         rec = self.recent[k]
         rec.append({"tok_s": r.get("tok_s"), "ttft_ms": r.get("ttft_ms"), "surprise": r.get("surprise"),
                     "regen": 1.0 if r.get("regen") else 0.0})
@@ -1301,6 +1372,8 @@ class Show:
             spool_extra.update(mix)  # M1 が銅鑼とパンダを出す位置（字幕の何割目か）
         if self.en_on() and r.get("en"):
             spool_extra["en"] = r["en"]
+            if r.get("en_beep"):
+                spool_extra["en_beep"] = r["en_beep"]
         if not r["standin"]:
             # C.B. 用: この芸人自身のマシン・モデル・実測の速さ（代役の行は相方のマシンなので付けない）
             spool_extra.update(model=brain.cb_model, spec=brain.cb_spec, machine=brain.label)
@@ -1316,7 +1389,7 @@ class Show:
             st["tps"].append(r["tok_s"])
         st["seqs"].append(seq)
         self.log("line", seq=seq, who=k, machine=brain.label, standin=r["standin"], text=r["text"],
-                 en=r.get("en", ""), ttft_ms=r["ttft_ms"], gen_ms=r["gen_ms"], tok_s=r["tok_s"],
+                 en=r.get("en", ""), en_beep=r.get("en_beep", ""), ttft_ms=r["ttft_ms"], gen_ms=r["gen_ms"], tok_s=r["tok_s"],
                  tok_s_src=r.get("tok_s_src", ""), surprise=r.get("surprise"), regen=r.get("regen", False), **vo)
         self.lines.append((k, r["text"]))
         self.en_lines.append((k, r.get("en") or ""))

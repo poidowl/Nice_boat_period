@@ -151,6 +151,9 @@ pub struct ManzaiLine {
     /// the second-stage translation call). Comedian lines only; empty = none. NOT yet inspected: the
     /// air loop runs it through the fuse before use.
     pub en: String,
+    /// English word or short phrase from `en` that the translator rendered as the Japanese beep word
+    /// (`en_beep` from the orchestrator). Empty = no mapping; the flash is then hidden on a beep line.
+    pub en_beep: String,
 }
 
 impl ManzaiLine {
@@ -289,6 +292,11 @@ pub fn parse_line(body: &str) -> Option<ManzaiLine> {
         tok_s: json_f64(body, "tok_s").filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.0),
         en: if kind == LineKind::Llm {
             json_str(body, "en").map(|t| t.trim().to_string()).unwrap_or_default()
+        } else {
+            String::new()
+        },
+        en_beep: if kind == LineKind::Llm {
+            json_str(body, "en_beep").map(|t| t.trim().to_string()).unwrap_or_default()
         } else {
             String::new()
         },
@@ -535,8 +543,12 @@ mod tests {
         assert_eq!(l.kind, LineKind::Llm);
         assert_eq!(l.script_id(), "manzai:2");
         assert_eq!(l.en, "");
+        assert_eq!(l.en_beep, "");
         let l = parse_line(r#"{"seq":7,"speaker":"Mac","text":"それは冷蔵庫や","kind":"llm","en":" That's a fridge. "}"#).unwrap();
         assert_eq!(l.en, "That's a fridge.");
+        assert_eq!(l.en_beep, "");
+        let l = parse_line(r#"{"seq":7,"speaker":"Mac","text":"ワシのシノギや","kind":"llm","en":"My fridge sings.","en_beep":" fridge "}"#).unwrap();
+        assert_eq!(l.en_beep, "fridge");
         // the MC never carries an English flash
         let l = parse_line(r#"{"seq":7,"speaker":"司会","text":"次いこか","kind":"mc","en":"Next!"}"#).unwrap();
         assert_eq!(l.en, "");
