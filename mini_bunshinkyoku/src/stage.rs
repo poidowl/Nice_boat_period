@@ -1225,21 +1225,21 @@ impl StageWorld {
         }
 
         // Machine specs under Mac and PC, on top of the MC if she overlaps them.
-        self.draw_character_specs(buf, layout::STUDIO_DX);
+        self.draw_character_specs(buf, layout::STUDIO_DX, is_nukumi, is_robo);
 
         // Roster and Japanese subtitle sit on top of the MC (P: 字幕は今の場所のまま).
         draw_cb_lineup(buf, active_speaker, brain);
 
-        // HUD (LIVE / theme) stays at the top of the centre column, as today.
+        // Top of the centre column: the current お題 of ライブコンビ漫才コーディング, Japanese over English (P 12/6 9:44).
+        draw_coop_topic(buf);
+
+        // HUD (LIVE / theme) in the right column, right under the JST clock and right-aligned with it (P 12/6 9:40).
         let (badge_bg, badge_txt) = if state == AirState::Beep {
             ([217, 119, 6], "BEEP")
         } else {
             ([220, 38, 38], "LIVE")
         };
-        let hud_x = CROP_CENTRE_X - CROP_HALF_W + 14;
         let desk_line = desk_line_for(cue.theme);
-        fill_rect(buf, hud_x, 18, 88, 32, badge_bg, 240);
-        draw_ascii(buf, hud_x + 16, 26, 2, badge_txt, [255, 255, 255]);
         let hud_tag = if cue.blocking == StageBlocking::Standard {
             cue.theme.as_str().to_ascii_uppercase()
         } else {
@@ -1250,8 +1250,12 @@ impl StageWorld {
             )
         };
         let pill_w = (hud_tag.len() as i32 * 12 + 24).max(120);
-        fill_rect(buf, hud_x + 96, 18, pill_w, 32, [15, 23, 42], 195);
-        draw_ascii(buf, hud_x + 108, 26, 2, &hud_tag, desk_line);
+        let hud_x = layout::STUDIO_X1 - (96 + pill_w);
+        let hud_y = HUD_RIGHT_Y;
+        fill_rect(buf, hud_x, hud_y, 88, 32, badge_bg, 240);
+        draw_ascii(buf, hud_x + 16, hud_y + 8, 2, badge_txt, [255, 255, 255]);
+        fill_rect(buf, hud_x + 96, hud_y, pill_w, 32, [15, 23, 42], 195);
+        draw_ascii(buf, hud_x + 108, hud_y + 8, 2, &hud_tag, desk_line);
         if left_status_on() {
             draw_llm_panel(buf, &llm_panel_snapshot(), frame_idx);
         }
@@ -1292,23 +1296,69 @@ impl StageWorld {
         (ax + (x as f32 - ax) * zoom).round() as i32
     }
 
-    /// Machine spec under each character (P 12/5: `M6 Mac mini 32GB` / `32GB RAM Gefo4060`), in the right column. Drawn
-    /// after the MC and the zoom, so it is always readable, follows the figure sideways through pan and zoom, and is cut
-    /// at the column edges together with the figure it belongs to.
-    fn draw_character_specs(&self, buf: &mut [u8], dx: i32) {
+    /// Caption under each character in the right column: the full model name with its quant (P 12/6 9:40), the machine
+    /// spec (P 12/5: `M6 Mac mini 32GB` / `32GB RAM Gefo4060`) and the tokens-per-second line. Drawn after the MC and the
+    /// zoom, so it is always readable, follows the figure sideways through pan and zoom, and is cut at the column edges
+    /// together with the figure it belongs to. The model line is wide (367 of 406 px), so while the figure is in the
+    /// column it is kept inside the column. When the two captions would run into each other, only one is drawn: the one
+    /// whose figure is in the column, else the speaker's, else the one nearer the middle of the column.
+    fn draw_character_specs(&self, buf: &mut [u8], dx: i32, mac_speaks: bool, pc_speaks: bool) {
         let clip = (crate::layout::STUDIO_X0, crate::layout::STUDIO_X1);
         let toks = CHAR_TOK_S.lock().map(|g| *g).unwrap_or([0.0; 2]);
-        for (who, world_x, spec, tok) in [
-            (Who::Mac, self.nukumi_x, CB_MAC_SPEC, toks[0]),
-            (Who::Pc, self.robo_x, CB_PC_SPEC, toks[1]),
+        let (mac_model, pc_model) = cb_models();
+        let width = crate::nukumi_outfit::text_width_cjk;
+        // (who, centre x, model, model x, spec, tok/s, extent x0..x1)
+        let mut caps: Vec<(Who, i32, &str, i32, &str, f64, i32, i32)> = Vec::new();
+        for (who, world_x, model, spec, tok) in [
+            (Who::Mac, self.nukumi_x, mac_model.as_str(), CB_MAC_SPEC, toks[0]),
+            (Who::Pc, self.robo_x, pc_model.as_str(), CB_PC_SPEC, toks[1]),
         ] {
             let cx = self.zoomed_x(dx, view_x(world_x, self.camera_x) + dx);
-            let w = crate::nukumi_outfit::text_width_cjk(spec);
+            let mw = width(model);
+            let mut mx = cx - mw / 2;
+            if cx >= clip.0 && cx < clip.1 {
+                mx = mx.clamp(clip.0 + 2, (clip.1 - 2 - mw).max(clip.0 + 2));
+            }
+            let sw = width(spec);
+            let x0 = mx.min(cx - sw / 2);
+            let x1 = (mx + mw).max(cx + sw / 2);
+            caps.push((who, cx, model, mx, spec, tok, x0, x1));
+        }
+        let inside = |c: &(Who, i32, &str, i32, &str, f64, i32, i32)| c.1 >= clip.0 && c.1 < clip.1;
+        if caps.len() == 2 && caps[0].6 < caps[1].7 + 6 && caps[1].6 < caps[0].7 + 6 {
+            let mid = (clip.0 + clip.1) / 2;
+            let keep_mac = if inside(&caps[0]) != inside(&caps[1]) {
+                inside(&caps[0])
+            } else if mac_speaks != pc_speaks {
+                mac_speaks
+            } else {
+                (caps[0].1 - mid).abs() <= (caps[1].1 - mid).abs()
+            };
+            caps.retain(|c| (c.0 == Who::Mac) == keep_mac);
+        }
+        // Spec and tok/s centre on the figure; kept inside the column (like the model line) while the figure is in it.
+        let keep_in = |cx: i32, w: i32| -> i32 {
+            let x = cx - w / 2;
+            if cx >= clip.0 && cx < clip.1 { x.clamp(clip.0 + 2, (clip.1 - 2 - w).max(clip.0 + 2)) } else { x }
+        };
+        for (who, cx, model, mx, spec, tok, _, _) in caps {
             crate::nukumi_outfit::draw_ui_text_clip(
                 buf,
                 WIDTH as i32,
                 HEIGHT as i32,
-                cx - w / 2,
+                mx,
+                MODEL_LABEL_Y,
+                model,
+                who.name_colour(),
+                Some([10, 10, 14]),
+                clip,
+            );
+            let w = width(spec);
+            crate::nukumi_outfit::draw_ui_text_clip(
+                buf,
+                WIDTH as i32,
+                HEIGHT as i32,
+                keep_in(cx, w),
                 SPEC_LABEL_Y,
                 spec,
                 who.name_colour(),
@@ -1316,12 +1366,12 @@ impl StageWorld {
                 clip,
             );
             if let Some(t) = char_tok_s_text(tok) {
-                let tw = crate::nukumi_outfit::text_width_cjk(&t);
+                let tw = width(&t);
                 crate::nukumi_outfit::draw_ui_text_clip(
                     buf,
                     WIDTH as i32,
                     HEIGHT as i32,
-                    cx - tw / 2,
+                    keep_in(cx, tw),
                     TOK_S_LABEL_Y,
                     &t,
                     who.name_colour(),
@@ -2348,12 +2398,43 @@ pub fn char_tok_s_note(role: &str, machine: &str, tok_s: f64) {
     }
 }
 
+/// Top of the LIVE / theme HUD in the right column: 4 px under the JST clock pill (y 2..34).
+pub const HUD_RIGHT_Y: i32 = crate::m1_meter::CLOCK_Y + crate::m1_meter::CLOCK_H + 4;
+/// The お題 plate at the top of the centre column (above the English flash at y 56).
+pub const COOP_TOPIC_Y: i32 = 2;
+pub const COOP_TOPIC_H: i32 = 52;
+pub const COOP_TOPIC_WAIT_EN: &str = "Choosing the theme";
+
+/// The two lines of the お題 plate: `お題：雨の路地裏灯り` / `Theme: Rainy Cobblestone Alley`, or the waiting text while
+/// the two are still choosing it.
+pub fn coop_topic_lines(c: &crate::selfportrait::CoopNow) -> (String, String) {
+    if c.topic_en.is_empty() {
+        let ja = if c.topic_ja.is_empty() { "お題を決めとるところ".to_string() } else { c.topic_ja.clone() };
+        (ja, COOP_TOPIC_WAIT_EN.to_string())
+    } else {
+        (format!("お題：{}", c.topic_ja), format!("Theme: {}", c.topic_en))
+    }
+}
+
+/// Draws the お題 plate (only while a coop take is on). Both texts came through the fuse in `selfportrait`.
+fn draw_coop_topic(buf: &mut [u8]) {
+    let Some(c) = crate::selfportrait::coop_now(std::time::Instant::now()) else { return };
+    let (ja, en) = coop_topic_lines(&c);
+    let x0 = crate::layout::CENTRE_X0;
+    let max_w = crate::layout::CENTRE_W - 16;
+    fill_rect(buf, x0, COOP_TOPIC_Y, crate::layout::CENTRE_W, COOP_TOPIC_H, [12, 16, 28], 220);
+    crate::nukumi_outfit::draw_ui_text_fit(buf, WIDTH as i32, HEIGHT as i32, x0 + 8, COOP_TOPIC_Y + 2, &ja, [237, 242, 247], max_w);
+    crate::nukumi_outfit::draw_ui_text_fit(buf, WIDTH as i32, HEIGHT as i32, x0 + 8, COOP_TOPIC_Y + 26, &en, [148, 163, 184], max_w);
+}
+
 fn char_tok_s_text(v: f64) -> Option<String> {
     if v > 0.0 { Some(format!("{:.1} tok/s", v)) } else { None }
 }
 
-/// y of the machine-spec labels: just under the desk ticks (desk line 468, ticks 472..488). Fixed on screen (not zoomed).
-pub const SPEC_LABEL_Y: i32 = 492;
+/// y of the full model name: just under the desk ticks (desk line 468, ticks 472..488). Fixed on screen (not zoomed).
+pub const MODEL_LABEL_Y: i32 = 492;
+/// y of the machine-spec labels, right under the model name.
+pub const SPEC_LABEL_Y: i32 = MODEL_LABEL_Y + 24;
 /// The tokens-per-second line sits right under the spec label.
 pub const TOK_S_LABEL_Y: i32 = SPEC_LABEL_Y + 24;
 
@@ -2588,10 +2669,12 @@ pub fn cb_manzai_note(role: &str, speaker: &str, model: &str, spec: &str, now: s
     if !speaker.trim().is_empty() {
         slot.name = speaker.trim().to_string();
     }
-    if !model.trim().is_empty() {
+    // Shown on screen (character captions), so through the fuse; a hit keeps the previous value / the default.
+    let shown_ok = |t: &str| matches!(crate::fuse::check_english(t), crate::fuse::Verdict::Allow);
+    if !model.trim().is_empty() && shown_ok(model.trim()) {
         slot.model = model.trim().to_string();
     }
-    if !spec.trim().is_empty() {
+    if !spec.trim().is_empty() && shown_ok(spec.trim()) {
         slot.spec = spec.trim().to_string();
     }
 }
@@ -2605,13 +2688,37 @@ fn or_default(v: &str, d: &str) -> String {
     if v.is_empty() { d.to_string() } else { v.to_string() }
 }
 
-/// The manzai C.B. rows (two comedians, then the MC) while manzai lines are fresh; `None` otherwise.
-pub fn cb_manzai_rows(speaker: &str, now: std::time::Instant) -> Option<Vec<CbRow>> {
-    let g = CB_MANZAI.lock().ok()?;
-    manzai_rows_from(g.as_ref()?, speaker, now)
+/// `(mac, pc)` full model names for the character captions: the spool's `model` field, else the defaults.
+pub fn cb_models() -> (String, String) {
+    let g = CB_MANZAI.lock().ok();
+    let st = g.as_ref().and_then(|g| g.as_ref());
+    (
+        or_default(st.map(|s| s.maru3.model.as_str()).unwrap_or(""), CB_MAC_MODEL),
+        or_default(st.map(|s| s.robo.model.as_str()).unwrap_or(""), CB_PC_MODEL),
+    )
 }
 
-fn manzai_rows_from(st: &CbManzai, speaker: &str, now: std::time::Instant) -> Option<Vec<CbRow>> {
+/// What the comedians are doing when no ライブコンビ漫才コーディング step is known (plain manzai), and the MC.
+pub const CB_DOING_TALK: &str = "Talking";
+pub const CB_MC_DOING: &str = "Hosting";
+
+/// The manzai C.B. rows (two comedians, then the MC) while manzai lines are fresh; `None` otherwise.
+pub fn cb_manzai_rows(speaker: &str, now: std::time::Instant) -> Option<Vec<CbRow>> {
+    let coop = crate::selfportrait::coop_now(now);
+    let doing = coop.as_ref().filter(|c| !c.mac.is_empty() && !c.pc.is_empty()).map(|c| (c.mac, c.pc));
+    let g = CB_MANZAI.lock().ok()?;
+    manzai_rows_from(g.as_ref()?, speaker, now, doing)
+}
+
+/// P 12/6 9:40: the bar no longer introduces the models (they are in the character captions); each column says in
+/// short English what that one is doing now. `doing` is `(mac, pc)` from the coop step, if any.
+fn manzai_rows_from(
+    st: &CbManzai,
+    speaker: &str,
+    now: std::time::Instant,
+    doing: Option<(&str, &str)>,
+) -> Option<Vec<CbRow>> {
+    let (mac_doing, pc_doing) = doing.unwrap_or((CB_DOING_TALK, CB_DOING_TALK));
     if now.saturating_duration_since(st.last?) >= CB_MANZAI_HOLD {
         return None;
     }
@@ -2625,21 +2732,21 @@ fn manzai_rows_from(st: &CbManzai, speaker: &str, now: std::time::Instant) -> Op
         CbRow {
             name: or_default(&st.robo.name, crate::roles::DEFAULT_ROBO_NAME),
             tag: ascii_tag(&or_default(&st.robo.name, crate::roles::DEFAULT_ROBO_NAME), "PC"),
-            line1: or_default(&st.robo.model, CB_PC_MODEL),
-            line2: or_default(&st.robo.spec, CB_PC_SPEC),
+            line1: pc_doing.to_string(),
+            line2: String::new(),
             on: speaking == Role::Robo,
         },
         CbRow {
             name: or_default(&st.maru3.name, crate::roles::DEFAULT_MARU3_NAME),
             tag: ascii_tag(&or_default(&st.maru3.name, crate::roles::DEFAULT_MARU3_NAME), "Mac"),
-            line1: or_default(&st.maru3.model, CB_MAC_MODEL),
-            line2: or_default(&st.maru3.spec, CB_MAC_SPEC),
+            line1: mac_doing.to_string(),
+            line2: String::new(),
             on: speaking == Role::Maru3,
         },
         CbRow {
             name: crate::roles::MC_NAME.to_string(),
             tag: "MC".into(),
-            line1: CB_MC_DETAIL.to_string(),
+            line1: CB_MC_DOING.to_string(),
             line2: String::new(),
             on: speaking == Role::Mc,
         },
@@ -2893,7 +3000,7 @@ fn cb_bar_caption(line1: &str) -> String {
             return tok.to_string();
         }
     }
-    line1.chars().take(12).collect()
+    line1.chars().take(16).collect()
 }
 
 fn draw_cb_rows(buf: &mut [u8], rows: &[CbRow]) {
@@ -3690,34 +3797,36 @@ mod tests {
     fn manzai_lineup_names_both_comedians_with_model_and_machine_and_the_mc_as_script() {
         let now = std::time::Instant::now();
         let st = manzai_state(now);
-        let rows = manzai_rows_from(&st, "PC", now).unwrap();
+        let rows = manzai_rows_from(&st, "PC", now, None).unwrap();
         assert_eq!(rows.len(), 3);
+        // P 12/6 9:40: the bar says what each one is doing (the models moved to the character captions).
         assert_eq!(
             (rows[0].name.as_str(), rows[0].line1.as_str(), rows[0].line2.as_str(), rows[0].on),
-            ("PC", "Qwen4-35B-A3B UD-Q4_K_XL", "32GB RAM Gefo4060", true)
+            ("PC", CB_DOING_TALK, "", true)
         );
-        // The Mac comedian has not spoken yet: plain name and Q3 defaults, not speaking.
         assert_eq!(
             (rows[1].name.as_str(), rows[1].line1.as_str(), rows[1].line2.as_str(), rows[1].on),
-            ("Mac", "Qwen4-35B-A3B UD-Q3_K_XL", "M6 Mac mini 32GB", false)
+            ("Mac", CB_DOING_TALK, "", false)
         );
-        assert_eq!((rows[2].name.as_str(), rows[2].line1.as_str(), rows[2].line2.as_str()), ("司会", "台本（LLMなし）", ""));
-        assert!(!rows.iter().any(|r| r.line1.contains("Qwen3")));
+        assert_eq!((rows[2].name.as_str(), rows[2].line1.as_str(), rows[2].line2.as_str()), ("司会", CB_MC_DOING, ""));
+        assert!(!rows.iter().any(|r| r.line1.contains("Qwen")));
+        let coop = manzai_rows_from(&st, "PC", now, Some(("Writing new code", "Waiting for Mac"))).unwrap();
+        assert_eq!((coop[0].line1.as_str(), coop[1].line1.as_str()), ("Waiting for Mac", "Writing new code"));
         // Highlight follows whoever speaks, including the MC.
-        let mc = manzai_rows_from(&st, crate::roles::MC_NAME, now).unwrap();
+        let mc = manzai_rows_from(&st, crate::roles::MC_NAME, now, None).unwrap();
         assert_eq!(mc.iter().map(|r| r.on).collect::<Vec<_>>(), [false, false, true]);
         // Between lines nobody is highlighted but the block stays.
-        let idle = manzai_rows_from(&st, "", now).unwrap();
+        let idle = manzai_rows_from(&st, "", now, None).unwrap();
         assert!(idle.iter().all(|r| !r.on));
         // 60 s without a manzai line: plain lineup again.
-        assert!(manzai_rows_from(&st, "", now + CB_MANZAI_HOLD).is_none());
-        assert!(manzai_rows_from(&CbManzai::default(), "", now).is_none());
+        assert!(manzai_rows_from(&st, "", now + CB_MANZAI_HOLD, None).is_none());
+        assert!(manzai_rows_from(&CbManzai::default(), "", now, None).is_none());
     }
 
     #[test]
     fn manzai_lineup_block_stays_in_the_left_column_clear_of_the_thinking_text() {
         let now = std::time::Instant::now();
-        let rows = manzai_rows_from(&manzai_state(now), "Mac", now).unwrap();
+        let rows = manzai_rows_from(&manzai_state(now), "Mac", now, None).unwrap();
         let mut buf = vec![0u8; FRAME_BYTES];
         draw_cb_rows(&mut buf, &rows);
         let (mut max_y, mut max_x, mut ink) = (-1i32, -1i32, 0u32);
@@ -4209,5 +4318,44 @@ mod char_tok_s_tests {
         assert_eq!(char_tok_s_text(0.0), None);
         assert_eq!(char_tok_s_text(38.4).as_deref(), Some("38.4 tok/s"));
         *CHAR_TOK_S.lock().unwrap() = [0.0; 2];
+    }
+}
+
+#[cfg(test)]
+mod layout_p1206_tests {
+    use super::*;
+
+    #[test]
+    fn full_model_names_and_the_topic_plate_fit_their_columns() {
+        for m in [CB_PC_MODEL, CB_MAC_MODEL] {
+            let w = crate::nukumi_outfit::text_width_cjk(m);
+            assert!(w > 0 && w <= crate::layout::CENTRE_W - 4, "{m}: {w}px");
+        }
+        let c = crate::selfportrait::CoopNow {
+            topic_ja: "雨の路地裏灯り".into(),
+            topic_en: "Rainy Cobblestone Alley".into(),
+            mac: "Writing new code",
+            pc: "Waiting for Mac",
+            at: std::time::Instant::now(),
+        };
+        let (ja, en) = coop_topic_lines(&c);
+        assert_eq!((ja.as_str(), en.as_str()), ("お題：雨の路地裏灯り", "Theme: Rainy Cobblestone Alley"));
+        // The Japanese line fits at full size; a long English title is shrunk by draw_ui_text_fit, never cut off the column.
+        assert!(crate::nukumi_outfit::text_width_cjk(&ja) <= crate::layout::CENTRE_W - 16, "{ja}");
+        let mut buf = vec![0u8; FRAME_BYTES];
+        let x0 = crate::layout::CENTRE_X0 + 8;
+        let drawn = crate::nukumi_outfit::draw_ui_text_fit(&mut buf, WIDTH as i32, HEIGHT as i32, x0, 28, &en, [255, 255, 255], crate::layout::CENTRE_W - 16);
+        assert!(drawn > 0 && drawn <= crate::layout::CENTRE_W - 16, "{en}: {drawn}");
+        let wait = crate::selfportrait::CoopNow { topic_ja: "お題を決めとるところ".into(), topic_en: String::new(), ..c };
+        assert_eq!(coop_topic_lines(&wait), ("お題を決めとるところ".to_string(), COOP_TOPIC_WAIT_EN.to_string()));
+        // The stacked caption (model, spec, tok/s) ends above the M1 meter.
+        assert!(TOK_S_LABEL_Y + crate::nukumi_outfit::GLYPH_CELL as i32 <= crate::m1_meter::METER_Y);
+        // The HUD sits under the clock row, inside the right column.
+        assert!(HUD_RIGHT_Y >= crate::m1_meter::CLOCK_Y + crate::m1_meter::CLOCK_H);
+        // On-screen English passes the fuse.
+        for t in [CB_DOING_TALK, CB_MC_DOING, COOP_TOPIC_WAIT_EN, CB_PC_MODEL, CB_MAC_MODEL, "Writing new code", "Fixing NG lines",
+                  "Reading the code", "Proposing a goal", "Editing the goal", "Waiting for Mac", "Waiting for PC", "Finished"] {
+            assert!(matches!(crate::fuse::check_english(t), crate::fuse::Verdict::Allow), "{t}");
+        }
     }
 }

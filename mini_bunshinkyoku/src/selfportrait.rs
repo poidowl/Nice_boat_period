@@ -682,6 +682,68 @@ pub fn subject_label(s: &str) -> String {
     t.chars().take(SUBJECT_MAX).collect()
 }
 
+/// What the centre column and the C.B. bar show about the running ライブコンビ漫才コーディング piece (P 12/6 9:44):
+/// the お題 in Japanese and English (both already through the fuse) and a short English "now doing" for Mac and PC.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CoopNow {
+    pub topic_ja: String,
+    /// Empty while the お題 is still being chosen.
+    pub topic_en: String,
+    pub mac: &'static str,
+    pub pc: &'static str,
+    pub at: Instant,
+}
+
+/// The coop info goes stale after this long without a coop event (a piece is capped at 15 minutes).
+pub const COOP_NOW_STALE: Duration = Duration::from_secs(20 * 60);
+pub const DOING_WAIT_MAC: &str = "Waiting for Mac";
+pub const DOING_WAIT_PC: &str = "Waiting for PC";
+
+/// `(mac, pc)` "now doing" for one coop code-column line, if the line starts a step. The lines are fixed text from
+/// scripts/manzai_coop.py (`# cycle N: PC fixes rejected lines` and so on). Every label is at most 16 characters so the
+/// C.B. bar shows it whole.
+pub fn coop_doing(raw: &str) -> Option<(&'static str, &'static str)> {
+    let t = raw.trim().trim_start_matches('#').trim();
+    if t.starts_with(">> DONE") || t.starts_with("!! cycle cap") {
+        return Some(("Finished", "Finished"));
+    }
+    let body = match t.strip_prefix("cycle ") {
+        Some(rest) => rest.split_once(": ").map(|(_, b)| b)?,
+        None => t,
+    };
+    let pairs: [(&str, (&'static str, &'static str)); 7] = [
+        ("PC fixes rejected lines", (DOING_WAIT_PC, "Fixing NG lines")),
+        ("PC reads the code", (DOING_WAIT_PC, "Reading the code")),
+        ("Mac edits", ("Writing new code", DOING_WAIT_MAC)),
+        ("Mac proposes the goal", ("Proposing a goal", DOING_WAIT_MAC)),
+        ("PC proposes the goal", (DOING_WAIT_PC, "Proposing a goal")),
+        ("Mac answers the goal", ("Editing the goal", DOING_WAIT_MAC)),
+        ("PC answers the goal", (DOING_WAIT_PC, "Editing the goal")),
+    ];
+    pairs.iter().find(|(k, _)| body.starts_with(k)).map(|(_, v)| *v)
+}
+
+static COOP_NOW: Mutex<Option<CoopNow>> = Mutex::new(None);
+
+/// The running piece's お題 and "now doing", or `None` when no coop take is on (or it went quiet).
+pub fn coop_now(now: Instant) -> Option<CoopNow> {
+    let g = COOP_NOW.lock().unwrap_or_else(|e| e.into_inner());
+    let c = g.as_ref()?;
+    if now.saturating_duration_since(c.at) >= COOP_NOW_STALE {
+        return None;
+    }
+    Some(c.clone())
+}
+
+fn coop_topic_en(raw: Option<&str>) -> String {
+    let Some(t) = raw.map(str::trim).filter(|t| !t.is_empty()) else { return String::new() };
+    // Model text: through the fuse like every on-screen line; a hit shows BEEEP (the heading rule), never the words.
+    match check_english(t) {
+        Verdict::Allow => display_text(t).chars().take(60).collect(),
+        _ => "BEEEP".to_string(),
+    }
+}
+
 pub struct Panel {
     img: Vec<u8>,
     visible: bool,
@@ -700,6 +762,8 @@ pub struct Panel {
     await_punch: bool,
     caption_ja: String,
     caption_en: String,
+    /// ライブコンビ漫才コーディング only: the current お題 and what Mac / PC are doing (P 12/6 9:44).
+    coop_now: Option<CoopNow>,
     /// Partner take in progress: the figure this drawing is a portrait of (`avatar` transform on a clean end).
     take_target: Option<Who>,
     /// Commands for `avatar`, applied by `poll` after the event batch (the panel itself stays unaware of the stage).
@@ -760,6 +824,7 @@ impl Panel {
             await_punch: false,
             caption_ja: String::new(),
             caption_en: String::new(),
+            coop_now: None,
             take_target: None,
             pending_avatar: Vec::new(),
             elems_drawn: 0,
@@ -1013,6 +1078,18 @@ impl Panel {
                 self.await_punch = false;
                 self.caption_ja = label_ja.clone();
                 self.caption_en = label_en.clone();
+                self.coop_now = if self.coop_mode {
+                    let prev = self.coop_now.take();
+                    Some(CoopNow {
+                        topic_ja: label_ja.clone(),
+                        topic_en: coop_topic_en(json_str(ev, "topic_en").as_deref()),
+                        mac: prev.as_ref().map(|c| c.mac).unwrap_or(""),
+                        pc: prev.as_ref().map(|c| c.pc).unwrap_or(""),
+                        at: Instant::now(),
+                    })
+                } else {
+                    None
+                };
                 let slot = self.slot_mut(who);
                 slot.elems.clear();
                 slot.vb = vb;
@@ -1063,6 +1140,13 @@ impl Panel {
                 }
                 // 2. Text-show lines skip the SVG whitelist and go to the terminal.
                 if self.coop_mode {
+                    if json_bool(ev, "card") != Some(true) {
+                        if let (Some((mac, pc)), Some(c)) = (coop_doing(&raw), self.coop_now.as_mut()) {
+                            c.mac = mac;
+                            c.pc = pc;
+                            c.at = Instant::now();
+                        }
+                    }
                     // T-46: one line goes to ONE side. The fuse already ran above on the raw line.
                     if json_bool(ev, "card") == Some(true) {
                         let term = term_display(&raw);
@@ -1346,6 +1430,7 @@ fn publish(p: &Panel) {
     };
     *SNAP.lock().unwrap_or_else(|e| e.into_inner()) = snap;
     *GALLERY.lock().unwrap_or_else(|e| e.into_inner()) = Some(p.gallery_snap());
+    *COOP_NOW.lock().unwrap_or_else(|e| e.into_inner()) = p.coop_now.clone();
 }
 
 /// Per frame: copy the cached panel into the left column (row memcpy) and blink the cursor while drawing.
@@ -1652,6 +1737,7 @@ pub fn test_publish_events(events: &[String]) {
     // Gallery only: do not write the old left-column SNAP, or later old-layout tests see leftover ink.
     *SNAP.lock().unwrap_or_else(|e| e.into_inner()) = None;
     *GALLERY.lock().unwrap_or_else(|e| e.into_inner()) = Some(p.gallery_snap());
+    *COOP_NOW.lock().unwrap_or_else(|e| e.into_inner()) = p.coop_now.clone();
 }
 
 /// Like [`test_publish_events`], but also writes the old left-column SNAP (for before/after previews).
@@ -1667,3 +1753,43 @@ pub fn test_publish_events_with_snap(events: &[String]) {
 #[cfg(test)]
 #[path = "selfportrait_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod coop_now_tests {
+    use super::*;
+
+    #[test]
+    fn coop_doing_reads_the_step_lines_and_every_label_fits_the_bar() {
+        assert_eq!(coop_doing("# cycle 3: PC fixes rejected lines"), Some((DOING_WAIT_PC, "Fixing NG lines")));
+        assert_eq!(coop_doing("# cycle 12: PC reads the code"), Some((DOING_WAIT_PC, "Reading the code")));
+        assert_eq!(coop_doing("# cycle 1: Mac edits"), Some(("Writing new code", DOING_WAIT_MAC)));
+        assert_eq!(coop_doing("# Mac proposes the goal (a three.js scene)"), Some(("Proposing a goal", DOING_WAIT_MAC)));
+        assert_eq!(coop_doing("# PC answers the goal (a three.js scene)"), Some((DOING_WAIT_PC, "Editing the goal")));
+        assert_eq!(coop_doing(">> DONE: time cap"), Some(("Finished", "Finished")));
+        assert_eq!(coop_doing("# JAB: cycle 3: Mac edits"), None);
+        assert_eq!(coop_doing("+ const a = 1;"), None);
+        for l in ["# cycle 1: PC fixes rejected lines", "# cycle 1: PC reads the code", "# cycle 1: Mac edits",
+                  "# Mac proposes the goal", "# PC answers the goal", ">> DONE"] {
+            let (m, p) = coop_doing(l).unwrap();
+            assert!(m.len() <= 16 && p.len() <= 16, "{m} / {p}");
+        }
+    }
+
+    #[test]
+    fn coop_start_carries_the_topic_and_lines_set_what_each_is_doing() {
+        let mut p = Panel::new();
+        let start = r##"{"t": "start", "who": "PC", "seg": "s1", "vb": "240 240", "subject": "Coop Build", "label_ja": "\u96e8\u306e\u8def\u5730\u88cf\u706f\u308a", "label_en": "Mac & PC: build", "topic_en": "Rainy Cobblestone Alley", "fmt": "coop"}"##;
+        assert!(p.apply_event(start).is_none());
+        let c = p.coop_now.clone().unwrap();
+        assert_eq!((c.topic_ja.as_str(), c.topic_en.as_str()), ("雨の路地裏灯り", "Rainy Cobblestone Alley"));
+        p.apply_event(r##"{"t": "line", "who": "PC", "seg": "s1", "text": "# cycle 2: Mac edits"}"##);
+        let c = p.coop_now.clone().unwrap();
+        assert_eq!((c.mac, c.pc), ("Writing new code", DOING_WAIT_MAC));
+        // Card lines never change the step.
+        p.apply_event(r##"{"t": "line", "who": "PC", "seg": "s1", "text": "# cycle 2: PC reads the code", "card": true}"##);
+        assert_eq!(p.coop_now.clone().unwrap().mac, "Writing new code");
+        // A non-coop take clears it.
+        p.apply_event(r##"{"t": "start", "who": "Mac", "seg": "s2", "vb": "240 210", "subject": "self-portrait", "label_ja": "x", "label_en": "Mac self-portrait"}"##);
+        assert!(p.coop_now.is_none());
+    }
+}

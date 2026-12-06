@@ -1394,6 +1394,10 @@ class CoopHeadingTest(unittest.TestCase):
             ev.put(t="start", who="Mac", seg="t", fmt="text", label_ja="keep")
             lines = [json.loads(x) for x in ev.path.read_text(encoding="utf-8").splitlines()]
             self.assertEqual([x["label_ja"] for x in lines], ["灯台と夜の海", "keep"])
+            self.assertEqual([x.get("topic_en") for x in lines], ["", None])  # theme not set yet
+            st["piece"]["theme"] = "Lighthouse Night Sea"
+            C.save_state(work, st)
+            self.assertEqual(sp.coop_heading_en(work), "Lighthouse Night Sea")
             st["piece"]["title_ja"] = "あ" * 80
             C.save_state(work, st)
             self.assertEqual(len(sp.coop_heading_ja(work)), sp.COOP_HEADING_MAX)

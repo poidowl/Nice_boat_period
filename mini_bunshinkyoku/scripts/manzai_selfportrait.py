@@ -129,6 +129,18 @@ def coop_heading_ja(work) -> str:
     return title or COOP_HEADING_WAIT_JA
 
 
+def coop_heading_en(work) -> str:
+    """お題の英語（piece の theme）。決まる前と読めないときは空（画面は「Choosing the theme」）。P 12/6 9:44 お題を日英で。"""
+    try:
+        st = coopm.load_state(work)
+        piece = st.get("piece") or {}
+        fixed = st.get("phase") == "build" and bool(piece.get("goal"))
+        title = (piece.get("theme") or "").strip() if fixed else ""
+    except Exception:  # noqa: BLE001 - 見出しのために配信を止めない
+        title = ""
+    return "".join(ch for ch in title if ch.isascii() and ch.isprintable())[:COOP_HEADING_MAX]
+
+
 class Events:
     """<work>/selfportrait/events.jsonl に1行1イベントで足す（Rust が末尾を追う）。"""
 
@@ -148,6 +160,7 @@ class Events:
         if ev.get("t") == "start" and ev.get("fmt") == "coop":
             # 左の見出しは、いま作っている作品のお題（P 12/5 20:14）。ターンの頭ごとに state から引く。
             ev["label_ja"] = coop_heading_ja(self.dir.parent) or ev.get("label_ja", "")
+            ev["topic_en"] = coop_heading_en(self.dir.parent)
         line = json.dumps(ev, ensure_ascii=True) + "\n"
         with self.path.open("a", encoding="utf-8") as f:
             f.write(line)

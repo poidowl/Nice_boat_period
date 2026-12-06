@@ -1797,15 +1797,15 @@ fn synth_utterance(
     };
     let chunks = flash::plan_flash(display, spoken_kana, &timed.mora_starts_ms, total_ms);
     let english_line = flash::english_line(english).unwrap_or_default();
-    // Chinese line (Live, no fact note, no English, no beep mask): the phrase with the gong character
-    // and what follows stay up, one character at a time, until the line is spoken. Anything else
-    // (and any failure here, e.g. no Pillow) keeps the usual flash phrases.
+    // Chinese line (Live or BEEP, no fact note, no English): the phrase with the gong character and what
+    // follows stay up, one character at a time, until the line is spoken. A BEEP line keeps its ■ mask and
+    // BEEP card inside the hold (P 12/6 9:37: on a BEEP line the Chinese was flashing away as usual).
+    // Anything else (and any failure here, e.g. no Pillow) keeps the usual flash phrases.
     let hold = match zh_start {
         Some(frac)
-            if state == AirState::Live
+            if matches!(state, AirState::Live | AirState::Beep)
                 && note.is_empty()
-                && english_line.is_empty()
-                && !display.contains('■') =>
+                && english_line.is_empty() =>
         {
             flash::plan_zh_hold(display, &chunks, frac, &timed.mora_starts_ms, total_ms)
         }

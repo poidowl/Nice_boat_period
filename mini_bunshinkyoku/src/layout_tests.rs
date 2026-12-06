@@ -551,6 +551,10 @@ fn dump_coop_preview() {
         let Ok(path) = std::env::var(var) else { continue };
         let evs: Vec<String> = std::fs::read_to_string(path).unwrap().lines().map(|s| s.to_string()).collect();
         crate::selfportrait::test_publish_events(&evs);
+        // Fresh manzai lines, so the C.B. bar shows the comedians (and what each is doing).
+        let t = std::time::Instant::now();
+        crate::stage::cb_manzai_note("robo", "PC", crate::stage::CB_PC_MODEL, crate::stage::CB_PC_SPEC, t);
+        crate::stage::cb_manzai_note("maru3", "Mac", crate::stage::CB_MAC_MODEL, crate::stage::CB_MAC_SPEC, t);
         let mut w = StageWorld::new();
         w.enable_rust_nukumi();
         w.set_layout_on_for_test(true);
