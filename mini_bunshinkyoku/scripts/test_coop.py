@@ -832,6 +832,14 @@ class CpuLoad(Env, unittest.TestCase):
         p["browser_broken"] = False
         self.assertIsNone(C.should_close(p))
 
+    def test_mc_start_line_episode_and_recent_60m(self):
+        line, kind = C.mc_start_line({"phase": "goal", "n": 61, "step": 1, "recent_60m": 7})
+        self.assertEqual(kind, "mc")
+        self.assertIn("第62回", line)
+        self.assertIn("ここ60分で7作品を作っています", line)
+        st = {"finished_ts": [100.0, 3500.0, 3650.0, 3700.0]}
+        self.assertEqual(C.recent_finished_count(Path("/nonexistent"), st, window_secs=3600.0, now=3750.0), 3)
+
     def test_goal_prompts_carry_the_load_line(self):
         load = {"pct": 25, "headroom": True, "load1": 2.0, "ncpu": 8}
         sys = C.goal_system("maru3", 1, last_lines=40, load=load)

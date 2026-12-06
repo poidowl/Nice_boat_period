@@ -312,6 +312,27 @@ def browser_note(work, code: str) -> str:
     return cv.browser_note(work, code)
 
 
+def recent_finished_count(work, st: dict, window_secs: float = 3600.0, now=None) -> int:
+    """過去 window_secs 秒（既定60分）以内に完成・終了した作品数。"""
+    now = time.time() if now is None else now
+    cutoff = now - window_secs
+    ts_list = st.get("finished_ts")
+    if isinstance(ts_list, list) and ts_list:
+        return sum(1 for t in ts_list if isinstance(t, (int, float)) and t >= cutoff)
+    # 移行直後（finished_ts 未記録）は archive/*.json の更新時刻から数える
+    arch_dir = coop_dir(work) / "archive"
+    if not arch_dir.is_dir():
+        return 0
+    count = 0
+    try:
+        for p in arch_dir.glob("*.json"):
+            if p.stat().st_mtime >= cutoff:
+                count += 1
+    except OSError:
+        return 0
+    return count
+
+
 def snapshot(work) -> dict:
     """Subject / 司会用の短い写し（モデルは呼ばない）。"""
     st = load_state(work)
@@ -322,6 +343,7 @@ def snapshot(work) -> dict:
             "lines": piece_line_target(p) if (p.get("goal") or p.get("lines")) else 0, "code_lines": code_line_count(p.get("code") or ""),
             "summary_ja": cc.summary_ja(p.get("code") or ""),
             "goal_log_n": len(p.get("goal_log") or []),
+            "recent_60m": recent_finished_count(work, st),
             "last_coop_result": st.get("last_coop_result") or ""}
 
 
@@ -1516,11 +1538,16 @@ def mc_start_line(info: dict) -> tuple[str, str] | None:
     ゴール決めの 2 回目以降、制作中の各サイクルの頭は言わない。ゴール確定の直後の最初の制作サイクルも言わない。
     題・条件が入る制作の頭（再開などでゴール確定の直後でないときだけ）は kind=llm。"""
     step = int(info.get("step") or 1)
+    ep = int(info.get("n") or 0) + 1
     if info.get("phase") == "goal":
         if info.get("goal_log_n") or info.get("goal"):
             return None
         first = "最初の" if int(info.get("n") or 0) == 0 else "次の"
-        return (f"{SHOW_JA}、第{step}回。MacとPCが、{first}お題と、何ができたら完成かを、二人で相談して決めます。"), "mc"
+        r60 = info.get("recent_60m")
+        pace = ""
+        if isinstance(r60, int) and (r60 > 0 or int(info.get("n") or 0) > 0):
+            pace = f"ここ60分で{r60}作品を作っています。"
+        return (f"{SHOW_JA}、第{ep}回。{pace}MacとPCが、{first}お題と、何ができたら完成かを、二人で相談して決めます。"), "mc"
     # 制作中
     if int(info.get("turn") or 0) > 0:
         return None
@@ -1596,8 +1623,12 @@ def finish_piece(work, st: dict, result: str) -> None:
     arch = archive_piece(work, st, result)
     st["last_archive"] = arch
     st["last_lines"] = piece_line_target(p)
+    now = time.time()
     st["finished"] = (st.get("finished") or [])[-(KEEP_FINISHED - 1):] + [
-        {"theme": p["theme"], "result": result, "turns": p["turn"], "lines": piece_line_target(p)}]
+        {"theme": p["theme"], "result": result, "turns": p["turn"], "lines": piece_line_target(p), "finished_at": now}]
+    prev_ts = [t for t in (st.get("finished_ts") or []) if isinstance(t, (int, float)) and t >= now - 7200.0]
+    prev_ts.append(now)
+    st["finished_ts"] = prev_ts
     if p.get("code"):
         st["last_code"] = p["code"]      # 次の作品の最初の編集が通るまで、この絵を出しっぱなし
     st["n"] += 1
