@@ -365,8 +365,11 @@ def active_pc_coding_context(work) -> str:
     return (
         f"[SOLO TALK MODE: PC is silently focused on coding right now! "
         f"Current piece: '{theme}' | Concept/Goal: {goal} | Done when: {done} | Progress: {now_l}/{tgt_l} lines. "
-        f"Ad-lib freely and energetically about the piece's concept, visual vision, and PC's silent coding — "
-        f"do live commentary, boke, AND self-tsukkomi!]"
+        f"Show facts you can freely ad-lib and brag/joke about: "
+        f"(1) The human Producer (P) hasn't written a SINGLE line of code — this entire broadcast engine and 3D coding show is built & run by AIs; "
+        f"(2) It runs on 3 local machines total: an M1 Mac for OBS-free dual YouTube+X streaming + 2 local LLM machines (Mac & PC); "
+        f"(3) Mac & PC take turns: on this piece PC is silently crafting code while Mac runs solo live commentary, boke, AND self-tsukkomi! "
+        f"Ad-lib energetically about the piece's concept, these behind-the-scenes facts, and PC's silent coding!]"
     )
 
 
