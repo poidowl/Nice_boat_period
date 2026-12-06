@@ -136,11 +136,15 @@ main() {
 
 # Safely reloads running manzai_loop.py when manzai_*.py or coop_*.py changed,
 # without touching mini_bunshinkyoku or live streams.
+# Only signals manzai_loop.py if it is supervised by kantoku_mini.py (avoiding
+# launchd StartInterval killing freshly-spawned background children on exit).
 reload_manzai_loop() {
   local repo_dir="$1"
-  local live_work_dir="$2"
   local crate_dir="$repo_dir/mini_bunshinkyoku"
-  if ! pgrep -f "scripts/manzai_loop.py" >/dev/null 2>&1; then
+  local mpid kpid ppid
+  mpid="$(pgrep -f "scripts/manzai_loop.py" | head -n 1 || true)"
+  kpid="$(pgrep -f "kantoku_mini.py" | head -n 1 || true)"
+  if [ -z "$mpid" ]; then
     return 0
   fi
   if ! (
@@ -150,17 +154,13 @@ reload_manzai_loop() {
     echo "[auto_sync] manzai/coop syntax check failed; keeping running manzai_loop.py" >&2
     return 0
   fi
-  pkill -TERM -f "scripts/manzai_loop.py" 2>/dev/null || true
-  local i=0
-  while [ "$i" -lt 10 ] && pgrep -f "scripts/manzai_loop.py" >/dev/null 2>&1; do
-    sleep 0.5
-    i=$((i + 1))
-  done
-  (
-    cd "$crate_dir"
-    nohup /usr/bin/python3 scripts/manzai_loop.py --work "$live_work_dir" --inject >> "$HOME/manzai_loop.log" 2>&1 < /dev/null &
-  )
-  echo "[auto_sync] reloaded manzai_loop.py (zero stream restart)"
+  ppid="$(ps -o ppid= -p "$mpid" 2>/dev/null | tr -d ' ' || true)"
+  if [ -n "$kpid" ] && [ "$ppid" = "$kpid" ]; then
+    kill -TERM "$mpid" 2>/dev/null || true
+    echo "[auto_sync] signaled supervised manzai_loop.py ($mpid) for reload"
+  else
+    echo "[auto_sync] manzai_loop.py ($mpid) is not supervised by kantoku_mini.py; skipping auto-kill to avoid launchd reap"
+  fi
 }
 
 # Runs `cargo test` and prints a single result line. The raw log is deleted and
