@@ -73,6 +73,7 @@ main() {
 
   local need_bin_reload=0
   local need_bridge_reload=0
+  local need_manzai_reload=0
   if [ -z "$deployed_sha" ] || [ ! -x "$bin_path" ] || ! git cat-file -e "${deployed_sha}^{commit}" 2>/dev/null; then
     need_bin_reload=1
   else
@@ -84,11 +85,18 @@ main() {
     if printf "%s\n" "$changed" | grep -q "^mini_bunshinkyoku/scripts/yt_now_bridge\.py$"; then
       need_bridge_reload=1
     fi
+    if printf "%s\n" "$changed" | grep -qE "^mini_bunshinkyoku/scripts/(manzai_.*|coop_.*)\.py$"; then
+      need_manzai_reload=1
+    fi
   fi
 
   if [ "$need_bridge_reload" = "1" ]; then
     pkill -TERM -f "scripts/yt_now_bridge.py" 2>/dev/null || true
     echo "[auto_sync] signaled yt_now_bridge.py for reload"
+  fi
+
+  if [ "$need_manzai_reload" = "1" ]; then
+    reload_manzai_loop "$repo_dir" "$live_work_dir"
   fi
 
   local build_ok=1
@@ -121,6 +129,35 @@ main() {
   if [ "$build_ok" != "1" ]; then
     exit 1
   fi
+}
+
+# Safely reloads running manzai_loop.py when manzai_*.py or coop_*.py changed,
+# without touching mini_bunshinkyoku or live streams.
+reload_manzai_loop() {
+  local repo_dir="$1"
+  local live_work_dir="$2"
+  local crate_dir="$repo_dir/mini_bunshinkyoku"
+  if ! pgrep -f "scripts/manzai_loop.py" >/dev/null 2>&1; then
+    return 0
+  fi
+  if ! (
+    cd "$crate_dir/scripts"
+    python3 -m py_compile manzai_*.py coop_*.py
+  ); then
+    echo "[auto_sync] manzai/coop syntax check failed; keeping running manzai_loop.py" >&2
+    return 0
+  fi
+  pkill -TERM -f "scripts/manzai_loop.py" 2>/dev/null || true
+  local i=0
+  while [ "$i" -lt 10 ] && pgrep -f "scripts/manzai_loop.py" >/dev/null 2>&1; do
+    sleep 0.5
+    i=$((i + 1))
+  done
+  (
+    cd "$crate_dir"
+    nohup /usr/bin/python3 scripts/manzai_loop.py --work "$live_work_dir" --inject >> "$HOME/manzai_loop.log" 2>&1 < /dev/null &
+  )
+  echo "[auto_sync] reloaded manzai_loop.py (zero stream restart)"
 }
 
 # Runs `cargo test` and prints a single result line. The raw log is deleted and
