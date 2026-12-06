@@ -2731,6 +2731,7 @@ fn main() {
                             Instant::now(),
                         );
                         mini_bunshinkyoku::stage::char_tok_s_note(&ml.role, &ml.machine, ml.tok_s);
+                        mini_bunshinkyoku::stage::char_ttft_note(&ml.role, &ml.machine, ml.ttft_ms);
                         let per_line = if manzai_gate.voice_map_on(Instant::now()) {
                             ml.voice
                         } else {

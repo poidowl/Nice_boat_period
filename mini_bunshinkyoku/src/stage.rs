@@ -1305,13 +1305,14 @@ impl StageWorld {
     fn draw_character_specs(&self, buf: &mut [u8], dx: i32, mac_speaks: bool, pc_speaks: bool) {
         let clip = (crate::layout::STUDIO_X0, crate::layout::STUDIO_X1);
         let toks = CHAR_TOK_S.lock().map(|g| *g).unwrap_or([0.0; 2]);
+        let ttfts = CHAR_TTFT_MS.lock().map(|g| *g).unwrap_or([0.0; 2]);
         let (mac_model, pc_model) = cb_models();
         let width = crate::nukumi_outfit::text_width_cjk;
-        // (who, centre x, model, model x, spec, tok/s, extent x0..x1)
-        let mut caps: Vec<(Who, i32, &str, i32, &str, f64, i32, i32)> = Vec::new();
-        for (who, world_x, model, spec, tok) in [
-            (Who::Mac, self.nukumi_x, mac_model.as_str(), CB_MAC_SPEC, toks[0]),
-            (Who::Pc, self.robo_x, pc_model.as_str(), CB_PC_SPEC, toks[1]),
+        // (who, centre x, model, model x, spec, tok/s, ttft_ms, extent x0..x1)
+        let mut caps: Vec<(Who, i32, &str, i32, &str, f64, f64, i32, i32)> = Vec::new();
+        for (who, world_x, model, spec, tok, ttft) in [
+            (Who::Mac, self.nukumi_x, mac_model.as_str(), CB_MAC_SPEC, toks[0], ttfts[0]),
+            (Who::Pc, self.robo_x, pc_model.as_str(), CB_PC_SPEC, toks[1], ttfts[1]),
         ] {
             let cx = self.zoomed_x(dx, view_x(world_x, self.camera_x) + dx);
             let mw = width(model);
@@ -1322,10 +1323,10 @@ impl StageWorld {
             let sw = width(spec);
             let x0 = mx.min(cx - sw / 2);
             let x1 = (mx + mw).max(cx + sw / 2);
-            caps.push((who, cx, model, mx, spec, tok, x0, x1));
+            caps.push((who, cx, model, mx, spec, tok, ttft, x0, x1));
         }
-        let inside = |c: &(Who, i32, &str, i32, &str, f64, i32, i32)| c.1 >= clip.0 && c.1 < clip.1;
-        if caps.len() == 2 && caps[0].6 < caps[1].7 + 6 && caps[1].6 < caps[0].7 + 6 {
+        let inside = |c: &(Who, i32, &str, i32, &str, f64, f64, i32, i32)| c.1 >= clip.0 && c.1 < clip.1;
+        if caps.len() == 2 && caps[0].7 < caps[1].8 + 6 && caps[1].7 < caps[0].8 + 6 {
             let mid = (clip.0 + clip.1) / 2;
             let keep_mac = if inside(&caps[0]) != inside(&caps[1]) {
                 inside(&caps[0])
@@ -1341,7 +1342,7 @@ impl StageWorld {
             let x = cx - w / 2;
             if cx >= clip.0 && cx < clip.1 { x.clamp(clip.0 + 2, (clip.1 - 2 - w).max(clip.0 + 2)) } else { x }
         };
-        for (who, cx, model, mx, spec, tok, _, _) in caps {
+        for (who, cx, model, mx, spec, tok, ttft, _, _) in caps {
             crate::nukumi_outfit::draw_ui_text_clip(
                 buf,
                 WIDTH as i32,
@@ -1373,6 +1374,20 @@ impl StageWorld {
                     HEIGHT as i32,
                     keep_in(cx, tw),
                     TOK_S_LABEL_Y,
+                    &t,
+                    who.name_colour(),
+                    Some([10, 10, 14]),
+                    clip,
+                );
+            }
+            if let Some(t) = char_ttft_text(ttft) {
+                let tw = width(&t);
+                crate::nukumi_outfit::draw_ui_text_clip(
+                    buf,
+                    WIDTH as i32,
+                    HEIGHT as i32,
+                    keep_in(cx, tw),
+                    TTFT_LABEL_Y,
                     &t,
                     who.name_colour(),
                     Some([10, 10, 14]),
@@ -2375,6 +2390,21 @@ fn zoom_for_blocking(blocking: StageBlocking) -> f32 {
 /// Latest measured speed of each side's last line (tokens/s; 0 = not measured yet): [Mac, PC]. Fed from the manzai
 /// spool lines (`tok_s`, which the orchestrator already writes), drawn under the spec label.
 static CHAR_TOK_S: std::sync::Mutex<[f64; 2]> = std::sync::Mutex::new([0.0; 2]);
+static CHAR_TTFT_MS: std::sync::Mutex<[f64; 2]> = std::sync::Mutex::new([0.0; 2]);
+
+fn side_of(role: &str, machine: &str) -> Option<usize> {
+    if machine == "Mac" {
+        Some(0)
+    } else if machine == "PC" {
+        Some(1)
+    } else if role == "maru3" {
+        Some(0)
+    } else if role == "robo" {
+        Some(1)
+    } else {
+        None
+    }
+}
 
 /// Remember the speed of a comedian line. The machine tag wins over the role (when Mac stands in for PC the line is
 /// Mac's speed); MC lines and lines without a measurement change nothing.
@@ -2382,19 +2412,20 @@ pub fn char_tok_s_note(role: &str, machine: &str, tok_s: f64) {
     if !(tok_s.is_finite() && tok_s > 0.0 && tok_s < 10_000.0) {
         return;
     }
-    let side = if machine == "Mac" {
-        0
-    } else if machine == "PC" {
-        1
-    } else if role == "maru3" {
-        0
-    } else if role == "robo" {
-        1
-    } else {
-        return;
-    };
+    let Some(side) = side_of(role, machine) else { return };
     if let Ok(mut g) = CHAR_TOK_S.lock() {
         g[side] = tok_s;
+    }
+}
+
+/// Remember the latest measured TTFT (milliseconds) for each machine: [Mac, PC].
+pub fn char_ttft_note(role: &str, machine: &str, ttft_ms: f64) {
+    if !(ttft_ms.is_finite() && ttft_ms > 0.0 && ttft_ms < 600_000.0) {
+        return;
+    }
+    let Some(side) = side_of(role, machine) else { return };
+    if let Ok(mut g) = CHAR_TTFT_MS.lock() {
+        g[side] = ttft_ms;
     }
 }
 
@@ -2431,12 +2462,24 @@ fn char_tok_s_text(v: f64) -> Option<String> {
     if v > 0.0 { Some(format!("{:.1} tok/s", v)) } else { None }
 }
 
+fn char_ttft_text(ms: f64) -> Option<String> {
+    if ms <= 0.0 {
+        None
+    } else if ms < 1000.0 {
+        Some(format!("TTFT {:.0}ms", ms))
+    } else {
+        Some(format!("TTFT {:.2}s", ms / 1000.0))
+    }
+}
+
 /// y of the full model name: just under the desk ticks (desk line 468, ticks 472..488). Fixed on screen (not zoomed).
 pub const MODEL_LABEL_Y: i32 = 492;
 /// y of the machine-spec labels, right under the model name.
 pub const SPEC_LABEL_Y: i32 = MODEL_LABEL_Y + 24;
 /// The tokens-per-second line sits right under the spec label.
 pub const TOK_S_LABEL_Y: i32 = SPEC_LABEL_Y + 24;
+/// The TTFT (Time To First Token) line sits right under tok/s.
+pub const TTFT_LABEL_Y: i32 = TOK_S_LABEL_Y + 24;
 
 fn view_x(world_x: f32, camera_x: f32) -> i32 {
     (world_x + CROP_CENTRE_X as f32 - camera_x).round() as i32

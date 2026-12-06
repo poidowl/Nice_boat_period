@@ -623,7 +623,7 @@ class Spool:
         obj = {"seq": seq, "round": rnd, "speaker": speaker, "text": text, "kind": kind,
                "brain": brain, "topic": topic, "role": role}
         for kk, v in (extra or {}).items():
-            if kk in ("voice_rate", "voice_hz_scale", "voice_breath_scale", "tok_s") and isinstance(v, (int, float)):
+            if kk in ("voice_rate", "voice_hz_scale", "voice_breath_scale", "tok_s", "ttft_ms") and isinstance(v, (int, float)):
                 obj[kk] = v
             elif kk in ("zh_start", "zh_end") and isinstance(v, (int, float)) and not isinstance(v, bool):
                 obj[kk] = round(min(1.0, max(0.0, float(v))), 4)
@@ -1441,6 +1441,8 @@ class Show:
             spool_extra.update(model=brain.cb_model, spec=brain.cb_spec, machine=brain.label)
             if r.get("tok_s"):
                 spool_extra["tok_s"] = round(float(r["tok_s"]), 1)
+            if isinstance(r.get("ttft_ms"), (int, float)) and r["ttft_ms"] > 0:
+                spool_extra["ttft_ms"] = int(r["ttft_ms"])
         seq = self.spool.write(self.round, SPEAKER[k], r["text"], "llm", credit, topic, k, spool_extra)
         self.seq_meta[seq] = (time.monotonic(), self.round)
         self.last_seq.append(seq)
