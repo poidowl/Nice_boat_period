@@ -58,7 +58,7 @@ COOP_EVERY = 4              # 通常のお題がこの回数進むごとに1回�
 MAX_TURNS = 16              # 1本あたりのサイクル上限（超えたら司会が締める。昔の12ターン≒双方6回書き足しと同じくらいの尺）
 STALL_SECS = 5 * 60         # 空でない行（または実描画）が進んでからこの秒数停滞したら締めて次のお題へ
 MAC_EDIT_LINES = 128        # プロンプトで Mac に書くよう言う、1回の変更の行数（P 12/6 10:39）
-COOP_STREAM_LINES = 135     # coop の生成を切る空でない行の数（COMMENT / AGREE / PICK / EDIT を含む。自画像の 120 とは別）
+COOP_STREAM_LINES = 260     # coop の生成を切る空でない行の数（LINES_MAX=240 を途中でブツ切りにしない余裕）
 MAX_FUMBLES_WHEN_LINES_MET = 3  # 行の目標を満たしたあと、連続でこの回数落ちたら完成
 TURNS_PER_TAKE = 1          # 1回（take）= 1サイクル（PC の発言、続けて Mac のコード。直しも含む）
 GOAL_CALLS = 3              # ゴール決めのやりとりの最大回数
