@@ -1689,6 +1689,16 @@ class Show:
                 continue
             text, kind = r
             self.say_mc(text, topic, kind=kind)
+            if ev == "end":
+                subj = d.get("subject")
+                retro = (getattr(subj, "outcome", None) or {}).get("retro") if subj is not None else None
+                if isinstance(retro, dict) and retro.get("theme"):
+                    rsns = ", ".join(retro.get("fumble_reasons") or []) or "none"
+                    ideas = " / ".join(retro.get("ideas") or []) or "none"
+                    cue = (f"Post-mortem on '{retro['theme']}': {retro.get('turns', 0)} turns, "
+                           f"{retro.get('code_lines', 0)} lines, fumbles={retro.get('fumble_count', 0)} ({rsns}), "
+                           f"ideas saved: {ideas}. Roast the mistakes and tease the next piece!")
+                    self.en_lines.append(("maru3", cue))
         keep = []
         for seq, t, t0 in self._viewer_pending:
             st = self._terminal(seq)

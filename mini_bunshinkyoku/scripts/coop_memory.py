@@ -122,6 +122,64 @@ def prompt_block(work, max_ideas: int = 4, max_failures: int = 5) -> str:
     return "\n".join(parts)
 
 
+def retrospectives_path(work) -> Path:
+    return Path(work) / "coop_build" / "retrospectives.jsonl"
+
+
+def record_retrospective(work, piece: dict, result: str, close_why: str = "",
+                         code_lines: int = 0, tok_s: dict | None = None, now=None) -> dict:
+    """作品終了時の反省会データを retrospectives.jsonl へ追記保存し、要約を返す。"""
+    turns = list(piece.get("turns") or [])
+    fumble_reasons = [
+        _clean(str(t.get("reason") or "fumble"), 48)
+        for t in turns
+        if t.get("fumble") or t.get("reason")
+    ]
+    theme = _clean(str(piece.get("theme") or ""), 60)
+    title_ja = _clean(str(piece.get("title_ja") or ""), 60)
+    turn_ideas = [_clean(str(t.get("idea") or ""), 110) for t in turns if t.get("idea")]
+    if not turn_ideas:
+        mem = load_memory(work)
+        turn_ideas = [
+            _clean(str(x.get("idea") or ""), 110)
+            for x in mem["ideas"]
+            if theme and (x.get("theme") or "").lower() == theme.lower()
+        ][-2:]
+    rec = {
+        "ts": int(time.time() if now is None else now),
+        "theme": theme,
+        "title_ja": title_ja,
+        "result": result,
+        "close_why": close_why,
+        "turns": int(piece.get("turn") or len(turns)),
+        "code_lines": int(code_lines or 0),
+        "line_target": int(piece.get("lines") or 0),
+        "ever_rendered": bool(piece.get("last_ok_sig")),
+        "browser_broken": bool(piece.get("browser_broken")),
+        "fumble_count": len(fumble_reasons),
+        "fumble_reasons": fumble_reasons[-5:],
+        "ideas": turn_ideas[-3:],
+        "tok_s": tok_s or {},
+    }
+    p = retrospectives_path(work)
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        with p.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False, separators=(",", ":")) + "\n")
+    except OSError:
+        pass
+    return rec
+
+
+def goal_idea_hint(work, max_ideas: int = 3) -> str:
+    """次のお題決め（goal）に練り込むための過去アイデアメモ。"""
+    mem = load_memory(work)
+    ideas = [x.get("idea") for x in mem["ideas"][-max_ideas:] if x.get("idea")]
+    if not ideas:
+        return ""
+    return "Past ideas to weave into the next theme if they fit: " + " / ".join(ideas)
+
+
 def review_user(piece: dict, draft_lines: list[str], mode: str, err_reason: str, err_explain: str,
                 work=None, budget: int = 64) -> str:
     """提出前に Python 検査で弾かれたドラフトを「どこが失敗だったか」を踏まえて見直すプロンプト。"""

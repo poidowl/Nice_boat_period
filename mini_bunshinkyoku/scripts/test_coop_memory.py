@@ -55,6 +55,37 @@ class CoopMemoryTest(unittest.TestCase):
             self.assertIn("ng:window@3", u)
             self.assertIn("32 lines", u)
 
+    def test_retrospective_saved_and_woven_into_goal_and_mc(self):
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            cm.record_idea(work, "Old", "Glowing fireflies orbiting trees", turn=1)
+            piece = {
+                "theme": "Night Forest",
+                "title_ja": "夜の森",
+                "turn": 3,
+                "lines": 180,
+                "last_ok_sig": "abc123",
+                "browser_broken": False,
+                "turns": [
+                    {"t": 1, "fumble": False, "reason": "", "idea": "Layered fog planes"},
+                    {"t": 2, "fumble": True, "reason": "too_many_deletes:4>1", "idea": ""},
+                ],
+            }
+            retro = cm.record_retrospective(work, piece, "complete", close_why="complete", code_lines=185)
+            self.assertEqual(retro["fumble_count"], 1)
+            self.assertEqual(retro["ideas"], ["Layered fog planes"])
+            self.assertTrue(cm.retrospectives_path(work).is_file())
+            hint = cm.goal_idea_hint(work)
+            self.assertIn("Glowing fireflies orbiting trees", hint)
+            mc_line, kind = C.mc_end_line({
+                "result": "complete", "title_ja": "夜の森", "turn": 3, "code_lines": 185,
+                "close_why": "complete", "retro": retro, "tok_s": {"maru3": 40.0, "robo": 12.0},
+            })
+            self.assertEqual(kind, "llm")
+            self.assertIn("完成です。「夜の森」", mc_line)
+            self.assertIn("途中で1回つまずきましたが立て直しました", mc_line)
+            self.assertIn("裏で思いつきを練り込んで次のお題を決めます", mc_line)
+
 
 if __name__ == "__main__":
     unittest.main()

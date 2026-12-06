@@ -764,14 +764,15 @@ def goal_system(me: str, call: int, last_piece: str = "", last_lines: int = 0, l
 
 
 def goal_user(cur: dict, call: int, last_lines: int = 0, load: dict | None = None,
-             past_titles: list[str] | None = None, seed_hint: str = "", retried: bool = False) -> str:
+             past_titles: list[str] | None = None, seed_hint: str = "", retried: bool = False,
+             idea_hint: str = "") -> str:
     info = load if load is not None else {"pct": None, "headroom": False}
     floor, _default = line_bounds(last_lines, info)
     lead = cpu_hint_ja(info, last_lines, floor)
     extra = past_hint_ja(list(past_titles or []), seed_hint)
     if retried:
         extra = (extra + " " if extra else "") + "今の案は最近のお題と被っとる。別の場面を出して。"
-    lead = " ".join(x for x in (lead, extra) if x)
+    lead = " ".join(x for x in (lead, extra, idea_hint) if x)
     if call == 1:
         body = "Propose the goal now."
     else:
@@ -1445,6 +1446,7 @@ def apply_cycle(piece: dict, pc: dict, mac: dict) -> str | None:
     pick_text = mac.get("pick_text") or pc.get("pick_text") or ""
     piece["turns"].append({
         "t": piece["turn"], "who": "maru3", "jab": pc.get("jab") or "", "comment": mac.get("comment") or "",
+        "idea": mac.get("idea") or "",
         "missing": list(pc.get("missing") or []), "none": pc_none, "agree": mac.get("agree"),
         "pick": pick_text, "add": [] if done else list(mac.get("add") or []),
         "reason": reason,
@@ -1611,8 +1613,20 @@ def mc_end_line(outcome: dict) -> tuple[str, str] | None:
         return "お題は、決まりませんでした。次の回でもう一度。", "mc"
     if r == "complete":
         if outcome.get("close_why") == "time" and outcome.get("browser_broken") and not outcome.get("ever_rendered"):
-            return f"時間切れです。「{title}」は画面に出せませんでした。次のお題を決めます。", "llm"
-        if outcome.get("close_why") in ("time", "fumbles"):
+            return f"時間切れです。「{title}」は画面に出せませんでした。反省点をメモして次のお題を決めます。", "llm"
+        retro = outcome.get("retro") or {}
+        if retro:
+            turns_n = int(retro.get("turns") or outcome.get("turn") or 0)
+            lines_n = int(retro.get("code_lines") or outcome.get("code_lines") or 0)
+            fumbles_n = int(retro.get("fumble_count") or 0)
+            line = f"完成です。「{title}」、{turns_n}ターンで{lines_n}行。"
+            if fumbles_n > 0:
+                line += f"途中で{fumbles_n}回つまずきましたが立て直しました。"
+            else:
+                line += "ミスなしで一気に仕上げました。"
+            if retro.get("ideas"):
+                line += f"今回の思いつきも次回用にメモしました。"
+        elif outcome.get("close_why") in ("time", "fumbles"):
             line = (f"完成です。「{title}」" + (f"、{now}" if now else "") + "。")
         else:
             line = (f"完成です。PCが足りんもの、なし、Macも同意しました。「{title}」" + (f"、{now}" if now else "")
@@ -1620,7 +1634,7 @@ def mc_end_line(outcome: dict) -> tuple[str, str] | None:
         clause = tok_s_clause(outcome.get("tok_s"))
         if clause:
             line += clause
-        line += "次のお題を決めます。"
+        line += "ふたりで振り返りつつ、裏で思いつきを練り込んで次のお題を決めます。"
         return line, "llm"
     if r == "cap":
         return (f"{MAX_TURNS}回に来たので、ここで司会が締めます。「{title}」" + (f"、{now}" if now else "")
@@ -1952,6 +1966,14 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                  turn=piece["turn"], phase_after=st["phase"], n=st["n"])
     if result == "complete":
         stats["tok_s"] = piece_tok_s(piece)
+    retro = None
+    if result in ("complete", "cap"):
+        retro = cm.record_retrospective(
+            work, piece, result,
+            close_why=stats.get("close_why") or piece.get("close_why") or "",
+            code_lines=stats.get("code_lines") or code_line_count(piece.get("code") or ""),
+            tok_s=stats.get("tok_s") or {},
+        )
     subj.outcome = {"result": result, "theme": stats["theme"], "turn": stats["turn"],
                     "title_ja": stats.get("title_ja") or piece.get("title_ja") or "",
                     "done_ja": stats.get("done_ja") or piece.get("done_ja") or "",
@@ -1961,7 +1983,8 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                     "tok_s": stats.get("tok_s") or {},
                     "close_why": stats.get("close_why") or piece.get("close_why") or "",
                     "browser_broken": bool(piece.get("browser_broken")),
-                    "ever_rendered": bool(piece.get("last_ok_sig"))}
+                    "ever_rendered": bool(piece.get("last_ok_sig")),
+                    "retro": retro}
     save_state(work, st)
     ev.put(t="end", who=WHO[start_key], seg=seg, ok=ok, lines=stats["lines"])
     return stats
@@ -1997,8 +2020,9 @@ def _goal_take(st: dict, work, ask, put, reset, show_card, should_stop, stats, l
                 if k in ("JAB", "THEME", "GOAL", "DONEWHEN", "LINES", "AGREE") and v:
                     put(("# JAB: " if k == "JAB" else f"{k}: ") + v)
 
+            idea_hint = cm.goal_idea_hint(work) if call == 1 else ""
             ask(who, goal_system(who, call, last_piece, last_lines, load, past, seed_hint),
-                goal_user(cur, call, last_lines, load, past, seed_hint, retried), GOAL_TOKENS, route)
+                goal_user(cur, call, last_lines, load, past, seed_hint, retried, idea_hint=idea_hint), GOAL_TOKENS, route)
             got = parse_goal("\n".join(buf))
             if call == 1 and not retried and goal_too_close(got, past):
                 put("!! too close to a recent title, propose another")
