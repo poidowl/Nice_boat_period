@@ -820,6 +820,9 @@ pub struct Panel {
     /// `fmt=coop` (T-46): a text take whose lines are split — `card:true` lines go only to the centre card (`term_lines`),
     /// the rest only to the left code column (`rows`). `reset` events clear either side.
     coop_mode: bool,
+    /// `left_style=big_scroll` (rowots): left column renders Japanese ASK/ANSWER in 2x big font with vertical scroll.
+    big_scroll_mode: bool,
+    big_scroll_lines: Vec<String>,
     term_lines: Vec<(String, TermKind)>,
     await_punch: bool,
     caption_ja: String,
@@ -884,6 +887,8 @@ impl Panel {
             pc: Slot::new(Who::Pc),
             text_mode: false,
             coop_mode: false,
+            big_scroll_mode: false,
+            big_scroll_lines: Vec::new(),
             term_lines: Vec::new(),
             await_punch: false,
             caption_ja: String::new(),
@@ -1098,6 +1103,8 @@ impl Panel {
                             self.subject = None;
                             self.text_mode = false;
                             self.coop_mode = false;
+                            self.big_scroll_mode = false;
+                            self.big_scroll_lines.clear();
                             self.term_lines.clear();
                             self.rows.clear();
                             self.redraw_all();
@@ -1139,6 +1146,9 @@ impl Panel {
                 let fmt = json_str(ev, "fmt");
                 self.text_mode = matches!(fmt.as_deref(), Some("text") | Some("coop"));
                 self.coop_mode = fmt.as_deref() == Some("coop");
+                self.big_scroll_mode =
+                    self.coop_mode && json_str(ev, "left_style").as_deref() == Some("big_scroll");
+                self.big_scroll_lines.clear();
                 self.term_lines.clear();
                 self.await_punch = false;
                 self.caption_ja = label_ja.clone();
@@ -1194,6 +1204,8 @@ impl Panel {
                         self.slot_mut(who).elems.clear();
                         self.text_mode = false;
                         self.coop_mode = false;
+                        self.big_scroll_mode = false;
+                        self.big_scroll_lines.clear();
                         self.term_lines.clear();
                         self.rows.clear();
                         self.desk = None;
@@ -1201,7 +1213,11 @@ impl Panel {
                         return Some(format!("selfportrait:{reason}"));
                     }
                     Verdict::Beep { .. } => {
-                        self.push_rows("<!-- BEEEP -->", RowKind::Reject);
+                        if self.big_scroll_mode && json_bool(ev, "card") != Some(true) {
+                            self.big_scroll_lines.push("BEEEP".to_string());
+                        } else {
+                            self.push_rows("<!-- BEEEP -->", RowKind::Reject);
+                        }
                         self.redraw_text();
                         return None;
                     }
@@ -1224,6 +1240,14 @@ impl Panel {
                             self.term_lines.push((term, tk));
                             if self.term_lines.len() > 40 {
                                 self.term_lines.drain(..self.term_lines.len() - 40);
+                            }
+                        }
+                    } else if self.big_scroll_mode {
+                        let clean = term_display(&raw);
+                        if !clean.trim().is_empty() {
+                            self.big_scroll_lines.push(clean);
+                            if self.big_scroll_lines.len() > 60 {
+                                self.big_scroll_lines.drain(..self.big_scroll_lines.len() - 60);
                             }
                         }
                     } else {
@@ -1375,6 +1399,7 @@ impl Panel {
                 }
                 if json_bool(ev, "code") == Some(true) {
                     self.rows.clear();
+                    self.big_scroll_lines.clear();
                 }
                 self.redraw_all();
                 None
@@ -1621,8 +1646,10 @@ struct Gallery {
     mac: Option<ArtifactCard>,
     pc: Option<ArtifactCard>,
     text: Option<ArtifactCard>,
-    /// Full-height left column: live code only. `PANEL_W` x `PANEL_H` RGB.
+    /// Full-height left column: live code or big-scroll dialogue. `PANEL_W` x `code_h` RGB.
     code: std::sync::Arc<Vec<u8>>,
+    code_h: i32,
+    big_scroll: bool,
     drawing: bool,
     /// Cursor in the code column (already offset to the full-height layout).
     cursor: (i32, i32),
@@ -1671,11 +1698,18 @@ impl Panel {
         } else {
             None
         };
+        let (code, code_h) = if self.big_scroll_mode {
+            self.build_big_scroll_column()
+        } else {
+            (self.build_code_column(), PANEL_H)
+        };
         Gallery {
             mac: if self.text_mode { None } else { self.build_art_card(Who::Mac) },
             pc: if self.text_mode { None } else { self.build_art_card(Who::Pc) },
             text,
-            code: std::sync::Arc::new(self.build_code_column()),
+            code: std::sync::Arc::new(code),
+            code_h,
+            big_scroll: self.big_scroll_mode,
             drawing: self.is_drawing(),
             cursor: self.code_cursor_full(),
         }
@@ -1758,6 +1792,132 @@ impl Panel {
 
     fn code_row_count(&self) -> usize {
         ((PANEL_H - self.code_top()) / font::CELL_H) as usize
+    }
+
+    fn wrap_big_line(t: &str, max_w: i32) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut acc = String::new();
+        for ch in t.chars() {
+            let trial = format!("{acc}{ch}");
+            if !acc.is_empty() && crate::nukumi_outfit::text_width_cjk(&trial) > max_w {
+                out.push(std::mem::take(&mut acc));
+            }
+            acc.push(ch);
+        }
+        if !acc.is_empty() {
+            out.push(acc);
+        }
+        if out.is_empty() {
+            out.push(String::new());
+        }
+        out
+    }
+
+    /// Render `big_scroll_lines` in 2x-scaled Japanese UI font onto a vertical strip (`PANEL_W` x `total_h`).
+    fn build_big_scroll_column(&self) -> (Vec<u8>, i32) {
+        const HALF_W: i32 = PANEL_W / 2;
+        const PAD_X: i32 = 6;
+        const MAX_W: i32 = HALF_W - PAD_X * 2;
+        const LINE_H: i32 = 22;
+        const SECTION_GAP: i32 = 10;
+
+        #[derive(Clone, Copy)]
+        enum Item {
+            Divider,
+            Text([u8; 3]),
+        }
+
+        let mut layout: Vec<(Item, String)> = Vec::new();
+        let mut body_col: [u8; 3] = [242, 246, 255];
+
+        for raw in &self.big_scroll_lines {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let header_col = if trimmed.starts_with("[ASK]") {
+                body_col = [248, 250, 255];
+                Some([255, 214, 102])
+            } else if trimmed.starts_with("[ANSWER]") {
+                body_col = [224, 246, 255];
+                Some([103, 232, 249])
+            } else if trimmed.starts_with("[REVIEW]") {
+                body_col = [220, 248, 230];
+                Some([110, 224, 148])
+            } else if trimmed.starts_with("[TURN") {
+                body_col = [232, 236, 244];
+                Some([196, 181, 253])
+            } else {
+                None
+            };
+            if let Some(hc) = header_col {
+                if !layout.is_empty() {
+                    layout.push((Item::Divider, String::new()));
+                }
+                for piece in Self::wrap_big_line(trimmed, MAX_W) {
+                    layout.push((Item::Text(hc), piece));
+                }
+            } else {
+                for piece in Self::wrap_big_line(trimmed, MAX_W) {
+                    layout.push((Item::Text(body_col), piece));
+                }
+            }
+        }
+
+        let mut half_h: i32 = 10;
+        for (item, _) in &layout {
+            half_h += match item {
+                Item::Divider => SECTION_GAP,
+                Item::Text(_) => LINE_H,
+            };
+        }
+        half_h = (half_h + 10).max(PANEL_H / 2);
+
+        let mut small = vec![0u8; (HALF_W * half_h * 3) as usize];
+        card_fill(&mut small, HALF_W, half_h, 0, 0, HALF_W, half_h, CODE_BG);
+
+        let mut y: i32 = 8;
+        for (item, text) in &layout {
+            match item {
+                Item::Divider => {
+                    card_fill(&mut small, HALF_W, half_h, PAD_X, y + 4, MAX_W, 1, [46, 56, 78]);
+                    y += SECTION_GAP;
+                }
+                Item::Text(col) => {
+                    crate::nukumi_outfit::draw_ui_text_cjk(
+                        &mut small, HALF_W, half_h, PAD_X, y, text, *col, None,
+                    );
+                    y += LINE_H;
+                }
+            }
+        }
+
+        let total_h = (half_h * 2).max(PANEL_H);
+        let mut out = vec![0u8; (PANEL_W * total_h * 3) as usize];
+        card_fill(&mut out, PANEL_W, total_h, 0, 0, PANEL_W, total_h, CODE_BG);
+        for sy in 0..half_h {
+            let dy0 = sy * 2;
+            for sx in 0..HALF_W {
+                let si = ((sy * HALF_W + sx) * 3) as usize;
+                let px = [small[si], small[si + 1], small[si + 2]];
+                let dx0 = sx * 2;
+                for oy in 0..2 {
+                    let dy = dy0 + oy;
+                    if dy >= total_h {
+                        continue;
+                    }
+                    for ox in 0..2 {
+                        let dx = dx0 + ox;
+                        if dx >= PANEL_W {
+                            continue;
+                        }
+                        let di = ((dy * PANEL_W + dx) * 3) as usize;
+                        out[di..di + 3].copy_from_slice(&px);
+                    }
+                }
+            }
+        }
+        (out, total_h)
     }
 
     fn build_code_column(&self) -> Vec<u8> {
@@ -1972,18 +2132,36 @@ fn blit_rgba_into_rgb(img: &mut [u8], bw: i32, bh: i32, ox: i32, oy: i32, px: &[
     }
 }
 
-/// Per frame, new layout: copy the cached code column into the left of the frame and blink the cursor.
+/// Per frame, new layout: copy the cached code column (or big-scroll dialogue) into the left of the frame.
 pub fn draw_code_column(buf: &mut [u8], frame_idx: u64) {
     let g = GALLERY.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let Some(g) = g else { return };
     let rw = (PANEL_W * 3) as usize;
+    let y_off: usize = if g.big_scroll && g.code_h > PANEL_H {
+        const HOLD_TOP: u64 = 60;
+        const HOLD_BOT: u64 = 75;
+        let max_scroll = (g.code_h - PANEL_H) as u64;
+        let period = HOLD_TOP + max_scroll + HOLD_BOT;
+        let t = frame_idx % period;
+        if t < HOLD_TOP {
+            0
+        } else if t < HOLD_TOP + max_scroll {
+            (t - HOLD_TOP) as usize
+        } else {
+            max_scroll as usize
+        }
+    } else {
+        0
+    };
     for y in 0..PANEL_H as usize {
+        let src_y = y + y_off;
+        let s = src_y * rw;
         let d = y * crate::stage::WIDTH * 3;
-        if d + rw <= buf.len() {
-            buf[d..d + rw].copy_from_slice(&g.code[y * rw..y * rw + rw]);
+        if s + rw <= g.code.len() && d + rw <= buf.len() {
+            buf[d..d + rw].copy_from_slice(&g.code[s..s + rw]);
         }
     }
-    if g.drawing && (frame_idx / 12) % 2 == 0 {
+    if !g.big_scroll && g.drawing && (frame_idx / 12) % 2 == 0 {
         let (cx, cy) = (g.cursor.0 + font::CELL_W, g.cursor.1);
         for y in cy + 2..cy + font::CELL_H - 2 {
             if y < 0 || y >= PANEL_H { continue; }
@@ -2402,3 +2580,42 @@ mod desk_view_tests {
         write("desk_goal_empty", &p.build_code_column());
     }
 }
+
+#[cfg(test)]
+mod big_scroll_tests {
+    use super::*;
+
+    #[test]
+    fn big_scroll_renders_japanese_ask_answer_and_scrolls_when_tall() {
+        let start = r#"{"t":"start","who":"PC","seg":"r1","vb":"240 240","subject":"Rowots","label_ja":"記憶ロボ：TURN 42","label_en":"Rowots Turn 42","fmt":"coop","left_style":"big_scroll"}"#;
+        let card = r##"{"t":"line","who":"PC","seg":"r1","card":true,"text":"# === TURN 42 [ターン完了] ==="}"##;
+        let ask_h = r#"{"t":"line","who":"PC","seg":"r1","text":"[ASK] rowot write -> rowot read"}"#;
+        let ask_b = r#"{"t":"line","who":"PC","seg":"r1","text":"今の記憶フォルダのファイル一覧と、各ファイルのターン番号、それに満杯で押し出されて消えた古いノートの傾向を全部教えてくれへん？"}"#;
+        let ans_h = r#"{"t":"line","who":"PC","seg":"r1","text":"[ANSWER] rowot read (index_master.md)"}"#;
+        let ans_b = r#"{"t":"line","who":"PC","seg":"r1","text":"今フォルダは32件で満杯やで。直下もmemoriesもlogsもギチギチで、新しいノートを書くたびに一番古いファイルが走馬灯になって消えていく仕組みや。そろそろ要点を1ファイルに凝縮したほうがええで！"}"#;
+        let rev_h = r#"{"t":"line","who":"PC","seg":"r1","text":"[REVIEW] rowot read"}"#;
+        let rev_b = r#"{"t":"line","who":"PC","seg":"r1","text":"構成はええねんけど、毎回計画だけ書いて実行せえへん病が再発しとるやんか。次こそ整理するんやで！"}"#;
+
+        let mut p = Panel::new();
+        for ev in [start, card, ask_h, ask_b, ans_h, ans_b, rev_h, rev_b] {
+            assert!(p.apply_event(ev).is_none());
+        }
+        assert!(p.big_scroll_mode);
+        assert_eq!(p.term_lines.len(), 1);
+        assert_eq!(p.big_scroll_lines.len(), 6);
+
+        let snap = p.gallery_snap();
+        assert!(snap.big_scroll);
+        assert!(snap.text.is_some());
+        assert!(snap.code_h > PANEL_H, "expected tall strip > {PANEL_H}, got {}", snap.code_h);
+
+        // Publish into GALLERY and verify draw_code_column scrolls between frame 0 and frame 100.
+        *GALLERY.lock().unwrap_or_else(|e| e.into_inner()) = Some(snap);
+        let mut f0 = vec![0u8; crate::stage::WIDTH * crate::stage::HEIGHT * 3];
+        let mut f1 = vec![0u8; crate::stage::WIDTH * crate::stage::HEIGHT * 3];
+        draw_code_column(&mut f0, 0);
+        draw_code_column(&mut f1, 100);
+        assert_ne!(f0, f1, "big_scroll should advance vertically across frames");
+    }
+}
+
