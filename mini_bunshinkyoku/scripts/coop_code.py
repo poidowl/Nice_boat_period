@@ -361,7 +361,7 @@ class Checked:
         self.repaired = False       # 括弧の閉じ忘れ・閉じ違いを自動で直したか（P 12/6）
 
     def wrapped(self) -> str:
-        return wrap(guard_index(self.body, self.guards), self.names)
+        return wrap(guard_index(self.body, self.guards), self.names, self.toks)
 
 
 TEXT_MASK_JS = "(function () {\n  function maskTxt(t) { return String(t).replace(/[^\\s]/g, 'X'); }\n  function hookProto(proto) {\n    if (!proto) return;\n    var names = ['fillText', 'strokeText', 'measureText'];\n    var i, name, orig, wrapped;\n    for (i = 0; i < names.length; i++) {\n      name = names[i];\n      orig = proto[name];\n      if (typeof orig !== 'function') continue;\n      if (orig.__xMasked) continue;\n      wrapped = (function (fn) {\n        var w = function (t) {\n          var a = [];\n          var j;\n          for (j = 0; j < arguments.length; j++) a[j] = arguments[j];\n          a[0] = maskTxt(t);\n          return fn.apply(this, a);\n        };\n        try { w.__xMasked = 1; Object.freeze(w); } catch (e1) {}\n        return w;\n      })(orig);\n      try {\n        Object.defineProperty(proto, name, { value: wrapped, writable: false, configurable: false });\n      } catch (e2) {\n        try { proto[name] = wrapped; } catch (e3) {}\n      }\n    }\n  }\n  hookProto(typeof CanvasRenderingContext2D !== 'undefined' ? CanvasRenderingContext2D.prototype : null);\n  hookProto(typeof OffscreenCanvasRenderingContext2D !== 'undefined' ? OffscreenCanvasRenderingContext2D.prototype : null);\n})();\n"
@@ -383,8 +383,77 @@ def guard_index(body: str, guards: list[tuple[int, int]]) -> str:
     return out
 
 
-def wrap(body: str, names: list[str]) -> str:
-    decl = ("let " + ", ".join(names) + ";\n") if names else ""
+def hoisted_decls(toks: list) -> set[str]:
+    """本体のうち、ラップ先の関数スコープに繰り上がる var / function の名前。
+    これらを let で先に宣言すると、ページの new Function が
+    'Cannot declare a var variable that shadows a let/const/class variable' で落ちる。"""
+    out: set[str] = set()
+    i = 0
+    n = len(toks)
+    fn_at: list[int] = []          # 関数本体の { の深さ
+    expect_fn = 0                  # function(...) または => のあと、次の { が本体
+    brace = 0
+
+    def in_fn() -> bool:
+        return bool(fn_at)
+
+    while i < n:
+        kind, text, _line, _pos = toks[i]
+        if kind == "id" and text == "function":
+            nxt = toks[i + 1] if i + 1 < n else ("", "", 0, 0)
+            if nxt[0] == "id":
+                if not in_fn():
+                    out.add(nxt[1])
+                i += 1
+            expect_fn += 1
+        elif kind == "p" and text == "=>":
+            nxt = toks[i + 1] if i + 1 < n else ("", "", 0, 0)
+            if nxt[1] == "{":
+                expect_fn += 1
+        elif kind == "id" and text == "var" and not in_fn():
+            i += 1
+            want = True
+            rel = 0
+            while i < n:
+                k, t, _, _ = toks[i]
+                if k == "p":
+                    if t in "([{":
+                        rel += 1
+                    elif t in ")]}":
+                        if rel == 0:
+                            break
+                        rel -= 1
+                    elif rel == 0 and t == ";":
+                        break
+                    elif rel == 0 and t == ",":
+                        want = True
+                    elif rel == 0 and t == "=":
+                        want = False
+                elif k == "id" and want and rel == 0 and t not in KEYWORDS:
+                    out.add(t)
+                    want = False
+                i += 1
+            continue
+        elif kind == "p":
+            if text == "{":
+                brace += 1
+                if expect_fn:
+                    fn_at.append(brace)
+                    expect_fn -= 1
+            elif text == "}":
+                if fn_at and fn_at[-1] == brace:
+                    fn_at.pop()
+                brace -= 1
+        i += 1
+    return out
+
+
+def wrap(body: str, names: list[str], toks: list | None = None) -> str:
+    """自由な名前を let で閉じ込める。ただし本体で var / function として繰り上がる名前は
+    let しない（ページで構文エラーになるため。P 12/6 火口湖 terrainGeo）。"""
+    skip = hoisted_decls(toks if toks is not None else tokenize(body))
+    pinned = [n for n in names if n not in skip]
+    decl = ("let " + ", ".join(pinned) + ";\n") if pinned else ""
     return '"use strict";\n' + TEXT_MASK_JS + IX_GUARD + decl + "{\n" + body + "\n}\n"
 
 

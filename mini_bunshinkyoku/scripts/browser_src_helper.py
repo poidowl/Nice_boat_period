@@ -1336,8 +1336,11 @@ def run_helper(args: argparse.Namespace) -> int:
                 except OSError:
                     pass
             if not ok:
-                write_module_status(browser_dir, {"sig": sig, "state": "rejected",
-                                                  "reason": str((val or {}).get("reason", "page"))[:40]})
+                st = {"sig": sig, "state": "rejected",
+                      "reason": str((val or {}).get("reason", "page"))[:40]}
+                if (val or {}).get("error"):
+                    st["error"] = str(val.get("error"))
+                write_module_status(browser_dir, st)
             return ok
 
         def load_module_file() -> None:
@@ -1513,7 +1516,10 @@ def run_helper(args: argparse.Namespace) -> int:
                         last_status_t = now_mono
                     if isinstance(val, dict) and val != last_status and val.get("state") not in (None, "none"):
                         last_status = val
-                        write_module_status(browser_dir, {k: str(val.get(k, ""))[:80] for k in ("sig", "state", "reason")})
+                        st = {k: str(val.get(k, ""))[:80] for k in ("sig", "state", "reason")}
+                        if val.get("error"):
+                            st["error"] = str(val.get("error"))
+                        write_module_status(browser_dir, st)
                 except TimeoutError:
                     if trial:
                         mark_bad(browser_dir, trial["sig"])

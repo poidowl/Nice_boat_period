@@ -313,8 +313,12 @@ def browser_note(work, code: str) -> str:
                "build_error": "the code threw an error while building", "build_slow": "building took over 200 ms",
                "page_froze": "it never finished (an endless loop?)", "known_bad": "it froze the page before",
                "syntax": "it is not valid JavaScript", "bad_return": "it returned something that is not a function"}
-        return "NOTE: in the browser this code did NOT run: " + why.get(reason, reason or stt["state"]) + \
-            ". The screen still shows the last version that ran. Fix that first."
+        msg = str(stt.get("error") or "").strip()
+        out = "NOTE: in the browser this code did NOT run: " + why.get(reason, reason or stt["state"])
+        if msg:
+            out += ". " + msg
+        return out + ". The screen still shows the last version that ran. Fix that first."
+
     return ""
 
 

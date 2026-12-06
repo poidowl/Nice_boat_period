@@ -483,6 +483,16 @@ class Context(unittest.TestCase):
                                                       "reason": "update_slow"}))
             self.assertIn("too slow", C.browser_note(td, code))
             self.assertEqual(C.browser_note(td, code + "\nscene.add(body);"), "")
+            err = "SyntaxError: Unexpected token ';'. Expected ')' to end an argument list."
+            cc.status_path(td).write_text(json.dumps({"sig": cc.sig_of(code + "\n"), "state": "rejected",
+                                                      "reason": "syntax", "error": err}))
+            note = C.browser_note(td, code)
+            self.assertIn("it is not valid JavaScript", note)
+            self.assertIn(err, note)
+            mac_p = C.mac_user({"goal": "g", "done_when": "d", "lines": 40, "turn": 0, "code": code, "feedback": []},
+                               {"missing": ["x"], "pick": 1, "pick_text": "x"}, note)
+            self.assertIn(err, mac_p)
+            self.assertIn("did NOT run", mac_p)
 
 
 class Lifecycle(Env, unittest.TestCase):

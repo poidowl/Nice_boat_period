@@ -446,7 +446,7 @@
     try {
       fn = new Function("THREE", "scene", "camera", "Math", "document", src);
     } catch (e) {
-      return { ok: false, reason: "syntax" };
+      return { ok: false, reason: "syntax", error: String((e && e.message) || e) };
     }
     var prevMod = mod;
     if (prevMod) scene.remove(prevMod.root);
@@ -459,7 +459,7 @@
     } catch (e) {
       try { disposeTree(root); } catch (e2) {}
       if (prevMod) scene.add(prevMod.root);
-      return { ok: false, reason: "build_error" };
+      return { ok: false, reason: "build_error", error: String((e && e.message) || e) };
     }
     var took = performance.now() - t0;
     if (took > BUILD_MS || (upd !== undefined && typeof upd !== "function")) {
@@ -472,11 +472,12 @@
     mod = { root: root, update: upd || null, sig: sig, src: src, slow: 0, frames: 0, t0: performance.now() };
     return { ok: true, ms: Math.round(took) };
   }
-  function fallBack(reason) {
+  function fallBack(reason, err) {
     var badSig = mod ? mod.sig : "";
     unloadModule();
     if (pendingGood && pendingGood.sig === badSig) pendingGood = null;
-    window.__coopStatus = { sig: badSig, state: "dropped", reason: reason };
+    window.__coopStatus = { sig: badSig, state: "dropped", reason: reason,
+      error: err ? String((err && err.message) || err) : "" };
     if (lastGood && lastGood.sig !== badSig) {
       var r = runModule(lastGood.src, lastGood.sig);
       if (r.ok) return;
@@ -485,13 +486,14 @@
     if (lastSpec) window.applyScene(lastSpec);
   }
   window.applyModule = function (src, sig) {
-    if (typeof src !== "string" || src.length > 20000) return { ok: false, reason: "bad_src" };
+    if (typeof src !== "string") return { ok: false, reason: "bad_src" };
     var r = runModule(src, String(sig || ""));
     if (r.ok) {
       pendingGood = { src: src, sig: String(sig || "") };
       window.__coopStatus = { sig: String(sig || ""), state: "ok", reason: "" };
     } else {
-      window.__coopStatus = { sig: String(sig || ""), state: "rejected", reason: r.reason };
+      window.__coopStatus = { sig: String(sig || ""), state: "rejected", reason: r.reason,
+        error: r.error ? String(r.error) : "" };
       if (!mod) { resetCamera(); if (lastSpec) window.applyScene(lastSpec); }
     }
     if (renderer) renderer.render(scene, camera);
@@ -516,7 +518,7 @@
     try {
       mod.update((nowMs - mod.t0) / 1000, dt / 60);
     } catch (e) {
-      fallBack("update_error");
+      fallBack("update_error", e);
       return;
     }
     if (performance.now() - t0 > UPDATE_MS) {

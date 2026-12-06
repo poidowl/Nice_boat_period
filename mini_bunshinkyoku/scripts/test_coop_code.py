@@ -9,6 +9,25 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import coop_code as C  # noqa: E402
 
+def _page_parse(wrapped: str):
+    """ページと同じ new Function(...). 通れば None。osascript が無ければ 'no-jxa'。"""
+    import shutil, subprocess, tempfile
+    if not shutil.which("osascript"):
+        return "no-jxa"
+    with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as f:
+        f.write(wrapped)
+        path = f.name
+    r = subprocess.run(
+        ["osascript", "-l", "JavaScript", "-e",
+         'ObjC.import("Foundation"); var src=$.NSString.stringWithContentsOfFileEncodingError(%s,4,null).js; try { new Function("THREE","scene","camera","Math","document", src); "OK"; } catch (e) { "ERR " + e.name + ": " + e.message; }' % (repr(path))],
+        capture_output=True, text=True)
+    out = (r.stdout or "").strip()
+    if out == "OK":
+        return None
+    return out or (r.stderr or "osascript failed")
+
+
+
 OK_SRC = """// a snowman
 const white = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.6 });
 const parts = [];
@@ -452,6 +471,34 @@ class Checker(unittest.TestCase):
         rows3 = C.feedback_rows(old, [], "edit", "no_edit")
         self.assertTrue(any("何も変わらんかった" in r["text"] for r in rows3))
         self.assertEqual([r["no"] for r in rows3 if r["no"] is not None], [1, 2])
+
+    def test_wrap_does_not_let_pin_top_level_var(self):
+        src = "var terrainGeo = 1;\nfunction f(a) { var h = a; return h; }\nscene.add(terrainGeo);"
+        c = C.check(src)
+        self.assertIn("terrainGeo", c.names)
+        self.assertIn("terrainGeo", C.hoisted_decls(c.toks))
+        let = next(ln for ln in c.wrapped().splitlines() if ln.startswith("let "))
+        self.assertNotIn("terrainGeo", [n.strip() for n in let[4:].rstrip(";").split(",")])
+        self.assertIn("h", [n.strip() for n in let[4:].rstrip(";").split(",")])  # inner var is not hoisted
+
+    def test_caldera_top_level_var_wraps_and_parses_on_the_page(self):
+        # 火口湖: トップの var terrainGeo が wrap の let とぶつかり、ページの new Function が落ちていた
+        src = (Path(__file__).resolve().parent / "testdata" / "caldera_coop_module.js").read_text()
+        self.assertIn("var terrainGeo", src)
+        c = C.check(src)
+        self.assertIn("terrainGeo", C.hoisted_decls(c.toks))
+        let = next((ln for ln in c.wrapped().splitlines() if ln.startswith("let ")), "")
+        self.assertNotIn("terrainGeo", [n.strip() for n in let[4:].rstrip(";").split(",")])
+        err = _page_parse(c.wrapped())
+        if err == "no-jxa":
+            self.skipTest("osascript JavaScript not available")
+        self.assertIsNone(err, err)
+
+    def test_apply_module_has_no_20000_char_cap(self):
+        html = (Path(__file__).resolve().parent.parent / "assets" / "browser_src" / "index.html").read_text()
+        self.assertNotIn("src.length > 20000", html)
+        self.assertIn('if (typeof src !== "string") return { ok: false, reason: "bad_src" };', html)
+        self.assertIn("error: String((e && e.message) || e)", html)
 
     def test_explain_too_big_and_unbalanced(self):
         with self.assertRaises(C.Reject) as cm:
