@@ -1738,7 +1738,9 @@ class Show:
         return out
 
     def lc_turn(self, i: int, boke: str, tsk: str) -> tuple[str, str]:
-        """実況のターン: 描いている側が偶数番、見ている相方が奇数番。直前の発話者と同じなら必ず相方へ回して交互を保つ。"""
+        """実況のターン: 描いている側が偶数番、見ている相方が奇数番。PC 専念コーディング中は Mac 単独しゃべくり。"""
+        if cp.coop_on(self.work) and cp.active_coder(self.work) == "robo" and "maru3" not in self.down:
+            return "maru3", "watcher"
         d = self.board.drawer()
         if d is None:
             last = (self.board.last or {}).get("subject")
