@@ -2176,6 +2176,15 @@ pub fn draw_code_column(buf: &mut [u8], frame_idx: u64) {
     }
 }
 
+/// True while the active left column is in `big_scroll` mode (rowots: TTS handles Japanese audio, EN flash handles subtitles).
+pub fn is_big_scroll() -> bool {
+    GALLERY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|g| g.big_scroll)
+}
+
 /// Per frame, new layout: copy the cached artefact cards into the centre column (row memcpy).
 pub fn draw_artifacts(buf: &mut [u8]) {
     let g = GALLERY.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -2616,6 +2625,9 @@ mod big_scroll_tests {
         draw_code_column(&mut f0, 0);
         draw_code_column(&mut f1, 100);
         assert_ne!(f0, f1, "big_scroll should advance vertically across frames");
+        assert!(is_big_scroll());
+        *GALLERY.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        assert!(!is_big_scroll());
     }
 }
 

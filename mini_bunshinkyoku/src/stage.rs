@@ -1261,23 +1261,26 @@ impl StageWorld {
         }
 
         // Japanese subtitle card stays at y 526..678, drawn last so the popping MC and the artefacts sit under it.
-        let accent = if state == AirState::Beep {
-            [251, 191, 36]
-        } else {
-            desk_line
-        };
-        let card_x = CROP_CENTRE_X - CROP_HALF_W;
-        let card_w = CROP_HALF_W * 2;
-        fill_rect(buf, card_x, 526, card_w, 152, [12, 16, 28], 232);
-        fill_rect(buf, card_x, 526, 8, 152, accent, 255);
-        if let Some(ov) = overlay {
-            for oy in 0..ov.height.min(148) {
-                for ox in 0..ov.width.min((card_w - 8) as usize) {
-                    let s = (oy * ov.width + ox) * 3;
-                    let (r, g, b) = (ov.rgb[s], ov.rgb[s + 1], ov.rgb[s + 2]);
-                    let a = r.max(g).max(b);
-                    if a > 8 {
-                        blend_px(buf, card_x + 8 + ox as i32, 528 + oy as i32, [r, g, b], a);
+        // In rowots `big_scroll` mode, rely on Japanese TTS + top English flash subtitles and keep the bottom clean.
+        if !crate::selfportrait::is_big_scroll() {
+            let accent = if state == AirState::Beep {
+                [251, 191, 36]
+            } else {
+                desk_line
+            };
+            let card_x = CROP_CENTRE_X - CROP_HALF_W;
+            let card_w = CROP_HALF_W * 2;
+            fill_rect(buf, card_x, 526, card_w, 152, [12, 16, 28], 232);
+            fill_rect(buf, card_x, 526, 8, 152, accent, 255);
+            if let Some(ov) = overlay {
+                for oy in 0..ov.height.min(148) {
+                    for ox in 0..ov.width.min((card_w - 8) as usize) {
+                        let s = (oy * ov.width + ox) * 3;
+                        let (r, g, b) = (ov.rgb[s], ov.rgb[s + 1], ov.rgb[s + 2]);
+                        let a = r.max(g).max(b);
+                        if a > 8 {
+                            blend_px(buf, card_x + 8 + ox as i32, 528 + oy as i32, [r, g, b], a);
+                        }
                     }
                 }
             }
