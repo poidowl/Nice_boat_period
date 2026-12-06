@@ -847,6 +847,22 @@ class CpuLoad(Env, unittest.TestCase):
         u2 = C.mac_user(C.new_piece("maru3") | {"goal": "g", "done_when": "d", "turn": 2, "code": "const a = 1;"}, {})
         self.assertIn("up to 64 lines", u2)
 
+    def test_delete_cap_half_of_added_lines(self):
+        old = "const a = 1;\nconst b = 2;\nconst c = 3;\nconst d = 4;"
+        # 2 added, 1 removed (1 <= 2//2) -> OK
+        ok_mac = {"mode": "edit", "lines": ["@@ replace 1", "const a = 10;", "const e = 5;"]}
+        self.assertTrue(C.edit_code(old, ok_mac)["ok"])
+        # 2 added, 2 removed (2 > 2//2) -> rejected
+        ng_mac = {"mode": "edit", "lines": ["@@ replace 1-2", "const a = 10;", "const b = 20;"]}
+        r = C.edit_code(old, ng_mac)
+        self.assertFalse(r["ok"])
+        self.assertTrue(r["reason"].startswith("too_many_deletes:"))
+        # 0 added, 1 removed -> rejected
+        del_mac = {"mode": "edit", "lines": ["@@ delete 1"]}
+        self.assertFalse(C.edit_code(old, del_mac)["ok"])
+        # allow_rewrite=True bypasses delete cap for broken-scene recovery
+        self.assertTrue(C.edit_code(old, ng_mac, allow_rewrite=True)["ok"])
+
     def test_goal_prompts_carry_the_load_line(self):
         load = {"pct": 25, "headroom": True, "load1": 2.0, "ncpu": 8}
         sys = C.goal_system("maru3", 1, last_lines=40, load=load)

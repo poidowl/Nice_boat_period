@@ -822,8 +822,9 @@ def mac_system() -> str:
             "HOW TO CHANGE THE CODE. Either EDIT with numbered hunks that use the line numbers of the CODE shown to you:\n"
             "EDIT:\n@@ replace 12-14\n(new lines)\n@@ insert after 20\n(new lines)\n@@ delete 7-8\n"
             "or, only when the code is empty or you rewrite it all, CODE: followed by the whole new code. "
-            f"Use as many hunks as you need; they must not overlap. You may change up to {MAC_EDIT_LINES} lines in one turn (a rewrite of "
-            "the whole code with CODE: is fine too). Nothing after the code.\n"
+            f"Use as many hunks as you need; they must not overlap. You may change up to {MAC_EDIT_LINES} lines in one turn. "
+            "DELETE CAP: When editing existing code, you may delete or replace AT MOST HALF as many lines as you add in that turn "
+            "(removed <= floor(added / 2)). Build on top of the existing scene rather than erasing it. Nothing after the code.\n"
             "CRITICAL FOR LIVE VISUALS: Grow the scene progressively across cycles (16 -> 32 -> 64 -> 128 lines per turn). "
             "On turn 1 (empty CODE), write a COMPLETE, RUNNABLE rough sketch within the turn's line budget "
             "(basic silhouette, light, and `return function update(t, dt) { ... };`) so the picture starts simple and evolves visibly each cycle. "
@@ -1265,10 +1266,11 @@ class WriteParser:
                 "add": [], "fumble": agree is not True and not has, "over": self.over}
 
 
-def edit_code(old: str, mac: dict, salvage: bool = False) -> dict:
+def edit_code(old: str, mac: dict, salvage: bool = False, allow_rewrite: bool = False) -> dict:
     """Mac の編集を当てて、転写の検査に通す。→ {"ok", "code", "summary", "add"(左に出す行), "reason", "feedback"}。
     通らなければ ok=False（何も変えない）。落ちた行は feedback に // で残す（piece['code'] には入れない）。
-    salvage=True なら、検査に落ちた行だけ外して通る部分を入れる（外した行は feedback に // で残して PC の手直し待ちにする）。"""
+    salvage=True なら、検査に落ちた行だけ外して通る部分を入れる（外した行は feedback に // で残して PC の手直し待ちにする）。
+    既存コードがあるとき（allow_rewrite=False）、削除・置換した行数は書き加えた行数の半分以下（removed <= added // 2）に制限する。"""
     lines = list(mac.get("lines") or [])
     mode = mac.get("mode") or "edit"
 
@@ -1286,6 +1288,13 @@ def edit_code(old: str, mac: dict, salvage: bool = False) -> dict:
         new, info = cc.apply_edit(old or "", lines, mode)
     except cc.EditError as e:
         return _fail(re.sub(r"[^A-Za-z0-9_:.@-]", "", str(e))[:48] or "rejected", e)
+    if (old or "").strip() and not allow_rewrite:
+        n_add_raw = len(info.get("added") or [])
+        n_rem_raw = int(info.get("removed") or 0)
+        max_del = n_add_raw // 2
+        if n_rem_raw > max_del:
+            err_msg = f"too_many_deletes:{n_rem_raw}>{max_del} (added {n_add_raw})"
+            return _fail(f"too_many_deletes:{n_rem_raw}>{max_del}", err_msg)
     try:
         chk = cc.check(new)
     except cc.Reject as e:
@@ -1840,7 +1849,8 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                             stream_lines=mac_stream_cap)
                         mac_res = mac_p.result(pc_res["missing"], bool(pc_res["none"] and not empty))
                     if not finishing:
-                        ed = edit_code(piece.get("code") or "", mac_res, salvage=True)
+                        allow_rw = bool(piece.get("browser_broken")) and int(piece.get("turn") or 0) >= cv.BROKEN_REWRITE_TURNS
+                        ed = edit_code(piece.get("code") or "", mac_res, salvage=True, allow_rewrite=allow_rw)
                         desk(ed["code"] if ed["ok"] else piece.get("code") or "",
                              (piece.get("code") or "") if ed["ok"] else None)
                         if ed["ok"]:
