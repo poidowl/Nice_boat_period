@@ -49,6 +49,7 @@ import urllib.error
 from pathlib import Path
 
 import coop_code as cc
+import coop_visual as cv
 
 WHO = {"maru3": "Mac", "robo": "PC"}
 PARTNER = {"maru3": "robo", "robo": "maru3"}
@@ -303,39 +304,12 @@ def heal_module(work, st: dict) -> None:
 
 def browser_ok(work, code: str) -> bool | None:
     """Chrome 側で code が実際に描画できたか（ok=True / 失敗=False / 未判定=None）。"""
-    if not code:
-        return None
-    stt = cc.read_status(work)
-    if stt.get("sig") != cc.sig_of(code.rstrip("\n") + "\n"):
-        return None
-    state = stt.get("state")
-    if state == "ok":
-        return True
-    if state in ("dropped", "rejected", "hang"):
-        return False
-    return None
+    return cv.browser_ok(work, code)
 
 
 def browser_note(work, code: str) -> str:
     """ブラウザでそのコードが動かなかったとき、モデルに伝える一行（ヘルパーの module_status.json から。画面には出さない）。"""
-    if not code:
-        return ""
-    stt = cc.read_status(work)
-    if stt.get("sig") != cc.sig_of(code.rstrip("\n") + "\n"):
-        return ""
-    reason = re.sub(r"[^a-z_]", "", str(stt.get("reason") or ""))[:24]
-    if stt.get("state") in ("dropped", "rejected", "hang"):
-        why = {"update_slow": "update() was too slow (over 8 ms a frame)", "update_error": "update() threw an error",
-               "build_error": "the code threw an error while building", "build_slow": "building took over 200 ms",
-               "page_froze": "it never finished (an endless loop?)", "known_bad": "it froze the page before",
-               "syntax": "it is not valid JavaScript", "bad_return": "it returned something that is not a function"}
-        msg = str(stt.get("error") or "").strip()
-        out = "NOTE: in the browser this code did NOT run: " + why.get(reason, reason or stt["state"])
-        if msg:
-            out += ". " + msg
-        return out + ". The screen still shows the last version that ran. Fix that first."
-
-    return ""
+    return cv.browser_note(work, code)
 
 
 def snapshot(work) -> dict:
@@ -1377,31 +1351,18 @@ def note_growth(piece: dict, before: int, after: int, now=None, repaired: bool =
 
 def note_browser_status(work, piece: dict, now=None) -> None:
     """Chrome の実描画結果（module_status.json）を piece に記録する。"""
-    code = piece.get("code") or ""
-    ok = browser_ok(work, code)
-    if ok is True:
-        sig = cc.sig_of(code.rstrip("\n") + "\n")
-        if piece.get("last_ok_sig") != sig:
-            piece["last_ok_sig"] = sig
-            piece["last_ok_at"] = time.time() if now is None else now
-        piece["browser_broken"] = False
-    elif ok is False:
-        piece["browser_broken"] = True
+    cv.note_browser_status(work, piece, now=now)
 
 
 def should_close(piece: dict, now=None) -> str | None:
-    """完成にする理由。行の目標を満たしたあとの連続落ち、行数停滞、または実描画が壊れたまま STALL_SECS 経ったとき。"""
+    """完成にする理由。連続落ち・行数停滞・実描画停滞、または行数目標達成＋実描画OKの回転条件。"""
     now = time.time() if now is None else now
     if lines_met(piece) and consecutive_fumbles(piece) >= MAX_FUMBLES_WHEN_LINES_MET:
         return "fumbles"
     t0 = stall_t0(piece)
     if t0 is not None and (now - t0) >= STALL_SECS:
         return "time"
-    if piece.get("browser_broken") and int(piece.get("turn") or 0) >= 2:
-        vis_t0 = piece.get("last_ok_at") if _valid_ts(piece.get("last_ok_at")) else stall_t0(piece)
-        if vis_t0 is not None and (now - vis_t0) >= STALL_SECS:
-            return "time"
-    return None
+    return cv.should_close_visual(piece, lines_met(piece), t0, STALL_SECS, now=now)
 
 
 def apply_cycle(piece: dict, pc: dict, mac: dict) -> str | None:
@@ -1646,7 +1607,7 @@ def finish_piece(work, st: dict, result: str) -> None:
 
 
 def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, on_line=None, timeout: float = 90.0,
-              grace: float = 1.5, streamer=None) -> dict:
+              grace: float = 0.5, streamer=None) -> dict:
     """共同制作を一回。brains = {"maru3": (url, model, gate), "robo": (...)}。
     ゴール決めの回: 最大 GOAL_CALLS 回のやりとり。制作の回: 1サイクル（PC の意見または落ちた行の手直し、続けて Mac の新しいコード）。
     状態は1サイクルごとに <work>/coop_build/state.json へ。→ stats。"""
@@ -1734,7 +1695,10 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                 ok = False
             elif (why := should_close(piece)):
                 piece["close_why"] = why
-                put(">> DONE: " + ("time cap" if why == "time" else "line goal met, repeated fumbles"))
+                put(">> DONE: " + ({
+                    "time": "time cap",
+                    "complete": "visual & line goal met",
+                }.get(why, "line goal met, repeated fumbles")))
                 result = "complete"
                 stats["theme"] = piece["theme"]
                 stats["title_ja"] = piece.get("title_ja") or ""
@@ -1822,7 +1786,8 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                                     elif _shown["code"] == SHOW_CODE_LINES + 1:
                                         put("+ ...")
 
-                        ask("maru3", mac_system(), mac_user(piece, pc_res, note), MAC_TOKENS, route_mac)
+                        mac_note = cv.visual_hint(work, piece)
+                        ask("maru3", mac_system(), mac_user(piece, pc_res, mac_note), MAC_TOKENS, route_mac)
                         mac_res = mac_p.result(pc_res["missing"], bool(pc_res["none"] and not empty))
                     if not finishing:
                         ed = edit_code(piece.get("code") or "", mac_res, salvage=True)
