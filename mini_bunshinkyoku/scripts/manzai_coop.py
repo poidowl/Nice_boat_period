@@ -335,12 +335,48 @@ def recent_finished_count(work, st: dict, window_secs: float = 3600.0, now=None)
     return count
 
 
+def piece_coder(piece: dict) -> str:
+    """この作品でコードを書く担当（作品ごとに Mac / PC を交互に交代）。"""
+    c = (piece or {}).get("coder") or (piece or {}).get("first") or "maru3"
+    return c if c in WHO else "maru3"
+
+
+def active_coder(work) -> str | None:
+    """いま制作中（build）のコード担当（'maru3' / 'robo'）。ゴール決め中などは None。"""
+    st = load_state(work)
+    if st.get("phase") != "build":
+        return None
+    return piece_coder(st.get("piece") or {})
+
+
+def active_pc_coding_context(work) -> str:
+    """PC 専念コーディング中（Mac しゃべくりターン）に Mac の漫才プロンプトへ渡す企画要旨＋実況キュー。"""
+    st = load_state(work)
+    if st.get("phase") != "build":
+        return ""
+    p = st.get("piece") or {}
+    if piece_coder(p) != "robo":
+        return ""
+    theme = p.get("theme") or ""
+    goal = p.get("goal") or ""
+    done = p.get("done_when") or ""
+    now_l = code_line_count(p.get("code") or "")
+    tgt_l = piece_line_target(p)
+    return (
+        f"[SOLO TALK MODE: PC is silently focused on coding right now! "
+        f"Current piece: '{theme}' | Concept/Goal: {goal} | Done when: {done} | Progress: {now_l}/{tgt_l} lines. "
+        f"Ad-lib freely and energetically about the piece's concept, visual vision, and PC's silent coding — "
+        f"do live commentary, boke, AND self-tsukkomi!]"
+    )
+
+
 def snapshot(work) -> dict:
     """Subject / 司会用の短い写し（モデルは呼ばない）。"""
     st = load_state(work)
     p = st["piece"]
     return {"phase": st["phase"], "n": st["n"], "step": p["step"] + 1, "turn": p["turn"], "cap": MAX_TURNS,
-            "theme": p["theme"], "goal": p["goal"], "first": p["first"], "next_actor": st["next_actor"],
+            "theme": p["theme"], "goal": p["goal"], "first": p["first"], "coder": piece_coder(p),
+            "next_actor": st["next_actor"],
             "title_ja": p.get("title_ja") or "", "done_ja": p.get("done_ja") or "", "done_when": p.get("done_when") or "",
             "lines": piece_line_target(p) if (p.get("goal") or p.get("lines")) else 0, "code_lines": code_line_count(p.get("code") or ""),
             "summary_ja": cc.summary_ja(p.get("code") or ""),
@@ -788,38 +824,38 @@ def turn_system(me: str) -> str:
     return pc_system() if me == "robo" else mac_system()
 
 
-def pc_system() -> str:
-    return (BASE.format(me="PC", partner="Mac") + "\nThe GOAL, DONE WHEN, and the minimum CODE LINES are fixed. YOU DO NOT WRITE CODE. "
+def pc_system(me: str = "PC", partner: str = "Mac") -> str:
+    return (BASE.format(me=me, partner=partner) + "\nThe GOAL, DONE WHEN, and the minimum CODE LINES are fixed. YOU DO NOT WRITE CODE. "
             "You cannot see the picture: read the code and imagine what it draws (shapes, sizes, positions, colours, "
             "movement).\n"
             "1. Compare the scene the CODE draws with the GOAL, DONE WHEN, and the line count (CODE LINES now vs the minimum).\n"
-            "2. JAB: one short tease about the sloppy bit in Mac's last edit (the code or the scene only).\n"
+            f"2. JAB: one short tease about the sloppy bit in {partner}'s last edit (the code or the scene only).\n"
             "3. MISSING: list up to 3 things still missing or wrong in the scene, most important first. "
             "If nothing at all is missing, write NONE.\n"
-            "4. PICK: the number of the one thing Mac should do next. Leave PICK out if MISSING is NONE.\n"
+            f"4. PICK: the number of the one thing {partner} should do next. Leave PICK out if MISSING is NONE.\n"
             "Be honest: write NONE only when the scene really meets the whole DONE WHEN and the code already has "
             "at least the minimum number of non-empty lines.\n"
             "Keep the whole reply short (a few short lines; about 80 words at most).\n"
             + TONE + "\n"
             "Reply in EXACTLY this shape, nothing before or after:\n"
-            "JAB: one short tease about Mac's last edit\n"
+            f"JAB: one short tease about {partner}'s last edit\n"
             "MISSING: first thing | second thing | third thing      (or: MISSING: NONE)\n"
             "PICK: 1\n"
             "Do not write code.")
 
 
-def mac_system() -> str:
-    return (BASE.format(me="Mac", partner="PC") + "\nThe GOAL, DONE WHEN, and the minimum CODE LINES are fixed. YOU write the code toward the GOAL, "
+def mac_system(me: str = "Mac", partner: str = "PC") -> str:
+    return (BASE.format(me=me, partner=partner) + "\nThe GOAL, DONE WHEN, and the minimum CODE LINES are fixed. YOU write the code toward the GOAL, "
             "including any rejected lines shown as // comments with the reason. "
-            "PC talks about the new lines that just went on screen and any rejected parts; your COMMENT replies to PC.\n"
+            f"{partner} talks about the new lines that just went on screen and any rejected parts; your COMMENT replies to {partner}.\n"
             + CONTRACT + "\n"
-            "1. COMMENT: one short reply to PC's opinion. You may agree, push back, or needle a vague suggestion.\n"
-            "2. If PC said MISSING: NONE and you agree the scene is finished AND the code already has at least the "
+            f"1. COMMENT: one short reply to {partner}'s opinion. You may agree, push back, or needle a vague suggestion.\n"
+            f"2. If {partner} said MISSING: NONE and you agree the scene is finished AND the code already has at least the "
             "minimum number of non-empty lines, write AGREE: YES and stop. If the line count is still short, do not "
             "agree YES; keep editing until it reaches the minimum.\n"
-            "3. Otherwise write AGREE: NO (if PC said NONE and you disagree) or skip AGREE, then PICK the most important "
+            f"3. Otherwise write AGREE: NO (if {partner} said NONE and you disagree) or skip AGREE, then PICK the most important "
             "missing thing (its number) and change the code. Do NOT stop at the pick: in the same cycle also fix every other "
-            "item on PC's MISSING list, and anything else you can see that is wrong or ugly, as long as the scene gets "
+            f"item on {partner}'s MISSING list, and anything else you can see that is wrong or ugly, as long as the scene gets "
             "closer to the DONE WHEN. Make as many edits as you need in this one reply.\n"
             "HOW TO CHANGE THE CODE. Either EDIT with numbered hunks that use the line numbers of the CODE shown to you:\n"
             "EDIT:\n@@ replace 12-14\n(new lines)\n@@ insert after 20\n(new lines)\n@@ delete 7-8\n"
@@ -1445,7 +1481,7 @@ def apply_cycle(piece: dict, pc: dict, mac: dict) -> str | None:
     reason = turn_reason(pc, mac, fumble)
     pick_text = mac.get("pick_text") or pc.get("pick_text") or ""
     piece["turns"].append({
-        "t": piece["turn"], "who": "maru3", "jab": pc.get("jab") or "", "comment": mac.get("comment") or "",
+        "t": piece["turn"], "who": piece_coder(piece), "jab": pc.get("jab") or "", "comment": mac.get("comment") or "",
         "idea": mac.get("idea") or "",
         "missing": list(pc.get("missing") or []), "none": pc_none, "agree": mac.get("agree"),
         "pick": pick_text, "add": [] if done else list(mac.get("add") or []),
@@ -1578,7 +1614,10 @@ def mc_start_line(info: dict) -> tuple[str, str] | None:
         pace = ""
         if isinstance(r60, int) and (r60 > 0 or int(info.get("n") or 0) > 0):
             pace = f"ここ60分で{r60}作品を作っています。"
-        return (f"{SHOW_JA}、第{ep}回。{pace}MacとPCが、{first}お題と、何ができたら完成かを、二人で相談して決めます。"), "mc"
+        coder = info.get("coder") or info.get("first") or "maru3"
+        role_note = ("今回はPCが黙々とコーディングに専念し、Macが実況とセルフツッコミまで一人で回します。"
+                     if coder == "robo" else "")
+        return (f"{SHOW_JA}、第{ep}回。{pace}{role_note}MacとPCが、{first}お題と、何ができたら完成かを、二人で相談して決めます。"), "mc"
     # 制作中
     if int(info.get("turn") or 0) > 0:
         return None
@@ -1678,7 +1717,10 @@ def finish_piece(work, st: dict, result: str) -> None:
         st["last_code"] = p["code"]      # 次の作品の最初の編集が通るまで、この絵を出しっぱなし
     st["n"] += 1
     st["phase"] = "goal"
-    st["piece"] = new_piece(PARTNER[p["first"]])
+    next_first = PARTNER[p["first"]]
+    nxt = new_piece(next_first)
+    nxt["coder"] = PARTNER[piece_coder(p)]
+    st["piece"] = nxt
     st["next_actor"] = st["piece"]["first"]
 
 
@@ -1789,15 +1831,18 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                 finish_piece(work, st, "complete")
             else:
                 n = piece["turn"] + 1
+                coder = piece_coder(piece)
+                reviewer = PARTNER[coder]
+                coder_name, rev_name = WHO[coder], WHO[reviewer]
                 note = browser_note(work, piece.get("code") or "")
                 if note:
                     cm.record_failure(work, piece.get("theme") or "", "browser_error", note, source="chrome")
-                # -- PC talks (does not write code) --
+                # -- reviewer talks (does not write code) --
                 pc_p = OpinionParser()
                 reset(code=True)
                 for ln in head_rows(piece):
                     put(ln)
-                put(f"# cycle {n}: PC talks")
+                put(f"# cycle {n}: {rev_name} talks")
 
                 def route_pc(line, _p=pc_p):
                     for kind, text in _p.feed(line):
@@ -1809,19 +1854,19 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                             put("# PICK: " + text)
 
                 try:
-                    ask("robo", pc_system(), pc_user(piece, note), PC_TOKENS, route_pc,
+                    ask(reviewer, pc_system(rev_name, coder_name), pc_user(piece, note), PC_TOKENS, route_pc,
                         ask_timeout=min(timeout, PC_TIMEOUT))
                 except (urllib.error.URLError, OSError, TimeoutError):
                     pass
                 pc_res = pc_p.result()
                 if pc_res["fumble"]:
-                    put("!! PC fumbled: nothing usable")
+                    put(f"!! {rev_name} fumbled: nothing usable")
                 empty = not (piece.get("code") or "").strip()
                 if pc_res["none"] and not empty:
-                    status = f"cycle {n}/{MAX_TURNS} PC: NOTHING MISSING"
+                    status = f"cycle {n}/{MAX_TURNS} {rev_name}: NOTHING MISSING"
                     marks = []
                 else:
-                    status = f"cycle {n}/{MAX_TURNS} PC: {len(pc_res['missing'])} missing"
+                    status = f"cycle {n}/{MAX_TURNS} {rev_name}: {len(pc_res['missing'])} missing"
                     marks = [(">>" if i == pc_res["pick"] else "  ", f"{i}. {m}")
                              for i, m in enumerate(pc_res["missing"], 1)]
                 show_card(piece, status, marks)
@@ -1829,7 +1874,7 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                 if should_stop():
                     ok = False
                 else:
-                    # 行の目標を満たして PC が NONE なら、Mac には聞かずに完成
+                    # 行の目標を満たして reviewer が NONE なら、coder には聞かずに完成
                     if pc_res.get("none") and not empty and lines_met(piece):
                         mac_res = {"comment": "", "agree": True, "missing": [], "none": False, "pick": 0,
                                    "pick_text": "", "add": [], "code": None, "fumble": False, "reason": ""}
@@ -1837,12 +1882,12 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                     else:
                         finishing = False
                     if not finishing:
-                        # -- Mac writes new code --
+                        # -- coder writes new code --
                         mac_p = WriteParser()
                         reset(code=True)
                         for ln in head_rows(piece, marks):
                             put(ln)
-                        put(f"# cycle {n}: Mac edits")
+                        put(f"# cycle {n}: {coder_name} edits")
                         desk(piece.get("code") or "")
                         shown = {"code": 0}
 
@@ -1873,7 +1918,7 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                         mem_note = cm.prompt_block(work)
                         turn_budget = turn_edit_budget(piece.get("turn") or 0)
                         mac_stream_cap = min(COOP_STREAM_LINES, turn_budget + 24) if turn_budget < MAC_EDIT_LINES else COOP_STREAM_LINES
-                        ask("maru3", mac_system(), mac_user(piece, pc_res, mac_note, mem_note), MAC_TOKENS, route_mac,
+                        ask(coder, mac_system(coder_name, rev_name), mac_user(piece, pc_res, mac_note, mem_note), MAC_TOKENS, route_mac,
                             stream_lines=mac_stream_cap)
                         mac_res = mac_p.result(pc_res["missing"], bool(pc_res["none"] and not empty))
                         if mac_res.get("idea"):
@@ -1890,7 +1935,7 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                                 rev_p = WriteParser()
                                 rev_shown = {"code": 0}
                                 try:
-                                    ask("maru3", mac_system(),
+                                    ask(coder, mac_system(coder_name, rev_name),
                                         cm.review_user(piece, mac_res["lines"], mac_res.get("mode") or "edit",
                                                        ed["reason"], ed.get("explain") or "", work=work, budget=turn_budget),
                                         MAC_TOKENS, lambda ln, _p=rev_p, _s=rev_shown: route_mac(ln, _p=_p, _shown=_s),

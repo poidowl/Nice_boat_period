@@ -434,7 +434,7 @@ class VoiceMap:
 class Brain:
     """llama.cpp の OpenAI 互換エンドポイント1台。ストリーミングで TTFT を測る。"""
 
-    def __init__(self, key: str, url: str, model: str, label: str, timeout: float = 25.0,
+    def __init__(self, key: str, url: str, model: str, label: str, timeout: float = 15.0,
                  cb_model: str = "", cb_spec: str = ""):
         self.key, self.url, self.model, self.label, self.timeout = key, url.rstrip("/"), model, label, timeout
         # C.B.（クレジット）に出す表示用: 1行目＝モデル名(量子化込み)、2行目＝マシンの構成
@@ -1179,9 +1179,11 @@ class Show:
         return seq
 
     def brain_for(self, k: str) -> tuple[Brain, bool]:
-        """実際にしゃべらせる台（落ちていれば相方の台で代役）。"""
+        """実際にしゃべらせる台（落ちていれば相方の台で代役。PC がコーディング専念中も Mac がしゃべくりを担当）。"""
         if k in self.down and OTHER[k] not in self.down:
             return self.brains[OTHER[k]], True
+        if k == "robo" and cp.coop_on(self.work) and cp.active_coder(self.work) == "robo" and "maru3" not in self.down:
+            return self.brains["maru3"], True
         return self.brains[k], False
 
     def mark_down(self, k: str) -> None:
@@ -1787,11 +1789,14 @@ class Show:
             self.say_mc(LC_INTRO, topic)
         self.round_voice(topic)
         extra = ""
+        solo_ctx = cp.active_pc_coding_context(self.work) if cp.coop_on(self.work) else ""
         if comments:
             self.log("inject", comments=comments)
             for c in comments:
                 self.say_mc(mc.comment_read(c), topic, kind="llm")
-            extra = lambda kk: mc.mc_context(self.meas, comments, kk, None)  # noqa: E731
+            extra = lambda kk, _sc=solo_ctx: (mc.mc_context(self.meas, comments, kk, None) + ("\n" + _sc if _sc else ""))  # noqa: E731
+        elif solo_ctx:
+            extra = solo_ctx
         start = len(self.lines)
         n = self.a.lines_per_round
         i = 0
