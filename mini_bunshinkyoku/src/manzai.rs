@@ -1,19 +1,16 @@
-//! Manzai spool: lines written by the manzai orchestrator (`scripts/manzai_loop.py`) for the
-//! two local-LLM comedians (丸三つぬくみ / ロボアンカ) and the template MC (`司会`).
+//! Manzai spool: lines written by the external dual-LLM orchestrator (`duo/spool.py`) for the
+//! two local-LLM speakers and optional MC (`司会`).
 //!
 //! * The orchestrator writes one JSON object per file into `<work>/manzai_spool/`, named
 //!   `<seq>.json` (zero-padded, written as `.tmp` then renamed). Fields:
 //!   `seq`, `round`, `speaker`, `text` (`字幕` or `字幕｜かな`), `kind` (`llm` | `mc`),
-//!   `brain` (credit for the C.B. lineup), optional `model` / `spec` / `machine` / `tok_s` (the
-//!   comedian's own model id with quant, machine spec line, machine tag and measured speed; the
-//!   C.B. lineup in manzai mode shows model + spec, see [`crate::stage::cb_manzai_note`]),
-//!   `topic`, and `role` (`robo` | `maru3` | `mc`): the
-//!   comedians use their own on-air names, and `role` tells [`crate::roles`] which drawn
-//!   character (ロボアンカ / centre ぬくみ) moves its mouth and lends its voice.
+//!   `brain`, optional `model` / `spec` / `machine` / `tok_s` (model id with quant, machine
+//!   spec line, machine tag, and measured speed), `topic`, and `role` (`robo` | `maru3` | `mc`):
+//!   `role` tells [`crate::roles`] which canvas role moves its mouth and lends its voice.
 //! * The air loop takes the lowest `seq` when it is ready for the next line, removes the file,
 //!   and answers in `<work>/manzai_ack.jsonl`: `queued` (synthesized and queued), `aired`
 //!   (started playing, with `aired_ts_ms` and `dur_ms`), `dropped` (the fuse tripped and
-//!   NICE_BOAT fired, or factcheck/TTS refused the line; the orchestrator stops waiting),
+//!   NICE_BOAT fired, or TTS refused the line; the orchestrator stops waiting),
 //!   or `skipped` (kill switch).
 //! * While lines keep coming, the shelf waits. If nothing new arrives for [`HOLD`] (30 s) the
 //!   shelf comes back on its own. With an empty spool the whole thing is inert.
@@ -33,12 +30,14 @@
 //! clamped to [`VOICE_RATE_MIN`]..[`VOICE_RATE_MAX`], [`VOICE_HZ_MIN`]..[`VOICE_HZ_MAX`] and
 //! [`VOICE_BREATH_MIN`]..[`VOICE_BREATH_MAX`].
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// How long the shelf waits for the next manzai line before it takes over again.
 pub const HOLD: Duration = Duration::from_secs(30);
+/// Maximum size of a single spool `.json` file (64 KiB) to prevent OOM DoS.
+pub const MAX_SPOOL_BYTES: u64 = 65_536;
 /// Spool directory scan interval.
 const POLL_EVERY: Duration = Duration::from_millis(200);
 const ACK_MAX_BYTES: u64 = 512 * 1024;
@@ -108,14 +107,14 @@ impl VoiceOverride {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LineKind {
-    /// Written by a local LLM (factchecked; banned words trip the fuse and fire NICE_BOAT).
+    /// Written by a local LLM (checked by the fuse; banned words trip the fuse and fire NICE_BOAT).
     Llm,
     /// MC template line with measured numbers only.
     Mc,
 }
 
 impl LineKind {
-    /// Source tag used in the air log and the factcheck switch.
+    /// Source tag used in the air log.
     pub fn src_tag(self) -> &'static str {
         match self {
             LineKind::Llm => "manzai_llm",
@@ -197,119 +196,373 @@ pub fn json_escape(s: &str) -> String {
     out
 }
 
-/// String field of a flat JSON object (handles the usual escapes and `\uXXXX`).
-pub fn json_str(obj: &str, field: &str) -> Option<String> {
-    let pat = format!("\"{}\"", field);
-    let mut from = 0usize;
-    while let Some(rel) = obj[from..].find(&pat) {
-        let pos = from + rel;
-        let after = obj[pos + pat.len()..].trim_start();
-        if let Some(rest) = after.strip_prefix(':') {
-            if let Some(body) = rest.trim_start().strip_prefix('"') {
-                let mut out = String::new();
-                let mut chars = body.chars();
-                while let Some(c) = chars.next() {
-                    match c {
-                        '\\' => match chars.next() {
-                            Some('n') => out.push('\n'),
-                            Some('r') => out.push('\r'),
-                            Some('t') => out.push('\t'),
-                            Some('u') => {
-                                let hex: String = chars.by_ref().take(4).collect();
-                                let cp = u32::from_str_radix(&hex, 16).ok()?;
-                                // Surrogate pairs (emoji) are not expected; skip them.
-                                if let Some(ch) = char::from_u32(cp) {
-                                    out.push(ch);
-                                }
-                            }
-                            Some(o) => out.push(o),
-                            None => return None,
-                        },
-                        '"' => return Some(out),
-                        c => out.push(c),
-                    }
-                }
-                return None;
+#[derive(Debug, Clone, PartialEq)]
+enum FlatJsonVal {
+    Str(String),
+    Int(u64),
+    Num(f64),
+    Bool(bool),
+    Null,
+}
+
+pub const MAX_SPOOL_TEXT_CHARS: usize = 512;
+
+struct FlatJsonParser<'a> {
+    input: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> FlatJsonParser<'a> {
+    fn new(input: &'a str) -> Self {
+        Self {
+            input,
+            bytes: input.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    fn skip_ws(&mut self) {
+        while let Some(&b) = self.bytes.get(self.pos) {
+            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                self.pos += 1;
+            } else {
+                break;
             }
         }
-        from = pos + pat.len();
     }
-    None
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn parse_hex4(&mut self) -> Option<u16> {
+        if self.pos + 4 > self.bytes.len() {
+            return None;
+        }
+        let slice = &self.bytes[self.pos..self.pos + 4];
+        if !slice.iter().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let s = std::str::from_utf8(slice).ok()?;
+        let val = u16::from_str_radix(s, 16).ok()?;
+        self.pos += 4;
+        Some(val)
+    }
+
+    fn parse_string(&mut self) -> Option<String> {
+        if self.peek() != Some(b'"') {
+            return None;
+        }
+        self.pos += 1;
+        let mut out = String::new();
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if b == b'"' {
+                self.pos += 1;
+                return Some(out);
+            }
+            if b < 0x20 {
+                return None;
+            }
+            if b == b'\\' {
+                self.pos += 1;
+                let esc = *self.bytes.get(self.pos)?;
+                self.pos += 1;
+                match esc {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'b' => out.push('\u{0008}'),
+                    b'f' => out.push('\u{000C}'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'u' => {
+                        let code = self.parse_hex4()?;
+                        if (0xD800..=0xDBFF).contains(&code) {
+                            if self.bytes.get(self.pos..self.pos + 2) == Some(b"\\u") {
+                                self.pos += 2;
+                                let low = self.parse_hex4()?;
+                                if (0xDC00..=0xDFFF).contains(&low) {
+                                    let combined = 0x10000
+                                        + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
+                                    if let Some(ch) = char::from_u32(combined) {
+                                        out.push(ch);
+                                    }
+                                } else {
+                                    return None;
+                                }
+                            } else {
+                                return None;
+                            }
+                        } else if (0xDC00..=0xDFFF).contains(&code) {
+                            return None;
+                        } else if let Some(ch) = char::from_u32(code as u32) {
+                            out.push(ch);
+                        }
+                    }
+                    _ => return None,
+                }
+            } else {
+                let start = self.pos;
+                while self.pos < self.bytes.len() {
+                    let c = self.bytes[self.pos];
+                    if c == b'"' || c == b'\\' || c < 0x20 {
+                        break;
+                    }
+                    self.pos += 1;
+                }
+                out.push_str(&self.input[start..self.pos]);
+            }
+        }
+        None
+    }
+
+    fn parse_number(&mut self) -> Option<FlatJsonVal> {
+        let start = self.pos;
+        let mut neg = false;
+        if self.peek() == Some(b'-') {
+            neg = true;
+            self.pos += 1;
+        }
+        match self.peek()? {
+            b'0' => {
+                self.pos += 1;
+                if matches!(self.peek(), Some(b'0'..=b'9')) {
+                    return None;
+                }
+            }
+            b'1'..=b'9' => {
+                self.pos += 1;
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.pos += 1;
+                }
+            }
+            _ => return None,
+        }
+        let mut is_float = false;
+        if self.peek() == Some(b'.') {
+            is_float = true;
+            self.pos += 1;
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return None;
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            is_float = true;
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return None;
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        let s = std::str::from_utf8(&self.bytes[start..self.pos]).ok()?;
+        if !neg && !is_float {
+            if let Ok(u) = s.parse::<u64>() {
+                return Some(FlatJsonVal::Int(u));
+            }
+        }
+        let f = s.parse::<f64>().ok()?;
+        if !f.is_finite() {
+            return None;
+        }
+        Some(FlatJsonVal::Num(f))
+    }
+
+    fn parse_primitive_value(&mut self) -> Option<FlatJsonVal> {
+        self.skip_ws();
+        match self.peek()? {
+            b'"' => self.parse_string().map(FlatJsonVal::Str),
+            b'-' | b'0'..=b'9' => self.parse_number(),
+            b't' => {
+                if self.bytes.get(self.pos..self.pos + 4) == Some(b"true") {
+                    self.pos += 4;
+                    Some(FlatJsonVal::Bool(true))
+                } else {
+                    None
+                }
+            }
+            b'f' => {
+                if self.bytes.get(self.pos..self.pos + 5) == Some(b"false") {
+                    self.pos += 5;
+                    Some(FlatJsonVal::Bool(false))
+                } else {
+                    None
+                }
+            }
+            b'n' => {
+                if self.bytes.get(self.pos..self.pos + 4) == Some(b"null") {
+                    self.pos += 4;
+                    Some(FlatJsonVal::Null)
+                } else {
+                    None
+                }
+            }
+            // Reject nested objects `{` and arrays `[` as well as any invalid token.
+            _ => None,
+        }
+    }
+
+    fn parse_flat_object(&mut self) -> Option<Vec<(String, FlatJsonVal)>> {
+        self.skip_ws();
+        if self.peek() != Some(b'{') {
+            return None;
+        }
+        self.pos += 1;
+        let mut entries = Vec::new();
+        self.skip_ws();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            self.skip_ws();
+            return (self.pos == self.bytes.len()).then_some(entries);
+        }
+        loop {
+            self.skip_ws();
+            let key = self.parse_string()?;
+            self.skip_ws();
+            if self.peek() != Some(b':') {
+                return None;
+            }
+            self.pos += 1;
+            let val = self.parse_primitive_value()?;
+            entries.push((key, val));
+            self.skip_ws();
+            match self.peek()? {
+                b',' => {
+                    self.pos += 1;
+                }
+                b'}' => {
+                    self.pos += 1;
+                    break;
+                }
+                _ => return None,
+            }
+        }
+        self.skip_ws();
+        (self.pos == self.bytes.len()).then_some(entries)
+    }
 }
 
-/// Unsigned integer field of a flat JSON object.
+fn parse_flat_json_object(body: &str) -> Option<Vec<(String, FlatJsonVal)>> {
+    FlatJsonParser::new(body).parse_flat_object()
+}
+
+fn flat_get<'a>(entries: &'a [(String, FlatJsonVal)], key: &str) -> Option<&'a FlatJsonVal> {
+    entries.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v)
+}
+
+fn flat_str(entries: &[(String, FlatJsonVal)], key: &str) -> Option<String> {
+    match flat_get(entries, key) {
+        Some(FlatJsonVal::Str(s)) => Some(s.clone()),
+        _ => None,
+    }
+}
+
+fn flat_u64(entries: &[(String, FlatJsonVal)], key: &str) -> Option<u64> {
+    match flat_get(entries, key) {
+        Some(FlatJsonVal::Int(u)) => Some(*u),
+        _ => None,
+    }
+}
+
+fn flat_f64(entries: &[(String, FlatJsonVal)], key: &str) -> Option<f64> {
+    match flat_get(entries, key) {
+        Some(FlatJsonVal::Int(u)) => Some(*u as f64),
+        Some(FlatJsonVal::Num(f)) if f.is_finite() => Some(*f),
+        _ => None,
+    }
+}
+
+/// String field of a strict flat JSON object (handles standard escapes and `\uXXXX`).
+pub fn json_str(obj: &str, field: &str) -> Option<String> {
+    let entries = parse_flat_json_object(obj)?;
+    flat_str(&entries, field)
+}
+
+/// Unsigned integer field of a strict flat JSON object (rejects floats and trailing garbage).
 pub fn json_u64(obj: &str, field: &str) -> Option<u64> {
-    let pat = format!("\"{}\"", field);
-    let pos = obj.find(&pat)?;
-    let after = obj[pos + pat.len()..]
-        .trim_start()
-        .strip_prefix(':')?
-        .trim_start();
-    let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
-    digits.parse().ok()
+    let entries = parse_flat_json_object(obj)?;
+    flat_u64(&entries, field)
 }
 
-/// Number field of a flat JSON object.
+/// Finite number field of a strict flat JSON object.
 pub fn json_f64(obj: &str, field: &str) -> Option<f64> {
-    let pat = format!("\"{}\"", field);
-    let pos = obj.find(&pat)?;
-    let after = obj[pos + pat.len()..]
-        .trim_start()
-        .strip_prefix(':')?
-        .trim_start();
-    let num: String = after
-        .chars()
-        .take_while(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '+' | 'e' | 'E'))
-        .collect();
-    num.parse().ok()
+    let entries = parse_flat_json_object(obj)?;
+    flat_f64(&entries, field)
 }
 
 /// Parse one spool file body. `None` = malformed (the file is removed and acked as dropped).
 pub fn parse_line(body: &str) -> Option<ManzaiLine> {
-    let seq = json_u64(body, "seq")?;
-    let speaker = json_str(body, "speaker")?.trim().to_string();
-    let text = json_str(body, "text")?.trim().to_string();
-    if speaker.is_empty() || text.is_empty() || speaker.chars().count() > 20 {
+    let entries = parse_flat_json_object(body)?;
+    let seq = flat_u64(&entries, "seq")?;
+    if seq == 0 {
         return None;
     }
-    let kind = match json_str(body, "kind").as_deref() {
-        Some("mc") => LineKind::Mc,
-        Some("llm") | None => LineKind::Llm,
-        Some(_) => return None,
+    let speaker = flat_str(&entries, "speaker")?.trim().to_string();
+    let text = flat_str(&entries, "text")?.trim().to_string();
+    if speaker.is_empty()
+        || text.is_empty()
+        || speaker.chars().count() > 20
+        || text.chars().count() > MAX_SPOOL_TEXT_CHARS
+    {
+        return None;
+    }
+    let kind = match flat_get(&entries, "kind") {
+        None | Some(FlatJsonVal::Null) => LineKind::Llm,
+        Some(FlatJsonVal::Str(s)) if s == "mc" => LineKind::Mc,
+        Some(FlatJsonVal::Str(s)) if s == "llm" => LineKind::Llm,
+        _ => return None,
     };
     Some(ManzaiLine {
         seq,
-        round: json_u64(body, "round").unwrap_or(0),
+        round: flat_u64(&entries, "round").unwrap_or(0),
         speaker,
         text,
         kind,
-        brain: json_str(body, "brain").unwrap_or_default(),
-        topic: json_str(body, "topic").unwrap_or_default(),
-        role: json_str(body, "role").unwrap_or_default(),
-        model: json_str(body, "model").unwrap_or_default(),
-        spec: json_str(body, "spec").unwrap_or_default(),
-        machine: json_str(body, "machine").unwrap_or_default(),
-        tok_s: json_f64(body, "tok_s").filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.0),
+        brain: flat_str(&entries, "brain").unwrap_or_default(),
+        topic: flat_str(&entries, "topic").unwrap_or_default(),
+        role: flat_str(&entries, "role").unwrap_or_default(),
+        model: flat_str(&entries, "model").unwrap_or_default(),
+        spec: flat_str(&entries, "spec").unwrap_or_default(),
+        machine: flat_str(&entries, "machine").unwrap_or_default(),
+        tok_s: flat_f64(&entries, "tok_s")
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(0.0),
         en: if kind == LineKind::Llm {
-            json_str(body, "en").map(|t| t.trim().to_string()).unwrap_or_default()
+            flat_str(&entries, "en")
+                .map(|t| t.trim().to_string())
+                .unwrap_or_default()
         } else {
             String::new()
         },
         en_beep: if kind == LineKind::Llm {
-            json_str(body, "en_beep").map(|t| t.trim().to_string()).unwrap_or_default()
+            flat_str(&entries, "en_beep")
+                .map(|t| t.trim().to_string())
+                .unwrap_or_default()
         } else {
             String::new()
         },
         zh_start: if kind == LineKind::Llm {
-            json_f64(body, "zh_start").filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 1.0))
+            flat_f64(&entries, "zh_start")
+                .filter(|v| v.is_finite())
+                .map(|v| v.clamp(0.0, 1.0))
         } else {
             None
         },
         voice: if kind == LineKind::Llm {
             VoiceOverride::new(
-                json_f64(body, "voice_rate"),
-                json_f64(body, "voice_hz_scale"),
-                json_f64(body, "voice_breath_scale"),
+                flat_f64(&entries, "voice_rate"),
+                flat_f64(&entries, "voice_hz_scale"),
+                flat_f64(&entries, "voice_breath_scale"),
             )
         } else {
             None
@@ -405,6 +658,7 @@ impl ManzaiGate {
         };
         let mut v: Vec<PathBuf> = rd
             .flatten()
+            .filter(|e| e.file_type().ok().is_some_and(|ft| ft.is_file()))
             .map(|e| e.path())
             .filter(|p| p.extension().is_some_and(|x| x == "json"))
             .collect();
@@ -425,15 +679,38 @@ impl ManzaiGate {
         loop {
             let files = self.spool_files();
             let path = files.first()?.clone();
-            let body = fs::read_to_string(&path).unwrap_or_default();
-            let _ = fs::remove_file(&path);
+            let seq_from_name = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            let mut raw = Vec::new();
+            let read_res = fs::File::open(&path)
+                .and_then(|f| f.take(MAX_SPOOL_BYTES + 1).read_to_end(&mut raw));
+            if let Err(e) = fs::remove_file(&path) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    return None;
+                }
+            }
+            let body = match read_res {
+                Ok(_) if raw.len() as u64 > MAX_SPOOL_BYTES => {
+                    self.ack(seq_from_name, "dropped", "oversized_spool_file", 0, 0);
+                    continue;
+                }
+                Ok(_) => match String::from_utf8(raw) {
+                    Ok(s) => s,
+                    Err(_) => {
+                        self.ack(seq_from_name, "dropped", "invalid_spool_utf8", 0, 0);
+                        continue;
+                    }
+                },
+                Err(_) => {
+                    self.ack(seq_from_name, "dropped", "malformed_spool_file", 0, 0);
+                    continue;
+                }
+            };
             let Some(line) = parse_line(&body) else {
-                let seq = path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(0);
-                self.ack(seq, "dropped", "malformed_spool_file", 0, 0);
+                self.ack(seq_from_name, "dropped", "malformed_spool_file", 0, 0);
                 continue;
             };
             if !self.on {
@@ -770,5 +1047,97 @@ mod tests {
         std::fs::write(dir.join("manzai_speed"), "9").unwrap();
         assert_eq!(gate.talk_speed(), TALK_SPEED_MAX);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_line_rejects_seq_zero_floats_nested_objects_and_garbage() {
+        for bad in [
+            r#"{"seq":0,"speaker":"Mac","text":"hello"}"#,
+            r#"{"seq":12.5,"speaker":"Mac","text":"hello"}"#,
+            r#"{"seq":12abc,"speaker":"Mac","text":"hello"}"#,
+            r#"{"seq":1,"speaker":"Mac","text":"hello","extra":{"kind":"mc"},"kind":"llm"}"#,
+            r#"{"seq":1,"speaker":"Mac","text":"hello","tags":[1,2]}"#,
+            r#"not even json {"seq":1,"speaker":"Mac","text":"hello"}"#,
+            r#"{"seq":1,"speaker":"Mac","text":"hello"} trailing"#,
+        ] {
+            assert!(parse_line(bad).is_none(), "expected None for: {bad}");
+        }
+        let ok = parse_line(r#"{"seq":1,"speaker":"Mac","text":"hello\nworld","kind":"llm","tok_s":42.5}"#);
+        let line = ok.expect("valid flat JSON must parse");
+        assert_eq!(line.seq, 1);
+        assert_eq!(line.text, "hello\nworld");
+        assert!((line.tok_s - 42.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn oversized_and_invalid_utf8_spool_files_are_dropped_and_acked() {
+        let work = tmp_work("oversized");
+        let spool = work.join("manzai_spool");
+        fs::create_dir_all(&spool).unwrap();
+
+        // 1. Oversized (> 64 KiB) spool file
+        let big = format!(
+            "{{\"seq\":10,\"speaker\":\"Mac\",\"text\":\"{}\"}}",
+            "a".repeat((MAX_SPOOL_BYTES as usize) + 128)
+        );
+        fs::write(spool.join("0000000000000010.json"), big).unwrap();
+
+        // 2. Invalid UTF-8 spool file
+        fs::write(spool.join("0000000000000011.json"), [0xFF, 0xFE, 0xFD]).unwrap();
+
+        let mut g = ManzaiGate::new(&work);
+        assert!(g.take_next(Instant::now()).is_none());
+        assert!(fs::read_dir(&spool).unwrap().next().is_none());
+
+        let ack = fs::read_to_string(work.join("manzai_ack.jsonl")).unwrap();
+        assert!(ack.contains("\"seq\":10,\"status\":\"dropped\",\"reason\":\"oversized_spool_file\""));
+        assert!(ack.contains("\"seq\":11,\"status\":\"dropped\",\"reason\":\"invalid_spool_utf8\""));
+        let _ = fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn r2_mg2_and_mg4_flat_json_parser_is_linear_and_bounds_text_chars() {
+        // Text at exact MAX_SPOOL_TEXT_CHARS succeeds; +1 char is rejected.
+        let at_limit = format!(
+            "{{\"seq\":1,\"speaker\":\"Mac\",\"text\":\"{}\"}}",
+            "あ".repeat(MAX_SPOOL_TEXT_CHARS)
+        );
+        let parsed = parse_line(&at_limit).expect("text at MAX_SPOOL_TEXT_CHARS must parse");
+        assert_eq!(parsed.text.chars().count(), MAX_SPOOL_TEXT_CHARS);
+
+        let over_limit = format!(
+            "{{\"seq\":2,\"speaker\":\"Mac\",\"text\":\"{}\"}}",
+            "あ".repeat(MAX_SPOOL_TEXT_CHARS + 1)
+        );
+        assert!(parse_line(&over_limit).is_none(), "text > MAX_SPOOL_TEXT_CHARS must be rejected");
+
+        // Linear-time parse_flat_json_object on ~60 KiB Japanese string (previously ~1s+ O(N^2)).
+        let huge_jp = format!(
+            "{{\"seq\":3,\"speaker\":\"Mac\",\"text\":\"{}\"}}",
+            "あ".repeat(20_000)
+        );
+        let t0 = Instant::now();
+        let entries = parse_flat_json_object(&huge_jp).expect("60 KiB flat JSON must parse");
+        assert!(t0.elapsed() < Duration::from_millis(250), "parse_flat_json_object too slow: {:?}", t0.elapsed());
+        assert_eq!(flat_str(&entries, "text").unwrap().chars().count(), 20_000);
+    }
+
+    #[test]
+    fn r2_mg3_directory_named_json_in_spool_does_not_spin_or_flood_ack() {
+        let work = tmp_work("dir_entry");
+        let spool = work.join("manzai_spool");
+        fs::create_dir_all(spool.join("0000000000000001.json")).unwrap();
+        // Also place a valid file after the directory to confirm it is still consumed cleanly.
+        fs::write(
+            spool.join("0000000000000002.json"),
+            r#"{"seq":2,"speaker":"Mac","text":"こんにちは"}"#,
+        )
+        .unwrap();
+
+        let mut g = ManzaiGate::new(&work);
+        let line = g.take_next(Instant::now()).expect("valid file after .json dir must be taken");
+        assert_eq!(line.seq, 2);
+        assert!(!work.join("manzai_ack.jsonl").exists(), "directory entry must not flood ack");
+        let _ = fs::remove_dir_all(&work);
     }
 }

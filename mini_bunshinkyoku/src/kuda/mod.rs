@@ -295,6 +295,8 @@ pub fn mouth_spans(events: &[MoraEvent], trim_ms: u32) -> Vec<MouthSpan> {
     out
 }
 
+pub const MAX_MORA_COUNT: usize = 512;
+
 pub fn synth_utterance_timed(
     spoken_kana: &str,
     opts: &KudaOptions,
@@ -306,6 +308,9 @@ pub fn synth_utterance_timed(
         .collect();
     if check_moras.is_empty() {
         return Err("empty_phonetic_moras".to_string());
+    }
+    if check_moras.len() > MAX_MORA_COUNT {
+        return Err("utterance_too_long".to_string());
     }
 
     let out = synth_kuda(spoken_kana, opts);
@@ -333,11 +338,9 @@ pub fn synth_utterance_timed(
         let mut matched_this_target = false;
         if needle.len() <= spoken_events.len() {
             for i in 0..=(spoken_events.len() - needle.len()) {
-                let ok = (0..needle.len())
-                    .all(|j| mora_matches(&spoken_events[i + j].raw, &needle[j]));
-                if ok {
+                if let Some(end) = match_beep_span(&spoken_events, i, &needle) {
                     let s_ms = ((spoken_events[i].a * 1000.0).floor() as i64 - 18).max(0) as u32;
-                    let e_ms = ((spoken_events[i + needle.len() - 1].e * 1000.0).ceil() as i64 + 28)
+                    let e_ms = ((spoken_events[end].e * 1000.0).ceil() as i64 + 28)
                         .max((s_ms as i64) + 1) as u32;
                     beep_ranges.push((s_ms, e_ms));
                     matched_this_target = true;
@@ -383,21 +386,102 @@ pub fn synth_utterance_timed(
     })
 }
 
+fn is_bare_vowel(d: &text::DecodedMora) -> bool {
+    d.kind == MoraKind::Cv && d.c == text::Consonant::None && d.v.is_some() && !d.pal
+}
+
+fn vowel_continues_prev(prev: Option<text::Vowel>, cur: Option<text::Vowel>) -> bool {
+    match (prev, cur) {
+        (Some(a), Some(b)) if a == b => true,
+        (Some(text::Vowel::O), Some(text::Vowel::U))
+        | (Some(text::Vowel::E), Some(text::Vowel::I)) => true,
+        _ => false,
+    }
+}
+
+/// Match `needle` against `spoken_events` starting at `start`, returning the inclusive end index
+/// in `spoken_events`. When a needle mora is `Long` (or a bare vowel continuing the preceding
+/// mora's vowel) or `Q`, allow consuming 1 or more consecutive elongated `Long`/continuing-vowel
+/// (or `Q`) spoken events so elongated BEEP words (`すじをとーーす`, `すじをとおおす`) splice
+/// across the entire elongated span.
+fn match_beep_span(
+    spoken_events: &[&MoraEvent],
+    start: usize,
+    needle: &[String],
+) -> Option<usize> {
+    if needle.is_empty() {
+        return None;
+    }
+    let mut si = start;
+    let mut prev_needle_vowel: Option<text::Vowel> = None;
+    let mut prev_spoken_vowel: Option<text::Vowel> = None;
+    for nj in needle {
+        if si >= spoken_events.len() {
+            return None;
+        }
+        let spoken_raw = &spoken_events[si].raw;
+        if !mora_matches(spoken_raw, nj) {
+            return None;
+        }
+        let dt = text::decode_mora(nj);
+        let ds = text::decode_mora(spoken_raw);
+        let needle_is_long =
+            dt.kind == MoraKind::Long || (is_bare_vowel(&dt) && vowel_continues_prev(prev_needle_vowel, dt.v));
+        let needle_is_q = dt.kind == MoraKind::Q;
+
+        if !(ds.kind == MoraKind::Long
+            || (is_bare_vowel(&ds) && vowel_continues_prev(prev_spoken_vowel, ds.v)))
+        {
+            prev_spoken_vowel = match ds.kind {
+                MoraKind::Q | MoraKind::N => None,
+                _ => ds.v,
+            };
+        }
+        si += 1;
+
+        if needle_is_long {
+            while si < spoken_events.len() {
+                let next_ds = text::decode_mora(&spoken_events[si].raw);
+                if next_ds.kind == MoraKind::Long
+                    || (is_bare_vowel(&next_ds) && vowel_continues_prev(prev_spoken_vowel, next_ds.v))
+                {
+                    si += 1;
+                } else {
+                    break;
+                }
+            }
+        } else if needle_is_q {
+            while si < spoken_events.len()
+                && text::decode_mora(&spoken_events[si].raw).kind == MoraKind::Q
+            {
+                si += 1;
+            }
+        }
+
+        if !needle_is_long {
+            prev_needle_vowel = match dt.kind {
+                MoraKind::Q | MoraKind::N => None,
+                _ => dt.v,
+            };
+        }
+    }
+    Some(si - 1)
+}
+
 fn mora_matches(spoken: &str, target: &str) -> bool {
     if spoken == target {
         return true;
     }
-    matches!(
-        (spoken, target),
-        ("ワ", "ハ")
-            | ("ハ", "ワ")
-            | ("ー", "ウ")
-            | ("ウ", "ー")
-            | ("ー", "イ")
-            | ("イ", "ー")
-            | ("ー", "オ")
-            | ("オ", "ー")
-    )
+    if matches!((spoken, target), ("ワ", "ハ") | ("ハ", "ワ")) {
+        return true;
+    }
+    let ds = text::decode_mora(spoken);
+    let dt = text::decode_mora(target);
+    if ds.kind == dt.kind && ds.c == dt.c && ds.v == dt.v && ds.pal == dt.pal {
+        return true;
+    }
+    (ds.kind == MoraKind::Long && is_bare_vowel(&dt))
+        || (dt.kind == MoraKind::Long && is_bare_vowel(&ds))
 }
 
 fn split_top_level_json_objects(raw: &str) -> Vec<(String, String)> {
@@ -868,11 +952,6 @@ mod tests {
         assert!(!t.mora_starts_ms.is_empty());
         assert!(t.mora_starts_ms.windows(2).all(|w| w[0] <= w[1]));
         assert!(t.mora_starts_ms.iter().all(|&ms| ms < total_ms));
-        let plan = crate::flash::plan_flash("きっちり、すじを、とおすのだ！", text, &t.mora_starts_ms, total_ms);
-        assert_eq!(plan.len(), 3);
-        assert_eq!(plan[0].start_ms, t.mora_starts_ms[0]);
-        assert!(plan.windows(2).all(|w| w[0].start_ms <= w[1].start_ms));
-        assert!(plan[2].start_ms > plan[1].start_ms);
     }
 
     #[test]
@@ -1067,5 +1146,14 @@ mod tests {
             u32::from(guest_peak) * 3 > u32::from(host_peak),
             "デ量 peak {guest_peak} is far below ロボアンカ {host_peak}"
         );
+    }
+
+    #[test]
+    fn r2_mg4_synth_utterance_timed_rejects_excessive_mora_count() {
+        let too_long = "あ".repeat(MAX_MORA_COUNT + 1);
+        match synth_utterance_timed(&too_long, &KudaOptions::default(), &[]) {
+            Err(err) => assert_eq!(err, "utterance_too_long"),
+            Ok(_) => panic!("moras > MAX_MORA_COUNT must fail fast"),
+        }
     }
 }

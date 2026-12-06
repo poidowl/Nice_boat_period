@@ -134,6 +134,7 @@ fn parse_host_port(host_port: &str, default_port: u16) -> Result<(String, u16), 
         (host_port, default_port)
     };
     if host.is_empty()
+        || host.starts_with('-')
         || !host
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))

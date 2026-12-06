@@ -115,10 +115,25 @@ fn generate_same_len_dummy(real_key: &str) -> String {
         let idx = (state.wrapping_mul(0x2545_f491_4f6c_dd1d) as usize) % ALPHABET.len();
         out.push(ALPHABET[idx]);
     }
-    if out == real_key.as_bytes() {
+    if !out.is_empty() && out == real_key.as_bytes() {
         out[0] = if out[0] == b'X' { b'Y' } else { b'X' };
     }
     String::from_utf8(out).expect("ASCII dummy key")
+}
+
+pub fn openssl_s_client_args(endpoint: &RtmpEndpoint) -> Vec<String> {
+    let connect_arg = format!("{}:{}", endpoint.host, endpoint.port);
+    vec![
+        "s_client".to_string(),
+        "-quiet".to_string(),
+        "-verify_return_error".to_string(),
+        "-verify_hostname".to_string(),
+        endpoint.host.clone(),
+        "-servername".to_string(),
+        endpoint.host.clone(),
+        "-connect".to_string(),
+        connect_arg,
+    ]
 }
 
 fn run_openssl_upstream(
@@ -127,16 +142,9 @@ fn run_openssl_upstream(
     dummy: &[u8],
     stop_flag: &AtomicBool,
 ) {
-    let connect_arg = format!("{}:{}", endpoint.host, endpoint.port);
+    let args = openssl_s_client_args(endpoint);
     let Ok(mut child) = Command::new("openssl")
-        .args([
-            "s_client",
-            "-quiet",
-            "-servername",
-            &endpoint.host,
-            "-connect",
-            &connect_arg,
-        ])
+        .args(&args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -471,5 +479,29 @@ mod tests {
             t0.elapsed()
         );
         let _ = srv.join();
+    }
+
+    #[test]
+    fn openssl_s_client_args_enforces_tls_cert_and_hostname_verification() {
+        let ep = RtmpEndpoint {
+            tls: true,
+            host: "a.rtmps.youtube.com".into(),
+            port: 443,
+            app: "live2".into(),
+            key: "secret-stream-key".into(),
+        };
+        let args = openssl_s_client_args(&ep);
+        assert!(args.contains(&"-verify_return_error".to_string()));
+        let vh_pos = args
+            .iter()
+            .position(|a| a == "-verify_hostname")
+            .expect("missing -verify_hostname");
+        assert_eq!(args.get(vh_pos + 1).map(String::as_str), Some("a.rtmps.youtube.com"));
+        let sni_pos = args
+            .iter()
+            .position(|a| a == "-servername")
+            .expect("missing -servername");
+        assert_eq!(args.get(sni_pos + 1).map(String::as_str), Some("a.rtmps.youtube.com"));
+        assert!(!args.iter().any(|a| a.contains("secret-stream-key")));
     }
 }

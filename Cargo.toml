@@ -1,7 +1,0 @@
-[package]
-name = "nice_boat_period"
-version = "0.1.0"
-edition = "2021"
-description = "Zero-dependency Rust live broadcast safety switcher & TTS/beep gatekeeper (LIVE / BEEP / NICE_BOAT)"
-
-[dependencies]

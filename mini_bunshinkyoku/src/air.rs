@@ -19,9 +19,7 @@ use crate::fuse::AirState;
 use crate::kuda::MouthSpan;
 use crate::obs_import::RtmpEndpoint;
 use crate::rtmp_relay::LocalRtmpRelay;
-use crate::stage::{
-    SceneCue, StageWorld, SubtitleOverlay, FPS, FRAME_BYTES, HEIGHT, OTHER_LINE_BRAIN, WIDTH,
-};
+use crate::stage::{StageWorld, SubtitleOverlay, FPS, FRAME_BYTES, HEIGHT, WIDTH};
 
 pub const SAMPLES_PER_FRAME: usize = (SAMPLE_RATE / FPS) as usize; // 800 samples @ 24 kHz / 30 fps
 const FFMPEG_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
@@ -96,35 +94,12 @@ pub struct Utterance {
     pub samples: Vec<i16>,
     pub overlay: Option<Arc<SubtitleOverlay>>,
     pub flash: Vec<FlashFrame>,
-    /// English flash subtitle cards for the top centre of the screen (empty = none). Same clock as `flash`.
-    pub en_flash: Vec<FlashFrame>,
-    pub cue: SceneCue,
-    pub brain: String,
     pub post_pad_frames: u32,
     /// Mora mouth shapes on the `samples` timeline (empty = volume-driven mouth).
     pub mouth: Arc<Vec<MouthSpan>>,
-    /// On-air script identity (shelf:<id>, llm:<batch>, or empty). A change advances
-    /// Rust ぬくみ's outfit when the clip starts playing.
-    pub script_id: String,
-    /// Sample index at which the panda appears (Chinese line + gong); None = no panda.
-    pub fx_panda_sample: Option<usize>,
 }
 
 impl Utterance {
-    /// True when the panda cue falls inside `[from, to)` (one frame's worth of samples).
-    pub fn panda_cue_in(&self, from: usize, to: usize) -> bool {
-        matches!(self.fx_panda_sample, Some(s) if s >= from && s < to)
-    }
-
-    /// English flash card to show at `cursor`: the latest one that has started (it stays up to the end of the clip).
-    pub fn en_overlay_at(&self, cursor: usize) -> Option<Arc<SubtitleOverlay>> {
-        self.en_flash
-            .iter()
-            .take_while(|f| f.start_sample <= cursor)
-            .last()
-            .map(|f| Arc::clone(&f.overlay))
-    }
-
     /// Subtitle card to show at `cursor`: the latest flash frame that has started, else the static overlay.
     pub fn overlay_at(&self, cursor: usize) -> Option<Arc<SubtitleOverlay>> {
         if self.flash.is_empty() {
@@ -221,11 +196,19 @@ pub struct AirEngine {
     relay: Option<LocalRtmpRelay>,
     relay_extra: Option<LocalRtmpRelay>,
     fifo_path: PathBuf,
-    _browser_src_guard: crate::browser_src::BrowserSrcGuard,
 }
 
 impl AirEngine {
     pub fn spawn(target: AirTarget, sw_encode: bool, realtime: bool) -> Result<Self, String> {
+        Self::spawn_with_canvas(target, sw_encode, realtime, None)
+    }
+
+    pub fn spawn_with_canvas(
+        target: AirTarget,
+        sw_encode: bool,
+        realtime: bool,
+        canvas_path: Option<PathBuf>,
+    ) -> Result<Self, String> {
         let seq = NEXT_FIFO_SEQ.fetch_add(1, Ordering::Relaxed);
         let fifo_path = PathBuf::from(format!(
             "/tmp/mini_bunshinkyoku_{}_{}.pcm",
@@ -411,38 +394,20 @@ impl AirEngine {
         let mixer_worker = thread::spawn(move || {
             let mut pcm_chunk = vec![0i16; SAMPLES_PER_FRAME];
             let mut frame_idx = 0u64;
-            let mut stage_world = StageWorld::new();
-            stage_world.enable_rust_nukumi();
+            let mut stage_world = canvas_path
+                .map(StageWorld::with_canvas_path)
+                .unwrap_or_else(StageWorld::new);
             let start_clock = Instant::now();
 
             loop {
                 let mut lip_now: Option<(Arc<Vec<MouthSpan>>, u32)> = None;
-                let mut panda_now = false;
-                let mut en_now: Option<Arc<SubtitleOverlay>> = None;
-                let mut starting_script = String::new();
-                let (state, speaker, mouth, cue, overlay, brain, should_stop) = {
+                let (state, speaker, mouth, overlay, should_stop) = {
                     let mut st = shared_bg.lock().unwrap();
                     if st.stop_stream {
-                        (
-                            st.mode,
-                            String::new(),
-                            0.0,
-                            SceneCue::default(),
-                            None,
-                            String::new(),
-                            true,
-                        )
+                        (st.mode, String::new(), 0.0, None, true)
                     } else if st.mode == AirState::NiceBoat {
                         pcm_chunk.fill(0);
-                        (
-                            AirState::NiceBoat,
-                            String::new(),
-                            0.0,
-                            SceneCue::default(),
-                            None,
-                            String::new(),
-                            false,
-                        )
+                        (AirState::NiceBoat, String::new(), 0.0, None, false)
                     } else {
                         if st.current.is_none() {
                             if let Some(next_utt) = st.queue.pop_front() {
@@ -455,7 +420,6 @@ impl AirEngine {
                                     st.aired_events
                                         .push_back((next_utt.air_id, ts_ms, motion_now));
                                 }
-                                starting_script = next_utt.script_id.clone();
                                 let pad = next_utt.post_pad_frames;
                                 st.current = Some(ActiveClip {
                                     utt: next_utt,
@@ -475,7 +439,6 @@ impl AirEngine {
                                     &active.utt.samples[active.sample_cursor..end],
                                 );
                                 active.sample_cursor = end;
-                                panda_now = active.utt.panda_cue_in(frame_cursor, end);
                             } else if active.pad_left > 0 {
                                 active.pad_left -= 1;
                             }
@@ -483,15 +446,12 @@ impl AirEngine {
                             if frame_cursor < active.utt.samples.len() {
                                 let t_ms = (frame_cursor as u64 * 1000 / SAMPLE_RATE as u64) as u32;
                                 lip_now = Some((Arc::clone(&active.utt.mouth), t_ms));
-                                en_now = active.utt.en_overlay_at(frame_cursor);
                             }
                             let out_tup = (
                                 active.utt.state,
                                 active.utt.speaker.clone(),
                                 m,
-                                active.utt.cue.clone(),
                                 active.utt.overlay_at(frame_cursor),
-                                active.utt.brain.clone(),
                                 false,
                             );
                             if active.sample_cursor >= active.utt.samples.len()
@@ -502,15 +462,7 @@ impl AirEngine {
                             out_tup
                         } else {
                             pcm_chunk.fill(0);
-                            (
-                                AirState::Live,
-                                String::from("ぬくみ"),
-                                0.0,
-                                SceneCue::default(),
-                                None,
-                                OTHER_LINE_BRAIN.to_string(),
-                                false,
-                            )
+                            (AirState::Live, String::new(), 0.0, None, false)
                         }
                     }
                 };
@@ -519,38 +471,16 @@ impl AirEngine {
                     break;
                 }
 
-                if !starting_script.is_empty() {
-                    stage_world.note_script(&starting_script);
-                }
-
                 let mut frame_buf = vec![0u8; FRAME_BYTES];
                 stage_world.set_lip(lip_now);
-                if panda_now {
-                    stage_world.trigger_panda();
-                }
-                let render_t0 = Instant::now();
                 stage_world.step_and_render(
                     &mut frame_buf,
                     state,
                     frame_idx,
                     &speaker,
                     mouth,
-                    &cue,
                     overlay.as_deref(),
-                    &brain,
                 );
-                if state != AirState::NiceBoat {
-                    if let Some(en) = en_now.as_deref() {
-                        crate::stage::draw_en_flash(&mut frame_buf, en);
-                    }
-                }
-                let render_dt = render_t0.elapsed();
-                crate::m1_meter::note_render(render_dt);
-                crate::browser_src::note_frame_render(render_dt);
-                if crate::stage::left_status_on() {
-                    crate::interview_status::draw(&mut frame_buf);
-                }
-                crate::m1_meter::draw(&mut frame_buf, frame_idx);
                 if frame_idx % 8 == 0 {
                     if let Ok(mut st) = shared_bg.lock() {
                         st.last_motion_pct = stage_world.last_motion_pct;
@@ -587,7 +517,6 @@ impl AirEngine {
             relay,
             relay_extra,
             fifo_path,
-            _browser_src_guard: crate::browser_src::BrowserSrcGuard,
         })
     }
 
@@ -710,7 +639,6 @@ impl AirEngine {
         if let Some(r) = self.relay_extra.take() {
             r.shutdown();
         }
-        crate::browser_src::shutdown();
         let _ = std::fs::remove_file(&self.fifo_path);
     }
 }
@@ -795,7 +723,6 @@ mod tests {
             speaker: String::new(),
             samples: vec![0; 10_000],
             overlay: None,
-            en_flash: Vec::new(),
             flash: vec![
                 FlashFrame {
                     start_sample: 2_000,
@@ -806,12 +733,8 @@ mod tests {
                     overlay: card(2),
                 },
             ],
-            cue: SceneCue::default(),
-            brain: String::new(),
             post_pad_frames: 0,
-            fx_panda_sample: None,
             mouth: Arc::new(Vec::new()),
-            script_id: String::new(),
         };
         assert!(utt.overlay_at(0).is_none());
         assert_eq!(utt.overlay_at(2_000).unwrap().rgb[0], 1);
@@ -827,14 +750,9 @@ mod tests {
             speaker: String::new(),
             samples: Vec::new(),
             overlay: Some(card(7)),
-            en_flash: Vec::new(),
             flash: Vec::new(),
-            cue: SceneCue::default(),
-            brain: String::new(),
             post_pad_frames: 0,
-            fx_panda_sample: None,
             mouth: Arc::new(Vec::new()),
-            script_id: String::new(),
         };
         assert_eq!(utt.overlay_at(123).unwrap().rgb[0], 7);
     }
@@ -909,12 +827,66 @@ mod tests {
         assert!(dbg.contains("REDACTED"));
     }
 
-    fn free_local_port() -> u16 {
-        std::net::TcpListener::bind(("127.0.0.1", 0))
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port()
+    /// Serialize ffmpeg-spawning tests in this module so 2-core debug runs do not starve
+    /// real-time libx264 encoding or fake RTMP ingest startup.
+    static FFMPEG_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn lock_ffmpeg_tests() -> std::sync::MutexGuard<'static, ()> {
+        FFMPEG_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn free_local_port_pair() -> (u16, u16) {
+        let l1 = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let l2 = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        (l1.local_addr().unwrap().port(), l2.local_addr().unwrap().port())
+    }
+
+    /// Passively wait until a child process (e.g. `ffmpeg -listen 1`) has bound and entered
+    /// `TCP_LISTEN` on `port`. Never probes with `TcpStream::connect`, because `ffmpeg -listen 1`
+    /// accepts only a single connection and exits on EOF.
+    fn wait_until_tcp_listening(port: u16, child: &mut Child, timeout: Duration) {
+        #[cfg(target_os = "linux")]
+        {
+            let suffix = format!(":{:04X}", port);
+            let deadline = Instant::now() + timeout;
+            while Instant::now() < deadline {
+                if let Ok(Some(status)) = child.try_wait() {
+                    panic!(
+                        "fake RTMP ingest exited early before listening on {}: {}",
+                        port, status
+                    );
+                }
+                if let Ok(table) = std::fs::read_to_string("/proc/net/tcp") {
+                    let listening = table.lines().skip(1).any(|line| {
+                        let mut cols = line.split_whitespace();
+                        let _sl = cols.next();
+                        let local = cols.next().unwrap_or("");
+                        let _rem = cols.next();
+                        let state = cols.next().unwrap_or("");
+                        local.ends_with(&suffix) && state == "0A"
+                    });
+                    if listening {
+                        return;
+                    }
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            panic!(
+                "fake RTMP ingest did not enter TCP_LISTEN on port {} within {:?}",
+                port, timeout
+            );
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = timeout;
+            thread::sleep(Duration::from_millis(1200));
+            if let Ok(Some(status)) = child.try_wait() {
+                panic!(
+                    "fake RTMP ingest exited early before listening on {}: {}",
+                    port, status
+                );
+            }
+        }
     }
 
     fn process_args(pid: u32) -> String {
@@ -933,14 +905,15 @@ mod tests {
             eprintln!("skipped: ffmpeg not found");
             return;
         };
-        let (p_port, x_port) = (free_local_port(), free_local_port());
+        let _ffmpeg_guard = lock_ffmpeg_tests();
+        let (p_port, x_port) = free_local_port_pair();
         let p_out = temp_mp4_path("dual_primary").with_extension("flv");
         let x_out = temp_mp4_path("dual_x").with_extension("flv");
         let listen = |port: u16, out: &Path| {
             Command::new(&ffmpeg_bin)
                 .args(["-y", "-loglevel", "error", "-analyzeduration", "1000000", "-listen", "1", "-i"])
                 .arg(format!("rtmp://127.0.0.1:{}/live2/ingest", port))
-                .args(["-c", "copy", "-f", "flv"])
+                .args(["-c", "copy", "-flush_packets", "1", "-f", "flv"])
                 .arg(out)
                 .stdin(Stdio::null())
                 .spawn()
@@ -948,7 +921,8 @@ mod tests {
         };
         let mut p_srv = listen(p_port, &p_out);
         let mut x_srv = listen(x_port, &x_out);
-        thread::sleep(Duration::from_millis(600));
+        wait_until_tcp_listening(p_port, &mut p_srv, Duration::from_secs(5));
+        wait_until_tcp_listening(x_port, &mut x_srv, Duration::from_secs(5));
 
         let target = AirTarget::ZeroKeyRtmpTee {
             primary: fake_endpoint(false, "127.0.0.1", p_port, "live2", FAKE_YT_KEY),
@@ -959,11 +933,19 @@ mod tests {
         assert!(args.contains("-f tee"), "{}", args);
         assert!(!args.contains(FAKE_YT_KEY) && !args.contains(FAKE_X_KEY), "key leaked in ps: {}", args);
 
-        // The fake ingests analyze ~1 s of stream before they start writing their file.
-        thread::sleep(Duration::from_millis(4500));
-        let x_size_before = std::fs::metadata(&x_out).map(|m| m.len()).unwrap_or(0);
+        // The fake ingests analyze ~1 s of stream before they start writing their file;
+        // poll with a bounded timeout so debug builds under load do not race a fixed sleep.
+        let waited_init = Instant::now();
+        let mut x_size_before = 0u64;
+        let mut p_size_mid = 0u64;
+        while (x_size_before == 0 || p_size_mid == 0)
+            && waited_init.elapsed() < Duration::from_secs(15)
+        {
+            thread::sleep(Duration::from_millis(200));
+            x_size_before = std::fs::metadata(&x_out).map(|m| m.len()).unwrap_or(0);
+            p_size_mid = std::fs::metadata(&p_out).map(|m| m.len()).unwrap_or(0);
+        }
         assert!(x_size_before > 0, "X ingest never received data");
-        let p_size_mid = std::fs::metadata(&p_out).map(|m| m.len()).unwrap_or(0);
         assert!(p_size_mid > 0, "primary ingest never received data");
 
         let _ = x_srv.kill();
@@ -994,17 +976,18 @@ mod tests {
             eprintln!("skipped: ffmpeg not found");
             return;
         };
-        let (p_port, x_port) = (free_local_port(), free_local_port()); // nothing ever listens on x_port
+        let _ffmpeg_guard = lock_ffmpeg_tests();
+        let (p_port, x_port) = free_local_port_pair(); // nothing ever listens on x_port
         let p_out = temp_mp4_path("dual_down_primary").with_extension("flv");
         let mut p_srv = Command::new(&ffmpeg_bin)
             .args(["-y", "-loglevel", "error", "-analyzeduration", "1000000", "-listen", "1", "-i"])
             .arg(format!("rtmp://127.0.0.1:{}/live2/ingest", p_port))
-            .args(["-c", "copy", "-f", "flv"])
+            .args(["-c", "copy", "-flush_packets", "1", "-f", "flv"])
             .arg(&p_out)
             .stdin(Stdio::null())
             .spawn()
             .unwrap();
-        thread::sleep(Duration::from_millis(600));
+        wait_until_tcp_listening(p_port, &mut p_srv, Duration::from_secs(5));
 
         let target = AirTarget::ZeroKeyRtmpTee {
             primary: fake_endpoint(false, "127.0.0.1", p_port, "live2", FAKE_YT_KEY),
@@ -1032,6 +1015,7 @@ mod tests {
             eprintln!("skipped: ffmpeg not found");
             return;
         }
+        let _ffmpeg_guard = lock_ffmpeg_tests();
         let out = temp_mp4_path("dead_ffmpeg");
         let mut engine = AirEngine::spawn(AirTarget::LocalMp4(out.clone()), true, false).unwrap();
 
@@ -1062,6 +1046,7 @@ mod tests {
             eprintln!("skipped: ffmpeg not found");
             return;
         }
+        let _ffmpeg_guard = lock_ffmpeg_tests();
         let out = temp_mp4_path("normal_mp4");
         let engine = AirEngine::spawn(AirTarget::LocalMp4(out.clone()), true, false).unwrap();
         thread::sleep(Duration::from_millis(400));

@@ -1,344 +1,51 @@
-//! Procedural RGB24 stage director & physical-spring character engine (`1280x720 @ 30fps`).
+//! Safe blank `1280x720 @ 30fps` RGB24 broadcast canvas + Rust-fixed checkpoint overlays.
 //!
-//! Overturns static 2D avatar conventions with zero external image assets:
-//! 1. **デザイン (Gene DNA)**: Any guest speaker or prop keyword deterministically incarnates from a
-//!    compact geometric/glyph genome (`ActorGene` + `PropKind`) paired with procedural KUDA vocal DNA.
-//! 2. **投入 (Dynamic Blocking)**: Eliminates frozen side-by-side statues — active speaker steps into
-//!    the spotlight (`1.12x`), silent partner steps back (`0.88x`), and 3rd-party/guest characters
-//!    slide onto stage from the wing when speaking and exit smoothly when done.
-//! 3. **芝居 (Waveform & Emotion Physics)**: Replaces mouth-only flaps with physical spring postures
-//!    (`Calm`, `RageBeep`, `ColdData` laser HUD + numeric readout, `SleepySink` gravity squash + `Zzz`,
-//!    `HypeJump` bounce) and 4 switchable atmospheres (`Kotatsu`, `Cyber`, `Ninkyo`, `Breeze`).
-//! 4. **視覚テレメトリ**: Computes real frame-to-frame pixel motion (`last_motion_pct`) so text-only `デ量`
-//!    can audit visual liveness and steer stage themes in closed loop.
+//! * Hot-reloads `<work>/canvas.json` (whitelisted primitives only: `bg`, `rect`, `circle`,
+//!   `ellipse`, `line`; `<= 64 KiB`, `<= 256` shapes; optional `role` + `mouth_scale` lip-sync).
+//! * Falls back cleanly to a solid standby canvas (`STANDBY_BG`) when `canvas.json` is missing,
+//!   empty, oversized, or malformed — never panics and never executes external code.
+//! * Always draws Rust-fixed, un-overridable checkpoint overlays AFTER the canvas:
+//!   - Top-left `LIVE` / `BEEP` status badge
+//!   - Bottom subtitle card (`SubtitleOverlay` black-keyed P6 PPM from `render_sub_pgm.py`)
+//!   - Full-screen `AirState::NiceBoat` evacuation screen covering 100% of the frame.
 
-use std::collections::VecDeque;
+use std::fs;
+use std::io::Read;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
+use std::time::SystemTime;
 
 use crate::fuse::AirState;
 use crate::kuda::MouthSpan;
-use crate::rust_nukumi::{self, LipInput, RustNukumi};
-use crate::selfportrait::Who;
+use crate::roles::{role_of, Role};
 
 pub const WIDTH: usize = 1280;
 pub const HEIGHT: usize = 720;
 pub const FPS: u32 = 30;
 pub const FRAME_BYTES: usize = WIDTH * HEIGHT * 3;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StageTheme {
-    Kotatsu,
-    Cyber,
-    Ninkyo,
-    Breeze,
-}
+/// Contract limits from `PROJECT.md` § Interface Contracts #2.
+pub const MAX_CANVAS_BYTES: usize = 65_536; // 64 KiB
+pub const MAX_SHAPES: usize = 256;
+pub const STANDBY_BG: [u8; 3] = [18, 24, 38];
 
-impl StageTheme {
-    pub fn from_tag(s: &str) -> Self {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "cyber" | "data" => Self::Cyber,
-            "ninkyo" | "crimson" => Self::Ninkyo,
-            "breeze" | "night" | "dawn" => Self::Breeze,
-            _ => Self::Kotatsu,
-        }
-    }
+/// Throttle filesystem metadata polls to ~5 Hz (every 6 frames @ 30 fps = 200 ms).
+const CANVAS_POLL_INTERVAL_FRAMES: u64 = 6;
+const MAX_JSON_DEPTH: usize = 16;
+const MAX_COORD: f64 = 100_000.0;
+const MAX_RADIUS: i32 = 4096;
+const MAX_LINE_THICKNESS: i32 = 32;
 
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Kotatsu => "kotatsu",
-            Self::Cyber => "cyber",
-            Self::Ninkyo => "ninkyo",
-            Self::Breeze => "breeze",
-        }
+static DEFAULT_CANVAS_PATH: RwLock<Option<PathBuf>> = RwLock::new(None);
+
+/// Configure the default `<work>/canvas.json` path used by [`StageWorld::new`].
+pub fn set_canvas_path(path: PathBuf) {
+    if let Ok(mut slot) = DEFAULT_CANVAS_PATH.write() {
+        *slot = Some(path);
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ActingMood {
-    Calm,
-    RageBeep,
-    ColdData,
-    SleepySink,
-    HypeJump,
-}
-
-impl ActingMood {
-    pub fn from_tag(s: &str) -> Option<Self> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "calm" => Some(Self::Calm),
-            "rage" | "beep" => Some(Self::RageBeep),
-            "data" | "cold" => Some(Self::ColdData),
-            "sleepy" | "sink" => Some(Self::SleepySink),
-            "hype" | "jump" => Some(Self::HypeJump),
-            _ => None,
-        }
-    }
-
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Calm => "calm",
-            Self::RageBeep => "rage",
-            Self::ColdData => "data",
-            Self::SleepySink => "sleepy",
-            Self::HypeJump => "hype",
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PropKind {
-    None,
-    Pudding,
-    Stove,
-    Oden,
-    Tea,
-    WattMeter,
-}
-
-impl PropKind {
-    pub fn from_tag(s: &str) -> Option<Self> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "pudding" => Some(Self::Pudding),
-            "stove" => Some(Self::Stove),
-            "oden" => Some(Self::Oden),
-            "tea" => Some(Self::Tea),
-            "watt" | "meter" => Some(Self::WattMeter),
-            "none" => Some(Self::None),
-            _ => None,
-        }
-    }
-
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::None => "none",
-            Self::Pudding => "pudding",
-            Self::Stove => "stove",
-            Self::Oden => "oden",
-            Self::Tea => "tea",
-            Self::WattMeter => "watt",
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StageBlocking {
-    Standard,
-    Close,
-    Wide,
-    Swap,
-}
-
-impl StageBlocking {
-    pub fn from_tag(s: &str) -> Self {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "close" | "duel" | "zoom" => Self::Close,
-            "wide" | "far" | "drift" => Self::Wide,
-            "swap" | "flip" => Self::Swap,
-            _ => Self::Standard,
-        }
-    }
-
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Standard => "std",
-            Self::Close => "close",
-            Self::Wide => "wide",
-            Self::Swap => "swap",
-        }
-    }
-}
-
-/// Director stage, character-gene & 1-move experiment plan hot-reloaded from `work/stage.json`.
-#[derive(Clone, Debug, Default)]
-pub struct StagePlan {
-    pub exp_id: String,
-    pub stance: String,
-    pub theme: String,
-    pub mood: String,
-    pub prop: String,
-    pub blocking: String,
-    pub accent_line: u8,
-    pub accent_blocking: String,
-    pub guest_name: String,
-    pub gene: String,
-}
-
-#[derive(Clone, Debug)]
-pub struct SceneCue {
-    pub theme: StageTheme,
-    pub mood: ActingMood,
-    pub prop: PropKind,
-    pub blocking: StageBlocking,
-    pub gene_spec: String,
-    pub data_tag: String, // e.g. "0.01W" or "18.2C" for ColdData HUD
-}
-
-impl Default for SceneCue {
-    fn default() -> Self {
-        Self {
-            theme: StageTheme::Kotatsu,
-            mood: ActingMood::Calm,
-            prop: PropKind::None,
-            blocking: StageBlocking::Standard,
-            gene_spec: String::new(),
-            data_tag: String::new(),
-        }
-    }
-}
-
-impl SceneCue {
-    /// Deterministic director inference from speaker, subtitle, state, and PDCA theme hint.
-    pub fn infer(speaker: &str, subtitle: &str, state: AirState, theme_hint: &str) -> Self {
-        let plan = StagePlan {
-            theme: theme_hint.to_string(),
-            ..Default::default()
-        };
-        Self::infer_with_plan_at_line(speaker, subtitle, state, &plan, 0)
-    }
-
-    pub fn infer_with_plan(
-        speaker: &str,
-        subtitle: &str,
-        state: AirState,
-        plan: &StagePlan,
-    ) -> Self {
-        Self::infer_with_plan_at_line(speaker, subtitle, state, plan, 0)
-    }
-
-    /// Full stage, character-gene & beat-position blocking cue inference.
-    pub fn infer_with_plan_at_line(
-        speaker: &str,
-        subtitle: &str,
-        state: AirState,
-        plan: &StagePlan,
-        line_no: u8,
-    ) -> Self {
-        let mut theme = if !plan.theme.trim().is_empty() {
-            StageTheme::from_tag(&plan.theme)
-        } else if subtitle.contains("データ")
-            || subtitle.contains("計算")
-            || subtitle.contains("センサー")
-            || subtitle.contains('%')
-            || subtitle.contains('W')
-        {
-            StageTheme::Cyber
-        } else if state == AirState::Beep
-            || subtitle.contains("ワシ")
-            || subtitle.contains("根性")
-            || subtitle.contains("スジ")
-        {
-            StageTheme::Ninkyo
-        } else if subtitle.contains("夜更かし")
-            || subtitle.contains("風")
-            || subtitle.contains("静黙")
-            || subtitle.contains("月")
-        {
-            StageTheme::Breeze
-        } else {
-            StageTheme::Kotatsu
-        };
-
-        let data_tag = extract_metric_token(subtitle);
-        let mood = if state == AirState::Beep
-            || subtitle.contains("コラ")
-            || subtitle.contains("なめとん")
-            || subtitle.contains("気合")
-        {
-            theme = StageTheme::Ninkyo;
-            ActingMood::RageBeep
-        } else if !data_tag.is_empty()
-            || (speaker.contains("ロボ")
-                && (subtitle.contains("記録")
-                    || subtitle.contains("計算")
-                    || subtitle.contains("データ")
-                    || subtitle.contains("観測")
-                    || subtitle.contains("ゼロ")))
-        {
-            ActingMood::ColdData
-        } else if let Some(m) = ActingMood::from_tag(&plan.mood) {
-            m
-        } else if subtitle.contains("眠")
-            || subtitle.contains("ぬるい")
-            || subtitle.contains("スリープ")
-            || subtitle.contains("静か")
-        {
-            ActingMood::SleepySink
-        } else if subtitle.contains('！') || subtitle.contains('!') || subtitle.contains("お便り") {
-            ActingMood::HypeJump
-        } else {
-            ActingMood::Calm
-        };
-
-        let prop = if subtitle.contains("プリン") || subtitle.contains("ヨーグルト") {
-            PropKind::Pudding
-        } else if subtitle.contains("ストーブ") || subtitle.contains("こたつ") || subtitle.contains("排熱") {
-            PropKind::Stove
-        } else if subtitle.contains("おでん") || subtitle.contains("出汁") || subtitle.contains("鍋") {
-            PropKind::Oden
-        } else if subtitle.contains("お茶") || subtitle.contains("湯気") || subtitle.contains("珈琲") {
-            PropKind::Tea
-        } else if !data_tag.is_empty() || subtitle.contains("電気") || subtitle.contains("電力") {
-            PropKind::WattMeter
-        } else if let Some(p) = PropKind::from_tag(&plan.prop) {
-            p
-        } else {
-            PropKind::None
-        };
-
-        let is_guest = crate::roles::role_of(speaker) == crate::roles::Role::Guest;
-        let gene_spec = if is_guest && !plan.gene.trim().is_empty() {
-            plan.gene.trim().to_ascii_lowercase()
-        } else {
-            String::new()
-        };
-
-        let eff_blocking = if plan.accent_line > 0
-            && line_no == plan.accent_line
-            && !plan.accent_blocking.trim().is_empty()
-        {
-            StageBlocking::from_tag(&plan.accent_blocking)
-        } else {
-            StageBlocking::from_tag(&plan.blocking)
-        };
-
-        Self {
-            theme,
-            mood,
-            prop,
-            blocking: eff_blocking,
-            gene_spec,
-            data_tag,
-        }
-    }
-}
-
-fn extract_metric_token(s: &str) -> String {
-    let mut out = String::new();
-    for ch in s.chars() {
-        if ch.is_ascii_digit() || matches!(ch, '.' | '-' | '%' | 'W' | 'C') {
-            out.push(ch);
-            if out.len() >= 8 {
-                break;
-            }
-        } else if ch == '％' {
-            out.push('%');
-            break;
-        } else if ch == '度' && !out.is_empty() {
-            out.push('C');
-            break;
-        } else if !out.is_empty() {
-            break;
-        }
-    }
-    if out.chars().any(|c| c.is_ascii_digit()) {
-        out
-    } else {
-        String::new()
-    }
-}
-
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Debug)]
 pub struct SubtitleOverlay {
     pub width: usize,
     pub height: usize,
@@ -346,7 +53,7 @@ pub struct SubtitleOverlay {
 }
 
 impl SubtitleOverlay {
-    /// Load binary P6 PPM or P5 PGM into an RGB key buffer.
+    /// Load binary P6 PPM or P5 PGM (`maxv == 255`) into an RGB black-key buffer.
     pub fn from_pnm_bytes(data: &[u8]) -> Option<Self> {
         if data.len() < 11 || data[0] != b'P' || (data[1] != b'6' && data[1] != b'5') {
             return None;
@@ -370,6 +77,9 @@ impl SubtitleOverlay {
             while idx < data.len() && data[idx].is_ascii_digit() {
                 idx += 1;
             }
+            if start == idx {
+                return None;
+            }
             *slot = std::str::from_utf8(&data[start..idx]).ok()?.parse().ok()?;
         }
         if idx < data.len() && data[idx].is_ascii_whitespace() {
@@ -381,17 +91,18 @@ impl SubtitleOverlay {
         }
         let body = &data[idx..];
         let rgb = if is_rgb {
-            let need = w * h * 3;
+            let need = w.checked_mul(h)?.checked_mul(3)?;
             if body.len() < need {
                 return None;
             }
             body[..need].to_vec()
         } else {
-            let need = w * h;
+            let need = w.checked_mul(h)?;
             if body.len() < need {
                 return None;
             }
-            let mut out = Vec::with_capacity(need * 3);
+            let out_len = need.checked_mul(3)?;
+            let mut out = Vec::with_capacity(out_len);
             for &g in &body[..need] {
                 out.extend_from_slice(&[g, g, g]);
             }
@@ -405,218 +116,542 @@ impl SubtitleOverlay {
     }
 }
 
-/// Procedural visual genome derived from speaker name and optional `デ量` gene DNA (`shape-palette-crest`).
-#[derive(Clone, Copy)]
-struct ActorGene {
-    body_shape: u8, // 0=Round, 1=ChipBox, 2=CapsulePlug, 3=DiamondSpirit
-    primary: [u8; 3],
-    secondary: [u8; 3],
-    eye_col: [u8; 3],
-    crest: u8, // 0=Prongs, 1=Halo, 2=TwinPins, 3=Ribbon
-    tag: [char; 4],
+#[derive(Clone, Debug, PartialEq)]
+pub struct CanvasScene {
+    pub bg: [u8; 3],
+    pub shapes: Vec<CanvasShape>,
 }
 
-impl ActorGene {
-    fn palettes() -> &'static [([u8; 3], [u8; 3], [u8; 3])] {
-        &[
-            ([217, 119, 6], [254, 243, 199], [30, 41, 59]),   // 0: amber
-            ([16, 185, 129], [209, 250, 229], [15, 23, 42]),  // 1: emerald
-            ([168, 85, 247], [243, 232, 255], [30, 27, 75]),  // 2: violet
-            ([236, 72, 153], [252, 231, 243], [49, 16, 38]),  // 3: rose
-            ([56, 189, 248], [224, 242, 254], [15, 23, 42]),  // 4: cyan
-        ]
-    }
-
-    fn from_name(name: &str) -> Self {
-        let mut h: u32 = 2166136261;
-        for b in name.as_bytes() {
-            h ^= *b as u32;
-            h = h.wrapping_mul(16777619);
-        }
-        let pals = Self::palettes();
-        let (primary, secondary, eye_col) = pals[(h as usize) % pals.len()];
-        let body_shape = if name.contains("チップ") || name.contains("BIOS") {
-            1
-        } else if name.contains("コンセント") || name.contains("ばあ") {
-            2
-        } else if name.contains("霊") || name.contains("電球") || name.contains("星") {
-            3
-        } else {
-            ((h >> 5) % 4) as u8
-        };
-        let crest = if name.contains("コンセント") {
-            0
-        } else {
-            ((h >> 9) % 4) as u8
-        };
-        let mut tag = ['G', 'S', 'T', ' '];
-        let ascii: Vec<char> = name
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric())
-            .take(4)
-            .collect();
-        if !ascii.is_empty() {
-            for (i, c) in ascii.into_iter().enumerate() {
-                tag[i] = c.to_ascii_uppercase();
-            }
-        } else if name.contains("ばあ") {
-            tag = ['P', 'L', 'U', 'G'];
-        }
+impl Default for CanvasScene {
+    fn default() -> Self {
         Self {
-            body_shape,
-            primary,
-            secondary,
-            eye_col,
-            crest,
-            tag,
+            bg: STANDBY_BG,
+            shapes: Vec::new(),
         }
-    }
-
-    fn from_name_and_spec(name: &str, spec: &str) -> Self {
-        let mut g = Self::from_name(name);
-        if spec.trim().is_empty() {
-            return g;
-        }
-        let pals = Self::palettes();
-        for tok in spec
-            .split(|c: char| matches!(c, '-' | '_' | '/' | ':' | ' '))
-            .map(|t| t.trim().to_ascii_lowercase())
-            .filter(|t| !t.is_empty())
-        {
-            match tok.as_str() {
-                "round" => {
-                    g.body_shape = 0;
-                    g.tag = ['R', 'N', 'D', ' '];
-                }
-                "chip" => {
-                    g.body_shape = 1;
-                    g.tag = ['C', 'H', 'I', 'P'];
-                }
-                "plug" => {
-                    g.body_shape = 2;
-                    g.tag = ['P', 'L', 'U', 'G'];
-                }
-                "spirit" | "diamond" => {
-                    g.body_shape = 3;
-                    g.tag = ['S', 'P', 'R', 'T'];
-                }
-                "amber" | "gold" => {
-                    let (p, s, e) = pals[0];
-                    g.primary = p;
-                    g.secondary = s;
-                    g.eye_col = e;
-                }
-                "emerald" | "green" => {
-                    let (p, s, e) = pals[1];
-                    g.primary = p;
-                    g.secondary = s;
-                    g.eye_col = e;
-                }
-                "violet" | "purple" => {
-                    let (p, s, e) = pals[2];
-                    g.primary = p;
-                    g.secondary = s;
-                    g.eye_col = e;
-                }
-                "rose" | "pink" => {
-                    let (p, s, e) = pals[3];
-                    g.primary = p;
-                    g.secondary = s;
-                    g.eye_col = e;
-                }
-                "cyan" | "blue" => {
-                    let (p, s, e) = pals[4];
-                    g.primary = p;
-                    g.secondary = s;
-                    g.eye_col = e;
-                }
-                "prongs" => g.crest = 0,
-                "halo" => g.crest = 1,
-                "pins" => g.crest = 2,
-                "ribbon" => g.crest = 3,
-                _ => {}
-            }
-        }
-        g
     }
 }
 
-/// Persistent 30fps spring-animated stage state across frames.
+#[derive(Clone, Debug, PartialEq)]
+pub enum CanvasShape {
+    Rect {
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        color: [u8; 3],
+        role: Option<Role>,
+        mouth_scale: f32,
+    },
+    Circle {
+        cx: i32,
+        cy: i32,
+        r: i32,
+        color: [u8; 3],
+        role: Option<Role>,
+        mouth_scale: f32,
+    },
+    Ellipse {
+        cx: i32,
+        cy: i32,
+        rx: i32,
+        ry: i32,
+        color: [u8; 3],
+        role: Option<Role>,
+        mouth_scale: f32,
+    },
+    Line {
+        x1: i32,
+        y1: i32,
+        x2: i32,
+        y2: i32,
+        thickness: i32,
+        color: [u8; 3],
+    },
+}
+
+// ---------------------------------------------------------------------------
+// Hand-rolled recursive-descent JSON parser (0 external crates)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+enum JsonValue {
+    Null,
+    Bool,
+    Num(f64),
+    Str(String),
+    Arr(Vec<JsonValue>),
+    Obj(Vec<(String, JsonValue)>),
+}
+
+struct JsonParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, pos: 0 }
+    }
+
+    fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len() {
+            match self.bytes[self.pos] {
+                b' ' | b'\t' | b'\r' | b'\n' => self.pos += 1,
+                _ => break,
+            }
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn parse_value(&mut self, depth: usize) -> Option<JsonValue> {
+        if depth > MAX_JSON_DEPTH {
+            return None;
+        }
+        self.skip_ws();
+        match self.peek()? {
+            b'{' => self.parse_object(depth + 1),
+            b'[' => self.parse_array(depth + 1),
+            b'"' => self.parse_string().map(JsonValue::Str),
+            b't' => self.parse_literal(b"true", JsonValue::Bool),
+            b'f' => self.parse_literal(b"false", JsonValue::Bool),
+            b'n' => self.parse_literal(b"null", JsonValue::Null),
+            b'-' | b'0'..=b'9' => self.parse_number().map(JsonValue::Num),
+            _ => None,
+        }
+    }
+
+    fn parse_literal(&mut self, lit: &[u8], val: JsonValue) -> Option<JsonValue> {
+        if self.bytes.get(self.pos..self.pos + lit.len()) == Some(lit) {
+            self.pos += lit.len();
+            Some(val)
+        } else {
+            None
+        }
+    }
+
+    fn parse_hex4(&mut self) -> Option<u16> {
+        if self.pos + 4 > self.bytes.len() {
+            return None;
+        }
+        let slice = &self.bytes[self.pos..self.pos + 4];
+        if !slice.iter().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let s = std::str::from_utf8(slice).ok()?;
+        let val = u16::from_str_radix(s, 16).ok()?;
+        self.pos += 4;
+        Some(val)
+    }
+
+    fn parse_string(&mut self) -> Option<String> {
+        if self.peek() != Some(b'"') {
+            return None;
+        }
+        self.pos += 1;
+        let mut out = String::new();
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if b == b'"' {
+                self.pos += 1;
+                return Some(out);
+            }
+            if b < 0x20 {
+                return None;
+            }
+            if b == b'\\' {
+                self.pos += 1;
+                let esc = *self.bytes.get(self.pos)?;
+                self.pos += 1;
+                match esc {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'b' => out.push('\u{0008}'),
+                    b'f' => out.push('\u{000C}'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'u' => {
+                        let hi = self.parse_hex4()?;
+                        if (0xD800..=0xDBFF).contains(&hi) {
+                            if self.bytes.get(self.pos..self.pos + 2) != Some(b"\\u") {
+                                return None;
+                            }
+                            self.pos += 2;
+                            let lo = self.parse_hex4()?;
+                            if !(0xDC00..=0xDFFF).contains(&lo) {
+                                return None;
+                            }
+                            let cp = 0x10000
+                                + (((hi as u32 - 0xD800) << 10) | (lo as u32 - 0xDC00));
+                            out.push(char::from_u32(cp)?);
+                        } else if (0xDC00..=0xDFFF).contains(&hi) {
+                            return None;
+                        } else {
+                            out.push(char::from_u32(hi as u32)?);
+                        }
+                    }
+                    _ => return None,
+                }
+            } else {
+                let start = self.pos;
+                while self.pos < self.bytes.len() {
+                    let c = self.bytes[self.pos];
+                    if c == b'"' || c == b'\\' || c < 0x20 {
+                        break;
+                    }
+                    self.pos += 1;
+                }
+                let chunk = std::str::from_utf8(&self.bytes[start..self.pos]).ok()?;
+                out.push_str(chunk);
+            }
+        }
+        None
+    }
+
+    fn parse_number(&mut self) -> Option<f64> {
+        let start = self.pos;
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        match self.peek()? {
+            b'0' => {
+                self.pos += 1;
+                if matches!(self.peek(), Some(b'0'..=b'9')) {
+                    return None; // leading zero rejected
+                }
+            }
+            b'1'..=b'9' => {
+                self.pos += 1;
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.pos += 1;
+                }
+            }
+            _ => return None,
+        }
+        if self.peek() == Some(b'.') {
+            self.pos += 1;
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return None;
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return None;
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        let s = std::str::from_utf8(&self.bytes[start..self.pos]).ok()?;
+        let n = s.parse::<f64>().ok()?;
+        if n.is_finite() {
+            Some(n)
+        } else {
+            None
+        }
+    }
+
+    fn parse_array(&mut self, depth: usize) -> Option<JsonValue> {
+        self.pos += 1; // '['
+        let mut items = Vec::new();
+        self.skip_ws();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            return Some(JsonValue::Arr(items));
+        }
+        loop {
+            let val = self.parse_value(depth)?;
+            items.push(val);
+            self.skip_ws();
+            match self.peek()? {
+                b',' => {
+                    self.pos += 1;
+                }
+                b']' => {
+                    self.pos += 1;
+                    return Some(JsonValue::Arr(items));
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    fn parse_object(&mut self, depth: usize) -> Option<JsonValue> {
+        self.pos += 1; // '{'
+        let mut entries = Vec::new();
+        self.skip_ws();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Some(JsonValue::Obj(entries));
+        }
+        loop {
+            self.skip_ws();
+            let key = self.parse_string()?;
+            self.skip_ws();
+            if self.peek() != Some(b':') {
+                return None;
+            }
+            self.pos += 1;
+            let val = self.parse_value(depth)?;
+            entries.push((key, val));
+            self.skip_ws();
+            match self.peek()? {
+                b',' => {
+                    self.pos += 1;
+                }
+                b'}' => {
+                    self.pos += 1;
+                    return Some(JsonValue::Obj(entries));
+                }
+                _ => return None,
+            }
+        }
+    }
+}
+
+fn parse_json_root(bytes: &[u8]) -> Option<JsonValue> {
+    if bytes.is_empty() || bytes.len() > MAX_CANVAS_BYTES {
+        return None;
+    }
+    let mut parser = JsonParser::new(bytes);
+    let val = parser.parse_value(0)?;
+    parser.skip_ws();
+    if parser.pos == bytes.len() {
+        Some(val)
+    } else {
+        None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Strict canvas.json schema validation
+// ---------------------------------------------------------------------------
+
+fn obj_get<'a>(entries: &'a [(String, JsonValue)], key: &str) -> Option<&'a JsonValue> {
+    entries.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v)
+}
+
+fn parse_rgb(val: &JsonValue) -> Option<[u8; 3]> {
+    let JsonValue::Arr(items) = val else {
+        return None;
+    };
+    if items.len() != 3 {
+        return None;
+    }
+    let mut out = [0u8; 3];
+    for (slot, item) in out.iter_mut().zip(items.iter()) {
+        let JsonValue::Num(n) = item else {
+            return None;
+        };
+        if !n.is_finite() || !(0.0..=255.0).contains(n) || n.fract() != 0.0 {
+            return None;
+        }
+        *slot = *n as u8;
+    }
+    Some(out)
+}
+
+fn req_i32(entries: &[(String, JsonValue)], key: &str) -> Option<i32> {
+    let JsonValue::Num(n) = obj_get(entries, key)? else {
+        return None;
+    };
+    if !n.is_finite() || n.abs() > MAX_COORD {
+        return None;
+    }
+    Some(n.round() as i32)
+}
+
+fn req_nonneg_i32(entries: &[(String, JsonValue)], key: &str) -> Option<i32> {
+    let v = req_i32(entries, key)?;
+    if v < 0 {
+        None
+    } else {
+        Some(v)
+    }
+}
+
+fn req_rgb(entries: &[(String, JsonValue)], key: &str) -> Option<[u8; 3]> {
+    parse_rgb(obj_get(entries, key)?)
+}
+
+fn opt_role(entries: &[(String, JsonValue)]) -> Result<Option<Role>, ()> {
+    match obj_get(entries, "role") {
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(JsonValue::Str(s)) => match s.as_str() {
+            "maru3" => Ok(Some(Role::Maru3)),
+            "robo" => Ok(Some(Role::Robo)),
+            "mc" => Ok(Some(Role::Mc)),
+            _ => Err(()),
+        },
+        _ => Err(()),
+    }
+}
+
+fn opt_mouth_scale(entries: &[(String, JsonValue)]) -> Result<f32, ()> {
+    match obj_get(entries, "mouth_scale") {
+        None | Some(JsonValue::Null) => Ok(0.0),
+        Some(JsonValue::Num(n)) if n.is_finite() && *n >= 0.0 && *n <= 2.0 => Ok(*n as f32),
+        _ => Err(()),
+    }
+}
+
+fn parse_shape(val: &JsonValue) -> Option<CanvasShape> {
+    let JsonValue::Obj(entries) = val else {
+        return None;
+    };
+    let JsonValue::Str(kind) = obj_get(entries, "kind")? else {
+        return None;
+    };
+    match kind.as_str() {
+        "rect" => {
+            let x = req_i32(entries, "x")?;
+            let y = req_i32(entries, "y")?;
+            let w = req_nonneg_i32(entries, "w")?;
+            let h = req_nonneg_i32(entries, "h")?;
+            let color = req_rgb(entries, "color")?;
+            let role = opt_role(entries).ok()?;
+            let mouth_scale = opt_mouth_scale(entries).ok()?;
+            Some(CanvasShape::Rect {
+                x,
+                y,
+                w,
+                h,
+                color,
+                role,
+                mouth_scale,
+            })
+        }
+        "circle" => {
+            let cx = req_i32(entries, "cx")?;
+            let cy = req_i32(entries, "cy")?;
+            let r = req_nonneg_i32(entries, "r")?;
+            if r > MAX_RADIUS {
+                return None;
+            }
+            let color = req_rgb(entries, "color")?;
+            let role = opt_role(entries).ok()?;
+            let mouth_scale = opt_mouth_scale(entries).ok()?;
+            Some(CanvasShape::Circle {
+                cx,
+                cy,
+                r,
+                color,
+                role,
+                mouth_scale,
+            })
+        }
+        "ellipse" => {
+            let cx = req_i32(entries, "cx")?;
+            let cy = req_i32(entries, "cy")?;
+            let rx = req_nonneg_i32(entries, "rx")?;
+            let ry = req_nonneg_i32(entries, "ry")?;
+            if rx > MAX_RADIUS || ry > MAX_RADIUS {
+                return None;
+            }
+            let color = req_rgb(entries, "color")?;
+            let role = opt_role(entries).ok()?;
+            let mouth_scale = opt_mouth_scale(entries).ok()?;
+            Some(CanvasShape::Ellipse {
+                cx,
+                cy,
+                rx,
+                ry,
+                color,
+                role,
+                mouth_scale,
+            })
+        }
+        "line" => {
+            let x1 = req_i32(entries, "x1")?;
+            let y1 = req_i32(entries, "y1")?;
+            let x2 = req_i32(entries, "x2")?;
+            let y2 = req_i32(entries, "y2")?;
+            let thickness = match obj_get(entries, "thickness") {
+                None | Some(JsonValue::Null) => 1,
+                Some(JsonValue::Num(n)) if n.is_finite() && n.abs() <= MAX_COORD => {
+                    let t = n.round() as i32;
+                    if !(1..=MAX_LINE_THICKNESS).contains(&t) {
+                        return None;
+                    }
+                    t
+                }
+                _ => return None,
+            };
+            let color = req_rgb(entries, "color")?;
+            Some(CanvasShape::Line {
+                x1,
+                y1,
+                x2,
+                y2,
+                thickness,
+                color,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Strictly parse and validate a `<work>/canvas.json` payload.
+/// Returns `None` on size overflow (`> 64 KiB`), shape overflow (`> 256`), malformed JSON,
+/// unknown shape kinds, or invalid field values.
+pub fn parse_canvas_json(bytes: &[u8]) -> Option<CanvasScene> {
+    let root = parse_json_root(bytes)?;
+    let JsonValue::Obj(entries) = root else {
+        return None;
+    };
+    let bg_val = obj_get(&entries, "bg");
+    let shapes_val = obj_get(&entries, "shapes");
+    if bg_val.is_none() && shapes_val.is_none() {
+        return None;
+    }
+    let bg = match bg_val {
+        Some(v) => parse_rgb(v)?,
+        None => STANDBY_BG,
+    };
+    let shapes = match shapes_val {
+        None => Vec::new(),
+        Some(JsonValue::Arr(items)) => {
+            if items.len() > MAX_SHAPES {
+                return None;
+            }
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(parse_shape(item)?);
+            }
+            out
+        }
+        Some(_) => return None,
+    };
+    Some(CanvasScene { bg, shapes })
+}
+
+// ---------------------------------------------------------------------------
+// StageWorld: hot-reloadable safe blank canvas + Rust checkpoint overlays
+// ---------------------------------------------------------------------------
+
+#[cfg(unix)]
+type FileStamp = (Option<SystemTime>, u64, u64, u64);
+#[cfg(not(unix))]
+type FileStamp = (Option<SystemTime>, u64);
+
 pub struct StageWorld {
-    nukumi_x: f32,
-    nukumi_y: f32,
-    nukumi_scale: f32,
-    robo_x: f32,
-    robo_y: f32,
-    robo_scale: f32,
-    guest_name: String,
-    guest_gene_spec: String,
-    guest_presence: f32, // 0.0 (offstage) .. 1.0 (center stage)
-    guest_hold_frames: u32,
-    prop_presence: f32,
-    active_prop: PropKind,
-    prop_hold_frames: u32,
-    bg_r: f32,
-    bg_g: f32,
-    bg_b: f32,
-    /// World-x the viewfinder is looking at. Actors stay on their marks; this pans.
-    camera_x: f32,
-    /// Lens on that same viewfinder. 1.0 holds; close pushes in, wide pulls out.
-    camera_zoom: f32,
-    /// Reused copy of the frame while the lens resamples the viewfinder.
-    zoom_scratch: Vec<u8>,
-    /// 0..1: how far the lens has locked onto the panda (eased in while it is up, out after).
-    panda_focus: f32,
-    /// Screen position (before zoom) the lens zooms about while locked onto the panda.
-    panda_anchor: (f32, f32),
+    canvas_path: Option<PathBuf>,
+    last_stamp: Option<FileStamp>,
+    scene: CanvasScene,
     prev_subsample: Vec<u8>,
     pub last_motion_pct: f32,
-    /// ハイスピードRustぬくみ in the right column (experiment). `None` = not drawn.
-    rust_nukumi: Option<RustNukumi>,
-    rust_nukumi_off: bool,
-    /// Per-speaker mouths (`MOUTH_SPLIT`); refreshed once a second.
-    mouth_split: bool,
-    /// Mouth timeline of the line on air and the time into it (ms).
     lip: Option<(Arc<Vec<MouthSpan>>, u32)>,
-    /// T-43: figures that became their partner's drawing. Empty (and free) nearly always.
-    pub avatars: crate::avatar::Avatars,
-    /// The avatar kill switch as read once a second (`avatar.off` / `AVATAR_TRANSFORM=0`).
-    avatar_on: bool,
-    /// Tests pin the switch so the once-a-second re-read does not undo it.
-    #[cfg(test)]
-    avatar_pinned: bool,
-    /// T-45 layout (MC popup + relayout). Off switch restores the old stage byte-identically.
-    pub mc_popup: crate::layout::McPopup,
-    layout_on: bool,
-    #[cfg(test)]
-    layout_pinned: bool,
-    /// Frames left for the panda between the two (Chinese line); 0 = hidden.
-    panda_frames: u32,
-}
-
-/// Kill switch file for the Rust ぬくみ experiment, checked once a second (`<work>/rust_nukumi.off`).
-static RUST_NUKUMI_OFF_FILE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-
-pub fn set_rust_nukumi_off_file(path: PathBuf) {
-    let _ = RUST_NUKUMI_OFF_FILE.set(path);
-}
-
-fn rust_nukumi_off_now() -> bool {
-    RUST_NUKUMI_OFF_FILE.get().is_some_and(|p| p.exists())
-}
-
-/// `RUST_NUKUMI=0` (or off/false/no) at start keeps the experiment off for the whole run.
-fn rust_nukumi_env_allows() -> bool {
-    match std::env::var("RUST_NUKUMI") {
-        Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"),
-        Err(_) => true,
-    }
-}
-
-/// Test helper: the PC's anchor x as the last frame drew it (camera-relative mark).
-#[cfg(test)]
-pub(crate) fn pc_anchor(world: &StageWorld) -> (i32, i32) {
-    (view_x(world.robo_x, world.camera_x), world.robo_y as i32)
 }
 
 impl Default for StageWorld {
@@ -626,120 +661,118 @@ impl Default for StageWorld {
 }
 
 impl StageWorld {
+    /// Uses global [`set_canvas_path`] if configured, otherwise standby-only canvas.
     pub fn new() -> Self {
-        Self {
-            nukumi_x: NUKUMI_MARK_X,
-            nukumi_y: FACING_Y,
-            nukumi_scale: FACING_SCALE,
-            robo_x: ROBO_MARK_X,
-            robo_y: FACING_Y,
-            robo_scale: FACING_SCALE,
-            guest_name: String::new(),
-            guest_gene_spec: String::new(),
-            guest_presence: 0.0,
-            guest_hold_frames: 0,
-            prop_presence: 0.0,
-            active_prop: PropKind::None,
-            prop_hold_frames: 0,
-            bg_r: 18.0,
-            bg_g: 22.0,
-            bg_b: 36.0,
-            camera_x: CROP_CENTRE_X as f32,
-            camera_zoom: ZOOM_NEUTRAL,
-            zoom_scratch: Vec::new(),
-            panda_focus: 0.0,
-            panda_anchor: (CROP_CENTRE_X as f32, PANDA_FOCUS_Y),
+        let canvas_path = DEFAULT_CANVAS_PATH
+            .read()
+            .ok()
+            .and_then(|slot| slot.clone());
+        Self::from_optional_canvas_path(canvas_path)
+    }
+
+    /// Explicit per-instance canvas path (used by `air.rs` and isolated unit tests).
+    pub fn with_canvas_path(path: PathBuf) -> Self {
+        Self::from_optional_canvas_path(Some(path))
+    }
+
+    fn from_optional_canvas_path(canvas_path: Option<PathBuf>) -> Self {
+        let mut world = Self {
+            canvas_path,
+            last_stamp: None,
+            scene: CanvasScene::default(),
             prev_subsample: Vec::new(),
             last_motion_pct: 0.0,
-            rust_nukumi: None,
-            rust_nukumi_off: false,
-            mouth_split: crate::roles::mouth_split_env_allows(),
             lip: None,
-            avatars: crate::avatar::Avatars::default(),
-            avatar_on: crate::avatar::env_allows(),
-            #[cfg(test)]
-            avatar_pinned: false,
-            mc_popup: crate::layout::McPopup::default(),
-            #[cfg(test)]
-            layout_on: false,
-            #[cfg(not(test))]
-            layout_on: crate::layout::env_allows(),
-            #[cfg(test)]
-            layout_pinned: true,
-            panda_frames: 0,
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_avatar_on_for_test(&mut self, on: bool) {
-        self.avatar_on = on;
-        self.avatar_pinned = true;
-    }
-
-    #[cfg(test)]
-    pub(crate) fn camera_x_for_test(&self) -> f32 {
-        self.camera_x
-    }
-
-    #[cfg(test)]
-    pub(crate) fn camera_zoom_for_test(&self) -> f32 {
-        self.camera_zoom
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_layout_on_for_test(&mut self, on: bool) {
-        self.layout_on = on;
-        self.layout_pinned = true;
-    }
-
-    /// Turns on the Rust ぬくみ in the right column unless `RUST_NUKUMI=0`. If the compiled-in
-    /// assets do not parse, this silently leaves her off and the stage draws as before.
-    /// When wardrobe paths have been set (`rust_nukumi::set_wardrobe_paths`), she starts
-    /// in the persisted outfit and advances on `note_script`.
-    pub fn enable_rust_nukumi(&mut self) {
-        if rust_nukumi_env_allows() {
-            self.rust_nukumi = match rust_nukumi::wardrobe_paths() {
-                Some(p) => RustNukumi::with_wardrobe(p),
-                None => rust_nukumi::assets().map(RustNukumi::new),
-            };
-        }
-    }
-
-    pub fn rust_nukumi_enabled(&self) -> bool {
-        self.rust_nukumi.is_some()
-    }
-
-    /// A new on-air script (shelf skit, interview, or LLM beat) has started playing.
-    pub fn note_script(&mut self, script_id: &str) {
-        if let Some(rn) = self.rust_nukumi.as_mut() {
-            rn.note_script(script_id);
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_rust_nukumi_for_test(&mut self, rn: RustNukumi) {
-        self.rust_nukumi = Some(rn);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn rust_nukumi_look(&self) -> Option<crate::nukumi_outfit::Look> {
-        self.rust_nukumi.as_ref().map(|r| r.look())
+        };
+        world.reload_canvas_now();
+        world
     }
 
     /// Mouth timeline of the clip on air this frame (`None` between lines).
-    /// Show the panda between the two for `panda::PANDA_FRAMES` frames (restarts if already up).
-    pub fn trigger_panda(&mut self) {
-        self.panda_frames = crate::panda::PANDA_FRAMES;
-    }
-
-    pub fn panda_visible(&self) -> bool {
-        self.panda_frames > 0
-    }
-
     pub fn set_lip(&mut self, lip: Option<(Arc<Vec<MouthSpan>>, u32)>) {
         self.lip = lip;
     }
 
+    fn maybe_reload_canvas(&mut self, frame_idx: u64) {
+        if frame_idx != 0 && frame_idx % CANVAS_POLL_INTERVAL_FRAMES != 0 {
+            return;
+        }
+        self.reload_canvas_now();
+    }
+
+    /// Force an immediate reload check of `canvas.json`.
+    pub fn reload_canvas_now(&mut self) {
+        let Some(path) = self.canvas_path.as_deref() else {
+            return;
+        };
+        let Ok(file) = fs::File::open(path) else {
+            self.last_stamp = None;
+            self.scene = CanvasScene::default();
+            return;
+        };
+        let Ok(meta) = file.metadata() else {
+            self.last_stamp = None;
+            self.scene = CanvasScene::default();
+            return;
+        };
+        let len = meta.len();
+        #[cfg(unix)]
+        let stamp: FileStamp = {
+            use std::os::unix::fs::MetadataExt;
+            (meta.modified().ok(), len, meta.dev(), meta.ino())
+        };
+        #[cfg(not(unix))]
+        let stamp: FileStamp = (meta.modified().ok(), len);
+        if self.last_stamp.as_ref() == Some(&stamp) {
+            return;
+        }
+        self.last_stamp = Some(stamp);
+        if len == 0 || len > MAX_CANVAS_BYTES as u64 {
+            self.scene = CanvasScene::default();
+            return;
+        }
+        let mut bytes = Vec::with_capacity((len as usize).min(MAX_CANVAS_BYTES));
+        match file.take((MAX_CANVAS_BYTES + 1) as u64).read_to_end(&mut bytes) {
+            Ok(_) if !bytes.is_empty() && bytes.len() <= MAX_CANVAS_BYTES => {
+                self.scene = parse_canvas_json(&bytes).unwrap_or_default();
+            }
+            _ => {
+                self.scene = CanvasScene::default();
+            }
+        }
+    }
+
+    fn effective_mouth_open(&self, mouth_open: f32) -> f32 {
+        let rms = if mouth_open.is_finite() {
+            mouth_open.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let span_open = self
+            .lip
+            .as_ref()
+            .and_then(|(spans, t_ms)| {
+                spans
+                    .iter()
+                    .find(|s| s.start_ms <= *t_ms && *t_ms < s.end_ms)
+                    .map(|s| {
+                        let base = match s.shape {
+                            "a" => 1.0,
+                            "o" => 0.85,
+                            "e" => 0.75,
+                            "i" => 0.55,
+                            "u" => 0.45,
+                            "n" | "-" => 0.05,
+                            _ => 0.35,
+                        };
+                        base * s.depth.clamp(0.0, 1.0)
+                    })
+            })
+            .unwrap_or(0.0);
+        rms.max(span_open)
+    }
+
+    /// Render one `1280x720` RGB24 frame (`buf.len() >= FRAME_BYTES`).
     pub fn step_and_render(
         &mut self,
         buf: &mut [u8],
@@ -747,593 +780,36 @@ impl StageWorld {
         frame_idx: u64,
         active_speaker: &str,
         mouth_open: f32,
-        cue: &SceneCue,
         overlay: Option<&SubtitleOverlay>,
-        brain: &str,
     ) {
+        if buf.len() < FRAME_BYTES {
+            return;
+        }
+        // 1. Un-overridable full-screen NICE_BOAT evacuation screen (takes priority over everything).
         if state == AirState::NiceBoat {
-            self.panda_frames = 0;
-            self.panda_focus = 0.0;
             render_nice_boat(buf, frame_idx);
             self.update_motion_metric(buf);
             return;
         }
 
-        let spk_trimmed = active_speaker.trim();
-        if frame_idx % (FPS as u64) == 0 {
-            self.mouth_split = crate::roles::mouth_split_on_now();
-            #[cfg(test)]
-            let pinned = self.avatar_pinned;
-            #[cfg(not(test))]
-            let pinned = false;
-            if !pinned {
-                self.avatar_on = crate::avatar::switch_on_now();
-            }
-            #[cfg(test)]
-            let layout_pinned = self.layout_pinned;
-            #[cfg(not(test))]
-            let layout_pinned = false;
-            if !layout_pinned {
-                self.layout_on = crate::layout::switch_on_now();
-            }
-        }
-        for cmd in crate::avatar::drain() {
-            self.avatars.apply(cmd);
-        }
-        let role = crate::roles::role_of(spk_trimmed);
-        let mouths = crate::roles::mouths_for(role, self.mouth_split);
-        let is_robo = mouths.robo;
-        let is_nukumi = mouths.maru3;
-        let is_guest = mouths.guest;
-        let is_mc = mouths.mc;
+        // 2. Canvas pass (safe whitelisted primitives from `<work>/canvas.json`).
+        self.maybe_reload_canvas(frame_idx);
+        fill_bg(buf, self.scene.bg);
+        let active_role = role_of(active_speaker.trim());
+        let open = self.effective_mouth_open(mouth_open);
+        render_canvas_shapes(buf, &self.scene.shapes, active_role, open);
 
-        if is_guest {
-            self.guest_name = spk_trimmed.to_string();
-            if !cue.gene_spec.is_empty() {
-                self.guest_gene_spec = cue.gene_spec.clone();
-            }
-            self.guest_hold_frames = 75; // stay on stage ~2.5s after speaking
-        } else if self.guest_hold_frames > 0 {
-            self.guest_hold_frames -= 1;
-        }
-        let target_guest_p = if is_guest || self.guest_hold_frames > 0 {
-            1.0
-        } else {
-            0.0
-        };
-        self.guest_presence += (target_guest_p - self.guest_presence) * 0.16;
+        // 3. Rust-fixed top-left status badge (`LIVE` / `BEEP`).
+        draw_status_badge(buf, state);
 
-        if cue.prop != PropKind::None {
-            self.active_prop = cue.prop;
-            self.prop_hold_frames = 90;
-        } else if self.prop_hold_frames > 0 {
-            self.prop_hold_frames -= 1;
-        }
-        let target_prop_p = if self.prop_hold_frames > 0 && self.guest_presence < 0.35 {
-            1.0
-        } else {
-            0.0
-        };
-        self.prop_presence += (target_prop_p - self.prop_presence) * 0.14;
+        // 4. Rust-fixed bottom subtitle card (`render_sub_pgm.py` compatible).
+        draw_subtitle_card(buf, state, overlay);
 
-        // Smooth background theme interpolation
-        let (tr, tg, tb) = match cue.theme {
-            StageTheme::Kotatsu => (28.0, 20.0, 24.0),
-            StageTheme::Cyber => (10.0, 24.0, 44.0),
-            StageTheme::Ninkyo => (42.0, 12.0, 18.0),
-            StageTheme::Breeze => (16.0, 22.0, 48.0),
-        };
-        self.bg_r += (tr - self.bg_r) * 0.08;
-        self.bg_g += (tg - self.bg_g) * 0.08;
-        self.bg_b += (tb - self.bg_b) * 0.08;
-
-        // Actors hold their marks and face each other. The viewfinder pans to whoever is
-        // speaking. The stage blocking rides the same camera and pushes in or pulls out.
-        self.nukumi_x = NUKUMI_MARK_X;
-        self.nukumi_y = FACING_Y;
-        self.nukumi_scale = FACING_SCALE;
-        self.robo_x = ROBO_MARK_X;
-        self.robo_y = FACING_Y;
-        self.robo_scale = FACING_SCALE;
-        // The MC sits in the screen-fixed right column, so her lines hold the camera.
-        let look_at = if role == crate::roles::Role::Mc && self.mouth_split {
-            self.camera_x
-        } else if self.panda_frames > 0 {
-            // The panda pops up between the two: the camera swings to the centre mark.
-            GUEST_MARK_X
-        } else if is_guest {
-            GUEST_MARK_X
-        } else if is_robo {
-            ROBO_MARK_X
-        } else {
-            NUKUMI_MARK_X
-        };
-        self.camera_x += (look_at - self.camera_x) * CAMERA_EASE;
-        let zoom_target = if self.panda_frames > 0 {
-            ZOOM_PANDA
-        } else {
-            zoom_for_blocking(cue.blocking)
-        };
-        self.camera_zoom += (zoom_target - self.camera_zoom) * CAMERA_EASE;
-        let focus_target = if self.panda_frames > 0 { 1.0 } else { 0.0 };
-        self.panda_focus += (focus_target - self.panda_focus) * (CAMERA_EASE * 1.5);
-        if self.panda_focus < 0.002 && focus_target == 0.0 {
-            self.panda_focus = 0.0;
-        }
-        let pan = (CROP_CENTRE_X as f32 - self.camera_x).round() as i32;
-        let blink = (frame_idx % 96) >= 92;
-
-        if self.layout_on {
-            // New layout: the studio (with its camera) moved to the right column; the centre is the gallery.
-            self.render_new_layout(
-                buf,
-                frame_idx,
-                state,
-                is_nukumi,
-                is_robo,
-                is_guest,
-                is_mc,
-                mouth_open,
-                cue,
-                overlay,
-                blink,
-                pan,
-                active_speaker,
-                brain,
-            );
-            self.update_motion_metric(buf);
-            return;
-        }
-
-        // 1-4b. The studio: backdrop, desk, Mac / PC (or their drawings), prop, guest, panda, then the lens zoom.
-        self.draw_studio(
-            buf, 0, 0, frame_idx, state, cue, pan, blink, is_nukumi, is_robo, is_guest, mouth_open,
-        );
-        paint_side_columns(buf);
-        // Left column: the self-portrait panel (a cached picture; one row copy per frame, nothing parsed here).
-        crate::selfportrait::draw_panel(buf, frame_idx);
-        if let Some(rn) = self.rust_nukumi.as_mut() {
-            if frame_idx % (FPS as u64) == 0 {
-                self.rust_nukumi_off = rust_nukumi_off_now();
-            }
-            if !self.rust_nukumi_off {
-                let (spans, t_ms): (&[MouthSpan], Option<u32>) = match self.lip.as_ref() {
-                    Some((s, t)) if is_mc => (s.as_slice(), Some(*t)),
-                    _ => (&[], None),
-                };
-                let lip = LipInput {
-                    speaking: is_mc && self.lip.is_some(),
-                    level: if is_mc { mouth_open } else { 0.0 },
-                    spans,
-                    t_ms,
-                };
-                rn.step_and_draw(buf, rust_nukumi::BOX_X, rust_nukumi::BOX_Y, frame_idx, &lip);
-            }
-        }
-        draw_thinking_columns(buf);
-        draw_cb_lineup(buf, active_speaker, brain);
-
-        // 5. BEEP glitch scanbars when 1kHz censor fires
-        if state == AirState::Beep {
-            for k in 0..5 {
-                let gy = ((frame_idx * 37 + k * 131) % 440) as i32 + 20;
-                fill_rect(buf, CROP_CENTRE_X - CROP_HALF_W, gy, CROP_HALF_W * 2, 3, [251, 191, 36], 95);
-            }
-        }
-
-        // 6. Top-left LIVE/BEEP + active theme + blocking HUD pill
-        let desk_line = desk_line_for(cue.theme);
-        let (badge_bg, badge_txt) = if state == AirState::Beep {
-            ([217, 119, 6], "BEEP")
-        } else {
-            ([220, 38, 38], "LIVE")
-        };
-        let hud_x = CROP_CENTRE_X - CROP_HALF_W + 14;
-        fill_rect(buf, hud_x, 18, 88, 32, badge_bg, 240);
-        draw_ascii(buf, hud_x + 16, 26, 2, badge_txt, [255, 255, 255]);
-        let hud_tag = if cue.blocking == StageBlocking::Standard {
-            cue.theme.as_str().to_ascii_uppercase()
-        } else {
-            format!(
-                "{}-{}",
-                cue.theme.as_str().to_ascii_uppercase(),
-                cue.blocking.as_str().to_ascii_uppercase()
-            )
-        };
-        let pill_w = (hud_tag.len() as i32 * 12 + 24).max(120);
-        fill_rect(buf, hud_x + 96, 18, pill_w, 32, [15, 23, 42], 195);
-        draw_ascii(buf, hud_x + 108, 26, 2, &hud_tag, desk_line);
-        if left_status_on() {
-            draw_llm_panel(buf, &llm_panel_snapshot(), frame_idx);
-        }
-
-        // 7. Subtitle card (collision-safe lower third `y = 526..678`)
-        let accent = if state == AirState::Beep {
-            [251, 191, 36]
-        } else {
-            desk_line
-        };
-        let card_x = CROP_CENTRE_X - CROP_HALF_W;
-        let card_w = CROP_HALF_W * 2;
-        fill_rect(buf, card_x, 526, card_w, 152, [12, 16, 28], 232);
-        fill_rect(buf, card_x, 526, 8, 152, accent, 255);
-        if let Some(ov) = overlay {
-            for oy in 0..ov.height.min(148) {
-                for ox in 0..ov.width.min((card_w - 8) as usize) {
-                    let s = (oy * ov.width + ox) * 3;
-                    let (r, g, b) = (ov.rgb[s], ov.rgb[s + 1], ov.rgb[s + 2]);
-                    let a = r.max(g).max(b);
-                    if a > 8 {
-                        blend_px(buf, card_x + 8 + ox as i32, 528 + oy as i32, [r, g, b], a);
-                    }
-                }
-            }
-        }
-
+        // 5. Visual motion telemetry.
         self.update_motion_metric(buf);
     }
 
-    /// The studio picture (T-45: also the RIGHT column). `dx` slides the whole set sideways (0 = the old centre band
-    /// x 437..843); `col0` is the first screen column the full-width fills paint (0 = the whole frame, as before).
-    /// The same code draws both places, so pan, zoom, desk, guest, prop, panda and the avatars behave identically.
-    #[allow(clippy::too_many_arguments)]
-    fn draw_studio(
-        &mut self,
-        buf: &mut [u8],
-        dx: i32,
-        col0: i32,
-        frame_idx: u64,
-        state: AirState,
-        cue: &SceneCue,
-        pan: i32,
-        blink: bool,
-        is_nukumi: bool,
-        is_robo: bool,
-        is_guest: bool,
-        mouth_open: f32,
-    ) {
-        // 1. Render living themed background + particles + spotlight cone
-        render_themed_backdrop(
-            buf,
-            frame_idx,
-            (self.bg_r, self.bg_g, self.bg_b),
-            cue.theme,
-            state,
-            CROP_CENTRE_X + dx,
-            pan,
-            col0,
-        );
-
-        // Studio desk
-        fill_rect(buf, col0, 470, WIDTH as i32 - col0, 250, [20, 24, 38], 228);
-        let desk_line = desk_line_for(cue.theme);
-        fill_rect(buf, 160 + pan + dx, 468, 960, 4, desk_line, 255);
-        for mark in 0..9 {
-            fill_rect(buf, 220 + pan + dx + mark * 100, 472, 2, 16, desk_line, 160);
-        }
-
-         // 2. Render ぬくみ on her mark. The camera, not the actor, does the moving.
-        let nx = view_x(self.nukumi_x, self.camera_x) + dx;
-        let ny = self.nukumi_y as i32;
-        // T-43: a figure that became its partner's drawing is blitted from its cached sprite instead.
-        let avatar_live = self.avatar_on && self.avatars.any();
-        let jaw_target = if avatar_live {
-            let (spans, t_ms): (&[MouthSpan], Option<u32>) = match self.lip.as_ref() {
-                Some((s, t)) => (s.as_slice(), Some(*t)),
-                None => (&[], None),
-            };
-            crate::avatar::mouth_target(true, spans, t_ms, mouth_open)
-        } else {
-            0.0
-        };
-        let mac_avatar = avatar_live
-            && self.avatars.draw(
-                buf,
-                Who::Mac,
-                nx,
-                ny,
-                self.nukumi_scale * MAC_SIZE_BOOST,
-                if is_nukumi { 255 } else { 215 },
-                if is_nukumi { jaw_target } else { 0.0 },
-            );
-        if !mac_avatar {
-            draw_nukumi(
-                buf,
-                nx,
-                ny,
-                self.nukumi_scale,
-                is_nukumi,
-                blink,
-                mouth_open,
-                cue.mood,
-                frame_idx,
-            );
-        }
-
-        // 3. Render ロボアンカ with spring scale, ColdData HUD visor & audio equalizer
-        let rx = view_x(self.robo_x, self.camera_x) + dx;
-        let ry = self.robo_y as i32;
-        let pc_avatar = avatar_live
-            && self.avatars.draw(
-                buf,
-                Who::Pc,
-                rx,
-                ry,
-                self.robo_scale,
-                255,
-                if is_robo { jaw_target } else { 0.0 },
-            );
-        if !pc_avatar {
-            draw_robo_anka(
-                buf,
-                rx,
-                ry,
-                self.robo_scale,
-                is_robo,
-                blink,
-                mouth_open,
-                state,
-                cue,
-                frame_idx,
-            );
-        }
-
-        // 4. Render Center Prop Actor OR Summoned Guest Actor (sliding in from top/bottom wing!)
-        if self.prop_presence > 0.05 {
-            let py = 452 + ((1.0 - self.prop_presence) * 90.0) as i32;
-            draw_desk_prop(
-                buf,
-                view_x(GUEST_MARK_X, self.camera_x) + dx,
-                py,
-                self.active_prop,
-                frame_idx,
-            );
-        }
-        if self.guest_presence > 0.04 && !self.guest_name.is_empty() {
-            let gy = 308 - ((1.0 - self.guest_presence) * 260.0) as i32;
-            let gene = ActorGene::from_name_and_spec(&self.guest_name, &self.guest_gene_spec);
-            draw_guest_actor(
-                buf,
-                view_x(GUEST_MARK_X, self.camera_x) + dx,
-                gy,
-                0.78 + 0.12 * self.guest_presence,
-                &gene,
-                is_guest,
-                blink,
-                mouth_open,
-                cue.mood,
-                frame_idx,
-            );
-        }
-
-        // 4b. Panda between the two (Chinese slipped into a line): on the desk at the centre mark,
-        // drawn before the zoom so it pans and zooms with the set.
-        if self.panda_frames > 0 {
-            let fade = crate::panda::fade_for(self.panda_frames);
-            self.panda_anchor = ((view_x(GUEST_MARK_X, self.camera_x) + dx) as f32, PANDA_FOCUS_Y);
-            crate::panda::draw_panda(
-                buf,
-                view_x(GUEST_MARK_X, self.camera_x) + dx,
-                468,
-                0.82,
-                frame_idx,
-                fade,
-            );
-            self.panda_frames -= 1;
-        }
-
-        // The viewfinder is the centre band. Pan already slid the set; zoom resamples
-        // that picture. Spill is covered, then the thinking columns and the HUD sit in
-        // screen space so they do not pan or zoom.
-        self.apply_viewfinder_zoom(buf, dx);
-    }
-
-    /// T-45: left = live code, centre = artefacts, right = Mac & PC, MC pops up in the centre.
-    #[allow(clippy::too_many_arguments)]
-    fn render_new_layout(
-        &mut self,
-        buf: &mut [u8],
-        frame_idx: u64,
-        state: AirState,
-        is_nukumi: bool,
-        is_robo: bool,
-        is_guest: bool,
-        is_mc: bool,
-        mouth_open: f32,
-        cue: &SceneCue,
-        overlay: Option<&SubtitleOverlay>,
-        blink: bool,
-        pan: i32,
-        active_speaker: &str,
-        brain: &str,
-    ) {
-        use crate::layout::{self, CENTRE_W, MC_SCALE};
-
-        // RIGHT column: today's studio, drawn by the same code with a sideways offset (desk, camera pan and
-        // zoom, guest, prop, panda, Mac and PC or their drawings). It goes first so that whatever spills out of
-        // the column is wiped by the flat sides below. The old centre is no longer drawn, so this nets out.
-        self.draw_studio(
-            buf,
-            layout::STUDIO_DX,
-            layout::BACKDROP_COL0,
-            frame_idx,
-            state,
-            cue,
-            pan,
-            blink,
-            is_nukumi,
-            is_robo,
-            is_guest,
-            mouth_open,
-        );
-        // Flat sides: everything left of the studio, and the thin gutters beside it.
-        fill_rect(buf, 0, 0, layout::STUDIO_X0, HEIGHT as i32, SIDE_FILL, 255);
-        fill_rect(buf, layout::STUDIO_X1, 0, WIDTH as i32 - layout::STUDIO_X1, HEIGHT as i32, SIDE_FILL, 255);
-        if state == AirState::Beep {
-            for k in 0..5 {
-                let gy = ((frame_idx * 37 + k * 131) % 440) as i32 + 20;
-                fill_rect(buf, layout::STUDIO_X0, gy, CENTRE_W, 3, [251, 191, 36], 95);
-            }
-        }
-        // The M1 status display (meter, JST clock, build stamp) is drawn later by `m1_meter::draw`, exactly as
-        // before. Keep what is under it flat, as it was in the old right column, so its pixels do not change.
-        layout::flatten_under_m1_status(buf);
-        layout::fill_gallery(buf);
-
-        // Left: live code. Centre: browser source (when on and fresh) else artefacts. Cached; row memcpy only.
-        crate::selfportrait::draw_code_column(buf, frame_idx);
-        if !crate::browser_src::blit(buf) {
-            crate::selfportrait::draw_artifacts(buf);
-        }
-
-        draw_thinking_columns(buf);
-
-        // MC popup: slides in from the right edge into the right column (over the studio picture, behind the M1 status display).
-        if let Some(rn) = self.rust_nukumi.as_mut() {
-            if frame_idx % (FPS as u64) == 0 {
-                self.rust_nukumi_off = rust_nukumi_off_now();
-            }
-            if !self.rust_nukumi_off {
-                let (spans, t_ms): (&[MouthSpan], Option<u32>) = match self.lip.as_ref() {
-                    Some((s, t)) if is_mc => (s.as_slice(), Some(*t)),
-                    _ => (&[], None),
-                };
-                let lip = LipInput {
-                    speaking: is_mc && self.lip.is_some(),
-                    level: if is_mc { mouth_open } else { 0.0 },
-                    spans,
-                    t_ms,
-                };
-                self.mc_popup.tick(is_mc, t_ms, frame_idx);
-                // Keep lip-sync running even while she is off-screen.
-                let vis = self.mc_popup.visual();
-                let (bx, by) = layout::mc_box_at(vis);
-                // step() wants the un-swayed origin; sway is applied inside.
-                let (_ox, _oy, blink_v) = rn.step(frame_idx, &lip, bx, by);
-                if !self.mc_popup.hidden() {
-                    let clip = layout::mc_clip();
-                    rn.draw_ex(buf, _ox, _oy, MC_SCALE, blink_v, rn.brow(), false, Some(clip));
-                    let look = rn.look();
-                    // The caption band keeps the right column's own edges (as when she stood still); it is as wide as
-                    // the column and centred over her, so it wipes in and out at the column edge with her slide.
-                    let cclip = layout::caption_clip();
-                    let mc_w = (crate::rust_nukumi::SPRITE_W as f32 * MC_SCALE).round() as i32;
-                    let cap_x = (bx + mc_w / 2 - (cclip.1 - cclip.0) / 2).clamp(cclip.0, cclip.1);
-                    layout::draw_caption_for(buf, cap_x, by, cclip.0, cclip.1, look.name, look.name_en);
-                }
-            }
-        }
-
-        // Machine specs under Mac and PC, on top of the MC if she overlaps them.
-        self.draw_character_specs(buf, layout::STUDIO_DX);
-
-        // Roster and Japanese subtitle sit on top of the MC (P: 字幕は今の場所のまま).
-        draw_cb_lineup(buf, active_speaker, brain);
-
-        // HUD (LIVE / theme) stays at the top of the centre column, as today.
-        let (badge_bg, badge_txt) = if state == AirState::Beep {
-            ([217, 119, 6], "BEEP")
-        } else {
-            ([220, 38, 38], "LIVE")
-        };
-        let hud_x = CROP_CENTRE_X - CROP_HALF_W + 14;
-        let desk_line = desk_line_for(cue.theme);
-        fill_rect(buf, hud_x, 18, 88, 32, badge_bg, 240);
-        draw_ascii(buf, hud_x + 16, 26, 2, badge_txt, [255, 255, 255]);
-        let hud_tag = if cue.blocking == StageBlocking::Standard {
-            cue.theme.as_str().to_ascii_uppercase()
-        } else {
-            format!(
-                "{}-{}",
-                cue.theme.as_str().to_ascii_uppercase(),
-                cue.blocking.as_str().to_ascii_uppercase()
-            )
-        };
-        let pill_w = (hud_tag.len() as i32 * 12 + 24).max(120);
-        fill_rect(buf, hud_x + 96, 18, pill_w, 32, [15, 23, 42], 195);
-        draw_ascii(buf, hud_x + 108, 26, 2, &hud_tag, desk_line);
-        if left_status_on() {
-            draw_llm_panel(buf, &llm_panel_snapshot(), frame_idx);
-        }
-
-        // Japanese subtitle card stays at y 526..678, drawn last so the popping MC and the artefacts sit under it.
-        let accent = if state == AirState::Beep {
-            [251, 191, 36]
-        } else {
-            desk_line
-        };
-        let card_x = CROP_CENTRE_X - CROP_HALF_W;
-        let card_w = CROP_HALF_W * 2;
-        fill_rect(buf, card_x, 526, card_w, 152, [12, 16, 28], 232);
-        fill_rect(buf, card_x, 526, 8, 152, accent, 255);
-        if let Some(ov) = overlay {
-            for oy in 0..ov.height.min(148) {
-                for ox in 0..ov.width.min((card_w - 8) as usize) {
-                    let s = (oy * ov.width + ox) * 3;
-                    let (r, g, b) = (ov.rgb[s], ov.rgb[s + 1], ov.rgb[s + 2]);
-                    let a = r.max(g).max(b);
-                    if a > 8 {
-                        blend_px(buf, card_x + 8 + ox as i32, 528 + oy as i32, [r, g, b], a);
-                    }
-                }
-            }
-        }
-    }
-
-    /// Where a point of the studio picture ends up on screen after the lens zoom of `apply_viewfinder_zoom`.
-    fn zoomed_x(&self, dx: i32, x: i32) -> i32 {
-        let zoom = self.camera_zoom;
-        if (zoom - ZOOM_NEUTRAL).abs() < 0.0005 {
-            return x;
-        }
-        let f = self.panda_focus.clamp(0.0, 1.0);
-        let cx = CROP_CENTRE_X + dx;
-        let ax = cx as f32 + (self.panda_anchor.0 - cx as f32) * f;
-        (ax + (x as f32 - ax) * zoom).round() as i32
-    }
-
-    /// Machine spec under each character (P 12/5: `M6 Mac mini 32GB` / `32GB RAM Gefo4060`), in the right column. Drawn
-    /// after the MC and the zoom, so it is always readable, follows the figure sideways through pan and zoom, and is cut
-    /// at the column edges together with the figure it belongs to.
-    fn draw_character_specs(&self, buf: &mut [u8], dx: i32) {
-        let clip = (crate::layout::STUDIO_X0, crate::layout::STUDIO_X1);
-        let toks = CHAR_TOK_S.lock().map(|g| *g).unwrap_or([0.0; 2]);
-        for (who, world_x, spec, tok) in [
-            (Who::Mac, self.nukumi_x, CB_MAC_SPEC, toks[0]),
-            (Who::Pc, self.robo_x, CB_PC_SPEC, toks[1]),
-        ] {
-            let cx = self.zoomed_x(dx, view_x(world_x, self.camera_x) + dx);
-            let w = crate::nukumi_outfit::text_width_cjk(spec);
-            crate::nukumi_outfit::draw_ui_text_clip(
-                buf,
-                WIDTH as i32,
-                HEIGHT as i32,
-                cx - w / 2,
-                SPEC_LABEL_Y,
-                spec,
-                who.name_colour(),
-                Some([10, 10, 14]),
-                clip,
-            );
-            if let Some(t) = char_tok_s_text(tok) {
-                let tw = crate::nukumi_outfit::text_width_cjk(&t);
-                crate::nukumi_outfit::draw_ui_text_clip(
-                    buf,
-                    WIDTH as i32,
-                    HEIGHT as i32,
-                    cx - tw / 2,
-                    TOK_S_LABEL_Y,
-                    &t,
-                    who.name_colour(),
-                    Some([10, 10, 14]),
-                    clip,
-                );
-            }
-        }
-    }
-
     fn update_motion_metric(&mut self, buf: &[u8]) {
-        // Subsample every 64th pixel (~14,400 samples) for O(1) zero-overhead visual motion %
         let step = 64 * 3;
         let n_samples = buf.len() / step;
         if self.prev_subsample.len() != n_samples {
@@ -1356,39 +832,9 @@ impl StageWorld {
         }
         self.last_motion_pct = (changed as f32 * 100.0) / (n_samples.max(1) as f32);
     }
-
-    /// Magnify or shrink the picture already framed by the pan. The face mark stays put
-    /// because the lens is centred on the viewfinder. Screen-space layers are drawn later.
-    fn apply_viewfinder_zoom(&mut self, buf: &mut [u8], dx: i32) {
-        let zoom = self.camera_zoom;
-        if (zoom - ZOOM_NEUTRAL).abs() < 0.0005 {
-            return;
-        }
-        self.zoom_scratch.clear();
-        self.zoom_scratch.extend_from_slice(buf);
-        let inv = 1.0 / zoom;
-        // The lens zooms about the screen centre; locked onto the panda it zooms about the panda.
-        let f = self.panda_focus.clamp(0.0, 1.0);
-        let cx = CROP_CENTRE_X + dx;
-        let ax = cx as f32 + (self.panda_anchor.0 - cx as f32) * f;
-        let ay = FACING_Y + (self.panda_anchor.1 - FACING_Y) * f;
-        let x0 = (cx - CROP_HALF_W).max(0);
-        let x1 = (cx + CROP_HALF_W).min(WIDTH as i32);
-        for y in 0..HEIGHT as i32 {
-            let sy = ay + (y as f32 - ay) * inv;
-            for x in x0..x1 {
-                let sx = ax + (x as f32 - ax) * inv;
-                let px = sample_bilinear(&self.zoom_scratch, sx, sy);
-                let d = ((y as usize) * WIDTH + (x as usize)) * 3;
-                buf[d] = px[0];
-                buf[d + 1] = px[1];
-                buf[d + 2] = px[2];
-            }
-        }
-    }
 }
 
-/// Stateless single-frame helper preserved for backward compatibility.
+/// Stateless one-shot render helper (uses standby canvas + checkpoint overlays).
 pub fn render_frame(
     buf: &mut [u8],
     state: AirState,
@@ -1397,742 +843,366 @@ pub fn render_frame(
     mouth_open: f32,
     overlay: Option<&SubtitleOverlay>,
 ) {
-    let mut world = StageWorld::new();
-    let cue = SceneCue::infer(active_speaker, "", state, "");
-    world.step_and_render(
-        buf,
-        state,
-        frame_idx,
-        active_speaker,
-        mouth_open,
-        &cue,
-        overlay,
-        OTHER_LINE_BRAIN,
-    );
+    let mut world = StageWorld::from_optional_canvas_path(None);
+    world.step_and_render(buf, state, frame_idx, active_speaker, mouth_open, overlay);
+}
+
+// ---------------------------------------------------------------------------
+// Overflow-safe, bounds-checked RGB24 rasterizers
+// ---------------------------------------------------------------------------
+
+fn fill_bg(buf: &mut [u8], color: [u8; 3]) {
+    for px in buf[..FRAME_BYTES].chunks_exact_mut(3) {
+        px.copy_from_slice(&color);
+    }
 }
 
 #[inline]
-fn scale_i(v: i32, s: f32) -> i32 {
-    ((v as f32) * s).round() as i32
-}
-
-#[inline]
-pub(crate) fn blend_px(buf: &mut [u8], x: i32, y: i32, c: [u8; 3], alpha: u8) {
+fn blend_px(buf: &mut [u8], x: i32, y: i32, c: [u8; 3], alpha: u8) {
     if x < 0 || y < 0 || x >= WIDTH as i32 || y >= HEIGHT as i32 || alpha == 0 {
         return;
     }
-    let idx = ((y as usize) * WIDTH + (x as usize)) * 3;
+    let idx = (y as usize * WIDTH + x as usize) * 3;
     if alpha == 255 {
         buf[idx] = c[0];
         buf[idx + 1] = c[1];
         buf[idx + 2] = c[2];
     } else {
         let a = alpha as u16;
-        let ia = 255 - a;
-        buf[idx] = ((c[0] as u16 * a + buf[idx] as u16 * ia) / 255) as u8;
-        buf[idx + 1] = ((c[1] as u16 * a + buf[idx + 1] as u16 * ia) / 255) as u8;
-        buf[idx + 2] = ((c[2] as u16 * a + buf[idx + 2] as u16 * ia) / 255) as u8;
+        let inv = 255 - a;
+        buf[idx] = ((buf[idx] as u16 * inv + c[0] as u16 * a) / 255) as u8;
+        buf[idx + 1] = ((buf[idx + 1] as u16 * inv + c[1] as u16 * a) / 255) as u8;
+        buf[idx + 2] = ((buf[idx + 2] as u16 * inv + c[2] as u16 * a) / 255) as u8;
     }
 }
 
-pub(crate) fn fill_rect(buf: &mut [u8], x0: i32, y0: i32, w: i32, h: i32, c: [u8; 3], alpha: u8) {
-    let xs = x0.max(0);
-    let ys = y0.max(0);
-    let xe = (x0 + w).min(WIDTH as i32);
-    let ye = (y0 + h).min(HEIGHT as i32);
-    for y in ys..ye {
-        for x in xs..xe {
-            blend_px(buf, x, y, c, alpha);
+fn fill_rect(buf: &mut [u8], x: i32, y: i32, w: i32, h: i32, c: [u8; 3], alpha: u8) {
+    if w <= 0 || h <= 0 || alpha == 0 {
+        return;
+    }
+    let xs = x.max(0);
+    let ys = y.max(0);
+    let xe = x.saturating_add(w).min(WIDTH as i32);
+    let ye = y.saturating_add(h).min(HEIGHT as i32);
+    if xs >= xe || ys >= ye {
+        return;
+    }
+    for py in ys..ye {
+        for px in xs..xe {
+            blend_px(buf, px, py, c, alpha);
         }
     }
 }
 
 fn fill_circle(buf: &mut [u8], cx: i32, cy: i32, r: i32, c: [u8; 3], alpha: u8) {
-    if r <= 0 {
+    if r <= 0 || alpha == 0 {
         return;
     }
-    let r2 = r * r;
-    for dy in -r..=r {
-        for dx in -r..=r {
-            if dx * dx + dy * dy <= r2 {
-                blend_px(buf, cx + dx, cy + dy, c, alpha);
-            }
-        }
-    }
-}
-
-fn desk_line_for(theme: StageTheme) -> [u8; 3] {
-    match theme {
-        StageTheme::Kotatsu => [217, 119, 6],
-        StageTheme::Cyber => [56, 189, 248],
-        StageTheme::Ninkyo => [225, 29, 72],
-        StageTheme::Breeze => [129, 140, 248],
-    }
-}
-
-fn render_themed_backdrop(
-    buf: &mut [u8],
-    frame_idx: u64,
-    base_rgb: (f32, f32, f32),
-    theme: StageTheme,
-    state: AirState,
-    spot_x: i32,
-    pan: i32,
-    col0: i32,
-) {
-    let col0 = col0.clamp(0, WIDTH as i32) as usize;
-    for y in 0..HEIGHT {
-        let fy = (y as f32) / (HEIGHT as f32);
-        let r = (base_rgb.0 + 18.0 * fy).clamp(6.0, 240.0) as u8;
-        let g = (base_rgb.1 + 20.0 * fy).clamp(6.0, 240.0) as u8;
-        let b = (base_rgb.2 + 30.0 * fy).clamp(10.0, 245.0) as u8;
-        let row = y * WIDTH * 3;
-        for x in col0..WIDTH {
-            let p = row + x * 3;
-            buf[p] = r;
-            buf[p + 1] = g;
-            buf[p + 2] = b;
-        }
-    }
-
-    // Theme art is authored on the set. `pan` slides it with the camera; the side columns are painted over later.
-    let band_x0 = spot_x - CROP_HALF_W;
-    let band_w = CROP_HALF_W * 2;
-    match theme {
-        StageTheme::Kotatsu => {
-            let pulse = (((frame_idx as f32) * 0.08).sin() * 10.0) as i32;
-            fill_circle(buf, spot_x + pan, 340, 150 + pulse, [145, 62, 32], 70);
-            for i in 0..6 {
-                let px = band_x0 + pan + 36 + (i * 58) + (((frame_idx as f32 * 0.05) + i as f32).sin() * 10.0) as i32;
-                let py = 430 - (((frame_idx * 2 + (i as u64) * 43) % 280) as i32);
-                fill_circle(buf, px, py, 5 + (i % 3) * 2, [253, 186, 116], 80);
-            }
-        }
-        StageTheme::Cyber => {
-            let scroll = ((frame_idx * 2) % 48) as i32;
-            let mut gx = band_x0 - 48 + pan.rem_euclid(48);
-            while gx < band_x0 + band_w {
-                fill_rect(buf, gx, 0, 1, 470, [30, 64, 110], 90);
-                gx += 48;
-            }
-            for gy in (0..470).step_by(48) {
-                let y = (gy + scroll) % 470;
-                fill_rect(buf, band_x0, y, band_w, 1, [38, 92, 148], 90);
-            }
-        }
-        StageTheme::Ninkyo => {
-            let flash = if state == AirState::Beep { 110 } else { 64 };
-            fill_circle(buf, spot_x + pan, 280, 150, [185, 28, 48], flash);
-            for i in 0..8 {
-                let px = band_x0 + pan + ((frame_idx * 5 + i * 53) % (band_w as u64)) as i32;
-                let py = 450 - (((frame_idx * 4 + i * 67) % 360) as i32);
-                fill_rect(buf, px, py, 4, 8, [251, 146, 60], 150);
-            }
-        }
-        StageTheme::Breeze => {
-            fill_rect(buf, band_x0 + pan + 28, 64, band_w - 56, 220, [12, 18, 38], 190);
-            fill_rect(buf, band_x0 + pan + 28, 64, band_w - 56, 3, [99, 102, 241], 210);
-            fill_circle(buf, spot_x + pan + 70, 120, 22, [254, 249, 195], 220);
-            for i in 0..10 {
-                let px = band_x0 + pan + ((frame_idx * 2 + i * 41) % (band_w as u64)) as i32;
-                let py = ((frame_idx * 2 + i * 53) % 460) as i32;
-                fill_circle(buf, px, py, 3, [224, 231, 255], 140);
-            }
-        }
-    }
-
-    // Spotlight stays inside the column.
-    for band in 0..7 {
-        let y0 = band * 66;
-        let half_w = (70 + band * 16).min(CROP_HALF_W - 24);
-        fill_rect(buf, spot_x - half_w, y0, half_w * 2, 66, [255, 248, 220], 16);
-    }
-}
-
-/// Rounded rectangle, one row at a time (corner inset from the circle). Used by the Mac and PC bodies.
-#[allow(clippy::too_many_arguments)]
-fn fill_round_rect(buf: &mut [u8], x: i32, y: i32, w: i32, h: i32, r: i32, c: [u8; 3], alpha: u8) {
-    if w <= 0 || h <= 0 {
+    let r = r.min(MAX_RADIUS);
+    let xs = cx.saturating_sub(r).max(0);
+    let xe = cx.saturating_add(r).min(WIDTH as i32 - 1);
+    let ys = cy.saturating_sub(r).max(0);
+    let ye = cy.saturating_add(r).min(HEIGHT as i32 - 1);
+    if xs > xe || ys > ye {
         return;
     }
-    let r = r.min(w / 2).min(h / 2).max(0);
-    for dy in 0..h {
-        let edge = dy.min(h - 1 - dy);
-        let inset = if edge < r {
-            let k = (r - edge) as f32;
-            r - (((r * r) as f32 - k * k).max(0.0).sqrt().round() as i32)
+    let r2 = (r as i64) * (r as i64);
+    for py in ys..=ye {
+        let dy = (py - cy) as i64;
+        let dy2 = dy * dy;
+        for px in xs..=xe {
+            let dx = (px - cx) as i64;
+            if dx * dx + dy2 <= r2 {
+                blend_px(buf, px, py, c, alpha);
+            }
+        }
+    }
+}
+
+fn fill_ellipse(buf: &mut [u8], cx: i32, cy: i32, rx: i32, ry: i32, c: [u8; 3], alpha: u8) {
+    if rx <= 0 || ry <= 0 || alpha == 0 {
+        return;
+    }
+    let rx = rx.min(MAX_RADIUS);
+    let ry = ry.min(MAX_RADIUS);
+    let xs = cx.saturating_sub(rx).max(0);
+    let xe = cx.saturating_add(rx).min(WIDTH as i32 - 1);
+    let ys = cy.saturating_sub(ry).max(0);
+    let ye = cy.saturating_add(ry).min(HEIGHT as i32 - 1);
+    if xs > xe || ys > ye {
+        return;
+    }
+    let rx2 = (rx as i64) * (rx as i64);
+    let ry2 = (ry as i64) * (ry as i64);
+    let rhs = rx2 * ry2;
+    for py in ys..=ye {
+        let dy = (py - cy) as i64;
+        let dy2_rx2 = dy * dy * rx2;
+        for px in xs..=xe {
+            let dx = (px - cx) as i64;
+            if dx * dx * ry2 + dy2_rx2 <= rhs {
+                blend_px(buf, px, py, c, alpha);
+            }
+        }
+    }
+}
+
+/// Liang-Barsky parametric segment clipping to `[xmin, xmax] x [ymin, ymax]`.
+fn clip_segment(
+    x1: f64,
+    y1: f64,
+    x2: f64,
+    y2: f64,
+    xmin: f64,
+    ymin: f64,
+    xmax: f64,
+    ymax: f64,
+) -> Option<(f64, f64, f64, f64)> {
+    let dx = x2 - x1;
+    let dy = y2 - y1;
+    let mut t0 = 0.0f64;
+    let mut t1 = 1.0f64;
+    let checks = [
+        (-dx, x1 - xmin),
+        (dx, xmax - x1),
+        (-dy, y1 - ymin),
+        (dy, ymax - y1),
+    ];
+    for (p, q) in checks {
+        if p == 0.0 {
+            if q < 0.0 {
+                return None;
+            }
         } else {
-            0
-        };
-        fill_rect(buf, x + inset, y + dy, w - 2 * inset, 1, c, alpha);
+            let t = q / p;
+            if p < 0.0 {
+                if t > t1 {
+                    return None;
+                }
+                if t > t0 {
+                    t0 = t;
+                }
+            } else {
+                if t < t0 {
+                    return None;
+                }
+                if t < t1 {
+                    t1 = t;
+                }
+            }
+        }
     }
+    Some((x1 + t0 * dx, y1 + t0 * dy, x1 + t1 * dx, y1 + t1 * dy))
 }
 
-/// The Mac: a short, wide, rounded silver all-in-one with a dark screen for a face (eyes, a mouth bar that
-/// follows `mouth_open`) and a plain ring on the chin. No logo of any kind. Anchor `(nx, ny)` is the top of
-/// the body; the feet end about 198 units below it. Idle (`!active`) is slightly see-through, as before.
-#[allow(clippy::too_many_arguments)]
-fn draw_nukumi(
-    buf: &mut [u8],
-    nx: i32,
-    ny: i32,
-    scale: f32,
-    active: bool,
-    blink: bool,
-    mouth_open: f32,
-    mood: ActingMood,
-    frame_idx: u64,
-) {
-    // The all-in-one is drawn a little larger than the tower's unit so the pair reads at stream size.
-    let scale = scale * MAC_SIZE_BOOST;
-    let s = |v: i32| scale_i(v, scale);
-    let dim_alpha = if active { 255 } else { 215 };
-    let alu = [226, 230, 236];
-    let alu_shade = [196, 202, 211];
+fn draw_line(buf: &mut [u8], x1: i32, y1: i32, x2: i32, y2: i32, thickness: i32, c: [u8; 3]) {
+    let t = thickness.clamp(1, MAX_LINE_THICKNESS);
+    let pad = t as f64;
+    let Some((cx1, cy1, cx2, cy2)) = clip_segment(
+        x1 as f64,
+        y1 as f64,
+        x2 as f64,
+        y2 as f64,
+        -pad,
+        -pad,
+        WIDTH as f64 + pad,
+        HEIGHT as f64 + pad,
+    ) else {
+        return;
+    };
 
-    // Feet, then the shell (a darker lower band gives the aluminium a bevel without a second full layer).
-    fill_round_rect(buf, nx - s(76), ny + s(166), s(36), s(32), s(7), alu_shade, dim_alpha);
-    fill_round_rect(buf, nx + s(40), ny + s(166), s(36), s(32), s(7), alu_shade, dim_alpha);
-    fill_round_rect(buf, nx - s(112), ny, s(224), s(176), s(38), alu, dim_alpha);
-    fill_round_rect(buf, nx - s(100), ny + s(150), s(200), s(22), s(14), alu_shade, dim_alpha);
-
-    // Screen face.
-    let rage = active && mood == ActingMood::RageBeep;
-    let edge = if rage { [127, 29, 29] } else { [60, 66, 78] };
-    fill_round_rect(buf, nx - s(92), ny + s(16), s(184), s(112), s(18), edge, 255);
-    fill_round_rect(buf, nx - s(88), ny + s(20), s(176), s(104), s(15), [30, 34, 42], 255);
-
-    let eye_y = ny + s(58);
-    let eye_c = [232, 236, 240];
-    if blink || (active && mood == ActingMood::SleepySink) {
-        fill_rect(buf, nx - s(46), eye_y, s(24), 4, eye_c, 255);
-        fill_rect(buf, nx + s(22), eye_y, s(24), 4, eye_c, 255);
-        if active && mood == ActingMood::SleepySink {
-            let zy = ny - s(8) - ((frame_idx % 45) as i32);
-            draw_ascii(buf, nx + s(92), zy, 2, "ZZZ", [199, 210, 254]);
+    if t == 1 {
+        let steps = (cx2 - cx1).abs().max((cy2 - cy1).abs()).ceil() as i32;
+        let steps = steps.clamp(0, (WIDTH + HEIGHT) as i32 + 4);
+        if steps == 0 {
+            blend_px(buf, cx1.round() as i32, cy1.round() as i32, c, 255);
+            return;
         }
+        let inv = 1.0 / (steps as f64);
+        for i in 0..=steps {
+            let u = (i as f64) * inv;
+            let x = (cx1 + (cx2 - cx1) * u).round() as i32;
+            let y = (cy1 + (cy2 - cy1) * u).round() as i32;
+            blend_px(buf, x, y, c, 255);
+        }
+        return;
+    }
+
+    // Order endpoints so ay <= by for tight scanline interval clipping.
+    let (ax, ay, bx, by) = if cy1 <= cy2 {
+        (cx1, cy1, cx2, cy2)
     } else {
-        fill_circle(buf, nx - s(34), eye_y, s(10), eye_c, 255);
-        fill_circle(buf, nx + s(34), eye_y, s(10), eye_c, 255);
-        if rage {
-            // Angry brows on the screen.
-            fill_rect(buf, nx - s(52), eye_y - s(24), s(36), 5, [239, 68, 68], 255);
-            fill_rect(buf, nx + s(16), eye_y - s(24), s(36), 5, [239, 68, 68], 255);
-        }
+        (cx2, cy2, cx1, cy1)
+    };
+    let dx = bx - ax;
+    let dy = by - ay;
+    let len2 = dx * dx + dy * dy;
+    let r = (t as f64) * 0.5;
+    if len2 < 1e-6 {
+        fill_circle(buf, ax.round() as i32, ay.round() as i32, t / 2, c, 255);
+        return;
     }
 
-    // Mouth: a bar on the screen whose height follows the voice.
-    let mh = if active { 5 + s((mouth_open * 20.0) as i32) } else { 5 };
-    let mouth_c = if rage { [248, 113, 113] } else { [200, 206, 214] };
-    fill_round_rect(buf, nx - s(24), ny + s(88), s(48), mh.max(4), (mh / 4).max(1), mouth_c, 255);
+    let inv_len2 = 1.0 / len2;
+    let r2 = r * r;
+    let y_min = ((ay - r).floor() as i32).max(0);
+    let y_max = ((by + r).ceil() as i32).min(HEIGHT as i32 - 1);
+    if y_min > y_max {
+        return;
+    }
 
-    // Chin: a plain ring and a tiny status light (red when raging).
-    let (cx, cy) = (nx, ny + s(150));
-    fill_circle(buf, cx, cy, s(14), [150, 156, 166], dim_alpha);
-    fill_circle(buf, cx, cy, s(9), alu_shade, dim_alpha);
-    fill_circle(buf, cx, cy, s(4), if rage { [239, 68, 68] } else { [56, 189, 248] }, 255);
+    let horiz = dy < 1e-6;
+    let x_min_all = (ax.min(bx) - r).floor() as i32;
+    let x_max_all = (ax.max(bx) + r).ceil() as i32;
+
+    for y in y_min..=y_max {
+        let yf = y as f64;
+        let (x_lo, x_hi) = if horiz {
+            (x_min_all.max(0), x_max_all.min(WIDTH as i32 - 1))
+        } else {
+            let u0 = ((yf - r - ay) / dy).clamp(0.0, 1.0);
+            let u1 = ((yf + r - ay) / dy).clamp(0.0, 1.0);
+            let xa = ax + u0 * dx;
+            let xb = ax + u1 * dx;
+            (
+                ((xa.min(xb) - r).floor() as i32).max(0),
+                ((xa.max(xb) + r).ceil() as i32).min(WIDTH as i32 - 1),
+            )
+        };
+        if x_lo > x_hi {
+            continue;
+        }
+        let py = yf - ay;
+        let row_off = (y as usize) * WIDTH * 3;
+        for x in x_lo..=x_hi {
+            let px = (x as f64) - ax;
+            let u = ((px * dx + py * dy) * inv_len2).clamp(0.0, 1.0);
+            let ex = px - u * dx;
+            let ey = py - u * dy;
+            if ex * ex + ey * ey <= r2 {
+                let idx = row_off + (x as usize) * 3;
+                buf[idx] = c[0];
+                buf[idx + 1] = c[1];
+                buf[idx + 2] = c[2];
+            }
+        }
+    }
 }
 
-#[cfg(test)]
-#[path = "stage_chardesign_tests.rs"]
-mod chardesign_t37;
-
-const MAC_SIZE_BOOST: f32 = 1.12;
-const PC_RGB: [[u8; 3]; 7] = [
-    [34, 211, 238],
-    [56, 189, 248],
-    [129, 140, 248],
-    [167, 139, 250],
-    [192, 132, 252],
-    [232, 121, 249],
-    [244, 114, 182],
-];
-const PC_AMBER: [[u8; 3]; 7] = [
-    [253, 224, 71],
-    [251, 191, 36],
-    [245, 158, 11],
-    [251, 191, 36],
-    [253, 224, 71],
-    [245, 158, 11],
-    [251, 191, 36],
-];
-const PC_COLD: [[u8; 3]; 7] = [
-    [103, 232, 249],
-    [34, 211, 238],
-    [6, 182, 212],
-    [34, 211, 238],
-    [103, 232, 249],
-    [34, 211, 238],
-    [6, 182, 212],
-];
-
-/// The PC: a tall black mid-tower. Intake fan on top, LED-bar face with eyes and a mouth bar that follows
-/// `mouth_open`, a graphics-card window, a vent jaw and an RGB strip down the side. No logo. Anchor `(rx, ry)`
-/// is the middle of the face; the case runs from -118 to +196 units around it, which keeps the top under the
-/// English flash plate. BEEP turns the lights amber, ColdData squints the eyes and keeps the laser HUD.
-#[allow(clippy::too_many_arguments)]
-fn draw_robo_anka(
+fn render_canvas_shapes(
     buf: &mut [u8],
-    rx: i32,
-    ry: i32,
-    scale: f32,
-    active: bool,
-    blink: bool,
+    shapes: &[CanvasShape],
+    active_role: Role,
     mouth_open: f32,
-    state: AirState,
-    cue: &SceneCue,
-    frame_idx: u64,
 ) {
-    let s = |v: i32| scale_i(v, scale);
-    let cold = active && cue.mood == ActingMood::ColdData;
-    let led_col = if state == AirState::Beep {
+    for shape in shapes {
+        match *shape {
+            CanvasShape::Rect {
+                x,
+                y,
+                w,
+                h,
+                color,
+                role,
+                mouth_scale,
+            } => {
+                let factor = if role == Some(active_role) && mouth_scale > 0.0 {
+                    1.0 + mouth_open * mouth_scale.clamp(0.0, 2.0)
+                } else {
+                    1.0
+                };
+                let h_eff = ((h as f32) * factor).round().max(0.0) as i32;
+                let y_eff = y.saturating_sub((h_eff - h) / 2);
+                fill_rect(buf, x, y_eff, w, h_eff, color, 255);
+            }
+            CanvasShape::Circle {
+                cx,
+                cy,
+                r,
+                color,
+                role,
+                mouth_scale,
+            } => {
+                let factor = if role == Some(active_role) && mouth_scale > 0.0 {
+                    1.0 + mouth_open * mouth_scale.clamp(0.0, 2.0)
+                } else {
+                    1.0
+                };
+                let r_eff = ((r as f32) * factor).round().clamp(0.0, MAX_RADIUS as f32) as i32;
+                fill_circle(buf, cx, cy, r_eff, color, 255);
+            }
+            CanvasShape::Ellipse {
+                cx,
+                cy,
+                rx,
+                ry,
+                color,
+                role,
+                mouth_scale,
+            } => {
+                let factor = if role == Some(active_role) && mouth_scale > 0.0 {
+                    1.0 + mouth_open * mouth_scale.clamp(0.0, 2.0)
+                } else {
+                    1.0
+                };
+                let ry_eff = ((ry as f32) * factor).round().clamp(0.0, MAX_RADIUS as f32) as i32;
+                fill_ellipse(buf, cx, cy, rx, ry_eff, color, 255);
+            }
+            CanvasShape::Line {
+                x1,
+                y1,
+                x2,
+                y2,
+                thickness,
+                color,
+            } => {
+                draw_line(buf, x1, y1, x2, y2, thickness, color);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Rust-fixed checkpoint overlays: badge, subtitle card, NICE_BOAT
+// ---------------------------------------------------------------------------
+
+fn draw_status_badge(buf: &mut [u8], state: AirState) {
+    let (badge_bg, badge_txt) = match state {
+        AirState::Beep => ([217, 119, 6], "BEEP"),
+        AirState::Live | AirState::NiceBoat => ([220, 38, 38], "LIVE"),
+    };
+    fill_rect(buf, 20, 18, 88, 32, badge_bg, 240);
+    draw_ascii(buf, 36, 26, 2, badge_txt, [255, 255, 255]);
+}
+
+fn draw_subtitle_card(buf: &mut [u8], state: AirState, overlay: Option<&SubtitleOverlay>) {
+    let card_w = 406i32;
+    let card_x = (WIDTH as i32 - card_w) / 2; // 437
+    let card_y = 526i32;
+    let card_h = 152i32;
+    fill_rect(buf, card_x, card_y, card_w, card_h, [12, 16, 28], 232);
+    let accent = if state == AirState::Beep {
         [251, 191, 36]
-    } else if cold {
-        [34, 211, 238]
     } else {
         [56, 189, 248]
     };
-    let palette = if state == AirState::Beep {
-        &PC_AMBER
-    } else if cold {
-        &PC_COLD
-    } else {
-        &PC_RGB
-    };
-
-    // Side handles, case, inner panel.
-    fill_round_rect(buf, rx - s(94), ry - s(78), s(18), s(22), s(4), [50, 54, 64], 255);
-    fill_round_rect(buf, rx + s(76), ry - s(78), s(18), s(22), s(4), [50, 54, 64], 255);
-    fill_round_rect(buf, rx - s(78), ry - s(118), s(156), s(314), s(10), [28, 30, 38], 255);
-    fill_round_rect(buf, rx - s(72), ry - s(112), s(130), s(302), s(8), [18, 20, 26], 255);
-
-    // RGB strip: it flows while the PC is talking, and sits still when it is not.
-    let shift = if active { (frame_idx / 4) as usize } else { 0 };
-    for i in 0..7usize {
-        fill_round_rect(
-            buf,
-            rx + s(62),
-            ry - s(104) + (i as i32) * s(28),
-            s(10),
-            s(22),
-            s(3),
-            palette[(i + shift) % 7],
-            255,
-        );
-    }
-
-    // Intake fan: seven curved blades, spinning while the PC talks.
-    let (fx, fy, fr) = (rx - s(6), ry - s(70), s(38));
-    fill_circle(buf, fx, fy, fr, led_col, 255);
-    fill_circle(buf, fx, fy, fr - 2, [12, 14, 20], 255);
-    let spin = if active { frame_idx as f32 * 0.14 } else { 0.0 };
-    for k in 0..7 {
-        let a0 = spin + (k as f32) * std::f32::consts::TAU / 7.0;
-        for j in 1..=6 {
-            let t = j as f32 / 6.0;
-            let r = 7.0 + t * (fr as f32 - 11.0);
-            let a = a0 + t * 0.9;
-            let px = fx + (r * a.cos()).round() as i32;
-            let py = fy + (r * a.sin()).round() as i32;
-            fill_circle(buf, px, py, (1.0 + t * 2.2 * scale).round() as i32, [86, 94, 110], 255);
-        }
-    }
-    fill_circle(buf, fx, fy, s(8), [48, 52, 62], 255);
-
-    // Face: LED eyes and a mouth bar.
-    let eye_h = if blink {
-        3
-    } else if cold {
-        s(7).max(4)
-    } else {
-        s(14).max(5)
-    };
-    let eye_c = [103, 232, 249];
-    fill_round_rect(buf, rx - s(40), ry - s(6), s(26), eye_h, 2, eye_c, 255);
-    fill_round_rect(buf, rx + s(6), ry - s(6), s(26), eye_h, 2, eye_c, 255);
-    let rm_h = if active { 6 + s((mouth_open * 20.0) as i32) } else { 6 };
-    fill_round_rect(buf, rx - s(26), ry + s(22), s(56), rm_h.max(4), (rm_h / 4).max(1), [250, 204, 21], 255);
-
-    // Power light, then the graphics-card window with two small fans.
-    fill_circle(buf, rx - s(54), ry + s(72), s(5), led_col, 255);
-    fill_round_rect(buf, rx - s(56), ry + s(88), s(106), s(48), s(6), [10, 12, 16], 255);
-    for fcx in [rx - s(24), rx + s(22)] {
-        let fcy = ry + s(112);
-        fill_circle(buf, fcx, fcy, s(15), [44, 48, 58], 255);
-        fill_circle(buf, fcx, fcy, s(12), [14, 16, 22], 255);
-        fill_circle(buf, fcx, fcy, s(4), [70, 78, 94], 255);
-    }
-
-    // Vent jaw.
-    fill_round_rect(buf, rx - s(58), ry + s(148), s(112), s(38), s(5), [10, 12, 16], 255);
-    for i in 0..5 {
-        fill_rect(buf, rx - s(50), ry + s(154) + i * s(6), s(96), 2, [80, 86, 98], 255);
-    }
-
-    // ColdData laser HUD panel floating beside the PC.
-    if cold {
-        let hx = rx - s(250);
-        let hy = ry - s(92);
-        fill_rect(buf, hx, hy, 132, 64, [8, 22, 38], 215);
-        fill_rect(buf, hx, hy, 132, 3, [34, 211, 238], 255);
-        let label = if cue.data_tag.is_empty() {
-            "DATA OK"
-        } else {
-            cue.data_tag.as_str()
-        };
-        draw_ascii(buf, hx + 10, hy + 14, 2, label, [103, 232, 249]);
-        let bar_w = 24 + ((frame_idx * 5) % 92) as i32;
-        fill_rect(buf, hx + 10, hy + 42, bar_w, 8, [34, 211, 238], 235);
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_guest_actor(
-    buf: &mut [u8],
-    gx: i32,
-    gy: i32,
-    scale: f32,
-    gene: &ActorGene,
-    active: bool,
-    blink: bool,
-    mouth_open: f32,
-    mood: ActingMood,
-    frame_idx: u64,
-) {
-    // Crest: 0=Prongs, 1=Halo, 2=TwinPins, 3=Ribbon
-    match gene.crest {
-        0 => {
-            fill_rect(
-                buf,
-                gx - scale_i(28, scale),
-                gy - scale_i(112, scale),
-                scale_i(12, scale),
-                scale_i(38, scale),
-                [226, 232, 240],
-                255,
-            );
-            fill_rect(
-                buf,
-                gx + scale_i(16, scale),
-                gy - scale_i(112, scale),
-                scale_i(12, scale),
-                scale_i(38, scale),
-                [226, 232, 240],
-                255,
-            );
-        }
-        1 => {
-            let bob = (((frame_idx as f32) * 0.15).sin() * 5.0) as i32;
-            fill_rect(
-                buf,
-                gx - scale_i(42, scale),
-                gy - scale_i(98, scale) + bob,
-                scale_i(84, scale),
-                6,
-                [253, 224, 71],
-                235,
-            );
-        }
-        2 => {
-            // Twin cyber antenna pins with pulsing orb tips
-            let pulse = if (frame_idx / 8) % 2 == 0 {
-                [56, 189, 248]
-            } else {
-                [250, 204, 21]
-            };
-            for sx in [-32i32, 26i32] {
-                fill_rect(
-                    buf,
-                    gx + scale_i(sx, scale),
-                    gy - scale_i(114, scale),
-                    scale_i(6, scale),
-                    scale_i(40, scale),
-                    [148, 163, 184],
-                    255,
-                );
-                fill_circle(
-                    buf,
-                    gx + scale_i(sx + 3, scale),
-                    gy - scale_i(118, scale),
-                    scale_i(9, scale),
-                    pulse,
-                    255,
-                );
+    fill_rect(buf, card_x, card_y, 8, card_h, accent, 255);
+    if let Some(ov) = overlay {
+        let max_h = ov.height.min(148);
+        let max_w = ov.width.min((card_w - 8) as usize);
+        for oy in 0..max_h {
+            for ox in 0..max_w {
+                let s = (oy * ov.width + ox) * 3;
+                if s + 2 >= ov.rgb.len() {
+                    break;
+                }
+                let (r, g, b) = (ov.rgb[s], ov.rgb[s + 1], ov.rgb[s + 2]);
+                let a = r.max(g).max(b);
+                if a > 8 {
+                    blend_px(buf, card_x + 8 + ox as i32, 528 + oy as i32, [r, g, b], a);
+                }
             }
         }
-        _ => {
-            // Ribbon headband bow
-            fill_rect(
-                buf,
-                gx - scale_i(46, scale),
-                gy - scale_i(84, scale),
-                scale_i(92, scale),
-                scale_i(14, scale),
-                [225, 29, 72],
-                255,
-            );
-            fill_circle(
-                buf,
-                gx,
-                gy - scale_i(86, scale),
-                scale_i(16, scale),
-                [251, 191, 36],
-                255,
-            );
-        }
-    }
-
-    // Body silhouette from gene (0=Round, 1=ChipBox, 2=CapsulePlug, 3=DiamondSpirit)
-    match gene.body_shape {
-        1 => {
-            for p in 0..4 {
-                let py = gy - scale_i(48, scale) + p * scale_i(28, scale);
-                fill_rect(
-                    buf,
-                    gx - scale_i(88, scale),
-                    py,
-                    scale_i(18, scale),
-                    8,
-                    [250, 204, 21],
-                    255,
-                );
-                fill_rect(
-                    buf,
-                    gx + scale_i(70, scale),
-                    py,
-                    scale_i(18, scale),
-                    8,
-                    [250, 204, 21],
-                    255,
-                );
-            }
-            fill_rect(
-                buf,
-                gx - scale_i(70, scale),
-                gy - scale_i(72, scale),
-                scale_i(140, scale),
-                scale_i(148, scale),
-                gene.primary,
-                255,
-            );
-            fill_rect(
-                buf,
-                gx - scale_i(56, scale),
-                gy - scale_i(56, scale),
-                scale_i(112, scale),
-                scale_i(116, scale),
-                gene.secondary,
-                255,
-            );
-        }
-        2 => {
-            fill_rect(
-                buf,
-                gx - scale_i(68, scale),
-                gy - scale_i(68, scale),
-                scale_i(136, scale),
-                scale_i(150, scale),
-                gene.primary,
-                255,
-            );
-            fill_circle(
-                buf,
-                gx,
-                gy - scale_i(4, scale),
-                scale_i(58, scale),
-                gene.secondary,
-                255,
-            );
-        }
-        3 => {
-            // Floating stepped DiamondSpirit / crystal octahedron silhouette!
-            let float_y = (((frame_idx as f32) * 0.14).sin() * 6.0) as i32;
-            let cy = gy + float_y;
-            let max_r = scale_i(86, scale).max(16);
-            for dy in -max_r..=max_r {
-                let half = (max_r - dy.abs()).max(1);
-                fill_rect(buf, gx - half, cy + dy, half * 2, 1, gene.primary, 245);
-            }
-            let in_r = scale_i(62, scale).max(10);
-            for dy in -in_r..=in_r {
-                let half = (in_r - dy.abs()).max(1);
-                fill_rect(buf, gx - half, cy + dy, half * 2, 1, gene.secondary, 255);
-            }
-        }
-        _ => {
-            fill_circle(
-                buf,
-                gx,
-                gy + scale_i(95, scale),
-                scale_i(78, scale),
-                gene.primary,
-                255,
-            );
-            fill_circle(buf, gx, gy, scale_i(72, scale), gene.primary, 255);
-            fill_circle(
-                buf,
-                gx,
-                gy + scale_i(6, scale),
-                scale_i(56, scale),
-                gene.secondary,
-                255,
-            );
-        }
-    }
-
-    let ey = gy - scale_i(10, scale);
-    if blink || (active && mood == ActingMood::SleepySink) {
-        fill_rect(
-            buf,
-            gx - scale_i(30, scale),
-            ey,
-            scale_i(16, scale),
-            4,
-            gene.eye_col,
-            255,
-        );
-        fill_rect(
-            buf,
-            gx + scale_i(14, scale),
-            ey,
-            scale_i(16, scale),
-            4,
-            gene.eye_col,
-            255,
-        );
-        if active && mood == ActingMood::SleepySink {
-            draw_ascii(
-                buf,
-                gx + scale_i(52, scale),
-                gy - scale_i(64, scale),
-                2,
-                "ZZZ",
-                [199, 210, 254],
-            );
-        }
-    } else {
-        fill_circle(
-            buf,
-            gx - scale_i(22, scale),
-            ey,
-            scale_i(7, scale),
-            gene.eye_col,
-            255,
-        );
-        fill_circle(
-            buf,
-            gx + scale_i(22, scale),
-            ey,
-            scale_i(7, scale),
-            gene.eye_col,
-            255,
-        );
-        if active && mood == ActingMood::RageBeep {
-            fill_rect(
-                buf,
-                gx - scale_i(32, scale),
-                ey - scale_i(12, scale),
-                scale_i(22, scale),
-                4,
-                [225, 29, 72],
-                255,
-            );
-            fill_rect(
-                buf,
-                gx + scale_i(10, scale),
-                ey - scale_i(12, scale),
-                scale_i(22, scale),
-                4,
-                [225, 29, 72],
-                255,
-            );
-        } else if active && mood == ActingMood::ColdData {
-            fill_rect(
-                buf,
-                gx - scale_i(42, scale),
-                ey - scale_i(6, scale),
-                scale_i(84, scale),
-                scale_i(12, scale),
-                [34, 211, 238],
-                145,
-            );
-        }
-    }
-    let mh = if active {
-        4 + scale_i((mouth_open * 22.0) as i32, scale)
-    } else {
-        4
-    };
-    fill_rect(
-        buf,
-        gx - scale_i(14, scale),
-        gy + scale_i(22, scale),
-        scale_i(28, scale),
-        mh.max(4),
-        [190, 24, 93],
-        255,
-    );
-
-    let tag_s: String = gene.tag.iter().collect();
-    fill_rect(buf, gx - 38, gy + scale_i(86, scale), 76, 22, [15, 23, 42], 220);
-    draw_ascii(
-        buf,
-        gx - 28,
-        gy + scale_i(90, scale),
-        2,
-        tag_s.trim(),
-        [255, 255, 255],
-    );
-}
-
-fn draw_desk_prop(buf: &mut [u8], cx: i32, cy: i32, prop: PropKind, frame_idx: u64) {
-    let wobble = (((frame_idx as f32) * 0.28).sin() * 4.0) as i32;
-    match prop {
-        PropKind::Pudding => {
-            fill_rect(buf, cx - 52, cy + 12, 104, 10, [241, 245, 249], 255);
-            fill_rect(
-                buf,
-                cx - 36 + wobble,
-                cy - 30,
-                72,
-                42,
-                [250, 204, 21],
-                255,
-            );
-            fill_rect(
-                buf,
-                cx - 32 + wobble,
-                cy - 40,
-                64,
-                14,
-                [120, 53, 15],
-                255,
-            );
-            fill_circle(buf, cx - 12 + wobble, cy - 12, 4, [30, 41, 59], 255);
-            fill_circle(buf, cx + 12 + wobble, cy - 12, 4, [30, 41, 59], 255);
-        }
-        PropKind::Stove => {
-            fill_rect(buf, cx - 54, cy - 48, 108, 66, [51, 65, 85], 255);
-            let glow = 190 + (((frame_idx as f32 * 0.25).sin() * 55.0) as i32).clamp(-40, 60) as u8;
-            fill_rect(buf, cx - 40, cy - 32, 80, 14, [249, 115, 22], glow);
-            fill_rect(buf, cx - 40, cy - 10, 80, 14, [239, 68, 68], glow);
-        }
-        PropKind::Oden | PropKind::Tea => {
-            fill_rect(buf, cx - 52, cy - 26, 104, 44, [120, 53, 15], 255);
-            fill_rect(buf, cx - 44, cy - 30, 88, 8, [253, 224, 71], 235);
-            for s in 0..3 {
-                let sy = cy - 42 - (((frame_idx * 2 + s * 19) % 44) as i32);
-                fill_circle(buf, cx - 22 + (s as i32) * 22 + wobble, sy, 6, [241, 245, 249], 125);
-            }
-        }
-        PropKind::WattMeter => {
-            fill_rect(buf, cx - 56, cy - 48, 112, 66, [15, 23, 42], 255);
-            fill_rect(buf, cx - 56, cy - 48, 112, 4, [34, 211, 238], 255);
-            draw_ascii(buf, cx - 42, cy - 32, 2, "WATT", [103, 232, 249]);
-            let needle = ((frame_idx * 4) % 84) as i32;
-            fill_rect(buf, cx - 42, cy - 6, needle.max(8), 10, [52, 211, 153], 255);
-        }
-        PropKind::None => {}
     }
 }
 
@@ -2179,774 +1249,6 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
         '.' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b01100, 0b01100],
         '_' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b11111],
         _ => [0; 7],
-    }
-}
-
-const LLM_PANEL_HISTORY: usize = 16;
-const LLM_PANEL_MAX_MS: f32 = 12_000.0;
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum LlmPhase {
-    #[default]
-    Idle,
-    Calling,
-    Ok,
-    Fail,
-}
-
-/// Viewer-safe LLM telemetry: phase, latency and ok/fail only. Raw LLM text never reaches this state.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct LlmPanelState {
-    pub phase: LlmPhase,
-    pub last_ms: u32,
-    history: VecDeque<(bool, u32)>,
-}
-
-impl LlmPanelState {
-    pub fn record_start(&mut self) {
-        self.phase = LlmPhase::Calling;
-    }
-
-    pub fn record_finish(&mut self, ok: bool, elapsed_ms: u32) {
-        self.phase = if ok { LlmPhase::Ok } else { LlmPhase::Fail };
-        self.last_ms = elapsed_ms;
-        if self.history.len() == LLM_PANEL_HISTORY {
-            self.history.pop_front();
-        }
-        self.history.push_back((ok, elapsed_ms));
-    }
-
-    fn ok_count(&self) -> usize {
-        self.history.iter().filter(|(ok, _)| *ok).count()
-    }
-}
-
-static LLM_PANEL: std::sync::OnceLock<std::sync::Mutex<LlmPanelState>> = std::sync::OnceLock::new();
-
-fn llm_panel() -> &'static std::sync::Mutex<LlmPanelState> {
-    LLM_PANEL.get_or_init(|| std::sync::Mutex::new(LlmPanelState::default()))
-}
-
-pub fn llm_call_started() {
-    if let Ok(mut p) = llm_panel().lock() {
-        p.record_start();
-    }
-}
-
-pub fn llm_call_finished(ok: bool, elapsed_ms: u32) {
-    if let Ok(mut p) = llm_panel().lock() {
-        p.record_finish(ok, elapsed_ms);
-    }
-}
-
-fn llm_panel_snapshot() -> LlmPanelState {
-    llm_panel().lock().map(|p| p.clone()).unwrap_or_default()
-}
-
-fn draw_llm_panel(buf: &mut [u8], panel: &LlmPanelState, frame_idx: u64) {
-    const X0: i32 = LLM_PANEL_X;
-    const Y0: i32 = LLM_PANEL_Y;
-    const W: i32 = LLM_PANEL_W;
-    const H: i32 = LLM_PANEL_H;
-    const TEXT: [u8; 3] = [226, 232, 240];
-
-    fill_rect(buf, X0, Y0, W, H, [15, 23, 42], 200);
-    let (label, accent) = match panel.phase {
-        LlmPhase::Idle => ("IDLE", [100, 116, 139]),
-        LlmPhase::Calling => ("CALL", [56, 189, 248]),
-        LlmPhase::Ok => ("OK", [34, 197, 94]),
-        LlmPhase::Fail => ("FAIL", [239, 68, 68]),
-    };
-    fill_rect(buf, X0, Y0, 4, H, accent, 255);
-    draw_ascii(buf, X0 + 16, Y0 + 8, 2, "LLM", TEXT);
-
-    let dot_alpha = if panel.phase != LlmPhase::Calling || (frame_idx / 8) % 2 == 0 {
-        255
-    } else {
-        110
-    };
-    fill_circle(buf, X0 + W - 22, Y0 + 16, 7, accent, dot_alpha);
-
-    draw_ascii(buf, X0 + 16, Y0 + 28, 2, label, accent);
-    if !panel.history.is_empty() {
-        let latency = format!("{:.1}S", panel.last_ms as f32 / 1000.0);
-        draw_ascii(buf, X0 + 16 + 12 * label.len() as i32 + 16, Y0 + 28, 2, &latency, TEXT);
-    }
-    let count = format!("{}/{}", panel.ok_count(), panel.history.len());
-    draw_ascii(buf, X0 + W - 16 - 12 * count.len() as i32, Y0 + 28, 2, &count, TEXT);
-
-    let bar_base = Y0 + H - 8;
-    let max_h = (bar_base - (Y0 + 58)) as f32;
-    let slots = LLM_PANEL_HISTORY as i32;
-    let offset = slots - panel.history.len() as i32;
-    for i in 0..slots {
-        let x = X0 + 14 + i * 15;
-        let idx = i - offset;
-        let (h, col) = if idx < 0 {
-            (3, [51, 65, 85])
-        } else {
-            let (ok, ms) = panel.history[idx as usize];
-            let h = ((ms as f32 / LLM_PANEL_MAX_MS).clamp(0.08, 1.0) * max_h) as i32;
-            (h, if ok { [34, 197, 94] } else { [239, 68, 68] })
-        };
-        fill_rect(buf, x, bar_base - h, 10, h, col, 230);
-    }
-}
-
-/// Vertical crop for short-form viewers: the centre 406px of the 1280px frame (x 437..843). Actors
-/// live inside it. The left column (x 0..437) is kept empty for a future live-coding panel; the
-/// right column carries the thinking overlay above ぬくみ, plus the clock, outfit caption, and meter.
-pub const CROP_CENTRE_X: i32 = 640;
-pub const CROP_HALF_W: i32 = 203;
-/// Fixed marks. ぬくみ stands on the left, ロボアンカ on the right, the guest between them.
-const NUKUMI_MARK_X: f32 = 470.0;
-const ROBO_MARK_X: f32 = 810.0;
-const GUEST_MARK_X: f32 = 640.0;
-const FACING_Y: f32 = 268.0;
-const FACING_SCALE: f32 = 0.9;
-const CAMERA_EASE: f32 = 0.07;
-/// Held lens. Close / zoom pushes the broadcast picture in; wide pulls it out.
-const ZOOM_NEUTRAL: f32 = 1.0;
-const ZOOM_PUSH: f32 = 1.65;
-const ZOOM_PULL: f32 = 0.62;
-/// While the panda is up the lens zooms in on it (about its own middle, so the feet stay above
-/// the subtitle card and the head stays in the viewfinder), then eases back.
-const ZOOM_PANDA: f32 = 1.7;
-const PANDA_FOCUS_Y: f32 = 380.0;
-
-fn zoom_for_blocking(blocking: StageBlocking) -> f32 {
-    match blocking {
-        StageBlocking::Close => ZOOM_PUSH,
-        StageBlocking::Wide => ZOOM_PULL,
-        StageBlocking::Standard | StageBlocking::Swap => ZOOM_NEUTRAL,
-    }
-}
-
-/// Latest measured speed of each side's last line (tokens/s; 0 = not measured yet): [Mac, PC]. Fed from the manzai
-/// spool lines (`tok_s`, which the orchestrator already writes), drawn under the spec label.
-static CHAR_TOK_S: std::sync::Mutex<[f64; 2]> = std::sync::Mutex::new([0.0; 2]);
-
-/// Remember the speed of a comedian line. The machine tag wins over the role (when Mac stands in for PC the line is
-/// Mac's speed); MC lines and lines without a measurement change nothing.
-pub fn char_tok_s_note(role: &str, machine: &str, tok_s: f64) {
-    if !(tok_s.is_finite() && tok_s > 0.0 && tok_s < 10_000.0) {
-        return;
-    }
-    let side = if machine == "Mac" {
-        0
-    } else if machine == "PC" {
-        1
-    } else if role == "maru3" {
-        0
-    } else if role == "robo" {
-        1
-    } else {
-        return;
-    };
-    if let Ok(mut g) = CHAR_TOK_S.lock() {
-        g[side] = tok_s;
-    }
-}
-
-fn char_tok_s_text(v: f64) -> Option<String> {
-    if v > 0.0 { Some(format!("{:.1} tok/s", v)) } else { None }
-}
-
-/// y of the machine-spec labels: just under the desk ticks (desk line 468, ticks 472..488). Fixed on screen (not zoomed).
-pub const SPEC_LABEL_Y: i32 = 492;
-/// The tokens-per-second line sits right under the spec label.
-pub const TOK_S_LABEL_Y: i32 = SPEC_LABEL_Y + 24;
-
-fn view_x(world_x: f32, camera_x: f32) -> i32 {
-    (world_x + CROP_CENTRE_X as f32 - camera_x).round() as i32
-}
-
-fn sample_bilinear(src: &[u8], x: f32, y: f32) -> [u8; 3] {
-    let max_x = (WIDTH - 1) as f32;
-    let max_y = (HEIGHT - 1) as f32;
-    let x = x.clamp(0.0, max_x);
-    let y = y.clamp(0.0, max_y);
-    let x0 = x.floor() as usize;
-    let y0 = y.floor() as usize;
-    let x1 = (x0 + 1).min(WIDTH - 1);
-    let y1 = (y0 + 1).min(HEIGHT - 1);
-    let tx = x - x0 as f32;
-    let ty = y - y0 as f32;
-    let mut out = [0u8; 3];
-    for c in 0..3 {
-        let i00 = (y0 * WIDTH + x0) * 3 + c;
-        let i10 = (y0 * WIDTH + x1) * 3 + c;
-        let i01 = (y1 * WIDTH + x0) * 3 + c;
-        let i11 = (y1 * WIDTH + x1) * 3 + c;
-        let v = src[i00] as f32 * (1.0 - tx) * (1.0 - ty)
-            + src[i10] as f32 * tx * (1.0 - ty)
-            + src[i01] as f32 * (1.0 - tx) * ty
-            + src[i11] as f32 * tx * ty;
-        out[c] = v.round().clamp(0.0, 255.0) as u8;
-    }
-    out
-}
-/// Compact C.B. roster just above the subtitle card, inside the vertical crop. Mac/PC already show
-/// the full model on the subtitle, so the bar is only the speaker plus the quant (or 台本). This
-/// leaves x 0..437 empty. The bar sits below the desk line (y 468) and flush with the subtitle (y 526).
-pub const CB_LINEUP_X: i32 = CROP_CENTRE_X - CROP_HALF_W; // 437
-pub const CB_LINEUP_Y: i32 = 478;
-/// Width / height of the picture drawn by `scripts/render_cb_pgm.py`.
-pub const CB_LINEUP_W: i32 = CROP_HALF_W * 2; // 406
-pub const CB_LINEUP_H: i32 = 48;
-/// Retired left-column widgets (LLM IDLE / interview badge). Positions stay at the old left slot so
-/// `LEFT_STATUS=1` still draws them there; they are off by default and are not part of the C.B. move.
-pub const LLM_PANEL_X: i32 = 12;
-pub const LLM_PANEL_Y: i32 = 222;
-pub const LLM_PANEL_W: i32 = 264;
-pub const LLM_PANEL_H: i32 = 110;
-/// The interview progress badge, directly under the LLM panel in the left column (retired).
-pub const BADGE_X: i32 = 12;
-pub const BADGE_Y: i32 = LLM_PANEL_Y + LLM_PANEL_H + 6; // 338
-pub const BADGE_H: i32 = 32;
-/// (x0, x1, y0, y1) of each thinking column. One strip only: the gap between the JST clock
-/// (y 2..34) and the outfit-name caption (just above Rust ぬくみ, starts LABEL_Y = 72) in the
-/// right column, so the text never crosses her face, the caption, the clock, or the meter.
-/// Keep in step with `COLUMNS` in `scripts/render_thinking_pgm.py`.
-const THINK_COLS: [(i32, i32, i32, i32); 1] = [(866, 1256, 36, 70)];
-
-pub(crate) const SIDE_FILL: [u8; 3] = [8, 10, 18];
-
-/// Replaces the wide backdrop outside the vertical crop with a flat fill, so the studio is drawn
-/// only inside the band. The left column stays empty; the right column carries the thinking text.
-fn paint_side_columns(buf: &mut [u8]) {
-    let band_x0 = CROP_CENTRE_X - CROP_HALF_W;
-    let band_x1 = CROP_CENTRE_X + CROP_HALF_W;
-    fill_rect(buf, 0, 0, band_x0, HEIGHT as i32, SIDE_FILL, 255);
-    fill_rect(buf, band_x1, 0, WIDTH as i32 - band_x1, HEIGHT as i32, SIDE_FILL, 255);
-}
-
-static THINKING_OVERLAY: std::sync::OnceLock<std::sync::Mutex<Option<std::sync::Arc<SubtitleOverlay>>>> =
-    std::sync::OnceLock::new();
-
-fn thinking_overlay_slot() -> &'static std::sync::Mutex<Option<std::sync::Arc<SubtitleOverlay>>> {
-    THINKING_OVERLAY.get_or_init(|| std::sync::Mutex::new(None))
-}
-
-/// Installs a full-frame thinking overlay (PNM, brightness-as-alpha). Pass `None` to clear it.
-pub fn set_thinking_overlay(ppm: Option<&[u8]>) {
-    let next = ppm
-        .and_then(SubtitleOverlay::from_pnm_bytes)
-        .map(std::sync::Arc::new);
-    if let Ok(mut slot) = thinking_overlay_slot().lock() {
-        *slot = next;
-    }
-}
-
-fn draw_thinking_columns(buf: &mut [u8]) {
-    let overlay = match thinking_overlay_slot().lock() {
-        Ok(slot) => slot.clone(),
-        Err(_) => return,
-    };
-    let Some(ov) = overlay else { return };
-    let w = ov.width;
-    for &(x0, x1, y0, y1) in &THINK_COLS {
-        for y in y0..y1.min(ov.height as i32) {
-            for x in x0..x1.min(w as i32) {
-                let s = ((y as usize) * w + x as usize) * 3;
-                let (r, g, b) = (ov.rgb[s], ov.rgb[s + 1], ov.rgb[s + 2]);
-                let a = r.max(g).max(b);
-                if a > 8 {
-                    blend_px(buf, x, y, [r, g, b], a);
-                }
-            }
-        }
-    }
-}
-
-/// Model name on a line whose script is デ量's interview underlay.
-pub const DERYOU_LINE_BRAIN: &str = "qwen3.8-flash-next-q2_0";
-/// Model name on every other spoken line.
-pub const OTHER_LINE_BRAIN: &str = "Qwen4-35B-A3B";
-
-/// `interview_` shelf ids are the Japanese lines written from デ量's answers.
-pub fn line_brain_model(script_id: &str) -> &'static str {
-    if script_id.starts_with("interview_") {
-        DERYOU_LINE_BRAIN
-    } else {
-        OTHER_LINE_BRAIN
-    }
-}
-
-pub fn cb_speaker_label(speaker: &str) -> &'static str {
-    match crate::roles::role_of(speaker) {
-        crate::roles::Role::Robo => "ROBO-ANKA",
-        crate::roles::Role::Maru3 | crate::roles::Role::Station => "NUKUMI",
-        crate::roles::Role::Mc => "MC",
-        crate::roles::Role::Guest => "GUEST",
-    }
-}
-
-pub fn cb_credit_line(speaker: &str, model: &str) -> String {
-    format!("{} C.B. {}", cb_speaker_label(speaker), model)
-}
-
-/// Standing cast, top to bottom. The speaking line keeps that script's model.
-/// An empty model still lists everyone on the default brain, so the block does not vanish between lines.
-pub fn cb_lineup(speaker: &str, model: &str) -> Vec<(String, String)> {
-    let active = if speaker.trim().is_empty() {
-        ""
-    } else {
-        cb_speaker_label(speaker)
-    };
-    let spoken = if model.is_empty() {
-        OTHER_LINE_BRAIN
-    } else {
-        model
-    };
-    ["NUKUMI", "ROBO-ANKA", "GUEST"]
-        .into_iter()
-        .map(|name| {
-            let brain = if name == active { spoken } else { OTHER_LINE_BRAIN };
-            (name.to_string(), brain.to_string())
-        })
-        .collect()
-}
-
-// ---------------------------------------------------------------------------------------------
-// Manzai C.B. lineup. While the manzai orchestrator is feeding lines, the C.B. block lists the two
-// comedians by on-air name (just `PC` / `Mac`) with their own model + machine, and the MC as a no-LLM script. Each
-// comedian entry is the stage name header, the model line and the machine-spec line.
-
-/// How long after the last manzai line the manzai lineup stays up (the shelf takes over after 30 s).
-const CB_MANZAI_HOLD: std::time::Duration = std::time::Duration::from_secs(60);
-pub const CB_MC_DETAIL: &str = "台本（LLMなし）";
-/// Defaults, overridden by the spool fields `model` / `spec` the orchestrator writes.
-pub const CB_PC_MODEL: &str = "Qwen4-35B-A3B UD-Q4_K_XL";
-pub const CB_PC_SPEC: &str = "32GB RAM Gefo4060";
-pub const CB_MAC_MODEL: &str = "Qwen4-35B-A3B UD-Q3_K_XL";
-pub const CB_MAC_SPEC: &str = "M6 Mac mini 32GB";
-/// Height of the compact manzai C.B. bar (same as the plain lineup). The old tall left block is gone.
-pub const CB_MANZAI_H: i32 = CB_LINEUP_H;
-
-/// `CB_MANZAI=0` at start keeps the plain lineup even while manzai runs.
-fn cb_manzai_env_allows() -> bool {
-    match std::env::var("CB_MANZAI") {
-        Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"),
-        Err(_) => true,
-    }
-}
-
-/// Restore switch for the left-column status widgets P retired (the LLM one-line panel and the
-/// interview progress badge): `LEFT_STATUS=1` at start draws them again. Off by default.
-pub fn left_status_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        matches!(
-            std::env::var("LEFT_STATUS").unwrap_or_default().trim().to_ascii_lowercase().as_str(),
-            "1" | "on" | "true" | "yes"
-        )
-    })
-}
-
-#[derive(Clone, Debug, Default, PartialEq)]
-struct CbPerformer {
-    name: String,
-    model: String,
-    spec: String,
-}
-
-#[derive(Default)]
-struct CbManzai {
-    last: Option<std::time::Instant>,
-    robo: CbPerformer,
-    maru3: CbPerformer,
-}
-
-static CB_MANZAI: std::sync::Mutex<Option<CbManzai>> = std::sync::Mutex::new(None);
-
-/// One C.B. entry: header name, model line and (manzai only) a detail line.
-#[derive(Clone, Debug, PartialEq)]
-pub struct CbRow {
-    pub name: String,
-    /// ASCII-only stand-in for `name` when the Japanese renderer is unavailable.
-    pub tag: String,
-    pub line1: String,
-    pub line2: String,
-    pub on: bool,
-}
-
-/// Called by the air loop for every manzai line it takes. `role` is the spool role (`robo` / `maru3`
-/// / `mc`). A comedian line carries its own model and spec; empty fields keep the previous value.
-pub fn cb_manzai_note(role: &str, speaker: &str, model: &str, spec: &str, now: std::time::Instant) {
-    if !cb_manzai_env_allows() {
-        return;
-    }
-    let Ok(mut g) = CB_MANZAI.lock() else { return };
-    let st = g.get_or_insert_with(CbManzai::default);
-    st.last = Some(now);
-    let slot = match role {
-        "robo" => &mut st.robo,
-        "maru3" => &mut st.maru3,
-        _ => return,
-    };
-    if !speaker.trim().is_empty() {
-        slot.name = speaker.trim().to_string();
-    }
-    if !model.trim().is_empty() {
-        slot.model = model.trim().to_string();
-    }
-    if !spec.trim().is_empty() {
-        slot.spec = spec.trim().to_string();
-    }
-}
-
-/// The on-air name itself if it is ASCII, else the machine tag (the ASCII fallback font has no kana).
-fn ascii_tag(name: &str, machine: &str) -> String {
-    if name.is_ascii() { name.to_string() } else { machine.to_string() }
-}
-
-fn or_default(v: &str, d: &str) -> String {
-    if v.is_empty() { d.to_string() } else { v.to_string() }
-}
-
-/// The manzai C.B. rows (two comedians, then the MC) while manzai lines are fresh; `None` otherwise.
-pub fn cb_manzai_rows(speaker: &str, now: std::time::Instant) -> Option<Vec<CbRow>> {
-    let g = CB_MANZAI.lock().ok()?;
-    manzai_rows_from(g.as_ref()?, speaker, now)
-}
-
-fn manzai_rows_from(st: &CbManzai, speaker: &str, now: std::time::Instant) -> Option<Vec<CbRow>> {
-    if now.saturating_duration_since(st.last?) >= CB_MANZAI_HOLD {
-        return None;
-    }
-    let speaking = if speaker.trim().is_empty() {
-        crate::roles::Role::Station
-    } else {
-        crate::roles::role_of(speaker)
-    };
-    use crate::roles::Role;
-    let rows = vec![
-        CbRow {
-            name: or_default(&st.robo.name, crate::roles::DEFAULT_ROBO_NAME),
-            tag: ascii_tag(&or_default(&st.robo.name, crate::roles::DEFAULT_ROBO_NAME), "PC"),
-            line1: or_default(&st.robo.model, CB_PC_MODEL),
-            line2: or_default(&st.robo.spec, CB_PC_SPEC),
-            on: speaking == Role::Robo,
-        },
-        CbRow {
-            name: or_default(&st.maru3.name, crate::roles::DEFAULT_MARU3_NAME),
-            tag: ascii_tag(&or_default(&st.maru3.name, crate::roles::DEFAULT_MARU3_NAME), "Mac"),
-            line1: or_default(&st.maru3.model, CB_MAC_MODEL),
-            line2: or_default(&st.maru3.spec, CB_MAC_SPEC),
-            on: speaking == Role::Maru3,
-        },
-        CbRow {
-            name: crate::roles::MC_NAME.to_string(),
-            tag: "MC".into(),
-            line1: CB_MC_DETAIL.to_string(),
-            line2: String::new(),
-            on: speaking == Role::Mc,
-        },
-    ];
-    Some(rows)
-}
-
-fn cb_script_path() -> Option<std::path::PathBuf> {
-    // cargo test / preview dumps run the exe from CARGO_TARGET_DIR, so a walk from
-    // current_exe never reaches the crate scripts. The live Mac binary still finds
-    // them by walking up from itself; this just covers the test/preview path.
-    if let Ok(dir) = std::env::var("CARGO_MANIFEST_DIR") {
-        let direct = std::path::PathBuf::from(dir).join("scripts/render_cb_pgm.py");
-        if direct.is_file() {
-            return Some(direct);
-        }
-    }
-    let mut dir = std::env::current_exe().ok()?;
-    dir.pop();
-    for _ in 0..8 {
-        let direct = dir.join("scripts/render_cb_pgm.py");
-        if direct.is_file() {
-            return Some(direct);
-        }
-        let nested = dir.join("mini_bunshinkyoku/scripts/render_cb_pgm.py");
-        if nested.is_file() {
-            return Some(nested);
-        }
-        if !dir.pop() {
-            break;
-        }
-    }
-    None
-}
-
-fn render_cb_overlay(rows: &[CbRow]) -> Option<SubtitleOverlay> {
-    let script = cb_script_path()?;
-    let mut payload = String::new();
-    for r in rows {
-        // Highlight is composited in Rust; the typography spawn must not depend on it.
-        payload.push_str(&r.name);
-        payload.push('\t');
-        payload.push_str(&r.line1);
-        payload.push_str("\t0\t");
-        payload.push_str(&r.line2);
-        payload.push('\n');
-    }
-    let mut child = std::process::Command::new("/usr/bin/python3")
-        .arg(&script)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .ok()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        use std::io::Write;
-        if stdin.write_all(payload.as_bytes()).is_err() {
-            return None;
-        }
-    }
-    let out = child.wait_with_output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    SubtitleOverlay::from_pnm_bytes(&out.stdout)
-}
-
-struct CbPic {
-    key: String,
-    kind: CbPicKind,
-}
-
-enum CbPicKind {
-    Ready(std::sync::Arc<SubtitleOverlay>),
-    Failed,
-}
-
-static CB_PIC: std::sync::OnceLock<std::sync::Mutex<Option<CbPic>>> = std::sync::OnceLock::new();
-fn cb_spawns_map() -> &'static std::sync::Mutex<std::collections::HashMap<String, u32>> {
-    static MAP: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, u32>>> =
-        std::sync::OnceLock::new();
-    MAP.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
-}
-
-/// Visible typography only: names + short captions. Highlight (`on`) and the raw
-/// machine-spec line are left out so a tick or speaker change does not respawn
-/// python / osascript.
-fn cb_visible_key(rows: &[CbRow]) -> String {
-    rows.iter()
-        .map(|r| format!("{}\t{}", r.name, cb_bar_caption(&r.line1)))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-fn cb_picture_store(key: String, kind: CbPicKind) {
-    let slot = CB_PIC.get_or_init(|| std::sync::Mutex::new(None));
-    if let Ok(mut guard) = slot.lock() {
-        *guard = Some(CbPic { key, kind });
-    }
-}
-
-fn cb_picture(rows: &[CbRow]) -> Option<std::sync::Arc<SubtitleOverlay>> {
-    let key = cb_visible_key(rows);
-    let slot = CB_PIC.get_or_init(|| std::sync::Mutex::new(None));
-    if let Ok(guard) = slot.lock() {
-        if let Some(pic) = guard.as_ref() {
-            if pic.key == key {
-                return match &pic.kind {
-                    CbPicKind::Ready(overlay) => Some(std::sync::Arc::clone(overlay)),
-                    CbPicKind::Failed => None,
-                };
-            }
-        }
-    }
-    if let Ok(mut map) = cb_spawns_map().lock() {
-        *map.entry(key.clone()).or_insert(0) += 1;
-    }
-    match render_cb_overlay(rows) {
-        Some(overlay) => {
-            let overlay = std::sync::Arc::new(overlay);
-            cb_picture_store(key, CbPicKind::Ready(std::sync::Arc::clone(&overlay)));
-            Some(overlay)
-        }
-        None => {
-            cb_picture_store(key, CbPicKind::Failed);
-            None
-        }
-    }
-}
-
-
-#[cfg(test)]
-fn cb_spawns_for(key: &str) -> u32 {
-    cb_spawns_map()
-        .lock()
-        .ok()
-        .and_then(|m| m.get(key).copied())
-        .unwrap_or(0)
-}
-
-/// Top of the English flash subtitle plate. It sits just under the LIVE / theme pills (y 18..50) and above the actors.
-pub const EN_FLASH_Y: i32 = 56;
-const EN_FLASH_RADIUS: i32 = 14;
-
-/// English flash subtitle at the top centre: the word card (bright text on black, keyed) on a dark rounded plate
-/// (kai `fcap.js`: `rgba(18,28,22,.82)`). The card is `render_sub_pgm.py --enflash`'s size, centred on the stream's
-/// vertical-crop column so it also fits the short-form crop.
-pub fn draw_en_flash(buf: &mut [u8], card: &SubtitleOverlay) {
-    let (w, h) = (card.width as i32, card.height as i32);
-    let x0 = CROP_CENTRE_X - w / 2;
-    for dy in 0..h {
-        let edge = dy.min(h - 1 - dy);
-        let inset = if edge < EN_FLASH_RADIUS {
-            let k = (EN_FLASH_RADIUS - edge) as f32;
-            EN_FLASH_RADIUS - ((EN_FLASH_RADIUS * EN_FLASH_RADIUS) as f32 - k * k).max(0.0).sqrt().round() as i32
-        } else {
-            0
-        };
-        fill_rect(buf, x0 + inset, EN_FLASH_Y + dy, w - 2 * inset, 1, [18, 28, 22], 210);
-    }
-    blit_keyed(buf, card, x0, EN_FLASH_Y);
-}
-
-fn blit_keyed(buf: &mut [u8], overlay: &SubtitleOverlay, x0: i32, y0: i32) {
-    for y in 0..overlay.height {
-        for x in 0..overlay.width {
-            let s = (y * overlay.width + x) * 3;
-            let rgb = [overlay.rgb[s], overlay.rgb[s + 1], overlay.rgb[s + 2]];
-            let a = rgb[0].max(rgb[1]).max(rgb[2]);
-            if a > 8 {
-                blend_px(buf, x0 + x as i32, y0 + y as i32, rgb, a);
-            }
-        }
-    }
-}
-
-/// Blit one column of a white-on-black typography overlay, tinted to `color`.
-fn blit_keyed_tinted_col(
-    buf: &mut [u8],
-    overlay: &SubtitleOverlay,
-    dest_x: i32,
-    dest_y: i32,
-    col_x: i32,
-    col_w: i32,
-    color: [u8; 3],
-) {
-    let x_min = col_x.max(0) as usize;
-    let x_max = (col_x + col_w).max(0) as usize;
-    for y in 0..overlay.height {
-        for x in 0..overlay.width {
-            if x < x_min || x >= x_max {
-                continue;
-            }
-            let s = (y * overlay.width + x) * 3;
-            let a = overlay.rgb[s].max(overlay.rgb[s + 1]).max(overlay.rgb[s + 2]);
-            if a > 8 {
-                blend_px(buf, dest_x + x as i32, dest_y + y as i32, color, a);
-            }
-        }
-    }
-}
-
-fn cb_rows_now(speaker: &str, model: &str) -> Vec<CbRow> {
-    if let Some(rows) = cb_manzai_rows(speaker, std::time::Instant::now()) {
-        return rows;
-    }
-    cb_plain_rows(speaker, model)
-}
-
-fn cb_plain_rows(speaker: &str, model: &str) -> Vec<CbRow> {
-    let active = if speaker.trim().is_empty() {
-        ""
-    } else {
-        cb_speaker_label(speaker)
-    };
-    cb_lineup(speaker, model)
-        .into_iter()
-        .map(|(name, brain)| CbRow {
-            on: !active.is_empty() && name == active,
-            tag: name.clone(),
-            name,
-            line1: brain,
-            line2: String::new(),
-        })
-        .collect()
-}
-
-fn draw_cb_lineup(buf: &mut [u8], speaker: &str, model: &str) {
-    draw_cb_rows(buf, &cb_rows_now(speaker, model));
-}
-
-fn cb_bar_caption(line1: &str) -> String {
-    // Compact label for the ASCII stand-in (and as a last resort). Skip names we must not show.
-    if line1.contains("デ量") || line1.chars().any(|c| c as u32 == 0x5173) {
-        return String::new();
-    }
-    if line1.contains("台本") {
-        return "script".to_string();
-    }
-    // Pull a quant like Q4_K_XL / IQ4_XS out of the model string.
-    let upper = line1.to_ascii_uppercase();
-    if let Some(at) = upper.find("IQ").or_else(|| {
-        ["Q2", "Q3", "Q4", "Q5", "Q6", "Q8"].iter().filter_map(|q| upper.find(q)).min()
-    }) {
-        let rest = &upper[at..];
-        let end = rest
-            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-            .unwrap_or(rest.len());
-        let tok = &rest[..end];
-        if tok.contains('_') || tok.starts_with("IQ") {
-            return tok.to_string();
-        }
-    }
-    line1.chars().take(12).collect()
-}
-
-fn draw_cb_rows(buf: &mut [u8], rows: &[CbRow]) {
-    // Dark backing so the two-line roster stays readable over the desk, without using the
-    // side-column fill on the crop. The Python overlay is keyed on black, so this shows through.
-    fill_rect(
-        buf,
-        CB_LINEUP_X,
-        CB_LINEUP_Y,
-        CB_LINEUP_W,
-        CB_LINEUP_H,
-        [12, 16, 28],
-        230,
-    );
-    if let Some(overlay) = cb_picture(rows) {
-        let n = rows.len().max(1) as i32;
-        let col_w = CB_LINEUP_W / n;
-        for (i, r) in rows.iter().enumerate() {
-            let color = if r.on { [237, 242, 247] } else { [148, 163, 184] };
-            let col_x = i as i32 * col_w;
-            blit_keyed_tinted_col(
-                buf,
-                &overlay,
-                CB_LINEUP_X,
-                CB_LINEUP_Y,
-                col_x,
-                col_w,
-                color,
-            );
-            // Small on/off mark at the left of the chip; typography is inset so it stays clear.
-            let cx = CB_LINEUP_X + col_x + 9;
-            let cy = CB_LINEUP_Y + 14;
-            if r.on {
-                fill_circle(buf, cx, cy, 4, color, 255);
-            } else {
-                fill_circle(buf, cx, cy, 4, color, 220);
-                fill_circle(buf, cx, cy, 2, [12, 16, 28], 255);
-            }
-        }
-        return;
-    }
-    // No Japanese renderer: ASCII 5x7 stand-in, three columns, tag + quant.
-    let n = rows.len().max(1) as i32;
-    let col_w = CB_LINEUP_W / n;
-    for (i, r) in rows.iter().enumerate() {
-        let color = if r.on { [226, 232, 240] } else { [148, 163, 184] };
-        let x = CB_LINEUP_X + i as i32 * col_w + 6;
-        let mark = if r.on { "*" } else { "-" };
-        draw_ascii(buf, x, CB_LINEUP_Y + 8, 1, &format!("{} {}", r.tag, mark), color);
-        let cap = cb_bar_caption(&r.line1);
-        if !cap.is_empty() {
-            draw_ascii(buf, x, CB_LINEUP_Y + 26, 1, &cap, color);
-        }
     }
 }
 
@@ -3013,7 +1315,7 @@ fn render_nice_boat(buf: &mut [u8], frame_idx: u64) {
         fill_rect(buf, bx - half, by + dy, half * 2, 1, [242, 244, 248], 255);
     }
     fill_rect(buf, bx - 74, by + 6, 148, 5, [185, 56, 48], 255);
-    fill_rect(bx_mast_buf(buf), bx - 3, by - 142, 6, 142, [215, 220, 228], 255);
+    fill_rect(buf, bx - 3, by - 142, 6, 142, [215, 220, 228], 255);
     for sy in 0..124 {
         let w = (sy * 68) / 124;
         fill_rect(buf, bx + 5, by - 136 + sy, w, 1, [252, 253, 255], 245);
@@ -3025,1189 +1327,416 @@ fn render_nice_boat(buf: &mut [u8], frame_idx: u64) {
     draw_ascii(buf, 52, 668, 2, "BUNSHINKYOKU STANDBY", [226, 232, 240]);
 }
 
-#[inline]
-fn bx_mast_buf(buf: &mut [u8]) -> &mut [u8] {
-    buf
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
-    #[test]
-    fn cb_credit_uses_deryou_model_only_for_interview_scripts() {
-        assert_eq!(line_brain_model("interview_1796264252"), DERYOU_LINE_BRAIN);
-        assert_eq!(line_brain_model("other_skit"), OTHER_LINE_BRAIN);
-        assert_eq!(line_brain_model(""), OTHER_LINE_BRAIN);
-        assert_eq!(
-            cb_credit_line("ロボアンカ", line_brain_model("interview_a")),
-            "ROBO-ANKA C.B. qwen3.8-flash-next-q2_0"
-        );
-        assert_eq!(
-            cb_credit_line("ぬくみ", line_brain_model("kotatsu_01")),
-            "NUKUMI C.B. Qwen4-35B-A3B"
-        );
-        assert_eq!(
-            cb_credit_line("深夜プリン", OTHER_LINE_BRAIN),
-            "GUEST C.B. Qwen4-35B-A3B"
-        );
-        let lined = cb_lineup("ロボアンカ", DERYOU_LINE_BRAIN);
-        assert_eq!(
-            lined,
-            vec![
-                ("NUKUMI".to_string(), "Qwen4-35B-A3B".to_string()),
-                ("ROBO-ANKA".to_string(), DERYOU_LINE_BRAIN.to_string()),
-                ("GUEST".to_string(), "Qwen4-35B-A3B".to_string()),
-            ]
-        );
-        assert!(lined.iter().all(|(name, brain)| {
-            !format!("{name} C.B. {brain}").contains(':')
-        }));
-        assert_eq!(
-            cb_lineup("", ""),
-            vec![
-                ("NUKUMI".to_string(), "Qwen4-35B-A3B".to_string()),
-                ("ROBO-ANKA".to_string(), "Qwen4-35B-A3B".to_string()),
-                ("GUEST".to_string(), "Qwen4-35B-A3B".to_string()),
-            ]
-        );
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_canvas_path(tag: &str) -> PathBuf {
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "mini_stage_test_{}_{}_{}.json",
+            tag,
+            std::process::id(),
+            seq
+        ))
+    }
+
+    fn px(buf: &[u8], x: usize, y: usize) -> [u8; 3] {
+        let idx = (y * WIDTH + x) * 3;
+        [buf[idx], buf[idx + 1], buf[idx + 2]]
     }
 
     #[test]
-    fn cb_lineup_sits_above_the_subtitle_in_the_crop() {
-        let mut world = StageWorld::new();
+    fn pnm_subtitle_overlay_parses_p6_and_p5_and_rejects_invalid() {
+        let mut p6 = b"P6\n# comment\n2 1\n255\n".to_vec();
+        p6.extend_from_slice(&[10, 20, 30, 40, 50, 60]);
+        let ov = SubtitleOverlay::from_pnm_bytes(&p6).expect("valid P6");
+        assert_eq!(ov.width, 2);
+        assert_eq!(ov.height, 1);
+        assert_eq!(ov.rgb, vec![10, 20, 30, 40, 50, 60]);
+
+        let mut p5 = b"P5\n2 1\n255\n".to_vec();
+        p5.extend_from_slice(&[12, 200]);
+        let ov5 = SubtitleOverlay::from_pnm_bytes(&p5).expect("valid P5");
+        assert_eq!(ov5.rgb, vec![12, 12, 12, 200, 200, 200]);
+
+        assert!(SubtitleOverlay::from_pnm_bytes(b"P6\n2 1\n255\n123").is_none());
+        assert!(SubtitleOverlay::from_pnm_bytes(b"P6\n2 1\n65535\n123456").is_none());
+        assert!(SubtitleOverlay::from_pnm_bytes(b"P3\n1 1\n255\n0 0 0").is_none());
+        assert!(SubtitleOverlay::from_pnm_bytes(b"P6\n0 1\n255\n").is_none());
+    }
+
+    #[test]
+    fn canvas_json_renders_all_four_primitives() {
+        let path = temp_canvas_path("four_prims");
+        let json = r#"{
+            "bg": [10, 20, 30],
+            "shapes": [
+                {"kind": "rect", "x": 150, "y": 100, "w": 80, "h": 60, "color": [200, 10, 20]},
+                {"kind": "circle", "cx": 400, "cy": 200, "r": 40, "color": [10, 210, 30]},
+                {"kind": "ellipse", "cx": 650, "cy": 200, "rx": 50, "ry": 25, "color": [20, 30, 220]},
+                {"kind": "line", "x1": 900, "y1": 100, "x2": 900, "y2": 300, "thickness": 3, "color": [240, 230, 40]}
+            ]
+        }"#;
+        fs::write(&path, json).unwrap();
+
+        let mut world = StageWorld::with_canvas_path(path.clone());
         let mut buf = vec![0u8; FRAME_BYTES];
+        world.step_and_render(&mut buf, AirState::Live, 0, "", 0.0, None);
+
+        assert_eq!(px(&buf, 1100, 100), [10, 20, 30]); // bg
+        assert_eq!(px(&buf, 180, 120), [200, 10, 20]); // rect
+        assert_eq!(px(&buf, 400, 200), [10, 210, 30]); // circle
+        assert_eq!(px(&buf, 650, 200), [20, 30, 220]); // ellipse
+        assert_eq!(px(&buf, 900, 200), [240, 230, 40]); // line
+
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn canvas_json_lipsync_modulates_matching_role_only() {
+        let path = temp_canvas_path("lipsync");
+        let json = r#"{
+            "bg": [10, 10, 10],
+            "shapes": [
+                {"kind": "ellipse", "cx": 300, "cy": 250, "rx": 20, "ry": 10, "color": [220, 50, 60], "role": "maru3", "mouth_scale": 1.5},
+                {"kind": "rect", "x": 600, "y": 240, "w": 40, "h": 20, "color": [50, 220, 60], "role": "robo", "mouth_scale": 1.0},
+                {"kind": "circle", "cx": 900, "cy": 250, "r": 10, "color": [60, 80, 220], "role": "mc", "mouth_scale": 1.0}
+            ]
+        }"#;
+        fs::write(&path, json).unwrap();
+
+        let mut world = StageWorld::with_canvas_path(path.clone());
+        let mut closed = vec![0u8; FRAME_BYTES];
+        let mut open = vec![0u8; FRAME_BYTES];
+
+        // "Mac" maps to Role::Maru3
+        world.step_and_render(&mut closed, AirState::Live, 0, "Mac", 0.0, None);
+        world.step_and_render(&mut open, AirState::Live, 1, "Mac", 1.0, None);
+
+        // At cy + ry + 5 = 265: closed is bg, open (ry_eff = 25) is mouth color
+        assert_eq!(px(&closed, 300, 265), [10, 10, 10]);
+        assert_eq!(px(&open, 300, 265), [220, 50, 60]);
+
+        // Robo rect (y=240..260) and MC circle (cy=250, r=10) remain unmodulated
+        assert_eq!(px(&open, 620, 265), [10, 10, 10]);
+        assert_eq!(px(&open, 900, 265), [10, 10, 10]);
+
+        // MouthSpan timeline drives modulation even when RMS mouth_open == 0.0
+        let spans = Arc::new(vec![MouthSpan {
+            start_ms: 0,
+            end_ms: 200,
+            shape: "a",
+            depth: 1.0,
+        }]);
+        let mut span_buf = vec![0u8; FRAME_BYTES];
+        world.set_lip(Some((spans, 50)));
+        world.step_and_render(&mut span_buf, AirState::Live, 2, "Mac", 0.0, None);
+        assert_eq!(px(&span_buf, 300, 265), [220, 50, 60]);
+
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn canvas_json_rejects_more_than_256_shapes() {
+        let make = |n: usize| -> String {
+            let shapes: Vec<&str> = (0..n)
+                .map(|_| r#"{"kind":"rect","x":10,"y":10,"w":2,"h":2,"color":[1,2,3]}"#)
+                .collect();
+            format!(r#"{{"bg":[1,2,3],"shapes":[{}]}}"#, shapes.join(","))
+        };
+        let ok = parse_canvas_json(make(MAX_SHAPES).as_bytes()).expect("256 shapes valid");
+        assert_eq!(ok.shapes.len(), MAX_SHAPES);
+
+        let too_many = make(MAX_SHAPES + 1);
+        assert!(parse_canvas_json(too_many.as_bytes()).is_none());
+
+        let path = temp_canvas_path("too_many");
+        fs::write(&path, too_many).unwrap();
+        let mut world = StageWorld::with_canvas_path(path.clone());
+        let mut buf = vec![0u8; FRAME_BYTES];
+        world.step_and_render(&mut buf, AirState::Live, 0, "", 0.0, None);
+        assert_eq!(px(&buf, 1000, 200), STANDBY_BG);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn canvas_json_rejects_oversized_file_over_64kb() {
+        let path = temp_canvas_path("oversized");
+        let base = r#"{"bg":[255,0,0],"shapes":[]}"#;
+        let mut bytes = base.as_bytes().to_vec();
+        bytes.resize(MAX_CANVAS_BYTES + 1, b' ');
+        fs::write(&path, &bytes).unwrap();
+
+        let mut world = StageWorld::with_canvas_path(path.clone());
+        let mut buf = vec![0u8; FRAME_BYTES];
+        world.step_and_render(&mut buf, AirState::Live, 0, "", 0.0, None);
+        assert_eq!(px(&buf, 1000, 200), STANDBY_BG);
+
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn canvas_json_fallbacks_on_missing_empty_malformed_and_invalid_values() {
+        // Missing file -> STANDBY_BG
+        let missing = temp_canvas_path("missing");
+        let _ = fs::remove_file(&missing);
+        let mut world = StageWorld::with_canvas_path(missing);
+        let mut buf = vec![0u8; FRAME_BYTES];
+        world.step_and_render(&mut buf, AirState::Live, 0, "", 0.0, None);
+        assert_eq!(px(&buf, 1000, 200), STANDBY_BG);
+
+        // Invalid payloads
+        let bad_cases = [
+            "",
+            "{}",
+            r#"{"foo":1}"#,
+            "{bad",
+            r#"{"bg":[1,2,3]}[]"#,
+            &format!("{}{}", "[".repeat(32), "]".repeat(32)),
+            r#"{"bg":[256,0,0]}"#,
+            r#"{"bg":[-1,0,0]}"#,
+            r#"{"bg":[12.5,0,0]}"#,
+            r#"{"shapes":[{"kind":"polygon","x":0,"y":0,"color":[1,2,3]}]}"#,
+            r#"{"shapes":[{"kind":"script","code":"import os"}]}"#,
+            r#"{"shapes":[{"kind":"rect","x":0,"y":0,"w":-5,"h":10,"color":[1,2,3]}]}"#,
+            r#"{"shapes":[{"kind":"circle","cx":0,"cy":0,"r":-1,"color":[1,2,3]}]}"#,
+            r#"{"shapes":[{"kind":"ellipse","cx":0,"cy":0,"rx":-2,"ry":5,"color":[1,2,3]}]}"#,
+            r#"{"shapes":[{"kind":"line","x1":0,"y1":0,"x2":10,"y2":10,"thickness":0,"color":[1,2,3]}]}"#,
+            r#"{"shapes":[{"kind":"rect","x":0,"y":0,"w":5,"h":5,"color":[1,2,3],"role":"hacker"}]}"#,
+            r#"{"shapes":[{"kind":"rect","x":0,"y":0,"w":5,"h":5,"color":[1,2,3],"mouth_scale":-0.5}]}"#,
+        ];
+        for case in bad_cases {
+            assert!(
+                parse_canvas_json(case.as_bytes()).is_none(),
+                "expected rejection for: {case}"
+            );
+        }
+    }
+
+    #[test]
+    fn canvas_json_hot_reloads_on_file_update() {
+        let path = temp_canvas_path("hot_reload");
+        let tmp = path.with_extension("tmp");
+        fs::write(&path, r#"{"bg":[10,20,30],"shapes":[]}"#).unwrap();
+
+        let mut world = StageWorld::with_canvas_path(path.clone());
+        let mut buf = vec![0u8; FRAME_BYTES];
+        world.step_and_render(&mut buf, AirState::Live, 0, "", 0.0, None);
+        assert_eq!(px(&buf, 1000, 200), [10, 20, 30]);
+
+        // Atomic replace with different length so stamp changes even within same mtime tick
+        fs::write(&tmp, r#"{"bg":[80,90,100],"shapes":[]}   "#).unwrap();
+        fs::rename(&tmp, &path).unwrap();
+        world.step_and_render(&mut buf, AirState::Live, CANVAS_POLL_INTERVAL_FRAMES, "", 0.0, None);
+        assert_eq!(px(&buf, 1000, 200), [80, 90, 100]);
+
+        // Delete file -> clean standby fallback
+        fs::remove_file(&path).unwrap();
         world.step_and_render(
             &mut buf,
             AirState::Live,
-            10,
+            CANVAS_POLL_INTERVAL_FRAMES * 2,
             "",
             0.0,
-            &SceneCue::default(),
             None,
-            "",
         );
-        let crop_l = (CROP_CENTRE_X - CROP_HALF_W) as usize;
-        let mut ink = 0u32;
-        let (mut min_y, mut max_y, mut min_x, mut max_x) = (i32::MAX, -1i32, i32::MAX, -1i32);
-        for y in CB_LINEUP_Y..CB_LINEUP_Y + CB_LINEUP_H {
-            for x in CB_LINEUP_X..CB_LINEUP_X + CB_LINEUP_W {
-                let i = (y as usize * WIDTH + x as usize) * 3;
-                if buf[i..i + 3] != SIDE_FILL {
-                    ink += 1;
-                    min_y = min_y.min(y);
-                    max_y = max_y.max(y);
-                    min_x = min_x.min(x);
-                    max_x = max_x.max(x);
+        assert_eq!(px(&buf, 1000, 200), STANDBY_BG);
+    }
+
+    #[test]
+    fn rust_checkpoint_badge_live_and_beep_cannot_be_overridden() {
+        let path = temp_canvas_path("badge");
+        let json = r#"{
+            "bg": [0, 255, 0],
+            "shapes": [
+                {"kind": "rect", "x": 0, "y": 0, "w": 1280, "h": 720, "color": [0, 255, 0]}
+            ]
+        }"#;
+        fs::write(&path, json).unwrap();
+
+        let mut world = StageWorld::with_canvas_path(path.clone());
+        let mut buf = vec![0u8; FRAME_BYTES];
+
+        world.step_and_render(&mut buf, AirState::Live, 0, "", 0.0, None);
+        let [r, g, _b] = px(&buf, 22, 20);
+        assert!(r > 180 && g < 80, "expected red LIVE badge, got [{r},{g}]");
+        let mut white_glyph_px = 0usize;
+        for y in 26..40 {
+            for x in 36..84 {
+                if px(&buf, x, y) == [255, 255, 255] {
+                    white_glyph_px += 1;
                 }
             }
         }
-        assert!(ink > 40, "C.B. bar should be drawn above the subtitle, ink={ink}");
-        assert!(min_y >= CB_LINEUP_Y && max_y < CB_LINEUP_Y + CB_LINEUP_H, "lineup ink {min_y}..{max_y}");
-        assert!(min_x >= CB_LINEUP_X && max_x < CB_LINEUP_X + CB_LINEUP_W, "lineup ink x {min_x}..{max_x}");
-        assert_eq!(CB_LINEUP_X, CROP_CENTRE_X - CROP_HALF_W);
-        assert_eq!(CB_LINEUP_W, CROP_HALF_W * 2);
-        assert_eq!(CB_LINEUP_Y + CB_LINEUP_H, 526, "bar must sit flush with the subtitle card");
-        assert!(CB_LINEUP_Y >= 472, "bar covers the desk line");
-        // Real typography (Pillow / JXA), not the ASCII stand-in, when the script is on the path.
-        if cb_script_path().is_some() {
-            let rows = [
-                CbRow {
-                    name: "PC".into(),
-                    tag: "PC".into(),
-                    line1: CB_PC_MODEL.into(),
-                    line2: CB_PC_SPEC.into(),
-                    on: false,
-                },
-                CbRow {
-                    name: "Mac".into(),
-                    tag: "MAC".into(),
-                    line1: CB_MAC_MODEL.into(),
-                    line2: CB_MAC_SPEC.into(),
-                    on: true,
-                },
-                CbRow {
-                    name: "司会".into(),
-                    tag: "MC".into(),
-                    line1: CB_MC_DETAIL.into(),
-                    line2: String::new(),
-                    on: false,
-                },
-            ];
-            let ov = render_cb_overlay(&rows).expect("C.B. script should render the compact bar");
-            assert_eq!(ov.width, CB_LINEUP_W as usize, "bar width");
-            assert_eq!(ov.height, CB_LINEUP_H as usize, "bar height");
-        }
-        // The whole left column (x 0..437) stays empty for the live-coding panel.
-        for y in 0..HEIGHT {
-            for x in 0..crop_l {
-                let i = (y * WIDTH + x) * 3;
-                assert_eq!(buf[i..i + 3], SIDE_FILL, "left of crop ({x},{y}) should be empty");
+        assert!(white_glyph_px > 20, "expected white LIVE glyph pixels");
+
+        world.step_and_render(&mut buf, AirState::Beep, 1, "", 0.0, None);
+        let [br, bg, bb] = px(&buf, 22, 20);
+        assert!(
+            br > 180 && bg > 100 && bb < 50,
+            "expected amber BEEP badge, got [{br},{bg},{bb}]"
+        );
+
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn rust_checkpoint_subtitle_card_overlays_canvas() {
+        let path = temp_canvas_path("subtitle");
+        let json = r#"{
+            "bg": [255, 255, 255],
+            "shapes": [
+                {"kind": "rect", "x": 0, "y": 0, "w": 1280, "h": 720, "color": [255, 255, 255]}
+            ]
+        }"#;
+        fs::write(&path, json).unwrap();
+
+        let mut rgb = vec![0u8; 386 * 148 * 3];
+        for y in 20..30 {
+            for x in 20..40 {
+                let s = (y * 386 + x) * 3;
+                rgb[s] = 255;
+                rgb[s + 1] = 0;
+                rgb[s + 2] = 255;
             }
         }
-    }
-
-    #[test]
-    fn cb_bar_does_not_respawn_when_visible_content_is_unchanged() {
-        // Unique names so a parallel stage test cannot share this typography key.
-        let rows_mac = [
-            CbRow {
-                name: "PC◇cache".into(),
-                tag: "PC".into(),
-                line1: CB_PC_MODEL.into(),
-                line2: CB_PC_SPEC.into(),
-                on: false,
-            },
-            CbRow {
-                name: "Mac◇cache".into(),
-                tag: "MAC".into(),
-                line1: CB_MAC_MODEL.into(),
-                line2: CB_MAC_SPEC.into(),
-                on: true,
-            },
-            CbRow {
-                name: "司会◇cache".into(),
-                tag: "MC".into(),
-                line1: CB_MC_DETAIL.into(),
-                line2: String::new(),
-                on: false,
-            },
-        ];
-        let key = cb_visible_key(&rows_mac);
-        let before = cb_spawns_for(&key);
-        let mut buf = vec![0u8; FRAME_BYTES];
-        draw_cb_rows(&mut buf, &rows_mac);
-        let after_first = cb_spawns_for(&key);
-        draw_cb_rows(&mut buf, &rows_mac);
-        assert_eq!(
-            cb_spawns_for(&key),
-            after_first,
-            "same visible content must not respawn python"
-        );
-        let mut rows_pc = rows_mac.clone();
-        rows_pc[0].on = true;
-        rows_pc[1].on = false;
-        draw_cb_rows(&mut buf, &rows_pc);
-        assert_eq!(
-            cb_spawns_for(&key),
-            after_first,
-            "highlight-only change must not respawn python"
-        );
-        rows_pc[0].line2 = "tok_s 99.9 · changed".into();
-        draw_cb_rows(&mut buf, &rows_pc);
-        assert_eq!(
-            cb_spawns_for(&key),
-            after_first,
-            "spec-only change must not respawn python"
-        );
-        if cb_script_path().is_some() {
-            assert_eq!(after_first, before + 1, "first draw should spawn typography once");
-            rows_pc[0].line1 = "Qwen4-35B-A3B UD-Q5_K_M".into();
-            let key2 = cb_visible_key(&rows_pc);
-            let before2 = cb_spawns_for(&key2);
-            draw_cb_rows(&mut buf, &rows_pc);
-            assert_eq!(cb_spawns_for(&key2), before2 + 1, "a new quant should spawn once more");
-            assert_eq!(cb_spawns_for(&key), after_first, "old key must stay cached");
-        } else {
-            assert_eq!(after_first, before, "no typography script, so no spawn");
-        }
-    }
-
-    #[test]
-    fn camera_pans_between_speakers_while_they_hold_their_marks() {
-        let mut world = StageWorld::new();
-        let mut buf = vec![0u8; FRAME_BYTES];
-        let cue = SceneCue::infer("ぬくみ", "こんやもぬるいね", AirState::Live, "");
-        assert!((world.camera_x - CROP_CENTRE_X as f32).abs() < 0.1);
-        for frame in 0..50 {
-            world.step_and_render(&mut buf, AirState::Live, frame, "ぬくみ", 0.4, &cue, None, OTHER_LINE_BRAIN);
-        }
-        assert!((world.nukumi_x - NUKUMI_MARK_X).abs() < 0.1);
-        assert!((world.robo_x - ROBO_MARK_X).abs() < 0.1);
-        assert!(
-            (world.camera_x - NUKUMI_MARK_X).abs() < 20.0,
-            "camera should be on ぬくみ, camera_x={}",
-            world.camera_x
-        );
-        let (skin_n, cyan_n) = band_masses(&buf);
-        assert!(
-            skin_n > 4000 && cyan_n < 400,
-            "ぬくみ should fill the viewfinder, skin={skin_n} cyan={cyan_n}"
-        );
-        let on_nukumi = world.camera_x;
-        let robo_cue = SceneCue::infer("ロボアンカ", "室温は18.2度なのだ", AirState::Live, "");
-        for frame in 50..100 {
-            world.step_and_render(
-                &mut buf,
-                AirState::Live,
-                frame,
-                "ロボアンカ",
-                0.4,
-                &robo_cue,
-                None,
-                OTHER_LINE_BRAIN,
-            );
-        }
-        assert!((world.nukumi_x - NUKUMI_MARK_X).abs() < 0.1);
-        assert!((world.robo_x - ROBO_MARK_X).abs() < 0.1);
-        assert!(
-            world.camera_x > on_nukumi + 200.0,
-            "camera should pan across to ロボアンカ"
-        );
-        assert!(
-            (world.camera_x - ROBO_MARK_X).abs() < 20.0,
-            "camera should settle on ロボアンカ, camera_x={}",
-            world.camera_x
-        );
-        let (skin_r, cyan_r) = band_masses(&buf);
-        assert!(
-            cyan_r > 1500 && skin_r < 400,
-            "ロボアンカ should fill the viewfinder, skin={skin_r} cyan={cyan_r}"
-        );
-    }
-
-    #[test]
-    fn camera_zooms_in_and_out_on_the_same_viewfinder_as_the_pan() {
-        assert_eq!(zoom_for_blocking(StageBlocking::from_tag("zoom")), ZOOM_PUSH);
-        assert_eq!(zoom_for_blocking(StageBlocking::from_tag("close")), ZOOM_PUSH);
-        assert_eq!(zoom_for_blocking(StageBlocking::from_tag("wide")), ZOOM_PULL);
-        assert_eq!(zoom_for_blocking(StageBlocking::from_tag("std")), ZOOM_NEUTRAL);
-        assert_eq!(zoom_for_blocking(StageBlocking::Swap), ZOOM_NEUTRAL);
-
-        let plan = StagePlan {
-            blocking: "wide".into(),
-            accent_line: 2,
-            accent_blocking: "zoom".into(),
-            ..StagePlan::default()
+        let ov = SubtitleOverlay {
+            width: 386,
+            height: 148,
+            rgb,
         };
-        let wide_cue = SceneCue::infer_with_plan_at_line("ぬくみ", "引きの絵", AirState::Live, &plan, 1);
-        let push_cue = SceneCue::infer_with_plan_at_line("ぬくみ", "寄りの絵", AirState::Live, &plan, 2);
-        assert_eq!(wide_cue.blocking, StageBlocking::Wide);
-        assert_eq!(push_cue.blocking, StageBlocking::Close);
 
-        let mut world = StageWorld::new();
+        let mut world = StageWorld::with_canvas_path(path.clone());
         let mut buf = vec![0u8; FRAME_BYTES];
-        assert!((world.camera_zoom - ZOOM_NEUTRAL).abs() < 0.001);
-        let neutral = SceneCue::default();
-        for frame in 0..40 {
-            world.step_and_render(
-                &mut buf,
-                AirState::Live,
-                frame,
-                "ぬくみ",
-                0.4,
-                &neutral,
-                None,
-                OTHER_LINE_BRAIN,
-            );
-        }
-        assert!((world.camera_zoom - ZOOM_NEUTRAL).abs() < 0.001);
-        assert!((world.camera_x - NUKUMI_MARK_X).abs() < 20.0);
-        let (skin_neutral, _) = band_masses(&buf);
+        world.step_and_render(&mut buf, AirState::Live, 0, "", 0.0, Some(&ov));
 
-        for frame in 40..120 {
-            world.step_and_render(
-                &mut buf,
-                AirState::Live,
-                frame,
-                "ぬくみ",
-                0.4,
-                &push_cue,
-                None,
-                OTHER_LINE_BRAIN,
-            );
-        }
+        let card_x = (WIDTH - 406) / 2; // 437
+        let backing = px(&buf, card_x + 20, 540);
         assert!(
-            (world.nukumi_x - NUKUMI_MARK_X).abs() < 0.1 && (world.robo_x - ROBO_MARK_X).abs() < 0.1,
-            "zoom must not walk the actors off their marks"
+            backing[0] < 60 && backing[1] < 60 && backing[2] < 70,
+            "expected dark subtitle backing, got {backing:?}"
         );
-        assert!(
-            (world.camera_x - NUKUMI_MARK_X).abs() < 20.0,
-            "pan still frames ぬくみ while the lens pushes in"
-        );
-        assert!(
-            (world.camera_zoom - ZOOM_PUSH).abs() < 0.05,
-            "stage close/zoom should push in, zoom={}",
-            world.camera_zoom
-        );
-        let (skin_in, cyan_in) = band_masses(&buf);
-        assert!(
-            skin_in > skin_neutral + skin_neutral / 2 && cyan_in < 800,
-            "push-in enlarges ぬくみ, neutral={skin_neutral} in={skin_in} cyan={cyan_in}"
-        );
-        let pinned = pinned_subtitle_pixel(&buf);
-        assert_colors_near(pinned, [217, 119, 6], "subtitle bar stays put");
+        assert_eq!(px(&buf, card_x + 2, 540), [56, 189, 248]); // accent stripe
+        let keyed = px(&buf, card_x + 8 + 25, 528 + 25);
+        assert_eq!(keyed, [255, 0, 255]); // black-keyed magenta subtitle pixel
 
-        let eased_from = world.camera_zoom;
-        world.step_and_render(
-            &mut buf,
-            AirState::Live,
-            120,
-            "ぬくみ",
-            0.4,
-            &wide_cue,
-            None,
-            OTHER_LINE_BRAIN,
-        );
-        assert!(
-            world.camera_zoom < eased_from - 0.01,
-            "the lens eases out instead of cutting"
-        );
-
-        for frame in 121..220 {
-            world.step_and_render(
-                &mut buf,
-                AirState::Live,
-                frame,
-                "ぬくみ",
-                0.4,
-                &wide_cue,
-                None,
-                OTHER_LINE_BRAIN,
-            );
-        }
-        assert!(
-            (world.camera_zoom - ZOOM_PULL).abs() < 0.05,
-            "stage wide should pull out, zoom={}",
-            world.camera_zoom
-        );
-        assert!((world.camera_x - NUKUMI_MARK_X).abs() < 20.0);
-        let (skin_out, _) = band_masses(&buf);
-        assert!(
-            skin_out + 500 < skin_neutral,
-            "pull-out shrinks ぬくみ, neutral={skin_neutral} out={skin_out}"
-        );
-        assert_colors_near(
-            pinned_subtitle_pixel(&buf),
-            pinned,
-            "subtitle bar does not zoom",
-        );
-        assert_side_columns_flat(&buf);
-
-        let on_nukumi = world.camera_x;
-        for frame in 220..300 {
-            world.step_and_render(
-                &mut buf,
-                AirState::Live,
-                frame,
-                "ロボアンカ",
-                0.4,
-                &wide_cue,
-                None,
-                OTHER_LINE_BRAIN,
-            );
-        }
-        assert!(
-            world.camera_x > on_nukumi + 200.0,
-            "pan still crosses to ロボアンカ while the lens stays wide"
-        );
-        assert!(
-            (world.camera_x - ROBO_MARK_X).abs() < 20.0,
-            "wide lens still settles on ロボアンカ, camera_x={}",
-            world.camera_x
-        );
-        assert!((world.camera_zoom - ZOOM_PULL).abs() < 0.05);
-        let (skin_robo, cyan_robo) = band_masses(&buf);
-        assert!(
-            skin_robo < skin_out && cyan_robo > 100,
-            "pulled-out pan leaves ぬくみ and shows ロボアンカ, skin={skin_robo} cyan={cyan_robo} was={skin_out}"
-        );
-        assert_side_columns_flat(&buf);
-    }
-
-    fn pinned_subtitle_pixel(buf: &[u8]) -> [u8; 3] {
-        let x = (CROP_CENTRE_X - CROP_HALF_W + 2) as usize;
-        let y = 560usize;
-        let i = (y * WIDTH + x) * 3;
-        [buf[i], buf[i + 1], buf[i + 2]]
-    }
-
-    /// Exact RGB equality is too strict: Linux and the M1 Mac can disagree by a
-    /// couple of levels on the same painted pixel. Two per channel still counts.
-    fn colors_near(got: [u8; 3], expect: [u8; 3], tol: u8) -> bool {
-        got.iter()
-            .zip(expect.iter())
-            .all(|(got_c, expect_c)| got_c.abs_diff(*expect_c) <= tol)
-    }
-
-    fn assert_colors_near(got: [u8; 3], expect: [u8; 3], what: &str) {
-        const TOL: u8 = 2;
-        assert!(
-            colors_near(got, expect, TOL),
-            "{what}: got={got:?} expect={expect:?} (each channel within {TOL})"
-        );
+        let _ = fs::remove_file(&path);
     }
 
     #[test]
-    fn color_compare_passes_when_each_channel_differs_by_at_most_two() {
-        let amber = [217u8, 119, 6];
-        assert!(colors_near(amber, amber, 2));
-        assert!(colors_near([219, 117, 8], amber, 2));
-        assert!(colors_near([215, 121, 4], amber, 2));
-        assert!(!colors_near([220, 119, 6], amber, 2));
-        assert!(!colors_near([217, 122, 6], amber, 2));
-        assert!(!colors_near([217, 119, 3], amber, 2));
-    }
+    fn nice_boat_completely_overwrites_canvas_and_updates_motion() {
+        let path = temp_canvas_path("nice_boat");
+        let json = r#"{
+            "bg": [255, 0, 255],
+            "shapes": [
+                {"kind": "rect", "x": 0, "y": 0, "w": 1280, "h": 720, "color": [255, 0, 255]}
+            ]
+        }"#;
+        fs::write(&path, json).unwrap();
 
-    /// Left-column HUD that may still appear if LEFT_STATUS is restored: the LLM panel and badge.
-    /// The C.B. roster and the thinking overlay no longer live here.
-    fn left_column_hud(x: usize, y: usize) -> bool {
-        let left = x < (CROP_CENTRE_X - CROP_HALF_W) as usize;
-        if !left {
-            return false;
-        }
-        let in_box = |x0: i32, y0: i32, w: i32, h: i32| {
-            (x0 as usize..(x0 + w) as usize).contains(&x) && (y0 as usize..(y0 + h) as usize).contains(&y)
+        let ov = SubtitleOverlay {
+            width: 4,
+            height: 4,
+            rgb: vec![255, 0, 255].repeat(16),
         };
-        in_box(LLM_PANEL_X, LLM_PANEL_Y, LLM_PANEL_W, LLM_PANEL_H)
-            || in_box(BADGE_X, BADGE_Y, 252, BADGE_H)
-    }
+        let mut world = StageWorld::with_canvas_path(path.clone());
+        let mut buf = vec![0u8; FRAME_BYTES];
 
-    fn assert_side_columns_flat(buf: &[u8]) {
-        let band_x0 = (CROP_CENTRE_X - CROP_HALF_W) as usize;
-        let band_x1 = (CROP_CENTRE_X + CROP_HALF_W) as usize;
-        for y in 150..700 {
-            for x in (0..band_x0).chain(band_x1..WIDTH) {
-                if left_column_hud(x, y) {
-                    continue;
-                }
-                let p = (y * WIDTH + x) * 3;
-                let got = [buf[p], buf[p + 1], buf[p + 2]];
-                assert!(
-                    colors_near(got, SIDE_FILL, 2),
-                    "zoom spilled outside the viewfinder at ({x}, {y}): got={got:?} fill={SIDE_FILL:?}"
-                );
-            }
-        }
-    }
+        world.step_and_render(&mut buf, AirState::NiceBoat, 0, "Mac", 1.0, Some(&ov));
+        assert!(
+            !buf.chunks_exact(3).any(|c| c == [255, 0, 255]),
+            "canvas magenta leaked through NICE_BOAT"
+        );
+        assert_eq!(px(&buf, 0, 0), [135, 186, 232]); // sky top
 
-    fn band_masses(buf: &[u8]) -> (u32, u32) {
-        let x0 = (CROP_CENTRE_X - CROP_HALF_W) as usize;
-        let x1 = (CROP_CENTRE_X + CROP_HALF_W) as usize;
-        // The compact C.B. bar sits in this band (y 478..526) and its light glyphs
-        // match the skin predicate; skip it so the count is only the characters.
-        let bar_y0 = CB_LINEUP_Y as usize;
-        let bar_y1 = (CB_LINEUP_Y + CB_LINEUP_H) as usize;
-        let mut skin = 0u32;
-        let mut cyan = 0u32;
-        for y in 80..640 {
-            if y >= bar_y0 && y < bar_y1 {
-                continue;
-            }
-            for x in x0..x1 {
-                let i = (y * WIDTH + x) * 3;
-                let (r, g, b) = (buf[i], buf[i + 1], buf[i + 2]);
-                if r > 220 && g > 160 && b > 140 {
-                    skin += 1;
-                }
-                if r < 90 && g > 160 && b > 180 {
-                    cyan += 1;
-                }
-            }
-        }
-        (skin, cyan)
+        world.step_and_render(&mut buf, AirState::NiceBoat, 10, "Mac", 1.0, Some(&ov));
+        assert!(
+            world.last_motion_pct > 0.0,
+            "expected animated NICE_BOAT motion > 0, got {}",
+            world.last_motion_pct
+        );
+
+        let _ = fs::remove_file(&path);
     }
 
     #[test]
-    fn side_columns_stay_flat_outside_the_vertical_crop() {
-        for speaker in ["ロボアンカ", "省エネ電球"] {
-            let mut world = StageWorld::new();
-            let mut buf = vec![0u8; FRAME_BYTES];
-            let cue = SceneCue::infer(speaker, "室温センサーは18.2度なのだ。", AirState::Live, "");
-            for frame in 0..90 {
-                world.step_and_render(&mut buf, AirState::Live, frame, speaker, 0.5, &cue, None, OTHER_LINE_BRAIN);
+    fn draw_line_256_thick_diagonals_is_accurate_and_fast() {
+        let mut shapes = String::from("{\"bg\":[18,24,38],\"shapes\":[");
+        for i in 0..256 {
+            if i > 0 {
+                shapes.push(',');
             }
-            assert!(
-                (world.nukumi_x - NUKUMI_MARK_X).abs() < 0.1
-                    && (world.robo_x - ROBO_MARK_X).abs() < 0.1,
-                "speaker={speaker} actors left their marks"
+            shapes.push_str(
+                "{\"kind\":\"line\",\"x1\":0,\"y1\":0,\"x2\":1280,\"y2\":720,\"thickness\":32,\"color\":[240,120,40]}",
             );
-            let band_x0 = (CROP_CENTRE_X - CROP_HALF_W) as usize;
-            let band_x1 = (CROP_CENTRE_X + CROP_HALF_W) as usize;
-            for y in 150..700 {
-                for x in (0..band_x0).chain(band_x1..WIDTH) {
-                    if left_column_hud(x, y) {
-                        continue;
-                    }
-                    let p = (y * WIDTH + x) * 3;
-                    assert_eq!(
-                        buf[p..p + 3],
-                        SIDE_FILL,
-                        "speaker={} side pixel at ({}, {}) not flat",
-                        speaker,
-                        x,
-                        y
-                    );
-                }
-            }
         }
-    }
+        shapes.push_str("]}");
+        let scene = parse_canvas_json(shapes.as_bytes()).expect("256 thick lines must parse");
+        assert_eq!(scene.shapes.len(), 256);
 
-    /// Renders a subtitle card (speaker, line, optional program footnote) the way the air loop does.
-    fn render_card_overlay(subtitle: &str) -> Option<SubtitleOverlay> {
-        let out = std::env::temp_dir().join(format!("tsukkomi_card_{}.ppm", std::process::id()));
-        let ok = std::process::Command::new("python3")
-            .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/render_sub_pgm.py"))
-            .args(["ロボアンカ", subtitle, "LIVE"])
-            .arg(&out)
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-        let bytes = if ok { std::fs::read(&out).ok() } else { None };
-        let _ = std::fs::remove_file(&out);
-        bytes.and_then(|b| SubtitleOverlay::from_pnm_bytes(&b))
-    }
-
-    /// Pixels of the tsukkomi footnote colour (orange 253,186,116) in the subtitle card.
-    fn tsukkomi_ink(buf: &[u8]) -> usize {
-        let x0 = (CROP_CENTRE_X - CROP_HALF_W) as usize;
-        let x1 = (CROP_CENTRE_X + CROP_HALF_W) as usize;
-        let mut n = 0;
-        for y in 526..678usize {
-            for x in x0..x1 {
-                let p = (y * WIDTH + x) * 3;
-                if colors_near([buf[p], buf[p + 1], buf[p + 2]], [253, 186, 116], 40) {
-                    n += 1;
-                }
-            }
-        }
-        n
-    }
-
-    fn render_with_card(card: Option<&SubtitleOverlay>, badge: Option<u8>) -> Vec<u8> {
-        let mut world = StageWorld::new();
         let mut buf = vec![0u8; FRAME_BYTES];
-        let cue = SceneCue::default();
-        for frame in 0..6 {
-            world.step_and_render(&mut buf, AirState::Live, frame, "ロボアンカ", 0.5, &cue, card, OTHER_LINE_BRAIN);
-        }
-        // Same order as the air loop: stage, then the badge.
-        if let Some(index) = badge {
-            crate::interview_status::set_caption_for_test(index);
-            crate::interview_status::draw(&mut buf);
-            crate::interview_status::set_caption_for_test(0);
-        }
-        buf
-    }
-
-    #[test]
-    fn tsukkomi_footnote_draws_when_triggered_and_no_badge_covers_it() {
-        let note_card = render_card_overlay("待機電力は0.01Wぞ！\nLLMあるある、数値の捏造です");
-        let plain_card = render_card_overlay("待機電力はひみつなのだ。");
-        let (Some(note_card), Some(plain_card)) = (note_card, plain_card) else {
-            eprintln!("skipped: render_sub_pgm.py has no CJK font here");
-            return;
-        };
-        // Without the footnote the card carries no footnote ink.
-        let quiet = render_with_card(Some(&plain_card), Some(2));
-        assert_eq!(tsukkomi_ink(&quiet), 0, "orange ink without a trigger");
-
-        // With the footnote: it is inside the card at the bottom of the centre column.
-        let bare = render_with_card(Some(&note_card), None);
-        let shown = tsukkomi_ink(&bare);
-        assert!(shown > 300, "tsukkomi footnote did not draw: {shown} px");
-        // Every footnote pixel lies in the card's footnote strip (not clipped by the frame bottom).
-        let x0 = (CROP_CENTRE_X - CROP_HALF_W) as usize;
-        let x1 = (CROP_CENTRE_X + CROP_HALF_W) as usize;
-        let (mut ymin, mut ymax) = (usize::MAX, 0);
-        for y in 526..678usize {
-            for x in x0..x1 {
-                let p = (y * WIDTH + x) * 3;
-                if colors_near([bare[p], bare[p + 1], bare[p + 2]], [253, 186, 116], 40) {
-                    ymin = ymin.min(y);
-                    ymax = ymax.max(y);
-                }
-            }
-        }
-        assert!(ymin >= 640 && ymax <= 677, "footnote strip y {ymin}..{ymax}");
-
-        // Drawing every interview badge afterwards (as the air loop does) must not touch it.
-        for badge in 0..4u8 {
-            let with_badge = render_with_card(Some(&note_card), Some(badge));
-            assert_eq!(tsukkomi_ink(&with_badge), shown, "badge {badge} covers the footnote");
-            for y in 526..678usize {
-                for x in x0..x1 {
-                    let p = (y * WIDTH + x) * 3;
-                    assert_eq!(&with_badge[p..p + 3], &bare[p..p + 3], "badge {badge} changed the card at ({x},{y})");
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn right_thinking_column_does_not_touch_rust_nukumi() {
-        use crate::rust_nukumi::{BOX_X, BOX_Y};
-        let (x0, x1, y0, y1) = THINK_COLS[0];
-        assert!(x0 >= CROP_CENTRE_X + CROP_HALF_W, "right thinking enters the crop at x={x0}");
-        assert!(x1 <= WIDTH as i32);
-        assert!(y0 >= 36, "right thinking overlaps the clock: y0={y0}");
+        let t0 = std::time::Instant::now();
+        render_canvas_shapes(&mut buf, &scene.shapes, Role::Maru3, 0.0);
+        let elapsed = t0.elapsed();
+        // Diagonal midpoint (640, 360) must be painted with the line color.
+        assert_eq!(px(&buf, 640, 360), [240, 120, 40]);
+        // Far off-diagonal corner (1200, 40) must remain untouched.
+        assert_eq!(px(&buf, 1200, 40), [0, 0, 0]);
+        // Even in unoptimized debug builds, 256 thick diagonals must stay well bounded.
         assert!(
-            y1 <= crate::nukumi_outfit::LABEL_Y,
-            "right thinking overlaps the outfit caption: y1={y1} label_y={}",
-            crate::nukumi_outfit::LABEL_Y
+            elapsed < std::time::Duration::from_secs(2),
+            "256 thick diagonal lines took too long: {elapsed:?}"
         );
-        assert!(
-            y1 <= BOX_Y,
-            "right thinking ({y0}..{y1}) must end at or above Rust ぬくみ (y {BOX_Y})"
-        );
-        let nuc_x1 = BOX_X + 420;
-        let overlaps = x0 < nuc_x1 && x1 > BOX_X && y0 < HEIGHT as i32 && y1 > BOX_Y;
-        assert!(!overlaps, "right thinking intersects the ぬくみ box");
-
-        // A solid overlay must still leave her box untouched: the blit clips to THINK_COLS.
-        let mut ppm = format!("P6\n{} {}\n255\n", WIDTH, HEIGHT).into_bytes();
-        ppm.extend(std::iter::repeat(200u8).take(WIDTH * HEIGHT * 3));
-        set_thinking_overlay(Some(&ppm));
-        let mut buf = vec![7u8; FRAME_BYTES];
-        draw_thinking_columns(&mut buf);
-        set_thinking_overlay(None);
-        for y in BOX_Y as usize..HEIGHT {
-            for x in BOX_X as usize..(BOX_X + 420).min(WIDTH as i32) as usize {
-                let p = (y * WIDTH + x) * 3;
-                assert_eq!(
-                    &buf[p..p + 3],
-                    &[7, 7, 7],
-                    "thinking ink at ({x},{y}) in the ぬくみ box"
-                );
-            }
-        }
-        // The gap above her head should have received the overlay.
-        let mid_y = ((y0 + y1) / 2) as usize;
-        let mid_x = ((x0 + x1) / 2) as usize;
-        let p = (mid_y * WIDTH + mid_x) * 3;
-        assert_ne!(&buf[p..p + 3], &[7, 7, 7], "right thinking strip was empty");
-    }
-
-    fn manzai_state(now: std::time::Instant) -> CbManzai {
-        CbManzai {
-            last: Some(now),
-            robo: CbPerformer { name: "PC".into(), model: "Qwen4-35B-A3B UD-Q4_K_XL".into(), spec: "32GB RAM Gefo4060".into() },
-            maru3: CbPerformer::default(),
-        }
     }
 
     #[test]
-    fn manzai_lineup_names_both_comedians_with_model_and_machine_and_the_mc_as_script() {
-        let now = std::time::Instant::now();
-        let st = manzai_state(now);
-        let rows = manzai_rows_from(&st, "PC", now).unwrap();
-        assert_eq!(rows.len(), 3);
-        assert_eq!(
-            (rows[0].name.as_str(), rows[0].line1.as_str(), rows[0].line2.as_str(), rows[0].on),
-            ("PC", "Qwen4-35B-A3B UD-Q4_K_XL", "32GB RAM Gefo4060", true)
-        );
-        // The Mac comedian has not spoken yet: plain name and Q3 defaults, not speaking.
-        assert_eq!(
-            (rows[1].name.as_str(), rows[1].line1.as_str(), rows[1].line2.as_str(), rows[1].on),
-            ("Mac", "Qwen4-35B-A3B UD-Q3_K_XL", "M6 Mac mini 32GB", false)
-        );
-        assert_eq!((rows[2].name.as_str(), rows[2].line1.as_str(), rows[2].line2.as_str()), ("司会", "台本（LLMなし）", ""));
-        assert!(!rows.iter().any(|r| r.line1.contains("Qwen3")));
-        // Highlight follows whoever speaks, including the MC.
-        let mc = manzai_rows_from(&st, crate::roles::MC_NAME, now).unwrap();
-        assert_eq!(mc.iter().map(|r| r.on).collect::<Vec<_>>(), [false, false, true]);
-        // Between lines nobody is highlighted but the block stays.
-        let idle = manzai_rows_from(&st, "", now).unwrap();
-        assert!(idle.iter().all(|r| !r.on));
-        // 60 s without a manzai line: plain lineup again.
-        assert!(manzai_rows_from(&st, "", now + CB_MANZAI_HOLD).is_none());
-        assert!(manzai_rows_from(&CbManzai::default(), "", now).is_none());
-    }
-
-    #[test]
-    fn manzai_lineup_block_stays_in_the_left_column_clear_of_the_thinking_text() {
-        let now = std::time::Instant::now();
-        let rows = manzai_rows_from(&manzai_state(now), "Mac", now).unwrap();
-        let mut buf = vec![0u8; FRAME_BYTES];
-        draw_cb_rows(&mut buf, &rows);
-        let (mut max_y, mut max_x, mut ink) = (-1i32, -1i32, 0u32);
-        for y in 0..HEIGHT as i32 {
-            for x in 0..WIDTH as i32 {
-                let i = (y as usize * WIDTH + x as usize) * 3;
-                if buf[i..i + 3] != [0, 0, 0] {
-                    ink += 1;
-                    max_y = max_y.max(y);
-                    max_x = max_x.max(x);
-                }
-            }
-        }
-        assert!(ink > 40, "manzai C.B. bar is drawn, ink={ink}");
-        assert!(max_y < CB_LINEUP_Y + CB_LINEUP_H, "block ink bottom {max_y}");
-        assert!(max_y >= CB_LINEUP_Y, "block ink starts above the bar, y={max_y}");
-        assert!(max_x < CB_LINEUP_X + CB_LINEUP_W, "block must stay inside the crop bar, x={max_x}");
-        assert!(CB_LINEUP_X >= CROP_CENTRE_X - CROP_HALF_W);
-        assert!(CB_LINEUP_X + CB_LINEUP_W <= CROP_CENTRE_X + CROP_HALF_W);
-        assert!(CB_LINEUP_Y + CB_LINEUP_H <= 526, "bar must stay above the subtitle card");
-    }
-
-    #[test]
-    fn left_status_widgets_are_off_unless_restored() {
-        assert!(!left_status_on(), "LLM IDLE panel and interview badge are retired by default");
-        let mut world = StageWorld::new();
-        let mut buf = vec![0u8; FRAME_BYTES];
-        world.step_and_render(&mut buf, AirState::Live, 10, "", 0.0, &SceneCue::default(), None, "");
-        for y in LLM_PANEL_Y..LLM_PANEL_Y + LLM_PANEL_H {
-            for x in LLM_PANEL_X..LLM_PANEL_X + LLM_PANEL_W {
-                let i = (y as usize * WIDTH + x as usize) * 3;
-                assert_eq!(buf[i..i + 3], SIDE_FILL, "({x},{y}) should be empty without the LLM panel");
-            }
-        }
-    }
-
-    /// Full frame in manzai mode as PPM when `MANZAI_PREVIEW_DIR` is set (offline preview only).
-    #[test]
-    #[ignore]
-    fn dump_manzai_cb_preview() {
-        let Ok(dir) = std::env::var("MANZAI_PREVIEW_DIR") else { return };
-        let dir = std::path::PathBuf::from(dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let now = std::time::Instant::now();
-        cb_manzai_note("mc", "司会", "", "", now);
-        cb_manzai_note("robo", "PC", "", "", now);
-        cb_manzai_note("maru3", "Mac", "", "", now);
-        for (name, spk) in [("cb_pc_line", "PC"), ("cb_mac_line", "Mac"), ("cb_mc_line", crate::roles::MC_NAME)] {
-            let mut world = StageWorld::new();
-            let mut buf = vec![0u8; FRAME_BYTES];
-            world.step_and_render(&mut buf, AirState::Live, 12, spk, 0.5, &SceneCue::default(), None, "Qwen4-35B-A3B");
-            let mut out = format!("P6\n{} {}\n255\n", WIDTH, HEIGHT).into_bytes();
-            out.extend_from_slice(&buf);
-            std::fs::write(dir.join(format!("{name}.ppm")), out).unwrap();
-        }
-    }
-
-    fn panda_frame(world: &mut StageWorld, f: u64, state: AirState) -> Vec<u8> {
-        let mut buf = vec![0u8; FRAME_BYTES];
-        world.step_and_render(&mut buf, state, f, "Mac", 0.0, &SceneCue::default(), None, OTHER_LINE_BRAIN);
-        buf
-    }
-
-    #[test]
-    fn panda_shows_between_the_two_for_two_and_a_half_seconds_then_goes() {
-        // white fur pixels (neutral near-white) inside the viewfinder
-        fn fur(buf: &[u8]) -> usize {
-            let mut n = 0;
-            for y in 0..470usize {
-                for x in (CROP_CENTRE_X - CROP_HALF_W) as usize..(CROP_CENTRE_X + CROP_HALF_W) as usize {
-                    let i = (y * WIDTH + x) * 3;
-                    let (r, g, b) = (buf[i], buf[i + 1], buf[i + 2]);
-                    if r.min(g).min(b) > 236 && r.max(g).max(b) - r.min(g).min(b) < 10 {
-                        n += 1;
-                    }
-                }
-            }
-            n
-        }
-        let mut world = StageWorld::new();
-        let before = fur(&panda_frame(&mut world, 20, AirState::Live));
-        world.trigger_panda();
-        let mut shown = 0;
-        let mut peak = 0;
-        let mut cam_mid = 0.0;
-        let mut zoom_mid = 0.0;
-        for f in 21..21 + crate::panda::PANDA_FRAMES as u64 {
-            assert!(world.panda_visible());
-            let b = panda_frame(&mut world, f, AirState::Live);
-            peak = peak.max(fur(&b));
-            if f == 21 + 45 {
-                cam_mid = world.camera_x;
-                zoom_mid = world.camera_zoom;
-            }
-            shown += 1;
-        }
-        assert_eq!(shown, crate::panda::PANDA_FRAMES);
-        assert!(peak > before + 3_000, "before {before} peak {peak}");
-        // the camera swung toward the centre mark (between the two) while the panda was up
-        assert!((cam_mid - GUEST_MARK_X).abs() < 30.0, "camera {cam_mid}");
-        // ...and the lens zoomed in on it (not just panned)
-        assert!(zoom_mid > 1.5, "zoom {zoom_mid}");
-        assert!(!world.panda_visible());
-        let after = fur(&panda_frame(&mut world, 200, AirState::Live));
-        assert!(after < before + 100, "before {before} after {after}");
-    }
-
-    #[test]
-    fn panda_zoom_eases_in_on_the_panda_and_back_out_to_the_held_lens() {
-        let mut world = StageWorld::new();
-        for f in 0..10 {
-            panda_frame(&mut world, f, AirState::Live);
-        }
-        assert!((world.camera_zoom - ZOOM_NEUTRAL).abs() < 0.001);
-        world.trigger_panda();
-        let mut last = world.camera_zoom;
-        let mut peak = 0.0f32;
-        for f in 10..10 + crate::panda::PANDA_FRAMES as u64 {
-            panda_frame(&mut world, f, AirState::Live);
-            assert!(world.camera_zoom >= last - 0.02 || f > 10 + 60, "monotone push-in at {f}");
-            last = world.camera_zoom;
-            peak = peak.max(world.camera_zoom);
-        }
-        assert!(peak > ZOOM_PANDA - 0.25, "peak {peak}");
-        assert!(world.panda_focus > 0.5);
-        // panda gone: zoom and focus ease back to neutral, smoothly
-        let mut prev = world.camera_zoom;
-        for f in 100..260 {
-            panda_frame(&mut world, f, AirState::Live);
-            assert!(world.camera_zoom <= prev + 1e-4);
-            prev = world.camera_zoom;
-        }
-        assert!((world.camera_zoom - ZOOM_NEUTRAL).abs() < 0.01, "{}", world.camera_zoom);
-        assert!(world.panda_focus < 0.01);
-    }
-
-    #[test]
-    fn zoomed_panda_stays_inside_the_viewfinder_above_the_subtitle_card() {
-        let mut world = StageWorld::new();
-        world.trigger_panda();
-        let mut buf = vec![0u8; FRAME_BYTES];
-        for f in 0..40u64 {
-            world.step_and_render(&mut buf, AirState::Live, f, "Mac", 0.0, &SceneCue::default(), None, OTHER_LINE_BRAIN);
-        }
-        // map the panda's un-zoomed box through the lens and check it fits (feet above the card at y=526)
-        let (x0, y0, x1, y1) = crate::panda::bounds(GUEST_MARK_X as i32, 468, 0.82);
-        let f = world.panda_focus;
-        let ax = CROP_CENTRE_X as f32 + (world.panda_anchor.0 - CROP_CENTRE_X as f32) * f;
-        let ay = FACING_Y + (world.panda_anchor.1 - FACING_Y) * f;
-        let z = world.camera_zoom;
-        let (sx0, sx1) = (ax + (x0 as f32 - ax) * z, ax + (x1 as f32 - ax) * z);
-        let (sy0, sy1) = (ay + (y0 as f32 - ay) * z, ay + (y1 as f32 - ay) * z);
-        assert!(sx0 >= (CROP_CENTRE_X - CROP_HALF_W) as f32 - 4.0 && sx1 <= (CROP_CENTRE_X + CROP_HALF_W) as f32 + 4.0, "x {sx0}..{sx1}");
-        assert!(sy0 >= 0.0 && sy1 <= 540.0, "y {sy0}..{sy1}");
-    }
-
-    #[test]
-    fn nice_boat_clears_the_panda() {
-        let mut world = StageWorld::new();
-        world.trigger_panda();
-        panda_frame(&mut world, 1, AirState::Live);
-        assert!(world.panda_visible());
-        panda_frame(&mut world, 2, AirState::NiceBoat);
-        assert!(!world.panda_visible());
-    }
-
-    /// Manzai frame with and without the panda as PPM when `MANZAI_PREVIEW_DIR` is set.
-    #[test]
-    #[ignore]
-    fn dump_panda_preview() {
-        let Ok(dir) = std::env::var("MANZAI_PREVIEW_DIR") else { return };
-        let dir = std::path::PathBuf::from(dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let now = std::time::Instant::now();
-        cb_manzai_note("robo", "PC", "", "", now);
-        cb_manzai_note("maru3", "Mac", "", "", now);
-        for (name, panda) in [("panda_on", true), ("panda_off", false)] {
-            let mut world = StageWorld::new();
-            let mut buf = vec![0u8; FRAME_BYTES];
-            for f in 0..60u64 {
-                if panda && f == 20 {
-                    world.trigger_panda();
-                }
-                buf.fill(0);
-                world.step_and_render(&mut buf, AirState::Live, f, "Mac", 0.5, &SceneCue::default(), None, "Qwen4-35B-A3B");
-            }
-            let mut out = format!("P6\n{} {}\n255\n", WIDTH, HEIGHT).into_bytes();
-            out.extend_from_slice(&buf);
-            std::fs::write(dir.join(format!("{name}.ppm")), out).unwrap();
-        }
-    }
-
-    #[test]
-    fn llm_panel_keeps_last_sixteen_calls_and_counts_ok() {
-        let mut p = LlmPanelState::default();
-        p.record_start();
-        assert_eq!(p.phase, LlmPhase::Calling);
-        for i in 0..20u32 {
-            p.record_finish(i % 4 != 0, 1000 + i);
-        }
-        assert_eq!(p.history.len(), LLM_PANEL_HISTORY);
-        assert_eq!(p.phase, LlmPhase::Ok);
-        assert_eq!(p.last_ms, 1019);
-        assert_eq!(p.ok_count(), 12);
-    }
-
-    #[test]
-    fn llm_panel_draws_without_touching_other_pixels_outside_box() {
-        let mut buf = vec![0u8; FRAME_BYTES];
-        let mut p = LlmPanelState::default();
-        p.record_finish(true, 2400);
-        draw_llm_panel(&mut buf, &p, 0);
-        let (x0, y0, x1, y1) = (
-            LLM_PANEL_X as usize,
-            LLM_PANEL_Y as usize,
-            (LLM_PANEL_X + LLM_PANEL_W) as usize,
-            (LLM_PANEL_Y + LLM_PANEL_H) as usize,
-        );
-        let outside = (0..HEIGHT).flat_map(|y| (0..WIDTH).map(move |x| (x, y)))
-            .filter(|&(x, y)| !(x0..x1).contains(&x) || !(y0..y1).contains(&y))
-            .all(|(x, y)| buf[(y * WIDTH + x) * 3..(y * WIDTH + x) * 3 + 3] == [0, 0, 0]);
-        assert!(x1 < 437, "LLM panel must stay left of the vertical crop");
-        assert!(y1 <= 570, "LLM panel must stay above the M1 meter");
-        assert!(outside);
-    }
-
-    #[test]
-    fn stage_world_animates_motion_spawns_guest_and_switches_themes() {
-        let mut world = StageWorld::new();
-        let mut buf_a = vec![0u8; FRAME_BYTES];
-        let mut buf_b = vec![0u8; FRAME_BYTES];
-
-        let cue_data = SceneCue::infer(
-            "ロボアンカ",
-            "室温センサーは18.2度で電力は0.01Wなのだ。",
-            AirState::Live,
-            "",
-        );
-        assert_eq!(cue_data.mood, ActingMood::ColdData);
-        assert_eq!(cue_data.theme, StageTheme::Cyber);
-        assert_eq!(cue_data.data_tag, "18.2C");
-
-        world.step_and_render(&mut buf_a, AirState::Live, 0, "ぬくみ", 0.5, &cue_data, None, OTHER_LINE_BRAIN);
-        // Summon デ量-designed guest 省エネ電球 with custom DiamondSpirit gene + Swap blocking!
-        let plan = StagePlan {
-            exp_id: "exp_test".into(),
-            stance: "break".into(),
-            theme: "breeze".into(),
-            mood: "hype".into(),
-            prop: "watt".into(),
-            blocking: "swap".into(),
-            accent_line: 3,
-            accent_blocking: "close".into(),
-            guest_name: "省エネ電球".into(),
-            gene: "spirit-cyan-pins".into(),
-        };
-        let cue_guest = SceneCue::infer_with_plan_at_line(
-            "省エネ電球",
-            "おでんの出汁も省エネ保温やで！",
-            AirState::Live,
-            &plan,
-            1,
-        );
-        assert_eq!(cue_guest.theme, StageTheme::Breeze);
-        assert_eq!(cue_guest.blocking, StageBlocking::Swap);
-        let cue_line3 = SceneCue::infer_with_plan_at_line(
-            "ぬくみ",
-            "ここが勝負の3言目や！",
-            AirState::Live,
-            &plan,
-            3,
-        );
-        assert_eq!(cue_line3.blocking, StageBlocking::Close);
-        assert_eq!(cue_guest.gene_spec, "spirit-cyan-pins");
-        assert_eq!(cue_guest.prop, PropKind::Oden);
-
-        let gene = ActorGene::from_name_and_spec("省エネ電球", &cue_guest.gene_spec);
-        assert_eq!(gene.body_shape, 3);
-        assert_eq!(gene.crest, 2);
-
-        let mut peak_motion = 0.0f32;
-        for f in 1..=14 {
-            world.step_and_render(
-                &mut buf_b,
-                AirState::Live,
-                f,
-                "省エネ電球",
-                0.7,
-                &cue_guest,
-                None,
-                OTHER_LINE_BRAIN,
-            );
-            peak_motion = peak_motion.max(world.last_motion_pct);
-        }
-        assert!(world.guest_presence > 0.8, "guest must slide onto stage");
-        assert!(
-            (world.nukumi_x - NUKUMI_MARK_X).abs() < 0.1
-                && (world.robo_x - ROBO_MARK_X).abs() < 0.1,
-            "actors stay on their marks while the camera moves"
-        );
-        assert!(
-            (world.camera_x - GUEST_MARK_X).abs() < 40.0,
-            "camera pans onto the guest, camera_x={}",
-            world.camera_x
-        );
-        assert!(
-            peak_motion > 0.5,
-            "living stage must produce measurable pixel motion"
-        );
-        assert_ne!(buf_a, buf_b);
-    }
-
-    /// Renders `frames` frames of one line (`speaker`) with an あ mouth timeline running.
-    fn render_line(speaker: &str, lip: bool, frames: u64) -> (Vec<u8>, StageWorld) {
-        use crate::kuda::MouthSpan;
-        let mut world = StageWorld::new();
-        world.enable_rust_nukumi();
-        assert!(world.rust_nukumi_enabled());
-        let spans = vec![MouthSpan { start_ms: 0, end_ms: 5_000, shape: "a", depth: 1.0 }];
-        let mut buf = vec![0u8; FRAME_BYTES];
-        let cue = SceneCue::default();
-        for f in 0..frames {
-            world.set_lip(if lip { Some((Arc::new(spans.clone()), (f * 33) as u32)) } else { None });
-            let level = if lip { 0.7 } else { 0.0 };
-            world.step_and_render(&mut buf, AirState::Live, f, speaker, level, &cue, None, OTHER_LINE_BRAIN);
-        }
-        (buf, world)
-    }
-
-    /// Pixels that differ inside a rectangle.
-    fn diff_in(a: &[u8], b: &[u8], x0: i32, y0: i32, x1: i32, y1: i32) -> usize {
-        let mut n = 0;
-        for y in y0..y1 {
-            for x in x0..x1 {
-                let i = ((y as usize) * WIDTH + x as usize) * 3;
-                if a[i..i + 3] != b[i..i + 3] {
-                    n += 1;
-                }
-            }
-        }
-        n
-    }
-
-    const RUST_FACE: (i32, i32, i32, i32) = (
-        crate::rust_nukumi::BOX_X,
-        crate::rust_nukumi::BOX_Y,
-        crate::rust_nukumi::BOX_X + 420,
-        crate::rust_nukumi::BOX_Y + 300,
-    );
-
-    #[test]
-    fn mc_line_moves_only_the_rust_nukumi_mouth_and_maru3_line_leaves_it_shut() {
-        let (x0, y0, x1, y1) = RUST_FACE;
-        let (idle, _) = render_line("", false, 12);
-        let (mc, mc_world) = render_line(crate::roles::MC_NAME, true, 12);
-        let (maru3, _) = render_line("ぬくみ", true, 12);
-        let (robo, _) = render_line("ロボアンカ", true, 12);
-        assert!(
-            diff_in(&idle, &mc, x0, y0, x1, y1) > 100,
-            "司会 opens the Rust ぬくみ mouth"
-        );
-        assert_eq!(diff_in(&idle, &maru3, x0, y0, x1, y1), 0, "丸三つ line leaves her mouth shut");
-        assert_eq!(diff_in(&idle, &robo, x0, y0, x1, y1), 0, "ロボ line leaves her mouth shut");
-        // The MC is not a guest: nobody slides in on her lines.
-        assert!(mc_world.guest_presence < 0.05, "司会 must not summon the guest actor");
-        assert!(mc_world.guest_name.is_empty());
-        // The MC holds the camera where it was (on ぬくみ's mark at start).
-        assert!((mc_world.camera_x - CROP_CENTRE_X as f32).abs() < 1.0);
-    }
-
-    #[test]
-    fn maru3_line_moves_the_centre_mouth_and_mc_line_does_not() {
-        let (idle, _) = render_line("", false, 12);
-        let (maru3, _) = render_line("ぬくみ", true, 12);
-        let (mc, _) = render_line(crate::roles::MC_NAME, true, 12);
-        // The MC holds the camera, so compare her talking line against her silent line.
-        let (mc_quiet, _) = render_line(crate::roles::MC_NAME, false, 12);
-        // Centre band around ぬくみ's face (camera stays on her mark in these renders).
-        let (cx0, cy0, cx1, cy1) = (CROP_CENTRE_X - CROP_HALF_W, 200, CROP_CENTRE_X + CROP_HALF_W, 470);
-        assert!(diff_in(&idle, &maru3, cx0, cy0, cx1, cy1) > 20, "丸三つ mouth opens on her line");
-        assert_eq!(diff_in(&mc_quiet, &mc, cx0, cy0, cx1, cy1), 0, "centre stage is still on a 司会 line");
-    }
-
-    /// Writes the preview frames as PPM when `MANZAI_PREVIEW_DIR` is set (offline preview only).
-    #[test]
-    #[ignore]
-    fn dump_mouth_split_preview() {
-        let Ok(dir) = std::env::var("MANZAI_PREVIEW_DIR") else { return };
-        let dir = std::path::PathBuf::from(dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        for (name, spk, lip) in [
-            ("mc_line", crate::roles::MC_NAME, true),
-            ("maru3_line", "ぬくみ", true),
-            ("robo_line", "ロボアンカ", true),
-            ("idle", "", false),
+    fn canvas_json_rejects_empty_role_over_max_mouth_scale_thickness_over_32_and_signed_hex_escape() {
+        for bad in [
+            r#"{"bg":[0,0,0],"shapes":[{"kind":"rect","x":10,"y":10,"w":20,"h":20,"color":[1,2,3],"role":""}]}"#,
+            r#"{"bg":[0,0,0],"shapes":[{"kind":"ellipse","cx":10,"cy":10,"rx":5,"ry":5,"color":[1,2,3],"mouth_scale":2.5}]}"#,
+            r#"{"bg":[0,0,0],"shapes":[{"kind":"line","x1":0,"y1":0,"x2":10,"y2":10,"thickness":33,"color":[1,2,3]}]}"#,
+            r#"{"bg":[0,0,0],"shapes":[{"kind":"\u+072ect","x":0,"y":0,"w":10,"h":10,"color":[1,2,3]}]}"#,
         ] {
-            let (buf, _) = render_line(spk, lip, 12);
-            let mut out = format!("P6\n{} {}\n255\n", WIDTH, HEIGHT).into_bytes();
-            out.extend_from_slice(&buf);
-            std::fs::write(dir.join(format!("{name}.ppm")), out).unwrap();
+            assert!(
+                parse_canvas_json(bad.as_bytes()).is_none(),
+                "expected rejection for: {bad}"
+            );
         }
+        // Boundary valid values: thickness=32 and mouth_scale=2.0 must succeed.
+        let ok = r#"{"bg":[0,0,0],"shapes":[{"kind":"line","x1":0,"y1":0,"x2":10,"y2":10,"thickness":32,"color":[1,2,3]},{"kind":"ellipse","cx":10,"cy":10,"rx":5,"ry":5,"color":[1,2,3],"role":"maru3","mouth_scale":2.0}]}"#;
+        assert!(parse_canvas_json(ok.as_bytes()).is_some());
     }
 
+    #[cfg(unix)]
     #[test]
-    fn mouth_split_off_brings_back_the_single_nukumi_mouth() {
-        use crate::kuda::MouthSpan;
-        let (x0, y0, x1, y1) = RUST_FACE;
-        let spans = vec![MouthSpan { start_ms: 0, end_ms: 5_000, shape: "a", depth: 1.0 }];
-        let render = |speaker: &str, lip: bool| {
-            let mut world = StageWorld::new();
-            world.enable_rust_nukumi();
-            world.mouth_split = false;
-            let mut buf = vec![0u8; FRAME_BYTES];
-            // Start at frame 1: frame 0 re-reads the env/off file.
-            for f in 1..13u64 {
-                world.set_lip(if lip { Some((Arc::new(spans.clone()), (f * 33) as u32)) } else { None });
-                let level = if lip { 0.7 } else { 0.0 };
-                world.step_and_render(&mut buf, AirState::Live, f, speaker, level, &SceneCue::default(), None, OTHER_LINE_BRAIN);
-            }
-            buf
-        };
-        let idle = render("", false);
-        let maru3 = render("ぬくみ", true);
-        assert!(diff_in(&idle, &maru3, x0, y0, x1, y1) > 100, "legacy: ぬくみ line moves the Rust ぬくみ too");
-    }
-}
+    fn r2_mg5_reload_canvas_detects_same_tick_same_length_atomic_rename() {
+        let dir = std::env::temp_dir().join(format!("nbk_stage_r2_mg5_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("canvas.json");
+        let tmp = dir.join("canvas.json.tmp");
 
-#[cfg(test)]
-mod frame_cost_t24 {
-    use super::*;
-    /// Full stage frame (`step_and_render`) cost, Rust ぬくみ on, speaker from `STAGE_COST_SPEAKER`.
-    #[test]
-    #[ignore]
-    fn stage_frame_cost() {
-        use crate::kuda::MouthSpan;
-        let spk = std::env::var("STAGE_COST_SPEAKER").unwrap_or_else(|_| "ぬくみ".into());
-        let mut world = StageWorld::new();
-        world.enable_rust_nukumi();
-        let spans = vec![MouthSpan { start_ms: 0, end_ms: 60_000, shape: "a", depth: 1.0 }];
+        fs::write(&path, r#"{"bg":[10,20,10],"shapes":[]}"#).unwrap();
+        let mut world = StageWorld::with_canvas_path(path.clone());
         let mut buf = vec![0u8; FRAME_BYTES];
-        let cue = SceneCue::default();
-        let n = 300u64;
-        let mut total = std::time::Duration::ZERO;
-        for f in 0..n {
-            world.set_lip(Some((Arc::new(spans.clone()), (f * 33) as u32)));
-            let t0 = std::time::Instant::now();
-            world.step_and_render(&mut buf, AirState::Live, f, &spk, 0.6, &cue, None, OTHER_LINE_BRAIN);
-            total += t0.elapsed();
+        world.step_and_render(&mut buf, AirState::Live, 0, "Mac", 0.0, None);
+        assert_eq!(px(&buf, 640, 360), [10, 20, 10]);
+
+        for i in 1..=10u8 {
+            let r = 10 + i * 5;
+            let g = 20 + i * 5;
+            let body = format!("{{\"bg\":[{r:02},{g:02},10],\"shapes\":[]}}");
+            assert_eq!(body.len(), r#"{"bg":[10,20,10],"shapes":[]}"#.len());
+            fs::write(&tmp, &body).unwrap();
+            fs::rename(&tmp, &path).unwrap();
+            world.reload_canvas_now();
+            world.step_and_render(&mut buf, AirState::Live, i as u64, "Mac", 0.0, None);
+            assert_eq!(px(&buf, 640, 360), [r, g, 10], "missed same-tick same-len atomic rename at iter {i}");
         }
-        println!("STAGE_FRAME_MS {spk} {:.3}", total.as_secs_f64() * 1000.0 / n as f64);
-    }
-    #[test]
-    fn english_flash_plate_sits_top_centre_and_stays_off_everything_else() {
-        let card = SubtitleOverlay { width: 396, height: 92, rgb: vec![0; 396 * 92 * 3] };
-        let mut buf = vec![0u8; WIDTH * HEIGHT * 3];
-        draw_en_flash(&mut buf, &card);
-        let at = |x: i32, y: i32| buf[((y as usize) * WIDTH + x as usize) * 3 + 1];
-        assert!(at(CROP_CENTRE_X, EN_FLASH_Y + 46) > 0, "plate centre is drawn");
-        assert_eq!(at(CROP_CENTRE_X - 198, EN_FLASH_Y), 0, "corner is rounded off");
-        assert_eq!(at(CROP_CENTRE_X, EN_FLASH_Y - 1), 0, "nothing above the plate");
-        assert_eq!(at(CROP_CENTRE_X, EN_FLASH_Y + 92), 0, "nothing below the plate");
-        assert_eq!(at(CROP_CENTRE_X - 200, EN_FLASH_Y + 46), 0, "nothing left of the plate");
-        // a lit word pixel is blended over the plate
-        let mut lit = card.clone();
-        let s = (46 * 396 + 198) * 3;
-        lit.rgb[s..s + 3].copy_from_slice(&[255, 230, 128]);
-        let mut buf2 = vec![0u8; WIDTH * HEIGHT * 3];
-        draw_en_flash(&mut buf2, &lit);
-        let i = ((EN_FLASH_Y as usize + 46) * WIDTH + CROP_CENTRE_X as usize) * 3;
-        assert!(buf2[i] > buf[i] + 100);
-    }
-}
 
-#[cfg(test)]
-mod char_tok_s_tests {
-    use super::*;
-
-    #[test]
-    fn tok_s_note_picks_the_side_by_machine_then_role_and_ignores_junk() {
-        *CHAR_TOK_S.lock().unwrap() = [0.0; 2];
-        char_tok_s_note("mc", "", 50.0);
-        char_tok_s_note("robo", "PC", 0.0);
-        char_tok_s_note("robo", "PC", f64::NAN);
-        assert_eq!(*CHAR_TOK_S.lock().unwrap(), [0.0, 0.0]);
-        char_tok_s_note("maru3", "Mac", 38.4);
-        char_tok_s_note("robo", "Mac", 41.0); // Mac standing in for PC: still Mac's speed
-        char_tok_s_note("robo", "", 16.2);
-        assert_eq!(*CHAR_TOK_S.lock().unwrap(), [41.0, 16.2]);
-        assert_eq!(char_tok_s_text(0.0), None);
-        assert_eq!(char_tok_s_text(38.4).as_deref(), Some("38.4 tok/s"));
-        *CHAR_TOK_S.lock().unwrap() = [0.0; 2];
+        let _ = fs::remove_dir_all(&dir);
     }
 }
