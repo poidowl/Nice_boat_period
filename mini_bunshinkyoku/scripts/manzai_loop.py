@@ -1682,6 +1682,30 @@ class Show:
             return False
         return float(getattr(self.a, "selfportrait_every", 0) or 0) > 0 and not sp.off(self.work)
 
+    def speak_pc_code_note(self, pc_note: str, topic: str) -> None:
+        """PC がコード内に書いた // [PC]: ... コメントを Mac の翻訳経由で PC アバター＆声でそのまま喋らせる（PC への追加 LLM 負荷ゼロ）。"""
+        if not pc_note or not self.spool:
+            return
+        try:
+            prev = self.lines[-1][1] if self.lines else None
+            ja = self.ja_for(pc_note, "robo", prev, None) if self.en_on() else pc_note
+            ja = (ja or "").strip()
+            if not ja:
+                return
+            mix = self.note_lang("PC", ja) if self.lang_mix_on() else {}
+            rb = self.brains["robo"]
+            ex = {"en": pc_note, "machine": "PC", "model": rb.cb_model, "spec": rb.cb_spec}
+            if mix.get("zh_start") is not None and mix.get("zh_end") is not None:
+                ex["zh_start"], ex["zh_end"] = mix["zh_start"], mix["zh_end"]
+            seq = self.spool.write(self.round, SPEAKER["robo"], ja, "llm", "PC", topic, role="drawer", extra=ex)
+            self.last_seq.append(seq)
+            self.lines.append(("robo", ja))
+            self.en_lines.append(("robo", pc_note))
+            self.log("line", seq=seq, who="robo", machine="PC", standin=False, source="pc_code_comment",
+                     text=ja, en=pc_note)
+        except Exception:
+            self.en_lines.append(("robo", f"[PC silently wrote in a // code comment]: {pc_note}"))
+
     def lc_tick(self, topic: str) -> None:
         """行の合間に、絵のスレッドからの知らせを司会が読み、視聴者のお題がヒューズを通ったか確かめる。"""
         names = {k: SPEAKER[k] for k in KEYS}
@@ -1690,7 +1714,7 @@ class Show:
                 subj = d.get("subject")
                 pc_note = (getattr(subj, "outcome", None) or {}).get("pc_code_note") if subj is not None else ""
                 if pc_note:
-                    self.en_lines.append(("robo", f"[PC silently wrote in a // code comment]: {pc_note}"))
+                    self.speak_pc_code_note(pc_note, topic)
             if ev == "start":
                 r = sp.mc_start(d["subject"], names)
             else:
