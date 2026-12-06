@@ -135,6 +135,23 @@ OBS・VOICEVOX を使わず、**純 Rust 放送出口（外部クレート `0`�
 | `--allow-canvas` | *(flag)* | `False` | 検証済みの `<work>/canvas.json` アトミック更新を許可する |
 | `--cycles` | `int` | `1` | 実行サイクル数（`0` で連続運転） |
 
+### Read/Write 分離ロボット (`python3 -m duo.rw_robot` / `rowot`)
+
+`rowot read`（既定 PC `:8080`, `role="robo"`, 読み込み専用）と `rowot write`（既定 Mac `:8090`, `role="maru3"`, 書き込み専用）に権限を物理分離し、`<work>/robot_memory/` を挟んで質問・記憶保存・検品を回しながら放送スプールへ流します。
+
+```bash
+python3 -m duo.rw_robot \
+  --reader-url http://192.168.50.228:8080/v1 \
+  --writer-url http://192.168.50.185:8090/v1 \
+  --work ./work \
+  --cycles 0
+```
+
+- **ライブ権限没収（取り上げ）**: `touch <work>/revoke_read.off` / `touch <work>/revoke_write.off` で再起動なしに片側の権限を即時停止（`rm` で復帰）。
+- **記憶の全没収リセット**: `touch <work>/reset_memory.trigger`（または起動時 `--reset-memory`）で `<work>/robot_memory/` を全消去してゼロから再開。
+- **`.py` 書き込み関所**: `rowot write` が `.py` を書く際は必ず `duo/sandbox.py` の `check_python_code()` を通し、危険構文は保存前に拒否します（実行はしません）。
+- **観測ログ**: 毎ターンの履歴は `<work>/duo/rw_history.jsonl`（LLM からは触れない外部パス）へ記録されます。
+
 ## 本番 RTMPS 送出（`--doctor-obs` / `--from-obs`）
 
 ```bash
