@@ -744,6 +744,68 @@ fn coop_topic_en(raw: Option<&str>) -> String {
     }
 }
 
+/// ライブコンビ漫才コーディング, left column (P 12/6 11:21): the whole code as thin bars (top two thirds) and a zoom
+/// window on the lines written last (bottom third). Bars carry only shape (indent, length), never characters.
+#[derive(Clone, Default, Debug)]
+pub struct Desk {
+    /// (indent, length, new in this edit) per code line.
+    pub bars: Vec<(u8, u8, bool)>,
+    /// Non-empty lines in the code the desk event carried.
+    pub lines: usize,
+    /// Lines changed or added by the last checked edit (from the desk event).
+    pub added: usize,
+    /// Non-empty lines streamed in so far (bars pushed by live `code` events).
+    pub streamed: usize,
+    /// (line index, text that passed the fuse) for the zoom window, oldest first.
+    pub zoom: Vec<(usize, String)>,
+}
+
+pub const DESK_ZOOM_KEEP: usize = 40;
+
+impl Desk {
+    /// `shape` = "indent:length,..." and `mark` = "a-b,..." (0-based, end exclusive) from the desk event.
+    pub fn parse(shape: &str, mark: &str, meta: &str) -> Desk {
+        let num = |t: &str| t.trim().parse::<usize>().unwrap_or(0);
+        let mut bars: Vec<(u8, u8, bool)> = shape
+            .split(',')
+            .filter(|t| !t.is_empty())
+            .take(DESK_LINES_MAX)
+            .map(|t| {
+                let (a, b) = t.split_once(':').unwrap_or((t, "0"));
+                (num(a).min(255) as u8, num(b).min(255) as u8, false)
+            })
+            .collect();
+        for r in mark.split(',').filter(|t| !t.is_empty()) {
+            if let Some((a, b)) = r.split_once('-') {
+                let (a, b) = (num(a), num(b).min(bars.len()));
+                for bar in bars.iter_mut().take(b).skip(a) {
+                    bar.2 = true;
+                }
+            }
+        }
+        let mut m = meta.split(':');
+        let lines = m.next().map(num).unwrap_or(0);
+        let added = m.next().map(num).unwrap_or(0);
+        Desk { bars, lines, added, streamed: 0, zoom: Vec::new() }
+    }
+    fn push_zoom(&mut self, i: usize, text: String) {
+        self.zoom.push((i, text));
+        if self.zoom.len() > DESK_ZOOM_KEEP {
+            self.zoom.drain(..self.zoom.len() - DESK_ZOOM_KEEP);
+        }
+    }
+    /// "+87 / 412 lines" while writing or after an edit, "412 lines" otherwise.
+    pub fn count_text(&self) -> String {
+        let total = self.lines + self.streamed;
+        let added = if self.streamed > 0 { self.streamed } else { self.added };
+        if added > 0 {
+            format!("+{added} / {total} lines")
+        } else {
+            format!("{total} lines")
+        }
+    }
+}
+
 pub struct Panel {
     img: Vec<u8>,
     visible: bool,
@@ -764,6 +826,8 @@ pub struct Panel {
     caption_en: String,
     /// ライブコンビ漫才コーディング only: the current お題 and what Mac / PC are doing (P 12/6 9:44).
     coop_now: Option<CoopNow>,
+    /// ライブコンビ漫才コーディング: whole-code bars and the zoom window (P 12/6 11:21).
+    desk: Option<Desk>,
     /// Partner take in progress: the figure this drawing is a portrait of (`avatar` transform on a clean end).
     take_target: Option<Who>,
     /// Commands for `avatar`, applied by `poll` after the event batch (the panel itself stays unaware of the stage).
@@ -825,6 +889,7 @@ impl Panel {
             caption_ja: String::new(),
             caption_en: String::new(),
             coop_now: None,
+            desk: None,
             take_target: None,
             pending_avatar: Vec::new(),
             elems_drawn: 0,
@@ -1090,6 +1155,9 @@ impl Panel {
                 } else {
                     None
                 };
+                if !self.coop_mode {
+                    self.desk = None;
+                }
                 let slot = self.slot_mut(who);
                 slot.elems.clear();
                 slot.vb = vb;
@@ -1128,6 +1196,7 @@ impl Panel {
                         self.coop_mode = false;
                         self.term_lines.clear();
                         self.rows.clear();
+                        self.desk = None;
                         self.redraw_all();
                         return Some(format!("selfportrait:{reason}"));
                     }
@@ -1217,6 +1286,80 @@ impl Panel {
                 self.caption_ja = label_ja.clone();
                 self.slot_mut(who).label_ja = label_ja;
                 self.redraw_all();
+                None
+            }
+            "desk" => {
+                // P 12/6 11:21: the whole code as bars (shape only, no characters). Replaces the previous desk.
+                if !self.coop_mode
+                    || self.aborted_seg.as_deref() == Some(seg.as_str())
+                    || self.drawing.as_ref().map(|(w, s)| (*w, s.as_str())) != Some((who, seg.as_str()))
+                {
+                    return None;
+                }
+                let shape = json_str(ev, "shape").unwrap_or_default();
+                let mark = json_str(ev, "mark").unwrap_or_default();
+                let meta = json_str(ev, "meta").unwrap_or_default();
+                self.desk = Some(Desk::parse(&shape, &mark, &meta));
+                None
+            }
+            "code" => {
+                // One code line: m = "indent:length:index:new". new=1 -> a line being written now (adds a bar);
+                // new=0 -> a line of the current code for the zoom window. The text goes through the fuse like a line.
+                if !self.coop_mode
+                    || self.aborted_seg.as_deref() == Some(seg.as_str())
+                    || self.drawing.as_ref().map(|(w, s)| (*w, s.as_str())) != Some((who, seg.as_str()))
+                {
+                    return None;
+                }
+                let m = json_str(ev, "m").unwrap_or_default();
+                let f: Vec<usize> = m.split(':').map(|t| t.trim().parse::<usize>().unwrap_or(0)).collect();
+                let get = |k: usize| f.get(k).copied().unwrap_or(0);
+                let raw = json_str(ev, "text").unwrap_or_default();
+                let shown = if raw.trim().is_empty() {
+                    None
+                } else {
+                    match check_english(&raw) {
+                        Verdict::Block { reason } => {
+                            self.aborted_seg = Some(seg);
+                            self.drawing = None;
+                            self.take_target = None;
+                            self.slot_mut(who).elems.clear();
+                            self.text_mode = false;
+                            self.coop_mode = false;
+                            self.term_lines.clear();
+                            self.rows.clear();
+                            self.desk = None;
+                            self.redraw_all();
+                            return Some(format!("selfportrait:{reason}"));
+                        }
+                        Verdict::Beep { .. } => Some("BEEEP".to_string()),
+                        Verdict::Allow => Some(display_text(&raw).chars().take(CODE_COLS).collect::<String>()),
+                    }
+                };
+                // The zoom keeps the indent (spaces only; the text itself already passed the fuse).
+                let shown = shown.map(|t| {
+                    if t == "BEEEP" {
+                        t
+                    } else {
+                        let pad = " ".repeat(get(0).min(DESK_ZOOM_IND_MAX));
+                        format!("{pad}{t}").chars().take(CODE_COLS).collect()
+                    }
+                });
+                let d = self.desk.get_or_insert_with(Desk::default);
+                if get(3) == 1 {
+                    if d.bars.len() < DESK_LINES_MAX {
+                        d.bars.push((get(0).min(255) as u8, get(1).min(255) as u8, true));
+                    }
+                    if get(1) > 0 {
+                        d.streamed += 1;
+                    }
+                    if let Some(t) = shown {
+                        let i = d.bars.len().saturating_sub(1);
+                        d.push_zoom(i, t);
+                    }
+                } else if let Some(t) = shown {
+                    d.push_zoom(get(2), t);
+                }
                 None
             }
             "reset" => {
@@ -1499,6 +1642,27 @@ pub const DESK_CAPTION_EN: &str = "Shared desk: goal, progress and code";
 pub const DESK_CAPTION_JA_Y: i32 = PANEL_H - 4 - (crate::nukumi_outfit::GLYPH_CELL as i32) * 2;
 pub const DESK_CAPTION_EN_Y: i32 = PANEL_H - 4 - (crate::nukumi_outfit::GLYPH_CELL as i32);
 const DESK_CAPTION_FG: [u8; 3] = [168, 176, 188];
+// P 12/6 11:21: bottom third = zoom window on the lines written last, top two thirds = where that is in the whole code.
+const DESK_SPLIT_Y: i32 = 480;
+const DESK_ZOOM_Y0: i32 = DESK_SPLIT_Y + 4;
+const DESK_ZOOM_ROWS: usize = ((PANEL_H - DESK_ZOOM_Y0 - 2) / font::CELL_H) as usize;
+const DESK_COUNT_Y: i32 = DESK_SPLIT_Y - 28;
+const DESK_HEAD_MAX: usize = 8;
+const DESK_HEAD_FIRST: usize = 4;
+const DESK_VIEW_GAP: i32 = 6;
+const DESK_PITCH_MAX: f32 = 4.0;
+const DESK_BAR_X0: i32 = 12;
+const DESK_PX_PER_COL: i32 = 5;
+/// Zoom rows keep the code's indent, up to this many spaces.
+const DESK_ZOOM_IND_MAX: usize = 12;
+pub const DESK_LINES_MAX: usize = 900;
+const DESK_BAR_BASE: [u8; 3] = [74, 86, 112];
+const DESK_BAR_NEW: [u8; 3] = [110, 214, 140];
+const DESK_FRAME: [u8; 3] = [240, 196, 80];
+const DESK_FRAME_DIM: [u8; 3] = [150, 122, 50];
+const DESK_FRAME_BG: [u8; 3] = [34, 32, 26];
+const DESK_COUNT_FG: [u8; 3] = [214, 220, 228];
+const DESK_ZOOM_BG: [u8; 3] = [14, 18, 30];
 
 impl Panel {
     fn gallery_snap(&self) -> Gallery {
@@ -1599,6 +1763,12 @@ impl Panel {
     fn build_code_column(&self) -> Vec<u8> {
         let mut img = vec![0u8; (PANEL_W * PANEL_H * 3) as usize];
         fill(&mut img, 0, 0, PANEL_W, PANEL_H, CODE_BG);
+        if self.coop_mode {
+            if let Some(d) = &self.desk {
+                self.build_desk_column(&mut img, d);
+                return img;
+            }
+        }
         // Coop: the お題 moved to the centre column (P 12/6 10:21). Draw what this column is at the
         // bottom first, with no backing box, so later rows of code paint over it and hide it.
         if self.coop_mode {
@@ -1633,7 +1803,107 @@ impl Panel {
         img
     }
 
+    /// Head rows for the desk layout: goal, done condition, LINES, gaps/PICK, COMMENT… (no "+ " code rows,
+    /// no separators, no remark). Too many -> the first DESK_HEAD_FIRST and the last ones.
+    fn desk_head_rows(&self) -> Vec<&(String, RowKind)> {
+        let keep: Vec<&(String, RowKind)> = self
+            .rows
+            .iter()
+            .filter(|(t, _)| {
+                let t = t.trim_start();
+                !(t.starts_with("+ ") || t == "+" || t.starts_with("#---") || t.starts_with("# ---") || t.starts_with("<!--"))
+            })
+            .collect();
+        if keep.len() <= DESK_HEAD_MAX {
+            return keep;
+        }
+        let tail = DESK_HEAD_MAX - DESK_HEAD_FIRST;
+        let mut out: Vec<&(String, RowKind)> = keep[..DESK_HEAD_FIRST].to_vec();
+        out.extend_from_slice(&keep[keep.len() - tail..]);
+        out
+    }
+
+    /// Bars area (y0, y1) for the desk layout, below the head rows.
+    fn desk_view_y(&self) -> (i32, i32) {
+        let head = self.desk_head_rows().len() as i32;
+        (head * font::CELL_H + DESK_VIEW_GAP, DESK_COUNT_Y - DESK_VIEW_GAP)
+    }
+
+    fn desk_zoom_shown<'a>(d: &'a Desk) -> &'a [(usize, String)] {
+        &d.zoom[d.zoom.len().saturating_sub(DESK_ZOOM_ROWS)..]
+    }
+
+    fn build_desk_column(&self, img: &mut [u8], d: &Desk) {
+        // Caption first (no box): the zoom window covers it once it has lines.
+        crate::nukumi_outfit::draw_ui_text_fit(
+            img, PANEL_W, PANEL_H, 10, DESK_CAPTION_JA_Y, DESK_CAPTION_JA, DESK_CAPTION_FG, HEAD_MAX_W,
+        );
+        crate::nukumi_outfit::draw_ui_text(
+            img, PANEL_W, PANEL_H, 10, DESK_CAPTION_EN_Y, DESK_CAPTION_EN, DESK_CAPTION_FG, None,
+        );
+        // 1. Head rows, compact, at the top.
+        for (k, (text, kind)) in self.desk_head_rows().into_iter().enumerate() {
+            draw_code_row(img, k as i32 * font::CELL_H, text, *kind);
+        }
+        // 2. The whole code as bars: one line = one bar, length = line length, left edge = indent.
+        let (y0, y1) = self.desk_view_y();
+        let n = d.bars.len();
+        let zoom = Self::desk_zoom_shown(d);
+        if n > 0 && y1 > y0 {
+            let pitch = ((y1 - y0) as f32 / n as f32).min(DESK_PITCH_MAX);
+            let bh = ((pitch * 0.6).round() as i32).max(1);
+            let at = |i: usize| y0 + (i as f32 * pitch) as i32;
+            if let (Some(lo), Some(hi)) = (zoom.iter().map(|z| z.0).min(), zoom.iter().map(|z| z.0).max()) {
+                let (fy0, fy1) = (at(lo.min(n - 1)) - 2, at(hi.min(n - 1)) + bh + 2);
+                fill(img, 4, fy0, PANEL_W - 8, fy1 - fy0, DESK_FRAME_BG);
+            }
+            for (i, &(ind, len, new)) in d.bars.iter().enumerate() {
+                let x = DESK_BAR_X0 + ind as i32 * DESK_PX_PER_COL;
+                let w = (len as i32 * DESK_PX_PER_COL).min(PANEL_W - 8 - x);
+                if w > 0 {
+                    fill(img, x, at(i), w, bh, if new { DESK_BAR_NEW } else { DESK_BAR_BASE });
+                }
+            }
+            if let (Some(lo), Some(hi)) = (zoom.iter().map(|z| z.0).min(), zoom.iter().map(|z| z.0).max()) {
+                let (fy0, fy1) = (at(lo.min(n - 1)) - 2, at(hi.min(n - 1)) + bh + 2);
+                let (fx0, fx1) = (4, PANEL_W - 4);
+                fill(img, fx0, fy0, fx1 - fx0, 2, DESK_FRAME);
+                fill(img, fx0, fy1 - 2, fx1 - fx0, 2, DESK_FRAME);
+                fill(img, fx0, fy0, 2, fy1 - fy0, DESK_FRAME);
+                fill(img, fx1 - 2, fy0, 2, fy1 - fy0, DESK_FRAME);
+                // A thin line from the frame down to the zoom window: this is what the window shows.
+                fill(img, fx1 - 2, fy1, 2, DESK_SPLIT_Y - fy1, DESK_FRAME_DIM);
+            }
+        }
+        // 3. Written-line count at the boundary.
+        if n > 0 || d.lines > 0 {
+            let col = if d.streamed > 0 { DESK_BAR_NEW } else { DESK_COUNT_FG };
+            crate::nukumi_outfit::draw_ui_text(img, PANEL_W, PANEL_H, DESK_BAR_X0, DESK_COUNT_Y, &d.count_text(), col, None);
+        }
+        // 4. Zoom window: the last lines written (or the last changed lines), readable at the code font.
+        if !zoom.is_empty() {
+            fill(img, 0, DESK_SPLIT_Y, PANEL_W, PANEL_H - DESK_SPLIT_Y, DESK_ZOOM_BG);
+            fill(img, 0, DESK_SPLIT_Y, PANEL_W, 2, DESK_FRAME_DIM);
+            for (k, (_, text)) in zoom.iter().enumerate() {
+                let kind = if text == "BEEEP" { RowKind::Reject } else { RowKind::Code };
+                draw_code_row(img, DESK_ZOOM_Y0 + k as i32 * font::CELL_H, text, kind);
+            }
+        }
+    }
+
     fn code_cursor_full(&self) -> (i32, i32) {
+        if self.coop_mode {
+            if let Some(d) = &self.desk {
+                let zoom = Self::desk_zoom_shown(d);
+                return match zoom.last() {
+                    None => (CODE_X0, DESK_ZOOM_Y0),
+                    Some((_, t)) => {
+                        let col = (t.chars().count() as i32).min(CODE_COLS as i32 - 1);
+                        (CODE_X0 + col * font::CELL_W, DESK_ZOOM_Y0 + (zoom.len() as i32 - 1) * font::CELL_H)
+                    }
+                };
+            }
+        }
         let top = self.code_top();
         let rows = self.code_row_count();
         let start = self.rows.len().saturating_sub(rows);
@@ -1928,5 +2198,207 @@ mod desk_caption_tests {
         let many_ref: Vec<&str> = many.iter().map(|s| s.as_str()).collect();
         publish_coop(&many_ref);
         write("desk_long", &left_col());
+    }
+}
+
+#[cfg(test)]
+mod desk_view_tests {
+    //! P 12/6 11:21: zoom window (bottom third) + whole-code bars (top two thirds) + written-line count.
+    use super::*;
+
+    const START: &str = r#"{"t":"start","who":"Mac","seg":"s1","vb":"240 240","subject":"Coop Build","label_ja":"雨の路地裏灯り","label_en":"Mac & PC: build","topic_en":"Rainy Cobblestone Alley","fmt":"coop"}"#;
+
+    fn js_line(i: usize) -> String {
+        match i % 9 {
+            0 => format!("function part{i}(scene) {{"),
+            1 => format!("  const mesh{i} = new THREE.Mesh(geo, mat);"),
+            2 => format!("  mesh{i}.position.set({i}, 0.5, -{i});"),
+            3 => "  if (rain.enabled) {".to_string(),
+            4 => format!("    drops.push(makeDrop({i}, 0.02));"),
+            5 => "  }".to_string(),
+            6 => format!("  scene.add(mesh{i});"),
+            7 => "}".to_string(),
+            _ => String::new(),
+        }
+    }
+
+    fn shape(lines: &[String]) -> String {
+        lines
+            .iter()
+            .map(|l| {
+                let ind = l.len() - l.trim_start().len();
+                format!("{}:{}", ind, l.trim().len())
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    fn head() -> Vec<String> {
+        [
+            "# GOAL: a rainy alley at night with lanterns",
+            "# DONE WHEN: puddles reflect the lanterns",
+            "# LINES: 412 / 750",
+            "# MISSING: 1. wet cobbles 2. drip sound",
+            "# PICK: 1. wet cobbles",
+            "# cycle 5: Mac edits",
+            "+ const alley = new THREE.Group();",
+            "+ ...",
+        ]
+        .iter()
+        .map(|t| format!(r#"{{"t":"line","who":"Mac","seg":"s1","text":"{t}"}}"#))
+        .collect()
+    }
+
+    fn desk_ev(lines: &[String], mark: &str, added: usize) -> String {
+        let n = lines.iter().filter(|l| !l.trim().is_empty()).count();
+        format!(r#"{{"t":"desk","who":"Mac","seg":"s1","meta":"{n}:{added}","mark":"{mark}","shape":"{}"}}"#, shape(lines))
+    }
+
+    fn code_ev(l: &str, i: usize, new: bool) -> String {
+        let ind = l.len() - l.trim_start().len();
+        format!(
+            r#"{{"t":"code","who":"Mac","seg":"s1","m":"{}:{}:{}:{}","text":"{}"}}"#,
+            ind,
+            l.trim().len(),
+            i,
+            new as u8,
+            l.trim()
+        )
+    }
+
+    /// Mid-stream: `base` lines of current code, then `streamed` new lines arriving.
+    fn mid_stream(base: usize, streamed: usize) -> Panel {
+        let mut p = Panel::new();
+        p.apply_event(START);
+        let code: Vec<String> = (0..base).map(js_line).collect();
+        for e in head() {
+            p.apply_event(&e);
+        }
+        p.apply_event(&desk_ev(&code, "", 0));
+        for i in base..base + streamed {
+            p.apply_event(&code_ev(&js_line(i), 0, true));
+        }
+        p
+    }
+
+    /// After the edit: the new code with the changed range tinted and the zoom on its last lines.
+    fn after_edit(total: usize, a: usize, b: usize) -> Panel {
+        let mut p = Panel::new();
+        p.apply_event(START);
+        let code: Vec<String> = (0..total).map(js_line).collect();
+        for e in head() {
+            p.apply_event(&e);
+        }
+        p.apply_event(&desk_ev(&code, &format!("{a}-{b}"), b - a));
+        for i in b.saturating_sub(13)..b {
+            if !code[i].trim().is_empty() {
+                p.apply_event(&code_ev(&code[i], i, false));
+            }
+        }
+        p
+    }
+
+    fn ink(img: &[u8], y0: i32, y1: i32, c: Option<[u8; 3]>) -> u32 {
+        let mut n = 0;
+        for y in y0.max(0)..y1.min(PANEL_H) {
+            for x in 0..PANEL_W {
+                let i = ((y * PANEL_W + x) * 3) as usize;
+                let px = [img[i], img[i + 1], img[i + 2]];
+                let hit = match c {
+                    Some(c) => px == c,
+                    None => px != CODE_BG && px != DESK_ZOOM_BG,
+                };
+                n += hit as u32;
+            }
+        }
+        n
+    }
+
+    #[test]
+    fn desk_parse_shape_marks_and_meta() {
+        let d = Desk::parse("0:10,2:30,,4:999", "1-2,9-12", "3:1");
+        assert_eq!(d.bars, vec![(0, 10, false), (2, 30, true), (4, 255, false)]);
+        assert_eq!((d.lines, d.added), (3, 1));
+        assert_eq!(d.count_text(), "+1 / 3 lines");
+        let e = Desk::parse("", "", "0:0");
+        assert!(e.bars.is_empty());
+        assert_eq!(e.count_text(), "0 lines");
+    }
+
+    #[test]
+    fn mid_stream_shows_bars_count_and_zoom() {
+        let p = mid_stream(300, 87);
+        let d = p.desk.as_ref().unwrap();
+        assert_eq!(d.bars.len(), 387);
+        assert_eq!(d.count_text(), format!("+{} / {} lines", d.streamed, d.lines + d.streamed));
+        assert!(d.streamed > 60);
+        let img = p.build_code_column();
+        let (y0, y1) = p.desk_view_y();
+        assert!(y0 <= 8 * font::CELL_H + DESK_VIEW_GAP, "head rows stay compact, view starts at {y0}");
+        assert!(ink(&img, y0, y1, Some(DESK_BAR_BASE)) > 500, "base bars");
+        assert!(ink(&img, y0, y1, Some(DESK_BAR_NEW)) > 200, "new bars tinted");
+        assert!(ink(&img, y0, y1, Some(DESK_FRAME)) > 100, "frame shows where the zoom is");
+        assert!(ink(&img, DESK_ZOOM_Y0, PANEL_H, None) > 500, "zoom window has readable code");
+        // The zoom window covers the caption while it has lines.
+        assert_eq!(ink(&img, DESK_CAPTION_EN_Y, DESK_CAPTION_EN_Y + 20, Some(DESK_CAPTION_FG)), 0);
+        // Cursor at the end of the last zoom row.
+        let (_, cy) = p.code_cursor_full();
+        assert!(cy >= DESK_ZOOM_Y0 && cy + font::CELL_H <= PANEL_H);
+    }
+
+    #[test]
+    fn eight_hundred_lines_fit_in_the_view() {
+        let p = mid_stream(780, 40);
+        let img = p.build_code_column();
+        let (_, y1) = p.desk_view_y();
+        // Nothing from the bars spills into the count line or the zoom window.
+        assert_eq!(ink(&img, y1, DESK_SPLIT_Y, Some(DESK_BAR_BASE)), 0);
+        assert_eq!(ink(&img, y1, DESK_COUNT_Y, Some(DESK_BAR_NEW)), 0);
+        assert!(ink(&img, y1 - 30, y1, Some(DESK_BAR_NEW)) > 20, "the last bars reach the bottom of the view");
+    }
+
+    #[test]
+    fn empty_zoom_keeps_the_caption_visible() {
+        let mut p = Panel::new();
+        p.apply_event(START);
+        p.apply_event(r##"{"t":"line","who":"Mac","seg":"s1","text":"# GOAL: choosing"}"##);
+        p.apply_event(r#"{"t":"desk","who":"Mac","seg":"s1","meta":"0:0","mark":"","shape":""}"#);
+        let img = p.build_code_column();
+        assert!(ink(&img, DESK_CAPTION_JA_Y, PANEL_H, Some(DESK_CAPTION_FG)) > 50);
+    }
+
+    #[test]
+    fn code_text_goes_through_the_fuse() {
+        let mut p = mid_stream(10, 0);
+        p.apply_event(r#"{"t":"code","who":"Mac","seg":"s1","m":"0:9:0:1","text":"const x = 1;"}"#);
+        assert_eq!(p.desk.as_ref().unwrap().zoom.last().unwrap().1, "const x = 1;");
+        // A line from another seg is ignored.
+        p.apply_event(r#"{"t":"code","who":"Mac","seg":"zz","m":"0:9:0:1","text":"let y = 2;"}"#);
+        assert_eq!(p.desk.as_ref().unwrap().zoom.last().unwrap().1, "const x = 1;");
+        // Every zoom text equals what the fuse allows (display_text of an allowed line) or BEEEP.
+        for (_, t) in &p.desk.as_ref().unwrap().zoom {
+            assert!(t == "BEEEP" || matches!(check_english(t), Verdict::Allow), "{t}");
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn dump_desk_view_preview() {
+        let Ok(dir) = std::env::var("DESK_PREVIEW_DIR") else { return };
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |name: &str, img: &[u8]| {
+            let mut o = format!("P6\n{PANEL_W} {PANEL_H}\n255\n").into_bytes();
+            o.extend_from_slice(img);
+            std::fs::write(format!("{dir}/{name}.ppm"), o).unwrap();
+        };
+        write("desk_mid_stream", &mid_stream(325, 87).build_code_column());
+        write("desk_after_edit", &after_edit(412, 325, 412).build_code_column());
+        write("desk_long_600", &mid_stream(520, 110).build_code_column());
+        write("desk_820", &mid_stream(780, 40).build_code_column());
+        let mut p = Panel::new();
+        p.apply_event(START);
+        p.apply_event(r##"{"t":"line","who":"Mac","seg":"s1","text":"# GOAL: choosing the goal"}"##);
+        p.apply_event(r#"{"t":"desk","who":"Mac","seg":"s1","meta":"0:0","mark":"","shape":""}"#);
+        write("desk_goal_empty", &p.build_code_column());
     }
 }

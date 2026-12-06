@@ -544,6 +544,43 @@ class Lifecycle(Env, unittest.TestCase):
         self.assertIn("-- scene (from the code) --", card)
         self.assertIn("| sphere x2", card)
 
+    def test_desk_events_carry_shape_live_lines_and_the_changed_range(self):
+        # P 12/6 11:21: whole-code bars + zoom window. Bars carry shape only; texts are display_line (ASCII, no comments).
+        sc = Script(GOAL + flat(CYCLES[:2]))
+        self.take(sc)
+        self.take(sc)
+        before = C.load_state(self.work)["piece"]["code"]
+        subj, st = self.take(sc)
+        ev = [e for e in events(self.work) if e.get("seg") == st["seg"]]
+        desks = [i for i, e in enumerate(ev) if e["t"] == "desk"]
+        self.assertGreaterEqual(len(desks), 3, "turn start, edit start, after the edit")
+        self.assertEqual(ev[desks[0] - 1]["t"], "start")
+        live = [e for e in ev if e["t"] == "code" and e["m"].endswith(":1")]
+        self.assertTrue(live, "Mac's streamed code lines go out one by one")
+        self.assertTrue(all(i > desks[1] and i < desks[-1] for i, e in enumerate(ev) if e in live))
+        after = C.load_state(self.work)["piece"]["code"]
+        last = ev[desks[-1]]
+        self.assertEqual(last["shape"], C.code_shape(after))
+        self.assertEqual(last["shape"].count(",") + 1, len(after.split("\n")))
+        spans = C.changed_spans(before, after)
+        self.assertTrue(spans)
+        self.assertEqual(last["mark"], ",".join(f"{a}-{b}" for a, b in spans))
+        self.assertEqual(last["meta"], f"{C.code_line_count(after)}:{sum(b - a for a, b in spans)}")
+        tail = [e for e in ev[desks[-1] + 1:] if e["t"] == "code"]
+        self.assertTrue(tail and all(e["m"].endswith(":0") for e in tail))
+        self.assertLessEqual(len(tail), C.DESK_ZOOM_LINES)
+        for e in ev:
+            if e["t"] == "code":
+                self.assertTrue(e["text"].isascii())
+                self.assertNotIn("//", e["text"])
+
+    def test_code_shape_and_changed_spans(self):
+        self.assertEqual(C.code_shape(""), "")
+        self.assertEqual(C.code_shape("a\n  bb\n\n\tc"), "0:1,2:2,0:0,4:1")
+        self.assertEqual(C.line_shape(" " * 99 + "x" * 999), (C.DESK_IND_MAX, C.DESK_LEN_MAX))
+        self.assertEqual(C.changed_spans("a\nb\nc", "a\nB\nc\nd"), [(1, 2), (3, 4)])
+        self.assertEqual(C.changed_spans("", "x\ny"), [(0, 2)])
+
     def test_rejected_edit_is_shown_and_counts_as_a_fumble(self):
         sc = Script(GOAL + flat(CYCLES[:3]))
         for _ in range(4):

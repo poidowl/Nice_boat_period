@@ -39,6 +39,7 @@ selfportrait/blocked.jsonl に seg が残り、次の回の頭でその回の状
 from __future__ import annotations
 
 import copy
+import difflib
 import json
 import os
 import random
@@ -77,6 +78,10 @@ LOAD_HEADROOM = 0.70        # 1分負荷 / CPU数 がこれ未満なら余裕あ
 ADD_MAX_COLS = 160
 CODE_MAX = cc.MAX_BYTES     # コードの上限（バイト）
 SHOW_CODE_LINES = 4         # 左の列に出す、変わったコードの行数
+DESK_ZOOM_LINES = 13        # 左の列の拡大窓（下三分の一）に送る、最後に変わった行の数（P 12/6 11:21）
+DESK_IND_MAX = 60           # 全体図の棒: 字下げの上限（桁）
+DESK_LEN_MAX = 160          # 全体図の棒: 行の長さの上限（桁）
+DESK_LINES_MAX = 900        # 全体図に送る行数の上限
 CARD_COLS = 40
 CARD_ROWS = 14
 HEAD_COLS = 50              # 左の列の見出し（ゴール・完成条件・足りんもの）の折り返し
@@ -338,6 +343,28 @@ def work_lines(piece: dict) -> list[str]:
 
 def work_text(piece: dict) -> str:
     return "\n".join(work_lines(piece))
+
+
+def line_shape(line: str) -> tuple:
+    """全体図の棒1本ぶん: (字下げ, 長さ)。字は送らん（形だけ）。"""
+    t = (line or "").replace("\t", "    ").rstrip()
+    ind = len(t) - len(t.lstrip(" "))
+    return min(ind, DESK_IND_MAX), min(len(t) - ind, DESK_LEN_MAX)
+
+
+def code_shape(code: str) -> str:
+    """コード全体の形 "字下げ:長さ,..."（1行=1項目、空行は "0:0"）。"""
+    if not code:
+        return ""
+    return ",".join("%d:%d" % line_shape(l) for l in code.split("\n")[:DESK_LINES_MAX])
+
+
+def changed_spans(old: str, new: str) -> list:
+    """new のうち old から変わった・増えた行の範囲 [(始め, 終わり), ...]（0 始まり、終わりは含まない）。"""
+    a = old.split("\n") if old else []
+    b = new.split("\n") if new else []
+    sm = difflib.SequenceMatcher(None, a, b, autojunk=False)
+    return [(j1, j2) for tag, _i1, _i2, j1, j2 in sm.get_opcodes() if tag in ("replace", "insert") and j2 > j1]
 
 
 def code_line_count(code: str) -> int:
@@ -1669,6 +1696,26 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
     def reset(card: bool = False, code: bool = False) -> None:
         ev.put(t="reset", who=WHO[start_key], seg=seg, card=card, code=code)
 
+    def desk(code: str, old: str | None = None) -> None:
+        """左の列: 全体図（1行=棒）と拡大窓。old を渡すと、変わった行に色を付けて拡大窓をその最後に合わせる。
+        拡大窓の字（display_line）は Rust 側でヒューズに通す。"""
+        code = code or ""
+        spans = changed_spans(old, code) if old is not None else []
+        lines = code.split("\n") if code else []
+        ev.put(t="desk", who=WHO[start_key], seg=seg,
+               meta=f"{code_line_count(code)}:{sum(b - a for a, b in spans)}",
+               mark=",".join(f"{a}-{b}" for a, b in spans), shape=code_shape(code))
+        end = min(spans[-1][1] if spans else len(lines), DESK_LINES_MAX)
+        for i in range(max(0, end - DESK_ZOOM_LINES), end):
+            t = cc.display_line(lines[i])
+            if t:
+                ev.put(t="code", who=WHO[start_key], seg=seg, m=f"{line_shape(lines[i])[0]}:0:{i}:0", text=t)
+
+    def code_live(text: str) -> None:
+        """書いとる途中の1行: 全体図に棒を1本足し、拡大窓に字を出す。"""
+        ind, ln = line_shape(text)
+        ev.put(t="code", who=WHO[start_key], seg=seg, m=f"{ind}:{ln}:0:1", text=cc.display_line(text))
+
     def show_card(piece: dict, status: str, missing=()) -> None:
         reset(card=True)
         for ln in card_rows(piece, status, missing):
@@ -1684,6 +1731,7 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
 
     ev.put(t="start", who=WHO[start_key], seg=seg, vb=f"{subj.viewbox[0]} {subj.viewbox[1]}", subject=subj.header_en,
            label_ja=subj.label_ja(), label_en=subj.label_en(), fmt="coop")
+    desk(st["piece"].get("code") or "")
     ok = True
     result = None
     piece = st["piece"]
@@ -1722,6 +1770,7 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                     for ln in head_rows(piece):
                         put(ln)
                     put(f"# cycle {n}: PC fixes rejected lines")
+                    desk(piece.get("code") or "")
                     shown_pc = {"code": 0}
 
                     def route_pc_fix(line, _p=pc_p, _shown=shown_pc):
@@ -1731,6 +1780,7 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                             elif kind == "hunk":
                                 put("# " + text)
                             elif kind == "code":
+                                code_live(text)
                                 t = cc.display_line(text)
                                 if not t:
                                     continue
@@ -1743,6 +1793,8 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                     ask("robo", pc_fix_system(), pc_fix_user(piece, note), PC_FIX_TOKENS, route_pc_fix)
                     pc_res = pc_p.result()
                     ed = edit_code(piece.get("code") or "", pc_res)
+                    desk(ed["code"] if ed["ok"] else piece.get("code") or "",
+                         (piece.get("code") or "") if ed["ok"] else None)
                     if ed["ok"]:
                         pc_res.update(code=ed["code"], add=ed["add"], fumble=False)
                         put("# EDIT: " + ed["summary"])
@@ -1804,6 +1856,7 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                         for ln in head_rows(piece, marks):
                             put(ln)
                         put(f"# cycle {n}: Mac edits")
+                        desk(piece.get("code") or "")
                         shown = {"code": 0}
 
                         def route_mac(line, _p=mac_p, _shown=shown):
@@ -1817,6 +1870,7 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                                 elif kind == "hunk":
                                     put("# " + text)
                                 elif kind == "code":
+                                    code_live(text)
                                     t = cc.display_line(text)
                                     if not t:
                                         continue
@@ -1830,6 +1884,8 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                         mac_res = mac_p.result(pc_res["missing"], bool(pc_res["none"] and not empty))
                     if not finishing:
                         ed = edit_code(piece.get("code") or "", mac_res, salvage=True)
+                        desk(ed["code"] if ed["ok"] else piece.get("code") or "",
+                             (piece.get("code") or "") if ed["ok"] else None)
                         if ed["ok"]:
                             mac_res.update(code=ed["code"], add=ed["add"], fumble=False,
                                            salvage_feedback=ed.get("feedback"))
