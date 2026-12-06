@@ -82,7 +82,7 @@ TURN = ["@@ replace 3", "body.position.set(0, -0.4, 0);",
         "camera.position.set(0, 1.6, 6);",
         "camera.lookAt(0, 0.4, 0);",
         "return function update(t, dt) { head.rotation.y = Math.sin(t) * 0.4; };"]
-# 5 cycles (one rejected edit + PC がその行を手直しして消す), then PC says NONE and Mac agrees (cycle 6)
+# 5 cycles (one rejected edit; Mac keeps going), then PC says NONE and Mac agrees (cycle 6)
 CYCLES = [
     (pc("Empty scene, Mac? Very minimal.", ["a body", "a head", "a carrot nose"], 1),
      mac("Someone has to start, PC.", CODE1, 1, mode="CODE")),
@@ -90,7 +90,7 @@ CYCLES = [
      mac("Patience, the head is coming.", HEAD, 1)),
     (pc("Mac, the head floats on nothing.", ["a carrot nose", "movement"], 1),
      mac("A name sign will explain it.", BAD, 1)),
-    (pc_fix("A sign is out. I drop it.", ["@@ replace 7", "scene.add(head);"]),
+    (pc("A sign is out, Mac.", ["a carrot nose", "movement"], 1),
      mac("Fine, a nose.", NOSE, 1)),
     (pc("Mac, that nose points at the sky.", ["movement"], 1),
      mac("It looks up to you.", TURN, 1)),
@@ -383,16 +383,6 @@ class Rules(unittest.TestCase):
         self.assertTrue(C.has_pending(p))
         groups = C.pending_groups(p)
         self.assertEqual(sum(len(t) for _, t in groups), 2)
-
-    def test_fix_batch_keeps_everything(self):
-        groups = [(1, [f"// l{i}" for i in range(50)]), (3, [f"// m{i}" for i in range(50)])]
-        shown, rest = C.fix_batch(groups)
-        self.assertEqual(rest, [])
-        self.assertEqual(shown, groups)
-        shown, rest = C.fix_batch(groups, max_chars=200)
-        flat = [t for _, ts in shown + rest for t in ts]
-        self.assertEqual(flat, [t for _, ts in groups for t in ts])
-        self.assertTrue(shown and rest)
 
     def test_complete_is_blocked_when_code_is_below_the_line_target(self):
         p = self.piece("const a = 1;\nconst b = 2;")
@@ -993,40 +983,44 @@ class Card(unittest.TestCase):
         self.assertEqual(p["code"], "const a = 1;\nscene.add(a);")
         self.assertEqual(C.code_line_count(p["code"]), 2)
         self.assertTrue(C.has_pending(p))
-        # PC の次の手は手直し。落ちた行と理由が見える
+        # Mac の全文に、落ちた行が // と理由のまま残る
+        mac_p = C.mac_user(p, {"missing": ["a texture"], "pick": 1, "pick_text": "a texture"})
+        self.assertIn("https://example.com/x.png", mac_p)
+        self.assertIn("URLは使えん", mac_p)
+        self.assertIn("  1| const a = 1;", mac_p)
+        self.assertIn("  2| scene.add(a);", mac_p)
+        self.assertIn("     // ", mac_p)
+        self.assertNotIn("waiting for PC to fix", mac_p)
+        self.assertNotIn("Do not retry", mac_p)
+        self.assertIn("Fix them if you can", mac_p)
+        # PC は画面に乗った新しいコードと、落ちた部分を見てしゃべる。コードは書かない
         pc_p = C.pc_user(p)
         self.assertIn("https://example.com/x.png", pc_p)
         self.assertIn("URLは使えん", pc_p)
-        self.assertIn("YOUR JOB THIS TURN", pc_p)
-        self.assertIn("  1| const a = 1;", pc_p)
-        self.assertIn("  2| scene.add(a);", pc_p)
-        self.assertIn("     // ", pc_p)
-        self.assertNotIn("  3|", pc_p)
-        # Mac は新しいコードを書く。落ちた行は混ぜず、手直しは PC に任せる
-        mac_p = C.mac_user(p, {"missing": ["a texture"], "pick": 1, "pick_text": "a texture"})
-        self.assertNotIn("https://example.com/x.png", mac_p)
-        self.assertIn("waiting for PC to fix", mac_p)
-        self.assertIn("Write new code toward the GOAL", mac_p)
-        self.assertIn("  1| const a = 1;", mac_p)
-        self.assertIn("  2| scene.add(a);", mac_p)
-        # Mac が新しいコードを通しても、手直し待ちは残る
+        self.assertIn("You do not write code", pc_p)
+        self.assertNotIn("YOUR JOB THIS TURN", pc_p)
+        self.assertNotIn("EDIT:", C.pc_system())
+        # Mac が関係ない行を足しても、直ってない落ちた行は残る
         C.apply_cycle(p, {"jab": "", "missing": ["a texture"], "none": False, "pick": 1, "pick_text": "a texture",
                          "fumble": False},
                      {"code": "const a = 1;\nscene.add(a);\nconst b = 2;", "agree": None, "fumble": False, "add": [],
                       "comment": "", "pick_text": "a texture"})
         self.assertTrue(C.has_pending(p))
         self.assertEqual(p["code"], "const a = 1;\nscene.add(a);\nconst b = 2;")
+        self.assertEqual(p["last_on_screen"], ["const b = 2;"])
         self.assertIn("URLは使えん", C.pc_user(p))
-        self.assertIn("waiting for PC to fix", C.mac_user(p, {"missing": ["x"], "pick": 1, "pick_text": "x"}))
-        # PC の手直しが通ったら pending は消える
-        C.apply_cycle(p, {"code": "const a = 1;\nscene.add(a);\nconst b = 2;\nconst c = 3;",
-                         "jab": "", "missing": [], "none": False, "fumble": False, "add": [], "comment": "fixed"},
-                     {"agree": None, "fumble": False, "add": [], "comment": "", "pick_text": ""})
+        self.assertIn("const b = 2;", C.pc_user(p))
+        self.assertIn("https://example.com/x.png", C.mac_user(p, {"missing": ["x"], "pick": 1, "pick_text": "x"}))
+        # 同じ行（// を外したもの）が本文に入ったら、その pending は消える
+        C.apply_cycle(p, {"jab": "", "missing": [], "none": False, "fumble": False, "add": [], "comment": ""},
+                     {"code": "const a = 1;\nscene.add(a);\nconst b = 2;\nconst s = 'https://example.com/x.png';\nscene.add(s);",
+                      "agree": None, "fumble": False, "add": [], "comment": "", "pick_text": ""})
         self.assertFalse(C.has_pending(p))
         self.assertNotIn("feedback", p)
-        self.assertEqual(p["code"], "const a = 1;\nscene.add(a);\nconst b = 2;\nconst c = 3;")
         self.assertNotIn("URLは使えん", C.pc_user(p))
-        self.assertNotIn("waiting for PC to fix", C.mac_user(p, {"missing": ["x"], "pick": 1, "pick_text": "x"}))
+        mac_u = C.mac_user(p, {"missing": ["x"], "pick": 1, "pick_text": "x"})
+        self.assertNotIn("     // ", mac_u)
+        self.assertNotIn("Rejected parts", C.pc_user(p))
 
     def test_pending_rejected_lines_are_all_kept_and_skip_no_edit(self):
         p = C.new_piece("maru3")
@@ -1045,55 +1039,40 @@ class Card(unittest.TestCase):
         after = [r for r in (p.get("feedback") or []) if r.get("no") is None]
         self.assertEqual([r["text"] for r in after], [r["text"] for r in before])
 
-    def test_pc_gets_all_108_rejected_lines_in_one_fix_turn(self):
+    def test_mac_and_pc_get_all_108_rejected_lines(self):
         p = C.new_piece("maru3")
         p.update(goal="g", done_when="d", lines=40, code="const a = 1;")
         rows = [{"no": None, "text": f"// const w{i} = {i};"} for i in range(108)] + [{"no": 1, "text": "const a = 1;"}]
         C.append_feedback(p, rows, "unbalanced@9")
-        u = C.pc_fix_user(p)
+        mac_u = C.mac_user(p, {"missing": ["x"], "pick": 1, "pick_text": "x"})
+        pc_u = C.pc_user(p)
         for i in (0, 17, 18, 50, 107):
-            self.assertIn(f"const w{i} = {i};", u)
-        self.assertNotIn("wait for the next fix turn", u)
-        C.apply_pc_outcome(p, {"code": "const a = 1;\nconst b = 2;", "fumble": False})
-        self.assertFalse(C.has_pending(p))
+            self.assertIn(f"const w{i} = {i};", mac_u)
+            self.assertIn(f"const w{i} = {i};", pc_u)
+        self.assertNotIn("wait for the next fix turn", mac_u)
+        self.assertNotIn("wait for the next fix turn", pc_u)
+        self.assertNotIn("(... lines omitted ...)", mac_u)
 
-    def test_oversized_pending_goes_to_pc_over_several_turns_without_loss(self):
+    def test_pending_stays_until_the_uncommented_line_is_in_the_live_code(self):
         p = C.new_piece("maru3")
         p.update(goal="g", done_when="d", lines=40, code="const a = 1;")
         n = 2000
         rows = [{"no": None, "text": f"// const w{i:04d} = {'x' * 40};"} for i in range(n)] + [{"no": 1, "text": "const a = 1;"}]
         C.append_feedback(p, rows, "unbalanced@9")
-        self.assertIn("wait for the next fix turn", C.pc_fix_user(p))
-        seen = 0
-        for _ in range(10):
-            if not C.has_pending(p):
-                break
-            shown, rest = C.fix_batch(C.pending_groups(p))
-            seen += sum(len(t) for _, t in shown)
-            pc = {"code": p["code"] + "\n// ok", "fumble": False}
-            C.apply_pc_outcome(p, pc)
-            C.apply_pc_outcome(p, pc)        # 二重に呼ばれても残りを減らさない
-        self.assertEqual(seen, n)
-        self.assertFalse(C.has_pending(p))
-
-    def test_pc_fix_prompt_fits_its_16k_slot_with_the_biggest_code(self):
-        code = Context().big_code()
-        p = C.new_piece("maru3")
-        p.update(goal="A city of many boxes", done_when="at least forty boxes in rows and a moving light",
-                 theme="City", code=code, turns=[])
-        rows = ([{"no": None, "text": f"// const s{i} = 'https://example.com/{i}.png';"} for i in range(10)]
-                + [{"no": None, "text": "// NG(string_url): 'https://example.com/x' ← URLは使えん"}]
-                + [{"no": 1, "text": "const mat = 1;"}])
-        C.append_feedback(p, rows, "string_url")
-        size = len(C.pc_fix_system()) + len(C.pc_fix_user(p, "NOTE: in the browser this code did NOT run: x. Fix that first."))
-        self.assertLess(size / 3 + C.PC_FIX_TOKENS, 16000, size)
-        self.assertIn("(... lines omitted ...)", C.pc_fix_user(p))
-        self.assertIn("https://example.com/9.png", C.pc_fix_user(p))
-        self.assertIn("NAMES:", C.pc_fix_user(p))
-        # 落ちた行の前後数行だけ。巨大な本文は渡さない
-        mid = [ln for ln in code.splitlines() if ln.startswith("const box80 ")]
-        if mid:
-            self.assertNotIn(mid[0], C.pc_fix_user(p))
+        self.assertTrue(C.has_pending(p))
+        # 全文に全部残る（分割も切り捨てもしない）
+        mac_u = C.mac_user(p, {"missing": ["x"], "pick": 1, "pick_text": "x"})
+        self.assertIn("const w0000 = ", mac_u)
+        self.assertIn("const w1999 = ", mac_u)
+        # 一部だけ本文に入ったら、入った分だけ pending から外れる
+        live = "const a = 1;\n" + "\n".join(f"const w{i:04d} = {'x' * 40};" for i in range(10))
+        C.apply_cycle(p, {"jab": "", "missing": [], "none": False, "fumble": False},
+                     {"code": live, "agree": None, "fumble": False, "add": [], "comment": "", "pick_text": ""})
+        mac_u = C.mac_user(p, {"missing": ["x"], "pick": 1, "pick_text": "x"})
+        self.assertIn("| const w0000 = ", mac_u)          # 本文に入った行は番号つき
+        self.assertNotIn("     // const w0000 = ", mac_u)  # コメントとしては残らない
+        self.assertIn("     // const w0010 = ", mac_u)
+        self.assertIn("     // const w1999 = ", mac_u)
 
     def test_mac_prompt_at_max_size_fits_64k(self):
         code = Context().big_code()

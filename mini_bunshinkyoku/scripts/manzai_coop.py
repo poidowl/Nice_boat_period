@@ -14,12 +14,12 @@ P の流れ: モデルの出力 → 転写（coop_code.check が NG のコマン
    M1 の CPU 負荷（1分負荷/CPU数。70%未満を余裕あり）をゴール決めのプロンプトに渡す（P 12/5 19:58）。
    余裕があれば前回の行数×1.25を次の下限・デフォルトにする（上限は MAX_LINES と、MAX_BYTES から見た目安の小さいほう）。負荷があるときは上げない（同じか下げる）。
    ゴール決めには直近12本の題を渡し「これと被らんこと」と書き、毎回ランダムな手がかりを一つ足す。近い題は一度だけやり直し（P 12/5 20:43）。
-2. 制作の1サイクル（1回の take が1サイクル。P 12/5 20:52）:
-   - Mac は毎回、ゴールに向けて新しいコードを書く（COMMENT + EDIT か CODE）。落ちた行の手直しはしない。
-   - 落ちた行（// NG）が残っているとき、PC はその行を検査に通る形に直して足す（目安 800 トークン）。直るまで pending に残す（上限 20 行）。
-   - 落ちた行が無いとき、PC は今まで通り手を動かさない。今のコードと Mac の直前の編集を見て、
-     なじり（JAB）、「足りんもの」最大3つ（または NONE）、次に Mac がやるべき1つの提案（PICK）を短く言う（目安 100 トークン）。
-     転写の検査に通らなければ失敗（何も変えない。前の絵のまま。落ちた行は次の PC の手直し待ちに残す）。
+2. 制作の1サイクル（1回の take が1サイクル。P 12/6 12:28）:
+   - Mac は毎回、ゴールに向けてコードを書く（COMMENT + EDIT か CODE）。落ちた行も直す。
+     Mac が受け取る全文には、通ったコードに、落ちた行が // コメントと落ちた理由（修正の指示）のまま残っている。
+   - PC はコードを書かない。画面に乗った新しいコードと、落ちた部分とを受け取って、自由にしゃべる（なじり・足りんもの・PICK、目安 100 トークン）。
+   - Mac の漫才（COMMENT）は、PC がしゃべった内容への返事。
+     転写の検査に通らなければ失敗（通った本文は変えない。前の絵のまま。落ちた行は // のまま次の Mac の全文に残す）。
 3. 完成: そのサイクルで PC が NONE と言い、Mac が同じサイクルで同意（AGREE: YES）し、かつ転写済みコードの空でない行数が
    決めた下限（LINES）以上のとき。コードが空のときの NONE は数えない。行数に届いていなければ完成にしない。
 4. 1本は最大 16 サイクル（P 12/5 19:02「16回までやるように」）。超えたら司会が締める。空でない行が増えてから
@@ -30,7 +30,7 @@ P の流れ: モデルの出力 → 転写（coop_code.check が NG のコマン
 呼び名（P 12/5 19:38「共同制作って呼ばずに「ライブコンビ漫才コーディング」にしてくれ」）: 視聴者に向けた呼び名は「ライブコンビ漫才コーディング」。
 
 置き場: <work>/coop_build/state.json（再起動しても続きから）。止めるスイッチ: <work>/coop.off か MANZAI_COOP=0。
-コンテキスト: PC は 1枠 16K（4枠）。通ったコード全体は Mac に渡し、PC には直す行の前後数行と名前の一覧だけを渡す。コード上限 30000 バイト / 800 行。
+コンテキスト: PC は 1枠 16K（4枠）。通ったコード全体と、落ちた行（// と理由）を Mac に渡す。PC には画面に乗った新しいコードと落ちた部分を渡す。コード上限 30000 バイト / 800 行。
 画面: 左の列 = 上にゴール・完成条件・行数（いま / 下限）・足りんもの（選んだものに >>）、その下にこの番の意見と、変わったコードの数行・差分の一行要約。
 中央のカード = ブラウザソースが ON なら three.js の絵。OFF（またはヘルパーが止まった）ときは ゴール・状態・足りんもの・コードの要約。
 ヒューズ: 画面に出る行はすべて M1 の Rust がヒューズに通す（当たれば NICE_BOAT、例外なし）。当たったら
@@ -59,12 +59,10 @@ STALL_SECS = 7 * 60         # 空でない行が増えてからこの秒数増�
 MAC_EDIT_LINES = 128        # プロンプトで Mac に書くよう言う、1回の変更の行数（P 12/6 10:39）
 COOP_STREAM_LINES = 135     # coop の生成を切る空でない行の数（COMMENT / AGREE / PICK / EDIT を含む。自画像の 120 とは別）
 MAX_FUMBLES_WHEN_LINES_MET = 3  # 行の目標を満たしたあと、連続でこの回数落ちたら完成
-TURNS_PER_TAKE = 1          # 1回（take）= 1サイクル（PC の意見または手直し、続けて Mac の新しいコード）
+TURNS_PER_TAKE = 1          # 1回（take）= 1サイクル（PC の発言、続けて Mac のコード。直しも含む）
 GOAL_CALLS = 3              # ゴール決めのやりとりの最大回数
 GOAL_TOKENS = 320
-PC_TOKENS = 100             # PC は短く（なじり＋足りんもの＋提案）
-PC_FIX_TOKENS = 6000        # 落ちた行の手直し。落ちた行は全部渡して全部直させる（PC は 1枠 16K。プロンプトは FIX_PROMPT_CHARS まで）
-FIX_PROMPT_CHARS = 20000     # PC の手直しに1回で渡す、落ちた行の文字数の目安（約 7K トークン）。超えた分だけ次の手直しの番に回す（捨てない）
+PC_TOKENS = 100             # PC は短く（なじり＋足りんもの＋提案）。コードは書かない
 MAC_TOKENS = 4000           # Mac は返事＋差分。全文プロンプトは 64K に収める（MAX_BYTES 30000）
 TURN_TOKENS = MAC_TOKENS    # Subject.max_tokens など互換
 ADD_MAX_LINES = cc.MAX_LINES
@@ -650,9 +648,10 @@ TONE = ("The host's tone rule: you REALLY cooperate on the work, but in your spo
 
 BASE = ("You are {me}, a computer comedian on a live manzai stream called ライブコンビ漫才コーディング. "
         "Your partner is {partner}. On screen, you two "
-        "build ONE small 3D scene together with three.js. Mac always writes new code toward the goal. "
-        "PC looks at the code and gives a short opinion; when a previous edit was rejected, PC fixes those "
-        "commented-out lines and adds them. The scene is shown live in the centre of the stream. "
+        "build ONE small 3D scene together with three.js. Mac writes the code toward the goal, and also "
+        "fixes rejected lines. PC does not write code: PC looks at the new lines that just went on screen "
+        "and any rejected parts, and talks. Mac's spoken lines reply to what PC said. "
+        "The scene is shown live in the centre of the stream. "
         "Plain ASCII only (no Japanese except in the _JA lines, no emoji, no markdown fences, no em dashes).")
 
 CONTRACT = ("THE CODE CONTRACT. The code is the BODY of a JavaScript function that the host runs as "
@@ -791,9 +790,9 @@ def pc_system() -> str:
 
 
 def mac_system() -> str:
-    return (BASE.format(me="Mac", partner="PC") + "\nThe GOAL, DONE WHEN, and the minimum CODE LINES are fixed. YOU write new code toward the GOAL. "
-            "PC gives a short opinion, and when a previous edit was rejected, PC (not you) fixes those commented-out lines. "
-            "Do not retry rejected lines; keep adding new code.\n"
+    return (BASE.format(me="Mac", partner="PC") + "\nThe GOAL, DONE WHEN, and the minimum CODE LINES are fixed. YOU write the code toward the GOAL, "
+            "including any rejected lines shown as // comments with the reason. "
+            "PC talks about the new lines that just went on screen and any rejected parts; your COMMENT replies to PC.\n"
             + CONTRACT + "\n"
             "1. COMMENT: one short reply to PC's opinion. You may agree, push back, or needle a vague suggestion.\n"
             "2. If PC said MISSING: NONE and you agree the scene is finished AND the code already has at least the "
@@ -827,19 +826,11 @@ def _last_change(piece: dict) -> list[str]:
     return []
 
 
-_FB_NOTE = ("A previous edit was rejected. Lines starting with // in CODE now are the rejected attempt "
-            "and the reason; they are not in the live scene. Line numbers skip them and are for EDIT hunks.")
-
-_FB_FIX_NOTE = ("YOUR JOB THIS TURN: fix the lines starting with // so they pass the check, and add the fixed "
-                "lines to the live CODE with EDIT (line numbers skip the // lines and are for EDIT hunks). "
-                "They are not in the live scene yet. Do not leave them as comments. Do not repeat a forbidden "
-                "token; change the approach so the reason goes away.")
-
-_FB_MAC_NOTE = ("Some earlier lines were rejected and are waiting for PC to fix; they are not in CODE now. "
-                "Do not retry them. Write new code toward the GOAL.")
+_FB_MAC_NOTE = ("Lines starting with // in CODE now are a rejected attempt and the reason (they are not in the "
+                "live scene; line numbers skip them and are for EDIT hunks). Fix them if you can, and keep "
+                "writing toward the GOAL.")
 
 _SKIP_PENDING_REASONS = {"no_edit"}   # 何も書いてない編集だけ。落ちた行は全部残す
-_FIX_WINDOW = 5   # PC に渡す、落ちた行の前後のライブ行数
 _IDENT = re.compile(r"\b(?:const|let|var|function)\s+([A-Za-z_][A-Za-z0-9_]*)")
 
 
@@ -896,32 +887,6 @@ def _rebuild_feedback(code: str, groups: list[tuple[int, list[str]]]) -> list[di
     return out
 
 
-def fix_batch(groups: list[tuple[int, list[str]]], max_chars: int = FIX_PROMPT_CHARS
-              ) -> tuple[list[tuple[int, list[str]]], list[tuple[int, list[str]]]]:
-    """落ちた行を、先のほうから PC に1回で渡す分と、次の番に回す分に分ける。何も捨てない。
-    普通は全部が1回で入る。max_chars を超えるときだけ、グループの途中でも切って残りを次に回す（最低1行は渡す）。"""
-    shown: list[tuple[int, list[str]]] = []
-    rest: list[tuple[int, list[str]]] = []
-    used = 0
-    full = False
-    for after, texts in groups:
-        if full:
-            rest.append((after, list(texts)))
-            continue
-        take: list[str] = []
-        for i, t in enumerate(texts):
-            n = len(t) + 1
-            if used + n > max_chars and (used > 0 or take):
-                full = True
-                rest.append((after, list(texts[i:])))
-                break
-            take.append(t)
-            used += n
-        if take:
-            shown.append((after, take))
-    return shown, rest
-
-
 def _usable_new_comments(rows: list | None, reason: str) -> list[tuple[int, list[str]]]:
     if (reason or "").split(":", 1)[0] in _SKIP_PENDING_REASONS:
         return []
@@ -971,24 +936,45 @@ def append_feedback(piece: dict, rows, reason: str = "") -> None:
     piece["feedback"] = _rebuild_feedback(piece.get("code") or "", have + fresh)
 
 
-def apply_pc_outcome(piece: dict, pc: dict) -> None:
-    """PC の手直し結果を作品に入れる。通ったら PC に渡した分の pending を外す。落ちたら pending に足す。
-    1回だけ効く（play_coop が先に入れたあと、apply_cycle が同じ結果をもう一度渡しても、残りの pending を減らさない）。"""
-    if pc.get("applied"):
-        return
-    pc["applied"] = True
-    if pc.get("code"):
-        _shown, rest = fix_batch(pending_groups(piece))   # PC に渡した分だけ外す。1回に入りきらなかった分は残す
-        piece["code"] = pc["code"]
-        if rest:
-            piece["feedback"] = _rebuild_feedback(piece["code"], rest)
-        else:
-            piece.pop("feedback", None)
-        if pc.get("salvage_feedback"):                    # PC の直しの中で、また落ちた行も // で残す
-            append_feedback(piece, pc["salvage_feedback"], "salvaged")
-        return
-    if pc.get("feedback") is not None:
-        append_feedback(piece, pc["feedback"], pc.get("reason") or "")
+def _uncomment(text: str) -> str:
+    t = (text or "").strip()
+    if t.startswith("//"):
+        t = t[2:].strip()
+    return t
+
+
+def _is_reason_comment(text: str) -> bool:
+    """落ちた理由の行か（直した本文が入っても残る注釈）。"""
+    t = _uncomment(text)
+    return t.startswith("NG(") or t.startswith("括弧") or "←" in t or t.startswith("書き込みが") or t.startswith("何も変わ")
+
+
+def drop_fixed_pending(piece: dict) -> None:
+    """新しい本文に、コメントを外した同じ行が入っていたら、その pending を外す。直ってない行は残す。
+    塊の中の落ちた本文が全部直ったら、理由の行だけ残さず塊ごと外す。"""
+    live = {ln.strip() for ln in (piece.get("code") or "").splitlines() if ln.strip()}
+    kept: list[tuple[int, list[str]]] = []
+    for after, texts in pending_groups(piece):
+        remain = [t for t in texts if _uncomment(t) not in live]
+        if any(not _is_reason_comment(t) for t in remain):
+            kept.append((after, remain))
+    if kept:
+        piece["feedback"] = _rebuild_feedback(piece.get("code") or "", kept)
+    else:
+        piece.pop("feedback", None)
+
+
+def _added_lines(before: str, after: str) -> list[str]:
+    """画面に新たに乗った行（空行は除く）。PC に渡す「新規コード」。"""
+    old = (before or "").splitlines()
+    new = (after or "").splitlines()
+    out: list[str] = []
+    for line in difflib.ndiff(old, new):
+        if line.startswith("+ "):
+            t = line[2:]
+            if t.strip():
+                out.append(t)
+    return out
 
 
 def code_identifiers(code: str, cap: int = 40) -> list[str]:
@@ -1011,87 +997,39 @@ def _names_line(code: str) -> str:
     return "NAMES: " + (", ".join(names) if names else "(none yet)")
 
 
-def _format_fix_code(piece: dict) -> str:
-    """PC の手直し用。行番号つき。落ちた行とその前後 _FIX_WINDOW 行だけ（通った本文は渡さない）。"""
-    groups, rest = fix_batch(pending_groups(piece))
-    rows = _rebuild_feedback(piece.get("code") or "", groups)
-    live_nos = [r.get("no") for r in rows if r.get("no") is not None]
-    n_live = len(live_nos)
-    keep: set[int] = set()
-    for after, _texts in groups:
-        lo = max(1, int(after) - _FIX_WINDOW + 1)
-        hi = min(n_live, int(after) + _FIX_WINDOW)
-        keep.update(range(lo, hi + 1))
-    if not keep and n_live:
-        keep.update(range(1, min(n_live, _FIX_WINDOW) + 1))
+def _format_rows(rows: list[dict]) -> str:
+    """行番号つき。// の落ちた行は番号なし（EDIT の番号は通った本文だけ）。"""
     out: list[str] = []
-    omitted = False
     for r in rows:
         no = r.get("no")
         text = r.get("text") or ""
-        if keep is not None and no is not None and no not in keep:
-            omitted = True
-            continue
-        if omitted:
-            out.append("     (... lines omitted ...)")
-            omitted = False
         if no is None:
             out.append("     " + text)
         else:
             out.append(f"{int(no):3d}| {text}")
-    if omitted:
-        out.append("     (... lines omitted ...)")
-    n_rest = sum(len(t) for _, t in rest)
-    if n_rest:
-        out.append(f"     (... {n_rest} more rejected lines wait for the next fix turn ...)")
     return "\n".join(out)
 
 
-def _shown_code(piece: dict, numbered: bool) -> tuple[str, bool]:
-    """→ (表示するコード, False)。Mac 向け。pending のコメントは混ぜない（PC の手直し用）。"""
+def _shown_code(piece: dict) -> tuple[str, bool]:
+    """Mac 向け全文。通った本文に、落ちた行を // と理由のまま挟む。→ (表示, 落ちた行を混ぜたか)。"""
+    groups = pending_groups(piece)
     code = piece.get("code") or ""
-    if numbered:
-        return (cc.numbered(code) if code else ""), False
-    return (cc.compact(code) if code else ""), False
+    if groups:
+        return _format_rows(_rebuild_feedback(code, groups)), True
+    if not code.strip():
+        return "", False
+    return cc.numbered(code), False
 
 
-def pc_fix_system() -> str:
-    return (BASE.format(me="PC", partner="Mac") + "\nThe GOAL, DONE WHEN, and the minimum CODE LINES are fixed. "
-            "A previous edit was rejected. YOUR JOB is to fix those commented-out lines and add the fixed lines "
-            "to the live CODE so they pass the check. Mac will keep writing new code; you do the repair.\n"
-            "HOW TO CHANGE THE CODE. EDIT with numbered hunks that use the line numbers of the CODE shown to you:\n"
-            "EDIT:\n@@ replace 12-14\n(new lines)\n@@ insert after 20\n(new lines)\n@@ delete 7-8\n"
-            "or, only when you rewrite it all, CODE: followed by the whole new code. "
-            "The // lines are not in the live scene and have no line numbers. Write the fixed lines as live code, "
-            "not as comments. Do not repeat the token named in the reason; change the approach.\n"
-            + TONE + "\n"
-            "Reply in EXACTLY this shape:\n"
-            "COMMENT: one short line about the fix\n"
-            "EDIT:\n"
-            "@@ ...\n"
-            "Nothing after the code.")
-
-
-def pc_fix_user(piece: dict, note: str = "") -> str:
-    shown = _format_fix_code(piece)
-    n, now = piece_line_target(piece), code_line_count(piece.get("code") or "")
-    code = piece.get("code") or ""
-    s = (f"GOAL: {piece['goal']}\nDONE WHEN: {piece['done_when']}\n"
-         f"CODE LINES: {now} / {n} (the finished scene needs at least {n} non-empty lines; now {now}).\n"
-         f"{_names_line(code)}\n"
-         f"CYCLE {piece['turn'] + 1} of at most {MAX_TURNS}. Fix the rejected lines and add them.\n"
-         "The live CODE is not shown in full. Below are the rejected lines and a few lines of context "
-         "(line numbers are for EDIT hunks; do not type them; // lines are the rejected attempt):\n"
-         + (shown or "(empty: nothing is drawn yet)") + "\n"
-         + _FB_FIX_NOTE + "\n")
-    if note:
-        s += note + "\n"
-    return s + "Your fix now."
+def _rejected_block(piece: dict) -> str:
+    lines: list[str] = []
+    for _after, texts in pending_groups(piece):
+        lines.extend(texts)
+    return "\n".join(lines)
 
 
 def pc_user(piece: dict, note: str = "") -> str:
-    if has_pending(piece):
-        return pc_fix_user(piece, note)
+    """PC はコードを書かない。画面に乗った新しいコードと、落ちた部分とを受け取る。"""
     code = piece.get("code") or ""
     n, now = piece_line_target(piece), code_line_count(code)
     nbytes = len(code.encode("utf-8", "replace")) if code else 0
@@ -1100,34 +1038,39 @@ def pc_user(piece: dict, note: str = "") -> str:
          f"CODE LINES: {now} / {n} (the finished scene needs at least {n} non-empty lines; now {now}; {nbytes} bytes).\n"
          f"{_names_line(code)}\n"
          f"SCENE: {scene}\n"
-         f"CYCLE {piece['turn'] + 1} of at most {MAX_TURNS}. You do not write. You do not get the full live CODE. "
-         "Give a short opinion from the summary, the names, and Mac's last edit.\n")
+         f"CYCLE {piece['turn'] + 1} of at most {MAX_TURNS}. You do not write code. "
+         "Talk about the new lines that just went on screen, and any rejected parts.\n")
     if note:
         s += note + "\n"
-    last = _last_change(piece)
+    last = list(piece.get("last_on_screen") or [])
     if last:
-        s += "--- Mac's last edit (tease this) ---\n" + "\n".join(last) + "\n"
-    else:
+        s += "--- New lines that just went on screen ---\n" + "\n".join(last) + "\n"
+    elif not (code or "").strip():
         s += "(Nothing has been drawn yet. Say what is missing so Mac can start.)\n"
+    else:
+        s += "(No new lines went on screen last cycle.)\n"
+    rejected = _rejected_block(piece)
+    if rejected:
+        s += "--- Rejected parts (not in the live scene; // is the rejected attempt and the reason) ---\n" + rejected + "\n"
     return s + "Your opinion now. Keep it short."
 
 
 def mac_user(piece: dict, pc: dict, note: str = "") -> str:
     miss = " | ".join(pc.get("missing") or []) or ("NONE" if pc.get("none") else "(none given)")
     pick = pc.get("pick_text") or (str(pc.get("pick") or "") if pc.get("pick") else "")
-    shown, _has_fb = _shown_code(piece, numbered=True)
+    shown, has_fb = _shown_code(piece)
     n, now = piece_line_target(piece), code_line_count(piece.get("code") or "")
     if shown:
         s = (f"GOAL: {piece['goal']}\nDONE WHEN: {piece['done_when']}\n"
              f"CODE LINES: {now} / {n} (the finished scene needs at least {n} non-empty lines; now {now}).\n"
-             f"CYCLE {piece['turn'] + 1} of at most {MAX_TURNS}. Write new code toward the GOAL.\n"
+             f"CYCLE {piece['turn'] + 1} of at most {MAX_TURNS}. Write toward the GOAL, and fix any // rejected lines.\n"
              "CODE now (line numbers are for EDIT hunks; do not type them):\n" + shown + "\n")
     else:
         s = (f"GOAL: {piece['goal']}\nDONE WHEN: {piece['done_when']}\n"
              f"CODE LINES: {now} / {n} (the finished scene needs at least {n} non-empty lines; now {now}).\n"
-             f"CYCLE {piece['turn'] + 1} of at most {MAX_TURNS}. Write new code toward the GOAL.\n"
+             f"CYCLE {piece['turn'] + 1} of at most {MAX_TURNS}. Write toward the GOAL.\n"
              "CODE now: (empty). Start with CODE: and the whole first version.\n")
-    if has_pending(piece):
+    if has_fb:
         s += _FB_MAC_NOTE + "\n"
     if note:
         s += note + "\n"
@@ -1419,22 +1362,26 @@ def should_close(piece: dict, now=None) -> str | None:
 
 def apply_cycle(piece: dict, pc: dict, mac: dict) -> str | None:
     """1サイクルを作品に入れる。→ "complete" / "cap" / None。
-    pc["code"] があれば（検査済みの手直し）先に入れる。mac["code"] があればそれが新しいコード。
-    落ちた行は直るか置き換わるまで pending に残す（Mac の成功では消さない）。
+    mac["code"] があればそれが新しいコード。PC はコードを書かない。
+    落ちた行は、新しい本文に同じ行（// を外したもの）が入るまで pending に残す。
     完成は、行の目標を満たして PC が NONE と言ったとき（Mac の同意は要らない）。
     行の目標を満たしたあと連続で落ちたか、空でない行が増えてから STALL_SECS 経ったときも完成。"""
     piece["turn"] += 1
     empty = not (piece.get("code") or "").strip()
     pc_none = bool(pc.get("none")) and not empty
-    before = code_line_count(piece.get("code") or "")
-    apply_pc_outcome(piece, pc)
+    before_code = piece.get("code") or ""
+    before = code_line_count(before_code)
     if mac.get("code"):
         piece["code"] = mac["code"]
+        piece["last_on_screen"] = _added_lines(before_code, mac["code"])
         resync_feedback(piece)
-        if mac.get("salvage_feedback"):      # 落ちた行だけ外して通した分。外した行は PC の手直し待ちに足す
+        drop_fixed_pending(piece)
+        if mac.get("salvage_feedback"):      # 落ちた行だけ外して通した分。外した行は // で残して次の Mac の全文へ
             append_feedback(piece, mac["salvage_feedback"], "salvaged")
-    elif mac.get("fumble") and mac.get("feedback") is not None:
-        append_feedback(piece, mac["feedback"], mac.get("reason") or "")
+    else:
+        piece["last_on_screen"] = []
+        if mac.get("fumble") and mac.get("feedback") is not None:
+            append_feedback(piece, mac["feedback"], mac.get("reason") or "")
     note_growth(piece, before, code_line_count(piece.get("code") or ""))
     done = pc_none and lines_met(piece)
     fumble = bool((pc.get("fumble") or mac.get("fumble")) and not done)
@@ -1753,84 +1700,35 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
             else:
                 n = piece["turn"] + 1
                 note = browser_note(work, piece.get("code") or "")
-                fixing = has_pending(piece)
-                if fixing:
-                    # -- PC fixes rejected lines --
-                    pc_p = WriteParser()
-                    reset(code=True)
-                    for ln in head_rows(piece):
-                        put(ln)
-                    put(f"# cycle {n}: PC fixes rejected lines")
-                    desk(piece.get("code") or "")
-                    shown_pc = {"code": 0}
+                # -- PC talks (does not write code) --
+                pc_p = OpinionParser()
+                reset(code=True)
+                for ln in head_rows(piece):
+                    put(ln)
+                put(f"# cycle {n}: PC talks")
 
-                    def route_pc_fix(line, _p=pc_p, _shown=shown_pc):
-                        for kind, text in _p.feed(line):
-                            if kind == "comment":
-                                put("# COMMENT: " + text)
-                            elif kind == "hunk":
-                                put("# " + text)
-                            elif kind == "code":
-                                code_live(text)
-                                t = cc.display_line(text)
-                                if not t:
-                                    continue
-                                _shown["code"] += 1
-                                if _shown["code"] <= SHOW_CODE_LINES:
-                                    put("+ " + t)
-                                elif _shown["code"] == SHOW_CODE_LINES + 1:
-                                    put("+ ...")
+                def route_pc(line, _p=pc_p):
+                    for kind, text in _p.feed(line):
+                        if kind == "jab":
+                            put("# JAB: " + text)
+                        elif kind == "missing":
+                            put("# MISSING " + text)
+                        elif kind == "pick":
+                            put("# PICK: " + text)
 
-                    ask("robo", pc_fix_system(), pc_fix_user(piece, note), PC_FIX_TOKENS, route_pc_fix)
-                    pc_res = pc_p.result()
-                    ed = edit_code(piece.get("code") or "", pc_res, salvage=True)
-                    desk(ed["code"] if ed["ok"] else piece.get("code") or "",
-                         (piece.get("code") or "") if ed["ok"] else None)
-                    if ed["ok"]:
-                        pc_res.update(code=ed["code"], add=ed["add"], fumble=False,
-                                      salvage_feedback=ed.get("feedback"))
-                        put("# EDIT: " + ed["summary"])
-                    else:
-                        pc_res.update(code=None, add=[], fumble=True, reason=ed["reason"],
-                                      feedback=ed.get("feedback"))
-                        put("!! PC fumbled: nothing usable" if ed["reason"] == "no_edit"
-                            else "!! edit rejected: " + ed["reason"] + " (the picture stays)")
-                    apply_pc_outcome(piece, pc_res)
-                    pc_res.pop("feedback", None)
-                    pc_res.pop("salvage_feedback", None)
-                    status = f"cycle {n}/{MAX_TURNS} PC " + ("fixed" if not pc_res["fumble"] else "fix fumbled")
+                ask("robo", pc_system(), pc_user(piece, note), PC_TOKENS, route_pc)
+                pc_res = pc_p.result()
+                if pc_res["fumble"]:
+                    put("!! PC fumbled: nothing usable")
+                empty = not (piece.get("code") or "").strip()
+                if pc_res["none"] and not empty:
+                    status = f"cycle {n}/{MAX_TURNS} PC: NOTHING MISSING"
                     marks = []
-                    show_card(piece, status, marks)
                 else:
-                    # -- PC reads the code, does not write --
-                    pc_p = OpinionParser()
-                    reset(code=True)
-                    for ln in head_rows(piece):
-                        put(ln)
-                    put(f"# cycle {n}: PC reads the code")
-
-                    def route_pc(line, _p=pc_p):
-                        for kind, text in _p.feed(line):
-                            if kind == "jab":
-                                put("# JAB: " + text)
-                            elif kind == "missing":
-                                put("# MISSING " + text)
-                            elif kind == "pick":
-                                put("# PICK: " + text)
-
-                    ask("robo", pc_system(), pc_user(piece, note), PC_TOKENS, route_pc)
-                    pc_res = pc_p.result()
-                    if pc_res["fumble"]:
-                        put("!! PC fumbled: nothing usable")
-                    empty = not (piece.get("code") or "").strip()
-                    if pc_res["none"] and not empty:
-                        status = f"cycle {n}/{MAX_TURNS} PC: NOTHING MISSING"
-                        marks = []
-                    else:
-                        status = f"cycle {n}/{MAX_TURNS} PC: {len(pc_res['missing'])} missing"
-                        marks = [(">>" if i == pc_res["pick"] else "  ", f"{i}. {m}")
-                                 for i, m in enumerate(pc_res["missing"], 1)]
-                    show_card(piece, status, marks)
+                    status = f"cycle {n}/{MAX_TURNS} PC: {len(pc_res['missing'])} missing"
+                    marks = [(">>" if i == pc_res["pick"] else "  ", f"{i}. {m}")
+                             for i, m in enumerate(pc_res["missing"], 1)]
+                show_card(piece, status, marks)
                 empty = not (piece.get("code") or "").strip()
                 if should_stop():
                     ok = False
