@@ -49,6 +49,7 @@ import urllib.error
 from pathlib import Path
 
 import coop_code as cc
+import coop_memory as cm
 import coop_visual as cv
 
 WHO = {"maru3": "Mac", "robo": "PC"}
@@ -597,7 +598,7 @@ def past_hint_ja(past: list[str], seed_hint: str = "") -> str:
 
 
 # ---- ゴール決め -----------------------------------------------------------------------------------
-_KEY = re.compile(r"^\s*(TITLE_JA|DONE_JA|JAB|COMMENT|THEME|GOAL|DONE\s*WHEN|DONE|AGREE|MISSING|PICK|NEXT|EDIT|CODE|ADD|"
+_KEY = re.compile(r"^\s*(TITLE_JA|DONE_JA|JAB|COMMENT|IDEA|THEME|GOAL|DONE\s*WHEN|DONE|AGREE|MISSING|PICK|NEXT|EDIT|CODE|ADD|"
                   r"MIN\s*LINES|LINES)"
                   r"\s*[:=]\s*(.*)$", re.I)
 
@@ -834,6 +835,7 @@ def mac_system() -> str:
             + TONE + "\n"
             "Reply in EXACTLY this shape:\n"
             "COMMENT: one short reply to PC's opinion\n"
+            "IDEA: one short visual or coding idea sparked by your code (logged for future turns)\n"
             "AGREE: YES or NO\n"
             "PICK: 1\n"
             "EDIT:\n"
@@ -1083,7 +1085,7 @@ def turn_edit_budget(turn: int) -> int:
     return min(MAC_EDIT_LINES, MAC_EDIT_BASE_LINES << idx)
 
 
-def mac_user(piece: dict, pc: dict, note: str = "") -> str:
+def mac_user(piece: dict, pc: dict, note: str = "", memory_note: str = "") -> str:
     miss = " | ".join(pc.get("missing") or []) or ("NONE" if pc.get("none") else "(none given)")
     pick = pc.get("pick_text") or (str(pc.get("pick") or "") if pc.get("pick") else "")
     shown, has_fb = _shown_code(piece)
@@ -1120,6 +1122,8 @@ def mac_user(piece: dict, pc: dict, note: str = "") -> str:
         else:
             s += ("If you agree the scene is finished and the line count is met, reply AGREE: YES and do not edit. "
                   "If you disagree, reply AGREE: NO, then PICK and EDIT.\n")
+    if memory_note:
+        s += memory_note + "\n"
     return s + "Your reply now."
 
 
@@ -1184,6 +1188,7 @@ class WriteParser:
 
     def __init__(self):
         self.comment = ""
+        self.idea = ""
         self.agree = None
         self.pick = 0
         self.missing_hint: list[str] = []
@@ -1219,6 +1224,9 @@ class WriteParser:
         if k in ("COMMENT", "JAB") and not self.comment:
             self.comment = short(v, 90)
             ev.append(("comment", self.comment))
+        elif k == "IDEA" and not self.idea:
+            self.idea = short(v, 110)
+            ev.append(("idea", self.idea))
         elif k in ("AGREE",) or (k == "DONEWHEN" and re.match(r"^(yes|no)\b", v, re.I)):
             if re.match(r"y", v, re.I):
                 self.agree = True
@@ -1260,7 +1268,7 @@ class WriteParser:
         pick = self.pick if 1 <= self.pick <= n else (1 if n and has else 0)
         agree = self.agree
         lines = [] if agree is True else list(self.add)
-        return {"comment": self.comment, "agree": agree, "jab": self.comment, "missing": opts, "none": False,
+        return {"comment": self.comment, "idea": self.idea, "agree": agree, "jab": self.comment, "missing": opts, "none": False,
                 "pick": pick, "pick_text": opts[pick - 1] if pick else "", "lines": lines,
                 "mode": self.mode or ("edit" if any(x.strip().startswith("@@") for x in lines) else "code"),
                 "add": [], "fumble": agree is not True and not has, "over": self.over}
@@ -1661,12 +1669,13 @@ def finish_piece(work, st: dict, result: str) -> None:
 
 
 def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, on_line=None, timeout: float = 90.0,
-              grace: float = 0.5, streamer=None) -> dict:
+              grace: float = 0.5, streamer=None, self_review: bool | None = None) -> dict:
     """共同制作を一回。brains = {"maru3": (url, model, gate), "robo": (...)}。
     ゴール決めの回: 最大 GOAL_CALLS 回のやりとり。制作の回: 1サイクル（PC の意見または落ちた行の手直し、続けて Mac の新しいコード）。
     状態は1サイクルごとに <work>/coop_build/state.json へ。→ stats。"""
     import manzai_selfportrait as sp  # 循環を避けるため関数の中で（sp は import 時にこのモジュールを読む）
     ev = events or sp.Events(work)
+    use_self_review = (streamer is None) if self_review is None else bool(self_review)
     streamer = streamer or sp.stream_yielding
     st = load_state(work)
     st, rolled = rollback_if_blocked(work, st)
@@ -1767,6 +1776,8 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
             else:
                 n = piece["turn"] + 1
                 note = browser_note(work, piece.get("code") or "")
+                if note:
+                    cm.record_failure(work, piece.get("theme") or "", "browser_error", note, source="chrome")
                 # -- PC talks (does not write code) --
                 pc_p = OpinionParser()
                 reset(code=True)
@@ -1825,6 +1836,8 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                             for kind, text in _p.feed(line):
                                 if kind == "comment":
                                     put("# COMMENT: " + text)
+                                elif kind == "idea":
+                                    put("# IDEA: " + text)
                                 elif kind == "agree":
                                     put("# AGREE: " + text)
                                 elif kind == "pick":
@@ -1843,14 +1856,43 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                                         put("+ ...")
 
                         mac_note = cv.visual_hint(work, piece)
+                        mem_note = cm.prompt_block(work)
                         turn_budget = turn_edit_budget(piece.get("turn") or 0)
                         mac_stream_cap = min(COOP_STREAM_LINES, turn_budget + 24) if turn_budget < MAC_EDIT_LINES else COOP_STREAM_LINES
-                        ask("maru3", mac_system(), mac_user(piece, pc_res, mac_note), MAC_TOKENS, route_mac,
+                        ask("maru3", mac_system(), mac_user(piece, pc_res, mac_note, mem_note), MAC_TOKENS, route_mac,
                             stream_lines=mac_stream_cap)
                         mac_res = mac_p.result(pc_res["missing"], bool(pc_res["none"] and not empty))
+                        if mac_res.get("idea"):
+                            cm.record_idea(work, piece.get("theme") or "", mac_res["idea"], turn=n)
                     if not finishing:
                         allow_rw = bool(piece.get("browser_broken")) and int(piece.get("turn") or 0) >= cv.BROKEN_REWRITE_TURNS
                         ed = edit_code(piece.get("code") or "", mac_res, salvage=True, allow_rewrite=allow_rw)
+                        if not ed["ok"] and ed["reason"] not in ("no_edit", "too_long"):
+                            first_snip = next((x.strip() for x in (mac_res.get("lines") or []) if x.strip() and not x.strip().startswith("@@")), "")
+                            cm.record_failure(work, piece.get("theme") or "", ed["reason"], ed.get("explain") or "", snippet=first_snip, source="python")
+                            # 失敗ログを踏まえた提出前の見直し（self-review）を1回だけ実行
+                            if use_self_review and not should_stop() and mac_res.get("lines"):
+                                put("# SELF-REVIEW: fixing " + ed["reason"])
+                                rev_p = WriteParser()
+                                rev_shown = {"code": 0}
+                                try:
+                                    ask("maru3", mac_system(),
+                                        cm.review_user(piece, mac_res["lines"], mac_res.get("mode") or "edit",
+                                                       ed["reason"], ed.get("explain") or "", work=work, budget=turn_budget),
+                                        MAC_TOKENS, lambda ln, _p=rev_p, _s=rev_shown: route_mac(ln, _p=_p, _shown=_s),
+                                        stream_lines=mac_stream_cap)
+                                    rev_res = rev_p.result(pc_res["missing"], bool(pc_res["none"] and not empty))
+                                    if rev_res.get("idea"):
+                                        cm.record_idea(work, piece.get("theme") or "", rev_res["idea"], turn=n)
+                                    if rev_res.get("lines"):
+                                        ed2 = edit_code(piece.get("code") or "", rev_res, salvage=True, allow_rewrite=allow_rw)
+                                        if ed2["ok"]:
+                                            mac_res = rev_res
+                                            ed = ed2
+                                        else:
+                                            cm.record_failure(work, piece.get("theme") or "", ed2["reason"], ed2.get("explain") or "", source="python")
+                                except (urllib.error.URLError, OSError, TimeoutError):
+                                    pass
                         desk(ed["code"] if ed["ok"] else piece.get("code") or "",
                              (piece.get("code") or "") if ed["ok"] else None)
                         if ed["ok"]:

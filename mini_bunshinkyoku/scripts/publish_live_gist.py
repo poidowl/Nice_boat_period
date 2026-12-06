@@ -160,11 +160,19 @@ def build_snapshot(work: Path, logs_dir: Path, repo_dir: Path | None = None) -> 
     mod_status = _read_json(work / "browser_src" / "module_status.json")
     if isinstance(mod_status, dict) and "error" in mod_status:
         mod_status["error"] = sanitize_text(str(mod_status["error"]))[:200]
+    mem = _read_json(work / "coop_build" / "memory.json")
+    mem_summary = {}
+    if isinstance(mem, dict):
+        mem_summary = {
+            "ideas_tail": (mem.get("ideas") or [])[-5:],
+            "failures_tail": (mem.get("failures") or [])[-5:],
+        }
     return {
         "updated_at_jst": now_str,
         "git_head": head_sha,
         "processes": _process_summary(),
         "coop": _coop_summary(work),
+        "coop_memory": mem_summary,
         "browser_module_status": mod_status,
         "browser_metrics_tail": metrics,
         "manzai": _manzai_events(work),
