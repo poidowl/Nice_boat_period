@@ -107,7 +107,7 @@ class Script:
         self.calls = []
 
     def __call__(self, url, model, system, user, max_tokens, timeout, stats, should_stop=lambda: False, gate=None,
-                 slot=None, grace=1.5):
+                 slot=None, grace=1.5, max_lines=None):
         self.calls.append({"url": url, "system": system, "user": user, "max": max_tokens, "slot": slot})
         if not self.replies:
             raise urllib.error.URLError("no more script")
@@ -256,7 +256,7 @@ class Parsing(unittest.TestCase):
 
     def test_empty_piece_still_closes_on_the_time_cap(self):
         p = C.new_piece("maru3")
-        p.update(goal="g", done_when="d", lines=40, started_at=time.time() - C.MAX_PIECE_SECS - 1)
+        p.update(goal="g", done_when="d", lines=40, started_at=time.time() - C.STALL_SECS - 1)
         out = C.apply_cycle(p, {"jab": "", "missing": [], "none": False, "fumble": False},
                             {"fumble": True, "reason": "ng_text:document@3", "feedback": [], "add": []})
         self.assertEqual(out, "complete")
@@ -340,11 +340,36 @@ class Rules(unittest.TestCase):
 
     def test_time_cap_completes_with_last_passing_code(self):
         p = self.piece("const a = 1;")
-        p["started_at"] = time.time() - C.MAX_PIECE_SECS - 1
+        p["started_at"] = time.time() - C.STALL_SECS - 1
         out = C.apply_cycle(p, self.pc_res(), self.mac_res(fumble=True))
         self.assertEqual(out, "complete")
         self.assertEqual(p["close_why"], "time")
         self.assertEqual(p["code"], "const a = 1;")
+
+    def test_stall_clock_resets_when_line_count_grows(self):
+        p = self.piece("const a = 1;")
+        p["lines"] = 100
+        old = time.time() - C.STALL_SECS - 10
+        p["started_at"] = old
+        p["last_grew_at"] = old
+        out = C.apply_cycle(p, self.pc_res(), self.mac_res(code=self._n_lines(5)))
+        self.assertIsNone(out)
+        self.assertGreater(p["last_grew_at"], time.time() - 2)
+        self.assertEqual(C.code_line_count(p["code"]), 5)
+
+    def test_stall_clock_does_not_reset_when_lines_do_not_grow(self):
+        p = self.piece("const a = 1;")
+        p["last_grew_at"] = time.time() - C.STALL_SECS - 1
+        p["started_at"] = p["last_grew_at"]
+        out = C.apply_cycle(p, self.pc_res(), self.mac_res(fumble=True))
+        self.assertEqual(out, "complete")
+        self.assertEqual(p["close_why"], "time")
+        self.assertEqual(p["code"], "const a = 1;")
+
+    def test_mac_prompt_asks_for_128_lines(self):
+        sys = C.mac_system()
+        self.assertIn(f"up to {C.MAC_EDIT_LINES} lines", sys)
+        self.assertNotIn("about 150", sys)
 
     def test_identical_reject_is_dropped_on_the_second_try(self):
         p = self.piece("const a = 1;")
@@ -1013,10 +1038,11 @@ class CloseRules(Env, unittest.TestCase):
                        "missing": [], "pick": ""} for i in range(8)]
         if started_at is not None:
             p["started_at"] = started_at
+            p["last_grew_at"] = started_at
         C.save_state(self.work, st)
 
     def test_play_coop_closes_on_time_cap_without_models(self):
-        self._built(fumbles=0, started_at=time.time() - C.MAX_PIECE_SECS - 5)
+        self._built(fumbles=0, started_at=time.time() - C.STALL_SECS - 5)
         script = Script(["SHOULD NOT BE CALLED"])
         subj, st = self.take(script)
         self.assertEqual(st["result"], "complete")
@@ -1027,6 +1053,34 @@ class CloseRules(Env, unittest.TestCase):
         self.assertIn("焚き火のキャンプ場", line)
         self.assertIn("次のお題", line)
         self.assertEqual(kind, "llm")
+
+    def test_play_coop_keeps_going_if_lines_grew_recently(self):
+        self._built(fumbles=0, started_at=time.time() - C.STALL_SECS - 5)
+        st = C.load_state(self.work)
+        st["piece"]["last_grew_at"] = time.time()
+        C.save_state(self.work, st)
+        script = Script([
+            pc("keep going", ["sky", "ground", "light"]),
+            mac("on it", ["@@ insert after 20", "const z = 1;"], agree=False),
+        ])
+        subj, stt = self.take(script)
+        self.assertNotEqual(stt.get("result"), "complete")
+        self.assertEqual(C.load_state(self.work)["phase"], "build")
+        self.assertTrue(script.calls)
+
+    def test_play_coop_resumes_mid_upgrade_piece_without_last_grew_at(self):
+        self._built(fumbles=0, started_at=time.time() - C.STALL_SECS - 5)
+        st = C.load_state(self.work)
+        st["piece"].pop("last_grew_at", None)
+        C.save_state(self.work, st)
+        script = Script([
+            pc("keep going", ["sky", "ground", "light"]),
+            mac("on it", ["@@ insert after 20", "const z = 1;"], agree=False),
+        ])
+        subj, stt = self.take(script)
+        self.assertNotEqual(stt.get("result"), "complete")
+        self.assertEqual(C.load_state(self.work)["phase"], "build")
+        self.assertTrue(C._valid_ts(C.load_state(self.work)["piece"].get("last_grew_at")))
 
     def test_play_coop_closes_on_repeated_fumbles_when_lines_met(self):
         self._built(fumbles=3, started_at=time.time())

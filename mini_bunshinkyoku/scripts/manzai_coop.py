@@ -22,8 +22,9 @@ P の流れ: モデルの出力 → 転写（coop_code.check が NG のコマン
      転写の検査に通らなければ失敗（何も変えない。前の絵のまま。落ちた行は次の PC の手直し待ちに残す）。
 3. 完成: そのサイクルで PC が NONE と言い、Mac が同じサイクルで同意（AGREE: YES）し、かつ転写済みコードの空でない行数が
    決めた下限（LINES）以上のとき。コードが空のときの NONE は数えない。行数に届いていなければ完成にしない。
-4. 1本は最大 16 サイクル（P 12/5 19:02「16回までやるように」）。超えたら司会が締める。完成したら（または上限で）コードを archive/ にしまい、次のゴールを決める。
-   提案者は交代。次の作品の最初の編集が通るまで、できあがった絵は出しっぱなし。
+4. 1本は最大 16 サイクル（P 12/5 19:02「16回までやるように」）。超えたら司会が締める。空でない行が増えてから
+   7分増えなければ、通った最後のコードで完成して次のお題へ（P 12/6 10:41）。完成したら（または上限で）コードを
+   archive/ にしまい、次のゴールを決める。提案者は交代。次の作品の最初の編集が通るまで、できあがった絵は出しっぱなし。
 5. 司会（P 12/5 19:37「司会が挟まりすぎるなぁ」）: 作品の境目だけ話す。新しい作品のゴール決めの最初、ゴール確定（goal）、決まらなかった（goal_fail）、完成、上限（cap）。
    制作中の各サイクルの頭と、「ここまでN回。まだ足りんものが残っています」（turns）は言わない。ゴール確定の直後の最初の制作サイクルの頭も、司会が連続しないよう言わない。
 呼び名（P 12/5 19:38「共同制作って呼ばずに「ライブコンビ漫才コーディング」にしてくれ」）: 視聴者に向けた呼び名は「ライブコンビ漫才コーディング」。
@@ -53,7 +54,9 @@ PARTNER = {"maru3": "robo", "robo": "maru3"}
 
 COOP_EVERY = 4              # 通常のお題がこの回数進むごとに1回（回転の枠は消費しない）
 MAX_TURNS = 16              # 1本あたりのサイクル上限（超えたら司会が締める。昔の12ターン≒双方6回書き足しと同じくらいの尺）
-MAX_PIECE_SECS = 15 * 60    # 1本の制作時間の上限。超えたら通った最後のコードで完成して次のお題へ
+STALL_SECS = 7 * 60         # 空でない行が増えてからこの秒数増えなければ、通った最後のコードで完成して次のお題へ（P 12/6 10:41）
+MAC_EDIT_LINES = 128        # プロンプトで Mac に書くよう言う、1回の変更の行数（P 12/6 10:39）
+COOP_STREAM_LINES = 135     # coop の生成を切る空でない行の数（COMMENT / AGREE / PICK / EDIT を含む。自画像の 120 とは別）
 MAX_FUMBLES_WHEN_LINES_MET = 3  # 行の目標を満たしたあと、連続でこの回数落ちたら完成
 MAX_IDENTICAL_REJECTS = 2   # 同じ落ち理由がこの回数になったら、その pending を外す
 TURNS_PER_TAKE = 1          # 1回（take）= 1サイクル（PC の意見または手直し、続けて Mac の新しいコード）
@@ -777,7 +780,7 @@ def mac_system() -> str:
             "HOW TO CHANGE THE CODE. Either EDIT with numbered hunks that use the line numbers of the CODE shown to you:\n"
             "EDIT:\n@@ replace 12-14\n(new lines)\n@@ insert after 20\n(new lines)\n@@ delete 7-8\n"
             "or, only when the code is empty or you rewrite it all, CODE: followed by the whole new code. "
-            "Use as many hunks as you need; they must not overlap. You may change up to about 150 lines in one turn (a rewrite of "
+            f"Use as many hunks as you need; they must not overlap. You may change up to {MAC_EDIT_LINES} lines in one turn (a rewrite of "
             "the whole code with CODE: is fine too). Nothing after the code.\n"
             "Be honest: agree YES only when the scene really meets the whole DONE WHEN and the code has at least the "
             "minimum line count.\n"
@@ -1363,13 +1366,32 @@ def consecutive_fumbles(piece: dict) -> int:
     return n
 
 
+def _valid_ts(t) -> bool:
+    return isinstance(t, (int, float)) and t > 0
+
+
+def stall_t0(piece: dict):
+    """行数が最後に増えた時刻。まだ無い（途中の作品の古い状態）ときは started_at。"""
+    for key in ("last_grew_at", "started_at"):
+        t = piece.get(key)
+        if _valid_ts(t):
+            return t
+    return None
+
+
+def note_growth(piece: dict, before: int, after: int, now=None) -> None:
+    """転写済みコードの空でない行が増えたとき、停滞の時計を戻す。"""
+    if after > before:
+        piece["last_grew_at"] = time.time() if now is None else now
+
+
 def should_close(piece: dict, now=None) -> str | None:
-    """完成にする理由。行の目標を満たしたあとの連続落ち、または制作時間の上限。"""
+    """完成にする理由。行の目標を満たしたあとの連続落ち、または行数が増えてから STALL_SECS 経ったとき。"""
     now = time.time() if now is None else now
     if lines_met(piece) and consecutive_fumbles(piece) >= MAX_FUMBLES_WHEN_LINES_MET:
         return "fumbles"
-    t0 = piece.get("started_at")
-    if isinstance(t0, (int, float)) and t0 > 0 and (now - t0) >= MAX_PIECE_SECS:
+    t0 = stall_t0(piece)
+    if t0 is not None and (now - t0) >= STALL_SECS:
         return "time"
     return None
 
@@ -1379,10 +1401,11 @@ def apply_cycle(piece: dict, pc: dict, mac: dict) -> str | None:
     pc["code"] があれば（検査済みの手直し）先に入れる。mac["code"] があればそれが新しいコード。
     落ちた行は直るか置き換わるまで pending に残す（Mac の成功では消さない）。
     完成は、行の目標を満たして PC が NONE と言ったとき（Mac の同意は要らない）。
-    行の目標を満たしたあと連続で落ちたか、制作時間が MAX_PIECE_SECS を超えたときも完成。"""
+    行の目標を満たしたあと連続で落ちたか、空でない行が増えてから STALL_SECS 経ったときも完成。"""
     piece["turn"] += 1
     empty = not (piece.get("code") or "").strip()
     pc_none = bool(pc.get("none")) and not empty
+    before = code_line_count(piece.get("code") or "")
     apply_pc_outcome(piece, pc)
     if mac.get("code"):
         piece["code"] = mac["code"]
@@ -1394,6 +1417,7 @@ def apply_cycle(piece: dict, pc: dict, mac: dict) -> str | None:
     elif pc.get("fumble") and pc.get("feedback") is None:
         drop_repeated_pending(piece, (pc.get("reason") or "").strip() or "pc_fumble",
                               list(piece.get("feedback") or []))
+    note_growth(piece, before, code_line_count(piece.get("code") or ""))
     done = pc_none and lines_met(piece)
     fumble = bool((pc.get("fumble") or mac.get("fumble")) and not done)
     reason = turn_reason(pc, mac, fumble)
@@ -1654,7 +1678,7 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
         url, model, gate = brains[key]
         stt: dict = {}
         for line in streamer(url, model, system, user, tokens, timeout, stt, should_stop, gate,
-                             sp.DRAW_SLOT.get(key), grace):
+                             sp.DRAW_SLOT.get(key), grace, max_lines=COOP_STREAM_LINES):
             route(line)
         record_tok_s(st["piece"], key, stt)
 
@@ -1663,6 +1687,11 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
     ok = True
     result = None
     piece = st["piece"]
+    # 途中の作品に last_grew_at が無い（この欄を足す前の状態）ときは、いまから7分数える。
+    # started_at だけ見ると、再開した瞬間に締まってしまう。
+    if st["phase"] == "build" and not _valid_ts(piece.get("last_grew_at")):
+        piece["last_grew_at"] = time.time()
+        save_state(work, st)
     try:
         if st["phase"] == "goal":
             result = _goal_take(st, work, ask, put, reset, show_card, should_stop, stats)
@@ -1937,7 +1966,9 @@ def _goal_take(st: dict, work, ask, put, reset, show_card, should_stop, stats, l
     piece["theme"] = cur["theme"] or short(cur["goal"], 28)
     st["phase"] = "build"
     st["next_actor"] = "robo"          # 制作はいつも PC から（意見、または落ちた行の手直し）
-    piece["started_at"] = time.time()
+    now = time.time()
+    piece["started_at"] = now
+    piece["last_grew_at"] = now
     show_card(piece, "goal fixed. build starts", [])
     save_state(work, st)
     return "goal"

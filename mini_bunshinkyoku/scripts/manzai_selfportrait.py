@@ -263,7 +263,7 @@ class Yielder:
 
 def stream_yielding(url: str, model: str, system: str, user: str, max_tokens: int, timeout: float, stats: dict,
                     should_stop=lambda: False, gate: BrainGate | None = None, slot: int | None = None,
-                    grace: float = 1.5):
+                    grace: float = 1.5, max_lines: int | None = None):
     """書き終わった行を順に返す。漫才がそのモデルを使い始めたら即座に接続を切って待ち、
     空いたら続き（それまでの出力をプロンプトの後ろに付けて）から書かせる。
 
@@ -279,6 +279,7 @@ def stream_yielding(url: str, model: str, system: str, user: str, max_tokens: in
     emitted = 0        # text の何文字目まで行として出したか
     used = 0
     n_lines = 0
+    cap = MAX_LINES if max_lines is None else max_lines
     t0 = time.monotonic()
     gen_s = 0.0
     stats.update(yields=0, chunks=0, yield_wait_s=0.0)
@@ -335,7 +336,7 @@ def stream_yielding(url: str, model: str, system: str, user: str, max_tokens: in
                             yield line
                     if finished:
                         break
-                if should_stop() or n_lines >= MAX_LINES:
+                if should_stop() or n_lines >= cap:
                     finished = True
                     break
                 if y.must_yield():
@@ -348,7 +349,7 @@ def stream_yielding(url: str, model: str, system: str, user: str, max_tokens: in
         if finished or not yielded:
             break
     rest = strip_think_prefix(text[emitted:]).rstrip()
-    if rest.strip() and n_lines < MAX_LINES:
+    if rest.strip() and n_lines < cap:
         yield rest
     stats.setdefault("tokens", used)
     stats["gen_s"] = round(gen_s, 2)
