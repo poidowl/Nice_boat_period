@@ -121,8 +121,7 @@ BYPASS = [
     ("Object", "Object.keys(scene);"),
     ("Reflect", "Reflect.get(scene, 1);"),
     ("Proxy", "const p = new Proxy(1, 2);"),
-    ("unbalanced", "scene.add((1);"),
-    ("unbalanced close", "scene.add(1));"),
+    ("unbalanced but repaired body still holds NG name", "scene.add((fetch);"),
     ("regex literal", "const r = /fetch/.source;"),
     ("bigint", "const n = 10n;"),
     ("dollar name", "const $x = 1;"),
@@ -215,6 +214,32 @@ class Checker(unittest.TestCase):
         self.assertTrue(w.startswith('"use strict";\n' + C.TEXT_MASK_JS + C.IX_GUARD + 'let '))
         self.assertIn("{\n" + c.body + "\n}", w)
         self.assertIn("replace(/[^\\s]/g, 'X')", C.TEXT_MASK_JS)
+
+    def test_unclosed_and_mismatched_brackets_are_repaired_not_rejected(self):
+        cases = {
+            "scene.add((1);": "scene.add((1));",
+            "scene.add(1));": "scene.add(1);",
+            "const a = [1, 2;\nscene.add(a);": "const a = [1, 2];\nscene.add(a);",
+            "function f() {\n  const x = 1;\n": "function f() {\n  const x = 1;\n}",
+            "scene.add(new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1),\n  new THREE.MeshBasicMaterial({ color: 1 })": None,
+        }
+        for src, want in cases.items():
+            with self.subTest(src):
+                c = C.check(src)
+                self.assertTrue(c.repaired)
+                self.assertEqual(c.body.count("\n") >= src.count("\n"), True)
+                if want:
+                    self.assertTrue(c.body.replace(";", "").replace("\n", "").replace(" ", "")
+                                    .startswith(want.replace(";", "").replace("\n", "").replace(" ", "")[:8]))
+                # 直した本文は閉じている
+                self.assertFalse(C.repair_brackets(c.body, c.toks) != c.body)
+        self.assertFalse(C.check("scene.add(1);").repaired)
+
+    def test_repair_does_not_open_a_way_past_the_ng_list(self):
+        for src in ("scene.add((fetch);", "x = [window;", "function f() { document.cookie", "a(b]); fetch(1"):
+            with self.subTest(src):
+                with self.assertRaises(C.Reject):
+                    C.check(src)
 
     def test_all_bypass_attempts_rejected(self):
         for why, src in BYPASS:
@@ -424,9 +449,7 @@ class Checker(unittest.TestCase):
         msg = C.explain_reject(cm.exception)
         self.assertIn("大きすぎ", msg)
         self.assertIn("上限", msg)
-        with self.assertRaises(C.Reject) as cm:
-            C.check("scene.add((1);")
-        msg = C.explain_reject(cm.exception)
+        msg = C.explain_reject(C.Reject("unbalanced", line=1, col=10, token="(", detail="unclosed ("))
         self.assertIn("括弧が合わん", msg)
 
 

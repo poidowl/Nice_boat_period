@@ -1332,6 +1332,8 @@ def edit_code(old: str, mac: dict, salvage: bool = False) -> dict:
     else:
         summary = ", ".join(info["hunks"][:3]) + (" ..." if len(info["hunks"]) > 3 else "")
     summary = f"{summary} (+{n_add} -{info['removed']})"
+    if getattr(chk, "repaired", False):
+        summary += " brackets auto-closed"
     if dropped:
         summary += f" salvaged, {len(dropped)} lines left out"
     summary = ascii_line(summary, 72 if dropped else 56)

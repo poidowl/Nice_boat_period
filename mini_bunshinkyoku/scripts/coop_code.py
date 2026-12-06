@@ -311,6 +311,47 @@ def tokenize(code: str) -> list[tuple[str, str, int, int]]:
             raise Reject("too_many_tokens")
     return toks
 
+# ---- 括弧の自動修復（P 12/6: 閉じ忘れで弾かず、閉じて通す） -----------------------------------------------
+_CLOSE = {"(": ")", "[": "]", "{": "}"}
+_OPEN_OF = {")": "(", "]": "[", "}": "{"}
+
+
+def repair_brackets(body: str, toks: list) -> str:
+    """括弧の閉じ忘れ・閉じ違いを直した本文を返す（直す所がなければ同じ文字列）。
+    - 閉じ括弧が来たとき、手前に閉じていない別の開き括弧があれば、その分の閉じを先に足す。
+    - 対応する開き括弧が1つもない余計な閉じ括弧は消す。
+    - 最後まで閉じていない開き括弧は、最後に閉じを足す。
+    行数は変えない（足すのは最後の1行だけ）。直したあとの検査は、通常どおり全部かける。"""
+    stack: list[str] = []
+    edits: list[tuple[int, int, str]] = []        # (位置, 消す長さ, 入れる文字)
+    for kind, text, _line, pos in toks:
+        if kind != "p":
+            continue
+        if text in _CLOSE:
+            stack.append(text)
+        elif text in _OPEN_OF:
+            want = _OPEN_OF[text]
+            if stack and stack[-1] == want:
+                stack.pop()
+            elif want in stack:
+                ins = ""
+                while stack[-1] != want:
+                    ins += _CLOSE[stack.pop()]
+                stack.pop()
+                edits.append((pos, 0, ins))
+            else:
+                edits.append((pos, len(text), ""))
+    tail = "".join(_CLOSE[o] for o in reversed(stack))
+    if not edits and not tail:
+        return body
+    out = body
+    for pos, n, ins in sorted(edits, reverse=True):
+        out = out[:pos] + ins + out[pos + n:]
+    if tail:
+        out = out.rstrip() + "\n" + tail + ";"
+    return out
+
+
 # ---- 検査 ---------------------------------------------------------------------------------------------
 class Checked:
     def __init__(self, body: str, names: list[str], toks: list, guards: list[tuple[int, int]] | None = None):
@@ -318,6 +359,7 @@ class Checked:
         self.names = names        # ラッパーで let 宣言して閉じ込める自由な名前
         self.toks = toks
         self.guards = guards or []  # a[式] の [ と ] の位置（ページでは a[__ix(式)] にして整数だけ通す）
+        self.repaired = False       # 括弧の閉じ忘れ・閉じ違いを自動で直したか（P 12/6）
 
     def wrapped(self) -> str:
         return wrap(guard_index(self.body, self.guards), self.names)
@@ -361,6 +403,11 @@ def check(src: str) -> Checked:
     if nlines > MAX_LINES:
         raise Reject("too_many_lines", detail=f"{nlines} lines (limit {MAX_LINES}, {nlines - MAX_LINES} over)")
     toks = tokenize(body)
+    fixed = repair_brackets(body, toks)
+    repaired = fixed != body
+    if repaired:
+        body = fixed
+        toks = tokenize(body)
     names: list[str] = []
     seen: set[str] = set()
     # (開き括弧, 位置, 整数ガードが要る [ か, 行, トークン番号)
@@ -442,7 +489,9 @@ def check(src: str) -> Checked:
         op, start, need, start_line, start_k = stack[-1]
         raise Reject("unbalanced", line=start_line, col=_col(body, start), token=op,
                      detail=f"unclosed {op}")
-    return Checked(body, names, toks, guards)
+    chk = Checked(body, names, toks, guards)
+    chk.repaired = repaired
+    return chk
 
 
 # ---- 落ちた行だけ外して、通る部分を残す（P 12/6 7:02: 1行のNGで全部捨てるとゼロ行のまま止まる） --------------------

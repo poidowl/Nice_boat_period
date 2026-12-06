@@ -236,15 +236,16 @@ class Parsing(unittest.TestCase):
         self.assertIn("document", C.pc_user(p))
         self.assertFalse(p["turns"][-1]["fumble"])
 
-    def test_salvage_cuts_a_truncated_tail_to_a_passing_prefix(self):
+    def test_truncated_tail_is_auto_closed_not_cut(self):
         lines = ["const a = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshStandardMaterial({ color: 0xffffff }));",
                  "scene.add(a);", "const b = new THREE.Group();", "b.add(new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1),",
                  "  new THREE.MeshStandardMaterial({ color: 0x00ff00"]
         m = C.parse_mac(mac("c", lines, mode="CODE"), ["a"])
-        self.assertFalse(C.edit_code("", m)["ok"])
-        ed = C.edit_code("", m, salvage=True)
-        self.assertTrue(ed["ok"], ed)
-        self.assertEqual(ed["code"].split("\n")[-1], "const b = new THREE.Group();")
+        ed = C.edit_code("", m)
+        self.assertTrue(ed["ok"], ed)                       # 弾かず、括弧を閉じて通す（P 12/6）
+        self.assertIn("brackets auto-closed", ed["add"][0])
+        self.assertIn("color: 0x00ff00", ed["code"])
+        self.assertEqual(ed["code"].split("\n")[-1], "})));")
         cc.check(ed["code"])
 
     def test_salvage_fails_when_nothing_passes_or_nothing_new(self):
