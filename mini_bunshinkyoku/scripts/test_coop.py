@@ -371,15 +371,27 @@ class Rules(unittest.TestCase):
         self.assertIn(f"up to {C.MAC_EDIT_LINES} lines", sys)
         self.assertNotIn("about 150", sys)
 
-    def test_identical_reject_is_dropped_on_the_second_try(self):
+    def test_identical_reject_is_never_dropped(self):
+        # P 12/6 12:12: 同じ落ちでも pending を捨てない（二重には足さない）
         p = self.piece("const a = 1;")
         rows = [{"no": None, "text": "// const ember = new THREE.Float32Array(12);"},
                 {"no": None, "text": "// NG(unbalanced@117): 括弧が合わん"},
                 {"no": 1, "text": "const a = 1;"}]
         C.append_feedback(p, rows, "unbalanced@117")
-        self.assertTrue(C.has_pending(p))
         C.append_feedback(p, rows, "unbalanced@117")
-        self.assertFalse(C.has_pending(p))
+        self.assertTrue(C.has_pending(p))
+        groups = C.pending_groups(p)
+        self.assertEqual(sum(len(t) for _, t in groups), 2)
+
+    def test_fix_batch_keeps_everything(self):
+        groups = [(1, [f"// l{i}" for i in range(50)]), (3, [f"// m{i}" for i in range(50)])]
+        shown, rest = C.fix_batch(groups)
+        self.assertEqual(rest, [])
+        self.assertEqual(shown, groups)
+        shown, rest = C.fix_batch(groups, max_chars=200)
+        flat = [t for _, ts in shown + rest for t in ts]
+        self.assertEqual(flat, [t for _, ts in groups for t in ts])
+        self.assertTrue(shown and rest)
 
     def test_complete_is_blocked_when_code_is_below_the_line_target(self):
         p = self.piece("const a = 1;\nconst b = 2;")
@@ -1015,7 +1027,7 @@ class Card(unittest.TestCase):
         self.assertNotIn("URLは使えん", C.pc_user(p))
         self.assertNotIn("waiting for PC to fix", C.mac_user(p, {"missing": ["x"], "pick": 1, "pick_text": "x"}))
 
-    def test_pending_rejected_lines_are_capped_and_skip_no_edit(self):
+    def test_pending_rejected_lines_are_all_kept_and_skip_no_edit(self):
         p = C.new_piece("maru3")
         p.update(goal="g", done_when="d", lines=40, code="const a = 1;")
         for i in range(12):
@@ -1024,15 +1036,46 @@ class Card(unittest.TestCase):
                     {"no": 1, "text": "const a = 1;"}]
             C.append_feedback(p, rows, "string_url")
         comments = [r for r in (p.get("feedback") or []) if r.get("no") is None]
-        self.assertEqual(len(comments), C.PENDING_FB_LINES)
+        self.assertEqual(len(comments), 24)
         self.assertTrue(any("x11" in (r.get("text") or "") for r in comments))
-        self.assertFalse(any("x0" in (r.get("text") or "") for r in comments))
+        self.assertTrue(any("x0 " in (r.get("text") or "") for r in comments))
         before = list(comments)
         C.append_feedback(p, [{"no": None, "text": "// 何も変わらんかった"}], "no_edit")
         after = [r for r in (p.get("feedback") or []) if r.get("no") is None]
         self.assertEqual([r["text"] for r in after], [r["text"] for r in before])
 
-    def test_pc_fix_prompt_fits_its_4k_slot_with_the_biggest_code(self):
+    def test_pc_gets_all_108_rejected_lines_in_one_fix_turn(self):
+        p = C.new_piece("maru3")
+        p.update(goal="g", done_when="d", lines=40, code="const a = 1;")
+        rows = [{"no": None, "text": f"// const w{i} = {i};"} for i in range(108)] + [{"no": 1, "text": "const a = 1;"}]
+        C.append_feedback(p, rows, "unbalanced@9")
+        u = C.pc_fix_user(p)
+        for i in (0, 17, 18, 50, 107):
+            self.assertIn(f"const w{i} = {i};", u)
+        self.assertNotIn("wait for the next fix turn", u)
+        C.apply_pc_outcome(p, {"code": "const a = 1;\nconst b = 2;", "fumble": False})
+        self.assertFalse(C.has_pending(p))
+
+    def test_oversized_pending_goes_to_pc_over_several_turns_without_loss(self):
+        p = C.new_piece("maru3")
+        p.update(goal="g", done_when="d", lines=40, code="const a = 1;")
+        n = 2000
+        rows = [{"no": None, "text": f"// const w{i:04d} = {'x' * 40};"} for i in range(n)] + [{"no": 1, "text": "const a = 1;"}]
+        C.append_feedback(p, rows, "unbalanced@9")
+        self.assertIn("wait for the next fix turn", C.pc_fix_user(p))
+        seen = 0
+        for _ in range(10):
+            if not C.has_pending(p):
+                break
+            shown, rest = C.fix_batch(C.pending_groups(p))
+            seen += sum(len(t) for _, t in shown)
+            pc = {"code": p["code"] + "\n// ok", "fumble": False}
+            C.apply_pc_outcome(p, pc)
+            C.apply_pc_outcome(p, pc)        # 二重に呼ばれても残りを減らさない
+        self.assertEqual(seen, n)
+        self.assertFalse(C.has_pending(p))
+
+    def test_pc_fix_prompt_fits_its_16k_slot_with_the_biggest_code(self):
         code = Context().big_code()
         p = C.new_piece("maru3")
         p.update(goal="A city of many boxes", done_when="at least forty boxes in rows and a moving light",
@@ -1042,7 +1085,7 @@ class Card(unittest.TestCase):
                 + [{"no": 1, "text": "const mat = 1;"}])
         C.append_feedback(p, rows, "string_url")
         size = len(C.pc_fix_system()) + len(C.pc_fix_user(p, "NOTE: in the browser this code did NOT run: x. Fix that first."))
-        self.assertLess(size / 3 + C.PC_FIX_TOKENS, 3500, size)
+        self.assertLess(size / 3 + C.PC_FIX_TOKENS, 16000, size)
         self.assertIn("(... lines omitted ...)", C.pc_fix_user(p))
         self.assertIn("https://example.com/9.png", C.pc_fix_user(p))
         self.assertIn("NAMES:", C.pc_fix_user(p))

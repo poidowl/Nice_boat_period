@@ -59,13 +59,12 @@ STALL_SECS = 7 * 60         # 空でない行が増えてからこの秒数増�
 MAC_EDIT_LINES = 128        # プロンプトで Mac に書くよう言う、1回の変更の行数（P 12/6 10:39）
 COOP_STREAM_LINES = 135     # coop の生成を切る空でない行の数（COMMENT / AGREE / PICK / EDIT を含む。自画像の 120 とは別）
 MAX_FUMBLES_WHEN_LINES_MET = 3  # 行の目標を満たしたあと、連続でこの回数落ちたら完成
-MAX_IDENTICAL_REJECTS = 2   # 同じ落ち理由がこの回数になったら、その pending を外す
 TURNS_PER_TAKE = 1          # 1回（take）= 1サイクル（PC の意見または手直し、続けて Mac の新しいコード）
 GOAL_CALLS = 3              # ゴール決めのやりとりの最大回数
 GOAL_TOKENS = 320
 PC_TOKENS = 100             # PC は短く（なじり＋足りんもの＋提案）
-PC_FIX_TOKENS = 800         # 落ちた行の手直し（最大約 20 行と前後数行）。PC の 16K 枠に収める
-PENDING_FB_LINES = 20       # 手直し待ちのコメント行の上限（古いものから落とす）
+PC_FIX_TOKENS = 6000        # 落ちた行の手直し。落ちた行は全部渡して全部直させる（PC は 1枠 16K。プロンプトは FIX_PROMPT_CHARS まで）
+FIX_PROMPT_CHARS = 20000     # PC の手直しに1回で渡す、落ちた行の文字数の目安（約 7K トークン）。超えた分だけ次の手直しの番に回す（捨てない）
 MAC_TOKENS = 4000           # Mac は返事＋差分。全文プロンプトは 64K に収める（MAX_BYTES 30000）
 TURN_TOKENS = MAC_TOKENS    # Subject.max_tokens など互換
 ADD_MAX_LINES = cc.MAX_LINES
@@ -839,7 +838,7 @@ _FB_FIX_NOTE = ("YOUR JOB THIS TURN: fix the lines starting with // so they pass
 _FB_MAC_NOTE = ("Some earlier lines were rejected and are waiting for PC to fix; they are not in CODE now. "
                 "Do not retry them. Write new code toward the GOAL.")
 
-_SKIP_PENDING_REASONS = {"no_edit", "too_long"}
+_SKIP_PENDING_REASONS = {"no_edit"}   # 何も書いてない編集だけ。落ちた行は全部残す
 _FIX_WINDOW = 5   # PC に渡す、落ちた行の前後のライブ行数
 _IDENT = re.compile(r"\b(?:const|let|var|function)\s+([A-Za-z_][A-Za-z0-9_]*)")
 
@@ -897,21 +896,30 @@ def _rebuild_feedback(code: str, groups: list[tuple[int, list[str]]]) -> list[di
     return out
 
 
-def _cap_groups(groups: list[tuple[int, list[str]]], cap: int = PENDING_FB_LINES) -> list[tuple[int, list[str]]]:
-    total = sum(len(t) for _, t in groups)
-    if total <= cap:
-        return groups
-    drop = total - cap
-    out: list[tuple[int, list[str]]] = []
+def fix_batch(groups: list[tuple[int, list[str]]], max_chars: int = FIX_PROMPT_CHARS
+              ) -> tuple[list[tuple[int, list[str]]], list[tuple[int, list[str]]]]:
+    """落ちた行を、先のほうから PC に1回で渡す分と、次の番に回す分に分ける。何も捨てない。
+    普通は全部が1回で入る。max_chars を超えるときだけ、グループの途中でも切って残りを次に回す（最低1行は渡す）。"""
+    shown: list[tuple[int, list[str]]] = []
+    rest: list[tuple[int, list[str]]] = []
+    used = 0
+    full = False
     for after, texts in groups:
-        if drop >= len(texts):
-            drop -= len(texts)
+        if full:
+            rest.append((after, list(texts)))
             continue
-        if drop:
-            texts = texts[drop:]
-            drop = 0
-        out.append((after, texts))
-    return out
+        take: list[str] = []
+        for i, t in enumerate(texts):
+            n = len(t) + 1
+            if used + n > max_chars and (used > 0 or take):
+                full = True
+                rest.append((after, list(texts[i:])))
+                break
+            take.append(t)
+            used += n
+        if take:
+            shown.append((after, take))
+    return shown, rest
 
 
 def _usable_new_comments(rows: list | None, reason: str) -> list[tuple[int, list[str]]]:
@@ -949,54 +957,35 @@ def _reject_texts(extra) -> list[str]:
     return out
 
 
-def reject_key(reason: str, extra=None) -> str:
-    """同じ落ちを数えるキー。理由と落ちたコメントの中身。同じ理由でも中身が違えば別件。"""
-    body = "\n".join(_reject_texts(extra))[:240]
-    r = (reason or "").strip()
-    if r and body:
-        return r + "\n" + body
-    return r or body
-
-
-def drop_repeated_pending(piece: dict, reason: str, extra=None) -> bool:
-    """同じ落ちが MAX_IDENTICAL_REJECTS 回目なら、その pending を外して True。"""
-    texts = _reject_texts(extra)
-    key = reject_key(reason, texts)
-    if not key:
-        return False
-    counts = piece.setdefault("reject_counts", {})
-    counts[key] = int(counts.get(key) or 0) + 1
-    if counts[key] < MAX_IDENTICAL_REJECTS:
-        return False
-    sig = set(texts)
-    kept = []
-    for after, ts in pending_groups(piece):
-        if sig and any(t in sig for t in ts):
-            continue
-        kept.append((after, ts))
-    if kept:
-        piece["feedback"] = _rebuild_feedback(piece.get("code") or "", kept)
-    else:
-        piece.pop("feedback", None)
-    return True
-
-
 def append_feedback(piece: dict, rows, reason: str = "") -> None:
-    """新しい落ちた行を pending に足す。直るまで残し、PENDING_FB_LINES を超えたら古い行から落とす。
-    同じ落ちが MAX_IDENTICAL_REJECTS 回目なら足さず、その pending を外す。"""
+    """新しい落ちた行を pending に全部足す（// のまま）。直るまで残す。件数の上限はなく、同じ落ちでも捨てない。
+    すでに全く同じ塊が pending にあるときだけ、二重に足さない（中身は残っている）。"""
     extra = _usable_new_comments(rows or [], reason)
     if not extra:
         return
-    if drop_repeated_pending(piece, reason, extra):
+    have = pending_groups(piece)
+    seen = {tuple(t) for _, t in have}
+    fresh = [(a, t) for a, t in extra if tuple(t) not in seen]
+    if not fresh:
         return
-    piece["feedback"] = _rebuild_feedback(piece.get("code") or "", _cap_groups(pending_groups(piece) + extra))
+    piece["feedback"] = _rebuild_feedback(piece.get("code") or "", have + fresh)
 
 
 def apply_pc_outcome(piece: dict, pc: dict) -> None:
-    """PC の手直し結果を作品に入れる。通ったら pending を消す。落ちたら pending に足す。"""
+    """PC の手直し結果を作品に入れる。通ったら PC に渡した分の pending を外す。落ちたら pending に足す。
+    1回だけ効く（play_coop が先に入れたあと、apply_cycle が同じ結果をもう一度渡しても、残りの pending を減らさない）。"""
+    if pc.get("applied"):
+        return
+    pc["applied"] = True
     if pc.get("code"):
+        _shown, rest = fix_batch(pending_groups(piece))   # PC に渡した分だけ外す。1回に入りきらなかった分は残す
         piece["code"] = pc["code"]
-        piece.pop("feedback", None)
+        if rest:
+            piece["feedback"] = _rebuild_feedback(piece["code"], rest)
+        else:
+            piece.pop("feedback", None)
+        if pc.get("salvage_feedback"):                    # PC の直しの中で、また落ちた行も // で残す
+            append_feedback(piece, pc["salvage_feedback"], "salvaged")
         return
     if pc.get("feedback") is not None:
         append_feedback(piece, pc["feedback"], pc.get("reason") or "")
@@ -1024,7 +1013,7 @@ def _names_line(code: str) -> str:
 
 def _format_fix_code(piece: dict) -> str:
     """PC の手直し用。行番号つき。落ちた行とその前後 _FIX_WINDOW 行だけ（通った本文は渡さない）。"""
-    groups = pending_groups(piece)
+    groups, rest = fix_batch(pending_groups(piece))
     rows = _rebuild_feedback(piece.get("code") or "", groups)
     live_nos = [r.get("no") for r in rows if r.get("no") is not None]
     n_live = len(live_nos)
@@ -1052,6 +1041,9 @@ def _format_fix_code(piece: dict) -> str:
             out.append(f"{int(no):3d}| {text}")
     if omitted:
         out.append("     (... lines omitted ...)")
+    n_rest = sum(len(t) for _, t in rest)
+    if n_rest:
+        out.append(f"     (... {n_rest} more rejected lines wait for the next fix turn ...)")
     return "\n".join(out)
 
 
@@ -1327,7 +1319,7 @@ def edit_code(old: str, mac: dict, salvage: bool = False) -> dict:
             return _fail(re.sub(r"[^A-Za-z0-9_:.@-]", "", str(e))[:48] or "rejected", e)
         chk, dropped = got
         why = cc.explain_reject(e)
-        texts = [cc.as_comment(t) for _, t in dropped[:PENDING_FB_LINES - 2]]
+        texts = [cc.as_comment(t) for _, t in dropped]      # 外した行は全部 // で残す
         body_lines = chk.body.split("\n")
         fb = _rebuild_feedback(chk.body, [(len(body_lines), texts + [cc.as_comment(why)])])
     gone = {t for _, t in dropped}
@@ -1441,9 +1433,6 @@ def apply_cycle(piece: dict, pc: dict, mac: dict) -> str | None:
             append_feedback(piece, mac["salvage_feedback"], "salvaged")
     elif mac.get("fumble") and mac.get("feedback") is not None:
         append_feedback(piece, mac["feedback"], mac.get("reason") or "")
-    elif pc.get("fumble") and pc.get("feedback") is None:
-        drop_repeated_pending(piece, (pc.get("reason") or "").strip() or "pc_fumble",
-                              list(piece.get("feedback") or []))
     note_growth(piece, before, code_line_count(piece.get("code") or ""))
     done = pc_none and lines_met(piece)
     fumble = bool((pc.get("fumble") or mac.get("fumble")) and not done)
@@ -1792,11 +1781,12 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
 
                     ask("robo", pc_fix_system(), pc_fix_user(piece, note), PC_FIX_TOKENS, route_pc_fix)
                     pc_res = pc_p.result()
-                    ed = edit_code(piece.get("code") or "", pc_res)
+                    ed = edit_code(piece.get("code") or "", pc_res, salvage=True)
                     desk(ed["code"] if ed["ok"] else piece.get("code") or "",
                          (piece.get("code") or "") if ed["ok"] else None)
                     if ed["ok"]:
-                        pc_res.update(code=ed["code"], add=ed["add"], fumble=False)
+                        pc_res.update(code=ed["code"], add=ed["add"], fumble=False,
+                                      salvage_feedback=ed.get("feedback"))
                         put("# EDIT: " + ed["summary"])
                     else:
                         pc_res.update(code=None, add=[], fumble=True, reason=ed["reason"],
@@ -1805,6 +1795,7 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                             else "!! edit rejected: " + ed["reason"] + " (the picture stays)")
                     apply_pc_outcome(piece, pc_res)
                     pc_res.pop("feedback", None)
+                    pc_res.pop("salvage_feedback", None)
                     status = f"cycle {n}/{MAX_TURNS} PC " + ("fixed" if not pc_res["fumble"] else "fix fumbled")
                     marks = []
                     show_card(piece, status, marks)
