@@ -87,10 +87,20 @@ impl LocalRtmpRelay {
     }
 
     pub fn shutdown(mut self) {
+        self.stop_inner();
+    }
+
+    fn stop_inner(&mut self) {
         self.stop_flag.store(true, Ordering::Relaxed);
         if let Some(h) = self.worker.take() {
             let _ = h.join();
         }
+    }
+}
+
+impl Drop for LocalRtmpRelay {
+    fn drop(&mut self) {
+        self.stop_inner();
     }
 }
 
