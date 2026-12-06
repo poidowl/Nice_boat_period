@@ -211,19 +211,19 @@ class Parsing(unittest.TestCase):
         self.assertEqual(C.edit_code(base, C.parse_mac("COMMENT: c", ["a"]))["reason"], "no_edit")
 
     def test_salvage_keeps_passing_lines_when_one_line_is_ng(self):
-        # P 12/6 7:02: 1行（document）のNGで追加ぜんぶ捨てると、作品がゼロ行のまま止まる
+        # P 12/6 7:02: 1行（window）のNGで追加ぜんぶ捨てると、作品がゼロ行のまま止まる
         lines = ["const sand = new THREE.Mesh(new THREE.PlaneGeometry(10, 10), new THREE.MeshStandardMaterial({ color: 0xd2b48c }));",
                  "sand.rotation.x = -Math.PI / 2;", "scene.add(sand);",
-                 "const c = document.createElement('canvas');", "c.width = 64;",
+                 "const c = window.makeCanvas();", "c.width = 64;",
                  "const rock = new THREE.Mesh(new THREE.SphereGeometry(0.5, 8, 6), new THREE.MeshStandardMaterial({ color: 0x666666 }));",
                  "scene.add(rock);"]
         m = C.parse_mac(mac("c", lines, mode="CODE"), ["a"])
         self.assertFalse(C.edit_code("", m)["ok"], "salvage is off by default")
         ed = C.edit_code("", m, salvage=True)
         self.assertTrue(ed["ok"], ed)
-        self.assertNotIn("document", ed["code"])
+        self.assertNotIn("window", ed["code"])
         self.assertIn("scene.add(rock);", ed["code"])
-        self.assertEqual(ed["salvaged"], ["const c = document.createElement('canvas');", "c.width = 64;"],
+        self.assertEqual(ed["salvaged"], ["const c = window.makeCanvas();", "c.width = 64;"],
                          "lines that use the dropped name go too")
         self.assertIn("salvaged", ed["summary"])
         cc.check(ed["code"])
@@ -233,7 +233,7 @@ class Parsing(unittest.TestCase):
         C.apply_cycle(p, {"jab": "", "missing": [], "none": False, "fumble": False}, mac_res)
         self.assertEqual(C.code_line_count(p["code"]), 5)
         self.assertTrue(C.has_pending(p))
-        self.assertIn("document", C.pc_user(p))
+        self.assertIn("window", C.pc_user(p))
         self.assertFalse(p["turns"][-1]["fumble"])
 
     def test_truncated_tail_is_auto_closed_not_cut(self):
@@ -249,17 +249,17 @@ class Parsing(unittest.TestCase):
         cc.check(ed["code"])
 
     def test_salvage_fails_when_nothing_passes_or_nothing_new(self):
-        m = C.parse_mac(mac("c", ["const c = document.body;"], mode="CODE"), ["a"])
+        m = C.parse_mac(mac("c", ["const c = window.body;"], mode="CODE"), ["a"])
         self.assertFalse(C.edit_code("", m, salvage=True)["ok"])
         base = cc.check("const a = 1;\nscene.add(a);").body
-        m = C.parse_mac(mac("c", ["@@ insert after 2", "const c = document.body;"]), ["a"])
+        m = C.parse_mac(mac("c", ["@@ insert after 2", "const c = window.body;"]), ["a"])
         self.assertFalse(C.edit_code(base, m, salvage=True)["ok"], "salvaged code equals the live code: no progress")
 
     def test_empty_piece_still_closes_on_the_time_cap(self):
         p = C.new_piece("maru3")
         p.update(goal="g", done_when="d", lines=40, started_at=time.time() - C.STALL_SECS - 1)
         out = C.apply_cycle(p, {"jab": "", "missing": [], "none": False, "fumble": False},
-                            {"fumble": True, "reason": "ng_text:document@3", "feedback": [], "add": []})
+                            {"fumble": True, "reason": "ng:window@3", "feedback": [], "add": []})
         self.assertEqual(out, "complete")
         self.assertEqual(p["close_why"], "time")
 

@@ -51,7 +51,7 @@ MAX_LINES = 800       # 280 -> 800
 MAX_TOKENS = 26000    # 6500 -> 26000（MAX_BYTES に合わせて。字句の数。LLM のトークンではない）
 MODULE_REL = ("browser_src", "coop_module.js")
 STATUS_REL = ("browser_src", "module_status.json")
-HOST_PARAMS = ("THREE", "scene", "camera", "Math")
+HOST_PARAMS = ("THREE", "scene", "camera", "Math", "document")   # document はページが渡す作り物（createElement("canvas") だけ。P 12/6）
 
 # ---- 絵の数え上げ用（summary_ja / summary_en。転写の許可リストではない） ----------------------------------
 GEOMETRIES = ("BoxGeometry", "SphereGeometry", "PlaneGeometry", "CylinderGeometry", "ConeGeometry", "TorusGeometry",
@@ -78,9 +78,8 @@ NG_TEXT = frozenset((
     "TextSprite", "SpriteText", "FontLoader", "Font", "FontFace", "fonts", "TTFLoader", "generateShapes",
     "CSS2DRenderer", "CSS3DRenderer", "CSS2DObject", "CSS3DObject", "CSS3DSprite",
     "HTMLMesh",  # HTML（文字を含む）を絵に乗せる
-    # (c) DOM を作る・文字を DOM に書く（絵の文字と同じ口、ページへも届く）
-    "document", "createElement", "createElementNS", "innerHTML", "outerHTML", "textContent",
-    "innerText", "outerText", "insertAdjacentHTML", "insertAdjacentText", "insertAdjacentElement",
+    # document / createElement / textContent などは外した（P 12/6）。document はページが渡す作り物で、
+    # createElement("canvas") 以外は何もできない。本物の document・body・要素へは届かない。
     # (a) URL を取りに行くローダー（ファイルは置けず文字列も色だけだが、ローダー自体が外への口）
     "TextureLoader", "ImageLoader", "ImageBitmapLoader", "FileLoader", "ObjectLoader",
     "CubeTextureLoader", "DataTextureLoader", "SVGLoader", "Loader", "LoadingManager",
@@ -102,7 +101,7 @@ NG_ESCAPE = frozenset((
     "fromCharCode", "fromCodePoint", "atob", "btoa", "unescape", "escape",
     "decodeURI", "decodeURIComponent", "encodeURI", "encodeURIComponent",
     # (c) ページ・ブラウザへの脱出
-    "window", "Window", "document", "Document", "globalThis", "self", "opener", "frames",
+    "window", "Window", "Document", "globalThis", "self", "opener", "frames",
     "frameElement", "location", "history", "navigator", "postMessage",
     "localStorage", "sessionStorage", "indexedDB", "cookie",
     "constructor", "__proto__", "prototype", "__defineGetter__", "__defineSetter__",
@@ -458,12 +457,19 @@ def check(src: str) -> Checked:
         ng = _ng(text)
         if ng:
             raise Reject(ng, line=line, col=col, token=text)
+        if text == "document" and prev[1] != ".":
+            # document はページが渡す作り物。document.createElement("canvas") の形だけ通す（他は実行時に何も無い）
+            t2 = toks[k + 2] if k + 2 < len(toks) else ("", "", 0, 0)
+            t3 = toks[k + 3] if k + 3 < len(toks) else ("", "", 0, 0)
+            if not (nxt[1] == "." and t2[1] in ("createElement", "createElementNS") and t3[1] == "("):
+                raise Reject("ng:document", line=line, col=col, token=text,
+                             detail="document is only for document.createElement('canvas')")
         if text in REJECT_KEYWORDS:
             raise Reject("keyword:" + text, line=line, col=col, token=text)
         if prev[1] == ".":
             # NG の名前は上で弾いた。ここまで来た `.名前` / `THREE.名前` / `Math.名前` は通す
             base = toks[k - 2][1] if k >= 2 else ""
-            if base in ("THREE", "Math") and nxt[1] in ASSIGN_OPS:
+            if base in ("THREE", "Math", "document") and nxt[1] in ASSIGN_OPS:
                 raise Reject("assign_host", line=line, col=col, token=text)
             continue
         if nxt[1] == ":" and prev[1] in ("{", ","):      # オブジェクトの key
@@ -476,7 +482,7 @@ def check(src: str) -> Checked:
                 raise Reject("new_not_name", line=line, col=col, token=nxt[1] or "")
             continue
         if text in host_like:
-            if text in ("THREE", "Math", "scene", "camera") or text in SAFE_BUILTINS:
+            if text in ("THREE", "Math", "scene", "camera", "document") or text in SAFE_BUILTINS:
                 if nxt[1] in ASSIGN_OPS:
                     raise Reject("assign_host", line=line, col=col, token=text)
             continue

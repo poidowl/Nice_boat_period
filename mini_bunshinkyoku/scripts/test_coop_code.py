@@ -44,12 +44,11 @@ BYPASS = [
     ("CSS2DRenderer", "const r = new THREE.CSS2DRenderer();"),
     ("CSS3DObject", "const o = new THREE.CSS3DObject(1);"),
     ("CSS2DObject bare", "const o = CSS2DObject;"),
-    ("document", "document.body;"),
-    ("createElement", "const e = x.createElement(1);"),
-    ("innerHTML", "x.innerHTML = 1;"),
-    ("textContent", "x.textContent = 1;"),
-    ("innerText", "x.innerText = 1;"),
-    ("insertAdjacentHTML", "x.insertAdjacentHTML(1, 2);"),
+    ("document except createElement", "document.body;"),
+    ("document alias", "const d = document;"),
+    ("document.createElement is called, not just named", "const e = document.createElement;"),
+    ("document assigned", "document = 1;"),
+    ("document member assigned", "document.createElement = f;"),
     ("TextureLoader", "const l = new THREE.TextureLoader();"),
     ("ImageLoader", "const l = new THREE.ImageLoader();"),
     ("any Loader", "const l = new THREE.ObjectLoader();"),
@@ -189,6 +188,10 @@ HARMLESS = [
     ("mesh events", "g.addEventListener(1, f);\ng.removeEventListener(1, f);"),
     ("Path2D and canvas name", "const p = new Path2D();\nconst canvas = new OffscreenCanvas(4, 4);"),
     ("Lensflare", "scene.add(new THREE.Lensflare());"),
+    # P 12/6: document は createElement('canvas') だけ。要素の文字の口は、ページが作り物の document しか渡さないので塞がっている
+    ("document.createElement canvas", "const c = document.createElement('canvas');\nc.width = 64;\nc.height = 64;\nconst g = c.getContext('2d');\ng.fillRect(0, 0, 8, 8);\nconst t = new THREE.CanvasTexture(c);"),
+    ("document.createElementNS", "const c = document.createElementNS('x', 'canvas');"),
+    ("innerHTML / textContent names are not NG now", "const o = { innerText: 1, textContent: 2 };\no.innerHTML = 3;"),
     # P 12/5 20:25: ふつうの文字列、typed array、添字、top、group キーは通す
     ("string key via THREE (Mesh is not NG)", "const f = THREE['Mesh'];"),
     ("ordinary strings: color, name, linear", "const m = new THREE.MeshStandardMaterial({ color: '#ff8800', name: 'hull', blending: 'linear' });"),
@@ -345,6 +348,13 @@ class Checker(unittest.TestCase):
         self.assertIn("CanvasRenderingContext2D", C.TEXT_MASK_JS)
         self.assertIn("OffscreenCanvasRenderingContext2D", C.TEXT_MASK_JS)
 
+    def test_page_hands_model_code_a_canvas_only_document(self):
+        html = (Path(__file__).resolve().parent.parent / "assets" / "browser_src" / "index.html").read_text()
+        self.assertIn('new Function("THREE", "scene", "camera", "Math", "document", src)', html)
+        self.assertIn("fn(SAFE_THREE, root, camera, SAFE_MATH, SAFE_DOC)", html)
+        self.assertIn('throw new TypeError("only canvas")', html)
+        self.assertEqual(C.HOST_PARAMS, ("THREE", "scene", "camera", "Math", "document"))
+
     def test_no_allow_list_left(self):
         for name in ("THREE_MEMBERS", "MATH_MEMBERS", "PROPS", "ALLOWED_KEYWORDS"):
             self.assertFalse(hasattr(C, name), name)
@@ -355,7 +365,7 @@ class Checker(unittest.TestCase):
                 C.check(src)
 
     def test_ng_list_still_covers_what_was_ng_before(self):
-        for n in ("TextGeometry", "FontLoader", "CSS2DRenderer", "document",
+        for n in ("TextGeometry", "FontLoader", "CSS2DRenderer",
                   "TextureLoader", "fetch", "XMLHttpRequest", "WebSocket", "EventSource",
                   "import", "importScripts", "Worker", "eval", "Function", "constructor", "__proto__", "prototype",
                   "setTimeout", "setInterval", "window", "globalThis", "localStorage", "cookie", "WebGLRenderer", "Number", "TypeError",

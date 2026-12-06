@@ -369,7 +369,7 @@
   var BUILD_MS = 200, UPDATE_MS = 8, SLOW_FRAMES = 30;
   // NG list (P 12/5 19:25: only dangerous names; deny-list, not allow-list). Same names / patterns as scripts/coop_code.py (NG_NAMES, NG_PATTERN_SRC*);
   // test_coop_code.test_page_deny_list_matches_checker keeps the two in step. Everything else in THREE / Math is copied.
-  var NG_NAMES = ["AsyncFunction", "AsyncGeneratorFunction", "BroadcastChannel", "CSS2DObject", "CSS2DRenderer", "CSS3DObject", "CSS3DRenderer", "CSS3DSprite", "Cache", "CubeTextureLoader", "DataTextureLoader", "DefaultLoadingManager", "Document", "EventSource", "FileLoader", "Font", "FontFace", "FontLoader", "Function", "GeneratorFunction", "HTMLMesh", "ImageBitmapLoader", "ImageLoader", "ImageUtils", "Loader", "LoadingManager", "Number", "Object", "ObjectLoader", "Proxy", "RTCDataChannel", "RTCPeerConnection", "Reflect", "SVGLoader", "SVGObject", "SVGRenderer", "ServiceWorker", "ServiceWorkerRegistration", "SharedWorker", "SpriteText", "TTFLoader", "Text", "TextBufferGeometry", "TextGeometry", "TextMesh", "TextSprite", "TextureLoader", "TypeError", "WebAssembly", "WebGLRenderer", "WebSocket", "WebSocketStream", "WebTransport", "Window", "Worker", "XMLHttpRequest", "__defineGetter__", "__defineSetter__", "__ix", "__lookupGetter__", "__noSuchMethod__", "__proto__", "apply", "atob", "bind", "btoa", "caches", "call", "callee", "caller", "cancelAnimationFrame", "chrome", "constructor", "contentDocument", "contentWindow", "cookie", "createElement", "createElementNS", "decodeURI", "decodeURIComponent", "defaultView", "defineProperty", "document", "documentElement", "domElement", "encodeURI", "encodeURIComponent", "escape", "eval", "execScript", "fetch", "fetchLater", "fonts", "frameElement", "frames", "fromCharCode", "fromCodePoint", "generateShapes", "getOwnPropertyDescriptor", "getOwnPropertyDescriptors", "getOwnPropertyNames", "getOwnPropertySymbols", "getPrototypeOf", "getRootNode", "globalThis", "history", "import", "importScripts", "indexedDB", "innerHTML", "innerText", "insertAdjacentElement", "insertAdjacentHTML", "insertAdjacentText", "localStorage", "location", "navigator", "opener", "outerHTML", "outerText", "ownerDocument", "parentElement", "parentNode", "postMessage", "prototype", "queueMicrotask", "requestAnimationFrame", "requestIdleCallback", "self", "sendBeacon", "sessionStorage", "setImmediate", "setInterval", "setPrototypeOf", "setTimeout", "srcdoc", "textContent", "toString", "unescape", "valueOf", "window"];
+  var NG_NAMES = ["AsyncFunction", "AsyncGeneratorFunction", "BroadcastChannel", "CSS2DObject", "CSS2DRenderer", "CSS3DObject", "CSS3DRenderer", "CSS3DSprite", "Cache", "CubeTextureLoader", "DataTextureLoader", "DefaultLoadingManager", "Document", "EventSource", "FileLoader", "Font", "FontFace", "FontLoader", "Function", "GeneratorFunction", "HTMLMesh", "ImageBitmapLoader", "ImageLoader", "ImageUtils", "Loader", "LoadingManager", "Number", "Object", "ObjectLoader", "Proxy", "RTCDataChannel", "RTCPeerConnection", "Reflect", "SVGLoader", "SVGObject", "SVGRenderer", "ServiceWorker", "ServiceWorkerRegistration", "SharedWorker", "SpriteText", "TTFLoader", "Text", "TextBufferGeometry", "TextGeometry", "TextMesh", "TextSprite", "TextureLoader", "TypeError", "WebAssembly", "WebGLRenderer", "WebSocket", "WebSocketStream", "WebTransport", "Window", "Worker", "XMLHttpRequest", "__defineGetter__", "__defineSetter__", "__ix", "__lookupGetter__", "__noSuchMethod__", "__proto__", "apply", "atob", "bind", "btoa", "caches", "call", "callee", "caller", "cancelAnimationFrame", "chrome", "constructor", "contentDocument", "contentWindow", "cookie", "decodeURI", "decodeURIComponent", "defaultView", "defineProperty", "documentElement", "domElement", "encodeURI", "encodeURIComponent", "escape", "eval", "execScript", "fetch", "fetchLater", "fonts", "frameElement", "frames", "fromCharCode", "fromCodePoint", "generateShapes", "getOwnPropertyDescriptor", "getOwnPropertyDescriptors", "getOwnPropertyNames", "getOwnPropertySymbols", "getPrototypeOf", "getRootNode", "globalThis", "history", "import", "importScripts", "indexedDB", "localStorage", "location", "navigator", "opener", "ownerDocument", "parentElement", "parentNode", "postMessage", "prototype", "queueMicrotask", "requestAnimationFrame", "requestIdleCallback", "self", "sendBeacon", "sessionStorage", "setImmediate", "setInterval", "setPrototypeOf", "setTimeout", "srcdoc", "toString", "unescape", "valueOf", "window"];
   var NG_PATTERN_SRC = ["Loader$", "^CSS\\d?D?", "^__", "^Text[A-Z]", "[Ff]ont", "^RTC", "^(Async|Generator|AsyncGenerator)?Function$", "^SVG"];
   var NG_PATTERN_SRC_I = [];
   var NG_SET = {}, NG_RES = [];
@@ -395,6 +395,20 @@
     return Object.freeze(o);
   }
   var SAFE_THREE = null, SAFE_MATH = null;
+  // `document` for model code (P 12/6). The real document stays in this closure; the module only gets an object that can
+  // make a canvas (a detached element, 2D text is masked by the hook above). No body / head / getElementById / write,
+  // so nothing can reach the page, add a script, or put text in it. Anything else throws and the page falls back.
+  var SAFE_DOC = (function () {
+    var realDoc = document;
+    function only(tag) {
+      if (String(tag).toLowerCase() !== "canvas") throw new TypeError("only canvas");
+      return realDoc.createElement("canvas");
+    }
+    return Object.freeze({
+      createElement: function (tag) { return only(tag); },
+      createElementNS: function (ns, tag) { return only(tag); }
+    });
+  })();
   var mod = null;        // { root, update, sig, src, slow, t0 }
   var lastGood = null;   // { src, sig }  the last module that ran well for GOOD_FRAMES frames
   var pendingGood = null;
@@ -430,7 +444,7 @@
     var root = new THREE.Group();
     var fn;
     try {
-      fn = new Function("THREE", "scene", "camera", "Math", src);
+      fn = new Function("THREE", "scene", "camera", "Math", "document", src);
     } catch (e) {
       return { ok: false, reason: "syntax" };
     }
@@ -441,7 +455,7 @@
     resetCamera();
     var t0 = performance.now(), upd;
     try {
-      upd = fn(SAFE_THREE, root, camera, SAFE_MATH);
+      upd = fn(SAFE_THREE, root, camera, SAFE_MATH, SAFE_DOC);
     } catch (e) {
       try { disposeTree(root); } catch (e2) {}
       if (prevMod) scene.add(prevMod.root);
