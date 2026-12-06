@@ -792,7 +792,8 @@ class CpuLoad(Env, unittest.TestCase):
         free = {"pct": 25, "headroom": True, "load1": 2.0, "ncpu": 8}
         self.assertEqual(C.raised_lines(40), 50)
         self.assertEqual(C.raised_lines(50), 63)
-        self.assertEqual(C.raised_lines(250), 313)
+        self.assertEqual(C.raised_lines(160), 200)
+        self.assertEqual(C.raised_lines(250), C.line_budget())
         self.assertEqual(C.raised_lines(C.line_budget()), C.line_budget())
         self.assertEqual(C.raised_lines(C.line_budget() * 2), C.line_budget())
         self.assertLessEqual(C.raised_lines(C.line_budget()), C.line_budget())
@@ -814,6 +815,22 @@ class CpuLoad(Env, unittest.TestCase):
         self.assertIn("os.getloadavg()", src)
         self.assertNotIn("subprocess", src)
         self.assertNotIn("launchd", src)
+
+    def test_repaired_growth_and_browser_broken_stall(self):
+        old = time.time() - C.STALL_SECS - 10
+        p = C.new_piece("maru3")
+        p["last_grew_at"] = old
+        C.note_growth(p, 10, 40, repaired=True)
+        self.assertEqual(p["last_grew_at"], old)
+        C.note_growth(p, 10, 40, repaired=False)
+        self.assertGreater(p["last_grew_at"], old)
+        # Even if last_grew_at is fresh, browser_broken with stale last_ok_at closes the piece
+        p["turn"] = 3
+        p["browser_broken"] = True
+        p["last_ok_at"] = old
+        self.assertEqual(C.should_close(p), "time")
+        p["browser_broken"] = False
+        self.assertIsNone(C.should_close(p))
 
     def test_goal_prompts_carry_the_load_line(self):
         load = {"pct": 25, "headroom": True, "load1": 2.0, "ncpu": 8}

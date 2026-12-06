@@ -55,7 +55,7 @@ PARTNER = {"maru3": "robo", "robo": "maru3"}
 
 COOP_EVERY = 4              # 通常のお題がこの回数進むごとに1回（回転の枠は消費しない）
 MAX_TURNS = 16              # 1本あたりのサイクル上限（超えたら司会が締める。昔の12ターン≒双方6回書き足しと同じくらいの尺）
-STALL_SECS = 7 * 60         # 空でない行が増えてからこの秒数増えなければ、通った最後のコードで完成して次のお題へ（P 12/6 10:41）
+STALL_SECS = 5 * 60         # 空でない行（または実描画）が進んでからこの秒数停滞したら締めて次のお題へ
 MAC_EDIT_LINES = 128        # プロンプトで Mac に書くよう言う、1回の変更の行数（P 12/6 10:39）
 COOP_STREAM_LINES = 135     # coop の生成を切る空でない行の数（COMMENT / AGREE / PICK / EDIT を含む。自画像の 120 とは別）
 MAX_FUMBLES_WHEN_LINES_MET = 3  # 行の目標を満たしたあと、連続でこの回数落ちたら完成
@@ -63,11 +63,12 @@ TURNS_PER_TAKE = 1          # 1回（take）= 1サイクル（PC の発言、続
 GOAL_CALLS = 3              # ゴール決めのやりとりの最大回数
 GOAL_TOKENS = 320
 PC_TOKENS = 100             # PC は短く（なじり＋足りんもの＋提案）。コードは書かない
+PC_TIMEOUT = 20.0           # PC の短い発言で 90 秒待たない（タイムアウトしたら Mac がすぐ書く）
 MAC_TOKENS = 4000           # Mac は返事＋差分。全文プロンプトは 64K に収める（MAX_BYTES 30000）
 TURN_TOKENS = MAC_TOKENS    # Subject.max_tokens など互換
 ADD_MAX_LINES = cc.MAX_LINES
 LINES_MIN = 20              # 完成条件の行数の下限（空でない行。P 12/5 19:32）
-LINES_MAX = cc.MAX_LINES    # 転写の行数上限まで
+LINES_MAX = 240             # 目標行数の上限（1回128行で2〜4ターンで完結し絵面が回るサイズ。安全上限は cc.MAX_LINES=800）
 BYTES_PER_LINE = 40         # 行数目標が MAX_BYTES を追い越さんための目安（バイト/行）
 LINES_DEFAULT = 40          # 提案が無い・取れないときの行数
 LINES_RISE = 1.25           # 余裕があるときの、前回行数に対する次の下限・デフォルト
@@ -298,6 +299,21 @@ def heal_module(work, st: dict) -> None:
             cc.write_module(work, code)
         except cc.Reject:
             pass
+
+
+def browser_ok(work, code: str) -> bool | None:
+    """Chrome 側で code が実際に描画できたか（ok=True / 失敗=False / 未判定=None）。"""
+    if not code:
+        return None
+    stt = cc.read_status(work)
+    if stt.get("sig") != cc.sig_of(code.rstrip("\n") + "\n"):
+        return None
+    state = stt.get("state")
+    if state == "ok":
+        return True
+    if state in ("dropped", "rejected", "hang"):
+        return False
+    return None
 
 
 def browser_note(work, code: str) -> str:
@@ -811,6 +827,9 @@ def mac_system() -> str:
             "or, only when the code is empty or you rewrite it all, CODE: followed by the whole new code. "
             f"Use as many hunks as you need; they must not overlap. You may change up to {MAC_EDIT_LINES} lines in one turn (a rewrite of "
             "the whole code with CODE: is fine too). Nothing after the code.\n"
+            "CRITICAL FOR LIVE VISUALS: When CODE is empty (first turn), write a COMPLETE, RUNNABLE 60-100 line minimal scene "
+            "(geometry, lighting, and a working `return function update(t, dt) { ... };` at the end) so the screen updates IMMEDIATELY on turn 1 — "
+            "never get cut off mid-function. On every later turn, keep the scene runnable and NEVER place code after the final `return function update(t, dt)`.\n"
             "Be honest: agree YES only when the scene really meets the whole DONE WHEN and the code has at least the "
             "minimum line count.\n"
             + TONE + "\n"
@@ -1073,7 +1092,8 @@ def mac_user(piece: dict, pc: dict, note: str = "") -> str:
         s = (f"GOAL: {piece['goal']}\nDONE WHEN: {piece['done_when']}\n"
              f"CODE LINES: {now} / {n} (the finished scene needs at least {n} non-empty lines; now {now}).\n"
              f"CYCLE {piece['turn'] + 1} of at most {MAX_TURNS}. Write toward the GOAL.\n"
-             "CODE now: (empty). Start with CODE: and the whole first version.\n")
+             "CODE now: (empty). Start with CODE: and write a COMPLETE, RUNNABLE 60-100 line first version "
+             "(with visible meshes, lights, and `return function update(t, dt) { ... };` at the end) so the screen changes on turn 1.\n")
     if has_fb:
         s += _FB_MAC_NOTE + "\n"
     if note:
@@ -1279,13 +1299,15 @@ def edit_code(old: str, mac: dict, salvage: bool = False) -> dict:
     else:
         summary = ", ".join(info["hunks"][:3]) + (" ..." if len(info["hunks"]) > 3 else "")
     summary = f"{summary} (+{n_add} -{info['removed']})"
-    if getattr(chk, "repaired", False):
+    repaired = bool(getattr(chk, "repaired", False))
+    if repaired:
         summary += " brackets auto-closed"
     if dropped:
         summary += f" salvaged, {len(dropped)} lines left out"
     summary = ascii_line(summary, 72 if dropped else 56)
     return {"ok": True, "code": chk.body, "summary": summary, "shown": shown,
             "add": ["EDIT " + summary] + ["+ " + x for x in shown], "reason": "",
+            "repaired": repaired,
             "salvaged": [t for _, t in dropped], "feedback": fb}
 
 
@@ -1347,20 +1369,38 @@ def stall_t0(piece: dict):
     return None
 
 
-def note_growth(piece: dict, before: int, after: int, now=None) -> None:
-    """転写済みコードの空でない行が増えたとき、停滞の時計を戻す。"""
-    if after > before:
+def note_growth(piece: dict, before: int, after: int, now=None, repaired: bool = False) -> None:
+    """転写済みコードの空でない行が増えたとき、停滞の時計を戻す（括弧の自動閉じ=途中切れでは戻さない）。"""
+    if after > before and not repaired:
         piece["last_grew_at"] = time.time() if now is None else now
 
 
+def note_browser_status(work, piece: dict, now=None) -> None:
+    """Chrome の実描画結果（module_status.json）を piece に記録する。"""
+    code = piece.get("code") or ""
+    ok = browser_ok(work, code)
+    if ok is True:
+        sig = cc.sig_of(code.rstrip("\n") + "\n")
+        if piece.get("last_ok_sig") != sig:
+            piece["last_ok_sig"] = sig
+            piece["last_ok_at"] = time.time() if now is None else now
+        piece["browser_broken"] = False
+    elif ok is False:
+        piece["browser_broken"] = True
+
+
 def should_close(piece: dict, now=None) -> str | None:
-    """完成にする理由。行の目標を満たしたあとの連続落ち、または行数が増えてから STALL_SECS 経ったとき。"""
+    """完成にする理由。行の目標を満たしたあとの連続落ち、行数停滞、または実描画が壊れたまま STALL_SECS 経ったとき。"""
     now = time.time() if now is None else now
     if lines_met(piece) and consecutive_fumbles(piece) >= MAX_FUMBLES_WHEN_LINES_MET:
         return "fumbles"
     t0 = stall_t0(piece)
     if t0 is not None and (now - t0) >= STALL_SECS:
         return "time"
+    if piece.get("browser_broken") and int(piece.get("turn") or 0) >= 2:
+        vis_t0 = piece.get("last_ok_at") if _valid_ts(piece.get("last_ok_at")) else stall_t0(piece)
+        if vis_t0 is not None and (now - vis_t0) >= STALL_SECS:
+            return "time"
     return None
 
 
@@ -1386,7 +1426,7 @@ def apply_cycle(piece: dict, pc: dict, mac: dict) -> str | None:
         piece["last_on_screen"] = []
         if mac.get("fumble") and mac.get("feedback") is not None:
             append_feedback(piece, mac["feedback"], mac.get("reason") or "")
-    note_growth(piece, before, code_line_count(piece.get("code") or ""))
+    note_growth(piece, before, code_line_count(piece.get("code") or ""), repaired=bool(mac.get("repaired")))
     done = pc_none and lines_met(piece)
     fumble = bool((pc.get("fumble") or mac.get("fumble")) and not done)
     reason = turn_reason(pc, mac, fumble)
@@ -1663,10 +1703,11 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
         for ln in card_rows(piece, status, missing):
             put(ln, card=True)
 
-    def ask(key: str, system: str, user: str, tokens: int, route) -> None:
+    def ask(key: str, system: str, user: str, tokens: int, route, ask_timeout: float | None = None) -> None:
         url, model, gate = brains[key]
         stt: dict = {}
-        for line in streamer(url, model, system, user, tokens, timeout, stt, should_stop, gate,
+        to = timeout if ask_timeout is None else ask_timeout
+        for line in streamer(url, model, system, user, tokens, to, stt, should_stop, gate,
                              sp.DRAW_SLOT.get(key), grace, max_lines=COOP_STREAM_LINES):
             route(line)
         record_tok_s(st["piece"], key, stt)
@@ -1679,9 +1720,11 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
     piece = st["piece"]
     # 途中の作品に last_grew_at が無い（この欄を足す前の状態）ときは、いまから7分数える。
     # started_at だけ見ると、再開した瞬間に締まってしまう。
-    if st["phase"] == "build" and not _valid_ts(piece.get("last_grew_at")):
-        piece["last_grew_at"] = time.time()
-        save_state(work, st)
+    if st["phase"] == "build":
+        note_browser_status(work, piece)
+        if not _valid_ts(piece.get("last_grew_at")):
+            piece["last_grew_at"] = time.time()
+            save_state(work, st)
     try:
         if st["phase"] == "goal":
             result = _goal_take(st, work, ask, put, reset, show_card, should_stop, stats)
@@ -1720,7 +1763,11 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                         elif kind == "pick":
                             put("# PICK: " + text)
 
-                ask("robo", pc_system(), pc_user(piece, note), PC_TOKENS, route_pc)
+                try:
+                    ask("robo", pc_system(), pc_user(piece, note), PC_TOKENS, route_pc,
+                        ask_timeout=min(timeout, PC_TIMEOUT))
+                except (urllib.error.URLError, OSError, TimeoutError):
+                    pass
                 pc_res = pc_p.result()
                 if pc_res["fumble"]:
                     put("!! PC fumbled: nothing usable")
@@ -1783,6 +1830,7 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                              (piece.get("code") or "") if ed["ok"] else None)
                         if ed["ok"]:
                             mac_res.update(code=ed["code"], add=ed["add"], fumble=False,
+                                           repaired=bool(ed.get("repaired")),
                                            salvage_feedback=ed.get("feedback"))
                             put("# EDIT: " + ed["summary"])
                         else:

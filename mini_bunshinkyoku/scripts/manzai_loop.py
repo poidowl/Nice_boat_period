@@ -445,7 +445,7 @@ class Brain:
         self.last_en_beep = ""  # 直近の訳しが印した、ピー音に当たる英語（無ければ空）
 
     def chat(self, system: str, user: str, max_tokens: int = 80, temperature: float = 0.8,
-             presence_penalty: float = 0.3) -> dict:
+             presence_penalty: float = 0.3, timeout: float | None = None) -> dict:
         body = {
             "model": self.model,
             "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
@@ -464,16 +464,17 @@ class Brain:
             # 書いた各トークンの確率（意外さ＝ボケ度の材料）。OpenAI 形式と llama.cpp 形式の両方を頼む。
             body.update(logprobs=True, top_logprobs=1, n_probs=1)
         try:
-            return self._chat(body)
+            return self._chat(body, timeout=timeout)
         except LlmError as e:
             if self.logprobs_ok and getattr(e, "http_code", None) in (400, 422, 500):
                 self.logprobs_ok = False
                 for k in ("logprobs", "top_logprobs", "n_probs"):
                     body.pop(k, None)
-                return self._chat(body)
+                return self._chat(body, timeout=timeout)
             raise
 
-    def _chat(self, body: dict) -> dict:
+    def _chat(self, body: dict, timeout: float | None = None) -> dict:
+        to = self.timeout if timeout is None else timeout
         req = urllib.request.Request(
             self.url + "/chat/completions",
             data=json.dumps(body).encode(),
@@ -487,9 +488,9 @@ class Brain:
         timings = {}
         lps: list[float] = []
         try:
-            with self.gate.manzai(), urllib.request.urlopen(req, timeout=self.timeout) as r:
+            with self.gate.manzai(), urllib.request.urlopen(req, timeout=to) as r:
                 for raw in r:
-                    if time.monotonic() - t0 > self.timeout:
+                    if time.monotonic() - t0 > to:
                         raise LlmError("timeout")
                     line = raw.decode("utf-8", "replace").strip()
                     if not line.startswith("data:"):
@@ -550,6 +551,7 @@ class Brain:
                 "あなたは簡潔に答えるアシスタント。",
                 "日本の四季を、春から順に一言ずつ、句点で区切って答えて。",
                 max_tokens=48, temperature=0.2, presence_penalty=0.0,
+                timeout=min(self.timeout, 10.0),
             )
         except LlmError as e:
             return {"ok": False, "error": str(e)[:120], "at_ms": now_ms(), "machine": self.label}
@@ -1915,7 +1917,10 @@ class Show:
             last = self.board.end(bool(st.get("ok")), lines)
             self.log("selfportrait", score=list(last["score"]) if last.get("score") else None,
                      shapes=last.get("shapes"), **st)
-            self._lc_sleep(float(getattr(self.a, "drawing_gap", 10.0)))
+            gap = float(getattr(self.a, "drawing_gap", 10.0))
+            if subj.kind == "coop":
+                gap = min(gap, 3.0)
+            self._lc_sleep(gap)
 
     def one_round(self, combo: dict | None) -> None:
         if self.livecoding_on():
