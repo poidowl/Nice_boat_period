@@ -1366,7 +1366,7 @@ impl StageWorld {
                 Some([10, 10, 14]),
                 clip,
             );
-            if let Some(t) = char_tok_s_text(tok) {
+            if let Some(t) = char_speed_line(tok, ttft) {
                 let tw = width(&t);
                 crate::nukumi_outfit::draw_ui_text_clip(
                     buf,
@@ -1374,20 +1374,6 @@ impl StageWorld {
                     HEIGHT as i32,
                     keep_in(cx, tw),
                     TOK_S_LABEL_Y,
-                    &t,
-                    who.name_colour(),
-                    Some([10, 10, 14]),
-                    clip,
-                );
-            }
-            if let Some(t) = char_ttft_text(ttft) {
-                let tw = width(&t);
-                crate::nukumi_outfit::draw_ui_text_clip(
-                    buf,
-                    WIDTH as i32,
-                    HEIGHT as i32,
-                    keep_in(cx, tw),
-                    TTFT_LABEL_Y,
                     &t,
                     who.name_colour(),
                     Some([10, 10, 14]),
@@ -2462,13 +2448,22 @@ fn char_tok_s_text(v: f64) -> Option<String> {
     if v > 0.0 { Some(format!("{:.1} tok/s", v)) } else { None }
 }
 
-fn char_ttft_text(ms: f64) -> Option<String> {
+fn char_ttft_short(ms: f64) -> Option<String> {
     if ms <= 0.0 {
         None
     } else if ms < 1000.0 {
         Some(format!("TTFT {:.0}ms", ms))
     } else {
-        Some(format!("TTFT {:.2}s", ms / 1000.0))
+        Some(format!("TTFT {:.1}s", ms / 1000.0))
+    }
+}
+
+fn char_speed_line(tok: f64, ttft_ms: f64) -> Option<String> {
+    match (char_tok_s_text(tok), char_ttft_short(ttft_ms)) {
+        (Some(t), Some(f)) => Some(format!("{} / {}", t, f)),
+        (Some(t), None) => Some(t),
+        (None, Some(f)) => Some(f),
+        (None, None) => None,
     }
 }
 
@@ -2476,10 +2471,8 @@ fn char_ttft_text(ms: f64) -> Option<String> {
 pub const MODEL_LABEL_Y: i32 = 492;
 /// y of the machine-spec labels, right under the model name.
 pub const SPEC_LABEL_Y: i32 = MODEL_LABEL_Y + 24;
-/// The tokens-per-second line sits right under the spec label.
+/// The tokens-per-second + TTFT line sits right under the spec label (zero extra vertical height).
 pub const TOK_S_LABEL_Y: i32 = SPEC_LABEL_Y + 24;
-/// The TTFT (Time To First Token) line sits right under tok/s.
-pub const TTFT_LABEL_Y: i32 = TOK_S_LABEL_Y + 24;
 
 fn view_x(world_x: f32, camera_x: f32) -> i32 {
     (world_x + CROP_CENTRE_X as f32 - camera_x).round() as i32
