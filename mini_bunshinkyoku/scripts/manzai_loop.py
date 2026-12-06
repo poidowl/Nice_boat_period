@@ -1736,14 +1736,18 @@ class Show:
         return out
 
     def lc_turn(self, i: int, boke: str, tsk: str) -> tuple[str, str]:
-        """実況のターン: 描いている側が偶数番、見ている相方が奇数番。描いていない合間は前の絵の描き手から。"""
+        """実況のターン: 描いている側が偶数番、見ている相方が奇数番。直前の発話者と同じなら必ず相方へ回して交互を保つ。"""
         d = self.board.drawer()
         if d is None:
             last = (self.board.last or {}).get("subject")
             d = last.drawer if last else boke
         if d in self.down and OTHER[d] not in self.down:
             d = OTHER[d]
-        return (d, "drawer") if i % 2 == 0 else (OTHER[d], "watcher")
+        k, role = (d, "drawer") if i % 2 == 0 else (OTHER[d], "watcher")
+        last_who = self.lines[-1][0] if self.lines else None
+        if last_who == "robo" and k == "robo" and OTHER[k] not in self.down:
+            k, role = OTHER[k], ("watcher" if role == "drawer" else "drawer")
+        return k, role
 
     def one_round_livecoding(self, combo: dict | None) -> None:
         """T-39: お題なしで、左の絵を見ながらしゃべる一ラウンド（行数・測定・コメント・ピー音・見張りは従来どおり）。"""
