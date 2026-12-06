@@ -840,6 +840,13 @@ class CpuLoad(Env, unittest.TestCase):
         st = {"finished_ts": [100.0, 3500.0, 3650.0, 3700.0]}
         self.assertEqual(C.recent_finished_count(Path("/nonexistent"), st, window_secs=3600.0, now=3750.0), 3)
 
+    def test_turn_edit_budget_ramps_16_32_64_128(self):
+        self.assertEqual([C.turn_edit_budget(i) for i in range(5)], [16, 32, 64, 128, 128])
+        u0 = C.mac_user(C.new_piece("maru3") | {"goal": "g", "done_when": "d", "turn": 0}, {})
+        self.assertIn("AT MOST 16 lines", u0)
+        u2 = C.mac_user(C.new_piece("maru3") | {"goal": "g", "done_when": "d", "turn": 2, "code": "const a = 1;"}, {})
+        self.assertIn("up to 64 lines", u2)
+
     def test_goal_prompts_carry_the_load_line(self):
         load = {"pct": 25, "headroom": True, "load1": 2.0, "ncpu": 8}
         sys = C.goal_system("maru3", 1, last_lines=40, load=load)

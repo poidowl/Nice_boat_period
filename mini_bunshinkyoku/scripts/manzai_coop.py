@@ -57,7 +57,8 @@ PARTNER = {"maru3": "robo", "robo": "maru3"}
 COOP_EVERY = 4              # 通常のお題がこの回数進むごとに1回（回転の枠は消費しない）
 MAX_TURNS = 16              # 1本あたりのサイクル上限（超えたら司会が締める。昔の12ターン≒双方6回書き足しと同じくらいの尺）
 STALL_SECS = 5 * 60         # 空でない行（または実描画）が進んでからこの秒数停滞したら締めて次のお題へ
-MAC_EDIT_LINES = 128        # プロンプトで Mac に書くよう言う、1回の変更の行数（P 12/6 10:39）
+MAC_EDIT_BASE_LINES = 16    # サイクルごとの書ける行数: Turn1=16 → Turn2=32 → Turn3=64 → Turn4+=128
+MAC_EDIT_LINES = 128        # 1回の変更の上限行数（プロンプトの最大枠）
 COOP_STREAM_LINES = 260     # coop の生成を切る空でない行の数（LINES_MAX=240 を途中でブツ切りにしない余裕）
 MAX_FUMBLES_WHEN_LINES_MET = 3  # 行の目標を満たしたあと、連続でこの回数落ちたら完成
 TURNS_PER_TAKE = 1          # 1回（take）= 1サイクル（PC の発言、続けて Mac のコード。直しも含む）
@@ -823,9 +824,10 @@ def mac_system() -> str:
             "or, only when the code is empty or you rewrite it all, CODE: followed by the whole new code. "
             f"Use as many hunks as you need; they must not overlap. You may change up to {MAC_EDIT_LINES} lines in one turn (a rewrite of "
             "the whole code with CODE: is fine too). Nothing after the code.\n"
-            "CRITICAL FOR LIVE VISUALS: When CODE is empty (first turn), write a COMPLETE, RUNNABLE 60-100 line minimal scene "
-            "(geometry, lighting, and a working `return function update(t, dt) { ... };` at the end) so the screen updates IMMEDIATELY on turn 1 — "
-            "never get cut off mid-function. On every later turn, keep the scene runnable and NEVER place code after the final `return function update(t, dt)`.\n"
+            "CRITICAL FOR LIVE VISUALS: Grow the scene progressively across cycles (16 -> 32 -> 64 -> 128 lines per turn). "
+            "On turn 1 (empty CODE), write a COMPLETE, RUNNABLE rough sketch within the turn's line budget "
+            "(basic silhouette, light, and `return function update(t, dt) { ... };`) so the picture starts simple and evolves visibly each cycle. "
+            "On every later turn, keep the scene runnable and NEVER place code after the final `return function update(t, dt)`.\n"
             "Be honest: agree YES only when the scene really meets the whole DONE WHEN and the code has at least the "
             "minimum line count.\n"
             + TONE + "\n"
@@ -1074,22 +1076,32 @@ def pc_user(piece: dict, note: str = "") -> str:
     return s + "Your opinion now. Keep it short."
 
 
+def turn_edit_budget(turn: int) -> int:
+    """お題内のサイクル番号（0始まり）に応じた1回の編集行数枠: 16 → 32 → 64 → 128。"""
+    idx = max(0, min(int(turn or 0), 4))
+    return min(MAC_EDIT_LINES, MAC_EDIT_BASE_LINES << idx)
+
+
 def mac_user(piece: dict, pc: dict, note: str = "") -> str:
     miss = " | ".join(pc.get("missing") or []) or ("NONE" if pc.get("none") else "(none given)")
     pick = pc.get("pick_text") or (str(pc.get("pick") or "") if pc.get("pick") else "")
     shown, has_fb = _shown_code(piece)
     n, now = piece_line_target(piece), code_line_count(piece.get("code") or "")
+    budget = turn_edit_budget(piece.get("turn") or 0)
     if shown:
         s = (f"GOAL: {piece['goal']}\nDONE WHEN: {piece['done_when']}\n"
              f"CODE LINES: {now} / {n} (the finished scene needs at least {n} non-empty lines; now {now}).\n"
-             f"CYCLE {piece['turn'] + 1} of at most {MAX_TURNS}. Write toward the GOAL, and fix any // rejected lines.\n"
+             f"CYCLE {piece['turn'] + 1} of at most {MAX_TURNS}. THIS TURN BUDGET: up to {budget} lines "
+             "(progressive growth: 16 -> 32 -> 64 -> 128). Write toward the GOAL, and fix any // rejected lines.\n"
              "CODE now (line numbers are for EDIT hunks; do not type them):\n" + shown + "\n")
     else:
         s = (f"GOAL: {piece['goal']}\nDONE WHEN: {piece['done_when']}\n"
              f"CODE LINES: {now} / {n} (the finished scene needs at least {n} non-empty lines; now {now}).\n"
-             f"CYCLE {piece['turn'] + 1} of at most {MAX_TURNS}. Write toward the GOAL.\n"
-             "CODE now: (empty). Start with CODE: and write a COMPLETE, RUNNABLE 60-100 line first version "
-             "(with visible meshes, lights, and `return function update(t, dt) { ... };` at the end) so the screen changes on turn 1.\n")
+             f"CYCLE {piece['turn'] + 1} of at most {MAX_TURNS}. THIS TURN BUDGET: AT MOST {budget} lines "
+             "(progressive growth: 16 -> 32 -> 64 -> 128).\n"
+             f"CODE now: (empty). Start with CODE: and write a COMPLETE, RUNNABLE rough sketch in AT MOST {budget} lines "
+             "(simple silhouette, 1-2 basic meshes/lights, and `return function update(t, dt) { ... };` at the end) "
+             "so the scene starts minimal on turn 1 and evolves noticeably each cycle.\n")
     if has_fb:
         s += _FB_MAC_NOTE + "\n"
     if note:
@@ -1697,12 +1709,14 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
         for ln in card_rows(piece, status, missing):
             put(ln, card=True)
 
-    def ask(key: str, system: str, user: str, tokens: int, route, ask_timeout: float | None = None) -> None:
+    def ask(key: str, system: str, user: str, tokens: int, route, ask_timeout: float | None = None,
+            stream_lines: int | None = None) -> None:
         url, model, gate = brains[key]
         stt: dict = {}
         to = timeout if ask_timeout is None else ask_timeout
+        ml = COOP_STREAM_LINES if stream_lines is None else stream_lines
         for line in streamer(url, model, system, user, tokens, to, stt, should_stop, gate,
-                             sp.DRAW_SLOT.get(key), grace, max_lines=COOP_STREAM_LINES):
+                             sp.DRAW_SLOT.get(key), grace, max_lines=ml):
             route(line)
         record_tok_s(st["piece"], key, stt)
 
@@ -1820,7 +1834,10 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                                         put("+ ...")
 
                         mac_note = cv.visual_hint(work, piece)
-                        ask("maru3", mac_system(), mac_user(piece, pc_res, mac_note), MAC_TOKENS, route_mac)
+                        turn_budget = turn_edit_budget(piece.get("turn") or 0)
+                        mac_stream_cap = min(COOP_STREAM_LINES, turn_budget + 24) if turn_budget < MAC_EDIT_LINES else COOP_STREAM_LINES
+                        ask("maru3", mac_system(), mac_user(piece, pc_res, mac_note), MAC_TOKENS, route_mac,
+                            stream_lines=mac_stream_cap)
                         mac_res = mac_p.result(pc_res["missing"], bool(pc_res["none"] and not empty))
                     if not finishing:
                         ed = edit_code(piece.get("code") or "", mac_res, salvage=True)
