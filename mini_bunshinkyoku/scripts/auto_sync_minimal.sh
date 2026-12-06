@@ -65,6 +65,8 @@ main() {
   if [ "$deployed_sha" = "$head_sha" ] && [ -x "$bin_path" ]; then
     sync_live_assets "$repo_dir" "$live_work_dir"
     run_deryou_tick "$repo_dir" "$live_work_dir"
+  python3 "$repo_dir/mini_bunshinkyoku/scripts/publish_live_gist.py" --work "$live_work_dir" --repo "$repo_dir" >/dev/null 2>&1 || true
+    python3 "$repo_dir/mini_bunshinkyoku/scripts/publish_live_gist.py" --work "$live_work_dir" --repo "$repo_dir" >/dev/null 2>&1 || true
     exit 0
   fi
 
@@ -122,6 +124,7 @@ main() {
     printf "%s\n" "$head_sha" > "$deployed_file"
   fi
   run_deryou_tick "$repo_dir" "$live_work_dir"
+  python3 "$repo_dir/mini_bunshinkyoku/scripts/publish_live_gist.py" --work "$live_work_dir" --repo "$repo_dir" >/dev/null 2>&1 || true
 
   # Tests are logged after the swap so a slow or failing run cannot block it.
   log_cargo_tests "$repo_dir" || echo "[auto_sync] *** TESTS FAILED: could not run the test logger ***" >&2
