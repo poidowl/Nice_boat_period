@@ -315,39 +315,62 @@ _CLOSE = {"(": ")", "[": "]", "{": "}"}
 _OPEN_OF = {")": "(", "]": "[", "}": "{"}
 
 
+_DANGLING_TAIL = re.compile(r"(?:[=+\-*/%,.?:&|^!<>\(\[]|\b(?:const|let|var|return|new|typeof))\s*$")
+
+
 def repair_brackets(body: str, toks: list) -> str:
     """括弧の閉じ忘れ・閉じ違いを直した本文を返す（直す所がなければ同じ文字列）。
     - 閉じ括弧が来たとき、手前に閉じていない別の開き括弧があれば、その分の閉じを先に足す。
     - 対応する開き括弧が1つもない余計な閉じ括弧は消す。
     - 最後まで閉じていない開き括弧は、最後に閉じを足す。
-    行数は変えない（足すのは最後の1行だけ）。直したあとの検査は、通常どおり全部かける。"""
-    stack: list[str] = []
-    edits: list[tuple[int, int, str]] = []        # (位置, 消す長さ, 入れる文字)
-    for kind, text, _line, pos in toks:
-        if kind != "p":
-            continue
-        if text in _CLOSE:
-            stack.append(text)
-        elif text in _OPEN_OF:
-            want = _OPEN_OF[text]
-            if stack and stack[-1] == want:
-                stack.pop()
-            elif want in stack:
-                ins = ""
-                while stack[-1] != want:
-                    ins += _CLOSE[stack.pop()]
-                stack.pop()
-                edits.append((pos, 0, ins))
-            else:
-                edits.append((pos, len(text), ""))
+    - 末尾行が演算子等の途中で切れている場合は、括弧を閉じる前にその1行だけ落として SyntaxError を防ぐ。
+    直したあとの検査は、通常どおり全部かける。"""
+    def _balance(src: str, tks: list) -> tuple[str, list[str]]:
+        stack: list[str] = []
+        edits: list[tuple[int, int, str]] = []        # (位置, 消す長さ, 入れる文字)
+        for kind, text, _line, pos in tks:
+            if kind != "p":
+                continue
+            if text in _CLOSE:
+                stack.append(text)
+            elif text in _OPEN_OF:
+                want = _OPEN_OF[text]
+                if stack and stack[-1] == want:
+                    stack.pop()
+                elif want in stack:
+                    ins = ""
+                    while stack[-1] != want:
+                        ins += _CLOSE[stack.pop()]
+                    stack.pop()
+                    edits.append((pos, 0, ins))
+                else:
+                    edits.append((pos, len(text), ""))
+        out_s = src
+        for pos, n, ins in sorted(edits, reverse=True):
+            out_s = out_s[:pos] + ins + out_s[pos + n:]
+        return out_s, stack
+
+    out, stack = _balance(body, toks)
     tail = "".join(_CLOSE[o] for o in reversed(stack))
-    if not edits and not tail:
+    if out == body and not tail:
         return body
-    out = body
-    for pos, n, ins in sorted(edits, reverse=True):
-        out = out[:pos] + ins + out[pos + n:]
     if tail:
-        out = out.rstrip() + "\n" + tail + ";"
+        # 途中切れの末尾行（例: `x = (a - 0.5) *`）にそのまま `}}` を足すと SyntaxError になるため落とす
+        lines = out.rstrip().split("\n")
+        trimmed = False
+        while len(lines) > 1 and _DANGLING_TAIL.search(lines[-1].strip()):
+            lines.pop()
+            trimmed = True
+        if trimmed:
+            cand = "\n".join(lines)
+            try:
+                toks2 = tokenize(cand)
+                out, stack = _balance(cand, toks2)
+                tail = "".join(_CLOSE[o] for o in reversed(stack))
+            except Reject:
+                pass
+        if tail:
+            out = out.rstrip() + "\n" + tail + ";"
     return out
 
 

@@ -89,6 +89,17 @@ class VisualHealthTest(unittest.TestCase):
         self.assertEqual(cv.should_close_visual(piece, False, 100.0, 300.0, now=405.0), "time")
         self.assertIsNone(cv.should_close_visual(piece, False, 100.0, 300.0, now=200.0))
 
+    def test_repair_brackets_drops_dangling_truncated_tail(self):
+        src = (
+            "for (var i = 0; i < 10; i++) {\n"
+            "  var x = i * 2;\n"
+            "  var y = (Math.random() - 0.5) *\n"
+        )
+        chk = cc.check(src)
+        self.assertNotIn("(Math.random() - 0.5) *", chk.body)
+        self.assertIn("var x = i * 2;", chk.body)
+        self.assertTrue(chk.body.rstrip().endswith("};"))
+
 
 if __name__ == "__main__":
     unittest.main()

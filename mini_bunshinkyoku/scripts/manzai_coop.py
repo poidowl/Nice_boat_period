@@ -1366,8 +1366,8 @@ def stall_t0(piece: dict):
 
 
 def note_growth(piece: dict, before: int, after: int, now=None, repaired: bool = False) -> None:
-    """転写済みコードの空でない行が増えたとき、停滞の時計を戻す（括弧の自動閉じ=途中切れでは戻さない）。"""
-    if after > before and not repaired:
+    """転写済みコードの空でない行が増えたとき、停滞の時計を戻す（2手目以降の自動閉じでは戻さないが、初回 0→N 行は2手目の修正機会を残す）。"""
+    if after > before and (not repaired or before == 0):
         piece["last_grew_at"] = time.time() if now is None else now
 
 
@@ -1581,6 +1581,8 @@ def mc_end_line(outcome: dict) -> tuple[str, str] | None:
     if r == "goal_fail":
         return "お題は、決まりませんでした。次の回でもう一度。", "mc"
     if r == "complete":
+        if outcome.get("close_why") == "time" and outcome.get("browser_broken") and not outcome.get("ever_rendered"):
+            return f"時間切れです。「{title}」は画面に出せませんでした。次のお題を決めます。", "llm"
         if outcome.get("close_why") in ("time", "fumbles"):
             line = (f"完成です。「{title}」" + (f"、{now}" if now else "") + "。")
         else:
@@ -1888,7 +1890,9 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                     "lines": stats.get("line_target") or piece.get("lines") or 0,
                     "code_lines": stats.get("code_lines") or code_line_count(piece.get("code") or ""),
                     "tok_s": stats.get("tok_s") or {},
-                    "close_why": stats.get("close_why") or piece.get("close_why") or ""}
+                    "close_why": stats.get("close_why") or piece.get("close_why") or "",
+                    "browser_broken": bool(piece.get("browser_broken")),
+                    "ever_rendered": bool(piece.get("last_ok_sig"))}
     save_state(work, st)
     ev.put(t="end", who=WHO[start_key], seg=seg, ok=ok, lines=stats["lines"])
     return stats
