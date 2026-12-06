@@ -1487,10 +1487,18 @@ struct Gallery {
 
 static GALLERY: Mutex<Option<Gallery>> = Mutex::new(None);
 
-const CODE_TOP: i32 = 40; // room for a 2-line header above the live code
+const CODE_TOP: i32 = 40; // room for a 2-line header above the live code (non-coop takes)
 /// Widest the Japanese heading may be in the left column (10 px margin each side); longer is shrunk, then cut with "…".
 const HEAD_MAX_W: i32 = PANEL_W - 20;
 const CODE_BG: [u8; 3] = [8, 10, 18];
+/// Coop left column starts at the very top (P 12/6 10:21: いっちゃん上から). No heading gap.
+const COOP_CODE_TOP: i32 = 0;
+/// Two-line "what this column is" caption at the bottom of the coop left column, drawn under the code.
+pub const DESK_CAPTION_JA: &str = "二台の共通作業机：ゴール・進み・コード";
+pub const DESK_CAPTION_EN: &str = "Shared desk: goal, progress and code";
+pub const DESK_CAPTION_JA_Y: i32 = PANEL_H - 4 - (crate::nukumi_outfit::GLYPH_CELL as i32) * 2;
+pub const DESK_CAPTION_EN_Y: i32 = PANEL_H - 4 - (crate::nukumi_outfit::GLYPH_CELL as i32);
+const DESK_CAPTION_FG: [u8; 3] = [168, 176, 188];
 
 impl Panel {
     fn gallery_snap(&self) -> Gallery {
@@ -1578,36 +1586,64 @@ impl Panel {
         Some(ArtifactCard { img: std::sync::Arc::new(img), w, h })
     }
 
+    /// Top of the live-code rows. Coop has no heading, so the first line starts at the top of the column
+    /// (P 12/6 10:21). Other takes keep the 2-line heading above the rows.
+    fn code_top(&self) -> i32 {
+        if self.coop_mode { COOP_CODE_TOP } else { CODE_TOP }
+    }
+
+    fn code_row_count(&self) -> usize {
+        ((PANEL_H - self.code_top()) / font::CELL_H) as usize
+    }
+
     fn build_code_column(&self) -> Vec<u8> {
         let mut img = vec![0u8; (PANEL_W * PANEL_H * 3) as usize];
         fill(&mut img, 0, 0, PANEL_W, PANEL_H, CODE_BG);
-        let (ja, en) = self.header_pair();
-        let hc = [200, 206, 214];
-        if !ja.is_empty() {
-            crate::nukumi_outfit::draw_ui_text_fit(&mut img, PANEL_W, PANEL_H, 10, 4, &ja, hc, HEAD_MAX_W);
+        // Coop: the お題 moved to the centre column (P 12/6 10:21). Draw what this column is at the
+        // bottom first, with no backing box, so later rows of code paint over it and hide it.
+        if self.coop_mode {
+            crate::nukumi_outfit::draw_ui_text_fit(
+                &mut img, PANEL_W, PANEL_H, 10, DESK_CAPTION_JA_Y, DESK_CAPTION_JA, DESK_CAPTION_FG, HEAD_MAX_W,
+            );
+            crate::nukumi_outfit::draw_ui_text(
+                &mut img, PANEL_W, PANEL_H, 10, DESK_CAPTION_EN_Y, DESK_CAPTION_EN, DESK_CAPTION_FG, None,
+            );
+        } else {
+            let (ja, en) = self.header_pair();
+            let hc = [200, 206, 214];
+            if !ja.is_empty() {
+                crate::nukumi_outfit::draw_ui_text_fit(&mut img, PANEL_W, PANEL_H, 10, 4, &ja, hc, HEAD_MAX_W);
+            }
+            if !en.is_empty() {
+                crate::nukumi_outfit::draw_ui_text(&mut img, PANEL_W, PANEL_H, 10, 22, &en, hc, None);
+            }
         }
-        if !en.is_empty() {
-            crate::nukumi_outfit::draw_ui_text(&mut img, PANEL_W, PANEL_H, 10, 22, &en, hc, None);
-        }
-        let rows = ((PANEL_H - CODE_TOP - 4) / font::CELL_H) as usize;
+        let top = self.code_top();
+        let rows = self.code_row_count();
         let start = self.rows.len().saturating_sub(rows);
         for (k, (text, kind)) in self.rows[start..].iter().enumerate() {
+            let y = top + k as i32 * font::CELL_H;
+            // A code row that reaches the caption band repaints its strip, so the caption sits behind the code.
+            if self.coop_mode && y + font::CELL_H > DESK_CAPTION_JA_Y {
+                fill(&mut img, 0, y, PANEL_W, font::CELL_H, CODE_BG);
+            }
             // draw_code_row writes at CODE_X0, y with PANEL_W stride — that's our buffer too.
-            draw_code_row(&mut img, CODE_TOP + k as i32 * font::CELL_H, text, *kind);
+            draw_code_row(&mut img, y, text, *kind);
         }
         img
     }
 
     fn code_cursor_full(&self) -> (i32, i32) {
-        let rows = ((PANEL_H - CODE_TOP - 4) / font::CELL_H) as usize;
+        let top = self.code_top();
+        let rows = self.code_row_count();
         let start = self.rows.len().saturating_sub(rows);
         let shown = self.rows.len() - start;
         if shown == 0 {
-            return (CODE_X0, CODE_TOP);
+            return (CODE_X0, top);
         }
         let last = &self.rows[self.rows.len() - 1].0;
         let col = (last.chars().count() as i32).min(CODE_COLS as i32 - 1);
-        (CODE_X0 + col * font::CELL_W, CODE_TOP + (shown as i32 - 1) * font::CELL_H)
+        (CODE_X0 + col * font::CELL_W, top + (shown as i32 - 1) * font::CELL_H)
     }
 }
 
@@ -1791,5 +1827,106 @@ mod coop_now_tests {
         // A non-coop take clears it.
         p.apply_event(r##"{"t": "start", "who": "Mac", "seg": "s2", "vb": "240 210", "subject": "self-portrait", "label_ja": "x", "label_en": "Mac self-portrait"}"##);
         assert!(p.coop_now.is_none());
+    }
+}
+
+#[cfg(test)]
+mod desk_caption_tests {
+    use super::*;
+    use crate::stage::{HEIGHT, WIDTH};
+
+    fn publish_coop(lines: &[&str]) {
+        let mut evs = vec![
+            r#"{"t":"start","who":"Mac","seg":"s1","vb":"240 240","subject":"Coop Build","label_ja":"雨の路地裏灯り","label_en":"Mac & PC: build","topic_en":"Rainy Cobblestone Alley","fmt":"coop"}"#.to_string(),
+        ];
+        for t in lines {
+            evs.push(format!(r#"{{"t":"line","who":"Mac","seg":"s1","text":"{}"}}"#, t));
+        }
+        test_publish_events(&evs);
+    }
+
+    fn left_col() -> Vec<u8> {
+        let mut buf = vec![0u8; WIDTH * HEIGHT * 3];
+        draw_code_column(&mut buf, 0);
+        buf
+    }
+
+    fn region_ink(buf: &[u8], y0: i32, y1: i32) -> u32 {
+        let mut n = 0u32;
+        for y in y0.max(0)..y1.min(HEIGHT as i32) {
+            for x in 0..PANEL_W {
+                let i = ((y as usize) * WIDTH + x as usize) * 3;
+                if i + 2 < buf.len() && (buf[i] > 20 || buf[i + 1] > 20 || buf[i + 2] > 20) {
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
+
+    #[test]
+    fn desk_captions_fit_and_pass_the_fuse() {
+        assert!(crate::nukumi_outfit::text_width_cjk(DESK_CAPTION_JA) <= HEAD_MAX_W, "ja {}", crate::nukumi_outfit::text_width_cjk(DESK_CAPTION_JA));
+        assert!(crate::nukumi_outfit::text_width(DESK_CAPTION_EN) <= HEAD_MAX_W, "en {}", crate::nukumi_outfit::text_width(DESK_CAPTION_EN));
+        assert!(matches!(crate::fuse::check_text(DESK_CAPTION_JA, false), Verdict::Allow));
+        assert!(matches!(crate::fuse::check_english(DESK_CAPTION_EN), Verdict::Allow));
+        assert!(!DESK_CAPTION_EN.to_ascii_lowercase().contains("ai"));
+        assert!(DESK_CAPTION_JA_Y >= 0 && DESK_CAPTION_EN_Y + crate::nukumi_outfit::GLYPH_CELL as i32 <= PANEL_H);
+    }
+
+    #[test]
+    fn coop_workspace_starts_at_the_top_and_the_caption_sits_behind_the_code() {
+        // Few lines: first content is at the top of the column (not under a 40 px heading), caption visible at the bottom.
+        publish_coop(&["# GOAL: a rainy alley at night"]);
+        let short = left_col();
+        let top_ink = region_ink(&short, 0, 18);
+        let mid_gap = region_ink(&short, 40, 80);
+        let cap_ink = region_ink(&short, DESK_CAPTION_JA_Y, PANEL_H);
+        assert!(top_ink > 20, "first workspace line should start at the top, ink={top_ink}");
+        assert_eq!(mid_gap, 0, "no leftover heading gap in the middle");
+        assert!(cap_ink > 20, "caption should show when the code is short, ink={cap_ink}");
+
+        // Enough lines to fill the column: the caption band is covered (code ink, not the caption).
+        let many: Vec<String> = (0..50).map(|i| format!("const line{i} = {i};")).collect();
+        let many_ref: Vec<&str> = many.iter().map(|s| s.as_str()).collect();
+        publish_coop(&many_ref);
+        let long = left_col();
+        let cap_long = region_ink(&long, DESK_CAPTION_JA_Y, PANEL_H);
+        assert!(cap_long > 20, "code that reaches the bottom still has ink");
+        // Most lit caption pixels must be overwritten once the code reaches the bottom (the rest of the band is the same dark fill).
+        let mut cap = 0u32;
+        let mut kept = 0u32;
+        for y in DESK_CAPTION_JA_Y..PANEL_H {
+            for x in 0..PANEL_W {
+                let i = ((y as usize) * WIDTH + x as usize) * 3;
+                if short[i] > 20 || short[i + 1] > 20 || short[i + 2] > 20 {
+                    cap += 1;
+                    if short[i..i + 3] == long[i..i + 3] {
+                        kept += 1;
+                    }
+                }
+            }
+        }
+        assert!(cap > 20, "short column has a caption");
+        assert!(kept * 100 < cap * 20, "code should hide the caption: kept={kept}/{cap}");
+    }
+
+    /// `DESK_PREVIEW_DIR=... cargo test --release --lib desk_caption -- --ignored dump_desk_caption_preview`
+    #[test]
+    #[ignore]
+    fn dump_desk_caption_preview() {
+        let Ok(dir) = std::env::var("DESK_PREVIEW_DIR") else { return };
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |name: &str, buf: &[u8]| {
+            let mut o = format!("P6\n{WIDTH} {HEIGHT}\n255\n").into_bytes();
+            o.extend_from_slice(buf);
+            std::fs::write(format!("{dir}/{name}.ppm"), o).unwrap();
+        };
+        publish_coop(&["# GOAL: a rainy alley at night", "# DONE WHEN: puddles reflect the lanterns", "# LINES: 12 / 750", "+ const alley = new THREE.Group();"]);
+        write("desk_short", &left_col());
+        let many: Vec<String> = (0..50).map(|i| format!("const lantern{i} = glow({i});")).collect();
+        let many_ref: Vec<&str> = many.iter().map(|s| s.as_str()).collect();
+        publish_coop(&many_ref);
+        write("desk_long", &left_col());
     }
 }
