@@ -349,6 +349,57 @@ def active_coder(work) -> str | None:
     return piece_coder(st.get("piece") or {})
 
 
+def chatter_path(work) -> Path:
+    return coop_dir(work) / "mac_chatter.json"
+
+
+def write_mac_chatter(work, text: str) -> None:
+    """PC 専念コーディング中に Mac がしゃべった英語ラインを直近2件だけ残す（PC のプロンプトに // で差し込む用）。"""
+    t = short(text, 100)
+    if not t:
+        return
+    p = chatter_path(work)
+    cur = read_mac_chatter(work)
+    if cur and cur[-1] == t:
+        return
+    cur = (cur + [t])[-2:]
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_name("mac_chatter.json.tmp")
+        tmp.write_text(json.dumps(cur, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, p)
+    except OSError:
+        pass
+
+
+def read_mac_chatter(work) -> list[str]:
+    p = chatter_path(work)
+    try:
+        d = json.loads(p.read_text(encoding="utf-8"))
+        if isinstance(d, list):
+            return [short(str(x), 100) for x in d if str(x).strip()][-2:]
+    except (OSError, ValueError):
+        pass
+    return []
+
+
+def extract_code_reply(lines: list[str]) -> str:
+    """PC がコード内に書いた // コメント返事（例: `// [PC]: ...`）を1行だけ拾う。"""
+    fallback = ""
+    for raw in lines or []:
+        s = (raw or "").strip()
+        if not s.startswith("//"):
+            continue
+        body = s[2:].strip()
+        if not body:
+            continue
+        if re.match(r"^\[?PC\]?\s*[:：]", body, re.I):
+            return short(re.sub(r"^\[?PC\]?\s*[:：]\s*", "", body, flags=re.I), 100)
+        if not fallback and len(body) >= 6:
+            fallback = short(body, 100)
+    return fallback
+
+
 def active_pc_coding_context(work) -> str:
     """PC 専念コーディング中（Mac しゃべくりターン）に Mac の漫才プロンプトへ渡す企画要旨＋実況キュー。"""
     st = load_state(work)
@@ -1125,7 +1176,8 @@ def turn_edit_budget(turn: int) -> int:
     return min(MAC_EDIT_LINES, MAC_EDIT_BASE_LINES << idx)
 
 
-def mac_user(piece: dict, pc: dict, note: str = "", memory_note: str = "") -> str:
+def mac_user(piece: dict, pc: dict, note: str = "", memory_note: str = "",
+             chatter_lines: list[str] | None = None) -> str:
     miss = " | ".join(pc.get("missing") or []) or ("NONE" if pc.get("none") else "(none given)")
     pick = pc.get("pick_text") or (str(pc.get("pick") or "") if pc.get("pick") else "")
     shown, has_fb = _shown_code(piece)
@@ -1164,6 +1216,12 @@ def mac_user(piece: dict, pc: dict, note: str = "", memory_note: str = "") -> st
                   "If you disagree, reply AGREE: NO, then PICK and EDIT.\n")
     if memory_note:
         s += memory_note + "\n"
+    if chatter_lines:
+        s += "--- Commented messages from Mac while you code silently ---\n"
+        for c in chatter_lines:
+            s += f"// [Mac]: {c}\n"
+        s += ("You may slip 1 short `// [PC]: ...` commented reply inside your code to talk back to Mac "
+              "(comments are stripped before Chrome runs it, so it won't break the scene).\n")
     return s + "Your reply now."
 
 
@@ -1919,11 +1977,18 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
 
                         mac_note = cv.visual_hint(work, piece)
                         mem_note = cm.prompt_block(work)
+                        chatter = read_mac_chatter(work) if coder == "robo" else []
                         turn_budget = turn_edit_budget(piece.get("turn") or 0)
                         mac_stream_cap = min(COOP_STREAM_LINES, turn_budget + 24) if turn_budget < MAC_EDIT_LINES else COOP_STREAM_LINES
-                        ask(coder, mac_system(coder_name, rev_name), mac_user(piece, pc_res, mac_note, mem_note), MAC_TOKENS, route_mac,
+                        ask(coder, mac_system(coder_name, rev_name),
+                            mac_user(piece, pc_res, mac_note, mem_note, chatter_lines=chatter), MAC_TOKENS, route_mac,
                             stream_lines=mac_stream_cap)
                         mac_res = mac_p.result(pc_res["missing"], bool(pc_res["none"] and not empty))
+                        if coder == "robo":
+                            pc_reply = extract_code_reply(mac_res.get("lines") or [])
+                            if pc_reply:
+                                put("# PC // REPLY: " + pc_reply)
+                                stats["pc_code_note"] = pc_reply
                         if mac_res.get("idea"):
                             cm.record_idea(work, piece.get("theme") or "", mac_res["idea"], turn=n)
                     if not finishing:
@@ -2032,6 +2097,7 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                     "close_why": stats.get("close_why") or piece.get("close_why") or "",
                     "browser_broken": bool(piece.get("browser_broken")),
                     "ever_rendered": bool(piece.get("last_ok_sig")),
+                    "pc_code_note": stats.get("pc_code_note") or "",
                     "retro": retro}
     save_state(work, st)
     ev.put(t="end", who=WHO[start_key], seg=seg, ok=ok, lines=stats["lines"])

@@ -86,6 +86,18 @@ class CoopMemoryTest(unittest.TestCase):
             self.assertIn("途中で1回つまずきましたが立て直しました", mc_line)
             self.assertIn("裏で思いつきを練り込んで次のお題を決めます", mc_line)
 
+    def test_mac_chatter_and_pc_comment_reply(self):
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            C.write_mac_chatter(work, "PC your ferris wheel looks like a donut!")
+            ch = C.read_mac_chatter(work)
+            self.assertEqual(ch, ["PC your ferris wheel looks like a donut!"])
+            u = C.mac_user(C.new_piece("robo") | {"goal": "g", "done_when": "d"}, {}, chatter_lines=ch)
+            self.assertIn("// [Mac]: PC your ferris wheel looks like a donut!", u)
+            self.assertIn("// [PC]:", u)
+            rep = C.extract_code_reply(["const a = 1;", "// [PC]: Adding spokes right now, relax!", "scene.add(a);"])
+            self.assertEqual(rep, "Adding spokes right now, relax!")
+
 
 if __name__ == "__main__":
     unittest.main()

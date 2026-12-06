@@ -1454,7 +1454,10 @@ class Show:
                  en=r.get("en", ""), en_beep=r.get("en_beep", ""), ttft_ms=r["ttft_ms"], gen_ms=r["gen_ms"], tok_s=r["tok_s"],
                  tok_s_src=r.get("tok_s_src", ""), surprise=r.get("surprise"), regen=r.get("regen", False), **vo)
         self.lines.append((k, r["text"]))
-        self.en_lines.append((k, r.get("en") or ""))
+        en_line = r.get("en") or ""
+        self.en_lines.append((k, en_line))
+        if k == "maru3" and en_line and cp.coop_on(self.work) and cp.active_coder(self.work) == "robo":
+            cp.write_mac_chatter(self.work, en_line)
         return True
 
     def round_voice(self, topic: str) -> None:
@@ -1683,6 +1686,11 @@ class Show:
         """行の合間に、絵のスレッドからの知らせを司会が読み、視聴者のお題がヒューズを通ったか確かめる。"""
         names = {k: SPEAKER[k] for k in KEYS}
         for ev, d in self.board.pop_events():
+            if ev == "end":
+                subj = d.get("subject")
+                pc_note = (getattr(subj, "outcome", None) or {}).get("pc_code_note") if subj is not None else ""
+                if pc_note:
+                    self.en_lines.append(("robo", f"[PC silently wrote in a // code comment]: {pc_note}"))
             if ev == "start":
                 r = sp.mc_start(d["subject"], names)
             else:
