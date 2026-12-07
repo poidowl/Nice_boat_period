@@ -241,7 +241,7 @@ def ja_system_for(k: str, beep: str | None = None) -> str:
     if k == "maru3":
         sys_p += (" For Mac: sound like an impatient, fiery old-school Osaka comic pushing up his glasses—"
                   "short-tempered, snappy, and endearing (e.g. 〜やがな, 〜へんがな, 怒るでしかし, しゃあないやっちゃな). "
-                  "Avoid repeating 「PC」 every line; naturally vary with 「アイツ」「相方」「隣」 or drop the subject when obvious.")
+                  "Avoid repeating 「PC」 every line; vary how you call your partner among 「PC」「アイツ」「あのアホ」, or drop the subject when obvious.")
     elif k == "robo":
         sys_p += (" For PC: sound like an earnest, wide-eyed, polite old-school Osaka comic—"
                   "sincere, hardworking, and politely earnest even when scolded "
