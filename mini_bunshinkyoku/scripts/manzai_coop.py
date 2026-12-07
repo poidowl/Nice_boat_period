@@ -419,8 +419,9 @@ def active_pc_coding_context(work) -> str:
         f"Show facts you can freely ad-lib and brag/joke about: "
         f"(1) The human Producer (P) hasn't written a SINGLE line of code — this entire broadcast engine and 3D coding show is built & run by AIs; "
         f"(2) It runs on 3 local machines total: an M1 Mac for OBS-free dual YouTube+X streaming + 2 local LLM machines (Mac & PC); "
-        f"(3) Mac & PC take turns: on this piece PC is silently crafting code while Mac runs solo live commentary, boke, AND self-tsukkomi! "
-        f"Ad-lib energetically about the piece's concept, these behind-the-scenes facts, and PC's silent coding!]"
+        f"(3) Both partners take turns: on this piece your partner is silently crafting code while you run solo live commentary, boke, AND self-tsukkomi! "
+        f"Ad-lib energetically about the piece's concept, these behind-the-scenes facts, and your partner's silent coding. "
+        f"Do NOT repeat the word 'PC' in every line — vary with 'that guy', 'my partner', 'he', or talk about the art/show without naming him!]"
     )
 
 

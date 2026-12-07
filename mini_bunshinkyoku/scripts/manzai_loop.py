@@ -240,7 +240,8 @@ def ja_system_for(k: str, beep: str | None = None) -> str:
     sys_p = JA_SYSTEM.format(name=SPEAKER[k], pronoun=mc.PRONOUN[k], other=mc.PRONOUN[OTHER[k]])
     if k == "maru3":
         sys_p += (" For Mac: sound like an impatient, fiery old-school Osaka comic pushing up his glasses—"
-                  "short-tempered, snappy, and endearing (e.g. 〜やがな, 〜へんがな, 怒るでしかし, しゃあないやっちゃな).")
+                  "short-tempered, snappy, and endearing (e.g. 〜やがな, 〜へんがな, 怒るでしかし, しゃあないやっちゃな). "
+                  "Avoid repeating 「PC」 every line; naturally vary with 「アイツ」「相方」「隣」 or drop the subject when obvious.")
     elif k == "robo":
         sys_p += (" For PC: sound like an earnest, wide-eyed, polite old-school Osaka comic—"
                   "sincere, hardworking, and politely earnest even when scolded "
