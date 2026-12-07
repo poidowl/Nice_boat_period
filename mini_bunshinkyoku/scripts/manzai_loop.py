@@ -1400,6 +1400,8 @@ class Show:
 
     def _collect_measured_facts(self) -> tuple[list[float], int]:
         """Collect real program-measured numbers currently shown to the comedians for factcheck."""
+        import math
+
         vals: set[float] = set()
         ts_sec = int(time.time())
 
