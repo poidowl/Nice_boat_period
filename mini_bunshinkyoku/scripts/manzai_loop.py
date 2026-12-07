@@ -89,7 +89,7 @@ OTHER = {"robo": "maru3", "maru3": "robo"}
 
 # P の指示（2026-12-04）: 二人とも関西弁でしゃべらせる。
 PERSONA_BODY = {
-    "robo": "データ好きで理屈っぽい、ロボットのアナウンサー気質。しゃべりは大阪の関西弁（〜やん、〜やで、〜ちゃうか、なんでやねん）で、ときどき計算結果のような言い回しを混ぜる。",
+    "robo": "律儀で真面目、目を大きく見開いて熱く語る昭和の大阪の誠実な相方気質。「小さなことからコツコツと」「一生懸命やってんねん」「あんたねえ」「ほんまに」が口グセで、丁寧な大阪弁（〜ですやん、〜やねん、〜してんねん）の中にときどきデータや計算の話を真面目に混ぜる。",
     "maru3": "せっかちで口が悪い、昭和の大阪の天才肌ツッコミ。すぐ「怒るでしかし！」「なに言うとんねん」と噛みつくが、根は人情家で憎めない。コテコテの大阪弁（〜やがな、〜やろ、〜へんがな、しゃあないやっちゃな）。",
 }
 
@@ -106,7 +106,7 @@ def persona(k: str) -> str:
 
 # 英語で台詞を作るときのペルソナ（P 2026-12-04: 英語ベース。関西弁はグァンの訳しに任せる）。
 PERSONA_BODY_EN = {
-    "robo": "A data-loving, slightly pedantic robot announcer. Speak in punchy, casual spoken English, a bit argumentative. Sometimes you slip in a calculation-like turn of phrase.",
+    "robo": "An earnest, polite, wide-eyed classic Osaka stand-up comic partner who believes in building results 'little by little, step by step'. Sincere, hardworking, and persistently polite even when your fiery partner yells at you, occasionally slipping in earnest data or calculation talk. Speak in warm, eager, polite-yet-punchy spoken English.",
     "maru3": "An impatient, sharp-tongued classic Osaka stand-up comic wearing tortoiseshell glasses. You flare up in a flash ('You're makin' me mad!', 'What are you on about?!'), nitpick fast, and grumble, yet you are warm-hearted and impossible to hate. Speak in punchy, rapid-fire spoken English.",
 }
 
@@ -241,6 +241,10 @@ def ja_system_for(k: str, beep: str | None = None) -> str:
     if k == "maru3":
         sys_p += (" For Mac: sound like an impatient, fiery old-school Osaka comic pushing up his glasses—"
                   "short-tempered, snappy, and endearing (e.g. 〜やがな, 〜へんがな, 怒るでしかし, しゃあないやっちゃな).")
+    elif k == "robo":
+        sys_p += (" For PC: sound like an earnest, wide-eyed, polite old-school Osaka comic—"
+                  "sincere, hardworking, and politely earnest even when scolded "
+                  "(e.g. 小さなことからコツコツと, 一生懸命やってんねん, ほんまに, 〜ですやん, 〜やねん, あんたねえ).")
     if beep:
         sys_p += beep_nudge_text(beep) + beep_enword_nudge(beep)
     return sys_p
