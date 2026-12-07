@@ -668,9 +668,64 @@ fn glyph_adv_cell(ch: char, latin_lg: bool) -> Option<(i32, &'static [u8])> {
 }
 
 /// Width of `name` in pixels (sum of advances).
+const ROBOT_EMOJI_ADV: i32 = 18;
+
+/// Draw a 16x16 colour robot emoji sprite (`🤖`, U+1F916) aligned inside the 24px UI glyph cell.
+fn draw_robot_emoji(buf: &mut [u8], buf_w: i32, buf_h: i32, x0: i32, y0: i32) {
+    const SPRITE: [&str; 16] = [
+        ".......yy.......",
+        ".......yy.......",
+        ".......ss.......",
+        "...ssssssssss...",
+        "..sbbbbbbbbbbs..",
+        "..sbddddddddbs..",
+        ".ssbdWWddWWdbss.",
+        ".ssbdCCddCCdbss.",
+        ".ssbddddddddbss.",
+        "..sbddddddddbs..",
+        "..sbdccddccdbs..",
+        "..sbddccccddbs..",
+        "..sbbbbbbbbbbs..",
+        "...ssssssssss...",
+        "................",
+        "................",
+    ];
+    let ox = x0 + 1;
+    let oy = y0 + 4;
+    for (dy, row) in SPRITE.iter().enumerate() {
+        let py = oy + dy as i32;
+        if py < 0 || py >= buf_h {
+            continue;
+        }
+        for (dx, ch) in row.bytes().enumerate() {
+            let col = match ch {
+                b'y' => [255, 214, 72],  // glowing antenna tip
+                b's' => [186, 204, 224], // silver frame / ears
+                b'b' => [96, 165, 250],  // robot head blue
+                b'd' => [22, 34, 54],    // dark visor face
+                b'W' => [240, 252, 255], // eye highlight
+                b'C' => [56, 232, 248],  // glowing cyan eyes
+                b'c' => [148, 226, 213], // smile / mouth grille
+                _ => continue,
+            };
+            let px = ox + dx as i32;
+            if px < 0 || px >= buf_w {
+                continue;
+            }
+            let i = ((py as usize) * (buf_w as usize) + (px as usize)) * 3;
+            if i + 3 <= buf.len() {
+                buf[i..i + 3].copy_from_slice(&col);
+            }
+        }
+    }
+}
+
 pub fn label_width(name: &str) -> i32 {
     name.chars()
         .map(|ch| {
+            if ch == '🤖' {
+                return ROBOT_EMOJI_ADV;
+            }
             glyph_index(ch)
                 .map(glyph_advance)
                 .unwrap_or(0)
@@ -735,7 +790,14 @@ pub fn text_width(text: &str) -> i32 {
 
 /// Width when ASCII is drawn at the CJK visual height (character captions and headings).
 pub fn text_width_cjk(text: &str) -> i32 {
-    text.chars().map(|ch| glyph_adv_cell(ch, true).map(|(a, _)| a).unwrap_or(0)).sum()
+    text.chars()
+        .map(|ch| {
+            if ch == '🤖' {
+                return ROBOT_EMOJI_ADV;
+            }
+            glyph_adv_cell(ch, true).map(|(a, _)| a).unwrap_or(0)
+        })
+        .sum()
 }
 
 /// Draw `text` with an optional dark outline. Missing glyphs are skipped (no tofu).
@@ -788,6 +850,10 @@ fn draw_ui_text_ex(
         for (dx, dy) in OFF {
             let mut cx = x;
             for ch in text.chars() {
+                if ch == '🤖' {
+                    cx += ROBOT_EMOJI_ADV;
+                    continue;
+                }
                 if let Some((adv, cell)) = glyph_adv_cell(ch, latin_lg) {
                     draw_cell_wh(buf, buf_w, buf_h, cell, cx + dx, y + dy, oc, 255);
                     cx += adv;
@@ -797,6 +863,11 @@ fn draw_ui_text_ex(
     }
     let mut cx = x;
     for ch in text.chars() {
+        if ch == '🤖' {
+            draw_robot_emoji(buf, buf_w, buf_h, cx, y);
+            cx += ROBOT_EMOJI_ADV;
+            continue;
+        }
         if let Some((adv, cell)) = glyph_adv_cell(ch, latin_lg) {
             draw_cell_wh(buf, buf_w, buf_h, cell, cx, y, c, 255);
             cx += adv;
