@@ -94,66 +94,66 @@ TITLE_JA = SHOW_JA
 KEEP_FINISHED = 6
 PAST_TITLES = 12          # ゴール決めに渡す直近の題の数（P 12/5 20:43）
 GOAL_HINTS = (
-    "a kettle on a wood stove",
-    "a marble run",
-    "meshing gears in a clock",
-    "a subway car interior",
-    "origami cranes in a breeze",
-    "a potter's wheel",
-    "a pinball table",
-    "a greenhouse at noon",
-    "a suspension bridge",
-    "a carnival carousel",
-    "a cat in a windowsill",
-    "rain on a cobbled street",
-    "a construction crane",
-    "a field of satellite dishes",
-    "a bubbling pot of soup",
-    "a loom weaving cloth",
-    "an observatory dome",
-    "a spiral staircase",
-    "a conveyor of parcels",
-    "a desert oasis",
-    "a bamboo grove",
-    "a record player",
-    "a desk lamp and a book",
-    "a chess endgame",
-    "a flock of paper airplanes",
-    "a waterfall into a pool",
-    "a ferris wheel",
-    "a hot-air balloon",
-    "a volcano at night",
-    "a sundial in a garden",
-    "a steam locomotive",
-    "a scarecrow in a field",
-    "a water wheel at a mill",
-    "a telescope on a roof",
-    "a swing set",
-    "a bakery oven",
-    "a grand piano",
-    "a drum kit",
-    "a spinning top",
-    "a kite over a park",
-    "a campfire and tent",
-    "an hourglass",
-    "a metronome",
-    "a fountain in a square",
-    "a climbing vine on a trellis",
-    "one slow orbiting camera",
-    "a pile of bouncing rigid bodies",
-    "recursive branching stems",
-    "a lattice of instanced boxes",
-    "a single sweeping spotlight",
-    "cloth-like hanging strips",
-    "low-poly faceted stone",
-    "a looping conveyor belt",
-    "stacked rotating rings",
-    "a cutaway room interior",
-    "vertex-colored terrain",
-    "a helix of small spheres",
-    "shadows from one hard light",
-    "a pendulum and escapement",
-    "dominoes about to fall",
+    # Hybrid / Neon Arena (14)
+    "neon predator chasing glowing boids with shockwave grid",
+    "black-hole gravity pinball warping a neon grid",
+    "autonomous brick-breaker with shader ripple explosions",
+    "territory war of glowing swarms on a plasma field",
+    "orbital duel of two gravity cores flinging sparks",
+    "neon air-hockey rally sending shockwaves through the floor",
+    "laser turret defending a glowing core against ember swarms",
+    "magnetic billiard balls distorting a cybernetic lattice",
+    "twin comets colliding over a luminous distortion field",
+    "cybernetic fireflies triggering aurora ripples on impact",
+    "autonomous sumo bots knocking sparks across a warped ring",
+    "pulsing sonar lighthouse revealing drifting luminous shoals",
+    "chain-lightning pinball bumpers on a holographic mesh",
+    "bouncing plasma orbs carving trails over a grid horizon",
+    # GLSL Fragment Shaders (14)
+    "kaleidoscope raymarched neon tunnel",
+    "interference plasma waves and glowing rings",
+    "metaball lava lamp in a shader",
+    "synthwave ocean horizon with pulsing sun",
+    "fractal crystal cavern in GLSL",
+    "domain-warped aurora curtains in a night sky",
+    "hypnotic voronoi energy cells pulsing with light",
+    "raymarched glowing torus knot floating in void",
+    "chromatic shockwave ripples across liquid mercury",
+    "cybernetic circuit board veins pulsing in GLSL",
+    "solar eclipse corona with turbulent plasma flares",
+    "stained-glass mandala rotating in polar coordinates",
+    "warp-speed hyperspace star tunnel in a shader",
+    "bioluminescent deep-sea caustic rays in GLSL",
+    # 2D Luminous Generative Fluid & Particles (14)
+    "curl-noise luminous particle vortex",
+    "strange attractor ribbon galaxy",
+    "chain-reaction fireworks over dark water",
+    "electric lightning arcs between drifting nodes",
+    "bioluminescent jellyfish drift",
+    "magnetic field lines traced by glowing iron filings",
+    "swirling koi pond with neon ripple rings",
+    "double-pendulum neon light painting trails",
+    "reaction-diffusion coral bloom on dark canvas",
+    "constellation web of orbiting star particles",
+    "luminous meteor shower skimming a curved atmosphere",
+    "harmonic spirograph orbits glowing in additive light",
+    "firefly lantern swirl rising through mist",
+    "plasma fountain arcs bouncing off invisible lenses",
+    # Autonomous Physics, Ecosystem & Kinetic 3D (14)
+    "falling-sand alchemy with fire water and oil",
+    "self-playing pinball bumper frenzy",
+    "maze-solving racers leaving neon trails",
+    "predator-prey cellular ecosystem",
+    "3D interlocking planetary gears",
+    "autonomous ant colony carving luminous pheromone trails",
+    "self-playing neon snake hunting glowing orbs",
+    "gravity slingshot of planets around a binary star",
+    "domino cascade of glowing neon tiles",
+    "3D kinetic sculpture of counter-rotating light rings",
+    "bouncing soft-body jelly blobs colliding in a tank",
+    "autonomous pong rally accelerating with neon sparks",
+    "swarm of origami drones flying in 3D formation",
+    "clockwork orrery with glowing orbital paths",
 )
 
 
@@ -756,50 +756,54 @@ TONE = ("The host's tone rule: you REALLY cooperate on the work, but in your spo
 
 BASE = ("You are {me}, a computer comedian on a live manzai stream called ライブコンビ漫才コーディング. "
         "Your partner is {partner}. On screen, you two "
-        "build ONE small 3D scene together with three.js. Mac writes the code toward the goal, and also "
-        "fixes rejected lines. PC does not write code: PC looks at the new lines that just went on screen "
-        "and any rejected parts, and talks. Mac's spoken lines reply to what PC said. "
-        "The scene is shown live in the centre of the stream. "
+        "build ONE live visual piece or autonomous mini-simulation together on a 390x338 canvas "
+        "(GLSL neon shader, 2D luminous particle flow, autonomous arcade/ecosystem physics, 2D+GLSL hybrid, or 3D scene). "
+        "Mac writes the code toward the goal, and also fixes rejected lines. PC does not write code: PC looks at the new lines "
+        "that just went on screen and any rejected parts, and talks. Mac's spoken lines reply to what PC said. "
+        "The piece is shown live in the centre of the stream. "
         "Plain ASCII only (no Japanese except in the _JA lines, no emoji, no markdown fences, no em dashes).")
 
 CONTRACT = ("THE CODE CONTRACT. The code is the BODY of a JavaScript function that the host runs as "
-            "build(THREE, scene, camera, Math). scene starts empty with soft lights; add things with scene.add(...). "
-            "The camera starts at (0, 2, 6) looking at (0, 0.5, 0); you may move it. For movement, end with "
-            "return function update(t, dt) { ... }; (t = seconds, dt = seconds per frame); keep update cheap.\n"
-            "Everything in three.js is allowed (any THREE.X geometry, material, light, curve, helper, any object property or "
-            "method, any Math.X, const let function if for while, arrays and their methods, arrow functions, objects, "
-            "obj.userData.anything) EXCEPT the forbidden list below. Index arrays with integers only: robots[i], legs[0]. "
-            "Colours are numbers like 0xff8800 (or '#ff8800'). Names that are not THREE / scene / camera / Math / document are your own "
-            "variables.\n"
-            "FORBIDDEN (the whole edit is thrown away if any of these appears): "
-            "(1) 3D text, fonts, and HTML in the picture: TextGeometry, Font, FontLoader, "
-            "FontFace, generateShapes, CSS2D, CSS3D, HTMLMesh. "
-            "2D canvas fillText / strokeText / measureText is allowed; every drawn character is replaced with X, "
-            "so no readable letters appear on the stream; "
-            "(2) network and loading from outside: fetch, XMLHttpRequest, WebSocket, EventSource, sendBeacon, import, "
-            "Worker, any Loader (TextureLoader, FileLoader, ImageLoader, ObjectLoader, ...), ImageUtils; "
-            "(3) dynamic code: eval, Function, setTimeout, setInterval, requestAnimationFrame, fromCharCode, atob, WebAssembly; "
-            "(4) page and global escape: window, globalThis, self, top, location, navigator, localStorage, "
-            "cookie, constructor, __proto__, prototype, call, apply, bind, toString, Object, Reflect, Proxy, "
-            "WebGLRenderer, domElement, ownerDocument; "
-            "(5) syntax: template literals, this, class, try, do, with, delete, async, await, spread (...), ?., regex, 'in', instanceof. "
-            "Ordinary strings are allowed (colours, names, shader source, fillText labels). "
-            "A string that contains a URL, an HTML tag, or a forbidden name is rejected. "
-            "In-code textures and canvas are allowed (CanvasTexture, DataTexture, Sprite, getContext, drawImage, "
-            "OffscreenCanvas, document.createElement('canvas') - document can do nothing else). Audio is allowed (it does not go to the stream). "
+            "build(THREE, scene, camera, Math, document, STAGE) on a 390x338 canvas (STAGE.W=390, STAGE.H=338). "
+            "For animation, end with return function update(t, dt) { ... }; (t = seconds, dt = seconds per frame); keep update cheap (<8ms).\n"
+            "STAGE helpers (for vivid 2D / GLSL / hybrid visuals, or combine with THREE 3D scene.add):\n"
+            "- STAGE.canvas2d() -> {canvas, ctx, W, H} (390x338 2D canvas; STAGE.clear(col), STAGE.fade(0.18), STAGE.glow(true) for additive trails).\n"
+            "- STAGE.hex(0xff6e40) / STAGE.rgba(0xff6e40, 0.7) for 2D colours.\n"
+            "- STAGE.shader('line1', 'line2', ...) for a fullscreen GLSL fragment shader. Built-in GLSL uniforms/varying: "
+            "varying vec2 vUv; uniform float uTime, uDt; uniform vec2 uRes; uniform sampler2D uTex; (auto-bound from canvas2d!) "
+            "uniform vec4 uPulse; (x, H-y, ageSec, power from STAGE.pulse(x, y, power)) uniform vec4 uData; (from STAGE.uniforms(a, b, c, d)).\n"
+            "- 3D is also available: scene starts with soft lights, camera at (0, 2, 6) looking at (0, 0.5, 0); any THREE.X and Math.X are allowed.\n"
+            "CHECKER RULES (violations reject the edit):\n"
+            "- Pass GLSL to STAGE.shader('line 1', 'line 2', ...) as separate comma-separated string arguments, one GLSL line per argument "
+            "(NEVER backticks, NEVER backslash-n, NEVER [...] string arrays).\n"
+            "- Inside shader strings, do not use forbidden JS words (window, self, frames, history, font, import, eval) even in variable names or comments, "
+            "and put a space after '<' in comparisons (e.g. 'i < 8', not 'i<8').\n"
+            "- For colour arrays in 2D canvas, store numbers like [0xff6e40, 0x40f5b8] and convert with STAGE.hex(c) or STAGE.rgba(c, 0.8) (never arrays of '#rrggbb' strings).\n"
+            "- Index arrays with integers only: arr[i]. Names other than THREE / scene / camera / Math / document / STAGE are your own variables.\n"
+            "- FORBIDDEN: 3D text/fonts/HTML (TextGeometry, Font*, CSS2D/3D, HTMLMesh; 2D fillText is allowed but masked to X), "
+            "network/loaders (fetch, WebSocket, import, Worker, *Loader, ImageUtils), dynamic code/timers (eval, Function, setTimeout, setInterval, requestAnimationFrame, atob, WebAssembly), "
+            "page escape (window, globalThis, self, location, navigator, constructor, __proto__, prototype, call, apply, bind, toString, Object, Reflect, Proxy, WebGLRenderer, domElement), "
+            "syntax (backticks, backslash, this, class, try, do, with, delete, async, await, ..., ?., regex, 'in', instanceof). "
             f"At most {cc.MAX_BYTES} bytes and {cc.MAX_LINES} lines.\n"
             "Skeleton:\n"
-            "const items = [];\n"
-            "for (let i = 0; i < 3; i++) {\n"
-            "  const g = new THREE.Group();\n"
-            "  g.add(new THREE.Mesh(new THREE.BoxGeometry(0.5, 0.5, 0.5), new THREE.MeshStandardMaterial({ color: 0x55aaff })));\n"
-            "  g.position.x = i - 1;\n"
-            "  g.userData.phase = i;\n"
-            "  scene.add(g);\n"
-            "  items.push(g);\n"
+            "const st = STAGE.canvas2d();\n"
+            "const ctx = st.ctx;\n"
+            "const cols = [0xff6e40, 0x40f5b8, 0x4f8bff];\n"
+            "const orbs = [];\n"
+            "for (let i = 0; i < 18; i++) {\n"
+            "  orbs.push({ x: 40 + (i * 53) % 310, y: 40 + (i * 71) % 258, vx: Math.cos(i) * 2.2, vy: Math.sin(i) * 2.2, c: cols[i % 3] });\n"
             "}\n"
             "return function update(t, dt) {\n"
-            "  for (let i = 0; i < items.length; i++) { items[i].position.y = Math.sin(t * 2 + items[i].userData.phase) * 0.2; }\n"
+            "  STAGE.fade(0.18);\n"
+            "  STAGE.glow(true);\n"
+            "  for (let i = 0; i < orbs.length; i++) {\n"
+            "    const o = orbs[i];\n"
+            "    o.x += o.vx; o.y += o.vy;\n"
+            "    if (o.x < 10 || o.x > STAGE.W - 10) { o.vx = -o.vx; STAGE.pulse(o.x, o.y, 0.9); }\n"
+            "    if (o.y < 10 || o.y > STAGE.H - 10) { o.vy = -o.vy; STAGE.pulse(o.x, o.y, 0.9); }\n"
+            "    ctx.fillStyle = STAGE.hex(o.c);\n"
+            "    ctx.beginPath(); ctx.arc(o.x, o.y, 4, 0, Math.PI * 2); ctx.fill();\n"
+            "  }\n"
             "};")
 
 
@@ -839,8 +843,10 @@ def goal_system(me: str, call: int, last_piece: str = "", last_lines: int = 0, l
     elif last_lines:
         load_note = f" The last piece's LINES was {last_lines}."
     return (BASE.format(me=name, partner=partner) + "\nFirst you two fix the GOAL, what counts as DONE, and LINES "
-            "(how many non-empty lines of code the finished scene must have, a minimum). The scene is made "
-            "from simple 3D shapes, lights and movement (no text, no images)." + prior + load_note + "\n"
+            "(how many non-empty lines of code the finished scene must have, a minimum). Pick the visual medium "
+            "that looks most striking for the idea: glowing 2D particles, autonomous physics/ecosystem battle, "
+            "fullscreen GLSL shader, 2D+shader shockwave hybrid, or 3D kinetic shapes (no readable text, no external images)."
+            + prior + load_note + "\n"
             + TONE + "\n" + role + "\n"
             "Reply with EXACTLY these 8 lines and nothing else:\n"
             "JAB: one short tease about your partner's sloppy wording (or about their last piece if there was none yet)\n"

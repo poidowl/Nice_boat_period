@@ -101,5 +101,26 @@ class VisualHealthTest(unittest.TestCase):
         self.assertTrue(chk.body.rstrip().endswith("};"))
 
 
+    def test_analyze_runnable_detects_stage_shader_and_canvas2d(self):
+        code = (
+            "const st = STAGE.canvas2d();\n"
+            "STAGE.shader('void main() { gl_FragColor = vec4(1.0); }');\n"
+            "return function update(t, dt) { STAGE.fade(0.2); };\n"
+        )
+        info = cv.analyze_runnable(code)
+        self.assertTrue(info["has_return"])
+        self.assertTrue(info["uses_shader"])
+        self.assertTrue(info["uses_canvas2d"])
+
+    def test_browser_note_formats_shader_compile_error(self):
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            code = "STAGE.shader('void main() { syntax_err }');\nreturn function update(t, dt) {};\n"
+            self._write_status(work, code, "rejected", "shader_compile", "ERROR: 0:3: 'syntax_err' : undeclared identifier")
+            note = cv.browser_note(work, code)
+            self.assertIn("GLSL fragment shader failed to compile", note)
+            self.assertIn("syntax_err", note)
+
+
 if __name__ == "__main__":
     unittest.main()

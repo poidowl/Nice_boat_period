@@ -115,7 +115,9 @@ class PageRuntime(unittest.TestCase):
         self.assertIn("hat", self.good())
 
         sig = self.put(THROWS)
-        self.assertTrue(self.wait(lambda: self.status() == {"sig": sig, "state": "dropped", "reason": "update_error"}, 10),
+        self.assertTrue(self.wait(lambda: self.status().get("sig") == sig
+                                  and self.status().get("state") == "dropped"
+                                  and self.status().get("reason") == "update_error", 10),
                         self.status())
         sig = self.put(SLOW)
         self.assertTrue(self.wait(lambda: self.status().get("sig") == sig and self.status().get("state") in
@@ -153,6 +155,99 @@ class PageRuntime(unittest.TestCase):
         sig = self.put(src)
         self.start()
         self.assertTrue(self.wait(lambda: self.status() == {"sig": sig, "state": "ok", "reason": ""}, 20), self.status())
+
+    def test_stage_canvas2d_shader_hybrid_compile_rollback_and_disposal(self):
+        import coop_visual as cv  # noqa: E402
+
+        c2d_src = (
+            "const st = STAGE.canvas2d();\n"
+            "const ctx = st.ctx;\n"
+            "return function update(t, dt) {\n"
+            "  STAGE.clear(0x10131a);\n"
+            "  STAGE.glow(true);\n"
+            "  ctx.fillStyle = STAGE.hex(0xffaa33);\n"
+            "  ctx.fillRect(60, 60, 270, 218);\n"
+            "};\n"
+        )
+        hybrid_src = (
+            "const st = STAGE.canvas2d();\n"
+            "const ctx = st.ctx;\n"
+            "STAGE.shader(\n"
+            "  'precision mediump float;',\n"
+            "  'varying vec2 vUv;',\n"
+            "  'uniform float uTime;',\n"
+            "  'uniform vec2 uRes;',\n"
+            "  'uniform sampler2D uTex;',\n"
+            "  'uniform vec4 uPulse;',\n"
+            "  'uniform vec4 uData;',\n"
+            "  'void main() {',\n"
+            "  '  vec2 d = gl_FragCoord.xy - uPulse.xy;',\n"
+            "  '  float dist = length(d);',\n"
+            "  '  float ring = exp(-abs(dist - uPulse.z * 120.0) * 0.08) * exp(-uPulse.z * 1.2) * uPulse.w;',\n"
+            "  '  vec2 warp = vUv + (d / (dist + 8.0)) * ring * 0.02;',\n"
+            "  '  vec3 bg = vec3(0.10, 0.25, 0.55) + vec3(0.9, 0.4, 0.7) * ring;',\n"
+            "  '  vec3 fg = texture2D(uTex, warp).rgb;',\n"
+            "  '  gl_FragColor = vec4(bg + fg, 1.0);',\n"
+            "  '}'\n"
+            ");\n"
+            "STAGE.pulse(195, 169, 1.5);\n"
+            "STAGE.uniforms(1.0, 0.5, 0.25, 0.0);\n"
+            "return function update(t, dt) {\n"
+            "  STAGE.fade(0.2);\n"
+            "  STAGE.glow(true);\n"
+            "  ctx.fillStyle = STAGE.rgba(0x40f5b8, 0.9);\n"
+            "  ctx.fillRect(140, 120, 110, 98);\n"
+            "};\n"
+        )
+        bad_shader_src = (
+            "STAGE.shader('void main() { syntax_err }');\n"
+            "return function update(t, dt) {};\n"
+        )
+
+        # 1. Canvas 2D-only mode renders bright pixels without being wiped by empty 3D scene
+        sig_c2d = self.put(c2d_src)
+        self.start()
+        self.assertTrue(self.wait(lambda: self.status().get("sig") == sig_c2d and self.status().get("state") == "ok", 25), self.status())
+        time.sleep(0.4)
+        rgb_c2d = frame_rgb(self.work)
+        self.assertTrue(any(rgb_c2d[i] > 200 for i in range(0, len(rgb_c2d), 3)), "2D canvas bright rect must appear on frame")
+
+        # 2. 3-layer hybrid (canvas2d + GLSL shader + pulse + uniforms) renders ok
+        sig_hyb = self.put(hybrid_src)
+        self.assertTrue(self.wait(lambda: self.status().get("sig") == sig_hyb and self.status().get("state") == "ok", 15), self.status())
+        time.sleep(0.4)
+        rgb_hyb = frame_rgb(self.work)
+        self.assertTrue(any(rgb_hyb[i + 1] > 180 for i in range(0, len(rgb_hyb), 3)), "hybrid green+shader output must appear on frame")
+
+        # 3. Broken GLSL is immediately rejected with reason=shader_compile + non-empty error & browser_note
+        sig_bad = self.put(bad_shader_src)
+        self.assertTrue(
+            self.wait(lambda: self.status().get("sig") == sig_bad and self.status().get("state") == "rejected", 15),
+            self.status(),
+        )
+        stt = self.status()
+        self.assertEqual(stt.get("reason"), "shader_compile", stt)
+        self.assertTrue(bool((stt.get("error") or "").strip()), stt)
+        note = cv.browser_note(self.work, bad_shader_src)
+        self.assertIn("GLSL fragment shader failed to compile", note)
+
+        # 4. 20 module swaps with unique shaders + 2D canvases succeed cleanly without hanging/leaking
+        for k in range(20):
+            r_col = f"{0.15 + (k % 5) * 0.15:.2f}"
+            swap_src = (
+                "const st = STAGE.canvas2d();\n"
+                "STAGE.shader(\n"
+                "  'varying vec2 vUv;',\n"
+                "  'uniform sampler2D uTex;',\n"
+                f"  'void main() {{ gl_FragColor = vec4({r_col}, 0.3, 0.6, 1.0) + texture2D(uTex, vUv) * 0.2; }}'\n"
+                ");\n"
+                f"return function update(t, dt) {{ STAGE.clear(0x10131a); const _k = {k}; }};\n"
+            )
+            sig_k = self.put(swap_src)
+            self.assertTrue(
+                self.wait(lambda s=sig_k: self.status().get("sig") == s and self.status().get("state") == "ok", 10),
+                f"swap {k} failed: {self.status()}",
+            )
 
 
 if __name__ == "__main__":
