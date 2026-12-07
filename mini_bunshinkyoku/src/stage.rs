@@ -2936,6 +2936,11 @@ const EN_FLASH_RADIUS: i32 = 14;
 pub fn draw_en_flash(buf: &mut [u8], card: &SubtitleOverlay) {
     let (w, h) = (card.width as i32, card.height as i32);
     let x0 = CROP_CENTRE_X - w / 2;
+    let y0 = if crate::selfportrait::is_big_scroll() {
+        526 + (152 - h).max(0) / 2
+    } else {
+        EN_FLASH_Y
+    };
     for dy in 0..h {
         let edge = dy.min(h - 1 - dy);
         let inset = if edge < EN_FLASH_RADIUS {
@@ -2944,9 +2949,9 @@ pub fn draw_en_flash(buf: &mut [u8], card: &SubtitleOverlay) {
         } else {
             0
         };
-        fill_rect(buf, x0 + inset, EN_FLASH_Y + dy, w - 2 * inset, 1, [18, 28, 22], 210);
+        fill_rect(buf, x0 + inset, y0 + dy, w - 2 * inset, 1, [18, 28, 22], 210);
     }
-    blit_keyed(buf, card, x0, EN_FLASH_Y);
+    blit_keyed(buf, card, x0, y0);
 }
 
 fn blit_keyed(buf: &mut [u8], overlay: &SubtitleOverlay, x0: i32, y0: i32) {
