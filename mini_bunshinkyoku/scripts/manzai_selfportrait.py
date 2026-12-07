@@ -284,6 +284,80 @@ class Yielder:
         return False
 
 
+def _stream_chat_completions(url: str, model: str, system: str, user: str, max_tokens: int, timeout: float,
+                             stats: dict, should_stop=lambda: False, max_lines: int | None = None):
+    """Fallback OpenAI-compatible SSE streamer for servers without llama.cpp's /apply-template (e.g. Strata)."""
+    cap = MAX_LINES if max_lines is None else max_lines
+    t0 = time.monotonic()
+    stats.update(yields=0, chunks=1, yield_wait_s=0.0)
+    body = {
+        "model": model,
+        "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+        "max_tokens": max_tokens,
+        "temperature": 0.4,
+        "stream": True,
+        "chat_template_kwargs": {"enable_thinking": False, "reasoning_effort": "off"},
+    }
+    endpoint = url.rstrip("/") + "/chat/completions"
+    req = urllib.request.Request(endpoint, data=json.dumps(body).encode(),
+                                 headers={"Content-Type": "application/json"})
+    text = ""
+    emitted = 0
+    used = 0
+    n_lines = 0
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        for raw in r:
+            s = raw.decode("utf-8", "replace").strip()
+            if not s.startswith("data:"):
+                continue
+            payload = s[5:].strip()
+            if payload == "[DONE]":
+                break
+            try:
+                j = json.loads(payload)
+            except ValueError:
+                continue
+            choices = j.get("choices") or []
+            c = ""
+            if choices and isinstance(choices[0], dict):
+                delta = choices[0].get("delta") or {}
+                c = delta.get("content") or ""
+            if c:
+                if "ttft_s" not in stats:
+                    stats["ttft_s"] = round(time.monotonic() - t0, 2)
+                used += 1
+                text += c
+            timings = j.get("timings") or {}
+            if timings:
+                stats["timings"] = timings
+                try:
+                    pps = float(timings.get("predicted_per_second") or 0)
+                except (TypeError, ValueError):
+                    pps = 0.0
+                if 0 < pps < 10000:
+                    stats["tok_s"] = pps
+            while True:
+                nl = text.find("\n", emitted)
+                if nl < 0:
+                    break
+                line = strip_think_prefix(text[emitted:nl]).rstrip()
+                emitted = nl + 1
+                if line.strip():
+                    n_lines += 1
+                    yield line
+            if should_stop() or n_lines >= cap:
+                break
+    tail = strip_think_prefix(text[emitted:]).strip()
+    if tail and n_lines < cap and not should_stop():
+        yield tail
+    wall = time.monotonic() - t0
+    stats["tokens"] = used
+    stats["gen_s"] = round(wall, 2)
+    stats["wall_s"] = round(wall, 2)
+    if "tok_s" not in stats and used > 0 and wall > 0:
+        stats["tok_s"] = round(used / wall, 2)
+
+
 def stream_yielding(url: str, model: str, system: str, user: str, max_tokens: int, timeout: float, stats: dict,
                     should_stop=lambda: False, gate: BrainGate | None = None, slot: int | None = None,
                     grace: float = 1.5, max_lines: int | None = None):
@@ -291,12 +365,22 @@ def stream_yielding(url: str, model: str, system: str, user: str, max_tokens: in
     空いたら続き（それまでの出力をプロンプトの後ろに付けて）から書かせる。
 
     llama.cpp の /apply-template + /completion（id_slot で専用の枠、cache_prompt で続きは前置きを再計算しない）。
+    Strata 等の OpenAI 互換サーバー（/apply-template が 404）の場合は /chat/completions SSE に自動フォールバックする。
     """
     root = server_root(url)
-    tmpl = _post_json(root + "/apply-template", {
-        "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
-        "chat_template_kwargs": {"enable_thinking": False, "reasoning_effort": "off"},
-    })["prompt"]
+    try:
+        tmpl = _post_json(root + "/apply-template", {
+            "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+            "chat_template_kwargs": {"enable_thinking": False, "reasoning_effort": "off"},
+        })["prompt"]
+    except urllib.error.HTTPError as exc:
+        if exc.code in (404, 405, 501):
+            yield from _stream_chat_completions(
+                url, model, system, user, max_tokens, timeout, stats,
+                should_stop=should_stop, max_lines=max_lines,
+            )
+            return
+        raise
     y = Yielder(root, slot, gate)
     text = ""          # これまでに書いた全文（続きのプロンプトに付ける）
     emitted = 0        # text の何文字目まで行として出したか
