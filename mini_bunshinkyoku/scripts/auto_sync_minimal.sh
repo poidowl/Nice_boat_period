@@ -102,14 +102,19 @@ main() {
   fi
 
   local build_ok=1
+  local used_remote_build=0
   if [ "$need_bin_reload" = "1" ]; then
-    if (
+    if build_release_on_remote "$branch" "$head_sha" "$bin_path"; then
+      used_remote_build=1
+      reload_running_mini "$bin_path"
+      echo "[auto_sync] remote-built on ${MINI_REMOTE_BUILDER:-m6-builder} and hot-reloaded binary ($head_sha)"
+    elif (
       cd "$repo_dir/mini_bunshinkyoku"
       cargo build --release --quiet
     ); then
       rm -f "$repo_dir/mini_bunshinkyoku/Cargo.lock"
       reload_running_mini "$bin_path"
-      echo "[auto_sync] built and hot-reloaded binary ($head_sha)"
+      echo "[auto_sync] built locally and hot-reloaded binary ($head_sha)"
     else
       rm -f "$repo_dir/mini_bunshinkyoku/Cargo.lock"
       build_ok=0
@@ -127,7 +132,11 @@ main() {
   python3 "$repo_dir/mini_bunshinkyoku/scripts/publish_live_gist.py" --work "$live_work_dir" --repo "$repo_dir" >/dev/null 2>&1 || true
 
   # Tests are logged after the swap so a slow or failing run cannot block it.
-  log_cargo_tests "$repo_dir" || echo "[auto_sync] *** TESTS FAILED: could not run the test logger ***" >&2
+  if [ "$used_remote_build" = "1" ]; then
+    log_remote_cargo_tests || log_cargo_tests "$repo_dir" || echo "[auto_sync] *** TESTS FAILED: could not run the test logger ***" >&2
+  else
+    log_cargo_tests "$repo_dir" || echo "[auto_sync] *** TESTS FAILED: could not run the test logger ***" >&2
+  fi
 
   if [ "$build_ok" != "1" ]; then
     exit 1
@@ -161,6 +170,90 @@ reload_manzai_loop() {
   else
     echo "[auto_sync] manzai_loop.py ($mpid) is not supervised by kantoku_mini.py; skipping auto-kill to avoid launchd reap"
   fi
+}
+
+# Builds the release binary on a faster Apple Silicon Mac over SSH (default: m6-builder)
+# and copies the resulting binary back atomically so the broadcast Mac stays CPU-free.
+# Returns non-zero on any failure so the caller cleanly falls back to local cargo build.
+build_release_on_remote() {
+  local branch="$1"
+  local head_sha="$2"
+  local bin_path="$3"
+  local remote="${MINI_REMOTE_BUILDER:-m6-builder}"
+  local remote_repo="${MINI_REMOTE_REPO:-~/Nice_boat_period_minimal}"
+  local dep_target="${MINI_MACOSX_DEPLOYMENT_TARGET:-15.0}"
+
+  if [ -z "$remote" ] || [ "$remote" = "off" ] || [ "$remote" = "none" ]; then
+    return 1
+  fi
+  if ! command -v ssh >/dev/null 2>&1 || ! command -v scp >/dev/null 2>&1; then
+    return 1
+  fi
+
+  local tmp_bin="${bin_path}.new"
+  mkdir -p "$(dirname "$bin_path")"
+  rm -f "$tmp_bin"
+
+  if ! ssh -o BatchMode=yes -o ConnectTimeout=5 "$remote" \
+    "set -euo pipefail; export PATH=\"\$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin\"; export MACOSX_DEPLOYMENT_TARGET='$dep_target'; cd $remote_repo; git fetch --quiet origin '+refs/heads/$branch:refs/remotes/origin/$branch'; git checkout --quiet --detach '$head_sha'; cd mini_bunshinkyoku; cargo build --release --quiet; rm -f Cargo.lock"; then
+    echo "[auto_sync] remote build on $remote failed; falling back to local build" >&2
+    return 1
+  fi
+
+  if ! scp -q -o BatchMode=yes -o ConnectTimeout=5 \
+    "$remote:$remote_repo/mini_bunshinkyoku/target/release/mini_bunshinkyoku" "$tmp_bin"; then
+    rm -f "$tmp_bin"
+    echo "[auto_sync] scp from $remote failed; falling back to local build" >&2
+    return 1
+  fi
+  chmod +x "$tmp_bin"
+
+  if ! "$tmp_bin" --help >/dev/null 2>&1; then
+    rm -f "$tmp_bin"
+    echo "[auto_sync] remote binary failed --help sanity check on this Mac; falling back to local build" >&2
+    return 1
+  fi
+
+  mv -f "$tmp_bin" "$bin_path"
+
+  local sidecar tmp_sc
+  for sidecar in yosouya_kouzu mimi_kansa; do
+    tmp_sc="$(dirname "$bin_path")/${sidecar}.new"
+    if scp -q -o BatchMode=yes -o ConnectTimeout=5 \
+      "$remote:$remote_repo/mini_bunshinkyoku/target/release/$sidecar" "$tmp_sc" 2>/dev/null; then
+      chmod +x "$tmp_sc"
+      mv -f "$tmp_sc" "$(dirname "$bin_path")/$sidecar"
+    else
+      rm -f "$tmp_sc"
+    fi
+  done
+  return 0
+}
+
+# Runs `cargo test --release` on the remote builder so post-swap test logging also keeps M1 CPU free.
+log_remote_cargo_tests() {
+  local remote="${MINI_REMOTE_BUILDER:-m6-builder}"
+  local remote_repo="${MINI_REMOTE_REPO:-~/Nice_boat_period_minimal}"
+  local dep_target="${MINI_MACOSX_DEPLOYMENT_TARGET:-15.0}"
+  local limit="${MINI_CARGO_TEST_TIMEOUT_SECS:-600}"
+  case "$limit" in
+    ''|*[!0-9]*) limit=600 ;;
+  esac
+  if [ -z "$remote" ] || [ "$remote" = "off" ] || [ "$remote" = "none" ]; then
+    return 1
+  fi
+  local log
+  log="$(mktemp "${TMPDIR:-/tmp}/auto_sync_remote_test.XXXXXX")" || return 1
+  local rc=0
+  if ssh -o BatchMode=yes -o ConnectTimeout=5 "$remote" \
+    "set -euo pipefail; export PATH=\"\$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin\"; export MACOSX_DEPLOYMENT_TARGET='$dep_target'; cd $remote_repo/mini_bunshinkyoku; cargo test --release --quiet; rm -f Cargo.lock" >"$log" 2>&1; then
+    rc=0
+  else
+    rc=$?
+  fi
+  report_cargo_test_log "$log" "$rc" "0" "$limit" || true
+  rm -f "$log"
+  return 0
 }
 
 # Runs `cargo test` and prints a single result line. The raw log is deleted and
