@@ -2857,7 +2857,7 @@ pub const CB_MC_DETAIL: &str = "台本（LLMなし）";
 /// Defaults, overridden by the spool fields `model` / `spec` the orchestrator writes.
 pub const CB_PC_MODEL: &str = "Qwen4-35B-A3B UD-Q4_K_XL";
 pub const CB_PC_SPEC: &str = "32GB RAM Gefo4060";
-pub const CB_MAC_MODEL: &str = "Qwen4-35B-A3B UD-Q3_K_XL";
+pub const CB_MAC_MODEL: &str = "Qwen4-35B-A3B GSQ-RCO-IQ3_XXS";
 pub const CB_MAC_SPEC: &str = "M6 Mac mini 32GB";
 /// Height of the compact manzai C.B. bar (same as the plain lineup). The old tall left block is gone.
 pub const CB_MANZAI_H: i32 = CB_LINEUP_H;
