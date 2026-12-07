@@ -496,7 +496,7 @@ class EndToEndTest(unittest.TestCase):
             self.assertTrue(llm)
             for o in llm:
                 self.assertEqual(o["machine"], "PC" if o["role"] == "robo" else "Mac")
-                self.assertEqual(o["model"], {"robo": "Qwen4-35B-A3B UD-Q4_K_XL", "maru3": "Qwen4-35B-A3B GSQ-RCO-IQ3_XXS"}[o["role"]])
+                self.assertEqual(o["model"], {"robo": "Qwen4-35B-A3B UD-Q4_K_XL", "maru3": "Qwen4-35B GSQ-IQ3_XXS"}[o["role"]])
                 self.assertEqual(o["spec"], {"robo": "32GB RAM Gefo4060", "maru3": "M6 Mac mini 32GB"}[o["role"]])
                 self.assertIn("tok_s", o)
             # MC の行にはマシン情報を付けない
@@ -921,7 +921,7 @@ class CbModelTest(unittest.TestCase):
     def test_defaults_and_overrides(self):
         a = L.build_args(["--work", tempfile.gettempdir()])
         self.assertEqual((a.robo_cb_model, a.robo_spec), ("Qwen4-35B-A3B UD-Q4_K_XL", "32GB RAM Gefo4060"))
-        self.assertEqual((a.maru3_cb_model, a.maru3_spec), ("Qwen4-35B-A3B GSQ-RCO-IQ3_XXS", "M6 Mac mini 32GB"))
+        self.assertEqual((a.maru3_cb_model, a.maru3_spec), ("Qwen4-35B GSQ-IQ3_XXS", "M6 Mac mini 32GB"))
         b = L.build_args(["--work", tempfile.gettempdir(), "--maru3-spec", "M6 Mac mini 64GB"])
         self.assertEqual(b.maru3_spec, "M6 Mac mini 64GB")
 
