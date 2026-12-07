@@ -155,6 +155,11 @@ pub struct ManzaiLine {
     /// English word or short phrase from `en` that the translator rendered as the Japanese beep word
     /// (`en_beep` from the orchestrator). Empty = no mapping; the flash is then hidden on a beep line.
     pub en_beep: String,
+    /// Program-measured numeric facts known to the orchestrator for this turn (`facts` array).
+    /// Used by `factcheck_llm_line_with_facts` to distinguish real measured numbers from fabrications.
+    pub facts: Vec<f64>,
+    /// UNIX timestamp (seconds) when `facts` were measured (`facts_ts`).
+    pub facts_ts: u64,
 }
 
 impl ManzaiLine {
@@ -265,6 +270,27 @@ pub fn json_f64(obj: &str, field: &str) -> Option<f64> {
     num.parse().ok()
 }
 
+fn json_f64_array(obj: &str, field: &str) -> Vec<f64> {
+    let pat = format!("\"{}\"", field);
+    let Some(pos) = obj.find(&pat) else {
+        return Vec::new();
+    };
+    let Some(after) = obj[pos + pat.len()..].trim_start().strip_prefix(':') else {
+        return Vec::new();
+    };
+    let Some(inner) = after.trim_start().strip_prefix('[') else {
+        return Vec::new();
+    };
+    let Some(end) = inner.find(']') else {
+        return Vec::new();
+    };
+    inner[..end]
+        .split(',')
+        .filter_map(|tok| tok.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite())
+        .collect()
+}
+
 /// Parse one spool file body. `None` = malformed (the file is removed and acked as dropped).
 pub fn parse_line(body: &str) -> Option<ManzaiLine> {
     let seq = json_u64(body, "seq")?;
@@ -315,6 +341,16 @@ pub fn parse_line(body: &str) -> Option<ManzaiLine> {
             )
         } else {
             None
+        },
+        facts: if kind == LineKind::Llm {
+            json_f64_array(body, "facts")
+        } else {
+            Vec::new()
+        },
+        facts_ts: if kind == LineKind::Llm {
+            json_u64(body, "facts_ts").unwrap_or(0)
+        } else {
+            0
         },
     })
 }

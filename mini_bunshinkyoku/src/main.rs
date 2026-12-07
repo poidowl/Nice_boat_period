@@ -33,8 +33,8 @@ const GONG_LEVEL: f64 = 0.42;
 const GONG_TAIL_MS: u32 = GONG_MS;
 use mini_bunshinkyoku::flash;
 use mini_bunshinkyoku::factcheck::{
-    factcheck_llm_line, has_unfilled_placeholder, strip_factcheck_note, FactCheckOutcome,
-    FactStatus, MeasurementBank,
+    factcheck_llm_line, factcheck_llm_line_with_facts, has_unfilled_placeholder,
+    strip_factcheck_note, FactCheckOutcome, FactStatus, MeasurementBank,
 };
 use mini_bunshinkyoku::fuse::{
     check_english, check_text, inspect_event, AirState, GateOutcome, InputSource, Verdict,
@@ -414,6 +414,9 @@ struct UtteranceMeta {
     manzai_zh_start: Option<f64>,
     /// Model id (with quant) for the Mac/PC subtitle credit; empty = none (司会, or unknown).
     manzai_model: String,
+    /// Program-measured numeric facts from the manzai spool (`facts` / `facts_ts`).
+    manzai_facts: Vec<f64>,
+    manzai_facts_ts: u64,
 }
 
 impl UtteranceMeta {
@@ -436,6 +439,8 @@ impl UtteranceMeta {
             manzai_voice: None,
             manzai_zh_start: None,
             manzai_model: String::new(),
+            manzai_facts: Vec::new(),
+            manzai_facts_ts: 0,
         }
     }
 }
@@ -2353,6 +2358,18 @@ fn gate_and_factcheck_utterance(
     src_tag: &str,
     bank: &MeasurementBank,
 ) -> FactCheckedSpeak {
+    gate_and_factcheck_utterance_with_facts(spk, raw_line, src, src_tag, bank, &[], 0)
+}
+
+fn gate_and_factcheck_utterance_with_facts(
+    spk: &str,
+    raw_line: &str,
+    src: InputSource,
+    src_tag: &str,
+    bank: &MeasurementBank,
+    measured_facts: &[f64],
+    measured_facts_ts: u64,
+) -> FactCheckedSpeak {
     if src_is_factchecked(src_tag) {
         // Manzai names are masked before the number factcheck and put back afterwards, so a
         // renamed comedian whose name carries digits is never read as a number claim.
@@ -2365,7 +2382,7 @@ fn gate_and_factcheck_utterance(
         for (name, mask) in &masks {
             masked_line = masked_line.replace(name.as_str(), mask);
         }
-        match factcheck_llm_line(&masked_line, bank) {
+        match factcheck_llm_line_with_facts(&masked_line, bank, measured_facts, measured_facts_ts) {
             FactCheckOutcome::Drop { reason } => {
                 return FactCheckedSpeak {
                     outcome: GateOutcome::SilentDrop {
@@ -2723,6 +2740,8 @@ fn main() {
                         meta.manzai_en = ml.en.clone();
                         meta.manzai_model = ml.model.clone();
                         meta.manzai_en_beep = ml.en_beep.clone();
+                        meta.manzai_facts = ml.facts.clone();
+                        meta.manzai_facts_ts = ml.facts_ts;
                         mini_bunshinkyoku::stage::cb_manzai_note(
                             &ml.role,
                             &ml.speaker,
@@ -2834,12 +2853,14 @@ fn main() {
 
                 if let Some((spk, raw_line, src, src_tag, mut meta)) = pending.pop_front() {
                     let meas_snap = feedback.lock().unwrap().measurements.clone();
-                    let checked = gate_and_factcheck_utterance(
+                    let checked = gate_and_factcheck_utterance_with_facts(
                         &spk,
                         &raw_line,
                         src,
                         factcheck_tag(src_tag, &meta.topic),
                         &meas_snap,
+                        &meta.manzai_facts,
+                        meta.manzai_facts_ts,
                     );
                     meta.fact_status = checked.fact_status;
                     meta.measured_ts = checked.measured_ts;

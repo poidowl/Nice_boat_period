@@ -488,9 +488,139 @@ const NON_NUMERIC_IDIOMS: &[&str] = &[
     "一丁目",
 ];
 
+/// Hardware / tech proper nouns containing digits that are names, not quantitative claims.
+const NON_NUMERIC_TECH_TERMS: &[&str] = &[
+    "Gefo4060",
+    "RTX4060",
+    "RTX4090",
+    "WebGL2",
+    "Q4_K_XL",
+    "Q3_K_XL",
+    "Qwen4",
+    "Qwen3",
+    "35B",
+    "30B",
+    "A3B",
+    "4060",
+    "M1",
+    "M2",
+    "M3",
+    "M4",
+    "M5",
+    "M6",
+    "3D",
+    "2D",
+    "4K",
+    "8K",
+];
+
+fn scrub_non_numeric_tech_terms(s: &str) -> String {
+    let mut out = s.to_string();
+    for &term in NON_NUMERIC_TECH_TERMS {
+        let lower_term = term.to_ascii_lowercase();
+        let tlen = lower_term.len();
+        let mut res = String::with_capacity(out.len());
+        let bytes = out.as_bytes();
+        let lower_out = out.to_ascii_lowercase();
+        let lbytes = lower_out.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if i + tlen <= bytes.len() && &lbytes[i..i + tlen] == lower_term.as_bytes() {
+                let prev_alnum = i > 0 && bytes[i - 1].is_ascii_alphanumeric();
+                let next_alnum = i + tlen < bytes.len() && bytes[i + tlen].is_ascii_alphanumeric();
+                if !prev_alnum && !next_alnum {
+                    res.push('◇');
+                    i += tlen;
+                    continue;
+                }
+            }
+            if let Some(ch) = out[i..].chars().next() {
+                res.push(ch);
+                i += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        out = res;
+    }
+    out
+}
+
+/// Extract numeric claim values from a scrubbed line.
+/// Returns `(parsed_numbers, has_unparsed_kanji_numeral)`.
+fn extract_claim_numbers(scrubbed: &str) -> (Vec<f64>, bool) {
+    let mut nums = Vec::new();
+    let chars: Vec<char> = scrubbed
+        .chars()
+        .map(|c| {
+            if ('０'..='９').contains(&c) {
+                char::from_u32((c as u32) - ('０' as u32) + ('0' as u32)).unwrap_or(c)
+            } else if c == '．' {
+                '.'
+            } else {
+                c
+            }
+        })
+        .collect();
+
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i].is_ascii_digit() {
+            let start = i;
+            let mut saw_dot = false;
+            i += 1;
+            while i < chars.len() {
+                if chars[i].is_ascii_digit() {
+                    i += 1;
+                } else if chars[i] == '.' && !saw_dot && i + 1 < chars.len() && chars[i + 1].is_ascii_digit() {
+                    saw_dot = true;
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            let tok: String = chars[start..i].iter().collect();
+            if let Ok(v) = tok.parse::<f64>() {
+                if v.is_finite() {
+                    nums.push(v);
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+
+    let mut rest = scrubbed.to_string();
+    while let Some(pos) = rest.find("ゼロ") {
+        nums.push(0.0);
+        rest.replace_range(pos..pos + "ゼロ".len(), "◇");
+    }
+
+    // Strip ASCII/fullwidth digits from `rest` and check if any quantitative Kanji numeral remains.
+    let no_digits: String = rest
+        .chars()
+        .map(|c| if c.is_ascii_digit() || ('０'..='９').contains(&c) { '◇' } else { c })
+        .collect();
+    let has_unparsed_kanji = contains_claim_number(&no_digits);
+    (nums, has_unparsed_kanji)
+}
+
+fn number_matches_measured(val: f64, measured_facts: &[f64]) -> bool {
+    measured_facts.iter().any(|&f| {
+        if !f.is_finite() {
+            return false;
+        }
+        (val - f).abs() <= 0.055
+            || (val - f.round()).abs() < 1e-6
+            || (val - f.floor()).abs() < 1e-6
+            || (val - f.ceil()).abs() < 1e-6
+    })
+}
+
 /// Returns `true` if `s` contains any quantitative number (ASCII/fullwidth digits, `"ゼロ"`,
 /// or quantitative Kanji numerals).
 pub fn contains_claim_number(s: &str) -> bool {
+    let s = scrub_non_numeric_tech_terms(s);
     if s.chars()
         .any(|c| c.is_ascii_digit() || ('０'..='９').contains(&c))
     {
@@ -500,7 +630,7 @@ pub fn contains_claim_number(s: &str) -> bool {
         return true;
     }
 
-    let mut scrubbed = s.to_string();
+    let mut scrubbed = s;
     for &idiom in NON_NUMERIC_IDIOMS {
         if scrubbed.contains(idiom) {
             scrubbed = scrubbed.replace(idiom, "◇");
@@ -592,6 +722,19 @@ pub enum FactCheckOutcome {
 /// - Appends `"◯年◯月◯日◯時◯分時点の実測値です"` (using `entry.measured_ts`) for measured lines.
 /// - Appends `"LLMあるある、数値の捏造です"` for any LLM number not from `MeasurementBank`.
 pub fn factcheck_llm_line(raw_dialogue: &str, bank: &MeasurementBank) -> FactCheckOutcome {
+    factcheck_llm_line_with_facts(raw_dialogue, bank, &[], 0)
+}
+
+/// Like [`factcheck_llm_line`], additionally accepting a list of program-measured numeric facts
+/// (`measured_facts`, stamped at `measured_ts_sec`) supplied by an external orchestrator such as
+/// `manzai_loop.py`. If every numeric claim in the line matches `measured_facts` (within rounding),
+/// the line is marked [`FactStatus::Measured`]; if any number is invented, [`FactStatus::Fabricated`].
+pub fn factcheck_llm_line_with_facts(
+    raw_dialogue: &str,
+    bank: &MeasurementBank,
+    measured_facts: &[f64],
+    measured_ts_sec: u64,
+) -> FactCheckOutcome {
     let (cleaned, marked_fab) = strip_llm_fact_markers(raw_dialogue);
     if cleaned.is_empty() {
         return FactCheckOutcome::Drop {
@@ -687,7 +830,37 @@ pub fn factcheck_llm_line(raw_dialogue: &str, bank: &MeasurementBank) -> FactChe
         };
     }
 
-    if marked_fab || contains_claim_number(&substituted) {
+    if marked_fab {
+        let note = FABRICATED_NOTE.to_string();
+        let subtitle = format!("{}\n{}", substituted, note);
+        return FactCheckOutcome::Pass {
+            dialogue: substituted,
+            subtitle,
+            fact_status: FactStatus::Fabricated,
+            fact_note: note,
+            measured_ts: 0,
+        };
+    }
+
+    let scrubbed = scrub_non_numeric_tech_terms(&substituted);
+    if contains_claim_number(&scrubbed) {
+        if !measured_facts.is_empty() && measured_ts_sec > 0 {
+            let (nums, has_unparsed_kanji) = extract_claim_numbers(&scrubbed);
+            if !has_unparsed_kanji
+                && !nums.is_empty()
+                && nums.iter().all(|&n| number_matches_measured(n, measured_facts))
+            {
+                let note = format_jst_measured_note(measured_ts_sec);
+                let subtitle = format!("{}\n{}", substituted, note);
+                return FactCheckOutcome::Pass {
+                    dialogue: substituted,
+                    subtitle,
+                    fact_status: FactStatus::Measured,
+                    fact_note: note,
+                    measured_ts: measured_ts_sec,
+                };
+            }
+        }
         let note = FABRICATED_NOTE.to_string();
         let subtitle = format!("{}\n{}", substituted, note);
         return FactCheckOutcome::Pass {
@@ -837,5 +1010,52 @@ mod tests {
                 reason: "mixed_measured_and_fabricated_number"
             }
         );
+    }
+
+    #[test]
+    fn tech_terms_and_external_measured_facts_distinguish_measured_from_fabricated() {
+        let bank = MeasurementBank::new();
+        let ts = 1_796_174_940;
+
+        // Hardware/tech proper nouns (M1, M6, 3D, 4060) are NOT numeric claims.
+        let out_m1 = factcheck_llm_line_with_facts("ワシのM1で3D描いとるんやで", &bank, &[], 0);
+        assert!(matches!(
+            out_m1,
+            FactCheckOutcome::Pass {
+                fact_status: FactStatus::None,
+                ..
+            }
+        ));
+
+        // All numbers present in external measured facts -> Measured!
+        let out_meas = factcheck_llm_line_with_facts(
+            "116行やのに触手ゼロやん、秒速20トークンで頑張っとるで",
+            &bank,
+            &[116.0, 0.0, 19.8],
+            ts,
+        );
+        assert!(matches!(
+            out_meas,
+            FactCheckOutcome::Pass {
+                fact_status: FactStatus::Measured,
+                measured_ts,
+                ..
+            } if measured_ts == ts
+        ));
+
+        // Any invented number not in facts -> Fabricated!
+        let out_fab = factcheck_llm_line_with_facts(
+            "116行書いたけど電気代5000円かかったわ",
+            &bank,
+            &[116.0, 19.8],
+            ts,
+        );
+        assert!(matches!(
+            out_fab,
+            FactCheckOutcome::Pass {
+                fact_status: FactStatus::Fabricated,
+                ..
+            }
+        ));
     }
 }

@@ -1398,6 +1398,59 @@ class Show:
             return None, why
         return text, None
 
+    def _collect_measured_facts(self) -> tuple[list[float], int]:
+        """Collect real program-measured numbers currently shown to the comedians for factcheck."""
+        vals: set[float] = set()
+        ts_sec = int(time.time())
+
+        def _add(v) -> None:
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v):
+                vals.add(round(float(v), 2))
+
+        if isinstance(self.round, int) and self.round > 0:
+            _add(self.round)
+
+        for k in KEYS:
+            m = self.meas.get(k) or {}
+            if m.get("ok"):
+                _add(m.get("tok_s"))
+                _add(m.get("tokens"))
+                for ms_key in ("ttft_ms", "gen_ms"):
+                    mv = m.get(ms_key)
+                    if isinstance(mv, (int, float)) and mv > 0:
+                        _add(mv)
+                        _add(mv / 1000.0)
+            rec = self.recent.get(k) or []
+            if rec:
+                last = rec[-1]
+                _add(last.get("tok_s"))
+                ttft = last.get("ttft_ms")
+                if isinstance(ttft, (int, float)) and ttft > 0:
+                    _add(ttft)
+                    _add(ttft / 1000.0)
+            spec = getattr(self.brains.get(k), "cb_spec", "") or ""
+            for tok in re.findall(r"\b\d+(?:\.\d+)?\b", spec):
+                try:
+                    _add(float(tok))
+                except ValueError:
+                    pass
+
+        try:
+            cp_state = self.work / "coop_build" / "state.json"
+            if cp_state.is_file():
+                d = json.loads(cp_state.read_text(encoding="utf-8"))
+                piece = d.get("piece") or {}
+                code_lines = len((piece.get("code") or "").splitlines())
+                _add(code_lines)
+                _add(piece.get("turn"))
+                _add(piece.get("line_target"))
+                if piece.get("shapes") is not None:
+                    _add(piece.get("shapes"))
+        except Exception:
+            pass
+
+        return sorted(vals), ts_sec
+
     def air_llm(self, k: str, role: str | None, topic: str, extra="") -> bool:
         self.beat()
         r = self.gen_with_filler(k, role, topic, extra)
@@ -1450,6 +1503,10 @@ class Show:
                 spool_extra["tok_s"] = round(float(r["tok_s"]), 1)
             if isinstance(r.get("ttft_ms"), (int, float)) and r["ttft_ms"] > 0:
                 spool_extra["ttft_ms"] = int(r["ttft_ms"])
+        facts, facts_ts = self._collect_measured_facts()
+        if facts:
+            spool_extra["facts"] = facts
+            spool_extra["facts_ts"] = facts_ts
         seq = self.spool.write(self.round, SPEAKER[k], r["text"], "llm", credit, topic, k, spool_extra)
         self.seq_meta[seq] = (time.monotonic(), self.round)
         self.last_seq.append(seq)
