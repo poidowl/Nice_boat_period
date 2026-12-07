@@ -1667,6 +1667,10 @@ struct Gallery {
     code: std::sync::Arc<Vec<u8>>,
     code_h: i32,
     big_scroll: bool,
+    /// Target Y offset (in full 2x pixels) to focus on when `[ANSWER]` arrives.
+    big_scroll_focus_y: i32,
+    /// Content hash of `big_scroll_lines` so animations trigger only when dialogue text changes.
+    big_scroll_sig: u64,
     r_reg: String,
     w_reg: String,
     drawing: bool,
@@ -1675,6 +1679,8 @@ struct Gallery {
 }
 
 static GALLERY: Mutex<Option<Gallery>> = Mutex::new(None);
+/// `(last_sig, start_frame, from_y, last_y)` for snappy ease-out glide on `big_scroll` updates.
+static BIG_SCROLL_ANIM: Mutex<(u64, u64, i32, i32)> = Mutex::new((0, 0, 0, 0));
 
 const CODE_TOP: i32 = 40; // room for a 2-line header above the live code (non-coop takes)
 /// Widest the Japanese heading may be in the left column (10 px margin each side); longer is shrunk, then cut with "…".
@@ -1717,10 +1723,10 @@ impl Panel {
         } else {
             None
         };
-        let (code, code_h) = if self.big_scroll_mode {
+        let (code, code_h, big_scroll_focus_y, big_scroll_sig) = if self.big_scroll_mode {
             self.build_big_scroll_column()
         } else {
-            (self.build_code_column(), PANEL_H)
+            (self.build_code_column(), PANEL_H, 0, 0)
         };
         Gallery {
             mac: if self.text_mode { None } else { self.build_art_card(Who::Mac) },
@@ -1729,6 +1735,8 @@ impl Panel {
             code: std::sync::Arc::new(code),
             code_h,
             big_scroll: self.big_scroll_mode,
+            big_scroll_focus_y,
+            big_scroll_sig,
             r_reg: self.r_reg.clone(),
             w_reg: self.w_reg.clone(),
             drawing: self.is_drawing(),
@@ -1834,8 +1842,9 @@ impl Panel {
         out
     }
 
-    /// Render `big_scroll_lines` in 2x-scaled Japanese UI font onto a vertical strip (`PANEL_W` x `total_h`).
-    fn build_big_scroll_column(&self) -> (Vec<u8>, i32) {
+    /// Render `big_scroll_lines` in 2x-scaled UI font onto a vertical strip (`PANEL_W` x `total_h`).
+    /// Returns `(rgb, total_h, focus_y, sig)` where `focus_y` points to the `[ANSWER]` header once a real answer arrives.
+    fn build_big_scroll_column(&self) -> (Vec<u8>, i32, i32, u64) {
         const HALF_W: i32 = PANEL_W / 2;
         const PAD_X: i32 = 6;
         const MAX_W: i32 = HALF_W - PAD_X * 2;
@@ -1850,12 +1859,21 @@ impl Panel {
 
         let mut layout: Vec<(Item, String)> = Vec::new();
         let mut body_col: [u8; 3] = [242, 246, 255];
+        let mut sig: u64 = 0xcbf29ce484222325;
+        let mut answer_item_idx: Option<usize> = None;
 
-        for raw in &self.big_scroll_lines {
+        for (raw_idx, raw) in self.big_scroll_lines.iter().enumerate() {
             let trimmed = raw.trim();
             if trimmed.is_empty() {
                 continue;
             }
+            for &b in trimmed.as_bytes() {
+                sig ^= b as u64;
+                sig = sig.wrapping_mul(0x100000001b3);
+            }
+            sig ^= 0xff;
+            sig = sig.wrapping_mul(0x100000001b3);
+
             let header_col = if trimmed.starts_with("[ASK]") {
                 body_col = [248, 250, 255];
                 Some([255, 214, 102])
@@ -1874,6 +1892,16 @@ impl Panel {
             if let Some(hc) = header_col {
                 if !layout.is_empty() {
                     layout.push((Item::Divider, String::new()));
+                }
+                if trimmed.starts_with("[ANSWER]") {
+                    let next_body = self
+                        .big_scroll_lines
+                        .get(raw_idx + 1)
+                        .map(|s| s.trim())
+                        .unwrap_or("");
+                    if !next_body.is_empty() && !next_body.starts_with("(Searching") {
+                        answer_item_idx = Some(layout.len());
+                    }
                 }
                 for piece in Self::wrap_big_line(trimmed, MAX_W) {
                     layout.push((Item::Text(hc), piece));
@@ -1898,7 +1926,11 @@ impl Panel {
         card_fill(&mut small, HALF_W, half_h, 0, 0, HALF_W, half_h, CODE_BG);
 
         let mut y: i32 = 8;
-        for (item, text) in &layout {
+        let mut answer_y_half: Option<i32> = None;
+        for (idx, (item, text)) in layout.iter().enumerate() {
+            if answer_item_idx == Some(idx) {
+                answer_y_half = Some(y);
+            }
             match item {
                 Item::Divider => {
                     card_fill(&mut small, HALF_W, half_h, PAD_X, y + 4, MAX_W, 1, [46, 56, 78]);
@@ -1914,6 +1946,11 @@ impl Panel {
         }
 
         let total_h = (half_h * 2).max(PANEL_H);
+        let max_scroll = (total_h - PANEL_H).max(0);
+        let focus_y = answer_y_half
+            .map(|ay| ((ay - 4).max(0) * 2).min(max_scroll))
+            .unwrap_or(0);
+
         let mut out = vec![0u8; (PANEL_W * total_h * 3) as usize];
         card_fill(&mut out, PANEL_W, total_h, 0, 0, PANEL_W, total_h, CODE_BG);
         for sy in 0..half_h {
@@ -1938,7 +1975,7 @@ impl Panel {
                 }
             }
         }
-        (out, total_h)
+        (out, total_h, focus_y, sig)
     }
 
     fn build_code_column(&self) -> Vec<u8> {
@@ -2159,18 +2196,46 @@ pub fn draw_code_column(buf: &mut [u8], frame_idx: u64) {
     let Some(g) = g else { return };
     let rw = (PANEL_W * 3) as usize;
     let y_off: usize = if g.big_scroll && g.code_h > PANEL_H {
-        const HOLD_TOP: u64 = 60;
-        const HOLD_BOT: u64 = 75;
-        let max_scroll = (g.code_h - PANEL_H) as u64;
-        let period = HOLD_TOP + max_scroll + HOLD_BOT;
-        let t = frame_idx % period;
-        if t < HOLD_TOP {
-            0
-        } else if t < HOLD_TOP + max_scroll {
-            (t - HOLD_TOP) as usize
-        } else {
-            max_scroll as usize
+        const GLIDE_FRAMES: u64 = 12; // ~0.4s snappy ease-out glide to [ANSWER]
+        const HOLD_FOCUS: u64 = 24;   // ~0.8s pause on focus target
+        const HOLD_BOT: u64 = 45;     // ~1.5s pause at bottom
+        const SPEED_PX: u64 = 3;      // 3x faster scroll (~90 px/s at 30fps)
+
+        let max_scroll = (g.code_h - PANEL_H).max(0);
+        let focus = g.big_scroll_focus_y.clamp(0, max_scroll);
+        let mut anim = BIG_SCROLL_ANIM.lock().unwrap_or_else(|e| e.into_inner());
+        if anim.0 != g.big_scroll_sig {
+            let from_y = anim.3.clamp(0, max_scroll);
+            *anim = (g.big_scroll_sig, frame_idx, from_y, from_y);
         }
+        let elapsed = frame_idx.saturating_sub(anim.1);
+        let y_i32 = if elapsed < GLIDE_FRAMES && anim.2 != focus {
+            // Snappy cubic ease-out glide ("しゃーっと") from previous scroll position to focus_y.
+            let p = (elapsed + 1) as f32 / GLIDE_FRAMES as f32;
+            let eased = 1.0 - (1.0 - p).powi(3);
+            (anim.2 as f32 + (focus - anim.2) as f32 * eased).round() as i32
+        } else {
+            let after_glide = elapsed.saturating_sub(if anim.2 != focus { GLIDE_FRAMES } else { 0 });
+            let span = (max_scroll - focus).max(0) as u64;
+            if span == 0 {
+                focus
+            } else {
+                let scroll_frames = (span + SPEED_PX - 1) / SPEED_PX;
+                let period = HOLD_FOCUS + scroll_frames + HOLD_BOT;
+                let t = after_glide % period;
+                if t < HOLD_FOCUS {
+                    focus
+                } else if t < HOLD_FOCUS + scroll_frames {
+                    let dy = ((t - HOLD_FOCUS) * SPEED_PX).min(span) as i32;
+                    focus + dy
+                } else {
+                    max_scroll
+                }
+            }
+        };
+        let clamped = y_i32.clamp(0, max_scroll);
+        anim.3 = clamped;
+        clamped as usize
     } else {
         0
     };
