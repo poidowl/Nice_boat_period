@@ -1226,6 +1226,8 @@ impl StageWorld {
 
         // Machine specs under Mac and PC, on top of the MC if she overlaps them.
         self.draw_character_specs(buf, layout::STUDIO_DX, is_nukumi, is_robo);
+        // Floating 64-char English register bubbles above Mac and PC heads (rowots big_scroll mode).
+        self.draw_head_registers(buf, layout::STUDIO_DX);
 
         // Roster and Japanese subtitle sit on top of the MC (P: 字幕は今の場所のまま).
         draw_cb_lineup(buf, active_speaker, brain);
@@ -1380,6 +1382,87 @@ impl StageWorld {
                     &t,
                     who.name_colour(),
                     Some([10, 10, 14]),
+                    clip,
+                );
+            }
+        }
+    }
+
+    /// Floating 64-char English register thought bubbles above Mac (`W_REG`) and PC (`R_REG`).
+    fn draw_head_registers(&self, buf: &mut [u8], dx: i32) {
+        if !crate::selfportrait::is_big_scroll() {
+            return;
+        }
+        let (r_reg, w_reg) = crate::selfportrait::registers();
+        if r_reg.is_empty() && w_reg.is_empty() {
+            return;
+        }
+        let _ = dx;
+        let clip = (crate::layout::STUDIO_X0, crate::layout::STUDIO_X1);
+        const Y0: i32 = 94;
+        const BOX_W: i32 = 198;
+        const BOX_H: i32 = 88;
+        const PAD_X: i32 = 6;
+        const LINE_H: i32 = 20;
+
+        let wrap_bubble = |text: &str, max_w: i32| -> Vec<String> {
+            let mut rows = Vec::new();
+            let mut acc = String::new();
+            for ch in text.chars() {
+                let trial = format!("{acc}{ch}");
+                if !acc.is_empty() && crate::nukumi_outfit::text_width(&trial) > max_w {
+                    rows.push(std::mem::take(&mut acc));
+                    if rows.len() >= 3 {
+                        break;
+                    }
+                }
+                acc.push(ch);
+            }
+            if !acc.is_empty() && rows.len() < 3 {
+                rows.push(acc);
+            }
+            rows
+        };
+
+        let bubbles: [(i32, &str, &str, [u8; 3]); 2] = [
+            (crate::layout::STUDIO_X0 + 2, "W_REG", &w_reg, [255, 214, 102]),
+            (crate::layout::STUDIO_X0 + 206, "R_REG", &r_reg, [103, 232, 249]),
+        ];
+        for (bx, tag, body, accent) in bubbles {
+            // Semi-transparent dark thought plate + coloured 2px border
+            fill_rect(buf, bx, Y0, BOX_W, BOX_H, [12, 16, 28], 220);
+            fill_rect(buf, bx, Y0, BOX_W, 2, accent, 255);
+            fill_rect(buf, bx, Y0 + BOX_H - 2, BOX_W, 2, accent, 255);
+            fill_rect(buf, bx, Y0, 2, BOX_H, accent, 255);
+            fill_rect(buf, bx + BOX_W - 2, Y0, 2, BOX_H, accent, 255);
+            // Thought-bubble dots floating toward the character's head
+            let dot_x = bx + BOX_W / 2;
+            fill_rect(buf, dot_x - 3, Y0 + BOX_H + 3, 6, 6, accent, 210);
+            fill_rect(buf, dot_x - 2, Y0 + BOX_H + 12, 4, 4, accent, 180);
+
+            crate::nukumi_outfit::draw_ui_text_clip(
+                buf,
+                WIDTH as i32,
+                HEIGHT as i32,
+                bx + PAD_X,
+                Y0 + 3,
+                tag,
+                accent,
+                Some([8, 10, 18]),
+                clip,
+            );
+            let shown = if body.is_empty() { "(empty)" } else { body };
+            let text_col = if body.is_empty() { [130, 140, 158] } else { [240, 244, 252] };
+            for (i, row) in wrap_bubble(shown, BOX_W - PAD_X * 2).into_iter().enumerate() {
+                crate::nukumi_outfit::draw_ui_text_clip(
+                    buf,
+                    WIDTH as i32,
+                    HEIGHT as i32,
+                    bx + PAD_X,
+                    Y0 + 23 + i as i32 * LINE_H,
+                    &row,
+                    text_col,
+                    None,
                     clip,
                 );
             }
