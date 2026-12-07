@@ -318,11 +318,7 @@ pub fn parse_line(body: &str) -> Option<ManzaiLine> {
         machine: json_str(body, "machine").unwrap_or_default(),
         tok_s: json_f64(body, "tok_s").filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.0),
         ttft_ms: json_f64(body, "ttft_ms").filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.0),
-        en: if kind == LineKind::Llm {
-            json_str(body, "en").map(|t| t.trim().to_string()).unwrap_or_default()
-        } else {
-            String::new()
-        },
+        en: json_str(body, "en").map(|t| t.trim().to_string()).unwrap_or_default(),
         en_beep: if kind == LineKind::Llm {
             json_str(body, "en_beep").map(|t| t.trim().to_string()).unwrap_or_default()
         } else {
@@ -587,9 +583,9 @@ mod tests {
         assert_eq!(l.en_beep, "");
         let l = parse_line(r#"{"seq":7,"speaker":"Mac","text":"ワシのシノギや","kind":"llm","en":"My fridge sings.","en_beep":" fridge "}"#).unwrap();
         assert_eq!(l.en_beep, "fridge");
-        // the MC never carries an English flash
+        // MC lines can also carry an English flash subtitle
         let l = parse_line(r#"{"seq":7,"speaker":"司会","text":"次いこか","kind":"mc","en":"Next!"}"#).unwrap();
-        assert_eq!(l.en, "");
+        assert_eq!(l.en, "Next!");
         let mc =
             parse_line(r#"{"seq":8,"speaker":"司会","text":"返しまで1.2秒","kind":"mc"}"#).unwrap();
         assert_eq!(mc.kind, LineKind::Mc);

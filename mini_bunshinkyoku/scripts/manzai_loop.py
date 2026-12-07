@@ -1176,14 +1176,55 @@ class Show:
         while len(self.last_seq) > self.a.ahead and not self.stop.stopped():
             self._wait_one(self.last_seq[0])
 
-    def say_mc(self, text: str, topic: str = "", kind: str = "mc") -> int | None:
+    def _translate_mc_en(self, text: str) -> str:
+        """司会の日本語セリフを短い英語1行へ訳す（キャッシュ付き・失敗時は空で即フォールバック）。"""
+        cache = getattr(self, "_mc_en_cache", None)
+        if cache is None:
+            cache = {}
+            self._mc_en_cache = cache
+        key = text.strip()
+        if not key:
+            return ""
+        if key in cache:
+            return cache[key]
+        if "maru3" in self.down and "robo" in self.down:
+            return ""
+        brain = self.brains["maru3"] if "maru3" not in self.down else self.brains["robo"]
+        sys_p = (
+            "Translate the Japanese show-host announcement into ONE concise, natural English sentence "
+            "(max 18 words) for a live-stream subtitle. Keep names PC and Mac as-is. "
+            "Output ONLY the English sentence, no quotes or notes."
+        )
+        try:
+            res = brain.chat(
+                sys_p,
+                key,
+                max_tokens=48,
+                temperature=0.2,
+                timeout=min(3.5, float(getattr(self.a, "en_timeout", 6.0))),
+            )
+            en = " ".join(strip_think(res.get("text") or "").strip().strip('"').strip("'").splitlines()).strip()
+            if en and len(en) <= 140:
+                if len(cache) >= 200:
+                    cache.clear()
+                cache[key] = en
+                return en
+        except Exception:
+            pass
+        return ""
+
+    def say_mc(self, text: str, topic: str = "", kind: str = "mc", en: str = "") -> int | None:
         if self.a.no_mc:
             return None
+        en_line = (en or "").strip()
+        if not en_line and self.en_on():
+            en_line = self._translate_mc_en(text)
         self._pace()
-        seq = self.spool.write(self.round, MC_SPEAKER, text, kind, "テンプレ台本", topic, "mc")
+        extra = {"en": en_line} if en_line else None
+        seq = self.spool.write(self.round, MC_SPEAKER, text, kind, "テンプレ台本", topic, "mc", extra)
         self.seq_meta[seq] = (time.monotonic(), self.round)
         self.last_seq.append(seq)
-        self.log("mc", seq=seq, text=text, kind=kind)
+        self.log("mc", seq=seq, text=text, kind=kind, **({"en": en_line} if en_line else {}))
         return seq
 
     def brain_for(self, k: str) -> tuple[Brain, bool]:
