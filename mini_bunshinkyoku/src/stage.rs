@@ -1235,29 +1235,8 @@ impl StageWorld {
         // Top of the centre column: the current お題 of ライブコンビ漫才コーディング, Japanese over English (P 12/6 9:44).
         draw_coop_topic(buf);
 
-        // HUD (LIVE / theme) in the right column, right under the JST clock and right-aligned with it (P 12/6 9:40).
-        let (badge_bg, badge_txt) = if state == AirState::Beep {
-            ([217, 119, 6], "BEEP")
-        } else {
-            ([220, 38, 38], "LIVE")
-        };
+        let _ = state;
         let desk_line = desk_line_for(cue.theme);
-        let hud_tag = if cue.blocking == StageBlocking::Standard {
-            cue.theme.as_str().to_ascii_uppercase()
-        } else {
-            format!(
-                "{}-{}",
-                cue.theme.as_str().to_ascii_uppercase(),
-                cue.blocking.as_str().to_ascii_uppercase()
-            )
-        };
-        let pill_w = (hud_tag.len() as i32 * 12 + 24).max(120);
-        let hud_x = layout::STUDIO_X1 - (96 + pill_w);
-        let hud_y = HUD_RIGHT_Y;
-        fill_rect(buf, hud_x, hud_y, 88, 32, badge_bg, 240);
-        draw_ascii(buf, hud_x + 16, hud_y + 8, 2, badge_txt, [255, 255, 255]);
-        fill_rect(buf, hud_x + 96, hud_y, pill_w, 32, [15, 23, 42], 195);
-        draw_ascii(buf, hud_x + 108, hud_y + 8, 2, &hud_tag, desk_line);
         if left_status_on() {
             draw_llm_panel(buf, &llm_panel_snapshot(), frame_idx);
         }
@@ -1398,7 +1377,7 @@ impl StageWorld {
             return;
         }
         let _ = dx;
-        const Y0: i32 = 76;
+        const Y0: i32 = 40;
         const BOX_W: i32 = 200;
         const PAD_X: i32 = 5;
         const LINE_H: i32 = 18;
