@@ -50,7 +50,7 @@ USER = "Start drawing yourself now."
 # 寸法書は draw_nukumi / draw_robo_anka（stage.rs）の形・色・座標そのまま（Mac は 1.12 倍を外した素の単位）。
 # P 2026-12-07: Mac は「大阪人。毒舌。でも愛される」、PC は「ミドルクラスゲーミングPC」の新コンビ。
 SPEC = {
-    "maru3": """MY BODY: "Mac" - a short, wide, rounded silver all-in-one computer from Osaka with a dark screen for a face. A sharp-tongued comedian who is impossible to hate: half-lidded left eye, raised right eyebrow, a lopsided smirk with the tongue peeking out, pink cheeks, and a yellow chin band with black tiger stripes. No logo.
+    "maru3": """MY BODY: "Mac" - a short, wide, rounded silver all-in-one computer from Osaka with a dark screen for a face, wearing tortoiseshell glasses. A sharp-tongued classic Osaka comic who is impossible to hate: half-lidded left eye, raised right eyebrow, a lopsided smirk with the tongue peeking out, pink cheeks, and a yellow chin band with black tiger stripes. No logo.
 CANVAS: viewBox="0 0 240 210" (x right, y down). Body is centred on x=120. Everything is a plain filled shape, no strokes, no gradients.
 Draw in THIS ORDER (back to front). Colours are exact hex.
  1. left foot    : rounded rect x=52  y=174 w=40  h=30  corner=14  fill #C9CED6
@@ -63,18 +63,21 @@ Draw in THIS ORDER (back to front). Colours are exact hex.
  7. screen edge  : rounded rect x=26  y=20  w=188 h=118 corner=24  fill #2A2E36
  8. screen       : rounded rect x=31  y=25  w=178 h=108 corner=20  fill #14171C
  9. screen glare : ellipse cx=64 cy=42 rx=26 ry=6 fill #20252D transform="rotate(-18 64 42)"
-10. left eye     : ellipse cx=88 cy=74 rx=13 ry=15 fill #EAF6FF ; pupil circle cx=92 cy=80 r=6 fill #14171C ; shine circle cx=95 cy=77 r=2 fill #FFFFFF
-11. left eyelid  : rect x=70 y=52 w=38 h=20 fill #14171C transform="rotate(10 88 66)" (half-closed, unimpressed)
-12. left brow    : rounded rect x=73 y=58 w=30 h=5 corner=2 fill #EAF6FF transform="rotate(10 88 60)"
-13. right eye    : ellipse cx=152 cy=72 rx=13 ry=16 fill #EAF6FF ; pupil circle cx=155 cy=75 r=7 fill #14171C ; shine circle cx=158 cy=71 r=3 fill #FFFFFF
-14. right brow   : rounded rect x=138 y=42 w=28 h=5 corner=2 fill #EAF6FF transform="rotate(-14 152 44)" (raised: "what?")
-15. cheeks       : ellipse cx=64 cy=100 rx=11 ry=6 fill #FF8FA3 ; ellipse cx=176 cy=100 rx=11 ry=6 fill #FF8FA3
-16. smirk        : ellipse cx=126 cy=102 rx=17 ry=10 fill #EAF6FF transform="rotate(-10 126 102)"
-17. smirk cut    : ellipse cx=121 cy=95 rx=22 ry=10 fill #14171C transform="rotate(-10 121 95)" (leaves a lopsided grin)
-18. tongue       : ellipse cx=134 cy=107 rx=6 ry=4 fill #FF6B81 transform="rotate(-10 134 107)"
-19. chin ring    : circle cx=120 cy=161 r=9 fill #1A1A1A
-20. chin light   : circle cx=120 cy=161 r=4 fill #FFFFFF
-(corner = SVG rx and ry. The screen is the face: eyes, brows, cheeks and mouth sit on the dark screen.)""",
+10. temples/bridge: rounded rect x=52 y=64 w=14 h=5 corner=2 fill #8B5A2B ; rounded rect x=174 y=64 w=14 h=5 corner=2 fill #8B5A2B ; rounded rect x=110 y=64 w=20 h=6 corner=2 fill #8B5A2B
+11. left frame   : rounded rect x=64 y=54 w=48 h=36 corner=10 fill #8B5A2B ; lens rounded rect x=69 y=59 w=38 h=26 corner=6 fill #1A2029
+12. right frame  : rounded rect x=128 y=54 w=48 h=36 corner=10 fill #8B5A2B ; lens rounded rect x=133 y=59 w=38 h=26 corner=6 fill #1A2029
+13. left eye     : ellipse cx=88 cy=73 rx=11 ry=11 fill #EAF6FF ; pupil circle cx=91 cy=76 r=5 fill #14171C ; shine circle cx=94 cy=73 r=2 fill #FFFFFF
+14. left eyelid  : rect x=72 y=59 w=32 h=12 fill #1A2029 transform="rotate(10 88 66)" (half-closed, unimpressed)
+15. left brow    : rounded rect x=73 y=45 w=30 h=5 corner=2 fill #EAF6FF transform="rotate(10 88 47)"
+16. right eye    : ellipse cx=152 cy=72 rx=11 ry=12 fill #EAF6FF ; pupil circle cx=155 cy=74 r=6 fill #14171C ; shine circle cx=158 cy=71 r=2 fill #FFFFFF
+17. right brow   : rounded rect x=138 y=39 w=28 h=5 corner=2 fill #EAF6FF transform="rotate(-14 152 41)" (raised: "what?")
+18. cheeks       : ellipse cx=64 cy=102 rx=11 ry=6 fill #FF8FA3 ; ellipse cx=176 cy=102 rx=11 ry=6 fill #FF8FA3
+19. smirk        : ellipse cx=126 cy=106 rx=17 ry=10 fill #EAF6FF transform="rotate(-10 126 106)"
+20. smirk cut    : ellipse cx=121 cy=99 rx=22 ry=10 fill #14171C transform="rotate(-10 121 99)" (leaves a lopsided grin)
+21. tongue       : ellipse cx=134 cy=111 rx=6 ry=4 fill #FF6B81 transform="rotate(-10 134 111)"
+22. chin ring    : circle cx=120 cy=161 r=9 fill #1A1A1A
+23. chin light   : circle cx=120 cy=161 r=4 fill #FFFFFF
+(corner = SVG rx and ry. The screen is the face: glasses, eyes, brows, cheeks and mouth sit on the dark screen.)""",
     "robo": """MY BODY: "PC" - a tall black mid-range gaming tower computer, earnest and eager. My two front intake fans with glowing rings are my eyes (they look like round glasses), worried-earnest eyebrows, a big open LED smile, a graphics card with two fans as my belly, a short rainbow RGB belt, and a pink intake fan at the bottom. Mid-range, not flashy. No logo.
 CANVAS: viewBox="0 0 200 330" (x right, y down). Case is centred on x=100. Everything is a plain filled shape, no strokes, no gradients.
 Draw in THIS ORDER (back to front). Colours are exact hex.
@@ -108,7 +111,7 @@ Draw in THIS ORDER (back to front). Colours are exact hex.
 }
 
 # avatar.rs の開口オーバーレイが使う口の箱（x, y, w, 休みの高さ）と唇の色。SPEC の口と同じ場所。
-MOUTH_BOX = {"maru3": (110, 98, 32, 6, "#EAF6FF"), "robo": (80, 120, 40, 3, "#67E8F9")}
+MOUTH_BOX = {"maru3": (110, 102, 32, 6, "#EAF6FF"), "robo": (80, 120, 40, 3, "#67E8F9")}
 
 
 TASK_SELF = "You are going to DRAW YOURSELF live, by writing an SVG, one line at a time, while viewers watch your code appear."
@@ -1385,15 +1388,19 @@ REF = {
         + [_rr(x, 153, 5, 16, 2, "#1A1A1A", (18, x + 2, 161)) for x in (56, 72, 88, 147, 163, 179)]
         + [_rr(26, 20, 188, 118, 24, "#2A2E36"), _rr(31, 25, 178, 108, 20, _SCREEN),
            _e(64, 42, 26, 6, "#20252D", (-18, 64, 42)),
-           _e(88, 74, 13, 15, _GLOW), _c(92, 80, 6, _SCREEN), _c(95, 77, 2, "#FFFFFF"),
-           _rect(70, 52, 38, 20, _SCREEN, (10, 88, 66)),
-           _rr(73, 58, 30, 5, 2, _GLOW, (10, 88, 60)),
-           _e(152, 72, 13, 16, _GLOW), _c(155, 75, 7, _SCREEN), _c(158, 71, 3, "#FFFFFF"),
-           _rr(138, 42, 28, 5, 2, _GLOW, (-14, 152, 44)),
-           _e(64, 100, 11, 6, "#FF8FA3"), _e(176, 100, 11, 6, "#FF8FA3"),
-           _e(126, 102, 17, 10, _GLOW, (-10, 126, 102)),
-           _e(121, 95, 22, 10, _SCREEN, (-10, 121, 95)),
-           _e(134, 107, 6, 4, "#FF6B81", (-10, 134, 107)),
+           _rr(52, 64, 14, 5, 2, "#8B5A2B"), _rr(174, 64, 14, 5, 2, "#8B5A2B"),
+           _rr(110, 64, 20, 6, 2, "#8B5A2B"),
+           _rr(64, 54, 48, 36, 10, "#8B5A2B"), _rr(69, 59, 38, 26, 6, "#1A2029"),
+           _rr(128, 54, 48, 36, 10, "#8B5A2B"), _rr(133, 59, 38, 26, 6, "#1A2029"),
+           _e(88, 73, 11, 11, _GLOW), _c(91, 76, 5, _SCREEN), _c(94, 73, 2, "#FFFFFF"),
+           _rect(72, 59, 32, 12, "#1A2029", (10, 88, 66)),
+           _rr(73, 45, 30, 5, 2, _GLOW, (10, 88, 47)),
+           _e(152, 72, 11, 12, _GLOW), _c(155, 74, 6, _SCREEN), _c(158, 71, 2, "#FFFFFF"),
+           _rr(138, 39, 28, 5, 2, _GLOW, (-14, 152, 41)),
+           _e(64, 102, 11, 6, "#FF8FA3"), _e(176, 102, 11, 6, "#FF8FA3"),
+           _e(126, 106, 17, 10, _GLOW, (-10, 126, 106)),
+           _e(121, 99, 22, 10, _SCREEN, (-10, 121, 99)),
+           _e(134, 111, 6, 4, "#FF6B81", (-10, 134, 111)),
            _c(120, 161, 9, "#1A1A1A"), _c(120, 161, 4, "#FFFFFF")]
     ),
     "robo": (

@@ -188,7 +188,7 @@ class SelfPortraitTest(unittest.TestCase):
             self.assertIn(s, mac)
         for s in ("x=22  y=8   w=156 h=312 corner=14 fill #262A33", "mid-range gaming tower", "left eye fan", "#F472B6"):
             self.assertIn(s, pc)
-        self.assertEqual((len(sp.REF["maru3"]), len(sp.REF["robo"])), (30, 62), "図形の数は寸法書どおり")
+        self.assertEqual((len(sp.REF["maru3"]), len(sp.REF["robo"])), (37, 62), "図形の数は寸法書どおり")
 
     def test_server_down_still_closes_the_take(self):
         st = sp.draw(self.work, "robo", "http://127.0.0.1:9/v1", "m", timeout=2, grace=0)

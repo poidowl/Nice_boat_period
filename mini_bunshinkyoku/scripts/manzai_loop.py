@@ -90,7 +90,7 @@ OTHER = {"robo": "maru3", "maru3": "robo"}
 # P の指示（2026-12-04）: 二人とも関西弁でしゃべらせる。
 PERSONA_BODY = {
     "robo": "データ好きで理屈っぽい、ロボットのアナウンサー気質。しゃべりは大阪の関西弁（〜やん、〜やで、〜ちゃうか、なんでやねん）で、ときどき計算結果のような言い回しを混ぜる。",
-    "maru3": "丸三つの顔をした小さな親分。コテコテの大阪の関西弁（〜やがな、〜やろ、アホか、ほんまかいな）で、人情味があり、ちょっと見栄っ張り。",
+    "maru3": "せっかちで口が悪い、昭和の大阪の天才肌ツッコミ。すぐ「怒るでしかし！」「なに言うとんねん」と噛みつくが、根は人情家で憎めない。コテコテの大阪弁（〜やがな、〜やろ、〜へんがな、しゃあないやっちゃな）。",
 }
 
 
@@ -107,7 +107,7 @@ def persona(k: str) -> str:
 # 英語で台詞を作るときのペルソナ（P 2026-12-04: 英語ベース。関西弁はグァンの訳しに任せる）。
 PERSONA_BODY_EN = {
     "robo": "A data-loving, slightly pedantic robot announcer. Speak in punchy, casual spoken English, a bit argumentative. Sometimes you slip in a calculation-like turn of phrase.",
-    "maru3": "A tiny boss with three round faces. Big-hearted, a little show-offy, blunt and folksy. Speak in punchy, casual spoken English with the attitude of a thick Osaka comic.",
+    "maru3": "An impatient, sharp-tongued classic Osaka stand-up comic wearing tortoiseshell glasses. You flare up in a flash ('You're makin' me mad!', 'What are you on about?!'), nitpick fast, and grumble, yet you are warm-hearted and impossible to hate. Speak in punchy, rapid-fire spoken English.",
 }
 
 
@@ -238,6 +238,9 @@ def resolve_en_beep(mapped: str, en: str) -> str:
 def ja_system_for(k: str, beep: str | None = None) -> str:
     """グァンに渡す関西弁訳の system。ピー音の言葉を使わせる指示もここに足す（英語の生成文には入れない）。"""
     sys_p = JA_SYSTEM.format(name=SPEAKER[k], pronoun=mc.PRONOUN[k], other=mc.PRONOUN[OTHER[k]])
+    if k == "maru3":
+        sys_p += (" For Mac: sound like an impatient, fiery old-school Osaka comic pushing up his glasses—"
+                  "short-tempered, snappy, and endearing (e.g. 〜やがな, 〜へんがな, 怒るでしかし, しゃあないやっちゃな).")
     if beep:
         sys_p += beep_nudge_text(beep) + beep_enword_nudge(beep)
     return sys_p

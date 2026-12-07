@@ -216,7 +216,7 @@ class ScoreTest(unittest.TestCase):
         self.assertEqual(sp.score(pc_spec_svg().split("\n"), "robo"), (PC_N, PC_N))
         moved = MAC_SPEC_SVG.replace('cx="88"', 'cx="98"').replace("#EEF0F3", "#FFFFFF")
         self.assertEqual(sp.score(moved.split("\n"), "maru3"), (MAC_N - 2, MAC_N))
-        tilted = MAC_SPEC_SVG.replace("rotate(-14 152 44)", "rotate(14 152 44)")
+        tilted = MAC_SPEC_SVG.replace("rotate(-14 152 41)", "rotate(14 152 41)")
         self.assertEqual(sp.score(tilted.split("\n"), "maru3"), (MAC_N - 1, MAC_N), "a brow tilted the wrong way")
         self.assertEqual(sp.score([], "robo"), (0, PC_N))
 

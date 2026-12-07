@@ -50,7 +50,7 @@ class AvatarContract(unittest.TestCase):
     def test_mouth_canvas_boxes_the_overlay_uses_are_the_specs(self):
         """avatar.rs 開口オーバーレイの口の位置と唇の色は MOUTH_BOX と同じ（Mac 110,98,32,6 / PC 80,120,40,3）。
         PC の箱は SPEC の上唇（#67E8F9 の rect）そのもの、Mac の箱はニヤリ口（#EAF6FF の ellipse）の上に乗る。"""
-        self.assertEqual(sp.MOUTH_BOX["maru3"], (110, 98, 32, 6, "#EAF6FF"))
+        self.assertEqual(sp.MOUTH_BOX["maru3"], (110, 102, 32, 6, "#EAF6FF"))
         self.assertEqual(sp.MOUTH_BOX["robo"], (80, 120, 40, 3, "#67E8F9"))
         lip = [a for t, a in sp.REF["robo"] if t == "rect" and a["fill"] == "#67E8F9"]
         self.assertEqual([(a["x"], a["y"], a["width"], a["height"]) for a in lip], [(80, 120, 40, 3)])

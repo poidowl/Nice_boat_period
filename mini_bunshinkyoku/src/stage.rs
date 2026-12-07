@@ -1779,49 +1779,61 @@ fn draw_nukumi(
     }
 
     // Screen face (the edge goes red when she is raging) and a faint glare.
+    let frame = hex(0x8B5A2B);
+    let lens = if rage { screen } else { hex(0x1A2029) };
     p.rrect(26.0, 20.0, 188.0, 118.0, 24.0, if rage { hex(0x7F1D1D) } else { hex(0x2A2E36) }, 255);
     p.rrect(31.0, 25.0, 178.0, 108.0, 20.0, screen, 255);
     p.ellipse(64.0, 42.0, 26.0, 6.0, -18.0, hex(0x20252D), 255);
 
+    // Tortoiseshell glasses: pushed up onto the forehead when raging ("Okoru de shikashi!").
+    let gy = if rage { -24.0 } else { 0.0 };
+    p.rrect(52.0, 64.0 + gy, 14.0, 5.0, 2.0, frame, 255);
+    p.rrect(174.0, 64.0 + gy, 14.0, 5.0, 2.0, frame, 255);
+    p.rrect(110.0, 64.0 + gy, 20.0, 6.0, 2.0, frame, 255);
+    p.rrect(64.0, 54.0 + gy, 48.0, 36.0, 10.0, frame, 255);
+    p.rrect(69.0, 59.0 + gy, 38.0, 26.0, 6.0, lens, 255);
+    p.rrect(128.0, 54.0 + gy, 48.0, 36.0, 10.0, frame, 255);
+    p.rrect(133.0, 59.0 + gy, 38.0, 26.0, 6.0, lens, 255);
+
     // Eyes: the left one half-lidded (unimpressed), the right one wide open.
     if blink || sleepy {
-        p.rrect(76.0, 74.0, 24.0, 4.0, 2.0, glow, 255);
+        p.rrect(76.0, 73.0, 24.0, 4.0, 2.0, glow, 255);
         p.rrect(140.0, 72.0, 24.0, 4.0, 2.0, glow, 255);
     } else {
-        p.ellipse(88.0, 74.0, 13.0, 15.0, 0.0, glow, 255);
-        p.circle(92.0, 80.0, 6.0, screen, 255);
-        p.circle(95.0, 77.0, 2.0, white, 255);
-        p.rrect_rot(70.0, 52.0, 38.0, 20.0, 0.0, 10.0, 88.0, 66.0, screen, 255);
-        p.ellipse(152.0, 72.0, 13.0, 16.0, 0.0, glow, 255);
-        p.circle(155.0, 75.0, 7.0, screen, 255);
-        p.circle(158.0, 71.0, 3.0, white, 255);
+        p.ellipse(88.0, 73.0, 11.0, 11.0, 0.0, glow, 255);
+        p.circle(91.0, 76.0, 5.0, screen, 255);
+        p.circle(94.0, 73.0, 2.0, white, 255);
+        p.rrect_rot(72.0, 59.0, 32.0, 12.0, 0.0, 10.0, 88.0, 66.0, lens, 255);
+        p.ellipse(152.0, 72.0, 11.0, 12.0, 0.0, glow, 255);
+        p.circle(155.0, 74.0, 6.0, screen, 255);
+        p.circle(158.0, 71.0, 2.0, white, 255);
     }
 
     // Brows: one low, one raised ("what?"). Raging, both slam down into a red V.
     if rage {
-        p.rrect_rot(73.0, 52.0, 30.0, 5.0, 2.0, 22.0, 88.0, 54.0, hex(0xEF4444), 255);
-        p.rrect_rot(137.0, 52.0, 30.0, 5.0, 2.0, -22.0, 152.0, 54.0, hex(0xEF4444), 255);
+        p.rrect_rot(73.0, 56.0, 30.0, 5.0, 2.0, 22.0, 88.0, 58.0, hex(0xEF4444), 255);
+        p.rrect_rot(137.0, 56.0, 30.0, 5.0, 2.0, -22.0, 152.0, 58.0, hex(0xEF4444), 255);
     } else {
-        p.rrect_rot(73.0, 58.0, 30.0, 5.0, 2.0, 10.0, 88.0, 60.0, glow, 255);
-        p.rrect_rot(138.0, 42.0, 28.0, 5.0, 2.0, -14.0, 152.0, 44.0, glow, 255);
+        p.rrect_rot(73.0, 45.0, 30.0, 5.0, 2.0, 10.0, 88.0, 47.0, glow, 255);
+        p.rrect_rot(138.0, 39.0, 28.0, 5.0, 2.0, -14.0, 152.0, 41.0, glow, 255);
     }
 
     // Cheeks.
-    p.ellipse(64.0, 100.0, 11.0, 6.0, 0.0, hex(0xFF8FA3), 255);
-    p.ellipse(176.0, 100.0, 11.0, 6.0, 0.0, hex(0xFF8FA3), 255);
+    p.ellipse(64.0, 102.0, 11.0, 6.0, 0.0, hex(0xFF8FA3), 255);
+    p.ellipse(176.0, 102.0, 11.0, 6.0, 0.0, hex(0xFF8FA3), 255);
 
     // Mouth: the lopsided smirk (a lit ellipse with its top cut away by the screen colour). While she talks
     // it opens downward with the voice; at rest the tongue peeks out of the corner.
     let lip = if rage { hex(0xF87171) } else { glow };
-    p.ellipse(126.0, 102.0, 17.0, 10.0, -10.0, lip, 255);
-    p.ellipse(121.0, 95.0, 22.0, 10.0, -10.0, screen, 255);
+    p.ellipse(126.0, 106.0, 17.0, 10.0, -10.0, lip, 255);
+    p.ellipse(121.0, 99.0, 22.0, 10.0, -10.0, screen, 255);
     let open = if active { mouth_open.clamp(0.0, 1.0) } else { 0.0 };
     if open > 0.02 {
-        p.ellipse(127.0, 104.0, 16.0, 4.0 + 10.0 * open, -10.0, lip, 255);
-        p.ellipse(127.0, 104.0, 13.0, 2.0 + 9.0 * open, -10.0, hex(0x5A1420), 255);
-        p.ellipse(128.0, 104.0 + 6.0 * open, 7.0, 2.0 + 2.0 * open, -10.0, hex(0xD85060), 255);
+        p.ellipse(127.0, 108.0, 16.0, 4.0 + 10.0 * open, -10.0, lip, 255);
+        p.ellipse(127.0, 108.0, 13.0, 2.0 + 9.0 * open, -10.0, hex(0x5A1420), 255);
+        p.ellipse(128.0, 108.0 + 6.0 * open, 7.0, 2.0 + 2.0 * open, -10.0, hex(0xD85060), 255);
     } else {
-        p.ellipse(134.0, 107.0, 6.0, 4.0, -10.0, hex(0xFF6B81), 255);
+        p.ellipse(134.0, 111.0, 6.0, 4.0, -10.0, hex(0xFF6B81), 255);
     }
 
     // Chin light: white like a sleep light, red when raging.
