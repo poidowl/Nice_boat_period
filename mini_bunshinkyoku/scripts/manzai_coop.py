@@ -1862,8 +1862,9 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
             route(line)
         record_tok_s(st["piece"], key, stt)
 
+    cur_coder = piece_coder(st["piece"]) if st.get("phase") == "build" else ""
     ev.put(t="start", who=WHO[start_key], seg=seg, vb=f"{subj.viewbox[0]} {subj.viewbox[1]}", subject=subj.header_en,
-           label_ja=subj.label_ja(), label_en=subj.label_en(), fmt="coop")
+           label_ja=subj.label_ja(), label_en=subj.label_en(), fmt="coop", coder=cur_coder)
     desk(st["piece"].get("code") or "")
     ok = True
     result = None

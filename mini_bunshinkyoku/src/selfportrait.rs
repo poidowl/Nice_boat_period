@@ -691,6 +691,8 @@ pub struct CoopNow {
     pub topic_en: String,
     pub mac: &'static str,
     pub pc: &'static str,
+    /// Active coder for the current build piece (`"maru3"` = Mac, `"robo"` = PC, `""` = goal/unknown).
+    pub coder: String,
     pub at: Instant,
 }
 
@@ -1172,11 +1174,20 @@ impl Panel {
                 self.caption_en = label_en.clone();
                 self.coop_now = if self.coop_mode {
                     let prev = self.coop_now.take();
+                    let ev_coder = json_str(ev, "coder").unwrap_or_default();
+                    let coder = if ev_coder == "maru3" || ev_coder == "robo" {
+                        ev_coder
+                    } else if ev_coder.is_empty() {
+                        prev.as_ref().map(|c| c.coder.clone()).unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
                     Some(CoopNow {
                         topic_ja: label_ja.clone(),
                         topic_en: coop_topic_en(json_str(ev, "topic_en").as_deref()),
                         mac: prev.as_ref().map(|c| c.mac).unwrap_or(""),
                         pc: prev.as_ref().map(|c| c.pc).unwrap_or(""),
+                        coder,
                         at: Instant::now(),
                     })
                 } else {

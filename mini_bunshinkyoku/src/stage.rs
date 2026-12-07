@@ -3236,7 +3236,95 @@ fn cb_plain_rows(speaker: &str, model: &str) -> Vec<CbRow> {
         .collect()
 }
 
+fn draw_arrow_left(buf: &mut [u8], cx: i32, cy: i32, col: [u8; 3]) {
+    // Crisp 14x12 left-pointing arrow pointing toward the live code column
+    for dx in 0..7 {
+        let half = dx;
+        fill_rect(buf, cx - 7 + dx, cy - half, 1, half * 2 + 1, col, 255);
+    }
+    fill_rect(buf, cx, cy - 2, 7, 5, col, 255);
+}
+
+fn draw_arrow_up(buf: &mut [u8], cx: i32, cy: i32, col: [u8; 3]) {
+    // Crisp 12x14 up-pointing arrow pointing toward the live browser canvas above
+    for dy in 0..7 {
+        let half = dy;
+        fill_rect(buf, cx - half, cy - 7 + dy, half * 2 + 1, 1, col, 255);
+    }
+    fill_rect(buf, cx - 2, cy, 5, 7, col, 255);
+}
+
+fn active_coder_model(coder: &str) -> (String, [u8; 3]) {
+    let model = if let Ok(g) = CB_MANZAI.lock() {
+        if let Some(st) = g.as_ref() {
+            match coder {
+                "maru3" => or_default(&st.maru3.model, CB_MAC_MODEL),
+                "robo" => or_default(&st.robo.model, CB_PC_MODEL),
+                _ => String::new(),
+            }
+        } else {
+            match coder {
+                "maru3" => CB_MAC_MODEL.to_string(),
+                "robo" => CB_PC_MODEL.to_string(),
+                _ => String::new(),
+            }
+        }
+    } else {
+        match coder {
+            "maru3" => CB_MAC_MODEL.to_string(),
+            "robo" => CB_PC_MODEL.to_string(),
+            _ => String::new(),
+        }
+    };
+    let accent = match coder {
+        "maru3" => [56, 189, 248], // sky cyan for Mac (Qwen4)
+        "robo" => [52, 211, 153],  // emerald for PC (Inkling-2)
+        _ => [251, 191, 36],
+    };
+    (model, accent)
+}
+
+fn draw_coop_code_by_banner(buf: &mut [u8], coder: &str) {
+    let (model, accent) = active_coder_model(coder);
+    if model.is_empty() {
+        return;
+    }
+    let x = CB_LINEUP_X;
+    let y = CB_LINEUP_Y;
+    let w = CB_LINEUP_W;
+    let h = CB_LINEUP_H;
+    fill_rect(buf, x, y, w, h, [12, 16, 28], 238);
+    fill_rect(buf, x, y, w, 2, accent, 230);
+    fill_rect(buf, x, y + h - 2, w, 2, accent, 140);
+
+    let mid_y = y + h / 2;
+    draw_arrow_left(buf, x + 16, mid_y, accent);
+    draw_arrow_up(buf, x + w - 16, mid_y, accent);
+
+    let label = format!("CODE BY {}", model);
+    let text_x = x + 32;
+    let text_w = (w - 64).max(60);
+    crate::nukumi_outfit::draw_ui_text_fit(
+        buf,
+        WIDTH as i32,
+        HEIGHT as i32,
+        text_x,
+        y + (h - 20) / 2,
+        &label,
+        [241, 245, 249],
+        text_w,
+    );
+}
+
 fn draw_cb_lineup(buf: &mut [u8], speaker: &str, model: &str) {
+    if !crate::selfportrait::is_big_scroll() {
+        if let Some(c) = crate::selfportrait::coop_now(std::time::Instant::now()) {
+            if c.coder == "maru3" || c.coder == "robo" {
+                draw_coop_code_by_banner(buf, &c.coder);
+                return;
+            }
+        }
+    }
     draw_cb_rows(buf, &cb_rows_now(speaker, model));
 }
 
@@ -4598,6 +4686,7 @@ mod layout_p1206_tests {
             topic_en: "Rainy Cobblestone Alley".into(),
             mac: "Writing new code",
             pc: "Waiting for Mac",
+            coder: "maru3".into(),
             at: std::time::Instant::now(),
         };
         let (ja, en) = coop_topic_lines(&c);
