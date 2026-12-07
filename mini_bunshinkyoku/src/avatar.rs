@@ -73,10 +73,10 @@ struct Geo {
 
 fn geo(who: Who) -> Geo {
     match who {
-        // draw_nukumi: shell at (nx-112k, ny), canvas 240x210 with the body at x 8.. -> origin (nx-120k, ny-6k)
-        Who::Mac => Geo { origin: (120.0, 6.0), mouth: (96.0, 94.0, 48.0, 5.0), lip: [200, 206, 214] },
-        // draw_robo_anka: case at (rx-?, ry-118k..), canvas 200x330 -> origin (rx-100k, ry-126k)
-        Who::Pc => Geo { origin: (100.0, 126.0), mouth: (74.0, 148.0, 56.0, 6.0), lip: [250, 204, 21] },
+        // draw_nukumi: canvas 240x210 -> origin (nx-120k, ny-6k). Mouth = the lopsided smirk (MOUTH_BOX["maru3"]).
+        Who::Mac => Geo { origin: (120.0, 6.0), mouth: (110.0, 98.0, 32.0, 6.0), lip: [0xEA, 0xF6, 0xFF] },
+        // draw_robo_anka: canvas 200x330 -> origin (rx-100k, ry-126k). Mouth = the LED upper lip (MOUTH_BOX["robo"]).
+        Who::Pc => Geo { origin: (100.0, 126.0), mouth: (80.0, 120.0, 40.0, 3.0), lip: [0x67, 0xE8, 0xF9] },
     }
 }
 

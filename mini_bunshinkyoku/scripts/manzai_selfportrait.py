@@ -27,7 +27,7 @@ import manzai_coop as coopm
 KEYS_ORDER = ("maru3", "robo")  # Mac が先、PC が後（交代で一人ずつ。ブンが決めた順）
 WHO = {"maru3": "Mac", "robo": "PC"}
 VIEWBOX = {"maru3": "0 0 240 210", "robo": "0 0 200 330"}
-MAX_TOKENS = {"maru3": 1400, "robo": 2600}
+MAX_TOKENS = {"maru3": 2400, "robo": 4400}  # Mac 30 図形 / PC 62 図形（P 12/7 新コンビ）。一行 30〜60 トークン＋ひとこと
 MAX_LINES = 120
 EVENTS_MAX_BYTES = 512 * 1024
 
@@ -47,48 +47,68 @@ Rules:
 
 USER = "Start drawing yourself now."
 
-# 寸法書は chardesign-b の draw_nukumi / draw_robo_anka（stage.rs）の形・色・座標そのまま（Mac は 1.12 倍を外した素の単位）。
+# 寸法書は draw_nukumi / draw_robo_anka（stage.rs）の形・色・座標そのまま（Mac は 1.12 倍を外した素の単位）。
+# P 2026-12-07: Mac は「大阪人。毒舌。でも愛される」、PC は「ミドルクラスゲーミングPC」の新コンビ。
 SPEC = {
-    "maru3": """MY BODY: "Mac" - a short, wide, rounded silver all-in-one computer with a dark screen for a face. No logo.
+    "maru3": """MY BODY: "Mac" - a short, wide, rounded silver all-in-one computer from Osaka with a dark screen for a face. A sharp-tongued comedian who is impossible to hate: half-lidded left eye, raised right eyebrow, a lopsided smirk with the tongue peeking out, pink cheeks, and a yellow chin band with black tiger stripes. No logo.
 CANVAS: viewBox="0 0 240 210" (x right, y down). Body is centred on x=120. Everything is a plain filled shape, no strokes, no gradients.
 Draw in THIS ORDER (back to front). Colours are exact hex.
- 1. left foot   : rounded rect x=44  y=172 w=36  h=32  corner=7   fill #C4CAD3
- 2. right foot  : rounded rect x=160 y=172 w=36  h=32  corner=7   fill #C4CAD3
- 3. shell       : rounded rect x=8   y=6   w=224 h=176 corner=38  fill #E2E6EC
- 4. lower band  : rounded rect x=20  y=156 w=200 h=22  corner=14  fill #C4CAD3
- 5. screen edge : rounded rect x=28  y=22  w=184 h=112 corner=18  fill #3C424E
- 6. screen      : rounded rect x=32  y=26  w=176 h=104 corner=15  fill #1E222A
- 7. left eye    : circle cx=86  cy=64 r=10 fill #E8ECF0
- 8. right eye   : circle cx=154 cy=64 r=10 fill #E8ECF0
- 9. mouth       : rounded rect x=96 y=94 w=48 h=5 corner=1 fill #C8CED6
-10. chin ring   : circle cx=120 cy=156 r=14 fill #969CA6
-11. chin inner  : circle cx=120 cy=156 r=9  fill #C4CAD3
-12. status light: circle cx=120 cy=156 r=4  fill #38BDF8
-(corner = SVG rx and ry. The screen is the face: eyes and mouth sit on the dark screen.)""",
-    "robo": """MY BODY: "PC" - a tall black mid-tower computer: fan on top, LED eyes and a yellow mouth bar, a graphics-card window, a vent jaw, and a rainbow RGB strip down the right side. No logo.
+ 1. left foot    : rounded rect x=52  y=174 w=40  h=30  corner=14  fill #C9CED6
+ 2. right foot   : rounded rect x=148 y=174 w=40  h=30  corner=14  fill #C9CED6
+ 3. shell        : rounded rect x=8   y=6   w=224 h=176 corner=44  fill #EEF0F3
+ 4. top gleam    : rounded rect x=60  y=10  w=120 h=4   corner=2   fill #FAFBFC
+ 5. chin band    : rounded rect x=40  y=150 w=160 h=22  corner=11  fill #FFD21F
+ 6. tiger stripes: 6 rounded rects y=153 w=5 h=16 corner=2 fill #1A1A1A, x = 56, 72, 88, 147, 163, 179,
+                   each with transform="rotate(18 X 161)" where X is its x plus 2 (x=56 -> rotate(18 58 161))
+ 7. screen edge  : rounded rect x=26  y=20  w=188 h=118 corner=24  fill #2A2E36
+ 8. screen       : rounded rect x=31  y=25  w=178 h=108 corner=20  fill #14171C
+ 9. screen glare : ellipse cx=64 cy=42 rx=26 ry=6 fill #20252D transform="rotate(-18 64 42)"
+10. left eye     : ellipse cx=88 cy=74 rx=13 ry=15 fill #EAF6FF ; pupil circle cx=92 cy=80 r=6 fill #14171C ; shine circle cx=95 cy=77 r=2 fill #FFFFFF
+11. left eyelid  : rect x=70 y=52 w=38 h=20 fill #14171C transform="rotate(10 88 66)" (half-closed, unimpressed)
+12. left brow    : rounded rect x=73 y=58 w=30 h=5 corner=2 fill #EAF6FF transform="rotate(10 88 60)"
+13. right eye    : ellipse cx=152 cy=72 rx=13 ry=16 fill #EAF6FF ; pupil circle cx=155 cy=75 r=7 fill #14171C ; shine circle cx=158 cy=71 r=3 fill #FFFFFF
+14. right brow   : rounded rect x=138 y=42 w=28 h=5 corner=2 fill #EAF6FF transform="rotate(-14 152 44)" (raised: "what?")
+15. cheeks       : ellipse cx=64 cy=100 rx=11 ry=6 fill #FF8FA3 ; ellipse cx=176 cy=100 rx=11 ry=6 fill #FF8FA3
+16. smirk        : ellipse cx=126 cy=102 rx=17 ry=10 fill #EAF6FF transform="rotate(-10 126 102)"
+17. smirk cut    : ellipse cx=121 cy=95 rx=22 ry=10 fill #14171C transform="rotate(-10 121 95)" (leaves a lopsided grin)
+18. tongue       : ellipse cx=134 cy=107 rx=6 ry=4 fill #FF6B81 transform="rotate(-10 134 107)"
+19. chin ring    : circle cx=120 cy=161 r=9 fill #1A1A1A
+20. chin light   : circle cx=120 cy=161 r=4 fill #FFFFFF
+(corner = SVG rx and ry. The screen is the face: eyes, brows, cheeks and mouth sit on the dark screen.)""",
+    "robo": """MY BODY: "PC" - a tall black mid-range gaming tower computer, earnest and eager. My two front intake fans with glowing rings are my eyes (they look like round glasses), worried-earnest eyebrows, a big open LED smile, a graphics card with two fans as my belly, a short rainbow RGB belt, and a pink intake fan at the bottom. Mid-range, not flashy. No logo.
 CANVAS: viewBox="0 0 200 330" (x right, y down). Case is centred on x=100. Everything is a plain filled shape, no strokes, no gradients.
 Draw in THIS ORDER (back to front). Colours are exact hex.
- 1. left handle : rounded rect x=6   y=48  w=18  h=22 corner=4  fill #323640
- 2. right handle: rounded rect x=176 y=48  w=18  h=22 corner=4  fill #323640
- 3. case        : rounded rect x=22  y=8   w=156 h=314 corner=10 fill #1C1E26
- 4. inner panel : rounded rect x=28  y=14  w=130 h=302 corner=8  fill #12141A
- 5. RGB strip   : 7 rounded rects, x=162 w=10 h=22 corner=3, y = 22, 50, 78, 106, 134, 162, 190,
-                  fills top to bottom #22D3EE #38BDF8 #818CF8 #A78BFA #C084FC #E879F9 #F472B6
- 6. fan rim     : circle cx=94 cy=56 r=38 fill #38BDF8
- 7. fan well    : circle cx=94 cy=56 r=36 fill #0C0E14
- 8. fan blades  : 7 ellipses rx=11 ry=3 cx=111 cy=56 fill #565E6E, each with transform="rotate(A 94 56) rotate(25 111 56)" for A = 0, 51, 103, 154, 206, 257, 309 (a pinwheel)
- 9. fan hub     : circle cx=94 cy=56 r=8 fill #30343E
-10. left eye    : rounded rect x=60  y=120 w=26 h=14 corner=2 fill #67E8F9
-11. right eye   : rounded rect x=106 y=120 w=26 h=14 corner=2 fill #67E8F9
-12. mouth       : rounded rect x=74 y=148 w=56 h=6 corner=1 fill #FACC15
-13. power light : circle cx=46 cy=198 r=5 fill #38BDF8
-14. GPU window  : rounded rect x=44 y=214 w=106 h=48 corner=6 fill #0A0C10
-15. GPU fan 1   : circle cx=76  cy=238 r=15 fill #2C303A ; then r=12 fill #0E1016 ; then r=4 fill #464E5E
-16. GPU fan 2   : circle cx=122 cy=238 r=15 fill #2C303A ; then r=12 fill #0E1016 ; then r=4 fill #464E5E
-17. vent jaw    : rounded rect x=42 y=274 w=112 h=38 corner=5 fill #0A0C10
-18. vent slats  : 5 thin rects x=50 w=96 h=2 fill #505662, y = 280, 286, 292, 298, 304
+ 1. left foot    : rounded rect x=36  y=314 w=30  h=14  corner=5  fill #15171C
+ 2. right foot   : rounded rect x=134 y=314 w=30  h=14  corner=5  fill #15171C
+ 3. power button : rounded rect x=140 y=3   w=20  h=8   corner=3  fill #4A4F5A
+ 4. case         : rounded rect x=22  y=8   w=156 h=312 corner=14 fill #262A33
+ 5. top gleam    : rounded rect x=44  y=11  w=112 h=3   corner=1  fill #3A3F4A
+ 6. glass front  : rounded rect x=30  y=18  w=140 h=294 corner=10 fill #14161C
+ 7. left eye fan : circle cx=70 cy=74 r=30 fill #38BDF8 ; then circle cx=70 cy=74 r=27 fill #0C0E14
+ 8. left blades  : 5 ellipses cx=84 cy=74 rx=10 ry=3 fill #232A36, each with transform="rotate(A 70 74) rotate(25 84 74)" for A = 0, 72, 144, 216, 288
+ 9. left iris    : circle cx=72 cy=71 r=13 fill #67E8F9 ; pupil circle cx=73 cy=70 r=7 fill #0C0E14 ; shine circle cx=76 cy=66 r=3 fill #FFFFFF
+10. right eye fan: circle cx=130 cy=74 r=30 fill #38BDF8 ; then circle cx=130 cy=74 r=27 fill #0C0E14
+11. right blades : 5 ellipses cx=144 cy=74 rx=10 ry=3 fill #232A36, each with transform="rotate(A 130 74) rotate(25 144 74)" for A = 0, 72, 144, 216, 288
+12. right iris   : circle cx=128 cy=71 r=13 fill #67E8F9 ; pupil circle cx=129 cy=70 r=7 fill #0C0E14 ; shine circle cx=132 cy=66 r=3 fill #FFFFFF
+13. brows        : rounded rect x=48 y=30 w=38 h=6 corner=3 fill #EAF6FF transform="rotate(-10 67 33)" ; rounded rect x=114 y=30 w=38 h=6 corner=3 fill #EAF6FF transform="rotate(10 133 33)"
+14. cheeks       : ellipse cx=46 cy=116 rx=10 ry=5 fill #FF8FA3 ; ellipse cx=154 cy=116 rx=10 ry=5 fill #FF8FA3
+15. mouth        : ellipse cx=100 cy=122 rx=20 ry=17 fill #67E8F9 ; ellipse cx=100 cy=123 rx=16 ry=13 fill #0A0B10 ; tongue ellipse cx=100 cy=131 rx=9 ry=5 fill #FF6B81
+16. mouth top cut: rect x=76 y=104 w=48 h=18 fill #14161C ; then upper lip rounded rect x=80 y=120 w=40 h=3 corner=1 fill #67E8F9
+17. GPU          : rounded rect x=40 y=156 w=120 h=48 corner=6 fill #0A0C10 ; shroud rounded rect x=40 y=156 w=120 h=6 corner=3 fill #2C303A
+18. GPU fan 1    : circle cx=72  cy=182 r=17 fill #2C303A ; then r=14 fill #0E1016 ; then r=5 fill #464E5E
+19. GPU fan 2    : circle cx=128 cy=182 r=17 fill #2C303A ; then r=14 fill #0E1016 ; then r=5 fill #464E5E
+20. GPU light    : rect x=44 y=200 w=112 h=2 fill #38BDF8
+21. RGB belt     : 7 rounded rects y=214 w=14 h=6 corner=3, x = 44, 60, 76, 92, 108, 124, 140,
+                   fills left to right #22D3EE #38BDF8 #818CF8 #A78BFA #C084FC #E879F9 #F472B6
+22. belly fan    : circle cx=100 cy=266 r=34 fill #F472B6 ; then circle cx=100 cy=266 r=31 fill #0C0E14
+23. belly blades : 7 ellipses cx=116 cy=266 rx=12 ry=3 fill #2A3240, each with transform="rotate(A 100 266) rotate(25 116 266)" for A = 0, 51, 103, 154, 206, 257, 309
+24. belly hub    : circle cx=100 cy=266 r=8 fill #30343E
+25. power light  : circle cx=150 cy=7 r=2 fill #38BDF8
 (corner = SVG rx and ry.)""",
 }
+
+# avatar.rs の開口オーバーレイが使う口の箱（x, y, w, 休みの高さ）と唇の色。SPEC の口と同じ場所。
+MOUTH_BOX = {"maru3": (110, 98, 32, 6, "#EAF6FF"), "robo": (80, 120, 40, 3, "#67E8F9")}
 
 
 TASK_SELF = "You are going to DRAW YOURSELF live, by writing an SVG, one line at a time, while viewers watch your code appear."
@@ -1323,38 +1343,95 @@ class Subject:
 PARTNER = {"maru3": "robo", "robo": "maru3"}
 
 
-# 照合のお手本（寸法書と同じ図形）。(tag, {属性: 値})。transform は数の並びで比べる。
-def _rr(x, y, w, h, r, fill):
-    return ("rect", {"x": x, "y": y, "width": w, "height": h, "rx": r, "ry": r, "fill": fill})
+# 照合のお手本（寸法書と同じ図形）。(tag, {属性: 値})。transform は数の並びで比べる（rotate を左から順に）。
+def _rr(x, y, w, h, r, fill, rot=None):
+    a = {"x": x, "y": y, "width": w, "height": h, "rx": r, "ry": r, "fill": fill}
+    if rot:
+        a["transform"] = rot
+    return ("rect", a)
+
+
+def _rect(x, y, w, h, fill, rot=None):
+    a = {"x": x, "y": y, "width": w, "height": h, "fill": fill}
+    if rot:
+        a["transform"] = rot
+    return ("rect", a)
 
 
 def _c(cx, cy, r, fill):
     return ("circle", {"cx": cx, "cy": cy, "r": r, "fill": fill})
 
 
+def _e(cx, cy, rx, ry, fill, rot=None):
+    a = {"cx": cx, "cy": cy, "rx": rx, "ry": ry, "fill": fill}
+    if rot:
+        a["transform"] = rot
+    return ("ellipse", a)
+
+
+def _blades(n, angles, bx, by, rx, ry, px, py, fill):
+    return [_e(bx, by, rx, ry, fill, (a, px, py, 25, bx, by)) for a in angles[:n]]
+
+
+_RGB = ("#22D3EE", "#38BDF8", "#818CF8", "#A78BFA", "#C084FC", "#E879F9", "#F472B6")
+_SCREEN = "#14171C"
+_GLOW = "#EAF6FF"
+
 REF = {
-    "maru3": [
-        _rr(44, 172, 36, 32, 7, "#C4CAD3"), _rr(160, 172, 36, 32, 7, "#C4CAD3"),
-        _rr(8, 6, 224, 176, 38, "#E2E6EC"), _rr(20, 156, 200, 22, 14, "#C4CAD3"),
-        _rr(28, 22, 184, 112, 18, "#3C424E"), _rr(32, 26, 176, 104, 15, "#1E222A"),
-        _c(86, 64, 10, "#E8ECF0"), _c(154, 64, 10, "#E8ECF0"), _rr(96, 94, 48, 5, 1, "#C8CED6"),
-        _c(120, 156, 14, "#969CA6"), _c(120, 156, 9, "#C4CAD3"), _c(120, 156, 4, "#38BDF8"),
-    ],
+    "maru3": (
+        [_rr(52, 174, 40, 30, 14, "#C9CED6"), _rr(148, 174, 40, 30, 14, "#C9CED6"),
+         _rr(8, 6, 224, 176, 44, "#EEF0F3"), _rr(60, 10, 120, 4, 2, "#FAFBFC"),
+         _rr(40, 150, 160, 22, 11, "#FFD21F")]
+        + [_rr(x, 153, 5, 16, 2, "#1A1A1A", (18, x + 2, 161)) for x in (56, 72, 88, 147, 163, 179)]
+        + [_rr(26, 20, 188, 118, 24, "#2A2E36"), _rr(31, 25, 178, 108, 20, _SCREEN),
+           _e(64, 42, 26, 6, "#20252D", (-18, 64, 42)),
+           _e(88, 74, 13, 15, _GLOW), _c(92, 80, 6, _SCREEN), _c(95, 77, 2, "#FFFFFF"),
+           _rect(70, 52, 38, 20, _SCREEN, (10, 88, 66)),
+           _rr(73, 58, 30, 5, 2, _GLOW, (10, 88, 60)),
+           _e(152, 72, 13, 16, _GLOW), _c(155, 75, 7, _SCREEN), _c(158, 71, 3, "#FFFFFF"),
+           _rr(138, 42, 28, 5, 2, _GLOW, (-14, 152, 44)),
+           _e(64, 100, 11, 6, "#FF8FA3"), _e(176, 100, 11, 6, "#FF8FA3"),
+           _e(126, 102, 17, 10, _GLOW, (-10, 126, 102)),
+           _e(121, 95, 22, 10, _SCREEN, (-10, 121, 95)),
+           _e(134, 107, 6, 4, "#FF6B81", (-10, 134, 107)),
+           _c(120, 161, 9, "#1A1A1A"), _c(120, 161, 4, "#FFFFFF")]
+    ),
     "robo": (
-        [_rr(6, 48, 18, 22, 4, "#323640"), _rr(176, 48, 18, 22, 4, "#323640"),
-         _rr(22, 8, 156, 314, 10, "#1C1E26"), _rr(28, 14, 130, 302, 8, "#12141A")]
-        + [_rr(162, y, 10, 22, 3, f) for y, f in zip((22, 50, 78, 106, 134, 162, 190),
-                                                      ("#22D3EE", "#38BDF8", "#818CF8", "#A78BFA", "#C084FC", "#E879F9", "#F472B6"))]
-        + [_c(94, 56, 38, "#38BDF8"), _c(94, 56, 36, "#0C0E14")]
-        + [("ellipse", {"cx": 111, "cy": 56, "rx": 11, "ry": 3, "fill": "#565E6E",
-                        "transform": (a, 94, 56, 25, 111, 56)}) for a in (0, 51, 103, 154, 206, 257, 309)]
-        + [_c(94, 56, 8, "#30343E"), _rr(60, 120, 26, 14, 2, "#67E8F9"), _rr(106, 120, 26, 14, 2, "#67E8F9"),
-           _rr(74, 148, 56, 6, 1, "#FACC15"), _c(46, 198, 5, "#38BDF8"), _rr(44, 214, 106, 48, 6, "#0A0C10")]
-        + [_c(cx, 238, r, f) for cx in (76, 122) for r, f in ((15, "#2C303A"), (12, "#0E1016"), (4, "#464E5E"))]
-        + [_rr(42, 274, 112, 38, 5, "#0A0C10")]
-        + [("rect", {"x": 50, "y": y, "width": 96, "height": 2, "fill": "#505662"}) for y in (280, 286, 292, 298, 304)]
+        [_rr(36, 314, 30, 14, 5, "#15171C"), _rr(134, 314, 30, 14, 5, "#15171C"),
+         _rr(140, 3, 20, 8, 3, "#4A4F5A"), _rr(22, 8, 156, 312, 14, "#262A33"),
+         _rr(44, 11, 112, 3, 1, "#3A3F4A"), _rr(30, 18, 140, 294, 10, "#14161C")]
+        + [_c(70, 74, 30, "#38BDF8"), _c(70, 74, 27, "#0C0E14")]
+        + _blades(5, (0, 72, 144, 216, 288), 84, 74, 10, 3, 70, 74, "#232A36")
+        + [_c(72, 71, 13, "#67E8F9"), _c(73, 70, 7, "#0C0E14"), _c(76, 66, 3, "#FFFFFF")]
+        + [_c(130, 74, 30, "#38BDF8"), _c(130, 74, 27, "#0C0E14")]
+        + _blades(5, (0, 72, 144, 216, 288), 144, 74, 10, 3, 130, 74, "#232A36")
+        + [_c(128, 71, 13, "#67E8F9"), _c(129, 70, 7, "#0C0E14"), _c(132, 66, 3, "#FFFFFF")]
+        + [_rr(48, 30, 38, 6, 3, _GLOW, (-10, 67, 33)), _rr(114, 30, 38, 6, 3, _GLOW, (10, 133, 33)),
+           _e(46, 116, 10, 5, "#FF8FA3"), _e(154, 116, 10, 5, "#FF8FA3"),
+           _e(100, 122, 20, 17, "#67E8F9"), _e(100, 123, 16, 13, "#0A0B10"), _e(100, 131, 9, 5, "#FF6B81"),
+           _rect(76, 104, 48, 18, "#14161C"), _rr(80, 120, 40, 3, 1, "#67E8F9"),
+           _rr(40, 156, 120, 48, 6, "#0A0C10"), _rr(40, 156, 120, 6, 3, "#2C303A")]
+        + [_c(cx, 182, r, f) for cx in (72, 128) for r, f in ((17, "#2C303A"), (14, "#0E1016"), (5, "#464E5E"))]
+        + [_rect(44, 200, 112, 2, "#38BDF8")]
+        + [_rr(44 + 16 * i, 214, 14, 6, 3, f) for i, f in enumerate(_RGB)]
+        + [_c(100, 266, 34, "#F472B6"), _c(100, 266, 31, "#0C0E14")]
+        + _blades(7, (0, 51, 103, 154, 206, 257, 309), 116, 266, 12, 3, 100, 266, "#2A3240")
+        + [_c(100, 266, 8, "#30343E"), _c(150, 7, 2, "#38BDF8")]
     ),
 }
+
+
+def ref_svg_lines(key: str) -> list[str]:
+    """お手本どおりに描いた SVG（xmlns なし）。テストと見本用。transform は rotate を左から順に書く。"""
+    out = [f'<svg viewBox="{VIEWBOX[key]}">']
+    for tag, a in REF[key]:
+        a = dict(a)
+        xf = a.pop("transform", None)
+        s = f"<{tag} " + " ".join(f'{k}="{v}"' for k, v in a.items())
+        if xf:
+            s += ' transform="' + " ".join(f"rotate({xf[i]} {xf[i + 1]} {xf[i + 2]})" for i in range(0, len(xf), 3)) + '"'
+        out.append(s + "/>")
+    return out + ["</svg>"]
 
 _ELEM = re.compile(r"^\s*<(rect|circle|ellipse)\b(.*?)/?>\s*$")
 _ATTR = re.compile(r'([a-z]+)\s*=\s*"([^"]*)"')

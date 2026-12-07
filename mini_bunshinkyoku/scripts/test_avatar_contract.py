@@ -48,19 +48,24 @@ class AvatarContract(unittest.TestCase):
         self.assertRegex(src, r'ev\.put\(t="end", who=WHO\[key\], seg=seg, ok=bool\(stats\.get\("ok"\)\)')
 
     def test_mouth_canvas_boxes_the_overlay_uses_are_the_specs(self):
-        """avatar.rs 開口オーバーレイの口の位置は SPEC の口と同じ（Mac 96,94,48,5 / PC 74,148,56,6）。"""
-        def mouth(key, fill):
-            for tag, a in sp.REF[key]:
-                if tag == "rect" and a.get("fill", "").upper() == fill:
-                    return int(a["x"]), int(a["y"]), int(a["width"]), int(a["height"])
-            self.fail(f"no {fill} rect in {key}")
-        self.assertEqual(mouth("maru3", "#C8CED6"), (96, 94, 48, 5))
-        self.assertEqual(mouth("robo", "#FACC15"), (74, 148, 56, 6))
+        """avatar.rs 開口オーバーレイの口の位置と唇の色は MOUTH_BOX と同じ（Mac 110,98,32,6 / PC 80,120,40,3）。
+        PC の箱は SPEC の上唇（#67E8F9 の rect）そのもの、Mac の箱はニヤリ口（#EAF6FF の ellipse）の上に乗る。"""
+        self.assertEqual(sp.MOUTH_BOX["maru3"], (110, 98, 32, 6, "#EAF6FF"))
+        self.assertEqual(sp.MOUTH_BOX["robo"], (80, 120, 40, 3, "#67E8F9"))
+        lip = [a for t, a in sp.REF["robo"] if t == "rect" and a["fill"] == "#67E8F9"]
+        self.assertEqual([(a["x"], a["y"], a["width"], a["height"]) for a in lip], [(80, 120, 40, 3)])
+        smirk = [a for t, a in sp.REF["maru3"] if t == "ellipse" and a["fill"] == "#EAF6FF" and a.get("transform")]
+        self.assertEqual(len(smirk), 1)
+        x, y, w, _, _ = sp.MOUTH_BOX["maru3"]
+        self.assertTrue(smirk[0]["cx"] - smirk[0]["rx"] <= x and x + w <= smirk[0]["cx"] + smirk[0]["rx"])
+        self.assertTrue(abs(y - smirk[0]["cy"]) <= smirk[0]["ry"])
         av = (SRC / "avatar.rs").read_text(encoding="utf-8")
-        self.assertIn("mouth: (96.0, 94.0, 48.0, 5.0)", av)
-        self.assertIn("mouth: (74.0, 148.0, 56.0, 6.0)", av)
+        for key in ("maru3", "robo"):
+            x, y, w, h, fill = sp.MOUTH_BOX[key]
+            self.assertIn(f"mouth: ({x:.1f}, {y:.1f}, {w:.1f}, {h:.1f})", av)
+            r, g, b = fill[1:3], fill[3:5], fill[5:7]
+            self.assertIn(f"lip: [0x{r}, 0x{g}, 0x{b}]", av)
         self.assertTrue(re.search(r"AVATAR_TRANSFORM", av) and "avatar.off" in (SRC / "main.rs").read_text(encoding="utf-8"))
-
 
 if __name__ == "__main__":
     unittest.main()

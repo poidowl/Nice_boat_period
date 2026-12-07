@@ -21,22 +21,13 @@ import yt_now_bridge as bridge  # noqa: E402
 from test_selfportrait import LlamaServer, SAMPLE, read_events  # noqa: E402
 
 FORBIDDEN_ON_AIR = ("关亡婆", "デ量")
-MAC_SPEC_SVG = "\n".join(
-    ['<svg viewBox="0 0 240 210">']
-    + [(f'<{t} ' + " ".join(f'{k}="{v}"' for k, v in a.items()) + "/>") for t, a in sp.REF["maru3"]]
-    + ["</svg>"])
+MAC_SPEC_SVG = "\n".join(sp.ref_svg_lines("maru3"))
+MAC_N = len(sp.REF["maru3"])
+PC_N = len(sp.REF["robo"])
 
 
 def pc_spec_svg() -> str:
-    out = ['<svg viewBox="0 0 200 330">']
-    for t, a in sp.REF["robo"]:
-        a = dict(a)
-        xf = a.pop("transform", None)
-        s = f"<{t} " + " ".join(f'{k}="{v}"' for k, v in a.items())
-        if xf:
-            s += f' transform="rotate({xf[0]} {xf[1]} {xf[2]}) rotate({xf[3]} {xf[4]} {xf[5]})"'
-        out.append(s + "/>")
-    return "\n".join(out + ["</svg>"])
+    return "\n".join(sp.ref_svg_lines("robo"))
 
 
 class RotationTest(unittest.TestCase):
@@ -199,7 +190,7 @@ class SubjectPromptTest(unittest.TestCase):
         self.assertIn("DRAW YOUR PARTNER PC", partner)
         self.assertIn('<svg viewBox="0 0 200 330">', partner)
         self.assertIn("YOUR PARTNER'S BODY", partner)
-        self.assertIn("fan rim", partner)
+        self.assertIn("left eye fan", partner)
         self.assertNotIn("MY BODY", partner)
         free = sp.Subject.free("robo", "a rubber duck", "アヒル").system()
         self.assertIn("DRAW a rubber duck", free)
@@ -221,11 +212,13 @@ class SubjectPromptTest(unittest.TestCase):
 
 class ScoreTest(unittest.TestCase):
     def test_exact_sheet_scores_full_and_drift_does_not(self):
-        self.assertEqual(sp.score(MAC_SPEC_SVG.split("\n"), "maru3"), (12, 12))
-        self.assertEqual(sp.score(pc_spec_svg().split("\n"), "robo"), (38, 38))
-        moved = MAC_SPEC_SVG.replace('cx="86"', 'cx="96"').replace("#E2E6EC", "#FFFFFF")
-        self.assertEqual(sp.score(moved.split("\n"), "maru3"), (10, 12))
-        self.assertEqual(sp.score([], "robo"), (0, 38))
+        self.assertEqual(sp.score(MAC_SPEC_SVG.split("\n"), "maru3"), (MAC_N, MAC_N))
+        self.assertEqual(sp.score(pc_spec_svg().split("\n"), "robo"), (PC_N, PC_N))
+        moved = MAC_SPEC_SVG.replace('cx="88"', 'cx="98"').replace("#EEF0F3", "#FFFFFF")
+        self.assertEqual(sp.score(moved.split("\n"), "maru3"), (MAC_N - 2, MAC_N))
+        tilted = MAC_SPEC_SVG.replace("rotate(-14 152 44)", "rotate(14 152 44)")
+        self.assertEqual(sp.score(tilted.split("\n"), "maru3"), (MAC_N - 1, MAC_N), "a brow tilted the wrong way")
+        self.assertEqual(sp.score([], "robo"), (0, PC_N))
 
     def test_real_runs_from_t38(self):
         runs = Path("/workspace/t38_selfportrait/runs")
@@ -246,18 +239,18 @@ class LiveBoardTest(unittest.TestCase):
             b.add_line(line)
         me, other = b.context_en("maru3"), b.context_en("robo")
         self.assertIn("Mac is drawing a self-portrait of Mac", me)
-        self.assertIn("3 of 12 shapes", me)
+        self.assertIn(f"3 of {MAC_N} shapes", me)
         self.assertIn("<!-- my big round body -->", me)
         self.assertIn("You are the one drawing", me)
         self.assertIn("You are watching Mac draw", other)
         self.assertEqual(len([x for x in me.split("\n") if x.startswith("<")]), sp.LiveBoard.TAIL)
         self.assertEqual(b.drawer(), "maru3")
         last = b.end(True, MAC_SPEC_SVG.split("\n"))
-        self.assertEqual(last["score"], (12, 12))
+        self.assertEqual(last["score"], (MAC_N, MAC_N))
         self.assertIsNone(b.drawer())
         after = b.context_en("robo")
         self.assertIn("just finished", after)
-        self.assertIn("12 of 12 shapes match", after)
+        self.assertIn(f"{MAC_N} of {MAC_N} shapes match", after)
         evs = b.pop_events()
         self.assertEqual([e for e, _ in evs], ["start", "end"])
         self.assertEqual(b.pop_events(), [])
@@ -372,11 +365,11 @@ class LiveBoardTest(unittest.TestCase):
         for line in mac_lines:
             b.add_line(line)
         last = b.end(True, mac_lines)
-        self.assertEqual(last["score"], (12, 12))
+        self.assertEqual(last["score"], (MAC_N, MAC_N))
         self.assertIn("<!-- chin light -->", last["highlights"])
         after = b.context_en("robo")
         self.assertIn("just finished", after)
-        self.assertIn("12 of 12 shapes match", after)
+        self.assertIn(f"{MAC_N} of {MAC_N} shapes match", after)
         self.assertIn("Key lines:", after)
         self.assertNotIn("EARLIER", after, "the just-finished picture is not also listed as earlier")
         # the drawer of the just-finished picture also doesn't see it twice
@@ -467,7 +460,7 @@ class WorkerTest(unittest.TestCase):
             logs = [json.loads(x) for x in (work / "manzai_loop.log.jsonl").read_text().splitlines()]
             sps = [x for x in logs if x["ev"] == "selfportrait"]
             self.assertGreaterEqual(len(sps), 4)
-            self.assertEqual(sps[0]["score"], [2, 12], "SAMPLE has two of Mac's sheet shapes")
+            self.assertEqual(sps[0]["score"], [2, MAC_N], "SAMPLE has two of Mac's sheet shapes")
             kinds = [e for e, _ in show.board.pop_events()]
             self.assertEqual(kinds[:4], ["start", "end", "start", "end"])
 
@@ -585,7 +578,7 @@ class LiveCodingRoundTest(unittest.TestCase):
                 u = p["messages"][1]["content"]
                 self.assertNotIn("The topic is", u)
                 self.assertIn("LIVE CODING", u)
-                self.assertIn("2 of 12 shapes", u)
+                self.assertIn(f"2 of {MAC_N} shapes", u)
                 self.assertIn("You are the one drawing" if me == "drawer" else "You are watching Mac draw", u)
         self.assertFalse(any("お題のくじ" in p["messages"][1]["content"] for m in (robo, maru) for p in m.prompts),
                          "no topic generation calls in live-coding mode")

@@ -25,7 +25,7 @@ fn drawing(who: Who, n_extra: usize) -> Vec<String> {
             v.push(r##"<rect x="28" y="40" width="144" height="200" rx="14" ry="14" fill="#10131A"/>"##.to_string());
             v.push(r##"<circle cx="70" cy="110" r="12" fill="#38BDF8"/>"##.to_string());
             v.push(r##"<circle cx="130" cy="110" r="12" fill="#38BDF8"/>"##.to_string());
-            v.push(r##"<rect x="74" y="148" width="56" height="6" rx="3" ry="3" fill="#FACC15"/>"##.to_string());
+            v.push(r##"<rect x="80" y="120" width="40" height="3" rx="1" ry="1" fill="#67E8F9"/>"##.to_string());
         }
     }
     for i in 0..n_extra {
@@ -215,16 +215,16 @@ fn the_pc_figure_is_replaced_by_the_drawing_and_its_mouth_opens_on_its_own_lines
     let at = |cx: f32, cy: f32| ((ox as f32 + cx * k) as i32, (oy as f32 + cy * k) as i32);
     let (bx, by) = at(20.0, 30.0);
     assert_eq!(px(&speak, bx, by), [0x2A, 0x4F, 0xA8], "the body is the drawn blue case, not the procedural PC");
-    // The jaw is open: the dark interior sits in the mouth box (centre of the canvas box 74..130, 148..154+).
-    let (mx, my) = at(102.0, 160.0);
+    // The jaw is open: the dark interior sits in the mouth box (centre of the canvas box 80..120, 120..123+).
+    let (mx, my) = at(100.0, 130.0);
     assert_eq!(px(&speak, mx, my), [0x5a, 0x14, 0x20], "あ opens the mouth");
     // Silent frames (no sound on the line): the drawn bar, closed, no interior.
     let mut world2 = StageWorld::new();
     world2.avatars.apply(install_cmd(Who::Pc));
     let quiet = render(&mut world2, "ロボアンカ", 1..20, &[], 0);
     assert_eq!(pc_anchor_of(&world2), pc_anchor_of(&world));
-    let (qx, qy) = at(102.0, 150.0);
-    assert_eq!(px(&quiet, qx, qy), [0xFA, 0xCC, 0x15], "closed jaw: the drawn bar");
+    let (qx, qy) = at(100.0, 121.0);
+    assert_eq!(px(&quiet, qx, qy), [0x67, 0xE8, 0xF9], "closed jaw: the drawn bar");
 }
 
 fn pc_anchor_of(w: &StageWorld) -> (i32, i32) {

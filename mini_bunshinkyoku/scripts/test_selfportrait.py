@@ -21,9 +21,9 @@ import manzai_selfportrait as sp  # noqa: E402
 
 # 実測の出だし（Mac 8090、思考オフでも空の <think></think> が付いた）
 SAMPLE = ('<think></think><svg viewBox="0 0 240 210">\n'
-          '<rect x="44" y="172" width="36" height="32" rx="7" ry="7" fill="#C4CAD3"/>\n'
+          '<rect x="52" y="174" width="40" height="30" rx="14" ry="14" fill="#C9CED6"/>\n'
           '<!-- my big round body -->\n'
-          '<rect x="8" y="6" width="224" height="176" rx="38" ry="38" fill="#E2E6EC"/>\n'
+          '<rect x="8" y="6" width="224" height="176" rx="44" ry="44" fill="#EEF0F3"/>\n'
           '</svg>')
 
 
@@ -184,10 +184,11 @@ class SelfPortraitTest(unittest.TestCase):
 
     def test_spec_matches_the_chardesign_b_bodies(self):
         mac, pc = sp.SPEC["maru3"], sp.SPEC["robo"]
-        for s in ("x=8   y=6   w=224 h=176 corner=38  fill #E2E6EC", "circle cx=86  cy=64 r=10 fill #E8ECF0", "#38BDF8"):
+        for s in ("x=8   y=6   w=224 h=176 corner=44  fill #EEF0F3", "tiger stripes", "#FFD21F", "Osaka", "smirk"):
             self.assertIn(s, mac)
-        for s in ("x=22  y=8   w=156 h=314 corner=10 fill #1C1E26", "#FACC15", "#F472B6", "fan rim"):
+        for s in ("x=22  y=8   w=156 h=312 corner=14 fill #262A33", "mid-range gaming tower", "left eye fan", "#F472B6"):
             self.assertIn(s, pc)
+        self.assertEqual((len(sp.REF["maru3"]), len(sp.REF["robo"])), (30, 62), "図形の数は寸法書どおり")
 
     def test_server_down_still_closes_the_take(self):
         st = sp.draw(self.work, "robo", "http://127.0.0.1:9/v1", "m", timeout=2, grace=0)

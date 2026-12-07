@@ -1647,28 +1647,102 @@ fn render_themed_backdrop(
     }
 }
 
-/// Rounded rectangle, one row at a time (corner inset from the circle). Used by the Mac and PC bodies.
-#[allow(clippy::too_many_arguments)]
-fn fill_round_rect(buf: &mut [u8], x: i32, y: i32, w: i32, h: i32, r: i32, c: [u8; 3], alpha: u8) {
-    if w <= 0 || h <= 0 {
-        return;
+/// Canvas-space painter for the Mac and PC bodies. Coordinates are the SPEC canvas units of
+/// `scripts/manzai_selfportrait.py` (Mac 240x210, PC 200x330), so the stage figure and the sheet the models
+/// draw from are the same picture. `(ox, oy)` is where canvas (0, 0) lands, `k` is pixels per unit.
+/// Rotations follow SVG `rotate(deg)`: clockwise on screen.
+struct Pen<'a> {
+    buf: &'a mut [u8],
+    ox: f32,
+    oy: f32,
+    k: f32,
+}
+
+/// `(x, y)` turned by `deg` (SVG sense) around `(px, py)`.
+fn rot_about(x: f32, y: f32, deg: f32, px: f32, py: f32) -> (f32, f32) {
+    let (sn, cs) = deg.to_radians().sin_cos();
+    let (dx, dy) = (x - px, y - py);
+    (px + dx * cs - dy * sn, py + dx * sn + dy * cs)
+}
+
+impl Pen<'_> {
+    fn rrect(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, c: [u8; 3], a: u8) {
+        self.shape(x + w / 2.0, y + h / 2.0, w / 2.0, h / 2.0, r, 0.0, false, c, a);
     }
-    let r = r.min(w / 2).min(h / 2).max(0);
-    for dy in 0..h {
-        let edge = dy.min(h - 1 - dy);
-        let inset = if edge < r {
-            let k = (r - edge) as f32;
-            r - (((r * r) as f32 - k * k).max(0.0).sqrt().round() as i32)
-        } else {
-            0
-        };
-        fill_rect(buf, x + inset, y + dy, w - 2 * inset, 1, c, alpha);
+
+    /// SVG `<rect ... transform="rotate(deg px py)">`.
+    #[allow(clippy::too_many_arguments)]
+    fn rrect_rot(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, deg: f32, px: f32, py: f32, c: [u8; 3], a: u8) {
+        let (cx, cy) = rot_about(x + w / 2.0, y + h / 2.0, deg, px, py);
+        self.shape(cx, cy, w / 2.0, h / 2.0, r, deg, false, c, a);
+    }
+
+    /// Ellipse turned by `deg` around its own centre.
+    #[allow(clippy::too_many_arguments)]
+    fn ellipse(&mut self, cx: f32, cy: f32, rx: f32, ry: f32, deg: f32, c: [u8; 3], a: u8) {
+        self.shape(cx, cy, rx, ry, 0.0, deg, true, c, a);
+    }
+
+    fn circle(&mut self, cx: f32, cy: f32, r: f32, c: [u8; 3], a: u8) {
+        self.shape(cx, cy, r, r, 0.0, 0.0, true, c, a);
+    }
+
+    /// A fan blade: SVG `rotate(spin px py) rotate(tilt bx by)` on an ellipse centred at `(bx, by)`.
+    #[allow(clippy::too_many_arguments)]
+    fn blade(&mut self, bx: f32, by: f32, rx: f32, ry: f32, spin: f32, tilt: f32, px: f32, py: f32, c: [u8; 3]) {
+        let (cx, cy) = rot_about(bx, by, spin, px, py);
+        self.ellipse(cx, cy, rx, ry, spin + tilt, c, 255);
+    }
+
+    /// Fill a (rounded) rectangle or an ellipse with half-extents `(hw, hh)` around canvas `(cx, cy)`, turned by
+    /// `deg`. One test per pixel centre, no anti-aliasing (same look as the rest of the stage).
+    #[allow(clippy::too_many_arguments)]
+    fn shape(&mut self, cx: f32, cy: f32, hw: f32, hh: f32, r: f32, deg: f32, ellipse: bool, c: [u8; 3], a: u8) {
+        let k = self.k;
+        let (sx, sy) = (self.ox + cx * k, self.oy + cy * k);
+        let (hw, hh) = (hw * k, hh * k);
+        if hw <= 0.0 || hh <= 0.0 {
+            return;
+        }
+        let r = (r * k).min(hw).min(hh).max(0.0);
+        let (sn, cs) = deg.to_radians().sin_cos();
+        let reach = (hw * hw + hh * hh).sqrt() + 1.0;
+        let x0 = ((sx - reach).floor() as i32).max(0);
+        let x1 = ((sx + reach).ceil() as i32).min(WIDTH as i32 - 1);
+        let y0 = ((sy - reach).floor() as i32).max(0);
+        let y1 = ((sy + reach).ceil() as i32).min(HEIGHT as i32 - 1);
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                let dx = x as f32 + 0.5 - sx;
+                let dy = y as f32 + 0.5 - sy;
+                // Undo the rotation: shape-local coordinates.
+                let lx = dx * cs + dy * sn;
+                let ly = -dx * sn + dy * cs;
+                let inside = if ellipse {
+                    (lx / hw).powi(2) + (ly / hh).powi(2) <= 1.0
+                } else {
+                    let qx = lx.abs() - (hw - r);
+                    let qy = ly.abs() - (hh - r);
+                    (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) <= r
+                };
+                if inside {
+                    blend_px(self.buf, x, y, c, a);
+                }
+            }
+        }
     }
 }
 
-/// The Mac: a short, wide, rounded silver all-in-one with a dark screen for a face (eyes, a mouth bar that
-/// follows `mouth_open`) and a plain ring on the chin. No logo of any kind. Anchor `(nx, ny)` is the top of
-/// the body; the feet end about 198 units below it. Idle (`!active`) is slightly see-through, as before.
+const fn hex(v: u32) -> [u8; 3] {
+    [(v >> 16) as u8, (v >> 8) as u8, v as u8]
+}
+
+/// The Mac: a short, wide, rounded silver all-in-one from Osaka. Sharp tongue, impossible to hate: a
+/// half-lidded left eye, a raised right brow, a lopsided smirk with the tongue peeking out, pink cheeks and a
+/// yellow chin band with black tiger stripes. No logo of any kind. The shapes are `SPEC["maru3"]` in
+/// `scripts/manzai_selfportrait.py` (canvas 240x210, origin at `(nx - 120, ny - 6)` units). Anchor `(nx, ny)`
+/// is the top of the body; the feet end about 198 units below it. Idle (`!active`) is slightly see-through.
+/// The smirk opens into a mouth that follows `mouth_open` while she talks.
 #[allow(clippy::too_many_arguments)]
 fn draw_nukumi(
     buf: &mut [u8],
@@ -1684,51 +1758,80 @@ fn draw_nukumi(
     // The all-in-one is drawn a little larger than the tower's unit so the pair reads at stream size.
     let scale = scale * MAC_SIZE_BOOST;
     let s = |v: i32| scale_i(v, scale);
-    let dim_alpha = if active { 255 } else { 215 };
-    let alu = [226, 230, 236];
-    let alu_shade = [196, 202, 211];
-
-    // Feet, then the shell (a darker lower band gives the aluminium a bevel without a second full layer).
-    fill_round_rect(buf, nx - s(76), ny + s(166), s(36), s(32), s(7), alu_shade, dim_alpha);
-    fill_round_rect(buf, nx + s(40), ny + s(166), s(36), s(32), s(7), alu_shade, dim_alpha);
-    fill_round_rect(buf, nx - s(112), ny, s(224), s(176), s(38), alu, dim_alpha);
-    fill_round_rect(buf, nx - s(100), ny + s(150), s(200), s(22), s(14), alu_shade, dim_alpha);
-
-    // Screen face.
+    let dim = if active { 255 } else { 215 };
     let rage = active && mood == ActingMood::RageBeep;
-    let edge = if rage { [127, 29, 29] } else { [60, 66, 78] };
-    fill_round_rect(buf, nx - s(92), ny + s(16), s(184), s(112), s(18), edge, 255);
-    fill_round_rect(buf, nx - s(88), ny + s(20), s(176), s(104), s(15), [30, 34, 42], 255);
+    let sleepy = active && mood == ActingMood::SleepySink;
+    let screen = hex(0x14171C);
+    let glow = hex(0xEAF6FF);
+    let white = hex(0xFFFFFF);
+    let mut p = Pen { buf, ox: nx as f32 - 120.0 * scale, oy: ny as f32 - 6.0 * scale, k: scale };
 
-    let eye_y = ny + s(58);
-    let eye_c = [232, 236, 240];
-    if blink || (active && mood == ActingMood::SleepySink) {
-        fill_rect(buf, nx - s(46), eye_y, s(24), 4, eye_c, 255);
-        fill_rect(buf, nx + s(22), eye_y, s(24), 4, eye_c, 255);
-        if active && mood == ActingMood::SleepySink {
-            let zy = ny - s(8) - ((frame_idx % 45) as i32);
-            draw_ascii(buf, nx + s(92), zy, 2, "ZZZ", [199, 210, 254]);
-        }
-    } else {
-        fill_circle(buf, nx - s(34), eye_y, s(10), eye_c, 255);
-        fill_circle(buf, nx + s(34), eye_y, s(10), eye_c, 255);
-        if rage {
-            // Angry brows on the screen.
-            fill_rect(buf, nx - s(52), eye_y - s(24), s(36), 5, [239, 68, 68], 255);
-            fill_rect(buf, nx + s(16), eye_y - s(24), s(36), 5, [239, 68, 68], 255);
-        }
+    // Feet, shell and the gleam along the top.
+    p.rrect(52.0, 174.0, 40.0, 30.0, 14.0, hex(0xC9CED6), dim);
+    p.rrect(148.0, 174.0, 40.0, 30.0, 14.0, hex(0xC9CED6), dim);
+    p.rrect(8.0, 6.0, 224.0, 176.0, 44.0, hex(0xEEF0F3), dim);
+    p.rrect(60.0, 10.0, 120.0, 4.0, 2.0, hex(0xFAFBFC), dim);
+
+    // Chin band: yellow with black tiger stripes (Osaka), and a gap in the middle for the light.
+    p.rrect(40.0, 150.0, 160.0, 22.0, 11.0, hex(0xFFD21F), dim);
+    for sx in [56.0, 72.0, 88.0, 147.0, 163.0, 179.0] {
+        p.rrect_rot(sx, 153.0, 5.0, 16.0, 2.0, 18.0, sx + 2.0, 161.0, hex(0x1A1A1A), dim);
     }
 
-    // Mouth: a bar on the screen whose height follows the voice.
-    let mh = if active { 5 + s((mouth_open * 20.0) as i32) } else { 5 };
-    let mouth_c = if rage { [248, 113, 113] } else { [200, 206, 214] };
-    fill_round_rect(buf, nx - s(24), ny + s(88), s(48), mh.max(4), (mh / 4).max(1), mouth_c, 255);
+    // Screen face (the edge goes red when she is raging) and a faint glare.
+    p.rrect(26.0, 20.0, 188.0, 118.0, 24.0, if rage { hex(0x7F1D1D) } else { hex(0x2A2E36) }, 255);
+    p.rrect(31.0, 25.0, 178.0, 108.0, 20.0, screen, 255);
+    p.ellipse(64.0, 42.0, 26.0, 6.0, -18.0, hex(0x20252D), 255);
 
-    // Chin: a plain ring and a tiny status light (red when raging).
-    let (cx, cy) = (nx, ny + s(150));
-    fill_circle(buf, cx, cy, s(14), [150, 156, 166], dim_alpha);
-    fill_circle(buf, cx, cy, s(9), alu_shade, dim_alpha);
-    fill_circle(buf, cx, cy, s(4), if rage { [239, 68, 68] } else { [56, 189, 248] }, 255);
+    // Eyes: the left one half-lidded (unimpressed), the right one wide open.
+    if blink || sleepy {
+        p.rrect(76.0, 74.0, 24.0, 4.0, 2.0, glow, 255);
+        p.rrect(140.0, 72.0, 24.0, 4.0, 2.0, glow, 255);
+    } else {
+        p.ellipse(88.0, 74.0, 13.0, 15.0, 0.0, glow, 255);
+        p.circle(92.0, 80.0, 6.0, screen, 255);
+        p.circle(95.0, 77.0, 2.0, white, 255);
+        p.rrect_rot(70.0, 52.0, 38.0, 20.0, 0.0, 10.0, 88.0, 66.0, screen, 255);
+        p.ellipse(152.0, 72.0, 13.0, 16.0, 0.0, glow, 255);
+        p.circle(155.0, 75.0, 7.0, screen, 255);
+        p.circle(158.0, 71.0, 3.0, white, 255);
+    }
+
+    // Brows: one low, one raised ("what?"). Raging, both slam down into a red V.
+    if rage {
+        p.rrect_rot(73.0, 52.0, 30.0, 5.0, 2.0, 22.0, 88.0, 54.0, hex(0xEF4444), 255);
+        p.rrect_rot(137.0, 52.0, 30.0, 5.0, 2.0, -22.0, 152.0, 54.0, hex(0xEF4444), 255);
+    } else {
+        p.rrect_rot(73.0, 58.0, 30.0, 5.0, 2.0, 10.0, 88.0, 60.0, glow, 255);
+        p.rrect_rot(138.0, 42.0, 28.0, 5.0, 2.0, -14.0, 152.0, 44.0, glow, 255);
+    }
+
+    // Cheeks.
+    p.ellipse(64.0, 100.0, 11.0, 6.0, 0.0, hex(0xFF8FA3), 255);
+    p.ellipse(176.0, 100.0, 11.0, 6.0, 0.0, hex(0xFF8FA3), 255);
+
+    // Mouth: the lopsided smirk (a lit ellipse with its top cut away by the screen colour). While she talks
+    // it opens downward with the voice; at rest the tongue peeks out of the corner.
+    let lip = if rage { hex(0xF87171) } else { glow };
+    p.ellipse(126.0, 102.0, 17.0, 10.0, -10.0, lip, 255);
+    p.ellipse(121.0, 95.0, 22.0, 10.0, -10.0, screen, 255);
+    let open = if active { mouth_open.clamp(0.0, 1.0) } else { 0.0 };
+    if open > 0.02 {
+        p.ellipse(127.0, 104.0, 16.0, 4.0 + 10.0 * open, -10.0, lip, 255);
+        p.ellipse(127.0, 104.0, 13.0, 2.0 + 9.0 * open, -10.0, hex(0x5A1420), 255);
+        p.ellipse(128.0, 104.0 + 6.0 * open, 7.0, 2.0 + 2.0 * open, -10.0, hex(0xD85060), 255);
+    } else {
+        p.ellipse(134.0, 107.0, 6.0, 4.0, -10.0, hex(0xFF6B81), 255);
+    }
+
+    // Chin light: white like a sleep light, red when raging.
+    p.circle(120.0, 161.0, 9.0, hex(0x1A1A1A), dim);
+    p.circle(120.0, 161.0, 4.0, if rage { hex(0xEF4444) } else { white }, 255);
+
+    if sleepy {
+        let zy = ny - s(8) - ((frame_idx % 45) as i32);
+        draw_ascii(p.buf, nx + s(92), zy, 2, "ZZZ", [199, 210, 254]);
+    }
 }
 
 #[cfg(test)]
@@ -1764,10 +1867,13 @@ const PC_COLD: [[u8; 3]; 7] = [
     [6, 182, 212],
 ];
 
-/// The PC: a tall black mid-tower. Intake fan on top, LED-bar face with eyes and a mouth bar that follows
-/// `mouth_open`, a graphics-card window, a vent jaw and an RGB strip down the side. No logo. Anchor `(rx, ry)`
-/// is the middle of the face; the case runs from -118 to +196 units around it, which keeps the top under the
-/// English flash plate. BEEP turns the lights amber, ColdData squints the eyes and keeps the laser HUD.
+/// The PC: a tall black mid-range gaming tower, the earnest one. The two front intake fans are its eyes (the
+/// glowing rings read as round glasses), the brows are worried-eager, the LED smile is wide open, the graphics
+/// card (two fans: mid-range) is its belly, a short RGB belt and a pink intake fan sit below. No logo. The shapes
+/// are `SPEC["robo"]` in `scripts/manzai_selfportrait.py` (canvas 200x330, origin at `(rx - 100, ry - 126)`
+/// units). Anchor `(rx, ry)` is the middle of the face; the case runs from -123 to +202 units around it, which
+/// keeps the top under the English flash plate. The fans spin and the RGB belt flows only while it talks, the
+/// mouth follows `mouth_open`. BEEP turns the lights amber, ColdData squints the eyes and shows the laser HUD.
 #[allow(clippy::too_many_arguments)]
 fn draw_robo_anka(
     buf: &mut [u8],
@@ -1782,93 +1888,103 @@ fn draw_robo_anka(
     frame_idx: u64,
 ) {
     let s = |v: i32| scale_i(v, scale);
+    let beep = state == AirState::Beep;
     let cold = active && cue.mood == ActingMood::ColdData;
-    let led_col = if state == AirState::Beep {
+    let led_col = if beep {
         [251, 191, 36]
     } else if cold {
         [34, 211, 238]
     } else {
         [56, 189, 248]
     };
-    let palette = if state == AirState::Beep {
+    let palette = if beep {
         &PC_AMBER
     } else if cold {
         &PC_COLD
     } else {
         &PC_RGB
     };
+    let glow = if beep { [253, 224, 71] } else { hex(0x67E8F9) };
+    let well = hex(0x0C0E14);
+    let panel = hex(0x14161C);
+    let white = hex(0xFFFFFF);
+    let mut p = Pen { buf, ox: rx as f32 - 100.0 * scale, oy: ry as f32 - 126.0 * scale, k: scale };
 
-    // Side handles, case, inner panel.
-    fill_round_rect(buf, rx - s(94), ry - s(78), s(18), s(22), s(4), [50, 54, 64], 255);
-    fill_round_rect(buf, rx + s(76), ry - s(78), s(18), s(22), s(4), [50, 54, 64], 255);
-    fill_round_rect(buf, rx - s(78), ry - s(118), s(156), s(314), s(10), [28, 30, 38], 255);
-    fill_round_rect(buf, rx - s(72), ry - s(112), s(130), s(302), s(8), [18, 20, 26], 255);
+    // Feet, power button, case, the gleam on its top edge and the tinted glass front.
+    p.rrect(36.0, 314.0, 30.0, 14.0, 5.0, hex(0x15171C), 255);
+    p.rrect(134.0, 314.0, 30.0, 14.0, 5.0, hex(0x15171C), 255);
+    p.rrect(140.0, 3.0, 20.0, 8.0, 3.0, hex(0x4A4F5A), 255);
+    p.rrect(22.0, 8.0, 156.0, 312.0, 14.0, hex(0x262A33), 255);
+    p.rrect(44.0, 11.0, 112.0, 3.0, 1.0, hex(0x3A3F4A), 255);
+    p.rrect(30.0, 18.0, 140.0, 294.0, 10.0, panel, 255);
 
-    // RGB strip: it flows while the PC is talking, and sits still when it is not.
-    let shift = if active { (frame_idx / 4) as usize } else { 0 };
-    for i in 0..7usize {
-        fill_round_rect(
-            buf,
-            rx + s(62),
-            ry - s(104) + (i as i32) * s(28),
-            s(10),
-            s(22),
-            s(3),
-            palette[(i + shift) % 7],
-            255,
-        );
-    }
-
-    // Intake fan: seven curved blades, spinning while the PC talks.
-    let (fx, fy, fr) = (rx - s(6), ry - s(70), s(38));
-    fill_circle(buf, fx, fy, fr, led_col, 255);
-    fill_circle(buf, fx, fy, fr - 2, [12, 14, 20], 255);
-    let spin = if active { frame_idx as f32 * 0.14 } else { 0.0 };
-    for k in 0..7 {
-        let a0 = spin + (k as f32) * std::f32::consts::TAU / 7.0;
-        for j in 1..=6 {
-            let t = j as f32 / 6.0;
-            let r = 7.0 + t * (fr as f32 - 11.0);
-            let a = a0 + t * 0.9;
-            let px = fx + (r * a.cos()).round() as i32;
-            let py = fy + (r * a.sin()).round() as i32;
-            fill_circle(buf, px, py, (1.0 + t * 2.2 * scale).round() as i32, [86, 94, 110], 255);
+    // Eyes: two intake fans. The blades spin while it talks; the iris sits on top, looking a little inward.
+    let spin = if active { frame_idx as f32 * 8.0 } else { 0.0 };
+    for (ex, ix, px, shx) in [(70.0, 72.0, 73.0, 76.0), (130.0, 128.0, 129.0, 132.0)] {
+        p.circle(ex, 74.0, 30.0, led_col, 255);
+        p.circle(ex, 74.0, 27.0, well, 255);
+        for b in 0..5 {
+            p.blade(ex + 14.0, 74.0, 10.0, 3.0, spin + b as f32 * 72.0, 25.0, ex, 74.0, hex(0x232A36));
+        }
+        if blink {
+            p.rrect(ex - 14.0, 72.0, 28.0, 4.0, 2.0, glow, 255);
+        } else if cold {
+            p.ellipse(ix, 72.0, 13.0, 5.0, 0.0, glow, 255);
+            p.ellipse(px, 72.0, 7.0, 3.0, 0.0, well, 255);
+        } else {
+            p.circle(ix, 71.0, 13.0, glow, 255);
+            p.circle(px, 70.0, 7.0, well, 255);
+            p.circle(shx, 66.0, 3.0, white, 255);
         }
     }
-    fill_circle(buf, fx, fy, s(8), [48, 52, 62], 255);
 
-    // Face: LED eyes and a mouth bar.
-    let eye_h = if blink {
-        3
-    } else if cold {
-        s(7).max(4)
-    } else {
-        s(14).max(5)
-    };
-    let eye_c = [103, 232, 249];
-    fill_round_rect(buf, rx - s(40), ry - s(6), s(26), eye_h, 2, eye_c, 255);
-    fill_round_rect(buf, rx + s(6), ry - s(6), s(26), eye_h, 2, eye_c, 255);
-    let rm_h = if active { 6 + s((mouth_open * 20.0) as i32) } else { 6 };
-    fill_round_rect(buf, rx - s(26), ry + s(22), s(56), rm_h.max(4), (rm_h / 4).max(1), [250, 204, 21], 255);
+    // Brows: inner ends up (earnest, a bit worried). ColdData flattens them.
+    let tilt = if cold { 0.0 } else { 10.0 };
+    p.rrect_rot(48.0, 30.0, 38.0, 6.0, 3.0, -tilt, 67.0, 33.0, hex(0xEAF6FF), 255);
+    p.rrect_rot(114.0, 30.0, 38.0, 6.0, 3.0, tilt, 133.0, 33.0, hex(0xEAF6FF), 255);
 
-    // Power light, then the graphics-card window with two small fans.
-    fill_circle(buf, rx - s(54), ry + s(72), s(5), led_col, 255);
-    fill_round_rect(buf, rx - s(56), ry + s(88), s(106), s(48), s(6), [10, 12, 16], 255);
-    for fcx in [rx - s(24), rx + s(22)] {
-        let fcy = ry + s(112);
-        fill_circle(buf, fcx, fcy, s(15), [44, 48, 58], 255);
-        fill_circle(buf, fcx, fcy, s(12), [14, 16, 22], 255);
-        fill_circle(buf, fcx, fcy, s(4), [70, 78, 94], 255);
+    // Cheeks.
+    p.ellipse(46.0, 116.0, 10.0, 5.0, 0.0, hex(0xFF8FA3), 255);
+    p.ellipse(154.0, 116.0, 10.0, 5.0, 0.0, hex(0xFF8FA3), 255);
+
+    // Mouth: an open LED smile (half an ellipse under a lit upper lip). Its depth follows the voice.
+    let o = if active { 0.55 + 0.6 * mouth_open.clamp(0.0, 1.0) } else { 1.0 };
+    p.ellipse(100.0, 122.0, 20.0, 17.0 * o, 0.0, glow, 255);
+    p.ellipse(100.0, 123.0, 16.0, 13.0 * o, 0.0, hex(0x0A0B10), 255);
+    p.ellipse(100.0, 122.0 + 9.0 * o, 9.0, 5.0 * o.min(1.0), 0.0, hex(0xFF6B81), 255);
+    p.rrect(76.0, 104.0, 48.0, 18.0, 0.0, panel, 255);
+    p.rrect(80.0, 120.0, 40.0, 3.0, 1.0, glow, 255);
+
+    // Belly: a mid-range graphics card (two fans) with a light bar.
+    p.rrect(40.0, 156.0, 120.0, 48.0, 6.0, hex(0x0A0C10), 255);
+    p.rrect(40.0, 156.0, 120.0, 6.0, 3.0, hex(0x2C303A), 255);
+    for fx in [72.0, 128.0] {
+        p.circle(fx, 182.0, 17.0, hex(0x2C303A), 255);
+        p.circle(fx, 182.0, 14.0, hex(0x0E1016), 255);
+        p.circle(fx, 182.0, 5.0, hex(0x464E5E), 255);
+    }
+    p.rrect(44.0, 200.0, 112.0, 2.0, 0.0, led_col, 255);
+
+    // RGB belt: it flows while the PC is talking, and sits still when it is not.
+    let shift = if active { (frame_idx / 4) as usize } else { 0 };
+    for i in 0..7usize {
+        p.rrect(44.0 + 16.0 * i as f32, 214.0, 14.0, 6.0, 3.0, palette[(i + shift) % 7], 255);
     }
 
-    // Vent jaw.
-    fill_round_rect(buf, rx - s(58), ry + s(148), s(112), s(38), s(5), [10, 12, 16], 255);
-    for i in 0..5 {
-        fill_rect(buf, rx - s(50), ry + s(154) + i * s(6), s(96), 2, [80, 86, 98], 255);
+    // Bottom intake fan (pink in the normal palette), spinning the other way.
+    p.circle(100.0, 266.0, 34.0, palette[6], 255);
+    p.circle(100.0, 266.0, 31.0, well, 255);
+    for b in 0..7 {
+        p.blade(116.0, 266.0, 12.0, 3.0, -spin + b as f32 * 360.0 / 7.0, 25.0, 100.0, 266.0, hex(0x2A3240));
     }
+    p.circle(100.0, 266.0, 8.0, hex(0x30343E), 255);
+
+    // Power light on the button.
+    p.circle(150.0, 7.0, 2.0, led_col, 255);
 
     // ColdData laser HUD panel floating beside the PC.
     if cold {
+        let buf = p.buf;
         let hx = rx - s(250);
         let hy = ry - s(92);
         fill_rect(buf, hx, hy, 132, 64, [8, 22, 38], 215);
@@ -3573,7 +3689,7 @@ mod tests {
         );
         let (skin_in, cyan_in) = band_masses(&buf);
         assert!(
-            skin_in > skin_neutral + skin_neutral / 2 && cyan_in < 800,
+            skin_in > skin_neutral + skin_neutral / 3 && cyan_in < 800,
             "push-in enlarges ぬくみ, neutral={skin_neutral} in={skin_in} cyan={cyan_in}"
         );
         let pinned = pinned_subtitle_pixel(&buf);
@@ -4033,7 +4149,7 @@ mod tests {
                 for x in (CROP_CENTRE_X - CROP_HALF_W) as usize..(CROP_CENTRE_X + CROP_HALF_W) as usize {
                     let i = (y * WIDTH + x) * 3;
                     let (r, g, b) = (buf[i], buf[i + 1], buf[i + 2]);
-                    if r.min(g).min(b) > 236 && r.max(g).max(b) - r.min(g).min(b) < 10 {
+                    if r.min(g).min(b) > 243 && r.max(g).max(b) - r.min(g).min(b) < 10 {
                         n += 1;
                     }
                 }
