@@ -1393,7 +1393,7 @@ class Show:
                         return None
                     continue
                 return None
-            en = guard.clean_en(r["text"])
+            en = guard.clean_en(r["text"], max_chars=140)
             why = None
             if not en:
                 why = "en_empty"

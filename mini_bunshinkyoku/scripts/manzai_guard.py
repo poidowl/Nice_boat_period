@@ -257,6 +257,7 @@ def clean_en(raw: str, max_chars: int = 100) -> str:
     if not lines:
         return ""
     s = _EN_LABEL.sub("", lines[0].translate(_EN_QUOTES)).replace("**", "")
+    s = _speaker_prefix().sub("", s)
     s = s.replace("|", " ").strip(" \"'`*[]()")
     s = re.sub(r"\s+", " ", s).strip()
     if not s or len(s) > max_chars or not re.search(r"[A-Za-z]", s):
