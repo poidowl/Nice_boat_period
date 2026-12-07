@@ -823,6 +823,9 @@ pub struct Panel {
     /// `left_style=big_scroll` (rowots): left column renders Japanese ASK/ANSWER in 2x big font with vertical scroll.
     big_scroll_mode: bool,
     big_scroll_lines: Vec<String>,
+    /// Per-robot 64-char English registers (`r_reg` for PC/Reader, `w_reg` for Mac/Writer) shown above their heads.
+    r_reg: String,
+    w_reg: String,
     term_lines: Vec<(String, TermKind)>,
     await_punch: bool,
     caption_ja: String,
@@ -889,6 +892,8 @@ impl Panel {
             coop_mode: false,
             big_scroll_mode: false,
             big_scroll_lines: Vec::new(),
+            r_reg: String::new(),
+            w_reg: String::new(),
             term_lines: Vec::new(),
             await_punch: false,
             caption_ja: String::new(),
@@ -1149,6 +1154,18 @@ impl Panel {
                 self.big_scroll_mode =
                     self.coop_mode && json_str(ev, "left_style").as_deref() == Some("big_scroll");
                 self.big_scroll_lines.clear();
+                let parse_reg = |key: &str| -> String {
+                    match json_str(ev, key) {
+                        Some(raw) => match check_english(&raw) {
+                            Verdict::Block { .. } => String::new(),
+                            Verdict::Beep { .. } => "BEEEP".to_string(),
+                            Verdict::Allow => term_display(&raw).chars().take(64).collect(),
+                        },
+                        None => String::new(),
+                    }
+                };
+                self.r_reg = parse_reg("r_reg");
+                self.w_reg = parse_reg("w_reg");
                 self.term_lines.clear();
                 self.await_punch = false;
                 self.caption_ja = label_ja.clone();
@@ -1650,6 +1667,8 @@ struct Gallery {
     code: std::sync::Arc<Vec<u8>>,
     code_h: i32,
     big_scroll: bool,
+    r_reg: String,
+    w_reg: String,
     drawing: bool,
     /// Cursor in the code column (already offset to the full-height layout).
     cursor: (i32, i32),
@@ -1710,6 +1729,8 @@ impl Panel {
             code: std::sync::Arc::new(code),
             code_h,
             big_scroll: self.big_scroll_mode,
+            r_reg: self.r_reg.clone(),
+            w_reg: self.w_reg.clone(),
             drawing: self.is_drawing(),
             cursor: self.code_cursor_full(),
         }
@@ -2183,6 +2204,16 @@ pub fn is_big_scroll() -> bool {
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
         .is_some_and(|g| g.big_scroll)
+}
+
+/// Current 64-char English registers `(r_reg_pc, w_reg_mac)` for floating head bubbles.
+pub fn registers() -> (String, String) {
+    GALLERY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|g| (g.r_reg.clone(), g.w_reg.clone()))
+        .unwrap_or_default()
 }
 
 /// Per frame, new layout: copy the cached artefact cards into the centre column (row memcpy).
