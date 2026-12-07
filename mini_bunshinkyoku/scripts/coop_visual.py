@@ -27,13 +27,17 @@ def analyze_runnable(code: str) -> dict:
     - scene_adds: `.add(` 呼び出し回数（何かをシーンに追加しているか）
     """
     src = code or ""
+    uses_shader = bool(re.search(r"\bSTAGE\s*\.\s*shader\s*\(", src))
+    uses_canvas2d = bool(re.search(r"\bSTAGE\s*\.\s*(?:canvas2d|fade|glow|clear)\s*\(", src))
     if not src.strip():
-        return {"has_return": False, "dead_after_return": 0, "scene_adds": 0}
+        return {"has_return": False, "dead_after_return": 0, "scene_adds": 0,
+                "uses_shader": False, "uses_canvas2d": False}
     scene_adds = len(re.findall(r"\.\s*add\s*\(", src))
     try:
         toks = cc.tokenize(src)
     except cc.Reject:
-        return {"has_return": False, "dead_after_return": 0, "scene_adds": scene_adds}
+        return {"has_return": False, "dead_after_return": 0, "scene_adds": scene_adds,
+                "uses_shader": uses_shader, "uses_canvas2d": uses_canvas2d}
 
     depth = 0
     in_top_return = False
@@ -66,6 +70,8 @@ def analyze_runnable(code: str) -> dict:
         "has_return": has_return,
         "dead_after_return": len(dead_lines),
         "scene_adds": scene_adds,
+        "uses_shader": uses_shader,
+        "uses_canvas2d": uses_canvas2d,
     }
 
 
@@ -98,6 +104,7 @@ def browser_note(work, code: str) -> str:
             "update_error": "update() threw an error",
             "build_error": "the code threw an error while building",
             "build_slow": "building took over 200 ms",
+            "shader_compile": "the GLSL fragment shader failed to compile",
             "page_froze": "it never finished (an endless loop?)",
             "known_bad": "it froze the page before",
             "syntax": "it is not valid JavaScript",

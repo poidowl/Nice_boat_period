@@ -51,7 +51,7 @@ MAX_LINES = 800       # 280 -> 800
 MAX_TOKENS = 26000    # 6500 -> 26000（MAX_BYTES に合わせて。字句の数。LLM のトークンではない）
 MODULE_REL = ("browser_src", "coop_module.js")
 STATUS_REL = ("browser_src", "module_status.json")
-HOST_PARAMS = ("THREE", "scene", "camera", "Math", "document")   # document はページが渡す作り物（createElement("canvas") だけ。P 12/6）
+HOST_PARAMS = ("THREE", "scene", "camera", "Math", "document", "STAGE")   # document は作り物、STAGE は表現ヘルパー
 
 # ---- 絵の数え上げ用（summary_ja / summary_en。転写の許可リストではない） ----------------------------------
 GEOMETRIES = ("BoxGeometry", "SphereGeometry", "PlaneGeometry", "CylinderGeometry", "ConeGeometry", "TorusGeometry",
@@ -559,9 +559,9 @@ def check(src: str) -> Checked:
         if text in REJECT_KEYWORDS:
             raise Reject("keyword:" + text, line=line, col=col, token=text)
         if prev[1] == ".":
-            # NG の名前は上で弾いた。ここまで来た `.名前` / `THREE.名前` / `Math.名前` は通す
+            # NG の名前は上で弾いた。ここまで来た `.名前` / `THREE.名前` / `Math.名前` / `STAGE.名前` は通す
             base = toks[k - 2][1] if k >= 2 else ""
-            if base in ("THREE", "Math", "document") and nxt[1] in ASSIGN_OPS:
+            if base in ("THREE", "Math", "document", "STAGE") and nxt[1] in ASSIGN_OPS:
                 raise Reject("assign_host", line=line, col=col, token=text)
             continue
         if nxt[1] == ":" and prev[1] in ("{", ","):      # オブジェクトの key
@@ -574,7 +574,7 @@ def check(src: str) -> Checked:
                 raise Reject("new_not_name", line=line, col=col, token=nxt[1] or "")
             continue
         if text in host_like:
-            if text in ("THREE", "Math", "scene", "camera", "document") or text in SAFE_BUILTINS:
+            if text in ("THREE", "Math", "scene", "camera", "document", "STAGE") or text in SAFE_BUILTINS:
                 if nxt[1] in ASSIGN_OPS:
                     raise Reject("assign_host", line=line, col=col, token=text)
             continue
@@ -801,7 +801,7 @@ def explain_reject(err) -> str:
     if code == "new_not_name":
         return "new のあとは名前やないかん"
     if code == "assign_host":
-        return f"{token or 'THREE / Math / scene / camera'} への代入はできん"
+        return f"{token or 'THREE / Math / scene / camera / STAGE'} への代入はできん"
     if code == "empty_code":
         return "CODE が空や"
     if code == "no_hunks":
@@ -959,17 +959,35 @@ def counts(body: str) -> dict:
     return out
 
 
+def _stage_modes(body: str) -> tuple[bool, bool]:
+    clean = strip_comments(body or "")
+    has_shader = bool(re.search(r"\bSTAGE\s*\.\s*shader\s*\(", clean))
+    has_c2d = bool(re.search(r"\bSTAGE\s*\.\s*(?:canvas2d|fade|glow|clear)\s*\(", clean))
+    return has_shader, has_c2d
+
+
 def summary_ja(body: str | None) -> str:
-    """「コードには箱3つと球1つ、ライト1つ」。モデルの文は入らない（名前の数だけ）。"""
-    c = counts(body or "")
+    """「コードには箱3つと球1つ、ライト1つ」「コードには2Dキャンバスとシェーダーのハイブリッド」。"""
+    b = body or ""
+    c = counts(b)
+    has_shader, has_c2d = _stage_modes(b)
+    parts: list[str] = []
+    if has_shader and has_c2d:
+        parts.append("2Dキャンバスとシェーダーのハイブリッド")
+    elif has_shader:
+        parts.append("フラグメントシェーダー")
+    elif has_c2d:
+        parts.append("2Dキャンバス描画")
     geo: dict[str, int] = {}
     for g in GEOMETRIES:
         if c.get(g):
             geo[JA_GEOM[g]] = geo.get(JA_GEOM[g], 0) + c[g]
     lights = sum(c.get(x, 0) for x in LIGHTS)
-    if not geo and not lights:
+    if not parts and not geo and not lights:
         return "まだ何もありません"
-    s = "と".join(f"{k}{v}つ" for k, v in geo.items()) or "形はまだ無し"
+    for k, v in geo.items():
+        parts.append(f"{k}{v}つ")
+    s = "と".join(parts) or "形はまだ無し"
     if lights:
         s += f"、ライト{lights}つ"
     return "コードには" + s
@@ -977,12 +995,21 @@ def summary_ja(body: str | None) -> str:
 
 def summary_en(body: str | None) -> list[str]:
     """カードの文字版用（ASCII）。"""
-    c = counts(body or "")
-    geo = [f"{g[:-8].lower()} x{c[g]}" for g in GEOMETRIES if c.get(g)]
+    b = body or ""
+    c = counts(b)
+    has_shader, has_c2d = _stage_modes(b)
+    items: list[str] = []
+    if has_shader and has_c2d:
+        items.append("hybrid 2d+shader")
+    elif has_shader:
+        items.append("glsl shader")
+    elif has_c2d:
+        items.append("canvas 2d")
+    items.extend(f"{g[:-8].lower()} x{c[g]}" for g in GEOMETRIES if c.get(g))
     lights = sum(c.get(x, 0) for x in LIGHTS)
     rows = []
     cur = ""
-    for g in geo:
+    for g in items:
         if cur and len(cur) + 2 + len(g) > 36:
             rows.append(cur)
             cur = g
@@ -992,7 +1019,6 @@ def summary_en(body: str | None) -> list[str]:
         rows.append(cur)
     if lights:
         rows.append(f"lights x{lights}")
-    b = body or ""
     rows.append(f"{len(b.splitlines())} lines, {len(b.encode())} bytes"
                 + (", moves" if re.search(r"\breturn\s+function\b|\breturn\s*\(", b) else ""))
     return rows

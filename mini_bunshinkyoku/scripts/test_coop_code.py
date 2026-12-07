@@ -369,10 +369,10 @@ class Checker(unittest.TestCase):
 
     def test_page_hands_model_code_a_canvas_only_document(self):
         html = (Path(__file__).resolve().parent.parent / "assets" / "browser_src" / "index.html").read_text()
-        self.assertIn('new Function("THREE", "scene", "camera", "Math", "document", src)', html)
-        self.assertIn("fn(SAFE_THREE, root, camera, SAFE_MATH, SAFE_DOC)", html)
+        self.assertIn('new Function("THREE", "scene", "camera", "Math", "document", "STAGE", src)', html)
+        self.assertIn("fn(SAFE_THREE, root, camera, SAFE_MATH, SAFE_DOC, stageCtx.api)", html)
         self.assertIn('throw new TypeError("only canvas")', html)
-        self.assertEqual(C.HOST_PARAMS, ("THREE", "scene", "camera", "Math", "document"))
+        self.assertEqual(C.HOST_PARAMS, ("THREE", "scene", "camera", "Math", "document", "STAGE"))
 
     def test_no_allow_list_left(self):
         for name in ("THREE_MEMBERS", "MATH_MEMBERS", "PROPS", "ALLOWED_KEYWORDS"):
@@ -508,6 +508,102 @@ class Checker(unittest.TestCase):
         self.assertIn("上限", msg)
         msg = C.explain_reject(C.Reject("unbalanced", line=1, col=10, token="(", detail="unclosed ("))
         self.assertIn("括弧が合わん", msg)
+
+
+    def test_stage_hybrid_reference_passes_without_shadowing(self):
+        ref = """const st = STAGE.canvas2d();
+const ctx = st.ctx;
+const agents = [];
+for (let i = 0; i < 28; i++) {
+  agents.push({
+    x: 30 + (i * 67) % 330,
+    y: 30 + (i * 97) % 278,
+    vx: Math.cos(i) * 2.2,
+    vy: Math.sin(i) * 2.2,
+    pred: i < 2
+  });
+}
+STAGE.shader(
+  'precision mediump float;',
+  'varying vec2 vUv;',
+  'uniform float uTime;',
+  'uniform vec2 uRes;',
+  'uniform sampler2D uTex;',
+  'uniform vec4 uPulse;',
+  'void main() {',
+  '  vec2 d = gl_FragCoord.xy - uPulse.xy;',
+  '  float dist = length(d);',
+  '  float ring = exp(-abs(dist - uPulse.z * 160.0) * 0.08) * exp(-uPulse.z * 1.4) * uPulse.w;',
+  '  vec2 warp = vUv + (d / (dist + 8.0)) * ring * 0.03;',
+  '  vec2 g = abs(fract(warp * 12.0 + uTime * 0.15) - 0.5);',
+  '  float line = 0.018 / (min(g.x, g.y) + 0.02);',
+  '  vec3 bg = vec3(0.05, 0.08, 0.16) + vec3(0.08, 0.28, 0.55) * line + vec3(0.9, 0.4, 0.7) * ring;',
+  '  vec3 fg = texture2D(uTex, warp).rgb;',
+  '  gl_FragColor = vec4(bg + fg, 1.0);',
+  '}'
+);
+return function update(t, dt) {
+  STAGE.fade(0.22);
+  STAGE.glow(true);
+  for (let i = 0; i < agents.length; i++) {
+    const a = agents[i];
+    const ox = a.x;
+    const oy = a.y;
+    a.x += a.vx;
+    a.y += a.vy;
+    if (a.x < 12 || a.x > STAGE.W - 12) { a.vx = -a.vx; }
+    if (a.y < 12 || a.y > STAGE.H - 12) { a.vy = -a.vy; }
+    if (a.pred && i === 0) {
+      const target = agents[2];
+      const dx = target.x - a.x;
+      const dy = target.y - a.y;
+      const dist = Math.hypot(dx, dy) + 1;
+      a.vx = a.vx * 0.92 + (dx / dist) * 0.45;
+      a.vy = a.vy * 0.92 + (dy / dist) * 0.45;
+      if (dist < 14) {
+        STAGE.pulse(target.x, target.y, 1.2);
+        target.x = 40 + ((t * 173) | 0) % 310;
+        target.y = 40 + ((t * 131) | 0) % 250;
+      }
+    }
+    ctx.strokeStyle = STAGE.hex(a.pred ? 0xff6e40 : 0x40f5b8);
+    ctx.lineWidth = a.pred ? 3 : 2;
+    ctx.beginPath();
+    ctx.moveTo(ox, oy);
+    ctx.lineTo(a.x, a.y);
+    ctx.stroke();
+  }
+};"""
+        chk = C.check(ref)
+        self.assertNotIn("STAGE", chk.names)
+        let_line = next((ln for ln in chk.wrapped().splitlines() if ln.startswith("let ")), "")
+        pinned = [n.strip() for n in let_line[4:].rstrip(";").split(",") if n.strip()]
+        self.assertNotIn("STAGE", pinned)
+
+    def test_stage_assign_host_rejected(self):
+        for bad in ("STAGE = 1;", "STAGE.shader = 1;", "STAGE.pulse = 2;"):
+            with self.assertRaises(C.Reject) as cm:
+                C.check(bad)
+            self.assertEqual(cm.exception.code, "assign_host", bad)
+
+    def test_summary_ja_and_en_for_stage_modes(self):
+        shader_only = "STAGE.shader('void main() { gl_FragColor = vec4(1.0); }');\nreturn function update(t, dt) {};"
+        c2d_only = "const st = STAGE.canvas2d();\nreturn function update(t, dt) { STAGE.fade(0.2); STAGE.glow(true); };"
+        hybrid = "const st = STAGE.canvas2d();\nSTAGE.shader('void main() { gl_FragColor = vec4(1.0); }');\nreturn function update(t, dt) {};"
+        mixed_3d = hybrid + "\nscene.add(new THREE.Mesh(new THREE.BoxGeometry(1,1,1), new THREE.MeshBasicMaterial()));"
+
+        self.assertIn("フラグメントシェーダー", C.summary_ja(shader_only))
+        self.assertNotEqual(C.summary_ja(shader_only), "まだ何もありません")
+        self.assertTrue(any("glsl shader" in r for r in C.summary_en(shader_only)))
+
+        self.assertIn("2Dキャンバス描画", C.summary_ja(c2d_only))
+        self.assertTrue(any("canvas 2d" in r for r in C.summary_en(c2d_only)))
+
+        self.assertIn("2Dキャンバスとシェーダーのハイブリッド", C.summary_ja(hybrid))
+        self.assertTrue(any("hybrid 2d+shader" in r for r in C.summary_en(hybrid)))
+
+        self.assertIn("2Dキャンバスとシェーダーのハイブリッドと箱1つ", C.summary_ja(mixed_3d))
+        self.assertTrue(any("hybrid 2d+shader, box x1" in r for r in C.summary_en(mixed_3d)))
 
 
 if __name__ == "__main__":
