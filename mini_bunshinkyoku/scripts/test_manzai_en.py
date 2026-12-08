@@ -268,5 +268,23 @@ class JxaEnFlashTest(unittest.TestCase):
         self.assertLessEqual(max(b for _, b in xs), R.EN_W)
 
 
+class InklingTuneTests(unittest.TestCase):
+    def test_inkling_brain_defaults_to_tighter_temperature_and_max_tokens(self):
+        pc = L.Brain("robo", "http://127.0.0.1:9", "inkling-2-mini-sq-10", "PC", cb_model="Inkling-2-Mini SQ-10")
+        mac = L.Brain("maru3", "http://127.0.0.1:9", "Qwen4-35B-A3B", "Mac", cb_model="Qwen4-35B GSQ-IQ3_XXS")
+        self.assertTrue(pc.is_inkling())
+        self.assertFalse(mac.is_inkling())
+        self.assertEqual(pc.line_temperature(0.8), 0.65)
+        self.assertEqual(pc.line_max_tokens(80), 64)
+        self.assertEqual(mac.line_temperature(0.8), 0.8)
+        self.assertEqual(mac.line_max_tokens(80), 80)
+
+    def test_explicit_robo_overrides_win_over_inkling_defaults(self):
+        pc = L.Brain("robo", "http://127.0.0.1:9", "inkling-2-mini-sq-10", "PC",
+                     gen_temperature=0.6, gen_max_tokens=70)
+        self.assertEqual(pc.line_temperature(0.8), 0.6)
+        self.assertEqual(pc.line_max_tokens(80), 70)
+
+
 if __name__ == "__main__":
     unittest.main()

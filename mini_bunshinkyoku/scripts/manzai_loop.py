@@ -440,19 +440,41 @@ class VoiceMap:
                 "voice_breath_scale": round(v["breath"], 3)}
 
 
+INKLING_TEMPERATURE = 0.65
+INKLING_MAX_TOKENS = 64
+INKLING_JA_MAX_TOKENS = 64
+INKLING_JA_MAX_TOKENS_BEEP = 76
+
+
 class Brain:
     """llama.cpp の OpenAI 互換エンドポイント1台。ストリーミングで TTFT を測る。"""
 
     def __init__(self, key: str, url: str, model: str, label: str, timeout: float = 15.0,
-                 cb_model: str = "", cb_spec: str = "", work: Path | None = None):
+                 cb_model: str = "", cb_spec: str = "", work: Path | None = None,
+                 gen_temperature: float | None = None, gen_max_tokens: int | None = None):
         self.key, self.url, self.model, self.label, self.timeout = key, url.rstrip("/"), model, label, timeout
         # C.B.（クレジット）に出す表示用: 1行目＝モデル名(量子化込み)、2行目＝マシンの構成
         self.cb_model, self.cb_spec = cb_model, cb_spec
         self.work = Path(work) if work is not None else None
+        self.gen_temperature = gen_temperature
+        self.gen_max_tokens = gen_max_tokens
         self.logprobs_ok = True  # 断られたら以後は頼まない（意外さなしで続ける）
         # 自画像（T-38）は同じモデルで漫才と並んで描く。漫才の呼び出し中は gate が使用中になり、絵は即座に止まる
         self.gate = sp.BrainGate()
         self.last_en_beep = ""  # 直近の訳しが印した、ピー音に当たる英語（無ければ空）
+
+    def is_inkling(self) -> bool:
+        return "inkling" in f"{self.model} {self.cb_model}".lower()
+
+    def line_temperature(self, default_temp: float) -> float:
+        if self.gen_temperature is not None:
+            return self.gen_temperature
+        return INKLING_TEMPERATURE if self.is_inkling() else default_temp
+
+    def line_max_tokens(self, default_max_tokens: int) -> int:
+        if self.gen_max_tokens is not None:
+            return self.gen_max_tokens
+        return min(default_max_tokens, INKLING_MAX_TOKENS) if self.is_inkling() else default_max_tokens
 
     def chat(self, system: str, user: str, max_tokens: int = 80, temperature: float = 0.8,
              presence_penalty: float = 0.3, timeout: float | None = None) -> dict:
@@ -577,13 +599,19 @@ class Brain:
         使えない返事や通信の失敗は空文字（その行は流さない）。ピー音の語に当たる英語は last_en_beep に残す。"""
         self.last_en_beep = ""
         user = (f"(Previous partner line, do not translate) {prev}\n" if prev else "") + f"Line to translate: {text}"
+        if self.is_inkling():
+            ja_toks = INKLING_JA_MAX_TOKENS_BEEP if beep else INKLING_JA_MAX_TOKENS
+            to = max(timeout, 8.0) if timeout == 6.0 else timeout
+        else:
+            ja_toks = JA_MAX_TOKENS_BEEP if beep else JA_MAX_TOKENS
+            to = timeout
         body = {
             "model": self.model,
             "messages": [
                 {"role": "system", "content": ja_system_for(k, beep)},
                 {"role": "user", "content": user},
             ],
-            "max_tokens": JA_MAX_TOKENS_BEEP if beep else JA_MAX_TOKENS,
+            "max_tokens": ja_toks,
             "temperature": 0.3,
             "top_p": 0.8,
             "top_k": 20,
@@ -594,7 +622,7 @@ class Brain:
         req = urllib.request.Request(self.url + "/chat/completions", data=json.dumps(body).encode(),
                                      headers={"Content-Type": "application/json"})
         try:
-            with self.gate.manzai(), urllib.request.urlopen(req, timeout=timeout) as r:
+            with self.gate.manzai(), urllib.request.urlopen(req, timeout=to) as r:
                 obj = json.loads(r.read().decode("utf-8", "replace"))
             raw = obj["choices"][0]["message"]["content"] or ""
             tr_toks = (obj.get("usage") or {}).get("completion_tokens") or (max(1, len(raw) // 2) if raw else 0)
@@ -1010,7 +1038,9 @@ class Show:
         self.work = Path(args.work)
         self.brains = brains or {
             "robo": Brain("robo", args.robo_url, args.robo_model, "PC", args.timeout,
-                          args.robo_cb_model, args.robo_spec, work=self.work),
+                          args.robo_cb_model, args.robo_spec, work=self.work,
+                          gen_temperature=getattr(args, "robo_temperature", None),
+                          gen_max_tokens=getattr(args, "robo_max_tokens", None)),
             "maru3": Brain("maru3", args.maru3_url, args.maru3_model, "Mac", args.timeout,
                            args.maru3_cb_model, args.maru3_spec, work=self.work),
         }
@@ -1450,9 +1480,13 @@ class Show:
             brain, standin = self.brain_for(k)
             system, user = self.prompt_for(k, role, topic, extra, beep)
             t_call = time.monotonic()
+            toks_fn = getattr(brain, "line_max_tokens", None)
+            temp_fn = getattr(brain, "line_temperature", None)
+            call_toks = toks_fn(self.a.max_tokens) if callable(toks_fn) else self.a.max_tokens
+            call_temp = temp_fn(self.a.temperature) if callable(temp_fn) else self.a.temperature
             try:
-                r = brain.chat(system, user, max_tokens=self.a.max_tokens,
-                               temperature=self.a.temperature,
+                r = brain.chat(system, user, max_tokens=call_toks,
+                               temperature=call_temp,
                                presence_penalty=self.a.presence_penalty)
             except LlmError as e:
                 err_s = str(e)[:120]
@@ -2372,10 +2406,16 @@ def build_args(argv=None):
     p.add_argument("--decide-lines", type=int, default=4)
     p.add_argument("--history", type=int, default=8, help="プロンプトに入れる直近の行数（PCの16K窓対策）")
     p.add_argument("--max-tokens", type=int, default=80)
+    p.add_argument("--robo-max-tokens", type=int,
+                   default=int(e("MANZAI_ROBO_MAX_TOKENS")) if e("MANZAI_ROBO_MAX_TOKENS") else None,
+                   help="PC 側のセリフ生成 max_tokens（未指定でも Inkling なら既定 64 に絞る）")
     p.add_argument("--max-chars", type=int, default=60)
     p.add_argument("--presence-penalty", type=float, default=0.3)
     p.add_argument("--temperature", type=float, default=float(e("MANZAI_TEMPERATURE", "0.8")),
                    help="セリフ生成の温度（既定 0.8 のまま。上げると英字・中国語の混入が増える）")
+    p.add_argument("--robo-temperature", type=float,
+                   default=float(e("MANZAI_ROBO_TEMPERATURE")) if e("MANZAI_ROBO_TEMPERATURE") else None,
+                   help="PC 側のセリフ生成温度（未指定でも Inkling なら既定 0.65 に絞る）")
     p.add_argument("--beep-rate", type=float, default=float(e("MANZAI_BEEP_RATE", "0.3")),
                    help="1ターンごとに、ピー音の言葉（落とし前/シノギ/カチコミ/スジを通す）を1つ狙わせる確率"
                         "（既定 0.3。0 で止まる。MANZAI_BEEP_NUDGE=0 や <work>/manzai_beep.off でも止まる）")
