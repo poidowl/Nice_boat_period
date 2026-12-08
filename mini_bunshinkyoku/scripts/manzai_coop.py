@@ -1831,7 +1831,7 @@ def finish_piece(work, st: dict, result: str) -> None:
     st["phase"] = "goal"
     next_first = PARTNER[p["first"]]
     nxt = new_piece(next_first)
-    nxt["coder"] = PARTNER[piece_coder(p)]
+    nxt["coder"] = "maru3" if st.get("tiny_robo") else PARTNER[piece_coder(p)]
     st["piece"] = nxt
     st["next_actor"] = st["piece"]["first"]
 
@@ -1900,8 +1900,13 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
     st, rolled = rollback_if_blocked(work, st)
     robo_entry = brains.get("robo")
     robo_model = str(robo_entry[1]) if isinstance(robo_entry, (tuple, list)) and len(robo_entry) >= 2 else ""
-    if is_tiny_model(robo_model) and "maru3" in brains and piece_coder(st["piece"]) == "robo":
+    tiny_robo = is_tiny_model(robo_model) and "maru3" in brains
+    changed_tiny = bool(st.get("tiny_robo")) != tiny_robo
+    st["tiny_robo"] = tiny_robo
+    if tiny_robo and piece_coder(st["piece"]) == "robo":
         st["piece"]["coder"] = "maru3"
+        changed_tiny = True
+    if changed_tiny:
         save_state(work, st)
     heal_module(work, st)                   # 巻き戻した（または途中で落ちた）ときも、映すコードを状態に合わせる
     start_key = subj.drawer
@@ -2041,15 +2046,23 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                         elif kind == "pick":
                             put("# PICK: " + text)
 
-                try:
-                    ask(reviewer, pc_system(rev_name, coder_name), pc_user(piece, note), PC_TOKENS, route_pc,
-                        ask_timeout=min(timeout, PC_TIMEOUT), task_key="review")
-                except (urllib.error.URLError, OSError, TimeoutError):
-                    pass
-                pc_res = pc_p.result()
-                if pc_res["fumble"]:
-                    put(f"!! {rev_name} fumbled: nothing usable")
                 empty = not (piece.get("code") or "").strip()
+                if tiny_robo and reviewer == "robo":
+                    if not empty and lines_met(piece) and not piece.get("browser_broken") and not note:
+                        pc_res = {"jab": "", "missing": [], "none": True, "pick": 0,
+                                  "pick_text": "", "add": [], "fumble": False}
+                    else:
+                        pc_res = {"jab": "", "missing": ["layer more luminous motion and polish"], "none": False,
+                                  "pick": 1, "pick_text": "layer more luminous motion and polish", "add": [], "fumble": False}
+                else:
+                    try:
+                        ask(reviewer, pc_system(rev_name, coder_name), pc_user(piece, note), PC_TOKENS, route_pc,
+                            ask_timeout=min(timeout, PC_TIMEOUT), task_key="review")
+                    except (urllib.error.URLError, OSError, TimeoutError):
+                        pass
+                    pc_res = pc_p.result()
+                    if pc_res["fumble"]:
+                        put(f"!! {rev_name} fumbled: nothing usable")
                 if pc_res["none"] and not empty:
                     status = f"cycle {n}/{MAX_TURNS} {rev_name}: NOTHING MISSING"
                     marks = []
