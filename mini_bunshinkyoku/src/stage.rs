@@ -2873,11 +2873,15 @@ fn draw_telemetry_bar(buf: &mut [u8]) {
     fill_rect(buf, x0, TELEMETRY_BAR_Y, w, h, [12, 16, 28], 215);
     let mut y = TELEMETRY_BAR_Y + 2;
     if let Some(ref line) = tok_line {
-        crate::nukumi_outfit::draw_ui_text_fit(buf, WIDTH as i32, HEIGHT as i32, x0 + 8, y, line, [224, 242, 254], max_w);
+        let tw = crate::nukumi_outfit::text_width_cjk(line).min(max_w);
+        let lx = x0 + (w - tw) / 2;
+        crate::nukumi_outfit::draw_ui_text_fit(buf, WIDTH as i32, HEIGHT as i32, lx, y, line, [224, 242, 254], max_w);
         y += 22;
     }
     if let Some(ref line) = pwr_line {
-        crate::nukumi_outfit::draw_ui_text_fit(buf, WIDTH as i32, HEIGHT as i32, x0 + 8, y, line, [253, 224, 71], max_w);
+        let tw = crate::nukumi_outfit::text_width_cjk(line).min(max_w);
+        let lx = x0 + (w - tw) / 2;
+        crate::nukumi_outfit::draw_ui_text_fit(buf, WIDTH as i32, HEIGHT as i32, lx, y, line, [253, 224, 71], max_w);
     }
 }
 

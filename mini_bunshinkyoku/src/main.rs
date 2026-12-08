@@ -1809,7 +1809,6 @@ fn synth_utterance(
     let hold = match zh_start {
         Some(frac)
             if matches!(state, AirState::Live | AirState::Beep)
-                && note.is_empty()
                 && english_line.is_empty() =>
         {
             flash::plan_zh_hold(display, &chunks, frac, &timed.mora_starts_ms, total_ms)
