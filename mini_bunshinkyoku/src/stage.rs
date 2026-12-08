@@ -2819,6 +2819,11 @@ pub fn format_token_count(n: u64) -> String {
     }
 }
 
+/// Latest measured M1 Mac mini wattage from `power_watts.json` (shown inside the bottom-right M1 meter).
+pub fn m1_watts() -> Option<f64> {
+    telemetry_snapshot().m1_w
+}
+
 pub fn telemetry_bar_lines(s: &TelemetrySnapshot) -> (Option<String>, Option<String>) {
     let tok_line = if s.mac_tokens > 0 || s.pc_tokens > 0 {
         Some(format!(
@@ -2837,10 +2842,10 @@ pub fn telemetry_bar_lines(s: &TelemetrySnapshot) -> (Option<String>, Option<Str
     if let Some(w) = s.pc_w {
         parts.push(format!("PC {}W", w.round() as u32));
     }
-    if let Some(w) = s.m1_w {
-        parts.push(format!("M1 {}W", w.round() as u32));
-    } else if let Some(w) = s.total_w {
-        parts.push(format!("All {}W", w.round() as u32));
+    if parts.is_empty() {
+        if let Some(w) = s.total_w {
+            parts.push(format!("All {}W", w.round() as u32));
+        }
     }
     let pwr_line = if parts.is_empty() {
         None
@@ -5028,7 +5033,7 @@ mod layout_p1206_tests {
         };
         let (tok, pwr) = telemetry_bar_lines(&full);
         assert_eq!(tok.as_deref(), Some("TOK  Mac 18.2k  PC 9.4k"));
-        assert_eq!(pwr.as_deref(), Some("PWR  Mac 18W  PC 124W  M1 9W"));
+        assert_eq!(pwr.as_deref(), Some("PWR  Mac 18W  PC 124W"));
 
         let max_w = crate::layout::STUDIO_X1 - crate::layout::STUDIO_X0 - 16;
         assert!(crate::nukumi_outfit::text_width(tok.as_deref().unwrap()) <= max_w);

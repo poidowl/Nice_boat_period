@@ -483,8 +483,13 @@ pub fn paint_meter(buf: &mut [u8], s: &M1Snapshot, render_ms: Option<f32>) {
         s.cpu_pct.map(|c| c as f32 / 100.0),
         s.cpu_pct.map_or(GREY, |c| load_color(c as f32, 60.0, 85.0)),
     );
-    // Row 3: render time against the 33 ms frame budget.
+    // Row 3: render time against the 33 ms frame budget, plus M1 wattage on the right if available.
     draw_ascii(buf, x, y3, SCALE, &lines[2], TEXT);
+    if let Some(w) = crate::stage::m1_watts() {
+        let wt = format!("{}W", w.round() as u32);
+        let wx = (METER_X + METER_W - 14 - wt.len() as i32 * 18).max(x + (lines[2].len() as i32 + 1) * 18);
+        draw_ascii(buf, wx, y3, SCALE, &wt, [253, 224, 71]);
+    }
     let budget = 1000.0 / FPS as f32;
     bar(
         buf,
