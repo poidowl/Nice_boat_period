@@ -3566,6 +3566,12 @@ fn short_code_by_model(model: &str) -> String {
         }
         return "Inkling2".to_string();
     }
+    if lo.contains("quark") {
+        if lo.contains("150m") {
+            return "Quark 150M".to_string();
+        }
+        return "Quark".to_string();
+    }
     model.split_whitespace().next().unwrap_or(model).chars().take(16).collect()
 }
 

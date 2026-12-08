@@ -464,7 +464,8 @@ class Brain:
         self.last_en_beep = ""  # 直近の訳しが印した、ピー音に当たる英語（無ければ空）
 
     def is_inkling(self) -> bool:
-        return "inkling" in f"{self.model} {self.cb_model}".lower()
+        lo = f"{self.model} {self.cb_model}".lower()
+        return "inkling" in lo or "quark" in lo
 
     def line_temperature(self, default_temp: float) -> float:
         if self.gen_temperature is not None:
@@ -1928,6 +1929,8 @@ class Show:
 
     def lc_tick(self, topic: str) -> None:
         """行の合間に、絵のスレッドからの知らせを司会が読み、視聴者のお題がヒューズを通ったか確かめる。"""
+        if cp.coop_on(self.work):
+            cp.maybe_expire_showcase(self.work)
         names = {k: SPEAKER[k] for k in KEYS}
         for ev, d in self.board.pop_events():
             if ev == "end":

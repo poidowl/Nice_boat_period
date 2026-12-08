@@ -296,8 +296,50 @@ def live_code(st: dict) -> str:
     return (st.get("piece") or {}).get("code") or st.get("last_code") or ""
 
 
-def heal_module(work, st: dict) -> None:
-    """coop_module.js を状態に合わせる（巻き戻し・途中で落ちた後の食い違い直し。同じ中身なら何もしない）。"""
+SHOWCASE_HOLD_SECS = 30.0   # 司会のスプール待ち＋読み上げ＋鑑賞時間ぶん、過去作品の画面を上書きしない
+
+
+def _showcase_hold_path(work) -> Path:
+    return Path(work) / "browser_src" / "showcase_hold.json"
+
+
+def showcase_hold_active(work) -> bool:
+    p = _showcase_hold_path(work)
+    if not p.is_file():
+        return False
+    try:
+        d = json.loads(p.read_text(encoding="utf-8"))
+        until = float(d.get("until") or 0.0)
+    except (OSError, ValueError, TypeError):
+        return False
+    return time.time() < until
+
+
+def maybe_expire_showcase(work) -> bool:
+    """過去作品の保持時間を過ぎていたら解除して進行中の作品へ戻す。戻したら True。"""
+    p = _showcase_hold_path(work)
+    if not p.is_file() or showcase_hold_active(work):
+        return False
+    try:
+        p.unlink()
+    except OSError:
+        pass
+    heal_module(work, load_state(work), force=True)
+    return True
+
+
+def heal_module(work, st: dict, force: bool = False) -> None:
+    """coop_module.js を状態に合わせる（巻き戻し・途中で落ちた後の食い違い直し。同じ中身なら何もしない）。
+    司会が過去作品を映している保持時間中（showcase_hold_active）は上書きしない。"""
+    if not force:
+        if showcase_hold_active(work):
+            return
+        p = _showcase_hold_path(work)
+        if p.is_file():
+            try:
+                p.unlink()
+            except OSError:
+                pass
     code = live_code(st)
     if code:
         try:
@@ -1830,6 +1872,12 @@ def show_archive_showcase(work, skip_sig: str = "") -> dict | None:
     sig = cc.write_module(work, chosen["body"])
     if not sig:
         return None
+    hp = _showcase_hold_path(work)
+    try:
+        hp.parent.mkdir(parents=True, exist_ok=True)
+        hp.write_text(json.dumps({"until": time.time() + SHOWCASE_HOLD_SECS, "sig": sig}), encoding="utf-8")
+    except OSError:
+        pass
     return {"n": chosen["n"], "theme": chosen["theme"], "title_ja": chosen["title_ja"], "sig": sig}
 
 

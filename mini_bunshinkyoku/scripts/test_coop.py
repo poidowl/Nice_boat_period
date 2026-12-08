@@ -1342,6 +1342,19 @@ class PastTitles(Env, unittest.TestCase):
         # Running state.json was not mutated
         self.assertEqual(C.load_state(self.work)["phase"], st0["phase"])
 
+        # While showcase hold is active, heal_module must NOT clobber the showcase on screen
+        live = "const st = STAGE.canvas2d();\nreturn function update(t, dt) { STAGE.clear(0x998877); };"
+        st0["piece"]["code"] = live
+        C.save_state(self.work, st0)
+        shown_body = cc.module_path(self.work).read_text(encoding="utf-8")
+        C.heal_module(self.work, st0)
+        self.assertEqual(cc.module_path(self.work).read_text(encoding="utf-8"), shown_body)
+
+        # Once hold expires, maybe_expire_showcase snaps back to live piece code
+        C._showcase_hold_path(self.work).write_text(json.dumps({"until": 0.0, "sig": second["sig"]}), encoding="utf-8")
+        self.assertTrue(C.maybe_expire_showcase(self.work))
+        self.assertIn("0x998877", cc.module_path(self.work).read_text(encoding="utf-8"))
+
     def test_play_coop_invokes_on_timeout_when_streamer_times_out(self):
         st = C.new_state()
         st["phase"] = "build"
