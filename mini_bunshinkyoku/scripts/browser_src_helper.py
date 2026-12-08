@@ -932,6 +932,8 @@ def build_chrome_base_args(profile_dir: Path, disable_gpu: bool, chrome_bin: str
         args.append("--disable-gpu")
     else:
         args.append("--ignore-gpu-blocklist")
+        if is_headless_shell and sys.platform == "darwin":
+            args.extend(["--use-gl=angle", "--use-angle=metal"])
     return args
 
 
