@@ -463,6 +463,9 @@ class Brain:
         self.gate = sp.BrainGate()
         self.last_en_beep = ""  # 直近の訳しが印した、ピー音に当たる英語（無ければ空）
 
+    def is_quark(self) -> bool:
+        return "quark" in f"{self.model} {self.cb_model}".lower()
+
     def is_inkling(self) -> bool:
         lo = f"{self.model} {self.cb_model}".lower()
         return "inkling" in lo or "quark" in lo
@@ -581,9 +584,15 @@ class Brain:
     def probe(self) -> dict:
         """短い問いで TTFT / tok/s / 言い終わりまでを測る。"""
         try:
+            if self.is_quark():
+                sys_p = "You are a concise assistant."
+                usr_p = "List the four seasons in English, separated by commas."
+            else:
+                sys_p = "あなたは簡潔に答えるアシスタント。"
+                usr_p = "日本の四季を、春から順に一言ずつ、句点で区切って答えて。"
             r = self.chat(
-                "あなたは簡潔に答えるアシスタント。",
-                "日本の四季を、春から順に一言ずつ、句点で区切って答えて。",
+                sys_p,
+                usr_p,
                 max_tokens=48, temperature=0.2, presence_penalty=0.0,
                 timeout=min(self.timeout, 10.0),
             )
@@ -1368,12 +1377,21 @@ class Show:
         return not getattr(self.a, "no_en", False) and not (self.work / "manzai_en.off").exists()
 
     def _ja_pack(self, text: str, k: str, prev: str | None, beep: str | None) -> tuple[str, str]:
-        """関西弁と、ピー音に当たる英語の印（無ければ空）を返す。自分のセリフは自分で訳し、不可・失敗時だけ相方へフォールバック。"""
+        """関西弁と、ピー音に当たる英語の印（無ければ空）を返す。自分のセリフは自分で訳し、不可・失敗時だけ相方へフォールバック。
+        Quark 150M 等の英語トークナイザ専用小型モデルは日本語翻訳できないため、最初から相方（Mac）で訳す。"""
         if "maru3" in self.down and "robo" in self.down:
             return "", ""
         pc_coding = cp.coop_on(self.work) and cp.active_coder(self.work) == "robo"
-        if k in self.brains and k not in self.down and not (k == "robo" and pc_coding):
+
+        def can_ja(kk: str) -> bool:
+            if kk not in self.brains or kk in self.down or (kk == "robo" and pc_coding):
+                return False
+            return not getattr(self.brains[kk], "is_quark", lambda: False)()
+
+        if can_ja(k):
             primary_k = k
+        elif can_ja(OTHER.get(k, "maru3")):
+            primary_k = OTHER.get(k, "maru3")
         else:
             primary_k = "maru3" if "maru3" not in self.down else "robo"
         fallback_k = OTHER[primary_k]
@@ -1381,7 +1399,7 @@ class Show:
         t0 = time.monotonic()
         ja = brain.translate_ja(text, k, prev, beep, self.a.en_timeout)
         mapped = getattr(brain, "last_en_beep", "") or ""
-        if not ja and fallback_k in self.brains and fallback_k not in self.down and not (fallback_k == "robo" and pc_coding):
+        if not ja and can_ja(fallback_k):
             brain = self.brains[fallback_k]
             t0 = time.monotonic()
             ja = brain.translate_ja(text, k, prev, beep, self.a.en_timeout)
@@ -1475,6 +1493,24 @@ class Show:
         )
         return system, user
 
+    def prompt_for_quark(self, k: str, topic: str) -> tuple[str, str]:
+        """150M クラスの超軽量モデル向け: 長文台本や話者ラベルを渡すとオウム返しになるため、
+        直近の相方の英語1文だけを user に直接渡して軽快な一言ボケを引き出す。"""
+        me, partner = SPEAKER[k], SPEAKER[OTHER[k]]
+        snap = cp.snapshot(self.work) if cp.coop_on(self.work) else None
+        theme_en = ((snap.get("theme") if isinstance(snap, dict) else "") or "").strip() or "live visual art"
+        system = (
+            f"You are {me}, a witty computer comedian on a live stream with {partner} watching '{theme_en}'. "
+            "Reply to the user with ONE short funny comeback sentence (under 16 words, plain English, no emojis)."
+        )
+        last_partner = next(
+            (t for kk, t in reversed(self.en_lines)
+             if kk != k and not t.startswith("Post-mortem") and not t.startswith("[PC")),
+            "",
+        )
+        user = last_partner or f"Look at this live canvas of {theme_en} I am building right now!"
+        return system, user
+
     def gen_line(self, k: str, role: str | None, topic: str, extra="") -> dict | None:
         """英語で生成→掃除。最大 retries 回やり直し。ダメなら None。関西弁への訳しは air_llm でする。"""
         recent_en = [t for _, t in self.en_lines]
@@ -1482,16 +1518,24 @@ class Show:
         beep = self.pick_beep_word(k, extra)  # このターンのピー音の言葉（訳しに渡す。作り直しでも同じ）
         for attempt in range(self.a.retries + 1):
             brain, standin = self.brain_for(k)
-            system, user = self.prompt_for(k, role, topic, extra, beep)
+            is_quark = getattr(brain, "is_quark", lambda: False)()
+            if is_quark:
+                system, user = self.prompt_for_quark(k, topic)
+            else:
+                system, user = self.prompt_for(k, role, topic, extra, beep)
             t_call = time.monotonic()
             toks_fn = getattr(brain, "line_max_tokens", None)
             temp_fn = getattr(brain, "line_temperature", None)
             call_toks = toks_fn(self.a.max_tokens) if callable(toks_fn) else self.a.max_tokens
             call_temp = temp_fn(self.a.temperature) if callable(temp_fn) else self.a.temperature
+            call_pp = self.a.presence_penalty
+            if is_quark:
+                call_temp = min(0.95, max(call_temp, 0.75) + 0.08 * attempt)
+                call_pp = max(call_pp, 0.6)
             try:
                 r = brain.chat(system, user, max_tokens=call_toks,
                                temperature=call_temp,
-                               presence_penalty=self.a.presence_penalty)
+                               presence_penalty=call_pp)
             except LlmError as e:
                 err_s = str(e)[:120]
                 self.log("llm_error", who=k, machine=brain.label, err=err_s)
@@ -1995,6 +2039,7 @@ class Show:
     def lc_turn(self, i: int, boke: str, tsk: str) -> tuple[str, str]:
         """実況のターン: 描いている側が偶数番、見ている相方が奇数番。PC 専念コーディング中は Mac 単独しゃべくり。"""
         if (cp.coop_on(self.work) and cp.active_coder(self.work) == "robo"
+                and not getattr(self.brains["robo"], "is_quark", lambda: False)()
                 and "robo" not in self.down and "maru3" not in self.down):
             return "maru3", "watcher"
         d = self.board.drawer()
@@ -2047,7 +2092,8 @@ class Show:
             self.say_mc(LC_INTRO, topic)
         self.round_voice(topic)
         extra = ""
-        solo_ctx = cp.active_pc_coding_context(self.work) if (cp.coop_on(self.work) and "robo" not in self.down) else ""
+        is_quark_pc = getattr(self.brains["robo"], "is_quark", lambda: False)()
+        solo_ctx = cp.active_pc_coding_context(self.work) if (cp.coop_on(self.work) and "robo" not in self.down and not is_quark_pc) else ""
         if comments:
             self.log("inject", comments=comments)
             for c in comments:

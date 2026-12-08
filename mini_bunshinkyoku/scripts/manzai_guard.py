@@ -247,12 +247,16 @@ def clean_line(raw: str, max_chars: int = 60) -> str:
 _EN_QUOTES = str.maketrans({"\u2018": "'", "\u2019": "'", "\u201c": '"', "\u201d": '"', "\u2026": "...",
                             "\u2013": "-", "\u2014": "-"})
 _EN_LABEL = re.compile(r"^(?:english|translation|subtitle|en)\s*[:：-]\s*", re.I)
+_QUARK_TAGS = re.compile(r"\[/?(?:ASSISTANT|MONOLOGUE|USER|SYSTEM|TOOL_CALL|TOOL_RESULT)\]", re.I)
+_EMOJI_STRIP = re.compile(r"[\U00010000-\U0010FFFF\u2600-\u27BF\uFE00-\uFE0F\u200B-\u200D]")
 
 
 def clean_en(raw: str, max_chars: int = 100) -> str:
     """英訳字幕（フラッシュ字幕用）の返事から1行だけ取り出す。使えなければ空文字。
     ASCII の英文だけ通す（かな・漢字・全角が残ったら捨てる）。禁止語は見ない（M1 の fuse が見る）。"""
     s = _THINK.sub("", raw or "").replace("<think>", "").replace("</think>", "")
+    s = _QUARK_TAGS.sub("", s)
+    s = _EMOJI_STRIP.sub("", s)
     lines = [ln.strip() for ln in s.splitlines() if ln.strip()]
     if not lines:
         return ""
@@ -260,6 +264,10 @@ def clean_en(raw: str, max_chars: int = 100) -> str:
     s = _speaker_prefix().sub("", s)
     s = s.replace("|", " ").strip(" \"'`*[]()")
     s = re.sub(r"\s+", " ", s).strip()
+    if len(s) > max_chars:
+        cut = max(s.rfind(p, 0, max_chars) for p in ".!?")
+        if cut >= 12:
+            s = s[: cut + 1].strip()
     if not s or len(s) > max_chars or not re.search(r"[A-Za-z]", s):
         return ""
     if any(ord(c) > 126 or ord(c) < 32 for c in s):

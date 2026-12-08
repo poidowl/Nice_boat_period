@@ -1881,6 +1881,11 @@ def show_archive_showcase(work, skip_sig: str = "") -> dict | None:
     return {"n": chosen["n"], "theme": chosen["theme"], "title_ja": chosen["title_ja"], "sig": sig}
 
 
+def is_tiny_model(model: str) -> bool:
+    """150M クラスの超軽量ボケ専用モデル（240行の JS 差分編集は Mac に任せて常時掛け合い漫才に専念させる）。"""
+    return "quark" in (model or "").lower()
+
+
 def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, on_line=None, timeout: float = 90.0,
               grace: float = 0.5, streamer=None, self_review: bool | None = None, on_timeout=None) -> dict:
     """共同制作を一回。brains = {"maru3": (url, model, gate), "robo": (...)}。
@@ -1893,6 +1898,11 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
     streamer = streamer or sp.stream_yielding
     st = load_state(work)
     st, rolled = rollback_if_blocked(work, st)
+    robo_entry = brains.get("robo")
+    robo_model = str(robo_entry[1]) if isinstance(robo_entry, (tuple, list)) and len(robo_entry) >= 2 else ""
+    if is_tiny_model(robo_model) and "maru3" in brains and piece_coder(st["piece"]) == "robo":
+        st["piece"]["coder"] = "maru3"
+        save_state(work, st)
     heal_module(work, st)                   # 巻き戻した（または途中で落ちた）ときも、映すコードを状態に合わせる
     start_key = subj.drawer
     seg = f"{int(time.time() * 1000)}-{start_key}-coop"
