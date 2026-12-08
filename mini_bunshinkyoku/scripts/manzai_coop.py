@@ -69,6 +69,7 @@ GOAL_TOKENS = 320
 PC_TOKENS = 100             # PC は短く（なじり＋足りんもの＋提案）。コードは書かない
 PC_TIMEOUT = 20.0           # PC の短い発言で 90 秒待たない（タイムアウトしたら Mac がすぐ書く）
 MAC_TOKENS = 4000           # Mac は返事＋差分。全文プロンプトは 64K に収める（MAX_BYTES 30000）
+PC_CODE_TOKENS = 1600       # PC（8K コンテキスト / Strata）向けの1ターン上限。プロンプト約4200tok + 1600 <= 8192
 TURN_TOKENS = MAC_TOKENS    # Subject.max_tokens など互換
 ADD_MAX_LINES = cc.MAX_LINES
 LINES_MIN = 20              # 完成条件の行数の下限（空でない行。P 12/5 19:32）
@@ -2048,8 +2049,9 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                         chatter = read_mac_chatter(work) if coder == "robo" else []
                         turn_budget = turn_edit_budget(piece.get("turn") or 0)
                         mac_stream_cap = min(COOP_STREAM_LINES, turn_budget + 24) if turn_budget < MAC_EDIT_LINES else COOP_STREAM_LINES
+                        code_tokens = PC_CODE_TOKENS if coder == "robo" else MAC_TOKENS
                         ask(coder, mac_system(coder_name, rev_name),
-                            mac_user(piece, pc_res, mac_note, mem_note, chatter_lines=chatter), MAC_TOKENS, route_mac,
+                            mac_user(piece, pc_res, mac_note, mem_note, chatter_lines=chatter), code_tokens, route_mac,
                             stream_lines=mac_stream_cap, task_key="code")
                         mac_res = mac_p.result(pc_res["missing"], bool(pc_res["none"] and not empty))
                         if coder == "robo":
@@ -2065,8 +2067,8 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                         if not ed["ok"] and ed["reason"] not in ("no_edit", "too_long"):
                             first_snip = next((x.strip() for x in (mac_res.get("lines") or []) if x.strip() and not x.strip().startswith("@@")), "")
                             cm.record_failure(work, piece.get("theme") or "", ed["reason"], ed.get("explain") or "", snippet=first_snip, source="python")
-                            # 失敗ログを踏まえた提出前の見直し（self-review）を1回だけ実行
-                            if use_self_review and not should_stop() and mac_res.get("lines"):
+                            # 失敗ログを踏まえた提出前の見直し（self-review）を1回だけ実行（PC 側は低速で2分超えになるため省略）
+                            if use_self_review and coder != "robo" and not should_stop() and mac_res.get("lines"):
                                 put("# SELF-REVIEW: fixing " + ed["reason"])
                                 rev_p = WriteParser()
                                 rev_shown = {"code": 0}

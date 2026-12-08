@@ -1301,8 +1301,14 @@ class Show:
 
     # -- measurement
     def measure(self) -> dict:
+        pc_coding = cp.coop_on(self.work) and cp.active_coder(self.work) == "robo"
         meas = {}
         for k in KEYS:
+            if k == "robo" and pc_coding:
+                # PC 単独コーディング中は単一スロット（Strata 等）が推論で埋まるため、プローブで誤ダウン判定しない
+                if k in self.meas:
+                    meas[k] = self.meas[k]
+                continue
             m = self.brains[k].probe()
             meas[k] = m
             (self.mark_up if m.get("ok") else self.mark_down)(k)
