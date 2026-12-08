@@ -1328,13 +1328,24 @@ class Show:
         return not getattr(self.a, "no_en", False) and not (self.work / "manzai_en.off").exists()
 
     def _ja_pack(self, text: str, k: str, prev: str | None, beep: str | None) -> tuple[str, str]:
-        """関西弁と、ピー音に当たる英語の印（無ければ空）を返す。"""
+        """関西弁と、ピー音に当たる英語の印（無ければ空）を返す。自分のセリフは自分で訳し、不可・失敗時だけ相方へフォールバック。"""
         if "maru3" in self.down and "robo" in self.down:
             return "", ""
-        brain = self.brains["maru3"] if "maru3" not in self.down else self.brains["robo"]
+        pc_coding = cp.coop_on(self.work) and cp.active_coder(self.work) == "robo"
+        if k in self.brains and k not in self.down and not (k == "robo" and pc_coding):
+            primary_k = k
+        else:
+            primary_k = "maru3" if "maru3" not in self.down else "robo"
+        fallback_k = OTHER[primary_k]
+        brain = self.brains[primary_k]
         t0 = time.monotonic()
         ja = brain.translate_ja(text, k, prev, beep, self.a.en_timeout)
         mapped = getattr(brain, "last_en_beep", "") or ""
+        if not ja and fallback_k in self.brains and fallback_k not in self.down and not (fallback_k == "robo" and pc_coding):
+            brain = self.brains[fallback_k]
+            t0 = time.monotonic()
+            ja = brain.translate_ja(text, k, prev, beep, self.a.en_timeout)
+            mapped = getattr(brain, "last_en_beep", "") or ""
         if beep and ja and not mapped:
             self.log("en_beep_unmap", en=text, ja=ja, machine=brain.label)
         self.log("ja", ms=int((time.monotonic() - t0) * 1000), ok=bool(ja), en=text, ja=ja,
