@@ -2824,35 +2824,45 @@ pub fn m1_watts() -> Option<f64> {
     telemetry_snapshot().m1_w
 }
 
-pub fn telemetry_bar_lines(s: &TelemetrySnapshot) -> (Option<String>, Option<String>) {
-    let tok_line = if s.mac_tokens > 0 || s.pc_tokens > 0 {
-        Some(format!(
-            "TOK  Mac {}  PC {}",
-            format_token_count(s.mac_tokens),
-            format_token_count(s.pc_tokens)
+pub fn telemetry_bar_rows(
+    s: &TelemetrySnapshot,
+) -> (Option<(String, &'static str, String)>, Option<(String, &'static str, String)>) {
+    let tok_row = if s.mac_tokens > 0 || s.pc_tokens > 0 {
+        Some((
+            format!("Mac {}", format_token_count(s.mac_tokens)),
+            "TOK",
+            format!("PC {}", format_token_count(s.pc_tokens)),
         ))
     } else {
         None
     };
 
-    let mut parts: Vec<String> = Vec::new();
-    if let Some(w) = s.mac_w {
-        parts.push(format!("Mac {}W", w.round() as u32));
-    }
-    if let Some(w) = s.pc_w {
-        parts.push(format!("PC {}W", w.round() as u32));
-    }
-    if parts.is_empty() {
-        if let Some(w) = s.total_w {
-            parts.push(format!("All {}W", w.round() as u32));
-        }
-    }
-    let pwr_line = if parts.is_empty() {
-        None
+    let pwr_row = if s.mac_w.is_some() || s.pc_w.is_some() {
+        let left = s.mac_w.map(|w| format!("Mac {}W", w.round() as u32)).unwrap_or_default();
+        let right = s.pc_w.map(|w| format!("PC {}W", w.round() as u32)).unwrap_or_default();
+        Some((left, "PWR", right))
+    } else if let Some(w) = s.total_w {
+        Some((String::new(), "PWR", format!("All {}W", w.round() as u32)))
     } else {
-        Some(format!("PWR  {}", parts.join("  ")))
+        None
     };
-    (tok_line, pwr_line)
+    (tok_row, pwr_row)
+}
+
+pub fn telemetry_bar_lines(s: &TelemetrySnapshot) -> (Option<String>, Option<String>) {
+    let join_row = |(l, c, r): (String, &'static str, String)| -> String {
+        let mut parts = Vec::with_capacity(3);
+        if !l.is_empty() {
+            parts.push(l);
+        }
+        parts.push(c.to_string());
+        if !r.is_empty() {
+            parts.push(r);
+        }
+        parts.join("  ")
+    };
+    let (tok_row, pwr_row) = telemetry_bar_rows(s);
+    (tok_row.map(join_row), pwr_row.map(join_row))
 }
 
 /// Draws the top-right telemetry strip (cumulative output tokens + live SwitchBot wattage) under the JST clock.
@@ -2861,27 +2871,49 @@ fn draw_telemetry_bar(buf: &mut [u8]) {
         return;
     }
     let snap = telemetry_snapshot();
-    let (tok_line, pwr_line) = telemetry_bar_lines(&snap);
-    if tok_line.is_none() && pwr_line.is_none() {
+    let (tok_row, pwr_row) = telemetry_bar_rows(&snap);
+    if tok_row.is_none() && pwr_row.is_none() {
         return;
     }
     let x0 = crate::layout::STUDIO_X0;
     let w = crate::layout::STUDIO_X1 - crate::layout::STUDIO_X0;
-    let max_w = w - 16;
-    let rows = tok_line.is_some() as i32 + pwr_line.is_some() as i32;
+    let cx = x0 + w / 2;
+    let center_half = 28; // 56px center column for "TOK" / "PWR"
+    let side_max_w = (w / 2 - center_half - 8).max(40);
+    let rows = tok_row.is_some() as i32 + pwr_row.is_some() as i32;
     let h = 4 + rows * 22;
     fill_rect(buf, x0, TELEMETRY_BAR_Y, w, h, [12, 16, 28], 215);
+
+    let draw_row = |buf: &mut [u8], y: i32, left: &str, center: &str, right: &str, val_color: [u8; 3]| {
+        let cw = crate::nukumi_outfit::text_width_cjk(center);
+        crate::nukumi_outfit::draw_ui_text_fit(
+            buf,
+            WIDTH as i32,
+            HEIGHT as i32,
+            cx - cw / 2,
+            y,
+            center,
+            [148, 163, 184],
+            center_half * 2,
+        );
+        if !left.is_empty() {
+            let lw = crate::nukumi_outfit::text_width_cjk(left).min(side_max_w);
+            let lx = cx - center_half - lw;
+            crate::nukumi_outfit::draw_ui_text_fit(buf, WIDTH as i32, HEIGHT as i32, lx, y, left, val_color, side_max_w);
+        }
+        if !right.is_empty() {
+            let rx = cx + center_half;
+            crate::nukumi_outfit::draw_ui_text_fit(buf, WIDTH as i32, HEIGHT as i32, rx, y, right, val_color, side_max_w);
+        }
+    };
+
     let mut y = TELEMETRY_BAR_Y + 2;
-    if let Some(ref line) = tok_line {
-        let tw = crate::nukumi_outfit::text_width_cjk(line).min(max_w);
-        let lx = x0 + (w - tw) / 2;
-        crate::nukumi_outfit::draw_ui_text_fit(buf, WIDTH as i32, HEIGHT as i32, lx, y, line, [224, 242, 254], max_w);
+    if let Some((ref left, center, ref right)) = tok_row {
+        draw_row(buf, y, left, center, right, [224, 242, 254]);
         y += 22;
     }
-    if let Some(ref line) = pwr_line {
-        let tw = crate::nukumi_outfit::text_width_cjk(line).min(max_w);
-        let lx = x0 + (w - tw) / 2;
-        crate::nukumi_outfit::draw_ui_text_fit(buf, WIDTH as i32, HEIGHT as i32, lx, y, line, [253, 224, 71], max_w);
+    if let Some((ref left, center, ref right)) = pwr_row {
+        draw_row(buf, y, left, center, right, [253, 224, 71]);
     }
 }
 
@@ -5036,8 +5068,11 @@ mod layout_p1206_tests {
             total_w: Some(151.7),
         };
         let (tok, pwr) = telemetry_bar_lines(&full);
-        assert_eq!(tok.as_deref(), Some("TOK  Mac 18.2k  PC 9.4k"));
-        assert_eq!(pwr.as_deref(), Some("PWR  Mac 18W  PC 124W"));
+        assert_eq!(tok.as_deref(), Some("Mac 18.2k  TOK  PC 9.4k"));
+        assert_eq!(pwr.as_deref(), Some("Mac 18W  PWR  PC 124W"));
+        let (tok_r, pwr_r) = telemetry_bar_rows(&full);
+        assert_eq!(tok_r, Some(("Mac 18.2k".to_string(), "TOK", "PC 9.4k".to_string())));
+        assert_eq!(pwr_r, Some(("Mac 18W".to_string(), "PWR", "PC 124W".to_string())));
 
         let max_w = crate::layout::STUDIO_X1 - crate::layout::STUDIO_X0 - 16;
         assert!(crate::nukumi_outfit::text_width(tok.as_deref().unwrap()) <= max_w);
