@@ -263,3 +263,108 @@ def voice_round_note(k: str, v: dict, center: dict, tok_s=None) -> str | None:
         return None
     head = f"今日の{CHAR[k]}は、" + (f"書き出しが{tps(tok_s)}。" if tps(tok_s) else "")
     return head + "、".join(parts) + "です。"
+
+
+# ---- タイムアウト・応答待ち時の司会アナウンス＆舞台裏テクノロジー解説 -------------------------------------
+WAIT_TASKS: dict[str, tuple[str, str]] = {
+    "boke": ("ボケの返答", "a boke line"),
+    "tsukkomi": ("ツッコミの返答", "a tsukkomi reply"),
+    "line": ("次のセリフ", "the next line"),
+    "goal": ("次のお題決め", "picking the next theme"),
+    "review": ("コードのレビュー", "reviewing the code"),
+    "code": ("コードの執筆", "writing the code"),
+    "self_review": ("コードの修正", "fixing rejected code"),
+    "reply": ("応答", "a response"),
+}
+
+# パッと見では分からない、この配信を支える本物の技術（事実ベース・日英ペア）
+TECH_TRIVIA: tuple[tuple[str, str], ...] = (
+    (
+        "この配信はOBSを使わず、Rustで書いた独自エンジンが映像と音声をゼロから合成してリアルタイム送出しています。",
+        "No OBS here: a custom Rust engine renders every frame and streams straight to RTMP.",
+    ),
+    (
+        "いま喋っている声もクラウドの音声合成ではなく、声道の管モデルを物理計算する自作エンジンtokikoで鳴らしています。",
+        "Every voice is synthesized locally by tokiko, a physical vocal-tract waveguide engine in Rust.",
+    ),
+    (
+        "この番組は三台のローカルマシンで動いていて、二台でローカルLLMを回し、別のM1 Macが映像と音声を放送しています。",
+        "Three local machines run this show: two run local LLMs while an M1 Mac mixes the live stream.",
+    ),
+    (
+        "真ん中の映像は、LLMがライブで書いたGLSLシェーダーと2D発光キャンバスと3DをヘッドレスChromeで合成しています。",
+        "The live visuals blend LLM-written GLSL shaders, 2D glow canvas, and Three.js in headless Chrome.",
+    ),
+    (
+        "LLMが書いたコードは毎回Pythonの字句チェッカで危険な命令を弾いてから、隔離されたブラウザ空間だけで動かしています。",
+        "Every line of LLM code passes a strict token checker and runs in a locked 8ms-budget sandbox.",
+    ),
+    (
+        "二人はまず英語で考えてから関西弁に翻訳して喋り、元の英語を画面下のフラッシュ字幕としてリアルタイム表示しています。",
+        "Both AIs think in English first, translate to Kansai dialect for speech, and flash English below.",
+    ),
+    (
+        "放送禁止語を検知すると自動でピー音に差し替え、重大な違反は即座に別画面へ切り替える安全装置がRustに入っています。",
+        "A built-in Rust safety fuse masks slips with a 1kHz beep and cuts away on hard violations.",
+    ),
+    (
+        "プロデューサーの人間はコードを一行も書かず、AIと相談しながら自動同期で放送を止めずに番組を進化させています。",
+        "The human producer writes zero code; AI agents ship updates live via auto-sync on air.",
+    ),
+)
+
+
+def elapsed_ja(elapsed_sec: float) -> str:
+    sec_i = max(1, int(round(max(0.0, float(elapsed_sec)))))
+    if sec_i < 60:
+        return f"{sec_i}秒"
+    return f"{sec_i // 60}分"
+
+
+def elapsed_en(elapsed_sec: float) -> str:
+    sec_i = max(1, int(round(max(0.0, float(elapsed_sec)))))
+    if sec_i < 60:
+        return f"{sec_i}s"
+    return f"{sec_i // 60} min"
+
+
+def timeout_wait(
+    k: str | None,
+    task_key: str,
+    elapsed_sec: float,
+    trivia_idx: int | None = None,
+    showcase: dict | None = None,
+) -> tuple[str, str]:
+    """LLM タイムアウト・応答待ち中の司会アナウンス（日本語, ASCII 英語字幕）を返す。LLM 不要。"""
+    who_ja = CHAR[k] if (k and k in CHAR) else "MacとPC"
+    who_en = CHAR[k] if (k and k in CHAR) else "Mac and PC"
+    task_ja, task_en = WAIT_TASKS.get(task_key, WAIT_TASKS["reply"])
+    el_ja = elapsed_ja(elapsed_sec)
+    el_en = elapsed_en(elapsed_sec)
+
+    ja_parts = [f"ただいま{who_ja}が{task_ja}をするのを待っています。この状態になってから{el_ja}経っています。"]
+    en_head = f"Waiting for {who_en} ({task_en}), {el_en} elapsed."
+
+    if showcase:
+        title_ja = str(showcase.get("title_ja") or "").strip()
+        theme_en = str(showcase.get("theme") or "").strip()
+        shown_ja = title_ja or theme_en or "過去の作品"
+        ja_parts.append(f"待ち時間のあいだ、過去に作った「{shown_ja}」を画面に映しておきますね。")
+        if theme_en and all(ord(c) < 128 for c in theme_en):
+            en_head += f" Showing past work: {theme_en[:32]}."
+
+    en_line = en_head
+    if trivia_idx is not None and TECH_TRIVIA:
+        t_ja, t_en = TECH_TRIVIA[int(trivia_idx) % len(TECH_TRIVIA)]
+        ja_parts.append("ちなみに、" + t_ja)
+        cand = f"{en_head} {t_en}"
+        if len(cand) <= 138:
+            en_line = cand
+        elif len(en_head) + 20 <= 138:
+            rem = 138 - len(en_head) - 4
+            en_line = f"{en_head} {t_en[:rem].rsplit(' ', 1)[0].rstrip(' ,;:')}" + "..."
+
+    en_line = "".join(c if 32 <= ord(c) < 127 else " " for c in en_line)
+    en_line = " ".join(en_line.split())[:138]
+    return "".join(ja_parts), en_line
+

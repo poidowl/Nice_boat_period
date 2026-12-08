@@ -1793,11 +1793,51 @@ def finish_piece(work, st: dict, result: str) -> None:
     st["next_actor"] = st["piece"]["first"]
 
 
+def show_archive_showcase(work, skip_sig: str = "") -> dict | None:
+    """待ち時間の間つなぎ用に、過去の完成作品を1つ選んでブラウザへ映す（進行中の state.json は触らない）。"""
+    d = coop_dir(work) / "archive"
+    if not d.is_dir():
+        return None
+    files = sorted(d.glob("*.json"), reverse=True)
+    cands: list[dict] = []
+    for p in files[:40]:
+        try:
+            rec = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        code = (rec.get("code") or "").strip()
+        if not code:
+            continue
+        try:
+            chk = cc.check(code)
+        except cc.Reject:
+            continue
+        sig = cc.sig_of(chk.body.rstrip("\n") + "\n")
+        cands.append({
+            "n": rec.get("n") or 0,
+            "theme": (rec.get("theme") or "").strip(),
+            "title_ja": (rec.get("title_ja") or "").strip(),
+            "result": rec.get("result") or "",
+            "body": chk.body,
+            "sig": sig,
+        })
+    if not cands:
+        return None
+    preferred = [c for c in cands if c["result"] == "complete" and c["sig"] != skip_sig]
+    pool = preferred or [c for c in cands if c["sig"] != skip_sig] or cands
+    chosen = random.choice(pool[:12])
+    sig = cc.write_module(work, chosen["body"])
+    if not sig:
+        return None
+    return {"n": chosen["n"], "theme": chosen["theme"], "title_ja": chosen["title_ja"], "sig": sig}
+
+
 def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, on_line=None, timeout: float = 90.0,
-              grace: float = 0.5, streamer=None, self_review: bool | None = None) -> dict:
+              grace: float = 0.5, streamer=None, self_review: bool | None = None, on_timeout=None) -> dict:
     """共同制作を一回。brains = {"maru3": (url, model, gate), "robo": (...)}。
     ゴール決めの回: 最大 GOAL_CALLS 回のやりとり。制作の回: 1サイクル（PC の意見または落ちた行の手直し、続けて Mac の新しいコード）。
-    状態は1サイクルごとに <work>/coop_build/state.json へ。→ stats。"""
+    状態は1サイクルごとに <work>/coop_build/state.json へ。→ stats。
+    on_timeout: 省略可。LLM タイムアウト／接続失敗時に on_timeout(key, task_key, elapsed_sec) を呼ぶ。"""
     import manzai_selfportrait as sp  # 循環を避けるため関数の中で（sp は import 時にこのモジュールを読む）
     ev = events or sp.Events(work)
     use_self_review = (streamer is None) if self_review is None else bool(self_review)
@@ -1853,14 +1893,31 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
             put(ln, card=True)
 
     def ask(key: str, system: str, user: str, tokens: int, route, ask_timeout: float | None = None,
-            stream_lines: int | None = None) -> None:
+            stream_lines: int | None = None, task_key: str = "code") -> None:
         url, model, gate = brains[key]
         stt: dict = {}
         to = timeout if ask_timeout is None else ask_timeout
         ml = COOP_STREAM_LINES if stream_lines is None else stream_lines
-        for line in streamer(url, model, system, user, tokens, to, stt, should_stop, gate,
-                             sp.DRAW_SLOT.get(key), grace, max_lines=ml):
-            route(line)
+        t0 = time.monotonic()
+        got_any = False
+        try:
+            for line in streamer(url, model, system, user, tokens, to, stt, should_stop, gate,
+                                 sp.DRAW_SLOT.get(key), grace, max_lines=ml):
+                got_any = True
+                route(line)
+        except (urllib.error.URLError, OSError, TimeoutError):
+            if on_timeout:
+                try:
+                    on_timeout(key, task_key, time.monotonic() - t0)
+                except Exception:
+                    pass
+            raise
+        elapsed = time.monotonic() - t0
+        if on_timeout and not got_any and not should_stop() and (stt.get("timeout") or elapsed >= to * 0.9):
+            try:
+                on_timeout(key, task_key, elapsed)
+            except Exception:
+                pass
         record_tok_s(st["piece"], key, stt)
         out_toks = (stt.get("timings") or {}).get("predicted_n") or stt.get("tokens") or 0
         mt.record_tokens(work, key, out_toks)
@@ -1927,7 +1984,7 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
 
                 try:
                     ask(reviewer, pc_system(rev_name, coder_name), pc_user(piece, note), PC_TOKENS, route_pc,
-                        ask_timeout=min(timeout, PC_TIMEOUT))
+                        ask_timeout=min(timeout, PC_TIMEOUT), task_key="review")
                 except (urllib.error.URLError, OSError, TimeoutError):
                     pass
                 pc_res = pc_p.result()
@@ -1993,7 +2050,7 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                         mac_stream_cap = min(COOP_STREAM_LINES, turn_budget + 24) if turn_budget < MAC_EDIT_LINES else COOP_STREAM_LINES
                         ask(coder, mac_system(coder_name, rev_name),
                             mac_user(piece, pc_res, mac_note, mem_note, chatter_lines=chatter), MAC_TOKENS, route_mac,
-                            stream_lines=mac_stream_cap)
+                            stream_lines=mac_stream_cap, task_key="code")
                         mac_res = mac_p.result(pc_res["missing"], bool(pc_res["none"] and not empty))
                         if coder == "robo":
                             pc_reply = extract_code_reply(mac_res.get("lines") or [])
@@ -2018,7 +2075,7 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                                         cm.review_user(piece, mac_res["lines"], mac_res.get("mode") or "edit",
                                                        ed["reason"], ed.get("explain") or "", work=work, budget=turn_budget),
                                         MAC_TOKENS, lambda ln, _p=rev_p, _s=rev_shown: route_mac(ln, _p=_p, _shown=_s),
-                                        stream_lines=mac_stream_cap)
+                                        stream_lines=mac_stream_cap, task_key="self_review")
                                     rev_res = rev_p.result(pc_res["missing"], bool(pc_res["none"] and not empty))
                                     if rev_res.get("idea"):
                                         cm.record_idea(work, piece.get("theme") or "", rev_res["idea"], turn=n)
@@ -2147,7 +2204,8 @@ def _goal_take(st: dict, work, ask, put, reset, show_card, should_stop, stats, l
 
             idea_hint = cm.goal_idea_hint(work) if call == 1 else ""
             ask(who, goal_system(who, call, last_piece, last_lines, load, past, seed_hint),
-                goal_user(cur, call, last_lines, load, past, seed_hint, retried, idea_hint=idea_hint), GOAL_TOKENS, route)
+                goal_user(cur, call, last_lines, load, past, seed_hint, retried, idea_hint=idea_hint), GOAL_TOKENS, route,
+                task_key="goal")
             got = parse_goal("\n".join(buf))
             if call == 1 and not retried and goal_too_close(got, past):
                 put("!! too close to a recent title, propose another")

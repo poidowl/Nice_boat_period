@@ -1019,6 +1019,10 @@ class Show:
         self.lines: list[tuple[str, str]] = []  # (key, 日本語) 流した漫才の行（声・本体字幕）
         self.en_lines: list[tuple[str, str]] = []  # (key, English) 同じ順の英語（次の生成の履歴・フラッシュ字幕）
         self.down: set[str] = set()
+        self._wait_since: dict[str, float] = {}
+        self._last_timeout_mc: float = 0.0
+        self._trivia_idx: int = 0
+        self._last_showcase_sig: str = ""
         self.round = 0
         # 自画像ライブコーディング（T-38）: 最初は起動から selfportrait_first 秒後、以後 selfportrait_every 秒ごと
         self._sp_next = time.monotonic() + float(getattr(args, "selfportrait_first", 120.0) or 0.0)
@@ -1255,15 +1259,45 @@ class Show:
     def mark_down(self, k: str) -> None:
         if k not in self.down:
             self.down.add(k)
+            self._wait_since.setdefault(k, time.monotonic())
             self.log("brain_down", who=k)
             if OTHER[k] not in self.down:
                 self.say_mc(mc.standin_start(k, OTHER[k]))
 
     def mark_up(self, k: str) -> None:
+        self.clear_wait(k)
         if k in self.down:
             self.down.discard(k)
             self.log("brain_up", who=k)
             self.say_mc(mc.standin_end(k))
+
+    def clear_wait(self, k: str | None) -> None:
+        if k:
+            self._wait_since.pop(k, None)
+        self._wait_since.pop("all", None)
+
+    def announce_timeout(self, k: str | None, task_key: str, topic: str = "", min_elapsed: float = 0.0,
+                         cooldown: float = 20.0) -> bool:
+        """LLM タイムアウト・応答待ち時に、誰が何待ちか＋経過時間＋過去作ショーケース＋技術小話を司会に言わせる。"""
+        now = time.monotonic()
+        slot = k or "all"
+        if slot not in self._wait_since:
+            self._wait_since[slot] = now - max(0.0, float(min_elapsed))
+        elapsed = max(float(min_elapsed), now - self._wait_since[slot])
+        if self.a.no_mc or (now - self._last_timeout_mc) < cooldown:
+            return False
+        self._last_timeout_mc = now
+        shown = None
+        if cp.coop_on(self.work):
+            shown = cp.show_archive_showcase(self.work, skip_sig=self._last_showcase_sig)
+            if shown and shown.get("sig"):
+                self._last_showcase_sig = shown["sig"]
+        ja, en = mc.timeout_wait(k, task_key, elapsed, trivia_idx=self._trivia_idx, showcase=shown)
+        self._trivia_idx += 1
+        self.log("timeout_mc", who=k or "all", task=task_key, elapsed_s=round(elapsed, 1),
+                 showcase=(shown.get("theme") if shown else ""))
+        self.say_mc(ja, topic, en=en)
+        return True
 
     # -- measurement
     def measure(self) -> dict:
@@ -1398,18 +1432,23 @@ class Show:
         for attempt in range(self.a.retries + 1):
             brain, standin = self.brain_for(k)
             system, user = self.prompt_for(k, role, topic, extra, beep)
+            t_call = time.monotonic()
             try:
                 r = brain.chat(system, user, max_tokens=self.a.max_tokens,
                                temperature=self.a.temperature,
                                presence_penalty=self.a.presence_penalty)
             except LlmError as e:
-                self.log("llm_error", who=k, machine=brain.label, err=str(e)[:120])
+                err_s = str(e)[:120]
+                self.log("llm_error", who=k, machine=brain.label, err=err_s)
+                self.announce_timeout(k, role if role in ("boke", "tsukkomi") else "line",
+                                      topic, min_elapsed=time.monotonic() - t_call)
                 if not standin:
                     self.mark_down(k)
                     if OTHER[k] in self.down:
                         return None
                     continue
                 return None
+            self.clear_wait(k)
             en = guard.clean_en(r["text"], max_chars=140)
             why = None
             if not en:
@@ -2082,7 +2121,10 @@ class Show:
                 for k in self.down:
                     if k in cbr and OTHER[k] not in self.down:
                         cbr[k] = cbr[OTHER[k]]
-                st = cp.play_coop(self.work, subj, cbr, on_line=on_line, should_stop=stop_now)
+                st = cp.play_coop(
+                    self.work, subj, cbr, on_line=on_line, should_stop=stop_now,
+                    on_timeout=lambda kk, tk, el: self.announce_timeout(kk, tk, subj.title_ja or subj.title_en, min_elapsed=el),
+                )
                 self.log("lc_coop", phase=st.get("phase"), result=st.get("result"), theme=st.get("theme"),
                          turns=st.get("turns"), turn=st.get("turn"), rolled_back=st.get("rolled_back"))
             elif subj.kind == "kikaku":
@@ -2234,6 +2276,7 @@ class Show:
                 continue
             if self.down >= set(KEYS):
                 self.log("all_down")
+                self.announce_timeout(None, "reply", cooldown=60.0)
                 self.beat_off()
                 time.sleep(self.a.down_sleep)
                 self.measure()
