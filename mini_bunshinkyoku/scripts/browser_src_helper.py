@@ -63,7 +63,23 @@ NUM_MIN = -1000.0
 NUM_MAX = 1000.0
 
 DEFAULT_MAC_CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+HEADLESS_SHELL_CANDIDATES = (
+    str(Path.home() / ".hermes/tools/chrome-headless-shell/chrome-headless-shell-mac-arm64/chrome-headless-shell"),
+    "/opt/homebrew/bin/chrome-headless-shell",
+    "/usr/local/bin/chrome-headless-shell",
+)
 EX_CONFIG = 78
+
+
+def resolve_default_chrome() -> str:
+    """Prefer standalone chrome-headless-shell so macOS Dock/LaunchServices never confuses it with user Google Chrome.app."""
+    for cand in HEADLESS_SHELL_CANDIDATES:
+        if Path(cand).is_file() and os.access(cand, os.X_OK):
+            return cand
+    found = shutil.which("chrome-headless-shell")
+    if found:
+        return found
+    return DEFAULT_MAC_CHROME
 
 ALLOWED_TOP_KEYS = {"v", "title", "bg", "camera", "objects"}
 ALLOWED_CAM_KEYS = {"x", "y", "z", "lookAt"}
@@ -887,9 +903,10 @@ class CdpSession:
             pkt = self.transport.recv(timeout=0.0)
 
 
-def build_chrome_base_args(profile_dir: Path, disable_gpu: bool) -> list[str]:
+def build_chrome_base_args(profile_dir: Path, disable_gpu: bool, chrome_bin: str = "") -> list[str]:
+    is_headless_shell = "chrome-headless-shell" in Path(chrome_bin).name.lower() if chrome_bin else False
     args = [
-        "--headless=new",
+        "--headless" if is_headless_shell else "--headless=new",
         f"--user-data-dir={profile_dir}",
         "--no-first-run",
         "--no-default-browser-check",
@@ -932,7 +949,7 @@ def launch_chrome_pipe(chrome_bin: str, profile_dir: Path, disable_gpu: bool) ->
         os.close(hi_in_r)
         os.close(hi_out_w)
 
-    cmd = [chrome_bin, "--remote-debugging-pipe", *build_chrome_base_args(profile_dir, disable_gpu), "about:blank"]
+    cmd = [chrome_bin, "--remote-debugging-pipe", *build_chrome_base_args(profile_dir, disable_gpu, chrome_bin), "about:blank"]
     try:
         proc = subprocess.Popen(
             cmd,
@@ -969,7 +986,7 @@ def launch_chrome_loopback_ws(
         chrome_bin,
         "--remote-debugging-address=127.0.0.1",
         "--remote-debugging-port=0",
-        *build_chrome_base_args(profile_dir, disable_gpu),
+        *build_chrome_base_args(profile_dir, disable_gpu, chrome_bin),
         "about:blank",
     ]
     proc = subprocess.Popen(
@@ -1089,7 +1106,7 @@ def run_helper(args: argparse.Namespace) -> int:
         threading.Thread(target=stdin_watchdog, name="stdin-eof-watch", daemon=True).start()
 
     if not args.synthetic_jpeg:
-        chrome_bin = args.chrome or os.environ.get("BROWSER_SRC_CHROME") or DEFAULT_MAC_CHROME
+        chrome_bin = args.chrome or os.environ.get("BROWSER_SRC_CHROME") or resolve_default_chrome()
         if not (Path(chrome_bin).is_file() and os.access(chrome_bin, os.X_OK)):
             log_info(f"Chrome binary not found at {chrome_bin}")
             return EX_CONFIG
