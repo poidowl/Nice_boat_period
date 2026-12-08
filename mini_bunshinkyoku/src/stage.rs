@@ -3236,22 +3236,85 @@ fn cb_plain_rows(speaker: &str, model: &str) -> Vec<CbRow> {
         .collect()
 }
 
-fn draw_arrow_left(buf: &mut [u8], cx: i32, cy: i32, col: [u8; 3]) {
-    // Crisp 14x12 left-pointing arrow pointing toward the live code column
-    for dx in 0..7 {
-        let half = dx;
-        fill_rect(buf, cx - 7 + dx, cy - half, 1, half * 2 + 1, col, 255);
+fn draw_emoji_sprite(buf: &mut [u8], x0: i32, y0: i32, scale: i32, rows: &[&str], cuff: [u8; 3]) {
+    for (ry, row) in rows.iter().enumerate() {
+        for (rx, ch) in row.bytes().enumerate() {
+            let col = match ch {
+                b'O' => [146, 92, 16],  // warm dark outline / finger crease
+                b'Y' => [253, 216, 53], // emoji yellow skin
+                b'H' => [255, 243, 140], // highlight
+                b'S' => [234, 179, 8],  // shading
+                b'C' => cuff,           // sleeve cuff matching coder accent
+                _ => continue,
+            };
+            fill_rect(
+                buf,
+                x0 + rx as i32 * scale,
+                y0 + ry as i32 * scale,
+                scale,
+                scale,
+                col,
+                255,
+            );
+        }
     }
-    fill_rect(buf, cx, cy - 2, 7, 5, col, 255);
 }
 
-fn draw_arrow_up(buf: &mut [u8], cx: i32, cy: i32, col: [u8; 3]) {
-    // Crisp 12x14 up-pointing arrow pointing toward the live browser canvas above
-    for dy in 0..7 {
-        let half = dy;
-        fill_rect(buf, cx - half, cy - 7 + dy, half * 2 + 1, 1, col, 255);
+fn draw_hand_left(buf: &mut [u8], x0: i32, y0: i32, cuff: [u8; 3]) {
+    // 14x12 pixel-art 👈 pointing left at the live code column (drawn at 2x = 28x24)
+    const SPRITE: [&str; 12] = [
+        "......OOOO....",
+        ".....OHHYYO...",
+        ".OOOOOOOOYYO..",
+        "OHHHHHHHYYYYOC",
+        "OYYYYYYYYYYYOC",
+        ".OOOOOOOOSYYOC",
+        ".....OYYOSYYOC",
+        "......OOOSYYOC",
+        ".....OYYOSYYOC",
+        "......OOSSYO..",
+        "......OYYYO...",
+        ".......OOO....",
+    ];
+    draw_emoji_sprite(buf, x0, y0, 2, &SPRITE, cuff);
+}
+
+fn draw_hand_up(buf: &mut [u8], x0: i32, y0: i32, cuff: [u8; 3]) {
+    // 12x14 pixel-art ☝ pointing up at the live browser canvas (drawn at 2x = 24x28)
+    const SPRITE: [&str; 14] = [
+        "....OO......",
+        "...OHYO.....",
+        "...OHYO.....",
+        "...OYYO.....",
+        "...OYYOO....",
+        "...OYYOHO...",
+        ".OOOYYOYOO..",
+        "OHYYYYOYYYO.",
+        "OYYYYYYYYYO.",
+        "OYYYYYYYYSO.",
+        ".OYYYYYYSO..",
+        "..OYYYYSO...",
+        "..OOOOOOO...",
+        "..CCCCCCC...",
+    ];
+    draw_emoji_sprite(buf, x0, y0, 2, &SPRITE, cuff);
+}
+
+fn short_code_by_model(model: &str) -> String {
+    let lo = model.to_ascii_lowercase();
+    if lo.contains("qwen4") {
+        return "Qwen4".to_string();
     }
-    fill_rect(buf, cx - 2, cy, 5, 7, col, 255);
+    if lo.contains("qwen3") {
+        return "Qwen3".to_string();
+    }
+    if lo.contains("inkling") {
+        if lo.contains("mini") {
+            return "Inkling2 Mini".to_string();
+        }
+        return "Inkling2".to_string();
+    }
+    model.split_whitespace().next().unwrap_or(model).chars().take(16).collect()
 }
 
 fn active_coder_model(coder: &str) -> (String, [u8; 3]) {
@@ -3278,10 +3341,10 @@ fn active_coder_model(coder: &str) -> (String, [u8; 3]) {
     };
     let accent = match coder {
         "maru3" => [56, 189, 248], // sky cyan for Mac (Qwen4)
-        "robo" => [52, 211, 153],  // emerald for PC (Inkling-2)
+        "robo" => [52, 211, 153],  // emerald for PC (Inkling2 Mini)
         _ => [251, 191, 36],
     };
-    (model, accent)
+    (short_code_by_model(&model), accent)
 }
 
 fn draw_coop_code_by_banner(buf: &mut [u8], coder: &str) {
@@ -3297,13 +3360,13 @@ fn draw_coop_code_by_banner(buf: &mut [u8], coder: &str) {
     fill_rect(buf, x, y, w, 2, accent, 230);
     fill_rect(buf, x, y + h - 2, w, 2, accent, 140);
 
-    let mid_y = y + h / 2;
-    draw_arrow_left(buf, x + 16, mid_y, accent);
-    draw_arrow_up(buf, x + w - 16, mid_y, accent);
+    draw_hand_left(buf, x + 10, y + (h - 24) / 2, accent);
+    draw_hand_up(buf, x + w - 34, y + (h - 28) / 2, accent);
 
     let label = format!("CODE BY {}", model);
-    let text_x = x + 32;
-    let text_w = (w - 64).max(60);
+    let max_text_w = (w - 92).max(80);
+    let tw = crate::nukumi_outfit::text_width_cjk(&label).min(max_text_w);
+    let text_x = x + 44 + (max_text_w - tw).max(0) / 2;
     crate::nukumi_outfit::draw_ui_text_fit(
         buf,
         WIDTH as i32,
@@ -3312,7 +3375,7 @@ fn draw_coop_code_by_banner(buf: &mut [u8], coder: &str) {
         y + (h - 20) / 2,
         &label,
         [241, 245, 249],
-        text_w,
+        max_text_w,
     );
 }
 
