@@ -1234,6 +1234,8 @@ impl StageWorld {
 
         // Top of the centre column: the current お題 of ライブコンビ漫才コーディング, Japanese over English (P 12/6 9:44).
         draw_coop_topic(buf);
+        // Top of the right column (under JST clock): cumulative LLM output tokens + SwitchBot live power (W).
+        draw_telemetry_bar(buf);
 
         let _ = state;
         let desk_line = desk_line_for(cue.theme);
@@ -2663,6 +2665,215 @@ fn draw_coop_topic(buf: &mut [u8]) {
     fill_rect(buf, x0, COOP_TOPIC_Y, crate::layout::CENTRE_W, COOP_TOPIC_H, [12, 16, 28], 220);
     crate::nukumi_outfit::draw_ui_text_fit(buf, WIDTH as i32, HEIGHT as i32, x0 + 8, COOP_TOPIC_Y + 2, &ja, [237, 242, 247], max_w);
     crate::nukumi_outfit::draw_ui_text_fit(buf, WIDTH as i32, HEIGHT as i32, x0 + 8, COOP_TOPIC_Y + 26, &en, [148, 163, 184], max_w);
+}
+
+/// Top of the right-column telemetry strip (cumulative tokens + SwitchBot live wattage), under the JST clock.
+pub const TELEMETRY_BAR_Y: i32 = HUD_RIGHT_Y;
+const TELEMETRY_POLL_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
+const POWER_STALE_SECS: f64 = 300.0;
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TelemetrySnapshot {
+    pub mac_tokens: u64,
+    pub pc_tokens: u64,
+    pub mac_w: Option<f64>,
+    pub pc_w: Option<f64>,
+    pub m1_w: Option<f64>,
+    pub total_w: Option<f64>,
+}
+
+#[derive(Default)]
+struct TelemetryCache {
+    last_poll: Option<std::time::Instant>,
+    tok_sig: Option<(u64, std::time::SystemTime)>,
+    pwr_sig: Option<(u64, std::time::SystemTime)>,
+    pwr_ts: Option<f64>,
+    snap: TelemetrySnapshot,
+    #[cfg(test)]
+    test_override: Option<TelemetrySnapshot>,
+}
+
+static TELEMETRY_WORK_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+static TELEMETRY_CACHE: std::sync::OnceLock<std::sync::Mutex<TelemetryCache>> = std::sync::OnceLock::new();
+
+pub fn set_telemetry_work_dir(dir: PathBuf) {
+    let _ = TELEMETRY_WORK_DIR.set(dir);
+}
+
+#[cfg(test)]
+pub fn set_telemetry_for_test(snap: Option<TelemetrySnapshot>) {
+    let m = TELEMETRY_CACHE.get_or_init(|| std::sync::Mutex::new(TelemetryCache::default()));
+    if let Ok(mut g) = m.lock() {
+        g.test_override = snap;
+    }
+}
+
+fn json_number_field(raw: &str, key: &str) -> Option<f64> {
+    let needle = format!("\"{key}\"");
+    let pos = raw.find(&needle)?;
+    let rest = raw[pos + needle.len()..].trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start();
+    let end = rest
+        .find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-' || c == '+' || c == 'e' || c == 'E'))
+        .unwrap_or(rest.len());
+    if end == 0 {
+        return None;
+    }
+    let v = rest[..end].parse::<f64>().ok()?;
+    v.is_finite().then_some(v)
+}
+
+fn file_sig(path: &std::path::Path) -> Option<(u64, std::time::SystemTime)> {
+    let md = std::fs::metadata(path).ok()?;
+    Some((md.len(), md.modified().ok()?))
+}
+
+fn epoch_now_secs() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+fn parse_token_totals_json(raw: &str) -> (u64, u64) {
+    let mac = json_number_field(raw, "mac").map(|v| v.max(0.0).round() as u64).unwrap_or(0);
+    let pc = json_number_field(raw, "pc").map(|v| v.max(0.0).round() as u64).unwrap_or(0);
+    (mac, pc)
+}
+
+fn parse_power_watts_json(raw: &str) -> (Option<f64>, Option<f64>, Option<f64>, Option<f64>, Option<f64>) {
+    let ts = json_number_field(raw, "ts");
+    let mac = json_number_field(raw, "mac_w").filter(|&v| v >= 0.0 && v < 10_000.0);
+    let pc = json_number_field(raw, "pc_w").filter(|&v| v >= 0.0 && v < 10_000.0);
+    let m1 = json_number_field(raw, "m1_w").filter(|&v| v >= 0.0 && v < 10_000.0);
+    let total = json_number_field(raw, "total_w").filter(|&v| v >= 0.0 && v < 20_000.0);
+    (ts, mac, pc, m1, total)
+}
+
+fn telemetry_snapshot() -> TelemetrySnapshot {
+    let m = TELEMETRY_CACHE.get_or_init(|| std::sync::Mutex::new(TelemetryCache::default()));
+    let Ok(mut g) = m.lock() else { return TelemetrySnapshot::default() };
+    #[cfg(test)]
+    if let Some(ref ov) = g.test_override {
+        return ov.clone();
+    }
+    let Some(work) = TELEMETRY_WORK_DIR.get() else {
+        return TelemetrySnapshot::default();
+    };
+    let now = std::time::Instant::now();
+    if g.last_poll.is_some_and(|t| now.duration_since(t) < TELEMETRY_POLL_EVERY) {
+        return g.snap.clone();
+    }
+    g.last_poll = Some(now);
+
+    let tok_path = work.join("token_totals.json");
+    let tok_sig = file_sig(&tok_path);
+    if tok_sig != g.tok_sig {
+        g.tok_sig = tok_sig;
+        if let Ok(raw) = std::fs::read_to_string(&tok_path) {
+            let (mac, pc) = parse_token_totals_json(&raw);
+            g.snap.mac_tokens = mac;
+            g.snap.pc_tokens = pc;
+        }
+    }
+
+    let pwr_path = work.join("power_watts.json");
+    let pwr_sig = file_sig(&pwr_path);
+    if pwr_sig != g.pwr_sig {
+        g.pwr_sig = pwr_sig;
+        if let Ok(raw) = std::fs::read_to_string(&pwr_path) {
+            let (ts, mac, pc, m1, total) = parse_power_watts_json(&raw);
+            g.pwr_ts = ts;
+            g.snap.mac_w = mac;
+            g.snap.pc_w = pc;
+            g.snap.m1_w = m1;
+            g.snap.total_w = total;
+        } else {
+            g.pwr_ts = None;
+            g.snap.mac_w = None;
+            g.snap.pc_w = None;
+            g.snap.m1_w = None;
+            g.snap.total_w = None;
+        }
+    }
+    if let Some(ts) = g.pwr_ts {
+        if (epoch_now_secs() - ts).abs() > POWER_STALE_SECS {
+            g.snap.mac_w = None;
+            g.snap.pc_w = None;
+            g.snap.m1_w = None;
+            g.snap.total_w = None;
+        }
+    }
+    g.snap.clone()
+}
+
+pub fn format_token_count(n: u64) -> String {
+    if n < 1_000 {
+        format!("{n}")
+    } else if n < 100_000 {
+        format!("{:.1}k", n as f64 / 1_000.0)
+    } else if n < 1_000_000 {
+        format!("{}k", (n + 500) / 1_000)
+    } else {
+        format!("{:.2}M", n as f64 / 1_000_000.0)
+    }
+}
+
+pub fn telemetry_bar_lines(s: &TelemetrySnapshot) -> (Option<String>, Option<String>) {
+    let tok_line = if s.mac_tokens > 0 || s.pc_tokens > 0 {
+        Some(format!(
+            "TOK  Mac {}  PC {}",
+            format_token_count(s.mac_tokens),
+            format_token_count(s.pc_tokens)
+        ))
+    } else {
+        None
+    };
+
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(w) = s.mac_w {
+        parts.push(format!("Mac {}W", w.round() as u32));
+    }
+    if let Some(w) = s.pc_w {
+        parts.push(format!("PC {}W", w.round() as u32));
+    }
+    if let Some(w) = s.m1_w {
+        parts.push(format!("M1 {}W", w.round() as u32));
+    } else if let Some(w) = s.total_w {
+        parts.push(format!("All {}W", w.round() as u32));
+    }
+    let pwr_line = if parts.is_empty() {
+        None
+    } else {
+        Some(format!("PWR  {}", parts.join("  ")))
+    };
+    (tok_line, pwr_line)
+}
+
+/// Draws the top-right telemetry strip (cumulative output tokens + live SwitchBot wattage) under the JST clock.
+fn draw_telemetry_bar(buf: &mut [u8]) {
+    if crate::selfportrait::is_big_scroll() {
+        return;
+    }
+    let snap = telemetry_snapshot();
+    let (tok_line, pwr_line) = telemetry_bar_lines(&snap);
+    if tok_line.is_none() && pwr_line.is_none() {
+        return;
+    }
+    let x0 = crate::layout::STUDIO_X0;
+    let w = crate::layout::STUDIO_X1 - crate::layout::STUDIO_X0;
+    let max_w = w - 16;
+    let rows = tok_line.is_some() as i32 + pwr_line.is_some() as i32;
+    let h = 4 + rows * 22;
+    fill_rect(buf, x0, TELEMETRY_BAR_Y, w, h, [12, 16, 28], 215);
+    let mut y = TELEMETRY_BAR_Y + 2;
+    if let Some(ref line) = tok_line {
+        crate::nukumi_outfit::draw_ui_text_fit(buf, WIDTH as i32, HEIGHT as i32, x0 + 8, y, line, [224, 242, 254], max_w);
+        y += 22;
+    }
+    if let Some(ref line) = pwr_line {
+        crate::nukumi_outfit::draw_ui_text_fit(buf, WIDTH as i32, HEIGHT as i32, x0 + 8, y, line, [253, 224, 71], max_w);
+    }
 }
 
 fn char_tok_s_text(v: f64) -> Option<String> {
@@ -4787,5 +4998,61 @@ mod layout_p1206_tests {
         }
         assert!(crate::nukumi_outfit::text_width("W_REGISTER") <= max_w);
         assert!(crate::nukumi_outfit::text_width("R_REGISTER") <= max_w);
+    }
+
+    #[test]
+    fn telemetry_bar_formats_parses_and_fits_right_column_top() {
+        assert_eq!(format_token_count(0), "0");
+        assert_eq!(format_token_count(842), "842");
+        assert_eq!(format_token_count(18_240), "18.2k");
+        assert_eq!(format_token_count(182_600), "183k");
+        assert_eq!(format_token_count(1_240_000), "1.24M");
+
+        assert_eq!(parse_token_totals_json(r#"{"mac":18240,"pc":9410,"updated_at_ms":1}"#), (18_240, 9_410));
+        let (ts, mac, pc, m1, total) = parse_power_watts_json(
+            r#"{"ts":1700000000.5,"mac_w":18.4,"pc_w":124.2,"m1_w":9.1,"total_w":151.7}"#,
+        );
+        assert_eq!(ts, Some(1700000000.5));
+        assert_eq!((mac, pc, m1, total), (Some(18.4), Some(124.2), Some(9.1), Some(151.7)));
+
+        let empty = TelemetrySnapshot::default();
+        assert_eq!(telemetry_bar_lines(&empty), (None, None));
+
+        let full = TelemetrySnapshot {
+            mac_tokens: 18_240,
+            pc_tokens: 9_410,
+            mac_w: Some(18.4),
+            pc_w: Some(124.2),
+            m1_w: Some(9.1),
+            total_w: Some(151.7),
+        };
+        let (tok, pwr) = telemetry_bar_lines(&full);
+        assert_eq!(tok.as_deref(), Some("TOK  Mac 18.2k  PC 9.4k"));
+        assert_eq!(pwr.as_deref(), Some("PWR  Mac 18W  PC 124W  M1 9W"));
+
+        let max_w = crate::layout::STUDIO_X1 - crate::layout::STUDIO_X0 - 16;
+        assert!(crate::nukumi_outfit::text_width(tok.as_deref().unwrap()) <= max_w);
+        assert!(crate::nukumi_outfit::text_width(pwr.as_deref().unwrap()) <= max_w);
+        assert!(TELEMETRY_BAR_Y >= crate::m1_meter::CLOCK_Y + crate::m1_meter::CLOCK_H);
+
+        // Smoke-draw into a blank frame and verify pixels land inside the right-column top strip only.
+        set_telemetry_for_test(Some(full));
+        let mut buf = vec![0u8; FRAME_BYTES];
+        draw_telemetry_bar(&mut buf);
+        set_telemetry_for_test(None);
+        let lit_inside = (TELEMETRY_BAR_Y..TELEMETRY_BAR_Y + 48).any(|y| {
+            (crate::layout::STUDIO_X0..crate::layout::STUDIO_X1).any(|x| {
+                let o = ((y as usize) * WIDTH + x as usize) * 3;
+                buf[o] > 0 || buf[o + 1] > 0 || buf[o + 2] > 0
+            })
+        });
+        assert!(lit_inside, "telemetry bar should paint inside top-right strip");
+        let lit_in_clock = (0..crate::m1_meter::CLOCK_Y + crate::m1_meter::CLOCK_H).any(|y| {
+            (crate::layout::STUDIO_X0..crate::layout::STUDIO_X1).any(|x| {
+                let o = ((y as usize) * WIDTH + x as usize) * 3;
+                buf[o] > 0 || buf[o + 1] > 0 || buf[o + 2] > 0
+            })
+        });
+        assert!(!lit_in_clock, "telemetry bar must stay strictly below the JST clock row");
     }
 }

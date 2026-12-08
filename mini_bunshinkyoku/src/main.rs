@@ -2465,6 +2465,7 @@ fn main() {
 
     mini_bunshinkyoku::interview_status::watch(cfg.work_dir.clone());
     mini_bunshinkyoku::stage::set_rust_nukumi_off_file(cfg.work_dir.join("rust_nukumi.off"));
+    mini_bunshinkyoku::stage::set_telemetry_work_dir(cfg.work_dir.clone());
     mini_bunshinkyoku::roles::set_mouth_split_off_file(cfg.work_dir.join("mouth_split.off"));
     mini_bunshinkyoku::avatar::set_off_file(cfg.work_dir.join("avatar.off"));
     mini_bunshinkyoku::layout::set_off_file(cfg.work_dir.join("mc_popup.off"));
