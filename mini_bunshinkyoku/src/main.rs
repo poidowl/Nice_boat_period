@@ -2480,33 +2480,9 @@ fn main() {
             process::exit(1);
         });
 
-    let shelf_dirs = vec![
-        cfg.repo_dir.join("work/shelf"),
-        cfg.repo_dir.join("skits"),
-        cfg.shelf_dir.clone(),
-    ];
-    let mut shelf = match SkitShelf::load_dirs(&shelf_dirs) {
-        Ok(mut sh) => {
-            let seed = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_nanos() as u64)
-                .unwrap_or(0x5eed_cafe);
-            sh.shuffle_with_seed(seed);
-            if let Some(ref hp) = cfg.shelf_history {
-                sh = sh.with_history_file(hp.clone());
-            }
-            eprintln!(
-                "[mini_bunshinkyoku] shelf loaded: {} skits (repo + {})",
-                sh.len(),
-                cfg.shelf_dir.display()
-            );
-            Some(sh)
-        }
-        Err(e) => {
-            eprintln!("[mini_bunshinkyoku] shelf unavailable ({})", e);
-            None
-        }
-    };
+    // Fallback shelf skits are retired: keep the stream on live manzai/coop only (no extra switches).
+    let mut shelf: Option<SkitShelf> = None;
+    eprintln!("[mini_bunshinkyoku] shelf fallback disabled (live manzai/coop only)");
 
     let started = Instant::now();
     let initial_measurements =
@@ -2846,8 +2822,6 @@ fn main() {
                                     pending.push_back((s, r, InputSource::Skit, "shelf", m));
                                 }
                             }
-                        } else if let Ok(sh) = SkitShelf::load_dirs(&shelf_dirs) {
-                            shelf = Some(sh);
                         }
                     }
                 }
