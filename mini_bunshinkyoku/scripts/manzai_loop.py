@@ -82,6 +82,7 @@ import manzai_mc as mc  # noqa: E402
 import manzai_selfportrait as sp  # noqa: E402
 import manzai_telemetry as mt  # noqa: E402
 import manzai_topics as tp  # noqa: E402
+import quark_chronicle as qc  # noqa: E402
 
 KEYS = ("robo", "maru3")
 SPEAKER = mc.CHAR  # 芸名（configure で差し替わる同じ dict）
@@ -496,6 +497,8 @@ class Brain:
             "chat_template_kwargs": {"enable_thinking": False, "reasoning_effort": "off"},
             "reasoning_format": "none",
         }
+        if self.is_quark():
+            body["id_slot"] = qc.FAST_SLOT
         if self.logprobs_ok:
             # 書いた各トークンの確率（意外さ＝ボケ度の材料）。OpenAI 形式と llama.cpp 形式の両方を頼む。
             body.update(logprobs=True, top_logprobs=1, n_probs=1)
@@ -1063,6 +1066,7 @@ class Show:
         self._last_timeout_mc: float = 0.0
         self._trivia_idx: int = 0
         self._last_showcase_sig: str = ""
+        self.chronicle = qc.get_chronicle(self.work)
         self.round = 0
         # 自画像ライブコーディング（T-38）: 最初は起動から selfportrait_first 秒後、以後 selfportrait_every 秒ごと
         self._sp_next = time.monotonic() + float(getattr(args, "selfportrait_first", 120.0) or 0.0)
@@ -1485,6 +1489,12 @@ class Show:
             about = f"Your partner is {partner}.\n{self.board.context_en(k)}\n"
         else:
             about = f"Your partner is {partner}. The topic is 「{topic}」.\n"
+        if k == "maru3" and getattr(self.brains.get("robo"), "is_quark", lambda: False)():
+            about += (
+                "Duo dynamic: You (Mac) have a huge 35B coding brain with only an 8-line short-term memory, "
+                "while PC (Quark) has a tiny 150M brain yet holds a 256K-token photographic memory of the entire livestream "
+                "and keeps digging up your old episodes and past coding mistakes!\n"
+            )
         user = (
             (extra + "\n\n" if extra else "")
             + ident + "\n"
@@ -1520,7 +1530,23 @@ class Show:
             brain, standin = self.brain_for(k)
             is_quark = getattr(brain, "is_quark", lambda: False)()
             if is_quark:
+                self.chronicle.ensure_warmup(brain.url, brain.model, should_stop=self.stop.stopped)
                 system, user = self.prompt_for_quark(k, topic)
+                if attempt == 0 and self.chronicle.should_fire_manzai_callback(user):
+                    snap = cp.snapshot(self.work) if cp.coop_on(self.work) else None
+                    theme_en = ((snap.get("theme") if isinstance(snap, dict) else "") or "").strip() or "live visual art"
+                    cr = self.chronicle.recall_manzai_line(
+                        brain.url, brain.model, theme_en, user,
+                        gate=getattr(brain, "gate", None), timeout=min(brain.timeout, 12.0),
+                    )
+                    if cr:
+                        cb_en = guard.clean_en(cr["text"], max_chars=140)
+                        if cb_en and cb_en not in recent_en and not (self.en_lines and cb_en == self.en_lines[-1][1]):
+                            mt.record_tokens(self.work, brain.key, cr["tokens"])
+                            self.clear_wait(k)
+                            self.log("chronicle_recall", who=k, kind=cr.get("chronicle_kind"),
+                                     chars=cr.get("chronicle_chars"), ttft_ms=cr.get("ttft_ms"), text=cb_en)
+                            return {**cr, "en": cb_en, "brain": brain, "standin": standin, "regen": False, "beep": beep}
             else:
                 system, user = self.prompt_for(k, role, topic, extra, beep)
             t_call = time.monotonic()
@@ -1721,6 +1747,8 @@ class Show:
         self.lines.append((k, r["text"]))
         en_line = r.get("en") or ""
         self.en_lines.append((k, en_line))
+        if en_line and len(self.en_lines) % 5 == 0:
+            self.chronicle.append_dialogue(SPEAKER[k], en_line)
         if k == "maru3" and en_line and cp.coop_on(self.work) and cp.active_coder(self.work) == "robo":
             cp.write_mac_chatter(self.work, en_line)
         return True
@@ -1994,6 +2022,7 @@ class Show:
                 subj = d.get("subject")
                 retro = (getattr(subj, "outcome", None) or {}).get("retro") if subj is not None else None
                 if isinstance(retro, dict) and retro.get("theme"):
+                    self.chronicle.sync_retrospectives()
                     rsns = ", ".join(retro.get("fumble_reasons") or []) or "none"
                     ideas = " / ".join(retro.get("ideas") or []) or "none"
                     cue = (f"Post-mortem on '{retro['theme']}': {retro.get('turns', 0)} turns, "
@@ -2097,6 +2126,7 @@ class Show:
         if comments:
             self.log("inject", comments=comments)
             for c in comments:
+                self.chronicle.append_viewer(c)
                 self.say_mc(mc.comment_read(c), topic, kind="llm")
             extra = lambda kk, _sc=solo_ctx: (mc.mc_context(self.meas, comments, kk, None) + ("\n" + _sc if _sc else ""))  # noqa: E731
         elif solo_ctx:
@@ -2286,6 +2316,7 @@ class Show:
         if comments:
             self.log("inject", comments=comments)
             for c in comments:
+                self.chronicle.append_viewer(c)
                 self.say_mc(mc.comment_read(c), topic, kind="llm")
         if comments or viewer_topic:
             extra = lambda kk: mc.mc_context(self.meas, comments, kk, viewer_topic)  # noqa: E731

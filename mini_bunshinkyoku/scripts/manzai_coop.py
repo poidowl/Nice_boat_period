@@ -2104,6 +2104,16 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
 
                         mac_note = cv.visual_hint(work, piece)
                         mem_note = cm.prompt_block(work)
+                        if is_tiny_model(robo_model) and isinstance(robo_entry, (tuple, list)) and len(robo_entry) >= 2:
+                            import quark_chronicle as qc
+                            recalled = qc.get_chronicle(work).recall_coop_idea(
+                                str(robo_entry[0]), robo_model, piece.get("theme") or "",
+                            )
+                            if recalled:
+                                put("# PC 256K-MEM: " + recalled)
+                                mem_note = (mem_note + "\n" if mem_note else "") + (
+                                    "--- PC's 256K-Memory Remix Idea Summoned from Earlier Stream ---\n- " + recalled
+                                )
                         chatter = read_mac_chatter(work) if coder == "robo" else []
                         turn_budget = turn_edit_budget(piece.get("turn") or 0)
                         mac_stream_cap = min(COOP_STREAM_LINES, turn_budget + 24) if turn_budget < MAC_EDIT_LINES else COOP_STREAM_LINES
