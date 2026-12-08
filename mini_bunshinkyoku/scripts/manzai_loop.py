@@ -83,6 +83,7 @@ import manzai_selfportrait as sp  # noqa: E402
 import manzai_telemetry as mt  # noqa: E402
 import manzai_topics as tp  # noqa: E402
 import quark_chronicle as qc  # noqa: E402
+import simmer_governor as sg  # noqa: E402
 
 KEYS = ("robo", "maru3")
 SPEAKER = mc.CHAR  # 芸名（configure で差し替わる同じ dict）
@@ -482,8 +483,10 @@ class Brain:
         return min(default_max_tokens, INKLING_MAX_TOKENS) if self.is_inkling() else default_max_tokens
 
     def chat(self, system: str, user: str, max_tokens: int = 80, temperature: float = 0.8,
-             presence_penalty: float = 0.3, timeout: float | None = None) -> dict:
-        body = {
+             presence_penalty: float = 0.3, timeout: float | None = None,
+             *, enable_thinking: bool = False, reasoning_effort: str | None = None,
+             id_slot: int | None = None) -> dict:
+        body: dict = {
             "model": self.model,
             "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
             "max_tokens": max_tokens,
@@ -493,11 +496,20 @@ class Brain:
             "presence_penalty": presence_penalty,
             "stream": True,
             "stream_options": {"include_usage": True},
-            # 推論（考える）はオフ。Qwen 系テンプレの両方の書き方を渡す（知らないキーは無視される）。
-            "chat_template_kwargs": {"enable_thinking": False, "reasoning_effort": "off"},
-            "reasoning_format": "none",
         }
-        if self.is_quark():
+        if enable_thinking:
+            if self.is_quark():
+                body["chat_template_kwargs"] = {"enable_thinking": True}
+            else:
+                eff = reasoning_effort if reasoning_effort in ("low", "high", "xhigh") else "low"
+                body["chat_template_kwargs"] = {"enable_thinking": True, "reasoning_effort": eff}
+        else:
+            # 推論（考える）はオフ。Qwen 系テンプレの両方の書き方を渡す（知らないキーは無視される）。
+            body["chat_template_kwargs"] = {"enable_thinking": False, "reasoning_effort": "off"}
+            body["reasoning_format"] = "none"
+        if id_slot is not None:
+            body["id_slot"] = id_slot
+        elif self.is_quark():
             body["id_slot"] = qc.FAST_SLOT
         if self.logprobs_ok:
             # 書いた各トークンの確率（意外さ＝ボケ度の材料）。OpenAI 形式と llama.cpp 形式の両方を頼む。
@@ -523,6 +535,7 @@ class Brain:
         t_first = None
         chunks = 0
         text = []
+        thought = []
         usage_tokens = None
         timings = {}
         lps: list[float] = []
@@ -549,7 +562,14 @@ class Brain:
                         usage_tokens = int(u["completion_tokens"])
                     lps.extend(_logprobs_of(obj))
                     for ch in obj.get("choices") or []:
-                        piece = (ch.get("delta") or {}).get("content") or ""
+                        delta = ch.get("delta") or {}
+                        r_piece = delta.get("reasoning_content") or ""
+                        if r_piece:
+                            if t_first is None:
+                                t_first = time.monotonic()
+                            chunks += 1
+                            thought.append(r_piece)
+                        piece = delta.get("content") or ""
                         if piece:
                             if t_first is None:
                                 t_first = time.monotonic()
@@ -562,16 +582,18 @@ class Brain:
         except (urllib.error.URLError, OSError, ValueError) as e:
             raise LlmError(str(e)) from e
         t_end = time.monotonic()
-        if t_first is None:
-            raise LlmError("no content")
         toks = usage_tokens or chunks
-        mt.record_tokens(self.work, self.key, toks)
+        if toks > 0:
+            mt.record_tokens(self.work, self.key, toks)
+        if t_first is None or not text:
+            raise LlmError("no content")
         gen_after_first = t_end - t_first
         wall_tps = (toks - 1) / gen_after_first if toks > 1 and gen_after_first > 0.05 else None
         tps, src = tok_s_from(timings, wall_tps)
         out = {
             # Qwen4 は推論オフでも空の <think></think> を頭に付けてくる。M1 の数字チェックが「埋め忘れ」と見て落とすので、ここで剥がす
             "text": strip_think("".join(text)),
+            "thought": "".join(thought),
             "ttft_ms": int((t_first - t0) * 1000),
             "gen_ms": int((t_end - t0) * 1000),
             "tokens": toks,
@@ -1067,6 +1089,7 @@ class Show:
         self._trivia_idx: int = 0
         self._last_showcase_sig: str = ""
         self.chronicle = qc.get_chronicle(self.work)
+        self.simmer = sg.SimmerGovernor(self.work)
         self.round = 0
         # 自画像ライブコーディング（T-38）: 最初は起動から selfportrait_first 秒後、以後 selfportrait_every 秒ごと
         self._sp_next = time.monotonic() + float(getattr(args, "selfportrait_first", 120.0) or 0.0)
@@ -1304,6 +1327,9 @@ class Show:
         if k not in self.down:
             self.down.add(k)
             self._wait_since.setdefault(k, time.monotonic())
+            prev_lvl, new_lvl, rsn = self.simmer.reset_to_zero("brain_down")
+            if prev_lvl != new_lvl:
+                self.log("simmer", prev=prev_lvl, level=new_lvl, label=self.simmer.label(), reason=rsn)
             self.log("brain_down", who=k)
             if OTHER[k] not in self.down:
                 self.say_mc(mc.standin_start(k, OTHER[k]))
@@ -1521,6 +1547,48 @@ class Show:
         user = last_partner or f"Look at this live canvas of {theme_en} I am building right now!"
         return system, user
 
+    def _call_brain_chat(self, brain, system: str, user: str, *, max_tokens: int,
+                         temperature: float, presence_penalty: float,
+                         enable_thinking: bool = False, reasoning_effort: str | None = None,
+                         id_slot: int | None = None) -> dict:
+        if isinstance(brain, Brain):
+            return brain.chat(
+                system, user, max_tokens=max_tokens, temperature=temperature,
+                presence_penalty=presence_penalty, enable_thinking=enable_thinking,
+                reasoning_effort=reasoning_effort, id_slot=id_slot,
+            )
+        return brain.chat(system, user, max_tokens=max_tokens, temperature=temperature,
+                          presence_penalty=presence_penalty)
+
+    def _pick_best_quark_candidate(self, valid: list[tuple[dict, str]], partner_line: str,
+                                   mac_judge: bool) -> tuple[dict, str]:
+        if len(valid) <= 1:
+            return valid[0]
+        if mac_judge and "maru3" in self.brains and "maru3" not in self.down:
+            opts = "\n".join(f"{i}. {en}" for i, (_, en) in enumerate(valid, 1))
+            q = f"Mac said: \"{partner_line}\"\nCandidates:\n{opts}\nBest funny comeback number (1-{len(valid)}):"
+            try:
+                jr = self._call_brain_chat(
+                    self.brains["maru3"],
+                    "You are a manzai comedy director. Pick the funniest, most distinct comeback number. Reply with ONLY one digit.",
+                    q, max_tokens=8, temperature=0.1, presence_penalty=0.0,
+                )
+                m = re.search(r"[1-9]", jr.get("text") or "")
+                if m:
+                    idx = int(m.group(0)) - 1
+                    if 0 <= idx < len(valid):
+                        return valid[idx]
+            except Exception:
+                pass
+        p_words = set(re.findall(r"[a-z0-9]+", (partner_line or "").lower()))
+        def _score(item: tuple[dict, str]) -> float:
+            en = item[1]
+            c_words = set(re.findall(r"[a-z0-9]+", en.lower()))
+            novel = len(c_words - p_words) / max(1, len(c_words))
+            len_bonus = 1.0 if 22 <= len(en) <= 95 else 0.4
+            return novel + 0.3 * len_bonus
+        return max(valid, key=_score)
+
     def gen_line(self, k: str, role: str | None, topic: str, extra="") -> dict | None:
         """英語で生成→掃除。最大 retries 回やり直し。ダメなら None。関西弁への訳しは air_llm でする。"""
         recent_en = [t for _, t in self.en_lines]
@@ -1529,9 +1597,12 @@ class Show:
         for attempt in range(self.a.retries + 1):
             brain, standin = self.brain_for(k)
             is_quark = getattr(brain, "is_quark", lambda: False)()
+            plan = self.simmer.plan_for(k, is_quark=is_quark, attempt=attempt)
             if is_quark:
                 self.chronicle.ensure_warmup(brain.url, brain.model, should_stop=self.stop.stopped)
                 system, user = self.prompt_for_quark(k, topic)
+                if plan["think"]:
+                    system += " Think in 1 short sentence first."
                 if attempt == 0 and self.chronicle.should_fire_manzai_callback(user):
                     snap = cp.snapshot(self.work) if cp.coop_on(self.work) else None
                     theme_en = ((snap.get("theme") if isinstance(snap, dict) else "") or "").strip() or "live visual art"
@@ -1546,22 +1617,49 @@ class Show:
                             self.clear_wait(k)
                             self.log("chronicle_recall", who=k, kind=cr.get("chronicle_kind"),
                                      chars=cr.get("chronicle_chars"), ttft_ms=cr.get("ttft_ms"), text=cb_en)
-                            return {**cr, "en": cb_en, "brain": brain, "standin": standin, "regen": False, "beep": beep}
+                            return {**cr, "en": cb_en, "brain": brain, "standin": standin,
+                                    "regen": False, "beep": beep, "simmer_level": plan["level"]}
             else:
                 system, user = self.prompt_for(k, role, topic, extra, beep)
             t_call = time.monotonic()
             toks_fn = getattr(brain, "line_max_tokens", None)
             temp_fn = getattr(brain, "line_temperature", None)
-            call_toks = toks_fn(self.a.max_tokens) if callable(toks_fn) else self.a.max_tokens
+            base_toks = toks_fn(self.a.max_tokens) if callable(toks_fn) else self.a.max_tokens
+            call_toks = max(base_toks, plan["max_tokens"]) if plan["think"] else base_toks
             call_temp = temp_fn(self.a.temperature) if callable(temp_fn) else self.a.temperature
             call_pp = self.a.presence_penalty
             if is_quark:
                 call_temp = min(0.95, max(call_temp, 0.75) + 0.08 * attempt)
                 call_pp = max(call_pp, 0.6)
+
+            # PC 中火・強火: 空きスロット (0, 2, 3) を使って複数ボケ候補を出し、ベスト1本を選抜（slot 1 は256K記憶用に温存）
+            n_cands = plan["candidates"] if is_quark else 1
+            quark_slots = (0, 2, 3)
+            valid_cands: list[tuple[dict, str]] = []
+            last_raw_r: dict | None = None
+            had_think_empty = False
             try:
-                r = brain.chat(system, user, max_tokens=call_toks,
-                               temperature=call_temp,
-                               presence_penalty=call_pp)
+                for ci in range(n_cands):
+                    c_temp = min(0.95, call_temp + 0.07 * ci)
+                    c_slot = quark_slots[ci % len(quark_slots)] if is_quark else None
+                    try:
+                        cr = self._call_brain_chat(
+                            brain, system, user, max_tokens=call_toks, temperature=c_temp,
+                            presence_penalty=call_pp, enable_thinking=plan["think"],
+                            reasoning_effort=plan["effort"], id_slot=c_slot,
+                        )
+                    except LlmError as inner_e:
+                        if plan["think"] and "no content" in str(inner_e):
+                            had_think_empty = True
+                            continue
+                        if valid_cands:
+                            break
+                        raise
+                    last_raw_r = cr
+                    cand_en = guard.clean_en(cr["text"], max_chars=140)
+                    if cand_en and cand_en not in recent_en and not (self.en_lines and cand_en == self.en_lines[-1][1]):
+                        if not any(cand_en == prev_c for _, prev_c in valid_cands):
+                            valid_cands.append((cr, cand_en))
             except LlmError as e:
                 err_s = str(e)[:120]
                 self.log("llm_error", who=k, machine=brain.label, err=err_s)
@@ -1573,18 +1671,23 @@ class Show:
                         return None
                     continue
                 return None
+
             self.clear_wait(k)
-            en = guard.clean_en(r["text"], max_chars=140)
-            why = None
-            if not en:
-                why = "en_empty"
-            elif en in recent_en or (self.en_lines and en == self.en_lines[-1][1]):
-                why = "repeat"
-            if why:
-                self.log("reject", who=k, why=why, text=en or r["text"][:80], attempt=attempt)
+            if valid_cands:
+                chosen_r, chosen_en = self._pick_best_quark_candidate(valid_cands, user, plan["mac_judge"])
+                return {**chosen_r, "en": chosen_en, "brain": brain, "standin": standin,
+                        "regen": regen, "beep": beep, "simmer_level": plan["level"],
+                        "simmer_cands": len(valid_cands)}
+            if had_think_empty and last_raw_r is None:
+                self.log("reject", who=k, why="think_budget_exhausted", text="", attempt=attempt)
                 regen = True
                 continue
-            return {**r, "en": en, "brain": brain, "standin": standin, "regen": regen, "beep": beep}
+            r = last_raw_r or {"text": ""}
+            en = guard.clean_en(r["text"], max_chars=140)
+            why = "repeat" if en else "en_empty"
+            self.log("reject", who=k, why=why, text=en or r["text"][:80], attempt=attempt)
+            regen = True
+            continue
         return None
 
     def gen_with_filler(self, k: str, role: str | None, topic: str, extra="") -> dict | None:
@@ -1690,10 +1793,24 @@ class Show:
             ja, mapped = self._ja_pack(r["en"], k, prev_en, r.get("beep"))
             ja_box["ja"] = ja
             ja_box["en_beep"] = mapped
+            ja_box["done_at"] = time.monotonic()
+        self.expire_stale_seqs()
+        # 既に返事が来ている完了済み seq を先に掃除して、純粋な未放送キュー残数を測る
+        poll_fn = getattr(self.spool, "poll_acks", None)
+        if callable(poll_fn):
+            poll_fn()
+        self.last_seq = [s for s in self.last_seq if not self._terminal(s)]
+        q_before_pace = len(self.last_seq)
+        t_pace_start = time.monotonic()
         ja_th = threading.Thread(target=_pack, daemon=True)
         ja_th.start()
         self._pace()
         ja_th.join(self.a.en_timeout + 1.0)
+        t_ready = max(t_pace_start, float(ja_box.get("done_at") or t_pace_start))
+        idle_wait_ms = max(0, int((time.monotonic() - t_ready) * 1000))
+        sim = self.simmer.observe_turn(idle_wait_ms, q_before_pace, self.a.ahead)
+        if sim["changed"]:
+            self.log("simmer", **sim)
         text, why = self._accept_ja(k, ja_box.get("ja", ""))
         en_beep = ja_box.get("en_beep", "") or ""
         if text is None:
@@ -1743,7 +1860,8 @@ class Show:
         st["seqs"].append(seq)
         self.log("line", seq=seq, who=k, machine=brain.label, standin=r["standin"], text=r["text"],
                  en=r.get("en", ""), en_beep=r.get("en_beep", ""), ttft_ms=r["ttft_ms"], gen_ms=r["gen_ms"], tok_s=r["tok_s"],
-                 tok_s_src=r.get("tok_s_src", ""), surprise=r.get("surprise"), regen=r.get("regen", False), **vo)
+                 tok_s_src=r.get("tok_s_src", ""), surprise=r.get("surprise"), regen=r.get("regen", False),
+                 simmer=r.get("simmer_level", 0), **vo)
         self.lines.append((k, r["text"]))
         en_line = r.get("en") or ""
         self.en_lines.append((k, en_line))
