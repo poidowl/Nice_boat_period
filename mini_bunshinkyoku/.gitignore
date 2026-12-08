@@ -23,3 +23,6 @@ work/*.tmp
 work/mimi_spool/
 work/shelf/kobo_*.txt
 *service_account*.json
+*switchbot*.env
+work/token_totals.json
+work/power_watts.json

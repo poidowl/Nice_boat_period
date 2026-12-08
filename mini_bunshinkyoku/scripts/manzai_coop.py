@@ -51,6 +51,7 @@ from pathlib import Path
 import coop_code as cc
 import coop_memory as cm
 import coop_visual as cv
+import manzai_telemetry as mt
 
 WHO = {"maru3": "Mac", "robo": "PC"}
 PARTNER = {"maru3": "robo", "robo": "maru3"}
@@ -1861,6 +1862,8 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                              sp.DRAW_SLOT.get(key), grace, max_lines=ml):
             route(line)
         record_tok_s(st["piece"], key, stt)
+        out_toks = (stt.get("timings") or {}).get("predicted_n") or stt.get("tokens") or 0
+        mt.record_tokens(work, key, out_toks)
 
     cur_coder = piece_coder(st["piece"]) if st.get("phase") == "build" else ""
     ev.put(t="start", who=WHO[start_key], seg=seg, vb=f"{subj.viewbox[0]} {subj.viewbox[1]}", subject=subj.header_en,

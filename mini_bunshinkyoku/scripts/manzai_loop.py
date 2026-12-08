@@ -80,6 +80,7 @@ import manzai_comments as cm  # noqa: E402
 import manzai_guard as guard  # noqa: E402
 import manzai_mc as mc  # noqa: E402
 import manzai_selfportrait as sp  # noqa: E402
+import manzai_telemetry as mt  # noqa: E402
 import manzai_topics as tp  # noqa: E402
 
 KEYS = ("robo", "maru3")
@@ -443,10 +444,11 @@ class Brain:
     """llama.cpp の OpenAI 互換エンドポイント1台。ストリーミングで TTFT を測る。"""
 
     def __init__(self, key: str, url: str, model: str, label: str, timeout: float = 15.0,
-                 cb_model: str = "", cb_spec: str = ""):
+                 cb_model: str = "", cb_spec: str = "", work: Path | None = None):
         self.key, self.url, self.model, self.label, self.timeout = key, url.rstrip("/"), model, label, timeout
         # C.B.（クレジット）に出す表示用: 1行目＝モデル名(量子化込み)、2行目＝マシンの構成
         self.cb_model, self.cb_spec = cb_model, cb_spec
+        self.work = Path(work) if work is not None else None
         self.logprobs_ok = True  # 断られたら以後は頼まない（意外さなしで続ける）
         # 自画像（T-38）は同じモデルで漫才と並んで描く。漫才の呼び出し中は gate が使用中になり、絵は即座に止まる
         self.gate = sp.BrainGate()
@@ -534,6 +536,7 @@ class Brain:
         if t_first is None:
             raise LlmError("no content")
         toks = usage_tokens or chunks
+        mt.record_tokens(self.work, self.key, toks)
         gen_after_first = t_end - t_first
         wall_tps = (toks - 1) / gen_after_first if toks > 1 and gen_after_first > 0.05 else None
         tps, src = tok_s_from(timings, wall_tps)
@@ -594,6 +597,8 @@ class Brain:
             with self.gate.manzai(), urllib.request.urlopen(req, timeout=timeout) as r:
                 obj = json.loads(r.read().decode("utf-8", "replace"))
             raw = obj["choices"][0]["message"]["content"] or ""
+            tr_toks = (obj.get("usage") or {}).get("completion_tokens") or (max(1, len(raw) // 2) if raw else 0)
+            mt.record_tokens(self.work, self.key, tr_toks)
         except (urllib.error.URLError, OSError, ValueError, KeyError, IndexError, TypeError):
             return ""
         ja, mapped = split_enword(strip_think(raw))
@@ -1005,9 +1010,9 @@ class Show:
         self.work = Path(args.work)
         self.brains = brains or {
             "robo": Brain("robo", args.robo_url, args.robo_model, "PC", args.timeout,
-                          args.robo_cb_model, args.robo_spec),
+                          args.robo_cb_model, args.robo_spec, work=self.work),
             "maru3": Brain("maru3", args.maru3_url, args.maru3_model, "Mac", args.timeout,
-                           args.maru3_cb_model, args.maru3_spec),
+                           args.maru3_cb_model, args.maru3_spec, work=self.work),
         }
         self.spool = spool or Spool(self.work)
         self.stop = Stopper(self.work)
@@ -2389,10 +2394,14 @@ def main(argv=None) -> int:
             if lab:
                 setattr(a, key, lab)
     show = Show(a)
+    power_stop = threading.Event()
+    mt.start_power_poller(work, power_stop)
     try:
         show.run(a.rounds)
     except KeyboardInterrupt:
         show.stop.flag = True
+    finally:
+        power_stop.set()
     return 0
 
 
