@@ -1331,15 +1331,18 @@ class Show:
 
     # -- measurement
     def measure(self) -> dict:
-        pc_coding = cp.coop_on(self.work) and cp.active_coder(self.work) == "robo"
         meas = {}
         for k in KEYS:
-            if k == "robo" and pc_coding:
-                # PC 単独コーディング中は単一スロット（Strata 等）が推論で埋まるため、プローブで誤ダウン判定しない
+            b = self.brains[k]
+            gate = getattr(b, "gate", None)
+            drawing_busy = getattr(gate, "drawing_busy", lambda: False)()
+            if k not in self.down and drawing_busy:
+                # コーディング・お題相談の推論実行中は単一スロット（Strata 等）の誤ダウン判定を避ける。
+                # ただし既に down 中の台は必ずプローブして復帰させる（デッドロック防止）。
                 if k in self.meas:
                     meas[k] = self.meas[k]
                 continue
-            m = self.brains[k].probe()
+            m = b.probe()
             meas[k] = m
             (self.mark_up if m.get("ok") else self.mark_down)(k)
         self.meas = meas
@@ -1988,7 +1991,8 @@ class Show:
 
     def lc_turn(self, i: int, boke: str, tsk: str) -> tuple[str, str]:
         """実況のターン: 描いている側が偶数番、見ている相方が奇数番。PC 専念コーディング中は Mac 単独しゃべくり。"""
-        if cp.coop_on(self.work) and cp.active_coder(self.work) == "robo" and "maru3" not in self.down:
+        if (cp.coop_on(self.work) and cp.active_coder(self.work) == "robo"
+                and "robo" not in self.down and "maru3" not in self.down):
             return "maru3", "watcher"
         d = self.board.drawer()
         if d is None:
@@ -2040,7 +2044,7 @@ class Show:
             self.say_mc(LC_INTRO, topic)
         self.round_voice(topic)
         extra = ""
-        solo_ctx = cp.active_pc_coding_context(self.work) if cp.coop_on(self.work) else ""
+        solo_ctx = cp.active_pc_coding_context(self.work) if (cp.coop_on(self.work) and "robo" not in self.down) else ""
         if comments:
             self.log("inject", comments=comments)
             for c in comments:

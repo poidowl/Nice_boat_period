@@ -17,7 +17,7 @@ import json
 import os
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -197,6 +197,7 @@ class BrainGate:
     def __init__(self, grace: float = 1.5):
         self._cv = threading.Condition()
         self._active = 0
+        self._drawing = 0
         self._last_exit = 0.0
         self.grace = grace
 
@@ -213,8 +214,21 @@ class BrainGate:
                 self._last_exit = time.monotonic()
                 self._cv.notify_all()
 
+    @contextmanager
+    def drawing(self):
+        with self._cv:
+            self._drawing += 1
+        try:
+            yield
+        finally:
+            with self._cv:
+                self._drawing -= 1
+
     def busy(self) -> bool:
         return self._active > 0
+
+    def drawing_busy(self) -> bool:
+        return self._drawing > 0
 
     def idle_for(self) -> float:
         return float("inf") if self._last_exit == 0.0 else time.monotonic() - self._last_exit
@@ -361,6 +375,16 @@ def _stream_chat_completions(url: str, model: str, system: str, user: str, max_t
 def stream_yielding(url: str, model: str, system: str, user: str, max_tokens: int, timeout: float, stats: dict,
                     should_stop=lambda: False, gate: BrainGate | None = None, slot: int | None = None,
                     grace: float = 1.5, max_lines: int | None = None):
+    with (gate.drawing() if gate is not None else nullcontext()):
+        yield from _stream_yielding_inner(
+            url, model, system, user, max_tokens, timeout, stats,
+            should_stop=should_stop, gate=gate, slot=slot, grace=grace, max_lines=max_lines,
+        )
+
+
+def _stream_yielding_inner(url: str, model: str, system: str, user: str, max_tokens: int, timeout: float, stats: dict,
+                           should_stop=lambda: False, gate: BrainGate | None = None, slot: int | None = None,
+                           grace: float = 1.5, max_lines: int | None = None):
     """書き終わった行を順に返す。漫才がそのモデルを使い始めたら即座に接続を切って待ち、
     空いたら続き（それまでの出力をプロンプトの後ろに付けて）から書かせる。
 
