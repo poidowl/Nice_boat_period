@@ -1299,6 +1299,76 @@ class PastTitles(Env, unittest.TestCase):
         ev = "\n".join(e.get("text", "") for e in events(self.work) if e.get("t") == "line")
         self.assertIn("too close to a recent title", ev)
 
+    def test_timeout_wait_announces_who_task_elapsed_showcase_and_trivia(self):
+        import manzai_mc as mc
+        ja, en = mc.timeout_wait(
+            "robo", "code", 135.0, trivia_idx=0,
+            showcase={"n": 3, "theme": "Glowing Swarms", "title_ja": "光の群れ"},
+        )
+        self.assertIn("PC", ja)
+        self.assertIn("コードの執筆", ja)
+        self.assertIn("2分", ja)
+        self.assertIn("光の群れ", ja)
+        self.assertIn("OBS", ja)
+        self.assertTrue(all(32 <= ord(c) < 127 for c in en), en)
+        self.assertLessEqual(len(en), 140)
+        self.assertIn("PC", en)
+        self.assertIn("2 min", en)
+
+        ja_short, en_short = mc.timeout_wait(None, "reply", 25.0, trivia_idx=1)
+        self.assertIn("MacとPC", ja_short)
+        self.assertIn("25秒", ja_short)
+        self.assertIn("tokiko", ja_short)
+        self.assertIn("25s", en_short)
+
+    def test_show_archive_showcase_cycles_past_works_without_touching_state(self):
+        d = C.coop_dir(self.work) / "archive"
+        d.mkdir(parents=True, exist_ok=True)
+        code1 = "const st = STAGE.canvas2d();\nreturn function update(t, dt) { STAGE.clear(0x112233); };"
+        code2 = "const st = STAGE.canvas2d();\nreturn function update(t, dt) { STAGE.clear(0x445566); };"
+        (d / "001-a.json").write_text(json.dumps({"n": 1, "result": "complete", "theme": "Alpha", "title_ja": "作品A", "code": code1}), encoding="utf-8")
+        (d / "002-b.json").write_text(json.dumps({"n": 2, "result": "complete", "theme": "Beta", "title_ja": "作品B", "code": code2}), encoding="utf-8")
+        st0 = C.new_state()
+        C.save_state(self.work, st0)
+
+        first = C.show_archive_showcase(self.work)
+        self.assertIsNotNone(first)
+        self.assertIn(first["theme"], ("Alpha", "Beta"))
+        self.assertTrue(cc.module_path(self.work).is_file())
+
+        second = C.show_archive_showcase(self.work, skip_sig=first["sig"])
+        self.assertIsNotNone(second)
+        self.assertNotEqual(second["sig"], first["sig"])
+        # Running state.json was not mutated
+        self.assertEqual(C.load_state(self.work)["phase"], st0["phase"])
+
+    def test_play_coop_invokes_on_timeout_when_streamer_times_out(self):
+        st = C.new_state()
+        st["phase"] = "build"
+        st["piece"]["theme"] = "Neon"
+        st["piece"]["goal"] = "Neon scene"
+        st["piece"]["done_when"] = "glows"
+        st["piece"]["coder"] = "maru3"
+        C.save_state(self.work, st)
+        seen = []
+
+        def boom_stream(url, model, system, user, tokens, to, stt, should_stop, gate, slot, grace, max_lines=120):
+            if len(seen) == 0:
+                raise TimeoutError("timed out")
+            yield "COMMENT: ok"
+            yield "AGREE: NO"
+
+        C.play_coop(
+            self.work,
+            sp.Subject.coop("robo", C.snapshot(self.work)),
+            BRAINS,
+            streamer=boom_stream,
+            self_review=False,
+            on_timeout=lambda k, tk, el: seen.append((k, tk, el)),
+        )
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0][0], "robo")
+        self.assertEqual(seen[0][1], "review")
 
 
 if __name__ == "__main__":
