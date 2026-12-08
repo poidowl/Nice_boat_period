@@ -1,6 +1,6 @@
 //! On-air HUD for the M1 Mac mini that runs the broadcast.
 //!
-//! * **M1 meter** (right column, y 570..682, over ぬくみ's lower torso and hands): memory pressure, free memory, CPU, swap and the
+//! * **M1 meter** (right column, y 580..692, over ぬくみ's lower torso and hands): memory pressure, free memory, CPU, swap and the
 //!   render time of the last frames. Right-aligned with the JST clock. It overlaps the host
 //!   character but stays below the face and mouth (face ends around y 430). A background thread
 //!   samples macOS every few seconds with cheap read-only commands (`sysctl`,
@@ -384,7 +384,7 @@ pub fn paint_clock(buf: &mut [u8], t: &JstTime) -> (i32, i32, i32, i32) {
 pub const METER_W: i32 = 400;
 /// Right-aligned with [`CLOCK_RIGHT`], over ぬくみ (box x 851..1271) but clear of the face.
 pub const METER_X: i32 = CLOCK_RIGHT - METER_W; // 870
-pub const METER_Y: i32 = 570;
+pub const METER_Y: i32 = 580;
 pub const METER_H: i32 = 112;
 
 const GREEN: [u8; 3] = [34, 197, 94];

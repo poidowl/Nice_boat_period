@@ -1294,25 +1294,34 @@ impl StageWorld {
         let ttfts = CHAR_TTFT_MS.lock().map(|g| *g).unwrap_or([0.0; 2]);
         let (mac_model, pc_model) = cb_models();
         let width = crate::nukumi_outfit::text_width_cjk;
-        // (who, centre x, model, model x, spec, tok/s, ttft_ms, extent x0..x1)
-        let mut caps: Vec<(Who, i32, &str, i32, &str, f64, f64, i32, i32)> = Vec::new();
+        let keep_in = |cx: i32, w: i32| -> i32 {
+            let x = cx - w / 2;
+            if cx >= clip.0 && cx < clip.1 { x.clamp(clip.0 + 2, (clip.1 - 2 - w).max(clip.0 + 2)) } else { x }
+        };
+        // (who, centre x, model, model x, spec, speed line, extent x0..x1)
+        let mut caps: Vec<(Who, i32, &str, i32, &str, Option<String>, i32, i32)> = Vec::new();
         for (who, world_x, model, spec, tok, ttft) in [
             (Who::Mac, self.nukumi_x, mac_model.as_str(), CB_MAC_SPEC, toks[0], ttfts[0]),
             (Who::Pc, self.robo_x, pc_model.as_str(), CB_PC_SPEC, toks[1], ttfts[1]),
         ] {
             let cx = self.zoomed_x(dx, view_x(world_x, self.camera_x) + dx);
             let mw = width(model);
-            let mut mx = cx - mw / 2;
-            if cx >= clip.0 && cx < clip.1 {
-                mx = mx.clamp(clip.0 + 2, (clip.1 - 2 - mw).max(clip.0 + 2));
-            }
+            let mx = keep_in(cx, mw);
             let sw = width(spec);
-            let x0 = mx.min(cx - sw / 2);
-            let x1 = (mx + mw).max(cx + sw / 2);
-            caps.push((who, cx, model, mx, spec, tok, ttft, x0, x1));
+            let sx = keep_in(cx, sw);
+            let speed = char_speed_line(tok, ttft);
+            let mut x0 = mx.min(sx);
+            let mut x1 = (mx + mw).max(sx + sw);
+            if let Some(ref sp) = speed {
+                let tw = width(sp);
+                let tx = keep_in(cx, tw);
+                x0 = x0.min(tx);
+                x1 = x1.max(tx + tw);
+            }
+            caps.push((who, cx, model, mx, spec, speed, x0, x1));
         }
-        let inside = |c: &(Who, i32, &str, i32, &str, f64, f64, i32, i32)| c.1 >= clip.0 && c.1 < clip.1;
-        if caps.len() == 2 && caps[0].7 < caps[1].8 + 6 && caps[1].7 < caps[0].8 + 6 {
+        let inside = |c: &(Who, i32, &str, i32, &str, Option<String>, i32, i32)| c.1 >= clip.0 && c.1 < clip.1;
+        if caps.len() == 2 && caps[0].6 < caps[1].7 + 6 && caps[1].6 < caps[0].7 + 6 {
             let mid = (clip.0 + clip.1) / 2;
             let keep_mac = if inside(&caps[0]) != inside(&caps[1]) {
                 inside(&caps[0])
@@ -1323,12 +1332,8 @@ impl StageWorld {
             };
             caps.retain(|c| (c.0 == Who::Mac) == keep_mac);
         }
-        // Spec and tok/s centre on the figure; kept inside the column (like the model line) while the figure is in it.
-        let keep_in = |cx: i32, w: i32| -> i32 {
-            let x = cx - w / 2;
-            if cx >= clip.0 && cx < clip.1 { x.clamp(clip.0 + 2, (clip.1 - 2 - w).max(clip.0 + 2)) } else { x }
-        };
-        for (who, cx, model, mx, spec, tok, ttft, _, _) in caps {
+        // Spec and speed line centre on the figure; kept inside the column (like the model line) while the figure is in it.
+        for (who, cx, model, mx, spec, speed, _, _) in caps {
             crate::nukumi_outfit::draw_ui_text_clip(
                 buf,
                 WIDTH as i32,
@@ -1352,7 +1357,7 @@ impl StageWorld {
                 Some([10, 10, 14]),
                 clip,
             );
-            if let Some(t) = char_speed_line(tok, ttft) {
+            if let Some(t) = speed {
                 let tw = width(&t);
                 crate::nukumi_outfit::draw_ui_text_clip(
                     buf,
@@ -2932,10 +2937,10 @@ fn char_ttft_short(ms: f64) -> Option<String> {
 }
 
 fn char_speed_line(tok: f64, ttft_ms: f64) -> Option<String> {
-    match (char_tok_s_text(tok), char_ttft_short(ttft_ms)) {
-        (Some(t), Some(f)) => Some(format!("{} / {}", t, f)),
-        (Some(t), None) => Some(t),
-        (None, Some(f)) => Some(f),
+    match (char_ttft_short(ttft_ms), char_tok_s_text(tok)) {
+        (Some(f), Some(t)) => Some(format!("→{} →{}", f, t)),
+        (Some(f), None) => Some(format!("→{}", f)),
+        (None, Some(t)) => Some(format!("→{}", t)),
         (None, None) => None,
     }
 }
@@ -2944,8 +2949,10 @@ fn char_speed_line(tok: f64, ttft_ms: f64) -> Option<String> {
 pub const MODEL_LABEL_Y: i32 = 492;
 /// y of the machine-spec labels, right under the model name.
 pub const SPEC_LABEL_Y: i32 = MODEL_LABEL_Y + 24;
-/// The tokens-per-second + TTFT line sits right under the spec label (zero extra vertical height).
-pub const TOK_S_LABEL_Y: i32 = SPEC_LABEL_Y + 24;
+/// Extra vertical breathing room separating static model/machine specs from live measured TTFT & tok/s.
+pub const SPEC_PERF_GAP: i32 = 8;
+/// The live measured TTFT + tokens-per-second line sits below the spec label with a clear visual gap.
+pub const TOK_S_LABEL_Y: i32 = SPEC_LABEL_Y + 24 + SPEC_PERF_GAP;
 
 fn view_x(world_x: f32, camera_x: f32) -> i32 {
     (world_x + CROP_CENTRE_X as f32 - camera_x).round() as i32
@@ -5104,5 +5111,24 @@ mod layout_p1206_tests {
             })
         });
         assert!(!lit_in_clock, "telemetry bar must stay strictly below the JST clock row");
+    }
+
+    #[test]
+    fn char_speed_line_uses_arrows_and_separates_perf_from_specs() {
+        assert_eq!(char_speed_line(0.0, 0.0), None);
+        assert_eq!(char_speed_line(38.4, 140.2).as_deref(), Some("→TTFT 140ms →38.4 tok/s"));
+        assert_eq!(char_speed_line(121.4, 1240.0).as_deref(), Some("→TTFT 1.2s →121.4 tok/s"));
+        assert_eq!(char_speed_line(0.0, 42.0).as_deref(), Some("→TTFT 42ms"));
+        assert_eq!(char_speed_line(98.7, 0.0).as_deref(), Some("→98.7 tok/s"));
+
+        let sample = char_speed_line(121.4, 950.0).unwrap();
+        assert!(!sample.contains(" / "), "must not use slash delimiter next to tok/s: {sample}");
+        let w = crate::nukumi_outfit::text_width_cjk(&sample);
+        assert!(w > 0 && w <= crate::layout::CENTRE_W - 4, "{sample}: {w}px");
+
+        // Static spec block (model + machine) stays tight, while live performance has extra breathing room and clears M1 meter.
+        assert_eq!(SPEC_LABEL_Y - MODEL_LABEL_Y, 24);
+        assert!(TOK_S_LABEL_Y - SPEC_LABEL_Y >= 32);
+        assert!(TOK_S_LABEL_Y + crate::nukumi_outfit::GLYPH_CELL as i32 + 3 <= crate::m1_meter::METER_Y);
     }
 }
