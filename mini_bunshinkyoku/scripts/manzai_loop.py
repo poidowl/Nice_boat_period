@@ -1177,7 +1177,7 @@ class Show:
             self._wait_one(self.last_seq[0])
 
     def _translate_mc_en(self, text: str) -> str:
-        """司会の日本語セリフを短い英語1行へ訳す（キャッシュ付き・失敗時は空で即フォールバック）。"""
+        """司会の日本語セリフを短い ASCII 英語1行へ訳す（キャッシュ・相方フォールバック・失敗ログ付き）。"""
         cache = getattr(self, "_mc_en_cache", None)
         if cache is None:
             cache = {}
@@ -1187,30 +1187,42 @@ class Show:
             return ""
         if key in cache:
             return cache[key]
-        if "maru3" in self.down and "robo" in self.down:
+        candidates = [k for k in ("maru3", "robo") if k not in self.down and k in self.brains]
+        if not candidates:
             return ""
-        brain = self.brains["maru3"] if "maru3" not in self.down else self.brains["robo"]
         sys_p = (
-            "Translate the Japanese show-host announcement into ONE concise, natural English sentence "
-            "(max 18 words) for a live-stream subtitle. Keep names PC and Mac as-is. "
-            "Output ONLY the English sentence, no quotes or notes."
+            "Translate the Japanese show-host announcement into ONE concise, natural ASCII English sentence "
+            "(max 16 words, max 110 chars) for a live-stream subtitle. "
+            "Translate or romanize ALL Japanese titles and names so ZERO Japanese characters remain. "
+            "Keep PC and Mac as-is. Output ONLY the plain ASCII English sentence, no quotes or notes."
         )
-        try:
-            res = brain.chat(
-                sys_p,
-                key,
-                max_tokens=48,
-                temperature=0.2,
-                timeout=min(3.5, float(getattr(self.a, "en_timeout", 6.0))),
-            )
-            en = " ".join(strip_think(res.get("text") or "").strip().strip('"').strip("'").splitlines()).strip()
-            if en and len(en) <= 140:
-                if len(cache) >= 200:
-                    cache.clear()
-                cache[key] = en
-                return en
-        except Exception:
-            pass
+        to = max(6.0, float(getattr(self.a, "en_timeout", 6.0)))
+        last_err = ""
+        for k in candidates:
+            brain = self.brains[k]
+            try:
+                res = brain.chat(
+                    sys_p,
+                    key,
+                    max_tokens=64,
+                    temperature=0.2,
+                    timeout=to,
+                )
+                raw = " ".join(strip_think(res.get("text") or "").strip().strip('"').strip("'").splitlines()).strip()
+                # Strip any stray CJK / fullwidth chars that would cause Rust flash::english_line() to drop the whole line
+                en = re.sub(r"[^\x20-\x7e]+", " ", raw)
+                en = " ".join(en.split()).strip(" -:")
+                if len(en) > 140:
+                    en = en[:137].rsplit(" ", 1)[0].rstrip(" ,;:") + "..."
+                if en and any(c.isalpha() for c in en):
+                    if len(cache) >= 200:
+                        cache.clear()
+                    cache[key] = en
+                    return en
+                last_err = f"empty_after_clean:{raw[:40]}"
+            except Exception as e:
+                last_err = f"{k}:{type(e).__name__}:{str(e)[:40]}"
+        self.log("mc_en_fail", text=key[:60], err=last_err[:80])
         return ""
 
     def say_mc(self, text: str, topic: str = "", kind: str = "mc", en: str = "") -> int | None:

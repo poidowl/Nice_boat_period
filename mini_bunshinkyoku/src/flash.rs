@@ -42,7 +42,7 @@ fn is_mild_word(w: &str) -> bool {
 /// Mild words are kept and masked (`What the FUCK` → `What the F**K`); Japanese script is dropped.
 pub fn english_line(raw: &str) -> Option<String> {
     let collapsed: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-    if collapsed.is_empty() || collapsed.chars().count() > 120 {
+    if collapsed.is_empty() || collapsed.chars().count() > 140 {
         return None;
     }
     if collapsed.chars().any(|c| ('\u{3040}'..='\u{30FF}').contains(&c) || ('\u{4E00}'..='\u{9FFF}').contains(&c)) {
