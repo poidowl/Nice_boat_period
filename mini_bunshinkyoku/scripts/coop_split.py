@@ -6,10 +6,14 @@
 """
 from __future__ import annotations
 
+import struct
+from pathlib import Path
+
 import coop_code as cc
 
 LOGIC_MAX_LINES = 420
 VISUAL_MAX_LINES = 480
+SHADER_MAX_LINES = 90
 
 STATE_CONTRACT = (
     "SHARED STATE CONTRACT (read/write by logic.js; read-only by visual.js except consuming events):\n"
@@ -180,11 +184,99 @@ VISUAL_HINTS = (
     "add cheering spectator silhouettes, glowing win-count lanterns, salt toss sparkle arcs, and dramatic shockwave rings",
 )
 
+STARTER_SHADER = """STAGE.shader(
+  'varying vec2 vUv;',
+  'uniform float uTime;',
+  'uniform sampler2D uTex;',
+  'uniform vec4 uPulse;',
+  'void main() {',
+  '  vec2 uv = vUv;',
+  '  vec2 d = uv - vec2(0.5, 0.58);',
+  '  float dist = length(d);',
+  '  float rip = uPulse.w * exp(-uPulse.z * 3.0) * sin(dist * 28.0 - uPulse.z * 14.0) * 0.008;',
+  '  vec2 suv = clamp(uv + normalize(d + 0.0001) * rip, 0.002, 0.998);',
+  '  vec3 col = texture2D(uTex, suv).rgb;',
+  '  float spot = exp(-pow((uv.x - 0.5) * 2.1, 2.0) - pow((uv.y - 0.55) * 2.0, 2.0));',
+  '  col += vec3(0.08, 0.05, 0.02) * spot;',
+  '  float vig = 1.0 - smoothstep(0.45, 0.95, dist);',
+  '  col *= mix(0.74, 1.05, vig);',
+  '  gl_FragColor = vec4(col, 1.0);',
+  '}'
+);"""
 
-def bundle_split(logic_code: str, visual_code: str) -> str:
-    """logic.js と visual.js を共有 STATE 経由で 1 本の coop_module.js に安全結合する。"""
+SHADER_HINTS = (
+    "enhance warm arena spotlight god-rays and subtle golden bloom over the center dohyo in STAGE.shader",
+    "upgrade uPulse shockwave distortion with subtle chromatic edge split on big tachi-ai impacts in STAGE.shader",
+    "add atmospheric floating dust motes / subtle film grain and richer warm-shadow color grading in STAGE.shader",
+    "polish arena depth vignette and celebratory golden aura pulse when uPulse fires in STAGE.shader",
+)
+
+
+def analyze_live_frame(work) -> str:
+    """<work>/browser_src/frame.bin の実ピクセルから明暗・上下バランス・彩度・動きを軽量計測して英語1行で返す。"""
+    p = Path(work) / "browser_src" / "frame.bin"
+    try:
+        raw = p.read_bytes()
+        if len(raw) < 32:
+            return ""
+        magic, _ver, gen, w, h, _ts = struct.unpack("<4sIQIIQ", raw[:32])
+        fb = w * h * 3
+        if magic != b"BSRC" or w <= 0 or h <= 0 or len(raw) < 32 + 2 * fb:
+            return ""
+        s0 = raw[32:32 + fb]
+        s1 = raw[32 + fb:32 + 2 * fb]
+        cur = s1 if (gen % 2 == 1) else s0
+        # 8px ストライドで超軽量サンプリング (~2,000 px, <3ms)
+        band_sum = [0.0, 0.0, 0.0]
+        band_n = [0, 0, 0]
+        sat_sum = 0.0
+        diff_sum = 0.0
+        tot = 0
+        for y in range(4, h, 8):
+            bi = 0 if y < h // 3 else (1 if y < (2 * h) // 3 else 2)
+            row = y * w * 3
+            for x in range(4, w, 8):
+                o = row + x * 3
+                r, g, b = cur[o], cur[o + 1], cur[o + 2]
+                lum = 0.299 * r + 0.587 * g + 0.114 * b
+                band_sum[bi] += lum
+                band_n[bi] += 1
+                sat_sum += max(r, g, b) - min(r, g, b)
+                diff_sum += abs(s0[o] - s1[o]) + abs(s0[o + 1] - s1[o + 1]) + abs(s0[o + 2] - s1[o + 2])
+                tot += 1
+        if tot == 0:
+            return ""
+        top_l = band_sum[0] / max(1, band_n[0])
+        mid_l = band_sum[1] / max(1, band_n[1])
+        bot_l = band_sum[2] / max(1, band_n[2])
+        sat = sat_sum / tot
+        mot = diff_sum / (tot * 3.0)
+        notes = []
+        if top_l < 22:
+            notes.append("top arena/roof is very dark")
+        if bot_l < 18:
+            notes.append("bottom foreground is empty/dark (add crowd/tawara/floor depth)")
+        if mid_l < 35:
+            notes.append("center dohyo needs stronger spotlight contrast")
+        if sat < 24:
+            notes.append("palette looks muted (boost rich vermilion/indigo/gold accents)")
+        if mot < 0.8:
+            notes.append("motion looks low (add livelier particles/sway/action)")
+        diag = "; ".join(notes) if notes else "balanced lighting and active motion"
+        return (
+            f"LIVE CAMERA METRICS (actual 390x338 pixels): "
+            f"brightness top={top_l:.0f} mid={mid_l:.0f} bot={bot_l:.0f} (0-255), "
+            f"color_richness={sat:.0f}, motion={mot:.1f}. Suggestion: {diag}."
+        )
+    except (OSError, struct.error, ValueError):
+        return ""
+
+
+def bundle_split(logic_code: str, visual_code: str, shader_code: str = "") -> str:
+    """logic.js + visual.js (+ 任意の shader.js) を共有 STATE 経由で 1 本の coop_module.js に安全結合する。"""
     l_src = (logic_code or "").strip()
     v_src = (visual_code or "").strip()
+    s_src = (shader_code or "").strip()
     return (
         "const st = STAGE.canvas2d();\n"
         "const ctx = st.ctx;\n"
@@ -198,24 +290,29 @@ def bundle_split(logic_code: str, visual_code: str) -> str:
         "  gyoji: { x: 195, y: 148, fanAngle: 0, dir: 0 },\n"
         "  cameraShake: 0, flash: 0, events: []\n"
         "};\n"
+        + (s_src + "\n" if s_src else "")
         + l_src + "\n"
         + v_src + "\n"
         "return function update(t, dt) {\n"
         "  const safeDt = Math.min(dt > 0 ? dt : 0.016, 0.05);\n"
         "  stepLogic(STATE, t, safeDt);\n"
+        "  if (STATE.cameraShake > 0.75) { STAGE.pulse(STATE.cx, STATE.cy, Math.min(1.2, STATE.cameraShake)); }\n"
         "  renderVisual(STATE, ctx, STAGE, t, safeDt);\n"
         "  STATE.events.length = 0;\n"
         "};\n"
     )
 
 
-def target_module_for_turn(turn: int) -> str:
-    """偶数ターン (0, 2, 4...) は logic、奇数ターン (1, 3, 5...) は visual を担当。"""
-    return "logic" if (int(turn or 0) % 2 == 0) else "visual"
+def target_module_for_turn(turn: int, has_shader: bool = True) -> str:
+    """3層ローテーション: 0→logic, 1→visual, 2→shader（has_shader=Falseなら logic/visual 2層交互）。"""
+    t = int(turn or 0)
+    if has_shader:
+        return ("logic", "visual", "shader")[t % 3]
+    return "logic" if (t % 2 == 0) else "visual"
 
 
-def validate_module_edit(target: str, new_mod: str, other_mod: str) -> tuple[bool, str, str]:
-    """編集した片方モジュール単体の括弧整合を厳密検査し、相方モジュールと結合して coop_code.check に通す。
+def validate_module_edit(target: str, new_mod: str, other_mod: str, shader_mod: str = "") -> tuple[bool, str, str]:
+    """編集した片方モジュール単体の括弧整合を厳密検査し、全モジュールを結合して coop_code.check に通す。
     → (ok, bundled_body, reason)"""
     if "return function update" in new_mod:
         return False, "", "forbidden_return_update_in_module"
@@ -231,13 +328,19 @@ def validate_module_edit(target: str, new_mod: str, other_mod: str) -> tuple[boo
             return False, "", "missing_stepLogic"
         if len(clean_mod.splitlines()) > LOGIC_MAX_LINES:
             return False, "", f"logic_too_long:{len(clean_mod.splitlines())}>{LOGIC_MAX_LINES}"
-        bundled = bundle_split(clean_mod, other_mod)
-    else:
+        bundled = bundle_split(clean_mod, other_mod, shader_mod)
+    elif target == "visual":
         if "function renderVisual" not in clean_mod:
             return False, "", "missing_renderVisual"
         if len(clean_mod.splitlines()) > VISUAL_MAX_LINES:
             return False, "", f"visual_too_long:{len(clean_mod.splitlines())}>{VISUAL_MAX_LINES}"
-        bundled = bundle_split(other_mod, clean_mod)
+        bundled = bundle_split(other_mod, clean_mod, shader_mod)
+    else:
+        if "STAGE.shader(" not in clean_mod:
+            return False, "", "missing_STAGE_shader"
+        if len(clean_mod.splitlines()) > SHADER_MAX_LINES:
+            return False, "", f"shader_too_long:{len(clean_mod.splitlines())}>{SHADER_MAX_LINES}"
+        bundled = bundle_split(other_mod, shader_mod, clean_mod)
     try:
         chk = cc.check(bundled)
     except cc.Reject as e:
@@ -247,12 +350,14 @@ def validate_module_edit(target: str, new_mod: str, other_mod: str) -> tuple[boo
     return True, chk.body, ""
 
 
-def split_user_prompt(piece: dict, target: str, hint: str, note: str = "", mem_note: str = "") -> str:
-    """Mac へ渡す logic.js または visual.js 専用のコンパクトな編集プロンプト。"""
-    mod_code = piece.get("logic_code" if target == "logic" else "visual_code") or ""
+def split_user_prompt(piece: dict, target: str, hint: str, note: str = "", mem_note: str = "",
+                      camera_note: str = "") -> str:
+    """Mac へ渡す logic.js / visual.js / shader.js 専用のコンパクトな編集プロンプト。"""
+    key = {"logic": "logic_code", "visual": "visual_code", "shader": "shader_code"}[target]
+    mod_code = piece.get(key) or ""
     lines = mod_code.splitlines()
     numbered = "\n".join(f"{i:3d} | {ln}" for i, ln in enumerate(lines, 1))
-    cap = LOGIC_MAX_LINES if target == "logic" else VISUAL_MAX_LINES
+    cap = {"logic": LOGIC_MAX_LINES, "visual": VISUAL_MAX_LINES, "shader": SHADER_MAX_LINES}[target]
     if target == "logic":
         role_note = (
             "TARGET MODULE: logic.js (PURE SUMO PHYSICS, AI & BOUT STATE MACHINE).\n"
@@ -260,7 +365,7 @@ def split_user_prompt(piece: dict, target: str, hint: str, note: str = "", mem_n
             "- NEVER draw on ctx or call STAGE.canvas2d()/STAGE.shader() here — emit visual cues via STATE & STATE.events.\n"
             f"- Keep logic.js under {cap} lines (currently {len(lines)} lines). Use @@ replace / @@ insert after hunks.\n"
         )
-    else:
+    elif target == "visual":
         role_note = (
             "TARGET MODULE: visual.js (PURE ARTISTIC RENDERING, ANATOMY, ARENA & PARTICLES).\n"
             "- Edit ONLY `visual.js`. Must keep `function renderVisual(STATE, ctx, STAGE, t, dt) { ... }`.\n"
@@ -268,13 +373,23 @@ def split_user_prompt(piece: dict, target: str, hint: str, note: str = "", mem_n
             "- Unleash your ARTISTIC SENSE: anatomy, shading, mawashi, yakata roof, lighting, crowd, salt/dust/sparks!\n"
             f"- Keep visual.js under {cap} lines (currently {len(lines)} lines). Use @@ replace / @@ insert after hunks.\n"
         )
+    else:
+        role_note = (
+            "TARGET MODULE: shader.js (FULLSCREEN GLSL POST-PROCESSING LAYER OVER uTex).\n"
+            "- Edit ONLY `shader.js`. Must keep a single `STAGE.shader('line1', 'line2', ...);` call sampling `uTex`.\n"
+            "- Available uniforms: varying vec2 vUv; uniform float uTime, uDt; uniform vec2 uRes; uniform sampler2D uTex; uniform vec4 uPulse;\n"
+            "- Use separate comma-separated single-quoted GLSL lines (NO backticks, NO \\n, space after '<').\n"
+            f"- Keep shader.js under {cap} lines (currently {len(lines)} lines). Use CODE: or @@ replace.\n"
+        )
     s = (
-        f"SPECIAL SPLIT-ARCHITECTURE MODE — CYCLE {int(piece.get('turn') or 0) + 1} (ENDLESS)\n"
+        f"SPECIAL 3-LAYER SPLIT ARCHITECTURE — CYCLE {int(piece.get('turn') or 0) + 1} (ENDLESS)\n"
         f"GOAL: {piece.get('goal', '')}\n"
         + STATE_CONTRACT
         + role_note
         + f"FOCUS THIS TURN: {hint}\n"
     )
+    if camera_note and target in ("visual", "shader"):
+        s += camera_note + "\n"
     if note:
         s += f"CHROME FEEDBACK: {note}\n"
     if mem_note:

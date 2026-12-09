@@ -263,7 +263,8 @@ def _apply_special_if_needed(work, st: dict) -> bool:
     if want_split:
         p["logic_code"] = cs.STARTER_LOGIC
         p["visual_code"] = cs.STARTER_VISUAL
-        p["code"] = cs.bundle_split(cs.STARTER_LOGIC, cs.STARTER_VISUAL)
+        p["shader_code"] = cs.STARTER_SHADER
+        p["code"] = cs.bundle_split(cs.STARTER_LOGIC, cs.STARTER_VISUAL, cs.STARTER_SHADER)
     st["piece"] = p
     save_state(work, st)
     return True
@@ -2242,7 +2243,16 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                 empty = not (piece.get("code") or "").strip()
                 endless = bool(piece.get("endless"))
                 split_mode = bool(piece.get("split"))
-                split_target = cs.target_module_for_turn(piece.get("turn") or 0) if split_mode else ""
+                if split_mode and not (piece.get("shader_code") or "").strip():
+                    # 稼働中の 2層 split 作品をそのまま 3層 (logic + visual + shader) へ無停止アップグレード
+                    piece["shader_code"] = cs.STARTER_SHADER
+                    piece["code"] = cs.bundle_split(
+                        piece.get("logic_code") or cs.STARTER_LOGIC,
+                        piece.get("visual_code") or cs.STARTER_VISUAL,
+                        piece["shader_code"],
+                    )
+                    save_state(work, st)
+                split_target = cs.target_module_for_turn(piece.get("turn") or 0, has_shader=True) if split_mode else ""
                 if split_mode:
                     stats["split_target"] = split_target
                 if tiny_robo and reviewer == "robo":
@@ -2251,8 +2261,8 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                                   "pick_text": "", "add": [], "fumble": False}
                     else:
                         if split_mode:
-                            pool = cs.LOGIC_HINTS if split_target == "logic" else cs.VISUAL_HINTS
-                            hint = f"[{split_target}.js] " + pool[((n - 1) // 2) % len(pool)]
+                            pool = {"logic": cs.LOGIC_HINTS, "visual": cs.VISUAL_HINTS, "shader": cs.SHADER_HINTS}[split_target]
+                            hint = f"[{split_target}.js] " + pool[((n - 1) // 3) % len(pool)]
                         elif endless:
                             hint = _ENDLESS_POLISH_HINTS[(n - 1) % len(_ENDLESS_POLISH_HINTS)]
                         else:
@@ -2338,9 +2348,13 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                         mac_stream_cap = min(COOP_STREAM_LINES, turn_budget + 24) if turn_budget < MAC_EDIT_LINES else COOP_STREAM_LINES
                         code_tokens = PC_CODE_TOKENS if coder == "robo" else MAC_TOKENS
                         if split_mode:
-                            put(f"# SPLIT MODULE: editing {split_target}.js")
+                            put(f"# SPLIT 3-LAYER: editing {split_target}.js")
+                            cam_note = cs.analyze_live_frame(work) if split_target in ("visual", "shader") else ""
+                            if cam_note:
+                                put("# CAM: " + ascii_line(cam_note, 68))
                             user_msg = cs.split_user_prompt(
-                                piece, split_target, pc_res.get("pick_text") or "", note=mac_note, mem_note=mem_note,
+                                piece, split_target, pc_res.get("pick_text") or "",
+                                note=mac_note, mem_note=mem_note, camera_note=cam_note,
                             )
                         else:
                             user_msg = mac_user(piece, pc_res, mac_note, mem_note, chatter_lines=chatter)
@@ -2357,10 +2371,11 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                             cm.record_idea(work, piece.get("theme") or "", mac_res["idea"], turn=n)
                     if not finishing:
                         if split_mode:
-                            mod_key = "logic_code" if split_target == "logic" else "visual_code"
-                            other_key = "visual_code" if split_target == "logic" else "logic_code"
+                            mod_key = {"logic": "logic_code", "visual": "visual_code", "shader": "shader_code"}[split_target]
                             old_mod = piece.get(mod_key) or ""
-                            other_mod = piece.get(other_key) or ""
+                            logic_c = piece.get("logic_code") or cs.STARTER_LOGIC
+                            vis_c = piece.get("visual_code") or cs.STARTER_VISUAL
+                            shd_c = piece.get("shader_code") or cs.STARTER_SHADER
                             lines_in = list(mac_res.get("lines") or [])
                             mode_in = mac_res.get("mode") or "edit"
                             if not any(x.strip() for x in lines_in):
@@ -2368,7 +2383,12 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                             else:
                                 try:
                                     new_mod, info = cc.apply_edit(old_mod, lines_in, mode_in)
-                                    ok_sp, bundled, rsn_sp = cs.validate_module_edit(split_target, new_mod, other_mod)
+                                    if split_target == "logic":
+                                        ok_sp, bundled, rsn_sp = cs.validate_module_edit("logic", new_mod, vis_c, shd_c)
+                                    elif split_target == "visual":
+                                        ok_sp, bundled, rsn_sp = cs.validate_module_edit("visual", new_mod, logic_c, shd_c)
+                                    else:
+                                        ok_sp, bundled, rsn_sp = cs.validate_module_edit("shader", new_mod, logic_c, vis_c)
                                     if ok_sp:
                                         piece[mod_key] = new_mod
                                         shown_sp = [cc.display_line(x) for x in info.get("added") or [] if cc.display_line(x)][:SHOW_CODE_LINES]

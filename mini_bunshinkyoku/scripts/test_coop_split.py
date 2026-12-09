@@ -42,8 +42,14 @@ class TestCoopSplit(unittest.TestCase):
     def test_target_module_alternates_logic_and_visual(self):
         self.assertEqual(cs.target_module_for_turn(0), "logic")
         self.assertEqual(cs.target_module_for_turn(1), "visual")
-        self.assertEqual(cs.target_module_for_turn(2), "logic")
-        self.assertEqual(cs.target_module_for_turn(3), "visual")
+        self.assertEqual(cs.target_module_for_turn(2), "shader")
+        self.assertEqual(cs.target_module_for_turn(3), "logic")
+
+    def test_starter_shader_bundles_and_validates(self):
+        ok, body, rsn = cs.validate_module_edit("shader", cs.STARTER_SHADER, cs.STARTER_LOGIC, cs.STARTER_VISUAL)
+        self.assertTrue(ok, rsn)
+        self.assertIn("STAGE.shader(", body)
+        self.assertIn("STAGE.pulse(", body)
 
 
 if __name__ == "__main__":
