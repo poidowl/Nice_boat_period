@@ -1343,8 +1343,19 @@ class Show:
         if not en_line and self.en_on():
             en_line = self._translate_mc_en(text)
         self._pace()
-        extra = {"en": en_line} if en_line else None
-        seq = self.spool.write(self.round, MC_SPEAKER, text, kind, "テンプレ台本", topic, "mc", extra)
+        extra: dict = {}
+        if en_line:
+            extra["en"] = en_line
+        if kind == "llm" and text:
+            span = guard.zh_span(text)
+            if span:
+                n = len(text)
+                extra["zh_start"] = span[0] / n
+                extra["zh_end"] = span[1] / n
+                self.log("lang_mix", machine="司会", latin=guard.latin_words(text),
+                         zh=text[span[0]:span[1]], text=text,
+                         zh_start=extra["zh_start"], zh_end=extra["zh_end"])
+        seq = self.spool.write(self.round, MC_SPEAKER, text, kind, "テンプレ台本", topic, "mc", extra or None)
         self.seq_meta[seq] = (time.monotonic(), self.round)
         self.last_seq.append(seq)
         self.log("mc", seq=seq, text=text, kind=kind, **({"en": en_line} if en_line else {}))
