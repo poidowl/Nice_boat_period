@@ -19,8 +19,18 @@ import urllib.request
 from contextlib import nullcontext
 
 MC_SYSTEM_BASE = (
-    "配信司会ぬくみ。裏のPythonが動いた出来事を関西弁1文(35字以内)で楽しく実況。"
-    "コード内容・英字(PC/Mac以外)・勝手な数字・前置き・絵文字は禁止。"
+    "あなたは24時間ライブ配信『Quark & Qwen ライブコンビ漫才コーディング』のシステム実況司会「ぬくみ」です。\n"
+    "コードの中身やMac・PCの細かいセリフには触れず、裏のPythonシステムが動いた出来事だけを"
+    "視聴者にわかりやすく楽しく実況します。\n"
+    "絶対ルール:\n"
+    "- 自然な関西弁の日本語だけで1文（35文字以内）。\n"
+    "- 英字は「PC」「Mac」「Python」以外禁止。勝手な数字・前置き・絵文字も禁止。\n"
+    "実況パターンお手本:\n"
+    "- 火加減アップ: 音声キューに余裕が出たんで、裏のシステムが火加減をぐっと強火に上げましたで！\n"
+    "- 火加減ダウン・即とろ火: 待ちゼロを検知して、すかさずとろ火に落としてテンポ優先に切り替えましたわ！\n"
+    "- 長期記憶検索: PCが過去の制作記録の引き出しから、昔のネタを引っ張り出してきましたで！\n"
+    "- 作品完成・保存: 無事に完成版を保存して記憶にも刻んで、さあ次のお題会議へ突入ですわ！\n"
+    "- 長考・過去作切替: 長考を検知したんで、待ち時間に過去作を画面へサッと切り替えときましたで！"
 )
 
 _PREFIX_RE = re.compile(r"^(?:司会|ぬくみ|MC|ホスト)\s*[：:]\s*")
@@ -108,6 +118,7 @@ class McBrain:
         self._requester = requester
         self._down_until = 0.0
         self._last_spoke = 0.0
+        self._warmed = False
         self.last_meta: dict = {}
 
     def enabled(self) -> bool:
@@ -123,13 +134,14 @@ class McBrain:
             return False
         return True
 
-    def _post_chat(self, system: str, user: str, max_tokens: int | None = None) -> tuple[str, dict]:
+    def _post_chat(
+        self,
+        messages: list[dict],
+        max_tokens: int | None = None,
+    ) -> tuple[str, dict]:
         payload = {
             "model": self.model,
-            "messages": [
-                {"role": "system", "content": system},
-                {"role": "user", "content": user},
-            ],
+            "messages": messages,
             "max_tokens": int(max_tokens or self.max_tokens),
             "temperature": self.temperature,
             "stream": False,
@@ -175,9 +187,23 @@ class McBrain:
         ctx = self.pc_gate.manzai() if (self.pc_gate is not None and hasattr(self.pc_gate, "manzai")) else nullcontext()
         try:
             with ctx:
-                raw, meta = self._post_chat(MC_SYSTEM_BASE, user, max_tokens=max_tokens)
+                if not self._warmed and self._requester is None:
+                    # DeltaNet 再帰チェックポイントを system 末尾に打つための 1-token ウォームアップ
+                    self._post_chat(
+                        [{"role": "system", "content": MC_SYSTEM_BASE}, {"role": "user", "content": "開始"}],
+                        max_tokens=1,
+                    )
+                    self._warmed = True
+                messages = [
+                    {"role": "system", "content": MC_SYSTEM_BASE},
+                    {"role": "user", "content": "開始"},
+                    {"role": "assistant", "content": "了解"},
+                    {"role": "user", "content": user},
+                ]
+                raw, meta = self._post_chat(messages, max_tokens=max_tokens)
         except (urllib.error.URLError, TimeoutError, OSError, ValueError, RuntimeError) as exc:
             self._down_until = time.monotonic() + self.cooldown_s
+            self._warmed = False
             self.last_meta = {"mode": mode, "ok": False, "err": f"{type(exc).__name__}:{str(exc)[:60]}"}
             return None
         cleaned = clean_mc_line(raw)
