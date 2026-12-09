@@ -96,67 +96,107 @@ TITLE_JA = SHOW_JA
 KEEP_FINISHED = 6
 PAST_TITLES = 12          # ゴール決めに渡す直近の題の数（P 12/5 20:43）
 GOAL_HINTS = (
-    # Hybrid / Neon Arena (14)
-    "neon predator chasing glowing boids with shockwave grid",
-    "black-hole gravity pinball warping a neon grid",
-    "autonomous brick-breaker with shader ripple explosions",
-    "territory war of glowing swarms on a plasma field",
-    "orbital duel of two gravity cores flinging sparks",
-    "neon air-hockey rally sending shockwaves through the floor",
-    "laser turret defending a glowing core against ember swarms",
-    "magnetic billiard balls distorting a cybernetic lattice",
-    "twin comets colliding over a luminous distortion field",
-    "cybernetic fireflies triggering aurora ripples on impact",
-    "autonomous sumo bots knocking sparks across a warped ring",
-    "pulsing sonar lighthouse revealing drifting luminous shoals",
-    "chain-lightning pinball bumpers on a holographic mesh",
-    "bouncing plasma orbs carving trails over a grid horizon",
-    # GLSL Fragment Shaders (14)
-    "kaleidoscope raymarched neon tunnel",
-    "interference plasma waves and glowing rings",
-    "metaball lava lamp in a shader",
-    "synthwave ocean horizon with pulsing sun",
-    "fractal crystal cavern in GLSL",
-    "domain-warped aurora curtains in a night sky",
-    "hypnotic voronoi energy cells pulsing with light",
-    "raymarched glowing torus knot floating in void",
-    "chromatic shockwave ripples across liquid mercury",
-    "cybernetic circuit board veins pulsing in GLSL",
-    "solar eclipse corona with turbulent plasma flares",
-    "stained-glass mandala rotating in polar coordinates",
-    "warp-speed hyperspace star tunnel in a shader",
-    "bioluminescent deep-sea caustic rays in GLSL",
-    # 2D Luminous Generative Fluid & Particles (14)
-    "curl-noise luminous particle vortex",
-    "strange attractor ribbon galaxy",
-    "chain-reaction fireworks over dark water",
-    "electric lightning arcs between drifting nodes",
-    "bioluminescent jellyfish drift",
-    "magnetic field lines traced by glowing iron filings",
-    "swirling koi pond with neon ripple rings",
-    "double-pendulum neon light painting trails",
-    "reaction-diffusion coral bloom on dark canvas",
-    "constellation web of orbiting star particles",
-    "luminous meteor shower skimming a curved atmosphere",
-    "harmonic spirograph orbits glowing in additive light",
-    "firefly lantern swirl rising through mist",
-    "plasma fountain arcs bouncing off invisible lenses",
-    # Autonomous Physics, Ecosystem & Kinetic 3D (14)
-    "falling-sand alchemy with fire water and oil",
-    "self-playing pinball bumper frenzy",
-    "maze-solving racers leaving neon trails",
-    "predator-prey cellular ecosystem",
-    "3D interlocking planetary gears",
-    "autonomous ant colony carving luminous pheromone trails",
-    "self-playing neon snake hunting glowing orbs",
-    "gravity slingshot of planets around a binary star",
-    "domino cascade of glowing neon tiles",
-    "3D kinetic sculpture of counter-rotating light rings",
-    "bouncing soft-body jelly blobs colliding in a tank",
-    "autonomous pong rally accelerating with neon sparks",
-    "swarm of origami drones flying in 3D formation",
-    "clockwork orrery with glowing orbital paths",
+    # Surreal Everyday x Cosmic / Food / Impossible Physics
+    "giant ramen bowl with orbiting gyoza satellites and a swirling soy-sauce nebula",
+    "sushi conveyor belt bending through a 4D Mobius wormhole",
+    "kotatsu table floating in an asteroid belt with bouncing glowing tangerines",
+    "sentient vending machine shooting glowing canned coffee at invading UFOs",
+    "giant rubber duck surfing a neon tsunami inside a spinning washing machine",
+    "shiba inu DJ scratching vinyl black holes in a disco nebula",
+    "takoyaki planets sizzling on a molten iron griddle solar system",
+    "flying toaster armada jousting with glowing butter knives in thunderclouds",
+    "gravity-defying teapot pouring liquid starlight into bouncing teacups",
+    "antigravity ramen chef juggling flaming planets over a boiling volcano",
+    "melting giant pudding castle sliding down a rainbow rollercoaster",
+    "autonomous taiyaki fish swimming through a bubbling matcha aurora",
+    # Bizarre Creatures & Chaotic Mini-Games
+    "cybernetic octopuses playing frantic dodgeball with glowing pufferfish",
+    "clockwork frog choir firing laser tongues at neon mosquitoes",
+    "sleepwalking penguins bowling with giant disco balls on cracking ice",
+    "bionic snails drag-racing at supersonic speed leaving rainbow shockwaves",
+    "symphony of grumpy cacti bouncing on trampolines shooting star thorns",
+    "tiny wizards riding vacuum cleaners through a thunderstorm of flying socks",
+    "holographic sumo frogs wrestling on a tilting floating tatami island",
+    "caffeinated squirrel fleet piloting acorn submarines through soda bubbles",
+    "origami samurai slicing falling meteoroids into glowing paper cranes",
+    "neon flamingos balancing spinning pizza moons on their beaks",
+    "disco-ball jellyfish orchestra conducting lightning bolts under a volcano",
+    "mischievous tanuki bouncing across giant drumheads that fire shockwave rings",
+    # Unhinged Contraptions & Dreamlike Worlds
+    "Rube Goldberg perpetual motion machine powered by sneezing clouds",
+    "haunted arcade cabinet spewing pixel ghosts into a lava cathedral",
+    "accordion-shaped subway train slithering through a crystal cheese moon",
+    "subterranean disco submarine hunted by glowing geometric anglerfish",
+    "time-traveling goldfish bowl orbiting a medieval neon castle",
+    "self-building tower of jiggly jelly cubes wrestling a mischievous tornado",
+    "neon pachinko machine inside the belly of a sleeping mechanical whale",
+    "clockwork daruma dolls playing bumper cars on a floating shogi board",
+    "balloon-powered pirate ship trading cannonballs of fireworks with a cloud octopus",
+    "opera-singing lighthouse bending rainbow laser beams through giant prisms",
+    "runaway grand piano sprouting rocket boosters and firing musical shockwaves",
+    "recursive Russian nesting robots popping open into tinier dancing fireworks",
+    "upside-down cityscape where neon umbrellas rain upward into a glowing moon",
+    "giant mechanical crab playing a pinball machine made of coral reefs",
+    "turbocharged bonsai tree growing glowing fiber-optic blossoms in fast-forward",
+    "kaleidoscope ferris wheel launching glowing paper lanterns into orbit",
 )
+
+_WILD_SUBJECTS = (
+    "a giant clockwork daruma",
+    "a telekinetic caramel pudding",
+    "an opera-singing lighthouse",
+    "a turbocharged bonsai tree",
+    "a disco-ball jellyfish",
+    "a samurai vacuum cleaner",
+    "an origami T-Rex",
+    "a fleet of caffeinated squirrels",
+    "a flying ramen stall",
+    "a holographic sumo frog",
+    "a balloon-powered pirate ship",
+    "a grumpy mechanical crab",
+    "a sleepwalking penguin troupe",
+    "a runaway rocket grand piano",
+    "a neon takoyaki UFO",
+    "a troupe of cybernetic octopuses",
+)
+
+_WILD_ACTIONS = (
+    "playing chaotic pinball",
+    "surfing rainbow shockwaves",
+    "juggling miniature suns",
+    "wrestling a tornado of umbrellas",
+    "racing through a wormhole",
+    "conducting a lightning symphony",
+    "bouncing across trampoline islands",
+    "dodging falling pianos and meteors",
+    "firing firework shockwave rings",
+    "building an impossible spiral tower",
+    "playing zero-gravity dodgeball",
+    "dueling with laser noodles",
+)
+
+_WILD_SETTINGS = (
+    "inside a giant snowglobe",
+    "on a melting vinyl record",
+    "in a zero-gravity bathhouse",
+    "above a floating neon shogi board",
+    "inside the belly of a clockwork whale",
+    "across a 4D kaleidoscope kitchen",
+    "on a drifting tatami asteroid",
+    "in an underwater retro arcade",
+    "inside a boiling cosmic ramen bowl",
+    "over a bubbling disco volcano",
+    "inside a giant spinning washing machine",
+    "on a crystal cheese moon",
+)
+
+
+def pick_goal_hint(rng=None) -> str:
+    """奇想天外なお題の種を返す（半分は厳選シュール案、半分は3要素ランダム魔改造マッシュアップ）。"""
+    r = rng if rng is not None else random
+    if r.random() < 0.5:
+        return r.choice(GOAL_HINTS)
+    return f"{r.choice(_WILD_SUBJECTS)} {r.choice(_WILD_ACTIONS)} {r.choice(_WILD_SETTINGS)}"
 
 
 # ---- スイッチ -------------------------------------------------------------------------------------
@@ -856,11 +896,14 @@ def goal_system(me: str, call: int, last_piece: str = "", last_lines: int = 0, l
                past_titles: list[str] | None = None, seed_hint: str = "") -> str:
     name, partner = WHO[me], WHO[PARTNER[me]]
     if call == 1:
-        role = ("YOU PROPOSE. Choose the scene freely and pitch a GOAL, what counts as DONE, and a minimum line count "
-                "for the finished code. Say AGREE: YES.")
+        role = ("YOU PROPOSE. Be WILDLY IMAGINATIVE, SURREAL, AND UNEXPECTED! Pitch a bizarre, funny, whimsical, "
+                "or absurdly creative visual scene (surreal creatures, cosmic food, unhinged contraptions, impossible physics, "
+                "or chaotic mini-games) — NEVER a boring generic screensaver like a plain neon grid, plain aurora, or simple orb swirl. "
+                "Pitch a GOAL, what counts as DONE, and a minimum line count for the finished code. Say AGREE: YES.")
     elif call == 2:
-        role = ("Your partner proposed the goal below. If it is fine as it is, repeat it with AGREE: YES. Otherwise REVISE it "
-                "(keep it small enough to finish in about 16 cycles of small code edits) and say AGREE: NO.")
+        role = ("Your partner proposed the goal below. If it is already wild, vivid, and buildable, repeat it with AGREE: YES. "
+                "If it feels tame, generic, or vague, REVISE it into something weirder, funnier, and more visually surprising "
+                "(still small enough to finish in about 16 cycles of code edits) and say AGREE: NO.")
     else:
         role = ("Your partner revised the goal below. If you can live with it, repeat it with AGREE: YES. If not, counter ONCE with "
                 "AGREE: NO; the meeting closes after this, and the last version is the goal.")
@@ -888,9 +931,10 @@ def goal_system(me: str, call: int, last_piece: str = "", last_lines: int = 0, l
     elif last_lines:
         load_note = f" The last piece's LINES was {last_lines}."
     return (BASE.format(me=name, partner=partner) + "\nFirst you two fix the GOAL, what counts as DONE, and LINES "
-            "(how many non-empty lines of code the finished scene must have, a minimum). Pick the visual medium "
-            "that looks most striking for the idea: glowing 2D particles, autonomous physics/ecosystem battle, "
-            "fullscreen GLSL shader, 2D+shader shockwave hybrid, or 3D kinetic shapes (no readable text, no external images)."
+            "(how many non-empty lines of code the finished scene must have, a minimum). Aim for something wildly imaginative, "
+            "surreal, or hilariously unexpected that viewers will instantly grin at, and pick the visual medium that brings it to life "
+            "(luminous 2D cartoon/physics animation, chaotic ecosystem/arcade duel, surreal GLSL shader, 2D+shader hybrid, or 3D kinetic sculpture; "
+            "no readable text, no external images)."
             + prior + load_note + "\n"
             + TONE + "\n" + role + "\n"
             "Reply with EXACTLY these 8 lines and nothing else:\n"
@@ -2261,7 +2305,7 @@ def _goal_take(st: dict, work, ask, put, reset, show_card, should_stop, stats, l
     who = piece["first"]
     last_piece = (st.get("finished") or [{}])[-1].get("theme", "") if st.get("finished") else ""
     past = recent_past_titles(work, st)
-    seed_hint = random.choice(GOAL_HINTS)
+    seed_hint = pick_goal_hint()
     load = cpu_load() if load is None else load
     last_lines = last_line_target(st)
     floor, default = line_bounds(last_lines, load)

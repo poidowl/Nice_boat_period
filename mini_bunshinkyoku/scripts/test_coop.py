@@ -1383,6 +1383,17 @@ class PastTitles(Env, unittest.TestCase):
         self.assertEqual(seen[0][0], "robo")
         self.assertEqual(seen[0][1], "review")
 
+    def test_pick_goal_hint_generates_wild_curated_and_mashup_seeds(self):
+        import random
+        rng = random.Random(42)
+        picks = [C.pick_goal_hint(rng) for _ in range(40)]
+        self.assertTrue(all(p and p.isascii() for p in picks))
+        curated = [p for p in picks if p in C.GOAL_HINTS]
+        mashups = [p for p in picks if p not in C.GOAL_HINTS]
+        self.assertGreater(len(curated), 5)
+        self.assertGreater(len(mashups), 5)
+        self.assertIn("WILDLY IMAGINATIVE", C.goal_system("maru3", 1))
+
 
 if __name__ == "__main__":
     unittest.main()
