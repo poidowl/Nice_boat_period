@@ -11,9 +11,9 @@ from pathlib import Path
 
 import coop_code as cc
 
-LOGIC_MAX_LINES = 420
-VISUAL_MAX_LINES = 480
-SHADER_MAX_LINES = 90
+LOGIC_MAX_LINES = 800
+VISUAL_MAX_LINES = 1100
+SHADER_MAX_LINES = 220
 
 STATE_CONTRACT = (
     "SHARED STATE CONTRACT (read/write by logic.js; read-only by visual.js except consuming events):\n"
@@ -389,6 +389,11 @@ def split_user_prompt(piece: dict, target: str, hint: str, note: str = "", mem_n
         + role_note
         + f"FOCUS THIS TURN: {hint}\n"
     )
+    if len(lines) >= int(cap * 0.85):
+        s += (
+            f"IMPORTANT: {target}.js is at {len(lines)}/{cap} lines. "
+            f"Use @@ replace to upgrade & compact existing code IN-PLACE so it stays <= {cap} lines.\n"
+        )
     if camera_note and target in ("visual", "shader"):
         s += camera_note + "\n"
     if note:

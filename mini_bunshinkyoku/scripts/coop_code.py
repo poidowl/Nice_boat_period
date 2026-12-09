@@ -46,9 +46,9 @@ import os
 import re
 from pathlib import Path
 
-MAX_BYTES = 42000     # 30000 -> 42000（特別企画の logic.js + visual.js 分離ビルド対応）
-MAX_LINES = 1000      # 800 -> 1000
-MAX_TOKENS = 36000    # 26000 -> 36000（MAX_BYTES に合わせて。字句の数。LLM のトークンではない）
+MAX_BYTES = 90000     # 42000 -> 90000（特別企画の 3層分離 2000行級大作対応）
+MAX_LINES = 2200      # 1000 -> 2200
+MAX_TOKENS = 75000    # 36000 -> 75000（MAX_BYTES に合わせて）
 MODULE_REL = ("browser_src", "coop_module.js")
 STATUS_REL = ("browser_src", "module_status.json")
 HOST_PARAMS = ("THREE", "scene", "camera", "Math", "document", "STAGE")   # document は作り物、STAGE は表現ヘルパー
