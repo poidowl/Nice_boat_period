@@ -1394,6 +1394,34 @@ class PastTitles(Env, unittest.TestCase):
         self.assertGreater(len(mashups), 5)
         self.assertIn("WILDLY IMAGINATIVE", C.goal_system("maru3", 1))
 
+    def test_show_archive_showcase_skips_browser_rejected_works(self):
+        d = C.coop_dir(self.work) / "archive"
+        d.mkdir(parents=True, exist_ok=True)
+        bdir = self.work / "browser_src"
+        bdir.mkdir(parents=True, exist_ok=True)
+        (bdir / "metrics.jsonl").write_text("{}\n", encoding="utf-8")  # mark helper live
+        bad_code = "const x = 1;\nconst y = 2;\n"
+        good_code = "const g = new THREE.BoxGeometry(1, 1, 1);\nscene.add(new THREE.Mesh(g, new THREE.MeshStandardMaterial()));\n"
+        bad_sig = C.cc.sig_of(C.cc.check(bad_code).body.rstrip("\n") + "\n")
+        good_sig = C.cc.sig_of(C.cc.check(good_code).body.rstrip("\n") + "\n")
+        (d / "001-good.json").write_text(json.dumps({
+            "n": 1, "theme": "Good Cube", "title_ja": "よい立方体", "result": "complete", "code": good_code,
+        }), encoding="utf-8")
+        (d / "002-bad.json").write_text(json.dumps({
+            "n": 2, "theme": "Broken Const", "title_ja": "壊れコード", "result": "complete", "code": bad_code,
+        }), encoding="utf-8")
+        orig_wait = C._wait_showcase_status
+        C._SHOWCASE_REJECTED.clear()
+        try:
+            C._wait_showcase_status = lambda w, s, wait_s=1.2: "rejected" if s == bad_sig else "trial"
+            picked = C.show_archive_showcase(self.work)
+            self.assertIsNotNone(picked)
+            self.assertEqual(picked["sig"], good_sig)
+            self.assertEqual(picked["theme"], "Good Cube")
+        finally:
+            C._wait_showcase_status = orig_wait
+            C._SHOWCASE_REJECTED.clear()
+
 
 if __name__ == "__main__":
     unittest.main()

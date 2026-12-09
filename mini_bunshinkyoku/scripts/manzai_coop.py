@@ -336,7 +336,7 @@ def live_code(st: dict) -> str:
     return (st.get("piece") or {}).get("code") or st.get("last_code") or ""
 
 
-SHOWCASE_HOLD_SECS = 30.0   # 司会のスプール待ち＋読み上げ＋鑑賞時間ぶん、過去作品の画面を上書きしない
+SHOWCASE_HOLD_SECS = 45.0   # 司会のスプール待ち＋読み上げ＋鑑賞時間ぶん、過去作品の画面を上書きしない
 
 
 def _showcase_hold_path(work) -> Path:
@@ -1880,11 +1880,49 @@ def finish_piece(work, st: dict, result: str) -> None:
     st["next_actor"] = st["piece"]["first"]
 
 
-def show_archive_showcase(work, skip_sig: str = "") -> dict | None:
-    """待ち時間の間つなぎ用に、過去の完成作品を1つ選んでブラウザへ映す（進行中の state.json は触らない）。"""
+_SHOWCASE_REJECTED: set[str] = set()
+
+
+def _read_bad_sigs(work) -> set[str]:
+    p = Path(work) / "browser_src" / "coop_module.bad"
+    try:
+        return {ln.strip() for ln in p.read_text(encoding="utf-8").splitlines() if ln.strip()}
+    except OSError:
+        return set()
+
+
+def _browser_helper_live(work, max_age_s: float = 15.0) -> bool:
+    p = Path(work) / "browser_src" / "metrics.jsonl"
+    try:
+        return (time.time() - p.stat().st_mtime) <= max_age_s
+    except OSError:
+        return False
+
+
+def _wait_showcase_status(work, sig: str, wait_s: float = 1.2) -> str:
+    """browser_src_helper が sig を受け付けたか module_status.json で確認する。"""
+    p = Path(work) / "browser_src" / "module_status.json"
+    deadline = time.monotonic() + max(0.0, wait_s)
+    while True:
+        try:
+            d = json.loads(p.read_text(encoding="utf-8"))
+            if d.get("sig") == sig:
+                st = str(d.get("state") or "")
+                if st in ("trial", "ok", "rejected", "hang"):
+                    return st
+        except (OSError, ValueError):
+            pass
+        if time.monotonic() >= deadline:
+            return "timeout"
+        time.sleep(0.06)
+
+
+def show_archive_showcase(work, skip_sig: str = "", verify_wait_s: float = 1.2) -> dict | None:
+    """待ち時間の間つなぎ用に、Chrome で実際に描画できた過去の完成作品を1つ選んで映す（進行中の state.json は触らない）。"""
     d = coop_dir(work) / "archive"
     if not d.is_dir():
         return None
+    bad_sigs = _read_bad_sigs(work) | _SHOWCASE_REJECTED
     files = sorted(d.glob("*.json"), reverse=True)
     cands: list[dict] = []
     for p in files[:40]:
@@ -1900,6 +1938,8 @@ def show_archive_showcase(work, skip_sig: str = "") -> dict | None:
         except cc.Reject:
             continue
         sig = cc.sig_of(chk.body.rstrip("\n") + "\n")
+        if sig in bad_sigs:
+            continue
         cands.append({
             "n": rec.get("n") or 0,
             "theme": (rec.get("theme") or "").strip(),
@@ -1910,19 +1950,39 @@ def show_archive_showcase(work, skip_sig: str = "") -> dict | None:
         })
     if not cands:
         return None
-    preferred = [c for c in cands if c["result"] == "complete" and c["sig"] != skip_sig]
-    pool = preferred or [c for c in cands if c["sig"] != skip_sig] or cands
-    chosen = random.choice(pool[:12])
-    sig = cc.write_module(work, chosen["body"])
-    if not sig:
-        return None
-    hp = _showcase_hold_path(work)
+    cur_sig = ""
     try:
-        hp.parent.mkdir(parents=True, exist_ok=True)
-        hp.write_text(json.dumps({"until": time.time() + SHOWCASE_HOLD_SECS, "sig": sig}), encoding="utf-8")
+        cur_raw = (Path(work) / "browser_src" / "coop_module.js").read_text(encoding="utf-8")
+        if cur_raw.strip():
+            cur_sig = cc.sig_of(cur_raw.rstrip("\n") + "\n")
     except OSError:
         pass
-    return {"n": chosen["n"], "theme": chosen["theme"], "title_ja": chosen["title_ja"], "sig": sig}
+    avoid = {s for s in (skip_sig, cur_sig) if s}
+    preferred = [c for c in cands if c["result"] == "complete" and c["sig"] not in avoid]
+    others = [c for c in cands if c not in preferred and c["sig"] not in avoid]
+    random.shuffle(preferred)
+    random.shuffle(others)
+    ordered = preferred + others + [c for c in cands if c["sig"] in avoid]
+    helper_live = _browser_helper_live(work)
+    for chosen in ordered[:8]:
+        sig = cc.write_module(work, chosen["body"])
+        if not sig:
+            continue
+        if helper_live:
+            st = _wait_showcase_status(work, sig, wait_s=verify_wait_s)
+            if st in ("rejected", "hang"):
+                _SHOWCASE_REJECTED.add(sig)
+                continue
+            if st not in ("trial", "ok"):
+                continue
+        hp = _showcase_hold_path(work)
+        try:
+            hp.parent.mkdir(parents=True, exist_ok=True)
+            hp.write_text(json.dumps({"until": time.time() + SHOWCASE_HOLD_SECS, "sig": sig}), encoding="utf-8")
+        except OSError:
+            pass
+        return {"n": chosen["n"], "theme": chosen["theme"], "title_ja": chosen["title_ja"], "sig": sig}
+    return None
 
 
 def is_tiny_model(model: str) -> bool:
