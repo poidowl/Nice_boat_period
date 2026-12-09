@@ -215,24 +215,35 @@ def target_module_for_turn(turn: int) -> str:
 
 
 def validate_module_edit(target: str, new_mod: str, other_mod: str) -> tuple[bool, str, str]:
-    """編集した片方モジュールと相方モジュールを結合して coop_code.check に通す。
+    """編集した片方モジュール単体の括弧整合を厳密検査し、相方モジュールと結合して coop_code.check に通す。
     → (ok, bundled_body, reason)"""
+    if "return function update" in new_mod:
+        return False, "", "forbidden_return_update_in_module"
+    try:
+        chk_mod = cc.check(new_mod)
+    except cc.Reject as e:
+        return False, "", str(e)[:60]
+    if getattr(chk_mod, "repaired", False):
+        return False, "", "unbalanced_module_braces"
+    clean_mod = chk_mod.body
     if target == "logic":
-        if "function stepLogic" not in new_mod:
+        if "function stepLogic" not in clean_mod:
             return False, "", "missing_stepLogic"
-        if len(new_mod.splitlines()) > LOGIC_MAX_LINES:
-            return False, "", f"logic_too_long:{len(new_mod.splitlines())}>{LOGIC_MAX_LINES}"
-        bundled = bundle_split(new_mod, other_mod)
+        if len(clean_mod.splitlines()) > LOGIC_MAX_LINES:
+            return False, "", f"logic_too_long:{len(clean_mod.splitlines())}>{LOGIC_MAX_LINES}"
+        bundled = bundle_split(clean_mod, other_mod)
     else:
-        if "function renderVisual" not in new_mod:
+        if "function renderVisual" not in clean_mod:
             return False, "", "missing_renderVisual"
-        if len(new_mod.splitlines()) > VISUAL_MAX_LINES:
-            return False, "", f"visual_too_long:{len(new_mod.splitlines())}>{VISUAL_MAX_LINES}"
-        bundled = bundle_split(other_mod, new_mod)
+        if len(clean_mod.splitlines()) > VISUAL_MAX_LINES:
+            return False, "", f"visual_too_long:{len(clean_mod.splitlines())}>{VISUAL_MAX_LINES}"
+        bundled = bundle_split(other_mod, clean_mod)
     try:
         chk = cc.check(bundled)
     except cc.Reject as e:
         return False, "", str(e)[:60]
+    if getattr(chk, "repaired", False):
+        return False, "", "unbalanced_bundled_braces"
     return True, chk.body, ""
 
 
