@@ -1422,7 +1422,7 @@ class Show:
         return ""
 
     def announce_timeout(self, k: str | None, task_key: str, topic: str = "", min_elapsed: float = 0.0,
-                         cooldown: float = 20.0, error: str = "") -> bool:
+                         cooldown: float = 20.0, error: str = "", allow_showcase: bool = True) -> bool:
         """LLM タイムアウト・モデル載せ替え・応答待ち時に、誰がどんなトラブルで止まっているか＋経過時間＋過去作ショーケース＋技術小話を司会に言わせる。"""
         now = time.monotonic()
         slot = k or "all"
@@ -1436,7 +1436,7 @@ class Show:
             return False
         self._last_timeout_mc = now
         shown = None
-        if cp.coop_on(self.work):
+        if allow_showcase and cp.coop_on(self.work):
             shown = cp.show_archive_showcase(self.work, skip_sig=self._last_showcase_sig)
             if shown and shown.get("sig"):
                 self._last_showcase_sig = shown["sig"]
@@ -1538,7 +1538,8 @@ class Show:
                 err_s = str(m.get("error") or "")
                 self.mark_down(k, error=err_s)
                 if was_down and not self._hold_needed()[0]:
-                    self.announce_timeout(k, "reply", cooldown=45.0, error=err_s)
+                    # 相方が元気にライブコーディング進行中なので、画面（過去作上書き）は奪わずトラブル状況だけ報告
+                    self.announce_timeout(k, "reply", cooldown=90.0, error=err_s, allow_showcase=False)
         self.meas = meas
         self.log("measure", meas=meas)
         return meas
