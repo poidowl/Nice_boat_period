@@ -1422,6 +1422,34 @@ class PastTitles(Env, unittest.TestCase):
             C._wait_showcase_status = orig_wait
             C._SHOWCASE_REJECTED.clear()
 
+    def test_endless_special_never_closes_and_cleanly_deactivates(self):
+        spec = {
+            "endless": True,
+            "theme": "Endless Sumo Dohyo Battle",
+            "title_ja": "特別企画：無限大相撲",
+            "goal": "Two sumo wrestlers battling endlessly on a dohyo ring",
+            "done_when": "Endless polish of sumo anatomy, physics, salt, gyoji, and lighting",
+            "done_ja": "時間無制限で土俵の力士バトルを磨き続ける",
+            "lines": 750,
+        }
+        sp_path = self.work / "coop_special.json"
+        sp_path.write_text(json.dumps(spec, ensure_ascii=False), encoding="utf-8")
+        st = C.new_state()
+        self.assertTrue(C._apply_special_if_needed(self.work, st))
+        p = st["piece"]
+        self.assertTrue(p.get("endless"))
+        self.assertEqual(p["theme"], "Endless Sumo Dohyo Battle")
+        p["turn"] = C.MAX_TURNS + 5
+        p["last_grew_at"] = 1.0
+        p["code"] = "const a = 1;\n" * 760
+        self.assertIsNone(C.should_close(p, now=9999999.0))
+        out = C.apply_cycle(p, {"none": True, "missing": [], "fumble": False}, {"code": None, "fumble": False, "agree": True})
+        self.assertIsNone(out)
+        # Removing coop_special.json cleanly exits endless mode
+        sp_path.unlink()
+        self.assertTrue(C._apply_special_if_needed(self.work, st))
+        self.assertFalse(st["piece"].get("endless"))
+
 
 if __name__ == "__main__":
     unittest.main()

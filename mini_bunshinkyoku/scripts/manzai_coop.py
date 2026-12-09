@@ -200,6 +200,66 @@ def pick_goal_hint(rng=None) -> str:
 
 
 # ---- スイッチ -------------------------------------------------------------------------------------
+def load_special(work) -> dict | None:
+    """<work>/coop_special.json があれば特別企画設定を返す。無ければ None。"""
+    p = Path(work) / "coop_special.json"
+    if not p.is_file():
+        return None
+    try:
+        d = json.loads(p.read_text(encoding="utf-8"))
+        if isinstance(d, dict) and d.get("theme") and d.get("goal"):
+            return d
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+_ENDLESS_POLISH_HINTS = (
+    "refine both wrestlers' silhouettes, stances, arms, mawashi belts, and topknots",
+    "deepen bout physics: tachi-ai charge, pushing, slapping, grappling, balance, and ring-out throws",
+    "enrich the dohyo ring: clay texture, straw tawara bales, salt toss, and footwork dust bursts",
+    "add or polish the gyoji referee waving a gunbai fan and celebrating each bout winner before reset",
+    "elevate arena atmosphere: hanging yakata roof, warm overhead spotlights, shadows, and cheering crowd",
+    "add dramatic impact feedback: shockwaves, sweat sparks, subtle ring-out flash, and score lanterns",
+)
+
+
+def _apply_special_if_needed(work, st: dict) -> bool:
+    """<work>/coop_special.json の有無に合わせて特別企画モードを自動で開始・解除する。"""
+    sp = load_special(work)
+    piece = st["piece"]
+    if not sp:
+        if piece.get("endless"):
+            piece["endless"] = False
+            save_state(work, st)
+            return True
+        return False
+    want_theme = str(sp["theme"]).strip()
+    if st.get("phase") == "build" and piece.get("endless") and piece.get("theme") == want_theme:
+        return False
+    # 特別企画へ切り替え（現在の進行中コードがあればアーカイブは触らず、新規に特別企画を開始）
+    st["n"] = int(st.get("n") or 0) + 1
+    st["phase"] = "build"
+    st["next_actor"] = "robo"
+    now = time.time()
+    p = new_piece("maru3")
+    p.update({
+        "theme": want_theme,
+        "goal": str(sp["goal"]).strip(),
+        "done_when": str(sp.get("done_when") or sp["goal"]).strip(),
+        "title_ja": str(sp.get("title_ja") or want_theme).strip(),
+        "done_ja": str(sp.get("done_ja") or "時間無制限で磨き続ける").strip(),
+        "lines": int(sp.get("lines") or 750),
+        "coder": "maru3",
+        "endless": bool(sp.get("endless", True)),
+        "started_at": now,
+        "last_grew_at": now,
+    })
+    st["piece"] = p
+    save_state(work, st)
+    return True
+
+
 def coop_on(work) -> bool:
     return not (Path(work) / "coop.off").exists() and os.environ.get(
         "MANZAI_COOP", "1").strip().lower() not in ("0", "off", "false", "no")
@@ -1282,16 +1342,24 @@ def mac_user(piece: dict, pc: dict, note: str = "", memory_note: str = "",
     shown, has_fb = _shown_code(piece)
     n, now = piece_line_target(piece), code_line_count(piece.get("code") or "")
     budget = turn_edit_budget(piece.get("turn") or 0)
+    endless = bool(piece.get("endless"))
+    cyc_hdr = (
+        f"CYCLE {piece['turn'] + 1} (ENDLESS SPECIAL — no time or turn limit; keep polishing forever!)"
+        if endless else f"CYCLE {piece['turn'] + 1} of at most {MAX_TURNS}."
+    )
     if shown:
         s = (f"GOAL: {piece['goal']}\nDONE WHEN: {piece['done_when']}\n"
-             f"CODE LINES: {now} / {n} (the finished scene needs at least {n} non-empty lines; now {now}).\n"
-             f"CYCLE {piece['turn'] + 1} of at most {MAX_TURNS}. THIS TURN BUDGET: up to {budget} lines "
-             "(progressive growth: 16 -> 32 -> 64 -> 128). Write toward the GOAL, and fix any // rejected lines.\n"
-             "CODE now (line numbers are for EDIT hunks; do not type them):\n" + shown + "\n")
+             f"CODE LINES: {now} / {n} (target {n} non-empty lines; now {now}).\n"
+             f"{cyc_hdr} THIS TURN BUDGET: up to {budget} lines "
+             "(progressive growth: 16 -> 32 -> 64 -> 128). Write toward the GOAL, and fix any // rejected lines.\n")
+        if endless and now >= 480:
+            s += ("ENDLESS POLISH MODE: Code is already rich — use @@ replace to upgrade existing rendering, "
+                  "anatomy, bout physics, lighting, and atmosphere while staying cleanly under 760 lines.\n")
+        s += "CODE now (line numbers are for EDIT hunks; do not type them):\n" + shown + "\n"
     else:
         s = (f"GOAL: {piece['goal']}\nDONE WHEN: {piece['done_when']}\n"
-             f"CODE LINES: {now} / {n} (the finished scene needs at least {n} non-empty lines; now {now}).\n"
-             f"CYCLE {piece['turn'] + 1} of at most {MAX_TURNS}. THIS TURN BUDGET: AT MOST {budget} lines "
+             f"CODE LINES: {now} / {n} (target {n} non-empty lines; now {now}).\n"
+             f"{cyc_hdr} THIS TURN BUDGET: AT MOST {budget} lines "
              "(progressive growth: 16 -> 32 -> 64 -> 128).\n"
              f"CODE now: (empty). Start with CODE: and write a COMPLETE, RUNNABLE rough sketch in AT MOST {budget} lines "
              "(simple silhouette, 1-2 basic meshes/lights, and `return function update(t, dt) { ... };` at the end) "
@@ -1471,7 +1539,8 @@ class WriteParser:
                 "add": [], "fumble": agree is not True and not has, "over": self.over}
 
 
-def edit_code(old: str, mac: dict, salvage: bool = False, allow_rewrite: bool = False) -> dict:
+def edit_code(old: str, mac: dict, salvage: bool = False, allow_rewrite: bool = False,
+              allow_equal_replace: bool = False) -> dict:
     """Mac の編集を当てて、転写の検査に通す。→ {"ok", "code", "summary", "add"(左に出す行), "reason", "feedback"}。
     通らなければ ok=False（何も変えない）。落ちた行は feedback に // で残す（piece['code'] には入れない）。
     salvage=True なら、検査に落ちた行だけ外して通る部分を入れる（外した行は feedback に // で残して PC の手直し待ちにする）。
@@ -1496,7 +1565,7 @@ def edit_code(old: str, mac: dict, salvage: bool = False, allow_rewrite: bool = 
     if (old or "").strip() and not allow_rewrite:
         n_add_raw = len(info.get("added") or [])
         n_rem_raw = int(info.get("removed") or 0)
-        max_del = n_add_raw // 2
+        max_del = n_add_raw if allow_equal_replace else (n_add_raw // 2)
         if n_rem_raw > max_del:
             err_msg = f"too_many_deletes:{n_rem_raw}>{max_del} (added {n_add_raw})"
             return _fail(f"too_many_deletes:{n_rem_raw}>{max_del}", err_msg)
@@ -1603,7 +1672,10 @@ def note_browser_status(work, piece: dict, now=None) -> None:
 
 
 def should_close(piece: dict, now=None) -> str | None:
-    """完成にする理由。連続落ち・行数停滞・実描画停滞、または行数目標達成＋実描画OKの回転条件。"""
+    """完成にする理由。連続落ち・行数停滞・実描画停滞、または行数目標達成＋実描画OKの回転条件。
+    特別企画（endless=True）では時間・停滞・連続落ちによる自動終了を行わない。"""
+    if piece.get("endless"):
+        return None
     now = time.time() if now is None else now
     if lines_met(piece) and consecutive_fumbles(piece) >= MAX_FUMBLES_WHEN_LINES_MET:
         return "fumbles"
@@ -1636,7 +1708,8 @@ def apply_cycle(piece: dict, pc: dict, mac: dict) -> str | None:
         if mac.get("fumble") and mac.get("feedback") is not None:
             append_feedback(piece, mac["feedback"], mac.get("reason") or "")
     note_growth(piece, before, code_line_count(piece.get("code") or ""), repaired=bool(mac.get("repaired")))
-    done = pc_none and lines_met(piece)
+    endless = bool(piece.get("endless"))
+    done = pc_none and lines_met(piece) and not endless
     fumble = bool((pc.get("fumble") or mac.get("fumble")) and not done)
     reason = turn_reason(pc, mac, fumble)
     pick_text = mac.get("pick_text") or pc.get("pick_text") or ""
@@ -1648,6 +1721,8 @@ def apply_cycle(piece: dict, pc: dict, mac: dict) -> str | None:
         "reason": reason,
         "fumble": fumble,
     })
+    if endless:
+        return None
     if done:
         piece["close_why"] = "none"
         return "complete"
@@ -2006,6 +2081,7 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
     streamer = streamer or sp.stream_yielding
     st = load_state(work)
     st, rolled = rollback_if_blocked(work, st)
+    _apply_special_if_needed(work, st)
     robo_entry = brains.get("robo")
     robo_model = str(robo_entry[1]) if isinstance(robo_entry, (tuple, list)) and len(robo_entry) >= 2 else ""
     tiny_robo = is_tiny_model(robo_model) and "maru3" in brains
@@ -2155,13 +2231,18 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                             put("# PICK: " + text)
 
                 empty = not (piece.get("code") or "").strip()
+                endless = bool(piece.get("endless"))
                 if tiny_robo and reviewer == "robo":
-                    if not empty and lines_met(piece) and not piece.get("browser_broken") and not note:
+                    if not empty and lines_met(piece) and not piece.get("browser_broken") and not note and not endless:
                         pc_res = {"jab": "", "missing": [], "none": True, "pick": 0,
                                   "pick_text": "", "add": [], "fumble": False}
                     else:
-                        pc_res = {"jab": "", "missing": ["layer more luminous motion and polish"], "none": False,
-                                  "pick": 1, "pick_text": "layer more luminous motion and polish", "add": [], "fumble": False}
+                        hint = (
+                            _ENDLESS_POLISH_HINTS[(n - 1) % len(_ENDLESS_POLISH_HINTS)]
+                            if endless else "layer more luminous motion and polish"
+                        )
+                        pc_res = {"jab": "", "missing": [hint], "none": False,
+                                  "pick": 1, "pick_text": hint, "add": [], "fumble": False}
                 else:
                     try:
                         ask(reviewer, pc_system(rev_name, coder_name), pc_user(piece, note), PC_TOKENS, route_pc,
@@ -2171,11 +2252,12 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                     pc_res = pc_p.result()
                     if pc_res["fumble"]:
                         put(f"!! {rev_name} fumbled: nothing usable")
-                if pc_res["none"] and not empty:
-                    status = f"cycle {n}/{MAX_TURNS} {rev_name}: NOTHING MISSING"
+                cyc_den = "INF" if endless else str(MAX_TURNS)
+                if pc_res["none"] and not empty and not endless:
+                    status = f"cycle {n}/{cyc_den} {rev_name}: NOTHING MISSING"
                     marks = []
                 else:
-                    status = f"cycle {n}/{MAX_TURNS} {rev_name}: {len(pc_res['missing'])} missing"
+                    status = f"cycle {n}/{cyc_den} {rev_name}: {len(pc_res['missing'])} missing"
                     marks = [(">>" if i == pc_res["pick"] else "  ", f"{i}. {m}")
                              for i, m in enumerate(pc_res["missing"], 1)]
                 show_card(piece, status, marks)
@@ -2183,8 +2265,8 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                 if should_stop():
                     ok = False
                 else:
-                    # 行の目標を満たして reviewer が NONE なら、coder には聞かずに完成
-                    if pc_res.get("none") and not empty and lines_met(piece):
+                    # 行の目標を満たして reviewer が NONE なら、coder には聞かずに完成（特別企画 endless では終了しない）
+                    if pc_res.get("none") and not empty and lines_met(piece) and not endless:
                         mac_res = {"comment": "", "agree": True, "missing": [], "none": False, "pick": 0,
                                    "pick_text": "", "add": [], "code": None, "fumble": False, "reason": ""}
                         finishing = True
@@ -2252,7 +2334,9 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                             cm.record_idea(work, piece.get("theme") or "", mac_res["idea"], turn=n)
                     if not finishing:
                         allow_rw = bool(piece.get("browser_broken")) and int(piece.get("turn") or 0) >= cv.BROKEN_REWRITE_TURNS
-                        ed = edit_code(piece.get("code") or "", mac_res, salvage=True, allow_rewrite=allow_rw)
+                        allow_eq = endless and code_line_count(piece.get("code") or "") >= 480
+                        ed = edit_code(piece.get("code") or "", mac_res, salvage=True, allow_rewrite=allow_rw,
+                                       allow_equal_replace=allow_eq)
                         if not ed["ok"] and ed["reason"] not in ("no_edit", "too_long"):
                             first_snip = next((x.strip() for x in (mac_res.get("lines") or []) if x.strip() and not x.strip().startswith("@@")), "")
                             cm.record_failure(work, piece.get("theme") or "", ed["reason"], ed.get("explain") or "", snippet=first_snip, source="python")
@@ -2271,7 +2355,8 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                                     if rev_res.get("idea"):
                                         cm.record_idea(work, piece.get("theme") or "", rev_res["idea"], turn=n)
                                     if rev_res.get("lines"):
-                                        ed2 = edit_code(piece.get("code") or "", rev_res, salvage=True, allow_rewrite=allow_rw)
+                                        ed2 = edit_code(piece.get("code") or "", rev_res, salvage=True, allow_rewrite=allow_rw,
+                                                        allow_equal_replace=allow_eq)
                                         if ed2["ok"]:
                                             mac_res = rev_res
                                             ed = ed2
@@ -2306,6 +2391,15 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                     stats["turns"] += 1
                     show_card(piece, status, marks)
                     save_state(work, st)
+                    if endless and piece.get("code") and piece["turn"] % 10 == 0:
+                        try:
+                            ad = coop_dir(work) / "archive"
+                            ad.mkdir(parents=True, exist_ok=True)
+                            (ad / f"special-{int(st.get('n') or 0):03d}-cycle-{piece['turn']:03d}.js").write_text(
+                                piece["code"].rstrip("\n") + "\n", encoding="utf-8",
+                            )
+                        except OSError:
+                            pass
                     if piece.get("code"):
                         heal_module(work, st)    # 検査に通ったコードだけ、状態を書いた後に転写
                     stats["summary_ja"] = cc.summary_ja(piece.get("code") or "")
