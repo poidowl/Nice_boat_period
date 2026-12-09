@@ -79,6 +79,7 @@ import manzai_coop as cp  # noqa: E402
 import manzai_comments as cm  # noqa: E402
 import manzai_guard as guard  # noqa: E402
 import manzai_mc as mc  # noqa: E402
+import mc_brain as mcb  # noqa: E402
 import manzai_selfportrait as sp  # noqa: E402
 import manzai_telemetry as mt  # noqa: E402
 import manzai_topics as tp  # noqa: E402
@@ -1131,6 +1132,15 @@ class Show:
         self.recent: dict[str, list[dict]] = {k: [] for k in KEYS}  # 直近の行の指標（意外さ・作り直し）
         self.topic_pool = tp.TopicPool(self.work, TOPICS, cap=args.topic_stock_cap, window=args.topic_window,
                                        window_hours=args.topic_window_hours)
+        mc_url = "" if getattr(args, "no_mc_llm", False) else (getattr(args, "mc_url", "") or "")
+        mc_model = getattr(args, "mc_model", "") or "qwen4-35b-a3b-gsq-rco-iq3_s"
+        self.mc_brain = mcb.McBrain(
+            mc_url,
+            mc_model,
+            pc_gate=self.brains["robo"].gate,
+            min_gap_s=24.0,
+        )
+        self._mc_banter_count = 0
         self.log("topic_state", path=str(self.topic_pool.path), loaded=self.topic_pool.loaded,
                  error=self.topic_pool.load_error, gen=bool(args.topic_gen))
 
@@ -1367,7 +1377,51 @@ class Show:
         self.log("timeout_mc", who=k or "all", task=task_key, elapsed_s=round(elapsed, 1),
                  showcase=(shown.get("theme") if shown else ""))
         self.say_mc(ja, topic, en=en)
+        if k != "robo" and self.mc_llm_on():
+            snap = cp.snapshot(self.work) if cp.coop_on(self.work) else {}
+            quip = self.mc_brain.timeout_quip(
+                k, task_key,
+                title_ja=str(snap.get("title_ja") or snap.get("theme") or ""),
+                showcase_ja=str((shown or {}).get("title_ja") or (shown or {}).get("theme") or ""),
+            )
+            if quip:
+                self.log("mc_llm", text=quip, **self.mc_brain.last_meta)
+                self.say_mc(quip, topic, kind="llm")
+            elif self.mc_brain.last_meta and not self.mc_brain.last_meta.get("ok"):
+                self.log("mc_llm_skip", **self.mc_brain.last_meta)
         return True
+
+    def mc_llm_on(self) -> bool:
+        if self.a.no_mc or getattr(self.a, "no_mc_llm", False):
+            return False
+        if not self.mc_brain.enabled():
+            return False
+        if os.environ.get("MANZAI_MC_LLM", "1").strip().lower() in ("0", "off", "false", "no"):
+            return False
+        return not (self.work / "mc_llm.off").exists()
+
+    def _maybe_mc_chime(self, topic: str) -> None:
+        """漫才の合間（Mac の発話直後）に、一定回数ごとに司会ぬくみが生ツッコミを1文差し込む。"""
+        every = max(2, int(getattr(self.a, "mc_every", 4) or 4))
+        self._mc_banter_count += 1
+        if self._mc_banter_count % every != 0:
+            return
+        if not self.mc_llm_on() or not self.mc_brain.available():
+            return
+        snap = cp.snapshot(self.work) if cp.coop_on(self.work) else {}
+        line = self.mc_brain.chime_in(
+            self.lines,
+            theme=str(snap.get("theme") or ""),
+            title_ja=str(snap.get("title_ja") or ""),
+        )
+        if line:
+            self.log("mc_llm", text=line, **self.mc_brain.last_meta)
+            self.say_mc(line, topic, kind="llm")
+            self.lines.append(("mc", line))
+            if len(self.lines) > 30:
+                self.lines = self.lines[-30:]
+        elif self.mc_brain.last_meta and not self.mc_brain.last_meta.get("ok"):
+            self.log("mc_llm_skip", **self.mc_brain.last_meta)
 
     # -- measurement
     def measure(self) -> dict:
@@ -2147,6 +2201,20 @@ class Show:
                            f"{retro.get('code_lines', 0)} lines, fumbles={retro.get('fumble_count', 0)} ({rsns}), "
                            f"ideas saved: {ideas}. Roast the mistakes and tease the next piece!")
                     self.en_lines.append(("maru3", cue))
+                    if self.mc_llm_on():
+                        rev = self.mc_brain.review_piece(
+                            title_ja=str((getattr(subj, "outcome", None) or {}).get("title_ja") or ""),
+                            theme=str(retro.get("theme") or ""),
+                            code_lines=int(retro.get("code_lines") or 0),
+                            turns=int(retro.get("turns") or 0),
+                            fumbles=int(retro.get("fumble_count") or 0),
+                            summary_ja=str((getattr(subj, "outcome", None) or {}).get("summary_ja") or ""),
+                        )
+                        if rev:
+                            self.log("mc_llm", text=rev, **self.mc_brain.last_meta)
+                            self.say_mc(rev, topic, kind="llm")
+                        elif self.mc_brain.last_meta and not self.mc_brain.last_meta.get("ok"):
+                            self.log("mc_llm_skip", **self.mc_brain.last_meta)
         keep = []
         for seq, t, t0 in self._viewer_pending:
             st = self._terminal(seq)
@@ -2272,6 +2340,8 @@ class Show:
                 self.log("line_failed", who=k)
                 if self.down >= set(KEYS):
                     break
+            elif k == "maru3":
+                self._maybe_mc_chime(topic)
             if guard.in_rut([t for _, t in self.lines[start:]]):
                 self.log("rut", score=guard.rut_score([t for _, t in self.lines[start:]]))
                 self.say_mc(mc.rut_break(), topic)
@@ -2452,6 +2522,8 @@ class Show:
                 self.log("line_failed", who=k)
                 if self.down >= set(KEYS):
                     break
+            elif k == "maru3":
+                self._maybe_mc_chime(topic)
             if guard.in_rut([t for _, t in self.lines[start:]]):
                 self.log("rut", score=guard.rut_score([t for _, t in self.lines[start:]]))
                 self.say_mc(mc.rut_break(), topic)
@@ -2574,6 +2646,14 @@ def build_args(argv=None):
     p.add_argument("--robo-model", default=e("MANZAI_ROBO_MODEL", "Qwen4-35B-A3B"))
     p.add_argument("--maru3-url", default=e("MANZAI_MARU3_URL", "http://192.168.50.185:8090/v1"))
     p.add_argument("--maru3-model", default=e("MANZAI_MARU3_MODEL", "Qwen4-35B-A3B"))
+    p.add_argument("--mc-url", default=e("MANZAI_MC_URL", ""),
+                   help="司会（ぬくみ）専用 LLM エンドポイント（例: http://192.168.50.228:8081/v1）。空ならテンプレ司会のみ")
+    p.add_argument("--mc-model", default=e("MANZAI_MC_MODEL", "qwen4-35b-a3b-gsq-rco-iq3_s"),
+                   help="司会（ぬくみ）専用 LLM モデル名")
+    p.add_argument("--mc-every", type=int, default=int(e("MANZAI_MC_EVERY", "4")),
+                   help="司会（ぬくみ）が漫才へ生ツッコミを差し込む間隔（Mac の発話回数、既定 4）")
+    p.add_argument("--no-mc-llm", action="store_true",
+                   help="司会（ぬくみ）の LLM 脳を無効化しテンプレ司会のみにする")
     p.add_argument("--robo-cb-model", default=e("MANZAI_ROBO_CB_MODEL", "Qwen4-35B-A3B UD-Q4_K_XL"),
                    help="C.B. 1行目: PC 側のモデル名（量子化込み）。起動時に /v1/models に量子化名があればそちらを優先")
     p.add_argument("--robo-spec", default=e("MANZAI_ROBO_SPEC", "32GB RAM Gefo4060"), help="C.B. 2行目: PC のマシン構成")
