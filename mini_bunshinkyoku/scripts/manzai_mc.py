@@ -222,11 +222,38 @@ def rut_break() -> str:
     return "おっと、さっきから同じ話がぐるぐるしてますね。ここで次のお題にいきましょう。"
 
 
-def standin_start(down: str, up: str) -> str:
+def classify_trouble(error: str) -> tuple[str, str]:
+    """生のネットワーク / HTTP / LLM エラー文字列から、視聴者向けの分かりやすい原因（日, 英）を返す。"""
+    s = (error or "").strip().lower()
+    if not s:
+        return ("応答なし（状態を確認中）", "no response")
+    if "connection refused" in s or "errno 61" in s or "errno 111" in s:
+        return ("接続拒否（サーバー停止またはモデル載せ替え中）", "connection refused (swapping model or restarting)")
+    if "503" in s or "loading model" in s or "service unavailable" in s:
+        return ("モデル読み込み中（HTTP 503）", "loading model (HTTP 503)")
+    if "404" in s or "not found" in s or "no such model" in s:
+        return ("モデル名不一致（HTTP 404・新モデル名を確認中）", "model not found (HTTP 404, checking new model)")
+    if any(x in s for x in ("500", "502", "504", "bad gateway", "internal server error")):
+        return ("サーバー内部エラー（起動または切替処理中）", "server error (restarting or switching)")
+    if "timed out" in s or "timeout" in s:
+        return ("応答タイムアウト（長考または高負荷）", "response timed out (heavy load)")
+    if any(x in s for x in ("remotedisconnected", "connection reset", "broken pipe", "closed connection", "eof")):
+        return ("通信が途中で切断（サーバー再起動中）", "connection dropped (server restarting)")
+    if any(x in s for x in ("no route to host", "host is down", "network is unreachable", "nodename nor servname")):
+        return ("ネットワーク到達不可（マシン停止またはLAN切断）", "host unreachable (machine offline)")
+    return ("通信エラー（復旧を確認中）", "connection error (checking recovery)")
+
+
+def standin_start(down: str, up: str, error: str = "") -> str:
+    if error:
+        tr_ja, _ = classify_trouble(error)
+        return f"{CHAR[down]}が応答しません（原因：{tr_ja}）。しばらく{CHAR[up]}が{CHAR[down]}の分も二役でつなぎます。"
     return f"{CHAR[down]}が応答しないので、しばらく{CHAR[up]}が{CHAR[down]}の分も二役でしゃべります。"
 
 
-def standin_end(back: str) -> str:
+def standin_end(back: str, new_model: str = "") -> str:
+    if new_model:
+        return f"{CHAR[back]}が新モデル「{new_model}」で戻ってきました！ここから本人がしゃべります。"
     return f"{CHAR[back]}が戻ってきました。ここから本人がしゃべります。"
 
 
@@ -334,16 +361,22 @@ def timeout_wait(
     elapsed_sec: float,
     trivia_idx: int | None = None,
     showcase: dict | None = None,
+    error: str = "",
 ) -> tuple[str, str]:
-    """LLM タイムアウト・応答待ち中の司会アナウンス（日本語, ASCII 英語字幕）を返す。LLM 不要。"""
+    """LLM タイムアウト・モデル載せ替え・応答待ち中の司会アナウンス（日本語, ASCII 英語字幕）を返す。LLM 不要。"""
     who_ja = CHAR[k] if (k and k in CHAR) else "MacとPC"
     who_en = CHAR[k] if (k and k in CHAR) else "Mac and PC"
     task_ja, task_en = WAIT_TASKS.get(task_key, WAIT_TASKS["reply"])
     el_ja = elapsed_ja(elapsed_sec)
     el_en = elapsed_en(elapsed_sec)
 
-    ja_parts = [f"ただいま{who_ja}が{task_ja}をするのを待っています。この状態になってから{el_ja}経っています。"]
-    en_head = f"Waiting for {who_en} ({task_en}), {el_en} elapsed."
+    if error:
+        tr_ja, tr_en = classify_trouble(error)
+        ja_parts = [f"ただいま{who_ja}が{task_ja}で応答していません。原因は「{tr_ja}」で、{el_ja}経っています。"]
+        en_head = f"{who_en} unavailable ({tr_en}), {el_en} elapsed."
+    else:
+        ja_parts = [f"ただいま{who_ja}が{task_ja}をするのを待っています。この状態になってから{el_ja}経っています。"]
+        en_head = f"Waiting for {who_en} ({task_en}), {el_en} elapsed."
 
     if showcase:
         title_ja = str(showcase.get("title_ja") or "").strip()

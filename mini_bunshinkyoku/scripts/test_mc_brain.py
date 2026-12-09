@@ -82,6 +82,35 @@ class TestMcBrain(unittest.TestCase):
         )
         self.assertIsNone(brain.timeout_quip("robo", "line", title_ja="重力ピンボール網"))
 
+    def test_classify_trouble_and_timeout_wait_with_error_and_showcase(self):
+        import manzai_mc as mc
+        ja_ref, en_ref = mc.classify_trouble("URLError: [Errno 61] Connection refused")
+        self.assertIn("モデル載せ替え", ja_ref)
+        self.assertIn("connection refused", en_ref)
+
+        ja_503, _ = mc.classify_trouble("HTTP Error 503: Loading model")
+        self.assertIn("読み込み中", ja_503)
+
+        ja_404, _ = mc.classify_trouble("HTTP Error 404: Model not found")
+        self.assertIn("404", ja_404)
+
+        ja_to, _ = mc.classify_trouble("TimeoutError: timed out")
+        self.assertIn("タイムアウト", ja_to)
+
+        ja, en = mc.timeout_wait(
+            "maru3", "reply", 42.0, trivia_idx=0,
+            showcase={"n": 10, "theme": "Space Ramen", "title_ja": "宇宙ラーメン丼"},
+            error="URLError: [Errno 61] Connection refused",
+        )
+        self.assertIn("Mac", ja)
+        self.assertIn("接続拒否", ja)
+        self.assertIn("宇宙ラーメン丼", ja)
+        self.assertIn("42秒", ja)
+        self.assertTrue(all(32 <= ord(c) < 127 for c in en), en)
+
+        self.assertIn("モデル載せ替え", mc.standin_start("robo", "maru3", error="Connection refused"))
+        self.assertIn("Gemma-4-27B", mc.standin_end("maru3", new_model="Gemma-4-27B"))
+
 
 if __name__ == "__main__":
     unittest.main()

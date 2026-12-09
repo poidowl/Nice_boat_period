@@ -1010,6 +1010,30 @@ def cb_label_from_model_id(model_id: str) -> str | None:
     return f"{head} {m.group(0)}".strip() if head else m.group(0)
 
 
+def detect_live_model_id(url: str, timeout: float = 3.0) -> tuple[str | None, str | None]:
+    """GET <url>/models から (生モデルID, C.B.表示名) を返す。取れないときは (None, None)。"""
+    try:
+        with urllib.request.urlopen(url.rstrip("/") + "/models", timeout=timeout) as r:
+            obj = json.loads(r.read().decode("utf-8", "replace"))
+    except (urllib.error.URLError, OSError, ValueError):
+        return None, None
+    items = (obj.get("data") or obj.get("models") or []) if isinstance(obj, dict) else []
+    for item in items:
+        if isinstance(item, dict):
+            raw_id = str(item.get("id") or item.get("model") or item.get("name") or "").strip()
+            if not raw_id:
+                continue
+            lab = cb_label_from_model_id(raw_id)
+            if not lab:
+                # 量子化名がない oMLX 等の短いIDはそのまま表示名候補にする（例: Qwen4-35B-A3B）
+                base = raw_id.replace("\\", "/").rsplit("/", 1)[-1]
+                base = re.sub(r"\.gguf$", "", base, flags=re.I)
+                if 2 <= len(base) <= 36:
+                    lab = base
+            return raw_id, lab
+    return None, None
+
+
 def detect_cb_model(url: str, timeout: float = 3.0) -> str | None:
     """GET <url>/models（読むだけ）。取れない・量子化名が無いときは None。"""
     try:
@@ -1085,6 +1109,7 @@ class Show:
         self.lines: list[tuple[str, str]] = []  # (key, 日本語) 流した漫才の行（声・本体字幕）
         self.en_lines: list[tuple[str, str]] = []  # (key, English) 同じ順の英語（次の生成の履歴・フラッシュ字幕）
         self.down: set[str] = set()
+        self.down_reason: dict[str, str] = {}
         self._wait_since: dict[str, float] = {}
         self._last_timeout_mc: float = 0.0
         self._trivia_idx: int = 0
@@ -1333,37 +1358,67 @@ class Show:
             return self.brains["maru3"], True
         return self.brains[k], False
 
-    def mark_down(self, k: str) -> None:
+    def mark_down(self, k: str, error: str = "") -> None:
+        if error:
+            self.down_reason[k] = str(error)[:140]
         if k not in self.down:
             self.down.add(k)
             self._wait_since.setdefault(k, time.monotonic())
             prev_lvl, new_lvl, rsn = self.simmer.reset_to_zero("brain_down")
             if prev_lvl != new_lvl:
                 self.log("simmer", prev=prev_lvl, level=new_lvl, label=self.simmer.label(), reason=rsn)
-            self.log("brain_down", who=k)
-            if OTHER[k] not in self.down:
-                self.say_mc(mc.standin_start(k, OTHER[k]))
+            self.log("brain_down", who=k, err=self.down_reason.get(k, ""))
+            can_cover = (
+                OTHER[k] not in self.down
+                and not (k == "maru3" and getattr(self.brains["robo"], "is_quark", lambda: False)())
+            )
+            if can_cover:
+                self.say_mc(mc.standin_start(k, OTHER[k], error=self.down_reason.get(k, "")))
 
-    def mark_up(self, k: str) -> None:
+    def mark_up(self, k: str, new_model: str = "") -> None:
         self.clear_wait(k)
+        self.down_reason.pop(k, None)
         if k in self.down:
             self.down.discard(k)
-            self.log("brain_up", who=k)
-            self.say_mc(mc.standin_end(k))
+            self.log("brain_up", who=k, **({"new_model": new_model} if new_model else {}))
+            self.say_mc(mc.standin_end(k, new_model=new_model))
 
     def clear_wait(self, k: str | None) -> None:
         if k:
             self._wait_since.pop(k, None)
         self._wait_since.pop("all", None)
 
+    def _hold_needed(self) -> tuple[bool, str | None]:
+        """漫才・制作を一時停止して「トラブル実況＋過去作ショーケース場繋ぎ」に徹すべき状態か。
+        - 両機ダウン → (True, None)
+        - Mac ダウンかつ PC が英語専用 Quark-150M → (True, "maru3")"""
+        if self.down >= set(KEYS):
+            return True, None
+        if "maru3" in self.down and getattr(self.brains.get("robo"), "is_quark", lambda: False)():
+            return True, "maru3"
+        return False, None
+
+    def _error_for(self, k: str | None, explicit: str = "") -> str:
+        if explicit:
+            return str(explicit)[:140]
+        if k and self.down_reason.get(k):
+            return self.down_reason[k]
+        for kk in ("maru3", "robo"):
+            if kk in self.down and self.down_reason.get(kk):
+                return self.down_reason[kk]
+        return ""
+
     def announce_timeout(self, k: str | None, task_key: str, topic: str = "", min_elapsed: float = 0.0,
-                         cooldown: float = 20.0) -> bool:
-        """LLM タイムアウト・応答待ち時に、誰が何待ちか＋経過時間＋過去作ショーケース＋技術小話を司会に言わせる。"""
+                         cooldown: float = 20.0, error: str = "") -> bool:
+        """LLM タイムアウト・モデル載せ替え・応答待ち時に、誰がどんなトラブルで止まっているか＋経過時間＋過去作ショーケース＋技術小話を司会に言わせる。"""
         now = time.monotonic()
         slot = k or "all"
         if slot not in self._wait_since:
             self._wait_since[slot] = now - max(0.0, float(min_elapsed))
         elapsed = max(float(min_elapsed), now - self._wait_since[slot])
+        err_msg = self._error_for(k, error)
+        if k and err_msg:
+            self.down_reason[k] = err_msg
         if self.a.no_mc or (now - self._last_timeout_mc) < cooldown:
             return False
         self._last_timeout_mc = now
@@ -1372,10 +1427,10 @@ class Show:
             shown = cp.show_archive_showcase(self.work, skip_sig=self._last_showcase_sig)
             if shown and shown.get("sig"):
                 self._last_showcase_sig = shown["sig"]
-        ja, en = mc.timeout_wait(k, task_key, elapsed, trivia_idx=self._trivia_idx, showcase=shown)
+        ja, en = mc.timeout_wait(k, task_key, elapsed, trivia_idx=self._trivia_idx, showcase=shown, error=err_msg)
         self._trivia_idx += 1
         self.log("timeout_mc", who=k or "all", task=task_key, elapsed_s=round(elapsed, 1),
-                 showcase=(shown.get("theme") if shown else ""))
+                 err=err_msg[:100], showcase=(shown.get("theme") if shown else ""))
         self.say_mc(ja, topic, en=en)
         if k != "robo" and self.mc_llm_on():
             snap = cp.snapshot(self.work) if cp.coop_on(self.work) else {}
@@ -1421,6 +1476,26 @@ class Show:
         elif self.mc_brain.last_meta and not self.mc_brain.last_meta.get("ok"):
             self.log("mc_llm_skip", action=action_ja, **self.mc_brain.last_meta)
 
+    def _refresh_model_if_swapped(self, k: str) -> str:
+        """モデル載せ替え後、/v1/models の新モデルIDを自動検出して追従する。変わった表示名を返す。"""
+        b = self.brains[k]
+        if getattr(self.a, "no_detect_model", False) or not getattr(b, "url", ""):
+            return ""
+        raw_id, lab = detect_live_model_id(b.url, timeout=2.5)
+        if not raw_id:
+            return ""
+        changed_label = ""
+        if raw_id != b.model:
+            old_m = b.model
+            b.model = raw_id
+            if lab:
+                b.cb_model = lab
+            changed_label = b.cb_model or raw_id
+            self.log("model_swapped", who=k, old_model=old_m, new_model=raw_id, cb_model=b.cb_model)
+        elif lab and lab != b.cb_model:
+            b.cb_model = lab
+        return changed_label
+
     # -- measurement
     def measure(self) -> dict:
         meas = {}
@@ -1434,9 +1509,23 @@ class Show:
                 if k in self.meas:
                     meas[k] = self.meas[k]
                 continue
+            swapped = self._refresh_model_if_swapped(k) if k in self.down else ""
             m = b.probe()
+            if not m.get("ok") and "404" in str(m.get("error") or ""):
+                # 稼働中にモデルが別名へ載せ替わって 404 になった場合は即座に追従して再プローブ
+                sw2 = self._refresh_model_if_swapped(k)
+                if sw2:
+                    swapped = sw2
+                    m = b.probe()
             meas[k] = m
-            (self.mark_up if m.get("ok") else self.mark_down)(k)
+            if m.get("ok"):
+                self.mark_up(k, new_model=swapped)
+            else:
+                was_down = k in self.down
+                err_s = str(m.get("error") or "")
+                self.mark_down(k, error=err_s)
+                if was_down and not self._hold_needed()[0]:
+                    self.announce_timeout(k, "reply", cooldown=45.0, error=err_s)
         self.meas = meas
         self.log("measure", meas=meas)
         return meas
@@ -1716,10 +1805,13 @@ class Show:
             except LlmError as e:
                 err_s = str(e)[:120]
                 self.log("llm_error", who=k, machine=brain.label, err=err_s)
-                self.announce_timeout(k, role if role in ("boke", "tsukkomi") else "line",
-                                      topic, min_elapsed=time.monotonic() - t_call)
                 if not standin:
-                    self.mark_down(k)
+                    self.mark_down(k, error=err_s)
+                self.announce_timeout(k, role if role in ("boke", "tsukkomi") else "line",
+                                      topic, min_elapsed=time.monotonic() - t_call, error=err_s)
+                if not standin:
+                    if self._hold_needed()[0]:
+                        return None
                     if OTHER[k] in self.down:
                         return None
                     continue
@@ -2343,7 +2435,7 @@ class Show:
             topic = self.board.label_ja()
             if not self.air_llm(k, role, topic, extra):
                 self.log("line_failed", who=k)
-                if self.down >= set(KEYS):
+                if self._hold_needed()[0]:
                     break
             elif k == "maru3":
                 self._maybe_mc_chime(topic)
@@ -2525,7 +2617,7 @@ class Show:
             k, role = turns.pop(0)
             if not self.air_llm(k, role, topic, extra):
                 self.log("line_failed", who=k)
-                if self.down >= set(KEYS):
+                if self._hold_needed()[0]:
                     break
             elif k == "maru3":
                 self._maybe_mc_chime(topic)
@@ -2604,11 +2696,12 @@ class Show:
                 self.beat_off()
                 time.sleep(2.0)
                 continue
-            if self.down >= set(KEYS):
-                self.log("all_down")
-                self.announce_timeout(None, "reply", cooldown=60.0)
+            hold, hold_who = self._hold_needed()
+            if hold:
+                self.log("all_down", who=hold_who or "all", reasons=dict(self.down_reason))
+                self.announce_timeout(hold_who, "reply", cooldown=35.0)
                 self.beat_off()
-                time.sleep(self.a.down_sleep)
+                time.sleep(min(float(self.a.down_sleep), 8.0))
                 self.measure()
                 continue
             self.one_round(combo)
