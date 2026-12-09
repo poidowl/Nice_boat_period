@@ -50,6 +50,7 @@ from pathlib import Path
 
 import coop_code as cc
 import coop_memory as cm
+import coop_split as cs
 import coop_visual as cv
 import manzai_telemetry as mt
 
@@ -235,7 +236,10 @@ def _apply_special_if_needed(work, st: dict) -> bool:
             return True
         return False
     want_theme = str(sp["theme"]).strip()
-    if st.get("phase") == "build" and piece.get("endless") and piece.get("theme") == want_theme:
+    want_split = bool(sp.get("split", False))
+    if (st.get("phase") == "build" and piece.get("endless")
+            and piece.get("theme") == want_theme
+            and bool(piece.get("split")) == want_split):
         return False
     # 特別企画へ切り替え（現在の進行中コードがあればアーカイブは触らず、新規に特別企画を開始）
     st["n"] = int(st.get("n") or 0) + 1
@@ -249,12 +253,17 @@ def _apply_special_if_needed(work, st: dict) -> bool:
         "done_when": str(sp.get("done_when") or sp["goal"]).strip(),
         "title_ja": str(sp.get("title_ja") or want_theme).strip(),
         "done_ja": str(sp.get("done_ja") or "時間無制限で磨き続ける").strip(),
-        "lines": int(sp.get("lines") or 750),
+        "lines": int(sp.get("lines") or 850),
         "coder": "maru3",
         "endless": bool(sp.get("endless", True)),
+        "split": want_split,
         "started_at": now,
         "last_grew_at": now,
     })
+    if want_split:
+        p["logic_code"] = cs.STARTER_LOGIC
+        p["visual_code"] = cs.STARTER_VISUAL
+        p["code"] = cs.bundle_split(cs.STARTER_LOGIC, cs.STARTER_VISUAL)
     st["piece"] = p
     save_state(work, st)
     return True
@@ -2232,15 +2241,22 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
 
                 empty = not (piece.get("code") or "").strip()
                 endless = bool(piece.get("endless"))
+                split_mode = bool(piece.get("split"))
+                split_target = cs.target_module_for_turn(piece.get("turn") or 0) if split_mode else ""
+                if split_mode:
+                    stats["split_target"] = split_target
                 if tiny_robo and reviewer == "robo":
                     if not empty and lines_met(piece) and not piece.get("browser_broken") and not note and not endless:
                         pc_res = {"jab": "", "missing": [], "none": True, "pick": 0,
                                   "pick_text": "", "add": [], "fumble": False}
                     else:
-                        hint = (
-                            _ENDLESS_POLISH_HINTS[(n - 1) % len(_ENDLESS_POLISH_HINTS)]
-                            if endless else "layer more luminous motion and polish"
-                        )
+                        if split_mode:
+                            pool = cs.LOGIC_HINTS if split_target == "logic" else cs.VISUAL_HINTS
+                            hint = f"[{split_target}.js] " + pool[((n - 1) // 2) % len(pool)]
+                        elif endless:
+                            hint = _ENDLESS_POLISH_HINTS[(n - 1) % len(_ENDLESS_POLISH_HINTS)]
+                        else:
+                            hint = "layer more luminous motion and polish"
                         pc_res = {"jab": "", "missing": [hint], "none": False,
                                   "pick": 1, "pick_text": hint, "add": [], "fumble": False}
                 else:
@@ -2321,8 +2337,15 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                         turn_budget = turn_edit_budget(piece.get("turn") or 0)
                         mac_stream_cap = min(COOP_STREAM_LINES, turn_budget + 24) if turn_budget < MAC_EDIT_LINES else COOP_STREAM_LINES
                         code_tokens = PC_CODE_TOKENS if coder == "robo" else MAC_TOKENS
+                        if split_mode:
+                            put(f"# SPLIT MODULE: editing {split_target}.js")
+                            user_msg = cs.split_user_prompt(
+                                piece, split_target, pc_res.get("pick_text") or "", note=mac_note, mem_note=mem_note,
+                            )
+                        else:
+                            user_msg = mac_user(piece, pc_res, mac_note, mem_note, chatter_lines=chatter)
                         ask(coder, mac_system(coder_name, rev_name),
-                            mac_user(piece, pc_res, mac_note, mem_note, chatter_lines=chatter), code_tokens, route_mac,
+                            user_msg, code_tokens, route_mac,
                             stream_lines=mac_stream_cap, task_key="code")
                         mac_res = mac_p.result(pc_res["missing"], bool(pc_res["none"] and not empty))
                         if coder == "robo":
@@ -2333,37 +2356,62 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                         if mac_res.get("idea"):
                             cm.record_idea(work, piece.get("theme") or "", mac_res["idea"], turn=n)
                     if not finishing:
-                        allow_rw = bool(piece.get("browser_broken")) and int(piece.get("turn") or 0) >= cv.BROKEN_REWRITE_TURNS
-                        allow_eq = endless and code_line_count(piece.get("code") or "") >= 480
-                        ed = edit_code(piece.get("code") or "", mac_res, salvage=True, allow_rewrite=allow_rw,
-                                       allow_equal_replace=allow_eq)
-                        if not ed["ok"] and ed["reason"] not in ("no_edit", "too_long"):
-                            first_snip = next((x.strip() for x in (mac_res.get("lines") or []) if x.strip() and not x.strip().startswith("@@")), "")
-                            cm.record_failure(work, piece.get("theme") or "", ed["reason"], ed.get("explain") or "", snippet=first_snip, source="python")
-                            # 失敗ログを踏まえた提出前の見直し（self-review）を1回だけ実行（PC 側は低速で2分超えになるため省略）
-                            if use_self_review and coder != "robo" and not should_stop() and mac_res.get("lines"):
-                                put("# SELF-REVIEW: fixing " + ed["reason"])
-                                rev_p = WriteParser()
-                                rev_shown = {"code": 0}
+                        if split_mode:
+                            mod_key = "logic_code" if split_target == "logic" else "visual_code"
+                            other_key = "visual_code" if split_target == "logic" else "logic_code"
+                            old_mod = piece.get(mod_key) or ""
+                            other_mod = piece.get(other_key) or ""
+                            lines_in = list(mac_res.get("lines") or [])
+                            mode_in = mac_res.get("mode") or "edit"
+                            if not any(x.strip() for x in lines_in):
+                                ed = {"ok": False, "reason": "no_edit", "feedback": None, "explain": "no_edit"}
+                            else:
                                 try:
-                                    ask(coder, mac_system(coder_name, rev_name),
-                                        cm.review_user(piece, mac_res["lines"], mac_res.get("mode") or "edit",
-                                                       ed["reason"], ed.get("explain") or "", work=work, budget=turn_budget),
-                                        MAC_TOKENS, lambda ln, _p=rev_p, _s=rev_shown: route_mac(ln, _p=_p, _shown=_s),
-                                        stream_lines=mac_stream_cap, task_key="self_review")
-                                    rev_res = rev_p.result(pc_res["missing"], bool(pc_res["none"] and not empty))
-                                    if rev_res.get("idea"):
-                                        cm.record_idea(work, piece.get("theme") or "", rev_res["idea"], turn=n)
-                                    if rev_res.get("lines"):
-                                        ed2 = edit_code(piece.get("code") or "", rev_res, salvage=True, allow_rewrite=allow_rw,
-                                                        allow_equal_replace=allow_eq)
-                                        if ed2["ok"]:
-                                            mac_res = rev_res
-                                            ed = ed2
-                                        else:
-                                            cm.record_failure(work, piece.get("theme") or "", ed2["reason"], ed2.get("explain") or "", source="python")
-                                except (urllib.error.URLError, OSError, TimeoutError):
-                                    pass
+                                    new_mod, info = cc.apply_edit(old_mod, lines_in, mode_in)
+                                    ok_sp, bundled, rsn_sp = cs.validate_module_edit(split_target, new_mod, other_mod)
+                                    if ok_sp:
+                                        piece[mod_key] = new_mod
+                                        shown_sp = [cc.display_line(x) for x in info.get("added") or [] if cc.display_line(x)][:SHOW_CODE_LINES]
+                                        sm = f"[{split_target}.js] {len(new_mod.splitlines())}L (+{len(info.get('added') or [])} -{info.get('removed', 0)})"
+                                        ed = {"ok": True, "code": bundled, "summary": sm, "shown": shown_sp,
+                                              "add": ["EDIT " + sm] + ["+ " + x for x in shown_sp],
+                                              "reason": "", "repaired": False, "feedback": None}
+                                    else:
+                                        ed = {"ok": False, "reason": rsn_sp or "split_reject", "feedback": None, "explain": rsn_sp}
+                                except cc.EditError as e_sp:
+                                    ed = {"ok": False, "reason": str(e_sp)[:48], "feedback": None, "explain": str(e_sp)}
+                        else:
+                            allow_rw = bool(piece.get("browser_broken")) and int(piece.get("turn") or 0) >= cv.BROKEN_REWRITE_TURNS
+                            allow_eq = endless and code_line_count(piece.get("code") or "") >= 480
+                            ed = edit_code(piece.get("code") or "", mac_res, salvage=True, allow_rewrite=allow_rw,
+                                           allow_equal_replace=allow_eq)
+                            if not ed["ok"] and ed["reason"] not in ("no_edit", "too_long"):
+                                first_snip = next((x.strip() for x in (mac_res.get("lines") or []) if x.strip() and not x.strip().startswith("@@")), "")
+                                cm.record_failure(work, piece.get("theme") or "", ed["reason"], ed.get("explain") or "", snippet=first_snip, source="python")
+                                # 失敗ログを踏まえた提出前の見直し（self-review）を1回だけ実行（PC 側は低速で2分超えになるため省略）
+                                if use_self_review and coder != "robo" and not should_stop() and mac_res.get("lines"):
+                                    put("# SELF-REVIEW: fixing " + ed["reason"])
+                                    rev_p = WriteParser()
+                                    rev_shown = {"code": 0}
+                                    try:
+                                        ask(coder, mac_system(coder_name, rev_name),
+                                            cm.review_user(piece, mac_res["lines"], mac_res.get("mode") or "edit",
+                                                           ed["reason"], ed.get("explain") or "", work=work, budget=turn_budget),
+                                            MAC_TOKENS, lambda ln, _p=rev_p, _s=rev_shown: route_mac(ln, _p=_p, _shown=_s),
+                                            stream_lines=mac_stream_cap, task_key="self_review")
+                                        rev_res = rev_p.result(pc_res["missing"], bool(pc_res["none"] and not empty))
+                                        if rev_res.get("idea"):
+                                            cm.record_idea(work, piece.get("theme") or "", rev_res["idea"], turn=n)
+                                        if rev_res.get("lines"):
+                                            ed2 = edit_code(piece.get("code") or "", rev_res, salvage=True, allow_rewrite=allow_rw,
+                                                            allow_equal_replace=allow_eq)
+                                            if ed2["ok"]:
+                                                mac_res = rev_res
+                                                ed = ed2
+                                            else:
+                                                cm.record_failure(work, piece.get("theme") or "", ed2["reason"], ed2.get("explain") or "", source="python")
+                                    except (urllib.error.URLError, OSError, TimeoutError):
+                                        pass
                         desk(ed["code"] if ed["ok"] else piece.get("code") or "",
                              (piece.get("code") or "") if ed["ok"] else None)
                         if ed["ok"]:
