@@ -1376,17 +1376,19 @@ class Show:
                 self.say_mc(mc.standin_start(k, OTHER[k], error=self.down_reason.get(k, "")))
 
     def mark_up(self, k: str, new_model: str = "") -> None:
+        was_down = k in self.down
+        self.down.discard(k)
         self.clear_wait(k)
         self.down_reason.pop(k, None)
-        if k in self.down:
-            self.down.discard(k)
+        if was_down:
             self.log("brain_up", who=k, **({"new_model": new_model} if new_model else {}))
             self.say_mc(mc.standin_end(k, new_model=new_model))
 
     def clear_wait(self, k: str | None) -> None:
-        if k:
+        if k and k not in self.down:
             self._wait_since.pop(k, None)
-        self._wait_since.pop("all", None)
+        if not self.down:
+            self._wait_since.pop("all", None)
 
     def _hold_needed(self) -> tuple[bool, str | None]:
         """漫才・制作を一時停止して「トラブル実況＋過去作ショーケース場繋ぎ」に徹すべき状態か。
