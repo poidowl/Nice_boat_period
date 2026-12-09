@@ -178,6 +178,7 @@ LOGIC_HINTS = (
 )
 
 VISUAL_HINTS = (
+    "add articulated two-segment arms with bending elbow joints, forearms, and open-palm tsuppari/grappling hands for both wrestlers",
     "upgrade wrestler anatomy: shoulders, muscular back/chest shading, facial expression, detailed mawashi sagari fringes, and topknots",
     "enrich the traditional sumo arena: detailed hanging yakata roof with 4 colored tassels, warm volumetric spotlights, and wood beams",
     "upgrade the dohyo ring: clay grain, woven straw tawara bales, white shikiri starting lines, and perspective shadows",
