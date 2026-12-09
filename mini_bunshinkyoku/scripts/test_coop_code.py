@@ -605,6 +605,12 @@ return function update(t, dt) {
         self.assertIn("2Dキャンバスとシェーダーのハイブリッドと箱1つ", C.summary_ja(mixed_3d))
         self.assertTrue(any("hybrid 2d+shader, box x1" in r for r in C.summary_en(mixed_3d)))
 
+    def test_rejects_leaked_protocol_headers_in_code(self):
+        glued = "return function update(t, dt) {\n};COMMENT: full rewrite\nCODE:\nconst x = 1;\n"
+        with self.assertRaises(C.Reject) as cm:
+            C.check(glued)
+        self.assertIn("protocol_header", str(cm.exception))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)

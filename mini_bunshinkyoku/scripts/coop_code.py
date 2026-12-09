@@ -480,6 +480,12 @@ def wrap(body: str, names: list[str], toks: list | None = None) -> str:
     return '"use strict";\n' + TEXT_MASK_JS + IX_GUARD + decl + "{\n" + body + "\n}\n"
 
 
+_LEAKED_PROTO = re.compile(
+    r"(?:^|[;}])\s*(?:COMMENT|CODE|EDIT|AGREE|PICK|DONE\s*WHEN|TITLE_JA|DONE_JA)\s*:",
+    re.M,
+)
+
+
 def check(src: str) -> Checked:
     """モデルが書いた本体を検査。通れば Checked、だめなら Reject。"""
     if not isinstance(src, str):
@@ -487,6 +493,11 @@ def check(src: str) -> Checked:
     body = strip_comments(src.replace("\r\n", "\n").replace("\r", "\n"))
     if not body.strip():
         raise Reject("empty")
+    m_proto = _LEAKED_PROTO.search(body)
+    if m_proto:
+        ln = body.count("\n", 0, m_proto.start()) + 1
+        raise Reject("protocol_header", line=ln, token=m_proto.group(0).strip(),
+                     detail="leaked COMMENT:/CODE:/EDIT: header inside JS code")
     nbytes = len(body.encode("utf-8", "replace"))
     if nbytes > MAX_BYTES:
         raise Reject("too_big", detail=f"{nbytes} bytes (limit {MAX_BYTES}, {nbytes - MAX_BYTES} over)")
