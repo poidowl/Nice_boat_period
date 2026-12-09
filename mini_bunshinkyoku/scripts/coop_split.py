@@ -490,12 +490,16 @@ def validate_module_edit(target: str, new_mod: str, other_mod: str, shader_mod: 
     if target == "logic":
         if "function stepLogic" not in clean_mod:
             return False, "", "missing_stepLogic"
+        if clean_mod.count("function stepLogic") > 1:
+            return False, "", "duplicate_stepLogic"
         if len(clean_mod.splitlines()) > LOGIC_MAX_LINES:
             return False, "", f"logic_too_long:{len(clean_mod.splitlines())}>{LOGIC_MAX_LINES}"
         bundled = bundle_split(clean_mod, other_mod, shader_mod)
     elif target == "visual":
         if "function renderVisual" not in clean_mod:
             return False, "", "missing_renderVisual"
+        if clean_mod.count("function renderVisual") > 1:
+            return False, "", "duplicate_renderVisual"
         if len(clean_mod.splitlines()) > VISUAL_MAX_LINES:
             return False, "", f"visual_too_long:{len(clean_mod.splitlines())}>{VISUAL_MAX_LINES}"
         bundled = bundle_split(other_mod, clean_mod, shader_mod)

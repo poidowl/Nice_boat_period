@@ -35,6 +35,11 @@ class TestCoopSplit(unittest.TestCase):
         self.assertFalse(ok_vbad)
         self.assertEqual(rsn_vbad, "missing_renderVisual")
 
+        dup_v = cs.STARTER_VISUAL + "\nfunction renderVisual(STATE, ctx, STAGE, t, dt) {}\n"
+        ok_vdup, _, rsn_vdup = cs.validate_module_edit("visual", dup_v, cs.STARTER_LOGIC)
+        self.assertFalse(ok_vdup)
+        self.assertEqual(rsn_vdup, "duplicate_renderVisual")
+
         # Unclosed braces in logic.js must be rejected so they can never swallow visual.js / return update
         ok_unbal, _, rsn_unbal = cs.validate_module_edit(
             "logic", "function stepLogic(STATE, t, dt) { if (t > 0) {", cs.STARTER_VISUAL,
