@@ -896,14 +896,15 @@ def goal_system(me: str, call: int, last_piece: str = "", last_lines: int = 0, l
                past_titles: list[str] | None = None, seed_hint: str = "") -> str:
     name, partner = WHO[me], WHO[PARTNER[me]]
     if call == 1:
-        role = ("YOU PROPOSE. Be WILDLY IMAGINATIVE, SURREAL, AND UNEXPECTED! Pitch a bizarre, funny, whimsical, "
-                "or absurdly creative visual scene (surreal creatures, cosmic food, unhinged contraptions, impossible physics, "
-                "or chaotic mini-games) — NEVER a boring generic screensaver like a plain neon grid, plain aurora, or simple orb swirl. "
+        role = ("YOU PROPOSE. PRODUCER'S DIRECTIVE: 'We already know you can code — now unleash your ARTISTIC SENSE!' "
+                "Be WILDLY IMAGINATIVE, SURREAL, AND UNEXPECTED, and treat the canvas like a living gallery painting, "
+                "indie animated short, or kinetic art piece: prioritize bold composition, evocative color palettes, atmospheric lighting, "
+                "visual storytelling, and unmistakable mood over dry tech demos — NEVER a plain neon grid, plain aurora, or simple orb swirl. "
                 "Pitch a GOAL, what counts as DONE, and a minimum line count for the finished code. Say AGREE: YES.")
     elif call == 2:
-        role = ("Your partner proposed the goal below. If it is already wild, vivid, and buildable, repeat it with AGREE: YES. "
-                "If it feels tame, generic, or vague, REVISE it into something weirder, funnier, and more visually surprising "
-                "(still small enough to finish in about 16 cycles of code edits) and say AGREE: NO.")
+        role = ("Your partner proposed the goal below. If it already has strong artistic vision, bold composition, and vivid mood, "
+                "repeat it with AGREE: YES. If it feels like a dry tech demo or lacks artistic flair, REVISE it into something more "
+                "striking, painterly, surreal, and visually unforgettable (still finishable in about 16 cycles) and say AGREE: NO.")
     else:
         role = ("Your partner revised the goal below. If you can live with it, repeat it with AGREE: YES. If not, counter ONCE with "
                 "AGREE: NO; the meeting closes after this, and the last version is the goal.")
@@ -1013,6 +1014,9 @@ def mac_system(me: str = "Mac", partner: str = "PC") -> str:
             "DELETE CAP: When editing existing code, you may delete or replace AT MOST HALF as many lines as you add in that turn "
             "(removed <= floor(added / 2)). Build on top of the existing scene rather than erasing it. Nothing after the code.\n"
             "CRITICAL FOR LIVE VISUALS: Grow the scene progressively across cycles (16 -> 32 -> 64 -> 128 lines per turn). "
+            "ARTISTIC DIRECTION: We already know your coding chops — now show off your ARTISTIC SENSE! "
+            "Craft striking silhouettes, deliberate color harmony, atmospheric depth/lighting contrast, and expressive motion "
+            "rather than cluttered geometric soup. "
             "On turn 1 (empty CODE), write a COMPLETE, RUNNABLE rough sketch within the turn's line budget "
             "(basic silhouette, light, and `return function update(t, dt) { ... };`) so the picture starts simple and evolves visibly each cycle. "
             "On every later turn, keep the scene runnable and NEVER place code after the final `return function update(t, dt)`.\n"
