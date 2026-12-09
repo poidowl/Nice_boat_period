@@ -204,17 +204,44 @@ def pick_goal_hint(rng=None) -> str:
 
 # ---- スイッチ -------------------------------------------------------------------------------------
 def load_special(work) -> dict | None:
-    """<work>/coop_special.json があれば特別企画設定を返す。無ければ None。"""
+    """<work>/coop_special.json があれば特別企画設定を返す。無ければ None。
+    単発（theme+goal）またはシリーズ配列（series: [{theme, goal, ...}, ...]）を受け付ける。"""
     p = Path(work) / "coop_special.json"
     if not p.is_file():
         return None
     try:
         d = json.loads(p.read_text(encoding="utf-8"))
-        if isinstance(d, dict) and d.get("theme") and d.get("goal"):
-            return d
+        if isinstance(d, dict):
+            if d.get("theme") and d.get("goal"):
+                return d
+            ser = d.get("series")
+            if isinstance(ser, list) and any(isinstance(x, dict) and x.get("theme") and x.get("goal") for x in ser):
+                return d
     except (OSError, ValueError):
         pass
     return None
+
+
+def _special_series_entries(sp: dict | None) -> list[dict]:
+    if not isinstance(sp, dict):
+        return []
+    ser = sp.get("series")
+    if not isinstance(ser, list):
+        return []
+    return [x for x in ser if isinstance(x, dict) and x.get("theme") and x.get("goal")]
+
+
+def _resolve_special_entry(sp: dict, st: dict) -> dict:
+    entries = _special_series_entries(sp)
+    if not entries:
+        return dict(sp)
+    idx = int(st.get("special_series_idx") or 0) % len(entries)
+    merged = {k: v for k, v in sp.items() if k != "series"}
+    merged.update(entries[idx])
+    merged["_series"] = True
+    merged["_series_idx"] = idx
+    merged["_series_len"] = len(entries)
+    return merged
 
 
 _ENDLESS_POLISH_HINTS = (
@@ -237,11 +264,17 @@ def _apply_special_if_needed(work, st: dict) -> bool:
             save_state(work, st)
             return True
         return False
-    want_theme = str(sp["theme"]).strip()
-    want_split = bool(sp.get("split", False))
-    if (st.get("phase") == "build" and piece.get("endless")
+    entry = _resolve_special_entry(sp, st)
+    is_series = bool(entry.get("_series"))
+    want_theme = str(entry["theme"]).strip()
+    want_split = bool(entry.get("split", True if is_series else False))
+    want_endless = bool(entry.get("endless", False if is_series else True))
+    want_max_turns = int(entry.get("max_turns") or (0 if want_endless else 24))
+    want_starter = str(entry.get("starter") or ("martial" if is_series else "sumo")).strip().lower()
+    if (st.get("phase") == "build"
             and piece.get("theme") == want_theme
-            and bool(piece.get("split")) == want_split):
+            and bool(piece.get("split")) == want_split
+            and bool(piece.get("endless")) == want_endless):
         return False
     # 特別企画へ切り替え（現在の進行中コードがあればアーカイブは触らず、新規に特別企画を開始）
     st["n"] = int(st.get("n") or 0) + 1
@@ -251,22 +284,29 @@ def _apply_special_if_needed(work, st: dict) -> bool:
     p = new_piece("maru3")
     p.update({
         "theme": want_theme,
-        "goal": str(sp["goal"]).strip(),
-        "done_when": str(sp.get("done_when") or sp["goal"]).strip(),
-        "title_ja": str(sp.get("title_ja") or want_theme).strip(),
-        "done_ja": str(sp.get("done_ja") or "時間無制限で磨き続ける").strip(),
-        "lines": int(sp.get("lines") or 850),
+        "goal": str(entry["goal"]).strip(),
+        "done_when": str(entry.get("done_when") or entry["goal"]).strip(),
+        "title_ja": str(entry.get("title_ja") or want_theme).strip(),
+        "done_ja": str(entry.get("done_ja") or ("3層分離で磨き上げる" if is_series else "時間無制限で磨き続ける")).strip(),
+        "lines": int(entry.get("lines") or 850),
         "coder": "maru3",
-        "endless": bool(sp.get("endless", True)),
+        "endless": want_endless,
         "split": want_split,
+        "starter": want_starter,
+        "max_turns": want_max_turns,
+        "series_mode": is_series,
         "started_at": now,
         "last_grew_at": now,
     })
     if want_split:
-        p["logic_code"] = cs.STARTER_LOGIC
-        p["visual_code"] = cs.STARTER_VISUAL
+        if want_starter == "sumo":
+            l0, v0 = cs.STARTER_LOGIC, cs.STARTER_VISUAL
+        else:
+            l0, v0 = cs.MARTIAL_STARTER_LOGIC, cs.MARTIAL_STARTER_VISUAL
+        p["logic_code"] = l0
+        p["visual_code"] = v0
         p["shader_code"] = cs.STARTER_SHADER
-        p["code"] = cs.bundle_split(cs.STARTER_LOGIC, cs.STARTER_VISUAL, cs.STARTER_SHADER)
+        p["code"] = cs.bundle_split(l0, v0, cs.STARTER_SHADER)
     st["piece"] = p
     save_state(work, st)
     return True
@@ -1685,8 +1725,10 @@ def note_browser_status(work, piece: dict, now=None) -> None:
 
 def should_close(piece: dict, now=None) -> str | None:
     """完成にする理由。連続落ち・行数停滞・実描画停滞、または行数目標達成＋実描画OKの回転条件。
-    特別企画（endless=True）では時間・停滞・連続落ちによる自動終了を行わない。"""
+    特別企画（endless=True、または split+max_turns シリーズ）では途中の時間・停滞・連続落ちによる自動終了を行わない。"""
     if piece.get("endless"):
+        return None
+    if piece.get("split") and int(piece.get("max_turns") or 0) > 0:
         return None
     now = time.time() if now is None else now
     if lines_met(piece) and consecutive_fumbles(piece) >= MAX_FUMBLES_WHEN_LINES_MET:
@@ -1721,7 +1763,9 @@ def apply_cycle(piece: dict, pc: dict, mac: dict) -> str | None:
             append_feedback(piece, mac["feedback"], mac.get("reason") or "")
     note_growth(piece, before, code_line_count(piece.get("code") or ""), repaired=bool(mac.get("repaired")))
     endless = bool(piece.get("endless"))
-    done = pc_none and lines_met(piece) and not endless
+    series_split = bool(piece.get("split") and int(piece.get("max_turns") or 0) > 0)
+    cap = int(piece.get("max_turns") or MAX_TURNS)
+    done = pc_none and lines_met(piece) and not endless and not series_split
     fumble = bool((pc.get("fumble") or mac.get("fumble")) and not done)
     reason = turn_reason(pc, mac, fumble)
     pick_text = mac.get("pick_text") or pc.get("pick_text") or ""
@@ -1742,7 +1786,10 @@ def apply_cycle(piece: dict, pc: dict, mac: dict) -> str | None:
     if why:
         piece["close_why"] = why
         return "complete"
-    if piece["turn"] >= MAX_TURNS:
+    if piece["turn"] >= cap:
+        if series_split and code_line_count(piece.get("code") or "") > 0:
+            piece["close_why"] = "series_turns"
+            return "complete"
         return "cap"
     return None
 
@@ -1944,6 +1991,12 @@ def archive_piece(work, st: dict, result: str) -> str | None:
         base.write_text(json.dumps(rec, ensure_ascii=False, indent=1), encoding="utf-8")
         base.with_suffix(".txt").write_text(work_text(p) + "\n", encoding="utf-8")
         base.with_suffix(".js").write_text((p.get("code") or "") + "\n", encoding="utf-8")
+        if p.get("split"):
+            stem = base.stem
+            for mod, key in (("logic", "logic_code"), ("visual", "visual_code"), ("shader", "shader_code")):
+                src = p.get(key) or ""
+                if src:
+                    (d / f"{stem}-{mod}.js").write_text(src.rstrip("\n") + "\n", encoding="utf-8")
         return str(base)
     except OSError:
         return None
@@ -1963,6 +2016,10 @@ def finish_piece(work, st: dict, result: str) -> None:
     if p.get("code"):
         st["last_code"] = p["code"]      # 次の作品の最初の編集が通るまで、この絵を出しっぱなし
     st["n"] += 1
+    sp = load_special(work)
+    entries = _special_series_entries(sp)
+    if entries:
+        st["special_series_idx"] = (int(st.get("special_series_idx") or 0) + 1) % len(entries)
     st["phase"] = "goal"
     next_first = PARTNER[p["first"]]
     nxt = new_piece(next_first)
@@ -2245,12 +2302,16 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                 empty = not (piece.get("code") or "").strip()
                 endless = bool(piece.get("endless"))
                 split_mode = bool(piece.get("split"))
+                series_split = bool(split_mode and int(piece.get("max_turns") or 0) > 0)
+                is_martial_starter = str(piece.get("starter") or "sumo").strip().lower() != "sumo"
+                default_logic = cs.MARTIAL_STARTER_LOGIC if is_martial_starter else cs.STARTER_LOGIC
+                default_visual = cs.MARTIAL_STARTER_VISUAL if is_martial_starter else cs.STARTER_VISUAL
                 if split_mode and not (piece.get("shader_code") or "").strip():
                     # 稼働中の 2層 split 作品をそのまま 3層 (logic + visual + shader) へ無停止アップグレード
                     piece["shader_code"] = cs.STARTER_SHADER
                     piece["code"] = cs.bundle_split(
-                        piece.get("logic_code") or cs.STARTER_LOGIC,
-                        piece.get("visual_code") or cs.STARTER_VISUAL,
+                        piece.get("logic_code") or default_logic,
+                        piece.get("visual_code") or default_visual,
                         piece["shader_code"],
                     )
                     save_state(work, st)
@@ -2258,12 +2319,14 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                 if split_mode:
                     stats["split_target"] = split_target
                 if tiny_robo and reviewer == "robo":
-                    if not empty and lines_met(piece) and not piece.get("browser_broken") and not note and not endless:
+                    if not empty and lines_met(piece) and not piece.get("browser_broken") and not note and not endless and not series_split:
                         pc_res = {"jab": "", "missing": [], "none": True, "pick": 0,
                                   "pick_text": "", "add": [], "fumble": False}
                     else:
                         if split_mode:
-                            pool = {"logic": cs.LOGIC_HINTS, "visual": cs.VISUAL_HINTS, "shader": cs.SHADER_HINTS}[split_target]
+                            l_hints = cs.MARTIAL_LOGIC_HINTS if is_martial_starter else cs.LOGIC_HINTS
+                            v_hints = cs.MARTIAL_VISUAL_HINTS if is_martial_starter else cs.VISUAL_HINTS
+                            pool = {"logic": l_hints, "visual": v_hints, "shader": cs.SHADER_HINTS}[split_target]
                             hint = f"[{split_target}.js] " + pool[((n - 1) // 3) % len(pool)]
                         elif endless:
                             hint = _ENDLESS_POLISH_HINTS[(n - 1) % len(_ENDLESS_POLISH_HINTS)]
@@ -2280,8 +2343,8 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                     pc_res = pc_p.result()
                     if pc_res["fumble"]:
                         put(f"!! {rev_name} fumbled: nothing usable")
-                cyc_den = "INF" if endless else str(MAX_TURNS)
-                if pc_res["none"] and not empty and not endless:
+                cyc_den = "INF" if endless else str(int(piece.get("max_turns") or MAX_TURNS))
+                if pc_res["none"] and not empty and not endless and not series_split:
                     status = f"cycle {n}/{cyc_den} {rev_name}: NOTHING MISSING"
                     marks = []
                 else:
@@ -2293,8 +2356,8 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                 if should_stop():
                     ok = False
                 else:
-                    # 行の目標を満たして reviewer が NONE なら、coder には聞かずに完成（特別企画 endless では終了しない）
-                    if pc_res.get("none") and not empty and lines_met(piece) and not endless:
+                    # 行の目標を満たして reviewer が NONE なら、coder には聞かずに完成（特別企画 endless / series では終了しない）
+                    if pc_res.get("none") and not empty and lines_met(piece) and not endless and not series_split:
                         mac_res = {"comment": "", "agree": True, "missing": [], "none": False, "pick": 0,
                                    "pick_text": "", "add": [], "code": None, "fumble": False, "reason": ""}
                         finishing = True
@@ -2379,8 +2442,8 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                         if split_mode:
                             mod_key = {"logic": "logic_code", "visual": "visual_code", "shader": "shader_code"}[split_target]
                             old_mod = piece.get(mod_key) or ""
-                            logic_c = piece.get("logic_code") or cs.STARTER_LOGIC
-                            vis_c = piece.get("visual_code") or cs.STARTER_VISUAL
+                            logic_c = piece.get("logic_code") or default_logic
+                            vis_c = piece.get("visual_code") or default_visual
                             shd_c = piece.get("shader_code") or cs.STARTER_SHADER
                             def _try_split_apply(res_obj: dict) -> dict:
                                 lines_in = list(res_obj.get("lines") or [])
@@ -2471,13 +2534,13 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                                 else "!! edit rejected: " + ed["reason"] + " (the picture stays)")
                     pick = mac_res["pick"] or pc_res["pick"]
                     if finishing:
-                        status = f"cycle {n}/{MAX_TURNS} Mac agrees: NOTHING MISSING"
+                        status = f"cycle {n}/{cyc_den} Mac agrees: NOTHING MISSING"
                         marks = []
-                    elif pc_res["none"] and not empty:
-                        status = f"cycle {n}/{MAX_TURNS} Mac: not done yet"
+                    elif pc_res["none"] and not empty and not endless and not series_split:
+                        status = f"cycle {n}/{cyc_den} Mac: not done yet"
                         marks = []
                     else:
-                        status = f"cycle {n}/{MAX_TURNS} Mac " + ("edits" if not mac_res["fumble"] else "fumbled")
+                        status = f"cycle {n}/{cyc_den} Mac " + ("edits" if not mac_res["fumble"] else "fumbled")
                         marks = [(">>" if i == pick else "  ", f"{i}. {m}")
                                  for i, m in enumerate(pc_res["missing"], 1)]
                     out = apply_cycle(piece, pc_res, mac_res)
