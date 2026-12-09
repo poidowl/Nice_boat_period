@@ -111,6 +111,35 @@ class TestMcBrain(unittest.TestCase):
         self.assertIn("モデル載せ替え", mc.standin_start("robo", "maru3", error="Connection refused"))
         self.assertIn("Gemma-4-27B", mc.standin_end("maru3", new_model="Gemma-4-27B"))
 
+    def test_narrate_code_change_sends_layer_and_diff_snippets(self):
+        gate = FakeGate()
+        seen = []
+
+        def fake_req(url, payload, timeout):
+            seen.append(payload)
+            return "ムエタイのリングに飛び膝蹴りの軌跡と汗の飛沫が加わって、一気に迫力が増しましたで！", {"gen_ms": 540, "tok_s": 68.0, "cache_n": 318}
+
+        brain = mb.McBrain(
+            "http://192.168.50.228:8081/v1",
+            "qwen4-35b-a3b-gsq-rco-iq3_s",
+            pc_gate=gate,
+            min_gap_s=0.0,
+            requester=fake_req,
+        )
+        out = brain.narrate_code_change(
+            title_ja="世界格闘技②ムエタイ",
+            layer="visual",
+            edit_summary="[visual.js] 160L (+42 -3)",
+            added_lines=["function drawKneeArc(ctx, x, y) {", "  spawnSweatSparks(x, y, 12);", "}"],
+            code_lines=320,
+        )
+        self.assertIn("飛び膝蹴り", out)
+        self.assertEqual(gate.entered, 1)
+        user_msg = seen[0]["messages"][-1]["content"]
+        self.assertIn("描画・見た目", user_msg)
+        self.assertIn("drawKneeArc", user_msg)
+        self.assertIn("世界格闘技②ムエタイ", user_msg)
+
 
 if __name__ == "__main__":
     unittest.main()

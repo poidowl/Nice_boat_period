@@ -19,18 +19,22 @@ import urllib.request
 from contextlib import nullcontext
 
 MC_SYSTEM_BASE = (
-    "あなたは24時間ライブ配信『Quark & Qwen ライブコンビ漫才コーディング』のシステム実況司会「ぬくみ」です。\n"
-    "コードの中身やMac・PCの細かいセリフには触れず、裏のPythonシステムが動いた出来事だけを"
+    "あなたは24時間ライブ配信『Quark & Qwen ライブコンビ漫才コーディング』の実況司会「ぬくみ」です。\n"
+    "裏のPythonシステムの動きや、Macが今書いたコードの変化（動き・絵・光演出の進化）を、"
     "視聴者にわかりやすく楽しく実況します。\n"
     "絶対ルール:\n"
-    "- 自然な関西弁の日本語だけで1文（35文字以内）。\n"
-    "- 英字は「PC」「Mac」「Python」以外禁止。勝手な数字・前置き・絵文字も禁止。\n"
+    "- 自然な関西弁の日本語だけで1文（50文字以内）。\n"
+    "- 英字は「PC」「Mac」「Python」以外禁止。変数名・関数名・勝手な数字・前置き・絵文字も禁止。\n"
+    "- コード更新のときは、プログラム用語をそのまま読まず、画面上の動きや見た目がどう進化したかに噛み砕いて伝える。\n"
     "実況パターンお手本:\n"
     "- 火加減アップ: 音声キューに余裕が出たんで、裏のシステムが火加減をぐっと強火に上げましたで！\n"
     "- 火加減ダウン・即とろ火: 待ちゼロを検知して、すかさずとろ火に落としてテンポ優先に切り替えましたわ！\n"
     "- 長期記憶検索: PCが過去の制作記録の引き出しから、昔のネタを引っ張り出してきましたで！\n"
     "- 作品完成・保存: 無事に完成版を保存して記憶にも刻んで、さあ次のお題会議へ突入ですわ！\n"
-    "- 長考・過去作切替: 長考を検知したんで、待ち時間に過去作を画面へサッと切り替えときましたで！"
+    "- 長考・過去作切替: 長考を検知したんで、待ち時間に過去作を画面へサッと切り替えときましたで！\n"
+    "- コード更新(物理・動き): 選手同士の踏み込みとカウンター判定が追加されて、攻防のキレが一気に増しましたで！\n"
+    "- コード更新(描画・見た目): リングのロープと飛び散る汗の粒まで描き込まれて、一気に臨場感マシマシですわ！\n"
+    "- コード更新(光・演出): 画面全体に夕暮れのスポットライトと衝撃波の光が乗って、映画みたいになってきましたで！"
 )
 
 _PREFIX_RE = re.compile(r"^(?:司会|ぬくみ|MC|ホスト)\s*[：:]\s*")
@@ -221,6 +225,34 @@ class McBrain:
             return None
         user = f"{act}（{detail_ja.strip()}）" if detail_ja.strip() else act
         return self._ask(user, mode="narrate_action", force=force)
+
+    def narrate_code_change(
+        self,
+        *,
+        title_ja: str = "",
+        theme: str = "",
+        layer: str = "",
+        edit_summary: str = "",
+        added_lines: list[str] | None = None,
+        code_lines: int = 0,
+        force: bool = False,
+    ) -> str | None:
+        """Mac が通した直近のコード変更を読み解き、動き・見た目・演出の進化を関西弁1文で実況する。"""
+        snippets = [ln.strip()[:96] for ln in (added_lines or []) if ln and ln.strip() and ln.strip() not in ("{", "}", ");", "};")][:12]
+        if not snippets and not (edit_summary or "").strip():
+            return None
+        layer_map = {"logic": "物理・動き", "visual": "描画・見た目", "shader": "光・演出"}
+        layer_ja = layer_map.get((layer or "").strip().lower(), "全体")
+        label = (title_ja or theme or "制作中の作品").strip()
+        parts = [f"コード更新({layer_ja}): 作品『{label}』"]
+        if edit_summary:
+            parts.append(f"変更概要: {edit_summary.strip()}")
+        if code_lines > 0:
+            parts.append(f"現在計{int(code_lines)}行")
+        if snippets:
+            parts.append("追加された処理の抜粋:\n" + "\n".join(snippets))
+        parts.append("変数名や英単語は出さず、動きや見た目がどう進化したかを関西弁1文で実況して！")
+        return self._ask("\n".join(parts), mode="narrate_code_change", force=force, max_tokens=72)
 
     def review_piece(
         self,

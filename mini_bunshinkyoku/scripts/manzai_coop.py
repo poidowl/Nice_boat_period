@@ -2526,6 +2526,7 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                             mac_res.update(code=ed["code"], add=ed["add"], fumble=False,
                                            repaired=bool(ed.get("repaired")),
                                            salvage_feedback=ed.get("feedback"))
+                            stats["edit_summary"] = ed["summary"]
                             put("# EDIT: " + ed["summary"])
                         else:
                             mac_res.update(code=None, add=[], fumble=True, reason=ed["reason"],
@@ -2545,6 +2546,10 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                                  for i, m in enumerate(pc_res["missing"], 1)]
                     out = apply_cycle(piece, pc_res, mac_res)
                     stats["turns"] += 1
+                    if piece.get("last_on_screen"):
+                        stats["edit_added"] = list(piece.get("last_on_screen") or [])[:16]
+                    stats["title_ja"] = piece.get("title_ja") or stats.get("title_ja") or ""
+                    stats["code_lines"] = code_line_count(piece.get("code") or "")
                     show_card(piece, status, marks)
                     save_state(work, st)
                     if endless and piece.get("code") and piece["turn"] % 10 == 0:

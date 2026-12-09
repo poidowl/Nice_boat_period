@@ -1166,6 +1166,7 @@ class Show:
             min_gap_s=35.0,
         )
         self._pending_mc_action: tuple[str, str] | None = None
+        self._pending_mc_code: dict | None = None
         self.log("topic_state", path=str(self.topic_pool.path), loaded=self.topic_pool.loaded,
                  error=self.topic_pool.load_error, gen=bool(args.topic_gen))
 
@@ -1474,11 +1475,28 @@ class Show:
             self._pending_mc_action = (action_ja, detail_ja)
 
     def _maybe_mc_chime(self, topic: str) -> None:
-        """裏側の Python が動いた出来事があれば、Mac の発話直後に司会ぬくみが1文実況する。"""
+        """コード更新や裏側システムの出来事があれば、Mac の発話直後に司会ぬくみが1文実況する。"""
+        if not self.mc_llm_on() or not self.mc_brain.available():
+            return
+        code_ev = self._pending_mc_code
+        if code_ev:
+            self._pending_mc_code = None
+            line = self.mc_brain.narrate_code_change(
+                title_ja=code_ev.get("title_ja") or "",
+                theme=code_ev.get("theme") or "",
+                layer=code_ev.get("layer") or "",
+                edit_summary=code_ev.get("edit_summary") or "",
+                added_lines=code_ev.get("edit_added") or [],
+                code_lines=int(code_ev.get("code_lines") or 0),
+            )
+            if line:
+                self.log("mc_llm", text=line, layer=code_ev.get("layer") or "", summary=code_ev.get("edit_summary") or "", **self.mc_brain.last_meta)
+                self.say_mc(line, topic, kind="llm")
+            elif self.mc_brain.last_meta and not self.mc_brain.last_meta.get("ok"):
+                self.log("mc_llm_skip", layer=code_ev.get("layer") or "", **self.mc_brain.last_meta)
+            return
         ev = self._pending_mc_action
         if not ev:
-            return
-        if not self.mc_llm_on() or not self.mc_brain.available():
             return
         self._pending_mc_action = None
         action_ja, detail_ja = ev
@@ -2560,6 +2578,15 @@ class Show:
                 )
                 self.log("lc_coop", phase=st.get("phase"), result=st.get("result"), theme=st.get("theme"),
                          turns=st.get("turns"), turn=st.get("turn"), rolled_back=st.get("rolled_back"))
+                if st.get("result") == "turns" and (st.get("edit_added") or st.get("edit_summary")) and self.mc_llm_on():
+                    self._pending_mc_code = {
+                        "title_ja": st.get("title_ja") or "",
+                        "theme": st.get("theme") or "",
+                        "layer": st.get("split_target") or "",
+                        "edit_summary": st.get("edit_summary") or "",
+                        "edit_added": list(st.get("edit_added") or [])[:12],
+                        "code_lines": int(st.get("code_lines") or 0),
+                    }
             elif subj.kind == "kikaku":
                 # 企画会議。案出しと投票はモデル、当選は制作のリストへ（配信の中では作らない）。
                 st = sp.play_kikaku(self.work, subj, {k: (bb.url, bb.model, bb.gate) for k, bb in self.brains.items()},
