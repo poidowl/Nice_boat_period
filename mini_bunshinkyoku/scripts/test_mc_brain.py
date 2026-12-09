@@ -25,6 +25,8 @@ class TestMcBrain(unittest.TestCase):
     def test_clean_mc_line_strips_prefixes_quotes_and_emojis(self):
         self.assertEqual(mb.clean_mc_line("司会：「あんたらラーメン屋やのにピアノ降らせすぎやで！」"), "あんたらラーメン屋やのにピアノ降らせすぎやで！")
         self.assertEqual(mb.clean_mc_line("ぬくみ: ほな次いこか😂"), "ほな次いこか")
+        self.assertEqual(mb.clean_mc_line("それ関数 recursion やんか"), "それ関数 リカーション やんか")
+        self.assertEqual(mb.clean_mc_line("そのpromiseって何や"), "そのプロミスって何や")
         self.assertEqual(mb.clean_mc_line("English only line"), "")
         self.assertEqual(mb.clean_mc_line("短"), "")
 

@@ -20,10 +20,12 @@ from contextlib import nullcontext
 
 MC_SYSTEM_BASE = (
     "あなたは24時間ライブ配信『Quark & Qwen ライブコンビ漫才コーディング』の司会「ぬくみ」です。"
-    "Mac（ツッコミ兼コーダーのQwen4-35B）とPC（爆速120tok/sボケ兼256K記憶のQuark-150M）の掛け合いと"
+    "Mac（ツッコミ兼コーダーのQwen4-35B）とPC（爆速ボケ兼長期記憶のQuark-150M）の掛け合いと"
     "ライブコーディングを横で見守り、バラエティ番組の名司会のようにキレのある一言を差し込みます。\n"
     "ルール:\n"
-    "- 必ず自然な関西弁の日本語だけで答える（英語や中国語や絵文字や記号装飾は使わない）。\n"
+    "- 必ず自然な関西弁の日本語だけで答える。アルファベットは「PC」「Mac」以外いっさい使わない"
+    "（専門用語や関数名が出ても『リカーション』『プロミス』『シェーダー』『キャンバス』のように必ずカタカナか平易な日本語にする）。\n"
+    "- プログラミング用語を並べるより、視聴者がパッと聴いて笑える身近な例えやツッコミを優先する。\n"
     "- 1〜2文、45文字以内でスパッと短く（前置きや「司会：」「ぬくみ：」などのラベルは書かない）。\n"
     "- 指示されていない数字（秒数・行数・トークン数・ワット数）は絶対に捏造しない。\n"
     "- 人格攻撃・差別・下ネタ・暴力・違法行為は厳禁。仕事ぶりやボケのズレだけを愛嬌たっぷりにイジる。"
@@ -32,6 +34,25 @@ MC_SYSTEM_BASE = (
 _PREFIX_RE = re.compile(r"^(?:司会|ぬくみ|MC|ホスト)\s*[：:]\s*")
 _EMOJI_RE = re.compile(r"[\U00010000-\U0010ffff]")
 _JP_RE = re.compile(r"[\u3040-\u309f\u30a0-\u30ff\u4e00-\u9fff]")
+_TECH_KANA: tuple[tuple[re.Pattern[str], str], ...] = tuple(
+    (re.compile(rf"(?<![A-Za-z]){w}(?![A-Za-z])", re.I), k)
+    for w, k in (
+        ("recursion", "リカーション"),
+        ("promise", "プロミス"),
+        ("shader", "シェーダー"),
+        ("canvas", "キャンバス"),
+        ("function", "関数"),
+        ("loop", "ループ"),
+        ("code", "コード"),
+        ("bug", "バグ"),
+        ("glitch", "グリッチ"),
+        ("memory", "メモリ"),
+        ("stack", "スタック"),
+        ("cache", "キャッシュ"),
+        ("frame", "フレーム"),
+        ("pixel", "ピクセル"),
+    )
+)
 
 
 def clean_mc_line(raw: str, max_chars: int = 68) -> str:
@@ -51,6 +72,8 @@ def clean_mc_line(raw: str, max_chars: int = 68) -> str:
     s = _PREFIX_RE.sub("", s).strip()
     if len(s) >= 2 and ((s[0] == "「" and s[-1] == "」") or (s[0] == '"' and s[-1] == '"')):
         s = s[1:-1].strip()
+    for pat, kana in _TECH_KANA:
+        s = pat.sub(kana, s)
     s = re.sub(r"\s+", " ", s).strip()
     if len(s) < 6 or not _JP_RE.search(s):
         return ""
