@@ -502,6 +502,8 @@ def validate_module_edit(target: str, new_mod: str, other_mod: str, shader_mod: 
     else:
         if "STAGE.shader(" not in clean_mod:
             return False, "", "missing_STAGE_shader"
+        if "uTex" not in clean_mod:
+            return False, "", "missing_uTex_in_shader"
         if len(clean_mod.splitlines()) > SHADER_MAX_LINES:
             return False, "", f"shader_too_long:{len(clean_mod.splitlines())}>{SHADER_MAX_LINES}"
         bundled = bundle_split(other_mod, shader_mod, clean_mod)

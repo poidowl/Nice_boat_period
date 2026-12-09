@@ -2081,6 +2081,8 @@ def show_archive_showcase(work, skip_sig: str = "", verify_wait_s: float = 1.2) 
         code = (rec.get("code") or "").strip()
         if not code:
             continue
+        if "STAGE.canvas2d" in code and "STAGE.shader" in code and "uTex" not in code:
+            continue
         try:
             chk = cc.check(code)
         except cc.Reject:

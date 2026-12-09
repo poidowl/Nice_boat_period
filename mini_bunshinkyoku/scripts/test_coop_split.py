@@ -53,6 +53,11 @@ class TestCoopSplit(unittest.TestCase):
         self.assertTrue(ok, rsn)
         self.assertIn("STAGE.shader(", body)
         self.assertIn("STAGE.pulse(", body)
+        # Shader without uTex would occlude the entire 2D canvas and must be rejected
+        bad_sh = "STAGE.shader('void main() {', '  gl_FragColor = vec4(0.02, 0.01, 0.06, 1.0);', '}');"
+        ok_b, _, rsn_b = cs.validate_module_edit("shader", bad_sh, cs.STARTER_LOGIC, cs.STARTER_VISUAL)
+        self.assertFalse(ok_b)
+        self.assertEqual(rsn_b, "missing_uTex_in_shader")
 
     def test_martial_starter_bundles_and_validates(self):
         bundled = cs.bundle_split(cs.MARTIAL_STARTER_LOGIC, cs.MARTIAL_STARTER_VISUAL, cs.STARTER_SHADER)
