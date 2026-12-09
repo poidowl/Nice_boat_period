@@ -1138,9 +1138,9 @@ class Show:
             mc_url,
             mc_model,
             pc_gate=self.brains["robo"].gate,
-            min_gap_s=24.0,
+            min_gap_s=35.0,
         )
-        self._mc_banter_count = 0
+        self._pending_mc_action: tuple[str, str] | None = None
         self.log("topic_state", path=str(self.topic_pool.path), loaded=self.topic_pool.loaded,
                  error=self.topic_pool.load_error, gen=bool(args.topic_gen))
 
@@ -1400,28 +1400,26 @@ class Show:
             return False
         return not (self.work / "mc_llm.off").exists()
 
+    def _note_mc_action(self, action_ja: str, detail_ja: str = "") -> None:
+        """裏側の Python が動かした出来事を司会実況用に1件だけ記憶する（常に最新を優先）。"""
+        if self.mc_llm_on():
+            self._pending_mc_action = (action_ja, detail_ja)
+
     def _maybe_mc_chime(self, topic: str) -> None:
-        """漫才の合間（Mac の発話直後）に、一定回数ごとに司会ぬくみが生ツッコミを1文差し込む。"""
-        every = max(2, int(getattr(self.a, "mc_every", 4) or 4))
-        self._mc_banter_count += 1
-        if self._mc_banter_count % every != 0:
+        """裏側の Python が動いた出来事があれば、Mac の発話直後に司会ぬくみが1文実況する。"""
+        ev = self._pending_mc_action
+        if not ev:
             return
         if not self.mc_llm_on() or not self.mc_brain.available():
             return
-        snap = cp.snapshot(self.work) if cp.coop_on(self.work) else {}
-        line = self.mc_brain.chime_in(
-            self.lines,
-            theme=str(snap.get("theme") or ""),
-            title_ja=str(snap.get("title_ja") or ""),
-        )
+        self._pending_mc_action = None
+        action_ja, detail_ja = ev
+        line = self.mc_brain.narrate_action(action_ja, detail_ja)
         if line:
-            self.log("mc_llm", text=line, **self.mc_brain.last_meta)
+            self.log("mc_llm", text=line, action=action_ja, **self.mc_brain.last_meta)
             self.say_mc(line, topic, kind="llm")
-            self.lines.append(("mc", line))
-            if len(self.lines) > 30:
-                self.lines = self.lines[-30:]
         elif self.mc_brain.last_meta and not self.mc_brain.last_meta.get("ok"):
-            self.log("mc_llm_skip", **self.mc_brain.last_meta)
+            self.log("mc_llm_skip", action=action_ja, **self.mc_brain.last_meta)
 
     # -- measurement
     def measure(self) -> dict:
@@ -1671,6 +1669,10 @@ class Show:
                             self.clear_wait(k)
                             self.log("chronicle_recall", who=k, kind=cr.get("chronicle_kind"),
                                      chars=cr.get("chronicle_chars"), ttft_ms=cr.get("ttft_ms"), text=cb_en)
+                            self._note_mc_action(
+                                "PCの長期記憶クロニクルを検索して過去ネタを投入",
+                                "裏のPythonがPCの長期記憶スロットから過去の制作履歴を引っ張り出して掛け合いに差し込んだ。",
+                            )
                             return {**cr, "en": cb_en, "brain": brain, "standin": standin,
                                     "regen": False, "beep": beep, "simmer_level": plan["level"]}
             else:
@@ -1865,6 +1867,15 @@ class Show:
         sim = self.simmer.observe_turn(idle_wait_ms, q_before_pace, self.a.ahead)
         if sim["changed"]:
             self.log("simmer", **sim)
+            rsn_ja = {
+                "high_slack_step_up": "音声キューに余裕が出たので推論の火加減を一段階上げた",
+                "zero_queue_drop": "待ちキューが空になったのを検知して即座にとろ火へ落としテンポを最優先にした",
+                "low_slack_step_down": "余裕が減ってきたので火加減を一段階下げて安定させた",
+            }.get(str(sim.get("reason") or ""), "状況に合わせて推論の火加減を自動調整した")
+            self._note_mc_action(
+                f"オート火加減調整システムが『{sim.get('label', '')}』へ切り替え",
+                f"裏のPythonが待ち時間の余裕を監視して、{rsn_ja}。",
+            )
         text, why = self._accept_ja(k, ja_box.get("ja", ""))
         en_beep = ja_box.get("en_beep", "") or ""
         if text is None:

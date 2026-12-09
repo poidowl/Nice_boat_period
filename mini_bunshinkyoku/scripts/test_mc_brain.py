@@ -30,13 +30,13 @@ class TestMcBrain(unittest.TestCase):
         self.assertEqual(mb.clean_mc_line("English only line"), "")
         self.assertEqual(mb.clean_mc_line("短"), "")
 
-    def test_chime_in_uses_pc_gate_and_disables_thinking(self):
+    def test_narrate_action_uses_pc_gate_and_disables_thinking(self):
         gate = FakeGate()
         seen = []
 
         def fake_req(url, payload, timeout):
             seen.append((url, payload))
-            return "PCくん、記憶256Kあってもボケの方向音痴は治らへんなぁ！", {"gen_ms": 3200, "tok_s": 10.2}
+            return "おっ、裏のPythonがキューの余裕を見て火加減を強火に上げましたで！", {"gen_ms": 3200, "tok_s": 17.2}
 
         brain = mb.McBrain(
             "http://192.168.50.228:8081/v1",
@@ -45,11 +45,11 @@ class TestMcBrain(unittest.TestCase):
             min_gap_s=0.0,
             requester=fake_req,
         )
-        out = brain.chime_in(
-            [("robo", "ボクのラーメン丼は宇宙一やで！"), ("maru3", "丼やなくてただの青い丸やんか！")],
-            title_ja="宇宙ラーメン丼",
+        out = brain.narrate_action(
+            "オート火加減調整システムが強火へ切り替え",
+            "裏のPythonが音声キューの余裕を検知して推論レベルを上げた。",
         )
-        self.assertEqual(out, "PCくん、記憶256Kあってもボケの方向音痴は治らへんなぁ！")
+        self.assertEqual(out, "おっ、裏のPythonがキューの余裕を見て火加減を強火に上げましたで！")
         self.assertEqual(gate.entered, 1)
         self.assertEqual(seen[0][1]["chat_template_kwargs"], {"enable_thinking": False})
         self.assertTrue(brain.last_meta["ok"])

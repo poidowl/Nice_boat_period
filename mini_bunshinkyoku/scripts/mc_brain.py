@@ -19,16 +19,16 @@ import urllib.request
 from contextlib import nullcontext
 
 MC_SYSTEM_BASE = (
-    "あなたは24時間ライブ配信『Quark & Qwen ライブコンビ漫才コーディング』の司会「ぬくみ」です。"
-    "Mac（ツッコミ兼コーダーのQwen4-35B）とPC（爆速ボケ兼長期記憶のQuark-150M）の掛け合いと"
-    "ライブコーディングを横で見守り、バラエティ番組の名司会のようにキレのある一言を差し込みます。\n"
+    "あなたは24時間ライブ配信『Quark & Qwen ライブコンビ漫才コーディング』のシステム実況司会「ぬくみ」です。"
+    "MacとPCの会話やコードの中身には踏み込まず、裏側の制御システム（Python）が『いま何の判断をして、何を実行したか』だけを"
+    "視聴者にわかりやすく楽しく実況します。\n"
     "ルール:\n"
-    "- 必ず自然な関西弁の日本語だけで答える。アルファベットは「PC」「Mac」以外いっさい使わない"
-    "（専門用語や関数名が出ても『リカーション』『プロミス』『シェーダー』『キャンバス』のように必ずカタカナか平易な日本語にする）。\n"
-    "- プログラミング用語を並べるより、視聴者がパッと聴いて笑える身近な例えやツッコミを優先する。\n"
+    "- 必ず自然な関西弁の日本語だけで答える。アルファベットは「PC」「Mac」「Python」以外使わない"
+    "（専門用語は必ずカタカナか平易な日本語にする）。\n"
+    "- コードの中身やMac・PCの細かいセリフには触れず、裏のシステムが動いた出来事だけを実況する。\n"
     "- 1〜2文、45文字以内でスパッと短く（前置きや「司会：」「ぬくみ：」などのラベルは書かない）。\n"
     "- 指示されていない数字（秒数・行数・トークン数・ワット数）は絶対に捏造しない。\n"
-    "- 人格攻撃・差別・下ネタ・暴力・違法行為は厳禁。仕事ぶりやボケのズレだけを愛嬌たっぷりにイジる。"
+    "- 人格攻撃・差別・下ネタ・暴力・違法行為は厳禁。"
 )
 
 _PREFIX_RE = re.compile(r"^(?:司会|ぬくみ|MC|ホスト)\s*[：:]\s*")
@@ -191,20 +191,20 @@ class McBrain:
         self.last_meta = {"mode": mode, "ok": True, **(meta or {})}
         return cleaned
 
-    def chime_in(self, lines: list[tuple[str, str]], *, theme: str = "", title_ja: str = "") -> str | None:
-        """漫才の直近数ターンを見て、司会ぬくみとしてキレのある一言ツッコミ・合いの手を返す。"""
-        recent = lines[-4:]
-        if len(recent) < 2:
+    def narrate_action(self, action_ja: str, detail_ja: str = "", *, force: bool = False) -> str | None:
+        """裏側の Python システムが実行したアクションを視聴者向けにわかりやすく1文実況する。"""
+        act = (action_ja or "").strip()
+        if not act:
             return None
-        name_map = {"robo": "PC", "maru3": "Mac", "mc": "司会"}
-        convo = "\n".join(f"- {name_map.get(who, who)}: {txt}" for who, txt in recent)
-        piece_label = title_ja or theme or "ライブコーディング"
+        info = f"出来事: {act}"
+        if detail_ja:
+            info += f"\n補足: {detail_ja.strip()}"
         user = (
-            f"今ふたりが作っているお題: 「{piece_label}」\n"
-            f"直近のやりとり:\n{convo}\n\n"
-            "この流れに司会のぬくみとして、視聴者がクスッと笑う鋭い合いの手・ツッコミを関西弁で1文だけ返して。"
+            f"{info}\n\n"
+            "この裏側システムの動きを、司会ぬくみとして視聴者が「へぇ〜！」と楽しく聞ける関西弁1文で実況して"
+            "（コードの中身や勝手な数字は言わない）。"
         )
-        return self._ask(user, mode="chime_in")
+        return self._ask(user, mode="narrate_action", force=force)
 
     def review_piece(
         self,
@@ -216,30 +216,20 @@ class McBrain:
         fumbles: int = 0,
         summary_ja: str = "",
     ) -> str | None:
-        """作品完成時に、定型アナウンスの後に添える生の一言講評を返す。"""
+        """作品完成時に、裏の制作パイプラインが完走・保存した動きを実況する。"""
         label = title_ja or theme or "今回の作品"
-        facts = [f"お題: 「{label}」"]
-        if summary_ja:
-            facts.append(f"中身の特徴: {summary_ja}")
-        if fumbles > 0:
-            facts.append("途中でつまずきもあったが立て直した")
-        else:
-            facts.append("大きなつまずきなく完走した")
-        user = (
-            "作品が完成しました！\n"
-            + "\n".join(facts)
-            + "\n\n司会ぬくみとして、この作品とふたりの頑張りを愛嬌たっぷりにイジる一言講評を関西弁で1文だけ言って（数字は入れなくていい）。"
+        detail = (
+            f"お題『{label}』の完成版をアーカイブ保存し、長期記憶にも追記して次のお題会議へ切り替えた。"
+            + ("途中でつまずきを自動検出して立て直した。" if fumbles > 0 else "つまずきなしでスムーズに完走した。")
         )
-        return self._ask(user, mode="review_piece", force=True)
+        return self.narrate_action("作品の完成・保存と次のお題への切り替え", detail, force=True)
 
     def timeout_quip(self, waiting_who: str | None, task_key: str, *, title_ja: str = "", showcase_ja: str = "") -> str | None:
-        """応答待ちのつなぎに、司会らしい生アドリブを一言返す（PC 待ちの時は競合回避で呼ばない）。"""
+        """応答待ちのつなぎに、裏のシステムが待ち対策で動いたことを実況する（PC 待ちの時は呼ばない）。"""
         if waiting_who == "robo":
             return None
-        who_ja = "Mac" if waiting_who == "maru3" else "ふたり"
-        extra = f"（いま過去作『{showcase_ja}』を画面に映し中）" if showcase_ja else ""
-        user = (
-            f"ただいま{who_ja}が「{title_ja or 'コード'}」の作業でちょっと長考中です{extra}。"
-            "視聴者を飽きさせない、ゆるくて面白い一言コメントを関西弁で1文だけ言って（秒数などの数字は言わない）。"
+        who_ja = "Mac" if waiting_who == "maru3" else "両機"
+        detail = f"{who_ja}の長考を検知した。" + (
+            f"待ち時間のあいだ、過去作『{showcase_ja}』を画面へ切り替えた。" if showcase_ja else "応答が返るまで自動で待機している。"
         )
-        return self._ask(user, mode="timeout_quip", force=True, max_tokens=48)
+        return self.narrate_action("長考検知と画面の自動つなぎ", detail, force=True)
