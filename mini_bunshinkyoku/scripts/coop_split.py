@@ -264,10 +264,23 @@ def analyze_live_frame(work) -> str:
         if mot < 0.8:
             notes.append("motion looks low (add livelier particles/sway/action)")
         diag = "; ".join(notes) if notes else "balanced lighting and active motion"
+        perf = ""
+        try:
+            mp = Path(work) / "browser_src" / "metrics.jsonl"
+            if mp.is_file():
+                tail = mp.read_bytes()[-1024:].decode("utf-8", "replace").strip().splitlines()
+                if tail:
+                    import json as _json
+                    m = _json.loads(tail[-1])
+                    favg = float(m.get("frame_avg_ms") or 0.0)
+                    if favg > 0:
+                        perf = f", render_cost={favg:.1f}ms/8ms"
+        except (OSError, ValueError, TypeError):
+            pass
         return (
             f"LIVE CAMERA METRICS (actual 390x338 pixels): "
             f"brightness top={top_l:.0f} mid={mid_l:.0f} bot={bot_l:.0f} (0-255), "
-            f"color_richness={sat:.0f}, motion={mot:.1f}. Suggestion: {diag}."
+            f"color_richness={sat:.0f}, motion={mot:.1f}{perf}. Suggestion: {diag}."
         )
     except (OSError, struct.error, ValueError):
         return ""

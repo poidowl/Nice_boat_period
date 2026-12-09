@@ -63,6 +63,8 @@ STALL_SECS = 5 * 60         # 空でない行（または実描画）が進ん�
 MAC_EDIT_BASE_LINES = 16    # サイクルごとの書ける行数: Turn1=16 → Turn2=32 → Turn3=64 → Turn4+=128
 MAC_EDIT_LINES = 128        # 1回の変更の上限行数（プロンプトの最大枠）
 COOP_STREAM_LINES = 260     # coop の生成を切る空でない行の数（LINES_MAX=240 を途中でブツ切りにしない余裕）
+SPLIT_STREAM_LINES = 700    # 特別企画 3層分離モード用の行上限（大規模リファクタを途中で切らない）
+SPLIT_MAC_TOKENS = 8192     # 特別企画 3層分離モード用のトークン上限（M6 Splash 65K窓 / 90 tok/s 前提）
 MAX_FUMBLES_WHEN_LINES_MET = 3  # 行の目標を満たしたあと、連続でこの回数落ちたら完成
 TURNS_PER_TAKE = 1          # 1回（take）= 1サイクル（PC の発言、続けて Mac のコード。直しも含む）
 GOAL_CALLS = 3              # ゴール決めのやりとりの最大回数
@@ -2345,8 +2347,12 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                                 )
                         chatter = read_mac_chatter(work) if coder == "robo" else []
                         turn_budget = turn_edit_budget(piece.get("turn") or 0)
-                        mac_stream_cap = min(COOP_STREAM_LINES, turn_budget + 24) if turn_budget < MAC_EDIT_LINES else COOP_STREAM_LINES
-                        code_tokens = PC_CODE_TOKENS if coder == "robo" else MAC_TOKENS
+                        if split_mode:
+                            mac_stream_cap = SPLIT_STREAM_LINES
+                            code_tokens = SPLIT_MAC_TOKENS
+                        else:
+                            mac_stream_cap = min(COOP_STREAM_LINES, turn_budget + 24) if turn_budget < MAC_EDIT_LINES else COOP_STREAM_LINES
+                            code_tokens = PC_CODE_TOKENS if coder == "robo" else MAC_TOKENS
                         if split_mode:
                             put(f"# SPLIT 3-LAYER: editing {split_target}.js")
                             cam_note = cs.analyze_live_frame(work) if split_target in ("visual", "shader") else ""
@@ -2376,11 +2382,11 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                             logic_c = piece.get("logic_code") or cs.STARTER_LOGIC
                             vis_c = piece.get("visual_code") or cs.STARTER_VISUAL
                             shd_c = piece.get("shader_code") or cs.STARTER_SHADER
-                            lines_in = list(mac_res.get("lines") or [])
-                            mode_in = mac_res.get("mode") or "edit"
-                            if not any(x.strip() for x in lines_in):
-                                ed = {"ok": False, "reason": "no_edit", "feedback": None, "explain": "no_edit"}
-                            else:
+                            def _try_split_apply(res_obj: dict) -> dict:
+                                lines_in = list(res_obj.get("lines") or [])
+                                mode_in = res_obj.get("mode") or "edit"
+                                if not any(x.strip() for x in lines_in):
+                                    return {"ok": False, "reason": "no_edit", "feedback": None, "explain": "no_edit"}
                                 try:
                                     new_mod, info = cc.apply_edit(old_mod, lines_in, mode_in)
                                     if split_target == "logic":
@@ -2393,13 +2399,32 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                                         piece[mod_key] = new_mod
                                         shown_sp = [cc.display_line(x) for x in info.get("added") or [] if cc.display_line(x)][:SHOW_CODE_LINES]
                                         sm = f"[{split_target}.js] {len(new_mod.splitlines())}L (+{len(info.get('added') or [])} -{info.get('removed', 0)})"
-                                        ed = {"ok": True, "code": bundled, "summary": sm, "shown": shown_sp,
-                                              "add": ["EDIT " + sm] + ["+ " + x for x in shown_sp],
-                                              "reason": "", "repaired": False, "feedback": None}
-                                    else:
-                                        ed = {"ok": False, "reason": rsn_sp or "split_reject", "feedback": None, "explain": rsn_sp}
+                                        return {"ok": True, "code": bundled, "summary": sm, "shown": shown_sp,
+                                                "add": ["EDIT " + sm] + ["+ " + x for x in shown_sp],
+                                                "reason": "", "repaired": False, "feedback": None}
+                                    return {"ok": False, "reason": rsn_sp or "split_reject", "feedback": None, "explain": rsn_sp}
                                 except cc.EditError as e_sp:
-                                    ed = {"ok": False, "reason": str(e_sp)[:48], "feedback": None, "explain": str(e_sp)}
+                                    return {"ok": False, "reason": str(e_sp)[:48], "feedback": None, "explain": str(e_sp)}
+
+                            ed = _try_split_apply(mac_res)
+                            if not ed["ok"] and ed["reason"] != "no_edit" and use_self_review and not should_stop() and mac_res.get("lines"):
+                                put(f"# SPLIT SELF-REVIEW ({split_target}.js): fixing " + ed["reason"])
+                                rev_p = WriteParser()
+                                rev_shown = {"code": 0}
+                                fix_note = f"Your previous edit to {split_target}.js was rejected: {ed['reason']}. Fix the exact issue and output a clean EDIT: or CODE: for {split_target}.js only."
+                                try:
+                                    ask(coder, mac_system(coder_name, rev_name),
+                                        cs.split_user_prompt(piece, split_target, fix_note, note=mac_note, mem_note=mem_note),
+                                        code_tokens, lambda ln, _p=rev_p, _s=rev_shown: route_mac(ln, _p=_p, _shown=_s),
+                                        stream_lines=mac_stream_cap, task_key="self_review")
+                                    rev_res = rev_p.result(pc_res["missing"], False)
+                                    if rev_res.get("lines"):
+                                        ed2 = _try_split_apply(rev_res)
+                                        if ed2["ok"]:
+                                            mac_res = rev_res
+                                            ed = ed2
+                                except (urllib.error.URLError, OSError, TimeoutError):
+                                    pass
                         else:
                             allow_rw = bool(piece.get("browser_broken")) and int(piece.get("turn") or 0) >= cv.BROKEN_REWRITE_TURNS
                             allow_eq = endless and code_line_count(piece.get("code") or "") >= 480
