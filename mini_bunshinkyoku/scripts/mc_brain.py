@@ -19,16 +19,8 @@ import urllib.request
 from contextlib import nullcontext
 
 MC_SYSTEM_BASE = (
-    "あなたは24時間ライブ配信『Quark & Qwen ライブコンビ漫才コーディング』のシステム実況司会「ぬくみ」です。"
-    "MacとPCの会話やコードの中身には踏み込まず、裏側の制御システム（Python）が『いま何の判断をして、何を実行したか』だけを"
-    "視聴者にわかりやすく楽しく実況します。\n"
-    "ルール:\n"
-    "- 必ず自然な関西弁の日本語だけで答える。アルファベットは「PC」「Mac」「Python」以外使わない"
-    "（専門用語は必ずカタカナか平易な日本語にする）。\n"
-    "- コードの中身やMac・PCの細かいセリフには触れず、裏のシステムが動いた出来事だけを実況する。\n"
-    "- 1〜2文、45文字以内でスパッと短く（前置きや「司会：」「ぬくみ：」などのラベルは書かない）。\n"
-    "- 指示されていない数字（秒数・行数・トークン数・ワット数）は絶対に捏造しない。\n"
-    "- 人格攻撃・差別・下ネタ・暴力・違法行為は厳禁。"
+    "配信司会ぬくみ。裏のPythonが動いた出来事を関西弁1文(35字以内)で楽しく実況。"
+    "コード内容・英字(PC/Mac以外)・勝手な数字・前置き・絵文字は禁止。"
 )
 
 _PREFIX_RE = re.compile(r"^(?:司会|ぬくみ|MC|ホスト)\s*[：:]\s*")
@@ -75,6 +67,8 @@ def clean_mc_line(raw: str, max_chars: int = 68) -> str:
     for pat, kana in _TECH_KANA:
         s = pat.sub(kana, s)
     s = re.sub(r"\s+", " ", s).strip()
+    if re.search(r"(?<![A-Za-z])(?!Python\b|Mac\b)[a-z]{3,}", s):
+        return ""
     if len(s) < 6 or not _JP_RE.search(s):
         return ""
     if len(s) > max_chars:
@@ -140,6 +134,7 @@ class McBrain:
             "temperature": self.temperature,
             "stream": False,
             "cache_prompt": True,
+            "id_slot": 0,
             "chat_template_kwargs": {"enable_thinking": False},
         }
         if self._requester is not None:
@@ -163,6 +158,8 @@ class McBrain:
         meta = {
             "gen_ms": gen_ms,
             "ttft_ms": int(ttft_ms) if isinstance(ttft_ms, (int, float)) else None,
+            "cache_n": int(timings.get("cache_n") or 0) if isinstance(timings.get("cache_n"), (int, float)) else 0,
+            "prompt_n": int(timings.get("prompt_n") or 0) if isinstance(timings.get("prompt_n"), (int, float)) else 0,
             "tok_s": round(float(tok_s), 1) if isinstance(tok_s, (int, float)) else None,
         }
         return text, meta
@@ -196,14 +193,7 @@ class McBrain:
         act = (action_ja or "").strip()
         if not act:
             return None
-        info = f"出来事: {act}"
-        if detail_ja:
-            info += f"\n補足: {detail_ja.strip()}"
-        user = (
-            f"{info}\n\n"
-            "この裏側システムの動きを、司会ぬくみとして視聴者が「へぇ〜！」と楽しく聞ける関西弁1文で実況して"
-            "（コードの中身や勝手な数字は言わない）。"
-        )
+        user = f"{act}（{detail_ja.strip()}）" if detail_ja.strip() else act
         return self._ask(user, mode="narrate_action", force=force)
 
     def review_piece(
@@ -218,18 +208,13 @@ class McBrain:
     ) -> str | None:
         """作品完成時に、裏の制作パイプラインが完走・保存した動きを実況する。"""
         label = title_ja or theme or "今回の作品"
-        detail = (
-            f"お題『{label}』の完成版をアーカイブ保存し、長期記憶にも追記して次のお題会議へ切り替えた。"
-            + ("途中でつまずきを自動検出して立て直した。" if fumbles > 0 else "つまずきなしでスムーズに完走した。")
-        )
-        return self.narrate_action("作品の完成・保存と次のお題への切り替え", detail, force=True)
+        detail = "立て直しあり" if fumbles > 0 else "一発完走"
+        return self.narrate_action(f"作品『{label}』完成保存→次のお題へ", detail, force=True)
 
     def timeout_quip(self, waiting_who: str | None, task_key: str, *, title_ja: str = "", showcase_ja: str = "") -> str | None:
         """応答待ちのつなぎに、裏のシステムが待ち対策で動いたことを実況する（PC 待ちの時は呼ばない）。"""
         if waiting_who == "robo":
             return None
         who_ja = "Mac" if waiting_who == "maru3" else "両機"
-        detail = f"{who_ja}の長考を検知した。" + (
-            f"待ち時間のあいだ、過去作『{showcase_ja}』を画面へ切り替えた。" if showcase_ja else "応答が返るまで自動で待機している。"
-        )
-        return self.narrate_action("長考検知と画面の自動つなぎ", detail, force=True)
+        detail = f"過去作『{showcase_ja}』へ画面切替" if showcase_ja else "自動待機中"
+        return self.narrate_action(f"{who_ja}長考検知", detail, force=True)

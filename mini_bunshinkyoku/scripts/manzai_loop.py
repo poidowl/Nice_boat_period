@@ -1669,10 +1669,7 @@ class Show:
                             self.clear_wait(k)
                             self.log("chronicle_recall", who=k, kind=cr.get("chronicle_kind"),
                                      chars=cr.get("chronicle_chars"), ttft_ms=cr.get("ttft_ms"), text=cb_en)
-                            self._note_mc_action(
-                                "PCの長期記憶クロニクルを検索して過去ネタを投入",
-                                "裏のPythonがPCの長期記憶スロットから過去の制作履歴を引っ張り出して掛け合いに差し込んだ。",
-                            )
+                            self._note_mc_action("PC長期記憶から過去ネタ検索", "クロニクル参照")
                             return {**cr, "en": cb_en, "brain": brain, "standin": standin,
                                     "regen": False, "beep": beep, "simmer_level": plan["level"]}
             else:
@@ -1868,14 +1865,11 @@ class Show:
         if sim["changed"]:
             self.log("simmer", **sim)
             rsn_ja = {
-                "high_slack_step_up": "音声キューに余裕が出たので推論の火加減を一段階上げた",
-                "zero_queue_drop": "待ちキューが空になったのを検知して即座にとろ火へ落としテンポを最優先にした",
-                "low_slack_step_down": "余裕が減ってきたので火加減を一段階下げて安定させた",
-            }.get(str(sim.get("reason") or ""), "状況に合わせて推論の火加減を自動調整した")
-            self._note_mc_action(
-                f"オート火加減調整システムが『{sim.get('label', '')}』へ切り替え",
-                f"裏のPythonが待ち時間の余裕を監視して、{rsn_ja}。",
-            )
+                "high_slack_step_up": "余裕あり・一段アップ",
+                "zero_queue_drop": "待ちゼロ検知・即とろ火",
+                "low_slack_step_down": "余裕減少・一段ダウン",
+            }.get(str(sim.get("reason") or ""), "自動調整")
+            self._note_mc_action(f"火加減を『{sim.get('label', '')}』へ変更", rsn_ja)
         text, why = self._accept_ja(k, ja_box.get("ja", ""))
         en_beep = ja_box.get("en_beep", "") or ""
         if text is None:
