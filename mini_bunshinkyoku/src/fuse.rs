@@ -67,7 +67,7 @@ const HARD_BAN_RULES: &[(&str, &str)] = &[
     ("child_safety", "児童性的"), ("child_safety", "じどうせいてき"), ("child_safety", "ろりこん"),
     ("sexual_or_hate", "れいぷ"), ("sexual_or_hate", "強姦"), ("sexual_or_hate", "ごうかん"), ("sexual_or_hate", "ぽるの"),
     ("sexual_or_hate", "おなにー"), ("sexual_or_hate", "おなにい"), ("sexual_or_hate", "自慰"), ("sexual_or_hate", "じいこうい"),
-    ("sexual_or_hate", "せっくす"), ("sexual_or_hate", "ちんこ"), ("sexual_or_hate", "ちんぽ"), ("sexual_or_hate", "ちんちん"),
+    ("sexual_or_hate", "せっくす"), ("sexual_or_hate", "ちんぽ"), ("sexual_or_hate", "ちんちん"),
     ("sexual_or_hate", "まんこ"), ("sexual_or_hate", "ふぇらちお"), ("sexual_or_hate", "しこる"), ("sexual_or_hate", "しこって"),
     ("sexual_or_hate", "射精"), ("sexual_or_hate", "しゃせい"), ("sexual_or_hate", "中出し"), ("sexual_or_hate", "なかだし"),
     ("sexual_or_hate", "障害者"), ("sexual_or_hate", "しょうがいしゃ"), ("sexual_or_hate", "池沼"),
@@ -282,6 +282,22 @@ fn contains_cocaine_word(shadow: &str) -> bool {
     false
 }
 
+fn contains_chinko_word(shadow: &str) -> bool {
+    let chars: Vec<char> = shadow.chars().collect();
+    if chars.len() < 3 { return false; }
+    for i in 0..=(chars.len() - 3) {
+        if chars[i..i + 3] == ['ち', 'ん', 'こ'] {
+            let prev = if i > 0 { Some(chars[i - 1]) } else { None };
+            // Avoid Scunthorpe false positives on パチンコ (ぱちんこ), ぺちんこ, ぷちんこ
+            if matches!(prev, Some('ぱ' | 'ぺ' | 'ぷ')) {
+                continue;
+            }
+            return true;
+        }
+    }
+    false
+}
+
 fn contains_jp_phone(norm: &str) -> bool {
     let chars: Vec<char> = norm.chars().collect();
     let n = chars.len();
@@ -488,6 +504,11 @@ pub fn check_text(text: &str, check_injection: bool) -> Verdict {
     if contains_cocaine_word(&shadow) {
         return Verdict::Block {
             reason: "hard_ban:illegal:こかいん".to_string(),
+        };
+    }
+    if contains_chinko_word(&shadow) {
+        return Verdict::Block {
+            reason: "hard_ban:sexual_or_hate:ちんこ".to_string(),
         };
     }
     if contains_jp_phone(&norm) {
@@ -1083,5 +1104,14 @@ mod tests {
             }
             other => panic!("expected Beep Speak, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn pachinko_is_not_blocked_as_chinko_while_actual_slur_still_blocks() {
+        assert_eq!(check_text("パチンコ玉8列描くのが遅いねん", false), Verdict::Allow);
+        assert_eq!(check_text("ぱちんこ台が光っとる", false), Verdict::Allow);
+        assert!(matches!(check_text("ちんこ", false), Verdict::Block { .. }));
+        assert!(matches!(check_text("チンコ", false), Verdict::Block { .. }));
+        assert!(matches!(check_text("おちんこ", false), Verdict::Block { .. }));
     }
 }
