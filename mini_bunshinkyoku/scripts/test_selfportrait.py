@@ -258,6 +258,56 @@ class SelfPortraitTest(unittest.TestCase):
         show.maybe_selfportrait()
         self.assertFalse((self.work / "selfportrait" / "events.jsonl").exists())
 
+    def test_stream_yielding_falls_back_to_chat_completions_when_completion_404(self):
+        """Splash 等の OpenAI 互換サーバーで /completion が 404 のとき /v1/chat/completions SSE に自動フォールバックする。"""
+        import http.server
+
+        class SplashFake(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                ln = int(self.headers.get("Content-Length", "0"))
+                _ = self.rfile.read(ln)
+                if self.path == "/apply-template":
+                    body = json.dumps({"prompt": "TMPL"}).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                elif self.path == "/completion":
+                    self.send_response(404)
+                    self.end_headers()
+                elif self.path == "/v1/chat/completions":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.end_headers()
+                    chunks = [
+                        {"choices": [{"delta": {"content": "THEME: Space Ramen\nGOAL: Orbiting gyoza\n"}}]},
+                        {"choices": [{"delta": {"content": "AGREE: YES\n"}}], "usage": {"generation_tokens_per_second": 52.3}},
+                    ]
+                    for ch in chunks:
+                        self.wfile.write(("data: " + json.dumps(ch) + "\n\n").encode())
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), SplashFake)
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            url = f"http://127.0.0.1:{srv.server_port}/v1"
+            stats = {}
+            lines = list(sp.stream_yielding(url, "SplashModel", "sys", "usr", 64, 5.0, stats))
+            self.assertEqual(lines, ["THEME: Space Ramen", "GOAL: Orbiting gyoza", "AGREE: YES"])
+            self.assertAlmostEqual(stats.get("tok_s"), 52.3, places=1)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -350,6 +350,13 @@ def _stream_chat_completions(url: str, model: str, system: str, user: str, max_t
                     pps = 0.0
                 if 0 < pps < 10000:
                     stats["tok_s"] = pps
+            elif isinstance(j.get("usage"), dict) and j["usage"].get("generation_tokens_per_second"):
+                try:
+                    pps = float(j["usage"]["generation_tokens_per_second"])
+                except (TypeError, ValueError):
+                    pps = 0.0
+                if 0 < pps < 10000:
+                    stats["tok_s"] = pps
             while True:
                 nl = text.find("\n", emitted)
                 if nl < 0:
@@ -398,13 +405,19 @@ def _stream_yielding_inner(url: str, model: str, system: str, user: str, max_tok
             "chat_template_kwargs": {"enable_thinking": False, "reasoning_effort": "off"},
         })["prompt"]
     except urllib.error.HTTPError as exc:
-        if exc.code in (404, 405, 501):
+        if exc.code in (400, 404, 405, 422, 501):
             yield from _stream_chat_completions(
                 url, model, system, user, max_tokens, timeout, stats,
                 should_stop=should_stop, max_lines=max_lines,
             )
             return
         raise
+    except (KeyError, ValueError, TypeError):
+        yield from _stream_chat_completions(
+            url, model, system, user, max_tokens, timeout, stats,
+            should_stop=should_stop, max_lines=max_lines,
+        )
+        return
     y = Yielder(root, slot, gate)
     text = ""          # これまでに書いた全文（続きのプロンプトに付ける）
     emitted = 0        # text の何文字目まで行として出したか
@@ -429,7 +442,18 @@ def _stream_yielding_inner(url: str, model: str, system: str, user: str, max_tok
         finished = False
         yielded = False
         c0 = time.monotonic()
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        try:
+            resp = urllib.request.urlopen(req, timeout=timeout)
+        except urllib.error.HTTPError as exc:
+            # Splash / oMLX / OpenAI 互換サーバー等で /completion が無い場合は /v1/chat/completions へ自動フォールバック
+            if exc.code in (400, 404, 405, 422, 501) and used == 0:
+                yield from _stream_chat_completions(
+                    url, model, system, user, max_tokens, timeout, stats,
+                    should_stop=should_stop, max_lines=max_lines,
+                )
+                return
+            raise
+        with resp as r:
             for raw in r:
                 s = raw.decode("utf-8", "replace").strip()
                 if s.startswith("data:"):
