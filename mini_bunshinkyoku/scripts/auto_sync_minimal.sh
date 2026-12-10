@@ -536,7 +536,7 @@ sync_live_assets() {
 reload_running_mini() {
   local built_bin="$1"
   python3 - "$built_bin" <<'PY'
-import os, shutil, signal, subprocess, sys
+import os, shutil, signal, subprocess, sys, time
 
 built_bin = os.path.realpath(sys.argv[1])
 pids = []
@@ -549,6 +549,16 @@ for line in out.stdout.splitlines():
         if base.startswith("mini_bunshinkyok"):
             pids.append((int(parts[0]), cmd_path))
 
+def _alive(p: int) -> bool:
+    try:
+        os.kill(p, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+tracked = set()
 for pid, cmd_path in pids:
     if pid == os.getpid():
         continue
@@ -567,18 +577,35 @@ for pid, cmd_path in pids:
                     shutil.copy2(built_sc, tmp_sc)
                     os.replace(tmp_sc, dst_sc)
 
+    # Snapshot children (including ffmpeg) BEFORE signaling parent so reparenting cannot hide survivors
     children = subprocess.run(["pgrep", "-P", str(pid)], capture_output=True, text=True)
     for cline in children.stdout.splitlines():
         cs = cline.strip()
         if cs.isdigit():
+            cpid = int(cs)
+            tracked.add(cpid)
             try:
-                os.kill(int(cs), signal.SIGTERM)
+                os.kill(cpid, signal.SIGTERM)
             except Exception:
                 pass
+    tracked.add(pid)
     try:
         os.kill(pid, signal.SIGTERM)
     except Exception:
         pass
+
+if tracked:
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        survivors = [p for p in tracked if _alive(p)]
+        if not survivors:
+            break
+        time.sleep(0.2)
+    for p in [p for p in tracked if _alive(p)]:
+        try:
+            os.kill(p, signal.SIGKILL)
+        except Exception:
+            pass
 PY
 }
 
