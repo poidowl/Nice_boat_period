@@ -122,6 +122,84 @@ class TestCoopSplit(unittest.TestCase):
             self.assertEqual(p1["starter"], "sumo")
             self.assertIn("_drawSumo", p1["visual_code"])
 
+    def test_rejects_constant_center_glow_and_detects_hotspot(self):
+        import struct
+
+        # 1. Old constant center spotlight shader must be rejected
+        old_glow_shader = """STAGE.shader(
+          'varying vec2 vUv;',
+          'uniform sampler2D uTex;',
+          'void main() {',
+          '  vec2 uv = vUv;',
+          '  vec3 col = texture2D(uTex, uv).rgb;',
+          '  float spot = exp(-pow((uv.x - 0.5) * 2.1, 2.0) - pow((uv.y - 0.55) * 2.0, 2.0));',
+          '  col += vec3(0.18, 0.12, 0.05) * spot;',
+          '  gl_FragColor = vec4(col, 1.0);',
+          '}'
+        );"""
+        ok_old, _, rsn_old = cs.validate_module_edit("shader", old_glow_shader, cs.STARTER_LOGIC, cs.STARTER_VISUAL)
+        self.assertFalse(ok_old)
+        self.assertEqual(rsn_old, "constant_center_glow_forbidden_gate_with_uPulse")
+
+        # 2. Transient uPulse-gated impact flash is allowed (0.0 at rest)
+        transient_shader = """STAGE.shader(
+          'varying vec2 vUv;',
+          'uniform sampler2D uTex;',
+          'uniform vec4 uPulse;',
+          'void main() {',
+          '  vec2 uv = vUv;',
+          '  vec3 col = texture2D(uTex, uv).rgb;',
+          '  float hit = uPulse.w * exp(-uPulse.z * 4.0);',
+          '  col += vec3(0.15, 0.10, 0.04) * hit;',
+          '  gl_FragColor = vec4(col, 1.0);',
+          '}'
+        );"""
+        ok_tr, _, rsn_tr = cs.validate_module_edit("shader", transient_shader, cs.STARTER_LOGIC, cs.STARTER_VISUAL)
+        self.assertTrue(ok_tr, rsn_tr)
+
+        # 3. Unclosed STAGE.glow(true) in visual.js must be rejected unless paired with STAGE.glow(false)
+        unclosed_vis = cs.STARTER_VISUAL.replace("STAGE.clear(0x110907);", "STAGE.clear(0x110907); STAGE.glow(true);")
+        ok_ug, _, rsn_ug = cs.validate_module_edit("visual", unclosed_vis, cs.STARTER_LOGIC, cs.STARTER_SHADER)
+        self.assertFalse(ok_ug)
+        self.assertEqual(rsn_ug, "unclosed_STAGE_glow_must_reset_glow_false")
+
+        paired_vis = cs.STARTER_VISUAL.replace("STAGE.clear(0x110907);", "STAGE.clear(0x110907); STAGE.glow(true); STAGE.glow(false);")
+        ok_pg, _, rsn_pg = cs.validate_module_edit("visual", paired_vis, cs.STARTER_LOGIC, cs.STARTER_SHADER)
+        self.assertTrue(ok_pg, rsn_pg)
+
+        # 4. Live camera analyzer flags bright center hotspot and never asks for center spotlight on dark scenes
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            bdir = work / "browser_src"
+            bdir.mkdir(parents=True)
+            w, h = 390, 338
+            hdr = struct.pack("<4sIQIIQ", b"BSRC", 2, 2, w, h, 1000)
+            dark_slot = bytes([15, 16, 22]) * (w * h)
+            (bdir / "frame.bin").write_bytes(hdr + dark_slot + dark_slot)
+            dark_diag = cs.analyze_live_frame(work)
+            self.assertNotIn("spotlight", dark_diag.lower())
+
+            # Paint a bright washed-out blob in the center
+            hot_px = bytearray(dark_slot)
+            for y in range(110, 228):
+                for x in range(130, 260):
+                    o = (y * w + x) * 3
+                    hot_px[o:o + 3] = b"\xf5\xee\xd8"
+            (bdir / "frame.bin").write_bytes(hdr + bytes(hot_px) + dark_slot)
+            hot_diag = cs.analyze_live_frame(work)
+            self.assertIn("CENTER HOTSPOT GLARE DETECTED", hot_diag)
+
+            # 5. Lap 2+ archive carryover automatically scrubs old constant-glow shader.js
+            adir = work / "coop_build" / "archive"
+            adir.mkdir(parents=True)
+            (adir / "001-muay-thai.json").write_text('{"theme":"Muay Thai"}', encoding="utf-8")
+            (adir / "001-muay-thai-logic.js").write_text(cs.MARTIAL_STARTER_LOGIC, encoding="utf-8")
+            (adir / "001-muay-thai-visual.js").write_text(cs.MARTIAL_STARTER_VISUAL, encoding="utf-8")
+            (adir / "001-muay-thai-shader.js").write_text(old_glow_shader, encoding="utf-8")
+            carried = mc._load_archived_split(work, "Muay Thai")
+            self.assertIsNotNone(carried)
+            self.assertFalse(cs.has_constant_center_glow_shader(carried[2]))
+
 
 if __name__ == "__main__":
     unittest.main()

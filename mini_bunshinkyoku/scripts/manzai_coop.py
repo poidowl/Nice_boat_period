@@ -249,8 +249,8 @@ _ENDLESS_POLISH_HINTS = (
     "deepen bout physics: tachi-ai charge, pushing, slapping, grappling, balance, and ring-out throws",
     "enrich the dohyo ring: clay texture, straw tawara bales, salt toss, and footwork dust bursts",
     "add or polish the gyoji referee waving a gunbai fan and celebrating each bout winner before reset",
-    "elevate arena atmosphere: hanging yakata roof, warm overhead spotlights, shadows, and cheering crowd",
-    "add dramatic impact feedback: shockwaves, sweat sparks, subtle ring-out flash, and score lanterns",
+    "elevate arena atmosphere: hanging yakata roof, carved wood pillars, shimenawa rope, and cheering crowd",
+    "add dramatic impact feedback: brief ring-out shockwaves, sweat sparks, and score banners along the rafters",
 )
 
 
@@ -288,7 +288,7 @@ def _load_archived_split(work, theme: str) -> tuple[str, str, str] | None:
             l_src = lp.read_text(encoding="utf-8", errors="replace").strip()
             v_src = vp.read_text(encoding="utf-8", errors="replace").strip()
             s_src = sp_p.read_text(encoding="utf-8", errors="replace").strip() if sp_p.is_file() else cs.STARTER_SHADER
-            if not s_src:
+            if not s_src or "uTex" not in s_src or cs.has_constant_center_glow_shader(s_src):
                 s_src = cs.STARTER_SHADER
             if not l_src or not v_src:
                 continue
@@ -1181,6 +1181,7 @@ CONTRACT = ("THE CODE CONTRACT. The code is the BODY of a JavaScript function th
             "page escape (window, globalThis, self, location, navigator, constructor, __proto__, prototype, call, apply, bind, toString, Object, Reflect, Proxy, WebGLRenderer, domElement), "
             "syntax (backticks, backslash, this, class, try, do, with, delete, async, await, ..., ?., regex, 'in', instanceof). "
             f"At most {cc.MAX_BYTES} bytes and {cc.MAX_LINES} lines.\n"
+            "- NO CONSTANT CENTER GLOW: NEVER place a permanent glowing orb, radial spotlight, or unclosed STAGE.glow(true) blob in the middle of the screen (STAGE.W/2, STAGE.H/2) — it washes out the scene! Keep STAGE.glow(false) by default (only wrap tiny short-lived sparks and immediately call STAGE.glow(false)) and gate any shader flash by transient uPulse.\n"
             "Skeleton:\n"
             "const st = STAGE.canvas2d();\n"
             "const ctx = st.ctx;\n"
@@ -1190,8 +1191,7 @@ CONTRACT = ("THE CODE CONTRACT. The code is the BODY of a JavaScript function th
             "  orbs.push({ x: 40 + (i * 53) % 310, y: 40 + (i * 71) % 258, vx: Math.cos(i) * 2.2, vy: Math.sin(i) * 2.2, c: cols[i % 3] });\n"
             "}\n"
             "return function update(t, dt) {\n"
-            "  STAGE.fade(0.18);\n"
-            "  STAGE.glow(true);\n"
+            "  STAGE.clear(0x0e1322);\n"
             "  for (let i = 0; i < orbs.length; i++) {\n"
             "    const o = orbs[i];\n"
             "    o.x += o.vx; o.y += o.vy;\n"
@@ -1291,7 +1291,7 @@ def pc_system(me: str = "PC", partner: str = "Mac") -> str:
             "movement).\n"
             "1. Compare the scene the CODE draws with the GOAL, DONE WHEN, and the line count (CODE LINES now vs the minimum).\n"
             f"2. JAB: one short tease about the sloppy bit in {partner}'s last edit (the code or the scene only).\n"
-            "3. MISSING: list up to 3 things still missing or wrong in the scene, most important first. "
+            "3. MISSING: list up to 3 things still missing or wrong in the scene, most important first (if the code puts a constant glow, radial spotlight, or permanent STAGE.glow(true) in the center of the screen, list removing that center glare!). "
             "If nothing at all is missing, write NONE.\n"
             f"4. PICK: the number of the one thing {partner} should do next. Leave PICK out if MISSING is NONE.\n"
             "Be honest: write NONE only when the scene really meets the whole DONE WHEN and the code already has "
@@ -2509,8 +2509,11 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                 is_martial_starter = str(piece.get("starter") or "sumo").strip().lower() != "sumo"
                 default_logic = cs.MARTIAL_STARTER_LOGIC if is_martial_starter else cs.STARTER_LOGIC
                 default_visual = cs.MARTIAL_STARTER_VISUAL if is_martial_starter else cs.STARTER_VISUAL
-                if split_mode and not (piece.get("shader_code") or "").strip():
-                    # 稼働中の 2層 split 作品をそのまま 3層 (logic + visual + shader) へ無停止アップグレード
+                if split_mode and (
+                    not (piece.get("shader_code") or "").strip()
+                    or cs.has_constant_center_glow_shader(piece.get("shader_code") or "")
+                ):
+                    # 稼働中の 2層 split 作品、または旧来の常時中央発光シェーダーをそのまま無停止クリーンアップ
                     piece["shader_code"] = cs.STARTER_SHADER
                     piece["code"] = cs.bundle_split(
                         piece.get("logic_code") or default_logic,
