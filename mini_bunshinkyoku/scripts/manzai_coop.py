@@ -254,6 +254,41 @@ _ENDLESS_POLISH_HINTS = (
 )
 
 
+def _load_archived_split(work, theme: str) -> tuple[str, str, str] | None:
+    """同じ theme の最新アーカイブから 3 層コード (logic, visual, shader) を読み込む（周回ブラッシュアップ用）。"""
+    d = coop_dir(work) / "archive"
+    if not d.is_dir():
+        return None
+    target_slug = slug(theme)
+    if not target_slug:
+        return None
+    candidates = sorted(d.glob(f"*-{target_slug}.json"), reverse=True)
+    for meta_path in candidates:
+        stem = meta_path.stem
+        lp = d / f"{stem}-logic.js"
+        vp = d / f"{stem}-visual.js"
+        sp_p = d / f"{stem}-shader.js"
+        if not (lp.is_file() and vp.is_file()):
+            continue
+        try:
+            l_src = lp.read_text(encoding="utf-8", errors="replace").strip()
+            v_src = vp.read_text(encoding="utf-8", errors="replace").strip()
+            s_src = sp_p.read_text(encoding="utf-8", errors="replace").strip() if sp_p.is_file() else cs.STARTER_SHADER
+            if not s_src:
+                s_src = cs.STARTER_SHADER
+            if not l_src or not v_src:
+                continue
+            if len(l_src.splitlines()) + len(v_src.splitlines()) < 40:
+                continue
+            # 構文・バンドル整合性を事前確認
+            bundled = cs.bundle_split(l_src, v_src, s_src)
+            if bundled:
+                return l_src, v_src, s_src
+        except Exception:
+            continue
+    return None
+
+
 def _apply_special_if_needed(work, st: dict) -> bool:
     """<work>/coop_special.json の有無に合わせて特別企画モードを自動で開始・解除する。"""
     sp = load_special(work)
@@ -299,14 +334,19 @@ def _apply_special_if_needed(work, st: dict) -> bool:
         "last_grew_at": now,
     })
     if want_split:
-        if want_starter == "sumo":
-            l0, v0 = cs.STARTER_LOGIC, cs.STARTER_VISUAL
+        archived = _load_archived_split(work, want_theme) if entry.get("carry_over", True) else None
+        if archived is not None:
+            l0, v0, s0 = archived
+        elif want_starter == "sumo":
+            l0, v0, s0 = cs.STARTER_LOGIC, cs.STARTER_VISUAL, cs.STARTER_SHADER
         else:
-            l0, v0 = cs.MARTIAL_STARTER_LOGIC, cs.MARTIAL_STARTER_VISUAL
+            l0, v0, s0 = cs.MARTIAL_STARTER_LOGIC, cs.MARTIAL_STARTER_VISUAL, cs.STARTER_SHADER
         p["logic_code"] = l0
         p["visual_code"] = v0
-        p["shader_code"] = cs.STARTER_SHADER
-        p["code"] = cs.bundle_split(l0, v0, cs.STARTER_SHADER)
+        p["shader_code"] = s0
+        p["code"] = cs.bundle_split(l0, v0, s0)
+        if archived is not None and p["code"]:
+            st["last_code"] = p["code"]
     st["piece"] = p
     save_state(work, st)
     return True
