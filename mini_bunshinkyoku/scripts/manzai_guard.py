@@ -61,12 +61,13 @@ def has_non_jis_kanji(s: str) -> bool:
 
 # 英字の単語。許すのは配信で普通に読む略語・固有名だけ。
 _LATIN_WORD = re.compile(r"[A-Za-zＡ-Ｚａ-ｚ][A-Za-zＡ-Ｚａ-ｚ'’\-]*[0-9０-９]*")
-LATIN_ALLOW = {"LLM", "CM", "PC", "WIKI", "QWEN", "AI", "OK", "TV", "CPU", "GPU", "M1", "M6", "VS", "MAC"}
+LATIN_ALLOW = {"LLM", "CM", "PC", "WIKI", "QWEN", "QUARK", "NANBEIGE", "SPLASH", "GLSL", "AI", "OK", "TV", "CPU", "GPU", "M1", "M6", "VS", "MAC"}
 # 許可した英字の読み（TTS 用。M1 はローマ字読みしてしまうので、かなで渡す）。数字は M1 が読む。
 LATIN_READING = {
-    "LLM": "えるえるえむ", "CM": "しーえむ", "PC": "ぴーしー", "WIKI": "うぃき", "QWEN": "くえん", "AI": "えーあい",
-    "OK": "おーけー", "TV": "てれび", "CPU": "しーぴーゆー", "GPU": "じーぴーゆー", "M1": "えむわん", "M6": "えむしっくす",
-    "VS": "ぶいえす", "MAC": "まっく",
+    "LLM": "えるえるえむ", "CM": "しーえむ", "PC": "ぴーしー", "WIKI": "うぃき", "QWEN": "くえん",
+    "QUARK": "くおーく", "NANBEIGE": "なんべいじ", "SPLASH": "すぷらっしゅ", "GLSL": "じーえるえすえる",
+    "AI": "えーあい", "OK": "おーけー", "TV": "てれび", "CPU": "しーぴーゆー", "GPU": "じーぴーゆー",
+    "M1": "えむわん", "M6": "えむしっくす", "VS": "ぶいえす", "MAC": "まっく",
 }
 
 

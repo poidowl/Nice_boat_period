@@ -3579,6 +3579,12 @@ fn short_code_by_model(model: &str) -> String {
         }
         return "Quark".to_string();
     }
+    if lo.contains("nanbeige") {
+        return "Nanbeige".to_string();
+    }
+    if lo.contains("splash") {
+        return "Splash".to_string();
+    }
     model.split_whitespace().next().unwrap_or(model).chars().take(16).collect()
 }
 

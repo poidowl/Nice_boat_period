@@ -23,10 +23,12 @@ import urllib.request
 from pathlib import Path
 
 CHRONICLE_SLOT = 1
+CODE_RADAR_SLOT = 2
 FAST_SLOT = 0
 WARM_CHUNK_CHARS = 12_000
 MAX_CHRONICLE_CHARS = 650_000  # ~200K tokens (262,144 slot に対して十分な余裕)
 TRIM_TARGET_CHARS = 420_000
+MAX_LIVE_CODE_CHARS = 90_000   # 3-layer split 最大 2200 行 (90KB) を丸ごと slot=2 に載せる
 
 STATIC_SYSTEM = (
     "You are PC (Quark-150M-1M-RL), a witty 150M-parameter AI comedian on a live coding stream with Mac (35B). "
@@ -35,11 +37,19 @@ STATIC_SYSTEM = (
     "unused visual idea, viewer comment, and boast from the entire livestream."
 )
 
+STATIC_CODE_SYSTEM = (
+    "You are PC (Quark-150M-1M-RL), a sharp-eyed AI comedian reading EVERY line of Mac's live JavaScript and GLSL code "
+    "in your 256K context window. Tease or riff on concrete visual/physics details from the live code."
+)
+
 _EP_RE = re.compile(r"^\[Ep#(\d+)\]\s+'([^']+)'\s+\((\d+)L,\s+fumbles=(\d+):([^)]*)\)\s+idea:\s+(.*)$")
+_FUMBLE_RE = re.compile(r"^\[Fumble\]\s+'([^']+)':\s+(.+)$")
 
 
-def _clean_one_line(s: str, limit: int = 140) -> str:
-    txt = re.sub(r"\s+", " ", (s or "").strip())
+def _clean_one_line(s: str | dict | None, limit: int = 140) -> str:
+    if isinstance(s, dict):
+        s = str(s.get("text") or s.get("comment") or s.get("body") or "")
+    txt = re.sub(r"\s+", " ", str(s or "").strip())
     txt = "".join(c for c in txt if 32 <= ord(c) <= 126)
     return txt[:limit].strip()
 
@@ -51,12 +61,15 @@ class QuarkChronicle:
         self.meta_path = self.work / "quark_chronicle_meta.json"
         self._data_lock = threading.Lock()
         self._slot_lock = threading.Lock()
+        self._code_lock = threading.Lock()
         self._text = ""
-        self._meta = {"retro_offset": 0, "ep_seq": 0, "viewer_count": 0, "chat_count": 0}
+        self._meta = {"retro_offset": 0, "ep_seq": 0, "viewer_count": 0, "chat_count": 0, "diff_count": 0, "fumble_count": 0}
         self._warmed_chars = 0
         self._ready = False
         self._warm_thread: threading.Thread | None = None
         self._turn_counter = 0
+        self._radar_turn = 0
+        self._last_insight: dict = {}
         self._load_or_seed()
 
     # ------------------------------------------------------------------ persistence & append-only growth
@@ -177,6 +190,51 @@ class QuarkChronicle:
             self._append_lines_unlocked([f"[Chat] {who_label}: {c}"])
             self._save_meta_unlocked()
 
+    def append_code_diff(self, theme: str, layer: str, summary_en: str, lines: int = 0) -> None:
+        """制作中のコード更新（Diff）をリアルタイムで 256K 追記専用クロニクルへ刻む。"""
+        th = _clean_one_line(theme or "Live Piece", 52)
+        ly = _clean_one_line((layer or "piece").upper(), 12)
+        sm = _clean_one_line(summary_en, 110)
+        if not sm:
+            return
+        ltag = f", {int(lines)}L" if lines and int(lines) > 0 else ""
+        with self._data_lock:
+            self._meta["diff_count"] = int(self._meta.get("diff_count") or 0) + 1
+            self._append_lines_unlocked([f"[Diff] '{th}' ({ly}{ltag}): {sm}"])
+            self._save_meta_unlocked()
+
+    def append_fumble(self, theme: str, reason: str, detail: str = "") -> None:
+        """制作中の失敗・Chrome実行エラーをリアルタイムで 256K 追記専用クロニクルへ刻む。"""
+        th = _clean_one_line(theme or "Live Piece", 52)
+        rsn = _clean_one_line(reason, 48)
+        det = _clean_one_line(detail, 72)
+        if not rsn:
+            return
+        body = f"{rsn} ({det})" if det else rsn
+        with self._data_lock:
+            self._meta["fumble_count"] = int(self._meta.get("fumble_count") or 0) + 1
+            self._append_lines_unlocked([f"[Fumble] '{th}': {body}"])
+            self._save_meta_unlocked()
+
+    def record_insight(self, kind: str, text: str) -> None:
+        """Quark が 256K 記憶やコード全文から引き抜いた最新ツッコミを M6 / 司会と共有する。"""
+        c = _clean_one_line(text, 140)
+        if not c:
+            return
+        with self._data_lock:
+            self._last_insight = {"kind": _clean_one_line(kind, 32), "text": c, "ts": time.monotonic()}
+
+    def latest_insight(self, max_age_s: float = 240.0) -> str:
+        """直近 max_age_s 秒以内に Quark が発した長期記憶・コード監視メモを返す（無ければ空文字）。"""
+        with self._data_lock:
+            ins = dict(self._last_insight) if self._last_insight else {}
+        if not ins or not ins.get("text"):
+            return ""
+        if (time.monotonic() - float(ins.get("ts") or 0.0)) > max_age_s:
+            return ""
+        kind = ins.get("kind") or "memory"
+        return f"[{kind}] {ins['text']}"
+
     def snapshot_text(self) -> str:
         with self._data_lock:
             return self._text
@@ -266,8 +324,8 @@ class QuarkChronicle:
             })
         return eps
 
-    def pick_callback_query(self, theme_en: str, partner_line: str) -> tuple[str, str]:
-        """クロニクル内の古いエピソード（黒歴史 or お蔵入りアイデア）を指名するクエリを作る。
+    def pick_callback_query(self, theme_en: str, partner_line: str, live_diff: str = "") -> tuple[str, str]:
+        """クロニクル内の古いエピソード（黒歴史 or お蔵入りアイデア）や直近リアルタイム履歴を指名するクエリを作る。
         戻り値: (kind, query_str)。"""
         text = self.snapshot_text()
         eps = self._parse_episodes(text)
@@ -275,12 +333,13 @@ class QuarkChronicle:
         older = eps[:-2] if len(eps) > 4 else eps
         fumbled = [e for e in older if e["fumbles"] > 0 or (0 < e["lines"] < 90)]
         with_ideas = [e for e in older if e["idea"] and e["idea"].lower() != "none"]
+        diff_ctx = f"Latest live code change on '{theme_en}': {live_diff}\n" if live_diff else ""
 
         self._turn_counter += 1
         if fumbled and (self._turn_counter % 2 == 1 or not with_ideas):
             target = random.choice(fumbled)
             q = (
-                f"Mac just boasted: \"{partner_line or 'My 35B coding is always flawless!'}\"\n"
+                f"{diff_ctx}Mac just boasted: \"{partner_line or 'My 35B coding is always flawless!'}\"\n"
                 f"Look at [Ep#{target['num']}] in the chronicle above. "
                 f"Remind Mac of [Ep#{target['num']}] ('{target['theme']}') and tease Mac in ONE short funny sentence "
                 "(under 16 words, plain English, no emojis):"
@@ -289,29 +348,95 @@ class QuarkChronicle:
         if with_ideas:
             target = random.choice(with_ideas)
             q = (
-                f"We are now building '{theme_en}'. Look at [Ep#{target['num']}] in the chronicle above "
+                f"{diff_ctx}We are now building '{theme_en}'. Look at [Ep#{target['num']}] in the chronicle above "
                 f"and suggest remixing its idea into '{theme_en}' in ONE short witty sentence "
                 "(under 16 words, plain English, no emojis):"
             )
             return f"idea_ep{target['num']}", q
         q = (
-            f"Mac just said: \"{partner_line or 'Watch me draw this live canvas!'}\"\n"
+            f"{diff_ctx}Mac just said: \"{partner_line or 'Watch me draw this live canvas!'}\"\n"
             "Reply to Mac using your long livestream memory in ONE short funny sentence "
             "(under 16 words, plain English, no emojis):"
         )
         return "general_memory", q
 
-    # ------------------------------------------------------------------ live recall calls on id_slot=1
+    # ------------------------------------------------------------------ live recall calls on id_slot=1 & id_slot=2
     def should_fire_manzai_callback(self, partner_line: str = "") -> bool:
-        """何ターンに1回 256K 記憶ボケを発動するか（自慢ワードがあれば優先発動、通常は3回に1回）。"""
+        """256K 記憶ボケ（slot 1）を発動するか（自慢ワードがあれば即発動、通常も2ターンに1回で高頻度活用）。"""
         if not self._ready:
             return False
         lo = (partner_line or "").lower()
-        boast = any(w in lo for w in ("flawless", "perfect", "never", "always", "genius", "faster", "masterpiece"))
+        boast = any(w in lo for w in ("flawless", "perfect", "never", "always", "genius", "faster", "masterpiece", "smooth", "clean"))
         if boast:
             return True
         self._turn_counter += 1
-        return (self._turn_counter % 3) == 0
+        return (self._turn_counter % 2) == 0
+
+    def should_fire_code_radar(self, full_code: str, *, force_on_alert: bool = False) -> bool:
+        """slot 2 の全文コード監視レーダーを発動するか（コードが十分あり、エラー/Diff直後か交互ターンで発動）。"""
+        if not full_code or len(full_code.strip().splitlines()) < 6:
+            return False
+        if force_on_alert:
+            return True
+        self._radar_turn += 1
+        return (self._radar_turn % 2) == 1
+
+    def _stream_slot_completion(self, url: str, body: dict, *, gate=None, timeout: float = 10.0) -> dict | None:
+        req = urllib.request.Request(
+            url.rstrip("/") + "/chat/completions",
+            data=json.dumps(body).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        t0 = time.monotonic()
+        t_first = None
+        chunks: list[str] = []
+        timings: dict = {}
+        usage_toks = None
+        ctx = gate.manzai() if gate is not None else _null_ctx()
+        with ctx, urllib.request.urlopen(req, timeout=timeout) as r:
+            for raw in r:
+                if time.monotonic() - t0 > timeout:
+                    return None
+                line = raw.decode("utf-8", "replace").strip()
+                if not line.startswith("data:"):
+                    continue
+                data = line[5:].strip()
+                if data == "[DONE]":
+                    break
+                try:
+                    obj = json.loads(data)
+                except ValueError:
+                    continue
+                if obj.get("timings"):
+                    timings = obj["timings"]
+                if (obj.get("usage") or {}).get("completion_tokens") is not None:
+                    usage_toks = obj["usage"]["completion_tokens"]
+                ch = (obj.get("choices") or [{}])[0]
+                piece = (ch.get("delta") or {}).get("content") or ""
+                if piece:
+                    if t_first is None:
+                        t_first = time.monotonic()
+                    chunks.append(piece)
+        t_end = time.monotonic()
+        txt = "".join(chunks).strip()
+        if not txt:
+            return None
+        ttft_ms = int(((t_first or t_end) - t0) * 1000)
+        gen_ms = int((t_end - t0) * 1000)
+        toks = timings.get("predicted_n") or usage_toks or max(1, len(chunks))
+        tok_s = timings.get("predicted_per_second")
+        if not tok_s:
+            gen_s = max(t_end - (t_first or t0), 1e-3)
+            tok_s = toks / gen_s
+        return {
+            "text": txt,
+            "ttft_ms": ttft_ms,
+            "gen_ms": gen_ms,
+            "tokens": toks,
+            "tok_s": tok_s,
+            "tok_s_src": "llama_timings" if timings.get("predicted_per_second") else "stream_chunks",
+            "surprise": None,
+        }
 
     def recall_manzai_line(
         self,
@@ -320,6 +445,7 @@ class QuarkChronicle:
         theme_en: str,
         partner_line: str,
         *,
+        live_diff: str = "",
         gate=None,
         timeout: float = 10.0,
     ) -> dict | None:
@@ -333,7 +459,7 @@ class QuarkChronicle:
         try:
             self.sync_retrospectives()
             chronicle = self.snapshot_text()
-            cb_kind, query = self.pick_callback_query(theme_en, partner_line)
+            cb_kind, query = self.pick_callback_query(theme_en, partner_line, live_diff=live_diff)
             body = {
                 "model": model,
                 "id_slot": CHRONICLE_SLOT,
@@ -350,68 +476,87 @@ class QuarkChronicle:
                 "stream": True,
                 "stream_options": {"include_usage": True},
             }
-            req = urllib.request.Request(
-                url.rstrip("/") + "/chat/completions",
-                data=json.dumps(body).encode(),
-                headers={"Content-Type": "application/json"},
-            )
-            t0 = time.monotonic()
-            t_first = None
-            chunks: list[str] = []
-            timings: dict = {}
-            usage_toks = None
-            ctx = gate.manzai() if gate is not None else _null_ctx()
-            with ctx, urllib.request.urlopen(req, timeout=timeout) as r:
-                for raw in r:
-                    if time.monotonic() - t0 > timeout:
-                        return None
-                    line = raw.decode("utf-8", "replace").strip()
-                    if not line.startswith("data:"):
-                        continue
-                    data = line[5:].strip()
-                    if data == "[DONE]":
-                        break
-                    try:
-                        obj = json.loads(data)
-                    except ValueError:
-                        continue
-                    if obj.get("timings"):
-                        timings = obj["timings"]
-                    if (obj.get("usage") or {}).get("completion_tokens") is not None:
-                        usage_toks = obj["usage"]["completion_tokens"]
-                    ch = (obj.get("choices") or [{}])[0]
-                    piece = (ch.get("delta") or {}).get("content") or ""
-                    if piece:
-                        if t_first is None:
-                            t_first = time.monotonic()
-                        chunks.append(piece)
-            t_end = time.monotonic()
-            self._warmed_chars = max(self._warmed_chars, len(chronicle))
-            txt = "".join(chunks).strip()
-            if not txt:
+            res = self._stream_slot_completion(url, body, gate=gate, timeout=timeout)
+            if not res:
                 return None
-            ttft_ms = int(((t_first or t_end) - t0) * 1000)
-            gen_ms = int((t_end - t0) * 1000)
-            toks = timings.get("predicted_n") or usage_toks or max(1, len(chunks))
-            tok_s = timings.get("predicted_per_second")
-            if not tok_s:
-                gen_s = max(t_end - (t_first or t0), 1e-3)
-                tok_s = toks / gen_s
-            return {
-                "text": txt,
-                "ttft_ms": ttft_ms,
-                "gen_ms": gen_ms,
-                "tokens": toks,
-                "tok_s": tok_s,
-                "tok_s_src": "llama_timings" if timings.get("predicted_per_second") else "stream_chunks",
-                "surprise": None,
-                "chronicle_kind": cb_kind,
-                "chronicle_chars": len(chronicle),
-            }
+            self._warmed_chars = max(self._warmed_chars, len(chronicle))
+            res["chronicle_kind"] = cb_kind
+            res["chronicle_chars"] = len(chronicle)
+            self.record_insight(cb_kind, res["text"])
+            return res
         except (urllib.error.URLError, OSError, ValueError):
             return None
         finally:
             self._slot_lock.release()
+
+    def inspect_live_code_line(
+        self,
+        url: str,
+        model: str,
+        theme_en: str,
+        goal_en: str,
+        full_code: str,
+        partner_line: str,
+        *,
+        live_diff: str = "",
+        browser_health: str = "",
+        gate=None,
+        timeout: float = 10.0,
+    ) -> dict | None:
+        """id_slot=2 (CODE_RADAR_SLOT) の KV キャッシュに現在の制作コード全文（最大90KB）を丸ごと載せ、
+        実際の関数・描画・シェーダー・物理処理に噛み合った一言ツッコミを生成する。"""
+        code_src = (full_code or "").strip()
+        if not code_src or len(code_src.splitlines()) < 6:
+            return None
+        if len(code_src) > MAX_LIVE_CODE_CHARS:
+            code_src = code_src[:MAX_LIVE_CODE_CHARS]
+        if not self._code_lock.acquire(blocking=False):
+            return None
+        try:
+            stable_prefix = (
+                f"=== CURRENT LIVE PIECE CODE ===\n"
+                f"Theme: {_clean_one_line(theme_en or 'Live Piece', 72)}\n"
+                f"Goal: {_clean_one_line(goal_en or 'Interactive visual scene', 140)}\n"
+                f"--- FULL CODE ---\n{code_src}\n"
+            )
+            tail_parts = ["=== LIVE TURN ==="]
+            if live_diff:
+                tail_parts.append("Latest code diff: " + _clean_one_line(live_diff, 130))
+            if browser_health:
+                tail_parts.append("Browser status: " + _clean_one_line(browser_health, 130))
+            if partner_line:
+                tail_parts.append(f"Mac just said: \"{_clean_one_line(partner_line, 130)}\"")
+            tail_parts.append(
+                "Point out ONE concrete visual effect, physics detail, missing touch, or funny quirk from the code above "
+                "to tease or riff with Mac in ONE short witty sentence (under 16 words, plain English, no code syntax, no emojis):"
+            )
+            body = {
+                "model": model,
+                "id_slot": CODE_RADAR_SLOT,
+                "cache_prompt": True,
+                "messages": [
+                    {"role": "system", "content": STATIC_CODE_SYSTEM},
+                    {"role": "user", "content": stable_prefix + "\n".join(tail_parts)},
+                ],
+                "max_tokens": 60,
+                "temperature": 0.72,
+                "top_p": 0.85,
+                "presence_penalty": 0.5,
+                "chat_template_kwargs": {"enable_thinking": False},
+                "stream": True,
+                "stream_options": {"include_usage": True},
+            }
+            res = self._stream_slot_completion(url, body, gate=gate, timeout=timeout)
+            if not res:
+                return None
+            res["chronicle_kind"] = "code_radar"
+            res["chronicle_chars"] = len(code_src)
+            self.record_insight("code_radar", res["text"])
+            return res
+        except (urllib.error.URLError, OSError, ValueError):
+            return None
+        finally:
+            self._code_lock.release()
 
     def recall_coop_idea(self, url: str, model: str, theme_en: str, timeout: float = 8.0) -> str:
         """制作サイクルで Mac に渡す『過去のお蔵入りアイデア召喚』を1行取得する（非ブロッキング）。"""

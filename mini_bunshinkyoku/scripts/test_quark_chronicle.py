@@ -129,6 +129,92 @@ class QuarkChronicleTests(unittest.TestCase):
         finally:
             srv.close()
 
+    def test_code_radar_slot2_and_live_studio_sync_mesh(self):
+        import manzai_coop as cp
+
+        srv = FakeQuarkServer()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                work = Path(td)
+                cdir = work / "coop_build"
+                cdir.mkdir(parents=True)
+                bdir = work / "browser_src"
+                bdir.mkdir(parents=True)
+
+                sample_code = "\n".join([
+                    "const st = STAGE.canvas2d();",
+                    "function stepLogic(dt) { st.lunge += dt * 4.0; }",
+                    "function renderVisual(ctx) {",
+                    "  ctx.fillStyle = '#ff6600';",
+                    "  ctx.fillRect(10, 20, 120, 80);",
+                    "  spawnKneeSparks(ctx, 64, 64);",
+                    "}",
+                    "return (t, dt) => { stepLogic(dt); renderVisual(st.ctx); };",
+                ])
+                state = {
+                    "v": 3,
+                    "phase": "build",
+                    "n": 3,
+                    "next_actor": "robo",
+                    "piece": {
+                        "first": "maru3",
+                        "step": 2,
+                        "turn": 4,
+                        "theme": "Muay Thai Arena",
+                        "title_ja": "ムエタイ闘技場",
+                        "goal": "Two fighters trading flying knee strikes with sweat sparks",
+                        "done_when": "Counter-hit flash and ropes bounce",
+                        "lines": 180,
+                        "code": sample_code,
+                        "history": [],
+                    },
+                }
+                (cdir / "state.json").write_text(json.dumps(state), encoding="utf-8")
+                (work / "mc_changelog.jsonl").write_text(
+                    json.dumps({"ts": "12:00", "layer": "VISUAL", "lines": 8, "text": "added flying knee arc and sweat sparks"}) + "\n",
+                    encoding="utf-8",
+                )
+                (bdir / "metrics.jsonl").write_text(json.dumps({"frame_avg_ms": 2.6}) + "\n", encoding="utf-8")
+
+                chron = qc.QuarkChronicle(work)
+                snap_before = chron.snapshot_text()
+                chron.append_code_diff("Muay Thai Arena", "visual", "added flying knee arc", lines=8)
+                chron.append_fumble("Muay Thai Arena", "shader_compile", "missing uTex")
+                snap_after = chron.snapshot_text()
+                self.assertTrue(snap_after.startswith(snap_before))
+                self.assertIn("[Diff] 'Muay Thai Arena' (VISUAL, 8L): added flying knee arc", snap_after)
+                self.assertIn("[Fumble] 'Muay Thai Arena': shader_compile (missing uTex)", snap_after)
+
+                # Slot 2 full-code radar sends full JS code on CODE_RADAR_SLOT=2 with cache_prompt=True
+                r_code = chron.inspect_live_code_line(
+                    srv.url, "quark-150m-1m-rl",
+                    "Muay Thai Arena", state["piece"]["goal"], sample_code,
+                    "Watch my flying knee physics!",
+                    live_diff="[VISUAL] added flying knee arc",
+                    browser_health="SMOOTH (2.6ms/8ms frame budget)",
+                )
+                self.assertIsNotNone(r_code)
+                self.assertEqual(srv.requests[-1]["id_slot"], qc.CODE_RADAR_SLOT)
+                self.assertTrue(srv.requests[-1]["cache_prompt"])
+                self.assertIn("spawnKneeSparks", srv.requests[-1]["messages"][1]["content"])
+                self.assertIn("code_radar", chron.latest_insight())
+
+                # Duo chatter bridges both comedians' banter to coop coder
+                cp.write_duo_chatter(work, "PC", "Your knee sparks need blue lightning!")
+                cp.write_duo_chatter(work, "Mac", "Fine, next cycle I will crank up the lightning glow!")
+                duo = cp.read_duo_chatter(work)
+                self.assertEqual(len(duo), 2)
+                self.assertIn("blue lightning", duo[0])
+
+                # M6 prompt_for receives LIVE STUDIO SYNC + Chrome frame budget + Quark's radar insight
+                sync_txt = cp.live_studio_sync_en(work, quark_insight=chron.latest_insight())
+                self.assertIn("Muay Thai Arena", sync_txt)
+                self.assertIn("added flying knee arc and sweat sparks", sync_txt)
+                self.assertIn("SMOOTH (2.6ms/8ms frame budget)", sync_txt)
+                self.assertIn("PC's 256K/Code Radar Note:", sync_txt)
+        finally:
+            srv.close()
+
 
 if __name__ == "__main__":
     unittest.main()
