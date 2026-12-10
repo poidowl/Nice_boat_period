@@ -61,6 +61,37 @@ _TECH_KANA: tuple[tuple[re.Pattern[str], str], ...] = tuple(
 )
 
 
+def clean_en_diff_line(raw: str, max_chars: int = 120) -> str:
+    """左カラム用の短い英語 Diff 要約（ASCII のみ）を整形する。"""
+    s = (raw or "").strip()
+    if not s:
+        return ""
+    s = re.sub(r"^(?:EN|DIFF|SUMMARY)\s*[：:]\s*", "", s, flags=re.I).strip()
+    s = s.replace("`", "").replace("*", "")
+    if len(s) >= 2 and ((s[0] == '"' and s[-1] == '"') or (s[0] == "'" and s[-1] == "'")):
+        s = s[1:-1].strip()
+    # ASCII 印字文字のみ残す
+    s = "".join(ch if (32 <= ord(ch) < 127) else " " for ch in s)
+    s = re.sub(r"\s+", " ", s).strip()
+    if len(s) < 4 or not re.search(r"[A-Za-z]{2,}", s):
+        return ""
+    if len(s) > max_chars:
+        s = s[: max_chars - 3].rstrip() + "..."
+    return s
+
+
+def fallback_en_diff_summary(layer: str = "", edit_summary: str = "", code_lines: int = 0) -> str:
+    """LLM の英語要約が取れないときの安全な英語フォールバック。"""
+    en = clean_en_diff_line(edit_summary)
+    if en:
+        return en
+    lmap = {"logic": "physics & logic", "visual": "2D visuals & stage", "shader": "GLSL shader & glow"}
+    desc = lmap.get((layer or "").strip().lower(), "live piece")
+    if code_lines > 0:
+        return f"Updated {desc} ({int(code_lines)} lines)"
+    return f"Updated {desc}"
+
+
 def clean_mc_line(raw: str, max_chars: int = 68) -> str:
     """LLM の出力から司会用のきれいな関西弁 1 文を取り出す。使えなければ空文字。"""
     s = (raw or "").strip()
@@ -180,7 +211,7 @@ class McBrain:
         }
         return text, meta
 
-    def _ask(self, user: str, *, mode: str, force: bool = False, max_tokens: int | None = None) -> str | None:
+    def _ask_raw(self, user: str, *, mode: str, force: bool = False, max_tokens: int | None = None) -> tuple[str, dict] | None:
         if not self.enabled():
             return None
         now = time.monotonic()
@@ -210,12 +241,19 @@ class McBrain:
             self._warmed = False
             self.last_meta = {"mode": mode, "ok": False, "err": f"{type(exc).__name__}:{str(exc)[:60]}"}
             return None
+        return raw, (meta or {})
+
+    def _ask(self, user: str, *, mode: str, force: bool = False, max_tokens: int | None = None) -> str | None:
+        res = self._ask_raw(user, mode=mode, force=force, max_tokens=max_tokens)
+        if res is None:
+            return None
+        raw, meta = res
         cleaned = clean_mc_line(raw)
         if not cleaned:
-            self.last_meta = {"mode": mode, "ok": False, "err": "empty_or_invalid", **(meta or {})}
+            self.last_meta = {"mode": mode, "ok": False, "err": "empty_or_invalid", **meta}
             return None
         self._last_spoke = time.monotonic()
-        self.last_meta = {"mode": mode, "ok": True, **(meta or {})}
+        self.last_meta = {"mode": mode, "ok": True, **meta}
         return cleaned
 
     def narrate_action(self, action_ja: str, detail_ja: str = "", *, force: bool = False) -> str | None:
@@ -253,6 +291,62 @@ class McBrain:
             parts.append("追加された処理の抜粋:\n" + "\n".join(snippets))
         parts.append("変数名や英単語は出さず、動きや見た目がどう進化したかを関西弁1文で実況して！")
         return self._ask("\n".join(parts), mode="narrate_code_change", force=force, max_tokens=72)
+
+    def narrate_code_change_bilingual(
+        self,
+        *,
+        title_ja: str = "",
+        theme: str = "",
+        layer: str = "",
+        edit_summary: str = "",
+        added_lines: list[str] | None = None,
+        code_lines: int = 0,
+        force: bool = False,
+    ) -> tuple[str | None, str]:
+        """音声用の関西弁1文と、左カラム用の短い英語Diff要約(1行)を1回の推論で返す。"""
+        fb_en = fallback_en_diff_summary(layer=layer, edit_summary=edit_summary, code_lines=code_lines)
+        snippets = [ln.strip()[:96] for ln in (added_lines or []) if ln and ln.strip() and ln.strip() not in ("{", "}", ");", "};")][:12]
+        if not snippets and not (edit_summary or "").strip():
+            return None, fb_en
+        layer_map = {"logic": "物理・動き", "visual": "描画・見た目", "shader": "光・演出"}
+        layer_ja = layer_map.get((layer or "").strip().lower(), "全体")
+        label = (title_ja or theme or "制作中の作品").strip()
+        parts = [f"コード更新({layer_ja}): 作品『{label}』"]
+        if edit_summary:
+            parts.append(f"変更概要: {edit_summary.strip()}")
+        if code_lines > 0:
+            parts.append(f"現在計{int(code_lines)}行")
+        if snippets:
+            parts.append("追加された処理の抜粋:\n" + "\n".join(snippets))
+        parts.append(
+            "次の2行だけ出力して：\n"
+            "JA: 変数名や英単語は出さず、動きや見た目がどう進化したかを自然な関西弁1文(50文字以内)\n"
+            "EN: 変更内容を10語以内の短い英語1文で要約(例: added counter-hit detection and lunge step)"
+        )
+        res = self._ask_raw("\n".join(parts), mode="narrate_code_change", force=force, max_tokens=110)
+        if res is None:
+            return None, fb_en
+        raw, meta = res
+        ja_raw = ""
+        en_raw = ""
+        for ln in (raw or "").splitlines():
+            s = ln.strip()
+            if not s:
+                continue
+            if re.match(r"^JA\s*[：:]", s, re.I) and not ja_raw:
+                ja_raw = re.sub(r"^JA\s*[：:]\s*", "", s, flags=re.I).strip()
+            elif re.match(r"^EN\s*[：:]", s, re.I) and not en_raw:
+                en_raw = re.sub(r"^EN\s*[：:]\s*", "", s, flags=re.I).strip()
+            elif not ja_raw:
+                ja_raw = s
+        ja_clean = clean_mc_line(ja_raw)
+        en_clean = clean_en_diff_line(en_raw) or fb_en
+        if not ja_clean:
+            self.last_meta = {"mode": "narrate_code_change", "ok": False, "err": "empty_or_invalid", **meta}
+            return None, en_clean
+        self._last_spoke = time.monotonic()
+        self.last_meta = {"mode": "narrate_code_change", "ok": True, **meta}
+        return ja_clean, en_clean
 
     def review_piece(
         self,

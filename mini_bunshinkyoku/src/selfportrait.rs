@@ -1517,6 +1517,192 @@ pub fn json_str(line: &str, key: &str) -> Option<String> {
     None
 }
 
+fn json_u64(line: &str, key: &str) -> Option<u64> {
+    let pat = format!("\"{key}\"");
+    let at = line.find(&pat)? + pat.len();
+    let rest = line[at..].trim_start().strip_prefix(':')?.trim_start();
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse::<u64>().ok()
+}
+
+// ------------------------------------------------------------------------------------------------ mc_changelog (left-column latest 3 diffs)
+
+#[derive(Clone)]
+struct ChangelogEntry {
+    ts: String,
+    layer: String,
+    lines: u64,
+    text: String,
+}
+
+#[derive(Default)]
+struct ChangelogWatch {
+    sig: Option<(u64, std::time::SystemTime)>,
+    off: bool,
+}
+
+static CHANGELOG_WATCH: Mutex<Option<ChangelogWatch>> = Mutex::new(None);
+static CHANGELOG_SNAP: Mutex<Option<std::sync::Arc<Vec<u8>>>> = Mutex::new(None);
+
+fn left_changelog_off(work_dir: &Path) -> bool {
+    if let Ok(v) = std::env::var("LEFT_CHANGELOG") {
+        if matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no") {
+            return true;
+        }
+    }
+    work_dir.join("left_changelog.off").exists()
+}
+
+fn wrap_cols(text: &str, cols: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for word in text.split_whitespace() {
+        if cur.is_empty() {
+            if word.chars().count() <= cols {
+                cur.push_str(word);
+            } else {
+                for ch in word.chars() {
+                    cur.push(ch);
+                    if cur.chars().count() >= cols {
+                        out.push(std::mem::take(&mut cur));
+                    }
+                }
+            }
+        } else if cur.chars().count() + 1 + word.chars().count() <= cols {
+            cur.push(' ');
+            cur.push_str(word);
+        } else {
+            out.push(std::mem::take(&mut cur));
+            if word.chars().count() <= cols {
+                cur.push_str(word);
+            } else {
+                for ch in word.chars() {
+                    cur.push(ch);
+                    if cur.chars().count() >= cols {
+                        out.push(std::mem::take(&mut cur));
+                    }
+                }
+            }
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    if out.is_empty() {
+        out.push(String::new());
+    }
+    out
+}
+
+fn rasterize_changelog(entries: &[ChangelogEntry]) -> Vec<u8> {
+    let mut img = vec![0u8; (PANEL_W * PANEL_H * 3) as usize];
+    fill(&mut img, 0, 0, PANEL_W, PANEL_H, SIDE);
+    if entries.is_empty() {
+        return img;
+    }
+    const CARD_X: i32 = 12;
+    const CARD_W: i32 = PANEL_W - 24; // 413
+    const CARD_H: i32 = 104;
+    const CARD_GAP: i32 = 14;
+    const HEADER_H: i32 = 34;
+    let shown = entries.len().min(3) as i32;
+    let total_h = HEADER_H + shown * CARD_H + (shown - 1).max(0) * CARD_GAP;
+    let y_start = ((PANEL_H - total_h) / 2).max(24);
+
+    draw_text(&mut img, CARD_X, y_start, "LIVE DIFFS (LATEST 3)", [120, 210, 255]);
+    fill(&mut img, CARD_X, y_start + 22, CARD_W, 1, [48, 66, 98]);
+
+    for (idx, item) in entries.iter().take(3).enumerate() {
+        let cy = y_start + HEADER_H + idx as i32 * (CARD_H + CARD_GAP);
+        let (bg, border) = if idx == 0 {
+            ([18, 28, 48], [72, 130, 210])
+        } else {
+            ([12, 16, 28], [40, 48, 64])
+        };
+        fill(&mut img, CARD_X, cy, CARD_W, CARD_H, bg);
+        fill(&mut img, CARD_X, cy, CARD_W, 1, border);
+        fill(&mut img, CARD_X, cy + CARD_H - 1, CARD_W, 1, border);
+        fill(&mut img, CARD_X, cy, 1, CARD_H, border);
+        fill(&mut img, CARD_X + CARD_W - 1, cy, 1, CARD_H, border);
+
+        let layer_col = match item.layer.as_str() {
+            "LOGIC" => [110, 195, 255],
+            "VISUAL" => [110, 225, 160],
+            "SHADER" => [250, 190, 90],
+            _ => [180, 195, 220],
+        };
+        let meta = if item.lines > 0 {
+            format!("[{}] {}  ({}L)", item.ts, item.layer, item.lines)
+        } else {
+            format!("[{}] {}", item.ts, item.layer)
+        };
+        draw_text(&mut img, CARD_X + 10, cy + 10, &meta, layer_col);
+
+        let body_col = if idx == 0 { [238, 244, 252] } else { [196, 206, 222] };
+        let rows = wrap_cols(&item.text, 42);
+        for (r_idx, line) in rows.iter().take(3).enumerate() {
+            draw_text(&mut img, CARD_X + 10, cy + 34 + r_idx as i32 * (font::CELL_H + 2), line, body_col);
+        }
+    }
+    img
+}
+
+fn poll_changelog(work_dir: &Path, res: &mut PollResult) {
+    let off = left_changelog_off(work_dir);
+    let path = work_dir.join("mc_changelog.jsonl");
+    let meta = if off { None } else { std::fs::metadata(&path).ok() };
+    let sig = meta.and_then(|m| m.modified().ok().map(|t| (m.len(), t)));
+
+    let mut cw = CHANGELOG_WATCH.lock().unwrap_or_else(|e| e.into_inner());
+    let st = cw.get_or_insert_with(ChangelogWatch::default);
+    if off {
+        if !st.off {
+            st.off = true;
+            st.sig = None;
+            *CHANGELOG_SNAP.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+        return;
+    }
+    st.off = false;
+    if sig == st.sig {
+        return;
+    }
+    st.sig = sig;
+    drop(cw);
+
+    let Some(_) = sig else {
+        *CHANGELOG_SNAP.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        return;
+    };
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return;
+    };
+    let mut entries = Vec::new();
+    for line in raw.lines().filter(|l| !l.trim().is_empty()).take(3) {
+        let Some(text_raw) = json_str(line, "text") else { continue };
+        match check_english(&text_raw) {
+            Verdict::Block { reason } => {
+                res.nice_boat.get_or_insert(format!("mc_changelog:{reason}"));
+                continue;
+            }
+            Verdict::Allow | Verdict::Beep { .. } => {}
+        }
+        let ts = display_text(&json_str(line, "ts").unwrap_or_else(|| "--:--".into()));
+        let layer = display_text(&json_str(line, "layer").unwrap_or_else(|| "PIECE".into()));
+        let lines = json_u64(line, "lines").unwrap_or(0);
+        let text = display_text(&text_raw);
+        if !text.is_empty() {
+            entries.push(ChangelogEntry { ts, layer, lines, text });
+        }
+    }
+    let snap = if entries.is_empty() {
+        None
+    } else {
+        Some(std::sync::Arc::new(rasterize_changelog(&entries)))
+    };
+    *CHANGELOG_SNAP.lock().unwrap_or_else(|e| e.into_inner()) = snap;
+}
+
 // ------------------------------------------------------------------------------------------------ globals
 
 struct Watch {
@@ -1550,20 +1736,21 @@ pub fn poll(work_dir: &Path, now: Instant) -> PollResult {
         return PollResult::default();
     }
     w.last_poll = Some(now);
-    let Ok(meta) = std::fs::metadata(&w.path) else { return PollResult::default() };
+    let mut res = PollResult::default();
+    poll_changelog(work_dir, &mut res);
+    let Ok(meta) = std::fs::metadata(&w.path) else { return res };
     let len = meta.len();
     if len < w.pos {
         w.pos = 0; // the writer started a fresh file
     }
     if len == w.pos {
-        return PollResult::default();
+        return res;
     }
-    let Ok(bytes) = read_from(&w.path, w.pos, (len - w.pos).min(1 << 20)) else { return PollResult::default() };
-    let Some(nl) = bytes.iter().rposition(|&b| b == b'\n') else { return PollResult::default() };
+    let Ok(bytes) = read_from(&w.path, w.pos, (len - w.pos).min(1 << 20)) else { return res };
+    let Some(nl) = bytes.iter().rposition(|&b| b == b'\n') else { return res };
     w.pos += nl as u64 + 1;
     drop(g);
     let text = String::from_utf8_lossy(&bytes[..nl + 1]).into_owned();
-    let mut res = PollResult::default();
     let mut p = panel().lock().unwrap_or_else(|e| e.into_inner());
     for ev in text.lines().filter(|l| !l.trim().is_empty()) {
         res.lines += 1;
@@ -2201,9 +2388,24 @@ fn blit_rgba_into_rgb(img: &mut [u8], bw: i32, bh: i32, ox: i32, oy: i32, px: &[
     }
 }
 
-/// Per frame, new layout: copy the cached code column (or big-scroll dialogue) into the left of the frame.
+/// Per frame, new layout: copy the cached code column (or big-scroll dialogue / latest 3 MC diffs) into the left of the frame.
 pub fn draw_code_column(buf: &mut [u8], frame_idx: u64) {
     let g = GALLERY.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let big_scroll = g.as_ref().is_some_and(|x| x.big_scroll);
+    if !big_scroll {
+        let cl = CHANGELOG_SNAP.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(img) = cl {
+            let rw = (PANEL_W * 3) as usize;
+            for y in 0..PANEL_H as usize {
+                let s = y * rw;
+                let d = y * crate::stage::WIDTH * 3;
+                if s + rw <= img.len() && d + rw <= buf.len() {
+                    buf[d..d + rw].copy_from_slice(&img[s..s + rw]);
+                }
+            }
+            return;
+        }
+    }
     let Some(g) = g else { return };
     let rw = (PANEL_W * 3) as usize;
     let y_off: usize = if g.big_scroll && g.code_h > PANEL_H {

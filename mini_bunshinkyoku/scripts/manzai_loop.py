@@ -1474,6 +1474,45 @@ class Show:
         if self.mc_llm_on():
             self._pending_mc_action = (action_ja, detail_ja)
 
+    def _record_mc_changelog(self, *, layer: str, text_en: str, code_lines: int = 0) -> None:
+        """左カラム用の英語 Diff 最新 3 件を `<work>/mc_changelog.jsonl` にアトミック保存する。"""
+        txt = (text_en or "").strip()
+        if not txt:
+            return
+        path = self.work / "mc_changelog.jsonl"
+        items: list[dict] = []
+        try:
+            if path.is_file():
+                for ln in path.read_text(encoding="utf-8", errors="replace").splitlines():
+                    ln = ln.strip()
+                    if not ln:
+                        continue
+                    try:
+                        obj = json.loads(ln)
+                        if isinstance(obj, dict) and obj.get("text"):
+                            items.append(obj)
+                    except Exception:
+                        pass
+        except OSError:
+            pass
+        layer_tag = (layer or "PIECE").strip().upper()
+        if layer_tag not in ("LOGIC", "VISUAL", "SHADER"):
+            layer_tag = "PIECE"
+        entry = {
+            "ts": time.strftime("%H:%M"),
+            "layer": layer_tag,
+            "lines": max(0, int(code_lines)),
+            "text": txt[:140],
+        }
+        items = [entry] + items
+        items = items[:3]
+        tmp = self.work / f".mc_changelog.{os.getpid()}.tmp"
+        try:
+            tmp.write_text("\n".join(json.dumps(it, ensure_ascii=True) for it in items) + "\n", encoding="utf-8")
+            os.replace(tmp, path)
+        except OSError:
+            pass
+
     def _maybe_mc_chime(self, topic: str) -> None:
         """コード更新や裏側システムの出来事があれば、Mac の発話直後に司会ぬくみが1文実況する。"""
         if not self.mc_llm_on() or not self.mc_brain.available():
@@ -1481,7 +1520,7 @@ class Show:
         code_ev = self._pending_mc_code
         if code_ev:
             self._pending_mc_code = None
-            line = self.mc_brain.narrate_code_change(
+            line, en_line = self.mc_brain.narrate_code_change_bilingual(
                 title_ja=code_ev.get("title_ja") or "",
                 theme=code_ev.get("theme") or "",
                 layer=code_ev.get("layer") or "",
@@ -1489,8 +1528,13 @@ class Show:
                 added_lines=code_ev.get("edit_added") or [],
                 code_lines=int(code_ev.get("code_lines") or 0),
             )
+            self._record_mc_changelog(
+                layer=code_ev.get("layer") or "",
+                text_en=en_line,
+                code_lines=int(code_ev.get("code_lines") or 0),
+            )
             if line:
-                self.log("mc_llm", text=line, layer=code_ev.get("layer") or "", summary=code_ev.get("edit_summary") or "", **self.mc_brain.last_meta)
+                self.log("mc_llm", text=line, en=en_line, layer=code_ev.get("layer") or "", summary=code_ev.get("edit_summary") or "", **self.mc_brain.last_meta)
                 self.say_mc(line, topic, kind="llm")
             elif self.mc_brain.last_meta and not self.mc_brain.last_meta.get("ok"):
                 self.log("mc_llm_skip", layer=code_ev.get("layer") or "", **self.mc_brain.last_meta)
