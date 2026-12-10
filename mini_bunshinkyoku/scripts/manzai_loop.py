@@ -1159,12 +1159,25 @@ class Show:
                                        window_hours=args.topic_window_hours)
         mc_url = "" if getattr(args, "no_mc_llm", False) else (getattr(args, "mc_url", "") or "")
         mc_model = getattr(args, "mc_model", "") or "qwen4-35b-a3b-gsq-rco-iq3_s"
+        robo_url_s = getattr(self.brains.get("robo"), "url", "") or ""
+        from urllib.parse import urlparse
+        mc_host = (urlparse(mc_url).hostname or "").lower()
+        robo_host = (urlparse(robo_url_s).hostname or "").lower()
+        mc_pc_gate = self.brains["robo"].gate if (mc_host and mc_host == robo_host) else None
         self.mc_brain = mcb.McBrain(
             mc_url,
             mc_model,
-            pc_gate=self.brains["robo"].gate,
-            min_gap_s=35.0,
+            pc_gate=mc_pc_gate,
+            min_gap_s=28.0,
         )
+        ja_url = (getattr(args, "ja_url", "") or "").strip()
+        ja_model = (getattr(args, "ja_model", "") or "").strip() or mc_model
+        self.ja_brain: Brain | None = (
+            Brain("ja", ja_url, ja_model, "M1", args.timeout, work=self.work) if ja_url else None
+        )
+        if self.ja_brain is not None and (urlparse(ja_url).hostname or "").lower() == robo_host and robo_host:
+            self.ja_brain.gate = self.brains["robo"].gate
+        self._mac_spoke_count = 0
         self._pending_mc_action: tuple[str, str] | None = None
         self._pending_mc_code: dict | None = None
         self.log("topic_state", path=str(self.topic_pool.path), loaded=self.topic_pool.loaded,
@@ -1514,9 +1527,11 @@ class Show:
             pass
 
     def _maybe_mc_chime(self, topic: str) -> None:
-        """コード更新や裏側システムの出来事があれば、Mac の発話直後に司会ぬくみが1文実況する。"""
+        """コード更新・裏側イベント・定期合いの手（--mc-every）があれば、Mac の発話直後に司会ぬくみが1文実況する。"""
+        self._mac_spoke_count = getattr(self, "_mac_spoke_count", 0) + 1
         if not self.mc_llm_on() or not self.mc_brain.available():
             return
+        recent_banter = [f"{SPEAKER.get(kk, kk)}: {tx}" for kk, tx in self.lines[-2:] if tx]
         code_ev = self._pending_mc_code
         if code_ev:
             self._pending_mc_code = None
@@ -1527,6 +1542,7 @@ class Show:
                 edit_summary=code_ev.get("edit_summary") or "",
                 added_lines=code_ev.get("edit_added") or [],
                 code_lines=int(code_ev.get("code_lines") or 0),
+                recent_banter=recent_banter,
             )
             self._record_mc_changelog(
                 layer=code_ev.get("layer") or "",
@@ -1540,16 +1556,31 @@ class Show:
                 self.log("mc_llm_skip", layer=code_ev.get("layer") or "", **self.mc_brain.last_meta)
             return
         ev = self._pending_mc_action
-        if not ev:
+        if ev:
+            self._pending_mc_action = None
+            action_ja, detail_ja = ev
+            line = self.mc_brain.narrate_action(action_ja, detail_ja)
+            if line:
+                self.log("mc_llm", text=line, action=action_ja, **self.mc_brain.last_meta)
+                self.say_mc(line, topic, kind="llm")
+            elif self.mc_brain.last_meta and not self.mc_brain.last_meta.get("ok"):
+                self.log("mc_llm_skip", action=action_ja, **self.mc_brain.last_meta)
             return
-        self._pending_mc_action = None
-        action_ja, detail_ja = ev
-        line = self.mc_brain.narrate_action(action_ja, detail_ja)
-        if line:
-            self.log("mc_llm", text=line, action=action_ja, **self.mc_brain.last_meta)
-            self.say_mc(line, topic, kind="llm")
-        elif self.mc_brain.last_meta and not self.mc_brain.last_meta.get("ok"):
-            self.log("mc_llm_skip", action=action_ja, **self.mc_brain.last_meta)
+        mc_every = int(getattr(self.a, "mc_every", 4) or 0)
+        if mc_every > 0 and (self._mac_spoke_count % mc_every) == 0 and recent_banter:
+            digest = cp.live_studio_digest(self.work) if cp.coop_on(self.work) else {}
+            line = self.mc_brain.chime_banter(
+                recent_banter,
+                title_ja=digest.get("title_ja") or "",
+                theme=digest.get("theme") or topic,
+                latest_diff=digest.get("latest_diff") or "",
+                quark_insight=self.chronicle.latest_insight(),
+            )
+            if line:
+                self.log("mc_llm", text=line, action="chime_banter", **self.mc_brain.last_meta)
+                self.say_mc(line, topic, kind="llm")
+            elif self.mc_brain.last_meta and not self.mc_brain.last_meta.get("ok"):
+                self.log("mc_llm_skip", action="chime_banter", **self.mc_brain.last_meta)
 
     def _refresh_model_if_swapped(self, k: str) -> str:
         """モデル載せ替え後、/v1/models の新モデルIDを自動検出して追従する。変わった表示名を返す。"""
@@ -1624,8 +1655,20 @@ class Show:
         return not getattr(self.a, "no_en", False) and not (self.work / "manzai_en.off").exists()
 
     def _ja_pack(self, text: str, k: str, prev: str | None, beep: str | None) -> tuple[str, str]:
-        """関西弁と、ピー音に当たる英語の印（無ければ空）を返す。自分のセリフは自分で訳し、不可・失敗時だけ相方へフォールバック。
+        """関西弁と、ピー音に当たる英語の印（無ければ空）を返す。専用翻訳脳（--ja-url）があれば最優先し、
+        なければ自分のセリフは自分で訳し、不可・失敗時だけ相方へフォールバック。
         Quark 150M 等の英語トークナイザ専用小型モデルは日本語翻訳できないため、最初から相方（Mac）で訳す。"""
+        ja_b = getattr(self, "ja_brain", None)
+        if ja_b is not None:
+            t0 = time.monotonic()
+            ja = ja_b.translate_ja(text, k, prev, beep, self.a.en_timeout)
+            mapped = getattr(ja_b, "last_en_beep", "") or ""
+            if ja:
+                if beep and not mapped:
+                    self.log("en_beep_unmap", en=text, ja=ja, machine=ja_b.label)
+                self.log("ja", ms=int((time.monotonic() - t0) * 1000), ok=True, en=text, ja=ja,
+                         en_beep=mapped, machine=ja_b.label)
+                return ja, mapped
         if "maru3" in self.down and "robo" in self.down:
             return "", ""
         pc_coding = cp.coop_on(self.work) and cp.active_coder(self.work) == "robo"
@@ -1730,13 +1773,19 @@ class Show:
         if role in ("drawer", "watcher"):
             # お題の代わりに「いま左で描いている絵」（T-39）。絵のスレッドが書いた分を読むだけ（通信なし）。
             about = f"Your partner is {partner}.\n{self.board.context_en(k)}\n"
+            sync_block = cp.live_studio_sync_en(
+                self.work,
+                quark_insight=self.chronicle.latest_insight() if k == "maru3" else "",
+            )
+            if sync_block:
+                about += sync_block + "\n"
         else:
             about = f"Your partner is {partner}. The topic is 「{topic}」.\n"
         if k == "maru3" and getattr(self.brains.get("robo"), "is_quark", lambda: False)():
             about += (
-                "Duo dynamic: You (Mac) have a huge 35B coding brain with only an 8-line short-term memory, "
-                "while PC (Quark) has a tiny 150M brain yet holds a 256K-token photographic memory of the entire livestream "
-                "and keeps digging up your old episodes and past coding mistakes!\n"
+                "Duo dynamic: You (Mac) have a huge 35B coding brain with a short conversational window, "
+                "while PC (Quark) has a tiny 150M brain yet holds a 256K-token memory of the entire stream AND reads your full live code! "
+                "When PC calls out a specific visual detail, shader quirk, or old episode fumble, fire back directly about that exact detail!\n"
             )
         user = (
             (extra + "\n\n" if extra else "")
@@ -1747,14 +1796,19 @@ class Show:
         return system, user
 
     def prompt_for_quark(self, k: str, topic: str) -> tuple[str, str]:
-        """150M クラスの超軽量モデル向け: 長文台本や話者ラベルを渡すとオウム返しになるため、
-        直近の相方の英語1文だけを user に直接渡して軽快な一言ボケを引き出す。"""
+        """150M クラスの超軽量モデル向け（slot 0 フォールバック時）: 長文台本や話者ラベルは渡さず、
+        直近の画面Diff＋Chrome稼働状態1行と相方の英語1文だけを渡して、今の制作に噛み合った一言ボケを引き出す。"""
         me, partner = SPEAKER[k], SPEAKER[OTHER[k]]
-        snap = cp.snapshot(self.work) if cp.coop_on(self.work) else None
-        theme_en = ((snap.get("theme") if isinstance(snap, dict) else "") or "").strip() or "live visual art"
+        digest = cp.live_studio_digest(self.work) if cp.coop_on(self.work) else {}
+        theme_en = (digest.get("theme") or "").strip() or "live visual art"
+        live_hook = ""
+        if digest.get("latest_diff"):
+            live_hook += f" Latest change on screen: {digest['latest_diff']}."
+        if digest.get("browser_health"):
+            live_hook += f" Live browser: {digest['browser_health']}."
         system = (
-            f"You are {me}, a witty computer comedian on a live stream with {partner} watching '{theme_en}'. "
-            "Reply to the user with ONE short funny comeback sentence (under 16 words, plain English, no emojis)."
+            f"You are {me}, a witty computer comedian on a live coding stream with {partner} watching '{theme_en}'.{live_hook} "
+            "Reply to the user with ONE short funny comeback sentence about the live visuals or remark (under 16 words, plain English, no emojis)."
         )
         last_partner = next(
             (t for kk, t in reversed(self.en_lines)
@@ -1806,6 +1860,55 @@ class Show:
             return novel + 0.3 * len_bonus
         return max(valid, key=_score)
 
+    def _try_quark_long_context(self, k: str, brain, user: str, recent_en: list[str],
+                                standin: bool, beep: str | None, simmer_level: int) -> dict | None:
+        """Quark の巨大コンテキスト 2 枠を交互に活用してセリフを作る:
+        - slot 2 (CODE_RADAR_SLOT): いま作っているコード全文（最大90KB）＋最新Diff/Chrome状態から急所を突く
+        - slot 1 (CHRONICLE_SLOT): 配信開始からの 256K 追記専用全記憶から黒歴史・過去アイデアを掘り返す"""
+        digest = cp.live_studio_digest(self.work) if cp.coop_on(self.work) else {}
+        theme_en = (digest.get("theme") or "").strip() or "live visual art"
+        goal_en = (digest.get("goal") or "").strip()
+        full_code = digest.get("full_code") or ""
+        live_diff = digest.get("latest_diff") or ""
+        b_health = digest.get("browser_health") or ""
+        has_alert = bool(digest.get("has_alert"))
+        gate = getattr(brain, "gate", None)
+        to = min(brain.timeout, 12.0)
+
+        want_radar = self.chronicle.should_fire_code_radar(full_code, force_on_alert=has_alert)
+        want_chron = self.chronicle.should_fire_manzai_callback(user)
+        order = ("radar", "chronicle") if want_radar else (("chronicle", "radar") if want_chron else ())
+
+        for mode in order:
+            if mode == "radar":
+                if not full_code or len(full_code.strip().splitlines()) < 6:
+                    continue
+                cr = self.chronicle.inspect_live_code_line(
+                    brain.url, brain.model, theme_en, goal_en, full_code, user,
+                    live_diff=live_diff, browser_health=b_health, gate=gate, timeout=to,
+                )
+                act_ja, det_ja = "PC全文コード監視から急所指摘", "256Kコードレーダー"
+            else:
+                if not self.chronicle.stats().get("ready"):
+                    continue
+                cr = self.chronicle.recall_manzai_line(
+                    brain.url, brain.model, theme_en, user,
+                    live_diff=live_diff, gate=gate, timeout=to,
+                )
+                act_ja, det_ja = "PC長期記憶から過去ネタ検索", "クロニクル参照"
+            if not cr:
+                continue
+            cb_en = guard.clean_en(cr["text"], max_chars=140)
+            if cb_en and cb_en not in recent_en and not (self.en_lines and cb_en == self.en_lines[-1][1]):
+                mt.record_tokens(self.work, brain.key, cr["tokens"])
+                self.clear_wait(k)
+                self.log("chronicle_recall", who=k, kind=cr.get("chronicle_kind"),
+                         chars=cr.get("chronicle_chars"), ttft_ms=cr.get("ttft_ms"), text=cb_en)
+                self._note_mc_action(act_ja, det_ja)
+                return {**cr, "en": cb_en, "brain": brain, "standin": standin,
+                        "regen": False, "beep": beep, "simmer_level": simmer_level}
+        return None
+
     def gen_line(self, k: str, role: str | None, topic: str, extra="") -> dict | None:
         """英語で生成→掃除。最大 retries 回やり直し。ダメなら None。関西弁への訳しは air_llm でする。"""
         recent_en = [t for _, t in self.en_lines]
@@ -1820,23 +1923,10 @@ class Show:
                 system, user = self.prompt_for_quark(k, topic)
                 if plan["think"]:
                     system += " Think in 1 short sentence first."
-                if attempt == 0 and self.chronicle.should_fire_manzai_callback(user):
-                    snap = cp.snapshot(self.work) if cp.coop_on(self.work) else None
-                    theme_en = ((snap.get("theme") if isinstance(snap, dict) else "") or "").strip() or "live visual art"
-                    cr = self.chronicle.recall_manzai_line(
-                        brain.url, brain.model, theme_en, user,
-                        gate=getattr(brain, "gate", None), timeout=min(brain.timeout, 12.0),
-                    )
-                    if cr:
-                        cb_en = guard.clean_en(cr["text"], max_chars=140)
-                        if cb_en and cb_en not in recent_en and not (self.en_lines and cb_en == self.en_lines[-1][1]):
-                            mt.record_tokens(self.work, brain.key, cr["tokens"])
-                            self.clear_wait(k)
-                            self.log("chronicle_recall", who=k, kind=cr.get("chronicle_kind"),
-                                     chars=cr.get("chronicle_chars"), ttft_ms=cr.get("ttft_ms"), text=cb_en)
-                            self._note_mc_action("PC長期記憶から過去ネタ検索", "クロニクル参照")
-                            return {**cr, "en": cb_en, "brain": brain, "standin": standin,
-                                    "regen": False, "beep": beep, "simmer_level": plan["level"]}
+                if attempt == 0:
+                    long_hit = self._try_quark_long_context(k, brain, user, recent_en, standin, beep, plan["level"])
+                    if long_hit is not None:
+                        return long_hit
             else:
                 system, user = self.prompt_for(k, role, topic, extra, beep)
             t_call = time.monotonic()
@@ -1850,9 +1940,9 @@ class Show:
                 call_temp = min(0.95, max(call_temp, 0.75) + 0.08 * attempt)
                 call_pp = max(call_pp, 0.6)
 
-            # PC 中火・強火: 空きスロット (0, 2, 3) を使って複数ボケ候補を出し、ベスト1本を選抜（slot 1 は256K記憶用に温存）
+            # PC 中火・強火: slot 0 と slot 3 だけを使って複数ボケ候補を出し、slot 1 (256K全記憶) と slot 2 (コード全文) の KV キャッシュを守る
             n_cands = plan["candidates"] if is_quark else 1
-            quark_slots = (0, 2, 3)
+            quark_slots = (0, 3)
             valid_cands: list[tuple[dict, str]] = []
             last_raw_r: dict | None = None
             had_think_empty = False
@@ -2092,10 +2182,12 @@ class Show:
         self.lines.append((k, r["text"]))
         en_line = r.get("en") or ""
         self.en_lines.append((k, en_line))
-        if en_line and len(self.en_lines) % 5 == 0:
+        if en_line and len(self.en_lines) % 3 == 0:
             self.chronicle.append_dialogue(SPEAKER[k], en_line)
-        if k == "maru3" and en_line and cp.coop_on(self.work) and cp.active_coder(self.work) == "robo":
-            cp.write_mac_chatter(self.work, en_line)
+        if en_line and cp.coop_on(self.work):
+            cp.write_duo_chatter(self.work, SPEAKER[k], en_line)
+            if k == "maru3" and cp.active_coder(self.work) == "robo":
+                cp.write_mac_chatter(self.work, en_line)
         return True
 
     def round_voice(self, topic: str) -> None:
@@ -2837,6 +2929,10 @@ def build_args(argv=None):
                    help="司会（ぬくみ）が漫才へ生ツッコミを差し込む間隔（Mac の発話回数、既定 4）")
     p.add_argument("--no-mc-llm", action="store_true",
                    help="司会（ぬくみ）の LLM 脳を無効化しテンプレ司会のみにする")
+    p.add_argument("--ja-url", default=e("MANZAI_JA_URL", ""),
+                   help="関西弁翻訳の専用エンドポイント（例: M1/PC の Nanbeige）。空なら従来どおり Mac/PC で訳す")
+    p.add_argument("--ja-model", default=e("MANZAI_JA_MODEL", ""),
+                   help="関西弁翻訳の専用モデル名（空なら /v1/models から自動検出）")
     p.add_argument("--robo-cb-model", default=e("MANZAI_ROBO_CB_MODEL", "Qwen4-35B-A3B UD-Q4_K_XL"),
                    help="C.B. 1行目: PC 側のモデル名（量子化込み）。起動時に /v1/models に量子化名があればそちらを優先")
     p.add_argument("--robo-spec", default=e("MANZAI_ROBO_SPEC", "32GB RAM Gefo4060"), help="C.B. 2行目: PC のマシン構成")
@@ -2966,10 +3062,20 @@ def main(argv=None) -> int:
         return 2
     apply_cast(a)
     if not a.no_detect_model:
-        for key, url in (("robo_cb_model", a.robo_url), ("maru3_cb_model", a.maru3_url)):
-            lab = detect_cb_model(url)
+        for m_attr, cb_attr, url in (
+            ("robo_model", "robo_cb_model", a.robo_url),
+            ("maru3_model", "maru3_cb_model", a.maru3_url),
+        ):
+            raw_id, lab = detect_live_model_id(url)
+            if raw_id:
+                setattr(a, m_attr, raw_id)
             if lab:
-                setattr(a, key, lab)
+                setattr(a, cb_attr, lab)
+        for m_attr, url in (("mc_model", a.mc_url), ("ja_model", a.ja_url)):
+            if url:
+                raw_id, _ = detect_live_model_id(url)
+                if raw_id:
+                    setattr(a, m_attr, raw_id)
     show = Show(a)
     power_stop = threading.Event()
     mt.start_power_poller(work, power_stop)

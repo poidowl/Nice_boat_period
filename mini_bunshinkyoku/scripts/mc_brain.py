@@ -40,9 +40,16 @@ MC_SYSTEM_BASE = (
 _PREFIX_RE = re.compile(r"^(?:司会|ぬくみ|MC|ホスト)\s*[：:]\s*")
 _EMOJI_RE = re.compile(r"[\U00010000-\U0010ffff]")
 _JP_RE = re.compile(r"[\u3040-\u309f\u30a0-\u30ff\u4e00-\u9fff]")
+_THINK_CLOSED_RE = re.compile(r"<think>.*?</think>|\[MONOLOGUE\].*?\[/MONOLOGUE\]", re.I | re.S)
+_THINK_UNCLOSED_RE = re.compile(r"^\s*(?:<think>|\[MONOLOGUE\]).*$", re.I | re.S)
+_ANGLE_CTRL_RE = re.compile(r"<\|[^|>]{1,32}\|>")
 _TECH_KANA: tuple[tuple[re.Pattern[str], str], ...] = tuple(
     (re.compile(rf"(?<![A-Za-z]){w}(?![A-Za-z])", re.I), k)
     for w, k in (
+        ("nanbeige", "ナンベイジ"),
+        ("quark", "クオーク"),
+        ("splash", "スプラッシュ"),
+        ("qwen", "クエン"),
         ("recursion", "リカーション"),
         ("promise", "プロミス"),
         ("shader", "シェーダー"),
@@ -61,9 +68,19 @@ _TECH_KANA: tuple[tuple[re.Pattern[str], str], ...] = tuple(
 )
 
 
+def strip_mc_think(raw: str) -> str:
+    """Nanbeige / Qwen 等の <think>...</think> や特殊制御トークンを剥がす。"""
+    s = _THINK_CLOSED_RE.sub("", raw or "")
+    s = _ANGLE_CTRL_RE.sub("", s)
+    if "</think>" in s.lower():
+        s = re.split(r"</think>", s, flags=re.I)[-1]
+    s = _THINK_UNCLOSED_RE.sub("", s)
+    return s.strip()
+
+
 def clean_en_diff_line(raw: str, max_chars: int = 120) -> str:
     """左カラム用の短い英語 Diff 要約（ASCII のみ）を整形する。"""
-    s = (raw or "").strip()
+    s = strip_mc_think(raw)
     if not s:
         return ""
     s = re.sub(r"^(?:EN|DIFF|SUMMARY)\s*[：:]\s*", "", s, flags=re.I).strip()
@@ -94,7 +111,7 @@ def fallback_en_diff_summary(layer: str = "", edit_summary: str = "", code_lines
 
 def clean_mc_line(raw: str, max_chars: int = 68) -> str:
     """LLM の出力から司会用のきれいな関西弁 1 文を取り出す。使えなければ空文字。"""
-    s = (raw or "").strip()
+    s = strip_mc_think(raw)
     if not s:
         return ""
     # 改行がある場合は最初の非空行を採用（2行目が短ければ繋ぐ）
@@ -136,7 +153,7 @@ class McBrain:
         *,
         pc_gate=None,
         timeout: float = 12.0,
-        max_tokens: int = 56,
+        max_tokens: int = 96,
         temperature: float = 0.75,
         cooldown_s: float = 60.0,
         min_gap_s: float = 22.0,
@@ -301,6 +318,7 @@ class McBrain:
         edit_summary: str = "",
         added_lines: list[str] | None = None,
         code_lines: int = 0,
+        recent_banter: list[str] | None = None,
         force: bool = False,
     ) -> tuple[str | None, str]:
         """音声用の関西弁1文と、左カラム用の短い英語Diff要約(1行)を1回の推論で返す。"""
@@ -318,18 +336,22 @@ class McBrain:
             parts.append(f"現在計{int(code_lines)}行")
         if snippets:
             parts.append("追加された処理の抜粋:\n" + "\n".join(snippets))
+        banter = [b.strip() for b in (recent_banter or []) if b and b.strip()][-2:]
+        if banter:
+            parts.append("直前の漫才のやりとり（自然に触れられれば軽く絡めてOK）:\n" + "\n".join(banter))
         parts.append(
             "次の2行だけ出力して：\n"
             "JA: 変数名や英単語は出さず、動きや見た目がどう進化したかを自然な関西弁1文(50文字以内)\n"
             "EN: 変更内容を10語以内の短い英語1文で要約(例: added counter-hit detection and lunge step)"
         )
-        res = self._ask_raw("\n".join(parts), mode="narrate_code_change", force=force, max_tokens=110)
+        res = self._ask_raw("\n".join(parts), mode="narrate_code_change", force=force, max_tokens=140)
         if res is None:
             return None, fb_en
         raw, meta = res
+        cleaned_raw = strip_mc_think(raw)
         ja_raw = ""
         en_raw = ""
-        for ln in (raw or "").splitlines():
+        for ln in cleaned_raw.splitlines():
             s = ln.strip()
             if not s:
                 continue
@@ -347,6 +369,31 @@ class McBrain:
         self._last_spoke = time.monotonic()
         self.last_meta = {"mode": "narrate_code_change", "ok": True, **meta}
         return ja_clean, en_clean
+
+    def chime_banter(
+        self,
+        recent_banter: list[str],
+        *,
+        title_ja: str = "",
+        theme: str = "",
+        latest_diff: str = "",
+        quark_insight: str = "",
+    ) -> str | None:
+        """二人の漫才の流れ＋今の制作状況を受けて、司会ぬくみが1文だけ合いの手ツッコミを入れる。"""
+        banter = [b.strip()[:90] for b in (recent_banter or []) if b and b.strip()][-2:]
+        if not banter:
+            return None
+        label = (title_ja or theme or "制作中の作品").strip()
+        parts = [f"現在制作中の作品: 『{label}』"]
+        if latest_diff:
+            parts.append(f"最新の画面進化: {latest_diff.strip()[:100]}")
+        if quark_insight:
+            parts.append(f"PC(Quark長期記憶)の指摘: {quark_insight.strip()[:110]}")
+        parts.append("直前のMacとPCの漫才:\n" + "\n".join(banter))
+        parts.append(
+            "二人の会話と今の画面制作を噛み合わせる、司会としての軽快な合いの手・ツッコミを自然な関西弁1文(50文字以内)で！"
+        )
+        return self._ask("\n".join(parts), mode="chime_banter", max_tokens=110)
 
     def review_piece(
         self,

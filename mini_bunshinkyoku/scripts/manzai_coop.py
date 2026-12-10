@@ -634,6 +634,150 @@ def read_mac_chatter(work) -> list[str]:
     return []
 
 
+def duo_chatter_path(work) -> Path:
+    return coop_dir(work) / "duo_chatter.json"
+
+
+def write_duo_chatter(work, who_label: str, text: str) -> None:
+    """漫才で流れた二人の直近の英語掛け合い（最大3行）を保存し、次のコーディングプロンプトへ橋渡しする。"""
+    t = short(text, 105)
+    w = short(who_label, 12)
+    if not t or not w or t.startswith(("Post-mortem", "[PC silently")):
+        return
+    entry = f"{w}: {t}"
+    p = duo_chatter_path(work)
+    cur = read_duo_chatter(work)
+    if cur and cur[-1] == entry:
+        return
+    cur = (cur + [entry])[-3:]
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_name("duo_chatter.json.tmp")
+        tmp.write_text(json.dumps(cur, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, p)
+    except OSError:
+        pass
+
+
+def read_duo_chatter(work) -> list[str]:
+    p = duo_chatter_path(work)
+    try:
+        d = json.loads(p.read_text(encoding="utf-8"))
+        if isinstance(d, list):
+            return [short(str(x), 120) for x in d if str(x).strip()][-3:]
+    except (OSError, ValueError):
+        pass
+    return []
+
+
+def _read_recent_mc_diffs(work, limit: int = 2) -> list[str]:
+    path = Path(work) / "mc_changelog.jsonl"
+    out: list[str] = []
+    if not path.is_file():
+        return out
+    try:
+        for ln in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            ln = ln.strip()
+            if not ln:
+                continue
+            obj = json.loads(ln)
+            if isinstance(obj, dict) and obj.get("text"):
+                layer = str(obj.get("layer") or "PIECE").strip().upper()
+                out.append(f"[{layer}] {short(str(obj['text']), 110)}")
+                if len(out) >= limit:
+                    break
+    except (OSError, ValueError):
+        pass
+    return out
+
+
+def _read_browser_health(work, code: str) -> tuple[str, bool]:
+    """(human-readable browser status, has_alert) を返す（通信なし）。"""
+    err_note = cv.browser_note(work, code) if code else ""
+    if err_note:
+        clean_err = re.sub(r"^NOTE:\s*in the browser this code did NOT run:\s*", "", err_note)
+        clean_err = clean_err.split(". The screen still shows")[0].strip()
+        return f"BROKEN ({short(clean_err, 95)})", True
+    favg = 0.0
+    try:
+        mp = Path(work) / "browser_src" / "metrics.jsonl"
+        if mp.is_file():
+            tail = mp.read_bytes()[-1024:].decode("utf-8", "replace").strip().splitlines()
+            if tail:
+                m = json.loads(tail[-1])
+                favg = float(m.get("frame_avg_ms") or 0.0)
+    except (OSError, ValueError, TypeError):
+        favg = 0.0
+    ok = cv.browser_ok(work, code) if code else None
+    if favg > 0:
+        slow = favg > 7.2
+        tag = "HEAVY" if slow else "SMOOTH"
+        return f"{tag} ({favg:.1f}ms/8ms frame budget)", slow
+    if ok is True:
+        return "RUNNING OK", False
+    return "", False
+
+
+def live_studio_digest(work) -> dict:
+    """漫才・Quark 256Kレーダー・司会が共通で参照する『いま作っている現場の生状態』（LLM呼び出しゼロ）。"""
+    st = load_state(work)
+    phase = st.get("phase") or "goal"
+    p = st.get("piece") or {}
+    code = p.get("code") or ""
+    theme = (p.get("theme") or "").strip()
+    title_ja = (p.get("title_ja") or "").strip()
+    goal = (p.get("goal") or "").strip()
+    done_when = (p.get("done_when") or "").strip()
+    code_lines = code_line_count(code)
+    target_lines = piece_line_target(p) if (goal or p.get("lines")) else 0
+    turn = int(p.get("turn") or 0)
+    diffs = _read_recent_mc_diffs(work, limit=2)
+    b_health, b_alert = _read_browser_health(work, code)
+    hist = p.get("history") or []
+    last_fumble = ""
+    if hist and isinstance(hist[-1], dict) and hist[-1].get("fumble"):
+        last_fumble = str(hist[-1].get("reason") or "edit_rejected")
+    return {
+        "phase": phase,
+        "theme": theme,
+        "title_ja": title_ja,
+        "goal": goal,
+        "done_when": done_when,
+        "turn": turn,
+        "code_lines": code_lines,
+        "line_target": target_lines,
+        "full_code": code,
+        "latest_diff": diffs[0] if diffs else "",
+        "recent_diffs": diffs,
+        "browser_health": b_health,
+        "last_fumble": last_fumble,
+        "has_alert": bool(b_alert or last_fumble),
+    }
+
+
+def live_studio_sync_en(work, *, quark_insight: str = "") -> str:
+    """M6 (Qwen4) の漫才プロンプトへ注入するコンパクトな現場同期ブロック（4〜5行）。"""
+    if not coop_on(work):
+        return ""
+    d = live_studio_digest(work)
+    if not d["theme"] and d["phase"] == "goal":
+        return "[LIVE STUDIO SYNC: Choosing the next coding piece theme and visual goal right now.]"
+    lines = [
+        f"[LIVE STUDIO SYNC] Piece: '{d['theme'] or 'Untitled'}' (cycle {d['turn']}, {d['code_lines']}/{d['line_target']} lines)"
+    ]
+    if d["goal"]:
+        lines.append(f"- Visual Goal: {short(d['goal'], 135)}")
+    if d["recent_diffs"]:
+        lines.append("- Latest Code Diffs: " + " | ".join(d["recent_diffs"]))
+    if d["browser_health"]:
+        lines.append(f"- Live Chrome Stage: {d['browser_health']}")
+    if d["last_fumble"]:
+        lines.append(f"- Last Edit Fumble: {d['last_fumble']} (screen kept previous working frame)")
+    if quark_insight:
+        lines.append(f"- PC's 256K/Code Radar Note: {short(quark_insight, 135)} (react, defend, or riff directly on this!)")
+    return "\n".join(lines)
+
+
 def extract_code_reply(lines: list[str]) -> str:
     """PC がコード内に書いた // コメント返事（例: `// [PC]: ...`）を1行だけ拾う。"""
     fallback = ""
@@ -2340,6 +2484,8 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                 note = browser_note(work, piece.get("code") or "")
                 if note:
                     cm.record_failure(work, piece.get("theme") or "", "browser_error", note, source="chrome")
+                    import quark_chronicle as qc
+                    qc.get_chronicle(work).append_fumble(piece.get("theme") or "", "browser_error", note[:72])
                 # -- reviewer talks (does not write code) --
                 pc_p = OpinionParser()
                 reset(code=True)
@@ -2465,6 +2611,12 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                                 mem_note = (mem_note + "\n" if mem_note else "") + (
                                     "--- PC's 256K-Memory Remix Idea Summoned from Earlier Stream ---\n- " + recalled
                                 )
+                        duo_banter = read_duo_chatter(work)
+                        if duo_banter:
+                            mem_note = (mem_note + "\n" if mem_note else "") + (
+                                "--- Live Manzai Banter & Promises on Air (weave fun visual ideas into code if fitting) ---\n"
+                                + "\n".join(f"- {b}" for b in duo_banter)
+                            )
                         chatter = read_mac_chatter(work) if coder == "robo" else []
                         turn_budget = turn_edit_budget(piece.get("turn") or 0)
                         if split_mode:
@@ -2579,17 +2731,29 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                                         pass
                         desk(ed["code"] if ed["ok"] else piece.get("code") or "",
                              (piece.get("code") or "") if ed["ok"] else None)
+                        import quark_chronicle as qc
                         if ed["ok"]:
                             mac_res.update(code=ed["code"], add=ed["add"], fumble=False,
                                            repaired=bool(ed.get("repaired")),
                                            salvage_feedback=ed.get("feedback"))
                             stats["edit_summary"] = ed["summary"]
                             put("# EDIT: " + ed["summary"])
+                            qc.get_chronicle(work).append_code_diff(
+                                piece.get("theme") or "",
+                                split_target if split_mode else "piece",
+                                ed["summary"],
+                                lines=code_line_count(ed["code"]),
+                            )
                         else:
                             mac_res.update(code=None, add=[], fumble=True, reason=ed["reason"],
                                            feedback=ed.get("feedback"))
                             put("!! Mac fumbled: nothing usable" if ed["reason"] == "no_edit"
                                 else "!! edit rejected: " + ed["reason"] + " (the picture stays)")
+                            qc.get_chronicle(work).append_fumble(
+                                piece.get("theme") or "",
+                                ed["reason"],
+                                str(ed.get("explain") or "")[:72],
+                            )
                     pick = mac_res["pick"] or pc_res["pick"]
                     if finishing:
                         status = f"cycle {n}/{cyc_den} Mac agrees: NOTHING MISSING"

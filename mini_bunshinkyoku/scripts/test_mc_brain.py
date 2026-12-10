@@ -140,6 +140,55 @@ class TestMcBrain(unittest.TestCase):
         self.assertIn("drawKneeArc", user_msg)
         self.assertIn("世界格闘技②ムエタイ", user_msg)
 
+    def test_nanbeige_think_stripping_and_banter_chime_and_host_gate(self):
+        import tempfile
+        import manzai_loop as L
+
+        # Nanbeige <think>...</think> blocks before JA:/EN: must never cause silent drops
+        raw_think = (
+            "<think>\nLet me summarize the diff in Kansai dialect and English.\n</think>\n"
+            "JA: NanbeigeとQuarkの息もピッタリで、膝蹴りの火花が一気に派手になりましたで！\n"
+            "EN: added lightning sparks on knee impact"
+        )
+        seen = []
+        brain = mb.McBrain(
+            "http://127.0.0.1:8082/v1",
+            "Nanbeige4.1-3B",
+            min_gap_s=0.0,
+            requester=lambda u, p, t: (seen.append(p) or raw_think, {"gen_ms": 420}),
+        )
+        ja, en = brain.narrate_code_change_bilingual(
+            title_ja="ムエタイ闘技場",
+            layer="shader",
+            edit_summary="[shader.js] +18",
+            recent_banter=["PC: 青い稲妻足せや！", "Mac: 任せとき、ビカビカにしたるわ！"],
+        )
+        self.assertIsNotNone(ja)
+        self.assertIn("ナンベイジ", ja)
+        self.assertIn("クオーク", ja)
+        self.assertEqual(en, "added lightning sparks on knee impact")
+        self.assertIn("青い稲妻足せや", seen[-1]["messages"][-1]["content"])
+
+        chime = brain.chime_banter(
+            ["PC: 昔の作品でも同じミスしとったやろ！", "Mac: うるさいわ、今回は60フレーム余裕や！"],
+            title_ja="ムエタイ闘技場",
+            latest_diff="[SHADER] added lightning sparks",
+            quark_insight="[roast_ep2] Remember Ep#2 overlap fumble!",
+        )
+        self.assertIsNotNone(chime)
+
+        # Host-aware pc_gate: M1 localhost MC must NOT lock PC (:8080 on 192.168.50.228), while same-host PC (:8081) MUST lock it
+        with tempfile.TemporaryDirectory() as td:
+            a_m1 = L.build_args(["--work", td, "--robo-url", "http://192.168.50.228:8080/v1",
+                                 "--mc-url", "http://127.0.0.1:8082/v1", "--no-detect-model"])
+            s_m1 = L.Show(a_m1)
+            self.assertIsNone(s_m1.mc_brain.pc_gate)
+
+            a_pc = L.build_args(["--work", td, "--robo-url", "http://192.168.50.228:8080/v1",
+                                 "--mc-url", "http://192.168.50.228:8081/v1", "--no-detect-model"])
+            s_pc = L.Show(a_pc)
+            self.assertIs(s_pc.mc_brain.pc_gate, s_pc.brains["robo"].gate)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -87,7 +87,7 @@ main() {
     if printf "%s\n" "$changed" | grep -q "^mini_bunshinkyoku/scripts/yt_now_bridge\.py$"; then
       need_bridge_reload=1
     fi
-    if printf "%s\n" "$changed" | grep -qE "^mini_bunshinkyoku/scripts/(manzai_.*|coop_.*)\.py$"; then
+    if printf "%s\n" "$changed" | grep -qE "^mini_bunshinkyoku/scripts/(manzai_.*|coop_.*|mc_brain|quark_chronicle|simmer_governor)\.py$"; then
       need_manzai_reload=1
     fi
   fi
@@ -158,7 +158,7 @@ reload_manzai_loop() {
   fi
   if ! (
     cd "$crate_dir/scripts"
-    python3 -m py_compile manzai_*.py coop_*.py
+    python3 -m py_compile manzai_*.py coop_*.py mc_brain.py quark_chronicle.py simmer_governor.py
   ); then
     echo "[auto_sync] manzai/coop syntax check failed; keeping running manzai_loop.py" >&2
     return 0
