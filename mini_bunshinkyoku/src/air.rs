@@ -224,6 +224,18 @@ pub struct AirEngine {
     _browser_src_guard: crate::browser_src::BrowserSrcGuard,
 }
 
+/// Wall-clock-aligned monotonic FLV/RTMP timestamp offset (seconds within a 10-day window).
+/// Prevents ffmpeg restarts from resetting PTS/DTS back to 00:00:00 and colliding with
+/// earlier cached HLS/DASH segments on YouTube/X (which otherwise splices stale frames).
+/// 864_000 s = 864_000_000 ms, leaving >14 days of headroom below FLV's 31-bit signed ms limit.
+pub fn monotonic_rtmp_ts_offset_secs() -> u64 {
+    let now_s = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    now_s % 864_000
+}
+
 impl AirEngine {
     pub fn spawn(target: AirTarget, sw_encode: bool, realtime: bool) -> Result<Self, String> {
         let seq = NEXT_FIFO_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -323,14 +335,16 @@ impl AirEngine {
             }
             AirTarget::ZeroKeyRtmp(endpoint) => {
                 let tcurl = endpoint.public_tcurl();
+                let ts_off = monotonic_rtmp_ts_offset_secs().to_string();
                 let r = LocalRtmpRelay::spawn(endpoint)?;
-                cmd.args(["-rtmp_tcurl", &tcurl, "-f", "flv"])
+                cmd.args(["-output_ts_offset", &ts_off, "-rtmp_tcurl", &tcurl, "-f", "flv"])
                     .arg(r.local_ffmpeg_url());
                 relay = Some(r);
             }
             AirTarget::ZeroKeyRtmpTee { primary, extra } => {
                 let primary_tcurl = primary.public_tcurl();
                 let extra_tcurl = extra.public_tcurl();
+                let ts_off = monotonic_rtmp_ts_offset_secs().to_string();
                 let r = LocalRtmpRelay::spawn(primary)?;
                 let r_extra = match LocalRtmpRelay::spawn(extra) {
                     Ok(x) => x,
@@ -345,7 +359,7 @@ impl AirEngine {
                     &extra_tcurl,
                     r_extra.local_ffmpeg_url(),
                 );
-                cmd.args(["-map", "0:v:0", "-map", "1:a:0", "-f", "tee"])
+                cmd.args(["-output_ts_offset", &ts_off, "-map", "0:v:0", "-map", "1:a:0", "-f", "tee"])
                     .arg(spec);
                 relay = Some(r);
                 relay_extra = Some(r_extra);
@@ -1076,5 +1090,12 @@ mod tests {
         let meta = std::fs::metadata(&out).expect("mp4 written");
         assert!(meta.len() > 0);
         let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn monotonic_rtmp_ts_offset_stays_inside_flv_31bit_ms_budget() {
+        let off = monotonic_rtmp_ts_offset_secs();
+        assert!(off < 864_000);
+        assert!(off * 1000 < i32::MAX as u64);
     }
 }
