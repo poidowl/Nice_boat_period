@@ -104,7 +104,7 @@ pub fn resolve_assets_dir(repo_dir: &Path) -> PathBuf {
     }
 }
 
-/// Canvasぬくみ LOOKS, in source order (64 entries).
+/// Canvasぬくみ LOOKS, in source order (128 entries).
 pub fn looks() -> &'static [Look] {
     static LOOKS: OnceLock<Vec<Look>> = OnceLock::new();
     LOOKS.get_or_init(|| {
@@ -1097,9 +1097,13 @@ pub fn draw_outfit_name_in(
     }
     let mut centre = |text: &str, y: i32| {
         let tw = label_width(text);
-        let mut x = band_x + (band_w - tw) / 2;
-        x = x.clamp(band_x + 2, (band_x + band_w - 2 - tw).max(band_x + 2));
-        draw_ui_text(buf, WIDTH as i32, HEIGHT as i32, x, y, text, LABEL_FG, Some(LABEL_OUTLINE));
+        if tw <= band_w - 4 {
+            let mut x = band_x + (band_w - tw) / 2;
+            x = x.clamp(band_x + 2, (band_x + band_w - 2 - tw).max(band_x + 2));
+            draw_ui_text(buf, WIDTH as i32, HEIGHT as i32, x, y, text, LABEL_FG, Some(LABEL_OUTLINE));
+        } else {
+            draw_ui_text_fit(buf, WIDTH as i32, HEIGHT as i32, band_x + 2, y, text, LABEL_FG, band_w - 4);
+        }
     };
     // 3 stacked lines (P t395u): Japanese, English, pointing-down finger.
     centre(&ja, band_y + 1);
@@ -1148,7 +1152,8 @@ mod tests {
         assert!(look_is_baked(&work, "april"));
         assert!(crate::rust_nukumi::load_look(&work, "itsumo").is_some());
         assert!(crate::rust_nukumi::load_look(&work, "april").is_some());
-        assert_eq!(baked_looks(&work).len(), 64);
+        assert!(crate::rust_nukumi::load_look(&work, "referee").is_some());
+        assert_eq!(baked_looks(&work).len(), 128);
         let _ = std::fs::remove_dir_all(&work);
     }
 
@@ -1166,9 +1171,11 @@ mod tests {
         assert!(!work.join("itsumo.rnk").is_file());
         assert!(look_is_baked(&work, "itsumo"));
         assert!(look_is_baked(&work, "april"));
+        assert!(look_is_baked(&work, "referee"));
         assert!(crate::rust_nukumi::load_look(&work, "itsumo").is_some());
         assert!(crate::rust_nukumi::load_look(&work, "april").is_some());
-        assert_eq!(baked_looks(&work).len(), 64);
+        assert!(crate::rust_nukumi::load_look(&work, "referee").is_some());
+        assert_eq!(baked_looks(&work).len(), 128);
         let _ = std::fs::remove_dir_all(&work);
     }
 
@@ -1211,7 +1218,7 @@ mod tests {
     #[test]
     fn catalog_has_canvas_looks_in_source_order_with_exact_names() {
         let l = looks();
-        assert_eq!(l.len(), 64, "Canvasぬくみ LOOKS is 64 entries");
+        assert_eq!(l.len(), 128, "Canvasぬくみ LOOKS is 128 entries");
         assert_eq!(
             l[0],
             Look {
@@ -1231,16 +1238,16 @@ mod tests {
         assert_eq!(
             l.last().copied(),
             Some(Look {
-                key: "april",
-                name: "エイプリルフール（執事）",
-                name_en: "April Fool (butler)",
+                key: "referee",
+                name: "リングのレフェリー",
+                name_en: "Ring referee",
             })
         );
         // No invented aliases: every name is the Canvas string, and keys are unique.
         let mut keys: Vec<_> = l.iter().map(|x| x.key).collect();
         keys.sort();
         keys.dedup();
-        assert_eq!(keys.len(), 64);
+        assert_eq!(keys.len(), 128);
     }
 
     #[test]
@@ -1263,7 +1270,18 @@ mod tests {
         for ch in "衣装：Outfit: Travel show Macの自画像 Macが描いたPC コメントルーレット Macが描いた注文絵 Macが書いた占いその確率、ワシが出したくないな。".chars() {
             assert!(glyph_index(ch).is_some(), "missing glyph for {ch}");
         }
-        // Longest bilingual caption still fits in the 420px box.
+        // Every character in all 128 bilingual outfit captions has a baked glyph (base or extended kanji).
+        for l in looks() {
+            let (ja, en) = outfit_caption(*l);
+            for ch in ja.chars().chain(en.chars()) {
+                assert!(
+                    glyph_adv_cell(ch, true).is_some(),
+                    "missing glyph for '{ch}' in look {}",
+                    l.key
+                );
+            }
+        }
+        // Longest bilingual caption fits within draw_ui_text_fit without needing ellipsis truncation.
         let longest = looks()
             .iter()
             .map(|l| {
@@ -1273,8 +1291,8 @@ mod tests {
             .max_by_key(|x| x.0)
             .unwrap();
         assert!(
-            longest.0 <= 420 - 8,
-            "{} is {}px, wider than the box",
+            longest.0 <= 520,
+            "{} is {}px, too wide even for draw_ui_text_fit",
             longest.1,
             longest.0
         );

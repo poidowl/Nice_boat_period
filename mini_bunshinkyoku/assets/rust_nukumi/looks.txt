@@ -64,3 +64,67 @@ rika	理科・実験コーナー	Science-and-lab corner
 tabi	旅番組	Travel show
 shunen	局の周年記念	Station anniversary
 april	エイプリルフール（執事）	April Fool (butler)
+qipao	チャイナドレス（中国）	Qipao (China)
+hanbok	ハンボク（韓国）	Hanbok (Korea)
+aodai	アオザイ（ベトナム）	Ao dai (Vietnam)
+kebaya	クバヤとバティック（インドネシア）	Kebaya & batik (Indonesia)
+chutthai	チュットタイ（タイ）	Chut thai (Thailand)
+deel	デール（モンゴル）	Deel (Mongolia)
+bingata	琉球紅型（沖縄）	Ryukyu bingata (Okinawa)
+kungfu	カンフー着（中国武術）	Kung fu suit (China)
+sari	サリー（インド）	Sari (India)
+kurta	クルタとストール（南アジア）	Kurta & stole (S. Asia)
+abaya	ヒジャブとアバヤ（中東）	Hijab & abaya (Mid-East)
+caftan	カフタン（モロッコ）	Caftan (Morocco)
+turkey	トルコの民族衣装	Turkish folk dress
+ikat	アトラス柄（中央アジア）	Ikat pattern (C. Asia)
+dirndl	ディアンドル（ドイツ・オーストリア）	Dirndl (Germany/Austria)
+tartan	タータンとベレー（スコットランド）	Tartan & beret (Scotland)
+flamenco	フラメンコ（スペイン）	Flamenco (Spain)
+paris	パリジェンヌ（フランス）	Parisienne (France)
+london	ロンドンの探偵（イギリス）	London detective (UK)
+gondola	ゴンドラ漕ぎ（イタリア）	Gondolier (Italy)
+vyshyvanka	ヴィシヴァンカ（東欧）	Vyshyvanka (E. Europe)
+nordic	ノルディックセーター（北欧）	Nordic sweater (Nordic)
+dutch	オランダの民族衣装	Dutch folk dress
+greek	古代ギリシャ風	Ancient Greek style
+kente	ケンテ織（ガーナ）	Kente cloth (Ghana)
+maasai	マサイのシュカ（ケニア）	Maasai shuka (Kenya)
+dashiki	ダシキ（西アフリカ）	Dashiki (W. Africa)
+egypt	エジプト風	Egyptian style
+poncho	ポンチョとソンブレロ（メキシコ）	Poncho & sombrero (Mexico)
+mariachi	マリアッチ（メキシコ）	Mariachi (Mexico)
+andes	アンデスのチョリータ	Andean cholita
+western	ウエスタン（アメリカ）	Western (USA)
+diner	50年代アメリカン	50s American diner
+carnival	カーニバル（ブラジル）	Carnival (Brazil)
+hawaii	ハワイアン	Hawaiian
+maori	マオリのコル模様（ニュージーランド）	Maori koru (New Zealand)
+karate	空手	Karate
+judo	柔道（青の道着）	Judo (blue gi)
+kendo	剣道	Kendo
+kyudo	弓道	Kyudo
+naginata	薙刀	Naginata
+ninja	忍者	Ninja
+gyoji	相撲の行司	Sumo referee (gyoji)
+boxing	ボクシングの入場ガウン	Boxing entrance robe
+sparring	ボクシングのスパーリング	Boxing sparring
+muaythai	ムエタイ	Muay Thai
+kickchamp	キックボクシング王者	Kickboxing champion
+taekwondo	テコンドー	Taekwondo
+savate	サバット（フランス）	Savate (France)
+wrestling	レスリング	Wrestling
+mma	MMA（総合格闘技）	MMA (mixed martial arts)
+bjj	ブラジリアン柔術	Brazilian jiu-jitsu
+sambo	サンボ	Sambo
+bokh	モンゴル相撲（ブフ）	Mongolian wrestling (Bokh)
+shaolin	少林の武僧	Shaolin warrior monk
+taichi	太極拳の表演服	Tai chi silk uniform
+capoeira	カポエイラ（ブラジル）	Capoeira (Brazil)
+fencing	フェンシング	Fencing
+knight	騎士の鎧	Knight armor
+luchador	覆面レスラー（ルチャ）	Lucha libre luchador
+heel	プロレスのヒール	Pro wrestling heel
+babyface	プロレスのベビーフェイス	Pro wrestling babyface
+ringann	リングアナウンサー	Ring announcer
+referee	リングのレフェリー	Ring referee
