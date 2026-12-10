@@ -135,7 +135,20 @@ def strip_think_prefix(text: str) -> str:
 
 
 COOP_HEADING_WAIT_JA = "お題を決めとるところ"
-COOP_HEADING_MAX = 40
+COOP_HEADING_MAX = 48
+
+
+def _coop_lap(work, piece: dict) -> int:
+    """シリーズ周回数を返す（series_mode でなければ 0）。"""
+    if not piece.get("series_mode"):
+        return 0
+    raw = piece.get("lap")
+    if isinstance(raw, int) and raw >= 1:
+        return raw
+    theme = str(piece.get("theme") or "").strip()
+    if not theme:
+        return 0
+    return coopm._count_archived_laps(work, theme) + 1
 
 
 def coop_heading_ja(work) -> str:
@@ -146,10 +159,18 @@ def coop_heading_ja(work) -> str:
         piece = st.get("piece") or {}
         fixed = st.get("phase") == "build" and bool(piece.get("goal"))
         title = (piece.get("title_ja") or piece.get("theme") or "").strip() if fixed else ""
+        lap = _coop_lap(work, piece) if fixed else 0
     except Exception:  # noqa: BLE001 - 見出しのために配信を止めない
         title = ""
-    title = "".join(ch for ch in title if ch.isprintable())[:COOP_HEADING_MAX]
-    return title or COOP_HEADING_WAIT_JA
+        lap = 0
+    title = "".join(ch for ch in title if ch.isprintable())
+    if not title:
+        return COOP_HEADING_WAIT_JA
+    if lap >= 1:
+        suffix = f"（{lap}周目）"
+        head_max = max(8, COOP_HEADING_MAX - len(suffix))
+        return title[:head_max] + suffix
+    return title[:COOP_HEADING_MAX]
 
 
 def coop_heading_en(work) -> str:
@@ -159,9 +180,18 @@ def coop_heading_en(work) -> str:
         piece = st.get("piece") or {}
         fixed = st.get("phase") == "build" and bool(piece.get("goal"))
         title = (piece.get("theme") or "").strip() if fixed else ""
+        lap = _coop_lap(work, piece) if fixed else 0
     except Exception:  # noqa: BLE001 - 見出しのために配信を止めない
         title = ""
-    return "".join(ch for ch in title if ch.isascii() and ch.isprintable())[:COOP_HEADING_MAX]
+        lap = 0
+    title = "".join(ch for ch in title if ch.isascii() and ch.isprintable())
+    if not title:
+        return ""
+    if lap >= 1:
+        suffix = f" (Lap {lap})"
+        head_max = max(8, COOP_HEADING_MAX - len(suffix))
+        return title[:head_max] + suffix
+    return title[:COOP_HEADING_MAX]
 
 
 class Events:

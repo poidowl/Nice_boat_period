@@ -254,6 +254,20 @@ _ENDLESS_POLISH_HINTS = (
 )
 
 
+def _count_archived_laps(work, theme: str) -> int:
+    """同じ theme が archive/ に何回保存されているか（完了済み周回数）を数える。"""
+    d = coop_dir(work) / "archive"
+    if not d.is_dir():
+        return 0
+    target_slug = slug(theme)
+    if not target_slug:
+        return 0
+    try:
+        return sum(1 for _ in d.glob(f"*-{target_slug}.json"))
+    except OSError:
+        return 0
+
+
 def _load_archived_split(work, theme: str) -> tuple[str, str, str] | None:
     """同じ theme の最新アーカイブから 3 層コード (logic, visual, shader) を読み込む（周回ブラッシュアップ用）。"""
     d = coop_dir(work) / "archive"
@@ -330,6 +344,7 @@ def _apply_special_if_needed(work, st: dict) -> bool:
         "starter": want_starter,
         "max_turns": want_max_turns,
         "series_mode": is_series,
+        "lap": _count_archived_laps(work, want_theme) + 1,
         "started_at": now,
         "last_grew_at": now,
     })
