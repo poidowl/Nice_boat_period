@@ -727,6 +727,28 @@ pub fn coop_doing(raw: &str) -> Option<(&'static str, &'static str)> {
 
 static COOP_NOW: Mutex<Option<CoopNow>> = Mutex::new(None);
 
+/// Mac at the keyboard (P 12/10): the moments the old left column grew a bar, i.e. a live `code` event (`new=1`,
+/// length > 0) while Mac (`maru3`) is the coder. Only shape and timing, never the code text.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MacTyping {
+    /// When the last line arrived.
+    pub at: Instant,
+    /// Lines streamed by Mac so far (picks which key lights and where the hands sit).
+    pub keys: u32,
+}
+
+/// Mac keeps typing this long after the last streamed line, then the keyboard goes away.
+pub const MAC_TYPING_HOLD: Duration = Duration::from_millis(1800);
+
+static MAC_TYPING: Mutex<Option<MacTyping>> = Mutex::new(None);
+
+/// `Some` while Mac is writing code (a live line came in within [`MAC_TYPING_HOLD`]).
+pub fn mac_typing(now: Instant) -> Option<MacTyping> {
+    let g = MAC_TYPING.lock().unwrap_or_else(|e| e.into_inner());
+    let t = (*g)?;
+    (now.saturating_duration_since(t.at) < MAC_TYPING_HOLD).then_some(t)
+}
+
 /// The running piece's お題 and "now doing", or `None` when no coop take is on (or it went quiet).
 pub fn coop_now(now: Instant) -> Option<CoopNow> {
     let g = COOP_NOW.lock().unwrap_or_else(|e| e.into_inner());
@@ -836,6 +858,8 @@ pub struct Panel {
     coop_now: Option<CoopNow>,
     /// ライブコンビ漫才コーディング: whole-code bars and the zoom window (P 12/6 11:21).
     desk: Option<Desk>,
+    /// Mac at the keyboard: when Mac (coder `maru3`) last streamed a code line, and how many so far.
+    mac_typing: Option<MacTyping>,
     /// Partner take in progress: the figure this drawing is a portrait of (`avatar` transform on a clean end).
     take_target: Option<Who>,
     /// Commands for `avatar`, applied by `poll` after the event batch (the panel itself stays unaware of the stage).
@@ -902,6 +926,7 @@ impl Panel {
             caption_en: String::new(),
             coop_now: None,
             desk: None,
+            mac_typing: None,
             take_target: None,
             pending_avatar: Vec::new(),
             elems_drawn: 0,
@@ -1404,6 +1429,10 @@ impl Panel {
                     }
                     if get(1) > 0 {
                         d.streamed += 1;
+                        if self.coop_now.as_ref().is_some_and(|c| c.coder == "maru3") {
+                            let keys = self.mac_typing.map_or(0, |t| t.keys).wrapping_add(1);
+                            self.mac_typing = Some(MacTyping { at: Instant::now(), keys });
+                        }
                     }
                     if let Some(t) = shown {
                         let i = d.bars.len().saturating_sub(1);
@@ -1814,6 +1843,7 @@ fn publish(p: &Panel) {
     *SNAP.lock().unwrap_or_else(|e| e.into_inner()) = snap;
     *GALLERY.lock().unwrap_or_else(|e| e.into_inner()) = Some(p.gallery_snap());
     *COOP_NOW.lock().unwrap_or_else(|e| e.into_inner()) = p.coop_now.clone();
+    *MAC_TYPING.lock().unwrap_or_else(|e| e.into_inner()) = p.mac_typing;
 }
 
 /// Per frame: copy the cached panel into the left column (row memcpy) and blink the cursor while drawing.
@@ -2540,6 +2570,7 @@ pub fn test_publish_events(events: &[String]) {
     *SNAP.lock().unwrap_or_else(|e| e.into_inner()) = None;
     *GALLERY.lock().unwrap_or_else(|e| e.into_inner()) = Some(p.gallery_snap());
     *COOP_NOW.lock().unwrap_or_else(|e| e.into_inner()) = p.coop_now.clone();
+    *MAC_TYPING.lock().unwrap_or_else(|e| e.into_inner()) = p.mac_typing;
 }
 
 /// Like [`test_publish_events`], but also writes the old left-column SNAP (for before/after previews).
@@ -2875,6 +2906,27 @@ mod desk_view_tests {
         for (_, t) in &p.desk.as_ref().unwrap().zoom {
             assert!(t == "BEEEP" || matches!(check_english(t), Verdict::Allow), "{t}");
         }
+    }
+
+    #[test]
+    fn mac_types_only_while_she_is_the_coder_and_a_line_streams_in() {
+        let start_as = |coder: &str| START.replace(r#""fmt":"coop""#, &format!(r#""fmt":"coop","coder":"{coder}""#));
+        // Mac codes: every live line with some length is a keystroke; zoom-only (new=0) and empty lines are not.
+        let mut p = Panel::new();
+        p.apply_event(&start_as("maru3"));
+        assert_eq!(p.mac_typing, None);
+        p.apply_event(r#"{"t":"code","who":"Mac","seg":"s1","m":"0:9:0:1","text":"const x = 1;"}"#);
+        p.apply_event(r#"{"t":"code","who":"Mac","seg":"s1","m":"2:5:0:1","text":"x++;"}"#);
+        p.apply_event(r#"{"t":"code","who":"Mac","seg":"s1","m":"0:0:0:1","text":""}"#);
+        p.apply_event(r#"{"t":"code","who":"Mac","seg":"s1","m":"0:9:3:0","text":"let y = 2;"}"#);
+        let t = p.mac_typing.expect("Mac is typing");
+        assert_eq!(t.keys, 2);
+        assert!(t.at.elapsed() < MAC_TYPING_HOLD);
+        // PC codes: Mac's hands stay off the keyboard.
+        let mut q = Panel::new();
+        q.apply_event(&start_as("robo"));
+        q.apply_event(r#"{"t":"code","who":"Mac","seg":"s1","m":"0:9:0:1","text":"const x = 1;"}"#);
+        assert_eq!(q.mac_typing, None);
     }
 
     #[test]

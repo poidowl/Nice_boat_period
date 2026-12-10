@@ -1049,6 +1049,9 @@ impl StageWorld {
                 frame_idx,
             );
         }
+        if let Some(t) = crate::selfportrait::mac_typing(std::time::Instant::now()) {
+            draw_mac_typing(buf, nx, ny, self.nukumi_scale, t.keys, t.at.elapsed().as_millis() as u64, frame_idx);
+        }
 
         // 3. Render ロボアンカ with spring scale, ColdData HUD visor & audio equalizer
         let rx = view_x(self.robo_x, self.camera_x) + dx;
@@ -1850,6 +1853,66 @@ fn draw_nukumi(
     if sleepy {
         let zy = ny - s(8) - ((frame_idx % 45) as i32);
         draw_ascii(p.buf, nx + s(92), zy, 2, "ZZZ", [199, 210, 254]);
+    }
+}
+
+/// Frames each hand stays down before the other one taps (30 fps: a calm ~4 taps a second).
+pub const MAC_TAP_FRAMES: u64 = 7;
+/// The key of the newest line stays lit this long.
+pub const MAC_KEY_LIT_MS: u64 = 260;
+const MAC_KEY_COLS: u32 = 12;
+const MAC_KEY_ROWS: u32 = 3;
+
+/// Which key the `keys`-th streamed line lights: `(col, row)`. Spread over the board, never the space bar.
+pub fn mac_key_for(keys: u32) -> (u32, u32) {
+    let i = keys.wrapping_mul(7).wrapping_add(3) % (MAC_KEY_COLS * 2);
+    (i % MAC_KEY_COLS, i / MAC_KEY_COLS)
+}
+
+/// Mac at the keyboard (P 12/10): while Mac streams code (the moments the old left column grew), a silver keyboard
+/// sits in front of her chin band and two white mitts with silver cuffs tap it in turn. The key of the newest
+/// line lights yellow for a moment. Same canvas units and anchor as [`draw_nukumi`]; shapes only, no characters.
+fn draw_mac_typing(buf: &mut [u8], nx: i32, ny: i32, scale: f32, keys: u32, since_ms: u64, frame_idx: u64) {
+    let scale = scale * MAC_SIZE_BOOST;
+    let mut p = Pen { buf, ox: nx as f32 - 120.0 * scale, oy: ny as f32 - 6.0 * scale, k: scale };
+    let yellow = hex(0xFFD21F);
+
+    // The board: shell, deck, three rows of keys (the bottom row has a space bar in the middle).
+    p.rrect(30.0, 166.0, 180.0, 38.0, 9.0, hex(0x8D96A3), 255);
+    p.rrect(32.0, 166.0, 176.0, 35.0, 8.0, hex(0xD5D9E0), 255);
+    p.rrect(38.0, 171.0, 164.0, 26.0, 5.0, hex(0x9AA1AC), 255);
+    let lit = (since_ms < MAC_KEY_LIT_MS).then(|| mac_key_for(keys));
+    for row in 0..MAC_KEY_ROWS {
+        let y = 173.0 + row as f32 * 7.5;
+        if row == 2 {
+            for col in [0u32, 1, 2, 9, 10, 11] {
+                p.rrect(42.0 + col as f32 * 13.0, y, 11.0, 6.0, 1.5, hex(0xF4F5F7), 255);
+            }
+            p.rrect(42.0 + 3.0 * 13.0, y, 6.0 * 13.0 - 2.0, 6.0, 1.5, hex(0xF4F5F7), 255);
+            continue;
+        }
+        for col in 0..MAC_KEY_COLS {
+            let on = lit == Some((col, row));
+            let (c, dy) = if on { (yellow, 1.0) } else { (hex(0xF4F5F7), 0.0) };
+            p.rrect(42.0 + col as f32 * 13.0, y + dy, 11.0, 6.0, 1.5, c, 255);
+        }
+    }
+
+    // Two mitts. They tap in turn; each new line nudges them along the board a little.
+    let down = (frame_idx / MAC_TAP_FRAMES) % 2;
+    let drift = (keys % 3) as f32 * 6.0 - 6.0;
+    for (hand, base_x) in [(0u64, 84.0f32), (1, 156.0)] {
+        let x = base_x + if hand == 0 { drift } else { -drift };
+        let y = if down == hand { 178.0 } else { 170.0 };
+        // Silver cuff (the same metal as her feet) towards the body, then the mitt and three finger bumps on the keys.
+        p.rrect(x - 12.0, y - 19.0, 24.0, 10.0, 4.0, hex(0x8D96A3), 255);
+        p.rrect(x - 11.0, y - 18.0, 22.0, 8.0, 3.0, hex(0xC9CED6), 255);
+        p.ellipse(x, y - 2.0, 18.0, 12.5, 0.0, hex(0x8D96A3), 255);
+        p.ellipse(x, y - 2.0, 16.5, 11.0, 0.0, hex(0xF7F8FA), 255);
+        for fx in [-9.0, 0.0, 9.0] {
+            p.circle(x + fx, y + 7.0, 4.5, hex(0x8D96A3), 255);
+            p.circle(x + fx, y + 6.5, 3.0, hex(0xF7F8FA), 255);
+        }
     }
 }
 
