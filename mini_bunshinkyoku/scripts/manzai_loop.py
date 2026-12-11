@@ -1508,8 +1508,22 @@ class Show:
                         pass
         except OSError:
             pass
-        layer_tag = (layer or "PIECE").strip().upper()
-        if layer_tag not in ("LOGIC", "VISUAL", "SHADER"):
+        low_layer = (layer or "piece").strip().lower()
+        if "fighter1" in low_layer:
+            layer_tag = "RED AI"
+        elif "fighter2" in low_layer:
+            layer_tag = "BLUE AI"
+        elif low_layer.endswith(":engine") or low_layer == "engine":
+            layer_tag = "ENGINE"
+        elif low_layer.endswith(":spec") or low_layer == "spec":
+            layer_tag = "SPEC"
+        elif low_layer.endswith(":visual") or low_layer == "visual":
+            layer_tag = "VISUAL"
+        elif low_layer.endswith(":shader") or low_layer == "shader":
+            layer_tag = "SHADER"
+        elif low_layer == "logic":
+            layer_tag = "LOGIC"
+        else:
             layer_tag = "PIECE"
         entry = {
             "ts": time.strftime("%H:%M"),

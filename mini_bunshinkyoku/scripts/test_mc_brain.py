@@ -189,6 +189,41 @@ class TestMcBrain(unittest.TestCase):
             s_pc = L.Show(a_pc)
             self.assertIs(s_pc.mc_brain.pc_gate, s_pc.brains["robo"].gate)
 
+    def test_live_diffs_effect_explanation_and_arena_tags(self):
+        # 生の行数統計 `[visual.js] 160L (+42 -3)` は出さず、コード内容から『作用』を説明する
+        fb1 = mb.fallback_en_diff_summary(
+            layer="visual",
+            edit_summary="[visual.js] 160L (+42 -3)",
+            added_lines=["spawnSpark(hitX, hitY);", "STATE.flash = 0.8;"],
+        )
+        self.assertNotIn("160L", fb1)
+        self.assertNotIn("visual.js", fb1)
+        self.assertIn("spark", fb1.lower())
+
+        fb2 = mb.fallback_en_diff_summary(
+            layer="arena:battle:fighter1",
+            edit_summary="[battle:fighter1.js] 45L (+12 -2)",
+            added_lines=["if (opp.action === 'heavy') return { move: -dir, action: 'dodge' };"],
+        )
+        self.assertIn("Red(Mac) AI", fb2)
+        self.assertIn("dodge", fb2.lower())
+
+        # LLM が誤って生の統計行を EN: に返しても、作用解説へフォールバックする
+        def fake_req(url, payload, timeout):
+            return "JA: カウンターで衝撃波が飛び散るド派手な演出が入ったで！\nEN: [visual.js] 180L (+20 -1)", {"gen_ms": 500}
+
+        brain = mb.McBrain("http://127.0.0.1:8081/v1", "nanbeige", requester=fake_req, min_gap_s=0.0)
+        ja, en = brain.narrate_code_change_bilingual(
+            title_ja="自作ルールAIガチバトル",
+            layer="arena:battle:fighter2",
+            edit_summary="[battle:fighter2.js] 52L (+10 -1)",
+            added_lines=["if (me.energy >= 24) return { move: 0, action: 'heavy' };"],
+            force=True,
+        )
+        self.assertIsNotNone(ja)
+        self.assertNotIn("180L", en)
+        self.assertIn("Blue(PC) AI", en)
+
 
 if __name__ == "__main__":
     unittest.main()
