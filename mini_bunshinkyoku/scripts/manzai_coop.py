@@ -2768,12 +2768,24 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                                        "fumble": False, "reason": "", "lines": []}
                         elif arena_mode:
                             put(f"# ARENA {arena_phase.upper()}: editing {arena_target}.js ({coder_name})")
+                            live_arena_stats = ca.read_arena_stats(work)
+                            arena_stats_note = ca.format_arena_stats_for_prompt(live_arena_stats, arena_target)
+                            arena_banter = ca.format_arena_stats_for_banter(live_arena_stats)
+                            if arena_banter:
+                                put("# " + ascii_line(arena_banter, 68))
+                                write_duo_chatter(work, "Arena", arena_banter)
+                                import quark_chronicle as qc
+                                qc.get_chronicle(work).append_code_diff(
+                                    piece.get("theme") or "", "arena:score", arena_banter,
+                                    lines=code_line_count(piece.get("code") or ""),
+                                )
                             cam_note = cs.analyze_live_frame(work) if arena_target in ("visual", "shader") else ""
                             if cam_note:
                                 put("# CAM: " + ascii_line(cam_note, 68))
                             user_msg = ca.arena_user_prompt(
                                 piece, arena_phase, arena_target, pc_res.get("pick_text") or "",
-                                coder_label=coder_name, note=mac_note, mem_note=mem_note, camera_note=cam_note,
+                                coder_label=coder_name, note=mac_note, mem_note=mem_note,
+                                camera_note=cam_note, stats_note=arena_stats_note,
                             )
                             ask(coder, mac_system(coder_name, rev_name),
                                 user_msg, code_tokens, route_mac,

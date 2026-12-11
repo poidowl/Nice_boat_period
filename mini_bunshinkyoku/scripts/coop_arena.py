@@ -21,7 +21,10 @@
 """
 from __future__ import annotations
 
+import json
 import re
+import time
+from pathlib import Path
 
 import coop_code as cc
 
@@ -35,15 +38,15 @@ SHADER_MAX_LINES = 220
 # ---- 最小スケルトン（ルールや技は人間が決め打ちしない） ------------------------------------------
 
 STARTER_ENGINE = """function stepArena(STATE, STAGE, t, dt, thinkP1, thinkP2) {
-  const w = STAGE.w, h = STAGE.h;
+  const w = STAGE.W, h = STAGE.H;
   if (!STATE.arena) {
     STATE.arena = {
       bout: 1,
       roundTime: 0,
       winner: 0,
       pause: 0,
-      p1: { x: w * 0.32, y: h * 0.62, vx: 0, vy: 0, hp: 100, maxHp: 100, energy: 100, facing: 1, action: 'idle', timer: 0, wins: 0 },
-      p2: { x: w * 0.68, y: h * 0.62, vx: 0, vy: 0, hp: 100, maxHp: 100, energy: 100, facing: -1, action: 'idle', timer: 0, wins: 0 },
+      p1: { x: w * 0.32, y: h * 0.62, vx: 0, vy: 0, hp: 100, maxHp: 100, energy: 100, facing: 1, action: 'idle', timer: 0, wins: 0, hits: 0, blocks: 0, whiffs: 0 },
+      p2: { x: w * 0.68, y: h * 0.62, vx: 0, vy: 0, hp: 100, maxHp: 100, energy: 100, facing: -1, action: 'idle', timer: 0, wins: 0, hits: 0, blocks: 0, whiffs: 0 },
       events: []
     };
   }
@@ -76,7 +79,7 @@ STARTER_FIGHTER2 = """function thinkP2(me, opp, world) {
 }"""
 
 STARTER_VISUAL = """function renderVisual(STATE, ctx, STAGE, t, dt) {
-  const w = STAGE.w, h = STAGE.h;
+  const w = STAGE.W, h = STAGE.H;
   const a = STATE.arena;
   if (!a) return;
   ctx.fillStyle = STAGE.rgba(0x0b0f1c, 0.92);
@@ -218,13 +221,19 @@ def bundle_arena(
     visual_code: str,
     shader_code: str = "",
 ) -> str:
-    """5モジュールを 1 本の安全な STAGE.onFrame スクリプトにバンドルする。"""
+    """5モジュールを 1 本の安全な coop_module.js (STAGE.canvas2d + return function update) にバンドルする。"""
     eng = (engine_code or STARTER_ENGINE).strip()
     f1 = (fighter1_code or STARTER_FIGHTER1).strip()
     f2 = (fighter2_code or STARTER_FIGHTER2).strip()
     vis = (visual_code or STARTER_VISUAL).strip()
     shd = (shader_code or STARTER_SHADER).strip()
     return (
+        "const _st2d = STAGE.canvas2d();\n"
+        "const ctx = _st2d.ctx;\n"
+        "const W = STAGE.W;\n"
+        "const H = STAGE.H;\n"
+        "const STATE = {};\n"
+        "let _lastTelemT = -99;\n"
         "// === SHADER MODULE (shader.js) ===\n"
         + shd
         + "\n\n// === RED CORNER AI (fighter1.js) ===\n"
@@ -244,11 +253,35 @@ def bundle_arena(
         + "  const r = thinkP2(me, opp, world);\n"
         + "  return r && typeof r === 'object' ? r : { move: 0, action: 'idle' };\n"
         + "}\n"
-        + "STAGE.onFrame(function(t, dt) {\n"
-        + "  const stepDt = Math.min(0.05, Math.max(0.001, dt));\n"
+        + "return function update(t, dt) {\n"
+        + "  const stepDt = Math.min(0.05, Math.max(0.001, dt > 0 ? dt : 0.016));\n"
         + "  stepArena(STATE, STAGE, t, stepDt, _safeP1, _safeP2);\n"
         + "  renderVisual(STATE, ctx, STAGE, t, stepDt);\n"
-        + "});\n"
+        + "  const a = STATE.arena;\n"
+        + "  if (a && a.p1 && a.p2 && STAGE.telemetry && (t - _lastTelemT >= 0.5 || _lastTelemT < 0)) {\n"
+        + "    _lastTelemT = t;\n"
+        + "    const p1 = a.p1, p2 = a.p2;\n"
+        + "    STAGE.telemetry({\n"
+        + "      bout: +(a.bout || 1),\n"
+        + "      roundTime: +(a.roundTime || 0),\n"
+        + "      winner: +(a.winner || 0),\n"
+        + "      p1Wins: +(p1.wins || 0),\n"
+        + "      p2Wins: +(p2.wins || 0),\n"
+        + "      p1Hp: +(p1.hp || 0),\n"
+        + "      p2Hp: +(p2.hp || 0),\n"
+        + "      p1Energy: +(p1.energy || 0),\n"
+        + "      p2Energy: +(p2.energy || 0),\n"
+        + "      p1Hits: +(p1.hits || 0),\n"
+        + "      p2Hits: +(p2.hits || 0),\n"
+        + "      p1Blocks: +(p1.blocks || 0),\n"
+        + "      p2Blocks: +(p2.blocks || 0),\n"
+        + "      p1Whiffs: +(p1.whiffs || 0),\n"
+        + "      p2Whiffs: +(p2.whiffs || 0),\n"
+        + "      p1Action: '' + (p1.action || 'idle'),\n"
+        + "      p2Action: '' + (p2.action || 'idle')\n"
+        + "    });\n"
+        + "  }\n"
+        + "};\n"
     )
 
 
@@ -447,6 +480,7 @@ def arena_user_prompt(
     note: str = "",
     mem_note: str = "",
     camera_note: str = "",
+    stats_note: str = "",
 ) -> str:
     """`engine` / `fighter1` / `fighter2` / `visual` / `shader` 各モジュール編集用プロンプト。"""
     theme = piece.get("theme") or "AI Coding Battle Arena"
@@ -517,6 +551,8 @@ def arena_user_prompt(
         )
         parts.append(f"CURRENT shader.js ({len(shd.splitlines())} lines):\n" + shd)
 
+    if stats_note:
+        parts.append(stats_note)
     if reviewer_pick:
         parts.append("REVIEWER REQUEST:\n" + reviewer_pick)
     if note:
@@ -532,3 +568,119 @@ def arena_user_prompt(
         f"Output EDIT: (unified @@ hunks) or CODE: for {target}.js ONLY."
     )
     return "\n\n".join(parts)
+
+
+# ---- Step 2: Chrome 実戦戦績テレメトリ読み込み＆フィードバック生成 -------------------------------
+
+ARENA_STATS_MAX_AGE_S = 600.0
+
+
+def read_arena_stats(work, max_age_s: float = ARENA_STATS_MAX_AGE_S) -> dict | None:
+    """<work>/browser_src/arena_stats.json から最新の実戦戦績を読む。古すぎる/壊れていれば None。"""
+    p = Path(work) / "browser_src" / "arena_stats.json"
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(raw, dict):
+        return None
+    ts = raw.get("ts")
+    if isinstance(ts, (int, float)) and max_age_s > 0:
+        if time.time() - float(ts) > max_age_s:
+            return None
+    return raw
+
+
+def format_arena_stats_for_prompt(stats: dict | None, target: str) -> str:
+    """実戦戦績を、担当モジュール（fighter1 / fighter2 / engine）向けの的確なフィードバック文に変換する。"""
+    if not isinstance(stats, dict) or not stats:
+        return ""
+    bout = int(stats.get("bout") or 1)
+    rt = float(stats.get("roundTime") or 0.0)
+    w1 = int(stats.get("p1Wins") or 0)
+    w2 = int(stats.get("p2Wins") or 0)
+    hp1 = float(stats.get("p1Hp") or 0.0)
+    hp2 = float(stats.get("p2Hp") or 0.0)
+    en1 = float(stats.get("p1Energy") or 0.0)
+    en2 = float(stats.get("p2Energy") or 0.0)
+    h1 = int(stats.get("p1Hits") or 0)
+    h2 = int(stats.get("p2Hits") or 0)
+    b1 = int(stats.get("p1Blocks") or 0)
+    b2 = int(stats.get("p2Blocks") or 0)
+    wh1 = int(stats.get("p1Whiffs") or 0)
+    wh2 = int(stats.get("p2Whiffs") or 0)
+    total_w = w1 + w2
+
+    summary = (
+        f"LIVE MATCH TELEMETRY (from Chrome): Bout #{bout} (t={rt:.1f}s)\n"
+        f"- Score: Red(P1) {w1} wins vs Blue(P2) {w2} wins\n"
+        f"- Current HP / Energy: Red({hp1:.0f} HP, {en1:.0f} EN) vs Blue({hp2:.0f} HP, {en2:.0f} EN)"
+    )
+    if h1 or h2 or b1 or b2 or wh1 or wh2:
+        summary += f"\n- Combat stats: Red(hits={h1}, blocks={b1}, whiffs={wh1}) vs Blue(hits={h2}, blocks={b2}, whiffs={wh2})"
+
+    if target == "fighter1":
+        if total_w > 0 and w1 < w2:
+            summary += (
+                f"\n- COACHING ALERT (RED IS LOSING {w1}-{w2}): Blue is outplaying you! "
+                "Diagnose why you are losing (spacing, energy starvation, whiffing, or failing to guard/counter) "
+                "and upgrade `thinkP1` with a sharper counter-strategy to turn the match around!"
+            )
+        elif total_w > 0 and w1 > w2:
+            summary += (
+                f"\n- COACHING NOTE (RED LEADS {w1}-{w2}): You are ahead, but Blue will adapt next turn. "
+                "Close any exploitable pattern in `thinkP1` and keep pressing your advantage."
+            )
+        elif total_w == 0 and rt >= 12.0:
+            summary += (
+                "\n- COACHING NOTE (STALEMATE 0-0): No KO yet — tighten aggression, spacing, and finishing combos in `thinkP1`!"
+            )
+        return summary
+
+    if target == "fighter2":
+        if total_w > 0 and w2 < w1:
+            summary += (
+                f"\n- COACHING ALERT (BLUE IS LOSING {w2}-{w1}): Red is outplaying you! "
+                "Diagnose why Red is beating you (range control, timing, guard breaks, or energy economy) "
+                "and upgrade `thinkP2` with a decisive counter-strategy to take the lead!"
+            )
+        elif total_w > 0 and w2 > w1:
+            summary += (
+                f"\n- COACHING NOTE (BLUE LEADS {w2}-{w1}): You are ahead, but Red will counter-pick next turn. "
+                "Harden `thinkP2` against aggressive rushes and baiting traps."
+            )
+        elif total_w == 0 and rt >= 12.0:
+            summary += (
+                "\n- COACHING NOTE (STALEMATE 0-0): No KO yet — make `thinkP2` decisively engage and punish openings!"
+            )
+        return summary
+
+    if target == "engine":
+        if total_w == 0 and rt >= 15.0:
+            summary += (
+                "\n- ENGINE BALANCE DIAGNOSTIC: 0-0 after 15s+ with no KOs! "
+                "Ensure `stepArena` actually resolves attacks, deals HP damage, tracks wins/hits/blocks/whiffs, "
+                "and triggers KO/timeout resets so real winners emerge."
+            )
+        elif total_w >= 4 and (w1 == 0 or w2 == 0):
+            summary += (
+                f"\n- ENGINE BALANCE DIAGNOSTIC: One-sided score ({w1}-{w2}). "
+                "Check `stepArena` for symmetric fairness (no P1/P2 update-order bias) and counterplay options."
+            )
+        return summary
+
+    return summary
+
+
+def format_arena_stats_for_banter(stats: dict | None) -> str:
+    """漫才実況・Quark 256K 記憶向けの短い 1 行戦績速報を返す。"""
+    if not isinstance(stats, dict) or not stats:
+        return ""
+    bout = int(stats.get("bout") or 1)
+    w1 = int(stats.get("p1Wins") or 0)
+    w2 = int(stats.get("p2Wins") or 0)
+    hp1 = int(round(float(stats.get("p1Hp") or 0.0)))
+    hp2 = int(round(float(stats.get("p2Hp") or 0.0)))
+    leader = "TIE" if w1 == w2 else ("Red(Mac) LEADS" if w1 > w2 else "Blue(PC) LEADS")
+    return f"ARENA LIVE SCORE (Bout #{bout}): Red(Mac) {w1} - {w2} Blue(PC) [{leader}] | HP {hp1} vs {hp2}"
+
