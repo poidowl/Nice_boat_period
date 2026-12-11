@@ -325,6 +325,7 @@ MODULE_GOOD = "coop_module.good.js"
 MODULE_TRIAL = "coop_module.trial"
 MODULE_BAD = "coop_module.bad"
 MODULE_STATUS = "module_status.json"
+ARENA_STATS = "arena_stats.json"
 MODULE_HANG_S = 2.5     # no frame for this long while a new module is on trial = hang -> rebuild Chrome
 MODULE_TRIAL_S = 3.0    # frames kept coming this long after a new module = it is good
 
@@ -374,6 +375,15 @@ def mark_bad(browser_dir: Path, sig: str) -> None:
 def write_module_status(browser_dir: Path, status: dict) -> None:
     try:
         write_text_atomic(browser_dir / MODULE_STATUS, json.dumps(status, ensure_ascii=True, separators=(",", ":")))
+    except OSError:
+        pass
+
+
+def write_arena_stats(browser_dir: Path, stats: dict) -> None:
+    try:
+        payload = dict(stats)
+        payload["ts"] = int(time.time())
+        write_text_atomic(browser_dir / ARENA_STATS, json.dumps(payload, ensure_ascii=True, separators=(",", ":")))
     except OSError:
         pass
 
@@ -1410,6 +1420,7 @@ def run_helper(args: argparse.Namespace) -> int:
         last_status_poll = 0.0
         last_status: dict[str, Any] | None = None
         last_status_t = 0.0
+        last_telemetry: dict[str, Any] | None = None
 
         while not stop_event.is_set():
             if cproc.poll() is not None:
@@ -1525,11 +1536,12 @@ def run_helper(args: argparse.Namespace) -> int:
                 last_status_poll = now_mono
                 try:
                     res = cdp.call("Runtime.evaluate",
-                                   {"expression": "({s: window.__coopStatus, a: window.__coopActive()})",
+                                   {"expression": "({s: window.__coopStatus, a: window.__coopActive(), t: window.__coopTelemetry})",
                                     "returnByValue": True},
                                    session_id=session_id, timeout=2.0)
                     both = res.get("result", {}).get("value") or {}
                     val = both.get("s") if isinstance(both, dict) else None
+                    telem = both.get("t") if isinstance(both, dict) else None
                     module_active[0] = bool(isinstance(both, dict) and both.get("a"))
                     if isinstance(val, dict):
                         last_status_t = now_mono
@@ -1539,6 +1551,9 @@ def run_helper(args: argparse.Namespace) -> int:
                         if val.get("error"):
                             st["error"] = str(val.get("error"))
                         write_module_status(browser_dir, st)
+                    if isinstance(telem, dict) and telem and telem != last_telemetry:
+                        last_telemetry = telem
+                        write_arena_stats(browser_dir, telem)
                 except TimeoutError:
                     if trial:
                         mark_bad(browser_dir, trial["sig"])

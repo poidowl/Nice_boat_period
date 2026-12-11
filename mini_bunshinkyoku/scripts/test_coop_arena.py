@@ -28,7 +28,9 @@ class CoopArenaUnitTest(unittest.TestCase):
         )
         chk = cc.check(bundled)
         self.assertFalse(chk.repaired)
-        self.assertIn("STAGE.onFrame(", chk.body)
+        self.assertIn("STAGE.canvas2d()", chk.body)
+        self.assertIn("return function update(t, dt)", chk.body)
+        self.assertIn("STAGE.telemetry(", chk.body)
         self.assertIn("stepArena(STATE, STAGE, t, stepDt, _safeP1, _safeP2)", chk.body)
         self.assertIn("renderVisual(STATE, ctx, STAGE, t, stepDt)", chk.body)
 
@@ -140,7 +142,7 @@ class CoopArenaUnitTest(unittest.TestCase):
         self.assertIn("BLUE_SECRET", p2_prompt)
         self.assertNotIn("RED_SECRET", p2_prompt)
 
-    def test_nodejs_runtime_execution_of_bundled_arena(self):
+    def test_nodejs_runtime_execution_and_telemetry(self):
         if not shutil.which("node"):
             self.skipTest("node not installed")
         bundled = ca.bundle_arena(
@@ -150,32 +152,83 @@ class CoopArenaUnitTest(unittest.TestCase):
             ca.STARTER_VISUAL,
             ca.STARTER_SHADER,
         )
+        # 実 index.html と同じ new Function("THREE", "scene", "camera", "Math", "document", "STAGE", src) で実行
         harness = (
-            "const STATE = {};\n"
             "const ctx = {\n"
             "  fillStyle: '', strokeStyle: '', lineWidth: 1,\n"
             "  fillRect(){}, clearRect(){}, beginPath(){}, moveTo(){}, lineTo(){},\n"
             "  arc(){}, ellipse(){}, stroke(){}, fill(){}, save(){}, restore(){}, translate(){}, rotate(){}\n"
             "};\n"
-            "let _cb = null;\n"
+            "let lastTelem = null;\n"
             "const STAGE = {\n"
-            "  w: 640, h: 360,\n"
+            "  W: 640, H: 360,\n"
+            "  canvas2d(){ return { ctx: ctx, W: 640, H: 360 }; },\n"
             "  hex(n){ return '#' + n.toString(16).padStart(6, '0'); },\n"
             "  rgba(n, a){ return 'rgba(0,0,0,' + a + ')'; },\n"
             "  shader(){},\n"
-            "  onFrame(fn){ _cb = fn; }\n"
+            "  pulse(){},\n"
+            "  telemetry(o){ lastTelem = o; }\n"
             "};\n"
-            + bundled
-            + "\n"
-            "for (let i = 0; i < 180; i++) { _cb(i / 60, 1 / 60); }\n"
-            "if (!STATE.arena || !STATE.arena.p1 || !STATE.arena.p2) process.exit(2);\n"
-            "console.log(JSON.stringify({ x1: Math.round(STATE.arena.p1.x), x2: Math.round(STATE.arena.p2.x), dist: Math.round(Math.abs(STATE.arena.p2.x - STATE.arena.p1.x)) }));\n"
+            "const fn = new Function('THREE', 'scene', 'camera', 'Math', 'document', 'STAGE', "
+            + json.dumps(bundled)
+            + ");\n"
+            "const upd = fn({}, {}, {}, Math, {}, STAGE);\n"
+            "if (typeof upd !== 'function') process.exit(2);\n"
+            "for (let i = 0; i < 180; i++) { upd(i / 60, 1 / 60); }\n"
+            "if (!lastTelem) process.exit(3);\n"
+            "console.log(JSON.stringify(lastTelem));\n"
         )
         proc = subprocess.run(["node", "-e", harness], capture_output=True, text=True, timeout=10)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         out = json.loads(proc.stdout.strip())
-        # 初期距離は約 230px、両AIが歩み寄って 90px 付近まで縮まっているはず
-        self.assertLess(out["dist"], 120)
+        self.assertEqual(out["bout"], 1)
+        self.assertGreater(out["roundTime"], 2.0)
+        self.assertEqual(out["p1Hp"], 100)
+        self.assertEqual(out["p2Hp"], 100)
+
+    def test_live_stats_read_and_losing_fighter_coaching(self):
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            bdir = work / "browser_src"
+            bdir.mkdir(parents=True, exist_ok=True)
+            import time as _time
+            (bdir / "arena_stats.json").write_text(
+                json.dumps({
+                    "bout": 6,
+                    "roundTime": 18.4,
+                    "p1Wins": 1,
+                    "p2Wins": 4,
+                    "p1Hp": 32,
+                    "p2Hp": 85,
+                    "p1Energy": 14,
+                    "p2Energy": 66,
+                    "p1Hits": 5,
+                    "p2Hits": 14,
+                    "p1Blocks": 1,
+                    "p2Blocks": 6,
+                    "p1Whiffs": 9,
+                    "p2Whiffs": 2,
+                    "ts": int(_time.time()),
+                }),
+                encoding="utf-8",
+            )
+            st = ca.read_arena_stats(work)
+            self.assertIsNotNone(st)
+            p1_note = ca.format_arena_stats_for_prompt(st, "fighter1")
+            self.assertIn("COACHING ALERT (RED IS LOSING 1-4)", p1_note)
+            self.assertIn("hits=5", p1_note)
+            p2_note = ca.format_arena_stats_for_prompt(st, "fighter2")
+            self.assertIn("COACHING NOTE (BLUE LEADS 4-1)", p2_note)
+            banter = ca.format_arena_stats_for_banter(st)
+            self.assertIn("Red(Mac) 1 - 4 Blue(PC)", banter)
+            self.assertIn("Blue(PC) LEADS", banter)
+
+            # 0-0 停滞時は engine へバランス診断が出る
+            stale_note = ca.format_arena_stats_for_prompt(
+                {"bout": 1, "roundTime": 20.0, "p1Wins": 0, "p2Wins": 0, "p1Hp": 100, "p2Hp": 100},
+                "engine",
+            )
+            self.assertIn("ENGINE BALANCE DIAGNOSTIC", stale_note)
 
     def test_special_json_arena_init_archive_and_carryover(self):
         with tempfile.TemporaryDirectory() as td:

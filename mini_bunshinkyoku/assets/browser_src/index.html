@@ -421,6 +421,7 @@
   var GOOD_FRAMES = 120;
   var lastSpec = null;
   window.__coopStatus = { sig: "", state: "none", reason: "" };
+  window.__coopTelemetry = null;
 
   function disposeTree(obj) {
     obj.traverse(function (o) {
@@ -614,6 +615,24 @@
           (typeof c === "number" && Number.isFinite(c)) ? c : 0.0,
           (typeof d === "number" && Number.isFinite(d)) ? d : 0.0
         );
+      },
+      telemetry: function (obj) {
+        if (!obj || typeof obj !== "object") return;
+        var out = {};
+        var keys = Object.keys(obj);
+        var lim = keys.length < 24 ? keys.length : 24;
+        for (var i = 0; i < lim; i++) {
+          var k = String(keys[i]).slice(0, 32);
+          var v = obj[keys[i]];
+          if (typeof v === "number" && Number.isFinite(v)) {
+            out[k] = Math.round(v * 100) / 100;
+          } else if (typeof v === "string") {
+            out[k] = v.slice(0, 48);
+          } else if (typeof v === "boolean") {
+            out[k] = v;
+          }
+        }
+        window.__coopTelemetry = out;
       }
     });
     return { st: st, api: api };
@@ -674,6 +693,7 @@
     try { disposeTree(mod.root); } catch (e) {}
     try { disposeStage(mod.stage); } catch (e2) {}
     mod = null;
+    window.__coopTelemetry = null;
   }
   function runModule(src, sig) {
     if (!SAFE_THREE) { SAFE_THREE = frozenCopy(THREE); SAFE_MATH = frozenCopy(Math); }
