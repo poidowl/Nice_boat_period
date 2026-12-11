@@ -189,6 +189,12 @@ class TestCoopSplit(unittest.TestCase):
             hot_diag = cs.analyze_live_frame(work)
             self.assertIn("CENTER HOTSPOT GLARE DETECTED", hot_diag)
 
+            # Paint a flat orange washout frame
+            orange_slot = bytes([230, 120, 28]) * (w * h)
+            (bdir / "frame.bin").write_bytes(hdr + orange_slot + orange_slot)
+            orange_diag = cs.analyze_live_frame(work)
+            self.assertIn("HEAVY COLOR WASHOUT DETECTED", orange_diag)
+
             # 5. Lap 2+ archive carryover automatically scrubs old constant-glow shader.js
             adir = work / "coop_build" / "archive"
             adir.mkdir(parents=True)
