@@ -613,6 +613,19 @@ fn rust_nukumi_env_allows() -> bool {
     }
 }
 
+fn nukumi_mood_for(state: AirState, mood: ActingMood) -> rust_nukumi::NukumiMood {
+    if state == AirState::Beep || mood == ActingMood::RageBeep {
+        rust_nukumi::NukumiMood::Trouble
+    } else {
+        match mood {
+            ActingMood::HypeJump => rust_nukumi::NukumiMood::Smile,
+            ActingMood::ColdData => rust_nukumi::NukumiMood::Focus,
+            ActingMood::SleepySink => rust_nukumi::NukumiMood::Sleepy,
+            ActingMood::Calm | ActingMood::RageBeep => rust_nukumi::NukumiMood::Calm,
+        }
+    }
+}
+
 /// Test helper: the PC's anchor x as the last frame drew it (camera-relative mark).
 #[cfg(test)]
 pub(crate) fn pc_anchor(world: &StageWorld) -> (i32, i32) {
@@ -906,6 +919,7 @@ impl StageWorld {
                     level: if is_mc { mouth_open } else { 0.0 },
                     spans,
                     t_ms,
+                    mood: nukumi_mood_for(state, cue.mood),
                 };
                 rn.step_and_draw(buf, rust_nukumi::BOX_X, rust_nukumi::BOX_Y, frame_idx, &lip);
             }
@@ -1206,6 +1220,7 @@ impl StageWorld {
                     level: if is_mc { mouth_open } else { 0.0 },
                     spans,
                     t_ms,
+                    mood: nukumi_mood_for(state, cue.mood),
                 };
                 self.mc_popup.tick(is_mc, t_ms, frame_idx);
                 // Keep lip-sync running even while she is off-screen.
