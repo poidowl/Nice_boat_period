@@ -193,144 +193,93 @@ MARTIAL_STARTER_LOGIC = """function stepLogic(STATE, t, dt) {
   const w2 = STATE.w2;
   const cx = STATE.cx;
   const cy = STATE.cy;
-  if (STATE.phase === 'shikiri') {
-    w1.x += (cx - 64 - w1.x) * Math.min(1, dt * 6);
-    w2.x += (cx + 64 - w2.x) * Math.min(1, dt * 6);
-    w1.lean = 0.08 * Math.sin(t * 5);
-    w2.lean = -0.08 * Math.sin(t * 5 + 1);
-    w1.arm = 0.35 + 0.15 * Math.sin(t * 6);
-    w2.arm = 0.35 + 0.15 * Math.cos(t * 6);
-    w1.stance = Math.sin(t * 4) * 0.4;
-    w2.stance = Math.cos(t * 4) * 0.4;
-    if (STATE.timer > 1.5) { STATE.phase = 'tachi'; STATE.timer = 0; }
-  } else if (STATE.phase === 'tachi') {
-    w1.x += 95 * dt; w2.x -= 95 * dt;
-    w1.lean = 0.25; w2.lean = -0.25;
-    w1.arm = 0.9; w2.arm = 0.9;
-    if (w2.x - w1.x <= 56) {
-      STATE.phase = 'tsuppari'; STATE.timer = 0;
-      STATE.cameraShake = 0.85;
-      STATE.events.push({ type: 'impact', x: (w1.x + w2.x) * 0.5, y: cy - 42, power: 1.0 });
+  if (STATE.phase === 'shikiri' || STATE.phase === 'ready') {
+    STATE.phase = 'ready';
+    w1.x += (cx - 78 - w1.x) * Math.min(1, dt * 5);
+    w2.x += (cx + 78 - w2.x) * Math.min(1, dt * 5);
+    w1.lean = 0.06 * Math.sin(t * 4);
+    w2.lean = -0.06 * Math.sin(t * 4 + 1);
+    w1.arm = 0.3 + 0.15 * Math.sin(t * 5);
+    w2.arm = 0.3 + 0.15 * Math.cos(t * 5);
+    w1.stance = Math.sin(t * 3.5) * 0.4;
+    w2.stance = Math.cos(t * 3.5) * 0.4;
+    if (STATE.timer > 1.2) { STATE.phase = 'clash'; STATE.timer = 0; }
+  } else if (STATE.phase === 'clash') {
+    const gap = 82 + Math.sin(t * 3.6 + STATE.bout) * 28;
+    const mid = cx + Math.sin(t * 2.1) * 34;
+    w1.x += (mid - gap * 0.5 - w1.x) * Math.min(1, dt * 6);
+    w2.x += (mid + gap * 0.5 - w2.x) * Math.min(1, dt * 6);
+    w1.arm = 0.45 + 0.55 * Math.sin(t * 9);
+    w2.arm = 0.45 + 0.55 * Math.cos(t * 9);
+    w1.stance = Math.sin(t * 7) * 0.8;
+    w2.stance = Math.cos(t * 7) * 0.8;
+    w1.lean = 0.16 * Math.sin(t * 5);
+    w2.lean = -0.16 * Math.cos(t * 5);
+    if (Math.random() < dt * 2.8) {
+      STATE.events.push({ type: 'hit', x: (w1.x + w2.x) * 0.5, y: cy - 48, power: 0.75 });
     }
-  } else if (STATE.phase === 'tsuppari') {
-    const sway = Math.sin(t * 4.2 + STATE.bout) * 48;
-    w1.x = Math.max(cx - 105, Math.min(cx + 45, w1.x + sway * dt));
-    w2.x = Math.max(cx - 45, Math.min(cx + 105, w1.x + 56 + Math.sin(t * 7) * 14));
-    w1.arm = 0.5 + 0.5 * Math.sin(t * 11);
-    w2.arm = 0.5 + 0.5 * Math.cos(t * 11);
-    w1.stance = Math.sin(t * 8) * 0.8;
-    w2.stance = Math.cos(t * 8) * 0.8;
-    w1.lean = 0.18 * Math.sin(t * 5);
-    w2.lean = -0.18 * Math.cos(t * 5);
-    if (Math.random() < dt * 3.5) {
-      STATE.events.push({ type: 'slap', x: (w1.x + w2.x) * 0.5, y: cy - 46, power: 0.7 });
-    }
-    if (STATE.timer > 5.2) {
+    if (STATE.timer > 4.8) {
       STATE.winner = (STATE.bout % 2 === 1) ? 1 : 2;
       if (STATE.winner === 1) { w1.wins += 1; } else { w2.wins += 1; }
       STATE.phase = 'finish'; STATE.timer = 0;
-      STATE.cameraShake = 1.0; STATE.flash = 0.6;
-      STATE.events.push({ type: 'win', x: cx, y: cy - 44, power: 1.2 });
+      STATE.cameraShake = 0.9; STATE.flash = 0.5;
+      STATE.events.push({ type: 'win', x: cx, y: cy - 48, power: 1.1 });
     }
   } else {
-    w1.lean = STATE.winner === 2 ? -0.45 : 0.05;
-    w2.lean = STATE.winner === 1 ? 0.45 : -0.05;
-    if (STATE.timer > 2.0) {
-      STATE.phase = 'shikiri'; STATE.timer = 0; STATE.bout += 1; STATE.winner = 0;
+    w1.lean = STATE.winner === 2 ? -0.4 : 0.05;
+    w2.lean = STATE.winner === 1 ? 0.4 : -0.05;
+    if (STATE.timer > 1.8) {
+      STATE.phase = 'ready'; STATE.timer = 0; STATE.bout += 1; STATE.winner = 0;
     }
   }
 }"""
 
-MARTIAL_STARTER_VISUAL = """const _visParts = [];
-function _spawnPart(x, y, vx, vy, col, r, life) {
-  if (_visParts.length < 180) {
-    _visParts.push({ x: x, y: y, vx: vx, vy: vy, col: col, r: r, life: life, ml: life });
-  }
-}
-function _drawArm(ctx, STAGE, sx, sy, f, reach, lift, col, shade) {
-  const ex = sx + f * (14 + reach * 8);
-  const ey = sy + 8 - lift * 10;
-  const hx = ex + f * (13 + reach * 9);
-  const hy = ey - 4 - lift * 12;
+MARTIAL_STARTER_VISUAL = """function _drawArm(ctx, STAGE, sx, sy, f, reach, lift, col) {
+  const ex = sx + f * (13 + reach * 8);
+  const ey = sy + 7 - lift * 9;
+  const hx = ex + f * (13 + reach * 8);
+  const hy = ey - 4 - lift * 10;
   ctx.lineCap = 'round';
-  ctx.strokeStyle = STAGE.hex(shade); ctx.lineWidth = 6;
-  ctx.beginPath(); ctx.moveTo(sx, sy); ctx.lineTo(ex, ey); ctx.lineTo(hx, hy); ctx.stroke();
   ctx.strokeStyle = STAGE.hex(col); ctx.lineWidth = 4;
   ctx.beginPath(); ctx.moveTo(sx, sy); ctx.lineTo(ex, ey); ctx.lineTo(hx, hy); ctx.stroke();
-  ctx.fillStyle = STAGE.hex(col);
-  ctx.beginPath(); ctx.arc(hx, hy, 4, 0, Math.PI * 2); ctx.fill();
 }
-function _drawFighter(ctx, STAGE, w, outfitCol, accentCol) {
+function _drawMannequin(ctx, STAGE, w, col) {
   const f = w.facing;
   ctx.save();
   ctx.translate(w.x, w.y);
   ctx.rotate(w.lean);
-  ctx.fillStyle = STAGE.rgba(0x000000, 0.35);
-  ctx.beginPath(); ctx.ellipse(0, 4, 24, 7, 0, 0, Math.PI * 2); ctx.fill();
-  // Far arm (behind torso)
-  _drawArm(ctx, STAGE, f * 6, -54, f, w.arm * 0.7, 0.4 + w.arm * 0.4, 0xe8b993, 0xb88662);
-  // Legs with knee bend
-  const k1 = w.stance * 10;
-  ctx.strokeStyle = STAGE.hex(outfitCol); ctx.lineWidth = 7; ctx.lineCap = 'round';
-  ctx.beginPath(); ctx.moveTo(-6, -24); ctx.lineTo(-10 - k1 * 0.4, -12); ctx.lineTo(-12 - k1 * 0.6, 0); ctx.stroke();
-  ctx.beginPath(); ctx.moveTo(6, -24); ctx.lineTo(10 + k1 * 0.5, -12); ctx.lineTo(14 + k1 * 0.8, 0); ctx.stroke();
-  // Torso & head
-  ctx.fillStyle = STAGE.hex(outfitCol);
-  ctx.beginPath(); ctx.ellipse(0, -44, 15, 22, 0, 0, Math.PI * 2); ctx.fill();
-  ctx.fillStyle = STAGE.hex(accentCol);
-  ctx.fillRect(-15, -30, 30, 6);
-  ctx.fillStyle = STAGE.hex(0xf2c29b);
-  ctx.beginPath(); ctx.arc(0, -74, 11, 0, Math.PI * 2); ctx.fill();
-  // Near arm (in front of torso)
-  _drawArm(ctx, STAGE, -f * 6, -52, f, 0.2 + w.arm * 0.9, 0.2 + w.arm * 0.7, 0xf2c29b, 0xc9966f);
+  _drawArm(ctx, STAGE, f * 5, -52, f, w.arm * 0.7, 0.35 + w.arm * 0.4, 0x9aa4b8);
+  const k = w.stance * 10;
+  ctx.strokeStyle = STAGE.hex(col); ctx.lineWidth = 5; ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.moveTo(-5, -24); ctx.lineTo(-9 - k * 0.4, -12); ctx.lineTo(-11 - k * 0.6, 0); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(5, -24); ctx.lineTo(9 + k * 0.5, -12); ctx.lineTo(13 + k * 0.8, 0); ctx.stroke();
+  ctx.fillStyle = STAGE.hex(col);
+  ctx.beginPath(); ctx.ellipse(0, -42, 12, 20, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(0, -70, 9, 0, Math.PI * 2); ctx.fill();
+  _drawArm(ctx, STAGE, -f * 5, -50, f, 0.2 + w.arm * 0.85, 0.2 + w.arm * 0.65, col);
   ctx.restore();
 }
 function renderVisual(STATE, ctx, STAGE, t, dt) {
-  STAGE.clear(0x101320);
-  const shx = STATE.cameraShake > 0 ? (Math.random() - 0.5) * 7 * STATE.cameraShake : 0;
-  const shy = STATE.cameraShake > 0 ? (Math.random() - 0.5) * 5 * STATE.cameraShake : 0;
-  ctx.save();
-  ctx.translate(shx, shy);
-  const cx = STATE.cx;
+  STAGE.clear(0x121622);
   const cy = STATE.cy;
-  ctx.fillStyle = STAGE.hex(0x2a2438);
-  ctx.beginPath(); ctx.ellipse(cx, cy + 8, STATE.ringR + 12, 46, 0, 0, Math.PI * 2); ctx.fill();
-  ctx.strokeStyle = STAGE.hex(0xffc940); ctx.lineWidth = 3;
-  ctx.beginPath(); ctx.ellipse(cx, cy + 8, STATE.ringR + 8, 42, 0, 0, Math.PI * 2); ctx.stroke();
-  _drawFighter(ctx, STAGE, STATE.w1, 0xe84a3c, 0xffd24c);
-  _drawFighter(ctx, STAGE, STATE.w2, 0x2b7de9, 0x40f5b8);
-  for (let i = 0; i < STATE.events.length; i++) {
-    const ev = STATE.events[i];
-    const col = ev.type === 'win' ? 0xffd24c : 0x70f5ff;
-    const cnt = ev.type === 'win' ? 18 : 9;
-    for (let k = 0; k < cnt; k++) {
-      const a = Math.random() * Math.PI * 2;
-      const spd = 30 + Math.random() * 75;
-      _spawnPart(ev.x, ev.y, Math.cos(a) * spd, Math.sin(a) * spd - 30, col, 2.6, 0.65);
-    }
-  }
-  for (let i = _visParts.length - 1; i >= 0; i--) {
-    const p = _visParts[i];
-    p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 110 * dt; p.life -= dt;
-    if (p.life <= 0) { _visParts.splice(i, 1); continue; }
-    ctx.fillStyle = STAGE.rgba(p.col, Math.max(0, p.life / p.ml));
-    ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2); ctx.fill();
-  }
-  ctx.restore();
+  ctx.strokeStyle = STAGE.rgba(0xffffff, 0.22); ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(24, cy + 6); ctx.lineTo(STAGE.W - 24, cy + 6); ctx.stroke();
+  _drawMannequin(ctx, STAGE, STATE.w1, 0xd8dce8);
+  _drawMannequin(ctx, STAGE, STATE.w2, 0xa8b6cc);
 }"""
 
 MARTIAL_LOGIC_HINTS = (
-    "deepen authentic combat rhythm, footwork, feints, dodges, and signature strikes/kicks for this martial art in stepLogic",
-    "add realistic exchanges: parries, counters, stamina/balance shifts, and dramatic signature finishes in stepLogic",
-    "enrich multi-phase choreography: opening stance/ritual, dynamic combos, knockbacks, and bout celebration in stepLogic",
+    "COMPLETELY REPLACE the minimal skeleton motion with authentic choreography, spacing, footwork, feints, aerial/weapon/throw/strike phases unique to THIS martial art in stepLogic",
+    "add realistic exchanges: parries, counters, stamina/balance shifts, and dramatic signature finishes unique to THIS martial art in stepLogic",
+    "enrich multi-phase choreography: cultural opening stance/ritual, dynamic combos, knockbacks, and bout celebration in stepLogic",
     "add responsive spacing, combo timing, camera shake triggers, and rich STATE.events impact bursts in stepLogic",
 )
 
 MARTIAL_VISUAL_HINTS = (
-    "upgrade both fighters' authentic attire, silhouettes, articulated two-segment arms/elbows/legs, and expressive poses (both near and far limbs clearly visible)",
-    "transform the arena into an iconic cultural venue for this martial art: architecture, floor/mat/ring details, lighting, and props",
-    "add rich atmosphere: musicians/referee/spectator silhouettes, motion trails on strikes/kicks, dust/sparks, and cultural color palette",
-    "polish foreground/background depth, shadows, dramatic rim lighting, and celebratory score/round indicators",
+    "COMPLETELY REPLACE the plain floor line and gray mannequins with an unmistakable cultural venue (square tatami, roped ring, palace piste, cliff dojo, mountain temple, etc.), authentic attire colors, weapons/props, and articulated limbs for THIS martial art — NEVER draw a generic circular yellow ring or red/blue blobs!",
+    "upgrade both fighters' authentic attire, weapons/gloves/belts/masks, expressive articulated arms/elbows/legs, and bold cultural color palette",
+    "add rich atmosphere: iconic architecture, crowd/musicians/referee silhouettes, dramatic motion trails on strikes/kicks, dust/sparks, and layered background depth",
+    "polish foreground/background lighting contrast, shadows, dramatic rim light, and culturally authentic score/round indicators",
 )
 
 STARTER_SHADER = """STAGE.shader(
