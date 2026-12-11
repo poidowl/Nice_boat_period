@@ -96,12 +96,17 @@ pub fn eased(progress: f32, rising: bool) -> f32 {
     }
 }
 
+/// Subpixel horizontal origin of the MC box for a given visual 0..1 (0 = hidden beyond right edge, 1 = parked).
+pub fn mc_box_x_f32(visual: f32) -> f32 {
+    let (park_x, _) = mc_park();
+    let hid = mc_hidden_x();
+    hid as f32 + (park_x - hid) as f32 * visual.clamp(0.0, 1.0)
+}
+
 /// Box top-left for a given visual 0..1 (0 = hidden beyond the right edge, 1 = parked). y never changes.
 pub fn mc_box_at(visual: f32) -> (i32, i32) {
-    let (park_x, y) = mc_park();
-    let hid = mc_hidden_x();
-    let x = hid as f32 + (park_x - hid) as f32 * visual.clamp(0.0, 1.0);
-    (x.round() as i32, y)
+    let (_, y) = mc_park();
+    (mc_box_x_f32(visual).round() as i32, y)
 }
 
 /// Caption band top for a given MC box top (same 78 px gap as today).
