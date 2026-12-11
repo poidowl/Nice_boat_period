@@ -286,6 +286,12 @@ fn to_spoken_core(input: &str) -> String {
         .replace("OK", "おっけー")
         .replace("NG", "えぬじー")
         .replace("Rust", "らすと")
+        .replace("ERRORS", "えらー")
+        .replace("Errors", "えらー")
+        .replace("errors", "えらー")
+        .replace("ERROR", "えらー")
+        .replace("Error", "えらー")
+        .replace("error", "えらー")
         .replace('%', "ぱーせんと")
         .replace('％', "ぱーせんと")
         .replace('℃', "ど");
@@ -947,5 +953,11 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn error_reads_as_eraa_not_eroru() {
+        assert_eq!(to_spoken_hiragana("errorやで"), "えらーやで");
+        assert_eq!(to_spoken_hiragana("ErrorとERRORとerrors"), "えらーとえらーとえらー");
     }
 }

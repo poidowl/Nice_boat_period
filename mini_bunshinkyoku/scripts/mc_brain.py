@@ -57,6 +57,8 @@ _TECH_KANA: tuple[tuple[re.Pattern[str], str], ...] = tuple(
         ("function", "関数"),
         ("loop", "ループ"),
         ("code", "コード"),
+        ("errors", "エラー"),
+        ("error", "エラー"),
         ("bug", "バグ"),
         ("glitch", "グリッチ"),
         ("memory", "メモリ"),
