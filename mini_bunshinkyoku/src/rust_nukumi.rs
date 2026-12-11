@@ -13,8 +13,10 @@
 //! swaps the layer reference only; it adds no per-frame work. The look name is drawn over her
 //! hands as a subtitle caption from baked glyphs (`nukumi_outfit`).
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::kuda::MouthSpan;
@@ -22,6 +24,7 @@ use crate::nukumi_outfit::{self, NukumiPaths, OutfitCursor};
 use crate::stage::{HEIGHT, WIDTH};
 
 static WARDROBE_PATHS: Mutex<Option<NukumiPaths>> = Mutex::new(None);
+static NEXT_ASSET_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Air-loop paths for outfit rotation, persistence, and the name-label kill switch.
 /// Call once before `StageWorld::enable_rust_nukumi`.
@@ -111,8 +114,14 @@ pub struct Shape {
 }
 
 pub struct Assets {
+    id: u64,
     pub under: Layer,
     pub over: Layer,
+    under_premul: Vec<u8>,
+    over_premul: Vec<u8>,
+    base_premul: Vec<u8>,
+    base_mip2: Vec<u8>,
+    base_spans: Vec<(u16, u16)>,
     eyes: HashMap<String, Shape>,
     mouth: HashMap<String, Shape>,
 }
@@ -346,8 +355,74 @@ fn parse_parts(txt: &str) -> Option<(HashMap<String, Shape>, HashMap<String, Sha
     Some((eyes, mouth))
 }
 
+fn to_premul(rgba: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(rgba.len());
+    for px in rgba.chunks_exact(4) {
+        let a = px[3] as u32;
+        if a == 0 {
+            out.extend_from_slice(&[0, 0, 0, 0]);
+        } else if a == 255 {
+            out.extend_from_slice(px);
+        } else {
+            out.push(((px[0] as u32 * a + 127) / 255) as u8);
+            out.push(((px[1] as u32 * a + 127) / 255) as u8);
+            out.push(((px[2] as u32 * a + 127) / 255) as u8);
+            out.push(px[3]);
+        }
+    }
+    out
+}
+
+#[inline(always)]
+fn blend_premul_px(dst: &mut [u8], src: &[u8]) {
+    let sa = src[3] as u32;
+    if sa == 0 {
+        return;
+    }
+    if sa == 255 {
+        dst[0..4].copy_from_slice(&src[0..4]);
+        return;
+    }
+    let inv = 255 - sa;
+    for c in 0..4 {
+        dst[c] = (src[c] as u32 + (dst[c] as u32 * inv + 127) / 255).min(255) as u8;
+    }
+}
+
+fn downsample_mip2_rect(
+    full: &[u8],
+    fw: usize,
+    mip: &mut [u8],
+    mw: usize,
+    mx0: usize,
+    my0: usize,
+    mx1: usize,
+    my1: usize,
+) {
+    for my in my0..my1 {
+        let r0 = (my * 2) * fw * 4;
+        let r1 = (my * 2 + 1) * fw * 4;
+        let mr = my * mw * 4;
+        for mx in mx0..mx1 {
+            let c0 = mx * 2 * 4;
+            let c1 = c0 + 4;
+            let d = mr + mx * 4;
+            for ch in 0..4 {
+                let s = full[r0 + c0 + ch] as u32
+                    + full[r0 + c1 + ch] as u32
+                    + full[r1 + c0 + ch] as u32
+                    + full[r1 + c1 + ch] as u32;
+                mip[d + ch] = ((s + 2) >> 2) as u8;
+            }
+        }
+    }
+}
+
 fn parse_assets(layers: &str, parts: &str) -> Option<Assets> {
     let (under, over) = parse_layers(layers)?;
+    if under.w != over.w || under.h != over.h || under.w < 2 || under.h < 2 {
+        return None;
+    }
     let (eyes, mouth) = parse_parts(parts)?;
     for k in ["open", "half", "closed", "open_up", "half_up", "closed_up"] {
         eyes.get(k)?;
@@ -355,9 +430,35 @@ fn parse_assets(layers: &str, parts: &str) -> Option<Assets> {
     for k in MOUTH_KEYS {
         mouth.get(k)?;
     }
+    let under_premul = to_premul(&under.rgba);
+    let over_premul = to_premul(&over.rgba);
+    let mut base_premul = under_premul.clone();
+    for (d, s) in base_premul.chunks_exact_mut(4).zip(over_premul.chunks_exact(4)) {
+        blend_premul_px(d, s);
+    }
+    let (mw, mh) = (under.w / 2, under.h / 2);
+    let mut base_mip2 = vec![0u8; mw * mh * 4];
+    downsample_mip2_rect(&base_premul, under.w, &mut base_mip2, mw, 0, 0, mw, mh);
+    let base_spans = under
+        .spans
+        .iter()
+        .zip(&over.spans)
+        .map(|(&(u0, u1), &(v0, v1))| match (u0 < u1, v0 < v1) {
+            (true, true) => (u0.min(v0), u1.max(v1)),
+            (true, false) => (u0, u1),
+            (false, true) => (v0, v1),
+            (false, false) => (0, 0),
+        })
+        .collect();
     Some(Assets {
+        id: NEXT_ASSET_ID.fetch_add(1, Ordering::Relaxed),
         under,
         over,
+        under_premul,
+        over_premul,
+        base_premul,
+        base_mip2,
+        base_spans,
         eyes,
         mouth,
     })
@@ -752,124 +853,334 @@ fn render_mix(a: &Shape, b: &Shape, t: f32) -> Option<Patch> {
     Some(p)
 }
 
-fn blit_layer(buf: &mut [u8], layer: &Layer, ox: i32, oy: i32) {
-    for y in 0..layer.h {
-        let fy = oy + y as i32;
-        if fy < 0 || fy >= HEIGHT as i32 {
-            continue;
-        }
-        let (s0, s1) = layer.spans[y];
-        for x in s0 as usize..s1 as usize {
-            let fx = ox + x as i32;
-            if fx < 0 || fx >= WIDTH as i32 {
-                continue;
-            }
-            let s = (y * layer.w + x) * 4;
-            let a = layer.rgba[s + 3] as u32;
-            if a == 0 {
-                continue;
-            }
-            let d = ((fy as usize) * WIDTH + fx as usize) * 3;
-            if a == 255 {
-                buf[d..d + 3].copy_from_slice(&layer.rgba[s..s + 3]);
-            } else {
-                for c in 0..3 {
-                    let v = layer.rgba[s + c] as u32 * a + buf[d + c] as u32 * (255 - a);
-                    buf[d + c] = ((v + 127) / 255) as u8;
-                }
-            }
+struct FaceScratch {
+    assets_id: u64,
+    w: usize,
+    h: usize,
+    full: Vec<u8>,
+    mip2: Vec<u8>,
+    prev_dirty: (usize, usize, usize, usize),
+}
+
+impl FaceScratch {
+    const fn new() -> Self {
+        Self {
+            assets_id: 0,
+            w: 0,
+            h: 0,
+            full: Vec::new(),
+            mip2: Vec::new(),
+            prev_dirty: (0, 0, 0, 0),
         }
     }
 }
 
-fn blit_patch(buf: &mut [u8], p: &Patch, ox: i32, oy: i32) {
-    for y in 0..p.h {
-        let fy = oy + p.y0 + y as i32;
-        if fy < 0 || fy >= HEIGHT as i32 {
-            continue;
-        }
-        for x in 0..p.w {
-            let fx = ox + p.x0 + x as i32;
-            if fx < 0 || fx >= WIDTH as i32 {
-                continue;
-            }
-            let s = p.px[y * p.w + x];
-            if s[3] <= 0.002 {
-                continue;
-            }
-            let d = ((fy as usize) * WIDTH + fx as usize) * 3;
-            let k = 1.0 - s[3].min(1.0);
-            for c in 0..3 {
-                buf[d + c] = (s[c] + buf[d + c] as f32 * k).round().clamp(0.0, 255.0) as u8;
-            }
-        }
-    }
+thread_local! {
+    static FACE_SCRATCH: RefCell<FaceScratch> = const { RefCell::new(FaceScratch::new()) };
 }
 
+fn composite_face_into_scratch(sc: &mut FaceScratch, a: &Assets, patches: &[&Patch]) {
+    let (w, h) = (a.under.w, a.under.h);
+    if sc.assets_id != a.id || sc.w != w || sc.h != h {
+        sc.assets_id = a.id;
+        sc.w = w;
+        sc.h = h;
+        sc.full.clear();
+        sc.full.extend_from_slice(&a.base_premul);
+        sc.mip2.clear();
+        sc.mip2.extend_from_slice(&a.base_mip2);
+        sc.prev_dirty = (0, 0, 0, 0);
+    }
 
-fn blit_layer_scaled(buf: &mut [u8], layer: &Layer, ox: i32, oy: i32, scale: f32, clip: Option<(i32, i32)>) {
-    if (scale - 1.0).abs() < 0.001 && clip.is_none() {
-        blit_layer(buf, layer, ox, oy);
+    let mut cx0 = w;
+    let mut cy0 = h;
+    let mut cx1 = 0usize;
+    let mut cy1 = 0usize;
+    for p in patches {
+        let px0 = p.x0.max(0) as usize;
+        let py0 = p.y0.max(0) as usize;
+        let px1 = ((p.x0 + p.w as i32).max(0) as usize).min(w);
+        let py1 = ((p.y0 + p.h as i32).max(0) as usize).min(h);
+        if px0 < px1 && py0 < py1 {
+            cx0 = cx0.min(px0);
+            cy0 = cy0.min(py0);
+            cx1 = cx1.max(px1);
+            cy1 = cy1.max(py1);
+        }
+    }
+    let cur = if cx0 < cx1 && cy0 < cy1 {
+        (cx0 & !1, cy0 & !1, ((cx1 + 1) & !1).min(w), ((cy1 + 1) & !1).min(h))
+    } else {
+        (0, 0, 0, 0)
+    };
+    let prev = sc.prev_dirty;
+    let upd = match (prev.0 < prev.2 && prev.1 < prev.3, cur.0 < cur.2 && cur.1 < cur.3) {
+        (true, true) => (
+            prev.0.min(cur.0),
+            prev.1.min(cur.1),
+            prev.2.max(cur.2),
+            prev.3.max(cur.3),
+        ),
+        (true, false) => prev,
+        (false, true) => cur,
+        (false, false) => (0, 0, 0, 0),
+    };
+    sc.prev_dirty = cur;
+
+    let (ux0, uy0, ux1, uy1) = upd;
+    if ux0 >= ux1 || uy0 >= uy1 {
         return;
     }
-    let dw = (layer.w as f32 * scale).round() as i32;
-    let dh = (layer.h as f32 * scale).round() as i32;
-    let (cx0, cx1) = clip.unwrap_or((0, WIDTH as i32));
-    for dy in 0..dh {
-        let fy = oy + dy;
-        if fy < 0 || fy >= HEIGHT as i32 { continue; }
-        let sy = ((dy as f32 + 0.5) / scale).floor() as usize;
-        if sy >= layer.h { continue; }
-        let (s0, s1) = layer.spans[sy];
-        let x0 = ((s0 as f32) * scale).floor() as i32;
-        let x1 = ((s1 as f32) * scale).ceil() as i32;
-        for dx in x0.max(0)..x1.min(dw) {
-            let fx = ox + dx;
-            if fx < cx0 || fx >= cx1 || fx < 0 || fx >= WIDTH as i32 { continue; }
-            let sx = ((dx as f32 + 0.5) / scale).floor() as usize;
-            if sx < s0 as usize || sx >= s1 as usize || sx >= layer.w { continue; }
-            let s = (sy * layer.w + sx) * 4;
-            let a = layer.rgba[s + 3] as u32;
-            if a == 0 { continue; }
-            let d = ((fy as usize) * WIDTH + fx as usize) * 3;
-            if a == 255 {
-                buf[d..d + 3].copy_from_slice(&layer.rgba[s..s + 3]);
-            } else {
-                for c in 0..3 {
-                    let v = layer.rgba[s + c] as u32 * a + buf[d + c] as u32 * (255 - a);
-                    buf[d + c] = ((v + 127) / 255) as u8;
+
+    for y in uy0..uy1 {
+        let r0 = (y * w + ux0) * 4;
+        let r1 = (y * w + ux1) * 4;
+        sc.full[r0..r1].copy_from_slice(&a.under_premul[r0..r1]);
+    }
+    for p in patches {
+        let px0 = (p.x0.max(ux0 as i32)) as usize;
+        let py0 = (p.y0.max(uy0 as i32)) as usize;
+        let px1 = ((p.x0 + p.w as i32).min(ux1 as i32).max(0)) as usize;
+        let py1 = ((p.y0 + p.h as i32).min(uy1 as i32).max(0)) as usize;
+        if px0 >= px1 || py0 >= py1 {
+            continue;
+        }
+        for y in py0..py1 {
+            let sy = (y as i32 - p.y0) as usize;
+            let dst_row = y * w;
+            let src_row = sy * p.w;
+            for x in px0..px1 {
+                let sx = (x as i32 - p.x0) as usize;
+                let s = p.px[src_row + sx];
+                let alpha = s[3].clamp(0.0, 1.0);
+                if alpha <= 0.002 {
+                    continue;
                 }
+                let d = (dst_row + x) * 4;
+                let k = 1.0 - alpha;
+                sc.full[d] = (s[0] + sc.full[d] as f32 * k).round().clamp(0.0, 255.0) as u8;
+                sc.full[d + 1] = (s[1] + sc.full[d + 1] as f32 * k).round().clamp(0.0, 255.0) as u8;
+                sc.full[d + 2] = (s[2] + sc.full[d + 2] as f32 * k).round().clamp(0.0, 255.0) as u8;
+                sc.full[d + 3] = (alpha * 255.0 + sc.full[d + 3] as f32 * k)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
             }
         }
     }
+    for y in uy0..uy1 {
+        let row = y * w;
+        for x in ux0..ux1 {
+            let i = (row + x) * 4;
+            blend_premul_px(&mut sc.full[i..i + 4], &a.over_premul[i..i + 4]);
+        }
+    }
+    downsample_mip2_rect(
+        &sc.full,
+        w,
+        &mut sc.mip2,
+        w / 2,
+        ux0 / 2,
+        uy0 / 2,
+        ux1 / 2,
+        uy1 / 2,
+    );
 }
 
-fn blit_patch_scaled(buf: &mut [u8], p: &Patch, ox: i32, oy: i32, scale: f32, clip: Option<(i32, i32)>) {
-    if (scale - 1.0).abs() < 0.001 && clip.is_none() {
-        blit_patch(buf, p, ox, oy);
+#[inline(always)]
+fn sample_border_texel(tex: &[u8], tw: i32, th: i32, ix: i32, iy: i32, clamp_hem: bool) -> [u8; 4] {
+    if ix < 0 || ix >= tw || iy < 0 {
+        return [0, 0, 0, 0];
+    }
+    let cy = if iy >= th {
+        if clamp_hem && iy == th {
+            th - 1
+        } else {
+            return [0, 0, 0, 0];
+        }
+    } else {
+        iy
+    };
+    let s = ((cy as usize) * (tw as usize) + (ix as usize)) * 4;
+    [tex[s], tex[s + 1], tex[s + 2], tex[s + 3]]
+}
+
+#[allow(clippy::too_many_arguments)]
+fn blit_warped_bilinear(
+    buf: &mut [u8],
+    tex: &[u8],
+    tw: usize,
+    th: usize,
+    tex_scale: f32,
+    spans: &[(u16, u16)],
+    fw: usize,
+    fh: usize,
+    ox: i32,
+    oy: i32,
+    scale: f32,
+    pose: &NukumiPose,
+    clip: Option<(i32, i32)>,
+) {
+    let ox_f = ox as f32 + pose.sub_x;
+    let oy_f = oy as f32 + pose.sub_y;
+    let (cx0, cx1) = clip.unwrap_or((0, WIDTH as i32));
+    let left_guard = if clip.is_none() && ox >= 843 { 843 } else { 0 };
+    let x_clip0 = cx0.max(left_guard).max(0);
+    let x_clip1 = cx1.min(WIDTH as i32);
+    if x_clip0 >= x_clip1 {
         return;
     }
-    let dw = (p.w as f32 * scale).round() as i32;
-    let dh = (p.h as f32 * scale).round() as i32;
-    let (cx0, cx1) = clip.unwrap_or((0, WIDTH as i32));
-    let oy2 = oy + (p.y0 as f32 * scale).round() as i32;
-    let ox2 = ox + (p.x0 as f32 * scale).round() as i32;
-    for dy in 0..dh {
-        let fy = oy2 + dy;
-        if fy < 0 || fy >= HEIGHT as i32 { continue; }
-        let sy = ((dy as f32 + 0.5) / scale).floor() as usize;
-        if sy >= p.h { continue; }
-        for dx in 0..dw {
-            let fx = ox2 + dx;
-            if fx < cx0 || fx >= cx1 || fx < 0 || fx >= WIDTH as i32 { continue; }
-            let sx = ((dx as f32 + 0.5) / scale).floor() as usize;
-            if sx >= p.w { continue; }
-            let s = p.px[sy * p.w + sx];
-            if s[3] <= 0.002 { continue; }
-            let d = ((fy as usize) * WIDTH + fx as usize) * 3;
-            let k = 1.0 - s[3].min(1.0);
-            for c in 0..3 {
-                buf[d + c] = (s[c] + buf[d + c] as f32 * k).round().clamp(0.0, 255.0) as u8;
+    let top_guard = if clip.is_none() && oy == BOX_Y && (scale - 1.0).abs() < 0.02 {
+        BOX_Y - 3
+    } else {
+        0
+    };
+    let y_min = ((oy_f - 4.0 * scale).floor() as i32).max(top_guard).max(0);
+    let y_max = ((oy_f + (fh as f32 + 2.0) * scale).ceil() as i32).min(HEIGHT as i32);
+    let (tw_i, th_i) = (tw as i32, th as i32);
+
+    for fy_scr in y_min..y_max {
+        let qy = (fy_scr as f32 + 0.5 - oy_f) / scale;
+        if qy < -6.0 || qy > fh as f32 + 0.5 {
+            continue;
+        }
+        let clamp_hem = qy <= fh as f32;
+
+        // Smooth spine/neck weights: waist hem stays planted at y=570, torso leans around (210, 566),
+        // neck flexes over y=312..364 so the head tilts and nods cleanly around (210, 332).
+        let ut = ((570.0 - qy) / 50.0).clamp(0.0, 1.0);
+        let w_torso = ut * ut * (3.0 - 2.0 * ut);
+        let uh = ((364.0 - qy) / 52.0).clamp(0.0, 1.0);
+        let w_head = uh * uh * (3.0 - 2.0 * uh);
+        let ub = ((570.0 - qy) / 180.0).clamp(0.0, 1.0);
+        let swell = (1.0 - ((qy - 385.0) / 68.0).powi(2)).max(0.0);
+        let w_breath = ub * ub * (3.0 - 2.0 * ub) + 0.22 * swell;
+
+        let (sb, cb) = (pose.body_lean * w_torso).sin_cos();
+        let (sh, ch) = (pose.head_tilt * w_head).sin_cos();
+        let dy_shift = pose.breath_lift * w_breath - pose.head_nod * w_head;
+
+        let inv_row = |qx: f32| -> (f32, f32) {
+            let dx0 = qx - 210.0;
+            let dy0 = qy - 566.0;
+            let tx = 210.0 + dx0 * cb + dy0 * sb;
+            let ty = 566.0 - dx0 * sb + dy0 * cb;
+            let hdx = tx - 210.0;
+            let hdy = ty - 332.0;
+            let sx = 210.0 + hdx * ch + hdy * sh;
+            let sy = 332.0 - hdx * sh + hdy * ch + dy_shift;
+            (sx, sy)
+        };
+
+        let (_, sy_mid) = inv_row(210.0);
+        let r0 = (sy_mid.floor() as i32 - 8).clamp(0, fh as i32 - 1) as usize;
+        let r1 = (sy_mid.ceil() as i32 + 8).clamp(0, fh as i32 - 1) as usize;
+        let mut s_min = fw as u16;
+        let mut s_max = 0u16;
+        for &(a0, a1) in &spans[r0..=r1] {
+            if a0 < a1 {
+                s_min = s_min.min(a0);
+                s_max = s_max.max(a1);
+            }
+        }
+        if s_min >= s_max {
+            continue;
+        }
+
+        let x_start = ((ox_f + (s_min as f32 - 18.0) * scale).floor() as i32).max(x_clip0);
+        let x_end = ((ox_f + (s_max as f32 + 18.0) * scale).ceil() as i32).min(x_clip1);
+        if x_start >= x_end {
+            continue;
+        }
+
+        let (sx0, sy0) = inv_row(0.0);
+        let (sx1, sy1) = inv_row(1.0);
+        let dsx = sx1 - sx0;
+        let dsy = sy1 - sy0;
+        let qx_start = (x_start as f32 + 0.5 - ox_f) / scale;
+        let mut u_fp = (((sx0 + qx_start * dsx) * tex_scale - 0.5) * 256.0).round() as i32;
+        let mut v_fp = (((sy0 + qx_start * dsy) * tex_scale - 0.5) * 256.0).round() as i32;
+        let du_fp = ((dsx * tex_scale / scale) * 256.0).round() as i32;
+        let dv_fp = ((dsy * tex_scale / scale) * 256.0).round() as i32;
+
+        let row_dst = (fy_scr as usize) * WIDTH;
+        for fx_scr in x_start..x_end {
+            let ix = u_fp >> 8;
+            let iy = v_fp >> 8;
+            let fx = (u_fp & 255) as u32;
+            let fy = (v_fp & 255) as u32;
+            u_fp += du_fp;
+            v_fp += dv_fp;
+
+            if ix < -1 || ix >= tw_i || iy < -1 || iy >= th_i {
+                continue;
+            }
+
+            let (p00, p10, p01, p11) = if ix >= 0 && ix + 1 < tw_i && iy >= 0 && iy + 1 < th_i {
+                let i00 = ((iy as usize) * tw + (ix as usize)) * 4;
+                let i10 = i00 + 4;
+                let i01 = i00 + tw * 4;
+                let i11 = i01 + 4;
+                if (tex[i00 + 3] | tex[i10 + 3] | tex[i01 + 3] | tex[i11 + 3]) == 0 {
+                    continue;
+                }
+                (
+                    [tex[i00], tex[i00 + 1], tex[i00 + 2], tex[i00 + 3]],
+                    [tex[i10], tex[i10 + 1], tex[i10 + 2], tex[i10 + 3]],
+                    [tex[i01], tex[i01 + 1], tex[i01 + 2], tex[i01 + 3]],
+                    [tex[i11], tex[i11 + 1], tex[i11 + 2], tex[i11 + 3]],
+                )
+            } else {
+                let q00 = sample_border_texel(tex, tw_i, th_i, ix, iy, clamp_hem);
+                let q10 = sample_border_texel(tex, tw_i, th_i, ix + 1, iy, clamp_hem);
+                let q01 = sample_border_texel(tex, tw_i, th_i, ix, iy + 1, clamp_hem);
+                let q11 = sample_border_texel(tex, tw_i, th_i, ix + 1, iy + 1, clamp_hem);
+                if (q00[3] | q10[3] | q01[3] | q11[3]) == 0 {
+                    continue;
+                }
+                (q00, q10, q01, q11)
+            };
+
+            let w00 = (256 - fx) * (256 - fy);
+            let w10 = fx * (256 - fy);
+            let w01 = (256 - fx) * fy;
+            let w11 = fx * fy;
+            let sa = (p00[3] as u32 * w00
+                + p10[3] as u32 * w10
+                + p01[3] as u32 * w01
+                + p11[3] as u32 * w11
+                + 32768)
+                >> 16;
+            if sa == 0 {
+                continue;
+            }
+            let sr = (p00[0] as u32 * w00
+                + p10[0] as u32 * w10
+                + p01[0] as u32 * w01
+                + p11[0] as u32 * w11
+                + 32768)
+                >> 16;
+            let sg = (p00[1] as u32 * w00
+                + p10[1] as u32 * w10
+                + p01[1] as u32 * w01
+                + p11[1] as u32 * w11
+                + 32768)
+                >> 16;
+            let sb_c = (p00[2] as u32 * w00
+                + p10[2] as u32 * w10
+                + p01[2] as u32 * w01
+                + p11[2] as u32 * w11
+                + 32768)
+                >> 16;
+            let d = (row_dst + fx_scr as usize) * 3;
+            if sa >= 255 {
+                buf[d] = sr.min(255) as u8;
+                buf[d + 1] = sg.min(255) as u8;
+                buf[d + 2] = sb_c.min(255) as u8;
+            } else {
+                let inv = 255 - sa;
+                buf[d] = (sr + (buf[d] as u32 * inv + 127) / 255).min(255) as u8;
+                buf[d + 1] = (sg + (buf[d + 1] as u32 * inv + 127) / 255).min(255) as u8;
+                buf[d + 2] = (sb_c + (buf[d + 2] as u32 * inv + 127) / 255).min(255) as u8;
             }
         }
     }
@@ -918,6 +1229,22 @@ impl NukumiFace {
     }
 }
 
+/// Subpixel upper-body & head pose in 420x570 sprite space (waist-anchored sway, neck tilt, breath, nod).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct NukumiPose {
+    /// Upper-body lean angle around waist `(210, 566)` in radians (positive = leans right).
+    pub body_lean: f32,
+    /// Additional head tilt around neck `(210, 332)` in radians (positive = tilts right).
+    pub head_tilt: f32,
+    /// Upward chest/shoulder/head lift from breathing in sprite pixels (waist hem stays planted).
+    pub breath_lift: f32,
+    /// Downward neck-pivoted head nod in sprite pixels (phrase rhythm + polite end-of-line nod).
+    pub head_nod: f32,
+    /// Subpixel screen-space offset `(dx, dy)` (e.g. fractional popup slide-in/out).
+    pub sub_x: f32,
+    pub sub_y: f32,
+}
+
 /// What the stage knows about ぬくみ's voice and mood this frame.
 #[derive(Clone, Copy, Default)]
 pub struct LipInput<'a> {
@@ -952,7 +1279,22 @@ pub struct RustNukumi {
     gaze_hold_until: f32,
     was_speaking: bool,
     pause_seen_ms: Option<u32>,
+    last_mora_start: Option<u32>,
+    sway_pos: f32,
+    sway_vel: f32,
+    sway_to: f32,
+    next_sway_t: f32,
+    body_lean_lag: f32,
+    head_tilt_cur: f32,
+    spk_weight: f32,
+    breath_phase: f32,
+    breath_depth: f32,
+    inhale: f32,
+    talk_nod: f32,
+    talk_nod_cur: f32,
+    last_t: f32,
     face: NukumiFace,
+    pose: NukumiPose,
     rng: u32,
 }
 
@@ -1241,22 +1583,15 @@ fn deform_mouth(shape: &Shape, face: &NukumiFace) -> Shape {
     }
 }
 
-/// Soft radial cheek warmth layered between `under` and `over` while smiling (two compact patches).
-fn blit_cheek_warmth(
-    buf: &mut [u8],
-    smile: f32,
-    ox: i32,
-    oy: i32,
-    scale: f32,
-    clip: Option<(i32, i32)>,
-) {
+/// Soft radial cheek warmth patches layered between `under` and `over` while smiling.
+fn make_cheek_patches(smile: f32) -> [Option<Patch>; 2] {
     if smile <= 0.06 {
-        return;
+        return [None, None];
     }
     let a = (0.115 * smile).clamp(0.0, 0.14);
     let cy = 229.0 - 2.6 * smile;
     let r = 21.0f32;
-    for cx in [154.0f32, 266.0] {
+    [154.0f32, 266.0].map(|cx| {
         let poly: Vec<[f32; 2]> = (0..18)
             .map(|i| {
                 let ang = i as f32 * std::f32::consts::TAU / 18.0;
@@ -1278,10 +1613,8 @@ fn blit_cheek_warmth(
                 polys: vec![poly],
             }],
         };
-        if let Some(p) = render_mix(&s, &s, 0.0) {
-            blit_patch_scaled(buf, &p, ox, oy, scale, clip);
-        }
-    }
+        render_mix(&s, &s, 0.0)
+    })
 }
 
 impl RustNukumi {
@@ -1324,7 +1657,22 @@ impl RustNukumi {
             gaze_hold_until: 0.0,
             was_speaking: false,
             pause_seen_ms: None,
+            last_mora_start: None,
+            sway_pos: 0.0,
+            sway_vel: 0.0,
+            sway_to: 0.38,
+            next_sway_t: 2.2,
+            body_lean_lag: 0.0,
+            head_tilt_cur: 0.0,
+            spk_weight: 0.0,
+            breath_phase: 0.0,
+            breath_depth: 1.0,
+            inhale: 0.0,
+            talk_nod: 0.0,
+            talk_nod_cur: 0.0,
+            last_t: -1.0,
             face: NukumiFace::default(),
+            pose: NukumiPose::default(),
             rng: 0x9E37_79B9,
         }
     }
@@ -1339,6 +1687,20 @@ impl RustNukumi {
 
     pub fn set_face(&mut self, face: NukumiFace) {
         self.face = face;
+    }
+
+    pub fn pose(&self) -> NukumiPose {
+        self.pose
+    }
+
+    pub fn set_pose(&mut self, pose: NukumiPose) {
+        self.pose = pose;
+    }
+
+    /// Sets fractional screen-space subpixel offset `(sub_x, sub_y)` for smooth popup sliding.
+    pub fn set_subpixel_offset(&mut self, sub_x: f32, sub_y: f32) {
+        self.pose.sub_x = sub_x;
+        self.pose.sub_y = sub_y;
     }
 
     pub fn look(&self) -> nukumi_outfit::Look {
@@ -1423,9 +1785,9 @@ impl RustNukumi {
         (w, 1.0)
     }
 
-    /// Advances mouth, blink, brow, gaze and facial expressions (30 fps).
-    /// Returns the breath/sway/nod origin and the blink amount.
-    /// Does not draw, so a hidden MC can keep lip-sync without a blit (T-45).
+    /// Advances mouth, blink, brow, gaze, facial expressions and natural sway/pose (30 fps).
+    /// Returns the un-shifted box anchor `(x, y)` (subpixel pose is applied inside `draw_ex`)
+    /// and the blink amount. Does not draw, so a hidden MC can keep lip-sync without a blit (T-45).
     pub fn step(&mut self, frame_idx: u64, lip: &LipInput<'_>, x: i32, y: i32) -> (i32, i32, f32) {
         self.level += (lip.level - self.level) * 0.35;
         if lip.speaking {
@@ -1441,6 +1803,10 @@ impl RustNukumi {
         self.open += (depth - self.open) * (1.0 - (-DT / 0.045f32).exp());
 
         let t = frame_idx as f32 * DT;
+        if self.last_t < 0.0 || t < self.last_t || t > self.last_t + 5.0 {
+            self.next_sway_t = t + 1.8;
+        }
+        self.last_t = t;
         if self.gaze_hold_until > t + 20.0 || self.gaze_hold_until + 20.0 < t {
             self.gaze_hold_until = t;
         }
@@ -1448,6 +1814,7 @@ impl RustNukumi {
         // Utterance start -> brief cue-card glance; utterance end -> polite nod, warm smile, occasional double-blink & twinkle.
         if lip.speaking && !self.was_speaking {
             self.pause_seen_ms = None;
+            self.last_mora_start = None;
             if lip.mood != NukumiMood::Focus {
                 self.gaze_to = [-0.35, 1.75];
                 self.gaze_hold_until = t + 0.36;
@@ -1457,6 +1824,7 @@ impl RustNukumi {
             }
         } else if !lip.speaking && self.was_speaking {
             self.nod_t = 0.0;
+            self.last_mora_start = None;
             self.gaze_to = [0.0, 0.0];
             self.gaze_hold_until = t + 1.1;
             if lip.mood != NukumiMood::Trouble {
@@ -1471,7 +1839,8 @@ impl RustNukumi {
         }
         self.was_speaking = lip.speaking;
 
-        // Mid-utterance gaze: camera by default, occasional brief script check on a pause or leftward glance at Mac & PC.
+        // Mid-utterance gaze, pause breath-in (`inhale`), and phrase-onset beat (`talk_nod`).
+        let mut inhale_to = 0.0f32;
         if lip.speaking {
             if let Some(t_ms) = lip.t_ms {
                 if let Some(sp) = lip
@@ -1479,19 +1848,38 @@ impl RustNukumi {
                     .iter()
                     .rfind(|s| s.start_ms <= t_ms && t_ms < s.end_ms)
                 {
-                    if sp.shape == "-"
-                        && sp.end_ms.saturating_sub(sp.start_ms) >= 220
-                        && self.pause_seen_ms != Some(sp.start_ms)
-                    {
-                        self.pause_seen_ms = Some(sp.start_ms);
-                        if lip.mood != NukumiMood::Focus && self.rand() < 0.5 {
-                            self.gaze_to = if self.rand() < 0.55 {
-                                [-0.3, 1.45] // quick glance down at cue card
-                            } else {
-                                [-2.3, 0.12] // quick glance left towards stage / comedians
-                            };
-                            self.gaze_hold_until = t + 0.34;
+                    if sp.shape == "-" {
+                        let gap = sp.end_ms.saturating_sub(sp.start_ms);
+                        let rem = sp.end_ms.saturating_sub(t_ms);
+                        if gap >= 240
+                            && rem <= 320
+                            && lip.spans.iter().any(|n| n.start_ms >= sp.end_ms && n.shape != "-")
+                        {
+                            inhale_to = (1.0 - rem as f32 / 320.0).clamp(0.0, 1.0);
                         }
+                        if gap >= 220 && self.pause_seen_ms != Some(sp.start_ms) {
+                            self.pause_seen_ms = Some(sp.start_ms);
+                            if lip.mood != NukumiMood::Focus && self.rand() < 0.5 {
+                                self.gaze_to = if self.rand() < 0.55 {
+                                    [-0.3, 1.45] // quick glance down at cue card
+                                } else {
+                                    [-2.3, 0.12] // quick glance left towards stage / comedians
+                                };
+                                self.gaze_hold_until = t + 0.34;
+                            }
+                        }
+                    } else if self.last_mora_start != Some(sp.start_ms) {
+                        let after_pause = sp.start_ms <= 80
+                            || lip.spans.iter().any(|p| {
+                                p.shape == "-"
+                                    && p.end_ms <= sp.start_ms
+                                    && sp.start_ms.saturating_sub(p.end_ms) <= 40
+                                    && p.end_ms.saturating_sub(p.start_ms) >= 180
+                            });
+                        if after_pause {
+                            self.talk_nod = self.talk_nod.max(1.4);
+                        }
+                        self.last_mora_start = Some(sp.start_ms);
                     }
                 }
             }
@@ -1584,6 +1972,13 @@ impl RustNukumi {
         let brow_to = accent.max(loud).max(mood_brow).clamp(0.0, 1.0);
         self.brow += (brow_to - self.brow) * if brow_to > self.brow { 0.25 } else { 0.07 };
 
+        // Emphatic mora adds a gentle conversational head beat.
+        if accent > 0.35 {
+            self.talk_nod = self.talk_nod.max(1.7 * accent);
+        }
+        self.talk_nod *= (-DT * 6.5).exp();
+        self.talk_nod_cur += (self.talk_nod - self.talk_nod_cur) * (1.0 - (-DT * 12.0).exp());
+
         // Expression weights (smoothly blended so faces never snap).
         self.after_smile = (self.after_smile - DT * 0.32).max(0.0);
         let (sm_to, tr_to, fo_to) = match lip.mood {
@@ -1613,31 +2008,90 @@ impl RustNukumi {
             self.face.kira = 0.0;
         }
 
-        // End-of-utterance polite nod (+0..+3 px downward, never above BOX_Y - 2).
-        let mut nod_px = 0.0f32;
+        // End-of-utterance polite nod (neck-pivoted, so her shoulders/waist stay grounded).
+        let mut end_nod = 0.0f32;
         if self.nod_t >= 0.0 {
             self.nod_t += DT;
-            if self.nod_t < 0.42 {
-                nod_px = 2.6 * (std::f32::consts::PI * self.nod_t / 0.42).sin();
+            if self.nod_t < 0.44 {
+                end_nod = 3.8 * (std::f32::consts::PI * self.nod_t / 0.44).sin();
             } else {
                 self.nod_t = -1.0;
             }
         }
 
-        // Breath and a slow sway move the whole bust; parts ride the same offset.
         if frame_idx % 30 == 0 {
             if let Some(cur) = self.outfit.as_ref() {
                 self.label_off =
                     cur.paths.label_off_file.exists() || !nukumi_outfit::label_env_allows();
             }
         }
-        let sway_k = if lip.mood == NukumiMood::Focus { 0.65 } else { 1.0 };
-        let ox = x + (1.6 * sway_k * (t * 0.9).sin()).round() as i32;
-        let dy = (1.2 * (t * std::f32::consts::TAU / 7.0).sin() + nod_px)
-            .round()
-            .clamp(-2.0, 4.0) as i32;
-        let oy = y + dy;
-        (ox, oy, blink)
+
+        // Organic breathing: deeper when silent, shallower while speaking, with pre-phrase inhale lift.
+        let ki = 1.0 - (-DT * if inhale_to > self.inhale { 9.0 } else { 3.0 }).exp();
+        self.inhale += (inhale_to - self.inhale) * ki;
+        let spk_to = if lip.speaking { 1.0 } else { 0.0 };
+        self.spk_weight += (spk_to - self.spk_weight) * (1.0 - (-DT * 3.4).exp());
+        let depth_to = if lip.speaking { 0.52 } else { 1.0 };
+        self.breath_depth += (depth_to - self.breath_depth) * (1.0 - (-DT * 3.0).exp());
+        let breath_period = if lip.mood == NukumiMood::Sleepy { 7.4 } else { 6.2 };
+        self.breath_phase =
+            (self.breath_phase + DT * std::f32::consts::TAU / breath_period) % std::f32::consts::TAU;
+        let bw = (0.5 - 0.5 * self.breath_phase.cos()).powf(1.25) - 0.44;
+        let breath_lift = 2.6 * self.breath_depth * bw + 1.9 * self.inhale;
+
+        // Critically-damped 2nd-order random-walk weight shift + two slow incommensurate postural waves.
+        if t >= self.next_sway_t {
+            let mag = 0.25 + 0.75 * self.rand();
+            let dir = if self.rand() < 0.68 {
+                if self.sway_to >= 0.0 { -1.0 } else { 1.0 }
+            } else if self.rand() < 0.5 {
+                1.0
+            } else {
+                -1.0
+            };
+            self.sway_to = dir * mag;
+            self.next_sway_t = t + 2.6 + 2.8 * self.rand();
+        }
+        let omega = if lip.mood == NukumiMood::Sleepy { 0.85 } else { 1.15 };
+        let sway_acc =
+            (self.sway_to - self.sway_pos) * (omega * omega) - self.sway_vel * (2.0 * omega);
+        self.sway_vel += sway_acc * DT;
+        self.sway_pos = (self.sway_pos + self.sway_vel * DT).clamp(-1.2, 1.2);
+
+        let mood_sway = match lip.mood {
+            NukumiMood::Focus => 0.58,
+            NukumiMood::Sleepy => 0.85,
+            _ => 1.0,
+        };
+        let wave_body = 0.55 * (t * 0.43).sin() + 0.35 * (t * 0.71 + 1.3).sin();
+        let body_lean =
+            (mood_sway * (0.0085 * self.sway_pos + 0.0055 * wave_body)).clamp(-0.022, 0.022);
+        self.body_lean_lag += (body_lean - self.body_lean_lag) * (1.0 - (-DT * 2.2).exp());
+        let neck_follow = (self.body_lean_lag - body_lean) * 0.75;
+
+        // Supple head tilt: calm idle poise + conversational phrasing sway + gaze & expression coupling.
+        let idle_tilt = 0.012 * (t * 0.37 + 0.6).sin() + 0.006 * (t * 0.89 + 2.1).sin();
+        let talk_tilt =
+            self.spk_weight * (0.014 * (t * 1.55 + 0.3).sin() + 0.007 * (t * 2.65 + 1.7).sin());
+        let gaze_tilt = self.face.gaze[0] * 0.0042;
+        let expr_tilt = 0.009 * self.face.smile - 0.015 * self.face.trouble;
+        let tilt_target =
+            (mood_sway * (idle_tilt + talk_tilt + neck_follow) + gaze_tilt + expr_tilt)
+                .clamp(-0.042, 0.042);
+        self.head_tilt_cur += (tilt_target - self.head_tilt_cur) * (1.0 - (-DT * 7.5).exp());
+
+        let script_dip = self.face.gaze[1].max(0.0) * 0.85;
+        let head_nod = (end_nod + self.talk_nod_cur + script_dip).clamp(0.0, 6.0);
+
+        self.pose = NukumiPose {
+            body_lean,
+            head_tilt: self.head_tilt_cur,
+            breath_lift,
+            head_nod,
+            sub_x: 0.0,
+            sub_y: 0.0,
+        };
+        (x, y, blink)
     }
 
     pub fn step_and_draw(
@@ -1672,8 +2126,7 @@ impl RustNukumi {
         clip: Option<(i32, i32)>,
     ) {
         let a = &self.assets;
-        blit_layer_scaled(buf, &a.under, ox, oy, scale, clip);
-        blit_cheek_warmth(buf, self.face.smile, ox, oy, scale, clip);
+        let cheeks = make_cheek_patches(self.face.smile);
 
         // Eyes + brows: blink picks open→half→closed, brow smoothly interpolates 0..1 into `*_up`,
         // then gaze and facial expressions deform the vector polygons before rasterisation.
@@ -1682,15 +2135,16 @@ impl RustNukumi {
         } else {
             ("half", "closed", (blink - 0.5) / 0.5)
         };
-        if let (Some(sa0), Some(sb0)) = (a.eyes.get(e0), a.eyes.get(e1)) {
-            let sa = mix_brow(sa0, a.eyes.get(&format!("{e0}_up")), brow);
-            let sb = mix_brow(sb0, a.eyes.get(&format!("{e1}_up")), brow);
-            let sa = deform_eyes(&sa, &self.face, e0 == "closed");
-            let sb = deform_eyes(&sb, &self.face, e1 == "closed");
-            if let Some(p) = render_mix(&sa, &sb, et) {
-                blit_patch_scaled(buf, &p, ox, oy, scale, clip);
+        let eye_patch = match (a.eyes.get(e0), a.eyes.get(e1)) {
+            (Some(sa0), Some(sb0)) => {
+                let sa = mix_brow(sa0, a.eyes.get(&format!("{e0}_up")), brow);
+                let sb = mix_brow(sb0, a.eyes.get(&format!("{e1}_up")), brow);
+                let sa = deform_eyes(&sa, &self.face, e0 == "closed");
+                let sb = deform_eyes(&sb, &self.face, e1 == "closed");
+                render_mix(&sa, &sb, et)
             }
-        }
+            _ => None,
+        };
 
         // Mouth: the two heaviest key shapes, opened by the smoothed depth and curved by smile/trouble.
         let mut order: Vec<usize> = (0..MOUTH_KEYS.len()).collect();
@@ -1698,31 +2152,67 @@ impl RustNukumi {
         let (i0, i1) = (order[0], order[1]);
         let (w0, w1) = (self.mouth_w[i0], self.mouth_w[i1]);
         let mt = if w0 + w1 > 1e-4 { w1 / (w0 + w1) } else { 0.0 };
-        if let (Some(ma), Some(mb)) = (a.mouth.get(MOUTH_KEYS[i0]), a.mouth.get(MOUTH_KEYS[i1])) {
-            let sy = self.open;
-            let (ma, mb) = if (sy - 1.0).abs() > 0.02 {
-                (
-                    scale_y(ma, if i0 == 0 { 1.0 } else { sy }),
-                    scale_y(mb, if i1 == 0 { 1.0 } else { sy }),
-                )
-            } else {
-                (ma.clone(), mb.clone())
-            };
-            let ma = deform_mouth(&ma, &self.face);
-            let mb = deform_mouth(&mb, &self.face);
-            if let Some(p) = render_mix(&ma, &mb, mt) {
-                blit_patch_scaled(buf, &p, ox, oy, scale, clip);
+        let mouth_patch = match (a.mouth.get(MOUTH_KEYS[i0]), a.mouth.get(MOUTH_KEYS[i1])) {
+            (Some(ma), Some(mb)) => {
+                let sy = self.open;
+                let (ma, mb) = if (sy - 1.0).abs() > 0.02 {
+                    (
+                        scale_y(ma, if i0 == 0 { 1.0 } else { sy }),
+                        scale_y(mb, if i1 == 0 { 1.0 } else { sy }),
+                    )
+                } else {
+                    (ma.clone(), mb.clone())
+                };
+                let ma = deform_mouth(&ma, &self.face);
+                let mb = deform_mouth(&mb, &self.face);
+                render_mix(&ma, &mb, mt)
             }
+            _ => None,
+        };
+
+        let mut patches: Vec<&Patch> = Vec::with_capacity(4);
+        for c in cheeks.iter().flatten() {
+            patches.push(c);
+        }
+        if let Some(ep) = eye_patch.as_ref() {
+            patches.push(ep);
+        }
+        if let Some(mp) = mouth_patch.as_ref() {
+            patches.push(mp);
         }
 
-        blit_layer_scaled(buf, &a.over, ox, oy, scale, clip);
+        let use_mip2 = scale <= 0.65;
+        FACE_SCRATCH.with(|cell| {
+            let mut sc = cell.borrow_mut();
+            composite_face_into_scratch(&mut sc, a, &patches);
+            let (tex, tw, th, ts) = if use_mip2 {
+                (sc.mip2.as_slice(), a.under.w / 2, a.under.h / 2, 0.5)
+            } else {
+                (sc.full.as_slice(), a.under.w, a.under.h, 1.0)
+            };
+            blit_warped_bilinear(
+                buf,
+                tex,
+                tw,
+                th,
+                ts,
+                &a.base_spans,
+                a.under.w,
+                a.under.h,
+                ox,
+                oy,
+                scale,
+                &self.pose,
+                clip,
+            );
+        });
 
         if label {
             nukumi_outfit::draw_outfit_name(buf, ox, oy, self.look().name, self.look().name_en);
         }
     }
 
-    /// Draws one mouth key at a fixed face (for tests / contact sheets).
+    /// Draws one mouth key at a fixed face and pose (for tests / contact sheets).
     pub fn draw_key(&self, buf: &mut [u8], ox: i32, oy: i32, key: &str, blink: f32, brow: f32) {
         let mut me = Self::from_assets(Arc::clone(&self.assets), self.outfit.clone());
         me.label_off = self.label_off;
@@ -1730,6 +2220,7 @@ impl RustNukumi {
         me.mouth_w[key_index(key)] = 1.0;
         me.open = 1.0;
         me.face = self.face;
+        me.pose = self.pose;
         me.draw(buf, ox, oy, blink, brow);
     }
 }
@@ -2234,8 +2725,8 @@ mod tests {
         assert!(rn.face().gaze[1] > 0.6, "initial script glance: {:?}", rn.face().gaze);
         assert!(rn.face().smile > 0.4, "smile mood blends in: {}", rn.face().smile);
 
-        // End of utterance: triggers polite downward nod and warm after-smile.
-        let (_, oy_end, _) = rn.step(
+        // End of utterance: triggers polite downward neck-pivoted nod and warm after-smile.
+        let _ = rn.step(
             6,
             &LipInput {
                 speaking: false,
@@ -2244,19 +2735,26 @@ mod tests {
             BOX_X,
             BOX_Y,
         );
-        let (_, oy_mid_nod, _) = rn.step(
-            11,
-            &LipInput {
-                speaking: false,
-                ..Default::default()
-            },
-            BOX_X,
-            BOX_Y,
+        let nod_end = rn.pose().head_nod;
+        for f in 7..=12u64 {
+            let _ = rn.step(
+                f,
+                &LipInput {
+                    speaking: false,
+                    ..Default::default()
+                },
+                BOX_X,
+                BOX_Y,
+            );
+        }
+        let nod_mid = rn.pose().head_nod;
+        assert!(
+            nod_mid > nod_end + 1.2,
+            "nod dips head downwards ({nod_end:.2} -> {nod_mid:.2})"
         );
-        assert!(oy_mid_nod > oy_end, "nod dips head downwards ({oy_end} -> {oy_mid_nod})");
 
         // Trouble mood (BEEP) smoothly brings in 八の字 trouble brows and suppresses smile.
-        for f in 12..30u64 {
+        for f in 13..31u64 {
             let _ = rn.step(
                 f,
                 &LipInput {
@@ -2271,6 +2769,119 @@ mod tests {
         }
         assert!(rn.face().trouble > 0.75, "trouble weight: {}", rn.face().trouble);
         assert!(rn.face().smile < 0.15, "trouble clears smile: {}", rn.face().smile);
+    }
+
+    fn region_centroid(buf: &[u8], x0: i32, y0: i32, x1: i32, y1: i32) -> (f64, f64) {
+        let mut wx = 0.0f64;
+        let mut wy = 0.0f64;
+        let mut wsum = 0.0f64;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let i = ((y as usize) * WIDTH + (x as usize)) * 3;
+                let lum = buf[i] as f64 + buf[i + 1] as f64 + buf[i + 2] as f64;
+                if lum > 1.0 {
+                    wx += (x as f64 + 0.5) * lum;
+                    wy += (y as f64 + 0.5) * lum;
+                    wsum += lum;
+                }
+            }
+        }
+        (wx / wsum.max(1.0), wy / wsum.max(1.0))
+    }
+
+    #[test]
+    fn sway_glides_subpixel_smoothly_at_mc_scale_with_grounded_waist() {
+        let mut rn = RustNukumi::new(assets().unwrap());
+        let (bx, by) = crate::layout::mc_park();
+        let scale = crate::layout::MC_SCALE;
+        let mc_w = (SPRITE_W as f32 * scale).round() as i32;
+        let mc_h = (SPRITE_H as f32 * scale).round() as i32;
+        let spans = vec![
+            MouthSpan { start_ms: 0, end_ms: 900, shape: "a", depth: 0.85 },
+            MouthSpan { start_ms: 900, end_ms: 1260, shape: "-", depth: 0.0 },
+            MouthSpan { start_ms: 1260, end_ms: 2400, shape: "o", depth: 0.8 },
+            MouthSpan { start_ms: 2400, end_ms: 2740, shape: "-", depth: 0.0 },
+            MouthSpan { start_ms: 2740, end_ms: 5200, shape: "e", depth: 0.9 },
+        ];
+
+        let mut head_xs = Vec::with_capacity(150);
+        let mut head_ys = Vec::with_capacity(150);
+        let mut hem_xs = Vec::with_capacity(150);
+        let mut buf = vec![0u8; FRAME_BYTES];
+        for f in 0..150u64 {
+            buf.fill(0);
+            let lip = LipInput {
+                speaking: true,
+                level: 0.45 + 0.2 * ((f as f32) * 0.27).sin(),
+                spans: &spans,
+                t_ms: Some((f * 33) as u32),
+                mood: NukumiMood::Calm,
+            };
+            let (ox, oy, _blink) = rn.step(f, &lip, bx, by);
+            // Fix blink=0 so centroid measures pure postural sway/tilt/breath without eyelid sweeps.
+            rn.draw_ex(&mut buf, ox, oy, scale, 0.0, 0.0, false, Some(crate::layout::mc_clip()));
+            let (hx, hy) = region_centroid(&buf, bx - 8, by + 16, bx + mc_w + 8, by + 155);
+            let (wx, _) = region_centroid(&buf, bx - 8, by + mc_h - 22, bx + mc_w + 8, by + mc_h);
+            head_xs.push(hx);
+            head_ys.push(hy);
+            hem_xs.push(wx);
+        }
+
+        let mut moving_frames = 0usize;
+        let mut max_step = 0.0f64;
+        for i in 1..head_xs.len() {
+            let dx = (head_xs[i] - head_xs[i - 1]).abs();
+            let dy = (head_ys[i] - head_ys[i - 1]).abs();
+            let step = (dx * dx + dy * dy).sqrt();
+            if step > 0.0015 {
+                moving_frames += 1;
+            }
+            max_step = max_step.max(step);
+        }
+        let head_span = head_xs.iter().copied().fold(f64::MIN, f64::max)
+            - head_xs.iter().copied().fold(f64::MAX, f64::min);
+        let hem_span = hem_xs.iter().copied().fold(f64::MIN, f64::max)
+            - hem_xs.iter().copied().fold(f64::MAX, f64::min);
+
+        assert!(
+            moving_frames > 125,
+            "subpixel sway updates smoothly almost every frame instead of freezing and snapping ({moving_frames}/149)"
+        );
+        assert!(
+            max_step < 0.35,
+            "no 1-pixel staircase snap on any single frame (max_step={max_step:.4} px)"
+        );
+        assert!(
+            head_span > 0.8 && head_span > hem_span * 6.0,
+            "head sways organically ({head_span:.3} px) while waist hem stays planted ({hem_span:.4} px)"
+        );
+    }
+
+    #[test]
+    fn neck_tilt_and_nod_move_head_cleanly_without_shifting_lower_torso() {
+        let render_pose = |pose: NukumiPose| {
+            let mut rn = RustNukumi::new(assets().unwrap());
+            rn.label_off = true;
+            rn.set_pose(pose);
+            let mut buf = vec![0u8; FRAME_BYTES];
+            rn.draw_key(&mut buf, BOX_X, BOX_Y, "-", 0.0, 0.0);
+            buf
+        };
+        let base = render_pose(NukumiPose::default());
+        let tilted = render_pose(NukumiPose {
+            head_tilt: 0.030,
+            ..Default::default()
+        });
+        let nodded = render_pose(NukumiPose {
+            head_nod: 3.8,
+            ..Default::default()
+        });
+
+        // Head moves clearly, while lower torso & folded hands (y > BOX_Y + 370) stay completely untouched.
+        assert!(px_diff(&base, &tilted, BOX_X + 40, BOX_Y + 10, BOX_X + 380, BOX_Y + 315) > 2_000);
+        assert_eq!(px_diff(&base, &tilted, BOX_X, BOX_Y + 370, BOX_X + 420, BOX_Y + 570), 0);
+        assert!(px_diff(&base, &nodded, BOX_X + 40, BOX_Y + 10, BOX_X + 380, BOX_Y + 315) > 2_000);
+        assert_eq!(px_diff(&base, &nodded, BOX_X, BOX_Y + 370, BOX_X + 420, BOX_Y + 570), 0);
     }
 
     /// `RUST_NUKUMI_DUMP=/dir cargo test --release dump_nukumi_expression_sheet -- --ignored`
@@ -2349,6 +2960,95 @@ mod tests {
                 px.copy_from_slice(&[36, 40, 52]);
             }
             rn.draw_key(&mut buf, BOX_X, BOX_Y, key, blink, brow);
+            let mut out = format!("P6\n{} {}\n255\n", WIDTH, HEIGHT).into_bytes();
+            out.extend_from_slice(&buf);
+            std::fs::write(dir.join(format!("{name}.ppm")), out).unwrap();
+        }
+    }
+
+    /// `RUST_NUKUMI_DUMP=/dir cargo test --release dump_nukumi_sway_sheet -- --ignored`
+    #[test]
+    #[ignore]
+    fn dump_nukumi_sway_sheet() {
+        let Some(dir) = std::env::var_os("RUST_NUKUMI_DUMP") else {
+            return;
+        };
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = assets().unwrap();
+
+        let poses: [(&str, &str, NukumiFace, NukumiPose); 5] = [
+            ("sway_0_neutral", "-", NukumiFace::default(), NukumiPose::default()),
+            (
+                "sway_1_stage_glance",
+                "a",
+                NukumiFace {
+                    gaze: [-2.2, 0.1],
+                    smile: 0.45,
+                    ..Default::default()
+                },
+                NukumiPose {
+                    body_lean: -0.013,
+                    head_tilt: -0.026,
+                    breath_lift: 1.4,
+                    ..Default::default()
+                },
+            ),
+            (
+                "sway_2_warm_tilt",
+                "e",
+                NukumiFace {
+                    smile: 0.85,
+                    ..Default::default()
+                },
+                NukumiPose {
+                    body_lean: 0.012,
+                    head_tilt: 0.028,
+                    breath_lift: 2.1,
+                    ..Default::default()
+                },
+            ),
+            (
+                "sway_3_inhale_poise",
+                "o",
+                NukumiFace::default(),
+                NukumiPose {
+                    body_lean: 0.005,
+                    head_tilt: -0.014,
+                    breath_lift: 2.8,
+                    ..Default::default()
+                },
+            ),
+            (
+                "sway_4_polite_nod",
+                "-",
+                NukumiFace {
+                    smile: 0.55,
+                    ..Default::default()
+                },
+                NukumiPose {
+                    body_lean: -0.004,
+                    head_tilt: 0.010,
+                    breath_lift: -0.6,
+                    head_nod: 4.0,
+                    ..Default::default()
+                },
+            ),
+        ];
+
+        for (name, key, face, pose) in poses {
+            let mut rn = RustNukumi::new(Arc::clone(&a));
+            rn.label_off = true;
+            rn.set_face(face);
+            rn.set_pose(pose);
+            let mut buf = vec![0u8; FRAME_BYTES];
+            for px in buf.chunks_mut(3) {
+                px.copy_from_slice(&[26, 30, 42]);
+            }
+            let (bx, by) = crate::layout::mc_park();
+            rn.draw_key(&mut buf, BOX_X, BOX_Y, key, 0.0, 0.0);
+            // Also draw MC_SCALE=0.52 version on the left half of the test canvas for direct 0.52x check!
+            rn.draw_ex(&mut buf, bx - 640, by, crate::layout::MC_SCALE, 0.0, 0.0, false, None);
             let mut out = format!("P6\n{} {}\n255\n", WIDTH, HEIGHT).into_bytes();
             out.extend_from_slice(&buf);
             std::fs::write(dir.join(format!("{name}.ppm")), out).unwrap();

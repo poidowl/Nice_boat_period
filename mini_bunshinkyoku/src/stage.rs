@@ -1226,8 +1226,10 @@ impl StageWorld {
                 // Keep lip-sync running even while she is off-screen.
                 let vis = self.mc_popup.visual();
                 let (bx, by) = layout::mc_box_at(vis);
-                // step() wants the un-swayed origin; sway is applied inside.
+                let bx_f = layout::mc_box_x_f32(vis);
+                // step() returns the un-shifted origin; subpixel sway, head tilt and breath are applied inside draw_ex.
                 let (_ox, _oy, blink_v) = rn.step(frame_idx, &lip, bx, by);
+                rn.set_subpixel_offset(bx_f - bx as f32, 0.0);
                 if !self.mc_popup.hidden() {
                     let clip = layout::mc_clip();
                     rn.draw_ex(buf, _ox, _oy, MC_SCALE, blink_v, rn.brow(), false, Some(clip));
