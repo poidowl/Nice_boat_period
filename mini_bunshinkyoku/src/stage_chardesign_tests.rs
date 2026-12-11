@@ -163,3 +163,64 @@ fn dump_chardesign_previews() {
         std::fs::write(dir.join(format!("impl_mood{i}.ppm")), ppm(&b)).unwrap();
     }
 }
+
+fn mac_typing_frame(keys: u32, since_ms: u64, frame: u64) -> Vec<u8> {
+    let mut b = mac(true, false, 0.0, ActingMood::Calm);
+    draw_mac_typing(&mut b, NUKUMI_MARK_X as i32, FACING_Y as i32, FACING_SCALE, keys, since_ms, frame);
+    b
+}
+
+#[test]
+fn mac_typing_puts_a_keyboard_and_two_tapping_hands_in_front_of_her() {
+    let still = mac(true, false, 0.0, ActingMood::Calm);
+    let typing = mac_typing_frame(5, 1000, 0);
+    assert!(diff(&still, &typing) > 2000, "keyboard and hands show");
+    // The hands take turns: one tap span later the picture changes, two spans later it is back.
+    let f0 = mac_typing_frame(5, 1000, 0);
+    let f1 = mac_typing_frame(5, 1000, MAC_TAP_FRAMES);
+    let f2 = mac_typing_frame(5, 1000, 2 * MAC_TAP_FRAMES);
+    assert!(diff(&f0, &f1) > 100, "the other hand goes down");
+    assert_eq!(diff(&f0, &f2), 0);
+    // Within one span nothing moves (no jitter).
+    assert_eq!(diff(&f0, &mac_typing_frame(5, 1000, MAC_TAP_FRAMES - 1)), 0);
+    // The newest line's key lights only for a moment.
+    assert!(diff(&mac_typing_frame(5, 0, 0), &f0) > 20, "fresh key lit");
+    assert_eq!(diff(&mac_typing_frame(5, MAC_KEY_LIT_MS, 0), &f0), 0);
+    // The board stays inside Mac's width and on or above the desk line.
+    let (mx0, _, mx1, _) = bbox(&still);
+    let (tx0, _, tx1, ty1) = bbox(&typing);
+    assert!(tx0 >= mx0 && tx1 <= mx1, "board {tx0}..{tx1} within Mac {mx0}..{mx1}");
+    assert!(ty1 <= 468, "board bottom {ty1} above the desk line");
+}
+
+#[test]
+fn mac_key_for_spreads_over_the_top_two_rows() {
+    let mut seen = std::collections::HashSet::new();
+    for k in 0..48u32 {
+        let (c, r) = mac_key_for(k);
+        assert!(c < 12 && r < 2, "{k} -> ({c}, {r})");
+        seen.insert((c, r));
+    }
+    assert!(seen.len() >= 20, "lights move around the board: {}", seen.len());
+}
+
+/// Mac typing preview as PPM (`MANZAI_PREVIEW_DIR=... cargo test -- --ignored dump_mac_typing_preview`).
+#[test]
+#[ignore]
+fn dump_mac_typing_preview() {
+    let Ok(dir) = std::env::var("MANZAI_PREVIEW_DIR") else { return };
+    let dir = std::path::PathBuf::from(dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, keys, since, frame) in [("typing_a", 4u32, 0u64, 0u64), ("typing_b", 4, 400, MAC_TAP_FRAMES), ("typing_c", 5, 0, 0)] {
+        let mut b = blank();
+        for px in b.chunks_mut(3) {
+            px.copy_from_slice(&[11, 14, 22]);
+        }
+        fill_rect(&mut b, 0, 468, WIDTH as i32, 4, [217, 119, 6], 255);
+        draw_nukumi(&mut b, 520, FACING_Y as i32, FACING_SCALE, true, false, 0.0, ActingMood::Calm, 12);
+        draw_mac_typing(&mut b, 520, FACING_Y as i32, FACING_SCALE, keys, since, frame);
+        let mut out = format!("P6\n{} {}\n255\n", WIDTH, HEIGHT).into_bytes();
+        out.extend_from_slice(&b);
+        std::fs::write(dir.join(format!("{name}.ppm")), out).unwrap();
+    }
+}
