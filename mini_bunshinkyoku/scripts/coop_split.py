@@ -374,6 +374,8 @@ def analyze_live_frame(work) -> str:
         cy0, cy1 = int(h * 0.30), int(h * 0.70)
         sat_sum = 0.0
         diff_sum = 0.0
+        r_sum, g_sum, b_sum = 0.0, 0.0, 0.0
+        lum_sum, lum_sq = 0.0, 0.0
         tot = 0
         for y in range(4, h, 8):
             bi = 0 if y < h // 3 else (1 if y < (2 * h) // 3 else 2)
@@ -385,6 +387,11 @@ def analyze_live_frame(work) -> str:
                 lum = 0.299 * r + 0.587 * g + 0.114 * b
                 band_sum[bi] += lum
                 band_n[bi] += 1
+                r_sum += r
+                g_sum += g
+                b_sum += b
+                lum_sum += lum
+                lum_sq += lum * lum
                 if in_cy and (cx0 <= x <= cx1):
                     center_sum += lum
                     center_n += 1
@@ -401,9 +408,20 @@ def analyze_live_frame(work) -> str:
         bot_l = band_sum[2] / max(1, band_n[2])
         center_l = center_sum / max(1, center_n)
         outer_l = outer_sum / max(1, outer_n)
+        r_avg = r_sum / tot
+        g_avg = g_sum / tot
+        b_avg = b_sum / tot
+        lum_avg = lum_sum / tot
+        lum_var = max(0.0, (lum_sq / tot) - (lum_avg * lum_avg))
+        lum_std = lum_var ** 0.5
         sat = sat_sum / tot
         mot = diff_sum / (tot * 3.0)
         notes = []
+        if (r_avg > 145 and (r_avg - b_avg) > 85) or (sat > 115 and lum_std < 32):
+            notes.append(
+                f"HEAVY COLOR WASHOUT DETECTED (avg RGB={r_avg:.0f},{g_avg:.0f},{b_avg:.0f}, contrast={lum_std:.0f}: "
+                "frame is flooded with flat orange/single-color tint — remove heavy color overlay/grading in shader.js or visual.js and restore crisp dark background & high-contrast silhouettes!)"
+            )
         if center_l > 160 or (center_l > 118 and (center_l - outer_l) > 42):
             notes.append("CENTER HOTSPOT GLARE DETECTED (remove any constant center radialGradient, spotlight, or additive glow so fighters stay crisp!)")
         if top_l < 22:
