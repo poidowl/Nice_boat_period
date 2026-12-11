@@ -99,16 +99,94 @@ def clean_en_diff_line(raw: str, max_chars: int = 120) -> str:
     return s
 
 
-def fallback_en_diff_summary(layer: str = "", edit_summary: str = "", code_lines: int = 0) -> str:
-    """LLM の英語要約が取れないときの安全な英語フォールバック。"""
+_RAW_DIFF_STAT_RE = re.compile(
+    r"^\s*\[[^\]]+\]\s*\d+\s*L\b|^\s*\[[^\]]+\]\s*[+-]\d+|\(\s*[+-]\d+\s+[+-]\d+\s*\)\s*$",
+    re.I,
+)
+
+
+def _is_raw_code_stat(text: str) -> bool:
+    """`[visual.js] 160L (+42 -3)` のようなコード行数だけのメタ表記なら True。"""
+    s = (text or "").strip()
+    if not s:
+        return True
+    if _RAW_DIFF_STAT_RE.search(s):
+        return True
+    # ファイル名と数字・記号しか含まない場合も生統計とみなす
+    stripped = re.sub(r"\[[^\]]*\]|\b\w+\.(?:js|glsl|py)\b|[+-]?\d+L?|\W+", " ", s, flags=re.I).strip()
+    return len(stripped) < 4
+
+
+def _infer_effect_en(layer: str = "", added_lines: list[str] | None = None) -> str:
+    """コード抜粋とレイヤー名から、画面上・ゲーム上の『作用』をわかりやすい英語1文に推定する。"""
+    low_layer = (layer or "").strip().lower()
+    blob = " ".join((ln or "") for ln in (added_lines or [])).lower()
+
+    # アリーナ専用レイヤーは役割＋具体的な作用を組み合わせる
+    if "fighter1" in low_layer:
+        if any(k in blob for k in ("guard", "block", "dodge", "parry", "evade")):
+            return "Red(Mac) AI sharpens guard & counter-dodge timing"
+        if any(k in blob for k in ("heavy", "combo", "strike", "kick", "punch", "attack")):
+            return "Red(Mac) AI upgrades attack combos & punish range"
+        if any(k in blob for k in ("energy", "stamina", "cooldown")):
+            return "Red(Mac) AI improves stamina & spacing discipline"
+        return "Red(Mac) AI evolves combat tactics & positioning"
+    if "fighter2" in low_layer:
+        if any(k in blob for k in ("guard", "block", "dodge", "parry", "evade")):
+            return "Blue(PC) AI sharpens defensive reads & counters"
+        if any(k in blob for k in ("heavy", "combo", "strike", "kick", "punch", "attack")):
+            return "Blue(PC) AI adds counter-attack combos & pressure"
+        if any(k in blob for k in ("energy", "stamina", "cooldown")):
+            return "Blue(PC) AI tunes energy economy & spacing traps"
+        return "Blue(PC) AI evolves counter-strategy & movement"
+    if low_layer.endswith(":spec") or low_layer == "spec":
+        return "Drafted self-designed arena rules & fair AI API"
+    if low_layer.endswith(":engine") or low_layer == "engine":
+        if any(k in blob for k in ("hp", "damage", "ko", "winner", "wins")):
+            return "Arena engine updates damage, HP & KO win rules"
+        if any(k in blob for k in ("guard", "block", "counter", "stun", "cooldown")):
+            return "Arena engine tunes guard, stun & counter rules"
+        return "Arena referee engine upgrades combat physics & fairness"
+
+    # 通常の 3層 / 作品共通の作用推定
+    if any(k in blob for k in ("upulse", "shock", "rip", "bloom", "vig", "chromatic", "gl_fragcolor")):
+        return "Refines impact shockwave & post-process lighting"
+    if any(k in blob for k in ("spark", "particle", "dust", "flash", "trail", "aura")):
+        return "Adds hit sparks, motion trails & impact effects"
+    if any(k in blob for k in ("hp", "bar", "hud", "score", "wins", "banner")):
+        return "Improves live HP bars, scoreboard & match HUD"
+    if any(k in blob for k in ("guard", "block", "dodge", "counter", "stun")):
+        return "Adds guard, dodge & counter-hit battle mechanics"
+    if any(k in blob for k in ("kick", "punch", "heavy", "jab", "strike", "hit", "damage", "ko")):
+        return "Upgrades strike hitboxes, damage & KO feedback"
+    if any(k in blob for k in ("arm", "leg", "limb", "lean", "stance", "torso", "head")):
+        return "Enriches fighter body animation & action poses"
+    if any(k in blob for k in ("crowd", "lantern", "ring", "floor", "pillar", "roof", "rope")):
+        return "Enhances arena stage architecture & atmosphere"
+
+    lmap = {
+        "logic": "Refines live physics, timing & movement flow",
+        "visual": "Enhances 2D stage visuals & character motion",
+        "shader": "Polishes screen shader mood & impact pulse",
+    }
+    if low_layer.endswith(":visual"):
+        return "Enhances arena fighter animation & stage HUD"
+    if low_layer.endswith(":shader"):
+        return "Polishes arena impact pulse & stage lighting"
+    return lmap.get(low_layer, "Polishes live visuals & interactive motion")
+
+
+def fallback_en_diff_summary(
+    layer: str = "",
+    edit_summary: str = "",
+    code_lines: int = 0,
+    added_lines: list[str] | None = None,
+) -> str:
+    """LLM の英語要約が取れないときも、行数ではなく『どういう作用か』を返すフォールバック。"""
     en = clean_en_diff_line(edit_summary)
-    if en:
+    if en and not _is_raw_code_stat(en):
         return en
-    lmap = {"logic": "physics & logic", "visual": "2D visuals & stage", "shader": "GLSL shader & glow"}
-    desc = lmap.get((layer or "").strip().lower(), "live piece")
-    if code_lines > 0:
-        return f"Updated {desc} ({int(code_lines)} lines)"
-    return f"Updated {desc}"
+    return _infer_effect_en(layer=layer, added_lines=added_lines)
 
 
 def clean_mc_line(raw: str, max_chars: int = 68) -> str:
@@ -283,6 +361,33 @@ class McBrain:
         user = f"{act}（{detail_ja.strip()}）" if detail_ja.strip() else act
         return self._ask(user, mode="narrate_action", force=force)
 
+    @staticmethod
+    def _layer_ja(layer: str) -> str:
+        low = (layer or "").strip().lower()
+        layer_map = {
+            "logic": "物理・動き",
+            "visual": "描画・見た目",
+            "shader": "光・演出",
+            "arena:design:spec": "対戦ルール設計会議",
+            "arena:design:engine": "自作バトル審判エンジン",
+            "arena:design:visual": "アリーナ描画・演出",
+            "arena:design:shader": "アリーナ衝撃シェーダー",
+            "arena:battle:fighter1": "赤コーナー(Mac)のAI作戦",
+            "arena:battle:fighter2": "青コーナー(PC)のAI作戦",
+            "arena:battle:visual": "バトル中継の見た目強化",
+        }
+        if low in layer_map:
+            return layer_map[low]
+        if "fighter1" in low:
+            return "赤コーナー(Mac)のAI作戦"
+        if "fighter2" in low:
+            return "青コーナー(PC)のAI作戦"
+        if "engine" in low:
+            return "自作バトル審判エンジン"
+        if "spec" in low:
+            return "対戦ルール設計"
+        return "全体"
+
     def narrate_code_change(
         self,
         *,
@@ -294,21 +399,21 @@ class McBrain:
         code_lines: int = 0,
         force: bool = False,
     ) -> str | None:
-        """Mac が通した直近のコード変更を読み解き、動き・見た目・演出の進化を関西弁1文で実況する。"""
+        """Mac/PC が通した直近のコード変更を読み解き、『どういう作用・効果があるか』を関西弁1文で実況する。"""
         snippets = [ln.strip()[:96] for ln in (added_lines or []) if ln and ln.strip() and ln.strip() not in ("{", "}", ");", "};")][:12]
         if not snippets and not (edit_summary or "").strip():
             return None
-        layer_map = {"logic": "物理・動き", "visual": "描画・見た目", "shader": "光・演出"}
-        layer_ja = layer_map.get((layer or "").strip().lower(), "全体")
+        layer_ja = self._layer_ja(layer)
         label = (title_ja or theme or "制作中の作品").strip()
         parts = [f"コード更新({layer_ja}): 作品『{label}』"]
-        if edit_summary:
+        if edit_summary and not _is_raw_code_stat(edit_summary):
             parts.append(f"変更概要: {edit_summary.strip()}")
-        if code_lines > 0:
-            parts.append(f"現在計{int(code_lines)}行")
         if snippets:
             parts.append("追加された処理の抜粋:\n" + "\n".join(snippets))
-        parts.append("変数名や英単語は出さず、動きや見た目がどう進化したかを関西弁1文で実況して！")
+        parts.append(
+            "コードの書き方・変数名・関数名・ファイル名・行数は一切言わず、"
+            "『画面や勝負にどういう作用・効果がある変更か』を視聴者にわかりやすく関西弁1文で解説して！"
+        )
         return self._ask("\n".join(parts), mode="narrate_code_change", force=force, max_tokens=72)
 
     def narrate_code_change_bilingual(
@@ -323,28 +428,26 @@ class McBrain:
         recent_banter: list[str] | None = None,
         force: bool = False,
     ) -> tuple[str | None, str]:
-        """音声用の関西弁1文と、左カラム用の短い英語Diff要約(1行)を1回の推論で返す。"""
-        fb_en = fallback_en_diff_summary(layer=layer, edit_summary=edit_summary, code_lines=code_lines)
+        """音声用の関西弁解説(1文)と、左カラム LIVE DIFFS 用の英語『作用・効果』解説(1行)を返す。"""
         snippets = [ln.strip()[:96] for ln in (added_lines or []) if ln and ln.strip() and ln.strip() not in ("{", "}", ");", "};")][:12]
+        fb_en = fallback_en_diff_summary(layer=layer, edit_summary=edit_summary, code_lines=code_lines, added_lines=snippets)
         if not snippets and not (edit_summary or "").strip():
             return None, fb_en
-        layer_map = {"logic": "物理・動き", "visual": "描画・見た目", "shader": "光・演出"}
-        layer_ja = layer_map.get((layer or "").strip().lower(), "全体")
+        layer_ja = self._layer_ja(layer)
         label = (title_ja or theme or "制作中の作品").strip()
         parts = [f"コード更新({layer_ja}): 作品『{label}』"]
-        if edit_summary:
+        if edit_summary and not _is_raw_code_stat(edit_summary):
             parts.append(f"変更概要: {edit_summary.strip()}")
-        if code_lines > 0:
-            parts.append(f"現在計{int(code_lines)}行")
         if snippets:
             parts.append("追加された処理の抜粋:\n" + "\n".join(snippets))
         banter = [b.strip() for b in (recent_banter or []) if b and b.strip()][-2:]
         if banter:
             parts.append("直前の漫才のやりとり（自然に触れられれば軽く絡めてOK）:\n" + "\n".join(banter))
         parts.append(
-            "次の2行だけ出力して：\n"
-            "JA: 変数名や英単語は出さず、動きや見た目がどう進化したかを自然な関西弁1文(50文字以内)\n"
-            "EN: 変更内容を10語以内の短い英語1文で要約(例: added counter-hit detection and lunge step)"
+            "コードのファイル名・変数名・関数名・行数は絶対に出さず、『どういう作用・効果があるか』を次の2行だけ出力して：\n"
+            "JA: 画面や勝負がどう変わるか・どんな狙いの作用かを視聴者にわかりやすく自然な関西弁1文(50文字以内)\n"
+            "EN: Explain the visible/gameplay EFFECT (not code syntax or filenames) in <=12 English words "
+            "(e.g. 'Counter-hits now stagger foes and trigger shockwave sparks')"
         )
         res = self._ask_raw("\n".join(parts), mode="narrate_code_change", force=force, max_tokens=140)
         if res is None:
@@ -364,7 +467,8 @@ class McBrain:
             elif not ja_raw:
                 ja_raw = s
         ja_clean = clean_mc_line(ja_raw)
-        en_clean = clean_en_diff_line(en_raw) or fb_en
+        en_cand = clean_en_diff_line(en_raw)
+        en_clean = en_cand if (en_cand and not _is_raw_code_stat(en_cand)) else fb_en
         if not ja_clean:
             self.last_meta = {"mode": "narrate_code_change", "ok": False, "err": "empty_or_invalid", **meta}
             return None, en_clean
