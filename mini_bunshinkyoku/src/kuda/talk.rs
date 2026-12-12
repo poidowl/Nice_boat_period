@@ -721,6 +721,41 @@ fn resolve(sc: &Score, x: &[f32], zone: usize) -> Option<Vec<Frame>> {
     Some(rows)
 }
 
+// Ride the slower changes in voiced energy, leaving the individual
+// glottal cycles intact. Silence and frication never ask for gain.
+fn steady_distance(rows: &[Frame], y: &mut [f32]) {
+    let levels: Vec<_> = y.chunks(H).map(level).collect();
+    let voiced: Vec<_> = rows
+        .iter()
+        .zip(&levels)
+        .filter_map(|(m, &db)| (hz(m) > 0. && db > -65.).then_some(db))
+        .collect();
+    if voiced.len() < 12 {
+        return;
+    }
+    let reference = median(voiced);
+    let control: Vec<_> = rows
+        .iter()
+        .zip(&levels)
+        .map(|(m, &db)| {
+            if hz(m) == 0. {
+                return 0.;
+            }
+            let gate = ((db - reference + 22.) / 12.).clamp(0., 1.);
+            gate * ((reference - db) * 0.46).clamp(-3.5, 3.)
+        })
+        .collect();
+    // 10 ms frames, 35 ms smoothing. Interpolate through consonant
+    // boundaries so gain changes cannot introduce waveform steps.
+    let gains: Vec<_> = smooth(&control, 3.5)
+        .into_iter()
+        .map(|db| 10f64.powf(db / 20.))
+        .collect();
+    for (j, s) in y.iter_mut().enumerate() {
+        *s *= interp(&gains, (j as f64 + 0.5) / H as f64 - 0.5) as f32;
+    }
+}
+
 pub(super) fn voice(sc: &Score, x: &[f32], text: &str) -> Option<Vec<f32>> {
     if x.is_empty()
         || x.len() > 30 * 24000
@@ -731,6 +766,7 @@ pub(super) fn voice(sc: &Score, x: &[f32], text: &str) -> Option<Vec<f32>> {
     }
     let rows = resolve(sc, x, register(text))?;
     let mut y = render(&rows, x.len());
+    steady_distance(&rows, &mut y);
     let peak = y.iter().map(|z| z.abs()).fold(0f32, f32::max);
     if peak < 1e-5 || !y.iter().all(|s| s.is_finite()) {
         return None;
@@ -807,6 +843,24 @@ mod tests {
         let before = unvoiced;
         smile(&mut unvoiced, &h, 1., 0.);
         assert_eq!(unvoiced, before);
+    }
+    #[test]
+    fn distance_reduces_swings_and_leaves_unvoiced_gaps_alone() {
+        let mut m = [0; 52];
+        set(&mut m, 286.);
+        let mut rows = vec![m; 120];
+        rows[40..80].fill([0; 52]);
+        let mut y = vec![0.025; H * 120];
+        y[40 * H..80 * H].fill(0.002);
+        y[80 * H..].fill(0.15);
+        steady_distance(&rows, &mut y);
+        assert!(y[20 * H] > 0.025 && y[20 * H] < 0.036);
+        assert_eq!(y[60 * H], 0.002);
+        assert!(y[100 * H] < 0.15 && y[100 * H] > 0.099);
+        assert!(y
+            .windows(2)
+            .enumerate()
+            .all(|(i, p)| (i + 1) % H == 0 || (p[1] - p[0]).abs() < 0.0001));
     }
     #[test]
     fn talk_registers() {
