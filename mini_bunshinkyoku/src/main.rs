@@ -3901,5 +3901,10 @@ fn manzai_solo_preserves_masks_and_other_speakers() {
             go(who, AirState::Live, &[], false).samples
         );
     }
+    // The subtitle helper leaves a preview on hosts with Python and fonts.
+    let preview = work.join("tmp_sub.ppm");
+    if preview.is_file() {
+        std::fs::remove_file(preview).unwrap();
+    }
     std::fs::remove_dir(work).unwrap();
 }
