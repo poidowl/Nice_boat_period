@@ -140,10 +140,35 @@ fn energy(x: &[f64], f: f64) -> f64 {
 pub mod soft_pi;
 
 fn render(rows: &[Frame], n: usize) -> Vec<f32> {
-    render_mode::<false>(rows, n)
+    let trim = std::env::var("KOE_AIR_EDGE").as_deref() != Ok("0");
+    render_air::<false>(rows, n, trim)
 }
 
 fn render_mode<const SOFT: bool>(rows: &[Frame], n: usize) -> Vec<f32> {
+    render_air::<SOFT>(rows, n, false)
+}
+
+// Adjacent 20 ms air windows overlap by 10 ms. When the upper noise
+// knots fall sharply, taper only the loud window's spill into the quiet
+// neighbour. KOE1 encodes two steps per dB. Keep steady hiss unchanged.
+fn air_drop(frame: &Frame, neighbour: &Frame) -> f64 {
+    let peak = |m: &Frame| *m[47..].iter().max().unwrap() as f64;
+    ((peak(frame) - peak(neighbour) - 18.) / 30.).clamp(0., 1.)
+}
+
+// A WTW row may specify that nearly all its power belongs to the
+// opposite half. The live resolver uses 128, so keep its centre intact.
+fn air_tail(t: f64, drop: f64, half: u8) -> f64 {
+    if drop == 0. {
+        return 1.;
+    }
+    let bias = ((64. - half as f64) / 56.).clamp(0., 1.);
+    let u = ((t - 0.26 + 0.41 * bias) / 0.36).clamp(0., 1.);
+    // Limit neutral live rows to a 6 dB cut even at the outermost tail.
+    1. - (0.50 + 0.40 * bias) * drop * u * u * (3. - 2. * u)
+}
+
+fn render_air<const SOFT: bool>(rows: &[Frame], n: usize, trim: bool) -> Vec<f32> {
     // Minimum phase via the real cepstrum; phase residuals share a single cycle clock.
     let mut rng = Rng::new(144);
     let mut y = vec![0f32; n];
@@ -161,12 +186,24 @@ fn render_mode<const SOFT: bool>(rows: &[Frame], n: usize) -> Vec<f32> {
                 a[512 - j] = (mag * c, -mag * s);
             }
             fft(&mut a, true);
+            let left = if trim && i > 0 {
+                air_drop(m, &rows[i - 1])
+            } else {
+                0.
+            };
+            let right = if trim && i + 1 < rows.len() {
+                air_drop(m, &rows[i + 1])
+            } else {
+                0.
+            };
             for j in 0..480 {
                 if let Some(z) = (i * H + j).checked_sub(120).and_then(|idx| y.get_mut(idx)) {
                     let t = (j as f64 + 0.5) / 240. - 1.;
                     let gain =
                         (1. + (-4. * t).tanh() * (2. * m[2] as f64 / 255. - 1.) * 0.85).sqrt();
-                    *z += (a[j].0 * (PI * t / 2.).cos() * gain) as f32;
+                    // Evaluate both tapers across the centre to avoid a step for extreme attacks.
+                    let edge = air_tail(-t, left, m[2]) * air_tail(t, right, 255 - m[2]);
+                    *z += (a[j].0 * (PI * t / 2.).cos() * gain * edge) as f32;
                 }
             }
         }
@@ -913,7 +950,8 @@ fn resolve(sc: &Control, native: Option<&[f32]>, zone: usize) -> Option<Vec<Fram
     }
     // Recover local emphasis and consonant cues from the native guide.
     let gain = if let Some(x) = native {
-        let first = render(&rows, x.len());
+        // Keep the guide calibration independent of playback edge shaping.
+        let first = render_mode::<false>(&rows, x.len());
         let diff: Vec<_> = x
             .chunks(H)
             .zip(first.chunks(H))
@@ -1153,6 +1191,37 @@ pub(super) fn voice(sc: &Score, x: &[f32], text: &str) -> Option<Vec<f32>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn air_edge_preserves_steady_sound_and_clock() {
+        let mut m = [0; 52];
+        m[2] = 128;
+        m[47..].fill(q(-45.));
+        let quiet = [0; 52];
+        assert_eq!(air_drop(&m, &m), 0.);
+        assert_eq!(
+            render_air::<false>(&[m; 4], 4 * H, true),
+            render_mode::<false>(&[m; 4], 4 * H)
+        );
+        let rows = [quiet, m, quiet];
+        let new = render_air::<false>(&rows, 3 * H, true);
+        let old = render_mode::<false>(&rows, 3 * H);
+        assert_eq!(new.len(), old.len());
+        assert_eq!(new[H + 60..2 * H - 60], old[H + 60..2 * H - 60]);
+        for r in [0..H, 2 * H..3 * H] {
+            assert!(level(&new[r.clone()]) < level(&old[r]) - 3.);
+        }
+    }
+
+    #[test]
+    fn attack_bias_does_not_cut_the_other_half_or_step_at_centre() {
+        for half in [0, 32, 128, 255] {
+            let edge = |t| air_tail(t, 1., half);
+            assert_eq!(edge(-0.5), 1.);
+            assert!((edge(0.0021) - edge(-0.0021)).abs() < 0.02);
+        }
+        assert!(air_tail(0.2, 1., 0) < air_tail(0.2, 1., 128));
+    }
+
     #[test]
     fn glide_is_independent_of_clock_and_reaches_vowel() {
         for c in [C::Y, C::W] {
