@@ -242,11 +242,14 @@ fn render(rows: &[Frame], n: usize) -> Vec<f32> {
         }
         let mut knot = 0.;
         let mut wob = 0.;
+        let mut target_wob = 0.;
         for j in 0..len {
             if clocks[j] > knot {
                 knot += TAU;
-                wob = rng.uniform_f64(-0.012, 0.012);
+                target_wob = rng.uniform_f64(-0.012, 0.012);
             }
+            // Ease each cycle's amplitude change over ~1 ms.
+            wob += (target_wob - wob) * 0.04;
             let fade = (PI / 2. * ((j.min(len - 1 - j) as f64 + 0.5) / 156.).min(1.))
                 .sin()
                 .powi(2);
@@ -372,40 +375,23 @@ fn smile(m: &mut Frame, h: &[f64; 28], amount: f64, release: f64) {
     }
 }
 
-// Residual colour after smile and warmth, estimated from voiced windows
-// in three speaking registers. Only aggregate dB offsets.
-// Crossfade along both axes to avoid steps when pitch crosses registers.
-fn talk_colour(m: &mut Frame, h: &[f64; 28], g: &[f64; 12], vowel: f64) {
-    const CENTRES: [f64; 9] = [340., 680., 1110., 1650., 2450., 3550., 4800., 6400., 9000.];
-    const DB: [[f64; 9]; 3] = [
-        [-2.6, 1.1, 5., 4.4, 1., 1.3, 5.8, 2.5, 5.],
-        [-3.6, 0.6, 4.6, 4.5, 2., 5.2, 9., 8., 8.],
-        [-4.4, 1., 3.9, 1.2, 4.4, 7.2, 9., 9., 9.],
-    ];
+// Match the broad vowel colour only. Upper harmonics track rapid F0
+// movement, so lifting individual lines there can sound like chirps.
+fn talk_colour(m: &mut Frame, h: &[f64; 28], vowel: f64) {
     let f = hz(m);
     if f == 0. {
         return;
     }
-    let reg = ((f - 235.) / 57.).clamp(0., 2.);
-    let lo = (reg as usize).min(1);
-    let mix = reg - lo as f64;
-    let curve: [f64; 9] = std::array::from_fn(|i| DB[lo][i] * (1. - mix) + DB[lo + 1][i] * mix);
-    let gain = |u: f64| {
-        let j = CENTRES.partition_point(|&c| c < u).clamp(1, 8);
-        let t = ((u - CENTRES[j - 1]) / (CENTRES[j] - CENTRES[j - 1])).clamp(0., 1.);
-        curve[j - 1] + t * (curve[j] - curve[j - 1])
-    };
+    let reg = ((f - 235.) / 114.).clamp(0., 1.);
     let strength = 0.66 + 0.34 * vowel;
     for (j, &u) in h.iter().enumerate() {
-        if m[4 + j] != 0 {
-            m[4 + j] = q(val(m[4 + j]) + strength * gain(u));
+        if m[4 + j] == 0 || u >= 3000. {
+            continue;
         }
-    }
-    // Keep unvoiced sibilants and stop bursts out of the high-band lift.
-    for (j, &u) in g.iter().enumerate() {
-        if u > 3000. && m[40 + j] != 0 {
-            m[40 + j] = q(val(m[40 + j]) + vowel * gain(u).clamp(0., 6.));
-        }
+        let gain = -(1.6 + 1.2 * reg) * bell(u, 330., 180.)
+            + (3.8 - 0.9 * reg) * bell(u, 1160., 330.)
+            + (2.4 - 1.7 * reg) * bell(u, 1720., 320.);
+        m[4 + j] = q(val(m[4 + j]) + strength * gain);
     }
 }
 
@@ -754,7 +740,7 @@ fn resolve(sc: &Score, x: &[f32], zone: usize) -> Option<Vec<Frame>> {
         }
         warmth(m, &h, w[i]);
         smile(m, &h, spread[i] * w[i], end[i]);
-        talk_colour(m, &h, &g, w[i]);
+        talk_colour(m, &h, w[i]);
     }
     Some(rows)
 }
@@ -903,20 +889,24 @@ mod tests {
     #[test]
     fn talk_colour_is_voiced_only_and_preserves_pitch_and_phase() {
         let h = grid::<28>(10800.);
-        let g = grid::<12>(11000.);
         let mut m = [q(-40.); 52];
         set(&mut m, 0.);
         let before = m;
-        talk_colour(&mut m, &h, &g, 1.);
+        talk_colour(&mut m, &h, 1.);
         assert_eq!(m, before);
         for f in [180., 235., 292., 349., 402.] {
             let mut m = before;
             set(&mut m, f);
             m[31] = 0;
             let old = m;
-            talk_colour(&mut m, &h, &g, 1.);
+            talk_colour(&mut m, &h, 1.);
             assert_eq!(m[..4], old[..4]);
-            assert_eq!(m[31..40], old[31..40]);
+            assert_eq!(m[32..], old[32..]);
+            for (i, &u) in h.iter().enumerate() {
+                if u >= 3000. {
+                    assert_eq!(m[4 + i], old[4 + i]);
+                }
+            }
             assert!(m[4] < old[4]);
             assert!(m[4..31].iter().any(|&v| v > old[4]));
         }
