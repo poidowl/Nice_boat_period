@@ -139,6 +139,89 @@ fn energy(x: &[f64], f: f64) -> f64 {
 #[path = "soft_pi.rs"]
 pub mod soft_pi;
 
+// Mean trajectory of two vowel runs, relative pitch in cents on normalized
+// time. No waveform or voice-specific absolute register is needed.
+fn arc55(rows: &mut [Frame]) {
+    const ARC: [f64; 201] = [
+        -882.0, -781.0, -681.0, -617.0, -594.0, -577.0, -563.0, -532.0, -500.0, -476.0, -452.0,
+        -427.0, -403.0, -384.0, -365.0, -347.0, -331.0, -317.0, -304.0, -266.0, -221.0, -189.0,
+        -160.0, -138.0, -110.0, -82.0, -57.0, -17.0, 29.0, 71.0, 114.0, 133.0, 140.0, 148.0, 154.0,
+        175.0, 204.0, 216.0, 220.0, 253.0, 288.0, 310.0, 321.0, 343.0, 379.0, 405.0, 418.0, 425.0,
+        432.0, 439.0, 446.0, 453.0, 460.0, 467.0, 472.0, 478.0, 484.0, 492.0, 500.0, 517.0, 535.0,
+        552.0, 564.0, 575.0, 584.0, 591.0, 598.0, 603.0, 608.0, 612.0, 617.0, 622.0, 628.0, 634.0,
+        638.0, 641.0, 644.0, 645.0, 647.0, 647.0, 645.0, 643.0, 639.0, 635.0, 631.0, 628.0, 624.0,
+        619.0, 614.0, 609.0, 602.0, 595.0, 584.0, 572.0, 562.0, 556.0, 551.0, 548.0, 545.0, 535.0,
+        504.0, 472.0, 454.0, 440.0, 426.0, 412.0, 399.0, 386.0, 372.0, 357.0, 335.0, 312.0, 264.0,
+        213.0, 189.0, 174.0, 162.0, 153.0, 141.0, 129.0, 97.0, 60.0, 48.0, 41.0, 35.0, 29.0, 18.0,
+        6.0, -30.0, -75.0, -98.0, -113.0, -126.0, -137.0, -153.0, -170.0, -185.0, -199.0, -213.0,
+        -226.0, -238.0, -249.0, -259.0, -267.0, -274.0, -278.0, -281.0, -282.0, -284.0, -285.0,
+        -286.0, -286.0, -285.0, -284.0, -283.0, -283.0, -283.0, -284.0, -288.0, -292.0, -298.0,
+        -306.0, -315.0, -327.0, -339.0, -353.0, -366.0, -379.0, -391.0, -403.0, -414.0, -424.0,
+        -435.0, -450.0, -463.0, -473.0, -481.0, -488.0, -508.0, -553.0, -591.0, -603.0, -616.0,
+        -628.0, -640.0, -653.0, -668.0, -681.0, -697.0, -725.0, -750.0, -754.0, -759.0, -767.0,
+        -773.0, -777.0, -780.0, -776.0, -769.0, -763.0, -756.0,
+    ];
+    let voiced: Vec<_> = rows
+        .iter()
+        .enumerate()
+        .filter_map(|(i, m)| (hz(m) > 0.).then_some(i))
+        .collect();
+    let n = voiced.len();
+    if n < 8 {
+        return;
+    }
+    let first = voiced[0];
+    let span = voiced[n - 1] - first;
+    let diff: Vec<_> = voiced
+        .iter()
+        .map(|&i| {
+            let t = (i - first) as f64 / span as f64;
+            interp(&ARC, t * 200.) / 1200. - hz(&rows[i]).log2()
+        })
+        .collect();
+    // Match the audition's reflected Gaussian (sigma 2 voiced frames).
+    let pad: Vec<_> = diff[..8]
+        .iter()
+        .rev()
+        .chain(&diff)
+        .chain(diff[n - 8..].iter().rev())
+        .copied()
+        .collect();
+    let filtered = smooth(&pad, 2.);
+    let shift = &filtered[8..8 + n];
+    let mean = shift.iter().sum::<f64>() / n as f64;
+    // Ease off on very short replies. Back off the whole phrase together
+    // near the pitch limits, so the speaker's geometric mean is preserved.
+    let mut mix = 0.55 * ((n - 8) as f64 / 24.).min(1.);
+    for (&i, &v) in voiced.iter().zip(shift) {
+        let f = hz(&rows[i]);
+        let d = v - mean;
+        if d.abs() > 1e-10 {
+            let bound = if d > 0. { 650. } else { 65. };
+            mix = mix.min(((bound / f).log2() / d).max(0.));
+        }
+    }
+    for (&i, &v) in voiced.iter().zip(shift) {
+        let f = hz(&rows[i]) * (mix * (v - mean)).exp2();
+        set(&mut rows[i], f);
+    }
+}
+
+fn phrase_arcs(rows: &mut [Frame], events: &[crate::kuda::MoraEvent]) {
+    if std::env::var("KOE_ARC55").as_deref() == Ok("0") {
+        return;
+    }
+    let mut start = 0;
+    for e in events.iter().filter(|e| e.is_phrase_start) {
+        let boundary = ((e.a * 100.).round() as usize).min(rows.len());
+        if boundary > start {
+            arc55(&mut rows[start..boundary]);
+            start = boundary;
+        }
+    }
+    arc55(&mut rows[start..]);
+}
+
 fn render(rows: &[Frame], n: usize) -> Vec<f32> {
     let trim = std::env::var("KOE_AIR_EDGE").as_deref() != Ok("0");
     render_air::<false>(rows, n, trim)
@@ -1173,7 +1256,8 @@ pub(super) fn voice(sc: &Score, x: &[f32], text: &str) -> Option<Vec<f32>> {
         chink_sm: &sc.chink_sm,
         p_lung_sm: &sc.p_lung_sm,
     };
-    let rows = resolve(&controls, Some(x), register(text))?;
+    let mut rows = resolve(&controls, Some(x), register(text))?;
+    phrase_arcs(&mut rows, &sc.events);
     let mut y = render(&rows, x.len());
     steady_distance(&rows, &mut y);
     let peak = y.iter().map(|z| z.abs()).fold(0f32, f32::max);
@@ -1191,6 +1275,45 @@ pub(super) fn voice(sc: &Score, x: &[f32], text: &str) -> Option<Vec<f32>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn arc55_only_changes_pitch_and_keeps_the_register() {
+        let mut rows = [[93; 52]; 100];
+        for (i, m) in rows.iter_mut().enumerate() {
+            set(m, if (42..48).contains(&i) { 0. } else { 280. });
+        }
+        let before = rows;
+        arc55(&mut rows);
+        assert!(hz(&rows[38]) > 340. && hz(&rows[95]) < 240.);
+        let mut total = 0.;
+        for (a, b) in rows.iter().zip(before) {
+            assert_eq!(a[2..], b[2..]);
+            if hz(&b) == 0. {
+                assert_eq!(hz(a), 0.);
+            } else {
+                total += (hz(a) / hz(&b)).log2();
+            }
+        }
+        assert!((1200. * total / 94.).abs() < 0.1);
+    }
+
+    #[test]
+    fn arc55_handles_short_replies_and_extreme_registers() {
+        let mut rows = [[0; 52]; 100];
+        arc55(&mut rows);
+        for f in [66., 280., 649.] {
+            for m in &mut rows {
+                set(m, f);
+            }
+            let before = rows;
+            for n in 0..=8 {
+                arc55(&mut rows[..n]);
+            }
+            assert_eq!(rows, before);
+            arc55(&mut rows);
+            assert!(rows.iter().all(|m| (65.0..=650.0).contains(&hz(m))));
+        }
+    }
+
     #[test]
     fn air_edge_preserves_steady_sound_and_clock() {
         let mut m = [0; 52];
