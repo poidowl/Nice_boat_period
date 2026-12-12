@@ -1,7 +1,7 @@
 //! Spoken broadcast mask. Discard the full Fuse interval before inserting
 //! the four-mora cue. Never mix the censored PCM back into the transition.
 use mini_bunshinkyoku::audio::SAMPLE_RATE;
-use mini_bunshinkyoku::kuda::{synth_utterance_timed, KudaOptions, TimedUtterance};
+use mini_bunshinkyoku::kuda::{synth_utterance_timed, KudaOptions, KudaPreset, TimedUtterance};
 
 const MS: usize = SAMPLE_RATE as usize / 1000;
 
@@ -24,7 +24,7 @@ fn fade(samples: &mut [i16], from_start: bool) {
     }
 }
 
-fn cue(opts: &KudaOptions) -> Result<TimedUtterance, String> {
+fn mask_voice(opts: &KudaOptions) -> Result<KudaOptions, String> {
     let base = opts
         .flat_hz
         .or(opts.hz)
@@ -32,7 +32,22 @@ fn cue(opts: &KudaOptions) -> Result<TimedUtterance, String> {
     if !base.is_finite() || base <= 0. {
         return Err("invalid_mask_pitch".into());
     }
-    let voice = KudaOptions {
+    // Kawaii is the internal name of Neon. Keep the resolved voice bank
+    // and per-line overrides, including PC's extra aspiration. Flat pitch
+    // would take precedence over the four notes in the score builder.
+    if opts.preset == KudaPreset::Kawaii {
+        let p = opts.preset.defaults();
+        let mut voice = opts.clone();
+        voice.flat_hz = None;
+        voice.uta_hz = Some(melody(base));
+        voice.rate = Some(0.90);
+        voice.rd_base = Some((opts.rd_base.unwrap_or(p.rd_base) + 0.36).min(2.05));
+        voice.oq_floor = Some(opts.oq_floor.unwrap_or(p.oq_floor).max(0.76));
+        voice.talk_mc = false;
+        voice.astra_rings = false;
+        return Ok(voice);
+    }
+    Ok(KudaOptions {
         uta_hz: Some(melody(base)),
         uta_portamento_sec: 0.028,
         hz: Some(base),
@@ -44,7 +59,11 @@ fn cue(opts: &KudaOptions) -> Result<TimedUtterance, String> {
         asp_mid: Some(0.110),
         smile: Some(0.62),
         ..KudaOptions::default()
-    };
+    })
+}
+
+fn cue(opts: &KudaOptions) -> Result<TimedUtterance, String> {
+    let voice = mask_voice(opts)?;
     let mut tag = synth_utterance_timed("ねもたん", &voice, &[])?;
     let end = tag.mouth.last().ok_or("missing_mask_mouth")?.end_ms;
     tag.pcm.truncate((end as usize + 46) * MS);
@@ -144,6 +163,48 @@ pub(super) fn replace(line: &mut TimedUtterance, opts: &KudaOptions) -> Result<(
 mod tests {
     use super::*;
     use mini_bunshinkyoku::audio::encode_wav_mono16;
+    #[test]
+    fn neon_duo_keep_voice_and_transpose_after_overrides() {
+        use mini_bunshinkyoku::kuda::{apply_voice_override, VoiceBank};
+        let bank = VoiceBank::load_optional(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("work/voices.json.example")
+                .as_path(),
+        );
+        for (speaker, base) in [("Mac", 296.), ("PC", 140.)] {
+            let mut opts = bank.options_for(speaker);
+            let v = mask_voice(&opts).unwrap();
+            assert_eq!(v.preset, KudaPreset::Kawaii);
+            assert_eq!(v.uta_hz, Some(melody(base)));
+            assert_eq!(
+                (v.asp, v.asp_mid, v.smile),
+                (opts.asp, opts.asp_mid, opts.smile)
+            );
+            let tag = cue(&opts).unwrap();
+            assert_eq!(tag.mora_starts_ms.len(), 4);
+            assert!(tag.pcm.iter().all(|s| s.unsigned_abs() <= 12000));
+            if let Ok(dir) = std::env::var("NEMO_PREVIEW") {
+                let mut demo =
+                    synth_utterance_timed("きょうの、おやつは、ぷりんです。", &opts, &["ぷりん"])
+                        .unwrap();
+                replace(&mut demo, &opts).unwrap();
+                for (label, t) in [("solo", &tag), ("line", &demo)] {
+                    std::fs::write(
+                        format!("{dir}/{speaker}-{label}.wav"),
+                        encode_wav_mono16(t.sr, &t.pcm),
+                    )
+                    .unwrap();
+                }
+                println!("{speaker} {:?}", tag.mouth);
+            }
+            opts.flat_hz = Some(base);
+            apply_voice_override(&mut opts, 1.15, 1.05, 0.8);
+            let raised = mask_voice(&opts).unwrap();
+            assert_eq!(raised.flat_hz, None);
+            assert_eq!(raised.uta_hz, Some(melody(base * 1.05)));
+            assert_eq!(raised.asp_mid, opts.asp_mid);
+        }
+    }
     #[test]
     fn falsetto_intervals_and_splice() {
         let notes = melody(180.);

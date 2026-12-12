@@ -1,4 +1,5 @@
-{"kind":"CODE","file":"nemotan","title":"ピー音を裏声に交代","detail":"伏せた言葉は「ねもたん」に","en":"A soft falsetto replaces the beep","code":"let octave = 2.0 * base_hz;","result":"話者の声から1オクターブ上へ"}
+{"kind":"CODE","file":"nemotan","title":"漫才コンビの裏声を調整","detail":"ねもたんも二人の声で","en":"Mac and PC keep their own Neon voices","code":"let mut voice = opts.clone();","result":"息の多さも話者ごとに引き継ぐ"}
+{"kind":"CODE","file":"nemotan","title":"二人の音程を別々に指定","detail":"それぞれの声から1オクターブ上","en":"One octave up from each voice","code":"voice.uta_hz = Some(melody(base));","result":"標準設定  Mac 592 Hz / PC 280 Hz"}
 {"kind":"CODE","file":"nemotan","title":"ね・も・た・んの四音","detail":"もで上げて、んで下げる","en":"Four notes for Ne Mo Ta N","code":"[0., 2., 0., -2.]","result":"音のつなぎ目もなめらかに"}
 {"kind":"TEST","title":"声に混じる電子音を追う","detail":"同じ十の台詞で高音の山を比較","en":"Tracking chirps across ten spoken lines","code":"if m[4 + j] == 0 || u >= 3000. {","result":"強い高音の割合  18.5% → 4.3%"}
 {"kind":"CODE","title":"高音の強調を控える","detail":"母音の響きは残して耳に優しく","en":"Keep vowel colour below 3 kHz","code":"if m[4 + j] == 0 || u >= 3000. {","result":"高域の上乗せを止めました"}
