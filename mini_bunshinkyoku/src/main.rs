@@ -3851,7 +3851,7 @@ fn manzai_solo_preserves_masks_and_other_speakers() {
         let track = &masked.voice_track;
         assert_eq!(track.windows.len(), 1);
         let (a, b) = track.windows[0];
-        assert_eq!(track.at(a-1), if who == "Mac" { "Mac / Solo+ / KOE1" } else { "Neon" });
+        assert_eq!(track.at(a-1), if who == "Mac" { "Mac / Solo+ R2 / KOE1" } else { "Neon" });
         assert_eq!(track.at(a), "Soft Pi / KOE1");
         assert_eq!(track.at(b-1), track.mask);
         assert_eq!(track.at(b), track.body);
@@ -3868,6 +3868,13 @@ fn manzai_solo_preserves_masks_and_other_speakers() {
             std::fs::write(format!("{dir}/soft_pi.wav"),
                 mini_bunshinkyoku::audio::encode_wav_mono16(24_000, &masked.samples[a..b])).unwrap();
         }
+        let edges = work.join("mac_edge.off");
+        std::fs::write(&edges, "").unwrap();
+        let previous = go(who, AirState::Live, &[], true);
+        assert_eq!(previous.voice_track.body, if who == "Mac" { "Mac / Solo+ / KOE1" } else { "Astra Solo / KOE1" });
+        assert_eq!(previous.samples == new.samples, who == "PC");
+        assert_eq!(*previous.mouth, *new.mouth);
+        std::fs::remove_file(edges).unwrap();
         let switch = work.join("mac_smile.off");
         std::fs::write(&switch, "").unwrap();
         let plain = go(who, AirState::Live, &[], true);
