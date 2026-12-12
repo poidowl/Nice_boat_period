@@ -1,6 +1,6 @@
-{"kind":"CODE","title":"司会の滑舌練習 ④","detail":"は・ひ・ふ・へ・ほ","en":"Five ways to shape the breath","code":"let mix = (PI * phase).sin();","result":"子音の中央を中心に調整"}
-{"kind":"CODE","title":"「ひ」は舌を上げる","detail":"ひとつ・ひかり・ひるま","en":"Focus the hiss in HI around 3.3 kHz","code":"if mix != 0. {","result":"ひゃ・ひゅ・ひょも同じ狙い"}
-{"kind":"CODE","title":"「ふ」は唇で息を絞る","detail":"ふたつ・ふゆ・ふるさと","en":"Soften the high hiss of FU","code":"let (focus, mix) = breath[i];","result":"高域を最大3.5 dB抑える"}
+{"kind":"CODE","title":"司会の滑舌練習 ⑤","detail":"ザ・ジ・ヤ・ワの発声動作","en":"Plan a gesture for each Z, J, Y or W","code":"if let Some(action) = plan {","result":"ひとつの動作を10ミリ秒ごとに展開"}
+{"kind":"CODE","title":"やま・わたし・やわらかい","detail":"次の母音まで滑らかに移動","en":"Glide from Y or W into the vowel","code":"let open = u * u * (3. - 2. * u);","result":"母音の途中で動きを止める"}
+{"kind":"CODE","title":"ざせき・じかん","detail":"ザ行は声を残して摩擦を抑える","en":"Keep the buzz while easing the hiss","code":"form[3] += 2. * pulse;","result":"フレーズの頭では摩擦をさらに抑える"}
 {"kind":"CODE","title":"司会が「ま」を練習中","detail":"声色の変化を７点で記録","en":"The host learns MA in seven steps","code":"ma_colour(&mut rows[i], step, mix);","result":"音程は司会のまま"}
 {"kind":"CODE","title":"次が「ん」なら口を閉じる","detail":"まん・また の違いを試す","en":"Close into N or keep MA open","code":"1. + open * if nasal { 5. } else { 3. }","result":"次の音に合わせて発声"}
 {"kind":"CODE","title":"母音の息を控えめに","detail":"子音と音の境目を残す","en":"Soften air inside voiced vowels","code":"quiet_vowel(&mut rows[i], mix * vowel[i]);","result":"母音の中央で最大10 dB減"}

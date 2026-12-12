@@ -578,6 +578,49 @@ fn breath_colour(c: C, v: &str, pal: bool, phase: f64) -> (f64, f64) {
     }
 }
 
+// One articulation per event. No frame indices or clock in this description.
+// The caller maps the consonant to [0,1) and the vowel to [1,2].
+#[derive(Clone, Copy)]
+enum Gesture {
+    Glide { from: [f64; 4], to: [f64; 4] },
+    Buzz { closure: f64 },
+}
+
+impl Gesture {
+    fn plan(c: C, v: &str, phrase_start: bool) -> Option<Self> {
+        match c {
+            C::Y | C::W => Some(Self::Glide {
+                from: target(if c == C::Y { "y" } else { "w" }),
+                to: target(v),
+            }),
+            C::Z | C::J => Some(Self::Buzz {
+                closure: if phrase_start { 4. } else { 1.5 },
+            }),
+            _ => None,
+        }
+    }
+
+    fn apply(self, phase: f64, form: &mut [f64; 4], air: &mut f64) {
+        match self {
+            Self::Glide { from, to } if (0.0..1.30).contains(&phase) => {
+                // Retain the glide into the vowel, then meet the vowel at zero slope.
+                let u = ((phase - 0.58) / 0.72).clamp(0., 1.);
+                let open = u * u * (3. - 2. * u);
+                for j in 0..4 {
+                    form[j] = from[j] + open * (to[j] - from[j]);
+                }
+            }
+            Self::Buzz { closure } if (0.0..1.0).contains(&phase) => {
+                // Ease friction while retaining the periodic part of voiced Z/J.
+                let pulse = (PI * phase).sin();
+                *air -= closure * pulse * (1. - phase);
+                form[3] += 2. * pulse;
+            }
+            _ => {}
+        }
+    }
+}
+
 fn resolve(sc: &Score, x: &[f32], zone: usize) -> Option<Vec<Frame>> {
     let count = x.len().div_ceil(H);
     let h = grid::<28>(10800.);
@@ -607,6 +650,11 @@ fn resolve(sc: &Score, x: &[f32], zone: usize) -> Option<Vec<Frame>> {
             e.v.map(|v| v.as_str()).unwrap_or("u")
         };
         let b = e.c_end;
+        let plan = if b > e.a && e.e > b && e.v.is_some() && !e.devoiced {
+            Gesture::plan(e.c, v, e.is_phrase_start)
+        } else {
+            None
+        };
         for i in (e.a * 100.) as usize..((e.e * 100.).ceil() as usize).min(count) {
             let t = (i as f64 + 0.5) * 0.01;
             if t < e.a || t >= e.e {
@@ -715,6 +763,14 @@ fn resolve(sc: &Score, x: &[f32], zone: usize) -> Option<Vec<Frame>> {
                 let phase = (t - e.a) / (b - e.a);
                 breath[i] = breath_colour(e.c, v, e.pal, phase);
                 release_db[i] += sibilant_db(e.c, phase);
+            }
+            if let Some(action) = plan {
+                let phase = if cons {
+                    (t - e.a) / (b - e.a)
+                } else {
+                    1. + (t - b) / (e.e - b)
+                };
+                action.apply(phase, &mut form[i], &mut release_db[i]);
             }
             if e.pal && (b - 0.016..b + 0.024).contains(&t) {
                 form[i] = target("y")
@@ -1018,6 +1074,42 @@ pub(super) fn voice(sc: &Score, x: &[f32], text: &str) -> Option<Vec<f32>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn glide_is_independent_of_clock_and_reaches_vowel() {
+        for c in [C::Y, C::W] {
+            let plan = Gesture::plan(c, "a", false).unwrap();
+            let mut air = 0.;
+            let mut f = target("a");
+            let mut distance = f64::INFINITY;
+            for tick in 0..=130 {
+                let phase = tick as f64 / 100.;
+                f = target("a");
+                plan.apply(phase, &mut f, &mut air);
+                let d = (f[1] - target("a")[1]).abs();
+                assert!(d <= distance);
+                distance = d;
+            }
+            assert_eq!(f, target("a"));
+            assert_eq!(air, 0.);
+        }
+        assert!(Gesture::plan(C::K, "a", true).is_none());
+    }
+
+    #[test]
+    fn buzz_preserves_vowel_and_softens_initial_noise() {
+        for c in [C::Z, C::J] {
+            let sample = |start, phase| {
+                let mut f = target("b");
+                let mut air = 0.;
+                Gesture::plan(c, "i", start).unwrap().apply(phase, &mut f, &mut air);
+                (f, air)
+            };
+            assert!(sample(true, 0.4).1 < sample(false, 0.4).1);
+            assert!(sample(false, 0.4).0[3] > target("b")[3]);
+            assert_eq!(sample(true, 1.), (target("b"), 0.));
+        }
+    }
+
     #[test]
     fn breath_tracks_place_and_only_shapes_frication() {
         let hi = breath_colour(C::H, "i", false, 0.5);
