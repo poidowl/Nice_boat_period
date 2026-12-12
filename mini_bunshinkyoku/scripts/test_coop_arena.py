@@ -141,8 +141,10 @@ class CoopArenaUnitTest(unittest.TestCase):
         self.assertIn("LOCKED REFEREE ENGINE", p2_prompt)
         self.assertIn("BLUE_SECRET", p2_prompt)
         self.assertNotIn("RED_SECRET", p2_prompt)
+        # 行番号がちゃんと付いており、EDIT: @@ replace が正確に指せること
+        self.assertIn("  1| function thinkP2", p2_prompt)
 
-    def test_nodejs_runtime_execution_and_telemetry(self):
+    def test_nodejs_runtime_execution_ko_and_shockwave_pulses(self):
         if not shutil.which("node"):
             self.skipTest("node not installed")
         bundled = ca.bundle_arena(
@@ -152,41 +154,89 @@ class CoopArenaUnitTest(unittest.TestCase):
             ca.STARTER_VISUAL,
             ca.STARTER_SHADER,
         )
-        # 実 index.html と同じ new Function("THREE", "scene", "camera", "Math", "document", "STAGE", src) で実行
+        chk = cc.check(bundled)
+        # 実 index.html と同じ wrapped ソースを new Function("THREE", "scene", "camera", "Math", "document", "STAGE", src) で実行
         harness = (
             "const ctx = {\n"
-            "  fillStyle: '', strokeStyle: '', lineWidth: 1,\n"
-            "  fillRect(){}, clearRect(){}, beginPath(){}, moveTo(){}, lineTo(){},\n"
+            "  fillStyle: '', strokeStyle: '', lineWidth: 1, lineCap: 'round', globalCompositeOperation: 'source-over',\n"
+            "  fillRect(){}, strokeRect(){}, clearRect(){}, beginPath(){}, moveTo(){}, lineTo(){},\n"
             "  arc(){}, ellipse(){}, stroke(){}, fill(){}, save(){}, restore(){}, translate(){}, rotate(){}\n"
             "};\n"
-            "let lastTelem = null;\n"
+            "let lastTelem = null, pulses = 0;\n"
             "const STAGE = {\n"
             "  W: 640, H: 360,\n"
             "  canvas2d(){ return { ctx: ctx, W: 640, H: 360 }; },\n"
             "  hex(n){ return '#' + n.toString(16).padStart(6, '0'); },\n"
             "  rgba(n, a){ return 'rgba(0,0,0,' + a + ')'; },\n"
+            "  glow(){},\n"
             "  shader(){},\n"
-            "  pulse(){},\n"
+            "  pulse(){ pulses++; },\n"
             "  telemetry(o){ lastTelem = o; }\n"
             "};\n"
             "const fn = new Function('THREE', 'scene', 'camera', 'Math', 'document', 'STAGE', "
-            + json.dumps(bundled)
+            + json.dumps(chk.wrapped())
             + ");\n"
             "const upd = fn({}, {}, {}, Math, {}, STAGE);\n"
             "if (typeof upd !== 'function') process.exit(2);\n"
-            "for (let i = 0; i < 180; i++) { upd(i / 60, 1 / 60); }\n"
+            "for (let i = 0; i < 900; i++) { upd(i / 60, 1 / 60); }\n"
             "if (!lastTelem) process.exit(3);\n"
-            "console.log(JSON.stringify(lastTelem));\n"
+            "console.log(JSON.stringify({ telem: lastTelem, pulses: pulses }));\n"
         )
         proc = subprocess.run(["node", "-e", harness], capture_output=True, text=True, timeout=10)
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        out = json.loads(proc.stdout.strip())
-        self.assertEqual(out["bout"], 1)
-        self.assertGreater(out["roundTime"], 2.0)
-        self.assertEqual(out["p1Hp"], 100)
-        self.assertEqual(out["p2Hp"], 100)
+        res = json.loads(proc.stdout.strip())
+        out = res["telem"]
+        # 棒立ちではなく開幕から実戦が回り、ヒット・衝撃波 pulse・KO勝利が発生していること！
+        self.assertGreaterEqual(out["p1Wins"] + out["p2Wins"], 1)
+        self.assertGreater(out["p1Hits"] + out["p2Hits"], 5)
+        self.assertGreater(res["pulses"], 0)
 
-    def test_live_stats_read_and_losing_fighter_coaching(self):
+    def test_engine_lock_audit_and_anti_washout_guards(self):
+        # ダメージ処理も勝敗もない壊れた engine.js だと design_turns(4) 到達時に最大2ターン緊急延長される
+        dead_eng = "function stepArena(STATE, STAGE, t, dt, thinkP1, thinkP2) { thinkP1({}, {}, {}); thinkP2({}, {}, {}); }"
+        piece = {"turn": 4, "design_turns": 4, "arena_spec": "1. Rules\n" * 10, "engine_code": dead_eng}
+        self.assertEqual(ca.target_module_for_turn(piece, 4), ("design", "engine"))
+        self.assertEqual(ca.target_module_for_turn(piece, 5), ("design", "engine"))
+        # 最大延長を超えたら battle へ移行し、一度 battle に入ったら二度と engine は開かない
+        self.assertEqual(ca.target_module_for_turn(piece, 6)[0], "battle")
+        piece["arena_phase"] = "battle"
+        self.assertEqual(ca.target_module_for_turn(piece, 4)[0], "battle")
+
+        # visual.js で STAGE.glow(true) を閉じ忘れた場合は拒否されること
+        base = dict(
+            engine_code=ca.STARTER_ENGINE,
+            fighter1_code=ca.STARTER_FIGHTER1,
+            fighter2_code=ca.STARTER_FIGHTER2,
+            visual_code=ca.STARTER_VISUAL,
+            shader_code=ca.STARTER_SHADER,
+        )
+        bad_vis = "function renderVisual(STATE, ctx, STAGE, t, dt) { STAGE.glow(true); ctx.fillRect(0, 0, 10, 10); }"
+        ok, _, rsn = ca.validate_arena_edit("visual", bad_vis, **base)
+        self.assertFalse(ok)
+        self.assertIn("unclosed_STAGE_glow", rsn)
+
+        # 行番号プレフィックス付きの編集行がきれいに剥がされること
+        cleaned = ca.sanitize_edit_lines(["@@ replace 1-2", "  1| const a = 1;", " 12 | return a;"])
+        self.assertEqual(cleaned, ["@@ replace 1-2", "const a = 1;", "return a;"])
+
+    def test_should_close_does_not_kill_arena_on_stall(self):
+        piece = {
+            "arena": True,
+            "split": False,
+            "endless": False,
+            "max_turns": 24,
+            "lines": 850,
+            "code": ca.bundle_arena(
+                ca.STARTER_ENGINE, ca.STARTER_FIGHTER1, ca.STARTER_FIGHTER2,
+                ca.STARTER_VISUAL, ca.STARTER_SHADER,
+            ),
+            "started_at": 1000.0,
+            "last_grew_at": 1000.0,
+        }
+        # 30分経過しても行数目標や5分停滞で勝手に途中終了しないこと！
+        self.assertIsNone(mc.should_close(piece, now=2800.0))
+
+    def test_live_stats_read_losing_coaching_and_manzai_rivalry_sync(self):
         with tempfile.TemporaryDirectory() as td:
             work = Path(td)
             bdir = work / "browser_src"
@@ -204,7 +254,7 @@ class CoopArenaUnitTest(unittest.TestCase):
                     "p2Energy": 66,
                     "p1Hits": 5,
                     "p2Hits": 14,
-                    "p1Blocks": 1,
+                    "p1Blocks": 0,
                     "p2Blocks": 6,
                     "p1Whiffs": 9,
                     "p2Whiffs": 2,
@@ -216,21 +266,41 @@ class CoopArenaUnitTest(unittest.TestCase):
             self.assertIsNotNone(st)
             p1_note = ca.format_arena_stats_for_prompt(st, "fighter1")
             self.assertIn("COACHING ALERT (RED IS LOSING 1-4)", p1_note)
-            self.assertIn("hits=5", p1_note)
+            self.assertIn("high whiff count", p1_note)
+            self.assertIn("zero blocks", p1_note)
             p2_note = ca.format_arena_stats_for_prompt(st, "fighter2")
             self.assertIn("COACHING NOTE (BLUE LEADS 4-1)", p2_note)
             banter = ca.format_arena_stats_for_banter(st)
             self.assertIn("Red(Mac) 1 - 4 Blue(PC)", banter)
             self.assertIn("Blue(PC) LEADS", banter)
+            verdict = ca.crown_season_verdict_ja(st, lap=1)
+            self.assertIn("青コーナーPC", verdict)
 
-            # 0-0 停滞時は engine へバランス診断が出る
-            stale_note = ca.format_arena_stats_for_prompt(
-                {"bout": 1, "roundTime": 20.0, "p1Wins": 0, "p2Wins": 0, "p1Hp": 100, "p2Hp": 100},
-                "engine",
+            # 漫才プロンプト同期ブロック（live_studio_sync_en）と active_coder にもスコア＆コーナー対決が乗ること
+            (work / "coop_special.json").write_text(
+                json.dumps({
+                    "theme": "Self-Designed Coding Battle Arena",
+                    "goal": "Design & fight!",
+                    "arena": True,
+                    "design_turns": 4,
+                    "max_turns": 12,
+                }),
+                encoding="utf-8",
             )
-            self.assertIn("ENGINE BALANCE DIAGNOSTIC", stale_note)
+            state = mc.load_state(work)
+            mc._apply_special_if_needed(work, state)
+            state["piece"]["arena_spec"] = "1. GAME CONCEPT: High-voltage parry & guard-break karate\n2. PLAYER API: jab/heavy/parry\n" + ("x " * 30)
+            state["piece"]["turn"] = 5  # turn 5 (design_turns=4 -> battle index 1 -> fighter2 = Blue/PC!)
+            state["piece"]["arena_phase"] = "battle"
+            mc.save_state(work, state)
 
-    def test_special_json_arena_init_archive_and_carryover(self):
+            self.assertEqual(mc.active_coder(work), "robo")
+            sync_en = mc.live_studio_sync_en(work)
+            self.assertIn("[LIVE MARTIAL-ARTS ARENA SYNC]", sync_en)
+            self.assertIn("REFEREE ENGINE IS LOCKED", sync_en)
+            self.assertIn("Red(Mac) 1 - 4 Blue(PC)", sync_en)
+
+    def test_special_json_arena_init_archive_and_season2_rule_revision(self):
         with tempfile.TemporaryDirectory() as td:
             work = Path(td)
             (work / "coop_special.json").write_text(
@@ -254,17 +324,23 @@ class CoopArenaUnitTest(unittest.TestCase):
             self.assertEqual(p.get("arena_spec"), "")
             self.assertIn("stepArena", p.get("code") or "")
 
-            # 設計書と AI を更新してアーカイブ
-            p["arena_spec"] = "1. CONCEPT: Tactical duel\n2. API: strike/guard/dash\n3. WIN: First to 0 HP loses."
+            # 設計書と AI を更新してシーズン1完走＆アーカイブ
+            p["arena_spec"] = "1. CONCEPT: Tactical duel\n2. API: strike/guard/dash\n3. WIN: First to 0 HP loses." + (" more" * 15)
             p["fighter1_code"] = "function thinkP1(me, opp, world) { return { move: 1, action: 'strike' }; }"
-            arch = mc.archive_piece(work, st, "complete")
-            self.assertIsNotNone(arch)
+            mc.finish_piece(work, st, "complete")
+            mc.save_state(work, st)
 
-            # 次シーズンでアーカイブから復元できること
-            loaded = mc._load_archived_arena(work, p["theme"])
-            self.assertIsNotNone(loaded)
-            self.assertIn("Tactical duel", loaded["arena_spec"])
-            self.assertIn("action: 'strike'", loaded["fighter1_code"])
+            # 次シーズン開始時: 前シーズンのコードは引き継ぎつつ、prev_arena_spec に旧仕様が入り Turn 0 で新ルール改定会議(spec)が開かれること！
+            st2 = mc.load_state(work)
+            changed2 = mc._apply_special_if_needed(work, st2)
+            self.assertTrue(changed2)
+            p2 = st2["piece"]
+            self.assertEqual(p2["lap"], 2)
+            self.assertEqual(p2["arena_spec"], "")
+            self.assertIn("Tactical duel", p2["prev_arena_spec"])
+            self.assertEqual(ca.target_module_for_turn(p2, 0), ("design", "spec"))
+            self.assertIn("PREVIOUS SEASON SPEC", ca.spec_design_user(p2))
+            self.assertIn("action: 'strike'", p2["fighter1_code"])
 
 
 if __name__ == "__main__":

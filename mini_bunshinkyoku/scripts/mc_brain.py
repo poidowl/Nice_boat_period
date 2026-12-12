@@ -479,20 +479,22 @@ class McBrain:
             parts.append("直前の漫才のやりとり（自然に触れられれば軽く絡めてOK）:\n" + "\n".join(banter))
         if self._translator is not None:
             en_parts = [f"Code update ({layer or 'piece'}) on '{theme or label}'."]
-            if edit_summary:
+            if edit_summary and not _is_raw_code_stat(edit_summary):
                 en_parts.append(f"Summary: {edit_summary.strip()}")
-            if code_lines > 0:
-                en_parts.append(f"Total {int(code_lines)} lines.")
             if snippets:
                 en_parts.append("Snippets:\n" + "\n".join(snippets[:6]))
             if banter:
                 en_parts.append("Recent banter:\n" + "\n".join(banter))
-            en_parts.append("Summarize the visible upgrade in ONE short energetic English sentence (under 15 words).")
+            en_parts.append(
+                "Explain the visible or gameplay EFFECT of this change (NO filenames, variable names, or line counts) "
+                "in ONE short energetic English sentence (under 15 words)."
+            )
             res = self._ask_raw("\n".join(en_parts), mode="narrate_code_change", force=force, max_tokens=56, system_prompt=MC_SYSTEM_EN)
             if res is None:
                 return None, fb_en
             raw, meta = res
-            en_clean = clean_en_diff_line(raw, max_chars=120) or fb_en
+            en_cand = clean_en_diff_line(raw, max_chars=120)
+            en_clean = en_cand if (en_cand and not _is_raw_code_stat(en_cand)) else fb_en
             self.last_en = en_clean
             ja_clean = clean_mc_line(self._translator(en_clean))
             if not ja_clean:
@@ -542,24 +544,35 @@ class McBrain:
         theme: str = "",
         latest_diff: str = "",
         quark_insight: str = "",
+        arena_score: str = "",
     ) -> str | None:
-        """二人の漫才の流れ＋今の制作状況を受けて、司会ぬくみが1文だけ合いの手ツッコミを入れる。"""
+        """二人の漫才の流れ＋今の制作/対戦状況を受けて、司会ぬくみが1文だけ合いの手ツッコミを入れる。"""
         banter = [b.strip()[:90] for b in (recent_banter or []) if b and b.strip()][-2:]
         if not banter:
             return None
         label = (title_ja or theme or "制作中の作品").strip()
-        parts = [f"現在制作中の作品: 『{label}』"]
+        parts = [f"現在進行中の企画: 『{label}』"]
+        if arena_score:
+            parts.append(f"リアルタイム対戦戦績: {arena_score.strip()[:120]}")
         if latest_diff:
-            parts.append(f"最新の画面進化: {latest_diff.strip()[:100]}")
+            parts.append(f"最新の画面・AI進化: {latest_diff.strip()[:100]}")
         if quark_insight:
             parts.append(f"PC(Quark長期記憶)の指摘: {quark_insight.strip()[:110]}")
         parts.append("直前のMacとPCの漫才:\n" + "\n".join(banter))
         if self._translator is not None:
-            parts.append(
-                "Add ONE short, witty English MC interjection tying their banter to the live visual (under 16 words, plain English only)."
-            )
+            if arena_score:
+                parts.append(
+                    "Act as a hype ringside fight announcer & comedy MC: add ONE punchy English interjection "
+                    "tying their trash-talk to the live fight score (under 16 words, plain English only)."
+                )
+            else:
+                parts.append(
+                    "Add ONE short, witty English MC interjection tying their banter to the live visual (under 16 words, plain English only)."
+                )
         else:
             parts.append(
+                "二人の煽り合いと今の試合展開・画面進化を噛み合わせる、リングアナ兼司会としての熱い合いの手ツッコミを自然な関西弁1文(50文字以内)で！"
+                if arena_score else
                 "二人の会話と今の画面制作を噛み合わせる、司会としての軽快な合いの手・ツッコミを自然な関西弁1文(50文字以内)で！"
             )
         return self._ask("\n".join(parts), mode="chime_banter", max_tokens=110)

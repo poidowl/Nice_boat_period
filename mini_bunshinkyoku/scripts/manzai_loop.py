@@ -1596,6 +1596,7 @@ class Show:
                 theme=digest.get("theme") or topic,
                 latest_diff=digest.get("latest_diff") or "",
                 quark_insight=self.chronicle.latest_insight(),
+                arena_score=digest.get("arena_score") or "",
             )
             if line:
                 self.log("mc_llm", text=line, action="chime_banter", **self.mc_brain.last_meta)
@@ -1800,6 +1801,14 @@ class Show:
             )
             if sync_block:
                 about += sync_block + "\n"
+                if "[LIVE MARTIAL-ARTS ARENA SYNC]" in sync_block:
+                    my_corner = "RED CORNER (Mac, fighter `thinkP1`)" if k == "maru3" else "BLUE CORNER (PC, fighter `thinkP2`)"
+                    foe_corner = "BLUE CORNER (PC)" if k == "maru3" else "RED CORNER (Mac)"
+                    about += (
+                        f"Your Arena Role: You are {my_corner} facing {foe_corner}! "
+                        "Don't talk like a quiet painter — banter like a fiery stand-up comic AND rival fighting-game coder! "
+                        "Debate the martial-arts rules you two invented, brag or complain about the live KO score & hitboxes, and call your next killer AI move!\n"
+                    )
         else:
             about = f"Your partner is {partner}. The topic is 「{topic}」.\n"
         if k == "maru3" and getattr(self.brains.get("robo"), "is_quark", lambda: False)():
@@ -2735,15 +2744,42 @@ class Show:
                 )
                 self.log("lc_coop", phase=st.get("phase"), result=st.get("result"), theme=st.get("theme"),
                          turns=st.get("turns"), turn=st.get("turn"), rolled_back=st.get("rolled_back"))
-                if st.get("result") == "turns" and (st.get("edit_added") or st.get("edit_summary")) and self.mc_llm_on():
-                    self._pending_mc_code = {
-                        "title_ja": st.get("title_ja") or "",
-                        "theme": st.get("theme") or "",
-                        "layer": st.get("split_target") or "",
-                        "edit_summary": st.get("edit_summary") or "",
-                        "edit_added": list(st.get("edit_added") or [])[:12],
-                        "code_lines": int(st.get("code_lines") or 0),
-                    }
+                if self.mc_llm_on():
+                    if st.get("arena_verdict_ja"):
+                        self._pending_mc_action = (
+                            f"自作格闘アリーナ『{st.get('title_ja') or st.get('theme') or 'AIバトル'}』シーズン決着！",
+                            str(st["arena_verdict_ja"]),
+                        )
+                    elif st.get("arena_milestone") == "engine_locked":
+                        self._record_mc_changelog(
+                            layer="ENGINE",
+                            text_en="Referee engine LOCKED! Red(Mac) vs Blue(PC) live AI fight begins!",
+                            code_lines=int(st.get("code_lines") or 0),
+                        )
+                        self._pending_mc_action = (
+                            "格闘エンジン凍結ゴング！ルール改変終了、ここからは自作システム上で赤コーナーMac対青コーナーPCのガチAIバトル開幕！",
+                            st.get("title_ja") or st.get("theme") or "",
+                        )
+                    elif st.get("arena_milestone") == "spec_ready":
+                        spec_sum = str(st.get("arena_spec_summary") or "Self-designed martial-arts rules drafted")
+                        self._record_mc_changelog(
+                            layer="SPEC",
+                            text_en=f"New rules: {spec_sum}"[:135],
+                            code_lines=int(st.get("code_lines") or 0),
+                        )
+                        self._pending_mc_action = (
+                            "二人が自作格闘システムのルール設計書を完成させて実装フェーズへ突入！",
+                            spec_sum[:90],
+                        )
+                    elif st.get("result") == "turns" and (st.get("edit_added") or st.get("edit_summary")):
+                        self._pending_mc_code = {
+                            "title_ja": st.get("title_ja") or "",
+                            "theme": st.get("theme") or "",
+                            "layer": st.get("split_target") or "",
+                            "edit_summary": st.get("edit_summary") or "",
+                            "edit_added": list(st.get("edit_added") or [])[:12],
+                            "code_lines": int(st.get("code_lines") or 0),
+                        }
             elif subj.kind == "kikaku":
                 # 企画会議。案出しと投票はモデル、当選は制作のリストへ（配信の中では作らない）。
                 st = sp.play_kikaku(self.work, subj, {k: (bb.url, bb.model, bb.gate) for k, bb in self.brains.items()},
