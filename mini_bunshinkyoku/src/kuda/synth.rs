@@ -340,6 +340,7 @@ pub struct PresetParams {
 /// Synthesis options for [`synth_kuda`].
 #[derive(Clone, Debug)]
 pub struct KudaOptions {
+    pub astra_rings: bool,
     pub preset: KudaPreset,
     pub sr_out: u32,
     pub seed: i64,
@@ -408,6 +409,7 @@ pub struct KudaOptions {
 impl Default for KudaOptions {
     fn default() -> Self {
         Self {
+            astra_rings: false,
             preset: KudaPreset::Clear,
             sr_out: 24000,
             seed: 2024,
@@ -728,7 +730,10 @@ pub fn synth_kuda(text: &str, opts: &KudaOptions) -> KudaOutput {
         initial_lung: opts.initial_lung,
     };
 
-    let sc = build_score(text, &score_opts);
+    let mut sc = build_score(text, &score_opts);
+    if opts.astra_rings {
+        rings(&mut sc, opts.seed);
+    }
     let n = sc.n;
     let m_cur = sc.m_cur;
     let extra_epi = sc.epi_len - 4;
@@ -1731,5 +1736,39 @@ pub fn synth_kuda(text: &str, opts: &KudaOptions) -> KudaOutput {
         sr: sr_out,
         wav,
         events: sc.events,
+    }
+}
+
+// LABO Rings. A damped response to voicing onset, pitch changes and a
+// small seeded disturbance. Keep KUDA's mora, closure and noise timing.
+fn rings(sc: &mut super::score::Score, seed: i64) {
+    let mut rng = make_rng(seed ^ 0x41535452);
+    let dt = sc.fpz;
+    let w = 2.0 * PI64 * 4.7;
+    let (mut pos, mut vel, mut breath, mut gate) = (0.0, 0.0, 0.0, 0.0);
+    let mut previous = 0.0_f64;
+    for i in 0..sc.n {
+        let hz = sc.f0_fr[i];
+        let voiced = sc.voiced_bool[i] && hz > 0.0;
+        let delta = if voiced && previous > 0.0 {
+            (12.0 * (hz / previous).log2()).clamp(-0.6, 0.6)
+        } else { 0.0 };
+        if voiced && previous == 0.0 {
+            vel -= 16.0;
+        }
+        previous = if voiced { hz } else { 0.0 };
+        let drive = rng.uniform_f64(-0.85, 0.85) - 1.4 * delta;
+        vel += dt * (w*w*(drive - pos) - 0.92*w*vel);
+        pos += dt * vel;
+        gate += (if voiced { 1.0 } else { 0.0 } - gate) * (dt / 0.025);
+        let effort = pos.tanh() * gate;
+        breath += (effort - breath) * (dt / 0.042);
+        if voiced {
+            // Lift the register towards the sustained /a/ experiment.
+            sc.f0_fr[i] = (hz * 2.0_f64.powf((1.8 + 1.35 * effort) / 12.0)).min(580.0);
+        }
+        sc.p_lung_sm[i] *= 1.0 + 0.16 * breath;
+        sc.rd_sm[i] = (sc.rd_sm[i] - 0.24 * gate - 0.17 * effort).max(0.94);
+        sc.chink_sm[i] *= 1.0 + 0.28 * gate - 0.32 * breath;
     }
 }

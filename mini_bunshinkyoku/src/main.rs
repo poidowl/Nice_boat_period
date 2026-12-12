@@ -12,6 +12,8 @@
 //! - `LocalRtmpRelay` feeds `ffmpeg` a dummy key + public `-rtmp_tcurl` and swaps the real key
 //!   in-memory into `openssl s_client` (`ps aux` zero key)
 
+mod astra_spot;
+
 use std::collections::VecDeque;
 use std::fs;
 use std::io::{Read, Write};
@@ -1764,11 +1766,13 @@ fn synth_utterance(
     zh_start: Option<f64>,
     en_flash_text: &str,
     sub_model: &str,
+    astra_rings: bool,
 ) -> Result<Utterance, String> {
     let mut opts = voices.options_for_with_gene(speaker, &cue.gene_spec);
     if let Some(v) = voice_override {
         mini_bunshinkyoku::kuda::apply_voice_override(&mut opts, v.rate, v.hz_scale, v.breath_scale);
     }
+    opts.astra_rings = astra_rings;
     let timed = synth_utterance_timed(spoken_kana, &opts, beep_readings)?;
     let sr = timed.sr;
     let total_ms = (timed.pcm.len() as u64 * 1000 / sr.max(1) as u64) as u32;
@@ -2511,6 +2515,8 @@ fn main() {
     let mut pending: VecDeque<(String, String, InputSource, &'static str, UtteranceMeta)> =
         VecDeque::new();
     let mut manzai_gate = mini_bunshinkyoku::manzai::ManzaiGate::new(&cfg.work_dir);
+    let mut spot_due = !matches!(cfg.target, AirTarget::LocalMp4(_))
+        && astra_spot::station_work(&cfg.work_dir);
     let mut next_air_id = 1u64;
     let mut llm_script_batch = 0u64;
     let mut in_flight_logs: HashMap<u64, InFlightLog> = HashMap::new();
@@ -2687,6 +2693,12 @@ fn main() {
                             pending.push_back((s, r, InputSource::Skit, c_batch.src_tag, m));
                         }
                     }
+                }
+
+                // Wait for a clean line boundary, after the relay has warmed up.
+                if spot_due && pending.is_empty() && started.elapsed() >= Duration::from_secs(15) {
+                    spot_due = false;
+                    astra_spot::queue_once(&cfg.work_dir, &mut pending);
                 }
 
                 // Manzai spool first (inert when empty). While lines keep coming the shelf
@@ -2941,6 +2953,7 @@ fn main() {
                                 meta.manzai_zh_start,
                                 &en_flash_text,
                                 &meta.manzai_model,
+                                astra_spot::enabled(src_tag, meta.line_no, state),
                             ) {
                                 Ok(mut utt) => {
                                     utt.script_id = meta.script_id.clone();
