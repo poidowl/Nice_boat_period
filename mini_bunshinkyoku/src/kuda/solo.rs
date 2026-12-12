@@ -640,6 +640,7 @@ pub fn duo_with_masks(
     if clear {
         clear_release(&sc, &mut rows);
     }
+    super::phrase_arcs(&mut rows, &sc.events);
     let mut y = render(&rows, rows.len() * H);
     steady_distance(&rows, &mut y);
     let peak = y.iter().map(|z| z.abs()).fold(0f32, f32::max);
