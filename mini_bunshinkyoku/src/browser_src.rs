@@ -454,7 +454,159 @@ pub fn blit(buf: &mut [u8]) -> bool {
     if !arc.is_fresh(Instant::now(), now_ms()) {
         return false;
     }
-    blit_rgb_card(buf, &arc.rgb)
+    if blit_rgb_card(buf, &arc.rgb) {
+        if let Some(tr) = crate::selfportrait::live_io_trace() {
+            paint_canvas_io_overlay(buf, &tr, now_ms());
+        }
+        return true;
+    }
+    false
+}
+
+fn blend_px_card(buf: &mut [u8], x: i32, y: i32, c: [u8; 3], a: u8) {
+    if x < CARD_X || x >= CARD_X + CARD_W as i32 || y < CARD_Y || y >= CARD_Y + CARD_H as i32 {
+        return;
+    }
+    let idx = ((y as usize) * WIDTH + (x as usize)) * 3;
+    if idx + 2 >= buf.len() {
+        return;
+    }
+    let af = a as u16;
+    let ia = 255 - af;
+    buf[idx] = ((buf[idx] as u16 * ia + c[0] as u16 * af) / 255) as u8;
+    buf[idx + 1] = ((buf[idx + 1] as u16 * ia + c[1] as u16 * af) / 255) as u8;
+    buf[idx + 2] = ((buf[idx + 2] as u16 * ia + c[2] as u16 * af) / 255) as u8;
+}
+
+fn fill_rect_card(buf: &mut [u8], x: i32, y: i32, w: i32, h: i32, c: [u8; 3], a: u8) {
+    for yy in y..(y + h) {
+        for xx in x..(x + w) {
+            blend_px_card(buf, xx, yy, c, a);
+        }
+    }
+}
+
+fn stroke_rect_card(buf: &mut [u8], x: i32, y: i32, w: i32, h: i32, t: i32, c: [u8; 3], a: u8) {
+    if w <= 0 || h <= 0 || t <= 0 {
+        return;
+    }
+    fill_rect_card(buf, x, y, w, t, c, a);
+    fill_rect_card(buf, x, y + h - t, w, t, c, a);
+    fill_rect_card(buf, x, y + t, t, (h - 2 * t).max(0), c, a);
+    fill_rect_card(buf, x + w - t, y + t, t, (h - 2 * t).max(0), c, a);
+}
+
+fn draw_ascii_card(buf: &mut [u8], x: i32, y: i32, text: &str, c: [u8; 3]) {
+    crate::selfportrait::draw_ascii_clipped(
+        buf,
+        WIDTH,
+        CARD_X,
+        CARD_Y,
+        CARD_X + CARD_W as i32,
+        CARD_Y + CARD_H as i32,
+        x,
+        y,
+        text,
+        c,
+    );
+}
+
+/// Paints crisp, strictly-clipped overlays onto the `390x338` central canvas:
+/// 1) Top mode pill (`LIVE BUILD · T20/24 · VISUAL` vs `PAST ARCHIVE (WAIT)`),
+/// 2) 2x2 + FULL cyan scan grid whenever Gemma4-E4B receives the 5 canvas crops,
+/// 3) Brief emerald frame flash when a new code edit lands on screen.
+pub fn paint_canvas_io_overlay(buf: &mut [u8], tr: &crate::selfportrait::LlmIoTrace, now_epoch_ms: u64) {
+    if buf.len() < WIDTH * HEIGHT * 3 {
+        return;
+    }
+    let cw = CARD_W as i32;
+    let ch = CARD_H as i32;
+
+    // 1. Top mode pill (always clarifies Live Build vs Past Archive)
+    let (pill_txt, pill_bg, pill_bd, pill_fg) = if tr.showcase_active {
+        ("PAST ARCHIVE (WAIT)".to_string(), [46, 28, 8], [248, 178, 52], [255, 226, 140])
+    } else if tr.max_turns > 0 || !tr.layer.is_empty() {
+        let lyr = if tr.layer.is_empty() { "LIVE" } else { tr.layer.as_str() };
+        let txt = if tr.max_turns > 0 {
+            format!("LIVE BUILD  T{}/{}  {}", tr.turn, tr.max_turns, lyr)
+        } else {
+            format!("LIVE BUILD  {}", lyr)
+        };
+        (txt, [10, 22, 34], [70, 210, 155], [140, 245, 200])
+    } else {
+        (String::new(), [0, 0, 0], [0, 0, 0], [0, 0, 0])
+    };
+    if !pill_txt.is_empty() {
+        let pw = ((pill_txt.len() as i32) * 9 + 14).min(cw - 8);
+        let px = CARD_X + 4;
+        let py = CARD_Y + 4;
+        fill_rect_card(buf, px, py, pw, 20, pill_bg, 210);
+        stroke_rect_card(buf, px, py, pw, 20, 1, pill_bd, 235);
+        draw_ascii_card(buf, px + 7, py + 3, &pill_txt, pill_fg);
+    }
+
+    // 2. Vision 2x2 + FULL scan overlay (2.4s window after sending 5 crops to Gemma4-E4B)
+    let vis_age = if tr.vision_ts_ms > 0 {
+        now_epoch_ms.saturating_sub(tr.vision_ts_ms)
+    } else {
+        u64::MAX
+    };
+    if vis_age <= 2400 {
+        let hw = cw / 2;
+        let hh = ch / 2;
+        let cyan = [60, 230, 255];
+        // Subtle 2x2 divider crosshair
+        fill_rect_card(buf, CARD_X + hw, CARD_Y + 26, 1, ch - 52, cyan, 130);
+        fill_rect_card(buf, CARD_X + 2, CARD_Y + hh, cw - 4, 1, cyan, 130);
+        // Active crop step: 0=FULL, 1=TL, 2=TR, 3=BL, 4=BR
+        let step = (vis_age / 480) % 5;
+        let (rx, ry, rw, rh, qtag) = match step {
+            0 => (CARD_X + 2, CARD_Y + 2, cw - 4, ch - 4, "FULL"),
+            1 => (CARD_X + 2, CARD_Y + 2, hw - 2, hh - 2, "TL 1/4"),
+            2 => (CARD_X + hw, CARD_Y + 2, cw - hw - 2, hh - 2, "TR 2/4"),
+            3 => (CARD_X + 2, CARD_Y + hh, hw - 2, ch - hh - 2, "BL 3/4"),
+            _ => (CARD_X + hw, CARD_Y + hh, cw - hw - 2, ch - hh - 2, "BR 4/4"),
+        };
+        fill_rect_card(buf, rx, ry, rw, rh, cyan, 32);
+        stroke_rect_card(buf, rx, ry, rw, rh, 2, cyan, 235);
+        // Quadrant tag inside active box
+        let qx = rx + 6;
+        let qy = if ry < CARD_Y + 28 { CARD_Y + 28 } else { ry + 6 };
+        let qw = (qtag.len() as i32) * 9 + 8;
+        fill_rect_card(buf, qx, qy, qw, 18, [8, 30, 44], 220);
+        draw_ascii_card(buf, qx + 4, qy + 2, qtag, [160, 248, 255]);
+        // Bottom banner
+        let banner = "VISION -> PC 4B (FULL + 2x2 = 5 CROPS)";
+        let bw = ((banner.len() as i32) * 9 + 14).min(cw - 8);
+        let bx = CARD_X + (cw - bw) / 2;
+        let by = CARD_Y + ch - 24;
+        fill_rect_card(buf, bx, by, bw, 20, [8, 34, 48], 225);
+        stroke_rect_card(buf, bx, by, bw, 20, 1, cyan, 245);
+        draw_ascii_card(buf, bx + 7, by + 3, banner, [155, 248, 255]);
+        return;
+    }
+
+    // 3. Code Update Flash (1.6s emerald highlight when new code lands)
+    let upd_age = if tr.updated_ts_ms > 0 {
+        now_epoch_ms.saturating_sub(tr.updated_ts_ms)
+    } else {
+        u64::MAX
+    };
+    if upd_age <= 1600 && !tr.showcase_active {
+        let em = [85, 240, 155];
+        stroke_rect_card(buf, CARD_X, CARD_Y, cw, ch, 2, em, 235);
+        let badge = if tr.updated_badge.is_empty() {
+            "UPDATED!".to_string()
+        } else {
+            format!("UPDATED: {}", tr.updated_badge)
+        };
+        let bw = ((badge.len() as i32) * 9 + 14).min(cw - 8);
+        let bx = CARD_X + cw - bw - 4;
+        let by = CARD_Y + ch - 24;
+        fill_rect_card(buf, bx, by, bw, 20, [10, 38, 26], 225);
+        stroke_rect_card(buf, bx, by, bw, 20, 1, em, 245);
+        draw_ascii_card(buf, bx + 7, by + 3, &badge, [175, 255, 210]);
+    }
 }
 
 // ------------------------------------------------------------------------------------------------ JSON parser & scene v1 validator

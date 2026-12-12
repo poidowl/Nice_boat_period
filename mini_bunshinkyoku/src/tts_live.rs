@@ -183,10 +183,12 @@ mod tests {
                 ts: "12:30".into(),
                 layer: layer.to_string(),
                 lines: 12,
+                delta: String::new(),
+                text_ja: String::new(),
                 text: "Preview of the latest code changes".into(),
             })
             .collect();
-        let img = super::super::rasterize_changelog(&entries);
+        let img = super::super::rasterize_changelog(&entries, None);
         let top = (W * H * 3) as usize;
         assert!(img[..top].chunks_exact(3).all(|v| v == super::super::SIDE));
         if let Ok(dir) = std::env::var("TTS_CAPTURE") {

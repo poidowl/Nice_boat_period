@@ -502,6 +502,52 @@ pub fn draw_text(img: &mut [u8], x0: i32, y0: i32, text: &str, c: [u8; 3]) {
     }
 }
 
+/// Anti-aliased monospace ASCII text drawn onto an arbitrary RGB24 buffer, strictly clipped to `[clip_x0..clip_x1, clip_y0..clip_y1)`.
+pub(crate) fn draw_ascii_clipped(
+    buf: &mut [u8],
+    buf_w: usize,
+    clip_x0: i32,
+    clip_y0: i32,
+    clip_x1: i32,
+    clip_y1: i32,
+    x0: i32,
+    y0: i32,
+    text: &str,
+    c: [u8; 3],
+) {
+    for (i, ch) in text.chars().enumerate() {
+        let cx = x0 + i as i32 * font::CELL_W;
+        if cx >= clip_x1 {
+            break;
+        }
+        for y in 0..font::CELL_H {
+            let py = y0 + y;
+            if py < clip_y0 || py >= clip_y1 {
+                continue;
+            }
+            for x in 0..font::CELL_W {
+                let px = cx + x;
+                if px < clip_x0 || px >= clip_x1 {
+                    continue;
+                }
+                let a = glyph_alpha(ch, x, y);
+                if a == 0 {
+                    continue;
+                }
+                let idx = (py as usize * buf_w + px as usize) * 3;
+                if idx + 2 >= buf.len() {
+                    continue;
+                }
+                let af = a as u16;
+                let ia = 255 - af;
+                buf[idx] = ((buf[idx] as u16 * ia + c[0] as u16 * af) / 255) as u8;
+                buf[idx + 1] = ((buf[idx + 1] as u16 * ia + c[1] as u16 * af) / 255) as u8;
+                buf[idx + 2] = ((buf[idx + 2] as u16 * ia + c[2] as u16 * af) / 255) as u8;
+            }
+        }
+    }
+}
+
 // ------------------------------------------------------------------------------------------------ code view
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1557,24 +1603,56 @@ fn json_u64(line: &str, key: &str) -> Option<u64> {
 #[path = "tts_live.rs"]
 mod tts_live;
 
-// ------------------------------------------------------------------------------------------------ mc_changelog (left-column latest 3 diffs)
+// ------------------------------------------------------------------------------------------------ mc_changelog & live LLM I/O tracer (left column)
+
+#[derive(Clone, Default)]
+pub struct LlmIoTrace {
+    pub ts_ms: u64,
+    pub actor: String,
+    pub actor_label: String,
+    pub state: String,
+    pub layer: String,
+    pub turn: u64,
+    pub max_turns: u64,
+    pub lines: u64,
+    pub title_ja: String,
+    pub in_ja: String,
+    pub in_en: String,
+    pub out_ja: String,
+    pub out_en: String,
+    pub vision_ts_ms: u64,
+    pub updated_ts_ms: u64,
+    pub updated_badge: String,
+    pub showcase_active: bool,
+    pub showcase_title: String,
+}
 
 #[derive(Clone)]
 struct ChangelogEntry {
     ts: String,
     layer: String,
     lines: u64,
+    delta: String,
+    text_ja: String,
     text: String,
 }
 
 #[derive(Default)]
 struct ChangelogWatch {
     sig: Option<(u64, std::time::SystemTime)>,
+    trace_sig: Option<(u64, std::time::SystemTime)>,
+    entries: Vec<ChangelogEntry>,
     off: bool,
 }
 
 static CHANGELOG_WATCH: Mutex<Option<ChangelogWatch>> = Mutex::new(None);
 static CHANGELOG_SNAP: Mutex<Option<std::sync::Arc<Vec<u8>>>> = Mutex::new(None);
+static LIVE_IO_TRACE: Mutex<Option<LlmIoTrace>> = Mutex::new(None);
+
+/// Latest parsed `<work>/llm_io_trace.json` for zero-I/O canvas overlays in `browser_src.rs`.
+pub fn live_io_trace() -> Option<LlmIoTrace> {
+    LIVE_IO_TRACE.lock().ok().and_then(|g| g.clone())
+}
 
 fn left_changelog_off(work_dir: &Path) -> bool {
     if let Ok(v) = std::env::var("LEFT_CHANGELOG") {
@@ -1626,23 +1704,146 @@ fn wrap_cols(text: &str, cols: usize) -> Vec<String> {
     out
 }
 
-fn rasterize_changelog(entries: &[ChangelogEntry]) -> Vec<u8> {
+fn draw_box_border(img: &mut [u8], x: i32, y: i32, w: i32, h: i32, bg: [u8; 3], border: [u8; 3]) {
+    fill(img, x, y, w, h, bg);
+    fill(img, x, y, w, 1, border);
+    fill(img, x, y + h - 1, w, 1, border);
+    fill(img, x, y, 1, h, border);
+    fill(img, x + w - 1, y, 1, h, border);
+}
+
+fn rasterize_changelog(entries: &[ChangelogEntry], trace: Option<&LlmIoTrace>) -> Vec<u8> {
     let mut img = vec![0u8; (PANEL_W * PANEL_H * 3) as usize];
     fill(&mut img, 0, 0, PANEL_W, PANEL_H, SIDE);
-    if entries.is_empty() {
+    if entries.is_empty() && trace.is_none() {
         return img;
     }
     const CARD_X: i32 = 12;
     const CARD_W: i32 = PANEL_W - 24; // 413
-    const CARD_H: i32 = 104;
-    const CARD_GAP: i32 = 14;
-    const HEADER_H: i32 = 34;
+
+    // ---- Top section (y = 12..302): Live LLM IN -> OUT Pipeline Card ----
+    if let Some(tr) = trace {
+        const IO_Y: i32 = 12;
+        const IO_H: i32 = 286;
+        let actor_col = match tr.actor.as_str() {
+            "PC_VLM" => [70, 225, 255],
+            "PC_REV" => [110, 185, 255],
+            "MAC_CODE" => [250, 195, 85],
+            "MC" => [205, 145, 255],
+            _ => [150, 215, 190],
+        };
+        draw_box_border(&mut img, CARD_X, IO_Y, CARD_W, IO_H, [13, 20, 36], actor_col);
+
+        // Header: LIVE LLM I/O + Turn & lines
+        draw_text(&mut img, CARD_X + 10, IO_Y + 9, "LIVE LLM I/O", [125, 215, 255]);
+        let prog = if tr.max_turns > 0 {
+            format!("T{}/{}  {}L", tr.turn, tr.max_turns, tr.lines)
+        } else if tr.lines > 0 {
+            format!("{}L", tr.lines)
+        } else {
+            String::new()
+        };
+        if !prog.is_empty() {
+            let pw = (prog.len() as i32) * font::CELL_W;
+            draw_text(&mut img, CARD_X + CARD_W - pw - 10, IO_Y + 9, &prog, [220, 232, 248]);
+        }
+
+        // Progress bar (y = IO_Y + 30)
+        if tr.max_turns > 0 {
+            let bar_x = CARD_X + 10;
+            let bar_w = CARD_W - 20;
+            fill(&mut img, bar_x, IO_Y + 30, bar_w, 5, [30, 42, 66]);
+            let frac = (tr.turn.min(tr.max_turns) as f32) / (tr.max_turns as f32);
+            let fw = ((bar_w as f32) * frac).round() as i32;
+            if fw > 0 {
+                fill(&mut img, bar_x, IO_Y + 30, fw.min(bar_w), 5, [90, 215, 165]);
+            }
+        }
+
+        // 3-Layer lamps + Active Actor badge (y = IO_Y + 42)
+        let mut lx = CARD_X + 10;
+        for (tag, col) in [
+            ("LOGIC", [110, 195, 255]),
+            ("VISUAL", [110, 225, 160]),
+            ("SHADER", [250, 190, 90]),
+        ] {
+            let active = tr.layer.eq_ignore_ascii_case(tag);
+            let pw = (tag.len() as i32) * font::CELL_W + 12;
+            let bg = if active { [28, 46, 76] } else { [18, 24, 38] };
+            let bd = if active { col } else { [46, 56, 74] };
+            let fg = if active { col } else { [110, 122, 142] };
+            draw_box_border(&mut img, lx, IO_Y + 42, pw, 22, bg, bd);
+            draw_text(&mut img, lx + 6, IO_Y + 46, tag, fg);
+            lx += pw + 6;
+        }
+
+        // Active Actor + State line (y = IO_Y + 72)
+        let actor_txt = if tr.actor_label.is_empty() {
+            tr.actor.as_str()
+        } else {
+            tr.actor_label.as_str()
+        };
+        let state_col = match tr.state.as_str() {
+            "WORKING" => [255, 215, 95],
+            "RETRY" => [255, 120, 110],
+            _ => [110, 235, 165],
+        };
+        let status_line = format!("{}  [{}]", actor_txt, if tr.state.is_empty() { "LIVE" } else { tr.state.as_str() });
+        draw_text(&mut img, CARD_X + 10, IO_Y + 72, &display_text(&status_line), state_col);
+
+        // IN -> Box (y = IO_Y + 96..182)
+        draw_box_border(&mut img, CARD_X + 8, IO_Y + 96, CARD_W - 16, 86, [17, 29, 52], [65, 130, 210]);
+        draw_text(&mut img, CARD_X + 16, IO_Y + 102, "IN -> INPUT SENT", [110, 205, 255]);
+        if !tr.in_ja.is_empty() {
+            crate::nukumi_outfit::draw_ui_text_fit(
+                &mut img,
+                PANEL_W,
+                PANEL_H,
+                CARD_X + 16,
+                IO_Y + 122,
+                &tr.in_ja,
+                [242, 247, 255],
+                CARD_W - 32,
+            );
+        }
+        if !tr.in_en.is_empty() {
+            draw_text(&mut img, CARD_X + 16, IO_Y + 154, &display_text(&tr.in_en), [168, 198, 235]);
+        }
+
+        // OUT <- Box (y = IO_Y + 190..276)
+        let out_bd = if tr.state == "RETRY" { [220, 95, 90] } else { [75, 185, 135] };
+        draw_box_border(&mut img, CARD_X + 8, IO_Y + 190, CARD_W - 16, 86, [15, 32, 34], out_bd);
+        draw_text(&mut img, CARD_X + 16, IO_Y + 196, "OUT <- MODEL OUTPUT", [115, 235, 175]);
+        if !tr.out_ja.is_empty() {
+            crate::nukumi_outfit::draw_ui_text_fit(
+                &mut img,
+                PANEL_W,
+                PANEL_H,
+                CARD_X + 16,
+                IO_Y + 216,
+                &tr.out_ja,
+                [242, 252, 245],
+                CARD_W - 32,
+            );
+        }
+        if !tr.out_en.is_empty() {
+            draw_text(&mut img, CARD_X + 16, IO_Y + 248, &display_text(&tr.out_en), [172, 224, 195]);
+        }
+    }
+
+    // ---- Bottom section (y = 312..706): Bilingual LIVE DIFFS (LATEST 3) ----
+    if entries.is_empty() {
+        return img;
+    }
+    const CARD_H: i32 = 112;
+    const CARD_GAP: i32 = 10;
+    const HEADER_H: i32 = 28;
     let shown = entries.len().min(3) as i32;
     let total_h = HEADER_H + shown * CARD_H + (shown - 1).max(0) * CARD_GAP;
-    let y_start = PANEL_H - total_h - 16;
+    let y_start = (PANEL_H - total_h - 12).max(310);
 
     draw_text(&mut img, CARD_X, y_start, "LIVE DIFFS (LATEST 3)", [120, 210, 255]);
-    fill(&mut img, CARD_X, y_start + 22, CARD_W, 1, [48, 66, 98]);
+    fill(&mut img, CARD_X, y_start + 20, CARD_W, 1, [48, 66, 98]);
 
     for (idx, item) in entries.iter().take(3).enumerate() {
         let cy = y_start + HEADER_H + idx as i32 * (CARD_H + CARD_GAP);
@@ -1651,11 +1852,7 @@ fn rasterize_changelog(entries: &[ChangelogEntry]) -> Vec<u8> {
         } else {
             ([12, 16, 28], [40, 48, 64])
         };
-        fill(&mut img, CARD_X, cy, CARD_W, CARD_H, bg);
-        fill(&mut img, CARD_X, cy, CARD_W, 1, border);
-        fill(&mut img, CARD_X, cy + CARD_H - 1, CARD_W, 1, border);
-        fill(&mut img, CARD_X, cy, 1, CARD_H, border);
-        fill(&mut img, CARD_X + CARD_W - 1, cy, 1, CARD_H, border);
+        draw_box_border(&mut img, CARD_X, cy, CARD_W, CARD_H, bg, border);
 
         let layer_col = match item.layer.as_str() {
             "LOGIC" => [110, 195, 255],
@@ -1663,27 +1860,84 @@ fn rasterize_changelog(entries: &[ChangelogEntry]) -> Vec<u8> {
             "SHADER" => [250, 190, 90],
             _ => [180, 195, 220],
         };
-        let meta = if item.lines > 0 {
-            format!("[{}] {}  ({}L)", item.ts, item.layer, item.lines)
+        let delta_part = if item.delta.is_empty() {
+            String::new()
         } else {
-            format!("[{}] {}", item.ts, item.layer)
+            format!(" {}", item.delta)
         };
-        draw_text(&mut img, CARD_X + 10, cy + 10, &meta, layer_col);
+        let meta = if item.lines > 0 {
+            format!("[{}] {}{}  ({}L)", item.ts, item.layer, delta_part, item.lines)
+        } else {
+            format!("[{}] {}{}", item.ts, item.layer, delta_part)
+        };
+        draw_text(&mut img, CARD_X + 10, cy + 8, &meta, layer_col);
 
         let body_col = if idx == 0 { [238, 244, 252] } else { [196, 206, 222] };
+        let en_y = if !item.text_ja.is_empty() {
+            crate::nukumi_outfit::draw_ui_text_fit(
+                &mut img,
+                PANEL_W,
+                PANEL_H,
+                CARD_X + 10,
+                cy + 28,
+                &item.text_ja,
+                if idx == 0 { [250, 252, 255] } else { [212, 222, 236] },
+                CARD_W - 20,
+            );
+            cy + 58
+        } else {
+            cy + 32
+        };
+        let max_en_rows = if !item.text_ja.is_empty() { 2 } else { 3 };
         let rows = wrap_cols(&item.text, 42);
-        for (r_idx, line) in rows.iter().take(3).enumerate() {
-            draw_text(&mut img, CARD_X + 10, cy + 34 + r_idx as i32 * (font::CELL_H + 2), line, body_col);
+        for (r_idx, line) in rows.iter().take(max_en_rows).enumerate() {
+            draw_text(&mut img, CARD_X + 10, en_y + r_idx as i32 * (font::CELL_H + 2), line, body_col);
         }
     }
     img
 }
 
+fn parse_io_trace(raw: &str, res: &mut PollResult) -> Option<LlmIoTrace> {
+    let in_en_raw = json_str(raw, "in_en").unwrap_or_default();
+    let out_en_raw = json_str(raw, "out_en").unwrap_or_default();
+    for s in [&in_en_raw, &out_en_raw] {
+        if !s.is_empty() {
+            if let Verdict::Block { reason } = check_english(s) {
+                res.nice_boat.get_or_insert(format!("llm_io_trace:{reason}"));
+                return None;
+            }
+        }
+    }
+    Some(LlmIoTrace {
+        ts_ms: json_u64(raw, "ts_ms").unwrap_or(0),
+        actor: display_text(&json_str(raw, "actor").unwrap_or_default()),
+        actor_label: display_text(&json_str(raw, "actor_label").unwrap_or_default()),
+        state: display_text(&json_str(raw, "state").unwrap_or_default()),
+        layer: display_text(&json_str(raw, "layer").unwrap_or_default()),
+        turn: json_u64(raw, "turn").unwrap_or(0),
+        max_turns: json_u64(raw, "max_turns").unwrap_or(0),
+        lines: json_u64(raw, "lines").unwrap_or(0),
+        title_ja: json_str(raw, "title_ja").unwrap_or_default(),
+        in_ja: json_str(raw, "in_ja").unwrap_or_default(),
+        in_en: display_text(&in_en_raw),
+        out_ja: json_str(raw, "out_ja").unwrap_or_default(),
+        out_en: display_text(&out_en_raw),
+        vision_ts_ms: json_u64(raw, "vision_ts_ms").unwrap_or(0),
+        updated_ts_ms: json_u64(raw, "updated_ts_ms").unwrap_or(0),
+        updated_badge: display_text(&json_str(raw, "updated_badge").unwrap_or_default()),
+        showcase_active: json_bool(raw, "showcase_active").unwrap_or(false),
+        showcase_title: json_str(raw, "showcase_title").unwrap_or_default(),
+    })
+}
+
 fn poll_changelog(work_dir: &Path, res: &mut PollResult) {
     let off = left_changelog_off(work_dir);
     let path = work_dir.join("mc_changelog.jsonl");
+    let trace_path = work_dir.join("llm_io_trace.json");
     let meta = if off { None } else { std::fs::metadata(&path).ok() };
     let sig = meta.and_then(|m| m.modified().ok().map(|t| (m.len(), t)));
+    let tmeta = if off { None } else { std::fs::metadata(&trace_path).ok() };
+    let tsig = tmeta.and_then(|m| m.modified().ok().map(|t| (m.len(), t)));
 
     let mut cw = CHANGELOG_WATCH.lock().unwrap_or_else(|e| e.into_inner());
     let st = cw.get_or_insert_with(ChangelogWatch::default);
@@ -1691,46 +1945,79 @@ fn poll_changelog(work_dir: &Path, res: &mut PollResult) {
         if !st.off {
             st.off = true;
             st.sig = None;
+            st.trace_sig = None;
+            st.entries.clear();
             *CHANGELOG_SNAP.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *LIVE_IO_TRACE.lock().unwrap_or_else(|e| e.into_inner()) = None;
         }
         return;
     }
     st.off = false;
-    if sig == st.sig {
+    let cl_changed = sig != st.sig;
+    let tr_changed = tsig != st.trace_sig;
+    if !cl_changed && !tr_changed {
         return;
     }
     st.sig = sig;
+    st.trace_sig = tsig;
+    let prev_entries = st.entries.clone();
     drop(cw);
 
-    let Some(_) = sig else {
-        *CHANGELOG_SNAP.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        return;
-    };
-    let Ok(raw) = std::fs::read_to_string(&path) else {
-        return;
-    };
-    let mut entries = Vec::new();
-    for line in raw.lines().filter(|l| !l.trim().is_empty()).take(3) {
-        let Some(text_raw) = json_str(line, "text") else { continue };
-        match check_english(&text_raw) {
-            Verdict::Block { reason } => {
-                res.nice_boat.get_or_insert(format!("mc_changelog:{reason}"));
-                continue;
+    let entries = if cl_changed {
+        let mut parsed = Vec::new();
+        if sig.is_some() {
+            if let Ok(raw) = std::fs::read_to_string(&path) {
+                for line in raw.lines().filter(|l| !l.trim().is_empty()).take(3) {
+                    let text_raw = json_str(line, "text").unwrap_or_default();
+                    let text_ja = json_str(line, "text_ja").unwrap_or_default();
+                    if text_raw.is_empty() && text_ja.is_empty() {
+                        continue;
+                    }
+                    if !text_raw.is_empty() {
+                        if let Verdict::Block { reason } = check_english(&text_raw) {
+                            res.nice_boat.get_or_insert(format!("mc_changelog:{reason}"));
+                            continue;
+                        }
+                    }
+                    let ts = display_text(&json_str(line, "ts").unwrap_or_else(|| "--:--".into()));
+                    let layer = display_text(&json_str(line, "layer").unwrap_or_else(|| "PIECE".into()));
+                    let delta = display_text(&json_str(line, "delta").unwrap_or_default());
+                    let lines = json_u64(line, "lines").unwrap_or(0);
+                    let text = display_text(&text_raw);
+                    if !text.is_empty() || !text_ja.is_empty() {
+                        parsed.push(ChangelogEntry { ts, layer, lines, delta, text_ja, text });
+                    }
+                }
             }
-            Verdict::Allow | Verdict::Beep { .. } => {}
         }
-        let ts = display_text(&json_str(line, "ts").unwrap_or_else(|| "--:--".into()));
-        let layer = display_text(&json_str(line, "layer").unwrap_or_else(|| "PIECE".into()));
-        let lines = json_u64(line, "lines").unwrap_or(0);
-        let text = display_text(&text_raw);
-        if !text.is_empty() {
-            entries.push(ChangelogEntry { ts, layer, lines, text });
+        if let Ok(mut cw2) = CHANGELOG_WATCH.lock() {
+            if let Some(st2) = cw2.as_mut() {
+                st2.entries = parsed.clone();
+            }
         }
-    }
-    let snap = if entries.is_empty() {
+        parsed
+    } else {
+        prev_entries
+    };
+
+    let trace_opt = if tr_changed {
+        let parsed = if tsig.is_some() {
+            std::fs::read_to_string(&trace_path)
+                .ok()
+                .and_then(|raw| parse_io_trace(&raw, res))
+        } else {
+            None
+        };
+        *LIVE_IO_TRACE.lock().unwrap_or_else(|e| e.into_inner()) = parsed.clone();
+        parsed
+    } else {
+        live_io_trace()
+    };
+
+    let snap = if entries.is_empty() && trace_opt.is_none() {
         None
     } else {
-        Some(std::sync::Arc::new(rasterize_changelog(&entries)))
+        Some(std::sync::Arc::new(rasterize_changelog(&entries, trace_opt.as_ref())))
     };
     *CHANGELOG_SNAP.lock().unwrap_or_else(|e| e.into_inner()) = snap;
 }

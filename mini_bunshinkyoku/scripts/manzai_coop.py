@@ -53,6 +53,7 @@ import coop_code as cc
 import coop_memory as cm
 import coop_split as cs
 import coop_visual as cv
+import llm_io_trace as iot
 import manzai_telemetry as mt
 
 WHO = {"maru3": "Mac", "robo": "PC"}
@@ -614,6 +615,7 @@ def maybe_expire_showcase(work) -> bool:
         p.unlink()
     except OSError:
         pass
+    iot.write_trace(work, showcase_active=False, showcase_title="")
     heal_module(work, load_state(work), force=True)
     return True
 
@@ -2882,6 +2884,26 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                             cam_note = cs.analyze_live_frame(work) if split_target in ("visual", "shader") else ""
                             if cam_note:
                                 put("# CAM: " + ascii_line(cam_note, 68))
+                            _cur_l = code_line_count(piece.get("code") or "")
+                            _lyr_tag = split_target.upper()
+                            _in_ja = f"{split_target}.js + {'画素解析 + ' if cam_note else ''}PC指摘"
+                            _in_en = f"{split_target}.js + {'pixel metrics + ' if cam_note else ''}PC hint"
+                            iot.write_trace(
+                                work,
+                                actor="MAC_CODE",
+                                actor_label=f"{coder_name} Code 35B",
+                                state="WORKING",
+                                layer=_lyr_tag,
+                                turn=n,
+                                max_turns=int(piece.get("max_turns") or MAX_TURNS),
+                                lines=_cur_l,
+                                title_ja=piece.get("title_ja") or piece.get("theme") or "",
+                                in_ja=_in_ja,
+                                in_en=_in_en,
+                                out_ja=f"{split_target}.js の差分コードを執筆中...",
+                                out_en=f"Writing {split_target}.js edit...",
+                                showcase_active=False,
+                            )
                             user_msg = cs.split_user_prompt(
                                 piece, split_target, pc_res.get("pick_text") or "",
                                 note=mac_note, mem_note=mem_note, camera_note=cam_note,
@@ -3080,17 +3102,45 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                                            salvage_feedback=ed.get("feedback"))
                             stats["edit_summary"] = ed["summary"]
                             put("# EDIT: " + ed["summary"])
+                            _new_lines = code_line_count(ed["code"])
+                            _lyr_u = (split_target if split_mode else (arena_target if arena_mode else "piece")).upper()
+                            _m_d = re.search(r"\(\+\d+(?:\s*-\d+)?\)", ed["summary"] or "")
+                            _d_tag = _m_d.group(0).strip("()") if _m_d else f"{_new_lines}L"
+                            iot.write_trace(
+                                work,
+                                actor="MAC_CODE",
+                                actor_label=f"{coder_name} Code 35B",
+                                state="DONE",
+                                layer=_lyr_u,
+                                turn=n,
+                                max_turns=int(piece.get("max_turns") or MAX_TURNS),
+                                lines=_new_lines,
+                                title_ja=piece.get("title_ja") or piece.get("theme") or "",
+                                out_ja=f"{_lyr_u} 反映OK ({_d_tag} / 計{_new_lines}行)",
+                                out_en=f"{_lyr_u} applied ({_d_tag} / {_new_lines}L)",
+                                updated_badge=f"{_lyr_u} {_d_tag}",
+                                mark_updated=True,
+                                showcase_active=False,
+                            )
                             qc.get_chronicle(work).append_code_diff(
                                 piece.get("theme") or "",
                                 f"arena:{arena_phase}:{arena_target}" if arena_mode else (split_target if split_mode else "piece"),
                                 ed["summary"],
-                                lines=code_line_count(ed["code"]),
+                                lines=_new_lines,
                             )
                         else:
                             mac_res.update(code=None, add=[], fumble=True, reason=ed["reason"],
                                            feedback=ed.get("feedback"))
                             put("!! Mac fumbled: nothing usable" if ed["reason"] == "no_edit"
                                 else "!! edit rejected: " + ed["reason"] + " (the picture stays)")
+                            iot.write_trace(
+                                work,
+                                actor="MAC_CODE",
+                                actor_label=f"{coder_name} Code 35B",
+                                state="RETRY",
+                                out_ja=f"検品NG: {str(ed['reason'])[:22]} (画面維持)",
+                                out_en=f"Rejected: {str(ed['reason'])[:24]} (kept)",
+                            )
                             qc.get_chronicle(work).append_fumble(
                                 piece.get("theme") or "",
                                 ed["reason"],

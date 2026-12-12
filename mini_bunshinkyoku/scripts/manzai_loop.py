@@ -78,6 +78,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import manzai_coop as cp  # noqa: E402
 import manzai_comments as cm  # noqa: E402
 import manzai_guard as guard  # noqa: E402
+import llm_io_trace as iot  # noqa: E402
 import manzai_mc as mc  # noqa: E402
 import mc_brain as mcb  # noqa: E402
 import manzai_selfportrait as sp  # noqa: E402
@@ -501,6 +502,17 @@ def _live_canvas_multimodal_content(work: Path, text: str) -> str | list[dict]:
             content.append({"type": "text", "text": f"[LIVE CANVAS {label}]"})
             content.append({"type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.b64encode(png).decode("ascii")}})
         content.append({"type": "text", "text": text})
+        iot.write_trace(
+            work,
+            actor="PC_VLM",
+            actor_label="PC Vision 4B",
+            state="WORKING",
+            in_ja="中央画面5枚(全体+4分割) + Macの直前発言",
+            in_en="5 PNGs (FULL+2x2) + Mac last line",
+            out_ja="5分割画像を解析してボケ生成中...",
+            out_en="Analyzing 5 canvas crops...",
+            mark_vision=True,
+        )
         return content
     except Exception:
         return text
@@ -1526,10 +1538,15 @@ class Show:
             return False
         self._last_timeout_mc = now
         shown = None
-        if allow_showcase and cp.coop_on(self.work):
+        if allow_showcase and (elapsed >= 45.0 or bool(err_msg)) and cp.coop_on(self.work):
             shown = cp.show_archive_showcase(self.work, skip_sig=self._last_showcase_sig)
             if shown and shown.get("sig"):
                 self._last_showcase_sig = shown["sig"]
+                iot.write_trace(
+                    self.work,
+                    showcase_active=True,
+                    showcase_title=str(shown.get("title_ja") or shown.get("theme") or "過去作"),
+                )
         ja, en = mc.timeout_wait(k, task_key, elapsed, trivia_idx=self._trivia_idx, showcase=shown, error=err_msg)
         self._trivia_idx += 1
         self.log("timeout_mc", who=k or "all", task=task_key, elapsed_s=round(elapsed, 1),
@@ -1563,10 +1580,11 @@ class Show:
         if self.mc_llm_on():
             self._pending_mc_action = (action_ja, detail_ja)
 
-    def _record_mc_changelog(self, *, layer: str, text_en: str, code_lines: int = 0) -> None:
-        """左カラム用の英語 Diff 最新 3 件を `<work>/mc_changelog.jsonl` にアトミック保存する。"""
+    def _record_mc_changelog(self, *, layer: str, text_en: str, text_ja: str = "", delta: str = "", code_lines: int = 0) -> None:
+        """左カラム用の日英 Diff 最新 3 件を `<work>/mc_changelog.jsonl` にアトミック保存する。"""
         txt = (text_en or "").strip()
-        if not txt:
+        txt_ja = (text_ja or "").strip()
+        if not txt and not txt_ja:
             return
         path = self.work / "mc_changelog.jsonl"
         items: list[dict] = []
@@ -1578,7 +1596,7 @@ class Show:
                         continue
                     try:
                         obj = json.loads(ln)
-                        if isinstance(obj, dict) and obj.get("text"):
+                        if isinstance(obj, dict) and (obj.get("text") or obj.get("text_ja")):
                             items.append(obj)
                     except Exception:
                         pass
@@ -1605,13 +1623,15 @@ class Show:
             "ts": time.strftime("%H:%M"),
             "layer": layer_tag,
             "lines": max(0, int(code_lines)),
+            "delta": (delta or "").strip()[:16],
+            "text_ja": txt_ja[:96],
             "text": txt[:140],
         }
         items = [entry] + items
         items = items[:3]
         tmp = self.work / f".mc_changelog.{os.getpid()}.tmp"
         try:
-            tmp.write_text("\n".join(json.dumps(it, ensure_ascii=True) for it in items) + "\n", encoding="utf-8")
+            tmp.write_text("\n".join(json.dumps(it, ensure_ascii=False) for it in items) + "\n", encoding="utf-8")
             os.replace(tmp, path)
         except OSError:
             pass
@@ -1625,11 +1645,28 @@ class Show:
         code_ev = self._pending_mc_code
         if code_ev:
             self._pending_mc_code = None
+            lyr = (code_ev.get("layer") or "PIECE").upper()
+            sm = code_ev.get("edit_summary") or ""
+            delta = ""
+            m_d = re.search(r"\(\+\d+(?:\s*-\d+)?\)", sm)
+            if m_d:
+                delta = m_d.group(0).strip("()")
+            iot.write_trace(
+                self.work,
+                actor="MC",
+                actor_label="MC Brain 3B",
+                state="WORKING",
+                layer=lyr,
+                in_ja=f"{lyr}の差分抜粋 ({delta or sm[:20]})",
+                in_en=f"{lyr} diff excerpt ({delta or sm[:20]})",
+                out_ja="視聴者向けに日本語+英語へ要約中...",
+                out_en="Summarizing diff for viewers...",
+            )
             line, en_line = self.mc_brain.narrate_code_change_bilingual(
                 title_ja=code_ev.get("title_ja") or "",
                 theme=code_ev.get("theme") or "",
                 layer=code_ev.get("layer") or "",
-                edit_summary=code_ev.get("edit_summary") or "",
+                edit_summary=sm,
                 added_lines=code_ev.get("edit_added") or [],
                 code_lines=int(code_ev.get("code_lines") or 0),
                 recent_banter=recent_banter,
@@ -1637,10 +1674,20 @@ class Show:
             self._record_mc_changelog(
                 layer=code_ev.get("layer") or "",
                 text_en=en_line,
+                text_ja=line or "",
+                delta=delta,
                 code_lines=int(code_ev.get("code_lines") or 0),
             )
             if line:
-                self.log("mc_llm", text=line, en=en_line, layer=code_ev.get("layer") or "", summary=code_ev.get("edit_summary") or "", **self.mc_brain.last_meta)
+                iot.write_trace(
+                    self.work,
+                    actor="MC",
+                    actor_label="MC Brain 3B",
+                    state="DONE",
+                    out_ja=line[:64],
+                    out_en=(en_line or "MC narration sent")[:64],
+                )
+                self.log("mc_llm", text=line, en=en_line, layer=code_ev.get("layer") or "", summary=sm, **self.mc_brain.last_meta)
                 self.say_mc(line, topic, kind="llm")
             elif self.mc_brain.last_meta and not self.mc_brain.last_meta.get("ok"):
                 self.log("mc_llm_skip", layer=code_ev.get("layer") or "", **self.mc_brain.last_meta)
