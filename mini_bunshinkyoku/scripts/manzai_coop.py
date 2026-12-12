@@ -2649,8 +2649,10 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                 )
                 if arena_mode:
                     hof_banner = ca.format_hall_of_fame_banner(work)
-                    if hof_banner:
-                        arena_stats_note = (hof_banner + "\n" + arena_stats_note).strip()
+                    scout = ca.format_champion_scouting_for_prompt(work, arena_target)
+                    extra_hdr = "\n".join(x for x in (hof_banner, scout) if x)
+                    if extra_hdr:
+                        arena_stats_note = (extra_hdr + "\n" + arena_stats_note).strip()
                 coder = piece_coder(piece)
                 if arena_mode and arena_target == "fighter2" and not tiny_robo:
                     # 青コーナー AI は PC がコーディング可能モデルなら PC 本人が直接実装する

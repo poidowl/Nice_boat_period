@@ -25,6 +25,8 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
+import subprocess
 import time
 from pathlib import Path
 
@@ -348,6 +350,10 @@ _FORBIDDEN_FIGHTER_TOKENS = (
     "renderVisual",
     "_safeP1",
     "_safeP2",
+    "_normFighter",
+    "_normWorld",
+    "_healArenaState",
+    "_drawArenaOverlay",
 )
 
 _LINE_NO_PREFIX_RE = re.compile(r"^\s*\d{1,4}\s*\|\s?")
@@ -487,12 +493,61 @@ def bundle_arena(
         + "\n\n// === VISUAL MODULE (visual.js) ===\n"
         + vis
         + "\n\n// === ARENA RUNNER & BROADCAST OVERLAY ===\n"
+        + "function _fin(v, fb) {\n"
+        + "  return (typeof v === 'number' && isFinite(v)) ? v : fb;\n"
+        + "}\n"
+        + "function _normFighter(f, defX, defY, defFace) {\n"
+        + "  const m = (f && typeof f === 'object') ? f : {};\n"
+        + "  m.x = _fin(m.x, defX);\n"
+        + "  m.y = _fin(m.y, defY);\n"
+        + "  m.maxHp = Math.max(1, _fin(m.maxHp, 100));\n"
+        + "  m.hp = Math.max(0, _fin(m.hp, m.maxHp));\n"
+        + "  const en = Math.max(0, _fin(m.energy, _fin(m.stamina, _fin(m.meter, 100))));\n"
+        + "  m.energy = en;\n"
+        + "  m.stamina = _fin(m.stamina, en);\n"
+        + "  m.meter = _fin(m.meter, en);\n"
+        + "  const tm = Math.max(0, _fin(m.timer, _fin(m.actionTimer, 0)));\n"
+        + "  m.timer = tm;\n"
+        + "  m.actionTimer = _fin(m.actionTimer, tm);\n"
+        + "  m.cooldown = Math.max(0, _fin(m.cooldown, 0));\n"
+        + "  m.hitstun = Math.max(0, _fin(m.hitstun, 0));\n"
+        + "  m.facing = _fin(m.facing, defFace) >= 0 ? 1 : -1;\n"
+        + "  m.wins = Math.max(0, _fin(m.wins, 0));\n"
+        + "  m.action = (typeof m.action === 'string' && m.action) ? m.action : 'idle';\n"
+        + "  return m;\n"
+        + "}\n"
+        + "function _normWorld(world, m, o) {\n"
+        + "  const wd = (world && typeof world === 'object') ? world : {};\n"
+        + "  wd.w = _fin(wd.w, W);\n"
+        + "  wd.h = _fin(wd.h, H);\n"
+        + "  wd.minX = _fin(wd.minX, W * 0.10);\n"
+        + "  wd.maxX = _fin(wd.maxX, W * 0.90);\n"
+        + "  wd.cx = _fin(wd.cx, W * 0.50);\n"
+        + "  wd.cy = _fin(wd.cy, H * 0.68);\n"
+        + "  wd.dx = o.x - m.x;\n"
+        + "  wd.dist = _fin(wd.dist, Math.abs(wd.dx));\n"
+        + "  wd.roundTime = Math.max(0, _fin(wd.roundTime, 0));\n"
+        + "  wd.maxRoundTime = Math.max(5, _fin(wd.maxRoundTime, 22));\n"
+        + "  wd.bout = Math.max(1, _fin(wd.bout, 1));\n"
+        + "  return wd;\n"
+        + "}\n"
+        + "function _healArenaState(a) {\n"
+        + "  if (!a || typeof a !== 'object') return;\n"
+        + "  a.roundTime = Math.max(0, _fin(a.roundTime, 0));\n"
+        + "  a.bout = Math.max(1, _fin(a.bout, 1));\n"
+        + "  if (a.p1) { _normFighter(a.p1, W * 0.30, H * 0.68, 1); a.p1.x = Math.max(16, Math.min(W - 16, a.p1.x)); }\n"
+        + "  if (a.p2) { _normFighter(a.p2, W * 0.70, H * 0.68, -1); a.p2.x = Math.max(16, Math.min(W - 16, a.p2.x)); }\n"
+        + "}\n"
         + "function _safeP1(me, opp, world) {\n"
-        + "  const r = thinkP1(me, opp, world);\n"
+        + "  const m = _normFighter(me, W * 0.30, H * 0.68, 1);\n"
+        + "  const o = _normFighter(opp, W * 0.70, H * 0.68, -1);\n"
+        + "  const r = thinkP1(m, o, _normWorld(world, m, o));\n"
         + "  return r && typeof r === 'object' ? r : { move: 0, action: 'idle' };\n"
         + "}\n"
         + "function _safeP2(me, opp, world) {\n"
-        + "  const r = thinkP2(me, opp, world);\n"
+        + "  const m = _normFighter(me, W * 0.70, H * 0.68, -1);\n"
+        + "  const o = _normFighter(opp, W * 0.30, H * 0.68, 1);\n"
+        + "  const r = thinkP2(m, o, _normWorld(world, m, o));\n"
         + "  return r && typeof r === 'object' ? r : { move: 0, action: 'idle' };\n"
         + "}\n"
         + "function _drawArenaOverlay(a, ctx, STAGE) {\n"
@@ -529,6 +584,7 @@ def bundle_arena(
         + "return function update(t, dt) {\n"
         + "  const stepDt = Math.min(0.05, Math.max(0.001, dt > 0 ? dt : 0.016));\n"
         + "  stepArena(STATE, STAGE, t, stepDt, _safeP1, _safeP2);\n"
+        + "  _healArenaState(STATE.arena);\n"
         + "  if (STAGE.glow) { STAGE.glow(false); }\n"
         + "  renderVisual(STATE, ctx, STAGE, t, stepDt);\n"
         + "  if (STAGE.glow) { STAGE.glow(false); }\n"
@@ -751,7 +807,57 @@ def validate_arena_edit(
         return False, "", f"check_failed:{str(e)[:60]}"
     if getattr(chk, "repaired", False):
         return False, "", "unbalanced_bundled_braces"
+    if target in ("engine", "fighter1", "fighter2", "visual"):
+        rt_ok, rt_err = _verify_arena_runtime_node(chk.wrapped())
+        if not rt_ok:
+            return False, "", rt_err
     return True, chk.body, ""
+
+
+def _verify_arena_runtime_node(wrapped_src: str) -> tuple[bool, str]:
+    """Node.js が使える環境では Chrome へ送る前に 60フレーム模擬実行し、TypeError / ReferenceError / 無限ループを即座に弾く。"""
+    node_bin = shutil.which("node")
+    if not node_bin:
+        return True, ""
+    harness = (
+        "const grad = { addColorStop(){} };\n"
+        "const imgd = { data: new Uint8ClampedArray(16), width: 2, height: 2 };\n"
+        "const ctxBase = { canvas: { width: 640, height: 360 }, measureText(){ return { width: 12 }; }, "
+        "createLinearGradient(){ return grad; }, createRadialGradient(){ return grad; }, getImageData(){ return imgd; } };\n"
+        "const ctx = new Proxy(ctxBase, {\n"
+        "  get(t, k){ return (k in t) ? t[k] : function(){ return grad; }; },\n"
+        "  set(t, k, v){ t[k] = v; return true; }\n"
+        "});\n"
+        "const doc = { createElement(){ return { width: 640, height: 360, getContext(){ return ctx; } }; } };\n"
+        "const STAGE = {\n"
+        "  W: 640, H: 360,\n"
+        "  canvas2d(){ return { canvas: ctxBase.canvas, ctx: ctx, W: 640, H: 360 }; },\n"
+        "  clear(){}, fade(){}, glow(){}, shader(){}, pulse(){}, uniforms(){}, telemetry(){},\n"
+        "  hex(n){ return '#' + ((+(n || 0) & 0xffffff).toString(16).padStart(6, '0')); },\n"
+        "  rgba(n, a){ return 'rgba(0,0,0,' + (+(a === undefined ? 1 : a)) + ')'; }\n"
+        "};\n"
+        "try {\n"
+        "  const fn = new Function('THREE', 'scene', 'camera', 'Math', 'document', 'STAGE', "
+        + json.dumps(wrapped_src)
+        + ");\n"
+        "  const upd = fn({}, {}, {}, Math, doc, STAGE);\n"
+        "  if (typeof upd !== 'function') { console.error('bad_return_not_function'); process.exit(2); }\n"
+        "  for (let i = 0; i < 60; i++) { upd(i / 60, 1 / 60); }\n"
+        "} catch (e) {\n"
+        "  console.error((e && e.name ? e.name + ':' : '') + ((e && e.message) ? e.message : String(e)));\n"
+        "  process.exit(3);\n"
+        "}\n"
+    )
+    try:
+        proc = subprocess.run([node_bin, "-e", harness], capture_output=True, text=True, timeout=1.6)
+    except subprocess.TimeoutExpired:
+        return False, "runtime_hang_infinite_loop"
+    except OSError:
+        return True, ""
+    if proc.returncode != 0:
+        err_line = (proc.stderr or proc.stdout or "runtime_exception").strip().splitlines()[0][:64]
+        return False, f"runtime_error:{err_line}"
+    return True, ""
 
 
 # ---- プロンプト生成（行番号付き・アリーナの熱量＆駆け引き特化） ---------------------------------
@@ -1290,4 +1396,32 @@ def format_hall_of_fame_banner(work) -> str:
     reign = str(hof.get("reigning") or "").strip()
     r_bit = f" | Reigning Champ: {reign}" if reign else ""
     return f"ALL-TIME CHAMPIONSHIP BELTS: Red(Mac) {rb} - {bb} Blue(PC) (Draws: {dr}){r_bit}"
+
+
+def format_champion_scouting_for_prompt(work, target: str) -> str:
+    """殿堂入りしている直近王者AI（coop_build/fighters/）から合法的に戦術傾向（使用技・間合い閾値）を抽出して挑戦者/防衛者へ渡す。"""
+    if target not in ("fighter1", "fighter2"):
+        return ""
+    hof = read_hall_of_fame(work)
+    champs = list(hof.get("champions") or [])
+    latest = next((c for c in reversed(champs) if isinstance(c, dict) and c.get("file")), None)
+    if not latest:
+        return ""
+    champ_file = _fighters_dir(work) / str(latest["file"])
+    try:
+        src = champ_file.read_text(encoding="utf-8")
+    except OSError:
+        return ""
+    actions = sorted({m.group(1) for m in re.finditer(r"action\s*:\s*['\"]([a-zA-Z0-9_-]+)['\"]", src) if m.group(1) != "idle"})
+    dists = sorted({int(m.group(1)) for m in re.finditer(r"dist\s*[<>]=?\s*(\d{2,3})", src)})[:4]
+    champ_side = "Red(Mac)" if latest.get("champion") == "red" else "Blue(PC)"
+    my_side = "Red(Mac)" if target == "fighter1" else "Blue(PC)"
+    role_tag = "TITLE DEFENSE (you hold the belt!)" if champ_side == my_side else f"TITLE CHALLENGE (dethrone {champ_side}!)"
+    act_str = ", ".join(actions[:6]) if actions else "custom moves"
+    dist_str = (", range thresholds " + "/".join(f"{d}px" for d in dists)) if dists else ""
+    return (
+        f"HALL-OF-FAME SCOUTING [{role_tag}]: Season {latest.get('season')} Champ ({champ_side}, score {latest.get('score')}) "
+        f"won using [{act_str}]{dist_str} — evolve a sharper counter-meta!"
+    )
+
 

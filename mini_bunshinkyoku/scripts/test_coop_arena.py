@@ -379,6 +379,53 @@ class CoopArenaUnitTest(unittest.TestCase):
             verdict = ca.crown_season_verdict_ja({"p1Wins": 5, "p2Wins": 2}, lap=1, belt_record=hof)
             self.assertIn("赤Mac 1冠 対 青PC 0冠", verdict)
 
+            # 殿堂入り王者のスカウティングレポート（赤＝防衛戦、青＝王座挑戦）
+            scout_red = ca.format_champion_scouting_for_prompt(work, "fighter1")
+            scout_blue = ca.format_champion_scouting_for_prompt(work, "fighter2")
+            self.assertIn("TITLE DEFENSE", scout_red)
+            self.assertIn("TITLE CHALLENGE", scout_blue)
+            self.assertIn("strike", scout_blue)
+
+    def test_preflight_runtime_sandbox_and_stamina_nan_armor(self):
+        if not shutil.which("node"):
+            self.skipTest("node not installed")
+        base = dict(
+            engine_code=ca.STARTER_ENGINE,
+            fighter1_code=ca.STARTER_FIGHTER1,
+            fighter2_code=ca.STARTER_FIGHTER2,
+            visual_code=ca.STARTER_VISUAL,
+            shader_code=ca.STARTER_SHADER,
+        )
+        # 1. Chrome に送る前に TypeError (undefined.boom) を Node 事前サンドボックスで即拒否できること！
+        crashing_f1 = "function thinkP1(me, opp, world) { return { move: opp.missingObj.boom, action: 'idle' }; }"
+        ok, _, rsn = ca.validate_arena_edit("fighter1", crashing_f1, **base)
+        self.assertFalse(ok)
+        self.assertIn("runtime_error:", rsn)
+
+        # 2. engine が stamina だけ渡して fighter が me.energy を読んだり、NaN 座標が発生してもランナー装甲で自動回復して動くこと！
+        quirky_eng = (
+            "function stepArena(STATE, STAGE, t, dt, thinkP1, thinkP2) {\n"
+            "  if (!STATE.arena) {\n"
+            "    STATE.arena = { bout: 1, roundTime: 0, winner: 0, p1: { x: 0 / 0, y: 200, hp: 100, stamina: 55, wins: 0 }, p2: { x: 420, y: 200, hp: 100, stamina: 55, wins: 0 }, events: [] };\n"
+            "  }\n"
+            "  const a = STATE.arena;\n"
+            "  const c1 = thinkP1({ x: a.p1.x, hp: a.p1.hp, stamina: a.p1.stamina }, { x: a.p2.x, hp: a.p2.hp, stamina: a.p2.stamina }, {});\n"
+            "  const c2 = thinkP2({ x: a.p2.x, hp: a.p2.hp, stamina: a.p2.stamina }, { x: a.p1.x, hp: a.p1.hp, stamina: a.p1.stamina }, {});\n"
+            "  if (c1.action === 'strike') { a.p2.hp = a.p2.hp - 10; }\n"
+            "  if (c2.action === 'strike') { a.p1.hp = a.p1.hp - 10; }\n"
+            "  if (a.p1.hp <= 0) { a.p2.wins = a.p2.wins + 1; a.p1.hp = 100; }\n"
+            "}"
+        )
+        energy_reader_f1 = "function thinkP1(me, opp, world) { return { move: 1, action: (me.energy >= 50 && world.dist > 10) ? 'strike' : 'idle' }; }"
+        ok2, _, rsn2 = ca.validate_arena_edit(
+            "engine", quirky_eng,
+            fighter1_code=energy_reader_f1,
+            fighter2_code=ca.STARTER_FIGHTER2,
+            visual_code=ca.STARTER_VISUAL,
+            shader_code=ca.STARTER_SHADER,
+        )
+        self.assertTrue(ok2, rsn2)
+
 
 if __name__ == "__main__":
     unittest.main()
