@@ -1,0 +1,4 @@
+{"kind":"TEST","title":"声に混じる電子音を追う","detail":"同じ十の台詞で高音の山を比較","en":"Tracking chirps across ten spoken lines","code":"if m[4 + j] == 0 || u >= 3000. {","result":"強い高音の割合  18.5% → 4.3%"}
+{"kind":"CODE","title":"高音の強調を控える","detail":"母音の響きは残して耳に優しく","en":"Keep vowel colour below 3 kHz","code":"if m[4 + j] == 0 || u >= 3000. {","result":"高域の上乗せを止めました"}
+{"kind":"CODE","title":"声の揺れをなめらかに","detail":"音量が急に跳ねるのを防ぎます","en":"Ease the gain between voice cycles","code":"wob += (target_wob - wob) * 0.04;","result":"一周期ごとの段差を小さく"}
+{"kind":"CODE","title":"笑顔は声に出るかな？","detail":"母音の響きで口角の動きを表現","en":"Let the smile come through in vowels","code":"smile(m, &h, spread[i] * w[i], end[i]);","result":"お・うでは口の丸みを残す"}

@@ -1554,6 +1554,9 @@ fn json_u64(line: &str, key: &str) -> Option<u64> {
     digits.parse::<u64>().ok()
 }
 
+#[path = "tts_live.rs"]
+mod tts_live;
+
 // ------------------------------------------------------------------------------------------------ mc_changelog (left-column latest 3 diffs)
 
 #[derive(Clone)]
@@ -1636,7 +1639,7 @@ fn rasterize_changelog(entries: &[ChangelogEntry]) -> Vec<u8> {
     const HEADER_H: i32 = 34;
     let shown = entries.len().min(3) as i32;
     let total_h = HEADER_H + shown * CARD_H + (shown - 1).max(0) * CARD_GAP;
-    let y_start = ((PANEL_H - total_h) / 2).max(24);
+    let y_start = PANEL_H - total_h - 16;
 
     draw_text(&mut img, CARD_X, y_start, "LIVE DIFFS (LATEST 3)", [120, 210, 255]);
     fill(&mut img, CARD_X, y_start + 22, CARD_W, 1, [48, 66, 98]);
@@ -1767,6 +1770,7 @@ pub fn poll(work_dir: &Path, now: Instant) -> PollResult {
     w.last_poll = Some(now);
     let mut res = PollResult::default();
     poll_changelog(work_dir, &mut res);
+    tts_live::poll(work_dir, &mut res);
     let Ok(meta) = std::fs::metadata(&w.path) else { return res };
     let len = meta.len();
     if len < w.pos {
@@ -2433,6 +2437,7 @@ pub fn draw_code_column(buf: &mut [u8], frame_idx: u64) {
                     buf[d..d + rw].copy_from_slice(&img[s..s + rw]);
                 }
             }
+            tts_live::draw(buf, frame_idx);
             return;
         }
     }

@@ -519,6 +519,19 @@ sync_live_assets() {
     echo "[auto_sync] updated $live_work_dir/voices.json"
   fi
 
+  # The public TTS commentary is independent of the runtime MC diffs.
+  # Publish only curated lines and a Git short id, never raw logs or subjects.
+  local notes="$repo_dir/mini_bunshinkyoku/work/tts_live.jsonl"
+  local feed="$live_work_dir/tts_live.jsonl"
+  if [ -f "$notes" ] && [ "$notes" != "$feed" ] && ! cmp -s "$notes" "$feed" 2>/dev/null; then
+    (cp -f "$notes" "$feed.tmp" && mv -f "$feed.tmp" "$feed") || echo "[auto_sync] TTS notes unavailable" >&2
+  fi
+  local tts_rev
+  tts_rev="$(git -C "$repo_dir" log -1 --format=%h -- mini_bunshinkyoku/src/kuda/ 2>/dev/null || true)"
+  if [[ "$tts_rev" =~ ^[0-9a-f]{7,12}$ ]] && [ "$tts_rev" != "$(cat "$live_work_dir/tts_rev" 2>/dev/null || true)" ]; then
+    (printf '%s\n' "$tts_rev" > "$live_work_dir/tts_rev.tmp" && mv -f "$live_work_dir/tts_rev.tmp" "$live_work_dir/tts_rev") || echo "[auto_sync] TTS revision unavailable" >&2
+  fi
+
   # 2. Sync topics.txt so repo topic additions apply live without restart
   local src_topics="$repo_dir/mini_bunshinkyoku/work/topics.txt"
   if [ -f "$src_topics" ] && ! cmp -s "$src_topics" "$live_work_dir/topics.txt" 2>/dev/null; then
