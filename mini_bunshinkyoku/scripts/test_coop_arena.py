@@ -342,6 +342,43 @@ class CoopArenaUnitTest(unittest.TestCase):
             self.assertIn("PREVIOUS SEASON SPEC", ca.spec_design_user(p2))
             self.assertIn("action: 'strike'", p2["fighter1_code"])
 
+    def test_legacy_hot_heal_and_step3_hall_of_fame(self):
+        # 稼働中の旧2丸棒立ちスターター(STAGE.w / ダメージ0)が次ターンで即座に新スパーリング骨格へヒールされること
+        legacy = {
+            "arena": True,
+            "engine_code": "function stepArena(STATE, STAGE, t, dt, thinkP1, thinkP2) { const w = STAGE.w; thinkP1({},{},{}); thinkP2({},{},{}); }",
+            "fighter1_code": "function thinkP1(me, opp, world) {\n  return { move: world.dist > 90 ? 1 : 0, action: 'idle' };\n}",
+            "fighter2_code": "function thinkP2(me, opp, world) {\n  return { move: world.dist > 90 ? -1 : 0, action: 'idle' };\n}",
+            "visual_code": "function renderVisual(STATE, ctx, STAGE, t, dt) { ctx.arc(p1.x, p1.y, 18, 0, 6.28); }",
+            "shader_code": "",
+        }
+        self.assertTrue(ca.heal_legacy_arena_piece(legacy))
+        self.assertTrue(ca.engine_is_battle_ready(legacy["engine_code"]))
+        self.assertIn("_drawFighterBody", legacy["visual_code"])
+        chk = cc.check(legacy["code"])
+        self.assertFalse(chk.repaired)
+
+        # Step 3: 歴代王者殿堂入り＆通算ベルト集計
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            p = {
+                "arena": True,
+                "lap": 1,
+                "theme": "Self-Designed Coding Battle Arena",
+                "arena_spec": "1. GAME CONCEPT: Counter-parry martial arts",
+                "engine_code": ca.STARTER_ENGINE,
+                "fighter1_code": "function thinkP1(me, opp, world) { /* CHAMP_RED */ return { move: 1, action: 'strike' }; }",
+                "fighter2_code": ca.STARTER_FIGHTER2,
+            }
+            hof = ca.record_hall_of_fame(work, p, {"p1Wins": 5, "p2Wins": 2, "p1Hits": 30, "p2Hits": 14})
+            self.assertEqual(hof["red_belts"], 1)
+            self.assertEqual(hof["blue_belts"], 0)
+            self.assertTrue((work / "coop_build" / "fighters" / "season-001-red-champ.js").is_file())
+            banner = ca.format_hall_of_fame_banner(work)
+            self.assertIn("ALL-TIME CHAMPIONSHIP BELTS: Red(Mac) 1 - 0 Blue(PC)", banner)
+            verdict = ca.crown_season_verdict_ja({"p1Wins": 5, "p2Wins": 2}, lap=1, belt_record=hof)
+            self.assertIn("赤Mac 1冠 対 青PC 0冠", verdict)
+
 
 if __name__ == "__main__":
     unittest.main()

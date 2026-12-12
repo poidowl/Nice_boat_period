@@ -1146,14 +1146,148 @@ def format_arena_stats_for_banter(stats: dict | None) -> str:
     return f"ARENA LIVE SCORE (Bout #{bout}): Red(Mac) {w1} - {w2} Blue(PC) [{leader}] | HP {hp1} vs {hp2}{hit_bit}"
 
 
-def crown_season_verdict_ja(stats: dict | None, lap: int = 1) -> str:
-    """シーズン終了時に司会が読み上げる勝敗結果サマリ（日本語）。"""
+def crown_season_verdict_ja(stats: dict | None, lap: int = 1, belt_record: dict | None = None) -> str:
+    """シーズン終了時に司会が読み上げる勝敗結果＆通算ベルト数サマリ（日本語）。"""
+    belt_tail = ""
+    if isinstance(belt_record, dict):
+        rb = int(belt_record.get("red_belts") or 0)
+        bb = int(belt_record.get("blue_belts") or 0)
+        if rb or bb:
+            belt_tail = f"（通算ベルト数：赤Mac {rb}冠 対 青PC {bb}冠）"
     if not isinstance(stats, dict) or not stats:
-        return f"シーズン{lap}完走、次シーズンでルール改定＆再戦突入"
+        return f"シーズン{lap}完走、次シーズンでルール改定＆再戦突入{belt_tail}"
     w1 = int(stats.get("p1Wins") or 0)
     w2 = int(stats.get("p2Wins") or 0)
     if w1 > w2:
-        return f"シーズン{lap}決着！赤コーナーMacが {w1}対{w2} で青コーナーPCを撃破してシーズン王者に決定"
+        return f"シーズン{lap}決着！赤コーナーMacが {w1}対{w2} で青コーナーPCを撃破して殿堂入り王者に決定{belt_tail}"
     if w2 > w1:
-        return f"シーズン{lap}決着！青コーナーPCが {w2}対{w1} で赤コーナーMacを下してシーズン王者に決定"
-    return f"シーズン{lap}決着！{w1}対{w2} の痛み分けドロー、次シーズンでルール改定＆完全決着へ"
+        return f"シーズン{lap}決着！青コーナーPCが {w2}対{w1} で赤コーナーMacを下して殿堂入り王者に決定{belt_tail}"
+    return f"シーズン{lap}決着！{w1}対{w2} の痛み分けドロー、次シーズンでルール改定＆王座決定戦へ{belt_tail}"
+
+
+# ---- 旧2丸棒立ちスターターの自動ホットヒール＆ Step 3 歴代王者殿堂入り（Hall of Fame） ---------
+
+def heal_legacy_arena_piece(piece: dict) -> bool:
+    """稼働中・引き継ぎ済みの作品が旧来の『STAGE.w / ダメージ0の2丸棒立ちスターター』のままなら新骨格へ無停止ヒールする。"""
+    if not isinstance(piece, dict) or not piece.get("arena"):
+        return False
+    changed = False
+    eng = (piece.get("engine_code") or "").strip()
+    vis = (piece.get("visual_code") or "").strip()
+    shd = (piece.get("shader_code") or "").strip()
+    f1 = (piece.get("fighter1_code") or "").strip()
+    f2 = (piece.get("fighter2_code") or "").strip()
+
+    if not eng or "STAGE.w" in eng or (not engine_is_battle_ready(eng) and "thinkP1" in eng and len(eng.splitlines()) <= 36):
+        piece["engine_code"] = STARTER_ENGINE
+        if "world.dist > 90" in f1 and "action: 'idle'" in f1 and len(f1.splitlines()) <= 6:
+            piece["fighter1_code"] = STARTER_FIGHTER1
+        if "world.dist > 90" in f2 and "action: 'idle'" in f2 and len(f2.splitlines()) <= 6:
+            piece["fighter2_code"] = STARTER_FIGHTER2
+        changed = True
+
+    if not vis or "STAGE.w" in vis or ("arc(p1.x, p1.y, 18" in vis and len(vis.splitlines()) <= 26):
+        piece["visual_code"] = STARTER_VISUAL
+        changed = True
+
+    if not shd or "uTex" not in shd or cs.has_constant_center_glow_shader(shd):
+        piece["shader_code"] = STARTER_SHADER
+        changed = True
+
+    if changed:
+        piece["code"] = bundle_arena(
+            piece.get("engine_code") or STARTER_ENGINE,
+            piece.get("fighter1_code") or STARTER_FIGHTER1,
+            piece.get("fighter2_code") or STARTER_FIGHTER2,
+            piece.get("visual_code") or STARTER_VISUAL,
+            piece.get("shader_code") or STARTER_SHADER,
+        )
+    return changed
+
+
+def _fighters_dir(work) -> Path:
+    return Path(work) / "coop_build" / "fighters"
+
+
+def read_hall_of_fame(work) -> dict:
+    p = _fighters_dir(work) / "hall_of_fame.json"
+    try:
+        d = json.loads(p.read_text(encoding="utf-8"))
+        if isinstance(d, dict):
+            return d
+    except (OSError, ValueError):
+        pass
+    return {"red_belts": 0, "blue_belts": 0, "draws": 0, "total_kos": 0, "reigning": "", "champions": []}
+
+
+def record_hall_of_fame(work, piece: dict, stats: dict | None) -> dict:
+    """シーズン終了時に勝者ファイターAIを `coop_build/fighters/` に殿堂入り保存し、通算ベルト成績を更新する。"""
+    hof = read_hall_of_fame(work)
+    lap = int(piece.get("lap") or (len(hof.get("champions") or []) + 1))
+    w1 = int((stats or {}).get("p1Wins") or 0)
+    w2 = int((stats or {}).get("p2Wins") or 0)
+    h1 = int((stats or {}).get("p1Hits") or 0)
+    h2 = int((stats or {}).get("p2Hits") or 0)
+
+    if w1 > w2 or (w1 == w2 and w1 + w2 > 0 and h1 > h2):
+        champ = "red"
+        champ_label = "Red(Mac)"
+        champ_code = (piece.get("fighter1_code") or STARTER_FIGHTER1).strip()
+        hof["red_belts"] = int(hof.get("red_belts") or 0) + 1
+    elif w2 > w1 or (w1 == w2 and w1 + w2 > 0 and h2 > h1):
+        champ = "blue"
+        champ_label = "Blue(PC)"
+        champ_code = (piece.get("fighter2_code") or STARTER_FIGHTER2).strip()
+        hof["blue_belts"] = int(hof.get("blue_belts") or 0) + 1
+    else:
+        champ = "draw"
+        champ_label = "Draw"
+        champ_code = ""
+        hof["draws"] = int(hof.get("draws") or 0) + 1
+
+    hof["total_kos"] = int(hof.get("total_kos") or 0) + w1 + w2
+    if champ in ("red", "blue"):
+        hof["reigning"] = f"{champ_label} (Season {lap}, {max(w1, w2)}-{min(w1, w2)})"
+
+    fdir = _fighters_dir(work)
+    saved_file = ""
+    try:
+        fdir.mkdir(parents=True, exist_ok=True)
+        if champ_code:
+            fname = f"season-{lap:03d}-{champ}-champ.js"
+            (fdir / fname).write_text(champ_code + "\n", encoding="utf-8")
+            eng_src = (piece.get("engine_code") or "").strip()
+            if eng_src:
+                (fdir / f"season-{lap:03d}-engine.js").write_text(eng_src + "\n", encoding="utf-8")
+            saved_file = fname
+        entry = {
+            "season": lap,
+            "theme": str(piece.get("theme") or "AI Battle Arena")[:60],
+            "champion": champ,
+            "score": f"{w1}-{w2}",
+            "hits": f"{h1}-{h2}",
+            "spec": summarize_spec_one_line(piece.get("arena_spec") or piece.get("prev_arena_spec") or "", 100),
+            "file": saved_file,
+            "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        }
+        hof["champions"] = (list(hof.get("champions") or []) + [entry])[-20:]
+        tmp = fdir / "hall_of_fame.json.tmp"
+        tmp.write_text(json.dumps(hof, ensure_ascii=False, indent=1), encoding="utf-8")
+        tmp.replace(fdir / "hall_of_fame.json")
+    except OSError:
+        pass
+    return hof
+
+
+def format_hall_of_fame_banner(work) -> str:
+    """漫才・コーディングプロンプトへ注入する歴代タイトル防衛戦バナー（1行）。"""
+    hof = read_hall_of_fame(work)
+    rb = int(hof.get("red_belts") or 0)
+    bb = int(hof.get("blue_belts") or 0)
+    dr = int(hof.get("draws") or 0)
+    if rb == 0 and bb == 0 and dr == 0:
+        return ""
+    reign = str(hof.get("reigning") or "").strip()
+    r_bit = f" | Reigning Champ: {reign}" if reign else ""
+    return f"ALL-TIME CHAMPIONSHIP BELTS: Red(Mac) {rb} - {bb} Blue(PC) (Draws: {dr}){r_bit}"
+

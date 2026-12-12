@@ -830,6 +830,7 @@ def live_studio_digest(work) -> dict:
     arena_phase, arena_target = ca.target_module_for_turn(p, live_stats=arena_stats) if is_arena else ("", "")
     arena_spec_summary = ca.summarize_spec_one_line(p.get("arena_spec") or p.get("prev_arena_spec") or "") if is_arena else ""
     arena_score = ca.format_arena_stats_for_banter(arena_stats) if is_arena else ""
+    arena_belts = ca.format_hall_of_fame_banner(work) if is_arena else ""
     return {
         "phase": phase,
         "theme": theme,
@@ -852,6 +853,7 @@ def live_studio_digest(work) -> dict:
         "arena_target": arena_target,
         "arena_spec_summary": arena_spec_summary,
         "arena_score": arena_score,
+        "arena_belts": arena_belts,
     }
 
 
@@ -879,6 +881,8 @@ def live_studio_sync_en(work, *, quark_insight: str = "") -> str:
                 "- Arena Drama: REFEREE ENGINE IS LOCKED — LIVE AI FIGHT ON AIR! Mac = RED CORNER (`thinkP1`), PC = BLUE CORNER (`thinkP2`)! "
                 "Trash-talk your rival's fighter AI, brag about KOs when leading, make fiery excuses or call your next counter-algorithm when losing!"
             )
+        if d.get("arena_belts"):
+            lines.append(f"- {d['arena_belts']}")
         if d.get("arena_spec_summary"):
             lines.append(f"- Self-Designed Rules: {d['arena_spec_summary']}")
         if d.get("arena_score"):
@@ -2631,6 +2635,9 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                 empty = not (piece.get("code") or "").strip()
                 endless = bool(piece.get("endless"))
                 arena_mode = bool(piece.get("arena"))
+                if arena_mode and ca.heal_legacy_arena_piece(piece):
+                    save_state(work, st)
+                    heal_module(work, st)
                 split_mode = False if arena_mode else bool(piece.get("split"))
                 series_split = bool((split_mode or arena_mode) and int(piece.get("max_turns") or 0) > 0)
                 live_arena_stats = ca.read_arena_stats(work) if arena_mode else None
@@ -2640,6 +2647,10 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                 arena_stats_note = (
                     ca.format_arena_stats_for_prompt(live_arena_stats, arena_target) if arena_mode else ""
                 )
+                if arena_mode:
+                    hof_banner = ca.format_hall_of_fame_banner(work)
+                    if hof_banner:
+                        arena_stats_note = (hof_banner + "\n" + arena_stats_note).strip()
                 coder = piece_coder(piece)
                 if arena_mode and arena_target == "fighter2" and not tiny_robo:
                     # 青コーナー AI は PC がコーディング可能モデルなら PC 本人が直接実装する
@@ -3117,9 +3128,12 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                     if out:
                         why = piece.get("close_why") or ""
                         if arena_mode:
+                            final_stats = ca.read_arena_stats(work) or live_arena_stats
+                            hof = ca.record_hall_of_fame(work, piece, final_stats)
                             verdict = ca.crown_season_verdict_ja(
-                                ca.read_arena_stats(work) or live_arena_stats,
+                                final_stats,
                                 lap=int(piece.get("lap") or 1),
+                                belt_record=hof,
                             )
                             stats["arena_verdict_ja"] = verdict
                             put(">> SEASON FINALE: " + ascii_line(verdict, 60))
