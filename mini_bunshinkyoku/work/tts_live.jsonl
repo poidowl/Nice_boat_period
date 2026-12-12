@@ -1,6 +1,6 @@
-{"kind":"CODE","title":"司会の滑舌を調整中","detail":"カ・タ・パの閉じ方と開き方","en":"Shape the release of K, T and P","code":"let air = 2.5 * release - 4. * closure;","result":"子音の破裂を短く際立たせる"}
-{"kind":"CODE","title":"マ行とナ行を聞き分ける","detail":"母音に移る瞬間の響きを変える","en":"Different transitions for M and N","code":"C::M | C::B | C::P => 850.,","result":"音程と口パクはそのまま"}
-{"kind":"CODE","title":"ラ行は舌を軽く弾く","detail":"舌が触れる瞬間に声を弱める","en":"A brief tongue tap for Japanese R","code":"return (colour, 0., -4. * tap);","result":"ラリルレロを練習中"}
+{"kind":"CODE","title":"司会の滑舌練習 ②","detail":"す・つ、し・ち を聞き比べ","en":"Listen for SU vs TSU and SHI vs CHI","code":"let phase = (t - e.a) / (b - e.a);","result":"「七時」「続いて」に注目"}
+{"kind":"CODE","title":"ち・つ は一瞬閉じる","detail":"息が出る前を静かに","en":"A brief closure before CHI and TSU","code":"release_db[i] += sibilant_db(e.c, phase);","result":"子音の出だしを最大7 dB抑える"}
+{"kind":"CODE","title":"さ・し は息をつなぐ","detail":"出だしを丸めて母音まで運ぶ","en":"Ease into S and SH, sustain the tail","code":"let ease = -2.5 * bell(phase, 0., 0.23);","result":"話す速さはそのまま"}
 {"kind":"CODE","title":"司会が「ま」を練習中","detail":"声色の変化を７点で記録","en":"The host learns MA in seven steps","code":"ma_colour(&mut rows[i], step, mix);","result":"音程は司会のまま"}
 {"kind":"CODE","title":"次が「ん」なら口を閉じる","detail":"まん・また の違いを試す","en":"Close into N or keep MA open","code":"1. + open * if nasal { 5. } else { 3. }","result":"次の音に合わせて発声"}
 {"kind":"CODE","title":"母音の息を控えめに","detail":"子音と音の境目を残す","en":"Soften air inside voiced vowels","code":"quiet_vowel(&mut rows[i], mix * vowel[i]);","result":"母音の中央で最大10 dB減"}

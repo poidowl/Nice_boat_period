@@ -528,6 +528,22 @@ fn articulation(c: C, dt: f64, duration: f64, f2: f64) -> (f64, f64, f64) {
     (colour, air, -2. * closure)
 }
 
+// Preserve the fricative tail into the vowel. Only affricates need a
+// quiet closure before the hiss. Work in relative time for fast speech.
+fn sibilant_db(c: C, phase: f64) -> f64 {
+    if !(0.0..1.0).contains(&phase) {
+        return 0.;
+    }
+    match c {
+        C::Ch | C::Ts => -7. * (1. - (phase / 0.64).min(1.).powi(2)).powi(2),
+        C::S | C::Sh => {
+            let ease = -2.5 * bell(phase, 0., 0.23);
+            ease + 1.5 * bell(phase, 0.75, 0.14)
+        }
+        _ => 0.,
+    }
+}
+
 fn resolve(sc: &Score, x: &[f32], zone: usize) -> Option<Vec<Frame>> {
     let count = x.len().div_ceil(H);
     let h = grid::<28>(10800.);
@@ -655,6 +671,10 @@ fn resolve(sc: &Score, x: &[f32], zone: usize) -> Option<Vec<Frame>> {
                 form[i][1] = f2;
                 release_db[i] = burst;
                 closure_db[i] = closure;
+            }
+            if cons {
+                let phase = (t - e.a) / (b - e.a);
+                release_db[i] += sibilant_db(e.c, phase);
             }
             if e.pal && (b - 0.016..b + 0.024).contains(&t) {
                 form[i] = target("y")
@@ -952,6 +972,23 @@ pub(super) fn voice(sc: &Score, x: &[f32], text: &str) -> Option<Vec<f32>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sibilants_distinguish_friction_from_closure() {
+        for c in [C::S, C::Sh, C::Ch, C::Ts] {
+            assert_eq!(sibilant_db(c, -0.1), 0.);
+            assert_eq!(sibilant_db(c, 1.), 0.);
+            assert!(sibilant_db(c, 0.1) < sibilant_db(c, 0.75));
+        }
+        for (stop, hiss) in [(C::Ch, C::Sh), (C::Ts, C::S)] {
+            assert!(sibilant_db(stop, 0.2) < sibilant_db(hiss, 0.2) - 3.);
+            assert_eq!(sibilant_db(stop, 0.75), 0.);
+            assert!(sibilant_db(hiss, 0.75) <= 1.5);
+        }
+        for c in [C::K, C::M, C::H, C::Z, C::None] {
+            assert_eq!(sibilant_db(c, 0.1), 0.);
+        }
+    }
+
     #[test]
     fn articulation_is_local_and_place_dependent() {
         use super::*;
