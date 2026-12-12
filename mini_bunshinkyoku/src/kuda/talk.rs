@@ -561,6 +561,23 @@ fn nasal_f2(place: Option<Place>, phase: f64) -> f64 {
     base + (goal - base) * u * u * (3. - 2. * u)
 }
 
+// Partial adjustment to the guide spectrum. Keep the central portion
+// of the frication distinct and taper to zero at both boundaries.
+fn breath_colour(c: C, v: &str, pal: bool, phase: f64) -> (f64, f64) {
+    if !(0.0..1.0).contains(&phase) {
+        return (0., 0.);
+    }
+    let mix = (PI * phase).sin();
+    match c {
+        C::H if pal || v == "i" => (3300., 3. * mix),
+        C::H if v == "a" => (1640., 1.8 * mix),
+        C::H if v == "o" => (1150., 1.8 * mix),
+        C::H if v == "e" => (2430., 1.2 * mix),
+        C::F if v == "u" && !pal => (5200., -3.5 * mix),
+        _ => (0., 0.),
+    }
+}
+
 fn resolve(sc: &Score, x: &[f32], zone: usize) -> Option<Vec<Frame>> {
     let count = x.len().div_ceil(H);
     let h = grid::<28>(10800.);
@@ -570,6 +587,7 @@ fn resolve(sc: &Score, x: &[f32], zone: usize) -> Option<Vec<Frame>> {
     let mut motion = vec![0.; count];
     let mut vowel = motion.clone();
     let mut plosive = motion.clone();
+    let mut breath = vec![(0., 0.); count];
     let mut release_db = motion.clone();
     let mut closure_db = motion.clone();
     let mut spread = motion.clone();
@@ -695,6 +713,7 @@ fn resolve(sc: &Score, x: &[f32], zone: usize) -> Option<Vec<Frame>> {
             }
             if cons {
                 let phase = (t - e.a) / (b - e.a);
+                breath[i] = breath_colour(e.c, v, e.pal, phase);
                 release_db[i] += sibilant_db(e.c, phase);
             }
             if e.pal && (b - 0.016..b + 0.024).contains(&t) {
@@ -878,6 +897,12 @@ fn resolve(sc: &Score, x: &[f32], zone: usize) -> Option<Vec<Frame>> {
                     d += 0.4 * (donor - d).clamp(-5., 6.)
                 }
             }
+            let (focus, mix) = breath[i];
+            if mix != 0. {
+                let width = if mix < 0. { 2200. } else { 750. };
+                let gate = ((d + 80.) * 0.05).clamp(0., 1.);
+                d += mix * gate * bell(g[j], focus, width);
+            }
             // Do not turn near-silent bins into a broadband burst.
             let cue = release_db[i] * ((d + 80.) / 20.).clamp(0., 1.);
             m[40 + j] = q(d
@@ -993,6 +1018,20 @@ pub(super) fn voice(sc: &Score, x: &[f32], text: &str) -> Option<Vec<f32>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn breath_tracks_place_and_only_shapes_frication() {
+        let hi = breath_colour(C::H, "i", false, 0.5);
+        assert_eq!(hi, breath_colour(C::H, "a", true, 0.5));
+        assert!(hi.0 > breath_colour(C::H, "a", false, 0.5).0);
+        assert!(hi.1 > 0.);
+        assert!(breath_colour(C::F, "u", false, 0.5).1 < 0.);
+        assert_eq!(breath_colour(C::F, "a", false, 0.5).1, 0.);
+        assert_eq!(breath_colour(C::S, "i", false, 0.5).1, 0.);
+        for phase in [-0.1, 0., 1., 1.1] {
+            assert_eq!(breath_colour(C::H, "i", false, phase).1, 0.);
+        }
+    }
+
     #[test]
     fn nasal_anticipates_the_next_place_without_changing_final_n() {
         let base = target("n")[1];
