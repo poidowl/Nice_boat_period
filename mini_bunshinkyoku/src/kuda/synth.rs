@@ -483,6 +483,7 @@ impl Default for KudaOptions {
 /// Output of [`synth_kuda`].
 #[derive(Clone, Debug)]
 pub struct KudaOutput {
+    pub voice_route: &'static str,
     pub samples: Vec<f32>,
     pub sr: u32,
     pub wav: Vec<u8>,
@@ -1736,14 +1737,18 @@ pub fn synth_kuda(text: &str, opts: &KudaOptions) -> KudaOutput {
         out44
     };
 
-    let mut samples = if opts.talk_mc && sr_out == 24_000 && opts.uta_hz.is_none() {
-        talk::voice(&sc, &samples, text).unwrap_or(samples)
-    } else {
-        samples
-    };
+    let mut voice_route = opts.preset.as_str();
+    let mut samples = samples;
+    if opts.talk_mc && sr_out == 24_000 && opts.uta_hz.is_none() {
+        if let Some(talk) = talk::voice(&sc, &samples, text) {
+            samples = talk;
+            voice_route = "Astra Talk / KOE1";
+        }
+    }
     super::score::breath::inhale(&mut samples, sr_out, &sc.auto_breaths);
     let wav = encode_wav(&samples, sr_out);
     KudaOutput {
+        voice_route,
         samples,
         sr: sr_out,
         wav,
@@ -1787,4 +1792,4 @@ fn rings(sc: &mut super::score::Score, seed: i64) {
 
 #[path = "talk.rs"]
 mod talk;
-pub use talk::solo;
+pub use talk::{soft_pi::soft_pi, solo};

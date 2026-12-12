@@ -136,7 +136,14 @@ fn energy(x: &[f64], f: f64) -> f64 {
         .map(|k| pow(interp(x, erb(k as f64 * f, 28, 10800.))))
         .sum())
 }
+#[path = "soft_pi.rs"]
+pub mod soft_pi;
+
 fn render(rows: &[Frame], n: usize) -> Vec<f32> {
+    render_mode::<false>(rows, n)
+}
+
+fn render_mode<const SOFT: bool>(rows: &[Frame], n: usize) -> Vec<f32> {
     // Minimum phase via the real cepstrum; phase residuals share a single cycle clock.
     let mut rng = Rng::new(144);
     let mut y = vec![0f32; n];
@@ -211,6 +218,11 @@ fn render(rows: &[Frame], n: usize) -> Vec<f32> {
                 theta
             })
             .collect();
+        let delay = if SOFT {
+            soft_pi::delay(&clocks, theta, start)
+        } else {
+            Vec::new()
+        };
         let mut tone = vec![0.; len];
         let mut amp = vec![0.; run.len()];
         let mut phi = amp.clone();
@@ -221,6 +233,23 @@ fn render(rows: &[Frame], n: usize) -> Vec<f32> {
                 let idx = erb(f, 28, 10800.).clamp(0., 27.);
                 let j = idx as usize;
                 let level = val(m[4 + j]) + (val(m[(5 + j).min(31)]) - val(m[4 + j])) * idx.fract();
+                // Sustained /pi:/ only. Leave the phase model and air layer alone.
+                // Gently lift a few very weak partials over the steady vowel.
+                let level = if SOFT && f > 5500. {
+                    let ease = |u: f64| {
+                        let u = u.clamp(0., 1.);
+                        u * u * (3. - 2. * u)
+                    };
+                    let weight = ease((f - 5500.) / 1250.)
+                        * ease((10700. - f) / 2400.)
+                        * ease((i as f64 - 4.) / 12.)
+                        * ease(((run.len() - 1 - i) as f64 - 10.) / 17.);
+                    let target = val(m[4]) - 51. - 5. * ((f - 7150.) / 2100.).powi(2)
+                        + 5. * (fs[i] / 390.).min(1.).log10();
+                    level + weight * (target - level).clamp(0., 26.)
+                } else {
+                    level
+                };
                 amp[i] = pow(level / 2.) * ((11000. - f) / 600.).clamp(0., 1.);
                 let p = interp(&phases[start + i], f * 512. / 24000.)
                     + if k <= 8 {
@@ -239,7 +268,13 @@ fn render(rows: &[Frame], n: usize) -> Vec<f32> {
                 let u = (j as f64 + 0.5) / 240. - 0.5;
                 let a = interp(&amp, u);
                 if a > 0.000015 {
-                    tone[j] += a * (k as f64 * clocks[j] + interp(&ph, u)).cos()
+                    let phase = k as f64 * clocks[j] + interp(&ph, u);
+                    let d = if SOFT {
+                        soft_pi::shift(delay[j], k)
+                    } else {
+                        0.
+                    };
+                    tone[j] += a * (phase + d).cos()
                 }
             }
         }
@@ -929,7 +964,10 @@ fn resolve(sc: &Control, native: Option<&[f32]>, zone: usize) -> Option<Vec<Fram
         if f > 0. {
             let df = sample(sc.f0_fr, i);
             let mut body: [f64; 28] = std::array::from_fn(|j| val(m[4 + j]));
-            if let Some(spectrum) = spectrum.as_ref().filter(|_| df > 70. && (df - f).abs() < 100.) {
+            if let Some(spectrum) = spectrum
+                .as_ref()
+                .filter(|_| df > 70. && (df - f).abs() < 100.)
+            {
                 let delta: [f64; 28] = std::array::from_fn(|j| {
                     let k = (h[j] / df).round().max(1.);
                     interp(spectrum, k * df / 46.875) - body[j]
@@ -1142,7 +1180,9 @@ mod tests {
             let sample = |start, phase| {
                 let mut f = target("b");
                 let mut air = 0.;
-                Gesture::plan(c, "i", start).unwrap().apply(phase, &mut f, &mut air);
+                Gesture::plan(c, "i", start)
+                    .unwrap()
+                    .apply(phase, &mut f, &mut air);
                 (f, air)
             };
             assert!(sample(true, 0.4).1 < sample(false, 0.4).1);
@@ -1168,7 +1208,14 @@ mod tests {
     #[test]
     fn nasal_anticipates_the_next_place_without_changing_final_n() {
         let base = target("n")[1];
-        for p in [Place::Lab, Place::Alv, Place::Pal, Place::VelA, Place::Vel, Place::VelF] {
+        for p in [
+            Place::Lab,
+            Place::Alv,
+            Place::Pal,
+            Place::VelA,
+            Place::Vel,
+            Place::VelF,
+        ] {
             assert_eq!(nasal_f2(Some(p), 0.), base);
             let end = nasal_f2(Some(p), 1.);
             assert_eq!(end, nasal_f2(Some(p), 0.8));

@@ -366,6 +366,17 @@ pub fn duo(
     work: &Path,
     opts: &crate::kuda::KudaOptions,
 ) -> Option<TimedUtterance> {
+    duo_with_masks(speaker, text, voice, work, opts, &[])
+}
+
+pub fn duo_with_masks(
+    speaker: &str,
+    text: &str,
+    voice: Option<VoiceOverride>,
+    work: &Path,
+    opts: &crate::kuda::KudaOptions,
+    targets: &[&str],
+) -> Option<TimedUtterance> {
     let seat = match cast_role(speaker)? {
         Role::Robo => Seat::Pc,
         Role::Maru3 => Seat::Mac,
@@ -386,6 +397,12 @@ pub fn duo(
         return None;
     }
     let sc = score(text, seat, v.rate.clamp(0.72, 1.65))?;
+    let beep_ranges = if targets.is_empty() {
+        Vec::new()
+    } else {
+        let events: Vec<_> = sc.events.iter().collect();
+        crate::kuda::mask_ranges(&events, targets).ok()?
+    };
     let mut rows = rows(
         &sc,
         seat,
@@ -416,7 +433,8 @@ pub fn duo(
     Some(TimedUtterance {
         sr: 24000,
         pcm,
-        beep_ranges: Vec::new(),
+        voice_route: "Astra Solo / KOE1",
+        beep_ranges,
         mora_starts_ms,
         mouth: mouth_spans(&sc.events, 0),
     })

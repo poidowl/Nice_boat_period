@@ -1,8 +1,8 @@
+{"kind":"CODE","file":"nemotan","title":"伏字の声は Soft Pi","detail":"声の設計図から「ぴー」を合成","en":"A soft sung PI for masked words","code":"pcm: soft_pi().to_vec(),","result":"声の切り替えと口の動きを同期"}
+{"kind":"CODE","file":"solo","title":"Mac の漫才を聞き比べ","detail":"伏字の前後も同じ声で続ける","en":"Mac keeps Solo around the mask","code":"voice_route: \"Astra Solo / KOE1\",","result":"再生中の合成方式を左上に表示"}
 {"kind":"CODE","file":"solo","title":"漫才に Astra Solo 登場","detail":"PC と Mac は Neon の抑揚を継承","en":"PC and Mac keep the Neon melody","code":"set(m, f * shift);","result":"声の高さは二人それぞれ"}
 {"kind":"CODE","file":"solo","title":"マイクの風音を抑える","detail":"破裂音と母音で息の強さを調整","en":"Soften bursts without changing pitch","code":"soften_air(sc, &mut rows);","result":"声の芯はそのまま"}
 {"kind":"CODE","title":"司会の滑舌練習 ⑤","detail":"ザ・ジ・ヤ・ワの発声動作","en":"Plan a gesture for each Z, J, Y or W","code":"if let Some(action) = plan {","result":"ひとつの動作を10ミリ秒ごとに展開"}
 {"kind":"CODE","title":"やま・わたし・やわらかい","detail":"次の母音まで滑らかに移動","en":"Glide from Y or W into the vowel","code":"let open = u * u * (3. - 2. * u);","result":"母音の途中で動きを止める"}
 {"kind":"CODE","title":"ざせき・じかん","detail":"ザ行は声を残して摩擦を抑える","en":"Keep the buzz while easing the hiss","code":"form[3] += 2. * pulse;","result":"フレーズの頭では摩擦をさらに抑える"}
 {"kind":"CODE","title":"司会が「ま」を練習中","detail":"声色の変化を７点で記録","en":"The host learns MA in seven steps","code":"ma_colour(&mut rows[i], step, mix);","result":"音程は司会のまま"}
-{"kind":"CODE","file":"nemotan","title":"漫才コンビの裏声を調整","detail":"ねもたんも二人の声で","en":"Mac and PC keep their own Neon voices","code":"let mut voice = opts.clone();","result":"息の多さも話者ごとに引き継ぐ"}
-{"kind":"CODE","file":"nemotan","title":"二人の音程を別々に指定","detail":"それぞれの声から1オクターブ上","en":"One octave up from each voice","code":"voice.uta_hz = Some(melody(base));","result":"標準設定  Mac 592 Hz / PC 280 Hz"}
