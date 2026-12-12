@@ -455,6 +455,57 @@ INKLING_JA_MAX_TOKENS = 64
 INKLING_JA_MAX_TOKENS_BEEP = 76
 
 
+def _live_canvas_multimodal_content(work: Path, text: str) -> str | list[dict]:
+    """<work>/browser_src/frame.bin（390x338 RGB24）を全体＋4分割（計5枚PNG）に整形し、
+    OpenAI互換の multimodal content 配列を返す。読めなければ元の text をそのまま返す。"""
+    import base64
+    import struct
+    import zlib
+    p = Path(work) / "browser_src" / "frame.bin"
+    try:
+        raw = p.read_bytes()
+        if len(raw) < 32:
+            return text
+        magic, _ver, gen, w, h, _ts = struct.unpack("<4sIQIIQ", raw[:32])
+        fb = w * h * 3
+        if magic != b"BSRC" or w < 4 or h < 4 or len(raw) < 32 + 2 * fb:
+            return text
+        rgb = raw[32 + fb : 32 + 2 * fb] if (gen % 2 == 1) else raw[32 : 32 + fb]
+
+        def _crop(buf: bytes, width: int, x0: int, y0: int, cw: int, ch: int) -> bytes:
+            stride = width * 3
+            return b"".join(buf[(y0 + y) * stride + x0 * 3 : (y0 + y) * stride + (x0 + cw) * 3] for y in range(ch))
+
+        def _png(buf: bytes, width: int, height: int) -> bytes:
+            def _ck(tag: bytes, data: bytes) -> bytes:
+                return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+            stride = width * 3
+            rows = b"".join(b"\x00" + buf[y * stride : (y + 1) * stride] for y in range(height))
+            return (
+                b"\x89PNG\r\n\x1a\n"
+                + _ck(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+                + _ck(b"IDAT", zlib.compress(rows, 1))
+                + _ck(b"IEND", b"")
+            )
+
+        hw, hh = w // 2, h // 2
+        views = (
+            ("FULL", _png(rgb, w, h)),
+            ("TOP-LEFT", _png(_crop(rgb, w, 0, 0, hw, hh), hw, hh)),
+            ("TOP-RIGHT", _png(_crop(rgb, w, hw, 0, w - hw, hh), w - hw, hh)),
+            ("BOTTOM-LEFT", _png(_crop(rgb, w, 0, hh, hw, h - hh), hw, h - hh)),
+            ("BOTTOM-RIGHT", _png(_crop(rgb, w, hw, hh, w - hw, h - hh), w - hw, h - hh)),
+        )
+        content: list[dict] = []
+        for label, png in views:
+            content.append({"type": "text", "text": f"[LIVE CANVAS {label}]"})
+            content.append({"type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.b64encode(png).decode("ascii")}})
+        content.append({"type": "text", "text": text})
+        return content
+    except Exception:
+        return text
+
+
 class Brain:
     """llama.cpp の OpenAI 互換エンドポイント1台。ストリーミングで TTFT を測る。"""
 
@@ -475,6 +526,10 @@ class Brain:
     def is_quark(self) -> bool:
         return "quark" in f"{self.model} {self.cb_model}".lower()
 
+    def is_vision_gemma(self) -> bool:
+        lo = f"{self.model} {self.cb_model}".lower()
+        return "gemma4-e4b" in lo or "gemma-4-e4b" in lo
+
     def is_inkling(self) -> bool:
         lo = f"{self.model} {self.cb_model}".lower()
         return "inkling" in lo or "quark" in lo
@@ -489,7 +544,7 @@ class Brain:
             return self.gen_max_tokens
         return min(default_max_tokens, INKLING_MAX_TOKENS) if self.is_inkling() else default_max_tokens
 
-    def chat(self, system: str, user: str, max_tokens: int = 80, temperature: float = 0.8,
+    def chat(self, system: str, user: str | list[dict], max_tokens: int = 80, temperature: float = 0.8,
              presence_penalty: float = 0.3, timeout: float | None = None,
              *, enable_thinking: bool = False, reasoning_effort: str | None = None,
              id_slot: int | None = None) -> dict:
@@ -1167,13 +1222,15 @@ class Show:
         mc_model = getattr(args, "mc_model", "") or "qwen4-35b-a3b-gsq-rco-iq3_s"
         robo_url_s = getattr(self.brains.get("robo"), "url", "") or ""
         from urllib.parse import urlparse
-        mc_host = (urlparse(mc_url).hostname or "").lower()
+        mc_netloc = (urlparse(mc_url).netloc or "").lower()
+        robo_netloc = (urlparse(robo_url_s).netloc or "").lower()
         robo_host = (urlparse(robo_url_s).hostname or "").lower()
-        mc_pc_gate = self.brains["robo"].gate if (mc_host and mc_host == robo_host) else None
+        mc_pc_gate = self.brains["robo"].gate if (mc_netloc and mc_netloc == robo_netloc) else None
         self.mc_brain = mcb.McBrain(
             mc_url,
             mc_model,
             pc_gate=mc_pc_gate,
+            timeout=25.0,
             min_gap_s=28.0,
             translator=lambda en: self.ja_for(en, "mc", None, None),
         )
@@ -1700,10 +1757,10 @@ class Show:
                 return False
             return not getattr(self.brains[kk], "is_quark", lambda: False)()
 
-        if can_ja(k):
-            primary_k = k
-        elif can_ja(OTHER.get(k, "maru3")):
-            primary_k = OTHER.get(k, "maru3")
+        if can_ja("maru3"):
+            primary_k = "maru3"
+        elif can_ja("robo"):
+            primary_k = "robo"
         else:
             primary_k = "maru3" if "maru3" not in self.down else "robo"
         fallback_k = OTHER[primary_k]
@@ -1848,7 +1905,7 @@ class Show:
         user = last_partner or f"Look at this live canvas of {theme_en} I am building right now!"
         return system, user
 
-    def _call_brain_chat(self, brain, system: str, user: str, *, max_tokens: int,
+    def _call_brain_chat(self, brain, system: str, user: str | list[dict], *, max_tokens: int,
                          temperature: float, presence_penalty: float,
                          enable_thinking: bool = False, reasoning_effort: str | None = None,
                          id_slot: int | None = None) -> dict:
@@ -1962,6 +2019,14 @@ class Show:
                         return long_hit
             else:
                 system, user = self.prompt_for(k, role, topic, extra, beep)
+            is_vis_gemma = getattr(brain, "is_vision_gemma", lambda: False)()
+            user_payload: str | list[dict] = user
+            if k == "robo" and is_vis_gemma:
+                system += (
+                    " You are directly seeing the live coding canvas (FULL view + 4 zoomed quadrants). "
+                    "React to concrete visual details you actually see drawn on the canvas in ONE punchy English line!"
+                )
+                user_payload = _live_canvas_multimodal_content(self.work, user)
             t_call = time.monotonic()
             toks_fn = getattr(brain, "line_max_tokens", None)
             temp_fn = getattr(brain, "line_temperature", None)
@@ -1985,8 +2050,8 @@ class Show:
                     c_slot = quark_slots[ci % len(quark_slots)] if is_quark else None
                     try:
                         cr = self._call_brain_chat(
-                            brain, system, user, max_tokens=call_toks, temperature=c_temp,
-                            presence_penalty=call_pp, enable_thinking=plan["think"],
+                            brain, system, user_payload, max_tokens=call_toks, temperature=c_temp,
+                            presence_penalty=call_pp, enable_thinking=False if is_vis_gemma else plan["think"],
                             reasoning_effort=plan["effort"], id_slot=c_slot,
                         )
                     except LlmError as inner_e:
