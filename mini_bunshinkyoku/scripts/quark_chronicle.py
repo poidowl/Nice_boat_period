@@ -26,9 +26,9 @@ CHRONICLE_SLOT = 1
 CODE_RADAR_SLOT = 2
 FAST_SLOT = 0
 WARM_CHUNK_CHARS = 12_000
-MAX_CHRONICLE_CHARS = 650_000  # ~200K tokens (262,144 slot に対して十分な余裕)
-TRIM_TARGET_CHARS = 420_000
-MAX_LIVE_CODE_CHARS = 90_000   # 3-layer split 最大 2200 行 (90KB) を丸ごと slot=2 に載せる
+MAX_CHRONICLE_CHARS = 120_000  # ~40K tokens (Quark の通常ボケ TTFT を圧迫しない上限)
+TRIM_TARGET_CHARS = 80_000
+MAX_LIVE_CODE_CHARS = 24_000   # ライブコード抜粋上限（prefill 詰まり防止）
 
 STATIC_SYSTEM = (
     "You are PC (Quark-150M-1M-RL), a witty 150M-parameter AI comedian on a live coding stream with Mac (35B). "
@@ -250,7 +250,7 @@ class QuarkChronicle:
             }
 
     # ------------------------------------------------------------------ background KV warmup on id_slot=1
-    def ensure_warmup(self, url: str, model: str, should_stop=lambda: False) -> None:
+    def ensure_warmup(self, url: str, model: str, should_stop=lambda: False, gate=None) -> None:
         if self._ready:
             return
         th = self._warm_thread
@@ -258,14 +258,15 @@ class QuarkChronicle:
             return
         th = threading.Thread(
             target=self._warmup_worker,
-            args=(url.rstrip("/"), model, should_stop),
+            args=(url.rstrip("/"), model, should_stop, gate),
             name="quark-chronicle-warmup",
             daemon=True,
         )
         self._warm_thread = th
         th.start()
 
-    def _warmup_worker(self, url: str, model: str, should_stop) -> None:
+    def _warmup_worker(self, url: str, model: str, should_stop, gate=None) -> None:
+        from contextlib import nullcontext
         while not should_stop():
             text = self.snapshot_text()
             if self._warmed_chars >= len(text):
@@ -296,13 +297,15 @@ class QuarkChronicle:
                 headers={"Content-Type": "application/json"},
             )
             try:
-                with self._slot_lock:
+                ctx = gate.manzai() if (gate is not None and hasattr(gate, "manzai")) else nullcontext()
+                with ctx, self._slot_lock:
                     with urllib.request.urlopen(req, timeout=25.0) as r:
                         r.read()
                 self._warmed_chars = end
                 if self._warmed_chars >= len(self.snapshot_text()):
                     self._ready = True
                     return
+                time.sleep(0.6)
             except (urllib.error.URLError, OSError, ValueError):
                 time.sleep(3.0)
                 return

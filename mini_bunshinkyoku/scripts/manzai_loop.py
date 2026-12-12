@@ -1952,7 +1952,7 @@ class Show:
             is_quark = getattr(brain, "is_quark", lambda: False)()
             plan = self.simmer.plan_for(k, is_quark=is_quark, attempt=attempt)
             if is_quark:
-                self.chronicle.ensure_warmup(brain.url, brain.model, should_stop=self.stop.stopped)
+                self.chronicle.ensure_warmup(brain.url, brain.model, should_stop=self.stop.stopped, gate=brain.gate)
                 system, user = self.prompt_for_quark(k, topic)
                 if plan["think"]:
                     system += " Think in 1 short sentence first."
