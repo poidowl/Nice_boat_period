@@ -1,0 +1,694 @@
+//! Astra Talk MC. Host01's 24 kHz, 10 ms KOE1 v1 path. Each row is
+//! F0/32 Hz code, attack, shimmer, 28 ERB levels, 8 phase offsets and
+//! 12 noise densities. Keep the payload local and the KUDA clock intact.
+use crate::kuda::{
+    rng::Rng,
+    score::Score,
+    text::{Consonant as C, MoraKind},
+};
+use std::f64::consts::{PI, TAU};
+type Frame = [u8; 52];
+const H: usize = 240;
+// Aggregate low / middle / bright registers (Hz and relative dB), no PCM.
+const CENTERS: [f64; 3] = [230.125, 334.65625, 449.78125];
+const PROFILE: [[f64; 40]; 3] = [
+    [
+        0.0, 0.0, 0.0, -0.5, -2.5, -4.0, -5.5, -8.0, -9.5, -11.0, -14.0, -18.5, -23.5, -29.0,
+        -35.0, -41.0, -41.5, -37.0, -38.0, -41.5, -41.0, -35.5, -40.5, -50.0, -58.5, -59.0, -54.0,
+        -58.5, -50.0, -42.5, -37.0, -35.0, -35.5, -40.0, -47.0, -46.0, -46.0, -47.0, -53.5, -54.0,
+    ],
+    [
+        -1.0, -1.0, -1.0, -1.0, -1.0, -3.0, -4.0, -4.5, -4.5, -5.5, -10.0, -14.5, -19.5, -23.0,
+        -25.5, -28.0, -30.5, -31.5, -33.0, -28.5, -29.5, -27.75, -31.5, -41.0, -52.0, -49.0,
+        -44.25, -48.5, -57.5, -53.0, -44.5, -40.0, -41.0, -44.0, -44.5, -45.5, -42.0, -43.0, -49.5,
+        -48.0,
+    ],
+    [
+        -0.5, -0.5, -0.5, -0.5, -0.5, -0.5, -1.5, -3.5, -4.5, -3.5, -3.5, -8.0, -13.5, -18.0,
+        -23.0, -27.5, -28.5, -29.5, -29.5, -26.5, -27.0, -26.0, -28.0, -36.0, -38.0, -37.0, -40.0,
+        -43.0, -65.5, -59.5, -51.0, -45.0, -43.5, -46.5, -46.5, -46.5, -42.5, -42.5, -45.5, -46.0,
+    ],
+];
+fn bell(x: f64, c: f64, s: f64) -> f64 {
+    (-0.5 * ((x - c) / s).powi(2)).exp()
+}
+fn db(x: f64) -> f64 {
+    10. * x.max(1e-12).log10()
+}
+fn pow(x: f64) -> f64 {
+    10f64.powf(x / 10.)
+}
+fn q(x: f64) -> u8 {
+    ((x + 95.) * 2.).round().clamp(0., 255.) as u8
+}
+fn val(x: u8) -> f64 {
+    x as f64 * 0.5 - 95.
+}
+fn hz(m: &Frame) -> f64 {
+    u16::from_le_bytes([m[0], m[1]]) as f64 / 32.
+}
+fn set(m: &mut Frame, f: f64) {
+    m[..2].copy_from_slice(&((32. * f).round() as u16).to_le_bytes())
+}
+fn median(mut v: Vec<f64>) -> f64 {
+    if v.is_empty() {
+        return 0.;
+    }
+    v.sort_unstable_by(f64::total_cmp);
+    (v[v.len() / 2] + v[(v.len() - 1) / 2]) * 0.5
+}
+fn grid<const N: usize>(top: f64) -> [f64; N] {
+    let k = 1. / 0.00437;
+    std::array::from_fn(|i| (70. + k) * ((top + k) / (70. + k)).powf(i as f64 / (N - 1) as f64) - k)
+}
+fn interp(x: &[f64], u: f64) -> f64 {
+    let u = u.clamp(0., (x.len() - 1) as f64);
+    let j = u as usize;
+    x[j] + (u - j as f64) * (x[(j + 1).min(x.len() - 1)] - x[j])
+}
+fn erb(x: f64, n: usize, top: f64) -> f64 {
+    let k = 1. / 0.00437;
+    (n - 1) as f64 * ((x + k) / (70. + k)).ln() / ((top + k) / (70. + k)).ln()
+}
+fn smooth(v: &[f64], s: f64) -> Vec<f64> {
+    let n = (4. * s).round() as isize;
+    let w: Vec<_> = (-n..=n).map(|d| bell(d as f64, 0., s)).collect();
+    let sum = w.iter().sum::<f64>();
+    (0..v.len())
+        .map(|i| {
+            w.iter()
+                .enumerate()
+                .map(|(j, a)| a * v[((i + j) as isize - n).clamp(0, v.len() as isize - 1) as usize])
+                .sum::<f64>()
+                / sum
+        })
+        .collect()
+}
+type Spectrum = [(f64, f64); 512];
+fn fft(a: &mut Spectrum, inv: bool) {
+    for i in 0usize..512 {
+        let j = i.reverse_bits() >> (usize::BITS - 9);
+        if i < j {
+            a.swap(i, j)
+        }
+    }
+    for k in 0..9 {
+        let h = 1 << k;
+        let (s, c) = ((if inv { PI } else { -PI }) / h as f64).sin_cos();
+        for row in a.chunks_exact_mut(2 * h) {
+            let (mut x, mut y) = (1., 0.);
+            for i in 0..h {
+                let (re, im) = row[i + h];
+                let (u, v) = (x * re - y * im, x * im + y * re);
+                let (b, d) = row[i];
+                row[i] = (b + u, d + v);
+                row[i + h] = (b - u, d - v);
+                (x, y) = (x * c - y * s, x * s + y * c);
+            }
+        }
+    }
+    if inv {
+        for z in a {
+            z.0 /= 512.;
+            z.1 /= 512.;
+        }
+    }
+}
+fn level(x: &[f32]) -> f64 {
+    db(x.iter().map(|z| (*z as f64).powi(2)).sum::<f64>() / H as f64)
+}
+// Use the native synth as an articulation guide; only measure its local spectrum.
+fn guide(x: &[f32], i: usize) -> [f64; 257] {
+    let mut a = [(0., 0.); 512];
+    for (j, z) in a[..480].iter_mut().enumerate() {
+        if let Some(p) = (i * H + j).checked_sub(120).and_then(|t| x.get(t)) {
+            z.0 = *p as f64 * (PI * j as f64 / 479.).sin().powi(2);
+        }
+    }
+    fft(&mut a, false);
+    std::array::from_fn(|j| db((a[j].0 * a[j].0 + a[j].1 * a[j].1) * 2. / (512. * 179.625)))
+}
+fn energy(x: &[f64], f: f64) -> f64 {
+    db((1..=(10800. / f) as usize)
+        .map(|k| pow(interp(x, erb(k as f64 * f, 28, 10800.))))
+        .sum())
+}
+fn render(rows: &[Frame], n: usize) -> Vec<f32> {
+    // Minimum phase via the real cepstrum; phase residuals share a single cycle clock.
+    let mut rng = Rng::new(144);
+    let mut y = vec![0f32; n];
+    let eg: [f64; 257] = std::array::from_fn(|j| erb(j as f64 * 24000. / 512., 28, 10800.));
+    let ag: [f64; 257] = std::array::from_fn(|j| erb(j as f64 * 24000. / 512., 12, 11000.));
+    let mut phases = Vec::with_capacity(rows.len());
+    for (i, m) in rows.iter().enumerate() {
+        let mut a = [(0., 0.); 512];
+        let air: [f64; 12] = std::array::from_fn(|j| val(m[40 + j]));
+        if m[40..].iter().any(|b| *b > 0) {
+            for j in 1..256 {
+                let mag = 512. * ((pow(interp(&air, ag[j])) - pow(-95.)).max(0.) / 2.).sqrt();
+                let (s, c) = (rng.random_f64() * TAU).sin_cos();
+                a[j] = (mag * c, mag * s);
+                a[512 - j] = (mag * c, -mag * s);
+            }
+            fft(&mut a, true);
+            for j in 0..480 {
+                if let Some(z) = (i * H + j).checked_sub(120).and_then(|idx| y.get_mut(idx)) {
+                    let t = (j as f64 + 0.5) / 240. - 1.;
+                    let gain =
+                        (1. + (-4. * t).tanh() * (2. * m[2] as f64 / 255. - 1.) * 0.85).sqrt();
+                    *z += (a[j].0 * (PI * t / 2.).cos() * gain) as f32;
+                }
+            }
+        }
+        let mut phase = [0.; 257];
+        if hz(m) > 0. {
+            let env: Vec<_> = m[4..32].iter().copied().map(val).collect();
+            for j in 0..512 {
+                a[j] = (
+                    interp(&env, eg[j.min(512 - j)]) * std::f64::consts::LN_10 / 20.,
+                    0.,
+                );
+            }
+            fft(&mut a, true);
+            for j in 0..512 {
+                a[j] = (
+                    a[j].0
+                        * match j {
+                            0 | 256 => 1.,
+                            1..=255 => 2.,
+                            _ => 0.,
+                        },
+                    0.,
+                )
+            }
+            fft(&mut a, false);
+            for j in 0..257 {
+                phase[j] = a[j].1
+            }
+        }
+        phases.push(phase);
+    }
+    let mut start = 0;
+    while start < rows.len() {
+        if hz(&rows[start]) == 0. {
+            start += 1;
+            continue;
+        }
+        let mut end = start + 1;
+        while end < rows.len() && hz(&rows[end]) > 0. {
+            end += 1
+        }
+        let run = &rows[start..end];
+        let fs: Vec<_> = run.iter().map(hz).collect();
+        let len = ((end - start) * H).min(n - start * H);
+        let mut theta = 0.;
+        let clocks: Vec<_> = (0..len)
+            .map(|j| {
+                theta += TAU / 24000. * interp(&fs, (j as f64 + 0.5) / 240. - 0.5);
+                theta
+            })
+            .collect();
+        let mut tone = vec![0.; len];
+        let mut amp = vec![0.; run.len()];
+        let mut phi = amp.clone();
+        let top = (10900. / fs.iter().copied().fold(600., f64::min)) as usize;
+        for k in 1..=top {
+            for (i, m) in run.iter().enumerate() {
+                let f = fs[i] * k as f64;
+                let idx = erb(f, 28, 10800.).clamp(0., 27.);
+                let j = idx as usize;
+                let level = val(m[4 + j]) + (val(m[(5 + j).min(31)]) - val(m[4 + j])) * idx.fract();
+                amp[i] = pow(level / 2.) * ((11000. - f) / 600.).clamp(0., 1.);
+                let p = interp(&phases[start + i], f * 512. / 24000.)
+                    + if k <= 8 {
+                        (m[31 + k] as f64 / 128. - 1.) * PI
+                    } else {
+                        -PI / 2.
+                    };
+                phi[i] = if i == 0 {
+                    p
+                } else {
+                    p + TAU * ((phi[i - 1] - p) / TAU).round()
+                };
+            }
+            let ph = smooth(&phi, if k <= 5 { 0.45 } else { 1.05 });
+            for j in 0..len {
+                let u = (j as f64 + 0.5) / 240. - 0.5;
+                let a = interp(&amp, u);
+                if a > 0.000015 {
+                    tone[j] += a * (k as f64 * clocks[j] + interp(&ph, u)).cos()
+                }
+            }
+        }
+        let mut knot = 0.;
+        let mut wob = 0.;
+        for j in 0..len {
+            if clocks[j] > knot {
+                knot += TAU;
+                wob = rng.uniform_f64(-0.012, 0.012);
+            }
+            let fade = (PI / 2. * ((j.min(len - 1 - j) as f64 + 0.5) / 156.).min(1.))
+                .sin()
+                .powi(2);
+            y[start * H + j] += (tone[j] * fade * (1. + wob)) as f32;
+        }
+        start = end;
+    }
+    y
+}
+// Err on the side of a conversational register. Avoid treating every question as surprise.
+fn register(text: &str) -> usize {
+    let s = text.trim();
+    if [
+        "あら",
+        "アラ",
+        "わあ",
+        "ワア",
+        "えっ",
+        "エッ",
+        "おお",
+        "オオ",
+        "すごい",
+        "スゴイ",
+    ]
+    .iter()
+    .any(|p| s.starts_with(p))
+        || s.ends_with(['!', '！'])
+    {
+        2
+    } else if [
+        "それでは",
+        "ソレデハ",
+        "ソレデワ",
+        "つぎの",
+        "ツギノ",
+        "ここで",
+        "ココデ",
+        "それでわ",
+    ]
+    .iter()
+    .any(|p| s.starts_with(p))
+    {
+        0
+    } else {
+        1
+    }
+}
+fn target(v: &str) -> [f64; 4] {
+    match v {
+        "a" => [935., 1640., 3430., 0.],
+        "i" => [345., 2970., 3720., -2.],
+        "e" => [625., 2430., 3400., -1.],
+        "o" => [530., 980., 3120., -1.],
+        "n" => [285., 1090., 2340., -6.],
+        "b" => [240., 975., 2280., -10.],
+        "y" => [320., 2900., 3750., -3.],
+        "w" => [360., 830., 2660., -3.],
+        _ => [405., 1520., 3000., -3.],
+    }
+}
+fn envelope(h: f64, [a, b, c, _]: [f64; 4]) -> f64 {
+    db(pow(-20. * (h.max(370.) / 370.).log2())
+        + pow(-4. - 12. * bell(a, 320., 135.) - 14. * (1. + ((h - a) / 185.).powi(2)).log2())
+        + pow(-11. - 4. * bell(b, 3000., 370.) - 13. * (1. + ((h - b) / 230.).powi(2)).log2())
+        + pow(-22. - 7. * bell(b, 1150., 500.) - 12. * (1. + ((h - c) / 320.).powi(2)).log2())
+        + pow(-33. - 12. * (1. + ((h - 4580.) / 550.).powi(2)).log2()))
+}
+const OPEN: [f64; 28] = [
+    0., 0., 0., 0., 0., -1., -3., -5., -7., -7., -7., -10., -16., -18., -21., -32., -42., -47.,
+    -45., -38., -42., -45., -50., -58., -64., -64., -63., -68.,
+];
+fn resolve(sc: &Score, x: &[f32], zone: usize) -> Option<Vec<Frame>> {
+    let count = x.len().div_ceil(H);
+    let h = grid::<28>(10800.);
+    let g = grid::<12>(11000.);
+    let sample = |s: &[f64], i: usize| interp(s, (i as f64 + 0.5) * 0.01 / sc.fpz - 0.5);
+    let mut form = vec![target("b"); count];
+    let mut motion = vec![0.; count];
+    let mut vowel = motion.clone();
+    let mut plosive = motion.clone();
+    let mut air = vec![[-95.; 12]; count];
+    let mut vo = vec![0.; count];
+    for e in &sc.events {
+        if matches!(e.kind, MoraKind::Pau | MoraKind::Q) {
+            continue;
+        }
+        let v = if e.kind == MoraKind::N {
+            "n"
+        } else {
+            e.v.map(|v| v.as_str()).unwrap_or("u")
+        };
+        let b = e.c_end;
+        for i in (e.a * 100.) as usize..((e.e * 100.).ceil() as usize).min(count) {
+            let t = (i as f64 + 0.5) * 0.01;
+            if t < e.a || t >= e.e {
+                continue;
+            }
+            vo[i] = sample(&sc.vo_sm, i);
+            form[i] = target(v);
+            let cons = t < b;
+            if matches!(e.c, C::K | C::P | C::T | C::G | C::B | C::D | C::Ch | C::Ts) {
+                plosive[i] = bell(t, b - 0.018, 0.012)
+            }
+            if cons {
+                motion[i] = 1.;
+                match e.c {
+                    C::N | C::M => form[i] = target("n"),
+                    C::G | C::D | C::B | C::J | C::Z => form[i] = target("b"),
+                    C::Y => form[i] = target("y"),
+                    C::W => form[i] = target("w"),
+                    C::R => {
+                        form[i] = [440., 1750., 2550., -6.];
+                        vo[i] *= 0.44
+                    }
+                    _ => {}
+                }
+                let center = match e.c {
+                    C::S => 7900.,
+                    C::Sh => 5100.,
+                    C::Ch => 5050.,
+                    C::Ts => 7300.,
+                    C::J => 4850.,
+                    C::Z => 6500.,
+                    C::H => 2400.,
+                    C::F => 1800.,
+                    C::K => {
+                        if matches!(v, "a" | "i" | "e") {
+                            3050.
+                        } else {
+                            1850.
+                        }
+                    }
+                    C::G => 2380.,
+                    C::T => 5450.,
+                    C::D => 3700.,
+                    C::B => 1100.,
+                    C::P => 1300.,
+                    _ => 0.,
+                };
+                if center > 0. {
+                    let mut strength =
+                        (1.16 * sample(&sc.fric_sm, i) + 1.8 * sample(&sc.burst_sm, i)).min(1.);
+                    strength =
+                        strength.max(if matches!(e.c, C::K | C::G | C::T | C::D | C::B | C::P) {
+                            0.88 * bell(t, b - 0.016, 0.008)
+                        } else {
+                            0.65 * (PI * (t - e.a) / (b - e.a)).sin()
+                        });
+                    let width = if matches!(e.c, C::S | C::Sh | C::Ch | C::Ts | C::J | C::Z) {
+                        0.5
+                    } else {
+                        0.84
+                    };
+                    for j in 0..12 {
+                        let mut z = -44. + 2. * db(strength.max(0.002))
+                            - 10. * ((g[j] / center).log2() / width).powi(2);
+                        if matches!(e.c, C::H | C::F) {
+                            z = z.max(-52. - 13. * (g[j] / target(v)[1]).log2().abs())
+                        }
+                        air[i][j] = z;
+                    }
+                }
+            } else if e.devoiced {
+                vo[i] = 0.;
+                motion[i] = 1.;
+                for j in 0..12 {
+                    air[i][j] =
+                        -57. - 14. * (g[j] / if v == "i" { 3000. } else { 1600. }).log2().abs()
+                }
+            } else if e.kind != MoraKind::N {
+                vowel[i] = 1.
+            }
+            if e.pal && (b - 0.016..b + 0.024).contains(&t) {
+                form[i] = target("y")
+            }
+        }
+    }
+    for j in 0..4 {
+        let v = smooth(&form.iter().map(|z| z[j]).collect::<Vec<_>>(), 1.12);
+        for i in 0..count {
+            form[i][j] = v[i]
+        }
+    }
+    let valid: Vec<_> = (0..count).filter(|&i| vo[i] > 0.105).collect();
+    if valid.len() < 4 {
+        return None;
+    }
+    let center = median(valid.iter().map(|&i| sample(&sc.f0_fr, i)).collect());
+    if !(70.0..600.).contains(&center) {
+        return None;
+    }
+    let edge = smooth(
+        &vo.iter()
+            .map(|&v| if v > 0.105 { 1. } else { 0. })
+            .collect::<Vec<_>>(),
+        1.1,
+    );
+    let mut rows = vec![[0; 52]; count];
+    let mut rng = Rng::new(327);
+    let (mut pos, mut vel) = (0., 0.);
+    for i in 0..count {
+        let drive = rng.uniform_f64(-1., 1.) + rng.uniform_f64(-1., 1.) + rng.uniform_f64(-1., 1.);
+        vel += 0.01 * (930. * (drive - pos) - 30. * vel);
+        pos += 0.01 * vel;
+        let m = &mut rows[i];
+        m[2] = 128;
+        m[3] = 18;
+        m[32..40].copy_from_slice(&[128, 239, 36, 63, 175, 200, 15, 52]);
+        if vo[i] > 0.105 {
+            let wob = pos.tanh();
+            let f =
+                (327. * (sample(&sc.f0_fr, i) / center).powf(0.83) * 2f64.powf(wob * 49. / 1200.))
+                    .clamp(175., 493.);
+            set(m, f);
+            let [a, b, c, offset] = form[i];
+            let amp = -16.4
+                + offset
+                + 2. * db(vo[i])
+                + 0.9 * db(sample(&sc.p_lung_sm, i).clamp(0.19, 2.))
+                + 1.3 * wob
+                - 10. * (1. - edge[i]);
+            let mut body = h.map(|z| envelope(z, form[i]));
+            let base = interp(&body, erb(f, 28, 10800.));
+            let opened = 0.68 * bell(a, 935., 150.) * bell(b, 1640., 330.);
+            for j in 0..28 {
+                let mut z = body[j] - base;
+                if a < 320. {
+                    z -= 12. * ((h[j] - 420.) / 320.).clamp(0., 1.)
+                }
+                body[j] = (if h[j] < 280. { 0. } else { z.max(-63.) }) * (1. - opened)
+                    + opened * OPEN[j]
+                    - ((sample(&sc.rd_sm, i) - 1.4) * 5.).clamp(-3., 6.) * (h[j] / 2600.).min(1.);
+            }
+            let norm = energy(&body, f);
+            for j in 0..28 {
+                m[4 + j] = q(amp + body[j] - norm)
+            }
+            for j in 0..12 {
+                air[i][j] = air[i][j].max(
+                    amp - 51. + 6. * bell(g[j], b, 480.) + 3. * bell(g[j], c, 730.)
+                        - (g[j] - 4000.).max(0.) / 550.
+                        + (24. * (sample(&sc.chink_sm, i) - 0.09)).clamp(-3., 3.),
+                );
+            }
+        }
+        for j in 0..12 {
+            m[40 + j] = q(air[i][j])
+        }
+    }
+    // Recover local emphasis and consonant cues from the native guide.
+    let first = render(&rows, x.len());
+    let diff: Vec<_> = x
+        .chunks(H)
+        .zip(first.chunks(H))
+        .map(|(a, b)| level(a) - level(b))
+        .collect();
+    let mid = median(valid.iter().map(|&i| diff[i]).collect());
+    let gain = smooth(
+        &diff
+            .iter()
+            .map(|&d| (d - mid).clamp(-10., 10.))
+            .collect::<Vec<_>>(),
+        0.95,
+    );
+    let near = smooth(&motion, 1.15);
+    let w = smooth(&vowel, 1.2);
+    let mut onset = vec![0.; count];
+    let mut end = onset.clone();
+    let mut a = 0;
+    while a < count {
+        if hz(&rows[a]) == 0. {
+            a += 1;
+            continue;
+        }
+        let mut b = a + 1;
+        while b < count && hz(&rows[b]) > 0. {
+            b += 1
+        }
+        let release = b - a >= 6 && rows[b..(b + 11).min(count)].iter().all(|m| hz(m) == 0.);
+        for i in a..b {
+            if b - a >= 5 {
+                onset[i] = (-((i - a) as f64) / 2.2).exp()
+            }
+            if release {
+                end[i] = (-((b - 1 - i) as f64) / 4.6).exp()
+            }
+        }
+        a = b;
+    }
+    for (i, m) in rows.iter_mut().enumerate() {
+        let f = hz(m);
+        if f == 0. && motion[i] == 0. {
+            continue;
+        }
+        let spectrum = guide(x, i);
+        if f > 0. {
+            let df = sample(&sc.f0_fr, i);
+            let mut body: [f64; 28] = std::array::from_fn(|j| val(m[4 + j]));
+            if df > 70. && (df - f).abs() < 100. {
+                let delta: [f64; 28] = std::array::from_fn(|j| {
+                    let k = (h[j] / df).round().max(1.);
+                    interp(&spectrum, k * df / 46.875) - body[j]
+                });
+                let offset = median(delta[..6].to_vec());
+                for j in 0..28 {
+                    body[j] += (0.24 + 0.4 * near[i]) * (delta[j] - offset).clamp(-12., 12.)
+                }
+            }
+            for j in 0..28 {
+                body[j] = val(q(body[j]
+                    + 0.64 * gain[i]
+                    + vowel[i]
+                        * (2.6 * bell(h[j], 2550., 1250.)
+                            + 1.2 * bell(h[j], 1300., 400.))));
+            }
+            // Bloom: open vowels, ease into each voiced run, and release at phrase ends.
+            let cents = 110.4 * (f / 327.).log2() - 77. * onset[i] + 39. * end[i];
+            let nf = f * 2f64.powf(cents / 1200.);
+            set(m, nf);
+            let z = h.map(|u| {
+                let tilt = w[i]
+                    * (3.8 * bell(u, 3430., 1050.)
+                        - 1.9 * bell(u, 990., 440.)
+                        - 3. * bell(u, 6600., 1750.));
+                interp(
+                    &body,
+                    erb(
+                        u / (1. + w[i] * (0.028 + 0.056 * bell(u, 2440., 1400.))),
+                        28,
+                        10800.,
+                    ),
+                ) + tilt
+            });
+            let adj = energy(&body, f) - energy(&z, nf) - 4.5 * end[i];
+            for j in 0..28 {
+                m[4 + j] = q(z[j] + adj)
+            }
+        }
+        for j in 0..12 {
+            let mut d = val(m[40 + j]);
+            if motion[i] > 0. {
+                let u = g[j] / 46.875;
+                let donor = db((pow(interp(&spectrum, u - 1.))
+                    + 2. * pow(interp(&spectrum, u))
+                    + pow(interp(&spectrum, u + 1.)))
+                    / 4.);
+                if f == 0. {
+                    d = db(0.36 * pow(d) + 0.64 * pow(donor))
+                } else if g[j] > 1200. {
+                    d += 0.4 * (donor - d).clamp(-5., 6.)
+                }
+            }
+            m[40 + j] = q(d
+                + (0.288 * gain[i]).clamp(-3., 3.)
+                + plosive[i] * 3. * bell(g[j], 3800., 2800.)
+                + w[i] * (3. + 4. * end[i]) * bell(g[j], 3400., 2200.));
+        }
+    }
+    // Transfer relative colour across registers while keeping within-line intonation.
+    let peak = |m: &Frame| val(*m[4..32].iter().max().unwrap());
+    let strong: Vec<_> = valid
+        .iter()
+        .copied()
+        .filter(|&i| peak(&rows[i]) > -42.5 && (145.0..560.).contains(&hz(&rows[i])))
+        .collect();
+    if strong.is_empty() {
+        return None;
+    }
+    let base = median(strong.iter().map(|&i| hz(&rows[i])).collect());
+    let baseline: [f64; 40] = std::array::from_fn(|j| {
+        let ids = if j < 28 { &strong } else { &valid };
+        median(
+            ids.iter()
+                .map(|&i| val(rows[i][if j < 28 { 4 + j } else { 12 + j }]) - peak(&rows[i]))
+                .collect(),
+        )
+    });
+    for i in valid {
+        let m = &mut rows[i];
+        let f = (327. * (CENTERS[zone] / 327.).powf(0.68) * (hz(m) / base).powf(1.24))
+            .clamp(180., 505.);
+        set(m, f);
+        let weights = CENTERS.map(|c| bell(f, c, 64.));
+        let sum = weights.iter().sum::<f64>();
+        let adj: [f64; 40] = std::array::from_fn(|j| {
+            let cap = if j < 28 { 10. } else { 7. };
+            ((0..3).map(|k| weights[k] * PROFILE[k][j]).sum::<f64>() / sum - baseline[j])
+                .clamp(-cap, cap)
+        });
+        for (j, v) in smooth(&adj[..28], 0.68).iter().enumerate() {
+            m[4 + j] = q(val(m[4 + j]) + 0.58 * v)
+        }
+        for j in 0..12 {
+            m[40 + j] = q(val(m[40 + j]) + 0.45 * adj[28 + j])
+        }
+    }
+    Some(rows)
+}
+
+pub(super) fn voice(sc: &Score, x: &[f32], text: &str) -> Option<Vec<f32>> {
+    if x.is_empty()
+        || x.len() > 30 * 24000
+        || sc.f0_fr.is_empty()
+        || !x.iter().all(|s| s.is_finite())
+    {
+        return None;
+    }
+    let rows = resolve(sc, x, register(text))?;
+    let mut y = render(&rows, x.len());
+    let peak = y.iter().map(|z| z.abs()).fold(0f32, f32::max);
+    if peak < 1e-5 || !y.iter().all(|s| s.is_finite()) {
+        return None;
+    }
+    let scale = (10f32.powf(((level(x) - level(&y)) / 20.) as f32))
+        .clamp(0.05, 8.)
+        .min(0.92 / peak);
+    for z in &mut y {
+        *z *= scale
+    }
+    Some(y)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn talk_registers() {
+        assert_eq!(register("それでは、つぎの。"), 0);
+        assert_eq!(register("じゅんびはいいですか？"), 1);
+        assert_eq!(register("あら、もう？"), 2);
+    }
+    #[test]
+    fn talk_opt_in() {
+        use crate::kuda::{synth_kuda, KudaOptions};
+        let mut opts = KudaOptions::default();
+        let text = "みなさん、こんばんは。";
+        let native = synth_kuda(text, &opts).wav;
+        opts.talk_mc = true;
+        let talk = synth_kuda(text, &opts).wav;
+        assert_eq!(native.len(), talk.len());
+        assert!(native != talk);
+        opts.talk_mc = false;
+        assert!(native == synth_kuda(text, &opts).wav);
+    }
+}

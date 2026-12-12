@@ -1773,6 +1773,11 @@ fn synth_utterance(
         mini_bunshinkyoku::kuda::apply_voice_override(&mut opts, v.rate, v.hz_scale, v.breath_scale);
     }
     opts.astra_rings = astra_rings;
+    opts.talk_mc = state == AirState::Live
+        && beep_readings.is_empty()
+        && mini_bunshinkyoku::roles::role_of(speaker) == mini_bunshinkyoku::roles::Role::Mc
+        && !work_dir.join("talk_mc.off").exists()
+        && std::env::var("TALK_MC").as_deref() != Ok("0");
     let timed = synth_utterance_timed(spoken_kana, &opts, beep_readings)?;
     let sr = timed.sr;
     let total_ms = (timed.pcm.len() as u64 * 1000 / sr.max(1) as u64) as u32;

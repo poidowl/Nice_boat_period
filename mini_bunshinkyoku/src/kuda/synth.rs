@@ -340,6 +340,8 @@ pub struct PresetParams {
 /// Synthesis options for [`synth_kuda`].
 #[derive(Clone, Debug)]
 pub struct KudaOptions {
+    /// Only enabled at the station MC boundary. Other callers retain native KUDA.
+    pub talk_mc: bool,
     pub astra_rings: bool,
     pub preset: KudaPreset,
     pub sr_out: u32,
@@ -410,6 +412,7 @@ impl Default for KudaOptions {
     fn default() -> Self {
         Self {
             astra_rings: false,
+            talk_mc: false,
             preset: KudaPreset::Clear,
             sr_out: 24000,
             seed: 2024,
@@ -1730,6 +1733,11 @@ pub fn synth_kuda(text: &str, opts: &KudaOptions) -> KudaOutput {
         out44
     };
 
+    let samples = if opts.talk_mc && sr_out == 24_000 && opts.uta_hz.is_none() {
+        talk::voice(&sc, &samples, text).unwrap_or(samples)
+    } else {
+        samples
+    };
     let wav = encode_wav(&samples, sr_out);
     KudaOutput {
         samples,
@@ -1772,3 +1780,6 @@ fn rings(sc: &mut super::score::Score, seed: i64) {
         sc.chink_sm[i] *= 1.0 + 0.28 * gate - 0.32 * breath;
     }
 }
+
+#[path = "talk.rs"]
+mod talk;
