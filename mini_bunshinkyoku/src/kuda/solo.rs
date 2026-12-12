@@ -383,6 +383,55 @@ fn mac_smile(sc: &Score, rows: &mut [Frame]) {
     }
 }
 
+// Limit short bright peaks at a consonant release. Never add noise to
+// closures or touch the pitch, phase, unvoiced decision or mora clock.
+fn soften_edges(sc: &Score, rows: &mut [Frame]) {
+    for e in &sc.events {
+        if e.kind != Cv || e.c == C::None {
+            continue;
+        }
+        let a = (e.a * 100.).round() as usize;
+        let b = (e.c_end * 100.).round() as usize;
+        let end = (e.e * 100.).round() as usize;
+        for i in a..end.min(b + 6) {
+            let m = &mut rows[i];
+            let dt = i as f64 + 0.5 - b as f64;
+            // A broad hiss identifies the consonant. Only rein in prominent
+            // peaks and soften the last burst approaching the vowel.
+            if dt < 1. {
+                let peak = val(*m[46..].iter().max().unwrap());
+                let cut = ((peak + 64.) * 0.18).clamp(0., 3.2);
+                for (x, w) in m[45..]
+                    .iter_mut()
+                    .zip([0.15, 0.48, 0.86, 1., 1., 0.76, 0.34])
+                {
+                    if *x > 0 {
+                        *x = q(val(*x) - cut * w).max(1);
+                    }
+                }
+            }
+            // Estimate the strongest upper partial relative to the whole
+            // voiced frame. Concentrate on the first few cycles of the vowel.
+            let f = hz(m);
+            if f == 0. || dt < -3. {
+                continue;
+            }
+            let env: [f64; 28] = std::array::from_fn(|j| val(m[4 + j]));
+            let strongest = ((2100. / f).ceil() as usize..=(5000. / f) as usize)
+                .map(|k| interp(&env, erb(f * k as f64, 28, 10800.)))
+                .fold(-95., f64::max);
+            let excess = (strongest - energy(&env, f) + 24.).clamp(0., 8.);
+            let cut = excess * 0.9 * (-0.5 * ((dt - 1.2) / 2.1).powi(2)).exp();
+            for (x, w) in m[19..27]
+                .iter_mut()
+                .zip([0.28, 0.88, 1., 1., 1., 0.93, 0.75, 0.16])
+            {
+                *x = q(val(*x) - cut * w);
+            }
+        }
+    }
+}
+
 // Read only the pitch plan, without synthesizing a guide waveform. Match
 // consonant and vowel spans independently so the mouth stays on Solo time.
 fn inflect(
@@ -501,6 +550,10 @@ pub fn duo_with_masks(
     if smile {
         mac_smile(&sc, &mut rows);
     }
+    let rounded = smile && !work.join("mac_edge.off").exists();
+    if rounded {
+        soften_edges(&sc, &mut rows);
+    }
     let mut y = render(&rows, rows.len() * H);
     steady_distance(&rows, &mut y);
     let peak = y.iter().map(|z| z.abs()).fold(0f32, f32::max);
@@ -524,7 +577,9 @@ pub fn duo_with_masks(
     Some(TimedUtterance {
         sr: 24000,
         pcm,
-        voice_route: if smile {
+        voice_route: if rounded {
+            "Mac / Solo+ R2 / KOE1"
+        } else if smile {
             "Mac / Solo+ / KOE1"
         } else {
             "Astra Solo / KOE1"
@@ -653,6 +708,54 @@ fn wtw(sc: &Score, rows: &mut [Frame], spread: f64, amount: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn edge_pass_preserves_vowels_outside_releases_and_does_not_mute_bursts() {
+        let mut cuts = [false; 2];
+        for speed in [0.72, 1.15, 1.65] {
+            let sc = score(
+                "もう、わろてるわ！あしたの、ちゃいろい、そら。しばらくおまちください。",
+                Seat::Mac,
+                speed,
+            )
+            .unwrap();
+            let mut x = rows(&sc, Seat::Mac, 1., 1.).unwrap();
+            let opts = crate::kuda::KudaOptions {
+                preset: crate::kuda::KudaPreset::Kawaii,
+                ..Default::default()
+            };
+            inflect(
+                &sc,
+                &mut x,
+                "もう、わろてるわ！あしたの、ちゃいろい、そら。しばらくおまちください。",
+                &opts,
+            )
+            .unwrap();
+            mac_smile(&sc, &mut x);
+            let mut y = x.clone();
+            soften_edges(&sc, &mut y);
+            for (i, (a, b)) in x.iter().zip(&y).enumerate() {
+                if a == b {
+                    continue;
+                }
+                let t = (i as f64 + 0.5) / 100.;
+                let e = sc.events.iter().find(|e| t >= e.a && t < e.e).unwrap();
+                assert!(e.c != C::None && t < e.c_end + 0.060);
+                assert_eq!(a[..19], b[..19]);
+                assert_eq!(a[27..45], b[27..45]);
+                cuts[0] |= a[19..27] != b[19..27];
+                cuts[1] |= a[45..] != b[45..];
+                for j in 19..27 {
+                    assert!((0..=15).contains(&(a[j] as i16 - b[j] as i16)));
+                }
+                for j in 45..52 {
+                    assert_eq!(a[j] == 0, b[j] == 0);
+                    assert!((0..=7).contains(&(a[j] as i16 - b[j] as i16)));
+                }
+            }
+        }
+        assert_eq!(cuts, [true, true]);
+    }
+
     #[test]
     fn smile_keeps_pitch_consonants_and_noise_rng() {
         let text = "あした、すきな、けしきを、みにいこう。ぴー。";
