@@ -1,8 +1,8 @@
+{"kind":"CODE","title":"司会の滑舌を調整中","detail":"カ・タ・パの閉じ方と開き方","en":"Shape the release of K, T and P","code":"let air = 2.5 * release - 4. * closure;","result":"子音の破裂を短く際立たせる"}
+{"kind":"CODE","title":"マ行とナ行を聞き分ける","detail":"母音に移る瞬間の響きを変える","en":"Different transitions for M and N","code":"C::M | C::B | C::P => 850.,","result":"音程と口パクはそのまま"}
+{"kind":"CODE","title":"ラ行は舌を軽く弾く","detail":"舌が触れる瞬間に声を弱める","en":"A brief tongue tap for Japanese R","code":"return (colour, 0., -4. * tap);","result":"ラリルレロを練習中"}
 {"kind":"CODE","title":"司会が「ま」を練習中","detail":"声色の変化を７点で記録","en":"The host learns MA in seven steps","code":"ma_colour(&mut rows[i], step, mix);","result":"音程は司会のまま"}
 {"kind":"CODE","title":"次が「ん」なら口を閉じる","detail":"まん・また の違いを試す","en":"Close into N or keep MA open","code":"1. + open * if nasal { 5. } else { 3. }","result":"次の音に合わせて発声"}
 {"kind":"CODE","title":"母音の息を控えめに","detail":"子音と音の境目を残す","en":"Soften air inside voiced vowels","code":"quiet_vowel(&mut rows[i], mix * vowel[i]);","result":"母音の中央で最大10 dB減"}
 {"kind":"CODE","file":"nemotan","title":"漫才コンビの裏声を調整","detail":"ねもたんも二人の声で","en":"Mac and PC keep their own Neon voices","code":"let mut voice = opts.clone();","result":"息の多さも話者ごとに引き継ぐ"}
 {"kind":"CODE","file":"nemotan","title":"二人の音程を別々に指定","detail":"それぞれの声から1オクターブ上","en":"One octave up from each voice","code":"voice.uta_hz = Some(melody(base));","result":"標準設定  Mac 592 Hz / PC 280 Hz"}
-{"kind":"CODE","file":"nemotan","title":"ね・も・た・んの四音","detail":"もで上げて、んで下げる","en":"Four notes for Ne Mo Ta N","code":"[0., 2., 0., -2.]","result":"音のつなぎ目もなめらかに"}
-{"kind":"TEST","title":"声に混じる電子音を追う","detail":"同じ十の台詞で高音の山を比較","en":"Tracking chirps across ten spoken lines","code":"if m[4 + j] == 0 || u >= 3000. {","result":"強い高音の割合  18.5% → 4.3%"}
-{"kind":"CODE","title":"高音の強調を控える","detail":"母音の響きは残して耳に優しく","en":"Keep vowel colour below 3 kHz","code":"if m[4 + j] == 0 || u >= 3000. {","result":"高域の上乗せを止めました"}

@@ -496,6 +496,38 @@ fn gestures(sc: &Score, rows: &mut [Frame], vowel: &[f64]) {
     }
 }
 
+// Place cues live around the release. Keep the existing score clock,
+// voiced/unvoiced decisions and the dictionary's /ma/ envelope.
+fn articulation(c: C, dt: f64, duration: f64, f2: f64) -> (f64, f64, f64) {
+    if duration <= 0. || dt < -duration || dt >= 0.040 {
+        return (f2, 0., 0.);
+    }
+    let locus = match c {
+        C::M | C::B | C::P => 850.,
+        C::N | C::D | C::T | C::R => 1830.,
+        C::K | C::G => (f2 + 380.).min(2700.),
+        _ => return (f2, 0., 0.),
+    };
+    // Approach the constriction then release into the vowel.
+    let span = if dt < 0. { duration.min(0.035) } else { 0.040 };
+    let weight = (1. - dt.abs() / span).max(0.);
+    let colour = f2 + 0.42 * weight * (locus - f2);
+    if dt >= 0. {
+        return (colour, 0., 0.);
+    }
+    if c == C::R {
+        let tap = bell(dt, -duration * 0.5, 0.007);
+        return (colour, 0., -4. * tap);
+    }
+    if !matches!(c, C::K | C::G | C::P | C::B | C::T | C::D) {
+        return (colour, 0., 0.);
+    }
+    let release = bell(dt, -0.016, 0.008);
+    let closure = ((-dt - 0.024) / 0.012).clamp(0., 1.);
+    let air = 2.5 * release - 4. * closure;
+    (colour, air, -2. * closure)
+}
+
 fn resolve(sc: &Score, x: &[f32], zone: usize) -> Option<Vec<Frame>> {
     let count = x.len().div_ceil(H);
     let h = grid::<28>(10800.);
@@ -505,6 +537,8 @@ fn resolve(sc: &Score, x: &[f32], zone: usize) -> Option<Vec<Frame>> {
     let mut motion = vec![0.; count];
     let mut vowel = motion.clone();
     let mut plosive = motion.clone();
+    let mut release_db = motion.clone();
+    let mut closure_db = motion.clone();
     let mut spread = motion.clone();
     let mut phrase_start = 0.;
     let mut air = vec![[-95.; 12]; count];
@@ -616,6 +650,12 @@ fn resolve(sc: &Score, x: &[f32], zone: usize) -> Option<Vec<Frame>> {
                 };
                 spread[i] = lips * (0.70 + 0.38 * opening + 0.40 * closing).min(1.1);
             }
+            if !e.pal && e.v.is_some() && e.kind != MoraKind::N {
+                let (f2, burst, closure) = articulation(e.c, t - b, b - e.a, form[i][1]);
+                form[i][1] = f2;
+                release_db[i] = burst;
+                closure_db[i] = closure;
+            }
             if e.pal && (b - 0.016..b + 0.024).contains(&t) {
                 form[i] = target("y")
             }
@@ -660,6 +700,7 @@ fn resolve(sc: &Score, x: &[f32], zone: usize) -> Option<Vec<Frame>> {
             set(m, f);
             let [a, b, c, offset] = form[i];
             let amp = -16.4
+                + closure_db[i]
                 + offset
                 + 2. * db(vo[i])
                 + 0.9 * db(sample(&sc.p_lung_sm, i).clamp(0.19, 2.))
@@ -796,7 +837,10 @@ fn resolve(sc: &Score, x: &[f32], zone: usize) -> Option<Vec<Frame>> {
                     d += 0.4 * (donor - d).clamp(-5., 6.)
                 }
             }
+            // Do not turn near-silent bins into a broadband burst.
+            let cue = release_db[i] * ((d + 80.) / 20.).clamp(0., 1.);
             m[40 + j] = q(d
+                + cue
                 + (0.288 * gain[i]).clamp(-3., 3.)
                 + plosive[i] * 3. * bell(g[j], 3800., 2800.)
                 + w[i] * (3. + 4. * end[i]) * bell(g[j], 3400., 2200.));
@@ -908,6 +952,23 @@ pub(super) fn voice(sc: &Score, x: &[f32], text: &str) -> Option<Vec<f32>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn articulation_is_local_and_place_dependent() {
+        use super::*;
+        for c in [C::K, C::G, C::P, C::B, C::T, C::D] {
+            assert!(articulation(c, -0.045, 0.060, 1600.).1 < 0.);
+            assert!(articulation(c, -0.016, 0.060, 1600.).1 > 2.);
+            assert_eq!(articulation(c, 0.040, 0.060, 1600.), (1600., 0., 0.));
+            assert_eq!(articulation(c, 0., 0., 1600.), (1600., 0., 0.));
+        }
+        assert!(articulation(C::M, 0., 0.05, 1600.).0 < 1600.);
+        assert!(articulation(C::N, 0., 0.05, 1600.).0 > 1600.);
+        assert_eq!(articulation(C::R, -0.016, 0.032, 1600.).2, -4.);
+        for c in [C::S, C::Sh, C::H, C::Ts, C::None] {
+            assert_eq!(articulation(c, -0.015, 0.060, 1600.), (1600., 0., 0.));
+        }
+    }
+
     #[test]
     fn ma_keeps_clock_and_energy_and_separates_air() {
         use super::*;
