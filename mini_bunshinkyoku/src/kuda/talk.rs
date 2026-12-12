@@ -7,6 +7,9 @@ use crate::kuda::{
     text::{Consonant as C, MoraKind, Place},
 };
 use std::f64::consts::{PI, TAU};
+#[path = "solo.rs"]
+pub mod solo;
+
 type Frame = [u8; 52];
 const H: usize = 240;
 // Aggregate low / middle / bright registers (Hz and relative dB), no PCM.
@@ -462,7 +465,7 @@ fn quiet_vowel(m: &mut Frame, mix: f64) {
     }
 }
 
-fn gestures(sc: &Score, rows: &mut [Frame], vowel: &[f64]) {
+fn gestures(sc: &Control, rows: &mut [Frame], vowel: &[f64]) {
     for (idx, e) in sc.events.iter().enumerate() {
         if e.devoiced || e.v.is_none() || e.e <= e.c_end {
             continue;
@@ -621,8 +624,22 @@ impl Gesture {
     }
 }
 
-fn resolve(sc: &Score, x: &[f32], zone: usize) -> Option<Vec<Frame>> {
-    let count = x.len().div_ceil(H);
+// Read-only score lanes used by both Astra resolvers. MC runs on KUDA's
+// clock with a PCM guide. Solo builds only these lanes on its own 10 ms clock.
+struct Control<'a> {
+    events: &'a [crate::kuda::MoraEvent],
+    fpz: f64,
+    f0_fr: &'a [f64],
+    vo_sm: &'a [f64],
+    fric_sm: &'a [f64],
+    burst_sm: &'a [f64],
+    rd_sm: &'a [f64],
+    chink_sm: &'a [f64],
+    p_lung_sm: &'a [f64],
+}
+
+fn resolve(sc: &Control, native: Option<&[f32]>, zone: usize) -> Option<Vec<Frame>> {
+    let count = native.map_or(sc.f0_fr.len(), |x| x.len().div_ceil(H));
     let h = grid::<28>(10800.);
     let g = grid::<12>(11000.);
     let sample = |s: &[f64], i: usize| interp(s, (i as f64 + 0.5) * 0.01 / sc.fpz - 0.5);
@@ -637,7 +654,7 @@ fn resolve(sc: &Score, x: &[f32], zone: usize) -> Option<Vec<Frame>> {
     let mut phrase_start = 0.;
     let mut air = vec![[-95.; 12]; count];
     let mut vo = vec![0.; count];
-    for e in &sc.events {
+    for e in sc.events {
         if matches!(e.kind, MoraKind::Pau | MoraKind::Q) {
             continue;
         }
@@ -660,7 +677,7 @@ fn resolve(sc: &Score, x: &[f32], zone: usize) -> Option<Vec<Frame>> {
             if t < e.a || t >= e.e {
                 continue;
             }
-            vo[i] = sample(&sc.vo_sm, i);
+            vo[i] = sample(sc.vo_sm, i);
             form[i] = target(v);
             if e.kind == MoraKind::N {
                 let phase = (t - e.a) / (e.e - e.a);
@@ -708,7 +725,7 @@ fn resolve(sc: &Score, x: &[f32], zone: usize) -> Option<Vec<Frame>> {
                 };
                 if center > 0. {
                     let mut strength =
-                        (1.16 * sample(&sc.fric_sm, i) + 1.8 * sample(&sc.burst_sm, i)).min(1.);
+                        (1.16 * sample(sc.fric_sm, i) + 1.8 * sample(sc.burst_sm, i)).min(1.);
                     strength =
                         strength.max(if matches!(e.c, C::K | C::G | C::T | C::D | C::B | C::P) {
                             0.88 * bell(t, b - 0.016, 0.008)
@@ -763,6 +780,15 @@ fn resolve(sc: &Score, x: &[f32], zone: usize) -> Option<Vec<Frame>> {
                 let phase = (t - e.a) / (b - e.a);
                 breath[i] = breath_colour(e.c, v, e.pal, phase);
                 release_db[i] += sibilant_db(e.c, phase);
+                if native.is_none() {
+                    // Solo supplies its own breath and burst envelopes.
+                    release_db[i] += match e.c {
+                        C::F => 7. * (PI * phase).sin(),
+                        C::H => -5. * (PI * phase).sin(),
+                        C::P => 6. * bell(t, b - 0.016, 0.011),
+                        _ => 0.,
+                    };
+                }
             }
             if let Some(action) = plan {
                 let phase = if cons {
@@ -787,7 +813,7 @@ fn resolve(sc: &Score, x: &[f32], zone: usize) -> Option<Vec<Frame>> {
     if valid.len() < 4 {
         return None;
     }
-    let center = median(valid.iter().map(|&i| sample(&sc.f0_fr, i)).collect());
+    let center = median(valid.iter().map(|&i| sample(sc.f0_fr, i)).collect());
     if !(70.0..600.).contains(&center) {
         return None;
     }
@@ -811,7 +837,7 @@ fn resolve(sc: &Score, x: &[f32], zone: usize) -> Option<Vec<Frame>> {
         if vo[i] > 0.105 {
             let wob = pos.tanh();
             let f =
-                (327. * (sample(&sc.f0_fr, i) / center).powf(0.83) * 2f64.powf(wob * 49. / 1200.))
+                (327. * (sample(sc.f0_fr, i) / center).powf(0.83) * 2f64.powf(wob * 49. / 1200.))
                     .clamp(175., 493.);
             set(m, f);
             let [a, b, c, offset] = form[i];
@@ -819,7 +845,7 @@ fn resolve(sc: &Score, x: &[f32], zone: usize) -> Option<Vec<Frame>> {
                 + closure_db[i]
                 + offset
                 + 2. * db(vo[i])
-                + 0.9 * db(sample(&sc.p_lung_sm, i).clamp(0.19, 2.))
+                + 0.9 * db(sample(sc.p_lung_sm, i).clamp(0.19, 2.))
                 + 1.3 * wob
                 - 10. * (1. - edge[i]);
             let mut body = h.map(|z| envelope(z, form[i]));
@@ -832,7 +858,7 @@ fn resolve(sc: &Score, x: &[f32], zone: usize) -> Option<Vec<Frame>> {
                 }
                 body[j] = (if h[j] < 280. { 0. } else { z.max(-63.) }) * (1. - opened)
                     + opened * OPEN[j]
-                    - ((sample(&sc.rd_sm, i) - 1.4) * 5.).clamp(-3., 6.) * (h[j] / 2600.).min(1.);
+                    - ((sample(sc.rd_sm, i) - 1.4) * 5.).clamp(-3., 6.) * (h[j] / 2600.).min(1.);
             }
             let norm = energy(&body, f);
             for j in 0..28 {
@@ -842,7 +868,7 @@ fn resolve(sc: &Score, x: &[f32], zone: usize) -> Option<Vec<Frame>> {
                 air[i][j] = air[i][j].max(
                     amp - 51. + 6. * bell(g[j], b, 480.) + 3. * bell(g[j], c, 730.)
                         - (g[j] - 4000.).max(0.) / 550.
-                        + (24. * (sample(&sc.chink_sm, i) - 0.09)).clamp(-3., 3.),
+                        + (24. * (sample(sc.chink_sm, i) - 0.09)).clamp(-3., 3.),
                 );
             }
         }
@@ -851,20 +877,24 @@ fn resolve(sc: &Score, x: &[f32], zone: usize) -> Option<Vec<Frame>> {
         }
     }
     // Recover local emphasis and consonant cues from the native guide.
-    let first = render(&rows, x.len());
-    let diff: Vec<_> = x
-        .chunks(H)
-        .zip(first.chunks(H))
-        .map(|(a, b)| level(a) - level(b))
-        .collect();
-    let mid = median(valid.iter().map(|&i| diff[i]).collect());
-    let gain = smooth(
-        &diff
-            .iter()
-            .map(|&d| (d - mid).clamp(-10., 10.))
-            .collect::<Vec<_>>(),
-        0.95,
-    );
+    let gain = if let Some(x) = native {
+        let first = render(&rows, x.len());
+        let diff: Vec<_> = x
+            .chunks(H)
+            .zip(first.chunks(H))
+            .map(|(a, b)| level(a) - level(b))
+            .collect();
+        let mid = median(valid.iter().map(|&i| diff[i]).collect());
+        smooth(
+            &diff
+                .iter()
+                .map(|&d| (d - mid).clamp(-10., 10.))
+                .collect::<Vec<_>>(),
+            0.95,
+        )
+    } else {
+        vec![0.; count]
+    };
     let near = smooth(&motion, 1.15);
     let w = smooth(&vowel, 1.2);
     let mut onset = vec![0.; count];
@@ -895,14 +925,14 @@ fn resolve(sc: &Score, x: &[f32], zone: usize) -> Option<Vec<Frame>> {
         if f == 0. && motion[i] == 0. {
             continue;
         }
-        let spectrum = guide(x, i);
+        let spectrum = native.map(|x| guide(x, i));
         if f > 0. {
-            let df = sample(&sc.f0_fr, i);
+            let df = sample(sc.f0_fr, i);
             let mut body: [f64; 28] = std::array::from_fn(|j| val(m[4 + j]));
-            if df > 70. && (df - f).abs() < 100. {
+            if let Some(spectrum) = spectrum.as_ref().filter(|_| df > 70. && (df - f).abs() < 100.) {
                 let delta: [f64; 28] = std::array::from_fn(|j| {
                     let k = (h[j] / df).round().max(1.);
-                    interp(&spectrum, k * df / 46.875) - body[j]
+                    interp(spectrum, k * df / 46.875) - body[j]
                 });
                 let offset = median(delta[..6].to_vec());
                 for j in 0..28 {
@@ -941,11 +971,11 @@ fn resolve(sc: &Score, x: &[f32], zone: usize) -> Option<Vec<Frame>> {
         }
         for j in 0..12 {
             let mut d = val(m[40 + j]);
-            if motion[i] > 0. {
+            if let Some(spectrum) = spectrum.as_ref().filter(|_| motion[i] > 0.) {
                 let u = g[j] / 46.875;
-                let donor = db((pow(interp(&spectrum, u - 1.))
-                    + 2. * pow(interp(&spectrum, u))
-                    + pow(interp(&spectrum, u + 1.)))
+                let donor = db((pow(interp(spectrum, u - 1.))
+                    + 2. * pow(interp(spectrum, u))
+                    + pow(interp(spectrum, u + 1.)))
                     / 4.);
                 if f == 0. {
                     d = db(0.36 * pow(d) + 0.64 * pow(donor))
@@ -1056,7 +1086,18 @@ pub(super) fn voice(sc: &Score, x: &[f32], text: &str) -> Option<Vec<f32>> {
     {
         return None;
     }
-    let rows = resolve(sc, x, register(text))?;
+    let controls = Control {
+        events: &sc.events,
+        fpz: sc.fpz,
+        f0_fr: &sc.f0_fr,
+        vo_sm: &sc.vo_sm,
+        fric_sm: &sc.fric_sm,
+        burst_sm: &sc.burst_sm,
+        rd_sm: &sc.rd_sm,
+        chink_sm: &sc.chink_sm,
+        p_lung_sm: &sc.p_lung_sm,
+    };
+    let rows = resolve(&controls, Some(x), register(text))?;
     let mut y = render(&rows, x.len());
     steady_distance(&rows, &mut y);
     let peak = y.iter().map(|z| z.abs()).fold(0f32, f32::max);

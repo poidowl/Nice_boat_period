@@ -1769,6 +1769,7 @@ fn synth_utterance(
     en_flash_text: &str,
     sub_model: &str,
     astra_rings: bool,
+    is_manzai: bool,
 ) -> Result<Utterance, String> {
     let mut opts = voices.options_for_with_gene(speaker, &cue.gene_spec);
     if let Some(v) = voice_override {
@@ -1780,7 +1781,15 @@ fn synth_utterance(
         && mini_bunshinkyoku::roles::role_of(speaker) == mini_bunshinkyoku::roles::Role::Mc
         && !work_dir.join("talk_mc.off").exists()
         && std::env::var("TALK_MC").as_deref() != Ok("0");
-    let mut timed = synth_utterance_timed(spoken_kana, &opts, beep_readings)?;
+    let duo = if is_manzai && state == AirState::Live && beep_readings.is_empty() {
+        mini_bunshinkyoku::kuda::synth::solo::duo(speaker, spoken_kana, voice_override, work_dir, &opts)
+    } else {
+        None
+    };
+    let mut timed = match duo {
+        Some(timed) => timed,
+        None => synth_utterance_timed(spoken_kana, &opts, beep_readings)?,
+    };
     if state == AirState::Beep {
         nemotan::replace(&mut timed, &opts)?;
     }
@@ -2953,6 +2962,7 @@ fn main() {
                                 &en_flash_text,
                                 &meta.manzai_model,
                                 astra_spot::enabled(src_tag, meta.line_no, state),
+                                meta.manzai_seq > 0,
                             ) {
                                 Ok(mut utt) => {
                                     utt.script_id = meta.script_id.clone();
@@ -3784,4 +3794,58 @@ mod tests {
             "外の気温はマイナス3度なのだ。\nLLMあるある、数値の捏造です"
         ));
     }
+}
+#[cfg(test)]
+#[test]
+fn manzai_solo_preserves_masks_and_other_speakers() {
+    use mini_bunshinkyoku::kuda::synth::solo;
+    let work = &std::env::temp_dir().join(format!("duo-route-{}", std::process::id()));
+    std::fs::create_dir_all(work).unwrap();
+    let bank = VoiceBank::load_optional(Path::new("work/voices.json.example"));
+    let kana = "おやつわぷりんです";
+    let go = |who, state, targets: &[&'static str], spool| {
+        synth_utterance(
+            9,
+            Path::new("scripts"),
+            work,
+            &bank,
+            state,
+            who,
+            "おやつはプリンです",
+            kana,
+            targets,
+            "",
+            SceneCue::default(),
+            "",
+            None,
+            None,
+            "",
+            "",
+            false,
+            spool,
+        )
+        .unwrap()
+    };
+    for who in ["Mac", "PC"] {
+        let new = go(who, AirState::Live, &[], true);
+        let old = go(who, AirState::Live, &[], false);
+        let solo = solo::duo(who, kana, None, work, &bank.options_for(who)).unwrap();
+        assert_eq!(new.samples, solo.pcm);
+        assert_eq!(*new.mouth, solo.mouth);
+        assert_ne!(new.samples, old.samples);
+        assert_eq!(
+            go(who, AirState::Beep, &["ぷりん"], true).samples,
+            go(who, AirState::Beep, &["ぷりん"], false).samples
+        );
+        std::fs::write(work.join("astra_duo.off"), "").unwrap();
+        assert_eq!(go(who, AirState::Live, &[], true).samples, old.samples);
+        std::fs::remove_file(work.join("astra_duo.off")).unwrap();
+    }
+    for who in ["司会", "ロボアンカ", "ぬくみ"] {
+        assert_eq!(
+            go(who, AirState::Live, &[], true).samples,
+            go(who, AirState::Live, &[], false).samples
+        );
+    }
+    std::fs::remove_dir(work).unwrap();
 }
