@@ -1343,11 +1343,12 @@ impl StageWorld {
             let x = cx - w / 2;
             if cx >= clip.0 && cx < clip.1 { x.clamp(clip.0 + 2, (clip.1 - 2 - w).max(clip.0 + 2)) } else { x }
         };
+        let pc_spec_shown = if mc_cpu_model.is_empty() { CB_PC_SPEC } else { "Gefo4060" };
         // (who, centre x, model, model x, spec, speed line, extent x0..x1)
         let mut caps: Vec<(Who, i32, &str, i32, &str, Option<String>, i32, i32)> = Vec::new();
         for (who, world_x, model, spec, tok, ttft) in [
             (Who::Mac, self.nukumi_x, mac_model.as_str(), CB_MAC_SPEC, toks[0], ttfts[0]),
-            (Who::Pc, self.robo_x, pc_model.as_str(), CB_PC_SPEC, toks[1], ttfts[1]),
+            (Who::Pc, self.robo_x, pc_model.as_str(), pc_spec_shown, toks[1], ttfts[1]),
         ] {
             let cx = self.zoomed_x(dx, view_x(world_x, self.camera_x) + dx);
             let mw = width(model);
@@ -1418,17 +1419,31 @@ impl StageWorld {
             }
             if who == Who::Pc && !mc_cpu_model.is_empty() && !crate::selfportrait::is_big_scroll() {
                 let cpu_label = format!("CPU: {mc_cpu_model}");
+                let ram_label = "32GB RAM";
                 let cw = width(&cpu_label);
-                let cx_box = keep_in(cx, cw);
+                let rw = width(ram_label);
+                let box_w = cw.max(rw);
+                let cx_box = keep_in(cx, box_w);
                 let y = PC_CPU_MODEL_Y;
-                fill_rect(buf, (cx_box - 6).max(clip.0), y - 2, (cw + 12).min(clip.1 - clip.0), 22, [12, 16, 28], 195);
+                fill_rect(buf, (cx_box - 6).max(clip.0), y - 2, (box_w + 12).min(clip.1 - clip.0), 44, [12, 16, 28], 195);
                 crate::nukumi_outfit::draw_ui_text_clip(
                     buf,
                     WIDTH as i32,
                     HEIGHT as i32,
-                    cx_box,
+                    keep_in(cx, cw),
                     y,
                     &cpu_label,
+                    [165, 243, 252],
+                    Some([10, 10, 14]),
+                    clip,
+                );
+                crate::nukumi_outfit::draw_ui_text_clip(
+                    buf,
+                    WIDTH as i32,
+                    HEIGHT as i32,
+                    keep_in(cx, rw),
+                    y + 22,
+                    ram_label,
                     [165, 243, 252],
                     Some([10, 10, 14]),
                     clip,
