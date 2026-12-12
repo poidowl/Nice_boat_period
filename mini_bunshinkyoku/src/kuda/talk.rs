@@ -318,6 +318,28 @@ const OPEN: [f64; 28] = [
     0., 0., 0., 0., 0., -1., -3., -5., -7., -7., -7., -10., -16., -18., -21., -32., -42., -47.,
     -45., -38., -42., -45., -50., -58., -64., -64., -63., -68.,
 ];
+// Support the vowel body without changing pitch, air or the phase clock.
+// The fundamental already dominates many frames. Prefer the second harmonic
+// when it is weak, and bring in the third only in the lower register.
+fn warmth(m: &mut Frame, grid: &[f64; 28], vowel: f64) {
+    let f = hz(m);
+    if f == 0. || vowel <= 0. {
+        return;
+    }
+    let body: [f64; 28] = std::array::from_fn(|j| val(m[4 + j]));
+    let at = |freq| interp(&body, erb(freq, 28, 10800.));
+    let gap = at(f) - at(2. * f);
+    let support = (2.8 + 0.24 * gap).clamp(1.0, 5.8);
+    for (j, &freq) in grid.iter().enumerate() {
+        let k = freq / f;
+        let lift = 0.55 * bell(k, 1., 0.28)
+            + support * bell(k, 2., 0.34)
+            + 2.4 * bell(k, 3., 0.38) * bell(freq, 720., 205.);
+        let taper = ((1250. - freq) / 300.).clamp(0., 1.);
+        m[4 + j] = q(body[j] + vowel * lift * taper);
+    }
+}
+
 fn resolve(sc: &Score, x: &[f32], zone: usize) -> Option<Vec<Frame>> {
     let count = x.len().div_ceil(H);
     let h = grid::<28>(10800.);
@@ -642,6 +664,7 @@ fn resolve(sc: &Score, x: &[f32], zone: usize) -> Option<Vec<Frame>> {
         for j in 0..12 {
             m[40 + j] = q(val(m[40 + j]) + 0.45 * adj[28 + j])
         }
+        warmth(m, &h, w[i]);
     }
     Some(rows)
 }
@@ -671,6 +694,30 @@ pub(super) fn voice(sc: &Score, x: &[f32], text: &str) -> Option<Vec<f32>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn vowel_body_keeps_pitch_air_and_upper_bands() {
+        let h = grid::<28>(10800.);
+        for f in [230., 330., 445.] {
+            let mut m = [q(-35.); 52];
+            set(&mut m, f);
+            let before = m;
+            warmth(&mut m, &h, 0.);
+            assert_eq!(m, before);
+            warmth(&mut m, &h, 1.);
+            assert_eq!(&m[..4], &before[..4]);
+            assert_eq!(&m[32..], &before[32..]);
+            for (j, &freq) in h.iter().enumerate() {
+                if freq >= 1250. {
+                    assert_eq!(m[4 + j], before[4 + j]);
+                }
+            }
+            let body: [f64; 28] = std::array::from_fn(|j| val(m[4 + j]));
+            assert!(interp(&body, erb(2. * f, 28, 10800.)) > -33.5);
+        }
+        let mut silent = [0; 52];
+        warmth(&mut silent, &h, 1.);
+        assert_eq!(silent, [0; 52]);
+    }
     use super::*;
     #[test]
     fn talk_registers() {
