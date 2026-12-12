@@ -372,6 +372,43 @@ fn smile(m: &mut Frame, h: &[f64; 28], amount: f64, release: f64) {
     }
 }
 
+// Residual colour after smile and warmth, estimated from voiced windows
+// in three speaking registers. Only aggregate dB offsets.
+// Crossfade along both axes to avoid steps when pitch crosses registers.
+fn talk_colour(m: &mut Frame, h: &[f64; 28], g: &[f64; 12], vowel: f64) {
+    const CENTRES: [f64; 9] = [340., 680., 1110., 1650., 2450., 3550., 4800., 6400., 9000.];
+    const DB: [[f64; 9]; 3] = [
+        [-2.6, 1.1, 5., 4.4, 1., 1.3, 5.8, 2.5, 5.],
+        [-3.6, 0.6, 4.6, 4.5, 2., 5.2, 9., 8., 8.],
+        [-4.4, 1., 3.9, 1.2, 4.4, 7.2, 9., 9., 9.],
+    ];
+    let f = hz(m);
+    if f == 0. {
+        return;
+    }
+    let reg = ((f - 235.) / 57.).clamp(0., 2.);
+    let lo = (reg as usize).min(1);
+    let mix = reg - lo as f64;
+    let curve: [f64; 9] = std::array::from_fn(|i| DB[lo][i] * (1. - mix) + DB[lo + 1][i] * mix);
+    let gain = |u: f64| {
+        let j = CENTRES.partition_point(|&c| c < u).clamp(1, 8);
+        let t = ((u - CENTRES[j - 1]) / (CENTRES[j] - CENTRES[j - 1])).clamp(0., 1.);
+        curve[j - 1] + t * (curve[j] - curve[j - 1])
+    };
+    let strength = 0.66 + 0.34 * vowel;
+    for (j, &u) in h.iter().enumerate() {
+        if m[4 + j] != 0 {
+            m[4 + j] = q(val(m[4 + j]) + strength * gain(u));
+        }
+    }
+    // Keep unvoiced sibilants and stop bursts out of the high-band lift.
+    for (j, &u) in g.iter().enumerate() {
+        if u > 3000. && m[40 + j] != 0 {
+            m[40 + j] = q(val(m[40 + j]) + vowel * gain(u).clamp(0., 6.));
+        }
+    }
+}
+
 fn resolve(sc: &Score, x: &[f32], zone: usize) -> Option<Vec<Frame>> {
     let count = x.len().div_ceil(H);
     let h = grid::<28>(10800.);
@@ -717,6 +754,7 @@ fn resolve(sc: &Score, x: &[f32], zone: usize) -> Option<Vec<Frame>> {
         }
         warmth(m, &h, w[i]);
         smile(m, &h, spread[i] * w[i], end[i]);
+        talk_colour(m, &h, &g, w[i]);
     }
     Some(rows)
 }
@@ -861,6 +899,27 @@ mod tests {
             .windows(2)
             .enumerate()
             .all(|(i, p)| (i + 1) % H == 0 || (p[1] - p[0]).abs() < 0.0001));
+    }
+    #[test]
+    fn talk_colour_is_voiced_only_and_preserves_pitch_and_phase() {
+        let h = grid::<28>(10800.);
+        let g = grid::<12>(11000.);
+        let mut m = [q(-40.); 52];
+        set(&mut m, 0.);
+        let before = m;
+        talk_colour(&mut m, &h, &g, 1.);
+        assert_eq!(m, before);
+        for f in [180., 235., 292., 349., 402.] {
+            let mut m = before;
+            set(&mut m, f);
+            m[31] = 0;
+            let old = m;
+            talk_colour(&mut m, &h, &g, 1.);
+            assert_eq!(m[..4], old[..4]);
+            assert_eq!(m[31..40], old[31..40]);
+            assert!(m[4] < old[4]);
+            assert!(m[4..31].iter().any(|&v| v > old[4]));
+        }
     }
     #[test]
     fn talk_registers() {

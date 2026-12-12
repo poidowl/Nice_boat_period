@@ -574,6 +574,9 @@ pub struct StageWorld {
     /// ハイスピードRustぬくみ in the right column (experiment). `None` = not drawn.
     rust_nukumi: Option<RustNukumi>,
     rust_nukumi_off: bool,
+    // The popup may still be visible well after the last MC line.
+    mc_drawn: bool,
+    pending_mc_script: Option<String>,
     /// Per-speaker mouths (`MOUTH_SPLIT`); refreshed once a second.
     mouth_split: bool,
     /// Mouth timeline of the line on air and the time into it (ms).
@@ -666,6 +669,8 @@ impl StageWorld {
             last_motion_pct: 0.0,
             rust_nukumi: None,
             rust_nukumi_off: false,
+            mc_drawn: false,
+            pending_mc_script: None,
             mouth_split: crate::roles::mouth_split_env_allows(),
             lip: None,
             avatars: crate::avatar::Avatars::default(),
@@ -724,7 +729,14 @@ impl StageWorld {
 
     /// A new on-air script (shelf skit, interview, or LLM beat) has started playing.
     pub fn note_script(&mut self, script_id: &str) {
-        if let Some(rn) = self.rust_nukumi.as_mut() {
+        if script_id.is_empty() {
+            return;
+        }
+        if self.mc_drawn {
+            // Coalesce changes during an uninterrupted appearance. Keep both
+            // the layers and the outfit caption on the same look until exit.
+            self.pending_mc_script = Some(script_id.to_owned());
+        } else if let Some(rn) = self.rust_nukumi.as_mut() {
             rn.note_script(script_id);
         }
     }
@@ -753,6 +765,15 @@ impl StageWorld {
         self.lip = lip;
     }
 
+    fn finish_frame(&mut self, buf: &[u8]) {
+        if !self.mc_drawn {
+            if let Some(script) = self.pending_mc_script.take() {
+                self.note_script(&script);
+            }
+        }
+        self.update_motion_metric(buf);
+    }
+
     pub fn step_and_render(
         &mut self,
         buf: &mut [u8],
@@ -764,11 +785,12 @@ impl StageWorld {
         overlay: Option<&SubtitleOverlay>,
         brain: &str,
     ) {
+        self.mc_drawn = false;
         if state == AirState::NiceBoat {
             self.panda_frames = 0;
             self.panda_focus = 0.0;
             render_nice_boat(buf, frame_idx);
-            self.update_motion_metric(buf);
+            self.finish_frame(buf);
             return;
         }
 
@@ -894,7 +916,7 @@ impl StageWorld {
                 active_speaker,
                 brain,
             );
-            self.update_motion_metric(buf);
+            self.finish_frame(buf);
             return;
         }
 
@@ -921,6 +943,7 @@ impl StageWorld {
                     t_ms,
                     mood: nukumi_mood_for(state, cue.mood),
                 };
+                self.mc_drawn = true;
                 rn.step_and_draw(buf, rust_nukumi::BOX_X, rust_nukumi::BOX_Y, frame_idx, &lip);
             }
         }
@@ -984,7 +1007,7 @@ impl StageWorld {
             }
         }
 
-        self.update_motion_metric(buf);
+        self.finish_frame(buf);
     }
 
     /// The studio picture (T-45: also the RIGHT column). `dx` slides the whole set sideways (0 = the old centre band
@@ -1231,6 +1254,7 @@ impl StageWorld {
                 let (_ox, _oy, blink_v) = rn.step(frame_idx, &lip, bx, by);
                 rn.set_subpixel_offset(bx_f - bx as f32, 0.0);
                 if !self.mc_popup.hidden() {
+                    self.mc_drawn = true;
                     let clip = layout::mc_clip();
                     rn.draw_ex(buf, _ox, _oy, MC_SCALE, blink_v, rn.brow(), false, Some(clip));
                     let look = rn.look();
@@ -3904,6 +3928,49 @@ fn bx_mast_buf(buf: &mut [u8]) -> &mut [u8] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mc_keeps_outfit_on_screen_through_hold_exit_and_reentry() {
+        use crate::nukumi_outfit::{self, NukumiPaths};
+        let work = nukumi_outfit::test_work_dir("mc_exit");
+        let paths = NukumiPaths::for_tests(&work);
+        if nukumi_outfit::baked_looks(&paths.assets_dir).len() < 2 {
+            return;
+        }
+        let mut world = StageWorld::new();
+        world.set_layout_on_for_test(true);
+        world.set_rust_nukumi_for_test(RustNukumi::with_wardrobe(paths).unwrap());
+        let mut buf = vec![0; FRAME_BYTES];
+        let mut frame = |w: &mut StageWorld, t, name: &str| {
+            w.step_and_render(&mut buf, AirState::Live, t, name, 0.0,
+                &SceneCue::default(), None, OTHER_LINE_BRAIN);
+        };
+        world.note_script("first");
+        frame(&mut world, 1, crate::roles::MC_NAME);
+        let first = world.rust_nukumi_look().unwrap().key;
+        assert!(world.mc_drawn);
+        world.note_script("second");
+        frame(&mut world, 2, "PC");
+        frame(&mut world, 35, "PC");
+        assert!(world.mc_drawn);
+        world.note_script("third");
+        world.note_script("");
+        frame(&mut world, 36, crate::roles::MC_NAME);
+        assert_eq!(world.rust_nukumi_look().unwrap().key, first);
+        assert_eq!(world.pending_mc_script.as_deref(), Some("third"));
+        for t in 67..90 {
+            frame(&mut world, t, "PC");
+            if !world.mc_drawn { break; }
+            assert_eq!(world.rust_nukumi_look().unwrap().key, first);
+        }
+        assert!(world.mc_popup.hidden());
+        assert!(world.pending_mc_script.is_none());
+        let next = world.rust_nukumi_look().unwrap().key;
+        assert_ne!(next, first);
+        world.note_script("third");
+        frame(&mut world, 91, crate::roles::MC_NAME);
+        assert_eq!(world.rust_nukumi_look().unwrap().key, next);
+    }
 
     #[test]
     fn cb_credit_uses_deryou_model_only_for_interview_scripts() {
