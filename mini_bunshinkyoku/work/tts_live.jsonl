@@ -1,3 +1,4 @@
+{"kind":"CODE","file":"talk","title":"KOE1の息の切れ目","detail":"司会と漫才の二人、子音の前後を調整","en":"Trim noise at sharp speech edges","code":"render_air::<false>(rows, n, trim)","result":"隣が静かなときだけ息の重なりを短く"}
 {"kind":"CODE","file":"solo","title":"Mac の子音をやわらかく","detail":"息を母音の出だしに重ねる","en":"Mac eases into each vowel","code":"clear_release(&sc, &mut rows);","result":"母音の明るさを50ミリ秒で戻す"}
 {"kind":"CODE","file":"solo","title":"Mac の子音を調整中","detail":"息と母音の出だしを別々に調整","en":"Mac softens consonant releases","code":"soften_edges(&sc, &mut rows);","result":"音程と発音のタイミングはそのまま"}
 {"kind":"CODE","file":"solo","title":"Mac にかわいげをひとさじ","detail":"母音の終わりで息も一緒に引く","en":"Mac keeps the beat and softens the tail","code":"mac_smile(&sc, &mut rows);","result":"音程と口の動きはそのまま"}
@@ -5,4 +6,3 @@
 {"kind":"CODE","file":"solo","title":"漫才に Astra Solo 登場","detail":"PC と Mac は Neon の抑揚を継承","en":"PC and Mac keep the Neon melody","code":"set(m, f * shift);","result":"声の高さは二人それぞれ"}
 {"kind":"CODE","file":"solo","title":"マイクの風音を抑える","detail":"破裂音と母音で息の強さを調整","en":"Soften bursts without changing pitch","code":"soften_air(sc, &mut rows);","result":"声の芯はそのまま"}
 {"kind":"CODE","title":"司会の滑舌練習 ⑤","detail":"ザ・ジ・ヤ・ワの発声動作","en":"Plan a gesture for each Z, J, Y or W","code":"if let Some(action) = plan {","result":"ひとつの動作を10ミリ秒ごとに展開"}
-{"kind":"CODE","title":"やま・わたし・やわらかい","detail":"次の母音まで滑らかに移動","en":"Glide from Y or W into the vowel","code":"let open = u * u * (3. - 2. * u);","result":"母音の途中で動きを止める"}
