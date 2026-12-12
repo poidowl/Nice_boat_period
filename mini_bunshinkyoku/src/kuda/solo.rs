@@ -296,6 +296,93 @@ fn soften_air(sc: &Score, rows: &mut [Frame]) {
     }
 }
 
+// Only after inflection: the energy estimate needs the pitches we actually play.
+// Keep the robot clock, consonants, devoicing and the glide into a palatal vowel.
+fn mac_smile(sc: &Score, rows: &mut [Frame]) {
+    // Approximate the 255 independent bins of render() by ERB cell widths.
+    let air = grid::<12>(11000.);
+    let widths: [f64; 12] = std::array::from_fn(|j| {
+        let left = if j == 0 {
+            0.
+        } else {
+            (air[j - 1] + air[j]) * 0.5
+        };
+        let right = if j == 11 {
+            12000.
+        } else {
+            (air[j] + air[j + 1]) * 0.5
+        };
+        (right - left) / 46.875
+    });
+    let ease = |u: f64| {
+        let x = u.clamp(0., 1.);
+        x * x * (3. - 2. * x)
+    };
+    for e in &sc.events {
+        if e.devoiced || e.v.is_none() || !matches!(e.kind, Cv | Long) {
+            continue;
+        }
+        let a = (e.c_end * 100.).round() as usize;
+        let b = (e.e * 100.).round() as usize;
+        for i in a..b {
+            let m = &mut rows[i];
+            let f = hz(m);
+            if f == 0. {
+                continue;
+            }
+            let t = (i - a) as f64;
+            let left = (b - i) as f64 - 0.5;
+            let onset = ease((t - if e.pal { 2. } else { 0. }) / 2.5);
+            let body = onset * ease(left / 2.5);
+            let release = if e.is_phrase_end {
+                onset * ease(1. - left / 7.)
+            } else {
+                0.
+            };
+            let shape: [f64; 28] = std::array::from_fn(|j| val(m[j + 4]));
+            let voice = energy(&shape, f) - 3.01;
+            let noise = super::db(
+                m[40..]
+                    .iter()
+                    .zip(widths)
+                    .map(|(&x, w)| (super::pow(val(x)) - super::pow(-95.)) * w)
+                    .sum(),
+            );
+            let lift = if e.is_phrase_end {
+                2.8 * body * (std::f64::consts::PI * t / (b - a) as f64).sin().powi(2)
+            } else {
+                0.
+            };
+            let cut = (noise - voice + 39.).clamp(0., 14.) * onset;
+            // Fade the air along with the tone. Keep all active noise bins
+            // nonzero so later cycles consume the same sequence of random draws.
+            for (x, w) in m[40..]
+                .iter_mut()
+                .zip([0.65, 0.7, 0.8, 0.9, 1., 1., 1., 1., 1., 0.9, 0.7, 0.55])
+            {
+                if *x > 0 {
+                    *x = q(val(*x) - w * cut - 4.5 * release).max(1);
+                }
+            }
+            // Round the vowel, then let go. Lift only weak upper harmonics
+            // above the 5.4 kHz knot. Do not boost the sibilant region.
+            for (j, x) in m[4..32].iter_mut().enumerate() {
+                if *x == 0 {
+                    continue;
+                }
+                let tint = match j {
+                    7..=10 => 2.2,
+                    11..=12 => 0.8,
+                    18..=21 => -1.8,
+                    23..=26 => (voice - 52. - shape[j]).clamp(0., 4.),
+                    _ => 0.,
+                };
+                *x = q(shape[j] + lift + body * tint - release * if j >= 16 { 7. } else { 4.5 });
+            }
+        }
+    }
+}
+
 // Read only the pitch plan, without synthesizing a guide waveform. Match
 // consonant and vowel spans independently so the mouth stays on Solo time.
 fn inflect(
@@ -410,6 +497,10 @@ pub fn duo_with_masks(
         v.breath_scale.clamp(0.8, 1.3),
     )?;
     inflect(&sc, &mut rows, text, opts)?;
+    let smile = seat == Seat::Mac && !work.join("mac_smile.off").exists();
+    if smile {
+        mac_smile(&sc, &mut rows);
+    }
     let mut y = render(&rows, rows.len() * H);
     steady_distance(&rows, &mut y);
     let peak = y.iter().map(|z| z.abs()).fold(0f32, f32::max);
@@ -433,7 +524,11 @@ pub fn duo_with_masks(
     Some(TimedUtterance {
         sr: 24000,
         pcm,
-        voice_route: "Astra Solo / KOE1",
+        voice_route: if smile {
+            "Mac / Solo+ / KOE1"
+        } else {
+            "Astra Solo / KOE1"
+        },
         beep_ranges,
         mora_starts_ms,
         mouth: mouth_spans(&sc.events, 0),
@@ -558,6 +653,32 @@ fn wtw(sc: &Score, rows: &mut [Frame], spread: f64, amount: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn smile_keeps_pitch_consonants_and_noise_rng() {
+        let text = "あした、すきな、けしきを、みにいこう。ぴー。";
+        let sc = score(text, Seat::Mac, 1.15).unwrap();
+        let before = rows(&sc, Seat::Mac, 1., 1.).unwrap();
+        let mut after = before.clone();
+        mac_smile(&sc, &mut after);
+        let mut changed = 0;
+        for (i, (x, y)) in before.iter().zip(&after).enumerate() {
+            assert_eq!(&x[..4], &y[..4]);
+            assert_eq!(&x[32..40], &y[32..40]);
+            for (a, b) in x[40..].iter().zip(&y[40..]) {
+                assert_eq!(*a == 0, *b == 0);
+                assert!(b <= a);
+            }
+            if x == y {
+                continue;
+            }
+            let t = (i as f64 + 0.5) * 0.01;
+            let e = sc.events.iter().find(|e| e.c_end <= t && t < e.e).unwrap();
+            assert!(hz(x) > 0. && !e.devoiced && e.v.is_some());
+            changed += 1;
+        }
+        assert!(changed > 30);
+    }
+
     #[test]
     fn distinct_clocks_and_exact_mora_timing() {
         let text = "まっく、きょうも、ぴーしい？";
