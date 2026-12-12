@@ -1915,7 +1915,10 @@ class Show:
                     continue
                 cr = self.chronicle.inspect_live_code_line(
                     brain.url, brain.model, theme_en, goal_en, full_code, user,
-                    live_diff=live_diff, browser_health=b_health, gate=gate, timeout=to,
+                    live_diff=live_diff, browser_health=b_health,
+                    arena_mode=bool(digest.get("arena")),
+                    arena_score=digest.get("arena_score") or "",
+                    gate=gate, timeout=to,
                 )
                 act_ja, det_ja = "PC全文コード監視から急所指摘", "256Kコードレーダー"
             else:

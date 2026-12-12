@@ -500,11 +500,13 @@ class QuarkChronicle:
         *,
         live_diff: str = "",
         browser_health: str = "",
+        arena_mode: bool = False,
+        arena_score: str = "",
         gate=None,
         timeout: float = 10.0,
     ) -> dict | None:
         """id_slot=2 (CODE_RADAR_SLOT) の KV キャッシュに現在の制作コード全文（最大90KB）を丸ごと載せ、
-        実際の関数・描画・シェーダー・物理処理に噛み合った一言ツッコミを生成する。"""
+        実際の関数・描画・シェーダー・物理処理（アリーナ時は赤/青ファイターAIの弱点や当たり判定）に噛み合った一言ツッコミを生成する。"""
         code_src = (full_code or "").strip()
         if not code_src or len(code_src.splitlines()) < 6:
             return None
@@ -520,16 +522,25 @@ class QuarkChronicle:
                 f"--- FULL CODE ---\n{code_src}\n"
             )
             tail_parts = ["=== LIVE TURN ==="]
+            if arena_score:
+                tail_parts.append("Live Arena Scoreboard: " + _clean_one_line(arena_score, 130))
             if live_diff:
                 tail_parts.append("Latest code diff: " + _clean_one_line(live_diff, 130))
             if browser_health:
                 tail_parts.append("Browser status: " + _clean_one_line(browser_health, 130))
             if partner_line:
                 tail_parts.append(f"Mac just said: \"{_clean_one_line(partner_line, 130)}\"")
-            tail_parts.append(
-                "Point out ONE concrete visual effect, physics detail, missing touch, or funny quirk from the code above "
-                "to tease or riff with Mac in ONE short witty sentence (under 16 words, plain English, no code syntax, no emojis):"
-            )
+            if arena_mode:
+                tail_parts.append(
+                    "You are Blue Corner (PC, `thinkP2`) inspecting Red Corner Mac's `thinkP1` and the `stepArena` referee code above! "
+                    "Call out ONE concrete tactical flaw in Mac's fighter AI, hitbox/energy rule, or live fight score in ONE sharp sentence "
+                    "(under 16 words, plain English, no code syntax, no emojis):"
+                )
+            else:
+                tail_parts.append(
+                    "Point out ONE concrete visual effect, physics detail, missing touch, or funny quirk from the code above "
+                    "to tease or riff with Mac in ONE short witty sentence (under 16 words, plain English, no code syntax, no emojis):"
+                )
             body = {
                 "model": model,
                 "id_slot": CODE_RADAR_SLOT,
