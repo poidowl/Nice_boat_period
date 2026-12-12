@@ -351,6 +351,27 @@ fn mc_pitch(zone: usize, ratio: f64) -> f64 {
     }
 }
 
+// Approximate lip spreading by shifting the upper vowel resonances.
+// Leave the fundamental, vowel body and noise track alone.
+fn smile(m: &mut Frame, h: &[f64; 28], amount: f64, release: f64) {
+    if amount <= 0. || hz(m) == 0. {
+        return;
+    }
+    let body: [f64; 28] = std::array::from_fn(|j| val(m[4 + j]));
+    for (j, &u) in h.iter().enumerate() {
+        if !(950.0..5200.).contains(&u) {
+            continue;
+        }
+        let band = ((u - 950.) / 650.).min(1.) * ((5200. - u) / 1550.).min(1.);
+        let spread = amount * band;
+        let source = u / (1. + 0.052 * spread);
+        let shifted = interp(&body, erb(source, 28, 10800.));
+        let lift = spread * (2.9 * bell(u, 2480., 1000.) - 1.7 * release);
+        let delta = (shifted - body[j] + lift).clamp(-2.5, 4.5);
+        m[4 + j] = q(body[j] + delta);
+    }
+}
+
 fn resolve(sc: &Score, x: &[f32], zone: usize) -> Option<Vec<Frame>> {
     let count = x.len().div_ceil(H);
     let h = grid::<28>(10800.);
@@ -360,11 +381,16 @@ fn resolve(sc: &Score, x: &[f32], zone: usize) -> Option<Vec<Frame>> {
     let mut motion = vec![0.; count];
     let mut vowel = motion.clone();
     let mut plosive = motion.clone();
+    let mut spread = motion.clone();
+    let mut phrase_start = 0.;
     let mut air = vec![[-95.; 12]; count];
     let mut vo = vec![0.; count];
     for e in &sc.events {
         if matches!(e.kind, MoraKind::Pau | MoraKind::Q) {
             continue;
+        }
+        if e.is_phrase_start {
+            phrase_start = e.a;
         }
         let v = if e.kind == MoraKind::N {
             "n"
@@ -450,7 +476,21 @@ fn resolve(sc: &Score, x: &[f32], zone: usize) -> Option<Vec<Frame>> {
                         -57. - 14. * (g[j] / if v == "i" { 3000. } else { 1600. }).log2().abs()
                 }
             } else if e.kind != MoraKind::N {
-                vowel[i] = 1.
+                vowel[i] = 1.;
+                // Ease into each greeting, relax on rounded vowels, smile
+                // again just before the last vowel trails off.
+                let opening = bell(t - phrase_start, 0.21, 0.16);
+                let closing = if e.is_phrase_end {
+                    bell(e.e - t, 0.085, 0.07)
+                } else {
+                    0.
+                };
+                let lips = match v {
+                    "o" | "u" => 0.48,
+                    "i" => 0.8,
+                    _ => 1.,
+                };
+                spread[i] = lips * (0.70 + 0.38 * opening + 0.40 * closing).min(1.1);
             }
             if e.pal && (b - 0.016..b + 0.024).contains(&t) {
                 form[i] = target("y")
@@ -657,6 +697,7 @@ fn resolve(sc: &Score, x: &[f32], zone: usize) -> Option<Vec<Frame>> {
                 .collect(),
         )
     });
+    let spread = smooth(&spread, 2.2);
     for i in valid {
         let m = &mut rows[i];
         let f = mc_pitch(zone, hz(m) / base);
@@ -675,6 +716,7 @@ fn resolve(sc: &Score, x: &[f32], zone: usize) -> Option<Vec<Frame>> {
             m[40 + j] = q(val(m[40 + j]) + 0.45 * adj[28 + j])
         }
         warmth(m, &h, w[i]);
+        smile(m, &h, spread[i] * w[i], end[i]);
     }
     Some(rows)
 }
@@ -740,6 +782,31 @@ mod tests {
         }
         assert!(mc_pitch(0, 1.) < mc_pitch(1, 1.));
         assert!(mc_pitch(1, 1.) < mc_pitch(2, 1.));
+    }
+    #[test]
+    fn smile_keeps_voicing_body_and_air() {
+        let h = grid::<28>(10800.);
+        let mut m = [q(-36.); 52];
+        set(&mut m, 286.);
+        let plain = m;
+        smile(&mut m, &h, 0., 0.);
+        assert_eq!(m, plain);
+        smile(&mut m, &h, 1., 0.);
+        assert_eq!(m[..4], plain[..4]);
+        assert_eq!(m[32..], plain[32..]);
+        for (j, &u) in h.iter().enumerate() {
+            if u < 950. || u >= 5200. {
+                assert_eq!(m[4 + j], plain[4 + j]);
+            }
+        }
+        let mut tail = plain;
+        smile(&mut tail, &h, 1., 1.);
+        assert!(m[4..32].iter().max() > tail[4..32].iter().max());
+        let mut unvoiced = plain;
+        set(&mut unvoiced, 0.);
+        let before = unvoiced;
+        smile(&mut unvoiced, &h, 1., 0.);
+        assert_eq!(unvoiced, before);
     }
     #[test]
     fn talk_registers() {
