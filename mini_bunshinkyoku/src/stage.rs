@@ -1343,7 +1343,7 @@ impl StageWorld {
             let x = cx - w / 2;
             if cx >= clip.0 && cx < clip.1 { x.clamp(clip.0 + 2, (clip.1 - 2 - w).max(clip.0 + 2)) } else { x }
         };
-        let pc_spec_shown = if mc_cpu_model.is_empty() { CB_PC_SPEC } else { "Gefo4060" };
+        let pc_spec_shown = if mc_cpu_model.is_empty() { CB_PC_SPEC } else { "Geforce4060 8GB" };
         // (who, centre x, model, model x, spec, speed line, extent x0..x1)
         let mut caps: Vec<(Who, i32, &str, i32, &str, Option<String>, i32, i32)> = Vec::new();
         for (who, world_x, model, spec, tok, ttft) in [
