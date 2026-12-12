@@ -432,6 +432,88 @@ fn soften_edges(sc: &Score, rows: &mut [Frame]) {
     }
 }
 
+// R3. Carry a little of the consonant into the vowel in linear power.
+// Normalize each source frame's kernel inside this mora. Silent cells stay
+// closed so the renderer keeps the same noise draw sequence.
+fn carry_air(span: &mut [Frame], lag: f64) {
+    let mix = [0.05, 0.10, 0.20, 0.60, 0.86, 0.95, 0.96, 0.91, 0.50];
+    let mut tail = vec![[0.; 9]; span.len()];
+    for (j, row) in span.iter().enumerate() {
+        let weight = |i: usize| (-0.5 * ((i as f64 - j as f64 - lag) / 1.28).powi(2)).exp();
+        let total: f64 = (0..span.len()).map(weight).sum();
+        let power: [f64; 9] = std::array::from_fn(|k| super::pow(row[43 + k] as f64 * 0.5) - 1.);
+        for (i, dst) in tail.iter_mut().enumerate() {
+            let w = weight(i) / total;
+            for (v, p) in dst.iter_mut().zip(power) {
+                *v += p * w;
+            }
+        }
+    }
+    for (row, delayed) in span.iter_mut().zip(tail) {
+        for ((x, p), w) in row[43..].iter_mut().zip(delayed).zip(mix) {
+            if *x > 0 {
+                let orig = super::pow(*x as f64 * 0.5) - 1.;
+                *x = (20. * (1. + (1. - w) * orig + w * p).log10())
+                    .round_ties_even()
+                    .clamp(1., 255.) as u8;
+            }
+        }
+    }
+}
+
+// Roll off the upper partials at release, then reopen by 50 ms. Compress
+// the hiss according to its own peak, including devoiced syllables.
+fn clear_release(sc: &Score, rows: &mut [Frame]) {
+    // Maximum cuts in dB at the upper ERB knots of each generator.
+    let voice = [
+        0.022, 0.4403, 0.9183, 1.4647, 2.7957, 5.254, 8.036, 9.8489, 11.921, 13.1778, 13.5512,
+        13.9779, 12.1372, 9.888, 6.8083, 3.7865, 2.5795, 1.2,
+    ];
+    let air = [0.7082, 3.8776, 8.001, 11.3705, 11.0149, 6.9414, 3.];
+    let cut = |bins: &mut [u8], gains: &[f64], strength: f64| {
+        for (x, gain) in bins.iter_mut().zip(gains) {
+            if *x > 0 {
+                *x = (*x as f64 - 2. * strength * gain).round_ties_even().max(1.) as u8;
+            }
+        }
+    };
+    for e in &sc.events {
+        let a = (e.a * 100.).round() as usize;
+        let b = (e.c_end * 100.).round() as usize;
+        let end = (e.e * 100.).round() as usize;
+        if e.kind != Cv || a >= b || b >= end {
+            continue;
+        }
+        if !e.devoiced && hz(&rows[b]) > 0. {
+            let lag = if hz(&rows[b - 1]) == 0. { 1.22 } else { 0.45 };
+            carry_air(&mut rows[a..end.min(b + 4)], lag);
+        }
+        for (offset, row) in rows[a..end].iter_mut().enumerate() {
+            // Frame centres in 10 ms ticks relative to the vowel onset.
+            let t = (a + offset) as f64 + 0.5 - b as f64;
+            let attack = interp(
+                &[
+                    0., 0.01875, 0.05625, 0.09375, 0.13125, 0.3175, 0.6525, 0.865, 0.955, 0.85,
+                    0.48, 0.195, 0.065, 0.,
+                ],
+                t + 7.5,
+            );
+            let hiss = if e.devoiced {
+                1.
+            } else if t < 0. {
+                ((t + 12.) / 4.).clamp(0., 1.)
+            } else {
+                interp(&[1., 0.65, 0.], t / 2.)
+            };
+            let peak = val(*row[47..].iter().max().unwrap());
+            let need = ((peak + 68.) / 16.).clamp(0., 1.);
+            let strength = need.max(0.9 * attack.max(0.57 * hiss)) * hiss;
+            cut(&mut row[14..32], &voice, attack);
+            cut(&mut row[45..], &air, strength);
+        }
+    }
+}
+
 // Read only the pitch plan, without synthesizing a guide waveform. Match
 // consonant and vowel spans independently so the mouth stays on Solo time.
 fn inflect(
@@ -554,6 +636,10 @@ pub fn duo_with_masks(
     if rounded {
         soften_edges(&sc, &mut rows);
     }
+    let clear = rounded && !work.join("mac_clear.off").exists();
+    if clear {
+        clear_release(&sc, &mut rows);
+    }
     let mut y = render(&rows, rows.len() * H);
     steady_distance(&rows, &mut y);
     let peak = y.iter().map(|z| z.abs()).fold(0f32, f32::max);
@@ -577,7 +663,9 @@ pub fn duo_with_masks(
     Some(TimedUtterance {
         sr: 24000,
         pcm,
-        voice_route: if rounded {
+        voice_route: if clear {
+            "Mac / Solo+ R3 / KOE1"
+        } else if rounded {
             "Mac / Solo+ R2 / KOE1"
         } else if smile {
             "Mac / Solo+ / KOE1"
@@ -708,6 +796,37 @@ fn wtw(sc: &Score, rows: &mut [Frame], spread: f64, amount: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn clear_release_keeps_pitch_phase_closures_and_sustained_vowels() {
+        for speed in [0.72, 1.15, 1.65] {
+            let sc = score("あしたの、ちゃいろい、そら。まっくです。", Seat::Mac, speed).unwrap();
+            let mut before = rows(&sc, Seat::Mac, 1., 1.).unwrap();
+            mac_smile(&sc, &mut before);
+            soften_edges(&sc, &mut before);
+            let mut after = before.clone();
+            clear_release(&sc, &mut after);
+            let mut changes = [false; 3];
+            for (i, (a, b)) in before.iter().zip(&after).enumerate() {
+                if a == b {
+                    continue;
+                }
+                let t = (i as f64 + 0.5) / 100.;
+                let e = sc.events.iter().find(|e| t >= e.a && t < e.e).unwrap();
+                assert!(e.kind == Cv && e.c_end > e.a);
+                assert!(e.devoiced || t < e.c_end + 0.05);
+                assert_eq!(a[..14], b[..14]);
+                assert_eq!(a[32..43], b[32..43]);
+                for j in 40..52 {
+                    assert_eq!(a[j] == 0, b[j] == 0);
+                }
+                changes[0] |= a[14..32] != b[14..32];
+                changes[1] |= a[43..] != b[43..];
+                changes[2] |= e.devoiced;
+            }
+            assert_eq!(changes, [true; 3]);
+        }
+    }
+
     #[test]
     fn edge_pass_preserves_vowels_outside_releases_and_does_not_mute_bursts() {
         let mut cuts = [false; 2];
