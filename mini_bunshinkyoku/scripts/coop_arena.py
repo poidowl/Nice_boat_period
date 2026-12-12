@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""coop_arena.py: ローカルLLM自律設計＆実戦バトルアリーナ基盤。
+"""coop_arena.py: ローカルLLM自律設計＆実戦バトルアリーナ基盤（Hype Overhaul版）。
 
 コンセプト:
   人間がバトルのルールや技を決め打ちするのではなく、ローカルLLM自身が
@@ -10,13 +10,15 @@
   1. `design` フェーズ（設計＆エンジン実装）:
      - Turn 0: 設計会議（`spec`）— どんな競技・操作API・駆け引き・勝敗条件なら
        コーディングの腕を競えるかをローカルLLM自身が考え、`arena_spec` を書き出す。
+       （Season 2+ では前シーズンの `prev_arena_spec` と実戦結果を踏まえてルール改定会議を開く）
      - Turn 1..design_turns-1: `engine.js` / `visual.js` / `shader.js` をローテーション実装。
-       `engine.js` (`function stepArena(STATE, STAGE, t, dt, thinkP1, thinkP2)`) に
-       自分たちが設計したルール・当たり判定・リソース・勝敗判定を実装する。
+       最小の仮スパーリング骨格を出発点として、`arena_spec` の独自格闘システムへ魔改造する。
+     - 凍結前監査（Engine Lock Audit）: `design_turns` 到達時に `engine.js` がダメージ・勝敗解決を
+       持たない壊れた状態なら、最大2ターンだけ緊急修正ターンを延長してからロックする。
   2. `battle` フェーズ（エンジン凍結＆実戦AIバトル）:
-     - `design_turns` 到達で `engine.js` を凍結（改ざん不可）。
+     - `engine.js` を完全凍結（改ざん不可）。
      - `fighter1.js` (`thinkP1`: 赤コーナー＝Mac) と `fighter2.js` (`thinkP2`: 青コーナー＝PC) を
-       交互にチューニングして、自分たちが設計したシステム上でガチ対戦する。
+       交互にチューニングし、実戦テレメトリ（勝敗・命中・ガード・空振り）を受けて逆転を狙う。
      - 両AIは `STATE` / `STAGE` / `ctx` / 相手AI関数に直接アクセスできない（反則バリデータで拒否）。
 """
 from __future__ import annotations
@@ -27,15 +29,17 @@ import time
 from pathlib import Path
 
 import coop_code as cc
+import coop_split as cs
 
 DEFAULT_DESIGN_TURNS = 10
+MAX_EMERGENCY_ENGINE_TURNS = 2
 SPEC_MAX_LINES = 80
 ENGINE_MAX_LINES = 520
 FIGHTER_MAX_LINES = 240
 VISUAL_MAX_LINES = 1000
 SHADER_MAX_LINES = 220
 
-# ---- 最小スケルトン（ルールや技は人間が決め打ちしない） ------------------------------------------
+# ---- 開幕0秒から殴り合い・火花・KOが回る最小スパーリング骨格（Phase 1で独自システムへ魔改造させる） ----
 
 STARTER_ENGINE = """function stepArena(STATE, STAGE, t, dt, thinkP1, thinkP2) {
   const w = STAGE.W, h = STAGE.H;
@@ -43,62 +47,241 @@ STARTER_ENGINE = """function stepArena(STATE, STAGE, t, dt, thinkP1, thinkP2) {
     STATE.arena = {
       bout: 1,
       roundTime: 0,
+      maxRoundTime: 22,
       winner: 0,
       pause: 0,
-      p1: { x: w * 0.32, y: h * 0.62, vx: 0, vy: 0, hp: 100, maxHp: 100, energy: 100, facing: 1, action: 'idle', timer: 0, wins: 0, hits: 0, blocks: 0, whiffs: 0 },
-      p2: { x: w * 0.68, y: h * 0.62, vx: 0, vy: 0, hp: 100, maxHp: 100, energy: 100, facing: -1, action: 'idle', timer: 0, wins: 0, hits: 0, blocks: 0, whiffs: 0 },
+      lastCallout: 'ROUND 1 - FIGHT!',
+      calloutTimer: 1.4,
+      p1: { x: w * 0.30, y: h * 0.68, vx: 0, vy: 0, hp: 100, maxHp: 100, energy: 100, facing: 1, action: 'idle', timer: 0, cooldown: 0, hitstun: 0, wins: 0, hits: 0, blocks: 0, whiffs: 0 },
+      p2: { x: w * 0.70, y: h * 0.68, vx: 0, vy: 0, hp: 100, maxHp: 100, energy: 100, facing: -1, action: 'idle', timer: 0, cooldown: 0, hitstun: 0, wins: 0, hits: 0, blocks: 0, whiffs: 0 },
       events: []
     };
   }
   const a = STATE.arena;
-  a.roundTime = a.roundTime + dt;
   const p1 = a.p1, p2 = a.p2;
-  const world = { w: w, h: h, roundTime: a.roundTime, bout: a.bout, dist: Math.abs(p2.x - p1.x) };
-  const s1 = { x: p1.x, y: p1.y, hp: p1.hp, maxHp: p1.maxHp, energy: p1.energy, facing: p1.facing, action: p1.action, timer: p1.timer, wins: p1.wins };
-  const s2 = { x: p2.x, y: p2.y, hp: p2.hp, maxHp: p2.maxHp, energy: p2.energy, facing: p2.facing, action: p2.action, timer: p2.timer, wins: p2.wins };
+  a.calloutTimer = Math.max(0, (a.calloutTimer || 0) - dt);
+  if (a.pause > 0) {
+    a.pause = a.pause - dt;
+    if (a.pause <= 0) {
+      a.bout = a.bout + 1;
+      a.roundTime = 0;
+      a.winner = 0;
+      a.pause = 0;
+      a.lastCallout = 'BOUT ' + a.bout + ' - FIGHT!';
+      a.calloutTimer = 1.2;
+      p1.x = w * 0.30; p1.hp = p1.maxHp; p1.energy = 100; p1.action = 'idle'; p1.timer = 0; p1.cooldown = 0; p1.hitstun = 0;
+      p2.x = w * 0.70; p2.hp = p2.maxHp; p2.energy = 100; p2.action = 'idle'; p2.timer = 0; p2.cooldown = 0; p2.hitstun = 0;
+    }
+    return;
+  }
+  a.roundTime = a.roundTime + dt;
+  const dist = Math.abs(p2.x - p1.x);
+  const world = { w: w, h: h, minX: w * 0.12, maxX: w * 0.88, roundTime: a.roundTime, maxRoundTime: a.maxRoundTime, bout: a.bout, dist: dist };
+  const s1 = { x: p1.x, y: p1.y, hp: p1.hp, maxHp: p1.maxHp, energy: p1.energy, facing: p1.facing, action: p1.action, timer: p1.timer, cooldown: p1.cooldown, hitstun: p1.hitstun, wins: p1.wins };
+  const s2 = { x: p2.x, y: p2.y, hp: p2.hp, maxHp: p2.maxHp, energy: p2.energy, facing: p2.facing, action: p2.action, timer: p2.timer, cooldown: p2.cooldown, hitstun: p2.hitstun, wins: p2.wins };
   const c1 = thinkP1(s1, s2, world);
   const c2 = thinkP2(s2, s1, world);
-  const m1 = (c1 && typeof c1.move === 'number') ? Math.max(-1, Math.min(1, c1.move)) : 0;
-  const m2 = (c2 && typeof c2.move === 'number') ? Math.max(-1, Math.min(1, c2.move)) : 0;
-  p1.x = Math.max(w * 0.14, Math.min(w * 0.86, p1.x + m1 * 140 * dt));
-  p2.x = Math.max(w * 0.14, Math.min(w * 0.86, p2.x + m2 * 140 * dt));
   p1.facing = p2.x >= p1.x ? 1 : -1;
   p2.facing = p1.x >= p2.x ? 1 : -1;
-  p1.action = (c1 && typeof c1.action === 'string') ? c1.action : 'idle';
-  p2.action = (c2 && typeof c2.action === 'string') ? c2.action : 'idle';
+  const fighters = [p1, p2];
+  const cmds = [c1, c2];
+  const foes = [p2, p1];
+  for (let i = 0; i < 2; i = i + 1) {
+    const f = fighters[i];
+    const cmd = cmds[i];
+    f.cooldown = Math.max(0, f.cooldown - dt);
+    f.hitstun = Math.max(0, f.hitstun - dt);
+    f.energy = Math.min(100, f.energy + 22 * dt);
+    if (f.hitstun > 0) {
+      f.action = 'hurt';
+    } else if (f.timer > 0) {
+      f.timer = Math.max(0, f.timer - dt);
+      if (f.timer <= 0) { f.action = 'idle'; }
+    } else {
+      const want = (cmd && typeof cmd.action === 'string') ? cmd.action : 'idle';
+      const mv = (cmd && typeof cmd.move === 'number') ? Math.max(-1, Math.min(1, cmd.move)) : 0;
+      if (want === 'strike' && f.cooldown <= 0 && f.energy >= 18) {
+        f.action = 'strike';
+        f.timer = 0.24;
+        f.cooldown = 0.42;
+        f.energy = f.energy - 18;
+        f._resolved = false;
+      } else if (want === 'guard') {
+        f.action = 'guard';
+        f.x = Math.max(world.minX, Math.min(world.maxX, f.x + mv * 70 * dt));
+      } else {
+        f.action = 'idle';
+        f.x = Math.max(world.minX, Math.min(world.maxX, f.x + mv * 165 * dt));
+      }
+    }
+  }
+  const pendingHits = [0, 0];
+  for (let i = 0; i < 2; i = i + 1) {
+    const atk = fighters[i];
+    const def = foes[i];
+    if (atk.action === 'strike' && !atk._resolved && atk.timer <= 0.14) {
+      atk._resolved = true;
+      const gap = Math.abs(def.x - atk.x);
+      if (gap <= 74) {
+        pendingHits[i] = def.action === 'guard' ? 1 : 2;
+      } else {
+        atk.whiffs = (atk.whiffs || 0) + 1;
+      }
+    }
+  }
+  for (let i = 0; i < 2; i = i + 1) {
+    if (pendingHits[i] > 0) {
+      const atk = fighters[i];
+      const def = foes[i];
+      const mx = (atk.x + def.x) * 0.5;
+      if (pendingHits[i] === 1) {
+        def.hp = Math.max(0, def.hp - 4);
+        def.x = Math.max(world.minX, Math.min(world.maxX, def.x + atk.facing * 12));
+        def.blocks = (def.blocks || 0) + 1;
+        a.events.push({ type: 'block', x: mx, y: def.y - 46, side: i + 1 });
+      } else {
+        def.hp = Math.max(0, def.hp - 16);
+        def.hitstun = 0.18;
+        def.timer = 0;
+        def.x = Math.max(world.minX, Math.min(world.maxX, def.x + atk.facing * 20));
+        atk.hits = (atk.hits || 0) + 1;
+        a.events.push({ type: 'hit', x: mx, y: def.y - 48, side: i + 1 });
+      }
+    }
+  }
+  if (p1.hp <= 0 || p2.hp <= 0 || a.roundTime >= a.maxRoundTime) {
+    if (p1.hp === p2.hp) {
+      a.winner = (a.bout % 2 === 1) ? 1 : 2;
+    } else {
+      a.winner = p1.hp > p2.hp ? 1 : 2;
+    }
+    if (a.winner === 1) { p1.wins = p1.wins + 1; a.lastCallout = 'RED (MAC) KO WIN!'; }
+    else { p2.wins = p2.wins + 1; a.lastCallout = 'BLUE (PC) KO WIN!'; }
+    a.calloutTimer = 1.5;
+    a.pause = 1.5;
+    a.events.push({ type: 'ko', x: (p1.x + p2.x) * 0.5, y: p1.y - 52, side: a.winner });
+  }
 }"""
 
 STARTER_FIGHTER1 = """function thinkP1(me, opp, world) {
   const dir = opp.x >= me.x ? 1 : -1;
-  return { move: world.dist > 90 ? dir : 0, action: 'idle' };
+  if (world.dist > 70) {
+    return { move: dir, action: 'idle' };
+  }
+  if (opp.action === 'strike' && Math.sin(world.roundTime * 5.3) > 0.15) {
+    return { move: -dir, action: 'guard' };
+  }
+  if (me.energy >= 20 && me.cooldown <= 0) {
+    return { move: dir, action: 'strike' };
+  }
+  return { move: -dir, action: 'guard' };
 }"""
 
 STARTER_FIGHTER2 = """function thinkP2(me, opp, world) {
   const dir = opp.x >= me.x ? 1 : -1;
-  return { move: world.dist > 90 ? dir : 0, action: 'idle' };
+  if (world.dist > 70) {
+    return { move: dir, action: 'idle' };
+  }
+  if (opp.action === 'strike' && Math.cos(world.roundTime * 4.7) > 0.2) {
+    return { move: -dir, action: 'guard' };
+  }
+  if (me.energy >= 20 && me.cooldown <= 0) {
+    return { move: dir, action: 'strike' };
+  }
+  return { move: -dir, action: 'idle' };
 }"""
 
-STARTER_VISUAL = """function renderVisual(STATE, ctx, STAGE, t, dt) {
+STARTER_VISUAL = """const _arenaSparks = [];
+function _drawFighterBody(ctx, STAGE, f, mainCol, beltCol, t) {
+  const dir = f.facing >= 0 ? 1 : -1;
+  const act = f.action || 'idle';
+  const bob = act === 'idle' ? Math.sin(t * 7 + (dir > 0 ? 0 : 1.7)) * 2.5 : 0;
+  const strikeP = act === 'strike' ? Math.sin(Math.min(1, (0.25 - (f.timer || 0)) * 5.2) * Math.PI) : 0;
+  const lean = act === 'hurt' ? -dir * 0.28 : (act === 'strike' ? dir * 0.18 : 0);
+  ctx.save();
+  ctx.translate(f.x, f.y + bob);
+  ctx.rotate(lean);
+  ctx.fillStyle = STAGE.rgba(0x000000, 0.42);
+  ctx.beginPath(); ctx.ellipse(0, 5, 22, 6, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = STAGE.hex(mainCol);
+  ctx.lineWidth = 6;
+  ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.moveTo(-dir * 5, -24); ctx.lineTo(-dir * 13, 0); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(dir * 5, -24); ctx.lineTo(dir * (12 + strikeP * 10), 0); ctx.stroke();
+  ctx.fillStyle = STAGE.hex(act === 'hurt' ? 0xffb4a2 : mainCol);
+  ctx.beginPath(); ctx.ellipse(0, -42, 13, 20, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = STAGE.hex(beltCol);
+  ctx.fillRect(-13, -30, 26, 5);
+  ctx.fillStyle = STAGE.hex(0xf4c7a1);
+  ctx.beginPath(); ctx.arc(0, -69, 10, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = STAGE.hex(beltCol);
+  ctx.fillRect(-10, -75, 20, 4);
+  const reach = 16 + strikeP * 32;
+  ctx.strokeStyle = STAGE.hex(0xf4c7a1);
+  ctx.lineWidth = 5;
+  ctx.beginPath(); ctx.moveTo(dir * 4, -50); ctx.lineTo(dir * reach, -48 - strikeP * 4); ctx.stroke();
+  ctx.fillStyle = STAGE.hex(beltCol);
+  ctx.beginPath(); ctx.arc(dir * reach, -48 - strikeP * 4, act === 'strike' ? 6.5 : 4.5, 0, Math.PI * 2); ctx.fill();
+  if (act === 'guard') {
+    ctx.strokeStyle = STAGE.rgba(0x72efdd, 0.8);
+    ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.arc(dir * 12, -45, 19, -1.2, 1.2, dir < 0); ctx.stroke();
+  }
+  ctx.restore();
+}
+function renderVisual(STATE, ctx, STAGE, t, dt) {
   const w = STAGE.W, h = STAGE.H;
   const a = STATE.arena;
-  if (!a) return;
-  ctx.fillStyle = STAGE.rgba(0x0b0f1c, 0.92);
+  if (!a || !a.p1 || !a.p2) return;
+  ctx.fillStyle = STAGE.hex(0x0c111d);
   ctx.fillRect(0, 0, w, h);
-  ctx.strokeStyle = STAGE.rgba(0x3a4a6e, 0.7);
+  ctx.fillStyle = STAGE.hex(0x151d30);
+  ctx.fillRect(0, h * 0.68, w, h * 0.32);
+  ctx.strokeStyle = STAGE.rgba(0x4a628a, 0.75);
   ctx.lineWidth = 2;
-  ctx.beginPath();
-  ctx.moveTo(w * 0.1, h * 0.68);
-  ctx.lineTo(w * 0.9, h * 0.68);
-  ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(w * 0.08, h * 0.68); ctx.lineTo(w * 0.92, h * 0.68); ctx.stroke();
+  const evs = a.events || [];
+  for (let i = 0; i < evs.length; i = i + 1) {
+    const ev = evs[i];
+    const cnt = ev.type === 'ko' ? 16 : 7;
+    const col = ev.type === 'block' ? 0x72efdd : 0xffd166;
+    for (let k = 0; k < cnt; k = k + 1) {
+      if (_arenaSparks.length < 140) {
+        const ang = (Math.PI * 2 * k) / cnt + t;
+        const spd = ev.type === 'ko' ? 170 : 110;
+        _arenaSparks.push({ x: ev.x, y: ev.y, vx: Math.cos(ang) * spd, vy: Math.sin(ang) * spd - 35, col: col, life: 0.32 });
+      }
+    }
+  }
+  a.events = [];
+  _drawFighterBody(ctx, STAGE, a.p1, 0xe63946, 0xffbe0b, t);
+  _drawFighterBody(ctx, STAGE, a.p2, 0x3a86ff, 0x72efdd, t);
+  for (let i = _arenaSparks.length - 1; i >= 0; i = i - 1) {
+    const sp = _arenaSparks[i];
+    sp.x = sp.x + sp.vx * dt;
+    sp.y = sp.y + sp.vy * dt;
+    sp.life = sp.life - dt;
+    if (sp.life <= 0) {
+      _arenaSparks.splice(i, 1);
+    } else {
+      ctx.fillStyle = STAGE.rgba(sp.col, Math.min(1, sp.life * 3));
+      ctx.beginPath(); ctx.arc(sp.x, sp.y, 3.2, 0, Math.PI * 2); ctx.fill();
+    }
+  }
   const p1 = a.p1, p2 = a.p2;
-  ctx.fillStyle = STAGE.hex(0xe84855);
-  ctx.beginPath(); ctx.arc(p1.x, p1.y, 18, 0, Math.PI * 2); ctx.fill();
-  ctx.fillStyle = STAGE.hex(0x3b82f6);
-  ctx.beginPath(); ctx.arc(p2.x, p2.y, 18, 0, Math.PI * 2); ctx.fill();
-  ctx.fillStyle = STAGE.hex(0xe84855);
-  ctx.fillRect(w * 0.08, 22, (w * 0.34) * Math.max(0, p1.hp / Math.max(1, p1.maxHp)), 14);
-  ctx.fillStyle = STAGE.hex(0x3b82f6);
-  ctx.fillRect(w * 0.58, 22, (w * 0.34) * Math.max(0, p2.hp / Math.max(1, p2.maxHp)), 14);
+  const bw = w * 0.35;
+  ctx.fillStyle = STAGE.rgba(0x060911, 0.85);
+  ctx.fillRect(w * 0.06, 18, bw, 13);
+  ctx.fillRect(w * 0.59, 18, bw, 13);
+  ctx.fillStyle = STAGE.hex(0xe63946);
+  ctx.fillRect(w * 0.06, 18, bw * Math.max(0, p1.hp / Math.max(1, p1.maxHp || 100)), 13);
+  const p2w = bw * Math.max(0, p2.hp / Math.max(1, p2.maxHp || 100));
+  ctx.fillStyle = STAGE.hex(0x3a86ff);
+  ctx.fillRect(w * 0.59 + (bw - p2w), 18, p2w, 13);
+  ctx.fillStyle = STAGE.hex(0xffbe0b);
+  ctx.fillRect(w * 0.06, 34, bw * Math.max(0, Math.min(1, (p1.energy || 0) / 100)), 4);
+  ctx.fillStyle = STAGE.hex(0x72efdd);
+  ctx.fillRect(w * 0.59, 34, bw * Math.max(0, Math.min(1, (p2.energy || 0) / 100)), 4);
 }"""
 
 STARTER_SHADER = """STAGE.shader(
@@ -122,33 +305,33 @@ STARTER_SHADER = """STAGE.shader(
 # ---- フェーズ別ヒント（tiny reviewer や fallback 用） -------------------------------------------
 
 DESIGN_ENGINE_HINTS = [
-    "implement the core combat / competition rules from your spec in stepArena(): legal actions, costs, cooldowns, hit/score resolution, and fair win/reset conditions",
-    "enforce strict fairness in stepArena(): validate commands returned by thinkP1 and thinkP2, clamp speeds/ranges, and prevent infinite stalling or zero-risk loops",
-    "add strategic depth from your spec: rock-paper-scissors counters, positioning/spacing rewards, resource regeneration trade-offs, and clear STATE.arena.events for visual feedback",
-    "polish round flow and telemetry in stepArena(): track hits, blocks, whiffs, wins, streak, and smooth bout reset after KO or timeout",
+    "transform stepArena() beyond the basic 1-strike sparring seed into YOUR full spec: implement your custom moveset (e.g. light/heavy/guard-break/dodge/parry/special), distinct startup/recovery frames, and counter-hit multipliers!",
+    "add high-stakes ring drama in stepArena(): corner pressure / ring-out danger, combo scaling or momentum meter, anti-stall penalty, and crisp STATE.arena.lastCallout strings on big counters & KOs!",
+    "deepen tactical trade-offs in stepArena(): rock-paper-scissors move interactions, whiff recovery punishment windows, and rich snapshot fields in (me, opp, world) so smart fighter AIs can out-think dumb ones!",
+    "harden fairness & bout telemetry in stepArena(): resolve P1/P2 symmetrically without player-1 update bias, track hits/blocks/whiffs/wins/streak, and reset bouts cleanly after KO!",
 ]
 
 DESIGN_VISUAL_HINTS = [
-    "render the arena rules clearly in renderVisual(): fighters with distinct silhouettes/poses per action, attack/effect arcs, projectiles or zones if your engine uses them, and readable HP/resource HUD",
-    "visualize combat feedback from STATE.arena.events: hit sparks, guard flashes, counter callouts, round banner, and win tallies so viewers immediately understand who is winning and why",
-    "add atmospheric arena stage details (floor perspective, corner markings, corner lights) without any constant center glow",
+    "upgrade renderVisual() to showcase EVERY custom move in engine.js: distinct martial poses, kicking/grappling/special weapon or aura arcs, hitstop shake, and dynamic impact particles!",
+    "make the broadcast hype & readable in renderVisual(): bold corner score pips, combo/counter callout banners, stamina/super-meter bars, and dramatic KO slow-mo flash!",
+    "build a striking martial-arts stage in renderVisual() (ropes/ring/dojo pillars, floor perspective, cheering crowd silhouettes) while keeping the center dark & crisp with zero constant center glow!",
 ]
 
 DESIGN_SHADER_HINTS = [
-    "upgrade shader.js with subtle moody arena lighting and uPulse-driven impact shockwaves (keep center dark during idle; never draw a constant central spotlight)",
-    "add crisp rim/scanline atmosphere and corner-color mood tints in shader.js while keeping center luminance clean",
+    "upgrade shader.js with punchy uPulse impact distortion / chromatic shockwave on heavy hits while keeping idle center clean and dark (never add a constant center spotlight or orange washout)",
+    "add subtle corner-tinted arena rim atmosphere and crisp contrast grading in shader.js without washing out fighter silhouettes",
 ]
 
 BATTLE_FIGHTER1_HINTS = [
-    "study your frozen engine.js rules and upgrade thinkP1() with real tactics: spacing control, resource management, punishing opponent recovery/whiffs, and adapting when ahead or behind",
-    "sharpen thinkP1() decision-making: read opponent's current action/timer/energy/position from opp & world, exploit counter-windows, and avoid predictable single-move loops",
-    "evolve thinkP1() into a clutch competitor: add range-band logic, defensive escapes under low HP/energy, and high-value finishers when opponent is vulnerable",
+    "inspect the LOCKED engine.js frame/range/cost numbers and upgrade thinkP1() with genuine fighting-game IQ: whiff-punish opponent recovery, manage energy/meter, and mix up attacks to break guards!",
+    "make Red Corner thinkP1() adaptive: read opp.action, opp.timer, opp.hp, and arena corner distance to escape corner traps, bait predictable swings, and land high-damage counters!",
+    "turn thinkP1() into a clutch finisher: switch gears between patient spacing when ahead on HP and aggressive guard-break/special pressure when trailing on wins!",
 ]
 
 BATTLE_FIGHTER2_HINTS = [
-    "study your frozen engine.js rules and upgrade thinkP2() with a distinct counter-strategy: baiting, punish timing, spacing traps, and efficient energy economy",
-    "sharpen thinkP2() reactivity: read opp.action, opp.timer, opp.energy, and arena bounds to avoid corner traps and punish overextensions",
-    "evolve thinkP2() into a clutch competitor: mix pressure with defense, track roundTime for timeout leads, and punish predictable approaches",
+    "inspect the LOCKED engine.js frame/range/cost numbers and upgrade thinkP2() with a sharp counter-style: bait Red's favorite attack, slip/guard the active frames, and punish recovery!",
+    "make Blue Corner thinkP2() control the ring: push Red toward minX/maxX corners, conserve energy for burst combos, and punish whiffs ruthlessly!",
+    "turn thinkP2() into a clutch tactician: track roundTime, HP lead, and opp.cooldown/hitstun to chain follow-ups and steal close rounds!",
 ]
 
 # ---- 禁止トークン（ファイターAIのチート防止） ---------------------------------------------------
@@ -167,9 +350,29 @@ _FORBIDDEN_FIGHTER_TOKENS = (
     "_safeP2",
 )
 
+_LINE_NO_PREFIX_RE = re.compile(r"^\s*\d{1,4}\s*\|\s?")
+
+
+def sanitize_edit_lines(lines: list[str]) -> list[str]:
+    return strip_accidental_line_numbers(lines)
+
+
+def strip_accidental_line_numbers(lines: list[str]) -> list[str]:
+    """LLM が `  12| const x = 1;` のように行番号プレフィックスごと出力してしまった場合に剥がす。"""
+    out: list[str] = []
+    for ln in lines or []:
+        s = ln.lstrip()
+        if s.startswith("@@"):
+            out.append(ln)
+        elif _LINE_NO_PREFIX_RE.match(ln):
+            out.append(_LINE_NO_PREFIX_RE.sub("", ln, count=1))
+        else:
+            out.append(ln)
+    return out
+
 
 def design_turns_for_piece(piece: dict) -> int:
-    """設計フェーズのターン数を返す（デフォルト 10）。"""
+    """設計フェーズの基本ターン数を返す（デフォルト 10）。"""
     raw = piece.get("design_turns")
     try:
         n = int(raw)
@@ -180,36 +383,71 @@ def design_turns_for_piece(piece: dict) -> int:
     return DEFAULT_DESIGN_TURNS
 
 
-def arena_phase_for_turn(piece: dict, turn_idx: int | None = None) -> str:
-    """現在のターン番号から 'design' / 'battle' を判定する。"""
+def engine_is_battle_ready(engine_code: str, live_stats: dict | None = None) -> bool:
+    """凍結前監査: engine.js がダメージ解決と勝敗カウントを備え、0-0完全硬直に陥っていないか判定する。"""
+    src = cc.strip_comments(engine_code or "")
+    if not src.strip():
+        return False
+    has_hp_change = bool(re.search(r"\.hp\s*(?:=|-=|\+=)", src))
+    has_win_count = bool(re.search(r"\.wins\s*(?:=|\+=|\+\+)", src) or "winner" in src)
+    if not (has_hp_change and has_win_count):
+        return False
+    if isinstance(live_stats, dict) and live_stats:
+        w1 = int(live_stats.get("p1Wins") or 0)
+        w2 = int(live_stats.get("p2Wins") or 0)
+        rt = float(live_stats.get("roundTime") or 0.0)
+        hp1 = float(live_stats.get("p1Hp") or 100.0)
+        hp2 = float(live_stats.get("p2Hp") or 100.0)
+        # 25秒以上経過して勝敗0-0かつ両者HP無傷(100/100)なら当たり判定が壊れている
+        if (w1 + w2) == 0 and rt >= 25.0 and hp1 >= 99.5 and hp2 >= 99.5:
+            return False
+    return True
+
+
+def arena_phase_for_turn(piece: dict, turn_idx: int | None = None, live_stats: dict | None = None) -> str:
+    """現在のターン番号（および凍結前監査）から 'design' / 'battle' を判定する。"""
     t = int(piece.get("turn") or 0) if turn_idx is None else int(turn_idx)
     dt = design_turns_for_piece(piece)
     if t < dt:
         return "design"
+    # 既に battle 突入済みなら後戻りしない（凍結保証）
+    if piece.get("arena_phase") == "battle":
+        return "battle"
+    # design_turns 到達時点でもエンジンが壊れて決着不能なら最大2ターンだけ緊急延長
+    if t < dt + MAX_EMERGENCY_ENGINE_TURNS:
+        eng = piece.get("engine_code") or STARTER_ENGINE
+        if not engine_is_battle_ready(eng, live_stats=live_stats):
+            return "design"
     return "battle"
 
 
-def target_module_for_turn(piece: dict, turn_idx: int | None = None) -> tuple[str, str]:
+def target_module_for_turn(
+    piece: dict,
+    turn_idx: int | None = None,
+    live_stats: dict | None = None,
+) -> tuple[str, str]:
     """現在の (phase, target) を返す。
 
     design フェーズ:
       - arena_spec が空なら必ず ('design', 'spec')（まず自分たちでルール設計！）
-      - 以降は engine -> visual -> engine -> shader -> engine -> visual ... のサイクル
-    battle フェーズ（engine.js は凍結！）:
+      - 基本期間内は engine -> visual -> engine -> shader のサイクル
+      - 凍結前監査で延長された緊急ターンは必ず ('design', 'engine')
+    battle フェーズ（engine.js は完全凍結！）:
       - fighter1 -> fighter2 -> fighter1 -> fighter2 -> visual の5ターン周期
-        （基本は赤vs青のガチAI対決、5ターンに1回だけ演出強化）
     """
     t = int(piece.get("turn") or 0) if turn_idx is None else int(turn_idx)
-    phase = arena_phase_for_turn(piece, t)
+    dt = design_turns_for_piece(piece)
+    phase = arena_phase_for_turn(piece, t, live_stats=live_stats)
     if phase == "design":
         if not (piece.get("arena_spec") or "").strip():
             return "design", "spec"
+        if t >= dt:
+            return "design", "engine"
         cycle = ("engine", "visual", "engine", "shader")
-        # Turn 0 が spec だったので (t - 1) 基準で engine から始める
         idx = max(0, t - 1) % len(cycle)
         return "design", cycle[idx]
-    dt = design_turns_for_piece(piece)
-    b_idx = max(0, t - dt) % 5
+    lock_t = int(piece.get("engine_locked_turn") if piece.get("engine_locked_turn") is not None else dt)
+    b_idx = max(0, t - lock_t) % 5
     battle_cycle = ("fighter1", "fighter2", "fighter1", "fighter2", "visual")
     return "battle", battle_cycle[b_idx]
 
@@ -221,7 +459,7 @@ def bundle_arena(
     visual_code: str,
     shader_code: str = "",
 ) -> str:
-    """5モジュールを 1 本の安全な coop_module.js (STAGE.canvas2d + return function update) にバンドルする。"""
+    """5モジュールを 1 本の安全な coop_module.js にバンドルする（自動衝撃波 pulse ＋ 放送用スコアティッカー付き）。"""
     eng = (engine_code or STARTER_ENGINE).strip()
     f1 = (fighter1_code or STARTER_FIGHTER1).strip()
     f2 = (fighter2_code or STARTER_FIGHTER2).strip()
@@ -234,6 +472,10 @@ def bundle_arena(
         "const H = STAGE.H;\n"
         "const STATE = {};\n"
         "let _lastTelemT = -99;\n"
+        "let _prevHp1 = 100;\n"
+        "let _prevHp2 = 100;\n"
+        "let _prevBout = 1;\n"
+        "let _prevWinner = 0;\n"
         "// === SHADER MODULE (shader.js) ===\n"
         + shd
         + "\n\n// === RED CORNER AI (fighter1.js) ===\n"
@@ -244,7 +486,7 @@ def bundle_arena(
         + eng
         + "\n\n// === VISUAL MODULE (visual.js) ===\n"
         + vis
-        + "\n\n// === ARENA RUNNER ===\n"
+        + "\n\n// === ARENA RUNNER & BROADCAST OVERLAY ===\n"
         + "function _safeP1(me, opp, world) {\n"
         + "  const r = thinkP1(me, opp, world);\n"
         + "  return r && typeof r === 'object' ? r : { move: 0, action: 'idle' };\n"
@@ -253,33 +495,88 @@ def bundle_arena(
         + "  const r = thinkP2(me, opp, world);\n"
         + "  return r && typeof r === 'object' ? r : { move: 0, action: 'idle' };\n"
         + "}\n"
+        + "function _drawArenaOverlay(a, ctx, STAGE) {\n"
+        + "  if (!a || !a.p1 || !a.p2 || a.hideOverlay) return;\n"
+        + "  const w = STAGE.W, h = STAGE.H;\n"
+        + "  const w1 = Math.min(8, +(a.p1.wins || 0)), w2 = Math.min(8, +(a.p2.wins || 0));\n"
+        + "  const maxT = Math.max(1, +(a.maxRoundTime || 22));\n"
+        + "  const remRatio = Math.max(0, Math.min(1, 1 - (+(a.roundTime || 0) / maxT)));\n"
+        + "  ctx.save();\n"
+        + "  ctx.globalCompositeOperation = 'source-over';\n"
+        + "  ctx.fillStyle = STAGE.rgba(0x070a14, 0.85);\n"
+        + "  ctx.fillRect(w * 0.44, 14, w * 0.12, 22);\n"
+        + "  ctx.strokeStyle = STAGE.rgba(0x90a8d4, 0.6);\n"
+        + "  ctx.lineWidth = 1.5;\n"
+        + "  ctx.strokeRect(w * 0.44, 14, w * 0.12, 22);\n"
+        + "  ctx.fillStyle = STAGE.hex(remRatio < 0.25 ? 0xff6b6b : 0xfbbf24);\n"
+        + "  ctx.fillRect(w * 0.44 + 3, 21, (w * 0.12 - 6) * remRatio, 8);\n"
+        + "  for (let i = 0; i < w1; i = i + 1) {\n"
+        + "    ctx.fillStyle = STAGE.hex(0xffbe0b);\n"
+        + "    ctx.beginPath(); ctx.arc(w * 0.06 + 7 + i * 14, 46, 4.5, 0, Math.PI * 2); ctx.fill();\n"
+        + "  }\n"
+        + "  for (let i = 0; i < w2; i = i + 1) {\n"
+        + "    ctx.fillStyle = STAGE.hex(0x72efdd);\n"
+        + "    ctx.beginPath(); ctx.arc(w * 0.94 - 7 - i * 14, 46, 4.5, 0, Math.PI * 2); ctx.fill();\n"
+        + "  }\n"
+        + "  if (+(a.winner || 0) > 0) {\n"
+        + "    const winCol = +(a.winner) === 1 ? 0xe63946 : 0x3a86ff;\n"
+        + "    ctx.strokeStyle = STAGE.rgba(winCol, 0.85);\n"
+        + "    ctx.lineWidth = 5;\n"
+        + "    ctx.strokeRect(4, 4, w - 8, h - 8);\n"
+        + "  }\n"
+        + "  ctx.restore();\n"
+        + "}\n"
         + "return function update(t, dt) {\n"
         + "  const stepDt = Math.min(0.05, Math.max(0.001, dt > 0 ? dt : 0.016));\n"
         + "  stepArena(STATE, STAGE, t, stepDt, _safeP1, _safeP2);\n"
+        + "  if (STAGE.glow) { STAGE.glow(false); }\n"
         + "  renderVisual(STATE, ctx, STAGE, t, stepDt);\n"
+        + "  if (STAGE.glow) { STAGE.glow(false); }\n"
         + "  const a = STATE.arena;\n"
-        + "  if (a && a.p1 && a.p2 && STAGE.telemetry && (t - _lastTelemT >= 0.5 || _lastTelemT < 0)) {\n"
-        + "    _lastTelemT = t;\n"
+        + "  if (a && a.p1 && a.p2) {\n"
         + "    const p1 = a.p1, p2 = a.p2;\n"
-        + "    STAGE.telemetry({\n"
-        + "      bout: +(a.bout || 1),\n"
-        + "      roundTime: +(a.roundTime || 0),\n"
-        + "      winner: +(a.winner || 0),\n"
-        + "      p1Wins: +(p1.wins || 0),\n"
-        + "      p2Wins: +(p2.wins || 0),\n"
-        + "      p1Hp: +(p1.hp || 0),\n"
-        + "      p2Hp: +(p2.hp || 0),\n"
-        + "      p1Energy: +(p1.energy || 0),\n"
-        + "      p2Energy: +(p2.energy || 0),\n"
-        + "      p1Hits: +(p1.hits || 0),\n"
-        + "      p2Hits: +(p2.hits || 0),\n"
-        + "      p1Blocks: +(p1.blocks || 0),\n"
-        + "      p2Blocks: +(p2.blocks || 0),\n"
-        + "      p1Whiffs: +(p1.whiffs || 0),\n"
-        + "      p2Whiffs: +(p2.whiffs || 0),\n"
-        + "      p1Action: '' + (p1.action || 'idle'),\n"
-        + "      p2Action: '' + (p2.action || 'idle')\n"
-        + "    });\n"
+        + "    const curBout = +(a.bout || 1);\n"
+        + "    const curWin = +(a.winner || 0);\n"
+        + "    if (curBout !== _prevBout) {\n"
+        + "      _prevBout = curBout;\n"
+        + "      _prevHp1 = +(p1.hp || 100);\n"
+        + "      _prevHp2 = +(p2.hp || 100);\n"
+        + "    }\n"
+        + "    const d1 = _prevHp1 - +(p1.hp || 0);\n"
+        + "    const d2 = _prevHp2 - +(p2.hp || 0);\n"
+        + "    if (STAGE.pulse && (curWin > 0 && curWin !== _prevWinner)) {\n"
+        + "      STAGE.pulse((+(p1.x || W * 0.5) + +(p2.x || W * 0.5)) * 0.5, +(p1.y || H * 0.6) - 40, 1.25);\n"
+        + "    } else if (STAGE.pulse && (d1 >= 8 || d2 >= 8)) {\n"
+        + "      const hx = d1 >= d2 ? +(p1.x || W * 0.4) : +(p2.x || W * 0.6);\n"
+        + "      STAGE.pulse(hx, +(p1.y || H * 0.6) - 42, Math.min(1.1, (Math.max(d1, d2)) / 18));\n"
+        + "    }\n"
+        + "    _prevHp1 = +(p1.hp || 0);\n"
+        + "    _prevHp2 = +(p2.hp || 0);\n"
+        + "    const winChanged = curWin !== _prevWinner;\n"
+        + "    _prevWinner = curWin;\n"
+        + "    _drawArenaOverlay(a, ctx, STAGE);\n"
+        + "    if (STAGE.telemetry && (winChanged || t - _lastTelemT >= 0.5 || _lastTelemT < 0)) {\n"
+        + "      _lastTelemT = t;\n"
+        + "      STAGE.telemetry({\n"
+        + "        bout: curBout,\n"
+        + "        roundTime: +(a.roundTime || 0),\n"
+        + "        winner: curWin,\n"
+        + "        p1Wins: +(p1.wins || 0),\n"
+        + "        p2Wins: +(p2.wins || 0),\n"
+        + "        p1Hp: +(p1.hp || 0),\n"
+        + "        p2Hp: +(p2.hp || 0),\n"
+        + "        p1Energy: +(p1.energy || 0),\n"
+        + "        p2Energy: +(p2.energy || 0),\n"
+        + "        p1Hits: +(p1.hits || 0),\n"
+        + "        p2Hits: +(p2.hits || 0),\n"
+        + "        p1Blocks: +(p1.blocks || 0),\n"
+        + "        p2Blocks: +(p2.blocks || 0),\n"
+        + "        p1Whiffs: +(p1.whiffs || 0),\n"
+        + "        p2Whiffs: +(p2.whiffs || 0),\n"
+        + "        p1Action: '' + (p1.action || 'idle'),\n"
+        + "        p2Action: '' + (p2.action || 'idle')\n"
+        + "      });\n"
+        + "    }\n"
         + "  }\n"
         + "};\n"
     )
@@ -313,7 +610,6 @@ def _balanced_braces(src: str) -> bool:
 def clean_spec_text(raw: str) -> str:
     """設計会議ターンで LLM が出力した設計メモを整形・サニタイズする。"""
     text = (raw or "").strip()
-    # コードフェンスがあれば剥がす
     if text.startswith("```"):
         lines = text.splitlines()
         if len(lines) >= 2 and lines[-1].strip().startswith("```"):
@@ -330,6 +626,30 @@ def clean_spec_text(raw: str) -> str:
         if len(out_lines) >= SPEC_MAX_LINES:
             break
     return "\n".join(out_lines).strip()
+
+
+def summarize_spec_one_line(spec_text: str, max_chars: int = 125) -> str:
+    """漫才・司会向けに arena_spec の要点を1行に圧縮する。"""
+    s = (spec_text or "").strip()
+    if not s:
+        return ""
+    picked: list[str] = []
+    for ln in s.splitlines():
+        clean = re.sub(r"^[#*\-\d.)\s]+", "", ln.strip())
+        if not clean:
+            continue
+        if re.match(r"^(GAME CONCEPT|PLAYER API|FAIRNESS|WIN CONDITION)\b", clean, re.I):
+            after = clean.split(":", 1)[1].strip() if ":" in clean else ""
+            if after:
+                picked.append(after)
+            continue
+        picked.append(clean)
+        if len(" / ".join(picked)) >= max_chars:
+            break
+    joined = " / ".join(picked).strip()
+    if len(joined) > max_chars:
+        return joined[: max_chars - 3].rstrip() + "..."
+    return joined
 
 
 def validate_spec(spec_text: str) -> tuple[bool, str]:
@@ -363,7 +683,7 @@ def validate_arena_edit(
             return False, "", "missing_stepArena"
         if not re.search(r"\bthinkP1\s*\(", src) or not re.search(r"\bthinkP2\s*\(", src):
             return False, "", "engine_must_call_both_fighters"
-        if "STAGE.onFrame" in src or "STAGE.shader" in src:
+        if "STAGE.onFrame" in src or "STAGE.shader" in src or "return function update" in src:
             return False, "", "engine_must_not_call_onFrame_or_shader"
         if re.search(r"\bfunction\s+(renderVisual|thinkP1|thinkP2)\b", src):
             return False, "", "engine_must_not_define_other_modules"
@@ -396,10 +716,12 @@ def validate_arena_edit(
             return False, "", f"visual_too_long({nlines}>{VISUAL_MAX_LINES})"
         if not re.search(r"\bfunction\s+renderVisual\s*\(", src):
             return False, "", "missing_renderVisual"
-        if "STAGE.onFrame" in src or "STAGE.shader" in src:
+        if "STAGE.onFrame" in src or "STAGE.shader" in src or "return function update" in src:
             return False, "", "visual_must_not_call_onFrame_or_shader"
         if re.search(r"\bfunction\s+(stepArena|thinkP1|thinkP2)\b", src):
             return False, "", "visual_must_not_define_engine_or_fighters"
+        if cs.has_unclosed_canvas_glow(src):
+            return False, "", "unclosed_STAGE_glow_must_reset_glow_false"
         if not _balanced_braces(src):
             return False, "", "unbalanced_braces_in_visual"
         eng, f1, f2, vis, shd = engine_code, fighter1_code, fighter2_code, src, shader_code
@@ -413,6 +735,8 @@ def validate_arena_edit(
             return False, "", "missing_uTex_in_shader"
         if "STAGE.onFrame" in src or re.search(r"\bfunction\s+(stepArena|renderVisual|thinkP1|thinkP2)\b", src):
             return False, "", "shader_must_not_define_other_modules"
+        if cs.has_constant_center_glow_shader(src):
+            return False, "", "constant_center_glow_forbidden_gate_with_uPulse"
         if not _balanced_braces(src):
             return False, "", "unbalanced_braces_in_shader"
         eng, f1, f2, vis, shd = engine_code, fighter1_code, fighter2_code, visual_code, src
@@ -430,43 +754,139 @@ def validate_arena_edit(
     return True, chk.body, ""
 
 
-# ---- プロンプト生成 ------------------------------------------------------------------------------
+# ---- プロンプト生成（行番号付き・アリーナの熱量＆駆け引き特化） ---------------------------------
 
 def spec_design_system(coder_name: str, rev_name: str) -> str:
     """Phase 1 Turn 0（設計会議）用の system プロンプト。"""
     return (
-        f"You are {coder_name}, collaborating with {rev_name} on a live-streamed AI Coding Battle Arena.\n"
-        "You are designing a competitive game system FROM SCRATCH where two coding players (AI functions `thinkP1` and `thinkP2`) "
-        "will genuinely test their programming and strategic skill against each other.\n"
-        "Output ONLY a concise, concrete Markdown design specification (20-45 lines, English or mixed EN/JP) with these sections:\n"
-        "1. GAME CONCEPT & SKILL EXPRESSION: How does a smarter coder beat a weaker coder? (spacing, prediction, resource economy, counters, etc.)\n"
+        f"You are {coder_name}, co-designing a hype live-streamed AI Martial-Arts Coding Battle Arena with {rev_name}.\n"
+        "You two are inventing the combat sport FROM SCRATCH, building the referee engine `stepArena`, LOCKING the rules, "
+        "and then battling each other Red Corner (Mac `thinkP1`) vs Blue Corner (PC `thinkP2`) live in front of viewers!\n"
+        "Output ONLY a concrete, hype Markdown design specification (20-45 lines) with these 4 sections:\n"
+        "1. GAME CONCEPT & HYPE HOOK: What makes this martial-arts duel thrilling to watch AND a true test of AI coding skill? "
+        "(e.g. rock-paper-scissors strikes/throws/parries, spacing sweet-spots, overdrive meter, corner ring-out danger, counter-hit stun!)\n"
         "2. PLAYER API CONTRACT:\n"
         "   - Exact read-only inputs passed to `thinkP1(me, opp, world)` and `thinkP2(me, opp, world)`\n"
-        "   - Exact legal command object returned `{ move, action, ... }` and list of all legal actions with costs/startup/range/effects\n"
-        "3. FAIRNESS & ANTI-EXPLOIT RULES: How the referee engine `stepArena` prevents stalling, infinite loops, or cheating\n"
-        "4. WIN CONDITION & VISUAL TELEMETRY: How rounds end (KO / score / timeout), how wins are tallied, and what `STATE.arena` stores for `renderVisual`.\n"
-        "No greetings, no code fences, no meta chatter. Be concrete so you can implement this exact spec in `engine.js` next turn."
+        "   - Exact legal command object `{ move, action }` and table of 4-6 legal actions (startup/active/recovery, range, damage, energy cost, special property)\n"
+        "3. FAIRNESS & ANTI-STALL RULES: How `stepArena` prevents infinite kiting/turtling and guarantees decisive KOs\n"
+        "4. VISUAL TELEMETRY: What `STATE.arena` & `STATE.arena.events` expose (`lastCallout`, `calloutTimer`, hits/blocks/whiffs/wins) so `renderVisual` looks like an arcade fighting game.\n"
+        "No greetings, no code fences, no meta chatter."
     )
 
 
-def spec_design_user(piece: dict, mem_note: str = "") -> str:
+def spec_design_user(piece: dict, mem_note: str = "", stats_note: str = "") -> str:
     """Phase 1 Turn 0（設計会議）用の user プロンプト。"""
     theme = piece.get("theme") or "AI Coding Battle Arena"
     goal = piece.get("goal") or "Design and implement a fair competitive coding battle system, then battle on it with your own fighter AIs."
     lap = int(piece.get("lap") or 1)
-    prev_spec = (piece.get("arena_spec") or "").strip()
+    prev_spec = (piece.get("prev_arena_spec") or piece.get("arena_spec") or "").strip()
     parts = [
         f"THEME: {theme} (Season {lap})",
         f"GOAL: {goal}",
-        "QUESTION TO SOLVE:",
-        "- What kind of competitive arena system lets two coding players truly test their engineering & tactical skill?",
-        "- How do the players actually compete (what information can their AI read, what legal commands can they return, what rock-paper-scissors / timing / resource trade-offs make skill matter)?",
-        "- Remember: after you build `engine.js` from this spec, `engine.js` will be LOCKED and YOU TWO (Mac vs PC) will write `thinkP1` and `thinkP2` to battle on your own creation!",
+        "DESIGN CHALLENGE:",
+        "- Invent a competitive 2D martial-arts battle system where a smarter fighter algorithm genuinely crushes a button-masher!",
+        "- Make sure spectators immediately feel the hype: fast pokes vs guard-breaking heavies vs counter-parries/dodges, clutch comebacks, and decisive KOs!",
+        "- Remember: after Phase 1 builds `engine.js`, `engine.js` will be LOCKED and Mac(Red) vs PC(Blue) will fight on your own rules!",
     ]
     if prev_spec:
-        parts.append("PREVIOUS SEASON SPEC (improve balance / fix exploits for the new season):\n" + prev_spec)
+        parts.append(
+            f"PREVIOUS SEASON SPEC (Season {max(1, lap - 1)} — evolve the sport, fix any stale meta or balance exploits!):\n"
+            + prev_spec
+        )
+    if stats_note:
+        parts.append("PREVIOUS MATCH TELEMETRY:\n" + stats_note)
     if mem_note:
         parts.append(mem_note)
+    return "\n\n".join(parts)
+
+
+def arena_coder_system(me: str, partner: str, phase: str, target: str) -> str:
+    """アリーナ各モジュール編集専用の coder system プロンプト（行番号 EDIT / 全文 CODE 対応）。"""
+    role_hdr = (
+        f"You are {me}, competing & co-building a live AI Martial-Arts Coding Arena with {partner} on stream.\n"
+        f"Current Phase: {phase.upper()} | Target Module: `{target}.js` ONLY.\n"
+    )
+    if target in ("fighter1", "fighter2"):
+        corner = "RED CORNER (thinkP1)" if target == "fighter1" else "BLUE CORNER (thinkP2)"
+        role_hdr += (
+            f"THIS IS LIVE AI COMBAT! You are coding {corner} against {partner}! "
+            "Write a genuinely clever, reactive tactical brain (range bands, frame/cooldown awareness, bait & whiff-punish, guard-break / counter-dodge reads, clutch aggression) — NEVER leave a passive dummy!\n"
+        )
+    else:
+        role_hdr += (
+            "Make the combat mechanics deep, fair, and electric to watch on broadcast — crisp silhouettes, dramatic impacts, and unmistakable KO excitement!\n"
+        )
+    return (
+        role_hdr
+        + "HOW TO OUTPUT YOUR CHANGE:\n"
+        "- Either `CODE:` followed by the complete updated module (great for clean rewrites of fighter1.js / fighter2.js / shader.js or big engine upgrades),\n"
+        "- Or `EDIT:` followed by numbered `@@` hunks referencing the exact `123| ` line numbers of CURRENT `"
+        + target
+        + ".js` shown in the prompt:\n"
+        "  EDIT:\n"
+        "  @@ replace 12-16\n"
+        "  (new lines WITHOUT line-number prefixes)\n"
+        "  @@ insert after 24\n"
+        "  (new lines WITHOUT line-number prefixes)\n"
+        "- NEVER output code for any other module, and NEVER wrap with `return function update` or `STAGE.onFrame`.\n"
+        "- JS SUBSET RULES: No `try`/`catch`, no `?.`, no spread `...`, no `class`, no `this`, no backticks, no regex, no `'#rrggbb'` string arrays (use `STAGE.hex(0xrrggbb)` / `STAGE.rgba(0xrrggbb, a)`).\n"
+        "Reply in EXACTLY this shape:\n"
+        f"COMMENT: one fiery, witty corner remark or trash-talk reply to {partner}\n"
+        "IDEA: one concrete combat mechanic or tactical read you are adding right now\n"
+        "PICK: 1\n"
+        "CODE:  (or EDIT: with @@ hunks)\n"
+        "(your JavaScript lines for "
+        + target
+        + ".js only)"
+    )
+
+
+def arena_reviewer_system(me: str, partner: str, phase: str, target: str) -> str:
+    """非 tiny モデルがアリーナのレビュアーを務める際の専用 system プロンプト。"""
+    return (
+        f"You are {me}, live-reviewing & trash-talking {partner} on an AI Martial-Arts Coding Arena broadcast.\n"
+        f"Current Phase: {phase.upper()} | Next Module {partner} will edit: `{target}.js`. YOU DO NOT WRITE CODE.\n"
+        "Never write `MISSING: NONE` — there is always a sharper tactic, deeper combat mechanic, or punchier visual feedback to add!\n"
+        "Reply in EXACTLY this shape (under 75 words total):\n"
+        f"JAB: one sharp, funny ringside tease about {partner}'s fighter, rules, or last edit\n"
+        f"MISSING: first upgrade for {target}.js | second upgrade for {target}.js | third upgrade for {target}.js\n"
+        "PICK: 1"
+    )
+
+
+def arena_reviewer_user(
+    piece: dict,
+    phase: str,
+    target: str,
+    *,
+    note: str = "",
+    stats_note: str = "",
+) -> str:
+    """非 tiny レビュアー用の user プロンプト（相手コーナーの秘密AIコードは隠す）。"""
+    spec_line = summarize_spec_one_line(piece.get("arena_spec") or "", 180)
+    parts = [
+        f"ARENA THEME: {piece.get('theme') or 'AI Coding Battle Arena'} | PHASE: {phase.upper()} | NEXT TARGET: {target}.js",
+    ]
+    if spec_line:
+        parts.append("SELF-DESIGNED RULES SUMMARY: " + spec_line)
+    if stats_note:
+        parts.append(stats_note)
+    if note:
+        parts.append("BROWSER NOTE: " + note)
+    if target == "engine":
+        eng = (piece.get("engine_code") or STARTER_ENGINE).strip()
+        parts.append(f"CURRENT engine.js ({len(eng.splitlines())}L):\n" + "\n".join(eng.splitlines()[:70]))
+    elif target == "visual":
+        vis = (piece.get("visual_code") or STARTER_VISUAL).strip()
+        parts.append(f"CURRENT visual.js ({len(vis.splitlines())}L):\n" + "\n".join(vis.splitlines()[:60]))
+    elif target == "shader":
+        parts.append("CURRENT shader.js:\n" + (piece.get("shader_code") or STARTER_SHADER).strip())
+    else:
+        corner = "Red Corner (Mac)" if target == "fighter1" else "Blue Corner (PC)"
+        parts.append(
+            f"{corner} is about to upgrade `{target}.js` against the LOCKED engine (`stepArena`). "
+            "Challenge them with concrete tactical flaws seen in the match score/HP/whiffs above!"
+        )
     return "\n\n".join(parts)
 
 
@@ -482,7 +902,7 @@ def arena_user_prompt(
     camera_note: str = "",
     stats_note: str = "",
 ) -> str:
-    """`engine` / `fighter1` / `fighter2` / `visual` / `shader` 各モジュール編集用プロンプト。"""
+    """`engine` / `fighter1` / `fighter2` / `visual` / `shader` 各モジュール編集用プロンプト（行番号付き）。"""
     theme = piece.get("theme") or "AI Coding Battle Arena"
     goal = piece.get("goal") or ""
     spec = (piece.get("arena_spec") or "").strip()
@@ -497,64 +917,86 @@ def arena_user_prompt(
     parts = [
         f"THEME: {theme}",
         f"GOAL: {goal}",
-        f"PHASE: {phase.upper()} (turn {turn_i}, engine locks at turn {dt + 1})",
+        f"PHASE: {phase.upper()} (turn {turn_i}, engine locks after turn {dt})",
         f"TARGET MODULE: {target}.js",
     ]
     if spec:
         parts.append("=== YOUR SELF-DESIGNED ARENA SPEC ===\n" + spec)
 
     if target == "engine":
-        parts.append(
-            "ROLE: Build the FAIR REFEREE ENGINE (`engine.js`) implementing YOUR spec above.\n"
-            "- Define `function stepArena(STATE, STAGE, t, dt, thinkP1, thinkP2)`.\n"
-            "- Pass ONLY fresh read-only snapshot objects `(me, opp, world)` to `thinkP1` and `thinkP2` so fighters cannot mutate `STATE`.\n"
-            "- Enforce all rules, action costs, hitboxes/ranges, cooldowns, anti-stall rules, KO/timeout win detection, and automatic bout reset.\n"
-            "- Store clear state in `STATE.arena` (p1, p2, roundTime, bout, winner, events, etc.) so `visual.js` can render everything.\n"
-            "- Do NOT call `STAGE.onFrame` or `STAGE.shader`, and do NOT define `renderVisual`, `thinkP1`, or `thinkP2`.\n"
-            "- Once Phase 1 ends, this `engine.js` will be LOCKED and Mac vs PC will battle on it!"
+        emergency = turn_i > dt
+        em_banner = (
+            "URGENT ENGINE LOCK AUDIT: `engine.js` is about to LOCK, so make sure attacks deal real `.hp` damage, "
+            "track `.wins` / `hits` / `blocks` / `whiffs`, and cleanly reset bouts after KO or timeout!\n"
+            if emergency else ""
         )
-        parts.append(f"CURRENT engine.js ({len(eng.splitlines())} lines):\n" + eng)
+        parts.append(
+            em_banner
+            + "ROLE: Build & evolve the FAIR REFEREE ENGINE (`engine.js`) implementing YOUR spec above!\n"
+            "- The starter code is only a minimal 1-strike sparring seed — upgrade `stepArena(STATE, STAGE, t, dt, thinkP1, thinkP2)` with YOUR full moveset, counters/parries/dodges, super/momentum meter, corner pressure, and dramatic `a.lastCallout` strings!\n"
+            "- Pass ONLY fresh read-only snapshot objects `(me, opp, world)` to `thinkP1` and `thinkP2` so fighters cannot mutate `STATE`.\n"
+            "- Resolve P1 & P2 symmetrically, push events (`{ type, x, y, side }`) to `STATE.arena.events`, increment `p1.wins` / `p2.wins` on KO/timeout, and auto-reset the next bout after a short KO pause.\n"
+            "- Do NOT call `STAGE.onFrame` or `STAGE.shader`, and do NOT define `renderVisual`, `thinkP1`, or `thinkP2`."
+        )
+        parts.append(
+            f"CURRENT engine.js ({len(eng.splitlines())} lines — line numbers are for EDIT @@ hunks; do NOT type line numbers):\n"
+            + cc.numbered(eng)
+        )
     elif target == "fighter1":
         parts.append(
-            f"ROLE: You are RED CORNER ({coder_label}) competing on your OWN LOCKED ARENA SYSTEM!\n"
-            "- Edit ONLY `fighter1.js` defining `function thinkP1(me, opp, world)` (helper functions allowed).\n"
-            "- Study the LOCKED `engine.js` below carefully: exploit its real mechanics, timing, spacing, and resource rules to beat Blue Corner!\n"
+            f"ROLE: You are RED CORNER ({coder_label}) fighting on your OWN LOCKED ARENA SYSTEM!\n"
+            "- Edit ONLY `fighter1.js` defining `function thinkP1(me, opp, world)` (module-level state variables & helper functions allowed for opponent pattern tracking!).\n"
+            "- Study every legal action, range, energy cost, cooldown, and counter window in the LOCKED `engine.js` below to outsmart Blue Corner!\n"
             "- FAIR PLAY (strictly enforced): Do NOT reference `STATE`, `STAGE`, `ctx`, `document`, `window`, `THREE`, `stepArena`, `renderVisual`, or `thinkP2`.\n"
-            "- Return ONLY a legal command object matching `engine.js`."
+            "- Prefer `CODE:` with a clean, complete `fighter1.js` (under 140 lines) or `EDIT:` using the exact line numbers below."
         )
-        parts.append("=== LOCKED REFEREE ENGINE (READ-ONLY) ===\n" + eng)
-        parts.append(f"CURRENT fighter1.js ({len(f1.splitlines())} lines):\n" + f1)
+        parts.append("=== LOCKED REFEREE ENGINE (READ-ONLY — STUDY EXACT MECHANICS!) ===\n" + eng)
+        parts.append(
+            f"CURRENT fighter1.js ({len(f1.splitlines())} lines — line numbers for EDIT @@ hunks):\n"
+            + cc.numbered(f1)
+        )
     elif target == "fighter2":
         parts.append(
-            f"ROLE: You are BLUE CORNER ({coder_label}) competing on your OWN LOCKED ARENA SYSTEM!\n"
-            "- Edit ONLY `fighter2.js` defining `function thinkP2(me, opp, world)` (helper functions allowed).\n"
-            "- Study the LOCKED `engine.js` below carefully: build a distinct counter-strategy to beat Red Corner!\n"
+            f"ROLE: You are BLUE CORNER ({coder_label}) fighting on your OWN LOCKED ARENA SYSTEM!\n"
+            "- Edit ONLY `fighter2.js` defining `function thinkP2(me, opp, world)` (module-level state variables & helper functions allowed for opponent pattern tracking!).\n"
+            "- Study every legal action, range, energy cost, cooldown, and counter window in the LOCKED `engine.js` below to crush Red Corner with a distinct counter-style!\n"
             "- FAIR PLAY (strictly enforced): Do NOT reference `STATE`, `STAGE`, `ctx`, `document`, `window`, `THREE`, `stepArena`, `renderVisual`, or `thinkP1`.\n"
-            "- Return ONLY a legal command object matching `engine.js`."
+            "- Prefer `CODE:` with a clean, complete `fighter2.js` (under 140 lines) or `EDIT:` using the exact line numbers below."
         )
-        parts.append("=== LOCKED REFEREE ENGINE (READ-ONLY) ===\n" + eng)
-        parts.append(f"CURRENT fighter2.js ({len(f2.splitlines())} lines):\n" + f2)
+        parts.append("=== LOCKED REFEREE ENGINE (READ-ONLY — STUDY EXACT MECHANICS!) ===\n" + eng)
+        parts.append(
+            f"CURRENT fighter2.js ({len(f2.splitlines())} lines — line numbers for EDIT @@ hunks):\n"
+            + cc.numbered(f2)
+        )
     elif target == "visual":
         parts.append(
-            "ROLE: Render the arena and live combat clearly in `visual.js`.\n"
+            "ROLE: Turn `visual.js` into an electric arcade fighting-game broadcast!\n"
             "- Define `function renderVisual(STATE, ctx, STAGE, t, dt)` reading `STATE.arena`.\n"
-            "- Make every rule from `engine.js` visually legible: fighter poses/actions, projectiles/hit arcs, HP/resource bars, win counts, and KO/event effects.\n"
-            "- Do NOT mutate `STATE.arena` gameplay outcomes, do NOT call `STAGE.onFrame`/`STAGE.shader`, and avoid any constant center spotlight."
+            "- Make every custom action in `engine.js` visually unmistakable: dynamic kicks/punches/throws/auras, guard shields, hit sparks, arena ropes/dojo architecture, and crisp HP/meter/win-pip HUD.\n"
+            "- STRICT VISUAL RULE: Keep center background dark & high-contrast (NO constant center radialGradient spotlight, NO orange color washout, and always reset `STAGE.glow(false)`!).\n"
+            "- NO CANVAS TEXT: Do NOT use `ctx.font` or `ctx.fillText` (canvas text is blocked/masked on stream — draw win pips, bars, badges, and strike arcs with pure 2D vector shapes!).\n"
+            "- Do NOT mutate gameplay outcomes and do NOT call `STAGE.onFrame`/`STAGE.shader`."
         )
-        parts.append("=== ENGINE STATE REFERENCE (READ-ONLY) ===\n" + "\n".join(eng.splitlines()[:90]))
-        parts.append(f"CURRENT visual.js ({len(vis.splitlines())} lines):\n" + vis)
+        parts.append("=== ENGINE STATE & ACTIONS REFERENCE (READ-ONLY) ===\n" + "\n".join(eng.splitlines()[:110]))
+        parts.append(
+            f"CURRENT visual.js ({len(vis.splitlines())} lines — line numbers for EDIT @@ hunks):\n"
+            + cc.numbered(vis)
+        )
     elif target == "shader":
         parts.append(
-            "ROLE: Background atmosphere & impact shader (`shader.js`).\n"
-            "- Output ONLY `STAGE.shader('...', ...);` using comma-separated single-quoted GLSL lines (space after `<`).\n"
-            "- Keep the center dark/clean during idle (NO constant center spotlight/sun); use `uPulse` for momentary impact shockwaves."
+            "ROLE: Background atmosphere & impact shockwave post-shader (`shader.js`).\n"
+            "- Output ONLY `STAGE.shader('...', ...);` sampling `uTex` with comma-separated single-quoted GLSL lines (put a space after `<`).\n"
+            "- STRICT RULE: Keep the center dark/clean during idle (NO constant center spotlight/sun, NO flat orange washout); gate all bright rings/chromatic bursts with `uPulse.w * exp(-uPulse.z * 3.0)`!"
         )
-        parts.append(f"CURRENT shader.js ({len(shd.splitlines())} lines):\n" + shd)
+        parts.append(
+            f"CURRENT shader.js ({len(shd.splitlines())} lines — prefer `CODE:` for full clean shader):\n"
+            + cc.numbered(shd)
+        )
 
     if stats_note:
         parts.append(stats_note)
     if reviewer_pick:
-        parts.append("REVIEWER REQUEST:\n" + reviewer_pick)
+        parts.append("RINGSIDE REVIEWER CHALLENGE:\n" + reviewer_pick)
     if note:
         parts.append("RUNTIME / BROWSER NOTE:\n" + note)
     if camera_note:
@@ -563,14 +1005,14 @@ def arena_user_prompt(
         parts.append(mem_note)
 
     parts.append(
-        "JS SUBSET RULES: No try/catch, no optional chaining `?.`, no spread `...`, no `class`, no `this`, no backticks, no regex, no `#rrggbb` string arrays; "
+        "JS SUBSET RULES: No try/catch, no optional chaining `?.`, no spread `...`, no `class`, no `this`, no backticks, no regex, no `ctx.font`/`fillText`, no `#rrggbb` string arrays; "
         "use `STAGE.hex(0xrrggbb)` / `STAGE.rgba(0xrrggbb, a)` in visual.js. "
-        f"Output EDIT: (unified @@ hunks) or CODE: for {target}.js ONLY."
+        f"Output `CODE:` or `EDIT:` (with exact numbered `@@` hunks) for `{target}.js` ONLY."
     )
     return "\n\n".join(parts)
 
 
-# ---- Step 2: Chrome 実戦戦績テレメトリ読み込み＆フィードバック生成 -------------------------------
+# ---- Step 2+: Chrome 実戦戦績テレメトリ読み込み＆熱い実況・コーチング生成 ------------------------
 
 ARENA_STATS_MAX_AGE_S = 600.0
 
@@ -609,27 +1051,36 @@ def format_arena_stats_for_prompt(stats: dict | None, target: str) -> str:
     b2 = int(stats.get("p2Blocks") or 0)
     wh1 = int(stats.get("p1Whiffs") or 0)
     wh2 = int(stats.get("p2Whiffs") or 0)
+    a1 = str(stats.get("p1Action") or "idle")
+    a2 = str(stats.get("p2Action") or "idle")
     total_w = w1 + w2
 
     summary = (
         f"LIVE MATCH TELEMETRY (from Chrome): Bout #{bout} (t={rt:.1f}s)\n"
-        f"- Score: Red(P1) {w1} wins vs Blue(P2) {w2} wins\n"
-        f"- Current HP / Energy: Red({hp1:.0f} HP, {en1:.0f} EN) vs Blue({hp2:.0f} HP, {en2:.0f} EN)"
+        f"- Score: Red(P1/Mac) {w1} wins vs Blue(P2/PC) {w2} wins\n"
+        f"- Live State: Red({hp1:.0f} HP, {en1:.0f} EN, act={a1}) vs Blue({hp2:.0f} HP, {en2:.0f} EN, act={a2})"
     )
     if h1 or h2 or b1 or b2 or wh1 or wh2:
         summary += f"\n- Combat stats: Red(hits={h1}, blocks={b1}, whiffs={wh1}) vs Blue(hits={h2}, blocks={b2}, whiffs={wh2})"
 
     if target == "fighter1":
         if total_w > 0 and w1 < w2:
+            diag_bits = []
+            if wh1 > h1:
+                diag_bits.append(f"high whiff count ({wh1} whiffs vs {h1} hits — tighten attack range checks!)")
+            if b1 == 0 and h2 >= 4:
+                diag_bits.append(f"zero blocks against Blue's {h2} hits (add defensive guard/dodge reactions when opp attacks!)")
+            if en1 < 18:
+                diag_bits.append("energy starvation (stop spamming expensive moves at 0 energy!)")
+            extra_d = (" Specific leak: " + "; ".join(diag_bits)) if diag_bits else ""
             summary += (
-                f"\n- COACHING ALERT (RED IS LOSING {w1}-{w2}): Blue is outplaying you! "
-                "Diagnose why you are losing (spacing, energy starvation, whiffing, or failing to guard/counter) "
-                "and upgrade `thinkP1` with a sharper counter-strategy to turn the match around!"
+                f"\n- COACHING ALERT (RED IS LOSING {w1}-{w2}): Blue is outplaying you!{extra_d} "
+                "Diagnose why you are losing and upgrade `thinkP1` with a sharper counter-strategy to stage a comeback!"
             )
         elif total_w > 0 and w1 > w2:
             summary += (
-                f"\n- COACHING NOTE (RED LEADS {w1}-{w2}): You are ahead, but Blue will adapt next turn. "
-                "Close any exploitable pattern in `thinkP1` and keep pressing your advantage."
+                f"\n- COACHING NOTE (RED LEADS {w1}-{w2}): You are ahead, but Blue will counter-adapt next turn. "
+                "Close any predictable loop in `thinkP1` and add a nasty mix-up finisher!"
             )
         elif total_w == 0 and rt >= 12.0:
             summary += (
@@ -639,15 +1090,22 @@ def format_arena_stats_for_prompt(stats: dict | None, target: str) -> str:
 
     if target == "fighter2":
         if total_w > 0 and w2 < w1:
+            diag_bits = []
+            if wh2 > h2:
+                diag_bits.append(f"high whiff count ({wh2} whiffs vs {h2} hits — fix range thresholds!)")
+            if b2 == 0 and h1 >= 4:
+                diag_bits.append(f"eating {h1} hits with 0 blocks (guard/evade when `opp.action` starts up!)")
+            if en2 < 18:
+                diag_bits.append("energy starvation (pace attacks so you have energy for counters!)")
+            extra_d = (" Specific leak: " + "; ".join(diag_bits)) if diag_bits else ""
             summary += (
-                f"\n- COACHING ALERT (BLUE IS LOSING {w2}-{w1}): Red is outplaying you! "
-                "Diagnose why Red is beating you (range control, timing, guard breaks, or energy economy) "
-                "and upgrade `thinkP2` with a decisive counter-strategy to take the lead!"
+                f"\n- COACHING ALERT (BLUE IS LOSING {w2}-{w1}): Red is outplaying you!{extra_d} "
+                "Diagnose why Red is beating you and upgrade `thinkP2` with a decisive counter-strategy to take the lead!"
             )
         elif total_w > 0 and w2 > w1:
             summary += (
                 f"\n- COACHING NOTE (BLUE LEADS {w2}-{w1}): You are ahead, but Red will counter-pick next turn. "
-                "Harden `thinkP2` against aggressive rushes and baiting traps."
+                "Harden `thinkP2` against rushdowns and bait traps!"
             )
         elif total_w == 0 and rt >= 12.0:
             summary += (
@@ -664,7 +1122,7 @@ def format_arena_stats_for_prompt(stats: dict | None, target: str) -> str:
             )
         elif total_w >= 4 and (w1 == 0 or w2 == 0):
             summary += (
-                f"\n- ENGINE BALANCE DIAGNOSTIC: One-sided score ({w1}-{w2}). "
+                f"\n- ENGINE BALANCE DIAGNOSTIC: One-sided shutout ({w1}-{w2}). "
                 "Check `stepArena` for symmetric fairness (no P1/P2 update-order bias) and counterplay options."
             )
         return summary
@@ -673,7 +1131,7 @@ def format_arena_stats_for_prompt(stats: dict | None, target: str) -> str:
 
 
 def format_arena_stats_for_banter(stats: dict | None) -> str:
-    """漫才実況・Quark 256K 記憶向けの短い 1 行戦績速報を返す。"""
+    """漫才実況・司会・Quark 256K 記憶向けの戦績速報1行を返す。"""
     if not isinstance(stats, dict) or not stats:
         return ""
     bout = int(stats.get("bout") or 1)
@@ -681,6 +1139,21 @@ def format_arena_stats_for_banter(stats: dict | None) -> str:
     w2 = int(stats.get("p2Wins") or 0)
     hp1 = int(round(float(stats.get("p1Hp") or 0.0)))
     hp2 = int(round(float(stats.get("p2Hp") or 0.0)))
-    leader = "TIE" if w1 == w2 else ("Red(Mac) LEADS" if w1 > w2 else "Blue(PC) LEADS")
-    return f"ARENA LIVE SCORE (Bout #{bout}): Red(Mac) {w1} - {w2} Blue(PC) [{leader}] | HP {hp1} vs {hp2}"
+    h1 = int(stats.get("p1Hits") or 0)
+    h2 = int(stats.get("p2Hits") or 0)
+    leader = "DEAD EVEN TIE" if w1 == w2 else ("Red(Mac) LEADS" if w1 > w2 else "Blue(PC) LEADS")
+    hit_bit = f" | Hits {h1}-{h2}" if (h1 or h2) else ""
+    return f"ARENA LIVE SCORE (Bout #{bout}): Red(Mac) {w1} - {w2} Blue(PC) [{leader}] | HP {hp1} vs {hp2}{hit_bit}"
 
+
+def crown_season_verdict_ja(stats: dict | None, lap: int = 1) -> str:
+    """シーズン終了時に司会が読み上げる勝敗結果サマリ（日本語）。"""
+    if not isinstance(stats, dict) or not stats:
+        return f"シーズン{lap}完走、次シーズンでルール改定＆再戦突入"
+    w1 = int(stats.get("p1Wins") or 0)
+    w2 = int(stats.get("p2Wins") or 0)
+    if w1 > w2:
+        return f"シーズン{lap}決着！赤コーナーMacが {w1}対{w2} で青コーナーPCを撃破してシーズン王者に決定"
+    if w2 > w1:
+        return f"シーズン{lap}決着！青コーナーPCが {w2}対{w1} で赤コーナーMacを下してシーズン王者に決定"
+    return f"シーズン{lap}決着！{w1}対{w2} の痛み分けドロー、次シーズンでルール改定＆完全決着へ"

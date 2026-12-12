@@ -407,9 +407,12 @@ def _apply_special_if_needed(work, st: dict) -> bool:
         archived_a = _load_archived_arena(work, want_theme) if entry.get("carry_over", True) else None
         p["design_turns"] = want_design_turns
         p["arena_phase"] = "design"
+        p["engine_locked_turn"] = None
         if archived_a is not None:
             p.update(archived_a)
-            # 新シーズンでは前回の設計を見直す余地を残しつつ、最初から空にはしない
+            # 新シーズン Turn 0 で前シーズンの反省を踏まえたルール改定会議（spec）が必ず開かれるようにする
+            p["prev_arena_spec"] = archived_a.get("arena_spec") or ""
+            p["arena_spec"] = ""
             p["code"] = ca.bundle_arena(
                 p["engine_code"], p["fighter1_code"], p["fighter2_code"],
                 p["visual_code"], p["shader_code"],
@@ -417,6 +420,7 @@ def _apply_special_if_needed(work, st: dict) -> bool:
             if p["code"]:
                 st["last_code"] = p["code"]
         else:
+            p["prev_arena_spec"] = ""
             p["arena_spec"] = ""
             p["engine_code"] = ca.STARTER_ENGINE
             p["fighter1_code"] = ca.STARTER_FIGHTER1
@@ -676,7 +680,12 @@ def active_coder(work) -> str | None:
     st = load_state(work)
     if st.get("phase") != "build":
         return None
-    return piece_coder(st.get("piece") or {})
+    p = st.get("piece") or {}
+    if p.get("arena"):
+        _ph, tgt = ca.target_module_for_turn(p, live_stats=ca.read_arena_stats(work))
+        if tgt == "fighter2":
+            return "robo"
+    return piece_coder(p)
 
 
 def chatter_path(work) -> Path:
@@ -816,6 +825,11 @@ def live_studio_digest(work) -> dict:
     last_fumble = ""
     if hist and isinstance(hist[-1], dict) and hist[-1].get("fumble"):
         last_fumble = str(hist[-1].get("reason") or "edit_rejected")
+    is_arena = bool(p.get("arena"))
+    arena_stats = ca.read_arena_stats(work) if is_arena else None
+    arena_phase, arena_target = ca.target_module_for_turn(p, live_stats=arena_stats) if is_arena else ("", "")
+    arena_spec_summary = ca.summarize_spec_one_line(p.get("arena_spec") or p.get("prev_arena_spec") or "") if is_arena else ""
+    arena_score = ca.format_arena_stats_for_banter(arena_stats) if is_arena else ""
     return {
         "phase": phase,
         "theme": theme,
@@ -823,6 +837,8 @@ def live_studio_digest(work) -> dict:
         "goal": goal,
         "done_when": done_when,
         "turn": turn,
+        "max_turns": int(p.get("max_turns") or MAX_TURNS),
+        "lap": int(p.get("lap") or 1),
         "code_lines": code_lines,
         "line_target": target_lines,
         "full_code": code,
@@ -831,16 +847,51 @@ def live_studio_digest(work) -> dict:
         "browser_health": b_health,
         "last_fumble": last_fumble,
         "has_alert": bool(b_alert or last_fumble),
+        "arena": is_arena,
+        "arena_phase": arena_phase,
+        "arena_target": arena_target,
+        "arena_spec_summary": arena_spec_summary,
+        "arena_score": arena_score,
     }
 
 
 def live_studio_sync_en(work, *, quark_insight: str = "") -> str:
-    """M6 (Qwen4) の漫才プロンプトへ注入するコンパクトな現場同期ブロック（4〜5行）。"""
+    """M6 (Qwen4) の漫才プロンプトへ注入するコンパクトな現場同期ブロック（アリーナ対戦時は赤vs青トラッシュトーク特化）。"""
     if not coop_on(work):
         return ""
     d = live_studio_digest(work)
     if not d["theme"] and d["phase"] == "goal":
         return "[LIVE STUDIO SYNC: Choosing the next coding piece theme and visual goal right now.]"
+    if d.get("arena"):
+        aph = d["arena_phase"] or "design"
+        atgt = d["arena_target"] or "engine"
+        lines = [
+            f"[LIVE MARTIAL-ARTS ARENA SYNC] '{d['theme'] or 'AI Battle Arena'}' Season {d['lap']} "
+            f"(turn {d['turn']}/{d['max_turns']} | Phase: {aph.upper()} | Active module: {atgt}.js)"
+        ]
+        if aph == "design":
+            lines.append(
+                "- Arena Drama: You two are CO-DESIGNING & CODING your own fighting-game rules (`engine.js` + `visual.js` + `shader.js`) BEFORE the referee engine LOCKS! "
+                "Argue over hitboxes, wild moves, parry/guard-break balance, and warn your rival how your fighter AI will crush them once the gong rings!"
+            )
+        else:
+            lines.append(
+                "- Arena Drama: REFEREE ENGINE IS LOCKED — LIVE AI FIGHT ON AIR! Mac = RED CORNER (`thinkP1`), PC = BLUE CORNER (`thinkP2`)! "
+                "Trash-talk your rival's fighter AI, brag about KOs when leading, make fiery excuses or call your next counter-algorithm when losing!"
+            )
+        if d.get("arena_spec_summary"):
+            lines.append(f"- Self-Designed Rules: {d['arena_spec_summary']}")
+        if d.get("arena_score"):
+            lines.append(f"- {d['arena_score']} (react directly to who is winning/losing!)")
+        if d["recent_diffs"]:
+            lines.append("- Latest Upgrades: " + " | ".join(d["recent_diffs"]))
+        if d["browser_health"]:
+            lines.append(f"- Live Chrome Stage: {d['browser_health']}")
+        if d["last_fumble"]:
+            lines.append(f"- Last Edit Fumble: {d['last_fumble']} (roast or defend this slip-up!)")
+        if quark_insight:
+            lines.append(f"- PC's 256K/Code Radar Note: {short(quark_insight, 135)} (fire back directly!)")
+        return "\n".join(lines)
     lines = [
         f"[LIVE STUDIO SYNC] Piece: '{d['theme'] or 'Untitled'}' (cycle {d['turn']}, {d['code_lines']}/{d['line_target']} lines)"
     ]
@@ -876,13 +927,18 @@ def extract_code_reply(lines: list[str]) -> str:
 
 def active_pc_coding_context(work) -> str:
     """PC 専念コーディング中（Mac しゃべくりターン）に Mac の漫才プロンプトへ渡す企画要旨＋実況キュー。"""
+    if active_coder(work) != "robo":
+        return ""
     st = load_state(work)
-    if st.get("phase") != "build":
-        return ""
     p = st.get("piece") or {}
-    if piece_coder(p) != "robo":
-        return ""
     theme = p.get("theme") or ""
+    if p.get("arena"):
+        score = ca.format_arena_stats_for_banter(ca.read_arena_stats(work))
+        return (
+            f"[RINGSIDE SOLO COMMENTARY: Blue Corner (PC) is silently coding `fighter2.js` (`thinkP2`) right now to counter your Red Corner fighter! "
+            f"Arena: '{theme}' | {score or 'Live bout in progress'}. "
+            "Hype up the crowd like a cocky Red Corner prizefighter & live ringside commentator: mock PC's frantic corner coding, boast about your next knockout read, and explain how you two AIs built this entire fighting engine yourselves!]"
+        )
     goal = p.get("goal") or ""
     done = p.get("done_when") or ""
     now_l = code_line_count(p.get("code") or "")
@@ -2003,10 +2059,10 @@ def note_browser_status(work, piece: dict, now=None) -> None:
 
 def should_close(piece: dict, now=None) -> str | None:
     """完成にする理由。連続落ち・行数停滞・実描画停滞、または行数目標達成＋実描画OKの回転条件。
-    特別企画（endless=True、または split+max_turns シリーズ）では途中の時間・停滞・連続落ちによる自動終了を行わない。"""
+    特別企画（endless=True、または split/arena + max_turns シリーズ）では途中の時間・停滞・連続落ちによる自動終了を行わない。"""
     if piece.get("endless"):
         return None
-    if piece.get("split") and int(piece.get("max_turns") or 0) > 0:
+    if (piece.get("split") or piece.get("arena")) and int(piece.get("max_turns") or 0) > 0:
         return None
     now = time.time() if now is None else now
     if lines_met(piece) and consecutive_fumbles(piece) >= MAX_FUMBLES_WHEN_LINES_MET:
@@ -2271,7 +2327,7 @@ def archive_piece(work, st: dict, result: str) -> str | None:
         base.with_suffix(".js").write_text((p.get("code") or "") + "\n", encoding="utf-8")
         if p.get("arena"):
             stem = base.stem
-            spec_s = (p.get("arena_spec") or "").strip()
+            spec_s = (p.get("arena_spec") or p.get("prev_arena_spec") or "").strip()
             if spec_s:
                 (d / f"{stem}-spec.txt").write_text(spec_s + "\n", encoding="utf-8")
             for mod, key in (
@@ -2577,7 +2633,13 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                 arena_mode = bool(piece.get("arena"))
                 split_mode = False if arena_mode else bool(piece.get("split"))
                 series_split = bool((split_mode or arena_mode) and int(piece.get("max_turns") or 0) > 0)
-                arena_phase, arena_target = ca.target_module_for_turn(piece) if arena_mode else ("", "")
+                live_arena_stats = ca.read_arena_stats(work) if arena_mode else None
+                arena_phase, arena_target = (
+                    ca.target_module_for_turn(piece, live_stats=live_arena_stats) if arena_mode else ("", "")
+                )
+                arena_stats_note = (
+                    ca.format_arena_stats_for_prompt(live_arena_stats, arena_target) if arena_mode else ""
+                )
                 coder = piece_coder(piece)
                 if arena_mode and arena_target == "fighter2" and not tiny_robo:
                     # 青コーナー AI は PC がコーディング可能モデルなら PC 本人が直接実装する
@@ -2595,6 +2657,8 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                 for ln in head_rows(piece):
                     put(ln)
                 if arena_mode and arena_phase == "battle" and piece.get("arena_phase") != "battle":
+                    piece["engine_locked_turn"] = int(piece.get("turn") or 0)
+                    stats["arena_milestone"] = "engine_locked"
                     put("# === ARENA ENGINE LOCKED! PHASE 2: AI BATTLE BEGINS! ===")
                     import quark_chronicle as qc
                     qc.get_chronicle(work).append_code_diff(
@@ -2641,7 +2705,7 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                     else:
                         if arena_mode:
                             if arena_target == "spec":
-                                hint = "[spec] design a fair coding battle system where smarter AI algorithms genuinely outplay weaker ones"
+                                hint = "[spec] design a hype martial-arts coding battle system where smarter fighter AI algorithms genuinely crush button-mashers"
                             else:
                                 a_pool = {
                                     "engine": ca.DESIGN_ENGINE_HINTS,
@@ -2664,7 +2728,15 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                                   "pick": 1, "pick_text": hint, "add": [], "fumble": False}
                 else:
                     try:
-                        ask(reviewer, pc_system(rev_name, coder_name), pc_user(piece, note), PC_TOKENS, route_pc,
+                        if arena_mode:
+                            rev_sys = ca.arena_reviewer_system(rev_name, coder_name, arena_phase, arena_target)
+                            rev_usr = ca.arena_reviewer_user(
+                                piece, arena_phase, arena_target, note=note, stats_note=arena_stats_note,
+                            )
+                        else:
+                            rev_sys = pc_system(rev_name, coder_name)
+                            rev_usr = pc_user(piece, note)
+                        ask(reviewer, rev_sys, rev_usr, PC_TOKENS, route_pc,
                             ask_timeout=min(timeout, PC_TIMEOUT), task_key="review")
                     except (urllib.error.URLError, OSError, TimeoutError):
                         pass
@@ -2761,15 +2833,16 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                                     put("# SPEC: " + ascii_line(s, 68))
 
                             ask(coder, ca.spec_design_system(coder_name, rev_name),
-                                ca.spec_design_user(piece, mem_note=mem_note),
+                                ca.spec_design_user(
+                                    piece, mem_note=mem_note,
+                                    stats_note=ca.format_arena_stats_for_banter(live_arena_stats),
+                                ),
                                 1200, route_spec, stream_lines=60, task_key="code")
                             mac_res = {"comment": "", "agree": True, "missing": [], "none": False,
                                        "pick": 1, "pick_text": "arena spec", "add": [], "code": None,
                                        "fumble": False, "reason": "", "lines": []}
                         elif arena_mode:
                             put(f"# ARENA {arena_phase.upper()}: editing {arena_target}.js ({coder_name})")
-                            live_arena_stats = ca.read_arena_stats(work)
-                            arena_stats_note = ca.format_arena_stats_for_prompt(live_arena_stats, arena_target)
                             arena_banter = ca.format_arena_stats_for_banter(live_arena_stats)
                             if arena_banter:
                                 put("# " + ascii_line(arena_banter, 68))
@@ -2787,7 +2860,7 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                                 coder_label=coder_name, note=mac_note, mem_note=mem_note,
                                 camera_note=cam_note, stats_note=arena_stats_note,
                             )
-                            ask(coder, mac_system(coder_name, rev_name),
+                            ask(coder, ca.arena_coder_system(coder_name, rev_name, arena_phase, arena_target),
                                 user_msg, code_tokens, route_mac,
                                 stream_lines=mac_stream_cap, task_key="code")
                             mac_res = mac_p.result(pc_res["missing"], bool(pc_res["none"] and not empty))
@@ -2824,8 +2897,11 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                             if ok_sp:
                                 cleaned_spec = ca.clean_spec_text(raw_spec)
                                 piece["arena_spec"] = cleaned_spec
+                                spec_one = ca.summarize_spec_one_line(cleaned_spec, 115)
+                                stats["arena_milestone"] = stats.get("arena_milestone") or "spec_ready"
+                                stats["arena_spec_summary"] = spec_one
                                 sp_lines = cleaned_spec.splitlines()
-                                sm = f"[arena:spec] {len(sp_lines)}L self-designed rules"
+                                sm = f"Invented arena rules: {spec_one}" if spec_one else f"[arena:spec] {len(sp_lines)}L self-designed rules"
                                 cur_code = piece.get("code") or ca.bundle_arena(
                                     piece.get("engine_code") or ca.STARTER_ENGINE,
                                     piece.get("fighter1_code") or ca.STARTER_FIGHTER1,
@@ -2835,7 +2911,7 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                                 )
                                 ed = {"ok": True, "code": cur_code, "summary": sm,
                                       "shown": [ascii_line(x, 68) for x in sp_lines[:SHOW_CODE_LINES]],
-                                      "add": ["SPEC " + sm] + ["+ " + ascii_line(x, 68) for x in sp_lines[:SHOW_CODE_LINES]],
+                                      "add": ["SPEC " + ascii_line(sm, 60)] + ["+ " + ascii_line(x, 68) for x in sp_lines[:SHOW_CODE_LINES]],
                                       "reason": "", "repaired": False, "feedback": None}
                             else:
                                 ed = {"ok": False, "reason": rsn_sp or "arena_spec_invalid",
@@ -2856,7 +2932,7 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                             shd_c = piece.get("shader_code") or ca.STARTER_SHADER
 
                             def _try_arena_apply(res_obj: dict) -> dict:
-                                lines_in = list(res_obj.get("lines") or [])
+                                lines_in = ca.sanitize_edit_lines(list(res_obj.get("lines") or []))
                                 mode_in = res_obj.get("mode") or "edit"
                                 if not any(x.strip() for x in lines_in):
                                     return {"ok": False, "reason": "no_edit", "feedback": None, "explain": "no_edit"}
@@ -2883,12 +2959,13 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                                 put(f"# ARENA SELF-REVIEW ({arena_target}.js): fixing " + ed["reason"])
                                 rev_p = WriteParser()
                                 rev_shown = {"code": 0}
-                                fix_note = f"Your previous edit to {arena_target}.js was rejected: {ed['reason']}. Fix the exact issue and output a clean EDIT: or CODE: for {arena_target}.js only."
+                                fix_note = f"Your previous edit to {arena_target}.js was rejected: {ed['reason']}. Fix the exact issue and output a clean CODE: or EDIT: (with exact line numbers, NO line-number prefixes inside code) for {arena_target}.js only."
                                 try:
-                                    ask(coder, mac_system(coder_name, rev_name),
+                                    ask(coder, ca.arena_coder_system(coder_name, rev_name, arena_phase, arena_target),
                                         ca.arena_user_prompt(
                                             piece, arena_phase, arena_target, fix_note,
                                             coder_label=coder_name, note=mac_note, mem_note=mem_note,
+                                            stats_note=arena_stats_note,
                                         ),
                                         code_tokens, lambda ln, _p=rev_p, _s=rev_shown: route_mac(ln, _p=_p, _shown=_s),
                                         stream_lines=mac_stream_cap, task_key="self_review")
@@ -3014,7 +3091,7 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                         status = f"cycle {n}/{cyc_den} Mac: not done yet"
                         marks = []
                     else:
-                        status = f"cycle {n}/{cyc_den} Mac " + ("edits" if not mac_res["fumble"] else "fumbled")
+                        status = f"cycle {n}/{cyc_den} {coder_name} " + ("edits" if not mac_res["fumble"] else "fumbled")
                         marks = [(">>" if i == pick else "  ", f"{i}. {m}")
                                  for i, m in enumerate(pc_res["missing"], 1)]
                     out = apply_cycle(piece, pc_res, mac_res)
@@ -3039,7 +3116,14 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                     stats["summary_ja"] = cc.summary_ja(piece.get("code") or "")
                     if out:
                         why = piece.get("close_why") or ""
-                        if out == "complete":
+                        if arena_mode:
+                            verdict = ca.crown_season_verdict_ja(
+                                ca.read_arena_stats(work) or live_arena_stats,
+                                lap=int(piece.get("lap") or 1),
+                            )
+                            stats["arena_verdict_ja"] = verdict
+                            put(">> SEASON FINALE: " + ascii_line(verdict, 60))
+                        elif out == "complete":
                             put(">> DONE: " + ({
                                 "time": "time cap",
                                 "fumbles": "line goal met, repeated fumbles",
