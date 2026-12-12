@@ -1334,8 +1334,8 @@ impl StageWorld {
     /// whose figure is in the column, else the speaker's, else the one nearer the middle of the column.
     fn draw_character_specs(&self, buf: &mut [u8], dx: i32, mac_speaks: bool, pc_speaks: bool) {
         let clip = (crate::layout::STUDIO_X0, crate::layout::STUDIO_X1);
-        let toks = CHAR_TOK_S.lock().map(|g| *g).unwrap_or([0.0; 2]);
-        let ttfts = CHAR_TTFT_MS.lock().map(|g| *g).unwrap_or([0.0; 2]);
+        let toks = CHAR_TOK_S.lock().map(|g| *g).unwrap_or([0.0; 3]);
+        let ttfts = CHAR_TTFT_MS.lock().map(|g| *g).unwrap_or([0.0; 3]);
         let (mac_model, pc_model) = cb_models();
         let mc_cpu_model = cb_mc_model();
         let width = crate::nukumi_outfit::text_width_cjk;
@@ -1420,12 +1420,15 @@ impl StageWorld {
             if who == Who::Pc && !mc_cpu_model.is_empty() && !crate::selfportrait::is_big_scroll() {
                 let cpu_label = format!("CPU: {mc_cpu_model}");
                 let ram_label = "32GB RAM";
+                let cpu_speed = char_speed_line(toks[2], ttfts[2]);
                 let cw = width(&cpu_label);
                 let rw = width(ram_label);
-                let box_w = cw.max(rw);
+                let sw_cpu = cpu_speed.as_deref().map(width).unwrap_or(0);
+                let box_w = cw.max(rw).max(sw_cpu);
+                let box_h = if cpu_speed.is_some() { 66 } else { 44 };
                 let cx_box = keep_in(cx, box_w);
                 let y = PC_CPU_MODEL_Y;
-                fill_rect(buf, (cx_box - 6).max(clip.0), y - 2, (box_w + 12).min(clip.1 - clip.0), 44, [12, 16, 28], 195);
+                fill_rect(buf, (cx_box - 6).max(clip.0), y - 2, (box_w + 12).min(clip.1 - clip.0), box_h, [12, 16, 28], 195);
                 crate::nukumi_outfit::draw_ui_text_clip(
                     buf,
                     WIDTH as i32,
@@ -1448,6 +1451,19 @@ impl StageWorld {
                     Some([10, 10, 14]),
                     clip,
                 );
+                if let Some(ref sp_cpu) = cpu_speed {
+                    crate::nukumi_outfit::draw_ui_text_clip(
+                        buf,
+                        WIDTH as i32,
+                        HEIGHT as i32,
+                        keep_in(cx, sw_cpu),
+                        y + 44,
+                        sp_cpu,
+                        [165, 243, 252],
+                        Some([10, 10, 14]),
+                        clip,
+                    );
+                }
             }
         }
     }
@@ -2693,10 +2709,10 @@ fn zoom_for_blocking(blocking: StageBlocking) -> f32 {
     }
 }
 
-/// Latest measured speed of each side's last line (tokens/s; 0 = not measured yet): [Mac, PC]. Fed from the manzai
-/// spool lines (`tok_s`, which the orchestrator already writes), drawn under the spec label.
-static CHAR_TOK_S: std::sync::Mutex<[f64; 2]> = std::sync::Mutex::new([0.0; 2]);
-static CHAR_TTFT_MS: std::sync::Mutex<[f64; 2]> = std::sync::Mutex::new([0.0; 2]);
+/// Latest measured speed of each side's last line (tokens/s; 0 = not measured yet): [Mac, PC, MC/CPU]. Fed from the
+/// manzai spool lines (`tok_s`, which the orchestrator already writes), drawn under the spec label.
+static CHAR_TOK_S: std::sync::Mutex<[f64; 3]> = std::sync::Mutex::new([0.0; 3]);
+static CHAR_TTFT_MS: std::sync::Mutex<[f64; 3]> = std::sync::Mutex::new([0.0; 3]);
 
 fn side_of(role: &str, machine: &str) -> Option<usize> {
     if machine == "Mac" {
@@ -2707,6 +2723,8 @@ fn side_of(role: &str, machine: &str) -> Option<usize> {
         Some(0)
     } else if role == "robo" {
         Some(1)
+    } else if role == "mc" {
+        Some(2)
     } else {
         None
     }
@@ -4666,6 +4684,7 @@ mod tests {
             last: Some(now),
             robo: CbPerformer { name: "PC".into(), model: "Qwen4-35B-A3B UD-Q4_K_XL".into(), spec: "32GB RAM Gefo4060".into() },
             maru3: CbPerformer::default(),
+            mc: CbPerformer::default(),
         }
     }
 
@@ -5182,18 +5201,18 @@ mod char_tok_s_tests {
 
     #[test]
     fn tok_s_note_picks_the_side_by_machine_then_role_and_ignores_junk() {
-        *CHAR_TOK_S.lock().unwrap() = [0.0; 2];
+        *CHAR_TOK_S.lock().unwrap() = [0.0; 3];
         char_tok_s_note("mc", "", 50.0);
         char_tok_s_note("robo", "PC", 0.0);
         char_tok_s_note("robo", "PC", f64::NAN);
-        assert_eq!(*CHAR_TOK_S.lock().unwrap(), [0.0, 0.0]);
+        assert_eq!(*CHAR_TOK_S.lock().unwrap(), [0.0, 0.0, 50.0]);
         char_tok_s_note("maru3", "Mac", 38.4);
         char_tok_s_note("robo", "Mac", 41.0); // Mac standing in for PC: still Mac's speed
         char_tok_s_note("robo", "", 16.2);
-        assert_eq!(*CHAR_TOK_S.lock().unwrap(), [41.0, 16.2]);
+        assert_eq!(*CHAR_TOK_S.lock().unwrap(), [41.0, 16.2, 50.0]);
         assert_eq!(char_tok_s_text(0.0), None);
         assert_eq!(char_tok_s_text(38.4).as_deref(), Some("38.4 tok/s"));
-        *CHAR_TOK_S.lock().unwrap() = [0.0; 2];
+        *CHAR_TOK_S.lock().unwrap() = [0.0; 3];
     }
 }
 

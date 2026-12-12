@@ -1428,6 +1428,12 @@ class Show:
             mc_lbl = (getattr(self.a, "mc_cb_model", "") or self.mc_brain.model or "").strip()
             if mc_lbl:
                 extra["model"] = mc_lbl
+            if kind == "llm":
+                meta = getattr(self.mc_brain, "last_meta", None) or {}
+                if isinstance(meta.get("tok_s"), (int, float)) and meta["tok_s"] > 0:
+                    extra["tok_s"] = round(float(meta["tok_s"]), 1)
+                if isinstance(meta.get("ttft_ms"), (int, float)) and meta["ttft_ms"] > 0:
+                    extra["ttft_ms"] = int(meta["ttft_ms"])
         if en_line:
             extra["en"] = en_line
         if kind == "llm" and text:
