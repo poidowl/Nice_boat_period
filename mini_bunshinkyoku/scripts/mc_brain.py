@@ -70,6 +70,15 @@ _TECH_KANA: tuple[tuple[re.Pattern[str], str], ...] = tuple(
 )
 
 
+MC_SYSTEM_EN = (
+    "You are Nukumi, the lively MC of a 24/7 AI comedy & live-coding stream.\n"
+    "Comment on the backend action, live code upgrade, or Mac & PC's banter in ONE short, energetic English sentence (under 18 words).\n"
+    "Rules:\n"
+    "- Plain English only, 1 sentence, no markdown, no quotes, no emojis, no speaker label.\n"
+    "- Describe visible motion, visuals, or stage effects instead of raw code variable names."
+)
+
+
 def strip_mc_think(raw: str) -> str:
     """Nanbeige / Qwen 等の <think>...</think> や特殊制御トークンを剥がす。"""
     s = _THINK_CLOSED_RE.sub("", raw or "")
@@ -238,6 +247,7 @@ class McBrain:
         cooldown_s: float = 60.0,
         min_gap_s: float = 22.0,
         requester=None,
+        translator=None,
     ):
         self.url = (url or "").rstrip("/")
         self.model = (model or "").strip()
@@ -248,10 +258,12 @@ class McBrain:
         self.cooldown_s = float(cooldown_s)
         self.min_gap_s = float(min_gap_s)
         self._requester = requester
+        self._translator = translator
         self._down_until = 0.0
         self._last_spoke = 0.0
         self._warmed = False
         self.last_meta: dict = {}
+        self.last_en: str = ""
 
     def enabled(self) -> bool:
         return bool(self.url and self.model)
@@ -308,7 +320,15 @@ class McBrain:
         }
         return text, meta
 
-    def _ask_raw(self, user: str, *, mode: str, force: bool = False, max_tokens: int | None = None) -> tuple[str, dict] | None:
+    def _ask_raw(
+        self,
+        user: str,
+        *,
+        mode: str,
+        force: bool = False,
+        max_tokens: int | None = None,
+        system_prompt: str | None = None,
+    ) -> tuple[str, dict] | None:
         if not self.enabled():
             return None
         now = time.monotonic()
@@ -316,20 +336,23 @@ class McBrain:
             return None
         if not force and self._last_spoke > 0 and (now - self._last_spoke) < self.min_gap_s:
             return None
+        sys_p = system_prompt or (MC_SYSTEM_EN if self._translator is not None else MC_SYSTEM_BASE)
+        warm_u = "Start" if self._translator is not None else "開始"
+        warm_a = "Ready" if self._translator is not None else "了解"
         ctx = self.pc_gate.manzai() if (self.pc_gate is not None and hasattr(self.pc_gate, "manzai")) else nullcontext()
         try:
             with ctx:
                 if not self._warmed and self._requester is None:
                     # DeltaNet 再帰チェックポイントを system 末尾に打つための 1-token ウォームアップ
                     self._post_chat(
-                        [{"role": "system", "content": MC_SYSTEM_BASE}, {"role": "user", "content": "開始"}],
+                        [{"role": "system", "content": sys_p}, {"role": "user", "content": warm_u}],
                         max_tokens=1,
                     )
                     self._warmed = True
                 messages = [
-                    {"role": "system", "content": MC_SYSTEM_BASE},
-                    {"role": "user", "content": "開始"},
-                    {"role": "assistant", "content": "了解"},
+                    {"role": "system", "content": sys_p},
+                    {"role": "user", "content": warm_u},
+                    {"role": "assistant", "content": warm_a},
                     {"role": "user", "content": user},
                 ]
                 raw, meta = self._post_chat(messages, max_tokens=max_tokens)
@@ -341,11 +364,20 @@ class McBrain:
         return raw, (meta or {})
 
     def _ask(self, user: str, *, mode: str, force: bool = False, max_tokens: int | None = None) -> str | None:
+        self.last_en = ""
         res = self._ask_raw(user, mode=mode, force=force, max_tokens=max_tokens)
         if res is None:
             return None
         raw, meta = res
-        cleaned = clean_mc_line(raw)
+        if self._translator is not None:
+            en_clean = clean_en_diff_line(raw, max_chars=140)
+            if not en_clean:
+                self.last_meta = {"mode": mode, "ok": False, "err": "empty_en", **meta}
+                return None
+            self.last_en = en_clean
+            cleaned = clean_mc_line(self._translator(en_clean))
+        else:
+            cleaned = clean_mc_line(raw)
         if not cleaned:
             self.last_meta = {"mode": mode, "ok": False, "err": "empty_or_invalid", **meta}
             return None
@@ -359,6 +391,8 @@ class McBrain:
         if not act:
             return None
         user = f"{act}（{detail_ja.strip()}）" if detail_ja.strip() else act
+        if self._translator is not None:
+            user += "\nAnnounce this in ONE short energetic English sentence (under 16 words)."
         return self._ask(user, mode="narrate_action", force=force)
 
     @staticmethod
@@ -443,6 +477,30 @@ class McBrain:
         banter = [b.strip() for b in (recent_banter or []) if b and b.strip()][-2:]
         if banter:
             parts.append("直前の漫才のやりとり（自然に触れられれば軽く絡めてOK）:\n" + "\n".join(banter))
+        if self._translator is not None:
+            en_parts = [f"Code update ({layer or 'piece'}) on '{theme or label}'."]
+            if edit_summary:
+                en_parts.append(f"Summary: {edit_summary.strip()}")
+            if code_lines > 0:
+                en_parts.append(f"Total {int(code_lines)} lines.")
+            if snippets:
+                en_parts.append("Snippets:\n" + "\n".join(snippets[:6]))
+            if banter:
+                en_parts.append("Recent banter:\n" + "\n".join(banter))
+            en_parts.append("Summarize the visible upgrade in ONE short energetic English sentence (under 15 words).")
+            res = self._ask_raw("\n".join(en_parts), mode="narrate_code_change", force=force, max_tokens=56, system_prompt=MC_SYSTEM_EN)
+            if res is None:
+                return None, fb_en
+            raw, meta = res
+            en_clean = clean_en_diff_line(raw, max_chars=120) or fb_en
+            self.last_en = en_clean
+            ja_clean = clean_mc_line(self._translator(en_clean))
+            if not ja_clean:
+                self.last_meta = {"mode": "narrate_code_change", "ok": False, "err": "empty_or_invalid", **meta}
+                return None, en_clean
+            self._last_spoke = time.monotonic()
+            self.last_meta = {"mode": "narrate_code_change", "ok": True, **meta}
+            return ja_clean, en_clean
         parts.append(
             "コードのファイル名・変数名・関数名・行数は絶対に出さず、『どういう作用・効果があるか』を次の2行だけ出力して：\n"
             "JA: 画面や勝負がどう変わるか・どんな狙いの作用かを視聴者にわかりやすく自然な関西弁1文(50文字以内)\n"
@@ -496,9 +554,14 @@ class McBrain:
         if quark_insight:
             parts.append(f"PC(Quark長期記憶)の指摘: {quark_insight.strip()[:110]}")
         parts.append("直前のMacとPCの漫才:\n" + "\n".join(banter))
-        parts.append(
-            "二人の会話と今の画面制作を噛み合わせる、司会としての軽快な合いの手・ツッコミを自然な関西弁1文(50文字以内)で！"
-        )
+        if self._translator is not None:
+            parts.append(
+                "Add ONE short, witty English MC interjection tying their banter to the live visual (under 16 words, plain English only)."
+            )
+        else:
+            parts.append(
+                "二人の会話と今の画面制作を噛み合わせる、司会としての軽快な合いの手・ツッコミを自然な関西弁1文(50文字以内)で！"
+            )
         return self._ask("\n".join(parts), mode="chime_banter", max_tokens=110)
 
     def review_piece(

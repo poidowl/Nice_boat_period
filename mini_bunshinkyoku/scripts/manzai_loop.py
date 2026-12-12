@@ -241,6 +241,12 @@ def resolve_en_beep(mapped: str, en: str) -> str:
 
 def ja_system_for(k: str, beep: str | None = None) -> str:
     """グァンに渡す関西弁訳の system。ピー音の言葉を使わせる指示もここに足す（英語の生成文には入れない）。"""
+    if k == "mc":
+        return (
+            "Translate ONE short English line into lively, natural Osaka-ben Japanese for the live-stream MC 'Nukumi' "
+            "(1 sentence, under 55 chars, polite-casual Kansai host tone like 〜しましたで！ / 〜ですわ！). "
+            "Output ONLY the Japanese sentence. No quotes, no speaker name, no markdown, no English except PC/Mac/Python."
+        )
     sys_p = JA_SYSTEM.format(name=SPEAKER[k], pronoun=mc.PRONOUN[k], other=mc.PRONOUN[OTHER[k]])
     if k == "maru3":
         sys_p += (" For Mac: sound like an impatient, fiery old-school Osaka comic pushing up his glasses—"
@@ -1169,6 +1175,7 @@ class Show:
             mc_model,
             pc_gate=mc_pc_gate,
             min_gap_s=28.0,
+            translator=lambda en: self.ja_for(en, "mc", None, None),
         )
         ja_url = (getattr(args, "ja_url", "") or "").strip()
         ja_model = (getattr(args, "ja_model", "") or "").strip() or mc_model
