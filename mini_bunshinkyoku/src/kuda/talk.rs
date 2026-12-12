@@ -340,6 +340,17 @@ fn warmth(m: &mut Frame, grid: &[f64; 28], vowel: f64) {
     }
 }
 
+// Separate speaking pitch from the register centres used for spectral colour.
+// Keep the low register and let emphasis rise smoothly into a soft ceiling.
+fn mc_pitch(zone: usize, ratio: f64) -> f64 {
+    let f = [254., 286., 318.][zone] * ratio.max(0.);
+    if f > 340. {
+        340. + 62. * ((f - 340.) / 62.).tanh()
+    } else {
+        f.max(180.)
+    }
+}
+
 fn resolve(sc: &Score, x: &[f32], zone: usize) -> Option<Vec<Frame>> {
     let count = x.len().div_ceil(H);
     let h = grid::<28>(10800.);
@@ -648,8 +659,7 @@ fn resolve(sc: &Score, x: &[f32], zone: usize) -> Option<Vec<Frame>> {
     });
     for i in valid {
         let m = &mut rows[i];
-        let f = (327. * (CENTERS[zone] / 327.).powf(0.68) * (hz(m) / base).powf(1.24))
-            .clamp(180., 505.);
+        let f = mc_pitch(zone, hz(m) / base);
         set(m, f);
         let weights = CENTERS.map(|c| bell(f, c, 64.));
         let sum = weights.iter().sum::<f64>();
@@ -719,6 +729,18 @@ mod tests {
         assert_eq!(silent, [0; 52]);
     }
     use super::*;
+    #[test]
+    fn mc_pitch_preserves_register_order_and_softens_highs() {
+        for zone in 0..3 {
+            let mid = mc_pitch(zone, 1.);
+            assert!(mc_pitch(zone, 0.9) < mid && mid < mc_pitch(zone, 1.1));
+            assert!(mc_pitch(zone, 1.2) < mc_pitch(zone, 1.4));
+            assert!(mc_pitch(zone, 2.) <= 402.);
+            assert_eq!(mc_pitch(zone, 0.4), 180.);
+        }
+        assert!(mc_pitch(0, 1.) < mc_pitch(1, 1.));
+        assert!(mc_pitch(1, 1.) < mc_pitch(2, 1.));
+    }
     #[test]
     fn talk_registers() {
         assert_eq!(register("それでは、つぎの。"), 0);
