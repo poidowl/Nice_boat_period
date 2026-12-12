@@ -13,6 +13,8 @@
 //!   in-memory into `openssl s_client` (`ps aux` zero key)
 
 mod astra_spot;
+#[path = "kuda/nemotan.rs"]
+mod nemotan;
 
 use std::collections::VecDeque;
 use std::fs;
@@ -26,7 +28,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mini_bunshinkyoku::air::{AirEngine, AirTarget, FlashFrame, Utterance};
 use mini_bunshinkyoku::audio::{
-    encode_wav_mono16, mix_gong_samples, splice_beep_samples, GONG_MS, SAMPLE_RATE,
+    encode_wav_mono16, mix_gong_samples, GONG_MS, SAMPLE_RATE,
 };
 
 /// Gong (銅鑼) peak level and how far past the line's end its ring may run (ms).
@@ -1778,21 +1780,13 @@ fn synth_utterance(
         && mini_bunshinkyoku::roles::role_of(speaker) == mini_bunshinkyoku::roles::Role::Mc
         && !work_dir.join("talk_mc.off").exists()
         && std::env::var("TALK_MC").as_deref() != Ok("0");
-    let timed = synth_utterance_timed(spoken_kana, &opts, beep_readings)?;
+    let mut timed = synth_utterance_timed(spoken_kana, &opts, beep_readings)?;
+    if state == AirState::Beep {
+        nemotan::replace(&mut timed, &opts)?;
+    }
     let sr = timed.sr;
     let total_ms = (timed.pcm.len() as u64 * 1000 / sr.max(1) as u64) as u32;
     let mut samples = timed.pcm;
-
-    if state == AirState::Beep {
-        if timed.beep_ranges.is_empty() {
-            return Err("beep_splice_miss".into());
-        }
-        for (s_ms, e_ms) in timed.beep_ranges {
-            if splice_beep_samples(&mut samples, sr, s_ms, e_ms, 1000.0, 0.38) == 0 {
-                return Err("beep_splice_zero".into());
-            }
-        }
-    }
 
     // Chinese slipped into a manzai line: gong at about where it is spoken (its position in the
     // subtitle → the mora onset at that fraction; rough by design), panda from the same sample.

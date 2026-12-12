@@ -12,6 +12,7 @@ use std::{
 const H: i32 = 310;
 const W: i32 = PANEL_W;
 const PAGE_FRAMES: u64 = 9 * crate::stage::FPS as u64;
+const NEMOTAN: &str = include_str!("kuda/nemotan.rs");
 const TALK: &str = include_str!("kuda/talk.rs");
 const DEFAULT: &str = include_str!("../work/tts_live.jsonl");
 const MINT: [u8; 3] = [89, 233, 188];
@@ -84,7 +85,12 @@ fn render(raw: &str, rev: &str, res: &mut PollResult) -> Vec<Vec<u8>> {
             Verdict::Beep { .. } => continue,
             Verdict::Allow => {}
         }
-        let loc = TALK.lines().position(|l| l.trim() == code).map(|i| i + 1);
+        let (file, source) = match get("file").as_str() {
+            "nemotan" => ("nemotan", NEMOTAN),
+            "" | "talk" => ("talk", TALK),
+            _ => continue,
+        };
+        let loc = source.lines().position(|l| l.trim() == code).map(|i| i + 1);
         if kind == "CODE" && loc.is_none() {
             continue;
         }
@@ -113,7 +119,7 @@ fn render(raw: &str, rev: &str, res: &mut PollResult) -> Vec<Vec<u8>> {
         draw_text(&mut img, 24, 120, en, MUTED);
         fill(&mut img, 22, 150, 393, 62, [6, 14, 26]);
         let label = loc
-            .map(|n| format!("RUST   kuda/talk.rs   L{n}"))
+            .map(|n| format!("RUST   kuda/{file}.rs   L{n}"))
             .unwrap_or_else(|| "RUST   /   EXPERIMENT".into());
         draw_text(&mut img, 29, 156, &label, [112, 174, 231]);
         draw_text(&mut img, 29, 182, code, [196, 233, 255]);
