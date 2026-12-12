@@ -658,6 +658,36 @@ fn run_allpass_group4(
     }
 }
 
+fn score_options(opts: &KudaOptions) -> ScoreOptions {
+    let p = opts.preset.defaults();
+    ScoreOptions {
+        rate: opts.rate.unwrap_or(p.rate),
+        pau_s: opts.pau_s,
+        flat_hz: opts.flat_hz,
+        uta_hz: opts.uta_hz.clone(),
+        uta_portamento_sec: opts.uta_portamento_sec,
+        hz: opts.hz.unwrap_or(p.hz),
+        smile: opts.smile.unwrap_or(p.smile),
+        rd_base: opts.rd_base.unwrap_or(p.rd_base),
+        rd_tail: opts.rd_tail.unwrap_or(p.rd_tail),
+        scoop: opts.scoop.unwrap_or(p.scoop),
+        flat_timing: opts.flat_timing,
+        seed: opts.seed,
+        epi_len: opts.epi_len.unwrap_or(p.epi_len),
+        epi_area: opts.epi_area.unwrap_or(p.epi_area),
+        epi_flare: opts.epi_flare.unwrap_or(p.epi_flare),
+        phar_open: opts.phar_open.unwrap_or(p.phar_open),
+        vowel_contrast: opts.vowel_contrast.unwrap_or(p.vowel_contrast),
+        chink_scale: opts.chink_scale.unwrap_or(p.chink_scale),
+        epi_sway: opts.epi_sway.unwrap_or(p.epi_sway),
+        accent_lung: opts.accent_lung.unwrap_or(p.accent_lung),
+        flute_vib: opts.flute_vib.unwrap_or(p.flute_vib),
+        clear_artic: opts.clear_artic.unwrap_or(p.clear_artic),
+        homorganic_lab: opts.homorganic_lab.unwrap_or(p.homorganic_lab),
+        initial_lung: opts.initial_lung,
+    }
+}
+
 /// Synthesize Japanese speech waveform and WAV buffer from text (`tokiko` Carbon v0.2.4).
 pub fn synth_kuda(text: &str, opts: &KudaOptions) -> KudaOutput {
     let _ftz_guard = ScopedFlushDenormals::new();
@@ -706,34 +736,7 @@ pub fn synth_kuda(text: &str, opts: &KudaOptions) -> KudaOutput {
     let clear_artic = opts.clear_artic.unwrap_or(p.clear_artic);
     let sr_out = opts.sr_out;
 
-    let score_opts = ScoreOptions {
-        rate: opts.rate.unwrap_or(p.rate),
-        pau_s: opts.pau_s,
-        flat_hz: opts.flat_hz,
-        uta_hz: opts.uta_hz.clone(),
-        uta_portamento_sec: opts.uta_portamento_sec,
-        hz: opts.hz.unwrap_or(p.hz),
-        smile: opts.smile.unwrap_or(p.smile),
-        rd_base: opts.rd_base.unwrap_or(p.rd_base),
-        rd_tail: opts.rd_tail.unwrap_or(p.rd_tail),
-        scoop: opts.scoop.unwrap_or(p.scoop),
-        flat_timing: opts.flat_timing,
-        seed: opts.seed,
-        epi_len: opts.epi_len.unwrap_or(p.epi_len),
-        epi_area: opts.epi_area.unwrap_or(p.epi_area),
-        epi_flare: opts.epi_flare.unwrap_or(p.epi_flare),
-        phar_open: opts.phar_open.unwrap_or(p.phar_open),
-        vowel_contrast: opts.vowel_contrast.unwrap_or(p.vowel_contrast),
-        chink_scale: opts.chink_scale.unwrap_or(p.chink_scale),
-        epi_sway: opts.epi_sway.unwrap_or(p.epi_sway),
-        accent_lung: opts.accent_lung.unwrap_or(p.accent_lung),
-        flute_vib: opts.flute_vib.unwrap_or(p.flute_vib),
-        clear_artic,
-        homorganic_lab: opts.homorganic_lab.unwrap_or(p.homorganic_lab),
-        initial_lung: opts.initial_lung,
-    };
-
-    let mut sc = build_score(text, &score_opts);
+    let mut sc = build_score(text, &score_options(opts));
     if opts.astra_rings {
         rings(&mut sc, opts.seed);
     }
@@ -1784,3 +1787,4 @@ fn rings(sc: &mut super::score::Score, seed: i64) {
 
 #[path = "talk.rs"]
 mod talk;
+pub use talk::solo;

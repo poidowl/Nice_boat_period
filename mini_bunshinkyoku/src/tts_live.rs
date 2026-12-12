@@ -14,6 +14,7 @@ const W: i32 = PANEL_W;
 const PAGE_FRAMES: u64 = 9 * crate::stage::FPS as u64;
 const NEMOTAN: &str = include_str!("kuda/nemotan.rs");
 const TALK: &str = include_str!("kuda/talk.rs");
+const SOLO: &str = include_str!("kuda/solo.rs");
 const DEFAULT: &str = include_str!("../work/tts_live.jsonl");
 const MINT: [u8; 3] = [89, 233, 188];
 const MUTED: [u8; 3] = [156, 180, 211];
@@ -87,6 +88,7 @@ fn render(raw: &str, rev: &str, res: &mut PollResult) -> Vec<Vec<u8>> {
         }
         let (file, source) = match get("file").as_str() {
             "nemotan" => ("nemotan", NEMOTAN),
+            "solo" => ("solo", SOLO),
             "" | "talk" => ("talk", TALK),
             _ => continue,
         };
