@@ -1,6 +1,6 @@
-{"kind":"CODE","title":"司会の滑舌練習 ②","detail":"す・つ、し・ち を聞き比べ","en":"Listen for SU vs TSU and SHI vs CHI","code":"let phase = (t - e.a) / (b - e.a);","result":"「七時」「続いて」に注目"}
-{"kind":"CODE","title":"ち・つ は一瞬閉じる","detail":"息が出る前を静かに","en":"A brief closure before CHI and TSU","code":"release_db[i] += sibilant_db(e.c, phase);","result":"子音の出だしを最大7 dB抑える"}
-{"kind":"CODE","title":"さ・し は息をつなぐ","detail":"出だしを丸めて母音まで運ぶ","en":"Ease into S and SH, sustain the tail","code":"let ease = -2.5 * bell(phase, 0., 0.23);","result":"話す速さはそのまま"}
+{"kind":"CODE","title":"司会の滑舌練習 ③","detail":"心配・身体・深海の「ん」","en":"How N leads into P, T and K","code":"form[i][1] = nasal_f2(e.n_place, phase);","result":"次の子音に向けて響きを変える"}
+{"kind":"CODE","title":"「しんぱい」は唇で","detail":"パの前で響きを低く","en":"Lips close before P in shinpai","code":"Some(Place::Lab) => 890.,","result":"声の高さはそのまま"}
+{"kind":"CODE","title":"「しんたい」は舌先で","detail":"タの前で響きを高く","en":"Tongue tip prepares for T in shintai","code":"Some(Place::Alv) => 1480.,","result":"語末の「ん」は元の設定"}
 {"kind":"CODE","title":"司会が「ま」を練習中","detail":"声色の変化を７点で記録","en":"The host learns MA in seven steps","code":"ma_colour(&mut rows[i], step, mix);","result":"音程は司会のまま"}
 {"kind":"CODE","title":"次が「ん」なら口を閉じる","detail":"まん・また の違いを試す","en":"Close into N or keep MA open","code":"1. + open * if nasal { 5. } else { 3. }","result":"次の音に合わせて発声"}
 {"kind":"CODE","title":"母音の息を控えめに","detail":"子音と音の境目を残す","en":"Soften air inside voiced vowels","code":"quiet_vowel(&mut rows[i], mix * vowel[i]);","result":"母音の中央で最大10 dB減"}

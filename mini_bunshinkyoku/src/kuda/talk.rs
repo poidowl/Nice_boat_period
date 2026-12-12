@@ -4,7 +4,7 @@
 use crate::kuda::{
     rng::Rng,
     score::Score,
-    text::{Consonant as C, MoraKind},
+    text::{Consonant as C, MoraKind, Place},
 };
 use std::f64::consts::{PI, TAU};
 type Frame = [u8; 52];
@@ -544,6 +544,23 @@ fn sibilant_db(c: C, phase: f64) -> f64 {
     }
 }
 
+// A moraic nasal anticipates the next closure. These are partial F2
+// targets for this voice, not transcriptions of the following vowel.
+fn nasal_f2(place: Option<Place>, phase: f64) -> f64 {
+    let base = target("n")[1];
+    let goal = match place {
+        Some(Place::Lab) => 890.,
+        Some(Place::Alv) => 1480.,
+        Some(Place::Pal) => 1750.,
+        Some(Place::VelA) => 1290.,
+        Some(Place::Vel) => 1420.,
+        Some(Place::VelF) => 1590.,
+        _ => return base,
+    };
+    let u = (phase / 0.72).clamp(0., 1.);
+    base + (goal - base) * u * u * (3. - 2. * u)
+}
+
 fn resolve(sc: &Score, x: &[f32], zone: usize) -> Option<Vec<Frame>> {
     let count = x.len().div_ceil(H);
     let h = grid::<28>(10800.);
@@ -579,6 +596,10 @@ fn resolve(sc: &Score, x: &[f32], zone: usize) -> Option<Vec<Frame>> {
             }
             vo[i] = sample(&sc.vo_sm, i);
             form[i] = target(v);
+            if e.kind == MoraKind::N {
+                let phase = (t - e.a) / (e.e - e.a);
+                form[i][1] = nasal_f2(e.n_place, phase);
+            }
             let cons = t < b;
             if matches!(e.c, C::K | C::P | C::T | C::G | C::B | C::D | C::Ch | C::Ts) {
                 plosive[i] = bell(t, b - 0.018, 0.012)
@@ -972,6 +993,21 @@ pub(super) fn voice(sc: &Score, x: &[f32], text: &str) -> Option<Vec<f32>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn nasal_anticipates_the_next_place_without_changing_final_n() {
+        let base = target("n")[1];
+        for p in [Place::Lab, Place::Alv, Place::Pal, Place::VelA, Place::Vel, Place::VelF] {
+            assert_eq!(nasal_f2(Some(p), 0.), base);
+            let end = nasal_f2(Some(p), 1.);
+            assert_eq!(end, nasal_f2(Some(p), 0.8));
+            assert!((nasal_f2(Some(p), 0.36) - (base + end) / 2.).abs() < 1e-6);
+        }
+        assert!(nasal_f2(Some(Place::Lab), 1.) < base);
+        assert!(nasal_f2(Some(Place::Alv), 1.) > base);
+        assert_eq!(nasal_f2(Some(Place::Uvl), 1.), base);
+        assert_eq!(nasal_f2(None, 1.), base);
+    }
+
     #[test]
     fn sibilants_distinguish_friction_from_closure() {
         for c in [C::S, C::Sh, C::Ch, C::Ts] {
