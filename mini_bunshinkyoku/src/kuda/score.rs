@@ -166,6 +166,7 @@ pub struct Score {
     pub voiced_bool: Vec<bool>,
     pub events: Vec<MoraEvent>,
     pub final_lung: f64,
+    pub(crate) auto_breaths: Vec<(f64, f64)>,
 }
 
 /// Boxcar smoother matching `smooth1(x, ms)` in `kuda.mjs`.
@@ -901,6 +902,13 @@ fn vowel_plung(v: Option<Vowel>) -> f64 {
 }
 
 pub fn build_score(text: &str, opts: &ScoreOptions) -> Score {
+    score_pass(text, opts, &[])
+}
+
+#[path = "breath.rs"]
+pub(super) mod breath;
+
+fn score_pass(text: &str, opts: &ScoreOptions, cuts: &[usize]) -> Score {
     let clear_artic = opts.clear_artic;
     let homorganic_lab = opts.homorganic_lab;
     let norm_text = if clear_artic {
@@ -908,7 +916,18 @@ pub fn build_score(text: &str, opts: &ScoreOptions) -> Score {
     } else {
         text.to_string()
     };
-    let raw_ms = parse_moras(&norm_text);
+    let mut raw_ms = parse_moras(&norm_text);
+    let mut intake = Vec::new();
+    let mut offset = 0;
+    for &cut in cuts {
+        let idx = cut + offset;
+        if raw_ms[idx] != "、" {
+            raw_ms.insert(idx, "、".to_owned());
+            offset += 1;
+        }
+        intake.push(idx);
+    }
+    let mut auto_breaths = Vec::new();
     let is_singing = opts.uta_hz.as_ref().map(|u| !u.is_empty()).unwrap_or(false);
     let dec: Vec<_> = raw_ms.iter().map(|m| decode_mora(m)).collect();
 
@@ -931,6 +950,7 @@ pub fn build_score(text: &str, opts: &ScoreOptions) -> Score {
         }
     }
 
+    let mut starts = Vec::new();
     let mut mora_role = vec![0_i8; dec.len()];
     if clear_artic && !opts.flat_timing && !is_singing {
         let (_, phr_early) = annotate(&norm_text);
@@ -941,6 +961,9 @@ pub fn build_score(text: &str, opts: &ScoreOptions) -> Score {
             .map(|(i, _)| i)
             .collect();
         for p in phr_early {
+            if let Some(&idx) = non_pau_idx.get(p.start) {
+                starts.push(idx);
+            }
             let p_acc = p.accent.unwrap_or(0);
             if p_acc > 0 && p_acc <= p.len && p.start + p_acc - 1 < non_pau_idx.len() {
                 mora_role[non_pau_idx[p.start + p_acc - 1]] = 1;
@@ -975,7 +998,10 @@ pub fn build_score(text: &str, opts: &ScoreOptions) -> Score {
         if d.kind == MoraKind::Pau {
             let prev_len = if i > 0 { phrase_len[i - 1] } else { 3 };
             let next_len = if i + 1 < dec.len() { phrase_len[i + 1] } else { 3 };
-            let dur = if prev_len <= 1 && next_len <= 1 {
+            let dur = if intake.binary_search(&i).is_ok() {
+                auto_breaths.push((cur_t, cur_t + 0.29));
+                0.29
+            } else if prev_len <= 1 && next_len <= 1 {
                 0.17
             } else if prev_len <= 1 || next_len <= 1 {
                 0.16
@@ -2596,6 +2622,7 @@ pub fn build_score(text: &str, opts: &ScoreOptions) -> Score {
     }
 
     if clear_artic {
+        let mut cost = vec![0.0; n_ev];
         let mut cur_lung = opts.initial_lung;
         for t in 0..n {
             let ei = ev_idx[t];
@@ -2610,13 +2637,23 @@ pub fn build_score(text: &str, opts: &ScoreOptions) -> Score {
                     cur_lung = (cur_lung + (0.58 * fpz) / (0.63 * (ev.e - ev.a)).max(0.08)).min(0.95);
                 }
             } else if vo_tr[t] > 0.05 || fric_tr[t] > 0.05 {
-                cur_lung = (cur_lung - (0.105 * vo_tr[t] + 0.15 * fric_tr[t]) * fpz).max(0.36);
+                let used = (0.105 * vo_tr[t] + 0.15 * fric_tr[t]) * fpz;
+                if ei >= 0 {
+                    cost[ei as usize] += used;
+                }
+                cur_lung = (cur_lung - used).max(0.36);
                 p_lung_tr[t] *= 0.89 + 0.13 * cur_lung;
                 if voiced_bool[t] {
                     rd_tr[t] += 0.11 * (0.92 - cur_lung);
                 }
             }
             lung_tr[t] = cur_lung;
+        }
+        if cuts.is_empty() && !is_singing && !opts.flat_timing {
+            let plan = breath::plan(&events, &cost, &starts, opts.initial_lung);
+            if !plan.is_empty() {
+                return score_pass(text, opts, &plan);
+            }
         }
     }
 
@@ -3045,5 +3082,6 @@ pub fn build_score(text: &str, opts: &ScoreOptions) -> Score {
         voiced_bool,
         events,
         final_lung,
+        auto_breaths,
     }
 }

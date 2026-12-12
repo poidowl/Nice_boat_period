@@ -1733,11 +1733,12 @@ pub fn synth_kuda(text: &str, opts: &KudaOptions) -> KudaOutput {
         out44
     };
 
-    let samples = if opts.talk_mc && sr_out == 24_000 && opts.uta_hz.is_none() {
+    let mut samples = if opts.talk_mc && sr_out == 24_000 && opts.uta_hz.is_none() {
         talk::voice(&sc, &samples, text).unwrap_or(samples)
     } else {
         samples
     };
+    super::score::breath::inhale(&mut samples, sr_out, &sc.auto_breaths);
     let wav = encode_wav(&samples, sr_out);
     KudaOutput {
         samples,
