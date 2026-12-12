@@ -1,5 +1,5 @@
 //! Spoken broadcast mask. Discard the full Fuse interval before inserting
-//! the four-mora cue. Never mix the censored PCM back into the transition.
+//! Soft Pi or the legacy cue. Never mix the censored PCM back into the transition.
 use mini_bunshinkyoku::audio::SAMPLE_RATE;
 use mini_bunshinkyoku::kuda::{synth_utterance_timed, KudaOptions, KudaPreset, TimedUtterance};
 
@@ -87,7 +87,42 @@ fn cue(opts: &KudaOptions) -> Result<TimedUtterance, String> {
     Ok(tag)
 }
 
-pub(super) fn replace(line: &mut TimedUtterance, opts: &KudaOptions) -> Result<(), String> {
+fn soft_cue() -> TimedUtterance {
+    use mini_bunshinkyoku::kuda::{synth::soft_pi, MouthSpan};
+    TimedUtterance {
+        voice_route: "Soft Pi / KOE1",
+        sr: SAMPLE_RATE,
+        pcm: soft_pi().to_vec(),
+        beep_ranges: Vec::new(),
+        mora_starts_ms: vec![0],
+        mouth: vec![
+            MouthSpan {
+                start_ms: 0,
+                end_ms: 85,
+                shape: "n",
+                depth: 1.,
+            },
+            MouthSpan {
+                start_ms: 85,
+                end_ms: 1100,
+                shape: "i",
+                depth: 1.,
+            },
+            MouthSpan {
+                start_ms: 1100,
+                end_ms: 1180,
+                shape: "-",
+                depth: 0.,
+            },
+        ],
+    }
+}
+
+pub(super) fn replace(
+    line: &mut TimedUtterance,
+    opts: &KudaOptions,
+    legacy: bool,
+) -> Result<Vec<(usize, usize)>, String> {
     if line.sr != SAMPLE_RATE || line.beep_ranges.is_empty() {
         return Err("beep_splice_miss".into());
     }
@@ -105,7 +140,14 @@ pub(super) fn replace(line: &mut TimedUtterance, opts: &KudaOptions) -> Result<(
         }
         spans.push((a, b));
     }
-    let tag = cue(opts)?;
+    let tag = if legacy { cue(opts)? } else { soft_cue() };
+    let mut windows = Vec::new();
+    let mut removed = 0;
+    for &(a, b) in &spans {
+        let start = a as usize * MS - removed + windows.len() * tag.pcm.len();
+        windows.push((start, start + tag.pcm.len()));
+        removed += (b - a) as usize * MS;
+    }
     let dur = (tag.pcm.len() / MS) as u32;
     // Work backwards so earlier cuts still use original coordinates.
     for &(a, b) in spans.iter().rev() {
@@ -124,7 +166,7 @@ pub(super) fn replace(line: &mut TimedUtterance, opts: &KudaOptions) -> Result<(
             }
         };
         // Flash still indexes the original masked text. The mouth follows
-        // the actual four new syllables, never the original phonemes.
+        // the replacement audio, never the original phonemes.
         for t in &mut line.mora_starts_ms {
             *t = remap(*t);
         }
@@ -156,13 +198,32 @@ pub(super) fn replace(line: &mut TimedUtterance, opts: &KudaOptions) -> Result<(
     }
     line.mouth.sort_by_key(|s| s.start_ms);
     line.beep_ranges.clear();
-    Ok(())
+    Ok(windows)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use mini_bunshinkyoku::audio::encode_wav_mono16;
+    #[test]
+    fn repeated_soft_pi_masks_track_the_final_pcm() {
+        let opts = KudaOptions::default();
+        let mut t = synth_utterance_timed("あかとあかです", &opts, &["あか"]).unwrap();
+        for &(a, b) in &t.beep_ranges {
+            t.pcm[a as usize * MS..b as usize * MS].fill(i16::MIN);
+        }
+        let windows = replace(&mut t, &opts, false).unwrap();
+        assert_eq!(windows.len(), 2);
+        assert!(!t.pcm.contains(&i16::MIN));
+        assert!(t.mouth.windows(2).all(|w| w[0].end_ms <= w[1].start_ms));
+        assert!(t.mora_starts_ms.windows(2).all(|w| w[0] <= w[1]));
+        for (a, b) in windows {
+            assert_eq!(b - a, 1180 * MS);
+            assert_eq!(&t.pcm[a..b], soft_cue().pcm.as_slice());
+        }
+        assert!(replace(&mut t, &opts, false).is_err());
+    }
+
     #[test]
     fn neon_duo_keep_voice_and_transpose_after_overrides() {
         use mini_bunshinkyoku::kuda::{apply_voice_override, VoiceBank};
@@ -187,7 +248,7 @@ mod tests {
                 let mut demo =
                     synth_utterance_timed("きょうの、おやつは、ぷりんです。", &opts, &["ぷりん"])
                         .unwrap();
-                replace(&mut demo, &opts).unwrap();
+                replace(&mut demo, &opts, true).unwrap();
                 for (label, t) in [("solo", &tag), ("line", &demo)] {
                     std::fs::write(
                         format!("{dir}/{speaker}-{label}.wav"),
@@ -226,7 +287,7 @@ mod tests {
         }
         t.beep_ranges.push(ranges[0]);
         t.beep_ranges.reverse();
-        replace(&mut t, &opts).unwrap();
+        replace(&mut t, &opts, true).unwrap();
         assert_eq!(t.pcm.len(), old_len - removed + 2 * tag.pcm.len());
         assert!(!t.pcm.contains(&i16::MIN));
         let a = ranges[0].0 as usize * MS;
@@ -234,7 +295,7 @@ mod tests {
         assert!(t.mouth.windows(2).all(|w| w[0].end_ms <= w[1].start_ms));
         assert!(t.mora_starts_ms.windows(2).all(|w| w[0] <= w[1]));
         assert!(t.mouth.last().unwrap().end_ms as usize * MS < t.pcm.len());
-        assert!(replace(&mut t, &opts).is_err());
+        assert!(replace(&mut t, &opts, true).is_err());
         if let Ok(dir) = std::env::var("NEMO_PREVIEW") {
             for (name, base) in [("low", 136.), ("mid", 180.), ("high", 296.)] {
                 let v = KudaOptions {
@@ -248,7 +309,7 @@ mod tests {
                 let mut demo =
                     synth_utterance_timed("きょうの、おやつは、ぷりんです。", &v, &["ぷりん"])
                         .unwrap();
-                replace(&mut demo, &v).unwrap();
+                replace(&mut demo, &v, true).unwrap();
                 std::fs::write(
                     format!("{dir}/demo-{name}.wav"),
                     encode_wav_mono16(demo.sr, &demo.pcm),

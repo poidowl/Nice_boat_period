@@ -89,7 +89,40 @@ pub struct FlashFrame {
     pub overlay: Arc<SubtitleOverlay>,
 }
 
+/// Labels are generated with the actual PCM, before the line is queued.
+#[derive(Default)]
+pub struct VoiceTrack {
+    pub body: &'static str,
+    pub mask: &'static str,
+    pub windows: Vec<(usize,usize)>,
+}
+
+impl VoiceTrack {
+    pub fn at(&self, cursor: usize) -> &'static str {
+        if self.windows.iter().any(|&(a,b)| (a..b).contains(&cursor)) {
+            self.mask
+        } else {
+            self.body
+        }
+    }
+}
+
+// Replace only the left header, preserving the lab status on its right.
+fn voice_badge(frame: &mut [u8], label: &str) {
+    if label.is_empty() { return; }
+    const STRIDE: usize = crate::selfportrait::PANEL_W as usize * 3;
+    let mut strip = [0u8; STRIDE*22];
+    for px in strip.chunks_exact_mut(3) { px.copy_from_slice(&[14,24,41]); }
+    crate::selfportrait::draw_text(&mut strip,4,2,"NOW", [255,203,111]);
+    crate::selfportrait::draw_text(&mut strip,44,2,label,[89,233,188]);
+    for (i,row) in strip.chunks_exact(STRIDE).enumerate() {
+        let pos = ((24+i)*WIDTH + 20)*3;
+        frame[pos..pos+288*3].copy_from_slice(&row[..288*3]);
+    }
+}
+
 pub struct Utterance {
+    pub voice_track: VoiceTrack,
     pub air_id: u64,
     pub state: AirState,
     pub speaker: String,
@@ -430,6 +463,7 @@ impl AirEngine {
             let start_clock = Instant::now();
 
             loop {
+                let mut voice_now = "";
                 let mut lip_now: Option<(Arc<Vec<MouthSpan>>, u32)> = None;
                 let mut panda_now = false;
                 let mut en_now: Option<Arc<SubtitleOverlay>> = None;
@@ -496,6 +530,7 @@ impl AirEngine {
                             let m = chunk_mouth_open(&pcm_chunk);
                             if frame_cursor < active.utt.samples.len() {
                                 let t_ms = (frame_cursor as u64 * 1000 / SAMPLE_RATE as u64) as u32;
+                                voice_now = active.utt.voice_track.at(frame_cursor);
                                 lip_now = Some((Arc::clone(&active.utt.mouth), t_ms));
                                 en_now = active.utt.en_overlay_at(frame_cursor);
                             }
@@ -557,6 +592,9 @@ impl AirEngine {
                     if let Some(en) = en_now.as_deref() {
                         crate::stage::draw_en_flash(&mut frame_buf, en);
                     }
+                }
+                if matches!(state, AirState::Live | AirState::Beep) {
+                    voice_badge(&mut frame_buf,voice_now);
                 }
                 let render_dt = render_t0.elapsed();
                 crate::m1_meter::note_render(render_dt);
@@ -822,6 +860,7 @@ mod tests {
             ],
             cue: SceneCue::default(),
             brain: String::new(),
+            voice_track: VoiceTrack::default(),
             post_pad_frames: 0,
             fx_panda_sample: None,
             mouth: Arc::new(Vec::new()),
@@ -845,6 +884,7 @@ mod tests {
             flash: Vec::new(),
             cue: SceneCue::default(),
             brain: String::new(),
+            voice_track: VoiceTrack::default(),
             post_pad_frames: 0,
             fx_panda_sample: None,
             mouth: Arc::new(Vec::new()),

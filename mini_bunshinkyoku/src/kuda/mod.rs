@@ -235,6 +235,7 @@ pub fn synth_utterance_pcm(
 
 /// PCM plus per-mora onsets (ms, on the same trimmed timeline as `pcm`).
 pub struct TimedUtterance {
+    pub voice_route: &'static str,
     pub sr: u32,
     pub pcm: Vec<i16>,
     pub beep_ranges: Vec<(u32, u32)>,
@@ -295,32 +296,8 @@ pub fn mouth_spans(events: &[MoraEvent], trim_ms: u32) -> Vec<MouthSpan> {
     out
 }
 
-pub fn synth_utterance_timed(
-    spoken_kana: &str,
-    opts: &KudaOptions,
-    beep_readings: &[&str],
-) -> Result<TimedUtterance, String> {
-    let check_moras: Vec<String> = parse_moras(spoken_kana)
-        .into_iter()
-        .filter(|m| m != "、")
-        .collect();
-    if check_moras.is_empty() {
-        return Err("empty_phonetic_moras".to_string());
-    }
-
-    let out = synth_kuda(spoken_kana, opts);
-    let mut pcm = Vec::with_capacity(out.samples.len());
-    for &s in &out.samples {
-        let v = (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
-        pcm.push(v);
-    }
-
-    let spoken_events: Vec<&MoraEvent> = out
-        .events
-        .iter()
-        .filter(|ev| ev.kind != MoraKind::Pau && !ev.raw.is_empty())
-        .collect();
-
+// Always resolve the cut against the engine that produced the PCM.
+fn mask_ranges(spoken_events: &[&MoraEvent], beep_readings: &[&str]) -> Result<Vec<(u32, u32)>, String> {
     let mut beep_ranges = Vec::new();
     for &target in beep_readings {
         let needle: Vec<String> = parse_moras(target)
@@ -349,6 +326,37 @@ pub fn synth_utterance_timed(
         }
     }
 
+    Ok(beep_ranges)
+}
+
+pub fn synth_utterance_timed(
+    spoken_kana: &str,
+    opts: &KudaOptions,
+    beep_readings: &[&str],
+) -> Result<TimedUtterance, String> {
+    let check_moras: Vec<String> = parse_moras(spoken_kana)
+        .into_iter()
+        .filter(|m| m != "、")
+        .collect();
+    if check_moras.is_empty() {
+        return Err("empty_phonetic_moras".to_string());
+    }
+
+    let out = synth_kuda(spoken_kana, opts);
+    let mut pcm = Vec::with_capacity(out.samples.len());
+    for &s in &out.samples {
+        let v = (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+        pcm.push(v);
+    }
+
+    let spoken_events: Vec<&MoraEvent> = out
+        .events
+        .iter()
+        .filter(|ev| ev.kind != MoraKind::Pau && !ev.raw.is_empty())
+        .collect();
+
+    let mut beep_ranges = mask_ranges(&spoken_events, beep_readings)?;
+
     // Trim excess leading dead silence beyond 40ms so voice & lip-sync start on the exact frame
     // the subtitle card appears, keeping `beep_ranges` shifted by the exact trimmed duration.
     let first_sound = pcm.iter().position(|&s| s.unsigned_abs() > 24).unwrap_or(0);
@@ -375,6 +383,7 @@ pub fn synth_utterance_timed(
     let mouth = mouth_spans(&out.events, applied_trim_ms);
 
     Ok(TimedUtterance {
+        voice_route: out.voice_route,
         sr: out.sr,
         pcm,
         beep_ranges,
