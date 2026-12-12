@@ -1,5 +1,5 @@
+{"kind":"CODE","file":"solo","title":"Mac にかわいげをひとさじ","detail":"母音の終わりで息も一緒に引く","en":"Mac keeps the beat and softens the tail","code":"mac_smile(&sc, &mut rows);","result":"音程と口の動きはそのまま"}
 {"kind":"CODE","file":"nemotan","title":"伏字の声は Soft Pi","detail":"声の設計図から「ぴー」を合成","en":"A soft sung PI for masked words","code":"pcm: soft_pi().to_vec(),","result":"声の切り替えと口の動きを同期"}
-{"kind":"CODE","file":"solo","title":"Mac の漫才を聞き比べ","detail":"伏字の前後も同じ声で続ける","en":"Mac keeps Solo around the mask","code":"voice_route: \"Astra Solo / KOE1\",","result":"再生中の合成方式を左上に表示"}
 {"kind":"CODE","file":"solo","title":"漫才に Astra Solo 登場","detail":"PC と Mac は Neon の抑揚を継承","en":"PC and Mac keep the Neon melody","code":"set(m, f * shift);","result":"声の高さは二人それぞれ"}
 {"kind":"CODE","file":"solo","title":"マイクの風音を抑える","detail":"破裂音と母音で息の強さを調整","en":"Soften bursts without changing pitch","code":"soften_air(sc, &mut rows);","result":"声の芯はそのまま"}
 {"kind":"CODE","title":"司会の滑舌練習 ⑤","detail":"ザ・ジ・ヤ・ワの発声動作","en":"Plan a gesture for each Z, J, Y or W","code":"if let Some(action) = plan {","result":"ひとつの動作を10ミリ秒ごとに展開"}
