@@ -395,6 +395,107 @@ fn talk_colour(m: &mut Frame, h: &[f64; 28], vowel: f64) {
     }
 }
 
+// Gesture01: 7 snapshots of the 28 voiced ERB bands from the two
+// /maN/ examples. No waveform, pitch, residual phase or noise data.
+const MA: [[u8; 28]; 7] = [
+    [
+        135, 135, 135, 134, 126, 117, 108, 97, 88, 88, 82, 75, 83, 76, 55, 48, 49, 45, 40, 17, 26,
+        27, 28, 2, 0, 0, 14, 0,
+    ],
+    [
+        133, 133, 133, 133, 131, 129, 126, 125, 128, 134, 138, 130, 119, 118, 98, 78, 63, 61, 65,
+        92, 76, 88, 63, 45, 17, 27, 49, 18,
+    ],
+    [
+        136, 136, 136, 136, 135, 134, 133, 132, 132, 140, 150, 155, 146, 148, 133, 110, 97, 89, 87,
+        108, 103, 106, 79, 61, 35, 38, 67, 34,
+    ],
+    [
+        135, 135, 135, 135, 134, 134, 136, 138, 142, 147, 154, 159, 152, 149, 139, 116, 104, 96,
+        98, 122, 113, 118, 88, 72, 36, 37, 70, 45,
+    ],
+    [
+        138, 138, 138, 138, 138, 138, 140, 142, 148, 152, 150, 144, 136, 138, 126, 103, 93, 79, 79,
+        104, 103, 111, 81, 59, 47, 36, 71, 59,
+    ],
+    [
+        146, 146, 146, 146, 146, 142, 136, 130, 122, 116, 109, 102, 96, 103, 101, 81, 74, 69, 56,
+        61, 60, 83, 56, 33, 26, 19, 42, 44,
+    ],
+    [
+        147, 147, 147, 147, 147, 144, 139, 130, 121, 113, 107, 97, 86, 94, 100, 89, 73, 72, 58, 58,
+        47, 78, 69, 22, 14, 4, 24, 39,
+    ],
+];
+
+fn ma_colour(m: &mut Frame, step: f64, mix: f64) {
+    let f = hz(m);
+    if f == 0. || mix <= 0. {
+        return;
+    }
+    let step = step.clamp(0., 6.);
+    let k = (step as usize).min(5);
+    let u = step - k as f64;
+    let body: [f64; 28] = std::array::from_fn(|j| val(m[4 + j]));
+    let gesture: [f64; 28] =
+        std::array::from_fn(|j| val(MA[k][j]) * (1. - u) + val(MA[k + 1][j]) * u);
+    // Match harmonic energy at the host's F0; restrict large excursions.
+    let level = energy(&body, f);
+    let offset = level - energy(&gesture, f);
+    let mut next = body;
+    for j in 0..28 {
+        let delta = (gesture[j] + offset - body[j]).clamp(-12., 12.);
+        next[j] += mix * delta * if j < 18 { 0.58 } else { 0.22 };
+    }
+    let trim = level - energy(&next, f);
+    for j in 0..28 {
+        m[4 + j] = q(next[j] + trim);
+    }
+}
+
+fn quiet_vowel(m: &mut Frame, mix: f64) {
+    if hz(m) == 0. || mix <= 0. {
+        return;
+    }
+    for air in &mut m[40..] {
+        *air = q(val(*air) - 10. * mix);
+    }
+}
+
+fn gestures(sc: &Score, rows: &mut [Frame], vowel: &[f64]) {
+    for (idx, e) in sc.events.iter().enumerate() {
+        if e.devoiced || e.v.is_none() || e.e <= e.c_end {
+            continue;
+        }
+        let ma = e.c == C::M && !e.pal && e.v.map(|v| v.as_str()) == Some("a");
+        let nasal = sc
+            .events
+            .get(idx + 1)
+            .is_some_and(|n| n.kind == MoraKind::N);
+        let last = ((e.e * 100.).ceil() as usize).min(rows.len());
+        for i in (e.a * 100.) as usize..last {
+            let t = (i as f64 + 0.5) * 0.01;
+            if t < e.a || t >= e.e {
+                continue;
+            }
+            if ma && e.c_end > e.a {
+                let step = if t < e.c_end {
+                    (t - e.a) / (e.c_end - e.a)
+                } else {
+                    let open = (t - e.c_end) / (e.e - e.c_end);
+                    1. + open * if nasal { 5. } else { 3. }
+                };
+                let mix = ((t - e.a).min(e.e - t) / 0.025).clamp(0., 1.);
+                ma_colour(&mut rows[i], step, mix);
+            }
+            // Protect consonants and both sides of the vowel boundary.
+            let inside = (t - e.c_end).min(e.e - t);
+            let mix = ((inside - 0.015) / 0.025).clamp(0., 1.);
+            quiet_vowel(&mut rows[i], mix * vowel[i]);
+        }
+    }
+}
+
 fn resolve(sc: &Score, x: &[f32], zone: usize) -> Option<Vec<Frame>> {
     let count = x.len().div_ceil(H);
     let h = grid::<28>(10800.);
@@ -742,6 +843,7 @@ fn resolve(sc: &Score, x: &[f32], zone: usize) -> Option<Vec<Frame>> {
         smile(m, &h, spread[i] * w[i], end[i]);
         talk_colour(m, &h, w[i]);
     }
+    gestures(sc, &mut rows, &vowel);
     Some(rows)
 }
 
@@ -806,6 +908,36 @@ pub(super) fn voice(sc: &Score, x: &[f32], text: &str) -> Option<Vec<f32>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ma_keeps_clock_and_energy_and_separates_air() {
+        use super::*;
+        for f in [190., 296., 450.] {
+            let mut m = [108; 52];
+            set(&mut m, f);
+            let before = m;
+            let level =
+                |a: &Frame| energy(&a[4..32].iter().copied().map(val).collect::<Vec<_>>(), f);
+            for step in [0., 1.5, 3., 6.] {
+                m = before;
+                ma_colour(&mut m, step, 1.);
+                assert_eq!(m[..4], before[..4]);
+                assert_eq!(m[32..], before[32..]);
+                assert_ne!(m[4..32], before[4..32]);
+                assert!((level(&m) - level(&before)).abs() < 0.3);
+                let voiced = m;
+                quiet_vowel(&mut m, 1.);
+                assert_eq!(m[..40], voiced[..40]);
+                assert_eq!(m[40..], [88; 12]);
+            }
+        }
+        let mut gap = [0; 52];
+        gap[40] = 110;
+        let orig = gap;
+        ma_colour(&mut gap, 3., 1.);
+        quiet_vowel(&mut gap, 1.);
+        assert_eq!(gap, orig);
+    }
+
     #[test]
     fn vowel_body_keeps_pitch_air_and_upper_bands() {
         let h = grid::<28>(10800.);
