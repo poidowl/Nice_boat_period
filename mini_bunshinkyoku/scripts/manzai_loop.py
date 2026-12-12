@@ -573,6 +573,8 @@ class Brain:
             body["id_slot"] = id_slot
         elif self.is_quark():
             body["id_slot"] = qc.FAST_SLOT
+        if self.is_vision_gemma():
+            body["cache_prompt"] = False
         if self.logprobs_ok:
             # 書いた各トークンの確率（意外さ＝ボケ度の材料）。OpenAI 形式と llama.cpp 形式の両方を頼む。
             body.update(logprobs=True, top_logprobs=1, n_probs=1)
@@ -2026,11 +2028,18 @@ class Show:
             is_vis_gemma = getattr(brain, "is_vision_gemma", lambda: False)()
             user_payload: str | list[dict] = user
             if k == "robo" and is_vis_gemma:
-                system += (
-                    " You are directly seeing the live coding canvas (FULL view + 4 zoomed quadrants). "
-                    "React to concrete visual details you actually see drawn on the canvas in ONE punchy English line!"
+                # E4B (:8082) は完全ステートレス: 過去の自分の発言履歴を積まず、直前の Mac の1文＋今の5画面だけ渡す
+                last_mac = next((t for kk, t in reversed(self.en_lines) if kk == "maru3"), "")
+                stateless_user = (
+                    f"Mac just said: {last_mac}\n" if last_mac else ""
+                ) + "React to what you actually see on the live canvas right now in ONE fresh, punchy English sentence (under 20 words)."
+                system = (
+                    persona_en(k)
+                    + " You are directly seeing the live coding canvas (FULL view + 4 zoomed quadrants). "
+                    + "Give ONE fresh, witty English line reacting to concrete visual details you see right now. "
+                    + "Do not repeat old metaphors or previous lines. Plain English only, no markdown, no quotes."
                 )
-                user_payload = _live_canvas_multimodal_content(self.work, user)
+                user_payload = _live_canvas_multimodal_content(self.work, stateless_user)
             t_call = time.monotonic()
             toks_fn = getattr(brain, "line_max_tokens", None)
             temp_fn = getattr(brain, "line_temperature", None)
@@ -2805,8 +2814,18 @@ class Show:
                          total=st.get("total"), moves=st.get("moves"), miscounts=st.get("miscounts"))
             elif subj.kind == "coop":
                 # 共同制作（T-46）。1回で1サイクル: PC が意見、Mac だけが書き足す。何も実行しない。
-                # 片方が落ちとるときは相方のモデルが代役（PC が応答せんのに待ち続けて、作品がゼロ行のまま止まらんように）
-                cbr = {k: (bb.url, bb.model, bb.gate) for k, bb in self.brains.items()}
+                # タンデム構成（PC が E4B かつ別ポートに CPU 26B の MC がある）時は、裏作業を CPU 側へ逃がして E4B の途中キャンセル連打を防ぐ
+                cbr: dict[str, tuple[str, str, sp.BrainGate | None]] = {
+                    k: (bb.url, bb.model, bb.gate) for k, bb in self.brains.items()
+                }
+                robo_b = self.brains.get("robo")
+                if (
+                    robo_b is not None
+                    and getattr(robo_b, "is_vision_gemma", lambda: False)()
+                    and self.mc_brain.enabled()
+                    and self.mc_brain.url != robo_b.url
+                ):
+                    cbr["robo"] = (self.mc_brain.url, self.mc_brain.model, None)
                 for k in self.down:
                     if k in cbr and OTHER[k] not in self.down:
                         cbr[k] = cbr[OTHER[k]]
