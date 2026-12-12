@@ -1337,6 +1337,7 @@ impl StageWorld {
         let toks = CHAR_TOK_S.lock().map(|g| *g).unwrap_or([0.0; 2]);
         let ttfts = CHAR_TTFT_MS.lock().map(|g| *g).unwrap_or([0.0; 2]);
         let (mac_model, pc_model) = cb_models();
+        let mc_cpu_model = cb_mc_model();
         let width = crate::nukumi_outfit::text_width_cjk;
         let keep_in = |cx: i32, w: i32| -> i32 {
             let x = cx - w / 2;
@@ -1411,6 +1412,24 @@ impl StageWorld {
                     TOK_S_LABEL_Y,
                     &t,
                     who.name_colour(),
+                    Some([10, 10, 14]),
+                    clip,
+                );
+            }
+            if who == Who::Pc && !mc_cpu_model.is_empty() && !crate::selfportrait::is_big_scroll() {
+                let cpu_label = format!("CPU: {mc_cpu_model}");
+                let cw = width(&cpu_label);
+                let cx_box = keep_in(cx, cw);
+                let y = PC_CPU_MODEL_Y;
+                fill_rect(buf, (cx_box - 6).max(clip.0), y - 2, (cw + 12).min(clip.1 - clip.0), 22, [12, 16, 28], 195);
+                crate::nukumi_outfit::draw_ui_text_clip(
+                    buf,
+                    WIDTH as i32,
+                    HEIGHT as i32,
+                    cx_box,
+                    y,
+                    &cpu_label,
+                    [165, 243, 252],
                     Some([10, 10, 14]),
                     clip,
                 );
@@ -3057,6 +3076,8 @@ pub const SPEC_LABEL_Y: i32 = MODEL_LABEL_Y + 24;
 pub const SPEC_PERF_GAP: i32 = 8;
 /// The live measured TTFT + tokens-per-second line sits below the spec label with a clear visual gap.
 pub const TOK_S_LABEL_Y: i32 = SPEC_LABEL_Y + 24 + SPEC_PERF_GAP;
+/// y of the tandem CPU-side LLM model badge above PC's head (right under the top-right telemetry strip).
+pub const PC_CPU_MODEL_Y: i32 = TELEMETRY_BAR_Y + 56;
 
 fn view_x(world_x: f32, camera_x: f32) -> i32 {
     (world_x + CROP_CENTRE_X as f32 - camera_x).round() as i32
@@ -3257,6 +3278,7 @@ struct CbManzai {
     last: Option<std::time::Instant>,
     robo: CbPerformer,
     maru3: CbPerformer,
+    mc: CbPerformer,
 }
 
 static CB_MANZAI: std::sync::Mutex<Option<CbManzai>> = std::sync::Mutex::new(None);
@@ -3284,6 +3306,7 @@ pub fn cb_manzai_note(role: &str, speaker: &str, model: &str, spec: &str, now: s
     let slot = match role {
         "robo" => &mut st.robo,
         "maru3" => &mut st.maru3,
+        "mc" => &mut st.mc,
         _ => return,
     };
     if !speaker.trim().is_empty() {
@@ -3316,6 +3339,13 @@ pub fn cb_models() -> (String, String) {
         or_default(st.map(|s| s.maru3.model.as_str()).unwrap_or(""), CB_MAC_MODEL),
         or_default(st.map(|s| s.robo.model.as_str()).unwrap_or(""), CB_PC_MODEL),
     )
+}
+
+/// Tandem CPU-side (MC) model name shown above PC's head; empty when not running a tandem CPU LLM.
+pub fn cb_mc_model() -> String {
+    let g = CB_MANZAI.lock().ok();
+    let st = g.as_ref().and_then(|g| g.as_ref());
+    st.map(|s| s.mc.model.clone()).unwrap_or_default()
 }
 
 /// What the comedians are doing when no ライブコンビ漫才コーディング step is known (plain manzai), and the MC.

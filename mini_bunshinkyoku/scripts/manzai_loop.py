@@ -1422,6 +1422,10 @@ class Show:
             en_line = self._translate_mc_en(text)
         self._pace()
         extra: dict = {}
+        if self.mc_brain.enabled():
+            mc_lbl = (getattr(self.a, "mc_cb_model", "") or self.mc_brain.model or "").strip()
+            if mc_lbl:
+                extra["model"] = mc_lbl
         if en_line:
             extra["en"] = en_line
         if kind == "llm" and text:
@@ -3050,6 +3054,8 @@ def build_args(argv=None):
                    help="司会（ぬくみ）専用 LLM エンドポイント（例: http://192.168.50.228:8081/v1）。空ならテンプレ司会のみ")
     p.add_argument("--mc-model", default=e("MANZAI_MC_MODEL", "qwen4-35b-a3b-gsq-rco-iq3_s"),
                    help="司会（ぬくみ）専用 LLM モデル名")
+    p.add_argument("--mc-cb-model", default=e("MANZAI_MC_CB_MODEL", ""),
+                   help="タンデム CPU 側（司会）の頭上表示用モデル名（例: Gemma4-26B-A4B Q4_0）")
     p.add_argument("--mc-every", type=int, default=int(e("MANZAI_MC_EVERY", "4")),
                    help="司会（ぬくみ）が漫才へ生ツッコミを差し込む間隔（Mac の発話回数、既定 4）")
     p.add_argument("--no-mc-llm", action="store_true",
