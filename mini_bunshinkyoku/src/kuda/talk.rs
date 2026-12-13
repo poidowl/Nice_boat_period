@@ -19,6 +19,8 @@ mod sweet10;
 mod sweet11;
 #[path = "sweet12.rs"]
 mod sweet12;
+#[path = "sweet13.rs"]
+mod sweet13;
 
 type Frame = [u8; 52];
 const H: usize = 240;
@@ -1449,9 +1451,39 @@ pub(super) fn voice(sc: &Score, x: &[f32], text: &str) -> Option<Vec<f32>> {
     sweet05::apply(&mut rows, sc, text);
     paired_pitch(&mut rows, sc, text);
     sweet09::apply(&mut rows, sc, x);
-    sweet10::apply(&mut rows, sc);
-    sweet11::apply(&mut rows, sc);
-    sweet12::apply(&mut rows, sc);
+    // Sweet 13 starts from 09. Never stack the two voice designs.
+    let style = std::env::var("KOE_SWEET13").unwrap_or_default();
+    if style == "0"
+        || [
+            "KOE_SWEET05",
+            "KOE_SWEET09",
+            "KOE_SWEET10",
+            "KOE_SWEET11",
+            "KOE_SWEET12",
+        ]
+        .iter()
+        .any(|key| std::env::var(key).as_deref() == Ok("0"))
+    {
+        sweet10::apply(&mut rows, sc);
+        sweet11::apply(&mut rows, sc);
+        sweet12::apply(&mut rows, sc);
+    } else if style != "09" {
+        let cues: Vec<_> = sc
+            .events
+            .iter()
+            .map(|e| sweet13::Cue {
+                start: e.a,
+                vowel: e.c_end,
+                end: e.e,
+                voiced: !e.devoiced && e.v.is_some(),
+                stop: matches!(e.c, C::K | C::T),
+                pause: e.kind == MoraKind::Pau,
+                front: matches!(e.v.map(|v| v.as_str()), Some("e" | "i")),
+                address: matches!(e.raw.as_str(), "ネ" | "ヨ" | "ね" | "よ"),
+            })
+            .collect();
+        sweet13::speak(&mut rows, &cues, text, &grid::<28>(10800.), energy);
+    }
     let mut y = render_mc(&rows, x.len());
     steady_distance(&rows, &mut y);
     let peak = y.iter().map(|z| z.abs()).fold(0f32, f32::max);
