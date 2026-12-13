@@ -131,11 +131,16 @@ main() {
   run_deryou_tick "$repo_dir" "$live_work_dir"
   python3 "$repo_dir/mini_bunshinkyoku/scripts/publish_live_gist.py" --work "$live_work_dir" --repo "$repo_dir" >/dev/null 2>&1 || true
 
-  # Tests are logged after the swap so a slow or failing run cannot block it.
+  # Release the sync lock right after the live swap so post-swap cargo tests
+  # never block the next auto-sync cycle (which used to stall up to 15 min).
+  rmdir "$lock_dir" 2>/dev/null || true
+
+  # Tests are logged after the swap in the background so a slow or failing run
+  # cannot block the next sync cycle.
   if [ "$used_remote_build" = "1" ]; then
-    log_remote_cargo_tests || log_cargo_tests "$repo_dir" || echo "[auto_sync] *** TESTS FAILED: could not run the test logger ***" >&2
+    (log_remote_cargo_tests || log_cargo_tests "$repo_dir" || echo "[auto_sync] *** TESTS FAILED: could not run the test logger ***" >&2) &
   else
-    log_cargo_tests "$repo_dir" || echo "[auto_sync] *** TESTS FAILED: could not run the test logger ***" >&2
+    (log_cargo_tests "$repo_dir" || echo "[auto_sync] *** TESTS FAILED: could not run the test logger ***" >&2) &
   fi
 
   if [ "$build_ok" != "1" ]; then
