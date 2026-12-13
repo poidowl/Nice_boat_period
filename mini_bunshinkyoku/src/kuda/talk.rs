@@ -1483,6 +1483,9 @@ pub(super) fn voice(sc: &Score, x: &[f32], text: &str) -> Option<Vec<f32>> {
             })
             .collect();
         sweet13::speak(&mut rows, &cues, text, &grid::<28>(10800.), energy);
+        if std::env::var("KOE_SWEET13_AIR").as_deref() != Ok("0") {
+            sweet10::vowel_air(&mut rows, sc);
+        }
     }
     let mut y = render_mc(&rows, x.len());
     steady_distance(&rows, &mut y);
