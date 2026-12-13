@@ -1589,6 +1589,62 @@ fn mc_sprinkle(rows: &mut [Frame], sc: &Score) {
     }
 }
 
+// Couple two spectral contrasts within each voiced vowel. The low contrast
+// drives the upper one in the opposite direction. Use a local reference
+// so a steady vowel has no correction. Never read across a voicing break.
+fn mc_link(rows: &mut [Frame], sc: &Score) {
+    if std::env::var("KOE_MC_SPRINKLE").as_deref() == Ok("0")
+        || std::env::var("KOE_MC_LINK").as_deref() == Ok("0") {
+        return;
+    }
+    let contrast = |m: &Frame| {
+        (0..4).map(|j| val(m[11+j]) - val(m[7+j])).sum::<f64>() * 0.25
+    };
+    for e in &sc.events {
+        if e.devoiced || e.v.is_none() || !matches!(e.kind, MoraKind::Cv | MoraKind::Long) {
+            continue;
+        }
+        let mut a = ((e.c_end + if e.pal { 0.020 } else { 0.005 }) * 100.).round() as usize;
+        let end = rows.len().min(((e.e - 0.005) * 100.).round() as usize);
+        while a < end {
+            if hz(&rows[a]) < 70. { a += 1; continue; }
+            let mut b = a + 1;
+            while b < end && hz(&rows[b]) >= 70. { b += 1; }
+            if b - a >= 5 {
+                let source = rows[a..b].to_vec();
+                for i in a+1..b-1 {
+                    let window = &source[(i-a).saturating_sub(4)..(b-a).min(i-a+5)];
+                    let local = window.iter().map(contrast).sum::<f64>() / window.len() as f64;
+                    let delta = contrast(&rows[i]) - local;
+                    let edge = (i-a).min(b-1-i).min(2) as f64 * 0.5;
+                    // Move the balance of the first few harmonics with the
+                    // speaker's own melodic turn. Keep pitch and timing intact.
+                    let f = hz(&rows[i]);
+                    let center = window.iter().map(|m| hz(m).log2()).sum::<f64>() / window.len() as f64;
+                    let rise = ((f.log2() - center) * 16.).tanh();
+                    let tilt = edge * (4.5 * rise - 0.85 * delta).clamp(-5., 5.);
+                    let turn = edge * 4.0 * ((delta + 1.5 * tilt) / 2.5).tanh();
+                    let old: [f64; 28] = std::array::from_fn(|j| val(rows[i][4+j]));
+                    let mut shape = old;
+                    for (s, w) in shape[2..13].iter_mut().zip(
+                        [-0.2, -0.65, -1., -1., -0.45, 0.45, 1., 1., 0.7, 0.35, 0.1]
+                    ) { *s += w * tilt; }
+                    let gain = (energy(&old, f) - energy(&shape, f)).clamp(-4., 4.);
+                    for (v, s) in rows[i][4..32].iter_mut().zip(shape) {
+                        if *v != 0 { *v = q(s + gain); }
+                    }
+                    for (v, w) in rows[i][22..32].iter_mut().zip(
+                        [0.15, 0.5, 0.85, 1., 0.5, -0.5, -1., -0.85, -0.5, -0.15]
+                    ) {
+                        if *v != 0 { *v = q(val(*v) + w * turn); }
+                    }
+                }
+            }
+            a = b;
+        }
+    }
+}
+
 pub(super) fn voice(sc: &Score, x: &[f32], text: &str) -> Option<Vec<f32>> {
     if x.is_empty()
         || x.len() > 30 * 24000
@@ -1659,6 +1715,7 @@ pub(super) fn voice(sc: &Score, x: &[f32], text: &str) -> Option<Vec<f32>> {
     }
     shared_vowel_filter(&mut rows, &sc.events);
     mc_sprinkle(&mut rows, sc);
+    mc_link(&mut rows, sc);
     let mut y = render_mc(&rows, x.len());
     steady_distance(&rows, &mut y);
     let peak = y.iter().map(|z| z.abs()).fold(0f32, f32::max);
