@@ -222,6 +222,76 @@ fn phrase_arcs(rows: &mut [Frame], events: &[crate::kuda::MoraEvent]) {
     arc55(&mut rows[start..]);
 }
 
+// On the final KOE1 grid use harmonic balance, not fixed formant bandwidth:
+// the same ERB envelope can hit very different partials at different F0s.
+fn vowel_balance(m: &mut Frame, h: &[f64; 28], mix: f64) {
+    let f = hz(m);
+    if f == 0. || mix <= 0. {
+        return;
+    }
+    let body: [f64; 28] = std::array::from_fn(|j| val(m[4 + j]));
+    let p: [f64; 6] =
+        std::array::from_fn(|k| pow(interp(&body, erb((k + 1) as f64 * f, 28, 10800.))));
+    let strongest = p.iter().copied().fold(0., f64::max);
+    let share = strongest / p.iter().sum::<f64>();
+    let spread = ((share - 0.68) / 0.24).clamp(0., 1.);
+    // Broaden only the shoulders of a dominant low peak. Keep the ring
+    // around 3.35 kHz, taper brighter upper partials, never filter the air.
+    let mut shaped = body;
+    for (j, &freq) in h.iter().enumerate() {
+        let shoulder =
+            (db(strongest) - body[j] - 3.).clamp(0., 5.) * ((1350. - freq) / 400.).clamp(0., 1.);
+        let silk = ((freq - 3500.) / 1550.).clamp(0., 1.);
+        shaped[j] += mix * (spread * shoulder - 2.5 * silk);
+    }
+    let trim = energy(&shaped, f) - energy(&body, f);
+    for j in 0..28 {
+        m[4 + j] = q(shaped[j] - trim);
+    }
+}
+
+fn smooth_vowel(span: &mut [Frame], h: &[f64; 28]) {
+    if span.len() < 4 {
+        return;
+    }
+    // Symmetric log-pitch curvature correction. Read original neighbours,
+    // preserve linear slides and skip gaps. No lag on the mora clock.
+    let mut prev = hz(&span[0]);
+    for i in 1..span.len() - 1 {
+        let f = hz(&span[i]);
+        let next = hz(&span[i + 1]);
+        let mix = (i.min(span.len() - 1 - i) as f64 / 2.).min(1.);
+        if prev > 0. && f > 0. && next > 0. {
+            let cents = 300. * (prev * next / (f * f)).log2();
+            set(
+                &mut span[i],
+                f * 2f64.powf(mix * cents.clamp(-30., 30.) / 1200.),
+            );
+            vowel_balance(&mut span[i], h, mix);
+        }
+        prev = f;
+    }
+}
+
+fn clear_vowels(rows: &mut [Frame], events: &[crate::kuda::MoraEvent]) {
+    if std::env::var("KOE_CLEAR_VOWELS").as_deref() == Ok("0") {
+        return;
+    }
+    let h = grid::<28>(10800.);
+    for e in events {
+        if e.devoiced || e.v.is_none() || !matches!(e.kind, MoraKind::Cv | MoraKind::Long) {
+            continue;
+        }
+        // Protect consonant release, the palatal glide and closing transition.
+        let onset = if e.pal { 0.024 } else { 0.010 };
+        let start = ((e.c_end + onset) * 100.).round() as usize;
+        let end = ((e.e * 100.).round() as usize).min(rows.len());
+        if start < end {
+            smooth_vowel(&mut rows[start..end], &h);
+        }
+    }
+}
+
 fn render(rows: &[Frame], n: usize) -> Vec<f32> {
     let trim = std::env::var("KOE_AIR_EDGE").as_deref() != Ok("0");
     render_air::<false>(rows, n, trim)
@@ -1258,6 +1328,7 @@ pub(super) fn voice(sc: &Score, x: &[f32], text: &str) -> Option<Vec<f32>> {
     };
     let mut rows = resolve(&controls, Some(x), register(text))?;
     phrase_arcs(&mut rows, &sc.events);
+    clear_vowels(&mut rows, &sc.events);
     let mut y = render(&rows, x.len());
     steady_distance(&rows, &mut y);
     let peak = y.iter().map(|z| z.abs()).fold(0f32, f32::max);
@@ -1275,6 +1346,46 @@ pub(super) fn voice(sc: &Score, x: &[f32], text: &str) -> Option<Vec<f32>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn vowel_balance_spreads_a_lone_partial_and_keeps_power() {
+        let h = grid::<28>(10800.);
+        let mut m = [0; 52];
+        set(&mut m, 320.);
+        for (j, &f) in h.iter().enumerate() {
+            m[4 + j] = q(-42. + 32. * bell(f, 320., 95.));
+        }
+        let old = m;
+        vowel_balance(&mut m, &h, 1.);
+        let body = |m: &Frame| m[4..32].iter().copied().map(val).collect::<Vec<_>>();
+        let (a, b) = (body(&old), body(&m));
+        let contrast = |x: &[f64]| interp(x, erb(320., 28, 10800.)) - interp(x, erb(640., 28, 10800.));
+        assert!(contrast(&b) < contrast(&a) - 3.);
+        assert!((energy(&b, 320.) - energy(&a, 320.)).abs() <= 0.26);
+        assert_eq!(m[..4], old[..4]);
+        assert_eq!(m[32..], old[32..]);
+    }
+    #[test]
+    fn vowel_smoothing_keeps_boundaries_and_gaps() {
+        let h = grid::<28>(10800.);
+        let mut rows = [[117; 52]; 11];
+        for m in &mut rows {
+            set(m, 240.);
+        }
+        set(&mut rows[3], 265.);
+        set(&mut rows[7], 0.);
+        let before = rows;
+        smooth_vowel(&mut rows, &h);
+        for i in [0, 6, 7, 8, 10] {
+            assert_eq!(rows[i], before[i]);
+        }
+        assert!(hz(&rows[3]) < 265. && hz(&rows[3]) > 260.);
+        assert_eq!(hz(&rows[5]), 240.);
+        for (a, b) in rows.iter().zip(before) {
+            assert_eq!(a[2..4], b[2..4]);
+            assert_eq!(a[32..], b[32..]);
+        }
+    }
+
     #[test]
     fn arc55_only_changes_pitch_and_keeps_the_register() {
         let mut rows = [[93; 52]; 100];
