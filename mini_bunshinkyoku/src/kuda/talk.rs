@@ -1543,6 +1543,52 @@ fn mc_loop_keeps_sixty_complete_rows_and_the_clock() {
     }
 }
 
+// MC only. A small pitch lift and a softer upper register on vowel entry,
+// releasing together. Style reference: VOICEVOX:満別花丸. No sample playback.
+fn mc_sprinkle(rows: &mut [Frame], sc: &Score) {
+    if std::env::var("KOE_MC_SPRINKLE").as_deref() == Ok("0") {
+        return;
+    }
+    let bands = grid::<28>(10800.);
+    for e in &sc.events {
+        if e.devoiced || e.v.is_none() || !matches!(e.kind, MoraKind::Cv | MoraKind::Long) {
+            continue;
+        }
+        let start = e.c_end + if e.pal { 0.018 } else { 0.005 };
+        let end = e.e - 0.005;
+        if end - start < 0.035 {
+            continue;
+        }
+        let open = e.v.map(|v| v.as_str()) == Some("a");
+        for i in (100. * start) as usize..rows.len().min((100. * end).ceil() as usize) {
+            let m = &mut rows[i];
+            let f = hz(m);
+            let t = (i as f64 + 0.5) * 0.010;
+            if f < 70. || t <= start || t >= end {
+                continue;
+            }
+            let u = (t - start) / (end - start);
+            let edge = ((t - start).min(end - t) / 0.020).min(1.);
+            let lift = edge * (1. - 0.55 * u);
+            let pitch = f * 2f64.powf(32. * lift / 1200.);
+            let old: [f64; 28] = std::array::from_fn(|j| val(m[4 + j]));
+            let shape: [f64; 28] = std::array::from_fn(|j| {
+                let h = bands[j];
+                let core = 1.5 * bell(h, 330., 230.);
+                let mid = if open { 2.1 * bell(h, 1250., 370.) } else { 0.9 * bell(h, 940., 320.) };
+                old[j] + edge * (core - mid) - lift * 5.5 * bell(h, 4450., 1080.)
+            });
+            let gain = (energy(&old, f) - energy(&shape, pitch)).clamp(-2., 2.);
+            set(m, pitch);
+            for (v, level) in m[4..32].iter_mut().zip(shape) {
+                if *v != 0 {
+                    *v = q(level + gain);
+                }
+            }
+        }
+    }
+}
+
 pub(super) fn voice(sc: &Score, x: &[f32], text: &str) -> Option<Vec<f32>> {
     if x.is_empty()
         || x.len() > 30 * 24000
@@ -1612,6 +1658,7 @@ pub(super) fn voice(sc: &Score, x: &[f32], text: &str) -> Option<Vec<f32>> {
         mc_motion(&mut rows);
     }
     shared_vowel_filter(&mut rows, &sc.events);
+    mc_sprinkle(&mut rows, sc);
     let mut y = render_mc(&rows, x.len());
     steady_distance(&rows, &mut y);
     let peak = y.iter().map(|z| z.abs()).fold(0f32, f32::max);
