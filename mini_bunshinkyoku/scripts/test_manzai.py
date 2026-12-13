@@ -540,6 +540,7 @@ class EndToEndTest(unittest.TestCase):
             log = [json.loads(x) for x in (work / "manzai_loop.log.jsonl").read_text(encoding="utf-8").splitlines()]
             self.assertTrue(any(e["ev"] == "dropped" for e in log))
             self.assertTrue(any(e["ev"] == "line" and e.get("standin") for e in log))
+            self.assertTrue(any(o.get("offline") == "robo" for o in air.seen))
             combo = json.loads((work / "manzai_combo.json").read_text(encoding="utf-8"))
             self.assertFalse(combo["measurements"]["robo"]["ok"])
 
@@ -561,6 +562,7 @@ class EndToEndTest(unittest.TestCase):
             self.assertFalse(show.down)
             self.assertFalse(show.brains["robo"].logprobs_ok)
             self.assertTrue(any(o["kind"] == "llm" and o["role"] == "robo" for o in air.seen))
+            self.assertFalse(any("offline" in o for o in air.seen))
 
 
 

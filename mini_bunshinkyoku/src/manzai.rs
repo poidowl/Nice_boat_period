@@ -145,6 +145,8 @@ pub struct ManzaiLine {
     pub machine: String,
     pub tok_s: f64,
     pub ttft_ms: f64,
+    /// Comma-separated roles (`maru3`, `robo`, `mc`) currently offline so Rust clears stale speed/TTFT metrics.
+    pub offline: String,
     /// Where the Chinese part of a comedian line starts, as a fraction (0..=1) of the subtitle
     /// (`zh_start` from the orchestrator). Drives the gong (銅鑼) and the panda. None = no Chinese.
     pub zh_start: Option<f64>,
@@ -318,6 +320,7 @@ pub fn parse_line(body: &str) -> Option<ManzaiLine> {
         machine: json_str(body, "machine").unwrap_or_default(),
         tok_s: json_f64(body, "tok_s").filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.0),
         ttft_ms: json_f64(body, "ttft_ms").filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.0),
+        offline: json_str(body, "offline").unwrap_or_default(),
         en: json_str(body, "en").map(|t| t.trim().to_string()).unwrap_or_default(),
         en_beep: if kind == LineKind::Llm {
             json_str(body, "en_beep").map(|t| t.trim().to_string()).unwrap_or_default()
@@ -804,5 +807,20 @@ mod tests {
         std::fs::write(dir.join("manzai_speed"), "9").unwrap();
         assert_eq!(gate.talk_speed(), TALK_SPEED_MAX);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_line_reads_offline_roles_csv() {
+        let with_off = parse_line(
+            r#"{"seq":11,"round":2,"speaker":"司会","text":"PCの様子を見とります","kind":"mc","role":"mc","offline":"maru3,robo"}"#,
+        )
+        .unwrap();
+        assert_eq!(with_off.offline, "maru3,robo");
+
+        let plain = parse_line(
+            r#"{"seq":12,"round":2,"speaker":"ロボアンカ","text":"ほないこか","kind":"llm","role":"robo"}"#,
+        )
+        .unwrap();
+        assert_eq!(plain.offline, "");
     }
 }

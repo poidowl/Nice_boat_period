@@ -2758,6 +2758,9 @@ fn main() {
                             &ml.spec,
                             Instant::now(),
                         );
+                        for off_role in ml.offline.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                            mini_bunshinkyoku::stage::char_clear_metrics(off_role, "");
+                        }
                         mini_bunshinkyoku::stage::char_tok_s_note(&ml.role, &ml.machine, ml.tok_s);
                         mini_bunshinkyoku::stage::char_ttft_note(&ml.role, &ml.machine, ml.ttft_ms);
                         let per_line = if manzai_gate.voice_map_on(Instant::now()) {

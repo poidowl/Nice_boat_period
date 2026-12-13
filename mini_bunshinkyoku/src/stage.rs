@@ -1351,11 +1351,12 @@ impl StageWorld {
             (Who::Pc, self.robo_x, pc_model.as_str(), pc_spec_shown, toks[1], ttfts[1]),
         ] {
             let cx = self.zoomed_x(dx, view_x(world_x, self.camera_x) + dx);
-            let mw = width(model);
+            let speed = char_speed_line(tok, ttft);
+            let shown_model = char_model_or_offline(model, speed.is_some());
+            let mw = width(shown_model);
             let mx = keep_in(cx, mw);
             let sw = width(spec);
             let sx = keep_in(cx, sw);
-            let speed = char_speed_line(tok, ttft);
             let mut x0 = mx.min(sx);
             let mut x1 = (mx + mw).max(sx + sw);
             if let Some(ref sp) = speed {
@@ -1364,7 +1365,7 @@ impl StageWorld {
                 x0 = x0.min(tx);
                 x1 = x1.max(tx + tw);
             }
-            caps.push((who, cx, model, mx, spec, speed, x0, x1));
+            caps.push((who, cx, shown_model, mx, spec, speed, x0, x1));
         }
         let inside = |c: &(Who, i32, &str, i32, &str, Option<String>, i32, i32)| c.1 >= clip.0 && c.1 < clip.1;
         if caps.len() == 2 && caps[0].6 < caps[1].7 + 6 && caps[1].6 < caps[0].7 + 6 {
@@ -1418,9 +1419,9 @@ impl StageWorld {
                 );
             }
             if who == Who::Pc && !mc_cpu_model.is_empty() && !crate::selfportrait::is_big_scroll() {
-                let cpu_label = format!("CPU: {mc_cpu_model}");
-                let ram_label = "32GB RAM";
                 let cpu_speed = char_speed_line(toks[2], ttfts[2]);
+                let cpu_label = format!("CPU: {}", char_model_or_offline(&mc_cpu_model, cpu_speed.is_some()));
+                let ram_label = "32GB RAM";
                 let cw = width(&cpu_label);
                 let rw = width(ram_label);
                 let sw_cpu = cpu_speed.as_deref().map(width).unwrap_or(0);
@@ -2753,6 +2754,17 @@ pub fn char_ttft_note(role: &str, machine: &str, ttft_ms: f64) {
     }
 }
 
+/// Clear a machine's speed and TTFT metrics when its LLM goes offline so its caption shows `OFFLINE`.
+pub fn char_clear_metrics(role: &str, machine: &str) {
+    let Some(side) = side_of(role, machine) else { return };
+    if let Ok(mut g) = CHAR_TOK_S.lock() {
+        g[side] = 0.0;
+    }
+    if let Ok(mut g) = CHAR_TTFT_MS.lock() {
+        g[side] = 0.0;
+    }
+}
+
 /// Top of the LIVE / theme HUD in the right column: 4 px under the JST clock pill (y 2..34).
 pub const HUD_RIGHT_Y: i32 = crate::m1_meter::CLOCK_Y + crate::m1_meter::CLOCK_H + 4;
 /// The お題 plate at the top of the centre column (above the English flash at y 56).
@@ -3101,6 +3113,11 @@ fn char_speed_line(tok: f64, ttft_ms: f64) -> Option<String> {
     }
 }
 
+/// Shown in place of the model name whenever a machine's `tok/s` & `TTFT` line is blank (no LLM loaded / offline).
+fn char_model_or_offline(model: &str, has_speed: bool) -> &str {
+    if has_speed { model } else { CB_MODEL_OFFLINE }
+}
+
 /// y of the full model name: just under the desk ticks (desk line 468, ticks 472..488). Fixed on screen (not zoomed).
 pub const MODEL_LABEL_Y: i32 = 492;
 /// y of the machine-spec labels, right under the model name.
@@ -3276,6 +3293,8 @@ pub const CB_PC_MODEL: &str = "Qwen4-35B-A3B UD-Q4_K_XL";
 pub const CB_PC_SPEC: &str = "32GB RAM Gefo4060";
 pub const CB_MAC_MODEL: &str = "Qwen4-35B GSQ-IQ3_XXS";
 pub const CB_MAC_SPEC: &str = "M6 Mac mini 32GB";
+/// Shown at `MODEL_LABEL_Y` whenever a machine's live `tok/s` & `TTFT` line is blank (model not loaded / offline).
+pub const CB_MODEL_OFFLINE: &str = "OFFLINE";
 /// Height of the compact manzai C.B. bar (same as the plain lineup). The old tall left block is gone.
 pub const CB_MANZAI_H: i32 = CB_LINEUP_H;
 
@@ -5202,17 +5221,43 @@ mod char_tok_s_tests {
     #[test]
     fn tok_s_note_picks_the_side_by_machine_then_role_and_ignores_junk() {
         *CHAR_TOK_S.lock().unwrap() = [0.0; 3];
+        *CHAR_TTFT_MS.lock().unwrap() = [0.0; 3];
         char_tok_s_note("mc", "", 50.0);
         char_tok_s_note("robo", "PC", 0.0);
         char_tok_s_note("robo", "PC", f64::NAN);
         assert_eq!(*CHAR_TOK_S.lock().unwrap(), [0.0, 0.0, 50.0]);
         char_tok_s_note("maru3", "Mac", 38.4);
+        char_ttft_note("maru3", "Mac", 120.0);
         char_tok_s_note("robo", "Mac", 41.0); // Mac standing in for PC: still Mac's speed
         char_tok_s_note("robo", "", 16.2);
+        char_ttft_note("robo", "PC", 210.0);
         assert_eq!(*CHAR_TOK_S.lock().unwrap(), [41.0, 16.2, 50.0]);
+        assert_eq!(*CHAR_TTFT_MS.lock().unwrap(), [120.0, 210.0, 0.0]);
         assert_eq!(char_tok_s_text(0.0), None);
         assert_eq!(char_tok_s_text(38.4).as_deref(), Some("38.4 tok/s"));
+
+        // Blank speed/TTFT line -> OFFLINE; present speed or TTFT -> actual model name.
+        assert_eq!(
+            char_model_or_offline(CB_PC_MODEL, char_speed_line(0.0, 0.0).is_some()),
+            CB_MODEL_OFFLINE
+        );
+        assert_eq!(
+            char_model_or_offline(CB_PC_MODEL, char_speed_line(16.2, 0.0).is_some()),
+            CB_PC_MODEL
+        );
+        assert_eq!(
+            char_model_or_offline(CB_MAC_MODEL, char_speed_line(0.0, 120.0).is_some()),
+            CB_MAC_MODEL
+        );
+
+        // When PC's model is unloaded mid-stream, char_clear_metrics zeroes only PC's speed & TTFT.
+        char_clear_metrics("robo", "");
+        assert_eq!(*CHAR_TOK_S.lock().unwrap(), [41.0, 0.0, 50.0]);
+        assert_eq!(*CHAR_TTFT_MS.lock().unwrap(), [120.0, 0.0, 0.0]);
+        assert!(char_speed_line(0.0, 0.0).is_none());
+
         *CHAR_TOK_S.lock().unwrap() = [0.0; 3];
+        *CHAR_TTFT_MS.lock().unwrap() = [0.0; 3];
     }
 }
 
@@ -5222,7 +5267,7 @@ mod layout_p1206_tests {
 
     #[test]
     fn full_model_names_and_the_topic_plate_fit_their_columns() {
-        for m in [CB_PC_MODEL, CB_MAC_MODEL] {
+        for m in [CB_PC_MODEL, CB_MAC_MODEL, CB_MODEL_OFFLINE] {
             let w = crate::nukumi_outfit::text_width_cjk(m);
             assert!(w > 0 && w <= crate::layout::CENTRE_W - 4, "{m}: {w}px");
         }
@@ -5249,7 +5294,7 @@ mod layout_p1206_tests {
         // The HUD sits under the clock row, inside the right column.
         assert!(HUD_RIGHT_Y >= crate::m1_meter::CLOCK_Y + crate::m1_meter::CLOCK_H);
         // On-screen English passes the fuse.
-        for t in [CB_DOING_TALK, CB_MC_DOING, COOP_TOPIC_WAIT_EN, CB_PC_MODEL, CB_MAC_MODEL, "Writing new code", "Fixing NG lines",
+        for t in [CB_DOING_TALK, CB_MC_DOING, COOP_TOPIC_WAIT_EN, CB_PC_MODEL, CB_MAC_MODEL, CB_MODEL_OFFLINE, "Writing new code", "Fixing NG lines",
                   "Reading the code", "Proposing a goal", "Editing the goal", "Waiting for Mac", "Waiting for PC", "Finished"] {
             assert!(matches!(crate::fuse::check_english(t), crate::fuse::Verdict::Allow), "{t}");
         }

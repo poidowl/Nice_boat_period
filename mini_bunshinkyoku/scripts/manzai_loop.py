@@ -767,7 +767,7 @@ class Spool:
                 obj[kk] = v
             elif kk in ("zh_start", "zh_end") and isinstance(v, (int, float)) and not isinstance(v, bool):
                 obj[kk] = round(min(1.0, max(0.0, float(v))), 4)
-            elif kk in ("model", "spec", "machine", "en", "en_beep") and isinstance(v, str) and v:
+            elif kk in ("model", "spec", "machine", "en", "en_beep", "offline") and isinstance(v, str) and v:
                 obj[kk] = v  # en = 元の英語（fuse が見る）。en_beep = ピー音に当たる英単語（M1 が B+E…+P に替える）
         tmp = self.dir / f"{seq:016d}.tmp"
         tmp.write_text(json.dumps(obj, ensure_ascii=False), encoding="utf-8")
@@ -1436,6 +1436,9 @@ class Show:
                     extra["ttft_ms"] = int(meta["ttft_ms"])
         if en_line:
             extra["en"] = en_line
+        off_csv = self._offline_roles_csv()
+        if off_csv:
+            extra["offline"] = off_csv
         if kind == "llm" and text:
             span = guard.zh_span(text)
             if span:
@@ -1450,6 +1453,13 @@ class Show:
         self.last_seq.append(seq)
         self.log("mc", seq=seq, text=text, kind=kind, **({"en": en_line} if en_line else {}))
         return seq
+
+    def _offline_roles_csv(self) -> str:
+        """現在ダウン中（モデル未ロード・無応答）のロール名をカンマ区切りで返す（Rust 側の古い tok/s・TTFT 消去用）。"""
+        off = {k for k in self.down if k in ("maru3", "robo")}
+        if self.mc_brain.enabled() and time.monotonic() < getattr(self.mc_brain, "_down_until", 0.0):
+            off.add("mc")
+        return ",".join(sorted(off))
 
     def brain_for(self, k: str) -> tuple[Brain, bool]:
         """実際にしゃべらせる台（落ちていれば相方の台で代役。PC がコーディング専念中も Mac がしゃべくりを担当）。"""
@@ -2279,6 +2289,9 @@ class Show:
                 spool_extra["tok_s"] = round(float(r["tok_s"]), 1)
             if isinstance(r.get("ttft_ms"), (int, float)) and r["ttft_ms"] > 0:
                 spool_extra["ttft_ms"] = int(r["ttft_ms"])
+        off_csv = self._offline_roles_csv()
+        if off_csv:
+            spool_extra["offline"] = off_csv
         facts, facts_ts = self._collect_measured_facts()
         if facts:
             spool_extra["facts"] = facts
@@ -2541,7 +2554,17 @@ class Show:
                 return
             mix = self.note_lang("PC", ja) if self.lang_mix_on() else {}
             rb = self.brains["robo"]
-            ex = {"en": pc_note, "machine": "PC", "model": rb.cb_model, "spec": rb.cb_spec}
+            ex: dict = {"en": pc_note}
+            if "robo" not in self.down:
+                ex.update(machine="PC", model=rb.cb_model, spec=rb.cb_spec)
+                src = (self.recent.get("robo") or [None])[-1] or (self.meas.get("robo") if (self.meas.get("robo") or {}).get("ok") else None) or {}
+                if isinstance(src.get("tok_s"), (int, float)) and src["tok_s"] > 0:
+                    ex["tok_s"] = round(float(src["tok_s"]), 1)
+                if isinstance(src.get("ttft_ms"), (int, float)) and src["ttft_ms"] > 0:
+                    ex["ttft_ms"] = int(src["ttft_ms"])
+            off_csv = self._offline_roles_csv()
+            if off_csv:
+                ex["offline"] = off_csv
             if mix.get("zh_start") is not None and mix.get("zh_end") is not None:
                 ex["zh_start"], ex["zh_end"] = mix["zh_start"], mix["zh_end"]
             seq = self.spool.write(self.round, SPEAKER["robo"], ja, "llm", "PC", topic, role="drawer", extra=ex)
