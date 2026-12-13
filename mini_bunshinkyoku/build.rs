@@ -1,4 +1,4 @@
-//! Bake the on-air build stamp (`#N · sha`) from this checkout's git history.
+//! Bake the on-air build stamp (`#N · sha · MM/DD HH:MM JST`) from this checkout's git history.
 //!
 //! The M1 live tree is a git *worktree* (`auto_sync_minimal.sh` fetches and
 //! fast-forwards `origin/minimal`, then `cargo build --release` in this crate).
@@ -21,6 +21,8 @@ fn main() {
     let (pr, sha) = read_stamp();
     println!("cargo:rustc-env=BUILD_STAMP_PR={pr}");
     println!("cargo:rustc-env=BUILD_STAMP_SHA={sha}");
+    let epoch = commit_time(&sha).map(|t| t.to_string()).unwrap_or_default();
+    println!("cargo:rustc-env=BUILD_STAMP_EPOCH={epoch}");
     println!("cargo:rerun-if-env-changed=BUILD_STAMP_PR");
     println!("cargo:rerun-if-env-changed=BUILD_STAMP_SHA");
     println!("cargo:rerun-if-changed=build.rs");
@@ -68,6 +70,19 @@ fn git_stamp() -> (String, String) {
         .map(|n| n.to_string())
         .unwrap_or_default();
     (pr, sha)
+}
+
+// Resolve the displayed revision, including a BUILD_STAMP_SHA override.
+// %ct is the committer's Unix time, even for merges and detached builds.
+fn commit_time(sha: &str) -> Option<i64> {
+    if !(4..=40).contains(&sha.len()) || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let dir = std::env::var("CARGO_MANIFEST_DIR").ok()?;
+    git(&dir, &["log", "-1", "--format=%ct", sha, "--"])?
+        .trim()
+        .parse()
+        .ok()
 }
 
 fn git(dir: &str, args: &[&str]) -> Option<String> {

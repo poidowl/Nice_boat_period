@@ -56,6 +56,21 @@ pub fn format_stamp(pr: Option<u32>, sha: &str) -> String {
     }
 }
 
+fn dated_stamp(pr: Option<u32>, sha: &str, epoch: &str) -> String {
+    let label = format_stamp(pr, sha);
+    // A missing or invalid time must never hide the revision or read as "now".
+    if let Ok(secs @ 0..=253_402_268_399) = epoch.parse::<i64>() {
+        if !sha.trim().is_empty() {
+            let t = crate::m1_meter::jst_from_unix(secs);
+            return format!(
+                "{label} · {:02}/{:02} {:02}:{:02} JST",
+                t.month, t.day, t.hour, t.minute
+            );
+        }
+    }
+    label
+}
+
 /// The stamp baked into this binary. Empty when git was unavailable at build time.
 pub fn compiled_text() -> &'static str {
     static TEXT: OnceLock<String> = OnceLock::new();
@@ -63,7 +78,7 @@ pub fn compiled_text() -> &'static str {
         let pr = option_env!("BUILD_STAMP_PR").unwrap_or("").trim();
         let sha = option_env!("BUILD_STAMP_SHA").unwrap_or("").trim();
         let pr_n = if pr.is_empty() { None } else { pr.parse().ok() };
-        format_stamp(pr_n, sha)
+        dated_stamp(pr_n, sha, option_env!("BUILD_STAMP_EPOCH").unwrap_or(""))
     })
     .as_str()
 }
@@ -136,12 +151,36 @@ mod tests {
     }
 
     #[test]
+    fn stamp_uses_japan_time_and_falls_back_to_the_revision() {
+        assert_eq!(
+            dated_stamp(Some(36), "5a9ee77", "1798731000"),
+            "#36 · 5a9ee77 · 01/01 00:30 JST"
+        );
+        assert_eq!(
+            dated_stamp(None, "abc1234", "0"),
+            "abc1234 · 01/01 09:00 JST"
+        );
+        for bad in ["", "invalid", "9223372036854775807"] {
+            assert_eq!(dated_stamp(Some(36), "5a9ee77", bad), "#36 · 5a9ee77");
+        }
+        assert_eq!(dated_stamp(Some(36), "", "0"), "#36");
+        assert_eq!(dated_stamp(None, "", "0"), "");
+    }
+
+    #[test]
     fn compiled_text_is_empty_or_well_formed() {
         let t = compiled_text();
         if t.is_empty() {
             return;
         }
-        // Either `#N · sha`, `#N`, or a short sha.
+        let t = if let Some(dated) = t.strip_suffix(" JST") {
+            let (label, date) = dated.rsplit_once(" · ").unwrap();
+            assert_eq!(date.len(), 11);
+            assert_eq!((&date[2..3], &date[5..6], &date[8..9]), ("/", " ", ":"));
+            label
+        } else {
+            t
+        };
         let ok = t.starts_with('#') || (t.len() <= 12 && t.chars().all(|c| c.is_ascii_hexdigit()));
         assert!(ok, "unexpected baked stamp {t:?}");
         assert!(t.chars().all(|c| "0123456789#·abcdefABCDEF ".contains(c)));
