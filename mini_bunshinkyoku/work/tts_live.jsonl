@@ -1,3 +1,4 @@
+{"kind":"CODE","file":"talk","title":"司会に Sweet 05 を導入","detail":"あーの響きを台詞の母音へ移す","en":"Sweet 05 brings a held vowel to speech","code":"sweet05::apply(&mut rows, sc, text);","result":"発音の間隔はそのまま"}
 {"kind":"CODE","file":"talk","title":"三人の母音をなめらかに","detail":"倍音が一本だけ目立つときに響きを広げる","en":"Smooth vowels and spread narrow peaks","code":"clear_vowels(&mut rows, &sc.events);","result":"子音と口の動きはそのまま"}
 {"kind":"CODE","file":"talk","title":"三人の声に抑揚をひとさじ","detail":"母音の山と下り坂を最大55％混ぜる","en":"Blend pitch motion for all three voices","code":"phrase_arcs(&mut rows, &sc.events);","result":"ひと息ごとの平均音程を保つ"}
 {"kind":"CODE","file":"talk","title":"KOE1の息の切れ目","detail":"司会と漫才の二人、子音の前後を調整","en":"Trim noise at sharp speech edges","code":"render_air::<false>(rows, n, trim)","result":"隣が静かなときだけ息の重なりを短く"}
@@ -5,4 +6,3 @@
 {"kind":"CODE","file":"solo","title":"Mac の子音を調整中","detail":"息と母音の出だしを別々に調整","en":"Mac softens consonant releases","code":"soften_edges(&sc, &mut rows);","result":"音程と発音のタイミングはそのまま"}
 {"kind":"CODE","file":"solo","title":"Mac にかわいげをひとさじ","detail":"母音の終わりで息も一緒に引く","en":"Mac keeps the beat and softens the tail","code":"mac_smile(&sc, &mut rows);","result":"音程と口の動きはそのまま"}
 {"kind":"CODE","file":"nemotan","title":"伏字の声は Soft Pi","detail":"声の設計図から「ぴー」を合成","en":"A soft sung PI for masked words","code":"pcm: soft_pi().to_vec(),","result":"声の切り替えと口の動きを同期"}
-{"kind":"CODE","file":"solo","title":"漫才に Astra Solo 登場","detail":"PC と Mac は Neon の抑揚を継承","en":"PC and Mac keep the Neon melody","code":"set(m, f * shift);","result":"声の高さは二人それぞれ"}
