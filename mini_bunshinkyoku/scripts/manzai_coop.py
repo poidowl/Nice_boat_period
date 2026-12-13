@@ -2925,6 +2925,7 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                                 stats["pc_code_note"] = pc_reply
                         if mac_res.get("idea"):
                             cm.record_idea(work, piece.get("theme") or "", mac_res["idea"], turn=n)
+                            stats["idea"] = mac_res["idea"]
                     if not finishing:
                         if arena_mode and arena_target == "spec":
                             raw_spec = "\n".join(arena_spec_lines)
@@ -3083,6 +3084,7 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                                         rev_res = rev_p.result(pc_res["missing"], bool(pc_res["none"] and not empty))
                                         if rev_res.get("idea"):
                                             cm.record_idea(work, piece.get("theme") or "", rev_res["idea"], turn=n)
+                                            stats["idea"] = rev_res["idea"]
                                         if rev_res.get("lines"):
                                             ed2 = edit_code(piece.get("code") or "", rev_res, salvage=True, allow_rewrite=allow_rw,
                                                             allow_equal_replace=allow_eq)

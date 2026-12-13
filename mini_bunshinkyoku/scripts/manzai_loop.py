@@ -1259,6 +1259,7 @@ class Show:
         self._mac_spoke_count = 0
         self._pending_mc_action: tuple[str, str] | None = None
         self._pending_mc_code: dict | None = None
+        self._pending_mc_idea: dict | None = None
         self.autonomy = ac.AutonomyClient(
             getattr(args, "autonomy_url", "") or "",
             reflect_every=int(getattr(args, "autonomy_reflect_every", 5) or 0),
@@ -1717,6 +1718,37 @@ class Show:
                 self.say_mc(line, topic, kind="llm")
             elif self.mc_brain.last_meta and not self.mc_brain.last_meta.get("ok"):
                 self.log("mc_llm_skip", action=action_ja, **self.mc_brain.last_meta)
+            return
+        idea_ev = self._pending_mc_idea
+        if idea_ev:
+            self._pending_mc_idea = None
+            idea_txt = str(idea_ev.get("idea") or "").strip()
+            t_ja = str(idea_ev.get("title_ja") or "").strip()
+            if idea_txt:
+                iot.write_trace(
+                    self.work,
+                    actor="MC",
+                    actor_label="MC Brain 26B",
+                    state="WORKING",
+                    in_ja=f"思いつきメモ: {idea_txt[:36]}",
+                    in_en=f"Saved IDEA: {idea_txt[:42]}",
+                    out_ja="おもいつきの内容を視聴者へ読み上げ中...",
+                    out_en="Announcing saved idea...",
+                )
+                line = self.mc_brain.narrate_idea(idea_txt, title_ja=t_ja)
+                if line:
+                    iot.write_trace(
+                        self.work,
+                        actor="MC",
+                        actor_label="MC Brain 26B",
+                        state="DONE",
+                        out_ja=line[:64],
+                        out_en=(self.mc_brain.last_en or idea_txt)[:64],
+                    )
+                    self.log("mc_llm", text=line, idea=idea_txt[:100], **self.mc_brain.last_meta)
+                    self.say_mc(line, topic, kind="llm")
+                elif self.mc_brain.last_meta and not self.mc_brain.last_meta.get("ok"):
+                    self.log("mc_llm_skip", idea=idea_txt[:100], **self.mc_brain.last_meta)
             return
         mc_every = int(getattr(self.a, "mc_every", 4) or 0)
         if mc_every > 0 and (self._mac_spoke_count % mc_every) == 0 and recent_banter:
@@ -2723,6 +2755,7 @@ class Show:
                             turns=int(retro.get("turns") or 0),
                             fumbles=int(retro.get("fumble_count") or 0),
                             summary_ja=str((getattr(subj, "outcome", None) or {}).get("summary_ja") or ""),
+                            ideas=list(retro.get("ideas") or []),
                         )
                         if rev:
                             self.log("mc_llm", text=rev, **self.mc_brain.last_meta)
@@ -3009,6 +3042,11 @@ class Show:
                             "edit_summary": st.get("edit_summary") or "",
                             "edit_added": list(st.get("edit_added") or [])[:12],
                             "code_lines": int(st.get("code_lines") or 0),
+                        }
+                    if st.get("idea"):
+                        self._pending_mc_idea = {
+                            "title_ja": st.get("title_ja") or st.get("theme") or "",
+                            "idea": str(st.get("idea") or ""),
                         }
             elif subj.kind == "kikaku":
                 # 企画会議。案出しと投票はモデル、当選は制作のリストへ（配信の中では作らない）。

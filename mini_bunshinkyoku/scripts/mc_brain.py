@@ -577,6 +577,31 @@ class McBrain:
             )
         return self._ask("\n".join(parts), mode="chime_banter", max_tokens=110)
 
+    def narrate_idea(
+        self,
+        idea_text: str,
+        *,
+        title_ja: str = "",
+        force: bool = False,
+    ) -> str | None:
+        """おもいつき（IDEA）がメモ保存されたとき、具体的に何を思いついてメモったのか司会が読み上げる。"""
+        idea = " ".join(str(idea_text or "").split()).strip()[:140]
+        if not idea:
+            return None
+        label = (title_ja or "制作中の作品").strip()
+        if self._translator is not None:
+            user = (
+                f"Idea saved to memory for '{label}': {idea}\n"
+                "Announce in ONE vivid, punchy English MC sentence (under 18 words) "
+                "specifically WHAT cool idea they just jotted down in their notebook (no raw variable names)."
+            )
+        else:
+            user = (
+                f"おもいつきメモ保存（作品『{label}』）: {idea}\n"
+                "英単語や変数名は出さず、『〇〇を思いついてメモったで！』と具体的な中身が視聴者に伝わるように自然な関西弁1文（55文字以内）で読み上げて！"
+            )
+        return self._ask(user, mode="narrate_idea", force=force, max_tokens=96)
+
     def review_piece(
         self,
         *,
@@ -586,9 +611,25 @@ class McBrain:
         turns: int = 0,
         fumbles: int = 0,
         summary_ja: str = "",
+        ideas: list[str] | None = None,
     ) -> str | None:
-        """作品完成時に、裏の制作パイプラインが完走・保存した動きを実況する。"""
+        """作品完成時に、裏の制作パイプラインが完走・保存した動きと具体的な思いつきメモを実況する。"""
         label = title_ja or theme or "今回の作品"
+        idea_list = [" ".join(str(x).split()).strip()[:90] for x in (ideas or []) if str(x or "").strip()]
+        if idea_list:
+            latest_idea = idea_list[-1]
+            if self._translator is not None:
+                user = (
+                    f"Piece '{label}' finished & archived! Latest saved idea for next time: {latest_idea}\n"
+                    "Announce completion in ONE punchy English MC sentence (under 18 words) "
+                    "and explicitly mention WHAT specific idea they saved to their notebook!"
+                )
+            else:
+                user = (
+                    f"作品『{label}』が完成保存された！次回用にメモした思いつき: {latest_idea}\n"
+                    "英単語・変数名は出さず、完成報告とあわせて『具体的に何を思いついてメモったか』を自然な関西弁1文（60文字以内）で読み上げて！"
+                )
+            return self._ask(user, mode="review_piece", force=True, max_tokens=104)
         detail = "立て直しあり" if fumbles > 0 else "一発完走"
         return self.narrate_action(f"作品『{label}』完成保存→次のお題へ", detail, force=True)
 

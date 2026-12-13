@@ -224,6 +224,25 @@ class TestMcBrain(unittest.TestCase):
         self.assertNotIn("180L", en)
         self.assertIn("Blue(PC) AI", en)
 
+    def test_narrate_idea_and_review_piece_reads_concrete_idea(self):
+        seen = []
+
+        def fake_req(url, payload, timeout):
+            seen.append(payload["messages"][-1]["content"])
+            return "おっ、壁に当たったら火花と衝撃波を散らすって思いつきをメモ帳に保存しましたで！", {"gen_ms": 420}
+
+        brain = mb.McBrain("http://127.0.0.1:8083/v1", "gemma4-26b", requester=fake_req, min_gap_s=0.0)
+        out = brain.narrate_idea("Add wall-bounce sparks and shockwave rings on edge impact", title_ja="自作ルールAIガチバトル R2")
+        self.assertIn("火花", out)
+        self.assertIn("wall-bounce sparks", seen[0])
+
+        out2 = brain.review_piece(
+            title_ja="自作ルールAIガチバトル R2",
+            ideas=["Add neon trail behind dashes"],
+        )
+        self.assertIsNotNone(out2)
+        self.assertIn("neon trail behind dashes", seen[1])
+
 
 if __name__ == "__main__":
     unittest.main()
