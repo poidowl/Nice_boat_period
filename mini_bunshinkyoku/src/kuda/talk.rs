@@ -1338,6 +1338,84 @@ fn steady_distance(rows: &[Frame], y: &mut [f32]) {
     }
 }
 
+// Pitch only, 10 ms per knot, Hz x 32.
+const CALL: [u16; 49] = [
+    9267, 9341, 9416, 9493, 9572, 9652, 9733, 9816, 9899, 9982, 10073, 10164, 10254, 10345, 10436,
+    10527, 10642, 10776, 10924, 11082, 11245, 11407, 11563, 11715, 11890, 12077, 12260, 12422,
+    12547, 12617, 12617, 12548, 12428, 12275, 12108, 11943, 11789, 11593, 11375, 11165, 10994,
+    10893, 10894, 10999, 11171, 11371, 11560, 11716, 11888,
+];
+const ANSWER: [u16; 73] = [
+    8522, 8522, 8599, 8696, 8803, 8909, 9000, 9079, 9154, 9229, 9306, 9388, 9479, 9581, 9698, 9846,
+    9995, 10143, 10292, 10440, 10588, 10737, 10885, 11034, 11182, 11330, 11479, 11627, 11776,
+    11924, 11991, 11983, 11861, 11660, 11426, 11203, 11024, 10844, 10657, 10472, 10343, 10214,
+    10084, 9955, 9826, 9771, 9726, 9686, 9651, 9616, 9580, 9541, 9506, 9473, 9440, 9405, 9367,
+    9322, 9267, 9192, 9101, 8999, 8892, 8787, 8690, 8606, 8540, 8478, 8420, 8365, 8314, 8268, 8226,
+];
+// Two short phrases share one pitch centre. Let the first rise later
+// and the second settle. Transfer less when the durations differ from
+// the hand-drawn example. Keep questions and automatic breaths intact.
+fn paired_pitch(rows: &mut [Frame], sc: &Score, text: &str) {
+    if text.trim_end().ends_with(['?', '？'])
+        || !sc.auto_breaths.is_empty()
+        || std::env::var("KOE_SWEET08").as_deref() == Ok("0")
+        || std::env::var("KOE_SWEET05").as_deref() == Ok("0")
+    {
+        return;
+    }
+    let mut parts = sc
+        .events
+        .split(|e| e.kind == MoraKind::Pau)
+        .filter(|p| !p.is_empty());
+    let (Some(first), Some(last), None) = (parts.next(), parts.next(), parts.next()) else {
+        return;
+    };
+    let mut points = Vec::new();
+    let mut mismatch = 0.0_f64;
+    for (part, line) in [(first, &CALL[..]), (last, &ANSWER[..])] {
+        if part
+            .iter()
+            .filter(|e| e.kind == MoraKind::Cv && !e.devoiced)
+            .count()
+            < 2
+        {
+            return;
+        }
+        let at = |sec: f64| ((sec * 100. - 0.5).ceil() as usize).min(rows.len());
+        let lo = at(part[0].a);
+        let hi = at(part[part.len() - 1].e);
+        let len = hi.saturating_sub(lo);
+        if !(30..=120).contains(&len) {
+            return;
+        }
+        mismatch = mismatch.max((len as f64 / line.len() as f64).ln().abs());
+        let prev = points.len();
+        for (j, m) in rows[lo..hi].iter().enumerate() {
+            let f = hz(m);
+            if f == 0. {
+                continue;
+            }
+            let x = (j * (line.len() - 1)) as f64 / (len - 1) as f64;
+            let i = x as usize;
+            let a = line[i] as f64;
+            let b = line[(i + 1).min(line.len() - 1)] as f64;
+            points.push((lo + j, f, (a + (b - a) * x.fract()) / 32.));
+        }
+        if points.len() - prev < 15 {
+            return;
+        }
+    }
+    let blend = 0.38 + 0.62 * (-(mismatch / 0.24).powi(2)).exp();
+    let center = median(points.iter().map(|p| p.1).collect());
+    for (_, f, to) in &mut points {
+        *to = *f * (*to / *f).powf(blend);
+    }
+    let gain = center / median(points.iter().map(|p| p.2).collect());
+    for (i, _, to) in points {
+        set(&mut rows[i], (to * gain).clamp(190., 425.));
+    }
+}
+
 pub(super) fn voice(sc: &Score, x: &[f32], text: &str) -> Option<Vec<f32>> {
     if x.is_empty()
         || x.len() > 30 * 24000
@@ -1361,6 +1439,7 @@ pub(super) fn voice(sc: &Score, x: &[f32], text: &str) -> Option<Vec<f32>> {
     phrase_arcs(&mut rows, &sc.events);
     clear_vowels(&mut rows, &sc.events);
     sweet05::apply(&mut rows, sc, text);
+    paired_pitch(&mut rows, sc, text);
     let mut y = render_mc(&rows, x.len());
     steady_distance(&rows, &mut y);
     let peak = y.iter().map(|z| z.abs()).fold(0f32, f32::max);
@@ -1378,6 +1457,46 @@ pub(super) fn voice(sc: &Score, x: &[f32], text: &str) -> Option<Vec<f32>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn two_phrases_retain_the_clock_and_all_nonpitch_fields() {
+        use crate::kuda::score::{build_score, ScoreOptions};
+        let line = "おかえり。まってたよ。";
+        let sc = build_score(line, &ScoreOptions::default());
+        let mut rows = vec![[113; 52]; 500];
+        for row in &mut rows {
+            set(row, 305.);
+        }
+        set(&mut rows[55], 0.);
+        let old = rows.clone();
+        paired_pitch(&mut rows, &sc, line);
+        assert_ne!(rows, old);
+        assert_eq!(rows[55], old[55]);
+        for (a, b) in rows.iter().zip(&old) {
+            assert_eq!(a[2..], b[2..]);
+            assert!(hz(a) == 0. || (190.0..=425.0).contains(&hz(a)));
+        }
+    }
+
+    #[test]
+    fn paired_pitch_skips_questions_other_phrase_counts_and_breaths() {
+        use crate::kuda::score::{build_score, ScoreOptions};
+        let mut rows = vec![[99; 52]; 500];
+        for row in &mut rows {
+            set(row, 290.);
+        }
+        let old = rows.clone();
+        for line in ["おかえり。", "おかえり。まってたよ？", "ただいま。おかえり。ありがとう。"] {
+            let sc = build_score(line, &ScoreOptions::default());
+            paired_pitch(&mut rows, &sc, line);
+            assert_eq!(rows, old);
+        }
+        let line = "ただいま。おかえり。";
+        let mut sc = build_score(line, &ScoreOptions::default());
+        sc.auto_breaths.push((1., 1.29));
+        paired_pitch(&mut rows, &sc, line);
+        assert_eq!(rows, old);
+    }
+
     #[test]
     fn phase_motion_protects_core_and_limits_upper_band() {
         for k in 1..=6 {
