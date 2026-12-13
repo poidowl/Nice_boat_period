@@ -1,3 +1,4 @@
+{"kind":"CODE","file":"manzai_mc","title":"司会のラウンド結果を一項目ずつ","detail":"PCとMacの初動と速度を別々に読む","en":"Give each round metric its own MC line","code":"mc.round_wrap_lines(n, stats)","result":"各字幕に話者名と計測値を表示"}
 {"kind":"CODE","file":"talk","title":"司会の声　Sweet 09に復帰","detail":"響きの上書きと時点間引きを解除","en":"Restore Sweet 09 with full Japanese vowel transitions","code":"sweet09::apply(&mut rows, sc, x);","result":"司会自身の母音と語尾をそのまま再生"}
 {"kind":"CODE","file":"talk","title":"司会の声　響きの動きを移植","detail":"有声区間に合わせて８通りから選択","en":"Transfer 16 ordered snapshots of 28-band resonance","code":"mc_motion(&mut rows);","result":"音程は司会のまま、響きと強弱が動く"}
 {"kind":"CODE","file":"talk","title":"司会の声　時点間引き60","detail":"136行から60行を等間隔で選ぶ","en":"Keep 60 of every 136 MC voice frames","code":"thin_mc(&mut rows);","result":"最寄りの行で埋めて、台詞の長さを維持"}
