@@ -10,7 +10,7 @@
 //!   clock, drawn from baked glyph cells (`assets/clock_glyphs.hex`, see
 //!   `scripts/bake_clock_glyphs.py`).
 //! * **Build stamp** (bottom right, under the YouTube channel-icon watermark):
-//!   `#36 · 5a9ee77`, from the same glyph table, scaled to 12px. The outfit-name
+//!   `#36 · 5a9ee77 · 12/04 03:24 JST`, scaled to 12px. The outfit-name
 //!   caption sits just under the clock, so the stamp no longer has to clear it
 //!   vertically. Kill switch: `BUILD_STAMP=0` or `<work>/build_stamp.off`.
 //!
@@ -516,10 +516,17 @@ fn stamp_advance(i: usize) -> i32 {
     (glyph_advance(i) * STAMP_CELL + (CELL as i32) / 2) / CELL as i32
 }
 
+// The clock atlas lacks the date slash and JST. Measure and paint those
+// four characters with the same six-pixel advance as the small ASCII font.
 fn stamp_width(text: &str) -> i32 {
     text.chars()
-        .filter_map(|ch| GLYPHS.chars().position(|c| c == ch))
-        .map(stamp_advance)
+        .map(|ch| match ch {
+            '/' | 'J' | 'S' | 'T' => 6,
+            _ => GLYPHS
+                .chars()
+                .position(|c| c == ch)
+                .map_or(0, stamp_advance),
+        })
         .sum()
 }
 
@@ -576,7 +583,15 @@ pub fn paint_build_stamp(buf: &mut [u8], text: &str) -> Option<(i32, i32, i32, i
     let gy = pill_y + (pill_h - STAMP_CELL).max(0) / 2;
     let mut x = pill_x + pad_x;
     for ch in text.chars() {
-        if let Some(i) = GLYPHS.chars().position(|c| c == ch) {
+        if ch == '/' {
+            for dy in 0..9 {
+                blend_px(buf, x + 4 - dy / 2, gy + 1 + dy, STAMP_TEXT, 255);
+            }
+            x += 6;
+        } else if matches!(ch, 'J' | 'S' | 'T') {
+            draw_ascii(buf, x, gy + 2, 1, ch.encode_utf8(&mut [0; 4]), STAMP_TEXT);
+            x += 6;
+        } else if let Some(i) = GLYPHS.chars().position(|c| c == ch) {
             draw_glyph_scaled(buf, i, x, gy, STAMP_TEXT);
             x += stamp_advance(i);
         }
@@ -974,6 +989,25 @@ mod tests {
         assert_eq!(tmp, silent);
         assert!(paint_build_stamp(&mut tmp, "5a9ee77").is_some());
         assert_ne!(tmp, silent);
+    }
+
+    #[test]
+    fn dated_stamp_fits_the_right_column_and_draws_the_suffix() {
+        let mut buf = blank();
+        let label = "#124 · 065145c · 12/13 09:48 JST";
+        let (x, y, w, h) = paint_build_stamp(&mut buf, label).unwrap();
+        assert!(x > CROP_R && x + w == STAMP_RIGHT + 4);
+        assert!(y >= METER_Y + METER_H && y + h <= HEIGHT as i32);
+        for (idx, ch) in label.char_indices() {
+            if matches!(ch, '/' | 'J' | 'S' | 'T') {
+                let left = x + 4 + stamp_width(&label[..idx]);
+                assert!(
+                    (y..y + h).any(|row| (left..left + 6)
+                        .any(|col| { buf[3 * (row as usize * WIDTH + col as usize)] > 180 })),
+                    "missing {ch}"
+                );
+            }
+        }
     }
 
     #[test]
