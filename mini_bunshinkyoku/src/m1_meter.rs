@@ -384,7 +384,7 @@ pub fn paint_clock(buf: &mut [u8], t: &JstTime) -> (i32, i32, i32, i32) {
 pub const METER_W: i32 = 400;
 /// Right-aligned with [`CLOCK_RIGHT`], over ぬくみ (box x 851..1271) but clear of the face.
 pub const METER_X: i32 = CLOCK_RIGHT - METER_W; // 870
-pub const METER_Y: i32 = 580;
+pub const METER_Y: i32 = 564;
 pub const METER_H: i32 = 112;
 
 const GREEN: [u8; 3] = [34, 197, 94];
@@ -503,12 +503,12 @@ pub fn paint_meter(buf: &mut [u8], s: &M1Snapshot, render_ms: Option<f32>) {
 
 /// Right edge of the stamp text (same column as the clock).
 pub const STAMP_RIGHT: i32 = 1270;
-/// Top of the stamp backing, in the bottom-right watermark corner, under the M1 meter.
-pub const STAMP_Y: i32 = 706;
-pub const STAMP_H: i32 = 14;
-/// Drawn size of each baked 24px glyph, so the stamp fits in the last 14px of
-/// the frame (YouTube's channel-icon watermark corner).
-const STAMP_CELL: i32 = 12;
+/// Top of the stamp backing, in the bottom-right corner (~2x size for readability).
+pub const STAMP_Y: i32 = 694;
+pub const STAMP_H: i32 = 26;
+/// Drawn size of each baked 24px glyph (22px, ~1.83x the original 12px stamp, fitting right of CROP_R).
+const STAMP_CELL: i32 = 22;
+const STAMP_PAD_X: i32 = 6;
 const STAMP_TEXT: [u8; 3] = [226, 232, 240];
 const STAMP_BACK: [u8; 3] = [15, 23, 42];
 
@@ -517,11 +517,11 @@ fn stamp_advance(i: usize) -> i32 {
 }
 
 // The clock atlas lacks the date slash and JST. Measure and paint those
-// four characters with the same six-pixel advance as the small ASCII font.
+// four characters at 2x ASCII scale (12px advance) to match the 24px stamp glyphs.
 fn stamp_width(text: &str) -> i32 {
     text.chars()
         .map(|ch| match ch {
-            '/' | 'J' | 'S' | 'T' => 6,
+            '/' | 'J' | 'S' | 'T' => 12,
             _ => GLYPHS
                 .chars()
                 .position(|c| c == ch)
@@ -566,7 +566,7 @@ pub fn paint_build_stamp(buf: &mut [u8], text: &str) -> Option<(i32, i32, i32, i
     if tw <= 0 {
         return None;
     }
-    let pad_x = 4;
+    let pad_x = STAMP_PAD_X;
     let pill_w = tw + pad_x * 2;
     let pill_x = (STAMP_RIGHT - tw - pad_x).max(0);
     let pill_y = STAMP_Y;
@@ -584,13 +584,15 @@ pub fn paint_build_stamp(buf: &mut [u8], text: &str) -> Option<(i32, i32, i32, i
     let mut x = pill_x + pad_x;
     for ch in text.chars() {
         if ch == '/' {
-            for dy in 0..9 {
-                blend_px(buf, x + 4 - dy / 2, gy + 1 + dy, STAMP_TEXT, 255);
+            for dy in 0..18 {
+                let sx = x + 9 - dy / 2;
+                blend_px(buf, sx, gy + 3 + dy, STAMP_TEXT, 255);
+                blend_px(buf, sx + 1, gy + 3 + dy, STAMP_TEXT, 255);
             }
-            x += 6;
+            x += 12;
         } else if matches!(ch, 'J' | 'S' | 'T') {
-            draw_ascii(buf, x, gy + 2, 1, ch.encode_utf8(&mut [0; 4]), STAMP_TEXT);
-            x += 6;
+            draw_ascii(buf, x, gy + 5, 2, ch.encode_utf8(&mut [0; 4]), STAMP_TEXT);
+            x += 12;
         } else if let Some(i) = GLYPHS.chars().position(|c| c == ch) {
             draw_glyph_scaled(buf, i, x, gy, STAMP_TEXT);
             x += stamp_advance(i);
@@ -968,8 +970,8 @@ mod tests {
         // Right-aligned near x 1270, last ~100px.
         assert!(x1 >= 1260 && x1 <= 1279, "right edge x1={x1}");
         assert!(
-            x1 - x0 <= 130,
-            "stamp wider than the watermark corner: {}px",
+            x1 - x0 <= 240,
+            "stamp wider than expected: {}px",
             x1 - x0
         );
         assert_eq!(pill.1, STAMP_Y);
@@ -996,13 +998,13 @@ mod tests {
         let mut buf = blank();
         let label = "#124 · 065145c · 12/13 09:48 JST";
         let (x, y, w, h) = paint_build_stamp(&mut buf, label).unwrap();
-        assert!(x > CROP_R && x + w == STAMP_RIGHT + 4);
+        assert!(x > CROP_R && x + w == STAMP_RIGHT + STAMP_PAD_X, "x={x} w={w}");
         assert!(y >= METER_Y + METER_H && y + h <= HEIGHT as i32);
         for (idx, ch) in label.char_indices() {
             if matches!(ch, '/' | 'J' | 'S' | 'T') {
-                let left = x + 4 + stamp_width(&label[..idx]);
+                let left = x + STAMP_PAD_X + stamp_width(&label[..idx]);
                 assert!(
-                    (y..y + h).any(|row| (left..left + 6)
+                    (y..y + h).any(|row| (left..left + 12)
                         .any(|col| { buf[3 * (row as usize * WIDTH + col as usize)] > 180 })),
                     "missing {ch}"
                 );
