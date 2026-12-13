@@ -1426,6 +1426,44 @@ fn paired_pitch(rows: &mut [Frame], sc: &Score, text: &str) {
     }
 }
 
+// Match the 60-of-136 listening loop. Sample whole KOE1 rows uniformly,
+// keeping both endpoints. Midpoint ties belong to the earlier row.
+fn thin_mc(rows: &mut [Frame]) {
+    let n = rows.len();
+    if n <= 2 {
+        return;
+    }
+    let count = ((n * 60 + 68) / 136).max(2);
+    let mut left = 0;
+    let mut start = 0;
+    for j in 1..count {
+        let right = (j * (n - 1) + (count - 1) / 2) / (count - 1);
+        let end = (left + right) / 2 + 1;
+        let selected = rows[left];
+        rows[start..end].fill(selected);
+        start = end;
+        left = right;
+    }
+    let last = rows[left];
+    rows[start..].fill(last);
+}
+
+#[test]
+fn mc_loop_keeps_sixty_complete_rows_and_the_clock() {
+    let mut rows: Vec<Frame> = (0..136).map(|i| [i; 52]).collect();
+    thin_mc(&mut rows);
+    let kept: Vec<_> = (0..60).map(|i| (135 * i + 29) / 59).collect();
+    for (i, row) in rows.iter().enumerate() {
+        let nearest = kept.iter().copied().min_by_key(|&k| i.abs_diff(k)).unwrap();
+        assert_eq!(*row, [nearest as u8; 52]);
+    }
+    rows.dedup();
+    assert_eq!(rows.len(), 60);
+    for n in 0..=2 {
+        thin_mc(&mut rows[..n]);
+    }
+}
+
 pub(super) fn voice(sc: &Score, x: &[f32], text: &str) -> Option<Vec<f32>> {
     if x.is_empty()
         || x.len() > 30 * 24000
@@ -1486,6 +1524,9 @@ pub(super) fn voice(sc: &Score, x: &[f32], text: &str) -> Option<Vec<f32>> {
         if std::env::var("KOE_SWEET13_AIR").as_deref() != Ok("0") {
             sweet10::vowel_air(&mut rows, sc);
         }
+    }
+    if std::env::var("KOE_MC_THIN").as_deref() != Ok("0") {
+        thin_mc(&mut rows);
     }
     let mut y = render_mc(&rows, x.len());
     steady_distance(&rows, &mut y);
