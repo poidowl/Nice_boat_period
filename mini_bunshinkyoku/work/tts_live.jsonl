@@ -1,3 +1,4 @@
+{"kind":"CODE","file":"talk","title":"司会の息 Sweet 13.1","detail":"弾む声はそのまま、母音の中のサーッを抑える","en":"Soften the air inside voiced vowels","code":"sweet10::vowel_air(&mut rows, sc);","result":"音程と響きは維持。子音には触れず"}
 {"kind":"CODE","file":"talk","title":"司会の笑顔 Sweet 13","detail":"09の声で、弾む呼びかけとやわらかな語尾","en":"Let pitch lead and a smile follow","code":".map(|e| sweet13::Cue {","result":"声が弾んだあと、母音の響きが明るくなる"}
 {"kind":"CODE","file":"talk","title":"司会の響き Sweet 12.1","detail":"タやカのあとの高い響きだけを調整","en":"Keep the upper vowel onset after T and K","code":"sweet12::apply(&mut rows, sc);","result":"母音はそのまま、高域の丸めを20ms待つ"}
 {"kind":"CODE","file":"talk","title":"司会の声に Sweet 12","detail":"あおの丸み、いえの明るさを母音ごとに","en":"Shape vowels for a smiling voice","code":"sweet12::apply(&mut rows, sc);","result":"高さを保ち、弱くなった語尾を支える"}
@@ -5,4 +6,3 @@
 {"kind":"CODE","file":"talk","title":"司会の声に Sweet 10","detail":"最初の母音をそっと支え、響きをつなぐ","en":"Carry a soft tone across syllables","code":"sweet10::apply(&mut rows, sc);","result":"声の中心を保って抑揚を少し広げる"}
 {"kind":"CODE","file":"talk","title":"司会の声に Sweet 09","detail":"自分の発音を聴いて、響きと息を調整","en":"Shape the MC voice from its own guide","code":"sweet09::apply(&mut rows, sc, x);","result":"抑揚と発音の間隔を維持"}
 {"kind":"CODE","file":"talk","title":"司会の抑揚に Sweet 08","detail":"短い二句で声の山をずらす","en":"Vary pitch peaks across two phrases","code":"paired_pitch(&mut rows, sc, text);","result":"ひと声目は遅く、次は早めに山を越す"}
-{"kind":"CODE","file":"talk","title":"司会の声に Sweet 07","detail":"上の倍音だけ周期ごとに位相をゆらす","en":"Ease upper harmonic locking on the MC","code":"let mut y = render_mc(&rows, x.len());","result":"基音から第六倍音までを維持"}

@@ -16,6 +16,40 @@ pub(super) fn apply(rows: &mut [Frame], sc: &Score) {
     }
     shape(rows, sc)
 }
+// Use the original vowel mask and dB law without the pitch, resonance,
+// first-vowel boost or stop treatment. Smooth inside the vowel boundary.
+pub(super) fn vowel_air(rows: &mut [Frame], sc: &Score) {
+    if rows.iter().filter(|m| hz(m) > 0.).take(3).count() < 3 {
+        return;
+    }
+    let mut mask = vec![0.; rows.len()];
+    let at = |s: f64| ((s * 100. - 0.5).ceil() as usize).min(rows.len());
+    for e in &sc.events {
+        if !e.devoiced
+            && matches!(e.kind, MoraKind::Cv | MoraKind::Long)
+            && e.v.is_some()
+            && e.e > e.c_end
+        {
+            mask[at(e.c_end)..at(e.e)].fill(1.);
+        }
+    }
+    let w = smooth(&mask, 1.65);
+    for (i, m) in rows.iter_mut().enumerate() {
+        if mask[i] > 0. && hz(m) > 0. {
+            // Ease in from zero inside the boundary. Keep the original
+            // depth at the centre and leave neighbouring consonants alone.
+            lower_air(m, ease((w[i] - 0.5) * 2.));
+        }
+    }
+}
+
+fn lower_air(m: &mut Frame, weight: f64) {
+    // Preserve an active row's random draws, even at the noise floor.
+    for v in &mut m[40..] {
+        *v = q(val(*v) - 5. * weight).max((*v).min(1));
+    }
+}
+
 fn shape(rows: &mut [Frame], sc: &Score) {
     let pitches: Vec<_> = rows.iter().map(hz).filter(|&f| f > 0.).collect();
     if pitches.len() < 3 {
@@ -63,7 +97,7 @@ fn shape(rows: &mut [Frame], sc: &Score) {
     let w = smooth(&voiced, 1.65);
     let a = smooth(&open, 1.65);
     let h = grid::<28>(10800.);
-    let (low, mid, high, air, contrast, range, attack) = (-1.75, 1.5, 4., 5., 0.30, 0.10, 4.);
+    let (low, mid, high, contrast, range, attack) = (-1.75, 1.5, 4., 0.30, 0.10, 4.);
     for (i, m) in rows.iter_mut().enumerate() {
         let f = hz(m);
         if f == 0. {
@@ -91,10 +125,7 @@ fn shape(rows: &mut [Frame], sc: &Score) {
         for (j, &v) in next.iter().enumerate() {
             m[4 + j] = q(v + gain);
         }
-        // Keep the air generator's random clock unchanged even on quiet frames.
-        for v in &mut m[40..] {
-            *v = q(val(*v) - air * w[i]).max((*v).min(1));
-        }
+        lower_air(m, w[i]);
     }
 }
 
