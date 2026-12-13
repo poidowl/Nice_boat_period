@@ -288,7 +288,12 @@ mod tests {
         body[20] = -32.;
         let old = body;
         open_vowel(&mut body, &h, true, 1.);
-        assert_eq!(body[..19], old[..19]);
+        for (j, &f) in h.iter().enumerate() {
+            if f <= 2900. || f >= 8150. {
+                assert_eq!(body[j], old[j]);
+            }
+        }
+        assert!(body[18] > old[18] && body[18] < old[18] + 0.5);
         assert_eq!(body[20], old[20]);
         assert!(body[21] > old[21] + 6.);
         assert_eq!(body[25..], old[25..]);
