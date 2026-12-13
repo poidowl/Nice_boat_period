@@ -11,6 +11,8 @@ use std::f64::consts::{PI, TAU};
 pub mod solo;
 #[path = "sweet05.rs"]
 mod sweet05;
+#[path = "sweet09.rs"]
+mod sweet09;
 
 type Frame = [u8; 52];
 const H: usize = 240;
@@ -1440,6 +1442,7 @@ pub(super) fn voice(sc: &Score, x: &[f32], text: &str) -> Option<Vec<f32>> {
     clear_vowels(&mut rows, &sc.events);
     sweet05::apply(&mut rows, sc, text);
     paired_pitch(&mut rows, sc, text);
+    sweet09::apply(&mut rows, sc, x);
     let mut y = render_mc(&rows, x.len());
     steady_distance(&rows, &mut y);
     let peak = y.iter().map(|z| z.abs()).fold(0f32, f32::max);
