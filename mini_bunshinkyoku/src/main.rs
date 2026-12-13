@@ -1776,8 +1776,7 @@ fn synth_utterance(
         mini_bunshinkyoku::kuda::apply_voice_override(&mut opts, v.rate, v.hz_scale, v.breath_scale);
     }
     opts.astra_rings = astra_rings;
-    opts.talk_mc = state == AirState::Live
-        && beep_readings.is_empty()
+    opts.talk_mc = matches!(state, AirState::Live | AirState::Beep)
         && mini_bunshinkyoku::roles::role_of(speaker) == mini_bunshinkyoku::roles::Role::Mc
         && !work_dir.join("talk_mc.off").exists()
         && std::env::var("TALK_MC").as_deref() != Ok("0");
@@ -1786,8 +1785,8 @@ fn synth_utterance(
     if (masked && beep_readings.is_empty()) || (!masked && !beep_readings.is_empty()) {
         return Err("inconsistent_mask_request".into());
     }
-    let mac = cast_role(speaker) == Some(Role::Maru3);
-    let duo = if is_manzai && (state == AirState::Live || (masked && mac)) {
+    let robot = matches!(cast_role(speaker), Some(Role::Maru3 | Role::Robo));
+    let duo = if is_manzai && (state == AirState::Live || (masked && robot)) {
         solo::duo_with_masks(speaker, spoken_kana, voice_override, work_dir, &opts, beep_readings)
     } else {
         None
@@ -3851,13 +3850,16 @@ fn manzai_solo_preserves_masks_and_other_speakers() {
         let track = &masked.voice_track;
         assert_eq!(track.windows.len(), 1);
         let (a, b) = track.windows[0];
-        assert_eq!(track.at(a-1), if who == "Mac" { "Mac / Solo+ R3 / KOE1" } else { "Neon" });
+        assert_eq!(track.at(a-1), new.voice_track.body);
         assert_eq!(track.at(a), "Soft Pi / KOE1");
         assert_eq!(track.at(b-1), track.mask);
         assert_eq!(track.at(b), track.body);
         assert_eq!(&masked.samples[a..b], mini_bunshinkyoku::kuda::synth::soft_pi());
-        if who == "Mac" {
+        {
             assert_eq!(&new.samples[..a-144], &masked.samples[..a-144]);
+            let tail = masked.samples.len() - b - 144;
+            assert!(tail > 0);
+            assert_eq!(&new.samples[new.samples.len()-tail..], &masked.samples[b+144..]);
             assert!(solo::duo_with_masks(who, kana, None, work, &bank.options_for(who), &["ばなな"]).is_none());
         }
         if let Ok(dir) = std::env::var("PI_PREVIEW") {
@@ -3895,6 +3897,15 @@ fn manzai_solo_preserves_masks_and_other_speakers() {
         assert_eq!(fallback.voice_track.body, "Neon");
         std::fs::remove_file(work.join("astra_duo.off")).unwrap();
     }
+    let live = go("司会", AirState::Live, &[], false);
+    let mask = go("司会", AirState::Beep, &["ぷりん"], false);
+    assert_eq!(mask.voice_track.body, "Astra Talk / KOE1");
+    let (a,b) = mask.voice_track.windows[0];
+    assert_eq!(&mask.samples[a..b], mini_bunshinkyoku::kuda::synth::soft_pi());
+    assert_eq!(&live.samples[..a-144], &mask.samples[..a-144]);
+    let tail = mask.samples.len() - b - 144;
+    assert!(tail > 0);
+    assert_eq!(&live.samples[live.samples.len()-tail..], &mask.samples[b+144..]);
     for who in ["司会", "ロボアンカ", "ぬくみ"] {
         assert_eq!(
             go(who, AirState::Live, &[], true).samples,

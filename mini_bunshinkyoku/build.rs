@@ -7,7 +7,7 @@
 //! (and the common dir, for branch refs). See `src/build_stamp_watch.rs`.
 //!
 //! The PR number is taken from the merge commit subject
-//! `Merge pull request #N from ...`, or a squash subject ending in `(#N)`,
+//! `Merge pull request #N from ...`, `Merge #N: ...`, or a squash subject ending in `(#N)`,
 //! of HEAD or the latest such commit on first-parent history.
 //!
 //! Git missing, a detached or shallow checkout, or a failed command must never
@@ -110,6 +110,12 @@ fn pr_from_subject(subject: &str) -> Option<u32> {
         }
         if rest[digits.len()..].starts_with(" from") {
             return digits.parse().ok();
+        }
+    }
+    // The live branch also uses short merge titles, e.g. "Merge #139: …".
+    if let Some((number, _)) = s.strip_prefix("Merge #").and_then(|r| r.split_once(':')) {
+        if !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()) {
+            return number.parse().ok();
         }
     }
     if let Some(i) = s.rfind("(#") {

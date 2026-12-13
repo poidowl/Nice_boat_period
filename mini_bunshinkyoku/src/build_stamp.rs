@@ -24,6 +24,12 @@ pub fn pr_from_subject(subject: &str) -> Option<u32> {
             return digits.parse().ok();
         }
     }
+    // The live branch also uses short merge titles, e.g. "Merge #139: …".
+    if let Some((number, _)) = s.strip_prefix("Merge #").and_then(|r| r.split_once(':')) {
+        if !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()) {
+            return number.parse().ok();
+        }
+    }
     if let Some(i) = s.rfind("(#") {
         let rest = &s[i + 2..];
         if let Some(end) = rest.find(')') {
@@ -99,6 +105,16 @@ mod tests {
         );
         assert_eq!(pr_from_subject("Merge pull request # from nowhere"), None);
         assert_eq!(pr_from_subject("Merge pull request #12"), None);
+    }
+
+    #[test]
+    fn short_merge_beats_an_older_standard_merge() {
+        let history = ["Merge #140: 進行", "Merge #139: 司会", "Merge pull request #136 from a/b"];
+        assert_eq!(pr_from_first_parent_subjects(history), Some(140));
+        assert_eq!(pr_from_first_parent_subjects(history[1..].iter().copied()), Some(139));
+        assert_eq!(pr_from_subject("Merge #12x: bad"), None);
+        assert_eq!(pr_from_subject("Merge #12 without colon"), None);
+        assert_eq!(pr_from_subject("Fix #12: ordinary commit"), None);
     }
 
     #[test]
