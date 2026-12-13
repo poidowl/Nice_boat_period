@@ -15,6 +15,8 @@ mod sweet05;
 mod sweet09;
 #[path = "sweet10.rs"]
 mod sweet10;
+#[path = "sweet11.rs"]
+mod sweet11;
 
 type Frame = [u8; 52];
 const H: usize = 240;
@@ -1446,6 +1448,7 @@ pub(super) fn voice(sc: &Score, x: &[f32], text: &str) -> Option<Vec<f32>> {
     paired_pitch(&mut rows, sc, text);
     sweet09::apply(&mut rows, sc, x);
     sweet10::apply(&mut rows, sc);
+    sweet11::apply(&mut rows, sc);
     let mut y = render_mc(&rows, x.len());
     steady_distance(&rows, &mut y);
     let peak = y.iter().map(|z| z.abs()).fold(0f32, f32::max);
