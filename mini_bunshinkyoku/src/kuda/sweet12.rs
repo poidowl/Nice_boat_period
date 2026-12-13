@@ -1,6 +1,6 @@
 //! MC only. Adjust the resonance of each voiced vowel at constant pitch
-//! and power. A separate, bounded lift supports the end of a fading phrase.
-use super::{bell, energy, grid, hz, q, val, Frame, MoraKind, Score};
+//! and nearly constant power. A bounded lift supports a fading phrase.
+use super::{bell, energy, grid, hz, q, val, Frame, MoraKind, Score, C};
 use crate::kuda::text::Vowel;
 use crate::kuda::MoraEvent;
 
@@ -25,7 +25,7 @@ fn colour(v: Vowel, h: f64) -> f64 {
     }
 }
 
-fn phrase(rows: &mut [Frame], p: &[MoraEvent], colours: &[[f64; 28]; 5]) {
+fn phrase(rows: &mut [Frame], p: &[MoraEvent], colours: &[[f64; 28]; 5], keep_release: bool) {
     if p.is_empty() {
         return;
     }
@@ -50,6 +50,14 @@ fn phrase(rows: &mut [Frame], p: &[MoraEvent], colours: &[[f64; 28]; 5]) {
             continue;
         }
         let mut levels = Vec::new();
+        // Dropping the upper harmonics immediately after a /t/ or /k/
+        // exposes the preceding burst. Let the vowel start normally and
+        // ease into the upper roll-off 20 ms later. No score time changes.
+        let delay = if keep_release && matches!(e.c, C::K | C::T) {
+            0.020
+        } else {
+            0.
+        };
         let shape = &colours[v.index()];
         for (k, m) in rows[start..stop].iter_mut().enumerate() {
             let f = hz(m);
@@ -57,8 +65,9 @@ fn phrase(rows: &mut [Frame], p: &[MoraEvent], colours: &[[f64; 28]; 5]) {
                 continue;
             }
             let t = (start + k) as f64 * 0.01 + 0.005;
-            let w =
-                ease((t - e.c_end) / if e.pal { 0.047 } else { 0.027 }) * ease((end - t) / 0.032);
+            let width = if e.pal { 0.047 } else { 0.027 };
+            let weight = |lag: f64| ease((t - e.c_end - lag) / width) * ease((end - t) / 0.032);
+            let w = weight(0.);
             let body: [f64; 28] = std::array::from_fn(|i| val(m[4 + i]));
             let level = energy(&body, f);
             levels.push(level);
@@ -67,8 +76,21 @@ fn phrase(rows: &mut [Frame], p: &[MoraEvent], colours: &[[f64; 28]; 5]) {
             }
             let next = std::array::from_fn::<_, 28, _>(|i| body[i] + w * shape[i]);
             let gain = level - energy(&next, f);
-            for (b, x) in m[4..32].iter_mut().zip(next) {
-                *b = q(x + gain);
+            let mut result = next.map(|x| x + gain);
+            if delay > 0. && t < e.c_end + delay + width {
+                // ERB knot 19 is at 3557 Hz. Keep the entire lower lane
+                // byte-identical, even if the upper shoulder changes.
+                let mut guarded = result;
+                let mix = weight(delay) / w;
+                for j in 19..28 {
+                    guarded[j] = body[j] + mix * (result[j] - body[j]);
+                }
+                if (energy(&guarded, f) - level).abs() <= 0.20 {
+                    result = guarded;
+                }
+            }
+            for (b, x) in m[4..32].iter_mut().zip(result) {
+                *b = q(x);
             }
         }
         if levels.len() >= 3 {
@@ -122,15 +144,16 @@ pub(super) fn apply(rows: &mut [Frame], sc: &Score) {
     {
         return;
     }
-    shape(rows, sc);
+    let keep_release = std::env::var("KOE_SWEET12_EDGE").as_deref() != Ok("0");
+    shape(rows, sc, keep_release);
 }
 
-fn shape(rows: &mut [Frame], sc: &Score) {
+fn shape(rows: &mut [Frame], sc: &Score, keep_release: bool) {
     let h = grid::<28>(10800.);
     let colours =
         [Vowel::A, Vowel::I, Vowel::U, Vowel::E, Vowel::O].map(|v| h.map(|u| colour(v, u)));
     for p in sc.events.split(|e| e.kind == MoraKind::Pau) {
-        phrase(rows, p, &colours);
+        phrase(rows, p, &colours, keep_release);
     }
 }
 
@@ -166,7 +189,7 @@ mod tests {
         let gap = (((first.c_end + first.e) * 50.) as usize).min(239);
         m[gap] = [0; 52];
         let old = m.clone();
-        shape(&mut m, &sc);
+        shape(&mut m, &sc, true);
         assert_ne!(m, old);
         for (i, (x, y)) in m.iter().zip(&old).enumerate() {
             let t = i as f64 * 0.01 + 0.005;
@@ -185,8 +208,39 @@ mod tests {
         }
         let mut clipped = vec![tone(121); 8];
         let old = clipped.clone();
-        shape(&mut clipped, &sc);
+        shape(&mut clipped, &sc, true);
         assert_eq!(old, clipped);
+    }
+    #[test]
+    fn protect_only_the_high_shoulder_after_k_and_t() {
+        let sc = build_score("かたさ。", &ScoreOptions::default());
+        let mut vowel = tone(120);
+        vowel[23..32].fill(60);
+        let dry = vec![vowel; 240];
+        let mut old = dry.clone();
+        let mut new = dry.clone();
+        shape(&mut old, &sc, false);
+        shape(&mut new, &sc, true);
+        let mut changed = [false; 2];
+        for (i, (a, b)) in old.iter().zip(&new).enumerate() {
+            assert_eq!(a[..23], b[..23]);
+            assert_eq!(a[32..], b[32..]);
+            let t = i as f64 * 0.01 + 0.005;
+            let onset = sc.events.iter().find(|e| {
+                matches!(e.c, C::K | C::T) && t >= e.c_end && t < e.e.min(e.c_end + 0.047)
+            });
+            if let Some(e) = onset {
+                if t < e.c_end + 0.020 {
+                    assert_eq!(b[23..32], dry[i][23..32]);
+                }
+                if a != b {
+                    changed[usize::from(e.c == C::T)] = true;
+                }
+            } else {
+                assert_eq!(a, b);
+            }
+        }
+        assert_eq!(changed, [true, true]);
     }
     #[test]
     fn only_a_fading_end_needs_support() {
@@ -213,7 +267,7 @@ mod tests {
                 }
             }
             let old = m.clone();
-            shape(&mut m, &sc);
+            shape(&mut m, &sc, true);
             let delta = power(&m[k]) - power(&old[k]);
             assert!(delta >= lo && delta <= hi, "level {level} delta {delta}");
             let end = (tail.e * 100.).ceil() as usize;
