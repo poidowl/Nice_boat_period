@@ -15,7 +15,26 @@ fn sample(h: &[f64; 28], band: impl Fn(usize) -> f64, f: f64) -> f64 {
     band(j - 1) * (1. - t) + band(j) * t
 }
 
-fn colour(m: &mut Frame, h: &[f64; 28], a: bool, w: f64, u: f64, k: usize, pitch: f64) {
+// The synthetic /a/ has a steep roll-off. Reapplying it to each short
+// vowel can make the upper partials recede between consonants. Only lift
+// weak knots relative to this frame's peak, before power normalisation.
+fn open_vowel(body: &mut [f64; 28], h: &[f64; 28], a: bool, w: f64) {
+    let peak = body.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    for (&f, db) in h.iter().zip(body.iter_mut()) {
+        // Keep the open /a/ core. Give other vowels some of their
+        // original formant contrast back in the articulation band.
+        let upper = ease((f - 2900.) / 1400.) * ease((8150. - f) / 2750.);
+        let weak = ease((peak - *db - 23.) / 16.);
+        let mid = if a {
+            0.
+        } else {
+            ease((f - 580.) / 680.) * ease((3900. - f) / 1250.) * ease((peak - *db - 5.) / 12.)
+        };
+        *db += w * (7.5 * upper * weak + 3.25 * mid);
+    }
+}
+
+fn colour(m: &mut Frame, h: &[f64; 28], a: bool, w: f64, u: f64, k: usize, pitch: f64, open: bool) {
     let left = VOICE[k / 4];
     let right = VOICE[(k / 4 + 1).min(VOICE.len() - 1)];
     let at = |i: usize| left[i] as f64 + (right[i] as f64 - left[i] as f64) * (k % 4) as f64 / 4.;
@@ -32,6 +51,9 @@ fn colour(m: &mut Frame, h: &[f64; 28], a: bool, w: f64, u: f64, k: usize, pitch
         } else {
             *b += 0.68 * w * TINT[j];
         }
+    }
+    if open {
+        open_vowel(&mut body, h, a, w);
     }
     let gain = target - energy(&body, pitch);
     for (i, b) in body.iter().enumerate() {
@@ -53,7 +75,7 @@ fn boundary(s: f64) -> usize {
     (100. * s - 0.5).ceil() as usize
 }
 
-fn phrase(rows: &mut [Frame], events: &[MoraEvent], h: &[f64; 28], cue: bool) {
+fn phrase(rows: &mut [Frame], events: &[MoraEvent], h: &[f64; 28], cue: bool, open: bool) {
     let first = boundary(events[0].a);
     let last = boundary(events[events.len() - 1].e).min(rows.len());
     if first >= last {
@@ -96,7 +118,7 @@ fn phrase(rows: &mut [Frame], events: &[MoraEvent], h: &[f64; 28], cue: bool) {
             if t > onset && t < end {
                 let fade = ((end - onset) * 0.45).min(3.4);
                 let w = ease((t - onset) / fade) * ease((end - t) / fade.min(2.3));
-                colour(m, h, v == Vowel::A, w, u, k, pitch);
+                colour(m, h, v == Vowel::A, w, u, k, pitch, open);
             }
         }
         set(m, pitch);
@@ -156,6 +178,7 @@ pub(super) fn apply(rows: &mut [Frame], sc: &super::Score, text: &str) {
         return;
     }
     let h = grid::<28>(10800.);
+    let open = std::env::var("KOE_SWEET06").as_deref() != Ok("0");
     let mut phrases = sc
         .events
         .split(|e| e.kind == MoraKind::Pau)
@@ -165,7 +188,7 @@ pub(super) fn apply(rows: &mut [Frame], sc: &super::Score, text: &str) {
         let cue = phrases.peek().is_some()
             && p[0].v == Some(Vowel::A)
             && p[1..].iter().all(|e| e.kind == MoraKind::Long);
-        phrase(rows, p, &h, cue);
+        phrase(rows, p, &h, cue, open);
     }
     if text.trim_end().ends_with(['?', '？']) {
         ask(rows, &sc.events);
@@ -249,12 +272,53 @@ mod tests {
             .split(|e| e.kind == MoraKind::Pau)
             .filter(|p| !p.is_empty())
         {
-            phrase(&mut rows, p, &grid(10800.), false);
+            phrase(&mut rows, p, &grid(10800.), false, true);
         }
         assert_eq!(rows[join + 3], silent);
         for m in &rows[join - 1..=join + 1] {
             assert_eq!(m[40], 115);
             assert_ne!(m[4], m[26]);
+        }
+    }
+    #[test]
+    fn upper_partials_are_bounded_and_strong_peaks_stay_put() {
+        let h = grid::<28>(10800.);
+        let mut body = [-55.; 28];
+        body[6] = -14.;
+        body[20] = -32.;
+        let old = body;
+        open_vowel(&mut body, &h, true, 1.);
+        for (j, &f) in h.iter().enumerate() {
+            if f <= 2900. || f >= 8150. {
+                assert_eq!(body[j], old[j]);
+            }
+        }
+        assert!(body[18] > old[18] && body[18] < old[18] + 0.5);
+        assert_eq!(body[20], old[20]);
+        assert!(body[21] > old[21] + 6.);
+        assert_eq!(body[25..], old[25..]);
+        for (a, b) in body.iter().zip(old) {
+            assert!((0.0..=7.5).contains(&(a - b)));
+        }
+    }
+    #[test]
+    fn open_mode_keeps_timing_pitch_phase_air_and_power() {
+        let h = grid(10800.);
+        for a in [true, false] {
+            let mut m = [128; 52];
+            set(&mut m, 310.);
+            for j in 0..28 {
+                m[4 + j] = q(-14. - j as f64 * 1.8);
+            }
+            let mut n = m;
+            colour(&mut m, &h, a, 1., 0.4, 54, 320., false);
+            colour(&mut n, &h, a, 1., 0.4, 54, 320., true);
+            assert_eq!(m[..4], n[..4]);
+            assert_eq!(m[32..], n[32..]);
+            assert_ne!(m[4..32], n[4..32]);
+            let db =
+                |r: &Frame| energy(&r[4..32].iter().copied().map(val).collect::<Vec<_>>(), 320.);
+            assert!((db(&m) - db(&n)).abs() < 0.5);
         }
     }
     #[test]
