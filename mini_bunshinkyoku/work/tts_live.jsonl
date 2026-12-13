@@ -1,3 +1,4 @@
+{"kind":"CODE","file":"talk","title":"司会の声　響きの動きを移植","detail":"有声区間に合わせて８通りから選択","en":"Transfer 16 ordered snapshots of 28-band resonance","code":"mc_motion(&mut rows);","result":"音程は司会のまま、響きと強弱が動く"}
 {"kind":"CODE","file":"talk","title":"司会の声　時点間引き60","detail":"136行から60行を等間隔で選ぶ","en":"Keep 60 of every 136 MC voice frames","code":"thin_mc(&mut rows);","result":"最寄りの行で埋めて、台詞の長さを維持"}
 {"kind":"CODE","file":"talk","title":"司会の息 Sweet 13.1","detail":"弾む声はそのまま、母音の中のサーッを抑える","en":"Soften the air inside voiced vowels","code":"sweet10::vowel_air(&mut rows, sc);","result":"音程と響きは維持。子音には触れず"}
 {"kind":"CODE","file":"talk","title":"司会の笑顔 Sweet 13","detail":"09の声で、弾む呼びかけとやわらかな語尾","en":"Let pitch lead and a smile follow","code":".map(|e| sweet13::Cue {","result":"声が弾んだあと、母音の響きが明るくなる"}
