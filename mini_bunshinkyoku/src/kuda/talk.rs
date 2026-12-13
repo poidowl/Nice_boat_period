@@ -324,6 +324,33 @@ fn air_tail(t: f64, drop: f64, half: u8) -> f64 {
 }
 
 fn render_air<const SOFT: bool>(rows: &[Frame], n: usize, trim: bool) -> Vec<f32> {
+    render_motion::<SOFT>(rows, n, trim, 0.)
+}
+
+// Sweet 07: smoothly vary the upper partials' phase once per glottal
+// cycle. Keep the first six partials and the low band on the master clock.
+// The auxiliary clock is deterministic and consumes no air/shimmer RNG.
+fn upper_phase(hz: f64, offset: f64, k: usize, depth: f64) -> f64 {
+    if k <= 6 {
+        return 0.;
+    }
+    let f = hz * k as f64;
+    let t = ((f - 2650.) / 1600.).clamp(0., 1.);
+    depth * offset * t * t * (3. - 2. * t)
+}
+
+fn render_mc(rows: &[Frame], n: usize) -> Vec<f32> {
+    if std::env::var("KOE_SWEET07").as_deref() == Ok("0")
+        || std::env::var("KOE_SWEET05").as_deref() == Ok("0")
+    {
+        return render(rows, n);
+    }
+    let trim = std::env::var("KOE_AIR_EDGE").as_deref() != Ok("0");
+    // The bounded offset is +/-0.79. Scale to at most 1.383 radians.
+    render_motion::<false>(rows, n, trim, 1.75)
+}
+
+fn render_motion<const SOFT: bool>(rows: &[Frame], n: usize, trim: bool, depth: f64) -> Vec<f32> {
     // Minimum phase via the real cepstrum; phase residuals share a single cycle clock.
     let mut rng = Rng::new(144);
     let mut y = vec![0f32; n];
@@ -410,7 +437,7 @@ fn render_air<const SOFT: bool>(rows: &[Frame], n: usize, trim: bool) -> Vec<f32
                 theta
             })
             .collect();
-        let delay = if SOFT {
+        let delay = if SOFT || depth > 0. {
             soft_pi::delay(&clocks, theta, start)
         } else {
             Vec::new()
@@ -463,6 +490,8 @@ fn render_air<const SOFT: bool>(rows: &[Frame], n: usize, trim: bool) -> Vec<f32
                     let phase = k as f64 * clocks[j] + interp(&ph, u);
                     let d = if SOFT {
                         soft_pi::shift(delay[j], k)
+                    } else if depth > 0. && k > 6 {
+                        upper_phase(delay[j].0, delay[j].1, k, depth)
                     } else {
                         0.
                     };
@@ -1332,7 +1361,7 @@ pub(super) fn voice(sc: &Score, x: &[f32], text: &str) -> Option<Vec<f32>> {
     phrase_arcs(&mut rows, &sc.events);
     clear_vowels(&mut rows, &sc.events);
     sweet05::apply(&mut rows, sc, text);
-    let mut y = render(&rows, x.len());
+    let mut y = render_mc(&rows, x.len());
     steady_distance(&rows, &mut y);
     let peak = y.iter().map(|z| z.abs()).fold(0f32, f32::max);
     if peak < 1e-5 || !y.iter().all(|s| s.is_finite()) {
@@ -1349,6 +1378,37 @@ pub(super) fn voice(sc: &Score, x: &[f32], text: &str) -> Option<Vec<f32>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn phase_motion_protects_core_and_limits_upper_band() {
+        for k in 1..=6 {
+            assert_eq!(upper_phase(600., 0.79, k, 1.75), 0.);
+        }
+        assert_eq!(upper_phase(260., 0.79, 10, 1.75), 0.);
+        let high = upper_phase(300., 0.79, 16, 1.75);
+        assert!(high > 1.3 && high < 1.383);
+        assert!(upper_phase(300., 0.79, 11, 1.75) < high);
+        assert_eq!(upper_phase(300., -0.79, 16, 1.75), -high);
+    }
+
+    #[test]
+    fn phase_motion_repeats_and_leaves_unvoiced_audio_intact() {
+        let mut m = [0; 52];
+        m[2] = 128;
+        m[40..].fill(21);
+        let mut rows = [m; 24];
+        for r in &mut rows[4..18] {
+            set(r, 330.);
+            r[4..32].fill(94);
+        }
+        let n = rows.len() * H;
+        let baseline = render_air::<false>(&rows, n, true);
+        let y = render_motion::<false>(&rows, n, true, 1.75);
+        assert_eq!(y.len(), n);
+        assert_eq!(y, render_motion::<false>(&rows, n, true, 1.75));
+        assert_eq!(y[..4 * H], baseline[..4 * H]);
+        assert_eq!(y[18 * H..], baseline[18 * H..]);
+        assert_ne!(y, baseline);
+    }
     #[test]
     fn vowel_balance_spreads_a_lone_partial_and_keeps_power() {
         let h = grid::<28>(10800.);
