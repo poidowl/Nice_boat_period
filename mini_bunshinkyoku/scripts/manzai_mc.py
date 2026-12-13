@@ -257,20 +257,23 @@ def standin_end(back: str, new_model: str = "") -> str:
     return f"{CHAR[back]}が戻ってきました。ここから本人がしゃべります。"
 
 
-def round_wrap(n: int, stats: dict) -> str:
-    """ラウンドの締め。stats = {robo:{ttft_ms,tok_s,lines}, maru3:{...}}。測れた数字だけ言う。セリフ間の秒数は言わない（P 12/5 20:19）。"""
+def round_wrap_lines(n: int, stats: dict) -> list[str]:
+    """One measured item per MC utterance. Keep the speaker on every caption."""
     out = [f"第{n}回はここまで。"]
     for k in ("robo", "maru3"):
         s = stats.get(k) or {}
-        parts = []
-        if sec(s.get("ttft_ms")):
-            parts.append(f"最初の一言まで平均{sec(s['ttft_ms'])}")
-        if tps(s.get("tok_s")):
-            parts.append(f"平均{tps(s['tok_s'])}")
-        if parts:
-            out.append(f"{CHAR[k]}{_paren(k)}は" + "、".join(parts) + "。")
-    # P 12/5 20:19: セリフとセリフの間の秒数は言わない（全モード）
-    return "".join(out)
+        who = CHAR[k] + _paren(k)
+        first = sec(s.get("ttft_ms"))
+        speed = tps(s.get("tok_s"))
+        if first:
+            out.append(f"{who}は、最初のひとことまで、平均{first}です。")
+        if speed:
+            out.append(f"{who}は、平均で、{speed}です。")
+    return out
+
+
+def round_wrap(n: int, stats: dict) -> str:
+    return "".join(round_wrap_lines(n, stats))
 
 
 def voice_round_note(k: str, v: dict, center: dict, tok_s=None) -> str | None:

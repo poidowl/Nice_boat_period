@@ -145,6 +145,23 @@ class McTest(unittest.TestCase):
                 d.clear()
                 d.update(o)
 
+    def test_wrap_speaks_each_measurement_separately(self):
+        from unittest.mock import Mock, call
+        show = Mock()
+        show.stop.stopped.return_value = False
+        show.round = 42
+        show._wrap_stats.return_value = {"robo": {"ttft_ms": 40, "tok_s": 21.5},
+                                         "maru3": {"tok_s": 30}}
+        L.Show._say_round_wrap(show, "topic")
+        show._wrap_stats.assert_called_once_with()
+        self.assertEqual(show.say_mc.call_args_list, [
+            call("第42回はここまで。", "topic"),
+            call("PCは、最初のひとことまで、平均0.04秒です。", "topic"),
+            call("PCは、平均で、毎秒21.5トークンです。", "topic"),
+            call("Macは、平均で、毎秒30.0トークンです。", "topic"),
+        ])
+        self.assertEqual(mc.round_wrap_lines(1, {}), ["第1回はここまで。"])
+
     def test_round_wrap_omits_the_gap_sentence(self):
         s = mc.round_wrap(3, {"robo": {"ttft_ms": 500, "tok_s": 28}, "maru3": {"tok_s": 42}, "gap_ms": 1200})
         self.assertIn("第3回はここまで", s)

@@ -2524,6 +2524,12 @@ class Show:
     def _stat(self, k: str) -> dict:
         return self.round_stats.setdefault(k, {"ttft": [], "tps": [], "seqs": []})
 
+    def _say_round_wrap(self, topic: str) -> None:
+        for line in mc.round_wrap_lines(self.round, self._wrap_stats()):
+            if self.stop.stopped():
+                break
+            self.say_mc(line, topic)
+
     def _wrap_stats(self) -> dict:
         out: dict = {}
         for k in KEYS:
@@ -2896,7 +2902,7 @@ class Show:
         self.lc_tick(self.board.label_ja())
         # ライブコンビ漫才コーディング中は、トークン毎秒は作品完成時だけ言う（P 12/5 20:09）
         if not cp.coop_on(self.work):
-            self.say_mc(mc.round_wrap(self.round, self._wrap_stats()), topic)
+            self._say_round_wrap(topic)
         self.lines = self.lines[-2:]
         self.en_lines = self.en_lines[-2:]
 
@@ -3141,7 +3147,7 @@ class Show:
                 redo = self.reap_drops()[:redo_budget]
                 redo_budget -= len(redo)
                 turns = redo
-        self.say_mc(mc.round_wrap(self.round, self._wrap_stats()), topic)
+        self._say_round_wrap(topic)
         # 次のお題に古い話を引きずらない
         self.lines = self.lines[-2:]
         self.en_lines = self.en_lines[-2:]
