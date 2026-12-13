@@ -9,6 +9,8 @@ use crate::kuda::{
 use std::f64::consts::{PI, TAU};
 #[path = "solo.rs"]
 pub mod solo;
+#[path = "sweet05.rs"]
+mod sweet05;
 
 type Frame = [u8; 52];
 const H: usize = 240;
@@ -1329,6 +1331,7 @@ pub(super) fn voice(sc: &Score, x: &[f32], text: &str) -> Option<Vec<f32>> {
     let mut rows = resolve(&controls, Some(x), register(text))?;
     phrase_arcs(&mut rows, &sc.events);
     clear_vowels(&mut rows, &sc.events);
+    sweet05::apply(&mut rows, sc, text);
     let mut y = render(&rows, x.len());
     steady_distance(&rows, &mut y);
     let peak = y.iter().map(|z| z.abs()).fold(0f32, f32::max);
