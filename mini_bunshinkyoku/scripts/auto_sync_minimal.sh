@@ -11,23 +11,70 @@
 
 set -euo pipefail
 
+write_sync_status() {
+  local status_file="$1"
+  local state="$2"
+  local head_sha="${3:-}"
+  local deployed_sha="${4:-}"
+  local detail="${5:-}"
+  local dir tmp
+  dir="$(dirname "$status_file")"
+  mkdir -p "$dir" 2>/dev/null || return 0
+  tmp="${status_file}.tmp.$$"
+  python3 - "$tmp" "$state" "$head_sha" "$deployed_sha" "$detail" <<'PY' 2>/dev/null || { rm -f "$tmp"; return 0; }
+import json, sys, time
+out, state, head_sha, deployed_sha, detail = sys.argv[1:6]
+obj = {
+    "state": state,
+    "ts": int(time.time()),
+    "iso": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+    "head_sha": head_sha,
+    "deployed_sha": deployed_sha,
+    "detail": detail,
+}
+with open(out, "w", encoding="utf-8") as f:
+    json.dump(obj, f, ensure_ascii=False)
+    f.write("\n")
+PY
+  mv -f "$tmp" "$status_file" 2>/dev/null || rm -f "$tmp"
+}
+
 main() {
   local repo_dir="${MINI_REPO_DIR:-$HOME/Nice_boat_period_minimal}"
   local branch="${MINI_BRANCH:-minimal}"
   local live_work_dir="${MINI_LIVE_WORK_DIR:-$HOME/nukumi_mac_sozai/mini_live_work}"
   local lock_dir="/tmp/nice_boat_minimal_sync.lock"
+  local status_file="$live_work_dir/auto_sync_status.json"
 
   export PATH="$HOME/.cargo/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 
   if ! mkdir "$lock_dir" 2>/dev/null; then
-    if [ -n "$(find "$lock_dir" -maxdepth 0 -mmin +15 2>/dev/null)" ]; then
-      rmdir "$lock_dir" 2>/dev/null || true
+    local holder_pid holder_ts now_ts age_s
+    holder_pid="$(cat "$lock_dir/pid" 2>/dev/null || true)"
+    holder_ts="$(cat "$lock_dir/ts" 2>/dev/null || true)"
+    now_ts="$(date +%s)"
+    age_s="unknown"
+    if [ -n "$holder_ts" ] && [ "$holder_ts" -gt 0 ] 2>/dev/null; then
+      age_s="$((now_ts - holder_ts))"
+    fi
+    if [ -n "$holder_pid" ] && ! kill -0 "$holder_pid" 2>/dev/null; then
+      echo "[auto_sync] recovered stale lock from dead pid=$holder_pid (age=${age_s}s)" >&2
+      rm -rf "$lock_dir" 2>/dev/null || true
+      mkdir "$lock_dir" 2>/dev/null || exit 0
+    elif [ -n "$(find "$lock_dir" -maxdepth 0 -mmin +15 2>/dev/null)" ]; then
+      echo "[auto_sync] force-recovered lock older than 15m (pid=${holder_pid:-unknown}, age=${age_s}s)" >&2
+      rm -rf "$lock_dir" 2>/dev/null || true
       mkdir "$lock_dir" 2>/dev/null || exit 0
     else
+      local msg="locked by pid=${holder_pid:-unknown} age=${age_s}s"
+      echo "[auto_sync] SKIPPED: $msg" >&2
+      write_sync_status "$status_file" "locked" "" "" "$msg"
       exit 0
     fi
   fi
-  trap 'rmdir "'"$lock_dir"'" 2>/dev/null || true' EXIT
+  printf "%s\n" "$$" > "$lock_dir/pid" 2>/dev/null || true
+  date +%s > "$lock_dir/ts" 2>/dev/null || true
+  trap 'rm -rf "'"$lock_dir"'" 2>/dev/null || true' EXIT
 
   cd "$repo_dir"
   git fetch --quiet origin "+refs/heads/$branch:refs/remotes/origin/$branch"
@@ -49,6 +96,7 @@ main() {
       if ! git rebase "origin/$branch"; then
         git rebase --abort || true
         echo "[auto_sync] rebase conflict; aborted cleanly without touching live broadcast" >&2
+        write_sync_status "$status_file" "error" "$local_sha" "" "rebase conflict against $remote_sha"
         exit 1
       fi
       secret_check_clean "origin/$branch..HEAD"
@@ -65,8 +113,8 @@ main() {
   if [ "$deployed_sha" = "$head_sha" ] && [ -x "$bin_path" ]; then
     sync_live_assets "$repo_dir" "$live_work_dir"
     run_deryou_tick "$repo_dir" "$live_work_dir"
-  python3 "$repo_dir/mini_bunshinkyoku/scripts/publish_live_gist.py" --work "$live_work_dir" --repo "$repo_dir" >/dev/null 2>&1 || true
     python3 "$repo_dir/mini_bunshinkyoku/scripts/publish_live_gist.py" --work "$live_work_dir" --repo "$repo_dir" >/dev/null 2>&1 || true
+    write_sync_status "$status_file" "ok" "$head_sha" "$deployed_sha" "up-to-date"
     exit 0
   fi
 
@@ -127,13 +175,16 @@ main() {
   if [ "$build_ok" = "1" ]; then
     mkdir -p "$(dirname "$deployed_file")"
     printf "%s\n" "$head_sha" > "$deployed_file"
+    write_sync_status "$status_file" "ok" "$head_sha" "$head_sha" "deployed"
+  else
+    write_sync_status "$status_file" "error" "$head_sha" "$deployed_sha" "build failed at $head_sha"
   fi
   run_deryou_tick "$repo_dir" "$live_work_dir"
   python3 "$repo_dir/mini_bunshinkyoku/scripts/publish_live_gist.py" --work "$live_work_dir" --repo "$repo_dir" >/dev/null 2>&1 || true
 
   # Release the sync lock right after the live swap so post-swap cargo tests
   # never block the next auto-sync cycle (which used to stall up to 15 min).
-  rmdir "$lock_dir" 2>/dev/null || true
+  rm -rf "$lock_dir" 2>/dev/null || true
 
   # Tests are logged after the swap in the background so a slow or failing run
   # cannot block the next sync cycle.
