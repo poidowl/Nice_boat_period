@@ -304,6 +304,85 @@ fn clear_vowels(rows: &mut [Frame], events: &[crate::kuda::MoraEvent]) {
     }
 }
 
+// Keep vowel aspiration inside the moving spectral envelope. Compare
+// integrated ERB-cell power, not a single FFT bin against a whole vowel.
+// Preserve consonants, transitions, the clock and the renderer RNG sequence.
+fn shared_vowel_filter(rows: &mut [Frame], events: &[crate::kuda::MoraEvent]) {
+    if std::env::var("KOE_VOWEL_FILTER").as_deref() == Ok("0") {
+        return;
+    }
+    let bands = grid::<12>(11000.);
+    for e in events {
+        if e.devoiced || e.v.is_none() || !matches!(e.kind, MoraKind::Cv | MoraKind::Long) {
+            continue;
+        }
+        let begin = e.c_end + if e.pal { 0.020 } else { 0.010 };
+        let first = (begin * 100.).round() as usize;
+        let last = (((e.e - 0.010) * 100.).round() as usize).min(rows.len());
+        // Use the same time anchors for resonance and aspiration. Keep
+        // both ends and never bridge a break in voicing. Interpolate in dB.
+        let mut a = first;
+        while a < last {
+            while a < last && hz(&rows[a]) == 0. { a += 1; }
+            let mut b = a;
+            while b < last && hz(&rows[b]) > 0. { b += 1; }
+            let len = b - a;
+            if len >= 4 {
+                let steps = ((len * 60 + 68) / 136).max(2) - 1;
+                let mut left = a;
+                for step in 1..=steps {
+                    let right = a + (step * (len - 1) + steps / 2) / steps;
+                    let x = rows[left];
+                    let y = rows[right];
+                    for i in left + 1..right {
+                        let u = (i - left) as f64 / (right - left) as f64;
+                        for j in (4..32).chain(40..52) {
+                            let v = (x[j] as f64 * (1. - u) + y[j] as f64 * u).round() as u8;
+                            rows[i][j] = if j < 40 { v } else if rows[i][j] == 0 { 0 } else { v.max(1) };
+                        }
+                    }
+                    left = right;
+                }
+            }
+            a = b;
+        }
+        for i in first..last {
+            let t = (i as f64 + 0.5) * 0.01;
+            let mix = ((t - begin).min(e.e - 0.010 - t) / 0.020).clamp(0., 1.);
+            let m = &mut rows[i];
+            let f = hz(m);
+            if mix <= 0. || f < 70. {
+                continue;
+            }
+            let body: [f64; 28] = std::array::from_fn(|j| val(m[4 + j]));
+            let mut power = [0.; 12];
+            for k in 1..=(10800. / f) as usize {
+                let freq = k as f64 * f;
+                let u = erb(freq, 12, 11000.).clamp(0., 11.);
+                let b = u as usize;
+                let p = 0.5 * pow(interp(&body, erb(freq, 28, 10800.)));
+                power[b] += p * (1. - u.fract());
+                power[(b + 1).min(11)] += p * u.fract();
+            }
+            let total: f64 = power.iter().sum();
+            for (j, v) in m[40..].iter_mut().enumerate() {
+                if *v == 0 {
+                    continue;
+                }
+                let lo = if j == 0 { 0. } else { (bands[j - 1] + bands[j]) * 0.5 };
+                let hi = if j == 11 { 12000. } else { (bands[j] + bands[j + 1]) * 0.5 };
+                let bins = (hi - lo) / (24000. / 512.);
+                // Soft floor for sparse harmonics. Allow more breath above 2 kHz.
+                let support = 0.60 * power[j] + 0.20 * (power[j.saturating_sub(1)] + power[(j + 1).min(11)]);
+                let margin = 24. - 12. * ((bands[j] - 2000.) / 3500.).clamp(0., 1.);
+                let ceiling = db((support + total * 0.001) / bins) - margin;
+                let excess = (val(*v) - ceiling).clamp(0., 14.);
+                *v = q(val(*v) - mix * excess).max(1);
+            }
+        }
+    }
+}
+
 fn render(rows: &[Frame], n: usize) -> Vec<f32> {
     let trim = std::env::var("KOE_AIR_EDGE").as_deref() != Ok("0");
     render_air::<false>(rows, n, trim)
@@ -1532,6 +1611,7 @@ pub(super) fn voice(sc: &Score, x: &[f32], text: &str) -> Option<Vec<f32>> {
     if std::env::var("KOE_MC_MOTION").as_deref() == Ok("1") {
         mc_motion(&mut rows);
     }
+    shared_vowel_filter(&mut rows, &sc.events);
     let mut y = render_mc(&rows, x.len());
     steady_distance(&rows, &mut y);
     let peak = y.iter().map(|z| z.abs()).fold(0f32, f32::max);
