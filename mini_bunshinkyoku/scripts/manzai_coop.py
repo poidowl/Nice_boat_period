@@ -50,6 +50,7 @@ from pathlib import Path
 
 import coop_arena as ca
 import coop_code as cc
+import coop_layers as cl
 import coop_memory as cm
 import coop_split as cs
 import coop_visual as cv
@@ -367,13 +368,15 @@ def _apply_special_if_needed(work, st: dict) -> bool:
     want_theme = str(entry["theme"]).strip()
     want_starter = str(entry.get("starter") or ("martial" if is_series else "sumo")).strip().lower()
     want_arena = bool(entry.get("arena")) or want_starter == "arena"
-    want_split = False if want_arena else bool(entry.get("split", True if is_series else False))
-    want_endless = bool(entry.get("endless", False if (is_series or want_arena) else True))
+    want_auto_layers = (not want_arena) and str(entry.get("layers") or "").strip().lower() == "auto"
+    want_split = False if (want_arena or want_auto_layers) else bool(entry.get("split", True if is_series else False))
+    want_endless = bool(entry.get("endless", False if (is_series or want_arena or want_auto_layers) else True))
     want_max_turns = int(entry.get("max_turns") or (0 if want_endless else 24))
     want_design_turns = int(entry.get("design_turns") or ca.DEFAULT_DESIGN_TURNS) if want_arena else 0
     if (st.get("phase") == "build"
             and piece.get("theme") == want_theme
             and bool(piece.get("arena")) == want_arena
+            and bool(piece.get("layers_mode") == "auto") == want_auto_layers
             and bool(piece.get("split")) == want_split
             and bool(piece.get("endless")) == want_endless):
         return False
@@ -397,6 +400,9 @@ def _apply_special_if_needed(work, st: dict) -> bool:
         "endless": want_endless,
         "split": want_split,
         "arena": want_arena,
+        "layers_mode": "auto" if want_auto_layers else "",
+        "layer_plan": [],
+        "layer_codes": {},
         "starter": want_starter,
         "max_turns": want_max_turns,
         "series_mode": is_series,
@@ -2352,9 +2358,78 @@ def archive_piece(work, st: dict, result: str) -> str | None:
                 src = p.get(key) or ""
                 if src:
                     (d / f"{stem}-{mod}.js").write_text(src.rstrip("\n") + "\n", encoding="utf-8")
+        elif p.get("layers_mode") == "auto" and isinstance(p.get("layer_codes"), dict):
+            stem = base.stem
+            for nm, src in (p.get("layer_codes") or {}).items():
+                if src:
+                    (d / f"{stem}-layer-{nm}.js").write_text(str(src).rstrip("\n") + "\n", encoding="utf-8")
         return str(base)
     except OSError:
         return None
+
+
+SINGLE_SPECIAL_MAX_CONSECUTIVE = 6
+
+
+def _rotate_single_special_if_stuck(work, st: dict, theme: str) -> dict | None:
+    """単発 special（series なし）が同じ theme で連続 N=6 回 archive されたら自動ローテする。"""
+    sp = load_special(work)
+    if not sp or _special_series_entries(sp):
+        st["single_special_streak"] = 0
+        st["single_special_theme"] = ""
+        return None
+    sp_theme = str(sp.get("theme") or "").strip()
+    if not sp_theme or sp_theme != (theme or "").strip():
+        st["single_special_streak"] = 0
+        st["single_special_theme"] = sp_theme
+        return None
+    if st.get("single_special_theme") == sp_theme:
+        streak = int(st.get("single_special_streak") or 0) + 1
+    else:
+        streak = 1
+    st["single_special_theme"] = sp_theme
+    st["single_special_streak"] = streak
+    if streak < SINGLE_SPECIAL_MAX_CONSECUTIVE:
+        return None
+
+    work_p = Path(work)
+    sp_path = work_p / "coop_special.json"
+    if not sp_path.is_file():
+        return None
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    theme_slug = slug(sp_theme) or "special"
+    bak_name = f"coop_special.{theme_slug}.{stamp}.bak"
+    bak_path = work_p / bak_name
+    try:
+        sp_path.replace(bak_path)
+    except OSError:
+        return None
+    series_bak = work_p / "coop_special.json.bak"
+    restored = "normal"
+    if series_bak.is_file():
+        try:
+            sp_path.write_bytes(series_bak.read_bytes())
+            restored = "coop_special.json.bak"
+        except OSError:
+            restored = "normal"
+    st["single_special_streak"] = 0
+    st["single_special_theme"] = ""
+    ev = {
+        "ts": time.time(),
+        "ev": "coop_special_rotated",
+        "theme": sp_theme,
+        "count": streak,
+        "backup": bak_name,
+        "restored": restored,
+    }
+    for log_path in (work_p / "manzai_loop.log.jsonl", coop_dir(work) / "events.jsonl"):
+        try:
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            with log_path.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(ev, ensure_ascii=False) + "\n")
+        except OSError:
+            pass
+    return ev
 
 
 def finish_piece(work, st: dict, result: str) -> None:
@@ -2371,6 +2446,7 @@ def finish_piece(work, st: dict, result: str) -> None:
     if p.get("code"):
         st["last_code"] = p["code"]      # 次の作品の最初の編集が通るまで、この絵を出しっぱなし
     st["n"] += 1
+    _rotate_single_special_if_stuck(work, st, p.get("theme") or "")
     sp = load_special(work)
     entries = _special_series_entries(sp)
     if entries:
@@ -2640,8 +2716,15 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                 if arena_mode and ca.heal_legacy_arena_piece(piece):
                     save_state(work, st)
                     heal_module(work, st)
-                split_mode = False if arena_mode else bool(piece.get("split"))
-                series_split = bool((split_mode or arena_mode) and int(piece.get("max_turns") or 0) > 0)
+                auto_layers_mode = (not arena_mode) and piece.get("layers_mode") == "auto"
+                auto_layer_design = auto_layers_mode and not piece.get("layer_plan")
+                auto_layer_target = (
+                    cl.target_layer_for_turn(piece.get("layer_plan") or [], piece.get("turn") or 0)
+                    if (auto_layers_mode and not auto_layer_design)
+                    else None
+                )
+                split_mode = False if (arena_mode or auto_layers_mode) else bool(piece.get("split"))
+                series_split = bool((split_mode or arena_mode or auto_layers_mode) and int(piece.get("max_turns") or 0) > 0)
                 live_arena_stats = ca.read_arena_stats(work) if arena_mode else None
                 arena_phase, arena_target = (
                     ca.target_module_for_turn(piece, live_stats=live_arena_stats) if arena_mode else ("", "")
@@ -2730,6 +2813,10 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                                     "fighter2": ca.BATTLE_FIGHTER2_HINTS,
                                 }[arena_target]
                                 hint = f"[{arena_phase}:{arena_target}.js] " + a_pool[(n - 1) % len(a_pool)]
+                        elif auto_layer_design:
+                            hint = cl.AUTO_LAYERS_PROMPT_JA
+                        elif auto_layers_mode and auto_layer_target is not None:
+                            hint = f"[layer:{auto_layer_target['name']}] deepen realism, lighting, materials and motion for {auto_layer_target.get('role','')}"
                         elif split_mode:
                             l_hints = cs.MARTIAL_LOGIC_HINTS if is_martial_starter else cs.LOGIC_HINTS
                             v_hints = cs.MARTIAL_VISUAL_HINTS if is_martial_starter else cs.VISUAL_HINTS
@@ -2831,13 +2918,14 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                             )
                         chatter = read_mac_chatter(work) if coder == "robo" else []
                         turn_budget = turn_edit_budget(piece.get("turn") or 0)
-                        if split_mode or arena_mode:
+                        if split_mode or arena_mode or auto_layers_mode:
                             mac_stream_cap = SPLIT_STREAM_LINES
                             code_tokens = SPLIT_MAC_TOKENS
                         else:
                             mac_stream_cap = min(COOP_STREAM_LINES, turn_budget + 24) if turn_budget < MAC_EDIT_LINES else COOP_STREAM_LINES
                             code_tokens = PC_CODE_TOKENS if coder == "robo" else MAC_TOKENS
                         arena_spec_lines: list[str] = []
+                        auto_layer_design_lines: list[str] = []
                         if arena_mode and arena_target == "spec":
                             put("# ARENA PHASE 1 (DESIGN): drafting self-designed battle system spec")
 
@@ -2876,6 +2964,37 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                                 camera_note=cam_note, stats_note=arena_stats_note,
                             )
                             ask(coder, ca.arena_coder_system(coder_name, rev_name, arena_phase, arena_target),
+                                user_msg, code_tokens, route_mac,
+                                stream_lines=mac_stream_cap, task_key="code")
+                            mac_res = mac_p.result(pc_res["missing"], bool(pc_res["none"] and not empty))
+                        elif auto_layer_design:
+                            put("# AUTO-LAYERS DESIGN: designing subject & layer architecture (JSON)")
+
+                            def route_layer_design(line, _buf=auto_layer_design_lines):
+                                _buf.append(line)
+                                s = line.strip()
+                                if s and len(_buf) <= 14:
+                                    put("# PLAN: " + ascii_line(s, 68))
+
+                            ask(coder, cl.design_system(coder_name, rev_name),
+                                cl.design_user(piece, mem_note=mem_note),
+                                700, route_layer_design, stream_lines=40, task_key="code")
+                            mac_res = {"comment": "", "agree": True, "missing": [], "none": False,
+                                       "pick": 1, "pick_text": "layer_plan", "add": [], "code": None,
+                                       "fumble": False, "reason": "", "lines": []}
+                        elif auto_layers_mode and auto_layer_target is not None:
+                            lyr_nm = auto_layer_target["name"]
+                            lyr_kind = auto_layer_target.get("kind") or "js"
+                            stats["split_target"] = f"layer:{lyr_nm}"
+                            put(f"# AUTO-LAYER ({lyr_nm}/{lyr_kind}): editing {lyr_nm}")
+                            cam_note = cs.analyze_live_frame(work)
+                            if cam_note:
+                                put("# CAM: " + ascii_line(cam_note, 68))
+                            user_msg = cl.layer_user_prompt(
+                                piece, auto_layer_target, pc_res.get("pick_text") or "",
+                                note=mac_note, mem_note=mem_note, camera_note=cam_note,
+                            )
+                            ask(coder, mac_system(coder_name, rev_name),
                                 user_msg, code_tokens, route_mac,
                                 stream_lines=mac_stream_cap, task_key="code")
                             mac_res = mac_p.result(pc_res["missing"], bool(pc_res["none"] and not empty))
@@ -3008,6 +3127,64 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                                     rev_res = rev_p.result(pc_res["missing"], False)
                                     if rev_res.get("lines"):
                                         ed2 = _try_arena_apply(rev_res)
+                                        if ed2["ok"]:
+                                            mac_res = rev_res
+                                            ed = ed2
+                                except (urllib.error.URLError, OSError, TimeoutError):
+                                    pass
+                        elif auto_layer_design:
+                            raw_plan = "\n".join(auto_layer_design_lines)
+                            subj, plan = cl.parse_layer_plan(raw_plan)
+                            piece["subject"] = subj
+                            piece["layer_plan"] = plan
+                            piece["layer_codes"] = cl.init_layer_codes(plan, subj)
+                            bundled_init = cl.bundle_auto_layers(plan, piece["layer_codes"])
+                            plan_names = " / ".join(x["name"] for x in plan)
+                            sm = f"[layers:auto] {subj} ({plan_names})"
+                            ed = {"ok": True, "code": bundled_init, "summary": sm,
+                                  "shown": [f"{x['name']} ({x['kind']}): {x['role']}" for x in plan][:SHOW_CODE_LINES],
+                                  "add": ["PLAN " + ascii_line(sm, 60)] + [f"+ {x['name']}: {ascii_line(x['role'], 54)}" for x in plan],
+                                  "reason": "", "repaired": False, "feedback": None}
+                        elif auto_layers_mode and auto_layer_target is not None:
+                            lyr_nm = auto_layer_target["name"]
+                            plan = piece.get("layer_plan") or cl.DEFAULT_PLAN
+                            lcodes = dict(piece.get("layer_codes") or {})
+                            old_lyr = lcodes.get(lyr_nm) or cl.starter_code_for_layer(auto_layer_target, piece.get("subject") or "")
+
+                            def _try_auto_layer_apply(res_obj: dict) -> dict:
+                                lines_in = list(res_obj.get("lines") or [])
+                                mode_in = res_obj.get("mode") or "edit"
+                                if not any(x.strip() for x in lines_in):
+                                    return {"ok": False, "reason": "no_edit", "feedback": None, "explain": "no_edit"}
+                                try:
+                                    new_lyr, info = cc.apply_edit(old_lyr, lines_in, mode_in)
+                                    ok_l, bundled, rsn_l = cl.validate_layer_edit(plan, lyr_nm, new_lyr, lcodes)
+                                    if ok_l:
+                                        lcodes[lyr_nm] = new_lyr
+                                        piece["layer_codes"] = lcodes
+                                        shown_l = [cc.display_line(x) for x in info.get("added") or [] if cc.display_line(x)][:SHOW_CODE_LINES]
+                                        sm = f"[layer:{lyr_nm}] {len(new_lyr.splitlines())}L (+{len(info.get('added') or [])} -{info.get('removed', 0)})"
+                                        return {"ok": True, "code": bundled, "summary": sm, "shown": shown_l,
+                                                "add": ["EDIT " + sm] + ["+ " + x for x in shown_l],
+                                                "reason": "", "repaired": False, "feedback": None}
+                                    return {"ok": False, "reason": rsn_l or "layer_reject", "feedback": None, "explain": rsn_l}
+                                except cc.EditError as e_l:
+                                    return {"ok": False, "reason": str(e_l)[:48], "feedback": None, "explain": str(e_l)}
+
+                            ed = _try_auto_layer_apply(mac_res)
+                            if not ed["ok"] and ed["reason"] != "no_edit" and use_self_review and not should_stop() and mac_res.get("lines"):
+                                put(f"# LAYER SELF-REVIEW ({lyr_nm}): fixing " + ed["reason"])
+                                rev_p = WriteParser()
+                                rev_shown = {"code": 0}
+                                fix_note = f"Your previous edit to layer `{lyr_nm}` was rejected: {ed['reason']}. Fix it and output clean EDIT: or CODE: for `{lyr_nm}` only."
+                                try:
+                                    ask(coder, mac_system(coder_name, rev_name),
+                                        cl.layer_user_prompt(piece, auto_layer_target, fix_note, note=mac_note, mem_note=mem_note),
+                                        code_tokens, lambda ln, _p=rev_p, _s=rev_shown: route_mac(ln, _p=_p, _shown=_s),
+                                        stream_lines=mac_stream_cap, task_key="self_review")
+                                    rev_res = rev_p.result(pc_res["missing"], False)
+                                    if rev_res.get("lines"):
+                                        ed2 = _try_auto_layer_apply(rev_res)
                                         if ed2["ok"]:
                                             mac_res = rev_res
                                             ed = ed2

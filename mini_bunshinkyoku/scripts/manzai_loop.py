@@ -2114,7 +2114,13 @@ class Show:
                 ((SPEAKER.get(kk, "Mac"), t) for kk, t in reversed(self.lines) if kk != k and t),
                 ("Mac", next((t for kk, t in reversed(self.en_lines) if kk != k and t), topic or "ライブコーディング")),
             )
-            mode_role = role if role in ac.VALID_ROLES else "tsukkomi"
+            raw_role = (role or "").strip().lower()
+            if raw_role in ("boke", "ボケ"):
+                mode_role = "boke"
+            elif raw_role in ("mc", "司会"):
+                mode_role = "mc"
+            else:
+                mode_role = "tsukkomi"
             img_b64 = ac.live_canvas_png_b64(self.work)
             ares = self.autonomy.turn(
                 input_text=prev_txt,
@@ -2447,6 +2453,10 @@ class Show:
         if facts:
             spool_extra["facts"] = facts
             spool_extra["facts_ts"] = facts_ts
+        if r.get("emotion"):
+            spool_extra["emotion"] = str(r["emotion"]).strip()[:32]
+        if r.get("sfx_cue") and str(r["sfx_cue"]).strip().lower() != "none":
+            spool_extra["sfx_cue"] = str(r["sfx_cue"]).strip().lower()[:24]
         seq = self.spool.write(self.round, SPEAKER[k], r["text"], "llm", credit, topic, k, spool_extra)
         self.seq_meta[seq] = (time.monotonic(), self.round)
         self.last_seq.append(seq)

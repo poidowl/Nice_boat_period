@@ -421,6 +421,9 @@ struct UtteranceMeta {
     /// Program-measured numeric facts from the manzai spool (`facts` / `facts_ts`).
     manzai_facts: Vec<f64>,
     manzai_facts_ts: u64,
+    /// Emotion & SFX cues from GALLERIA autonomy API (`emotion` / `sfx_cue`).
+    manzai_emotion: String,
+    manzai_sfx_cue: String,
 }
 
 impl UtteranceMeta {
@@ -445,6 +448,8 @@ impl UtteranceMeta {
             manzai_model: String::new(),
             manzai_facts: Vec::new(),
             manzai_facts_ts: 0,
+            manzai_emotion: String::new(),
+            manzai_sfx_cue: String::new(),
         }
     }
 }
@@ -1731,6 +1736,121 @@ fn extract_assistant_content(json_body: &str) -> Option<String> {
     None
 }
 
+/// Map GALLERIA autonomy API `emotion` label to an avatar [`ActingMood`].
+fn mood_from_emotion(emotion: &str) -> Option<mini_bunshinkyoku::stage::ActingMood> {
+    use mini_bunshinkyoku::stage::ActingMood;
+    match emotion.trim().to_ascii_lowercase().as_str() {
+        "" => None,
+        "angry" | "shocked" | "rage" | "tsukkomi" | "annoyed" | "frustrated" | "furious" => {
+            Some(ActingMood::RageBeep)
+        }
+        "excited" | "happy" | "laughing" | "hype" | "proud" | "playful" | "amused" | "joy" => {
+            Some(ActingMood::HypeJump)
+        }
+        "deadpan" | "cold" | "smug" | "sarcastic" | "serious" | "analytical" | "dry" => {
+            Some(ActingMood::ColdData)
+        }
+        "sleepy" | "tired" | "bored" | "sad" | "confused" | "awkward" | "sigh" => {
+            Some(ActingMood::SleepySink)
+        }
+        "calm" | "neutral" => Some(ActingMood::Calm),
+        _ => None,
+    }
+}
+
+/// Synthesize a lightweight mono SFX cue (drumroll/slap/chime/cricket/laugh) and mix it
+/// into the start of `samples` so subtitle flash timing stays locked.
+fn mix_sfx_cue(samples: &mut Vec<i16>, sr: u32, cue: &str) {
+    let cue = cue.trim().to_ascii_lowercase();
+    if cue.is_empty() || cue == "none" || sr == 0 {
+        return;
+    }
+    let sr_f = sr as f32;
+    let sfx: Vec<f32> = match cue.as_str() {
+        "slap" => {
+            let n = (sr as usize * 110) / 1000;
+            let mut rng: u32 = 0x51A9_2026;
+            (0..n)
+                .map(|i| {
+                    rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let noise = ((rng >> 16) as f32 / 32768.0) - 1.0;
+                    let t = i as f32 / sr_f;
+                    let env = (-t * 42.0).exp();
+                    let body = (2.0 * std::f32::consts::PI * 190.0 * t).sin() * (-t * 55.0).exp();
+                    (noise * 0.65 + body * 0.55) * env * 0.42
+                })
+                .collect()
+        }
+        "drumroll" => {
+            let n = (sr as usize * 420) / 1000;
+            let mut rng: u32 = 0xD00D_4242;
+            (0..n)
+                .map(|i| {
+                    rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let noise = ((rng >> 16) as f32 / 32768.0) - 1.0;
+                    let t = i as f32 / sr_f;
+                    let prog = i as f32 / n.max(1) as f32;
+                    let hit = ((t * 24.0) % 1.0 * -14.0).exp();
+                    let tone = (2.0 * std::f32::consts::PI * 185.0 * t).sin();
+                    (noise * 0.55 + tone * 0.45) * hit * (0.25 + 0.75 * prog) * 0.34
+                })
+                .collect()
+        }
+        "chime" => {
+            let n = (sr as usize * 340) / 1000;
+            let split = n * 4 / 10;
+            (0..n)
+                .map(|i| {
+                    let t = i as f32 / sr_f;
+                    let mut v = (2.0 * std::f32::consts::PI * 1046.5 * t).sin() * (-t * 10.0).exp() * 0.24;
+                    if i >= split {
+                        let t2 = (i - split) as f32 / sr_f;
+                        v += (2.0 * std::f32::consts::PI * 1567.98 * t2).sin() * (-t2 * 9.0).exp() * 0.28;
+                    }
+                    v
+                })
+                .collect()
+        }
+        "cricket" => {
+            let n = (sr as usize * 480) / 1000;
+            (0..n)
+                .map(|i| {
+                    let t = i as f32 / sr_f;
+                    let pulse = if (t * 8.0) % 1.0 < 0.45 { 1.0 } else { 0.0 };
+                    let am = 0.5 + 0.5 * (2.0 * std::f32::consts::PI * 42.0 * t).sin();
+                    let carrier = (2.0 * std::f32::consts::PI * 4250.0 * t).sin();
+                    let fade = (1.0 - i as f32 / n.max(1) as f32).max(0.0);
+                    carrier * pulse * am * fade * 0.20
+                })
+                .collect()
+        }
+        "laugh" => {
+            let n = (sr as usize * 400) / 1000;
+            let mut rng: u32 = 0x1A0F_7777;
+            (0..n)
+                .map(|i| {
+                    rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let noise = ((rng >> 16) as f32 / 32768.0) - 1.0;
+                    let t = i as f32 / sr_f;
+                    let burst = ((t * 10.0) % 1.0 * -9.0).exp();
+                    let f1 = (2.0 * std::f32::consts::PI * 520.0 * t).sin();
+                    let f2 = (2.0 * std::f32::consts::PI * 1180.0 * t).sin();
+                    let fade = (1.0 - 0.5 * i as f32 / n.max(1) as f32).max(0.0);
+                    (f1 * 0.45 + f2 * 0.25 + noise * 0.30) * burst * fade * 0.28
+                })
+                .collect()
+        }
+        _ => return,
+    };
+    if samples.len() < sfx.len() {
+        samples.resize(sfx.len(), 0);
+    }
+    for (dst, &v) in samples.iter_mut().zip(sfx.iter()) {
+        let mixed = (*dst as f32) + v * 32767.0;
+        *dst = mixed.clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+    }
+}
+
 /// Mix the gong in at the mora onset found at `frac` of the line and return the sample the
 /// panda appears on. None when the clip is empty.
 fn place_gong(
@@ -2750,6 +2870,8 @@ fn main() {
                         meta.manzai_en_beep = ml.en_beep.clone();
                         meta.manzai_facts = ml.facts.clone();
                         meta.manzai_facts_ts = ml.facts_ts;
+                        meta.manzai_emotion = ml.emotion.clone();
+                        meta.manzai_sfx_cue = ml.sfx_cue.clone();
                         mini_bunshinkyoku::stage::cb_manzai_note(
                             &ml.role,
                             &ml.speaker,
@@ -2935,13 +3057,16 @@ fn main() {
                             if meta.exp_id.is_empty() && !stage_plan.exp_id.is_empty() {
                                 meta.exp_id = stage_plan.exp_id.clone();
                             }
-                            let cue = SceneCue::infer_with_plan_at_line(
+                            let mut cue = SceneCue::infer_with_plan_at_line(
                                 &speaker,
                                 strip_factcheck_note(&subtitle),
                                 state,
                                 &stage_plan,
                                 meta.line_no,
                             );
+                            if let Some(m) = mood_from_emotion(&meta.manzai_emotion) {
+                                cue.mood = m;
+                            }
                             let air_id = next_air_id;
                             next_air_id = next_air_id.saturating_add(1);
                             // Beep lines still flash English, with the mapped word overwritten as B+E…+P.
@@ -2977,6 +3102,9 @@ fn main() {
                                 meta.manzai_seq > 0,
                             ) {
                                 Ok(mut utt) => {
+                                    if state != AirState::NiceBoat && !meta.manzai_sfx_cue.is_empty() {
+                                        mix_sfx_cue(&mut utt.samples, SAMPLE_RATE, &meta.manzai_sfx_cue);
+                                    }
                                     utt.script_id = meta.script_id.clone();
                                     if meta.manzai_seq > 0 {
                                         manzai_gate.ack(meta.manzai_seq, "queued", "", 0, 0);

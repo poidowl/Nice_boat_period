@@ -145,6 +145,10 @@ pub struct ManzaiLine {
     pub machine: String,
     pub tok_s: f64,
     pub ttft_ms: f64,
+    /// Optional emotion cue from autonomy API (e.g. shocked, happy, deadpan, sleepy).
+    pub emotion: String,
+    /// Optional SFX cue from autonomy API (none|drumroll|slap|chime|cricket|laugh).
+    pub sfx_cue: String,
     /// Where the Chinese part of a comedian line starts, as a fraction (0..=1) of the subtitle
     /// (`zh_start` from the orchestrator). Drives the gong (銅鑼) and the panda. None = no Chinese.
     pub zh_start: Option<f64>,
@@ -318,6 +322,8 @@ pub fn parse_line(body: &str) -> Option<ManzaiLine> {
         machine: json_str(body, "machine").unwrap_or_default(),
         tok_s: json_f64(body, "tok_s").filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.0),
         ttft_ms: json_f64(body, "ttft_ms").filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.0),
+        emotion: json_str(body, "emotion").map(|t| t.trim().to_ascii_lowercase()).unwrap_or_default(),
+        sfx_cue: json_str(body, "sfx_cue").map(|t| t.trim().to_ascii_lowercase()).unwrap_or_default(),
         en: json_str(body, "en").map(|t| t.trim().to_string()).unwrap_or_default(),
         en_beep: if kind == LineKind::Llm {
             json_str(body, "en_beep").map(|t| t.trim().to_string()).unwrap_or_default()
