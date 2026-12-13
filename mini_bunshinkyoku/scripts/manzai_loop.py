@@ -75,6 +75,7 @@ import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import autonomy_client as ac  # noqa: E402
 import manzai_coop as cp  # noqa: E402
 import manzai_comments as cm  # noqa: E402
 import manzai_guard as guard  # noqa: E402
@@ -1258,6 +1259,20 @@ class Show:
         self._mac_spoke_count = 0
         self._pending_mc_action: tuple[str, str] | None = None
         self._pending_mc_code: dict | None = None
+        self.autonomy = ac.AutonomyClient(
+            getattr(args, "autonomy_url", "") or "",
+            reflect_every=int(getattr(args, "autonomy_reflect_every", 5) or 0),
+        )
+        if self.autonomy.enabled():
+            ares = self.autonomy.configure_reflect()
+            self.log(
+                "autonomy_init",
+                url=self.autonomy.base_url,
+                reflect_every=self.autonomy.reflect_every,
+                ok=bool(ares and ares.get("ok")),
+                gen=(ares or {}).get("generation"),
+                err=self.autonomy.last_error,
+            )
         self.log("topic_state", path=str(self.topic_pool.path), loaded=self.topic_pool.loaded,
                  error=self.topic_pool.load_error, gen=bool(args.topic_gen))
 
@@ -2059,7 +2074,63 @@ class Show:
         return None
 
     def gen_line(self, k: str, role: str | None, topic: str, extra="") -> dict | None:
-        """英語で生成→掃除。最大 retries 回やり直し。ダメなら None。関西弁への訳しは air_llm でする。"""
+        """英語で生成→掃除。最大 retries 回やり直し。ダメなら None。関西弁への訳しは air_llm でする。
+        autonomy_url 有効時の PC ターンは GALLERIA cassette-mcp (/api/autonomy/turn) を優先し、失敗時は既存フローへフォールバック。"""
+        if k == "robo" and getattr(self, "autonomy", None) is not None and self.autonomy.enabled():
+            brain, standin = self.brain_for(k)
+            prev_sp, prev_txt = next(
+                ((SPEAKER.get(kk, "Mac"), t) for kk, t in reversed(self.lines) if kk != k and t),
+                ("Mac", next((t for kk, t in reversed(self.en_lines) if kk != k and t), topic or "ライブコーディング")),
+            )
+            mode_role = role if role in ac.VALID_ROLES else "tsukkomi"
+            img_b64 = ac.live_canvas_png_b64(self.work)
+            ares = self.autonomy.turn(
+                input_text=prev_txt,
+                speaker=prev_sp,
+                topic=topic or "ライブコーディング",
+                mode_role=mode_role,
+                image_b64=img_b64,
+            )
+            if ares is not None:
+                self.clear_wait(k)
+                self.log(
+                    "autonomy_turn",
+                    turn=ares.get("turn"),
+                    gen=ares.get("generation"),
+                    role=ares.get("speaker_role"),
+                    emotion=ares.get("emotion"),
+                    pause_ms=ares.get("pause_ms"),
+                    sfx_cue=ares.get("sfx_cue"),
+                    callback_used=ares.get("callback_used"),
+                    next_hook=ares.get("next_hook"),
+                    kv_hit=ares.get("kv_hit_ratio"),
+                    reflect_q=ares.get("auto_reflect_queued"),
+                    ttft_ms=ares.get("ttft_ms"),
+                    gen_ms=ares.get("gen_ms"),
+                    tok_s=ares.get("tok_s"),
+                )
+                return {
+                    "text": ares["line"],
+                    "direct_ja": ares["line"],
+                    "en": "",
+                    "thought": "",
+                    "ttft_ms": ares["ttft_ms"],
+                    "gen_ms": ares["gen_ms"],
+                    "tokens": 0,
+                    "tok_s": ares["tok_s"],
+                    "tok_s_src": "autonomy",
+                    "surprise": None,
+                    "brain": brain,
+                    "standin": standin,
+                    "regen": False,
+                    "beep": None,
+                    "simmer_level": self.simmer.level,
+                    "simmer_cands": 1,
+                    "pause_ms": ares["pause_ms"],
+                    "sfx_cue": ares["sfx_cue"],
+                    "emotion": ares["emotion"],
+                }
+            self.log("autonomy_fallback", who=k, err=self.autonomy.last_error)
         recent_en = [t for _, t in self.en_lines]
         regen = False
         beep = self.pick_beep_word(k, extra)  # このターンのピー音の言葉（訳しに渡す。作り直しでも同じ）
@@ -2264,7 +2335,15 @@ class Show:
         # 関西弁への訳しを待ち（_pace）と重ねる。訳に落ちたら同じ英語でもう一度、それでもダメなら行を落とす。
         prev_en = next((t for kk, t in reversed(self.en_lines) if kk != k), None)
         ja_box: dict = {}
+        direct_ja = str(r.get("direct_ja") or "").strip()
         def _pack():
+            if direct_ja:
+                ja_box["ja"] = direct_ja
+                ja_box["en_beep"] = ""
+                if self.en_on() and not r.get("en"):
+                    ja_box["en_direct"] = self._translate_mc_en(direct_ja)
+                ja_box["done_at"] = time.monotonic()
+                return
             ja, mapped = self._ja_pack(r["en"], k, prev_en, r.get("beep"))
             ja_box["ja"] = ja
             ja_box["en_beep"] = mapped
@@ -2296,12 +2375,18 @@ class Show:
         en_beep = ja_box.get("en_beep", "") or ""
         if text is None:
             self.log("reject", who=k, why=why or "ja_empty", text=ja_box.get("ja", ""), attempt=0, stage="ja")
+            if direct_ja:
+                return False
             again, en_beep = self._ja_pack(r["en"], k, prev_en, r.get("beep"))
             text, why = self._accept_ja(k, again)
             if text is None:
                 self.log("reject", who=k, why=why or "ja_empty", text=again, attempt=1, stage="ja")
                 return False
-        r = {**r, "text": text, "en_beep": en_beep}
+        pause_ms = int(r.get("pause_ms") or 0)
+        if pause_ms > 0 and not self.stop.stopped():
+            time.sleep(min(2.0, pause_ms / 1000.0))
+        en_final = r.get("en") or ja_box.get("en_direct") or ""
+        r = {**r, "text": text, "en": en_final, "en_beep": en_beep}
         rec = self.recent[k]
         rec.append({"tok_s": r.get("tok_s"), "ttft_ms": r.get("ttft_ms"), "surprise": r.get("surprise"),
                     "regen": 1.0 if r.get("regen") else 0.0})
@@ -2875,6 +2960,7 @@ class Show:
                 if (
                     robo_b is not None
                     and getattr(robo_b, "is_vision_gemma", lambda: False)()
+                    and not (getattr(self, "autonomy", None) is not None and self.autonomy.enabled())
                     and self.mc_brain.enabled()
                     and self.mc_brain.url != robo_b.url
                 ):
@@ -3128,6 +3214,10 @@ def build_args(argv=None):
                    help="司会（ぬくみ）専用 LLM モデル名")
     p.add_argument("--mc-cb-model", default=e("MANZAI_MC_CB_MODEL", ""),
                    help="タンデム CPU 側（司会）の頭上表示用モデル名（例: Gemma4-26B-A4B Q4_0）")
+    p.add_argument("--autonomy-url", default=e("MANZAI_AUTONOMY_URL", ""),
+                   help="GALLERIA 自律漫才 API (cassette-mcp, 例: http://192.168.50.228:8099)。空なら無効")
+    p.add_argument("--autonomy-reflect-every", type=int, default=int(e("MANZAI_AUTONOMY_REFLECT_EVERY", "5")),
+                   help="自律進化（M6 35B ショーランナー）の自動リフレクト間隔（ターン数、既定 5）")
     p.add_argument("--mc-every", type=int, default=int(e("MANZAI_MC_EVERY", "4")),
                    help="司会（ぬくみ）が漫才へ生ツッコミを差し込む間隔（Mac の発話回数、既定 4）")
     p.add_argument("--no-mc-llm", action="store_true",
