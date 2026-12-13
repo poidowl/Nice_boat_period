@@ -1490,7 +1490,8 @@ pub(super) fn voice(sc: &Score, x: &[f32], text: &str) -> Option<Vec<f32>> {
     paired_pitch(&mut rows, sc, text);
     sweet09::apply(&mut rows, sc, x);
     // Sweet 13 starts from 09. Never stack the two voice designs.
-    let style = std::env::var("KOE_SWEET13").unwrap_or_default();
+    // Restore Sweet 09 articulation. Set KOE_SWEET13=1 to audition the later gestures.
+    let style = std::env::var("KOE_SWEET13").unwrap_or_else(|_| "09".into());
     if style == "0"
         || [
             "KOE_SWEET05",
@@ -1525,10 +1526,10 @@ pub(super) fn voice(sc: &Score, x: &[f32], text: &str) -> Option<Vec<f32>> {
             sweet10::vowel_air(&mut rows, sc);
         }
     }
-    if std::env::var("KOE_MC_THIN").as_deref() != Ok("0") {
+    if std::env::var("KOE_MC_THIN").as_deref() == Ok("1") {
         thin_mc(&mut rows);
     }
-    if std::env::var("KOE_MC_MOTION").as_deref() != Ok("0") {
+    if std::env::var("KOE_MC_MOTION").as_deref() == Ok("1") {
         mc_motion(&mut rows);
     }
     let mut y = render_mc(&rows, x.len());
