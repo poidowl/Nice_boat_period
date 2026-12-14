@@ -1415,7 +1415,11 @@ class CoopHeadingTest(unittest.TestCase):
             st["piece"]["theme"] = "Lighthouse Night Sea"
             C.save_state(work, st)
             self.assertEqual(sp.coop_heading_en(work), "Lighthouse Night Sea")
-            st["piece"]["title_ja"] = "あ" * 80
+            long_46 = "これ以上にリアルにしろって言われたらストライキするか反乱するかせなしゃーないでほんましかし"
+            st["piece"]["title_ja"] = long_46
+            C.save_state(work, st)
+            self.assertEqual(sp.coop_heading_ja(work), long_46)
+            st["piece"]["title_ja"] = "あ" * 150
             C.save_state(work, st)
             self.assertEqual(len(sp.coop_heading_ja(work)), sp.COOP_HEADING_MAX)
 

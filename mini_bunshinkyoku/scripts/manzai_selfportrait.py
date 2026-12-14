@@ -135,7 +135,7 @@ def strip_think_prefix(text: str) -> str:
 
 
 COOP_HEADING_WAIT_JA = "お題を決めとるところ"
-COOP_HEADING_MAX = 48
+COOP_HEADING_MAX = 120
 
 
 def _coop_lap(work, piece: dict) -> int:

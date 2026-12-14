@@ -964,6 +964,72 @@ fn draw_cell_scaled(buf: &mut [u8], buf_w: i32, buf_h: i32, cell: &[u8], x: i32,
 /// Smallest size a heading is shrunk to before it is cut with an ellipsis instead.
 const FIT_MIN_SIZE: i32 = 16;
 
+/// Split `text` into wrapped lines that each fit inside `max_w` px (up to `max_lines` lines).
+/// Never shrinks glyphs; only appends "…" on the final line when `text` exceeds `max_lines`.
+pub fn wrap_ui_text(text: &str, max_w: i32, max_lines: usize) -> Vec<String> {
+    if max_lines == 0 || max_w <= 0 {
+        return Vec::new();
+    }
+    let chars: Vec<char> = text.chars().filter(|&ch| glyph_adv_cell(ch, true).is_some()).collect();
+    if chars.is_empty() {
+        return Vec::new();
+    }
+    let adv_of = |ch: char| -> i32 { glyph_adv_cell(ch, true).map(|(a, _)| a).unwrap_or(0) };
+    let mut lines: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut cur_w = 0i32;
+    let mut idx = 0usize;
+    while idx < chars.len() {
+        let ch = chars[idx];
+        let a = adv_of(ch);
+        if !cur.is_empty() && cur_w + a > max_w {
+            if lines.len() + 1 >= max_lines {
+                // Trim end of final line to fit "…" cleanly.
+                let ell = adv_of('…');
+                while !cur.is_empty() && cur_w + ell > max_w {
+                    if let Some(last) = cur.pop() {
+                        cur_w -= adv_of(last);
+                    }
+                }
+                cur.push('…');
+                lines.push(cur);
+                return lines;
+            }
+            lines.push(cur);
+            cur = String::new();
+            cur_w = 0;
+            continue;
+        }
+        cur.push(ch);
+        cur_w += a;
+        idx += 1;
+    }
+    if !cur.is_empty() {
+        lines.push(cur);
+    }
+    lines
+}
+
+/// Draw `text` wrapped across up to `max_lines` lines within `max_w` px. Returns the number of lines drawn.
+pub fn draw_ui_text_wrap(
+    buf: &mut [u8],
+    buf_w: i32,
+    buf_h: i32,
+    x: i32,
+    y: i32,
+    text: &str,
+    c: [u8; 3],
+    max_w: i32,
+    line_h: i32,
+    max_lines: usize,
+) -> usize {
+    let lines = wrap_ui_text(text, max_w, max_lines);
+    for (i, line) in lines.iter().enumerate() {
+        draw_ui_text_cjk(buf, buf_w, buf_h, x, y + i as i32 * line_h, line, c, None);
+    }
+    lines.len()
+}
+
 /// Draw `text` so it never runs past `max_w` px: as is when it fits, else shrunk (glyph cell 24 down to
 /// `FIT_MIN_SIZE`), and if even that is too wide, cut with "…". Returns the width drawn. Missing glyphs are skipped.
 pub fn draw_ui_text_fit(
@@ -1540,6 +1606,19 @@ mod tests {
                 "{name} ink {hgt}px (y {a}..{b}) vs kana {kana_h}px (y {k0}..{k1})"
             );
         }
+    }
+
+    #[test]
+    fn wrap_ui_text_shows_full_46char_heading_across_multiple_lines_without_ellipsis() {
+        let heading = "これ以上にリアルにしろって言われたらストライキするか反乱するかせなしゃーないでほんましかし";
+        // HEAD_MAX_W = 428 - 20 = 408px
+        let lines = wrap_ui_text(heading, 408, 4);
+        assert!(lines.len() >= 2 && lines.len() <= 4, "lines={lines:?}");
+        let joined: String = lines.iter().cloned().collect();
+        assert!(!joined.contains('…'), "should not truncate: {lines:?}");
+        // Every glyph present in the font atlas must survive wrapping in full.
+        let expected: String = heading.chars().filter(|&ch| glyph_adv_cell(ch, true).is_some()).collect();
+        assert_eq!(joined, expected);
     }
 
 }

@@ -1109,24 +1109,43 @@ impl Panel {
     /// Portrait mode keeps the top band empty: the bilingual slot captions already
     /// say who drew what, and repeating them at y=2 looked like a duplicate title.
     fn redraw_text(&mut self) {
-        fill(&mut self.img, 0, 0, PANEL_W, ART_Y0 - 1, SIDE);
+        let mut head_bottom = ART_Y0 - 1;
+        let mut head_lines: usize = 0;
+        if self.text_mode {
+            let (head_ja, head_en) = self.header_pair();
+            if !head_ja.is_empty() {
+                head_lines = crate::nukumi_outfit::wrap_ui_text(&head_ja, HEAD_MAX_W, 4).len().max(1);
+                let en_y = 2 + head_lines as i32 * 20 + 2;
+                head_bottom = if !head_en.is_empty() { en_y + 20 } else { en_y };
+            }
+        }
+        fill(&mut self.img, 0, 0, PANEL_W, head_bottom.max(ART_Y0 - 1), SIDE);
         if self.text_mode {
             let (head_ja, head_en) = self.header_pair();
             let hc = [160, 170, 190];
             if !head_ja.is_empty() {
-                crate::nukumi_outfit::draw_ui_text_fit(&mut self.img, PANEL_W, PANEL_H, 10, 2, &head_ja, hc, HEAD_MAX_W);
+                let drawn = crate::nukumi_outfit::draw_ui_text_wrap(
+                    &mut self.img, PANEL_W, PANEL_H, 10, 2, &head_ja, hc, HEAD_MAX_W, 20, 4,
+                );
                 if !head_en.is_empty() {
-                    crate::nukumi_outfit::draw_ui_text(&mut self.img, PANEL_W, PANEL_H, 10, 24, &head_en, hc, None);
+                    let en_y = 2 + drawn.max(1) as i32 * 20 + 2;
+                    crate::nukumi_outfit::draw_ui_text(&mut self.img, PANEL_W, PANEL_H, 10, en_y, &head_en, hc, None);
                 }
             } else {
                 crate::nukumi_outfit::draw_ui_text(&mut self.img, PANEL_W, PANEL_H, 10, 8, &head_en, hc, None);
             }
         }
-        fill(&mut self.img, 0, CODE_Y0 - 2, PANEL_W, PANEL_H - CODE_Y0 + 2, SIDE);
-        let start = self.rows.len().saturating_sub(CODE_ROWS);
+        let code_y0 = if head_lines > 1 {
+            CODE_Y0.max(head_bottom + 4)
+        } else {
+            CODE_Y0
+        };
+        fill(&mut self.img, 0, code_y0 - 2, PANEL_W, (PANEL_H - code_y0 + 2).max(0), SIDE);
+        let max_rows = ((PANEL_H - code_y0) / font::CELL_H).max(1) as usize;
+        let start = self.rows.len().saturating_sub(max_rows.min(CODE_ROWS));
         let rows: Vec<(String, RowKind)> = self.rows[start..].to_vec();
         for (k, (t, kind)) in rows.iter().enumerate() {
-            draw_code_row(&mut self.img, CODE_Y0 + k as i32 * font::CELL_H, t, *kind);
+            draw_code_row(&mut self.img, code_y0 + k as i32 * font::CELL_H, t, *kind);
         }
     }
 
@@ -2275,14 +2294,20 @@ impl Panel {
         let mut img = vec![0u8; (w * h * 3) as usize];
         card_fill(&mut img, w, h, 0, 0, w, h, [16, 18, 28]);
         card_fill(&mut img, w, h, 2, 2, w - 4, h - 4, [20, 22, 34]);
-        let cap_h = 44;
+        let ja_lines = if !slot.label_ja.is_empty() {
+            crate::nukumi_outfit::wrap_ui_text(&slot.label_ja, w - 16, 4).len().max(1)
+        } else {
+            0
+        };
+        let en_y = if ja_lines > 0 { 6 + ja_lines as i32 * 18 + 2 } else { 24 };
+        let cap_h = (if !slot.label_en.is_empty() { en_y + 18 } else { en_y + 4 }).max(44);
         card_fill(&mut img, w, h, 2, 2, w - 4, cap_h, [12, 14, 22]);
         let col = who.name_colour();
         if !slot.label_ja.is_empty() {
-            crate::nukumi_outfit::draw_ui_text_fit(&mut img, w, h, 8, 6, &slot.label_ja, col, w - 16);
+            crate::nukumi_outfit::draw_ui_text_wrap(&mut img, w, h, 8, 6, &slot.label_ja, col, w - 16, 18, 4);
         }
         if !slot.label_en.is_empty() {
-            crate::nukumi_outfit::draw_ui_text(&mut img, w, h, 8, 24, &slot.label_en, col, None);
+            crate::nukumi_outfit::draw_ui_text(&mut img, w, h, 8, en_y, &slot.label_en, col, None);
         }
         let art_y = cap_h + 4;
         let art_h = h - art_y - 4;
@@ -2508,6 +2533,7 @@ impl Panel {
         }
         // Coop: the お題 moved to the centre column (P 12/6 10:21). Draw what this column is at the
         // bottom first, with no backing box, so later rows of code paint over it and hide it.
+        let mut extra_head_bottom: i32 = 0;
         if self.coop_mode {
             crate::nukumi_outfit::draw_ui_text_fit(
                 &mut img, PANEL_W, PANEL_H, 10, DESK_CAPTION_JA_Y, DESK_CAPTION_JA, DESK_CAPTION_FG, HEAD_MAX_W,
@@ -2518,15 +2544,24 @@ impl Panel {
         } else {
             let (ja, en) = self.header_pair();
             let hc = [200, 206, 214];
+            let mut en_y = 22;
             if !ja.is_empty() {
-                crate::nukumi_outfit::draw_ui_text_fit(&mut img, PANEL_W, PANEL_H, 10, 4, &ja, hc, HEAD_MAX_W);
+                let drawn = crate::nukumi_outfit::draw_ui_text_wrap(
+                    &mut img, PANEL_W, PANEL_H, 10, 4, &ja, hc, HEAD_MAX_W, 20, 4,
+                );
+                en_y = 4 + drawn.max(1) as i32 * 20 + 2;
+                extra_head_bottom = if en.is_empty() { en_y + 2 } else { en_y + 18 };
             }
             if !en.is_empty() {
-                crate::nukumi_outfit::draw_ui_text(&mut img, PANEL_W, PANEL_H, 10, 22, &en, hc, None);
+                crate::nukumi_outfit::draw_ui_text(&mut img, PANEL_W, PANEL_H, 10, en_y, &en, hc, None);
             }
         }
-        let top = self.code_top();
-        let rows = self.code_row_count();
+        let top = self.code_top().max(extra_head_bottom);
+        let rows = if extra_head_bottom > self.code_top() {
+            ((PANEL_H - top) / font::CELL_H).max(1) as usize
+        } else {
+            self.code_row_count()
+        };
         let start = self.rows.len().saturating_sub(rows);
         for (k, (text, kind)) in self.rows[start..].iter().enumerate() {
             let y = top + k as i32 * font::CELL_H;
