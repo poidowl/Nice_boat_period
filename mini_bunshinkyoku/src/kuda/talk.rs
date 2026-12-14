@@ -1623,18 +1623,20 @@ fn mc_link(rows: &mut [Frame], sc: &Score) {
                     let center = window.iter().map(|m| hz(m).log2()).sum::<f64>() / window.len() as f64;
                     let rise = ((f.log2() - center) * 16.).tanh();
                     let tilt = edge * (4.5 * rise - 0.85 * delta).clamp(-5., 5.);
-                    let turn = edge * 4.0 * ((delta + 1.5 * tilt) / 2.5).tanh();
+                    // Estimate the low-band change. The middle bands stay
+                    // out of both contrasts as the envelope turns.
+                    let turn = edge * 5.0 * ((delta + 1.20 * tilt) / 1.75).tanh();
                     let old: [f64; 28] = std::array::from_fn(|j| val(rows[i][4+j]));
                     let mut shape = old;
-                    for (s, w) in shape[2..13].iter_mut().zip(
-                        [-0.2, -0.65, -1., -1., -0.45, 0.45, 1., 1., 0.7, 0.35, 0.1]
+                    for (s, w) in shape[..8].iter_mut().zip(
+                        [-1.55, -1.55, -1.55, -1.55, -1.55, -1.50, -1.10, -0.35]
                     ) { *s += w * tilt; }
                     let gain = (energy(&old, f) - energy(&shape, f)).clamp(-4., 4.);
                     for (v, s) in rows[i][4..32].iter_mut().zip(shape) {
                         if *v != 0 { *v = q(s + gain); }
                     }
-                    for (v, w) in rows[i][22..32].iter_mut().zip(
-                        [0.15, 0.5, 0.85, 1., 0.5, -0.5, -1., -0.85, -0.5, -0.15]
+                    for (v, w) in rows[i][26..32].iter_mut().zip(
+                        [-0.2, -0.95, -1.45, -1.45, -1.45, -1.45]
                     ) {
                         if *v != 0 { *v = q(val(*v) + w * turn); }
                     }
