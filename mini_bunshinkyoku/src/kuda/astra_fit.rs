@@ -1,4 +1,4 @@
-//! TTS-LABO Summit f8d1290: MC magical_mirai, fallback otona_midnight, duo asagaeri_miku (KOE1, 48 kHz).
+//! TTS-LABO Summit 1e447ec: MC magical_mirai (cleaned), fallback otona_midnight, duo asagaeri_miku (KOE1, 48 kHz).
 //! The score and duration remain on the station's 24 kHz clock.
 use super::{grid, hz, val, Frame, PI, TAU};
 #[derive(Clone, Copy, PartialEq)]
@@ -80,7 +80,7 @@ struct Env {
 // Per voiced run, leave the station's mora timing intact.
 fn gestures(rows: &[Frame], preset: Preset) -> Vec<(f64, f64)> {
     let (bounce, head, tail) = match preset {
-        Preset::Mirai => (0., 0., 1.5),
+        Preset::Mirai => (0., 0., 1.2),
         Preset::Midnight => (0.3, 0.25, 0.75),
         Preset::Duo => (1.5, 1.2, 1.6),
     };
@@ -122,7 +122,7 @@ fn warp(x: f64, preset: Preset) -> f64 {
     };
     let mid = ramp(850., 1450.) * (1. - 0.5 * ramp(4000., 7500.));
     let (lo, hi) = match preset {
-        Preset::Mirai => (1.04, 1.15),
+        Preset::Mirai => (1.01, 1.12),
         Preset::Midnight => (0.98, 1.045),
         Preset::Duo => (1.02, 1.11),
     };
@@ -130,17 +130,17 @@ fn warp(x: f64, preset: Preset) -> f64 {
 }
 fn envelopes(rows: &[Frame], vg: &[f64; 28], ag: &[f64; 12], preset: Preset) -> Vec<Env> {
     let (spread, shift, spark) = match preset {
-        Preset::Mirai => (1.32, 3.8, 0.),
+        Preset::Mirai => (1.28, 2.6, 0.),
         Preset::Midnight => (1.22, -1.2, 0.4),
         Preset::Duo => (1.38, 2.2, 1.7),
     };
     let (base_tilt, coupling, air) = match preset {
-        Preset::Mirai => (-0.18, 0., 1.4),
+        Preset::Mirai => (-0.28, 1.2, 0.),
         Preset::Midnight => (-0.55, 1.3, 1.2),
         Preset::Duo => (-0.2, 1.35, 0.2),
     };
     let (chest, nasal, brightness, center) = match preset {
-        Preset::Mirai => (1.7, 5.6, 2.2, 3250.),
+        Preset::Mirai => (1.3, 5.8, 1.4, 3200.),
         Preset::Midnight => (0.2, 6.3, 0.85, 2100.),
         Preset::Duo => (1.2, 5.6, 2.3, 2350.),
     };
@@ -179,7 +179,7 @@ fn envelopes(rows: &[Frame], vg: &[f64; 28], ag: &[f64; 12], preset: Preset) -> 
                 sample(vg, &raw, warp(x, preset)) + tilt * (x.max(120.) / 1500.).log2()
                     - chest * bell(340., 0.5)
                     - nasal * bell(1150., 0.45)
-                    + brightness * bell(center, if preset == Preset::Mirai { 0.50 } else { 0.65 }) + gain
+                    + brightness * bell(center, if preset == Preset::Mirai { 0.55 } else { 0.65 }) + gain
                     - 6. * (x / 9500.).log2().max(0.)
             });
             let a = std::array::from_fn(|b| {
@@ -220,12 +220,17 @@ fn envelopes(rows: &[Frame], vg: &[f64; 28], ag: &[f64; 12], preset: Preset) -> 
             pitch[i + 1] = 0.22 * (w[0].f + w[2].f) + 0.56 * w[1].f;
         }
     }
+    let (hyst_rate, hyst_max) = if preset == Preset::Mirai {
+        (-0.40, 1.6)
+    } else {
+        (-0.45, 1.8)
+    };
     for (i, row) in e.iter_mut().enumerate() {
         row.f = pitch[i];
-        if row.on && preset != Preset::Mirai {
+        if row.on {
             let change =
                 12. * (pitch[(i + 2).min(pitch.len() - 1)] / pitch[i.saturating_sub(2)]).log2();
-            let gain = (-0.45 * change).clamp(-1.8, 1.8);
+            let gain = (hyst_rate * change).clamp(-hyst_max, hyst_max);
             for v in &mut row.v {
                 *v += gain;
             }
@@ -260,11 +265,11 @@ fn balance(x: f64, g: [f64; 2], mirai: bool, air: bool) -> f64 {
         t * t * (3. - 2. * t)
     };
     if mirai {
-        let mid = 10.8 * (ramp(560., 950.) - ramp(1800., 2600.));
+        let mid = g[0] * (ramp(560., 950.) - ramp(1800., 2600.));
         return if air {
-            mid * 0.5 + g[1] * (ramp(3200., 5000.) - ramp(9200., 11400.))
+            mid * 0.5 + g[1] * (ramp(3300., 5200.) - ramp(9200., 11400.))
         } else {
-            mid + 13.5 * (ramp(2600., 3800.) - ramp(4600., 6400.))
+            mid + 12.0 * (ramp(2600., 3800.) - ramp(4400., 6200.))
         };
     }
     g[0] * (ramp(560., 950.) - ramp(1800., 2600.))
@@ -272,13 +277,13 @@ fn balance(x: f64, g: [f64; 2], mirai: bool, air: bool) -> f64 {
 }
 fn crystal(env: &[Env], vg: &[f64; 28], ag: &[f64; 12], preset: Preset) -> Vec<f32> {
     let (warmth, high, attack, release) = match preset {
-        Preset::Mirai => (1.1, 22., 0.0028, 0.0088),
+        Preset::Mirai => (1.2, 17.5, 0.0034, 0.0098),
         Preset::Midnight => (2.6, 18.6, 0.0068, 0.016),
         Preset::Duo => (1., 18.8, 0.0036, 0.009),
     };
     let mirai = preset == Preset::Mirai;
     let (slope, cut, voiced, unvoiced) = if mirai {
-        (12., 4600., 0.58, 0.65)
+        (11., 4400., 0.44, 0.56)
     } else {
         (5., 3500., 0.42, 0.58)
     };
@@ -289,7 +294,7 @@ fn crystal(env: &[Env], vg: &[f64; 28], ag: &[f64; 12], preset: Preset) -> Vec<f
             if !e.carrier || x > 0.44 * SR {
                 return 0.;
             }
-            let db = sample(vg, &e.v, x) + if j == 0 { warmth } else if mirai && j == 1 { 1. } else { 0. }
+            let db = sample(vg, &e.v, x) + if j == 0 { warmth } else if mirai && j == 1 { 0.8 } else { 0. }
                 - slope * (x / cut).log2().max(0.);
             10f64.powf((db + balance((j + 1) as f64 * e.anchor, g, mirai, false)) / 20.)
         });
@@ -303,9 +308,7 @@ fn crystal(env: &[Env], vg: &[f64; 28], ag: &[f64; 12], preset: Preset) -> Vec<f
         (h, a)
     };
     let phi: [f64; 52] = std::array::from_fn(|j| {
-        if mirai && j < 4 {
-            -0.22 * j as f64
-        } else if !mirai && j < 5 {
+        if j < 5 {
             -0.35 * j as f64
         } else {
             let h = (j + 1) as f64;
@@ -320,8 +323,6 @@ fn crystal(env: &[Env], vg: &[f64; 28], ag: &[f64; 12], preset: Preset) -> Vec<f
         )
     });
     let mut bp = ag.map(Band::new);
-    let mut jitter = 0.;
-    let alpha = 1. - (-TAU * 18. / SR).exp();
     let mut rng = 0x51a7c319u32;
     let (mut p, mut gate, mut lp, mut dc) = (0., 0., 0., 0.);
     let mut y = Vec::with_capacity(env.len() * HOP);
@@ -337,12 +338,7 @@ fn crystal(env: &[Env], vg: &[f64; 28], ag: &[f64; 12], preset: Preset) -> Vec<f
             gate += rate * (e.on as u8 as f64 - gate);
             rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
             let wn = rng as f64 / 2147483648. - 1.;
-            let modulation = if mirai {
-                jitter += alpha * (wn - jitter);
-                1. + 0.0045 * jitter
-            } else {
-                1. + 0.0018 * (TAU * 5.2 * (i * HOP + s) as f64 / SR).sin()
-            };
+            let modulation = 1. + 0.0018 * (TAU * 5.2 * (i * HOP + s) as f64 / SR).sin();
             p += TAU * blend(e.f, next.f) * modulation / SR;
             if p > PI {
                 p -= TAU;
@@ -355,7 +351,7 @@ fn crystal(env: &[Env], vg: &[f64; 28], ag: &[f64; 12], preset: Preset) -> Vec<f
                         let h = (j + 1) as f64;
                         let mut ph = h * p + phi[j];
                         let fh = h * blend(e.f, next.f);
-                        if !mirai && fh > 2300. {
+                        if fh > 2300. {
                             let depth = ((fh - 2300.) / 2200.).min(1.) * 1.85;
                             ph += depth
                                 * (drift[j].0 * ((i * HOP + s) as f64 / SR) + drift[j].1).sin();
@@ -416,8 +412,10 @@ mod tests {
         let mut r = [[0u8; 52]; 20];
         for row in &mut r { row[1] = 32; }
         assert!(render_mc(&r, 4800).is_none());
+        assert!(render_mirai(&r, 4800).is_none());
         r[9][47] = 105;
         assert!(render_mc(&r, 4800).is_some());
+        assert!(render_mirai(&r, 4800).is_some());
     }
     #[test]
     fn pitchless_falls_back() {
@@ -434,5 +432,8 @@ mod tests {
         assert_eq!(e[0].anchor, e[2].anchor);
         assert_eq!(e[4].anchor, e[4].f);
         assert_eq!(render(&r, 1177).unwrap().len(), 1177);
+        let mirai = render_mirai(&r, 1177).unwrap();
+        assert_eq!(mirai.len(), 1177);
+        assert!(mirai.iter().all(|s| s.is_finite()));
     }
 }
