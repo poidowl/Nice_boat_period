@@ -846,11 +846,11 @@ fn resolve(sc: &Score, n: usize, zone: usize) -> Option<Vec<Frame>> {
 
 use crate::kuda::{text, mouth_spans, MoraEvent, TimedUtterance};
 
-// Use magical_mirai's recommended rate. The same score drives audio, mask windows,
+// Keep the host at normal speed. The same score drives audio, mask windows,
 // subtitles and mouth motion. Never guess mask offsets on a parse mismatch.
 pub(super) fn timed(reading: &str, targets: &[&str]) -> Option<TimedUtterance> {
     let text = reading.replace(['/', '|'], "、").replace(['\'', '’', '#', '0'], "");
-    let sc = score(&text, 1.09).ok()?;
+    let sc = score(&text, 1.00).ok()?;
     let raw = text::parse_moras(&text).into_iter().filter(|m| m != "、");
     let mut events = Vec::new();
     let mut timing = sc.timing.iter();
