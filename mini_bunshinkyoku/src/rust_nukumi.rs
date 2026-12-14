@@ -1216,6 +1216,12 @@ pub struct NukumiFace {
     pub focus: f32,
     /// Sentence-end catchlight twinkle phase (0..1, 0 = off).
     pub kira: f32,
+    /// Evening eye make-up (0..1): deeper, darker lash line with a small outer-corner wing.
+    pub liner: f32,
+    /// Moist-eye catchlight (0..1): slightly fuller main catchlight and lower-iris reflection.
+    pub wet: f32,
+    /// Slow catchlight shimmer phase in radians (only visible while `wet > 0`; never flashes).
+    pub shimmer: f32,
 }
 
 impl NukumiFace {
@@ -1225,8 +1231,68 @@ impl NukumiFace {
             && self.smile < 0.01
             && self.trouble < 0.01
             && self.focus < 0.01
+            && self.liner < 0.01
+            && self.wet < 0.01
             && !(0.001..0.999).contains(&self.kira)
     }
+}
+
+/// Lash line: dark opaque solid in the lid group (not a brow). Works across all baked looks.
+fn is_lash_paint(paint: &Paint) -> bool {
+    match paint {
+        Paint::Solid(c) => c[3] >= 0.9 && (0.30 * c[0] + 0.59 * c[1] + 0.11 * c[2]) < 135.0,
+        _ => false,
+    }
+}
+
+/// Darkens the lash colour towards a deep plum-brown by `liner`.
+fn deepen_lash(paint: &Paint, liner: f32) -> Paint {
+    match paint {
+        Paint::Solid(c) => {
+            let k = 0.72 * liner.clamp(0.0, 1.0);
+            let to = [46.0, 26.0, 28.0];
+            Paint::Solid([
+                c[0] + (to[0] - c[0]) * k,
+                c[1] + (to[1] - c[1]) * k,
+                c[2] + (to[2] - c[2]) * k,
+                c[3],
+            ])
+        }
+        p => p.clone(),
+    }
+}
+
+/// Thin, tapered outer-corner wing (cat-eye flick) grown from a lash polygon.
+fn lash_wing(poly: &[[f32; 2]], liner: f32) -> Option<Vec<[f32; 2]>> {
+    if poly.len() < 3 || liner <= 0.01 {
+        return None;
+    }
+    let cx = poly.iter().map(|v| v[0]).sum::<f32>() / poly.len() as f32;
+    let left = cx < 210.0;
+    let out = if left { -1.0 } else { 1.0 };
+    // Outer corner = extreme vertex towards the temple.
+    let corner = *poly
+        .iter()
+        .max_by(|a, b| (a[0] * out).total_cmp(&(b[0] * out)))?;
+    // Upper lash edge a few px inwards from the corner.
+    let upper = poly
+        .iter()
+        .filter(|v| {
+            let d = (corner[0] - v[0]) * out;
+            (3.5..9.0).contains(&d)
+        })
+        .min_by(|a, b| a[1].total_cmp(&b[1]))
+        .copied()
+        .unwrap_or([corner[0] - out * 6.0, corner[1] - 1.6]);
+    let l = liner.clamp(0.0, 1.0);
+    let tip = [corner[0] + out * 5.2 * l, corner[1] - 3.0 * l];
+    let low = [corner[0] - out * 0.6, corner[1] + 0.1];
+    // Pull the upper root down towards the corner so the flick tapers instead of a wedge.
+    let upper = [
+        upper[0] + (corner[0] - upper[0]) * 0.25,
+        upper[1] + (corner[1] - upper[1]) * 0.35,
+    ];
+    Some(vec![upper, tip, low])
 }
 
 /// Subpixel upper-body & head pose in 420x570 sprite space (waist-anchored sway, neck tilt, breath, nod).
@@ -1293,6 +1359,16 @@ pub struct RustNukumi {
     talk_nod: f32,
     talk_nod_cur: f32,
     last_t: f32,
+    /// 流し目 (sultry side glance) window end, and the weight easing in/out of it.
+    nagashime_until: f32,
+    sultry: f32,
+    /// 見つめ返し: steady camera hold after a side glance or at the start of a line.
+    look_back_until: f32,
+    /// Slow, deliberate blink (0.40 s) progress and its scheduled start.
+    slow_blink_t: f32,
+    slow_blink_at: f32,
+    /// Head follows the eyes late (eyes lead, the neck answers ~0.5 s after).
+    gaze_tilt_lag: f32,
     face: NukumiFace,
     pose: NukumiPose,
     rng: u32,
@@ -1443,13 +1519,50 @@ fn deform_eyes(shape: &Shape, face: &NukumiFace, is_closed: bool) -> Shape {
                     });
                 } else if !is_closed && clip_depth == 1 && save_depth == 1 {
                     // Iris, rim, pupil, lower crescent, catchlights, sparkle (excludes save_depth==2 lid shadow).
+                    let (mut dx, mut dy) = (gx, gy);
+                    let mut paint = paint.clone();
+                    let mut grow = 1.0f32;
+                    if face.wet > 0.01 {
+                        if let Paint::Solid(c) = paint.clone() {
+                            let w = face.wet.clamp(0.0, 1.0);
+                            let ph = face.shimmer;
+                            if c[0] >= 250.0 && c[1] >= 250.0 && c[2] >= 250.0 && c[3] < 0.95 {
+                                // Catchlight: tiny liquid drift + gentle breathing of its strength.
+                                dx += 0.32 * w * ph.sin();
+                                dy += 0.22 * w * (1.7 * ph + 1.0).sin();
+                                let a = c[3] * (1.0 + 0.10 * w + 0.08 * w * (0.6 * ph).sin());
+                                paint = Paint::Solid([c[0], c[1], c[2], a.min(0.95)]);
+                                if c[3] > 0.6 {
+                                    grow = 1.0 + 0.16 * w;
+                                }
+                            } else if c[0] >= 250.0 && c[3] < 0.2 {
+                                // Lower-iris reflection: a moist sheen pooled at the bottom of the iris.
+                                let a = c[3] + 0.16 * w * (0.85 + 0.15 * (0.45 * ph + 2.0).sin());
+                                paint = Paint::Solid([c[0], c[1], c[2], a]);
+                            }
+                        }
+                    }
                     let next_polys = polys
                         .iter()
-                        .map(|p| p.iter().map(|&[x, y]| [x + gx, y + gy]).collect())
+                        .map(|p| {
+                            if grow > 1.0 {
+                                let n = p.len().max(1) as f32;
+                                let (mx, my) = p
+                                    .iter()
+                                    .fold((0.0, 0.0), |(sx, sy), v| (sx + v[0] / n, sy + v[1] / n));
+                                p.iter()
+                                    .map(|&[x, y]| {
+                                        [mx + (x - mx) * grow + dx, my + (y - my) * grow + dy]
+                                    })
+                                    .collect()
+                            } else {
+                                p.iter().map(|&[x, y]| [x + dx, y + dy]).collect()
+                            }
+                        })
                         .collect();
                     ops.push(Op::Fill {
                         evenodd: *evenodd,
-                        paint: shift_paint(paint, gx, gy),
+                        paint: shift_paint(&paint, dx, dy),
                         polys: next_polys,
                     });
                 } else if !is_closed && clip_depth == 2 {
@@ -1477,9 +1590,12 @@ fn deform_eyes(shape: &Shape, face: &NukumiFace, is_closed: bool) -> Shape {
                         paint: shift_paint(paint, gx, gy),
                         polys: next_polys,
                     });
-                } else if clip_depth == 0 && save_depth == 0 && (face.smile > 0.01 || face.trouble > 0.01) {
+                } else if clip_depth == 0
+                    && save_depth == 0
+                    && (face.smile > 0.01 || face.trouble > 0.01 || face.liner > 0.01)
+                {
                     // Upper-lid skin mask and lash line: keep mask ceiling (y < 166) anchored.
-                    let next_polys = polys
+                    let next_polys: Vec<Vec<[f32; 2]>> = polys
                         .iter()
                         .map(|p| {
                             p.iter()
@@ -1497,6 +1613,37 @@ fn deform_eyes(shape: &Shape, face: &NukumiFace, is_closed: bool) -> Shape {
                                 .collect()
                         })
                         .collect();
+                    if face.liner > 0.01 && is_lash_paint(paint) {
+                        // Evening liner: deeper lash colour, a slightly heavier lower edge, and a wing.
+                        let lash = deepen_lash(paint, face.liner);
+                        let drop = 0.8 * face.liner.clamp(0.0, 1.0);
+                        let heavy: Vec<Vec<[f32; 2]>> = next_polys
+                            .iter()
+                            .map(|p| p.iter().map(|&[x, y]| [x, y + drop]).collect())
+                            .collect();
+                        ops.push(Op::Fill {
+                            evenodd: *evenodd,
+                            paint: lash.clone(),
+                            polys: heavy,
+                        });
+                        let wings: Vec<Vec<[f32; 2]>> = next_polys
+                            .iter()
+                            .filter_map(|p| lash_wing(p, face.liner))
+                            .collect();
+                        ops.push(Op::Fill {
+                            evenodd: *evenodd,
+                            paint: lash.clone(),
+                            polys: next_polys,
+                        });
+                        if !wings.is_empty() {
+                            ops.push(Op::Fill {
+                                evenodd: false,
+                                paint: lash,
+                                polys: wings,
+                            });
+                        }
+                        continue;
+                    }
                     ops.push(Op::Fill {
                         evenodd: *evenodd,
                         paint: paint.clone(),
@@ -1671,6 +1818,12 @@ impl RustNukumi {
             talk_nod: 0.0,
             talk_nod_cur: 0.0,
             last_t: -1.0,
+            nagashime_until: -1.0,
+            sultry: 0.0,
+            look_back_until: -1.0,
+            slow_blink_t: -1.0,
+            slow_blink_at: -1.0,
+            gaze_tilt_lag: 0.0,
             face: NukumiFace::default(),
             pose: NukumiPose::default(),
             rng: 0x9E37_79B9,
@@ -1815,13 +1968,11 @@ impl RustNukumi {
         if lip.speaking && !self.was_speaking {
             self.pause_seen_ms = None;
             self.last_mora_start = None;
-            if lip.mood != NukumiMood::Focus {
-                self.gaze_to = [-0.35, 1.75];
-                self.gaze_hold_until = t + 0.36;
-            } else {
-                self.gaze_to = [0.0, 0.0];
-                self.gaze_hold_until = t + 0.9;
-            }
+            // 見つめ返し: she opens every line holding the camera, eyes first (no darting).
+            self.nagashime_until = -1.0;
+            self.gaze_to = [0.0, 0.0];
+            self.gaze_hold_until = t + if lip.mood == NukumiMood::Focus { 0.9 } else { 1.2 };
+            self.look_back_until = self.gaze_hold_until;
         } else if !lip.speaking && self.was_speaking {
             self.nod_t = 0.0;
             self.last_mora_start = None;
@@ -1830,7 +1981,11 @@ impl RustNukumi {
             if lip.mood != NukumiMood::Trouble {
                 self.after_smile = 0.45;
             }
-            if self.rand() < 0.55 {
+            let r = self.rand();
+            if r < 0.40 && lip.mood != NukumiMood::Trouble {
+                // A slow, knowing blink lets the line settle.
+                self.slow_blink_at = t + 0.30;
+            } else if r < 0.70 {
                 self.blink2_t = -0.16;
             }
             if self.kira_t < 0.0 && self.rand() < 0.35 && lip.mood != NukumiMood::Trouble {
@@ -1894,20 +2049,47 @@ impl RustNukumi {
             }
         } else if t >= self.gaze_hold_until {
             let r = self.rand();
-            self.gaze_to = if lip.mood == NukumiMood::Focus || r < 0.68 {
-                [0.0, 0.0]
-            } else if r < 0.86 {
-                [-1.8, 0.1] // listening glance towards centre/stage
+            if self.nagashime_until > 0.0 {
+                // 見つめ返し: return from the side glance straight into the lens and hold it.
+                self.nagashime_until = -1.0;
+                self.gaze_to = [0.0, 0.0];
+                self.gaze_hold_until = t + 1.8 + 1.2 * self.rand();
+                self.look_back_until = self.gaze_hold_until;
+                if self.rand() < 0.6 {
+                    self.slow_blink_at = t + 0.75;
+                }
+            } else if lip.mood != NukumiMood::Focus && (0.50..0.70).contains(&r) {
+                // 流し目: lids lowered, iris slides to the side; the head follows late.
+                let side = if self.rand() < 0.7 { -2.7 } else { 2.3 };
+                self.gaze_to = [side, 0.35];
+                self.gaze_hold_until = t + 1.4 + 1.0 * self.rand();
+                self.nagashime_until = self.gaze_hold_until;
             } else {
-                [-0.25, 1.1] // brief script check
-            };
-            self.gaze_hold_until = t + 1.6 + 2.0 * self.rand();
+                self.gaze_to = if lip.mood == NukumiMood::Focus || r < 0.50 {
+                    [0.0, 0.0]
+                } else if r < 0.86 {
+                    [-1.8, 0.1] // listening glance towards centre/stage
+                } else {
+                    [-0.25, 1.1] // brief script check
+                };
+                self.gaze_hold_until = t + 1.6 + 2.0 * self.rand();
+            }
+        }
+        if self.nagashime_until > t + 20.0 || (self.nagashime_until > 0.0 && lip.speaking) {
+            self.nagashime_until = -1.0;
+        }
+        if self.look_back_until > t + 20.0 {
+            self.look_back_until = -1.0;
+        }
+        if self.slow_blink_at > t + 20.0 {
+            self.slow_blink_at = -1.0;
         }
 
         let drift_scale = if lip.mood == NukumiMood::Focus { 0.3 } else { 1.0 };
         let gx_target = self.gaze_to[0] + 0.22 * drift_scale * (t * 0.43).sin();
         let gy_target = self.gaze_to[1] + 0.14 * drift_scale * (t * 0.31).cos();
-        let kg = 1.0 - (-DT * 9.0).exp();
+        let unhurried = self.nagashime_until > t || self.look_back_until > t;
+        let kg = 1.0 - (-DT * if unhurried { 5.0 } else { 9.0 }).exp();
         self.face.gaze[0] += (gx_target - self.face.gaze[0]) * kg;
         self.face.gaze[1] += (gy_target - self.face.gaze[1]) * kg;
 
@@ -1949,14 +2131,52 @@ impl RustNukumi {
             }
         }
 
-        // Lid bias: drops slightly when looking down at cue card or in Sleepy mood.
+        // Slow blink: 0.16 s close (eased), 0.06 s rest, 0.18 s unhurried open.
+        if self.slow_blink_at >= 0.0 && t >= self.slow_blink_at && self.slow_blink_t < 0.0 {
+            self.slow_blink_at = -1.0;
+            self.slow_blink_t = 0.0;
+            self.next_blink = self.next_blink.max(t + 2.4);
+        }
+        let mut b3 = 0.0f32;
+        if self.slow_blink_t >= 0.0 {
+            let p = self.slow_blink_t;
+            let ease = |u: f32| {
+                let u = u.clamp(0.0, 1.0);
+                u * u * (3.0 - 2.0 * u)
+            };
+            b3 = if p < 0.16 {
+                ease(p / 0.16)
+            } else if p < 0.22 {
+                1.0
+            } else {
+                1.0 - ease((p - 0.22) / 0.18)
+            };
+            self.slow_blink_t += DT;
+            if self.slow_blink_t > 0.40 {
+                self.slow_blink_t = -1.0;
+            }
+        }
+
+        // 流し目 weight: lids settle half-lowered while the eyes rest at the side.
+        let sultry_to = if self.nagashime_until > t { 1.0 } else { 0.0 };
+        let ks = 1.0 - (-DT * if sultry_to > self.sultry { 3.2 } else { 2.2 }).exp();
+        self.sultry += (sultry_to - self.sultry) * ks;
+
+        // Lid bias: drops slightly when looking down at cue card, in a side glance, or in Sleepy mood.
         let script_look = (self.face.gaze[1] - 0.6).max(0.0) * 0.08;
         let lid_to = match lip.mood {
-            NukumiMood::Sleepy => 0.30,
-            _ => script_look,
+            NukumiMood::Sleepy => 0.30f32.max(0.30 * self.sultry),
+            _ => script_look.max(0.30 * self.sultry),
         };
         self.lid_bias += (lid_to - self.lid_bias) * (1.0 - (-DT * 6.0).exp());
-        blink = blink.max(b2).max(self.lid_bias).clamp(0.0, 1.0);
+        blink = blink.max(b2).max(b3).max(self.lid_bias).clamp(0.0, 1.0);
+
+        // Evening liner (static make-up), moist catchlight that deepens while she holds a look.
+        self.face.liner = 0.85;
+        let holding = self.sultry.max(if self.look_back_until > t { 1.0 } else { 0.0 });
+        let wet_to = 0.55 + 0.45 * holding;
+        self.face.wet += (wet_to - self.face.wet) * (1.0 - (-DT * 1.5).exp());
+        self.face.shimmer = (t * 1.3) % (std::f32::consts::TAU * 100.0);
 
         // Brow lift: continuous 0..1 on emphatic moras + subtle lift in Smile.
         let accent = if lip.speaking {
@@ -2073,7 +2293,9 @@ impl RustNukumi {
         let idle_tilt = 0.012 * (t * 0.37 + 0.6).sin() + 0.006 * (t * 0.89 + 2.1).sin();
         let talk_tilt =
             self.spk_weight * (0.014 * (t * 1.55 + 0.3).sin() + 0.007 * (t * 2.65 + 1.7).sin());
-        let gaze_tilt = self.face.gaze[0] * 0.0042;
+        // Eyes lead; the head answers late and a touch deeper (流し目 → 見つめ返し reads as one gesture).
+        self.gaze_tilt_lag += (self.face.gaze[0] - self.gaze_tilt_lag) * (1.0 - (-DT * 1.8).exp());
+        let gaze_tilt = self.gaze_tilt_lag * 0.0052;
         let expr_tilt = 0.009 * self.face.smile - 0.015 * self.face.trouble;
         let tilt_target =
             (mood_sway * (idle_tilt + talk_tilt + neck_follow) + gaze_tilt + expr_tilt)
@@ -2703,7 +2925,7 @@ mod tests {
     }
 
     #[test]
-    fn utterance_lifecycle_glances_at_script_nods_at_end_and_reacts_to_moods() {
+    fn utterance_lifecycle_holds_camera_nods_at_end_and_reacts_to_moods() {
         let mut rn = RustNukumi::new(assets().unwrap());
         let spans = vec![MouthSpan {
             start_ms: 0,
@@ -2711,7 +2933,7 @@ mod tests {
             shape: "a",
             depth: 0.9,
         }];
-        // Start of an utterance: glances down towards the cue card.
+        // Start of an utterance: 見つめ返し — she opens the line holding the lens (no darting).
         for f in 0..5u64 {
             let lip = LipInput {
                 speaking: true,
@@ -2722,7 +2944,10 @@ mod tests {
             };
             let _ = rn.step(f, &lip, BOX_X, BOX_Y);
         }
-        assert!(rn.face().gaze[1] > 0.6, "initial script glance: {:?}", rn.face().gaze);
+        let g = rn.face().gaze;
+        assert!(g[0].abs() < 0.5 && g[1].abs() < 0.5, "opens holding the camera: {g:?}");
+        assert!(rn.look_back_until > 1.0, "holds the look ~1.2 s: {}", rn.look_back_until);
+        assert!(rn.face().wet > 0.15, "eyes start to moisten: {}", rn.face().wet);
         assert!(rn.face().smile > 0.4, "smile mood blends in: {}", rn.face().smile);
 
         // End of utterance: triggers polite downward neck-pivoted nod and warm after-smile.
@@ -2769,6 +2994,98 @@ mod tests {
         }
         assert!(rn.face().trouble > 0.75, "trouble weight: {}", rn.face().trouble);
         assert!(rn.face().smile < 0.15, "trouble clears smile: {}", rn.face().smile);
+    }
+
+    #[test]
+    fn nagashime_lowers_lids_eyes_lead_head_follows_then_looks_back_with_slow_blink() {
+        let mut rn = RustNukumi::new(assets().unwrap());
+        let idle = LipInput::default();
+        let mut saw_side = false;
+        let mut lead_checked = false;
+        let mut max_side_lid = 0.0f32;
+        let mut looked_back_wet = false;
+        let mut slow_run = 0u32;
+        let mut longest_closed_run = 0u32;
+        let mut prev_gx = 0.0f32;
+        for f in 0..30 * 120u64 {
+            let (_, _, blink) = rn.step(f, &idle, BOX_X, BOX_Y);
+            let gx = rn.face().gaze[0];
+            if rn.nagashime_until > f as f32 * DT {
+                saw_side = true;
+                // Eyes lead: when the iris first passes 1.6 px sideways, the neck has barely begun.
+                if !lead_checked && gx.abs() > 1.6 && prev_gx.abs() <= 1.6 {
+                    assert!(
+                        rn.gaze_tilt_lag.abs() < 0.6 * gx.abs(),
+                        "head follows late (lag {:.2} vs gaze {gx:.2})",
+                        rn.gaze_tilt_lag
+                    );
+                    lead_checked = true;
+                }
+                if rn.sultry > 0.85 {
+                    max_side_lid = max_side_lid.max(rn.lid_bias);
+                }
+            }
+            if saw_side && rn.look_back_until > f as f32 * DT && gx.abs() < 0.4 && rn.face().wet > 0.8 {
+                looked_back_wet = true;
+            }
+            if rn.slow_blink_t >= 0.0 && blink > 0.3 {
+                slow_run += 1;
+                longest_closed_run = longest_closed_run.max(slow_run);
+            } else {
+                slow_run = 0;
+            }
+            prev_gx = gx;
+        }
+        assert!(saw_side, "she gives a 流し目 within two idle minutes");
+        assert!(lead_checked, "eye-lead moment was observed");
+        assert!(
+            (0.22..=0.34).contains(&max_side_lid),
+            "half-lowered lids in the side glance: {max_side_lid:.2}"
+        );
+        assert!(looked_back_wet, "returns to the lens (見つめ返し) with moist eyes");
+        assert!(
+            longest_closed_run >= 7,
+            "slow blink stays shut-ish for >= 0.23 s (got {longest_closed_run} frames)"
+        );
+    }
+
+    #[test]
+    fn evening_liner_and_wet_catchlights_touch_only_the_eyes() {
+        let a = assets().unwrap();
+        let draw_face = |face: NukumiFace| {
+            let mut rn = RustNukumi::new(Arc::clone(&a));
+            rn.label_off = true;
+            rn.set_face(face);
+            let mut buf = vec![0u8; FRAME_BYTES];
+            rn.draw_key(&mut buf, BOX_X, BOX_Y, "-", 0.0, 0.0);
+            buf
+        };
+        let base = draw_face(NukumiFace::default());
+        let liner = draw_face(NukumiFace {
+            liner: 1.0,
+            ..Default::default()
+        });
+        let wet = draw_face(NukumiFace {
+            wet: 1.0,
+            shimmer: 1.1,
+            ..Default::default()
+        });
+        let wet2 = draw_face(NukumiFace {
+            wet: 1.0,
+            shimmer: 2.9,
+            ..Default::default()
+        });
+        // Liner: lash line + outer-corner wings (both temples).
+        assert!(px_diff(&base, &liner, BOX_X + 138, BOX_Y + 166, BOX_X + 168, BOX_Y + 190) > 25);
+        assert!(px_diff(&base, &liner, BOX_X + 252, BOX_Y + 166, BOX_X + 282, BOX_Y + 190) > 25);
+        // Wet: catchlights / lower-iris sheen move inside the iris; shimmer phase changes them slowly.
+        assert!(px_diff(&base, &wet, BOX_X + 158, BOX_Y + 170, BOX_X + 262, BOX_Y + 192) > 6);
+        assert!(px_diff(&wet, &wet2, BOX_X + 158, BOX_Y + 170, BOX_X + 262, BOX_Y + 192) > 0);
+        // Nothing outside the eye band changes (mouth, brows' top, body).
+        for img in [&liner, &wet] {
+            assert_eq!(px_diff(&base, img, BOX_X, BOX_Y + 200, BOX_X + 420, BOX_Y + 570), 0);
+            assert_eq!(px_diff(&base, img, BOX_X, BOX_Y, BOX_X + 420, BOX_Y + 140), 0);
+        }
     }
 
     fn region_centroid(buf: &[u8], x0: i32, y0: i32, x1: i32, y1: i32) -> (f64, f64) {
@@ -3049,6 +3366,65 @@ mod tests {
             rn.draw_key(&mut buf, BOX_X, BOX_Y, key, 0.0, 0.0);
             // Also draw MC_SCALE=0.52 version on the left half of the test canvas for direct 0.52x check!
             rn.draw_ex(&mut buf, bx - 640, by, crate::layout::MC_SCALE, 0.0, 0.0, false, None);
+            let mut out = format!("P6\n{} {}\n255\n", WIDTH, HEIGHT).into_bytes();
+            out.extend_from_slice(&buf);
+            std::fs::write(dir.join(format!("{name}.ppm")), out).unwrap();
+        }
+    }
+
+    /// `RUST_NUKUMI_DUMP=/dir cargo test --release dump_nukumi_gaze_allure_sheet -- --ignored`
+    #[test]
+    #[ignore]
+    fn dump_nukumi_gaze_allure_sheet() {
+        let Some(dir) = std::env::var_os("RUST_NUKUMI_DUMP") else {
+            return;
+        };
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let assets_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/rust_nukumi");
+        let a = load_look(&assets_dir, "itsumo").unwrap_or_else(|| assets().unwrap());
+        let eve = |gaze: [f32; 2], wet: f32, shimmer: f32| NukumiFace {
+            gaze,
+            liner: 0.85,
+            wet,
+            shimmer,
+            ..Default::default()
+        };
+        let cases: [(&str, f32, NukumiFace, NukumiPose); 5] = [
+            ("allure_0_before", 0.0, NukumiFace::default(), NukumiPose::default()),
+            ("allure_1_hold", 0.0, eve([0.0, 0.1], 1.0, 0.8), NukumiPose::default()),
+            (
+                "allure_2_nagashime",
+                0.30,
+                eve([-2.7, 0.35], 0.95, 2.0),
+                NukumiPose {
+                    head_tilt: -0.006,
+                    ..Default::default()
+                },
+            ),
+            (
+                "allure_3_lookback",
+                0.06,
+                eve([-0.3, 0.15], 1.0, 3.1),
+                NukumiPose {
+                    head_tilt: -0.013,
+                    ..Default::default()
+                },
+            ),
+            ("allure_4_slowblink", 0.78, eve([0.0, 0.1], 1.0, 4.0), NukumiPose::default()),
+        ];
+        for (name, blink, face, pose) in cases {
+            let mut rn = RustNukumi::new(Arc::clone(&a));
+            rn.label_off = true;
+            rn.set_face(face);
+            rn.set_pose(pose);
+            let mut buf = vec![0u8; FRAME_BYTES];
+            for px in buf.chunks_mut(3) {
+                px.copy_from_slice(&[26, 30, 42]);
+            }
+            let (bx, by) = crate::layout::mc_park();
+            rn.draw_key(&mut buf, BOX_X, BOX_Y, "-", blink, 0.0);
+            rn.draw_ex(&mut buf, bx - 640, by, crate::layout::MC_SCALE, blink, 0.0, false, None);
             let mut out = format!("P6\n{} {}\n255\n", WIDTH, HEIGHT).into_bytes();
             out.extend_from_slice(&buf);
             std::fs::write(dir.join(format!("{name}.ppm")), out).unwrap();
