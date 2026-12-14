@@ -1,4 +1,4 @@
-//! MC only. Rust port of TTS-LABO Neon b69001c astra_summit_clear (KOE1, 48 kHz).
+//! MC only. Rust port of TTS-LABO Summit 567821a astra_summit_v2 (KOE1, 48 kHz).
 //! The score and duration remain on the station's 24 kHz clock.
 use super::{grid, hz, val, Frame, PI, TAU};
 const SR: f64 = 48000.;
@@ -77,22 +77,32 @@ fn envelopes(rows: &[Frame], vg: &[f64; 28], ag: &[f64; 12]) -> Vec<Env> {
     let mut pitches: Vec<_> = rows.iter().map(hz).filter(|f| *f > 60.).collect();
     pitches.sort_unstable_by(f64::total_cmp);
     let med = pitches.get(pitches.len() / 2).copied().unwrap_or(280.);
+    // Voiced ERB bins 2..=10, measured relative to this utterance.
+    let low = |r: &Frame| r[6..15].iter().map(|&q| val(q)).sum::<f64>() / 9.;
+    let mut lows: Vec<_> = rows.iter().filter(|r| hz(r) > 60.).map(low).collect();
+    lows.sort_unstable_by(f64::total_cmp);
+    let baseline = lows.get(lows.len() / 2).copied().unwrap_or(-30.);
     let mut f = med;
-    let e: Vec<_> = rows
+    let mut e: Vec<_> = rows
         .iter()
         .map(|r| {
             let on = hz(r) > 60.;
             if on {
-                f = (med * (hz(r) / med).powf(1.16)).clamp(75., 620.);
+                f = (med * (hz(r) / med).powf(1.12)).clamp(75., 620.);
             }
+            let tilt = -0.45
+                + if on {
+                    (low(r) - baseline).clamp(-8., 8.) * 1.3 / 8.
+                } else {
+                    0.
+                };
             let raw: [f64; 28] = std::array::from_fn(|b| val(r[4 + b]));
             let v = std::array::from_fn(|b| {
                 let x = vg[b];
                 let bell = |c: f64, w: f64| (-0.5 * ((x / c).log2() / w).powi(2)).exp();
-                sample(vg, &raw, x / 1.04)
-                    - 0.6 * (x.max(120.) / 1500.).log2()
+                sample(vg, &raw, x / 1.03) + tilt * (x.max(120.) / 1500.).log2()
                     - 0.8 * bell(340., 0.5)
-                    - 6.5 * bell(1150., 0.45)
+                    - 6.0 * bell(1150., 0.45)
                     - 6. * (x / 9500.).log2().max(0.)
             });
             let a = std::array::from_fn(|b| {
@@ -102,7 +112,7 @@ fn envelopes(rows: &[Frame], vg: &[f64; 28], ag: &[f64; 12]) -> Vec<Env> {
                 } else {
                     0.
                 };
-                val(r[40 + b]) - 0.5 - cut
+                val(r[40 + b]) - 0.3 - cut
             });
             Env {
                 f,
@@ -113,12 +123,28 @@ fn envelopes(rows: &[Frame], vg: &[f64; 28], ag: &[f64; 12]) -> Vec<Env> {
             }
         })
         .collect();
+    // Smooth pitch before measuring the +/-20 ms contour. The full
+    // utterance is already available, so no extra station delay is needed.
+    let mut pitch: Vec<_> = e.iter().map(|r| r.f).collect();
+    for (i, w) in e.windows(3).enumerate() {
+        if w.iter().all(|r| r.on) {
+            pitch[i + 1] = 0.22 * (w[0].f + w[2].f) + 0.56 * w[1].f;
+        }
+    }
+    for (i, row) in e.iter_mut().enumerate() {
+        row.f = pitch[i];
+        if row.on {
+            let change =
+                12. * (pitch[(i + 2).min(pitch.len() - 1)] / pitch[i.saturating_sub(2)]).log2();
+            let gain = (-0.45 * change).clamp(-1.8, 1.8);
+            for v in &mut row.v {
+                *v += gain;
+            }
+        }
+    }
     let mut out = e.clone();
     for (w, d) in e.windows(3).zip(out.iter_mut().skip(1)) {
         if w[0].on == d.on && w[2].on == d.on {
-            if d.on {
-                d.f = 0.22 * (w[0].f + w[2].f) + 0.56 * w[1].f;
-            }
             for b in 0..28 {
                 d.v[b] = 0.14 * (w[0].v[b] + w[2].v[b]) + 0.72 * w[1].v[b];
             }
@@ -143,8 +169,8 @@ fn balance(x: f64, g: [f64; 2]) -> f64 {
         let t = ((x - l) / (h - l)).clamp(0., 1.);
         t * t * (3. - 2. * t)
     };
-    g[0] * (ramp(560., 950.) - ramp(1850., 2700.))
-        + g[1] * (ramp(2500., 4600.) - ramp(9000., 11200.))
+    g[0] * (ramp(560., 950.) - ramp(1800., 2600.))
+        + g[1] * (ramp(3300., 5200.) - ramp(9000., 11200.))
 }
 fn crystal(env: &[Env], vg: &[f64; 28], ag: &[f64; 12], g: [f64; 2]) -> Vec<f32> {
     let amps = |e: &Env| -> ([f64; 52], [f64; 12]) {
@@ -153,7 +179,7 @@ fn crystal(env: &[Env], vg: &[f64; 28], ag: &[f64; 12], g: [f64; 2]) -> Vec<f32>
             if x > 0.44 * SR {
                 return 0.;
             }
-            let db = sample(vg, &e.v, x) + if j == 0 { 1.2 } else { 0. }
+            let db = sample(vg, &e.v, x) + if j == 0 { 0.8 } else { 0. }
                 - 5. * (x / 3500.).log2().max(0.);
             10f64.powf((db + balance((j + 1) as f64 * e.anchor, g)) / 20.)
         });
@@ -168,7 +194,7 @@ fn crystal(env: &[Env], vg: &[f64; 28], ag: &[f64; 12], g: [f64; 2]) -> Vec<f32>
     };
     let phi: [f64; 52] = std::array::from_fn(|j| {
         if j < 5 {
-            -0.22 * j as f64
+            -0.35 * j as f64
         } else {
             let h = (j + 1) as f64;
             (h * 2.399963229728653 + h * h * 0.41887902) % TAU
@@ -177,7 +203,7 @@ fn crystal(env: &[Env], vg: &[f64; 28], ag: &[f64; 12], g: [f64; 2]) -> Vec<f32>
     let drift: [(f64, f64); 52] = std::array::from_fn(|i| {
         let h = i + 1;
         (
-            TAU * 34. * (0.7 + 0.6 * ((h * 7919) % 97) as f64 / 97.),
+            TAU * 42. * (0.7 + 0.6 * ((h * 7919) % 97) as f64 / 97.),
             (h as f64 * 1.61803398875).fract() * TAU,
         )
     });
@@ -210,8 +236,8 @@ fn crystal(env: &[Env], vg: &[f64; 28], ag: &[f64; 12], g: [f64; 2]) -> Vec<f32>
                         let h = (j + 1) as f64;
                         let mut ph = h * p + phi[j];
                         let fh = h * blend(e.f, next.f);
-                        if fh > 2800. {
-                            let depth = ((fh - 2800.) / 2600.).min(1.) * 1.45;
+                        if fh > 2300. {
+                            let depth = ((fh - 2300.) / 2200.).min(1.) * 1.85;
                             ph += depth
                                 * (drift[j].0 * ((i * HOP + s) as f64 / SR) + drift[j].1).sin();
                         }
@@ -247,7 +273,7 @@ pub(super) fn render(rows: &[Frame], n: usize) -> Option<Vec<f32>> {
     let vg = grid::<28>(10800.);
     let ag = grid::<12>(11000.);
     let env = envelopes(rows, &vg, &ag);
-    let raw = crystal(&env, &vg, &ag, [12.2, 19.6]);
+    let raw = crystal(&env, &vg, &ag, [10.6, 18.6]);
     let mut y = decimate(&raw, n);
     let peak = y.iter().map(|s| s.abs()).fold(0f32, f32::max);
     if peak < 1e-5 || !y.iter().all(|s| s.is_finite()) {
