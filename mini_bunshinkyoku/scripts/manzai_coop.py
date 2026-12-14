@@ -396,7 +396,7 @@ def _apply_special_if_needed(work, st: dict) -> bool:
             else ("3層分離で磨き上げる" if is_series else "時間無制限で磨き続ける")
         )).strip(),
         "lines": int(entry.get("lines") or 850),
-        "coder": "maru3",
+        "coder": str(entry.get("coder") or ("maru3" if (want_split or want_arena or st.get("tiny_robo")) else piece_coder(piece))),
         "endless": want_endless,
         "split": want_split,
         "arena": want_arena,
@@ -2572,10 +2572,19 @@ def finish_piece(work, st: dict, result: str) -> None:
     entries = _special_series_entries(sp)
     if entries:
         st["special_series_idx"] = (int(st.get("special_series_idx") or 0) + 1) % len(entries)
+    sp_entry = _resolve_special_entry(sp, st) if sp else {}
+    sp_forces_mac = bool(
+        sp and (
+            sp_entry.get("coder") == "maru3"
+            or sp_entry.get("arena")
+            or str(sp_entry.get("starter") or "").strip().lower() == "arena"
+            or sp_entry.get("split", bool(entries))
+        )
+    )
     st["phase"] = "goal"
     next_first = PARTNER[p["first"]]
     nxt = new_piece(next_first)
-    nxt["coder"] = "maru3" if st.get("tiny_robo") else PARTNER[piece_coder(p)]
+    nxt["coder"] = "maru3" if (st.get("tiny_robo") or sp_forces_mac) else PARTNER[piece_coder(p)]
     st["piece"] = nxt
     st["next_actor"] = st["piece"]["first"]
 
