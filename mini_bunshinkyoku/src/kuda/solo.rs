@@ -660,6 +660,7 @@ pub fn duo_with_masks(
             y.len() == n && y.iter().all(|v| v.is_finite()) && y.iter().any(|v| v.abs() > 1e-5)
         })
     };
+    let rendered_summit = summit.is_some();
     let y = summit.unwrap_or_else(|| {
         let mut old = render(&rows, n);
         steady_distance(&rows, &mut old);
@@ -686,7 +687,9 @@ pub fn duo_with_masks(
     Some(TimedUtterance {
         sr: 24000,
         pcm,
-        voice_route: if clear {
+        voice_route: if rendered_summit {
+            if seat == Seat::Pc { "PC / Summit" } else { "Mac / Summit" }
+        } else if clear {
             "Mac / Solo+ R3 / KOE1"
         } else if rounded {
             "Mac / Solo+ R2 / KOE1"

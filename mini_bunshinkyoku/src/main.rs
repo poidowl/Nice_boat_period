@@ -1906,12 +1906,8 @@ fn synth_utterance(
         return Err("inconsistent_mask_request".into());
     }
     let robot = matches!(cast_role(speaker), Some(Role::Maru3 | Role::Robo));
-    // Match the Summit demo directly. Keep the previous routes for
-    // unsupported readings and for live rollback.
-    let summit_duo = robot && is_manzai && matches!(state, AirState::Live | AirState::Beep)
-        && !work_dir.join("astra_duo.off").exists()
-        && std::env::var("ASTRA_DUO").as_deref() != Ok("0");
-    let direct = if (opts.talk_mc || summit_duo) && !work_dir.join("summit.off").exists() {
+    // Midnight scores the host only. The duo scores each seat before Summit rendering.
+    let direct = if opts.talk_mc && !work_dir.join("summit.off").exists() {
         solo::summit_voice(spoken_kana, beep_readings)
     } else {
         None
@@ -3978,14 +3974,19 @@ fn manzai_solo_preserves_masks_and_other_speakers() {
         .unwrap()
     };
     let reference = solo::summit_voice(kana, &[]).unwrap();
-    for who in ["司会", "Mac", "PC"] {
-        let live = go(who, AirState::Live, &[], true);
-        assert_eq!(live.samples, reference.pcm);
-        assert_eq!(*live.mouth, reference.mouth);
-        let mask = go(who, AirState::Beep, &["ぷりん"], true);
-        assert_eq!(mask.voice_track.body, "Solo02 / Summit Midnight");
-        let (a, b) = mask.voice_track.windows[0];
-        assert_eq!(&mask.samples[a..b], mini_bunshinkyoku::kuda::synth::soft_pi());
+    let host = go("司会", AirState::Live, &[], true);
+    assert_eq!(host.samples, reference.pcm);
+    assert_eq!(*host.mouth, reference.mouth);
+    let mask = go("司会", AirState::Beep, &["ぷりん"], true);
+    assert_eq!(mask.voice_track.body, "Solo02 / Summit Midnight");
+    let (a, b) = mask.voice_track.windows[0];
+    assert_eq!(&mask.samples[a..b], mini_bunshinkyoku::kuda::synth::soft_pi());
+    let mac = go("Mac", AirState::Live, &[], true);
+    let pc = go("PC", AirState::Live, &[], true);
+    assert_ne!(mac.samples, pc.samples);
+    for (live, route) in [(&mac, "Mac / Summit"), (&pc, "PC / Summit")] {
+        assert_eq!(live.voice_track.body, route);
+        assert_ne!(live.samples, host.samples);
     }
     let rollback = work.join("summit.off");
     std::fs::write(&rollback, "").unwrap();
@@ -3998,6 +3999,7 @@ fn manzai_solo_preserves_masks_and_other_speakers() {
         assert_ne!(new.samples, old.samples);
         let masked = go(who, AirState::Beep, &["ぷりん"], true);
         let track = &masked.voice_track;
+        assert_eq!(track.body, if who == "Mac" { "Mac / Summit" } else { "PC / Summit" });
         assert_eq!(track.windows.len(), 1);
         let (a, b) = track.windows[0];
         assert_eq!(track.at(a-1), new.voice_track.body);
@@ -4020,27 +4022,33 @@ fn manzai_solo_preserves_masks_and_other_speakers() {
             std::fs::write(format!("{dir}/soft_pi.wav"),
                 mini_bunshinkyoku::audio::encode_wav_mono16(24_000, &masked.samples[a..b])).unwrap();
         }
+        let off = work.join(if who == "Mac" { "mac_summit.off" } else { "pc_summit.off" });
+        std::fs::write(&off, "").unwrap();
+        let legacy = go(who, AirState::Live, &[], true);
+        assert_ne!(legacy.samples, new.samples);
+        assert_eq!(*legacy.mouth, *new.mouth);
         let clear = work.join("mac_clear.off");
         std::fs::write(&clear, "").unwrap();
         let r2 = go(who, AirState::Live, &[], true);
         assert_eq!(r2.voice_track.body, if who == "Mac" { "Mac / Solo+ R2 / KOE1" } else { "Astra Solo / KOE1" });
-        assert_eq!(r2.samples == new.samples, who == "PC");
+        assert_eq!(r2.samples == legacy.samples, who == "PC");
         assert_eq!(*r2.mouth, *new.mouth);
         std::fs::remove_file(clear).unwrap();
         let edges = work.join("mac_edge.off");
         std::fs::write(&edges, "").unwrap();
         let previous = go(who, AirState::Live, &[], true);
         assert_eq!(previous.voice_track.body, if who == "Mac" { "Mac / Solo+ / KOE1" } else { "Astra Solo / KOE1" });
-        assert_eq!(previous.samples == new.samples, who == "PC");
+        assert_eq!(previous.samples == legacy.samples, who == "PC");
         assert_eq!(*previous.mouth, *new.mouth);
         std::fs::remove_file(edges).unwrap();
         let switch = work.join("mac_smile.off");
         std::fs::write(&switch, "").unwrap();
         let plain = go(who, AirState::Live, &[], true);
         assert_eq!(plain.voice_track.body, "Astra Solo / KOE1");
-        assert_eq!(plain.samples == new.samples, who == "PC");
+        assert_eq!(plain.samples == legacy.samples, who == "PC");
         assert_eq!(*plain.mouth, *new.mouth);
         std::fs::remove_file(&switch).unwrap();
+        std::fs::remove_file(off).unwrap();
         std::fs::write(work.join("astra_duo.off"), "").unwrap();
         let fallback = go(who, AirState::Live, &[], true);
         assert_eq!(fallback.samples, old.samples);
