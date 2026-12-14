@@ -3297,10 +3297,11 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                             piece["subject"] = subj
                             piece["layer_plan"] = plan
                             piece["layer_codes"] = cl.init_layer_codes(plan, subj)
-                            bundled_init = cl.bundle_auto_layers(plan, piece["layer_codes"])
                             plan_names = " / ".join(x["name"] for x in plan)
                             sm = f"[layers:auto] {subj} ({plan_names})"
-                            ed = {"ok": True, "code": bundled_init, "summary": sm,
+                            # Keep previous working canvas on screen until layer 1 actually draws something (avoid black flash)
+                            keep_code = piece.get("code") or st.get("last_code") or cl.bundle_auto_layers(plan, piece["layer_codes"])
+                            ed = {"ok": True, "code": keep_code, "summary": sm,
                                   "shown": [f"{x['name']} ({x['kind']}): {x['role']}" for x in plan][:SHOW_CODE_LINES],
                                   "add": ["PLAN " + ascii_line(sm, 60)] + [f"+ {x['name']}: {ascii_line(x['role'], 54)}" for x in plan],
                                   "reason": "", "repaired": False, "feedback": None}

@@ -1488,7 +1488,10 @@ class Show:
                 if pc.get("browser_broken"):
                     lines.append("Backstage alert: browser canvas currently recovering from JS error")
                 if pc.get("subject"):
-                    lines.append(f"Self-chosen subject: {str(pc.get('subject'))[:60]}")
+                    lines.append(f"Self-chosen subject: {str(pc.get('subject'))[:80]}")
+                cam_m = cp.cs.analyze_live_frame(self.work)
+                if cam_m:
+                    lines.append(f"Live canvas camera: {cam_m[:120]}")
                 if pc.get("layer_plan"):
                     names = [str(x.get("name") or "") for x in (pc.get("layer_plan") or []) if isinstance(x, dict)]
                     if names:
