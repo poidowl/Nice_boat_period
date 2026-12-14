@@ -846,11 +846,11 @@ fn resolve(sc: &Score, n: usize, zone: usize) -> Option<Vec<Frame>> {
 
 use crate::kuda::{text, mouth_spans, MoraEvent, TimedUtterance};
 
-// The demo's rate is 1.0. The same score drives audio, mask windows,
+// Use magical_mirai's recommended rate. The same score drives audio, mask windows,
 // subtitles and mouth motion. Never guess mask offsets on a parse mismatch.
 pub(super) fn timed(reading: &str, targets: &[&str]) -> Option<TimedUtterance> {
     let text = reading.replace(['/', '|'], "、").replace(['\'', '’', '#', '0'], "");
-    let sc = score(&text, 1.).ok()?;
+    let sc = score(&text, 1.09).ok()?;
     let raw = text::parse_moras(&text).into_iter().filter(|m| m != "、");
     let mut events = Vec::new();
     let mut timing = sc.timing.iter();
@@ -868,11 +868,11 @@ pub(super) fn timed(reading: &str, targets: &[&str]) -> Option<TimedUtterance> {
     let beep_ranges = crate::kuda::mask_ranges(&events.iter().collect::<Vec<_>>(), targets).ok()?;
     let n = sc.f0_fr.len() * H;
     let rows = resolve(&sc, n, register(&text))?;
-    let y = super::super::astra_fit::render_mc(&rows, n)?;
+    let y = super::super::astra_fit::render_mirai(&rows, n)?;
     Some(TimedUtterance {
         sr: 24000,
         pcm: y.into_iter().map(|x| (x * 32767.).round() as i16).collect(),
-        voice_route: "Solo02 / Summit Midnight",
+        voice_route: "Solo02 / Summit Mirai",
         beep_ranges,
         mora_starts_ms: sc.timing.iter().map(|t| t.0 as u32 * 10).collect(),
         mouth: mouth_spans(&events, 0),
