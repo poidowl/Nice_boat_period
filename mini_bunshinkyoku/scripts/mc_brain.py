@@ -706,7 +706,7 @@ class McBrain:
             return None
         if self._translator is not None:
             user = (
-                "Your job: HOST this live AI comedy & live-coding broadcast naturally in ONE lively English sentence (under 20 words).\n"
+                "Your job: HOST this live AI comedy & live-coding broadcast naturally in ONE composed, quietly alluring English sentence (under 20 words).\n"
                 "Do NOT recite boilerplate. Pick the most interesting behind-the-scenes detail viewers cannot see on screen.\n"
                 "NEVER output IP addresses, URLs, file paths, keys, tokens, or raw variable names.\n"
                 f"Moment / cue: {safe_event or 'live check-in'}\n"
