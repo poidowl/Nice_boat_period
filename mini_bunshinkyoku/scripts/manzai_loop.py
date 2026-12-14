@@ -1444,12 +1444,95 @@ class Show:
         self.log("mc_en_fail", text=key[:60], err=last_err[:80])
         return ""
 
+    def _collect_mc_live_state(self) -> str:
+        """司会 LLM に渡す「画面に出てない裏情報も含めた現状データ」を洗いざらい集める（機密は mc_brain.sanitize_mc_text で完全除外）。"""
+        lines: list[str] = []
+        # 1) ライブコーディングの裏状態
+        if cp.coop_on(self.work):
+            try:
+                snap = cp.snapshot(self.work) or {}
+                st = cp.load_state(self.work) or {}
+                pc = st.get("piece") or {}
+                coder_lbl = "PC" if snap.get("coder") == "robo" else "Mac"
+                lines.append(
+                    f"Coop piece #{int(snap.get('n') or 0) + 1} | phase={snap.get('phase')} | coder={coder_lbl} | "
+                    f"turn={snap.get('turn')}/{snap.get('cap')} | code_lines={snap.get('code_lines')}/{snap.get('lines')} | "
+                    f"completed_last_60m={snap.get('recent_60m')}"
+                )
+                title = snap.get("title_ja") or snap.get("theme") or ""
+                if title:
+                    lines.append(f"Current topic: {title[:80]}")
+                if snap.get("summary_ja"):
+                    lines.append(f"Canvas summary: {str(snap.get('summary_ja'))[:80]}")
+                if pc.get("browser_broken"):
+                    lines.append("Backstage alert: browser canvas currently recovering from JS error")
+                if pc.get("subject"):
+                    lines.append(f"Self-chosen subject: {str(pc.get('subject'))[:60]}")
+                if pc.get("layer_plan"):
+                    names = [str(x.get("name") or "") for x in (pc.get("layer_plan") or []) if isinstance(x, dict)]
+                    if names:
+                        lines.append(f"Self-designed layers: {', '.join(names)}")
+                if snap.get("last_coop_result"):
+                    lines.append(f"Last coop result: {snap.get('last_coop_result')}")
+            except Exception:
+                pass
+        # 2) 火加減・推論速度・ダウン/代役
+        try:
+            sim_lvl = getattr(self.simmer, "level", 0)
+            q_left = self.queue_left() if hasattr(self, "queue_left") else None
+            m_tps = self._stat("maru3")["tps"][-1] if self._stat("maru3")["tps"] else None
+            r_tps = self._stat("robo")["tps"][-1] if self._stat("robo")["tps"] else None
+            m_ttft = self._stat("maru3")["ttft"][-1] if self._stat("maru3")["ttft"] else None
+            r_ttft = self._stat("robo")["ttft"][-1] if self._stat("robo")["ttft"] else None
+            lines.append(
+                f"Simmer level={sim_lvl} | audio_queue_left={q_left} | "
+                f"Mac(tps={m_tps}, ttft_ms={m_ttft}) | PC(tps={r_tps}, ttft_ms={r_ttft}) | "
+                f"down={sorted(self.down) if self.down else 'none'}"
+            )
+        except Exception:
+            pass
+        # 3) 自律漫才 API (cassette-mcp) の進化状態
+        last_au = getattr(self, "_last_autonomy_meta", None)
+        if isinstance(last_au, dict) and last_au:
+            lines.append(
+                f"Autonomy director: gen={last_au.get('gen')} turn={last_au.get('turn')} "
+                f"emotion={last_au.get('emotion')} sfx={last_au.get('sfx_cue')} "
+                f"kv_hit={last_au.get('kv_hit')} next_hook={last_au.get('next_hook')}"
+            )
+        # 4) 消費電力（SwitchBot 計測値）
+        try:
+            pw_p = self.work / "power_watts.json"
+            if pw_p.is_file():
+                pw = json.loads(pw_p.read_text(encoding="utf-8", errors="replace"))
+                if isinstance(pw, dict) and pw.get("total_w") is not None:
+                    lines.append(
+                        f"Station power: total={pw.get('total_w')}W (Mac={pw.get('mac_w')}W, PC={pw.get('pc_w')}W, M1={pw.get('m1_w')}W)"
+                    )
+        except Exception:
+            pass
+        # 5) 直近の漫才 2 行
+        recent = [(SPEAKER.get(kk, kk), t[:50]) for kk, t in list(self.lines)[-2:] if t]
+        if recent:
+            lines.append("Recent banter: " + " / ".join(f"{sp}:{tx}" for sp, tx in recent))
+        return mcb.sanitize_mc_text("\n".join(lines))
+
     def say_mc(self, text: str, topic: str = "", kind: str = "mc", en: str = "") -> int | None:
         if self.a.no_mc:
             return None
-        en_line = (en or "").strip()
+        # 定型文 (kind == "mc") をそのまま読まず、司会 LLM が稼働中なら「司会をしろ＋洗いざらいの現状データ」で生司会に置き換える
+        if kind == "mc" and self.mc_llm_on() and self.mc_brain.available():
+            live = self.mc_brain.host_from_state(text, self._collect_mc_live_state(), force=True)
+            if live:
+                self.log("mc_llm", mode="host_live", text=live, **self.mc_brain.last_meta)
+                text = live
+                kind = "llm"
+                en = ""
+        text = mcb.sanitize_mc_text(text)
+        if not text:
+            return None
+        en_line = mcb.sanitize_mc_text(en or "")
         if not en_line and self.en_on():
-            en_line = self._translate_mc_en(text)
+            en_line = mcb.sanitize_mc_text(self._translate_mc_en(text))
         self._pace()
         extra: dict = {}
         if self.mc_brain.enabled():
@@ -2131,6 +2214,14 @@ class Show:
             )
             if ares is not None:
                 self.clear_wait(k)
+                self._last_autonomy_meta = {
+                    "turn": ares.get("turn"),
+                    "gen": ares.get("generation"),
+                    "emotion": ares.get("emotion"),
+                    "sfx_cue": ares.get("sfx_cue"),
+                    "next_hook": ares.get("next_hook"),
+                    "kv_hit": ares.get("kv_hit_ratio"),
+                }
                 self.log(
                     "autonomy_turn",
                     turn=ares.get("turn"),

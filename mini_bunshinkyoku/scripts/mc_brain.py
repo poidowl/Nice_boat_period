@@ -40,6 +40,54 @@ MC_SYSTEM_BASE = (
 _PREFIX_RE = re.compile(r"^(?:司会|ぬくみ|MC|ホスト)\s*[：:]\s*")
 _EMOJI_RE = re.compile(r"[\U00010000-\U0010ffff]")
 _JP_RE = re.compile(r"[\u3040-\u309f\u30a0-\u30ff\u4e00-\u9fff]")
+
+# 出すと拙い情報（キー・トークン・IP・URL・ローカルパス・メール等）を確実にはじくサニタイザー
+_SECRET_KV_RE = re.compile(
+    r"(?i)\b(?:api[_-]?key|stream[_-]?key|secret|token|password|passwd|auth(?:orization)?|bearer|cookie|session[_-]?id)\s*[:=]\s*\S+"
+)
+_KNOWN_TOKEN_RE = re.compile(
+    r"\b(?:sk-[A-Za-z0-9_-]{10,}|gh[pousr]_[A-Za-z0-9]{12,}|xox[baprs]-[A-Za-z0-9-]{10,}|__NBK_[A-Za-z0-9_-]+|AIza[0-9A-Za-z_-]{20,})\b"
+)
+_URL_RE = re.compile(r"(?i)\b(?:rtmps?|https?|wss?|file)://\S+")
+_IP_PORT_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?\b|\blocalhost(?::\d{1,5})?\b")
+_UNIX_PATH_RE = re.compile(r"(?:^|[\s'\"(=:])(?:/(?:Users|home|tmp|var|etc|opt|Library|Volumes|private)/[^\s'\")]+|~/[^\s'\")]+)")
+_WIN_PATH_RE = re.compile(r"\b[A-Za-z]:\\[^\s'\")]+")
+_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+_LONG_SECRET_RE = re.compile(r"\b(?=[A-Za-z0-9_-]{24,}\b)(?=.*[A-Za-z])(?=.*\d)[A-Za-z0-9_-]{24,}\b")
+
+
+def sanitize_mc_text(text: str) -> str:
+    """司会へ渡す裏情報・司会が返す発話の両方から、出すと拙い秘密/内部情報を確実に除去する。"""
+    s = str(text or "")
+    for pat in (
+        _SECRET_KV_RE,
+        _KNOWN_TOKEN_RE,
+        _URL_RE,
+        _IP_PORT_RE,
+        _UNIX_PATH_RE,
+        _WIN_PATH_RE,
+        _EMAIL_RE,
+        _LONG_SECRET_RE,
+    ):
+        s = pat.sub("", s)
+    return re.sub(r"[ \t]{2,}", " ", s).strip()
+
+
+def has_sensitive_leak(text: str) -> bool:
+    s = str(text or "")
+    return any(
+        pat.search(s)
+        for pat in (
+            _SECRET_KV_RE,
+            _KNOWN_TOKEN_RE,
+            _URL_RE,
+            _IP_PORT_RE,
+            _UNIX_PATH_RE,
+            _WIN_PATH_RE,
+            _EMAIL_RE,
+            _LONG_SECRET_RE,
+        )
+    )
 _THINK_CLOSED_RE = re.compile(r"<think>.*?</think>|\[MONOLOGUE\].*?\[/MONOLOGUE\]", re.I | re.S)
 _THINK_UNCLOSED_RE = re.compile(r"^\s*(?:<think>|\[MONOLOGUE\]).*$", re.I | re.S)
 _ANGLE_CTRL_RE = re.compile(r"<\|[^|>]{1,32}\|>")
@@ -632,6 +680,44 @@ class McBrain:
             return self._ask(user, mode="review_piece", force=True, max_tokens=104)
         detail = "立て直しあり" if fumbles > 0 else "一発完走"
         return self.narrate_action(f"作品『{label}』完成保存→次のお題へ", detail, force=True)
+
+    def host_from_state(
+        self,
+        event_hint: str,
+        live_state: str,
+        *,
+        force: bool = True,
+    ) -> str | None:
+        """定型文を使わず、「司会をしろ＋洗いざらいの現状データ（機密除外済み）」から生で司会する。"""
+        safe_event = sanitize_mc_text(event_hint)[:220]
+        safe_state = sanitize_mc_text(live_state)[:1200]
+        if not safe_event and not safe_state:
+            return None
+        if self._translator is not None:
+            user = (
+                "Your job: HOST this live AI comedy & live-coding broadcast naturally in ONE lively English sentence (under 20 words).\n"
+                "Do NOT recite boilerplate. Pick the most interesting behind-the-scenes detail viewers cannot see on screen.\n"
+                "NEVER output IP addresses, URLs, file paths, keys, tokens, or raw variable names.\n"
+                f"Moment / cue: {safe_event or 'live check-in'}\n"
+                f"Live backstage telemetry:\n{safe_state}\n"
+                "Host line (1 short sentence):"
+            )
+        else:
+            user = (
+                "お前の仕事は、この24時間AI漫才＆ライブコーディング配信の司会（ぬくみ）や。\n"
+                "定型文は絶対使うな。下の「いまの裏側データ（画面に出てない情報含む）」から一番おもろいポイントを1つ拾って、\n"
+                "視聴者向けに自然な関西弁1文（55文字以内）で生実況・司会をしろ。\n"
+                "IPアドレス・URL・ファイルパス・キー・秘密情報・変数名は絶対に出すな。\n"
+                f"いまのタイミング: {safe_event or 'ライブ進行中'}\n"
+                f"裏側データ:\n{safe_state}\n"
+                "司会の一言:"
+            )
+        out = self._ask(user, mode="host_live", force=force, max_tokens=104)
+        if not out:
+            return None
+        if has_sensitive_leak(out):
+            return None
+        return sanitize_mc_text(out) or None
 
     def timeout_quip(self, waiting_who: str | None, task_key: str, *, title_ja: str = "", showcase_ja: str = "") -> str | None:
         """応答待ちのつなぎに、裏のシステムが待ち対策で動いたことを実況する（PC 待ちの時は呼ばない）。"""
