@@ -1045,6 +1045,8 @@ def piece_line_target(piece: dict) -> int:
     n = piece.get("lines")
     if not isinstance(n, int) or n <= 0:
         return LINES_DEFAULT
+    if piece.get("split") or piece.get("arena") or piece.get("layers_mode") == "auto":
+        return max(LINES_MIN, min(DESK_LINES_MAX, n))
     return clamp_lines(n)
 
 
@@ -3130,6 +3132,23 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                             cam_note = cs.analyze_live_frame(work)
                             if cam_note:
                                 put("# CAM: " + ascii_line(cam_note, 68))
+                            _cur_l = code_line_count(piece.get("code") or "")
+                            iot.write_trace(
+                                work,
+                                actor="MAC_CODE",
+                                actor_label=f"{coder_name} Code 35B",
+                                state="WORKING",
+                                layer=lyr_nm.upper(),
+                                turn=n,
+                                max_turns=int(piece.get("max_turns") or MAX_TURNS),
+                                lines=_cur_l,
+                                title_ja=piece.get("title_ja") or piece.get("theme") or "",
+                                in_ja=f"{lyr_nm}層 ({lyr_kind}) + {'画素解析 + ' if cam_note else ''}PC指摘",
+                                in_en=f"layer:{lyr_nm} ({lyr_kind}) + {'pixel metrics + ' if cam_note else ''}PC hint",
+                                out_ja=f"{lyr_nm}層のコードを執筆中...",
+                                out_en=f"Writing layer {lyr_nm}...",
+                                showcase_active=False,
+                            )
                             user_msg = cl.layer_user_prompt(
                                 piece, auto_layer_target, pc_res.get("pick_text") or "",
                                 note=mac_note, mem_note=mem_note, camera_note=cam_note,
@@ -3422,7 +3441,16 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                             stats["edit_summary"] = ed["summary"]
                             put("# EDIT: " + ed["summary"])
                             _new_lines = code_line_count(ed["code"])
-                            _lyr_u = (split_target if split_mode else (arena_target if arena_mode else "piece")).upper()
+                            if split_mode:
+                                _lyr_u = split_target.upper()
+                            elif arena_mode:
+                                _lyr_u = arena_target.upper()
+                            elif auto_layer_design:
+                                _lyr_u = "DESIGN"
+                            elif auto_layers_mode and auto_layer_target is not None:
+                                _lyr_u = str(auto_layer_target.get("name") or "layer").upper()
+                            else:
+                                _lyr_u = "PIECE"
                             _m_d = re.search(r"\(\+\d+(?:\s*-\d+)?\)", ed["summary"] or "")
                             _d_tag = _m_d.group(0).strip("()") if _m_d else f"{_new_lines}L"
                             iot.write_trace(
