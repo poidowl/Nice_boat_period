@@ -44,7 +44,10 @@ pub fn load_look(assets_dir: &Path, key: &str) -> Option<Arc<Assets>> {
     let parts = nukumi_outfit::outfit_file(assets_dir, &format!("{key}_parts.txt"))
         .and_then(|b| String::from_utf8(b).ok());
     if let (Some(layers), Some(part_txt)) = (layers, parts) {
-        if let Some(a) = parse_assets(&layers, &part_txt) {
+        if let Some(mut a) = parse_assets(&layers, &part_txt) {
+            if STRAND_OFF_LOOKS.contains(&key) {
+                a.strand_ok = false;
+            }
             return Some(Arc::new(a));
         }
     }
@@ -53,6 +56,11 @@ pub fn load_look(assets_dir: &Path, key: &str) -> Option<Arc<Assets>> {
     }
     None
 }
+
+/// Looks whose headwear / veil / mask covers her side hair, so a loose strand makes no sense there.
+/// The automatic check in [`strand_fit`] catches most of these; this names the ones it can't
+/// tell apart from hair (e.g. a hair-coloured bonnet).
+const STRAND_OFF_LOOKS: &[&str] = &["abaya", "luchador", "sparring", "dutch"];
 
 const LAYERS_TXT: &str = include_str!("../assets/rust_nukumi/gingham.rnk");
 const PARTS_TXT: &str = include_str!("../assets/rust_nukumi/gingham_parts.txt");
@@ -130,6 +138,8 @@ pub struct Assets {
     sheen_rect: (usize, usize, usize, usize),
     /// Her hair colour (straight RGB) sampled from the side hair, so the 後れ毛 matches every look.
     strand_rgb: [f32; 3],
+    /// Whether this look gets the 後れ毛 at all (off under masks, veils and headgear).
+    strand_ok: bool,
     eyes: HashMap<String, Shape>,
     mouth: HashMap<String, Shape>,
 }
@@ -675,7 +685,7 @@ fn parse_assets(layers: &str, parts: &str) -> Option<Assets> {
             (false, false) => (0, 0),
         })
         .collect();
-    let strand_rgb = sample_hair_rgb(&base_premul, under.w, under.h);
+    let (strand_rgb, strand_ok) = strand_fit(&base_premul, &over_premul, under.w, under.h);
     Some(Assets {
         id: NEXT_ASSET_ID.fetch_add(1, Ordering::Relaxed),
         under,
@@ -689,41 +699,105 @@ fn parse_assets(layers: &str, parts: &str) -> Option<Assets> {
         sheen_i,
         sheen_rect,
         strand_rgb,
+        strand_ok,
         eyes,
         mouth,
     })
 }
 
-/// Mean straight colour of the opaque side hair beside her right cheek (sprite x 104..118,
-/// y 230..290). Falls back to a warm chestnut if that patch is not opaque in some look.
-fn sample_hair_rgb(premul: &[u8], w: usize, h: usize) -> [f32; 3] {
-    let mut acc = [0.0f64; 3];
-    let mut n = 0u32;
-    for y in (230..290).step_by(3) {
-        for x in (104..118).step_by(2) {
-            if x >= w || y >= h {
-                continue;
+/// Hanging 後れ毛 centre-line control points (sprite space), shared by the drawing and the fit check.
+const STRAND_HANG: [[f32; 2]; 4] = [[142.0, 145.0], [123.0, 182.0], [153.0, 212.0], [137.0, 263.0]];
+
+fn straight_px(premul: &[u8], w: usize, h: usize, x: usize, y: usize) -> Option<[f32; 4]> {
+    if x >= w || y >= h {
+        return None;
+    }
+    let i = (y * w + x) * 4;
+    let a = premul[i + 3] as f32;
+    if a < 1.0 {
+        return Some([0.0, 0.0, 0.0, 0.0]);
+    }
+    let k = 255.0 / a;
+    Some([premul[i] as f32 * k, premul[i + 1] as f32 * k, premul[i + 2] as f32 * k, a])
+}
+
+fn median3(v: &mut [[f32; 3]]) -> [f32; 3] {
+    let mut out = [0.0; 3];
+    for (c, o) in out.iter_mut().enumerate() {
+        v.sort_by(|a, b| a[c].total_cmp(&b[c]));
+        *o = v[v.len() / 2][c];
+    }
+    out
+}
+
+fn colour_dist(a: [f32; 3], b: [f32; 3]) -> f32 {
+    ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+}
+
+/// Brown / chestnut / blonde / black: warm-ordered channels (R ≥ G ≥ B, give or take) unless very dark,
+/// and not a saturated fabric red. Rejects veils (lilac), headgear (red) and the like.
+fn hair_like(c: [f32; 3]) -> bool {
+    let mx = c[0].max(c[1]).max(c[2]);
+    if mx < 70.0 {
+        return true;
+    }
+    c[0] + 6.0 >= c[1] && c[1] + 6.0 >= c[2] && c[0] > c[2] + 18.0 && c[0] - c[1] < 110.0
+}
+
+/// Hair colour for the 後れ毛 and whether this look should get one at all.
+///
+/// The colour is the median of opaque, non-skin pixels in the side hair right beside the strand's
+/// root (sprite x 100..122, y 150..205), so earrings and the neck no longer wash it out. The strand
+/// is switched off when that colour is not hair-like (veil, headgear) or when the upper layer
+/// (mask, hood) hides most of the strand's path over the cheek.
+fn strand_fit(base: &[u8], over: &[u8], w: usize, h: usize) -> ([f32; 3], bool) {
+    const FALLBACK: [f32; 3] = [168.0, 104.0, 64.0];
+    // Her cheek skin, for telling skin from hair.
+    let mut skin: Vec<[f32; 3]> = Vec::new();
+    for y in (205..226).step_by(4) {
+        for x in (150..176).step_by(4) {
+            if let Some(p) = straight_px(base, w, h, x, y) {
+                if p[3] > 230.0 {
+                    skin.push([p[0], p[1], p[2]]);
+                }
             }
-            let i = (y * w + x) * 4;
-            let a = premul[i + 3];
-            if a < 230 {
-                continue;
-            }
-            let k = 255.0 / a as f64;
-            for c in 0..3 {
-                acc[c] += premul[i + c] as f64 * k;
-            }
-            n += 1;
         }
     }
-    if n < 20 {
-        return [168.0, 104.0, 64.0];
+    if skin.len() < 6 {
+        return (FALLBACK, false);
     }
-    [
-        (acc[0] / n as f64) as f32,
-        (acc[1] / n as f64) as f32,
-        (acc[2] / n as f64) as f32,
-    ]
+    let skin = median3(&mut skin);
+    let mut hair: Vec<[f32; 3]> = Vec::new();
+    for y in (150..205).step_by(3) {
+        for x in (100..122).step_by(2) {
+            if let Some(p) = straight_px(base, w, h, x, y) {
+                let c = [p[0], p[1], p[2]];
+                if p[3] > 230.0 && colour_dist(c, skin) > 48.0 {
+                    hair.push(c);
+                }
+            }
+        }
+    }
+    if hair.len() < 30 {
+        return (FALLBACK, false);
+    }
+    let rgb = median3(&mut hair);
+    // How much of the hanging strand's path (past the fringe) the upper layer covers.
+    let mut covered = 0;
+    let n = 16;
+    for i in 0..n {
+        let u = 0.25 + 0.75 * i as f32 / (n - 1) as f32;
+        let v = 1.0 - u;
+        let c = STRAND_HANG;
+        let x = v * v * v * c[0][0] + 3.0 * v * v * u * c[1][0] + 3.0 * v * u * u * c[2][0] + u * u * u * c[3][0];
+        let y = v * v * v * c[0][1] + 3.0 * v * v * u * c[1][1] + 3.0 * v * u * u * c[2][1] + u * u * u * c[3][1];
+        let (xi, yi) = (x.round() as usize, y.round() as usize);
+        if xi < w && yi < h && over[(yi * w + xi) * 4 + 3] > 128 {
+            covered += 1;
+        }
+    }
+    let ok = hair_like(rgb) && covered * 10 < n * 4;
+    (rgb, ok)
 }
 
 /// The 後れ毛 as vector strokes in sprite space: a soft contact shadow on the skin, the main strand
@@ -736,7 +810,7 @@ fn strand_shape(hair: [f32; 3], loose: f32, swing: f32) -> Option<Shape> {
     let l = loose.clamp(0.0, 1.0);
     let vis = l * l * (3.0 - 2.0 * l);
     // Cubic Bézier control points: hanging (over the cheek) and tucked (folded up along the hairline).
-    let hang = [[142.0f32, 145.0], [123.0, 182.0], [153.0, 212.0], [137.0, 263.0]];
+    let hang = STRAND_HANG;
     let tuck = [[141.0f32, 146.0], [133.0, 156.0], [125.0, 168.0], [119.0, 182.0]];
     let ctrl: Vec<[f32; 2]> = (0..4)
         .map(|i| {
@@ -2577,6 +2651,12 @@ impl RustNukumi {
             u * u * (3.0 - 2.0 * u)
         };
         match self.strand_state {
+            _ if !self.assets.strand_ok => {
+                // Mask / veil / headgear look: no loose strand and no toss to put it back.
+                self.strand_loose = 0.0;
+                self.toss_tilt = 0.0;
+                self.strand_state = StrandState::Loose;
+            }
             StrandState::Loose => {
                 self.strand_loose = 1.0;
                 if t >= self.strand_next
@@ -3098,7 +3178,8 @@ impl RustNukumi {
             _ => None,
         };
 
-        let strand_patch = strand_shape(a.strand_rgb, self.strand_loose, self.strand_swing)
+        let loose = if a.strand_ok { self.strand_loose } else { 0.0 };
+        let strand_patch = strand_shape(a.strand_rgb, loose, self.strand_swing)
             .and_then(|s| render_mix(&s, &s, 0.0));
 
         let mut patches: Vec<&Patch> = Vec::with_capacity(5);
@@ -4698,6 +4779,85 @@ mod tests {
             let mut out = format!("P6\n{} {}\n255\n", WIDTH, HEIGHT).into_bytes();
             out.extend_from_slice(&buf);
             std::fs::write(dir.join(format!("{name}.ppm")), out).unwrap();
+        }
+    }
+
+    fn wardrobe_looks() -> Vec<(String, Arc<Assets>)> {
+        let assets_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/rust_nukumi");
+        let txt = std::fs::read_to_string(assets_dir.join("looks.txt")).unwrap_or_default();
+        txt.lines()
+            .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
+            .filter_map(|l| {
+                let key = l.split('\t').next()?.to_string();
+                load_look(&assets_dir, &key).map(|a| (key, a))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn strand_fits_each_look_hair_coloured_and_off_under_masks_veils_and_headgear() {
+        let looks = wardrobe_looks();
+        if looks.len() < 20 {
+            return; // wardrobe not checked out; the compiled-in gingham is covered elsewhere
+        }
+        let skin = [255.0, 230.0, 214.0];
+        let mut on = 0;
+        let mut auto_off = Vec::new();
+        for (key, a) in &looks {
+            let (_, auto_ok) = strand_fit(&a.base_premul, &a.over_premul, a.under.w, a.under.h);
+            if !auto_ok {
+                auto_off.push(key.as_str());
+            }
+            if STRAND_OFF_LOOKS.contains(&key.as_str()) {
+                assert!(!a.strand_ok, "{key}: listed as no-strand");
+                continue;
+            }
+            if a.strand_ok {
+                on += 1;
+                assert!(hair_like(a.strand_rgb), "{key}: strand colour {:?} is not hair-like", a.strand_rgb);
+                assert!(
+                    colour_dist(a.strand_rgb, skin) > 90.0,
+                    "{key}: strand colour {:?} too close to skin (reads as a scar)",
+                    a.strand_rgb
+                );
+            }
+        }
+        for key in ["abaya", "luchador", "sparring"] {
+            assert!(auto_off.contains(&key), "{key} should be caught without the list: {auto_off:?}");
+        }
+        eprintln!("strand on {on}/{}, auto off: {auto_off:?}", looks.len());
+        assert!(on >= 100, "most looks keep their strand ({on}/{}; auto off: {auto_off:?})", looks.len());
+        // Off looks draw nothing and never toss the head for it.
+        let (_, luchador) = looks.iter().find(|(k, _)| k == "luchador").unwrap();
+        let mut rn = RustNukumi::new(Arc::clone(luchador));
+        let idle = LipInput::default();
+        for f in 0..(30 * 40) {
+            let _ = rn.step(f, &idle, BOX_X, BOX_Y);
+            assert_eq!(rn.strand_loose, 0.0);
+            assert_eq!(rn.toss_tilt, 0.0);
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn dump_nukumi_strand_looks() {
+        let Some(dir) = std::env::var_os("RUST_NUKUMI_DUMP") else {
+            return;
+        };
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (n, (key, a)) in wardrobe_looks().into_iter().enumerate() {
+            let mut rn = RustNukumi::new(a);
+            rn.label_off = true;
+            rn.set_strand(1.0, 0.0);
+            let mut buf = vec![0u8; WIDTH * HEIGHT * 3];
+            for px in buf.chunks_mut(3) {
+                px.copy_from_slice(&[26, 30, 42]);
+            }
+            rn.draw(&mut buf, BOX_X, BOX_Y, 0.0, 0.0);
+            let mut out = format!("P6\n{} {}\n255\n", WIDTH, HEIGHT).into_bytes();
+            out.extend_from_slice(&buf);
+            std::fs::write(dir.join(format!("{:03}_{key}.ppm", n + 1)), out).unwrap();
         }
     }
 }
