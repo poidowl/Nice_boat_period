@@ -132,7 +132,9 @@ fn envelopes(rows: &[Frame], vg: &[f64; 28], ag: &[f64; 12], mc: bool) -> Vec<En
     let mut lows: Vec<_> = rows.iter().filter(|r| hz(r) > 60.).map(low).collect();
     lows.sort_unstable_by(f64::total_cmp);
     let baseline = lows.get(lows.len() / 2).copied().unwrap_or(-30.);
-    let mut f = med;
+    // Advance the oscillator through leading unvoiced frames at the
+    // transposed median, matching Summit's lastF0 initialization.
+    let mut f = if mc { med * 2f64.powf(shift / 12.) } else { med };
     let mut e: Vec<_> = rows
         .iter()
         .zip(gestures(rows, mc))
