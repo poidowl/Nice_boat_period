@@ -3117,14 +3117,14 @@ fn char_speed_line(tok: f64, ttft_ms: f64) -> Option<String> {
     }
 }
 
-/// y of the full model name: just under the desk ticks (desk line 468, ticks 472..488). Fixed on screen (not zoomed).
-pub const MODEL_LABEL_Y: i32 = 492;
+/// y of the full model name: right under the desk line (y=468), leaving clear headroom above the M1 meter (y=564).
+pub const MODEL_LABEL_Y: i32 = 474;
 /// y of the machine-spec labels, right under the model name.
-pub const SPEC_LABEL_Y: i32 = MODEL_LABEL_Y + 24;
+pub const SPEC_LABEL_Y: i32 = MODEL_LABEL_Y + 22;
 /// Extra vertical breathing room separating static model/machine specs from live measured TTFT & tok/s.
-pub const SPEC_PERF_GAP: i32 = 8;
-/// The live measured TTFT + tokens-per-second line sits below the spec label with a clear visual gap.
-pub const TOK_S_LABEL_Y: i32 = SPEC_LABEL_Y + 24 + SPEC_PERF_GAP;
+pub const SPEC_PERF_GAP: i32 = 4;
+/// The live measured TTFT + tokens-per-second line sits below the spec label and stays clear of METER_Y (564).
+pub const TOK_S_LABEL_Y: i32 = SPEC_LABEL_Y + 22 + SPEC_PERF_GAP;
 /// y of the tandem CPU-side LLM model badge above PC's head (right under the top-right telemetry strip).
 pub const PC_CPU_MODEL_Y: i32 = TELEMETRY_BAR_Y + 56;
 
