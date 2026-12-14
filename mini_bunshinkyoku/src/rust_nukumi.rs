@@ -1460,6 +1460,10 @@ pub struct NukumiFace {
     pub wet: f32,
     /// Slow catchlight shimmer phase in radians (only visible while `wet > 0`; never flashes).
     pub shimmer: f32,
+    /// One-sided knowing smile (0..1): her left corner (screen right) lifts, the other barely moves.
+    pub smirk: f32,
+    /// Lip gloss & evening rouge (0..1): deeper berry tint and a wet lower-lip highlight.
+    pub gloss: f32,
 }
 
 impl NukumiFace {
@@ -1471,6 +1475,8 @@ impl NukumiFace {
             && self.focus < 0.01
             && self.liner < 0.01
             && self.wet < 0.01
+            && self.smirk < 0.01
+            && self.gloss < 0.01
             && !(0.001..0.999).contains(&self.kira)
     }
 }
@@ -1611,6 +1617,9 @@ pub struct RustNukumi {
     sheen_t: f32,
     next_sheen_t: f32,
     sheen: (f32, f32),
+    /// Post-line smirk hold (s) and 余韻 slow mouth close window (s).
+    smirk_hold: f32,
+    linger: f32,
     face: NukumiFace,
     pose: NukumiPose,
     rng: u32,
@@ -1929,12 +1938,14 @@ fn deform_eyes(shape: &Shape, face: &NukumiFace, is_closed: bool) -> Shape {
 
 /// Gently curves mouth corners up for `smile` and down/inward for `trouble`.
 fn deform_mouth(shape: &Shape, face: &NukumiFace) -> Shape {
-    if face.smile <= 0.01 && face.trouble <= 0.01 {
+    if face.smile <= 0.01 && face.trouble <= 0.01 && face.smirk <= 0.01 && face.gloss <= 0.01 {
         return shape.clone();
     }
     let ax = shape.anchor[0];
+    let ay = shape.anchor[1];
     let curve = 2.6 * face.smile - 2.1 * face.trouble;
     let spread = 1.0 + 0.055 * face.smile - 0.035 * face.trouble;
+    let sm = face.smirk.clamp(0.0, 1.0);
     let warp = |polys: &[Vec<[f32; 2]>]| -> Vec<Vec<[f32; 2]>> {
         polys
             .iter()
@@ -1943,36 +1954,108 @@ fn deform_mouth(shape: &Shape, face: &NukumiFace) -> Shape {
                     .map(|&[x, y]| {
                         let dx = x - ax;
                         let u = (dx.abs() / 17.6).min(1.3);
-                        [ax + dx * spread, y - curve * u * u]
+                        // Smirk: screen-right corner lifts and draws out a little; the left stays put.
+                        let side = if dx > 0.0 { 4.4 } else { 0.0 };
+                        let pull = if dx > 0.0 { 1.2 * sm * u * u } else { 0.0 };
+                        [ax + dx * spread + pull, y - (curve + side * sm) * u * u]
                     })
                     .collect()
             })
             .collect()
     };
-    let ops = shape
-        .ops
-        .iter()
-        .map(|op| match op {
+    let g = face.gloss.clamp(0.0, 1.0);
+    let mut ops: Vec<Op> = Vec::with_capacity(shape.ops.len() + 1);
+    let mut gloss_spot: Option<[f32; 4]> = None;
+    for op in &shape.ops {
+        match op {
             Op::Fill {
                 evenodd,
                 paint,
                 polys,
-            } => Op::Fill {
+            } => {
+                let polys = warp(polys);
+                let paint = match paint {
+                    // Lip tint gradient: deepen towards an evening berry rouge.
+                    Paint::Linear(gd, stops) if g > 0.01 && is_lip_tint(stops) => Paint::Linear(
+                        *gd,
+                        stops
+                            .iter()
+                            .map(|(o, c)| {
+                                let k = 0.45 * g;
+                                let to = [172.0, 58.0, 80.0];
+                                (
+                                    *o,
+                                    [
+                                        c[0] + (to[0] - c[0]) * k,
+                                        c[1] + (to[1] - c[1]) * k,
+                                        c[2] + (to[2] - c[2]) * k,
+                                        (c[3] + 0.22 * g).min(0.9),
+                                    ],
+                                )
+                            })
+                            .collect(),
+                    ),
+                    // Lower-lip highlight: wetter, plus a tiny specular glint on top of it.
+                    Paint::Solid(c)
+                        if g > 0.01
+                            && c[0] >= 250.0
+                            && c[1] >= 215.0
+                            && (0.2..0.6).contains(&c[3])
+                            && poly_max_y(&polys) > ay + 3.0 =>
+                    {
+                        let (mut x0, mut x1, mut y0, mut y1) = (f32::MAX, f32::MIN, f32::MAX, f32::MIN);
+                        for v in polys.iter().flatten() {
+                            x0 = x0.min(v[0]);
+                            x1 = x1.max(v[0]);
+                            y0 = y0.min(v[1]);
+                            y1 = y1.max(v[1]);
+                        }
+                        gloss_spot = Some([x0, y0, x1, y1]);
+                        Paint::Solid([c[0], c[1], c[2], (c[3] + 0.26 * g).min(0.85)])
+                    }
+                    p => p.clone(),
+                };
+                ops.push(Op::Fill {
+                    evenodd: *evenodd,
+                    paint,
+                    polys,
+                });
+            }
+            Op::Clip { evenodd, polys } => ops.push(Op::Clip {
                 evenodd: *evenodd,
-                paint: paint.clone(),
                 polys: warp(polys),
-            },
-            Op::Clip { evenodd, polys } => Op::Clip {
-                evenodd: *evenodd,
-                polys: warp(polys),
-            },
-            other => other.clone(),
-        })
-        .collect();
+            }),
+            other => ops.push(other.clone()),
+        }
+    }
+    if let Some([x0, y0, x1, y1]) = gloss_spot {
+        let cx = x0 + (x1 - x0) * 0.62;
+        let cy = (y0 + y1) * 0.5 - 0.1;
+        let (rx, ry) = (((x1 - x0) * 0.20).max(1.8), ((y1 - y0) * 0.36).max(0.7));
+        let spot: Vec<[f32; 2]> = (0..12)
+            .map(|i| {
+                let a = i as f32 * std::f32::consts::TAU / 12.0;
+                [cx + a.cos() * rx, cy + a.sin() * ry]
+            })
+            .collect();
+        ops.push(Op::Fill {
+            evenodd: false,
+            paint: Paint::Solid([255.0, 252.0, 248.0, 0.78 * g]),
+            polys: vec![spot],
+        });
+    }
     Shape {
         anchor: shape.anchor,
         ops,
     }
+}
+
+/// Lip colour gradient: a light, reddish linear fill (not the dark mouth interior).
+fn is_lip_tint(stops: &[(f32, [f32; 4])]) -> bool {
+    stops.first().is_some_and(|(_, c)| {
+        let lum = 0.30 * c[0] + 0.59 * c[1] + 0.11 * c[2];
+        lum > 95.0 && c[0] - c[1] > 50.0 && c[0] < 240.0
+    })
 }
 
 /// Soft radial cheek warmth patches layered between `under` and `over` while smiling.
@@ -2072,6 +2155,8 @@ impl RustNukumi {
             sheen_t: -1.0,
             next_sheen_t: 14.0,
             sheen: (0.0, 0.0),
+            smirk_hold: 0.0,
+            linger: 0.0,
             face: NukumiFace::default(),
             pose: NukumiPose::default(),
             rng: 0x9E37_79B9,
@@ -2197,7 +2282,9 @@ impl RustNukumi {
         let (target, depth) = self.mouth_target(lip);
         // Open fast (30 ms), close slower (65 ms), as in Canvasぬくみ.
         let opening = target[0] < self.mouth_w[0];
-        let k = 1.0 - (-DT / if opening { 0.030 } else { 0.065 }).exp();
+        // 余韻: right after a line her lips close unhurriedly instead of snapping shut.
+        let close_tau = if (self.linger > 0.0 || self.was_speaking) && !lip.speaking { 0.17 } else { 0.065 };
+        let k = 1.0 - (-DT / if opening { 0.030 } else { close_tau }).exp();
         for (w, t) in self.mouth_w.iter_mut().zip(target) {
             *w += (t - *w) * k;
         }
@@ -2226,8 +2313,15 @@ impl RustNukumi {
             self.last_mora_start = None;
             self.gaze_to = [0.0, 0.0];
             self.gaze_hold_until = t + 1.1;
+            self.linger = 0.6;
             if lip.mood != NukumiMood::Trouble {
-                self.after_smile = 0.45;
+                if self.rand() < 0.45 {
+                    // A knowing one-sided smile instead of the broad warm one.
+                    self.smirk_hold = 1.6 + 0.8 * self.rand();
+                    self.after_smile = 0.2;
+                } else {
+                    self.after_smile = 0.45;
+                }
             }
             let r = self.rand();
             if r < 0.40 && lip.mood != NukumiMood::Trouble {
@@ -2419,8 +2513,20 @@ impl RustNukumi {
         self.lid_bias += (lid_to - self.lid_bias) * (1.0 - (-DT * 6.0).exp());
         blink = blink.max(b2).max(b3).max(self.lid_bias).clamp(0.0, 1.0);
 
-        // Evening liner (static make-up), moist catchlight that deepens while she holds a look.
+        // Evening liner & rouge (static make-up), moist catchlight that deepens while she holds a look.
         self.face.liner = 0.85;
+        self.face.gloss = 0.8;
+        self.linger = (self.linger - DT).max(0.0);
+        self.smirk_hold = (self.smirk_hold - DT).max(0.0);
+        let smirk_to = if lip.speaking || lip.mood == NukumiMood::Trouble {
+            0.0
+        } else {
+            let hold: f32 = if self.smirk_hold > 0.0 { 0.8 } else { 0.0 };
+            let look = if self.look_back_until > t { 0.4 } else { 0.0 };
+            hold.max(0.7 * self.sultry).max(look)
+        };
+        let kq = 1.0 - (-DT * if smirk_to > self.face.smirk { 2.6 } else { 3.4 }).exp();
+        self.face.smirk += (smirk_to - self.face.smirk) * kq;
         let holding = self.sultry.max(if self.look_back_until > t { 1.0 } else { 0.0 });
         let wet_to = 0.55 + 0.45 * holding;
         self.face.wet += (wet_to - self.face.wet) * (1.0 - (-DT * 1.5).exp());
@@ -3865,6 +3971,158 @@ mod tests {
             let (bx, by) = crate::layout::mc_park();
             rn.draw_key(&mut buf, BOX_X, BOX_Y, "-", 0.0, 0.0);
             rn.draw_ex(&mut buf, bx - 640, by, crate::layout::MC_SCALE, 0.0, 0.0, false, None);
+            let mut out = format!("P6\n{} {}\n255\n", WIDTH, HEIGHT).into_bytes();
+            out.extend_from_slice(&buf);
+            std::fs::write(dir.join(format!("{name}.ppm")), out).unwrap();
+        }
+    }
+
+    #[test]
+    fn smirk_is_one_sided_and_gloss_touches_only_the_lips() {
+        let a = assets().unwrap();
+        let draw = |face: NukumiFace, key: &str| {
+            let mut rn = RustNukumi::new(Arc::clone(&a));
+            rn.label_off = true;
+            rn.set_face(face);
+            let mut buf = vec![0u8; FRAME_BYTES];
+            rn.draw_key(&mut buf, BOX_X, BOX_Y, key, 0.0, 0.0);
+            buf
+        };
+        let base = draw(NukumiFace::default(), "-");
+        let smirk = draw(
+            NukumiFace {
+                smirk: 1.0,
+                ..Default::default()
+            },
+            "-",
+        );
+        // Screen-right corner (x 214..234) moves much more than the left one (186..206).
+        let right = px_diff(&base, &smirk, BOX_X + 214, BOX_Y + 244, BOX_X + 236, BOX_Y + 268);
+        let left = px_diff(&base, &smirk, BOX_X + 184, BOX_Y + 244, BOX_X + 206, BOX_Y + 268);
+        assert!(right > 12 && right > 2 * left, "one-sided smirk (right {right}, left {left})");
+        for key in ["-", "a"] {
+            let plain = draw(NukumiFace::default(), key);
+            let glossy = draw(
+                NukumiFace {
+                    gloss: 1.0,
+                    ..Default::default()
+                },
+                key,
+            );
+            let lips = px_diff(&plain, &glossy, BOX_X + 180, BOX_Y + 240, BOX_X + 240, BOX_Y + 295);
+            assert!(lips > 25, "gloss / rouge visible on '{key}' ({lips} px)");
+            let total = px_diff(&plain, &glossy, 0, 0, WIDTH as i32, HEIGHT as i32);
+            assert_eq!(total, lips, "gloss stays on the lips for '{key}'");
+        }
+    }
+
+    #[test]
+    fn lips_close_unhurriedly_after_a_line_and_smirk_only_between_lines() {
+        let mut rn = RustNukumi::new(assets().unwrap());
+        let spans = vec![MouthSpan {
+            start_ms: 0,
+            end_ms: 2000,
+            shape: "a",
+            depth: 1.0,
+        }];
+        let mut f = 0u64;
+        let mut saw_smirk = false;
+        for line in 0..12 {
+            for i in 0..30u32 {
+                let lip = LipInput {
+                    speaking: true,
+                    level: 0.6,
+                    spans: &spans,
+                    t_ms: Some(i * 33),
+                    mood: NukumiMood::Calm,
+                };
+                let _ = rn.step(f, &lip, BOX_X, BOX_Y);
+                f += 1;
+            }
+            assert!(rn.face().smirk < 0.05, "no smirk while talking: {}", rn.face().smirk);
+            assert!(rn.mouth_w[0] < 0.1, "mouth open mid-line");
+            let idle = LipInput::default();
+            for k in 0..75 {
+                let _ = rn.step(f, &idle, BOX_X, BOX_Y);
+                f += 1;
+                if line == 0 && k == 1 {
+                    assert!(rn.mouth_w[0] < 0.45, "余韻: lips still parted after 66 ms ({})", rn.mouth_w[0]);
+                }
+                if rn.face().smirk > 0.6 {
+                    saw_smirk = true;
+                }
+            }
+            assert!(rn.mouth_w[0] > 0.95, "lips settle closed");
+        }
+        assert!(saw_smirk, "a knowing smirk shows between some lines");
+    }
+
+    /// `RUST_NUKUMI_DUMP=/dir cargo test --release dump_nukumi_mouth_sheet -- --ignored`
+    #[test]
+    #[ignore]
+    fn dump_nukumi_mouth_sheet() {
+        let Some(dir) = std::env::var_os("RUST_NUKUMI_DUMP") else {
+            return;
+        };
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let assets_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/rust_nukumi");
+        let a = load_look(&assets_dir, "itsumo").unwrap_or_else(|| assets().unwrap());
+        let eve = NukumiFace {
+            liner: 0.85,
+            wet: 0.9,
+            shimmer: 0.8,
+            gloss: 0.8,
+            ..Default::default()
+        };
+        let cases: [(&str, &str, f32, NukumiFace); 5] = [
+            ("mouth_0_before", "-", 0.0, NukumiFace::default()),
+            (
+                "mouth_1_warm",
+                "-",
+                0.0,
+                NukumiFace {
+                    smile: 0.6,
+                    ..eve
+                },
+            ),
+            (
+                "mouth_2_smirk",
+                "-",
+                0.0,
+                NukumiFace {
+                    smirk: 0.8,
+                    ..eve
+                },
+            ),
+            (
+                "mouth_3_nagashime_smirk",
+                "-",
+                0.30,
+                NukumiFace {
+                    smirk: 0.7,
+                    gaze: [-2.7, 0.35],
+                    ..eve
+                },
+            ),
+            ("mouth_4_talk_gloss", "a", 0.0, eve),
+        ];
+        for (name, key, blink, face) in cases {
+            let mut rn = RustNukumi::new(Arc::clone(&a));
+            rn.label_off = true;
+            rn.set_face(face);
+            let mut buf = vec![0u8; FRAME_BYTES];
+            for px in buf.chunks_mut(3) {
+                px.copy_from_slice(&[26, 30, 42]);
+            }
+            let (bx, by) = crate::layout::mc_park();
+            rn.draw_key(&mut buf, BOX_X, BOX_Y, key, blink, 0.0);
+            let mut me = RustNukumi::new(Arc::clone(&a));
+            me.label_off = true;
+            me.set_face(face);
+            me.mouth_w = [0.0; MOUTH_KEYS.len()];
+            me.mouth_w[key_index(key)] = 1.0;
+            me.draw_ex(&mut buf, bx - 640, by, crate::layout::MC_SCALE, blink, 0.0, false, None);
             let mut out = format!("P6\n{} {}\n255\n", WIDTH, HEIGHT).into_bytes();
             out.extend_from_slice(&buf);
             std::fs::write(dir.join(format!("{name}.ppm")), out).unwrap();
