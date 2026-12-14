@@ -643,8 +643,22 @@ pub fn duo_with_masks(
     super::phrase_arcs(&mut rows, &sc.events);
     super::clear_vowels(&mut rows, &sc.events);
     super::shared_vowel_filter(&mut rows, &sc.events);
-    let mut y = render(&rows, rows.len() * H);
-    steady_distance(&rows, &mut y);
+    // Keep each seat's KOE1 performance and clock. Roll back per seat
+    // without switching the host, re-scoring, or moving mask boundaries.
+    let off = if seat == Seat::Pc { "pc_summit.off" } else { "mac_summit.off" };
+    let n = rows.len() * H;
+    let summit = if work.join(off).exists() {
+        None
+    } else {
+        super::astra_fit::render(&rows, n).filter(|y| {
+            y.len() == n && y.iter().all(|v| v.is_finite()) && y.iter().any(|v| v.abs() > 1e-5)
+        })
+    };
+    let y = summit.unwrap_or_else(|| {
+        let mut old = render(&rows, n);
+        steady_distance(&rows, &mut old);
+        old
+    });
     let peak = y.iter().map(|z| z.abs()).fold(0f32, f32::max);
     if peak < 1e-6 || !y.iter().all(|z| z.is_finite()) {
         return None;
