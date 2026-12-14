@@ -122,6 +122,12 @@ pub struct Assets {
     base_premul: Vec<u8>,
     base_mip2: Vec<u8>,
     base_spans: Vec<(u16, u16)>,
+    /// Stage rim light (premultiplied RGB add per pixel): amber key from upper-right, rose kicker
+    /// from the left, grown from the silhouette alpha so every baked look gets it for free.
+    rim_add: Vec<u8>,
+    /// Inner-edge mask (0..255) the slow hair sheen travels along, and its bounding rect.
+    sheen_i: Vec<u8>,
+    sheen_rect: (usize, usize, usize, usize),
     eyes: HashMap<String, Shape>,
     mouth: HashMap<String, Shape>,
 }
@@ -418,6 +424,221 @@ fn downsample_mip2_rect(
     }
 }
 
+const RIM_AMBER: [f32; 3] = [255.0, 176.0, 104.0];
+const RIM_ROSE: [f32; 3] = [214.0, 74.0, 108.0];
+const SHEEN_RGB: [f32; 3] = [255.0, 236.0, 208.0];
+/// Sheen only runs over the hair / head outline (above the shoulders).
+const SHEEN_MAX_Y: usize = 380;
+
+/// Silhouette rim light + sheen mask from the composited base alpha (one-off per look).
+fn compute_rim(base: &[u8], w: usize, h: usize) -> (Vec<u8>, Vec<u8>, (usize, usize, usize, usize)) {
+    let alpha = |x: i32, y: i32| -> f32 {
+        if x < 0 || x >= w as i32 || y < 0 {
+            return 0.0;
+        }
+        if y >= h as i32 {
+            return 1.0; // body continues below the hem
+        }
+        base[((y as usize) * w + x as usize) * 4 + 3] as f32 / 255.0
+    };
+    let mut rim = vec![0u8; w * h * 3];
+    let mut sheen = vec![0u8; w * h];
+    let (mut sx0, mut sy0, mut sx1, mut sy1) = (w, h, 0usize, 0usize);
+    // Chamfer (3-4) distance to the nearest see-through pixel; sides/top of the canvas count as
+    // see-through, the hem continues below. Only pixels within ~8 px of the outline do real work.
+    const FAR: u16 = u16::MAX / 2;
+    let mut dist = vec![FAR; w * h];
+    for (i, d) in dist.iter_mut().enumerate() {
+        if base[i * 4 + 3] < 128 {
+            *d = 0;
+        }
+    }
+    let at = |dist: &[u16], x: i32, y: i32| -> u16 {
+        if x < 0 || x >= w as i32 || y < 0 {
+            0
+        } else if y >= h as i32 {
+            FAR
+        } else {
+            dist[(y as usize) * w + x as usize]
+        }
+    };
+    for y in 0..h as i32 {
+        for x in 0..w as i32 {
+            let i = (y as usize) * w + x as usize;
+            if dist[i] == 0 {
+                continue;
+            }
+            let m = (at(&dist, x - 1, y) + 3)
+                .min(at(&dist, x, y - 1) + 3)
+                .min(at(&dist, x - 1, y - 1) + 4)
+                .min(at(&dist, x + 1, y - 1) + 4);
+            dist[i] = dist[i].min(m);
+        }
+    }
+    for y in (0..h as i32).rev() {
+        for x in (0..w as i32).rev() {
+            let i = (y as usize) * w + x as usize;
+            if dist[i] == 0 {
+                continue;
+            }
+            let m = (at(&dist, x + 1, y) + 3)
+                .min(at(&dist, x, y + 1) + 3)
+                .min(at(&dist, x + 1, y + 1) + 4)
+                .min(at(&dist, x - 1, y + 1) + 4);
+            dist[i] = dist[i].min(m);
+        }
+    }
+    for y in 0..h {
+        for x in 0..w {
+            let i = y * w + x;
+            let a0 = base[i * 4 + 3] as f32 / 255.0;
+            if a0 <= 0.02 || dist[i] > 3 * 9 {
+                continue;
+            }
+            let (xf, yf) = (x as f32, y as f32);
+            let ray = |dx: f32, dy: f32, n: usize| -> f32 {
+                let mut best = 0.0f32;
+                for k in 1..=n {
+                    let kf = k as f32;
+                    let open = 1.0
+                        - alpha((xf + dx * kf).round() as i32, (yf + dy * kf).round() as i32);
+                    best = best.max(open * (1.0 - (kf - 1.0) / n as f32));
+                }
+                best
+            };
+            if dist[i] <= 3 * 7 {
+                let amber = ray(0.8, -0.6, 6) * a0;
+                let rose = ray(-0.97, -0.24, 5) * a0 * 0.75;
+                if amber > 0.0 || rose > 0.0 {
+                    for c in 0..3 {
+                        let add = amber * RIM_AMBER[c] * 0.50 + rose * RIM_ROSE[c] * 0.40;
+                        rim[i * 3 + c] = (add * a0).round().clamp(0.0, 255.0) as u8;
+                    }
+                }
+            }
+            if y < SHEEN_MAX_Y {
+                let dpx = dist[i] as f32 / 3.0;
+                let e = (1.0 - (dpx - 1.0) / 8.0).clamp(0.0, 1.0);
+                let v = (e * a0 * 255.0).round().clamp(0.0, 255.0) as u8;
+                if v > 0 {
+                    sheen[i] = v;
+                    sx0 = sx0.min(x);
+                    sy0 = sy0.min(y);
+                    sx1 = sx1.max(x + 1);
+                    sy1 = sy1.max(y + 1);
+                }
+            }
+        }
+    }
+    let rect = if sx0 < sx1 {
+        (sx0 & !1, sy0 & !1, ((sx1 + 1) & !1).min(w), ((sy1 + 1) & !1).min(h))
+    } else {
+        (0, 0, 0, 0)
+    };
+    (rim, sheen, rect)
+}
+
+#[inline(always)]
+fn add_light_px(dst: &mut [u8], add: [f32; 3]) {
+    let a = dst[3] as f32;
+    for c in 0..3 {
+        dst[c] = (dst[c] as f32 + add[c]).min(a).round() as u8;
+    }
+}
+
+fn apply_rim_rect(full: &mut [u8], rim: &[u8], w: usize, x0: usize, y0: usize, x1: usize, y1: usize) {
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let i = y * w + x;
+            let r = &rim[i * 3..i * 3 + 3];
+            if (r[0] | r[1] | r[2]) != 0 {
+                add_light_px(&mut full[i * 4..i * 4 + 4], [r[0] as f32, r[1] as f32, r[2] as f32]);
+            }
+        }
+    }
+}
+
+/// Soft diagonal band of light gliding along the hair outline (`amp` 0..1, `pos` on s = 0.6x + 0.8y).
+#[allow(clippy::too_many_arguments)]
+fn apply_sheen_rect(
+    full: &mut [u8],
+    sheen: &[u8],
+    w: usize,
+    rect: (usize, usize, usize, usize),
+    amp: f32,
+    pos: f32,
+) {
+    let (x0, y0, x1, y1) = rect;
+    let inv_w = 1.0 / 26.0;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let i = y * w + x;
+            let m = sheen[i];
+            if m == 0 {
+                continue;
+            }
+            let d = (0.6 * x as f32 + 0.8 * y as f32 - pos) * inv_w;
+            if d.abs() > 3.0 {
+                continue;
+            }
+            let k = amp * (m as f32 / 255.0) * (-d * d).exp() * 0.55;
+            add_light_px(
+                &mut full[i * 4..i * 4 + 4],
+                [SHEEN_RGB[0] * k, SHEEN_RGB[1] * k, SHEEN_RGB[2] * k],
+            );
+        }
+    }
+}
+
+/// Warm pool of stage light behind her (drawn before the sprite, so it only shows around her).
+/// Elliptical, fades to zero inside her own box, so it never leaves the column.
+#[allow(clippy::too_many_arguments)]
+fn draw_back_glow(buf: &mut [u8], ox_f: f32, oy_f: f32, scale: f32, x_lo: i32, x_hi: i32, y_lo: i32, strength: f32) {
+    if strength <= 0.001 {
+        return;
+    }
+    let cx = ox_f + 210.0 * scale;
+    let cy = oy_f + 262.0 * scale;
+    let rx = 186.0 * scale;
+    let ry = 250.0 * scale;
+    let y0 = ((cy - ry).floor() as i32).max(y_lo).max(0);
+    let y1 = ((cy + ry).ceil() as i32).min(HEIGHT as i32);
+    let col = [255.0f32, 168.0, 112.0];
+    // k[c][i] = (1 - r2)^1.5 * strength * col/255 in 0..256 fixed point, indexed by r2 * 256.
+    let mut lut = [[0u16; 257]; 3];
+    for i in 0..=256usize {
+        let f = (1.0 - i as f32 / 256.0).max(0.0).powf(1.5) * strength;
+        for c in 0..3 {
+            lut[c][i] = (f * col[c] / 255.0 * 256.0).round() as u16;
+        }
+    }
+    let inv_rx = 1.0 / rx;
+    for y in y0..y1 {
+        let ny = (y as f32 + 0.5 - cy) / ry;
+        let ny2 = ny * ny;
+        let half = (1.0 - ny2).max(0.0).sqrt() * rx;
+        if half <= 0.0 {
+            continue;
+        }
+        let xa = ((cx - half).floor() as i32).max(x_lo).max(0);
+        let xb = ((cx + half).ceil() as i32).min(x_hi).min(WIDTH as i32);
+        let row = (y as usize) * WIDTH;
+        for x in xa..xb {
+            let nx = (x as f32 + 0.5 - cx) * inv_rx;
+            let r2 = nx * nx + ny2;
+            if r2 >= 1.0 {
+                continue;
+            }
+            let li = (r2 * 256.0) as usize;
+            let d = (row + x as usize) * 3;
+            for c in 0..3 {
+                let v = buf[d + c] as u32;
+                buf[d + c] = (v + (((255 - v) * lut[c][li] as u32 + 128) >> 8)).min(255) as u8;
+            }
+        }
+    }
+}
+
 fn parse_assets(layers: &str, parts: &str) -> Option<Assets> {
     let (under, over) = parse_layers(layers)?;
     if under.w != over.w || under.h != over.h || under.w < 2 || under.h < 2 {
@@ -436,6 +657,8 @@ fn parse_assets(layers: &str, parts: &str) -> Option<Assets> {
     for (d, s) in base_premul.chunks_exact_mut(4).zip(over_premul.chunks_exact(4)) {
         blend_premul_px(d, s);
     }
+    let (rim_add, sheen_i, sheen_rect) = compute_rim(&base_premul, under.w, under.h);
+    apply_rim_rect(&mut base_premul, &rim_add, under.w, 0, 0, under.w, under.h);
     let (mw, mh) = (under.w / 2, under.h / 2);
     let mut base_mip2 = vec![0u8; mw * mh * 4];
     downsample_mip2_rect(&base_premul, under.w, &mut base_mip2, mw, 0, 0, mw, mh);
@@ -459,6 +682,9 @@ fn parse_assets(layers: &str, parts: &str) -> Option<Assets> {
         base_premul,
         base_mip2,
         base_spans,
+        rim_add,
+        sheen_i,
+        sheen_rect,
         eyes,
         mouth,
     })
@@ -879,7 +1105,7 @@ thread_local! {
     static FACE_SCRATCH: RefCell<FaceScratch> = const { RefCell::new(FaceScratch::new()) };
 }
 
-fn composite_face_into_scratch(sc: &mut FaceScratch, a: &Assets, patches: &[&Patch]) {
+fn composite_face_into_scratch(sc: &mut FaceScratch, a: &Assets, patches: &[&Patch], sheen: (f32, f32)) {
     let (w, h) = (a.under.w, a.under.h);
     if sc.assets_id != a.id || sc.w != w || sc.h != h {
         sc.assets_id = a.id;
@@ -907,6 +1133,14 @@ fn composite_face_into_scratch(sc: &mut FaceScratch, a: &Assets, patches: &[&Pat
             cx1 = cx1.max(px1);
             cy1 = cy1.max(py1);
         }
+    }
+    let sheen_on = sheen.0 > 0.003 && a.sheen_rect.0 < a.sheen_rect.2;
+    if sheen_on {
+        let r = a.sheen_rect;
+        cx0 = cx0.min(r.0);
+        cy0 = cy0.min(r.1);
+        cx1 = cx1.max(r.2);
+        cy1 = cy1.max(r.3);
     }
     let cur = if cx0 < cx1 && cy0 < cy1 {
         (cx0 & !1, cy0 & !1, ((cx1 + 1) & !1).min(w), ((cy1 + 1) & !1).min(h))
@@ -973,6 +1207,10 @@ fn composite_face_into_scratch(sc: &mut FaceScratch, a: &Assets, patches: &[&Pat
             let i = (row + x) * 4;
             blend_premul_px(&mut sc.full[i..i + 4], &a.over_premul[i..i + 4]);
         }
+    }
+    apply_rim_rect(&mut sc.full, &a.rim_add, w, ux0, uy0, ux1, uy1);
+    if sheen_on {
+        apply_sheen_rect(&mut sc.full, &a.sheen_i, w, a.sheen_rect, sheen.0, sheen.1);
     }
     downsample_mip2_rect(
         &sc.full,
@@ -1369,12 +1607,19 @@ pub struct RustNukumi {
     slow_blink_at: f32,
     /// Head follows the eyes late (eyes lead, the neck answers ~0.5 s after).
     gaze_tilt_lag: f32,
+    /// Rare slow light sweep over the hair: progress (-1 = idle), next start, and this frame's (amp, pos).
+    sheen_t: f32,
+    next_sheen_t: f32,
+    sheen: (f32, f32),
     face: NukumiFace,
     pose: NukumiPose,
     rng: u32,
 }
 
 const DT: f32 = 1.0 / 30.0;
+const SHEEN_SECS: f32 = 2.6;
+/// Strength of the warm light pool behind her (screen blend, 0..1 at the centre).
+const BACK_GLOW: f32 = 0.24;
 const LIP_AHEAD_MS: u32 = 45;
 
 fn key_index(k: &str) -> usize {
@@ -1824,6 +2069,9 @@ impl RustNukumi {
             slow_blink_t: -1.0,
             slow_blink_at: -1.0,
             gaze_tilt_lag: 0.0,
+            sheen_t: -1.0,
+            next_sheen_t: 14.0,
+            sheen: (0.0, 0.0),
             face: NukumiFace::default(),
             pose: NukumiPose::default(),
             rng: 0x9E37_79B9,
@@ -2239,6 +2487,26 @@ impl RustNukumi {
             }
         }
 
+        // Rare, unhurried light sweep along the hair outline (2.6 s, every ~22..40 s). No flashes.
+        if self.next_sheen_t > t + 60.0 || self.next_sheen_t + 60.0 < t {
+            self.next_sheen_t = t + 14.0;
+        }
+        if self.sheen_t < 0.0 && t >= self.next_sheen_t {
+            self.sheen_t = 0.0;
+        }
+        self.sheen = (0.0, 0.0);
+        if self.sheen_t >= 0.0 {
+            let p = (self.sheen_t / SHEEN_SECS).clamp(0.0, 1.0);
+            let e = p * p * (3.0 - 2.0 * p);
+            let env = (std::f32::consts::PI * p).sin().powf(1.5);
+            self.sheen = (env, -60.0 + 480.0 * e);
+            self.sheen_t += DT;
+            if self.sheen_t > SHEEN_SECS {
+                self.sheen_t = -1.0;
+                self.next_sheen_t = t + 22.0 + 18.0 * self.rand();
+            }
+        }
+
         if frame_idx % 30 == 0 {
             if let Some(cur) = self.outfit.as_ref() {
                 self.label_off =
@@ -2403,10 +2671,31 @@ impl RustNukumi {
             patches.push(mp);
         }
 
+        // Warm stage light pool behind her, in the same bounds the sprite blit respects.
+        {
+            let (cx0, cx1) = clip.unwrap_or((0, WIDTH as i32));
+            let left_guard = if clip.is_none() && ox >= 843 { 843 } else { 0 };
+            let top_guard = if clip.is_none() && oy == BOX_Y && (scale - 1.0).abs() < 0.02 {
+                BOX_Y - 3
+            } else {
+                0
+            };
+            draw_back_glow(
+                buf,
+                ox as f32 + self.pose.sub_x,
+                oy as f32 + self.pose.sub_y,
+                scale,
+                cx0.max(left_guard),
+                cx1,
+                top_guard,
+                BACK_GLOW,
+            );
+        }
+
         let use_mip2 = scale <= 0.65;
         FACE_SCRATCH.with(|cell| {
             let mut sc = cell.borrow_mut();
-            composite_face_into_scratch(&mut sc, a, &patches);
+            composite_face_into_scratch(&mut sc, a, &patches, self.sheen);
             let (tex, tw, th, ts) = if use_mip2 {
                 (sc.mip2.as_slice(), a.under.w / 2, a.under.h / 2, 0.5)
             } else {
@@ -2443,6 +2732,7 @@ impl RustNukumi {
         me.open = 1.0;
         me.face = self.face;
         me.pose = self.pose;
+        me.sheen = self.sheen;
         me.draw(buf, ox, oy, blink, brow);
     }
 }
@@ -3425,6 +3715,156 @@ mod tests {
             let (bx, by) = crate::layout::mc_park();
             rn.draw_key(&mut buf, BOX_X, BOX_Y, "-", blink, 0.0);
             rn.draw_ex(&mut buf, bx - 640, by, crate::layout::MC_SCALE, blink, 0.0, false, None);
+            let mut out = format!("P6\n{} {}\n255\n", WIDTH, HEIGHT).into_bytes();
+            out.extend_from_slice(&buf);
+            std::fs::write(dir.join(format!("{name}.ppm")), out).unwrap();
+        }
+    }
+
+    #[test]
+    fn rim_light_hugs_the_silhouette_edges_and_leaves_the_interior_alone() {
+        let a = assets().unwrap();
+        let (w, h) = (a.under.w, a.under.h);
+        let rim_at = |x: usize, y: usize| {
+            let i = (y * w + x) * 3;
+            [a.rim_add[i], a.rim_add[i + 1], a.rim_add[i + 2]]
+        };
+        // Deep interior (face centre, chest) receives no rim light.
+        assert_eq!(rim_at(210, 210), [0, 0, 0]);
+        assert_eq!(rim_at(210, 470), [0, 0, 0]);
+        // Rightmost opaque pixel of the head row is lit warm amber (key from the upper right).
+        let y = 200;
+        let xr = (0..w).rev().find(|&x| a.base_premul[(y * w + x) * 4 + 3] > 200).unwrap();
+        let r = rim_at(xr, y);
+        assert!(r[0] > 40 && r[0] > r[2], "warm right rim {r:?} at x={xr}");
+        // Leftmost edge gets the rose kicker.
+        let xl = (0..w).find(|&x| a.base_premul[(y * w + x) * 4 + 3] > 200).unwrap();
+        let l = rim_at(xl, y);
+        assert!(l[0] > 25 && l[2] > l[1], "rose left rim {l:?} at x={xl}");
+        // Premultiplied colour never exceeds alpha (no fringe glow outside her).
+        for px in a.base_premul.chunks_exact(4) {
+            assert!(px[0] <= px[3] && px[1] <= px[3] && px[2] <= px[3]);
+        }
+        let lit = a.rim_add.chunks_exact(3).filter(|c| c[0] > 0).count();
+        assert!(lit > 1500 && lit < w * h / 8, "rim is an outline, not a wash ({lit} px)");
+        assert!(a.sheen_rect.3 <= SHEEN_MAX_Y && a.sheen_rect.0 < a.sheen_rect.2);
+    }
+
+    #[test]
+    fn hair_sheen_is_rare_slow_and_stays_on_the_hair_outline() {
+        let mut rn = RustNukumi::new(assets().unwrap());
+        let idle = LipInput::default();
+        let mut prev = 0.0f32;
+        let mut sweeps = 0;
+        let mut peak = 0.0f32;
+        let mut mid: Option<(f32, f32)> = None;
+        for f in 0..30 * 90u64 {
+            let _ = rn.step(f, &idle, BOX_X, BOX_Y);
+            let amp = rn.sheen.0;
+            assert!((amp - prev).abs() < 0.06, "sheen eases, never flashes ({prev:.3} -> {amp:.3})");
+            if prev <= 0.0 && amp > 0.0 {
+                sweeps += 1;
+            }
+            if amp > peak {
+                peak = amp;
+                mid = Some(rn.sheen);
+            }
+            prev = amp;
+        }
+        assert!((2..=4).contains(&sweeps), "rare sweeps in 90 s: {sweeps}");
+        assert!(peak > 0.9);
+        let a = assets().unwrap();
+        let draw = |sheen: (f32, f32)| {
+            let mut rn = RustNukumi::new(Arc::clone(&a));
+            rn.label_off = true;
+            rn.sheen = sheen;
+            let mut buf = vec![0u8; FRAME_BYTES];
+            rn.draw_key(&mut buf, BOX_X, BOX_Y, "-", 0.0, 0.0);
+            buf
+        };
+        let off = draw((0.0, 0.0));
+        let on = draw(mid.unwrap());
+        let changed = px_diff(&off, &on, BOX_X, BOX_Y, BOX_X + 420, BOX_Y + 570);
+        assert!(changed > 150, "sheen visibly lights the hair edge ({changed} px)");
+        assert_eq!(
+            px_diff(&off, &on, 0, BOX_Y + SHEEN_MAX_Y as i32 + 2, WIDTH as i32, HEIGHT as i32),
+            0,
+            "sheen stays above the shoulders"
+        );
+        // After a sweep the scratch is fully restored.
+        let again = draw((0.0, 0.0));
+        assert_eq!(px_diff(&off, &again, 0, 0, WIDTH as i32, HEIGHT as i32), 0);
+    }
+
+    #[test]
+    fn back_glow_lights_around_her_but_never_leaves_her_box() {
+        let a = assets().unwrap();
+        let mut rn = RustNukumi::new(Arc::clone(&a));
+        rn.label_off = true;
+        let bg = [26u8, 30, 42];
+        let mut buf = vec![0u8; FRAME_BYTES];
+        for px in buf.chunks_mut(3) {
+            px.copy_from_slice(&bg);
+        }
+        rn.draw_key(&mut buf, BOX_X, BOX_Y, "-", 0.0, 0.0);
+        let at = |x: i32, y: i32| {
+            let d = ((y as usize) * WIDTH + x as usize) * 3;
+            [buf[d], buf[d + 1], buf[d + 2]]
+        };
+        // Beside her head (transparent sprite area) the backdrop is warmed.
+        let y = BOX_Y + 230;
+        let xr = (0..420i32)
+            .rev()
+            .find(|&x| a.base_premul[((230 * 420 + x) * 4 + 3) as usize] > 0)
+            .unwrap();
+        let p = at(BOX_X + xr + 14, y);
+        assert!(p[0] > bg[0] + 6 && p[0] > p[2].saturating_sub(10), "warm glow {p:?}");
+        // Nothing outside her 420x570 box (column guard, top guard) changes.
+        for (x, y) in [(842, 400), (BOX_X - 1, 300), (BOX_X + 421, 400), (1100, BOX_Y - 4)] {
+            if (0..WIDTH as i32).contains(&x) {
+                assert_eq!(at(x, y), bg, "outside box at ({x},{y})");
+            }
+        }
+    }
+
+    /// `RUST_NUKUMI_DUMP=/dir cargo test --release dump_nukumi_light_sheet -- --ignored`
+    #[test]
+    #[ignore]
+    fn dump_nukumi_light_sheet() {
+        let Some(dir) = std::env::var_os("RUST_NUKUMI_DUMP") else {
+            return;
+        };
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let assets_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/rust_nukumi");
+        let face = NukumiFace {
+            liner: 0.85,
+            wet: 1.0,
+            shimmer: 0.8,
+            ..Default::default()
+        };
+        let cases: [(&str, &str, (f32, f32)); 5] = [
+            ("light_1_itsumo", "itsumo", (0.0, 0.0)),
+            ("light_2_sheen_a", "itsumo", (1.0, 150.0)),
+            ("light_3_sheen_b", "itsumo", (0.9, 300.0)),
+            ("light_4_gingham", "gingham", (0.0, 0.0)),
+            ("light_5_look7", "", (0.0, 0.0)),
+        ];
+        let keys: Vec<&str> = crate::nukumi_outfit::looks().iter().map(|l| l.key).collect();
+        for (name, key, sheen) in cases {
+            let key = if key.is_empty() { keys.get(7).copied().unwrap_or("itsumo") } else { key };
+            let a = load_look(&assets_dir, key).unwrap_or_else(|| assets().unwrap());
+            let mut rn = RustNukumi::new(a);
+            rn.label_off = true;
+            rn.set_face(face);
+            rn.sheen = sheen;
+            let mut buf = vec![0u8; FRAME_BYTES];
+            for px in buf.chunks_mut(3) {
+                px.copy_from_slice(&[26, 30, 42]);
+            }
+            let (bx, by) = crate::layout::mc_park();
+            rn.draw_key(&mut buf, BOX_X, BOX_Y, "-", 0.0, 0.0);
+            rn.draw_ex(&mut buf, bx - 640, by, crate::layout::MC_SCALE, 0.0, 0.0, false, None);
             let mut out = format!("P6\n{} {}\n255\n", WIDTH, HEIGHT).into_bytes();
             out.extend_from_slice(&buf);
             std::fs::write(dir.join(format!("{name}.ppm")), out).unwrap();
