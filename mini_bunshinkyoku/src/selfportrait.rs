@@ -1113,10 +1113,14 @@ impl Panel {
         let mut head_lines: usize = 0;
         if self.text_mode {
             let (head_ja, head_en) = self.header_pair();
-            if !head_ja.is_empty() {
-                head_lines = crate::nukumi_outfit::wrap_ui_text(&head_ja, HEAD_MAX_W, 4).len().max(1);
-                let en_y = 2 + head_lines as i32 * 20 + 2;
-                head_bottom = if !head_en.is_empty() { en_y + 20 } else { en_y };
+            let ja_n = if head_ja.is_empty() { 0 } else { crate::nukumi_outfit::wrap_ui_text(&head_ja, HEAD_MAX_W, 4).len().max(1) };
+            let en_n = if head_en.is_empty() { 0 } else { crate::nukumi_outfit::wrap_ui_text(&head_en, HEAD_MAX_W, 4).len().max(1) };
+            head_lines = ja_n + en_n;
+            if ja_n > 0 {
+                let en_y = 2 + ja_n as i32 * 20 + 2;
+                head_bottom = en_y + en_n as i32 * 20 + 2;
+            } else if en_n > 0 {
+                head_bottom = 8 + en_n as i32 * 20 + 2;
             }
         }
         fill(&mut self.img, 0, 0, PANEL_W, head_bottom.max(ART_Y0 - 1), SIDE);
@@ -1129,10 +1133,14 @@ impl Panel {
                 );
                 if !head_en.is_empty() {
                     let en_y = 2 + drawn.max(1) as i32 * 20 + 2;
-                    crate::nukumi_outfit::draw_ui_text(&mut self.img, PANEL_W, PANEL_H, 10, en_y, &head_en, hc, None);
+                    crate::nukumi_outfit::draw_ui_text_wrap(
+                        &mut self.img, PANEL_W, PANEL_H, 10, en_y, &head_en, hc, HEAD_MAX_W, 20, 4,
+                    );
                 }
-            } else {
-                crate::nukumi_outfit::draw_ui_text(&mut self.img, PANEL_W, PANEL_H, 10, 8, &head_en, hc, None);
+            } else if !head_en.is_empty() {
+                crate::nukumi_outfit::draw_ui_text_wrap(
+                    &mut self.img, PANEL_W, PANEL_H, 10, 8, &head_en, hc, HEAD_MAX_W, 20, 4,
+                );
             }
         }
         let code_y0 = if head_lines > 1 {
@@ -2299,15 +2307,20 @@ impl Panel {
         } else {
             0
         };
+        let en_lines = if !slot.label_en.is_empty() {
+            crate::nukumi_outfit::wrap_ui_text(&slot.label_en, w - 16, 4).len().max(1)
+        } else {
+            0
+        };
         let en_y = if ja_lines > 0 { 6 + ja_lines as i32 * 18 + 2 } else { 24 };
-        let cap_h = (if !slot.label_en.is_empty() { en_y + 18 } else { en_y + 4 }).max(44);
+        let cap_h = (en_y + en_lines as i32 * 18 + 4).max(44);
         card_fill(&mut img, w, h, 2, 2, w - 4, cap_h, [12, 14, 22]);
         let col = who.name_colour();
         if !slot.label_ja.is_empty() {
             crate::nukumi_outfit::draw_ui_text_wrap(&mut img, w, h, 8, 6, &slot.label_ja, col, w - 16, 18, 4);
         }
         if !slot.label_en.is_empty() {
-            crate::nukumi_outfit::draw_ui_text(&mut img, w, h, 8, en_y, &slot.label_en, col, None);
+            crate::nukumi_outfit::draw_ui_text_wrap(&mut img, w, h, 8, en_y, &slot.label_en, col, w - 16, 18, 4);
         }
         let art_y = cap_h + 4;
         let art_h = h - art_y - 4;
@@ -2338,14 +2351,17 @@ impl Panel {
         card_fill(&mut img, w, h, 2, 2, w - 4, h - 4, [12, 14, 20]);
         let col = [226, 232, 240];
         let mut en_y = 24;
+        let mut body_y = 50;
         if !self.caption_ja.is_empty() {
             let drawn = crate::nukumi_outfit::draw_ui_text_wrap(&mut img, w, h, 8, 6, &self.caption_ja, col, w - 16, 18, 4);
             en_y = 6 + drawn.max(1) as i32 * 18 + 2;
+            body_y = body_y.max(en_y + 6);
         }
         if !self.caption_en.is_empty() {
-            crate::nukumi_outfit::draw_ui_text(&mut img, w, h, 8, en_y, &self.caption_en, col, None);
+            let en_drawn = crate::nukumi_outfit::draw_ui_text_wrap(&mut img, w, h, 8, en_y, &self.caption_en, col, w - 16, 18, 4);
+            body_y = body_y.max(en_y + en_drawn.max(1) as i32 * 18 + 6);
         }
-        let mut y = 50;
+        let mut y = body_y;
         for (line, kind) in self.term_lines.iter().rev().take(((h - 56) / 20) as usize).collect::<Vec<_>>().into_iter().rev() {
             let c = term_colour(*kind);
             // T-46: coop rows come from models; clip by pixel width so a wide line never spills out of the card.
@@ -2552,10 +2568,13 @@ impl Panel {
                     &mut img, PANEL_W, PANEL_H, 10, 4, &ja, hc, HEAD_MAX_W, 20, 4,
                 );
                 en_y = 4 + drawn.max(1) as i32 * 20 + 2;
-                extra_head_bottom = if en.is_empty() { en_y + 2 } else { en_y + 18 };
+                extra_head_bottom = en_y + 2;
             }
             if !en.is_empty() {
-                crate::nukumi_outfit::draw_ui_text(&mut img, PANEL_W, PANEL_H, 10, en_y, &en, hc, None);
+                let en_drawn = crate::nukumi_outfit::draw_ui_text_wrap(
+                    &mut img, PANEL_W, PANEL_H, 10, en_y, &en, hc, HEAD_MAX_W, 20, 4,
+                );
+                extra_head_bottom = extra_head_bottom.max(en_y + en_drawn.max(1) as i32 * 20 + 2);
             }
         }
         let top = self.code_top().max(extra_head_bottom);

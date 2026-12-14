@@ -2823,15 +2823,25 @@ fn draw_coop_topic(buf: &mut [u8]) {
     let (ja, en) = coop_topic_lines(&c);
     let x0 = crate::layout::CENTRE_X0;
     let max_w = crate::layout::CENTRE_W - 16;
-    let line_h = 22;
+    let ja_line_h = 22;
+    let en_line_h = 20;
     let ja_lines = crate::nukumi_outfit::wrap_ui_text(&ja, max_w, 4).len().max(1) as i32;
-    let en_y = COOP_TOPIC_Y + 2 + ja_lines * line_h + 2;
-    let plate_h = COOP_TOPIC_H.max((en_y - COOP_TOPIC_Y) + 24);
+    let en_lines = if en.is_empty() {
+        0
+    } else {
+        crate::nukumi_outfit::wrap_ui_text(&en, max_w, 4).len().max(1) as i32
+    };
+    let en_y = COOP_TOPIC_Y + 2 + ja_lines * ja_line_h + 2;
+    let plate_h = COOP_TOPIC_H.max((en_y - COOP_TOPIC_Y) + en_lines * en_line_h + 6);
     fill_rect(buf, x0, COOP_TOPIC_Y, crate::layout::CENTRE_W, plate_h, [12, 16, 28], 220);
     crate::nukumi_outfit::draw_ui_text_wrap(
-        buf, WIDTH as i32, HEIGHT as i32, x0 + 8, COOP_TOPIC_Y + 2, &ja, [237, 242, 247], max_w, line_h, 4,
+        buf, WIDTH as i32, HEIGHT as i32, x0 + 8, COOP_TOPIC_Y + 2, &ja, [237, 242, 247], max_w, ja_line_h, 4,
     );
-    crate::nukumi_outfit::draw_ui_text_fit(buf, WIDTH as i32, HEIGHT as i32, x0 + 8, en_y, &en, [148, 163, 184], max_w);
+    if !en.is_empty() {
+        crate::nukumi_outfit::draw_ui_text_wrap(
+            buf, WIDTH as i32, HEIGHT as i32, x0 + 8, en_y, &en, [148, 163, 184], max_w, en_line_h, 4,
+        );
+    }
 }
 
 /// Top of the right-column telemetry strip (cumulative tokens + SwitchBot live wattage), under the JST clock.
