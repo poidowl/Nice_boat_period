@@ -164,6 +164,10 @@ pub struct ManzaiLine {
     pub facts: Vec<f64>,
     /// UNIX timestamp (seconds) when `facts` were measured (`facts_ts`).
     pub facts_ts: u64,
+    /// Optional turn-taking entry gap in ms (`< 0` = kuigimi acoustic overlap, `> 0` = deadpan ma).
+    pub gap_ms: Option<i32>,
+    /// Optional comedic escalation / tendon speed multiplier (`1.0` = base, independent of `voice_rate`).
+    pub tendon_rate: Option<f64>,
 }
 
 impl ManzaiLine {
@@ -354,7 +358,67 @@ pub fn parse_line(body: &str) -> Option<ManzaiLine> {
         } else {
             0
         },
+        gap_ms: if kind == LineKind::Llm {
+            json_f64(body, "gap_ms")
+                .filter(|v| v.is_finite())
+                .map(|v| (v.round() as i32).clamp(-220, 1200))
+        } else {
+            None
+        },
+        tendon_rate: if kind == LineKind::Llm {
+            json_f64(body, "tendon_rate")
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .map(|v| v.clamp(0.86, 1.32))
+        } else {
+            None
+        },
     })
+}
+
+/// Infer human-grade Osaka Manzai turn-taking gap (`ms`) between consecutive `Mac` / `PC` turns:
+/// - Negative values (`-130 ms`..`-45 ms`) bite *kuigimi* into the partner's trailing vowel decay.
+/// - Positive values (`+380 ms`..`+540 ms`) hold a deadpan comedic *ma* silence before delivery.
+pub fn infer_manzai_entry_gap_ms(speaker: &str, text: &str, explicit_gap_ms: Option<i32>) -> i32 {
+    if let Some(g) = explicit_gap_ms {
+        return g.clamp(-220, 1200);
+    }
+    if !matches!(speaker, "Mac" | "PC") {
+        return 0;
+    }
+    let disp = text.split_once('｜').map(|(d, _)| d).unwrap_or(text).trim();
+    if disp.is_empty() {
+        return 0;
+    }
+    if disp.starts_with("……") || disp.starts_with("…") || disp.starts_with("...") {
+        return 480;
+    }
+    const TAME_OPENERS: &[&str] = &[
+        "あかんわ", "しゃあない", "かなわん", "つかれた", "だめだこりゃ", "とほほ",
+    ];
+    if TAME_OPENERS.iter().any(|p| disp.starts_with(p)) {
+        return 340;
+    }
+    const KUIGIMI_TSUKKOMI: &[&str] = &[
+        "なにいう", "何言う", "何いう", "なんでや", "何でや", "ちゃう", "ちがう", "違う",
+        "いや待", "いや、待", "ちょっと待", "待て待て", "やかまし", "うそつけ", "嘘つけ",
+        "どないや", "あほ", "アホ", "おこるで", "怒るで", "しらんがな", "知らんがな",
+        "なるかい", "あるかい", "お前が", "あんたが", "誰が", "だれが", "どこが",
+    ];
+    if KUIGIMI_TSUKKOMI.iter().any(|p| disp.starts_with(p) || disp.contains(p)) {
+        return -130;
+    }
+    const NORI_PICKUP: &[&str] = &[
+        "そうそう", "せやせや", "せやな", "ええやん", "なるほど", "たしかに", "って、",
+    ];
+    if NORI_PICKUP.iter().any(|p| disp.starts_with(p)) {
+        return -80;
+    }
+    let char_len = disp.chars().count();
+    if speaker == "Mac" && char_len <= 18 && (disp.ends_with('！') || disp.ends_with('!')) {
+        return -105;
+    }
+    // Standard brisk Shabekuri Manzai tempo (eliminates walkie-talkie dead air).
+    -45
 }
 
 /// Spool reader, ack writer, shelf hold and kill switches for the air loop.

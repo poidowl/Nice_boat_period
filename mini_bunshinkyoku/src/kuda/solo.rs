@@ -76,13 +76,52 @@ enum Seat {
 enum ManzaiAct {
     Neutral,
     TsukkomiCut,
+    NoriTsukkomi(usize),
     EarnestAppeal,
     BoyakiSigh,
     Tatamikake,
     VcinemaDosu,
 }
 
-fn classify_manzai_act(units: &[DecodedMora], seat: Seat, num_clauses: usize, is_q: bool) -> ManzaiAct {
+fn find_nori_pivot(units: &[DecodedMora], clauses: &[(usize, usize)]) -> Option<usize> {
+    if clauses.len() < 2 {
+        return None;
+    }
+    let clause_kata = |&(a, b): &(usize, usize)| -> String {
+        units[a..b].iter().map(|u| u.raw.as_str()).collect()
+    };
+    let head = clause_kata(&clauses[0]);
+    const NORI_HEADS: &[&str] = &[
+        "ソウソウ", "ソーソー", "ソヤソヤ", "セヤセヤ", "セヤナ", "エエヤン", "エーヤン",
+        "ナルホド", "タシカニ", "イイネ", "イーネ", "ワカルワ",
+    ];
+    if !NORI_HEADS.iter().any(|h| head.starts_with(h) || head.contains(h)) {
+        return None;
+    }
+    const PIVOT_STARTS: &[&str] = &[
+        "ッテ", "イヤ", "チャウ", "チガウ", "マテ", "チョットマテ", "ナンデ", "ドナイ",
+        "アホ", "ウソツケ", "ナルカイ", "アルカイ", "ダレガ",
+    ];
+    const PIVOT_TAILS: &[&str] = &[
+        "ナルカイ", "アルカイ", "センカイ", "ヤメエ", "ヤメー", "ナンデヤネン", "ナニイウトンネン",
+        "チャウガナ", "チガウガナ", "アホカ", "ウソツケ",
+    ];
+    for (ci, sp) in clauses.iter().enumerate().skip(1) {
+        let ck = clause_kata(sp);
+        if PIVOT_STARTS.iter().any(|p| ck.starts_with(p))
+            || PIVOT_TAILS.iter().any(|p| ck.contains(p))
+        {
+            return Some(ci);
+        }
+    }
+    None
+}
+
+fn classify_manzai_act(units: &[DecodedMora], clauses: &[(usize, usize)], seat: Seat, is_q: bool) -> ManzaiAct {
+    let num_clauses = clauses.len();
+    if let Some(piv) = find_nori_pivot(units, clauses) {
+        return ManzaiAct::NoriTsukkomi(piv);
+    }
     let mut kata = String::new();
     for u in units {
         if u.kind != Pau {
@@ -103,7 +142,7 @@ fn classify_manzai_act(units: &[DecodedMora], seat: Seat, num_clauses: usize, is
     const BOYAKI: &[&str] = &[
         "シャアナイ", "アカンワ", "カナワン", "ツカレタ", "ボロボロ", "トホホ", "ダメダコリャ",
     ];
-    if num_clauses == 1 && BOYAKI.iter().any(|p| kata.contains(p)) && !is_q {
+    if num_clauses <= 3 && BOYAKI.iter().any(|p| kata.contains(p)) && !is_q {
         return ManzaiAct::BoyakiSigh;
     }
     const EARNEST: &[&str] = &[
@@ -163,7 +202,7 @@ fn score(text: &str, seat: Seat, speed: f64) -> Option<Score> {
     }
     let trimmed_q = text.trim_end().ends_with(['?', '？']);
     let clauses = clause_spans_decoded(&units);
-    let act = classify_manzai_act(&units, seat, clauses.len(), trimmed_q);
+    let act = classify_manzai_act(&units, &clauses, seat, trimmed_q);
     let mut clause_meta = vec![(0usize, 1usize, 0usize); units.len()];
     for (ci, &(s, e)) in clauses.iter().enumerate() {
         let len = e - s;
@@ -178,6 +217,7 @@ fn score(text: &str, seat: Seat, speed: f64) -> Option<Score> {
     // VcinemaDosu / EarnestAppeal take a dramatic setup breath (70-80 ms).
     let lead_ticks = match act {
         ManzaiAct::TsukkomiCut => 2,
+        ManzaiAct::NoriTsukkomi(_) => 3,
         ManzaiAct::VcinemaDosu => 8,
         ManzaiAct::EarnestAppeal | ManzaiAct::BoyakiSigh => 7,
         _ => 5,
@@ -193,6 +233,9 @@ fn score(text: &str, seat: Seat, speed: f64) -> Option<Score> {
     for (i, m) in units.iter().enumerate() {
         if m.kind == Pau {
             let pause_ticks = match (seat, act) {
+                (_, ManzaiAct::NoriTsukkomi(piv)) if clause_idx_seen + 1 == piv => 25,
+                (_, ManzaiAct::NoriTsukkomi(piv)) if clause_idx_seen >= piv => 10,
+                (_, ManzaiAct::BoyakiSigh) => if seat == Seat::Mac { 21 } else { 24 },
                 (_, ManzaiAct::VcinemaDosu) => 21,
                 (Seat::Mac, ManzaiAct::Tatamikake) => {
                     if clause_idx_seen >= 1 { 11 } else { 14 }
@@ -255,8 +298,14 @@ fn score(text: &str, seat: Seat, speed: f64) -> Option<Score> {
             && unvoiced(m.c)
             && next.is_some_and(|n| n.kind == Cv && unvoiced(n.c));
         let nc = dur(ticks(m.c));
+        let after_q = i > 0 && units[i - 1].kind == Q;
+        let emphatic_q = m.kind == Q
+            && (matches!(act, ManzaiAct::TsukkomiCut | ManzaiAct::VcinemaDosu)
+                || matches!(act, ManzaiAct::NoriTsukkomi(piv) if c_idx >= piv)
+                || matches!(prior_raw, "メ" | "ム" | "ゴ" | "ゼ" | "マ" | "イ" | "バ" | "ッ"));
         let base_nv = if m.kind == Q {
-            if seat == Seat::Mac { 7 } else { 9 }
+            let q_base = if seat == Seat::Mac { 7 } else { 9 };
+            if emphatic_q { q_base + 2 } else { q_base }
         } else if devoiced {
             5
         } else if m.kind == N {
@@ -321,7 +370,17 @@ fn score(text: &str, seat: Seat, speed: f64) -> Option<Score> {
                 }
             }
         };
-        let nv = dur(base_nv);
+        let scaled_nv = match act {
+            ManzaiAct::NoriTsukkomi(piv) if m.kind != Q => {
+                if c_idx < piv {
+                    base_nv + 1
+                } else {
+                    (base_nv * 5 / 6).max(5)
+                }
+            }
+            _ => base_nv,
+        };
+        let nv = dur(scaled_nv);
         let start = sc.f0_fr.len();
         let place = next.and_then(|n| eff_place(n.c, n.v, n.pal));
         sc.events.push(MoraEvent {
@@ -374,7 +433,8 @@ fn score(text: &str, seat: Seat, speed: f64) -> Option<Score> {
         let hz = 286. * 2f64.powf(semis / 12.);
         for j in 0..nc + nv {
             let u = (j as f64 + 0.5) / (nc + nv) as f64;
-            let lung = (1. - (spent - nc - nv + j) as f64 / 900.).max(0.58);
+            let lung_base = (1. - (spent - nc - nv + j) as f64 / 900.).max(0.58);
+            let lung = if after_q && j < nc + 3 { (lung_base * 1.10).min(1.0) } else { lung_base };
             let (voice, fric, burst) = if j < nc {
                 let phase = (j as f64 + 0.5) / nc as f64;
                 let voiced = match m.c {
@@ -390,9 +450,10 @@ fn score(text: &str, seat: Seat, speed: f64) -> Option<Score> {
                     C::Ts | C::Ch if phase > 0.35 => 0.86,
                     _ => 0.,
                 };
+                let burst_amp = if after_q { 0.59 } else { 0.45 };
                 let burst =
                     if matches!(m.c, C::P | C::K | C::T | C::B | C::D | C::G | C::Ts | C::Ch) {
-                        0.45 * (-0.5 * ((nc as f64 - j as f64 - 1.7) / 0.72).powi(2)).exp()
+                        burst_amp * (-0.5 * ((nc as f64 - j as f64 - 1.7) / 0.72).powi(2)).exp()
                     } else {
                         0.
                     };
@@ -415,6 +476,15 @@ fn score(text: &str, seat: Seat, speed: f64) -> Option<Score> {
                         *rd = (*rd - 0.22).max(1.12);
                         *ch = (*ch - 0.022).max(0.045);
                     }
+                    ManzaiAct::NoriTsukkomi(piv) => {
+                        if c_idx < piv {
+                            *rd = (*rd + 0.15).min(1.98);
+                            *ch = (*ch + 0.015).min(0.13);
+                        } else {
+                            *rd = (*rd - 0.25).max(1.10);
+                            *ch = (*ch - 0.024).max(0.042);
+                        }
+                    }
                     ManzaiAct::VcinemaDosu => {
                         *rd = (*rd - 0.18).max(1.16);
                         *ch = (*ch - 0.015).max(0.05);
@@ -430,7 +500,7 @@ fn score(text: &str, seat: Seat, speed: f64) -> Option<Score> {
         pos += 1;
     }
     let trail_ticks = match act {
-        ManzaiAct::TsukkomiCut => 7,
+        ManzaiAct::TsukkomiCut | ManzaiAct::NoriTsukkomi(_) => 6,
         ManzaiAct::BoyakiSigh | ManzaiAct::VcinemaDosu => 13,
         ManzaiAct::EarnestAppeal => 12,
         _ => 10,
@@ -1162,8 +1232,23 @@ fn build_yasukiyo_semis(sc: &Score, seat: Seat, is_question: bool, total_frames:
         let spans = split_kansai_bunsetsu(clause);
         let prev_short = ci > 0 && (clauses[ci - 1].1 - clauses[ci - 1].0) <= 3;
 
-        // Utterance-level phrasing: Mac punches retort clauses and drops into boyaki on closing clauses.
-        let clause_shift = match seat {
+        let ck_first: String = clause.iter().map(|e| e.raw.as_str()).collect();
+        let is_nori_head = ci == 0
+            && ["ソウソウ", "ソーソー", "セヤセヤ", "セヤナ", "エエヤン", "エーヤン", "ナルホド", "タシカニ"]
+                .iter()
+                .any(|h| ck_first.starts_with(h) || ck_first.contains(h));
+        let is_pivot_snap = ci > 0
+            && (["ッテ", "イヤ", "チャウ", "チガウ", "マテ", "ナンデ", "ドナイ", "アホ", "ナルカイ", "アルカイ"]
+                .iter()
+                .any(|p| ck_first.starts_with(p) || ck_first.contains(p)));
+
+        // Utterance-level phrasing: Mac punches retort clauses, snaps up on Nori-Tsukkomi pivots, and drops on boyaki.
+        let clause_shift = if is_pivot_snap {
+            0.85
+        } else if is_nori_head && num_clauses >= 2 {
+            -0.30
+        } else {
+            match seat {
             Seat::Mac => {
                 if ci == 0 {
                     0.15
@@ -1182,6 +1267,7 @@ fn build_yasukiyo_semis(sc: &Score, seat: Seat, is_question: bool, total_frames:
                     -0.24 * (ci as f64).min(2.5)
                 }
             }
+        }
         };
 
         let mut downstep = 0.0f64;
@@ -2072,7 +2158,17 @@ mod tests {
                 .any(|k| (12.0 * (hz(&rl[k]) / hz(&rl_before[k])).log2()).abs() > 1.5);
             assert!(moved_first_half, "{who}: first half before auto-breath must be inflected");
 
-            // All 4 V-cinema BEEP_WORDS mask cleanly ("おとしまえ", "しのぎ", "かちこみ", "すじをとおす")
+            // Intra-utterance Nori-Tsukkomi pivot: warm agreement -> >=220ms freeze -> rapid high-bite snap!
+        let sc_nori = score("そうそう、それもええやん、って、なるかい！", Seat::Mac, 1.0).unwrap();
+        let mut r_nori = rows(&sc_nori, Seat::Mac, 1.0, 1.0).unwrap();
+        let opts_nori = crate::kuda::KudaOptions::default();
+        inflect(&sc_nori, &mut r_nori, "そうそう、それもええやん、って、なるかい！", &opts_nori).unwrap();
+        // Find the pivot gap before "ッ" / "テ"
+        let piv_idx = sc_nori.events.iter().position(|e| e.is_phrase_start && (e.raw == "ッ" || e.raw == "テ")).unwrap();
+        let gap_sec = sc_nori.events[piv_idx].a - sc_nori.events[piv_idx - 1].e;
+        assert!(gap_sec >= 0.22, "Nori-Tsukkomi pivot must insert >=220ms double-take freeze, got {gap_sec:.3}s");
+
+        // All 4 V-cinema BEEP_WORDS mask cleanly ("おとしまえ", "しのぎ", "かちこみ", "すじをとおす")
             for (line, mask) in [
                 ("ほんまに、きょうわ、かちこみかけたろか！", "かちこみ"),
                 ("わしらの、しのぎを、なめんなよ！", "しのぎ"),

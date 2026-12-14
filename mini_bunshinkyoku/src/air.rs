@@ -141,6 +141,177 @@ pub struct Utterance {
     pub script_id: String,
     /// Sample index at which the panda appears (Chinese line + gong); None = no panda.
     pub fx_panda_sample: Option<usize>,
+    /// Comedic turn-taking entry offset in ms (`< 0` = kuigimi acoustic overlap onto previous
+    /// partner's decay tail; `> 0` = deliberate deadpan `ma` pre-delay; `0` = standard).
+    pub entry_gap_ms: i32,
+}
+
+/// First sample index of audible speech onset (minus 8 ms consonant pre-roll).
+pub fn voiced_start_sample(samples: &[i16]) -> usize {
+    let pre = (SAMPLE_RATE as usize * 8) / 1000;
+    samples
+        .iter()
+        .position(|s| s.unsigned_abs() > 220)
+        .map(|idx| idx.saturating_sub(pre))
+        .unwrap_or(0)
+}
+
+/// Last sample index of audible speech decay (plus 14 ms natural room release).
+pub fn voiced_end_sample(samples: &[i16]) -> usize {
+    let post = (SAMPLE_RATE as usize * 14) / 1000;
+    samples
+        .iter()
+        .rposition(|s| s.unsigned_abs() > 220)
+        .map(|idx| (idx + 1 + post).min(samples.len()))
+        .unwrap_or(samples.len())
+}
+
+/// Soft-knee saturating mixer for simultaneous two-comedian crossover (`kuigimi` & `aizuchi`).
+#[inline]
+pub fn soft_mix_i16(primary: i16, under: i16) -> i16 {
+    let x = primary as i32 + under as i32;
+    const KNEE: i32 = 26_000;
+    if x > KNEE {
+        let over = (x - KNEE) as f64;
+        (KNEE + (6_767.0 * (1.0 - (-over / 6_767.0).exp())).round() as i32).min(32_767) as i16
+    } else if x < -KNEE {
+        let over = (-x - KNEE) as f64;
+        (-(KNEE + (6_767.0 * (1.0 - (-over / 6_767.0).exp())).round() as i32)).max(-32_767) as i16
+    } else {
+        x as i16
+    }
+}
+
+/// Shape Speaker A's overlapped tail with a smooth 35 ms `-3.5 dB` ducking curve and 12 ms end fade
+/// so Speaker B's kuigimi Tsukkomi consonant cuts cleanly to the front while both voices coexist.
+pub fn build_ducked_overlap_tail(tail: &[i16]) -> VecDeque<i16> {
+    let n = tail.len();
+    let duck_len = ((SAMPLE_RATE as usize * 35) / 1000).min(n.max(1));
+    let fade_len = ((SAMPLE_RATE as usize * 12) / 1000).min(n.max(1));
+    let mut out = VecDeque::with_capacity(n);
+    for (i, &s) in tail.iter().enumerate() {
+        let duck = if i < duck_len {
+            let u = i as f64 / duck_len as f64;
+            let w = u * u * (3.0 - 2.0 * u);
+            1.0 - 0.33 * w
+        } else {
+            0.67
+        };
+        let end_fade = if i + fade_len >= n {
+            let rem = (n - i) as f64 / fade_len as f64;
+            rem * rem * (3.0 - 2.0 * rem)
+        } else {
+            1.0
+        };
+        out.push_back((s as f64 * duck * end_fade).round() as i16);
+    }
+    out
+}
+
+/// Injects a quiet (`-9.5 dB`) partner micro-backchannel (`相槌`: "おん", "ほう", "はい") into the
+/// first natural mid-sentence comma breath pocket (`>= 180 ms` low-energy valley) of a long
+/// (`>= 2.8 s`) setup utterance. Returns the injection sample index when mixed.
+pub fn inject_partner_aizuchi(samples: &mut [i16], backchannel: &[i16]) -> Option<usize> {
+    let sr = SAMPLE_RATE as usize;
+    if samples.len() < (sr * 28) / 10 || backchannel.is_empty() {
+        return None;
+    }
+    let bc_s = voiced_start_sample(backchannel);
+    let bc_e = voiced_end_sample(backchannel);
+    if bc_e <= bc_s {
+        return None;
+    }
+    let bc = &backchannel[bc_s..bc_e];
+    if bc.len() > (sr * 42) / 100 {
+        return None;
+    }
+    let min_valley = (sr * 18) / 100; // 180 ms comma breath pocket
+    let search_lo = samples.len() / 5;
+    let search_hi = (samples.len() * 3) / 4;
+    let mut run = 0usize;
+    let mut pocket_start = None;
+    for (idx, &s) in samples[search_lo..search_hi].iter().enumerate() {
+        if s.unsigned_abs() < 240 {
+            run += 1;
+            if run >= min_valley {
+                pocket_start = Some(search_lo + idx + 1 - run);
+                break;
+            }
+        } else {
+            run = 0;
+        }
+    }
+    let start = pocket_start? + (sr * 3) / 100; // 30 ms after speaker pauses for breath
+    if start + bc.len() >= samples.len() {
+        return None;
+    }
+    let fade = ((sr * 10) / 1000).min(bc.len() / 2).max(1);
+    for (k, &b) in bc.iter().enumerate() {
+        let env = if k < fade {
+            k as f64 / fade as f64
+        } else if k + fade >= bc.len() {
+            (bc.len() - 1 - k) as f64 / fade as f64
+        } else {
+            1.0
+        };
+        let atten = (b as f64 * 0.33 * env).round() as i16;
+        samples[start + k] = soft_mix_i16(samples[start + k], atten);
+    }
+    Some(start)
+}
+
+/// Offline / test companion to `AirEngine`'s live duo crossover timeline: renders a sequence of
+/// `(speaker, state, pcm, entry_gap_ms)` turns into a single continuous 24 kHz mono16 stream and
+/// returns `(mixed_pcm, turn_start_end_samples)`.
+pub fn mix_duo_timeline(turns: &[(&str, AirState, &[i16], i32)]) -> (Vec<i16>, Vec<(usize, usize)>) {
+    let sr = SAMPLE_RATE as usize;
+    let mut out: Vec<i16> = Vec::new();
+    let mut spans: Vec<(usize, usize)> = Vec::with_capacity(turns.len());
+    for (idx, &(spk, state, pcm, gap_ms)) in turns.iter().enumerate() {
+        if idx == 0 {
+            out.extend_from_slice(pcm);
+            spans.push((0, out.len()));
+            continue;
+        }
+        let (prev_spk, prev_state, prev_pcm, _) = turns[idx - 1];
+        let can_overlap = state == AirState::Live
+            && prev_state == AirState::Live
+            && matches!(spk, "Mac" | "PC")
+            && matches!(prev_spk, "Mac" | "PC")
+            && spk != prev_spk;
+        if can_overlap && gap_ms < 0 {
+            let v_end_prev = voiced_end_sample(prev_pcm);
+            let prev_trail_trim = prev_pcm.len().saturating_sub(v_end_prev);
+            let cur_lead_trim = voiced_start_sample(pcm);
+            let overlap = ((-gap_ms as usize) * sr / 1000).min((sr * 220) / 1000);
+            let total_rewind = (prev_trail_trim + overlap).min(out.len() * 2 / 3);
+            let cut_idx = out.len().saturating_sub(total_rewind);
+            let tail_end_idx = out.len().saturating_sub(prev_trail_trim);
+            let ducked = if tail_end_idx > cut_idx {
+                build_ducked_overlap_tail(&out[cut_idx..tail_end_idx])
+            } else {
+                VecDeque::new()
+            };
+            out.truncate(cut_idx);
+            let body = &pcm[cur_lead_trim..];
+            let start_pos = out.len();
+            for (k, &s) in body.iter().enumerate() {
+                let under = ducked.get(k).copied().unwrap_or(0);
+                out.push(soft_mix_i16(s, under));
+            }
+            for k in body.len()..ducked.len() {
+                out.push(ducked[k]);
+            }
+            spans.push((start_pos, out.len()));
+        } else {
+            let pos_ms = if gap_ms > 0 { gap_ms as usize } else { 35 };
+            out.extend(std::iter::repeat(0i16).take(pos_ms * sr / 1000));
+            let start_pos = out.len();
+            out.extend_from_slice(pcm);
+            spans.push((start_pos, out.len()));
+        }
+    }
+    (out, spans)
 }
 
 impl Utterance {
@@ -229,6 +400,8 @@ fn tee_dual_output_spec(
 struct ActiveClip {
     utt: Utterance,
     sample_cursor: usize,
+    voiced_end: usize,
+    pre_wait_samples: usize,
     pad_left: u32,
 }
 
@@ -238,6 +411,7 @@ struct SharedQueue {
     nice_boat_since: Option<Instant>,
     queue: VecDeque<Utterance>,
     current: Option<ActiveClip>,
+    overlap_tail: VecDeque<i16>,
     aired_events: VecDeque<(u64, u64, f32)>,
     last_motion_pct: f32,
     stop_stream: bool,
@@ -448,6 +622,7 @@ impl AirEngine {
             nice_boat_since: None,
             queue: VecDeque::new(),
             current: None,
+            overlap_tail: VecDeque::new(),
             aired_events: VecDeque::new(),
             last_motion_pct: 0.0,
             stop_stream: false,
@@ -481,6 +656,7 @@ impl AirEngine {
                             true,
                         )
                     } else if st.mode == AirState::NiceBoat {
+                        st.overlap_tail.clear();
                         pcm_chunk.fill(0);
                         (
                             AirState::NiceBoat,
@@ -492,6 +668,46 @@ impl AirEngine {
                             false,
                         )
                     } else {
+                        // Check if queued partner comedian has a negative `entry_gap_ms` (kuigimi cut-in!)
+                        let should_crossover = match (&st.current, st.queue.front()) {
+                            (Some(cur), Some(nxt)) => {
+                                cur.pre_wait_samples == 0
+                                    && cur.utt.state == AirState::Live
+                                    && nxt.state == AirState::Live
+                                    && cur.utt.fx_panda_sample.is_none()
+                                    && nxt.fx_panda_sample.is_none()
+                                    && matches!(cur.utt.speaker.as_str(), "Mac" | "PC")
+                                    && matches!(nxt.speaker.as_str(), "Mac" | "PC")
+                                    && cur.utt.speaker != nxt.speaker
+                                    && nxt.entry_gap_ms < 0
+                                    && {
+                                        let ov = ((-nxt.entry_gap_ms as usize) * SAMPLE_RATE as usize / 1000)
+                                            .min((SAMPLE_RATE as usize * 220) / 1000);
+                                        let cut_pt = cur
+                                            .voiced_end
+                                            .saturating_sub(ov)
+                                            .max(cur.utt.samples.len() / 3);
+                                        cur.sample_cursor >= cut_pt
+                                    }
+                            }
+                            _ => false,
+                        };
+                        if should_crossover {
+                            if let Some(prev_clip) = st.current.take() {
+                                if prev_clip.sample_cursor < prev_clip.voiced_end {
+                                    let ducked = build_ducked_overlap_tail(
+                                        &prev_clip.utt.samples[prev_clip.sample_cursor..prev_clip.voiced_end],
+                                    );
+                                    for (idx, val) in ducked.into_iter().enumerate() {
+                                        if idx < st.overlap_tail.len() {
+                                            st.overlap_tail[idx] = soft_mix_i16(st.overlap_tail[idx], val);
+                                        } else {
+                                            st.overlap_tail.push_back(val);
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         if st.current.is_none() {
                             if let Some(next_utt) = st.queue.pop_front() {
                                 let ts_ms = SystemTime::now()
@@ -505,52 +721,90 @@ impl AirEngine {
                                 }
                                 starting_script = next_utt.script_id.clone();
                                 let pad = next_utt.post_pad_frames;
+                                let v_end = voiced_end_sample(&next_utt.samples);
+                                let lead_cursor = if should_crossover {
+                                    voiced_start_sample(&next_utt.samples)
+                                } else {
+                                    0
+                                };
+                                let pre_wait = if !should_crossover && next_utt.entry_gap_ms > 0 {
+                                    (next_utt.entry_gap_ms as usize * SAMPLE_RATE as usize) / 1000
+                                } else {
+                                    0
+                                };
                                 st.current = Some(ActiveClip {
                                     utt: next_utt,
-                                    sample_cursor: 0,
+                                    sample_cursor: lead_cursor,
+                                    voiced_end: v_end,
+                                    pre_wait_samples: pre_wait,
                                     pad_left: pad,
                                 });
                             }
                         }
-                        if let Some(active) = st.current.as_mut() {
+                        if st.current.is_some() {
                             pcm_chunk.fill(0);
-                            let frame_cursor = active.sample_cursor;
-                            if active.sample_cursor < active.utt.samples.len() {
-                                let end = (active.sample_cursor + SAMPLES_PER_FRAME)
-                                    .min(active.utt.samples.len());
-                                let n = end - active.sample_cursor;
-                                pcm_chunk[..n].copy_from_slice(
-                                    &active.utt.samples[active.sample_cursor..end],
+                            let (frame_cursor, out_tup, done) = {
+                                let active = st.current.as_mut().unwrap();
+                                let mut filled = 0usize;
+                                if active.pre_wait_samples > 0 {
+                                    let wait_n = active.pre_wait_samples.min(SAMPLES_PER_FRAME);
+                                    active.pre_wait_samples -= wait_n;
+                                    filled = wait_n;
+                                }
+                                let fc = active.sample_cursor;
+                                if filled < SAMPLES_PER_FRAME && active.sample_cursor < active.utt.samples.len() {
+                                    let room = SAMPLES_PER_FRAME - filled;
+                                    let end = (active.sample_cursor + room).min(active.utt.samples.len());
+                                    let n = end - active.sample_cursor;
+                                    pcm_chunk[filled..filled + n]
+                                        .copy_from_slice(&active.utt.samples[active.sample_cursor..end]);
+                                    active.sample_cursor = end;
+                                    panda_now = active.utt.panda_cue_in(fc, end);
+                                } else if filled == 0 && active.pad_left > 0 {
+                                    active.pad_left -= 1;
+                                }
+                                let primary_mouth = chunk_mouth_open(&pcm_chunk);
+                                if fc < active.utt.samples.len() && active.pre_wait_samples == 0 {
+                                    let t_ms = (fc as u64 * 1000 / SAMPLE_RATE as u64) as u32;
+                                    voice_now = active.utt.voice_track.at(fc);
+                                    lip_now = Some((Arc::clone(&active.utt.mouth), t_ms));
+                                    en_now = active.utt.en_overlay_at(fc);
+                                }
+                                let tup = (
+                                    active.utt.state,
+                                    active.utt.speaker.clone(),
+                                    primary_mouth,
+                                    active.utt.cue.clone(),
+                                    active.utt.overlay_at(fc),
+                                    active.utt.brain.clone(),
+                                    false,
                                 );
-                                active.sample_cursor = end;
-                                panda_now = active.utt.panda_cue_in(frame_cursor, end);
-                            } else if active.pad_left > 0 {
-                                active.pad_left -= 1;
+                                let finished = active.pre_wait_samples == 0
+                                    && active.sample_cursor >= active.utt.samples.len()
+                                    && active.pad_left == 0;
+                                (fc, tup, finished)
+                            };
+                            let _ = frame_cursor;
+                            for slot in pcm_chunk.iter_mut() {
+                                if let Some(under) = st.overlap_tail.pop_front() {
+                                    *slot = soft_mix_i16(*slot, under);
+                                } else {
+                                    break;
+                                }
                             }
-                            let m = chunk_mouth_open(&pcm_chunk);
-                            if frame_cursor < active.utt.samples.len() {
-                                let t_ms = (frame_cursor as u64 * 1000 / SAMPLE_RATE as u64) as u32;
-                                voice_now = active.utt.voice_track.at(frame_cursor);
-                                lip_now = Some((Arc::clone(&active.utt.mouth), t_ms));
-                                en_now = active.utt.en_overlay_at(frame_cursor);
-                            }
-                            let out_tup = (
-                                active.utt.state,
-                                active.utt.speaker.clone(),
-                                m,
-                                active.utt.cue.clone(),
-                                active.utt.overlay_at(frame_cursor),
-                                active.utt.brain.clone(),
-                                false,
-                            );
-                            if active.sample_cursor >= active.utt.samples.len()
-                                && active.pad_left == 0
-                            {
+                            if done {
                                 st.current = None;
                             }
                             out_tup
                         } else {
                             pcm_chunk.fill(0);
+                            for slot in pcm_chunk.iter_mut() {
+                                if let Some(under) = st.overlap_tail.pop_front() {
+                                    *slot = under;
+                                } else {
+                                    break;
+                                }
+                            }
                             (
                                 AirState::Live,
                                 String::from("ぬくみ"),
@@ -865,11 +1119,60 @@ mod tests {
             fx_panda_sample: None,
             mouth: Arc::new(Vec::new()),
             script_id: String::new(),
+            entry_gap_ms: 0,
         };
         assert!(utt.overlay_at(0).is_none());
         assert_eq!(utt.overlay_at(2_000).unwrap().rgb[0], 1);
         assert_eq!(utt.overlay_at(4_999).unwrap().rgb[0], 1);
         assert_eq!(utt.overlay_at(9_999).unwrap().rgb[0], 2);
+    }
+
+    #[test]
+    fn duo_kuigimi_overlap_mixes_two_voices_and_preserves_beep_isolation() {
+        // Two 1-second active clips (18,000 active samples + 2,400 trailing zeros)
+        let mut a = vec![6_000i16; 18_000];
+        a.extend(std::iter::repeat(0i16).take(2_400));
+        let mut b = vec![0i16; 1_200];
+        b.extend(std::iter::repeat(8_000i16).take(16_000));
+
+        let (seq_pcm, _) = mix_duo_timeline(&[
+            ("PC", AirState::Live, &a, 0),
+            ("Mac", AirState::Live, &b, 35),
+        ]);
+        let (ov_pcm, spans) = mix_duo_timeline(&[
+            ("PC", AirState::Live, &a, 0),
+            ("Mac", AirState::Live, &b, -130),
+        ]);
+        // Kuigimi overlap must shorten total timeline by > 3,500 samples (trims silent pads + 130ms voice overlap)
+        assert!(
+            ov_pcm.len() + 3_500 < seq_pcm.len(),
+            "kuigimi must tighten timeline: ov={} vs seq={}",
+            ov_pcm.len(),
+            seq_pcm.len()
+        );
+        // At Mac's entry `spans[1].0`, both Mac (8000) and ducked PC (~4000-6000) coexist -> > 11,000!
+        let entry_val = ov_pcm[spans[1].0 + 300];
+        assert!(
+            entry_val > 11_000,
+            "both voices must coexist acoustically during kuigimi crossover, got {entry_val}"
+        );
+        // Beep lines must NEVER overlap even if negative gap_ms is passed
+        let (beep_pcm, _) = mix_duo_timeline(&[
+            ("PC", AirState::Live, &a, 0),
+            ("Mac", AirState::Beep, &b, -130),
+        ]);
+        assert!(beep_pcm.len() > a.len() + b.len());
+
+        // Long 3.2s setup with 240ms comma valley gets quiet partner aizuchi injected cleanly
+        let mut long_setup = vec![5_000i16; 24_000 * 32 / 10];
+        for s in &mut long_setup[24_000..24_000 + 6_000] {
+            *s = 0;
+        }
+        let backchannel = vec![9_000i16; 3_600]; // 150 ms "おん"
+        let pos = inject_partner_aizuchi(&mut long_setup, &backchannel);
+        assert!(pos.is_some(), "must find mid-utterance comma breath pocket");
+        let p0 = pos.unwrap();
+        assert!(long_setup[p0 + 500] > 2_000 && long_setup[p0 + 500] < 4_000);
     }
 
     #[test]
@@ -889,6 +1192,7 @@ mod tests {
             fx_panda_sample: None,
             mouth: Arc::new(Vec::new()),
             script_id: String::new(),
+            entry_gap_ms: 0,
         };
         assert_eq!(utt.overlay_at(123).unwrap().rgb[0], 7);
     }

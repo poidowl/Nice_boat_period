@@ -50,6 +50,7 @@ from pathlib import Path
 
 import coop_arena as ca
 import coop_code as cc
+import manzai_mastery as mm
 import coop_layers as cl
 import coop_memory as cm
 import coop_split as cs
@@ -909,6 +910,10 @@ def live_studio_sync_en(work, *, quark_insight: str = "") -> str:
     ]
     if d["goal"]:
         lines.append(f"- Visual Goal: {short(d['goal'], 135)}")
+    if d.get("full_code") and mm.mastery_on(work):
+        anchors = mm.extract_code_anchors(d["full_code"], max_items=5)
+        if anchors:
+            lines.append("- Concrete Code Tokens on Screen: " + ", ".join(anchors) + " (anchor any joke or metaphor to a concrete token!)")
     if d["recent_diffs"]:
         lines.append("- Latest Code Diffs: " + " | ".join(d["recent_diffs"]))
     if d["browser_health"]:

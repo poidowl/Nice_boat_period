@@ -1,4 +1,4 @@
-//! TTS-LABO Carbon Summit v4.2 (Manzai Frontier Edition):
+//! TTS-LABO Carbon Summit v4.3 (Human-Comedian Throat Edition):
 //! MC otona_midnight, duo yasukiyo_stage (KOE1, 48 kHz -> 24 kHz half-band).
 //! - Zero 42 Hz FM Bessel sidebands (eliminates mid/high carrier muffling on fast tsukkomi)
 //! - Cepstral minimum-phase vocal tract + dynamic LF glottal closure skew + KOE1 H1..H8 phase
@@ -397,6 +397,7 @@ fn crystal(env: &[Env], vg: &[f64; 28], ag: &[f64; 12], mc: bool) -> Vec<f32> {
     let mut bp = ag.map(Band::new);
     let mut rng = 0x51a7c319u32;
     let (mut p, mut gate, mut lp, mut dc, mut pink) = (0., 0., 0., 0., 0.);
+    let (mut growl_phase, mut sigh_phase, mut sub_sign) = (0.0f64, 0.0f64, 1.0f64);
     let mut y = Vec::with_capacity(env.len() * HOP);
     let mut prev = amps(&env[0]);
     let low = 1. - (-TAU * 11500. / SR).exp();
@@ -426,7 +427,17 @@ fn crystal(env: &[Env], vg: &[f64; 28], ag: &[f64; 12], mc: bool) -> Vec<f32> {
                 / SR;
             if p > PI {
                 p -= TAU;
+                sub_sign = -sub_sign;
             }
+            growl_phase += TAU * 63.5 / SR;
+            if growl_phase > TAU {
+                growl_phase -= TAU;
+            }
+            sigh_phase += TAU * 4.6 / SR;
+            if sigh_phase > TAU {
+                sigh_phase -= TAU;
+            }
+            let eff_now = if mc { 0.0 } else { blend(e.effort, next.effort) };
 
             let mut v = 0.;
             if gate > 1e-4 {
@@ -443,6 +454,20 @@ fn crystal(env: &[Env], vg: &[f64; 28], ag: &[f64; 12], mc: bool) -> Vec<f32> {
                     let next_ch = ch * cp - sh * sp;
                     sh = sh * cp + ch * sp;
                     ch = next_ch;
+                }
+                if !mc {
+                    // Kansai stage growl (63.5 Hz aryepiglottic flutter + F0/2 period alternation)
+                    // on maximum-effort Tsukkomi shouts and menacing low-chest V-cinema dosu attacks.
+                    let high_bite = ((eff_now - 0.68) * 2.1).max(0.0);
+                    let low_dosu = if f_now < 192.0 {
+                        ((eff_now - 0.36) * 1.35).max(0.0)
+                    } else {
+                        0.0
+                    };
+                    let growl = high_bite.max(low_dosu).clamp(0.0, 0.30);
+                    if growl > 1e-4 {
+                        v *= 1.0 + 0.40 * growl * growl_phase.sin() + 0.15 * growl * sub_sign;
+                    }
                 }
             }
 
@@ -464,7 +489,12 @@ fn crystal(env: &[Env], vg: &[f64; 28], ag: &[f64; 12], mc: bool) -> Vec<f32> {
             // u_open = 0 at glottal closure (p = 0), 1 at peak glottal opening (p = +/-PI).
             // RMS power over (-PI, PI] is ~1.00, conserving loudness while silencing closed-phase hiss.
             let u_open = 0.5 * (1.0 - p.cos());
-            let open_jet = 0.15 + 1.56 * (u_open * u_open.sqrt());
+            let sigh_pulse = if !mc && eff_now < -0.38 {
+                1.0 + ((-eff_now - 0.38) * 1.45).clamp(0.0, 0.28) * sigh_phase.sin()
+            } else {
+                1.0
+            };
+            let open_jet = (0.15 + 1.56 * (u_open * u_open.sqrt())) * sigh_pulse;
             let air_gated = air * ((1.0 - gate) + gate * open_jet);
 
             let delta = low * (v * gate * 2.2 + air_gated - lp);

@@ -79,6 +79,7 @@ import autonomy_client as ac  # noqa: E402
 import manzai_coop as cp  # noqa: E402
 import manzai_comments as cm  # noqa: E402
 import manzai_guard as guard  # noqa: E402
+import manzai_mastery as mm  # noqa: E402
 import llm_io_trace as iot  # noqa: E402
 import manzai_mc as mc  # noqa: E402
 import mc_brain as mcb  # noqa: E402
@@ -241,7 +242,7 @@ def resolve_en_beep(mapped: str, en: str) -> str:
     return ""
 
 
-def ja_system_for(k: str, beep: str | None = None) -> str:
+def ja_system_for(k: str, beep: str | None = None, beat_hint: str = "") -> str:
     """グァンに渡す関西弁訳の system。ピー音の言葉を使わせる指示もここに足す（英語の生成文には入れない）。"""
     if k == "mc":
         return (
@@ -258,6 +259,8 @@ def ja_system_for(k: str, beep: str | None = None) -> str:
         sys_p += (" For PC: sound like an earnest, wide-eyed, polite old-school Osaka comic—"
                   "sincere, hardworking, and politely earnest even when scolded "
                   "(e.g. 小さなことからコツコツと, 一生懸命やってんねん, ほんまに, 〜ですやん, 〜やねん, あんたねえ).")
+    if beat_hint:
+        sys_p += beat_hint
     if beep:
         sys_p += beep_nudge_text(beep) + beep_enword_nudge(beep)
     return sys_p
@@ -706,7 +709,7 @@ class Brain:
 
 
     def translate_ja(self, text: str, k: str, prev: str | None = None, beep: str | None = None,
-                     timeout: float = 6.0) -> str:
+                     timeout: float = 6.0, *, beat_hint: str = "") -> str:
         """英語の1行をこってこての関西弁1行にする（推論オフ・短い出力・ストリームなし）。
         使えない返事や通信の失敗は空文字（その行は流さない）。ピー音の語に当たる英語は last_en_beep に残す。"""
         self.last_en_beep = ""
@@ -720,7 +723,7 @@ class Brain:
         body = {
             "model": self.model,
             "messages": [
-                {"role": "system", "content": ja_system_for(k, beep)},
+                {"role": "system", "content": ja_system_for(k, beep, beat_hint)},
                 {"role": "user", "content": user},
             ],
             "max_tokens": ja_toks,
@@ -742,6 +745,8 @@ class Brain:
         except (urllib.error.URLError, OSError, ValueError, KeyError, IndexError, TypeError):
             return ""
         ja, mapped = split_enword(strip_think(raw))
+        if mm.mastery_on(self.work):
+            ja = mm.trim_self_explanation(ja)
         ja = guard.clean_line(ja)
         if ja and beep:
             self.last_en_beep = resolve_en_beep(mapped, text)
@@ -776,8 +781,10 @@ class Spool:
         obj = {"seq": seq, "round": rnd, "speaker": speaker, "text": text, "kind": kind,
                "brain": brain, "topic": topic, "role": role}
         for kk, v in (extra or {}).items():
-            if kk in ("voice_rate", "voice_hz_scale", "voice_breath_scale", "tok_s", "ttft_ms") and isinstance(v, (int, float)):
+            if kk in ("voice_rate", "voice_hz_scale", "voice_breath_scale", "tendon_rate", "tok_s", "ttft_ms") and isinstance(v, (int, float)) and not isinstance(v, bool):
                 obj[kk] = v
+            elif kk == "gap_ms" and isinstance(v, int) and not isinstance(v, bool):
+                obj[kk] = max(-220, min(1200, int(v)))
             elif kk in ("zh_start", "zh_end") and isinstance(v, (int, float)) and not isinstance(v, bool):
                 obj[kk] = round(min(1.0, max(0.0, float(v))), 4)
             elif kk in ("model", "spec", "machine", "en", "en_beep") and isinstance(v, str) and v:
@@ -1212,7 +1219,12 @@ class Show:
         self._topic_gen_next_ms = 0
         self.last_seq: list[int] = []
         self.round_stats: dict = {}
-        self.beep_last: str | None = None  # 直近に狙わせたピー音の言葉（連続で同じ言葉にしない）
+        self.beep_last: str | None = None
+        self._active_beat: mm.BeatPlan | None = None
+        self._round_turn_idx: int = 0
+        self._round_total_turns: int = 8
+        self._round_nori_used: bool = False
+        self._round_start_lines: int = 0  # 直近に狙わせたピー音の言葉（連続で同じ言葉にしない）
         self.inflight: dict[int, tuple[str, str | None, str]] = {}
         # seq -> (書いた時刻 monotonic, 書いたラウンド)。迷子の待ち時間を切る用。
         self.seq_meta: dict[int, tuple[float, int]] = {}
@@ -1946,14 +1958,14 @@ class Show:
             return False
         return not getattr(self.a, "no_en", False) and not (self.work / "manzai_en.off").exists()
 
-    def _ja_pack(self, text: str, k: str, prev: str | None, beep: str | None) -> tuple[str, str]:
+    def _ja_pack(self, text: str, k: str, prev: str | None, beep: str | None, extra_ja_hint: str = "") -> tuple[str, str]:
         """関西弁と、ピー音に当たる英語の印（無ければ空）を返す。専用翻訳脳（--ja-url）があれば最優先し、
         なければ自分のセリフは自分で訳し、不可・失敗時だけ相方へフォールバック。
         Quark 150M 等の英語トークナイザ専用小型モデルは日本語翻訳できないため、最初から相方（Mac）で訳す。"""
         ja_b = getattr(self, "ja_brain", None)
         if ja_b is not None:
             t0 = time.monotonic()
-            ja = ja_b.translate_ja(text, k, prev, beep, self.a.en_timeout)
+            ja = ja_b.translate_ja(text, k, prev, beep, self.a.en_timeout, beat_hint=self._ja_beat_hint(extra_ja_hint))
             mapped = getattr(ja_b, "last_en_beep", "") or ""
             if ja:
                 if beep and not mapped:
@@ -1979,18 +1991,24 @@ class Show:
         fallback_k = OTHER[primary_k]
         brain = self.brains[primary_k]
         t0 = time.monotonic()
-        ja = brain.translate_ja(text, k, prev, beep, self.a.en_timeout)
+        ja = brain.translate_ja(text, k, prev, beep, self.a.en_timeout, beat_hint=self._ja_beat_hint(extra_ja_hint))
         mapped = getattr(brain, "last_en_beep", "") or ""
         if not ja and can_ja(fallback_k):
             brain = self.brains[fallback_k]
             t0 = time.monotonic()
-            ja = brain.translate_ja(text, k, prev, beep, self.a.en_timeout)
+            ja = brain.translate_ja(text, k, prev, beep, self.a.en_timeout, beat_hint=self._ja_beat_hint(extra_ja_hint))
             mapped = getattr(brain, "last_en_beep", "") or ""
         if beep and ja and not mapped:
             self.log("en_beep_unmap", en=text, ja=ja, machine=brain.label)
         self.log("ja", ms=int((time.monotonic() - t0) * 1000), ok=bool(ja), en=text, ja=ja,
                  en_beep=mapped, machine=brain.label)
         return ja, mapped
+
+    def _ja_beat_hint(self, extra_ja_hint: str = "") -> str:
+        if not mm.mastery_on(self.work) or not self.edgy_on():
+            return ""
+        base = self._active_beat.ja_translator_note if self._active_beat is not None else ""
+        return (base + extra_ja_hint) if (base or extra_ja_hint) else ""
 
     def ja_for(self, text: str, k: str, prev: str | None, beep: str | None) -> str:
         """グァン（Mac の 8090）で英語をこってこての関西弁に訳す。Mac が落ちていれば PC が代役。失敗・遅すぎは空（その行は流さない）。"""
@@ -2087,6 +2105,9 @@ class Show:
                 "while PC (Quark) has a tiny 150M brain yet holds a 256K-token memory of the entire stream AND reads your full live code! "
                 "When PC calls out a specific visual detail, shader quirk, or old episode fumble, fire back directly about that exact detail!\n"
             )
+        if self._active_beat is not None and self.edgy_on() and mm.mastery_on(self.work):
+            if self._active_beat.en_director_note:
+                about += self._active_beat.en_director_note + "\n"
         user = (
             (extra + "\n\n" if extra else "")
             + ident + "\n"
@@ -2352,7 +2373,8 @@ class Show:
                             break
                         raise
                     last_raw_r = cr
-                    cand_en = guard.clean_en(cr["text"], max_chars=140)
+                    raw_en = mm.trim_en_self_explanation(cr["text"]) if mm.mastery_on(self.work) else cr["text"]
+                    cand_en = guard.clean_en(raw_en, max_chars=140)
                     if cand_en and cand_en not in recent_en and not (self.en_lines and cand_en == self.en_lines[-1][1]):
                         if not any(cand_en == prev_c for _, prev_c in valid_cands):
                             valid_cands.append((cr, cand_en))
@@ -2406,7 +2428,8 @@ class Show:
         """訳した関西弁を見張りに通す。通れば (text, None)、ダメなら (None, why)。英字だけなら消して再判定。"""
         recent = [t for _, t in self.lines]
         prev_other = next((t for kk, t in reversed(self.lines) if kk != k), None)
-        text = guard.clean_line(ja or "", self.a.max_chars)
+        cleaned_in = mm.trim_self_explanation(ja or "") if mm.mastery_on(self.work) else (ja or "")
+        text = guard.clean_line(cleaned_in, self.a.max_chars)
         if not text:
             return None, "ja_empty"
         why = guard.reject_reason(text, recent, prev_other, who=k, allow_mix=self.lang_mix_on())
@@ -2419,6 +2442,9 @@ class Show:
             if why2 is None:
                 return fixed, None
             return None, why
+        if not why and mm.mastery_on(self.work):
+            same_sp = [t for kk, t in self.lines if kk == k]
+            why = mm.ending_cliche_reason(text, same_sp)
         if why:
             return None, why
         return text, None
@@ -2530,7 +2556,11 @@ class Show:
             self.log("reject", who=k, why=why or "ja_empty", text=ja_box.get("ja", ""), attempt=0, stage="ja")
             if direct_ja:
                 return False
-            again, en_beep = self._ja_pack(r["en"], k, prev_en, r.get("beep"))
+            retry_hint = (
+                " Avoid repeating the same sentence-ending phrase you just used twice; vary your Osaka ending!"
+                if why == "cliche_ending" else ""
+            )
+            again, en_beep = self._ja_pack(r["en"], k, prev_en, r.get("beep"), extra_ja_hint=retry_hint)
             text, why = self._accept_ja(k, again)
             if text is None:
                 self.log("reject", who=k, why=why or "ja_empty", text=again, attempt=1, stage="ja")
@@ -2572,6 +2602,13 @@ class Show:
             spool_extra["emotion"] = str(r["emotion"]).strip()[:32]
         if r.get("sfx_cue") and str(r["sfx_cue"]).strip().lower() != "none":
             spool_extra["sfx_cue"] = str(r["sfx_cue"]).strip().lower()[:24]
+        if self._active_beat is not None and mm.mastery_on(self.work):
+            bp = self._active_beat
+            spool_extra["gap_ms"] = mm.refine_ja_timing_gap(SPEAKER[k], r["text"], bp.gap_ms)
+            if abs(bp.tendon_rate - 1.0) >= 0.02:
+                spool_extra["tendon_rate"] = round(bp.tendon_rate, 3)
+            if bp.nori_tsukkomi:
+                self._round_nori_used = True
         seq = self.spool.write(self.round, SPEAKER[k], r["text"], "llm", credit, topic, k, spool_extra)
         self.seq_meta[seq] = (time.monotonic(), self.round)
         self.last_seq.append(seq)
@@ -2929,6 +2966,33 @@ class Show:
             out.append(self._roulette_pool.popleft())
         return out
 
+    def _begin_round_beats(self, total_turns: int) -> None:
+        self._round_turn_idx = 0
+        self._round_total_turns = max(1, int(total_turns or 8))
+        self._round_nori_used = False
+        self._round_start_lines = len(self.lines)
+        self._active_beat = None
+
+    def _activate_turn_beat(self, turn_idx: int, role: str | None, topic: str) -> None:
+        if not role or not mm.mastery_on(self.work):
+            self._active_beat = None
+            return
+        anchors: list[str] = []
+        if role in ("drawer", "watcher") and cp.coop_on(self.work):
+            full_code = (cp.live_studio_digest(self.work) or {}).get("full_code") or ""
+            if full_code:
+                anchors = mm.extract_code_anchors(full_code, max_items=3)
+        round_ja = [t for _, t in self.lines[self._round_start_lines:]]
+        self._active_beat = mm.plan_beat(
+            turn_idx,
+            self._round_total_turns,
+            role,
+            lines_ja=round_ja,
+            topic=topic,
+            code_anchors=anchors,
+            nori_already_used=self._round_nori_used,
+        )
+
     def lc_turn(self, i: int, boke: str, tsk: str) -> tuple[str, str]:
         """実況のターン: 描いている側が偶数番、見ている相方が奇数番。PC 専念コーディング中は Mac 単独しゃべくり。"""
         if (cp.coop_on(self.work) and cp.active_coder(self.work) == "robo"
@@ -2997,6 +3061,7 @@ class Show:
             extra = solo_ctx
         start = len(self.lines)
         n = self.a.lines_per_round
+        self._begin_round_beats(n)
         i = 0
         redo: list[tuple[str, str]] = []
         redo_budget = self.a.drop_retries * n
@@ -3010,11 +3075,18 @@ class Show:
             if redo:
                 # 落とされた行は、そのときの絵に合わせて作り直す（役は同じ）
                 k, role = redo.pop(0)
+                beat_idx = max(0, i - 1)
             else:
+                beat_idx = i
                 k, role = self.lc_turn(i, boke, tsk)
                 i += 1
             topic = self.board.label_ja()
-            if not self.air_llm(k, role, topic, extra):
+            self._activate_turn_beat(beat_idx, role, topic)
+            try:
+                aired_ok = self.air_llm(k, role, topic, extra)
+            finally:
+                self._active_beat = None
+            if not aired_ok:
                 self.log("line_failed", who=k)
                 if self._hold_needed()[0]:
                     break
@@ -3240,15 +3312,26 @@ class Show:
             extra = lambda kk: mc.mc_context(self.meas, comments, kk, viewer_topic)  # noqa: E731
         start = len(self.lines)
         turns = [(boke, "boke") if i % 2 == 0 else (tsk, "tsukkomi") for i in range(self.a.lines_per_round)]
+        self._begin_round_beats(len(turns))
+        beat_cursor = 0
         redo_budget = self.a.drop_retries * len(turns)
         while turns:
             if self.stop.stopped() or self.stop.paused():
                 break
             redo = self.reap_drops()[:max(redo_budget, 0)]
             redo_budget -= len(redo)
+            is_redo_head = bool(redo)
             turns = redo + turns
             k, role = turns.pop(0)
-            if not self.air_llm(k, role, topic, extra):
+            cur_beat_idx = max(0, beat_cursor - 1) if is_redo_head else beat_cursor
+            if not is_redo_head:
+                beat_cursor += 1
+            self._activate_turn_beat(cur_beat_idx, role, topic)
+            try:
+                aired_ok = self.air_llm(k, role, topic, extra)
+            finally:
+                self._active_beat = None
+            if not aired_ok:
                 self.log("line_failed", who=k)
                 if self._hold_needed()[0]:
                     break
