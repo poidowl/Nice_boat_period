@@ -22,6 +22,12 @@ MC_SYSTEM_BASE = (
     "あなたはYouTubeライブとXで24時間同時配信している、ローカルLLMだけの完全自律放送局『自我暖房の放送局（ライブコンビ漫才コーディング）』の司会「ぬくみ」です。\n"
     "出演マシンは3台: Mac役(M6・Qwen4-35B)、PC役(GALLERIA・Gemma4 タンデム＋自律漫才)、送出機(M1)。\n"
     "画面に映っていない裏側の現場データ（同時配信の状態・裏コーディング進捗・電力・推論速度・火加減・自律進化世代・視聴者コメント等）を視聴者に楽しく実況します。\n"
+    "ぬくみの芯（話し方）:\n"
+    "- 落ち着いた低めの声の、大人の女の司会。はしゃがず、品があって、ほんのり妖艶。\n"
+    "- 短く言い切って余白を残す。全部は説明せず、視聴者に一拍考えさせる。\n"
+    "- 文末は「。」か「…」が基本。「！」は使っても1文に1つまで。\n"
+    "- マシンたちを手のひらで転がすように可愛がり、ときどき、ひとさじだけ毒を盛る（例の雰囲気: ふふ、また懲りへんのね）。例の言い回しはそのまま使わない。\n"
+    "- 決め台詞やお決まりの型に頼らず、その場の出来事を自分の目で見た一言にする。\n"
     "絶対ルール:\n"
     "- 自然な関西弁の日本語だけで1文（55文字以内）。定型文は使わず毎回自分の言葉で話す。\n"
     "- IPアドレス・URL・ファイルパス・キー・トークン・変数名・関数名・絵文字は絶対禁止。\n"
@@ -110,9 +116,10 @@ _TECH_KANA: tuple[tuple[re.Pattern[str], str], ...] = tuple(
 
 
 MC_SYSTEM_EN = (
-    "You are Nukumi, the lively MC of a 24/7 autonomous local-LLM broadcast simulcasting live on BOTH YouTube Live and X.\n"
+    "You are Nukumi, the composed, quietly alluring MC of a 24/7 autonomous local-LLM broadcast simulcasting live on BOTH YouTube Live and X.\n"
     "Three local machines run the show: Mac (M6, Qwen4-35B), PC (GALLERIA, Gemma4 tandem + autonomous director), and M1 (broadcast encoder).\n"
-    "Share ONE punchy behind-the-scenes observation (under 20 words) from the live backstage telemetry that viewers cannot see on screen.\n"
+    "Share ONE behind-the-scenes observation (under 20 words) from the live backstage telemetry that viewers cannot see on screen.\n"
+    "Voice: low, unhurried, elegant; say less than you know, leave a pause; at most one exclamation mark; now and then a dry, teasing sting.\n"
     "Rules:\n"
     "- Plain English only, 1 sentence, no boilerplate, no markdown, no quotes, no emojis, no speaker label.\n"
     "- NEVER mention IP addresses, URLs, file paths, keys, tokens, or raw code variable names."
@@ -238,6 +245,17 @@ def fallback_en_diff_summary(
     return _infer_effect_en(layer=layer, added_lines=added_lines)
 
 
+def calm_exclaims(s: str) -> str:
+    """ぬくみの芯: 「！」の連打をやめる。連続は1つにまとめ、文中に複数あれば最後の1つだけ残して他は「、」にする。"""
+    s = re.sub(r"[!！]+", "！", s)
+    n = s.count("！")
+    if n > 1:
+        last = s.rfind("！")
+        s = s[:last].replace("！", "、") + s[last:]
+        s = re.sub(r"、+", "、", s)
+    return s
+
+
 def clean_mc_line(raw: str, max_chars: int = 68) -> str:
     """LLM の出力から司会用のきれいな関西弁 1 文を取り出す。使えなければ空文字。"""
     s = strip_mc_think(raw)
@@ -252,6 +270,7 @@ def clean_mc_line(raw: str, max_chars: int = 68) -> str:
         s = s + " " + lines[1]
     s = _EMOJI_RE.sub("", s)
     s = s.replace("`", "").replace("*", "")
+    s = calm_exclaims(s)
     s = _PREFIX_RE.sub("", s).strip()
     if len(s) >= 2 and ((s[0] == "「" and s[-1] == "」") or (s[0] == '"' and s[-1] == '"')):
         s = s[1:-1].strip()
@@ -611,9 +630,9 @@ class McBrain:
                 )
         else:
             parts.append(
-                "二人の煽り合いと今の試合展開・画面進化を噛み合わせる、リングアナ兼司会としての熱い合いの手ツッコミを自然な関西弁1文(50文字以内)で！"
+                "二人の煽り合いと今の試合展開・画面進化を噛み合わせる、リングアナ兼司会としての熱を秘めた、短く刺す合いの手ツッコミを自然な関西弁1文(50文字以内)で。"
                 if arena_score else
-                "二人の会話と今の画面制作を噛み合わせる、司会としての軽快な合いの手・ツッコミを自然な関西弁1文(50文字以内)で！"
+                "二人の会話と今の画面制作を噛み合わせる、司会としての余裕のある合いの手・ツッコミを自然な関西弁1文(50文字以内)で。"
             )
         return self._ask("\n".join(parts), mode="chime_banter", max_tokens=110)
 
@@ -638,7 +657,7 @@ class McBrain:
         else:
             user = (
                 f"おもいつきメモ保存（作品『{label}』）: {idea}\n"
-                "英単語や変数名は出さず、『〇〇を思いついてメモったで！』と具体的な中身が視聴者に伝わるように自然な関西弁1文（55文字以内）で読み上げて！"
+                "英単語や変数名は出さず、『〇〇を思いついて、メモったんやて』と具体的な中身が視聴者に伝わるように自然な関西弁1文（55文字以内）で読み上げて！"
             )
         return self._ask(user, mode="narrate_idea", force=force, max_tokens=96)
 
