@@ -260,6 +260,69 @@ pub fn inject_partner_aizuchi(samples: &mut [i16], backchannel: &[i16]) -> Optio
     Some(start)
 }
 
+/// Musical Call-and-Response Aizuchi Mixer: injects `first_bc` (`-9.5 dB`, e.g. affirmative "はい"/"おう")
+/// into the first `>= 180 ms` comma breath pocket of a `>= 2.8 s` turn, and if the turn is an extended
+/// `>= 4.2 s` multi-clause shabekuri setup with a second comma pocket `>= 1.25 s` later, injects
+/// `second_bc` (`-9.0 dB`, e.g. puzzled rising "ん？"/"えっ？") to build pre-Tsukkomi tension!
+pub fn inject_partner_aizuchi_pair(
+    samples: &mut [i16],
+    first_bc: &[i16],
+    second_bc: &[i16],
+) -> usize {
+    let Some(first_pos) = inject_partner_aizuchi(samples, first_bc) else {
+        return 0;
+    };
+    let sr = SAMPLE_RATE as usize;
+    if samples.len() < (sr * 42) / 10 || second_bc.is_empty() {
+        return 1;
+    }
+    let bc_s = voiced_start_sample(second_bc);
+    let bc_e = voiced_end_sample(second_bc);
+    if bc_e <= bc_s || (bc_e - bc_s) > (sr * 42) / 100 {
+        return 1;
+    }
+    let bc = &second_bc[bc_s..bc_e];
+    let search_lo = (first_pos + (sr * 125) / 100).min(samples.len());
+    let search_hi = ((samples.len() * 82) / 100).min(samples.len());
+    if search_hi <= search_lo + (sr * 18) / 100 {
+        return 1;
+    }
+    let min_valley = (sr * 18) / 100;
+    let mut run = 0usize;
+    let mut second_pocket = None;
+    for (idx, &s) in samples[search_lo..search_hi].iter().enumerate() {
+        if s.unsigned_abs() < 240 {
+            run += 1;
+            if run >= min_valley {
+                second_pocket = Some(search_lo + idx + 1 - run);
+                break;
+            }
+        } else {
+            run = 0;
+        }
+    }
+    let Some(p2) = second_pocket else {
+        return 1;
+    };
+    let start = p2 + (sr * 3) / 100;
+    if start + bc.len() >= samples.len() {
+        return 1;
+    }
+    let fade = ((sr * 10) / 1000).min(bc.len() / 2).max(1);
+    for (k, &b) in bc.iter().enumerate() {
+        let env = if k < fade {
+            k as f64 / fade as f64
+        } else if k + fade >= bc.len() {
+            (bc.len() - 1 - k) as f64 / fade as f64
+        } else {
+            1.0
+        };
+        let atten = (b as f64 * 0.35 * env).round() as i16;
+        samples[start + k] = soft_mix_i16(samples[start + k], atten);
+    }
+    2
+}
+
 /// Offline / test companion to `AirEngine`'s live duo crossover timeline: renders a sequence of
 /// `(speaker, state, pcm, entry_gap_ms)` turns into a single continuous 24 kHz mono16 stream and
 /// returns `(mixed_pcm, turn_start_end_samples)`.

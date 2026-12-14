@@ -344,8 +344,8 @@ class QuarkChronicle:
             q = (
                 f"{diff_ctx}Mac just boasted: \"{partner_line or 'My 35B coding is always flawless!'}\"\n"
                 f"Look at [Ep#{target['num']}] in the chronicle above. "
-                f"Remind Mac of [Ep#{target['num']}] ('{target['theme']}') and tease Mac in ONE short funny sentence "
-                "(under 16 words, plain English, no emojis):"
+                f"Remind Mac of [Ep#{target['num']}] ('{target['theme']}') with polite, wide-eyed junior fondness that accidentally "
+                "exposes Mac's lovable fumble in ONE short funny sentence (under 16 words, plain English, no emojis):"
             )
             return f"roast_ep{target['num']}", q
         if with_ideas:

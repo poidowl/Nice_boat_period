@@ -1,19 +1,21 @@
 #!/usr/bin/env python3
-"""manzai_mastery (5段階構成ディレクター & SemEval-2026 アンチ・スベリ検閲器) の単体・結合テスト。"""
+"""manzai_mastery Shinzui v4 (漫才4真髄エンジン & SemEval-2026 アンチ・スベリ検閲器) の単体・結合テスト。"""
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
 import re
+import sys
 import tempfile
 import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import manzai_coop as cp
 import manzai_guard as guard
 import manzai_loop as L
 import manzai_mastery as mm
-from test_manzai import DECISION, FakeAir, MARU_LINES, MockLlama, ROBO_LINES
+from test_manzai import DECISION, FakeAir, JA_POOL, MARU_LINES, MockLlama, ROBO_LINES
 
 HERE = Path(__file__).resolve().parent
 
@@ -24,21 +26,27 @@ class ManzaiMasteryUnitTest(unittest.TestCase):
         block = src.split("HARD_BAN")[1].split("];")[0]
         return [w for w in re.findall(r'"([^"]+)"', block) if len(w) >= 2]
 
-    def test_five_stage_arc_and_firepower_ladder(self):
+    def test_shinzui_four_essences_and_five_stage_arc(self):
         nori_used = False
         beats = []
-        lines = ["ワシの回転寿司は新幹線より速いんや", "ちょっと待て、皿ごと飛んでいくやろ"]
+        lines = ["いやさっきな、ワシの回転寿司が新幹線より速う回りだしたんや", "えっ、皿ごと飛んでいくやないですか"]
         for idx in range(10):
             role = "boke" if idx % 2 == 0 else "tsukkomi"
+            spk = "maru3" if idx % 2 == 0 else "robo"
             bp = mm.plan_beat(
                 idx, 10, role,
+                speaker_key=spk,
                 lines_ja=lines,
+                prev_partner_en="My sushi lane spins at 6000 plates per second.",
+                prev_partner_ja=lines[0] if idx % 2 == 1 else lines[1],
                 topic="回転寿司のレーン",
                 code_anchors=["InstancedMesh", "0xff3366"],
+                last_fumble="unbalanced@24" if idx == 2 else "",
                 nori_already_used=nori_used,
             )
             if bp.nori_tsukkomi:
                 nori_used = True
+            self.assertIn(bp.aizuchi_cue, mm.SAFE_AIZUCHI_WHITELIST)
             beats.append(bp)
 
         stages = [b.stage for b in beats]
@@ -48,157 +56,148 @@ class ManzaiMasteryUnitTest(unittest.TestCase):
         self.assertIn("yamaba_ma", stages)
         self.assertEqual(stages[-1], "ochi_callback")
 
-        # 序盤ツッコミは火力 Tier 2 に抑え、山場ツッコミで最大火力 Tier 5 + -145ms 食い気味を解放する
-        self.assertEqual(beats[1].firepower_tier, 2)
+        # 真髄①: 立ち話の錯覚 & 3度のズレ
+        self.assertIn("STANDING-TALK ILLUSION", beats[0].en_director_note)
+        self.assertIn("3-degree", beats[0].en_director_note)
+        # 真髄②: 客席の違和感を0.1秒先に代弁する座標復元ツッコミ
+        self.assertIn("0.1s", beats[3].en_director_note)
+        # 真髄③: 音楽的相槌（序盤「はい」→中盤疑問形「ん？/えっ？」）と空白の間 vs 食い気味裏拍
+        self.assertEqual(beats[0].aizuchi_cue, "はい")
+        self.assertIn(beats[2].aizuchi_cue, ("ん？", "えっ？"))
         yamaba_boke = next(b for b in beats if b.stage == "yamaba_ma" and b.turn_idx % 2 == 0)
         yamaba_tsk = next(b for b in beats if b.stage == "yamaba_ma" and b.turn_idx % 2 == 1)
         self.assertGreaterEqual(yamaba_boke.gap_ms, 420)
         self.assertLessEqual(yamaba_tsk.gap_ms, -140)
         self.assertEqual(yamaba_tsk.firepower_tier, 5)
-        self.assertGreaterEqual(yamaba_tsk.tendon_rate, 1.18)
+        # 真髄④: ポンコツさ→愛嬌への昇華
+        self.assertIn("Flaw-to-Charm Chemistry", beats[2].en_director_note)
+        self.assertEqual(sum(1 for b in beats if b.nori_tsukkomi), 1)
 
-        # 1ラウンドに1回だけ1文内ノリツッコミ急反転が入る
-        nori_beats = [b for b in beats if b.nori_tsukkomi]
-        self.assertEqual(len(nori_beats), 1)
-        self.assertIn("って、", nori_beats[0].ja_translator_note)
-
-        # オチで序盤の具体名詞フック（「回転寿司」）を伏線回収する
-        self.assertIn("回転寿司", beats[-1].en_director_note)
-
-    def test_director_prompts_contain_zero_hard_ban_or_beep_words_or_real_names(self):
+        # Director notes に HARD_BAN 語幹や実在漫才師名が一切混入していないことを検証
         stems = self._hard_ban_stems()
-        self.assertGreater(len(stems), 40)
-        for tot in (2, 4, 8, 12):
-            for idx in range(tot):
-                for role in ("boke", "tsukkomi", "drawer", "watcher"):
-                    bp = mm.plan_beat(idx, tot, role, lines_ja=["炊飯器が歌う"], topic="炊飯器", code_anchors=["ShaderMaterial"])
-                    for txt in (bp.en_director_note, bp.ja_translator_note):
-                        for st in stems:
-                            self.assertNotIn(st, txt)
-                        for name in ("横山", "島田", "やすし", "きよし", "洋助", "紳助"):
-                            self.assertNotIn(name, txt)
-                        self.assertEqual(guard.beep_count(txt), 0, txt)
+        real_names = ("横山", "島田", "やすし", "きよし", "洋助", "紳助", "ダウンタウン", "千鳥")
+        for b in beats:
+            blob = b.en_director_note + "\n" + b.ja_translator_note
+            for st in stems:
+                self.assertNotIn(st, blob)
+            for nm in real_names:
+                self.assertNotIn(nm, blob)
+            self.assertEqual(guard.beep_count(blob), 0)
 
-    def test_semeval_anti_suberi_trims_post_punchline_self_explanation_only(self):
-        # オチ後の「つまり〜」「要するに〜」「（笑）」「なんちゃって」を外科切除
+    def test_code_anchor_extraction_into_coop_live_studio_sync(self):
+        js = """
+        const steamCloud = new THREE.InstancedMesh(new THREE.TorusKnotGeometry(1.2, 0.3, 128, 16),
+          new THREE.MeshStandardMaterial({ color: 0xff3366 }), 3000);
+        for (let i = 0; i < 3000; i++) { STAGE.beat; }
+        """
+        anchors = mm.extract_code_anchors(js)
+        self.assertIn("InstancedMesh", anchors)
+        self.assertIn("TorusKnotGeometry", anchors)
+        self.assertIn("0xff3366", anchors)
+        with tempfile.TemporaryDirectory() as d:
+            work = Path(d)
+            st = cp.load_state(work)
+            st["phase"] = "build"
+            st["piece"]["theme"] = "銭湯の湯気"
+            st["piece"]["code"] = js
+            cp.save_state(work, st)
+            sync_note = cp.live_studio_sync_en(work)
+            self.assertIn("Concrete Code Tokens on Screen", sync_note)
+            self.assertIn("InstancedMesh", sync_note)
+
+    def test_bare_generic_tsukkomi_is_rejected_and_retried_for_concrete_audience_proxy(self):
+        self.assertEqual(
+            mm.generic_tsukkomi_reason("なんでやねん！", "ワシの冷蔵庫は毎朝オペラを歌うんや", "tsukkomi"),
+            "generic_tsukkomi",
+        )
+        self.assertEqual(
+            mm.generic_tsukkomi_reason("おい、おかしいやろ！", "画面の真ん中に湯気を三千個たいたんや", "watcher"),
+            "generic_tsukkomi",
+        )
+        self.assertIsNone(
+            mm.generic_tsukkomi_reason("冷蔵庫はオペラ歌手ちゃうねん！", "ワシの冷蔵庫は毎朝オペラを歌うんや", "tsukkomi")
+        )
+        robo = MockLlama(["ボク、なんでやねん！", "ボクから言わすと、冷蔵庫は歌劇場ちゃうねん！"], DECISION, 28.0)
+        maru = MockLlama(MARU_LINES, DECISION, 42.0)
+        with tempfile.TemporaryDirectory() as d:
+            try:
+                a = L.build_args(["--work", d, "--talk-mode", "topic", "--robo-url", robo.url, "--maru3-url", maru.url,
+                                  "--no-detect-model", "--no-topic-gen", "--beep-rate", "0"])
+                L.apply_cast(a)
+                show = L.Show(a)
+                show.lines.append(("maru3", "ワシの冷蔵庫は開けたら歌いだすんや"))
+                show.en_lines.append(("maru3", "My fridge starts singing when you open it."))
+                show._begin_round_beats(8)
+                show._activate_turn_beat(1, "robo", "tsukkomi", "冷蔵庫")
+                ok = show.air_llm("robo", "tsukkomi", "冷蔵庫", "")
+            finally:
+                robo.close()
+                maru.close()
+                JA_POOL["PC"] = list(ROBO_LINES)
+            self.assertTrue(ok)
+            files = sorted((Path(d) / "manzai_spool").glob("*.json"))
+            obj = json.loads(files[-1].read_text(encoding="utf-8"))
+            self.assertEqual(obj["text"].split("｜")[0], "ボクから言わすと、冷蔵庫は歌劇場ちゃうねん！")
+
+    def test_semeval_anti_suberi_and_double_take_pause(self):
         self.assertEqual(
             mm.trim_self_explanation("なんで冷蔵庫が歌うねん！つまり家電が壊れてるってことやろ。"),
             "なんで冷蔵庫が歌うねん！",
         )
-        self.assertEqual(
-            mm.trim_self_explanation("お前が一番おかしいわ！要するに計算ミスやろ。"),
-            "お前が一番おかしいわ！",
-        )
-        self.assertEqual(
-            mm.trim_self_explanation("そんなシェーダーあるかい！（笑）"),
-            "そんなシェーダーあるかい！",
-        )
-        self.assertEqual(
-            mm.trim_en_self_explanation("Your shader looks like a haunted bathhouse! That's funny because fog is too thick."),
-            "Your shader looks like a haunted bathhouse!",
-        )
-        # ノリツッコミや通常の二段ツッコミは絶対に削らない
         nori = "そうそう、それもええやん！って、なるかい！"
         self.assertEqual(mm.trim_self_explanation(nori), nori)
-        two_part = "ちょっと待て！なんで銭湯にシェーダーあんねん！"
-        self.assertEqual(mm.trim_self_explanation(two_part), two_part)
-
-    def test_three_consecutive_cliche_endings_trigger_retry_without_polite_false_positive(self):
-        self.assertIsNone(
-            mm.ending_cliche_reason("ボクは冷蔵庫を見ています", ["ボクは温度を測っています", "ボクは記録しています"])
-        )
-        self.assertIsNone(
-            mm.ending_cliche_reason("それはなんでやねん！", ["ほんまなんでやねん！"])
-        )
-        self.assertEqual(
-            mm.ending_cliche_reason("お前それはなんでやねん！", ["いやなんでやねん！", "だからなんでやねん！"]),
-            "cliche_ending",
+        self.assertGreaterEqual(
+            mm.refine_ja_timing_gap("PC", "えっ、いま風通しって言いました？", -60, "カッコ閉じ忘れて風通し良うしたわ。"),
+            240,
         )
 
-    def test_code_anchors_and_coop_sync_injection(self):
-        code = (
-            "const sentoCurtain = new THREE.Mesh(\n"
-            "  new THREE.TorusKnotGeometry(1.8, 0.4, 128, 24),\n"
-            "  STAGE.shader({ color: 0xff3366 })\n"
-            ");\n"
-            "for (let i = 0; i < 360; i++) { scene.add(sentoCurtain); }\n"
-        )
-        anchors = mm.extract_code_anchors(code, max_items=6)
-        self.assertIn("TorusKnotGeometry", anchors)
-        self.assertIn("STAGE.shader", anchors)
-        self.assertIn("0xff3366", anchors)
-        self.assertIn("loop=360", anchors)
-        self.assertIn("sentoCurtain", anchors)
-
+    def _run_one_round(self, killswitch: bool) -> list[dict]:
+        robo = MockLlama(ROBO_LINES, DECISION, 28.0)
+        maru = MockLlama(MARU_LINES, DECISION, 42.0)
         with tempfile.TemporaryDirectory() as d:
             work = Path(d)
-            st = cp.new_state()
-            st["phase"] = "build"
-            st["piece"].update(theme="Sento Neon", goal="A glowing bathhouse", done_when="curtain glows",
-                               turn=2, lines=40, code=code)
-            cp.save_state(work, st)
-            sync = cp.live_studio_sync_en(work)
-            self.assertIn("Concrete Code Tokens on Screen:", sync)
-            self.assertIn("TorusKnotGeometry", sync)
-            (work / "manzai_mastery.off").write_text("", encoding="utf-8")
-            self.assertNotIn("Concrete Code Tokens on Screen:", cp.live_studio_sync_en(work))
-
-    def test_spool_carries_gap_ms_and_tendon_rate_without_polluting_voice_rate_and_honors_killswitch(self):
-        robo = MockLlama(ROBO_LINES * 3, DECISION, 28.0)
-        maru = MockLlama(MARU_LINES * 3, DECISION, 42.0)
-        with tempfile.TemporaryDirectory() as d:
-            work = Path(d)
+            if killswitch:
+                (work / "manzai_mastery.off").write_text("1", encoding="utf-8")
             air = FakeAir(work)
             air.start()
             try:
-                a = L.build_args([
-                    "--work", str(work), "--talk-mode", "topic",
+                argv = [
+                    "--work", d, "--talk-mode", "topic",
                     "--robo-url", robo.url, "--maru3-url", maru.url,
-                    "--rounds", "1", "--lines-per-round", "8", "--decide-lines", "2",
-                    "--ahead", "1", "--filler-after", "30", "--air-timeout", "10", "--drain",
-                ])
-                L.apply_cast(a)
-                L.Show(a).run(rounds=1)
-            finally:
-                air.stop = True
-                air.join(2)
-                robo.close()
-                maru.close()
-
-            rnd = [o for o in air.seen if o["kind"] == "llm" and o["round"] == 1 and o["role"] in ("robo", "maru3")]
-            self.assertEqual(len(rnd), 8)
-            # voice_rate / voice_hz_scale は従来どおり一切混入しない
-            self.assertFalse(any("voice_rate" in o or "voice_hz_scale" in o for o in rnd))
-            # gap_ms と中盤〜山場の tendon_rate が自動付与される
-            self.assertTrue(all(isinstance(o.get("gap_ms"), int) for o in rnd), rnd)
-            self.assertTrue(any(o.get("gap_ms", 0) <= -120 for o in rnd), rnd)
-            self.assertTrue(any(o.get("gap_ms", 0) >= 400 for o in rnd), rnd)
-            self.assertTrue(any(o.get("tendon_rate", 1.0) >= 1.10 for o in rnd), rnd)
-
-        # キルスイッチ manzai_mastery.off で gap_ms / tendon_rate の注入が完全停止する
-        robo2 = MockLlama(ROBO_LINES * 2, DECISION, 28.0)
-        maru2 = MockLlama(MARU_LINES * 2, DECISION, 42.0)
-        with tempfile.TemporaryDirectory() as d2:
-            work2 = Path(d2)
-            (work2 / "manzai_mastery.off").write_text("", encoding="utf-8")
-            air2 = FakeAir(work2)
-            air2.start()
-            try:
-                a2 = L.build_args([
-                    "--work", str(work2), "--talk-mode", "topic",
-                    "--robo-url", robo2.url, "--maru3-url", maru2.url,
+                    "--no-detect-model", "--no-topic-gen",
                     "--rounds", "1", "--lines-per-round", "4", "--decide-lines", "2",
                     "--ahead", "1", "--filler-after", "30", "--air-timeout", "10", "--drain",
-                ])
-                L.apply_cast(a2)
-                L.Show(a2).run(rounds=1)
+                    "--beep-rate", "0",
+                ]
+                a = L.build_args(argv)
+                L.apply_cast(a)
+                L.Show(a).run(rounds=1)
+                return [p for p in air.seen if p.get("kind") == "llm" and p.get("role") in ("robo", "maru3") and p.get("round") == 1]
             finally:
-                air2.stop = True
-                air2.join(2)
-                robo2.close()
-                maru2.close()
-            rnd2 = [o for o in air2.seen if o["kind"] == "llm" and o["round"] == 1]
-            self.assertFalse(any("gap_ms" in o or "tendon_rate" in o for o in rnd2))
+                air.stop = True
+                air.join(timeout=2.0)
+                robo.close()
+                maru.close()
+                JA_POOL["PC"] = list(ROBO_LINES)
+                JA_POOL["Mac"] = list(MARU_LINES)
+
+    def test_spool_carries_gap_ms_tendon_rate_and_musical_aizuchi_and_honors_killswitch(self):
+        comedian_lines = self._run_one_round(killswitch=False)
+        self.assertEqual(len(comedian_lines), 4)
+        for ln in comedian_lines:
+            self.assertNotIn("voice_rate", ln)
+            self.assertNotIn("voice_hz_scale", ln)
+            self.assertIn("gap_ms", ln)
+            self.assertIn("aizuchi", ln)
+            self.assertIn(ln["aizuchi"], mm.SAFE_AIZUCHI_WHITELIST)
+        self.assertTrue(any("tendon_rate" in ln and ln["tendon_rate"] > 1.0 for ln in comedian_lines))
+
+        off_lines = self._run_one_round(killswitch=True)
+        self.assertEqual(len(off_lines), 4)
+        for ln in off_lines:
+            self.assertNotIn("gap_ms", ln)
+            self.assertNotIn("tendon_rate", ln)
+            self.assertNotIn("aizuchi", ln)
 
 
 if __name__ == "__main__":

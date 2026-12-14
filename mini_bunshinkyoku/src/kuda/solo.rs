@@ -378,6 +378,18 @@ fn score(text: &str, seat: Seat, speed: f64) -> Option<Score> {
                     (base_nv * 5 / 6).max(5)
                 }
             }
+            // Conversational Jazz Rubato: subtle setup stretch before a mid-sentence comma, brisk release in final clause
+            ManzaiAct::Neutral | ManzaiAct::Tatamikake | ManzaiAct::BoyakiSigh | ManzaiAct::EarnestAppeal
+                if clauses.len() >= 3 && m.kind != Q =>
+            {
+                if end && !utt_end && base_nv <= 9 {
+                    base_nv + 1
+                } else if c_idx + 1 == clauses.len() && !end && base_nv >= 7 {
+                    base_nv - 1
+                } else {
+                    base_nv
+                }
+            }
             _ => base_nv,
         };
         let nv = dur(scaled_nv);
@@ -434,7 +446,22 @@ fn score(text: &str, seat: Seat, speed: f64) -> Option<Score> {
         for j in 0..nc + nv {
             let u = (j as f64 + 0.5) / (nc + nv) as f64;
             let lung_base = (1. - (spent - nc - nv + j) as f64 / 900.).max(0.58);
-            let lung = if after_q && j < nc + 3 { (lung_base * 1.10).min(1.0) } else { lung_base };
+            // Center-Mic Standing-Talk Lean-In: conversational openers lean softly into the mic over the first 3 moras
+            // instead of barking Mora 0 like an announcer, while TsukkomiCut/VcinemaDosu hit immediately at full power.
+            let lean_in = if c_idx == 0
+                && pos < 3
+                && clauses.len() >= 2
+                && matches!(act, ManzaiAct::Neutral | ManzaiAct::Tatamikake | ManzaiAct::BoyakiSigh | ManzaiAct::EarnestAppeal | ManzaiAct::NoriTsukkomi(_))
+            {
+                0.88 + 0.04 * (pos as f64 + u)
+            } else {
+                1.0
+            };
+            let lung = if after_q && j < nc + 3 {
+                (lung_base * 1.10).min(1.0)
+            } else {
+                (lung_base * lean_in).min(1.0)
+            };
             let (voice, fric, burst) = if j < nc {
                 let phase = (j as f64 + 0.5) / nc as f64;
                 let voiced = match m.c {
@@ -1245,7 +1272,7 @@ fn build_yasukiyo_semis(sc: &Score, seat: Seat, is_question: bool, total_frames:
         // Utterance-level phrasing: Mac punches retort clauses, snaps up on Nori-Tsukkomi pivots, and drops on boyaki.
         let clause_shift = if is_pivot_snap {
             0.85
-        } else if is_nori_head && num_clauses >= 2 {
+        } else if is_nori_head && clauses.len() >= 2 {
             -0.30
         } else {
             match seat {

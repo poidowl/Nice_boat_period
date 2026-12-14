@@ -168,6 +168,8 @@ pub struct ManzaiLine {
     pub gap_ms: Option<i32>,
     /// Optional comedic escalation / tendon speed multiplier (`1.0` = base, independent of `voice_rate`).
     pub tendon_rate: Option<f64>,
+    /// Optional whitelisted partner backchannel cue (`SAFE_AIZUCHI_CUES` only).
+    pub aizuchi: Option<String>,
 }
 
 impl ManzaiLine {
@@ -372,12 +374,62 @@ pub fn parse_line(body: &str) -> Option<ManzaiLine> {
         } else {
             None
         },
+        aizuchi: if kind == LineKind::Llm {
+            json_str(body, "aizuchi")
+                .map(|s| s.trim().to_string())
+                .filter(|s| is_safe_aizuchi_cue(s))
+        } else {
+            None
+        },
     })
 }
 
 /// Infer human-grade Osaka Manzai turn-taking gap (`ms`) between consecutive `Mac` / `PC` turns:
 /// - Negative values (`-130 ms`..`-45 ms`) bite *kuigimi* into the partner's trailing vowel decay.
 /// - Positive values (`+380 ms`..`+540 ms`) hold a deadpan comedic *ma* silence before delivery.
+pub const SAFE_AIZUCHI_CUES: &[&str] = &[
+    "はい", "おん", "おう", "うん", "ええ", "ほう",
+    "ん？", "え？", "えっ？", "あぁ？", "いや", "おい",
+];
+
+pub fn is_safe_aizuchi_cue(s: &str) -> bool {
+    SAFE_AIZUCHI_CUES.contains(&s)
+}
+
+/// Picks a primary and secondary partner backchannel (`相槌`) matching the musical stage of the routine:
+/// warm standing-talk nods ("はい"/"おう") early on, puzzled rising disbelief ("ん？"/"えっ？"/"あぁ？")
+/// during warped logic, and suppressed interjections ("いや"/"おい") right before climax retorts.
+pub fn pick_musical_aizuchi(
+    speaker: &str,
+    text: &str,
+    tendon_rate: Option<f64>,
+    explicit: Option<&str>,
+) -> (&'static str, &'static str) {
+    let partner_is_pc = speaker == "Mac";
+    let clean = text.split('｜').next().unwrap_or(text).trim();
+    let escalated = tendon_rate.unwrap_or(1.0) >= 1.04
+        || clean.contains('！')
+        || clean.contains('!')
+        || clean.contains("千")
+        || clean.contains("万")
+        || clean.contains("完全")
+        || clean.starts_with("……");
+    let (def_a, def_b) = if partner_is_pc {
+        if escalated { ("ん？", "えっ？") } else { ("はい", "ええ") }
+    } else if escalated {
+        ("あぁ？", "おい")
+    } else {
+        ("おう", "おん")
+    };
+    if let Some(ex) = explicit {
+        if let Some(&hit) = SAFE_AIZUCHI_CUES.iter().find(|&&c| c == ex) {
+            let sec = if hit == def_a { def_b } else { def_a };
+            return (hit, sec);
+        }
+    }
+    (def_a, def_b)
+}
+
 pub fn infer_manzai_entry_gap_ms(speaker: &str, text: &str, explicit_gap_ms: Option<i32>) -> i32 {
     if let Some(g) = explicit_gap_ms {
         return g.clamp(-220, 1200);
@@ -391,6 +443,12 @@ pub fn infer_manzai_entry_gap_ms(speaker: &str, text: &str, explicit_gap_ms: Opt
     }
     if disp.starts_with("……") || disp.starts_with("…") || disp.starts_with("...") {
         return 480;
+    }
+    if (disp.starts_with("えっ、") || disp.starts_with("え？") || disp.starts_with("えっ？") || disp.starts_with("ん？"))
+        && !disp.ends_with('！')
+        && !disp.ends_with('!')
+    {
+        return 240;
     }
     const TAME_OPENERS: &[&str] = &[
         "あかんわ", "しゃあない", "かなわん", "つかれた", "だめだこりゃ", "とほほ",
@@ -874,5 +932,26 @@ mod tests {
         std::fs::write(dir.join("manzai_speed"), "9").unwrap();
         assert_eq!(gate.talk_speed(), TALK_SPEED_MAX);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shinzui_aizuchi_whitelist_and_double_take_pause() {
+        let l1 = parse_line(
+            r#"{"seq":1,"round":1,"speaker":"Mac","role":"maru3","kind":"llm","text":"えっ、それ括弧閉じてへんだけやろ。","aizuchi":"ん？"}"#,
+        )
+        .expect("line 1");
+        assert_eq!(l1.aizuchi.as_deref(), Some("ん？"));
+        let gap_dt = infer_manzai_entry_gap_ms(&l1.speaker, &l1.text, l1.gap_ms);
+        assert!(gap_dt >= 240, "double-take blank pause must be >= 240ms, got {}", gap_dt);
+
+        let l2 = parse_line(
+            r#"{"seq":2,"round":1,"speaker":"PC","role":"robo","kind":"llm","text":"いや風通し良うしたんや。","aizuchi":"HACKED_ARBITRARY_TEXT"}"#,
+        )
+        .expect("line 2");
+        assert_eq!(l2.aizuchi, None, "non-whitelisted aizuchi must be stripped");
+
+        let (c1, c2) = pick_musical_aizuchi(&l1.speaker, &l1.text, Some(1.06), l1.aizuchi.as_deref());
+        assert_eq!(c1, "ん？");
+        assert_eq!(c2, "えっ？");
     }
 }

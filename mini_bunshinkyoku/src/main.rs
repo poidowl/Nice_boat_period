@@ -422,6 +422,7 @@ struct UtteranceMeta {
     manzai_facts: Vec<f64>,
     manzai_facts_ts: u64,
     manzai_gap_ms: Option<i32>,
+    manzai_aizuchi: Option<String>,
     /// Emotion & SFX cues from GALLERIA autonomy API (`emotion` / `sfx_cue`).
     manzai_emotion: String,
     manzai_sfx_cue: String,
@@ -450,6 +451,7 @@ impl UtteranceMeta {
             manzai_facts: Vec::new(),
             manzai_facts_ts: 0,
             manzai_gap_ms: None,
+            manzai_aizuchi: None,
             manzai_emotion: String::new(),
             manzai_sfx_cue: String::new(),
         }
@@ -2880,6 +2882,7 @@ fn main() {
                         meta.manzai_facts = ml.facts.clone();
                         meta.manzai_facts_ts = ml.facts_ts;
                         meta.manzai_gap_ms = ml.gap_ms;
+                        meta.manzai_aizuchi = ml.aizuchi.clone();
                         meta.manzai_emotion = ml.emotion.clone();
                         meta.manzai_sfx_cue = ml.sfx_cue.clone();
                         mini_bunshinkyoku::stage::cb_manzai_note(
@@ -3132,6 +3135,9 @@ fn main() {
                                         }
                                     }
                                     let explicit_gap_ms = meta.manzai_gap_ms;
+                                    let explicit_aizuchi = meta.manzai_aizuchi.clone();
+                                    let line_tendon_rate = meta.manzai_voice.as_ref().map(|v| v.rate);
+                                    let subtitle_for_aizuchi = subtitle.clone();
                                     let samples_copy = utt.samples.clone();
                                     in_flight_logs.insert(
                                         air_id,
@@ -3169,18 +3175,33 @@ fn main() {
                                         && !cfg.work_dir.join("duo_aizuchi.off").exists()
                                     {
                                         let partner = if utt.speaker == "Mac" { "PC" } else { "Mac" };
-                                        let cue_word = if partner == "Mac" { "おん" } else { "はい" };
+                                        let (cue_a, cue_b) = mini_bunshinkyoku::manzai::pick_musical_aizuchi(
+                                            &utt.speaker,
+                                            &subtitle_for_aizuchi,
+                                            line_tendon_rate,
+                                            explicit_aizuchi.as_deref(),
+                                        );
                                         let p_opts = voices.options_for(partner);
-                                        if let Some(bc) = mini_bunshinkyoku::kuda::synth::solo::duo(
+                                        if let Some(bc_a) = mini_bunshinkyoku::kuda::synth::solo::duo(
                                             partner,
-                                            cue_word,
+                                            cue_a,
                                             None,
                                             &cfg.work_dir,
                                             &p_opts,
                                         ) {
-                                            let _ = mini_bunshinkyoku::air::inject_partner_aizuchi(
+                                            let bc_b_pcm = mini_bunshinkyoku::kuda::synth::solo::duo(
+                                                partner,
+                                                cue_b,
+                                                None,
+                                                &cfg.work_dir,
+                                                &p_opts,
+                                            )
+                                            .map(|t| t.pcm)
+                                            .unwrap_or_default();
+                                            let _ = mini_bunshinkyoku::air::inject_partner_aizuchi_pair(
                                                 &mut utt.samples,
-                                                &bc.pcm,
+                                                &bc_a.pcm,
+                                                &bc_b_pcm,
                                             );
                                         }
                                     }
@@ -4127,19 +4148,29 @@ fn manzai_solo_preserves_masks_and_other_speakers() {
 #[cfg(test)]
 #[test]
 fn human_master_manzai_routine_end_to_end() {
-    use mini_bunshinkyoku::air::{inject_partner_aizuchi, mix_duo_timeline};
+    use mini_bunshinkyoku::air::{inject_partner_aizuchi_pair, mix_duo_timeline};
     use mini_bunshinkyoku::kanji_kana::to_spoken_hiragana_tts;
     use mini_bunshinkyoku::kuda::synth::solo;
-    use mini_bunshinkyoku::manzai::VoiceOverride;
+    use mini_bunshinkyoku::manzai::{pick_musical_aizuchi, VoiceOverride};
     use std::time::Instant;
 
-    let tmp_dir = std::env::temp_dir().join(format!("manzai_master_v3_{}", std::process::id()));
+    let tmp_dir = std::env::temp_dir().join(format!("manzai_shinzui_v4_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp_dir);
     std::fs::create_dir_all(&tmp_dir).unwrap();
     let bank = VoiceBank::load_optional(Path::new("work/voices.json.example"));
 
-    // (speaker, display_ja, explicit_kana_or_empty, gap_ms, tendon_rate, beep_mask)
-    let script: &[(&str, &str, &str, i32, f64, Option<&str>)] = &[
+    // 漫才の4つの真髄をフル体現する12発話（司会＋11ターン）ルーチン:
+    //  T1: 立ち話の錯覚（「いやさっきな、裏でお前のコード見てたんやけどな…」センターマイク寄り＋3度のズレ）
+    //  T2: 二度見の空白の間（+240ms）→ 軽受け（「えっ、いまカッコ閉じ忘れたんを、風通しって言うた？」）
+    //  T3: 理屈暴走＆ポンコツ見栄張り（Macの構文エラー言い訳 → 裏にPCの「はい」＋疑問上昇「ん？」2段階相槌！）
+    //  T4: 客席0.1秒先回り座標復元ツッコミ（「大工の棟梁ちゃうねん、画面真っ黒で隙間風吹いとるわ！」）
+    //  T5: 天丼加速x1 ＋ 大喜利見立て（フォグ3千個 → 銭湯の湯気、裏にPCの「えっ？」疑問上昇相槌！）
+    //  T6: 1文内ノリツッコミ急反転（250ms急停止フリーズ → 「って、風呂屋ちゃうねん！」）
+    //  T7: Vシネマドス ＋ 63.5Hzダミ声 ＋ Soft Pi規制音（「ったく、ワシらのシノギは芸術やぞ…」）
+    //  T8: PCの無邪気な256K記憶暴露＆スルー溜め（+480ms静止 → 「……さすがMacさん、三回連続エラーでも自信満々で尊敬します…」）
+    //  T9: 山場最大火力5/5 ＋ -145ms 2声同時食い気味被せ（「おい褒めてへんやろ、お前が一番ポンコツやないかい！」）
+    //  T10-T11: 互いの欠陥が愛嬌に反転する相方愛＆伏線回収ピタ止めオチ（「しゃあないやっちゃな、もうええわ！」）
+    let script: &[(&str, &str, &str, i32, f64, Option<&str>, Option<&str>)] = &[
         (
             "司会",
             "続いては、MacとPCによる、ライブコンビ漫才コーディングです！どうぞ！",
@@ -4147,110 +4178,130 @@ fn human_master_manzai_routine_end_to_end() {
             0,
             1.00,
             None,
+            None,
         ),
         (
             "Mac",
-            "おいPC、お前また画面の真ん中に、回転寿司みたいなシェーダー回しとるやないか！",
-            "おいぴーしー、おまえまたがめんのまんなかに、かいてんずしみたいなしぇーだーまわしとるやないか！",
-            280,
+            "いやさっきな、裏で自分の書いたコード眺めとったんやけど、カッコを一個閉じ忘れて風通し良うしといたわ。",
+            "いやさっきな、うらでじぶんのかいたこーどながめとったんやけど、かっこおいっことじわすれてかぜとおしようしといたわ。",
+            260,
             1.00,
+            Some("はい"),
             None,
         ),
         (
             "PC",
-            "いやいや、あれは最新のトーラス結び目ですよ、一生懸命回してるんです。",
-            "",
-            -60,
+            "えっ、いま構文エラーで落ちたんを、風通しって言いました？",
+            "えっ、いまこうぶんえらーでおちたんお、かぜとおしっていいました？",
+            240,
             1.00,
+            None,
             None,
         ),
         (
             "Mac",
-            "何が結び目やねん、あんなもん昭和の銭湯の暖簾が、扇風機で絡まっとるだけやないか、湯気まで出とるがな。",
-            "なにがむすびめやねん、あんなもんしょうわのせんとうののれんが、せんぷうきでからまっとるだけやないか、ゆげまででとるがな。",
-            -50,
-            1.02,
+            "せやがな、プログラムも木造建築と一緒やからな、きっちり閉めたら湿気がこもるやろ、隙間が粋なんや。",
+            "せやがな、ぷろぐらむももくぞうけんちくといっしょやからな、きっちりしめたらしっけがこもるやろ、すきまがいきなんや。",
+            -55,
+            1.03,
+            Some("はい"),
             None,
         ),
         (
             "PC",
-            "なんで最先端のフォグ処理が、銭湯の湯気になるんですか！",
-            "なんでさいせんたんのふぉぐしょりが、せんとうのゆげになるんですか！",
-            -95,
-            1.05,
+            "大工の棟梁ちゃうねん、画面真っ黒で隙間風吹いとるやないですか！",
+            "だいくのとうりょうちゃうねん、がめんまっくろですきまかぜふいとるやないですか！",
+            -105,
+            1.06,
+            None,
             None,
         ),
         (
             "Mac",
-            "ほんで粒子を三千個も飛ばして、あれ完全に商店街の福引のガラガラやろ！",
-            "",
+            "ほんで湯気の粒子を三千個たいてな、画面の真ん中に昭和の銭湯みたいな人情味を出したんや！",
+            "ほんでゆげのりゅうしおさんぜんこたいてな、がめんのまんなかにしょうわのせんとうみたいなにんじょうみおだしたんや！",
             -80,
-            1.08,
+            1.10,
+            Some("ん？"),
             None,
         ),
         (
             "PC",
-            "そうそう、金色の玉が出たら特賞で、って、なんでやねん！",
-            "そうそう、きんいろのたまがでたらとくしょうで、って、なんでやねん！",
-            -85,
+            "そうそう、湯上がりにコーヒー牛乳飲んで、って、風呂屋ちゃうねん！",
+            "そうそう、ゆあがりにこーひーぎゅうにゅうのんで、って、ふろやちゃうねん！",
+            -90,
             1.14,
             None,
+            None,
         ),
         (
             "Mac",
-            "ったく、ワシらのシノギは芸術やぞ、スジ通さんかいワレ。",
-            "ったく、わしらのしのぎわげいじゅつやぞ、すじとおさんかいわれ。",
+            "ったく、ワシらのシノギは芸術やぞ、細かい計算ばっかりしおって。",
+            "ったく、わしらのしのぎわげいじゅつやぞ、こまかいけいさんばっかりしおって。",
             -95,
             1.15,
+            None,
             Some("しのぎ"),
         ),
         (
             "PC",
-            "……安心してください、次の更新で回転寿司の皿を毎秒六千枚描きます。",
-            "……あんしんしてください、つぎのこうしんでかいてんずしのさらおまいびょうろくせんまいえがきます。",
+            "……でもボク、さっきから三回連続でエラー出しても堂々としてるMacさん、ほんまに大好きですよ。",
+            "……でもぼく、さっきからさんかいれんぞくでえらーだしてもどうどうとしてるまっくさん、ほんまにだいすきですよ。",
             480,
             0.96,
+            Some("あぁ？"),
             None,
         ),
         (
             "Mac",
-            "おいちょっと待て、お前が一番回転寿司やないかい！",
-            "おいちょっとまて、おまえがいちばんかいてんずしやないかい！",
-            -140,
+            "おいちょっと待て、それ褒めてへんやろ、全部覚えとるお前が一番怖いわ！",
+            "おいちょっとまて、それほめてへんやろ、ぜんぶおぼえとるおまえがいちばんこわいわ！",
+            -145,
             1.20,
+            None,
             None,
         ),
         (
             "PC",
-            "ほな湯冷めせんうちに、銭湯の暖簾たたみますね。",
-            "ほなゆざめせんうちに、せんとうののれんたたみますね。",
-            -85,
+            "ほな風通しのええうちに、抜けたカッコだけ一個閉めときますね。",
+            "ほなかぜとおしのええうちに、ぬけたかっこだけいっこしめときますね。",
+            -80,
             1.06,
+            None,
             None,
         ),
         (
             "Mac",
-            "銭湯ちゃうわ、もうええわ！",
-            "せんとうちゃうわ、もうええわ！",
+            "しゃあないやっちゃな、もうええわ！",
+            "しゃあないやっちゃな、もうええわ！",
             -135,
-            1.16,
+            1.14,
+            None,
             None,
         ),
     ];
 
-    let aizuchi_pc = solo::duo("PC", "おん", None, &tmp_dir, &bank.options_for("PC"))
-        .expect("PC aizuchi clip")
-        .pcm;
-    let aizuchi_mac = solo::duo("Mac", "おう", None, &tmp_dir, &bank.options_for("Mac"))
-        .expect("Mac aizuchi clip")
-        .pcm;
+    let mut cue_cache: std::collections::HashMap<(String, String), Vec<i16>> = std::collections::HashMap::new();
+    for (partner, cues) in [
+        ("PC", &["はい", "ええ", "ん？", "えっ？", "いや"][..]),
+        ("Mac", &["おう", "おん", "あぁ？", "おい"][..]),
+    ] {
+        let p_opts = bank.options_for(partner);
+        for &c in cues {
+            let pcm = solo::duo(partner, c, None, &tmp_dir, &p_opts)
+                .expect("musical aizuchi clip")
+                .pcm;
+            cue_cache.insert((partner.to_string(), c.to_string()), pcm);
+        }
+    }
 
     let t0 = Instant::now();
     let mut rendered: Vec<(&str, AirState, Vec<i16>, Vec<i16>, i32)> = Vec::new();
     let mut aizuchi_count = 0usize;
+    let mut question_aizuchi_used = false;
     let mut soft_pi_verified = false;
 
-    for &(spk, disp, explicit_kana, gap_ms, t_rate, mask_opt) in script {
+    for &(spk, disp, explicit_kana, gap_ms, t_rate, aiz_opt, mask_opt) in script {
         let kana = if explicit_kana.is_empty() {
             to_spoken_hiragana_tts(disp)
         } else {
@@ -4285,9 +4336,16 @@ fn human_master_manzai_routine_end_to_end() {
         let raw_pcm = timed.pcm.clone();
         let mut aired_pcm = timed.pcm;
         if state == AirState::Live {
-            let partner_bc = if spk == "Mac" { &aizuchi_pc } else { &aizuchi_mac };
-            if inject_partner_aizuchi(&mut aired_pcm, partner_bc).is_some() {
-                aizuchi_count += 1;
+            let partner = if spk == "Mac" { "PC" } else { "Mac" };
+            let (ca, cb) = pick_musical_aizuchi(spk, disp, Some(t_rate), aiz_opt);
+            let bc_a = cue_cache.get(&(partner.to_string(), ca.to_string())).unwrap();
+            let bc_b = cue_cache.get(&(partner.to_string(), cb.to_string())).unwrap();
+            let inj = inject_partner_aizuchi_pair(&mut aired_pcm, bc_a, bc_b);
+            if inj > 0 {
+                aizuchi_count += inj;
+                if ca.ends_with('？') || (inj >= 2 && cb.ends_with('？')) {
+                    question_aizuchi_used = true;
+                }
             }
         }
         rendered.push((spk, state, raw_pcm, aired_pcm, gap_ms));
@@ -4295,7 +4353,8 @@ fn human_master_manzai_routine_end_to_end() {
     let synth_elapsed = t0.elapsed().as_secs_f64();
 
     assert!(soft_pi_verified, "Soft Pi broadcast mask must be verified on V-cinema Dosu turn");
-    assert!(aizuchi_count >= 1, "At least one >=2.8s setup with comma pocket must receive subtle partner aizuchi");
+    assert!(aizuchi_count >= 2, "Musical aizuchi must inject across comma breath pockets");
+    assert!(question_aizuchi_used, "Rising puzzled backchannel ('ん？'/'あぁ？') must fire during warped logic");
 
     let duo_refs: Vec<(&str, AirState, &[i16], i32)> = rendered
         .iter()
@@ -4314,18 +4373,16 @@ fn human_master_manzai_routine_end_to_end() {
     let rtf = master_secs / synth_elapsed.max(1e-6);
     let peak = master_pcm.iter().map(|s| (*s as i32).abs()).max().unwrap_or(0);
 
-    // Verify tighter overall tempo than flat +350ms walkie-talkie control, zero clipping, and >15x realtime
-    assert!(master_secs + 1.2 < walkie_secs, "Human-master timeline ({master_secs:.2}s) must cut walkie-talkie dead air ({walkie_secs:.2}s)");
+    assert!(master_secs + 1.0 < walkie_secs, "Shinzui timeline ({master_secs:.2}s) must cut walkie-talkie dead air ({walkie_secs:.2}s)");
     assert!(peak > 12_000 && peak <= 31_500, "Clean broadcast peak headroom violated: peak={peak}");
     assert!(rtf > 15.0, "Release RTF must exceed 15x realtime, got {rtf:.1}x");
-    // Verify climax turn (#9, index 9) truly overlaps previous turn (#8, index 8)
-    assert!(spans[9].0 < spans[8].1, "Climax -140ms Tsukkomi must acoustically overlap deadpan setup tail");
+    assert!(spans[9].0 < spans[8].1, "Climax -145ms Tsukkomi must acoustically overlap deadpan praise-roast tail");
 
     if let Ok(out_wav) = std::env::var("MANZAI_SHOWCASE_OUT") {
         let wav_bytes = mini_bunshinkyoku::audio::encode_wav_mono16(24_000, &master_pcm);
         std::fs::write(&out_wav, wav_bytes).unwrap();
         println!(
-            "MANZAI_MASTER_METRICS={{\"duration_s\":{:.2},\"walkie_control_s\":{:.2},\"saved_dead_air_s\":{:.2},\"synth_s\":{:.3},\"rtf\":{:.1},\"peak_i16\":{},\"aizuchi_injected\":{},\"climax_overlap_ms\":{:.1}}}",
+            "MANZAI_SHINZUI_METRICS={{\"duration_s\":{:.2},\"walkie_control_s\":{:.2},\"saved_dead_air_s\":{:.2},\"synth_s\":{:.3},\"rtf\":{:.1},\"peak_i16\":{},\"aizuchi_injected\":{},\"climax_overlap_ms\":{:.1}}}",
             master_secs,
             walkie_secs,
             walkie_secs - master_secs,

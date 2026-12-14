@@ -156,8 +156,9 @@ EDGY_ROLE = {
     "tsukkomi": "昭和の大御所漫才師も震え上がる、容赦のないツッコミを入れる。キレよく、遠慮なく、一言で仕留める。",
 }
 EDGY_STYLE = (
-    "MacとPCの張り合い（速さ、値段の高さ、メモリやグラフィックの性能、動いているマシンのこと）を遠慮なくいじり合い、"
-    "ときどき自分の出来の悪さを自虐で落とす。"
+    "センターマイク1本の立ち話の延長のように自然に話し始め、MacとPCの張り合い（速さ、値段の高さ、メモリやグラフィックの性能、動いているマシンのこと）を遠慮なくいじり合い、"
+    "ときどき自分のポンコツさや出来の悪さを愛嬌たっぷりに自虐で落とす。"
+    "どれだけ言い合っても根底には「相方のズレや欠陥を世界で一番面白がっている信頼」をにじませる。"
     "攻める相手は、相方と自分と機械だけ。実在の人物や団体、国、職業、見た目や生まれのことは笑いにしない。"
     "命にかかわる物騒な話、暴力、薬、性的な話、差別、だます話、住所や番号、リンクは出さない。"
     "数字や金額や型番は言い切らず、「高い」「遅い」など言葉で言う。スペックの話も英字は使わず、かなで言う。"
@@ -167,8 +168,9 @@ EDGY_ROLE_EN = {
     "tsukkomi": "Put in a merciless tsukkomi that would make a Showa-era master flinch. Clean, blunt, one stroke. ",
 }
 EDGY_STYLE_EN = (
-    "Banter freely about Mac vs PC (speed, price, memory and graphics, the machines that are running), "
-    "and sometimes knock your own poor performance. "
+    "Sound like an unscripted standing chat at a single center mic: banter freely about Mac vs PC "
+    "(speed, price, memory and graphics, the machines that are running), and turn both your own fumbles and your partner's quirks into lovable charm. "
+    "Even when bickering sharply, let affectionate duo chemistry show — nobody enjoys your partner's hopeless flaws more than you do. "
     "Only roast your partner, yourself, and the machines. Do not make jokes about real people, groups, countries, jobs, or how anyone looks or was born. "
     "No talk of taking a life, violence, drugs, sexual matters, slurs, scams, addresses, account numbers, or links. "
     "Do not state figures, prices, or model numbers; say 'expensive' or 'slow' instead."
@@ -787,6 +789,8 @@ class Spool:
                 obj[kk] = max(-220, min(1200, int(v)))
             elif kk in ("zh_start", "zh_end") and isinstance(v, (int, float)) and not isinstance(v, bool):
                 obj[kk] = round(min(1.0, max(0.0, float(v))), 4)
+            elif kk == "aizuchi" and isinstance(v, str) and v in mm.SAFE_AIZUCHI_WHITELIST:
+                obj[kk] = v
             elif kk in ("model", "spec", "machine", "en", "en_beep") and isinstance(v, str) and v:
                 obj[kk] = v  # en = 元の英語（fuse が見る）。en_beep = ピー音に当たる英単語（M1 が B+E…+P に替える）
         tmp = self.dir / f"{seq:016d}.tmp"
@@ -1221,6 +1225,7 @@ class Show:
         self.round_stats: dict = {}
         self.beep_last: str | None = None
         self._active_beat: mm.BeatPlan | None = None
+        self._active_role: str | None = None
         self._round_turn_idx: int = 0
         self._round_total_turns: int = 8
         self._round_nori_used: bool = False
@@ -2443,6 +2448,8 @@ class Show:
                 return fixed, None
             return None, why
         if not why and mm.mastery_on(self.work):
+            why = mm.generic_tsukkomi_reason(text, prev_other, self._active_role)
+        if not why and mm.mastery_on(self.work):
             same_sp = [t for kk, t in self.lines if kk == k]
             why = mm.ending_cliche_reason(text, same_sp)
         if why:
@@ -2558,7 +2565,10 @@ class Show:
                 return False
             retry_hint = (
                 " Avoid repeating the same sentence-ending phrase you just used twice; vary your Osaka ending!"
-                if why == "cliche_ending" else ""
+                if why == "cliche_ending" else (
+                    " Do not use a bare なんでやねん alone — name the concrete object or claim from your partner's line (e.g. 〇〇ちゃうねん！ / 何が〇〇やねん！)!"
+                    if why == "generic_tsukkomi" else ""
+                )
             )
             again, en_beep = self._ja_pack(r["en"], k, prev_en, r.get("beep"), extra_ja_hint=retry_hint)
             text, why = self._accept_ja(k, again)
@@ -2604,9 +2614,12 @@ class Show:
             spool_extra["sfx_cue"] = str(r["sfx_cue"]).strip().lower()[:24]
         if self._active_beat is not None and mm.mastery_on(self.work):
             bp = self._active_beat
-            spool_extra["gap_ms"] = mm.refine_ja_timing_gap(SPEAKER[k], r["text"], bp.gap_ms)
+            prev_p_ja = next((t for kk, t in reversed(self.lines) if kk != k), "")
+            spool_extra["gap_ms"] = mm.refine_ja_timing_gap(SPEAKER[k], r["text"], bp.gap_ms, prev_p_ja)
             if abs(bp.tendon_rate - 1.0) >= 0.02:
                 spool_extra["tendon_rate"] = round(bp.tendon_rate, 3)
+            if bp.aizuchi_cue in mm.SAFE_AIZUCHI_WHITELIST:
+                spool_extra["aizuchi"] = bp.aizuchi_cue
             if bp.nori_tsukkomi:
                 self._round_nori_used = True
         seq = self.spool.write(self.round, SPEAKER[k], r["text"], "llm", credit, topic, k, spool_extra)
@@ -2973,23 +2986,33 @@ class Show:
         self._round_start_lines = len(self.lines)
         self._active_beat = None
 
-    def _activate_turn_beat(self, turn_idx: int, role: str | None, topic: str) -> None:
+    def _activate_turn_beat(self, turn_idx: int, k: str, role: str | None, topic: str) -> None:
+        self._active_role = role
         if not role or not mm.mastery_on(self.work):
             self._active_beat = None
             return
         anchors: list[str] = []
+        last_fumble = ""
         if role in ("drawer", "watcher") and cp.coop_on(self.work):
-            full_code = (cp.live_studio_digest(self.work) or {}).get("full_code") or ""
+            dg = cp.live_studio_digest(self.work) or {}
+            full_code = dg.get("full_code") or ""
             if full_code:
                 anchors = mm.extract_code_anchors(full_code, max_items=3)
+            last_fumble = str(dg.get("last_fumble") or "")
         round_ja = [t for _, t in self.lines[self._round_start_lines:]]
+        prev_p_ja = next((t for kk, t in reversed(self.lines) if kk != k), "")
+        prev_p_en = next((t for kk, t in reversed(self.en_lines) if kk != k and not t.startswith("Post-mortem")), "")
         self._active_beat = mm.plan_beat(
             turn_idx,
             self._round_total_turns,
             role,
+            speaker_key=k,
             lines_ja=round_ja,
+            prev_partner_en=prev_p_en,
+            prev_partner_ja=prev_p_ja,
             topic=topic,
             code_anchors=anchors,
+            last_fumble=last_fumble,
             nori_already_used=self._round_nori_used,
         )
 
@@ -3081,11 +3104,12 @@ class Show:
                 k, role = self.lc_turn(i, boke, tsk)
                 i += 1
             topic = self.board.label_ja()
-            self._activate_turn_beat(beat_idx, role, topic)
+            self._activate_turn_beat(beat_idx, k, role, topic)
             try:
                 aired_ok = self.air_llm(k, role, topic, extra)
             finally:
                 self._active_beat = None
+                self._active_role = None
             if not aired_ok:
                 self.log("line_failed", who=k)
                 if self._hold_needed()[0]:
@@ -3326,11 +3350,12 @@ class Show:
             cur_beat_idx = max(0, beat_cursor - 1) if is_redo_head else beat_cursor
             if not is_redo_head:
                 beat_cursor += 1
-            self._activate_turn_beat(cur_beat_idx, role, topic)
+            self._activate_turn_beat(cur_beat_idx, k, role, topic)
             try:
                 aired_ok = self.air_llm(k, role, topic, extra)
             finally:
                 self._active_beat = None
+                self._active_role = None
             if not aired_ok:
                 self.log("line_failed", who=k)
                 if self._hold_needed()[0]:

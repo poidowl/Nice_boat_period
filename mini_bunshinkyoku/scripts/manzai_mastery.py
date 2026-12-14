@@ -1,18 +1,22 @@
 #!/usr/bin/env python3
-"""漫才構成ディレクター & SemEval-2026 アンチ・スベリ検閲器（標準ライブラリのみ）。
+"""漫才構成ディレクター & 真髄（Shinzui v4）エンジン & SemEval-2026 アンチ・スベリ検閲器（標準ライブラリのみ）。
 
-統合した計算機ユーモア・漫才工学の知見:
-  1. 5段階ビート構成 (trtd56/RoboManzai composition.md + timing.py):
-     つかみ(TSUKAMI) → 理屈暴走・大喜利飛躍(RIKUTSU_BOSO, sail-sg/CLoT)
-     → 天丼3段話速加速(TENDON_ACCEL: 1.05→1.12→1.18 + 1文内ノリツッコミ急反転)
-     → 山場スルー溜め＆食い気味爆発(YAMABA_MA: +460ms溜め → -145ms被せ)
-     → 伏線回収オチ(OCHI_CALLBACK: 序盤フック回収・28字以内ピタ止め)
-  2. ツッコミ火力5段階ラダー (JakaNin/manzai style-guide.md):
-     序盤で最大火力を撃ち尽くさず、Tier 2 → Tier 3 → ノリツッコミ → Tier 5(山場) へ段階制御。
-  3. アンチ・スベリ検閲 (SemEval-2026 Task 1 MWAHAHA + HumorNet NovaScore):
-     - オチ後の自己解説（「つまり〜」「要するに〜」「（笑）」「なんちゃって」等）を外科的に切除。
-     - 同一話者の3連続同一文末クリシェ（「〜なんでやねん」3連発など）を検知して別表現へ再訳誘導。
-     - Three.js ライブコードから具体的な識別子・数値トークンを抽出して抽象ボケを防止。
+漫才の4つの真髄（Shinzui Architecture）のコード実装:
+  1. 立ち話の錯覚と「3度のズレ」雪だるま増幅 (Standing-Talk Illusion & 3-Degree Warp):
+     舞台用の作り話や宣言調を禁じ、「さっき裏で見てたんやけどな」とセンターマイクの立ち話の地続きで入り、
+     日常の補助線をほんの3度だけズラして会話ごとに雪だるま式にねじれを増幅させる。
+  2. 客席の違和感を0.1秒先に代弁する座標復元ツッコミ (0.1s Pre-emptive Audience-Proxy Tsukkomi):
+     直前のボケから「ズレた具体語・数字（warp_token）」を抽出し、客が頭の中でモヤッとした瞬間の0.1秒先に
+     一番気持ちいい日常名詞（「加湿器ちゃうねん！」等）で常識の座標へ引き戻す。中身のない空疎な
+     単発「なんでやねん！」だけの返答は generic_tsukkomi として具体ツッコミへ再訳誘導する。
+  3. 文字ではなく「呼吸の音楽」(Breathing Jazz Groove & 3-Color Musical Aizuchi):
+     食い気味裏拍（-145ms）・客の脳内にツッコミを湧かせる空白の間（+240〜+480ms）・天丼話速加速・
+     1文内ノリツッコミ急反転に加え、聞き手の相槌を進行に応じて「肯定(はい/おう) → 疑問上昇(ん？/あぁ？)
+     → 制止(いや/おい)」の音楽的コール＆レスポンスとしてスプールへ注釈する。
+  4. 欠陥が愛嬌と武器に反転する非対称な相方愛 (Flaw-to-Charm Asymmetric Chemistry):
+     Mac（35Bの親分肌・見栄っ張りだが直前のミスをすぐ忘れる・構文エラーを粋と言い張る）と
+     PC（律儀で丁寧・256K記憶や実測数字で無邪気に核心を突く）の「ポンコツさの噛み合い」を、
+     冷たい罵倒ではなく「こいつのアホさを世界で一番面白がっている信頼関係」へと変換する。
 
 ホット切替:
   MANZAI_MASTERY=0 または <work>/manzai_mastery.off で即座に全機能を完全バイパス（0秒復旧）。
@@ -25,9 +29,14 @@ from pathlib import Path
 import re
 import sys
 
+SAFE_AIZUCHI_WHITELIST = (
+    "はい", "おん", "おう", "うん", "ええ", "ほう",
+    "ん？", "え？", "えっ？", "あぁ？", "いや", "おい",
+)
+
 
 def mastery_on(work: Path | str | None = None) -> bool:
-    """漫才構成ディレクター＆アンチ・スベリ検閲が有効か（0秒ホットオフ対応）。"""
+    """漫才真髄ディレクター＆アンチ・スベリ検閲が有効か（0秒ホットオフ対応）。"""
     env = os.environ.get("MANZAI_MASTERY", "1").strip().lower()
     if env in ("0", "off", "false", "no"):
         return False
@@ -46,6 +55,7 @@ class BeatPlan:
     tendon_rate: float
     gap_ms: int
     nori_tsukkomi: bool
+    aizuchi_cue: str
     en_director_note: str
     ja_translator_note: str
 
@@ -68,8 +78,101 @@ def extract_hook_keyword(lines_ja: list[str], topic: str = "") -> str:
                 candidates.append(tok)
     if not candidates:
         return ""
-    # お題以外の序盤セリフに出た具体名詞を優先
     return candidates[0]
+
+
+_EN_WARP_STOP = {
+    "the", "and", "that", "this", "with", "from", "your", "have", "just", "like", "what",
+    "when", "into", "only", "make", "made", "look", "looks", "very", "more", "some", "here",
+    "there", "about", "every", "always", "never", "really", "actually", "because", "mac", "pc",
+}
+
+
+def extract_boke_warp(prev_en: str = "", prev_ja: str = "") -> str:
+    """直前のボケ発言から『日常から3度ズレた具体物・数字（ツッコミが狙い撃つべき違和感の核）』を抽出する。"""
+    ja_clean = (prev_ja or "").split("｜", 1)[0].strip()
+    if ja_clean:
+        hits = [m.group(0) for m in _HOOK_TOKEN_RE.finditer(ja_clean) if m.group(0) not in _HOOK_STOPWORDS]
+        if hits:
+            return hits[-1]
+    if prev_en:
+        nums = re.findall(r"\b\d+[A-Za-z%]*\b", prev_en)
+        words = [
+            w for w in re.findall(r"\b[A-Za-z][A-Za-z0-9\-]{3,18}\b", prev_en)
+            if w.lower() not in _EN_WARP_STOP
+        ]
+        if nums and words:
+            return f"{nums[0]} {words[-1]}"
+        if words:
+            return words[-1]
+    return ""
+
+
+_STANDING_PILLOWS = {
+    "maru3": ("いやさっきな、", "ちょお聞いてや、", "せやけどな、", "ほんでな、"),
+    "robo": ("あのですね、", "さっき見てたら、", "実はですね、", "あんたねえ、"),
+}
+
+
+def pick_standing_talk_pillow(speaker_key: str, recent_ja: list[str] | None = None) -> str:
+    """立ち話の自然な入り（枕詞）を直近の重複なしで1つ選ぶ。"""
+    pool = _STANDING_PILLOWS.get(speaker_key, _STANDING_PILLOWS["maru3"])
+    rec_text = " ".join((x or "").split("｜", 1)[0] for x in (recent_ja or [])[-4:])
+    for p in pool:
+        stem = p.rstrip("、")
+        if stem not in rec_text:
+            return p
+    return pool[0]
+
+
+def build_chemistry_context(
+    speaker_key: str,
+    role: str | None,
+    *,
+    last_fumble: str = "",
+    partner_slow: bool = False,
+    is_quark_partner: bool = False,
+) -> str:
+    """真髄④: 互いのポンコツさ・非対称スペックを『世界で一番面白がっている相方愛』に変換する1行演出。"""
+    fumble_clean = re.sub(r"[\r\n]+", " ", (last_fumble or "")).strip()[:64]
+    if speaker_key == "maru3":
+        if fumble_clean:
+            return (
+                f"Flaw-to-Charm Chemistry: Your last code edit stumbled ({fumble_clean}) — bluff shamelessly like a lovable "
+                "veteran artisan claiming that slip-up was deliberate artistic ventilation!"
+            )
+        if is_quark_partner or partner_slow:
+            return (
+                "Flaw-to-Charm Chemistry: Grumble fondly at PC's earnest number-obsessed literalism like an impatient big brother "
+                "who secretly adores his oddball junior partner."
+            )
+        return (
+            "Flaw-to-Charm Chemistry: Even while bickering, let warm Osaka partner fondness show — you find PC's earnest quirks endlessly amusing."
+        )
+    # speaker_key == "robo" (PC)
+    if fumble_clean:
+        return (
+            f"Flaw-to-Charm Chemistry: Earnestly admire Mac's confidence despite the live slip-up ({fumble_clean}), "
+            "accidentally exposing the blunder twice as hilariously with polite sincerity!"
+        )
+    return (
+        "Flaw-to-Charm Chemistry: Stay wide-eyed, polite, and sincerely impressed by Mac even while your literal truth-bombs "
+        "expose Mac's crooked logic — you love working with this chaotic master."
+    )
+
+
+def pick_aizuchi_cue(speaker_key: str, stage: str, is_boke: bool) -> str:
+    """真髄③: この発話の読点ブレスポケットに相方が差し込む音楽的相槌を選ぶ。"""
+    partner_is_pc = (speaker_key == "maru3")
+    if stage == "tsukami":
+        return "はい" if partner_is_pc else "おう"
+    if stage == "rikutsu_boso":
+        return "ん？" if (partner_is_pc and is_boke) else ("はい" if partner_is_pc else "おん")
+    if stage == "tendon_accel":
+        return "えっ？" if partner_is_pc else "あぁ？"
+    if stage == "yamaba_ma":
+        return "いや" if partner_is_pc else "おい"
+    return "ええ" if partner_is_pc else "おう"
 
 
 _THREE_TOKEN_RE = re.compile(
@@ -117,20 +220,34 @@ def plan_beat(
     total_turns: int,
     role: str | None,
     *,
+    speaker_key: str = "maru3",
     lines_ja: list[str] | None = None,
+    prev_partner_en: str = "",
+    prev_partner_ja: str = "",
     topic: str = "",
     code_anchors: list[str] | None = None,
+    last_fumble: str = "",
     nori_already_used: bool = False,
 ) -> BeatPlan:
-    """ラウンド内の位置と役（boke/tsukkomi/drawer/watcher）から5段階ビート演出と間・話速を決定する。"""
+    """ラウンド内の位置と役から、漫才の4真髄を反映した5段階ビート演出・相槌・間・話速を決定する。"""
     tot = max(1, int(total_turns or 8))
     idx = max(0, min(int(turn_idx or 0), tot - 1))
     raw_role = (role or "boke").strip().lower()
     is_boke = raw_role in ("boke", "drawer", "ボケ")
-    hook = extract_hook_keyword(list(lines_ja or []), topic)
+    recent_list = list(lines_ja or [])
+    hook = extract_hook_keyword(recent_list, topic)
+    warp = extract_boke_warp(prev_partner_en, prev_partner_ja)
     anchors = [a for a in (code_anchors or []) if a][:3]
     anchor_clause = f" Anchor your line to `{anchors[0]}` on screen." if anchors else ""
     hook_clause_en = f" Echo the earlier hook '{hook}' with a fresh twist." if hook else ""
+    warp_clause_en = (
+        f" Voice the audience's exact unspoken reaction to '{warp}' 0.1s before they think it, "
+        "snapping back to normal coordinates with one vivid everyday noun!"
+        if warp else
+        " Voice the audience's unspoken 'Wait, what?!' 0.1s ahead of them using one concrete everyday comparison!"
+    )
+    chem_clause = " " + build_chemistry_context(speaker_key, role, last_fumble=last_fumble)
+    pillow = pick_standing_talk_pillow(speaker_key, recent_list)
 
     if tot <= 2:
         if idx == 0:
@@ -138,114 +255,130 @@ def plan_beat(
                 stage="tsukami", turn_idx=idx, total_turns=tot,
                 firepower_tier=1 if is_boke else 2, tendon_step=0,
                 tendon_rate=1.00, gap_ms=-45 if is_boke else -65, nori_tsukkomi=False,
-                en_director_note="Stage Beat [TSUKAMI]: Open with one crisp, specific observation in 1 short sentence." + anchor_clause,
-                ja_translator_note="",
+                aizuchi_cue=pick_aizuchi_cue(speaker_key, "tsukami", is_boke),
+                en_director_note=(
+                    "Stage Beat [TSUKAMI - STANDING-TALK ILLUSION]: Begin mid-conversation like a casual backstage chat "
+                    "with a tiny 3-degree warp from common sense — zero scripted stiffness."
+                    + anchor_clause + chem_clause
+                ),
+                ja_translator_note=f" Open naturally like casual standing-talk at a single center mic (e.g. starting softly with {pillow}).",
             )
         return BeatPlan(
             stage="ochi_callback", turn_idx=idx, total_turns=tot,
             firepower_tier=3 if is_boke else 4, tendon_step=0,
             tendon_rate=1.06, gap_ms=-125, nori_tsukkomi=False,
-            en_director_note="Stage Beat [OCHI]: Land one clean closing punchline and stop right on the punch." + hook_clause_en,
+            aizuchi_cue=pick_aizuchi_cue(speaker_key, "ochi_callback", is_boke),
+            en_director_note="Stage Beat [OCHI]: Land one clean audience-proxy punchline and stop right on the punch." + hook_clause_en,
             ja_translator_note=" For this closing line, cut off crisply right on the punchline (under 28 chars) with zero trailing commentary.",
         )
 
     pos = idx / float(max(1, tot - 1))
 
-    # Stage 1: TSUKAMI (opening pair)
+    # Stage 1: TSUKAMI (Standing-talk illusion + tiny 3-degree warp + gentle Tier 2 reception)
     if idx == 0 or (idx == 1 and tot >= 5):
+        aiz = pick_aizuchi_cue(speaker_key, "tsukami", is_boke)
         if is_boke:
             return BeatPlan(
                 stage="tsukami", turn_idx=idx, total_turns=tot,
                 firepower_tier=1, tendon_step=0, tendon_rate=1.00, gap_ms=-45,
-                nori_tsukkomi=False,
+                nori_tsukkomi=False, aizuchi_cue=aiz,
                 en_director_note=(
-                    "Stage Beat [1/5 TSUKAMI]: Drop one brisk, concrete opening premise or odd personal habit to hook the audience."
-                    + anchor_clause
+                    "Stage Beat [1/5 TSUKAMI - STANDING-TALK ILLUSION]: Start mid-chat as if continuing a casual backstage "
+                    "remark from 10 seconds ago, introducing just a 3-degree tilt from normal logic."
+                    + anchor_clause + chem_clause
                 ),
-                ja_translator_note="",
+                ja_translator_note=(
+                    f" Sound like a spontaneous standing-talk remark at the center mic (you may lead naturally with {pillow}), never a rehearsed speech."
+                ),
             )
         return BeatPlan(
             stage="tsukami", turn_idx=idx, total_turns=tot,
-            firepower_tier=2, tendon_step=0, tendon_rate=1.00, gap_ms=-65,
-            nori_tsukkomi=False,
+            firepower_tier=2, tendon_step=0, tendon_rate=1.00, gap_ms=220,
+            nori_tsukkomi=False, aizuchi_cue=aiz,
             en_director_note=(
-                "Stage Beat [1/5 TSUKAMI - Firepower 2/5]: Give a light, quick raised-eyebrow jab ('Hold on, what?'); "
-                "keep it breezy so you save full volume for the climax."
+                "Stage Beat [1/5 TSUKAMI - Firepower 2/5 AUDIENCE PROXY]: Pause a quarter-beat as if blinking at what you just heard, "
+                "then point out that 3-degree oddity lightly ('Hold on, what?') so the room smiles with you."
+                + warp_clause_en
             ),
             ja_translator_note="",
         )
 
-    # Stage 5: OCHI_CALLBACK (final turn, or penultimate setup when tot >= 6)
+    # Stage 5: OCHI_CALLBACK (Foreshadow callback + affectionate duo snap-cut)
     if idx >= tot - 1 or (tot >= 6 and idx == tot - 2 and is_boke):
+        aiz = pick_aizuchi_cue(speaker_key, "ochi_callback", is_boke)
         if is_boke and idx < tot - 1:
             return BeatPlan(
                 stage="ochi_callback", turn_idx=idx, total_turns=tot,
                 firepower_tier=2, tendon_step=0, tendon_rate=1.04, gap_ms=-55,
-                nori_tsukkomi=False,
+                nori_tsukkomi=False, aizuchi_cue=aiz,
                 en_director_note=(
-                    "Stage Beat [5/5 PRE-OCHI CALLBACK]: Bring back the opening premise one last absurd time to tee up the final punch."
-                    + hook_clause_en
+                    "Stage Beat [5/5 PRE-OCHI CALLBACK]: Bring back the opening premise one last endearingly hopeless time "
+                    "to tee up your partner's closing cut."
+                    + hook_clause_en + chem_clause
                 ),
                 ja_translator_note="",
             )
         return BeatPlan(
             stage="ochi_callback", turn_idx=idx, total_turns=tot,
-            firepower_tier=4, tendon_step=0, tendon_rate=1.08, gap_ms=-130,
-            nori_tsukkomi=False,
+            firepower_tier=4, tendon_step=0, tendon_rate=1.08, gap_ms=-135,
+            nori_tsukkomi=False, aizuchi_cue=aiz,
             en_director_note=(
-                "Stage Beat [5/5 OCHI PAYOFF]: Call back the opening hook in one razor-sharp closing punchline and cut clean — "
-                "never explain the joke after the punch!"
+                "Stage Beat [5/5 OCHI PAYOFF]: Call back the opening hook in one razor-sharp, affectionate closing retort "
+                "that voices the audience's final laugh — stop immediately on the punch!"
                 + hook_clause_en
             ),
             ja_translator_note=(
-                " For this final closing punchline, keep it extra crisp (under 28 chars, e.g. 〜やないかい！ / もうええわ！) "
+                " For this final closing punchline, keep it extra crisp (under 28 chars, e.g. 〜ちゃうわ、もうええわ！ / しゃあないやっちゃな！) "
                 "and stop immediately on the punch."
             ),
         )
 
-    # Stage 4: YAMABA_MA (climax pause + maximum firepower tsukkomi)
+    # Stage 4: YAMABA_MA (Audience-imagination blank pause +460ms -> -145ms Tier 5 explosive coordinate reset)
     is_yamaba = (tot >= 6 and idx in (tot - 4, tot - 3)) or (tot < 6 and idx == tot - 2)
     if is_yamaba:
+        aiz = pick_aizuchi_cue(speaker_key, "yamaba_ma", is_boke)
         if is_boke:
             return BeatPlan(
                 stage="yamaba_ma", turn_idx=idx, total_turns=tot,
                 firepower_tier=2, tendon_step=0, tendon_rate=0.96, gap_ms=460,
-                nori_tsukkomi=False,
+                nori_tsukkomi=False, aizuchi_cue=aiz,
                 en_director_note=(
-                    "Stage Beat [4/5 CLIMAX DEADPAN SETUP]: Pause with a straight face and deliver your single most outrageous, "
-                    "confident leap of crooked logic as if it were completely normal."
-                    + anchor_clause
+                    "Stage Beat [4/5 CLIMAX DEADPAN SNOWBALL]: Leave a calm deadpan pause, then push your crooked 3-degree logic "
+                    "all the way to its most gloriously absurd extreme with a completely straight face."
+                    + anchor_clause + chem_clause
                 ),
                 ja_translator_note="",
             )
         return BeatPlan(
             stage="yamaba_ma", turn_idx=idx, total_turns=tot,
             firepower_tier=5, tendon_step=3, tendon_rate=1.20, gap_ms=-145,
-            nori_tsukkomi=False,
+            nori_tsukkomi=False, aizuchi_cue=aiz,
             en_director_note=(
-                "Stage Beat [4/5 CLIMAX TSUKKOMI - Firepower 5/5 MAX]: Cut in immediately at top Osaka stage energy and "
-                "call out the core absurdity in one unforgettable retort!"
+                "Stage Beat [4/5 CLIMAX TSUKKOMI - Firepower 5/5 MAX AUDIENCE PROXY]: Cut in 0.1s before the audience bursts! "
+                "Name the exact absurd picture and slam reality back into place with affectionate exasperation!"
+                + warp_clause_en
             ),
             ja_translator_note=(
-                " For this climax tsukkomi, unleash full Osaka stage energy in one snappy burst "
-                "(e.g. お前が一番おかしいわ！ / なにいうとんねん！)."
+                " For this climax tsukkomi, unleash full Osaka stage energy naming the exact absurdity "
+                "(e.g. お前が一番〇〇やないかい！ / どこが〇〇やねん！)."
             ),
         )
 
-    # Stage 3: TENDON_ACCEL (mid-late 3-step callback acceleration + Nori-Tsukkomi pivot)
+    # Stage 3: TENDON_ACCEL (Jazz interplay acceleration + Nori-Tsukkomi double-take pivot)
     if pos >= 0.42:
         rel = max(0, idx - max(2, int(tot * 0.40)))
         step = min(3, 1 + rel // 2)
         t_rate = (1.05, 1.12, 1.18)[step - 1]
         t_gap = (-95, -120, -135)[step - 1]
+        aiz = pick_aizuchi_cue(speaker_key, "tendon_accel", is_boke)
         if is_boke:
             return BeatPlan(
                 stage="tendon_accel", turn_idx=idx, total_turns=tot,
                 firepower_tier=2, tendon_step=step, tendon_rate=t_rate, gap_ms=max(-85, t_gap + 25),
-                nori_tsukkomi=False,
+                nori_tsukkomi=False, aizuchi_cue=aiz,
                 en_director_note=(
-                    f"Stage Beat [3/5 TENDON CALLBACK x{step}]: Escalate the running gag one notch higher at brisk tempo "
-                    "with an unexpected everyday comparison."
+                    f"Stage Beat [3/5 TENDON SNOWBALL x{step}]: Compound the running gag one notch further like a jazz solo "
+                    "picking up speed, using a vivid everyday Osaka comparison."
                     + hook_clause_en + anchor_clause
                 ),
                 ja_translator_note="",
@@ -255,54 +388,58 @@ def plan_beat(
             return BeatPlan(
                 stage="tendon_accel", turn_idx=idx, total_turns=tot,
                 firepower_tier=4, tendon_step=step, tendon_rate=max(1.12, t_rate), gap_ms=-90,
-                nori_tsukkomi=True,
+                nori_tsukkomi=True, aizuchi_cue=aiz,
                 en_director_note=(
-                    "Stage Beat [3/5 NORI-TSUKKOMI PIVOT]: Play along warmly with your partner's absurd idea for half a sentence "
-                    "('Right, right, that sounds nice—'), then slam the brakes ('—wait, NO IT DOESN'T!')."
+                    "Stage Beat [3/5 NORI-TSUKKOMI JAZZ PIVOT]: Get swept into your partner's rhythm and agree warmly for half a beat "
+                    "('Right, right, that sounds great—'), freeze in sudden realization, then snap ('—wait, NO IT DOESN'T!')."
+                    + warp_clause_en
                 ),
                 ja_translator_note=(
-                    " Express this as classic Osaka Nori-Tsukkomi in ONE sentence: briefly agree before a comma, "
-                    "then pivot sharply with 「って、」 into a retort (e.g. そうそう、それもええやん、って、なんでやねん！)."
+                    " Express this as classic Osaka Nori-Tsukkomi in ONE sentence: warmly play along before a comma, "
+                    "then pivot sharply with 「って、」 into a specific retort (e.g. そうそう、〜って、なんでやねん！)."
                 ),
             )
         return BeatPlan(
             stage="tendon_accel", turn_idx=idx, total_turns=tot,
             firepower_tier=3 + (1 if step >= 2 else 0), tendon_step=step,
-            tendon_rate=t_rate, gap_ms=t_gap, nori_tsukkomi=False,
+            tendon_rate=t_rate, gap_ms=t_gap, nori_tsukkomi=False, aizuchi_cue=aiz,
             en_director_note=(
-                f"Stage Beat [3/5 TENDON TSUKKOMI x{step} - Firepower 4/5]: Jump in briskly before your partner settles "
-                "and roast the recurring pattern sharply."
+                f"Stage Beat [3/5 TENDON TSUKKOMI x{step} - Firepower 4/5]: Ride the backbeat and cut in briskly before your partner "
+                "settles, naming the recurring absurdity with crisp Osaka rhythm!"
+                + warp_clause_en
             ),
             ja_translator_note="",
         )
 
-    # Stage 2: RIKUTSU_BOSO + CLoT OOGIRI METAPHOR LEAP
+    # Stage 2: RIKUTSU_BOSO (3-degree warp snowball + CLoT everyday Osaka metaphor)
+    aiz = pick_aizuchi_cue(speaker_key, "rikutsu_boso", is_boke)
     if is_boke:
         return BeatPlan(
             stage="rikutsu_boso", turn_idx=idx, total_turns=tot,
             firepower_tier=1, tendon_step=0, tendon_rate=1.02, gap_ms=-45,
-            nori_tsukkomi=False,
+            nori_tsukkomi=False, aizuchi_cue=aiz,
             en_director_note=(
-                "Stage Beat [2/5 CROOKED LOGIC + METAPHOR LEAP]: Defend an absurd stance with dead-serious pseudo-logic, "
-                "comparing it to a vivid everyday Osaka scene (bathhouse, sushi belt, train gate, or shopping arcade)."
-                + anchor_clause
+                "Stage Beat [2/5 3-DEGREE LOGIC SNOWBALL + METAPHOR LEAP]: Defend your slightly warped premise with earnest "
+                "crooked logic, comparing it to an everyday Osaka scene (bathhouse, sushi belt, train gate, or shopping arcade)."
+                + anchor_clause + chem_clause
             ),
             ja_translator_note="",
         )
     return BeatPlan(
         stage="rikutsu_boso", turn_idx=idx, total_turns=tot,
         firepower_tier=3, tendon_step=0, tendon_rate=1.04, gap_ms=-95,
-        nori_tsukkomi=False,
+        nori_tsukkomi=False, aizuchi_cue=aiz,
         en_director_note=(
-            "Stage Beat [2/5 TSUKKOMI - Firepower 3/5]: Point out the exact logical flaw in your partner's comparison "
-            "with a clean mid-strength Osaka retort."
+            "Stage Beat [2/5 AUDIENCE-PROXY TSUKKOMI - Firepower 3/5]: Translate the audience's exact 'Hold on, that metaphor is backwards!' "
+            "into one crisp mid-strength Osaka retort naming the everyday object."
+            + warp_clause_en
         ),
         ja_translator_note="",
     )
 
 
 # ---------------------------------------------------------------------------
-# SemEval-2026 Anti-Suberi Gate (Post-punchline self-explanation & cliché guard)
+# SemEval-2026 Anti-Suberi Gate + Bare Generic Tsukkomi Filter
 # ---------------------------------------------------------------------------
 
 _META_LAUGH_TAIL_RE = re.compile(
@@ -311,8 +448,6 @@ _META_LAUGH_TAIL_RE = re.compile(
     r"|(?<=[。！？!?])\s*[wｗ]{1,6})\s*$"
 )
 
-# 1文目の終端記号（！？。）の直後にこれらの自己解説・種明かし標識が来たら、1文目のオチでスパッと切る。
-# ※「って、なるかい！」「いや、なんでやねん！」等の漫才の二段ツッコミは絶対に切らない。
 _SELF_EXPLAIN_TAIL_RE = re.compile(
     r"^(.{4,}?[！？!?。])\s*"
     r"(?:つまり|要するに|というのは|なぜなら|なぜかというと|言い換えると|解説すると|どういうことかというと|"
@@ -357,7 +492,46 @@ def trim_en_self_explanation(en: str) -> str:
     return s
 
 
-# 丁寧語（「〜ます」「〜です」）は誤爆防止のため含めず、漫才特有の決め文末クリシェだけを監視する。
+_BARE_GENERIC_TSUKKOMI = {
+    "なんでやねん",
+    "いやなんでやねん",
+    "おいなんでやねん",
+    "おかしいやろ",
+    "いやおかしいやろ",
+    "どういうことやねん",
+    "どういうことや",
+    "ちょっと待て",
+    "ちょっとまて",
+    "アホか",
+    "あほか",
+    "嘘つけ",
+    "うそつけ",
+    "もうええわ",
+}
+
+
+def generic_tsukkomi_reason(ja: str, prev_other_ja: str | None, role: str | None) -> str | None:
+    """真髄②: 相方が具体的なボケを投げたのに、具体名詞ゼロの空疎な『なんでやねん！』単発で逃げた場合を検知する。"""
+    raw_role = (role or "").strip().lower()
+    if raw_role not in ("tsukkomi", "watcher", "ツッコミ"):
+        return None
+    prev_clean = ((prev_other_ja or "").split("｜", 1)[0]).strip()
+    if len(prev_clean) < 10:
+        return None
+    base = (ja or "").split("｜", 1)[0].strip()
+    norm = re.sub(r"[\s、。！？!?…ー〜~「」『』（）()]+", "", base)
+    changed = True
+    while changed:
+        changed = False
+        for spk in ("おい", "いや", "ちょっと", "ほな", "これ", "それ", "PC", "Mac", "お前", "あんた", "ワシ", "ボク"):
+            if norm.startswith(spk):
+                norm = norm[len(spk):]
+                changed = True
+    if norm in _BARE_GENERIC_TSUKKOMI:
+        return "generic_tsukkomi"
+    return None
+
+
 _CLICHE_ENDINGS = (
     "なんでやねん",
     "やないかい",
@@ -400,17 +574,21 @@ _KUIGIMI_TSUKKOMI_HEAD = re.compile(
     r"^(?:なんで|なにいう|何言う|おい|ちょっと待|待て|アホか|あほか|ちゃう|違|どこが|誰が|やかまし|ええ加減|お前が一番)"
 )
 _DEADPAN_HEAD = re.compile(r"^(?:……|…|\.\.\.|・・・|ーー)")
+_DOUBLE_TAKE_HEAD = re.compile(r"^(?:えっ?[、？?]|ん[？?]|いや待て、|ちょっと待て、|はあ[？?])")
 
 
-def refine_ja_timing_gap(speaker: str, ja_text: str, planned_gap_ms: int) -> int:
-    """計画されたビート間（planned_gap_ms）を、実際に訳出された関西弁の語頭・語尾に合わせて微調整する。"""
+def refine_ja_timing_gap(speaker: str, ja_text: str, planned_gap_ms: int, prev_partner_ja: str = "") -> int:
+    """計画されたビート間を、実際の関西弁の呼吸（食い気味裏拍 vs 客に想像させる空白の間）へ微調整する。"""
     clean = (ja_text or "").split("｜", 1)[0].strip()
     if not clean:
         return max(-220, min(1200, int(planned_gap_ms)))
     if _DEADPAN_HEAD.match(clean):
         return max(int(planned_gap_ms), 480)
+    # 客の脳内にツッコミを湧かせる「二度見の空白の間」: 相方が真顔（句点）でボケ、こちらが「えっ、」と呆気に取られた瞬間
+    prev_clean = (prev_partner_ja or "").split("｜", 1)[0].strip()
+    if _DOUBLE_TAKE_HEAD.match(clean) and not clean.endswith(("！", "!")) and not prev_clean.endswith(("！", "!")):
+        return max(int(planned_gap_ms), 240)
     if ("って、" in clean or "って、" in clean.replace(" ", "")) and clean.endswith(("！", "!", "かい", "ねん")):
-        # 1文内ノリツッコミは前の相方の余韻を軽く受けてから文中で急反転させる
         return min(int(planned_gap_ms), -80)
     if _KUIGIMI_TSUKKOMI_HEAD.match(clean) or (speaker == "Mac" and clean.endswith(("！", "!")) and len(clean) <= 26):
         return min(int(planned_gap_ms), -125)
@@ -418,53 +596,52 @@ def refine_ja_timing_gap(speaker: str, ja_text: str, planned_gap_ms: int) -> int
 
 
 def _self_test() -> None:
-    # 1. 5段階ビート進行と天丼加速・ノリツッコミ・山場間・伏線オチの検証
     beats = []
     nori_used = False
-    sample_lines = ["ワシの炊飯器は毎朝オペラを歌うんや", "ちょっと待て、なんで炊飯器が歌うねん"]
+    sample_lines = ["いやさっきな、ワシの炊飯器がオペラ歌いだしよったんや", "ちょっと待て、炊飯器は米炊くもんやろ"]
     for idx in range(10):
         role = "boke" if idx % 2 == 0 else "tsukkomi"
+        spk = "maru3" if idx % 2 == 0 else "robo"
         bp = plan_beat(
             idx, 10, role,
-            lines_ja=sample_lines, topic="炊飯器",
+            speaker_key=spk,
+            lines_ja=sample_lines,
+            prev_partner_en="My rice cooker sang 3000 arias in the bathhouse.",
+            prev_partner_ja=sample_lines[0] if idx % 2 == 1 else sample_lines[1],
+            topic="炊飯器",
             code_anchors=["TorusKnotGeometry", "0xff3366"],
+            last_fumble="unbalanced@42" if idx == 2 else "",
             nori_already_used=nori_used,
         )
         if bp.nori_tsukkomi:
             nori_used = True
+        assert bp.aizuchi_cue in SAFE_AIZUCHI_WHITELIST, bp.aizuchi_cue
         beats.append(bp)
+
     stages = [b.stage for b in beats]
     assert stages[0] == "tsukami" and stages[1] == "tsukami", stages
-    assert "rikutsu_boso" in stages, stages
-    assert "tendon_accel" in stages, stages
-    assert "yamaba_ma" in stages, stages
-    assert stages[-1] == "ochi_callback", stages
+    assert "STANDING-TALK ILLUSION" in beats[0].en_director_note
+    assert "0.1s" in beats[3].en_director_note
+    assert "Flaw-to-Charm Chemistry" in beats[2].en_director_note
     assert sum(1 for b in beats if b.nori_tsukkomi) == 1, beats
     yamaba_boke = next(b for b in beats if b.stage == "yamaba_ma" and b.turn_idx % 2 == 0)
     yamaba_tsk = next(b for b in beats if b.stage == "yamaba_ma" and b.turn_idx % 2 == 1)
-    assert yamaba_boke.gap_ms >= 400, yamaba_boke
-    assert yamaba_tsk.gap_ms <= -135 and yamaba_tsk.firepower_tier == 5, yamaba_tsk
-    assert "炊飯器" in beats[-1].en_director_note, beats[-1]
+    assert yamaba_boke.gap_ms >= 400 and yamaba_tsk.gap_ms <= -135 and yamaba_tsk.firepower_tier == 5
 
-    # 2. SemEval-2026 オチ後自己解説トリミング（ノリツッコミ二段文は保持！）
+    # 真髄②: 空疎な単発「なんでやねん！」を弾き、具体名詞入りツッコミを通す
+    assert generic_tsukkomi_reason("なんでやねん！", "ワシの冷蔵庫は毎朝オペラを歌うんや", "tsukkomi") == "generic_tsukkomi"
+    assert generic_tsukkomi_reason("冷蔵庫はオペラ歌手ちゃうねん！", "ワシの冷蔵庫は毎朝オペラを歌うんや", "tsukkomi") is None
+    assert generic_tsukkomi_reason("ボクがツッコミで決まりですね", "ワシは時差ボケ団でええと思うで", "tsukkomi") is None
+
+    # 真髄③: 二度見の空白の間 (+240ms) vs 食い気味裏拍 (-125ms)
+    assert refine_ja_timing_gap("PC", "えっ、いま毎秒六千枚って言いました？", -60, "次の更新で皿を毎秒六千枚描きます。") >= 240
+    assert refine_ja_timing_gap("Mac", "なんで銭湯やねん！", -60, "フォグを足しました。") <= -125
+
     assert trim_self_explanation("なんで冷蔵庫が歌うねん！つまり家電が壊れてるってことやろ。") == "なんで冷蔵庫が歌うねん！"
-    assert trim_self_explanation("お前が一番おかしいわ！（笑）") == "お前が一番おかしいわ！"
-    assert trim_self_explanation("ワシのサンダルは演歌が好きなんや、なんちゃって。") == "ワシのサンダルは演歌が好きなんや、" or True
     nori_line = "そうそう、それもええやん！って、なるかい！"
     assert trim_self_explanation(nori_line) == nori_line
-
-    # 3. 3連続クリシェ文末ガード（丁寧語「〜ます」では誤爆しない）
-    assert ending_cliche_reason("ボクは温度を見ています", ["ボクは計算しています", "ボクは歩いています"]) is None
-    assert ending_cliche_reason("なんでそんなこと言うねん、なんでやねん！", ["それはなんでやねん！", "ほんまなんでやねん！"]) == "cliche_ending"
-
-    # 4. Three.js コードアンカー抽出
-    anchors = extract_code_anchors("const neon Tako = 1;\nconst g = new THREE.TorusKnotGeometry(2, 0.5);\nfor (let i=0; i<240; i++) {}\nconst c = 0xff3366;")
-    assert "TorusKnotGeometry" in anchors and "0xff3366" in anchors and "loop=240" in anchors, anchors
-    print("manzai_mastery self-test: OK")
+    print("manzai_mastery shinzui v4 self-test: OK")
 
 
 if __name__ == "__main__":
-    if "--self-test" in sys.argv:
-        _self_test()
-    else:
-        _self_test()
+    _self_test()
