@@ -2337,11 +2337,13 @@ impl Panel {
         card_fill(&mut img, w, h, 0, 0, w, h, [16, 18, 28]);
         card_fill(&mut img, w, h, 2, 2, w - 4, h - 4, [12, 14, 20]);
         let col = [226, 232, 240];
+        let mut en_y = 24;
         if !self.caption_ja.is_empty() {
-            crate::nukumi_outfit::draw_ui_text_fit(&mut img, w, h, 8, 6, &self.caption_ja, col, w - 16);
+            let drawn = crate::nukumi_outfit::draw_ui_text_wrap(&mut img, w, h, 8, 6, &self.caption_ja, col, w - 16, 18, 4);
+            en_y = 6 + drawn.max(1) as i32 * 18 + 2;
         }
         if !self.caption_en.is_empty() {
-            crate::nukumi_outfit::draw_ui_text(&mut img, w, h, 8, 24, &self.caption_en, col, None);
+            crate::nukumi_outfit::draw_ui_text(&mut img, w, h, 8, en_y, &self.caption_en, col, None);
         }
         let mut y = 50;
         for (line, kind) in self.term_lines.iter().rev().take(((h - 56) / 20) as usize).collect::<Vec<_>>().into_iter().rev() {
