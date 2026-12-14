@@ -1,4 +1,4 @@
-//! TTS-LABO Summit fd491f5: MC otona_french_pop, duo asagaeri_miku (KOE1, 48 kHz).
+//! TTS-LABO Summit 3858bc8: MC otona_midnight, duo asagaeri_miku (KOE1, 48 kHz).
 //! The score and duration remain on the station's 24 kHz clock.
 use super::{grid, hz, val, Frame, PI, TAU};
 const SR: f64 = 48000.;
@@ -75,7 +75,7 @@ struct Env {
 }
 // Per voiced run, leave the station's mora timing intact.
 fn gestures(rows: &[Frame], mc: bool) -> Vec<(f64, f64)> {
-    let (bounce, head, tail) = if mc { (0.8, 0.6, 1.) } else { (1.5, 1.2, 1.6) };
+    let (bounce, head, tail) = if mc { (0.3, 0.25, 0.75) } else { (1.5, 1.2, 1.6) };
     let mut moves = vec![(0., 0.); rows.len()];
     let mut prev = None;
     let mut next = rows.iter().position(|r| hz(r) > 60.);
@@ -113,14 +113,14 @@ fn warp(x: f64, mc: bool) -> f64 {
         t * t * (3. - 2. * t)
     };
     let mid = ramp(850., 1450.) * (1. - 0.5 * ramp(4000., 7500.));
-    let (lo, hi) = if mc { (1.01, 1.07) } else { (1.02, 1.11) };
+    let (lo, hi) = if mc { (0.98, 1.045) } else { (1.02, 1.11) };
     x / (lo + (hi - lo) * mid)
 }
 fn envelopes(rows: &[Frame], vg: &[f64; 28], ag: &[f64; 12], mc: bool) -> Vec<Env> {
-    let (spread, shift, spark) = if mc { (1.28, 1.1, 0.8) } else { (1.38, 2.2, 1.7) };
-    let (base_tilt, coupling, air) = if mc { (-0.38, 1.3, 0.4) } else { (-0.2, 1.35, 0.2) };
+    let (spread, shift, spark) = if mc { (1.22, -1.2, 0.4) } else { (1.38, 2.2, 1.7) };
+    let (base_tilt, coupling, air) = if mc { (-0.55, 1.3, 1.2) } else { (-0.2, 1.35, 0.2) };
     let (chest, nasal, brightness, center) = if mc {
-        (0.9, 5.9, 1.2, 2250.)
+        (0.2, 6.3, 0.85, 2100.)
     } else {
         (1.2, 5.6, 2.3, 2350.)
     };
@@ -229,7 +229,7 @@ fn balance(x: f64, g: [f64; 2]) -> f64 {
 }
 fn crystal(env: &[Env], vg: &[f64; 28], ag: &[f64; 12], mc: bool) -> Vec<f32> {
     let (warmth, high, attack, release) = if mc {
-        (1.4, 18.6, 0.005, 0.0125)
+        (2.6, 18.6, 0.0068, 0.016)
     } else {
         (1., 18.8, 0.0036, 0.009)
     };
