@@ -1,6 +1,7 @@
-//! Astra Solo 02 for the two manzai seats. Share the station's kana tokenizer,
-//! the KOE1 renderer and mouth types. No guide waveform and no second synth.
-//! One 10 ms score drives pitch, articulation, lip-sync and subtitle onsets.
+//! Astra Solo 02 for the two manzai seats — Yasukiyo Keihan Prosody Edition.
+//! Share the station's kana tokenizer, the KOE1 renderer and mouth types.
+//! No guide waveform and no second synth. One 10 ms score drives Keihan
+//! terrace-and-waterfall pitch, comedic rubato, articulation, lip-sync and masks.
 #[path = "summit.rs"]
 mod summit;
 pub fn summit_voice(reading: &str, targets: &[&str]) -> Option<crate::kuda::TimedUtterance> {
@@ -11,7 +12,9 @@ use super::{
     energy, erb, grid, hz, interp, level, q, render, resolve, set, steady_distance, val, Control,
     Frame, H,
 };
-use crate::kuda::text::{decode_mora, eff_place, Consonant as C, MoraKind::*, Place, Vowel::*};
+use crate::kuda::text::{
+    decode_mora, eff_place, Consonant as C, DecodedMora, MoraKind::*, Place, Vowel, Vowel::*,
+};
 use crate::kuda::{mouth_spans, parse_moras, MoraEvent, TimedUtterance};
 use crate::manzai::VoiceOverride;
 use crate::roles::{cast_role, Role};
@@ -63,31 +66,93 @@ impl Score {
     }
 }
 
-// Pitch targets are held across a mora. The shared oscillator interpolates
-// across boundaries, including the small final lift on questions.
 #[derive(Clone, Copy, PartialEq)]
 enum Seat {
     Pc,
     Mac,
 }
+
+// True when a bare vowel mora lengthens the preceding syllable (しゃあ, ちい,
+// ねえ, めえ, けい, しょう) rather than starting a lexical verb like いう.
+fn is_vowel_ext(prev_raw: &str, prev_v: Option<Vowel>, cur_c: C, cur_v: Option<Vowel>, cur_raw: &str) -> bool {
+    if cur_c != C::None {
+        return false;
+    }
+    match (prev_v, cur_v) {
+        (Some(a), Some(b)) if a == b => true,
+        (Some(E), Some(I)) if cur_raw == "イ" => true,
+        (Some(O), Some(U)) if cur_raw == "ウ" && prev_raw != "オ" => true,
+        _ => false,
+    }
+}
+
+fn clause_spans_decoded(units: &[DecodedMora]) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < units.len() {
+        if units[i].kind == Pau {
+            i += 1;
+            continue;
+        }
+        let s = i;
+        while i < units.len() && units[i].kind != Pau {
+            i += 1;
+        }
+        out.push((s, i));
+    }
+    out
+}
+
+// Yasukiyo comedic clock: Mac (Yasushi) holds phrase-initial callouts/setups
+// then fires rapid-fire machine-gun retorts with short impatient breaths;
+// PC (Kiyoshi) stretches earnest openings and long vowels with poised pauses.
 fn score(text: &str, seat: Seat, speed: f64) -> Option<Score> {
     let units: Vec<_> = parse_moras(text).iter().map(|m| decode_mora(m)).collect();
     if units.is_empty() || units.len() > 400 {
         return None;
     }
+    let clauses = clause_spans_decoded(&units);
+    let mut clause_meta = vec![(0usize, 1usize); units.len()];
+    for &(s, e) in &clauses {
+        let len = e - s;
+        for (k, slot) in clause_meta[s..e].iter_mut().enumerate() {
+            *slot = (k, len);
+        }
+    }
+
     let mut sc = Score::default();
-    let dur = |n: usize| (n as f64 / speed).round() as usize;
+    let dur = |n: usize| if n == 0 { 0 } else { ((n as f64 / speed).round() as usize).max(1) };
     sc.rest(5);
     let mut pos = 0;
+    let mut last_clause_len = 0usize;
     let mut was_devoiced = false;
     let mut prior = None;
+    let mut prior_raw = "";
     let mut spent = 0;
+    let trimmed_q = text.trim_end().ends_with(['?', '？']);
     for (i, m) in units.iter().enumerate() {
         if m.kind == Pau {
-            sc.rest(dur(20));
+            let pause_ticks = match seat {
+                Seat::Mac => {
+                    if last_clause_len > 0 && last_clause_len <= 3 {
+                        18
+                    } else {
+                        14
+                    }
+                }
+                Seat::Pc => {
+                    if last_clause_len > 0 && last_clause_len <= 5 {
+                        23
+                    } else {
+                        19
+                    }
+                }
+            };
+            sc.rest(dur(pause_ticks));
             pos = 0;
             spent = 0;
             prior = None;
+            prior_raw = "";
             was_devoiced = false;
             continue;
         }
@@ -103,28 +168,91 @@ fn score(text: &str, seat: Seat, speed: f64) -> Option<Score> {
             pos = 0;
             spent = 0;
         }
+        let (c_pos, c_len) = clause_meta[i];
+        last_clause_len = c_len;
         let end = next.is_none_or(|n| n.kind == Pau);
-        let question = next.is_none() && text.trim_end().ends_with(['?', '？']);
+        let utt_end = units[i + 1..].iter().all(|n| n.kind == Pau);
+        let question = utt_end && trimmed_q;
         let v = if m.kind == Long { Some(prior?) } else { m.v };
+        let v_ext = m.kind == Cv && is_vowel_ext(prior_raw, prior, m.c, v, &m.raw);
+        let next_is_q = next.is_some_and(|n| n.kind == Q);
+        let next_is_ext = next.is_some_and(|n| {
+            n.kind == Long || (n.kind == Cv && is_vowel_ext(&m.raw, v, n.c, n.v, &n.raw))
+        });
         prior = v;
+        prior_raw = &m.raw;
         let devoiced = !was_devoiced
             && matches!(v, Some(I | U))
             && unvoiced(m.c)
             && next.is_some_and(|n| n.kind == Cv && unvoiced(n.c));
         let nc = dur(ticks(m.c));
-        let nv = dur(if m.kind == Q {
-            9
-        } else if m.kind == N {
-            10
+        let base_nv = if m.kind == Q {
+            if seat == Seat::Mac { 7 } else { 9 }
         } else if devoiced {
             5
+        } else if m.kind == N {
+            match seat {
+                Seat::Mac => {
+                    if c_len >= 5 && c_pos >= 2 && !end {
+                        7
+                    } else {
+                        9
+                    }
+                }
+                Seat::Pc => {
+                    if c_pos <= 2 {
+                        11
+                    } else if c_len >= 7 && c_pos >= 4 && !end {
+                        8
+                    } else {
+                        10
+                    }
+                }
+            }
         } else if end {
-            13
+            match seat {
+                Seat::Mac => {
+                    if question {
+                        13
+                    } else if c_len <= 2 {
+                        12
+                    } else {
+                        11
+                    }
+                }
+                Seat::Pc => 14,
+            }
         } else if m.kind == Long {
-            11
+            if seat == Seat::Mac { 10 } else { 13 }
+        } else if v_ext {
+            if seat == Seat::Mac { 8 } else { 11 }
+        } else if next_is_q {
+            10
         } else {
-            9
-        });
+            match seat {
+                Seat::Mac => {
+                    if c_pos == 0 && c_len <= 3 {
+                        12
+                    } else if c_pos == 0 {
+                        10
+                    } else if c_len >= 5 && c_pos >= 2 && !next_is_ext {
+                        6
+                    } else {
+                        8
+                    }
+                }
+                Seat::Pc => {
+                    if c_pos == 0 {
+                        11
+                    } else if c_len >= 7 && c_pos >= 4 && !next_is_ext {
+                        7
+                    } else {
+                        9
+                    }
+                }
+            }
+        };
+        let nv = dur(base_nv);
         let start = sc.f0_fr.len();
         let place = next.and_then(|n| eff_place(n.c, n.v, n.pal));
         sc.events.push(MoraEvent {
@@ -142,7 +270,7 @@ fn score(text: &str, seat: Seat, speed: f64) -> Option<Score> {
             devoiced,
             is_phrase_start: pos == 0,
             is_phrase_end: end,
-            is_utt_end: next.is_none(),
+            is_utt_end: utt_end,
         });
         was_devoiced = devoiced;
         spent += nc + nv;
@@ -284,7 +412,6 @@ fn soften_air(sc: &Score, rows: &mut [Frame]) {
                 let peak = val(*row[40..].iter().max().unwrap());
                 ((peak + 55.) * 0.48).clamp(0., 8.)
             } else if i >= release && hz(row) > 0. && !e.devoiced {
-                // Ease in across the vowel boundary. Spare the consonant.
                 (2. * (i - release) as f64 + 1.).min(4.)
             } else {
                 continue;
@@ -294,7 +421,6 @@ fn soften_air(sc: &Score, rows: &mut [Frame]) {
                 .zip([1., 1., 1., 1., 1., 1., 1., 0.94, 0.84, 0.72, 0.48, 0.20])
             {
                 if *v > 0 {
-                    // Keep the same random draws on all subsequent frames.
                     *v = q(val(*v) - cut * weight).max(1);
                 }
             }
@@ -305,7 +431,6 @@ fn soften_air(sc: &Score, rows: &mut [Frame]) {
 // Only after inflection: the energy estimate needs the pitches we actually play.
 // Keep the robot clock, consonants, devoicing and the glide into a palatal vowel.
 fn mac_smile(sc: &Score, rows: &mut [Frame]) {
-    // Approximate the 255 independent bins of render() by ERB cell widths.
     let air = grid::<12>(11000.);
     let widths: [f64; 12] = std::array::from_fn(|j| {
         let left = if j == 0 {
@@ -360,8 +485,6 @@ fn mac_smile(sc: &Score, rows: &mut [Frame]) {
                 0.
             };
             let cut = (noise - voice + 39.).clamp(0., 14.) * onset;
-            // Fade the air along with the tone. Keep all active noise bins
-            // nonzero so later cycles consume the same sequence of random draws.
             for (x, w) in m[40..]
                 .iter_mut()
                 .zip([0.65, 0.7, 0.8, 0.9, 1., 1., 1., 1., 1., 0.9, 0.7, 0.55])
@@ -370,8 +493,6 @@ fn mac_smile(sc: &Score, rows: &mut [Frame]) {
                     *x = q(val(*x) - w * cut - 4.5 * release).max(1);
                 }
             }
-            // Round the vowel, then let go. Lift only weak upper harmonics
-            // above the 5.4 kHz knot. Do not boost the sibilant region.
             for (j, x) in m[4..32].iter_mut().enumerate() {
                 if *x == 0 {
                     continue;
@@ -402,8 +523,6 @@ fn soften_edges(sc: &Score, rows: &mut [Frame]) {
         for i in a..end.min(b + 6) {
             let m = &mut rows[i];
             let dt = i as f64 + 0.5 - b as f64;
-            // A broad hiss identifies the consonant. Only rein in prominent
-            // peaks and soften the last burst approaching the vowel.
             if dt < 1. {
                 let peak = val(*m[46..].iter().max().unwrap());
                 let cut = ((peak + 64.) * 0.18).clamp(0., 3.2);
@@ -416,8 +535,6 @@ fn soften_edges(sc: &Score, rows: &mut [Frame]) {
                     }
                 }
             }
-            // Estimate the strongest upper partial relative to the whole
-            // voiced frame. Concentrate on the first few cycles of the vowel.
             let f = hz(m);
             if f == 0. || dt < -3. {
                 continue;
@@ -438,9 +555,6 @@ fn soften_edges(sc: &Score, rows: &mut [Frame]) {
     }
 }
 
-// R3. Carry a little of the consonant into the vowel in linear power.
-// Normalize each source frame's kernel inside this mora. Silent cells stay
-// closed so the renderer keeps the same noise draw sequence.
 fn carry_air(span: &mut [Frame], lag: f64) {
     let mix = [0.05, 0.10, 0.20, 0.60, 0.86, 0.95, 0.96, 0.91, 0.50];
     let mut tail = vec![[0.; 9]; span.len()];
@@ -467,10 +581,7 @@ fn carry_air(span: &mut [Frame], lag: f64) {
     }
 }
 
-// Roll off the upper partials at release, then reopen by 50 ms. Compress
-// the hiss according to its own peak, including devoiced syllables.
 fn clear_release(sc: &Score, rows: &mut [Frame]) {
-    // Maximum cuts in dB at the upper ERB knots of each generator.
     let voice = [
         0.022, 0.4403, 0.9183, 1.4647, 2.7957, 5.254, 8.036, 9.8489, 11.921, 13.1778, 13.5512,
         13.9779, 12.1372, 9.888, 6.8083, 3.7865, 2.5795, 1.2,
@@ -495,7 +606,6 @@ fn clear_release(sc: &Score, rows: &mut [Frame]) {
             carry_air(&mut rows[a..end.min(b + 4)], lag);
         }
         for (offset, row) in rows[a..end].iter_mut().enumerate() {
-            // Frame centres in 10 ms ticks relative to the vowel onset.
             let t = (a + offset) as f64 + 0.5 - b as f64;
             let attack = interp(
                 &[
@@ -520,43 +630,730 @@ fn clear_release(sc: &Score, rows: &mut [Frame]) {
     }
 }
 
-// Read only the pitch plan, without synthesizing a guide waveform. Match
-// consonant and vowel spans independently so the mouth stays on Solo time.
+// --- Yasukiyo Keihan-Style (京阪式) Prosody Planner ---
+// Replaces Tokyo penultimate arches + 55% walking-bass domes with horizontal
+// High/Low terraces (棚) and sharp 1-mora waterfall drops (滝).
+
+#[derive(Clone, Copy, PartialEq)]
+enum KeihanReg {
+    High,
+    Low,
+}
+
+struct BunsetsuPlan {
+    reg: KeihanReg,
+    // Index within `start..end` after which H drops sharply to L.
+    // For Low-start, moras before `rise` stay flat on L, moras `rise..=kernel` sit on H.
+    rise: usize,
+    kernel: Option<usize>,
+    focus: bool,
+    polite_nod: bool,
+}
+
+fn concat_raw(slice: &[MoraEvent]) -> String {
+    let mut s = String::new();
+    for e in slice {
+        s.push_str(&e.raw);
+    }
+    s
+}
+
+fn starts_with_bound_tail(rem: &str) -> bool {
+    const BOUND: &[&str] = &[
+        "トンネン", "テンネン", "テンノワ", "テンノハ", "テルンデスヨ", "ルンデスヨ", "テルン", "ルン", "ンデスヨ", "ヤンケ", "ヤガナ", "ヘンガナ",
+        "ヘン", "チュウネン", "ヤロ", "カイナ", "ワイナ", "マンガナ", "デンガナ", "デスヤン",
+        "マスヤン", "デスヨ", "マスヨ", "ヤネン", "ネン", "ガナ", "ヤン", "ダス", "ナイ", "ナカ",
+    ];
+    BOUND.iter().any(|p| rem.starts_with(p))
+}
+
+fn starts_with_particle(rem: &str) -> bool {
+    const P: &[&str] = &[
+        "カラ", "マデ", "ヨリ", "ケド", "ノニ", "タラ", "ナラ", "ワ", "ハ", "ガ", "ヲ", "ニ",
+        "デ", "ト", "モ", "ノ", "ヤ", "カ", "ナ", "ヨ", "ネ",
+    ];
+    P.iter().any(|p| rem.starts_with(p))
+}
+
+fn bonded_mora(clause: &[MoraEvent]) -> Vec<bool> {
+    let mut b = vec![false; clause.len()];
+    for k in 1..clause.len() {
+        let prev = &clause[k - 1];
+        let cur = &clause[k];
+        b[k] = matches!(cur.kind, Long | N | Q)
+            || is_vowel_ext(&prev.raw, prev.v, cur.c, cur.v, &cur.raw);
+    }
+    b
+}
+
+fn split_kansai_bunsetsu(clause: &[MoraEvent]) -> Vec<(usize, usize)> {
+    let n = clause.len();
+    if n <= 4 {
+        if n == 4 && concat_raw(clause) == "イヤイヤ" {
+            return vec![(0, 2), (2, 4)];
+        }
+        return vec![(0, n)];
+    }
+    let bonded = bonded_mora(clause);
+    let mut spans = Vec::new();
+    let mut s = 0usize;
+    let mut k = 1usize;
+    while k < n {
+        let len = k - s;
+        let left = n - k;
+        if bonded[k] || len < 2 || left < 2 {
+            k += 1;
+            continue;
+        }
+        let head = concat_raw(&clause[s..k]);
+        let rem = concat_raw(&clause[k..]);
+        let prev_raw = clause[k - 1].raw.as_str();
+        let prev2 = if len >= 2 {
+            concat_raw(&clause[k - 2..k])
+        } else {
+            String::new()
+        };
+
+        let mut cut = false;
+        // 1. Fixed Kansai head words / colloquial particle-drop pronouns & modifiers.
+        const HEADS_ANY: &[&str] = &[
+            "オコルデ", "シャアナイ", "チイサナ", "オオキナ", "コツコツト", "ホンマニ",
+            "アンタネエ", "チョット", "イッショウ", "イッショー", "ケーサン", "イヤ",
+        ];
+        const HEADS_NO_PART: &[&str] = &[
+            "ナニ", "ナンデ", "ワシ", "ボク", "オレ", "アンタ", "オマエ", "ソレ", "コレ",
+            "アレ", "ソコ", "ココ", "ドコ", "コツコツ", "メッチャ", "ムッチャ", "ヤッパリ",
+        ];
+        if HEADS_ANY.contains(&head.as_str()) && !rem.starts_with("ネン") && !rem.starts_with("ヤロ") {
+            cut = true;
+        } else if HEADS_NO_PART.contains(&head.as_str())
+            && (!starts_with_particle(&rem) || rem.starts_with("ヤナイ") || rem.starts_with("ヤッチャ"))
+            && !starts_with_bound_tail(&rem)
+        {
+            cut = true;
+        }
+        // 2. Two-mora grammatical particles.
+        if !cut
+            && len >= 3
+            && matches!(prev2.as_str(), "カラ" | "マデ" | "ヨリ" | "ケド" | "ノニ" | "タラ")
+            && !starts_with_bound_tail(&rem)
+        {
+            cut = true;
+        }
+        // 3. Single-mora topic / case particles (avoiding common verb stems like チガウ / マワス).
+        if !cut && matches!(prev_raw, "ワ" | "ハ" | "ガ" | "ヲ" | "モ") {
+            let stem_trap = matches!(
+                head.as_str(),
+                "チガ" | "ネガ" | "サガ" | "アガ" | "マガ" | "カワ" | "マワ" | "サワ" | "コワ" | "オモ"
+            );
+            if !stem_trap && !starts_with_bound_tail(&rem) {
+                cut = true;
+            }
+        }
+        if !cut
+            && len >= 3
+            && matches!(prev_raw, "ニ" | "デ" | "ト")
+            && !(prev_raw == "デ" && (rem.starts_with("ス") ))
+            && !starts_with_bound_tail(&rem)
+            && !starts_with_particle(&rem)
+        {
+            cut = true;
+        }
+        // 4. Sino-Japanese / loanword compound boundary after Long / N / E+イ / O+ウ (4+ moras).
+        if !cut
+            && len >= 4
+            && left >= 3
+            && bonded[k - 1]
+            && clause[k - 1].kind != Q
+            && !starts_with_bound_tail(&rem)
+            && !starts_with_particle(&rem)
+        {
+            cut = true;
+        }
+        // 5. Fallback safety split for very long runs.
+        if !cut && len >= 6 && left >= 3 && !starts_with_bound_tail(&rem) {
+            cut = true;
+        }
+
+        if cut {
+            spans.push((s, k));
+            s = k;
+        }
+        k += 1;
+    }
+    spans.push((s, n));
+    spans
+}
+
+fn snap_kernel_out_of_bond(clause: &[MoraEvent], bonded: &[bool], s: usize, e: usize, k: usize) -> usize {
+    let w = e - s;
+    let mut idx = k.min(w.saturating_sub(1));
+    // If mora `idx + 1` is a long-vowel extension of `idx`, move the drop AFTER the long vowel
+    // (or before `idx` if `idx + 1 == w`), so we never break pitch mid-long-vowel!
+    if idx + 1 < w && bonded[s + idx + 1] && clause[s + idx + 1].kind != N && clause[s + idx + 1].kind != Q {
+        if idx + 2 < w {
+            idx += 1;
+        } else if idx > 0 {
+            idx -= 1;
+        }
+    }
+    // Never place kernel right before Q (`ッ`): shift across `ッ` or before pre-Q if needed.
+    if idx + 1 < w && clause[s + idx + 1].kind == Q && idx > 0 {
+        idx -= 1;
+    }
+    idx
+}
+
+fn plan_bunsetsu(
+    clause: &[MoraEvent],
+    bonded: &[bool],
+    s: usize,
+    e: usize,
+    is_last_in_clause: bool,
+) -> BunsetsuPlan {
+    let w = e - s;
+    let surface = concat_raw(&clause[s..e]);
+    let polite_nod = surface.ends_with("デスヤン")
+        || surface.ends_with("マスヤン")
+        || surface.ends_with("デスヨ")
+        || surface.ends_with("マスヨ")
+        || surface.ends_with("ヤネン");
+
+    // 1. Explicit Keihan Kansai lexicon & high-frequency construction templates.
+    if matches!(
+        surface.as_str(),
+        "ナニ" | "ワシ" | "ワシガ" | "ワシワ" | "ボク" | "ボクモ" | "ボクワ"
+            | "チイサナ" | "オオキナ" | "イッショウ" | "イッショー" | "ケイサン" | "ケーサン"
+    ) {
+        return BunsetsuPlan {
+            reg: KeihanReg::High,
+            rise: 0,
+            kernel: None,
+            focus: matches!(surface.as_str(), "チイサナ" | "イッショウ" | "イッショー"),
+            polite_nod: false,
+        };
+    }
+    if matches!(surface.as_str(), "オイ" | "コラ" | "イヤ" | "マテ") {
+        return BunsetsuPlan {
+            reg: KeihanReg::High,
+            rise: 0,
+            kernel: Some(0),
+            focus: true,
+            polite_nod: false,
+        };
+    }
+    if surface == "チョット" {
+        return BunsetsuPlan {
+            reg: KeihanReg::High,
+            rise: 0,
+            kernel: Some(0),
+            focus: true,
+            polite_nod: false,
+        };
+    }
+    if matches!(surface.as_str(), "ソレ" | "コレ" | "アレ" | "ソコ" | "ココ" | "ドコ") {
+        return BunsetsuPlan {
+            reg: KeihanReg::Low,
+            rise: w.saturating_sub(1),
+            kernel: None,
+            focus: false,
+            polite_nod: false,
+        };
+    }
+    if surface == "シカシ" {
+        return BunsetsuPlan {
+            reg: KeihanReg::Low,
+            rise: 1,
+            kernel: Some(1),
+            focus: true,
+            polite_nod: false,
+        };
+    }
+    if surface.starts_with("コツコツ") {
+        return BunsetsuPlan {
+            reg: KeihanReg::Low,
+            rise: 2.min(w - 1),
+            kernel: Some(2.min(w - 1)),
+            focus: true,
+            polite_nod: false,
+        };
+    }
+    if surface.starts_with("オコルデ")
+        || surface.starts_with("シャアナイ")
+        || surface.starts_with("チガウ")
+        || surface.starts_with("ホンマ")
+        || surface.starts_with("アンタネ")
+    {
+        let k = snap_kernel_out_of_bond(clause, bonded, s, e, 2.min(w.saturating_sub(2)));
+        return BunsetsuPlan {
+            reg: KeihanReg::High,
+            rise: 0,
+            kernel: Some(k),
+            focus: true,
+            polite_nod,
+        };
+    }
+    if surface.starts_with("メエイッパ") || surface.starts_with("メイッパ") {
+        let k = w.saturating_sub(2);
+        return BunsetsuPlan {
+            reg: KeihanReg::High,
+            rise: 0,
+            kernel: Some(k),
+            focus: true,
+            polite_nod: false,
+        };
+    }
+    if surface.starts_with("イウト") || surface.starts_with("イウテ") || matches!(surface.as_str(), "ケンメイ" | "ケンメー") {
+        return BunsetsuPlan {
+            reg: KeihanReg::High,
+            rise: 0,
+            kernel: Some(1.min(w - 1)),
+            focus: true,
+            polite_nod,
+        };
+    }
+    if surface.starts_with("コト") {
+        let rise = (w.saturating_sub(2)).max(1);
+        return BunsetsuPlan {
+            reg: KeihanReg::Low,
+            rise,
+            kernel: Some(rise),
+            focus: false,
+            polite_nod: false,
+        };
+    }
+
+    // 2. General Osaka verbal / auxiliary tail patterns.
+    let tail_drop_len = [
+        ("テルンデスヨ", 5usize),
+        ("ルンデスヨ", 4),
+        ("デスヤン", 3),
+        ("マスヤン", 3),
+        ("トンネン", 4),
+        ("テンネン", 3),
+        ("テンノハ", 4),
+        ("テンノワ", 4),
+        ("ヤナイネン", 3),
+        ("ヤッチャナ", 1),
+        ("ヘンガナ", 3),
+        ("ヤガナ", 2),
+        ("ヤロナ", 3),
+        ("ヤロ", 2),
+        ("ヤンケ", 2),
+        ("デスヨ", 2),
+        ("マスヨ", 2),
+        ("ヤネン", 2),
+    ]
+    .iter()
+    .find_map(|&(pat, drop_n)| surface.ends_with(pat).then_some(drop_n));
+
+    let heavy_voiced_onset = matches!(clause[s].c, C::G | C::Z | C::J | C::D | C::B)
+        && w >= 4
+        && matches!(clause.get(s + 1).map(|m| m.kind), Some(N | Q));
+    let low_aux_verb = surface.starts_with("ヤッ")
+        || surface.starts_with("シテ")
+        || surface.starts_with("ヤナ")
+        || heavy_voiced_onset;
+
+    if let Some(drop_n) = tail_drop_len {
+        let k_raw = w.saturating_sub(drop_n + 1);
+        let k = snap_kernel_out_of_bond(clause, bonded, s, e, k_raw);
+        let reg = if low_aux_verb {
+            KeihanReg::Low
+        } else {
+            KeihanReg::High
+        };
+        let rise = if reg == KeihanReg::Low {
+            if heavy_voiced_onset {
+                2.min(k)
+            } else {
+                k.max(1).min(w - 1)
+            }
+        } else {
+            0
+        };
+        return BunsetsuPlan {
+            reg,
+            rise,
+            kernel: Some(k),
+            focus: false,
+            polite_nod,
+        };
+    }
+
+    // 3. General default for unseen content words (coding terms, nouns, verbs).
+    let ends_particle = matches!(
+        clause[e - 1].raw.as_str(),
+        "ワ" | "ハ" | "ガ" | "ヲ" | "モ" | "ノ" | "ニ" | "デ" | "ト"
+    );
+    if !is_last_in_clause && (w <= 3 && ends_particle || (w == 4 && bonded[e - 1])) {
+        // Unaccented Keihan High-Terrace noun/compound (`シェーダー`, `マックガ`, `キョウモ`).
+        return BunsetsuPlan {
+            reg: KeihanReg::High,
+            rise: 0,
+            kernel: None,
+            focus: false,
+            polite_nod: false,
+        };
+    }
+    let reg = if heavy_voiced_onset || (matches!(clause[s].c, C::D | C::B | C::Z) && w >= 4) {
+        KeihanReg::Low
+    } else {
+        KeihanReg::High
+    };
+    let k_raw = if ends_particle && w >= 3 {
+        w - 2
+    } else {
+        w.saturating_sub(2)
+    };
+    let k = snap_kernel_out_of_bond(clause, bonded, s, e, k_raw);
+    let rise = if reg == KeihanReg::Low {
+        k.max(1).min(w - 1)
+    } else {
+        0
+    };
+    BunsetsuPlan {
+        reg,
+        rise,
+        kernel: (w >= 2).then_some(k),
+        focus: false,
+        polite_nod: false,
+    }
+}
+
+// Build a 10 ms frame-accurate Keihan-style Yasukiyo pitch curve in semitones
+// relative to the speaker's center register.
+fn build_yasukiyo_semis(sc: &Score, seat: Seat, is_question: bool, total_frames: usize) -> Vec<f64> {
+    // Close clauses on both explicit punctuation (`is_phrase_end`) and `spent >= 410`
+    // auto-breaths (which start a new phrase without setting `is_phrase_end` on the prior mora).
+    let mut clauses: Vec<(usize, usize)> = Vec::new();
+    let mut cs = 0usize;
+    for (idx, ev) in sc.events.iter().enumerate() {
+        if ev.is_phrase_start && idx > cs {
+            clauses.push((cs, idx));
+            cs = idx;
+        } else if ev.is_phrase_start {
+            cs = idx;
+        }
+    }
+    if cs < sc.events.len() {
+        clauses.push((cs, sc.events.len()));
+    }
+
+    let n_ev = sc.events.len();
+    let mut mora_st = vec![0.0f64; n_ev];
+    let mut is_kernel_bite = vec![false; n_ev];
+    let num_clauses = clauses.len();
+
+    for (ci, &(c_start, c_end)) in clauses.iter().enumerate() {
+        let clause = &sc.events[c_start..c_end];
+        let bonded = bonded_mora(clause);
+        let spans = split_kansai_bunsetsu(clause);
+        let prev_short = ci > 0 && (clauses[ci - 1].1 - clauses[ci - 1].0) <= 3;
+
+        // Utterance-level phrasing: Mac punches retort clauses and drops into boyaki on closing clauses.
+        let clause_shift = match seat {
+            Seat::Mac => {
+                if ci == 0 {
+                    0.15
+                } else if ci == 1 && (prev_short || num_clauses >= 3) {
+                    0.35
+                } else if ci + 1 == num_clauses && num_clauses >= 3 && !is_question {
+                    -0.85
+                } else {
+                    -0.30 * (ci as f64).min(2.0)
+                }
+            }
+            Seat::Pc => {
+                if ci == 0 {
+                    0.20
+                } else {
+                    -0.24 * (ci as f64).min(2.5)
+                }
+            }
+        };
+
+        let mut downstep = 0.0f64;
+        let mut carry_high = false;
+
+        for (bi, &(bs, be)) in spans.iter().enumerate() {
+            let is_last_b = bi + 1 == spans.len();
+            let is_utt_last_b = ci + 1 == num_clauses && is_last_b;
+            let plan = plan_bunsetsu(clause, &bonded, bs, be, is_last_b);
+            let w = be - bs;
+
+            let high_base = match seat {
+                Seat::Mac => 3.65,
+                Seat::Pc => 3.55,
+            } + clause_shift
+                - downstep
+                + if plan.focus {
+                    if seat == Seat::Mac { 0.35 } else { 0.48 }
+                } else {
+                    0.0
+                };
+            let low_head = match seat {
+                Seat::Mac => -1.75,
+                Seat::Pc => -1.55,
+            } + 0.45 * clause_shift
+                - 0.35 * downstep;
+            let low_tail = match seat {
+                Seat::Mac => {
+                    if is_utt_last_b && !is_question {
+                        -3.65
+                    } else {
+                        -2.95
+                    }
+                }
+                Seat::Pc => {
+                    if is_utt_last_b && !is_question {
+                        -3.25
+                    } else {
+                        -2.70
+                    }
+                }
+            } + 0.45 * clause_shift
+                - 0.30 * downstep;
+
+            let mut terrace_run = 0usize;
+            let mut tail_run = 0usize;
+            for j in 0..w {
+                let g = c_start + bs + j;
+                // If previous bunsetsu ended unaccented High and this one is High-start, seamlessly bridge the terrace.
+                let on_high = match plan.reg {
+                    KeihanReg::High => plan.kernel.is_none_or(|k| j <= k),
+                    KeihanReg::Low => {
+                        if carry_high && j == 0 && plan.rise == 0 {
+                            true
+                        } else {
+                            j >= plan.rise && plan.kernel.is_none_or(|k| j <= k)
+                        }
+                    }
+                };
+
+                let mut st = if on_high {
+                    let v = high_base - 0.05 * terrace_run as f64;
+                    if !bonded[bs + j] {
+                        terrace_run += 1;
+                    }
+                    if plan.kernel == Some(j) {
+                        is_kernel_bite[g] = true;
+                    }
+                    v
+                } else if plan.reg == KeihanReg::Low && j < plan.rise {
+                    // Horizontal Keihan Low-start terrace (L-L-...).
+                    low_head
+                } else {
+                    // Post-waterfall low tail terrace (滝ノアトノ低平調).
+                    let v = low_tail - 0.12 * (tail_run as f64).min(3.0);
+                    if !bonded[bs + j] {
+                        tail_run += 1;
+                    }
+                    v
+                };
+
+                // Lock bonded long vowels / nasals inside a plateau to the exact preceding mora's pitch!
+                if j > 0 && bonded[bs + j] && clause[bs + j].kind != Q {
+                    let prev_on_high = match plan.reg {
+                        KeihanReg::High => plan.kernel.is_none_or(|k| j - 1 <= k),
+                        KeihanReg::Low => {
+                            (j - 1) >= plan.rise && plan.kernel.is_none_or(|k| j - 1 <= k)
+                        }
+                    };
+                    if prev_on_high == on_high {
+                        st = mora_st[g - 1];
+                    }
+                }
+
+                // Kiyoshi's polite Osaka persuasive nod (〜デスヤン / 〜デスヨ).
+                if seat == Seat::Pc && plan.polite_nod && !on_high && j + 1 < w && clause[bs + j].raw == "ヤ" {
+                    st += 0.26;
+                }
+
+                mora_st[g] = st;
+            }
+
+            // Question boundary: hold penultimate low trough then whip final mora sharply up.
+            if is_utt_last_b && is_question && w >= 1 {
+                let last_g = c_start + be - 1;
+                if w >= 2 && plan.kernel.is_none() {
+                    mora_st[last_g - 1] = low_tail + 0.2;
+                }
+                mora_st[last_g] = match seat {
+                    Seat::Mac => 4.20,
+                    Seat::Pc => 3.70,
+                };
+            }
+
+            if plan.kernel.is_some() {
+                downstep = (downstep + 0.58).min(1.35);
+                carry_high = false;
+            } else {
+                carry_high = plan.reg == KeihanReg::High;
+            }
+        }
+    }
+
+    // Render mora terrace targets onto the 10 ms frame clock with crisp 25 ms
+    // boundary transitions (no multi-mora linear ramps) and final question sweep.
+    let mut f_st = vec![0.0f64; total_frames];
+    let mut prev_st = mora_st.first().copied().unwrap_or(0.0);
+    for (idx, ev) in sc.events.iter().enumerate() {
+        let a = (ev.a * 100.0).round() as usize;
+        let c_end = (ev.c_end * 100.0).round() as usize;
+        let b = (ev.e * 100.0).round() as usize;
+        if a >= total_frames {
+            break;
+        }
+        let b_clamped = b.min(total_frames);
+        let target = mora_st[idx];
+        if ev.is_phrase_start {
+            prev_st = target;
+        }
+        let is_q_final = is_question && ev.is_utt_end;
+        let v_start = c_end.min(b_clamped);
+        let v_len = b_clamped.saturating_sub(v_start).max(1);
+
+        for f in a..b_clamped {
+            if is_q_final && f >= v_start {
+                let u = ((f - v_start + 1) as f64 / v_len as f64).clamp(0.0, 1.0);
+                let s = u * u * (3.0 - 2.0 * u);
+                let base_low = if idx > 0 && !ev.is_phrase_start {
+                    mora_st[idx - 1].min(-1.4)
+                } else {
+                    -1.2
+                };
+                f_st[f] = base_low + (target + 0.85 - base_low) * s;
+            } else {
+                // Fast 2-frame transition across consonant / vowel onset; dead-flat across vowel body.
+                let edge = ((f.saturating_sub(a) as f64 + 0.6) / 2.2).clamp(0.0, 1.0);
+                let s = edge * edge * (3.0 - 2.0 * edge);
+                let mut val_st = prev_st + (target - prev_st) * s;
+                if is_kernel_bite[idx] && f >= v_start && f < v_start + 2 {
+                    let kick = if seat == Seat::Mac { 0.55 } else { 0.25 };
+                    val_st += kick * (1.0 - (f - v_start) as f64 * 0.5);
+                }
+                f_st[f] = val_st;
+            }
+        }
+        prev_st = target;
+    }
+    f_st
+}
+
+// Cancel `astra_fit::gestures` idol-pop mid-word tail rises and declarative
+// end curls while leaving voiced/unvoiced booleans, median pitch, and all
+// spectral/air bins 100% untouched.
+fn tame_summit_scoops(sc: &Score, rows: &[Frame], is_question: bool) -> Vec<Frame> {
+    let (head, tail, spread) = (1.2f64, 1.6f64, 1.38f64);
+    let mut phrase_start_mask = vec![false; rows.len()];
+    for ev in &sc.events {
+        if ev.is_phrase_start {
+            let a = (ev.a * 100.0).round() as usize;
+            let b = ((ev.e * 100.0).round() as usize + 2).min(rows.len());
+            for flag in &mut phrase_start_mask[a.min(rows.len())..b] {
+                *flag = true;
+            }
+        }
+    }
+
+    let mut cancel = vec![0.0f64; rows.len()];
+    let mut prev = None;
+    let mut next = rows.iter().position(|r| hz(r) > 60.);
+    while let Some(start) = next {
+        let end = start + rows[start..].iter().take_while(|r| hz(r) > 60.).count();
+        next = rows[end..].iter().position(|r| hz(r) > 60.).map(|k| end + k);
+        let len = end - start;
+        if len >= 4 && prev.map_or(true, |p: usize| start - p >= 7) {
+            let keep = if phrase_start_mask[start] { 0.22 } else { 0.0 };
+            let n = len.min(7);
+            for k in 0..n {
+                cancel[start + k] += (1.0 - keep) * head * (1. - k as f64 / n as f64).powi(2);
+            }
+        }
+        if len >= 5 && next.map_or(true, |p| p - end >= 7) {
+            let is_utt_tail = next.is_none();
+            if !(is_utt_tail && is_question) {
+                let (width, lift) = if is_utt_tail { (14, tail) } else { (9, tail * 0.65) };
+                let n = len.min(width);
+                for k in 0..n {
+                    let u = (k + 1) as f64 / n as f64;
+                    cancel[end - n + k] += lift * u * u * (3. - 2. * u);
+                }
+            }
+        }
+        prev = Some(end);
+    }
+
+    let mut orig_p: Vec<f64> = rows.iter().map(hz).filter(|&f| f > 60.).collect();
+    if orig_p.is_empty() {
+        return rows.to_vec();
+    }
+    orig_p.sort_unstable_by(f64::total_cmp);
+    let med0 = orig_p[orig_p.len() / 2];
+
+    let mut out = rows.to_vec();
+    let mut shifted_p = Vec::with_capacity(orig_p.len());
+    for (r, &c) in out.iter_mut().zip(&cancel) {
+        let f = hz(r);
+        if f > 60. {
+            let f_adj = (f * 2f64.powf(-c / (12.0 * spread))).clamp(65.0, 620.0);
+            set(r, f_adj);
+            shifted_p.push(f_adj);
+        }
+    }
+    shifted_p.sort_unstable_by(f64::total_cmp);
+    let med1 = shifted_p[shifted_p.len() / 2];
+    if med1 > 60. && (med0 / med1 - 1.0).abs() > 1e-4 {
+        let ratio = med0 / med1;
+        for r in &mut out {
+            let f = hz(r);
+            if f > 60. {
+                set(r, (f * ratio).clamp(65.0, 620.0));
+            }
+        }
+    }
+    out
+}
+
+// Read only the Yasukiyo Keihan pitch plan, without synthesizing a guide
+// waveform. Match every non-pause mora 1-to-1 and preserve each robot's
+// geometric mean pitch, including live overrides and PC's chest register.
 fn inflect(
     sc: &Score,
     rows: &mut [Frame],
     text: &str,
-    opts: &crate::kuda::KudaOptions,
+    _opts: &crate::kuda::KudaOptions,
 ) -> Option<()> {
-    let settings = super::super::score_options(opts);
-    let neon = crate::kuda::score::build_score(text, &settings);
-    let mut events = neon
-        .events
-        .iter()
-        .filter(|e| e.kind != Pau && !e.raw.is_empty());
-    let mut line = vec![0.; rows.len()];
-    for dst in &sc.events {
-        let src = events.next()?;
-        if src.raw != dst.raw {
-            return None;
-        }
-        let start = (dst.a * 100.).round() as usize;
-        let end = (dst.e * 100.).round() as usize;
-        for i in start..end {
-            let t = (i as f64 + 0.5) * 0.01;
-            let (a, b, c, d) = if t < dst.c_end {
-                (dst.a, dst.c_end, src.a, src.c_end)
-            } else {
-                (dst.c_end, dst.e, src.c_end, src.e)
-            };
-            let u = c + (t - a) / (b - a) * (d - c);
-            line[i] = interp(&neon.f0_fr, u / neon.fpz - 0.5);
-        }
-    }
-    if events.next().is_some() {
+    let parsed: Vec<_> = parse_moras(text)
+        .into_iter()
+        .filter(|m| decode_mora(m).kind != Pau && !m.is_empty())
+        .collect();
+    if parsed.len() != sc.events.len() {
         return None;
     }
-    // Preserve each robot's geometric mean pitch, including the live override.
+    for (src_raw, dst) in parsed.iter().zip(&sc.events) {
+        if src_raw != &dst.raw {
+            return None;
+        }
+    }
+
+    let mut voiced_p: Vec<f64> = rows.iter().map(hz).filter(|&f| f > 0.).collect();
+    if voiced_p.is_empty() {
+        return None;
+    }
+    voiced_p.sort_unstable_by(f64::total_cmp);
+    let med = voiced_p[voiced_p.len() / 2];
+    let seat = if med < 195.0 { Seat::Pc } else { Seat::Mac };
+    let is_question = text.trim_end().ends_with(['?', '？']);
+
+    let semis = build_yasukiyo_semis(sc, seat, is_question, rows.len());
+    let line: Vec<f64> = semis
+        .into_iter()
+        .map(|st| med * 2f64.powf(st / 12.0))
+        .collect();
+
+    // Preserve each robot's exact geometric mean pitch, including live overrides.
     let mut offset = 0.;
     let mut count = 0;
     for (m, &f) in rows.iter().zip(&line) {
@@ -646,17 +1443,22 @@ pub fn duo_with_masks(
     if clear {
         clear_release(&sc, &mut rows);
     }
-    super::phrase_arcs(&mut rows, &sc.events);
+    // Keep Keihan horizontal terraces intact; allow explicit legacy rollback via `legacy_arc55.on`.
+    if work.join("legacy_arc55.on").exists() {
+        super::phrase_arcs(&mut rows, &sc.events);
+    }
     super::clear_vowels(&mut rows, &sc.events);
     super::shared_vowel_filter(&mut rows, &sc.events);
     // Keep each seat's KOE1 performance and clock. Roll back per seat
     // without switching the host, re-scoring, or moving mask boundaries.
     let off = if seat == Seat::Pc { "pc_summit.off" } else { "mac_summit.off" };
     let n = rows.len() * H;
+    let is_question = text.trim_end().ends_with(['?', '？']);
     let summit = if work.join(off).exists() {
         None
     } else {
-        super::astra_fit::render(&rows, n).filter(|y| {
+        let summit_rows = tame_summit_scoops(&sc, &rows, is_question);
+        super::astra_fit::render(&summit_rows, n).filter(|y| {
             y.len() == n && y.iter().all(|v| v.is_finite()) && y.iter().any(|v| v.abs() > 1e-5)
         })
     };
@@ -790,8 +1592,6 @@ fn wtw(sc: &Score, rows: &mut [Frame], spread: f64, amount: f64) {
                 (1. - blend) * table[j][k] as f64 + blend * table[j + 1][k] as f64
             });
             let ease = (u.min((end - start) as f64 - u) / 1.8).clamp(0., 1.);
-            // Keep the /j/ glide before applying a plain vowel profile.
-            // talk::resolve holds it to +24 ms and smooths the release.
             let onset = if e.pal {
                 ((u - 2.5) / 2.).clamp(0., 1.)
             } else {
@@ -1007,6 +1807,116 @@ mod tests {
         }
         std::fs::remove_dir(dir).unwrap();
     }
+
+    #[test]
+    fn yasukiyo_keihan_terrace_eliminates_walking_bass_and_keeps_span() {
+        let cases = [
+            ("Mac", Seat::Mac, "おこるでしかし、なにいうとんねん、しゃあないやっちゃな！"),
+            ("PC", Seat::Pc, "あんたねえ、ちいさなことから、こつこつとやってんねん！"),
+        ];
+        for (who, seat, text) in cases {
+            let opts = crate::kuda::default_speaker_options(who);
+            let sc = score(text, seat, 1.0).unwrap();
+            let mut r = rows(&sc, seat, 1.0, 1.0).unwrap();
+            inflect(&sc, &mut r, text, &opts).unwrap();
+            let r = tame_summit_scoops(&sc, &r, false);
+
+            // Reconstruct Summit F0 envelope to verify end-to-end rendered terrace & waterfall.
+            let mut pitches: Vec<f64> = r.iter().map(hz).filter(|&f| f > 60.).collect();
+            pitches.sort_unstable_by(f64::total_cmp);
+            let med = pitches[pitches.len() / 2];
+            let mora_med = |idx: usize| -> Option<f64> {
+                let e = &sc.events[idx];
+                let a = (e.c_end * 100.0).round() as usize;
+                let b = (e.e * 100.0).round() as usize;
+                let mut v: Vec<f64> = (a..b.min(r.len())).map(|k| hz(&r[k])).filter(|&x| x > 60.).collect();
+                if v.is_empty() {
+                    return None;
+                }
+                v.sort_unstable_by(f64::total_cmp);
+                Some(12.0 * (v[v.len() / 2] / med).log2() * 1.38)
+            };
+            let pts: Vec<_> = (0..sc.events.len()).map(|i| (mora_med(i), sc.events[i].is_phrase_start)).collect();
+            let (mut terrace, mut walking, mut waterfall, mut pairs) = (0usize, 0usize, 0usize, 0usize);
+            for w in pts.windows(2) {
+                if w[1].1 {
+                    continue;
+                }
+                if let (Some(a), Some(b)) = (w[0].0, w[1].0) {
+                    pairs += 1;
+                    let d = b - a;
+                    if d.abs() <= 0.65 {
+                        terrace += 1;
+                    } else if d <= -2.4 {
+                        waterfall += 1;
+                    } else {
+                        walking += 1;
+                    }
+                }
+            }
+            let min_st = pts.iter().filter_map(|p| p.0).fold(f64::INFINITY, f64::min);
+            let max_st = pts.iter().filter_map(|p| p.0).fold(f64::NEG_INFINITY, f64::max);
+            assert!(
+                terrace > walking * 2,
+                "{who}: terrace={terrace} should dominate walking={walking} (pairs={pairs})"
+            );
+            assert!(waterfall >= 3, "{who}: expected crisp waterfall drops, got {waterfall}");
+            assert!((9.0..=14.5).contains(&(max_st - min_st)), "{who}: span={}", max_st - min_st);
+        }
+
+        // Question whip-rise check: final mora rises sharply above penultimate trough.
+        let q_text = "おい、ちょっとまて、それほんまやろな？";
+        let sc_q = score(q_text, Seat::Mac, 1.0).unwrap();
+        let mut rq = rows(&sc_q, Seat::Mac, 1.0, 1.0).unwrap();
+        inflect(&sc_q, &mut rq, q_text, &crate::kuda::default_speaker_options("Mac")).unwrap();
+        let last_ev = sc_q.events.last().unwrap();
+        let prev_ev = &sc_q.events[sc_q.events.len() - 2];
+        let la = (last_ev.c_end * 100.0).round() as usize;
+        let lb = (last_ev.e * 100.0).round() as usize;
+        let last_hz = (la..lb).map(|k| hz(&rq[k])).fold(0.0f64, f64::max);
+        let prev_hz = hz(&rq[((prev_ev.c_end + prev_ev.e) * 50.0).round() as usize]);
+        assert!(12.0 * (last_hz / prev_hz).log2() > 4.5, "last_hz={last_hz} prev_hz={prev_hz}");
+
+        // Production raid gate: 1-mora interjections, spent>=410 un-comma'd rants, and all 4 BEEP_WORDS.
+        let dir = std::env::temp_dir().join(format!("solo-raid-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for who in ["Mac", "PC"] {
+            let opts = crate::kuda::default_speaker_options(who);
+            for short in ["あ", "え？", "ほー", "うん！"] {
+                let u = duo(who, short, None, &dir, &opts).unwrap();
+                assert!(!u.pcm.is_empty() && u.pcm.iter().all(|x| x.unsigned_abs() < 29000));
+            }
+            // Long un-comma'd 45-mora rant triggers `spent >= 410` auto-breath mid-clause:
+            // verify the first half is NOT left un-inflected!
+            let long_rant = "ちいさなことからこつこつとしぇーだーをまわしてけいさんしてるのになんでそこでおこるねんほんまにしゃあないな";
+            let seat = if who == "PC" { Seat::Pc } else { Seat::Mac };
+            let sc_l = score(long_rant, seat, 1.0).unwrap();
+            assert!(sc_l.events.iter().filter(|e| e.is_phrase_start).count() >= 2);
+            let mut rl = rows(&sc_l, seat, 1.0, 1.0).unwrap();
+            let rl_before = rl.clone();
+            inflect(&sc_l, &mut rl, long_rant, &opts).unwrap();
+            let first_end = (sc_l.events[10].e * 100.0).round() as usize;
+            let moved_first_half = (0..first_end)
+                .filter(|&k| hz(&rl[k]) > 0.)
+                .any(|k| (12.0 * (hz(&rl[k]) / hz(&rl_before[k])).log2()).abs() > 1.5);
+            assert!(moved_first_half, "{who}: first half before auto-breath must be inflected");
+
+            // All 4 V-cinema BEEP_WORDS mask cleanly ("おとしまえ", "しのぎ", "かちこみ", "すじをとおす")
+            for (line, mask) in [
+                ("ほんまに、きょうわ、かちこみかけたろか！", "かちこみ"),
+                ("わしらの、しのぎを、なめんなよ！", "しのぎ"),
+                ("きっちり、おとしまえ、つけたれや！", "おとしまえ"),
+                ("そこわ、すじをとおす、ところやろが！", "すじをとおす"),
+            ] {
+                let u = duo_with_masks(who, line, None, &dir, &opts, &[mask]).unwrap();
+                assert_eq!(u.beep_ranges.len(), 1);
+                let (a, b) = u.beep_ranges[0];
+                assert!(a < b && (b as usize) * 24 <= u.pcm.len());
+            }
+        }
+        std::fs::remove_dir(dir).unwrap();
+    }
+
 }
 
 #[cfg(test)]
@@ -1057,7 +1967,7 @@ mod air_tests {
                 }
                 if a != b {
                     let t = (i as f64 + 0.5) * 0.01;
-                    let e = plan.events.iter().find(|e| e.a <= t && t < e.e).unwrap();
+                    let e = plan.events.iter().find(|e| e.a <= t && e.e > t).unwrap();
                     if t < e.c_end {
                         assert!(matches!(e.c, C::B | C::D | C::G | C::P | C::T | C::K));
                         changed_stop = true;
