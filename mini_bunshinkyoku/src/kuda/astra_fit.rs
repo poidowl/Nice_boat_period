@@ -70,6 +70,8 @@ struct Env {
     f: f64,
     anchor: f64,
     on: bool,
+    carrier: bool,
+    air_present: u16,
     v: [f64; 28],
     a: [f64; 12],
 }
@@ -169,12 +171,24 @@ fn envelopes(rows: &[Frame], vg: &[f64; 28], ag: &[f64; 12], mc: bool) -> Vec<En
                 } else {
                     0.
                 };
-                val(r[40 + b]) + air - cut
+                // Move the measured air by the same tract delta as the vowel.
+                // Do not recolor unvoiced consonants or create missing bands.
+                if r[40 + b] == 0 {
+                    return -95.;
+                }
+                let delta = if on {
+                    (sample(vg, &raw, warp(x, mc)) - sample(vg, &raw, x)).clamp(-6., 6.)
+                } else {
+                    0.
+                };
+                val(r[40 + b]) + air - cut + delta
             });
             Env {
                 f,
                 anchor: f,
                 on,
+                air_present: r[40..].iter().enumerate().fold(0, |bits, (b, &v)| bits | (((v != 0) as u16) << b)),
+                carrier: on && r[4..32].iter().any(|&b| b != 0),
                 v,
                 a,
             }
@@ -207,6 +221,7 @@ fn envelopes(rows: &[Frame], vg: &[f64; 28], ag: &[f64; 12], mc: bool) -> Vec<En
             }
         }
         for b in 0..12 {
+            if w[1].air_present & (1 << b) == 0 { continue; }
             d.a[b] = 0.15 * (w[0].a[b] + w[2].a[b]) + 0.70 * w[1].a[b];
         }
     }
@@ -239,7 +254,7 @@ fn crystal(env: &[Env], vg: &[f64; 28], ag: &[f64; 12], mc: bool) -> Vec<f32> {
     let amps = |e: &Env| -> ([f64; 52], [f64; 12]) {
         let h = std::array::from_fn(|j| {
             let x = (j + 1) as f64 * e.f;
-            if x > 0.44 * SR {
+            if !e.carrier || x > 0.44 * SR {
                 return 0.;
             }
             let db = sample(vg, &e.v, x) + if j == 0 { warmth } else { 0. }
@@ -272,7 +287,7 @@ fn crystal(env: &[Env], vg: &[f64; 28], ag: &[f64; 12], mc: bool) -> Vec<f32> {
     });
     let mut bp = ag.map(Band::new);
     let mut rng = 0x51a7c319u32;
-    let (mut p, mut gate, mut pink, mut room, mut lp, mut dc) = (0., 0., 0., 0., 0., 0.);
+    let (mut p, mut gate, mut lp, mut dc) = (0., 0., 0., 0.);
     let mut y = Vec::with_capacity(env.len() * HOP);
     let mut prev = amps(&env[0]);
     let low = 1. - (-TAU * 11500. / SR).exp();
@@ -318,9 +333,7 @@ fn crystal(env: &[Env], vg: &[f64; 28], ag: &[f64; 12], mc: bool) -> Vec<f32> {
                     air += 2.8 * a * b;
                 }
             }
-            pink = 0.96 * pink + 0.04 * wn;
-            room = 0.85 * room + 0.15 * pink;
-            let delta = low * (v * gate * 2.2 + air + room * 0.0016 - lp);
+            let delta = low * (v * gate * 2.2 + air - lp);
             lp += delta;
             dc = delta + 0.996 * dc;
             y.push(dc as f32);
@@ -356,6 +369,14 @@ fn render_voice(rows: &[Frame], n: usize, mc: bool) -> Option<Vec<f32>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn no_excitation_means_no_output() {
+        let mut r = [[0u8; 52]; 20];
+        for row in &mut r { row[1] = 32; }
+        assert!(render_mc(&r, 4800).is_none());
+        r[9][47] = 105;
+        assert!(render_mc(&r, 4800).is_some());
+    }
     #[test]
     fn pitchless_falls_back() {
         assert!(render(&[[0; 52]; 3], 720).is_none());
