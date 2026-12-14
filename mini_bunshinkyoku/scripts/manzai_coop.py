@@ -1700,7 +1700,7 @@ def _rejected_block(piece: dict) -> str:
     return "\n".join(lines)
 
 
-def pc_user(piece: dict, note: str = "") -> str:
+def pc_user(piece: dict, note: str = "", diversity_note: str = "") -> str:
     """PC はコードを書かない。画面に乗った新しいコードと、落ちた部分とを受け取る。"""
     code = piece.get("code") or ""
     n, now = piece_line_target(piece), code_line_count(code)
@@ -1709,7 +1709,8 @@ def pc_user(piece: dict, note: str = "") -> str:
     s = (f"GOAL: {piece['goal']}\nDONE WHEN: {piece['done_when']}\n"
          f"CODE LINES: {now} / {n} (the finished scene needs at least {n} non-empty lines; now {now}; {nbytes} bytes).\n"
          f"{_names_line(code)}\n"
-         f"SCENE: {scene}\n"
+         + (f"{diversity_note}\n" if diversity_note else "")
+         + f"SCENE: {scene}\n"
          f"CYCLE {piece['turn'] + 1} of at most {MAX_TURNS}. You do not write code. "
          "Talk about the new lines that just went on screen, and any rejected parts.\n")
     if note:
@@ -2368,13 +2369,133 @@ def archive_piece(work, st: dict, result: str) -> str | None:
         return None
 
 
+_VISUAL_CONTRAST_MODES = (
+    (
+        "BRIGHT DAYLIGHT / HIGH-KEY",
+        "Use a bright, airy daytime palette (pale sky, crisp whites, clear shadows, high overall luminance). "
+        "Avoid dark/night backgrounds and glowing orange flames.",
+    ),
+    (
+        "WARM TACTILE CLOSE-UP",
+        "Frame an intimate close-up with rich natural materials (wood grain, ceramic, fabric, paper, metal) "
+        "under soft directional indoor daylight and warm mid-tones.",
+    ),
+    (
+        "COOL TRANSLUCENT & REFLECTIVE",
+        "Use a crisp cool palette (cyan, slate, silver, deep blue, glass/water/ice refractions and specular highlights) "
+        "with clear layering and fluid or shimmering motion.",
+    ),
+    (
+        "GOLDEN HOUR / BACKLIT DEPTH",
+        "Use strong diagonal sunlight, dramatic backlit silhouettes, atmospheric haze, and 3+ distinct depth planes "
+        "(foreground, midground, distant horizon) with warm amber vs cool indigo contrast.",
+    ),
+    (
+        "VIVID ORGANIC / NATURAL COLOR",
+        "Use saturated natural greens, corals, ochres, or botanical tones on a clean bright or mid-tone backdrop "
+        "with gentle organic swaying or breathing motion.",
+    ),
+    (
+        "DEEP CONTRAST / DYNAMIC MOTION",
+        "Use dramatic chiaroscuro lighting with bold geometric or mechanical motion across the whole frame "
+        "(NOT a static centered flame or single dark silhouette).",
+    ),
+)
+
+_MOTIF_STOP = {
+    "const", "let", "var", "function", "return", "true", "false", "null", "undefined", "this", "new",
+    "stage", "canvas", "canvas2d", "ctx", "math", "sin", "cos", "tan", "abs", "min", "max", "floor",
+    "ceil", "round", "sqrt", "pow", "random", "pi", "rgba", "rgb", "hex", "hsl", "hsla", "fill",
+    "stroke", "fillstyle", "strokestyle", "fillrect", "clearrect", "beginpath", "closepath", "moveto",
+    "lineto", "arc", "ellipse", "beziercurveto", "quadraticcurveto", "save", "restore", "translate",
+    "rotate", "scale", "linewidth", "linecap", "linejoin", "globalalpha", "globalcompositeoperation",
+    "createlineargradient", "createradialgradient", "addcolorstop", "shadowcolor", "shadowblur",
+    "update", "render", "draw", "step", "init", "state", "width", "height", "color", "alpha", "time",
+    "delta", "safedt", "frame", "count", "index", "length", "push", "for", "while", "if", "else",
+    "base", "size", "radius", "angle", "speed", "phase", "offset", "scale", "value", "level", "layer",
+    "logic", "visual", "shader", "postshader", "uniform", "varying", "vec2", "vec3", "vec4", "float",
+    "void", "main", "utex", "utime", "ures", "upulse", "gl_fragcolor", "texture2d", "precision",
+    "mediump", "highp", "vuv", "pos", "vel", "acc", "life", "maxlife", "parts", "particles", "items",
+    "list", "arr", "obj", "tmp", "val", "num", "str", "col", "cols", "grad", "pat", "img", "buf",
+}
+
+
+def _extract_code_motifs(code: str, subject: str = "") -> list[str]:
+    """コード内の識別子・コメントから特徴的な視覚モチーフ語（上位6語）を自動抽出する。"""
+    counts: dict[str, int] = {}
+    if subject:
+        for w in re.findall(r"[A-Za-z][A-Za-z]{2,}", subject.lower()):
+            if w not in _MOTIF_STOP:
+                counts[w] = counts.get(w, 0) + 5
+    # キャメルケースも分割して語幹を拾う（例: wickTop -> wick, candleBase -> candle）
+    for tok in re.findall(r"[A-Za-z][A-Za-z0-9_]{2,}", code or ""):
+        parts = re.findall(r"[A-Z]?[a-z]{3,}|[A-Z]{3,}", tok)
+        for p in parts:
+            w = p.lower()
+            if w in _MOTIF_STOP or len(w) < 3:
+                continue
+            counts[w] = counts.get(w, 0) + 1
+    ranked = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
+    return [w for w, _ in ranked[:6]]
+
+
+def _recent_visual_ban_block(work, max_items: int = 8) -> str:
+    """直近のアーカイブ作品から実際に描いたモチーフ語を抽出し、被り禁止リストを作る。"""
+    d = coop_dir(work) / "archive"
+    if not d.is_dir():
+        return ""
+    files = sorted(d.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)[:max_items]
+    entries: list[str] = []
+    for p in files:
+        try:
+            obj = json.loads(p.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, ValueError):
+            continue
+        code = str(obj.get("code") or "")
+        subj = str(obj.get("subject") or "").strip()
+        motifs = _extract_code_motifs(code, subj)
+        if subj and motifs:
+            entries.append(f"{subj} [{', '.join(motifs[:4])}]")
+        elif subj:
+            entries.append(subj)
+        elif motifs:
+            entries.append(", ".join(motifs))
+    if not entries:
+        return ""
+    lines = [
+        "--- RECENTLY AIRED VISUALS (DO NOT REPEAT THESE SUBJECTS OR SILHOUETTES) ---",
+        "The last pieces already used these subjects/motifs. Pick a COMPLETELY DIFFERENT subject and visual composition:",
+    ]
+    for e in entries[:max_items]:
+        lines.append(f"- AVOID: {e}")
+    return "\n".join(lines)
+
+
+def _visual_contrast_directive(piece_n: int) -> str:
+    """題材は指定せず、作品ごとに絵面のルック（明暗・色温度・距離感）だけ確実に変える指示。"""
+    label, desc = _VISUAL_CONTRAST_MODES[int(piece_n or 0) % len(_VISUAL_CONTRAST_MODES)]
+    return (
+        f"--- VISUAL LOOK TARGET FOR THIS PIECE (#{int(piece_n or 0)}): {label} ---\n"
+        f"{desc}\n"
+        "You are free to invent ANY concrete real-world subject that fits this look, as long as it looks unmistakably different from recent pieces."
+    )
+
+
+def _visual_diversity_note(work, piece_n: int) -> str:
+    parts = [_visual_contrast_directive(piece_n)]
+    ban = _recent_visual_ban_block(work)
+    if ban:
+        parts.append(ban)
+    return "\n\n".join(parts)
+
+
 SINGLE_SPECIAL_MAX_CONSECUTIVE = 6
 
 
 def _rotate_single_special_if_stuck(work, st: dict, theme: str) -> dict | None:
     """単発 special（series なし）が同じ theme で連続 N=6 回 archive されたら自動ローテする。"""
     sp = load_special(work)
-    if not sp or _special_series_entries(sp):
+    if not sp or _special_series_entries(sp) or sp.get("auto_rotate") is False:
         st["single_special_streak"] = 0
         st["single_special_theme"] = ""
         return None
@@ -2837,7 +2958,10 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                             )
                         else:
                             rev_sys = pc_system(rev_name, coder_name)
-                            rev_usr = pc_user(piece, note)
+                            rev_usr = pc_user(
+                                piece, note,
+                                diversity_note="" if (arena_mode or split_mode) else _visual_diversity_note(work, st.get("n") or 0),
+                            )
                         ask(reviewer, rev_sys, rev_usr, PC_TOKENS, route_pc,
                             ask_timeout=min(timeout, PC_TIMEOUT), task_key="review")
                     except (urllib.error.URLError, OSError, TimeoutError):
@@ -2900,6 +3024,10 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
 
                         mac_note = cv.visual_hint(work, piece)
                         mem_note = cm.prompt_block(work)
+                        if not arena_mode and not split_mode:
+                            div_note = _visual_diversity_note(work, st.get("n") or 0)
+                            if div_note:
+                                mem_note = (div_note + "\n\n" + mem_note).strip() if mem_note else div_note
                         if is_tiny_model(robo_model) and isinstance(robo_entry, (tuple, list)) and len(robo_entry) >= 2:
                             import quark_chronicle as qc
                             recalled = qc.get_chronicle(work).recall_coop_idea(
