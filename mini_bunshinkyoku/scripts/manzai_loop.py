@@ -1446,7 +1446,28 @@ class Show:
 
     def _collect_mc_live_state(self) -> str:
         """司会 LLM に渡す「画面に出てない裏情報も含めた現状データ」を洗いざらい集める（機密は mc_brain.sanitize_mc_text で完全除外）。"""
-        lines: list[str] = []
+        lines: list[str] = [
+            "Broadcast: 24/7 local-LLM autonomous station simulcasting live on YouTube Live + X (M1 encoder, M6 Mac Qwen4-35B, GALLERIA PC Gemma4 tandem).",
+        ]
+        # 0) 放送局の版・稼働・視聴者コメント（now.txt）
+        try:
+            dep_p = Path(__file__).resolve().parent.parent / "target" / "release" / ".deployed_sha"
+            if dep_p.is_file():
+                sha7 = dep_p.read_text(encoding="utf-8", errors="replace").strip()[:7]
+                if sha7:
+                    lines.append(f"Live binary build: {sha7}")
+            now_p = self.work / "now.txt"
+            if now_p.is_file() and (time.time() - now_p.stat().st_mtime) < 600:
+                viewer_msg = now_p.read_text(encoding="utf-8", errors="replace").strip().replace("\n", " ")[:100]
+                if viewer_msg:
+                    lines.append(f"Recent viewer comment: {viewer_msg}")
+            st_p = self.work / "state.json"
+            if st_p.is_file():
+                air_st = json.loads(st_p.read_text(encoding="utf-8", errors="replace"))
+                if isinstance(air_st, dict) and air_st.get("state"):
+                    lines.append(f"Air gate state: {air_st.get('state')}")
+        except Exception:
+            pass
         # 1) ライブコーディングの裏状態
         if cp.coop_on(self.work):
             try:
