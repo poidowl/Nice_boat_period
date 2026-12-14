@@ -2342,6 +2342,7 @@ def archive_piece(work, st: dict, result: str) -> str | None:
         base = d / f"{st['n'] + 1:03d}-{slug(p['theme'] or p['goal'])}.json"
         rec = {"n": st["n"] + 1, "result": result, "theme": p["theme"], "goal": p["goal"], "done_when": p["done_when"],
                "title_ja": p.get("title_ja") or "", "done_ja": p.get("done_ja") or "", "lines": piece_line_target(p),
+               "subject": p.get("subject") or "", "layer_plan": p.get("layer_plan") or [],
                "code": p.get("code") or "",
                "turns": p["turns"], "goal_log": p["goal_log"], "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
         base.write_text(json.dumps(rec, ensure_ascii=False, indent=1), encoding="utf-8")
@@ -2448,7 +2449,7 @@ def _extract_code_motifs(code: str, subject: str = "") -> list[str]:
     return [w for w, _ in ranked[:6]]
 
 
-def _recent_visual_ban_block(work, max_items: int = 8) -> str:
+def _recent_visual_ban_block(work, max_items: int = 12) -> str:
     """直近のアーカイブ作品から実際に描いたモチーフ語を抽出し、被り禁止リストを作る。"""
     d = coop_dir(work) / "archive"
     if not d.is_dir():
@@ -3042,7 +3043,9 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                                         put("+ ...")
 
                         mac_note = cv.visual_hint(work, piece)
-                        mem_note = cm.prompt_block(work)
+                        # On auto_layer_design (turn 1 subject invention), do NOT inject past ideas from
+                        # coop_memory — they echo-chamber the model back into the exact same subject (e.g. wheat field).
+                        mem_note = "" if auto_layer_design else cm.prompt_block(work)
                         if not arena_mode and not split_mode:
                             div_note = _visual_diversity_note(work, st.get("n") or 0)
                             if div_note:

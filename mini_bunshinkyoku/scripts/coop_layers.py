@@ -43,7 +43,7 @@ def design_system(coder_name: str, rev_name: str) -> str:
         f"Theme prompt: {AUTO_LAYERS_PROMPT_JA}\n"
         "Respond with ONLY a single JSON object (no prose outside JSON) describing:\n"
         '{\n'
-        '  "subject": "concrete real-world subject (e.g. Rainy Tokyo vending machine at night, Steaming ramen bowl on cedar counter)",\n'
+        '  "subject": "one concrete, surprising real-world subject (NOT in the AVOID list)",\n'
         '  "layers": [\n'
         '    {"name": "logic", "role": "what this layer computes", "owner": "Mac", "kind": "js"},\n'
         '    {"name": "visual", "role": "what this layer draws", "owner": "Mac", "kind": "js"},\n'
@@ -53,7 +53,9 @@ def design_system(coder_name: str, rev_name: str) -> str:
         "Rules:\n"
         "- Choose 2 to 4 layers (at least one kind='js' layer, at most one kind='shader' layer).\n"
         "- Layer names must be short lowercase ASCII identifiers (letters/digits/underscore).\n"
-        "- Pick a vivid, recognizable real-world subject (NO fighters, NO arena, NO sumo).\n"
+        "- NEVER reuse subjects, silhouettes, or categories from the AVOID list (avoid repeating wheat fields, candles, rainy streets, turbines, sunsets).\n"
+        "- Jump across completely different real-world categories each piece (e.g. mechanical watchworks, marine biology, architecture, glassware, kitchen craft, astronomy, musical instruments, trains, botanicals, laboratory physics, textiles, weather).\n"
+        "- NO fighters, NO arena, NO sumo.\n"
     )
 
 
