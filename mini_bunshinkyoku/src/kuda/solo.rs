@@ -72,6 +72,56 @@ enum Seat {
     Mac,
 }
 
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum ManzaiAct {
+    Neutral,
+    TsukkomiCut,
+    EarnestAppeal,
+    BoyakiSigh,
+    Tatamikake,
+    VcinemaDosu,
+}
+
+fn classify_manzai_act(units: &[DecodedMora], seat: Seat, num_clauses: usize, is_q: bool) -> ManzaiAct {
+    let mut kata = String::new();
+    for u in units {
+        if u.kind != Pau {
+            kata.push_str(&u.raw);
+        }
+    }
+    if ["ナメンナ", "カチコミ", "オトシマエ", "シノギ", "スジヲトオ"].iter().any(|p| kata.contains(p)) {
+        return ManzaiAct::VcinemaDosu;
+    }
+    const TSUKKOMI: &[&str] = &[
+        "ナニイウトンネン", "ナンデヤネン", "チガウガナ", "チャウガナ", "オコルデシカシ",
+        "アホンダラ", "ドナイヤネン", "ヤカマシイ", "オソスギルヤロ", "オモスギルヤロ",
+        "オオオオスギ", "ウソツケ", "シランガナ", "ツッコミ",
+    ];
+    if TSUKKOMI.iter().any(|p| kata.contains(p)) {
+        return ManzaiAct::TsukkomiCut;
+    }
+    const BOYAKI: &[&str] = &[
+        "シャアナイ", "アカンワ", "カナワン", "ツカレタ", "ボロボロ", "トホホ", "ダメダコリャ",
+    ];
+    if num_clauses == 1 && BOYAKI.iter().any(|p| kata.contains(p)) && !is_q {
+        return ManzaiAct::BoyakiSigh;
+    }
+    const EARNEST: &[&str] = &[
+        "アンタネ", "ホンマニ", "チイサナコト", "コツコツ", "イッショウ", "イッショー",
+        "メエイッパイ", "メイッパイ", "ジツワ", "ジツハ",
+    ];
+    if seat == Seat::Pc && EARNEST.iter().any(|p| kata.contains(p)) {
+        return ManzaiAct::EarnestAppeal;
+    }
+    if num_clauses >= 3 {
+        return ManzaiAct::Tatamikake;
+    }
+    if seat == Seat::Mac && units.len() <= 11 && !is_q && kata.ends_with("ヤロ") {
+        return ManzaiAct::TsukkomiCut;
+    }
+    ManzaiAct::Neutral
+}
+
 // True when a bare vowel mora lengthens the preceding syllable (しゃあ, ちい,
 // ねえ, めえ, けい, しょう) rather than starting a lexical verb like いう.
 fn is_vowel_ext(prev_raw: &str, prev_v: Option<Vowel>, cur_c: C, cur_v: Option<Vowel>, cur_raw: &str) -> bool {
@@ -111,36 +161,54 @@ fn score(text: &str, seat: Seat, speed: f64) -> Option<Score> {
     if units.is_empty() || units.len() > 400 {
         return None;
     }
+    let trimmed_q = text.trim_end().ends_with(['?', '？']);
     let clauses = clause_spans_decoded(&units);
-    let mut clause_meta = vec![(0usize, 1usize); units.len()];
-    for &(s, e) in &clauses {
+    let act = classify_manzai_act(&units, seat, clauses.len(), trimmed_q);
+    let mut clause_meta = vec![(0usize, 1usize, 0usize); units.len()];
+    for (ci, &(s, e)) in clauses.iter().enumerate() {
         let len = e - s;
         for (k, slot) in clause_meta[s..e].iter_mut().enumerate() {
-            *slot = (k, len);
+            *slot = (k, len, ci);
         }
     }
 
     let mut sc = Score::default();
     let dur = |n: usize| if n == 0 { 0 } else { ((n as f64 / speed).round() as usize).max(1) };
-    sc.rest(5);
+    // Comedic turn-taking entry `ma`: TsukkomiCut cuts in `kuigimi` (20 ms),
+    // VcinemaDosu / EarnestAppeal take a dramatic setup breath (70-80 ms).
+    let lead_ticks = match act {
+        ManzaiAct::TsukkomiCut => 2,
+        ManzaiAct::VcinemaDosu => 8,
+        ManzaiAct::EarnestAppeal | ManzaiAct::BoyakiSigh => 7,
+        _ => 5,
+    };
+    sc.rest(dur(lead_ticks));
     let mut pos = 0;
+    let mut clause_idx_seen = 0usize;
     let mut last_clause_len = 0usize;
     let mut was_devoiced = false;
     let mut prior = None;
     let mut prior_raw = "";
     let mut spent = 0;
-    let trimmed_q = text.trim_end().ends_with(['?', '？']);
     for (i, m) in units.iter().enumerate() {
         if m.kind == Pau {
-            let pause_ticks = match seat {
-                Seat::Mac => {
+            let pause_ticks = match (seat, act) {
+                (_, ManzaiAct::VcinemaDosu) => 21,
+                (Seat::Mac, ManzaiAct::Tatamikake) => {
+                    if clause_idx_seen >= 1 { 11 } else { 14 }
+                }
+                (Seat::Mac, ManzaiAct::TsukkomiCut) => 12,
+                (Seat::Mac, _) => {
                     if last_clause_len > 0 && last_clause_len <= 3 {
                         18
                     } else {
                         14
                     }
                 }
-                Seat::Pc => {
+                (Seat::Pc, ManzaiAct::Tatamikake) => {
+                    if clause_idx_seen >= 1 { 15 } else { 19 }
+                }
+                (Seat::Pc, _) => {
                     if last_clause_len > 0 && last_clause_len <= 5 {
                         23
                     } else {
@@ -168,7 +236,8 @@ fn score(text: &str, seat: Seat, speed: f64) -> Option<Score> {
             pos = 0;
             spent = 0;
         }
-        let (c_pos, c_len) = clause_meta[i];
+        let (c_pos, c_len, c_idx) = clause_meta[i];
+        clause_idx_seen = c_idx;
         last_clause_len = c_len;
         let end = next.is_none_or(|n| n.kind == Pau);
         let utt_end = units[i + 1..].iter().all(|n| n.kind == Pau);
@@ -338,10 +407,35 @@ fn score(text: &str, seat: Seat, speed: f64) -> Option<Score> {
                 (if devoiced { 0. } else { attack * tail }, 0., 0.)
             };
             sc.frame(hz, voice, fric, burst, lung);
+            // Couple glottal source posture (`rd_sm`, `chink_sm`) to the comedic act:
+            // pressed laryngeal bite on TsukkomiCut / VcinemaDosu, slack breathy sigh on BoyakiSigh.
+            if let (Some(rd), Some(ch)) = (sc.rd_sm.last_mut(), sc.chink_sm.last_mut()) {
+                match act {
+                    ManzaiAct::TsukkomiCut => {
+                        *rd = (*rd - 0.22).max(1.12);
+                        *ch = (*ch - 0.022).max(0.045);
+                    }
+                    ManzaiAct::VcinemaDosu => {
+                        *rd = (*rd - 0.18).max(1.16);
+                        *ch = (*ch - 0.015).max(0.05);
+                    }
+                    ManzaiAct::BoyakiSigh => {
+                        *rd = (*rd + 0.26).min(2.15);
+                        *ch = (*ch + 0.035).min(0.16);
+                    }
+                    _ => {}
+                }
+            }
         }
         pos += 1;
     }
-    sc.rest(10);
+    let trail_ticks = match act {
+        ManzaiAct::TsukkomiCut => 7,
+        ManzaiAct::BoyakiSigh | ManzaiAct::VcinemaDosu => 13,
+        ManzaiAct::EarnestAppeal => 12,
+        _ => 10,
+    };
+    sc.rest(dur(trail_ticks));
     (sc.f0_fr.len() <= 3000).then_some(sc)
 }
 
@@ -718,11 +812,11 @@ fn split_kansai_bunsetsu(clause: &[MoraEvent]) -> Vec<(usize, usize)> {
         // 1. Fixed Kansai head words / colloquial particle-drop pronouns & modifiers.
         const HEADS_ANY: &[&str] = &[
             "オコルデ", "シャアナイ", "チイサナ", "オオキナ", "コツコツト", "ホンマニ",
-            "アンタネエ", "チョット", "イッショウ", "イッショー", "ケーサン", "イヤ",
+            "アンタネエ", "チョット", "イッショウ", "イッショー", "ケーサン", "イヤ", "シェーダー", "ポリゴン", "フレーム", "レンダラー", "キャンバス", "グラフィック",
         ];
         const HEADS_NO_PART: &[&str] = &[
             "ナニ", "ナンデ", "ワシ", "ボク", "オレ", "アンタ", "オマエ", "ソレ", "コレ",
-            "アレ", "ソコ", "ココ", "ドコ", "コツコツ", "メッチャ", "ムッチャ", "ヤッパリ",
+            "アレ", "ソコ", "ココ", "ドコ", "コツコツ", "メッチャ", "ムッチャ", "ゴッツ", "エライ", "ゼンゼン", "ゼッタイ", "マッタク", "ヤッパリ",
         ];
         if HEADS_ANY.contains(&head.as_str()) && !rem.starts_with("ネン") && !rem.starts_with("ヤロ") {
             cut = true;
@@ -823,7 +917,7 @@ fn plan_bunsetsu(
     if matches!(
         surface.as_str(),
         "ナニ" | "ワシ" | "ワシガ" | "ワシワ" | "ボク" | "ボクモ" | "ボクワ"
-            | "チイサナ" | "オオキナ" | "イッショウ" | "イッショー" | "ケイサン" | "ケーサン"
+            | "チイサナ" | "オオキナ" | "イッショウ" | "イッショー" | "ケイサン" | "ケーサン" | "シェーダー" | "ポリゴン" | "フレーム" | "メモリ" | "キャンバス" | "コード"
     ) {
         return BunsetsuPlan {
             reg: KeihanReg::High,
@@ -833,7 +927,24 @@ fn plan_bunsetsu(
             polite_nod: false,
         };
     }
-    if matches!(surface.as_str(), "オイ" | "コラ" | "イヤ" | "マテ") {
+    if matches!(
+        surface.as_str(),
+        "メッチャ" | "ムッチャ" | "ゴッツ" | "エライ" | "ゼンゼン" | "ゼッタイ" | "マッタク" | "ナンデ" | "ドナイ"
+    ) {
+        let k = if surface.starts_with("メッ") || surface.starts_with("ムッ") || surface.starts_with("ゴッ") {
+            0
+        } else {
+            snap_kernel_out_of_bond(clause, bonded, s, e, 1.min(w.saturating_sub(1)))
+        };
+        return BunsetsuPlan {
+            reg: KeihanReg::High,
+            rise: 0,
+            kernel: Some(k),
+            focus: true,
+            polite_nod: false,
+        };
+    }
+    if matches!(surface.as_str(), "オイ" | "コラ" | "イヤ" | "マテ" | "ウソ" | "アカン") {
         return BunsetsuPlan {
             reg: KeihanReg::High,
             rise: 0,
@@ -1186,7 +1297,8 @@ fn build_yasukiyo_semis(sc: &Score, seat: Seat, is_question: bool, total_frames:
             }
 
             if plan.kernel.is_some() {
-                downstep = (downstep + 0.58).min(1.35);
+                let step = if plan.focus { 0.86 } else { 0.58 };
+                downstep = (downstep + step).min(1.65);
                 carry_high = false;
             } else {
                 carry_high = plan.reg == KeihanReg::High;
@@ -1424,10 +1536,17 @@ pub fn duo_with_masks(
         let events: Vec<_> = sc.events.iter().collect();
         crate::kuda::mask_ranges(&events, targets).ok()?
     };
+    // V-cinema intimidation turns (`BEEP_WORDS`: カチコミ, シノギ, 落とし前, スジを通す)
+    // drop into a menacing low chest register (-1.35 st) with grittier breath tension.
+    let kata_events: String = sc.events.iter().map(|e| e.raw.as_str()).collect();
+    let is_vcinema = ["ナメンナ", "カチコミ", "オトシマエ", "シノギ", "スジヲトオ"]
+        .iter()
+        .any(|w| kata_events.contains(w));
+    let vcinema_hz = if is_vcinema { 0.925 } else { 1.0 };
     let mut rows = rows(
         &sc,
         seat,
-        v.hz_scale.clamp(0.95, 1.05),
+        v.hz_scale.clamp(0.95, 1.05) * vcinema_hz,
         v.breath_scale.clamp(0.8, 1.3),
     )?;
     inflect(&sc, &mut rows, text, opts)?;
@@ -1570,13 +1689,24 @@ const VOWELS: [[[i8; 18]; 3]; 5] = [
 // harmonics. Holding the upper bins fixed protects consonants and air.
 fn wtw(sc: &Score, rows: &mut [Frame], spread: f64, amount: f64) {
     let h = grid::<28>(10800.);
-    for e in &sc.events {
+    for (idx, e) in sc.events.iter().enumerate() {
         let Some(v) = e.v else { continue };
         if e.devoiced || e.e <= e.c_end {
             continue;
         }
+        let next_ev = sc.events.get(idx + 1);
+        let pre_nasal = next_ev.is_some_and(|n| {
+            !n.is_phrase_start && (n.kind == N || matches!(n.c, C::M | C::N))
+        });
+        let post_nasal = matches!(e.c, C::M | C::N)
+            || idx
+                .checked_sub(1)
+                .and_then(|p| sc.events.get(p))
+                .is_some_and(|p| !e.is_phrase_start && p.kind == N);
+
         let start = (e.c_end * 100.).round() as usize;
         let end = (e.e * 100.).round() as usize;
+        let v_span = (end - start).max(1) as f64;
         let table = &VOWELS[v.index()];
         for i in start..end {
             let m = &mut rows[i];
@@ -1585,19 +1715,51 @@ fn wtw(sc: &Score, rows: &mut [Frame], spread: f64, amount: f64) {
                 continue;
             }
             let u = (i - start) as f64 + 0.5;
-            let t = (u / (end - start) as f64 * 3. - 0.5).clamp(0., 2.);
+            let frac = (u / v_span).clamp(0., 1.);
+            let t = (frac * 3. - 0.5).clamp(0., 2.);
             let j = (t as usize).min(1);
             let blend = t - j as f64;
             let target: [f64; 18] = std::array::from_fn(|k| {
                 (1. - blend) * table[j][k] as f64 + blend * table[j + 1][k] as f64
             });
-            let ease = (u.min((end - start) as f64 - u) / 1.8).clamp(0., 1.);
+            let ease = (u.min(v_span - u) / 1.8).clamp(0., 1.);
             let onset = if e.pal {
                 ((u - 2.5) / 2.).clamp(0., 1.)
             } else {
                 1.
             };
             let mix = amount * ease * ease * (3. - 2. * ease) * onset * onset * (3. - 2. * onset);
+
+            // 1. Place-dependent consonant-to-vowel F2 locus transition (first ~35 ms after release):
+            //    Labial pulls F2 down toward ~750 Hz; Coronal/Palatal lifts F2 toward ~1.9-2.4 kHz;
+            //    Velar pinches the F2-F3 convergence region (~1.6-2.2 kHz).
+            let locus_decay = (-u / 1.75).exp() * amount;
+            let locus_kind = if e.pal || matches!(e.c, C::Sh | C::Ch | C::J | C::Y) {
+                2 // high palatal locus
+            } else if matches!(e.c, C::P | C::B | C::M | C::W | C::F) {
+                1 // low labial locus
+            } else if matches!(e.c, C::T | C::D | C::S | C::Z | C::Ts | C::N | C::R) {
+                2 // coronal alveolar locus
+            } else if matches!(e.c, C::K | C::G) {
+                3 // velar pinch
+            } else {
+                0
+            };
+
+            // 2. Anticipatory & carryover velar opening (nasalization before/after ん, m, n):
+            //    ~280 Hz low nasal murmur + ~1.05 kHz antiformant notch.
+            let pre_n_env = if pre_nasal {
+                ((frac - 0.35) / 0.65).clamp(0., 1.).powi(2) * amount
+            } else {
+                0.0
+            };
+            let post_n_env = if post_nasal {
+                ((0.45 - frac) / 0.45).clamp(0., 1.).powi(2) * 0.75 * amount
+            } else {
+                0.0
+            };
+            let nasal_amt = pre_n_env.max(post_n_env);
+
             let old: [f64; 17] = std::array::from_fn(|k| val(m[k + 4]));
             let power = |env: &[f64; 17]| {
                 super::db(
@@ -1608,8 +1770,17 @@ fn wtw(sc: &Score, rows: &mut [Frame], spread: f64, amount: f64) {
             };
             let mut next = old;
             for k in 0..17 {
-                let aim = interp(&target, erb(h[k] / spread, 28, 10800.));
-                next[k] = old[k] * (1. - mix) + aim * mix;
+                let fk = h[k] / spread;
+                let aim = interp(&target, erb(fk, 28, 10800.));
+                let bell = |c: f64, w: f64| (-0.5 * ((fk.max(80.) / c).log2() / w).powi(2)).exp();
+                let locus_db = match locus_kind {
+                    1 => locus_decay * (1.45 * bell(740., 0.38) - 1.85 * bell(1750., 0.42)),
+                    2 => locus_decay * (1.75 * bell(2050., 0.38) - 1.05 * bell(880., 0.40)),
+                    3 => locus_decay * (1.65 * bell(1750., 0.30) - 0.80 * bell(720., 0.38)),
+                    _ => 0.0,
+                };
+                let nasal_db = nasal_amt * (1.55 * bell(290., 0.45) - 2.15 * bell(1060., 0.28));
+                next[k] = old[k] * (1. - mix) + aim * mix + locus_db + nasal_db;
             }
             let adjust = power(&old) - power(&next);
             for k in 0..17 {
