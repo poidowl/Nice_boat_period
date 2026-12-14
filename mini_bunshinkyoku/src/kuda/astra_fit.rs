@@ -1,4 +1,4 @@
-//! MC only. Rust port of TTS-LABO Summit 567821a astra_summit_v2 (KOE1, 48 kHz).
+//! MC and duo. TTS-LABO Summit 5a64850 asagaeri_miku (KOE1, 48 kHz).
 //! The score and duration remain on the station's 24 kHz clock.
 use super::{grid, hz, val, Frame, PI, TAU};
 const SR: f64 = 48000.;
@@ -73,6 +73,47 @@ struct Env {
     v: [f64; 28],
     a: [f64; 12],
 }
+// Per voiced run, leave the station's mora timing intact.
+fn gestures(rows: &[Frame]) -> Vec<(f64, f64)> {
+    let mut moves = vec![(0., 0.); rows.len()];
+    let mut prev = None;
+    let mut next = rows.iter().position(|r| hz(r) > 60.);
+    while let Some(start) = next {
+        let end = start + rows[start..].iter().take_while(|r| hz(r) > 60.).count();
+        next = rows[end..].iter().position(|r| hz(r) > 60.).map(|k| end + k);
+        let len = end - start;
+        if len >= 3 {
+            let n = len.min(4);
+            for k in 0..n {
+                moves[start + k].1 = 1.5 * (PI * (k as f64 + 0.5) / n as f64).sin();
+            }
+        }
+        if len >= 4 && prev.map_or(true, |p: usize| start - p >= 7) {
+            let n = len.min(7);
+            for k in 0..n {
+                moves[start + k].0 += 1.2 * (1. - k as f64 / n as f64).powi(2);
+            }
+        }
+        if len >= 5 && next.map_or(true, |p| p - end >= 7) {
+            let (width, lift) = if next.is_none() { (14, 1.6) } else { (9, 1.6 * 0.65) };
+            let n = len.min(width);
+            for k in 0..n {
+                let u = (k + 1) as f64 / n as f64;
+                moves[end - n + k].0 += lift * u * u * (3. - 2. * u);
+            }
+        }
+        prev = Some(end);
+    }
+    moves
+}
+fn warp(x: f64) -> f64 {
+    let ramp = |a: f64, b: f64| {
+        let t = ((x - a) / (b - a)).clamp(0., 1.);
+        t * t * (3. - 2. * t)
+    };
+    let mid = ramp(850., 1450.) * (1. - 0.5 * ramp(4000., 7500.));
+    x / (1.02 + (1.11 - 1.02) * mid)
+}
 fn envelopes(rows: &[Frame], vg: &[f64; 28], ag: &[f64; 12]) -> Vec<Env> {
     let mut pitches: Vec<_> = rows.iter().map(hz).filter(|f| *f > 60.).collect();
     pitches.sort_unstable_by(f64::total_cmp);
@@ -85,14 +126,18 @@ fn envelopes(rows: &[Frame], vg: &[f64; 28], ag: &[f64; 12]) -> Vec<Env> {
     let mut f = med;
     let mut e: Vec<_> = rows
         .iter()
-        .map(|r| {
+        .zip(gestures(rows))
+        .map(|(r, (lift, bounce))| {
             let on = hz(r) > 60.;
+            let mut gain = bounce;
             if on {
-                f = (med * (hz(r) / med).powf(1.12)).clamp(75., 620.);
+                let st = 12. * (hz(r) / med).log2();
+                f = (med * 2f64.powf((st * 1.38 + 2.2 + lift) / 12.)).clamp(75., 620.);
+                gain += 1.7 * (st / 4.).clamp(0., 1.);
             }
-            let tilt = -0.45
+            let tilt = -0.2
                 + if on {
-                    (low(r) - baseline).clamp(-8., 8.) * 1.3 / 8.
+                    (low(r) - baseline).clamp(-8., 8.) * 1.35 / 8.
                 } else {
                     0.
                 };
@@ -100,9 +145,10 @@ fn envelopes(rows: &[Frame], vg: &[f64; 28], ag: &[f64; 12]) -> Vec<Env> {
             let v = std::array::from_fn(|b| {
                 let x = vg[b];
                 let bell = |c: f64, w: f64| (-0.5 * ((x / c).log2() / w).powi(2)).exp();
-                sample(vg, &raw, x / 1.03) + tilt * (x.max(120.) / 1500.).log2()
-                    - 0.8 * bell(340., 0.5)
-                    - 6.0 * bell(1150., 0.45)
+                sample(vg, &raw, warp(x)) + tilt * (x.max(120.) / 1500.).log2()
+                    - 1.2 * bell(340., 0.5)
+                    - 5.6 * bell(1150., 0.45)
+                    + 2.3 * bell(2350., 0.65) + gain
                     - 6. * (x / 9500.).log2().max(0.)
             });
             let a = std::array::from_fn(|b| {
@@ -112,7 +158,7 @@ fn envelopes(rows: &[Frame], vg: &[f64; 28], ag: &[f64; 12]) -> Vec<Env> {
                 } else {
                     0.
                 };
-                val(r[40 + b]) - 0.3 - cut
+                val(r[40 + b]) + 0.2 - cut
             });
             Env {
                 f,
@@ -179,7 +225,7 @@ fn crystal(env: &[Env], vg: &[f64; 28], ag: &[f64; 12], g: [f64; 2]) -> Vec<f32>
             if x > 0.44 * SR {
                 return 0.;
             }
-            let db = sample(vg, &e.v, x) + if j == 0 { 0.8 } else { 0. }
+            let db = sample(vg, &e.v, x) + if j == 0 { 1. } else { 0. }
                 - 5. * (x / 3500.).log2().max(0.);
             10f64.powf((db + balance((j + 1) as f64 * e.anchor, g)) / 20.)
         });
@@ -216,7 +262,7 @@ fn crystal(env: &[Env], vg: &[f64; 28], ag: &[f64; 12], g: [f64; 2]) -> Vec<f32>
     for (i, e) in env.iter().enumerate() {
         let next = env.get(i + 1).unwrap_or(e);
         let end = amps(next);
-        let rate = 1. - (-1. / (SR * if e.on { 0.0055 } else { 0.012 })).exp();
+        let rate = 1. - (-1. / (SR * if e.on { 0.0036 } else { 0.009 })).exp();
         for s in 0..HOP {
             let u = s as f64 / HOP as f64;
             let blend = |x: f64, z: f64| x + (z - x) * u;
@@ -273,7 +319,7 @@ pub(super) fn render(rows: &[Frame], n: usize) -> Option<Vec<f32>> {
     let vg = grid::<28>(10800.);
     let ag = grid::<12>(11000.);
     let env = envelopes(rows, &vg, &ag);
-    let raw = crystal(&env, &vg, &ag, [10.6, 18.6]);
+    let raw = crystal(&env, &vg, &ag, [10.6, 18.8]);
     let mut y = decimate(&raw, n);
     let peak = y.iter().map(|s| s.abs()).fold(0f32, f32::max);
     if peak < 1e-5 || !y.iter().all(|s| s.is_finite()) {
