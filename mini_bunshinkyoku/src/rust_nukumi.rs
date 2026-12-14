@@ -128,6 +128,8 @@ pub struct Assets {
     /// Inner-edge mask (0..255) the slow hair sheen travels along, and its bounding rect.
     sheen_i: Vec<u8>,
     sheen_rect: (usize, usize, usize, usize),
+    /// Her hair colour (straight RGB) sampled from the side hair, so the 後れ毛 matches every look.
+    strand_rgb: [f32; 3],
     eyes: HashMap<String, Shape>,
     mouth: HashMap<String, Shape>,
 }
@@ -673,6 +675,7 @@ fn parse_assets(layers: &str, parts: &str) -> Option<Assets> {
             (false, false) => (0, 0),
         })
         .collect();
+    let strand_rgb = sample_hair_rgb(&base_premul, under.w, under.h);
     Some(Assets {
         id: NEXT_ASSET_ID.fetch_add(1, Ordering::Relaxed),
         under,
@@ -685,9 +688,165 @@ fn parse_assets(layers: &str, parts: &str) -> Option<Assets> {
         rim_add,
         sheen_i,
         sheen_rect,
+        strand_rgb,
         eyes,
         mouth,
     })
+}
+
+/// Mean straight colour of the opaque side hair beside her right cheek (sprite x 104..118,
+/// y 230..290). Falls back to a warm chestnut if that patch is not opaque in some look.
+fn sample_hair_rgb(premul: &[u8], w: usize, h: usize) -> [f32; 3] {
+    let mut acc = [0.0f64; 3];
+    let mut n = 0u32;
+    for y in (230..290).step_by(3) {
+        for x in (104..118).step_by(2) {
+            if x >= w || y >= h {
+                continue;
+            }
+            let i = (y * w + x) * 4;
+            let a = premul[i + 3];
+            if a < 230 {
+                continue;
+            }
+            let k = 255.0 / a as f64;
+            for c in 0..3 {
+                acc[c] += premul[i + c] as f64 * k;
+            }
+            n += 1;
+        }
+    }
+    if n < 20 {
+        return [168.0, 104.0, 64.0];
+    }
+    [
+        (acc[0] / n as f64) as f32,
+        (acc[1] / n as f64) as f32,
+        (acc[2] / n as f64) as f32,
+    ]
+}
+
+/// The 後れ毛 as vector strokes in sprite space: a soft contact shadow on the skin, the main strand
+/// (tapering to a fine tip), a finer companion wisp and a thin highlight. `loose` 0 = tucked away
+/// along the hairline, 1 = hanging over her right cheek; `swing` moves the tip (px).
+fn strand_shape(hair: [f32; 3], loose: f32, swing: f32) -> Option<Shape> {
+    if loose <= 0.02 {
+        return None;
+    }
+    let l = loose.clamp(0.0, 1.0);
+    let vis = l * l * (3.0 - 2.0 * l);
+    // Cubic Bézier control points: hanging (over the cheek) and tucked (folded up along the hairline).
+    let hang = [[142.0f32, 145.0], [123.0, 182.0], [153.0, 212.0], [137.0, 263.0]];
+    let tuck = [[141.0f32, 146.0], [133.0, 156.0], [125.0, 168.0], [119.0, 182.0]];
+    let ctrl: Vec<[f32; 2]> = (0..4)
+        .map(|i| {
+            [
+                tuck[i][0] + (hang[i][0] - tuck[i][0]) * l,
+                tuck[i][1] + (hang[i][1] - tuck[i][1]) * l,
+            ]
+        })
+        .collect();
+    let bez = |u: f32| {
+        let v = 1.0 - u;
+        let (a, b, c, d) = (v * v * v, 3.0 * v * v * u, 3.0 * v * u * u, u * u * u);
+        [
+            a * ctrl[0][0] + b * ctrl[1][0] + c * ctrl[2][0] + d * ctrl[3][0],
+            a * ctrl[0][1] + b * ctrl[1][1] + c * ctrl[2][1] + d * ctrl[3][1],
+        ]
+    };
+    const N: usize = 26;
+    let centre: Vec<[f32; 2]> = (0..=N)
+        .map(|i| {
+            let u = i as f32 / N as f32;
+            let p = bez(u);
+            // The tip swings most; the root stays pinned under the fringe.
+            let s = swing * l * u.powf(1.6);
+            [p[0] + s, p[1] - 0.12 * s.abs() * u]
+        })
+        .collect();
+    // Ribbon polygon around a centre line with width w(u), optionally offset sideways by side(u).
+    let ribbon = |pts: &[[f32; 2]], u0: f32, u1: f32, width: &dyn Fn(f32) -> f32, side: &dyn Fn(f32) -> f32, d: [f32; 2]| {
+        let m = pts.len() - 1;
+        let mut left = Vec::with_capacity(m + 1);
+        let mut right = Vec::with_capacity(m + 1);
+        for i in 0..=m {
+            let u = i as f32 / m as f32;
+            if u < u0 - 1e-4 || u > u1 + 1e-4 {
+                continue;
+            }
+            let a = pts[i.saturating_sub(1)];
+            let b = pts[(i + 1).min(m)];
+            let (tx, ty) = (b[0] - a[0], b[1] - a[1]);
+            let len = (tx * tx + ty * ty).sqrt().max(1e-3);
+            let (nx, ny) = (-ty / len, tx / len);
+            let off = side(u);
+            let hw = 0.5 * width(u);
+            let c = [pts[i][0] + nx * off + d[0], pts[i][1] + ny * off + d[1]];
+            left.push([c[0] + nx * hw, c[1] + ny * hw]);
+            right.push([c[0] - nx * hw, c[1] - ny * hw]);
+        }
+        right.reverse();
+        left.extend(right);
+        left
+    };
+    let main_w = |u: f32| 0.5 + 5.2 * (1.0 - u).powf(0.9);
+    let no_side = |_u: f32| 0.0;
+    let deep = [hair[0] * 0.9, hair[1] * 0.88, hair[2] * 0.88];
+    let lit = [
+        hair[0] + (255.0 - hair[0]) * 0.42,
+        hair[1] + (236.0 - hair[1]) * 0.42,
+        hair[2] + (208.0 - hair[2]) * 0.42,
+    ];
+    let tip = centre[N];
+    let root = centre[0];
+    let along = |stops: Vec<(f32, [f32; 4])>| Paint::Linear([root[0], root[1], tip[0], tip[1]], stops);
+    let mut ops = Vec::new();
+    // Contact shadow: the strand lies on her skin, so it casts a soft, faint shadow down-right.
+    let shadow_w = |u: f32| 2.0 + 6.5 * (1.0 - u).powf(0.9);
+    ops.push(Op::Fill {
+        evenodd: false,
+        paint: along(vec![
+            (0.0, [96.0, 52.0, 44.0, 0.0]),
+            (0.15, [96.0, 52.0, 44.0, 0.13 * vis]),
+            (1.0, [96.0, 52.0, 44.0, 0.05 * vis]),
+        ]),
+        polys: vec![ribbon(&centre, 0.0, 1.0, &shadow_w, &no_side, [1.5, 1.9])],
+    });
+    // Main strand: full hair colour at the root, thinning and fading into a fine tip.
+    ops.push(Op::Fill {
+        evenodd: false,
+        paint: along(vec![
+            (0.0, [deep[0], deep[1], deep[2], 0.97 * vis]),
+            (0.7, [hair[0], hair[1], hair[2], 0.92 * vis]),
+            (1.0, [hair[0], hair[1], hair[2], 0.45 * vis]),
+        ]),
+        polys: vec![ribbon(&centre, 0.0, 1.0, &main_w, &no_side, [0.0, 0.0])],
+    });
+    // Companion wisp: peels away from the main strand towards her cheek and ends sooner.
+    let wisp_w = |u: f32| 0.3 + 2.2 * (1.0 - u).powf(0.9);
+    let wisp_side = |u: f32| -6.5 * ((u - 0.22) / 0.6).clamp(0.0, 1.0).powf(1.3) * l;
+    ops.push(Op::Fill {
+        evenodd: false,
+        paint: along(vec![
+            (0.0, [deep[0], deep[1], deep[2], 0.85 * vis]),
+            (0.8, [hair[0], hair[1], hair[2], 0.5 * vis]),
+            (1.0, [hair[0], hair[1], hair[2], 0.0]),
+        ]),
+        polys: vec![ribbon(&centre[..=N * 4 / 5], 0.18, 1.0, &wisp_w, &wisp_side, [0.0, 0.0])],
+    });
+    // Thin highlight riding the upper curve (catches the same warm key as the rim light).
+    let hi_w = |u: f32| 0.3 + 1.3 * (1.0 - u);
+    let hi_side = |u: f32| 1.2 * (1.0 - u);
+    ops.push(Op::Fill {
+        evenodd: false,
+        paint: along(vec![
+            (0.0, [lit[0], lit[1], lit[2], 0.0]),
+            (0.3, [lit[0], lit[1], lit[2], 0.42 * vis]),
+            (0.75, [lit[0], lit[1], lit[2], 0.0]),
+        ]),
+        polys: vec![ribbon(&centre, 0.1, 0.8, &hi_w, &hi_side, [0.0, 0.0])],
+    });
+    Some(Shape { anchor: root, ops })
 }
 
 // ---------------------------------------------------------------- shape mixing
@@ -1627,10 +1786,33 @@ pub struct RustNukumi {
     leaving: bool,
     was_leaving: bool,
     parting: f32,
+    /// 後れ毛: one loose strand over her right cheek (screen left). Lifecycle state, progress of
+    /// the current fall/tuck, the time the next change may start, how far it hangs (0 = tucked),
+    /// its spring swing (px at the tip) and the head toss that puts it back.
+    strand_state: StrandState,
+    strand_p: f32,
+    strand_next: f32,
+    strand_loose: f32,
+    strand_swing: f32,
+    strand_swing_v: f32,
+    strand_drive_prev: f32,
+    toss_tilt: f32,
     face: NukumiFace,
     pose: NukumiPose,
     rng: u32,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StrandState {
+    Loose,
+    Tucking,
+    Tucked,
+    Falling,
+}
+
+/// Seconds for the head toss that tucks the strand back, and for it to slip loose again.
+const STRAND_TUCK_SECS: f32 = 1.25;
+const STRAND_FALL_SECS: f32 = 0.95;
 
 const DT: f32 = 1.0 / 30.0;
 const SHEEN_SECS: f32 = 2.6;
@@ -2170,6 +2352,14 @@ impl RustNukumi {
             leaving: false,
             was_leaving: false,
             parting: 0.0,
+            strand_state: StrandState::Loose,
+            strand_p: 0.0,
+            strand_next: 18.0,
+            strand_loose: 1.0,
+            strand_swing: 0.0,
+            strand_swing_v: 0.0,
+            strand_drive_prev: 0.0,
+            toss_tilt: 0.0,
             face: NukumiFace::default(),
             pose: NukumiPose::default(),
             rng: 0x9E37_79B9,
@@ -2199,6 +2389,12 @@ impl RustNukumi {
     /// The stage tells her when the popup starts sliding out, so she can give one parting glance.
     pub fn set_leaving(&mut self, leaving: bool) {
         self.leaving = leaving;
+    }
+
+    /// Forces the 後れ毛 pose (`loose` 0 = tucked .. 1 = hanging; `swing` px at the tip). For sheets/tests.
+    pub fn set_strand(&mut self, loose: f32, swing: f32) {
+        self.strand_loose = loose.clamp(0.0, 1.0);
+        self.strand_swing = swing;
     }
 
     /// Sets fractional screen-space subpixel offset `(sub_x, sub_y)` for smooth popup sliding.
@@ -2369,6 +2565,70 @@ impl RustNukumi {
         }
         self.was_leaving = self.leaving;
         self.parting = (self.parting - DT / 0.9).max(0.0);
+
+        // 後れ毛: a strand hangs loose over her cheek for a while; between lines she puts it back
+        // with one slow toss of the head and a lowered side glance (then looks straight back into
+        // the lens), and a later end-of-line nod lets it slip loose again.
+        if self.strand_next > t + 120.0 || self.strand_next + 120.0 < t {
+            self.strand_next = t + 18.0;
+        }
+        let smooth = |u: f32| {
+            let u = u.clamp(0.0, 1.0);
+            u * u * (3.0 - 2.0 * u)
+        };
+        match self.strand_state {
+            StrandState::Loose => {
+                self.strand_loose = 1.0;
+                if t >= self.strand_next
+                    && !lip.speaking
+                    && !self.leaving
+                    && lip.mood != NukumiMood::Trouble
+                    && self.nod_t < 0.0
+                    && self.slow_blink_t < 0.0
+                    && self.parting <= 0.0
+                {
+                    self.strand_state = StrandState::Tucking;
+                    self.strand_p = 0.0;
+                    // Eyes drop and slide aside under lowered lids; 見つめ返し follows when the hold ends.
+                    self.gaze_to = [-1.7, 0.85];
+                    self.gaze_hold_until = t + 0.95;
+                    self.nagashime_until = self.gaze_hold_until;
+                }
+            }
+            StrandState::Tucking => {
+                self.strand_p += DT / STRAND_TUCK_SECS;
+                let p = self.strand_p.min(1.0);
+                self.strand_loose = 1.0 - smooth((p - 0.18) / 0.62);
+                self.toss_tilt = 0.026 * (std::f32::consts::PI * p).sin().powf(1.3);
+                if self.strand_p >= 1.0 {
+                    self.strand_state = StrandState::Tucked;
+                    self.strand_loose = 0.0;
+                    self.toss_tilt = 0.0;
+                    self.strand_next = t + 30.0 + 30.0 * self.rand();
+                }
+            }
+            StrandState::Tucked => {
+                self.strand_loose = 0.0;
+                // Slips loose with an end-of-line nod (or eventually by itself).
+                let nod_now = self.nod_t >= 0.0 && self.nod_t < 0.1;
+                if (t >= self.strand_next && nod_now) || t >= self.strand_next + 25.0 {
+                    self.strand_state = StrandState::Falling;
+                    self.strand_p = 0.0;
+                }
+            }
+            StrandState::Falling => {
+                self.strand_p += DT / STRAND_FALL_SECS;
+                let p = self.strand_p.min(1.0);
+                // Gravity-like: slow to start, then it drops into place and the spring takes the bounce.
+                self.strand_loose = p * p * (3.0 - 2.0 * p) * (0.6 + 0.4 * p);
+                if self.strand_p >= 1.0 {
+                    self.strand_state = StrandState::Loose;
+                    self.strand_loose = 1.0;
+                    self.strand_swing_v += 9.0;
+                    self.strand_next = t + 25.0 + 20.0 * self.rand();
+                }
+            }
+        }
 
         // Mid-utterance gaze, pause breath-in (`inhale`), and phrase-onset beat (`talk_nod`).
         let mut inhale_to = 0.0f32;
@@ -2727,13 +2987,29 @@ impl RustNukumi {
         self.gaze_tilt_lag += (self.face.gaze[0] - self.gaze_tilt_lag) * (1.0 - (-DT * 1.8).exp());
         let gaze_tilt = self.gaze_tilt_lag * 0.0052;
         let expr_tilt = 0.009 * self.face.smile - 0.015 * self.face.trouble;
-        let tilt_target =
-            (mood_sway * (idle_tilt + talk_tilt + neck_follow) + gaze_tilt + expr_tilt + farewell_tilt)
-                .clamp(-0.042, 0.042);
+        let tilt_target = (mood_sway * (idle_tilt + talk_tilt + neck_follow)
+            + gaze_tilt
+            + expr_tilt
+            + farewell_tilt
+            + self.toss_tilt)
+            .clamp(-0.042, 0.042);
         self.head_tilt_cur += (tilt_target - self.head_tilt_cur) * (1.0 - (-DT * 4.0).exp());
 
         let script_dip = self.face.gaze[1].max(0.0) * 0.85;
         let head_nod = (end_nod + self.talk_nod_cur + script_dip).clamp(0.0, 6.0);
+
+        // 後れ毛 swing: a soft damped spring (≈1 Hz) pushed against the way the head moves, plus a
+        // faint drift of air. Never fast: a few px at most, settling in about a second.
+        let drive = body_lean + self.head_tilt_cur;
+        let mut omega_head = (drive - self.strand_drive_prev) / DT;
+        if !omega_head.is_finite() || omega_head.abs() > 1.0 {
+            omega_head = 0.0; // first frame / frame jump
+        }
+        self.strand_drive_prev = drive;
+        let swing_to = (-46.0 * omega_head).clamp(-4.5, 4.5) + 0.35 * (t * 0.9 + 0.4).sin();
+        let acc = (swing_to - self.strand_swing) * 36.0 - self.strand_swing_v * 4.6;
+        self.strand_swing_v += acc * DT;
+        self.strand_swing = (self.strand_swing + self.strand_swing_v * DT).clamp(-6.0, 6.0);
 
         self.pose = NukumiPose {
             body_lean,
@@ -2822,7 +3098,10 @@ impl RustNukumi {
             _ => None,
         };
 
-        let mut patches: Vec<&Patch> = Vec::with_capacity(4);
+        let strand_patch = strand_shape(a.strand_rgb, self.strand_loose, self.strand_swing)
+            .and_then(|s| render_mix(&s, &s, 0.0));
+
+        let mut patches: Vec<&Patch> = Vec::with_capacity(5);
         for c in cheeks.iter().flatten() {
             patches.push(c);
         }
@@ -2831,6 +3110,9 @@ impl RustNukumi {
         }
         if let Some(mp) = mouth_patch.as_ref() {
             patches.push(mp);
+        }
+        if let Some(sp) = strand_patch.as_ref() {
+            patches.push(sp);
         }
 
         // Warm stage light pool behind her, in the same bounds the sprite blit respects.
@@ -4254,5 +4536,168 @@ mod tests {
         let before = rn.parting;
         let _ = rn.step(f, &idle, BOX_X, BOX_Y);
         assert!(rn.parting <= before);
+    }
+
+    #[test]
+    fn stray_strand_hangs_on_her_right_cheek_only_and_vanishes_when_tucked() {
+        let a = assets().unwrap();
+        let draw = |loose: f32, swing: f32| {
+            let mut rn = RustNukumi::new(Arc::clone(&a));
+            rn.label_off = true;
+            rn.set_strand(loose, swing);
+            let mut buf = vec![0u8; WIDTH * HEIGHT * 3];
+            rn.draw(&mut buf, BOX_X, BOX_Y, 0.0, 0.0);
+            buf
+        };
+        let tucked = draw(0.0, 0.0);
+        let hang = draw(1.0, 0.0);
+        let swung = draw(1.0, 4.0);
+        // Hanging: a visible strand on the cheek, and nothing changes outside the strand's area.
+        let (sx0, sy0, sx1, sy1) = (BOX_X + 110, BOX_Y + 138, BOX_X + 160, BOX_Y + 270);
+        let inside = px_diff(&tucked, &hang, sx0, sy0, sx1, sy1);
+        let all = px_diff(&tucked, &hang, 0, 0, WIDTH as i32, HEIGHT as i32);
+        assert!(inside > 120, "strand visible on the cheek ({inside} px)");
+        assert_eq!(all, inside, "strand stays on her right cheek");
+        // It is darker than the skin it crosses (hair over skin), at the mid cheek.
+        let i = (((BOX_Y + 200) as usize) * WIDTH + (BOX_X + 137) as usize) * 3;
+        let lum = |b: &[u8]| b[i] as u32 + b[i + 1] as u32 + b[i + 2] as u32;
+        assert!(lum(&hang) + 60 < lum(&tucked), "hair darker than skin at the cheek");
+        // Swing moves the tip, not the root.
+        let tip = px_diff(&hang, &swung, sx0, BOX_Y + 230, sx1, sy1);
+        let root = px_diff(&hang, &swung, sx0, sy0, sx1, BOX_Y + 160);
+        assert!(tip > 20 && root < tip / 4, "tip {tip} vs root {root}");
+    }
+
+    #[test]
+    fn strand_is_tucked_back_only_between_lines_with_a_slow_toss_and_slips_loose_later() {
+        let mut rn = RustNukumi::new(assets().unwrap());
+        let idle = LipInput::default();
+        let talk = LipInput {
+            speaking: true,
+            level: 0.4,
+            ..Default::default()
+        };
+        let mut f = 0u64;
+        // Talking straight through the first tuck window: it stays loose.
+        for _ in 0..(30 * 25) {
+            let _ = rn.step(f, &talk, BOX_X, BOX_Y);
+            f += 1;
+            assert_eq!(rn.strand_loose, 1.0, "never tucked mid-line");
+        }
+        // Silence: she tucks it within a few seconds, unhurried, with a head toss and a lowered glance.
+        let mut moving = 0;
+        let mut max_step = 0.0f32;
+        let mut prev = rn.strand_loose;
+        let mut max_toss = 0.0f32;
+        let mut low_glance = false;
+        for _ in 0..(30 * 6) {
+            let _ = rn.step(f, &idle, BOX_X, BOX_Y);
+            f += 1;
+            let l = rn.strand_loose;
+            if l > 0.03 && l < 0.97 {
+                moving += 1;
+            }
+            max_step = max_step.max((l - prev).abs());
+            prev = l;
+            max_toss = max_toss.max(rn.toss_tilt);
+            if rn.strand_state == StrandState::Tucking && rn.face().gaze[1] > 0.4 {
+                low_glance = true;
+            }
+        }
+        assert_eq!(rn.strand_state, StrandState::Tucked);
+        assert!(moving >= 18, "unhurried tuck ({moving} frames)");
+        assert!(max_step < 0.12, "no snapping ({max_step:.3}/frame)");
+        assert!(max_toss > 0.02, "head toss ({max_toss:.3})");
+        assert!(low_glance, "eyes drop aside while she tucks it");
+        // Lines with end nods: some time later it slips loose again and settles hanging.
+        let mut fell = false;
+        let mut max_swing_step = 0.0f32;
+        let mut prev_swing = rn.strand_swing;
+        for k in 0..(30 * 120) {
+            let lip = if (k / 90) % 2 == 0 { &talk } else { &idle };
+            let _ = rn.step(f, lip, BOX_X, BOX_Y);
+            f += 1;
+            max_swing_step = max_swing_step.max((rn.strand_swing - prev_swing).abs());
+            prev_swing = rn.strand_swing;
+            if rn.strand_state == StrandState::Falling {
+                fell = true;
+            }
+        }
+        assert!(fell, "slips loose again within two minutes");
+        assert!(max_swing_step < 1.0, "the strand never whips ({max_swing_step:.2} px/frame)");
+    }
+
+    #[test]
+    #[ignore]
+    fn dump_nukumi_strand_sheet() {
+        let Some(dir) = std::env::var_os("RUST_NUKUMI_DUMP") else {
+            return;
+        };
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let assets_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/rust_nukumi");
+        let a = load_look(&assets_dir, "itsumo").unwrap_or_else(|| assets().unwrap());
+        let eve = NukumiFace {
+            liner: 0.85,
+            wet: 0.8,
+            shimmer: 0.8,
+            gloss: 0.8,
+            ..Default::default()
+        };
+        // (name, loose, swing, head tilt, blink, face)
+        let cases: [(&str, f32, f32, f32, f32, NukumiFace); 6] = [
+            ("strand_0_tucked", 0.0, 0.0, 0.0, 0.0, eve),
+            ("strand_1_hanging", 1.0, 0.0, 0.0, 0.0, eve),
+            ("strand_2_swing_l", 1.0, -4.0, -0.012, 0.0, eve),
+            ("strand_3_swing_r", 1.0, 4.0, 0.012, 0.0, eve),
+            (
+                "strand_4_tossing",
+                0.45,
+                2.5,
+                0.024,
+                0.30,
+                NukumiFace {
+                    gaze: [-1.7, 0.85],
+                    smirk: 0.4,
+                    ..eve
+                },
+            ),
+            (
+                "strand_5_nagashime",
+                1.0,
+                0.0,
+                -0.01,
+                0.30,
+                NukumiFace {
+                    gaze: [-2.7, 0.35],
+                    smirk: 0.75,
+                    wet: 1.0,
+                    ..eve
+                },
+            ),
+        ];
+        for (name, loose, swing, tilt, blink, face) in cases {
+            let mut buf = vec![0u8; WIDTH * HEIGHT * 3];
+            for px in buf.chunks_mut(3) {
+                px.copy_from_slice(&[26, 30, 42]);
+            }
+            for (x, y, s) in [(BOX_X, BOX_Y, 1.0f32), {
+                let (bx, by) = crate::layout::mc_park();
+                (bx - 640, by, crate::layout::MC_SCALE)
+            }] {
+                let mut rn = RustNukumi::new(Arc::clone(&a));
+                rn.label_off = true;
+                rn.set_face(face);
+                rn.set_strand(loose, swing);
+                rn.set_pose(NukumiPose {
+                    head_tilt: tilt,
+                    ..Default::default()
+                });
+                rn.draw_ex(&mut buf, x, y, s, blink, 0.0, false, None);
+            }
+            let mut out = format!("P6\n{} {}\n255\n", WIDTH, HEIGHT).into_bytes();
+            out.extend_from_slice(&buf);
+            std::fs::write(dir.join(format!("{name}.ppm")), out).unwrap();
+        }
     }
 }
