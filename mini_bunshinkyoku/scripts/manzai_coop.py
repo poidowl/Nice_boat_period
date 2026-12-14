@@ -2078,6 +2078,8 @@ def should_close(piece: dict, now=None) -> str | None:
     if (piece.get("split") or piece.get("arena")) and int(piece.get("max_turns") or 0) > 0:
         return None
     now = time.time() if now is None else now
+    if code_line_count(piece.get("code") or "") == 0 and consecutive_fumbles(piece) >= 2:
+        return "fumbles"
     if lines_met(piece) and consecutive_fumbles(piece) >= MAX_FUMBLES_WHEN_LINES_MET:
         return "fumbles"
     t0 = stall_t0(piece)
@@ -2697,8 +2699,9 @@ def show_archive_showcase(work, skip_sig: str = "", verify_wait_s: float = 1.2) 
 
 
 def is_tiny_model(model: str) -> bool:
-    """150M クラスの超軽量ボケ専用モデル（240行の JS 差分編集は Mac に任せて常時掛け合い漫才に専念させる）。"""
-    return "quark" in (model or "").lower()
+    """小型・視覚即応専用モデル（240行の JS 差分編集は Mac 35B に任せて掛け合い・視覚ツッコミに専念させる）。"""
+    m = (model or "").lower()
+    return any(tok in m for tok in ("quark", "e4b", "nanbeige", "150m"))
 
 
 def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, on_line=None, timeout: float = 90.0,
