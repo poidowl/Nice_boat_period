@@ -21,6 +21,8 @@ mod sweet11;
 mod sweet12;
 #[path = "sweet13.rs"]
 mod sweet13;
+#[path = "astra_fit.rs"]
+mod astra_fit;
 
 type Frame = [u8; 52];
 const H: usize = 240;
@@ -1718,8 +1720,12 @@ pub(super) fn voice(sc: &Score, x: &[f32], text: &str) -> Option<Vec<f32>> {
     shared_vowel_filter(&mut rows, &sc.events);
     mc_sprinkle(&mut rows, sc);
     mc_link(&mut rows, sc);
-    let mut y = render_mc(&rows, x.len());
-    steady_distance(&rows, &mut y);
+    let fit = std::env::var("KOE_MC_FIT").as_deref() != Ok("0");
+    let mut y = fit.then(|| astra_fit::render(&rows, x.len())).flatten().unwrap_or_else(|| {
+        let mut old = render_mc(&rows, x.len());
+        steady_distance(&rows, &mut old);
+        old
+    });
     let peak = y.iter().map(|z| z.abs()).fold(0f32, f32::max);
     if peak < 1e-5 || !y.iter().all(|s| s.is_finite()) {
         return None;

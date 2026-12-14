@@ -1,0 +1,280 @@
+//! MC only. Rust port of TTS-LABO Neon b69001c astra_summit_clear (KOE1, 48 kHz).
+//! The score and duration remain on the station's 24 kHz clock.
+use super::{grid, hz, val, Frame, PI, TAU};
+const SR: f64 = 48000.;
+const HOP: usize = 480;
+fn sample(g: &[f64], v: &[f64], f: f64) -> f64 {
+    let j = g.partition_point(|x| *x <= f);
+    if j == 0 {
+        return v[0];
+    }
+    if j == g.len() {
+        return v[j - 1];
+    }
+    let u = (f / g[j - 1]).ln() / (g[j] / g[j - 1]).ln();
+    v[j - 1] + u * (v[j] - v[j - 1])
+}
+struct Band {
+    b: f64,
+    a1: f64,
+    a2: f64,
+    x: [f64; 2],
+    y: [f64; 2],
+}
+impl Band {
+    fn new(f: f64) -> Self {
+        let w = TAU * f.max(80.) / SR;
+        let a = w.sin() / 4.4;
+        Self {
+            b: a / (1. + a),
+            a1: -2. * w.cos() / (1. + a),
+            a2: (1. - a) / (1. + a),
+            x: [0.; 2],
+            y: [0.; 2],
+        }
+    }
+    fn run(&mut self, x: f64) -> f64 {
+        let y = self.b * (x - self.x[1]) - self.a1 * self.y[0] - self.a2 * self.y[1];
+        self.x = [x, self.x[0]];
+        self.y = [y, self.y[0]];
+        y
+    }
+}
+fn decimate(x: &[f32], n: usize) -> Vec<f32> {
+    // Symmetric half-band low pass. Center on the original clock.
+    let mut h: [f64; 81] = std::array::from_fn(|i| {
+        let k = i as f64 - 40.;
+        let w = PI * k / 40.;
+        let sinc = if k == 0. {
+            0.46
+        } else {
+            (PI * 0.46 * k).sin() / (PI * k)
+        };
+        sinc * (0.42 + 0.5 * w.cos() + 0.08 * (2. * w).cos())
+    });
+    let sum = h.iter().sum::<f64>();
+    for t in &mut h {
+        *t /= sum;
+    }
+    (0..n)
+        .map(|i| {
+            h.iter()
+                .enumerate()
+                .map(|(j, c)| c * (*x.get((2 * i + j).wrapping_sub(40)).unwrap_or(&0.) as f64))
+                .sum::<f64>() as f32
+        })
+        .collect()
+}
+#[derive(Clone)]
+struct Env {
+    f: f64,
+    anchor: f64,
+    on: bool,
+    v: [f64; 28],
+    a: [f64; 12],
+}
+fn envelopes(rows: &[Frame], vg: &[f64; 28], ag: &[f64; 12]) -> Vec<Env> {
+    let mut pitches: Vec<_> = rows.iter().map(hz).filter(|f| *f > 60.).collect();
+    pitches.sort_unstable_by(f64::total_cmp);
+    let med = pitches.get(pitches.len() / 2).copied().unwrap_or(280.);
+    let mut f = med;
+    let e: Vec<_> = rows
+        .iter()
+        .map(|r| {
+            let on = hz(r) > 60.;
+            if on {
+                f = (med * (hz(r) / med).powf(1.16)).clamp(75., 620.);
+            }
+            let raw: [f64; 28] = std::array::from_fn(|b| val(r[4 + b]));
+            let v = std::array::from_fn(|b| {
+                let x = vg[b];
+                let bell = |c: f64, w: f64| (-0.5 * ((x / c).log2() / w).powi(2)).exp();
+                sample(vg, &raw, x / 1.04)
+                    - 0.6 * (x.max(120.) / 1500.).log2()
+                    - 0.8 * bell(340., 0.5)
+                    - 6.5 * bell(1150., 0.45)
+                    - 6. * (x / 9500.).log2().max(0.)
+            });
+            let a = std::array::from_fn(|b| {
+                let x = ag[b];
+                let cut = if on {
+                    16. * (1. - x / 1600.).max(0.)
+                } else {
+                    0.
+                };
+                val(r[40 + b]) - 0.5 - cut
+            });
+            Env {
+                f,
+                anchor: f,
+                on,
+                v,
+                a,
+            }
+        })
+        .collect();
+    let mut out = e.clone();
+    for (w, d) in e.windows(3).zip(out.iter_mut().skip(1)) {
+        if w[0].on == d.on && w[2].on == d.on {
+            if d.on {
+                d.f = 0.22 * (w[0].f + w[2].f) + 0.56 * w[1].f;
+            }
+            for b in 0..28 {
+                d.v[b] = 0.14 * (w[0].v[b] + w[2].v[b]) + 0.72 * w[1].v[b];
+            }
+        }
+        for b in 0..12 {
+            d.a[b] = 0.15 * (w[0].a[b] + w[2].a[b]) + 0.70 * w[1].a[b];
+        }
+    }
+    // Only the spectral correction uses the segment median, never the oscillator.
+    for run in out.split_mut(|e| !e.on).filter(|s| !s.is_empty()) {
+        let mut vals: Vec<_> = run.iter().map(|e| e.f).collect();
+        let mid = vals.len() / 2;
+        let anchor = *vals.select_nth_unstable_by(mid, f64::total_cmp).1;
+        for e in run {
+            e.anchor = anchor;
+        }
+    }
+    out
+}
+fn balance(x: f64, g: [f64; 2]) -> f64 {
+    let ramp = |l: f64, h: f64| {
+        let t = ((x - l) / (h - l)).clamp(0., 1.);
+        t * t * (3. - 2. * t)
+    };
+    g[0] * (ramp(560., 950.) - ramp(1850., 2700.))
+        + g[1] * (ramp(2500., 4600.) - ramp(9000., 11200.))
+}
+fn crystal(env: &[Env], vg: &[f64; 28], ag: &[f64; 12], g: [f64; 2]) -> Vec<f32> {
+    let amps = |e: &Env| -> ([f64; 52], [f64; 12]) {
+        let h = std::array::from_fn(|j| {
+            let x = (j + 1) as f64 * e.f;
+            if x > 0.44 * SR {
+                return 0.;
+            }
+            let db = sample(vg, &e.v, x) + if j == 0 { 1.2 } else { 0. }
+                - 5. * (x / 3500.).log2().max(0.);
+            10f64.powf((db + balance((j + 1) as f64 * e.anchor, g)) / 20.)
+        });
+        let a = std::array::from_fn(|j| {
+            if e.a[j] <= -90. {
+                0.
+            } else {
+                10f64.powf((e.a[j] + balance(ag[j], g)) / 20.) * if e.on { 0.42 } else { 0.58 }
+            }
+        });
+        (h, a)
+    };
+    let phi: [f64; 52] = std::array::from_fn(|j| {
+        if j < 5 {
+            -0.22 * j as f64
+        } else {
+            let h = (j + 1) as f64;
+            (h * 2.399963229728653 + h * h * 0.41887902) % TAU
+        }
+    });
+    let drift: [(f64, f64); 52] = std::array::from_fn(|i| {
+        let h = i + 1;
+        (
+            TAU * 34. * (0.7 + 0.6 * ((h * 7919) % 97) as f64 / 97.),
+            (h as f64 * 1.61803398875).fract() * TAU,
+        )
+    });
+    let mut bp = ag.map(Band::new);
+    let mut rng = 0x51a7c319u32;
+    let (mut p, mut gate, mut pink, mut room, mut lp, mut dc) = (0., 0., 0., 0., 0., 0.);
+    let mut y = Vec::with_capacity(env.len() * HOP);
+    let mut prev = amps(&env[0]);
+    let low = 1. - (-TAU * 11500. / SR).exp();
+    for (i, e) in env.iter().enumerate() {
+        let next = env.get(i + 1).unwrap_or(e);
+        let end = amps(next);
+        let rate = 1. - (-1. / (SR * if e.on { 0.0055 } else { 0.012 })).exp();
+        for s in 0..HOP {
+            let u = s as f64 / HOP as f64;
+            let blend = |x: f64, z: f64| x + (z - x) * u;
+            gate += rate * (e.on as u8 as f64 - gate);
+            p += TAU
+                * blend(e.f, next.f)
+                * (1. + 0.0018 * (TAU * 5.2 * (i * HOP + s) as f64 / SR).sin())
+                / SR;
+            if p > PI {
+                p -= TAU;
+            }
+            let mut v = 0.;
+            if gate > 1e-4 {
+                for j in 0..52 {
+                    let a = blend(prev.0[j], end.0[j]);
+                    if a > 1e-7 {
+                        let h = (j + 1) as f64;
+                        let mut ph = h * p + phi[j];
+                        let fh = h * blend(e.f, next.f);
+                        if fh > 2800. {
+                            let depth = ((fh - 2800.) / 2600.).min(1.) * 1.45;
+                            ph += depth
+                                * (drift[j].0 * ((i * HOP + s) as f64 / SR) + drift[j].1).sin();
+                        }
+                        v += a * ph.cos();
+                    }
+                }
+            }
+            rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+            let wn = rng as f64 / 2147483648. - 1.;
+            let mut air = 0.;
+            for j in 0..12 {
+                let a = blend(prev.1[j], end.1[j]);
+                let b = bp[j].run(wn);
+                if a > 1e-6 {
+                    air += 2.8 * a * b;
+                }
+            }
+            pink = 0.96 * pink + 0.04 * wn;
+            room = 0.85 * room + 0.15 * pink;
+            let delta = low * (v * gate * 2.2 + air + room * 0.0016 - lp);
+            lp += delta;
+            dc = delta + 0.996 * dc;
+            y.push(dc as f32);
+        }
+        prev = end;
+    }
+    y
+}
+pub(super) fn render(rows: &[Frame], n: usize) -> Option<Vec<f32>> {
+    if rows.is_empty() || n == 0 || rows.len() * 240 < n || !rows.iter().any(|r| hz(r) > 60.) {
+        return None;
+    }
+    let vg = grid::<28>(10800.);
+    let ag = grid::<12>(11000.);
+    let env = envelopes(rows, &vg, &ag);
+    let raw = crystal(&env, &vg, &ag, [12.2, 19.6]);
+    let mut y = decimate(&raw, n);
+    let peak = y.iter().map(|s| s.abs()).fold(0f32, f32::max);
+    if peak < 1e-5 || !y.iter().all(|s| s.is_finite()) {
+        return None;
+    }
+    for s in &mut y {
+        *s *= 0.88 / peak;
+    }
+    Some(y)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn pitchless_falls_back() {
+        assert!(render(&[[0; 52]; 3], 720).is_none());
+    }
+    #[test]
+    fn locked_pitch_does_not_flatten_the_melody() {
+        let mut r = [[100; 52]; 5];
+        for (row, f) in r.iter_mut().zip([220u16, 260, 310, 0, 350]) {
+            row[..2].copy_from_slice(&(f * 32).to_le_bytes());
+        }
+        let e = envelopes(&r, &grid(10800.), &grid(11000.));
+        assert_ne!(e[0].f, e[2].f);
+        assert_eq!(e[0].anchor, e[2].anchor);
+        assert_eq!(e[4].anchor, e[4].f);
+        assert_eq!(render(&r, 1177).unwrap().len(), 1177);
+    }
+}
