@@ -1906,11 +1906,21 @@ fn synth_utterance(
         return Err("inconsistent_mask_request".into());
     }
     let robot = matches!(cast_role(speaker), Some(Role::Maru3 | Role::Robo));
-    let duo = if is_manzai && (state == AirState::Live || (masked && robot)) {
-        solo::duo_with_masks(speaker, spoken_kana, voice_override, work_dir, &opts, beep_readings)
+    // Match the Summit demo directly. Keep the previous routes for
+    // unsupported readings and for live rollback.
+    let summit_duo = robot && is_manzai && matches!(state, AirState::Live | AirState::Beep)
+        && !work_dir.join("astra_duo.off").exists()
+        && std::env::var("ASTRA_DUO").as_deref() != Ok("0");
+    let direct = if (opts.talk_mc || summit_duo) && !work_dir.join("summit.off").exists() {
+        solo::summit_voice(spoken_kana, beep_readings)
     } else {
         None
     };
+    let duo = direct.or_else(|| if is_manzai && (state == AirState::Live || (masked && robot)) {
+        solo::duo_with_masks(speaker, spoken_kana, voice_override, work_dir, &opts, beep_readings)
+    } else {
+        None
+    });
     let mut timed = match duo {
         Some(timed) => timed,
         None => synth_utterance_timed(spoken_kana, &opts, beep_readings)?,
@@ -3967,6 +3977,18 @@ fn manzai_solo_preserves_masks_and_other_speakers() {
         )
         .unwrap()
     };
+    let reference = solo::summit_voice(kana, &[]).unwrap();
+    for who in ["司会", "Mac", "PC"] {
+        let live = go(who, AirState::Live, &[], true);
+        assert_eq!(live.samples, reference.pcm);
+        assert_eq!(*live.mouth, reference.mouth);
+        let mask = go(who, AirState::Beep, &["ぷりん"], true);
+        assert_eq!(mask.voice_track.body, "Solo02 / Summit Midnight");
+        let (a, b) = mask.voice_track.windows[0];
+        assert_eq!(&mask.samples[a..b], mini_bunshinkyoku::kuda::synth::soft_pi());
+    }
+    let rollback = work.join("summit.off");
+    std::fs::write(&rollback, "").unwrap();
     for who in ["Mac", "PC"] {
         let new = go(who, AirState::Live, &[], true);
         let old = go(who, AirState::Live, &[], false);
@@ -4040,6 +4062,7 @@ fn manzai_solo_preserves_masks_and_other_speakers() {
             go(who, AirState::Live, &[], false).samples
         );
     }
+    std::fs::remove_file(rollback).unwrap();
     // The subtitle helper leaves a preview on hosts with Python and fonts.
     let preview = work.join("tmp_sub.ppm");
     if preview.is_file() {

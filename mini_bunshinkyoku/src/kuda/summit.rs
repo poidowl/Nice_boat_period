@@ -1,0 +1,880 @@
+//! Astra Talk MC. Host01's 24 kHz, 10 ms KOE1 v1 path. Each row is
+//! F0/32 Hz code, attack, shimmer, 28 ERB levels, 8 phase offsets and
+//! 12 noise densities. The score and frame clock are local to Astra.
+// Solo02 resolver from poidowl/TTS-LABO 3858bc8, MIT (c) 2026 poidowl.
+#[path = "summit_kana.rs"]
+mod kana;
+use kana::*;
+// Local deterministic xorshift stream for air and microvariation.
+struct Rng(u64);
+impl Rng {
+    fn new(seed: u64) -> Self {
+        Self(seed.wrapping_mul(0x9e3779b97f4a7c15))
+    }
+    fn random_f64(&mut self) -> f64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        (x >> 11) as f64 / 9007199254740992.
+    }
+    fn uniform_f64(&mut self, a: f64, b: f64) -> f64 {
+        a + (b - a) * self.random_f64()
+    }
+}
+use std::f64::consts::PI;
+type Frame = [u8; 52];
+const H: usize = 240;
+// Aggregate low / middle / bright registers (Hz and relative dB), no PCM.
+const CENTERS: [f64; 3] = [230.125, 334.65625, 449.78125];
+const PROFILE: [[f64; 40]; 3] = [
+    [
+        0.0, 0.0, 0.0, -0.5, -2.5, -4.0, -5.5, -8.0, -9.5, -11.0, -14.0, -18.5, -23.5, -29.0,
+        -35.0, -41.0, -41.5, -37.0, -38.0, -41.5, -41.0, -35.5, -40.5, -50.0, -58.5, -59.0, -54.0,
+        -58.5, -50.0, -42.5, -37.0, -35.0, -35.5, -40.0, -47.0, -46.0, -46.0, -47.0, -53.5, -54.0,
+    ],
+    [
+        -1.0, -1.0, -1.0, -1.0, -1.0, -3.0, -4.0, -4.5, -4.5, -5.5, -10.0, -14.5, -19.5, -23.0,
+        -25.5, -28.0, -30.5, -31.5, -33.0, -28.5, -29.5, -27.75, -31.5, -41.0, -52.0, -49.0,
+        -44.25, -48.5, -57.5, -53.0, -44.5, -40.0, -41.0, -44.0, -44.5, -45.5, -42.0, -43.0, -49.5,
+        -48.0,
+    ],
+    [
+        -0.5, -0.5, -0.5, -0.5, -0.5, -0.5, -1.5, -3.5, -4.5, -3.5, -3.5, -8.0, -13.5, -18.0,
+        -23.0, -27.5, -28.5, -29.5, -29.5, -26.5, -27.0, -26.0, -28.0, -36.0, -38.0, -37.0, -40.0,
+        -43.0, -65.5, -59.5, -51.0, -45.0, -43.5, -46.5, -46.5, -46.5, -42.5, -42.5, -45.5, -46.0,
+    ],
+];
+fn bell(x: f64, c: f64, s: f64) -> f64 {
+    (-0.5 * ((x - c) / s).powi(2)).exp()
+}
+fn db(x: f64) -> f64 {
+    10. * x.max(1e-12).log10()
+}
+fn pow(x: f64) -> f64 {
+    10f64.powf(x / 10.)
+}
+fn q(x: f64) -> u8 {
+    ((x + 95.) * 2.).round().clamp(0., 255.) as u8
+}
+fn val(x: u8) -> f64 {
+    x as f64 * 0.5 - 95.
+}
+fn hz(m: &Frame) -> f64 {
+    u16::from_le_bytes([m[0], m[1]]) as f64 / 32.
+}
+fn set(m: &mut Frame, f: f64) {
+    m[..2].copy_from_slice(&((32. * f).round() as u16).to_le_bytes())
+}
+fn median(mut v: Vec<f64>) -> f64 {
+    if v.is_empty() {
+        return 0.;
+    }
+    v.sort_unstable_by(f64::total_cmp);
+    (v[v.len() / 2] + v[(v.len() - 1) / 2]) * 0.5
+}
+fn grid<const N: usize>(top: f64) -> [f64; N] {
+    let k = 1. / 0.00437;
+    std::array::from_fn(|i| (70. + k) * ((top + k) / (70. + k)).powf(i as f64 / (N - 1) as f64) - k)
+}
+fn interp(x: &[f64], u: f64) -> f64 {
+    let u = u.clamp(0., (x.len() - 1) as f64);
+    let j = u as usize;
+    x[j] + (u - j as f64) * (x[(j + 1).min(x.len() - 1)] - x[j])
+}
+fn erb(x: f64, n: usize, top: f64) -> f64 {
+    let k = 1. / 0.00437;
+    (n - 1) as f64 * ((x + k) / (70. + k)).ln() / ((top + k) / (70. + k)).ln()
+}
+fn smooth(v: &[f64], s: f64) -> Vec<f64> {
+    let n = (4. * s).round() as isize;
+    let w: Vec<_> = (-n..=n).map(|d| bell(d as f64, 0., s)).collect();
+    let sum = w.iter().sum::<f64>();
+    (0..v.len())
+        .map(|i| {
+            w.iter()
+                .enumerate()
+                .map(|(j, a)| a * v[((i + j) as isize - n).clamp(0, v.len() as isize - 1) as usize])
+                .sum::<f64>()
+                / sum
+        })
+        .collect()
+}
+fn energy(x: &[f64], f: f64) -> f64 {
+    db((1..=(10800. / f) as usize)
+        .map(|k| pow(interp(x, erb(k as f64 * f, 28, 10800.))))
+        .sum())
+}
+fn register(text: &str) -> usize {
+    let s = text.trim();
+    if [
+        "あら",
+        "アラ",
+        "わあ",
+        "ワア",
+        "えっ",
+        "エッ",
+        "おお",
+        "オオ",
+        "すごい",
+        "スゴイ",
+    ]
+    .iter()
+    .any(|p| s.starts_with(p))
+        || s.ends_with(['!', '！'])
+    {
+        2
+    } else if [
+        "それでは",
+        "ソレデハ",
+        "ソレデワ",
+        "つぎの",
+        "ツギノ",
+        "ここで",
+        "ココデ",
+        "それでわ",
+    ]
+    .iter()
+    .any(|p| s.starts_with(p))
+    {
+        0
+    } else {
+        1
+    }
+}
+fn target(v: &str) -> [f64; 4] {
+    match v {
+        "a" => [935., 1640., 3430., 0.],
+        "i" => [345., 2970., 3720., -2.],
+        "e" => [625., 2430., 3400., -1.],
+        "o" => [530., 980., 3120., -1.],
+        "n" => [285., 1090., 2340., -6.],
+        "b" => [240., 975., 2280., -10.],
+        "y" => [320., 2900., 3750., -3.],
+        "w" => [360., 830., 2660., -3.],
+        _ => [405., 1520., 3000., -3.],
+    }
+}
+fn envelope(h: f64, [a, b, c, _]: [f64; 4]) -> f64 {
+    db(pow(-20. * (h.max(370.) / 370.).log2())
+        + pow(-4. - 12. * bell(a, 320., 135.) - 14. * (1. + ((h - a) / 185.).powi(2)).log2())
+        + pow(-11. - 4. * bell(b, 3000., 370.) - 13. * (1. + ((h - b) / 230.).powi(2)).log2())
+        + pow(-22. - 7. * bell(b, 1150., 500.) - 12. * (1. + ((h - c) / 320.).powi(2)).log2())
+        + pow(-33. - 12. * (1. + ((h - 4580.) / 550.).powi(2)).log2()))
+}
+const OPEN: [f64; 28] = [
+    0., 0., 0., 0., 0., -1., -3., -5., -7., -7., -7., -10., -16., -18., -21., -32., -42., -47.,
+    -45., -38., -42., -45., -50., -58., -64., -64., -63., -68.,
+];
+// Support the vowel body without changing pitch, air or the phase clock.
+// The fundamental already dominates many frames. Prefer the second harmonic
+// when it is weak, and bring in the third only in the lower register.
+fn warmth(m: &mut Frame, grid: &[f64; 28], vowel: f64) {
+    let f = hz(m);
+    if f == 0. || vowel <= 0. {
+        return;
+    }
+    let body: [f64; 28] = std::array::from_fn(|j| val(m[4 + j]));
+    let at = |freq| interp(&body, erb(freq, 28, 10800.));
+    let gap = at(f) - at(2. * f);
+    let support = (2.8 + 0.24 * gap).clamp(1.0, 5.8);
+    for (j, &freq) in grid.iter().enumerate() {
+        let k = freq / f;
+        let lift = 0.55 * bell(k, 1., 0.28)
+            + support * bell(k, 2., 0.34)
+            + 2.4 * bell(k, 3., 0.38) * bell(freq, 720., 205.);
+        let taper = ((1250. - freq) / 300.).clamp(0., 1.);
+        m[4 + j] = q(body[j] + vowel * lift * taper);
+    }
+}
+
+// Separate speaking pitch from the register centres used for spectral colour.
+// Keep the low register and let emphasis rise smoothly into a soft ceiling.
+fn mc_pitch(zone: usize, ratio: f64) -> f64 {
+    let f = [254., 286., 318.][zone] * ratio.max(0.);
+    if f > 340. {
+        340. + 62. * ((f - 340.) / 62.).tanh()
+    } else {
+        f.max(180.)
+    }
+}
+
+// Approximate lip spreading by shifting the upper vowel resonances.
+// Leave the fundamental, vowel body and noise track alone.
+fn smile(m: &mut Frame, h: &[f64; 28], amount: f64, release: f64) {
+    if amount <= 0. || hz(m) == 0. {
+        return;
+    }
+    let body: [f64; 28] = std::array::from_fn(|j| val(m[4 + j]));
+    for (j, &u) in h.iter().enumerate() {
+        if !(950.0..5200.).contains(&u) {
+            continue;
+        }
+        let band = ((u - 950.) / 650.).min(1.) * ((5200. - u) / 1550.).min(1.);
+        let spread = amount * band;
+        let source = u / (1. + 0.052 * spread);
+        let shifted = interp(&body, erb(source, 28, 10800.));
+        let lift = spread * (2.9 * bell(u, 2480., 1000.) - 1.7 * release);
+        let delta = (shifted - body[j] + lift).clamp(-2.5, 4.5);
+        m[4 + j] = q(body[j] + delta);
+    }
+}
+
+// Match the broad vowel colour only. Upper harmonics track rapid F0
+// movement, so lifting individual lines there can sound like chirps.
+fn talk_colour(m: &mut Frame, h: &[f64; 28], vowel: f64) {
+    let f = hz(m);
+    if f == 0. {
+        return;
+    }
+    let reg = ((f - 235.) / 114.).clamp(0., 1.);
+    let strength = 0.66 + 0.34 * vowel;
+    for (j, &u) in h.iter().enumerate() {
+        if m[4 + j] == 0 || u >= 3000. {
+            continue;
+        }
+        let gain = -(1.6 + 1.2 * reg) * bell(u, 330., 180.)
+            + (3.8 - 0.9 * reg) * bell(u, 1160., 330.)
+            + (2.4 - 1.7 * reg) * bell(u, 1720., 320.);
+        m[4 + j] = q(val(m[4 + j]) + strength * gain);
+    }
+}
+
+// Gesture01: 7 snapshots of the 28 voiced ERB bands from the two
+// /maN/ examples. No waveform, pitch, residual phase or noise data.
+const MA: [[u8; 28]; 7] = [
+    [
+        135, 135, 135, 134, 126, 117, 108, 97, 88, 88, 82, 75, 83, 76, 55, 48, 49, 45, 40, 17, 26,
+        27, 28, 2, 0, 0, 14, 0,
+    ],
+    [
+        133, 133, 133, 133, 131, 129, 126, 125, 128, 134, 138, 130, 119, 118, 98, 78, 63, 61, 65,
+        92, 76, 88, 63, 45, 17, 27, 49, 18,
+    ],
+    [
+        136, 136, 136, 136, 135, 134, 133, 132, 132, 140, 150, 155, 146, 148, 133, 110, 97, 89, 87,
+        108, 103, 106, 79, 61, 35, 38, 67, 34,
+    ],
+    [
+        135, 135, 135, 135, 134, 134, 136, 138, 142, 147, 154, 159, 152, 149, 139, 116, 104, 96,
+        98, 122, 113, 118, 88, 72, 36, 37, 70, 45,
+    ],
+    [
+        138, 138, 138, 138, 138, 138, 140, 142, 148, 152, 150, 144, 136, 138, 126, 103, 93, 79, 79,
+        104, 103, 111, 81, 59, 47, 36, 71, 59,
+    ],
+    [
+        146, 146, 146, 146, 146, 142, 136, 130, 122, 116, 109, 102, 96, 103, 101, 81, 74, 69, 56,
+        61, 60, 83, 56, 33, 26, 19, 42, 44,
+    ],
+    [
+        147, 147, 147, 147, 147, 144, 139, 130, 121, 113, 107, 97, 86, 94, 100, 89, 73, 72, 58, 58,
+        47, 78, 69, 22, 14, 4, 24, 39,
+    ],
+];
+
+fn ma_colour(m: &mut Frame, step: f64, mix: f64) {
+    let f = hz(m);
+    if f == 0. || mix <= 0. {
+        return;
+    }
+    let step = step.clamp(0., 6.);
+    let k = (step as usize).min(5);
+    let u = step - k as f64;
+    let body: [f64; 28] = std::array::from_fn(|j| val(m[4 + j]));
+    let gesture: [f64; 28] =
+        std::array::from_fn(|j| val(MA[k][j]) * (1. - u) + val(MA[k + 1][j]) * u);
+    // Match harmonic energy at the host's F0; restrict large excursions.
+    let level = energy(&body, f);
+    let offset = level - energy(&gesture, f);
+    let mut next = body;
+    for j in 0..28 {
+        let delta = (gesture[j] + offset - body[j]).clamp(-12., 12.);
+        next[j] += mix * delta * if j < 18 { 0.58 } else { 0.22 };
+    }
+    let trim = level - energy(&next, f);
+    for j in 0..28 {
+        m[4 + j] = q(next[j] + trim);
+    }
+}
+
+fn quiet_vowel(m: &mut Frame, mix: f64) {
+    if hz(m) == 0. || mix <= 0. {
+        return;
+    }
+    for air in &mut m[40..] {
+        *air = q(val(*air) - 10. * mix);
+    }
+}
+
+fn gestures(sc: &Score, rows: &mut [Frame], vowel: &[f64]) {
+    for (idx, e) in sc.events.iter().enumerate() {
+        if e.devoiced || e.v.is_none() || e.e <= e.c_end {
+            continue;
+        }
+        let ma = e.c == C::M && !e.pal && e.v == Some("a");
+        let nasal = sc
+            .events
+            .get(idx + 1)
+            .is_some_and(|n| n.kind == MoraKind::N);
+        let last = ((e.e * 100.).ceil() as usize).min(rows.len());
+        for i in (e.a * 100.) as usize..last {
+            let t = (i as f64 + 0.5) * 0.01;
+            if t < e.a || t >= e.e {
+                continue;
+            }
+            if ma && e.c_end > e.a {
+                let step = if t < e.c_end {
+                    (t - e.a) / (e.c_end - e.a)
+                } else {
+                    let open = (t - e.c_end) / (e.e - e.c_end);
+                    1. + open * if nasal { 5. } else { 3. }
+                };
+                let mix = ((t - e.a).min(e.e - t) / 0.025).clamp(0., 1.);
+                ma_colour(&mut rows[i], step, mix);
+            }
+            // Protect consonants and both sides of the vowel boundary.
+            let inside = (t - e.c_end).min(e.e - t);
+            let mix = ((inside - 0.015) / 0.025).clamp(0., 1.);
+            quiet_vowel(&mut rows[i], mix * vowel[i]);
+        }
+    }
+}
+
+// Place cues live around the release. Keep the existing score clock,
+// voiced/unvoiced decisions and the dictionary's /ma/ envelope.
+fn articulation(c: C, dt: f64, duration: f64, f2: f64) -> (f64, f64, f64) {
+    if duration <= 0. || dt < -duration || dt >= 0.040 {
+        return (f2, 0., 0.);
+    }
+    let locus = match c {
+        C::M | C::B | C::P => 850.,
+        C::N | C::D | C::T | C::R => 1830.,
+        C::K | C::G => (f2 + 380.).min(2700.),
+        _ => return (f2, 0., 0.),
+    };
+    // Approach the constriction then release into the vowel.
+    let span = if dt < 0. { duration.min(0.035) } else { 0.040 };
+    let weight = (1. - dt.abs() / span).max(0.);
+    let colour = f2 + 0.42 * weight * (locus - f2);
+    if dt >= 0. {
+        return (colour, 0., 0.);
+    }
+    if c == C::R {
+        let tap = bell(dt, -duration * 0.5, 0.007);
+        return (colour, 0., -4. * tap);
+    }
+    if !matches!(c, C::K | C::G | C::P | C::B | C::T | C::D) {
+        return (colour, 0., 0.);
+    }
+    let release = bell(dt, -0.016, 0.008);
+    let closure = ((-dt - 0.024) / 0.012).clamp(0., 1.);
+    let air = 2.5 * release - 4. * closure;
+    (colour, air, -2. * closure)
+}
+
+// Preserve the fricative tail into the vowel. Only affricates need a
+// quiet closure before the hiss. Work in relative time for fast speech.
+fn sibilant_db(c: C, phase: f64) -> f64 {
+    if !(0.0..1.0).contains(&phase) {
+        return 0.;
+    }
+    match c {
+        C::Ch | C::Ts => -7. * (1. - (phase / 0.64).min(1.).powi(2)).powi(2),
+        C::S | C::Sh => {
+            let ease = -2.5 * bell(phase, 0., 0.23);
+            ease + 1.5 * bell(phase, 0.75, 0.14)
+        }
+        _ => 0.,
+    }
+}
+
+// A moraic nasal anticipates the next closure. These are partial F2
+// targets for this voice, not transcriptions of the following vowel.
+fn nasal_f2(place: Option<Place>, phase: f64) -> f64 {
+    let base = target("n")[1];
+    let goal = match place {
+        Some(Place::Lab) => 890.,
+        Some(Place::Alv) => 1480.,
+        Some(Place::Pal) => 1750.,
+        Some(Place::VelA) => 1290.,
+        Some(Place::Vel) => 1420.,
+        Some(Place::VelF) => 1590.,
+        _ => return base,
+    };
+    let u = (phase / 0.72).clamp(0., 1.);
+    base + (goal - base) * u * u * (3. - 2. * u)
+}
+
+// Local adjustment to the noise spectrum. Keep the central portion
+// of the frication distinct and taper to zero at both boundaries.
+fn breath_colour(c: C, v: &str, pal: bool, phase: f64) -> (f64, f64) {
+    if !(0.0..1.0).contains(&phase) {
+        return (0., 0.);
+    }
+    let mix = (PI * phase).sin();
+    match c {
+        C::H if pal || v == "i" => (3300., 3. * mix),
+        C::H if v == "a" => (1640., 1.8 * mix),
+        C::H if v == "o" => (1150., 1.8 * mix),
+        C::H if v == "e" => (2430., 1.2 * mix),
+        C::F if v == "u" && !pal => (5200., -3.5 * mix),
+        _ => (0., 0.),
+    }
+}
+
+// One articulation per event. No frame indices or clock in this description.
+// The caller maps the consonant to [0,1) and the vowel to [1,2].
+#[derive(Clone, Copy)]
+enum Gesture {
+    Glide { from: [f64; 4], to: [f64; 4] },
+    Buzz { closure: f64 },
+}
+
+impl Gesture {
+    fn plan(c: C, v: &str, phrase_start: bool) -> Option<Self> {
+        match c {
+            C::Y | C::W => Some(Self::Glide {
+                from: target(if c == C::Y { "y" } else { "w" }),
+                to: target(v),
+            }),
+            C::Z | C::J => Some(Self::Buzz {
+                closure: if phrase_start { 4. } else { 1.5 },
+            }),
+            _ => None,
+        }
+    }
+
+    fn apply(self, phase: f64, form: &mut [f64; 4], air: &mut f64) {
+        match self {
+            Self::Glide { from, to } if (0.0..1.30).contains(&phase) => {
+                // Retain the glide into the vowel, then meet the vowel at zero slope.
+                let u = ((phase - 0.58) / 0.72).clamp(0., 1.);
+                let open = u * u * (3. - 2. * u);
+                for j in 0..4 {
+                    form[j] = from[j] + open * (to[j] - from[j]);
+                }
+            }
+            Self::Buzz { closure } if (0.0..1.0).contains(&phase) => {
+                // Ease friction while retaining the periodic part of voiced Z/J.
+                let pulse = (PI * phase).sin();
+                *air -= closure * pulse * (1. - phase);
+                form[3] += 2. * pulse;
+            }
+            _ => {}
+        }
+    }
+}
+
+// Experiment for the short "ﾋｭｶ" in あした. An independent noise target for
+// devoiced /i/ can restart the hiss near 3 kHz. Test one continuous envelope
+// and a softer stop separately. One listener heard less impact with both.
+// No inference yet about intelligibility or the cause of the percept.
+fn resolve(sc: &Score, n: usize, zone: usize) -> Option<Vec<Frame>> {
+    let count = n.div_ceil(H);
+    let h = grid::<28>(10800.);
+    let g = grid::<12>(11000.);
+    let sample = |s: &[f64], i: usize| interp(s, (i as f64 + 0.5) * 0.01 / sc.fpz - 0.5);
+    let mut form = vec![target("b"); count];
+    let mut motion = vec![0.; count];
+    let mut vowel = motion.clone();
+    let mut plosive = motion.clone();
+    let mut breath = vec![(0., 0.); count];
+    let mut release_db = motion.clone();
+    let mut closure_db = motion.clone();
+    let mut spread = motion.clone();
+    let mut phrase_start = 0.;
+    let mut air = vec![[-95.; 12]; count];
+    let mut vo = vec![0.; count];
+    for e in &sc.events {
+        if matches!(e.kind, MoraKind::Pau | MoraKind::Q) {
+            continue;
+        }
+        if e.is_phrase_start {
+            phrase_start = e.a;
+        }
+        let v = if e.kind == MoraKind::N {
+            "n"
+        } else {
+            e.v.unwrap_or("u")
+        };
+        let b = e.c_end;
+        let plan = if b > e.a && e.e > b && e.v.is_some() && !e.devoiced {
+            Gesture::plan(e.c, v, e.is_phrase_start)
+        } else {
+            None
+        };
+        for i in (e.a * 100.) as usize..((e.e * 100.).ceil() as usize).min(count) {
+            let t = (i as f64 + 0.5) * 0.01;
+            if t < e.a || t >= e.e {
+                continue;
+            }
+            vo[i] = sample(&sc.vo_sm, i);
+            form[i] = target(v);
+            if e.kind == MoraKind::N {
+                let phase = (t - e.a) / (e.e - e.a);
+                form[i][1] = nasal_f2(e.n_place, phase);
+            }
+            let cons = t < b;
+            if matches!(e.c, C::K | C::P | C::T | C::G | C::B | C::D | C::Ch | C::Ts) {
+                plosive[i] = bell(t, b - 0.018, 0.012)
+            }
+            if cons {
+                motion[i] = 1.;
+                match e.c {
+                    C::N | C::M => form[i] = target("n"),
+                    C::G | C::D | C::B | C::J | C::Z => form[i] = target("b"),
+                    C::Y => form[i] = target("y"),
+                    C::W => form[i] = target("w"),
+                    C::R => {
+                        form[i] = [440., 1750., 2550., -6.];
+                        vo[i] *= 0.44
+                    }
+                    _ => {}
+                }
+                let center = match e.c {
+                    C::S => 7900.,
+                    C::Sh => 5100.,
+                    C::Ch => 5050.,
+                    C::Ts => 7300.,
+                    C::J => 4850.,
+                    C::Z => 6500.,
+                    C::H => 2400.,
+                    C::F => 1800.,
+                    C::K => {
+                        if matches!(v, "a" | "i" | "e") {
+                            3050.
+                        } else {
+                            1850.
+                        }
+                    }
+                    C::G => 2380.,
+                    C::T => 5450.,
+                    C::D => 3700.,
+                    C::B => 1100.,
+                    C::P => 1300.,
+                    _ => 0.,
+                };
+                if center > 0. {
+                    let mut strength =
+                        (1.16 * sample(&sc.fric_sm, i) + 1.8 * sample(&sc.burst_sm, i)).min(1.);
+                    strength =
+                        strength.max(if matches!(e.c, C::K | C::G | C::T | C::D | C::B | C::P) {
+                            0.88 * bell(t, b - 0.016, 0.008)
+                        } else {
+                            0.65 * (PI * (t - e.a) / (b - e.a)).sin()
+                        });
+                    let width = if matches!(e.c, C::S | C::Sh | C::Ch | C::Ts | C::J | C::Z) {
+                        0.5
+                    } else {
+                        0.84
+                    };
+                    for j in 0..12 {
+                        let mut z = -44. + 2. * db(strength.max(0.002))
+                            - 10. * ((g[j] / center).log2() / width).powi(2);
+                        if matches!(e.c, C::H | C::F) {
+                            z = z.max(-52. - 13. * (g[j] / target(v)[1]).log2().abs())
+                        }
+                        air[i][j] = z;
+                    }
+                }
+            } else if e.devoiced {
+                vo[i] = 0.;
+                motion[i] = 1.;
+                for j in 0..12 {
+                    air[i][j] =
+                        -57. - 14. * (g[j] / if v == "i" { 3000. } else { 1600. }).log2().abs()
+                }
+            } else if e.kind != MoraKind::N {
+                vowel[i] = 1.;
+                // Ease into each greeting, relax on rounded vowels, smile
+                // again just before the last vowel trails off.
+                let opening = bell(t - phrase_start, 0.21, 0.16);
+                let closing = if e.is_phrase_end {
+                    bell(e.e - t, 0.085, 0.07)
+                } else {
+                    0.
+                };
+                let lips = match v {
+                    "o" | "u" => 0.48,
+                    "i" => 0.8,
+                    _ => 1.,
+                };
+                spread[i] = lips * (0.70 + 0.38 * opening + 0.40 * closing).min(1.1);
+            }
+            if !e.pal && e.v.is_some() && e.kind != MoraKind::N {
+                let (f2, burst, closure) = articulation(e.c, t - b, b - e.a, form[i][1]);
+                form[i][1] = f2;
+                release_db[i] = burst;
+                closure_db[i] = closure;
+            }
+            if cons {
+                let phase = (t - e.a) / (b - e.a);
+                breath[i] = breath_colour(e.c, v, e.pal, phase);
+                release_db[i] += sibilant_db(e.c, phase);
+                {
+                    // Smooth the edges. P concentrates its energy at release.
+                    release_db[i] += match e.c {
+                        C::F => 7. * (PI * phase).sin(),
+                        C::H => -5. * (PI * phase).sin(),
+                        C::P => 6. * bell(t, b - 0.016, 0.011),
+                        _ => 0.,
+                    };
+                }
+            }
+            if let Some(action) = plan {
+                let phase = if cons {
+                    (t - e.a) / (b - e.a)
+                } else {
+                    1. + (t - b) / (e.e - b)
+                };
+                action.apply(phase, &mut form[i], &mut release_db[i]);
+            }
+            if e.pal && (b - 0.016..b + 0.024).contains(&t) {
+                form[i] = target("y")
+            }
+        }
+    }
+
+    for j in 0..4 {
+        let v = smooth(&form.iter().map(|z| z[j]).collect::<Vec<_>>(), 1.12);
+        for i in 0..count {
+            form[i][j] = v[i]
+        }
+    }
+    let valid: Vec<_> = (0..count).filter(|&i| vo[i] > 0.105).collect();
+    if valid.len() < 4 {
+        return None;
+    }
+    let center = median(valid.iter().map(|&i| sample(&sc.f0_fr, i)).collect());
+    if !(70.0..600.).contains(&center) {
+        return None;
+    }
+    let edge = smooth(
+        &vo.iter()
+            .map(|&v| if v > 0.105 { 1. } else { 0. })
+            .collect::<Vec<_>>(),
+        1.1,
+    );
+    let mut rows = vec![[0; 52]; count];
+    let mut rng = Rng::new(327);
+    let (mut pos, mut vel) = (0., 0.);
+    for i in 0..count {
+        let drive = rng.uniform_f64(-1., 1.) + rng.uniform_f64(-1., 1.) + rng.uniform_f64(-1., 1.);
+        vel += 0.01 * (930. * (drive - pos) - 30. * vel);
+        pos += 0.01 * vel;
+        let m = &mut rows[i];
+        m[2] = 128;
+        m[3] = 18;
+        m[32..40].copy_from_slice(&[128, 239, 36, 63, 175, 200, 15, 52]);
+        if vo[i] > 0.105 {
+            let wob = pos.tanh();
+            let f =
+                (327. * (sample(&sc.f0_fr, i) / center).powf(0.83) * 2f64.powf(wob * 49. / 1200.))
+                    .clamp(175., 493.);
+            set(m, f);
+            let [a, b, c, offset] = form[i];
+            let amp = -16.4
+                + closure_db[i]
+                + offset
+                + 2. * db(vo[i])
+                + 0.9 * db(sample(&sc.p_lung_sm, i).clamp(0.19, 2.))
+                + 1.3 * wob
+                - 10. * (1. - edge[i]);
+            let mut body = h.map(|z| envelope(z, form[i]));
+            let base = interp(&body, erb(f, 28, 10800.));
+            let opened = 0.68 * bell(a, 935., 150.) * bell(b, 1640., 330.);
+            for j in 0..28 {
+                let mut z = body[j] - base;
+                if a < 320. {
+                    z -= 12. * ((h[j] - 420.) / 320.).clamp(0., 1.)
+                }
+                body[j] = (if h[j] < 280. { 0. } else { z.max(-63.) }) * (1. - opened)
+                    + opened * OPEN[j]
+                    - ((sample(&sc.rd_sm, i) - 1.4) * 5.).clamp(-3., 6.) * (h[j] / 2600.).min(1.);
+            }
+            let norm = energy(&body, f);
+            for j in 0..28 {
+                m[4 + j] = q(amp + body[j] - norm)
+            }
+            for j in 0..12 {
+                air[i][j] = air[i][j].max(
+                    amp - 51. + 6. * bell(g[j], b, 480.) + 3. * bell(g[j], c, 730.)
+                        - (g[j] - 4000.).max(0.) / 550.
+                        + (24. * (sample(&sc.chink_sm, i) - 0.09)).clamp(-3., 3.),
+                );
+            }
+        }
+        for j in 0..12 {
+            m[40 + j] = q(air[i][j])
+        }
+    }
+    let w = smooth(&vowel, 1.2);
+    let mut onset = vec![0.; count];
+    let mut end = onset.clone();
+    let mut a = 0;
+    while a < count {
+        if hz(&rows[a]) == 0. {
+            a += 1;
+            continue;
+        }
+        let mut b = a + 1;
+        while b < count && hz(&rows[b]) > 0. {
+            b += 1
+        }
+        let release = b - a >= 6 && rows[b..(b + 11).min(count)].iter().all(|m| hz(m) == 0.);
+        for i in a..b {
+            if b - a >= 5 {
+                onset[i] = (-((i - a) as f64) / 2.2).exp()
+            }
+            if release {
+                end[i] = (-((b - 1 - i) as f64) / 4.6).exp()
+            }
+        }
+        a = b;
+    }
+    for (i, m) in rows.iter_mut().enumerate() {
+        let f = hz(m);
+        if f == 0. && motion[i] == 0. {
+            continue;
+        }
+        if f > 0. {
+            let mut body: [f64; 28] = std::array::from_fn(|j| val(m[4 + j]));
+            for j in 0..28 {
+                body[j] = val(q(body[j]
+                    + vowel[i]
+                        * (2.6 * bell(h[j], 2550., 1250.)
+                            + 1.2 * bell(h[j], 1300., 400.))));
+            }
+            // Bloom: open vowels, ease into each voiced run, and release at phrase ends.
+            let cents = 110.4 * (f / 327.).log2() - 77. * onset[i] + 39. * end[i];
+            let nf = f * 2f64.powf(cents / 1200.);
+            set(m, nf);
+            let z = h.map(|u| {
+                let tilt = w[i]
+                    * (3.8 * bell(u, 3430., 1050.)
+                        - 1.9 * bell(u, 990., 440.)
+                        - 3. * bell(u, 6600., 1750.));
+                interp(
+                    &body,
+                    erb(
+                        u / (1. + w[i] * (0.028 + 0.056 * bell(u, 2440., 1400.))),
+                        28,
+                        10800.,
+                    ),
+                ) + tilt
+            });
+            let adj = energy(&body, f) - energy(&z, nf) - 4.5 * end[i];
+            for j in 0..28 {
+                m[4 + j] = q(z[j] + adj)
+            }
+        }
+        for j in 0..12 {
+            let mut d = val(m[40 + j]);
+            let (focus, mix) = breath[i];
+            if mix != 0. {
+                let width = if mix < 0. { 2200. } else { 750. };
+                let gate = ((d + 80.) * 0.05).clamp(0., 1.);
+                d += mix * gate * bell(g[j], focus, width);
+            }
+            // Do not turn near-silent bins into a broadband burst.
+            let cue = release_db[i] * ((d + 80.) / 20.).clamp(0., 1.);
+            m[40 + j] = q(d
+                + cue
+                + plosive[i] * 3. * bell(g[j], 3800., 2800.)
+                + w[i] * (3. + 4. * end[i]) * bell(g[j], 3400., 2200.));
+        }
+    }
+    // Transfer relative colour across registers while keeping within-line intonation.
+    let peak = |m: &Frame| val(*m[4..32].iter().max().unwrap());
+    let strong: Vec<_> = valid
+        .iter()
+        .copied()
+        .filter(|&i| peak(&rows[i]) > -42.5 && (145.0..560.).contains(&hz(&rows[i])))
+        .collect();
+    if strong.is_empty() {
+        return None;
+    }
+    let base = median(strong.iter().map(|&i| hz(&rows[i])).collect());
+    let baseline: [f64; 40] = std::array::from_fn(|j| {
+        let ids = if j < 28 { &strong } else { &valid };
+        median(
+            ids.iter()
+                .map(|&i| val(rows[i][if j < 28 { 4 + j } else { 12 + j }]) - peak(&rows[i]))
+                .collect(),
+        )
+    });
+    let spread = smooth(&spread, 2.2);
+    for i in valid {
+        let m = &mut rows[i];
+        let f = mc_pitch(zone, hz(m) / base);
+        set(m, f);
+        let weights = CENTERS.map(|c| bell(f, c, 64.));
+        let sum = weights.iter().sum::<f64>();
+        let adj: [f64; 40] = std::array::from_fn(|j| {
+            let cap = if j < 28 { 10. } else { 7. };
+            ((0..3).map(|k| weights[k] * PROFILE[k][j]).sum::<f64>() / sum - baseline[j])
+                .clamp(-cap, cap)
+        });
+        for (j, v) in smooth(&adj[..28], 0.68).iter().enumerate() {
+            m[4 + j] = q(val(m[4 + j]) + 0.58 * v)
+        }
+        for j in 0..12 {
+            m[40 + j] = q(val(m[40 + j]) + 0.45 * adj[28 + j])
+        }
+        warmth(m, &h, w[i]);
+        smile(m, &h, spread[i] * w[i], end[i]);
+        talk_colour(m, &h, w[i]);
+    }
+    gestures(sc, &mut rows, &vowel);
+
+    // Inhalation lives in the payload, including on independent decoders.
+    for &(start, len) in &sc.inhales {
+        for j in 0..len {
+            let u = (j as f64 + 0.5) / len as f64;
+            let level = -67. + 20. * (PI * u).sin().log10();
+            for (bin, &freq) in g.iter().enumerate() {
+                rows[start + j][40 + bin] = q(level - 10. * (freq / 1700.).log2().abs());
+            }
+        }
+    }
+
+    Some(rows)
+}
+
+
+use crate::kuda::{text, mouth_spans, MoraEvent, TimedUtterance};
+
+// The demo's rate is 1.0. The same score drives audio, mask windows,
+// subtitles and mouth motion. Never guess mask offsets on a parse mismatch.
+pub(super) fn timed(reading: &str, targets: &[&str]) -> Option<TimedUtterance> {
+    let text = reading.replace(['/', '|'], "、").replace(['\'', '’', '#', '0'], "");
+    let sc = score(&text, 1.).ok()?;
+    let raw = text::parse_moras(&text).into_iter().filter(|m| m != "、");
+    let mut events = Vec::new();
+    let mut timing = sc.timing.iter();
+    for m in raw {
+        let &(a, c, e, devoiced) = timing.next()?;
+        let d = text::decode_mora(&m);
+        events.push(MoraEvent {
+            raw: m, kind: d.kind, c: d.c, v: d.v, pal: d.pal,
+            a: a as f64 / 100., c_end: c as f64 / 100., e: e as f64 / 100.,
+            p_len: 0, next_place: None, n_place: None, devoiced,
+            is_phrase_start: false, is_phrase_end: false, is_utt_end: false,
+        });
+    }
+    if timing.next().is_some() || events.is_empty() { return None; }
+    let beep_ranges = crate::kuda::mask_ranges(&events.iter().collect::<Vec<_>>(), targets).ok()?;
+    let n = sc.f0_fr.len() * H;
+    let rows = resolve(&sc, n, register(&text))?;
+    let y = super::super::astra_fit::render_mc(&rows, n)?;
+    Some(TimedUtterance {
+        sr: 24000,
+        pcm: y.into_iter().map(|x| (x * 32767.).round() as i16).collect(),
+        voice_route: "Solo02 / Summit Midnight",
+        beep_ranges,
+        mora_starts_ms: sc.timing.iter().map(|t| t.0 as u32 * 10).collect(),
+        mouth: mouth_spans(&events, 0),
+    })
+}

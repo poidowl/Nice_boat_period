@@ -1,6 +1,12 @@
 //! Astra Solo 02 for the two manzai seats. Share the station's kana tokenizer,
 //! the KOE1 renderer and mouth types. No guide waveform and no second synth.
 //! One 10 ms score drives pitch, articulation, lip-sync and subtitle onsets.
+#[path = "summit.rs"]
+mod summit;
+pub fn summit_voice(reading: &str, targets: &[&str]) -> Option<crate::kuda::TimedUtterance> {
+    summit::timed(reading, targets)
+}
+
 use super::{
     energy, erb, grid, hz, interp, level, q, render, resolve, set, steady_distance, val, Control,
     Frame, H,
