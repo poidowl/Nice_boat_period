@@ -22,8 +22,9 @@ use crate::selfportrait::Who;
 use crate::stage::{CROP_CENTRE_X, CROP_HALF_W, HEIGHT, WIDTH, CB_LINEUP_Y};
 
 /// Slide-in / slide-out duration (ms). Ease-out on the way in, ease-in on the way out (the names are from the old rise).
-pub const RISE_MS: u32 = 360;
-pub const FALL_MS: u32 = 360;
+/// Unhurried on purpose (④ 間): she glides in and settles, and leaves without hurrying.
+pub const RISE_MS: u32 = 520;
+pub const FALL_MS: u32 = 600;
 /// Stay fully up this long after the line ends (includes a 300 ms hold) so a follow-up MC line
 /// inside a 1 s gap does not bob.
 pub const STAY_MS: u32 = 1_000;
@@ -85,7 +86,8 @@ pub fn mc_hidden_x() -> i32 {
 pub fn eased(progress: f32, rising: bool) -> f32 {
     let t = progress.clamp(0.0, 1.0);
     if rising {
-        1.0 - (1.0 - t).powi(3)
+        // Quartic ease-out: most of the glide early, then a long soft settle into place.
+        1.0 - (1.0 - t).powi(4)
     } else {
         // progress is still "how far up"; going down, ease-in means the visual stays near 1 and then drops.
         // We apply this when `rising` is false by treating (1-t) as the fall parameter: visual = 1 - (1-t)^3? 
@@ -139,6 +141,11 @@ impl McPopup {
 
     pub fn visual(&self) -> f32 {
         eased(self.progress, self.rising)
+    }
+
+    /// `true` while she is on her way out (the slide-out has begun but she is still visible).
+    pub fn leaving(&self) -> bool {
+        !self.rising && self.progress > 0.0
     }
 
     /// Advance one 30 fps frame. `is_mc` = a 司会 line is on air this frame; `t_ms` is the time into

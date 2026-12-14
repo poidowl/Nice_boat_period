@@ -71,19 +71,22 @@ fn ease_out_rises_fast_then_settles_ease_in_leaves_slowly() {
 fn mc_stays_up_for_a_one_second_gap_then_falls() {
     let mut p = McPopup::default();
     assert!(p.hidden());
-    // Rise over ~11 frames (360 ms at 30 fps).
-    for f in 1..12 {
+    // Rise over RISE_MS at 30 fps.
+    let rise_frames = (RISE_MS as u64 * 30).div_ceil(1000) + 1;
+    let fall_frames = (FALL_MS as u64 * 30).div_ceil(1000) + 1;
+    for f in 1..=rise_frames {
         p.tick(true, Some(0), f);
     }
     assert!((p.progress - 1.0).abs() < 1e-5, "up after the rise, got {}", p.progress);
     assert!((p.visual() - 1.0).abs() < 1e-5);
     // 30 frames of silence (1 s) stay fully up.
-    for f in 12..12 + 29 {
+    let s0 = rise_frames + 1;
+    for f in s0..s0 + 29 {
         p.tick(false, None, f);
         assert!((p.progress - 1.0).abs() < 1e-5, "still up during the 1 s window at f={f}");
     }
-    // After that she falls; 360 ms later she is gone.
-    for f in 42..42 + 12 {
+    // After that she falls; FALL_MS later she is gone.
+    for f in s0 + 30..s0 + 30 + fall_frames {
         p.tick(false, None, f);
     }
     assert!(p.hidden() || p.progress == 0.0);
@@ -721,4 +724,27 @@ fn mc_is_clipped_to_the_right_column_and_spec_labels_are_drawn() {
     // The spec strings are exactly what P asked for.
     assert_eq!(crate::stage::CB_MAC_SPEC, "M6 Mac mini 32GB");
     assert_eq!(crate::stage::CB_PC_SPEC, "32GB RAM Gefo4060");
+}
+
+#[test]
+fn the_slide_is_unhurried_and_reports_leaving() {
+    assert!(RISE_MS >= 480 && FALL_MS >= RISE_MS, "④ 間: slow glide in, slower exit");
+    let mut p = McPopup::default();
+    let mut f = 0u64;
+    let mut rise_frames = 0;
+    while p.progress < 1.0 {
+        p.tick(true, Some(0), f);
+        f += 1;
+        rise_frames += 1;
+        assert!(!p.leaving());
+    }
+    assert!(rise_frames >= 15, "rise takes >= 0.5 s ({rise_frames} frames)");
+    let mut saw_leaving = false;
+    for _ in 0..80 {
+        p.tick(false, None, f);
+        f += 1;
+        saw_leaving |= p.leaving();
+    }
+    assert!(saw_leaving);
+    assert!(!p.leaving() && p.hidden());
 }

@@ -1250,6 +1250,8 @@ impl StageWorld {
                 let vis = self.mc_popup.visual();
                 let (bx, by) = layout::mc_box_at(vis);
                 let bx_f = layout::mc_box_x_f32(vis);
+                // ④ 間: one last look at the lens as she starts to leave.
+                rn.set_leaving(self.mc_popup.leaving());
                 // step() returns the un-shifted origin; subpixel sway, head tilt and breath are applied inside draw_ex.
                 let (_ox, _oy, blink_v) = rn.step(frame_idx, &lip, bx, by);
                 rn.set_subpixel_offset(bx_f - bx as f32, 0.0);

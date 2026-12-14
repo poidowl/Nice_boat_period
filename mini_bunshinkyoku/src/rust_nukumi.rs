@@ -1620,6 +1620,13 @@ pub struct RustNukumi {
     /// Post-line smirk hold (s) and 余韻 slow mouth close window (s).
     smirk_hold: f32,
     linger: f32,
+    /// ④ 間: slow, deep head poses (target, next change) and the parting glance on exit.
+    pose_tilt_to: f32,
+    next_pose_t: f32,
+    pose_tilt: f32,
+    leaving: bool,
+    was_leaving: bool,
+    parting: f32,
     face: NukumiFace,
     pose: NukumiPose,
     rng: u32,
@@ -2157,6 +2164,12 @@ impl RustNukumi {
             sheen: (0.0, 0.0),
             smirk_hold: 0.0,
             linger: 0.0,
+            pose_tilt_to: 0.0,
+            next_pose_t: 3.0,
+            pose_tilt: 0.0,
+            leaving: false,
+            was_leaving: false,
+            parting: 0.0,
             face: NukumiFace::default(),
             pose: NukumiPose::default(),
             rng: 0x9E37_79B9,
@@ -2181,6 +2194,11 @@ impl RustNukumi {
 
     pub fn set_pose(&mut self, pose: NukumiPose) {
         self.pose = pose;
+    }
+
+    /// The stage tells her when the popup starts sliding out, so she can give one parting glance.
+    pub fn set_leaving(&mut self, leaving: bool) {
+        self.leaving = leaving;
     }
 
     /// Sets fractional screen-space subpixel offset `(sub_x, sub_y)` for smooth popup sliding.
@@ -2335,6 +2353,22 @@ impl RustNukumi {
             }
         }
         self.was_speaking = lip.speaking;
+
+        // Parting glance: as she starts to leave, eyes return to the lens, a knowing half-smile,
+        // one slow blink, and a small farewell tilt of the head.
+        if self.leaving && !self.was_leaving && !lip.speaking {
+            self.nagashime_until = -1.0;
+            self.gaze_to = [0.0, 0.0];
+            self.gaze_hold_until = t + 1.0;
+            self.look_back_until = t + 0.9;
+            if lip.mood != NukumiMood::Trouble {
+                self.smirk_hold = self.smirk_hold.max(0.9);
+            }
+            self.slow_blink_at = t + 0.22;
+            self.parting = 1.0;
+        }
+        self.was_leaving = self.leaving;
+        self.parting = (self.parting - DT / 0.9).max(0.0);
 
         // Mid-utterance gaze, pause breath-in (`inhale`), and phrase-onset beat (`talk_nod`).
         let mut inhale_to = 0.0f32;
@@ -2658,23 +2692,45 @@ impl RustNukumi {
             _ => 1.0,
         };
         let wave_body = 0.55 * (t * 0.43).sin() + 0.35 * (t * 0.71 + 1.3).sin();
+        // ④ 間: a quieter body — less sway, so the few deliberate moves read.
         let body_lean =
-            (mood_sway * (0.0085 * self.sway_pos + 0.0055 * wave_body)).clamp(-0.022, 0.022);
+            (mood_sway * (0.0058 * self.sway_pos + 0.0034 * wave_body)).clamp(-0.016, 0.016);
         self.body_lean_lag += (body_lean - self.body_lean_lag) * (1.0 - (-DT * 2.2).exp());
         let neck_follow = (self.body_lean_lag - body_lean) * 0.75;
 
         // Supple head tilt: calm idle poise + conversational phrasing sway + gaze & expression coupling.
-        let idle_tilt = 0.012 * (t * 0.37 + 0.6).sin() + 0.006 * (t * 0.89 + 2.1).sin();
+        // Fewer, deeper, slower head poses: hold one for 5..9 s, then glide (critically damped) to the next.
+        if self.next_pose_t > t + 30.0 || self.next_pose_t + 30.0 < t {
+            self.next_pose_t = t + 3.0;
+        }
+        if t >= self.next_pose_t {
+            let r = self.rand();
+            let mag = 0.016 + 0.016 * self.rand();
+            self.pose_tilt_to = if r < 0.22 {
+                0.0
+            } else if self.pose_tilt_to > 0.0 {
+                -mag
+            } else if self.pose_tilt_to < 0.0 || r < 0.6 {
+                mag
+            } else {
+                -mag
+            };
+            self.next_pose_t = t + 5.0 + 4.0 * self.rand();
+        }
+        self.pose_tilt += (self.pose_tilt_to - self.pose_tilt) * (1.0 - (-DT * 0.9).exp());
+        let idle_tilt = self.pose_tilt + 0.004 * (t * 0.37 + 0.6).sin();
         let talk_tilt =
-            self.spk_weight * (0.014 * (t * 1.55 + 0.3).sin() + 0.007 * (t * 2.65 + 1.7).sin());
+            self.spk_weight * (0.007 * (t * 1.55 + 0.3).sin() + 0.0035 * (t * 2.65 + 1.7).sin());
+        // Farewell: a small tilt that rises and settles over the 0.9 s parting glance.
+        let farewell_tilt = 0.016 * (std::f32::consts::PI * self.parting).sin();
         // Eyes lead; the head answers late and a touch deeper (流し目 → 見つめ返し reads as one gesture).
         self.gaze_tilt_lag += (self.face.gaze[0] - self.gaze_tilt_lag) * (1.0 - (-DT * 1.8).exp());
         let gaze_tilt = self.gaze_tilt_lag * 0.0052;
         let expr_tilt = 0.009 * self.face.smile - 0.015 * self.face.trouble;
         let tilt_target =
-            (mood_sway * (idle_tilt + talk_tilt + neck_follow) + gaze_tilt + expr_tilt)
+            (mood_sway * (idle_tilt + talk_tilt + neck_follow) + gaze_tilt + expr_tilt + farewell_tilt)
                 .clamp(-0.042, 0.042);
-        self.head_tilt_cur += (tilt_target - self.head_tilt_cur) * (1.0 - (-DT * 7.5).exp());
+        self.head_tilt_cur += (tilt_target - self.head_tilt_cur) * (1.0 - (-DT * 4.0).exp());
 
         let script_dip = self.face.gaze[1].max(0.0) * 0.85;
         let head_nod = (end_nod + self.talk_nod_cur + script_dip).clamp(0.0, 6.0);
@@ -4127,5 +4183,76 @@ mod tests {
             out.extend_from_slice(&buf);
             std::fs::write(dir.join(format!("{name}.ppm")), out).unwrap();
         }
+    }
+
+    #[test]
+    fn head_poses_are_few_deep_and_slow() {
+        let mut rn = RustNukumi::new(assets().unwrap());
+        let idle = LipInput::default();
+        let mut tilts = Vec::new();
+        for f in 0..30 * 60u64 {
+            let _ = rn.step(f, &idle, BOX_X, BOX_Y);
+            tilts.push(rn.pose().head_tilt);
+        }
+        let max_step = tilts.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0f32, f32::max);
+        let lo = tilts.iter().copied().fold(f32::MAX, f32::min);
+        let hi = tilts.iter().copied().fold(f32::MIN, f32::max);
+        // Direction changes of the tilt (ignoring sub-0.002 rad wobble): a handful per minute, not constant swaying.
+        let mut turns = 0;
+        let mut dir = 0i32;
+        let mut anchor = tilts[0];
+        for &v in &tilts {
+            let d = v - anchor;
+            if d.abs() > 0.002 {
+                let nd = d.signum() as i32;
+                if dir != 0 && nd != dir {
+                    turns += 1;
+                }
+                dir = nd;
+                anchor = v;
+            }
+        }
+        assert!(max_step < 0.0016, "slow: max per-frame tilt change {max_step:.5} rad");
+        assert!(hi - lo > 0.025, "deep: tilt range {:.4} rad", hi - lo);
+        assert!(turns <= 30, "few deliberate poses per minute (turns={turns})");
+    }
+
+    #[test]
+    fn parting_glance_looks_back_smirks_and_blinks_slowly_as_she_leaves() {
+        let mut rn = RustNukumi::new(assets().unwrap());
+        let idle = LipInput::default();
+        let mut f = 0u64;
+        for _ in 0..90 {
+            let _ = rn.step(f, &idle, BOX_X, BOX_Y);
+            f += 1;
+        }
+        // She is glancing aside when the popup starts to slide out.
+        rn.gaze_to = [-2.6, 0.3];
+        rn.gaze_hold_until = f as f32 * DT + 5.0;
+        for _ in 0..20 {
+            let _ = rn.step(f, &idle, BOX_X, BOX_Y);
+            f += 1;
+        }
+        assert!(rn.face().gaze[0] < -1.8);
+        rn.set_leaving(true);
+        let mut slow_blink_seen = false;
+        let mut max_smirk = 0.0f32;
+        for k in 0..27 {
+            let (_, _, blink) = rn.step(f, &idle, BOX_X, BOX_Y);
+            f += 1;
+            if rn.slow_blink_t >= 0.0 && blink > 0.9 {
+                slow_blink_seen = true;
+            }
+            max_smirk = max_smirk.max(rn.face().smirk);
+            if k == 12 {
+                assert!(rn.face().gaze[0].abs() < 0.6, "eyes back on the lens: {:?}", rn.face().gaze);
+            }
+        }
+        assert!(slow_blink_seen, "one slow blink on the way out");
+        assert!(max_smirk > 0.45, "knowing half-smile as she leaves ({max_smirk:.2})");
+        // Only once per exit.
+        let before = rn.parting;
+        let _ = rn.step(f, &idle, BOX_X, BOX_Y);
+        assert!(rn.parting <= before);
     }
 }
