@@ -1721,7 +1721,7 @@ pub(super) fn voice(sc: &Score, x: &[f32], text: &str) -> Option<Vec<f32>> {
     mc_sprinkle(&mut rows, sc);
     mc_link(&mut rows, sc);
     let fit = std::env::var("KOE_MC_FIT").as_deref() != Ok("0");
-    let mut y = fit.then(|| astra_fit::render(&rows, x.len())).flatten().unwrap_or_else(|| {
+    let mut y = fit.then(|| astra_fit::render_mc(&rows, x.len())).flatten().unwrap_or_else(|| {
         let mut old = render_mc(&rows, x.len());
         steady_distance(&rows, &mut old);
         old
