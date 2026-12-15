@@ -1157,20 +1157,16 @@ fn resolve(sc: &Control, native: Option<&[f32]>, zone: usize) -> Option<Vec<Fram
     // Measure median vowel nucleus duration so fast manzai speech tightens formant & voicing-edge
     // smoothing bandwidths proportionally (preventing F1/F2 undershoot and -4 dB short-vowel choking),
     // while normal/slow speech (>= 80 ms vowels) keeps exact legacy sigma = 1.12 / 1.10!
-    let mut v_durs: Vec<f64> = sc
-        .events
-        .iter()
-        .filter(|e| !e.devoiced && matches!(e.kind, MoraKind::Cv | MoraKind::Long) && e.e > e.c_end)
-        .map(|e| (e.e - e.c_end) * 100.0)
-        .collect();
-    let fast_bw = if v_durs.is_empty() {
-        1.0
+    // Solo manzai voices (`native.is_none()`) tighten formant & voicing-edge Gaussian kernels
+    // across the full live speed range (1.15x..1.65x) so 50-75 ms vowels lock onto F1/F2 targets
+    // and unvoiced-flanked vowels never lose 4 dB, while MC (`native.is_some()`) stays 100% untouched.
+    let (form_sigma, edge_sigma) = if native.is_none() {
+        (0.68, 0.62)
     } else {
-        v_durs.sort_unstable_by(f64::total_cmp);
-        (v_durs[v_durs.len() / 2] / 8.0).clamp(0.52, 1.0)
+        (1.12, 1.10)
     };
     for j in 0..4 {
-        let v = smooth(&form.iter().map(|z| z[j]).collect::<Vec<_>>(), 1.12 * fast_bw);
+        let v = smooth(&form.iter().map(|z| z[j]).collect::<Vec<_>>(), form_sigma);
         for i in 0..count {
             form[i][j] = v[i]
         }
@@ -1187,7 +1183,7 @@ fn resolve(sc: &Control, native: Option<&[f32]>, zone: usize) -> Option<Vec<Fram
         &vo.iter()
             .map(|&v| if v > 0.105 { 1. } else { 0. })
             .collect::<Vec<_>>(),
-        1.1 * fast_bw,
+        edge_sigma,
     );
     let mut rows = vec![[0; 52]; count];
     let mut rng = Rng::new(327);

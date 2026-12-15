@@ -97,9 +97,32 @@ struct Env {
     a: [f64; 12],
 }
 
+#[derive(Clone, Copy)]
+#[allow(dead_code)]
+enum VoiceProfile {
+    Mc,
+    DuoGeneric,
+    DuoMac(f64),
+    DuoPc(f64),
+}
+
+impl VoiceProfile {
+    fn is_mc(self) -> bool {
+        matches!(self, Self::Mc)
+    }
+    fn is_live_duo(self) -> bool {
+        matches!(self, Self::DuoMac(_) | Self::DuoPc(_))
+    }
+}
+
 // Per voiced run, leave the station's mora timing intact.
-fn gestures(rows: &[Frame], mc: bool) -> Vec<(f64, f64)> {
-    let (bounce, head, tail) = if mc { (0.3, 0.25, 0.75) } else { (1.5, 1.2, 1.6) };
+fn gestures(rows: &[Frame], prof: VoiceProfile) -> Vec<(f64, f64)> {
+    let (bounce, head, tail) = match prof {
+        VoiceProfile::Mc => (0.3, 0.25, 0.75),
+        VoiceProfile::DuoGeneric => (1.5, 1.2, 1.6),
+        VoiceProfile::DuoMac(fp) => (0.40 * (1.0 - 0.50 * fp), 0.75, 1.05),
+        VoiceProfile::DuoPc(fp) => (0.32 * (1.0 - 0.50 * fp), 0.68, 0.95),
+    };
     let mut moves = vec![(0., 0.); rows.len()];
     let mut prev = None;
     let mut next = rows.iter().position(|r| hz(r) > 60.);
@@ -132,13 +155,20 @@ fn gestures(rows: &[Frame], mc: bool) -> Vec<(f64, f64)> {
     moves
 }
 
-fn warp(x: f64, mc: bool) -> f64 {
+fn warp(x: f64, prof: VoiceProfile) -> f64 {
     let ramp = |a: f64, b: f64| {
         let t = ((x - a) / (b - a)).clamp(0., 1.);
         t * t * (3. - 2. * t)
     };
     let mid = ramp(850., 1450.) * (1. - 0.5 * ramp(4000., 7500.));
-    let (lo, hi) = if mc { (0.98, 1.045) } else { (1.02, 1.11) };
+    let (lo, hi) = match prof {
+        VoiceProfile::Mc => (0.98, 1.045),
+        VoiceProfile::DuoGeneric => (1.02, 1.11),
+        // Mac keeps natural open tract without muffled /1.11 darkening;
+        // PC already sets baritone tract spread (0.93) in solo.rs — zero double-lowering!
+        VoiceProfile::DuoMac(_) => (1.00, 1.025),
+        VoiceProfile::DuoPc(_) => (1.00, 1.00),
+    };
     x / (lo + (hi - lo) * mid)
 }
 
@@ -157,13 +187,30 @@ fn decode_koe_phase(r: &Frame) -> (bool, [f64; 8]) {
     (true, rel)
 }
 
-fn envelopes(rows: &[Frame], vg: &[f64; 28], ag: &[f64; 12], mc: bool) -> Vec<Env> {
-    let (spread, shift, spark) = if mc { (1.22, -1.2, 0.4) } else { (1.38, 2.2, 1.7) };
-    let (base_tilt, coupling, air) = if mc { (-0.55, 1.3, 1.2) } else { (-0.2, 1.35, 0.2) };
-    let (chest, nasal, brightness, center) = if mc {
-        (0.2, 6.3, 0.85, 2100.)
-    } else {
-        (1.2, 5.6, 2.3, 2350.)
+fn envelopes(rows: &[Frame], vg: &[f64; 28], ag: &[f64; 12], prof: VoiceProfile) -> Vec<Env> {
+    let mc = prof.is_mc();
+    let (spread, shift, spark) = match prof {
+        VoiceProfile::Mc => (1.22, -1.2, 0.4),
+        VoiceProfile::DuoGeneric => (1.38, 2.2, 1.7),
+        // Mac: grounded ~248 Hz center (+0.20 st instead of +2.2 st -> 293 Hz) and controlled
+        // Kansai pitch swing (1.15 -> 1.06) so fast speech never turns shrill/chipmunk.
+        VoiceProfile::DuoMac(fp) => (1.15 - 0.09 * fp, 0.20, 0.85),
+        // PC: crisp ~165 Hz baritone center (+0.25 st) with composed Kiyoshi pitch swing.
+        VoiceProfile::DuoPc(fp) => (1.13 - 0.08 * fp, 0.25, 0.75),
+    };
+    let (base_tilt, coupling, air) = match prof {
+        VoiceProfile::Mc => (-0.55, 1.3, 1.2),
+        VoiceProfile::DuoGeneric => (-0.2, 1.35, 0.2),
+        VoiceProfile::DuoMac(_) => (-0.32, 1.18, 0.14),
+        VoiceProfile::DuoPc(fp) => (0.28 + 0.18 * fp, 1.20, 0.10),
+    };
+    let (chest, chest_f, nasal, nasal_f, brightness, center) = match prof {
+        VoiceProfile::Mc => (0.2, 340., 6.3, 1150., 0.85, 2100.),
+        VoiceProfile::DuoGeneric => (1.2, 340., 5.6, 1150., 2.3, 2350.),
+        VoiceProfile::DuoMac(_) => (1.05, 330., 3.8, 1150., 2.35, 2200.),
+        // PC: clear 290 Hz chest boom, remove the -5.6 dB @ 1150 Hz notch that sat dead-center on
+        // PC's /a, o, u/ F2, and focus F2/F3 consonant-place presence at 2150 Hz!
+        VoiceProfile::DuoPc(fp) => (2.85, 290., 1.35, 950., 3.25 + 0.55 * fp, 2150.),
     };
     let mut pitches: Vec<_> = rows.iter().map(hz).filter(|f| *f > 60.).collect();
     pitches.sort_unstable_by(f64::total_cmp);
@@ -176,7 +223,7 @@ fn envelopes(rows: &[Frame], vg: &[f64; 28], ag: &[f64; 12], mc: bool) -> Vec<En
     let mut f = if mc { med * 2f64.powf(shift / 12.) } else { med };
     let mut e: Vec<_> = rows
         .iter()
-        .zip(gestures(rows, mc))
+        .zip(gestures(rows, prof))
         .map(|(r, (lift, bounce))| {
             let on = hz(r) > 60.;
             let mut gain = bounce;
@@ -212,10 +259,10 @@ fn envelopes(rows: &[Frame], vg: &[f64; 28], ag: &[f64; 12], mc: bool) -> Vec<En
                     let piriform = -1.35 * effort.abs() * bell(4250., 0.24);
                     twang + sigh_warmth + piriform
                 };
-                sample(vg, &raw, warp(x, mc))
+                sample(vg, &raw, warp(x, prof))
                     + tilt * (x.max(120.) / 1500.).log2()
-                    - chest * bell(340., 0.5)
-                    - nasal * bell(1150., 0.45)
+                    - chest * bell(chest_f, 0.5)
+                    - nasal * bell(nasal_f, 0.45)
                     + brightness * bell(center, 0.65)
                     + act_shape
                     + gain
@@ -235,7 +282,7 @@ fn envelopes(rows: &[Frame], vg: &[f64; 28], ag: &[f64; 12], mc: bool) -> Vec<En
                 // adding subtle breathy release on low-effort boyaki sighs.
                 let delta = if on {
                     let sigh_air = if !mc { 1.4 * (-effort).max(0.0) } else { 0.0 };
-                    (sample(vg, &raw, warp(x, mc)) - sample(vg, &raw, x)).clamp(-6., 6.) + sigh_air
+                    (sample(vg, &raw, warp(x, prof)) - sample(vg, &raw, x)).clamp(-6., 6.) + sigh_air
                 } else {
                     0.
                 };
@@ -260,10 +307,12 @@ fn envelopes(rows: &[Frame], vg: &[f64; 28], ag: &[f64; 12], mc: bool) -> Vec<En
         })
         .collect();
 
+    let p_side = if prof.is_live_duo() { 0.12 } else { 0.22 };
+    let p_mid = 1.0 - 2.0 * p_side;
     let mut pitch: Vec<_> = e.iter().map(|r| r.f).collect();
     for (i, w) in e.windows(3).enumerate() {
         if w.iter().all(|r| r.on) {
-            pitch[i + 1] = 0.22 * (w[0].f + w[2].f) + 0.56 * w[1].f;
+            pitch[i + 1] = p_side * (w[0].f + w[2].f) + p_mid * w[1].f;
         }
     }
     for (i, row) in e.iter_mut().enumerate() {
@@ -277,25 +326,10 @@ fn envelopes(rows: &[Frame], vg: &[f64; 28], ag: &[f64; 12], mc: bool) -> Vec<En
             }
         }
     }
-    let mut run_len = vec![0usize; e.len()];
-    let mut ri = 0usize;
-    while ri < e.len() {
-        if !e[ri].on {
-            ri += 1;
-            continue;
-        }
-        let r0 = ri;
-        while ri < e.len() && e[ri].on {
-            ri += 1;
-        }
-        for slot in &mut run_len[r0..ri] {
-            *slot = ri - r0;
-        }
-    }
     let mut out = e.clone();
-    for ((idx, w), d) in e.windows(3).enumerate().zip(out.iter_mut().skip(1)) {
+    for (w, d) in e.windows(3).zip(out.iter_mut().skip(1)) {
         if w[0].on == d.on && w[2].on == d.on {
-            let side = if !mc && d.on && run_len[idx + 1] <= 6 { 0.05 } else { 0.14 };
+            let side = if prof.is_live_duo() && d.on { 0.05 } else { 0.14 };
             let mid = 1.0 - 2.0 * side;
             d.effort = 0.2 * (w[0].effort + w[2].effort) + 0.6 * w[1].effort;
             for b in 0..28 {
@@ -375,11 +409,13 @@ fn frame_harmonic_phases(e: &Env, vg: &[f64; 28]) -> [f64; 52] {
     })
 }
 
-fn crystal(env: &[Env], vg: &[f64; 28], ag: &[f64; 12], mc: bool) -> Vec<f32> {
-    let (warmth, high, attack, release) = if mc {
-        (2.6, 18.6, 0.0068, 0.016)
-    } else {
-        (1.0, 18.8, 0.0022, 0.0038)
+fn crystal(env: &[Env], vg: &[f64; 28], ag: &[f64; 12], prof: VoiceProfile) -> Vec<f32> {
+    let mc = prof.is_mc();
+    let (warmth, high, attack, release) = match prof {
+        VoiceProfile::Mc => (2.6, 18.6, 0.0068, 0.016),
+        VoiceProfile::DuoGeneric => (1.0, 18.8, 0.0022, 0.0038),
+        VoiceProfile::DuoMac(_) => (1.35, 17.6, 0.0020, 0.0036),
+        VoiceProfile::DuoPc(fp) => (0.45, 19.4 + 0.6 * fp, 0.0020, 0.0036),
     };
     let g = [10.6, high];
     let amps = |e: &Env| -> ([f64; 52], [f64; 12], [f64; 52]) {
@@ -527,23 +563,33 @@ fn crystal(env: &[Env], vg: &[f64; 28], ag: &[f64; 12], mc: bool) -> Vec<f32> {
     y
 }
 
+#[cfg(test)]
 pub(super) fn render(rows: &[Frame], n: usize) -> Option<Vec<f32>> {
-    render_voice(rows, n, false)
+    render_profile(rows, n, VoiceProfile::DuoGeneric)
+}
+pub(super) fn render_duo_seat(rows: &[Frame], n: usize, is_pc: bool, speed: f64) -> Option<Vec<f32>> {
+    let fast_p = ((speed - 1.0) / 0.30).clamp(0.0, 1.0);
+    let prof = if is_pc {
+        VoiceProfile::DuoPc(fast_p)
+    } else {
+        VoiceProfile::DuoMac(fast_p)
+    };
+    render_profile(rows, n, prof)
 }
 pub(super) fn render_mc(rows: &[Frame], n: usize) -> Option<Vec<f32>> {
-    render_voice(rows, n, true)
+    render_profile(rows, n, VoiceProfile::Mc)
 }
 pub(super) fn render_mirai(rows: &[Frame], n: usize) -> Option<Vec<f32>> {
     render_mc(rows, n)
 }
-fn render_voice(rows: &[Frame], n: usize, mc: bool) -> Option<Vec<f32>> {
+fn render_profile(rows: &[Frame], n: usize, prof: VoiceProfile) -> Option<Vec<f32>> {
     if rows.is_empty() || n == 0 || rows.len() * 240 < n || !rows.iter().any(|r| hz(r) > 60.) {
         return None;
     }
     let vg = grid::<28>(10800.);
     let ag = grid::<12>(11000.);
-    let env = envelopes(rows, &vg, &ag, mc);
-    let raw = crystal(&env, &vg, &ag, mc);
+    let env = envelopes(rows, &vg, &ag, prof);
+    let raw = crystal(&env, &vg, &ag, prof);
     let mut y = decimate(&raw, n);
     let peak = y.iter().map(|s| s.abs()).fold(0f32, f32::max);
     if peak < 1e-5 || !y.iter().all(|s| s.is_finite()) {
@@ -578,7 +624,7 @@ mod tests {
         for (row, f) in r.iter_mut().zip([220u16, 260, 310, 0, 350]) {
             row[..2].copy_from_slice(&(f * 32).to_le_bytes());
         }
-        let e = envelopes(&r, &grid(10800.), &grid(11000.), false);
+        let e = envelopes(&r, &grid(10800.), &grid(11000.), VoiceProfile::DuoGeneric);
         assert_ne!(e[0].f, e[2].f);
         assert_eq!(e[0].anchor, e[2].anchor);
         assert_eq!(e[4].anchor, e[4].f);

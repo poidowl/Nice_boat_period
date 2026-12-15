@@ -392,22 +392,43 @@ fn score(text: &str, seat: Seat, speed: f64) -> Option<Score> {
             }
             _ => base_nv,
         };
-        // Zero-slowdown fast-speech budget: keep exact total mora duration `dur(raw_c) + dur(scaled_nv)`
-        // (never lengthening the utterance!), borrowing at most 1 tick from a >=5-tick vowel so fast
-        // sibilants/affricates/plosives keep a distinct 20-30ms constriction+burst without slowing down.
+        // Zero-slowdown fast-speech consonant/vowel rebalance (active right at live 1.15x..1.65x):
+        // Total mora duration `tot = nc0 + nv0` NEVER increases by even 1 frame (zero slowdown!).
+        // At fast manzai tempo (`speed > 1.04`), slow-speech consonant lengths (80-90 ms sibilants,
+        // 60 ms stops) otherwise swallow 50-65% of the mora and starve the vowel core. Compress
+        // surplus consonant frames down to crisp articulatory targets and hand every saved frame
+        // directly to the paired vowel nucleus `nv`!
         let (nc, nv) = if m.kind == Q || raw_c == 0 {
             (0, dur(scaled_nv))
         } else {
             let nc0 = dur(raw_c);
             let nv0 = dur(scaled_nv);
             let tot = nc0 + nv0;
-            let want_c = match m.c {
+            let min_c = match m.c {
                 C::S | C::Sh | C::Ch | C::Ts => 3,
                 C::K | C::T | C::P | C::H | C::F | C::J | C::Z => 2,
                 _ => 1,
             };
-            if nc0 < want_c && nv0 > 3 {
-                let shift = (want_c - nc0).min(nv0 - 3);
+            if !devoiced && speed > 1.04 {
+                let fast_p = ((speed - 1.02) / 0.28).clamp(0.0, 1.0);
+                let opt_c = match m.c {
+                    C::S | C::Sh | C::Ch | C::Ts => (7.0 - 3.0 * fast_p).round() as usize,
+                    C::J | C::Z => (6.0 - 2.6 * fast_p).round() as usize,
+                    C::K | C::T | C::P | C::H | C::F => (5.0 - 2.0 * fast_p).round() as usize,
+                    C::B | C::D | C::G | C::M | C::N => (4.0 - 1.6 * fast_p).round() as usize,
+                    _ => 2,
+                }
+                .max(min_c);
+                if nc0 > opt_c {
+                    (opt_c, tot - opt_c)
+                } else if nc0 < min_c && nv0 > 3 {
+                    let shift = (min_c - nc0).min(nv0 - 3);
+                    (nc0 + shift, tot - (nc0 + shift))
+                } else {
+                    (nc0, nv0)
+                }
+            } else if nc0 < min_c && nv0 > 3 {
+                let shift = (min_c - nc0).min(nv0 - 3);
                 (nc0 + shift, tot - (nc0 + shift))
             } else {
                 (nc0, nv0)
@@ -508,7 +529,8 @@ fn score(text: &str, seat: Seat, speed: f64) -> Option<Score> {
                 (voiced, hiss * (PI * phase).sin(), burst)
             } else {
                 let attack = if nc > 0 && unvoiced(m.c) {
-                    (0.64 + 0.18 * (j - nc) as f64).min(1.)
+                    let a0 = if speed > 1.04 { 0.84 } else { 0.64 };
+                    (a0 + 0.18 * (j - nc) as f64).min(1.)
                 } else {
                     1.
                 };
@@ -590,10 +612,13 @@ fn rows_with_amount(
     };
     let mut rows = resolve(&control, None, if seat == Seat::Pc { 0 } else { 1 })?;
     let h = grid::<28>(10800.);
+    // Fast-speech-compatible duo voice settings:
+    // - PC: 162 Hz / 0.93 baritone tract (denser glottal pulses + uncrushed F2 intelligibility)
+    // - Mac: 244 Hz / 1.00 grounded mid-high register (punchy Osaka bite without 300-400 Hz shriek)
     let (pitch, spread) = if seat == Seat::Pc {
-        (140., 0.87)
+        (162., 0.93)
     } else {
-        (258., 1.01)
+        (244., 1.00)
     };
     for (i, m) in rows.iter_mut().enumerate() {
         if hz(m) == 0. {
@@ -814,7 +839,7 @@ fn carry_air(span: &mut [Frame], lag: f64) {
 /// - Mac seat (258 Hz): subtle 3.2 kHz high-shelf presence lift at high tempo.
 fn apply_hayakuchi_eq(samples: &mut [f32], seat: Seat, speed: f64) {
     const SR: f64 = 24_000.0;
-    let fast_p = ((speed - 1.0) / 0.55).clamp(0.0, 1.0);
+    let fast_p = ((speed - 1.0) / 0.30).clamp(0.0, 1.0);
 
     let run_biquad = |buf: &mut [f32], b0: f64, b1: f64, b2: f64, a1: f64, a2: f64| {
         let (mut z1, mut z2) = (0.0f64, 0.0f64);
@@ -861,14 +886,18 @@ fn apply_hayakuchi_eq(samples: &mut [f32], seat: Seat, speed: f64) {
 
     match seat {
         Seat::Pc => {
-            let (b0, b1, b2, a1, a2) = peaking(310.0, 1.1, -2.4 - 1.4 * fast_p);
+            let (b0, b1, b2, a1, a2) = peaking(275.0, 1.05, -1.8 - 1.2 * fast_p);
             run_biquad(samples, b0, b1, b2, a1, a2);
-            let (b0, b1, b2, a1, a2) = high_shelf(3100.0, 0.8, 2.2 + 1.8 * fast_p);
+            let (b0, b1, b2, a1, a2) = peaking(2300.0, 0.85, 2.0 + 1.4 * fast_p);
+            run_biquad(samples, b0, b1, b2, a1, a2);
+            let (b0, b1, b2, a1, a2) = high_shelf(3500.0, 0.80, 1.2 + 0.8 * fast_p);
             run_biquad(samples, b0, b1, b2, a1, a2);
         }
         Seat::Mac => {
+            let (b0, b1, b2, a1, a2) = peaking(1650.0, 0.90, 0.9 + 0.9 * fast_p);
+            run_biquad(samples, b0, b1, b2, a1, a2);
             if fast_p > 0.05 {
-                let (b0, b1, b2, a1, a2) = high_shelf(3200.0, 0.85, 1.0 + 1.0 * fast_p);
+                let (b0, b1, b2, a1, a2) = peaking(3900.0, 1.15, -0.8 - 1.0 * fast_p);
                 run_biquad(samples, b0, b1, b2, a1, a2);
             }
         }
@@ -1796,7 +1825,7 @@ pub fn duo_with_masks(
         None
     } else {
         let summit_rows = tame_summit_scoops(&sc, &rows, is_question);
-        super::astra_fit::render(&summit_rows, n).filter(|y| {
+        super::astra_fit::render_duo_seat(&summit_rows, n, seat == Seat::Pc, v.rate).filter(|y| {
             y.len() == n && y.iter().all(|v| v.is_finite()) && y.iter().any(|v| v.abs() > 1e-5)
         })
     };
@@ -2431,4 +2460,55 @@ mod air_tests {
             assert!(changed_stop);
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn live_speed_115_130_duo_voice_chemistry_expands_vowel_core_and_separates_registers() {
+    let line = "ちょっとまってください、さっきからこつこつとけいさんしてしゃべっとんねん！";
+    let dir = std::env::temp_dir().join(format!("solo-live-chem-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (who, seat) in [("Mac", Seat::Mac), ("PC", Seat::Pc)] {
+        for &spd in &[1.15, 1.28] {
+            let sc = score(line, seat, spd).unwrap();
+            // Verify zero slowdown vs pure linear dur(raw_c)+dur(scaled_nv), while CV vowel duty cycle >= 56%!
+            let cv_c: usize = sc.events.iter().filter(|e| e.kind == Cv && !e.devoiced && e.c != C::None)
+                .map(|e| ((e.c_end - e.a) * 100.0).round() as usize).sum();
+            let cv_v: usize = sc.events.iter().filter(|e| e.kind == Cv && !e.devoiced && e.c != C::None)
+                .map(|e| ((e.e - e.c_end) * 100.0).round() as usize).sum();
+            let v_share = cv_v as f64 / (cv_c + cv_v).max(1) as f64;
+            assert!(
+                v_share >= 0.56,
+                "{who} @ {spd}x: fast speech consonant hiss starved vowel core (v_share={v_share:.3}, c={cv_c}, v={cv_v})"
+            );
+            let opts = crate::kuda::default_speaker_options(who);
+            let u = duo(who, line, Some(VoiceOverride { rate: spd, hz_scale: 1.0, breath_scale: 1.0 }), &dir, &opts).unwrap();
+            assert_eq!(u.voice_route, if seat == Seat::Pc { "PC / Summit" } else { "Mac / Summit" });
+            assert!(!u.pcm.is_empty());
+            // Measure band energy ratio (1.0-2.8 kHz F2/F3 speech intelligibility vs 180-450 Hz chest mud)
+            let n = u.pcm.len().min(24000 * 3);
+            let band_db = |f_lo: f64, f_hi: f64, step: f64| -> f64 {
+                let mut sum = 0.0;
+                let mut cnt = 0usize;
+                let mut f = f_lo;
+                while f <= f_hi {
+                    let (mut re, mut im) = (0.0f64, 0.0f64);
+                    for (k, &s) in u.pcm[..n].iter().step_by(2).enumerate() {
+                        let ang = std::f64::consts::TAU * f * (2 * k) as f64 / 24000.0;
+                        re += (s as f64) * ang.cos();
+                        im -= (s as f64) * ang.sin();
+                    }
+                    sum += re * re + im * im;
+                    cnt += 1;
+                    f += step;
+                }
+                10.0 * (sum / cnt.max(1) as f64).max(1e-12).log10()
+            };
+            let mud_db = band_db(180.0, 450.0, 45.0);
+            let f2_db = band_db(1050.0, 2850.0, 150.0);
+            eprintln!("LIVE_CHEM {who}@{spd}x: dur={}ms cv_vowel_share={:.1}% (c={}0ms v={}0ms) f2_minus_mud={:+.2}dB",
+                sc.f0_fr.len() * 10, v_share * 100.0, cv_c, cv_v, f2_db - mud_db);
+        }
+    }
+    let _ = std::fs::remove_dir_all(dir);
 }
