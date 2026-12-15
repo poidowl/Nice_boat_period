@@ -296,7 +296,8 @@ fn score(text: &str, seat: Seat, speed: f64) -> Option<Score> {
         let devoiced = !was_devoiced
             && matches!(v, Some(I | U))
             && unvoiced(m.c)
-            && next.is_some_and(|n| n.kind == Cv && unvoiced(n.c));
+            && (next.is_some_and(|n| n.kind == Cv && unvoiced(n.c))
+                || (next_is_q && units.get(i + 2).is_some_and(|n2| n2.kind == Cv && unvoiced(n2.c))));
         let raw_c = ticks(m.c);
         let after_q = i > 0 && units[i - 1].kind == Q;
         let emphatic_q = m.kind == Q
@@ -307,7 +308,7 @@ fn score(text: &str, seat: Seat, speed: f64) -> Option<Score> {
             let q_base = if seat == Seat::Mac { 7 } else { 9 };
             if emphatic_q { q_base + 2 } else { q_base }
         } else if devoiced {
-            5
+            4
         } else if m.kind == N {
             match seat {
                 Seat::Mac => {
@@ -354,7 +355,7 @@ fn score(text: &str, seat: Seat, speed: f64) -> Option<Score> {
                     } else if c_pos == 0 {
                         10
                     } else if c_len >= 5 && c_pos >= 2 && !next_is_ext {
-                        6
+                        7
                     } else {
                         8
                     }
@@ -405,17 +406,20 @@ fn score(text: &str, seat: Seat, speed: f64) -> Option<Score> {
             let nv0 = dur(scaled_nv);
             let tot = nc0 + nv0;
             let min_c = match m.c {
-                C::S | C::Sh | C::Ch | C::Ts => 3,
-                C::K | C::T | C::P | C::H | C::F | C::J | C::Z => 2,
-                _ => 1,
+                C::S | C::Sh | C::Ch | C::Ts | C::M | C::N => 3,
+                C::K | C::T | C::P | C::G | C::B | C::D | C::H | C::F | C::J | C::Z => 3,
+                _ => 2,
             };
-            if !devoiced && speed > 1.04 {
+            if devoiced {
+                (nc0.min(dur(4).max(2)), nv0.max(2))
+            } else if speed > 1.04 {
                 let fast_p = ((speed - 1.02) / 0.28).clamp(0.0, 1.0);
                 let opt_c = match m.c {
-                    C::S | C::Sh | C::Ch | C::Ts => (7.0 - 3.0 * fast_p).round() as usize,
-                    C::J | C::Z => (6.0 - 2.6 * fast_p).round() as usize,
-                    C::K | C::T | C::P | C::H | C::F => (5.0 - 2.0 * fast_p).round() as usize,
-                    C::B | C::D | C::G | C::M | C::N => (4.0 - 1.6 * fast_p).round() as usize,
+                    C::S | C::Sh | C::Ch | C::Ts => (6.5 - 2.2 * fast_p).round() as usize,
+                    C::J | C::Z => (5.6 - 2.0 * fast_p).round() as usize,
+                    C::M | C::N => (4.4 - 1.0 * fast_p).round() as usize,
+                    C::K | C::T | C::P | C::H | C::F => (4.8 - 1.4 * fast_p).round() as usize,
+                    C::B | C::D | C::G => (4.2 - 1.2 * fast_p).round() as usize,
                     _ => 2,
                 }
                 .max(min_c);
@@ -1825,17 +1829,31 @@ pub fn duo_with_masks(
         None
     } else {
         let summit_rows = tame_summit_scoops(&sc, &rows, is_question);
-        super::astra_fit::render_duo_seat(&summit_rows, n, seat == Seat::Pc, v.rate).filter(|y| {
+        let use_legacy_harmonic = work.join("kuda_duo_wg.off").exists();
+        if use_legacy_harmonic {
+            super::astra_fit::render_duo_seat(&summit_rows, n, seat == Seat::Pc, v.rate)
+        } else {
+            crate::kuda::synth::render_duo_waveguide(
+                &sc.events,
+                &summit_rows,
+                n,
+                seat == Seat::Pc,
+                v.rate,
+                opts.seed,
+            )
+        }
+        .filter(|y| {
             y.len() == n && y.iter().all(|v| v.is_finite()) && y.iter().any(|v| v.abs() > 1e-5)
         })
     };
     let rendered_summit = summit.is_some();
+    let used_wg = rendered_summit && !work.join("kuda_duo_wg.off").exists();
     let mut y = summit.unwrap_or_else(|| {
         let mut old = render(&rows, n);
         steady_distance(&rows, &mut old);
         old
     });
-    if !work.join("hayakuchi_eq.off").exists() {
+    if !used_wg && !work.join("hayakuchi_eq.off").exists() {
         apply_hayakuchi_eq(&mut y, seat, v.rate);
     }
     let peak = y.iter().map(|z| z.abs()).fold(0f32, f32::max);
