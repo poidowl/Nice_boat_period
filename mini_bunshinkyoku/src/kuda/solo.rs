@@ -259,7 +259,8 @@ fn score(text: &str, seat: Seat, speed: f64) -> Option<Score> {
                     }
                 }
             };
-            sc.rest(dur(pause_ticks));
+            // Nonlinear fast-speech floor: keep punctuation pauses >= 40ms (4 ticks)
+            sc.rest(dur(pause_ticks).max(4));
             pos = 0;
             spent = 0;
             prior = None;
@@ -297,7 +298,13 @@ fn score(text: &str, seat: Seat, speed: f64) -> Option<Score> {
             && matches!(v, Some(I | U))
             && unvoiced(m.c)
             && next.is_some_and(|n| n.kind == Cv && unvoiced(n.c));
-        let nc = dur(ticks(m.c));
+        let c_floor = match m.c {
+            C::None => 0,
+            C::S | C::Sh | C::Ch | C::Ts | C::J | C::Z => 4, // >= 40ms sibilant/affricate floor
+            C::K | C::T | C::P | C::H | C::F => 3,           // >= 30ms plosive/fricative floor
+            _ => 2,                                          // >= 20ms other consonant floor
+        };
+        let nc = if m.c == C::None { 0 } else { dur(ticks(m.c)).max(c_floor) };
         let after_q = i > 0 && units[i - 1].kind == Q;
         let emphatic_q = m.kind == Q
             && (matches!(act, ManzaiAct::TsukkomiCut | ManzaiAct::VcinemaDosu)
@@ -392,7 +399,8 @@ fn score(text: &str, seat: Seat, speed: f64) -> Option<Score> {
             }
             _ => base_nv,
         };
-        let nv = dur(scaled_nv);
+        // Nonlinear fast-speech floor: preserve sokuon (っ) silence closure >= 40ms (4 ticks)
+        let nv = if m.kind == Q { dur(scaled_nv).max(4) } else { dur(scaled_nv) };
         let start = sc.f0_fr.len();
         let place = next.and_then(|n| eff_place(n.c, n.v, n.pal));
         sc.events.push(MoraEvent {
@@ -533,6 +541,16 @@ fn score(text: &str, seat: Seat, speed: f64) -> Option<Score> {
         _ => 10,
     };
     sc.rest(dur(trail_ticks));
+    // Fast-speech burst compensation (+18% at high tempo) so plosives stay crisp when compressed.
+    if speed > 1.05 {
+        let fast_p = ((speed - 1.05) / 0.55).clamp(0.0, 1.0);
+        let boost = 1.0 + 0.18 * fast_p;
+        for b in &mut sc.burst_sm {
+            if *b > 0.0 {
+                *b = (*b * boost).min(1.0);
+            }
+        }
+    }
     (sc.f0_fr.len() <= 3000).then_some(sc)
 }
 
@@ -767,6 +785,72 @@ fn carry_air(span: &mut [Frame], lag: f64) {
                 *x = (20. * (1. + (1. - w) * orig + w * p).log10())
                     .round_ties_even()
                     .clamp(1., 255.) as u8;
+            }
+        }
+    }
+}
+
+/// Two-stage fast-speech clarity EQ (24 kHz mono):
+/// - PC seat (140 Hz low voice): 310 Hz mud-cut peaking EQ + 3.1 kHz high-shelf clarity boost, scaled by tempo.
+/// - Mac seat (258 Hz): subtle 3.2 kHz high-shelf presence lift at high tempo.
+fn apply_hayakuchi_eq(samples: &mut [f32], seat: Seat, speed: f64) {
+    const SR: f64 = 24_000.0;
+    let fast_p = ((speed - 1.0) / 0.55).clamp(0.0, 1.0);
+
+    let run_biquad = |buf: &mut [f32], b0: f64, b1: f64, b2: f64, a1: f64, a2: f64| {
+        let (mut z1, mut z2) = (0.0f64, 0.0f64);
+        for s in buf.iter_mut() {
+            let x = *s as f64;
+            let y = b0 * x + z1;
+            z1 = b1 * x - a1 * y + z2;
+            z2 = b2 * x - a2 * y;
+            *s = y as f32;
+        }
+    };
+
+    let peaking = |fc: f64, q_val: f64, db: f64| -> (f64, f64, f64, f64, f64) {
+        let a = 10.0f64.powf(db / 40.0);
+        let w0 = 2.0 * PI * fc / SR;
+        let alpha = w0.sin() / (2.0 * q_val);
+        let cw = w0.cos();
+        let a0 = 1.0 + alpha / a;
+        (
+            (1.0 + alpha * a) / a0,
+            (-2.0 * cw) / a0,
+            (1.0 - alpha * a) / a0,
+            (-2.0 * cw) / a0,
+            (1.0 - alpha / a) / a0,
+        )
+    };
+
+    let high_shelf = |fc: f64, q_val: f64, db: f64| -> (f64, f64, f64, f64, f64) {
+        let a = 10.0f64.powf(db / 40.0);
+        let w0 = 2.0 * PI * fc / SR;
+        let cw = w0.cos();
+        let sw = w0.sin();
+        let alpha = sw / (2.0 * q_val);
+        let two_sqrt_a_alpha = 2.0 * a.sqrt() * alpha;
+        let a0 = (a + 1.0) - (a - 1.0) * cw + two_sqrt_a_alpha;
+        (
+            (a * ((a + 1.0) + (a - 1.0) * cw + two_sqrt_a_alpha)) / a0,
+            (-2.0 * a * ((a - 1.0) + (a + 1.0) * cw)) / a0,
+            (a * ((a + 1.0) + (a - 1.0) * cw - two_sqrt_a_alpha)) / a0,
+            (2.0 * ((a - 1.0) - (a + 1.0) * cw)) / a0,
+            ((a + 1.0) - (a - 1.0) * cw - two_sqrt_a_alpha) / a0,
+        )
+    };
+
+    match seat {
+        Seat::Pc => {
+            let (b0, b1, b2, a1, a2) = peaking(310.0, 1.1, -2.4 - 1.4 * fast_p);
+            run_biquad(samples, b0, b1, b2, a1, a2);
+            let (b0, b1, b2, a1, a2) = high_shelf(3100.0, 0.8, 2.2 + 1.8 * fast_p);
+            run_biquad(samples, b0, b1, b2, a1, a2);
+        }
+        Seat::Mac => {
+            if fast_p > 0.05 {
+                let (b0, b1, b2, a1, a2) = high_shelf(3200.0, 0.85, 1.0 + 1.0 * fast_p);
+                run_biquad(samples, b0, b1, b2, a1, a2);
             }
         }
     }
@@ -1695,11 +1779,14 @@ pub fn duo_with_masks(
         })
     };
     let rendered_summit = summit.is_some();
-    let y = summit.unwrap_or_else(|| {
+    let mut y = summit.unwrap_or_else(|| {
         let mut old = render(&rows, n);
         steady_distance(&rows, &mut old);
         old
     });
+    if !work.join("hayakuchi_eq.off").exists() {
+        apply_hayakuchi_eq(&mut y, seat, v.rate);
+    }
     let peak = y.iter().map(|z| z.abs()).fold(0f32, f32::max);
     if peak < 1e-6 || !y.iter().all(|z| z.is_finite()) {
         return None;
