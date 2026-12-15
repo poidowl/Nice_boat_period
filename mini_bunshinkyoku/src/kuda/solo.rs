@@ -296,8 +296,7 @@ fn score(text: &str, seat: Seat, speed: f64) -> Option<Score> {
         let devoiced = !was_devoiced
             && matches!(v, Some(I | U))
             && unvoiced(m.c)
-            && (next.is_some_and(|n| n.kind == Cv && unvoiced(n.c))
-                || (next_is_q && units.get(i + 2).is_some_and(|n2| n2.kind == Cv && unvoiced(n2.c))));
+            && next.is_some_and(|n| n.kind == Cv && unvoiced(n.c));
         let raw_c = ticks(m.c);
         let after_q = i > 0 && units[i - 1].kind == Q;
         let emphatic_q = m.kind == Q
@@ -308,7 +307,7 @@ fn score(text: &str, seat: Seat, speed: f64) -> Option<Score> {
             let q_base = if seat == Seat::Mac { 7 } else { 9 };
             if emphatic_q { q_base + 2 } else { q_base }
         } else if devoiced {
-            4
+            5
         } else if m.kind == N {
             match seat {
                 Seat::Mac => {
@@ -355,7 +354,7 @@ fn score(text: &str, seat: Seat, speed: f64) -> Option<Score> {
                     } else if c_pos == 0 {
                         10
                     } else if c_len >= 5 && c_pos >= 2 && !next_is_ext {
-                        7
+                        6
                     } else {
                         8
                     }
@@ -406,39 +405,30 @@ fn score(text: &str, seat: Seat, speed: f64) -> Option<Score> {
             let nv0 = dur(scaled_nv);
             let tot = nc0 + nv0;
             let min_c = match m.c {
-                C::Ch | C::Ts | C::S | C::Sh | C::J | C::Z => 5,
-                C::M | C::N => 5,
-                C::H | C::F => 4,
-                C::K | C::T | C::P | C::G | C::B | C::D => 4,
-                C::Y | C::W => 4,
-                C::R => 3,
-                _ => 2,
+                C::S | C::Sh | C::Ch | C::Ts => 3,
+                C::K | C::T | C::P | C::H | C::F | C::J | C::Z => 2,
+                _ => 1,
             };
-            if devoiced {
-                (nc0.min(dur(4).max(2)), nv0.max(2))
-            } else if speed > 1.04 {
+            if !devoiced && speed > 1.04 {
                 let fast_p = ((speed - 1.02) / 0.28).clamp(0.0, 1.0);
                 let opt_c = match m.c {
-                    C::S | C::Sh | C::Ch | C::Ts => (7.2 - 1.8 * fast_p).round() as usize,
-                    C::J | C::Z => (6.4 - 1.4 * fast_p).round() as usize,
-                    C::M | C::N => (5.5 - 0.5 * fast_p).round() as usize,
-                    C::K | C::T | C::P | C::H | C::F => (5.3 - 1.1 * fast_p).round() as usize,
-                    C::B | C::D | C::G => (4.7 - 0.7 * fast_p).round() as usize,
-                    C::Y | C::W => 4,
-                    C::R => 3,
+                    C::S | C::Sh | C::Ch | C::Ts => (7.0 - 3.0 * fast_p).round() as usize,
+                    C::J | C::Z => (6.0 - 2.6 * fast_p).round() as usize,
+                    C::K | C::T | C::P | C::H | C::F => (5.0 - 2.0 * fast_p).round() as usize,
+                    C::B | C::D | C::G | C::M | C::N => (4.0 - 1.6 * fast_p).round() as usize,
                     _ => 2,
                 }
                 .max(min_c);
                 if nc0 > opt_c {
                     (opt_c, tot - opt_c)
-                } else if nc0 < min_c && nv0 > 5 {
-                    let shift = (min_c - nc0).min(nv0 - 5);
+                } else if nc0 < min_c && nv0 > 3 {
+                    let shift = (min_c - nc0).min(nv0 - 3);
                     (nc0 + shift, tot - (nc0 + shift))
                 } else {
                     (nc0, nv0)
                 }
-            } else if nc0 < min_c && nv0 > 5 {
-                let shift = (min_c - nc0).min(nv0 - 5);
+            } else if nc0 < min_c && nv0 > 3 {
+                let shift = (min_c - nc0).min(nv0 - 3);
                 (nc0 + shift, tot - (nc0 + shift))
             } else {
                 (nc0, nv0)
@@ -743,13 +733,13 @@ fn mac_smile(sc: &Score, rows: &mut [Frame]) {
             } else {
                 0.
             };
-            let cut = (noise - voice + 39.).clamp(0., 14.) * onset;
+            let cut = (noise - voice + 39.).clamp(0., 1.8) * onset;
             for (x, w) in m[40..]
                 .iter_mut()
                 .zip([0.65, 0.7, 0.8, 0.9, 1., 1., 1., 1., 1., 0.9, 0.7, 0.55])
             {
                 if *x > 0 {
-                    *x = q(val(*x) - w * cut - 4.5 * release).max(1);
+                    *x = q(val(*x) - w * cut - 1.2 * release).max(1);
                 }
             }
             for (j, x) in m[4..32].iter_mut().enumerate() {
@@ -757,13 +747,13 @@ fn mac_smile(sc: &Score, rows: &mut [Frame]) {
                     continue;
                 }
                 let tint = match j {
-                    7..=10 => 2.2,
+                    7..=10 => 1.2,
                     11..=12 => 0.8,
-                    18..=21 => -1.8,
-                    23..=26 => (voice - 52. - shape[j]).clamp(0., 4.),
+                    18..=21 => 0.9,
+                    23..=26 => (voice - 46. - shape[j]).clamp(0., 4.5),
                     _ => 0.,
                 };
-                *x = q(shape[j] + lift + body * tint - release * if j >= 16 { 7. } else { 4.5 });
+                *x = q(shape[j] + lift + body * tint - release * if j >= 16 { 2.0 } else { 1.5 });
             }
         }
     }
@@ -788,7 +778,7 @@ fn soften_edges(sc: &Score, rows: &mut [Frame]) {
             let dt = if raw_dt > 0.0 { raw_dt * dt_post_scale } else { raw_dt };
             if dt < 1. {
                 let peak = val(*m[46..].iter().max().unwrap());
-                let cut = ((peak + 64.) * 0.18).clamp(0., 3.2);
+                let cut = ((peak + 64.) * 0.06).clamp(0., 1.1);
                 for (x, w) in m[45..]
                     .iter_mut()
                     .zip([0.15, 0.48, 0.86, 1., 1., 0.76, 0.34])
@@ -807,7 +797,7 @@ fn soften_edges(sc: &Score, rows: &mut [Frame]) {
                 .map(|k| interp(&env, erb(f * k as f64, 28, 10800.)))
                 .fold(-95., f64::max);
             let excess = (strongest - energy(&env, f) + 24.).clamp(0., 8.);
-            let cut = excess * 0.9 * (-0.5 * ((dt - 1.2) / 2.1).powi(2)).exp();
+            let cut = excess * 0.22 * (-0.5 * ((dt - 1.2) / 2.1).powi(2)).exp();
             for (x, w) in m[19..27]
                 .iter_mut()
                 .zip([0.28, 0.88, 1., 1., 1., 0.93, 0.75, 0.16])
@@ -904,12 +894,12 @@ fn apply_hayakuchi_eq(samples: &mut [f32], seat: Seat, speed: f64) {
             run_biquad(samples, b0, b1, b2, a1, a2);
         }
         Seat::Mac => {
-            let (b0, b1, b2, a1, a2) = peaking(1650.0, 0.90, 0.9 + 0.9 * fast_p);
+            let (b0, b1, b2, a1, a2) = peaking(330.0, 1.05, -1.2 - 0.8 * fast_p);
             run_biquad(samples, b0, b1, b2, a1, a2);
-            if fast_p > 0.05 {
-                let (b0, b1, b2, a1, a2) = peaking(3900.0, 1.15, -0.8 - 1.0 * fast_p);
-                run_biquad(samples, b0, b1, b2, a1, a2);
-            }
+            let (b0, b1, b2, a1, a2) = peaking(2450.0, 0.85, 2.2 + 1.3 * fast_p);
+            run_biquad(samples, b0, b1, b2, a1, a2);
+            let (b0, b1, b2, a1, a2) = high_shelf(3650.0, 0.80, 1.3 + 0.8 * fast_p);
+            run_biquad(samples, b0, b1, b2, a1, a2);
         }
     }
 }
@@ -960,8 +950,8 @@ fn clear_release(sc: &Score, rows: &mut [Frame]) {
             let peak = val(*row[47..].iter().max().unwrap());
             let need = ((peak + 68.) / 16.).clamp(0., 1.);
             let strength = need.max(0.9 * attack.max(0.57 * hiss)) * hiss;
-            cut(&mut row[14..32], &voice, attack);
-            cut(&mut row[45..], &air, strength);
+            cut(&mut row[14..32], &voice, attack * 0.14);
+            cut(&mut row[45..], &air, strength * 0.14);
         }
     }
 }
@@ -1835,31 +1825,17 @@ pub fn duo_with_masks(
         None
     } else {
         let summit_rows = tame_summit_scoops(&sc, &rows, is_question);
-        let use_legacy_harmonic = work.join("kuda_duo_wg.off").exists();
-        if use_legacy_harmonic {
-            super::astra_fit::render_duo_seat(&summit_rows, n, seat == Seat::Pc, v.rate)
-        } else {
-            crate::kuda::synth::render_duo_waveguide(
-                &sc.events,
-                &summit_rows,
-                n,
-                seat == Seat::Pc,
-                v.rate,
-                opts.seed,
-            )
-        }
-        .filter(|y| {
+        super::astra_fit::render_duo_seat(&summit_rows, n, seat == Seat::Pc, v.rate).filter(|y| {
             y.len() == n && y.iter().all(|v| v.is_finite()) && y.iter().any(|v| v.abs() > 1e-5)
         })
     };
     let rendered_summit = summit.is_some();
-    let used_wg = rendered_summit && !work.join("kuda_duo_wg.off").exists();
     let mut y = summit.unwrap_or_else(|| {
         let mut old = render(&rows, n);
         steady_distance(&rows, &mut old);
         old
     });
-    if !used_wg && !work.join("hayakuchi_eq.off").exists() {
+    if !work.join("hayakuchi_eq.off").exists() {
         apply_hayakuchi_eq(&mut y, seat, v.rate);
     }
     let peak = y.iter().map(|z| z.abs()).fold(0f32, f32::max);
@@ -1916,13 +1892,13 @@ const VOWELS: [[[i8; 18]; 3]; 5] = [
     ],
     [
         [
-            0, 0, 0, 0, 0, -2, -5, -12, -18, -23, -26, -30, -32, -36, -40, -43, -40, -31,
+            0, 0, 0, 0, 0, -2, -5, -12, -18, -22, -24, -24, -20, -17, -17, -21, -25, -24,
         ],
         [
-            0, 0, 0, 0, 0, -2, -4, -12, -16, -24, -29, -32, -33, -37, -41, -43, -40, -28,
+            0, 0, 0, 0, 0, -2, -4, -12, -16, -22, -25, -24, -19, -15, -15, -19, -23, -22,
         ],
         [
-            0, 0, 0, 0, 0, -2, -5, -11, -15, -21, -28, -30, -32, -37, -42, -43, -38, -28,
+            0, 0, 0, 0, 0, -2, -5, -11, -15, -20, -24, -24, -20, -17, -17, -21, -24, -23,
         ],
     ],
     [

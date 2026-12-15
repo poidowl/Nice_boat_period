@@ -534,10 +534,10 @@ fn resolve(sc: &Score, n: usize, zone: usize) -> Option<Vec<Frame>> {
                     _ => {}
                 }
                 let center = match e.c {
-                    C::S => 7900.,
+                    C::S => 6400.,
                     C::Sh => 5100.,
                     C::Ch => 5050.,
-                    C::Ts => 7300.,
+                    C::Ts => 6100.,
                     C::J => 4850.,
                     C::Z => 6500.,
                     C::H => 2400.,
@@ -852,49 +852,23 @@ pub(super) fn timed(reading: &str, targets: &[&str]) -> Option<TimedUtterance> {
     let text = reading.replace(['/', '|'], "、").replace(['\'', '’', '#', '0'], "");
     let sc = score(&text, 1.00).ok()?;
     let raw = text::parse_moras(&text).into_iter().filter(|m| m != "、");
-    let raw_vec: Vec<String> = raw.collect();
     let mut events = Vec::new();
     let mut timing = sc.timing.iter();
-    let mut prior_v = Some(text::Vowel::A);
-    for m in raw_vec {
+    for m in raw {
         let &(a, c, e, devoiced) = timing.next()?;
         let d = text::decode_mora(&m);
-        let v = if d.kind == text::MoraKind::Long { prior_v } else { d.v };
-        if v.is_some() {
-            prior_v = v;
-        }
         events.push(MoraEvent {
-            raw: m, kind: d.kind, c: d.c, v, pal: d.pal,
+            raw: m, kind: d.kind, c: d.c, v: d.v, pal: d.pal,
             a: a as f64 / 100., c_end: c as f64 / 100., e: e as f64 / 100.,
-            p_len: (e.saturating_sub(a)).max(1), next_place: None, n_place: None, devoiced,
+            p_len: 0, next_place: None, n_place: None, devoiced,
             is_phrase_start: false, is_phrase_end: false, is_utt_end: false,
         });
     }
     if timing.next().is_some() || events.is_empty() { return None; }
-    let ev_len = events.len();
-    for idx in 0..ev_len {
-        let prev_end = if idx > 0 { events[idx - 1].e } else { -1.0 };
-        let next_a = if idx + 1 < ev_len { events[idx + 1].a } else { events[idx].e + 1.0 };
-        let next_pl = if idx + 1 < ev_len && (next_a - events[idx].e) < 0.030 {
-            let nx = &events[idx + 1];
-            text::eff_place(nx.c, nx.v, nx.pal)
-        } else {
-            None
-        };
-        events[idx].is_phrase_start = idx == 0 || (events[idx].a - prev_end) > 0.030;
-        events[idx].is_phrase_end = idx + 1 == ev_len || (next_a - events[idx].e) > 0.030;
-        events[idx].is_utt_end = idx + 1 == ev_len;
-        events[idx].next_place = next_pl;
-        if events[idx].kind == text::MoraKind::N {
-            events[idx].n_place = Some(next_pl.unwrap_or(text::Place::Uvl));
-        }
-    }
     let beep_ranges = crate::kuda::mask_ranges(&events.iter().collect::<Vec<_>>(), targets).ok()?;
     let n = sc.f0_fr.len() * H;
     let rows = resolve(&sc, n, register(&text))?;
-    let y = crate::kuda::synth::render_mc_waveguide(&events, &rows, n)
-        .filter(|y| y.len() == n && y.iter().all(|v| v.is_finite()) && y.iter().any(|v| v.abs() > 1e-5))
-        .or_else(|| super::super::astra_fit::render_mirai(&rows, n))?;
+    let y = super::super::astra_fit::render_mirai(&rows, n)?;
     Some(TimedUtterance {
         sr: 24000,
         pcm: y.into_iter().map(|x| (x * 32767.).round() as i16).collect(),

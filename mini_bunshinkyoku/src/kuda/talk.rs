@@ -1052,10 +1052,10 @@ fn resolve(sc: &Control, native: Option<&[f32]>, zone: usize) -> Option<Vec<Fram
                     _ => {}
                 }
                 let center = match e.c {
-                    C::S => 7900.,
+                    C::S => 6400.,
                     C::Sh => 5100.,
                     C::Ch => 5050.,
-                    C::Ts => 7300.,
+                    C::Ts => 6100.,
                     C::J => 4850.,
                     C::Z => 6500.,
                     C::H => 2400.,

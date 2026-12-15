@@ -8,7 +8,7 @@ use std::f64::consts::PI as PI64;
 use std::sync::OnceLock;
 
 use super::rng::make_rng;
-use super::score::{build_score, build_score_from_events, MoraEvent, Score, ScoreOptions, MAX_M, MN, MP, MS};
+use super::score::{build_score, MoraEvent, ScoreOptions, MAX_M, MN, MP, MS};
 
 pub const SR: u32 = 44100;
 const SR_F64: f64 = 44100.0;
@@ -406,8 +406,6 @@ pub struct KudaOptions {
     pub vowel_contrast: Option<f64>,
     pub clear_artic: Option<bool>,
     pub homorganic_lab: Option<bool>,
-    pub manzai_artic: Option<bool>,
-    pub tract_scale: Option<f64>,
 }
 
 impl Default for KudaOptions {
@@ -478,8 +476,6 @@ impl Default for KudaOptions {
             vowel_contrast: None,
             clear_artic: None,
             homorganic_lab: None,
-            manzai_artic: None,
-            tract_scale: None,
         }
     }
 }
@@ -689,294 +685,12 @@ fn score_options(opts: &KudaOptions) -> ScoreOptions {
         flute_vib: opts.flute_vib.unwrap_or(p.flute_vib),
         clear_artic: opts.clear_artic.unwrap_or(p.clear_artic),
         homorganic_lab: opts.homorganic_lab.unwrap_or(p.homorganic_lab),
-        manzai_artic: opts.manzai_artic.unwrap_or(false),
         initial_lung: opts.initial_lung,
     }
 }
 
 /// Synthesize Japanese speech waveform and WAV buffer from text (`tokiko` Carbon v0.2.4).
 pub fn synth_kuda(text: &str, opts: &KudaOptions) -> KudaOutput {
-    let mut sc = build_score(text, &score_options(opts));
-    if opts.astra_rings {
-        rings(&mut sc, opts.seed);
-    }
-    synth_kuda_from_score(text, sc, opts, None)
-}
-
-/// Physical 4-branch Kelly-Lochbaum waveguide synthesis for `solo::duo` (`Mac / Summit` & `PC / Summit`),
-/// locked 1-to-1 to `solo.rs`'s exact `MoraEvent` timeline and Yasukiyo Keihan horizontal terrace F0 contour,
-/// with anatomical vocal-tract length scaling (`Mac`: 244 Hz / 0.96x open Kansai tract, `PC`: 162 Hz / 0.87x 14.1cm baritone tract).
-pub fn render_duo_waveguide(
-    events: &[MoraEvent],
-    summit_rows: &[[u8; 52]],
-    target_n_24k: usize,
-    is_pc: bool,
-    rate: f64,
-    seed: i64,
-) -> Option<Vec<f32>> {
-    render_duo_waveguide_role(events, summit_rows, target_n_24k, if is_pc { 1 } else { 0 }, rate, seed)
-}
-
-pub fn render_mc_waveguide(
-    events: &[MoraEvent],
-    summit_rows: &[[u8; 52]],
-    target_n_24k: usize,
-) -> Option<Vec<f32>> {
-    render_duo_waveguide_role(events, summit_rows, target_n_24k, 2, 1.0, 2026)
-}
-
-fn render_duo_waveguide_role(
-    events: &[MoraEvent],
-    summit_rows: &[[u8; 52]],
-    target_n_24k: usize,
-    role_id: u8,
-    rate: f64,
-    seed: i64,
-) -> Option<Vec<f32>> {
-    let is_pc = role_id == 1;
-    let is_mc = role_id == 2;
-    if events.is_empty() || summit_rows.is_empty() || target_n_24k == 0 {
-        return None;
-    }
-    let rows_len = summit_rows.len();
-    let total_t = (rows_len as f64) * 0.01;
-    let n_200 = rows_len * 2;
-    let default_hz = if is_pc { 164.0 } else if is_mc { 236.0 } else { 246.0 };
-    let shift_mult = if is_mc { 0.82 } else { 2.0_f64.powf((if is_pc { 0.25 } else { 0.20 }) / 12.0) };
-
-    // Extract 100 Hz Yasukiyo Keihan F0 from `summit_rows` and interpolate smoothly across unvoiced gaps
-    let raw_100: Vec<f64> = summit_rows
-        .iter()
-        .map(|r| (u16::from_le_bytes([r[0], r[1]]) as f64 / 32.0) * shift_mult)
-        .collect();
-    let mut filled_100 = vec![default_hz; rows_len];
-    let first_voiced = raw_100.iter().copied().find(|&f| f > 60.0).unwrap_or(default_hz);
-    let mut last_f = first_voiced;
-    for i in 0..rows_len {
-        if raw_100[i] > 60.0 {
-            last_f = raw_100[i].clamp(75.0, 560.0);
-            filled_100[i] = last_f;
-        } else {
-            let next_f = raw_100[i + 1..].iter().copied().find(|&f| f > 60.0).unwrap_or(last_f);
-            filled_100[i] = 0.5 * (last_f + next_f);
-        }
-    }
-    let mut f0_200 = vec![default_hz; n_200 + 2];
-    for t in 0..(n_200 + 2) {
-        let pos = ((t as f64 + 0.5) * 0.5 - 0.5).clamp(0.0, (rows_len - 1) as f64);
-        let i0 = pos as usize;
-        let i1 = (i0 + 1).min(rows_len - 1);
-        let u = pos - (i0 as f64);
-        f0_200[t] = filled_100[i0] + (filled_100[i1] - filled_100[i0]) * u;
-    }
-
-    let rate_inv = (1.0 / rate.clamp(0.72, 1.85)).clamp(0.54, 1.40);
-    let mut k_opts = KudaOptions {
-        preset: KudaPreset::Kawaii,
-        sr_out: 24_000,
-        seed: seed.max(1),
-        hz: Some(default_hz),
-        rate: Some(rate_inv),
-        scoop: Some(0.0), // solo.rs already provides exact Keihan/question F0 contour
-        sin_on_nasal: Some(false),
-        mucosal_ring: Some(false),
-        voice_attack_ms: Some(0.0),
-        flute_mode: Some(0.0),
-        flute_chiff: Some(0.0),
-        flute_vib: Some(0.0),
-        wood_pole: Some(0.0),
-        room_scale: Some(0.0), // zero room hiss -> dead-silent sokuon `Q` valleys
-        agc_depth: Some(0.20),
-        sync_asp: Some(true),
-        vowel_contrast: Some(1.03),
-        clear_artic: Some(false),
-        homorganic_lab: Some(false),
-        manzai_artic: Some(true),
-        ..Default::default()
-    };
-    if is_mc {
-        // MC (着替えぬくみ / 司会): 232-240 Hz warm broadcast announcer tract (`tract_scale = 0.94`)
-        k_opts.tract_scale = Some(0.94);
-        k_opts.smile = Some(0.52);
-        k_opts.epi_len = Some(5);
-        k_opts.epi_area = Some(0.31);
-        k_opts.phar_open = Some(1.24);
-        k_opts.mp_len = Some(4);
-        k_opts.wall_loss = Some(0.9988);
-        k_opts.cheek_loss = Some(0.9982);
-        k_opts.epi_loss = Some(0.9988);
-        k_opts.flesh_yield = Some(0.05);
-        k_opts.neck_rad = Some(0.045);
-        k_opts.rg_closed = Some(0.940);
-        k_opts.rg_open_drop = Some(0.136);
-        k_opts.rd_base = Some(1.30);
-        k_opts.rd_tail = Some(1.94);
-        k_opts.oq_floor = Some(0.63);
-        k_opts.closure_sharpness = Some(1.45);
-        k_opts.return_time_scale = Some(0.84);
-        k_opts.chink_scale = Some(0.42);
-        k_opts.asp = Some(0.020);
-        k_opts.asp_mid = Some(0.075);
-        k_opts.jitter_scale = Some(0.30);
-        k_opts.epi_sway = Some(0.028);
-        k_opts.accent_lung = Some(0.075);
-        k_opts.chest_body = Some(0.65);
-        k_opts.visc_alpha = Some(0.72);
-    } else if is_pc {
-        // PC (ロボアンカ): 162-164 Hz baritone + 0.87x tract_scale (~14.1 cm vocal tract) + rich chest resonance
-        k_opts.tract_scale = Some(0.87);
-        k_opts.smile = Some(0.42);
-        k_opts.epi_len = Some(5);
-        k_opts.epi_area = Some(0.33);
-        k_opts.phar_open = Some(1.18);
-        k_opts.mp_len = Some(4);
-        k_opts.wall_loss = Some(0.9984);
-        k_opts.cheek_loss = Some(0.9975);
-        k_opts.epi_loss = Some(0.9985);
-        k_opts.flesh_yield = Some(0.04);
-        k_opts.neck_rad = Some(0.035);
-        k_opts.rg_closed = Some(0.932);
-        k_opts.rg_open_drop = Some(0.134);
-        k_opts.rd_base = Some(1.26);
-        k_opts.rd_tail = Some(1.90);
-        k_opts.oq_floor = Some(0.62);
-        k_opts.closure_sharpness = Some(1.38);
-        k_opts.return_time_scale = Some(0.86);
-        k_opts.chink_scale = Some(0.52);
-        k_opts.asp = Some(0.022);
-        k_opts.asp_mid = Some(0.088);
-        k_opts.jitter_scale = Some(0.38);
-        k_opts.epi_sway = Some(0.030);
-        k_opts.accent_lung = Some(0.065);
-        k_opts.chest_body = Some(0.95);
-        k_opts.visc_alpha = Some(0.68);
-    } else {
-        // Mac (丸三つぬくみ): 244-246 Hz grounded Kansai register + 0.96x tract_scale (~12.8 cm crisp stage tract)
-        k_opts.tract_scale = Some(0.96);
-        k_opts.smile = Some(0.54);
-        k_opts.epi_len = Some(4);
-        k_opts.epi_area = Some(0.33);
-        k_opts.phar_open = Some(1.08);
-        k_opts.mp_len = Some(3);
-        k_opts.wall_loss = Some(0.9982);
-        k_opts.cheek_loss = Some(0.9973);
-        k_opts.epi_loss = Some(0.9984);
-        k_opts.flesh_yield = Some(0.03);
-        k_opts.neck_rad = Some(0.020);
-        k_opts.rg_closed = Some(0.928);
-        k_opts.rg_open_drop = Some(0.132);
-        k_opts.rd_base = Some(1.32);
-        k_opts.rd_tail = Some(1.98);
-        k_opts.oq_floor = Some(0.64);
-        k_opts.closure_sharpness = Some(1.30);
-        k_opts.return_time_scale = Some(0.90);
-        k_opts.chink_scale = Some(0.58);
-        k_opts.asp = Some(0.024);
-        k_opts.asp_mid = Some(0.095);
-        k_opts.jitter_scale = Some(0.45);
-        k_opts.epi_sway = Some(0.038);
-        k_opts.accent_lung = Some(0.065);
-        k_opts.chest_body = Some(0.35);
-        k_opts.visc_alpha = Some(0.64);
-    }
-
-    const WARM_S: f64 = 0.22;
-    const TAIL_S: f64 = 0.12;
-    const WARM_200: usize = 44; // 0.22s @ 200Hz
-    const TAIL_200: usize = 24; // 0.12s @ 200Hz
-    let mut shifted_events = events.to_vec();
-    for ev in &mut shifted_events {
-        ev.a += WARM_S;
-        ev.c_end += WARM_S;
-        ev.e += WARM_S;
-    }
-    let mut padded_f0 = Vec::with_capacity(WARM_200 + f0_200.len() + TAIL_200);
-    let f_head = f0_200.first().copied().unwrap_or(default_hz);
-    let f_tail = f0_200.last().copied().unwrap_or(default_hz);
-    padded_f0.extend(std::iter::repeat_n(f_head, WARM_200));
-    padded_f0.extend_from_slice(&f0_200);
-    padded_f0.extend(std::iter::repeat_n(f_tail, TAIL_200));
-    let f0_200_sm = super::score::smooth1(&padded_f0, 28.0);
-
-    let warm_24k = (WARM_S * 24_000.0).round() as usize;
-    let tail_24k = (TAIL_S * 24_000.0).round() as usize;
-    let total_24k = warm_24k + target_n_24k + tail_24k;
-    let sc_opts = score_options(&k_opts);
-    let sc = build_score_from_events(shifted_events, total_t + WARM_S + TAIL_S, &f0_200_sm, &sc_opts);
-    let out = synth_kuda_from_score("", sc, &k_opts, Some(total_24k));
-    if out.samples.len() >= warm_24k + target_n_24k {
-        let mut sliced = out.samples[warm_24k..warm_24k + target_n_24k].to_vec();
-        let sr = 24_000.0_f64;
-        // Cleanly damp residual allpass/tract ring inside Pau (`、`) pockets and pre/post silence
-        // with smooth raised-cosine ramps so comma breath pockets stay quiet (< -43 dBFS) without clicks.
-        let mut rest_spans: Vec<(f64, f64)> = Vec::new();
-        for ev in events {
-            if ev.kind == super::text::MoraKind::Pau && (ev.e - ev.a) > 0.024 {
-                rest_spans.push((ev.a, ev.e));
-            }
-        }
-        for w in events.windows(2) {
-            if w[0].kind != super::text::MoraKind::Pau
-                && w[1].kind != super::text::MoraKind::Pau
-                && (w[1].a - w[0].e) > 0.030
-            {
-                rest_spans.push(((w[0].e - 0.014).max(w[0].c_end + 0.020), w[1].a));
-            }
-        }
-        for (ra, re) in rest_spans {
-            let i0 = ((ra.max(0.0) * sr).round() as usize).min(sliced.len());
-            let i1 = ((re.max(0.0) * sr).round() as usize).min(sliced.len());
-            if i1 <= i0 {
-                continue;
-            }
-            let fi = ((0.008 * sr).round() as usize).min((i1 - i0) / 3);
-            let fo = ((0.005 * sr).round() as usize).min((i1 - i0) / 3);
-            for idx in i0..i1 {
-                let g = if idx < i0 + fi && fi > 0 {
-                    0.5 * (1.0 + (PI64 * ((idx - i0) as f64) / (fi as f64)).cos())
-                } else if idx + fo > i1 && fo > 0 {
-                    0.5 * (1.0 + (PI64 * ((i1 - idx) as f64) / (fo as f64)).cos())
-                } else {
-                    0.0
-                };
-                sliced[idx] = ((sliced[idx] as f64) * g) as f32;
-            }
-        }
-        if let (Some(first_ev), Some(last_ev)) = (
-            events.iter().find(|e| e.kind != super::text::MoraKind::Pau),
-            events.iter().rev().find(|e| e.kind != super::text::MoraKind::Pau),
-        ) {
-            let head_end = (((first_ev.a - 0.006).max(0.0) * sr).round() as usize).min(sliced.len());
-            let head_fade = ((0.008 * sr).round() as usize).min(sliced.len().saturating_sub(head_end));
-            for sample in &mut sliced[..head_end] {
-                *sample = 0.0;
-            }
-            for k in 0..head_fade {
-                let w = 0.5 * (1.0 - (PI64 * (k as f64) / (head_fade.max(1) as f64)).cos());
-                sliced[head_end + k] = ((sliced[head_end + k] as f64) * w) as f32;
-            }
-            let tail_start = (((last_ev.e + 0.016) * sr).round() as usize).min(sliced.len());
-            let tail_fade = ((0.012 * sr).round() as usize).min(sliced.len().saturating_sub(tail_start));
-            for k in 0..tail_fade {
-                let w = 0.5 * (1.0 + (PI64 * (k as f64) / (tail_fade.max(1) as f64)).cos());
-                sliced[tail_start + k] = ((sliced[tail_start + k] as f64) * w) as f32;
-            }
-            for sample in &mut sliced[(tail_start + tail_fade)..] {
-                *sample = 0.0;
-            }
-        }
-        Some(sliced)
-    } else {
-        None
-    }
-}
-
-fn synth_kuda_from_score(
-    text: &str,
-    sc: Score,
-    opts: &KudaOptions,
-    exact_out_len: Option<usize>,
-) -> KudaOutput {
     let _ftz_guard = ScopedFlushDenormals::new();
     let tbl = static_tables();
     let p = opts.preset.defaults();
@@ -1023,20 +737,17 @@ fn synth_kuda_from_score(
     let clear_artic = opts.clear_artic.unwrap_or(p.clear_artic);
     let sr_out = opts.sr_out;
 
-    let t_scale = opts.tract_scale.unwrap_or(1.0).clamp(0.75, 1.20);
-    let sr_int = if (t_scale - 1.0).abs() < 1e-6 {
-        SR_F64
-    } else {
-        (SR_F64 * t_scale).round()
-    };
-    let wg_sr = 2.0 * sr_int;
+    let mut sc = build_score(text, &score_options(opts));
+    if opts.astra_rings {
+        rings(&mut sc, opts.seed);
+    }
     let n = sc.n;
     let m_cur = sc.m_cur;
     let extra_epi = sc.epi_len - 4;
     let pir_j = sc.pir_j;
     let vel_j = sc.vel_j;
     let sin_j = sc.sin_j;
-    let big_n = ((n as f64 * sc.fpz * sr_int).trunc() as usize).max(1);
+    let big_n = ((n as f64 * sc.fpz * SR_F64).trunc() as usize).max(1);
 
     let closure_lut = build_closure_lut(closure_exponent);
     let mut rng = make_rng(opts.seed);
@@ -1123,7 +834,7 @@ fn synth_kuda_from_score(
     let (mut wall_lp1, mut wall_lp2) = (0.0_f64, 0.0_f64);
 
     let (mut thx_y1, mut thx_y2) = (0.0_f64, 0.0_f64);
-    let thx_w0 = 2.0 * PI64 * 138.0 / wg_sr;
+    let thx_w0 = 2.0 * PI64 * 138.0 / WG_SR;
     let thx_r = (-thx_w0 / 2.4).exp();
     let thx_a1 = 2.0 * thx_r * thx_w0.cos();
     let thx_a2 = -thx_r * thx_r;
@@ -1133,14 +844,9 @@ fn synth_kuda_from_score(
         (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
 
     let nasal_loss = if sin_on_nasal { 0.9780 } else { 0.9920 };
-    let frame_step_inv = 1.0 / (sc.fpz * sr_int);
-    let a_nos_const = if (sr_int - SR_F64).abs() < 1e-6 {
-        tbl.a_nos_const
-    } else {
-        (-2.0 * PI64 * 5600.0 / wg_sr).exp()
-    };
-    let one_minus_a_nos = 1.0 - a_nos_const;
-    let two_pi_over_wg = -2.0 * PI64 / wg_sr;
+    let frame_step_inv = 1.0 / (sc.fpz * SR_F64);
+    let one_minus_a_nos = 1.0 - tbl.a_nos_const;
+    let two_pi_over_wg = -2.0 * PI64 / WG_SR;
 
     let mut muc_buf = vec![0.0_f64; 4096];
     let mut gz_x1 = [0.0_f64; GZ_N];
@@ -1153,7 +859,7 @@ fn synth_kuda_from_score(
     let mut muc_exc_env = 0.0_f64;
     let mut muc_delay_sm = 0.0_f64;
     let muc_alpha = if mucosal_ring {
-        1.0 - (-2.0 * PI64 * mucosal_cutoff_hz / wg_sr).exp()
+        1.0 - (-2.0 * PI64 * mucosal_cutoff_hz / WG_SR).exp()
     } else {
         0.0
     };
@@ -1163,19 +869,19 @@ fn synth_kuda_from_score(
         0.0
     };
     let muc_exc_rise = if mucosal_attack_ms > 0.0 {
-        1.0 / (mucosal_attack_ms * 0.001 * wg_sr)
+        1.0 / (mucosal_attack_ms * 0.001 * WG_SR)
     } else {
         1.0
     };
     let mut body_low = 0.0_f64;
     let body_alpha = if chest_body > 0.0 {
-        1.0 - (-2.0 * PI64 * 385.0 / wg_sr).exp()
+        1.0 - (-2.0 * PI64 * 385.0 / WG_SR).exp()
     } else {
         0.0
     };
     let mut attack_phase = if voice_attack_ms > 0.0 { 0.0 } else { 1.0 };
     let attack_rise = if voice_attack_ms > 0.0 {
-        1.0 / (voice_attack_ms * 0.001 * wg_sr)
+        1.0 / (voice_attack_ms * 0.001 * WG_SR)
     } else {
         1.0
     };
@@ -1361,7 +1067,7 @@ fn synth_kuda_from_score(
             .clamp(0.28, oq - 0.08);
         let mut ta1 = (ta_base * (1.0 + 0.34 * jitter_scale * cyc_muc)).clamp(0.0090, 0.046);
         let mut f0_jit = (f0 * (1.0 + 0.0148 * jitter_scale * cyc_jit)).max(70.0);
-        let mut period_ticks = wg_sr / f0_jit;
+        let mut period_ticks = WG_SR / f0_jit;
         let mut a_ta1 = lookup_exp_neg(
             &tbl.exp_neg,
             EXP_SCALE / (ta1 * return_time_scale * period_ticks),
@@ -1407,7 +1113,7 @@ fn synth_kuda_from_score(
                     .clamp(0.28, oq - 0.08);
                 ta1 = (ta_base * (1.0 + 0.34 * jitter_scale * cyc_muc)).clamp(0.0090, 0.046);
                 f0_jit = (f0 * (1.0 + 0.0148 * jitter_scale * cyc_jit)).max(70.0);
-                period_ticks = wg_sr / f0_jit;
+                period_ticks = WG_SR / f0_jit;
                 a_ta1 = lookup_exp_neg(
                     &tbl.exp_neg,
                     EXP_SCALE / (ta1 * return_time_scale * period_ticks),
@@ -1615,7 +1321,7 @@ fn synth_kuda_from_score(
                 } else {
                     0.0
                 };
-                let target_d1 = ((wg_sr / f0_clamp) * mucosal_detune
+                let target_d1 = ((WG_SR / f0_clamp) * mucosal_detune
                     - (muc_filter_delay + wood_delay_comp))
                     .clamp(8.0, 4000.0);
                 muc_delay_sm = if muc_delay_sm > 0.0 {
@@ -1858,7 +1564,7 @@ fn synth_kuda_from_score(
                     }
                 }
                 let n_inc = nr[MN - 1];
-                rad_nos_state = one_minus_a_nos * n_inc + a_nos_const * rad_nos_state;
+                rad_nos_state = one_minus_a_nos * n_inc + tbl.a_nos_const * rad_nos_state;
                 let n_refl = -0.988 * rad_nos_state;
                 nln[MN - 1] = n_refl;
                 p_rad_nos = (n_inc + n_refl) * tbl.nos_rad_gain;
@@ -1940,7 +1646,7 @@ fn synth_kuda_from_score(
         for grp in 0..5 {
             run_allpass_group4(&mut raw_out, &tbl.ap_b0, &tbl.ap_b1, grp * 4, grp == 0);
         }
-        let win = (0.065 * sr_int).trunc() as usize;
+        let win = (0.065 * SR_F64).trunc() as usize;
         let mut rms_arr = vec![0.0_f64; big_n];
         let mut sq_sum = 0.0_f64;
         for i in 0..big_n {
@@ -1956,7 +1662,7 @@ fn synth_kuda_from_score(
         let mut v_rms_list = Vec::new();
         for t in 0..n {
             if sc.voiced_bool[t] && sc.sigh_sm[t] < 0.2 {
-                let idx = ((((t as f64) + 0.5) * sc.fpz * sr_int).trunc() as usize).min(big_n - 1);
+                let idx = ((((t as f64) + 0.5) * sc.fpz * SR_F64).trunc() as usize).min(big_n - 1);
                 v_rms_list.push(rms_arr[idx]);
             }
         }
@@ -1992,7 +1698,7 @@ fn synth_kuda_from_score(
     } else {
         0.0
     };
-    let edge_fade = ((0.15 * sr_int).trunc() as usize).min(big_n / 4);
+    let edge_fade = ((0.15 * SR_F64).trunc() as usize).min(big_n / 4);
     let mut out44 = vec![0.0_f32; big_n];
     let mut room_lp1 = 0.0_f64;
     let mut room_lp2 = 0.0_f64;
@@ -2010,26 +1716,20 @@ fn synth_kuda_from_score(
         out44[i] = ((raw_out[i] as f64) * g_norm + 0.0018 * room_scale * w_room * room_lp2) as f32;
     }
 
-    let need_resample = ((sr_out as f64) - sr_int).abs() > 0.5 || exact_out_len.is_some();
-    let samples = if need_resample {
-        let src = if (sr_out as f64) < sr_int {
-            apply_anti_alias_lpf(&out44, sr_int, (sr_out as f64) * 0.46)
+    let samples = if sr_out != SR {
+        let src = if sr_out < SR {
+            apply_anti_alias_lpf(&out44, SR_F64, (sr_out as f64) * 0.46)
         } else {
             out44
         };
-        let n_out = exact_out_len
-            .unwrap_or_else(|| (((big_n as f64) * (sr_out as f64) / sr_int).round() as usize).max(1));
+        let n_out = (((big_n as f64) * (sr_out as f64) / SR_F64).round() as usize).max(1);
         let mut res = vec![0.0_f32; n_out];
-        let ratio = if exact_out_len.is_some() {
-            (big_n as f64) / (n_out.max(1) as f64)
-        } else {
-            sr_int / (sr_out as f64)
-        };
+        let ratio = SR_F64 / (sr_out as f64);
         for (i, slot) in res.iter_mut().enumerate() {
             let p_idx = (i as f64) * ratio;
-            let k0 = (p_idx as usize).min(big_n - 1);
+            let k0 = p_idx as usize;
             let k1 = (k0 + 1).min(big_n - 1);
-            let fr = (p_idx - (k0 as f64)).clamp(0.0, 1.0) as f32;
+            let fr = (p_idx - (k0 as f64)) as f32;
             *slot = src[k0] + (src[k1] - src[k0]) * fr;
         }
         res

@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 //! TTS-LABO Carbon Summit v4.3 (Human-Comedian Throat Edition):
 //! MC otona_midnight, duo yasukiyo_stage (KOE1, 48 kHz -> 24 kHz half-band).
 //! - Zero 42 Hz FM Bessel sidebands (eliminates mid/high carrier muffling on fast tsukkomi)
@@ -567,6 +568,81 @@ fn crystal(env: &[Env], vg: &[f64; 28], ag: &[f64; 12], prof: VoiceProfile) -> V
 pub(super) fn render(rows: &[Frame], n: usize) -> Option<Vec<f32>> {
     render_profile(rows, n, VoiceProfile::DuoGeneric)
 }
+fn render_koe1_faithful(rows: &[Frame], n: usize, prof: VoiceProfile) -> Option<Vec<f32>> {
+    if rows.is_empty()
+        || n == 0
+        || rows.len() * 240 < n
+        || !rows.iter().any(|r| hz(r) > 60.)
+        || !rows.iter().any(|r| r[4..32].iter().any(|&b| b != 0) || r[40..52].iter().any(|&b| b != 0))
+    {
+        return None;
+    }
+    let vg = grid::<28>(10800.);
+    let ag = grid::<12>(11000.);
+    let mc = prof.is_mc();
+    let (spread, shift, tilt_base, presence_db, presence_hz, mud_cut_db, air_lift_db) = match prof {
+        VoiceProfile::Mc => (1.14, -0.8, 0.10, 2.2, 2400.0, 0.8, 0.5),
+        VoiceProfile::DuoGeneric => (1.20, 0.0, 0.0, 1.8, 2350.0, 0.6, 0.0),
+        VoiceProfile::DuoMac(fp) => (1.08 - 0.06 * fp, 0.15, 0.18 + 0.10 * fp, 2.6 + 0.4 * fp, 2450.0, 1.0, 0.8),
+        VoiceProfile::DuoPc(fp) => (1.08 - 0.06 * fp, 0.20, 0.24 + 0.14 * fp, 2.8 + 0.5 * fp, 2250.0, 1.8, 0.6),
+    };
+    let mut pitches: Vec<f64> = rows.iter().map(hz).filter(|&f| f > 60.).collect();
+    pitches.sort_unstable_by(f64::total_cmp);
+    let med = pitches[pitches.len() / 2];
+
+    let mut shaped: Vec<Frame> = rows.to_vec();
+    for (r, (lift, bounce)) in shaped.iter_mut().zip(gestures(rows, prof)) {
+        let f0 = hz(r);
+        let on = f0 > 60.;
+        if on {
+            let st = 12.0 * (f0 / med).log2();
+            let f_new = (med * 2f64.powf((st * spread + lift + shift) / 12.0)).clamp(70.0, 620.0);
+            super::set(r, f_new);
+            for b in 0..28 {
+                if r[4 + b] == 0 {
+                    continue;
+                }
+                let x = vg[b];
+                let bell = |c: f64, w: f64| (-0.5 * ((x / c).log2() / w).powi(2)).exp();
+                let db = val(r[4 + b])
+                    + tilt_base * (x.max(120.0) / 1200.0).log2()
+                    - mud_cut_db * bell(320.0, 0.55)
+                    + presence_db * bell(presence_hz, 0.65)
+                    + 0.45 * bounce;
+                r[4 + b] = super::q(db);
+            }
+        }
+        for b in 0..12 {
+            if r[40 + b] == 0 {
+                continue;
+            }
+            let x = ag[b];
+            let delta = if on {
+                -3.5 * (1.0 - (x / 2200.0).min(1.0))
+            } else {
+                air_lift_db
+            };
+            r[40 + b] = super::q(val(r[40 + b]) + delta).max(1);
+        }
+    }
+
+    let mut y = if mc {
+        super::render_mc(&shaped, n)
+    } else {
+        let mut out = super::render(&shaped, n);
+        super::steady_distance(&shaped, &mut out);
+        out
+    };
+    let peak = y.iter().map(|s| s.abs()).fold(0f32, f32::max);
+    if peak < 1e-5 || !y.iter().all(|s| s.is_finite()) {
+        return None;
+    }
+    for s in &mut y {
+        *s *= 0.88 / peak;
+    }
+    Some(y)
+}
+
 pub(super) fn render_duo_seat(rows: &[Frame], n: usize, is_pc: bool, speed: f64) -> Option<Vec<f32>> {
     let fast_p = ((speed - 1.0) / 0.30).clamp(0.0, 1.0);
     let prof = if is_pc {
@@ -574,10 +650,10 @@ pub(super) fn render_duo_seat(rows: &[Frame], n: usize, is_pc: bool, speed: f64)
     } else {
         VoiceProfile::DuoMac(fast_p)
     };
-    render_profile(rows, n, prof)
+    render_koe1_faithful(rows, n, prof)
 }
 pub(super) fn render_mc(rows: &[Frame], n: usize) -> Option<Vec<f32>> {
-    render_profile(rows, n, VoiceProfile::Mc)
+    render_koe1_faithful(rows, n, VoiceProfile::Mc)
 }
 pub(super) fn render_mirai(rows: &[Frame], n: usize) -> Option<Vec<f32>> {
     render_mc(rows, n)
