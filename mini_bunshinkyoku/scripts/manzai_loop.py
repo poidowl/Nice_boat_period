@@ -1313,6 +1313,45 @@ class Show:
         except OSError:
             pass
 
+    def publish_tmp_heartbeat(self) -> None:
+        """サンドボックス越しでも本番稼働・漫才コーディング進行が即座に見えるよう /tmp に秘密ゼロの軽量状態をミラーする。"""
+        out_p = Path(os.environ.get("NICE_BOAT_TMP_HEARTBEAT", "/tmp/nice_boat_manzai_heartbeat.json"))
+        try:
+            dep_p = Path(__file__).resolve().parent.parent / "target" / "release" / ".deployed_sha"
+            sha = dep_p.read_text(encoding="utf-8", errors="replace").strip()[:12] if dep_p.is_file() else ""
+            c_on = cp.coop_on(self.work)
+            snap = (cp.snapshot(self.work) or {}) if c_on else {}
+            payload = {
+                "ts_ms": now_ms(),
+                "pid": os.getpid(),
+                "deployed_sha": sha,
+                "talk_mode": getattr(self.a, "talk_mode", "livecoding"),
+                "livecoding_on": self.livecoding_on(),
+                "paused": self.stop.paused(),
+                "round": self.round,
+                "brains_down": sorted(self.down),
+                "coop": {
+                    "coop_on": c_on,
+                    "coop_only": cp.coop_only(self.work),
+                    "piece_n": int(snap.get("n") or 0) + 1 if snap else 0,
+                    "phase": str(snap.get("phase") or ""),
+                    "coder": "PC" if snap.get("coder") == "robo" else ("Mac" if snap.get("coder") else ""),
+                    "turn": snap.get("turn"),
+                    "cap": snap.get("cap"),
+                    "code_lines": snap.get("code_lines"),
+                    "line_target": snap.get("lines"),
+                    "title_ja": str(snap.get("title_ja") or snap.get("theme") or "")[:80],
+                    "recent_60m": snap.get("recent_60m"),
+                    "last_coop_result": str(snap.get("last_coop_result") or "")[:80],
+                },
+            }
+            tmp_p = out_p.with_name(f".{out_p.name}.{os.getpid()}.tmp")
+            tmp_p.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            os.chmod(tmp_p, 0o644)
+            os.replace(tmp_p, out_p)
+        except Exception:
+            pass
+
     def _beater(self) -> None:
         """生成や放送待ちで長くかかっても合図が切れないよう、10秒ごとに更新する（止まり中・全台ダウン中は更新しない）。"""
         while not self.stop.stopped() and not self._beat_quit.is_set():
@@ -1320,6 +1359,7 @@ class Show:
                 self.beat_off()
             else:
                 self.beat(force=True)
+            self.publish_tmp_heartbeat()
             self._beat_quit.wait(10.0)
 
     def beat_off(self) -> None:
@@ -3235,6 +3275,7 @@ class Show:
                 )
                 self.log("lc_coop", phase=st.get("phase"), result=st.get("result"), theme=st.get("theme"),
                          turns=st.get("turns"), turn=st.get("turn"), rolled_back=st.get("rolled_back"))
+                self.publish_tmp_heartbeat()
                 if self.mc_llm_on():
                     if st.get("arena_verdict_ja"):
                         self._pending_mc_action = (

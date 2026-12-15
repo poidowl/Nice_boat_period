@@ -277,12 +277,29 @@ fn envelopes(rows: &[Frame], vg: &[f64; 28], ag: &[f64; 12], mc: bool) -> Vec<En
             }
         }
     }
+    let mut run_len = vec![0usize; e.len()];
+    let mut ri = 0usize;
+    while ri < e.len() {
+        if !e[ri].on {
+            ri += 1;
+            continue;
+        }
+        let r0 = ri;
+        while ri < e.len() && e[ri].on {
+            ri += 1;
+        }
+        for slot in &mut run_len[r0..ri] {
+            *slot = ri - r0;
+        }
+    }
     let mut out = e.clone();
-    for (w, d) in e.windows(3).zip(out.iter_mut().skip(1)) {
+    for ((idx, w), d) in e.windows(3).enumerate().zip(out.iter_mut().skip(1)) {
         if w[0].on == d.on && w[2].on == d.on {
+            let side = if !mc && d.on && run_len[idx + 1] <= 6 { 0.05 } else { 0.14 };
+            let mid = 1.0 - 2.0 * side;
             d.effort = 0.2 * (w[0].effort + w[2].effort) + 0.6 * w[1].effort;
             for b in 0..28 {
-                d.v[b] = 0.14 * (w[0].v[b] + w[2].v[b]) + 0.72 * w[1].v[b];
+                d.v[b] = side * (w[0].v[b] + w[2].v[b]) + mid * w[1].v[b];
             }
         }
         for b in 0..12 {
@@ -362,7 +379,7 @@ fn crystal(env: &[Env], vg: &[f64; 28], ag: &[f64; 12], mc: bool) -> Vec<f32> {
     let (warmth, high, attack, release) = if mc {
         (2.6, 18.6, 0.0068, 0.016)
     } else {
-        (1.0, 18.8, 0.0036, 0.009)
+        (1.0, 18.8, 0.0022, 0.0038)
     };
     let g = [10.6, high];
     let amps = |e: &Env| -> ([f64; 52], [f64; 12], [f64; 52]) {

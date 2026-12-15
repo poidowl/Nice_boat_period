@@ -296,8 +296,10 @@ fn clear_vowels(rows: &mut [Frame], events: &[crate::kuda::MoraEvent]) {
         if e.devoiced || e.v.is_none() || !matches!(e.kind, MoraKind::Cv | MoraKind::Long) {
             continue;
         }
-        // Protect consonant release, the palatal glide and closing transition.
-        let onset = if e.pal { 0.024 } else { 0.010 };
+        // Protect consonant release, the palatal glide and closing transition (scaled on fast vowels).
+        let v_dur = (e.e - e.c_end).max(0.01);
+        let guard_sc = (v_dur / 0.08).clamp(0.45, 1.0);
+        let onset = (if e.pal { 0.024 } else { 0.010 }) * guard_sc;
         let start = ((e.c_end + onset) * 100.).round() as usize;
         let end = ((e.e * 100.).round() as usize).min(rows.len());
         if start < end {
@@ -318,9 +320,11 @@ fn shared_vowel_filter(rows: &mut [Frame], events: &[crate::kuda::MoraEvent]) {
         if e.devoiced || e.v.is_none() || !matches!(e.kind, MoraKind::Cv | MoraKind::Long) {
             continue;
         }
-        let begin = e.c_end + if e.pal { 0.020 } else { 0.010 };
+        let v_dur = (e.e - e.c_end).max(0.01);
+        let guard_sc = (v_dur / 0.08).clamp(0.45, 1.0);
+        let begin = e.c_end + (if e.pal { 0.020 } else { 0.010 }) * guard_sc;
         let first = (begin * 100.).round() as usize;
-        let last = (((e.e - 0.010) * 100.).round() as usize).min(rows.len());
+        let last = (((e.e - 0.010 * guard_sc) * 100.).round() as usize).min(rows.len());
         // Use the same time anchors for resonance and aspiration. Keep
         // both ends and never bridge a break in voicing. Interpolate in dB.
         let mut a = first;
@@ -1150,8 +1154,23 @@ fn resolve(sc: &Control, native: Option<&[f32]>, zone: usize) -> Option<Vec<Fram
             }
         }
     }
+    // Measure median vowel nucleus duration so fast manzai speech tightens formant & voicing-edge
+    // smoothing bandwidths proportionally (preventing F1/F2 undershoot and -4 dB short-vowel choking),
+    // while normal/slow speech (>= 80 ms vowels) keeps exact legacy sigma = 1.12 / 1.10!
+    let mut v_durs: Vec<f64> = sc
+        .events
+        .iter()
+        .filter(|e| !e.devoiced && matches!(e.kind, MoraKind::Cv | MoraKind::Long) && e.e > e.c_end)
+        .map(|e| (e.e - e.c_end) * 100.0)
+        .collect();
+    let fast_bw = if v_durs.is_empty() {
+        1.0
+    } else {
+        v_durs.sort_unstable_by(f64::total_cmp);
+        (v_durs[v_durs.len() / 2] / 8.0).clamp(0.52, 1.0)
+    };
     for j in 0..4 {
-        let v = smooth(&form.iter().map(|z| z[j]).collect::<Vec<_>>(), 1.12);
+        let v = smooth(&form.iter().map(|z| z[j]).collect::<Vec<_>>(), 1.12 * fast_bw);
         for i in 0..count {
             form[i][j] = v[i]
         }
@@ -1168,7 +1187,7 @@ fn resolve(sc: &Control, native: Option<&[f32]>, zone: usize) -> Option<Vec<Fram
         &vo.iter()
             .map(|&v| if v > 0.105 { 1. } else { 0. })
             .collect::<Vec<_>>(),
-        1.1,
+        1.1 * fast_bw,
     );
     let mut rows = vec![[0; 52]; count];
     let mut rng = Rng::new(327);

@@ -37,6 +37,10 @@ with open(out, "w", encoding="utf-8") as f:
     f.write("\n")
 PY
   mv -f "$tmp" "$status_file" 2>/dev/null || rm -f "$tmp"
+  local tmp_mirror="${NICE_BOAT_TMP_SYNC_STATUS:-/tmp/nice_boat_sync_status.json}"
+  if [ -f "$status_file" ]; then
+    cp -f "$status_file" "${tmp_mirror}.tmp.$$" 2>/dev/null && chmod 0644 "${tmp_mirror}.tmp.$$" 2>/dev/null && mv -f "${tmp_mirror}.tmp.$$" "$tmp_mirror" 2>/dev/null || rm -f "${tmp_mirror}.tmp.$$" 2>/dev/null || true
+  fi
 }
 
 main() {

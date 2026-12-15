@@ -259,8 +259,7 @@ fn score(text: &str, seat: Seat, speed: f64) -> Option<Score> {
                     }
                 }
             };
-            // Nonlinear fast-speech floor: keep punctuation pauses >= 40ms (4 ticks)
-            sc.rest(dur(pause_ticks).max(4));
+            sc.rest(dur(pause_ticks));
             pos = 0;
             spent = 0;
             prior = None;
@@ -298,13 +297,7 @@ fn score(text: &str, seat: Seat, speed: f64) -> Option<Score> {
             && matches!(v, Some(I | U))
             && unvoiced(m.c)
             && next.is_some_and(|n| n.kind == Cv && unvoiced(n.c));
-        let c_floor = match m.c {
-            C::None => 0,
-            C::S | C::Sh | C::Ch | C::Ts | C::J | C::Z => 4, // >= 40ms sibilant/affricate floor
-            C::K | C::T | C::P | C::H | C::F => 3,           // >= 30ms plosive/fricative floor
-            _ => 2,                                          // >= 20ms other consonant floor
-        };
-        let nc = if m.c == C::None { 0 } else { dur(ticks(m.c)).max(c_floor) };
+        let raw_c = ticks(m.c);
         let after_q = i > 0 && units[i - 1].kind == Q;
         let emphatic_q = m.kind == Q
             && (matches!(act, ManzaiAct::TsukkomiCut | ManzaiAct::VcinemaDosu)
@@ -399,8 +392,27 @@ fn score(text: &str, seat: Seat, speed: f64) -> Option<Score> {
             }
             _ => base_nv,
         };
-        // Nonlinear fast-speech floor: preserve sokuon (っ) silence closure >= 40ms (4 ticks)
-        let nv = if m.kind == Q { dur(scaled_nv).max(4) } else { dur(scaled_nv) };
+        // Zero-slowdown fast-speech budget: keep exact total mora duration `dur(raw_c) + dur(scaled_nv)`
+        // (never lengthening the utterance!), borrowing at most 1 tick from a >=5-tick vowel so fast
+        // sibilants/affricates/plosives keep a distinct 20-30ms constriction+burst without slowing down.
+        let (nc, nv) = if m.kind == Q || raw_c == 0 {
+            (0, dur(scaled_nv))
+        } else {
+            let nc0 = dur(raw_c);
+            let nv0 = dur(scaled_nv);
+            let tot = nc0 + nv0;
+            let want_c = match m.c {
+                C::S | C::Sh | C::Ch | C::Ts => 3,
+                C::K | C::T | C::P | C::H | C::F | C::J | C::Z => 2,
+                _ => 1,
+            };
+            if nc0 < want_c && nv0 > 3 {
+                let shift = (want_c - nc0).min(nv0 - 3);
+                (nc0 + shift, tot - (nc0 + shift))
+            } else {
+                (nc0, nv0)
+            }
+        };
         let start = sc.f0_fr.len();
         let place = next.and_then(|n| eff_place(n.c, n.v, n.pal));
         sc.events.push(MoraEvent {
@@ -488,7 +500,8 @@ fn score(text: &str, seat: Seat, speed: f64) -> Option<Score> {
                 let burst_amp = if after_q { 0.59 } else { 0.45 };
                 let burst =
                     if matches!(m.c, C::P | C::K | C::T | C::B | C::D | C::G | C::Ts | C::Ch) {
-                        burst_amp * (-0.5 * ((nc as f64 - j as f64 - 1.7) / 0.72).powi(2)).exp()
+                        let rel_off = (1.7f64).min(0.45 * nc as f64 + 0.15);
+                        burst_amp * (-0.5 * ((nc as f64 - j as f64 - rel_off) / 0.68).powi(2)).exp()
                     } else {
                         0.
                     };
@@ -670,10 +683,12 @@ fn mac_smile(sc: &Score, rows: &mut [Frame]) {
             if f == 0. {
                 continue;
             }
+            let v_len = (b - a).max(1) as f64;
+            let v_sc = (v_len / 8.0).clamp(0.38, 1.0);
             let t = (i - a) as f64;
             let left = (b - i) as f64 - 0.5;
-            let onset = ease((t - if e.pal { 2. } else { 0. }) / 2.5);
-            let body = onset * ease(left / 2.5);
+            let onset = ease((t - if e.pal { 2.0 * v_sc } else { 0. }) / (2.5 * v_sc));
+            let body = onset * ease(left / (2.5 * v_sc));
             let release = if e.is_phrase_end {
                 onset * ease(1. - left / 7.)
             } else {
@@ -729,9 +744,13 @@ fn soften_edges(sc: &Score, rows: &mut [Frame]) {
         let a = (e.a * 100.).round() as usize;
         let b = (e.c_end * 100.).round() as usize;
         let end = (e.e * 100.).round() as usize;
-        for i in a..end.min(b + 6) {
+        let v_frames = end.saturating_sub(b).max(1);
+        let post_cap = if v_frames >= 8 { 6 } else { (v_frames / 2).max(2) };
+        let dt_post_scale = (8.0 / v_frames as f64).clamp(1.0, 2.2);
+        for i in a..end.min(b + post_cap) {
             let m = &mut rows[i];
-            let dt = i as f64 + 0.5 - b as f64;
+            let raw_dt = i as f64 + 0.5 - b as f64;
+            let dt = if raw_dt > 0.0 { raw_dt * dt_post_scale } else { raw_dt };
             if dt < 1. {
                 let peak = val(*m[46..].iter().max().unwrap());
                 let cut = ((peak + 64.) * 0.18).clamp(0., 3.2);
@@ -880,8 +899,11 @@ fn clear_release(sc: &Score, rows: &mut [Frame]) {
             let lag = if hz(&rows[b - 1]) == 0. { 1.22 } else { 0.45 };
             carry_air(&mut rows[a..end.min(b + 4)], lag);
         }
+        let v_frames = end.saturating_sub(b).max(1) as f64;
+        let post_t_scale = (8.0 / v_frames).clamp(1.0, 2.5);
         for (offset, row) in rows[a..end].iter_mut().enumerate() {
-            let t = (a + offset) as f64 + 0.5 - b as f64;
+            let raw_t = (a + offset) as f64 + 0.5 - b as f64;
+            let t = if raw_t > 0.0 { raw_t * post_t_scale } else { raw_t };
             let attack = interp(
                 &[
                     0., 0.01875, 0.05625, 0.09375, 0.13125, 0.3175, 0.6525, 0.865, 0.955, 0.85,
@@ -1922,18 +1944,17 @@ fn wtw(sc: &Score, rows: &mut [Frame], spread: f64, amount: f64) {
             let target: [f64; 18] = std::array::from_fn(|k| {
                 (1. - blend) * table[j][k] as f64 + blend * table[j + 1][k] as f64
             });
-            let ease = (u.min(v_span - u) / 1.8).clamp(0., 1.);
+            let v_sc = (v_span / 8.0).clamp(0.36, 1.0);
+            let ease = (u.min(v_span - u) / (1.8 * v_sc)).clamp(0., 1.);
             let onset = if e.pal {
-                ((u - 2.5) / 2.).clamp(0., 1.)
+                ((u - 1.6 * v_sc) / (1.6 * v_sc)).clamp(0., 1.)
             } else {
                 1.
             };
             let mix = amount * ease * ease * (3. - 2. * ease) * onset * onset * (3. - 2. * onset);
 
-            // 1. Place-dependent consonant-to-vowel F2 locus transition (first ~35 ms after release):
-            //    Labial pulls F2 down toward ~750 Hz; Coronal/Palatal lifts F2 toward ~1.9-2.4 kHz;
-            //    Velar pinches the F2-F3 convergence region (~1.6-2.2 kHz).
-            let locus_decay = (-u / 1.75).exp() * amount;
+            // 1. Place-dependent consonant-to-vowel F2 locus transition (scaled cleanly on fast morae):
+            let locus_decay = (-u / (1.75 * v_sc)).exp() * amount;
             let locus_kind = if e.pal || matches!(e.c, C::Sh | C::Ch | C::J | C::Y) {
                 2 // high palatal locus
             } else if matches!(e.c, C::P | C::B | C::M | C::W | C::F) {
@@ -2299,6 +2320,58 @@ mod tests {
     }
 
 }
+
+#[cfg(test)]
+    #[test]
+    fn fast_manzai_hayakuchi_never_slows_tempo_keeps_palatal_wtw_and_crisp_sokuon() {
+        let line = "ちょっとまって、さっききゃっしゅぎゃくそうしてしゃべっとんねん！";
+        let dir = std::env::temp_dir().join(format!("solo-hayakuchi-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (who, seat) in [("Mac", Seat::Mac), ("PC", Seat::Pc)] {
+            let sc_100 = score(line, seat, 1.0).unwrap();
+            let sc_145 = score(line, seat, 1.45).unwrap();
+            let sc_165 = score(line, seat, 1.65).unwrap();
+            assert!(
+                (sc_145.f0_fr.len() as f64) <= (sc_100.f0_fr.len() as f64) * 0.74,
+                "{who}: 1.45x must actually compress duration without floor inflation ({} vs {})",
+                sc_145.f0_fr.len(),
+                sc_100.f0_fr.len()
+            );
+            assert!(sc_165.f0_fr.len() < sc_145.f0_fr.len());
+
+            // Palatal morae at 1.55x must still receive WTW vowel transfer (not zeroed by fixed 25ms lag)
+            let sc_fast = score(line, seat, 1.55).unwrap();
+            let raw_rows = rows_with_amount(&sc_fast, seat, 1.0, 1.0, 0.0).unwrap();
+            let wtw_rows = rows(&sc_fast, seat, 1.0, 1.0).unwrap();
+            let mut pal_touched = 0usize;
+            for ev in sc_fast.events.iter().filter(|e| e.pal && !e.devoiced && e.v.is_some()) {
+                let a = (ev.c_end * 100.0).round() as usize;
+                let b = (ev.e * 100.0).round() as usize;
+                if (a..b.min(wtw_rows.len())).any(|k| raw_rows[k][4..21] != wtw_rows[k][4..21]) {
+                    pal_touched += 1;
+                }
+            }
+            assert!(pal_touched >= 2, "{who}: palatal fast morae lost WTW vowel targets (touched={pal_touched})");
+
+            // End-to-end Summit synthesis at 1.55x must keep crisp sokuon `っ` silence gap
+            let opts = crate::kuda::default_speaker_options(who);
+            let vo = Some(VoiceOverride { rate: 1.55, hz_scale: 1.0, breath_scale: 1.0 });
+            let u = duo(who, line, vo, &dir, &opts).unwrap();
+            let q_ev = sc_fast.events.iter().find(|e| e.kind == Q).unwrap();
+            let qs = ((q_ev.a + 0.008) * 24000.0).round() as usize;
+            let qe = ((q_ev.e - 0.004) * 24000.0).round() as usize;
+            if qe > qs + 120 && qe <= u.pcm.len() {
+                let q_rms = (u.pcm[qs..qe].iter().map(|&x| (x as f64).powi(2)).sum::<f64>() / (qe - qs) as f64).sqrt();
+                let all_rms = (u.pcm.iter().map(|&x| (x as f64).powi(2)).sum::<f64>() / u.pcm.len() as f64).sqrt();
+                assert!(
+                    q_rms < all_rms * 0.35,
+                    "{who}: fast sokuon closure bled voicing/smear (q_rms={q_rms:.1} vs all_rms={all_rms:.1})"
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
 
 #[cfg(test)]
 mod wtw_tests {

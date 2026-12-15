@@ -101,6 +101,8 @@ def _coop_summary(work: Path) -> dict:
             "add": [sanitize_text(str(x))[:100] for x in (t.get("add") or [])[:1]],
         })
     return {
+        "coop_on": not (work / "coop.off").exists(),
+        "coop_only": (work / "coop.only").exists(),
         "n": st.get("n"),
         "phase": st.get("phase"),
         "theme": sanitize_text(str(p.get("theme") or "")),
@@ -167,9 +169,20 @@ def build_snapshot(work: Path, logs_dir: Path, repo_dir: Path | None = None) -> 
             "ideas_tail": (mem.get("ideas") or [])[-5:],
             "failures_tail": (mem.get("failures") or [])[-5:],
         }
+    deployed_sha = ""
+    if repo_dir:
+        dep_file = repo_dir / "mini_bunshinkyoku" / "target" / "release" / ".deployed_sha"
+        if dep_file.is_file():
+            try:
+                deployed_sha = dep_file.read_text(encoding="utf-8", errors="replace").strip()[:12]
+            except OSError:
+                pass
+    sync_status = _read_json(work / "auto_sync_status.json")
     return {
         "updated_at_jst": now_str,
         "git_head": head_sha,
+        "deployed_sha": deployed_sha,
+        "auto_sync_status": sync_status if isinstance(sync_status, dict) else None,
         "processes": _process_summary(),
         "coop": _coop_summary(work),
         "coop_memory": mem_summary,
@@ -215,7 +228,7 @@ def _self_test() -> int:
     assert "secret123" not in s and "__NBK_" not in s and "gho_" not in s and "MYSECRET" not in s, s
     with tempfile.TemporaryDirectory() as td:
         snap = build_snapshot(Path(td), Path(td))
-        assert "updated_at_jst" in snap and "coop" in snap
+        assert "updated_at_jst" in snap and "coop" in snap and "deployed_sha" in snap
     print("publish_live_gist self-test OK")
     return 0
 
@@ -234,17 +247,26 @@ def main() -> int:
     if args.self_test:
         return _self_test()
 
-    ts_file = args.work / "live_gist_last.ts"
-    if not args.force and not args.dry_run and args.min_interval_sec > 0 and ts_file.is_file():
-        age = time.time() - ts_file.stat().st_mtime
-        if age < args.min_interval_sec:
-            return 0
-
+    ap_tmp = Path(os.environ.get("NICE_BOAT_TMP_SNAPSHOT", "/tmp/nice_boat_live_snapshot.json"))
     snap = build_snapshot(args.work, args.logs, args.repo)
     text = json.dumps(snap, ensure_ascii=False, indent=2) + "\n"
+    if not args.dry_run:
+        try:
+            tmp_fp = ap_tmp.with_name(f".{ap_tmp.name}.{os.getpid()}.tmp")
+            tmp_fp.write_text(text, encoding="utf-8")
+            os.chmod(tmp_fp, 0o644)
+            os.replace(tmp_fp, ap_tmp)
+        except OSError:
+            pass
     if args.dry_run:
         print(text[:2000])
         return 0
+
+    ts_file = args.work / "live_gist_last.ts"
+    if not args.force and args.min_interval_sec > 0 and ts_file.is_file():
+        age = time.time() - ts_file.stat().st_mtime
+        if age < args.min_interval_sec:
+            return 0
 
     url = publish_gist(args.work, text)
     ts_file.write_text(str(int(time.time())) + "\n", encoding="utf-8")
