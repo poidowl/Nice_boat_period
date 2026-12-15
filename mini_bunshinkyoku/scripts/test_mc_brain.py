@@ -22,6 +22,23 @@ class FakeGate:
 
 
 class TestMcBrain(unittest.TestCase):
+    def test_persona_core_is_calm_alluring_and_keeps_the_hard_rules(self):
+        base = mb.MC_SYSTEM_BASE
+        for word in ("ぬくみの芯", "低め", "余白", "妖艶", "毒", "「！」は使っても1文に1つまで"):
+            self.assertIn(word, base)
+        # The hard rules stay as they were.
+        for word in ("絶対ルール", "55文字以内", "IPアドレス", "変数名", "噛み砕いて"):
+            self.assertIn(word, base)
+        self.assertLess(base.index("ぬくみの芯"), base.index("絶対ルール"))
+        self.assertNotIn("lively", mb.MC_SYSTEM_EN)
+        self.assertIn("at most one exclamation", mb.MC_SYSTEM_EN)
+
+    def test_exclamations_are_calmed_to_at_most_one(self):
+        self.assertEqual(mb.calm_exclaims("ほんまに！！"), "ほんまに！")
+        self.assertEqual(mb.calm_exclaims("Mac！また！やりよった！"), "Mac、また、やりよった！")
+        self.assertEqual(mb.calm_exclaims("ふふ、また懲りへんのね。"), "ふふ、また懲りへんのね。")
+        self.assertEqual(mb.clean_mc_line("司会：PCがまた燃えとる！！！見てや！！"), "PCがまた燃えとる、見てや！")
+
     def test_clean_mc_line_strips_prefixes_quotes_and_emojis(self):
         self.assertEqual(mb.clean_mc_line("司会：「あんたらラーメン屋やのにピアノ降らせすぎやで！」"), "あんたらラーメン屋やのにピアノ降らせすぎやで！")
         self.assertEqual(mb.clean_mc_line("ぬくみ: ほな次いこか😂"), "ほな次いこか")

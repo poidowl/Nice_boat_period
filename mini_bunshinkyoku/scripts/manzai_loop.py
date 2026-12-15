@@ -248,8 +248,9 @@ def ja_system_for(k: str, beep: str | None = None, beat_hint: str = "") -> str:
     """グァンに渡す関西弁訳の system。ピー音の言葉を使わせる指示もここに足す（英語の生成文には入れない）。"""
     if k == "mc":
         return (
-            "Translate ONE short English line into lively, natural Osaka-ben Japanese for the live-stream MC 'Nukumi' "
-            "(1 sentence, under 55 chars, polite-casual Kansai host tone like 〜しましたで！ / 〜ですわ！). "
+            "Translate ONE short English line into natural Osaka-ben Japanese for the live-stream MC 'Nukumi' "
+            "(1 sentence, under 55 chars; a composed, low-voiced, quietly alluring Kansai woman host: short, unhurried, "
+            "ending mostly with 。 or …, at most one ！, e.g. 〜しはったわ。 / 〜やねぇ…). "
             "Output ONLY the Japanese sentence. No quotes, no speaker name, no markdown, no English except PC/Mac/Python."
         )
     sys_p = JA_SYSTEM.format(name=SPEAKER[k], pronoun=mc.PRONOUN[k], other=mc.PRONOUN[OTHER[k]])
