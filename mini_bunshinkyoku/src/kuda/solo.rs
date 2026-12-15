@@ -406,8 +406,12 @@ fn score(text: &str, seat: Seat, speed: f64) -> Option<Score> {
             let nv0 = dur(scaled_nv);
             let tot = nc0 + nv0;
             let min_c = match m.c {
-                C::S | C::Sh | C::Ch | C::Ts | C::M | C::N => 3,
-                C::K | C::T | C::P | C::G | C::B | C::D | C::H | C::F | C::J | C::Z => 3,
+                C::Ch | C::Ts | C::S | C::Sh | C::J | C::Z => 5,
+                C::M | C::N => 5,
+                C::H | C::F => 4,
+                C::K | C::T | C::P | C::G | C::B | C::D => 4,
+                C::Y | C::W => 4,
+                C::R => 3,
                 _ => 2,
             };
             if devoiced {
@@ -415,24 +419,26 @@ fn score(text: &str, seat: Seat, speed: f64) -> Option<Score> {
             } else if speed > 1.04 {
                 let fast_p = ((speed - 1.02) / 0.28).clamp(0.0, 1.0);
                 let opt_c = match m.c {
-                    C::S | C::Sh | C::Ch | C::Ts => (6.5 - 2.2 * fast_p).round() as usize,
-                    C::J | C::Z => (5.6 - 2.0 * fast_p).round() as usize,
-                    C::M | C::N => (4.4 - 1.0 * fast_p).round() as usize,
-                    C::K | C::T | C::P | C::H | C::F => (4.8 - 1.4 * fast_p).round() as usize,
-                    C::B | C::D | C::G => (4.2 - 1.2 * fast_p).round() as usize,
+                    C::S | C::Sh | C::Ch | C::Ts => (7.2 - 1.8 * fast_p).round() as usize,
+                    C::J | C::Z => (6.4 - 1.4 * fast_p).round() as usize,
+                    C::M | C::N => (5.5 - 0.5 * fast_p).round() as usize,
+                    C::K | C::T | C::P | C::H | C::F => (5.3 - 1.1 * fast_p).round() as usize,
+                    C::B | C::D | C::G => (4.7 - 0.7 * fast_p).round() as usize,
+                    C::Y | C::W => 4,
+                    C::R => 3,
                     _ => 2,
                 }
                 .max(min_c);
                 if nc0 > opt_c {
                     (opt_c, tot - opt_c)
-                } else if nc0 < min_c && nv0 > 3 {
-                    let shift = (min_c - nc0).min(nv0 - 3);
+                } else if nc0 < min_c && nv0 > 5 {
+                    let shift = (min_c - nc0).min(nv0 - 5);
                     (nc0 + shift, tot - (nc0 + shift))
                 } else {
                     (nc0, nv0)
                 }
-            } else if nc0 < min_c && nv0 > 3 {
-                let shift = (min_c - nc0).min(nv0 - 3);
+            } else if nc0 < min_c && nv0 > 5 {
+                let shift = (min_c - nc0).min(nv0 - 5);
                 (nc0 + shift, tot - (nc0 + shift))
             } else {
                 (nc0, nv0)

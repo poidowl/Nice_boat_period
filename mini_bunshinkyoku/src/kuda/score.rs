@@ -1965,7 +1965,10 @@ fn build_score_from_events_inner(
             } else {
                 1.0
             };
-            vo_tr[t] = (if clear_artic || manzai_artic { 0.86 } else { 0.84 }) * n_dip;
+            vo_tr[t] = (if manzai_artic { 0.92 } else if clear_artic { 0.86 } else { 0.84 }) * n_dip;
+            if manzai_artic {
+                p_lung_tr[t] *= 1.18;
+            }
             voiced_bool[t] = true;
             if pre_oral_stop && u_n > 0.70 {
                 let v_close = 0.5 + 0.5 * (PI * ((u_n - 0.70) / 0.30).min(1.0)).cos();
@@ -2015,11 +2018,21 @@ fn build_score_from_events_inner(
             }
 
             if pl_val == Place::Glot {
-                vo_tr[t] = if u > 0.78 { (u - 0.78) / 0.22 } else { 0.0 };
+                vo_tr[t] = if manzai_artic {
+                    if u > 0.68 { 0.45 * (u - 0.68) / 0.32 } else { 0.0 }
+                } else if u > 0.78 {
+                    (u - 0.78) / 0.22
+                } else {
+                    0.0
+                };
                 rd_tr[t] = 2.35;
-                let hf = 0.90 * (PI * u.min(1.0)).sin().powf(1.55);
+                let hf = (if manzai_artic { 1.14 } else { 0.90 })
+                    * (PI * u.min(1.0)).sin().powf(if manzai_artic { 1.30 } else { 1.55 });
                 fric_tr[t] = hf;
                 glot_fric_tr[t] = hf;
+                if manzai_artic {
+                    broad_fric_tr[t] = 0.24 * hf;
+                }
                 fric_j_tr[t] = 2;
             } else if ev.c == Consonant::H && pl_val == Place::Pal {
                 vo_tr[t] = if u > 0.72 {
@@ -2028,13 +2041,14 @@ fn build_score_from_events_inner(
                     0.0
                 };
                 let pal_li = Place::Pal.cons_loc_index().unwrap();
-                cons_amt[pal_li][t] = 0.36 * (PI * u.min(1.0)).sin();
-                cons_min_a[pal_li][t] = 0.50;
-                let hf = 0.56 * (PI * u.min(1.0)).sin().powf(1.85);
+                cons_amt[pal_li][t] = (if manzai_artic { 0.24 } else { 0.36 }) * (PI * u.min(1.0)).sin();
+                cons_min_a[pal_li][t] = if manzai_artic { 0.62 } else { 0.50 };
+                let hf = (if manzai_artic { 0.74 } else { 0.56 })
+                    * (PI * u.min(1.0)).sin().powf(if manzai_artic { 1.45 } else { 1.85 });
                 fric_tr[t] = hf;
-                sib_pal_fric_tr[t] = hf * 0.45;
-                glot_fric_tr[t] = hf * 0.65;
-                sib_pal_cav_tr[t] = 0.45;
+                sib_pal_fric_tr[t] = hf * if manzai_artic { 0.32 } else { 0.45 };
+                glot_fric_tr[t] = hf * if manzai_artic { 0.72 } else { 0.65 };
+                sib_pal_cav_tr[t] = if manzai_artic { 0.35 } else { 0.45 };
                 fric_j_tr[t] = CONS_LOC[pal_li].inj;
             } else if mn == Some(Manner::Stop) {
                 let li = pl_val.cons_loc_index().unwrap();
@@ -2071,7 +2085,7 @@ fn build_score_from_events_inner(
                     } else if clear_artic {
                         0.52 - 0.18 * close_ramp
                     } else if manzai_artic {
-                        0.54
+                        0.72
                     } else {
                         0.32
                     };
@@ -2087,7 +2101,7 @@ fn build_score_from_events_inner(
                             0.012
                         }
                     } else if manzai_artic {
-                        0.003
+                        if is_vl { 0.003 } else if is_vel { 0.028 } else { 0.012 }
                     } else {
                         0.005
                     };
@@ -2146,7 +2160,7 @@ fn build_score_from_events_inner(
                     };
                     let b_env = (PI * (rel * if clear_artic && is_vel { 1.02 } else { 1.18 }).min(1.0)).sin();
                     if pl_val == Place::Lab {
-                        lip_part_tr[t] = (rel * 1.18).min(0.70);
+                        lip_part_tr[t] = if manzai_artic { 0.0 } else { (rel * 1.18).min(0.70) };
                         lab_pop_tr[t] = (if clear_artic {
                             if is_vl {
                                 if after_gem_q { 0.44 } else { 0.32 }
@@ -2177,11 +2191,11 @@ fn build_score_from_events_inner(
                                 0.70
                             }
                         } else if pl_val == Place::Alv {
-                            if clear_artic { 0.32 } else { 0.86 }
+                            if clear_artic { 0.32 } else if manzai_artic { 0.44 } else { 0.86 }
                         } else if clear_artic {
                             0.30
                         } else if manzai_artic {
-                            0.84
+                            0.32
                         } else {
                             0.56
                         };
@@ -2297,11 +2311,15 @@ fn build_score_from_events_inner(
                     };
                     let fric_arch = (PI * (0.10 + 0.82 * fu).min(1.0)).sin();
                     vo_tr[t] = if is_vl {
-                        if clear_artic && !ev.is_phrase_start && u < 0.18 {
+                        if ev.c == Consonant::F && manzai_artic && u > 0.78 {
+                            0.28 * (u - 0.78) / 0.22
+                        } else if clear_artic && !manzai_artic && !ev.is_phrase_start && u < 0.18 {
                             0.40 * (1.0 - u / 0.18)
                         } else {
                             0.0
                         }
+                    } else if manzai_artic {
+                        0.58 - 0.08 * fric_arch
                     } else if clear_artic {
                         0.54 - 0.18 * fric_arch
                     } else {
@@ -2334,22 +2352,29 @@ fn build_score_from_events_inner(
                         0.96
                     };
                     cons_min_a[li][t] = if ev.c == Consonant::F {
-                        0.16
+                        if manzai_artic { 0.22 } else { 0.16 }
+                    } else if manzai_artic {
+                        if is_vl { 0.095 } else { 0.080 }
                     } else if clear_artic && !is_vl {
                         0.085
                     } else {
                         0.08
                     };
                     let fv = (if is_vl {
-                        if ev.c == Consonant::F { if manzai_artic { 1.15 } else { 0.70 } } else { 1.00 }
+                        if ev.c == Consonant::F { if manzai_artic { 0.80 } else { 0.70 } } else { 1.00 }
+                    } else if manzai_artic {
+                        0.96
                     } else {
                         1.24
                     }) * env_f;
                     fric_tr[t] = fv;
                     if ev.c == Consonant::F {
-                        lip_part_tr[t] = 0.45;
-                        lab_pop_tr[t] = 0.18 * env_f;
+                        lip_part_tr[t] = if manzai_artic { 0.0 } else { 0.45 };
+                        lab_pop_tr[t] = if manzai_artic { 0.0 } else { 0.18 * env_f };
                         broad_fric_tr[t] = fv;
+                        if manzai_artic {
+                            glot_fric_tr[t] = 0.48 * env_f;
+                        }
                     } else if is_alv_sib {
                         sib_alv_fric_tr[t] = fv;
                     } else if is_pal_sib {
@@ -2460,9 +2485,10 @@ fn build_score_from_events_inner(
                         };
                     }
                 } else if manzai_artic {
-                    vel_tr[t] = 2.35;
-                    cons_amt[li][t] = if u > 0.80 { 1.0 - 0.65 * ((u - 0.80) / 0.20) } else { 1.0 };
-                    cons_min_a[li][t] = 0.004;
+                    vel_tr[t] = 2.45;
+                    cons_amt[li][t] = 1.0;
+                    cons_min_a[li][t] = 0.003;
+                    stop_tr[t] = 0.22;
                 } else {
                     vel_tr[t] = if clear_artic { 0.85 + 0.70 * bell } else { 1.85 };
                     cons_amt[li][t] = if clear_artic {
@@ -2586,10 +2612,10 @@ fn build_score_from_events_inner(
                     0.0
                 };
                 let in_vot_asp = vot_hold_sec > 0.0 && (sec - ev.c_end) < vot_hold_sec;
-                let bare_u = if bare_start { ((sec - ev.a) / 0.044).clamp(0.0, 1.0) } else { 1.0 };
+                let bare_u = if bare_start { ((sec - ev.a) / 0.016).clamp(0.0, 1.0) } else { 1.0 };
                 let soft_on = if bare_start {
                     if manzai_artic {
-                        0.12 + 0.88 * (0.5 - 0.5 * (PI * bare_u).cos())
+                        0.08 + 0.92 * (0.5 - 0.5 * (PI * bare_u).cos())
                     } else if clear_artic {
                         0.20 + 0.80 * (0.5 * PI * ((sec - ev.a) / 0.052).min(1.0)).sin()
                     } else {
@@ -2602,7 +2628,7 @@ fn build_score_from_events_inner(
                     0.0
                 } else if bare_start {
                     if manzai_artic {
-                        0.08 + 0.92 * (0.5 - 0.5 * (PI * bare_u).cos())
+                        0.06 + 0.94 * (0.5 - 0.5 * (PI * bare_u).cos())
                     } else if clear_artic {
                         (0.25 + 0.75 * ((sec - ev.a) / 0.046)).min(1.0)
                     } else {
@@ -2829,14 +2855,19 @@ fn build_score_from_events_inner(
             };
             crit_damp2(&cons_amt[li], fpz, tau, lead)
         } else {
-            smooth1(&cons_amt[li], 10.0)
+            smooth1(&cons_amt[li], if manzai_artic { 5.5 } else { 10.0 })
         };
 
         let loc = CONS_LOC[li];
-        let loc_c = loc.c + (extra_epi as f64);
+        let loc_c = if manzai_artic && li == 6 {
+            (VEL_J + 2 + extra_epi) as f64 + 0.4
+        } else {
+            loc.c + (extra_epi as f64)
+        };
+        let loc_w = if manzai_artic && li == 6 { 1.15 } else { loc.w };
         let mut g_tab = [0.0_f64; MAX_M];
         for j in (5 + extra_epi)..m_cur {
-            let d = (j as f64 - loc_c) / loc.w;
+            let d = (j as f64 - loc_c) / loc_w;
             g_tab[j] = (-0.5 * d * d).exp();
         }
         for t in 0..n {
@@ -2863,15 +2894,21 @@ fn build_score_from_events_inner(
                 min_track[t]
             };
             let full_lip_seal = homorganic_lab && li == 0 && target_min <= 0.06;
+            let vel_j_cur = VEL_J + extra_epi;
             for j in (5 + extra_epi)..m_cur {
+                if manzai_artic && (vel_tr[t] > 0.12 || li == 6) && j <= vel_j_cur {
+                    continue;
+                }
                 let mut g = g_tab[j];
                 if full_lip_seal && j >= m_cur - 2 {
                     g = g.max(if j == m_cur - 1 { 0.90 } else { 0.96 });
                 }
-                let seal_boost = if manzai_artic && target_min <= 0.025 { 1.22 } else { 1.0 };
+                let is_voiced_vel = manzai_artic && (li == 3 || li == 4 || li == 5) && voiced_bool[t];
+                let eff_min = if is_voiced_vel { target_min.max(0.028) } else { target_min };
+                let seal_boost = if manzai_artic && !is_voiced_vel && eff_min <= 0.025 { 1.22 } else { 1.0 };
                 let w = (seal_boost * a * g).min(1.0);
                 if w > 0.001 {
-                    a_tr[t][j] = a_tr[t][j] * (1.0 - w) + target_min * w;
+                    a_tr[t][j] = a_tr[t][j] * (1.0 - w) + eff_min * w;
                 }
             }
         }
@@ -2883,6 +2920,8 @@ fn build_score_from_events_inner(
 
     let vel_sm = if clear_artic {
         smooth1(&smooth1(&vel_tr, 24.0), 16.0)
+    } else if manzai_artic {
+        smooth1(&vel_tr, 8.0)
     } else {
         smooth1(&vel_tr, 16.0)
     };

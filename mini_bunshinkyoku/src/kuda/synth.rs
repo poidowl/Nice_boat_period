@@ -714,14 +714,35 @@ pub fn render_duo_waveguide(
     rate: f64,
     seed: i64,
 ) -> Option<Vec<f32>> {
+    render_duo_waveguide_role(events, summit_rows, target_n_24k, if is_pc { 1 } else { 0 }, rate, seed)
+}
+
+pub fn render_mc_waveguide(
+    events: &[MoraEvent],
+    summit_rows: &[[u8; 52]],
+    target_n_24k: usize,
+) -> Option<Vec<f32>> {
+    render_duo_waveguide_role(events, summit_rows, target_n_24k, 2, 1.0, 2026)
+}
+
+fn render_duo_waveguide_role(
+    events: &[MoraEvent],
+    summit_rows: &[[u8; 52]],
+    target_n_24k: usize,
+    role_id: u8,
+    rate: f64,
+    seed: i64,
+) -> Option<Vec<f32>> {
+    let is_pc = role_id == 1;
+    let is_mc = role_id == 2;
     if events.is_empty() || summit_rows.is_empty() || target_n_24k == 0 {
         return None;
     }
     let rows_len = summit_rows.len();
     let total_t = (rows_len as f64) * 0.01;
     let n_200 = rows_len * 2;
-    let default_hz = if is_pc { 164.0 } else { 246.0 };
-    let shift_mult = 2.0_f64.powf((if is_pc { 0.25 } else { 0.20 }) / 12.0);
+    let default_hz = if is_pc { 164.0 } else if is_mc { 236.0 } else { 246.0 };
+    let shift_mult = if is_mc { 0.82 } else { 2.0_f64.powf((if is_pc { 0.25 } else { 0.20 }) / 12.0) };
 
     // Extract 100 Hz Yasukiyo Keihan F0 from `summit_rows` and interpolate smoothly across unvoiced gaps
     let raw_100: Vec<f64> = summit_rows
@@ -773,7 +794,35 @@ pub fn render_duo_waveguide(
         manzai_artic: Some(true),
         ..Default::default()
     };
-    if is_pc {
+    if is_mc {
+        // MC (着替えぬくみ / 司会): 232-240 Hz warm broadcast announcer tract (`tract_scale = 0.94`)
+        k_opts.tract_scale = Some(0.94);
+        k_opts.smile = Some(0.52);
+        k_opts.epi_len = Some(5);
+        k_opts.epi_area = Some(0.31);
+        k_opts.phar_open = Some(1.24);
+        k_opts.mp_len = Some(4);
+        k_opts.wall_loss = Some(0.9988);
+        k_opts.cheek_loss = Some(0.9982);
+        k_opts.epi_loss = Some(0.9988);
+        k_opts.flesh_yield = Some(0.05);
+        k_opts.neck_rad = Some(0.045);
+        k_opts.rg_closed = Some(0.940);
+        k_opts.rg_open_drop = Some(0.136);
+        k_opts.rd_base = Some(1.30);
+        k_opts.rd_tail = Some(1.94);
+        k_opts.oq_floor = Some(0.63);
+        k_opts.closure_sharpness = Some(1.45);
+        k_opts.return_time_scale = Some(0.84);
+        k_opts.chink_scale = Some(0.42);
+        k_opts.asp = Some(0.020);
+        k_opts.asp_mid = Some(0.075);
+        k_opts.jitter_scale = Some(0.30);
+        k_opts.epi_sway = Some(0.028);
+        k_opts.accent_lung = Some(0.075);
+        k_opts.chest_body = Some(0.65);
+        k_opts.visc_alpha = Some(0.72);
+    } else if is_pc {
         // PC (ロボアンカ): 162-164 Hz baritone + 0.87x tract_scale (~14.1 cm vocal tract) + rich chest resonance
         k_opts.tract_scale = Some(0.87);
         k_opts.smile = Some(0.42);
