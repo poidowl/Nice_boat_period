@@ -447,6 +447,8 @@ fn render_mc(rows: &[Frame], n: usize) -> Vec<f32> {
 
 fn render_motion<const SOFT: bool>(rows: &[Frame], n: usize, trim: bool, depth: f64) -> Vec<f32> {
     // Minimum phase via the real cepstrum; phase residuals share a single cycle clock.
+    // Only the MC calls this with phase motion enabled. The duo and /pi:/ stay dry.
+    let pulse = !SOFT && depth > 0. && std::env::var("KOE_MC_PULSE").as_deref() != Ok("0");
     let mut rng = Rng::new(144);
     let mut y = vec![0f32; n];
     let eg: [f64; 257] = std::array::from_fn(|j| erb(j as f64 * 24000. / 512., 28, 10800.));
@@ -591,6 +593,24 @@ fn render_motion<const SOFT: bool>(rows: &[Frame], n: usize, trim: bool, depth: 
                         0.
                     };
                     tone[j] += a * (phase + d).cos()
+                }
+            }
+        }
+        // Here y still holds only the 12-band air. Tie its power to the
+        // oscillator clock, easing in/out and preserving energy per voiced run.
+        if pulse {
+            let air = &mut y[start * H..start * H + len];
+            let (mut before, mut after) = (0., 0.);
+            for (j, sample) in air.iter_mut().enumerate() {
+                let ramp = (j.min(len - 1 - j) as f64 / 156.).min(1.);
+                before += (*sample as f64).powi(2);
+                *sample *= (1. + 0.85 * ramp * clocks[j].cos()).sqrt() as f32;
+                after += (*sample as f64).powi(2);
+            }
+            if after > 0. {
+                let scale = (before / after).sqrt() as f32;
+                for sample in air {
+                    *sample *= scale;
                 }
             }
         }
