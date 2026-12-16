@@ -150,7 +150,7 @@ fn target(v: &str) -> [f64; 4] {
         "e" => [625., 2430., 3400., -1.],
         "o" => [530., 980., 3120., -1.],
         "n" => [285., 1090., 2340., -6.],
-        "b" => [245., 910., 2280., -6.5],
+        "b" => [240., 975., 2280., -10.],
         "y" => [320., 2900., 3750., -3.],
         "w" => [360., 830., 2660., -3.],
         _ => [405., 1520., 3000., -3.],
@@ -351,15 +351,7 @@ fn articulation(c: C, dt: f64, duration: f64, f2: f64) -> (f64, f64, f64) {
     let locus = match c {
         C::M | C::B | C::P => 850.,
         C::N | C::D | C::T | C::R => 1830.,
-        C::K | C::G => {
-            if f2 < 1150. {
-                1180.
-            } else if f2 > 2100. {
-                (f2 + 260.).min(2850.)
-            } else {
-                f2 + 280.
-            }
-        }
+        C::K | C::G => (f2 + 380.).min(2700.),
         _ => return (f2, 0., 0.),
     };
     // Approach the constriction then release into the vowel.
@@ -495,8 +487,6 @@ fn resolve(sc: &Score, n: usize, zone: usize) -> Option<Vec<Frame>> {
     let mut phrase_start = 0.;
     let mut air = vec![[-95.; 12]; count];
     let mut vo = vec![0.; count];
-    let mut nasal_kind = vec![0u8; count];
-    let mut vstop_mask = vec![false; count];
     for e in &sc.events {
         if matches!(e.kind, MoraKind::Pau | MoraKind::Q) {
             continue;
@@ -523,7 +513,6 @@ fn resolve(sc: &Score, n: usize, zone: usize) -> Option<Vec<Frame>> {
             vo[i] = sample(&sc.vo_sm, i);
             form[i] = target(v);
             if e.kind == MoraKind::N {
-                nasal_kind[i] = 2;
                 let phase = (t - e.a) / (e.e - e.a);
                 form[i][1] = nasal_f2(e.n_place, phase);
             }
@@ -534,96 +523,37 @@ fn resolve(sc: &Score, n: usize, zone: usize) -> Option<Vec<Frame>> {
             if cons {
                 motion[i] = 1.;
                 match e.c {
-                    C::M => {
-                        form[i] = [280., 720., 2180., -1.4];
-                        nasal_kind[i] = 1;
-                    }
-                    C::N => {
-                        form[i] = [292., 1840., 2740., -1.5];
-                        nasal_kind[i] = 2;
-                    }
-                    C::B => {
-                        form[i] = [235., 900., 2260., -7.2];
-                        vstop_mask[i] = true;
-                    }
-                    C::D => {
-                        form[i] = [240., 1820., 2740., -6.8];
-                        vstop_mask[i] = true;
-                    }
-                    C::Z => form[i] = [332., 1800., 2760., -3.0],
-                    C::J => form[i] = [328., 2420., 3060., -3.0],
-                    C::G => {
-                        vstop_mask[i] = true;
-                        form[i] = match v {
-                            "i" | "e" => [248., 2360., 2900., -6.2],
-                            "a" => [252., 1660., 2320., -6.2],
-                            _ => [240., 1220., 2260., -6.8],
-                        };
-                    }
-                    C::P => form[i] = [255., 850., 2240., -3.5],
-                    C::T => form[i] = [270., 1840., 2780., -3.5],
-                    C::K => {
-                        form[i] = match v {
-                            "i" | "e" => [270., 2620., 3020., -3.5],
-                            "a" => [280., 1740., 2280., -3.5],
-                            _ => [270., 1220., 2240., -3.5],
-                        }
-                    }
-                    C::S | C::Ts => form[i] = [325., 1800., 2800., -3.0],
-                    C::Sh | C::Ch => form[i] = [322., 2440., 3120., -3.0],
+                    C::N | C::M => form[i] = target("n"),
+                    C::G | C::D | C::B | C::J | C::Z => form[i] = target("b"),
                     C::Y => form[i] = target("y"),
                     C::W => form[i] = target("w"),
                     C::R => {
-                        form[i] = [395., 1780., 2580., -2.4];
-                        vo[i] *= 0.74
+                        form[i] = [440., 1750., 2550., -6.];
+                        vo[i] *= 0.44
                     }
                     _ => {}
                 }
                 let center = match e.c {
-                    C::S => 5350.,
-                    C::Sh => 3420.,
-                    C::Ch => 3380.,
-                    C::Ts => 5050.,
-                    C::J => 3250.,
-                    C::Z => 4950.,
-                    C::H => match v {
-                        "i" => 2900.,
-                        "e" => 2280.,
-                        "a" => 1580.,
-                        "o" => 1100.,
-                        _ => 1400.,
-                    },
-                    C::F => 1550.,
-                    C::K => match v {
-                        "i" => 2920.,
-                        "e" => 2460.,
-                        "a" => 1820.,
-                        "u" => 1500.,
-                        _ => 1320.,
-                    },
-                    C::G => match v {
-                        "i" | "e" => 2420.,
-                        "a" => 1660.,
-                        _ => 1240.,
-                    },
-                    C::T => {
-                        if v == "i" {
-                            3950.
-                        } else if v == "o" || v == "u" {
-                            3550.
+                    C::S => 7900.,
+                    C::Sh => 5100.,
+                    C::Ch => 5050.,
+                    C::Ts => 7300.,
+                    C::J => 4850.,
+                    C::Z => 6500.,
+                    C::H => 2400.,
+                    C::F => 1800.,
+                    C::K => {
+                        if matches!(v, "a" | "i" | "e") {
+                            3050.
                         } else {
-                            3750.
+                            1850.
                         }
                     }
-                    C::D => {
-                        if v == "o" || v == "u" {
-                            2850.
-                        } else {
-                            3150.
-                        }
-                    }
-                    C::B => 900.,
-                    C::P => 980.,
+                    C::G => 2380.,
+                    C::T => 5450.,
+                    C::D => 3700.,
+                    C::B => 1100.,
+                    C::P => 1300.,
                     _ => 0.,
                 };
                 if center > 0. {
@@ -635,33 +565,16 @@ fn resolve(sc: &Score, n: usize, zone: usize) -> Option<Vec<Frame>> {
                         } else {
                             0.65 * (PI * (t - e.a) / (b - e.a)).sin()
                         });
-                    let width = if matches!(e.c, C::S | C::Ts | C::Z) {
-                        0.38
-                    } else if matches!(e.c, C::Sh | C::Ch | C::J) {
-                        0.46
-                    } else if matches!(e.c, C::K | C::G) {
-                        0.44
-                    } else if matches!(e.c, C::P | C::B) {
-                        0.62
+                    let width = if matches!(e.c, C::S | C::Sh | C::Ch | C::Ts | C::J | C::Z) {
+                        0.5
                     } else {
-                        0.58
-                    };
-                    let burst_lift = match e.c {
-                        C::K | C::T => 3.8,
-                        C::P => 2.6,
-                        C::G | C::D => 2.4,
-                        C::B => 1.8,
-                        C::Ch | C::Ts => 2.8,
-                        C::S | C::Sh => 1.2,
-                        _ => 0.0,
+                        0.84
                     };
                     for j in 0..12 {
-                        let roll_hi = ((g[j] - 5750.0).max(0.0) / 330.0).min(18.0);
-                        let mut z = -44. + burst_lift + 2. * db(strength.max(0.002))
-                            - 10. * ((g[j] / center).log2() / width).powi(2)
-                            - roll_hi;
+                        let mut z = -44. + 2. * db(strength.max(0.002))
+                            - 10. * ((g[j] / center).log2() / width).powi(2);
                         if matches!(e.c, C::H | C::F) {
-                            z = z.max(-50. - 12. * (g[j] / target(v)[1]).log2().abs() - roll_hi)
+                            z = z.max(-52. - 13. * (g[j] / target(v)[1]).log2().abs())
                         }
                         air[i][j] = z;
                     }
@@ -752,12 +665,8 @@ fn resolve(sc: &Score, n: usize, zone: usize) -> Option<Vec<Frame>> {
         vel += 0.01 * (930. * (drive - pos) - 30. * vel);
         pos += 0.01 * vel;
         let m = &mut rows[i];
-        m[2] = if vo[i] <= 0.105 && plosive[i] > 0.35 {
-            40
-        } else {
-            128
-        };
-        m[3] = 16;
+        m[2] = 128;
+        m[3] = 18;
         m[32..40].copy_from_slice(&[128, 239, 36, 63, 175, 200, 15, 52]);
         if vo[i] > 0.105 {
             let wob = pos.tanh();
@@ -772,21 +681,14 @@ fn resolve(sc: &Score, n: usize, zone: usize) -> Option<Vec<Frame>> {
                 + 2. * db(vo[i])
                 + 0.9 * db(sample(&sc.p_lung_sm, i).clamp(0.19, 2.))
                 + 1.3 * wob
-                - 2.8 * (1. - edge[i]);
+                - 10. * (1. - edge[i]);
             let mut body = h.map(|z| envelope(z, form[i]));
             let base = interp(&body, erb(f, 28, 10800.));
             let opened = 0.68 * bell(a, 935., 150.) * bell(b, 1640., 330.);
             for j in 0..28 {
                 let mut z = body[j] - base;
-                if vstop_mask[i] {
-                    z -= 16.5 * ((h[j] - 350.) / 240.).clamp(0., 1.);
-                } else if nasal_kind[i] > 0 {
-                    let zero_hz = if nasal_kind[i] == 1 { 880. } else { 1620. };
-                    z += 4.2 * bell(h[j], 270., 95.)
-                        - 12.5 * bell(h[j], zero_hz, 230.)
-                        - 9.0 * ((h[j] - 480.) / 360.).clamp(0., 1.);
-                } else if a < 320. {
-                    z -= 10. * ((h[j] - 420.) / 320.).clamp(0., 1.);
+                if a < 320. {
+                    z -= 12. * ((h[j] - 420.) / 320.).clamp(0., 1.)
                 }
                 body[j] = (if h[j] < 280. { 0. } else { z.max(-63.) }) * (1. - opened)
                     + opened * OPEN[j]
@@ -880,8 +782,8 @@ fn resolve(sc: &Score, n: usize, zone: usize) -> Option<Vec<Frame>> {
             let cue = release_db[i] * ((d + 80.) / 20.).clamp(0., 1.);
             m[40 + j] = q(d
                 + cue
-                + plosive[i] * 3.0 * bell(g[j], form[i][1].clamp(900., 3200.), 560.)
-                - w[i] * 5.8 * ((g[j] - 2350.).max(0.) / 2500.).min(1.45));
+                + plosive[i] * 3. * bell(g[j], 3800., 2800.)
+                + w[i] * (3. + 4. * end[i]) * bell(g[j], 3400., 2200.));
         }
     }
     // Transfer relative colour across registers while keeping within-line intonation.
@@ -941,7 +843,8 @@ fn resolve(sc: &Score, n: usize, zone: usize) -> Option<Vec<Frame>> {
     Some(rows)
 }
 
-use crate::kuda::{mouth_spans, text, MoraEvent, TimedUtterance};
+
+use crate::kuda::{text, mouth_spans, MoraEvent, TimedUtterance};
 
 // Keep the host at normal speed. The same score drives audio, mask windows,
 // subtitles and mouth motion. Never guess mask offsets on a parse mismatch.

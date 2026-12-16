@@ -9,7 +9,7 @@ pub fn summit_voice(reading: &str, targets: &[&str]) -> Option<crate::kuda::Time
 }
 
 use super::{
-    energy, erb, grid, hz, interp, level, q, render, resolve, set, steady_distance, val, Control,
+    energy, erb, grid, hz, interp, level, q, render, resolve_duo_manzai, set, steady_distance, val, Control,
     Frame, H,
 };
 use crate::kuda::text::{
@@ -611,7 +611,7 @@ fn rows_with_amount(
         chink_sm: &sc.chink_sm,
         p_lung_sm: &sc.p_lung_sm,
     };
-    let mut rows = resolve(&control, None, if seat == Seat::Pc { 0 } else { 1 })?;
+    let mut rows = resolve_duo_manzai(&control, None, if seat == Seat::Pc { 0 } else { 1 })?;
     let h = grid::<28>(10800.);
     // Fast-speech-compatible duo voice settings:
     // - PC: 162 Hz / 0.93 baritone tract (denser glottal pulses + uncrushed F2 intelligibility)
@@ -1823,8 +1823,8 @@ pub fn duo_with_masks(
     if work.join("legacy_arc55.on").exists() {
         super::phrase_arcs(&mut rows, &sc.events);
     }
-    super::clear_vowels(&mut rows, &sc.events);
-    super::shared_vowel_filter(&mut rows, &sc.events);
+    super::clear_vowels_duo(&mut rows, &sc.events);
+    super::shared_vowel_filter_duo(&mut rows, &sc.events);
     // Keep each seat's KOE1 performance and clock. Roll back per seat
     // without switching the host, re-scoring, or moving mask boundaries.
     let off = if seat == Seat::Pc { "pc_summit.off" } else { "mac_summit.off" };
