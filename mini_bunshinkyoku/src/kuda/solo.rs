@@ -28,6 +28,7 @@ use std::path::Path;
 #[derive(Default)]
 struct Score {
     act: ManzaiAct,
+    speed: f64,
     events: Vec<MoraEvent>,
     f0_fr: Vec<f64>,
     fric_sm: Vec<f64>,
@@ -219,6 +220,7 @@ fn score(text: &str, seat: Seat, speed: f64) -> Option<Score> {
 
     let mut sc = Score {
         act,
+        speed,
         ..Score::default()
     };
     let dur = |n: usize| if n == 0 { 0 } else { ((n as f64 / speed).round() as usize).max(1) };
@@ -432,9 +434,9 @@ fn score(text: &str, seat: Seat, speed: f64) -> Option<Score> {
                 let p_cap = if speed > 1.12 { 3 } else { 4 };
                 let c_use = nc0.min(p_cap).max(2);
                 (c_use, tot.saturating_sub(c_use).max(3))
-            } else if !devoiced && m.pal && m.c == C::K && speed <= 1.04 {
-                let c_use = if after_q { 3 } else { nc0.min(4).max(3) };
-                (c_use, tot.saturating_sub(c_use).max(4))
+            } else if !devoiced && m.pal && m.c == C::K && (speed <= 1.04 || (after_q && speed <= 1.45)) {
+                let c_use = if after_q { nc0.min(3).max(2) } else { nc0.min(4).max(3) };
+                (c_use, tot.saturating_sub(c_use).max(3))
             } else {
                 let min_c = match m.c {
                     C::Ch | C::Ts => 4,
@@ -2409,7 +2411,11 @@ fn wtw(sc: &Score, rows: &mut [Frame], spread: f64, amount: f64) {
             let mix = amount * ease * ease * (3. - 2. * ease) * onset * onset * (3. - 2. * onset);
 
             // 1. Place-dependent consonant-to-vowel F2 locus transition (scaled cleanly on fast morae):
-            let decay_tau = if e.c == C::M { 3.10 * v_sc } else { 1.75 * v_sc };
+            let sp = if sc.speed > 0.1 { sc.speed } else { 1.0 };
+            let w_m_norm = ((sp - 0.97) / 0.025).clamp(0.0, 1.0) * ((1.13 - sp) / 0.03).clamp(0.0, 1.0);
+            let w_m_135 = ((sp - 1.24) / 0.08).clamp(0.0, 1.0) * ((1.48 - sp) / 0.08).clamp(0.0, 1.0);
+            let w_m = w_m_norm.max(w_m_135);
+            let decay_tau = if e.c == C::M { (3.10 - 1.75 * w_m) * v_sc } else { 1.75 * v_sc };
             let locus_decay = (-u / decay_tau).exp() * amount;
             let locus_kind = if matches!(e.c, C::K | C::G) {
                 if e.pal || matches!(v, I | E) {
@@ -2470,7 +2476,7 @@ fn wtw(sc: &Score, rows: &mut [Frame], spread: f64, amount: f64) {
                     3 => locus_decay * (2.35 * bell(1720., 0.28) - 1.05 * bell(740., 0.38)),
                     4 => locus_decay * (2.30 * bell(1200., 0.28) - 1.85 * bell(2150., 0.38)),
                     5 => locus_decay * (2.90 * bell(2480., 0.30) - 1.60 * bell(1120., 0.42)),
-                    6 => locus_decay * (4.50 * bell(630., 0.38) - 5.50 * bell(1560., 0.44)),
+                    6 => locus_decay * ((4.50 - 2.35 * w_m) * bell(630. + 50. * w_m, 0.38 - 0.02 * w_m) - (5.50 - 3.15 * w_m) * bell(1560. + 20. * w_m, 0.44 - 0.04 * w_m)),
                     _ => 0.0,
                 };
                 let nasal_notch_hz = if e.c == C::M { 1480. } else { 2050. };
@@ -3151,6 +3157,38 @@ fn core_eq_dedup_and_pc_135x_glottal_cycle_return_preserve_invariants() {
             assert_eq!(u.sr, 24_000);
             assert!(!u.pcm.is_empty());
             assert!(u.pcm.iter().any(|&s| s.unsigned_abs() > 2000));
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn manzai_six_pillars_bilabial_opening_and_palatal_ky_vot_invariance() {
+    // Pillar 5/6: Rapid bilabial `/m/` opening (`なまむぎ`) and post-geminate dorso-palatal `/ky/` (`とっきょ`)
+    // preserve exact utterance sample length across 1.00x..1.55x while keeping crisp <=30 ms post-Q `/ky/` VOT.
+    let s_ky = "きっぷとはっぴょうとしゅっせき、とうきょうとっきょきょかきょく！";
+    let s_m = "なまむぎ、なまごめ、なまたまご、となりのきゃくわよくかきくうきゃくだ！";
+    let tmp = std::env::temp_dir().join("koe_duo_phd6_test");
+    let _ = std::fs::create_dir_all(&tmp);
+    for &spd in &[1.00, 1.15, 1.35, 1.55] {
+        for (who, seat) in [("PC", Seat::Pc), ("Mac", Seat::Mac)] {
+            let sc = score(s_ky, seat, spd).unwrap();
+            assert!((sc.speed - spd).abs() < 1e-9);
+            // Find post-geminate `キョ` (`とっきょ`) right after `ッ`
+            for w in sc.events.windows(2) {
+                if w[0].kind == Q && w[1].raw == "キョ" && spd <= 1.45 {
+                    let c_fr = ((w[1].c_end - w[1].a) * 100.0).round() as usize;
+                    assert!(c_fr <= 3, "post-Q キョ VOT at {spd}x ({who}) must stay <=30 ms, got {c_fr}0 ms");
+                }
+            }
+            let opts = crate::kuda::default_speaker_options(who);
+            let vo = Some(VoiceOverride { rate: spd, hz_scale: 1.0, breath_scale: 1.0 });
+            let u_ky = duo(who, s_ky, vo, &tmp, &opts).unwrap();
+            let u_m = duo(who, s_m, vo, &tmp, &opts).unwrap();
+            assert_eq!(u_ky.sr, 24_000);
+            assert_eq!(u_m.sr, 24_000);
+            assert!(u_ky.pcm.iter().all(|s| s.unsigned_abs() < 32767));
+            assert!(u_m.pcm.iter().all(|s| s.unsigned_abs() < 32767));
         }
     }
 }

@@ -2225,6 +2225,7 @@ mod duo_manzai_koe1 {
             } else {
                 e.v.map(|v| v.as_str()).unwrap_or("u")
             };
+            let after_q = ev_idx > 0 && sc.events[ev_idx - 1].kind == MoraKind::Q;
             let b = e.c_end;
             let plan = if b > e.a && e.e > b && e.v.is_some() && !e.devoiced {
                 Gesture::plan(e.c, v, e.is_phrase_start)
@@ -2317,7 +2318,7 @@ mod duo_manzai_koe1 {
                         },
                         C::F => 1750.,
                         C::K => if e.pal {
-                            2360.
+                            if after_q { 2920. } else if c_dur >= 0.035 { 2520. } else { 2480. }
                         } else if v == "i" {
                             2880.
                         } else if v == "e" {
@@ -2348,12 +2349,11 @@ mod duo_manzai_koe1 {
                     let aff_closed = matches!(e.c, C::Ts | C::Ch) && c_phase < aff_open_ph && c_dur >= 0.025;
                     let vstop_closed = matches!(e.c, C::B | C::D | C::G) && in_vstop_closure;
                     // TTS-LABO `切符 != ヒップ` rule: crisp 1-frame (~12ms) burst on `/ki, ky/` and `/p, py/`, 18-22ms on `/t, k(a/o/u)/`!
-                    let after_q = ev_idx > 0 && sc.events[ev_idx - 1].kind == MoraKind::Q;
                     let vot_win = match e.c {
                         C::P => if after_q { 0.017 } else { 0.014 },
                         C::T => 0.018,
                         C::K => if e.pal {
-                            if after_q { 0.021 } else { 0.018 }
+                            if after_q { 0.015 } else { 0.017 }
                         } else if v == "i" {
                             0.020
                         } else {
