@@ -3,7 +3,7 @@
 
 launchd jp.nukumi.air_watch が 10 秒おきに1回ずつ呼ぶ。M1 のログを読むだけ。
 判定（どれか1つで検知）:
-  (a) 無音      = 今 − 最後に流れた行の終わり（mimi_kansa の audited_ts_ms + dur_ms）      >= SILENCE_S
+  (a) 無音      = 今 − 最後に流れた行の終わり（放送開始 air_log ts_ms + dur_ms。放送時刻は再生開始）      >= SILENCE_S
   (b) 生成→放送 = 直近5行の生成→放送の遅れ（放送時刻 − seq//10）の中央値。ただし「待たされた」行
                   （直前の行の終わりから STALL_GAP_S 以上あいて流れた行）だけ数える。ふつうに行列で
                   順番待ちしているだけの遅れ（音は途切れない）では鳴らさない。               >= LAT_P50_S
@@ -33,6 +33,7 @@ SILENCE_S = 15.0
 LAT_P50_S = 40.0
 STALL_GAP_S = 5.0
 LOST_N = 2
+RECENT_GAP_WIN_S = 20.0
 LOST_WIN_S = 300.0
 LOOP_STALL_S = 60.0
 COOLDOWN_S = 600.0
@@ -72,37 +73,66 @@ def sources(backtest):
     return mimi, air, ack, loop
 
 def build_scenes(mimi, air, ack):
-    """流れた行の一覧 [(start_s, end_s, seq or None)] を時刻順に。"""
-    aired = {}
-    dur = {}
+    """流れた行の一覧 [(start_s, end_s, seq or None)] を時刻順に。
+    放送時刻（air_log の ts_ms、ack の aired_ts_ms）は再生の「開始」時刻。終わり = 開始 + dur_ms。
+    無音 = 次の開始 −（前の開始 + 前の長さ）。
+    mimi の audited_ts_ms は同じ行でも air_log より数十 ms〜数秒遅れることがあるので、開始時刻には使わない
+    （以前は mimi と air_log を別の行として両方入れ、遅れた mimi の終わりで無音を短く見ていた。07:58:52 の 17.6 秒を見逃した原因）。
+    mimi は長さ（dur_ms）の補いと、air_log に無い行の穴埋めだけに使う。"""
+    import bisect
+    aired = {}   # aired_ts_ms -> seq
+    dur = {}     # aired_ts_ms -> dur_ms
     for j in ack:
         if j.get("status") == "aired" and j.get("aired_ts_ms"):
             aired[j["aired_ts_ms"]] = j.get("seq")
             dur[j["aired_ts_ms"]] = j.get("dur_ms") or 0
-    sc = {}
+    akeys = sorted(aired)
+
+    def near(keys, t, tol=1500):
+        i = bisect.bisect_left(keys, t)
+        best = None
+        for k in (i - 1, i):
+            if 0 <= k < len(keys) and abs(keys[k] - t) <= tol:
+                if best is None or abs(keys[k] - t) < abs(best - t):
+                    best = keys[k]
+        return best
+
+    md = {}  # scene_seq -> mimi dur
+    for j in mimi:
+        if j.get("scene_seq") is not None and j.get("dur_ms"):
+            md[j["scene_seq"]] = j["dur_ms"]
+    sc = {}  # scene key -> (start, end, seq)
+    air_starts = []
+    for j in air:
+        a = j.get("ts_ms")
+        if not a:
+            continue
+        k = a if a in dur else near(akeys, a, 200)
+        d = dur.get(k) if k is not None else None
+        if not d:
+            d = md.get(j.get("scene_seq")) or 4000
+        seq = aired.get(k) if k is not None else None
+        key = j.get("scene_seq") if j.get("scene_seq") is not None else a
+        sc[key] = (a / 1000.0, (a + d) / 1000.0, seq)
+        air_starts.append(a)
+    air_starts.sort()
+    # air_log が回って欠けた古い所は mimi で補うが、同じ行（3 秒以内に air_log の行がある）は足さない
     for j in mimi:
         a = j.get("audited_ts_ms")
         if not a:
             continue
-        sc[a] = (a / 1000.0, (a + (j.get("dur_ms") or 0)) / 1000.0, aired.get(a))
-    for j in air:  # mimi が回って欠けた所は air_log + ack の長さで補う
-        a = j.get("ts_ms")
-        if not a or a in sc:
+        key = j.get("scene_seq")
+        if key is not None and key in sc:
             continue
-        sc[a] = (a / 1000.0, (a + dur.get(a, 4000)) / 1000.0, aired.get(a))
-    out = sorted(sc.values())
-    # seq がぴったり合わない物は ±150 ms で探す
-    keys = sorted(aired)
-    import bisect
-    fixed = []
-    for s, e, seq in out:
-        if seq is None and keys:
-            i = bisect.bisect_left(keys, int(s * 1000))
-            for k in (i - 1, i):
-                if 0 <= k < len(keys) and abs(keys[k] - s * 1000) <= 150:
-                    seq = aired[keys[k]]; break
-        fixed.append((s, e, seq))
-    return fixed
+        i = bisect.bisect_left(air_starts, a)
+        if any(0 <= k < len(air_starts) and abs(air_starts[k] - a) <= 3000 for k in (i - 1, i)):
+            continue
+        k = a if a in dur else near(akeys, a)
+        seq = aired.get(k) if k is not None else None
+        start = (k if k is not None else a) / 1000.0   # ack の aired_ts_ms があればそれを開始に
+        d = j.get("dur_ms") or (dur.get(k) if k is not None else 0) or 4000
+        sc[key if key is not None else a] = (start, start + d / 1000.0, seq)
+    return sorted(sc.values())
 
 def median(v):
     v = sorted(v)
@@ -110,12 +140,23 @@ def median(v):
 
 def metrics(now, scenes, lost_ts, simmer_hist, spool_pending=None):
     aired = [x for x in scenes if x[0] <= now]
-    m = {"silence_s": None, "last_air_end": None, "lat_p50_s": None, "lat_last5_s": [],
+    m = {"silence_s": None, "recent_gap_s": None, "last_air_end": None, "lat_p50_s": None, "lat_last5_s": [],
          "stalled_in_last5": 0, "air_lost_5m": 0, "simmer": None, "pending_s": None}
     if not aired:
         return m, []
     end = max(x[1] for x in aired)
     m["silence_s"] = round(max(0.0, now - end), 1)
+    # 10 秒おきの見回りの間に始まって終わった無音（例 07:58:55〜07:59:13 の 17.6 秒）も拾う:
+    # 直近 RECENT_GAP_WIN_S 秒の間に次の行が始まった無音のうち最長のもの。
+    rg, rg_at, run_end = 0.0, None, None
+    for x in aired:
+        if run_end is not None:
+            gap = x[0] - run_end
+            if gap > rg and x[0] >= now - RECENT_GAP_WIN_S:
+                rg, rg_at = gap, run_end
+        run_end = x[1] if run_end is None else max(run_end, x[1])
+    m["recent_gap_s"] = round(rg, 1)
+    m["recent_gap_from"] = jst(rg_at)[11:19] if rg_at else None
     m["last_air_end"] = jst(end)[11:19]
     idx = {id(x): i for i, x in enumerate(scenes)}
     last5 = aired[-5:]
@@ -140,6 +181,8 @@ def metrics(now, scenes, lost_ts, simmer_hist, spool_pending=None):
     reasons = []
     if m["silence_s"] >= SILENCE_S:
         reasons.append("silence %.1fs>=%.0f" % (m["silence_s"], SILENCE_S))
+    elif m["recent_gap_s"] >= SILENCE_S:
+        reasons.append("recent silence %.1fs>=%.0f (from %s)" % (m["recent_gap_s"], SILENCE_S, m["recent_gap_from"]))
     if m["lat_p50_s"] is not None and m["lat_p50_s"] >= LAT_P50_S:
         reasons.append("stalled gen->air p50 %.1fs>=%.0f" % (m["lat_p50_s"], LAT_P50_S))
     if m["air_lost_5m"] >= LOST_N:
@@ -162,7 +205,7 @@ def backtest(a, b, step):
     first = None
     while t <= b:
         m, r = metrics(t, scenes, lost, sh)
-        print(jst(t)[11:19], "sil", m["silence_s"], "lat_p50", m["lat_p50_s"], "last5", m["lat_last5_s"],
+        print(jst(t)[11:19], "sil", m["silence_s"], "rgap", m["recent_gap_s"], "lat_p50", m["lat_p50_s"], "last5", m["lat_last5_s"],
               "lost5m", m["air_lost_5m"], "simmer", m["simmer"], "FIRE" if r else "", ";".join(r))
         if r and first is None:
             first = t
