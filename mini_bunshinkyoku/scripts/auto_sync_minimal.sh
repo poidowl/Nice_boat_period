@@ -159,6 +159,7 @@ main() {
     if build_release_on_remote "$branch" "$head_sha" "$bin_path"; then
       used_remote_build=1
       reload_running_mini "$bin_path"
+      release_lost_manzai_lines "$live_work_dir"
       echo "[auto_sync] remote-built on ${MINI_REMOTE_BUILDER:-m6-builder} and hot-reloaded binary ($head_sha)"
     elif (
       cd "$repo_dir/mini_bunshinkyoku"
@@ -166,6 +167,7 @@ main() {
     ); then
       rm -f "$repo_dir/mini_bunshinkyoku/Cargo.lock"
       reload_running_mini "$bin_path"
+      release_lost_manzai_lines "$live_work_dir"
       echo "[auto_sync] built locally and hot-reloaded binary ($head_sha)"
     else
       rm -f "$repo_dir/mini_bunshinkyoku/Cargo.lock"
@@ -202,6 +204,86 @@ main() {
     exit 1
   fi
 }
+
+# After a binary swap the old process takes the manzai lines it already pulled from
+# manzai_spool/ with it. manzai_loop.py keeps waiting for their acks (its 60 s
+# --air-timeout) and writes nothing new, which was most of the ~36 s dead air after
+# every Rust deploy. Right after the old process is gone, ack those lost seqs as
+# "dropped" (reason "restart_lost") so the next line is ready before the new one starts.
+# A seq counts as lost when manzai_loop wrote it in the last 120 s, its spool file is
+# gone and it has no aired/dropped/skipped ack. Never fails the sync.
+release_lost_manzai_lines() {
+  local live_work_dir="$1"
+  python3 - "$live_work_dir" <<'PY' || true
+import json, os, sys, time
+
+work = sys.argv[1]
+ack_path = os.path.join(work, "manzai_ack.jsonl")
+log_path = os.path.join(work, "manzai_loop.log.jsonl")
+spool = os.path.join(work, "manzai_spool")
+now_ms = int(time.time() * 1000)
+max_age_ms = 120_000
+
+
+def tail_lines(path, nbytes=262144):
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, 2)
+            size = f.tell()
+            f.seek(max(0, size - nbytes))
+            data = f.read()
+    except OSError:
+        return []
+    return data.decode("utf-8", "replace").splitlines()
+
+
+written = set()
+for ln in tail_lines(log_path):
+    try:
+        e = json.loads(ln)
+    except ValueError:
+        continue
+    seq, ts = e.get("seq"), e.get("ts_ms")
+    if e.get("ev") in ("line", "mc") and isinstance(seq, int) and seq > 0 \
+            and isinstance(ts, (int, float)) and now_ms - ts <= max_age_ms:
+        written.add(seq)
+
+terminal, queued = set(), set()
+for ln in tail_lines(ack_path):
+    try:
+        a = json.loads(ln)
+        seq = int(a.get("seq") or 0)
+    except (ValueError, TypeError):
+        continue
+    st = a.get("status")
+    if st in ("aired", "dropped", "skipped"):
+        terminal.add(seq)
+    elif st == "queued" and now_ms - int(a.get("ts_ms") or 0) <= max_age_ms:
+        queued.add(seq)
+
+in_spool = set()
+try:
+    for name in os.listdir(spool):
+        if name.endswith(".json"):
+            try:
+                in_spool.add(int(name[:-5]))
+            except ValueError:
+                pass
+except OSError:
+    pass
+
+lost = sorted((written | queued) - terminal - in_spool - {0})
+if lost:
+    with open(ack_path, "a", encoding="utf-8") as f:
+        for seq in lost:
+            f.write(json.dumps({"seq": seq, "status": "dropped", "reason": "restart_lost",
+                                "ts_ms": now_ms, "aired_ts_ms": 0, "dur_ms": 0},
+                               separators=(",", ":")) + "\n")
+print("[auto_sync] released %d manzai line(s) the old binary took with it (restart_lost): %s"
+      % (len(lost), ",".join(str(s) for s in lost)))
+PY
+}
+
 
 # Safely reloads running manzai_loop.py when manzai_*.py or coop_*.py changed,
 # without touching mini_bunshinkyoku or live streams.
