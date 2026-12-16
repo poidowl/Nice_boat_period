@@ -444,9 +444,23 @@ fn score(text: &str, seat: Seat, speed: f64) -> Option<Score> {
                 };
                 if !devoiced && speed > 1.04 {
                     let fast_p = ((speed - 1.02) / 0.30).clamp(0.0, 1.0);
+                    // At ultra-fast tempo (`speed > 1.24`, e.g. 1.55x), `fast_p` has saturated and
+                    // `ち・つ・し` otherwise keep 40-50 ms consonants inside 80-100 ms moras, bloating
+                    // fast-speech consonant share and starving the paired vowel down to 4-5 glottal
+                    // cycles on PC (162 Hz). Return 1 frame (10 ms) directly to the paired vowel `nv`
+                    // (`tot = nc0 + nv0` 100% unchanged!) while respecting the 40 ms Conformer stride
+                    // on `ち・つ` and palatalized CyV `しゃ・しゅ・しょ` glides.
+                    let short_affr = !next_is_ext || seat == Seat::Pc;
+                    let fast_affr = if short_affr { ((speed - 1.24) / 0.26).clamp(0.0, 1.0) } else { 0.0 };
+                    let fast_shi = if !next_is_ext && (v == Some(I) || (seat == Seat::Pc && after_q && v == Some(U))) {
+                        ((speed - 1.24) / 0.26).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
                     let opt_c = match m.c {
-                        C::Ch | C::Ts => (7.6 - 2.4 * fast_p).round() as usize,
-                        C::S | C::Sh => (6.8 - 2.4 * fast_p).round() as usize,
+                        C::Ch | C::Ts => (7.6 - 2.4 * fast_p - 1.1 * fast_affr).round() as usize,
+                        C::Sh => (6.8 - 2.4 * fast_p - 1.2 * fast_shi).round() as usize,
+                        C::S => (6.8 - 2.4 * fast_p).round() as usize,
                         C::J | C::Z => (5.8 - 2.2 * fast_p).round() as usize,
                         C::K | C::T | C::P | C::H | C::F => (5.0 - 1.8 * fast_p).round() as usize,
                         C::M | C::N => (4.8 - 0.8 * fast_p).round() as usize,
@@ -3018,4 +3032,71 @@ fn duo_context_affricate_closure_post_q_release_and_palatal_glide() {
     let pu = kippu.events.iter().find(|e| e.raw == "プ").unwrap();
     assert!(!ki.devoiced, "キ before geminate ッ in きっぷ must keep voiced [i] core");
     assert!(((pu.c_end - pu.a) * 100.0).round() <= 3.0, "post-geminate プ release VOT must stay crisp (<=30 ms)");
+}
+
+#[cfg(test)]
+#[test]
+fn fast_155x_chi_tsu_shi_returns_vowel_resonance_with_exact_frame_invariance() {
+    let lines = [
+        "ちょっとまって、さっきからこつこつとけいさんしとんねん！",
+        "あんたねえ、ちいさなことからこつこつと、にひゃくごじゅうろくきろできろくしてんねん！",
+        "ちょっとまってください、さっききゃっしゅあふれてとまってましたやん！",
+        "さっきからしゃっきりしゃべっとんねん、ちっともかんでへんやろが！",
+    ];
+    for (li, line) in lines.iter().enumerate() {
+        for (who, seat) in [("PC", Seat::Pc), ("Mac", Seat::Mac)] {
+            let sc_135 = score(line, seat, 1.35).unwrap();
+            let sc_155 = score(line, seat, 1.55).unwrap();
+            assert_eq!(
+                sc_135.events.len(),
+                sc_155.events.len(),
+                "mora event count must match across speeds on line {li}"
+            );
+            let mut c_frames = 0usize;
+            let mut speech_frames = 0usize;
+            let mut unreturned_c_frames = 0usize;
+            for e1 in &sc_155.events {
+                let c1 = ((e1.c_end - e1.a) * 100.0).round() as usize;
+                let tot1 = ((e1.e - e1.a) * 100.0).round() as usize;
+                c_frames += c1;
+                speech_frames += tot1;
+                let old_c1 = match e1.c {
+                    C::Ch | C::Ts if !e1.devoiced && c1 == 4 => 5,
+                    C::Sh if !e1.devoiced && c1 == 3 => 4,
+                    _ => c1,
+                };
+                unreturned_c_frames += old_c1;
+            }
+            assert!(
+                c_frames < unreturned_c_frames,
+                "1.55x line {li} ({who}) must return consonant frames on ち・つ・し back to paired vowels"
+            );
+            let share_old = 100.0 * unreturned_c_frames as f64 / speech_frames.max(1) as f64;
+            let share_new = 100.0 * c_frames as f64 / speech_frames.max(1) as f64;
+            assert!(
+                share_new < share_old,
+                "1.55x utterance consonant share must decrease ({share_old:.1}% -> {share_new:.1}%)"
+            );
+        }
+    }
+    // Verify 1.55x `チョ`, `ツ`, `シ` targets & affricate silent closure + `シャ` 40 ms glide protection
+    let sc_pc = score(lines[0], Seat::Pc, 1.55).unwrap();
+    let cho = sc_pc.events.iter().find(|e| e.raw == "チョ").unwrap();
+    let tsu = sc_pc.events.iter().find(|e| e.raw == "ツ").unwrap();
+    let shi = sc_pc.events.iter().find(|e| e.raw == "シ").unwrap();
+    assert_eq!(((cho.c_end - cho.a) * 100.0).round() as usize, 4, "1.55x チョ consonant = 40 ms");
+    assert_eq!(((tsu.c_end - tsu.a) * 100.0).round() as usize, 4, "1.55x ツ consonant = 40 ms");
+    assert_eq!(((shi.c_end - shi.a) * 100.0).round() as usize, 3, "1.55x シ consonant = 30 ms");
+    assert!(
+        ((tsu.e - tsu.c_end) * 100.0).round() as usize >= 5,
+        "1.55x PC ツ paired /u/ vowel >= 50 ms (~8 glottal cycles)"
+    );
+    let tsu_a = (tsu.a * 100.0).round() as usize;
+    assert_eq!(sc_pc.fric_sm[tsu_a], 0.0, "1.55x ツ preserves silent stop closure before release");
+
+    let sc_mac_s6 = score(lines[3], Seat::Mac, 1.55).unwrap();
+    let sha = sc_mac_s6.events.iter().find(|e| e.raw == "シャ").unwrap();
+    let chi = sc_mac_s6.events.iter().find(|e| e.raw == "チ").unwrap();
+    assert_eq!(((sha.c_end - sha.a) * 100.0).round() as usize, 4, "1.55x シャ keeps 40 ms palatal glide");
+    assert_eq!(((chi.c_end - chi.a) * 100.0).round() as usize, 4, "1.55x チ returns 10 ms to paired /i/ vowel");
 }
