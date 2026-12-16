@@ -302,6 +302,79 @@ fn parse_paint(it: &mut std::str::SplitWhitespace<'_>) -> Option<Paint> {
     }
 }
 
+fn paint_rgba0(p: &Paint) -> [f32; 4] {
+    match p {
+        Paint::Solid(c) => *c,
+        Paint::Linear(_, s) | Paint::Radial(_, s) => s.first().map(|s| s.1).unwrap_or([0.0; 4]),
+    }
+}
+
+/// 話す口: the Canvas mouths give her a single hanging canine (八重歯) at the left of the upper
+/// teeth. Small and on a femme fatale it reads as a fang or a drip, so it is lifted back to the
+/// tooth line: in each near-white teeth fill (alpha ≥ 0.5), a run of vertices hanging more than 1.2 px
+/// under the scallops within a few px of width is the spike; those vertices, and the light outline
+/// shading drawn over the same spot, are clamped to the scallop line. Lips and highlights below
+/// the spike are untouched.
+fn trim_yaeba(mut shape: Shape) -> Shape {
+    let spikes = yaeba_spikes(&shape);
+    if spikes.is_empty() {
+        return shape;
+    }
+    for op in &mut shape.ops {
+        let Op::Fill { paint, polys, .. } = op else { continue };
+        let c = paint_rgba0(paint);
+        if c[0] < 190.0 || c[1] < 150.0 {
+            continue;
+        }
+        for v in polys.iter_mut().flatten() {
+            for &(x0, x1, level, bottom) in &spikes {
+                if v[0] >= x0 && v[0] <= x1 && v[1] > level && v[1] <= bottom {
+                    v[1] = level;
+                }
+            }
+        }
+    }
+    shape
+}
+
+/// The hanging-canine spikes in a mouth key's teeth fills: `(x0, x1, scallop line, spike bottom)`.
+fn yaeba_spikes(shape: &Shape) -> Vec<(f32, f32, f32, f32)> {
+    let is_teeth = |p: &Paint| {
+        let c = paint_rgba0(p);
+        c[0] >= 235.0 && c[1] >= 225.0 && c[2] >= 215.0 && c[3] >= 0.5
+    };
+    // (x0, x1, level, bottom) of each spike found.
+    let mut spikes: Vec<(f32, f32, f32, f32)> = Vec::new();
+    for op in &shape.ops {
+        let Op::Fill { paint, polys, .. } = op else { continue };
+        if !is_teeth(paint) {
+            continue;
+        }
+        for poly in polys {
+            let top = poly.iter().map(|v| v[1]).fold(f32::INFINITY, f32::min);
+            let x0 = poly.iter().map(|v| v[0]).fold(f32::INFINITY, f32::min);
+            let x1 = poly.iter().map(|v| v[0]).fold(f32::NEG_INFINITY, f32::max);
+            let mut bottom: Vec<f32> = poly.iter().map(|v| v[1]).filter(|y| *y > top + 2.0).collect();
+            if bottom.len() < 8 || x1 - x0 < 20.0 {
+                continue;
+            }
+            bottom.sort_by(f32::total_cmp);
+            let level = bottom[bottom.len() / 2] + 0.2;
+            let hang: Vec<&[f32; 2]> = poly.iter().filter(|v| v[1] > level + 1.2).collect();
+            if hang.is_empty() {
+                continue;
+            }
+            let hx0 = hang.iter().map(|v| v[0]).fold(f32::INFINITY, f32::min);
+            let hx1 = hang.iter().map(|v| v[0]).fold(f32::NEG_INFINITY, f32::max);
+            let hy = hang.iter().map(|v| v[1]).fold(f32::NEG_INFINITY, f32::max);
+            if hx1 - hx0 <= 6.0 {
+                spikes.push((hx0 - 0.8, hx1 + 0.8, level, hy + 0.6));
+            }
+        }
+    }
+    spikes
+}
+
 fn parse_parts(txt: &str) -> Option<(HashMap<String, Shape>, HashMap<String, Shape>)> {
     let mut eyes = HashMap::new();
     let mut mouth = HashMap::new();
@@ -363,7 +436,7 @@ fn parse_parts(txt: &str) -> Option<(HashMap<String, Shape>, HashMap<String, Sha
                 let (part, key, shape) = cur.take()?;
                 match part.as_str() {
                     "eyes" => eyes.insert(key, shape),
-                    "mouth" => mouth.insert(key, shape),
+                    "mouth" => mouth.insert(key, trim_yaeba(shape)),
                     _ => None,
                 };
             }
@@ -1917,6 +1990,17 @@ const SHEEN_SECS: f32 = 2.6;
 const BACK_GLOW: f32 = 0.24;
 const LIP_AHEAD_MS: u32 = 45;
 
+/// 話す口: the widest her lips part while talking (1.0 = the baked Canvas key, which gapes to the
+/// throat and tongue). A composed host speaks with small, unhurried lips.
+pub const TALK_OPEN_MAX: f32 = 0.62;
+/// Least opening on a voiced mora, so lip-sync still reads at MC scale.
+const TALK_OPEN_MIN: f32 = 0.30;
+
+/// Maps a raw opening `x` in 0..1 (loudness × mora depth) into her composed talking range.
+fn talk_open(x: f32) -> f32 {
+    TALK_OPEN_MIN + (TALK_OPEN_MAX - TALK_OPEN_MIN) * x.clamp(0.0, 1.0)
+}
+
 fn key_index(k: &str) -> usize {
     MOUTH_KEYS.iter().position(|m| *m == k).unwrap_or(0)
 }
@@ -2564,7 +2648,7 @@ impl RustNukumi {
                             depth += n.depth * mix;
                         }
                         let amp = 0.8 + 0.35 * (self.level * 1.4).min(1.0);
-                        return (w, (depth * sus * amp).clamp(0.2, 1.15));
+                        return (w, talk_open((depth * sus * amp).clamp(0.2, 1.15) / 1.15));
                     }
                     _ => {
                         w[0] = 1.0;
@@ -2576,7 +2660,7 @@ impl RustNukumi {
         if lip.speaking && lip.level > 0.08 {
             // No timeline: the volume opens an あ mouth, like the old square mouth.
             w[key_index("a")] = 1.0;
-            return (w, (0.25 + lip.level).min(1.0));
+            return (w, talk_open((0.25 + lip.level).min(1.0)));
         }
         w[0] = 1.0;
         (w, 1.0)
@@ -3407,6 +3491,110 @@ mod tests {
             .max_by(|&i, &j| rn.mouth_w[i].total_cmp(&rn.mouth_w[j]))
             .unwrap();
         assert_eq!(MOUTH_KEYS[top], "u");
+    }
+
+    #[test]
+    fn talking_lips_stay_small_and_the_hanging_canine_is_gone() {
+        // 八重歯: the raw Canvas keys do have the spike; every loaded key has none left.
+        let raw = std::fs::read_to_string(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/rust_nukumi/gingham_parts.txt"),
+        )
+        .unwrap();
+        let a = assets().unwrap();
+        for k in MOUTH_KEYS {
+            if let Some(sh) = a.mouth.get(k) {
+                assert!(yaeba_spikes(sh).is_empty(), "mouth {k} still has a hanging canine");
+            }
+        }
+        // The untrimmed `e` key from the file does have one (so the check above is not vacuous).
+        let e_start = raw.find("S mouth e ").unwrap();
+        let e_end = e_start + raw[e_start..].find("\nend").unwrap();
+        let mut e_shape = Shape { anchor: [210.0, 261.12], ops: Vec::new() };
+        let mut open: Option<(Paint, Vec<Vec<[f32; 2]>>)> = None;
+        for line in raw[e_start..e_end].lines() {
+            let mut it = line.split_whitespace();
+            match it.next() {
+                Some("F") => {
+                    let rest: Vec<&str> = it.collect();
+                    if rest.len() >= 6 && rest[1] == "L" {
+                        let n: Vec<f32> = rest[2..].iter().filter_map(|t| t.parse().ok()).collect();
+                        open = Some((Paint::Linear([n[0], n[1], n[2], n[3]], vec![(n[5], [n[6], n[7], n[8], n[9]])]), Vec::new()));
+                    } else {
+                        open = Some((Paint::Solid([0.0; 4]), Vec::new()));
+                    }
+                }
+                Some("P") => {
+                    let v: Vec<f32> = it.skip(1).filter_map(|t| t.parse().ok()).collect();
+                    if let Some(o) = open.as_mut() {
+                        o.1.push(v.chunks(2).map(|c| [c[0], c[1]]).collect());
+                    }
+                }
+                Some("Z") => {
+                    if let Some((paint, polys)) = open.take() {
+                        e_shape.ops.push(Op::Fill { evenodd: false, paint, polys });
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert!(!yaeba_spikes(&e_shape).is_empty(), "the baked `e` key has the canine spike");
+        assert!(yaeba_spikes(&trim_yaeba(e_shape)).is_empty());
+
+        // Lips: a loud, deep line never parts them past TALK_OPEN_MAX, and they still move.
+        let mut rn = RustNukumi::new(assets().unwrap());
+        let spans: Vec<MouthSpan> = (0..40)
+            .map(|i| MouthSpan {
+                start_ms: i * 150,
+                end_ms: i * 150 + 150,
+                shape: ["a", "o", "e", "i", "u"][i as usize % 5],
+                depth: if i % 2 == 0 { 1.0 } else { 0.3 },
+            })
+            .collect();
+        let (mut lo, mut hi) = (f32::INFINITY, 0.0f32);
+        for f in 0..170u32 {
+            let lip = LipInput {
+                speaking: true,
+                level: 1.0,
+                spans: &spans,
+                t_ms: Some(f * 33),
+                ..Default::default()
+            };
+            let _ = rn.step(f as u64, &lip, BOX_X, BOX_Y);
+            if f > 10 {
+                lo = lo.min(rn.open);
+                hi = hi.max(rn.open);
+            }
+        }
+        assert!(hi <= TALK_OPEN_MAX + 1e-3, "widest {hi}");
+        assert!(hi - lo > 0.12, "lips still move: {lo}..{hi}");
+        assert!(lo >= 0.25, "voiced morae still part the lips: {lo}");
+    }
+
+    /// 話す口 preview: `RUST_NUKUMI_DUMP=/dir cargo test --release dump_nukumi_talk_sheet -- --ignored`
+    #[test]
+    #[ignore]
+    fn dump_nukumi_talk_sheet() {
+        let Some(dir) = std::env::var_os("RUST_NUKUMI_DUMP") else { return };
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = assets().unwrap();
+        for key in ["a", "o", "e", "i", "u"] {
+            for (tag, op) in [("max", TALK_OPEN_MAX), ("min", TALK_OPEN_MIN)] {
+                let mut me = RustNukumi::new(Arc::clone(&a));
+                me.label_off = true;
+                me.mouth_w = [0.0; MOUTH_KEYS.len()];
+                me.mouth_w[key_index(key)] = 1.0;
+                me.open = op;
+                let mut buf = vec![0u8; FRAME_BYTES];
+                for px in buf.chunks_mut(3) {
+                    px.copy_from_slice(&[26, 30, 42]);
+                }
+                me.draw_ex(&mut buf, BOX_X, BOX_Y, 1.0, 0.0, 0.0, false, None);
+                let mut out = format!("P6\n{} {}\n255\n", WIDTH, HEIGHT).into_bytes();
+                out.extend_from_slice(&buf);
+                std::fs::write(dir.join(format!("talk_{key}_{tag}.ppm")), out).unwrap();
+            }
+        }
     }
 
     /// `cargo test --release rust_nukumi_frame_cost -- --ignored --nocapture`
