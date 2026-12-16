@@ -843,8 +843,7 @@ fn resolve(sc: &Score, n: usize, zone: usize) -> Option<Vec<Frame>> {
     Some(rows)
 }
 
-
-use crate::kuda::{text, mouth_spans, MoraEvent, TimedUtterance};
+use crate::kuda::{mouth_spans, text, MoraEvent, TimedUtterance};
 
 // Keep the host at normal speed. The same score drives audio, mask windows,
 // subtitles and mouth motion. Never guess mask offsets on a parse mismatch.
@@ -900,15 +899,16 @@ pub(super) fn timed(reading: &str, targets: &[&str]) -> Option<TimedUtterance> {
     })
 }
 
-// Rust adaptation of TTS-LABO Neon aa77158 (MIT, (c) 2026 poidowl):
-// summit-bake, husky_renderer, husky_v3 and anti_artifact. Station keeps
+// Rust adaptation of TTS-LABO Neon 081987d (MIT, (c) 2026 poidowl):
+// summit-bake, complete_akina V11 Natural and anti_artifact. Station keeps
 // the 10 ms score clock including masks. Render 48 kHz then decimate.
 mod fusion {
     use super::{grid, hz, q, set, val, Frame, PI};
     use std::f64::consts::TAU;
     const SR: f64 = 48000.;
-    const CH: [f64; 12] = [
-        680., 860., 1080., 1340., 1650., 2020., 2450., 2950., 3520., 4180., 4950., 5850.,
+    const CH: [f64; 14] = [
+        680., 860., 1080., 1340., 1650., 2020., 2450., 2950., 3520., 4180., 4950., 5950., 7350.,
+        9200.,
     ];
     const DVHIGH: [f64; 28] = [
         -12.4, -8.7, -4.9, -1.5, 0.9, -1.1, -4.5, -9.1, -13.7, -17.6, -20.1, -19., -16.3, -14.4,
@@ -1086,26 +1086,26 @@ mod fusion {
         let mid = med((0..n).filter(|&i| pitch[i] > 60.).map(avg).collect());
         let mut seed = 0x7f4a7c15;
         let vg = grid::<28>(10800.);
-        let boost = [-2., -1., 2.5, 5.5, 4.5, 4., 3.5, 2.2, 1., 0., -1.5, -2.5];
+        let boost = [-1.5, 0., 3., 5.5, 4.5, 5., 5.2, 3.4, 4., 5.5, 6.8, 7.5];
         for (i, r) in rows.iter_mut().enumerate() {
             if pitch[i] <= 60. {
                 continue;
             }
-            let f = (mid * (avg(i) / mid).powf(1.4) * 2f64.powf(-0.5 / 12.)).clamp(142., 345.);
+            let f = (mid * (avg(i) / mid).powf(1.18) * 2f64.powf(-0.35 / 12.)).clamp(136., 345.);
             set(r, f);
             let intr = ((245. - f) / 88.).clamp(0., 1.);
             let a = (1. - edge[i].0 as f64 / 5.).max(0.);
             let b = (1. - edge[i].1 as f64 / 10.).max(0.);
             let e = b.max(0.75 * a);
-            r[3] = ((0.06 + 0.11 * intr + 0.18 * e + 0.08 * rand(&mut seed)) * 255.).round() as u8;
+            r[3] = ((0.06 + 0.10 * intr + 0.16 * e + 0.08 * rand(&mut seed)) * 255.).round() as u8;
             for (j, &f) in vg.iter().enumerate() {
                 let v = val(r[4 + j]);
                 if v > -94. {
-                    r[4 + j] = q(v - 4.8 * b * b - 1.8 * a
+                    r[4 + j] = q(v - 4.5 * b * b - 1.6 * a
                         + if f < 360. {
                             1.4 * intr
                         } else if (1800. ..=3800.).contains(&f) {
-                            0.6 * (1. - 0.5 * e)
+                            0.5 * (1. - 0.5 * e)
                         } else {
                             0.
                         });
@@ -1115,9 +1115,9 @@ mod fusion {
                 let v = val(r[40 + j]);
                 if v > -92. {
                     r[40 + j] = q((v
-                        + boost[j] * (0.55 + 0.45 * intr)
-                        + if (3..=8).contains(&j) { 5.5 * e } else { 0. })
-                    .min(-28.));
+                        + boost[j] * (0.60 + 0.40 * intr)
+                        + if (3..=9).contains(&j) { 5.2 * e } else { 0. })
+                    .min(-26.));
                 }
             }
         }
@@ -1159,9 +1159,9 @@ mod fusion {
         }
     }
     struct Gain {
-        h: [f64; 56],
+        h: [f64; 64],
         a: [f64; 12],
-        c: [f64; 12],
+        c: [f64; 14],
         f: f64,
         m: f64,
         e: f64,
@@ -1174,7 +1174,7 @@ mod fusion {
             if hz(r) <= 60. || x > 21120. {
                 return 0.;
             }
-            let p = if x > 420. { x * 0.964 } else { x };
+            let p = x;
             let j = vg.partition_point(|&z| z < p).clamp(1, 27);
             let u = ((p / vg[j - 1]).ln() / (vg[j] / vg[j - 1]).ln()).clamp(0., 1.);
             let mut d = val(r[3 + j]) * (1. - u) + val(r[4 + j]) * u;
@@ -1182,18 +1182,13 @@ mod fusion {
                 return 0.;
             }
             if h == 1 {
-                d += 1.5 * (0.45 + 0.55 * m);
+                d += 1.6 * (0.45 + 0.55 * m);
             }
-            for (lo, hi, fc, bw, db) in [
-                (520., 1900., 1150., 0.65, 5.2),
-                (1400., 4600., 2450., 0.55, 8.6 * (1. - 0.2 * e)),
-                (2300., 6000., 3900., 0.5, 12.2 * (0.8 + 0.25 * m)),
-                (4200., 10500., 6600., 0.55, 8.),
-            ] {
-                if x >= lo && x <= hi {
-                    d += db * (-0.5 * ((x / fc).log2() / bw).powi(2)).exp();
-                }
-            }
+            const EQ: [f64; 28] = [
+                0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.2, 0.5, 0.6, 0.2, -0.6, 1.6, 1.8, 2.0, 2.0, 1.8,
+                3.0, 3.2, 4.0, 3.4, 4.2, 4.6, 3.8, 3.2, 2.8, 2.4, 2.0, 1.6,
+            ];
+            d += (EQ[j - 1] * (1. - u) + EQ[j] * u) * (1. - 0.12 * e);
             if h == 0 && d <= -92. {
                 0.
             } else {
@@ -1201,7 +1196,7 @@ mod fusion {
             }
         };
         let u = ((on as f64 + 0.5) / 5.).min(1.);
-        let scale = (0.42 + 0.58 * u * u * (3. - 2. * u))
+        let scale = (0.44 + 0.56 * u * u * (3. - 2. * u))
             * (0.48 + 0.52 * ((off as f64 + 0.5) / 9.).min(1.).sqrt());
         Gain {
             h: std::array::from_fn(|j| tract(f * (j + 1) as f64, j + 1) * scale),
@@ -1228,12 +1223,11 @@ mod fusion {
         let mut last = med(rows.iter().map(hz).filter(|&f| f > 60.).collect());
         let freq: Vec<_> = rows
             .iter()
-            .enumerate()
-            .map(|(i, r)| {
+            .map(|r| {
                 if hz(r) > 60. {
                     last = hz(r);
                 }
-                last * 2f64.powf(0.65 * (1. - ed[i].0 as f64 / 4.).max(0.).powf(1.5) / 12.)
+                last
             })
             .collect();
         let vg = grid::<28>(10800.);
@@ -1244,7 +1238,7 @@ mod fusion {
             let w = &freq[i.saturating_sub(3)..(i + 4).min(n)];
             let m = w
                 .iter()
-                .map(|x| ((248. - x) / 90.).clamp(0., 1.))
+                .map(|x| ((245. - x) / 88.).clamp(0., 1.))
                 .sum::<f64>()
                 / w.len() as f64;
             gains(&rows[i], freq[i], m, ed[i], &vg)
@@ -1254,11 +1248,7 @@ mod fusion {
         let mut noise = || 2. * rand(&mut seed) - 1.;
         let (mut ph, mut gate, mut jit, mut amp, mut js, mut am, mut lp, mut dc) =
             (0., 0., 1., 1., 0., 0., 0., 0.);
-        let mut vel = [0.; 6];
-        let mut motion = [0.; 6];
-        let alpha: [f64; 6] =
-            std::array::from_fn(|j| 1. - (-TAU * (55. + 22. * j as f64) / SR).exp());
-        let base: [f64; 56] = std::array::from_fn(|j| {
+        let base: [f64; 64] = std::array::from_fn(|j| {
             let h = (j + 1) as f64;
             if j < 6 {
                 -0.32 * j as f64
@@ -1271,7 +1261,7 @@ mod fusion {
             let next = gain((i + 1).min(n - 1));
             let on = hz(r) > 60.;
             let rate = 1. - (-1. / (SR * if on { 0.005 } else { 0.015 })).exp();
-            let max = (21120. / prev.f.min(next.f)).min(56.) as usize;
+            let max = (21120. / prev.f.min(next.f)).min(64.) as usize;
             for s in 0..480 {
                 let u = s as f64 / 480.;
                 let mix = |a: f64, b: f64| a + (b - a) * u;
@@ -1280,42 +1270,37 @@ mod fusion {
                 let e = mix(prev.e, next.e);
                 gate += rate * (on as u8 as f64 - gate);
                 ph +=
-                    TAU * f * (1. + 0.0021 * (TAU * 4.9 * (out.len() + 1) as f64 / SR).sin()) * jit
+                    TAU * f * (1. + 0.0020 * (TAU * 4.9 * (out.len() + 1) as f64 / SR).sin()) * jit
                         / SR;
                 if ph >= TAU {
                     ph -= TAU;
-                    js = 0.38 * js + 0.62 * noise();
-                    am = 0.34 * am + 0.66 * noise();
-                    jit = 1. + 0.003 * (0.45 + 0.65 * m + 0.6 * e) * js;
+                    js = 0.40 * js + 0.60 * noise();
+                    am = 0.36 * am + 0.64 * noise();
+                    jit = 1. + 0.0022 * (0.45 + 0.65 * m + 0.55 * e) * js;
                     amp =
-                        1. + 0.064 * (0.45 + 0.60 * m + 0.75 * e + 0.45 * r[3] as f64 / 255.) * am;
+                        1. + 0.044 * (0.45 + 0.55 * m + 0.65 * e + 0.40 * r[3] as f64 / 255.) * am;
                 }
-                for k in 0..6 {
-                    vel[k] += alpha[k] * (noise() * 3f64.sqrt() - vel[k]);
-                    motion[k] += alpha[k] * (vel[k] * 2.4 - motion[k]);
+                // Preserve the reference PRNG stream without modulating individual harmonics.
+                for _ in 0..6 {
+                    noise();
                 }
-                let lock = (ph * 0.5).sin().powi(3);
+                let lock = (ph * 0.5).sin().powi(4);
                 let mut y = 0.;
                 if gate > 1e-4 {
-                    let rasp = 0.42 * (0.5 + 0.75 * m) + 0.56 * e * (0.65 + 0.55 * m);
                     for j in 0..max {
                         let a = mix(prev.h[j], next.h[j]);
                         if a <= 1e-7 {
                             continue;
                         }
-                        let h = j + 1;
-                        let w = ((h as f64 * f - 1850.) / 1400.).clamp(0., 1.) * rasp;
-                        y += a
-                            * (1. + w * 0.55 * motion[(h + 2) % 6]).clamp(0.35, 1.65)
-                            * (h as f64 * ph + base[j] + w * 1.45 * motion[h % 6]).cos();
+                        y += a * (((j + 1) as f64) * ph + base[j]).cos();
                     }
                     y *= gate * 2.25 * amp;
                     let x = noise()
                         * 3f64.sqrt()
                         * gate
-                        * (0.18 * (0.5 + 0.75 * m) + 0.60 * e * (0.65 + 0.55 * m))
+                        * (0.24 * (0.5 + 0.75 * m) + 0.68 * e * (0.65 + 0.55 * m))
                         * (0.14 + 1.45 * lock);
-                    for j in 0..12 {
+                    for j in 0..14 {
                         y += if j % 2 == 0 { 3.4 } else { -3.4 }
                             * ch[j].run(x)
                             * mix(prev.c[j], next.c[j]);
@@ -1323,13 +1308,18 @@ mod fusion {
                 }
                 let x = noise() * 3f64.sqrt() * (1. + gate * (1.15 * lock - 0.70));
                 for j in 0..12 {
-                    let duck = 1. - gate * 0.92 * ((1150. - ag[j]) / 450.).clamp(0., 1.);
-                    y += if j % 2 == 0 { 1.35 } else { -1.35 }
+                    let mask = if ag[j] < 4200. {
+                        ((ag[j] - 2800.) / 1400.).max(0.)
+                    } else {
+                        0.55
+                    };
+                    let duck = 1. + gate * (mask - 1.);
+                    y += if j % 2 == 0 { 1.479 } else { -1.479 }
                         * air[j].run(x)
                         * mix(prev.a[j], next.a[j])
                         * duck;
                 }
-                let delta = (1. - (-TAU * 13200. / SR).exp()) * (y - lp);
+                let delta = (1. - (-TAU * 13800. / SR).exp()) * (y - lp);
                 lp += delta;
                 dc = delta + 0.996 * dc;
                 out.push(dc as f32);
@@ -1402,7 +1392,7 @@ mod fusion {
     fn sculpt(x: &mut [f32]) {
         let mut lo = low(x, 500.);
         let mut sum = x.to_vec();
-        for (fc, amount) in [(1300., 0.16f32), (3500., 0.64), (7500., 0.88)] {
+        for (fc, amount) in [(1300., 0f32), (3500., 0.14), (7500., 0.38)] {
             let hi = low(x, fc);
             let mut band: Vec<_> = hi.iter().zip(&lo).map(|(a, b)| a - b).collect();
             lo = hi;
@@ -1419,10 +1409,13 @@ mod fusion {
                     } else {
                         0.
                     };
-                    let change = 0.07 * (delay - band[i]);
+                    let change = 0.045 * (delay - band[i]);
                     band[i] += change;
                     sum[i] += change;
                 }
+            }
+            if amount == 0. {
+                continue;
             }
             let mut weights = [0.; 120];
             let mut pred = vec![0f32; x.len() / 3];
@@ -1439,7 +1432,7 @@ mod fusion {
                 let target = band[3 * i] as f64;
                 let limit = 1.15 * target.abs() + 1e-5;
                 pred[i] = est.clamp(-limit, limit) as f32;
-                let step = 0.22 * (target - est) / norm;
+                let step = 0.18 * (target - est) / norm;
                 for (k, w) in weights.iter_mut().enumerate() {
                     *w = 0.9995 * *w + step * band[3 * (i - 28 - k)] as f64;
                 }
