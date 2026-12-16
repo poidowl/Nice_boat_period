@@ -847,56 +847,56 @@ use crate::kuda::{mouth_spans, text, MoraEvent, TimedUtterance};
 
 // Keep the host at normal speed. The same score drives audio, mask windows,
 // subtitles and mouth motion. Never guess mask offsets on a parse mismatch.
-pub(super) fn timed(reading: &str, targets: &[&str]) -> Option<TimedUtterance> {
-    let text = reading
-        .replace(['/', '|'], "、")
-        .replace(['\'', '’', '#', '0'], "");
-    let sc = score(&text, 1.00).ok()?;
-    let raw = text::parse_moras(&text).into_iter().filter(|m| m != "、");
-    let mut events = Vec::new();
-    let mut timing = sc.timing.iter();
-    for m in raw {
-        let &(a, c, e, devoiced) = timing.next()?;
-        let d = text::decode_mora(&m);
-        events.push(MoraEvent {
-            raw: m,
-            kind: d.kind,
-            c: d.c,
-            v: d.v,
-            pal: d.pal,
-            a: a as f64 / 100.,
-            c_end: c as f64 / 100.,
-            e: e as f64 / 100.,
-            p_len: 0,
-            next_place: None,
-            n_place: None,
-            devoiced,
-            is_phrase_start: false,
-            is_phrase_end: false,
-            is_utt_end: false,
-        });
-    }
-    if timing.next().is_some() || events.is_empty() {
-        return None;
-    }
-    let beep_ranges = crate::kuda::mask_ranges(&events.iter().collect::<Vec<_>>(), targets).ok()?;
+pub(super) fn timed(reading: &str, targets: &[&str]) -> Result<TimedUtterance, String> {
+    let cleaned = reading.replace(['/', '|'], "、").replace(['\'', '’', '#', '0'], "");
+    let text = text::summit_mora_text(&cleaned);
+    let sc = score(&text, 1.00)?;
+    // Use the originating spelling on each timed audio mora. Mouth timing is
+    // a projection of this same list, not a second parse with its own count.
+    let events: Vec<MoraEvent> = sc.timing.iter().map(|m| {
+        let raw = text::to_kata(&text[m.source.clone()]);
+        let d = text::decode_mora(&raw);
+        MoraEvent {
+            raw, kind: d.kind, c: d.c, v: d.v, pal: d.pal,
+            a: m.start as f64 / 100., c_end: m.consonant_end as f64 / 100., e: m.end as f64 / 100.,
+            is_phrase_start: false, is_phrase_end: false, is_utt_end: false,
+            p_len: 0, next_place: None, n_place: None, devoiced: m.devoiced,
+        }
+    }).collect();
+    let masks: Vec<_> = targets.iter().map(|s| text::summit_mora_text(s)).collect();
+    let targets = &masks.iter().map(String::as_str).collect::<Vec<_>>();
+    let beep_ranges = crate::kuda::mask_ranges(&events.iter().collect::<Vec<_>>(), targets)?;
     let n = sc.f0_fr.len() * H;
-    let rows = resolve(&sc, n, register(&text))?;
+    let rows = resolve(&sc, n, register(&text)).ok_or("Summit returned no voice score")?;
     // Keep the original station score for masking and lip sync.
     let y = if std::env::var("KOE_MC_FUSION").as_deref() == Ok("0") {
         None
     } else {
         fusion::render(rows.clone())
     }
-    .or_else(|| super::super::astra_fit::render_mirai(&rows, n))?;
-    Some(TimedUtterance {
+    .or_else(|| super::super::astra_fit::render_mirai(&rows, n)).ok_or("Summit rendered no audio")?;
+    Ok(TimedUtterance {
         sr: 24000,
         pcm: y.into_iter().map(|x| (x * 32767.).round() as i16).collect(),
         voice_route: "Solo02 / Summit Mirai",
         beep_ranges,
-        mora_starts_ms: sc.timing.iter().map(|t| t.0 as u32 * 10).collect(),
+        mora_starts_ms: sc.timing.iter().map(|m| m.start as u32 * 10).collect(),
         mouth: mouth_spans(&events, 0),
     })
+}
+
+#[cfg(test)]
+#[test]
+fn shared_mora_masks_cover_holds_and_w_glides() {
+    let a = timed("ねぇぇ、ウォーター", &["ねぇぇ", "うぉーたー"]).unwrap();
+    let b = timed("ねーー、うぉーたー", &["ねーー", "ウォーター"]).unwrap();
+    assert_eq!(a.mora_starts_ms.len(), 7);
+    assert_eq!(a.beep_ranges.len(), 2);
+    assert_eq!(a.beep_ranges, b.beep_ranges);
+    assert_eq!(a.mora_starts_ms, b.mora_starts_ms);
+    assert_eq!(a.pcm, b.pcm);
+    assert_eq!(*a.mouth, *b.mouth);
+    assert!(timed("ウォーター", &["ねぇ"]).is_err());
 }
 
 // Rust adaptation of TTS-LABO Neon 081987d (MIT, (c) 2026 poidowl):

@@ -1910,20 +1910,21 @@ fn synth_utterance(
         return Err("inconsistent_mask_request".into());
     }
     let robot = matches!(cast_role(speaker), Some(Role::Maru3 | Role::Robo));
-    // Mirai scores the host only. The duo scores each seat before Summit rendering.
-    let direct = if opts.talk_mc && !work_dir.join("summit.off").exists() {
-        solo::summit_voice(spoken_kana, beep_readings)
+    // Mirai scores the host only. Do not silently switch that host's voice
+    // if Summit rejects a line; the caller already logs synthesis failures.
+    let mut timed = if opts.talk_mc && !work_dir.join("summit.off").exists() {
+        solo::summit_voice_checked(spoken_kana, beep_readings)
+            .map_err(|reason| format!("summit_mc_rejected: {reason}"))?
     } else {
-        None
-    };
-    let duo = direct.or_else(|| if is_manzai && (state == AirState::Live || (masked && robot)) {
-        solo::duo_with_masks(speaker, spoken_kana, voice_override, work_dir, &opts, beep_readings)
-    } else {
-        None
-    });
-    let mut timed = match duo {
-        Some(timed) => timed,
-        None => synth_utterance_timed(spoken_kana, &opts, beep_readings)?,
+        let duo = if is_manzai && (state == AirState::Live || (masked && robot)) {
+            solo::duo_with_masks(speaker, spoken_kana, voice_override, work_dir, &opts, beep_readings)
+        } else {
+            None
+        };
+        match duo {
+            Some(timed) => timed,
+            None => synth_utterance_timed(spoken_kana, &opts, beep_readings)?,
+        }
     };
     let mut voice_track = VoiceTrack { body: timed.voice_route, ..Default::default() };
     if masked {
@@ -4039,6 +4040,31 @@ fn manzai_solo_preserves_masks_and_other_speakers() {
         )
         .unwrap()
     };
+    let rejected = synth_utterance(
+        9,
+        Path::new("scripts"),
+        work,
+        &bank,
+        AirState::Live,
+        "司会",
+        "ねぇ※",
+        "ねぇ※",
+        &[],
+        "",
+        SceneCue::default(),
+        "",
+        None,
+        None,
+        "",
+        "",
+        false,
+        true,
+    );
+    assert!(
+        matches!(rejected, Err(ref message) if message.starts_with("summit_mc_rejected: unsupported")),
+        "an unsupported MC line must not fall through to another voice"
+    );
+
     let reference = solo::summit_voice(kana, &[]).unwrap();
     let host = go("司会", AirState::Live, &[], true);
     assert_eq!(host.samples, reference.pcm);
@@ -4395,3 +4421,54 @@ fn human_master_manzai_routine_end_to_end() {
     }
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[cfg(test)]
+#[test]
+fn summit_mc_caller_accepts_loanwords_and_extended_holds() {
+    let bank = VoiceBank::load_optional(Path::new("work/voices.json.example"));
+    let work = std::env::temp_dir().join(format!("mc-mora-route-{}", std::process::id()));
+    std::fs::create_dir_all(&work).unwrap();
+    let go = |raw| {
+        let (display, _, reading) = mini_bunshinkyoku::fuse::split_display_kana_tts(raw);
+        synth_utterance(
+            9, Path::new("scripts"), &work, &bank, AirState::Live, "司会",
+            &display, &reading, &[], "", SceneCue::default(), "", None, None, "",
+            "", false, true,
+        ).unwrap_or_else(|err| panic!("MC line {raw:?}: {err}"))
+    };
+    for raw in ["ウォーター", "うぉーたー", "ウェブ", "うぇぶ", "ウィンドウズ", "ねぇぇ", "ティ", "シェ"] {
+        let utterance = go(raw);
+        assert_eq!(utterance.voice_track.body, "Solo02 / Summit Mirai");
+        assert_eq!(utterance.samples.len() % 240, 0);
+        assert!(!utterance.mouth.is_empty());
+    }
+    let (short, long) = (go("ねぇ"), go("ねぇぇ"));
+    assert!(short.samples.len() < long.samples.len());
+    let explicit = go("ねーー");
+    assert_eq!(long.samples, explicit.samples);
+    assert_eq!(*long.mouth, *explicit.mouth);
+    std::fs::remove_dir_all(work).unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn summit_mc_live_commentary_retains_its_voice() {
+    use mini_bunshinkyoku::kuda::synth::solo;
+    for line in [
+        "えいぞうがちょっとずつ、ゆれてくるわねぇ…",
+        "えいぞうがちょっとずつ、ゆれてくるわねー…",
+        "らいぶこんびまんざいこーでぃんぐ、だいせんにひゃくごかい。こころくじゅうぶんでななさくひんをつくっています。まっくとぴーしーが、つぎのおだいと、なんができたらかんせいかを、ふたりでそうだんしてきめます。",
+        "てんぽがめっちゃあらっぽく、どらまちっくになってたわ。",
+    ] {
+        let voice = solo::summit_voice(line, &[])
+            .unwrap_or_else(|| panic!("live MC fell off Summit: {line}"));
+        assert_eq!(voice.voice_route, "Solo02 / Summit Mirai");
+        assert_eq!(voice.pcm.len() % 240, 0);
+    }
+    let a = solo::summit_voice("ねぇ、そぉやで…", &[]).unwrap();
+    let b = solo::summit_voice("ねー、そーやで…", &[]).unwrap();
+    assert_eq!(a.pcm, b.pcm);
+    assert_eq!(a.mora_starts_ms, b.mora_starts_ms);
+    assert_eq!(*a.mouth, *b.mouth);
+}
+
