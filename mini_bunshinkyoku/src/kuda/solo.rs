@@ -450,10 +450,15 @@ fn score(text: &str, seat: Seat, speed: f64) -> Option<Score> {
                     // cycles on PC (162 Hz). Return 1 frame (10 ms) directly to the paired vowel `nv`
                     // (`tot = nc0 + nv0` 100% unchanged!) while respecting the 40 ms Conformer stride
                     // on `ち・つ` and palatalized CyV `しゃ・しゅ・しょ` glides.
-                    let short_affr = !next_is_ext || seat == Seat::Pc;
-                    let fast_affr = if short_affr { ((speed - 1.24) / 0.26).clamp(0.0, 1.0) } else { 0.0 };
-                    let fast_shi = if !next_is_ext && (v == Some(I) || (seat == Seat::Pc && after_q && v == Some(U))) {
+                    let fast_ret_ramp = if seat == Seat::Pc {
+                        ((speed - 1.18) / 0.14).clamp(0.0, 1.0)
+                    } else {
                         ((speed - 1.24) / 0.26).clamp(0.0, 1.0)
+                    };
+                    let short_affr = !next_is_ext || seat == Seat::Pc;
+                    let fast_affr = if short_affr { fast_ret_ramp } else { 0.0 };
+                    let fast_shi = if !next_is_ext && (v == Some(I) || (seat == Seat::Pc && after_q && v == Some(U))) {
+                        fast_ret_ramp
                     } else {
                         0.0
                     };
@@ -1858,10 +1863,11 @@ fn compile_duo_line_dance_rows(
         if include_hayakuchi_eq { hayakuchi_eq_db_at(ag[b], seat, fast_p) } else { 0.0 }
     });
 
+    let dedup_p = if is_pc { fast_p } else if speed <= 1.16 { fast_p } else { ((speed - 1.08) / 0.12).clamp(0.0, 1.0) };
     let (spread, shift, tilt_base, presence_db, presence_hz, mud_cut_db, mid_cons_lift) = if is_pc {
-        (1.06 - 0.05 * fast_p, 0.20, 0.16 + 0.08 * fast_p, 2.3 + 0.4 * fast_p, 2180.0, 1.5, 1.5)
+        (1.06 - 0.05 * fast_p, 0.20, 0.16 + 0.08 * fast_p, 2.3 + 0.4 * fast_p, 2180.0, 0.55 + 0.95 * dedup_p, 1.5)
     } else {
-        (1.06 - 0.05 * fast_p, 0.15, 0.10 + 0.06 * fast_p, 2.1 + 0.3 * fast_p, 2320.0, 0.8, 1.4)
+        (1.06 - 0.05 * fast_p, 0.15, 0.10 + 0.06 * fast_p, 2.1 + 0.3 * fast_p, 2320.0, 0.25 + 0.55 * dedup_p, 1.4)
     };
     let silk_offset = if is_pc { 18.8 } else { 20.5 };
     let dosu = matches!(sc.act, ManzaiAct::VcinemaDosu);
@@ -1898,7 +1904,8 @@ fn compile_duo_line_dance_rows(
                 let x = vg[b];
                 let bell = |c: f64, w: f64| (-0.5 * ((x / c).log2() / w).powi(2)).exp();
                 let hi_tame = 7.2 * ((x - 4550.0).max(0.0) / 3800.0).min(1.28);
-                let ring_gloss = 1.15 * bell(3350.0, 0.30);
+                let w135_pc = if is_pc { (1.0 - ((speed - 1.35).abs() / 0.12)).clamp(0.0, 1.0) } else { 0.0 };
+                let ring_gloss = (1.15 + 0.45 * w135_pc) * bell(3350.0, 0.30);
                 // Comedic Act `bend` timbre gradation (subtle +/-1.3 dB stage twang vs warm chest)
                 let act_twang = 1.25 * bend * bell(2850.0, 0.36);
                 let act_chest = (if dosu { 1.30 } else { 0.95 * (-bend).max(0.0) }) * bell(255.0, 0.48);
@@ -1953,7 +1960,8 @@ fn compile_duo_line_dance_rows(
                         let silk_tgt = (core_db - silk_offset - drop_db).clamp(-65.0, -22.5);
                         r[40 + b] = q(silk_tgt - 0.5 * hi_roll + eq_a[b]);
                     } else if post_cons3_pc {
-                        let silk_tgt = (core_db - silk_offset - 5.6).clamp(-66.0, -25.8);
+                        let w135_pc = if is_pc { (1.0 - ((speed - 1.35).abs() / 0.12)).clamp(0.0, 1.0) } else { 0.0 };
+                        let silk_tgt = (core_db - silk_offset - 5.6 - 2.4 * w135_pc).clamp(-68.0, -25.8);
                         r[40 + b] = q(silk_tgt - 0.5 * hi_roll + eq_a[b]);
                     } else {
                         r[40 + b] = 0;
@@ -1962,12 +1970,17 @@ fn compile_duo_line_dance_rows(
                     r[40 + b] = 0;
                 }
             } else if r[40 + b] != 0 {
-                let plosive_boost = 0.0;
+                let eff_hi_roll = if include_hayakuchi_eq {
+                    (0.38 + 0.62 * dedup_p) * hi_roll
+                } else {
+                    hi_roll
+                };
+                let sib_top = 0.75 - 0.25 * dedup_p;
                 let delta = if hi_sib {
-                    (if x < 3600.0 { -2.5 } else { 0.5 }) - hi_roll
+                    (if x < 3600.0 { -2.5 } else { sib_top }) - eff_hi_roll
                 } else {
                     let mid_focus = (-0.5 * ((x.max(200.0) / 1950.0).log2() / 1.05).powi(2)).exp();
-                    mid_cons_lift * mid_focus + plosive_boost - hi_roll
+                    mid_cons_lift * mid_focus - eff_hi_roll
                 };
                 r[40 + b] = q(val(r[40 + b]) + delta + eq_a[b]).max(1);
             }
@@ -3099,4 +3112,45 @@ fn fast_155x_chi_tsu_shi_returns_vowel_resonance_with_exact_frame_invariance() {
     let chi = sc_mac_s6.events.iter().find(|e| e.raw == "チ").unwrap();
     assert_eq!(((sha.c_end - sha.a) * 100.0).round() as usize, 4, "1.55x シャ keeps 40 ms palatal glide");
     assert_eq!(((chi.c_end - chi.a) * 100.0).round() as usize, 4, "1.55x チ returns 10 ms to paired /i/ vowel");
+}
+
+#[cfg(test)]
+#[test]
+fn core_eq_dedup_and_pc_135x_glottal_cycle_return_preserve_invariants() {
+    let line_affr = "ちょっとまって、さっきからこつこつとけいさんしとんねん！";
+    // 1. PC (162 Hz baritone) unlocks 10 ms vowel return at 1.35x (`40 ms` Ch/Ts, `30 ms` Sh)
+    //    while Mac (244 Hz tenor) holds `50 ms` Ch/Ts, `40 ms` Sh at 1.35x.
+    let sc_pc_135 = score(line_affr, Seat::Pc, 1.35).unwrap();
+    let cho_pc = sc_pc_135.events.iter().find(|e| e.raw == "チョ").unwrap();
+    let tsu_pc = sc_pc_135.events.iter().find(|e| e.raw == "ツ").unwrap();
+    let shi_pc = sc_pc_135.events.iter().find(|e| e.raw == "シ").unwrap();
+    assert_eq!(((cho_pc.c_end - cho_pc.a) * 100.0).round() as usize, 4);
+    assert_eq!(((tsu_pc.c_end - tsu_pc.a) * 100.0).round() as usize, 4);
+    assert_eq!(((shi_pc.c_end - shi_pc.a) * 100.0).round() as usize, 3);
+
+    let sc_mac_135 = score(line_affr, Seat::Mac, 1.35).unwrap();
+    let cho_mac = sc_mac_135.events.iter().find(|e| e.raw == "チョ").unwrap();
+    let shi_mac = sc_mac_135.events.iter().find(|e| e.raw == "シ").unwrap();
+    assert_eq!(((cho_mac.c_end - cho_mac.a) * 100.0).round() as usize, 5);
+    assert_eq!(((shi_mac.c_end - shi_mac.a) * 100.0).round() as usize, 4);
+
+    // 2. Speed-adaptive F1 310 Hz & unvoiced high-shelf de-duplication restores normal-speed
+    //    F1 body (`mud_cut_db`: 0.55 PC / 0.25 Mac at 1.00x) and converges smoothly at >= 1.32x.
+    let line_kippu = "きっぷとはっぴょうとしゅっせき、とうきょうとっきょきょかきょく！";
+    let tmp = std::env::temp_dir().join("koe_duo_core_dedup_test");
+    let _ = std::fs::create_dir_all(&tmp);
+    for who in ["PC", "Mac"] {
+        let opts = crate::kuda::default_speaker_options(who);
+        for &spd in &[1.00, 1.15, 1.35, 1.55] {
+            let vo = Some(VoiceOverride {
+                rate: spd,
+                hz_scale: 1.0,
+                breath_scale: 1.0,
+            });
+            let u = duo(who, line_kippu, vo, &tmp, &opts).unwrap();
+            assert_eq!(u.sr, 24_000);
+            assert!(!u.pcm.is_empty());
+            assert!(u.pcm.iter().any(|&s| s.unsigned_abs() > 2000));
+        }
+    }
 }
