@@ -646,6 +646,51 @@ impl ManzaiGate {
             }
         }
     }
+
+    /// Ack every manzai seq that the previous air process took with it, as "dropped"
+    /// ("restart_lost"). A line the old process had already pulled from the spool and acked
+    /// "queued" (but never "aired") is gone once that process exits, yet the orchestrator
+    /// keeps waiting for it (its 60 s air timeout) and writes nothing new meanwhile: that
+    /// wait was most of the dead air after every binary deploy or ffmpeg-exit restart.
+    /// Call once at startup, before taking any line. Only "queued" acks newer than
+    /// max_age_ms count; older ones the orchestrator has already given up on.
+    pub fn release_lost_on_restart(&self, now_ms: u64, max_age_ms: u64) -> Vec<u64> {
+        let Ok(bytes) = fs::read(&self.ack) else {
+            return Vec::new();
+        };
+        let tail = &bytes[bytes.len().saturating_sub(ACK_KEEP_BYTES as usize)..];
+        let text = String::from_utf8_lossy(tail);
+        let mut order: Vec<u64> = Vec::new();
+        let mut state: std::collections::HashMap<u64, (bool, u64)> =
+            std::collections::HashMap::new();
+        for ln in text.lines() {
+            let Some(seq) = json_u64(ln, "seq").filter(|s| *s > 0) else {
+                continue;
+            };
+            let Some(st) = json_str(ln, "status") else {
+                continue;
+            };
+            let ts = json_u64(ln, "ts_ms").unwrap_or(0);
+            let e = state.entry(seq).or_insert_with(|| {
+                order.push(seq);
+                (false, 0)
+            });
+            match st.as_str() {
+                "aired" | "dropped" | "skipped" => e.0 = true,
+                "queued" if e.1 == 0 => e.1 = ts,
+                _ => {}
+            }
+        }
+        let mut lost = Vec::new();
+        for seq in order {
+            let (terminal, queued_ts) = state[&seq];
+            if !terminal && queued_ts > 0 && now_ms.saturating_sub(queued_ts) <= max_age_ms {
+                self.ack(seq, "dropped", "restart_lost", 0, 0);
+                lost.push(seq);
+            }
+        }
+        lost
+    }
 }
 
 #[cfg(test)]
@@ -953,5 +998,33 @@ mod tests {
         let (c1, c2) = pick_musical_aizuchi(&l1.speaker, &l1.text, Some(1.06), l1.aizuchi.as_deref());
         assert_eq!(c1, "ん？");
         assert_eq!(c2, "えっ？");
+    }
+
+    #[test]
+    fn restart_releases_only_recent_queued_lines_that_never_aired() {
+        let work = tmp_work("restart_lost");
+        let now = 10_000_000u64;
+        let lines = [
+            format!(r#"{{"seq":11,"status":"queued","reason":"","ts_ms":{},"aired_ts_ms":0,"dur_ms":0}}"#, now - 9_000),
+            format!(r#"{{"seq":11,"status":"aired","reason":"","ts_ms":{},"aired_ts_ms":1,"dur_ms":4000}}"#, now - 8_000),
+            format!(r#"{{"seq":12,"status":"queued","reason":"","ts_ms":{},"aired_ts_ms":0,"dur_ms":0}}"#, now - 5_000),
+            format!(r#"{{"seq":13,"status":"queued","reason":"","ts_ms":{},"aired_ts_ms":0,"dur_ms":0}}"#, now - 500_000),
+            format!(r#"{{"seq":14,"status":"queued","reason":"","ts_ms":{},"aired_ts_ms":0,"dur_ms":0}}"#, now - 4_000),
+            format!(r#"{{"seq":14,"status":"dropped","reason":"persona_drift","ts_ms":{},"aired_ts_ms":0,"dur_ms":0}}"#, now - 3_000),
+            format!(r#"{{"seq":15,"status":"queued","reason":"","ts_ms":{},"aired_ts_ms":0,"dur_ms":0}}"#, now - 1_000),
+        ];
+        fs::write(work.join("manzai_ack.jsonl"), lines.join("
+") + "
+").unwrap();
+        let g = ManzaiGate::new(&work);
+        assert_eq!(g.release_lost_on_restart(now, 120_000), vec![12, 15]);
+        let ack = fs::read_to_string(work.join("manzai_ack.jsonl")).unwrap();
+        assert!(ack.contains(r#""seq":12,"status":"dropped","reason":"restart_lost""#), "{}", ack);
+        // A second start finds nothing left to release.
+        assert!(g.release_lost_on_restart(now + 1, 120_000).is_empty());
+        // No ack file at all is inert.
+        let _ = fs::remove_file(work.join("manzai_ack.jsonl"));
+        assert!(g.release_lost_on_restart(now, 120_000).is_empty());
+        let _ = fs::remove_dir_all(&work);
     }
 }

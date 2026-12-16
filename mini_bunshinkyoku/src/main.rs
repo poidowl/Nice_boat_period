@@ -2667,6 +2667,16 @@ fn main() {
     let mut pending: VecDeque<(String, String, InputSource, &'static str, UtteranceMeta)> =
         VecDeque::new();
     let mut manzai_gate = mini_bunshinkyoku::manzai::ManzaiGate::new(&cfg.work_dir);
+    // Lines the previous process had pulled but never aired died with it: ack them dropped
+    // now so manzai_loop.py writes the next line at once instead of waiting out 60 s.
+    let restart_lost = manzai_gate
+        .release_lost_on_restart(mini_bunshinkyoku::manzai::now_ms(), 120_000);
+    if !restart_lost.is_empty() {
+        eprintln!(
+            "[mini_bunshinkyoku] released {} manzai line(s) lost with the previous process (restart_lost)",
+            restart_lost.len()
+        );
+    }
     let mut spot_due = !matches!(cfg.target, AirTarget::LocalMp4(_))
         && astra_spot::station_work(&cfg.work_dir);
     let mut next_air_id = 1u64;
