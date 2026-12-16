@@ -53,6 +53,7 @@ struct Unit {
 }
 
 pub struct TimedMora {
+    pub resolved_vowel: Option<&'static str>,
     pub source: std::ops::Range<usize>,
     pub start: usize,
     pub consonant_end: usize,
@@ -64,6 +65,7 @@ impl TimedMora {
     fn new(unit: Unit, start: usize, consonant_end: usize, end: usize, devoiced: bool) -> Self {
         Self {
             source: unit.source_start..unit.source_end,
+            resolved_vowel: unit.v,
             start,
             consonant_end,
             end,

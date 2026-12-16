@@ -855,7 +855,20 @@ pub(super) fn timed(reading: &str, targets: &[&str]) -> Result<TimedUtterance, S
     // a projection of this same list, not a second parse with its own count.
     let events: Vec<MoraEvent> = sc.timing.iter().map(|m| {
         let raw = text::to_kata(&text[m.source.clone()]);
-        let d = text::decode_mora(&raw);
+        // A standalone long mark has no vowel. Keep its spelling for masks,
+        // but animate the vowel the score actually sustains.
+        let mut d = text::decode_mora(&raw);
+        if raw == "ー" {
+            use text::Vowel;
+            d.v = match m.resolved_vowel {
+                Some("a") => Some(Vowel::A),
+                Some("i") => Some(Vowel::I),
+                Some("u") => Some(Vowel::U),
+                Some("e") => Some(Vowel::E),
+                Some("o") => Some(Vowel::O),
+                _ => None,
+            };
+        }
         MoraEvent {
             raw, kind: d.kind, c: d.c, v: d.v, pal: d.pal,
             a: m.start as f64 / 100., c_end: m.consonant_end as f64 / 100., e: m.end as f64 / 100.,
@@ -1451,5 +1464,21 @@ mod fusion {
             }
         }
         x.copy_from_slice(&sum);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn host_holds_show_the_scored_vowel() {
+    for (reading, expected) in [
+        ("なーー", "a"), ("にーー", "i"), ("ぬーー", "u"),
+        ("ねー", "e"), ("ねぇぇ", "e"), ("のー", "o"), ("ウォー", "o"),
+    ] {
+        let t = timed(reading, &[]).unwrap();
+        assert!(t.mora_starts_ms.len() >= 2);
+        for &start in &t.mora_starts_ms[1..] {
+            let span = t.mouth.iter().find(|s| s.start_ms <= start && start < s.end_ms).unwrap();
+            assert_eq!(span.shape, expected, "{reading} at {start} ms");
+        }
     }
 }
