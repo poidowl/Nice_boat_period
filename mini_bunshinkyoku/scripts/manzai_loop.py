@@ -87,6 +87,7 @@ import manzai_mc as mc  # noqa: E402
 import mc_brain as mcb  # noqa: E402
 import manzai_selfportrait as sp  # noqa: E402
 import manzai_telemetry as mt  # noqa: E402
+import measured_slots as mslots  # noqa: E402  実測スロット供給（2026-12-17）
 import manzai_topics as tp  # noqa: E402
 import quark_chronicle as qc  # noqa: E402
 import simmer_governor as sg  # noqa: E402
@@ -744,6 +745,7 @@ class Brain:
         使えない返事や通信の失敗は空文字（その行は流さない）。ピー音の語に当たる英語は last_en_beep に残す。"""
         self.last_en_beep = ""
         user = (f"(Previous partner line, do not translate) {prev}\n" if prev else "") + f"Line to translate: {text}"
+        slot_note = mslots.translator_note(text)
         if self.is_inkling():
             ja_toks = INKLING_JA_MAX_TOKENS_BEEP if beep else INKLING_JA_MAX_TOKENS
             to = max(timeout, 8.0) if timeout == 6.0 else timeout
@@ -753,7 +755,7 @@ class Brain:
         body = {
             "model": self.model,
             "messages": [
-                {"role": "system", "content": ja_system_for(k, beep, beat_hint)},
+                {"role": "system", "content": ja_system_for(k, beep, beat_hint) + slot_note},
                 {"role": "user", "content": user},
             ],
             "max_tokens": ja_toks,
@@ -2220,6 +2222,12 @@ class Show:
             + about + f"Recent exchange:\n{self.transcript(self.a.history)}\n\n"
             + f"As {SPEAKER[k]}, write the next line only."
         )
+        try:
+            note = mslots.prompt_note_en(self.work)
+        except Exception:
+            note = ""
+        if note:
+            user += "\n\n" + note
         return system, user
 
     def prompt_for_quark(self, k: str, topic: str) -> tuple[str, str]:
@@ -2245,6 +2253,12 @@ class Show:
             "",
         )
         user = last_partner or f"Look at this live canvas of {theme_en} I am building right now!"
+        try:
+            note = mslots.prompt_note_en(self.work)
+        except Exception:
+            note = ""
+        if note:
+            system += " " + note
         return system, user
 
     def _call_brain_chat(self, brain, system: str, user: str | list[dict], *, max_tokens: int,
@@ -2363,8 +2377,15 @@ class Show:
             auto_topic = topic or "ライブコーディング"
             if self._active_dig is not None and self.edgy_on() and rd.repo_dig_on(self.work) and self._active_dig.autonomy_topic_suffix:
                 auto_topic = f"{auto_topic}{self._active_dig.autonomy_topic_suffix}"
+            auto_input = prev_txt
+            try:
+                note_ja = mslots.prompt_note_ja(self.work)
+            except Exception:
+                note_ja = ""
+            if note_ja:
+                auto_input = f"{prev_txt}\n{note_ja}" if prev_txt else note_ja
             ares = self.autonomy.turn(
-                input_text=prev_txt,
+                input_text=auto_input,
                 speaker=prev_sp,
                 topic=auto_topic,
                 mode_role=mode_role,
@@ -3878,6 +3899,10 @@ def main(argv=None) -> int:
     show = Show(a)
     power_stop = threading.Event()
     mt.start_power_poller(work, power_stop)
+    try:
+        mslots.start(work, getattr(show, "log", None))  # 実測値を measured_metrics.json に書く
+    except Exception:
+        pass
     try:
         show.run(a.rounds)
     except KeyboardInterrupt:
