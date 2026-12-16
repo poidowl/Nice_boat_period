@@ -5,6 +5,10 @@
 #[path = "summit.rs"]
 mod summit;
 pub fn summit_voice(reading: &str, targets: &[&str]) -> Option<crate::kuda::TimedUtterance> {
+    summit_voice_checked(reading, targets).ok()
+}
+
+pub fn summit_voice_checked(reading: &str, targets: &[&str]) -> Result<crate::kuda::TimedUtterance, String> {
     summit::timed(reading, targets)
 }
 

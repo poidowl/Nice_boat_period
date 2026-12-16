@@ -748,7 +748,14 @@ pub fn annotate(text: &str) -> (String, Vec<AccentPhrase>) {
     (clean, phr)
 }
 
-fn collapse_small_long_vowels(s: &str) -> String {
+pub(crate) fn collapse_small_long_vowels(s: &str) -> String {
+    fn as_katakana(c: char) -> char {
+        if ('ぁ'..='ゖ').contains(&c) {
+            char::from_u32(c as u32 + 0x60).unwrap()
+        } else {
+            c
+        }
+    }
     let chars: Vec<char> = s.chars().collect();
     let mut out = String::with_capacity(s.len());
     let mut i = 0;
@@ -758,7 +765,7 @@ fn collapse_small_long_vowels(s: &str) -> String {
         if i + 1 < chars.len() {
             let nx = chars[i + 1];
             let is_long = matches!(
-                (c, nx),
+                (as_katakana(c), as_katakana(nx)),
                 ('ア' | 'カ' | 'サ' | 'タ' | 'ナ' | 'ハ' | 'マ' | 'ヤ' | 'ラ' | 'ワ' | 'ガ' | 'ザ' | 'ダ' | 'バ' | 'パ', 'ァ')
                 | ('イ' | 'キ' | 'シ' | 'チ' | 'ニ' | 'ヒ' | 'ミ' | 'リ' | 'ギ' | 'ジ' | 'ヂ' | 'ビ' | 'ピ', 'ィ')
                 | ('ウ' | 'ク' | 'ス' | 'ツ' | 'ヌ' | 'フ' | 'ム' | 'ユ' | 'ル' | 'グ' | 'ズ' | 'ヅ' | 'ブ' | 'プ', 'ゥ')
