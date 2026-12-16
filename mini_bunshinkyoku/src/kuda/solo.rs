@@ -295,7 +295,7 @@ fn score(text: &str, seat: Seat, speed: f64) -> Option<Score> {
         prior_raw = &m.raw;
         let devoiced = !was_devoiced
             && matches!(v, Some(I | U))
-            && unvoiced(m.c)
+            && (matches!(m.c, C::S | C::Sh | C::H | C::F) || (speed > 1.08 && matches!(m.c, C::Ts | C::K)))
             && next.is_some_and(|n| n.kind == Cv && unvoiced(n.c));
         let raw_c = ticks(m.c);
         let after_q = i > 0 && units[i - 1].kind == Q;
@@ -506,9 +506,9 @@ fn score(text: &str, seat: Seat, speed: f64) -> Option<Score> {
             let (voice, fric, burst) = if j < nc {
                 let phase = (j as f64 + 0.5) / nc as f64;
                 let voiced = match m.c {
-                    C::Y | C::W | C::M | C::N => 0.95,
+                    C::Y | C::W | C::M | C::N => 0.96,
                     C::R => 0.86,
-                    C::B | C::D | C::G => 0.80,
+                    C::B | C::D | C::G => 0.68,
                     C::Z | C::J => 0.82,
                     _ => 0.,
                 };
@@ -516,7 +516,7 @@ fn score(text: &str, seat: Seat, speed: f64) -> Option<Score> {
                     C::S | C::Sh => 0.77,
                     C::H | C::F => 0.61,
                     C::J | C::Z => 0.52,
-                    C::Ts | C::Ch if phase > 0.35 => 0.86,
+                    C::Ts | C::Ch if phase > 0.42 => 0.90,
                     _ => 0.,
                 };
                 let burst_amp = if after_q { 0.59 } else { 0.45 };
@@ -627,7 +627,15 @@ fn rows_with_amount(
         }
         let f = pitch * hz_scale * sc.f0_fr[i] / 286.;
         let old: [f64; 28] = std::array::from_fn(|j| val(m[4 + j]));
-        let body = h.map(|u| interp(&old, erb(u / spread, 28, 10800.)));
+        let body = h.map(|u| {
+            let eff_sp = if seat == Seat::Pc {
+                let oral_w = ((u - 820.0) / 320.0).clamp(0.0, 1.0) * ((3050.0 - u) / 450.0).clamp(0.0, 1.0);
+                spread + (0.99 - spread) * oral_w
+            } else {
+                spread
+            };
+            interp(&old, erb(u / eff_sp, 28, 10800.))
+        });
         let offset = energy(&old, hz(m)) - energy(&body, f);
         set(m, f);
         for j in 0..28 {
@@ -658,7 +666,7 @@ fn soften_air(sc: &Score, rows: &mut [Frame]) {
             let row = &mut rows[i];
             let cut = if i < release && stop {
                 let peak = val(*row[40..].iter().max().unwrap());
-                ((peak + 55.) * 0.48).clamp(0., 8.)
+                ((peak + 45.) * 0.14).clamp(0., 1.8)
             } else if i >= release && hz(row) > 0. && !e.devoiced {
                 (2. * (i - release) as f64 + 1.).min(4.)
             } else {
@@ -750,7 +758,7 @@ fn mac_smile(sc: &Score, rows: &mut [Frame]) {
                 let tint = match j {
                     7..=10 => 1.0,
                     11..=12 => 0.8,
-                    18..=21 => 1.0,
+                    18..=21 => 1.1,
                     23..=24 => (voice - 48. - shape[j]).clamp(0., 2.5),
                     _ => 0.,
                 };
@@ -779,10 +787,10 @@ fn soften_edges(sc: &Score, rows: &mut [Frame]) {
             let dt = if raw_dt > 0.0 { raw_dt * dt_post_scale } else { raw_dt };
             if dt < 1. {
                 let peak = val(*m[46..].iter().max().unwrap());
-                let cut = ((peak + 64.) * 0.10).clamp(0., 1.8);
+                let cut = ((peak + 64.) * 0.08).clamp(0., 1.4);
                 for (x, w) in m[45..]
                     .iter_mut()
-                    .zip([0.15, 0.35, 0.55, 0.75, 0.95, 1., 1.])
+                    .zip([0.10, 0.25, 0.45, 0.65, 0.85, 1., 1.])
                 {
                     if *x > 0 {
                         *x = q(val(*x) - cut * w).max(1);
@@ -798,7 +806,7 @@ fn soften_edges(sc: &Score, rows: &mut [Frame]) {
                 .map(|k| interp(&env, erb(f * k as f64, 28, 10800.)))
                 .fold(-95., f64::max);
             let excess = (strongest - energy(&env, f) + 24.).clamp(0., 8.);
-            let cut = excess * 0.18 * (-0.5 * ((dt - 1.2) / 2.1).powi(2)).exp();
+            let cut = excess * 0.16 * (-0.5 * ((dt - 1.2) / 2.1).powi(2)).exp();
             for (x, w) in m[19..27]
                 .iter_mut()
                 .zip([0.28, 0.88, 1., 1., 1., 0.93, 0.75, 0.16])
@@ -889,17 +897,17 @@ fn apply_hayakuchi_eq(samples: &mut [f32], seat: Seat, speed: f64) {
         Seat::Pc => {
             let (b0, b1, b2, a1, a2) = peaking(275.0, 1.05, -1.6 - 1.0 * fast_p);
             run_biquad(samples, b0, b1, b2, a1, a2);
-            let (b0, b1, b2, a1, a2) = peaking(2150.0, 0.82, 2.2 + 1.2 * fast_p);
+            let (b0, b1, b2, a1, a2) = peaking(2150.0, 0.82, 2.1 + 1.2 * fast_p);
             run_biquad(samples, b0, b1, b2, a1, a2);
-            let (b0, b1, b2, a1, a2) = high_shelf(5300.0, 0.75, -6.2);
+            let (b0, b1, b2, a1, a2) = high_shelf(5150.0, 0.76, -7.2);
             run_biquad(samples, b0, b1, b2, a1, a2);
         }
         Seat::Mac => {
             let (b0, b1, b2, a1, a2) = peaking(320.0, 1.05, -1.0 - 0.6 * fast_p);
             run_biquad(samples, b0, b1, b2, a1, a2);
-            let (b0, b1, b2, a1, a2) = peaking(2300.0, 0.82, 2.0 + 1.1 * fast_p);
+            let (b0, b1, b2, a1, a2) = peaking(2300.0, 0.82, 1.9 + 1.1 * fast_p);
             run_biquad(samples, b0, b1, b2, a1, a2);
-            let (b0, b1, b2, a1, a2) = high_shelf(5200.0, 0.75, -6.0);
+            let (b0, b1, b2, a1, a2) = high_shelf(5100.0, 0.76, -7.0);
             run_biquad(samples, b0, b1, b2, a1, a2);
         }
     }
@@ -951,8 +959,8 @@ fn clear_release(sc: &Score, rows: &mut [Frame]) {
             let peak = val(*row[47..].iter().max().unwrap());
             let need = ((peak + 68.) / 16.).clamp(0., 1.);
             let strength = need.max(0.9 * attack.max(0.57 * hiss)) * hiss;
-            cut(&mut row[14..32], &voice, attack * 0.16);
-            cut(&mut row[45..], &air, strength * 0.28);
+            cut(&mut row[14..32], &voice, attack * 0.14);
+            cut(&mut row[45..], &air, strength * 0.20);
         }
     }
 }
@@ -1985,14 +1993,20 @@ fn wtw(sc: &Score, rows: &mut [Frame], spread: f64, amount: f64) {
 
             // 1. Place-dependent consonant-to-vowel F2 locus transition (scaled cleanly on fast morae):
             let locus_decay = (-u / (1.75 * v_sc)).exp() * amount;
-            let locus_kind = if e.pal || matches!(e.c, C::Sh | C::Ch | C::J | C::Y) {
-                2 // high palatal locus
+            let locus_kind = if matches!(e.c, C::K | C::G) {
+                if e.pal || matches!(v, I | E) {
+                    5 // palatal-velar pinch (/ki, ke, kya, kyu, kyo/)
+                } else if matches!(v, O | U) {
+                    4 // back-velar rounded locus (/ko, ku/ -> NEVER alveolar /to/!)
+                } else {
+                    3 // open-velar locus (/ka/)
+                }
+            } else if e.pal || matches!(e.c, C::Sh | C::Ch | C::J | C::Y) {
+                5 // true high palatal locus (2550 Hz)
             } else if matches!(e.c, C::P | C::B | C::M | C::W | C::F) {
                 1 // low labial locus
             } else if matches!(e.c, C::T | C::D | C::S | C::Z | C::Ts | C::N | C::R) {
-                2 // coronal alveolar locus
-            } else if matches!(e.c, C::K | C::G) {
-                3 // velar pinch
+                2 // coronal alveolar locus (1920 Hz)
             } else {
                 0
             };
@@ -2021,13 +2035,21 @@ fn wtw(sc: &Score, rows: &mut [Frame], spread: f64, amount: f64) {
             };
             let mut next = old;
             for k in 0..17 {
-                let fk = h[k] / spread;
+                let eff_sp = if spread < 0.96 {
+                    let oral_w = ((h[k] - 820.0) / 320.0).clamp(0.0, 1.0) * ((3050.0 - h[k]) / 450.0).clamp(0.0, 1.0);
+                    spread + (0.99 - spread) * oral_w
+                } else {
+                    spread
+                };
+                let fk = h[k] / eff_sp;
                 let aim = interp(&target, erb(fk, 28, 10800.));
                 let bell = |c: f64, w: f64| (-0.5 * ((fk.max(80.) / c).log2() / w).powi(2)).exp();
                 let locus_db = match locus_kind {
-                    1 => locus_decay * (1.45 * bell(740., 0.38) - 1.85 * bell(1750., 0.42)),
-                    2 => locus_decay * (1.75 * bell(2050., 0.38) - 1.05 * bell(880., 0.40)),
-                    3 => locus_decay * (1.65 * bell(1750., 0.30) - 0.80 * bell(720., 0.38)),
+                    1 => locus_decay * (1.55 * bell(740., 0.36) - 1.95 * bell(1800., 0.42)),
+                    2 => locus_decay * (1.80 * bell(1920., 0.36) - 1.15 * bell(880., 0.40)),
+                    3 => locus_decay * (1.85 * bell(1760., 0.28) - 0.85 * bell(720., 0.38)),
+                    4 => locus_decay * (1.95 * bell(1220., 0.28) - 1.65 * bell(2150., 0.38)),
+                    5 => locus_decay * (2.15 * bell(2620., 0.28) - 1.25 * bell(1100., 0.42)),
                     _ => 0.0,
                 };
                 let nasal_db = nasal_amt * (1.55 * bell(290., 0.45) - 2.15 * bell(1060., 0.28));

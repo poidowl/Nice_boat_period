@@ -580,11 +580,15 @@ fn render_koe1_faithful(rows: &[Frame], n: usize, prof: VoiceProfile) -> Option<
     let vg = grid::<28>(10800.);
     let ag = grid::<12>(11000.);
     let mc = prof.is_mc();
+    let leg_scale = match prof {
+        VoiceProfile::DuoMac(fp) | VoiceProfile::DuoPc(fp) => (1.0 - 0.78 * fp).clamp(0.18, 1.0),
+        _ => 1.0,
+    };
     let (spread, shift, tilt_base, presence_db, presence_hz, mud_cut_db, mid_cons_lift) = match prof {
-        VoiceProfile::Mc => (1.12, -0.8, 0.06, 2.1, 2250.0, 0.6, 1.5),
+        VoiceProfile::Mc => (1.12, -0.8, 0.06, 2.0, 2250.0, 0.6, 1.4),
         VoiceProfile::DuoGeneric => (1.16, 0.0, 0.0, 1.8, 2250.0, 0.5, 0.8),
-        VoiceProfile::DuoMac(fp) => (1.06 - 0.05 * fp, 0.15, 0.10 + 0.06 * fp, 2.3 + 0.3 * fp, 2320.0, 0.8, 1.6),
-        VoiceProfile::DuoPc(fp) => (1.06 - 0.05 * fp, 0.20, 0.16 + 0.08 * fp, 2.5 + 0.4 * fp, 2180.0, 1.5, 1.6),
+        VoiceProfile::DuoMac(fp) => (1.06 - 0.05 * fp, 0.15, 0.10 + 0.06 * fp, 2.1 + 0.3 * fp, 2320.0, 0.8, 1.4),
+        VoiceProfile::DuoPc(fp) => (1.06 - 0.05 * fp, 0.20, 0.16 + 0.08 * fp, 2.3 + 0.4 * fp, 2180.0, 1.5, 1.5),
     };
     let mut pitches: Vec<f64> = rows.iter().map(hz).filter(|&f| f > 60.).collect();
     pitches.sort_unstable_by(f64::total_cmp);
@@ -608,7 +612,7 @@ fn render_koe1_faithful(rows: &[Frame], n: usize, prof: VoiceProfile) -> Option<
                 }
                 let x = vg[b];
                 let bell = |c: f64, w: f64| (-0.5 * ((x / c).log2() / w).powi(2)).exp();
-                let hi_tame = 7.0 * ((x - 4600.0).max(0.0) / 4000.0).min(1.25);
+                let hi_tame = 7.2 * ((x - 4550.0).max(0.0) / 3800.0).min(1.28);
                 let db = val(r[4 + b])
                     + tilt_base * (x.max(120.0) / 1200.0).log2()
                     - mud_cut_db * bell(310.0, 0.52)
@@ -618,20 +622,25 @@ fn render_koe1_faithful(rows: &[Frame], n: usize, prof: VoiceProfile) -> Option<
             }
         }
         let is_vot_head = on && !prev_on;
+        // Detect alveolar sibilants (peak air in >= 4.8 kHz bins 9..=11) so mid_cons_lift never pulls /s/ into /sh/!
+        let hi_sib = r[49..52].iter().copied().max().unwrap_or(0) > r[45..49].iter().copied().max().unwrap_or(0) + 4;
         for b in 0..12 {
             if r[40 + b] == 0 {
                 continue;
             }
             let x = ag[b];
-            let hi_roll = 9.0 * ((x - 5200.0).max(0.0) / 3400.0).min(1.45);
+            let hi_roll = 11.5 * ((x - 5250.0).max(0.0) / 2800.0).min(1.55);
             let delta = if on {
                 if is_vot_head {
-                    -1.2 - hi_roll
+                    -1.0 - hi_roll
                 } else {
-                    -5.0 - 5.5 * ((x - 1800.0).max(0.0) / 2400.0).min(1.0) - hi_roll
+                    -5.2 - 5.8 * ((x - 1800.0).max(0.0) / 2300.0).min(1.0) - hi_roll
                 }
+            } else if hi_sib {
+                // Keep /s, ts/ high groove razor-clean: trim <3.6 kHz spill by -2.5 dB!
+                (if x < 3600.0 { -2.5 } else { 0.8 }) - hi_roll
             } else {
-                let mid_focus = (-0.5 * ((x.max(200.0) / 1900.0).log2() / 1.05).powi(2)).exp();
+                let mid_focus = (-0.5 * ((x.max(200.0) / 1950.0).log2() / 1.05).powi(2)).exp();
                 mid_cons_lift * mid_focus - hi_roll
             };
             r[40 + b] = super::q(val(r[40 + b]) + delta).max(1);
@@ -646,8 +655,7 @@ fn render_koe1_faithful(rows: &[Frame], n: usize, prof: VoiceProfile) -> Option<
         out
     };
 
-    // Continuous Vocal-Tract Resonance & Subglottal Legato Bridge across single medial voiceless consonants
-    // (1..=7 frames = 10..70 ms with active consonant air, excluding silent pauses & >=8-frame `っ` geminates!).
+    // Parseval Unity-RMS Place-Tracked Vocal-Tract Legato Bridge across 1..=7 frame single medial consonants
     const H24: usize = 240;
     let mut idx = 1;
     let mut rng_leg = 0x73a9_5c1du32;
@@ -658,31 +666,39 @@ fn render_koe1_faithful(rows: &[Frame], n: usize, prof: VoiceProfile) -> Option<
             let mut u1 = idx + 1;
             let mut has_cons_air = false;
             let mut silent_closure_frames = 0usize;
+            let mut peak_air_bin = 7usize;
+            let mut peak_air_val = 0u8;
             for f_i in u0..n_rows {
                 if hz(&shaped[f_i]) > 60. {
                     u1 = f_i;
                     break;
                 }
                 u1 = f_i + 1;
-                let max_air = shaped[f_i][40..52].iter().copied().max().unwrap_or(0);
-                if max_air >= 72 {
+                for ab in 0..12 {
+                    let av = shaped[f_i][40 + ab];
+                    if av > peak_air_val {
+                        peak_air_val = av;
+                        peak_air_bin = ab;
+                    }
+                }
+                if peak_air_val >= 72 {
                     has_cons_air = true;
                 }
-                if max_air < 46 {
+                if shaped[f_i][40..52].iter().copied().max().unwrap_or(0) < 46 {
                     silent_closure_frames += 1;
                 }
             }
             let gap_frames = u1 - u0;
-            // Geminate `っ` (`silent_closure_frames >= 4` & `gap_frames >= 7`) or comma pause (`!has_cons_air`) stays deep silent!
             let is_single_medial_cons = has_cons_air
                 && gap_frames <= 7
                 && silent_closure_frames <= 3
                 && u1 < n_rows
                 && hz(&shaped[u1]) > 60.;
             if is_single_medial_cons {
+                let is_stop_like = silent_closure_frames >= 1 || shaped[u0][2] < 80 || (u1 > u0 && shaped[u1 - 1][2] < 80);
                 let s_ref_prev = u0.saturating_sub(2) * H24;
-                let s_bridge_start = u0 * H24 - 140.min(u0 * H24);
-                let s_bridge_end = (u1 * H24 + 140).min(y.len());
+                let s_bridge_start = u0 * H24 - 120.min(u0 * H24);
+                let s_bridge_end = (u1 * H24 + 80).min(y.len());
                 if s_ref_prev + H24 <= y.len() && s_bridge_end > s_bridge_start {
                     let prev_rms = (y[s_ref_prev..s_ref_prev + H24]
                         .iter()
@@ -704,45 +720,37 @@ fn render_koe1_faithful(rows: &[Frame], n: usize, prof: VoiceProfile) -> Option<
                     };
                     let ref_rms = 0.5 * (prev_rms + next_rms);
                     let period = (24000.0 / hz(&shaped[u0 - 1]).clamp(110.0, 360.0)).round() as usize;
-                    let best_b = (8..20)
-                        .max_by_key(|&b| shaped[u0 - 1][4 + b].max(shaped[u1][4 + b]))
-                        .unwrap_or(13);
-                    let f_cav = vg[best_b].clamp(750.0, 2500.0);
+                    // Track consonant's own place peak (`ag[peak_air_bin]`) clamped to vocal-tract cavity [920..2750 Hz]
+                    let f_cav = ag[peak_air_bin].clamp(920.0, 2750.0);
                     let r_pole = (-PI * 460.0 / 24000.0).exp();
                     let r2 = r_pole * r_pole;
                     let cw = (TAU * f_cav / 24000.0).cos();
                     let a1 = 2.0 * r_pole * cw;
                     let a2 = -r2;
-                    // Exact Parseval unity-RMS gain for uniform [-1, 1] white noise (Var = 1/3):
-                    let denom_p = ((1.0 + r2).powi(2) - 4.0 * r2 * cw * cw).max(1e-6);
-                    let g_pole = (3.0 * (1.0 - r2) * denom_p / (1.0 + r2)).sqrt();
+                    let denom = ((1.0 + r2) * (1.0 + r2) - 4.0 * r2 * cw * cw).max(1e-6);
+                    let g_pole = (3.0 * (1.0 - r2) * denom / (1.0 + r2)).sqrt();
 
-                    let is_stop_like = silent_closure_frames >= 1;
                     let span_len = s_bridge_end - s_bridge_start;
                     for k in 0..span_len {
                         let pos = s_bridge_start + k;
                         let dt_sec = k as f64 / 24000.0;
                         let u = k as f64 / span_len.max(1) as f64;
                         let echo = if pos >= period { y[pos - period] as f64 } else { 0.0 };
-                        // Smooth 14ms vocal-tract decay eliminates abrupt 6.5ms sin^2 zero-chopping (パクパク)
-                        // while letting stops dip naturally at u~0.42 before releasing their VOT aspiration ramp!
-                        let ring = echo * (-dt_sec / 0.014).exp() * (1.0 - u).powi(2);
                         rng_leg = rng_leg.wrapping_mul(1664525).wrapping_add(1013904223);
                         let wn = (rng_leg as f64 / 2147483648.0) - 1.0;
                         let cav = g_pole * wn + a1 * bp1 + a2 * bp2;
                         bp2 = bp1;
                         bp1 = cav;
-                        let env = if is_stop_like {
-                            if u < 0.44 {
-                                0.32 * (1.0 - 0.35 * (u / 0.44))
-                            } else {
-                                0.22 + 0.78 * (PI * (u - 0.44) / 0.56).sin()
-                            }
+                        if is_stop_like {
+                            let stop_tail = (1.0 - u / 0.44).max(0.0);
+                            let ring = echo * (-dt_sec / 0.013).exp() * stop_tail * stop_tail;
+                            let env = if u < 0.72 { 0.24 * (1.0 - 0.55 * (u / 0.72)) } else { 0.08 };
+                            y[pos] += (leg_scale * (0.55 * ring + cav * ref_rms * env)) as f32;
                         } else {
-                            0.44 + 0.56 * (PI * u).sin()
-                        };
-                        let breath_bridge = cav * ref_rms * (if is_stop_like { 0.23 } else { 0.28 }) * env;
-                        y[pos] += (0.58 * ring + breath_bridge) as f32;
+                            let ring = echo * (-dt_sec / 0.018).exp() * (1.0 - 0.65 * u);
+                            let env = 0.48 + 0.52 * (PI * u).sin();
+                            y[pos] += (leg_scale * (0.60 * ring + cav * ref_rms * 0.28 * env)) as f32;
+                        }
                     }
                 }
             }
@@ -753,7 +761,7 @@ fn render_koe1_faithful(rows: &[Frame], n: usize, prof: VoiceProfile) -> Option<
     }
 
     if mc {
-        let alpha = (-TAU * 5800.0 / 24000.0).exp();
+        let alpha = (-TAU * 5850.0 / 24000.0).exp();
         let mut lp = 0.0f64;
         for s in &mut y {
             lp = (1.0 - alpha) * (*s as f64) + alpha * lp;
