@@ -69,6 +69,7 @@ VALID_SFX = ("none", "drumroll", "slap", "chime", "cricket", "laugh")
 VALID_BLOCKINGS = ("std", "close", "wide", "swap")
 VALID_THEMES = ("kotatsu", "cyber", "ninkyo", "breeze")
 VALID_PROPS = ("none", "pudding", "stove", "oden", "tea", "watt")
+VALID_STAGE_ACTING_MOODS = ("calm", "rage", "data", "sleepy", "hype")
 VALID_EMOTIONS = (
     "angry", "shocked", "rage", "tsukkomi",
     "excited", "happy", "proud", "playful",
@@ -90,6 +91,7 @@ REPO_NATIVE_TOPICS = (
     "照明と小道具",
     "客席とドラム",
     "出囃子と退場",
+    "早着替え失敗",
 )
 
 REPO_TOPIC_SET = frozenset(REPO_NATIVE_TOPICS)
@@ -97,7 +99,8 @@ SORAMIMI_TOPICS = frozenset(("空耳の証拠", "耳の監査係"))
 YOSOUYA_TOPIC = "構図の予想屋"
 FACTCHECK_TOPIC = "捏造テロップ"
 ENTERTAINER_TOPICS = frozenset(("照明と小道具", "客席とドラム"))
-DEBAYASHI_TOPICS = frozenset(("出囃子と退場",))
+QUICK_CHANGE_TOPIC = "早着替え失敗"
+DEBAYASHI_TOPICS = frozenset(("出囃子と退場", QUICK_CHANGE_TOPIC))
 FEINT_EXP_PREFIX = "yosou_feint_"
 ENTERTAINER_EXP_PREFIX = "ent_show_"
 _MANAGED_STAGE_PREFIXES = (FEINT_EXP_PREFIX, ENTERTAINER_EXP_PREFIX)
@@ -1253,6 +1256,36 @@ def apply_stage_blocking_feint(
     return (exp_id if ok else ""), saved_origin
 
 
+def stage_acting_mood(mood_or_emotion: str) -> str:
+    """`TurnDigPlan.emotion` 等の感情名を M1 `src/stage.rs` `ActingMood::from_tag` が物理描画する5タグ
+    (`rage`=額メガネ飛び上がり, `sleepy`=ZZZ沈み込み, `data`=シアンレーザー計測バイザー, `hype`=歓喜ジャンプ, `calm`=平常) へ変換する。"""
+    t = (mood_or_emotion or "").strip().lower()
+    if not t:
+        return ""
+    if t in ("rage", "beep", "angry", "tsukkomi"):
+        return "rage"
+    if t in ("sleepy", "sink", "tired", "sigh"):
+        return "sleepy"
+    if t in ("data", "cold", "deadpan", "analytical", "sarcastic"):
+        return "data"
+    if t in ("hype", "jump", "excited", "happy", "proud", "playful", "shocked", "smug"):
+        return "hype"
+    if t in ("calm", "awkward"):
+        return "calm"
+    return ""
+
+
+def peek_backstage_guest_name(work: Path) -> str:
+    """`<work>/stage.json` で出番待ちしている舞台裏ゲスト名 (`guest_name`) を非破壊で読み取る。"""
+    cur = _read_json_dict(Path(work) / "stage.json")
+    if not cur:
+        return ""
+    raw_g = str(cur.get("guest_name") or "").strip()
+    if not raw_g:
+        return ""
+    return sanitize_fossil_text(raw_g, max_chars=16)
+
+
 def apply_entertainer_stage_cue(
     work: Path,
     *,
@@ -1265,7 +1298,7 @@ def apply_entertainer_stage_cue(
     cue_ja: str = "舞台演出",
 ) -> tuple[str, dict]:
     """`deryou_kritik.py` の `guest_name`/`gene`/`row`/`kritik_id` を完全に温存したまま、
-    `<work>/stage.json` の照明 (`theme`)・卓上小道具 (`prop`)・カメラ構図 (`blocking`) をショーマン演出へ切り替える。"""
+    `<work>/stage.json` の照明 (`theme`)・卓上小道具 (`prop`)・カメラ構図 (`blocking`)・演技物理 (`mood`) をショーマン演出へ切り替える。"""
     if not entertainer_on(work):
         return "", {}
     thm = theme if theme in VALID_THEMES else "kotatsu"
@@ -1299,6 +1332,7 @@ def apply_entertainer_stage_cue(
         }
 
     base = dict(cur) if is_fresh else {}
+    norm_mood = stage_acting_mood(mood) or stage_acting_mood(str(base.get("mood") or ""))
     exp_id = f"{ENTERTAINER_EXP_PREFIX}r{max(0, int(round_no))}_t{max(0, int(turn_idx))}_{thm}_{prp}_{blk}"
     plan = {
         "schema_version": 1,
@@ -1313,7 +1347,7 @@ def apply_entertainer_stage_cue(
         "blocking": blk,
         "accent_line": 0,
         "accent_blocking": "",
-        "mood": str(mood or base.get("mood") or ""),
+        "mood": str(norm_mood or mood or base.get("mood") or ""),
         "prop": "" if prp == "none" else prp,
         "guest_name": str(base.get("guest_name") or ""),
         "gene": str(base.get("gene") or ""),
@@ -2516,6 +2550,218 @@ def detect_recent_airlog_exit(work: Path, *, now_ts: float | None = None, max_ag
     return -1
 
 
+@dataclass(frozen=True)
+class QuickChangeBotchSpec:
+    """舞台袖へ引っ込んで秒でUターン再登場する瞬間の『舞台裏3秒早着替え失敗芸』4演目スペック。
+    開幕の出囃子登場 → 相方の見た目ツッコミ → 前半の胸ポケット持ち出しボケ＆ノリツッコミ → 終盤退場天丼まで一気通貫で笑いを重ねる。"""
+    key: str
+    theme: str
+    prop: str
+    prop_ja: str
+    blocking: str
+    walkon_emotion: str
+    cue_ja: str
+    walkon_en: str
+    walkon_ja: str
+    settle_en: str
+    settle_ja: str
+    pocket_item_en: str
+    pocket_item_ja: str
+    pocket_nori_ja: str
+    exit_tendon_en: str
+    exit_tendon_ja: str
+
+
+QUICK_CHANGE_BOTCH_ROUTINES: tuple[QuickChangeBotchSpec, ...] = (
+    # 0) 額メガネ＆ボタン掛け違い＋熱々おでん鍋（`exit_count == 1` の初回回転ドアは `ninkyo` + `swap` を維持！）
+    QuickChangeBotchSpec(
+        key="forehead_glasses_oden",
+        theme="ninkyo",
+        prop="oden",
+        prop_ja="熱々おでん鍋",
+        blocking="swap",
+        walkon_emotion="rage",  # stage.rs `ActingMood::RageBeep` -> メガネが額 (`gy=-24.0`) にずり上がる物理ギャグ！
+        cue_ja="早着替え失敗(おでんと額メガネ)",
+        walkon_en=(
+            "In our frantic quick-change in the dark wings, you shoved your glasses up onto your forehead, "
+            "buttoned your jacket crooked, and carried a steaming hot oden pot straight out to the center mic!"
+        ),
+        walkon_ja=(
+            "暗がりの袖で早着替えに失敗してメガネはおでこにずり上がったままボタンは掛け違い、"
+            "おまけに裏方の熱々おでん鍋まで抱えて飛び出してきた"
+        ),
+        settle_en=(
+            "Roast your partner for marching out with crooked buttons, glasses stuck up on their forehead, "
+            "and a steaming oden pot sitting right beside the mic!"
+        ),
+        settle_ja=(
+            "『いやメガネおでこに上げたままボタン掛け違えて、何で熱々のおでん鍋まで抱えて出てきとんねん！』"
+            "と見た目と小道具の早着替え大事故を丸ごとツッコめ"
+        ),
+        pocket_item_en="a yellow mustard packet and a broth-soaked daikon radish",
+        pocket_item_ja="練りからし袋と出汁しみしみ大根",
+        pocket_nori_ja=(
+            "『おーい出汁よう染みて美味そうやな…って誰が漫才中に胸ポケットから大根と練りからし出すねん！』"
+        ),
+        exit_tendon_en="our steaming oden pot quick-change disaster",
+        exit_tendon_ja="『次はおでん鍋かぶって出てくる気か、もうええわ！』",
+    ),
+    # 1) 上着裏返しパジャマ＆寝ぼけZZZ＋揺れる特大プリン（`stage.rs` `ActingMood::SleepySink` で ZZZ 浮遊！）
+    QuickChangeBotchSpec(
+        key="pajama_zzz_pudding",
+        theme="kotatsu",
+        prop="pudding",
+        prop_ja="特大プリン",
+        blocking="close",
+        walkon_emotion="sleepy",
+        cue_ja="早着替え失敗(パジャマとプリン)",
+        walkon_en=(
+            "In our frantic quick-change in the dark wings, you pulled your jacket on inside-out over striped "
+            "sleepwear with ZZZ bubbles floating and carried a wobbly custard pudding out to the center mic!"
+        ),
+        walkon_ja=(
+            "袖の早着替えで上着を裏返しに羽織って下からパジャマが丸見え、頭に寝ぼけのZZZを浮かべたまま"
+            "プルプル揺れる特大プリンを卓上に載せて飛び出してきた"
+        ),
+        settle_en=(
+            "Roast your partner for shuffling out half-asleep in inside-out sleepwear with a wobbly custard "
+            "pudding shaking beside the center mic!"
+        ),
+        settle_ja=(
+            "『上着裏返しでパジャマ丸見えやし寝ぼけまなこのまま特大プリン揺らして出てくるな！』"
+            "と寝起き早着替え事故を明るくツッコめ"
+        ),
+        pocket_item_en="a satin sleep mask and a tiny silver caramel spoon",
+        pocket_item_ja="アイマスクとカラメル用の銀さじ",
+        pocket_nori_ja=(
+            "『ほなカラメルたっぷり掛けて一口…やあらへん、袖で熟睡してプリン食う気満々やないか！』"
+        ),
+        exit_tendon_en="our half-asleep pajama and custard pudding fiasco",
+        exit_tendon_ja="『袖で布団敷いてプリン食うな、もうええわ！』",
+    ),
+    # 2) 近未来レーザー計測バイザー誤装着＋昭和の赤い石油ストーブ（`stage.rs` `ActingMood::ColdData` バイザー起動！）
+    QuickChangeBotchSpec(
+        key="laser_visor_stove",
+        theme="cyber",
+        prop="stove",
+        prop_ja="赤い石油ストーブ",
+        blocking="swap",
+        walkon_emotion="analytical",
+        cue_ja="早着替え失敗(レーザー眼鏡とストーブ)",
+        walkon_en=(
+            "In our frantic quick-change in the dark wings, a glowing cyan DATA OK visor snapped onto your face "
+            "while you lugged an old-school red kerosene stove under neon cyber lights to the center mic!"
+        ),
+        walkon_ja=(
+            "暗がりの早着替えで顔にサイバー計測バイザーが誤作動装着されたまま、"
+            "ネオン照明のど真ん中へ昭和の赤い石油ストーブを抱えて飛び出してきた"
+        ),
+        settle_en=(
+            "Roast the absurd clash of a glowing cyan DATA OK visor paired with an old-school red kerosene stove "
+            "at the center mic!"
+        ),
+        settle_ja=(
+            "『顔は近未来のレーザー計測バイザーやのに抱えてるん昭和の赤い石油ストーブて、時代設定バグっとるやろ！』"
+            "とSFと昭和の早着替え混線をツッコめ"
+        ),
+        pocket_item_en="a tangled extension cord and a loose green ground wire",
+        pocket_item_ja="絡まった延長コードとアース線",
+        pocket_nori_ja=(
+            "『よしアース線つないで安全第一…って石油ストーブに延長コード要らんやろ、袖から何ちぎってきたんや！』"
+        ),
+        exit_tendon_en="our cyber visor and red kerosene stove mismatch",
+        exit_tendon_ja="『またストーブ抱えて配線絡まる気か、もうええわ！』",
+    ),
+    # 3) 二人の衣装テレコ入れ違い（袖ダボダボ×腹パツパツ）＋襟元の光る電力計プラグ（`ActingMood::HypeJump`！）
+    QuickChangeBotchSpec(
+        key="size_swap_watt",
+        theme="breeze",
+        prop="watt",
+        prop_ja="光る電力計プラグ",
+        blocking="close",
+        walkon_emotion="excited",
+        cue_ja="早着替え失敗(衣装入れ違いと電力計)",
+        walkon_en=(
+            "In our frantic quick-change in the dark wings, we grabbed each other's jackets so one has sleeves "
+            "flapping way too long and the other has buttons about to pop, with a glowing watt meter clipped on!"
+        ),
+        walkon_ja=(
+            "袖の暗がりで二人の衣装をテレコに着てしまい片方は袖ダボダボ・片方は腹パツパツのまま、"
+            "襟元に光る電力計プラグをぶら下げて飛び出してきた"
+        ),
+        settle_en=(
+            "Roast how we swapped jackets in the dark wings with oversized flapping sleeves versus popping buttons "
+            "and a live watt meter dangling at the center mic!"
+        ),
+        settle_ja=(
+            "『おい暗がりで衣装テレコに着てもうて袖ダボダボと腹パツパツやし、何で襟から電力計ぶら下げとんねん！』"
+            "とコンビ丸ごとの早着替え失敗をツッコめ"
+        ),
+        pocket_item_en="a tube of thermal cooling paste and a throat lozenge",
+        pocket_item_ja="相方の冷却グリスとのど飴",
+        pocket_nori_ja=(
+            "『おっちょうど喉渇いててんサンキュー…ってこれのど飴の隣の冷却グリスやないか、塗ったら声凍るわ！』"
+        ),
+        exit_tendon_en="our swapped jackets and dangling watt-meter chaos",
+        exit_tendon_ja="『次は袖で二人まとめて絡まるわ、もうええわ！』",
+    ),
+)
+
+
+def pick_quick_change_botch(round_no: int, exit_count: int) -> QuickChangeBotchSpec:
+    """退場回数 (`exit_count >= 1` なら `exit_count - 1`、初回 `0` なら `round_no - 1`) に応じて4演目を順番に回す。"""
+    base_idx = (int(exit_count) - 1) if int(exit_count) >= 1 else max(0, int(round_no) - 1)
+    return QUICK_CHANGE_BOTCH_ROUTINES[base_idx % len(QUICK_CHANGE_BOTCH_ROUTINES)]
+
+
+def _build_quick_change_pocket_plan(
+    botch: QuickChangeBotchSpec,
+    *,
+    is_tsukkomi_step: bool,
+    raw_role: str,
+) -> TurnDigPlan:
+    """早着替え失敗の第二波ギャグ（前半 `early_spot` ペア）：
+    掛け違えた上着のポケットから舞台裏の珍品をドヤ顔で取り出す (`chime`) → 相方が一度ノッてからハリセン一閃 (`slap`) する大阪伝統ノリツッコミ！"""
+    tie_canvas = " beside our live 3D canvas" if raw_role in ("drawer", "watcher") else ""
+    if not is_tsukkomi_step:
+        return TurnDigPlan(
+            kind="quick_change_pocket_boke",
+            en_note=(
+                "[QUICK-CHANGE POCKET LEFTOVER GAG 1/2] Mid-conversation, pat your crooked quick-change jacket pocket "
+                f"and proudly pull out {botch.pocket_item_en} that got stuffed in there backstage, acting like it is "
+                f"a brilliant secret prop for our current theme{tie_canvas}! (Write plain ASCII English only.)"
+            ),
+            ja_translator_note=(
+                f" 【早着替え失敗・ポケット珍品ボケ（二段目）】話の途中で慌てて着替えた上着のポケットをまさぐり、"
+                f"袖から紛れ込んだ「{botch.pocket_item_ja}」をキラッと取り出して『実は今回の秘密兵器や！』とドヤ顔でボケろ。"
+            ),
+            vision_note=f"Quick-change pocket gag 1/2: pull out {botch.pocket_item_en} with a smug grin!",
+            autonomy_topic_suffix=f"（早着替え追撃ボケ：着替え損ねた上着のポケットから「{botch.pocket_item_ja}」を取り出してドヤ顔）",
+            quark_note=f" Pocket gag 1/2: pull out {botch.pocket_item_en} from your botched jacket!",
+            emotion="smug",
+            sfx_cue="chime",
+        )
+
+    return TurnDigPlan(
+        kind="quick_change_pocket_tsukkomi",
+        en_note=(
+            "[QUICK-CHANGE POCKET NORI-TSUKKOMI 2/2] Do a classic Osaka play-along-then-snap nori-tsukkomi! "
+            f"Play along warmly with your partner's {botch.pocket_item_en} for half a beat, then snap back hard "
+            f"with a crisp paper-fan slap asking why backstage leftovers are coming out mid-show{tie_canvas}! "
+            "(Write plain ASCII English only.)"
+        ),
+        ja_translator_note=(
+            f" 【早着替え失敗・大阪伝統ノリツッコミ＆ハリセン一閃】相方がポケットから出した「{botch.pocket_item_ja}」に"
+            f"一瞬だけ楽しそうにノッてから即座にひっくり返し、{botch.pocket_nori_ja}のように勢いよくハリセンでツッコみつつ本題へ戻せ。"
+        ),
+        vision_note="Quick-change pocket gag 2/2: play along half a beat, then fire a crisp Osaka nori-tsukkomi slap!",
+        autonomy_topic_suffix=f"（早着替えノリツッコミ：「{botch.pocket_item_ja}」に一瞬ノッてからハリセン一閃で叩き落とす）",
+        quark_note=" Pocket gag 2/2: play along half a beat, then fire a sharp Osaka nori-tsukkomi!",
+        emotion="tsukkomi",
+        sfx_cue="slap",
+    )
+
+
 def _build_debayashi_walkon_plan(
     *,
     is_revolving_return: bool,
@@ -2529,14 +2775,43 @@ def _build_debayashi_walkon_plan(
     topic: str,
     raw_role: str,
     verbose_walkon_note: bool = False,
+    botch: QuickChangeBotchSpec | None = None,
+    guest_name: str = "",
 ) -> TurnDigPlan:
-    """ラウンド開幕 (`turn_idx=0, 1`) の出囃子ドラムロール登場・センターマイク定位置ズーム・回転ドア即再登場計画。"""
-    thm_en, thm_ja = theme_labels(theme)
+    """ラウンド開幕 (`turn_idx=0, 1`) の出囃子ドラムロール登場・センターマイク定位置ズーム・回転ドア3秒早着替え失敗再登場計画。"""
+    use_thm = botch.theme if (is_revolving_return and not is_partner_settle and botch is not None) else theme
+    thm_en, thm_ja = theme_labels(use_thm)
     tp_clean = (topic or "").strip()
     tie_canvas = " beside our live 3D canvas" if raw_role in ("drawer", "watcher") else ""
+    guest_clean = sanitize_fossil_text(guest_name, max_chars=16) if guest_name else ""
 
     if is_partner_settle:
         if is_revolving_return:
+            if botch is not None:
+                return TurnDigPlan(
+                    kind="entertainer_revolving_door_tsukkomi",
+                    en_note=(
+                        "[REVOLVING-DOOR WALK-ON 2/2 - QUICK-CHANGE BOTCH TSUKKOMI] Your partner just burst back "
+                        f"to the center mic after barely {max(1, reentry_sec)} seconds backstage in a hilarious "
+                        f"3-second quick-change disaster! {botch.settle_en} Settle at the center mic riding the "
+                        f"crowd laugh and receive today's opening premise{tie_canvas}! (Write plain ASCII English only.)"
+                    ),
+                    ja_translator_note=(
+                        " 【出囃子・回転ドア即再登場ツッコミ（定位置マイク整列）】相方が袖から秒でUターンして早着替えに大失敗した姿を受け、"
+                        f"{botch.settle_ja}。笑いを取りつつセンターマイク定位置で話を受けろ。"
+                    ),
+                    vision_note=(
+                        "Revolving-door walk-on 2/2: roast our botched 3-second quick-change outfit and desk prop "
+                        "as we settle at the center mic!"
+                    ),
+                    autonomy_topic_suffix=(
+                        f"（出囃子受け：袖から秒でUターンして「{botch.prop_ja}」抱えた早着替え大失敗をツッコんで定位置整列）"
+                    ),
+                    quark_note=" Walk-on 2/2: roast our 3-second quick-change disaster at the center mic!",
+                    emotion="happy",
+                    sfx_cue="laugh",
+                    is_debayashi_settle=True,
+                )
             return TurnDigPlan(
                 kind="entertainer_revolving_door_tsukkomi",
                 en_note=(
@@ -2571,6 +2846,46 @@ def _build_debayashi_walkon_plan(
 
     if is_revolving_return:
         sec_s = max(1, int(reentry_sec))
+        if botch is not None:
+            guest_en = (
+                " Nearly colliding with our waiting backstage guest in the dark wings made the scramble even worse!"
+                if guest_clean else ""
+            )
+            guest_ja = (
+                f"袖の暗がりで出番待ちの「{guest_clean}」と鉢合わせして慌てた拍子に、"
+                if guest_clean else ""
+            )
+            return TurnDigPlan(
+                kind="entertainer_revolving_door_return",
+                en_note=(
+                    "[STAGE DEBAYASHI & REVOLVING-DOOR U-TURN WALK-ON] Our walk-on snare debayashi is rolling "
+                    f"under {thm_en}! We exited to the theater wings just {sec_s} seconds ago and attempted a "
+                    f"reckless 3-second backstage quick-change before marching right back out! {botch.walkon_en}"
+                    f"{guest_en} Crack one uproarious self-aware Osaka gag about this botched quick-change U-turn, "
+                    f"then pivot smoothly into your opening casual take{tie_canvas}! (Write plain ASCII English only.)"
+                ),
+                ja_translator_note=(
+                    f" 【出囃子＆回転ドア即再登場（花道飛び出し）】出囃子のドラムロールと「{thm_ja}」に乗って飛び出しつつ、"
+                    f"{guest_ja}{botch.walkon_ja}ドタバタ劇（『袖へ引っ込んで3秒で早着替えしようとしたら大失敗してまた出てきてもうた！』）を"
+                    f"爆笑の掴みに変えてから「{tp_clean or '今回の話'}」へ自然に入れ（秒数などの数字は無理に入れなくてよい）。"
+                ),
+                vision_note=(
+                    f"Revolving-door 3-second quick-change botch ({botch.key})! Laugh off our backstage scramble "
+                    "and launch the round!"
+                ),
+                autonomy_topic_suffix=(
+                    f"（出囃子＆3秒早着替え失敗：袖でUターンついでに早着替えに失敗し「{botch.prop_ja}」抱えて飛び出す爆笑開幕）"
+                ),
+                quark_note=" Revolving-door debayashi: joke about our botched 3-second backstage quick-change!",
+                emotion=botch.walkon_emotion,
+                sfx_cue="drumroll",
+                ent_theme=botch.theme,
+                ent_prop=botch.prop,
+                ent_blocking=botch.blocking,
+                ent_cue_ja=botch.cue_ja,
+                ent_round_no=round_no,
+                ent_turn_idx=turn_idx,
+            )
         return TurnDigPlan(
             kind="entertainer_revolving_door_return",
             en_note=(
@@ -2637,10 +2952,40 @@ def _build_wing_exit_callback_plan(
     round_no: int,
     turn_idx: int,
     raw_role: str,
+    botch: QuickChangeBotchSpec | None = None,
 ) -> TurnDigPlan:
-    """終盤 `ochi_callback` で大げさに舞台袖へ手を振って退場しようとする前振り → 『どうせすぐまた出てくるやろ！』で締める二段退場計画。"""
+    """終盤 `ochi_callback` で大げさに舞台袖へ手を振って退場しようとする前振り → 早着替え天丼で締める二段退場計画。"""
     tie_canvas = " beside our live 3D canvas" if raw_role in ("drawer", "watcher") else ""
     if not is_final_ochi:
+        if botch is not None:
+            return TurnDigPlan(
+                kind="entertainer_wing_exit_setup",
+                en_note=(
+                    "[GRAND WING-EXIT FAREWELL - QUICK-CHANGE DOUBLE-DOWN SETUP] Wave dramatically toward the theater "
+                    f"wings{tie_canvas} riding the crowd laughter, shamelessly boasting that after "
+                    f"{botch.exit_tendon_en} we will pull off an even faster ultra-speed quick-change backstage "
+                    "before popping right back out! (Write plain ASCII English only.)"
+                ),
+                ja_translator_note=(
+                    " 【大見得・舞台袖退場ボケ（早着替え懲りず前振り）】客席の爆笑を浴びながら舞台袖へ大げさに手を振り、"
+                    f"『ほな惜しまれつつ袖へ退場して、次は「{botch.prop_ja}」ごとさらに高速の早着替えキメてすぐまた出てくるわ！』"
+                    "と懲りずに大見得を切って相方の最終ツッコミへパスを出せ。"
+                ),
+                vision_note="Wing-exit setup: wave toward the wings boasting an even faster backstage quick-change!",
+                autonomy_topic_suffix=(
+                    f"（退場天丼ボケ：「{botch.prop_ja}」の早着替え失敗に懲りず次はさらに高速着替えしてすぐ戻ると大見得）"
+                ),
+                quark_note=" Wing-exit setup: boast about attempting an even faster quick-change backstage!",
+                emotion="happy",
+                sfx_cue="laugh",
+                ent_theme="breeze",
+                ent_prop="none",
+                ent_blocking="swap",
+                ent_cue_ja="舞台袖退場挨拶",
+                ent_round_no=round_no,
+                ent_turn_idx=turn_idx,
+                is_entertainer_callback=True,
+            )
         return TurnDigPlan(
             kind="entertainer_wing_exit_setup",
             en_note=(
@@ -2665,6 +3010,28 @@ def _build_wing_exit_callback_plan(
             ent_round_no=round_no,
             ent_turn_idx=turn_idx,
             is_entertainer_callback=True,
+        )
+
+    if botch is not None:
+        return TurnDigPlan(
+            kind="entertainer_wing_exit_ochi",
+            en_note=(
+                "[GRAND WING-EXIT FINAL OCHI - QUICK-CHANGE TENDON] Land a razor-sharp closing Osaka tsukkomi "
+                f"punchline calling back {botch.exit_tendon_en} and roasting your partner for planning another "
+                "backstage quick-change disaster on our rapid U-turn! (Write plain ASCII English only, one short punchy sentence.)"
+            ),
+            ja_translator_note=(
+                f" 【退場演出・早着替え天丼の最終オチ回収】{botch.exit_tendon_ja}のように、"
+                f"開幕の「{botch.prop_ja}」早着替え大事故を天丼回収する28字以内のキレ味鋭い大阪弁ツッコミでスパッと落とせ。"
+                "オチの後の余計な一言は絶対書くな。"
+            ),
+            vision_note=f"Final wing-exit Tendon punchline: call back {botch.exit_tendon_en} right on the walk-off!",
+            autonomy_topic_suffix=f"（最終オチ天丼回収：「{botch.prop_ja}」の早着替え失敗を天丼ツッコミで回収して袖へ引き揚げ）",
+            quark_note=" Final punchline: roast our next backstage quick-change disaster right on the exit!",
+            emotion="tsukkomi",
+            sfx_cue="none",
+            is_entertainer_callback=True,
+            is_final_ochi_turn=True,
         )
 
     return TurnDigPlan(
@@ -2883,6 +3250,9 @@ class RepoExcavator:
         self._round_revolving_armed: bool = False
         self._round_revolving_aired: bool = False
         self._round_reentry_sec: int = 0
+        self._quick_change_seq: int = 0
+        self._armed_quick_change: QuickChangeBotchSpec | None = None
+        self._round_pocket_gag_armed: bool = False
 
         # ラウンド単位の空耳天丼状態
         self._round_no: int = -1
@@ -2996,6 +3366,8 @@ class RepoExcavator:
         self._round_revolving_armed = False
         self._round_revolving_aired = False
         self._round_reentry_sec = 0
+        self._armed_quick_change = None
+        self._round_pocket_gag_armed = False
         self._last_aired_sfx = ""
         self._pending_turn_plan = None
         if repo_dig_on(self.work):
@@ -3021,6 +3393,8 @@ class RepoExcavator:
         is_debayashi_walkon = dig.kind in ("entertainer_debayashi_walkon", "entertainer_revolving_door_return")
         is_bookend_stage_cue = is_debayashi_walkon or dig.kind == "entertainer_wing_exit_setup"
         if dig.kind == "entertainer_revolving_door_return":
+            if not self._round_revolving_aired:
+                self._quick_change_seq += 1
             self._round_revolving_aired = True
 
         # 出囃子の受けターン (`turn_idx == 1`) でセンターマイク定位置 (`std`) へ滑らかにカメラを戻す
@@ -3577,17 +3951,21 @@ class RepoExcavator:
                         cb_plan = TurnDigPlan(**{**cb_plan.__dict__, "emotion": "", "sfx_cue": "none"})
                     return self._store_turn_plan(cb_plan, is_final_ochi=True)
 
-            # (E) 出囃子＆舞台袖への大見得退場演出（「すぐまた出てくるんやろうけど」メタ退場オチ回収）
+            # (E) 出囃子＆舞台袖への大見得退場演出（「すぐまた出てくるんやろうけど」＋早着替え失敗の天丼オチ回収）
             if debayashi_on(self.work) and (
                 tp_clean in DEBAYASHI_TOPICS
                 or self._round_revolving_aired
             ):
+                exit_botch = self._armed_quick_change
+                if exit_botch is None and tp_clean == QUICK_CHANGE_TOPIC:
+                    exit_botch = pick_quick_change_botch(int(round_no), self._quick_change_seq + 1)
                 if is_pre_ochi:
                     exit_pre = _build_wing_exit_callback_plan(
                         is_final_ochi=False,
                         round_no=int(round_no),
                         turn_idx=idx,
                         raw_role=raw_role,
+                        botch=exit_botch,
                     )
                     if not repo_sfx_on(self.work):
                         exit_pre = TurnDigPlan(**{**exit_pre.__dict__, "emotion": "", "sfx_cue": "none"})
@@ -3598,12 +3976,13 @@ class RepoExcavator:
                         round_no=int(round_no),
                         turn_idx=idx,
                         raw_role=raw_role,
+                        botch=exit_botch,
                     )
                     if not repo_sfx_on(self.work):
                         exit_ochi = TurnDigPlan(**{**exit_ochi.__dict__, "emotion": "", "sfx_cue": "none"})
                     return self._store_turn_plan(exit_ochi, is_final_ochi=True)
 
-        # 1.5) 開幕『出囃子・花道登場 ＆ 回転ドア即再登場』(`tot >= 4` の `turn_idx == 0, 1`)
+        # 1.5) 開幕『出囃子・花道登場 ＆ 回転ドア3秒早着替え失敗再登場』(`tot >= 4` の `turn_idx == 0, 1`)
         if tot >= 4 and idx in (0, 1) and not is_ochi_window and debayashi_on(self.work):
             _, hosp_thm, _, _, slot_en, slot_ja = jst_hospitality_profile()
             if idx == 0:
@@ -3623,17 +4002,23 @@ class RepoExcavator:
                     if rv_ec not in self._facts:
                         self._facts.append(rv_ec)
                 want_revolving = (
+                    tp_clean == QUICK_CHANGE_TOPIC
+                ) or (
                     tp_clean in DEBAYASHI_TOPICS and (self._exit_count >= 1 or reentry_s > 0)
                 ) or (
                     reentry_s > 0 and not self._prev_round_did_revolving_gag
                 )
                 self._round_revolving_armed = bool(want_revolving)
-                self._round_reentry_sec = max(1, reentry_s) if reentry_s > 0 else 5
+                self._round_reentry_sec = max(1, reentry_s) if reentry_s > 0 else 3
+                self._armed_quick_change = (
+                    pick_quick_change_botch(int(round_no), self._quick_change_seq + 1)
+                    if want_revolving else None
+                )
                 walk_plan = _build_debayashi_walkon_plan(
                     is_revolving_return=want_revolving,
                     is_partner_settle=False,
                     reentry_sec=self._round_reentry_sec,
-                    theme="ninkyo" if want_revolving else hosp_thm,
+                    theme=(self._armed_quick_change.theme if self._armed_quick_change else hosp_thm),
                     slot_en=slot_en,
                     slot_ja=slot_ja,
                     round_no=int(round_no),
@@ -3641,16 +4026,24 @@ class RepoExcavator:
                     topic=tp_clean,
                     raw_role=raw_role,
                     verbose_walkon_note=(tp_clean in (*DEBAYASHI_TOPICS, *ENTERTAINER_TOPICS)),
+                    botch=self._armed_quick_change,
+                    guest_name=peek_backstage_guest_name(self.work),
                 )
                 if not repo_sfx_on(self.work):
                     walk_plan = TurnDigPlan(**{**walk_plan.__dict__, "emotion": "", "sfx_cue": "none"})
                 return self._store_turn_plan(walk_plan)
 
-            # idx == 1: 相方の受けでセンターマイク定位置 (`std`) へカメラを落ち着かせる
+            # idx == 1: 相方の受けで早着替え大失敗をツッコみつつセンターマイク定位置 (`std`) へカメラを落ち着かせる
+            is_rev_settle = bool(
+                self._round_revolving_aired
+                or (tp_clean in DEBAYASHI_TOPICS and self._round_revolving_armed)
+            )
+            if is_rev_settle and self._armed_quick_change is None:
+                self._armed_quick_change = pick_quick_change_botch(int(round_no), self._quick_change_seq + 1)
             settle_plan = _build_debayashi_walkon_plan(
-                is_revolving_return=bool(self._round_revolving_aired or (tp_clean in DEBAYASHI_TOPICS and self._round_revolving_armed)),
+                is_revolving_return=is_rev_settle,
                 is_partner_settle=True,
-                reentry_sec=max(1, self._round_reentry_sec or 5),
+                reentry_sec=max(1, self._round_reentry_sec or 3),
                 theme=hosp_thm,
                 slot_en=slot_en,
                 slot_ja=slot_ja,
@@ -3658,6 +4051,7 @@ class RepoExcavator:
                 turn_idx=idx,
                 topic=tp_clean,
                 raw_role=raw_role,
+                botch=(self._armed_quick_change if is_rev_settle else None),
             )
             if not repo_sfx_on(self.work):
                 settle_plan = TurnDigPlan(**{**settle_plan.__dict__, "emotion": "", "sfx_cue": "none"})
@@ -3858,6 +4252,37 @@ class RepoExcavator:
                         **{**ent_plan.__dict__, "emotion": "", "sfx_cue": "none"}
                     )
                 return self._store_turn_plan(ent_plan)
+
+        # 2-D) 舞台裏3秒早着替え失敗の第二波コメディ：『ポケット持ち出し珍品ボケ (chime) → 大阪伝統ノリツッコミ＆ハリセン一閃 (slap)』！
+        #   - お題が「早着替え失敗」のとき、または回転ドア早着替え再登場が発動したラウンドで他の緊急テレメトリ・未消費空耳がないときに前半ペアで追撃！
+        if (
+            in_early_pair
+            and debayashi_on(self.work)
+            and (not is_repo_topic or tp_clean in DEBAYASHI_TOPICS)
+        ):
+            has_unconsumed_sora = (
+                self._latest_unconsumed_soramimi is not None or self._armed_soramimi is not None
+            )
+            want_pocket_gag = (
+                tp_clean == QUICK_CHANGE_TOPIC
+                or (self._round_pocket_gag_armed and idx == early_spot + 1)
+                or (self._round_revolving_aired and not has_unconsumed_sora)
+            )
+            if want_pocket_gag:
+                if self._armed_quick_change is None:
+                    self._armed_quick_change = pick_quick_change_botch(int(round_no), self._quick_change_seq + 1)
+                is_nori_tsukkomi = bool(idx == early_spot + 1 and self._round_pocket_gag_armed)
+                self._round_pocket_gag_armed = True
+                pocket_plan = _build_quick_change_pocket_plan(
+                    self._armed_quick_change,
+                    is_tsukkomi_step=is_nori_tsukkomi,
+                    raw_role=raw_role,
+                )
+                if not repo_sfx_on(self.work):
+                    pocket_plan = TurnDigPlan(
+                        **{**pocket_plan.__dict__, "emotion": "", "sfx_cue": "none"}
+                    )
+                return self._store_turn_plan(pocket_plan)
 
         hook: FossilHook | None = None
         if spotlight:
@@ -4468,6 +4893,19 @@ def _self_test() -> None:
         )
         st_settled = _read_json_dict(w / "stage.json")
         assert st_settled["blocking"] == "std" and st_settled["theme"] == "cyber", st_settled
+
+        assert stage_acting_mood("rage") == "rage" and stage_acting_mood("sleepy") == "sleepy"
+        assert stage_acting_mood("analytical") == "data" and stage_acting_mood("excited") == "hype"
+        p_pkt0 = ex.plan_turn(
+            round_no=7, turn_idx=2, total_turns=10, speaker_key="maru3",
+            role="drawer", topic="早着替え失敗", stage="rikutsu_boso", gap_ms=-45, firepower_tier=2,
+        )
+        assert p_pkt0 is not None and p_pkt0.kind == "quick_change_pocket_boke" and p_pkt0.sfx_cue == "chime", p_pkt0
+        p_pkt1 = ex.plan_turn(
+            round_no=7, turn_idx=3, total_turns=10, speaker_key="robo",
+            role="watcher", topic="早着替え失敗", stage="rikutsu_boso", gap_ms=-95, firepower_tier=3,
+        )
+        assert p_pkt1 is not None and p_pkt1.kind == "quick_change_pocket_tsukkomi" and p_pkt1.sfx_cue == "slap", p_pkt1
 
         p_exit_pre = ex.plan_turn(
             round_no=7, turn_idx=8, total_turns=10, speaker_key="maru3",

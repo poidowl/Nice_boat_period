@@ -1303,6 +1303,242 @@ class RepoDigTests(unittest.TestCase):
             show._activate_turn_beat(0, "maru3", "drawer", "出囃子と退場")
             self.assertNotIn(show._active_dig.kind, ("entertainer_debayashi_walkon", "entertainer_revolving_door_return"))
 
+    def test_quick_change_botch_four_routines_acting_mood_bridge_and_cf_reading_contract(self):
+        # 1) `stage.rs` `ActingMood::from_tag` 5正規タグへの完全橋渡し検証
+        self.assertIn("早着替え失敗", rd.REPO_NATIVE_TOPICS)
+        self.assertIn("早着替え失敗", L.TOPICS)
+        for em in rd.VALID_EMOTIONS:
+            mapped = rd.stage_acting_mood(em)
+            self.assertIn(mapped, rd.VALID_STAGE_ACTING_MOODS, f"{em} -> {mapped}")
+        self.assertEqual(rd.stage_acting_mood("rage"), "rage")
+        self.assertEqual(rd.stage_acting_mood("sleepy"), "sleepy")
+        self.assertEqual(rd.stage_acting_mood("analytical"), "data")
+        self.assertEqual(rd.stage_acting_mood("excited"), "hype")
+        self.assertEqual(rd.stage_acting_mood("calm"), "calm")
+        self.assertEqual(rd.stage_acting_mood(""), "")
+
+        # 2) 4演目 × ゲスト有無 × 全役回り × 6種のギャグ段（登場・ツッコミ・ポケット珍品・ノリツッコミ・退場前振り・退場天丼）の衛生検査
+        self.assertEqual(len(rd.QUICK_CHANGE_BOTCH_ROUTINES), 4)
+        self.assertEqual(
+            (rd.pick_quick_change_botch(2, 1).theme, rd.pick_quick_change_botch(2, 1).blocking),
+            ("ninkyo", "swap"),
+        )
+        checked = 0
+        for botch in rd.QUICK_CHANGE_BOTCH_ROUTINES:
+            self.assertIn(botch.theme, rd.VALID_THEMES)
+            self.assertIn(botch.prop, rd.VALID_PROPS)
+            self.assertIn(botch.blocking, rd.VALID_BLOCKINGS)
+            self.assertIn(rd.stage_acting_mood(botch.walkon_emotion), rd.VALID_STAGE_ACTING_MOODS)
+            for guest in ("", "金のまねき猫", "福助人形"):
+                for raw_role in ("drawer", "watcher", "boke", "tsukkomi"):
+                    plans = [
+                        rd._build_debayashi_walkon_plan(
+                            is_revolving_return=True, is_partner_settle=False, reentry_sec=3,
+                            theme=botch.theme, slot_en="evening yose", slot_ja="夜席",
+                            round_no=2, turn_idx=0, topic="早着替え失敗", raw_role=raw_role,
+                            botch=botch, guest_name=guest,
+                        ),
+                        rd._build_debayashi_walkon_plan(
+                            is_revolving_return=True, is_partner_settle=True, reentry_sec=3,
+                            theme=botch.theme, slot_en="evening yose", slot_ja="夜席",
+                            round_no=2, turn_idx=1, topic="早着替え失敗", raw_role=raw_role,
+                            botch=botch, guest_name=guest,
+                        ),
+                        rd._build_quick_change_pocket_plan(botch, is_tsukkomi_step=False, raw_role=raw_role),
+                        rd._build_quick_change_pocket_plan(botch, is_tsukkomi_step=True, raw_role=raw_role),
+                        rd._build_wing_exit_callback_plan(
+                            is_final_ochi=False, round_no=2, turn_idx=8, raw_role=raw_role, botch=botch,
+                        ),
+                        rd._build_wing_exit_callback_plan(
+                            is_final_ochi=True, round_no=2, turn_idx=9, raw_role=raw_role, botch=botch,
+                        ),
+                    ]
+                    for pl in plans:
+                        for ef in (pl.en_note, pl.vision_note, pl.quark_note):
+                            self.assertTrue(all(32 <= ord(c) <= 126 for c in ef), ef)
+                            self.assertTrue(bool(guard.clean_en(ef, max_chars=650)), ef)
+                        blob = (
+                            f"{pl.en_note} {pl.ja_translator_note} {pl.vision_note} "
+                            f"{pl.quark_note} {pl.autonomy_topic_suffix}"
+                        )
+                        self.assertFalse(guard.has_unfilled_placeholder(blob), blob)
+                        self.assertFalse(guard.has_datetime_or_measured_claim(blob), blob)
+                        self.assertTrue(rd.is_prompt_hygiene_clean(blob), blob)
+                        checked += 1
+        self.assertEqual(checked, 4 * 3 * 4 * 6)
+
+        # 3) macOS 実機では `kanji_kana.rs` 同一の `CFStringTokenizer` で新演目・固有お題に読み落ち (`EMPTY_LATIN`) がゼロであることを検証
+        if sys.platform == "darwin":
+            import ctypes
+            import re as _re
+
+            cf = ctypes.cdll.LoadLibrary("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+            enc_utf8 = 0x08000100
+            attr_latin = 1 << 16
+
+            class _CFRange(ctypes.Structure):
+                _fields_ = [("location", ctypes.c_long), ("length", ctypes.c_long)]
+
+            cf.CFStringCreateWithCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]
+            cf.CFStringCreateWithCString.restype = ctypes.c_void_p
+            cf.CFStringGetLength.argtypes = [ctypes.c_void_p]
+            cf.CFStringGetLength.restype = ctypes.c_long
+            cf.CFStringTokenizerCreate.argtypes = [ctypes.c_void_p, ctypes.c_void_p, _CFRange, ctypes.c_ulong, ctypes.c_void_p]
+            cf.CFStringTokenizerCreate.restype = ctypes.c_void_p
+            cf.CFStringTokenizerAdvanceToNextToken.argtypes = [ctypes.c_void_p]
+            cf.CFStringTokenizerAdvanceToNextToken.restype = ctypes.c_ulong
+            cf.CFStringTokenizerGetCurrentTokenRange.argtypes = [ctypes.c_void_p]
+            cf.CFStringTokenizerGetCurrentTokenRange.restype = _CFRange
+            cf.CFStringTokenizerCopyCurrentTokenAttribute.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+            cf.CFStringTokenizerCopyCurrentTokenAttribute.restype = ctypes.c_void_p
+            cf.CFStringCreateMutableCopy.argtypes = [ctypes.c_void_p, ctypes.c_long, ctypes.c_void_p]
+            cf.CFStringCreateMutableCopy.restype = ctypes.c_void_p
+            cf.CFStringTransform.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_bool]
+            cf.CFStringTransform.restype = ctypes.c_bool
+            cf.CFStringGetCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_long, ctypes.c_uint32]
+            cf.CFStringGetCString.restype = ctypes.c_bool
+            cf.CFRelease.argtypes = [ctypes.c_void_p]
+            kanji_re = _re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff々〆ヵヶ]")
+
+            def _dropped_tokens(txt: str) -> list[str]:
+                s_ref = cf.CFStringCreateWithCString(None, txt.encode("utf-8"), enc_utf8)
+                n16 = cf.CFStringGetLength(s_ref)
+                tr_ref = cf.CFStringCreateWithCString(None, b"Latin-Hiragana", enc_utf8)
+                tok = cf.CFStringTokenizerCreate(None, s_ref, _CFRange(0, n16), 0, None)
+                u16 = txt.encode("utf-16-le")
+                bad: list[str] = []
+                while cf.CFStringTokenizerAdvanceToNextToken(tok) != 0:
+                    rg = cf.CFStringTokenizerGetCurrentTokenRange(tok)
+                    piece = u16[rg.location * 2:(rg.location + rg.length) * 2].decode("utf-16-le")
+                    if not kanji_re.search(piece):
+                        continue
+                    lat = cf.CFStringTokenizerCopyCurrentTokenAttribute(tok, attr_latin)
+                    if lat:
+                        mut = cf.CFStringCreateMutableCopy(None, 0, lat)
+                        cf.CFStringTransform(mut, None, tr_ref, False)
+                        buf = ctypes.create_string_buffer(512)
+                        cf.CFStringGetCString(mut, buf, 512, enc_utf8)
+                        hira = buf.value.decode("utf-8").strip()
+                        cf.CFRelease(mut)
+                        cf.CFRelease(lat)
+                        if not hira:
+                            bad.append(piece)
+                    else:
+                        bad.append(piece)
+                cf.CFRelease(tok)
+                cf.CFRelease(tr_ref)
+                cf.CFRelease(s_ref)
+                return bad
+
+            for tp in rd.REPO_NATIVE_TOPICS:
+                self.assertEqual(_dropped_tokens(tp), [], tp)
+            for b in rd.QUICK_CHANGE_BOTCH_ROUTINES:
+                for ja_s in (b.cue_ja, b.prop_ja, b.walkon_ja, b.settle_ja, b.pocket_item_ja, b.pocket_nori_ja, b.exit_tendon_ja):
+                    self.assertEqual(_dropped_tokens(ja_s), [], ja_s)
+
+    def test_quick_change_botch_full_comedy_feast_through_live_show(self):
+        with tempfile.TemporaryDirectory() as d:
+            w = Path(d)
+            _seed_backstage_strata(w)
+            (w / "mimi_kansa.jsonl").write_text("", encoding="utf-8")
+            (w / "yosou_kouzu.jsonl").write_text("", encoding="utf-8")
+            (w / "stage.json").write_text(
+                json.dumps({
+                    "schema_version": 1,
+                    "exp_id": "exp_r90_sc_000900",
+                    "stance": "hold",
+                    "ts": int(time.time()),
+                    "ttl_sec": 2400,
+                    "theme": "kotatsu",
+                    "blocking": "std",
+                    "mood": "calm",
+                    "prop": "",
+                    "guest_name": "金のまねき猫",
+                    "gene": "gold-bell",
+                }, ensure_ascii=False),
+                encoding="utf-8",
+            )
+
+            a = L.build_args(["--work", d, "--no-mc", "--no-detect-model", "--beep-rate", "0", "--ahead", "60"])
+            L.apply_cast(a)
+            b_robo = FakeBrain("robo", "PC")
+            b_maru = FakeBrain("maru3", "Mac")
+            show = L.Show(a, brains={"robo": b_robo, "maru3": b_maru})
+
+            # お題「早着替え失敗」で4ラウンド回し、4演目すべての（1）演技物理 mood＋照明＋小道具＋ゲスト衝突カメオ、
+            # （2）相方の見た目ツッコミ、（3）ポケット珍品ボケ(chime) → 大阪伝統ノリツッコミ＆ハリセン(slap) → 客席笑い余韻(laugh)、
+            # （4）懲りない高速早着替え宣言 → 小道具固有の天丼オチ＆薄暮退場クレーン まで完走検証！
+            expected_quads = [
+                ("ninkyo", "oden", "swap", "rage", "熱々おでん鍋", "練りからし袋と出汁しみしみ大根", "次はおでん鍋かぶって出てくる気か"),
+                ("kotatsu", "pudding", "close", "sleepy", "特大プリン", "アイマスクとカラメル用の銀さじ", "袖で布団敷いてプリン食うな"),
+                ("cyber", "stove", "swap", "data", "赤い石油ストーブ", "絡まった延長コードとアース線", "またストーブ抱えて配線絡まる気か"),
+                ("breeze", "watt", "close", "hype", "光る電力計プラグ", "相方の冷却グリスとのど飴", "次は袖で二人まとめて絡まるわ"),
+            ]
+
+            for rnd_idx, (exp_thm, exp_prp, exp_blk, exp_mood, exp_prop_ja, exp_pkt_ja, exp_exit_ja) in enumerate(expected_quads, start=1):
+                show.round = rnd_idx
+                show.lines.clear()
+                show.en_lines.clear()
+                show._begin_round_beats(10)
+
+                # Turn 0: 出囃子ドラムロール + 3秒早着替え大失敗 + 舞台裏ゲスト「金のまねき猫」鉢合わせカメオ + stage.rs ActingMood 物理駆動
+                show._activate_turn_beat(0, "maru3", "drawer", "早着替え失敗")
+                self.assertEqual(show._active_dig.kind, "entertainer_revolving_door_return")
+                self.assertEqual(show._active_dig.sfx_cue, "drumroll")
+                self.assertTrue(show.air_llm("maru3", "drawer", "早着替え失敗"))
+                self.assertIn("金のまねき猫", b_maru.seen_beat_hints[-1])
+                self.assertIn(exp_prop_ja, b_maru.seen_beat_hints[-1])
+                st_t0 = json.loads((w / "stage.json").read_text(encoding="utf-8"))
+                self.assertEqual(
+                    (st_t0["theme"], st_t0["prop"], st_t0["blocking"], st_t0["mood"], st_t0["guest_name"]),
+                    (exp_thm, exp_prp, exp_blk, exp_mood, "金のまねき猫"),
+                )
+
+                # Turn 1: 相方が見た目と小道具を丸ごとツッコみ (`laugh`)、カメラと舞台は元の `std` / `calm` へ滑らかに復帰
+                show._activate_turn_beat(1, "robo", "watcher", "早着替え失敗")
+                self.assertEqual(show._active_dig.kind, "entertainer_revolving_door_tsukkomi")
+                self.assertEqual(show._active_dig.sfx_cue, "laugh")
+                self.assertTrue(show.air_llm("robo", "watcher", "早着替え失敗"))
+                st_t1 = json.loads((w / "stage.json").read_text(encoding="utf-8"))
+                self.assertEqual((st_t1["exp_id"], st_t1["blocking"], st_t1["mood"]), ("exp_r90_sc_000900", "std", "calm"))
+
+                # Turn 2: 掛け違えた上着の胸ポケットから舞台裏の珍品をキラッと取り出す追撃ボケ (`chime`)
+                show._activate_turn_beat(2, "maru3", "drawer", "早着替え失敗")
+                self.assertEqual(show._active_dig.kind, "quick_change_pocket_boke")
+                self.assertEqual(show._active_dig.sfx_cue, "chime")
+                self.assertTrue(show.air_llm("maru3", "drawer", "早着替え失敗"))
+                self.assertIn(exp_pkt_ja, b_maru.seen_beat_hints[-1])
+
+                # Turn 3: 相方が半拍ノッてからハリセン一閃で叩き落とす大阪伝統ノリツッコミ (`slap`)
+                show._activate_turn_beat(3, "robo", "watcher", "早着替え失敗")
+                self.assertEqual(show._active_dig.kind, "quick_change_pocket_tsukkomi")
+                self.assertEqual(show._active_dig.sfx_cue, "slap")
+                self.assertTrue(show.air_llm("robo", "watcher", "早着替え失敗"))
+                sp_t3 = json.loads(sorted((w / "manzai_spool").glob("*.json"))[-1].read_text(encoding="utf-8"))
+                self.assertEqual(sp_t3.get("sfx_cue"), "slap")
+
+                # Turn 4: ハリセン一閃の直後ターンに客席の笑いさざ波 (`laugh`) が自律追従！
+                show._activate_turn_beat(4, "maru3", "drawer", "早着替え失敗")
+                self.assertTrue(show.air_llm("maru3", "drawer", "早着替え失敗"))
+                sp_t4 = json.loads(sorted((w / "manzai_spool").glob("*.json"))[-1].read_text(encoding="utf-8"))
+                self.assertEqual(sp_t4.get("sfx_cue"), "laugh")
+
+                # Turn 8 (PRE-OCHI): 懲りずに次はさらに高速早着替えすると袖へ手を振る退場ボケ (`laugh` + `breeze`/`swap`)
+                show._activate_turn_beat(8, "maru3", "drawer", "早着替え失敗")
+                self.assertEqual(show._active_dig.kind, "entertainer_wing_exit_setup")
+                self.assertEqual(show._active_dig.sfx_cue, "laugh")
+                self.assertTrue(show.air_llm("maru3", "drawer", "早着替え失敗"))
+                self.assertIn(exp_prop_ja, b_maru.seen_beat_hints[-1])
+
+                # Turn 9 (FINAL OCHI): 小道具固有の天丼ツッコミでスパッと落とし (`sfx_cue="none"`)、薄暮退場クレーン (`breeze`/`wide`) 発動！
+                show._activate_turn_beat(9, "robo", "watcher", "早着替え失敗")
+                self.assertEqual(show._active_dig.kind, "entertainer_wing_exit_ochi")
+                self.assertEqual(show._active_dig.sfx_cue, "none")
+                self.assertTrue(show.air_llm("robo", "watcher", "早着替え失敗"))
+                self.assertIn(exp_exit_ja, b_maru.seen_beat_hints[-1])
+                st_t9 = json.loads((w / "stage.json").read_text(encoding="utf-8"))
+                self.assertEqual((st_t9["theme"], st_t9["prop"], st_t9["blocking"]), ("breeze", "", "wide"))
+
 
 if __name__ == "__main__":
     unittest.main()
