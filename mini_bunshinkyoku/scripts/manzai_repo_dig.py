@@ -36,12 +36,18 @@
      卓上小道具召喚 (`prop`: pudding/stove/oden/tea/watt)・カメラ構図 (`blocking`) をオンエア発話と同期駆動！
      3D描画エラーのヴォードヴィル救済 (`fumble_rescue`)・作品お披露目ドラムロール (`canvas_unveil`)・静止画面の叩き起こし (`wake_the_hall`)・
      時間帯＆視聴者おもてなし (`crowd_showtime`) から終盤カーテンコール (`entertainer_encore_*`) まで劇場丸ごと支配する。
+  9. 出囃子・袖への退場演出 ＆ 24時間劇場の『回転ドア即再登場』メタ演芸 (Debayashi, Wing-Exit & Revolving-Door U-Turn):
+     ラウンド幕開け (`turn_idx=0`) に出囃子スネアロール (`drumroll`) と全景クレーン (`wide`) で花道登場し、相方の受け (`turn_idx=1`) で
+     センターマイク定位置 (`std`) へ滑らかにズームイン。終演オチ (`is_final_ochi`) と同時に卓上を片付け薄暮照明 (`breeze` + `wide`) へ引いて
+     舞台袖へ退場するが、連続配信ですぐ次ラウンドが始まった時は実測経過秒数を検知し、『カッコつけて袖へ捌けたのに裏でお茶飲む暇もなく
+     回転ドアみたいに秒でまた出てきた』出囃子Uターン漫才を発動する！
 
 0秒ホットオフ:
   MANZAI_REPO_DIG=0 または <work>/manzai_repo_dig.off で即座に全機能を完全バイパス。
   MANZAI_YOSOU_FEINT=0 または <work>/manzai_yosou_feint.off で `stage.json` 立ち位置フェイントのみ即座に停止・原状回復。
   MANZAI_FACTCHECK_TRIO=0 または <work>/manzai_factcheck_trio.off で M1 字幕係釣り出し三者漫才のみ即座に停止。
   MANZAI_ENTERTAINER=0 または <work>/manzai_entertainer.off で総合舞台エンターテイナー演出のみ即座に停止・原状回復。
+  MANZAI_DEBAYASHI=0 または <work>/manzai_debayashi.off で出囃子・退場・即再登場演出のみ即座に停止。
 """
 from __future__ import annotations
 
@@ -83,6 +89,7 @@ REPO_NATIVE_TOPICS = (
     "待機電力計",
     "照明と小道具",
     "客席とドラム",
+    "出囃子と退場",
 )
 
 REPO_TOPIC_SET = frozenset(REPO_NATIVE_TOPICS)
@@ -90,6 +97,7 @@ SORAMIMI_TOPICS = frozenset(("空耳の証拠", "耳の監査係"))
 YOSOUYA_TOPIC = "構図の予想屋"
 FACTCHECK_TOPIC = "捏造テロップ"
 ENTERTAINER_TOPICS = frozenset(("照明と小道具", "客席とドラム"))
+DEBAYASHI_TOPICS = frozenset(("出囃子と退場",))
 FEINT_EXP_PREFIX = "yosou_feint_"
 ENTERTAINER_EXP_PREFIX = "ent_show_"
 _MANAGED_STAGE_PREFIXES = (FEINT_EXP_PREFIX, ENTERTAINER_EXP_PREFIX)
@@ -173,6 +181,18 @@ def entertainer_on(work: Path | str | None = None) -> bool:
     if env in ("0", "off", "false", "no"):
         return False
     if work is not None and (Path(work) / "manzai_entertainer.off").exists():
+        return False
+    return True
+
+
+def debayashi_on(work: Path | str | None = None) -> bool:
+    """出囃子ドラムロール登場・終演退場クレーン・回転ドア即再登場演出が有効か。"""
+    if not entertainer_on(work):
+        return False
+    env = os.environ.get("MANZAI_DEBAYASHI", "1").strip().lower()
+    if env in ("0", "off", "false", "no"):
+        return False
+    if work is not None and (Path(work) / "manzai_debayashi.off").exists():
         return False
     return True
 
@@ -694,6 +714,8 @@ class TurnDigPlan:
     ent_turn_idx: int = 0
     ent_event_key: str = ""
     is_entertainer_callback: bool = False
+    is_debayashi_settle: bool = False
+    is_final_ochi_turn: bool = False
 
 
 def _ascii_soramimi_label(fossil: SoramimiFossil) -> tuple[str, str]:
@@ -1167,6 +1189,7 @@ def apply_stage_blocking_feint(
     round_no: int,
     turn_idx: int,
     rule_ja: str = "周期読み",
+    fallback_origin: dict | None = None,
 ) -> tuple[str, dict]:
     """`deryou_kritik.py` が設定した既存の背景 (`theme`) やゲスト (`guest_name`/`gene`) を完全に温存したまま、
     `<work>/stage.json` の `blocking` と `exp_id` だけを予想屋の裏をかく構図へアトミックに差し替える。
@@ -1184,12 +1207,13 @@ def apply_stage_blocking_feint(
     ttl_i = int(cur_ttl) if isinstance(cur_ttl, (int, float)) and not isinstance(cur_ttl, bool) else 2400
     ttl_i = max(300, min(7200, ttl_i))
     is_fresh = bool(cur) and (ts_i <= 0 or now_sec <= ts_i + ttl_i)
+    cur_eid = str(cur.get("exp_id") or "")
 
     saved_origin: dict = {}
-    if is_fresh and not str(cur.get("exp_id") or "").startswith(_MANAGED_STAGE_PREFIXES):
+    if is_fresh and not cur_eid.startswith(_MANAGED_STAGE_PREFIXES):
         orig_b = str(cur.get("blocking") or "std").strip().lower()
         saved_origin = {
-            "exp_id": str(cur.get("exp_id") or ""),
+            "exp_id": cur_eid,
             "stance": str(cur.get("stance") or "hold"),
             "move_desc": str(cur.get("move_desc") or ""),
             "blocking": orig_b if orig_b in VALID_BLOCKINGS else "std",
@@ -1202,6 +1226,10 @@ def apply_stage_blocking_feint(
         }
 
     base = dict(cur) if is_fresh else {}
+    fb = fallback_origin or {}
+    keep_theme = str(fb.get("theme", "") if (cur_eid.startswith(ENTERTAINER_EXP_PREFIX) and fb) else base.get("theme") or "")
+    keep_prop = str(fb.get("prop", "") if (cur_eid.startswith(ENTERTAINER_EXP_PREFIX) and fb) else base.get("prop") or "")
+    keep_mood = str(fb.get("mood", "") if (cur_eid.startswith(ENTERTAINER_EXP_PREFIX) and fb) else base.get("mood") or "")
     exp_id = f"{FEINT_EXP_PREFIX}r{max(0, int(round_no))}_t{max(0, int(turn_idx))}_{blk}"
     plan = {
         "schema_version": 1,
@@ -1212,12 +1240,12 @@ def apply_stage_blocking_feint(
         "ttl_sec": 360,
         "row": int(base.get("row") or 0) if isinstance(base.get("row"), (int, float)) else 0,
         "kritik_id": str(base.get("kritik_id") or ""),
-        "theme": str(base.get("theme") or ""),
+        "theme": keep_theme,
         "blocking": blk,
         "accent_line": 0,
         "accent_blocking": "",
-        "mood": str(base.get("mood") or ""),
-        "prop": str(base.get("prop") or ""),
+        "mood": keep_mood,
+        "prop": keep_prop,
         "guest_name": str(base.get("guest_name") or ""),
         "gene": str(base.get("gene") or ""),
     }
@@ -2457,6 +2485,207 @@ def _build_entertainer_callback_plan(
         sfx_cue="none",
         ent_event_key=snap.event_key,
         is_entertainer_callback=True,
+        is_final_ochi_turn=True,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 9. 出囃子・袖への退場演出 ＆ 回転ドア即再登場 (Debayashi, Wing-Exit & Revolving-Door U-Turn)
+# ---------------------------------------------------------------------------
+
+_CLOSING_SUB_MARKERS = ("もうええわ", "ありがとうございました", "おあとがよろしい", "しゃあないやっちゃ")
+
+
+def detect_recent_airlog_exit(work: Path, *, now_ts: float | None = None, max_age_sec: int = 180) -> int:
+    """Python ホットリロード直後でも `air_log.jsonl` の直近終演オチ行から経過秒数を復元する（該当なしは -1）。"""
+    rows = _read_jsonl_tail(Path(work) / "air_log.jsonl", max_bytes=16_384, max_lines=16)
+    if not rows:
+        return -1
+    now_s = time.time() if now_ts is None else float(now_ts)
+    for r in reversed(rows[-8:]):
+        if r.get("state") != "LIVE":
+            continue
+        sub = str(r.get("subtitle") or "").split("\n", 1)[0]
+        if not any(m in sub for m in _CLOSING_SUB_MARKERS):
+            continue
+        ts_v = r.get("ts")
+        if isinstance(ts_v, (int, float)) and not isinstance(ts_v, bool) and ts_v > 0:
+            diff = int(round(now_s - float(ts_v)))
+            if 0 <= diff <= max_age_sec:
+                return max(1, diff)
+    return -1
+
+
+def _build_debayashi_walkon_plan(
+    *,
+    is_revolving_return: bool,
+    is_partner_settle: bool,
+    reentry_sec: int,
+    theme: str,
+    slot_en: str,
+    slot_ja: str,
+    round_no: int,
+    turn_idx: int,
+    topic: str,
+    raw_role: str,
+    verbose_walkon_note: bool = False,
+) -> TurnDigPlan:
+    """ラウンド開幕 (`turn_idx=0, 1`) の出囃子ドラムロール登場・センターマイク定位置ズーム・回転ドア即再登場計画。"""
+    thm_en, thm_ja = theme_labels(theme)
+    tp_clean = (topic or "").strip()
+    tie_canvas = " beside our live 3D canvas" if raw_role in ("drawer", "watcher") else ""
+
+    if is_partner_settle:
+        if is_revolving_return:
+            return TurnDigPlan(
+                kind="entertainer_revolving_door_tsukkomi",
+                en_note=(
+                    "[REVOLVING-DOOR WALK-ON 2/2 - CENTER-MIC SETTLE TSUKKOMI] Your partner just marched back "
+                    f"to the center mic complaining that our dramatic exit lasted barely {max(1, reentry_sec)} seconds! "
+                    "Settle at the center mic riding the crowd laugh, roast our revolving-door backstage U-turn "
+                    f"in one lively Osaka retort, and receive today's opening premise{tie_canvas}! "
+                    "(Write plain ASCII English only.)"
+                ),
+                ja_translator_note=(
+                    " 【出囃子・回転ドア即再登場ツッコミ（定位置マイク整列）】相方が『袖へ引っ込んだ思たら秒で戻ってきた』とボヤいたのを受け、"
+                    "『引っ込んで秒でUターンしてくる漫才師おらんねん、回転ドアか！』と明るくツッコみつつセンターマイク定位置で話を受けろ。"
+                ),
+                vision_note="Revolving-door walk-on 2/2: settle at the center mic and roast our rapid backstage U-turn!",
+                autonomy_topic_suffix="（出囃子受け：袖から秒でUターン再登場した回転ドアぶりをツッコんで定位置整列）",
+                quark_note=" Walk-on 2/2: roast our rapid backstage U-turn as we settle at the center mic!",
+                emotion="happy",
+                sfx_cue="laugh",
+                is_debayashi_settle=True,
+            )
+        return TurnDigPlan(
+            kind="entertainer_debayashi_settle",
+            en_note="",
+            ja_translator_note="",
+            vision_note="",
+            autonomy_topic_suffix="",
+            quark_note="",
+            emotion="awkward",
+            sfx_cue="none",
+            is_debayashi_settle=True,
+        )
+
+    if is_revolving_return:
+        sec_s = max(1, int(reentry_sec))
+        return TurnDigPlan(
+            kind="entertainer_revolving_door_return",
+            en_note=(
+                "[STAGE DEBAYASHI & REVOLVING-DOOR U-TURN WALK-ON] Our walk-on snare debayashi is rolling "
+                f"under {thm_en}! We bowed and exited to the theater wings just {sec_s} seconds ago, "
+                "barely pivoted backstage without even a sip of tea, and walked straight back out to the center mic! "
+                "Crack one breezy self-aware Osaka gag about our revolving-door return, then pivot smoothly into "
+                f"your opening casual take{tie_canvas}! (Write plain ASCII English only.)"
+            ),
+            ja_translator_note=(
+                f" 【出囃子＆回転ドア即再登場（花道飛び出し）】出囃子のドラムロールと「{thm_ja}」に乗って舞台へ飛び出しつつ、"
+                "『いやカッコよう袖に捌けた思たら、裏でお茶一口飲む暇もなしに回転ドアみたいにまた出てきてもうたわ！』と"
+                f"即再登場を笑いに変えてから「{tp_clean or '今回の話'}」へ自然に入れ（数字は無理に入れなくてよい）。"
+            ),
+            vision_note=(
+                f"Revolving-door debayashi walk-on! Joke about walking back out after {sec_s}s backstage "
+                "and launch the new round!"
+            ),
+            autonomy_topic_suffix="（出囃子即再登場：袖に引っ込んだ直後に回転ドアみたいにまた出てきたボヤきから開幕）",
+            quark_note=" Revolving-door debayashi: joke about marching right back out from the wings!",
+            emotion="playful",
+            sfx_cue="drumroll",
+            ent_theme=theme,
+            ent_prop="none",
+            ent_blocking="swap",
+            ent_cue_ja="出囃子Uターン登場",
+            ent_round_no=round_no,
+            ent_turn_idx=turn_idx,
+        )
+
+    # 通常開幕の出囃子花道登場（ドラムロール + 0.62x 全景クレーン + 時間帯劇場照明）
+    en_walk = (
+        f"[STAGE DEBAYASHI WALK-ON] Step briskly up to the center mic riding our live snare debayashi "
+        f"under {thm_en} for our {slot_en}, greeting the hall warmly as you open{tie_canvas}! "
+        "(Write plain ASCII English only.)"
+        if verbose_walkon_note else ""
+    )
+    ja_walk = (
+        f" 【出囃子・花道登場】出囃子のドラムロールと「{thm_ja}」に乗ってセンターマイクへ歩み寄り、"
+        f"{slot_ja}らしい軽快な出だしで話し始めろ。"
+        if verbose_walkon_note else ""
+    )
+    return TurnDigPlan(
+        kind="entertainer_debayashi_walkon",
+        en_note=en_walk,
+        ja_translator_note=ja_walk,
+        vision_note=("Debayashi walk-on: step up to the center mic on a wide theater shot!" if verbose_walkon_note else ""),
+        autonomy_topic_suffix=(f"（出囃子登場：{slot_ja}のドラムロールと全景クレーンで開幕）" if verbose_walkon_note else ""),
+        quark_note=(" Debayashi walk-on: stride to the center mic on a snare roll!" if verbose_walkon_note else ""),
+        emotion="excited",
+        sfx_cue="drumroll",
+        ent_theme=theme,
+        ent_prop="none",
+        ent_blocking="wide",
+        ent_cue_ja="出囃子登場",
+        ent_round_no=round_no,
+        ent_turn_idx=turn_idx,
+    )
+
+
+def _build_wing_exit_callback_plan(
+    *,
+    is_final_ochi: bool,
+    round_no: int,
+    turn_idx: int,
+    raw_role: str,
+) -> TurnDigPlan:
+    """終盤 `ochi_callback` で大げさに舞台袖へ手を振って退場しようとする前振り → 『どうせすぐまた出てくるやろ！』で締める二段退場計画。"""
+    tie_canvas = " beside our live 3D canvas" if raw_role in ("drawer", "watcher") else ""
+    if not is_final_ochi:
+        return TurnDigPlan(
+            kind="entertainer_wing_exit_setup",
+            en_note=(
+                "[GRAND WING-EXIT FAREWELL - PRE-OCHI SETUP] Strike a dramatic farewell pose toward the theater wings"
+                f"{tie_canvas} riding the studio crowd laughter, waving goodbye like a tearful final tour even though "
+                "our continuous broadcast loop will march us right back out in seconds! (Write plain ASCII English only.)"
+            ),
+            ja_translator_note=(
+                " 【大見得・舞台袖退場ボケ（前振り）】客席の歓声を浴びながら舞台袖へ向かって大げさに手を振り、"
+                "『ほな出囃子鳴らしてもらて惜しまれつつ袖へ退場しよか、まあ裏で三歩回ってすぐまた出てくるんやけどな！』"
+                "とボケて相方の最終ツッコミへパスを出せ。"
+            ),
+            vision_note="Wing-exit setup: wave a dramatic farewell toward the wings knowing we return in seconds!",
+            autonomy_topic_suffix="（退場演出ボケ：すぐまた出てくるくせに大げさに舞台袖へ手を振って引き揚げようとする前振り）",
+            quark_note=" Wing-exit setup: wave a grand goodbye toward the wings before our quick return!",
+            emotion="happy",
+            sfx_cue="laugh",
+            ent_theme="breeze",
+            ent_prop="none",
+            ent_blocking="swap",
+            ent_cue_ja="舞台袖退場挨拶",
+            ent_round_no=round_no,
+            ent_turn_idx=turn_idx,
+            is_entertainer_callback=True,
+        )
+
+    return TurnDigPlan(
+        kind="entertainer_wing_exit_ochi",
+        en_note=(
+            "[GRAND WING-EXIT FINAL OCHI] Land a razor-sharp closing Osaka tsukkomi punchline roasting us "
+            "for staging a dramatic farewell walk-off when we will walk right back out in five seconds, "
+            "ending crisp right on the punch! (Write plain ASCII English only, one short punchy sentence.)"
+        ),
+        ja_translator_note=(
+            " 【退場演出の最終オチ回収】『すぐまた出てくるのに大げさに退場すな、もうええわ！』や"
+            "『袖でUターンするだけやろ、もうええわ！』のように28字以内のキレ味鋭い大阪弁ツッコミでスパッと落とせ。"
+            "オチの後の余計な一言は絶対書くな。"
+        ),
+        vision_note="Final wing-exit punchline: roast our fake farewell before we U-turn right back out!",
+        autonomy_topic_suffix="（最終オチ回収：すぐまた出てくるのに大げさに退場するアホさをツッコんで袖へ引き揚げ）",
+        quark_note=" Final punchline: roast our dramatic exit when we come right back out!",
+        emotion="tsukkomi",
+        sfx_cue="none",
+        is_entertainer_callback=True,
+        is_final_ochi_turn=True,
     )
 
 
@@ -2646,6 +2875,15 @@ class RepoExcavator:
         self._armed_ent_snap: EntertainerSnapshot | None = None
         self._last_aired_sfx: str = ""
 
+        # 出囃子登場・袖への退場・回転ドア即再登場 (`Debayashi & Wing-Exit`) 状態
+        self._last_exit_ts: float = 0.0
+        self._last_exit_round: int = 0
+        self._exit_count: int = 0
+        self._prev_round_did_revolving_gag: bool = False
+        self._round_revolving_armed: bool = False
+        self._round_revolving_aired: bool = False
+        self._round_reentry_sec: int = 0
+
         # ラウンド単位の空耳天丼状態
         self._round_no: int = -1
         self._round_started_ms: int = 0
@@ -2675,6 +2913,7 @@ class RepoExcavator:
             round_no=dig.feint_round_no,
             turn_idx=dig.feint_turn_idx,
             rule_ja=dig.feint_rule_ja or "周期読み",
+            fallback_origin=self._saved_stage_origin,
         )
         if origin and not self._saved_stage_origin:
             self._saved_stage_origin = origin
@@ -2686,7 +2925,7 @@ class RepoExcavator:
             self._round_feint_last_turn = dig.feint_turn_idx
         return exp_id
 
-    def _actuate_entertainer_stage(self, dig: TurnDigPlan) -> str:
+    def _actuate_entertainer_stage(self, dig: TurnDigPlan, *, mark_round_ent: bool = True) -> str:
         if not (dig.ent_theme or dig.ent_prop or dig.ent_blocking) or not entertainer_on(self.work):
             return ""
         exp_id, origin = apply_entertainer_stage_cue(
@@ -2703,8 +2942,33 @@ class RepoExcavator:
             self._saved_stage_origin = origin
         if exp_id:
             self._stage_ent_active = True
-            self._round_ent_aired = True
-            self._round_ent_last_turn = dig.ent_turn_idx
+            if mark_round_ent:
+                self._round_ent_aired = True
+                self._round_ent_last_turn = dig.ent_turn_idx
+        return exp_id
+
+    def _record_final_exit_and_curtain(self, dig: TurnDigPlan) -> str:
+        """ラウンド最終オチのオンエア確定時に退場タイムスタンプを刻み、袖へ捌ける全景薄暮クレーン (`wide` + `breeze`) を発動する。"""
+        self._last_exit_ts = time.time()
+        self._last_exit_round = max(1, int(self._round_no))
+        self._exit_count += 1
+        self._prev_round_did_revolving_gag = bool(self._round_revolving_aired)
+        if not debayashi_on(self.work) or dig.feint_blocking:
+            return ""
+        exp_id, origin = apply_entertainer_stage_cue(
+            self.work,
+            theme="breeze",
+            prop="none",
+            blocking="wide",
+            mood="calm",
+            round_no=max(0, int(self._round_no)),
+            turn_idx=max(0, int(self._last_planned_turn_idx)),
+            cue_ja="終演退場",
+        )
+        if origin and not self._saved_stage_origin:
+            self._saved_stage_origin = origin
+        if exp_id:
+            self._stage_ent_active = True
         return exp_id
 
     def begin_round(self, round_no: int, total_turns: int = 8) -> None:
@@ -2729,6 +2993,9 @@ class RepoExcavator:
         self._round_ent_aired = False
         self._round_ent_last_turn = -1
         self._armed_ent_snap = None
+        self._round_revolving_armed = False
+        self._round_revolving_aired = False
+        self._round_reentry_sec = 0
         self._last_aired_sfx = ""
         self._pending_turn_plan = None
         if repo_dig_on(self.work):
@@ -2743,7 +3010,7 @@ class RepoExcavator:
     def notify_aired(self, dig: TurnDigPlan | None, aired_ja_text: str) -> dict | None:
         """セリフが実際に検閲を通過してオンエアキューへ向かう瞬間を記録し、
         1) 未放送ネタへの幻覚コールバック防止、
-        2) `stage.json` への予想屋裏かきカメラ構図＆総合舞台照明・小道具のアトミック反映（Spool投入直前）を行う。"""
+        2) `stage.json` への予想屋裏かきカメラ構図・出囃子登場・総合舞台照明・終演退場クレーンのアトミック反映を行う。"""
         if self._pending_turn_plan is dig:
             self._pending_turn_plan = None
         if dig is None:
@@ -2751,7 +3018,20 @@ class RepoExcavator:
         if repo_sfx_on(self.work):
             self._last_aired_sfx = dig.sfx_cue or "none"
 
-        # A) 構図予想屋への立ち位置フェイント発動 or 撃沈回収確定
+        is_debayashi_walkon = dig.kind in ("entertainer_debayashi_walkon", "entertainer_revolving_door_return")
+        is_bookend_stage_cue = is_debayashi_walkon or dig.kind == "entertainer_wing_exit_setup"
+        if dig.kind == "entertainer_revolving_door_return":
+            self._round_revolving_aired = True
+
+        # 出囃子の受けターン (`turn_idx == 1`) でセンターマイク定位置 (`std`) へ滑らかにカメラを戻す
+        if dig.is_debayashi_settle:
+            self._release_feint_if_active()
+            return {
+                "phase": "debayashi_settled",
+                "kind": dig.kind,
+            }
+
+        # A) 構図予想屋への立ち位置フェイント発動 or 総合舞台/出囃子ステージ反映
         if dig.feint_blocking and yosou_feint_on(self.work):
             exp_id = self._actuate_feint_blocking(dig)
             if exp_id:
@@ -2762,12 +3042,12 @@ class RepoExcavator:
                     "exp_id": exp_id,
                 }
         elif (dig.ent_theme or dig.ent_prop or dig.ent_blocking) and entertainer_on(self.work):
-            exp_id = self._actuate_entertainer_stage(dig)
+            exp_id = self._actuate_entertainer_stage(dig, mark_round_ent=not is_bookend_stage_cue)
             if dig.ent_event_key and dig.ent_event_key not in self._consumed_ent_keys:
                 self._consumed_ent_keys.append(dig.ent_event_key)
             if exp_id:
                 return {
-                    "phase": "entertainer_stage_aired",
+                    "phase": "debayashi_walkon_aired" if is_debayashi_walkon else "entertainer_stage_aired",
                     "kind": dig.kind,
                     "theme": dig.ent_theme,
                     "prop": dig.ent_prop,
@@ -2778,11 +3058,16 @@ class RepoExcavator:
             (self._stage_feint_active or self._stage_ent_active)
             and not dig.feint_blocking
             and not (dig.ent_theme or dig.ent_prop or dig.ent_blocking)
+            and not dig.is_final_ochi_turn
         ):
             last_managed_turn = max(self._round_feint_last_turn, self._round_ent_last_turn)
             if last_managed_turn >= 0 and self._last_planned_turn_idx > last_managed_turn + 1:
                 # `--ahead 2` 先読み分を M1 が確実に take_next した後のターンで元の舞台設定へ戻す
                 self._release_feint_if_active()
+
+        exit_exp_id = ""
+        if dig.is_final_ochi_turn:
+            exit_exp_id = self._record_final_exit_and_curtain(dig)
 
         if dig.is_yosou_callback and dig.yosou_bust_key:
             if dig.kind == "yosouya_bust_ochi" and dig.yosou_bust_key not in self._consumed_bust_keys:
@@ -2791,6 +3076,7 @@ class RepoExcavator:
                 "phase": "yosou_bust_harvested" if dig.kind == "yosouya_bust_ochi" else "yosou_bust_setup",
                 "kind": dig.kind,
                 "key": dig.yosou_bust_key,
+                "exit_exp_id": exit_exp_id,
             }
 
         # A-2) M1 字幕係 (`factcheck.rs`) 三者漫才の釣り出し放送確定 or 検挙オチ回収確定
@@ -2812,20 +3098,28 @@ class RepoExcavator:
                 "phase": "factcheck_trio_harvested" if dig.kind == "factcheck_trio_ochi" else "factcheck_trio_setup",
                 "kind": dig.kind,
                 "key": dig.factcheck_catch_key,
+                "exit_exp_id": exit_exp_id,
             }
 
-        # A-3) 総合舞台エンターテイナー (`Entertainer`) カーテンコール回収確定
+        # A-3) 総合舞台エンターテイナー (`Entertainer`) カーテンコール・退場演出回収確定
         if dig.is_entertainer_callback:
             if dig.ent_event_key and dig.ent_event_key not in self._consumed_ent_keys:
                 self._consumed_ent_keys.append(dig.ent_event_key)
             return {
-                "phase": "entertainer_encore_harvested" if dig.kind == "entertainer_encore_ochi" else "entertainer_encore_setup",
+                "phase": (
+                    "entertainer_encore_harvested"
+                    if dig.kind in ("entertainer_encore_ochi", "entertainer_wing_exit_ochi")
+                    else "entertainer_encore_setup"
+                ),
                 "kind": dig.kind,
                 "key": dig.ent_event_key,
+                "exit_exp_id": exit_exp_id,
             }
 
         # B) 空耳天丼伏線・オチ回収確定
         if not dig.soramimi_word:
+            if exit_exp_id:
+                return {"phase": "wing_exit_curtain", "kind": dig.kind, "exit_exp_id": exit_exp_id}
             return None
         hit_verbatim = contains_soramimi_word(aired_ja_text, dig.soramimi_word)
         if dig.kind == "soramimi":
@@ -3023,22 +3317,34 @@ class RepoExcavator:
         return pool[idx]
 
 
-    def _store_turn_plan(self, plan: TurnDigPlan) -> TurnDigPlan:
+    def _store_turn_plan(self, plan: TurnDigPlan, *, is_final_ochi: bool = False) -> TurnDigPlan:
         """`manzai_repo_sfx.off` 等で `refine_aired_sfx_and_emotion` が呼ばれない設定でも舞台制御が機能するよう補完する。"""
+        if is_final_ochi and not plan.is_final_ochi_turn:
+            plan = TurnDigPlan(**{**plan.__dict__, "is_final_ochi_turn": True})
         self._pending_turn_plan = plan
         if not repo_sfx_on(self.work):
-            if plan.feint_blocking and yosou_feint_on(self.work):
+            is_bookend = plan.kind in (
+                "entertainer_debayashi_walkon",
+                "entertainer_revolving_door_return",
+                "entertainer_wing_exit_setup",
+            )
+            if plan.is_debayashi_settle:
+                self._release_feint_if_active()
+            elif plan.feint_blocking and yosou_feint_on(self.work):
                 self._actuate_feint_blocking(plan)
             elif (plan.ent_theme or plan.ent_prop or plan.ent_blocking) and entertainer_on(self.work):
-                self._actuate_entertainer_stage(plan)
+                self._actuate_entertainer_stage(plan, mark_round_ent=not is_bookend)
             elif (
                 (self._stage_feint_active or self._stage_ent_active)
                 and not plan.feint_blocking
                 and not (plan.ent_theme or plan.ent_prop or plan.ent_blocking)
+                and not plan.is_final_ochi_turn
             ):
                 last_managed_turn = max(self._round_feint_last_turn, self._round_ent_last_turn)
                 if last_managed_turn >= 0 and self._last_planned_turn_idx > last_managed_turn + 1:
                     self._release_feint_if_active()
+            if plan.is_final_ochi_turn:
+                self._record_final_exit_and_curtain(plan)
         return plan
 
     def plan_turn(
@@ -3054,7 +3360,7 @@ class RepoExcavator:
         gap_ms: int = -45,
         firepower_tier: int = 2,
     ) -> TurnDigPlan | None:
-        """このターンに注入する自己発掘フック・空耳天丼・予想屋裏かき・三者字幕・総合舞台エンターテイナー演出・効果音＆感情を決定する。"""
+        """このターンに注入する自己発掘フック・空耳天丼・予想屋裏かき・三者字幕・総合舞台＆出囃子退場演出・効果音＆感情を決定する。"""
         if not repo_dig_on(self.work):
             self._release_feint_if_active()
             self._pending_turn_plan = None
@@ -3105,7 +3411,7 @@ class RepoExcavator:
             elif (
                 self._armed_soramimi is None
                 and is_pre_ochi
-                and tp_clean not in (YOSOUYA_TOPIC, FACTCHECK_TOPIC, *ENTERTAINER_TOPICS)
+                and tp_clean not in (YOSOUYA_TOPIC, FACTCHECK_TOPIC, *ENTERTAINER_TOPICS, *DEBAYASHI_TOPICS)
                 and not self._round_trio_aired
                 and not self._round_ent_aired
             ):
@@ -3132,7 +3438,8 @@ class RepoExcavator:
                             is_live_ambush=self._soramimi_live_ambush,
                             raw_role=raw_role,
                             speaker_key=speaker_key,
-                        )
+                        ),
+                        is_final_ochi=True,
                     )
 
             # (B) 予想屋裏かきフェイントの撃沈採点確認＆最終オチ回収
@@ -3184,7 +3491,8 @@ class RepoExcavator:
                             round_no=int(round_no),
                             turn_idx=idx,
                             raw_role=raw_role,
-                        )
+                        ),
+                        is_final_ochi=True,
                     )
 
             # (C) M1 字幕係 (`factcheck.rs`) 三者漫才の捏造検挙確認＆最終オチ回収
@@ -3236,7 +3544,8 @@ class RepoExcavator:
                             closing_bluff_num=99999,
                             speaker_key=speaker_key,
                             raw_role=raw_role,
-                        )
+                        ),
+                        is_final_ochi=True,
                     )
 
             # (D) 総合舞台エンターテイナー (`Entertainer`) のカーテンコール＆予算オーバー総ツッコミ回収
@@ -3266,7 +3575,93 @@ class RepoExcavator:
                     )
                     if not repo_sfx_on(self.work):
                         cb_plan = TurnDigPlan(**{**cb_plan.__dict__, "emotion": "", "sfx_cue": "none"})
-                    return self._store_turn_plan(cb_plan)
+                    return self._store_turn_plan(cb_plan, is_final_ochi=True)
+
+            # (E) 出囃子＆舞台袖への大見得退場演出（「すぐまた出てくるんやろうけど」メタ退場オチ回収）
+            if debayashi_on(self.work) and (
+                tp_clean in DEBAYASHI_TOPICS
+                or self._round_revolving_aired
+            ):
+                if is_pre_ochi:
+                    exit_pre = _build_wing_exit_callback_plan(
+                        is_final_ochi=False,
+                        round_no=int(round_no),
+                        turn_idx=idx,
+                        raw_role=raw_role,
+                    )
+                    if not repo_sfx_on(self.work):
+                        exit_pre = TurnDigPlan(**{**exit_pre.__dict__, "emotion": "", "sfx_cue": "none"})
+                    return self._store_turn_plan(exit_pre)
+                if is_final_ochi:
+                    exit_ochi = _build_wing_exit_callback_plan(
+                        is_final_ochi=True,
+                        round_no=int(round_no),
+                        turn_idx=idx,
+                        raw_role=raw_role,
+                    )
+                    if not repo_sfx_on(self.work):
+                        exit_ochi = TurnDigPlan(**{**exit_ochi.__dict__, "emotion": "", "sfx_cue": "none"})
+                    return self._store_turn_plan(exit_ochi, is_final_ochi=True)
+
+        # 1.5) 開幕『出囃子・花道登場 ＆ 回転ドア即再登場』(`tot >= 4` の `turn_idx == 0, 1`)
+        if tot >= 4 and idx in (0, 1) and not is_ochi_window and debayashi_on(self.work):
+            _, hosp_thm, _, _, slot_en, slot_ja = jst_hospitality_profile()
+            if idx == 0:
+                reentry_s = -1
+                if self._exit_count >= 1 and self._last_exit_ts > 0:
+                    diff_s = int(round(time.time() - self._last_exit_ts))
+                    if 0 <= diff_s <= 180:
+                        reentry_s = max(1, diff_s)
+                if reentry_s < 0:
+                    reentry_s = detect_recent_airlog_exit(self.work, max_age_sec=180)
+                if reentry_s > 0:
+                    rv_re = round(float(reentry_s), 2)
+                    if rv_re not in self._facts:
+                        self._facts.append(rv_re)
+                if self._exit_count > 0:
+                    rv_ec = round(float(self._exit_count), 2)
+                    if rv_ec not in self._facts:
+                        self._facts.append(rv_ec)
+                want_revolving = (
+                    tp_clean in DEBAYASHI_TOPICS and (self._exit_count >= 1 or reentry_s > 0)
+                ) or (
+                    reentry_s > 0 and not self._prev_round_did_revolving_gag
+                )
+                self._round_revolving_armed = bool(want_revolving)
+                self._round_reentry_sec = max(1, reentry_s) if reentry_s > 0 else 5
+                walk_plan = _build_debayashi_walkon_plan(
+                    is_revolving_return=want_revolving,
+                    is_partner_settle=False,
+                    reentry_sec=self._round_reentry_sec,
+                    theme="ninkyo" if want_revolving else hosp_thm,
+                    slot_en=slot_en,
+                    slot_ja=slot_ja,
+                    round_no=int(round_no),
+                    turn_idx=idx,
+                    topic=tp_clean,
+                    raw_role=raw_role,
+                    verbose_walkon_note=(tp_clean in (*DEBAYASHI_TOPICS, *ENTERTAINER_TOPICS)),
+                )
+                if not repo_sfx_on(self.work):
+                    walk_plan = TurnDigPlan(**{**walk_plan.__dict__, "emotion": "", "sfx_cue": "none"})
+                return self._store_turn_plan(walk_plan)
+
+            # idx == 1: 相方の受けでセンターマイク定位置 (`std`) へカメラを落ち着かせる
+            settle_plan = _build_debayashi_walkon_plan(
+                is_revolving_return=bool(self._round_revolving_aired or (tp_clean in DEBAYASHI_TOPICS and self._round_revolving_armed)),
+                is_partner_settle=True,
+                reentry_sec=max(1, self._round_reentry_sec or 5),
+                theme=hosp_thm,
+                slot_en=slot_en,
+                slot_ja=slot_ja,
+                round_no=int(round_no),
+                turn_idx=idx,
+                topic=tp_clean,
+                raw_role=raw_role,
+            )
+            if not repo_sfx_on(self.work):
+                settle_plan = TurnDigPlan(**{**settle_plan.__dict__, "emotion": "", "sfx_cue": "none"})
+            return self._store_turn_plan(settle_plan)
 
         # 2) 前半スポットライト ＆ 中盤山場スポットライト
         late_spot = max(early_spot + 2, tot - 3) if tot >= 6 else (tot - 1)
@@ -3552,8 +3947,9 @@ class RepoExcavator:
             must_contain_ja=must_ja,
             is_soramimi_callback=False,
             soramimi_key=sora_key,
+            is_final_ochi_turn=is_final_ochi,
         )
-        return self._store_turn_plan(plan)
+        return self._store_turn_plan(plan, is_final_ochi=is_final_ochi)
 
 
 
@@ -4040,11 +4436,55 @@ def _self_test() -> None:
         assert p_u1 is not None and p_u1.kind == "entertainer_drumroll_unveil" and p_u1.sfx_cue == "drumroll", p_u1
         assert p_u1.ent_theme == "cyber" and p_u1.ent_prop == "watt" and p_u1.ent_blocking == "wide", p_u1
 
+        # Round 6 最終オチで退場クレーン (`wide` + `breeze`) が発動し、直後の Round 7 Turn 0 で出囃子＆回転ドア即再登場が発火！
+        p_u_ochi = ex.plan_turn(
+            round_no=6, turn_idx=9, total_turns=10, speaker_key="robo",
+            role="watcher", topic="空中庭園", stage="ochi_callback", gap_ms=-135, firepower_tier=4,
+        )
+        refine_aired_sfx_and_emotion(
+            "照明に電力まで出して予算オーバーや、もうええわ！",
+            p_u_ochi.emotion, p_u_ochi.sfx_cue, work=w, is_beep=False,
+        )
+        st_exit = _read_json_dict(w / "stage.json")
+        assert st_exit["theme"] == "breeze" and st_exit["blocking"] == "wide", st_exit
+
+        p_rev0 = ex.plan_turn(
+            round_no=7, turn_idx=0, total_turns=10, speaker_key="maru3",
+            role="drawer", topic="出囃子と退場", stage="tsukami", gap_ms=-45, firepower_tier=1,
+        )
+        assert p_rev0 is not None and p_rev0.kind == "entertainer_revolving_door_return" and p_rev0.sfx_cue == "drumroll", p_rev0
+        refine_aired_sfx_and_emotion(
+            "いやカッコよう袖に捌けた思たら、お茶飲む暇もなく回転ドアみたいにまた出てきてもうたわ！",
+            p_rev0.emotion, p_rev0.sfx_cue, work=w, is_beep=False,
+        )
+        p_rev1 = ex.plan_turn(
+            round_no=7, turn_idx=1, total_turns=10, speaker_key="robo",
+            role="watcher", topic="出囃子と退場", stage="tsukami", gap_ms=220, firepower_tier=2,
+        )
+        assert p_rev1 is not None and p_rev1.kind == "entertainer_revolving_door_tsukkomi" and p_rev1.sfx_cue == "laugh", p_rev1
+        refine_aired_sfx_and_emotion(
+            "引っ込んで秒でUターンしてくる漫才師おらんねん、回転ドアか！",
+            p_rev1.emotion, p_rev1.sfx_cue, work=w, is_beep=False,
+        )
+        st_settled = _read_json_dict(w / "stage.json")
+        assert st_settled["blocking"] == "std" and st_settled["theme"] == "cyber", st_settled
+
+        p_exit_pre = ex.plan_turn(
+            round_no=7, turn_idx=8, total_turns=10, speaker_key="maru3",
+            role="drawer", topic="出囃子と退場", stage="ochi_callback", gap_ms=-55, firepower_tier=2,
+        )
+        assert p_exit_pre is not None and p_exit_pre.kind == "entertainer_wing_exit_setup" and p_exit_pre.sfx_cue == "laugh", p_exit_pre
+        p_exit_ochi = ex.plan_turn(
+            round_no=7, turn_idx=9, total_turns=10, speaker_key="robo",
+            role="watcher", topic="出囃子と退場", stage="ochi_callback", gap_ms=-135, firepower_tier=4,
+        )
+        assert p_exit_ochi is not None and p_exit_ochi.kind == "entertainer_wing_exit_ochi" and p_exit_ochi.sfx_cue == "none", p_exit_ochi
+
         # Kill-switch instant bypass
         (w / "manzai_repo_dig.off").write_text("", encoding="utf-8")
         assert not repo_dig_on(w)
         assert ex.plan_turn(
-            round_no=6, turn_idx=7, total_turns=10, speaker_key="robo",
+            round_no=7, turn_idx=7, total_turns=10, speaker_key="robo",
             role="watcher", topic="蜘蛛の巣", stage="yamaba_ma", gap_ms=-145, firepower_tier=5,
         ) is None
 

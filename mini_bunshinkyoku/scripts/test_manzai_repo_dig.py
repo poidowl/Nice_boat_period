@@ -1110,6 +1110,199 @@ class RepoDigTests(unittest.TestCase):
             st_off = json.loads((w / "stage.json").read_text(encoding="utf-8"))
             self.assertEqual((st_off["exp_id"], st_off["theme"], st_off["blocking"]), ("exp_r60_sc_000600", "kotatsu", "std"))
 
+    def test_debayashi_walkon_airlog_recovery_and_exhaustive_prompt_hygiene(self):
+        # 1) 全時間帯×全テーマ×全役割×全フラグの組み合わせで 7-bit ASCII (clean_en 非破棄) ＆ cm._ALL_BAN 完全クリーン
+        slots = (
+            ("morning matinee", "朝の寄席"),
+            ("afternoon matinee", "昼席"),
+            ("prime-time gala", "夜の本公演"),
+            ("midnight cabaret", "深夜の寄席"),
+        )
+        checked = 0
+        for is_rev in (False, True):
+            for is_settle in (False, True):
+                for verbose in (False, True):
+                    for thm in rd.VALID_THEMES:
+                        for slot_en, slot_ja in slots:
+                            for raw_role in ("drawer", "watcher", "boke", "tsukkomi"):
+                                for reentry in (1, 7, 45, 179):
+                                    pl = rd._build_debayashi_walkon_plan(
+                                        is_revolving_return=is_rev,
+                                        is_partner_settle=is_settle,
+                                        reentry_sec=reentry,
+                                        theme=thm,
+                                        slot_en=slot_en,
+                                        slot_ja=slot_ja,
+                                        round_no=2,
+                                        turn_idx=1 if is_settle else 0,
+                                        topic="出囃子と退場",
+                                        raw_role=raw_role,
+                                        verbose_walkon_note=verbose,
+                                    )
+                                    for ef in (pl.en_note, pl.vision_note, pl.quark_note):
+                                        self.assertTrue(all(32 <= ord(c) <= 126 for c in ef), ef)
+                                        if ef:
+                                            self.assertTrue(bool(guard.clean_en(ef, max_chars=600)), ef)
+                                    blob = (
+                                        f"{pl.en_note} {pl.ja_translator_note} {pl.vision_note} "
+                                        f"{pl.quark_note} {pl.autonomy_topic_suffix}"
+                                    )
+                                    self.assertFalse(guard.has_unfilled_placeholder(blob), blob)
+                                    self.assertFalse(guard.has_datetime_or_measured_claim(blob), blob)
+                                    self.assertTrue(rd.is_prompt_hygiene_clean(blob), blob)
+                                    checked += 1
+
+        for is_final in (False, True):
+            for raw_role in ("drawer", "watcher", "boke", "tsukkomi"):
+                pl = rd._build_wing_exit_callback_plan(
+                    is_final_ochi=is_final,
+                    round_no=3,
+                    turn_idx=9 if is_final else 8,
+                    raw_role=raw_role,
+                )
+                for ef in (pl.en_note, pl.vision_note, pl.quark_note):
+                    self.assertTrue(all(32 <= ord(c) <= 126 for c in ef), ef)
+                    self.assertTrue(bool(guard.clean_en(ef, max_chars=600)), ef)
+                blob = (
+                    f"{pl.en_note} {pl.ja_translator_note} {pl.vision_note} "
+                    f"{pl.quark_note} {pl.autonomy_topic_suffix}"
+                )
+                self.assertFalse(guard.has_unfilled_placeholder(blob), blob)
+                self.assertFalse(guard.has_datetime_or_measured_claim(blob), blob)
+                self.assertTrue(rd.is_prompt_hygiene_clean(blob), blob)
+                checked += 1
+        self.assertGreater(checked, 1000)
+
+        # 2) Python プロセス再起動直後でも `air_log.jsonl` の終演オチ行から実測経過秒数を復元（>180s は無視）
+        with tempfile.TemporaryDirectory() as d:
+            w = Path(d)
+            now_s = 1_797_460_000.0
+            (w / "air_log.jsonl").write_text(
+                "\n".join([
+                    json.dumps({"scene_seq": 701, "state": "LIVE", "speaker": "Mac", "subtitle": "普通のセリフやで", "ts": now_s - 5}),
+                    json.dumps({"scene_seq": 702, "state": "LIVE", "speaker": "PC", "subtitle": "誰が雲の酢や、もうええわ！", "ts": now_s - 14}),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(rd.detect_recent_airlog_exit(w, now_ts=now_s, max_age_sec=180), 14)
+            self.assertEqual(rd.detect_recent_airlog_exit(w, now_ts=now_s + 200, max_age_sec=180), -1)
+
+    def test_debayashi_wing_exit_and_revolving_door_closed_loop_through_live_show(self):
+        with tempfile.TemporaryDirectory() as d:
+            w = Path(d)
+            _seed_backstage_strata(w)
+            (w / "mimi_kansa.jsonl").write_text("", encoding="utf-8")
+            (w / "yosou_kouzu.jsonl").write_text("", encoding="utf-8")
+            (w / "stage.json").write_text(
+                json.dumps({
+                    "schema_version": 1,
+                    "exp_id": "exp_r70_sc_000700",
+                    "stance": "hold",
+                    "ts": int(time.time()),
+                    "ttl_sec": 2400,
+                    "theme": "kotatsu",
+                    "blocking": "std",
+                    "prop": "",
+                    "guest_name": "金のまねき猫",
+                    "gene": "gold-bell",
+                }, ensure_ascii=False),
+                encoding="utf-8",
+            )
+
+            a = L.build_args(["--work", d, "--no-mc", "--no-detect-model", "--beep-rate", "0", "--ahead", "40"])
+            L.apply_cast(a)
+            b_robo = FakeBrain("robo", "PC")
+            b_maru = FakeBrain("maru3", "Mac")
+            show = L.Show(a, brains={"robo": b_robo, "maru3": b_maru})
+
+            # --- Round 1: 初回開幕は出囃子ドラムロール (`drumroll` + `wide` 0.62x全景クレーン) で花道登場 -> Turn 1 でセンターマイク `std` 着地 ---
+            show.round = 1
+            show._begin_round_beats(10)
+
+            show._activate_turn_beat(0, "maru3", "drawer", "重力ピンボール")
+            self.assertEqual(show._active_dig.kind, "entertainer_debayashi_walkon")
+            self.assertEqual(show._active_dig.sfx_cue, "drumroll")
+            self.assertEqual(show._active_dig.ent_blocking, "wide")
+            # 未放送時点では stage.json はまだ書き換わらない
+            self.assertEqual(json.loads((w / "stage.json").read_text(encoding="utf-8"))["blocking"], "std")
+
+            self.assertTrue(show.air_llm("maru3", "drawer", "重力ピンボール"))
+            st_r1_t0 = json.loads((w / "stage.json").read_text(encoding="utf-8"))
+            self.assertEqual(st_r1_t0["blocking"], "wide")
+            self.assertEqual(st_r1_t0["guest_name"], "金のまねき猫")
+            self.assertFalse(show.repo_dig._round_ent_aired)  # 通常出囃子は中盤ショータイムや空耳天丼を邪魔しない！
+            sp_r1_t0 = json.loads(sorted((w / "manzai_spool").glob("*.json"))[-1].read_text(encoding="utf-8"))
+            self.assertEqual(sp_r1_t0.get("sfx_cue"), "drumroll")
+
+            # Turn 1: 相方の受けで `stage.json` が元のセンターマイク定位置 (`std` / `kotatsu` / `exp_r70_sc_000700`) へ滑らかに復帰
+            show._activate_turn_beat(1, "robo", "watcher", "重力ピンボール")
+            self.assertEqual(show._active_dig.kind, "entertainer_debayashi_settle")
+            self.assertTrue(show._active_dig.is_debayashi_settle)
+            self.assertTrue(show.air_llm("robo", "watcher", "重力ピンボール"))
+            st_r1_t1 = json.loads((w / "stage.json").read_text(encoding="utf-8"))
+            self.assertEqual((st_r1_t1["exp_id"], st_r1_t1["theme"], st_r1_t1["blocking"]), ("exp_r70_sc_000700", "kotatsu", "std"))
+
+            # Turn 9 (FINAL OCHI): 最終オチの声頭は `sfx_cue="none"` でクリアに保ちつつ、舞台は薄暮全景クレーン (`breeze` + `wide` + `prop=""`) で袖へ退場！
+            show._activate_turn_beat(9, "robo", "watcher", "重力ピンボール")
+            self.assertTrue(show._active_dig.is_final_ochi_turn)
+            self.assertEqual(show._active_dig.sfx_cue, "none")
+            self.assertTrue(show.air_llm("robo", "watcher", "重力ピンボール"))
+            st_r1_exit = json.loads((w / "stage.json").read_text(encoding="utf-8"))
+            self.assertEqual((st_r1_exit["theme"], st_r1_exit["prop"], st_r1_exit["blocking"]), ("breeze", "", "wide"))
+            self.assertEqual(st_r1_exit["guest_name"], "金のまねき猫")
+            self.assertEqual(show.repo_dig._exit_count, 1)
+
+            # --- Round 2: 退場した直後にすぐ次ラウンド開幕！『すぐまた出てくるんやろうけど(^p^)』回転ドア即Uターン漫才が自律発火！ ---
+            show.round = 2
+            show._begin_round_beats(10)
+
+            show._activate_turn_beat(0, "maru3", "drawer", "重力ピンボール")
+            self.assertEqual(show._active_dig.kind, "entertainer_revolving_door_return")
+            self.assertEqual(show._active_dig.sfx_cue, "drumroll")
+            self.assertEqual((show._active_dig.ent_theme, show._active_dig.ent_blocking), ("ninkyo", "swap"))
+            self.assertTrue(show.air_llm("maru3", "drawer", "重力ピンボール"))
+            self.assertIn("[STAGE DEBAYASHI & REVOLVING-DOOR U-TURN WALK-ON]", str(b_maru.seen_chat[-1][1]))
+            self.assertIn("【出囃子＆回転ドア即再登場（花道飛び出し）】", b_maru.seen_beat_hints[-1])
+            st_r2_t0 = json.loads((w / "stage.json").read_text(encoding="utf-8"))
+            self.assertEqual((st_r2_t0["theme"], st_r2_t0["blocking"]), ("ninkyo", "swap"))
+
+            # Turn 1: 相方が客席歓声 `laugh` とともに即Uターンをツッコみ、センターマイク定位置 (`std` / `kotatsu`) へ整列
+            show._activate_turn_beat(1, "robo", "watcher", "重力ピンボール")
+            self.assertEqual(show._active_dig.kind, "entertainer_revolving_door_tsukkomi")
+            self.assertEqual(show._active_dig.sfx_cue, "laugh")
+            self.assertTrue(show.air_llm("robo", "watcher", "重力ピンボール"))
+            self.assertIn("【出囃子・回転ドア即再登場ツッコミ（定位置マイク整列）】", b_maru.seen_beat_hints[-1])
+            st_r2_t1 = json.loads((w / "stage.json").read_text(encoding="utf-8"))
+            self.assertEqual((st_r2_t1["exp_id"], st_r2_t1["theme"], st_r2_t1["blocking"]), ("exp_r70_sc_000700", "kotatsu", "std"))
+
+            # Turn 8 (PRE-OCHI): どうせ三歩で戻ってくるくせに大げさに舞台袖へ手を振る大見得退場ボケ (`laugh` + `breeze`/`swap`)
+            show._activate_turn_beat(8, "maru3", "drawer", "重力ピンボール")
+            self.assertEqual(show._active_dig.kind, "entertainer_wing_exit_setup")
+            self.assertEqual(show._active_dig.sfx_cue, "laugh")
+            self.assertTrue(show.air_llm("maru3", "drawer", "重力ピンボール"))
+            st_r2_t8 = json.loads((w / "stage.json").read_text(encoding="utf-8"))
+            self.assertEqual((st_r2_t8["theme"], st_r2_t8["blocking"]), ("breeze", "swap"))
+
+            # Turn 9 (FINAL OCHI): 『すぐまた出てくるのに大げさに退場すな、もうええわ！』でスパッと落とし、全景退場クレーン (`wide`) 発動
+            show._activate_turn_beat(9, "robo", "watcher", "重力ピンボール")
+            self.assertEqual(show._active_dig.kind, "entertainer_wing_exit_ochi")
+            self.assertEqual(show._active_dig.sfx_cue, "none")
+            self.assertEqual(show._active_dig.emotion, "tsukkomi")
+            self.assertTrue(show.air_llm("robo", "watcher", "重力ピンボール"))
+            st_r2_t9 = json.loads((w / "stage.json").read_text(encoding="utf-8"))
+            self.assertEqual((st_r2_t9["theme"], st_r2_t9["blocking"]), ("breeze", "wide"))
+
+            # --- Round 3: 1ラウンドのクールダウンが効き、毎ラウンドくどくUターンネタを連発せず粋な通常出囃子 (`entertainer_debayashi_walkon`) になること ---
+            show.round = 3
+            show._begin_round_beats(10)
+            show._activate_turn_beat(0, "maru3", "drawer", "重力ピンボール")
+            self.assertEqual(show._active_dig.kind, "entertainer_debayashi_walkon")
+
+            # `<work>/manzai_debayashi.off` で出囃子・退場演出のみ0秒ホットオフできること
+            (w / "manzai_debayashi.off").write_text("", encoding="utf-8")
+            show._activate_turn_beat(0, "maru3", "drawer", "出囃子と退場")
+            self.assertNotIn(show._active_dig.kind, ("entertainer_debayashi_walkon", "entertainer_revolving_door_return"))
+
 
 if __name__ == "__main__":
     unittest.main()
