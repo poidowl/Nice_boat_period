@@ -2348,6 +2348,15 @@ class Show:
                         return valid[idx]
             except Exception:
                 pass
+        cur_stage = self._active_beat.stage if self._active_beat is not None else ""
+        cur_role = self._active_role or ""
+        if mm.mastery_on(self.work):
+            return max(
+                valid,
+                key=lambda item: mm.score_comedy_candidate_en(
+                    item[1], partner_line, role=cur_role, stage=cur_stage
+                ),
+            )
         p_words = set(re.findall(r"[a-z0-9]+", (partner_line or "").lower()))
         def _score(item: tuple[dict, str]) -> float:
             en = item[1]
@@ -2420,7 +2429,7 @@ class Show:
                 ("Mac", next((t for kk, t in reversed(self.en_lines) if kk != k and t), topic or "ライブコーディング")),
             )
             raw_role = (role or "").strip().lower()
-            if raw_role in ("boke", "ボケ"):
+            if raw_role in ("boke", "drawer", "ボケ"):
                 mode_role = "boke"
             elif raw_role in ("mc", "司会"):
                 mode_role = "mc"
@@ -2428,8 +2437,25 @@ class Show:
                 mode_role = "tsukkomi"
             img_b64 = ac.live_canvas_png_b64(self.work)
             auto_topic = topic or "ライブコーディング"
-            if self._active_dig is not None and self.edgy_on() and rd.repo_dig_on(self.work) and self._active_dig.autonomy_topic_suffix:
-                auto_topic = f"{auto_topic}{self._active_dig.autonomy_topic_suffix}"
+            dig_obj = self._active_dig if (self._active_dig is not None and self.edgy_on() and rd.repo_dig_on(self.work)) else None
+            dig_suf = (dig_obj.autonomy_topic_suffix or "") if dig_obj is not None else ""
+            dig_is_full_beat = bool(
+                dig_obj is not None
+                and (
+                    dig_obj.is_soramimi_callback
+                    or dig_obj.is_yosou_callback
+                    or dig_obj.is_factcheck_callback
+                    or dig_obj.is_entertainer_callback
+                    or dig_obj.kind.startswith(("entertainer_", "quick_change_", "yosou_", "factcheck_"))
+                )
+            )
+            beat_suf = (
+                self._active_beat.autonomy_beat_note_ja
+                if (self._active_beat is not None and self.edgy_on() and mm.mastery_on(self.work) and not dig_is_full_beat)
+                else ""
+            )
+            if dig_suf or beat_suf:
+                auto_topic = f"{auto_topic}{dig_suf}{beat_suf}"
             auto_input = prev_txt
             try:
                 note_ja = mslots.prompt_note_ja(self.work)
@@ -2517,22 +2543,33 @@ class Show:
             is_vis_gemma = getattr(brain, "is_vision_gemma", lambda: False)()
             user_payload: str | list[dict] = user
             if k == "robo" and is_vis_gemma:
-                # E4B (:8082) は完全ステートレス: 過去の自分の発言履歴を積まず、直前の Mac の1文＋今の5画面だけ渡す
+                # E4B (:8082) は完全ステートレス: 過去の自分の発言履歴を積まず、直前の Mac の1文＋5幕の芸ビート＋今の5画面を渡す
                 last_mac = next((t for kk, t in reversed(self.en_lines) if kk == "maru3"), "")
+                vis_beat = (
+                    f"{self._active_beat.en_director_note}\n"
+                    if (self._active_beat is not None and self.edgy_on() and mm.mastery_on(self.work) and self._active_beat.en_director_note)
+                    else ""
+                )
                 vis_scoop = (
                     f"{self._active_dig.vision_note}\n"
                     if (self._active_dig is not None and self.edgy_on() and rd.repo_dig_on(self.work) and self._active_dig.vision_note)
                     else ""
                 )
+                vis_role = (ROLE_HINT_EN.get(role, "") if role else "") + (
+                    EDGY_ROLE_EN.get(LC_EDGY_ROLE.get(role or "", role or ""), "") if self.edgy_on() else ""
+                )
                 stateless_user = (
                     (f"Mac just said: {last_mac}\n" if last_mac else "")
+                    + vis_beat
                     + vis_scoop
-                    + "React to what you actually see on the live canvas right now in ONE fresh, punchy English sentence (under 20 words)."
+                    + "React to what you actually see on the live canvas right now using vivid everyday street/food imagery "
+                    + "(never recite raw code identifiers!) in ONE punchy spoken English sentence (under 18 words)."
                 )
                 system = (
                     persona_en(k)
-                    + " You are directly seeing the live coding canvas (FULL view + 4 zoomed quadrants). "
-                    + "Give ONE fresh, witty English line reacting to concrete visual details you see right now. "
+                    + " " + vis_role
+                    + "You are directly seeing the live coding canvas (FULL view + 4 zoomed quadrants). "
+                    + "Turn concrete visual shapes or fumbles on screen into a sharp Osaka manzai gag that hooks a newcomer in 3 seconds. "
                     + "Do not repeat old metaphors or previous lines. Plain English only, no markdown, no quotes."
                 )
                 user_payload = _live_canvas_multimodal_content(self.work, stateless_user)
@@ -2673,10 +2710,9 @@ class Show:
                 return fixed, None
             return None, why
         if not why and mm.mastery_on(self.work):
-            why = mm.generic_tsukkomi_reason(text, prev_other, self._active_role)
-        if not why and mm.mastery_on(self.work):
             same_sp = [t for kk, t in self.lines if kk == k]
-            why = mm.ending_cliche_reason(text, same_sp)
+            cur_stage = self._active_beat.stage if self._active_beat is not None else ""
+            why = mm.gei_quality_reason(text, prev_other, self._active_role, same_sp, stage=cur_stage)
         if why:
             return None, why
         return text, None
@@ -2832,13 +2868,13 @@ class Show:
                 brain = r["brain"]
                 credit = f"{brain.model} {brain.label}" + (" 代役" if r["standin"] else "")
             else:
-                retry_hint = (
-                    " Avoid repeating the same sentence-ending phrase you just used twice; vary your Osaka ending!"
-                    if why == "cliche_ending" else (
-                        " Do not use a bare なんでやねん alone — name the concrete object or claim from your partner's line (e.g. 〇〇ちゃうねん！ / 何が〇〇やねん！)!"
-                        if why == "generic_tsukkomi" else ""
-                    )
-                )
+                retry_map = {
+                    "cliche_ending": " Avoid repeating the same sentence-ending catchphrase you just used; vary your Osaka ending!",
+                    "generic_tsukkomi": " Do not use a bare なんでやねん alone — name the concrete object or claim from your partner's line (e.g. 〇〇ちゃうねん！ / 何が〇〇やねん！)!",
+                    "lukewarm_tsukkomi": " Do not give a polite textbook compliment — cut sharply with a vivid Osaka everyday noun retort (e.g. どこの〇〇やねん！ / 商店街の〇〇ちゃうわ！)!",
+                    "boke_role_blur": " You are the BOKE right now — never end with なんでやねん or おかしいやろ! State your absurd claim with proud deadpan Osaka conviction (e.g. 〜やで！ / 〜がプロの流儀やがな！)!",
+                }
+                retry_hint = retry_map.get(why or "", "")
                 again, en_beep = self._ja_pack(r["en"], k, prev_en, r.get("beep"), extra_ja_hint=retry_hint)
                 text, why = self._accept_ja(k, again)
                 if text is None:
@@ -3279,12 +3315,22 @@ class Show:
         if mm.mastery_on(self.work):
             anchors: list[str] = []
             last_fumble = ""
+            piece_title_ja = ""
+            piece_goal_en = ""
+            code_lines = 0
+            line_target = 0
+            piece_turn = 0
             if role in ("drawer", "watcher") and cp.coop_on(self.work):
                 dg = cp.live_studio_digest(self.work) or {}
                 full_code = dg.get("full_code") or ""
                 if full_code:
                     anchors = mm.extract_code_anchors(full_code, max_items=3)
                 last_fumble = str(dg.get("last_fumble") or "")
+                piece_title_ja = str(dg.get("title_ja") or dg.get("theme") or "")
+                piece_goal_en = str(dg.get("goal") or "")
+                code_lines = int(dg.get("code_lines") or 0)
+                line_target = int(dg.get("line_target") or 0)
+                piece_turn = int(dg.get("turn") or 0)
             round_ja = [t for _, t in self.lines[self._round_start_lines:]]
             prev_p_ja = next((t for kk, t in reversed(self.lines) if kk != k), "")
             prev_p_en = next((t for kk, t in reversed(self.en_lines) if kk != k and not t.startswith("Post-mortem")), "")
@@ -3300,6 +3346,12 @@ class Show:
                 code_anchors=anchors,
                 last_fumble=last_fumble,
                 nori_already_used=self._round_nori_used,
+                piece_title_ja=piece_title_ja,
+                piece_goal_en=piece_goal_en,
+                code_lines=code_lines,
+                line_target=line_target,
+                piece_turn=piece_turn,
+                max_turns=cp.MAX_TURNS,
             )
         else:
             self._active_beat = None

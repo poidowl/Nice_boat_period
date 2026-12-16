@@ -914,10 +914,25 @@ def live_studio_sync_en(work, *, quark_insight: str = "") -> str:
     ]
     if d["goal"]:
         lines.append(f"- Visual Goal: {short(d['goal'], 135)}")
+    if mm.mastery_on(work):
+        stakes_en, _ = mm.build_live_appeal_stakes(
+            piece_title_ja=str(d.get("title_ja") or d.get("theme") or ""),
+            piece_goal_en=str(d.get("goal") or ""),
+            code_lines=int(d.get("code_lines") or 0),
+            line_target=int(d.get("line_target") or 0),
+            piece_turn=int(d.get("turn") or 0),
+            max_turns=MAX_TURNS,
+            last_fumble=str(d.get("last_fumble") or ""),
+        )
+        if stakes_en.strip():
+            lines.append("- Live Show Stakes:" + stakes_en)
     if d.get("full_code") and mm.mastery_on(work):
         anchors = mm.extract_code_anchors(d["full_code"], max_items=5)
         if anchors:
             lines.append("- Concrete Code Tokens on Screen: " + ", ".join(anchors) + " (anchor any joke or metaphor to a concrete token!)")
+            mitate_en = mm.format_mitate_hints_en(anchors)
+            if mitate_en:
+                lines.append(f"- Street-Level Mitate Visual Hooks (NEVER recite raw camelCase aloud; roast what it looks like!): {mitate_en}")
     if d["recent_diffs"]:
         lines.append("- Latest Code Diffs: " + " | ".join(d["recent_diffs"]))
     if d["browser_health"]:

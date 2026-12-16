@@ -199,6 +199,158 @@ class ManzaiMasteryUnitTest(unittest.TestCase):
             self.assertNotIn("tendon_rate", ln)
             self.assertNotIn("aizuchi", ln)
 
+    def test_shinzui_v5_mitate_cold_viewer_stakes_all_beats_notes_and_gei_gate(self):
+        # 1) 全11ビート分岐（短尺2ターン & 標準10ターン）で翻訳ノート・自律ディレクティブが100%充填され禁止語ゼロ
+        stems = self._hard_ban_stems()
+        for tot in (2, 10):
+            nori_used = False
+            for idx in range(tot):
+                role = "drawer" if idx % 2 == 0 else "watcher"
+                spk = "maru3" if idx % 2 == 0 else "robo"
+                bp = mm.plan_beat(
+                    idx, tot, role,
+                    speaker_key=spk,
+                    lines_ja=["いやさっきな、ワシのたこ焼き屋台が空飛びだしたんや"],
+                    prev_partner_en="My takoyaki stall started orbiting Jupiter.",
+                    prev_partner_ja="ワシのたこ焼き屋台が木星を回りだしたんや",
+                    topic="たこ焼き器",
+                    code_anchors=["TorusKnotGeometry", "0xff3366"],
+                    last_fumble=("syntax_err@12" if idx == 2 else ""),
+                    nori_already_used=nori_used,
+                    piece_title_ja="宇宙たこ焼き屋台",
+                    piece_goal_en="orbiting takoyaki solar system",
+                    code_lines=8 if idx < 4 else 48,
+                    line_target=60,
+                    piece_turn=2,
+                    max_turns=16,
+                )
+                if bp.nori_tsukkomi:
+                    nori_used = True
+                self.assertTrue(bool(bp.ja_translator_note.strip()), bp)
+                self.assertTrue(bool(bp.autonomy_beat_note_ja.strip()), bp)
+                blob = f"{bp.en_director_note}\n{bp.ja_translator_note}\n{bp.autonomy_beat_note_ja}"
+                for st in stems:
+                    self.assertNotIn(st, blob)
+                self.assertEqual(guard.beep_count(blob), 0)
+
+        # 2) 見立て芸ヒント & 3秒訴求が live_studio_sync_en に反映されること
+        with tempfile.TemporaryDirectory() as d:
+            work = Path(d)
+            st = cp.load_state(work)
+            st["phase"] = "build"
+            st["piece"]["theme"] = "湯気の屋台"
+            st["piece"]["title_ja"] = "湯気の屋台"
+            st["piece"]["goal"] = "steaming street stall"
+            st["piece"]["lines"] = 60
+            st["piece"]["code"] = "const m = new THREE.TorusKnotGeometry(1, 0.3);\nconst c = 0xff3366;\n"
+            cp.save_state(work, st)
+            sync_txt = cp.live_studio_sync_en(work)
+            self.assertIn("Live Show Stakes:", sync_txt)
+            self.assertIn("Street-Level Mitate Visual Hooks", sync_txt)
+            self.assertIn("konnyaku", sync_txt)
+
+        # 3) 上方の芸検問: ボケ役割崩壊・優等生ぬる相槌・強い決め語尾2連打を水際阻止
+        self.assertEqual(
+            mm.gei_quality_reason("ワシの屋台が燃えとるがな、なんでやねん！", "それ大丈夫ですか", "drawer", []),
+            "boke_role_blur",
+        )
+        self.assertIsNone(
+            mm.gei_quality_reason("そうそう屋台が宇宙へって、なんでやねん！", "宇宙屋台や", "drawer", []),
+        )
+        self.assertEqual(
+            mm.gei_quality_reason("ボク、すごいですね！", "ワシの冷蔵庫は毎朝オペラを歌うんや", "watcher", []),
+            "lukewarm_tsukkomi",
+        )
+        self.assertEqual(
+            mm.gei_quality_reason(
+                "どこの銭湯や、なんでやねん！",
+                "ワシの風呂は炭酸水やで",
+                "tsukkomi",
+                ["誰が歌劇場や、なんでやねん！"],
+            ),
+            "cliche_ending",
+        )
+        # 最終オチの「もうええわ」は連打扱いせず常に通す
+        self.assertIsNone(
+            mm.gei_quality_reason(
+                "誰が冷蔵庫や、もうええわ！",
+                "まだ歌うとるで",
+                "tsukkomi",
+                ["いい加減にせえ、もうええわ！"],
+                stage="ochi_callback",
+            )
+        )
+
+    def test_autonomy_drawer_maps_to_boke_and_receives_five_stage_gei_directive(self):
+        seen_calls: list[dict] = []
+
+        class _FakeAutonomy:
+            last_error = ""
+
+            def enabled(self) -> bool:
+                return True
+
+            def configure_reflect(self, every=None):
+                return {"ok": True}
+
+            def turn(self, **kw):
+                seen_calls.append(kw)
+                is_boke_call = kw.get("mode_role") == "boke"
+                return {
+                    "line": (
+                        "ボクの回転寿司レーンは音速で皿を飛ばすプロの設計ですやん！"
+                        if is_boke_call else
+                        "ボクから言わすと、音速で皿飛んだら商店街の窓ガラス割れるわ！"
+                    ),
+                    "speaker_role": kw.get("mode_role"),
+                    "emotion": "excited",
+                    "pause_ms": 0,
+                    "sfx_cue": "none",
+                    "callback_used": False,
+                    "next_hook": "",
+                    "kv_hit_ratio": 0.65,
+                    "auto_reflect_queued": False,
+                    "ttft_ms": 180,
+                    "gen_ms": 420,
+                    "tok_s": 32.0,
+                    "tokens": 18,
+                    "turn": len(seen_calls),
+                    "generation": 1,
+                }
+
+        robo = MockLlama(ROBO_LINES, DECISION, 28.0)
+        maru = MockLlama(MARU_LINES, DECISION, 42.0)
+        with tempfile.TemporaryDirectory() as d:
+            try:
+                a = L.build_args([
+                    "--work", d, "--talk-mode", "livecoding",
+                    "--robo-url", robo.url, "--maru3-url", maru.url,
+                    "--no-detect-model", "--no-topic-gen", "--beep-rate", "0", "--no-en",
+                ])
+                L.apply_cast(a)
+                show = L.Show(a)
+                show.autonomy = _FakeAutonomy()
+                (Path(d) / "manzai_debayashi.off").write_text("", encoding="utf-8")
+                show._begin_round_beats(10)
+
+                # PC が drawer（ライブコーディングのボケ側）のとき、mode_role が "boke" になり 3秒訴求＆掴みボケ指示が届くこと！
+                show._activate_turn_beat(0, "robo", "drawer", "回転寿司のレーン")
+                self.assertTrue(show.air_llm("robo", "drawer", "回転寿司のレーン", ""))
+                self.assertEqual(seen_calls[0]["mode_role"], "boke")
+                self.assertIn("3秒訴求", seen_calls[0]["topic"])
+                self.assertIn("開幕掴みボケ", seen_calls[0]["topic"])
+
+                # PC が山場 watcher（ツッコミ側）のとき、mode_role が "tsukkomi" になり 山場最大火力5/5 指示が届くこと！
+                show._activate_turn_beat(7, "robo", "watcher", "回転寿司のレーン")
+                self.assertTrue(show.air_llm("robo", "watcher", "回転寿司のレーン", ""))
+                self.assertEqual(seen_calls[1]["mode_role"], "tsukkomi")
+                self.assertIn("山場ツッコミ最大火力5/5", seen_calls[1]["topic"])
+            finally:
+                robo.close()
+                maru.close()
+                JA_POOL["PC"] = list(ROBO_LINES)
+                JA_POOL["Mac"] = list(MARU_LINES)
+
 
 if __name__ == "__main__":
     unittest.main()
