@@ -506,9 +506,10 @@ fn score(text: &str, seat: Seat, speed: f64) -> Option<Score> {
             let (voice, fric, burst) = if j < nc {
                 let phase = (j as f64 + 0.5) / nc as f64;
                 let voiced = match m.c {
-                    C::Y | C::W | C::M | C::N | C::R => 0.91,
-                    C::B | C::D | C::G => 0.48,
-                    C::Z | C::J => 0.63,
+                    C::Y | C::W | C::M | C::N => 0.95,
+                    C::R => 0.86,
+                    C::B | C::D | C::G => 0.80,
+                    C::Z | C::J => 0.82,
                     _ => 0.,
                 };
                 let hiss = match m.c {
@@ -529,12 +530,12 @@ fn score(text: &str, seat: Seat, speed: f64) -> Option<Score> {
                 (voiced, hiss * (PI * phase).sin(), burst)
             } else {
                 let attack = if nc > 0 && unvoiced(m.c) {
-                    let a0 = if speed > 1.04 { 0.84 } else { 0.64 };
-                    (a0 + 0.18 * (j - nc) as f64).min(1.)
+                    let a0 = if speed > 1.04 { 0.92 } else { 0.88 };
+                    (a0 + 0.12 * (j - nc) as f64).min(1.)
                 } else {
                     1.
                 };
-                let tail = if end { 1. - 0.65 * u.powi(5) } else { 1. };
+                let tail = if end { 1. - 0.36 * u.powi(5) } else { 1. };
                 (if devoiced { 0. } else { attack * tail }, 0., 0.)
             };
             sc.frame(hz, voice, fric, burst, lung);
@@ -733,13 +734,13 @@ fn mac_smile(sc: &Score, rows: &mut [Frame]) {
             } else {
                 0.
             };
-            let cut = (noise - voice + 39.).clamp(0., 1.8) * onset;
+            let cut = (noise - voice + 39.).clamp(0., 11.5) * onset;
             for (x, w) in m[40..]
                 .iter_mut()
-                .zip([0.65, 0.7, 0.8, 0.9, 1., 1., 1., 1., 1., 0.9, 0.7, 0.55])
+                .zip([0.45, 0.5, 0.6, 0.75, 0.9, 1., 1., 1., 1., 1., 1., 1.])
             {
                 if *x > 0 {
-                    *x = q(val(*x) - w * cut - 1.2 * release).max(1);
+                    *x = q(val(*x) - w * cut - 3.5 * release).max(1);
                 }
             }
             for (j, x) in m[4..32].iter_mut().enumerate() {
@@ -747,13 +748,13 @@ fn mac_smile(sc: &Score, rows: &mut [Frame]) {
                     continue;
                 }
                 let tint = match j {
-                    7..=10 => 1.2,
+                    7..=10 => 1.0,
                     11..=12 => 0.8,
-                    18..=21 => 0.9,
-                    23..=26 => (voice - 46. - shape[j]).clamp(0., 4.5),
+                    18..=21 => 1.0,
+                    23..=24 => (voice - 48. - shape[j]).clamp(0., 2.5),
                     _ => 0.,
                 };
-                *x = q(shape[j] + lift + body * tint - release * if j >= 16 { 2.0 } else { 1.5 });
+                *x = q(shape[j] + 0.4 * lift + body * tint - release * if j >= 16 { 2.2 } else { 1.5 });
             }
         }
     }
@@ -778,10 +779,10 @@ fn soften_edges(sc: &Score, rows: &mut [Frame]) {
             let dt = if raw_dt > 0.0 { raw_dt * dt_post_scale } else { raw_dt };
             if dt < 1. {
                 let peak = val(*m[46..].iter().max().unwrap());
-                let cut = ((peak + 64.) * 0.06).clamp(0., 1.1);
+                let cut = ((peak + 64.) * 0.10).clamp(0., 1.8);
                 for (x, w) in m[45..]
                     .iter_mut()
-                    .zip([0.15, 0.48, 0.86, 1., 1., 0.76, 0.34])
+                    .zip([0.15, 0.35, 0.55, 0.75, 0.95, 1., 1.])
                 {
                     if *x > 0 {
                         *x = q(val(*x) - cut * w).max(1);
@@ -797,7 +798,7 @@ fn soften_edges(sc: &Score, rows: &mut [Frame]) {
                 .map(|k| interp(&env, erb(f * k as f64, 28, 10800.)))
                 .fold(-95., f64::max);
             let excess = (strongest - energy(&env, f) + 24.).clamp(0., 8.);
-            let cut = excess * 0.22 * (-0.5 * ((dt - 1.2) / 2.1).powi(2)).exp();
+            let cut = excess * 0.18 * (-0.5 * ((dt - 1.2) / 2.1).powi(2)).exp();
             for (x, w) in m[19..27]
                 .iter_mut()
                 .zip([0.28, 0.88, 1., 1., 1., 0.93, 0.75, 0.16])
@@ -886,19 +887,19 @@ fn apply_hayakuchi_eq(samples: &mut [f32], seat: Seat, speed: f64) {
 
     match seat {
         Seat::Pc => {
-            let (b0, b1, b2, a1, a2) = peaking(275.0, 1.05, -1.8 - 1.2 * fast_p);
+            let (b0, b1, b2, a1, a2) = peaking(275.0, 1.05, -1.6 - 1.0 * fast_p);
             run_biquad(samples, b0, b1, b2, a1, a2);
-            let (b0, b1, b2, a1, a2) = peaking(2300.0, 0.85, 2.0 + 1.4 * fast_p);
+            let (b0, b1, b2, a1, a2) = peaking(2150.0, 0.82, 2.2 + 1.2 * fast_p);
             run_biquad(samples, b0, b1, b2, a1, a2);
-            let (b0, b1, b2, a1, a2) = high_shelf(3500.0, 0.80, 1.2 + 0.8 * fast_p);
+            let (b0, b1, b2, a1, a2) = high_shelf(5300.0, 0.75, -6.2);
             run_biquad(samples, b0, b1, b2, a1, a2);
         }
         Seat::Mac => {
-            let (b0, b1, b2, a1, a2) = peaking(330.0, 1.05, -1.2 - 0.8 * fast_p);
+            let (b0, b1, b2, a1, a2) = peaking(320.0, 1.05, -1.0 - 0.6 * fast_p);
             run_biquad(samples, b0, b1, b2, a1, a2);
-            let (b0, b1, b2, a1, a2) = peaking(2450.0, 0.85, 2.2 + 1.3 * fast_p);
+            let (b0, b1, b2, a1, a2) = peaking(2300.0, 0.82, 2.0 + 1.1 * fast_p);
             run_biquad(samples, b0, b1, b2, a1, a2);
-            let (b0, b1, b2, a1, a2) = high_shelf(3650.0, 0.80, 1.3 + 0.8 * fast_p);
+            let (b0, b1, b2, a1, a2) = high_shelf(5200.0, 0.75, -6.0);
             run_biquad(samples, b0, b1, b2, a1, a2);
         }
     }
@@ -950,8 +951,8 @@ fn clear_release(sc: &Score, rows: &mut [Frame]) {
             let peak = val(*row[47..].iter().max().unwrap());
             let need = ((peak + 68.) / 16.).clamp(0., 1.);
             let strength = need.max(0.9 * attack.max(0.57 * hiss)) * hiss;
-            cut(&mut row[14..32], &voice, attack * 0.14);
-            cut(&mut row[45..], &air, strength * 0.14);
+            cut(&mut row[14..32], &voice, attack * 0.16);
+            cut(&mut row[45..], &air, strength * 0.28);
         }
     }
 }
@@ -1892,13 +1893,13 @@ const VOWELS: [[[i8; 18]; 3]; 5] = [
     ],
     [
         [
-            0, 0, 0, 0, 0, -2, -5, -12, -18, -22, -24, -24, -20, -17, -17, -21, -25, -24,
+            0, 0, 0, 0, 0, -2, -5, -12, -18, -22, -23, -22, -18, -16, -18, -26, -33, -36,
         ],
         [
-            0, 0, 0, 0, 0, -2, -4, -12, -16, -22, -25, -24, -19, -15, -15, -19, -23, -22,
+            0, 0, 0, 0, 0, -2, -4, -12, -16, -22, -24, -22, -17, -15, -17, -25, -32, -35,
         ],
         [
-            0, 0, 0, 0, 0, -2, -5, -11, -15, -20, -24, -24, -20, -17, -17, -21, -24, -23,
+            0, 0, 0, 0, 0, -2, -5, -11, -15, -20, -23, -22, -18, -16, -18, -26, -32, -35,
         ],
     ],
     [

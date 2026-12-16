@@ -580,18 +580,22 @@ fn render_koe1_faithful(rows: &[Frame], n: usize, prof: VoiceProfile) -> Option<
     let vg = grid::<28>(10800.);
     let ag = grid::<12>(11000.);
     let mc = prof.is_mc();
-    let (spread, shift, tilt_base, presence_db, presence_hz, mud_cut_db, air_lift_db) = match prof {
-        VoiceProfile::Mc => (1.14, -0.8, 0.10, 2.2, 2400.0, 0.8, 0.5),
-        VoiceProfile::DuoGeneric => (1.20, 0.0, 0.0, 1.8, 2350.0, 0.6, 0.0),
-        VoiceProfile::DuoMac(fp) => (1.08 - 0.06 * fp, 0.15, 0.18 + 0.10 * fp, 2.6 + 0.4 * fp, 2450.0, 1.0, 0.8),
-        VoiceProfile::DuoPc(fp) => (1.08 - 0.06 * fp, 0.20, 0.24 + 0.14 * fp, 2.8 + 0.5 * fp, 2250.0, 1.8, 0.6),
+    let (spread, shift, tilt_base, presence_db, presence_hz, mud_cut_db, mid_cons_lift) = match prof {
+        VoiceProfile::Mc => (1.12, -0.8, 0.06, 2.1, 2250.0, 0.6, 1.5),
+        VoiceProfile::DuoGeneric => (1.16, 0.0, 0.0, 1.8, 2250.0, 0.5, 0.8),
+        VoiceProfile::DuoMac(fp) => (1.06 - 0.05 * fp, 0.15, 0.10 + 0.06 * fp, 2.3 + 0.3 * fp, 2320.0, 0.8, 1.6),
+        VoiceProfile::DuoPc(fp) => (1.06 - 0.05 * fp, 0.20, 0.16 + 0.08 * fp, 2.5 + 0.4 * fp, 2180.0, 1.5, 1.6),
     };
     let mut pitches: Vec<f64> = rows.iter().map(hz).filter(|&f| f > 60.).collect();
     pitches.sort_unstable_by(f64::total_cmp);
     let med = pitches[pitches.len() / 2];
 
     let mut shaped: Vec<Frame> = rows.to_vec();
-    for (r, (lift, bounce)) in shaped.iter_mut().zip(gestures(rows, prof)) {
+    let n_rows = shaped.len();
+    for i in 0..n_rows {
+        let (lift, _bounce) = gestures(rows, prof)[i];
+        let prev_on = i > 0 && hz(&rows[i - 1]) > 60.;
+        let r = &mut shaped[i];
         let f0 = hz(r);
         let on = f0 > 60.;
         if on {
@@ -604,23 +608,31 @@ fn render_koe1_faithful(rows: &[Frame], n: usize, prof: VoiceProfile) -> Option<
                 }
                 let x = vg[b];
                 let bell = |c: f64, w: f64| (-0.5 * ((x / c).log2() / w).powi(2)).exp();
+                let hi_tame = 7.0 * ((x - 4600.0).max(0.0) / 4000.0).min(1.25);
                 let db = val(r[4 + b])
                     + tilt_base * (x.max(120.0) / 1200.0).log2()
-                    - mud_cut_db * bell(320.0, 0.55)
-                    + presence_db * bell(presence_hz, 0.65)
-                    + 0.45 * bounce;
+                    - mud_cut_db * bell(310.0, 0.52)
+                    + presence_db * bell(presence_hz, 0.62)
+                    - hi_tame;
                 r[4 + b] = super::q(db);
             }
         }
+        let is_vot_head = on && !prev_on;
         for b in 0..12 {
             if r[40 + b] == 0 {
                 continue;
             }
             let x = ag[b];
+            let hi_roll = 9.0 * ((x - 5200.0).max(0.0) / 3400.0).min(1.45);
             let delta = if on {
-                -3.5 * (1.0 - (x / 2200.0).min(1.0))
+                if is_vot_head {
+                    -1.2 - hi_roll
+                } else {
+                    -5.0 - 5.5 * ((x - 1800.0).max(0.0) / 2400.0).min(1.0) - hi_roll
+                }
             } else {
-                air_lift_db
+                let mid_focus = (-0.5 * ((x.max(200.0) / 1900.0).log2() / 1.05).powi(2)).exp();
+                mid_cons_lift * mid_focus - hi_roll
             };
             r[40 + b] = super::q(val(r[40 + b]) + delta).max(1);
         }
@@ -633,6 +645,122 @@ fn render_koe1_faithful(rows: &[Frame], n: usize, prof: VoiceProfile) -> Option<
         super::steady_distance(&shaped, &mut out);
         out
     };
+
+    // Continuous Vocal-Tract Resonance & Subglottal Legato Bridge across single medial voiceless consonants
+    // (1..=7 frames = 10..70 ms with active consonant air, excluding silent pauses & >=8-frame `っ` geminates!).
+    const H24: usize = 240;
+    let mut idx = 1;
+    let mut rng_leg = 0x73a9_5c1du32;
+    let (mut bp1, mut bp2) = (0.0f64, 0.0f64);
+    while idx + 1 < n_rows {
+        if hz(&shaped[idx]) == 0. && hz(&shaped[idx - 1]) > 60. {
+            let u0 = idx;
+            let mut u1 = idx + 1;
+            let mut has_cons_air = false;
+            let mut silent_closure_frames = 0usize;
+            for f_i in u0..n_rows {
+                if hz(&shaped[f_i]) > 60. {
+                    u1 = f_i;
+                    break;
+                }
+                u1 = f_i + 1;
+                let max_air = shaped[f_i][40..52].iter().copied().max().unwrap_or(0);
+                if max_air >= 72 {
+                    has_cons_air = true;
+                }
+                if max_air < 46 {
+                    silent_closure_frames += 1;
+                }
+            }
+            let gap_frames = u1 - u0;
+            // Geminate `っ` (`silent_closure_frames >= 4` & `gap_frames >= 7`) or comma pause (`!has_cons_air`) stays deep silent!
+            let is_single_medial_cons = has_cons_air
+                && gap_frames <= 7
+                && silent_closure_frames <= 3
+                && u1 < n_rows
+                && hz(&shaped[u1]) > 60.;
+            if is_single_medial_cons {
+                let s_ref_prev = u0.saturating_sub(2) * H24;
+                let s_bridge_start = u0 * H24 - 140.min(u0 * H24);
+                let s_bridge_end = (u1 * H24 + 140).min(y.len());
+                if s_ref_prev + H24 <= y.len() && s_bridge_end > s_bridge_start {
+                    let prev_rms = (y[s_ref_prev..s_ref_prev + H24]
+                        .iter()
+                        .map(|&v| (v as f64) * (v as f64))
+                        .sum::<f64>()
+                        / H24 as f64)
+                        .sqrt();
+                    let s_ref_next = ((u1 + 1).min(n_rows - 1)) * H24;
+                    let next_end = (s_ref_next + H24).min(y.len());
+                    let next_rms = if next_end > s_ref_next {
+                        (y[s_ref_next..next_end]
+                            .iter()
+                            .map(|&v| (v as f64) * (v as f64))
+                            .sum::<f64>()
+                            / (next_end - s_ref_next) as f64)
+                            .sqrt()
+                    } else {
+                        prev_rms
+                    };
+                    let ref_rms = 0.5 * (prev_rms + next_rms);
+                    let period = (24000.0 / hz(&shaped[u0 - 1]).clamp(110.0, 360.0)).round() as usize;
+                    let best_b = (8..20)
+                        .max_by_key(|&b| shaped[u0 - 1][4 + b].max(shaped[u1][4 + b]))
+                        .unwrap_or(13);
+                    let f_cav = vg[best_b].clamp(750.0, 2500.0);
+                    let r_pole = (-PI * 460.0 / 24000.0).exp();
+                    let r2 = r_pole * r_pole;
+                    let cw = (TAU * f_cav / 24000.0).cos();
+                    let a1 = 2.0 * r_pole * cw;
+                    let a2 = -r2;
+                    // Exact Parseval unity-RMS gain for uniform [-1, 1] white noise (Var = 1/3):
+                    let denom_p = ((1.0 + r2).powi(2) - 4.0 * r2 * cw * cw).max(1e-6);
+                    let g_pole = (3.0 * (1.0 - r2) * denom_p / (1.0 + r2)).sqrt();
+
+                    let is_stop_like = silent_closure_frames >= 1;
+                    let span_len = s_bridge_end - s_bridge_start;
+                    for k in 0..span_len {
+                        let pos = s_bridge_start + k;
+                        let dt_sec = k as f64 / 24000.0;
+                        let u = k as f64 / span_len.max(1) as f64;
+                        let echo = if pos >= period { y[pos - period] as f64 } else { 0.0 };
+                        // Smooth 14ms vocal-tract decay eliminates abrupt 6.5ms sin^2 zero-chopping (パクパク)
+                        // while letting stops dip naturally at u~0.42 before releasing their VOT aspiration ramp!
+                        let ring = echo * (-dt_sec / 0.014).exp() * (1.0 - u).powi(2);
+                        rng_leg = rng_leg.wrapping_mul(1664525).wrapping_add(1013904223);
+                        let wn = (rng_leg as f64 / 2147483648.0) - 1.0;
+                        let cav = g_pole * wn + a1 * bp1 + a2 * bp2;
+                        bp2 = bp1;
+                        bp1 = cav;
+                        let env = if is_stop_like {
+                            if u < 0.44 {
+                                0.32 * (1.0 - 0.35 * (u / 0.44))
+                            } else {
+                                0.22 + 0.78 * (PI * (u - 0.44) / 0.56).sin()
+                            }
+                        } else {
+                            0.44 + 0.56 * (PI * u).sin()
+                        };
+                        let breath_bridge = cav * ref_rms * (if is_stop_like { 0.23 } else { 0.28 }) * env;
+                        y[pos] += (0.58 * ring + breath_bridge) as f32;
+                    }
+                }
+            }
+            idx = u1;
+            continue;
+        }
+        idx += 1;
+    }
+
+    if mc {
+        let alpha = (-TAU * 5800.0 / 24000.0).exp();
+        let mut lp = 0.0f64;
+        for s in &mut y {
+            lp = (1.0 - alpha) * (*s as f64) + alpha * lp;
+            *s = lp as f32;
+        }
+    }
+
     let peak = y.iter().map(|s| s.abs()).fold(0f32, f32::max);
     if peak < 1e-5 || !y.iter().all(|s| s.is_finite()) {
         return None;

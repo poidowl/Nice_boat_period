@@ -150,7 +150,7 @@ fn target(v: &str) -> [f64; 4] {
         "e" => [625., 2430., 3400., -1.],
         "o" => [530., 980., 3120., -1.],
         "n" => [285., 1090., 2340., -6.],
-        "b" => [240., 975., 2280., -10.],
+        "b" => [255., 920., 2280., -4.0],
         "y" => [320., 2900., 3750., -3.],
         "w" => [360., 830., 2660., -3.],
         _ => [405., 1520., 3000., -3.],
@@ -523,37 +523,65 @@ fn resolve(sc: &Score, n: usize, zone: usize) -> Option<Vec<Frame>> {
             if cons {
                 motion[i] = 1.;
                 match e.c {
-                    C::N | C::M => form[i] = target("n"),
-                    C::G | C::D | C::B | C::J | C::Z => form[i] = target("b"),
+                    C::M => form[i] = [280., 880., 2260., -4.5],
+                    C::N => form[i] = [285., 1740., 2680., -4.2],
+                    C::B => form[i] = [255., 910., 2280., -4.0],
+                    C::D => form[i] = [265., 1820., 2740., -3.6],
+                    C::Z => form[i] = [280., 1780., 2720., -3.5],
+                    C::J => form[i] = [275., 2380., 3020., -3.5],
+                    C::G => form[i] = match v {
+                        "i" | "e" => [265., 2340., 2880., -3.6],
+                        "a" => [275., 1660., 2320., -3.6],
+                        _ => [265., 1240., 2280., -3.6],
+                    },
+                    C::P => form[i] = [260., 860., 2260., -3.5],
+                    C::T => form[i] = [270., 1820., 2760., -3.5],
+                    C::K => form[i] = match v {
+                        "i" | "e" => [270., 2540., 2940., -3.5],
+                        "a" => [280., 1740., 2280., -3.5],
+                        _ => [270., 1260., 2260., -3.5],
+                    },
+                    C::S | C::Ts => form[i] = [305., 1780., 2780., -3.2],
+                    C::Sh | C::Ch => form[i] = [295., 2420., 3100., -3.2],
                     C::Y => form[i] = target("y"),
                     C::W => form[i] = target("w"),
                     C::R => {
-                        form[i] = [440., 1750., 2550., -6.];
-                        vo[i] *= 0.44
+                        form[i] = [395., 1760., 2560., -2.4];
+                        vo[i] *= 0.76
                     }
                     _ => {}
                 }
                 let center = match e.c {
-                    C::S => 6400.,
-                    C::Sh => 5100.,
-                    C::Ch => 5050.,
-                    C::Ts => 6100.,
-                    C::J => 4850.,
-                    C::Z => 6500.,
-                    C::H => 2400.,
-                    C::F => 1800.,
-                    C::K => {
-                        if matches!(v, "a" | "i" | "e") {
-                            3050.
-                        } else {
-                            1850.
-                        }
-                    }
-                    C::G => 2380.,
-                    C::T => 5450.,
-                    C::D => 3700.,
-                    C::B => 1100.,
-                    C::P => 1300.,
+                    C::S => 5200.,
+                    C::Sh => 3480.,
+                    C::Ch => 3420.,
+                    C::Ts => 4950.,
+                    C::J => 3280.,
+                    C::Z => 4750.,
+                    C::H => match v {
+                        "i" => 2850.,
+                        "e" => 2250.,
+                        "a" => 1580.,
+                        "o" => 1120.,
+                        _ => 1420.,
+                    },
+                    C::F => 1550.,
+                    C::K => match v {
+                        "i" => 2720.,
+                        "e" => 2380.,
+                        "a" => 1760.,
+                        "u" => 1440.,
+                        _ => 1280.,
+                    },
+                    C::G => match v {
+                        "i" | "e" => 2320.,
+                        "a" => 1620.,
+                        _ => 1220.,
+                    },
+                    C::T => if v == "i" { 3650. } else if v == "o" || v == "u" { 3100. } else { 3380. },
+                    C::D => if v == "o" || v == "u" { 2650. } else { 2950. },
+                    C::B => 960.,
+                    C::P => 1060.,
                     _ => 0.,
                 };
                 if center > 0. {
@@ -566,15 +594,25 @@ fn resolve(sc: &Score, n: usize, zone: usize) -> Option<Vec<Frame>> {
                             0.65 * (PI * (t - e.a) / (b - e.a)).sin()
                         });
                     let width = if matches!(e.c, C::S | C::Sh | C::Ch | C::Ts | C::J | C::Z) {
-                        0.5
+                        0.46
+                    } else if matches!(e.c, C::K | C::G | C::P | C::B) {
+                        0.56
                     } else {
-                        0.84
+                        0.68
+                    };
+                    let burst_lift = match e.c {
+                        C::K | C::P | C::T => 2.8,
+                        C::G | C::B | C::D => 1.8,
+                        C::Ch | C::Ts => 1.8,
+                        _ => 0.0,
                     };
                     for j in 0..12 {
-                        let mut z = -44. + 2. * db(strength.max(0.002))
-                            - 10. * ((g[j] / center).log2() / width).powi(2);
+                        let roll_hi = ((g[j] - 5600.0).max(0.0) / 380.0).min(18.0);
+                        let mut z = -44. + burst_lift + 2. * db(strength.max(0.002))
+                            - 10. * ((g[j] / center).log2() / width).powi(2)
+                            - roll_hi;
                         if matches!(e.c, C::H | C::F) {
-                            z = z.max(-52. - 13. * (g[j] / target(v)[1]).log2().abs())
+                            z = z.max(-50. - 12. * (g[j] / target(v)[1]).log2().abs() - roll_hi)
                         }
                         air[i][j] = z;
                     }
@@ -665,8 +703,8 @@ fn resolve(sc: &Score, n: usize, zone: usize) -> Option<Vec<Frame>> {
         vel += 0.01 * (930. * (drive - pos) - 30. * vel);
         pos += 0.01 * vel;
         let m = &mut rows[i];
-        m[2] = 128;
-        m[3] = 18;
+        m[2] = if vo[i] <= 0.105 && plosive[i] > 0.35 { 44 } else { 128 };
+        m[3] = 16;
         m[32..40].copy_from_slice(&[128, 239, 36, 63, 175, 200, 15, 52]);
         if vo[i] > 0.105 {
             let wob = pos.tanh();
@@ -681,7 +719,7 @@ fn resolve(sc: &Score, n: usize, zone: usize) -> Option<Vec<Frame>> {
                 + 2. * db(vo[i])
                 + 0.9 * db(sample(&sc.p_lung_sm, i).clamp(0.19, 2.))
                 + 1.3 * wob
-                - 10. * (1. - edge[i]);
+                - 2.8 * (1. - edge[i]);
             let mut body = h.map(|z| envelope(z, form[i]));
             let base = interp(&body, erb(f, 28, 10800.));
             let opened = 0.68 * bell(a, 935., 150.) * bell(b, 1640., 330.);
@@ -782,8 +820,8 @@ fn resolve(sc: &Score, n: usize, zone: usize) -> Option<Vec<Frame>> {
             let cue = release_db[i] * ((d + 80.) / 20.).clamp(0., 1.);
             m[40 + j] = q(d
                 + cue
-                + plosive[i] * 3. * bell(g[j], 3800., 2800.)
-                + w[i] * (3. + 4. * end[i]) * bell(g[j], 3400., 2200.));
+                + plosive[i] * 2.6 * bell(g[j], form[i][1].clamp(920., 3100.), 640.)
+                - w[i] * 5.5 * ((g[j] - 2400.).max(0.) / 2600.).min(1.4));
         }
     }
     // Transfer relative colour across registers while keeping within-line intonation.
