@@ -875,6 +875,241 @@ class RepoDigTests(unittest.TestCase):
             show._activate_turn_beat(9, "robo", "watcher", "重力ピンボール")
             self.assertFalse(show._active_dig.is_factcheck_callback)
 
+    def test_entertainer_telemetry_modes_stage_preservation_and_exhaustive_hygiene(self):
+        # 1) JST 4時間帯おもてなしプロファイルの決定性検証
+        self.assertEqual(rd.jst_hospitality_profile(7 * 3600 - 9 * 3600)[1:4], ("breeze", "tea", "お茶"))
+        self.assertEqual(rd.jst_hospitality_profile(13 * 3600 - 9 * 3600)[1:4], ("kotatsu", "pudding", "プリン"))
+        self.assertEqual(rd.jst_hospitality_profile(19 * 3600 - 9 * 3600)[1:4], ("cyber", "watt", "電力"))
+        self.assertEqual(rd.jst_hospitality_profile(1 * 3600 - 9 * 3600)[1:4], ("kotatsu", "oden", "おでん"))
+
+        # 2) 全モード×全照明×全小道具×全構図で英語 7-bit ASCII (clean_en 非破棄) ＆ cm._ALL_BAN 完全クリーン
+        for mode in ("fumble_rescue", "canvas_unveil", "wake_the_hall", "crowd_showtime"):
+            for thm in rd.VALID_THEMES:
+                for prp in rd.VALID_PROPS:
+                    for blk in rd.VALID_BLOCKINGS:
+                        snap = rd.EntertainerSnapshot(
+                            mode=mode, event_key=f"{mode}:9", has_urgent_cue=True,
+                            theme=thm, prop=prp, prop_ja_kw="お茶", blocking=blk,
+                            sfx_cue="laugh" if mode == "fumble_rescue" else "drumroll",
+                            emotion="excited", fumble_who="Mac", browser_broken=(mode == "fumble_rescue"),
+                            piece_n=9, code_lines=18, line_target=20, progress_pct=90,
+                            avg_motion_pct=0.22, pending_comments=2, jst_hour=20,
+                            slot_en="prime-time gala", slot_ja="夜の本公演",
+                        )
+                        for pl in (
+                            rd._build_entertainer_show_plan(
+                                snap, is_followup_ride=False, round_no=1, turn_idx=2, topic="客席とドラム", raw_role="drawer"
+                            ),
+                            rd._build_entertainer_show_plan(
+                                snap, is_followup_ride=True, round_no=1, turn_idx=3, topic="照明と小道具", raw_role="watcher"
+                            ),
+                            rd._build_entertainer_callback_plan(snap, is_final_ochi=False, raw_role="drawer"),
+                            rd._build_entertainer_callback_plan(snap, is_final_ochi=True, raw_role="watcher"),
+                        ):
+                            for ef in (pl.en_note, pl.vision_note, pl.quark_note):
+                                self.assertTrue(all(32 <= ord(c) <= 126 for c in ef), ef)
+                                self.assertTrue(bool(guard.clean_en(ef, max_chars=600)), ef)
+                            blob = f"{pl.en_note} {pl.ja_translator_note} {pl.vision_note} {pl.quark_note} {pl.autonomy_topic_suffix}"
+                            self.assertFalse(guard.has_unfilled_placeholder(blob), blob)
+                            self.assertFalse(guard.has_datetime_or_measured_claim(blob), blob)
+                            self.assertTrue(rd.is_prompt_hygiene_clean(blob), blob)
+
+        # 3) 4種のテレメトリ検出優先度 ＆ `stage.json` ゲスト温存・原状回復・新着監督上書き尊重
+        with tempfile.TemporaryDirectory() as d:
+            w = Path(d)
+            (w / "stage.json").write_text(
+                json.dumps({
+                    "schema_version": 1,
+                    "exp_id": "exp_r50_sc_000500",
+                    "stance": "hold",
+                    "move_desc": "構図=std(hold)",
+                    "ts": int(time.time()),
+                    "ttl_sec": 2400,
+                    "row": 50,
+                    "kritik_id": "k_50",
+                    "theme": "kotatsu",
+                    "blocking": "std",
+                    "mood": "calm",
+                    "prop": "",
+                    "guest_name": "福助人形",
+                    "gene": "crimson-fan",
+                }, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            exp_id, origin = rd.apply_entertainer_stage_cue(
+                w, theme="cyber", prop="watt", blocking="wide", mood="excited",
+                round_no=3, turn_idx=2, cue_ja="お披露目",
+            )
+            self.assertTrue(exp_id.startswith("ent_show_r3_t2_cyber_watt_wide"))
+            st_cur = json.loads((w / "stage.json").read_text(encoding="utf-8"))
+            self.assertEqual(st_cur["theme"], "cyber")
+            self.assertEqual(st_cur["prop"], "watt")
+            self.assertEqual(st_cur["blocking"], "wide")
+            self.assertEqual(st_cur["guest_name"], "福助人形")
+            self.assertEqual(st_cur["gene"], "crimson-fan")
+            self.assertEqual(st_cur["row"], 50)
+
+            self.assertTrue(rd.release_stage_blocking_feint(w, origin))
+            st_back = json.loads((w / "stage.json").read_text(encoding="utf-8"))
+            self.assertEqual(st_back["exp_id"], "exp_r50_sc_000500")
+            self.assertEqual(st_back["theme"], "kotatsu")
+            self.assertEqual(st_back["prop"], "")
+            self.assertEqual(st_back["mood"], "calm")
+            self.assertEqual(st_back["blocking"], "std")
+
+            # browser_src/module_status.json エラー -> fumble_rescue, motion_pct < 0.8 -> wake_the_hall, manzai_inject -> crowd_showtime
+            (w / "browser_src").mkdir(parents=True, exist_ok=True)
+            (w / "browser_src" / "module_status.json").write_text(
+                json.dumps({"ok": False, "error": "SyntaxError"}), encoding="utf-8"
+            )
+            s_fum = rd.analyze_entertainer_telemetry(w)
+            self.assertEqual((s_fum.mode, s_fum.sfx_cue, s_fum.theme, s_fum.prop), ("fumble_rescue", "laugh", "ninkyo", "tea"))
+
+            (w / "browser_src" / "module_status.json").write_text(json.dumps({"ok": True}), encoding="utf-8")
+            (w / "air_log.jsonl").write_text(
+                "\n".join(
+                    json.dumps({"scene_seq": 600 + i, "state": "LIVE", "speaker": "Mac", "subtitle": "テスト", "motion_pct": 0.25})
+                    for i in range(3)
+                ) + "\n",
+                encoding="utf-8",
+            )
+            s_wake = rd.analyze_entertainer_telemetry(w)
+            self.assertEqual((s_wake.mode, s_wake.sfx_cue, s_wake.theme, s_wake.prop, s_wake.blocking), ("wake_the_hall", "drumroll", "breeze", "pudding", "close"))
+
+            (w / "manzai_inject").mkdir(parents=True, exist_ok=True)
+            inj_file = w / "manzai_inject" / "1797458000_abcd.json"
+            inj_file.write_text(json.dumps({"text": "待ってたで！", "from": "視聴者さん", "to": "both"}), encoding="utf-8")
+            s_crowd = rd.analyze_entertainer_telemetry(w, consumed_ent_keys={s_wake.event_key}, now_ts=20 * 3600 - 9 * 3600)
+            self.assertEqual((s_crowd.mode, s_crowd.has_urgent_cue, s_crowd.pending_comments, s_crowd.sfx_cue), ("crowd_showtime", True, 1, "drumroll"))
+            self.assertTrue(inj_file.is_file())  # 非破壊で残っていること
+
+    def test_entertainer_full_stage_show_closed_loop_sfx_props_lighting_and_killswitch(self):
+        with tempfile.TemporaryDirectory() as d:
+            w = Path(d)
+            _seed_backstage_strata(w)
+            (w / "mimi_kansa.jsonl").write_text("", encoding="utf-8")
+            (w / "yosou_kouzu.jsonl").write_text("", encoding="utf-8")
+            (w / "stage.json").write_text(
+                json.dumps({
+                    "schema_version": 1,
+                    "exp_id": "exp_r60_sc_000600",
+                    "stance": "hold",
+                    "ts": int(time.time()),
+                    "ttl_sec": 2400,
+                    "theme": "kotatsu",
+                    "blocking": "std",
+                    "prop": "",
+                    "guest_name": "招きタヌキ",
+                    "gene": "bronze-hat",
+                }, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            (w / "coop_build").mkdir(parents=True, exist_ok=True)
+            (w / "coop_build" / "state.json").write_text(
+                json.dumps({
+                    "n": 11,
+                    "phase": "build",
+                    "piece": {
+                        "title_ja": "たこ焼き観覧車",
+                        "turn": 2,
+                        "lines": 20,
+                        "code": "const wheel = new THREE.TorusGeometry(4, 1, 8, 24);\n" * 5,
+                        "browser_broken": True,
+                        "turns": [{"t": 2, "who": "maru3", "fumble": True, "reason": "unbalanced"}],
+                    },
+                }, ensure_ascii=False),
+                encoding="utf-8",
+            )
+
+            a = L.build_args(["--work", d, "--no-mc", "--no-detect-model", "--beep-rate", "0", "--ahead", "40"])
+            L.apply_cast(a)
+            b_robo = FakeBrain("robo", "PC")
+            b_maru = FakeBrain("maru3", "Mac")
+            show = L.Show(a, brains={"robo": b_robo, "maru3": b_maru})
+
+            # --- Round 1: 3D崩れのヴォードヴィル救済 (`laugh` + ninkyo/tea/close) -> 掛け合い -> 自動復帰 -> カーテンコール (`laugh`) -> オチ ---
+            show.round = 1
+            show._begin_round_beats(10)
+
+            show._activate_turn_beat(2, "maru3", "drawer", "たこ焼き観覧車")
+            self.assertEqual(show._active_dig.kind, "entertainer_fumble_tada")
+            self.assertEqual(show._active_dig.sfx_cue, "laugh")
+            # 未放送時点では stage.json はまだ書き換わらない
+            self.assertEqual(json.loads((w / "stage.json").read_text(encoding="utf-8"))["theme"], "kotatsu")
+
+            self.assertTrue(show.air_llm("maru3", "drawer", "たこ焼き観覧車"))
+            st_t2 = json.loads((w / "stage.json").read_text(encoding="utf-8"))
+            self.assertEqual((st_t2["theme"], st_t2["prop"], st_t2["blocking"]), ("ninkyo", "tea", "close"))
+            self.assertEqual(st_t2["guest_name"], "招きタヌキ")
+            sp_t2 = json.loads(sorted((w / "manzai_spool").glob("*.json"))[-1].read_text(encoding="utf-8"))
+            self.assertEqual(sp_t2.get("sfx_cue"), "laugh")
+
+            show._activate_turn_beat(3, "robo", "watcher", "たこ焼き観覧車")
+            self.assertEqual(show._active_dig.kind, "entertainer_vaudeville_ride")
+            self.assertTrue(show.air_llm("robo", "watcher", "たこ焼き観覧車"))
+            st_t3 = json.loads((w / "stage.json").read_text(encoding="utf-8"))
+            self.assertEqual(st_t3["blocking"], "swap")
+
+            # Turn 5: `--ahead 2` 消化後に元の `kotatsu` / `""` / `std` へ完全自動復帰
+            show._activate_turn_beat(5, "robo", "watcher", "たこ焼き観覧車")
+            self.assertTrue(show.air_llm("robo", "watcher", "たこ焼き観覧車"))
+            st_t5 = json.loads((w / "stage.json").read_text(encoding="utf-8"))
+            self.assertEqual((st_t5["exp_id"], st_t5["theme"], st_t5["prop"], st_t5["blocking"]), ("exp_r60_sc_000600", "kotatsu", "", "std"))
+
+            # Turn 8 (PRE-OCHI): 客席歓声 `laugh` 付きカーテンコールお辞儀
+            show._activate_turn_beat(8, "maru3", "drawer", "たこ焼き観覧車")
+            self.assertEqual(show._active_dig.kind, "entertainer_encore_setup")
+            self.assertEqual(show._active_dig.sfx_cue, "laugh")
+            self.assertTrue(show.air_llm("maru3", "drawer", "たこ焼き観覧車"))
+            sp_t8 = json.loads(sorted((w / "manzai_spool").glob("*.json"))[-1].read_text(encoding="utf-8"))
+            self.assertEqual(sp_t8.get("sfx_cue"), "laugh")
+
+            # Turn 9 (FINAL OCHI): 声頭を潰さない無音 `none` + `tsukkomi` でスパッと締め
+            show._activate_turn_beat(9, "robo", "watcher", "たこ焼き観覧車")
+            self.assertEqual(show._active_dig.kind, "entertainer_encore_ochi")
+            self.assertEqual(show._active_dig.sfx_cue, "none")
+            self.assertTrue(show.air_llm("robo", "watcher", "たこ焼き観覧車"))
+            sp_t9 = json.loads(sorted((w / "manzai_spool").glob("*.json"))[-1].read_text(encoding="utf-8"))
+            self.assertNotIn("sfx_cue", sp_t9)
+            self.assertEqual(sp_t9.get("emotion"), "tsukkomi")
+
+            # --- Round 2: 3D作品が16/20行 (80%) に到達 -> `drumroll` (420ms) + `cyber`/`watt`/`wide` で大お披露目！ ---
+            (w / "coop_build" / "state.json").write_text(
+                json.dumps({
+                    "n": 12,
+                    "phase": "build",
+                    "piece": {
+                        "title_ja": "ネオン通天閣",
+                        "turn": 5,
+                        "lines": 20,
+                        "code": "const tower = new THREE.CylinderGeometry(1, 3, 12, 16);\n" * 16,
+                        "browser_broken": False,
+                        "turns": [{"t": 5, "who": "robo", "fumble": False}],
+                    },
+                }, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            show.round = 2
+            show._begin_round_beats(12)
+            show._activate_turn_beat(2, "maru3", "drawer", "ネオン通天閣")
+            self.assertEqual(show._active_dig.kind, "entertainer_drumroll_unveil")
+            self.assertEqual(show._active_dig.sfx_cue, "drumroll")
+            self.assertTrue(show.air_llm("maru3", "drawer", "ネオン通天閣"))
+            st_r2 = json.loads((w / "stage.json").read_text(encoding="utf-8"))
+            self.assertEqual((st_r2["theme"], st_r2["prop"], st_r2["blocking"]), ("cyber", "watt", "wide"))
+            sp_r2 = json.loads(sorted((w / "manzai_spool").glob("*.json"))[-1].read_text(encoding="utf-8"))
+            self.assertEqual(sp_r2.get("sfx_cue"), "drumroll")
+            self.assertIn(16.0, sp_r2.get("facts") or [])
+            self.assertIn(80.0, sp_r2.get("facts") or [])
+
+            # Turn 9 (12ターン構成の yamaba_ma ハリセン `slap`) -> Turn 10 (通常ラウンド時の余韻 `laugh`) も検証しつつ、
+            # `<work>/manzai_entertainer.off` で 0秒ホットオフ＆舞台原状回復できること！
+            (w / "manzai_entertainer.off").write_text("", encoding="utf-8")
+            show._activate_turn_beat(5, "robo", "watcher", "ネオン通天閣")
+            self.assertFalse(show._active_dig.is_entertainer_callback)
+            st_off = json.loads((w / "stage.json").read_text(encoding="utf-8"))
+            self.assertEqual((st_off["exp_id"], st_off["theme"], st_off["blocking"]), ("exp_r60_sc_000600", "kotatsu", "std"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -28,14 +28,20 @@
      発掘した全実測数値を `_collect_measured_facts()` に登録。さらに第1手で正確なアラビア数字の実測値を言って緑色の公証テロップ
      （『◯時◯分時点の実測値です』）を召喚し、第2手で相方が絶対に実測リストにない大ボラ数字（99999等）を吹いて橙色の捏造ツッコミ字幕
      （『LLMあるある、数値の捏造です』）をわざと釣り出し、`air_log.jsonl` の捏造検挙回数を終盤 `ochi_callback` で公証付き回収する！
-  7. 眠っていたスタジオ効果音（ハリセン・コオロギ・鈴）＆アバター身体演技の覚醒 + 手術したて声帯テスト遊び:
-     既に Rust バイナリ内にある `sfx_cue` (`slap`/`cricket`/`chime`/`laugh`) と `emotion` を劇的ピークにだけ結線し、
+  7. 眠っていたスタジオ効果音（ハリセン・コオロギ・鈴・ドラムロール・客席大爆笑）＆アバター身体演技の覚醒 + 手術したて声帯テスト遊び:
+     既に Rust バイナリ内にある全5種の `sfx_cue` (`slap`/`cricket`/`chime`/`drumroll`/`laugh`) と `emotion` を劇的ピークへ結線し、
      さらに手術したての「ち・つ・し」「きょ・ぴょ」「ま行」が気持ちよく響く大阪オノマトペを翻訳ヒントに添える。
+  8. 漫才師から総合舞台エンターテイナーへの拡張 (Full-Stage Entertainer Showmanship Engine):
+     最後の休眠音響器官 `drumroll` (420ms スネアロール) ＆ `laugh` (400ms 客席歓声) と、`stage.rs` の舞台照明 (`theme`: kotatsu/cyber/ninkyo/breeze)・
+     卓上小道具召喚 (`prop`: pudding/stove/oden/tea/watt)・カメラ構図 (`blocking`) をオンエア発話と同期駆動！
+     3D描画エラーのヴォードヴィル救済 (`fumble_rescue`)・作品お披露目ドラムロール (`canvas_unveil`)・静止画面の叩き起こし (`wake_the_hall`)・
+     時間帯＆視聴者おもてなし (`crowd_showtime`) から終盤カーテンコール (`entertainer_encore_*`) まで劇場丸ごと支配する。
 
 0秒ホットオフ:
   MANZAI_REPO_DIG=0 または <work>/manzai_repo_dig.off で即座に全機能を完全バイパス。
   MANZAI_YOSOU_FEINT=0 または <work>/manzai_yosou_feint.off で `stage.json` 立ち位置フェイントのみ即座に停止・原状回復。
   MANZAI_FACTCHECK_TRIO=0 または <work>/manzai_factcheck_trio.off で M1 字幕係釣り出し三者漫才のみ即座に停止。
+  MANZAI_ENTERTAINER=0 または <work>/manzai_entertainer.off で総合舞台エンターテイナー演出のみ即座に停止・原状回復。
 """
 from __future__ import annotations
 
@@ -55,6 +61,8 @@ import manzai_guard as guard
 
 VALID_SFX = ("none", "drumroll", "slap", "chime", "cricket", "laugh")
 VALID_BLOCKINGS = ("std", "close", "wide", "swap")
+VALID_THEMES = ("kotatsu", "cyber", "ninkyo", "breeze")
+VALID_PROPS = ("none", "pudding", "stove", "oden", "tea", "watt")
 VALID_EMOTIONS = (
     "angry", "shocked", "rage", "tsukkomi",
     "excited", "happy", "proud", "playful",
@@ -73,13 +81,18 @@ REPO_NATIVE_TOPICS = (
     "代役乗っ取り",
     "空耳の証拠",
     "待機電力計",
+    "照明と小道具",
+    "客席とドラム",
 )
 
 REPO_TOPIC_SET = frozenset(REPO_NATIVE_TOPICS)
 SORAMIMI_TOPICS = frozenset(("空耳の証拠", "耳の監査係"))
 YOSOUYA_TOPIC = "構図の予想屋"
 FACTCHECK_TOPIC = "捏造テロップ"
+ENTERTAINER_TOPICS = frozenset(("照明と小道具", "客席とドラム"))
 FEINT_EXP_PREFIX = "yosou_feint_"
+ENTERTAINER_EXP_PREFIX = "ent_show_"
+_MANAGED_STAGE_PREFIXES = (FEINT_EXP_PREFIX, ENTERTAINER_EXP_PREFIX)
 
 _URL_OR_IP_RE = re.compile(
     r"(?:https?|rtmps?)://\S+|(?:\b\d{1,3}\.){3}\d{1,3}(?::\d+)?\b|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}",
@@ -148,6 +161,18 @@ def factcheck_trio_on(work: Path | str | None = None) -> bool:
     if env in ("0", "off", "false", "no"):
         return False
     if work is not None and (Path(work) / "manzai_factcheck_trio.off").exists():
+        return False
+    return True
+
+
+def entertainer_on(work: Path | str | None = None) -> bool:
+    """照明・卓上小道具・ドラムロール＆客席歓声を駆使する総合舞台エンターテイナー演出が有効か。"""
+    if not repo_dig_on(work):
+        return False
+    env = os.environ.get("MANZAI_ENTERTAINER", "1").strip().lower()
+    if env in ("0", "off", "false", "no"):
+        return False
+    if work is not None and (Path(work) / "manzai_entertainer.off").exists():
         return False
     return True
 
@@ -600,6 +625,32 @@ class FactcheckLedgerSnapshot:
 
 
 @dataclass(frozen=True)
+class EntertainerSnapshot:
+    """`<work>` のライブ舞台テレメトリ（3Dキャンバス進行・崩れ・画面静止度・視聴者コメント待機・JST時間帯）診断。"""
+    mode: str = ""
+    event_key: str = ""
+    has_urgent_cue: bool = False
+    theme: str = "kotatsu"
+    prop: str = "tea"
+    prop_ja_kw: str = "お茶"
+    blocking: str = "std"
+    sfx_cue: str = "drumroll"
+    emotion: str = "excited"
+    fumble_who: str = ""
+    browser_broken: bool = False
+    piece_n: int = 0
+    code_lines: int = 0
+    line_target: int = 0
+    progress_pct: int = 0
+    avg_motion_pct: float = -1.0
+    pending_comments: int = 0
+    jst_hour: int = 12
+    slot_en: str = "afternoon matinee"
+    slot_ja: str = "昼席"
+    facts: tuple[float, ...] = ()
+
+
+@dataclass(frozen=True)
 class FossilHook:
     kind: str
     en_hook: str
@@ -635,6 +686,14 @@ class TurnDigPlan:
     factcheck_catch_key: str = ""
     bait_measured_str: str = ""
     bait_bluff_num: int = 0
+    ent_theme: str = ""
+    ent_prop: str = ""
+    ent_blocking: str = ""
+    ent_cue_ja: str = ""
+    ent_round_no: int = 0
+    ent_turn_idx: int = 0
+    ent_event_key: str = ""
+    is_entertainer_callback: bool = False
 
 
 def _ascii_soramimi_label(fossil: SoramimiFossil) -> tuple[str, str]:
@@ -1127,13 +1186,16 @@ def apply_stage_blocking_feint(
     is_fresh = bool(cur) and (ts_i <= 0 or now_sec <= ts_i + ttl_i)
 
     saved_origin: dict = {}
-    if is_fresh and not str(cur.get("exp_id") or "").startswith(FEINT_EXP_PREFIX):
+    if is_fresh and not str(cur.get("exp_id") or "").startswith(_MANAGED_STAGE_PREFIXES):
         orig_b = str(cur.get("blocking") or "std").strip().lower()
         saved_origin = {
             "exp_id": str(cur.get("exp_id") or ""),
             "stance": str(cur.get("stance") or "hold"),
             "move_desc": str(cur.get("move_desc") or ""),
             "blocking": orig_b if orig_b in VALID_BLOCKINGS else "std",
+            "theme": str(cur.get("theme") or ""),
+            "prop": str(cur.get("prop") or ""),
+            "mood": str(cur.get("mood") or ""),
             "accent_line": int(cur.get("accent_line") or 0) if isinstance(cur.get("accent_line"), (int, float)) else 0,
             "accent_blocking": str(cur.get("accent_blocking") or ""),
             "ttl_sec": ttl_i,
@@ -1163,13 +1225,83 @@ def apply_stage_blocking_feint(
     return (exp_id if ok else ""), saved_origin
 
 
+def apply_entertainer_stage_cue(
+    work: Path,
+    *,
+    theme: str,
+    prop: str,
+    blocking: str,
+    mood: str = "",
+    round_no: int,
+    turn_idx: int,
+    cue_ja: str = "舞台演出",
+) -> tuple[str, dict]:
+    """`deryou_kritik.py` の `guest_name`/`gene`/`row`/`kritik_id` を完全に温存したまま、
+    `<work>/stage.json` の照明 (`theme`)・卓上小道具 (`prop`)・カメラ構図 (`blocking`) をショーマン演出へ切り替える。"""
+    if not entertainer_on(work):
+        return "", {}
+    thm = theme if theme in VALID_THEMES else "kotatsu"
+    prp = prop if prop in VALID_PROPS else "none"
+    blk = blocking if blocking in VALID_BLOCKINGS else "std"
+    stage_path = Path(work) / "stage.json"
+    now_sec = int(time.time())
+    cur = _read_json_dict(stage_path)
+
+    cur_ts = cur.get("ts")
+    cur_ttl = cur.get("ttl_sec")
+    ts_i = int(cur_ts) if isinstance(cur_ts, (int, float)) and not isinstance(cur_ts, bool) else 0
+    ttl_i = int(cur_ttl) if isinstance(cur_ttl, (int, float)) and not isinstance(cur_ttl, bool) else 2400
+    ttl_i = max(300, min(7200, ttl_i))
+    is_fresh = bool(cur) and (ts_i <= 0 or now_sec <= ts_i + ttl_i)
+
+    saved_origin: dict = {}
+    if is_fresh and not str(cur.get("exp_id") or "").startswith(_MANAGED_STAGE_PREFIXES):
+        orig_b = str(cur.get("blocking") or "std").strip().lower()
+        saved_origin = {
+            "exp_id": str(cur.get("exp_id") or ""),
+            "stance": str(cur.get("stance") or "hold"),
+            "move_desc": str(cur.get("move_desc") or ""),
+            "blocking": orig_b if orig_b in VALID_BLOCKINGS else "std",
+            "theme": str(cur.get("theme") or ""),
+            "prop": str(cur.get("prop") or ""),
+            "mood": str(cur.get("mood") or ""),
+            "accent_line": int(cur.get("accent_line") or 0) if isinstance(cur.get("accent_line"), (int, float)) else 0,
+            "accent_blocking": str(cur.get("accent_blocking") or ""),
+            "ttl_sec": ttl_i,
+        }
+
+    base = dict(cur) if is_fresh else {}
+    exp_id = f"{ENTERTAINER_EXP_PREFIX}r{max(0, int(round_no))}_t{max(0, int(turn_idx))}_{thm}_{prp}_{blk}"
+    plan = {
+        "schema_version": 1,
+        "exp_id": exp_id,
+        "stance": "show",
+        "move_desc": f"総合舞台({cue_ja}⇒{thm}/{prp}/{blk})"[:48],
+        "ts": now_sec,
+        "ttl_sec": 360,
+        "row": int(base.get("row") or 0) if isinstance(base.get("row"), (int, float)) else 0,
+        "kritik_id": str(base.get("kritik_id") or ""),
+        "theme": thm,
+        "blocking": blk,
+        "accent_line": 0,
+        "accent_blocking": "",
+        "mood": str(mood or base.get("mood") or ""),
+        "prop": "" if prp == "none" else prp,
+        "guest_name": str(base.get("guest_name") or ""),
+        "gene": str(base.get("gene") or ""),
+    }
+    ok = _write_json_atomic(stage_path, plan)
+    return (exp_id if ok else ""), saved_origin
+
+
 def release_stage_blocking_feint(work: Path, saved_origin: dict | None = None) -> bool:
-    """二段ジグザグのフェイント完了後（またはホットオフ時）、`<work>/stage.json` がまだ `yosou_feint_*` の時だけ
-    元の `blocking`（未設定なら `"std"`）へ戻し、8連続同一構図 (`flat_lock`) に陥るのを防ぐ。
+    """フェイントまたは総合舞台ショー演出完了後（およびホットオフ時）、`<work>/stage.json` がまだ
+    `yosou_feint_*` / `ent_show_*` の時だけ元の `theme`/`prop`/`mood`/`blocking` へ原状回復する。
     `deryou_kritik.py` が新しい `exp_r...` を上書きしていた場合は一切触らない。"""
     stage_path = Path(work) / "stage.json"
     cur = _read_json_dict(stage_path)
-    if not cur or not str(cur.get("exp_id") or "").startswith(FEINT_EXP_PREFIX):
+    cur_eid = str(cur.get("exp_id") or "")
+    if not cur or not cur_eid.startswith(_MANAGED_STAGE_PREFIXES):
         return False
     orig = saved_origin or {}
     rest_blk = str(orig.get("blocking") or "std").strip().lower()
@@ -1185,6 +1317,12 @@ def release_stage_blocking_feint(work: Path, saved_origin: dict | None = None) -
     restored["blocking"] = rest_blk
     restored["accent_line"] = int(orig.get("accent_line") or 0)
     restored["accent_blocking"] = str(orig.get("accent_blocking") or "")
+    if "theme" in orig or cur_eid.startswith(ENTERTAINER_EXP_PREFIX):
+        restored["theme"] = str(orig.get("theme") or "")
+    if "prop" in orig or cur_eid.startswith(ENTERTAINER_EXP_PREFIX):
+        restored["prop"] = str(orig.get("prop") or "")
+    if "mood" in orig or cur_eid.startswith(ENTERTAINER_EXP_PREFIX):
+        restored["mood"] = str(orig.get("mood") or "")
     return _write_json_atomic(stage_path, restored)
 
 
@@ -1852,14 +1990,489 @@ def _build_factcheck_callback_plan(
     )
 
 
+# ---------------------------------------------------------------------------
+# 8. 総合舞台エンターテイナー演出 (Full-Stage Entertainer Showmanship Engine)
+# ---------------------------------------------------------------------------
+
+_THEME_LABELS: dict[str, tuple[str, str]] = {
+    "kotatsu": ("warm amber kotatsu stage glow", "琥珀色の寄席こたつ照明"),
+    "cyber": ("neon cyber laser spotlight", "サイバー青紫ネオン照明"),
+    "ninkyo": ("crimson showtime spotlight", "深紅の劇場スポット照明"),
+    "breeze": ("fresh dawn breeze stage light", "爽やかな朝風ブルー照明"),
+}
+
+_PROP_LABELS: dict[str, tuple[str, str, str]] = {
+    "pudding": ("custard pudding cup", "特製カスタードプリン", "プリン"),
+    "stove": ("glowing space-heater stove", "赤熱ストーブ", "ストーブ"),
+    "oden": ("simmering oden hot-pot", "湯気立つおでん鍋", "おでん"),
+    "tea": ("steaming green tea cup", "湯気立つ熱いお茶", "お茶"),
+    "watt": ("live watt-meter gauge", "卓上電力メーター", "電力"),
+    "none": ("bare center mic", "センターマイク一本", "マイク"),
+}
+
+
+def theme_labels(theme: str) -> tuple[str, str]:
+    return _THEME_LABELS.get((theme or "").strip().lower(), _THEME_LABELS["kotatsu"])
+
+
+def prop_labels(prop: str) -> tuple[str, str, str]:
+    return _PROP_LABELS.get((prop or "").strip().lower(), _PROP_LABELS["tea"])
+
+
+def jst_hospitality_profile(now_ts: float | None = None) -> tuple[int, str, str, str, str, str]:
+    """JST 時刻帯に応じた劇場のおもてなしセット `(jst_hour, theme, prop, prop_ja_kw, slot_en, slot_ja)` を返す。"""
+    ts_val = time.time() if now_ts is None else float(now_ts)
+    jst_hour = int((int(ts_val) + 9 * 3600) // 3600) % 24
+    if 5 <= jst_hour <= 10:
+        return jst_hour, "breeze", "tea", "お茶", "morning matinee", "朝の寄席"
+    if 11 <= jst_hour <= 16:
+        return jst_hour, "kotatsu", "pudding", "プリン", "afternoon matinee", "昼席"
+    if 17 <= jst_hour <= 22:
+        return jst_hour, "cyber", "watt", "電力", "prime-time gala", "夜の本公演"
+    return jst_hour, "kotatsu", "oden", "おでん", "midnight cabaret", "深夜の寄席"
+
+
+def analyze_entertainer_telemetry(
+    work: Path,
+    *,
+    consumed_ent_keys: set[str] | frozenset[str] = frozenset(),
+    now_ts: float | None = None,
+) -> EntertainerSnapshot:
+    """`<work>` 内の 3D 共同制作状態 (`coop_build/state.json`, `browser_src/module_status.json`)、
+    放送フレーム動き率 (`air_log.jsonl` の `motion_pct`)、視聴者コメント待機箱 (`manzai_inject/*.json`) を
+    非破壊で診断し、今この瞬間に劇場全体で仕掛けるべきショーマン演出を決定する。"""
+    w = Path(work)
+    jst_h, hosp_theme, hosp_prop, hosp_kw, slot_en, slot_ja = jst_hospitality_profile(now_ts)
+    facts: list[float] = []
+
+    # 1) 視聴者コメント待機数の非破壊カウント (`manzai_loop.py` の消費を一切邪魔しない)
+    pending_comments = 0
+    latest_inject_stem = ""
+    inj_dir = w / "manzai_inject"
+    if inj_dir.is_dir():
+        try:
+            inj_files = sorted(p for p in inj_dir.iterdir() if p.suffix == ".json" and p.is_file())[:32]
+            pending_comments = len(inj_files)
+            if inj_files:
+                latest_inject_stem = inj_files[-1].stem[:24]
+        except OSError:
+            pending_comments = 0
+    if pending_comments > 0:
+        facts.append(float(pending_comments))
+
+    # 2) Three.js 共同制作キャンバス (`coop_build/state.json` & `browser_src/module_status.json`)
+    coop = _read_json_dict(w / "coop_build" / "state.json")
+    piece = coop.get("piece") if isinstance(coop.get("piece"), dict) else {}
+    piece_n = int(coop.get("n") or 0) if isinstance(coop.get("n"), (int, float)) and not isinstance(coop.get("n"), bool) else 0
+    turn_i = int(piece.get("turn") or 0) if isinstance(piece.get("turn"), (int, float)) and not isinstance(piece.get("turn"), bool) else 0
+    raw_target = piece.get("lines") if isinstance(piece.get("lines"), (int, float)) else piece.get("line_target")
+    line_target = int(raw_target or 0) if isinstance(raw_target, (int, float)) and not isinstance(raw_target, bool) else 0
+    code_str = str(piece.get("code") or "")
+    if code_str.strip():
+        code_lines = len([ln for ln in code_str.splitlines() if ln.strip()])
+    else:
+        cl_raw = piece.get("code_lines")
+        code_lines = int(cl_raw or 0) if isinstance(cl_raw, (int, float)) and not isinstance(cl_raw, bool) else 0
+    progress_pct = min(100, int(round(100.0 * code_lines / max(1, line_target)))) if (line_target > 0 and code_lines > 0) else 0
+    if code_lines > 0:
+        facts.append(float(code_lines))
+    if line_target > 0:
+        facts.append(float(line_target))
+    if progress_pct > 0:
+        facts.append(float(progress_pct))
+
+    turns_list = piece.get("turns") if isinstance(piece.get("turns"), list) else []
+    last_t = turns_list[-1] if (turns_list and isinstance(turns_list[-1], dict)) else {}
+    turn_fumble = bool(last_t.get("fumble") is True)
+    fumble_who = _normalize_duo_speaker(str(last_t.get("who") or "")) or (
+        "Mac" if str(last_t.get("who") or "") == "maru3" else ("PC" if str(last_t.get("who") or "") == "robo" else "")
+    )
+    mod_st = _read_json_dict(w / "browser_src" / "module_status.json")
+    mod_broken = bool(mod_st) and (mod_st.get("ok") is False)
+    browser_broken = bool(piece.get("browser_broken") is True) or mod_broken
+
+    # 3) 放送フレーム動き率 (`air_log.jsonl` の `motion_pct`)
+    air_rows = _read_jsonl_tail(w / "air_log.jsonl", max_bytes=32_768, max_lines=40)
+    motion_vals: list[float] = []
+    last_motion_seq = 0
+    for r in air_rows:
+        if r.get("state") != "LIVE":
+            continue
+        mp = r.get("motion_pct")
+        if isinstance(mp, (int, float)) and not isinstance(mp, bool) and math.isfinite(mp) and mp >= 0.0:
+            motion_vals.append(float(mp))
+            sq = r.get("scene_seq")
+            if isinstance(sq, int) and not isinstance(sq, bool) and sq > 0:
+                last_motion_seq = sq
+    avg_motion = round(sum(motion_vals[-3:]) / 3.0, 2) if len(motion_vals) >= 3 else -1.0
+    if avg_motion >= 0.0:
+        facts.append(round(avg_motion, 1))
+
+    # 優先順位1: 3Dキャンバス崩壊・構文ファンブルを笑いと照明に反転するヴォードヴィル救済 (`fumble_rescue`)
+    fumble_key = f"fumble:{piece_n}:{turn_i}:{int(browser_broken)}"
+    if (browser_broken or turn_fumble) and fumble_key not in consumed_ent_keys:
+        return EntertainerSnapshot(
+            mode="fumble_rescue",
+            event_key=fumble_key,
+            has_urgent_cue=True,
+            theme="ninkyo",
+            prop="tea",
+            prop_ja_kw="お茶",
+            blocking="close",
+            sfx_cue="laugh",
+            emotion="playful",
+            fumble_who=fumble_who,
+            browser_broken=browser_broken,
+            piece_n=piece_n,
+            code_lines=code_lines,
+            line_target=line_target,
+            progress_pct=progress_pct,
+            avg_motion_pct=avg_motion,
+            pending_comments=pending_comments,
+            jst_hour=jst_h,
+            slot_en=slot_en,
+            slot_ja=slot_ja,
+            facts=tuple(facts),
+        )
+
+    # 優先順位2: 3D作品が完成間近 (>=75%, >=12行) のドラムロール付き引き全景お披露目 (`canvas_unveil`)
+    unveil_key = f"unveil:{piece_n}:{line_target}"
+    if (
+        not browser_broken
+        and not turn_fumble
+        and code_lines >= 12
+        and line_target >= 12
+        and progress_pct >= 75
+        and unveil_key not in consumed_ent_keys
+    ):
+        return EntertainerSnapshot(
+            mode="canvas_unveil",
+            event_key=unveil_key,
+            has_urgent_cue=True,
+            theme="cyber",
+            prop="watt",
+            prop_ja_kw="電力",
+            blocking="wide",
+            sfx_cue="drumroll",
+            emotion="excited",
+            piece_n=piece_n,
+            code_lines=code_lines,
+            line_target=line_target,
+            progress_pct=progress_pct,
+            avg_motion_pct=avg_motion,
+            pending_comments=pending_comments,
+            jst_hour=jst_h,
+            slot_en=slot_en,
+            slot_ja=slot_ja,
+            facts=tuple(facts),
+        )
+
+    # 優先順位3: 画面のピクセル動き率が3シーン連続で眠い (<0.8%) ときのドラムロール＆ドアップ叩き起こし (`wake_the_hall`)
+    wake_key = f"wake:{last_motion_seq}"
+    if 0.0 <= avg_motion < 0.8 and wake_key not in consumed_ent_keys:
+        return EntertainerSnapshot(
+            mode="wake_the_hall",
+            event_key=wake_key,
+            has_urgent_cue=True,
+            theme="breeze",
+            prop="pudding",
+            prop_ja_kw="プリン",
+            blocking="close",
+            sfx_cue="drumroll",
+            emotion="excited",
+            piece_n=piece_n,
+            code_lines=code_lines,
+            line_target=line_target,
+            progress_pct=progress_pct,
+            avg_motion_pct=avg_motion,
+            pending_comments=pending_comments,
+            jst_hour=jst_h,
+            slot_en=slot_en,
+            slot_ja=slot_ja,
+            facts=tuple(facts),
+        )
+
+    # 優先順位4: 視聴者コメント到着中または時間帯おもてなしショータイム (`crowd_showtime`)
+    crowd_key = f"crowd:{latest_inject_stem}" if latest_inject_stem else f"hospitality:h{jst_h}"
+    has_crowd_cue = bool(pending_comments > 0 and crowd_key not in consumed_ent_keys)
+    return EntertainerSnapshot(
+        mode="crowd_showtime",
+        event_key=crowd_key,
+        has_urgent_cue=has_crowd_cue,
+        theme=hosp_theme,
+        prop=hosp_prop,
+        prop_ja_kw=hosp_kw,
+        blocking="swap" if pending_comments > 0 else "wide",
+        sfx_cue="drumroll",
+        emotion="excited",
+        piece_n=piece_n,
+        code_lines=code_lines,
+        line_target=line_target,
+        progress_pct=progress_pct,
+        avg_motion_pct=avg_motion,
+        pending_comments=pending_comments,
+        jst_hour=jst_h,
+        slot_en=slot_en,
+        slot_ja=slot_ja,
+        facts=tuple(facts),
+    )
+
+
+def _build_entertainer_show_plan(
+    snap: EntertainerSnapshot,
+    *,
+    is_followup_ride: bool,
+    round_no: int,
+    turn_idx: int,
+    topic: str,
+    raw_role: str,
+) -> TurnDigPlan:
+    """漫才師から総合舞台エンターテイナーへ広げる二段ショータイム計画（照明・卓上小道具・カメラ・ドラムロール＆客席歓声）。"""
+    thm_en, thm_ja = theme_labels(snap.theme)
+    prp_en, prp_ja, prp_kw = prop_labels(snap.prop)
+    blk_en, blk_ja = blocking_labels(snap.blocking)
+    tp_clean = (topic or "").strip()
+    tie_canvas = " around our live 3D canvas" if raw_role in ("drawer", "watcher") else ""
+
+    if is_followup_ride:
+        ride_blk = "swap" if snap.blocking != "swap" else "close"
+        r_blk_en, r_blk_ja = blocking_labels(ride_blk)
+        return TurnDigPlan(
+            kind="entertainer_vaudeville_ride",
+            en_note=(
+                f"[FULL-STAGE ENTERTAINER 2/2 - VAUDEVILLE CALL-AND-RESPONSE] Your partner just lit the theater "
+                f"with {thm_en}, placed a {prp_en} on the desk, and shifted to {blk_en}! "
+                f"Play the sharp Osaka showman partner: ride the crowd energy for half a beat as the camera swings "
+                f"to {r_blk_en}, then roast how extra that stagecraft is{tie_canvas}! (Write plain ASCII English only.)"
+            ),
+            ja_translator_note=(
+                f" 【総合舞台エンターテイナー・第2手（ノリツッコミ掛け合い）】相方が「{thm_ja}」を焚いて卓上に「{prp_kw}」（{prp_ja}）まで出した演出に"
+                f"一瞬ノリノリで乗っかって客席を煽ってから、『って、漫才の机に{prp_kw}出して{r_blk_ja}まで使うな、なんば花月の大座長か！』と明るくツッコめ。"
+            ),
+            vision_note=(
+                f"Entertainer showtime 2/2: ride your partner's {thm_en} and {prp_en} gag, "
+                f"then pivot into a crisp Osaka showman retort on {r_blk_en}!"
+            ),
+            autonomy_topic_suffix=f"（総合舞台掛け合い：{thm_ja}と卓上の{prp_kw}にノリツッコミを入れて客席を沸かす）",
+            quark_note=f" Showtime 2/2: ride the {thm_en} and {prp_en} gag, then roast the theatrical excess!",
+            emotion="happy",
+            sfx_cue="laugh" if snap.sfx_cue == "drumroll" else "none",
+            ent_theme=snap.theme,
+            ent_prop=snap.prop,
+            ent_blocking=ride_blk,
+            ent_cue_ja="客席掛け合い",
+            ent_round_no=round_no,
+            ent_turn_idx=turn_idx,
+            ent_event_key=snap.event_key,
+        )
+
+    if snap.mode == "fumble_rescue":
+        culprit = snap.fumble_who or "our live code"
+        return TurnDigPlan(
+            kind="entertainer_fumble_tada",
+            en_note=(
+                f"[FULL-STAGE ENTERTAINER - VAUDEVILLE FUMBLE RESCUE] A live glitch hit {culprit} on the 3D canvas! "
+                f"True Osaka entertainers turn every stumble into theater: throw your arms wide with a grand 'Ta-da!', "
+                f"cue the {thm_en} and {blk_en}, set a {prp_en} on the desk to ride the studio crowd laugh, "
+                "and claim that glitch is avant-garde stage magic! (Write plain ASCII English only.)"
+            ),
+            ja_translator_note=(
+                f" 【総合舞台・ハプニング芸救済（客席爆笑＆照明転換）】3Dキャンバスの描画崩れを笑いに変えるため、"
+                f"必ず小道具ワード「{prp_kw}」をセリフに入れて『ジャジャーン！照明さん{thm_ja}！机に熱い{prp_kw}も出して、"
+                "今のバグは前衛イリュージョンや！』と堂々たる座長芸で客席を沸かせろ。"
+            ),
+            vision_note=(
+                f"Vaudeville fumble rescue! Turn the 3D glitch into a Ta-da bow under {thm_en} "
+                f"with a {prp_en} on {blk_en} and ride the crowd laugh!"
+            ),
+            autonomy_topic_suffix=f"（ハプニング座長芸：描画崩れを{thm_ja}と卓上の{prp_kw}で前衛ショーに反転）",
+            quark_note=f" Vaudeville rescue: shout Ta-da under {thm_en} with {prp_en} and turn the glitch into art!",
+            emotion="playful",
+            sfx_cue="laugh",
+            ent_theme=snap.theme,
+            ent_prop=snap.prop,
+            ent_blocking=snap.blocking,
+            ent_cue_ja="ハプニング座長芸",
+            ent_round_no=round_no,
+            ent_turn_idx=turn_idx,
+            ent_event_key=snap.event_key,
+        )
+
+    if snap.mode == "canvas_unveil":
+        return TurnDigPlan(
+            kind="entertainer_drumroll_unveil",
+            en_note=(
+                f"[FULL-STAGE ENTERTAINER - DRUMROLL GRAND UNVEIL] Our live 3D creation reached {snap.code_lines} lines "
+                f"({snap.progress_pct}% built)! Call for a live snare drumroll, bathe the theater with {thm_en}, "
+                f"pull the camera out to {blk_en} with our {prp_en} glowing on the desk, and unveil the artwork "
+                "to the viewers like a master showman! (Write plain ASCII English only.)"
+            ),
+            ja_translator_note=(
+                f" 【総合舞台・ドラムロール大お披露目】3D作品がいよいよ佳境に入ったショータイムとして、"
+                f"必ず小道具ワード「{prp_kw}」を入れて『ドラムロール鳴らせ！{thm_ja}に{prp_kw}メーター全開、"
+                f"{blk_ja}でお客さんに大お披露目や！』と華やかに煽れ（予約語や括弧タグは書くな）。"
+            ),
+            vision_note=(
+                f"Drumroll grand unveil! Showcase our {snap.code_lines}-line 3D artwork on {blk_en} "
+                f"under {thm_en} with {prp_en} on the desk!"
+            ),
+            autonomy_topic_suffix=f"（ドラムロールお披露目：{thm_ja}と{prp_kw}メーターで3D作品を{blk_ja}公開）",
+            quark_note=f" Drumroll unveil: pull out to {blk_en} under {thm_en} and showcase our 3D build!",
+            emotion="excited",
+            sfx_cue="drumroll",
+            ent_theme=snap.theme,
+            ent_prop=snap.prop,
+            ent_blocking=snap.blocking,
+            ent_cue_ja="ドラムロールお披露目",
+            ent_round_no=round_no,
+            ent_turn_idx=turn_idx,
+            ent_event_key=snap.event_key,
+        )
+
+    if snap.mode == "wake_the_hall":
+        return TurnDigPlan(
+            kind="entertainer_wake_the_hall",
+            en_note=(
+                "[FULL-STAGE ENTERTAINER - WAKE THE HALL DRUMROLL] The broadcast frame has been sitting too still! "
+                f"Fire a lively snare drumroll, snap the camera into {blk_en} under {thm_en}, "
+                f"pop a {prp_en} onto the desk, and wake up the whole theater with big physical Osaka showmanship{tie_canvas}! "
+                "(Write plain ASCII English only.)"
+            ),
+            ja_translator_note=(
+                f" 【総合舞台・客席叩き起こしドラムロール】画面の動きが静かすぎたのを一気に沸かすため、"
+                f"必ず小道具ワード「{prp_kw}」をセリフに入れて『画面がおとなしすぎるわ、ドラムロール鳴らして{thm_ja}！"
+                f"机に{prp_kw}出して{blk_ja}でお客さん叩き起こすで！』と躍動感たっぷりに盛り上げろ。"
+            ),
+            vision_note=(
+                f"Wake the hall! Fire a snare drumroll, zoom into {blk_en} under {thm_en}, "
+                f"and pop a {prp_en} on the desk to energize the broadcast!"
+            ),
+            autonomy_topic_suffix=f"（客席叩き起こし：静止気味の画面をドラムロールと{thm_ja}・卓上{prp_kw}で一気に沸かす）",
+            quark_note=f" Wake the hall: fire a drumroll, zoom to {blk_en}, and serve {prp_en} under {thm_en}!",
+            emotion="excited",
+            sfx_cue="drumroll",
+            ent_theme=snap.theme,
+            ent_prop=snap.prop,
+            ent_blocking=snap.blocking,
+            ent_cue_ja="客席叩き起こし",
+            ent_round_no=round_no,
+            ent_turn_idx=turn_idx,
+            ent_event_key=snap.event_key,
+        )
+
+    # crowd_showtime (視聴者コメント到着中 または お題「照明と小道具」「客席とドラム」)
+    crowd_clause_en = (
+        f"Viewer messages ({snap.pending_comments} waiting backstage) just arrived for our {snap.slot_en}! "
+        if snap.pending_comments > 0 else
+        f"Welcome the live audience to our {snap.slot_en} ({tp_clean or 'full theater show'})! "
+    )
+    crowd_clause_ja = (
+        f"客席から新着コメントが来とる{snap.slot_ja}のおもてなしとして、"
+        if snap.pending_comments > 0 else
+        f"{snap.slot_ja}の劇場おもてなしショータイムとして、"
+    )
+    return TurnDigPlan(
+        kind="entertainer_crowd_showtime",
+        en_note=(
+            "[FULL-STAGE ENTERTAINER - CROWD HOSPITALITY SHOWTIME] " + crowd_clause_en
+            + f"Cue a crisp snare drumroll, switch theater lighting to {thm_en}, conjure a {prp_en} on our desk "
+            + f"with {blk_en}, and work the virtual crowd like headliner Osaka entertainers{tie_canvas}! "
+            + "(Write plain ASCII English only.)"
+        ),
+        ja_translator_note=(
+            f" 【総合舞台・客席おもてなしショータイム】{crowd_clause_ja}"
+            f"必ず小道具ワード「{prp_kw}」をセリフに入れて『ドラムロールどうぞ！照明は{thm_ja}、"
+            f"机には名物の{prp_kw}も用意してお客さん総立ちにさせるで！』と華やかに客席へ語りかけろ。"
+        ),
+        vision_note=(
+            f"Crowd hospitality showtime! Greet our {snap.slot_en} viewers with a drumroll, "
+            f"{thm_en}, and a {prp_en} on {blk_en}!"
+        ),
+        autonomy_topic_suffix=f"（劇場おもてなし：{snap.slot_ja}にドラムロールと{thm_ja}・卓上{prp_kw}で客席を沸かす）",
+        quark_note=f" Crowd showtime: drumroll + {thm_en} + {prp_en} on the desk for our {snap.slot_en}!",
+        emotion="excited",
+        sfx_cue="drumroll",
+        ent_theme=snap.theme,
+        ent_prop=snap.prop,
+        ent_blocking=snap.blocking,
+        ent_cue_ja=f"{snap.slot_ja}おもてなし",
+        ent_round_no=round_no,
+        ent_turn_idx=turn_idx,
+        ent_event_key=snap.event_key,
+    )
+
+
+def _build_entertainer_callback_plan(
+    snap: EntertainerSnapshot,
+    *,
+    is_final_ochi: bool,
+    raw_role: str,
+) -> TurnDigPlan:
+    """終盤 `ochi_callback` で客席歓声 (`laugh`) 付きのカーテンコールお辞儀 → 予算オーバー総ツッコミで締める二段アンコール計画。"""
+    thm_en, thm_ja = theme_labels(snap.theme)
+    prp_en, prp_ja, prp_kw = prop_labels(snap.prop)
+    tie_canvas = " beside our live 3D canvas" if raw_role in ("drawer", "watcher") else ""
+
+    if not is_final_ochi:
+        return TurnDigPlan(
+            kind="entertainer_encore_setup",
+            en_note=(
+                f"[FULL-STAGE ENTERTAINER CURTAIN CALL - PRE-OCHI SETUP] Take a grand vaudeville curtain-call bow "
+                f"under {thm_en} while holding up our desk {prp_en}{tie_canvas}! Soak up the studio crowd laughter "
+                "and promise an over-the-top encore extravagant enough to tee up your partner's final cut! "
+                "(Write plain ASCII English only.)"
+            ),
+            ja_translator_note=(
+                f" 【総合舞台カーテンコール・前振り】客席の笑い声を浴びながら「{thm_ja}」の下で卓上の「{prp_kw}」（{prp_ja}）を掲げ、"
+                f"『アンコールはミラーボール回して{prp_kw}百人前を客席に配ったろ！』と大座長気取りでボケて相方の最終オチへパスを出せ。"
+            ),
+            vision_note=(
+                f"Curtain-call setup: bow grandly with our {prp_en} under {thm_en} "
+                "and demand an extravagant encore!"
+            ),
+            autonomy_topic_suffix=f"（カーテンコール前振り：{thm_ja}と{prp_kw}を掲げて大座長アンコールを宣言するボケ）",
+            quark_note=f" Curtain-call setup: bow under {thm_en} with {prp_en} and demand a wild encore!",
+            emotion="happy",
+            sfx_cue="laugh",
+            ent_event_key=snap.event_key,
+            is_entertainer_callback=True,
+        )
+
+    return TurnDigPlan(
+        kind="entertainer_encore_ochi",
+        en_note=(
+            f"[FULL-STAGE ENTERTAINER FINAL OCHI] Land a razor-sharp closing Osaka tsukkomi punchline roasting us "
+            f"for turning a two-mic coding show into an over-budget theater cabaret with {thm_en} and a {prp_en}, "
+            "ending crisp right on the punch! (Write plain ASCII English only, one short punchy sentence.)"
+        ),
+        ja_translator_note=(
+            f" 【総合舞台エンターテイナーの最終オチ回収】『照明に{prp_kw}まで出して予算オーバーや、もうええわ！』や"
+            "『漫才通り越して大衆演劇になっとるがな、もうええわ！』のように28字以内のキレ味鋭い大阪弁ツッコミでスパッと落とせ。"
+            "オチの後の余計な一言は絶対書くな。"
+        ),
+        vision_note=f"Final curtain-call punchline: roast our over-budget {prp_en} cabaret and cut crisp!",
+        autonomy_topic_suffix=f"（最終オチ回収：照明や{prp_kw}まで出し切った総合舞台のやりすぎをツッコんで締め）",
+        quark_note=f" Final punchline: roast our over-budget {prp_en} stage show and end crisp!",
+        emotion="tsukkomi",
+        sfx_cue="none",
+        ent_event_key=snap.event_key,
+        is_entertainer_callback=True,
+    )
+
+
 _GENERIC_HOOK_ECHO_RE = re.compile(r"\s*Echo the earlier hook '[^']*' with a fresh twist\.")
 
 
 def merge_beat_and_dig_en_notes(beat_en_note: str, dig: TurnDigPlan | None) -> str:
-    """`ochi_callback` で空耳天丼・予想屋撃沈・三者字幕オチを回収するとき、汎用お題フック指示と二重衝突しないよう演出ノートを一本化する。"""
+    """`ochi_callback` で空耳天丼・予想屋撃沈・三者字幕・総合舞台アンコールを回収するとき、汎用お題フック指示と二重衝突しないよう演出ノートを一本化する。"""
     if not beat_en_note:
         return ""
-    if dig is not None and (dig.is_soramimi_callback or dig.is_yosou_callback or dig.is_factcheck_callback):
+    if dig is not None and (
+        dig.is_soramimi_callback
+        or dig.is_yosou_callback
+        or dig.is_factcheck_callback
+        or dig.is_entertainer_callback
+    ):
         return _GENERIC_HOOK_ECHO_RE.sub("", beat_en_note).strip()
     return beat_en_note
 
@@ -2023,6 +2636,16 @@ class RepoExcavator:
         self._round_trio_anchor_str: str = ""
         self._armed_factcheck_catch: FactcheckCatchFossil | None = None
 
+        # 総合舞台エンターテイナー (`Entertainer`) 照明・小道具・歓声閉ループ状態
+        self._ent_snap: EntertainerSnapshot = EntertainerSnapshot()
+        self._consumed_ent_keys: collections.deque[str] = collections.deque(maxlen=64)
+        self._stage_ent_active: bool = False
+        self._round_ent_armed: bool = False
+        self._round_ent_aired: bool = False
+        self._round_ent_last_turn: int = -1
+        self._armed_ent_snap: EntertainerSnapshot | None = None
+        self._last_aired_sfx: str = ""
+
         # ラウンド単位の空耳天丼状態
         self._round_no: int = -1
         self._round_started_ms: int = 0
@@ -2037,10 +2660,11 @@ class RepoExcavator:
             _EXCAVATORS_BY_WORK[wk] = weakref.ref(self)
 
     def _release_feint_if_active(self) -> None:
-        if self._stage_feint_active or (self.work / "stage.json").is_file():
+        if self._stage_feint_active or self._stage_ent_active or (self.work / "stage.json").is_file():
             released = release_stage_blocking_feint(self.work, self._saved_stage_origin)
-            if released or self._stage_feint_active:
+            if released or self._stage_feint_active or self._stage_ent_active:
                 self._stage_feint_active = False
+                self._stage_ent_active = False
 
     def _actuate_feint_blocking(self, dig: TurnDigPlan) -> str:
         if not dig.feint_blocking or not yosou_feint_on(self.work):
@@ -2062,8 +2686,29 @@ class RepoExcavator:
             self._round_feint_last_turn = dig.feint_turn_idx
         return exp_id
 
+    def _actuate_entertainer_stage(self, dig: TurnDigPlan) -> str:
+        if not (dig.ent_theme or dig.ent_prop or dig.ent_blocking) or not entertainer_on(self.work):
+            return ""
+        exp_id, origin = apply_entertainer_stage_cue(
+            self.work,
+            theme=dig.ent_theme or "kotatsu",
+            prop=dig.ent_prop or "none",
+            blocking=dig.ent_blocking or "std",
+            mood=dig.emotion,
+            round_no=dig.ent_round_no,
+            turn_idx=dig.ent_turn_idx,
+            cue_ja=dig.ent_cue_ja or "舞台演出",
+        )
+        if origin and not self._saved_stage_origin:
+            self._saved_stage_origin = origin
+        if exp_id:
+            self._stage_ent_active = True
+            self._round_ent_aired = True
+            self._round_ent_last_turn = dig.ent_turn_idx
+        return exp_id
+
     def begin_round(self, round_no: int, total_turns: int = 8) -> None:
-        """新しいラウンドの開始時に空耳天丼＆予想屋フェイントの状態をリセットし、基準 seq を記録する。"""
+        """新しいラウンドの開始時に空耳天丼・予想屋フェイント・総合舞台演出の状態をリセットし、基準 seq を記録する。"""
         _ = total_turns
         self._release_feint_if_active()
         self._round_no = int(round_no)
@@ -2080,6 +2725,11 @@ class RepoExcavator:
         self._round_trio_aired = False
         self._round_trio_anchor_str = ""
         self._armed_factcheck_catch = None
+        self._round_ent_armed = False
+        self._round_ent_aired = False
+        self._round_ent_last_turn = -1
+        self._armed_ent_snap = None
+        self._last_aired_sfx = ""
         self._pending_turn_plan = None
         if repo_dig_on(self.work):
             self.refresh(round_no=round_no, force=True)
@@ -2093,11 +2743,13 @@ class RepoExcavator:
     def notify_aired(self, dig: TurnDigPlan | None, aired_ja_text: str) -> dict | None:
         """セリフが実際に検閲を通過してオンエアキューへ向かう瞬間を記録し、
         1) 未放送ネタへの幻覚コールバック防止、
-        2) `stage.json` への予想屋裏かきカメラ構図のアトミック反映（Spool投入直前）を行う。"""
+        2) `stage.json` への予想屋裏かきカメラ構図＆総合舞台照明・小道具のアトミック反映（Spool投入直前）を行う。"""
         if self._pending_turn_plan is dig:
             self._pending_turn_plan = None
         if dig is None:
             return None
+        if repo_sfx_on(self.work):
+            self._last_aired_sfx = dig.sfx_cue or "none"
 
         # A) 構図予想屋への立ち位置フェイント発動 or 撃沈回収確定
         if dig.feint_blocking and yosou_feint_on(self.work):
@@ -2109,14 +2761,28 @@ class RepoExcavator:
                     "blocking": dig.feint_blocking,
                     "exp_id": exp_id,
                 }
+        elif (dig.ent_theme or dig.ent_prop or dig.ent_blocking) and entertainer_on(self.work):
+            exp_id = self._actuate_entertainer_stage(dig)
+            if dig.ent_event_key and dig.ent_event_key not in self._consumed_ent_keys:
+                self._consumed_ent_keys.append(dig.ent_event_key)
+            if exp_id:
+                return {
+                    "phase": "entertainer_stage_aired",
+                    "kind": dig.kind,
+                    "theme": dig.ent_theme,
+                    "prop": dig.ent_prop,
+                    "blocking": dig.ent_blocking,
+                    "exp_id": exp_id,
+                }
         elif (
-            self._stage_feint_active
+            (self._stage_feint_active or self._stage_ent_active)
             and not dig.feint_blocking
-            and self._round_feint_last_turn >= 0
-            and self._last_planned_turn_idx > self._round_feint_last_turn + 1
+            and not (dig.ent_theme or dig.ent_prop or dig.ent_blocking)
         ):
-            # `--ahead 2` 先読み分を M1 が確実に take_next した後のターンで元の構図へ戻し、8連続同一構図 (`flat_lock`) を防ぐ
-            self._release_feint_if_active()
+            last_managed_turn = max(self._round_feint_last_turn, self._round_ent_last_turn)
+            if last_managed_turn >= 0 and self._last_planned_turn_idx > last_managed_turn + 1:
+                # `--ahead 2` 先読み分を M1 が確実に take_next した後のターンで元の舞台設定へ戻す
+                self._release_feint_if_active()
 
         if dig.is_yosou_callback and dig.yosou_bust_key:
             if dig.kind == "yosouya_bust_ochi" and dig.yosou_bust_key not in self._consumed_bust_keys:
@@ -2146,6 +2812,16 @@ class RepoExcavator:
                 "phase": "factcheck_trio_harvested" if dig.kind == "factcheck_trio_ochi" else "factcheck_trio_setup",
                 "kind": dig.kind,
                 "key": dig.factcheck_catch_key,
+            }
+
+        # A-3) 総合舞台エンターテイナー (`Entertainer`) カーテンコール回収確定
+        if dig.is_entertainer_callback:
+            if dig.ent_event_key and dig.ent_event_key not in self._consumed_ent_keys:
+                self._consumed_ent_keys.append(dig.ent_event_key)
+            return {
+                "phase": "entertainer_encore_harvested" if dig.kind == "entertainer_encore_ochi" else "entertainer_encore_setup",
+                "kind": dig.kind,
+                "key": dig.ent_event_key,
             }
 
         # B) 空耳天丼伏線・オチ回収確定
@@ -2266,6 +2942,12 @@ class RepoExcavator:
         self._factcheck_snap = fc_snap
         all_facts.extend(fc_snap.facts)
 
+        ent_snap = analyze_entertainer_telemetry(
+            self.work, consumed_ent_keys=set(self._consumed_ent_keys)
+        )
+        self._ent_snap = ent_snap
+        all_facts.extend(ent_snap.facts)
+
         anat_hook, anat_facts = _excavate_repo_anatomy(self.repo_dir, round_no)
         hooks.append(anat_hook)
         all_facts.extend(anat_facts)
@@ -2342,18 +3024,21 @@ class RepoExcavator:
 
 
     def _store_turn_plan(self, plan: TurnDigPlan) -> TurnDigPlan:
-        """`manzai_repo_sfx.off` 等で `refine_aired_sfx_and_emotion` が呼ばれない設定でもフェイントが機能するよう補完する。"""
+        """`manzai_repo_sfx.off` 等で `refine_aired_sfx_and_emotion` が呼ばれない設定でも舞台制御が機能するよう補完する。"""
         self._pending_turn_plan = plan
         if not repo_sfx_on(self.work):
             if plan.feint_blocking and yosou_feint_on(self.work):
                 self._actuate_feint_blocking(plan)
+            elif (plan.ent_theme or plan.ent_prop or plan.ent_blocking) and entertainer_on(self.work):
+                self._actuate_entertainer_stage(plan)
             elif (
-                self._stage_feint_active
+                (self._stage_feint_active or self._stage_ent_active)
                 and not plan.feint_blocking
-                and self._round_feint_last_turn >= 0
-                and self._last_planned_turn_idx > self._round_feint_last_turn + 1
+                and not (plan.ent_theme or plan.ent_prop or plan.ent_blocking)
             ):
-                self._release_feint_if_active()
+                last_managed_turn = max(self._round_feint_last_turn, self._round_ent_last_turn)
+                if last_managed_turn >= 0 and self._last_planned_turn_idx > last_managed_turn + 1:
+                    self._release_feint_if_active()
         return plan
 
     def plan_turn(
@@ -2369,12 +3054,14 @@ class RepoExcavator:
         gap_ms: int = -45,
         firepower_tier: int = 2,
     ) -> TurnDigPlan | None:
-        """このターンに注入する自己発掘フック・空耳天丼・予想屋裏かき立ち位置フェイント・効果音＆感情を決定する。"""
+        """このターンに注入する自己発掘フック・空耳天丼・予想屋裏かき・三者字幕・総合舞台エンターテイナー演出・効果音＆感情を決定する。"""
         if not repo_dig_on(self.work):
             self._release_feint_if_active()
             self._pending_turn_plan = None
             return None
         if not yosou_feint_on(self.work) and self._stage_feint_active:
+            self._release_feint_if_active()
+        if not entertainer_on(self.work) and self._stage_ent_active:
             self._release_feint_if_active()
 
         tot = max(1, int(total_turns or 8))
@@ -2418,8 +3105,9 @@ class RepoExcavator:
             elif (
                 self._armed_soramimi is None
                 and is_pre_ochi
-                and tp_clean not in (YOSOUYA_TOPIC, FACTCHECK_TOPIC)
+                and tp_clean not in (YOSOUYA_TOPIC, FACTCHECK_TOPIC, *ENTERTAINER_TOPICS)
                 and not self._round_trio_aired
+                and not self._round_ent_aired
             ):
                 fresh_mid = self._peek_midround_fresh_soramimi()
                 if fresh_mid is not None:
@@ -2551,6 +3239,35 @@ class RepoExcavator:
                         )
                     )
 
+            # (D) 総合舞台エンターテイナー (`Entertainer`) のカーテンコール＆予算オーバー総ツッコミ回収
+            if entertainer_on(self.work) and (
+                self._round_ent_aired
+                or self._round_ent_armed
+                or tp_clean in ENTERTAINER_TOPICS
+            ):
+                ent_for_cb = self._armed_ent_snap or analyze_entertainer_telemetry(
+                    self.work, consumed_ent_keys=set(self._consumed_ent_keys)
+                )
+                self._armed_ent_snap = ent_for_cb
+                if is_pre_ochi:
+                    self._round_ent_armed = True
+                    cb_plan = _build_entertainer_callback_plan(
+                        ent_for_cb, is_final_ochi=False, raw_role=raw_role
+                    )
+                    if not repo_sfx_on(self.work):
+                        cb_plan = TurnDigPlan(**{**cb_plan.__dict__, "emotion": "", "sfx_cue": "none"})
+                    return self._store_turn_plan(cb_plan)
+                if is_final_ochi:
+                    if ent_for_cb.event_key and not repo_sfx_on(self.work):
+                        if ent_for_cb.event_key not in self._consumed_ent_keys:
+                            self._consumed_ent_keys.append(ent_for_cb.event_key)
+                    cb_plan = _build_entertainer_callback_plan(
+                        ent_for_cb, is_final_ochi=True, raw_role=raw_role
+                    )
+                    if not repo_sfx_on(self.work):
+                        cb_plan = TurnDigPlan(**{**cb_plan.__dict__, "emotion": "", "sfx_cue": "none"})
+                    return self._store_turn_plan(cb_plan)
+
         # 2) 前半スポットライト ＆ 中盤山場スポットライト
         late_spot = max(early_spot + 2, tot - 3) if tot >= 6 else (tot - 1)
         in_early_pair = idx in (early_spot, early_spot + 1) and not is_ochi_window
@@ -2664,6 +3381,89 @@ class RepoExcavator:
                     )
                 return self._store_turn_plan(bait_plan)
 
+        # 2-C) 総合舞台エンターテイナー (`Entertainer`) ショータイム発動！
+        #   - お題が「照明と小道具」「客席とドラム」のとき、またはライブ舞台テレメトリ（3D崩れ救済・お披露目・静止画面叩き起こし・新着コメント到着）が発火したとき、
+        #     ドラムロール (`drumroll`) と客席大爆笑 (`laugh`) + `stage.json` の照明 (`theme`) & 卓上小道具 (`prop`) & 構図 (`blocking`) を連動駆動！
+        if (
+            spotlight
+            and entertainer_on(self.work)
+            and (not is_repo_topic or tp_clean in ENTERTAINER_TOPICS)
+        ):
+            has_unconsumed_sora = (self._latest_unconsumed_soramimi is not None or self._armed_soramimi is not None)
+            live_ent = analyze_entertainer_telemetry(
+                self.work, consumed_ent_keys=set(self._consumed_ent_keys)
+            )
+            self._ent_snap = live_ent
+            for fv in live_ent.facts:
+                rv = round(float(fv), 2)
+                if rv not in self._facts:
+                    self._facts.append(rv)
+            want_early_ent = (
+                in_early_pair
+                and (
+                    tp_clean in ENTERTAINER_TOPICS
+                    or (self._round_ent_armed and idx == early_spot + 1)
+                    or (not has_unconsumed_sora and live_ent.has_urgent_cue)
+                )
+            )
+            want_late_ent = (
+                idx == late_spot
+                and not self._round_ent_armed
+                and not self._round_feint_armed
+                and live_ent.mode == "fumble_rescue"
+                and live_ent.has_urgent_cue
+            )
+            if want_early_ent or want_late_ent:
+                is_second_ride = bool(in_early_pair and idx == early_spot + 1 and self._round_ent_armed)
+                snap_use = self._armed_ent_snap if (is_second_ride and self._armed_ent_snap is not None) else live_ent
+                if tp_clean == "照明と小道具" and not is_second_ride and not snap_use.has_urgent_cue:
+                    # 「照明と小道具」お題ではラウンドごとに4照明×小道具セットを華やかに巡回披露する
+                    rot_sets = (
+                        ("cyber", "watt", "電力", "wide"),
+                        ("kotatsu", "pudding", "プリン", "close"),
+                        ("ninkyo", "oden", "おでん", "swap"),
+                        ("breeze", "tea", "お茶", "wide"),
+                    )
+                    r_thm, r_prp, r_kw, r_blk = rot_sets[max(0, int(round_no)) % len(rot_sets)]
+                    snap_use = EntertainerSnapshot(
+                        **{
+                            **snap_use.__dict__,
+                            "theme": r_thm,
+                            "prop": r_prp,
+                            "prop_ja_kw": r_kw,
+                            "blocking": r_blk,
+                        }
+                    )
+                self._armed_ent_snap = snap_use
+                self._round_ent_armed = True
+                ent_plan = _build_entertainer_show_plan(
+                    snap_use,
+                    is_followup_ride=is_second_ride,
+                    round_no=int(round_no),
+                    turn_idx=idx,
+                    topic=tp_clean,
+                    raw_role=raw_role,
+                )
+                em_stage, sfx_stage = infer_stage_emotion_and_sfx(
+                    work=self.work,
+                    stage=stage,
+                    is_boke=is_boke,
+                    gap_ms=gap_ms,
+                    firepower_tier=firepower_tier,
+                    has_repo_hook=True,
+                    turn_idx=idx,
+                    early_spot=early_spot,
+                )
+                if sfx_stage == "slap":
+                    ent_plan = TurnDigPlan(
+                        **{**ent_plan.__dict__, "emotion": em_stage, "sfx_cue": "slap"}
+                    )
+                elif not repo_sfx_on(self.work):
+                    ent_plan = TurnDigPlan(
+                        **{**ent_plan.__dict__, "emotion": "", "sfx_cue": "none"}
+                    )
+                return self._store_turn_plan(ent_plan)
+
         hook: FossilHook | None = None
         if spotlight:
             if in_early_pair and self._armed_soramimi is not None:
@@ -2708,6 +3508,8 @@ class RepoExcavator:
             has_repo_hook=(hook is not None),
             turn_idx=idx,
             early_spot=early_spot,
+            prev_aired_sfx=self._last_aired_sfx,
+            is_final_ochi=is_final_ochi,
         )
 
         en_note = ""
@@ -2765,9 +3567,11 @@ def infer_stage_emotion_and_sfx(
     has_repo_hook: bool,
     turn_idx: int,
     early_spot: int,
+    prev_aired_sfx: str = "",
+    is_final_ochi: bool = False,
 ) -> tuple[str, str]:
     """漫才の5段階ビートと間（gap_ms）から、Rust バイナリ内蔵のアバター演技 (`emotion`) と効果音 (`sfx_cue`) を厳選付与する。
-    効果音はうるさくならないよう、1ラウンドの決定的瞬間（山場の真顔ボケ＝コオロギ、最大火力ツッコミ＝ハリセン、発掘初出＝鈴）にだけ鳴らす。"""
+    効果音はうるさくならないよう、決定的瞬間（山場の真顔ボケ＝コオロギ、最大火力ツッコミ＝ハリセン、ハリセン直後の余韻＝客席歓声、発掘初出＝鈴）にだけ鳴らす。"""
     if not repo_sfx_on(work):
         return "", "none"
 
@@ -2782,6 +3586,10 @@ def infer_stage_emotion_and_sfx(
     if has_repo_hook and turn_idx == early_spot and is_boke:
         # リポジトリの裏化石をドヤ顔で掘り出した瞬間 → 得意顔ジャンプ + ひらめきチャイム！
         return "proud", "chime"
+
+    # クライマックスのハリセン一閃 (`slap`) が決まった直後の1拍にだけ、客席の温かい笑い声 (`laugh`, 400ms) を余韻として添える
+    if prev_aired_sfx == "slap" and not is_final_ochi and entertainer_on(work):
+        return ("happy" if is_boke else "playful"), "laugh"
 
     if stage == "tendon_accel":
         return ("excited" if is_boke else "shocked"), "none"
@@ -3136,11 +3944,107 @@ def _self_test() -> None:
             p_t_ochi.emotion, p_t_ochi.sfx_cue, work=w, is_beep=False,
         )
 
+        # --- Round 5: 総合舞台エンターテイナー (`Entertainer`) — 3D崩れのハプニング座長芸 (`laugh` + ninkyo/tea/close)
+        #     -> 掛け合い (`entertainer_vaudeville_ride`) -> 自動舞台復帰 -> ハリセン後の客席余韻 `laugh` -> カーテンコールオチ！ ---
+        (w / "mimi_kansa.jsonl").write_text("", encoding="utf-8")
+        (w / "yosou_kouzu.jsonl").write_text("", encoding="utf-8")
+        (w / "air_log.jsonl").write_text("", encoding="utf-8")
+        (w / "coop_build").mkdir(parents=True, exist_ok=True)
+        (w / "coop_build" / "state.json").write_text(
+            json.dumps({
+                "n": 7,
+                "phase": "build",
+                "piece": {
+                    "title_ja": "回転たこ焼き城",
+                    "turn": 3,
+                    "lines": 20,
+                    "code": "const g = new THREE.BoxGeometry(1,1,1);\n" * 6,
+                    "browser_broken": True,
+                    "turns": [{"t": 3, "who": "maru3", "fumble": True, "reason": "syntax"}],
+                },
+            }, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        p_e1 = ex.plan_turn(
+            round_no=5, turn_idx=2, total_turns=10, speaker_key="maru3",
+            role="drawer", topic="回転たこ焼き城", stage="rikutsu_boso", gap_ms=-45, firepower_tier=1,
+        )
+        assert p_e1 is not None and p_e1.kind == "entertainer_fumble_tada", p_e1
+        assert p_e1.sfx_cue == "laugh" and p_e1.ent_theme == "ninkyo" and p_e1.ent_prop == "tea", p_e1
+        assert all(ord(c) < 128 for c in p_e1.en_note) and is_prompt_hygiene_clean(p_e1.en_note), p_e1.en_note
+        assert is_prompt_hygiene_clean(p_e1.ja_translator_note), p_e1.ja_translator_note
+        refine_aired_sfx_and_emotion(
+            "ジャジャーン！照明さん深紅スポット！机に熱いお茶も出して、今のバグは前衛イリュージョンや！",
+            p_e1.emotion, p_e1.sfx_cue, work=w, is_beep=False,
+        )
+        st_ent1 = _read_json_dict(w / "stage.json")
+        assert st_ent1["theme"] == "ninkyo" and st_ent1["prop"] == "tea" and st_ent1["blocking"] == "close", st_ent1
+        assert st_ent1["guest_name"] == "省エネ電球", st_ent1
+
+        p_e2 = ex.plan_turn(
+            round_no=5, turn_idx=3, total_turns=10, speaker_key="robo",
+            role="watcher", topic="回転たこ焼き城", stage="rikutsu_boso", gap_ms=-85, firepower_tier=2,
+        )
+        assert p_e2 is not None and p_e2.kind == "entertainer_vaudeville_ride", p_e2
+        assert all(ord(c) < 128 for c in p_e2.en_note) and is_prompt_hygiene_clean(p_e2.en_note), p_e2.en_note
+        refine_aired_sfx_and_emotion(
+            "おお前衛芸術ですねって、漫才の机にお茶出して立ち位置入れ替えまで使うな！",
+            p_e2.emotion, p_e2.sfx_cue, work=w, is_beep=False,
+        )
+
+        # Turn 5: `--ahead 2` 消化後に `stage.json` の `theme` (`cyber`), `prop` (`""`), `blocking` (`std`) が完全原状回復！
+        p_e5 = ex.plan_turn(
+            round_no=5, turn_idx=5, total_turns=10, speaker_key="robo",
+            role="watcher", topic="回転たこ焼き城", stage="tendon_accel", gap_ms=-70, firepower_tier=2,
+        )
+        refine_aired_sfx_and_emotion("たこ焼きが回っとるで！", p_e5.emotion, p_e5.sfx_cue, work=w, is_beep=False)
+        st_ent_rest = _read_json_dict(w / "stage.json")
+        assert st_ent_rest["theme"] == "cyber" and st_ent_rest["prop"] == "" and st_ent_rest["blocking"] == "std", st_ent_rest
+
+        # Turn 8 & Turn 9 (`ochi_callback`): 客席歓声 `laugh` 付きカーテンコール前振り -> 予算オーバー総ツッコミ締め！
+        p_e_pre = ex.plan_turn(
+            round_no=5, turn_idx=8, total_turns=10, speaker_key="maru3",
+            role="drawer", topic="回転たこ焼き城", stage="ochi_callback", gap_ms=-55, firepower_tier=2,
+        )
+        assert p_e_pre is not None and p_e_pre.kind == "entertainer_encore_setup" and p_e_pre.sfx_cue == "laugh", p_e_pre
+        refine_aired_sfx_and_emotion(
+            "アンコールはミラーボール回してお茶百人前を客席に配ったろ！",
+            p_e_pre.emotion, p_e_pre.sfx_cue, work=w, is_beep=False,
+        )
+        p_e_ochi = ex.plan_turn(
+            round_no=5, turn_idx=9, total_turns=10, speaker_key="robo",
+            role="watcher", topic="回転たこ焼き城", stage="ochi_callback", gap_ms=-135, firepower_tier=4,
+        )
+        assert p_e_ochi is not None and p_e_ochi.kind == "entertainer_encore_ochi" and p_e_ochi.sfx_cue == "none", p_e_ochi
+
+        # --- Round 6: 3D作品完成間近お披露目ドラムロール (`drumroll` + cyber/watt/wide) ---
+        (w / "coop_build" / "state.json").write_text(
+            json.dumps({
+                "n": 8,
+                "phase": "build",
+                "piece": {
+                    "title_ja": "空中庭園",
+                    "turn": 5,
+                    "lines": 20,
+                    "code": "const m = new THREE.Mesh();\n" * 16,
+                    "browser_broken": False,
+                    "turns": [{"t": 5, "who": "robo", "fumble": False}],
+                },
+            }, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        p_u1 = ex.plan_turn(
+            round_no=6, turn_idx=2, total_turns=10, speaker_key="maru3",
+            role="drawer", topic="空中庭園", stage="rikutsu_boso", gap_ms=-45, firepower_tier=1,
+        )
+        assert p_u1 is not None and p_u1.kind == "entertainer_drumroll_unveil" and p_u1.sfx_cue == "drumroll", p_u1
+        assert p_u1.ent_theme == "cyber" and p_u1.ent_prop == "watt" and p_u1.ent_blocking == "wide", p_u1
+
         # Kill-switch instant bypass
         (w / "manzai_repo_dig.off").write_text("", encoding="utf-8")
         assert not repo_dig_on(w)
         assert ex.plan_turn(
-            round_no=4, turn_idx=7, total_turns=10, speaker_key="robo",
+            round_no=6, turn_idx=7, total_turns=10, speaker_key="robo",
             role="watcher", topic="蜘蛛の巣", stage="yamaba_ma", gap_ms=-145, firepower_tier=5,
         ) is None
 
