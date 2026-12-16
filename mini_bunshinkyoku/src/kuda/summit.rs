@@ -903,14 +903,17 @@ use crate::kuda::{text, mouth_spans, MoraEvent, TimedUtterance};
 
 // Keep the host at normal speed. The same score drives audio, mask windows,
 // subtitles and mouth motion. Never guess mask offsets on a parse mismatch.
-pub(super) fn timed(reading: &str, targets: &[&str]) -> Option<TimedUtterance> {
-    let text = reading.replace(['/', '|'], "、").replace(['\'', '’', '#', '0'], "");
-    let sc = score(&text, 1.00).ok()?;
+pub(super) fn timed(reading: &str, targets: &[&str]) -> Result<TimedUtterance, String> {
+    let cleaned = reading.replace(['/', '|'], "、").replace(['\'', '’', '#', '0'], "");
+    // Share the station's long-vowel spelling before either timing pass.
+    // E.g. "ねぇ" must count like "ねー" in both audio and mouth timing.
+    let text = text::collapse_small_long_vowels(&cleaned);
+    let sc = score(&text, 1.00)?;
     let raw = text::parse_moras(&text).into_iter().filter(|m| m != "、");
     let mut events = Vec::new();
     let mut timing = sc.timing.iter();
     for m in raw {
-        let &(a, c, e, devoiced) = timing.next()?;
+        let &(a, c, e, devoiced) = timing.next().ok_or("more mouth moras than Summit timings")?;
         let d = text::decode_mora(&m);
         events.push(MoraEvent {
             raw: m, kind: d.kind, c: d.c, v: d.v, pal: d.pal,
@@ -919,12 +922,14 @@ pub(super) fn timed(reading: &str, targets: &[&str]) -> Option<TimedUtterance> {
             is_phrase_start: false, is_phrase_end: false, is_utt_end: false,
         });
     }
-    if timing.next().is_some() || events.is_empty() { return None; }
-    let beep_ranges = crate::kuda::mask_ranges(&events.iter().collect::<Vec<_>>(), targets).ok()?;
+    if timing.next().is_some() || events.is_empty() {
+        return Err("mismatch between mouth moras and Summit timings".into());
+    }
+    let beep_ranges = crate::kuda::mask_ranges(&events.iter().collect::<Vec<_>>(), targets)?;
     let n = sc.f0_fr.len() * H;
-    let rows = resolve(&sc, n, register(&text))?;
-    let y = super::super::astra_fit::render_mirai(&rows, n)?;
-    Some(TimedUtterance {
+    let rows = resolve(&sc, n, register(&text)).ok_or("Summit returned no voice score")?;
+    let y = super::super::astra_fit::render_mirai(&rows, n).ok_or("Summit rendered no audio")?;
+    Ok(TimedUtterance {
         sr: 24000,
         pcm: y.into_iter().map(|x| (x * 32767.).round() as i16).collect(),
         voice_route: "Solo02 / Summit Mirai",
