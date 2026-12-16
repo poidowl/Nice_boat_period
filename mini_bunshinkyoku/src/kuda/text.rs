@@ -748,7 +748,15 @@ pub fn annotate(text: &str) -> (String, Vec<AccentPhrase>) {
     (clean, phr)
 }
 
-pub(crate) fn collapse_small_long_vowels(s: &str) -> String {
+fn collapse_small_long_vowels(s: &str) -> String {
+    normalize_small_long_vowels(s, false)
+}
+
+pub(crate) fn summit_mora_text(s: &str) -> String {
+    normalize_small_long_vowels(s, true)
+}
+
+fn normalize_small_long_vowels(s: &str, keep_repeated_holds: bool) -> String {
     fn as_katakana(c: char) -> char {
         if ('ぁ'..='ゖ').contains(&c) {
             char::from_u32(c as u32 + 0x60).unwrap()
@@ -775,6 +783,12 @@ pub(crate) fn collapse_small_long_vowels(s: &str) -> String {
             if is_long {
                 out.push('ー');
                 i += 2;
+                if keep_repeated_holds {
+                    while i < chars.len() && as_katakana(chars[i]) == as_katakana(nx) {
+                        out.push('ー');
+                        i += 1;
+                    }
+                }
                 continue;
             }
         }

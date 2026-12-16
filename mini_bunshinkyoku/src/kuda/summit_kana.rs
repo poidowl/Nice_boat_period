@@ -48,6 +48,28 @@ struct Unit {
     v: Option<&'static str>,
     pal: bool,
     mark: char,
+    source_start: usize,
+    source_end: usize,
+}
+
+pub struct TimedMora {
+    pub source: std::ops::Range<usize>,
+    pub start: usize,
+    pub consonant_end: usize,
+    pub end: usize,
+    pub devoiced: bool,
+}
+
+impl TimedMora {
+    fn new(unit: Unit, start: usize, consonant_end: usize, end: usize, devoiced: bool) -> Self {
+        Self {
+            source: unit.source_start..unit.source_end,
+            start,
+            consonant_end,
+            end,
+            devoiced,
+        }
+    }
 }
 pub struct Event {
     pub kind: MoraKind,
@@ -64,7 +86,7 @@ pub struct Event {
 }
 #[derive(Default)]
 pub struct Score {
-    pub timing: Vec<(usize, usize, usize, bool)>,
+    pub timing: Vec<TimedMora>,
     pub events: Vec<Event>,
     pub inhales: Vec<(usize, usize)>,
     pub fpz: f64,
@@ -77,9 +99,14 @@ pub struct Score {
     pub chink_sm: Vec<f64>,
 }
 
+fn attach_small_kana(p: &Unit, ch: char) -> bool {
+    let loanword_w = p.mark == 'う' && matches!(ch, 'ぃ' | 'ぇ');
+    p.kind == Cv && !p.pal && (p.c != C::None || loanword_w)
+}
+
 fn parse(text: &str) -> Result<Vec<Unit>, String> {
     let mut out: Vec<Unit> = vec![];
-    for raw in text.chars() {
+    for (source_start, raw) in text.char_indices() {
         let ch = if ('ァ'..='ヶ').contains(&raw) {
             char::from_u32(raw as u32 - 96).unwrap()
         } else {
@@ -91,6 +118,8 @@ fn parse(text: &str) -> Result<Vec<Unit>, String> {
             v: None,
             pal: false,
             mark: ch,
+            source_start,
+            source_end: source_start + raw.len_utf8(),
         };
         match ch {
             'っ' => m.kind = Q,
@@ -115,10 +144,14 @@ fn parse(text: &str) -> Result<Vec<Unit>, String> {
                 }
             }
             'ゃ' | 'ゅ' | 'ょ' | 'ぁ' | 'ぃ' | 'ぅ' | 'ぇ' | 'ぉ' => {
-                let p = out
-                    .last_mut()
-                    .filter(|p| p.kind == Cv && p.c != C::None && !p.pal)
-                    .ok_or("unattached small kana")?;
+                let p = out.last_mut().ok_or("unattached small kana")?;
+                if !attach_small_kana(p, ch) {
+                    return Err("unattached small kana".into());
+                }
+                if p.mark == 'う' && p.c == C::None {
+                    p.c = C::W;
+                }
+                p.source_end = m.source_end;
                 let y = "ゃゅょ".contains(ch);
                 if y && p.v != Some("i") {
                     return Err("expected i-row before small y".into());
@@ -280,7 +313,7 @@ pub fn score(text: &str, rate: f64) -> Result<Score, String> {
         if m.kind == Q {
             let start = sc.f0_fr.len();
             sc.rest(dur(9));
-            sc.timing.push((start, start, sc.f0_fr.len(), false));
+            sc.timing.push(TimedMora::new(m, start, start, sc.f0_fr.len(), false));
             was_devoiced = false;
             continue;
         }
@@ -305,7 +338,7 @@ pub fn score(text: &str, rate: f64) -> Result<Score, String> {
             9
         });
         let start = sc.f0_fr.len();
-        sc.timing.push((start, start + nc, start + nc + nv, devoiced));
+        sc.timing.push(TimedMora::new(m, start, start + nc, start + nc + nv, devoiced));
         sc.events.push(Event {
             kind: m.kind,
             c: m.c,

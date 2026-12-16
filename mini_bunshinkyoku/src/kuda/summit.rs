@@ -905,26 +905,20 @@ use crate::kuda::{text, mouth_spans, MoraEvent, TimedUtterance};
 // subtitles and mouth motion. Never guess mask offsets on a parse mismatch.
 pub(super) fn timed(reading: &str, targets: &[&str]) -> Result<TimedUtterance, String> {
     let cleaned = reading.replace(['/', '|'], "、").replace(['\'', '’', '#', '0'], "");
-    // Share the station's long-vowel spelling before either timing pass.
-    // E.g. "ねぇ" must count like "ねー" in both audio and mouth timing.
-    let text = text::collapse_small_long_vowels(&cleaned);
+    let text = text::summit_mora_text(&cleaned);
     let sc = score(&text, 1.00)?;
-    let raw = text::parse_moras(&text).into_iter().filter(|m| m != "、");
-    let mut events = Vec::new();
-    let mut timing = sc.timing.iter();
-    for m in raw {
-        let &(a, c, e, devoiced) = timing.next().ok_or("more mouth moras than Summit timings")?;
-        let d = text::decode_mora(&m);
-        events.push(MoraEvent {
-            raw: m, kind: d.kind, c: d.c, v: d.v, pal: d.pal,
-            a: a as f64 / 100., c_end: c as f64 / 100., e: e as f64 / 100.,
-            p_len: 0, next_place: None, n_place: None, devoiced,
+    // Use the originating spelling on each timed audio mora. Mouth timing is
+    // a projection of this same list, not a second parse with its own count.
+    let events: Vec<MoraEvent> = sc.timing.iter().map(|m| {
+        let raw = text::to_kata(&text[m.source.clone()]);
+        let d = text::decode_mora(&raw);
+        MoraEvent {
+            raw, kind: d.kind, c: d.c, v: d.v, pal: d.pal,
+            a: m.start as f64 / 100., c_end: m.consonant_end as f64 / 100., e: m.end as f64 / 100.,
             is_phrase_start: false, is_phrase_end: false, is_utt_end: false,
-        });
-    }
-    if timing.next().is_some() || events.is_empty() {
-        return Err("mismatch between mouth moras and Summit timings".into());
-    }
+            p_len: 0, next_place: None, n_place: None, devoiced: m.devoiced,
+        }
+    }).collect();
     let beep_ranges = crate::kuda::mask_ranges(&events.iter().collect::<Vec<_>>(), targets)?;
     let n = sc.f0_fr.len() * H;
     let rows = resolve(&sc, n, register(&text)).ok_or("Summit returned no voice score")?;
@@ -934,7 +928,7 @@ pub(super) fn timed(reading: &str, targets: &[&str]) -> Result<TimedUtterance, S
         pcm: y.into_iter().map(|x| (x * 32767.).round() as i16).collect(),
         voice_route: "Solo02 / Summit Mirai",
         beep_ranges,
-        mora_starts_ms: sc.timing.iter().map(|t| t.0 as u32 * 10).collect(),
+        mora_starts_ms: sc.timing.iter().map(|m| m.start as u32 * 10).collect(),
         mouth: mouth_spans(&events, 0),
     })
 }

@@ -4025,6 +4025,34 @@ mod tests {
 }
 #[cfg(test)]
 #[test]
+fn summit_mc_caller_accepts_loanwords_and_extended_holds() {
+    let bank = VoiceBank::load_optional(Path::new("work/voices.json.example"));
+    let work = std::env::temp_dir().join(format!("mc-mora-route-{}", std::process::id()));
+    std::fs::create_dir_all(&work).unwrap();
+    let go = |raw| {
+        let (display, _, reading) = mini_bunshinkyoku::fuse::split_display_kana_tts(raw);
+        synth_utterance(
+            9, Path::new("scripts"), &work, &bank, AirState::Live, "司会",
+            &display, &reading, &[], "", SceneCue::default(), "", None, None, "",
+            "", false, true,
+        ).unwrap_or_else(|err| panic!("MC line {raw:?}: {err}"))
+    };
+    for raw in ["ウェブ", "うぇぶ", "ウィンドウズ", "ねぇぇ", "ティ", "シェ"] {
+        let utterance = go(raw);
+        assert_eq!(utterance.voice_track.body, "Solo02 / Summit Mirai");
+        assert_eq!(utterance.samples.len() % 240, 0);
+        assert!(!utterance.mouth.is_empty());
+    }
+    let (short, long) = (go("ねぇ"), go("ねぇぇ"));
+    assert!(short.samples.len() < long.samples.len());
+    let explicit = go("ねーー");
+    assert_eq!(long.samples, explicit.samples);
+    assert_eq!(*long.mouth, *explicit.mouth);
+    std::fs::remove_dir_all(work).unwrap();
+}
+
+#[cfg(test)]
+#[test]
 fn summit_mc_live_commentary_retains_its_voice() {
     use mini_bunshinkyoku::kuda::synth::solo;
     for line in [
