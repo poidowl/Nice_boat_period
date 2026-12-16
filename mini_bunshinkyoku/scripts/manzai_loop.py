@@ -2345,7 +2345,8 @@ class Show:
     def gen_line(self, k: str, role: str | None, topic: str, extra="") -> dict | None:
         """英語で生成→掃除。最大 retries 回やり直し。ダメなら None。関西弁への訳しは air_llm でする。
         autonomy_url 有効時の PC ターンは GALLERIA cassette-mcp (/api/autonomy/turn) を優先し、失敗時は既存フローへフォールバック。"""
-        if k == "robo" and getattr(self, "autonomy", None) is not None and self.autonomy.enabled():
+        if (k == "robo" and getattr(self, "autonomy", None) is not None and self.autonomy.enabled()
+                and not getattr(self, "_skip_autonomy_once", False)):
             brain, standin = self.brain_for(k)
             prev_sp, prev_txt = next(
                 ((SPEAKER.get(kk, "Mac"), t) for kk, t in reversed(self.lines) if kk != k and t),
@@ -2665,6 +2666,36 @@ class Show:
 
         return sorted(vals), ts_sec
 
+    def _autonomy_reject_fallback(self, k: str, role: str | None, topic: str, extra, why: str | None):
+        """T-44 (2026-12-17): 自律（cassette-mcp）の行が訳しの関門で落ちた（主に repeat）とき、その番を空けずに
+        いつもの直の生成（自律を1回飛ばす）→訳し→関門で埋める。前は line_failed で約6秒ぶん無音になっていた。
+        止めるには <work>/autonomy_reject_fallback.off（自動ロールバックもこれを置く）。→ (r, text, en_beep) / None"""
+        if (self.work / "autonomy_reject_fallback.off").exists():
+            return None
+        t0 = time.monotonic()
+        self._skip_autonomy_once = True
+        try:
+            r2 = self.gen_line(k, role, topic, extra)
+        except Exception as e:  # noqa: BLE001  落ちても今まで通り line_failed にするだけ
+            self.log("autonomy_reject_fallback", who=k, ok=False, why=why, err=str(e)[:120],
+                     ms=int((time.monotonic() - t0) * 1000))
+            return None
+        finally:
+            self._skip_autonomy_once = False
+        if not r2 or not r2.get("en") or r2.get("direct_ja"):
+            self.log("autonomy_reject_fallback", who=k, ok=False, why=why, stage="gen",
+                     ms=int((time.monotonic() - t0) * 1000))
+            return None
+        prev_en = next((t for kk, t in reversed(self.en_lines) if kk != k), None)
+        ja, mapped = self._ja_pack(r2["en"], k, prev_en, r2.get("beep"))
+        text, why2 = self._accept_ja(k, ja)
+        self.log("autonomy_reject_fallback", who=k, ok=text is not None, why=why, why2=why2,
+                 machine=getattr(r2.get("brain"), "label", ""), standin=bool(r2.get("standin")),
+                 ms=int((time.monotonic() - t0) * 1000))
+        if text is None:
+            return None
+        return r2, text, mapped or ""
+
     def air_llm(self, k: str, role: str | None, topic: str, extra="") -> bool:
         self.beat()
         r = self.gen_with_filler(k, role, topic, extra)
@@ -2715,20 +2746,27 @@ class Show:
         en_beep = ja_box.get("en_beep", "") or ""
         if text is None:
             self.log("reject", who=k, why=why or "ja_empty", text=ja_box.get("ja", ""), attempt=0, stage="ja")
-            if direct_ja:
+            fb = self._autonomy_reject_fallback(k, role, topic, extra, why) if direct_ja else None
+            if direct_ja and fb is None:
                 return False
-            retry_hint = (
-                " Avoid repeating the same sentence-ending phrase you just used twice; vary your Osaka ending!"
-                if why == "cliche_ending" else (
-                    " Do not use a bare なんでやねん alone — name the concrete object or claim from your partner's line (e.g. 〇〇ちゃうねん！ / 何が〇〇やねん！)!"
-                    if why == "generic_tsukkomi" else ""
+            if fb is not None:
+                # T-44: 自律（cassette-mcp）の行が落ちたら、待たせず PC の直の生成＋訳しで同じ番を埋める
+                r, text, en_beep = fb
+                brain = r["brain"]
+                credit = f"{brain.model} {brain.label}" + (" 代役" if r["standin"] else "")
+            else:
+                retry_hint = (
+                    " Avoid repeating the same sentence-ending phrase you just used twice; vary your Osaka ending!"
+                    if why == "cliche_ending" else (
+                        " Do not use a bare なんでやねん alone — name the concrete object or claim from your partner's line (e.g. 〇〇ちゃうねん！ / 何が〇〇やねん！)!"
+                        if why == "generic_tsukkomi" else ""
+                    )
                 )
-            )
-            again, en_beep = self._ja_pack(r["en"], k, prev_en, r.get("beep"), extra_ja_hint=retry_hint)
-            text, why = self._accept_ja(k, again)
-            if text is None:
-                self.log("reject", who=k, why=why or "ja_empty", text=again, attempt=1, stage="ja")
-                return False
+                again, en_beep = self._ja_pack(r["en"], k, prev_en, r.get("beep"), extra_ja_hint=retry_hint)
+                text, why = self._accept_ja(k, again)
+                if text is None:
+                    self.log("reject", who=k, why=why or "ja_empty", text=again, attempt=1, stage="ja")
+                    return False
         pause_ms = int(r.get("pause_ms") or 0)
         if pause_ms > 0 and not self.stop.stopped():
             time.sleep(min(2.0, pause_ms / 1000.0))
