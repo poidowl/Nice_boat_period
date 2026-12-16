@@ -380,6 +380,9 @@ def _apply_special_if_needed(work, st: dict) -> bool:
             and bool(piece.get("layers_mode") == "auto") == want_auto_layers
             and bool(piece.get("split")) == want_split
             and bool(piece.get("endless")) == want_endless):
+        if not piece.get("special_fixed_title"):
+            piece["special_fixed_title"] = True
+            save_state(work, st)
         return False
     # 特別企画へ切り替え（現在の進行中コードがあればアーカイブは触らず、新規に特別企画を開始）
     st["n"] = int(st.get("n") or 0) + 1
@@ -407,6 +410,7 @@ def _apply_special_if_needed(work, st: dict) -> bool:
         "starter": want_starter,
         "max_turns": want_max_turns,
         "series_mode": is_series,
+        "special_fixed_title": True,
         "lap": _count_archived_laps(work, want_theme) + 1,
         "started_at": now,
         "last_grew_at": now,
@@ -984,6 +988,7 @@ def snapshot(work) -> dict:
             "summary_ja": cc.summary_ja(p.get("code") or ""),
             "goal_log_n": len(p.get("goal_log") or []),
             "recent_60m": recent_finished_count(work, st),
+            "special_fixed_title": bool(p.get("special_fixed_title")),
             "last_coop_result": st.get("last_coop_result") or ""}
 
 
@@ -2286,23 +2291,25 @@ def mc_start_line(info: dict) -> tuple[str, str] | None:
         now_n = int(info.get("code_lines") or 0)
         line += f"コードは{int(n)}行以上（いま{now_n}行）。"
     line += f"いまの様子は、{now}。PCがコードを見て足りんものを挙げ、Macが手を動かします。"
-    return line, "llm"
+    mc_kind = "mc" if info.get("special_fixed_title") else "llm"
+    return line, mc_kind
 
 
 def mc_end_line(outcome: dict) -> tuple[str, str] | None:
     r = outcome.get("result")
     title = _title(outcome)
     now = outcome.get("summary_ja") or ""
+    mc_kind = "mc" if outcome.get("special_fixed_title") else "llm"
     if r == "goal":
         done = outcome.get("done_ja") or ""
         n = outcome.get("lines")
         extra = (f"完成の条件は、{done}。" if done else "") + (f"コードは{int(n)}行以上。" if n else "")
-        return f"お題が決まりました。「{title}」。" + extra, "llm"
+        return f"お題が決まりました。「{title}」。" + extra, mc_kind
     if r == "goal_fail":
         return "お題は、決まりませんでした。次の回でもう一度。", "mc"
     if r == "complete":
         if outcome.get("close_why") == "time" and outcome.get("browser_broken") and not outcome.get("ever_rendered"):
-            return f"時間切れです。「{title}」は画面に出せませんでした。反省点をメモして次のお題を決めます。", "llm"
+            return f"時間切れです。「{title}」は画面に出せませんでした。反省点をメモして次のお題を決めます。", mc_kind
         retro = outcome.get("retro") or {}
         if retro:
             turns_n = int(retro.get("turns") or outcome.get("turn") or 0)
@@ -2324,11 +2331,11 @@ def mc_end_line(outcome: dict) -> tuple[str, str] | None:
         if clause:
             line += clause
         line += "ふたりで振り返りつつ、裏で思いつきを練り込んで次のお題を決めます。"
-        return line, "llm"
+        return line, mc_kind
     if r == "cap":
         cap_turns = int(outcome.get("max_turns") or MAX_TURNS)
         return (f"{cap_turns}回に来たので、ここで司会が締めます。「{title}」" + (f"、{now}" if now else "")
-                + "。次のお題を決めます。"), "llm"
+                + "。次のお題を決めます。"), mc_kind
     if r == "turns":
         return None
     return f"{SHOW_JA}は、途中で止まってしまいました。", "mc"
@@ -3606,6 +3613,7 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                     "browser_broken": bool(piece.get("browser_broken")),
                     "ever_rendered": bool(piece.get("last_ok_sig")),
                     "pc_code_note": stats.get("pc_code_note") or "",
+                    "special_fixed_title": bool(piece.get("special_fixed_title")),
                     "retro": retro}
     save_state(work, st)
     ev.put(t="end", who=WHO[start_key], seg=seg, ok=ok, lines=stats["lines"])

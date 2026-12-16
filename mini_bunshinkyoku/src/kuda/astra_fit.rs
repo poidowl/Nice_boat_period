@@ -653,6 +653,13 @@ fn render_koe1_faithful(rows: &[Frame], n: usize, prof: VoiceProfile) -> Option<
                     && i >= 2
                     && hz(&rows[i - 2]) <= 60.
                     && rows[i - 2][40..52].iter().copied().max().unwrap_or(0) >= 52;
+                let post_cons3_pc = !mc
+                    && is_pc
+                    && prev_on
+                    && i >= 3
+                    && hz(&rows[i - 2]) > 60.
+                    && hz(&rows[i - 3]) <= 60.
+                    && rows[i - 3][40..52].iter().copied().max().unwrap_or(0) >= 56;
                 if is_vot_head {
                     if r[40 + b] != 0 {
                         let qv = super::q(val(r[40 + b]) - 1.5 - hi_roll);
@@ -673,7 +680,12 @@ fn render_koe1_faithful(rows: &[Frame], n: usize, prof: VoiceProfile) -> Option<
                         r[40 + b] = super::q(blended - 0.5 * hi_roll).max(1);
                     } else if post_cons2 {
                         // Only 10ms VOT release taper right after an unvoiced consonant; steady vowels & nasals drop to 0!
-                        let silk_tgt = (core_db - silk_offset - 4.2).clamp(-64.0, -24.0);
+                        let drop_db = if is_pc { 2.2 } else { 4.2 };
+                        let silk_tgt = (core_db - silk_offset - drop_db).clamp(-64.0, -22.2);
+                        r[40 + b] = super::q(silk_tgt - 0.5 * hi_roll);
+                    } else if post_cons3_pc {
+                        // PC baritone 20ms VOT fade-out into zero-hiss steady vowel!
+                        let silk_tgt = (core_db - silk_offset - 5.6).clamp(-66.0, -25.8);
                         r[40 + b] = super::q(silk_tgt - 0.5 * hi_roll);
                     } else {
                         // 100% ZERO continuous 2.0-5.4 kHz hiss dome across all vowels, nasals, glides & voiced consonants!

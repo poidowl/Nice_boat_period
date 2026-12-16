@@ -36,6 +36,49 @@ _HOST_TOP_NAMES = ("st", "ctx", "W", "H", "STATE")
 _GLSL_VAR_DECL_RE = re.compile(
     r"^\s*(?:const\s+)?(?:highp\s+|mediump\s+|lowp\s+)?(?:float|int|bool|vec[234]|ivec[234]|mat[234])\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:=|;)"
 )
+_BUILTIN_GLSL_DECLS: tuple[tuple[str, str], ...] = (
+    ("vUv", "varying vec2 vUv;"),
+    ("uTime", "uniform float uTime;"),
+    ("uDt", "uniform float uDt;"),
+    ("uRes", "uniform vec2 uRes;"),
+    ("uTex", "uniform sampler2D uTex;"),
+    ("uPulse", "uniform vec4 uPulse;"),
+    ("uData", "uniform vec4 uData;"),
+)
+_GLSL_TYPES = {
+    "void", "bool", "int", "uint", "float",
+    "vec2", "vec3", "vec4", "bvec2", "bvec3", "bvec4",
+    "ivec2", "ivec3", "ivec4", "uvec2", "uvec3", "uvec4",
+    "mat2", "mat3", "mat4", "mat2x2", "mat2x3", "mat2x4",
+    "mat3x2", "mat3x3", "mat3x4", "mat4x2", "mat4x3", "mat4x4",
+    "sampler2D", "samplerCube",
+}
+_GLSL_QUALIFIERS = {
+    "const", "attribute", "uniform", "varying", "in", "out", "inout",
+    "highp", "mediump", "lowp", "precision", "invariant", "flat", "smooth", "centroid",
+}
+_GLSL_KEYWORDS_AND_BUILTINS = (
+    _GLSL_TYPES
+    | _GLSL_QUALIFIERS
+    | {
+        "if", "else", "for", "while", "do", "break", "continue", "return", "discard",
+        "struct", "true", "false",
+        "gl_FragColor", "gl_FragCoord", "gl_FrontFacing", "gl_PointCoord", "gl_FragData",
+        "radians", "degrees", "sin", "cos", "tan", "asin", "acos", "atan",
+        "sinh", "cosh", "tanh", "asinh", "acosh", "atanh",
+        "pow", "exp", "log", "exp2", "log2", "sqrt", "inversesqrt",
+        "abs", "sign", "floor", "trunc", "round", "roundEven", "ceil", "fract",
+        "mod", "modf", "min", "max", "clamp", "mix", "step", "smoothstep",
+        "isnan", "isinf", "length", "distance", "dot", "cross", "normalize",
+        "faceforward", "reflect", "refract", "matrixCompMult", "outerProduct",
+        "transpose", "determinant", "inverse",
+        "lessThan", "lessThanEqual", "greaterThan", "greaterThanEqual",
+        "equal", "notEqual", "any", "all", "not",
+        "texture2D", "texture2DProj", "texture2DLod", "texture2DProjLod",
+        "textureCube", "textureCubeLod", "texture", "texelFetch",
+        "dFdx", "dFdy", "fwidth",
+    }
+)
 
 
 def _slug_layer(name: str, fallback: str) -> str:
@@ -59,26 +102,77 @@ def sanitize_layer_edit_lines(lines: list[str]) -> list[str]:
     return out
 
 
-def normalize_shader_layer(src: str) -> str:
-    """If the LLM emitted raw GLSL lines without `STAGE.shader(...)`, wrap them cleanly."""
-    s = (src or "").strip()
-    if not s or "STAGE.shader" in s:
-        return s
-    if "gl_FragColor" not in s or not re.search(r"\bvoid\s+main\s*\(", s):
-        return s
-    clean = cc.strip_comments(s)
-    wrapped_lines: list[str] = []
-    for raw in clean.splitlines():
-        ln = raw.strip()
-        if not ln:
+def _strip_glsl_comments(glsl: str) -> str:
+    s = re.sub(r"/\*[\s\S]*?\*/", " ", glsl or "")
+    s = re.sub(r"//[^\n]*", "", s)
+    return s
+
+
+def _inject_missing_builtin_glsl_decls(glsl_lines: list[str]) -> tuple[list[str], bool]:
+    """Auto-prepend missing host WebGL uniforms/varying (`uRes`, `uDt`, `uTime`, `vUv`, `uTex`, `uPulse`, `uData`)."""
+    joined = _strip_glsl_comments("\n".join(glsl_lines))
+    missing: list[str] = []
+    for ident, decl_stmt in _BUILTIN_GLSL_DECLS:
+        if not re.search(rf"\b{ident}\b", joined):
             continue
-        # Ensure `<` before identifier/digit has a space so coop_code._TAG_IN_STR never mistakes GLSL `<` for HTML tags
-        ln = re.sub(r"<(?=[A-Za-z_])", "< ", ln)
-        ln = ln.replace("\\", "").replace("'", "")
-        wrapped_lines.append(f"  '{ln}'")
-    if not wrapped_lines:
+        if re.search(rf"\b(?:uniform|varying)\b[^;]*\b{ident}\b", joined):
+            continue
+        missing.append(decl_stmt)
+    if not missing:
+        return glsl_lines, False
+    # Insert right after any leading `#...` preprocessor or `precision ...;` lines
+    ins_at = 0
+    for idx, ln in enumerate(glsl_lines):
+        st = ln.strip()
+        if not st or st.startswith("#") or st.startswith("precision "):
+            ins_at = idx + 1
+        else:
+            break
+    return glsl_lines[:ins_at] + missing + glsl_lines[ins_at:], True
+
+
+def normalize_shader_layer(src: str) -> str:
+    """Wrap raw GLSL into `STAGE.shader(...)` AND auto-inject missing built-in uniform/varying declarations."""
+    s = (src or "").strip()
+    if not s:
         return s
-    return "STAGE.shader(\n" + ",\n".join(wrapped_lines) + "\n);"
+    if "STAGE.shader" not in s:
+        if "gl_FragColor" not in s or not re.search(r"\bvoid\s+main\s*\(", s):
+            return s
+        clean = cc.strip_comments(s)
+        raw_glsl_lines: list[str] = []
+        for raw in clean.splitlines():
+            ln = raw.strip()
+            if not ln:
+                continue
+            ln = re.sub(r"<(?=[A-Za-z_])", "< ", ln)
+            ln = ln.replace("\\", "").replace("'", "")
+            raw_glsl_lines.append(ln)
+        if not raw_glsl_lines:
+            return s
+        healed_lines, _ = _inject_missing_builtin_glsl_decls(raw_glsl_lines)
+        return "STAGE.shader(\n" + ",\n".join(f"  '{ln}'" for ln in healed_lines) + "\n);"
+
+    # Already has STAGE.shader(...): inspect GLSL string literals and auto-heal missing built-in declarations
+    try:
+        clean = cc.strip_comments(s)
+        toks = cc.tokenize(clean)
+        decls, has_ret = _top_level_decls(clean)
+    except cc.Reject:
+        return s
+    if decls or has_ret or "STAGE.canvas2d" in clean:
+        return s
+    str_lines = [t for k, t, _, _ in toks if k == "str"]
+    if not str_lines:
+        return s
+    healed, changed = _inject_missing_builtin_glsl_decls(str_lines)
+    if not changed:
+        return s
+    safe_lines: list[str] = []
+    for ln in healed:
+        ln_clean = re.sub(r"<(?=[A-Za-z_])", "< ", ln).replace("\\", "").replace("'", "")
+        safe_lines.append(f"  '{ln_clean}'")
+    return "STAGE.shader(\n" + ",\n".join(safe_lines) + "\n);"
 
 
 def design_system(coder_name: str, rev_name: str) -> str:
@@ -477,6 +571,101 @@ def _validate_shader_glsl(src: str) -> tuple[bool, str]:
                         if vname in scopes[-1]:
                             return False, f"shader_duplicate_glsl_var:{vname}"
                         scopes[-1].add(vname)
+    ok_ids, rsn_ids = _check_undeclared_glsl_identifiers(glsl)
+    if not ok_ids:
+        return False, rsn_ids
+    return True, ""
+
+
+def _split_top_level_commas(s: str) -> list[str]:
+    parts: list[str] = []
+    cur: list[str] = []
+    depth = 0
+    for ch in s:
+        if ch in "([":
+            depth += 1
+            cur.append(ch)
+        elif ch in ")]":
+            depth = max(0, depth - 1)
+            cur.append(ch)
+        elif ch == "," and depth == 0:
+            parts.append("".join(cur))
+            cur = []
+        else:
+            cur.append(ch)
+    if cur:
+        parts.append("".join(cur))
+    return parts
+
+
+def _check_undeclared_glsl_identifiers(glsl: str) -> tuple[bool, str]:
+    """Static GLSL undeclared-identifier detector (blocks e.g. `'uRes' / 'lum' : undeclared identifier` before Chrome)."""
+    no_comments = _strip_glsl_comments(glsl)
+    declared: set[str] = set()
+    user_types: set[str] = set()
+    body_lines: list[str] = []
+
+    for raw_ln in no_comments.splitlines():
+        st = raw_ln.strip()
+        if not st:
+            continue
+        if st.startswith("#"):
+            m_def = re.match(r"^#\s*define\s+([A-Za-z_][A-Za-z0-9_]*)", st)
+            if m_def:
+                declared.add(m_def.group(1))
+            continue
+        body_lines.append(raw_ln)
+
+    code = "\n".join(body_lines)
+    # 1. Register struct type names: `struct Foo { ... }`
+    for m_st in re.finditer(r"\bstruct\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{", code):
+        user_types.add(m_st.group(1))
+        declared.add(m_st.group(1))
+
+    all_types = _GLSL_TYPES | user_types
+    type_alt = "|".join(sorted((re.escape(t) for t in all_types), key=len, reverse=True))
+    qual_pat = r"(?:(?:const|attribute|uniform|varying|in|out|inout|highp|mediump|lowp|flat|smooth|centroid)\s+)*"
+
+    # 2. Register function names and parameter names: `<type> fnName(<params>) {`
+    fn_re = re.compile(rf"\b{qual_pat}(?:{type_alt})\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)\s*\{{")
+    for m_fn in fn_re.finditer(code):
+        declared.add(m_fn.group(1))
+        params = m_fn.group(2).strip()
+        if params and params != "void":
+            for p_item in _split_top_level_commas(params):
+                p_clean = re.sub(r"\[[^\]]*\]", "", p_item).strip()
+                m_p = re.search(r"([A-Za-z_][A-Za-z0-9_]*)\s*$", p_clean)
+                if m_p and m_p.group(1) not in all_types and m_p.group(1) not in _GLSL_QUALIFIERS:
+                    declared.add(m_p.group(1))
+
+    # 3. Register variable / uniform / varying / for-init declarations (including comma-separated lists)
+    decl_re = re.compile(rf"(?:^|[;{{(])\s*{qual_pat}({type_alt})\s+([^;{{}}]+)")
+    for m_dc in decl_re.finditer(code):
+        rest = m_dc.group(2).strip()
+        # Skip function headers like `void main()`
+        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*\s*\([^)]*\)\s*$", rest):
+            continue
+        for item in _split_top_level_commas(rest):
+            lhs = item.split("=", 1)[0].strip()
+            lhs = re.sub(r"\[[^\]]*\]", "", lhs).strip()
+            m_id = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)$", lhs)
+            if m_id:
+                declared.add(m_id.group(1))
+
+    # 4. Scrub numeric literals (including scientific notation `1e-4`, hex `0x1f`, float `1.0f`) before identifier scan
+    scrubbed = re.sub(r"\b0[xX][0-9a-fA-F]+\b", " 0 ", code)
+    scrubbed = re.sub(r"(?:\b\d+\.?\d*|(?<!\w)\.\d+)(?:[eE][+-]?\d+)?[fF]?", " 0 ", scrubbed)
+
+    allowed = _GLSL_KEYWORDS_AND_BUILTINS | declared
+    for m_tok in re.finditer(r"(?<![A-Za-z0-9_])([A-Za-z_][A-Za-z0-9_]*)", scrubbed):
+        ident = m_tok.group(1)
+        if ident in allowed:
+            continue
+        # Ignore struct member / vector swizzle access (`col.rgb`, `hit.dist`) even with whitespace after `.`
+        prefix = scrubbed[: m_tok.start()].rstrip()
+        if prefix.endswith("."):
+            continue
+        return False, f"shader_undeclared_glsl_id:{ident}"
     return True, ""
 
 
@@ -498,20 +687,33 @@ def _verify_layer_runtime_node(wrapped_src: str) -> tuple[bool, str]:
     harness = (
         "const { performance } = require('perf_hooks');\n"
         "const grad = { addColorStop(){} };\n"
-        "const imgd = { data: new Uint8ClampedArray(390 * 338 * 4), width: 390, height: 338 };\n"
-        "function makeCtx() {\n"
-        "  const base = { canvas: { width: 390, height: 338 }, measureText(){ return { width: 12 }; },\n"
-        "    createLinearGradient(){ return grad; }, createRadialGradient(){ return grad; },\n"
-        "    createPattern(){ return grad; }, getImageData(x, y, w, h){\n"
+        "let meterOn = false, drawOps = 0, gradOps = 0, shadowOps = 0, imgDataOps = 0;\n"
+        "const DRAW_CALLS = new Set(['fill','stroke','fillRect','strokeRect','drawImage','fillText','strokeText']);\n"
+        "function makeCtx(isMain) {\n"
+        "  const base = { canvas: { width: 390, height: 338 }, shadowBlur: 0, measureText(){ return { width: 12 }; },\n"
+        "    createLinearGradient(){ if (isMain && meterOn) gradOps++; return grad; },\n"
+        "    createRadialGradient(){ if (isMain && meterOn) gradOps++; return grad; },\n"
+        "    createPattern(){ if (isMain && meterOn) gradOps++; return grad; },\n"
+        "    getImageData(x, y, w, h){\n"
+        "      if (isMain && meterOn) imgDataOps++;\n"
         "      const n = Math.max(4, Math.min(390 * 338 * 4, ((w|0) * (h|0) * 4) || 16));\n"
         "      return { data: new Uint8ClampedArray(n), width: w || 2, height: h || 2 };\n"
-        "    }, putImageData(){} };\n"
+        "    }, putImageData(){ if (isMain && meterOn) imgDataOps++; } };\n"
         "  return new Proxy(base, {\n"
-        "    get(t, k){ return (k in t) ? t[k] : function(){ return grad; }; },\n"
+        "    get(t, k){\n"
+        "      if (k in t) return t[k];\n"
+        "      return function(){\n"
+        "        if (isMain && meterOn && DRAW_CALLS.has(String(k))) {\n"
+        "          drawOps++;\n"
+        "          if ((+t.shadowBlur || 0) > 0) shadowOps++;\n"
+        "        }\n"
+        "        return grad;\n"
+        "      };\n"
+        "    },\n"
         "    set(t, k, v){ t[k] = v; return true; }\n"
         "  });\n"
         "}\n"
-        "const mainCtx = makeCtx();\n"
+        "const mainCtx = makeCtx(true);\n"
         "const doc = { createElement(tag){\n"
         "  if (String(tag).toLowerCase() !== 'canvas') throw new TypeError('only canvas');\n"
         "  const c = makeCtx(); return { width: 390, height: 338, getContext(){ return c; } };\n"
@@ -536,9 +738,12 @@ def _verify_layer_runtime_node(wrapped_src: str) -> tuple[bool, str]:
         "  if (buildMs > 180) { console.error('build_too_slow:' + buildMs.toFixed(1) + 'ms'); process.exit(4); }\n"
         "  if (typeof upd !== 'function') { console.error('bad_return_not_function'); process.exit(2); }\n"
         "  const t0 = performance.now();\n"
-        "  for (let i = 0; i < 24; i++) { upd(i / 12, 1 / 12); }\n"
+        "  for (let i = 0; i < 24; i++) { meterOn = (i >= 2); upd(i / 12, 1 / 12); }\n"
         "  const avgMs = (performance.now() - t0) / 24;\n"
         "  if (avgMs > 6.5) { console.error('update_too_slow:' + avgMs.toFixed(1) + 'ms_cache_static_canvas_on_STATE'); process.exit(5); }\n"
+        "  if (drawOps / 22 > 1100 || gradOps / 22 > 60 || shadowOps / 22 > 45 || imgDataOps / 22 > 12) {\n"
+        "    console.error('canvas2d_heavy_per_frame_cache_static_bg_on_STATE'); process.exit(6);\n"
+        "  }\n"
         "} catch (e) {\n"
         "  console.error((e && e.name ? e.name + ':' : '') + ((e && e.message) ? e.message : String(e)));\n"
         "  process.exit(3);\n"

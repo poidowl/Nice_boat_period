@@ -2256,11 +2256,11 @@ mod duo_manzai_koe1 {
                     let in_vstop_closure = t < (b - 0.013).max(e.a + 0.008);
                     match e.c {
                         C::M => {
-                            form[i] = if e.pal { [265., 1920., 2720., -5.4] } else { [255., 660., 2240., -4.6] };
+                            form[i] = if e.pal { [255., 1920., 2720., -1.8] } else { [250., 680., 2360., -1.4] };
                             nasal_kind[i] = 1;
                         }
                         C::N => {
-                            form[i] = if e.pal { [275., 2280., 2940., -4.8] } else { [280., 1780., 2740., -5.0] };
+                            form[i] = if e.pal { [270., 2280., 2940., -2.4] } else { [275., 1760., 2740., -2.2] };
                             nasal_kind[i] = 2;
                         }
                         C::B => {
@@ -2316,7 +2316,9 @@ mod duo_manzai_koe1 {
                             1380.
                         },
                         C::F => 1750.,
-                        C::K => if e.pal || v == "i" {
+                        C::K => if e.pal {
+                            2360.
+                        } else if v == "i" {
                             2880.
                         } else if v == "e" {
                             2320.
@@ -2339,17 +2341,24 @@ mod duo_manzai_koe1 {
                         C::T => if v == "i" { 3950. } else if v == "o" || v == "u" { 3550. } else { 3780. },
                         C::D => if v == "o" || v == "u" { 2850. } else { 3250. },
                         C::B => if e.pal { 1850. } else { 980. },
-                        C::P => if e.pal { 1950. } else { 960. },
+                        C::P => if e.pal { 1880. } else { 880. },
                         _ => 0.,
                     };
                     let aff_open_ph = if pre_closed { 0.0 } else if e.c == C::Ts { 0.40 } else { 0.28 };
                     let aff_closed = matches!(e.c, C::Ts | C::Ch) && c_phase < aff_open_ph && c_dur >= 0.025;
                     let vstop_closed = matches!(e.c, C::B | C::D | C::G) && in_vstop_closure;
                     // TTS-LABO `切符 != ヒップ` rule: crisp 1-frame (~12ms) burst on `/ki, ky/` and `/p, py/`, 18-22ms on `/t, k(a/o/u)/`!
+                    let after_q = ev_idx > 0 && sc.events[ev_idx - 1].kind == MoraKind::Q;
                     let vot_win = match e.c {
-                        C::P => 0.013,
+                        C::P => if after_q { 0.017 } else { 0.014 },
                         C::T => 0.018,
-                        C::K => if e.pal || v == "i" { 0.020 } else { 0.025 },
+                        C::K => if e.pal {
+                            if after_q { 0.021 } else { 0.018 }
+                        } else if v == "i" {
+                            0.020
+                        } else {
+                            0.025
+                        },
                         _ => 0.020,
                     };
                     let ustop_closed = matches!(e.c, C::P | C::T | C::K) && t < (b - vot_win) && c_dur > vot_win + 0.004;
@@ -2364,7 +2373,9 @@ mod duo_manzai_koe1 {
                         } else {
                             strength.max(0.66 * (PI * c_phase).sin())
                         };
-                        let width = if matches!(e.c, C::K | C::G) {
+                        let width = if matches!(e.c, C::K | C::G) && e.pal {
+                            0.25
+                        } else if matches!(e.c, C::K | C::G) {
                             0.32
                         } else if matches!(e.c, C::S | C::Ts | C::Z) {
                             0.38
@@ -2376,9 +2387,9 @@ mod duo_manzai_koe1 {
                             0.54
                         };
                         let burst_lift = match e.c {
-                            C::K => 4.2,
+                            C::K => if e.pal { 4.5 } else { 4.2 },
                             C::T => 3.8,
-                            C::P => 2.6,
+                            C::P => 3.4,
                             C::G => 3.4,
                             C::D => 3.0,
                             C::B => 2.2,
@@ -2388,12 +2399,14 @@ mod duo_manzai_koe1 {
                         };
                         for j in 0..12 {
                             let roll_hi = ((g[j] - 5850.0).max(0.0) / 340.0).min(18.0);
-                            let place_hi_cut = if matches!(e.c, C::K | C::G) && v != "i" && !e.pal {
+                            let place_hi_cut = if matches!(e.c, C::K | C::G) && e.pal {
+                                ((g[j] - 3250.0).max(0.0) / 260.0).min(13.5)
+                            } else if matches!(e.c, C::K | C::G) && v != "i" {
                                 ((g[j] - 3550.0).max(0.0) / 260.0).min(12.0)
                             } else if matches!(e.c, C::P | C::B) && !e.pal {
-                                ((g[j] - 1350.0).max(0.0) / 240.0).min(11.0)
+                                ((g[j] - 1480.0).max(0.0) / 220.0).min(12.0)
                             } else if matches!(e.c, C::P | C::B) && e.pal {
-                                ((g[j] - 2850.0).max(0.0) / 300.0).min(10.0)
+                                ((g[j] - 2750.0).max(0.0) / 280.0).min(10.5)
                             } else {
                                 0.0
                             };
@@ -2432,11 +2445,16 @@ mod duo_manzai_koe1 {
                     };
                     spread[i] = lips * (0.70 + 0.38 * opening + 0.40 * closing).min(1.1);
                 }
-                if !e.pal && e.v.is_some() && e.kind != MoraKind::N {
+                if e.v.is_some() && e.kind != MoraKind::N {
                     let (f2, burst, closure) = articulation(e.c, t - b, b - e.a, form[i][1]);
-                    form[i][1] = f2;
-                    release_db[i] = burst;
-                    closure_db[i] = closure;
+                    if !e.pal {
+                        form[i][1] = f2;
+                        release_db[i] = burst;
+                        closure_db[i] = closure;
+                    } else if matches!(e.c, C::K | C::G | C::P | C::B) {
+                        release_db[i] = burst;
+                        closure_db[i] = closure;
+                    }
                 }
                 if cons {
                     let phase = (t - e.a) / (b - e.a);
@@ -2550,20 +2568,21 @@ mod duo_manzai_koe1 {
                         z -= 16.5 * ((h[j] - 350.) / 240.).clamp(0., 1.);
                     } else if nasal_kind[i] > 0 {
                         if nasal_kind[i] == 1 {
-                            z += 4.5 * bell(h[j], 260., 95.)
-                                + 3.0 * bell(h[j], 680., 170.)
-                                - 10.5 * bell(h[j], 1480., 320.)
-                                - 7.0 * ((h[j] - 920.) / 450.).clamp(0., 1.);
+                            z += 9.5 * bell(h[j], 235., 115.)
+                                - 14.5 * bell(h[j], 880., 230.)
+                                - 12.5 * bell(h[j], 1680., 340.)
+                                - 11.5 * ((h[j] - 480.) / 340.).clamp(0., 1.);
                         } else {
-                            z += 4.4 * bell(h[j], 275., 95.)
-                                + 2.4 * bell(h[j], 1440., 210.)
-                                - 8.8 * bell(h[j], 1840., 240.)
-                                - 6.0 * ((h[j] - 640.) / 480.).clamp(0., 1.);
+                            z += 6.5 * bell(h[j], 265., 110.)
+                                + 3.4 * bell(h[j], 1060., 190.)
+                                - 12.5 * bell(h[j], 1440., 230.)
+                                - 9.5 * bell(h[j], 2460., 300.)
+                                - 6.5 * ((h[j] - 1650.) / 520.).clamp(0., 1.);
                         }
                     } else if a < 320. {
                         z -= 10. * ((h[j] - 420.) / 320.).clamp(0., 1.);
                     }
-                    body[j] = (if h[j] < 280. { 0. } else { z.max(-63.) }) * (1. - opened)
+                    body[j] = (if h[j] < 280. && nasal_kind[i] == 0 { 0. } else { z.max(-63.) }) * (1. - opened)
                         + opened * OPEN[j]
                         - ((sample(sc.rd_sm, i) - 1.4) * 5.).clamp(-3., 6.) * (h[j] / 2600.).min(1.);
                 }
@@ -2661,15 +2680,16 @@ mod duo_manzai_koe1 {
                 let cents = 110.4 * (f / 327.).log2() - 77. * onset[i] + 39. * end[i];
                 let nf = f * 2f64.powf(cents / 1200.);
                 set(m, nf);
+                let w_oral = if nasal_kind[i] > 0 || vstop_mask[i] { 0.0 } else { w[i] };
                 let z = h.map(|u| {
-                    let tilt = w[i]
+                    let tilt = w_oral
                         * (3.8 * bell(u, 3430., 1050.)
                             - 1.9 * bell(u, 990., 440.)
                             - 3. * bell(u, 6600., 1750.));
                     interp(
                         &body,
                         erb(
-                            u / (1. + w[i] * (0.028 + 0.056 * bell(u, 2440., 1400.))),
+                            u / (1. + w_oral * (0.028 + 0.056 * bell(u, 2440., 1400.))),
                             28,
                             10800.,
                         ),
@@ -2740,15 +2760,25 @@ mod duo_manzai_koe1 {
                 ((0..3).map(|k| weights[k] * PROFILE[k][j]).sum::<f64>() / sum - baseline[j])
                     .clamp(-cap, cap)
             });
+            let w_oral = if nasal_kind[i] > 0 || vstop_mask[i] { 0.0 } else { w[i] };
             for (j, v) in smooth(&adj[..28], 0.68).iter().enumerate() {
-                m[4 + j] = q(val(m[4 + j]) + 0.58 * v)
+                let pg = if j >= 5 && (vstop_mask[i] || nasal_kind[i] == 1) {
+                    0.06
+                } else if j >= 6 && nasal_kind[i] == 2 {
+                    0.18
+                } else {
+                    1.0
+                };
+                m[4 + j] = q(val(m[4 + j]) + 0.58 * pg * v)
             }
-            for j in 0..12 {
-                m[40 + j] = q(val(m[40 + j]) + 0.45 * adj[28 + j])
+            if !(native.is_none() && (nasal_kind[i] > 0 || vstop_mask[i])) {
+                for j in 0..12 {
+                    m[40 + j] = q(val(m[40 + j]) + 0.45 * adj[28 + j])
+                }
             }
-            warmth(m, &h, w[i]);
-            smile(m, &h, spread[i] * w[i], end[i]);
-            talk_colour(m, &h, w[i]);
+            warmth(m, &h, w_oral);
+            smile(m, &h, spread[i] * w_oral, end[i]);
+            talk_colour(m, &h, w_oral);
         }
         gestures(sc, &mut rows, &vowel);
         Some(rows)

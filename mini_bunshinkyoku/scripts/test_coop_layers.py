@@ -196,6 +196,114 @@ class TestCoopLayersHardening(unittest.TestCase):
             cap_line, _ = mc.mc_end_line({"result": "cap", "title_ja": "リアル追求", "max_turns": 24})
             self.assertIn("24回に来たので", cap_line)
 
+    def test_auto_injects_missing_glsl_uniforms_and_catches_undeclared_vars_and_heavy_canvas2d(self):
+        plan = [dict(x) for x in cl.DEFAULT_PLAN]
+        codes = cl.init_layer_codes(plan, "Watch escapement")
+
+        # 1. Shader referencing built-in uRes & uDt without declaring them is auto-healed!
+        missing_ures = """STAGE.shader(
+          'varying vec2 vUv;',
+          'uniform float uTime;',
+          'uniform sampler2D uTex;',
+          'void main() {',
+          '  vec2 px = 1.0 / uRes;',
+          '  vec3 col = texture2D(uTex, clamp(vUv + px * sin(uTime + uDt), 0.002, 0.998)).rgb;',
+          '  gl_FragColor = vec4(col, 1.0);',
+          '}'
+        );"""
+        healed = cl.normalize_shader_layer(missing_ures)
+        self.assertIn("uniform vec2 uRes;", healed)
+        self.assertIn("uniform float uDt;", healed)
+        ok_u, bundled_u, rsn_u = cl.validate_layer_edit(plan, "shader", missing_ures, codes)
+        self.assertTrue(ok_u, rsn_u)
+        self.assertIn("uniform vec2 uRes;", bundled_u)
+
+        # 2. Shader with custom helper function, comma-separated vars, for-loop, and swizzles passes
+        helper_glsl = """STAGE.shader(
+          'varying vec2 vUv;',
+          'uniform float uTime;',
+          'uniform sampler2D uTex;',
+          'float vignette(vec2 p, float strength) {',
+          '  float dx = p.x - 0.5, dy = p.y - 0.5;',
+          '  return 1.0 - strength * (dx * dx + dy * dy);',
+          '}',
+          'void main() {',
+          '  vec3 acc = vec3(0.0);',
+          '  for (int i = 0; i < 3; i++) {',
+          '    acc += texture2D(uTex, vUv).rgb / 3.0;',
+          '  }',
+          '  gl_FragColor = vec4(acc * vignette(vUv, 0.35 + 0.02 * sin(uTime)), 1.0);',
+          '}'
+        );"""
+        ok_h, _, rsn_h = cl.validate_layer_edit(plan, "shader", helper_glsl, codes)
+        self.assertTrue(ok_h, rsn_h)
+
+        # 3. Shader referencing truly undeclared GLSL variable (`lum`) is rejected statically before Chrome!
+        undecl_glsl = """STAGE.shader(
+          'varying vec2 vUv;',
+          'uniform sampler2D uTex;',
+          'void main() {',
+          '  vec3 col = texture2D(uTex, vUv).rgb;',
+          '  gl_FragColor = vec4(col * lum, 1.0);',
+          '}'
+        );"""
+        ok_bad, _, rsn_bad = cl.validate_layer_edit(plan, "shader", undecl_glsl, codes)
+        self.assertFalse(ok_bad)
+        self.assertEqual(rsn_bad, "shader_undeclared_glsl_id:lum")
+
+        # 4. Steady-state per-frame Canvas2D heavy draw loop is rejected, while offscreen STATE.bg caching passes!
+        if cl._resolve_node_bin():
+            heavy_every_frame = """function layer_visual(ctx, STATE, t, dt, STAGE) {
+  ctx.fillStyle = STAGE.hex(0x334455);
+  for (let y = 0; y < 40; y++) {
+    for (let x = 0; x < 40; x++) {
+      ctx.fillRect(x * 8, y * 8, 6, 6);
+    }
+  }
+}"""
+            ok_hv, _, rsn_hv = cl.validate_layer_edit(plan, "visual", heavy_every_frame, codes)
+            self.assertFalse(ok_hv)
+            self.assertIn("canvas2d_heavy_per_frame", rsn_hv)
+
+            heavy_cached_once = """function layer_visual(ctx, STATE, t, dt, STAGE) {
+  if (!STATE.visual) STATE.visual = {};
+  if (!STATE.visual.bg) {
+    const bg = document.createElement('canvas');
+    bg.width = 390; bg.height = 338;
+    const bctx = bg.getContext('2d');
+    bctx.fillStyle = STAGE.hex(0x334455);
+    for (let y = 0; y < 50; y++) {
+      for (let x = 0; x < 50; x++) {
+        bctx.fillRect(x * 7, y * 6, 5, 5);
+      }
+    }
+    STATE.visual.bg = bg;
+  }
+  ctx.drawImage(STATE.visual.bg, 0, 0);
+  ctx.fillStyle = STAGE.hex(0xffaa44);
+  ctx.fillRect(20, 20, 40, 12);
+}"""
+            ok_ok, _, rsn_ok = cl.validate_layer_edit(plan, "visual", heavy_cached_once, codes)
+            self.assertTrue(ok_ok, rsn_ok)
+
+        # 5. Operator-authored coop_special.json piece uses kind='mc' so Python-measured stats never get false fabrication tags
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            spec = {"theme": "Real Craft", "goal": cl.AUTO_LAYERS_PROMPT_JA, "title_ja": "硝子細工", "layers": "auto", "lines": 600}
+            (work / "coop_special.json").write_text(json.dumps(spec, ensure_ascii=False), encoding="utf-8")
+            st = mc.new_state()
+            mc._apply_special_if_needed(work, st)
+            mc.save_state(work, st)
+            snap = mc.snapshot(work)
+            self.assertTrue(snap["special_fixed_title"])
+            _, start_kind = mc.mc_start_line(snap)
+            self.assertEqual(start_kind, "mc")
+            _, end_kind = mc.mc_end_line({
+                "result": "complete", "title_ja": "硝子細工", "turn": 8, "code_lines": 612,
+                "special_fixed_title": True, "retro": {"turns": 8, "code_lines": 612, "fumble_count": 0},
+            })
+            self.assertEqual(end_kind, "mc")
+
     def test_publish_live_gist_process_classification(self):
         self.assertEqual(
             plg._classify_process_cmd("/usr/local/bin/python3 /Users/yy/Nice_boat_period_minimal/mini_bunshinkyoku/scripts/manzai_loop.py"),

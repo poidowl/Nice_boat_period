@@ -201,7 +201,7 @@ fn clause_spans_decoded(units: &[DecodedMora]) -> Vec<(usize, usize)> {
 // PC (Kiyoshi) stretches earnest openings and long vowels with poised pauses.
 fn score(text: &str, seat: Seat, speed: f64) -> Option<Score> {
     let units: Vec<_> = parse_moras(text).iter().map(|m| decode_mora(m)).collect();
-    if units.is_empty() || units.len() > 400 {
+    if units.is_empty() || units.len() > 400 || !units.iter().any(|u| matches!(u.kind, Cv | N)) {
         return None;
     }
     let trimmed_q = text.trim_end().ends_with(['?', '？']);
@@ -232,6 +232,7 @@ fn score(text: &str, seat: Seat, speed: f64) -> Option<Score> {
     let mut last_clause_len = 0usize;
     let mut was_devoiced = false;
     let mut prior = None;
+    let mut last_vowel = None;
     let mut prior_raw = "";
     let mut spent = 0;
     for (i, m) in units.iter().enumerate() {
@@ -289,7 +290,14 @@ fn score(text: &str, seat: Seat, speed: f64) -> Option<Score> {
         let end = next.is_none_or(|n| n.kind == Pau);
         let utt_end = units[i + 1..].iter().all(|n| n.kind == Pau);
         let question = utt_end && trimmed_q;
-        let v = if m.kind == Long { Some(prior?) } else { m.v };
+        let v = if m.kind == Long {
+            Some(prior.or(last_vowel).unwrap_or(Vowel::U))
+        } else {
+            m.v
+        };
+        if let Some(vv) = v {
+            last_vowel = Some(vv);
+        }
         let v_ext = m.kind == Cv && is_vowel_ext(prior_raw, prior, m.c, v, &m.raw);
         let next_is_q = next.is_some_and(|n| n.kind == Q);
         let next_is_ext = next.is_some_and(|n| {
@@ -412,12 +420,15 @@ fn score(text: &str, seat: Seat, speed: f64) -> Option<Score> {
             let nv0 = dur(scaled_nv);
             let tot = nc0 + nv0;
             if !devoiced && after_q && m.c == C::P {
-                let c_use = nc0.min(2).max(1);
+                let c_use = nc0.min(3).max(2);
                 (c_use, tot.saturating_sub(c_use).max(3))
             } else if !devoiced && m.c == C::P {
                 let p_cap = if speed > 1.12 { 3 } else { 4 };
                 let c_use = nc0.min(p_cap).max(2);
                 (c_use, tot.saturating_sub(c_use).max(3))
+            } else if !devoiced && m.pal && m.c == C::K && speed <= 1.04 {
+                let c_use = if after_q { 3 } else { nc0.min(4).max(3) };
+                (c_use, tot.saturating_sub(c_use).max(4))
             } else {
                 let min_c = match m.c {
                     C::Ch | C::Ts => 4,
@@ -1938,13 +1949,13 @@ const VOWELS: [[[i8; 18]; 3]; 5] = [
     ],
     [
         [
-            0, 0, 0, 0, 0, -2, -5, -12, -18, -22, -23, -22, -18, -16, -18, -26, -33, -36,
+            0, 0, 0, 0, -1, -3, -7, -14, -20, -23, -24, -23, -19, -17, -15, -15, -16, -34,
         ],
         [
-            0, 0, 0, 0, 0, -2, -4, -12, -16, -22, -24, -22, -17, -15, -17, -25, -32, -35,
+            0, 0, 0, 0, -1, -3, -6, -13, -19, -23, -24, -23, -18, -16, -14, -14, -15, -33,
         ],
         [
-            0, 0, 0, 0, 0, -2, -5, -11, -15, -20, -23, -22, -18, -16, -18, -26, -32, -35,
+            0, 0, 0, 0, -1, -3, -7, -13, -18, -22, -23, -22, -19, -17, -15, -15, -16, -33,
         ],
     ],
     [
@@ -2039,7 +2050,8 @@ fn wtw(sc: &Score, rows: &mut [Frame], spread: f64, amount: f64) {
             let mix = amount * ease * ease * (3. - 2. * ease) * onset * onset * (3. - 2. * onset);
 
             // 1. Place-dependent consonant-to-vowel F2 locus transition (scaled cleanly on fast morae):
-            let locus_decay = (-u / (1.75 * v_sc)).exp() * amount;
+            let decay_tau = if e.c == C::M { 3.10 * v_sc } else { 1.75 * v_sc };
+            let locus_decay = (-u / decay_tau).exp() * amount;
             let locus_kind = if matches!(e.c, C::K | C::G) {
                 if e.pal || matches!(v, I | E) {
                     5 // palatal-velar pinch (/ki, ke, kya, kyu, kyo/)
@@ -2050,7 +2062,9 @@ fn wtw(sc: &Score, rows: &mut [Frame], spread: f64, amount: f64) {
                 }
             } else if e.pal || matches!(e.c, C::Sh | C::Ch | C::J | C::Y) {
                 5 // true high palatal locus (2550 Hz)
-            } else if matches!(e.c, C::P | C::B | C::M | C::W | C::F) {
+            } else if e.c == C::M {
+                6 // bilabial nasal locus (steep upward F1+F2 opening from closed lips)
+            } else if matches!(e.c, C::P | C::B | C::W | C::F) {
                 1 // low labial locus
             } else if matches!(e.c, C::T | C::D | C::S | C::Z | C::Ts | C::N | C::R) {
                 2 // coronal alveolar locus (1920 Hz)
@@ -2092,14 +2106,16 @@ fn wtw(sc: &Score, rows: &mut [Frame], spread: f64, amount: f64) {
                 let aim = interp(&target, erb(fk, 28, 10800.));
                 let bell = |c: f64, w: f64| (-0.5 * ((fk.max(80.) / c).log2() / w).powi(2)).exp();
                 let locus_db = match locus_kind {
-                    1 => locus_decay * (3.20 * bell(720., 0.40) - 3.65 * bell(1780., 0.46)),
-                    2 => locus_decay * (2.45 * bell(1880., 0.34) - 1.75 * bell(840., 0.40)),
-                    3 => locus_decay * (2.30 * bell(1720., 0.28) - 1.05 * bell(740., 0.38)),
+                    1 => locus_decay * (3.60 * bell(680., 0.38) - 4.10 * bell(1750., 0.44)),
+                    2 => locus_decay * (3.30 * bell(1840., 0.32) - 2.65 * bell(820., 0.38)),
+                    3 => locus_decay * (2.35 * bell(1720., 0.28) - 1.05 * bell(740., 0.38)),
                     4 => locus_decay * (2.30 * bell(1200., 0.28) - 1.85 * bell(2150., 0.38)),
-                    5 => locus_decay * (2.75 * bell(2660., 0.30) - 1.60 * bell(1120., 0.42)),
+                    5 => locus_decay * (2.90 * bell(2480., 0.30) - 1.60 * bell(1120., 0.42)),
+                    6 => locus_decay * (4.50 * bell(630., 0.38) - 5.50 * bell(1560., 0.44)),
                     _ => 0.0,
                 };
-                let nasal_db = nasal_amt * (0.90 * bell(275., 0.45) - 1.00 * bell(2050., 0.34));
+                let nasal_notch_hz = if e.c == C::M { 1480. } else { 2050. };
+                let nasal_db = nasal_amt * (1.10 * bell(265., 0.45) - 1.30 * bell(nasal_notch_hz, 0.36));
                 next[k] = old[k] * (1. - mix) + aim * mix + locus_db + nasal_db;
             }
             let adjust = power(&old) - power(&next);
@@ -2113,6 +2129,22 @@ fn wtw(sc: &Score, rows: &mut [Frame], spread: f64, amount: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn long_vowel_after_nasal_geminate_or_pause_stays_in_pure_koe1() {
+        for seat in [Seat::Mac, Seat::Pc] {
+            let s_lbl = if matches!(seat, Seat::Mac) { "Mac" } else { "PC" };
+            for speed in [1.0, 1.15, 1.35] {
+                for line in ["うーんー、ほんまかー", "あっー！さっきからー", "ーほんまやなー", "んー、せやなー"] {
+                    let sc = score(line, seat, speed)
+                        .unwrap_or_else(|| panic!("score returned None on {line} ({s_lbl}, {speed})"));
+                    let rendered = rows(&sc, seat, 1.0, 1.0)
+                        .unwrap_or_else(|| panic!("rows returned None on {line} ({s_lbl}, {speed})"));
+                    assert!(rendered.len() >= 10);
+                }
+            }
+        }
+    }
+
     #[test]
     fn clear_release_keeps_pitch_phase_closures_and_sustained_vowels() {
         for speed in [0.72, 1.15, 1.65] {

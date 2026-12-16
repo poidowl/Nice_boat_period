@@ -67,9 +67,99 @@ LATIN_READING = {
     "LLM": "えるえるえむ", "CM": "しーえむ", "PC": "ぴーしー", "WIKI": "うぃき", "QWEN": "くえん",
     "QUARK": "くおーく", "NANBEIGE": "なんべいじ", "SPLASH": "すぷらっしゅ", "GLSL": "じーえるえすえる",
     "AI": "えーあい", "OK": "おーけー", "TV": "てれび", "CPU": "しーぴーゆー", "GPU": "じーぴーゆー",
-    "M1": "えむわん", "M6": "えむしっくす", "VS": "ぶいえす", "MAC": "まっく",
+    "M1": "えむわん", "M2": "えむつー", "M3": "えむすりー", "M4": "えむふぉー", "M5": "えむふぁいぶ",
+    "M6": "えむしっくす", "VS": "ぶいえす", "MAC": "まっく",
     "ERROR": "えらー", "ERRORS": "えらー",
+    # Summit MC / live-coding tech vocabulary so raw Latin never drops `summit_kana`
+    "PYTHON": "ぱいそん", "RUST": "らすと", "JS": "じぇーえす", "JAVASCRIPT": "じゃばすくりぷと",
+    "VISUAL": "びじゅある", "VISUALS": "びじゅある", "LOGIC": "ろじっく", "SHADER": "しぇーだー",
+    "SHADERS": "しぇーだー", "LAYER": "れいやー", "LAYERS": "れいやー", "STAGE": "すてーじ",
+    "STATE": "すてーと", "CANVAS": "きゃんばす", "CANVAS2D": "きゃんばすつーでぃー",
+    "ENGINE": "えんじん", "ARENA": "ありーな", "SPEC": "すぺっく", "CODE": "こーど",
+    "UPDATE": "あっぷでーと", "RENDER": "れんだー", "PIXEL": "ぴくせる", "PIXELS": "ぴくせる",
+    "FRAME": "ふれーむ", "FRAMES": "ふれーむ", "FPS": "えふぴーえす", "RGB": "あーるじーびー",
+    "RGBA": "あーるじーびーえー", "WEBGL": "うぇぶじーえる", "WEBGL2": "うぇぶじーえるつー",
+    "THREE": "すりー", "CHROME": "くろーむ", "YOUTUBE": "ゆーちゅーぶ", "LIVE": "らいぶ",
+    "DIFF": "でぃふ", "DIFFS": "でぃふ", "IDEA": "あいでぃあ", "IDEAS": "あいでぃあ",
+    "REAL": "りある", "AUTO": "おーと", "SPLIT": "すぷりっと", "LOOP": "るーぷ",
+    "FUNCTION": "ふぁんくしょん", "BUG": "ばぐ", "GLITCH": "ぐりっち", "MEMORY": "めもり",
+    "STACK": "すたっく", "CACHE": "きゃっしゅ", "PROMISE": "ぷろみす", "RECURSION": "りかーしょん",
+    "QWEN4": "くえんふぉー", "QWEN3": "くえんすりー", "GEMMA": "じぇま", "GEMMA4": "じぇまふぉー",
+    "3D": "すりーでぃー", "2D": "つーでぃー", "4K": "よんけー", "8K": "はちけー",
+    "35B": "さんじゅうごびー", "30B": "さんじゅうびー", "27B": "にじゅうななびー",
+    "26B": "にじゅうろくびー", "150M": "ひゃくごじゅうえむ", "A3B": "えーすりーびー",
+    "OBS": "おーびーえす", "RAM": "らむ", "ROM": "ろむ", "USB": "ゆーえすびー",
+    "SNS": "えすえぬえす", "BGM": "びーじーえむ", "NG": "えぬじー", "SE": "えすいー",
+    "MV": "えむぶい", "API": "えーぴーあい", "HUD": "はっど", "KO": "けーおー",
+    "HP": "えいちぴー", "UI": "ゆーあい", "UX": "ゆーえっくす", "OS": "おーえす",
+    "HTTP": "えいちてぃーてぃーぴー", "JSON": "じぇいそん", "HTML": "えいちてぃーえむえる",
+    "CSS": "しーえすえす", "RTX": "あーるてぃーえっくす", "RTX4060": "あーるてぃーえっくすよんまるろくまる",
+    "RTX4090": "あーるてぃーえっくすよんまるきゅうまる", "GEFO": "じーふぉ", "GEFO4060": "じーふぉよんまるろくまる",
+    "TOK": "とーくん", "TPS": "てぃーぴーえす", "TTFT": "てぃーてぃーえふてぃー",
 }
+
+_LETTER_KANA = {
+    "A": "えー", "B": "びー", "C": "しー", "D": "でぃー", "E": "いー", "F": "えふ", "G": "じー",
+    "H": "えいち", "I": "あい", "J": "じぇー", "K": "けー", "L": "える", "M": "えむ", "N": "えぬ",
+    "O": "おー", "P": "ぴー", "Q": "きゅー", "R": "あーる", "S": "えす", "T": "てぃー", "U": "ゆー",
+    "V": "ぶい", "W": "だぶりゅー", "X": "えっくす", "Y": "わい", "Z": "ぜっと",
+}
+
+_CIRCLED_NUM_KANA = {
+    chr(0x2460 + i): k
+    for i, k in enumerate((
+        "いち", "に", "さん", "よん", "ご", "ろく", "なな", "はち", "きゅう", "じゅう",
+        "じゅういち", "じゅうに", "じゅうさん", "じゅうよん", "じゅうご",
+        "じゅうろく", "じゅうなな", "じゅうはち", "じゅうきゅう", "にじゅう",
+    ))
+}
+
+_NUM_UNIT_RE = re.compile(
+    r"([0-9０-９]+(?:[.,．][0-9０-９]+)?)\s*"
+    r"(tok/s|kHz|MHz|GHz|Hz|kW|mW|W|Ｗ|ms|fps|FPS|TB|GB|MB|KB|px|L|s|w)"
+    r"(?![A-Za-zＡ-Ｚａ-ｚ])"
+)
+_UNIT_KANA = {
+    "tok/s": "とーくんぱーびょう",
+    "khz": "きろへるつ", "mhz": "めがへるつ", "ghz": "ぎがへるつ", "hz": "へるつ",
+    "kw": "きろわっと", "mw": "みりわっと", "w_upper": "わっと", "w_lower": "わら",
+    "ms": "みりびょう", "fps": "ふれーむ", "tb": "てらばいと", "gb": "ぎがばいと",
+    "mb": "めがばいと", "kb": "きろばいと", "px": "ぴくせる", "l": "ぎょう", "s": "びょう",
+}
+_WIFI_RE = re.compile(r"(?i)(?<![A-Za-z])wi[-\u2010-\u2015]?fi(?![A-Za-z])")
+_SMALL_VOWEL_MAP = {
+    "ぁ": "あ", "ァ": "あ",
+    "ぃ": "い", "ィ": "い",
+    "ぅ": "う", "ゥ": "う",
+    "ぇ": "え", "ェ": "え",
+    "ぉ": "お", "ォ": "お",
+}
+_PURE_VOWEL_MAP = {
+    "あ": "あ", "ア": "あ",
+    "い": "い", "イ": "い",
+    "う": "う", "ウ": "う",
+    "え": "え", "エ": "え",
+    "お": "お", "オ": "お",
+}
+_PAUSE_CHARS = set("、,。.!！?？・…，　 \n\t\r")
+_FOLLOW_NO_COMMA = set("はがをにへでとやもかの、,。.!！?？・…，　 \n\t\r")
+
+
+def _spell_ascii_letters(letters: str) -> str:
+    return "".join(_LETTER_KANA.get(ch, "") for ch in letters.upper())
+
+
+def _is_summit_safe_char(ch: str) -> bool:
+    if ch in _PAUSE_CHARS or ch in ("ー", "%", "％", "℃", "々", "〆", "\\x00"):
+        return True
+    if "0" <= ch <= "9" or "０" <= ch <= "９":
+        return True
+    cp = ord(ch)
+    if 0x3041 <= cp <= 0x3094 or cp == 0x3094:  # ぁ..ゔ
+        return True
+    if 0x30A1 <= cp <= 0x30F4:  # ァ..ヴ (ヵ/ヶ handled explicitly above)
+        return True
+    return _is_cjk_ideograph(ch)
 
 
 def allow_latin_in(name: str) -> None:
@@ -81,28 +171,185 @@ def allow_latin_in(name: str) -> None:
 
 
 def tts_reading(text: str, name_kana: dict[str, str]) -> str:
-    """読み上げ用: 芸名をかなに、許可リストの英字をかなにする（数字はそのまま、M1 が読む）。
+    """読み上げ用: 芸名をかなに、英字・約物・記号を Summit MC / kuda が確実に読める形へ正規化する。
 
-    置き換えた語（芸名・許可英字）の直後の「は」「へ」は助詞なので「わ」「え」で渡す
-    （「ボケはMac」→「ボケはまっく」、「LLMは」→「えるえるえむわ」）。それ以外の「は」の判定は
-    Rust 側（kanji_kana::to_spoken_hiragana_tts）が元の文字種を見て行う。表示字幕は変えない。
+    置き換えた語（芸名・英字・閉じ括弧）の直後の「は」「へ」は助詞なので「わ」「え」で渡す
+    （「ボケはMac」→「ボケはまっく」、「LLMは」→「えるえるえむわ」、「「回転寿司」は」→「回転寿司わ」）。
+    それ以外の「は」の判定は Rust 側（kanji_kana::to_spoken_hiragana_tts）が元の文字種を見て行う。
+    表示字幕は変えない。
     """
     import unicodedata
 
+    if not text:
+        return ""
     mark = "\x00"  # 置き換えた語の終わり（助詞判定用、最後に必ず消す）
     out = text.replace(mark, "")
+
+    # 1. 丸数字 ①..⑳ → ひらがな（factcheck 側へ余計な数字を増やさず Summit でも落ちない）
+    for c_num, k_num in _CIRCLED_NUM_KANA.items():
+        if c_num in out:
+            out = out.replace(c_num, k_num + mark)
+
+    # 2. 小書き ヵ/ヶ/ゕ/ゖ: 助数詞（ヶ月/ヶ所/ヶ国/ヶ条）は正確な読みへ、地名等の単独 ヶ は「が」へ
+    for k_src, k_dst in (
+        ("ヶ月", "かげつ"), ("ヵ月", "かげつ"), ("ゕ月", "かげつ"), ("ゖ月", "かげつ"),
+        ("ヶ所", "かしょ"), ("ヵ所", "かしょ"), ("ヶ国", "かこく"), ("ヵ国", "かこく"),
+        ("ヶ条", "かじょう"), ("ヵ条", "かじょう"),
+    ):
+        if k_src in out:
+            out = out.replace(k_src, k_dst)
+    out = out.replace("ヵ", "か").replace("ヶ", "が").replace("ゕ", "か").replace("ゖ", "か")
+
+    # 3. ハイフン付き定番語（Wi-Fi 等）と 芸名置換
+    out = _WIFI_RE.sub("わいふぁい" + mark, out)
     for name, kana in sorted(name_kana.items(), key=lambda kv: -len(kv[0])):
         if name and kana:
             out = out.replace(name, kana + mark)
 
-    def rep(m):
-        w = unicodedata.normalize("NFKC", m.group(0)).upper()
-        r = LATIN_READING.get(w)
-        return m.group(0) if r is None else r + mark
+    # 4. 数値直後の単位（0.01W, 6.2ms, 60fps, 32GB, 180L 等）は数値部分を残して単位だけかな化
+    def _rep_unit(m: re.Match[str]) -> str:
+        num_part, u_raw = m.group(1), m.group(2)
+        if u_raw in ("W", "Ｗ"):
+            uk = _UNIT_KANA["w_upper"]
+        elif u_raw == "w":
+            uk = _UNIT_KANA["w_lower"]
+        else:
+            uk = _UNIT_KANA.get(u_raw.lower(), "")
+        return f"{num_part}{uk}{mark}" if uk else m.group(0)
 
-    out = re.sub(r"[A-Za-zＡ-Ｚａ-ｚ0-9０-９]+", lambda m: rep(m) if re.search(r"[A-Za-zＡ-Ｚａ-ｚ]", m.group(0)) else m.group(0), out)
-    out = out.replace(mark + "は", "わ").replace(mark + "へ", "え")
-    return out.replace(mark, "")
+    out = _NUM_UNIT_RE.sub(_rep_unit, out)
+
+    # 5. 数字範囲のハイフン/波ダッシュ（2〜12, 16-24）→ から
+    out = re.sub(r"(?<=[0-9０-９])\s*[〜～~\-－–—]\s*(?=[0-9０-９])", "から", out)
+
+    # 6. 残りの英数字混在トークン: 辞書一致 → 英字+数字分割 → アルファベット単文字読みフォールバック
+    def _rep_alnum(m: re.Match[str]) -> str:
+        tok = m.group(0)
+        if not re.search(r"[A-Za-zＡ-Ｚａ-ｚ]", tok):
+            return tok
+        w = unicodedata.normalize("NFKC", tok).upper()
+        r = LATIN_READING.get(w)
+        if r is not None:
+            return r + mark
+        # Split into pure-letter vs pure-digit runs so e.g. `R2` -> `あーる2`, `Ep12` -> `いーぴー12`
+        parts: list[str] = []
+        for sub in re.findall(r"[A-Za-z]+|[0-9]+", unicodedata.normalize("NFKC", tok)):
+            if sub.isdigit():
+                parts.append(sub)
+            else:
+                up = sub.upper()
+                parts.append(LATIN_READING.get(up) or _spell_ascii_letters(up))
+        return "".join(parts) + mark
+
+    out = re.sub(r"[A-Za-zＡ-Ｚａ-ｚ0-9０-９_]+", lambda m: _rep_alnum(m) if re.search(r"[A-Za-zＡ-Ｚａ-ｚ_]", m.group(0)) else m.group(0), out.replace("_", " "))
+
+    # 7. 引用符・括弧・記号の正規化（閉じ引用符直後の助詞「は」「へ」は mark で「わ」「え」を維持）
+    out = re.sub(r"[「『“‘\"'‹«〈《【〔［\[]+", "", out)
+    out = re.sub(r"[」』”’\"'›»〉》】〕］\]]+", mark, out)
+    # 丸括弧は補足説明なので読点区切りにしつつ、閉じ括弧直後の助詞「は」「へ」も mark で保護
+    out = re.sub(r"[（(]+", "、", out)
+
+    def _rep_close_paren(m: re.Match[str]) -> str:
+        end_idx = m.end()
+        nxt = out[end_idx] if end_idx < len(out) else ""
+        return mark if (not nxt or nxt in _FOLLOW_NO_COMMA) else (mark + "、")
+
+    out = re.sub(r"[）)]+", _rep_close_paren, out)
+
+    # 意味を持つ記号のかな化 & 区切り記号の読点化
+    for sym, sym_kana in (
+        ("+", "ぷらす"), ("＋", "ぷらす"),
+        ("&", "あんど"), ("＆", "あんど"),
+        ("@", "あっと"), ("＠", "あっと"),
+        ("#", "しゃーぷ"), ("＃", "しゃーぷ"),
+        ("×", "かける"),
+        ("=", "いこーる"), ("＝", "いこーる"),
+    ):
+        if sym in out:
+            out = out.replace(sym, sym_kana + mark)
+
+    out = re.sub(r"[：:；;／/—―–−\-→⇒←↔｜|]+", "、", out)
+
+    # 8. 波ダッシュ（〜 / ～ / ~）: 直前が母音を持つかな/漢字なら長音「ー」、それ以外は読点
+    buf: list[str] = []
+    for ch in out:
+        if ch in ("〜", "～", "~"):
+            prev_real = next((p for p in reversed(buf) if p != mark), "")
+            if (
+                prev_real
+                and prev_real not in _PAUSE_CHARS
+                and prev_real not in ("ん", "ン", "っ", "ッ", "ー")
+                and not ("0" <= prev_real <= "9" or "０" <= prev_real <= "９")
+            ):
+                buf.append("ー")
+            else:
+                buf.append("、")
+        else:
+            buf.append(ch)
+    out = "".join(buf)
+
+    # 9. 助詞「は」「へ」の確定 & mark 除去
+    out = out.replace(mark + "は", "わ").replace(mark + "へ", "え").replace(mark, "")
+
+    # 10. Summit 非対応の残存絵文字・装飾記号（※★♪等）を除去/読点化
+    cleaned_chars: list[str] = []
+    for ch in out:
+        if _is_summit_safe_char(ch):
+            cleaned_chars.append(ch)
+        else:
+            if cleaned_chars and cleaned_chars[-1] not in _PAUSE_CHARS:
+                cleaned_chars.append("、")
+    out = "".join(cleaned_chars)
+
+    # 11. 単独小書き母音（あぁ→あー、おぉ→おー、行頭ぁ→あ 等）と孤立長音「ー」（んー、っー、3ー、先頭ー）の安全化
+    norm_chars: list[str] = []
+    for ch in out:
+        if ch in _SMALL_VOWEL_MAP:
+            base_v = _SMALL_VOWEL_MAP[ch]
+            prev = norm_chars[-1] if norm_chars else ""
+            # summit_kana allows small vowels after consonant kana or `うぃ/うぇ/うぉ`
+            if prev in ("う", "ウ") and base_v in ("い", "え", "お"):
+                norm_chars.append(ch)
+            elif (
+                not prev
+                or prev in _PAUSE_CHARS
+                or prev in _PURE_VOWEL_MAP
+                or prev in _SMALL_VOWEL_MAP
+                or prev in ("ん", "ン", "っ", "ッ", "ー", "ゃ", "ゅ", "ょ", "ャ", "ュ", "ョ")
+                or ("0" <= prev <= "9" or "０" <= prev <= "９")
+            ):
+                if _PURE_VOWEL_MAP.get(prev) == base_v:
+                    norm_chars.append("ー")
+                else:
+                    norm_chars.append(base_v)
+            else:
+                norm_chars.append(ch)
+        elif ch in ("ゃ", "ゅ", "ょ", "ャ", "ュ", "ョ"):
+            prev = norm_chars[-1] if norm_chars else ""
+            if not prev or prev in _PAUSE_CHARS or prev in ("ん", "ン", "っ", "ッ", "ー") or ("0" <= prev <= "9" or "０" <= prev <= "９"):
+                norm_chars.append({"ゃ": "や", "ゅ": "ゆ", "ょ": "よ", "ャ": "や", "ュ": "ゆ", "ョ": "よ"}[ch])
+            else:
+                norm_chars.append(ch)
+        elif ch == "ー":
+            prev = norm_chars[-1] if norm_chars else ""
+            if (
+                not prev
+                or prev in _PAUSE_CHARS
+                or prev in ("ん", "ン", "っ", "ッ", "ー")
+                or ("0" <= prev <= "9" or "０" <= prev <= "９")
+            ):
+                continue
+            norm_chars.append(ch)
+        else:
+            norm_chars.append(ch)
+    out = "".join(norm_chars)
+
+    # 先頭・連続読点の軽い整頓（元の句読点は維持）
+    out = re.sub(r"、{2,}", "、", out)
+    out = re.sub(r"^、+", "", out)
+    out = re.sub(r"、+(?=[。！？!?])", "", out)
+    out = re.sub(r"、+$", "", out)
+    return out
 
 
 _HANGUL = re.compile(r"[\uac00-\ud7af\u1100-\u11ff]")

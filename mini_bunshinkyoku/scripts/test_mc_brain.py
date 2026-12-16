@@ -260,6 +260,41 @@ class TestMcBrain(unittest.TestCase):
         self.assertIsNotNone(out2)
         self.assertIn("neon trail behind dashes", seen[1])
 
+    def test_blocks_unverified_numeric_claims_while_allowing_idioms_and_tech_names(self):
+        # Idioms & tech model names must NOT be blocked
+        for ok_line in (
+            "M6のQwen4とGemmaが一気に火花を散らして万全の仕上がりやで！",
+            "ワシら二人の3DビジュアルとWebGL2のシェーダーが一番冴えとるわ。",
+            "十分すぎる手応えで、ステージの空気まで一変しましたね…",
+        ):
+            self.assertFalse(mb.has_unverified_numeric_claim(ok_line), ok_line)
+
+        # Raw unverified numbers / counts / wattages / unfilled slots MUST be blocked before air
+        for bad_line in (
+            "裏で180行も書き足して60フレーム張り付いとるで！",
+            "待機電力0.01Wで3回連続クリアとは恐れ入るわ。",
+            "もう二十回もやり直しとるやんか。",
+            "現在の負荷は{電力}やで。",
+        ):
+            self.assertTrue(mb.has_unverified_numeric_claim(bad_line), bad_line)
+
+        # McBrain._ask returns None on numeric fabrication, while bilingual still returns clean English LIVE DIFFS
+        brain = mb.McBrain(
+            "http://127.0.0.1:8081/v1",
+            "qwen4-35b",
+            min_gap_s=0.0,
+            requester=lambda u, p, t: ("JA: 180行のコード追加で60fps達成や！\nEN: Added dynamic water caustics", {"gen_ms": 310}),
+        )
+        ja, en = brain.narrate_code_change_bilingual(
+            title_ja="リアル追求",
+            layer="visual",
+            added_lines=["ctx.drawImage(STATE.visual.bg, 0, 0);"],
+            force=True,
+        )
+        self.assertIsNone(ja)
+        self.assertEqual(brain.last_meta.get("err"), "numeric_claim_blocked")
+        self.assertEqual(en, "Added dynamic water caustics")
+
 
 if __name__ == "__main__":
     unittest.main()

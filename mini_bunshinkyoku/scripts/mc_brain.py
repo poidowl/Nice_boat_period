@@ -31,7 +31,8 @@ MC_SYSTEM_BASE = (
     "絶対ルール:\n"
     "- 自然な関西弁の日本語だけで1文（55文字以内）。定型文は使わず毎回自分の言葉で話す。\n"
     "- IPアドレス・URL・ファイルパス・キー・トークン・変数名・関数名・絵文字は絶対禁止。\n"
-    "- コード更新のときは、プログラム用語をそのまま読まず、画面上の動きや見た目がどう進化したかに噛み砕いて伝える。"
+    "- コード更新のときは、プログラム用語をそのまま読まず、画面上の動きや見た目がどう進化したかに噛み砕いて伝える。\n"
+    "- 裏側データの具体的な数値（行数・秒数・ワット数・回数・フレーム数など）はそのまま言わず、勢いや変化の感触に噛み砕いて伝える。"
 )
 
 _PREFIX_RE = re.compile(r"^(?:司会|ぬくみ|MC|ホスト)\s*[：:]\s*")
@@ -111,8 +112,67 @@ _TECH_KANA: tuple[tuple[re.Pattern[str], str], ...] = tuple(
         ("cache", "キャッシュ"),
         ("frame", "フレーム"),
         ("pixel", "ピクセル"),
+        ("visuals", "ビジュアル"),
+        ("visual", "ビジュアル"),
+        ("logic", "ロジック"),
+        ("layers", "レイヤー"),
+        ("layer", "レイヤー"),
+        ("stage", "ステージ"),
+        ("engine", "エンジン"),
+        ("arena", "アリーナ"),
+        ("state", "ステート"),
+        ("webgl2", "ウェブジーエル"),
+        ("webgl", "ウェブジーエル"),
+        ("glsl", "シェーダー"),
+        ("gemma", "ジェマ"),
+        ("fps", "フレームレート"),
     )
 )
+
+# factcheck.rs (`contains_claim_number`) と同一基準の非数値技術名・慣用句リスト。
+# 司会 LLM (`kind="llm"`) が未検証の生数値を口走って放送上で『LLMあるある、数値の捏造です』が
+# 誤貼付されるのを未然に防ぎ、None を返して検証済みテンプレ司会 (`kind="mc"`) へクリーンに委ねる。
+_NON_NUMERIC_TECH_TERMS = (
+    "Gefo4060", "RTX4060", "RTX4090", "WebGL2", "Q4_K_XL", "Q3_K_XL",
+    "Qwen4", "Qwen3", "35B", "30B", "A3B", "4060",
+    "M1", "M2", "M3", "M4", "M5", "M6", "3D", "2D", "4K", "8K",
+)
+_NON_NUMERIC_IDIOMS = (
+    "統一", "兆候", "前兆", "七味唐辛子", "七味", "三味線", "八百長", "四苦八苦",
+    "千鳥足", "千載一遇", "十人十色", "十中八九", "百発百中", "百も承知", "一期一会",
+    "一石二鳥", "ワシら二人", "万が一", "万歳", "万全", "万能", "万年", "十二分", "十分",
+    "一番", "一緒", "一人", "一言", "一つ", "一旦", "一瞬", "一杯", "一気", "一生",
+    "一応", "一歩", "一発", "一息", "一晩", "一筋", "一面", "一変", "一斉", "一択",
+    "一途", "一流", "一般", "一環", "一礼", "一蹴", "一掃", "一新", "一転", "一線",
+    "一目", "一直線", "一休み", "一段落", "一安心", "二の次", "二言目", "三言目", "一丁目",
+)
+_KANJI_NUMS = set("零〇一二三四五六七八九十百千万億兆")
+_UNIT_STARTS = set("秒分時日週月年回度人円割個本枚件台倍点歳匹杯%％ワパキメギデ")
+
+
+def has_unverified_numeric_claim(text: str) -> bool:
+    """Rust `factcheck::contains_claim_number` と同じ判定で未検証の数値主張や未展開スロットを検出する。"""
+    s = str(text or "").strip()
+    if not s:
+        return False
+    if any(c in s for c in "{}｛｝") or "〇〇" in s or "◯◯" in s:
+        return True
+    for term in _NON_NUMERIC_TECH_TERMS:
+        s = re.sub(rf"(?<![A-Za-z0-9]){re.escape(term)}(?![A-Za-z0-9])", "◇", s, flags=re.I)
+    if re.search(r"[0-9０-９]", s) or "ゼロ" in s:
+        return True
+    for idiom in _NON_NUMERIC_IDIOMS:
+        if idiom in s:
+            s = s.replace(idiom, "◇")
+    n = len(s)
+    for i, ch in enumerate(s):
+        if ch not in _KANJI_NUMS:
+            continue
+        if ch in "零〇百千億兆":
+            return True
+        if i + 1 < n and (s[i + 1] in _KANJI_NUMS or s[i + 1] in _UNIT_STARTS):
+            return True
+    return False
 
 
 MC_SYSTEM_EN = (
@@ -122,7 +182,8 @@ MC_SYSTEM_EN = (
     "Voice: low, unhurried, elegant; say less than you know, leave a pause; at most one exclamation mark; now and then a dry, teasing sting.\n"
     "Rules:\n"
     "- Plain English only, 1 sentence, no boilerplate, no markdown, no quotes, no emojis, no speaker label.\n"
-    "- NEVER mention IP addresses, URLs, file paths, keys, tokens, or raw code variable names."
+    "- NEVER mention IP addresses, URLs, file paths, keys, tokens, or raw code variable names.\n"
+    "- NEVER cite raw numbers, line counts, frame rates, wattages, or seconds; describe the shift qualitatively."
 )
 
 
@@ -440,6 +501,9 @@ class McBrain:
         if not cleaned:
             self.last_meta = {"mode": mode, "ok": False, "err": "empty_or_invalid", **meta}
             return None
+        if has_unverified_numeric_claim(cleaned):
+            self.last_meta = {"mode": mode, "ok": False, "err": "numeric_claim_blocked", **meta}
+            return None
         self._last_spoke = time.monotonic()
         self.last_meta = {"mode": mode, "ok": True, **meta}
         return cleaned
@@ -559,6 +623,9 @@ class McBrain:
             if not ja_clean:
                 self.last_meta = {"mode": "narrate_code_change", "ok": False, "err": "empty_or_invalid", **meta}
                 return None, en_clean
+            if has_unverified_numeric_claim(ja_clean):
+                self.last_meta = {"mode": "narrate_code_change", "ok": False, "err": "numeric_claim_blocked", **meta}
+                return None, en_clean
             self._last_spoke = time.monotonic()
             self.last_meta = {"mode": "narrate_code_change", "ok": True, **meta}
             return ja_clean, en_clean
@@ -590,6 +657,9 @@ class McBrain:
         en_clean = en_cand if (en_cand and not _is_raw_code_stat(en_cand)) else fb_en
         if not ja_clean:
             self.last_meta = {"mode": "narrate_code_change", "ok": False, "err": "empty_or_invalid", **meta}
+            return None, en_clean
+        if has_unverified_numeric_claim(ja_clean):
+            self.last_meta = {"mode": "narrate_code_change", "ok": False, "err": "numeric_claim_blocked", **meta}
             return None, en_clean
         self._last_spoke = time.monotonic()
         self.last_meta = {"mode": "narrate_code_change", "ok": True, **meta}
@@ -708,7 +778,7 @@ class McBrain:
             user = (
                 "Your job: HOST this live AI comedy & live-coding broadcast naturally in ONE composed, quietly alluring English sentence (under 20 words).\n"
                 "Do NOT recite boilerplate. Pick the most interesting behind-the-scenes detail viewers cannot see on screen.\n"
-                "NEVER output IP addresses, URLs, file paths, keys, tokens, or raw variable names.\n"
+                "NEVER output IP addresses, URLs, file paths, keys, tokens, raw variable names, or raw numbers/counts.\n"
                 f"Moment / cue: {safe_event or 'live check-in'}\n"
                 f"Live backstage telemetry:\n{safe_state}\n"
                 "Host line (1 short sentence):"
@@ -718,7 +788,7 @@ class McBrain:
                 "お前の仕事は、この24時間AI漫才＆ライブコーディング配信の司会（ぬくみ）や。\n"
                 "定型文は絶対使うな。下の「いまの裏側データ（画面に出てない情報含む）」から一番おもろいポイントを1つ拾って、\n"
                 "視聴者向けに自然な関西弁1文（55文字以内）で生実況・司会をしろ。\n"
-                "IPアドレス・URL・ファイルパス・キー・秘密情報・変数名は絶対に出すな。\n"
+                "IPアドレス・URL・ファイルパス・キー・秘密情報・変数名・具体的な数値（秒数や行数やワット数や回数）は絶対に出すな。\n"
                 f"いまのタイミング: {safe_event or 'ライブ進行中'}\n"
                 f"裏側データ:\n{safe_state}\n"
                 "司会の一言:"
