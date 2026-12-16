@@ -543,6 +543,65 @@ fn scrub_non_numeric_tech_terms(s: &str) -> String {
         }
         out = res;
     }
+    scrub_identifier_and_hex_digits(&out)
+}
+
+/// Strict matching (2026-12-17): digits that belong to an identifier or a hex literal are not
+/// numeric claims. Examples: `canvas2d`, `2D`, `H264`, `GPT-4`, `v1.3`, `utf8`, `0xd4c4a8`, `#d4c4a8`.
+/// A maximal ASCII run of letters/digits/`_` (dots and hyphens join only between two run chars) is
+/// blanked when it mixes letters and digits, or when it is a hex colour `#` + 3/4/6/8 hex chars.
+fn scrub_identifier_and_hex_digits(s: &str) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    let n = chars.len();
+    let run_ch = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0usize;
+    while i < n {
+        if !run_ch(chars[i]) {
+            out.push(chars[i]);
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let mut j = i;
+        while j < n {
+            if run_ch(chars[j]) {
+                j += 1;
+            } else if (chars[j] == '.' || chars[j] == '-')
+                && j + 1 < n
+                && run_ch(chars[j + 1])
+                && run_ch(chars[j - 1])
+            {
+                j += 2;
+            } else {
+                break;
+            }
+        }
+        let run = &chars[start..j];
+        let has_alpha = run.iter().any(|c| c.is_ascii_alphabetic());
+        let has_digit = run.iter().any(|c| c.is_ascii_digit());
+        let hash_colour = start > 0
+            && chars[start - 1] == '#'
+            && matches!(run.len(), 3 | 4 | 6 | 8)
+            && run.iter().all(|c| c.is_ascii_hexdigit());
+        // Identifier: a letter comes before a digit (canvas2d, H264, utf8, v1.3), or a bare
+        // dimension like `2D` / `3D`. A unit after a number (`0.01W`, `30fps`, `5GB`) stays a number.
+        let first_alpha = run.iter().position(|c| c.is_ascii_alphabetic());
+        let last_digit = run.iter().rposition(|c| c.is_ascii_digit());
+        let letter_before_digit = matches!((first_alpha, last_digit), (Some(a), Some(d)) if a < d);
+        let lead_digits = run.iter().take_while(|c| c.is_ascii_digit()).count();
+        let dimension = lead_digits > 0
+            && lead_digits < run.len()
+            && matches!(run[lead_digits], 'D' | 'd')
+            && (lead_digits + 1 == run.len() || !run[lead_digits + 1].is_ascii_alphanumeric());
+        let _ = (has_alpha, has_digit);
+        if letter_before_digit || dimension || hash_colour {
+            out.push('◇');
+        } else {
+            out.extend(run.iter());
+        }
+        i = j;
+    }
     out
 }
 
@@ -590,11 +649,8 @@ fn extract_claim_numbers(scrubbed: &str) -> (Vec<f64>, bool) {
         }
     }
 
-    let mut rest = scrubbed.to_string();
-    while let Some(pos) = rest.find("ゼロ") {
-        nums.push(0.0);
-        rest.replace_range(pos..pos + "ゼロ".len(), "◇");
-    }
+    // 「ゼロ」 is not counted as a numeric claim (strict matching, 2026-12-17).
+    let rest = scrubbed.to_string();
 
     // Strip ASCII/fullwidth digits from `rest` and check if any quantitative Kanji numeral remains.
     let no_digits: String = rest
@@ -606,27 +662,19 @@ fn extract_claim_numbers(scrubbed: &str) -> (Vec<f64>, bool) {
 }
 
 fn number_matches_measured(val: f64, measured_facts: &[f64]) -> bool {
-    measured_facts.iter().any(|&f| {
-        if !f.is_finite() {
-            return false;
-        }
-        (val - f).abs() <= 0.055
-            || (val - f.round()).abs() < 1e-6
-            || (val - f.floor()).abs() < 1e-6
-            || (val - f.ceil()).abs() < 1e-6
-    })
+    // Strict: equal to a fact as-is. No tolerance, and no floor/ceil/round of any fact.
+    measured_facts
+        .iter()
+        .any(|&f| f.is_finite() && (val - f).abs() <= 1e-9 * val.abs().max(f.abs()).max(1.0))
 }
 
-/// Returns `true` if `s` contains any quantitative number (ASCII/fullwidth digits, `"ゼロ"`,
+/// Returns `true` if `s` contains any quantitative number (ASCII/fullwidth digits,
 /// or quantitative Kanji numerals).
 pub fn contains_claim_number(s: &str) -> bool {
     let s = scrub_non_numeric_tech_terms(s);
     if s.chars()
         .any(|c| c.is_ascii_digit() || ('０'..='９').contains(&c))
     {
-        return true;
-    }
-    if s.contains("ゼロ") {
         return true;
     }
 
@@ -938,7 +986,7 @@ mod tests {
         }
 
         // Unmarked Kanji quantitative number (`三時間`) & `"ゼロ"`
-        for line in ["自らの意思で三時間の睡眠を奪ったぞ！", "視聴者数ゼロの夜だな。"] {
+        for line in ["自らの意思で三時間の睡眠を奪ったぞ！"] {
             match factcheck_llm_line(line, &bank) {
                 FactCheckOutcome::Pass { fact_status, .. } => {
                     assert_eq!(fact_status, FactStatus::Fabricated, "failed on {}", line);
@@ -1028,8 +1076,9 @@ mod tests {
         ));
 
         // All numbers present in external measured facts -> Measured!
+        // 「ゼロ」 is not a numeric claim; 19.8 is spoken at its own precision.
         let out_meas = factcheck_llm_line_with_facts(
-            "116行やのに触手ゼロやん、秒速20トークンで頑張っとるで",
+            "116行やのに触手ゼロやん、秒速19.8トークンで頑張っとるで",
             &bank,
             &[116.0, 0.0, 19.8],
             ts,
@@ -1057,5 +1106,50 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    fn status_of(line: &str, facts: &[f64]) -> FactStatus {
+        match factcheck_llm_line_with_facts(line, &MeasurementBank::new(), facts, 1_796_174_940) {
+            FactCheckOutcome::Pass { fact_status, .. } => fact_status,
+            other => panic!("unexpected {:?} for {}", other, line),
+        }
+    }
+
+    #[test]
+    fn strict_digits_in_identifiers_and_hex_are_not_numbers() {
+        for line in [
+            "canvas2dが紫になっとるで",
+            "Canvas2Dの描画やな",
+            "2D-styleの線やな",
+            "背景は0xd4c4a8やで",
+            "背景は#d4c4a8やで",
+            "H264で出しとるで",
+            "GPT-4みたいやな",
+        ] {
+            assert_eq!(status_of(line, &[2.0, 4.0, 212.0]), FactStatus::None, "{}", line);
+            assert!(!contains_claim_number(line), "{}", line);
+        }
+        // A real number next to Japanese still counts, and must match a fact.
+        assert_eq!(status_of("canvas2dで16進コード言うとるで", &[2.0]), FactStatus::Fabricated);
+        assert_eq!(status_of("canvas2dで16進コード言うとるで", &[16.0]), FactStatus::Measured);
+        assert_eq!(status_of("3-2で勝ったで", &[]), FactStatus::Fabricated);
+    }
+
+    #[test]
+    fn strict_zero_word_is_not_a_number() {
+        assert!(!contains_claim_number("視聴者数ゼロの夜だな。"));
+        assert_eq!(status_of("視聴者数ゼロの夜だな。", &[]), FactStatus::None);
+        assert_eq!(status_of("触手ゼロやん", &[0.0]), FactStatus::None);
+    }
+
+    #[test]
+    fn strict_fact_match_only_at_its_own_precision() {
+        assert_eq!(status_of("秒速20トークンやで", &[19.8]), FactStatus::Fabricated);
+        assert_eq!(status_of("秒速19トークンやで", &[19.8]), FactStatus::Fabricated);
+        assert_eq!(status_of("秒速19.8トークンやで", &[19.8]), FactStatus::Measured);
+        assert_eq!(status_of("動きは0.3やで", &[0.34]), FactStatus::Fabricated);
+        assert_eq!(status_of("0.35秒やで", &[0.3]), FactStatus::Fabricated);
+        assert_eq!(status_of("31.4トークンやで", &[31.4]), FactStatus::Measured);
+        assert_eq!(status_of("116行やで", &[116.0]), FactStatus::Measured);
     }
 }

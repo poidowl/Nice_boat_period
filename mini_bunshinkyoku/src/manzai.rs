@@ -487,6 +487,10 @@ pub struct ManzaiGate {
     mc_off_file: PathBuf,
     voice_off_file: PathBuf,
     speed_file: PathBuf,
+    /// Timing log (2026-12-17): `<work>/manzai_sender_timing.jsonl`. Observation only.
+    timing: PathBuf,
+    /// seq -> pickup time (ms) for lines taken but not yet queued/dropped.
+    timing_picked: std::collections::HashMap<u64, u64>,
     env_on: bool,
     env_mc_on: bool,
     env_voice_on: bool,
@@ -502,6 +506,8 @@ impl ManzaiGate {
     pub fn new(work_dir: &Path) -> Self {
         Self {
             spool: work_dir.join("manzai_spool"),
+            timing: work_dir.join("manzai_sender_timing.jsonl"),
+            timing_picked: std::collections::HashMap::new(),
             ack: work_dir.join("manzai_ack.jsonl"),
             off_file: work_dir.join("manzai.off"),
             mc_off_file: work_dir.join("manzai_mc.off"),
@@ -612,7 +618,49 @@ impl ManzaiGate {
                 _ => {}
             }
             self.last_line = Some(now);
+            let t = now_ms();
+            if line.seq > 0 {
+                self.timing_picked.insert(line.seq, t);
+                if self.timing_picked.len() > 256 {
+                    let cutoff = t.saturating_sub(600_000);
+                    self.timing_picked.retain(|_, &mut v| v >= cutoff);
+                }
+            }
+            self.timing_write(line.seq, "picked", t);
             return Some(line);
+        }
+    }
+
+    /// Append one timing event. Never affects air behaviour (errors ignored).
+    fn timing_write(&self, seq: u64, ev: &str, ts_ms: u64) {
+        if let Ok(meta) = fs::metadata(&self.timing) {
+            if meta.len() > 8 * 1024 * 1024 {
+                let _ = fs::rename(&self.timing, self.timing.with_extension("jsonl.1"));
+            }
+        }
+        let picked = self.timing_picked.get(&seq).copied().unwrap_or(0);
+        let since = if picked > 0 && ts_ms >= picked { ts_ms - picked } else { 0 };
+        let line = format!(
+            "{{\"seq\":{},\"ev\":\"{}\",\"ts_ms\":{},\"since_picked_ms\":{},\"spool_written_ms\":{}}}\n",
+            seq,
+            ev,
+            ts_ms,
+            since,
+            seq / 10
+        );
+        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&self.timing) {
+            let _ = f.write_all(line.as_bytes());
+        }
+    }
+
+    /// Timing event for a taken manzai line (`synth_start`, `synth_end`, `queued`, `dropped`).
+    pub fn timing(&mut self, seq: u64, ev: &str) {
+        if seq == 0 {
+            return;
+        }
+        self.timing_write(seq, ev, now_ms());
+        if ev == "queued" || ev == "dropped" {
+            self.timing_picked.remove(&seq);
         }
     }
 

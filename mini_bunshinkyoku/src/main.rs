@@ -3025,6 +3025,7 @@ fn main() {
                             eprintln!("[fuse] dropped line: {}", reason);
                             if meta.manzai_seq > 0 {
                                 manzai_gate.ack(meta.manzai_seq, "dropped", &reason, 0, 0);
+                                manzai_gate.timing(meta.manzai_seq, "dropped");
                             }
                         }
                         GateOutcome::TriggerNiceBoat { reason } => {
@@ -3103,7 +3104,10 @@ fn main() {
                                     .unwrap_or_default(),
                                 _ => String::new(),
                             };
-                            match synth_utterance(
+                            if meta.manzai_seq > 0 {
+                                manzai_gate.timing(meta.manzai_seq, "synth_start");
+                            }
+                            let synth_result = synth_utterance(
                                 air_id,
                                 &cfg.scripts_dir,
                                 &cfg.work_dir,
@@ -3126,7 +3130,11 @@ fn main() {
                                 &meta.manzai_model,
                                 astra_spot::enabled(src_tag, meta.line_no, state),
                                 meta.manzai_seq > 0,
-                            ) {
+                            );
+                            if meta.manzai_seq > 0 {
+                                manzai_gate.timing(meta.manzai_seq, "synth_end");
+                            }
+                            match synth_result {
                                 Ok(mut utt) => {
                                     if state != AirState::NiceBoat && !meta.manzai_sfx_cue.is_empty() {
                                         mix_sfx_cue(&mut utt.samples, SAMPLE_RATE, &meta.manzai_sfx_cue);
@@ -3134,6 +3142,9 @@ fn main() {
                                     utt.script_id = meta.script_id.clone();
                                     if meta.manzai_seq > 0 {
                                         manzai_gate.ack(meta.manzai_seq, "queued", "", 0, 0);
+                                    }
+                                    if meta.manzai_seq > 0 {
+                                        manzai_gate.timing(meta.manzai_seq, "queued");
                                     }
                                     {
                                         let mut fb = feedback.lock().unwrap();
@@ -3231,6 +3242,7 @@ fn main() {
                                             0,
                                             0,
                                         );
+                                        manzai_gate.timing(meta.manzai_seq, "dropped");
                                     }
                                 }
                             }
