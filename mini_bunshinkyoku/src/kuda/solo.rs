@@ -300,6 +300,7 @@ fn score(text: &str, seat: Seat, speed: f64) -> Option<Score> {
         let after_n = i > 0 && units[i - 1].kind == N;
         let devoiced = !was_devoiced
             && !after_n
+            && !next_is_q
             && matches!(v, Some(I | U))
             && matches!(m.c, C::S | C::Sh | C::H | C::F)
             && next.is_some_and(|n| n.kind == Cv && unvoiced(n.c));
@@ -410,37 +411,46 @@ fn score(text: &str, seat: Seat, speed: f64) -> Option<Score> {
             let nc0 = dur(raw_c);
             let nv0 = dur(scaled_nv);
             let tot = nc0 + nv0;
-            let min_c = match m.c {
-                C::Ch | C::Ts => 4,
-                C::S | C::Sh | C::M | C::N => 3,
-                C::K | C::T | C::P | C::H | C::F | C::J | C::Z => 2,
-                _ => 1,
-            };
-            if !devoiced && speed > 1.04 {
-                let fast_p = ((speed - 1.02) / 0.30).clamp(0.0, 1.0);
-                let opt_c = match m.c {
-                    C::Ch | C::Ts => (7.4 - 2.4 * fast_p).round() as usize,
-                    C::S | C::Sh => (6.8 - 2.4 * fast_p).round() as usize,
-                    C::J | C::Z => (5.8 - 2.2 * fast_p).round() as usize,
-                    C::K | C::T | C::P | C::H | C::F => (5.0 - 1.8 * fast_p).round() as usize,
-                    C::M | C::N => (4.6 - 1.0 * fast_p).round() as usize,
-                    C::B | C::D | C::G => (4.0 - 1.5 * fast_p).round() as usize,
-                    _ => 2,
-                }
-                .max(min_c);
-                if nc0 > opt_c {
-                    (opt_c, tot - opt_c)
+            if !devoiced && after_q && m.c == C::P {
+                let c_use = nc0.min(2).max(1);
+                (c_use, tot.saturating_sub(c_use).max(3))
+            } else if !devoiced && m.c == C::P {
+                let p_cap = if speed > 1.12 { 3 } else { 4 };
+                let c_use = nc0.min(p_cap).max(2);
+                (c_use, tot.saturating_sub(c_use).max(3))
+            } else {
+                let min_c = match m.c {
+                    C::Ch | C::Ts => 4,
+                    C::S | C::Sh | C::M | C::N => 3,
+                    C::K | C::T | C::P | C::H | C::F | C::J | C::Z => 2,
+                    _ => 1,
+                };
+                if !devoiced && speed > 1.04 {
+                    let fast_p = ((speed - 1.02) / 0.30).clamp(0.0, 1.0);
+                    let opt_c = match m.c {
+                        C::Ch | C::Ts => (7.6 - 2.4 * fast_p).round() as usize,
+                        C::S | C::Sh => (6.8 - 2.4 * fast_p).round() as usize,
+                        C::J | C::Z => (5.8 - 2.2 * fast_p).round() as usize,
+                        C::K | C::T | C::P | C::H | C::F => (5.0 - 1.8 * fast_p).round() as usize,
+                        C::M | C::N => (4.8 - 0.8 * fast_p).round() as usize,
+                        C::B | C::D | C::G => (4.0 - 1.5 * fast_p).round() as usize,
+                        _ => 2,
+                    }
+                    .max(min_c);
+                    if nc0 > opt_c {
+                        (opt_c, tot - opt_c)
+                    } else if nc0 < min_c && nv0 > 3 {
+                        let shift = (min_c - nc0).min(nv0 - 3);
+                        (nc0 + shift, tot - (nc0 + shift))
+                    } else {
+                        (nc0, nv0)
+                    }
                 } else if nc0 < min_c && nv0 > 3 {
                     let shift = (min_c - nc0).min(nv0 - 3);
                     (nc0 + shift, tot - (nc0 + shift))
                 } else {
                     (nc0, nv0)
                 }
-            } else if nc0 < min_c && nv0 > 3 {
-                let shift = (min_c - nc0).min(nv0 - 3);
-                (nc0 + shift, tot - (nc0 + shift))
-            } else {
-                (nc0, nv0)
             }
         };
         let start = sc.f0_fr.len();
@@ -515,7 +525,7 @@ fn score(text: &str, seat: Seat, speed: f64) -> Option<Score> {
             let (voice, fric, burst) = if j < nc {
                 let phase = (j as f64 + 0.5) / nc as f64;
                 let voiced = match m.c {
-                    C::M | C::N => 0.99,
+                    C::M | C::N => 0.98,
                     C::Y | C::W => 0.96,
                     C::R => 0.86,
                     C::B | C::D | C::G => 0.72,
@@ -527,7 +537,7 @@ fn score(text: &str, seat: Seat, speed: f64) -> Option<Score> {
                 let hiss_env = if is_aff {
                     let open_ph = if pre_closed { 0.08 } else if m.c == C::Ts { 0.42 } else { 0.32 };
                     if phase >= open_ph {
-                        let u_af = ((phase - open_ph) / (1.0 - open_ph)).clamp(0.0, 1.0);
+                        let u_af = ((phase - open_ph) / (1.0 - open_ph).max(0.1)).clamp(0.0, 1.0);
                         0.90 * (PI * u_af).sin().max(0.24)
                     } else {
                         0.0
@@ -541,14 +551,15 @@ fn score(text: &str, seat: Seat, speed: f64) -> Option<Score> {
                     };
                     h0 * (PI * phase).sin()
                 };
-                let burst_amp = if after_q { 0.60 } else { 0.47 };
+                let burst_amp = if after_q { 0.60 } else { 0.48 };
                 let burst = if is_aff {
                     let rel_ph = if pre_closed { 0.16 } else if m.c == C::Ts { 0.45 } else { 0.35 };
                     let rel_center = (rel_ph * nc as f64).clamp(0.5, (nc as f64 - 0.5).max(0.5));
-                    burst_amp * (-0.5 * (((j as f64 + 0.5) - rel_center) / 0.62).powi(2)).exp()
+                    burst_amp * (-0.5 * (((j as f64 + 0.5) - rel_center) / 0.58).powi(2)).exp()
                 } else if matches!(m.c, C::P | C::K | C::T | C::B | C::D | C::G) {
-                    let rel_off = (1.6f64).min(0.42 * nc as f64 + 0.15);
-                    burst_amp * (-0.5 * ((nc as f64 - j as f64 - rel_off) / 0.65).powi(2)).exp()
+                    // Crisp 1-frame release burst right at `j == nc - 1` (TTS-LABO `切符 != ヒップ` rule!)
+                    let rel_off = 0.75;
+                    burst_amp * (-0.5 * ((nc as f64 - j as f64 - rel_off) / 0.48).powi(2)).exp()
                 } else {
                     0.
                 };
@@ -924,7 +935,7 @@ fn apply_hayakuchi_eq(samples: &mut [f32], seat: Seat, speed: f64) {
             run_biquad(samples, b0, b1, b2, a1, a2);
             let (b0, b1, b2, a1, a2) = peaking(2180.0, 0.84, 2.2 + 1.2 * fast_p);
             run_biquad(samples, b0, b1, b2, a1, a2);
-            let (b0, b1, b2, a1, a2) = high_shelf(5280.0, 0.75, -5.8);
+            let (b0, b1, b2, a1, a2) = high_shelf(5220.0, 0.75, -6.4);
             run_biquad(samples, b0, b1, b2, a1, a2);
         }
         Seat::Mac => {
@@ -932,7 +943,7 @@ fn apply_hayakuchi_eq(samples: &mut [f32], seat: Seat, speed: f64) {
             run_biquad(samples, b0, b1, b2, a1, a2);
             let (b0, b1, b2, a1, a2) = peaking(2320.0, 0.84, 2.0 + 1.1 * fast_p);
             run_biquad(samples, b0, b1, b2, a1, a2);
-            let (b0, b1, b2, a1, a2) = high_shelf(5200.0, 0.75, -6.2);
+            let (b0, b1, b2, a1, a2) = high_shelf(5180.0, 0.75, -6.4);
             run_biquad(samples, b0, b1, b2, a1, a2);
         }
     }
@@ -2005,15 +2016,25 @@ fn wtw(sc: &Score, rows: &mut [Frame], spread: f64, amount: f64) {
             let t = (frac * 3. - 0.5).clamp(0., 2.);
             let j = (t as usize).min(1);
             let blend = t - j as f64;
+            let has_j_glide = e.pal && v != I && !matches!(e.c, C::Ch | C::Sh | C::J);
+            let pal_glide = if has_j_glide {
+                let pu = (frac / 0.42).clamp(0., 1.);
+                1.0 - pu * pu * (3.0 - 2.0 * pu)
+            } else {
+                0.0
+            };
+            let pal_table = &VOWELS[I.index()];
             let target: [f64; 18] = std::array::from_fn(|k| {
-                (1. - blend) * table[j][k] as f64 + blend * table[j + 1][k] as f64
+                let v_val = (1. - blend) * table[j][k] as f64 + blend * table[j + 1][k] as f64;
+                let y_val = pal_table[0][k] as f64;
+                v_val + pal_glide * (y_val - v_val)
             });
             let v_sc = (v_span / 8.0).clamp(0.36, 1.0);
-            let ease = (u.min(v_span - u) / (1.45 * v_sc)).clamp(0., 1.);
-            let onset = if e.pal {
-                ((u - 1.05 * v_sc) / (1.15 * v_sc)).clamp(0., 1.)
+            let ease = (u.min(v_span - u) / (1.40 * v_sc)).clamp(0., 1.);
+            let onset = if e.pal && !has_j_glide {
+                ((u - 0.95 * v_sc) / (1.05 * v_sc)).clamp(0., 1.)
             } else {
-                1.
+                1.0
             };
             let mix = amount * ease * ease * (3. - 2. * ease) * onset * onset * (3. - 2. * onset);
 
@@ -2071,14 +2092,14 @@ fn wtw(sc: &Score, rows: &mut [Frame], spread: f64, amount: f64) {
                 let aim = interp(&target, erb(fk, 28, 10800.));
                 let bell = |c: f64, w: f64| (-0.5 * ((fk.max(80.) / c).log2() / w).powi(2)).exp();
                 let locus_db = match locus_kind {
-                    1 => locus_decay * (2.55 * bell(760., 0.38) - 2.95 * bell(1780., 0.44)),
-                    2 => locus_decay * (2.35 * bell(1880., 0.34) - 1.65 * bell(860., 0.40)),
-                    3 => locus_decay * (2.25 * bell(1720., 0.28) - 1.05 * bell(740., 0.38)),
-                    4 => locus_decay * (2.25 * bell(1200., 0.28) - 1.85 * bell(2150., 0.38)),
-                    5 => locus_decay * (2.55 * bell(2640., 0.30) - 1.45 * bell(1120., 0.42)),
+                    1 => locus_decay * (3.20 * bell(720., 0.40) - 3.65 * bell(1780., 0.46)),
+                    2 => locus_decay * (2.45 * bell(1880., 0.34) - 1.75 * bell(840., 0.40)),
+                    3 => locus_decay * (2.30 * bell(1720., 0.28) - 1.05 * bell(740., 0.38)),
+                    4 => locus_decay * (2.30 * bell(1200., 0.28) - 1.85 * bell(2150., 0.38)),
+                    5 => locus_decay * (2.75 * bell(2660., 0.30) - 1.60 * bell(1120., 0.42)),
                     _ => 0.0,
                 };
-                let nasal_db = nasal_amt * (1.55 * bell(290., 0.45) - 2.15 * bell(1060., 0.28));
+                let nasal_db = nasal_amt * (0.90 * bell(275., 0.45) - 1.00 * bell(2050., 0.34));
                 next[k] = old[k] * (1. - mix) + aim * mix + locus_db + nasal_db;
             }
             let adjust = power(&old) - power(&next);
@@ -2564,7 +2585,7 @@ fn live_speed_115_130_duo_voice_chemistry_expands_vowel_core_and_separates_regis
 
 #[cfg(test)]
 #[test]
-fn duo_context_affricate_closure_and_post_nasal_vowel_preservation() {
+fn duo_context_affricate_closure_post_q_release_and_palatal_glide() {
     let line = "ちょっとまって、さっきからこつこつとけいさんしとんねん！";
     for seat in [Seat::Mac, Seat::Pc] {
         for &spd in &[1.0, 1.15, 1.35] {
@@ -2575,14 +2596,20 @@ fn duo_context_affricate_closure_and_post_nasal_vowel_preservation() {
             assert!(!shi.devoiced, "シ after moraic nasal ン in けいさんしとんねん must stay voiced");
             let cho_a = (cho.a * 100.0).round() as usize;
             let tsu_a = (tsu.a * 100.0).round() as usize;
+            assert!(sc.fric_sm[cho_a + 1] > 0.15, "phrase-initial チョ releases immediately after lead rest");
             assert!(
                 sc.fric_sm[cho_a + 1] > 0.15,
-                "phrase-initial チョ must release immediately without dead onset gap"
+                "phrase-initial チョ fires sustained affricate release jet immediately after closure"
             );
-            assert!(
-                sc.fric_sm[tsu_a] == 0.0,
-                "intervocalic ツ in こつこつ must hold stop closure before sibilant release"
+            assert_eq!(
+                sc.fric_sm[tsu_a], 0.0,
+                "intervocalic ツ in こつこつ holds stop closure before sibilant release"
             );
         }
     }
+    let kippu = score("きっぷとはっぴょう、とうきょうとっきょきょかきょく！", Seat::Mac, 1.0).unwrap();
+    let ki = kippu.events.iter().find(|e| e.raw == "キ").unwrap();
+    let pu = kippu.events.iter().find(|e| e.raw == "プ").unwrap();
+    assert!(!ki.devoiced, "キ before geminate ッ in きっぷ must keep voiced [i] core");
+    assert!(((pu.c_end - pu.a) * 100.0).round() <= 3.0, "post-geminate プ release VOT must stay crisp (<=30 ms)");
 }

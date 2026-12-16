@@ -880,7 +880,7 @@ fn render_koe1_faithful(rows: &[Frame], n: usize, prof: VoiceProfile) -> Option<
         }
 
         // 3) Neon 9.2 kHz 2-Pole Butterworth Velvet Air Cushion (0.0 dB loss across 0..7.6 kHz Kanaria passband, rounds >9.2 kHz d2/d3 needles!)
-        let w_v = TAU * 8100.0 / 24000.0;
+        let w_v = TAU * 7950.0 / 24000.0;
         let c_v = w_v.cos();
         let al_v = w_v.sin() / std::f64::consts::SQRT_2;
         let inv_v = 1.0 / (1.0 + al_v);

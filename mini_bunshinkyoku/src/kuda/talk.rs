@@ -1776,7 +1776,7 @@ mod duo_manzai_koe1 {
             // Protect consonant release, the palatal glide and closing transition (scaled on fast vowels).
             let v_dur = (e.e - e.c_end).max(0.01);
             let guard_sc = (v_dur / 0.08).clamp(0.45, 1.0);
-            let onset = (if e.pal { 0.024 } else { 0.010 }) * guard_sc;
+            let onset = (if e.pal { 0.038 } else { 0.012 }) * guard_sc;
             let start = ((e.c_end + onset) * 100.).round() as usize;
             let end = ((e.e * 100.).round() as usize).min(rows.len());
             if start < end {
@@ -1799,7 +1799,7 @@ mod duo_manzai_koe1 {
             }
             let v_dur = (e.e - e.c_end).max(0.01);
             let guard_sc = (v_dur / 0.08).clamp(0.45, 1.0);
-            let begin = e.c_end + (if e.pal { 0.020 } else { 0.010 }) * guard_sc;
+            let begin = e.c_end + (if e.pal { 0.036 } else { 0.012 }) * guard_sc;
             let first = (begin * 100.).round() as usize;
             let last = (((e.e - 0.010 * guard_sc) * 100.).round() as usize).min(rows.len());
             // Use the same time anchors for resonance and aspiration. Keep
@@ -1869,13 +1869,13 @@ mod duo_manzai_koe1 {
 
     fn target(v: &str) -> [f64; 4] {
         match v {
-            "a" => [825., 1370., 3280., 0.],
+            "a" => [825., 1360., 3280., 0.],
             "i" => [335., 2950., 3720., -1.8],
             "e" => [585., 2360., 3360., -1.],
             "o" => [510., 940., 3080., -1.],
-            "n" => [285., 1180., 2420., -4.8],
-            "b" => [245., 860., 2240., -5.8],
-            "y" => [320., 2900., 3740., -2.5],
+            "n" => [285., 1180., 2420., -5.2],
+            "b" => [245., 820., 2220., -5.8],
+            "y" => [320., 2880., 3720., -2.2],
             "w" => [355., 810., 2620., -2.5],
             _ => [385., 1340., 2920., -2.4],
         }
@@ -2037,7 +2037,7 @@ mod duo_manzai_koe1 {
             if e.devoiced || e.v.is_none() || e.e <= e.c_end {
                 continue;
             }
-            let ma = e.c == C::M && !e.pal && e.v.map(|v| v.as_str()) == Some("a");
+            let ma = false;
             let nasal = sc
                 .events
                 .get(idx + 1)
@@ -2073,15 +2073,16 @@ mod duo_manzai_koe1 {
             return (f2, 0., 0.);
         }
         let locus = match c {
-            C::M | C::B | C::P => 850.,
-            C::N | C::D | C::T | C::R => 1830.,
+            C::M | C::B | C::P => 720.,
+            C::N | C::D | C::T | C::R => 1850.,
             C::K | C::G => if f2 < 1150. { 1180. } else if f2 > 2100. { (f2 + 260.).min(2850.) } else { f2 + 280. },
             _ => return (f2, 0., 0.),
         };
         // Approach the constriction then release into the vowel.
-        let span = if dt < 0. { duration.min(0.035) } else { 0.040 };
+        let span = if dt < 0. { duration.min(0.035) } else { 0.044 };
         let weight = (1. - dt.abs() / span).max(0.);
-        let colour = f2 + 0.42 * weight * (locus - f2);
+        let pull = if matches!(c, C::M | C::B | C::P) { 0.68 } else { 0.48 };
+        let colour = f2 + pull * weight * (locus - f2);
         if dt >= 0. {
             return (colour, 0., 0.);
         }
@@ -2246,40 +2247,52 @@ mod duo_manzai_koe1 {
                 let c_dur = (b - e.a).max(0.01);
                 let c_phase = ((t - e.a) / c_dur).clamp(0.0, 1.0);
                 if matches!(e.c, C::K | C::P | C::T | C::G | C::B | C::D) {
-                    plosive[i] = bell(t, b - 0.016, 0.011);
+                    plosive[i] = if t < b - 0.016 { 0.85 } else { bell(t, b - 0.008, 0.008) };
                 } else if matches!(e.c, C::Ch | C::Ts) && cons {
                     plosive[i] = if !pre_closed && c_phase < 0.40 { 0.85 } else { bell(c_phase, if pre_closed { 0.16 } else { 0.44 }, 0.10) };
                 }
                 if cons {
                     motion[i] = 1.;
-                    let in_vstop_closure = t < (b - 0.015).max(e.a + 0.010);
+                    let in_vstop_closure = t < (b - 0.013).max(e.a + 0.008);
                     match e.c {
-                        C::M => { form[i] = [275., 860., 2220., -0.8]; nasal_kind[i] = 1; }
-                        C::N => { form[i] = [288., 1780., 2740., -0.9]; nasal_kind[i] = 2; }
-                        C::B => { form[i] = [235., 800., 2200., -4.6]; vstop_mask[i] = in_vstop_closure; }
-                        C::D => { form[i] = [245., 1840., 2760., -4.4]; vstop_mask[i] = in_vstop_closure; }
-                        C::Z => form[i] = [330., 1800., 2760., -2.8],
-                        C::J => form[i] = [325., 2460., 3080., -2.8],
+                        C::M => {
+                            form[i] = if e.pal { [265., 1920., 2720., -5.4] } else { [255., 660., 2240., -4.6] };
+                            nasal_kind[i] = 1;
+                        }
+                        C::N => {
+                            form[i] = if e.pal { [275., 2280., 2940., -4.8] } else { [280., 1780., 2740., -5.0] };
+                            nasal_kind[i] = 2;
+                        }
+                        C::B => {
+                            form[i] = if e.pal { [235., 1920., 2780., -5.0] } else { [235., 750., 2320., -5.2] };
+                            vstop_mask[i] = in_vstop_closure;
+                        }
+                        C::D => { form[i] = [240., 1820., 2760., -4.8]; vstop_mask[i] = in_vstop_closure; }
+                        C::Z => form[i] = [325., 1800., 2760., -2.8],
+                        C::J => form[i] = [320., 2380., 3060., -2.8],
                         C::G => { vstop_mask[i] = in_vstop_closure; form[i] = match v {
-                            "i" => [248., 2540., 2960., -4.0],
-                            "e" => [250., 2260., 2780., -4.0],
-                            "a" => [255., 1680., 2280., -4.0],
-                            _ => [242., 1180., 2240., -4.2],
+                            "i" => [245., 2540., 2980., -4.6],
+                            "e" => [248., 2260., 2780., -4.6],
+                            "a" => [252., 1680., 2280., -4.6],
+                            _ => [240., 1180., 2240., -4.8],
                         }; },
-                        C::P => form[i] = [255., 790., 2180., -3.2],
-                        C::T => form[i] = [270., 1860., 2820., -3.2],
-                        C::K => form[i] = match v {
-                            "i" => [270., 2680., 3060., -3.2],
-                            "e" => [272., 2280., 2760., -3.2],
-                            "a" => [280., 1720., 2240., -3.2],
-                            _ => [268., 1180., 2220., -3.2],
+                        C::P => form[i] = if e.pal { [248., 1960., 2820., -3.2] } else { [248., 740., 2380., -3.2] },
+                        C::T => form[i] = [265., 1840., 2820., -3.2],
+                        C::K => form[i] = if e.pal || v == "i" {
+                            [255., 2580., 3080., -3.2]
+                        } else if v == "e" {
+                            [268., 2280., 2760., -3.2]
+                        } else if v == "a" {
+                            [275., 1720., 2240., -3.2]
+                        } else {
+                            [265., 1180., 2220., -3.2]
                         },
-                        C::S | C::Ts => form[i] = [325., 1820., 2820., -2.8],
-                        C::Sh | C::Ch => form[i] = [318., 2520., 3140., -2.6],
+                        C::S | C::Ts => form[i] = [315., 1820., 2840., -2.8],
+                        C::Sh | C::Ch => form[i] = [305., 2380., 3080., -2.8],
                         C::Y => form[i] = target("y"),
                         C::W => form[i] = target("w"),
                         C::R => {
-                            form[i] = [390., 1760., 2560., -2.2];
+                            form[i] = [375., 1740., 2600., -2.4];
                             vo[i] *= 0.72
                         }
                         _ => {}
@@ -2289,44 +2302,62 @@ mod duo_manzai_koe1 {
                         C::Sh => 3380.,
                         C::Ch => 3420.,
                         C::Ts => 5250.,
-                        C::J => 3250.,
-                        C::Z => 4950.,
-                        C::H => match v {
-                            "i" => 2950.,
-                            "e" => 2280.,
-                            "a" => 1560.,
-                            "o" => 1080.,
-                            _ => 1380.,
+                        C::J => 3320.,
+                        C::Z => 5050.,
+                        C::H => if e.pal || v == "i" {
+                            3250.
+                        } else if v == "e" {
+                            2280.
+                        } else if v == "a" {
+                            1560.
+                        } else if v == "o" {
+                            1080.
+                        } else {
+                            1380.
                         },
-                        C::F => 1550.,
-                        C::K => match v {
-                            "i" => 2920.,
-                            "e" => 2320.,
-                            "a" => 1760.,
-                            "u" => 1420.,
-                            _ => 1260.,
+                        C::F => 1750.,
+                        C::K => if e.pal || v == "i" {
+                            2880.
+                        } else if v == "e" {
+                            2320.
+                        } else if v == "a" {
+                            1760.
+                        } else if v == "u" {
+                            1420.
+                        } else {
+                            1260.
                         },
-                        C::G => match v {
-                            "i" => 2560.,
-                            "e" => 2240.,
-                            "a" => 1660.,
-                            _ => 1200.,
+                        C::G => if e.pal || v == "i" {
+                            2560.
+                        } else if v == "e" {
+                            2240.
+                        } else if v == "a" {
+                            1660.
+                        } else {
+                            1200.
                         },
-                        C::T => if v == "i" { 4050. } else if v == "o" || v == "u" { 3680. } else { 3920. },
-                        C::D => if v == "o" || v == "u" { 2950. } else { 3350. },
-                        C::B => 860.,
-                        C::P => 920.,
+                        C::T => if v == "i" { 3950. } else if v == "o" || v == "u" { 3550. } else { 3780. },
+                        C::D => if v == "o" || v == "u" { 2850. } else { 3250. },
+                        C::B => if e.pal { 1850. } else { 980. },
+                        C::P => if e.pal { 1950. } else { 960. },
                         _ => 0.,
                     };
                     let aff_open_ph = if pre_closed { 0.0 } else if e.c == C::Ts { 0.40 } else { 0.28 };
-                    let aff_closed = matches!(e.c, C::Ts | C::Ch) && c_phase < aff_open_ph && c_dur >= 0.035;
+                    let aff_closed = matches!(e.c, C::Ts | C::Ch) && c_phase < aff_open_ph && c_dur >= 0.025;
                     let vstop_closed = matches!(e.c, C::B | C::D | C::G) && in_vstop_closure;
-                    let ustop_closed = !pre_closed && matches!(e.c, C::P | C::T | C::K) && t < (b - 0.024).max(e.a + 0.008) && c_dur >= 0.035;
+                    // TTS-LABO `切符 != ヒップ` rule: crisp 1-frame (~12ms) burst on `/ki, ky/` and `/p, py/`, 18-22ms on `/t, k(a/o/u)/`!
+                    let vot_win = match e.c {
+                        C::P => 0.013,
+                        C::T => 0.018,
+                        C::K => if e.pal || v == "i" { 0.020 } else { 0.025 },
+                        _ => 0.020,
+                    };
+                    let ustop_closed = matches!(e.c, C::P | C::T | C::K) && t < (b - vot_win) && c_dur > vot_win + 0.004;
                     if center > 0. && !aff_closed && !vstop_closed && !ustop_closed {
                         let mut strength =
                             (1.16 * sample(sc.fric_sm, i) + 1.80 * sample(sc.burst_sm, i)).min(1.);
                         strength = if matches!(e.c, C::K | C::G | C::T | C::D | C::B | C::P) {
-                            strength.max(0.88 * bell(t, b - 0.014, 0.008))
+                            strength.max(0.92 * bell(t, b - 0.007, 0.007))
                         } else if matches!(e.c, C::Ts | C::Ch) {
                             let u_af = ((c_phase - aff_open_ph) / (1.0 - aff_open_ph).max(0.1)).clamp(0.0, 1.0);
                             strength.max(0.84 * (PI * u_af).sin().max(0.28))
@@ -2338,30 +2369,31 @@ mod duo_manzai_koe1 {
                         } else if matches!(e.c, C::S | C::Ts | C::Z) {
                             0.38
                         } else if matches!(e.c, C::Sh | C::Ch | C::J) {
-                            0.44
+                            0.46
                         } else if matches!(e.c, C::P | C::B) {
-                            0.58
+                            0.72
                         } else {
                             0.54
                         };
                         let burst_lift = match e.c {
-                            C::K => 4.0,
+                            C::K => 4.2,
                             C::T => 3.8,
-                            C::P => 3.6,
+                            C::P => 2.6,
                             C::G => 3.4,
                             C::D => 3.0,
-                            C::B => 2.8,
+                            C::B => 2.2,
                             C::Ch | C::Ts => 3.2,
-                            C::S | C::Sh => 1.5,
+                            C::S | C::Sh => 1.6,
                             _ => 0.0,
                         };
                         for j in 0..12 {
                             let roll_hi = ((g[j] - 5850.0).max(0.0) / 340.0).min(18.0);
                             let place_hi_cut = if matches!(e.c, C::K | C::G) && v != "i" && !e.pal {
                                 ((g[j] - 3550.0).max(0.0) / 260.0).min(12.0)
-                            } else if matches!(e.c, C::P | C::B) {
-                                ((g[j] - 2400.0).max(0.0) / 320.0).min(10.0)
-
+                            } else if matches!(e.c, C::P | C::B) && !e.pal {
+                                ((g[j] - 1350.0).max(0.0) / 240.0).min(11.0)
+                            } else if matches!(e.c, C::P | C::B) && e.pal {
+                                ((g[j] - 2850.0).max(0.0) / 300.0).min(10.0)
                             } else {
                                 0.0
                             };
@@ -2415,7 +2447,7 @@ mod duo_manzai_koe1 {
                         release_db[i] += match e.c {
                             C::F => 7. * (PI * phase).sin(),
                             C::H => -5. * (PI * phase).sin(),
-                            C::P => 6. * bell(t, b - 0.016, 0.011),
+                            C::P => 2.0 * bell(t, b - 0.007, 0.007),
                             _ => 0.,
                         };
                     }
@@ -2428,9 +2460,28 @@ mod duo_manzai_koe1 {
                     };
                     action.apply(phase, &mut form[i], &mut release_db[i]);
                 }
-                let pal_post = (0.018 * ((e.e - b) / 0.08).clamp(0.52, 1.0)).max(0.009);
-                if e.pal && (b - 0.015..b + pal_post).contains(&t) {
-                    form[i] = target("y")
+                if e.pal {
+                    let is_sib_pal = matches!(e.c, C::Ch | C::Sh | C::J);
+                    if is_sib_pal {
+                        let pal_post = (0.016 * ((e.e - b) / 0.08).clamp(0.50, 1.0)).max(0.008);
+                        if (b - 0.014..b + pal_post).contains(&t) {
+                            form[i] = target("y");
+                        }
+                    } else {
+                        let v_dur = (e.e - b).max(0.02);
+                        let glide_dur = (0.44 * v_dur).clamp(0.022, 0.046);
+                        if t >= b - 0.014 && t < b {
+                            form[i] = target("y");
+                        } else if t >= b && t < b + glide_dur && v != "i" {
+                            let u_p = ((t - b) / glide_dur).clamp(0.0, 1.0);
+                            let s_p = u_p * u_p * (3.0 - 2.0 * u_p);
+                            let y_t = target("y");
+                            let v_t = form[i];
+                            for k_f in 0..4 {
+                                form[i][k_f] = y_t[k_f] + s_p * (v_t[k_f] - y_t[k_f]);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -2499,15 +2550,15 @@ mod duo_manzai_koe1 {
                         z -= 16.5 * ((h[j] - 350.) / 240.).clamp(0., 1.);
                     } else if nasal_kind[i] > 0 {
                         if nasal_kind[i] == 1 {
-                            z += 4.2 * bell(h[j], 270., 105.)
-                                + 2.4 * bell(h[j], 880., 210.)
-                                - 7.2 * bell(h[j], 1260., 230.)
-                                - 4.6 * ((h[j] - 1320.) / 550.).clamp(0., 1.);
+                            z += 4.5 * bell(h[j], 260., 95.)
+                                + 3.0 * bell(h[j], 680., 170.)
+                                - 10.5 * bell(h[j], 1480., 320.)
+                                - 7.0 * ((h[j] - 920.) / 450.).clamp(0., 1.);
                         } else {
-                            z += 4.0 * bell(h[j], 280., 105.)
-                                + 2.6 * bell(h[j], 1480., 230.)
-                                - 8.0 * bell(h[j], 1820., 230.)
-                                - 4.5 * ((h[j] - 1900.) / 550.).clamp(0., 1.);
+                            z += 4.4 * bell(h[j], 275., 95.)
+                                + 2.4 * bell(h[j], 1440., 210.)
+                                - 8.8 * bell(h[j], 1840., 240.)
+                                - 6.0 * ((h[j] - 640.) / 480.).clamp(0., 1.);
                         }
                     } else if a < 320. {
                         z -= 10. * ((h[j] - 420.) / 320.).clamp(0., 1.);
