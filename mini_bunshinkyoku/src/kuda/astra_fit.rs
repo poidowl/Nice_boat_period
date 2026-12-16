@@ -648,26 +648,39 @@ fn render_koe1_faithful(rows: &[Frame], n: usize, prof: VoiceProfile) -> Option<
             let x = ag[b];
             let hi_roll = 11.5 * ((x - 5250.0).max(0.0) / 2800.0).min(1.55);
             if on && has_voiced_body && r[4..32].iter().any(|&v| v != 0) {
+                let post_cons2 = !mc
+                    && prev_on
+                    && i >= 2
+                    && hz(&rows[i - 2]) <= 60.
+                    && rows[i - 2][40..52].iter().copied().max().unwrap_or(0) >= 52;
                 if is_vot_head {
                     if r[40 + b] != 0 {
-                        r[40 + b] = super::q(val(r[40 + b]) - 1.5 - hi_roll).max(1);
+                        let qv = super::q(val(r[40 + b]) - 1.5 - hi_roll);
+                        r[40 + b] = if mc { qv.max(1) } else { qv };
                     }
                 } else if x < 1950.0 {
-                    // Neon Clear-Voice Rule 1: sweep <2 kHz aperiodic mud out of voiced core (clearMarginDb >= 20 dB!)
                     if r[40 + b] != 0 {
-                        r[40 + b] = super::q(val(r[40 + b]) - 12.5);
+                        r[40 + b] = if mc { super::q(val(r[40 + b]) - 12.5) } else { 0 };
                     }
                 } else if x <= 5400.0 {
-                    // Neon Clear-Voice Rule 3 & 4: vowel-synced 2.4-5.4 kHz silk dome (Cross-Band Link COHERENT & smooth MIMI baseline!)
-                    let silk_tgt = (core_db - silk_offset).clamp(-56.0, -20.5);
-                    let blended = if r[40 + b] == 0 {
-                        silk_tgt - 1.5
+                    if mc {
+                        let silk_tgt = (core_db - silk_offset).clamp(-56.0, -20.5);
+                        let blended = if r[40 + b] == 0 {
+                            silk_tgt - 1.5
+                        } else {
+                            0.32 * val(r[40 + b]) + 0.68 * silk_tgt
+                        };
+                        r[40 + b] = super::q(blended - 0.5 * hi_roll).max(1);
+                    } else if post_cons2 {
+                        // Only 10ms VOT release taper right after an unvoiced consonant; steady vowels & nasals drop to 0!
+                        let silk_tgt = (core_db - silk_offset - 4.2).clamp(-64.0, -24.0);
+                        r[40 + b] = super::q(silk_tgt - 0.5 * hi_roll);
                     } else {
-                        0.32 * val(r[40 + b]) + 0.68 * silk_tgt
-                    };
-                    r[40 + b] = super::q(blended - 0.5 * hi_roll).max(1);
+                        // 100% ZERO continuous 2.0-5.4 kHz hiss dome across all vowels, nasals, glides & voiced consonants!
+                        r[40 + b] = 0;
+                    }
                 } else if r[40 + b] != 0 {
-                    r[40 + b] = super::q(val(r[40 + b]) - 8.5 - hi_roll).max(1);
+                    r[40 + b] = if mc { super::q(val(r[40 + b]) - 8.5 - hi_roll).max(1) } else { 0 };
                 }
             } else if r[40 + b] != 0 {
                 let delta = if hi_sib {
@@ -794,11 +807,11 @@ fn render_koe1_faithful(rows: &[Frame], n: usize, prof: VoiceProfile) -> Option<
                             let stop_tail = (1.0 - u / 0.44).max(0.0);
                             let ring = echo * (-dt_sec / 0.013).exp() * stop_tail * stop_tail;
                             let env = if u < 0.72 { 0.24 * (1.0 - 0.55 * (u / 0.72)) } else { 0.08 };
-                            y[pos] += (leg_scale * edge_tap * (0.55 * ring + cav * ref_rms * env)) as f32;
+                            let c_scale = if mc { 1.0 } else { 0.60 }; y[pos] += (leg_scale * edge_tap * (0.55 * ring + cav * ref_rms * env * c_scale)) as f32;
                         } else {
                             let ring = echo * (-dt_sec / 0.018).exp() * (1.0 - 0.65 * u);
                             let env = 0.48 + 0.52 * (PI * u).sin();
-                            y[pos] += (leg_scale * edge_tap * (0.60 * ring + cav * ref_rms * 0.28 * env)) as f32;
+                            let c_scale = if mc { 0.28 } else { 0.16 }; y[pos] += (leg_scale * edge_tap * (0.60 * ring + cav * ref_rms * c_scale * env)) as f32;
                         }
                     }
                 }
@@ -813,7 +826,7 @@ fn render_koe1_faithful(rows: &[Frame], n: usize, prof: VoiceProfile) -> Option<
         // 1) Neon Living Pause Breath Floor (-48.5 dB warm pink room breath strictly inside >= 70 ms phrase pauses;
         //    3..5 frame geminate `っ` closures stay dead-silent crisp sokuon!)
         let pre_peak = y.iter().map(|s| s.abs()).fold(0f32, f32::max).max(1e-4) as f64;
-        let breath_amp = pre_peak * 0.0022;
+        let breath_amp = if mc { pre_peak * 0.0022 } else { 0.0 };
         let mut p_rng = 0x3141_5926u32;
         let mut p_pink = 0.0f64;
         let mut f_idx = 0usize;
