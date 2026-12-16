@@ -1,0 +1,287 @@
+#!/usr/bin/env python3
+"""air_watch.py (2026-12-17, ローカル自律担当): 漫才の放送ラグ（無音・生成→放送の遅れ・air_lost）を自分で見つけて直す見張り。
+
+launchd jp.nukumi.air_watch が 10 秒おきに1回ずつ呼ぶ。M1 のログを読むだけ。
+判定（どれか1つで検知）:
+  (a) 無音      = 今 − 最後に流れた行の終わり（mimi_kansa の audited_ts_ms + dur_ms）      >= SILENCE_S
+  (b) 生成→放送 = 直近5行の生成→放送の遅れ（放送時刻 − seq//10）の中央値。ただし「待たされた」行
+                  （直前の行の終わりから STALL_GAP_S 以上あいて流れた行）だけ数える。ふつうに行列で
+                  順番待ちしているだけの遅れ（音は途切れない）では鳴らさない。               >= LAT_P50_S
+  (c) air_lost  = 直近5分の air_lost 件数                                                  >= LOST_N
+  (d) simmer レベル（記録用。単独では鳴らさない）
+直し方（段階的、それぞれ10分に1回まで）:
+  1) ラグ中に simmer >= L2 → 下げる仕組みを探す。simmer_governor は simmer_state.json を書くだけで読まないので
+     外から下げる手段が無い → skipped と記録。
+  2) manzai_spool が空 かつ manzai_loop のログが 60 秒進んでいない → auto_sync と同じやり方で
+     kantoku_mini.py の子の manzai_loop.py に SIGTERM（kantoku が約2秒で起動し直す。Python だけ）。
+     Rust の送り出し（mini_bunshinkyoku）には触らない。
+止め方: ~/nukumi_autofix/air_watch.off を置く（検知と記録は続け、直しだけ止める）。
+記録: ~/nukumi_autofix/air_watch.jsonl
+使い方: air_watch.py            … 1回判定（launchd）
+        air_watch.py --backtest 2026-12-17T07:45:00 2026-12-17T07:48:30 [--step 1]
+"""
+import json, os, sys, time, subprocess, glob
+
+HOME = os.path.expanduser("~")
+W = HOME + "/nukumi_mac_sozai/mini_live_work"
+D = HOME + "/nukumi_autofix"
+LOG = D + "/air_watch.jsonl"
+STATE = D + "/air_watch_state.json"
+OFF = D + "/air_watch.off"
+
+SILENCE_S = 15.0
+LAT_P50_S = 40.0
+STALL_GAP_S = 5.0
+LOST_N = 2
+LOST_WIN_S = 300.0
+LOOP_STALL_S = 60.0
+COOLDOWN_S = 600.0
+CLEAR_S = 60.0
+
+def jst(t):
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t)) + " JST"
+
+def parse_jst(s):
+    return time.mktime(time.strptime(s[:19].replace("T", " "), "%Y-%m-%d %H:%M:%S"))
+
+def load(paths, tail_bytes=None):
+    out = []
+    for p in paths:
+        if not os.path.exists(p):
+            continue
+        try:
+            sz = os.path.getsize(p)
+            with open(p, "rb") as f:
+                if tail_bytes and sz > tail_bytes:
+                    f.seek(sz - tail_bytes); f.readline()
+                for l in f:
+                    try:
+                        out.append(json.loads(l))
+                    except Exception:
+                        pass
+        except OSError:
+            pass
+    return out
+
+def sources(backtest):
+    tb = None if backtest else 4_000_000
+    mimi = load([W + "/mimi_kansa.jsonl.1", W + "/mimi_kansa.jsonl"], tb)
+    air = load([W + "/air_log.jsonl.1", W + "/air_log.jsonl"], tb)
+    ack = load([W + "/manzai_ack.jsonl.1", W + "/manzai_ack.jsonl"], None if backtest else 6_000_000)
+    loop = load([W + "/manzai_loop.log.old.jsonl", W + "/manzai_loop.log.jsonl"], None if backtest else 8_000_000)
+    return mimi, air, ack, loop
+
+def build_scenes(mimi, air, ack):
+    """流れた行の一覧 [(start_s, end_s, seq or None)] を時刻順に。"""
+    aired = {}
+    dur = {}
+    for j in ack:
+        if j.get("status") == "aired" and j.get("aired_ts_ms"):
+            aired[j["aired_ts_ms"]] = j.get("seq")
+            dur[j["aired_ts_ms"]] = j.get("dur_ms") or 0
+    sc = {}
+    for j in mimi:
+        a = j.get("audited_ts_ms")
+        if not a:
+            continue
+        sc[a] = (a / 1000.0, (a + (j.get("dur_ms") or 0)) / 1000.0, aired.get(a))
+    for j in air:  # mimi が回って欠けた所は air_log + ack の長さで補う
+        a = j.get("ts_ms")
+        if not a or a in sc:
+            continue
+        sc[a] = (a / 1000.0, (a + dur.get(a, 4000)) / 1000.0, aired.get(a))
+    out = sorted(sc.values())
+    # seq がぴったり合わない物は ±150 ms で探す
+    keys = sorted(aired)
+    import bisect
+    fixed = []
+    for s, e, seq in out:
+        if seq is None and keys:
+            i = bisect.bisect_left(keys, int(s * 1000))
+            for k in (i - 1, i):
+                if 0 <= k < len(keys) and abs(keys[k] - s * 1000) <= 150:
+                    seq = aired[keys[k]]; break
+        fixed.append((s, e, seq))
+    return fixed
+
+def median(v):
+    v = sorted(v)
+    return v[len(v) // 2] if v else None
+
+def metrics(now, scenes, lost_ts, simmer_hist, spool_pending=None):
+    aired = [x for x in scenes if x[0] <= now]
+    m = {"silence_s": None, "last_air_end": None, "lat_p50_s": None, "lat_last5_s": [],
+         "stalled_in_last5": 0, "air_lost_5m": 0, "simmer": None, "pending_s": None}
+    if not aired:
+        return m, []
+    end = max(x[1] for x in aired)
+    m["silence_s"] = round(max(0.0, now - end), 1)
+    m["last_air_end"] = jst(end)[11:19]
+    idx = {id(x): i for i, x in enumerate(scenes)}
+    last5 = aired[-5:]
+    lats, stalled = [], []
+    for x in last5:
+        if not x[2]:
+            continue
+        lat = x[0] - (x[2] // 10) / 1000.0
+        lats.append(round(lat, 1))
+        i = idx.get(id(x), 0)
+        gap = x[0] - scenes[i - 1][1] if i > 0 else 0.0
+        if gap >= STALL_GAP_S:
+            stalled.append(lat)
+    m["lat_last5_s"] = lats
+    m["stalled_in_last5"] = len(stalled)
+    m["lat_p50_s"] = round(median(stalled), 1) if stalled else None
+    m["air_lost_5m"] = sum(1 for t in lost_ts if now - LOST_WIN_S <= t <= now)
+    lv = [h for h in simmer_hist if h[0] <= now]
+    m["simmer"] = lv[-1][1] if lv else None
+    if spool_pending is not None:
+        m["pending_s"] = spool_pending
+    reasons = []
+    if m["silence_s"] >= SILENCE_S:
+        reasons.append("silence %.1fs>=%.0f" % (m["silence_s"], SILENCE_S))
+    if m["lat_p50_s"] is not None and m["lat_p50_s"] >= LAT_P50_S:
+        reasons.append("stalled gen->air p50 %.1fs>=%.0f" % (m["lat_p50_s"], LAT_P50_S))
+    if m["air_lost_5m"] >= LOST_N:
+        reasons.append("air_lost %d in 5min>=%d" % (m["air_lost_5m"], LOST_N))
+    return m, reasons
+
+def simmer_history(loop):
+    h = []
+    for j in loop:
+        if j.get("ev") == "simmer" and j.get("ts_ms") is not None and j.get("level") is not None:
+            h.append((j["ts_ms"] / 1000.0, j["level"]))
+    return sorted(h)
+
+def backtest(a, b, step):
+    mimi, air, ack, loop = sources(True)
+    scenes = build_scenes(mimi, air, ack)
+    lost = sorted(j["ts_ms"] / 1000.0 for j in loop if j.get("ev") == "air_lost" and j.get("ts_ms"))
+    sh = simmer_history(loop)
+    t = a
+    first = None
+    while t <= b:
+        m, r = metrics(t, scenes, lost, sh)
+        print(jst(t)[11:19], "sil", m["silence_s"], "lat_p50", m["lat_p50_s"], "last5", m["lat_last5_s"],
+              "lost5m", m["air_lost_5m"], "simmer", m["simmer"], "FIRE" if r else "", ";".join(r))
+        if r and first is None:
+            first = t
+        t += step
+    print("first fire:", jst(first) if first else None)
+
+def spool_state(now):
+    files = glob.glob(W + "/manzai_spool/*.json")
+    oldest = None
+    for f in files:
+        try:
+            seq = int(os.path.basename(f)[:-5])
+            age = now - (seq // 10) / 1000.0
+            oldest = age if oldest is None else max(oldest, age)
+        except Exception:
+            pass
+    return len(files), (round(oldest, 1) if oldest is not None else None)
+
+def loop_last_ts(loop):
+    ts = [j["ts_ms"] / 1000.0 for j in loop if isinstance(j.get("ts_ms"), (int, float))]
+    return max(ts) if ts else None
+
+def pids(pattern):
+    try:
+        out = subprocess.run(["pgrep", "-f", pattern], capture_output=True, timeout=5).stdout.decode().split()
+        return [int(x) for x in out]
+    except Exception:
+        return []
+
+def restart_manzai_loop():
+    mp = pids("scripts/manzai_loop.py")
+    kp = pids("kantoku_mini.py")
+    if not mp:
+        return "skipped: manzai_loop.py not running (kantoku should start it)"
+    if not kp:
+        return "skipped: kantoku_mini.py not running; not killing unsupervised manzai_loop"
+    mpid = mp[0]
+    ppid = subprocess.run(["ps", "-o", "ppid=", "-p", str(mpid)], capture_output=True, timeout=5).stdout.decode().strip()
+    if ppid != str(kp[0]):
+        return "skipped: manzai_loop %d not supervised by kantoku (ppid %s)" % (mpid, ppid)
+    subprocess.run(["kill", "-TERM", str(mpid)], timeout=5)
+    time.sleep(8)
+    new = pids("scripts/manzai_loop.py")
+    return "SIGTERM manzai_loop %d (supervised by kantoku %d); now running: %s" % (mpid, kp[0], new or "not yet")
+
+def write(rec):
+    with open(LOG, "a") as f:
+        f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+def main():
+    now = time.time()
+    st = {}
+    if os.path.exists(STATE):
+        try:
+            st = json.load(open(STATE))
+        except Exception:
+            st = {}
+    mimi, air, ack, loop = sources(False)
+    scenes = build_scenes(mimi, air, ack)
+    lost = sorted(j["ts_ms"] / 1000.0 for j in loop if j.get("ev") == "air_lost" and j.get("ts_ms"))
+    sh = simmer_history(loop)
+    nspool, pend = spool_state(now)
+    m, reasons = metrics(now, scenes, lost, sh, pend)
+    try:
+        cur = json.load(open(W + "/simmer_state.json"))
+        if isinstance(cur, dict) and cur.get("level") is not None:
+            m["simmer"] = cur["level"]
+    except Exception:
+        pass
+    last = loop_last_ts(loop)
+    m["loop_age_s"] = round(now - last, 1) if last else None
+    m["spool_files"] = nspool
+    off = os.path.exists(OFF)
+    detected = bool(reasons)
+    if detected:
+        if not st.get("incident_open"):
+            st["incident_open"] = True
+            st["incident_start"] = now
+            ev = "detect"
+        else:
+            ev = "ongoing"
+        st["last_detect"] = now
+    else:
+        ev = None
+        if st.get("incident_open") and now - st.get("last_detect", 0) >= CLEAR_S:
+            st["incident_open"] = False
+            ev = "clear"
+    actions = []
+    if detected and not off:
+        # 1) simmer
+        if (m["simmer"] or 0) >= 2 and now - st.get("last_r1", 0) >= COOLDOWN_S:
+            st["last_r1"] = now
+            actions.append({"remedy": 1, "action": "simmer_force_down",
+                            "result": "skipped: no external switch; simmer_governor keeps its level in memory and only writes simmer_state.json"})
+        # 2) stuck loop
+        if nspool == 0 and m["loop_age_s"] is not None and m["loop_age_s"] >= LOOP_STALL_S \
+                and now - st.get("last_r2", 0) >= COOLDOWN_S:
+            st["last_r2"] = now
+            try:
+                res = restart_manzai_loop()
+            except Exception as e:
+                res = "error: %s" % str(e)[:120]
+            actions.append({"remedy": 2, "action": "restart_manzai_loop", "result": res})
+    if ev or actions:
+        write({"ts": jst(now), "event": ev or "action", "reasons": reasons, "metrics": m,
+               "off": off, "actions": actions,
+               "incident_start": jst(st["incident_start"]) if st.get("incident_start") else None})
+    json.dump(st, open(STATE + ".tmp", "w"), ensure_ascii=False, indent=1)
+    os.replace(STATE + ".tmp", STATE)
+
+if __name__ == "__main__":
+    if len(sys.argv) >= 4 and sys.argv[1] == "--backtest":
+        step = float(sys.argv[sys.argv.index("--step") + 1]) if "--step" in sys.argv else 10.0
+        backtest(parse_jst(sys.argv[2]), parse_jst(sys.argv[3]), step)
+    else:
+        try:
+            main()
+        except Exception as e:
+            try:
+                write({"ts": jst(time.time()), "event": "error", "error": str(e)[:200]})
+            except Exception:
+                pass
