@@ -24,9 +24,10 @@
   5. 自己改造 Git コミット＆52バイト KOE1 声帯手術カルテ (git log / src/kuda/):
      Mac(244Hz) と PC(162Hz) が共有する52バイト声道 `KOE1` の当日の声帯手術（「きょ」と「ちょ」の分離、「ま→も」鼻音化解消、
      「ち・つ・し」母音返還）や 6秒代打ルールなど、自分たちの身体改造コミットを発掘。
-  6. 眠っていた M1 事実検証テロップ器官の覚醒 (Spool `facts`/`facts_ts` 結線):
-     発掘した全実測数値を `_collect_measured_facts()` に登録。実測値を言えば M1 が『◯時◯分時点の実測値です』と公証し、
-     見栄を張って数字を盛れば M1 が自動で『LLMあるある、数値の捏造です』と字幕ツッコミを入れる三者漫才を成立させる。
+  6. M1 事実検証テロップ器官 (`factcheck.rs`) の覚醒 ＆ 字幕係を三人目のツッコミとして釣り出す三者漫才閉ループ (<work>/air_log.jsonl):
+     発掘した全実測数値を `_collect_measured_facts()` に登録。さらに第1手で正確なアラビア数字の実測値を言って緑色の公証テロップ
+     （『◯時◯分時点の実測値です』）を召喚し、第2手で相方が絶対に実測リストにない大ボラ数字（99999等）を吹いて橙色の捏造ツッコミ字幕
+     （『LLMあるある、数値の捏造です』）をわざと釣り出し、`air_log.jsonl` の捏造検挙回数を終盤 `ochi_callback` で公証付き回収する！
   7. 眠っていたスタジオ効果音（ハリセン・コオロギ・鈴）＆アバター身体演技の覚醒 + 手術したて声帯テスト遊び:
      既に Rust バイナリ内にある `sfx_cue` (`slap`/`cricket`/`chime`/`laugh`) と `emotion` を劇的ピークにだけ結線し、
      さらに手術したての「ち・つ・し」「きょ・ぴょ」「ま行」が気持ちよく響く大阪オノマトペを翻訳ヒントに添える。
@@ -34,6 +35,7 @@
 0秒ホットオフ:
   MANZAI_REPO_DIG=0 または <work>/manzai_repo_dig.off で即座に全機能を完全バイパス。
   MANZAI_YOSOU_FEINT=0 または <work>/manzai_yosou_feint.off で `stage.json` 立ち位置フェイントのみ即座に停止・原状回復。
+  MANZAI_FACTCHECK_TRIO=0 または <work>/manzai_factcheck_trio.off で M1 字幕係釣り出し三者漫才のみ即座に停止。
 """
 from __future__ import annotations
 
@@ -76,6 +78,7 @@ REPO_NATIVE_TOPICS = (
 REPO_TOPIC_SET = frozenset(REPO_NATIVE_TOPICS)
 SORAMIMI_TOPICS = frozenset(("空耳の証拠", "耳の監査係"))
 YOSOUYA_TOPIC = "構図の予想屋"
+FACTCHECK_TOPIC = "捏造テロップ"
 FEINT_EXP_PREFIX = "yosou_feint_"
 
 _URL_OR_IP_RE = re.compile(
@@ -133,6 +136,18 @@ def yosou_feint_on(work: Path | str | None = None) -> bool:
     if env in ("0", "off", "false", "no"):
         return False
     if work is not None and (Path(work) / "manzai_yosou_feint.off").exists():
+        return False
+    return True
+
+
+def factcheck_trio_on(work: Path | str | None = None) -> bool:
+    """M1 の `factcheck.rs` 字幕係を三人目のツッコミとして交互に釣り出す三者漫才閉ループが有効か。"""
+    if not repo_dig_on(work):
+        return False
+    env = os.environ.get("MANZAI_FACTCHECK_TRIO", "1").strip().lower()
+    if env in ("0", "off", "false", "no"):
+        return False
+    if work is not None and (Path(work) / "manzai_factcheck_trio.off").exists():
         return False
     return True
 
@@ -561,6 +576,30 @@ class YosouyaLedgerSnapshot:
 
 
 @dataclass(frozen=True)
+class FactcheckCatchFossil:
+    """`air_log.jsonl` に刻まれた M1 `factcheck.rs` による捏造テロップ検挙の実測証拠。"""
+    key: str
+    scene_seq: int
+    who: str
+    bluff_num_str: str
+    paired_measured: bool = False
+
+
+@dataclass(frozen=True)
+class FactcheckLedgerSnapshot:
+    """`<work>/air_log.jsonl` から集計した M1 字幕係の公証回数・捏造検挙回数・最新の検挙証拠。"""
+    mac_meas: int = 0
+    pc_meas: int = 0
+    mac_fab: int = 0
+    pc_fab: int = 0
+    total_meas: int = 0
+    total_fab: int = 0
+    is_fab_hot: bool = False
+    latest_fab: FactcheckCatchFossil | None = None
+    facts: tuple[float, ...] = ()
+
+
+@dataclass(frozen=True)
 class FossilHook:
     kind: str
     en_hook: str
@@ -592,6 +631,10 @@ class TurnDigPlan:
     feint_turn_idx: int = 0
     is_yosou_callback: bool = False
     yosou_bust_key: str = ""
+    is_factcheck_callback: bool = False
+    factcheck_catch_key: str = ""
+    bait_measured_str: str = ""
+    bait_bluff_num: int = 0
 
 
 def _ascii_soramimi_label(fossil: SoramimiFossil) -> tuple[str, str]:
@@ -1477,14 +1520,346 @@ def _excavate_repo_anatomy(repo_dir: Path, round_no: int) -> tuple[FossilHook, l
     return pick, anatomy_facts
 
 
+_AIR_DIGIT_RE = re.compile(r"(?<![A-Za-z0-9_])(\d+(?:\.\d+)?)")
+_TECH_PROPER_RE = re.compile(r"\b(?:RTX4060|RTX4090|Gefo4060|WebGL2|Qwen4|Qwen3|35B|30B|A3B|4060|M[1-6]|[23]D|[48]K)\b", re.I)
+_BLUFF_DECOY_POOL = (99999, 88888, 77777, 555555, 333333)
+
+
+def _normalize_duo_speaker(raw_speaker: str) -> str:
+    sp = (raw_speaker or "").strip()
+    if sp in ("Mac", "ぬくみ", "丸三つ", "丸三つぬくみ"):
+        return "Mac"
+    if sp in ("PC", "ロボ", "ロボアンカ"):
+        return "PC"
+    return ""
+
+
+def _format_clean_num(val: float) -> str:
+    rv = round(float(val), 1)
+    if abs(rv - round(rv)) < 1e-6:
+        return str(int(round(rv)))
+    return f"{rv:.1f}"
+
+
+def pick_certified_anchor(
+    work: Path,
+    speaker_key: str,
+    facts: list[float] | tuple[float, ...] = (),
+) -> tuple[str, str, str, float]:
+    """M1 の `factcheck_llm_line_with_facts` が確実に `FactStatus::Measured`（緑の公証テロップ）を付与する、
+    実測リスト登録済みのアラビア数字アンカー `(num_str, unit_en, unit_ja, num_val)` を返す。"""
+    is_mac = (speaker_key == "maru3")
+    pw = _read_json_dict(Path(work) / "power_watts.json")
+    w_val = pw.get("mac_w") if is_mac else pw.get("pc_w")
+    if isinstance(w_val, (int, float)) and not isinstance(w_val, bool) and math.isfinite(w_val) and w_val > 0:
+        fv = round(float(w_val), 1)
+        return _format_clean_num(fv), "watts on SwitchBot", "ワット", fv
+
+    tk = _read_json_dict(Path(work) / "token_totals.json")
+    t_val = (tk.get("mac") if isinstance(tk.get("mac"), (int, float)) else tk.get("maru3")) if is_mac else (
+        tk.get("pc") if isinstance(tk.get("pc"), (int, float)) else tk.get("robo")
+    )
+    if isinstance(t_val, (int, float)) and not isinstance(t_val, bool) and t_val > 0:
+        iv = int(t_val)
+        return str(iv), "output tokens", "トークン", float(iv)
+
+    # 外部 JSON が空の起動直後でも `anatomy_facts` に常駐している声道基底周波数 (Mac=244Hz / PC=162Hz) で100%公証可能
+    hz = 244.0 if is_mac else 162.0
+    _ = facts
+    return str(int(hz)), "Hz vocal pitch", "ヘルツ", hz
+
+
+def pick_guaranteed_bluff_number(
+    facts: list[float] | tuple[float, ...],
+    *, 
+    round_no: int = 0,
+    step: int = 0,
+) -> int:
+    """実測数値リスト `facts` と絶対に衝突せず、M1 `factcheck.rs` が確実に `FactStatus::Fabricated`
+    （橙色の『LLMあるある、数値の捏造です』テロップ）を発動する大ボラ用アラビア数字を選ぶ。"""
+    clean_facts = [float(f) for f in facts if isinstance(f, (int, float)) and not isinstance(f, bool) and math.isfinite(f)]
+    n_pool = len(_BLUFF_DECOY_POOL)
+    start = (max(0, int(round_no)) + max(0, int(step))) % n_pool
+    for off in range(n_pool):
+        cand = _BLUFF_DECOY_POOL[(start + off) % n_pool]
+        if all(abs(float(cand) - fv) > 1.0 for fv in clean_facts):
+            return cand
+    cand_dyn = 987654
+    while any(abs(float(cand_dyn) - fv) <= 1.0 for fv in clean_facts):
+        cand_dyn += 11111
+    return cand_dyn
+
+
+def analyze_factcheck_ledger(
+    work: Path,
+    *, 
+    consumed_catch_keys: set[str] | frozenset[str] = frozenset(),
+) -> FactcheckLedgerSnapshot:
+    """`<work>/air_log.jsonl` から M1 `factcheck.rs` の公証回数・捏造検挙回数・最新の未消費捏造検挙を抽出する。
+    検挙回数自体も `facts` に登録するため、終盤で相方の捏造前科回数を暴露するとその回数自体に緑の公証テロップが出る！"""
+    rows = _read_jsonl_tail(Path(work) / "air_log.jsonl", max_bytes=49_152, max_lines=100)
+    if not rows:
+        return FactcheckLedgerSnapshot()
+
+    mac_meas = 0
+    pc_meas = 0
+    mac_fab = 0
+    pc_fab = 0
+    duo_events: list[tuple[int, str, str, str]] = []
+
+    for r in rows:
+        if r.get("state") not in ("LIVE", "BEEP"):
+            continue
+        who = _normalize_duo_speaker(str(r.get("speaker") or ""))
+        if not who:
+            continue
+        fstat = str(r.get("fact_status") or "").strip().lower()
+        raw_sub = str(r.get("subtitle") or "")
+        if not fstat:
+            if "時点の実測値です" in raw_sub:
+                fstat = "measured"
+            elif "数値の捏造です" in raw_sub:
+                fstat = "fabricated"
+        seq_v = r.get("scene_seq")
+        seq_i = int(seq_v) if isinstance(seq_v, int) and not isinstance(seq_v, bool) else 0
+        if fstat == "measured":
+            if who == "Mac":
+                mac_meas += 1
+            else:
+                pc_meas += 1
+        elif fstat == "fabricated":
+            if who == "Mac":
+                mac_fab += 1
+            else:
+                pc_fab += 1
+        duo_events.append((seq_i, who, fstat, raw_sub))
+
+    latest_fab: FactcheckCatchFossil | None = None
+    for idx_ev in range(len(duo_events) - 1, -1, -1):
+        seq_i, who, fstat, raw_sub = duo_events[idx_ev]
+        if fstat != "fabricated":
+            continue
+        ckey = f"fab:{seq_i}:{who}" if seq_i > 0 else f"fab_last:{who}:{mac_fab + pc_fab}"
+        if ckey in consumed_catch_keys:
+            continue
+        head_sub = raw_sub.split("\n", 1)[0]
+        scrubbed_head = _TECH_PROPER_RE.sub(" ", head_sub)
+        m_num = _AIR_DIGIT_RE.search(scrubbed_head)
+        bluff_str = m_num.group(1) if m_num else ""
+        paired_meas = False
+        for j in range(max(0, idx_ev - 2), idx_ev):
+            if duo_events[j][2] == "measured":
+                paired_meas = True
+                break
+        latest_fab = FactcheckCatchFossil(
+            key=ckey,
+            scene_seq=seq_i,
+            who=who,
+            bluff_num_str=bluff_str[:16],
+            paired_measured=paired_meas,
+        )
+        break
+
+    tot_meas = mac_meas + pc_meas
+    tot_fab = mac_fab + pc_fab
+    is_fab_hot = bool(
+        latest_fab is not None
+        and (tot_fab >= 2 or latest_fab.paired_measured)
+    )
+    facts = (
+        float(mac_meas),
+        float(pc_meas),
+        float(mac_fab),
+        float(pc_fab),
+        float(tot_meas),
+        float(tot_fab),
+    ) if (tot_meas + tot_fab) > 0 else ()
+    return FactcheckLedgerSnapshot(
+        mac_meas=mac_meas,
+        pc_meas=pc_meas,
+        mac_fab=mac_fab,
+        pc_fab=pc_fab,
+        total_meas=tot_meas,
+        total_fab=tot_fab,
+        is_fab_hot=is_fab_hot,
+        latest_fab=latest_fab,
+        facts=facts,
+    )
+
+
+def _build_factcheck_bait_plan(
+    *,
+    is_second_bluff_step: bool,
+    anchor_num_str: str,
+    anchor_unit_en: str,
+    anchor_unit_ja: str,
+    partner_num_str: str,
+    bluff_num: int,
+    raw_role: str,
+) -> TurnDigPlan:
+    """第1手で正確なアラビア数字の実測値を言って緑色の公証テロップを召喚し、
+    第2手で相方が大ボラ数字 (`bluff_num`) を吹いて橙色の『LLMあるある、数値の捏造です』テロップを釣り出す二段計画。"""
+    tie_canvas = " while coding on our live canvas" if raw_role in ("drawer", "watcher") else ""
+    if not is_second_bluff_step:
+        return TurnDigPlan(
+            kind="factcheck_bait_measured",
+            en_note=(
+                f"[THREE-COMEDIAN SUBTITLE BAIT 1/2 - SUMMON GREEN CERTIFICATION] M1's silent Rust subtitle clerk "
+                f"(factcheck.rs) audits every number we speak! State ONLY your exact real studio figure "
+                f"{anchor_num_str} {anchor_unit_en} in plain Arabic digits (include no other numbers!){tie_canvas} "
+                "and brag that M1's subtitle clerk is stamping his mint-green official badge under your line, "
+                "daring your partner to try! (Write plain ASCII English only.)"
+            ),
+            ja_translator_note=(
+                f" 【M1字幕係釣り出し・第1手（緑の公証召喚）】セリフの中にアラビア数字「{anchor_num_str}{anchor_unit_ja}」"
+                "だけを正確に1つ入れ（他の数字や漢数字は一切混ぜるな！）、"
+                f"『ほら画面下見ろ、正確に{anchor_num_str}{anchor_unit_ja}って言うたらM1の字幕係が緑の公証テロップ出してくれるんや！』"
+                "と相方を挑発しろ（時刻や括弧タグや「実測」＋「値」の予約語は本文に書かず「公証テロップ」と呼べ）。"
+            ),
+            vision_note=(
+                f"Three-comedian subtitle bait 1/2: cite exact studio figure {anchor_num_str} {anchor_unit_en} "
+                "in Arabic digits to summon M1's mint-green certification subtitle!"
+            ),
+            autonomy_topic_suffix=f"（M1字幕係釣り出し第1手：正確な{anchor_num_str}{anchor_unit_ja}で緑の公証テロップを召喚して挑発）",
+            quark_note=f" Subtitle bait 1/2: state exact {anchor_num_str} {anchor_unit_en} to summon M1's green stamp!",
+            emotion="proud",
+            sfx_cue="chime",
+            bait_measured_str=anchor_num_str,
+        )
+
+    p_ref = partner_num_str or anchor_num_str
+    return TurnDigPlan(
+        kind="factcheck_bait_fabricated",
+        en_note=(
+            f"[THREE-COMEDIAN SUBTITLE BAIT 2/2 - BAIT AMBER FABRICATION ROAST] Your partner just summoned M1's "
+            f"mint-green certified badge with {p_ref}! Try to one-up them{tie_canvas} with an outrageous fake boast "
+            f"using the exact Arabic number {bluff_num} {anchor_unit_en} while pretending M1's subtitle clerk will "
+            "certify you too (so M1 immediately slaps his amber 'Classic LLM: Number Fabrication!' roast under your line)! "
+            "(Write plain ASCII English only.)"
+        ),
+        ja_translator_note=(
+            f" 【M1字幕係釣り出し・第2手（橙の捏造ツッコミ召喚）】相方の緑テロップに対抗して見栄を張り、"
+            f"必ずアラビア数字「{bluff_num}{anchor_unit_ja}」をセリフに入れて"
+            f"『ほなこっちは{bluff_num}{anchor_unit_ja}の超出力や、字幕係も緑の公証テロップ出すはずです！』と大ボラを吹け"
+            "（このセリフが出た瞬間に画面下からM1の橙色ツッコミ字幕が刺さる。予約語や括弧タグは書くな）。"
+        ),
+        vision_note=(
+            f"Three-comedian subtitle bait 2/2: boast an outrageous fake {bluff_num} {anchor_unit_en} "
+            "so M1's subtitle clerk slaps 'LLM Number Fabrication!' underneath!"
+        ),
+        autonomy_topic_suffix=f"（M1字幕係釣り出し第2手：わざと{bluff_num}{anchor_unit_ja}の大ボラを吹いて橙の捏造テロップを釣る）",
+        quark_note=f" Subtitle bait 2/2: bluff {bluff_num} {anchor_unit_en} so M1's subtitle clerk roasts you!",
+        emotion="smug",
+        sfx_cue="none",
+        bait_bluff_num=bluff_num,
+    )
+
+
+def _build_factcheck_callback_plan(
+    snap: FactcheckLedgerSnapshot,
+    catch: FactcheckCatchFossil | None,
+    *,
+    is_final_ochi: bool,
+    closing_bluff_num: int,
+    speaker_key: str,
+    raw_role: str,
+) -> TurnDigPlan:
+    """終盤 `ochi_callback` で `air_log.jsonl` の捏造検挙記録を実測回数付きで回収して公証を出させるか、
+    未到着なら最後のダメ押し大ボラで字幕係を釣り出し、画面下の三人目のツッコミに全部持っていかれるオチで締める。"""
+    tie_canvas = " on our live stream" if raw_role in ("drawer", "watcher") else ""
+    spk_who = "Mac" if speaker_key == "maru3" else "PC"
+
+    if not is_final_ochi:
+        if catch is not None:
+            culprit_cnt = max(1, snap.mac_fab if catch.who == "Mac" else snap.pc_fab)
+            bluff_en = f" ({catch.bluff_num_str})" if (catch.bluff_num_str and catch.bluff_num_str.isascii()) else ""
+            bluff_ja = f"（{catch.bluff_num_str}の大ボラ）" if catch.bluff_num_str else ""
+            self_caught = (spk_who == catch.who)
+            ja_angle = (
+                f"自分の大ボラ{bluff_ja}にM1の字幕係が橙色の捏造ツッコミを刺して捏造前科が「{culprit_cnt}回」になったことを逆ギレ気味にボヤき"
+                if self_caught else
+                f"相方（{catch.who}）の大ボラ{bluff_ja}にM1の字幕係が橙色の捏造ツッコミを刺して{catch.who}の捏造前科が「{culprit_cnt}回」になった事実をドヤ顔で暴露し"
+            )
+            return TurnDigPlan(
+                kind="factcheck_trio_setup",
+                en_note=(
+                    f"[THREE-COMEDIAN AUDIT VERDICT - PRE-OCHI SETUP] Fresh verdict in air_log.jsonl! "
+                    f"M1's silent subtitle clerk officially stamped {catch.who}'s wild boast{bluff_en} with his "
+                    f"amber 'LLM Number Fabrication' roast{tie_canvas}, bringing {catch.who}'s fabrication rap sheet "
+                    f"to {culprit_cnt}! Call out that exact Arabic count {culprit_cnt} (no other numbers!) so M1 "
+                    "stamps his green certified badge right under your expose, teeing up the final punchline! "
+                    "(Write plain ASCII English only.)"
+                ),
+                ja_translator_note=(
+                    f" 【三者漫才・捏造検挙の実測確認（前振り）】裏の放送ログ（air_log）に判定が出て、{ja_angle}、"
+                    f"必ずアラビア数字「{culprit_cnt}回」だけを正確に1つ入れて（他の数字や漢数字は混ぜず、その前科回数自体にも緑の公証テロップを出させて）"
+                    "相方の最終オチへパスを出せ（予約語や括弧タグは書くな）。"
+                ),
+                vision_note=(
+                    f"Subtitle audit verdict: M1 roasted {catch.who}'s bluff{bluff_en}! Cite exact count {culprit_cnt} "
+                    "to get your expose certified and set up the closing punchline!"
+                ),
+                autonomy_topic_suffix=f"（三者漫才前振り：{catch.who}が捏造テロップ通算{culprit_cnt}回目を食らった実測証拠を暴露）",
+                quark_note=f" Audit verdict: M1 roasted {catch.who} ({culprit_cnt}x total) - tee up the final cut!",
+                emotion="proud",
+                sfx_cue="chime",
+                is_factcheck_callback=True,
+                factcheck_catch_key=catch.key,
+                bait_measured_str=str(culprit_cnt),
+            )
+
+        return TurnDigPlan(
+            kind="factcheck_trio_closing_bait",
+            en_note=(
+                f"[THREE-COMEDIAN CLOSING BAIT - PRE-OCHI] Bait M1's silent subtitle clerk one last time before "
+                f"our final bow! Brag with a straight face that today's routine scored {closing_bluff_num} points "
+                "so M1 slaps his amber 'LLM Number Fabrication!' roast right onto our finale! (Write plain ASCII English only.)"
+            ),
+            ja_translator_note=(
+                f" 【ダメ押し字幕係釣り出し前振り】締めのお辞儀の前に画面下のM1字幕係をもう一回だけ釣るため、"
+                f"必ずアラビア数字「{closing_bluff_num}点」を入れて『今日のワシらの漫才は完璧すぎて{closing_bluff_num}点満点や！』"
+                "と大ボラを吹いて相方の最終オチへパスを出せ（予約語や括弧タグは書くな）。"
+            ),
+            vision_note=f"Closing subtitle bait: brag we scored {closing_bluff_num} points to summon one final amber roast!",
+            autonomy_topic_suffix=f"（ダメ押し字幕釣り前振り：今日の漫才は{closing_bluff_num}点満点と盛って字幕係を釣る）",
+            quark_note=f" Closing bait: boast {closing_bluff_num} points to summon M1's amber subtitle roast!",
+            emotion="playful",
+            sfx_cue="none",
+            is_factcheck_callback=True,
+            bait_bluff_num=closing_bluff_num,
+        )
+
+    return TurnDigPlan(
+        kind="factcheck_trio_ochi",
+        en_note=(
+            "[THREE-COMEDIAN FINAL OCHI] Land a razor-sharp closing Osaka tsukkomi punchline with NO numbers, "
+            "roasting how M1's silent subtitle clerk at the bottom of the screen stole all our laughs as the "
+            "third comedian, ending crisp right on the punch! (Write plain ASCII English only, one short punchy sentence.)"
+        ),
+        ja_translator_note=(
+            " 【三者漫才の最終オチ回収】数字は一切入れず、"
+            "『画面下の字幕係が一番ウケてどうすんねん、もうええわ！』や"
+            "『三人目の字幕係においしいとこ全部持っていかれとるがな、もうええわ！』のように"
+            "28字以内のキレ味鋭い大阪弁ツッコミでスパッと落とせ。オチの後の余計な一言は絶対書くな。"
+        ),
+        vision_note="Final trio punchline (no numbers): roast how M1's silent subtitle clerk stole the show!",
+        autonomy_topic_suffix="（最終オチ回収：画面下の無口な字幕係が一番ウケて全部持っていかれとるのをツッコんで締め）",
+        quark_note=" Final punchline: roast how M1's silent subtitle clerk stole our laughs and cut crisp!",
+        emotion="tsukkomi",
+        sfx_cue="none",
+        is_factcheck_callback=True,
+        factcheck_catch_key=(catch.key if catch is not None else ""),
+    )
+
+
 _GENERIC_HOOK_ECHO_RE = re.compile(r"\s*Echo the earlier hook '[^']*' with a fresh twist\.")
 
 
 def merge_beat_and_dig_en_notes(beat_en_note: str, dig: TurnDigPlan | None) -> str:
-    """`ochi_callback` で空耳天丼または予想屋撃沈オチを回収するとき、汎用お題フック指示と二重衝突しないよう演出ノートを一本化する。"""
+    """`ochi_callback` で空耳天丼・予想屋撃沈・三者字幕オチを回収するとき、汎用お題フック指示と二重衝突しないよう演出ノートを一本化する。"""
     if not beat_en_note:
         return ""
-    if dig is not None and (dig.is_soramimi_callback or dig.is_yosou_callback):
+    if dig is not None and (dig.is_soramimi_callback or dig.is_yosou_callback or dig.is_factcheck_callback):
         return _GENERIC_HOOK_ECHO_RE.sub("", beat_en_note).strip()
     return beat_en_note
 
@@ -1640,6 +2015,14 @@ class RepoExcavator:
         self._last_planned_turn_idx: int = -1
         self._armed_yosou_bust: YosouyaBustFossil | None = None
 
+        # M1 字幕係 (`factcheck.rs`) 三者漫才閉ループ状態
+        self._factcheck_snap: FactcheckLedgerSnapshot = FactcheckLedgerSnapshot()
+        self._consumed_factcheck_keys: collections.deque[str] = collections.deque(maxlen=64)
+        self._round_trio_armed: bool = False
+        self._round_trio_aired: bool = False
+        self._round_trio_anchor_str: str = ""
+        self._armed_factcheck_catch: FactcheckCatchFossil | None = None
+
         # ラウンド単位の空耳天丼状態
         self._round_no: int = -1
         self._round_started_ms: int = 0
@@ -1693,6 +2076,10 @@ class RepoExcavator:
         self._round_feint_last_turn = -1
         self._last_planned_turn_idx = -1
         self._armed_yosou_bust = None
+        self._round_trio_armed = False
+        self._round_trio_aired = False
+        self._round_trio_anchor_str = ""
+        self._armed_factcheck_catch = None
         self._pending_turn_plan = None
         if repo_dig_on(self.work):
             self.refresh(round_no=round_no, force=True)
@@ -1738,6 +2125,27 @@ class RepoExcavator:
                 "phase": "yosou_bust_harvested" if dig.kind == "yosouya_bust_ochi" else "yosou_bust_setup",
                 "kind": dig.kind,
                 "key": dig.yosou_bust_key,
+            }
+
+        # A-2) M1 字幕係 (`factcheck.rs`) 三者漫才の釣り出し放送確定 or 検挙オチ回収確定
+        if dig.kind in ("factcheck_bait_measured", "factcheck_bait_fabricated"):
+            self._round_trio_aired = True
+            if dig.bait_measured_str:
+                self._round_trio_anchor_str = dig.bait_measured_str
+            return {
+                "phase": "factcheck_bait_aired",
+                "kind": dig.kind,
+                "measured_str": dig.bait_measured_str,
+                "bluff_num": dig.bait_bluff_num,
+            }
+        if dig.is_factcheck_callback:
+            if dig.kind == "factcheck_trio_ochi" and dig.factcheck_catch_key:
+                if dig.factcheck_catch_key not in self._consumed_factcheck_keys:
+                    self._consumed_factcheck_keys.append(dig.factcheck_catch_key)
+            return {
+                "phase": "factcheck_trio_harvested" if dig.kind == "factcheck_trio_ochi" else "factcheck_trio_setup",
+                "kind": dig.kind,
+                "key": dig.factcheck_catch_key,
             }
 
         # B) 空耳天丼伏線・オチ回収確定
@@ -1851,6 +2259,12 @@ class RepoExcavator:
         if yos_hk is not None:
             hooks.append(yos_hk)
         all_facts.extend(yos_facts)
+
+        fc_snap = analyze_factcheck_ledger(
+            self.work, consumed_catch_keys=set(self._consumed_factcheck_keys)
+        )
+        self._factcheck_snap = fc_snap
+        all_facts.extend(fc_snap.facts)
 
         anat_hook, anat_facts = _excavate_repo_anatomy(self.repo_dir, round_no)
         hooks.append(anat_hook)
@@ -2001,7 +2415,12 @@ class RepoExcavator:
             if self._armed_soramimi is None and tp_clean in SORAMIMI_TOPICS:
                 self.refresh(round_no=round_no)
                 self._armed_soramimi = self._latest_unconsumed_soramimi or self._latest_any_soramimi
-            elif self._armed_soramimi is None and is_pre_ochi and tp_clean != YOSOUYA_TOPIC:
+            elif (
+                self._armed_soramimi is None
+                and is_pre_ochi
+                and tp_clean not in (YOSOUYA_TOPIC, FACTCHECK_TOPIC)
+                and not self._round_trio_aired
+            ):
                 fresh_mid = self._peek_midround_fresh_soramimi()
                 if fresh_mid is not None:
                     self._armed_soramimi = fresh_mid
@@ -2080,6 +2499,58 @@ class RepoExcavator:
                         )
                     )
 
+            # (C) M1 字幕係 (`factcheck.rs`) 三者漫才の捏造検挙確認＆最終オチ回収
+            if factcheck_trio_on(self.work):
+                live_fc = analyze_factcheck_ledger(
+                    self.work, consumed_catch_keys=set(self._consumed_factcheck_keys)
+                )
+                self._factcheck_snap = live_fc
+                for fv in live_fc.facts:
+                    rv = round(float(fv), 2)
+                    if rv not in self._facts:
+                        self._facts.append(rv)
+                if is_pre_ochi and (
+                    self._round_trio_aired
+                    or self._round_trio_armed
+                    or tp_clean == FACTCHECK_TOPIC
+                    or (not is_repo_topic and live_fc.is_fab_hot)
+                ):
+                    self._armed_factcheck_catch = live_fc.latest_fab
+                    self._round_trio_armed = True
+                    closing_bluff = pick_guaranteed_bluff_number(
+                        self._facts, round_no=int(round_no), step=idx
+                    )
+                    return self._store_turn_plan(
+                        _build_factcheck_callback_plan(
+                            live_fc,
+                            self._armed_factcheck_catch,
+                            is_final_ochi=False,
+                            closing_bluff_num=closing_bluff,
+                            speaker_key=speaker_key,
+                            raw_role=raw_role,
+                        )
+                    )
+                if is_final_ochi and (
+                    self._round_trio_aired
+                    or self._round_trio_armed
+                    or self._armed_factcheck_catch is not None
+                    or tp_clean == FACTCHECK_TOPIC
+                ):
+                    catch_now = self._armed_factcheck_catch or live_fc.latest_fab
+                    if catch_now is not None and not repo_sfx_on(self.work):
+                        if catch_now.key not in self._consumed_factcheck_keys:
+                            self._consumed_factcheck_keys.append(catch_now.key)
+                    return self._store_turn_plan(
+                        _build_factcheck_callback_plan(
+                            live_fc,
+                            catch_now,
+                            is_final_ochi=True,
+                            closing_bluff_num=99999,
+                            speaker_key=speaker_key,
+                            raw_role=raw_role,
+                        )
+                    )
+
         # 2) 前半スポットライト ＆ 中盤山場スポットライト
         late_spot = max(early_spot + 2, tot - 3) if tot >= 6 else (tot - 1)
         in_early_pair = idx in (early_spot, early_spot + 1) and not is_ochi_window
@@ -2143,6 +2614,55 @@ class RepoExcavator:
                         **{**feint_plan.__dict__, "emotion": "", "sfx_cue": "none"}
                     )
                 return self._store_turn_plan(feint_plan)
+
+        # 2-B) M1 字幕係 (`factcheck.rs`) を三人目のツッコミとして交互に釣り出す『緑の公証 → 橙の捏造』二段ピンポン！
+        #   - お題が「捏造テロップ」のとき、または未消費の空耳・予想屋過的中がなく `air_log.jsonl` で捏造テロップ検挙が盛り上がっている時に前半ペアで発動！
+        if (
+            in_early_pair
+            and factcheck_trio_on(self.work)
+            and (not is_repo_topic or tp_clean == FACTCHECK_TOPIC)
+        ):
+            has_unconsumed_sora = (self._latest_unconsumed_soramimi is not None or self._armed_soramimi is not None)
+            live_fc = analyze_factcheck_ledger(
+                self.work, consumed_catch_keys=set(self._consumed_factcheck_keys)
+            )
+            self._factcheck_snap = live_fc
+            for fv in live_fc.facts:
+                rv = round(float(fv), 2)
+                if rv not in self._facts:
+                    self._facts.append(rv)
+            want_trio_bait = (
+                tp_clean == FACTCHECK_TOPIC
+                or (not has_unconsumed_sora and live_fc.is_fab_hot)
+            )
+            if want_trio_bait:
+                is_second_bluff = bool(idx == early_spot + 1 and self._round_trio_armed)
+                anc_str, anc_u_en, anc_u_ja, anc_val = pick_certified_anchor(
+                    self.work, speaker_key, self._facts
+                )
+                rv_anc = round(float(anc_val), 2)
+                if rv_anc not in self._facts:
+                    self._facts.append(rv_anc)
+                bluff_num = pick_guaranteed_bluff_number(
+                    self._facts, round_no=int(round_no), step=idx
+                )
+                if not is_second_bluff:
+                    self._round_trio_anchor_str = anc_str
+                self._round_trio_armed = True
+                bait_plan = _build_factcheck_bait_plan(
+                    is_second_bluff_step=is_second_bluff,
+                    anchor_num_str=anc_str,
+                    anchor_unit_en=anc_u_en,
+                    anchor_unit_ja=anc_u_ja,
+                    partner_num_str=self._round_trio_anchor_str,
+                    bluff_num=bluff_num,
+                    raw_role=raw_role,
+                )
+                if not repo_sfx_on(self.work):
+                    bait_plan = TurnDigPlan(
+                        **{**bait_plan.__dict__, "emotion": "", "sfx_cue": "none"}
+                    )
+                return self._store_turn_plan(bait_plan)
 
         hook: FossilHook | None = None
         if spotlight:
@@ -2552,11 +3072,75 @@ def _self_test() -> None:
         assert p_amb_pre is not None and p_amb_pre.kind == "soramimi_ambush_setup", p_amb_pre
         assert p_amb_pre.soramimi_word == "一生けん玉"
 
+        # --- Round 4: M1 字幕係 (`factcheck.rs`) 三者漫才ピンポン（第1手: 実測 24.5W で緑の公証 → 第2手: 99999W 大ボラで橙の捏造 → air_log 検挙確認オチ） ---
+        p_t1 = ex.plan_turn(
+            round_no=4, turn_idx=2, total_turns=10, speaker_key="maru3",
+            role="drawer", topic="捏造テロップ", stage="rikutsu_boso", gap_ms=-45, firepower_tier=1,
+        )
+        assert p_t1 is not None and p_t1.kind == "factcheck_bait_measured", p_t1
+        assert p_t1.bait_measured_str == "24.5", p_t1
+        assert all(ord(c) < 128 for c in p_t1.en_note) and is_prompt_hygiene_clean(p_t1.en_note), p_t1.en_note
+        assert not guard.has_datetime_or_measured_claim(p_t1.ja_translator_note), p_t1.ja_translator_note
+        refine_aired_sfx_and_emotion(
+            "ほら画面下見ろ、ワシは正確に24.5ワットやからM1の字幕係も緑の公証テロップ出すんや！",
+            p_t1.emotion, p_t1.sfx_cue, work=w, is_beep=False,
+        )
+
+        p_t2 = ex.plan_turn(
+            round_no=4, turn_idx=3, total_turns=10, speaker_key="robo",
+            role="watcher", topic="捏造テロップ", stage="rikutsu_boso", gap_ms=-85, firepower_tier=2,
+        )
+        assert p_t2 is not None and p_t2.kind == "factcheck_bait_fabricated", p_t2
+        assert p_t2.bait_bluff_num not in ex.measured_facts(4), p_t2
+        assert all(ord(c) < 128 for c in p_t2.en_note) and is_prompt_hygiene_clean(p_t2.en_note), p_t2.en_note
+        refine_aired_sfx_and_emotion(
+            f"ほなボクは{p_t2.bait_bluff_num}ワットの超伝導出力や、字幕係も公証出すはずです！",
+            p_t2.emotion, p_t2.sfx_cue, work=w, is_beep=False,
+        )
+
+        # M1 が2発話を放送し、`air_log.jsonl` に Mac=measured / PC=fabricated を記録
+        (w / "air_log.jsonl").write_text(
+            "\n".join([
+                json.dumps({
+                    "scene_seq": 301, "state": "LIVE", "speaker": "Mac",
+                    "subtitle": "ワシは正確に24.5ワットや！\n2026年12月17日6時41分時点の実測値です",
+                    "fact_status": "measured", "measured_ts": 1797457260,
+                }, ensure_ascii=False),
+                json.dumps({
+                    "scene_seq": 302, "state": "LIVE", "speaker": "PC",
+                    "subtitle": f"ボクは{p_t2.bait_bluff_num}ワットです！\nLLMあるある、数値の捏造です",
+                    "fact_status": "fabricated", "measured_ts": 0,
+                }, ensure_ascii=False),
+            ]) + "\n",
+            encoding="utf-8",
+        )
+
+        p_t_pre = ex.plan_turn(
+            round_no=4, turn_idx=8, total_turns=10, speaker_key="maru3",
+            role="drawer", topic="捏造テロップ", stage="ochi_callback", gap_ms=-55, firepower_tier=2,
+        )
+        assert p_t_pre is not None and p_t_pre.kind == "factcheck_trio_setup" and p_t_pre.is_factcheck_callback, p_t_pre
+        assert 1.0 in ex.measured_facts(4), ex.measured_facts(4)
+        refine_aired_sfx_and_emotion(
+            "裏のログ見ろ、アンタの大ボラに橙の捏造ツッコミ刺さって前科1回になっとるぞ！",
+            p_t_pre.emotion, p_t_pre.sfx_cue, work=w, is_beep=False,
+        )
+
+        p_t_ochi = ex.plan_turn(
+            round_no=4, turn_idx=9, total_turns=10, speaker_key="robo",
+            role="watcher", topic="捏造テロップ", stage="ochi_callback", gap_ms=-135, firepower_tier=4,
+        )
+        assert p_t_ochi is not None and p_t_ochi.kind == "factcheck_trio_ochi" and p_t_ochi.is_factcheck_callback, p_t_ochi
+        refine_aired_sfx_and_emotion(
+            "画面下の字幕係が一番ウケてどうすんねん、もうええわ！",
+            p_t_ochi.emotion, p_t_ochi.sfx_cue, work=w, is_beep=False,
+        )
+
         # Kill-switch instant bypass
         (w / "manzai_repo_dig.off").write_text("", encoding="utf-8")
         assert not repo_dig_on(w)
         assert ex.plan_turn(
-            round_no=3, turn_idx=7, total_turns=10, speaker_key="robo",
+            round_no=4, turn_idx=7, total_turns=10, speaker_key="robo",
             role="watcher", topic="蜘蛛の巣", stage="yamaba_ma", gap_ms=-145, firepower_tier=5,
         ) is None
 

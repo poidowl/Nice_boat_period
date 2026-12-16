@@ -684,6 +684,197 @@ class RepoDigTests(unittest.TestCase):
             self.assertFalse(show._active_dig.is_yosou_callback)
             self.assertEqual(json.loads((w / "stage.json").read_text(encoding="utf-8"))["blocking"], "std")
 
+    def test_factcheck_trio_anchor_bluff_hygiene_and_rust_factcheck_contract(self):
+        import re as _re
+
+        def _simulate_rust_factcheck(line: str, measured_facts: list[float]) -> str:
+            """`src/factcheck.rs` の `factcheck_llm_line_with_facts` と等価な厳密判定ミラー。"""
+            if guard.has_unfilled_placeholder(line) or guard.has_datetime_or_measured_claim(line):
+                return "drop"
+            scrubbed = _re.sub(
+                r"\b(?:RTX4060|RTX4090|Gefo4060|WebGL2|Qwen4|Qwen3|35B|30B|A3B|4060|M[1-6]|[23]D|[48]K)\b",
+                "◇",
+                line,
+                flags=_re.I,
+            )
+            nums = [float(x) for x in _re.findall(r"\d+(?:\.\d+)?", scrubbed)]
+            if "ゼロ" in scrubbed:
+                nums.append(0.0)
+            no_digits = _re.sub(r"\d+(?:\.\d+)?", "◇", scrubbed.replace("ゼロ", "◇"))
+            for idiom in ("一人", "二人", "三人", "一番", "一緒", "一言", "一つ", "一回" if False else "一発"):
+                no_digits = no_digits.replace(idiom, "◇")
+            has_kanji_num = bool(_re.search(r"[零〇百千億兆]|[一二三四五六七八九十万][秒分時日週月年回度人円割個本枚件台倍点歳匹杯%％ワパキメギデ一二三四五六七八九十百千万]", no_digits))
+            if not nums and not has_kanji_num:
+                return "none"
+            if not has_kanji_num and nums and all(
+                any(abs(n - f) <= 0.055 or abs(n - round(f)) < 1e-6 for f in measured_facts)
+                for n in nums
+            ):
+                return "measured"
+            return "fabricated"
+
+        with tempfile.TemporaryDirectory() as d:
+            w = Path(d)
+            # 1) 空ディレクトリでも声道基底周波数 (Mac=244Hz / PC=162Hz) アンカーが必ず返る
+            ns_mac, ue_mac, uj_mac, nv_mac = rd.pick_certified_anchor(w, "maru3")
+            ns_pc, ue_pc, uj_pc, nv_pc = rd.pick_certified_anchor(w, "robo")
+            self.assertEqual((ns_mac, uj_mac, nv_mac), ("244", "ヘルツ", 244.0))
+            self.assertEqual((ns_pc, uj_pc, nv_pc), ("162", "ヘルツ", 162.0))
+
+            # 2) プール候補が全て facts に含まれる極端ケースでも絶対に衝突しない大ボラ数字を生成する
+            crowded_facts = [24.5, 178.2, 244.0, 162.0, 99999.0, 88888.0, 77777.0, 555555.0, 333333.0]
+            bluff = rd.pick_guaranteed_bluff_number(crowded_facts, round_no=3, step=2)
+            self.assertTrue(all(abs(float(bluff) - f) > 1.0 for f in crowded_facts), bluff)
+
+            # 3) 全4ビートのプロンプト衛生・7-bit ASCII・予約語ゼロ・Rust factcheck 4段遷移を厳密検証
+            snap = rd.FactcheckLedgerSnapshot(
+                mac_meas=3, pc_meas=1, mac_fab=1, pc_fab=2,
+                total_meas=4, total_fab=3, is_fab_hot=True,
+                latest_fab=rd.FactcheckCatchFossil(
+                    key="fab:310:PC", scene_seq=310, who="PC", bluff_num_str="99999", paired_measured=True,
+                ),
+                facts=(3.0, 1.0, 1.0, 2.0, 4.0, 3.0),
+            )
+            for spk in ("maru3", "robo"):
+                plans = [
+                    rd._build_factcheck_bait_plan(
+                        is_second_bluff_step=False, anchor_num_str="24.5",
+                        anchor_unit_en="watts on SwitchBot", anchor_unit_ja="ワット",
+                        partner_num_str="24.5", bluff_num=99999, raw_role="drawer",
+                    ),
+                    rd._build_factcheck_bait_plan(
+                        is_second_bluff_step=True, anchor_num_str="178.2",
+                        anchor_unit_en="watts on SwitchBot", anchor_unit_ja="ワット",
+                        partner_num_str="24.5", bluff_num=99999, raw_role="watcher",
+                    ),
+                    rd._build_factcheck_callback_plan(
+                        snap, snap.latest_fab, is_final_ochi=False, closing_bluff_num=88888,
+                        speaker_key=spk, raw_role="drawer",
+                    ),
+                    rd._build_factcheck_callback_plan(
+                        snap, None, is_final_ochi=False, closing_bluff_num=88888,
+                        speaker_key=spk, raw_role="drawer",
+                    ),
+                    rd._build_factcheck_callback_plan(
+                        snap, snap.latest_fab, is_final_ochi=True, closing_bluff_num=88888,
+                        speaker_key=spk, raw_role="watcher",
+                    ),
+                ]
+                for pl in plans:
+                    for en_field in (pl.en_note, pl.vision_note, pl.quark_note):
+                        self.assertTrue(all(32 <= ord(c) <= 126 for c in en_field), en_field)
+                        self.assertTrue(bool(guard.clean_en(en_field, max_chars=500)), en_field)
+                    blob = f"{pl.en_note} {pl.ja_translator_note} {pl.vision_note} {pl.quark_note} {pl.autonomy_topic_suffix}"
+                    self.assertFalse(guard.has_unfilled_placeholder(blob), blob)
+                    self.assertFalse(guard.has_datetime_or_measured_claim(blob), blob)
+                    self.assertTrue(rd.is_prompt_hygiene_clean(blob), blob)
+
+            live_facts = [24.5, 178.2, 244.0, 162.0, *snap.facts]
+            self.assertEqual(
+                _simulate_rust_factcheck("ほら画面下見ろ、ワシは正確に24.5ワットやからM1の字幕係が緑の公証テロップ出すんや！", live_facts),
+                "measured",
+            )
+            self.assertEqual(
+                _simulate_rust_factcheck("ほなボクは99999ワットの超出力や、字幕係も緑の公証テロップ出すはずです！", live_facts),
+                "fabricated",
+            )
+            self.assertEqual(
+                _simulate_rust_factcheck("裏のログ見ろ、アンタの大ボラに橙の捏造ツッコミ刺さって前科2回になっとるぞ！", live_facts),
+                "measured",
+            )
+            self.assertEqual(
+                _simulate_rust_factcheck("画面下の字幕係が一番ウケてどうすんねん、もうええわ！", live_facts),
+                "none",
+            )
+
+    def test_factcheck_trio_closed_loop_through_live_show_explicit_and_organic_air_log(self):
+        with tempfile.TemporaryDirectory() as d:
+            w = Path(d)
+            _seed_backstage_strata(w)
+            (w / "mimi_kansa.jsonl").write_text("", encoding="utf-8")
+            (w / "yosou_kouzu.jsonl").write_text("", encoding="utf-8")
+
+            a = L.build_args(["--work", d, "--no-mc", "--no-detect-model", "--beep-rate", "0", "--ahead", "30"])
+            L.apply_cast(a)
+            b_robo = FakeBrain("robo", "PC")
+            b_maru = FakeBrain("maru3", "Mac")
+            show = L.Show(a, brains={"robo": b_robo, "maru3": b_maru})
+
+            # --- Round 1: お題「捏造テロップ」で緑の公証召喚 -> 橙の捏造召喚 -> air_log 検挙回数公証暴露 -> 最終オチ ---
+            show.round = 1
+            show._begin_round_beats(10)
+
+            show._activate_turn_beat(2, "maru3", "drawer", "捏造テロップ")
+            self.assertEqual(show._active_dig.kind, "factcheck_bait_measured")
+            self.assertEqual(show._active_dig.bait_measured_str, "24.5")
+            self.assertTrue(show.air_llm("maru3", "drawer", "捏造テロップ"))
+            self.assertIn("[THREE-COMEDIAN SUBTITLE BAIT 1/2", str(b_maru.seen_chat[-1][1]))
+            self.assertIn("【M1字幕係釣り出し・第1手（緑の公証召喚）】", b_maru.seen_beat_hints[-1])
+
+            show._activate_turn_beat(3, "robo", "watcher", "捏造テロップ")
+            self.assertEqual(show._active_dig.kind, "factcheck_bait_fabricated")
+            bluff_used = show._active_dig.bait_bluff_num
+            self.assertGreater(bluff_used, 10000)
+            self.assertTrue(show.air_llm("robo", "watcher", "捏造テロップ"))
+            spooled_t3 = json.loads(sorted((w / "manzai_spool").glob("*.json"))[-1].read_text(encoding="utf-8"))
+            self.assertNotIn(float(bluff_used), spooled_t3.get("facts") or [])
+
+            # M1 が2発話をオンエアし、`air_log.jsonl` に measured + fabricated を刻む
+            (w / "air_log.jsonl").write_text(
+                "\n".join([
+                    json.dumps({
+                        "scene_seq": 501, "state": "LIVE", "speaker": "Mac",
+                        "subtitle": "ワシは正確に24.5ワットや！\n2026年12月17日6時45分時点の実測値です",
+                        "fact_status": "measured", "measured_ts": 1797457500,
+                    }, ensure_ascii=False),
+                    json.dumps({
+                        "scene_seq": 502, "state": "LIVE", "speaker": "PC",
+                        "subtitle": f"ボクは{bluff_used}ワットです！\nLLMあるある、数値の捏造です",
+                        "fact_status": "fabricated", "measured_ts": 0,
+                    }, ensure_ascii=False),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+
+            show._activate_turn_beat(8, "maru3", "drawer", "捏造テロップ")
+            self.assertEqual(show._active_dig.kind, "factcheck_trio_setup")
+            self.assertTrue(show._active_dig.is_factcheck_callback)
+            self.assertEqual(show._active_dig.sfx_cue, "chime")
+            self.assertTrue(show.air_llm("maru3", "drawer", "捏造テロップ"))
+            spooled_t8 = json.loads(sorted((w / "manzai_spool").glob("*.json"))[-1].read_text(encoding="utf-8"))
+            self.assertIn(1.0, spooled_t8.get("facts") or [])
+
+            show._activate_turn_beat(9, "robo", "watcher", "捏造テロップ")
+            self.assertEqual(show._active_dig.kind, "factcheck_trio_ochi")
+            self.assertEqual(show._active_dig.sfx_cue, "none")
+            self.assertEqual(show._active_dig.emotion, "tsukkomi")
+            self.assertTrue(show.air_llm("robo", "watcher", "捏造テロップ"))
+            self.assertIn("fab:502:PC", show.repo_dig._consumed_factcheck_keys)
+
+            # --- Round 2: 通常お題（「重力ピンボール」）でも air_log に新着捏造検挙 (`is_fab_hot`) が溜まれば自律発動し、
+            #     `manzai_factcheck_trio.off` で 0秒ホットオフできること ---
+            with (w / "air_log.jsonl").open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({
+                    "scene_seq": 510, "state": "LIVE", "speaker": "Mac",
+                    "subtitle": "ワシのGPUは88888コアや！\nLLMあるある、数値の捏造です",
+                    "fact_status": "fabricated", "measured_ts": 0,
+                }, ensure_ascii=False) + "\n")
+
+            show.round = 2
+            show._begin_round_beats(10)
+            show._activate_turn_beat(2, "maru3", "drawer", "重力ピンボール")
+            self.assertEqual(show._active_dig.kind, "factcheck_bait_measured")
+
+            # 検挙済みキーを消費させた状態で未到着フォールバック (`factcheck_trio_closing_bait`) も検証
+            show.repo_dig._consumed_factcheck_keys.append("fab:510:Mac")
+            show.repo_dig._round_trio_aired = True
+            show._activate_turn_beat(8, "maru3", "drawer", "重力ピンボール")
+            self.assertEqual(show._active_dig.kind, "factcheck_trio_closing_bait")
+
+            (w / "manzai_factcheck_trio.off").write_text("", encoding="utf-8")
+            show._activate_turn_beat(9, "robo", "watcher", "重力ピンボール")
+            self.assertFalse(show._active_dig.is_factcheck_callback)
+
 
 if __name__ == "__main__":
     unittest.main()
