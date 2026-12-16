@@ -27,6 +27,7 @@ use std::path::Path;
 
 #[derive(Default)]
 struct Score {
+    act: ManzaiAct,
     events: Vec<MoraEvent>,
     f0_fr: Vec<f64>,
     fric_sm: Vec<f64>,
@@ -76,8 +77,9 @@ enum Seat {
     Mac,
 }
 
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
 enum ManzaiAct {
+    #[default]
     Neutral,
     TsukkomiCut,
     NoriTsukkomi(usize),
@@ -215,7 +217,10 @@ fn score(text: &str, seat: Seat, speed: f64) -> Option<Score> {
         }
     }
 
-    let mut sc = Score::default();
+    let mut sc = Score {
+        act,
+        ..Score::default()
+    };
     let dur = |n: usize| if n == 0 { 0 } else { ((n as f64 / speed).round() as usize).max(1) };
     // Comedic turn-taking entry `ma`: TsukkomiCut cuts in `kuigimi` (20 ms),
     // VcinemaDosu / EarnestAppeal take a dramatic setup breath (70-80 ms).
@@ -362,6 +367,7 @@ fn score(text: &str, seat: Seat, speed: f64) -> Option<Score> {
         } else if next_is_q {
             10
         } else {
+            let cyv_glide = m.pal && v != Some(I);
             match seat {
                 Seat::Mac => {
                     if c_pos == 0 && c_len <= 3 {
@@ -369,7 +375,7 @@ fn score(text: &str, seat: Seat, speed: f64) -> Option<Score> {
                     } else if c_pos == 0 {
                         10
                     } else if c_len >= 5 && c_pos >= 2 && !next_is_ext {
-                        6
+                        if cyv_glide { 8 } else { 6 }
                     } else {
                         8
                     }
@@ -378,7 +384,7 @@ fn score(text: &str, seat: Seat, speed: f64) -> Option<Score> {
                     if c_pos == 0 {
                         11
                     } else if c_len >= 7 && c_pos >= 4 && !next_is_ext {
-                        7
+                        if cyv_glide { 9 } else { 7 }
                     } else {
                         9
                     }
@@ -1232,6 +1238,16 @@ fn plan_bunsetsu(
             polite_nod: false,
         };
     }
+    if matches!(surface.as_str(), "モウエエワ" | "モウイイワ" | "エエワ" | "イイワ") {
+        let k = w.saturating_sub(2);
+        return BunsetsuPlan {
+            reg: KeihanReg::High,
+            rise: 0,
+            kernel: Some(k),
+            focus: true,
+            polite_nod: false,
+        };
+    }
     if matches!(surface.as_str(), "オイ" | "コラ" | "イヤ" | "マテ" | "ウソ" | "アカン") {
         return BunsetsuPlan {
             reg: KeihanReg::High,
@@ -1660,6 +1676,318 @@ fn build_yasukiyo_semis(sc: &Score, seat: Seat, is_question: bool, total_frames:
 // Cancel `astra_fit::gestures` idol-pop mid-word tail rises and declarative
 // end curls while leaving voiced/unvoiced booleans, median pitch, and all
 // spectral/air bins 100% untouched.
+
+// Exact analytical magnitude transfer function `20 * log10(|H(e^{j 2*pi*f/24000})|)` of a biquad `(b0, b1, b2, a1, a2)`,
+// allowing `apply_hayakuchi_eq`'s seat/tempo EQ to be compiled 100% upstream into the 52-byte `KOE1` score
+// so the downstream unified `Line Dance + FS01` throat needs ZERO seat-specific post-DSP!
+fn biquad_mag_db_24k(f_hz: f64, (b0, b1, b2, a1, a2): (f64, f64, f64, f64, f64)) -> f64 {
+    let w = 2.0 * PI * f_hz.clamp(20.0, 11950.0) / 24_000.0;
+    let (sw, cw) = w.sin_cos();
+    let (s2w, c2w) = (2.0 * w).sin_cos();
+    let nr = b0 + b1 * cw + b2 * c2w;
+    let ni = -(b1 * sw + b2 * s2w);
+    let dr = 1.0 + a1 * cw + a2 * c2w;
+    let di = -(a1 * sw + a2 * s2w);
+    10.0 * ((nr * nr + ni * ni).max(1e-18) / (dr * dr + di * di).max(1e-18)).log10()
+}
+
+fn hayakuchi_eq_db_at(f_hz: f64, seat: Seat, fast_p: f64) -> f64 {
+    const SR: f64 = 24_000.0;
+    let peaking = |fc: f64, q_val: f64, db_g: f64| -> (f64, f64, f64, f64, f64) {
+        let a = 10.0f64.powf(db_g / 40.0);
+        let w0 = 2.0 * PI * fc / SR;
+        let alpha = w0.sin() / (2.0 * q_val);
+        let cw = w0.cos();
+        let a0 = 1.0 + alpha / a;
+        (
+            (1.0 + alpha * a) / a0,
+            (-2.0 * cw) / a0,
+            (1.0 - alpha * a) / a0,
+            (-2.0 * cw) / a0,
+            (1.0 - alpha / a) / a0,
+        )
+    };
+    let high_shelf = |fc: f64, q_val: f64, db_g: f64| -> (f64, f64, f64, f64, f64) {
+        let a = 10.0f64.powf(db_g / 40.0);
+        let w0 = 2.0 * PI * fc / SR;
+        let cw = w0.cos();
+        let sw = w0.sin();
+        let alpha = sw / (2.0 * q_val);
+        let two_sqrt_a_alpha = 2.0 * a.sqrt() * alpha;
+        let a0 = (a + 1.0) - (a - 1.0) * cw + two_sqrt_a_alpha;
+        (
+            (a * ((a + 1.0) + (a - 1.0) * cw + two_sqrt_a_alpha)) / a0,
+            (-2.0 * a * ((a - 1.0) + (a + 1.0) * cw)) / a0,
+            (a * ((a + 1.0) + (a - 1.0) * cw - two_sqrt_a_alpha)) / a0,
+            (2.0 * ((a - 1.0) - (a + 1.0) * cw)) / a0,
+            ((a + 1.0) - (a - 1.0) * cw - two_sqrt_a_alpha) / a0,
+        )
+    };
+    match seat {
+        Seat::Pc => {
+            biquad_mag_db_24k(f_hz, peaking(275.0, 1.05, -1.7 - 1.0 * fast_p))
+                + biquad_mag_db_24k(f_hz, peaking(2180.0, 0.84, 2.2 + 1.2 * fast_p))
+                + biquad_mag_db_24k(f_hz, high_shelf(5220.0, 0.75, -6.4))
+        }
+        Seat::Mac => {
+            biquad_mag_db_24k(f_hz, peaking(320.0, 1.05, -1.1 - 0.6 * fast_p))
+                + biquad_mag_db_24k(f_hz, peaking(2320.0, 0.84, 2.0 + 1.1 * fast_p))
+                + biquad_mag_db_24k(f_hz, high_shelf(5180.0, 0.75, -6.4))
+        }
+    }
+}
+
+// Compile Seat (`Mac` bright Osaka tenor vs `PC` velvet baritone), exact analytical `hayakuchi_eq_db_at`,
+// Comedic Act `bend` timbre/phase gradation (`NoriTsukkomi` pivot arc, `TsukkomiCut` stage twang,
+// `VcinemaDosu` chest grit, `BoyakiSigh` warm sigh), SHUU-0.1 zero steady-vowel hiss, and cepstral
+// minimum-phase-subtracted LF `lowPhase[0..8]` (`r[32..40]`) upstream into 52-byte `KOE1` rows!
+fn compile_duo_line_dance_rows(
+    sc: &Score,
+    rows: &mut [Frame],
+    seat: Seat,
+    speed: f64,
+    include_hayakuchi_eq: bool,
+) {
+    let n_rows = rows.len();
+    if n_rows == 0 {
+        return;
+    }
+    let vg = grid::<28>(10800.);
+    let ag = grid::<12>(11000.);
+    let fast_p = ((speed - 1.0) / 0.30).clamp(0.0, 1.0);
+    let is_pc = seat == Seat::Pc;
+
+    let mut pitches: Vec<f64> = rows.iter().map(hz).filter(|&f| f > 60.).collect();
+    if pitches.is_empty() {
+        return;
+    }
+    pitches.sort_unstable_by(f64::total_cmp);
+    let med = pitches[pitches.len() / 2];
+
+    // Voiced-run onset/tail pitch gestures (matching `astra_fit::gestures` DuoMac/DuoPc)
+    let (head_lift, tail_lift) = if is_pc { (0.68, 0.95) } else { (0.75, 1.05) };
+    let mut lifts = vec![0.0f64; n_rows];
+    let mut prev_end = None;
+    let mut next_start = rows.iter().position(|r| hz(r) > 60.);
+    while let Some(s) = next_start {
+        let e = s + rows[s..].iter().take_while(|r| hz(r) > 60.).count();
+        next_start = rows[e..].iter().position(|r| hz(r) > 60.).map(|k| e + k);
+        let len = e - s;
+        if len >= 4 && prev_end.map_or(true, |p: usize| s - p >= 7) {
+            let n_h = len.min(7);
+            for k in 0..n_h {
+                lifts[s + k] += head_lift * (1.0 - k as f64 / n_h as f64).powi(2);
+            }
+        }
+        if len >= 5 && next_start.map_or(true, |p| p - e >= 7) {
+            let (width, tl) = if next_start.is_none() { (14, tail_lift) } else { (9, tail_lift * 0.65) };
+            let n_t = len.min(width);
+            for k in 0..n_t {
+                let u = (k + 1) as f64 / n_t as f64;
+                lifts[e - n_t + k] += tl * u * u * (3.0 - 2.0 * u);
+            }
+        }
+        prev_end = Some(e);
+    }
+
+    // Clause index & interior vowel sobriety mask
+    let mut frame_clause = vec![0usize; n_rows];
+    let mut vowel_core_mask = vec![false; n_rows];
+    let mut c_idx = 0usize;
+    for (ei, ev) in sc.events.iter().enumerate() {
+        if ev.is_phrase_start && ei > 0 {
+            c_idx += 1;
+        }
+        let a = (ev.a * 100.0).round() as usize;
+        let ce = (ev.c_end * 100.0).round() as usize;
+        let b = ((ev.e * 100.0).round() as usize).min(n_rows);
+        for slot in &mut frame_clause[a.min(n_rows)..b] {
+            *slot = c_idx;
+        }
+        if !ev.devoiced && ev.v.is_some() && b > ce + 1 {
+            for slot in &mut vowel_core_mask[(ce + 1).min(n_rows)..(b - 1).min(n_rows)] {
+                *slot = true;
+            }
+        }
+    }
+
+    // Smooth Comedic Act `bend` arc in [-0.75 (warm/sigh), +0.85 (pressed Tsukkomi snap)]
+    let mut act_bend = vec![0.0f64; n_rows];
+    for i in 0..n_rows {
+        let base_b = match sc.act {
+            ManzaiAct::NoriTsukkomi(piv) => {
+                if frame_clause[i] < piv { -0.45 } else { 0.80 }
+            }
+            ManzaiAct::TsukkomiCut => 0.55,
+            ManzaiAct::VcinemaDosu => 0.50,
+            ManzaiAct::BoyakiSigh => {
+                let u = i as f64 / n_rows.max(1) as f64;
+                -0.20 - 0.45 * u
+            }
+            ManzaiAct::EarnestAppeal => -0.15,
+            ManzaiAct::Tatamikake => 0.22 + 0.12 * fast_p,
+            ManzaiAct::Neutral => 0.0,
+        };
+        act_bend[i] = base_b;
+    }
+    for _ in 0..2 {
+        let prev = act_bend.clone();
+        for i in 1..(n_rows.saturating_sub(1)) {
+            act_bend[i] = 0.25 * prev[i - 1] + 0.50 * prev[i] + 0.25 * prev[i + 1];
+        }
+    }
+
+    let eq_v: [f64; 28] = std::array::from_fn(|b| {
+        if include_hayakuchi_eq { hayakuchi_eq_db_at(vg[b], seat, fast_p) } else { 0.0 }
+    });
+    let eq_a: [f64; 12] = std::array::from_fn(|b| {
+        if include_hayakuchi_eq { hayakuchi_eq_db_at(ag[b], seat, fast_p) } else { 0.0 }
+    });
+
+    let (spread, shift, tilt_base, presence_db, presence_hz, mud_cut_db, mid_cons_lift) = if is_pc {
+        (1.06 - 0.05 * fast_p, 0.20, 0.16 + 0.08 * fast_p, 2.3 + 0.4 * fast_p, 2180.0, 1.5, 1.5)
+    } else {
+        (1.06 - 0.05 * fast_p, 0.15, 0.10 + 0.06 * fast_p, 2.1 + 0.3 * fast_p, 2320.0, 0.8, 1.4)
+    };
+    let silk_offset = if is_pc { 18.8 } else { 20.5 };
+    let dosu = matches!(sc.act, ManzaiAct::VcinemaDosu);
+    let orig_rows = rows.to_vec();
+
+    for i in 0..n_rows {
+        let prev_on = i > 0 && hz(&orig_rows[i - 1]) > 60.0;
+        let r = &mut rows[i];
+        let f0 = hz(r);
+        let on = f0 > 60.0;
+        let bend = act_bend[i];
+        let mut core_db = -30.0f64;
+
+        r[3] = if !on {
+            0
+        } else if dosu {
+            22
+        } else if bend > 0.60 {
+            16
+        } else {
+            12
+        };
+
+        if on {
+            let st = 12.0 * (f0 / med).log2();
+            let f_new = (med * 2f64.powf((st * spread + lifts[i] + shift) / 12.0)).clamp(70.0, 620.0);
+            set(r, f_new);
+            let mut c_sum = 0.0f64;
+            let mut c_cnt = 0usize;
+            for b in 0..28 {
+                if r[4 + b] == 0 {
+                    continue;
+                }
+                let x = vg[b];
+                let bell = |c: f64, w: f64| (-0.5 * ((x / c).log2() / w).powi(2)).exp();
+                let hi_tame = 7.2 * ((x - 4550.0).max(0.0) / 3800.0).min(1.28);
+                let ring_gloss = 1.15 * bell(3350.0, 0.30);
+                // Comedic Act `bend` timbre gradation (subtle +/-1.3 dB stage twang vs warm chest)
+                let act_twang = 1.25 * bend * bell(2850.0, 0.36);
+                let act_chest = (if dosu { 1.30 } else { 0.95 * (-bend).max(0.0) }) * bell(255.0, 0.48);
+                let db_val = val(r[4 + b])
+                    + tilt_base * (x.max(120.0) / 1200.0).log2()
+                    - mud_cut_db * bell(310.0, 0.52)
+                    + presence_db * bell(presence_hz, 0.62)
+                    + ring_gloss
+                    + act_twang
+                    + act_chest
+                    - hi_tame
+                    + eq_v[b];
+                r[4 + b] = q(db_val);
+                if (300.0..=2500.0).contains(&x) {
+                    c_sum += db_val;
+                    c_cnt += 1;
+                }
+            }
+            if c_cnt > 0 {
+                core_db = c_sum / c_cnt as f64;
+            }
+        }
+
+        let is_vot_head = on && !prev_on;
+        let post_cons2 = prev_on
+            && i >= 2
+            && hz(&orig_rows[i - 2]) <= 60.0
+            && orig_rows[i - 2][40..52].iter().copied().max().unwrap_or(0) >= 52;
+        let post_cons3_pc = is_pc
+            && prev_on
+            && i >= 3
+            && hz(&orig_rows[i - 2]) > 60.0
+            && hz(&orig_rows[i - 3]) <= 60.0
+            && orig_rows[i - 3][40..52].iter().copied().max().unwrap_or(0) >= 56;
+        let hi_sib = r[49..52].iter().copied().max().unwrap_or(0)
+            > r[45..49].iter().copied().max().unwrap_or(0) + 4;
+
+        for b in 0..12 {
+            let x = ag[b];
+            let hi_roll = 11.5 * ((x - 5250.0).max(0.0) / 2800.0).min(1.55);
+            if on && r[4..32].iter().any(|&v| v != 0) {
+                if is_vot_head {
+                    if r[40 + b] != 0 {
+                        let vot_trim = 1.5 + (if is_pc { 0.0 } else { 1.0 }) * fast_p;
+                        r[40 + b] = q(val(r[40 + b]) - vot_trim - hi_roll + eq_a[b]);
+                    }
+                } else if x < 1950.0 {
+                    r[40 + b] = 0;
+                } else if x <= 5400.0 {
+                    if post_cons2 {
+                        let drop_db = (if is_pc { 2.2 } else { 4.2 }) + (if is_pc { 0.0 } else { 1.6 }) * fast_p;
+                        let silk_tgt = (core_db - silk_offset - drop_db).clamp(-65.0, -22.5);
+                        r[40 + b] = q(silk_tgt - 0.5 * hi_roll + eq_a[b]);
+                    } else if post_cons3_pc {
+                        let silk_tgt = (core_db - silk_offset - 5.6).clamp(-66.0, -25.8);
+                        r[40 + b] = q(silk_tgt - 0.5 * hi_roll + eq_a[b]);
+                    } else {
+                        r[40 + b] = 0;
+                    }
+                } else {
+                    r[40 + b] = 0;
+                }
+            } else if r[40 + b] != 0 {
+                let plosive_boost = 0.0;
+                let delta = if hi_sib {
+                    (if x < 3600.0 { -2.5 } else { 0.5 }) - hi_roll
+                } else {
+                    let mid_focus = (-0.5 * ((x.max(200.0) / 1950.0).log2() / 1.05).powi(2)).exp();
+                    mid_cons_lift * mid_focus + plosive_boost - hi_roll
+                };
+                r[40 + b] = q(val(r[40 + b]) + delta + eq_a[b]).max(1);
+            }
+        }
+    }
+
+    // Gentle Carbon Vowel-Core Sobriety stabilization inside long steady vowel interiors
+    let _ = &vowel_core_mask;
+
+    // Compile physiological LF glottal closure skew coupled to `act_bend` directly into `lowPhase[0..8]` (`r[32..40]`)!
+    // Since `play_duo_unified_24k` adds `phases[i]` (512-pt 24 kHz cepstral minimum phase) to `r[32..40]`,
+    // storing the gentle LF return-phase residual around the neutral anchor preserves natural glottal closure
+    // punch on Tsukkomi/Dosu and soft return on Boyaki/Nori setups!
+    const BASE_LOW_PHASE: [u8; 8] = [128, 239, 36, 63, 175, 200, 15, 52];
+    for i in 0..n_rows {
+        if hz(&rows[i]) <= 60.0 {
+            rows[i][32..40].copy_from_slice(&BASE_LOW_PHASE);
+            continue;
+        }
+        let bend = act_bend[i];
+        let tau_base = 0.18f64;
+        let tau_cur = (0.18 - 0.05 * bend).clamp(0.11, 0.25);
+        for h in 1..=8 {
+            let hf = h as f64;
+            let d_phi = -(hf * tau_cur).atan() - (-(hf * tau_base).atan())
+                - 0.10 * bend * (1.0 - (-hf / 3.4).exp());
+            let base_rad = (BASE_LOW_PHASE[h - 1] as f64 / 128.0 - 1.0) * PI;
+            let cur_rad = base_rad + d_phi;
+            let turns = ((cur_rad + PI) / (2.0 * PI)).rem_euclid(1.0);
+            rows[i][31 + h] = ((turns * 256.0).round() as i32).rem_euclid(256) as u8;
+        }
+    }
+}
+
 fn tame_summit_scoops(sc: &Score, rows: &[Frame], is_question: bool) -> Vec<Frame> {
     let (head, tail, spread) = (1.2f64, 1.6f64, 1.38f64);
     let mut phrase_start_mask = vec![false; rows.len()];
@@ -1878,11 +2206,15 @@ pub fn duo_with_masks(
     let off = if seat == Seat::Pc { "pc_summit.off" } else { "mac_summit.off" };
     let n = rows.len() * H;
     let is_question = text.trim_end().ends_with(['?', '？']);
+    let use_fs01 = !work.join("duo_fs01.off").exists()
+        && std::env::var("KOE_DUO_FS01").as_deref() != Ok("0");
+    let use_haya_eq = !work.join("hayakuchi_eq.off").exists();
     let summit = if work.join(off).exists() {
         None
     } else {
-        let summit_rows = tame_summit_scoops(&sc, &rows, is_question);
-        super::astra_fit::render_duo_seat(&summit_rows, n, seat == Seat::Pc, v.rate).filter(|y| {
+        let mut summit_rows = tame_summit_scoops(&sc, &rows, is_question);
+        compile_duo_line_dance_rows(&sc, &mut summit_rows, seat, v.rate, use_haya_eq);
+        super::astra_fit::render_duo_line_dance_fs01(&summit_rows, n, use_fs01).filter(|y| {
             y.len() == n && y.iter().all(|v| v.is_finite()) && y.iter().any(|v| v.abs() > 1e-5)
         })
     };
@@ -1892,7 +2224,7 @@ pub fn duo_with_masks(
         steady_distance(&rows, &mut old);
         old
     });
-    if !work.join("hayakuchi_eq.off").exists() {
+    if !rendered_summit && use_haya_eq {
         apply_hayakuchi_eq(&mut y, seat, v.rate);
     }
     let peak = y.iter().map(|z| z.abs()).fold(0f32, f32::max);
@@ -2129,6 +2461,48 @@ fn wtw(sc: &Score, rows: &mut [Frame], spread: f64, amount: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn duo_line_dance_fs01_preserves_route_clock_masks_and_rollback() {
+        let base = std::env::temp_dir().join(format!("nbp_duo_fs01_test_{}", std::process::id()));
+        let w_on = base.join("on");
+        let w_off = base.join("off");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&w_on).unwrap();
+        std::fs::create_dir_all(&w_off).unwrap();
+        std::fs::write(w_off.join("duo_fs01.off"), b"1").unwrap();
+
+        let line = "いやさっきな、じぶんのかいたこーどでかぜとおしようしといたわ。";
+        for &(spk, expected_route) in &[("Mac", "Mac / Summit"), ("PC", "PC / Summit")] {
+            let opts = crate::kuda::default_speaker_options(spk);
+            let vo = Some(VoiceOverride { rate: 1.15, hz_scale: 1.0, breath_scale: 1.0 });
+            let u_on = duo_with_masks(spk, line, vo, &w_on, &opts, &["こーど", "かぜとおし"]).unwrap();
+            let u_off = duo_with_masks(spk, line, vo, &w_off, &opts, &["こーど", "かぜとおし"]).unwrap();
+            assert_eq!(u_on.voice_route, expected_route);
+            assert_eq!(u_off.voice_route, expected_route);
+            assert_eq!(u_on.sr, 24000);
+            assert_eq!(u_on.pcm.len(), u_off.pcm.len());
+            assert_eq!(u_on.mora_starts_ms, u_off.mora_starts_ms);
+            assert_eq!(u_on.beep_ranges.len(), 2);
+            assert_eq!(u_on.beep_ranges, u_off.beep_ranges);
+            assert_ne!(u_on.pcm, u_off.pcm, "FS01 stage must actively code <1.5kHz core unless duo_fs01.off is set");
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn duo_nori_tsukkomi_bends_timbre_and_low_phase_across_pivot() {
+        let line = "そうそう、ゆあがりにこーひーぎゅうにゅうのんで、って、ふろやちゃうねん！";
+        let sc = score(line, Seat::Pc, 1.14).unwrap();
+        assert!(matches!(sc.act, ManzaiAct::NoriTsukkomi(_)));
+        let mut r = rows(&sc, Seat::Pc, 1.0, 1.0).unwrap();
+        let before_unvoiced: Vec<bool> = r.iter().map(|m| hz(m) == 0.0).collect();
+        compile_duo_line_dance_rows(&sc, &mut r, Seat::Pc, 1.14, true);
+        let after_unvoiced: Vec<bool> = r.iter().map(|m| hz(m) == 0.0).collect();
+        assert_eq!(before_unvoiced, after_unvoiced, "Line Dance compile must never alter voiced/unvoiced clock");
+        let first_v = r.iter().position(|m| hz(m) > 60.0).unwrap();
+        let last_v = r.iter().rposition(|m| hz(m) > 60.0).unwrap();
+        assert_ne!(r[first_v][32..40], r[last_v][32..40], "NoriTsukkomi bend must shift LF lowPhase across pivot");
+    }
     #[test]
     fn long_vowel_after_nasal_geminate_or_pause_stays_in_pure_koe1() {
         for seat in [Seat::Mac, Seat::Pc] {

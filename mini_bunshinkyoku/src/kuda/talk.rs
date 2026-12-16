@@ -2340,8 +2340,8 @@ mod duo_manzai_koe1 {
                         },
                         C::T => if v == "i" { 3950. } else if v == "o" || v == "u" { 3550. } else { 3780. },
                         C::D => if v == "o" || v == "u" { 2850. } else { 3250. },
-                        C::B => if e.pal { 1850. } else { 980. },
-                        C::P => if e.pal { 1880. } else { 880. },
+                        C::B => if e.pal { 1920. } else { 1020. },
+                        C::P => if e.pal { 2050. } else { 1120. },
                         _ => 0.,
                     };
                     let aff_open_ph = if pre_closed { 0.0 } else if e.c == C::Ts { 0.40 } else { 0.28 };
@@ -2400,13 +2400,13 @@ mod duo_manzai_koe1 {
                         for j in 0..12 {
                             let roll_hi = ((g[j] - 5850.0).max(0.0) / 340.0).min(18.0);
                             let place_hi_cut = if matches!(e.c, C::K | C::G) && e.pal {
-                                ((g[j] - 3250.0).max(0.0) / 260.0).min(13.5)
+                                ((g[j] - 3850.0).max(0.0) / 310.0).min(11.5)
                             } else if matches!(e.c, C::K | C::G) && v != "i" {
-                                ((g[j] - 3550.0).max(0.0) / 260.0).min(12.0)
+                                ((g[j] - 3650.0).max(0.0) / 280.0).min(11.5)
                             } else if matches!(e.c, C::P | C::B) && !e.pal {
-                                ((g[j] - 1480.0).max(0.0) / 220.0).min(12.0)
+                                ((g[j] - 2150.0).max(0.0) / 260.0).min(10.5)
                             } else if matches!(e.c, C::P | C::B) && e.pal {
-                                ((g[j] - 2750.0).max(0.0) / 280.0).min(10.5)
+                                ((g[j] - 3150.0).max(0.0) / 300.0).min(9.5)
                             } else {
                                 0.0
                             };
