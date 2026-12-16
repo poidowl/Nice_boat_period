@@ -10,8 +10,8 @@ launchd jp.nukumi.air_watch が 10 秒おきに1回ずつ呼ぶ。M1 のログ�
   (c) air_lost  = 直近5分の air_lost 件数                                                  >= LOST_N
   (d) simmer レベル（記録用。単独では鳴らさない）
 直し方（段階的、それぞれ10分に1回まで）:
-  1) ラグ中に simmer >= L2 → 下げる仕組みを探す。simmer_governor は simmer_state.json を書くだけで読まないので
-     外から下げる手段が無い → skipped と記録。
+  1) ラグ中に simmer >= L2 → <work>/simmer_cap.json に {"max_level": 1, "until_ts_ms": now+10分} を書く。
+     simmer_governor は毎ターンこのファイルを読み、有効期限まで level を max_level 以下に抑える。
   2) manzai_spool が空 かつ manzai_loop のログが 60 秒進んでいない → auto_sync と同じやり方で
      kantoku_mini.py の子の manzai_loop.py に SIGTERM（kantoku が約2秒で起動し直す。Python だけ）。
      Rust の送り出し（mini_bunshinkyoku）には触らない。
@@ -255,8 +255,16 @@ def main():
         # 1) simmer
         if (m["simmer"] or 0) >= 2 and now - st.get("last_r1", 0) >= COOLDOWN_S:
             st["last_r1"] = now
-            actions.append({"remedy": 1, "action": "simmer_force_down",
-                            "result": "skipped: no external switch; simmer_governor keeps its level in memory and only writes simmer_state.json"})
+            try:
+                cap = {"max_level": 1, "until_ts_ms": int((now + 600.0) * 1000),
+                       "set_by": "air_watch", "set_at": jst(now)}
+                tmp = W + "/simmer_cap.json.tmp"
+                json.dump(cap, open(tmp, "w"), ensure_ascii=False)
+                os.replace(tmp, W + "/simmer_cap.json")
+                res = "wrote simmer_cap.json max_level=1 until %s" % jst(now + 600.0)
+            except Exception as e:
+                res = "error: %s" % str(e)[:120]
+            actions.append({"remedy": 1, "action": "simmer_force_down", "result": res})
         # 2) stuck loop
         if nspool == 0 and m["loop_age_s"] is not None and m["loop_age_s"] >= LOOP_STALL_S \
                 and now - st.get("last_r2", 0) >= COOLDOWN_S:

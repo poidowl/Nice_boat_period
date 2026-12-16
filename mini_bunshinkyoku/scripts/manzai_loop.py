@@ -1453,6 +1453,7 @@ class Show:
         info = self.inflight.pop(seq, None)
         self.seq_meta.pop(seq, None)
         self._drop_from_last(seq)
+        self._last_air_lost_mono = time.monotonic()
         self.log("air_lost", seq=seq, who=info[0] if info else None)
 
     def _terminal(self, seq: int) -> str | None:
@@ -1495,10 +1496,62 @@ class Show:
         self._drop_from_last(seq)
         return st
 
+    # -- lag fix (2026-12-17): 放送側が詰まって行列が滞留しているかを見る。止め方: <work>/manzai_lag_fix.off
+    LAG_FIX_OFF = "manzai_lag_fix.off"
+    BACKLOG_AGE_S = 20.0      # 未放送の最古の行がこれより古ければ滞留（平常の 書き出し→放送 は 8〜13 秒）
+    BACKLOG_IDLE_MS = 10000  # 行列が満ちたまま 10 秒以上待った
+    BACKLOG_LOST_S = 90.0    # 直近 90 秒に air_lost
+    STALE_SPOOL_S = 40.0     # スプールに 40 秒以上残った行は捨てる（1分遅れのセリフを流さない）
+
+    def lag_fix_on(self) -> bool:
+        return not (self.work / self.LAG_FIX_OFF).exists()
+
+    def _oldest_unaired_age_s(self) -> float:
+        now = time.monotonic()
+        ages = [now - self.seq_meta[s][0] for s in self.last_seq if s in self.seq_meta and not self._terminal(s)]
+        return max(ages) if ages else 0.0
+
+    def _air_backlog(self, idle_wait_ms: int = 0) -> bool:
+        if not self.lag_fix_on():
+            return False
+        if idle_wait_ms >= self.BACKLOG_IDLE_MS:
+            return True
+        if self._oldest_unaired_age_s() >= self.BACKLOG_AGE_S:
+            return True
+        lost = getattr(self, "_last_air_lost_mono", None)
+        return lost is not None and time.monotonic() - lost <= self.BACKLOG_LOST_S
+
+    def drop_stale_spool(self) -> None:
+        """まだ送り出しに拾われていない古いスプール行を消す（拾われた行はファイルが無いので触らない）。"""
+        if not self.lag_fix_on():
+            return
+        try:
+            files = list(self.spool.dir.glob("*.json"))
+        except OSError:
+            return
+        noww = now_ms()
+        for pth in files:
+            try:
+                seq = int(pth.stem)
+            except ValueError:
+                continue
+            age = (noww - seq // 10) / 1000.0
+            if age < self.STALE_SPOOL_S:
+                continue
+            try:
+                pth.unlink()
+            except OSError:
+                continue  # 送り出しが先に拾った
+            self.inflight.pop(seq, None)
+            self.seq_meta.pop(seq, None)
+            self._drop_from_last(seq)
+            self.log("stale_drop", seq=seq, age_s=round(age, 1))
+
     # -- pacing: keep at most `ahead` lines un-aired in front of the air loop
     def _pace(self) -> None:
         self.beat()
         self.expire_stale_seqs()
+        self.drop_stale_spool()
         while len(self.last_seq) > self.a.ahead and not self.stop.stopped():
             self._wait_one(self.last_seq[0])
 
@@ -2754,7 +2807,10 @@ class Show:
         ja_th.join(self.a.en_timeout + 1.0)
         t_ready = max(t_pace_start, float(ja_box.get("done_at") or t_pace_start))
         idle_wait_ms = max(0, int((time.monotonic() - t_ready) * 1000))
-        sim = self.simmer.observe_turn(idle_wait_ms, q_before_pace, self.a.ahead)
+        backlog = self._air_backlog(idle_wait_ms)
+        sim = self.simmer.observe_turn(idle_wait_ms, q_before_pace, self.a.ahead, backlog=backlog)
+        if backlog:
+            sim["backlog"] = True
         if sim["changed"]:
             self.log("simmer", **sim)
             rsn_ja = {

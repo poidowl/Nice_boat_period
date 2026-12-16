@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import time
 import os
 import sys
 import tempfile
@@ -72,3 +73,37 @@ class SimmerGovernorTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SimmerBacklogAndCapTests(unittest.TestCase):
+    def test_backlog_does_not_step_up_and_steps_down(self):
+        with tempfile.TemporaryDirectory() as td:
+            gov = sg.SimmerGovernor(td)
+            gov.observe_turn(2500, 3, ahead=2)
+            gov.observe_turn(2500, 3, ahead=2)
+            self.assertEqual(gov.level, 2)
+            # 07:47:04 相当: queue=3, idle_wait 36991 でも backlog なら上げない
+            r = gov.observe_turn(36991, 3, ahead=2, backlog=True)
+            self.assertEqual(r["level"], 1)
+            self.assertEqual(r["reason"], "backlog_step_down")
+            gov.observe_turn(36991, 3, ahead=2, backlog=True)
+            r = gov.observe_turn(36991, 3, ahead=2, backlog=True)
+            self.assertEqual(r["level"], 0)
+            self.assertEqual(r["reason"], "backlog_hold")
+            # backlog でなければ従来どおり上がる
+            r = gov.observe_turn(2500, 3, ahead=2)
+            self.assertEqual(r["level"], 1)
+
+    def test_cap_file_limits_level_until_expiry(self):
+        with tempfile.TemporaryDirectory() as td:
+            gov = sg.SimmerGovernor(td)
+            cap = Path(td) / "simmer_cap.json"
+            cap.write_text(json.dumps({"max_level": 1, "until_ts_ms": int(time.time() * 1000) + 600_000}))
+            for _ in range(4):
+                gov.observe_turn(2500, 3, ahead=2)
+            self.assertEqual(gov.level, 1)
+            self.assertLessEqual(gov.plan_for("robo", is_quark=True)["level"], 1)
+            cap.write_text(json.dumps({"max_level": 1, "until_ts_ms": int(time.time() * 1000) - 1}))
+            gov.observe_turn(2500, 3, ahead=2)
+            self.assertEqual(gov.level, 2)
+
