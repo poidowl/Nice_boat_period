@@ -351,7 +351,15 @@ fn articulation(c: C, dt: f64, duration: f64, f2: f64) -> (f64, f64, f64) {
     let locus = match c {
         C::M | C::B | C::P => 850.,
         C::N | C::D | C::T | C::R => 1830.,
-        C::K | C::G => if f2 < 1150. { 1180. } else if f2 > 2100. { (f2 + 260.).min(2850.) } else { f2 + 280. },
+        C::K | C::G => {
+            if f2 < 1150. {
+                1180.
+            } else if f2 > 2100. {
+                (f2 + 260.).min(2850.)
+            } else {
+                f2 + 280.
+            }
+        }
         _ => return (f2, 0., 0.),
     };
     // Approach the constriction then release into the vowel.
@@ -526,24 +534,41 @@ fn resolve(sc: &Score, n: usize, zone: usize) -> Option<Vec<Frame>> {
             if cons {
                 motion[i] = 1.;
                 match e.c {
-                    C::M => { form[i] = [280., 720., 2180., -1.4]; nasal_kind[i] = 1; }
-                    C::N => { form[i] = [292., 1840., 2740., -1.5]; nasal_kind[i] = 2; }
-                    C::B => { form[i] = [235., 900., 2260., -7.2]; vstop_mask[i] = true; }
-                    C::D => { form[i] = [240., 1820., 2740., -6.8]; vstop_mask[i] = true; }
+                    C::M => {
+                        form[i] = [280., 720., 2180., -1.4];
+                        nasal_kind[i] = 1;
+                    }
+                    C::N => {
+                        form[i] = [292., 1840., 2740., -1.5];
+                        nasal_kind[i] = 2;
+                    }
+                    C::B => {
+                        form[i] = [235., 900., 2260., -7.2];
+                        vstop_mask[i] = true;
+                    }
+                    C::D => {
+                        form[i] = [240., 1820., 2740., -6.8];
+                        vstop_mask[i] = true;
+                    }
                     C::Z => form[i] = [332., 1800., 2760., -3.0],
                     C::J => form[i] = [328., 2420., 3060., -3.0],
-                    C::G => { vstop_mask[i] = true; form[i] = match v {
-                        "i" | "e" => [248., 2360., 2900., -6.2],
-                        "a" => [252., 1660., 2320., -6.2],
-                        _ => [240., 1220., 2260., -6.8],
-                    }; },
+                    C::G => {
+                        vstop_mask[i] = true;
+                        form[i] = match v {
+                            "i" | "e" => [248., 2360., 2900., -6.2],
+                            "a" => [252., 1660., 2320., -6.2],
+                            _ => [240., 1220., 2260., -6.8],
+                        };
+                    }
                     C::P => form[i] = [255., 850., 2240., -3.5],
                     C::T => form[i] = [270., 1840., 2780., -3.5],
-                    C::K => form[i] = match v {
-                        "i" | "e" => [270., 2620., 3020., -3.5],
-                        "a" => [280., 1740., 2280., -3.5],
-                        _ => [270., 1220., 2240., -3.5],
-                    },
+                    C::K => {
+                        form[i] = match v {
+                            "i" | "e" => [270., 2620., 3020., -3.5],
+                            "a" => [280., 1740., 2280., -3.5],
+                            _ => [270., 1220., 2240., -3.5],
+                        }
+                    }
                     C::S | C::Ts => form[i] = [325., 1800., 2800., -3.0],
                     C::Sh | C::Ch => form[i] = [322., 2440., 3120., -3.0],
                     C::Y => form[i] = target("y"),
@@ -581,8 +606,22 @@ fn resolve(sc: &Score, n: usize, zone: usize) -> Option<Vec<Frame>> {
                         "a" => 1660.,
                         _ => 1240.,
                     },
-                    C::T => if v == "i" { 3950. } else if v == "o" || v == "u" { 3550. } else { 3750. },
-                    C::D => if v == "o" || v == "u" { 2850. } else { 3150. },
+                    C::T => {
+                        if v == "i" {
+                            3950.
+                        } else if v == "o" || v == "u" {
+                            3550.
+                        } else {
+                            3750.
+                        }
+                    }
+                    C::D => {
+                        if v == "o" || v == "u" {
+                            2850.
+                        } else {
+                            3150.
+                        }
+                    }
                     C::B => 900.,
                     C::P => 980.,
                     _ => 0.,
@@ -713,7 +752,11 @@ fn resolve(sc: &Score, n: usize, zone: usize) -> Option<Vec<Frame>> {
         vel += 0.01 * (930. * (drive - pos) - 30. * vel);
         pos += 0.01 * vel;
         let m = &mut rows[i];
-        m[2] = if vo[i] <= 0.105 && plosive[i] > 0.35 { 40 } else { 128 };
+        m[2] = if vo[i] <= 0.105 && plosive[i] > 0.35 {
+            40
+        } else {
+            128
+        };
         m[3] = 16;
         m[32..40].copy_from_slice(&[128, 239, 36, 63, 175, 200, 15, 52]);
         if vo[i] > 0.105 {
@@ -898,13 +941,14 @@ fn resolve(sc: &Score, n: usize, zone: usize) -> Option<Vec<Frame>> {
     Some(rows)
 }
 
-
-use crate::kuda::{text, mouth_spans, MoraEvent, TimedUtterance};
+use crate::kuda::{mouth_spans, text, MoraEvent, TimedUtterance};
 
 // Keep the host at normal speed. The same score drives audio, mask windows,
 // subtitles and mouth motion. Never guess mask offsets on a parse mismatch.
 pub(super) fn timed(reading: &str, targets: &[&str]) -> Option<TimedUtterance> {
-    let text = reading.replace(['/', '|'], "、").replace(['\'', '’', '#', '0'], "");
+    let text = reading
+        .replace(['/', '|'], "、")
+        .replace(['\'', '’', '#', '0'], "");
     let sc = score(&text, 1.00).ok()?;
     let raw = text::parse_moras(&text).into_iter().filter(|m| m != "、");
     let mut events = Vec::new();
@@ -913,17 +957,36 @@ pub(super) fn timed(reading: &str, targets: &[&str]) -> Option<TimedUtterance> {
         let &(a, c, e, devoiced) = timing.next()?;
         let d = text::decode_mora(&m);
         events.push(MoraEvent {
-            raw: m, kind: d.kind, c: d.c, v: d.v, pal: d.pal,
-            a: a as f64 / 100., c_end: c as f64 / 100., e: e as f64 / 100.,
-            p_len: 0, next_place: None, n_place: None, devoiced,
-            is_phrase_start: false, is_phrase_end: false, is_utt_end: false,
+            raw: m,
+            kind: d.kind,
+            c: d.c,
+            v: d.v,
+            pal: d.pal,
+            a: a as f64 / 100.,
+            c_end: c as f64 / 100.,
+            e: e as f64 / 100.,
+            p_len: 0,
+            next_place: None,
+            n_place: None,
+            devoiced,
+            is_phrase_start: false,
+            is_phrase_end: false,
+            is_utt_end: false,
         });
     }
-    if timing.next().is_some() || events.is_empty() { return None; }
+    if timing.next().is_some() || events.is_empty() {
+        return None;
+    }
     let beep_ranges = crate::kuda::mask_ranges(&events.iter().collect::<Vec<_>>(), targets).ok()?;
     let n = sc.f0_fr.len() * H;
     let rows = resolve(&sc, n, register(&text))?;
-    let y = super::super::astra_fit::render_mirai(&rows, n)?;
+    // Keep the original station score for masking and lip sync.
+    let y = if std::env::var("KOE_MC_FUSION").as_deref() == Ok("0") {
+        None
+    } else {
+        fusion::render(rows.clone())
+    }
+    .or_else(|| super::super::astra_fit::render_mirai(&rows, n))?;
     Some(TimedUtterance {
         sr: 24000,
         pcm: y.into_iter().map(|x| (x * 32767.).round() as i16).collect(),
@@ -932,4 +995,565 @@ pub(super) fn timed(reading: &str, targets: &[&str]) -> Option<TimedUtterance> {
         mora_starts_ms: sc.timing.iter().map(|t| t.0 as u32 * 10).collect(),
         mouth: mouth_spans(&events, 0),
     })
+}
+
+// Rust adaptation of TTS-LABO Neon aa77158 (MIT, (c) 2026 poidowl):
+// summit-bake, husky_renderer, husky_v3 and anti_artifact. Station keeps
+// the 10 ms score clock including masks. Render 48 kHz then decimate.
+mod fusion {
+    use super::{grid, hz, q, set, val, Frame, PI};
+    use std::f64::consts::TAU;
+    const SR: f64 = 48000.;
+    const CH: [f64; 12] = [
+        680., 860., 1080., 1340., 1650., 2020., 2450., 2950., 3520., 4180., 4950., 5850.,
+    ];
+    const DVHIGH: [f64; 28] = [
+        -12.4, -8.7, -4.9, -1.5, 0.9, -1.1, -4.5, -9.1, -13.7, -17.6, -20.1, -19., -16.3, -14.4,
+        -12., -10.2, -10.6, -9.2, -8.2, -10.1, -8.7, -10.7, -5.9, -4.5, -4.7, -4.5, -5.3, -6.8,
+    ];
+    const DVLOW: [f64; 28] = [
+        -7., -3.3, 0.6, 0.7, -2.9, -7.7, -11.2, -14.1, -16.1, -17.7, -19.5, -17., -14.1, -10.,
+        -6.4, -4.3, -5.2, -4.5, -3.3, -6.2, -5.4, -7.4, -5., -4.5, -5.1, -4.9, -5.7, -7.3,
+    ];
+    const DAHIGH: [f64; 12] = [
+        -10., -10., -10., -10., 9., 9.3, 9., 2.3, -1.4, -4., -9., -10.5,
+    ];
+    const DALOW: [f64; 12] = [
+        -10., -10., -10., -10., 13.5, 13.5, 13., 7.5, 3.6, 0.5, -9., -10.5,
+    ];
+    fn rand(x: &mut u32) -> f64 {
+        *x ^= *x << 13;
+        *x ^= *x >> 17;
+        *x ^= *x << 5;
+        *x as f64 / 4294967296.
+    }
+    fn med(mut a: Vec<f64>) -> f64 {
+        a.sort_unstable_by(f64::total_cmp);
+        a[a.len() / 2]
+    }
+    fn edges(rows: &[Frame]) -> Vec<(usize, usize)> {
+        let mut e = vec![(999, 999); rows.len()];
+        let mut i = 0;
+        while i < rows.len() {
+            if hz(&rows[i]) <= 60. {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            while i < rows.len() && hz(&rows[i]) > 60. {
+                i += 1;
+            }
+            for k in start..i {
+                e[k] = (k - start, i - 1 - k);
+            }
+        }
+        e
+    }
+    fn bake(rows: &mut [Frame], edge: &[(usize, usize)]) {
+        let n = rows.len();
+        let low = |m: &Frame| m[6..15].iter().map(|&v| val(v)).sum::<f64>() / 9.;
+        let mid = med(rows.iter().map(hz).filter(|&f| f > 60.).collect());
+        let body = med(rows.iter().filter(|m| hz(m) > 60.).map(low).collect());
+        let mut phrases: Vec<(usize, usize)> = vec![];
+        for (i, r) in rows.iter().enumerate() {
+            if hz(r) > 60. || r[40..].iter().any(|&v| val(v) > -85.) {
+                match phrases.last_mut() {
+                    Some((_, b)) if i - *b <= 8 => *b = i,
+                    _ => phrases.push((i, i)),
+                }
+            }
+        }
+        let mut raw = vec![[0.; 3]; n];
+        let mut p = 0;
+        for (i, r) in rows.iter().enumerate() {
+            if hz(r) <= 60. {
+                let [m, o, s] = if i == 0 { [0.35, 0., -1.] } else { raw[i - 1] };
+                raw[i] = [m, o * 0.9, s];
+                continue;
+            }
+            while i > phrases[p].1 {
+                p += 1
+            }
+            let (a, b) = phrases[p];
+            let u = (i - a) as f64 / (b - a).max(1) as f64;
+            let d = (0.16 - 0.48 * (hz(r) / mid).log2() - 0.02 * (low(r) - body)).clamp(0., 0.35);
+            let rise = |t: f64, k: f64| {
+                let x = u / t;
+                if u < t {
+                    x * x * (3. - 2. * x)
+                } else {
+                    1. - k * (u - t) / (1. - t)
+                }
+            };
+            let count = phrases.len();
+            raw[i] = if p == 0 && count > 1 {
+                let x = rise(0.72, 0.12);
+                [
+                    (0.45 - 0.4 * x + 0.15 * d).clamp(0.02, 0.65),
+                    -1.8 + 3.6 * x + 0.4 * (PI * u * 0.88).sin(),
+                    -1.2 * (1. - x),
+                ]
+            } else if count >= 4 && p + 2 == count {
+                let x = rise(0.65, 0.2);
+                [
+                    (0.76 - 0.36 * x + 0.15 * d).clamp(0.25, 0.90),
+                    1.6 * x,
+                    -4.2 + 1.8 * x,
+                ]
+            } else if p + 1 == count {
+                let t = ((u - 0.45) / 0.55).max(0.).powi(2);
+                let (m, o, s) = if count == 1 {
+                    (0.22, 1.5, 0.)
+                } else {
+                    (0.72, 0.4, -4.8)
+                };
+                [
+                    (m + (0.96 - m) * t + 0.18 * d).clamp(0.15, 1.),
+                    o * (1. - u) - 2.79 * t,
+                    s - 11.5 * t,
+                ]
+            } else {
+                [
+                    (0.68 + 0.18 * u * u + 0.18 * d).clamp(0.45, 0.96),
+                    0.5 * (1. - u) - u * u,
+                    -4.5 - 2.2 * u * u,
+                ]
+            };
+        }
+        let mut pitch = vec![0.; n];
+        for (i, r) in rows.iter_mut().enumerate() {
+            let w = &raw[i.saturating_sub(5)..(i + 6).min(n)];
+            let [m, o, s]: [f64; 3] =
+                std::array::from_fn(|j| w.iter().map(|x| x[j]).sum::<f64>() / w.len() as f64);
+            if hz(r) > 60. {
+                pitch[i] = (289.
+                    * (182. / 289f64).powf(m)
+                    * (hz(r) / mid).powf(1.35)
+                    * 2f64.powf(o / 12.))
+                .clamp(152., 345.);
+                let t = TAU * i as f64 / 100.;
+                let level = s - 7. * m
+                    + (0.45 + 0.55 * m)
+                        * (0.62 * (25.5 * t + 0.4 * (3.1 * t).sin()).sin()
+                            + 0.38 * (37.2 * t + 1.3).sin());
+                for j in 0..28 {
+                    let v = val(r[4 + j]);
+                    if v > -94. {
+                        r[4 + j] = q(v
+                            + level
+                            + 0.88
+                                * (DVHIGH[j] * (1. - m) + DVLOW[j] * m)
+                                * if (7..=13).contains(&j) { 1.12 } else { 1. });
+                    }
+                }
+                for j in 0..12 {
+                    let v = val(r[40 + j]);
+                    if v > -94. {
+                        r[40 + j] =
+                            q(v + 0.72 * (DAHIGH[j] * (1. - m) + DALOW[j] * m) - 0.34
+                                + level * 0.5);
+                    }
+                }
+            } else {
+                for j in 0..12 {
+                    let v = val(r[40 + j]);
+                    if v > -94. {
+                        r[40 + j] = q(v + (0.65 * s).clamp(-9., 0.)
+                            - match j {
+                                9.. => 10.5,
+                                7.. => 7.5,
+                                5.. => 4.,
+                                _ => 2.,
+                            });
+                    }
+                }
+            }
+        }
+        let avg = |i: usize| {
+            let (mut sum, mut weight) = (0., 0.);
+            for j in i.saturating_sub(2)..(i + 3).min(n) {
+                if pitch[j] > 60. {
+                    let w = [0.36, 0.22, 0.10][j.abs_diff(i)];
+                    sum += w * pitch[j];
+                    weight += w;
+                }
+            }
+            (sum / weight * 32.).round() / 32.
+        };
+        let mid = med((0..n).filter(|&i| pitch[i] > 60.).map(avg).collect());
+        let mut seed = 0x7f4a7c15;
+        let vg = grid::<28>(10800.);
+        let boost = [-2., -1., 2.5, 5.5, 4.5, 4., 3.5, 2.2, 1., 0., -1.5, -2.5];
+        for (i, r) in rows.iter_mut().enumerate() {
+            if pitch[i] <= 60. {
+                continue;
+            }
+            let f = (mid * (avg(i) / mid).powf(1.4) * 2f64.powf(-0.5 / 12.)).clamp(142., 345.);
+            set(r, f);
+            let intr = ((245. - f) / 88.).clamp(0., 1.);
+            let a = (1. - edge[i].0 as f64 / 5.).max(0.);
+            let b = (1. - edge[i].1 as f64 / 10.).max(0.);
+            let e = b.max(0.75 * a);
+            r[3] = ((0.06 + 0.11 * intr + 0.18 * e + 0.08 * rand(&mut seed)) * 255.).round() as u8;
+            for (j, &f) in vg.iter().enumerate() {
+                let v = val(r[4 + j]);
+                if v > -94. {
+                    r[4 + j] = q(v - 4.8 * b * b - 1.8 * a
+                        + if f < 360. {
+                            1.4 * intr
+                        } else if (1800. ..=3800.).contains(&f) {
+                            0.6 * (1. - 0.5 * e)
+                        } else {
+                            0.
+                        });
+                }
+            }
+            for j in 0..12 {
+                let v = val(r[40 + j]);
+                if v > -92. {
+                    r[40 + j] = q((v
+                        + boost[j] * (0.55 + 0.45 * intr)
+                        + if (3..=8).contains(&j) { 5.5 * e } else { 0. })
+                    .min(-28.));
+                }
+            }
+        }
+    }
+
+    struct Band {
+        c: f64,
+        s: f64,
+        g: f64,
+        x: f64,
+        y: f64,
+        z: f64,
+        w: f64,
+    }
+    impl Band {
+        fn new(f: f64, k: f64, min: f64) -> Self {
+            let r = (-TAU * min.max(k * 24.7 * (0.00437 * f + 1.)) / SR).exp();
+            let (s, c) = (TAU * f / SR).sin_cos();
+            Self {
+                c: c * r,
+                s: s * r,
+                g: (2. * (1. - r * r).powi(3) / (1. + r * r)).sqrt(),
+                x: 0.,
+                y: 0.,
+                z: 0.,
+                w: 0.,
+            }
+        }
+        fn run(&mut self, v: f64) -> f64 {
+            (self.x, self.y) = (
+                self.c * self.x - self.s * self.y + self.g * v,
+                self.s * self.x + self.c * self.y,
+            );
+            (self.z, self.w) = (
+                self.c * self.z - self.s * self.w + self.x,
+                self.s * self.z + self.c * self.w + self.y,
+            );
+            self.z
+        }
+    }
+    struct Gain {
+        h: [f64; 56],
+        a: [f64; 12],
+        c: [f64; 12],
+        f: f64,
+        m: f64,
+        e: f64,
+    }
+    fn gains(r: &Frame, f: f64, m: f64, (on, off): (usize, usize), vg: &[f64; 28]) -> Gain {
+        let e = (0.72 * (1. - on as f64 / 5.))
+            .max(1. - off as f64 / 9.)
+            .max(0.);
+        let tract = |x: f64, h: usize| {
+            if hz(r) <= 60. || x > 21120. {
+                return 0.;
+            }
+            let p = if x > 420. { x * 0.964 } else { x };
+            let j = vg.partition_point(|&z| z < p).clamp(1, 27);
+            let u = ((p / vg[j - 1]).ln() / (vg[j] / vg[j - 1]).ln()).clamp(0., 1.);
+            let mut d = val(r[3 + j]) * (1. - u) + val(r[4 + j]) * u;
+            if d <= -94.5 {
+                return 0.;
+            }
+            if h == 1 {
+                d += 1.5 * (0.45 + 0.55 * m);
+            }
+            for (lo, hi, fc, bw, db) in [
+                (520., 1900., 1150., 0.65, 5.2),
+                (1400., 4600., 2450., 0.55, 8.6 * (1. - 0.2 * e)),
+                (2300., 6000., 3900., 0.5, 12.2 * (0.8 + 0.25 * m)),
+                (4200., 10500., 6600., 0.55, 8.),
+            ] {
+                if x >= lo && x <= hi {
+                    d += db * (-0.5 * ((x / fc).log2() / bw).powi(2)).exp();
+                }
+            }
+            if h == 0 && d <= -92. {
+                0.
+            } else {
+                10f64.powf(d / 20.)
+            }
+        };
+        let u = ((on as f64 + 0.5) / 5.).min(1.);
+        let scale = (0.42 + 0.58 * u * u * (3. - 2. * u))
+            * (0.48 + 0.52 * ((off as f64 + 0.5) / 9.).min(1.).sqrt());
+        Gain {
+            h: std::array::from_fn(|j| tract(f * (j + 1) as f64, j + 1) * scale),
+            c: CH.map(|x| tract(x, 0)),
+            a: std::array::from_fn(|j| {
+                if r[40 + j] > 1 {
+                    10f64.powf(val(r[40 + j]) / 20.)
+                } else {
+                    0.
+                }
+            }),
+            f,
+            m,
+            e,
+        }
+    }
+    pub(super) fn render(mut rows: Vec<Frame>) -> Option<Vec<f32>> {
+        if !rows.iter().any(|r| hz(r) > 60.) {
+            return None;
+        }
+        let ed = edges(&rows);
+        bake(&mut rows, &ed);
+        let n = rows.len();
+        let mut last = med(rows.iter().map(hz).filter(|&f| f > 60.).collect());
+        let freq: Vec<_> = rows
+            .iter()
+            .enumerate()
+            .map(|(i, r)| {
+                if hz(r) > 60. {
+                    last = hz(r);
+                }
+                last * 2f64.powf(0.65 * (1. - ed[i].0 as f64 / 4.).max(0.).powf(1.5) / 12.)
+            })
+            .collect();
+        let vg = grid::<28>(10800.);
+        let ag = grid::<12>(11000.);
+        let mut air = ag.map(|f| Band::new(f, 1.02, 65.));
+        let mut ch = CH.map(|f| Band::new(f, 0.78, 55.));
+        let gain = |i: usize| {
+            let w = &freq[i.saturating_sub(3)..(i + 4).min(n)];
+            let m = w
+                .iter()
+                .map(|x| ((248. - x) / 90.).clamp(0., 1.))
+                .sum::<f64>()
+                / w.len() as f64;
+            gains(&rows[i], freq[i], m, ed[i], &vg)
+        };
+        let mut prev = gain(0);
+        let mut seed = 0x51a7c319;
+        let mut noise = || 2. * rand(&mut seed) - 1.;
+        let (mut ph, mut gate, mut jit, mut amp, mut js, mut am, mut lp, mut dc) =
+            (0., 0., 1., 1., 0., 0., 0., 0.);
+        let mut vel = [0.; 6];
+        let mut motion = [0.; 6];
+        let alpha: [f64; 6] =
+            std::array::from_fn(|j| 1. - (-TAU * (55. + 22. * j as f64) / SR).exp());
+        let base: [f64; 56] = std::array::from_fn(|j| {
+            let h = (j + 1) as f64;
+            if j < 6 {
+                -0.32 * j as f64
+            } else {
+                (h * 2.399963229728653 + h * h * 0.37) % TAU
+            }
+        });
+        let mut out = Vec::with_capacity(n * 480);
+        for (i, r) in rows.iter().enumerate() {
+            let next = gain((i + 1).min(n - 1));
+            let on = hz(r) > 60.;
+            let rate = 1. - (-1. / (SR * if on { 0.005 } else { 0.015 })).exp();
+            let max = (21120. / prev.f.min(next.f)).min(56.) as usize;
+            for s in 0..480 {
+                let u = s as f64 / 480.;
+                let mix = |a: f64, b: f64| a + (b - a) * u;
+                let f = mix(prev.f, next.f);
+                let m = mix(prev.m, next.m);
+                let e = mix(prev.e, next.e);
+                gate += rate * (on as u8 as f64 - gate);
+                ph +=
+                    TAU * f * (1. + 0.0021 * (TAU * 4.9 * (out.len() + 1) as f64 / SR).sin()) * jit
+                        / SR;
+                if ph >= TAU {
+                    ph -= TAU;
+                    js = 0.38 * js + 0.62 * noise();
+                    am = 0.34 * am + 0.66 * noise();
+                    jit = 1. + 0.003 * (0.45 + 0.65 * m + 0.6 * e) * js;
+                    amp =
+                        1. + 0.064 * (0.45 + 0.60 * m + 0.75 * e + 0.45 * r[3] as f64 / 255.) * am;
+                }
+                for k in 0..6 {
+                    vel[k] += alpha[k] * (noise() * 3f64.sqrt() - vel[k]);
+                    motion[k] += alpha[k] * (vel[k] * 2.4 - motion[k]);
+                }
+                let lock = (ph * 0.5).sin().powi(3);
+                let mut y = 0.;
+                if gate > 1e-4 {
+                    let rasp = 0.42 * (0.5 + 0.75 * m) + 0.56 * e * (0.65 + 0.55 * m);
+                    for j in 0..max {
+                        let a = mix(prev.h[j], next.h[j]);
+                        if a <= 1e-7 {
+                            continue;
+                        }
+                        let h = j + 1;
+                        let w = ((h as f64 * f - 1850.) / 1400.).clamp(0., 1.) * rasp;
+                        y += a
+                            * (1. + w * 0.55 * motion[(h + 2) % 6]).clamp(0.35, 1.65)
+                            * (h as f64 * ph + base[j] + w * 1.45 * motion[h % 6]).cos();
+                    }
+                    y *= gate * 2.25 * amp;
+                    let x = noise()
+                        * 3f64.sqrt()
+                        * gate
+                        * (0.18 * (0.5 + 0.75 * m) + 0.60 * e * (0.65 + 0.55 * m))
+                        * (0.14 + 1.45 * lock);
+                    for j in 0..12 {
+                        y += if j % 2 == 0 { 3.4 } else { -3.4 }
+                            * ch[j].run(x)
+                            * mix(prev.c[j], next.c[j]);
+                    }
+                }
+                let x = noise() * 3f64.sqrt() * (1. + gate * (1.15 * lock - 0.70));
+                for j in 0..12 {
+                    let duck = 1. - gate * 0.92 * ((1150. - ag[j]) / 450.).clamp(0., 1.);
+                    y += if j % 2 == 0 { 1.35 } else { -1.35 }
+                        * air[j].run(x)
+                        * mix(prev.a[j], next.a[j])
+                        * duck;
+                }
+                let delta = (1. - (-TAU * 13200. / SR).exp()) * (y - lp);
+                lp += delta;
+                dc = delta + 0.996 * dc;
+                out.push(dc as f32);
+            }
+            prev = next;
+        }
+        let peak = |x: &[f32]| x.iter().map(|s| s.abs()).fold(0f32, f32::max);
+        let gain = 0.86 / peak(&out).max(1e-9);
+        for v in &mut out {
+            *v *= gain;
+        }
+        sculpt(&mut out);
+        let mut pcm = decimate(&out, n * 240);
+        let pk = peak(&pcm);
+        if pk < 1e-5 || !pcm.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        for v in &mut pcm {
+            *v *= 0.88 / pk;
+        }
+        Some(pcm)
+    }
+    fn decimate(x: &[f32], n: usize) -> Vec<f32> {
+        // Symmetric 81-tap half-band Blackman low-pass centered on the 24 kHz station clock.
+        let mut h: [f64; 81] = std::array::from_fn(|i| {
+            let k = i as f64 - 40.;
+            let w = PI * k / 40.;
+            let sinc = if k == 0. {
+                0.46
+            } else {
+                (PI * 0.46 * k).sin() / (PI * k)
+            };
+            sinc * (0.42 + 0.5 * w.cos() + 0.08 * (2. * w).cos())
+        });
+        let sum = h.iter().sum::<f64>();
+        for t in &mut h {
+            *t /= sum;
+        }
+        (0..n)
+            .map(|i| {
+                h.iter()
+                    .enumerate()
+                    .map(|(j, c)| c * (*x.get((2 * i + j).wrapping_sub(40)).unwrap_or(&0.) as f64))
+                    .sum::<f64>() as f32
+            })
+            .collect()
+    }
+
+    // V8 zero-phase split, 16 kHz delayed NLMS and cubic reconstruction.
+    fn low(x: &[f32], fc: f64) -> Vec<f32> {
+        let mut y = x.to_vec();
+        let (s, c) = (TAU * fc / SR).sin_cos();
+        let a = s / 2f64.sqrt();
+        let b = (1. - c) * 0.5;
+        for _ in 0..2 {
+            let (mut u, mut v, mut p, mut q) = (0., 0., 0., 0.);
+            for sample in &mut y {
+                let z = *sample as f64;
+                let f = (b * (z + 2. * u + v) + 2. * c * p - (1. - a) * q) / (1. + a);
+                v = u;
+                u = z;
+                q = p;
+                p = f;
+                *sample = f as f32;
+            }
+            y.reverse();
+        }
+        y
+    }
+    fn sculpt(x: &mut [f32]) {
+        let mut lo = low(x, 500.);
+        let mut sum = x.to_vec();
+        for (fc, amount) in [(1300., 0.16f32), (3500., 0.64), (7500., 0.88)] {
+            let hi = low(x, fc);
+            let mut band: Vec<_> = hi.iter().zip(&lo).map(|(a, b)| a - b).collect();
+            lo = hi;
+            if fc == 1300. {
+                let d = 24000f32 / 910.;
+                let k = d as usize;
+                for i in (0..x.len()).rev() {
+                    let delay = if i >= k {
+                        band[i - k] * (1. - d.fract())
+                    } else {
+                        0.
+                    } + if i > k {
+                        band[i - k - 1] * d.fract()
+                    } else {
+                        0.
+                    };
+                    let change = 0.07 * (delay - band[i]);
+                    band[i] += change;
+                    sum[i] += change;
+                }
+            }
+            let mut weights = [0.; 120];
+            let mut pred = vec![0f32; x.len() / 3];
+            if pred.len() <= 156 {
+                continue;
+            }
+            for i in 148..pred.len() {
+                let (mut norm, mut est) = (1e-6, 0.);
+                for (k, w) in weights.iter().enumerate() {
+                    let z = band[3 * (i - 28 - k)] as f64;
+                    norm += z * z;
+                    est += w * z;
+                }
+                let target = band[3 * i] as f64;
+                let limit = 1.15 * target.abs() + 1e-5;
+                pred[i] = est.clamp(-limit, limit) as f32;
+                let step = 0.22 * (target - est) / norm;
+                for (k, w) in weights.iter_mut().enumerate() {
+                    *w = 0.9995 * *w + step * band[3 * (i - 28 - k)] as f64;
+                }
+            }
+            for i in 1..pred.len() - 2 {
+                let (a, b, c, d) = (pred[i - 1], pred[i], pred[i + 1], pred[i + 2]);
+                for j in 0..3 {
+                    let t = j as f32 / 3.;
+                    sum[3 * i + j] -= amount
+                        * 0.5
+                        * (2. * b
+                            + t * ((c - a)
+                                + t * ((2. * a - 5. * b + 4. * c - d)
+                                    + t * (3. * (b - c) + d - a))));
+                }
+            }
+        }
+        x.copy_from_slice(&sum);
+    }
 }
