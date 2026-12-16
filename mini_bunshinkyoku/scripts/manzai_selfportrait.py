@@ -314,6 +314,7 @@ class _GateCut:
         self.fired = False
         self.got_token = False
         self.conn = None
+        self.resp = None
         self._done = threading.Event()
 
     def attach(self, conn) -> None:
@@ -328,6 +329,11 @@ class _GateCut:
             if self.gate.busy() and (self.allow or self.got_token):
                 self.fired = True
                 try:
+                    # RST で閉じる（FIN だけだと Splash は書き込みが通り続けて、生成を止めるのが数秒遅れる）
+                    conn.sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, b"\x01\x00\x00\x00\x00\x00\x00\x00")
+                except Exception:
+                    pass
+                try:
                     conn.sock.shutdown(socket.SHUT_RDWR)
                 except Exception:
                     pass
@@ -336,11 +342,14 @@ class _GateCut:
 
     def close(self) -> None:
         self._done.set()
-        try:
-            if self.conn is not None:
-                self.conn.close()
-        except Exception:
-            pass
+        # resp（makefile）が残っているとソケットの fd が閉じず、サーバーが切断に気づかない。両方閉じる。
+        for obj in (self.resp, self.conn):
+            try:
+                if obj is not None:
+                    obj.close()
+            except Exception:
+                pass
+        self.resp = None
 
 
 def _open_sse(url: str, body: dict, timeout: float, cut: "_GateCut"):
@@ -354,6 +363,7 @@ def _open_sse(url: str, body: dict, timeout: float, cut: "_GateCut"):
         data = resp.read()
         cut.close()
         raise urllib.error.HTTPError(url, resp.status, resp.reason, resp.headers, io.BytesIO(data))
+    cut.resp = resp
     return resp
 
 
