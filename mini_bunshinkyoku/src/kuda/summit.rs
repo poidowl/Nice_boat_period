@@ -885,7 +885,7 @@ pub(super) fn timed(reading: &str, targets: &[&str]) -> Result<TimedUtterance, S
     let y = if std::env::var("KOE_MC_FUSION").as_deref() == Ok("0") {
         None
     } else {
-        fusion::render(rows.clone())
+        fusion::render(rows.clone(), &sc)
     }
     .or_else(|| super::super::astra_fit::render_mirai(&rows, n)).ok_or("Summit rendered no audio")?;
     Ok(TimedUtterance {
@@ -1226,12 +1226,55 @@ mod fusion {
             e,
         }
     }
-    pub(super) fn render(mut rows: Vec<Frame>) -> Option<Vec<f32>> {
+    // MC only. Move a broad resonance through each vowel, leaving consonants,
+    // breath, phase and the baked pitch intact. Band indices are on the ERB grid.
+    fn bloom(sc: &super::Score, rows: &mut [Frame]) {
+        use super::{bell, energy};
+        for e in &sc.events {
+            let length = e.e - e.c_end;
+            if e.devoiced || length <= 0. { continue; }
+            let (centre, travel, lift, upper) = match e.v {
+                Some("a") => (11., 1.6, 7., 3.),
+                Some("i") => (11., 1., 4., -3.),
+                Some("u") => (8., -1., 5., -4.),
+                Some("e") => (11., 1.3, 6., -2.),
+                Some("o") => (9., -1.2, 7., -6.),
+                _ => continue,
+            };
+            let end = ((e.e * 100.).ceil() as usize).min(rows.len());
+            for i in (e.c_end * 100.) as usize..end {
+                let dt = (i as f64 + 0.5) * 0.01 - e.c_end;
+                let row = &mut rows[i];
+                let f = hz(row);
+                if dt <= 0. || dt >= length || f < 60. { continue; }
+                let u = dt / length;
+                let fade = (dt.min(length - dt) / 0.022).min(1.);
+                let amount = 0.68 * fade * fade * (3. - 2. * fade);
+                let peak = centre + travel * (0.5 - u);
+                let old: [f64; 28] = std::array::from_fn(|j| val(row[4 + j]));
+                let new: [f64; 28] = std::array::from_fn(|j| {
+                    let b = j as f64;
+                    old[j] + amount * (lift * (1.15 - 0.4 * u) * bell(b, peak, 2.2)
+                        - 4. * bell(b, 4., 2.) + upper * bell(b, 17. + u, 2.4))
+                });
+                let trim = energy(&old, f) - energy(&new, f);
+                for j in 0..28 {
+                    if old[j] > -94. { row[4 + j] = q(new[j] + trim); }
+                }
+            }
+        }
+    }
+
+    pub(super) fn render(mut rows: Vec<Frame>, sc: &super::Score) -> Option<Vec<f32>> {
         if !rows.iter().any(|r| hz(r) > 60.) {
             return None;
         }
         let ed = edges(&rows);
         bake(&mut rows, &ed);
+        // After register/pitch inference so changing colour cannot move the score.
+        if std::env::var("KOE_MC_BLOOM").as_deref() != Ok("0") {
+            bloom(sc, &mut rows);
+        }
         let n = rows.len();
         let mut last = med(rows.iter().map(hz).filter(|&f| f > 60.).collect());
         let freq: Vec<_> = rows
