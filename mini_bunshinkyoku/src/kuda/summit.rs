@@ -885,7 +885,11 @@ pub(super) fn timed(reading: &str, targets: &[&str]) -> Result<TimedUtterance, S
     let live = std::env::var("KOE_MC_LINE_DANCE").as_deref() != Ok("0");
     let y = if live {
         let mut frames = rows;
-        line_dance::voice(&mut frames, &sc);
+        if std::env::var("KOE_MC_NUKUMI").as_deref() == Ok("0") {
+            line_dance::voice(&mut frames, &sc);
+        } else {
+            line_dance::nukumi(&mut frames, &sc, register(&text));
+        }
         line_dance::render(&frames)
     } else {
         if std::env::var("KOE_MC_FUSION").as_deref() == Ok("0") {
@@ -1244,6 +1248,69 @@ mod line_dance {
         }
         out
     }
+    // Nukumi: carry one expression across a breath. The old per-line median
+    // reset erased the difference between announcing, chatting and reacting.
+    pub(super) fn nukumi(rows: &mut [Frame], sc: &super::Score, zone: usize) {
+        use super::{bell, energy, median, q, set};
+        let mid = median(rows.iter().map(hz).filter(|&f| f > 60.).collect());
+        if mid <= 60. {
+            return;
+        }
+        let anchor = [287., 305., 323.][zone];
+        let voiced = super::smooth(&sc.vo_sm, 1.2);
+        let mut start = 0.;
+        let mut end = 0.;
+        for (j, e) in sc.events.iter().enumerate() {
+            if e.is_phrase_start || j == 0 {
+                start = e.a;
+                end = sc.events[j..].iter().find(|m| m.is_phrase_end)
+                    .or_else(|| sc.events.last()).unwrap().e;
+            }
+            let left = (e.a * 100.).round() as usize;
+            let right = ((e.e * 100.).round() as usize).min(rows.len());
+            for i in left..right {
+                let row = &mut rows[i];
+                let f = hz(row);
+                if f <= 60. {
+                    continue;
+                }
+                let t = (i as f64 + 0.5) / 100.;
+                let lift = bell(t - start, 0.24, 0.15);
+                let release = bell(end - t, 0., 0.095);
+                let arc = 1.15 * lift - 0.75 * release;
+                let pitch = anchor * (f / mid).powf(1.06) * 2f64.powf(arc / 12.);
+                set(row, pitch.clamp(155., 450.));
+
+                // Follow the score's voicing envelope, including between adjacent vowels.
+                // Share the energy correction with breath on that very same row.
+                let weight = voiced[i].clamp(0., 1.);
+                let smile = match e.v {
+                    Some("o" | "u") => 0.35,
+                    Some("a" | "e" | "i") => 1.,
+                    _ => 0.,
+                } * weight * (0.45 + 0.55 * lift);
+                let old: [f64; 28] = from_fn(|k| val(row[4 + k]));
+                let new: [f64; 28] = from_fn(|k| {
+                    let x = k as f64;
+                    let shifted = interp(&old, x - 0.43 * smile * bell(x, 16., 3.));
+                    shifted + weight * (2.8 * bell(x, 6., 2.5)
+                        - 2.2 * bell(x, 19., 2.8) - release * 3. * bell(x, 21., 5.))
+                });
+                let trim = (energy(&old, f) - energy(&new, hz(row))).clamp(-5., 5.);
+                for k in 0..28 {
+                    if row[4 + k] != 0 {
+                        row[4 + k] = q(new[k] + trim);
+                    }
+                }
+                for bin in &mut row[40..52] {
+                    if *bin != 0 {
+                        *bin = q(val(*bin) + weight * trim);
+                    }
+                }
+            }
+        }
+    }
+
     // Resolve on the original mora clock. Keep the pitch movement and formant
     // movement tied to the same vowel progress. No station register bake.
     pub(super) fn voice(rows: &mut [Frame], sc: &super::Score) {
