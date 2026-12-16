@@ -1652,7 +1652,7 @@ class Show:
         if kind == "mc" and self.mc_llm_on() and self.mc_brain.available():
             live = self.mc_brain.host_from_state(text, self._collect_mc_live_state(), force=True)
             if live:
-                self.log("mc_llm", mode="host_live", text=live, **self.mc_brain.last_meta)
+                self.log("mc_llm", **{**(self.mc_brain.last_meta or {}), "mode": "host_live", "text": live})  # last_meta にも mode がある（重複で落ちていた 12/17）
                 text = live
                 kind = "llm"
                 en = ""
