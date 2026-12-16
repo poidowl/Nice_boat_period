@@ -411,6 +411,279 @@ class RepoDigTests(unittest.TestCase):
             show._activate_turn_beat(7, "maru3", "watcher", "待機電力計")
             self.assertIsNone(show._active_dig)
 
+    def test_yosouya_feint_pigeonhole_and_exhaustive_prompt_hygiene(self):
+        # 1) 鳩の巣原理: 全ての (pattern_pred, majority_pred, last_feint, step) で両予想を同時にハズし連続構図も回避
+        for pat in rd.VALID_BLOCKINGS:
+            for maj in rd.VALID_BLOCKINGS:
+                for prev in ("", *rd.VALID_BLOCKINGS):
+                    for step in (0, 1, 2, 3):
+                        chosen = rd.choose_feint_blocking(pat, maj, last_feint=prev, step=step)
+                        self.assertIn(chosen, rd.VALID_BLOCKINGS)
+                        self.assertNotEqual(chosen, pat)
+                        self.assertNotEqual(chosen, maj)
+                        if len({pat, maj, prev} - {""}) <= 3:
+                            self.assertNotEqual(chosen, prev)
+
+        # 2) 全ルール×全構図で英語プロンプトが 100% 7-bit ASCII (clean_en 非破棄) かつ cm._ALL_BAN 完全クリーン
+        for rule_key in (*rd._RULE_LABELS.keys(), ""):
+            snap = rd.YosouyaLedgerSnapshot(
+                total=10, pat_hits=8, maj_hits=6, hit_pct=80, maj_hit_pct=60,
+                hit_streak=4, is_overhitting=True, sealed_target_seq=120,
+                sealed_pattern_pred="close", sealed_majority_pred="std",
+                sealed_rule=rule_key, sealed_desc="3拍周期(std→std→close)",
+                facts=(8.0, 6.0, 10.0, 80.0, 60.0, 4.0),
+            )
+            for blk in rd.VALID_BLOCKINGS:
+                bust = rd.YosouyaBustFossil(
+                    key=f"bust:120:yosou_feint_r1_t2_{blk}",
+                    target_scene_seq=120,
+                    target_scene_id="sc_000120",
+                    exp_id=f"yosou_feint_r1_t2_{blk}",
+                    actual=blk,
+                    pattern_pred="close",
+                    pattern_hit=False,
+                    majority_pred="std",
+                    majority_hit=(blk == "std"),
+                    pattern_rule=rule_key,
+                    pattern_desc="3拍周期(std→std→close)",
+                )
+                plans = [
+                    rd._build_yosouya_feint_plan(
+                        snap, feint_blocking=blk, prev_feint_blocking="wide",
+                        is_followup_zigzag=False, round_no=1, turn_idx=2, raw_role="drawer",
+                    ),
+                    rd._build_yosouya_feint_plan(
+                        snap, feint_blocking=blk, prev_feint_blocking="wide",
+                        is_followup_zigzag=True, round_no=1, turn_idx=3, raw_role="watcher",
+                    ),
+                    rd._build_yosouya_callback_plan(
+                        snap, bust, is_final_ochi=False, closing_feint_blocking=blk,
+                        round_no=1, turn_idx=8, raw_role="drawer",
+                    ),
+                    rd._build_yosouya_callback_plan(
+                        snap, bust, is_final_ochi=True, closing_feint_blocking=blk,
+                        round_no=1, turn_idx=9, raw_role="watcher",
+                    ),
+                    rd._build_yosouya_callback_plan(
+                        snap, None, is_final_ochi=False, closing_feint_blocking=blk,
+                        round_no=1, turn_idx=8, raw_role="drawer",
+                    ),
+                    rd._build_yosouya_callback_plan(
+                        snap, None, is_final_ochi=True, closing_feint_blocking=blk,
+                        round_no=1, turn_idx=9, raw_role="watcher",
+                    ),
+                ]
+                for pl in plans:
+                    for en_field in (pl.en_note, pl.vision_note, pl.quark_note):
+                        self.assertTrue(all(32 <= ord(c) <= 126 for c in en_field), en_field)
+                        self.assertTrue(bool(guard.clean_en(en_field, max_chars=500)), en_field)
+                    full_blob = (
+                        f"{pl.en_note} {pl.ja_translator_note} {pl.vision_note} "
+                        f"{pl.quark_note} {pl.autonomy_topic_suffix}"
+                    )
+                    self.assertFalse(guard.has_unfilled_placeholder(full_blob), full_blob)
+                    self.assertTrue(rd.is_prompt_hygiene_clean(full_blob), full_blob)
+
+    def test_stage_blocking_feint_preserves_deryou_fields_and_respects_newer_kritik(self):
+        with tempfile.TemporaryDirectory() as d:
+            w = Path(d)
+            now_s = int(time.time())
+            (w / "stage.json").write_text(
+                json.dumps({
+                    "schema_version": 1,
+                    "exp_id": "exp_r88_sc_000080",
+                    "stance": "hold",
+                    "move_desc": "構図=std(hold)",
+                    "ts": now_s,
+                    "ttl_sec": 2400,
+                    "row": 88,
+                    "kritik_id": "k_88",
+                    "theme": "ninkyo",
+                    "blocking": "std",
+                    "accent_line": 3,
+                    "accent_blocking": "close",
+                    "mood": "calm",
+                    "prop": "lantern",
+                    "guest_name": "謎の予想屋",
+                    "gene": "amber-coat",
+                }, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            exp_id, origin = rd.apply_stage_blocking_feint(
+                w, feint_blocking="wide", round_no=4, turn_idx=2, rule_ja="三拍周期",
+            )
+            self.assertEqual(exp_id, "yosou_feint_r4_t2_wide")
+            st = json.loads((w / "stage.json").read_text(encoding="utf-8"))
+            self.assertEqual(st["blocking"], "wide")
+            self.assertEqual(st["accent_line"], 0)
+            self.assertEqual(st["theme"], "ninkyo")
+            self.assertEqual(st["guest_name"], "謎の予想屋")
+            self.assertEqual(st["gene"], "amber-coat")
+            self.assertEqual(st["row"], 88)
+            self.assertEqual(st["kritik_id"], "k_88")
+
+            # 1) フェイント中は元の `std` / `exp_r88_sc_000080` へ綺麗に戻る
+            self.assertTrue(rd.release_stage_blocking_feint(w, origin))
+            st_rest = json.loads((w / "stage.json").read_text(encoding="utf-8"))
+            self.assertEqual(st_rest["blocking"], "std")
+            self.assertEqual(st_rest["exp_id"], "exp_r88_sc_000080")
+            self.assertEqual(st_rest["accent_line"], 3)
+            self.assertEqual(st_rest["theme"], "ninkyo")
+
+            # 2) もし `deryou_kritik.py` が新しい `exp_r89_sc_000095` を上書きしていたら絶対に潰さない
+            rd.apply_stage_blocking_feint(w, feint_blocking="swap", round_no=4, turn_idx=3, rule_ja="三拍周期")
+            st_kritik = dict(st_rest, exp_id="exp_r89_sc_000095", blocking="close", row=89)
+            (w / "stage.json").write_text(json.dumps(st_kritik, ensure_ascii=False), encoding="utf-8")
+            self.assertFalse(rd.release_stage_blocking_feint(w, origin))
+            st_after = json.loads((w / "stage.json").read_text(encoding="utf-8"))
+            self.assertEqual(st_after["exp_id"], "exp_r89_sc_000095")
+            self.assertEqual(st_after["blocking"], "close")
+
+    def test_yosouya_feint_closed_loop_through_live_show_zigzag_restore_and_bust_ochi(self):
+        with tempfile.TemporaryDirectory() as d:
+            w = Path(d)
+            _seed_backstage_strata(w)
+            # 空耳を空にして、予想屋の3拍周期80%的中（次手 close 封印予想）にフォーカスさせる
+            (w / "mimi_kansa.jsonl").write_text("", encoding="utf-8")
+            rows = [
+                json.dumps({
+                    "kind": "grade",
+                    "verdict": "scored",
+                    "target_scene_seq": 200 + i,
+                    "target_scene_id": f"sc_{200 + i:06d}",
+                    "majority_pred": "std",
+                    "majority_hit": True,
+                    "pattern_pred": "close" if i % 3 == 2 else "std",
+                    "pattern_hit": (i % 5 != 0),
+                    "pattern_rule": "period_3",
+                    "pattern_desc": "3拍周期(std→std→close)",
+                }, ensure_ascii=False)
+                for i in range(10)
+            ]
+            rows.append(json.dumps({
+                "kind": "predict",
+                "based_on_scene_id": "sc_000209",
+                "target_scene_seq": 210,
+                "target_scene_id": "sc_000210",
+                "majority_pred": "std",
+                "pattern_pred": "close",
+                "pattern_rule": "period_3",
+                "pattern_desc": "3拍周期(std→std→close)",
+            }, ensure_ascii=False))
+            (w / "yosou_kouzu.jsonl").write_text("\n".join(rows) + "\n", encoding="utf-8")
+            (w / "stage.json").write_text(
+                json.dumps({
+                    "schema_version": 1,
+                    "exp_id": "exp_r77_sc_000200",
+                    "stance": "hold",
+                    "ts": int(time.time()),
+                    "ttl_sec": 2400,
+                    "theme": "kotatsu",
+                    "blocking": "std",
+                    "guest_name": "招き猫",
+                    "gene": "lucky-gold",
+                }, ensure_ascii=False),
+                encoding="utf-8",
+            )
+
+            a = L.build_args(["--work", d, "--no-mc", "--no-detect-model", "--beep-rate", "0", "--ahead", "30"])
+            L.apply_cast(a)
+            b_robo = FakeBrain("robo", "PC")
+            b_maru = FakeBrain("maru3", "Mac")
+            show = L.Show(a, brains={"robo": b_robo, "maru3": b_maru})
+
+            show.round = 1
+            show._begin_round_beats(10)
+
+            # Turn 2: `_activate_turn_beat` だけではまだ `stage.json` は書き換わらない（検閲落ち・未放送時の誤作動ゼロ）
+            show._activate_turn_beat(2, "maru3", "drawer", "重力ピンボール")
+            self.assertIsNotNone(show._active_dig)
+            self.assertEqual(show._active_dig.kind, "yosouya_feint_plant")
+            self.assertEqual(show._active_dig.feint_blocking, "wide")
+            st_before_air = json.loads((w / "stage.json").read_text(encoding="utf-8"))
+            self.assertEqual(st_before_air["blocking"], "std")
+
+            # `air_llm` が通過して Spool される瞬間に `stage.json` が `wide` (`yosou_feint_r1_t2_wide`) へ切り替わる！
+            self.assertTrue(show.air_llm("maru3", "drawer", "重力ピンボール"))
+            st_t2 = json.loads((w / "stage.json").read_text(encoding="utf-8"))
+            self.assertEqual(st_t2["blocking"], "wide")
+            self.assertEqual(st_t2["exp_id"], "yosou_feint_r1_t2_wide")
+            self.assertEqual(st_t2["theme"], "kotatsu")
+            self.assertEqual(st_t2["guest_name"], "招き猫")
+            self.assertIn("[ANTI-BOOKIE RHYTHM FEINT", str(b_maru.seen_chat[-1][1]))
+            self.assertIn("【予想屋翻弄・立ち位置フェイント発動】", b_maru.seen_beat_hints[-1])
+
+            # Turn 3: 相方が二段ジグザグ追い打ちフェイント (`swap`) でさらにリズムを崩す！
+            show._activate_turn_beat(3, "robo", "watcher", "重力ピンボール")
+            self.assertEqual(show._active_dig.kind, "yosouya_feint_zigzag")
+            self.assertEqual(show._active_dig.feint_blocking, "swap")
+            self.assertTrue(show.air_llm("robo", "watcher", "重力ピンボール"))
+            st_t3 = json.loads((w / "stage.json").read_text(encoding="utf-8"))
+            self.assertEqual(st_t3["blocking"], "swap")
+            self.assertEqual(st_t3["exp_id"], "yosou_feint_r1_t3_swap")
+
+            # Turn 4 は `--ahead 2` 先読みバッファ保護のため `swap` を維持し、Turn 5 で元の `std` へ自動復帰！
+            show._activate_turn_beat(4, "maru3", "drawer", "重力ピンボール")
+            self.assertTrue(show.air_llm("maru3", "drawer", "重力ピンボール"))
+            self.assertEqual(json.loads((w / "stage.json").read_text(encoding="utf-8"))["blocking"], "swap")
+
+            show._activate_turn_beat(5, "robo", "watcher", "重力ピンボール")
+            self.assertTrue(show.air_llm("robo", "watcher", "重力ピンボール"))
+            st_t5 = json.loads((w / "stage.json").read_text(encoding="utf-8"))
+            self.assertEqual(st_t5["blocking"], "std")
+            self.assertEqual(st_t5["exp_id"], "exp_r77_sc_000200")
+
+            # M1 が Turn 2 を放送し、裏方 `yosouya_kouzu` が `pattern_hit: false, majority_hit: false`（ダブル大ハズレ）を採点！
+            with (w / "yosou_kouzu.jsonl").open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({
+                    "kind": "grade",
+                    "verdict": "scored",
+                    "target_scene_seq": 210,
+                    "target_scene_id": "sc_000210",
+                    "actual": "wide",
+                    "majority_pred": "std",
+                    "majority_hit": False,
+                    "pattern_pred": "close",
+                    "pattern_hit": False,
+                    "pattern_rule": "period_3",
+                    "pattern_desc": "3拍周期(std→std→close)",
+                    "exp_id": "yosou_feint_r1_t2_wide",
+                }, ensure_ascii=False) + "\n")
+
+            # Turn 8 (PRE-OCHI): 採点台帳の撃沈証拠を拾ってドヤ顔で勝利報告！
+            show._activate_turn_beat(8, "maru3", "drawer", "重力ピンボール")
+            self.assertEqual(show._active_dig.kind, "yosouya_bust_setup")
+            self.assertTrue(show._active_dig.is_yosou_callback)
+            self.assertEqual(show._active_dig.sfx_cue, "chime")
+            self.assertTrue(show.air_llm("maru3", "drawer", "重力ピンボール"))
+            self.assertIn("official score just came back MISS!", str(b_maru.seen_chat[-1][1]))
+            self.assertIn("ダブル大ハズレ", b_maru.seen_beat_hints[-1])
+
+            # Turn 9 (FINAL OCHI): 本末転倒をツッコんでスパッと締め、消費済み撃沈キーを記録！
+            show._activate_turn_beat(9, "robo", "watcher", "重力ピンボール")
+            self.assertEqual(show._active_dig.kind, "yosouya_bust_ochi")
+            self.assertEqual(show._active_dig.sfx_cue, "none")
+            self.assertEqual(show._active_dig.emotion, "tsukkomi")
+            self.assertTrue(show.air_llm("robo", "watcher", "重力ピンボール"))
+            self.assertIn("bust:210:yosou_feint_r1_t2_wide", show.repo_dig._consumed_bust_keys)
+
+            # Round 2: 採点がまだ届いていない状態で終盤に入った場合はダメ押しフェイント (`yosouya_ochi_feint_setup`) にフォールバックし、
+            # `<work>/manzai_yosou_feint.off` で 0秒ホットオフ＆原状回復すること
+            show.round = 2
+            show._begin_round_beats(10)
+            show._activate_turn_beat(2, "maru3", "drawer", "重力ピンボール")
+            self.assertEqual(show._active_dig.kind, "yosouya_feint_plant")
+            self.assertTrue(show.air_llm("maru3", "drawer", "重力ピンボール"))
+            show._activate_turn_beat(8, "maru3", "drawer", "重力ピンボール")
+            self.assertEqual(show._active_dig.kind, "yosouya_ochi_feint_setup")
+            self.assertTrue(show.air_llm("maru3", "drawer", "重力ピンボール"))
+            self.assertNotEqual(json.loads((w / "stage.json").read_text(encoding="utf-8"))["blocking"], "std")
+
+            (w / "manzai_yosou_feint.off").write_text("", encoding="utf-8")
+            show._activate_turn_beat(9, "robo", "watcher", "重力ピンボール")
+            self.assertFalse(show._active_dig.is_yosou_callback)
+            self.assertEqual(json.loads((w / "stage.json").read_text(encoding="utf-8"))["blocking"], "std")
+
 
 if __name__ == "__main__":
     unittest.main()

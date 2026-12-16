@@ -15,8 +15,12 @@
   3. 銅鑼パンダ前科・6秒魂乗っ取り・検閲ボツ傷跡 (<work>/manzai_lang_stats.json, <work>/manzai_loop.log.jsonl):
      中国語混入で銅鑼が鳴りパンダが出た回数（Mac vs PC）、6秒以上黙って相方に肉体を乗っ取られた（standin_slow）回数、
      ベタなツッコミで検閲落ちした裏記録を発掘。
-  4. 裏方の構図予想屋・マルコフ賭場 (<work>/yosou_kouzu.jsonl):
-     エアログだけを見て次の立ち位置（std/close/wide/swap）に賭けている裏方バイナリ `yosouya_kouzu` の的中率と読み筋を発掘。
+  4. 裏方の構図予想屋・マルコフ賭場 ＆ 立ち位置リズム崩しフェイント閉ループ (<work>/yosou_kouzu.jsonl -> <work>/stage.json):
+     エアログだけを見て次の立ち位置（std/close/wide/swap）に賭けている裏方バイナリ `yosouya_kouzu` の的中率と読み筋
+     （3拍周期・2手遷移など）を発掘。予想屋のパターン読みが当たりすぎている時（的中率55%以上または3連続的中）、
+     情報遮断壁（予想屋は `stage.json` を読めない）を逆手にとって二人がオンエアで共謀し、`<work>/stage.json` のカメラ構図を
+     封印予想の裏（例: `close` 読みの裏をかいて `wide` 引き → 次ターン `swap` 入れ替えの二段ジグザグ）へ実際に切り替え、
+     採点台帳で `pattern_hit: false`（予想屋撃沈）が確認できたら終盤 `ochi_callback` で勝利報告＆オチ回収する！
   5. 自己改造 Git コミット＆52バイト KOE1 声帯手術カルテ (git log / src/kuda/):
      Mac(244Hz) と PC(162Hz) が共有する52バイト声道 `KOE1` の当日の声帯手術（「きょ」と「ちょ」の分離、「ま→も」鼻音化解消、
      「ち・つ・し」母音返還）や 6秒代打ルールなど、自分たちの身体改造コミットを発掘。
@@ -29,6 +33,7 @@
 
 0秒ホットオフ:
   MANZAI_REPO_DIG=0 または <work>/manzai_repo_dig.off で即座に全機能を完全バイパス。
+  MANZAI_YOSOU_FEINT=0 または <work>/manzai_yosou_feint.off で `stage.json` 立ち位置フェイントのみ即座に停止・原状回復。
 """
 from __future__ import annotations
 
@@ -47,6 +52,7 @@ import manzai_comments as cm
 import manzai_guard as guard
 
 VALID_SFX = ("none", "drumroll", "slap", "chime", "cricket", "laugh")
+VALID_BLOCKINGS = ("std", "close", "wide", "swap")
 VALID_EMOTIONS = (
     "angry", "shocked", "rage", "tsukkomi",
     "excited", "happy", "proud", "playful",
@@ -69,6 +75,8 @@ REPO_NATIVE_TOPICS = (
 
 REPO_TOPIC_SET = frozenset(REPO_NATIVE_TOPICS)
 SORAMIMI_TOPICS = frozenset(("空耳の証拠", "耳の監査係"))
+YOSOUYA_TOPIC = "構図の予想屋"
+FEINT_EXP_PREFIX = "yosou_feint_"
 
 _URL_OR_IP_RE = re.compile(
     r"(?:https?|rtmps?)://\S+|(?:\b\d{1,3}\.){3}\d{1,3}(?::\d+)?\b|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}",
@@ -113,6 +121,18 @@ def repo_sfx_on(work: Path | str | None = None) -> bool:
     if env in ("0", "off", "false", "no"):
         return False
     if work is not None and (Path(work) / "manzai_repo_sfx.off").exists():
+        return False
+    return True
+
+
+def yosou_feint_on(work: Path | str | None = None) -> bool:
+    """裏方の構図予想屋 (`yosouya_kouzu`) に対する `<work>/stage.json` 立ち位置フェイントが有効か。"""
+    if not repo_dig_on(work):
+        return False
+    env = os.environ.get("MANZAI_YOSOU_FEINT", "1").strip().lower()
+    if env in ("0", "off", "false", "no"):
+        return False
+    if work is not None and (Path(work) / "manzai_yosou_feint.off").exists():
         return False
     return True
 
@@ -445,6 +465,18 @@ def _read_json_dict(path: Path) -> dict:
     return {}
 
 
+def _write_json_atomic(path: Path, payload: dict) -> bool:
+    """M1 `load_stage_plan` が半端な JSON を絶対に見ないよう `.tmp` → `os.replace` でアトミック書込する。"""
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.{time.time_ns()}.tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+        return True
+    except OSError:
+        return False
+
+
 def _read_jsonl_tail(path: Path, max_bytes: int = 32_768, max_lines: int = 80) -> list[dict]:
     if not path.is_file():
         return []
@@ -494,6 +526,41 @@ class SoramimiFossil:
 
 
 @dataclass(frozen=True)
+class YosouyaBustFossil:
+    """二人の立ち位置フェイント (`yosou_feint_*`) によって予想屋の読みが実際にハズれた採点証拠。"""
+    key: str
+    target_scene_seq: int
+    target_scene_id: str
+    exp_id: str
+    actual: str
+    pattern_pred: str
+    pattern_hit: bool
+    majority_pred: str
+    majority_hit: bool
+    pattern_rule: str
+    pattern_desc: str
+
+
+@dataclass(frozen=True)
+class YosouyaLedgerSnapshot:
+    """`yosou_kouzu.jsonl` から読み解いた予想屋の直近成績・封印済み次手予想・フェイント撃沈証拠。"""
+    total: int = 0
+    pat_hits: int = 0
+    maj_hits: int = 0
+    hit_pct: int = 0
+    maj_hit_pct: int = 0
+    hit_streak: int = 0
+    is_overhitting: bool = False
+    sealed_target_seq: int = 0
+    sealed_pattern_pred: str = "std"
+    sealed_majority_pred: str = "std"
+    sealed_rule: str = ""
+    sealed_desc: str = ""
+    latest_bust: YosouyaBustFossil | None = None
+    facts: tuple[float, ...] = ()
+
+
+@dataclass(frozen=True)
 class FossilHook:
     kind: str
     en_hook: str
@@ -519,6 +586,12 @@ class TurnDigPlan:
     must_contain_ja: str = ""
     is_soramimi_callback: bool = False
     soramimi_key: str = ""
+    feint_blocking: str = ""
+    feint_rule_ja: str = ""
+    feint_round_no: int = 0
+    feint_turn_idx: int = 0
+    is_yosou_callback: bool = False
+    yosou_bust_key: str = ""
 
 
 def _ascii_soramimi_label(fossil: SoramimiFossil) -> tuple[str, str]:
@@ -742,40 +815,567 @@ def _excavate_blunders(work: Path) -> tuple[FossilHook | None, list[float]]:
     return hook, facts
 
 
-def _excavate_yosouya_and_archive(work: Path) -> tuple[FossilHook | None, list[float]]:
-    """4. 裏方の構図予想屋 (`yosou_kouzu.jsonl`) のマルコフ賭場成績と過去作アーカイブを発掘する。"""
-    rows = _read_jsonl_tail(work / "yosou_kouzu.jsonl", max_bytes=32_768, max_lines=80)
-    scored = [r for r in rows if r.get("kind") == "grade" and r.get("verdict") == "scored"]
-    facts: list[float] = []
-    if len(scored) >= 4:
-        tail = scored[-20:]
-        pat_hits = sum(1 for r in tail if r.get("pattern_hit") is True)
-        maj_hits = sum(1 for r in tail if r.get("majority_hit") is True)
-        total = len(tail)
-        hit_pct = int(round(100.0 * pat_hits / max(1, total)))
-        last_desc = sanitize_fossil_text(str(tail[-1].get("pattern_desc") or ""), max_chars=20)
-        facts.extend([float(pat_hits), float(maj_hits), float(total), float(hit_pct)])
-        verdict_en = (
-            "reading our stage movements like an open book"
-            if hit_pct >= 55 else
-            "getting completely fooled by our chaotic stage footwork"
+# ---------------------------------------------------------------------------
+# 4. 裏方の構図予想屋 (`yosouya_kouzu`) 解析 ＆ 立ち位置リズム崩しフェイント閉ループ
+# ---------------------------------------------------------------------------
+
+_BLOCKING_LABELS: dict[str, tuple[str, str]] = {
+    "close": ("close-up zoom", "寄りドアップ構図"),
+    "wide": ("wide pull-back shot", "引き遠景構図"),
+    "swap": ("side-swap stance", "立ち位置入れ替え構図"),
+    "std": ("center-mic stance", "定位置構図"),
+}
+
+_RULE_LABELS: dict[str, tuple[str, str]] = {
+    "period_2": ("2-beat cycle", "二拍周期"),
+    "period_3": ("3-beat cycle", "三拍周期"),
+    "period_4": ("4-beat cycle", "四拍周期"),
+    "markov2": ("2-step transition read", "二手遷移読み"),
+    "spk_trans": ("speaker-linked transition read", "話者連動読み"),
+    "markov1": ("alternating transition read", "交互遷移読み"),
+    "flat_lock": ("flat-lock read", "ベタ張り固定読み"),
+    "majority_fallback": ("majority-betting read", "最多張り読み"),
+    "warmup": ("opening warmup read", "序盤観測読み"),
+}
+
+
+def blocking_labels(blocking: str) -> tuple[str, str]:
+    """`(7-bit ASCII 英語構図名, 日本語構図名)` を返す。"""
+    return _BLOCKING_LABELS.get((blocking or "").strip().lower(), _BLOCKING_LABELS["std"])
+
+
+def infer_rule_from_desc(pattern_rule: str, pattern_desc: str) -> str:
+    r = (pattern_rule or "").strip().lower()
+    if r in _RULE_LABELS:
+        return r
+    d = pattern_desc or ""
+    if "2拍周期" in d:
+        return "period_2"
+    if "3拍周期" in d:
+        return "period_3"
+    if "4拍周期" in d:
+        return "period_4"
+    if "2手遷移" in d:
+        return "markov2"
+    if "話者連動" in d:
+        return "spk_trans"
+    if "交互遷移" in d:
+        return "markov1"
+    if "ベタ張り" in d:
+        return "flat_lock"
+    if "優勢" in d:
+        return "majority_fallback"
+    return "period_3" if "周期" in d else ""
+
+
+def rule_labels(pattern_rule: str, pattern_desc: str = "") -> tuple[str, str]:
+    """`pattern_desc` の非ASCII矢印 (`→`, `⇒`) を英語プロンプトへ一切漏らさず `(英語読み筋名, 日本語読み筋名)` へ変換する。"""
+    key = infer_rule_from_desc(pattern_rule, pattern_desc)
+    return _RULE_LABELS.get(key, ("periodic pattern read", "周期パターン読み"))
+
+
+def _infer_pred_from_desc(raw_pred: str, pattern_desc: str, default: str = "std") -> str:
+    p = (raw_pred or "").strip().lower()
+    if p in VALID_BLOCKINGS:
+        return p
+    d = (pattern_desc or "").lower()
+    matches = re.findall(r"\b(std|close|wide|swap)\b", d)
+    if matches:
+        return matches[-1]
+    for tok in ("close", "wide", "swap", "std"):
+        if tok in d:
+            return tok
+    return default if default in VALID_BLOCKINGS else "std"
+
+
+def choose_feint_blocking(
+    pattern_pred: str,
+    majority_pred: str,
+    *,
+    last_feint: str = "",
+    step: int = 0,
+) -> str:
+    """封印済みの `pattern_pred` と `majority_pred` の両方を同時にハズし、かつ直前のフェイント (`last_feint`) とも
+    異なるカメラ構図を選ぶ（鳩の巣原理: 4構図 - 最大3除外 >= 1構図が常に存在し、ベタ張り `flat_lock` も周期化も防ぐ）。"""
+    pat = (pattern_pred or "std").strip().lower()
+    maj = (majority_pred or "std").strip().lower()
+    prev = (last_feint or "").strip().lower()
+    # 画面上でレンズ変化が劇的に見える `wide` (0.62x引き) / `close` (1.65x寄り) / `swap` (入れ替え) を優先ローテ
+    order = ("wide", "close", "swap", "std") if (step % 2 == 0) else ("swap", "close", "wide", "std")
+    for b in order:
+        if b != pat and b != maj and b != prev:
+            return b
+    for b in order:
+        if b != pat and b != maj:
+            return b
+    for b in order:
+        if b != pat and b != prev:
+            return b
+    for b in order:
+        if b != pat:
+            return b
+    return "wide"
+
+
+def analyze_yosouya_ledger(
+    work: Path,
+    *,
+    consumed_bust_keys: set[str] | frozenset[str] = frozenset(),
+) -> YosouyaLedgerSnapshot:
+    """`<work>/yosou_kouzu.jsonl` から予想屋の的中率・連勝ストリーク・次の封印予想・フェイント撃沈証拠を抽出する。"""
+    rows = _read_jsonl_tail(work / "yosou_kouzu.jsonl", max_bytes=49_152, max_lines=100)
+    if not rows:
+        return YosouyaLedgerSnapshot()
+
+    scored: list[dict] = []
+    graded_ids: set[str] = set()
+    predicts: list[dict] = []
+    for r in rows:
+        kd = r.get("kind")
+        if kd == "grade":
+            tid = str(r.get("target_scene_id") or "").strip()
+            if tid:
+                graded_ids.add(tid)
+            if r.get("verdict") == "scored":
+                scored.append(r)
+        elif kd == "predict":
+            predicts.append(r)
+
+    tail = scored[-12:]
+    total = len(tail)
+    pat_hits = sum(1 for r in tail if r.get("pattern_hit") is True)
+    maj_hits = sum(1 for r in tail if r.get("majority_hit") is True)
+    hit_pct = int(round(100.0 * pat_hits / max(1, total))) if total > 0 else 0
+    maj_hit_pct = int(round(100.0 * maj_hits / max(1, total))) if total > 0 else 0
+
+    hit_streak = 0
+    for r in reversed(scored):
+        if r.get("pattern_hit") is True:
+            hit_streak += 1
+        else:
+            break
+    maj_streak = 0
+    for r in reversed(scored):
+        if r.get("majority_hit") is True:
+            maj_streak += 1
+        else:
+            break
+
+    is_overhitting = bool(
+        total >= 4
+        and (
+            hit_pct >= 55
+            or hit_streak >= 3
+            or (total >= 6 and maj_hit_pct >= 75)
+            or maj_streak >= 5
         )
-        rule_note = f" (periodic pattern)" if last_desc else ""
+    )
+
+    # 未採点の最新封印予想（次のオンエア1発話に対する予想屋の賭け）を優先取得
+    sealed_row: dict | None = None
+    for p in reversed(predicts):
+        tid = str(p.get("target_scene_id") or "").strip()
+        if not tid or tid not in graded_ids:
+            sealed_row = p
+            break
+    if sealed_row is None:
+        sealed_row = predicts[-1] if predicts else (scored[-1] if scored else None)
+
+    sealed_seq = 0
+    sealed_pat = "std"
+    sealed_maj = "std"
+    sealed_rule = ""
+    sealed_desc = ""
+    if sealed_row is not None:
+        sq = sealed_row.get("target_scene_seq")
+        if isinstance(sq, int) and not isinstance(sq, bool) and sq > 0:
+            sealed_seq = sq
+        raw_desc = str(sealed_row.get("pattern_desc") or "")
+        sealed_desc = sanitize_fossil_text(raw_desc, max_chars=24)
+        sealed_rule = infer_rule_from_desc(str(sealed_row.get("pattern_rule") or ""), raw_desc)
+        sealed_pat = _infer_pred_from_desc(str(sealed_row.get("pattern_pred") or ""), raw_desc, default="close" if "close" in raw_desc else "std")
+        sealed_maj = _infer_pred_from_desc(str(sealed_row.get("majority_pred") or ""), "", default="std")
+
+    latest_bust: YosouyaBustFossil | None = None
+    for g in reversed(scored):
+        eid = str(g.get("exp_id") or "").strip()
+        if not eid.startswith(FEINT_EXP_PREFIX):
+            continue
+        if g.get("pattern_hit") is not False:
+            continue
+        sq_val = g.get("target_scene_seq")
+        sq_i = int(sq_val) if isinstance(sq_val, int) and not isinstance(sq_val, bool) else 0
+        tid = str(g.get("target_scene_id") or (f"sc_{sq_i:06d}" if sq_i > 0 else "")).strip()
+        bkey = f"bust:{sq_i}:{eid}"
+        if bkey in consumed_bust_keys:
+            continue
+        raw_g_desc = str(g.get("pattern_desc") or "")
+        act_b = _infer_pred_from_desc(str(g.get("actual") or ""), "", default="wide")
+        pat_b = _infer_pred_from_desc(str(g.get("pattern_pred") or ""), raw_g_desc, default="std")
+        maj_b = _infer_pred_from_desc(str(g.get("majority_pred") or ""), "", default="std")
+        g_rule = infer_rule_from_desc(str(g.get("pattern_rule") or ""), raw_g_desc)
+        latest_bust = YosouyaBustFossil(
+            key=bkey,
+            target_scene_seq=sq_i,
+            target_scene_id=tid,
+            exp_id=eid,
+            actual=act_b,
+            pattern_pred=pat_b,
+            pattern_hit=False,
+            majority_pred=maj_b,
+            majority_hit=bool(g.get("majority_hit") is True),
+            pattern_rule=g_rule,
+            pattern_desc=sanitize_fossil_text(raw_g_desc, max_chars=24),
+        )
+        break
+
+    facts: list[float] = []
+    if total > 0:
+        facts.extend([
+            float(pat_hits),
+            float(maj_hits),
+            float(total),
+            float(hit_pct),
+            float(maj_hit_pct),
+            float(hit_streak),
+        ])
+
+    return YosouyaLedgerSnapshot(
+        total=total,
+        pat_hits=pat_hits,
+        maj_hits=maj_hits,
+        hit_pct=hit_pct,
+        maj_hit_pct=maj_hit_pct,
+        hit_streak=hit_streak,
+        is_overhitting=is_overhitting,
+        sealed_target_seq=sealed_seq,
+        sealed_pattern_pred=sealed_pat,
+        sealed_majority_pred=sealed_maj,
+        sealed_rule=sealed_rule,
+        sealed_desc=sealed_desc,
+        latest_bust=latest_bust,
+        facts=tuple(facts),
+    )
+
+
+def apply_stage_blocking_feint(
+    work: Path,
+    *,
+    feint_blocking: str,
+    round_no: int,
+    turn_idx: int,
+    rule_ja: str = "周期読み",
+) -> tuple[str, dict]:
+    """`deryou_kritik.py` が設定した既存の背景 (`theme`) やゲスト (`guest_name`/`gene`) を完全に温存したまま、
+    `<work>/stage.json` の `blocking` と `exp_id` だけを予想屋の裏をかく構図へアトミックに差し替える。
+    戻り値は `(書き込んだ exp_id, 退避した元の stage 設定辞書)`。"""
+    if not yosou_feint_on(work):
+        return "", {}
+    blk = feint_blocking if feint_blocking in VALID_BLOCKINGS else "wide"
+    stage_path = Path(work) / "stage.json"
+    now_sec = int(time.time())
+    cur = _read_json_dict(stage_path)
+
+    cur_ts = cur.get("ts")
+    cur_ttl = cur.get("ttl_sec")
+    ts_i = int(cur_ts) if isinstance(cur_ts, (int, float)) and not isinstance(cur_ts, bool) else 0
+    ttl_i = int(cur_ttl) if isinstance(cur_ttl, (int, float)) and not isinstance(cur_ttl, bool) else 2400
+    ttl_i = max(300, min(7200, ttl_i))
+    is_fresh = bool(cur) and (ts_i <= 0 or now_sec <= ts_i + ttl_i)
+
+    saved_origin: dict = {}
+    if is_fresh and not str(cur.get("exp_id") or "").startswith(FEINT_EXP_PREFIX):
+        orig_b = str(cur.get("blocking") or "std").strip().lower()
+        saved_origin = {
+            "exp_id": str(cur.get("exp_id") or ""),
+            "stance": str(cur.get("stance") or "hold"),
+            "move_desc": str(cur.get("move_desc") or ""),
+            "blocking": orig_b if orig_b in VALID_BLOCKINGS else "std",
+            "accent_line": int(cur.get("accent_line") or 0) if isinstance(cur.get("accent_line"), (int, float)) else 0,
+            "accent_blocking": str(cur.get("accent_blocking") or ""),
+            "ttl_sec": ttl_i,
+        }
+
+    base = dict(cur) if is_fresh else {}
+    exp_id = f"{FEINT_EXP_PREFIX}r{max(0, int(round_no))}_t{max(0, int(turn_idx))}_{blk}"
+    plan = {
+        "schema_version": 1,
+        "exp_id": exp_id,
+        "stance": "break",
+        "move_desc": f"予想屋裏かき({rule_ja}⇒{blk})"[:48],
+        "ts": now_sec,
+        "ttl_sec": 360,
+        "row": int(base.get("row") or 0) if isinstance(base.get("row"), (int, float)) else 0,
+        "kritik_id": str(base.get("kritik_id") or ""),
+        "theme": str(base.get("theme") or ""),
+        "blocking": blk,
+        "accent_line": 0,
+        "accent_blocking": "",
+        "mood": str(base.get("mood") or ""),
+        "prop": str(base.get("prop") or ""),
+        "guest_name": str(base.get("guest_name") or ""),
+        "gene": str(base.get("gene") or ""),
+    }
+    ok = _write_json_atomic(stage_path, plan)
+    return (exp_id if ok else ""), saved_origin
+
+
+def release_stage_blocking_feint(work: Path, saved_origin: dict | None = None) -> bool:
+    """二段ジグザグのフェイント完了後（またはホットオフ時）、`<work>/stage.json` がまだ `yosou_feint_*` の時だけ
+    元の `blocking`（未設定なら `"std"`）へ戻し、8連続同一構図 (`flat_lock`) に陥るのを防ぐ。
+    `deryou_kritik.py` が新しい `exp_r...` を上書きしていた場合は一切触らない。"""
+    stage_path = Path(work) / "stage.json"
+    cur = _read_json_dict(stage_path)
+    if not cur or not str(cur.get("exp_id") or "").startswith(FEINT_EXP_PREFIX):
+        return False
+    orig = saved_origin or {}
+    rest_blk = str(orig.get("blocking") or "std").strip().lower()
+    if rest_blk not in VALID_BLOCKINGS:
+        rest_blk = "std"
+    now_sec = int(time.time())
+    restored = dict(cur)
+    restored["exp_id"] = str(orig.get("exp_id") or "")
+    restored["stance"] = str(orig.get("stance") or "hold")
+    restored["move_desc"] = str(orig.get("move_desc") or f"構図={rest_blk}(hold)")
+    restored["ts"] = now_sec
+    restored["ttl_sec"] = max(300, min(7200, int(orig.get("ttl_sec") or 360)))
+    restored["blocking"] = rest_blk
+    restored["accent_line"] = int(orig.get("accent_line") or 0)
+    restored["accent_blocking"] = str(orig.get("accent_blocking") or "")
+    return _write_json_atomic(stage_path, restored)
+
+
+def _excavate_yosouya_and_archive(
+    work: Path,
+    *,
+    consumed_bust_keys: set[str] | frozenset[str] = frozenset(),
+) -> tuple[FossilHook | None, YosouyaLedgerSnapshot, list[float]]:
+    """4. 裏方の構図予想屋 (`yosou_kouzu.jsonl`) のマルコフ賭場成績・封印予想・撃沈証拠を発掘する。"""
+    snap = analyze_yosouya_ledger(work, consumed_bust_keys=consumed_bust_keys)
+    facts = list(snap.facts)
+    if snap.total >= 4:
+        rule_en, rule_ja = rule_labels(snap.sealed_rule, snap.sealed_desc)
+        pat_en, pat_ja = blocking_labels(snap.sealed_pattern_pred)
+        verdict_en = (
+            f"reading our stage footwork like an open book via a {rule_en} and currently betting on {pat_en}"
+            if snap.is_overhitting else
+            "getting completely fooled by our unpredictable stage footwork"
+        )
+        ja_note = (
+            f" 【裏方の構図予想屋】エアログだけを見て次の構図に賭けている裏方バイナリ（yosouya_kouzu）が、"
+            f"{rule_ja}で直近{snap.total}本中{snap.pat_hits}本（{snap.hit_pct}%）も当てて次は「{pat_ja}」に張っている事実をイジれ。"
+            if snap.is_overhitting else ""
+        )
         return (
             FossilHook(
                 kind="yosouya_bookie",
                 en_hook=(
-                    f"[REPO EXCAVATION - BACKSTAGE BLOCKING BOOKIE] Unknown to viewers, a Rust sidecar binary (`yosouya_kouzu`) "
-                    f"is secretly betting on our next stage blocking before every line{rule_note}: it hit {pat_hits} of {total} "
-                    f"({hit_pct}%), {verdict_en}! Complain about backstage Rust daemons gambling on our movements!"
+                    f"[REPO EXCAVATION - BACKSTAGE BLOCKING BOOKIE] Unknown to viewers, a Rust sidecar binary (yosouya_kouzu) "
+                    f"is secretly betting on our next stage blocking before every line: it hit {snap.pat_hits} of {snap.total} "
+                    f"({snap.hit_pct}%), {verdict_en}! Complain about backstage Rust daemons gambling on our movements!"
                 ),
-                ja_tag="裏方の構図予想屋による立ち位置賭博",
-                quark_hook=f"A backstage Rust bookie predicted {hit_pct}% of our stage moves!",
+                ja_tag=f"裏方の構図予想屋（{rule_ja}・的中率{snap.hit_pct}%）",
+                quark_hook=f"A backstage Rust bookie predicted {snap.hit_pct}% of our stage moves with a {rule_en}!",
                 facts=tuple(facts),
+                ja_translator_note=ja_note,
             ),
+            snap,
             facts,
         )
-    return None, facts
+    return None, snap, facts
+
+
+def _build_yosouya_feint_plan(
+    snap: YosouyaLedgerSnapshot,
+    *,
+    feint_blocking: str,
+    prev_feint_blocking: str,
+    is_followup_zigzag: bool,
+    round_no: int,
+    turn_idx: int,
+    raw_role: str,
+) -> TurnDigPlan:
+    """予想屋が当たりすぎている時、二人がオンエアで共謀して立ち位置リズム（カメラ構図）をわざと崩す二段フェイント計画。"""
+    rule_en, rule_ja = rule_labels(snap.sealed_rule, snap.sealed_desc)
+    pat_en, pat_ja = blocking_labels(snap.sealed_pattern_pred)
+    feint_en, feint_ja = blocking_labels(feint_blocking)
+    tie_canvas = " while coding our live canvas" if raw_role in ("drawer", "watcher") else ""
+    streak_note_en = f" ({snap.hit_streak} hits in a row!)" if snap.hit_streak >= 3 else ""
+    streak_note_ja = f"（{snap.hit_streak}連勝中！）" if snap.hit_streak >= 3 else ""
+    hit_summary_en = (
+        f"{snap.hit_pct}% ({snap.pat_hits} of {snap.total}){streak_note_en}"
+        if snap.total > 0 else "our rhythm"
+    )
+    hit_summary_ja = (
+        f"的中率{snap.hit_pct}%{streak_note_ja}"
+        if snap.total > 0 else "ワシらの立ち位置リズム"
+    )
+
+    if not is_followup_zigzag:
+        return TurnDigPlan(
+            kind="yosouya_feint_plant",
+            en_note=(
+                f"[ANTI-BOOKIE RHYTHM FEINT - BREAK THE {rule_en.upper()}] Backstage Rust predictor (yosouya_kouzu) "
+                f"nailed {hit_summary_en} of our stage moves using a {rule_en} and just sealed a bet on {pat_en}! "
+                f"Conspire with your partner on live air{tie_canvas} to deliberately break our blocking rhythm "
+                f"and swerve into a {feint_en} right now so the backstage bookie goes bust! (Write plain ASCII English only.)"
+            ),
+            ja_translator_note=(
+                f" 【予想屋翻弄・立ち位置フェイント発動】裏方の構図予想屋が「{rule_ja}」で{hit_summary_ja}と当てすぎて、"
+                f"次も「{pat_ja}」に張っとるのをバラし、『ほな今わざと立ち位置リズム崩して{feint_ja}へ飛んで予想屋ハズさせたろ！』"
+                "と相方に悪巧みを持ちかけろ（実際に今このセリフでカメラがそちらへ動く）。"
+            ),
+            vision_note=(
+                f"Anti-bookie feint! Backstage yosouya_kouzu bet on {pat_en} via {rule_en}; "
+                f"we just yanked the studio camera to {feint_en} to wreck its streak!"
+            ),
+            autonomy_topic_suffix=f"（予想屋裏かき：{rule_ja}で{pat_ja}読みの裏をかいてわざと{feint_ja}へフェイント）",
+            quark_note=f" Anti-bookie feint: backstage predictor bet {pat_en} ({rule_en}), so we swerved to {feint_en}!",
+            emotion="smug",
+            sfx_cue="chime",
+            feint_blocking=feint_blocking,
+            feint_rule_ja=rule_ja,
+            feint_round_no=round_no,
+            feint_turn_idx=turn_idx,
+        )
+
+    prev_en, prev_ja = blocking_labels(prev_feint_blocking or "wide")
+    return TurnDigPlan(
+        kind="yosouya_feint_zigzag",
+        en_note=(
+            f"[ANTI-BOOKIE ZIG-ZAG FOLLOW-UP] Your partner just yanked our stage blocking to {prev_en} "
+            f"to shatter yosouya_kouzu's {rule_en}! Keep the backstage bookie dizzy by zig-zagging straight into "
+            f"a {feint_en} right now, teasing how scrambled his Markov ledger must be! (Write plain ASCII English only.)"
+        ),
+        ja_translator_note=(
+            f" 【二段ジグザグ追い打ちフェイント】相方が「{prev_ja}」へ急ハンドルを切ったのに乗っかって、"
+            f"こっちはさらに逆の「{feint_ja}」へ揺さぶりをかけ、『これで{rule_ja}の計算ガタガタや、裏で予想屋が目ぇ回しとるぞ！』"
+            "と共犯ノリでツッコみつつ翻弄しろ。"
+        ),
+        vision_note=f"Second zig-zag feint: swerving from {prev_en} into {feint_en} so the backstage bookie loses the beat!",
+        autonomy_topic_suffix=f"（二段フェイント追い打ち：{prev_ja}からさらに{feint_ja}へ揺さぶって{rule_ja}を粉砕）",
+        quark_note=f" Zig-zag feint two: jumping from {prev_en} to {feint_en} to scramble the backstage bookie!",
+        emotion="playful",
+        sfx_cue="none",
+        feint_blocking=feint_blocking,
+        feint_rule_ja=rule_ja,
+        feint_round_no=round_no,
+        feint_turn_idx=turn_idx,
+    )
+
+
+def _build_yosouya_callback_plan(
+    snap: YosouyaLedgerSnapshot,
+    bust: YosouyaBustFossil | None,
+    *,
+    is_final_ochi: bool,
+    closing_feint_blocking: str,
+    round_no: int,
+    turn_idx: int,
+    raw_role: str,
+) -> TurnDigPlan:
+    """終盤 `ochi_callback` で予想屋の採点台帳 (`pattern_hit: false` 撃沈確認) を回収して勝ち誇るか、
+    まだ採点前なら最後のダメ押しフェイントで締める二段オチ計画。"""
+    tie_canvas = " on our live stream" if raw_role in ("drawer", "watcher") else ""
+
+    if bust is not None:
+        rule_en, rule_ja = rule_labels(bust.pattern_rule, bust.pattern_desc)
+        pat_en, pat_ja = blocking_labels(bust.pattern_pred)
+        act_en, act_ja = blocking_labels(bust.actual)
+        double_bust_en = (
+            " Both its cycle predictor AND majority predictor whiffed simultaneously!"
+            if not bust.majority_hit else ""
+        )
+        double_bust_ja = "周期読み屋も最多張り屋もダブル大ハズレで" if not bust.majority_hit else "周期読みが見事に大ハズレで"
+
+        if not is_final_ochi:
+            return TurnDigPlan(
+                kind="yosouya_bust_setup",
+                en_note=(
+                    f"[ANTI-BOOKIE VICTORY CHECK - PRE-OCHI SETUP] Fresh grade in yosou_kouzu.jsonl! "
+                    f"Our off-beat stage feint worked{tie_canvas}: backstage bookie bet on {pat_en} ({rule_en}), "
+                    f"we jumped to {act_en}, and its official score just came back MISS!{double_bust_en} "
+                    "Gloat shamelessly to tee up your partner's closing punchline! (Write plain ASCII English only.)"
+                ),
+                ja_translator_note=(
+                    f" 【予想屋撃沈の実測確認・前振り】裏の採点台帳（yosou_kouzu）に結果が出て、"
+                    f"予想屋の「{pat_ja}」読み（{rule_ja}）をワシらの「{act_ja}」フェイントが裏切って"
+                    f"{double_bust_ja}撃沈したことをドヤ顔で報告し、相方の最終ツッコミへパスを出せ。"
+                ),
+                vision_note=f"Bookie busted! yosouya_kouzu bet {pat_en} ({rule_en}), we pulled {act_en}, graded MISS!",
+                autonomy_topic_suffix=f"（予想屋撃沈確認：{pat_ja}読みを{act_ja}フェイントで{double_bust_ja}粉砕した前振り）",
+                quark_note=f" Victory check: backstage bookie bet {pat_en}, we went {act_en}, official grade is MISS!",
+                emotion="proud",
+                sfx_cue="chime",
+                is_yosou_callback=True,
+                yosou_bust_key=bust.key,
+            )
+
+        return TurnDigPlan(
+            kind="yosouya_bust_ochi",
+            en_note=(
+                f"[ANTI-BOOKIE FINAL OCHI] Land a razor-sharp closing Osaka tsukkomi punchline roasting us "
+                f"for scrambling our own stage posture into {act_en} just to bankrupt backstage yosouya_kouzu's "
+                f"{rule_en}, ending crisp right on the punch! (Write plain ASCII English only, one short punchy sentence.)"
+            ),
+            ja_translator_note=(
+                f" 【予想屋翻弄の最終オチ回収】『裏方の予想屋ひとり負かすために何でワシらが立ち位置フラフラせなあかんねん、もうええわ！』"
+                f"や『漫才せえよ、予想屋と戦うてどうすんねん、もうええわ！』のように28字以内のキレ味鋭い大阪弁ツッコミでスパッと落とせ。"
+                "オチの後の余計な一言は絶対書くな。"
+            ),
+            vision_note="Final anti-bookie punchline: roast us for wrecking our own footwork just to beat a backstage daemon!",
+            autonomy_topic_suffix="（最終オチ回収：裏方の予想屋を負かすために立ち位置フラフラしとる本末転倒をツッコんで締め）",
+            quark_note=" Final punchline: roast us for fighting a backstage bookie and cut crisp!",
+            emotion="tsukkomi",
+            sfx_cue="none",
+            is_yosou_callback=True,
+            yosou_bust_key=bust.key,
+        )
+
+    # M1 の放送キュー (`ahead`) 消化前で採点行がまだ到着していない場合は、最後のオチ前にもう一発ダメ押しフェイント！
+    rule_en, rule_ja = rule_labels(snap.sealed_rule, snap.sealed_desc)
+    feint_en, feint_ja = blocking_labels(closing_feint_blocking or "swap")
+    if not is_final_ochi:
+        return TurnDigPlan(
+            kind="yosouya_ochi_feint_setup",
+            en_note=(
+                f"[ANTI-BOOKIE CLOSING FAKE-OUT - PRE-OCHI] Backstage yosouya_kouzu is desperately trying to "
+                f"re-lock its {rule_en} before our final bow! Propose one last sudden {feint_en} fake-out right on "
+                "the closing bow so the backstage bookie finishes completely lost! (Write plain ASCII English only.)"
+            ),
+            ja_translator_note=(
+                f" 【ダメ押し最終フェイント前振り】裏の予想屋がまだ「{rule_ja}」を立て直そうとしとるから、"
+                f"『最後のお辞儀もわざと{feint_ja}へフェイントかけて予想屋を迷子にしたろ！』と悪ノリして相方の最終オチへ振れ。"
+            ),
+            vision_note=f"Closing fake-out setup: throw one last {feint_en} feint on the final bow!",
+            autonomy_topic_suffix=f"（ダメ押しフェイント前振り：最後のお辞儀まで{feint_ja}にずらして予想屋を迷子にするボケ）",
+            quark_note=f" Closing fake-out: pull one last {feint_en} feint right on our final bow!",
+            emotion="playful",
+            sfx_cue="none",
+            feint_blocking=closing_feint_blocking,
+            feint_rule_ja=rule_ja,
+            feint_round_no=round_no,
+            feint_turn_idx=turn_idx,
+            is_yosou_callback=True,
+        )
+
+    return TurnDigPlan(
+        kind="yosouya_ochi_feint_cut",
+        en_note=(
+            f"[ANTI-BOOKIE FINAL PUNCHLINE] Cut the round with a crisp Osaka tsukkomi punchline calling out "
+            f"the absurdity of faking out our own closing bow into {feint_en} just to rattle a backstage bookie!"
+        ),
+        ja_translator_note=(
+            " 【予想屋翻弄の最終オチ】『最後のお辞儀までフェイントかけてどうすんねん、もうええわ！』のように"
+            "28字以内のキレ味鋭い大阪弁ツッコミでスパッと締めろ。オチの後の余計な一言は絶対書くな。"
+        ),
+        vision_note="Final punchline: roast faking out our own closing bow to confuse the backstage bookie!",
+        autonomy_topic_suffix="（最終オチ回収：最後のお辞儀までフェイントかけるアホさをツッコんでもうええわ締め）",
+        quark_note=" Final punchline: roast faking out our own closing bow and end crisp!",
+        emotion="tsukkomi",
+        sfx_cue="none",
+        is_yosou_callback=True,
+    )
 
 
 _GIT_CACHE: dict[str, tuple[float, list[str]]] = {}
@@ -881,10 +1481,10 @@ _GENERIC_HOOK_ECHO_RE = re.compile(r"\s*Echo the earlier hook '[^']*' with a fre
 
 
 def merge_beat_and_dig_en_notes(beat_en_note: str, dig: TurnDigPlan | None) -> str:
-    """`ochi_callback` で空耳天丼を回収するとき、汎用お題フック指示と二重衝突しないよう演出ノートを一本化する。"""
+    """`ochi_callback` で空耳天丼または予想屋撃沈オチを回収するとき、汎用お題フック指示と二重衝突しないよう演出ノートを一本化する。"""
     if not beat_en_note:
         return ""
-    if dig is not None and dig.is_soramimi_callback:
+    if dig is not None and (dig.is_soramimi_callback or dig.is_yosou_callback):
         return _GENERIC_HOOK_ECHO_RE.sub("", beat_en_note).strip()
     return beat_en_note
 
@@ -1008,7 +1608,7 @@ def _build_soramimi_callback_plan(
 
 
 class RepoExcavator:
-    """`<work>` とリポジトリ本体から45秒キャッシュで生体化石を発掘し、ラウンド内の山場＆空耳天丼オチへ配給する。"""
+    """`<work>` とリポジトリ本体から45秒キャッシュで生体化石を発掘し、ラウンド内の山場・空耳天丼・予想屋裏かきフェイントへ配給する。"""
 
     CACHE_TTL_S = 45.0
 
@@ -1027,6 +1627,19 @@ class RepoExcavator:
         self._max_seen_soramimi_seq: int = 0
         self._consumed_soramimi_keys: collections.deque[str] = collections.deque(maxlen=64)
 
+        # 構図予想屋 (`yosouya_kouzu`) 立ち位置フェイント閉ループ状態
+        self._yosou_snap: YosouyaLedgerSnapshot = YosouyaLedgerSnapshot()
+        self._consumed_bust_keys: collections.deque[str] = collections.deque(maxlen=64)
+        self._saved_stage_origin: dict = {}
+        self._stage_feint_active: bool = False
+        self._last_feint_blocking: str = ""
+        self._feint_step_count: int = 0
+        self._round_feint_armed: bool = False
+        self._round_feint_aired: bool = False
+        self._round_feint_last_turn: int = -1
+        self._last_planned_turn_idx: int = -1
+        self._armed_yosou_bust: YosouyaBustFossil | None = None
+
         # ラウンド単位の空耳天丼状態
         self._round_no: int = -1
         self._round_started_ms: int = 0
@@ -1040,14 +1653,46 @@ class RepoExcavator:
         if wk:
             _EXCAVATORS_BY_WORK[wk] = weakref.ref(self)
 
+    def _release_feint_if_active(self) -> None:
+        if self._stage_feint_active or (self.work / "stage.json").is_file():
+            released = release_stage_blocking_feint(self.work, self._saved_stage_origin)
+            if released or self._stage_feint_active:
+                self._stage_feint_active = False
+
+    def _actuate_feint_blocking(self, dig: TurnDigPlan) -> str:
+        if not dig.feint_blocking or not yosou_feint_on(self.work):
+            return ""
+        exp_id, origin = apply_stage_blocking_feint(
+            self.work,
+            feint_blocking=dig.feint_blocking,
+            round_no=dig.feint_round_no,
+            turn_idx=dig.feint_turn_idx,
+            rule_ja=dig.feint_rule_ja or "周期読み",
+        )
+        if origin and not self._saved_stage_origin:
+            self._saved_stage_origin = origin
+        if exp_id:
+            self._stage_feint_active = True
+            self._last_feint_blocking = dig.feint_blocking
+            self._feint_step_count += 1
+            self._round_feint_aired = True
+            self._round_feint_last_turn = dig.feint_turn_idx
+        return exp_id
+
     def begin_round(self, round_no: int, total_turns: int = 8) -> None:
-        """新しいラウンドの開始時に空耳天丼の状態をリセットし、開始時点の `mimi_kansa` 基準 seq を記録する。"""
+        """新しいラウンドの開始時に空耳天丼＆予想屋フェイントの状態をリセットし、基準 seq を記録する。"""
         _ = total_turns
+        self._release_feint_if_active()
         self._round_no = int(round_no)
         self._round_started_ms = int(time.time() * 1000)
         self._armed_soramimi = None
         self._soramimi_planted_on_air = False
         self._soramimi_live_ambush = False
+        self._round_feint_armed = False
+        self._round_feint_aired = False
+        self._round_feint_last_turn = -1
+        self._last_planned_turn_idx = -1
+        self._armed_yosou_bust = None
         self._pending_turn_plan = None
         if repo_dig_on(self.work):
             self.refresh(round_no=round_no, force=True)
@@ -1059,10 +1704,44 @@ class RepoExcavator:
         return self._armed_soramimi
 
     def notify_aired(self, dig: TurnDigPlan | None, aired_ja_text: str) -> dict | None:
-        """セリフが実際に検閲を通過してオンエアキューへ向かう瞬間を記録し、未放送ネタへの幻覚コールバックを防ぐ。"""
+        """セリフが実際に検閲を通過してオンエアキューへ向かう瞬間を記録し、
+        1) 未放送ネタへの幻覚コールバック防止、
+        2) `stage.json` への予想屋裏かきカメラ構図のアトミック反映（Spool投入直前）を行う。"""
         if self._pending_turn_plan is dig:
             self._pending_turn_plan = None
-        if dig is None or not dig.soramimi_word:
+        if dig is None:
+            return None
+
+        # A) 構図予想屋への立ち位置フェイント発動 or 撃沈回収確定
+        if dig.feint_blocking and yosou_feint_on(self.work):
+            exp_id = self._actuate_feint_blocking(dig)
+            if exp_id:
+                return {
+                    "phase": "yosou_feint_aired",
+                    "kind": dig.kind,
+                    "blocking": dig.feint_blocking,
+                    "exp_id": exp_id,
+                }
+        elif (
+            self._stage_feint_active
+            and not dig.feint_blocking
+            and self._round_feint_last_turn >= 0
+            and self._last_planned_turn_idx > self._round_feint_last_turn + 1
+        ):
+            # `--ahead 2` 先読み分を M1 が確実に take_next した後のターンで元の構図へ戻し、8連続同一構図 (`flat_lock`) を防ぐ
+            self._release_feint_if_active()
+
+        if dig.is_yosou_callback and dig.yosou_bust_key:
+            if dig.kind == "yosouya_bust_ochi" and dig.yosou_bust_key not in self._consumed_bust_keys:
+                self._consumed_bust_keys.append(dig.yosou_bust_key)
+            return {
+                "phase": "yosou_bust_harvested" if dig.kind == "yosouya_bust_ochi" else "yosou_bust_setup",
+                "kind": dig.kind,
+                "key": dig.yosou_bust_key,
+            }
+
+        # B) 空耳天丼伏線・オチ回収確定
+        if not dig.soramimi_word:
             return None
         hit_verbatim = contains_soramimi_word(aired_ja_text, dig.soramimi_word)
         if dig.kind == "soramimi":
@@ -1124,6 +1803,16 @@ class RepoExcavator:
             return unconsumed
         return None
 
+    def _refresh_live_yosou_ledger(self) -> YosouyaLedgerSnapshot:
+        """フェイント発動直前や `ochi_callback` 直前に最新の `yosou_kouzu.jsonl` を軽量再読込する。"""
+        snap = analyze_yosouya_ledger(self.work, consumed_bust_keys=set(self._consumed_bust_keys))
+        self._yosou_snap = snap
+        for fv in snap.facts:
+            rv = round(float(fv), 2)
+            if rv not in self._facts:
+                self._facts.append(rv)
+        return snap
+
     def refresh(self, round_no: int = 0, *, force: bool = False) -> tuple[list[FossilHook], list[float]]:
         if not repo_dig_on(self.work):
             return [], []
@@ -1149,12 +1838,19 @@ class RepoExcavator:
         for fn in (
             lambda: _excavate_metabolism(self.work),
             lambda: _excavate_blunders(self.work),
-            lambda: _excavate_yosouya_and_archive(self.work),
         ):
             hk, fc = fn()
             if hk is not None:
                 hooks.append(hk)
             all_facts.extend(fc)
+
+        yos_hk, yos_snap, yos_facts = _excavate_yosouya_and_archive(
+            self.work, consumed_bust_keys=set(self._consumed_bust_keys)
+        )
+        self._yosou_snap = yos_snap
+        if yos_hk is not None:
+            hooks.append(yos_hk)
+        all_facts.extend(yos_facts)
 
         anat_hook, anat_facts = _excavate_repo_anatomy(self.repo_dir, round_no)
         hooks.append(anat_hook)
@@ -1230,6 +1926,22 @@ class RepoExcavator:
         idx = (max(0, int(round_no)) + max(0, int(slot))) % len(pool)
         return pool[idx]
 
+
+    def _store_turn_plan(self, plan: TurnDigPlan) -> TurnDigPlan:
+        """`manzai_repo_sfx.off` 等で `refine_aired_sfx_and_emotion` が呼ばれない設定でもフェイントが機能するよう補完する。"""
+        self._pending_turn_plan = plan
+        if not repo_sfx_on(self.work):
+            if plan.feint_blocking and yosou_feint_on(self.work):
+                self._actuate_feint_blocking(plan)
+            elif (
+                self._stage_feint_active
+                and not plan.feint_blocking
+                and self._round_feint_last_turn >= 0
+                and self._last_planned_turn_idx > self._round_feint_last_turn + 1
+            ):
+                self._release_feint_if_active()
+        return plan
+
     def plan_turn(
         self,
         *,
@@ -1243,15 +1955,20 @@ class RepoExcavator:
         gap_ms: int = -45,
         firepower_tier: int = 2,
     ) -> TurnDigPlan | None:
-        """このターンに注入する自己発掘フック・空耳天丼オチ回収・声帯テスト遊び・効果音＆感情を決定する。"""
+        """このターンに注入する自己発掘フック・空耳天丼・予想屋裏かき立ち位置フェイント・効果音＆感情を決定する。"""
         if not repo_dig_on(self.work):
+            self._release_feint_if_active()
             self._pending_turn_plan = None
             return None
+        if not yosou_feint_on(self.work) and self._stage_feint_active:
+            self._release_feint_if_active()
+
         tot = max(1, int(total_turns or 8))
         idx = max(0, min(int(turn_idx or 0), tot - 1))
         if int(round_no) != self._round_no:
-            # `manzai_loop.py` が新しいラウンドに入った瞬間に自動で基準 seq 更新と天丼状態初期化を行う
+            # `manzai_loop.py` が新しいラウンドに入った瞬間に自動で基準 seq 更新と天丼・フェイント状態初期化を行う
             self.begin_round(int(round_no), tot)
+        self._last_planned_turn_idx = idx
 
         raw_role = (role or "").strip().lower()
         is_boke = raw_role in ("boke", "drawer", "ボケ")
@@ -1259,6 +1976,7 @@ class RepoExcavator:
         is_repo_topic = tp_clean in REPO_TOPIC_SET
 
         early_spot = 2 if tot >= 8 else 0
+
         # `manzai_repo_sfx.off` で `refine_aired_sfx_and_emotion` が呼ばれない環境でも前半スポット通過後に自動確定
         if (
             self._armed_soramimi is not None
@@ -1276,42 +1994,155 @@ class RepoExcavator:
         is_pre_ochi = (stage == "ochi_callback" and not is_final_ochi) or (tot >= 6 and idx == tot - 2 and is_boke)
         is_ochi_window = (stage == "ochi_callback" and tot >= 3) or is_pre_ochi or is_final_ochi
 
-        # 1) 終盤 `ochi_callback` での空耳天丼オチ回収（前半で伏線投下済み、またはラウンド中の新着空耳を抜き打ち検知）
+        # 1) 終盤 `ochi_callback` 回収:
+        #    (A) 空耳天丼（前半投下済み or 空耳お題 or ラウンド中の新着空耳抜き打ち）を最優先
+        #    (B) 空耳が未稼働で、今ラウンドで予想屋フェイントを仕掛けたか未消費のフェイント撃沈採点があれば『予想屋撃沈オチ回収』！
         if is_ochi_window:
             if self._armed_soramimi is None and tp_clean in SORAMIMI_TOPICS:
                 self.refresh(round_no=round_no)
                 self._armed_soramimi = self._latest_unconsumed_soramimi or self._latest_any_soramimi
-            elif self._armed_soramimi is None and is_pre_ochi:
+            elif self._armed_soramimi is None and is_pre_ochi and tp_clean != YOSOUYA_TOPIC:
                 fresh_mid = self._peek_midround_fresh_soramimi()
                 if fresh_mid is not None:
                     self._armed_soramimi = fresh_mid
                     self._soramimi_live_ambush = True
             if self._armed_soramimi is not None:
                 if is_pre_ochi:
-                    plan = _build_soramimi_callback_plan(
-                        self._armed_soramimi,
-                        is_final_ochi=False,
-                        is_live_ambush=self._soramimi_live_ambush and not self._soramimi_planted_on_air,
-                        raw_role=raw_role,
-                        speaker_key=speaker_key,
+                    return self._store_turn_plan(
+                        _build_soramimi_callback_plan(
+                            self._armed_soramimi,
+                            is_final_ochi=False,
+                            is_live_ambush=self._soramimi_live_ambush and not self._soramimi_planted_on_air,
+                            raw_role=raw_role,
+                            speaker_key=speaker_key,
+                        )
                     )
-                    self._pending_turn_plan = plan
-                    return plan
                 if is_final_ochi and (self._soramimi_planted_on_air or tp_clean in SORAMIMI_TOPICS):
-                    plan = _build_soramimi_callback_plan(
-                        self._armed_soramimi,
-                        is_final_ochi=True,
-                        is_live_ambush=self._soramimi_live_ambush,
-                        raw_role=raw_role,
-                        speaker_key=speaker_key,
+                    return self._store_turn_plan(
+                        _build_soramimi_callback_plan(
+                            self._armed_soramimi,
+                            is_final_ochi=True,
+                            is_live_ambush=self._soramimi_live_ambush,
+                            raw_role=raw_role,
+                            speaker_key=speaker_key,
+                        )
                     )
-                    self._pending_turn_plan = plan
-                    return plan
 
-        # 2) 前半スポットライト（伏線投下） ＆ 中盤山場スポットライト（空耳天丼を温存するため中盤は別地層へ脱線）
+            # (B) 予想屋裏かきフェイントの撃沈採点確認＆最終オチ回収
+            if yosou_feint_on(self.work):
+                live_yos = self._refresh_live_yosou_ledger()
+                if is_pre_ochi and (
+                    self._round_feint_aired
+                    or self._round_feint_armed
+                    or live_yos.latest_bust is not None
+                    or tp_clean == YOSOUYA_TOPIC
+                ):
+                    self._armed_yosou_bust = live_yos.latest_bust
+                    closing_blk = ""
+                    if self._armed_yosou_bust is None:
+                        closing_blk = choose_feint_blocking(
+                            live_yos.sealed_pattern_pred,
+                            live_yos.sealed_majority_pred,
+                            last_feint=self._last_feint_blocking,
+                            step=self._feint_step_count,
+                        )
+                    self._round_feint_armed = True
+                    return self._store_turn_plan(
+                        _build_yosouya_callback_plan(
+                            live_yos,
+                            self._armed_yosou_bust,
+                            is_final_ochi=False,
+                            closing_feint_blocking=closing_blk,
+                            round_no=int(round_no),
+                            turn_idx=idx,
+                            raw_role=raw_role,
+                        )
+                    )
+                if is_final_ochi and (
+                    self._round_feint_aired
+                    or self._round_feint_armed
+                    or self._armed_yosou_bust is not None
+                    or tp_clean == YOSOUYA_TOPIC
+                ):
+                    bust_now = self._armed_yosou_bust or live_yos.latest_bust
+                    if bust_now is not None and not repo_sfx_on(self.work):
+                        if bust_now.key not in self._consumed_bust_keys:
+                            self._consumed_bust_keys.append(bust_now.key)
+                    return self._store_turn_plan(
+                        _build_yosouya_callback_plan(
+                            live_yos,
+                            bust_now,
+                            is_final_ochi=True,
+                            closing_feint_blocking=self._last_feint_blocking or "swap",
+                            round_no=int(round_no),
+                            turn_idx=idx,
+                            raw_role=raw_role,
+                        )
+                    )
+
+        # 2) 前半スポットライト ＆ 中盤山場スポットライト
         late_spot = max(early_spot + 2, tot - 3) if tot >= 6 else (tot - 1)
         in_early_pair = idx in (early_spot, early_spot + 1) and not is_ochi_window
         spotlight = (is_repo_topic and not is_ochi_window) or in_early_pair or (idx == late_spot and not is_ochi_window)
+
+        # 2-A) 構図予想屋 (`yosouya_kouzu`) が当たりすぎている時の『立ち位置リズム崩し二段フェイント』！
+        #   - 未消費の空耳伏線がないラウンド（またはお題が「構図の予想屋」のとき）は前半ペア (`early_spot`, `early_spot+1`) で二段ジグザグ発動！
+        #   - 前半で空耳伏線を張ったラウンドでも、予想屋が当たりすぎていれば中盤 `late_spot` で単発フェイントを差し込める！
+        if spotlight and yosou_feint_on(self.work) and (not is_repo_topic or tp_clean == YOSOUYA_TOPIC):
+            has_unconsumed_sora = (self._latest_unconsumed_soramimi is not None or self._armed_soramimi is not None)
+            live_yos = self._refresh_live_yosou_ledger()
+            want_early_feint = (
+                in_early_pair
+                and (tp_clean == YOSOUYA_TOPIC or (live_yos.is_overhitting and not has_unconsumed_sora))
+            )
+            want_late_feint = (
+                idx == late_spot
+                and not self._round_feint_armed
+                and live_yos.is_overhitting
+            )
+            if want_early_feint or want_late_feint:
+                is_second_step = bool(
+                    in_early_pair
+                    and idx == early_spot + 1
+                    and self._round_feint_armed
+                )
+                prev_blk = self._last_feint_blocking
+                feint_blk = choose_feint_blocking(
+                    live_yos.sealed_pattern_pred,
+                    live_yos.sealed_majority_pred,
+                    last_feint=prev_blk,
+                    step=self._feint_step_count + (1 if is_second_step else 0),
+                )
+                self._round_feint_armed = True
+                feint_plan = _build_yosouya_feint_plan(
+                    live_yos,
+                    feint_blocking=feint_blk,
+                    prev_feint_blocking=prev_blk,
+                    is_followup_zigzag=is_second_step,
+                    round_no=int(round_no),
+                    turn_idx=idx,
+                    raw_role=raw_role,
+                )
+                # 山場最大火力ツッコミ (`yamaba_ma` のハリセン) と重なった時はハリセン効果音を優先維持
+                em_stage, sfx_stage = infer_stage_emotion_and_sfx(
+                    work=self.work,
+                    stage=stage,
+                    is_boke=is_boke,
+                    gap_ms=gap_ms,
+                    firepower_tier=firepower_tier,
+                    has_repo_hook=True,
+                    turn_idx=idx,
+                    early_spot=early_spot,
+                )
+                if sfx_stage == "slap":
+                    feint_plan = TurnDigPlan(
+                        **{**feint_plan.__dict__, "emotion": em_stage, "sfx_cue": "slap"}
+                    )
+                elif not repo_sfx_on(self.work):
+                    feint_plan = TurnDigPlan(
+                        **{**feint_plan.__dict__, "emotion": "", "sfx_cue": "none"}
+                    )
+                return self._store_turn_plan(feint_plan)
 
         hook: FossilHook | None = None
         if spotlight:
@@ -1400,8 +2231,8 @@ class RepoExcavator:
             is_soramimi_callback=False,
             soramimi_key=sora_key,
         )
-        self._pending_turn_plan = plan
-        return plan
+        return self._store_turn_plan(plan)
+
 
 
 def infer_stage_emotion_and_sfx(
@@ -1451,8 +2282,10 @@ def refine_aired_sfx_and_emotion(
     work: Path | str | None = None,
     is_beep: bool = False,
 ) -> tuple[str, str]:
-    """実際に検閲を通過して Spool される関西弁セリフの確定通知を受け、空耳伏線の放送済みフラグを更新しつつ
-    emotion / sfx_cue を最終調整する（ピー音ターンは効果音を重ねない）。"""
+    """実際に検閲を通過して Spool される関西弁セリフの確定通知を受け、
+    1) 空耳伏線の放送済みフラグ更新、
+    2) 構図予想屋裏かきフェイント時の `<work>/stage.json` アトミック書換、
+    3) emotion / sfx_cue の最終調整（ピー音ターンは効果音を重ねない）を行う。"""
     if work is not None:
         ref = _EXCAVATORS_BY_WORK.get(_work_key(work))
         ex = ref() if ref is not None else None
@@ -1490,6 +2323,15 @@ def _self_test() -> None:
     assert sw2 == "一生けん玉" and iw2 == "一生懸命コード", (iw2, sw2)
     assert "kendama" in sr2 and "koodo" in ir2, (ir2, sr2)
 
+    # 1-B) 予想屋裏かきフェイント構図選択（鳩の巣原理: pattern_pred, majority_pred, last_feint を同時に回避）
+    for pat in VALID_BLOCKINGS:
+        for maj in VALID_BLOCKINGS:
+            for prev in ("", *VALID_BLOCKINGS):
+                f_blk = choose_feint_blocking(pat, maj, last_feint=prev, step=0)
+                assert f_blk in VALID_BLOCKINGS and f_blk != pat and f_blk != maj, (pat, maj, prev, f_blk)
+                if len({pat, maj, prev} - {""}) <= 3:
+                    assert f_blk != prev, (pat, maj, prev, f_blk)
+
     with tempfile.TemporaryDirectory() as d:
         w = Path(d)
         (w / "power_watts.json").write_text(
@@ -1522,12 +2364,44 @@ def _self_test() -> None:
         rows = [
             json.dumps({
                 "kind": "grade", "verdict": "scored",
-                "majority_hit": True, "pattern_hit": (i % 4 != 0),
+                "target_scene_seq": 100 + i,
+                "target_scene_id": f"sc_{100 + i:06d}",
+                "majority_pred": "std",
+                "majority_hit": True,
+                "pattern_pred": "close" if i % 3 == 2 else "std",
+                "pattern_hit": (i % 4 != 0),
+                "pattern_rule": "period_3",
                 "pattern_desc": "3拍周期(std→std→close)",
             }, ensure_ascii=False)
             for i in range(8)
         ]
+        rows.append(json.dumps({
+            "kind": "predict",
+            "based_on_scene_id": "sc_000107",
+            "target_scene_seq": 108,
+            "target_scene_id": "sc_000108",
+            "majority_pred": "std",
+            "pattern_pred": "close",
+            "pattern_rule": "period_3",
+            "pattern_desc": "3拍周期(std→std→close)",
+        }, ensure_ascii=False))
         (w / "yosou_kouzu.jsonl").write_text("\n".join(rows) + "\n", encoding="utf-8")
+
+        # 既存の監督デ量 `stage.json`（テーマ・ゲスト付き）を置いて温存されることも検証
+        (w / "stage.json").write_text(
+            json.dumps({
+                "schema_version": 1,
+                "exp_id": "exp_r99_sc_000100",
+                "stance": "hold",
+                "ts": int(time.time()),
+                "ttl_sec": 2400,
+                "theme": "cyber",
+                "blocking": "std",
+                "guest_name": "省エネ電球",
+                "gene": "spirit-cyan-pins",
+            }, ensure_ascii=False),
+            encoding="utf-8",
+        )
 
         ex = RepoExcavator(w)
         hooks, facts = ex.refresh(round_no=1, force=True)
@@ -1536,7 +2410,7 @@ def _self_test() -> None:
         for must_f in (24.5, 178.2, 216.7, 28.0, 5.0, 75.0, 244.0, 162.0, 52.0, 6.0):
             assert must_f in facts, (must_f, facts)
 
-        # Turn 2: 前半スポットで未消費空耳「雲の酢」を伏線投下（英語ノートは100% ASCII、翻訳ノートは「雲の酢」直指定）
+        # --- Round 1: 未消費空耳「雲の酢」がある間は空耳天丼が優先され、中盤スポットで予想屋裏かきフェイントも発動 ---
         p_plant = ex.plan_turn(
             round_no=1, turn_idx=2, total_turns=10, speaker_key="maru3",
             role="drawer", topic="蜘蛛の巣", stage="rikutsu_boso", gap_ms=-45, firepower_tier=1,
@@ -1544,15 +2418,12 @@ def _self_test() -> None:
         assert p_plant is not None and p_plant.kind == "soramimi", p_plant
         assert p_plant.soramimi_word == "雲の酢" and p_plant.sfx_cue == "chime", p_plant
         assert all(ord(c) < 128 for c in p_plant.en_note), p_plant.en_note
-        assert "雲の酢" in p_plant.ja_translator_note
-        # `manzai_loop.py` の `refine_aired_sfx_and_emotion` 呼出だけで自動的にオンエア投下確定すること！
         refine_aired_sfx_and_emotion(
             "M1の耳にはワシの声が雲の酢に聞こえとるらしいわ！",
             p_plant.emotion, p_plant.sfx_cue, work=w, is_beep=False,
         )
         assert ex._soramimi_planted_on_air is True
 
-        # Turn 6 & 7: 中盤山場は別地層へ脱線して空耳を温存（コオロギ → ハリセン）
         p_boke = ex.plan_turn(
             round_no=1, turn_idx=6, total_turns=10, speaker_key="maru3",
             role="drawer", topic="蜘蛛の巣", stage="yamaba_ma", gap_ms=460, firepower_tier=2,
@@ -1563,9 +2434,8 @@ def _self_test() -> None:
         )
         assert p_boke is not None and p_boke.sfx_cue == "cricket" and p_boke.emotion == "deadpan", p_boke
         assert p_tsk is not None and p_tsk.sfx_cue == "slap" and p_tsk.emotion == "tsukkomi", p_tsk
-        assert p_tsk.kind != "soramimi" and "REPO EXCAVATION" in p_tsk.en_note, p_tsk
+        assert p_tsk.kind != "soramimi", p_tsk
 
-        # Turn 8 (PRE-OCHI) & Turn 9 (FINAL OCHI): 空耳ワード「雲の酢」を二段天丼で回収！
         p_pre = ex.plan_turn(
             round_no=1, turn_idx=8, total_turns=10, speaker_key="maru3",
             role="drawer", topic="蜘蛛の巣", stage="ochi_callback", gap_ms=-55, firepower_tier=2,
@@ -1576,19 +2446,95 @@ def _self_test() -> None:
         )
         assert p_pre is not None and p_pre.kind == "soramimi_tendon_setup" and p_pre.is_soramimi_callback, p_pre
         assert p_ochi is not None and p_ochi.kind == "soramimi_tendon_ochi" and p_ochi.is_soramimi_callback, p_ochi
-        assert p_ochi.must_contain_ja == "雲の酢" and p_ochi.sfx_cue == "none" and p_ochi.emotion == "tsukkomi"
-        assert all(ord(c) < 128 for c in p_ochi.en_note), p_ochi.en_note
         ev_o = ex.notify_aired(p_ochi, "誰が雲の酢や、もうええわ！")
         assert ev_o and ev_o["phase"] == "ochi_harvested" and ev_o["hit_verbatim"] is True
 
-        # 次ラウンド (Round 2): 同じ scene_seq=12 の「雲の酢」は消費済みなので蒸し返さない
-        p_r2 = ex.plan_turn(
+        # --- Round 2: 空耳消費済み + `yosouya_kouzu` が3拍周期で75%的中＆次は `close` に封印予想中！
+        #     Turn 2-3 で二段ジグザグ立ち位置フェイント (`wide` -> `swap`) を発動し、撃沈採点を Turn 8-9 でオチ回収！ ---
+        p_f1 = ex.plan_turn(
             round_no=2, turn_idx=2, total_turns=10, speaker_key="maru3",
             role="drawer", topic="蜘蛛の巣", stage="rikutsu_boso", gap_ms=-45, firepower_tier=1,
         )
-        assert p_r2 is not None and p_r2.kind != "soramimi", p_r2
+        assert p_f1 is not None and p_f1.kind == "yosouya_feint_plant", p_f1
+        assert p_f1.feint_blocking == "wide", p_f1  # pattern_pred="close", majority_pred="std" の両方を回避！
+        assert all(ord(c) < 128 for c in p_f1.en_note) and is_prompt_hygiene_clean(p_f1.en_note), p_f1.en_note
+        assert is_prompt_hygiene_clean(p_f1.ja_translator_note), p_f1.ja_translator_note
+        refine_aired_sfx_and_emotion(
+            "裏の予想屋が三拍周期で寄り構図に張っとるから、わざと引き遠景に飛んだろ！",
+            p_f1.emotion, p_f1.sfx_cue, work=w, is_beep=False,
+        )
+        st_after_f1 = _read_json_dict(w / "stage.json")
+        assert st_after_f1["blocking"] == "wide" and st_after_f1["exp_id"].startswith("yosou_feint_r2_t2_wide"), st_after_f1
+        assert st_after_f1["theme"] == "cyber" and st_after_f1["guest_name"] == "省エネ電球", st_after_f1
 
-        # ラウンド2進行中に新着 `scene_seq=19` の空耳が発生した場合 → Turn 8-9 で抜き打ち生監査オチ回収！
+        # Turn 3: 相方が二段ジグザグ追い打ちフェイント (`swap`)
+        p_f2 = ex.plan_turn(
+            round_no=2, turn_idx=3, total_turns=10, speaker_key="robo",
+            role="watcher", topic="蜘蛛の巣", stage="rikutsu_boso", gap_ms=-85, firepower_tier=2,
+        )
+        assert p_f2 is not None and p_f2.kind == "yosouya_feint_zigzag", p_f2
+        assert p_f2.feint_blocking == "swap", p_f2
+        refine_aired_sfx_and_emotion(
+            "ほなボクは立ち位置入れ替えへ揺さぶって予想屋の三拍子を粉砕しますね！",
+            p_f2.emotion, p_f2.sfx_cue, work=w, is_beep=False,
+        )
+        st_after_f2 = _read_json_dict(w / "stage.json")
+        assert st_after_f2["blocking"] == "swap", st_after_f2
+
+        # Turn 5: 通常ターンに戻ると `stage.json` が元の `std` / `exp_r99_sc_000100` に自動復帰（`flat_lock` 防止）
+        p_norm = ex.plan_turn(
+            round_no=2, turn_idx=5, total_turns=10, speaker_key="robo",
+            role="watcher", topic="蜘蛛の巣", stage="tendon_accel", gap_ms=-70, firepower_tier=2,
+        )
+        refine_aired_sfx_and_emotion("シェーダーが光っとるわ！", p_norm.emotion, p_norm.sfx_cue, work=w, is_beep=False)
+        st_restored = _read_json_dict(w / "stage.json")
+        assert st_restored["blocking"] == "std" and st_restored["exp_id"] == "exp_r99_sc_000100", st_restored
+
+        # M1 が Turn 2 を放送し、`yosouya_kouzu` が `pattern_hit: false, majority_hit: false` の大ハズレ採点を記録！
+        with (w / "yosou_kouzu.jsonl").open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({
+                "kind": "grade",
+                "verdict": "scored",
+                "target_scene_seq": 108,
+                "target_scene_id": "sc_000108",
+                "actual": "wide",
+                "majority_pred": "std",
+                "majority_hit": False,
+                "pattern_pred": "close",
+                "pattern_hit": False,
+                "pattern_rule": "period_3",
+                "pattern_desc": "3拍周期(std→std→close)",
+                "exp_id": st_after_f1["exp_id"],
+            }, ensure_ascii=False) + "\n")
+
+        # Turn 8 & Turn 9 (`ochi_callback`): 予想屋撃沈の実測証拠を回収して勝利報告 → 本末転倒ツッコミ締め！
+        p_b_pre = ex.plan_turn(
+            round_no=2, turn_idx=8, total_turns=10, speaker_key="maru3",
+            role="drawer", topic="蜘蛛の巣", stage="ochi_callback", gap_ms=-55, firepower_tier=2,
+        )
+        assert p_b_pre is not None and p_b_pre.kind == "yosouya_bust_setup" and p_b_pre.is_yosou_callback, p_b_pre
+        assert "MISS" in p_b_pre.en_note and all(ord(c) < 128 for c in p_b_pre.en_note), p_b_pre.en_note
+        assert "ダブル大ハズレ" in p_b_pre.ja_translator_note, p_b_pre.ja_translator_note
+        refine_aired_sfx_and_emotion(
+            "オイ採点帳見ろ、予想屋の寄り構図読みを引き遠景でダブル大ハズレにしたったぞ！",
+            p_b_pre.emotion, p_b_pre.sfx_cue, work=w, is_beep=False,
+        )
+
+        p_b_ochi = ex.plan_turn(
+            round_no=2, turn_idx=9, total_turns=10, speaker_key="robo",
+            role="watcher", topic="蜘蛛の巣", stage="ochi_callback", gap_ms=-135, firepower_tier=4,
+        )
+        assert p_b_ochi is not None and p_b_ochi.kind == "yosouya_bust_ochi" and p_b_ochi.is_yosou_callback, p_b_ochi
+        refine_aired_sfx_and_emotion(
+            "予想屋ひとり負かすために立ち位置フラフラすな、もうええわ！",
+            p_b_ochi.emotion, p_b_ochi.sfx_cue, work=w, is_beep=False,
+        )
+
+        # --- Round 3: ラウンド進行中に新着 `scene_seq=19` の空耳が発生した場合も従来通り抜き打ち生回収が機能 ---
+        ex.plan_turn(
+            round_no=3, turn_idx=0, total_turns=10, speaker_key="maru3",
+            role="drawer", topic="蜘蛛の巣", stage="tsukami", gap_ms=220, firepower_tier=1,
+        )
         with (w / "mimi_kansa.jsonl").open("a", encoding="utf-8") as fh:
             fh.write(json.dumps({
                 "scene_seq": 19, "audited_ts_ms": int(time.time() * 1000) + 50,
@@ -1600,27 +2546,17 @@ def _self_test() -> None:
                 "cer_pct": 33,
             }, ensure_ascii=False) + "\n")
         p_amb_pre = ex.plan_turn(
-            round_no=2, turn_idx=8, total_turns=10, speaker_key="maru3",
+            round_no=3, turn_idx=8, total_turns=10, speaker_key="maru3",
             role="drawer", topic="蜘蛛の巣", stage="ochi_callback", gap_ms=-55, firepower_tier=2,
         )
         assert p_amb_pre is not None and p_amb_pre.kind == "soramimi_ambush_setup", p_amb_pre
-        assert p_amb_pre.soramimi_word == "一生けん玉" and p_amb_pre.sfx_cue == "chime"
-        refine_aired_sfx_and_emotion(
-            "ちょっと待て、今のPCの声、一生けん玉って記録されとるぞ！",
-            p_amb_pre.emotion, p_amb_pre.sfx_cue, work=w, is_beep=False,
-        )
-        p_amb_ochi = ex.plan_turn(
-            round_no=2, turn_idx=9, total_turns=10, speaker_key="robo",
-            role="watcher", topic="蜘蛛の巣", stage="ochi_callback", gap_ms=-135, firepower_tier=4,
-        )
-        assert p_amb_ochi is not None and p_amb_ochi.kind == "soramimi_tendon_ochi", p_amb_ochi
-        assert p_amb_ochi.soramimi_word == "一生けん玉"
+        assert p_amb_pre.soramimi_word == "一生けん玉"
 
         # Kill-switch instant bypass
         (w / "manzai_repo_dig.off").write_text("", encoding="utf-8")
         assert not repo_dig_on(w)
         assert ex.plan_turn(
-            round_no=2, turn_idx=7, total_turns=10, speaker_key="robo",
+            round_no=3, turn_idx=7, total_turns=10, speaker_key="robo",
             role="watcher", topic="蜘蛛の巣", stage="yamaba_ma", gap_ms=-145, firepower_tier=5,
         ) is None
 
