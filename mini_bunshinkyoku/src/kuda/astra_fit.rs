@@ -681,98 +681,6 @@ fn render_koe1_faithful(rows: &[Frame], n: usize, prof: VoiceProfile) -> Option<
         }
     }
 
-    // Neon MIMI-0.1 >2.75 kHz Unvoiced/VOT Burst Guard & Mucosal Edge Cushion (eliminates `ガシッ` slaps!):
-    //   Leaves <2.1 kHz F2 stop-place bursts (`r[40..45]`: /k, p, t/ locus) 100% untouched while capping
-    //   only >2.75 kHz (`r[46..52]`, plus gentle shoulder on `r[45]`) bursts relative to local +/-80 ms voiced >3 kHz context!
-    if has_voiced_body && n_rows >= 6 {
-        let frame_hi_voiced_db = |row: &Frame| -> f64 {
-            let mut p_sum = 0.0f64;
-            let mut cnt = 0usize;
-            for b in 18..26 {
-                if row[4 + b] > 0 {
-                    p_sum += 10f64.powf(val(row[4 + b]) / 10.0);
-                    cnt += 1;
-                }
-            }
-            for b in 6..11 {
-                if row[40 + b] > 0 {
-                    p_sum += 0.65 * 10f64.powf(val(row[40 + b]) / 10.0);
-                    cnt += 1;
-                }
-            }
-            if cnt == 0 {
-                -52.0
-            } else {
-                10.0 * (p_sum / cnt as f64).max(1e-12).log10()
-            }
-        };
-        let mut all_v_hi: Vec<f64> = shaped
-            .iter()
-            .filter(|row| hz(row) > 60. && row[4..32].iter().any(|&v| v != 0))
-            .map(frame_hi_voiced_db)
-            .collect();
-        all_v_hi.sort_unstable_by(f64::total_cmp);
-        let utt_med_hi = all_v_hi.get(all_v_hi.len() / 2).copied().unwrap_or(-34.0);
-        let pc_trim = if is_pc { 1.8 } else { 0.0 };
-        let clamp_floor = if is_pc { -47.2 } else { -45.0 };
-
-        for i in 0..n_rows {
-            let is_on = hz(&shaped[i]) > 60.;
-            let is_vot = is_on && (i == 0 || hz(&shaped[i - 1]) <= 60.);
-            if is_on && !is_vot {
-                continue;
-            }
-            let hi_peak_q = shaped[i][46..52].iter().copied().max().unwrap_or(0);
-            if hi_peak_q < 46 {
-                continue;
-            }
-            let mut near_v = Vec::with_capacity(16);
-            let lo_i = i.saturating_sub(9);
-            let hi_i = (i + 10).min(n_rows);
-            for k in lo_i..hi_i {
-                if hz(&shaped[k]) > 60. && shaped[k][4..32].iter().any(|&v| v != 0) {
-                    near_v.push(frame_hi_voiced_db(&shaped[k]));
-                }
-            }
-            let local_ctx = if near_v.is_empty() {
-                utt_med_hi
-            } else {
-                near_v.sort_unstable_by(f64::total_cmp);
-                near_v[near_v.len() / 2].max(utt_med_hi - 4.0)
-            };
-            let is_hi_sib = shaped[i][49..52].iter().copied().max().unwrap_or(0)
-                > shaped[i][44..48].iter().copied().max().unwrap_or(0) + 4;
-            let prev_quiet = i == 0 || (hz(&shaped[i - 1]) <= 60. && shaped[i - 1][46..52].iter().copied().max().unwrap_or(0) < 46);
-            // Post-pause / post-sokuon bursts have silent left 40ms in MIMI, so guard their >2.8 kHz peak tightly!
-            let base_headroom = if prev_quiet {
-                if is_hi_sib { 5.4 } else { 2.4 }
-            } else if is_hi_sib {
-                7.4
-            } else {
-                4.6
-            };
-            let ceil_db = (local_ctx + base_headroom - pc_trim).clamp(clamp_floor, -15.5);
-            if shaped[i][45] > 0 {
-                let cur5 = val(shaped[i][45]);
-                let ceil5 = ceil_db + 2.5;
-                if cur5 > ceil5 {
-                    shaped[i][45] = super::q(ceil5 + 0.50 * (cur5 - ceil5)).max(1);
-                }
-            }
-            for b in 6..12 {
-                if shaped[i][40 + b] == 0 {
-                    continue;
-                }
-                let cur = val(shaped[i][40 + b]);
-                if cur > ceil_db {
-                    // Soft-knee compression above ceil_db preserves spectral tilt across bins 6..11 without brickwall flatness
-                    let tamed = ceil_db + 0.20 * (cur - ceil_db);
-                    shaped[i][40 + b] = super::q(tamed).max(1);
-                }
-            }
-        }
-    }
-
     let mut y = if mc {
         super::render_mc(&shaped, n)
     } else {
@@ -815,9 +723,11 @@ fn render_koe1_faithful(rows: &[Frame], n: usize, prof: VoiceProfile) -> Option<
                 }
             }
             let gap_frames = u1 - u0;
+            let has_plosive_flag = (u0..u1).any(|fi| shaped[fi][2] < 80);
             let is_single_medial_cons = has_cons_air
-                && gap_frames <= 7
-                && silent_closure_frames <= 3
+                && gap_frames <= 6
+                && silent_closure_frames <= 1
+                && !has_plosive_flag
                 && u1 < n_rows
                 && hz(&shaped[u1]) > 60.;
             if is_single_medial_cons {
@@ -970,7 +880,7 @@ fn render_koe1_faithful(rows: &[Frame], n: usize, prof: VoiceProfile) -> Option<
         }
 
         // 3) Neon 9.2 kHz 2-Pole Butterworth Velvet Air Cushion (0.0 dB loss across 0..7.6 kHz Kanaria passband, rounds >9.2 kHz d2/d3 needles!)
-        let w_v = TAU * 9200.0 / 24000.0;
+        let w_v = TAU * 8100.0 / 24000.0;
         let c_v = w_v.cos();
         let al_v = w_v.sin() / std::f64::consts::SQRT_2;
         let inv_v = 1.0 / (1.0 + al_v);
@@ -987,6 +897,124 @@ fn render_koe1_faithful(rows: &[Frame], n: usize, prof: VoiceProfile) -> Option<
             vy2 = vy1;
             vy1 = y0;
             *s = y0 as f32;
+        }
+
+        // 4) Exact 1D Linear-Phase >2.85 kHz MIMI-0.1 Transient Cushion (`!mc` duo only):
+        if !mc && y.len() >= 240 * 21 {
+            const HOP_5MS: usize = 120;
+            let n5 = y.len() / HOP_5MS;
+            if n5 >= 21 {
+                let mut h_lp = [0.0f64; 49];
+                let fc_norm = 2850.0 / 24000.0;
+                let mut h_sum = 0.0f64;
+                for t_i in 0..49 {
+                    let k = t_i as f64 - 24.0;
+                    let sinc = if k.abs() < 1e-9 {
+                        2.0 * fc_norm
+                    } else {
+                        (TAU * fc_norm * k).sin() / (PI * k)
+                    };
+                    let w_blk = 0.42 - 0.50 * (TAU * t_i as f64 / 48.0).cos() + 0.08 * (2.0 * TAU * t_i as f64 / 48.0).cos();
+                    h_lp[t_i] = sinc * w_blk;
+                    h_sum += h_lp[t_i];
+                }
+                for c in &mut h_lp {
+                    *c /= h_sum;
+                }
+                let n_s = y.len();
+                let mut y_lo = vec![0.0f32; n_s];
+                for i in 0..n_s {
+                    let mut acc = 0.0f64;
+                    for t_i in 0..49 {
+                        let idx_s = (i + t_i).saturating_sub(24).min(n_s - 1);
+                        acc += h_lp[t_i] * (y[idx_s] as f64);
+                    }
+                    y_lo[i] = acc as f32;
+                }
+                let mut y_hi: Vec<f32> = y.iter().zip(&y_lo).map(|(&full, &lo)| full - lo).collect();
+
+                let wc = (PI * 3000.0 / 24000.0).tan();
+                let wc2 = wc * wc;
+                let g1 = 1.0 / (1.0 + wc);
+                let s1_b0 = g1;
+                let s1_b1 = -g1;
+                let s1_a1 = (wc - 1.0) * g1;
+                let mk_sos = |damp: f64| -> (f64, f64, f64, f64, f64) {
+                    let inv = 1.0 / (1.0 + damp * wc + wc2);
+                    (inv, -2.0 * inv, inv, 2.0 * (wc2 - 1.0) * inv, (1.0 - damp * wc + wc2) * inv)
+                };
+                let sos1 = mk_sos(0.6180339887498949);
+                let sos2 = mk_sos(1.618033988749895);
+
+                for pass in 0..2 {
+                    let cur_peak = y.iter().map(|s| s.abs()).fold(0f32, f32::max).max(1e-5) as f64;
+                    let norm_scale = 0.87 / cur_peak;
+                    let mut x1_0 = 0.0f64;
+                    let mut y1_0 = 0.0f64;
+                    let (mut b1_x1, mut b1_x2, mut b1_y1, mut b1_y2) = (0.0, 0.0, 0.0, 0.0);
+                    let (mut b2_x1, mut b2_x2, mut b2_y1, mut b2_y2) = (0.0, 0.0, 0.0, 0.0);
+                    let mut db5 = vec![-120.0f64; n5];
+                    for f in 0..n5 {
+                        let mut sq = 0.0f64;
+                        let base_s = f * HOP_5MS;
+                        for k in 0..HOP_5MS {
+                            let x = (y[base_s + k] as f64) * norm_scale;
+                            let u1 = s1_b0 * x + s1_b1 * x1_0 - s1_a1 * y1_0;
+                            x1_0 = x;
+                            y1_0 = u1;
+                            let u2 = sos1.0 * u1 + sos1.1 * b1_x1 + sos1.2 * b1_x2 - sos1.3 * b1_y1 - sos1.4 * b1_y2;
+                            b1_x2 = b1_x1;
+                            b1_x1 = u1;
+                            b1_y2 = b1_y1;
+                            b1_y1 = u2;
+                            let u3 = sos2.0 * u2 + sos2.1 * b2_x1 + sos2.2 * b2_x2 - sos2.3 * b2_y1 - sos2.4 * b2_y2;
+                            b2_x2 = b2_x1;
+                            b2_x1 = u2;
+                            b2_y2 = b2_y1;
+                            b2_y1 = u3;
+                            sq += u3 * u3;
+                        }
+                        db5[f] = 10.0 * (sq / HOP_5MS as f64 + 1e-12).log10();
+                    }
+
+                    let thresh = if pass == 0 { 12.8 } else { 13.4 };
+                    let mut fgain = vec![1.0f64; n5];
+                    let mut any_hit = false;
+                    let med8 = |sl: &[f64]| -> f64 {
+                        let mut t = [sl[0], sl[1], sl[2], sl[3], sl[4], sl[5], sl[6], sl[7]];
+                        t.sort_unstable_by(f64::total_cmp);
+                        0.5 * (t[3] + t[4])
+                    };
+                    for f in 10..(n5 - 10) {
+                        if db5[f] <= -59.5 {
+                            continue;
+                        }
+                        let ctx = med8(&db5[f - 10..f - 2]).max(med8(&db5[f + 3..f + 11]));
+                        let excess = (db5[f] - ctx - thresh).min(db5[f] + 59.5);
+                        if excess > 0.0 {
+                            fgain[f] = 10f64.powf(-(excess + 0.8) / 20.0).clamp(0.12, 1.0);
+                            any_hit = true;
+                        }
+                    }
+                    if !any_hit {
+                        break;
+                    }
+                    let raw_g = fgain.clone();
+                    for f in 1..(n5 - 1) {
+                        fgain[f] = raw_g[f].min(0.35 + 0.65 * raw_g[f - 1].min(raw_g[f + 1]));
+                    }
+                    for i in 0..n_s {
+                        let pos_f = (i as f64) / (HOP_5MS as f64) - 0.5;
+                        let f0 = (pos_f.floor() as isize).clamp(0, (n5 - 1) as isize) as usize;
+                        let f1 = (f0 + 1).min(n5 - 1);
+                        let frac = (pos_f - f0 as f64).clamp(0.0, 1.0);
+                        let c_u = 0.5 - 0.5 * (PI * frac).cos();
+                        let g_s = fgain[f0] + (fgain[f1] - fgain[f0]) * c_u;
+                        y_hi[i] = ((y_hi[i] as f64) * g_s) as f32;
+                        y[i] = y_lo[i] + y_hi[i];
+                    }
+                }
+            }
         }
     }
 

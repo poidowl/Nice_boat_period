@@ -1869,15 +1869,15 @@ mod duo_manzai_koe1 {
 
     fn target(v: &str) -> [f64; 4] {
         match v {
-            "a" => [935., 1640., 3430., 0.],
-            "i" => [345., 2970., 3720., -2.],
-            "e" => [625., 2430., 3400., -1.],
-            "o" => [530., 980., 3120., -1.],
-            "n" => [285., 1090., 2340., -6.],
-            "b" => [245., 910., 2280., -6.5],
-            "y" => [320., 2900., 3750., -3.],
-            "w" => [360., 830., 2660., -3.],
-            _ => [405., 1520., 3000., -3.],
+            "a" => [825., 1370., 3280., 0.],
+            "i" => [335., 2950., 3720., -1.8],
+            "e" => [585., 2360., 3360., -1.],
+            "o" => [510., 940., 3080., -1.],
+            "n" => [285., 1180., 2420., -4.8],
+            "b" => [245., 860., 2240., -5.8],
+            "y" => [320., 2900., 3740., -2.5],
+            "w" => [355., 810., 2620., -2.5],
+            _ => [385., 1340., 2920., -2.4],
         }
     }
     fn envelope(h: f64, [a, b, c, _]: [f64; 4]) -> f64 {
@@ -2211,7 +2211,8 @@ mod duo_manzai_koe1 {
         let mut vo = vec![0.; count];
         let mut nasal_kind = vec![0u8; count];
         let mut vstop_mask = vec![false; count];
-        for e in sc.events {
+        for (ev_idx, e) in sc.events.iter().enumerate() {
+            let pre_closed = e.is_phrase_start || ev_idx == 0 || matches!(sc.events[ev_idx - 1].kind, MoraKind::Pau | MoraKind::Q) || (e.a - sc.events[ev_idx - 1].e) > 0.015;
             if matches!(e.kind, MoraKind::Pau | MoraKind::Q) {
                 continue;
             }
@@ -2242,109 +2243,134 @@ mod duo_manzai_koe1 {
                     form[i][1] = nasal_f2(e.n_place, phase);
                 }
                 let cons = t < b;
-                if matches!(e.c, C::K | C::P | C::T | C::G | C::B | C::D | C::Ch | C::Ts) {
-                    plosive[i] = bell(t, b - 0.018, 0.012)
+                let c_dur = (b - e.a).max(0.01);
+                let c_phase = ((t - e.a) / c_dur).clamp(0.0, 1.0);
+                if matches!(e.c, C::K | C::P | C::T | C::G | C::B | C::D) {
+                    plosive[i] = bell(t, b - 0.016, 0.011);
+                } else if matches!(e.c, C::Ch | C::Ts) && cons {
+                    plosive[i] = if !pre_closed && c_phase < 0.40 { 0.85 } else { bell(c_phase, if pre_closed { 0.16 } else { 0.44 }, 0.10) };
                 }
                 if cons {
                     motion[i] = 1.;
+                    let in_vstop_closure = t < (b - 0.015).max(e.a + 0.010);
                     match e.c {
-                        C::M => { form[i] = [280., 720., 2180., -1.4]; nasal_kind[i] = 1; }
-                        C::N => { form[i] = [292., 1840., 2740., -1.5]; nasal_kind[i] = 2; }
-                        C::B => { form[i] = [235., 900., 2260., -7.2]; vstop_mask[i] = true; }
-                        C::D => { form[i] = [240., 1820., 2740., -6.8]; vstop_mask[i] = true; }
-                        C::Z => form[i] = [332., 1800., 2760., -3.0],
-                        C::J => form[i] = [328., 2420., 3060., -3.0],
-                        C::G => { vstop_mask[i] = true; form[i] = match v {
-                            "i" | "e" => [248., 2360., 2900., -6.2],
-                            "a" => [252., 1660., 2320., -6.2],
-                            _ => [240., 1220., 2260., -6.8],
+                        C::M => { form[i] = [275., 860., 2220., -0.8]; nasal_kind[i] = 1; }
+                        C::N => { form[i] = [288., 1780., 2740., -0.9]; nasal_kind[i] = 2; }
+                        C::B => { form[i] = [235., 800., 2200., -4.6]; vstop_mask[i] = in_vstop_closure; }
+                        C::D => { form[i] = [245., 1840., 2760., -4.4]; vstop_mask[i] = in_vstop_closure; }
+                        C::Z => form[i] = [330., 1800., 2760., -2.8],
+                        C::J => form[i] = [325., 2460., 3080., -2.8],
+                        C::G => { vstop_mask[i] = in_vstop_closure; form[i] = match v {
+                            "i" => [248., 2540., 2960., -4.0],
+                            "e" => [250., 2260., 2780., -4.0],
+                            "a" => [255., 1680., 2280., -4.0],
+                            _ => [242., 1180., 2240., -4.2],
                         }; },
-                        C::P => form[i] = [255., 850., 2240., -3.5],
-                        C::T => form[i] = [270., 1840., 2780., -3.5],
+                        C::P => form[i] = [255., 790., 2180., -3.2],
+                        C::T => form[i] = [270., 1860., 2820., -3.2],
                         C::K => form[i] = match v {
-                            "i" | "e" => [270., 2620., 3020., -3.5],
-                            "a" => [280., 1740., 2280., -3.5],
-                            _ => [270., 1220., 2240., -3.5],
+                            "i" => [270., 2680., 3060., -3.2],
+                            "e" => [272., 2280., 2760., -3.2],
+                            "a" => [280., 1720., 2240., -3.2],
+                            _ => [268., 1180., 2220., -3.2],
                         },
-                        C::S | C::Ts => form[i] = [325., 1800., 2800., -3.0],
-                        C::Sh | C::Ch => form[i] = [322., 2440., 3120., -3.0],
+                        C::S | C::Ts => form[i] = [325., 1820., 2820., -2.8],
+                        C::Sh | C::Ch => form[i] = [318., 2520., 3140., -2.6],
                         C::Y => form[i] = target("y"),
                         C::W => form[i] = target("w"),
                         C::R => {
-                            form[i] = [395., 1780., 2580., -2.4];
-                            vo[i] *= 0.74
+                            form[i] = [390., 1760., 2560., -2.2];
+                            vo[i] *= 0.72
                         }
                         _ => {}
                     }
                     let center = match e.c {
-                        C::S => 5350.,
-                        C::Sh => 3420.,
-                        C::Ch => 3380.,
-                        C::Ts => 5050.,
+                        C::S => 5450.,
+                        C::Sh => 3380.,
+                        C::Ch => 3420.,
+                        C::Ts => 5250.,
                         C::J => 3250.,
                         C::Z => 4950.,
                         C::H => match v {
-                            "i" => 2900.,
+                            "i" => 2950.,
                             "e" => 2280.,
-                            "a" => 1580.,
-                            "o" => 1100.,
-                            _ => 1400.,
+                            "a" => 1560.,
+                            "o" => 1080.,
+                            _ => 1380.,
                         },
                         C::F => 1550.,
                         C::K => match v {
                             "i" => 2920.,
-                            "e" => 2460.,
-                            "a" => 1820.,
-                            "u" => 1500.,
-                            _ => 1320.,
+                            "e" => 2320.,
+                            "a" => 1760.,
+                            "u" => 1420.,
+                            _ => 1260.,
                         },
                         C::G => match v {
-                            "i" | "e" => 2420.,
+                            "i" => 2560.,
+                            "e" => 2240.,
                             "a" => 1660.,
-                            _ => 1240.,
+                            _ => 1200.,
                         },
-                        C::T => if v == "i" { 3950. } else if v == "o" || v == "u" { 3550. } else { 3750. },
-                        C::D => if v == "o" || v == "u" { 2850. } else { 3150. },
-                        C::B => 900.,
-                        C::P => 980.,
+                        C::T => if v == "i" { 4050. } else if v == "o" || v == "u" { 3680. } else { 3920. },
+                        C::D => if v == "o" || v == "u" { 2950. } else { 3350. },
+                        C::B => 860.,
+                        C::P => 920.,
                         _ => 0.,
                     };
-                    if center > 0. {
+                    let aff_open_ph = if pre_closed { 0.0 } else if e.c == C::Ts { 0.40 } else { 0.28 };
+                    let aff_closed = matches!(e.c, C::Ts | C::Ch) && c_phase < aff_open_ph && c_dur >= 0.035;
+                    let vstop_closed = matches!(e.c, C::B | C::D | C::G) && in_vstop_closure;
+                    let ustop_closed = !pre_closed && matches!(e.c, C::P | C::T | C::K) && t < (b - 0.024).max(e.a + 0.008) && c_dur >= 0.035;
+                    if center > 0. && !aff_closed && !vstop_closed && !ustop_closed {
                         let mut strength =
-                            (1.16 * sample(sc.fric_sm, i) + 1.8 * sample(sc.burst_sm, i)).min(1.);
-                        strength =
-                            strength.max(if matches!(e.c, C::K | C::G | C::T | C::D | C::B | C::P) {
-                                0.88 * bell(t, b - 0.016, 0.008)
-                            } else {
-                                0.65 * (PI * (t - e.a) / (b - e.a)).sin()
-                            });
-                        let width = if matches!(e.c, C::S | C::Ts | C::Z) {
+                            (1.16 * sample(sc.fric_sm, i) + 1.80 * sample(sc.burst_sm, i)).min(1.);
+                        strength = if matches!(e.c, C::K | C::G | C::T | C::D | C::B | C::P) {
+                            strength.max(0.88 * bell(t, b - 0.014, 0.008))
+                        } else if matches!(e.c, C::Ts | C::Ch) {
+                            let u_af = ((c_phase - aff_open_ph) / (1.0 - aff_open_ph).max(0.1)).clamp(0.0, 1.0);
+                            strength.max(0.84 * (PI * u_af).sin().max(0.28))
+                        } else {
+                            strength.max(0.66 * (PI * c_phase).sin())
+                        };
+                        let width = if matches!(e.c, C::K | C::G) {
+                            0.32
+                        } else if matches!(e.c, C::S | C::Ts | C::Z) {
                             0.38
                         } else if matches!(e.c, C::Sh | C::Ch | C::J) {
-                            0.46
-                        } else if matches!(e.c, C::K | C::G) {
                             0.44
                         } else if matches!(e.c, C::P | C::B) {
-                            0.62
-                        } else {
                             0.58
+                        } else {
+                            0.54
                         };
                         let burst_lift = match e.c {
-                            C::K | C::T => 3.8,
-                            C::P => 2.6,
-                            C::G | C::D => 2.4,
-                            C::B => 1.8,
-                            C::Ch | C::Ts => 2.8,
-                            C::S | C::Sh => 1.2,
+                            C::K => 4.0,
+                            C::T => 3.8,
+                            C::P => 3.6,
+                            C::G => 3.4,
+                            C::D => 3.0,
+                            C::B => 2.8,
+                            C::Ch | C::Ts => 3.2,
+                            C::S | C::Sh => 1.5,
                             _ => 0.0,
                         };
                         for j in 0..12 {
-                            let roll_hi = ((g[j] - 5750.0).max(0.0) / 330.0).min(18.0);
-                            let mut z = -44. + burst_lift + 2. * db(strength.max(0.002))
+                            let roll_hi = ((g[j] - 5850.0).max(0.0) / 340.0).min(18.0);
+                            let place_hi_cut = if matches!(e.c, C::K | C::G) && v != "i" && !e.pal {
+                                ((g[j] - 3550.0).max(0.0) / 260.0).min(12.0)
+                            } else if matches!(e.c, C::P | C::B) {
+                                ((g[j] - 2400.0).max(0.0) / 320.0).min(10.0)
+
+                            } else {
+                                0.0
+                            };
+                            let mut z = -43.6 + burst_lift + 2. * db(strength.max(0.002))
                                 - 10. * ((g[j] / center).log2() / width).powi(2)
-                                - roll_hi;
+                                - roll_hi
+                                - place_hi_cut;
                             if matches!(e.c, C::H | C::F) {
-                                z = z.max(-50. - 12. * (g[j] / target(v)[1]).log2().abs() - roll_hi)
+                                z = z.max(-48.5 - 11. * (g[j] / target(v)[1]).log2().abs() - roll_hi)
                             }
                             air[i][j] = z;
                         }
@@ -2352,9 +2378,10 @@ mod duo_manzai_koe1 {
                 } else if e.devoiced {
                     vo[i] = 0.;
                     motion[i] = 1.;
+                    let dev_c = if v == "i" || e.pal { 3150. } else { 1720. };
                     for j in 0..12 {
-                        air[i][j] =
-                            -57. - 14. * (g[j] / if v == "i" { 3000. } else { 1600. }).log2().abs()
+                        let roll_hi = ((g[j] - 5850.0).max(0.0) / 340.0).min(18.0);
+                        air[i][j] = -44.5 - 12. * (g[j] / dev_c).log2().abs() - roll_hi;
                     }
                 } else if e.kind != MoraKind::N {
                     vowel[i] = 1.;
@@ -2382,7 +2409,7 @@ mod duo_manzai_koe1 {
                 if cons {
                     let phase = (t - e.a) / (b - e.a);
                     breath[i] = breath_colour(e.c, v, e.pal, phase);
-                    release_db[i] += sibilant_db(e.c, phase);
+                    if !pre_closed || !matches!(e.c, C::Ch | C::Ts) { release_db[i] += sibilant_db(e.c, phase); }
                     if native.is_none() {
                         // Solo supplies its own breath and burst envelopes.
                         release_db[i] += match e.c {
@@ -2401,7 +2428,8 @@ mod duo_manzai_koe1 {
                     };
                     action.apply(phase, &mut form[i], &mut release_db[i]);
                 }
-                if e.pal && (b - 0.016..b + 0.024).contains(&t) {
+                let pal_post = (0.018 * ((e.e - b) / 0.08).clamp(0.52, 1.0)).max(0.009);
+                if e.pal && (b - 0.015..b + pal_post).contains(&t) {
                     form[i] = target("y")
                 }
             }
@@ -2470,10 +2498,17 @@ mod duo_manzai_koe1 {
                     if vstop_mask[i] {
                         z -= 16.5 * ((h[j] - 350.) / 240.).clamp(0., 1.);
                     } else if nasal_kind[i] > 0 {
-                        let zero_hz = if nasal_kind[i] == 1 { 880. } else { 1620. };
-                        z += 4.2 * bell(h[j], 270., 95.)
-                            - 12.5 * bell(h[j], zero_hz, 230.)
-                            - 9.0 * ((h[j] - 480.) / 360.).clamp(0., 1.);
+                        if nasal_kind[i] == 1 {
+                            z += 4.2 * bell(h[j], 270., 105.)
+                                + 2.4 * bell(h[j], 880., 210.)
+                                - 7.2 * bell(h[j], 1260., 230.)
+                                - 4.6 * ((h[j] - 1320.) / 550.).clamp(0., 1.);
+                        } else {
+                            z += 4.0 * bell(h[j], 280., 105.)
+                                + 2.6 * bell(h[j], 1480., 230.)
+                                - 8.0 * bell(h[j], 1820., 230.)
+                                - 4.5 * ((h[j] - 1900.) / 550.).clamp(0., 1.);
+                        }
                     } else if a < 320. {
                         z -= 10. * ((h[j] - 420.) / 320.).clamp(0., 1.);
                     }

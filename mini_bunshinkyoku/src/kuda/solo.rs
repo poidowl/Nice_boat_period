@@ -136,9 +136,9 @@ fn classify_manzai_act(units: &[DecodedMora], clauses: &[(usize, usize)], seat: 
         return ManzaiAct::VcinemaDosu;
     }
     const TSUKKOMI: &[&str] = &[
-        "ナニイウトンネン", "ナンデヤネン", "チガウガナ", "チャウガナ", "オコルデシカシ",
+        "ナニイウトンネン", "ナンデヤネン", "チガウガナ", "チャウガナ", "チャウネン", "オコルデシカシ",
         "アホンダラ", "ドナイヤネン", "ヤカマシイ", "オソスギルヤロ", "オモスギルヤロ",
-        "オオオオスギ", "ウソツケ", "シランガナ", "ツッコミ",
+        "オオオオスギ", "ウソツケ", "シランガナ", "ツッコミ", "モウエエワ", "モウイイワ",
     ];
     if TSUKKOMI.iter().any(|p| kata.contains(p)) {
         return ManzaiAct::TsukkomiCut;
@@ -297,9 +297,11 @@ fn score(text: &str, seat: Seat, speed: f64) -> Option<Score> {
         });
         prior = v;
         prior_raw = &m.raw;
+        let after_n = i > 0 && units[i - 1].kind == N;
         let devoiced = !was_devoiced
+            && !after_n
             && matches!(v, Some(I | U))
-            && (matches!(m.c, C::S | C::Sh | C::H | C::F) || (speed > 1.08 && matches!(m.c, C::Ts | C::K)))
+            && matches!(m.c, C::S | C::Sh | C::H | C::F)
             && next.is_some_and(|n| n.kind == Cv && unvoiced(n.c));
         let raw_c = ticks(m.c);
         let after_q = i > 0 && units[i - 1].kind == Q;
@@ -409,17 +411,20 @@ fn score(text: &str, seat: Seat, speed: f64) -> Option<Score> {
             let nv0 = dur(scaled_nv);
             let tot = nc0 + nv0;
             let min_c = match m.c {
-                C::S | C::Sh | C::Ch | C::Ts => 3,
+                C::Ch | C::Ts => 4,
+                C::S | C::Sh | C::M | C::N => 3,
                 C::K | C::T | C::P | C::H | C::F | C::J | C::Z => 2,
                 _ => 1,
             };
             if !devoiced && speed > 1.04 {
-                let fast_p = ((speed - 1.02) / 0.28).clamp(0.0, 1.0);
+                let fast_p = ((speed - 1.02) / 0.30).clamp(0.0, 1.0);
                 let opt_c = match m.c {
-                    C::S | C::Sh | C::Ch | C::Ts => (7.0 - 3.0 * fast_p).round() as usize,
-                    C::J | C::Z => (6.0 - 2.6 * fast_p).round() as usize,
-                    C::K | C::T | C::P | C::H | C::F => (5.0 - 2.0 * fast_p).round() as usize,
-                    C::B | C::D | C::G | C::M | C::N => (4.0 - 1.6 * fast_p).round() as usize,
+                    C::Ch | C::Ts => (7.4 - 2.4 * fast_p).round() as usize,
+                    C::S | C::Sh => (6.8 - 2.4 * fast_p).round() as usize,
+                    C::J | C::Z => (5.8 - 2.2 * fast_p).round() as usize,
+                    C::K | C::T | C::P | C::H | C::F => (5.0 - 1.8 * fast_p).round() as usize,
+                    C::M | C::N => (4.6 - 1.0 * fast_p).round() as usize,
+                    C::B | C::D | C::G => (4.0 - 1.5 * fast_p).round() as usize,
                     _ => 2,
                 }
                 .max(min_c);
@@ -510,28 +515,44 @@ fn score(text: &str, seat: Seat, speed: f64) -> Option<Score> {
             let (voice, fric, burst) = if j < nc {
                 let phase = (j as f64 + 0.5) / nc as f64;
                 let voiced = match m.c {
-                    C::Y | C::W | C::M | C::N => 0.96,
+                    C::M | C::N => 0.99,
+                    C::Y | C::W => 0.96,
                     C::R => 0.86,
-                    C::B | C::D | C::G => 0.68,
+                    C::B | C::D | C::G => 0.72,
                     C::Z | C::J => 0.82,
                     _ => 0.,
                 };
-                let hiss = match m.c {
-                    C::S | C::Sh => 0.77,
-                    C::H | C::F => 0.61,
-                    C::J | C::Z => 0.52,
-                    C::Ts | C::Ch if phase > 0.42 => 0.90,
-                    _ => 0.,
-                };
-                let burst_amp = if after_q { 0.59 } else { 0.45 };
-                let burst =
-                    if matches!(m.c, C::P | C::K | C::T | C::B | C::D | C::G | C::Ts | C::Ch) {
-                        let rel_off = (1.7f64).min(0.45 * nc as f64 + 0.15);
-                        burst_amp * (-0.5 * ((nc as f64 - j as f64 - rel_off) / 0.68).powi(2)).exp()
+                let pre_closed = pos == 0 || after_q;
+                let is_aff = matches!(m.c, C::Ts | C::Ch);
+                let hiss_env = if is_aff {
+                    let open_ph = if pre_closed { 0.08 } else if m.c == C::Ts { 0.42 } else { 0.32 };
+                    if phase >= open_ph {
+                        let u_af = ((phase - open_ph) / (1.0 - open_ph)).clamp(0.0, 1.0);
+                        0.90 * (PI * u_af).sin().max(0.24)
                     } else {
-                        0.
+                        0.0
+                    }
+                } else {
+                    let h0 = match m.c {
+                        C::S | C::Sh => 0.79,
+                        C::H | C::F => 0.63,
+                        C::J | C::Z => 0.54,
+                        _ => 0.,
                     };
-                (voiced, hiss * (PI * phase).sin(), burst)
+                    h0 * (PI * phase).sin()
+                };
+                let burst_amp = if after_q { 0.60 } else { 0.47 };
+                let burst = if is_aff {
+                    let rel_ph = if pre_closed { 0.16 } else if m.c == C::Ts { 0.45 } else { 0.35 };
+                    let rel_center = (rel_ph * nc as f64).clamp(0.5, (nc as f64 - 0.5).max(0.5));
+                    burst_amp * (-0.5 * (((j as f64 + 0.5) - rel_center) / 0.62).powi(2)).exp()
+                } else if matches!(m.c, C::P | C::K | C::T | C::B | C::D | C::G) {
+                    let rel_off = (1.6f64).min(0.42 * nc as f64 + 0.15);
+                    burst_amp * (-0.5 * ((nc as f64 - j as f64 - rel_off) / 0.65).powi(2)).exp()
+                } else {
+                    0.
+                };
+                (voiced, hiss_env, burst)
             } else {
                 let attack = if nc > 0 && unvoiced(m.c) {
                     let a0 = if speed > 1.04 { 0.92 } else { 0.88 };
@@ -565,8 +586,8 @@ fn score(text: &str, seat: Seat, speed: f64) -> Option<Score> {
                         *ch = (*ch - 0.015).max(0.05);
                     }
                     ManzaiAct::BoyakiSigh => {
-                        *rd = (*rd + 0.26).min(2.15);
-                        *ch = (*ch + 0.035).min(0.16);
+                        *rd = (*rd + 0.12).min(1.78);
+                        *ch = (*ch + 0.018).min(0.13);
                     }
                     _ => {}
                 }
@@ -899,19 +920,19 @@ fn apply_hayakuchi_eq(samples: &mut [f32], seat: Seat, speed: f64) {
 
     match seat {
         Seat::Pc => {
-            let (b0, b1, b2, a1, a2) = peaking(275.0, 1.05, -1.6 - 1.0 * fast_p);
+            let (b0, b1, b2, a1, a2) = peaking(275.0, 1.05, -1.7 - 1.0 * fast_p);
             run_biquad(samples, b0, b1, b2, a1, a2);
-            let (b0, b1, b2, a1, a2) = peaking(2150.0, 0.82, 2.1 + 1.2 * fast_p);
+            let (b0, b1, b2, a1, a2) = peaking(2180.0, 0.84, 2.2 + 1.2 * fast_p);
             run_biquad(samples, b0, b1, b2, a1, a2);
-            let (b0, b1, b2, a1, a2) = high_shelf(5150.0, 0.76, -7.2);
+            let (b0, b1, b2, a1, a2) = high_shelf(5280.0, 0.75, -5.8);
             run_biquad(samples, b0, b1, b2, a1, a2);
         }
         Seat::Mac => {
-            let (b0, b1, b2, a1, a2) = peaking(320.0, 1.05, -1.0 - 0.6 * fast_p);
+            let (b0, b1, b2, a1, a2) = peaking(320.0, 1.05, -1.1 - 0.6 * fast_p);
             run_biquad(samples, b0, b1, b2, a1, a2);
-            let (b0, b1, b2, a1, a2) = peaking(2300.0, 0.82, 1.9 + 1.1 * fast_p);
+            let (b0, b1, b2, a1, a2) = peaking(2320.0, 0.84, 2.0 + 1.1 * fast_p);
             run_biquad(samples, b0, b1, b2, a1, a2);
-            let (b0, b1, b2, a1, a2) = high_shelf(5100.0, 0.76, -7.0);
+            let (b0, b1, b2, a1, a2) = high_shelf(5200.0, 0.75, -6.2);
             run_biquad(samples, b0, b1, b2, a1, a2);
         }
     }
@@ -1811,7 +1832,8 @@ pub fn duo_with_masks(
         v.breath_scale.clamp(0.8, 1.3),
     )?;
     inflect(&sc, &mut rows, text, opts)?;
-    let smile = seat == Seat::Mac && !work.join("mac_smile.off").exists();
+    let use_summit = !work.join(if seat == Seat::Pc { "pc_summit.off" } else { "mac_summit.off" }).exists();
+    let smile = !use_summit && seat == Seat::Mac && !work.join("mac_smile.off").exists();
     if smile {
         mac_smile(&sc, &mut rows);
     }
@@ -1987,9 +2009,9 @@ fn wtw(sc: &Score, rows: &mut [Frame], spread: f64, amount: f64) {
                 (1. - blend) * table[j][k] as f64 + blend * table[j + 1][k] as f64
             });
             let v_sc = (v_span / 8.0).clamp(0.36, 1.0);
-            let ease = (u.min(v_span - u) / (1.8 * v_sc)).clamp(0., 1.);
+            let ease = (u.min(v_span - u) / (1.45 * v_sc)).clamp(0., 1.);
             let onset = if e.pal {
-                ((u - 1.6 * v_sc) / (1.6 * v_sc)).clamp(0., 1.)
+                ((u - 1.05 * v_sc) / (1.15 * v_sc)).clamp(0., 1.)
             } else {
                 1.
             };
@@ -2049,11 +2071,11 @@ fn wtw(sc: &Score, rows: &mut [Frame], spread: f64, amount: f64) {
                 let aim = interp(&target, erb(fk, 28, 10800.));
                 let bell = |c: f64, w: f64| (-0.5 * ((fk.max(80.) / c).log2() / w).powi(2)).exp();
                 let locus_db = match locus_kind {
-                    1 => locus_decay * (1.55 * bell(740., 0.36) - 1.95 * bell(1800., 0.42)),
-                    2 => locus_decay * (1.80 * bell(1920., 0.36) - 1.15 * bell(880., 0.40)),
-                    3 => locus_decay * (1.85 * bell(1760., 0.28) - 0.85 * bell(720., 0.38)),
-                    4 => locus_decay * (1.95 * bell(1220., 0.28) - 1.65 * bell(2150., 0.38)),
-                    5 => locus_decay * (2.15 * bell(2620., 0.28) - 1.25 * bell(1100., 0.42)),
+                    1 => locus_decay * (2.55 * bell(760., 0.38) - 2.95 * bell(1780., 0.44)),
+                    2 => locus_decay * (2.35 * bell(1880., 0.34) - 1.65 * bell(860., 0.40)),
+                    3 => locus_decay * (2.25 * bell(1720., 0.28) - 1.05 * bell(740., 0.38)),
+                    4 => locus_decay * (2.25 * bell(1200., 0.28) - 1.85 * bell(2150., 0.38)),
+                    5 => locus_decay * (2.55 * bell(2640., 0.30) - 1.45 * bell(1120., 0.42)),
                     _ => 0.0,
                 };
                 let nasal_db = nasal_amt * (1.55 * bell(290., 0.45) - 2.15 * bell(1060., 0.28));
@@ -2538,4 +2560,29 @@ fn live_speed_115_130_duo_voice_chemistry_expands_vowel_core_and_separates_regis
         }
     }
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[cfg(test)]
+#[test]
+fn duo_context_affricate_closure_and_post_nasal_vowel_preservation() {
+    let line = "ちょっとまって、さっきからこつこつとけいさんしとんねん！";
+    for seat in [Seat::Mac, Seat::Pc] {
+        for &spd in &[1.0, 1.15, 1.35] {
+            let sc = score(line, seat, spd).unwrap();
+            let cho = sc.events.iter().find(|e| e.raw == "チョ").unwrap();
+            let tsu = sc.events.iter().find(|e| e.raw == "ツ").unwrap();
+            let shi = sc.events.iter().find(|e| e.raw == "シ").unwrap();
+            assert!(!shi.devoiced, "シ after moraic nasal ン in けいさんしとんねん must stay voiced");
+            let cho_a = (cho.a * 100.0).round() as usize;
+            let tsu_a = (tsu.a * 100.0).round() as usize;
+            assert!(
+                sc.fric_sm[cho_a + 1] > 0.15,
+                "phrase-initial チョ must release immediately without dead onset gap"
+            );
+            assert!(
+                sc.fric_sm[tsu_a] == 0.0,
+                "intervocalic ツ in こつこつ must hold stop closure before sibilant release"
+            );
+        }
+    }
 }

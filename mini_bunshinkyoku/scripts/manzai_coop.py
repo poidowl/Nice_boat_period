@@ -397,7 +397,7 @@ def _apply_special_if_needed(work, st: dict) -> bool:
             else ("3層分離で磨き上げる" if is_series else "時間無制限で磨き続ける")
         )).strip(),
         "lines": int(entry.get("lines") or 850),
-        "coder": str(entry.get("coder") or ("maru3" if (want_split or want_arena or st.get("tiny_robo")) else piece_coder(piece))),
+        "coder": str(entry.get("coder") or ("maru3" if (want_split or want_arena or want_auto_layers or st.get("tiny_robo")) else piece_coder(piece))),
         "endless": want_endless,
         "split": want_split,
         "arena": want_arena,
@@ -2143,7 +2143,7 @@ def apply_cycle(piece: dict, pc: dict, mac: dict) -> str | None:
         piece["close_why"] = why
         return "complete"
     if piece["turn"] >= cap:
-        if series_split and code_line_count(piece.get("code") or "") > 0:
+        if (series_split or (piece.get("layers_mode") == "auto" and not piece.get("browser_broken"))) and code_line_count(piece.get("code") or "") > 0:
             piece["close_why"] = "series_turns"
             return "complete"
         return "cap"
@@ -2326,7 +2326,8 @@ def mc_end_line(outcome: dict) -> tuple[str, str] | None:
         line += "ふたりで振り返りつつ、裏で思いつきを練り込んで次のお題を決めます。"
         return line, "llm"
     if r == "cap":
-        return (f"{MAX_TURNS}回に来たので、ここで司会が締めます。「{title}」" + (f"、{now}" if now else "")
+        cap_turns = int(outcome.get("max_turns") or MAX_TURNS)
+        return (f"{cap_turns}回に来たので、ここで司会が締めます。「{title}」" + (f"、{now}" if now else "")
                 + "。次のお題を決めます。"), "llm"
     if r == "turns":
         return None
@@ -2588,6 +2589,7 @@ def finish_piece(work, st: dict, result: str) -> None:
             sp_entry.get("coder") == "maru3"
             or sp_entry.get("arena")
             or str(sp_entry.get("starter") or "").strip().lower() == "arena"
+            or str(sp_entry.get("layers") or "").strip().lower() == "auto"
             or sp_entry.get("split", bool(entries))
         )
     )
@@ -3161,7 +3163,7 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                                 piece, auto_layer_target, pc_res.get("pick_text") or "",
                                 note=mac_note, mem_note=mem_note, camera_note=cam_note,
                             )
-                            ask(coder, mac_system(coder_name, rev_name),
+                            ask(coder, cl.layer_coder_system(coder_name, rev_name, auto_layer_target),
                                 user_msg, code_tokens, route_mac,
                                 stream_lines=mac_stream_cap, task_key="code")
                             mac_res = mac_p.result(pc_res["missing"], bool(pc_res["none"] and not empty))
@@ -3320,12 +3322,25 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                             old_lyr = lcodes.get(lyr_nm) or cl.starter_code_for_layer(auto_layer_target, piece.get("subject") or "")
 
                             def _try_auto_layer_apply(res_obj: dict) -> dict:
-                                lines_in = list(res_obj.get("lines") or [])
+                                lines_in = cl.sanitize_layer_edit_lines(list(res_obj.get("lines") or []))
                                 mode_in = res_obj.get("mode") or "edit"
                                 if not any(x.strip() for x in lines_in):
                                     return {"ok": False, "reason": "no_edit", "feedback": None, "explain": "no_edit"}
                                 try:
                                     new_lyr, info = cc.apply_edit(old_lyr, lines_in, mode_in)
+                                    if auto_layer_target.get("kind") == "shader":
+                                        new_lyr = cl.normalize_shader_layer(new_lyr)
+                                    else:
+                                        old_ne = code_line_count(old_lyr)
+                                        new_ne = code_line_count(new_lyr)
+                                        if (
+                                            old_ne >= 45
+                                            and new_ne + 8 < old_ne
+                                            and not piece.get("browser_broken")
+                                            and not lines_met(piece)
+                                        ):
+                                            rsn_sh = f"layer_shrunk({new_ne}<{old_ne})_use_EDIT_hunks_to_grow_toward_{piece_line_target(piece)}L"
+                                            return {"ok": False, "reason": rsn_sh[:56], "feedback": None, "explain": rsn_sh}
                                     ok_l, bundled, rsn_l = cl.validate_layer_edit(plan, lyr_nm, new_lyr, lcodes)
                                     if ok_l:
                                         lcodes[lyr_nm] = new_lyr
@@ -3344,9 +3359,9 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                                 put(f"# LAYER SELF-REVIEW ({lyr_nm}): fixing " + ed["reason"])
                                 rev_p = WriteParser()
                                 rev_shown = {"code": 0}
-                                fix_note = f"Your previous edit to layer `{lyr_nm}` was rejected: {ed['reason']}. Fix it and output clean EDIT: or CODE: for `{lyr_nm}` only."
+                                fix_note = f"Your previous edit to layer `{lyr_nm}` was rejected: {ed['reason']}. Fix the exact issue and output clean EDIT: (with exact @@ line numbers, NO line-number prefixes) or CODE: for `{lyr_nm}` only."
                                 try:
-                                    ask(coder, mac_system(coder_name, rev_name),
+                                    ask(coder, cl.layer_coder_system(coder_name, rev_name, auto_layer_target),
                                         cl.layer_user_prompt(piece, auto_layer_target, fix_note, note=mac_note, mem_note=mem_note),
                                         code_tokens, lambda ln, _p=rev_p, _s=rev_shown: route_mac(ln, _p=_p, _shown=_s),
                                         stream_lines=mac_stream_cap, task_key="self_review")
@@ -3580,7 +3595,7 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
             code_lines=stats.get("code_lines") or code_line_count(piece.get("code") or ""),
             tok_s=stats.get("tok_s") or {},
         )
-    subj.outcome = {"result": result, "theme": stats["theme"], "turn": stats["turn"],
+    subj.outcome = {"result": result, "theme": stats["theme"], "turn": stats["turn"], "max_turns": int(piece.get("max_turns") or MAX_TURNS),
                     "title_ja": stats.get("title_ja") or piece.get("title_ja") or "",
                     "done_ja": stats.get("done_ja") or piece.get("done_ja") or "",
                     "summary_ja": stats.get("summary_ja") or "",

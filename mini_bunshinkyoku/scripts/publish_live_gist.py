@@ -65,9 +65,21 @@ def _read_json(path: Path):
         return None
 
 
+def _classify_process_cmd(cmd: str) -> str | None:
+    s = (cmd or "").strip()
+    if not s or "publish_live_gist.py" in s:
+        return None
+    for script_name in ("manzai_loop.py", "browser_src_helper.py", "yt_now_bridge.py", "kantoku_mini.py"):
+        if script_name in s:
+            return script_name
+    exe = s.split(None, 1)[0]
+    if Path(exe).name == "mini_bunshinkyoku":
+        return "mini_bunshinkyoku"
+    return None
+
+
 def _process_summary() -> list[dict]:
     """主要プロセスの PID と稼働時間のみ（コマンドライン引数は出さない）。"""
-    targets = ("mini_bunshinkyoku", "manzai_loop.py", "browser_src_helper.py", "yt_now_bridge.py", "kantoku_mini.py")
     out: list[dict] = []
     try:
         res = subprocess.run(["ps", "-axo", "pid=,etime=,command="], capture_output=True, text=True, timeout=5)
@@ -76,10 +88,9 @@ def _process_summary() -> list[dict]:
             if len(parts) < 3:
                 continue
             pid, etime, cmd = parts
-            for name in targets:
-                if name in cmd and "publish_live_gist.py" not in cmd:
-                    out.append({"name": name, "pid": int(pid), "etime": etime})
-                    break
+            name = _classify_process_cmd(cmd)
+            if name:
+                out.append({"name": name, "pid": int(pid), "etime": etime})
     except Exception:
         pass
     return out
@@ -106,6 +117,8 @@ def _coop_summary(work: Path) -> dict:
         "n": st.get("n"),
         "phase": st.get("phase"),
         "theme": sanitize_text(str(p.get("theme") or "")),
+        "subject": sanitize_text(str(p.get("subject") or "")),
+        "layers_mode": sanitize_text(str(p.get("layers_mode") or "")),
         "title_ja": sanitize_text(str(p.get("title_ja") or "")),
         "turn": p.get("turn"),
         "step": p.get("step"),
@@ -226,6 +239,10 @@ def publish_gist(work: Path, payload_text: str) -> str:
 def _self_test() -> int:
     s = sanitize_text("rtmps://a.rtmp.youtube.com:443/live2/secret123 __NBK_abc123 gho_1234567890abcdef stream_key=MYSECRET")
     assert "secret123" not in s and "__NBK_" not in s and "gho_" not in s and "MYSECRET" not in s, s
+    assert _classify_process_cmd("/usr/local/bin/python3 /Users/yy/Nice_boat_period_minimal/mini_bunshinkyoku/scripts/manzai_loop.py") == "manzai_loop.py"
+    assert _classify_process_cmd("/usr/local/bin/python3 /Users/yy/Nice_boat_period_minimal/mini_bunshinkyoku/scripts/browser_src_helper.py") == "browser_src_helper.py"
+    assert _classify_process_cmd("/Users/yy/Nice_boat_period_minimal/mini_bunshinkyoku/target/release/mini_bunshinkyoku --work /tmp/w") == "mini_bunshinkyoku"
+    assert _classify_process_cmd("bash -c cd /Users/yy/Nice_boat_period_minimal/mini_bunshinkyoku && sleep 5") is None
     with tempfile.TemporaryDirectory() as td:
         snap = build_snapshot(Path(td), Path(td))
         assert "updated_at_jst" in snap and "coop" in snap and "deployed_sha" in snap

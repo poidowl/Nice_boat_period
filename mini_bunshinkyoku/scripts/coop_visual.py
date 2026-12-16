@@ -135,11 +135,18 @@ def note_browser_status(work, piece: dict, now=None) -> None:
 def visual_hint(work, piece: dict) -> str:
     """Mac へ渡すビジュアル健全性ヒント（ブラウザエラー＋静的チェック＋書き直し指示）。"""
     code = piece.get("code") or ""
+    modular = bool(piece.get("split") or piece.get("arena") or piece.get("layers_mode") == "auto")
     hints: list[str] = []
     bnote = browser_note(work, code)
     if bnote:
         hints.append(bnote)
-    if code.strip():
+        if modular and "over 8 ms" in bnote:
+            hints.append(
+                "PERFORMANCE FIX: `update()` exceeded the 8ms frame budget! Cache static textures/noise/gradients "
+                "once onto an offscreen canvas (`document.createElement('canvas')` stored on `STATE`) and draw it with "
+                "`ctx.drawImage(...)`, keeping per-frame loops under ~120 shapes."
+            )
+    if code.strip() and not modular:
         info = analyze_runnable(code)
         if not info["has_return"]:
             hints.append(
@@ -152,10 +159,16 @@ def visual_hint(work, piece: dict) -> str:
                 "(unreachable dead code that never runs). Move all geometry/scene setup BEFORE `return`."
             )
     if piece.get("browser_broken") and int(piece.get("turn") or 0) >= BROKEN_REWRITE_TURNS:
-        hints.append(
-            "NOTE: this scene has failed to render for multiple turns. "
-            "Rewrite cleanly from scratch using CODE: (60-100 complete runnable lines) instead of patching broken lines."
-        )
+        if modular:
+            hints.append(
+                "NOTE: the live bundle is failing in Chrome. Clean up heavy per-frame loops or broken expressions in "
+                "THIS target module/layer ONLY (do NOT add `STAGE.canvas2d()` or `return function update`)."
+            )
+        else:
+            hints.append(
+                "NOTE: this scene has failed to render for multiple turns. "
+                "Rewrite cleanly from scratch using CODE: (60-100 complete runnable lines) instead of patching broken lines."
+            )
     return "\n".join(hints)
 
 
