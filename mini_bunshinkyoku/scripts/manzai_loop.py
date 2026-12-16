@@ -93,6 +93,7 @@ KEYS = ("robo", "maru3")
 SPEAKER = mc.CHAR  # 芸名（configure で差し替わる同じ dict）
 MC_SPEAKER = "司会"
 OTHER = {"robo": "maru3", "maru3": "robo"}
+STANDIN_TTFT_TIMEOUT_S = 6.0
 
 # P の指示（2026-12-04）: 二人とも関西弁でしゃべらせる。
 PERSONA_BODY = {
@@ -303,6 +304,12 @@ def now_ms() -> int:
 
 class LlmError(Exception):
     pass
+
+
+class SlowTtftError(LlmError):
+    def __init__(self, msg: str, wait_ms: int = 0):
+        super().__init__(msg)
+        self.wait_ms = wait_ms
 
 
 def _logprobs_of(obj: dict) -> list[float]:
@@ -566,7 +573,7 @@ class Brain:
     def chat(self, system: str, user: str | list[dict], max_tokens: int = 80, temperature: float = 0.8,
              presence_penalty: float = 0.3, timeout: float | None = None,
              *, enable_thinking: bool = False, reasoning_effort: str | None = None,
-             id_slot: int | None = None) -> dict:
+             id_slot: int | None = None, ttft_timeout: float | None = None) -> dict:
         body: dict = {
             "model": self.model,
             "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
@@ -598,17 +605,18 @@ class Brain:
             # 書いた各トークンの確率（意外さ＝ボケ度の材料）。OpenAI 形式と llama.cpp 形式の両方を頼む。
             body.update(logprobs=True, top_logprobs=1, n_probs=1)
         try:
-            return self._chat(body, timeout=timeout)
+            return self._chat(body, timeout=timeout, ttft_timeout=ttft_timeout)
         except LlmError as e:
             if self.logprobs_ok and getattr(e, "http_code", None) in (400, 422, 500):
                 self.logprobs_ok = False
                 for k in ("logprobs", "top_logprobs", "n_probs"):
                     body.pop(k, None)
-                return self._chat(body, timeout=timeout)
+                return self._chat(body, timeout=timeout, ttft_timeout=ttft_timeout)
             raise
 
-    def _chat(self, body: dict, timeout: float | None = None) -> dict:
+    def _chat(self, body: dict, timeout: float | None = None, ttft_timeout: float | None = None) -> dict:
         to = self.timeout if timeout is None else timeout
+        sock_to = min(to, ttft_timeout) if ttft_timeout is not None else to
         req = urllib.request.Request(
             self.url + "/chat/completions",
             data=json.dumps(body).encode(),
@@ -623,8 +631,10 @@ class Brain:
         timings = {}
         lps: list[float] = []
         try:
-            with self.gate.manzai(), urllib.request.urlopen(req, timeout=to) as r:
+            with self.gate.manzai(), urllib.request.urlopen(req, timeout=sock_to) as r:
                 for raw in r:
+                    if t_first is None and ttft_timeout is not None and (time.monotonic() - t0) > ttft_timeout:
+                        raise SlowTtftError(f"ttft>{ttft_timeout:.1f}s", wait_ms=int((time.monotonic() - t0) * 1000))
                     if time.monotonic() - t0 > to:
                         raise LlmError("timeout")
                     line = raw.decode("utf-8", "replace").strip()
@@ -650,12 +660,22 @@ class Brain:
                         if r_piece:
                             if t_first is None:
                                 t_first = time.monotonic()
+                                if sock_to != to:
+                                    try:
+                                        r.fp.raw._sock.settimeout(to)
+                                    except Exception:
+                                        pass
                             chunks += 1
                             thought.append(r_piece)
                         piece = delta.get("content") or ""
                         if piece:
                             if t_first is None:
                                 t_first = time.monotonic()
+                                if sock_to != to:
+                                    try:
+                                        r.fp.raw._sock.settimeout(to)
+                                    except Exception:
+                                        pass
                             chunks += 1
                             text.append(piece)
         except urllib.error.HTTPError as e:
@@ -663,6 +683,10 @@ class Brain:
             err.http_code = e.code
             raise err from e
         except (urllib.error.URLError, OSError, ValueError) as e:
+            if t_first is None and ttft_timeout is not None:
+                reason = getattr(e, "reason", None)
+                if isinstance(e, TimeoutError) or isinstance(reason, TimeoutError) or "timed out" in str(e).lower():
+                    raise SlowTtftError(f"ttft>{ttft_timeout:.1f}s", wait_ms=int((time.monotonic() - t0) * 1000)) from e
             raise LlmError(str(e)) from e
         t_end = time.monotonic()
         toks = usage_tokens or chunks
@@ -2188,12 +2212,13 @@ class Show:
     def _call_brain_chat(self, brain, system: str, user: str | list[dict], *, max_tokens: int,
                          temperature: float, presence_penalty: float,
                          enable_thinking: bool = False, reasoning_effort: str | None = None,
-                         id_slot: int | None = None) -> dict:
+                         id_slot: int | None = None, ttft_timeout: float | None = None) -> dict:
         if isinstance(brain, Brain):
             return brain.chat(
                 system, user, max_tokens=max_tokens, temperature=temperature,
                 presence_penalty=presence_penalty, enable_thinking=enable_thinking,
                 reasoning_effort=reasoning_effort, id_slot=id_slot,
+                ttft_timeout=ttft_timeout,
             )
         return brain.chat(system, user, max_tokens=max_tokens, temperature=temperature,
                           presence_penalty=presence_penalty)
@@ -2304,6 +2329,9 @@ class Show:
                 image_b64=img_b64,
             )
             if ares is not None:
+                autonomy_toks = int(ares.get("tokens") or 0)
+                if autonomy_toks > 0:
+                    mt.record_tokens(self.work, "robo", autonomy_toks)
                 self.clear_wait(k)
                 self._last_autonomy_meta = {
                     "turn": ares.get("turn"),
@@ -2328,6 +2356,7 @@ class Show:
                     ttft_ms=ares.get("ttft_ms"),
                     gen_ms=ares.get("gen_ms"),
                     tok_s=ares.get("tok_s"),
+                    tokens=autonomy_toks,
                 )
                 return {
                     "text": ares["line"],
@@ -2336,7 +2365,7 @@ class Show:
                     "thought": "",
                     "ttft_ms": ares["ttft_ms"],
                     "gen_ms": ares["gen_ms"],
-                    "tokens": 0,
+                    "tokens": autonomy_toks,
                     "tok_s": ares["tok_s"],
                     "tok_s_src": "autonomy",
                     "surprise": None,
@@ -2401,6 +2430,8 @@ class Show:
             valid_cands: list[tuple[dict, str]] = []
             last_raw_r: dict | None = None
             had_think_empty = False
+            can_slow_standin = (not standin) and (OTHER[k] in self.brains) and (OTHER[k] not in self.down)
+            ttft_to = STANDIN_TTFT_TIMEOUT_S if can_slow_standin else None
             try:
                 for ci in range(n_cands):
                     c_temp = min(0.95, call_temp + 0.07 * ci)
@@ -2410,7 +2441,35 @@ class Show:
                             brain, system, user_payload, max_tokens=call_toks, temperature=c_temp,
                             presence_penalty=call_pp, enable_thinking=False if is_vis_gemma else plan["think"],
                             reasoning_effort=plan["effort"], id_slot=c_slot,
+                            ttft_timeout=ttft_to,
                         )
+                    except SlowTtftError as slow_e:
+                        wait_ms = getattr(slow_e, "wait_ms", 0) or int((time.monotonic() - t_call) * 1000)
+                        alt_k = OTHER[k]
+                        alt_brain = self.brains[alt_k]
+                        self.log("standin_slow", who=k, fallback=alt_k, wait_ms=wait_ms,
+                                 machine=brain.label, fallback_machine=alt_brain.label)
+                        alt_vis_gemma = getattr(alt_brain, "is_vision_gemma", lambda: False)()
+                        alt_is_quark = getattr(alt_brain, "is_quark", lambda: False)()
+                        alt_toks_fn = getattr(alt_brain, "line_max_tokens", None)
+                        alt_toks = alt_toks_fn(call_toks) if callable(alt_toks_fn) else call_toks
+                        alt_slot = quark_slots[ci % len(quark_slots)] if alt_is_quark else None
+                        try:
+                            cr = self._call_brain_chat(
+                                alt_brain, system, user_payload, max_tokens=alt_toks, temperature=c_temp,
+                                presence_penalty=call_pp, enable_thinking=False if alt_vis_gemma else plan["think"],
+                                reasoning_effort=plan["effort"], id_slot=alt_slot,
+                            )
+                        except LlmError as alt_e:
+                            err_s = str(alt_e)[:120]
+                            self.log("llm_error", who=alt_k, machine=alt_brain.label, err=err_s, standin_for=k)
+                            self.mark_down(alt_k, error=err_s)
+                            if valid_cands:
+                                break
+                            return None
+                        brain = alt_brain
+                        standin = True
+                        ttft_to = None
                     except LlmError as inner_e:
                         if plan["think"] and "no content" in str(inner_e):
                             had_think_empty = True
@@ -2424,6 +2483,8 @@ class Show:
                     if cand_en and cand_en not in recent_en and not (self.en_lines and cand_en == self.en_lines[-1][1]):
                         if not any(cand_en == prev_c for _, prev_c in valid_cands):
                             valid_cands.append((cr, cand_en))
+                    if standin:
+                        break
             except LlmError as e:
                 err_s = str(e)[:120]
                 self.log("llm_error", who=k, machine=brain.label, err=err_s)
