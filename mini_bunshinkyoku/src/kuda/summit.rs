@@ -368,7 +368,10 @@ fn articulation(c: C, dt: f64, duration: f64, f2: f64) -> (f64, f64, f64) {
     if !matches!(c, C::K | C::G | C::P | C::B | C::T | C::D) {
         return (colour, 0., 0.);
     }
-    let release = bell(dt, -0.016, 0.008);
+    let release = match c {
+        C::K | C::T => 0., // Already shaped by the closure clock.
+        _ => bell(dt, -0.016, 0.008),
+    };
     let closure = ((-dt - 0.024) / 0.012).clamp(0., 1.);
     let air = 2.5 * release - 4. * closure;
     (colour, air, -2. * closure)
@@ -517,7 +520,7 @@ fn resolve(sc: &Score, n: usize, zone: usize) -> Option<Vec<Frame>> {
                 form[i][1] = nasal_f2(e.n_place, phase);
             }
             let cons = t < b;
-            if matches!(e.c, C::K | C::P | C::T | C::G | C::B | C::D | C::Ch | C::Ts) {
+            if matches!(e.c, C::P | C::G | C::B | C::D) {
                 plosive[i] = bell(t, b - 0.018, 0.012)
             }
             if cons {
@@ -550,21 +553,28 @@ fn resolve(sc: &Score, n: usize, zone: usize) -> Option<Vec<Frame>> {
                         }
                     }
                     C::G => 2380.,
-                    C::T => 5450.,
+                    C::T => 3900.,
                     C::D => 3700.,
                     C::B => 1100.,
                     C::P => 1300.,
                     _ => 0.,
                 };
                 if center > 0. {
-                    let mut strength =
-                        (1.16 * sample(&sc.fric_sm, i) + 1.8 * sample(&sc.burst_sm, i)).min(1.);
-                    strength =
-                        strength.max(if matches!(e.c, C::K | C::G | C::T | C::D | C::B | C::P) {
-                            0.88 * bell(t, b - 0.016, 0.008)
-                        } else {
-                            0.65 * (PI * (t - e.a) / (b - e.a)).sin()
-                        });
+                    // A stop gets one release on the score clock. Keep the
+                    // /t/ cue close to vowel onset and /k/ slightly earlier.
+                    // Affricates share a single envelope with their friction.
+                    let burst = sample(&sc.burst_sm, i);
+                    let flow = sample(&sc.fric_sm, i);
+                    let strength = match e.c {
+                        C::K => 0.36 * bell(t, b - 0.016, 0.005),
+                        C::T => 0.49 * bell(t, b - 0.015, 0.004),
+                        C::Ts | C::Ch => (1.16 * flow.powf(1.6)).max(1.1 * burst),
+                        C::S => flow.powf(1.5),
+                        C::G | C::D | C::B | C::P => (1.8 * burst)
+                            .min(1.).max(0.88 * bell(t, b - 0.016, 0.008)),
+                        _ => (1.16 * flow).min(1.)
+                            .max(0.65 * (PI * (t - e.a) / (b - e.a)).sin()),
+                    };
                     let width = if matches!(e.c, C::S | C::Sh | C::Ch | C::Ts | C::J | C::Z) {
                         0.5
                     } else {
