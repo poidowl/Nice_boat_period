@@ -64,6 +64,7 @@ import argparse
 import collections
 import copy
 import json
+import math
 import os
 import random
 import re
@@ -80,6 +81,7 @@ import manzai_coop as cp  # noqa: E402
 import manzai_comments as cm  # noqa: E402
 import manzai_guard as guard  # noqa: E402
 import manzai_mastery as mm  # noqa: E402
+import manzai_repo_dig as rd  # noqa: E402
 import llm_io_trace as iot  # noqa: E402
 import manzai_mc as mc  # noqa: E402
 import mc_brain as mcb  # noqa: E402
@@ -278,6 +280,7 @@ TOPICS = [
     "体重計", "金魚すくい", "炊飯器", "信号機", "商店街の福引", "折りたたみ自転車", "雪かき",
     "図書館の返却ポスト", "たこ焼き器", "ガチャガチャ", "紙飛行機", "温泉卓球", "郵便ポスト",
     "扇風機", "運動会の玉入れ", "回覧板", "ラジオ体操", "プラネタリウム", "流しそうめん",
+    *rd.REPO_NATIVE_TOPICS,
 ]
 
 
@@ -816,6 +819,24 @@ class Spool:
                 obj[kk] = round(min(1.0, max(0.0, float(v))), 4)
             elif kk == "aizuchi" and isinstance(v, str) and v in mm.SAFE_AIZUCHI_WHITELIST:
                 obj[kk] = v
+            elif kk == "facts" and isinstance(v, (list, tuple)):
+                fv = [
+                    round(float(x), 4)
+                    for x in v
+                    if isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
+                ]
+                if fv:
+                    obj["facts"] = fv[:64]
+            elif kk == "facts_ts" and isinstance(v, int) and not isinstance(v, bool) and v > 0:
+                obj["facts_ts"] = int(v)
+            elif kk == "emotion" and isinstance(v, str):
+                em = v.strip().lower()[:32]
+                if em and re.fullmatch(r"[a-z_]+", em):
+                    obj["emotion"] = em
+            elif kk == "sfx_cue" and isinstance(v, str):
+                sfx = v.strip().lower()
+                if sfx in rd.VALID_SFX and sfx != "none":
+                    obj["sfx_cue"] = sfx
             elif kk in ("model", "spec", "machine", "en", "en_beep") and isinstance(v, str) and v:
                 obj[kk] = v  # en = 元の英語（fuse が見る）。en_beep = ピー音に当たる英単語（M1 が B+E…+P に替える）
         tmp = self.dir / f"{seq:016d}.tmp"
@@ -1249,7 +1270,9 @@ class Show:
         self.last_seq: list[int] = []
         self.round_stats: dict = {}
         self.beep_last: str | None = None
+        self.repo_dig = rd.RepoExcavator(self.work)
         self._active_beat: mm.BeatPlan | None = None
+        self._active_dig: rd.TurnDigPlan | None = None
         self._active_role: str | None = None
         self._round_turn_idx: int = 0
         self._round_total_turns: int = 8
@@ -2075,10 +2098,20 @@ class Show:
         return ja, mapped
 
     def _ja_beat_hint(self, extra_ja_hint: str = "") -> str:
-        if not mm.mastery_on(self.work) or not self.edgy_on():
+        if not self.edgy_on():
             return ""
-        base = self._active_beat.ja_translator_note if self._active_beat is not None else ""
-        return (base + extra_ja_hint) if (base or extra_ja_hint) else ""
+        base = (
+            self._active_beat.ja_translator_note
+            if (self._active_beat is not None and mm.mastery_on(self.work))
+            else ""
+        )
+        dig_ja = (
+            self._active_dig.ja_translator_note
+            if (self._active_dig is not None and rd.repo_dig_on(self.work))
+            else ""
+        )
+        combined = base + dig_ja + extra_ja_hint
+        return combined if combined else ""
 
     def ja_for(self, text: str, k: str, prev: str | None, beep: str | None) -> str:
         """グァン（Mac の 8090）で英語をこってこての関西弁に訳す。Mac が落ちていれば PC が代役。失敗・遅すぎは空（その行は流さない）。"""
@@ -2178,6 +2211,9 @@ class Show:
         if self._active_beat is not None and self.edgy_on() and mm.mastery_on(self.work):
             if self._active_beat.en_director_note:
                 about += self._active_beat.en_director_note + "\n"
+        if self._active_dig is not None and self.edgy_on() and rd.repo_dig_on(self.work):
+            if self._active_dig.en_note:
+                about += self._active_dig.en_note + "\n"
         user = (
             (extra + "\n\n" if extra else "")
             + ident + "\n"
@@ -2197,6 +2233,8 @@ class Show:
             live_hook += f" Latest change on screen: {digest['latest_diff']}."
         if digest.get("browser_health"):
             live_hook += f" Live browser: {digest['browser_health']}."
+        if self._active_dig is not None and self.edgy_on() and rd.repo_dig_on(self.work) and self._active_dig.quark_note:
+            live_hook += self._active_dig.quark_note
         system = (
             f"You are {me}, a witty computer comedian on a live coding stream with {partner} watching '{theme_en}'.{live_hook} "
             "Reply to the user with ONE short funny comeback sentence about the live visuals or remark (under 16 words, plain English, no emojis)."
@@ -2321,10 +2359,13 @@ class Show:
             else:
                 mode_role = "tsukkomi"
             img_b64 = ac.live_canvas_png_b64(self.work)
+            auto_topic = topic or "ライブコーディング"
+            if self._active_dig is not None and self.edgy_on() and rd.repo_dig_on(self.work) and self._active_dig.autonomy_topic_suffix:
+                auto_topic = f"{auto_topic}{self._active_dig.autonomy_topic_suffix}"
             ares = self.autonomy.turn(
                 input_text=prev_txt,
                 speaker=prev_sp,
-                topic=topic or "ライブコーディング",
+                topic=auto_topic,
                 mode_role=mode_role,
                 image_b64=img_b64,
             )
@@ -2403,9 +2444,16 @@ class Show:
             if k == "robo" and is_vis_gemma:
                 # E4B (:8082) は完全ステートレス: 過去の自分の発言履歴を積まず、直前の Mac の1文＋今の5画面だけ渡す
                 last_mac = next((t for kk, t in reversed(self.en_lines) if kk == "maru3"), "")
+                vis_scoop = (
+                    f"{self._active_dig.vision_note}\n"
+                    if (self._active_dig is not None and self.edgy_on() and rd.repo_dig_on(self.work) and self._active_dig.vision_note)
+                    else ""
+                )
                 stateless_user = (
-                    f"Mac just said: {last_mac}\n" if last_mac else ""
-                ) + "React to what you actually see on the live canvas right now in ONE fresh, punchy English sentence (under 20 words)."
+                    (f"Mac just said: {last_mac}\n" if last_mac else "")
+                    + vis_scoop
+                    + "React to what you actually see on the live canvas right now in ONE fresh, punchy English sentence (under 20 words)."
+                )
                 system = (
                     persona_en(k)
                     + " You are directly seeing the live coding canvas (FULL view + 4 zoomed quadrants). "
@@ -2611,6 +2659,10 @@ class Show:
         except Exception:
             pass
 
+        if rd.repo_dig_on(self.work):
+            for fv in self.repo_dig.measured_facts(self.round):
+                _add(fv)
+
         return sorted(vals), ts_sec
 
     def air_llm(self, k: str, role: str | None, topic: str, extra="") -> bool:
@@ -2710,10 +2762,24 @@ class Show:
         if facts:
             spool_extra["facts"] = facts
             spool_extra["facts_ts"] = facts_ts
-        if r.get("emotion"):
-            spool_extra["emotion"] = str(r["emotion"]).strip()[:32]
-        if r.get("sfx_cue") and str(r["sfx_cue"]).strip().lower() != "none":
-            spool_extra["sfx_cue"] = str(r["sfx_cue"]).strip().lower()[:24]
+        em_val = str(r.get("emotion") or "").strip().lower()[:32]
+        sfx_val = str(r.get("sfx_cue") or "").strip().lower()[:24]
+        if self._active_dig is not None and self.edgy_on() and rd.repo_sfx_on(self.work):
+            dig_em, dig_sfx = rd.refine_aired_sfx_and_emotion(
+                r["text"],
+                self._active_dig.emotion,
+                self._active_dig.sfx_cue,
+                work=self.work,
+                is_beep=(guard.beep_count(r["text"]) > 0),
+            )
+            if not em_val and dig_em:
+                em_val = dig_em
+            if (not sfx_val or sfx_val == "none") and dig_sfx and dig_sfx != "none":
+                sfx_val = dig_sfx
+        if em_val:
+            spool_extra["emotion"] = em_val
+        if sfx_val and sfx_val != "none":
+            spool_extra["sfx_cue"] = sfx_val
         if self._active_beat is not None and mm.mastery_on(self.work):
             bp = self._active_beat
             prev_p_ja = next((t for kk, t in reversed(self.lines) if kk != k), "")
@@ -3087,36 +3153,56 @@ class Show:
         self._round_nori_used = False
         self._round_start_lines = len(self.lines)
         self._active_beat = None
+        self._active_dig = None
 
     def _activate_turn_beat(self, turn_idx: int, k: str, role: str | None, topic: str) -> None:
         self._active_role = role
-        if not role or not mm.mastery_on(self.work):
+        if not role:
             self._active_beat = None
+            self._active_dig = None
             return
-        anchors: list[str] = []
-        last_fumble = ""
-        if role in ("drawer", "watcher") and cp.coop_on(self.work):
-            dg = cp.live_studio_digest(self.work) or {}
-            full_code = dg.get("full_code") or ""
-            if full_code:
-                anchors = mm.extract_code_anchors(full_code, max_items=3)
-            last_fumble = str(dg.get("last_fumble") or "")
-        round_ja = [t for _, t in self.lines[self._round_start_lines:]]
-        prev_p_ja = next((t for kk, t in reversed(self.lines) if kk != k), "")
-        prev_p_en = next((t for kk, t in reversed(self.en_lines) if kk != k and not t.startswith("Post-mortem")), "")
-        self._active_beat = mm.plan_beat(
-            turn_idx,
-            self._round_total_turns,
-            role,
-            speaker_key=k,
-            lines_ja=round_ja,
-            prev_partner_en=prev_p_en,
-            prev_partner_ja=prev_p_ja,
-            topic=topic,
-            code_anchors=anchors,
-            last_fumble=last_fumble,
-            nori_already_used=self._round_nori_used,
-        )
+        if mm.mastery_on(self.work):
+            anchors: list[str] = []
+            last_fumble = ""
+            if role in ("drawer", "watcher") and cp.coop_on(self.work):
+                dg = cp.live_studio_digest(self.work) or {}
+                full_code = dg.get("full_code") or ""
+                if full_code:
+                    anchors = mm.extract_code_anchors(full_code, max_items=3)
+                last_fumble = str(dg.get("last_fumble") or "")
+            round_ja = [t for _, t in self.lines[self._round_start_lines:]]
+            prev_p_ja = next((t for kk, t in reversed(self.lines) if kk != k), "")
+            prev_p_en = next((t for kk, t in reversed(self.en_lines) if kk != k and not t.startswith("Post-mortem")), "")
+            self._active_beat = mm.plan_beat(
+                turn_idx,
+                self._round_total_turns,
+                role,
+                speaker_key=k,
+                lines_ja=round_ja,
+                prev_partner_en=prev_p_en,
+                prev_partner_ja=prev_p_ja,
+                topic=topic,
+                code_anchors=anchors,
+                last_fumble=last_fumble,
+                nori_already_used=self._round_nori_used,
+            )
+        else:
+            self._active_beat = None
+        if self.edgy_on() and rd.repo_dig_on(self.work):
+            bp = self._active_beat
+            self._active_dig = self.repo_dig.plan_turn(
+                round_no=self.round,
+                turn_idx=turn_idx,
+                total_turns=self._round_total_turns,
+                speaker_key=k,
+                role=role,
+                topic=topic,
+                stage=(bp.stage if bp is not None else ""),
+                gap_ms=(bp.gap_ms if bp is not None else -45),
+                firepower_tier=(bp.firepower_tier if bp is not None else 2),
+            )
+        else:
+            self._active_dig = None
 
     def lc_turn(self, i: int, boke: str, tsk: str) -> tuple[str, str]:
         """実況のターン: 描いている側が偶数番、見ている相方が奇数番。PC 専念コーディング中は Mac 単独しゃべくり。"""
@@ -3211,6 +3297,7 @@ class Show:
                 aired_ok = self.air_llm(k, role, topic, extra)
             finally:
                 self._active_beat = None
+                self._active_dig = None
                 self._active_role = None
             if not aired_ok:
                 self.log("line_failed", who=k)
@@ -3458,6 +3545,7 @@ class Show:
                 aired_ok = self.air_llm(k, role, topic, extra)
             finally:
                 self._active_beat = None
+                self._active_dig = None
                 self._active_role = None
             if not aired_ok:
                 self.log("line_failed", who=k)
