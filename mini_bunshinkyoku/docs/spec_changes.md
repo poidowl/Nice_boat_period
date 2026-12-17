@@ -457,6 +457,10 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - files: mini_bunshinkyoku/scripts/live_host_job.py, mini_bunshinkyoku/scripts/live_hosts.py
 - off: live_autodeploy.off, live_runner.off
 
+## 21dec98 2026-12-18 05:21 JST - ぬくみ AKINA: 母音の中心で第2・第3共鳴を持ち上げ、子音と語の刻みを保つ
+- files: mini_bunshinkyoku/src/kuda/akina.cjs, mini_bunshinkyoku/work/tts_live.jsonl
+- off: none named
+
 ## Off switches referenced in code
 
 - air_watch.off: live dir absent; in mini_bunshinkyoku/scripts/air_watch.py
