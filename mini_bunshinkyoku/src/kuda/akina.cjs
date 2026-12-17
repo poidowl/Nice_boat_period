@@ -1222,15 +1222,15 @@ function vowelPitch(count, trace, atlas, question) {
     const [c,v] = atlas.phone(e.r);
     if (!["a","i","u","e","o","N"].includes(v)) continue;
     const center = e.from + e.n;
-    const left = Math.min(e.n, Math.ceil(e.n * (!c || /^(m|n|y|r|w|b|g|z)/.test(c) ? .79 : .43)));
-    const right = Math.min(next.n, Math.ceil(next.n * (next.r === "#" ? .73 : .53)));
+    const left = Math.min(e.n, Math.ceil(e.n * (!c || /^(m|n|y|r|w|b|g|z)/.test(c) ? .9 : .43)));
+    const right = Math.min(next.n, Math.ceil(next.n * (next.r === "#" ? .77 : .58)));
     for (let j = -left; j < right; j++) {
       const t = center + j;
       const edge = Math.min(j+left+.5, right-j-.5);
       strength[t] = Math.max(strength[t], (v === "N" ? .62 : .86) *
           Math.sin(Math.PI/2*Math.min(1,edge/2.5))**2);
     }
-    // Shape each voiced span only once, even across overlapping vowels.
+    // Let the incoming vowel lead in overlapping spans.
     const last = next.r === "#";
     const asking = last && question && i === trace.length-2;
     for (let j = -left; j < right; j++) {
@@ -1238,9 +1238,9 @@ function vowelPitch(count, trace, atlas, question) {
       const x = i-begin + j/Math.max(1,j < 0 ? e.n : next.n);
       const attack = Math.max(0,-j/left);
       const release = Math.max(0,j/right);
-      const arch = 56*Math.exp(-(((x-1.25)/1.45)**2));
+      const arch = 75*Math.exp(-(((x-1.25)/1.45)**2));
       const lift = last ? (asking ? 62 : 26)*release*release : 0;
-      pitch[t] = 326 + arch + 16*Math.sin(1.52*x) - Math.min(24,2.6*x)
+      pitch[t] = 326 + arch + 23*Math.sin(1.52*x) - Math.min(24,2.6*x)
         - (c ? 21 : 8)*attack*attack + lift;
     }
   }
@@ -1292,6 +1292,15 @@ function emit(curve, centres, {
     const atoms = [];
     const hz = voice?.pitch[t], share = voice?.strength[t];
     if (hz && share) {
+      // Keep the vowel contour while shifting the excitation tilt.
+      // Normalize within this row before allocating peaks and residual.
+      let before = 0, after = 0;
+      for (let k = 1; k < z.length; k++) {
+        before += z[k];
+        z[k] *= Math.pow(Math.min(6, Math.max(1, 50*k/hz)), 1.26*share);
+        after += z[k];
+      }
+      if (after > 0) for (let k = 1; k < z.length; k++) z[k] *= before/after;
       // One phase clock for all partials. FS01 stores phase at window centre.
       phaseClock = (phaseClock + tau * .005 * ((lastHz || hz) + hz)) % tau;
       lastHz = hz;
