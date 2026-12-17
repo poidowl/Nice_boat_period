@@ -303,6 +303,9 @@ def validate_request(r):
     rid = r.get("id")
     if rid is not None and not SAFE_NAME.fullmatch(str(rid)):
         return "id must match [A-Za-z0-9_.-]{1,80}"
+    h = r.get("host", "m1")
+    if h not in ("m1", "m6", "galleria"):
+        return "host %r not in ['m1', 'm6', 'galleria']" % (h,)
     return None
 
 
@@ -371,6 +374,13 @@ def handle_requests(st, sha, release, report):
     stuck = []
     for r in reqs:
         rid = "repo:%s" % (r.get("id") if isinstance(r, dict) else "?")
+        if isinstance(r, dict) and r.get("host", "m1") != "m1":
+            # 他ホスト宛て（m6 / galleria / 不正な host）は live_hosts が扱う。ここでは実行しない。
+            h = r.get("host")
+            report["requests"].append({"id": rid, "ok": h in ("m6", "galleria"),
+                                       "result": ("host=%s: M1 が ssh で実行させる（結果は下の「他ホストの実行結果」と hosts/%s/status.json）" % (h, h))
+                                       if h in ("m6", "galleria") else "rejected: host %r not in ['m1', 'm6', 'galleria']" % (h,)})
+            continue
         err = validate_request(r)
         if err:
             report["requests"].append({"id": rid, "ok": False, "result": "rejected: " + err})
@@ -413,6 +423,11 @@ def write_status(st, report):
             if git("rev-parse", "--verify", "--quiet", "refs/remotes/origin/" + STATUS_BR)[0] == 0:
                 git("reset", "--hard", "refs/remotes/origin/" + STATUS_BR, cwd=STATUS_WT)
         md = render_md(st, report, hist)
+        try:
+            import live_hosts
+            md = live_hosts.keep_section(md)
+        except Exception as e:
+            log(event="host_section_keep_error", err=str(e))
         (STATUS_WT / "MACHINE_STATUS.md").write_text(md, encoding="utf-8")
         (STATUS_WT / "status.json").write_text(json.dumps(dict(report, history=hist, current=st.get("current"), previous=st.get("previous")), ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
         git("add", "MACHINE_STATUS.md", "status.json", cwd=STATUS_WT)
@@ -535,6 +550,9 @@ def cycle():
         if err:
             log(event="queue_rejected", item=item, err=err)
             continue
+        if item.get("host", "m1") != "m1":
+            log(event="queue_remote_host_ignored", item=item, note="host m6/galleria requests go through LIVE machine_requests.json")
+            continue
         if item["action"] == "rerun":
             s = (item.get("args") or {}).get("sha") or head
             full = git("rev-parse", "--verify", "--quiet", s + "^{commit}")[1].strip()
@@ -553,6 +571,11 @@ def cycle():
         process(st, sha, why)
         save_state(st)
     save_state(st)
+    try:
+        import live_hosts
+        live_hosts.process(head)
+    except Exception as e:
+        log(event="host_requests_error", err=str(e))
 
 
 def main():
@@ -569,6 +592,17 @@ def main():
                           "status": s, "mcp_requests": st.get("mcp_requests", [])[:5],
                           "log_tail": [json.loads(l) for l in lines if l.strip()],
                           "actions": ACTIONS}, ensure_ascii=False))
+        return
+    if len(sys.argv) > 2 and sys.argv[1] == "--host-test":
+        # 試験用: LIVE を触らず、いまの LIVE 先頭に対して渡した依頼（JSON）を M6 / GALLERIA に流す。結果は通常どおり LIVE_MACHINE へ。
+        import live_hosts
+        obj = json.loads(sys.argv[2])
+        with open(LOCK, "w") as lk:
+            fcntl.flock(lk, fcntl.LOCK_EX)
+            ensure_src()
+            head = fetch()
+            live_hosts.process(head, override=obj)
+        print(json.dumps(live_hosts.load().get("jobs", {}), ensure_ascii=False, indent=1))
         return
     if len(sys.argv) > 2 and sys.argv[1] == "--enqueue":
         try:
