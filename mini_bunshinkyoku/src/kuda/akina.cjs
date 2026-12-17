@@ -1256,7 +1256,7 @@ function vowelPitch(count, trace, atlas, question) {
   for (let t = 1; t < count; t++) {
     if (pitch[t] && pitch[t-1]) pitch[t] += .45*(pitch[t-1]-pitch[t]);
   }
-  // Full station contour. Map the central pitch range to 300..442 Hz.
+  // Let voiced runs lead with pitch and settle as the low register returns.
   // Track progress over connected runs, never through a rest.
   const progress = new Float64Array(count);
   for (let t = 0; t < count;) {
@@ -1265,7 +1265,11 @@ function vowelPitch(count, trace, atlas, question) {
     while (t < count && strength[t]) t++;
     for (let k = start; k < t; k++) {
       progress[k] = (k-start+.5)/(t-start);
-      pitch[k] = Math.min(495, Math.max(220, 300+(pitch[k]-294)*142/89));
+      const enter = Math.max(0, 1-(k-start)/4);
+      const leave = Math.max(0, 1-(t-1-k)/5);
+      const span = Math.min(1, (t-start-1)/7);
+      const tilt = span*(26*enter*enter - 12*leave*leave);
+      pitch[k] = Math.min(495, Math.max(220, 300+(pitch[k]-294)*142/89 + tilt));
     }
   }
   return { strength, pitch, progress, fall };
@@ -1329,7 +1333,10 @@ function emit(curve, centres, {
       const drop = ahead ? Math.max(0, 1-Math.hypot(...ahead)/Math.max(1e-9,Math.hypot(...r))) : 1;
       const u = Math.min(1,Math.max(voice.fall[t]*.36, (voice.progress[t]-.64)/.23, Math.max(0,drop-.34)*1.28));
       const release = u*u*(3-2*u);
-      const low = .12 + .59*release;
+      // Vowel core opens into the upper partials. Restore weight
+      // at the exit without a second attack on each connected mora.
+      const open = Math.min(1,voice.progress[t]*4)*(1-release);
+      const low = .12 + .59*release - .07*open;
       const target = [low, .76-low, .15, .09];
       const edges = [1, Math.ceil(1.5*hz/50), Math.ceil(3.5*hz/50), 70, 201];
       const powers = target.map((_,b) => {
@@ -1343,7 +1350,7 @@ function emit(curve, centres, {
         // Keep vowel contrasts in the score. A fixed power budget for
         // every band erases differences between successive vowels.
         const ratio = sum*target[b]/Math.max(1e-16,powers[b]);
-        const blend = .32 + .55*release;
+        const blend = .32 + .55*release + (b === 0 ? .19*open : 0);
         const gain = Math.pow(Math.max(.02, Math.min(48,ratio)), blend);
         for (let k = edges[b]; k < edges[b+1]; k++) {
           z[k] *= 1 + Math.min(1,share/.40)*(gain-1);
