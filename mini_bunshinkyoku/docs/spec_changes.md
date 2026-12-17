@@ -393,6 +393,10 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - files: mini_bunshinkyoku/scripts/manzai_loop.py, mini_bunshinkyoku/scripts/manzai_mastery.py, mini_bunshinkyoku/scripts/test_manzai_mastery.py, mini_bunshinkyoku/src/kuda/english.rs, mini_bunshinkyoku/src/kuda/synth.rs, mini_bunshinkyoku/src/kuda/talk.rs, mini_bunshinkyoku/src/m1_meter.rs, mini_bunshinkyoku/src/main.rs, mini_bunshinkyoku/src/stage.rs
 - off: duo_fs01.off, house_band.off, manzai_en.off, night_english.off, night_sleep.off, summit.off, talk_mc.off
 
+## eb468f2 2026-12-17 20:09 JST - feat(live-autodeploy): M1 watcher for TTS-LABO LIVE — fetch, low-prio test, atomic promote, GitHub status, LIVE_MACHINE status branch, whitelisted machine_requests, manzai_inject notice
+- files: mini_bunshinkyoku/scripts/live_autodeploy.py
+- off: live_autodeploy.off
+
 ## Off switches referenced in code
 
 - air_watch.off: live dir absent; in mini_bunshinkyoku/scripts/air_watch.py
@@ -417,6 +421,7 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - house_band.off: live dir absent; in mini_bunshinkyoku/scripts/manzai_loop.py, mini_bunshinkyoku/scripts/test_manzai_mastery.py, mini_bunshinkyoku/src/house_band.rs, mini_bunshinkyoku/src/manzai.rs
 - kikaku.off: live dir present (OFF now); in mini_bunshinkyoku/scripts/manzai_selfportrait.py, mini_bunshinkyoku/scripts/test_livecoding.py
 - left_changelog.off: live dir absent; in mini_bunshinkyoku/src/selfportrait.rs
+- live_autodeploy.off: live dir absent; in mini_bunshinkyoku/scripts/live_autodeploy.py
 - m1_clock.off: live dir absent; in mini_bunshinkyoku/src/m1_meter.rs
 - m1_meter.off: live dir absent; in mini_bunshinkyoku/src/m1_meter.rs
 - mac_clear.off: live dir absent; in mini_bunshinkyoku/src/kuda/solo.rs, mini_bunshinkyoku/src/main.rs
