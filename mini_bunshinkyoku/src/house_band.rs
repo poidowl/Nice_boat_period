@@ -62,6 +62,8 @@ pub enum BandCue {
     WalkOn,
     /// Suspense / double-take setup drumroll sting (*"Drrrrr, JAN!"*).
     Drumroll,
+    /// Variety corner sign-off / commercial bumper swing tag (*"Pa-pa-rappa, shubi-dubaa!"*).
+    Outro,
 }
 
 impl BandCue {
@@ -73,6 +75,7 @@ impl BandCue {
             Self::KoBrass => "ko_brass",
             Self::WalkOn => "walk_on",
             Self::Drumroll => "drumroll",
+            Self::Outro => "outro",
         }
     }
 
@@ -84,6 +87,7 @@ impl BandCue {
             "ko_brass" | "brass" | "ko" | "arena" => Some(Self::KoBrass),
             "walk_on" | "walkon" | "swing" | "comment" => Some(Self::WalkOn),
             "drumroll" | "roll" | "suspense" => Some(Self::Drumroll),
+            "outro" | "bumper" | "closing" | "moueewa" => Some(Self::Outro),
             _ => None,
         }
     }
@@ -101,6 +105,15 @@ impl BandCue {
                 || s.contains("ぷわ")
             {
                 return Self::SadTrombone;
+            }
+            if s.contains("パッパラ")
+                || s.contains("ぱっぱら")
+                || s.contains("シュビドゥバー")
+                || s.contains("しゅびどぅばー")
+                || s.contains("ダバダバ")
+                || s.contains("だばだば")
+            {
+                return Self::Outro;
             }
             if s.contains("パッパ")
                 || s.contains("ぱっぱ")
@@ -172,6 +185,11 @@ impl BandCue {
                 "どぅるるるる、じゃんっ！",
                 "[House Band] Drrrrr, JAN!",
             ),
+            Self::Outro => (
+                "♪ パッパラッパ、シュビドゥバー！",
+                "ぱっぱらっぱ、しゅびどぅばー！",
+                "[House Band] Pa-pa-rappa, shubi-dubaa!",
+            ),
         }
     }
 
@@ -190,6 +208,8 @@ impl BandCue {
             Self::WalkOn => &[261.63, 329.63, 392.00, 440.00, 440.00, 523.25, 587.33, 523.25],
             // D3 -> Eb3 -> E3 -> F3 -> F#3 -> D4 chromatic drumroll tension into brass hit
             Self::Drumroll => &[146.83, 155.56, 164.81, 174.61, 185.00, 293.66, 293.66, 293.66],
+            // G4 - A4 - C5 - G4 -> E4 - F4 - G4 - C5 Tonight-Show sign-off swing tag
+            Self::Outro => &[392.00, 440.00, 523.25, 392.00, 329.63, 349.23, 392.00, 523.25],
         }
     }
 
@@ -299,6 +319,15 @@ pub fn configure_kuda_options(
             opts.scoop = Some(0.80);
             opts.flute_vib = Some(0.14);
         }
+        BandCue::Outro => {
+            opts.uta_portamento_sec = 0.020;
+            opts.rate = Some(0.84);
+            opts.pau_s = 0.07;
+            opts.smile = Some(0.80);
+            opts.rd_base = Some(1.16);
+            opts.scoop = Some(0.92);
+            opts.flute_vib = Some(0.26);
+        }
     }
     cue
 }
@@ -328,7 +357,7 @@ mod tests {
     }
 
     #[test]
-    fn all_six_band_cues_synthesize_pitched_kuda_tts_with_lip_sync() {
+    fn all_band_cues_synthesize_pitched_kuda_tts_with_lip_sync() {
         let all = [
             BandCue::Rimshot,
             BandCue::SadTrombone,
@@ -336,6 +365,7 @@ mod tests {
             BandCue::KoBrass,
             BandCue::WalkOn,
             BandCue::Drumroll,
+            BandCue::Outro,
         ];
         let mut sad_pcm = Vec::new();
         let mut fanfare_pcm = Vec::new();

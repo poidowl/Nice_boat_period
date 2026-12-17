@@ -600,6 +600,10 @@ pub struct StageWorld {
     /// Frames left for the language-leak motif between the two (Chinese panda / Korean tiger); 0 = hidden.
     panda_frames: u32,
     panda_motif: crate::panda::LangMotif,
+    /// Vintage TV studio hanging lit cue sign & chasing golden desk footlights (`studio_sign.off` / `STUDIO_SIGN=0`).
+    studio_sign_on: bool,
+    #[cfg(test)]
+    studio_sign_pinned: bool,
 }
 
 /// Kill switch file for the Rust ぬくみ experiment, checked once a second (`<work>/rust_nukumi.off`).
@@ -619,6 +623,26 @@ fn rust_nukumi_env_allows() -> bool {
         Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"),
         Err(_) => true,
     }
+}
+
+/// Kill switch file for the Vintage TV Studio Lit Cue Sign (`<work>/studio_sign.off`).
+static STUDIO_SIGN_OFF_FILE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+pub fn set_studio_sign_off_file(path: PathBuf) {
+    let _ = STUDIO_SIGN_OFF_FILE.set(path);
+}
+
+/// Pure env predicate for `STUDIO_SIGN` (`0` / `off` / `false` / `no` disables).
+pub fn studio_sign_env_value_allows(val: Option<&str>) -> bool {
+    match val {
+        Some(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"),
+        None => true,
+    }
+}
+
+fn studio_sign_on_now() -> bool {
+    let file_off = STUDIO_SIGN_OFF_FILE.get().is_some_and(|p| p.exists());
+    !file_off && studio_sign_env_value_allows(std::env::var("STUDIO_SIGN").ok().as_deref())
 }
 
 fn nukumi_mood_for(state: AirState, mood: ActingMood) -> rust_nukumi::NukumiMood {
@@ -691,6 +715,9 @@ impl StageWorld {
             layout_pinned: true,
             panda_frames: 0,
             panda_motif: crate::panda::LangMotif::China,
+            studio_sign_on: studio_sign_on_now(),
+            #[cfg(test)]
+            studio_sign_pinned: false,
         }
     }
 
@@ -698,6 +725,12 @@ impl StageWorld {
     pub(crate) fn set_avatar_on_for_test(&mut self, on: bool) {
         self.avatar_on = on;
         self.avatar_pinned = true;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_studio_sign_on_for_test(&mut self, on: bool) {
+        self.studio_sign_on = on;
+        self.studio_sign_pinned = true;
     }
 
     #[cfg(test)]
@@ -821,6 +854,13 @@ impl StageWorld {
             let layout_pinned = false;
             if !layout_pinned {
                 self.layout_on = crate::layout::switch_on_now();
+            }
+            #[cfg(test)]
+            let sign_pinned = self.studio_sign_pinned;
+            #[cfg(not(test))]
+            let sign_pinned = false;
+            if !sign_pinned {
+                self.studio_sign_on = studio_sign_on_now();
             }
         }
         for cmd in crate::avatar::drain() {
@@ -1052,12 +1092,40 @@ impl StageWorld {
             col0,
         );
 
+        let sign_state = StudioSignState::resolve(
+            state,
+            cue.mood,
+            is_nukumi || is_robo,
+            is_guest,
+            self.guest_presence,
+            &self.guest_name,
+            &self.guest_gene_spec,
+        );
+        if self.studio_sign_on {
+            draw_studio_cue_sign(
+                buf,
+                view_x(GUEST_MARK_X, self.camera_x) + dx,
+                92,
+                sign_state,
+                frame_idx,
+            );
+        }
+
         // Studio desk
         fill_rect(buf, col0, 470, WIDTH as i32 - col0, 250, [20, 24, 38], 228);
         let desk_line = desk_line_for(cue.theme);
         fill_rect(buf, 160 + pan + dx, 468, 960, 4, desk_line, 255);
         for mark in 0..9 {
             fill_rect(buf, 220 + pan + dx + mark * 100, 472, 2, 16, desk_line, 160);
+        }
+        if self.studio_sign_on {
+            draw_desk_footlights(
+                buf,
+                view_x(GUEST_MARK_X, self.camera_x) + dx,
+                466,
+                sign_state,
+                frame_idx,
+            );
         }
 
          // 2. Render ぬくみ on her mark. The camera, not the actor, does the moving.
@@ -2527,7 +2595,7 @@ fn draw_house_band_actor(
     frame_idx: u64,
 ) {
     let is_sad = cue_tag == "sad_trombone" || mood == ActingMood::SleepySink;
-    let is_rimshot = cue_tag == "rimshot" || cue_tag == "drumroll";
+    let is_rimshot = matches!(cue_tag, "rimshot" | "drumroll" | "outro");
     let groove_bob = if active {
         let spd = if is_sad { 0.14 } else { 0.34 };
         let amp = if is_sad { 4.0 } else { 7.0 };
@@ -2946,8 +3014,159 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
         '%' => [0b11001, 0b11010, 0b00010, 0b00100, 0b01000, 0b01011, 0b10011],
         '-' => [0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000],
         '.' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b01100, 0b01100],
+        '!' => [0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00000, 0b00100],
         '_' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b11111],
         _ => [0; 7],
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StudioSignState {
+    OnAirStandby,
+    Showtime,
+    Laugh,
+    Applause,
+    Drumroll,
+    SadOoh,
+    BeepHazard,
+}
+
+impl StudioSignState {
+    fn resolve(
+        state: AirState,
+        mood: ActingMood,
+        duo_speaking: bool,
+        guest_speaking: bool,
+        guest_presence: f32,
+        guest_name: &str,
+        guest_gene_spec: &str,
+    ) -> Self {
+        if state == AirState::Beep {
+            return Self::BeepHazard;
+        }
+        let band_visible = guest_presence > 0.12 && crate::house_band::is_house_band(guest_name);
+        if band_visible {
+            return match guest_gene_spec {
+                "sad_trombone" => Self::SadOoh,
+                "drumroll" => Self::Drumroll,
+                "rimshot" => Self::Laugh,
+                "fanfare" | "ko_brass" | "walk_on" | "outro" => {
+                    if guest_speaking {
+                        Self::Showtime
+                    } else {
+                        Self::Applause
+                    }
+                }
+                _ => Self::Showtime,
+            };
+        }
+        if duo_speaking && mood == ActingMood::HypeJump {
+            return Self::Laugh;
+        }
+        Self::OnAirStandby
+    }
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::OnAirStandby => "ON AIR",
+            Self::Showtime => "SHOWTIME",
+            Self::Laugh => "LAUGH!",
+            Self::Applause => "APPLAUSE",
+            Self::Drumroll => "DRUMROLL",
+            Self::SadOoh => "OOH...",
+            Self::BeepHazard => "BEEP!",
+        }
+    }
+
+    /// Palette chosen for classic 1960s/70s studio warmth while staying strictly disjoint from
+    /// test skin (`r>220,g>160,b>140`), cyan (`r<90,g>160,b>180`), and panda-fur (`min>243`) bands.
+    const fn palette(self) -> ([u8; 3], [u8; 3], bool) {
+        match self {
+            Self::OnAirStandby => ([196, 58, 72], [148, 98, 24], false),
+            Self::Showtime => ([250, 196, 36], [250, 196, 36], true),
+            Self::Laugh => ([244, 68, 92], [250, 196, 36], true),
+            Self::Applause => ([52, 211, 120], [250, 196, 36], true),
+            Self::Drumroll => ([245, 158, 11], [245, 158, 11], true),
+            Self::SadOoh => ([148, 130, 236], [116, 102, 188], false),
+            Self::BeepHazard => ([251, 180, 20], [244, 68, 52], true),
+        }
+    }
+}
+
+fn draw_studio_cue_sign(
+    buf: &mut [u8],
+    cx: i32,
+    top_y: i32,
+    sign: StudioSignState,
+    frame_idx: u64,
+) {
+    let (txt_col, bulb_col, excited) = sign.palette();
+    let box_w = 152;
+    let box_h = 34;
+    let x0 = cx - box_w / 2;
+    // Overhead studio rigging rods
+    fill_rect(buf, cx - 54, (top_y - 36).max(52), 2, 36, [64, 72, 92], 210);
+    fill_rect(buf, cx + 52, (top_y - 36).max(52), 2, 36, [64, 72, 92], 210);
+    // Vintage marquee housing + brass rim
+    fill_rect(buf, x0 - 2, top_y - 2, box_w + 4, box_h + 4, [78, 86, 108], 235);
+    fill_rect(buf, x0, top_y, box_w, box_h, [18, 22, 36], 245);
+
+    // Chasing marquee bulbs along top & bottom edges
+    let phase = if excited {
+        ((frame_idx / 3) % 3) as i32
+    } else {
+        ((frame_idx / 15) % 4) as i32
+    };
+    for idx in 0..9 {
+        let bx = x0 + 12 + idx * 16;
+        let lit = if excited {
+            (idx + phase) % 2 == 0
+        } else {
+            (idx + phase) % 4 == 0
+        };
+        let (col, alpha) = if lit {
+            (bulb_col, 245)
+        } else {
+            ([56, 52, 44], 180)
+        };
+        fill_rect(buf, bx, top_y + 3, 3, 3, col, alpha);
+        fill_rect(buf, bx, top_y + box_h - 6, 3, 3, col, alpha);
+    }
+
+    let label = sign.label();
+    let char_px = 12; // scale=2 -> 5*2 + 2px spacing
+    let text_w = (label.len() as i32) * char_px - 2;
+    let tx = cx - text_w / 2;
+    let blink_on = !excited || ((frame_idx / 6) % 5 != 4);
+    let effective_txt = if blink_on {
+        txt_col
+    } else {
+        [txt_col[0] / 2, txt_col[1] / 2, txt_col[2] / 2]
+    };
+    draw_ascii(buf, tx, top_y + 10, 2, label, effective_txt);
+}
+
+fn draw_desk_footlights(
+    buf: &mut [u8],
+    cx: i32,
+    desk_y: i32,
+    sign: StudioSignState,
+    frame_idx: u64,
+) {
+    let (_txt_col, bulb_col, excited) = sign.palette();
+    let phase = ((frame_idx / if excited { 2 } else { 12 }) % 3) as i32;
+    for idx in -5..=5 {
+        let lx = cx + idx * 32;
+        let lit = if excited {
+            ((idx + 9 + phase) % 2) == 0
+        } else {
+            ((idx + 9 + phase) % 3) == 0
+        };
+        if lit {
+            fill_circle(buf, lx, desk_y, 3, bulb_col, if excited { 235 } else { 155 });
+        } else {
+            fill_circle(buf, lx, desk_y, 2, [58, 52, 42], 140);
+        }
     }
 }
 
@@ -5830,5 +6049,44 @@ mod layout_p1206_tests {
             );
         }
         assert_ne!(buf_band, buf_gen, "バンマス must render dedicated bandmaster avatar, not generic guest");
+    }
+
+    #[test]
+    fn studio_cue_sign_lights_up_on_band_cues_and_obeys_kill_switch() {
+        assert!(studio_sign_env_value_allows(None));
+        assert!(studio_sign_env_value_allows(Some("1")));
+        assert!(!studio_sign_env_value_allows(Some("0")));
+        assert!(!studio_sign_env_value_allows(Some("off")));
+
+        assert_eq!(
+            StudioSignState::resolve(AirState::Live, ActingMood::Calm, false, false, 0.0, "", ""),
+            StudioSignState::OnAirStandby,
+        );
+        assert_eq!(
+            StudioSignState::resolve(AirState::Live, ActingMood::HypeJump, false, true, 0.9, "バンマス", "outro"),
+            StudioSignState::Showtime,
+        );
+        assert_eq!(
+            StudioSignState::resolve(AirState::Live, ActingMood::Calm, false, false, 0.8, "バンマス", "outro"),
+            StudioSignState::Applause,
+        );
+        assert_eq!(
+            StudioSignState::resolve(AirState::Live, ActingMood::SleepySink, false, true, 0.9, "バンマス", "sad_trombone"),
+            StudioSignState::SadOoh,
+        );
+
+        let mut world_on = StageWorld::new();
+        world_on.set_studio_sign_on_for_test(true);
+        let mut world_off = StageWorld::new();
+        world_off.set_studio_sign_on_for_test(false);
+        let mut buf_on = vec![0u8; FRAME_BYTES];
+        let mut buf_off = vec![0u8; FRAME_BYTES];
+        let cue = SceneCue::infer("バンマス", "♪ パッパラッパ、シュビドゥバー！", AirState::Live, "kotatsu");
+        assert_eq!(cue.gene_spec, "outro");
+        for f in 0..12u64 {
+            world_on.step_and_render(&mut buf_on, AirState::Live, f, "バンマス", 0.6, &cue, None, crate::house_band::HOUSE_BAND_BRAIN);
+            world_off.step_and_render(&mut buf_off, AirState::Live, f, "バンマス", 0.6, &cue, None, crate::house_band::HOUSE_BAND_BRAIN);
+        }
+        assert_ne!(buf_on, buf_off, "studio cue sign & footlights must visibly light the set and turn off cleanly");
     }
 }

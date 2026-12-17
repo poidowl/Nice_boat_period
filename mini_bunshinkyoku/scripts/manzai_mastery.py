@@ -1628,6 +1628,7 @@ VALID_BAND_CUES = frozenset({
     "ko_brass",
     "walk_on",
     "drumroll",
+    "outro",
 })
 
 _BAND_STING_VARIANTS: dict[str, tuple[tuple[str, str, int, str], ...]] = {
@@ -1654,6 +1655,10 @@ _BAND_STING_VARIANTS: dict[str, tuple[tuple[str, str, int, str], ...]] = {
     "drumroll": (
         ("♪ ドゥルルルル、ジャンッ！｜どぅるるるる、じゃんっ！", "[House Band] Drrrrr, JAN!", -25, "shocked"),
     ),
+    "outro": (
+        ("♪ パッパラッパ、シュビドゥバー！｜ぱっぱらっぱ、しゅびどぅばー！", "[House Band] Pa-pa-rappa, shubi-dubaa!", -30, "happy"),
+        ("♪ ダバダバッ、ジャァァン！｜だばだばっ、じゃぁーん！", "[House Band] Da-ba-dabap, JAAAN!", -30, "happy"),
+    ),
 }
 
 
@@ -1673,6 +1678,41 @@ def make_house_band_sting(cue: str, variant_seed: int = 0) -> HouseBandSting:
     return HouseBandSting(cue=key, text=text, en=en, gap_ms=gap_ms, emotion=emotion)
 
 
+_FUMBLE_FREEZE_DIGS = frozenset({
+    "entertainer_fumble_freeze",
+    "entertainer_fumble_pulse_freeze",
+})
+_SAD_TROMBONE_DIGS = frozenset({
+    "entertainer_fumble_slap",
+    "entertainer_fumble_pulse_slap",
+    "entertainer_fumble_curtain_ochi",
+    "entertainer_fumble_tada",
+})
+_FANFARE_DIGS = frozenset({
+    "entertainer_unveil_finale",
+    "entertainer_completion_ovation",
+    "entertainer_completion_fanfare",
+    "entertainer_completion_curtain_ochi",
+})
+_KO_BRASS_DIGS = frozenset({
+    "entertainer_arena_climax_roar",
+    "entertainer_arena_belt_ochi",
+})
+_WALK_ON_DIGS = frozenset({
+    "entertainer_comment_pulse_laugh",
+    "entertainer_comment_curtain_ochi",
+    "entertainer_debayashi_walkon",
+    "entertainer_crowd_showtime",
+    "entertainer_encore_ochi",
+})
+_DRUMROLL_DIGS = frozenset({
+    "entertainer_drumroll_unveil",
+})
+_BAND_DRUMROLL_SETUP_HEAD = re.compile(
+    r"^(?:えっ?[、？?…\s]*(?:ちょっと)?|ん[？?…]|いや(?:ちょっと)?待(?:て|って)|ちょっと待(?:て|って)|はあ[？?]|まさか[、…\s])"
+)
+
+
 def plan_house_band_sting(
     *,
     turn_idx: int,
@@ -1686,8 +1726,9 @@ def plan_house_band_sting(
 ) -> HouseBandSting | None:
     """Classic American late-night show house band director.
 
-    Fires at most 2 stings per round (never on consecutive turns) so every brass hit
-    or rimshot lands as a genuine showbiz punch rather than background noise.
+    Fires at most 2 stings per round (never on consecutive turns) across both `topic`
+    (`boke`/`tsukkomi`) and `livecoding` (`drawer`/`watcher`) broadcasts so every brass hit,
+    rimshot, or variety corner sign-off lands reliably on live air.
     """
     if stings_used_in_round >= 2 or (turn_idx - last_sting_turn) <= 1:
         return None
@@ -1695,20 +1736,44 @@ def plan_house_band_sting(
     if not clean or "■" in clean:
         return None
 
-    # 1. Special live stage events take top showbiz priority
-    if dig_kind in ("entertainer_fumble_freeze", "entertainer_fumble_slap"):
-        if dig_kind == "entertainer_fumble_slap":
-            return make_house_band_sting("sad_trombone", variant_seed)
+    # 1. Special live stage sync events take top showbiz priority
+    if dig_kind in _FUMBLE_FREEZE_DIGS:
         return None
-    if dig_kind == "entertainer_unveil_finale":
+    if dig_kind in _SAD_TROMBONE_DIGS:
+        return make_house_band_sting("sad_trombone", variant_seed)
+    if dig_kind in _FANFARE_DIGS:
         return make_house_band_sting("fanfare", variant_seed)
-    if dig_kind == "entertainer_arena_climax_roar":
+    if dig_kind in _KO_BRASS_DIGS:
         return make_house_band_sting("ko_brass", variant_seed)
-    if dig_kind == "entertainer_comment_pulse_laugh":
+    if dig_kind in _WALK_ON_DIGS:
         return make_house_band_sting("walk_on", variant_seed)
+    if dig_kind in _DRUMROLL_DIGS:
+        return make_house_band_sting("drumroll", variant_seed)
 
-    # 2. Classic punchline rimshot right after a climax Tsukkomi retort (yamaba_ma / ochi)
-    if role == "tsukkomi" and beat_stage in ("yamaba_ma", "ochi") and stings_used_in_round == 0:
+    raw_role = (role or "").strip().lower()
+    is_tsukkomi_turn = raw_role in ("tsukkomi", "ツッコミ") or (
+        raw_role == "watcher" and (turn_idx % 2 == 1)
+    )
+
+    # 2. Mid-round double-take suspense drumroll setup ("えっちょっと待って…" etc.)
+    if (
+        stings_used_in_round == 0
+        and beat_stage in ("rikutsu_boso", "tendon_accel")
+        and (_DOUBLE_TAKE_HEAD.match(clean) or _BAND_DRUMROLL_SETUP_HEAD.match(clean))
+        and not clean.endswith(("！", "!"))
+    ):
+        return make_house_band_sting("drumroll", variant_seed)
+
+    # 3. Climax punchline rimshot right after yamaba_ma Tsukkomi/Watcher retort
+    if is_tsukkomi_turn and beat_stage == "yamaba_ma" and stings_used_in_round == 0:
+        return make_house_band_sting("rimshot", variant_seed)
+
+    # 4. Round-closing Tonight-Show corner sign-off ("もうええわ" / ochi_callback)
+    if beat_stage in ("ochi_callback", "ochi") and (
+        is_tsukkomi_turn or "もうええわ" in clean or "ありがとうございました" in clean
+    ):
+        if "もうええわ" in clean or "ありがとうございました" in clean or stings_used_in_round >= 1:
+            return make_house_band_sting("outro", variant_seed)
         return make_house_band_sting("rimshot", variant_seed)
 
     return None

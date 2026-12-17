@@ -1,11 +1,2 @@
-{"kind":"CODE","file":"manzai_mc","title":"司会のラウンド結果を一項目ずつ","detail":"PCとMacの初動と速度を別々に読む","en":"Give each round metric its own MC line","code":"mc.round_wrap_lines(n, stats)","result":"各字幕に話者名と計測値を表示"}
-{"kind":"CODE","file":"talk","title":"司会の声　Sweet 09に復帰","detail":"響きの上書きと時点間引きを解除","en":"Restore Sweet 09 with full Japanese vowel transitions","code":"sweet09::apply(&mut rows, sc, x);","result":"司会自身の母音と語尾をそのまま再生"}
-{"kind":"CODE","file":"talk","title":"司会の声　響きの動きを移植","detail":"有声区間に合わせて８通りから選択","en":"Transfer 16 ordered snapshots of 28-band resonance","code":"mc_motion(&mut rows);","result":"音程は司会のまま、響きと強弱が動く"}
-{"kind":"CODE","file":"talk","title":"司会の声　時点間引き60","detail":"136行から60行を等間隔で選ぶ","en":"Keep 60 of every 136 MC voice frames","code":"thin_mc(&mut rows);","result":"最寄りの行で埋めて、台詞の長さを維持"}
-{"kind":"CODE","file":"talk","title":"司会の息 Sweet 13.1","detail":"弾む声はそのまま、母音の中のサーッを抑える","en":"Soften the air inside voiced vowels","code":"sweet10::vowel_air(&mut rows, sc);","result":"音程と響きは維持。子音には触れず"}
-{"kind":"CODE","file":"talk","title":"司会の笑顔 Sweet 13","detail":"09の声で、弾む呼びかけとやわらかな語尾","en":"Let pitch lead and a smile follow","code":".map(|e| sweet13::Cue {","result":"声が弾んだあと、母音の響きが明るくなる"}
-{"kind":"CODE","file":"talk","title":"司会の響き Sweet 12.1","detail":"タやカのあとの高い響きだけを調整","en":"Keep the upper vowel onset after T and K","code":"sweet12::apply(&mut rows, sc);","result":"母音はそのまま、高域の丸めを20ms待つ"}
-{"kind":"CODE","file":"talk","title":"司会の声に Sweet 12","detail":"あおの丸み、いえの明るさを母音ごとに","en":"Shape vowels for a smiling voice","code":"sweet12::apply(&mut rows, sc);","result":"高さを保ち、弱くなった語尾を支える"}
-{"kind":"CODE","file":"talk","title":"司会の声に Sweet 11","detail":"あーの甘い響きを会話へ。語尾のねを軽く","en":"Carry a gentle vowel into conversation","code":"sweet11::apply(&mut rows, sc);","result":"次の言葉につなぐ声と呼びかけを分ける"}
-{"kind":"CODE","file":"talk","title":"司会の声に Sweet 10","detail":"最初の母音をそっと支え、響きをつなぐ","en":"Carry a soft tone across syllables","code":"sweet10::apply(&mut rows, sc);","result":"声の中心を保って抑揚を少し広げる"}
-{"kind":"CODE","file":"talk","title":"司会の声に Sweet 09","detail":"自分の発音を聴いて、響きと息を調整","en":"Shape the MC voice from its own guide","code":"sweet09::apply(&mut rows, sc, x);","result":"抑揚と発音の間隔を維持"}
+{"kind":"CODE","file":"akina","title":"ぬくみの声　母音の聞き分け","detail":"母音ごとの響きの違いを残す","en":"Preserve the shape of each vowel","code":"const blend = .32 + .55*release;","result":"音の抜け際で補正を強める"}
+{"kind":"CODE","file":"akina","title":"ぬくみの声　響きの移り変わり","detail":"20ミリ秒先の強さから変化を予測","en":"Read the next 20 ms of the speech score","code":"const ahead = curve[t+2];","result":"音程と話す間隔の指定は維持"}
