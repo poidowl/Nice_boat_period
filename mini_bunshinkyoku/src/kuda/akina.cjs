@@ -1511,8 +1511,42 @@ function carry(koe2, curve, trace2, a, opt) {
 }
 
 // ../AKINA/clear15/checkrepo/concepts/akina/v12/engine/gestures.mjs
+// Nukumi: brighten the nucleus, release into the next consonant.
+// Warp in Hz on AKINA's nonuniform grid, before writing the FS01 atoms.
+// Do not move closures, pauses or the mora clock.
+function smileGesture(curve, trace, atlas, scale) {
+  const hz = atlas.centres;
+  for (let i = 0; i < trace.length; ++i) {
+    const e = trace[i], next = trace[i+1];
+    if (!next || e.r === "#" || e.weak || next.l !== e.r) continue;
+    const vowel = atlas.phone(e.r)[1];
+    if (!"aiueo".includes(vowel)) continue;
+    const focus = e.from + e.n;
+    const left = Math.min(6, Math.floor(e.n/2));
+    const right = Math.min(5, Math.floor(next.n/2));
+    if (!left || !right) continue;
+    const amount = scale * ("ou".includes(vowel) ? 0.55 : 1) * (next.r === "#" ? 1.16 : 1);
+    for (let j = -left; j < right; j++) {
+      const phase = (j+0.5)/(j < 0 ? left : right);
+      const w = 0.5 + 0.5*Math.cos(Math.PI*phase);
+      const row = curve[focus+j], norm = Math.hypot(...row);
+      if (norm < 1e-6) continue;
+      let k = 0;
+      const out = hz.map((f,b) => {
+        if (f < 400 || f >= 5500) return row[b];
+        const move = Math.min(1,(f-400)/1000,(5500-f)/2200);
+        const x = f/(1+amount*w*move);
+        while (k+1 < b && hz[k+1] < x) k++;
+        return row[k]+(row[k+1]-row[k])*(x-hz[k])/(hz[k+1]-hz[k]);
+      });
+      const gain = norm/Math.max(1e-10,Math.hypot(...out));
+      curve[focus+j] = out.map(x=>x*gain);
+    }
+  }
+}
 function compile(src, atlas, params = {}) {
   const { curve, trace: trace2, localRows } = motion(src, atlas, params);
+  smileGesture(curve, trace2, atlas, 0.105);
   if (curve.length < 2 || curve.length > 15e3)
     throw new Error("\u5168\u9577\u304C\u7BC4\u56F2\u5916\u3067\u3059");
   const phaseReset = [];
