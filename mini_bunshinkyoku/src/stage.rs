@@ -1180,6 +1180,19 @@ impl StageWorld {
             if sign_state == StudioSignState::Harisen {
                 draw_giant_harisen_smack(buf, stage_cx, band_x0, band_x1, frame_idx);
             }
+            if matches!(sign_state, StudioSignState::Harisen | StudioSignState::Zukkoke) {
+                draw_arcade_counter_flash(buf, band_x0, band_x1, frame_idx);
+            }
+            if matches!(
+                sign_state,
+                StudioSignState::BestTen
+                    | StudioSignState::Jackpot
+                    | StudioSignState::Kusudama
+                    | StudioSignState::CurtainUp
+                    | StudioSignState::Showtime
+            ) {
+                draw_arcade_challenger_banner(buf, stage_cx, band_x0, band_x1, frame_idx);
+            }
             if sign_state == StudioSignState::BonMawari {
                 draw_bon_mawari_turntable(buf, band_x0, band_x1, 465, frame_idx);
             }
@@ -3819,8 +3832,10 @@ fn draw_background_main_shows(
     let win_h = 104;
     let wx = (stage_cx - win_w / 2).clamp(band_x0 + 18, band_x1 - win_w - 18);
     let wy = 148;
-    let show_idx = ((frame_idx / 180) % 5) as usize;
-    const SHOW_NAMES: [&str; 5] = ["NEWS", "COOK", "QUIZ", "SUMO", "WEATHER"];
+    let show_idx = ((frame_idx / 180) % 7) as usize;
+    const SHOW_NAMES: [&str; 7] = [
+        "NEWS", "COOK", "QUIZ", "SUMO", "WEATHER", "ARCADE", "VERSUS",
+    ];
     let title = format!("MAIN: {}", SHOW_NAMES[show_idx]);
 
     // Metallic studio-window bezel + dark recessed interior
@@ -3920,7 +3935,7 @@ fn draw_background_main_shows(
             // Gyoji fan accent
             fill_circle(buf, ix + iw / 2, iy + 52, 5, [206, 168, 42], 235);
         }
-        _ => {
+        4 => {
             // WEATHER: deep sky board, emerald stylized island, drifting clouds, sun & rain bars
             fill_rect(buf, ix, iy, iw, ih, [22, 52, 78], 220);
             fill_rect(buf, ix + 84, iy + 22, 34, 48, [56, 148, 88], 220);
@@ -3939,6 +3954,66 @@ fn draw_background_main_shows(
             // Presenter silhouette on right
             fill_circle(buf, ix + iw - 30, iy + 36, 7, [26, 30, 42], 235);
             fill_rect(buf, ix + iw - 40, iy + 43, 20, 34, [26, 30, 42], 235);
+        }
+        5 => {
+            // ARCADE: 90s Esaka game-center row of glowing CRT cabinets & hunched player silhouettes
+            fill_rect(buf, ix, iy, iw, ih, [20, 16, 38], 230);
+            const CRT_GLOW: [[u8; 3]; 3] = [
+                [56, 204, 152],
+                [214, 72, 138],
+                [82, 154, 232],
+            ];
+            for cab in 0..3i32 {
+                let cx = ix + 18 + cab * 68;
+                // Cabinet shell + glowing marquee header
+                fill_rect(buf, cx, iy + 10, 44, 62, [42, 46, 68], 240);
+                let mc = CRT_GLOW[((cab + (t / 12)) as usize) % 3];
+                fill_rect(buf, cx + 3, iy + 13, 38, 9, mc, 230);
+                // CRT screen with flickering scanline pulse
+                let flick = if ((t / 4 + cab) % 2) == 0 { 225 } else { 170 };
+                fill_rect(buf, cx + 5, iy + 26, 34, 24, mc, flick);
+                fill_rect(buf, cx + 7, iy + 36, 30, 2, [212, 214, 224], 150);
+                // Coin door indicator
+                fill_rect(buf, cx + 18, iy + 56, 8, 8, [196, 46, 56], 235);
+                // Player silhouette leaning over stick
+                fill_circle(buf, cx + 22, iy + 52, 6, [18, 18, 28], 240);
+                fill_rect(buf, cx + 12, iy + 58, 20, 20, [18, 18, 28], 240);
+            }
+        }
+        _ => {
+            // VERSUS: flat-shaded retro 3D fighting ring (VF2/SNK energy) with dual life bars & timer
+            fill_rect(buf, ix, iy, iw, ih, [26, 34, 68], 225);
+            // Perspective checkered ring floor
+            fill_rect(buf, ix, iy + 52, iw, ih - 52, [118, 98, 72], 235);
+            for sq in 0..7i32 {
+                let c = if (sq + (t / 8)) % 2 == 0 { [164, 140, 104] } else { [88, 72, 54] };
+                fill_rect(buf, ix + sq * 32, iy + 54, 30, 26, c, 215);
+            }
+            // Dual arcade life bars + flashing center timer
+            let hp_l = (66 - ((t / 3) % 28)).max(18);
+            let hp_r = (66 - ((t / 5) % 24)).max(22);
+            fill_rect(buf, ix + 14, iy + 6, 70, 7, [48, 24, 32], 235);
+            fill_rect(buf, ix + 16 + (66 - hp_l), iy + 7, hp_l, 5, [214, 178, 36], 245);
+            fill_rect(buf, ix + iw - 84, iy + 6, 70, 7, [48, 24, 32], 235);
+            fill_rect(buf, ix + iw - 82, iy + 7, hp_r, 5, [56, 206, 136], 245);
+            draw_ascii(buf, ix + iw / 2 - 6, iy + 5, 1, "99", [214, 198, 128]);
+            // Blocky lunging fighters facing off
+            let clash = (((frame_idx as f32 * 0.22).sin() * 10.0) as i32).abs();
+            let lx = ix + iw / 2 - 34 + clash;
+            let rx = ix + iw / 2 + 34 - clash;
+            // Left fighter (blue gi silhouette)
+            fill_circle(buf, lx, iy + 32, 6, [34, 42, 68], 240);
+            fill_rect(buf, lx - 7, iy + 38, 14, 22, [48, 92, 186], 240);
+            fill_rect(buf, lx + 6, iy + 40, 12, 4, [206, 198, 168], 235);
+            // Right fighter (crimson silhouette)
+            fill_circle(buf, rx, iy + 32, 6, [54, 24, 32], 240);
+            fill_rect(buf, rx - 7, iy + 38, 14, 22, [196, 48, 62], 240);
+            fill_rect(buf, rx - 18, iy + 40, 12, 4, [206, 198, 168], 235);
+            // Hitspark flash when fighters meet
+            if clash >= 7 {
+                fill_circle(buf, ix + iw / 2, iy + 42, 7, [218, 194, 62], 225);
+                fill_circle(buf, ix + iw / 2, iy + 42, 3, [218, 220, 226], 245);
+            }
         }
     }
 
@@ -3960,6 +4035,15 @@ fn draw_background_main_shows(
     draw_ascii(buf, wx + 18, wy + 4, 1, &title, [212, 214, 224]);
     // Thin subtle vertical glass mullion dividing the control booth window
     fill_rect(buf, wx + win_w / 2, wy + 16, 2, win_h - 16, [44, 50, 66], 165);
+    // 1995 arcade attract-mode bezel footer (`1P`, `2P`, blinking `PUSH START` / `CREDIT 02`)
+    let ay = wy + win_h + 4;
+    if ay + 12 < 464 {
+        fill_rect(buf, wx, ay, win_w, 12, [18, 22, 36], 225);
+        draw_ascii(buf, wx + 8, ay + 2, 1, "1P", [82, 158, 232]);
+        draw_ascii(buf, wx + win_w - 22, ay + 2, 1, "2P", [214, 72, 98]);
+        let prompt = if (frame_idx / 16) % 2 == 0 { "PUSH START" } else { "CREDIT 02" };
+        draw_ascii(buf, wx + win_w / 2 - 30, ay + 2, 1, prompt, [214, 186, 48]);
+    }
 }
 
 /// Wooden Yose `前座` (opening-act) flip-card stand at the left stage corner + impatient
@@ -3997,6 +4081,36 @@ fn draw_zenza_mekuri_and_maki_cue(
             draw_ascii(buf, cx + 6, cy + 8, 1, label, [34, 30, 42]);
         }
     }
+}
+
+/// Classic 90s fighting-game `COUNTER!` flash badge on slapstick Harisen & Kanedarai impacts.
+fn draw_arcade_counter_flash(buf: &mut [u8], band_x0: i32, band_x1: i32, frame_idx: u64) {
+    let blink = (frame_idx / 3) % 2 == 0;
+    let bx = (band_x0 + 14).clamp(band_x0 + 2, band_x1 - 76);
+    let by = 114;
+    let border = if blink { [214, 186, 36] } else { [206, 42, 58] };
+    fill_rect(buf, bx - 2, by - 2, 68, 18, border, 240);
+    fill_rect(buf, bx, by, 64, 14, [26, 18, 34], 240);
+    draw_ascii(buf, bx + 6, by + 3, 1, "COUNTER!", if blink { [218, 204, 108] } else { [216, 78, 92] });
+}
+
+/// Pulsing NEOGEO-style `NEW CHALLENGER!` strip peeking between the Solari board and Studio B window.
+fn draw_arcade_challenger_banner(
+    buf: &mut [u8],
+    stage_cx: i32,
+    band_x0: i32,
+    band_x1: i32,
+    frame_idx: u64,
+) {
+    if (frame_idx / 8) % 2 != 0 {
+        return;
+    }
+    let bw = 128.min((band_x1 - band_x0 - 24).max(80));
+    let bx = (stage_cx - bw / 2).clamp(band_x0 + 12, band_x1 - bw - 12);
+    let by = 130;
+    fill_rect(buf, bx - 2, by - 1, bw + 4, 14, [212, 174, 34], 235);
+    fill_rect(buf, bx, by, bw, 12, [142, 22, 42], 240);
+    draw_ascii(buf, bx + 10, by + 2, 1, "NEW CHALLENGER!", [218, 214, 178]);
 }
 
 /// Billowing Showa TV music-show dry-ice CO2 white smoke rolling across the stage floor.
@@ -7274,9 +7388,9 @@ mod layout_p1206_tests {
             }
         }
         assert!(laser_diff > 60, "sweeping concert laser beams must visibly illuminate the upper stage rig");
-        // Verify all 5 autonomous background MAIN LIVE programs render visibly behind the endless opening act
+        // Verify all 7 autonomous background MAIN LIVE programs (incl. ARCADE & VERSUS) render visibly behind the endless opening act
         let mut prev_win = Vec::new();
-        for s in 0..5u64 {
+        for s in 0..7u64 {
             let mut w_on = StageWorld::new();
             w_on.set_studio_sign_on_for_test(true);
             let mut w_off = StageWorld::new();
