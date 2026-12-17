@@ -110,7 +110,7 @@ def start_job(host, key, sha, req):
     rc, out = put(host, json.dumps(req, ensure_ascii=False).encode("utf-8"), "" + R(host) + "/jobs/%s.json" % key)
     if rc:
         return False, "put request failed: " + la.tail(out, 2)
-    cmd = ("cd " + R(host) + " && rm -f results/{k}.json && "
+    cmd = ("cd " + R(host) + " && rm -f results/{k}.json outputs/{k}.out outputs/{k}.err && "
            "nohup /usr/bin/nice -n 19 python3 live_host_job.py {h} {k} {s} jobs/{k}.json > jobs/{k}.log 2>&1 < /dev/null & "
            "echo started").format(k=key, h=host, s=sha)
     rc, out = ssh(host, cmd)
@@ -125,6 +125,16 @@ def poll_job(host, key):
         except Exception:
             return None
     return None
+
+
+def fetch_file(host, remote):
+    """ssh の標準出力だけを bytes で取る（ssh 自身の標準エラーは混ぜない）。無ければ None。"""
+    try:
+        p = subprocess.run(["/usr/bin/ssh"] + SSH_OPTS + [REMOTE_HOSTS[host]["ssh"], "cat " + remote],
+                           capture_output=True, timeout=180, env=la.ENV)
+    except subprocess.TimeoutExpired:
+        return None
+    return p.stdout if p.returncode == 0 else None
 
 
 def fetch_stdout(host, key):
@@ -165,6 +175,73 @@ def numbers_only(text):
         if not isinstance(o, dict) or not ok_value(o):
             return False, "output has non-numeric content; not published"
     return True, "%d records" % len(objs)
+
+
+
+JOB_OUT_MAX = 5 * 2**20  # 公開する全文の上限。超えたら先頭だけ載せて注記する
+JOB_ERR_MAX = 64 * 2**10
+
+
+def all_json_lines(text):
+    lines = [l for l in text.splitlines() if l.strip()]
+    if not lines:
+        return False
+    for l in lines:
+        try:
+            json.loads(l)
+        except Exception:
+            return False
+    return True
+
+
+def collect_full_output(h, key, j, res):
+    """終わった依頼の標準出力の全文を回収し、LIVE_MACHINE の results/jobs/<host>/<id> に置く予約をする。
+    run_private_script は数値と試験 ID だけの出力しか載せない。"""
+    fo = res.get("full_output")
+    private = j.get("action") == "run_private_script"
+    if fo is None and not (private and res.get("stdout_saved")):
+        return  # 古い部品で走った依頼（全文は残っていない）
+    jid = str(j.get("id") or "")
+    if not la.SAFE_NAME.fullmatch(jid):
+        j["result_file_note"] = "bad job id"
+        return
+    raw = fetch_file(h, R(h) + "/outputs/%s.out" % key)
+    if raw is None:
+        j["result_file_note"] = "full stdout not found on %s" % h
+        return
+    text = raw.decode("utf-8", "replace")
+    if private:
+        ok, why = numbers_only(text)
+        if not ok:
+            j["result_file_note"] = "private output not published (numbers-only policy): " + why
+            return
+    err = b""
+    if isinstance(fo, dict) and fo.get("stderr_saved") and not private:
+        err = fetch_file(h, R(h) + "/outputs/%s.err" % key) or b""
+    note = []
+    data = raw
+    if len(data) > JOB_OUT_MAX:
+        cut = data[:JOB_OUT_MAX]
+        nl = cut.rfind(b"\n")
+        cut = cut[:nl + 1] if nl > 0 else cut
+        note.append("[truncated: full stdout is %d bytes; only the first %d bytes are published here]" % (len(data), len(cut)))
+        data = cut
+    if isinstance(fo, dict) and fo.get("host_cut_bytes"):
+        note.append("[truncated on %s: output exceeded %d bytes]" % (h, fo["host_cut_bytes"]))
+    body = data.decode("utf-8", "replace")
+    ext = "jsonl" if (all_json_lines(body) and not note and not err.strip()) else "txt"
+    if err.strip():
+        e = err[:JOB_ERR_MAX].decode("utf-8", "replace")
+        body = body + ("" if body.endswith("\n") or not body else "\n") + "----- stderr%s -----\n" % (
+            " (first %d bytes)" % JOB_ERR_MAX if len(err) > JOB_ERR_MAX else "") + e
+    if note:
+        body = body + ("" if body.endswith("\n") or not body else "\n") + "\n".join(note) + "\n"
+    path = "results/jobs/%s/%s.%s" % (h, jid, ext)
+    j["output_publish"] = {"path": path, "text": body}
+    j["result_file"] = path
+    j.pop("result_file_note", None)
+    if note:
+        j["result_file_note"] = "; ".join(note)
 
 
 def collect_stdout(h, key, j, res):
@@ -363,7 +440,8 @@ def process(head, override=None):
                              at=res.get("at"), started=res.get("started"), machine=res.get("machine"),
                              work_dir=res.get("work_dir"), work_fstype=res.get("work_fstype"))
                     collect_stdout(h, key, j, res)
-                    ssh(h, ("rm -f " + R(h) + "/results/%s.json " + R(h) + "/outputs/%s.out") % (key, key))
+                    collect_full_output(h, key, j, res)
+                    ssh(h, ("rm -f " + R(h) + "/results/%s.json " + R(h) + "/outputs/%s.out " + R(h) + "/outputs/%s.err") % (key, key, key))
                     la.log(event="host_job_done", host=h, key=key, ok=j["ok"], sec=j.get("sec"), note="late collect")
                     changed = True
                     continue
@@ -417,8 +495,9 @@ def process(head, override=None):
                      at=res.get("at"), started=res.get("started", j.get("started")), machine=res.get("machine"),
                      work_dir=res.get("work_dir"), work_fstype=res.get("work_fstype"))
             collect_stdout(h, key, j, res)
+            collect_full_output(h, key, j, res)
             la.log(event="host_job_done", host=h, key=key, ok=j["ok"], sec=j.get("sec"))
-            ssh(h, ("rm -f " + R(h) + "/results/%s.json " + R(h) + "/outputs/%s.out") % (key, key))
+            ssh(h, ("rm -f " + R(h) + "/results/%s.json " + R(h) + "/outputs/%s.out " + R(h) + "/outputs/%s.err") % (key, key, key))
             changed = True
     done = sorted([k for k, j in jobs.items() if j["state"] in ("done", "superseded")], key=lambda k: jobs[k].get("at") or jobs[k].get("created") or "")
     for k in done[:-80]:
@@ -447,7 +526,8 @@ def host_report(st, h):
     hs = st.get("hosts", {}).get(h) or {}
     out = []
     for j in jobs[:30]:
-        out.append({k: j.get(k) for k in ("id", "key", "sha", "ref", "action", "args", "state", "ok", "sec", "started", "at", "note", "waiting_for", "result", "last_error", "work_dir", "work_fstype") if j.get(k) is not None})
+        out.append({k: j.get(k) for k in ("id", "key", "sha", "ref", "action", "args", "state", "ok", "sec", "started", "at", "note", "waiting_for", "result", "last_error", "work_dir", "work_fstype",
+                                  "result_file", "published_stdout", "result_file_note") if j.get(k) is not None})
     return {"host": h, "label": REMOTE_HOSTS[h]["label"], "updated": la.now_jst(), "reachable_from_m1": hs.get("reachable"),
             "off_switch": "~/nukumi_autofix/live_runner.off", "off": hs.get("off"), "checked": hs.get("checked"),
             "capabilities": hs.get("capabilities"), "capabilities_error": hs.get("capabilities_error"),
@@ -511,6 +591,10 @@ def render_section(st):
             tag = ("OK" if j.get("ok") else "NG") if state == "done" else ("実行中" if state == "running" else ("保留（停止スイッチ）" if j.get("note") == "paused" else "待ち"))
             L.append("- %s %s @%s %s: %s — %s" % (la.q(j.get("id")), j.get("action"), (j.get("sha") or "")[:7], tag, j.get("at") or j.get("started") or "",
                                                  str(j.get("result") or j.get("last_error") or "").strip()[:1200].replace("\n", " / ")))
+            if j.get("result_file"):
+                L[-1] += " — 全文: " + j["result_file"] + (("（%s）" % j["result_file_note"]) if j.get("result_file_note") else "")
+            elif j.get("result_file_note"):
+                L[-1] += " — 全文なし: " + j["result_file_note"]
         L.append("- 詳細: hosts/%s/status.json" % h)
         L.append("")
     bad = [j for j in st.get("jobs", {}).values() if j["host"] not in REMOTE_HOSTS]
@@ -559,12 +643,31 @@ def render_doc():
           "- ref に \"AKINA\" を付けると、その機で origin/AKINA の先頭を取り出して実行する。concepts/ 以下のパスで指定したスクリプトは、その版の取り出し場所で動く。",
           "- run_private_script は非公開パックの中のスクリプトを、パックの場所で動かす。python はパックの .venv があればそれ、無ければ 3.10 以上の python3。同じスクリプトが既にその機で動いていれば二重に始めない。",
           "- args.stdout を付けた run_private_script は、標準出力を全部 M1 が回収し、数値と試験 ID だけの JSON / JSON Lines であることを確かめてから LIVE_MACHINE の その場所に置く。文字列（error の種類名を除く）が混ざっていれば載せない。既に同じ場所に違う中身があれば上書きしない。",
+          "- 終わった依頼（run_live_script など）は、標準出力の全文を results/jobs/<host>/<依頼 id>.txt（全行が JSON なら .jsonl）に置く。要約の result は今までどおり末尾だけ。置き場所は hosts/<host>/status.json の result_file と MACHINE_STATUS.md の各行に書く。5 MB を超えたら先頭 5 MB だけ載せて末尾に注記する。標準エラーがあれば同じファイルの末尾に付ける。",
+          "- run_private_script の全文は、数値と試験 ID だけの JSON / JSON Lines のときだけ results/jobs/ に置く。音声・声のデータ・読み規則・参照話者名・文は載せない。",
           "- 標準出力と標準エラーは結果の要約に載る。非公開の中身を標準エラーに出すスクリプトには stdout 保存を使わないこと。", "",
           "## 止めるとき", "",
           "- M1: ~/nukumi_autofix/live_autodeploy.off",
           "- M6 / GALLERIA: その機の ~/nukumi_autofix/live_runner.off（置いている間、その機あての依頼は保留。外せば次の回で走る）", "",
           "仕組み: M6 / GALLERIA には常駐ジョブを置かず、M1 が ssh で部品を配って起動し、結果を回収して push する（書き手は M1 だけ）。", ""]
     return "\n".join(L)
+
+
+def publish_outputs(st):
+    """回収した標準出力の全文を LIVE_MACHINE の results/jobs/<host>/<id> に置く（同じ id の新しい実行は上書き）。"""
+    for j in st.get("jobs", {}).values():
+        pend = j.get("output_publish")
+        if not pend or pend.get("done"):
+            continue
+        dest = la.STATUS_WT / pend["path"]
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        # 拡張子が変わった（txt <-> jsonl）ときは古い方を消す
+        other = dest.with_suffix(".txt" if dest.suffix == ".jsonl" else ".jsonl")
+        if other.exists():
+            other.unlink()
+        dest.write_text(pend["text"], encoding="utf-8")
+        pend["done"] = True
+        pend.pop("text", None)
 
 
 def publish_stdouts(st):
@@ -603,6 +706,7 @@ def publish(st):
         md = mdp.read_text(encoding="utf-8") if mdp.exists() else "# MACHINE_STATUS\n"
         mdp.write_text(splice(md, render_section(st)), encoding="utf-8")
         publish_stdouts(st)
+        publish_outputs(st)
         la.git("add", "hosts", DOC, "MACHINE_STATUS.md", cwd=la.STATUS_WT)
         if (la.STATUS_WT / "results").exists():
             la.git("add", "results", cwd=la.STATUS_WT)

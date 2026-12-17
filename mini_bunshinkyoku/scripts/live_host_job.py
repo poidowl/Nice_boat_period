@@ -423,6 +423,7 @@ def run_private(req, key):
         od.mkdir(parents=True, exist_ok=True)
         (od / ("%s.out" % key)).write_text(out, encoding="utf-8")
         la.PRIVATE_STDOUT[key] = {"path": args["stdout"], "lines": out.count("\n")}
+    FULL_OUT["private_stdout"] = out
     summary = "rc=%d stdout_lines=%d" % (rc, out.count("\n"))
     if not args.get("stdout"):
         summary += "\n" + la.tail(out, 30)
@@ -449,6 +450,78 @@ def run_with_env(req, d):
 
 def ref_of(req):
     return la.request_ref(req)
+
+
+# 標準出力の全文を残す（結果の要約は今までどおり末尾だけ）。M1 が回収して LIVE_MACHINE の results/jobs/ に置く。
+FULL_OUT = {}
+FULL_OUT_MAX = 64 * 2**20
+
+
+def _dec(x):
+    if isinstance(x, bytes):
+        return x.decode("utf-8", "replace")
+    return x or ""
+
+
+def install_full_capture():
+    """la.run / la.tail を包んで、tail で切られる前の全文と、標準出力だけを覚える。"""
+    orig_run, orig_tail = la.run, la.tail
+
+    def run(cmd, cwd=None, timeout=300, low=False):
+        c = list(cmd)
+        if low:
+            c = la.LOWPRIO + c
+        try:
+            p = subprocess.run(c, cwd=cwd, env=la.ENV, capture_output=True, text=True, timeout=timeout)
+            rc, so, se, comb = p.returncode, p.stdout or "", p.stderr or "", (p.stdout or "") + (p.stderr or "")
+        except subprocess.TimeoutExpired as e:
+            rc, so, se = 124, _dec(e.stdout), _dec(e.stderr)
+            comb = so + "\n[timeout %ss]" % timeout
+        FULL_OUT.setdefault("runs", []).append({"comb": comb, "stdout": so, "stderr": se})
+        return rc, comb
+
+    def tail(s, n=40):
+        FULL_OUT.setdefault("tails", []).append(s or "")
+        return orig_tail(s, n)
+
+    la.run, la.tail = run, tail
+
+
+def full_output(action, res):
+    """この依頼の標準出力の全文。(本文, 標準エラー) を返す。"""
+    runs = FULL_OUT.get("runs") or []
+    if action == "rerun":
+        tails = FULL_OUT.get("tails") or []
+        return "\n".join(tails) if tails else str(res), ""
+    if runs:
+        tails = FULL_OUT.get("tails") or []
+        if tails:
+            last = tails[-1]
+            for r in reversed(runs):
+                if r["comb"] == last:
+                    return r["stdout"], r["stderr"]
+        return runs[-1]["stdout"], runs[-1]["stderr"]
+    return str(res), ""
+
+
+def save_full_output(key, action, res):
+    try:
+        text, err = full_output(action, res)
+        text = text or ""
+        od = RUN / "outputs"
+        od.mkdir(parents=True, exist_ok=True)
+        data = text.encode("utf-8")
+        meta = {"bytes": len(data), "lines": text.count("\n") + (0 if (not text or text.endswith("\n")) else 1)}
+        if len(data) > FULL_OUT_MAX:
+            data = data[:FULL_OUT_MAX]
+            meta["host_cut_bytes"] = FULL_OUT_MAX
+        (od / ("%s.out" % key)).write_bytes(data)
+        if err and err.strip():
+            (od / ("%s.err" % key)).write_text(err, encoding="utf-8")
+            meta["stderr_saved"] = True
+        return meta
+    except Exception as e:
+        return {"error": str(e)[:200]}
 
 
 def write_result(key, obj):
@@ -479,6 +552,7 @@ def main():
         write_result(key, dict(base, state="off", ok=False, result="live_runner.off present on %s" % host, at=la.now_jst()))
         return
     configure(host)
+    install_full_capture()
     gerr = galleria_guard()
     if gerr:
         write_result(key, dict(base, state="done", ok=False, result=gerr, at=la.now_jst(), live_sha=sha))
@@ -514,6 +588,12 @@ def main():
         ok, res = False, "runner error: %s" % e
     if key in la.PRIVATE_STDOUT:
         base["stdout_saved"] = la.PRIVATE_STDOUT[key]
+    elif req.get("action") == "run_private_script":
+        # 非公開パックの出力は、数値だけと確かめられたときしか公開しない（M1 側で検査）
+        base["full_output"] = save_full_output(key, "run_private_script", FULL_OUT.get("private_stdout", ""))
+        base["full_output"]["private"] = True
+    else:
+        base["full_output"] = save_full_output(key, req.get("action"), locals().get("res", ""))
     write_result(key, dict(base, state="done", ok=bool(ok), sec=round(time.time() - t0, 1), started=started,
                            result=str(res)[-6000:], at=la.now_jst(), node=str(NODE), python=str(PY), live_sha=sha,
                            code_sha=code_sha, work_dir=str(RUN), work_fstype=fstype(RUN)))
