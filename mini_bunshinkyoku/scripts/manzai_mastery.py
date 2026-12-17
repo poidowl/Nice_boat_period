@@ -1629,7 +1629,19 @@ VALID_BAND_CUES = frozenset({
     "walk_on",
     "drumroll",
     "outro",
+    "opener",
 })
+
+_BAND_STING_SFX: dict[str, str] = {
+    "opener": "applause",
+    "fanfare": "applause",
+    "ko_brass": "applause",
+    "outro": "applause",
+    "rimshot": "laugh",
+    "walk_on": "chime",
+    "drumroll": "drumroll",
+    "sad_trombone": "",
+}
 
 _BAND_STING_VARIANTS: dict[str, tuple[tuple[str, str, int, str], ...]] = {
     "rimshot": (
@@ -1659,6 +1671,10 @@ _BAND_STING_VARIANTS: dict[str, tuple[tuple[str, str, int, str], ...]] = {
         ("♪ パッパラッパ、シュビドゥバー！｜ぱっぱらっぱ、しゅびどぅばー！", "[House Band] Pa-pa-rappa, shubi-dubaa!", -30, "happy"),
         ("♪ ダバダバッ、ジャァァン！｜だばだばっ、じゃぁーん！", "[House Band] Da-ba-dabap, JAAAN!", -30, "happy"),
     ),
+    "opener": (
+        ("♪ タララッ、パッパラー、ショータイム！｜たららっ、ぱっぱらー、しょーたいむ！", "[House Band] Ta-da-da, pa-pa-raa, SHOWTIME!", 0, "happy"),
+        ("♪ パッパラー、ズンチャッ、ショータイム！｜ぱっぱらー、ずんちゃっ、しょーたいむ！", "[House Band] Pa-pa-raa, ba-da-bap, SHOWTIME!", 0, "happy"),
+    ),
 }
 
 
@@ -1669,13 +1685,43 @@ class HouseBandSting:
     en: str
     gap_ms: int
     emotion: str
+    sfx_cue: str = ""
 
 
 def make_house_band_sting(cue: str, variant_seed: int = 0) -> HouseBandSting:
     key = cue if cue in _BAND_STING_VARIANTS else "rimshot"
     variants = _BAND_STING_VARIANTS[key]
     text, en, gap_ms, emotion = variants[abs(int(variant_seed)) % len(variants)]
-    return HouseBandSting(cue=key, text=text, en=en, gap_ms=gap_ms, emotion=emotion)
+    sfx_cue = _BAND_STING_SFX.get(key, "")
+    return HouseBandSting(
+        cue=key,
+        text=text,
+        en=en,
+        gap_ms=gap_ms,
+        emotion=emotion,
+        sfx_cue=sfx_cue,
+    )
+
+
+def plan_opening_bumper_sting(
+    *,
+    round_no: int,
+    is_livecoding: bool = True,
+    piece_title: str = "",
+    prev_piece_title: str = "",
+    variant_seed: int = 0,
+) -> HouseBandSting | None:
+    """Fires the Broadway/Tonight-Show Curtain-Up Opener (`opener` + studio applause)
+    when the comedy show raises its curtain (`round_no == 1`), switches to a brand-new
+    livecoding creation, or returns from a commercial/act bumper (`round_no % 2 == 1`)."""
+    if not is_livecoding or round_no <= 0:
+        return None
+    cur_title = (piece_title or "").strip()
+    old_title = (prev_piece_title or "").strip()
+    piece_switched = bool(cur_title and old_title and cur_title != old_title)
+    if round_no == 1 or piece_switched or (round_no % 2 == 1):
+        return make_house_band_sting("opener", variant_seed)
+    return None
 
 
 _FUMBLE_FREEZE_DIGS = frozenset({

@@ -64,6 +64,8 @@ pub enum BandCue {
     Drumroll,
     /// Variety corner sign-off / commercial bumper swing tag (*"Pa-pa-rappa, shubi-dubaa!"*).
     Outro,
+    /// Curtain-up comedy show opening bumper (*"Ta-da-da, pa-pa-raa, SHOWTIME!"*).
+    Opener,
 }
 
 impl BandCue {
@@ -76,6 +78,7 @@ impl BandCue {
             Self::WalkOn => "walk_on",
             Self::Drumroll => "drumroll",
             Self::Outro => "outro",
+            Self::Opener => "opener",
         }
     }
 
@@ -88,6 +91,7 @@ impl BandCue {
             "walk_on" | "walkon" | "swing" | "comment" => Some(Self::WalkOn),
             "drumroll" | "roll" | "suspense" => Some(Self::Drumroll),
             "outro" | "bumper" | "closing" | "moueewa" => Some(Self::Outro),
+            "opener" | "curtain" | "showtime" | "intro" => Some(Self::Opener),
             _ => None,
         }
     }
@@ -98,6 +102,13 @@ impl BandCue {
             return c;
         }
         for s in [subtitle, spoken_kana] {
+            if s.contains("ショータイム")
+                || s.contains("しょーたいむ")
+                || s.contains("タララッ、パッパラー")
+                || s.contains("たららっ、ぱっぱらー")
+            {
+                return Self::Opener;
+            }
             if s.contains("ワ、ワ")
                 || s.contains("わ、わ")
                 || s.contains("ワァァ")
@@ -190,6 +201,11 @@ impl BandCue {
                 "ぱっぱらっぱ、しゅびどぅばー！",
                 "[House Band] Pa-pa-rappa, shubi-dubaa!",
             ),
+            Self::Opener => (
+                "♪ タララッ、パッパラー、ショータイム！",
+                "たららっ、ぱっぱらー、しょーたいむ！",
+                "[House Band] Ta-da-da, pa-pa-raa, SHOWTIME!",
+            ),
         }
     }
 
@@ -210,6 +226,8 @@ impl BandCue {
             Self::Drumroll => &[146.83, 155.56, 164.81, 174.61, 185.00, 293.66, 293.66, 293.66],
             // G4 - A4 - C5 - G4 -> E4 - F4 - G4 - C5 Tonight-Show sign-off swing tag
             Self::Outro => &[392.00, 440.00, 523.25, 392.00, 329.63, 349.23, 392.00, 523.25],
+            // C4 - D4 - E4 -> G4 - A4 - C5 -> D5 - E5 - C5 - C5 Broadway/Tonight-Show Curtain-Up Opener
+            Self::Opener => &[261.63, 293.66, 329.63, 392.00, 440.00, 523.25, 587.33, 659.25, 523.25, 523.25],
         }
     }
 
@@ -328,6 +346,15 @@ pub fn configure_kuda_options(
             opts.scoop = Some(0.92);
             opts.flute_vib = Some(0.26);
         }
+        BandCue::Opener => {
+            opts.uta_portamento_sec = 0.018;
+            opts.rate = Some(0.84);
+            opts.pau_s = 0.06;
+            opts.smile = Some(0.84);
+            opts.rd_base = Some(1.14);
+            opts.scoop = Some(0.94);
+            opts.flute_vib = Some(0.28);
+        }
     }
     cue
 }
@@ -366,6 +393,7 @@ mod tests {
             BandCue::WalkOn,
             BandCue::Drumroll,
             BandCue::Outro,
+            BandCue::Opener,
         ];
         let mut sad_pcm = Vec::new();
         let mut fanfare_pcm = Vec::new();

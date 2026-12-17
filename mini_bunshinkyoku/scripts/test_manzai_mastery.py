@@ -676,14 +676,43 @@ class ManzaiMasteryUnitTest(unittest.TestCase):
                 self.assertEqual(payload["role"], "band")
                 self.assertEqual(payload["band_cue"], "rimshot")
                 self.assertEqual(payload["gap_ms"], -45)
+                self.assertEqual(payload["sfx_cue"], "laugh")
                 self.assertEqual(payload["en"], "[House Band] Ba-dum, tss!")
 
-                # Comedian prompt right after a sad_trombone sting receives the band interplay cue
+                # Curtain-up opening bumper (`opener` + `applause` SFX) & Turn-0 Showtime warm-up prompt
+                opener = mm.plan_opening_bumper_sting(round_no=1, is_livecoding=True, piece_title="ネオン城")
+                self.assertIsNotNone(opener)
+                assert opener is not None
+                self.assertEqual(opener.cue, "opener")
+                self.assertEqual(opener.sfx_cue, "applause")
+                self.assertIsNone(mm.plan_opening_bumper_sting(
+                    round_no=2, is_livecoding=True, piece_title="ネオン城", prev_piece_title="ネオン城",
+                ))
+                self.assertIsNotNone(mm.plan_opening_bumper_sting(
+                    round_no=2, is_livecoding=True, piece_title="溶鉄アリーナ", prev_piece_title="ネオン城",
+                ))
+
+                show.round = 1
+                show._begin_round_beats(8)
+                b_seq = show._maybe_opening_bumper("ネオン城", is_livecoding=True)
+                self.assertIsNotNone(b_seq)
+                self.assertTrue(show._round_opened_with_bumper)
+                show._active_turn_idx = 0
+                _sys_op, usr_op = show.prompt_for("maru3", "drawer", "ネオン城")
+                self.assertIn("Comedy Show Curtain-Up Energy:", usr_op)
+
+                # Comedian prompt right after a sad_trombone or rimshot sting receives the band interplay cue
                 show._round_last_band_turn = 2
                 show._round_last_band_cue = "sad_trombone"
                 show._active_turn_idx = 3
                 _sys_p, usr_p = show.prompt_for("robo", "watcher", "冷蔵庫")
                 self.assertIn("Live Studio House Band Cue:", usr_p)
+
+                show._round_last_band_turn = 4
+                show._round_last_band_cue = "rimshot"
+                show._active_turn_idx = 5
+                _sys_r, usr_r = show.prompt_for("maru3", "drawer", "冷蔵庫")
+                self.assertIn("laugh wave", usr_r)
 
                 # Kill switch <work>/house_band.off suppresses emission & interplay prompt cleanly
                 (w / "house_band.off").write_text("", encoding="utf-8")

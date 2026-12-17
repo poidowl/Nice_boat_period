@@ -1781,6 +1781,8 @@ class Show:
             "gap_ms": sting.gap_ms,
             "emotion": sting.emotion,
         }
+        if getattr(sting, "sfx_cue", ""):
+            extra["sfx_cue"] = sting.sfx_cue
         if sting.en and self.en_on():
             extra["en"] = sting.en
         seq = self.spool.write(
@@ -1795,7 +1797,34 @@ class Show:
         )
         self.seq_meta[seq] = (time.monotonic(), self.round)
         self.last_seq.append(seq)
-        self.log("house_band", seq=seq, cue=sting.cue, text=sting.text, gap_ms=sting.gap_ms)
+        self.log(
+            "house_band",
+            seq=seq,
+            cue=sting.cue,
+            text=sting.text,
+            gap_ms=sting.gap_ms,
+            sfx_cue=getattr(sting, "sfx_cue", ""),
+        )
+        return seq
+
+    def _maybe_opening_bumper(self, topic: str, *, is_livecoding: bool) -> int | None:
+        if not self.house_band_on():
+            return None
+        prev_piece = getattr(self, "_prev_bumper_topic", "")
+        sting = mm.plan_opening_bumper_sting(
+            round_no=self.round,
+            is_livecoding=is_livecoding,
+            piece_title=topic,
+            prev_piece_title=prev_piece,
+            variant_seed=self.round * 11,
+        )
+        if topic:
+            self._prev_bumper_topic = topic.strip()
+        if sting is None:
+            return None
+        seq = self.say_band(sting, topic)
+        if seq is not None:
+            self._round_opened_with_bumper = True
         return seq
 
     def _maybe_house_band(self, turn_idx: int, role: str | None, topic: str,
@@ -2349,23 +2378,40 @@ class Show:
         if self._active_dig is not None and self.edgy_on() and rd.repo_dig_on(self.work):
             if self._active_dig.en_note:
                 about += self._active_dig.en_note + "\n"
-        if (
-            self.edgy_on()
-            and self.house_band_on()
-            and (getattr(self, "_active_turn_idx", -99) - getattr(self, "_round_last_band_turn", -99)) == 1
-        ):
-            last_cue = getattr(self, "_round_last_band_cue", "")
-            if last_cue == "sad_trombone":
+        if self.edgy_on() and self.house_band_on():
+            if (
+                getattr(self, "_active_turn_idx", -99) == 0
+                and getattr(self, "_round_opened_with_bumper", False)
+            ):
                 about += (
-                    "Live Studio House Band Cue: The studio bandmaster (バンマス) just blew a mocking "
-                    "'Wah-wah-waaaah!' sad trombone at that fumble — snap at or play off the band's reaction "
-                    "in passing as you deliver your line!\n"
+                    "Comedy Show Curtain-Up Energy: The studio house band (バンマス) just kicked off the show "
+                    "with a blazing SHOWTIME brass fanfare and cheering studio applause — launch right into "
+                    "a hilarious, high-spirited opening observation with infectious comic swagger (hook a laugh from line one)!\n"
                 )
-            elif last_cue == "drumroll":
-                about += (
-                    "Live Studio House Band Cue: The studio bandmaster (バンマス) just hit a suspense drumroll "
-                    "('Drrrrr-JAN!') — ride that showbiz drumroll energy right into your reveal or retort!\n"
-                )
+            elif (getattr(self, "_active_turn_idx", -99) - getattr(self, "_round_last_band_turn", -99)) == 1:
+                last_cue = getattr(self, "_round_last_band_cue", "")
+                if last_cue == "sad_trombone":
+                    about += (
+                        "Live Studio House Band Cue: The studio bandmaster (バンマス) just blew a mocking "
+                        "'Wah-wah-waaaah!' sad trombone at that fumble — snap at or play off the band's reaction "
+                        "in passing as you deliver your line!\n"
+                    )
+                elif last_cue == "drumroll":
+                    about += (
+                        "Live Studio House Band Cue: The studio bandmaster (バンマス) just hit a suspense drumroll "
+                        "('Drrrrr-JAN!') — ride that showbiz drumroll energy right into your reveal or retort!\n"
+                    )
+                elif last_cue == "rimshot":
+                    about += (
+                        "Live Studio House Band Cue: The studio bandmaster (バンマス) just punctuated that retort "
+                        "with a crisp 'Ba-dum, tss!' rimshot and a burst of studio laughter — ride the crowd's "
+                        "laugh wave and escalate the comedy one notch higher!\n"
+                    )
+                elif last_cue == "walk_on":
+                    about += (
+                        "Live Studio House Band Cue: The studio bandmaster (バンマス) just hit an upbeat swing "
+                        "walk-on riff ('Shubi-dubap, Yeah!') — bounce right off that lively late-night show groove!\n"
+                    )
         user = (
             (extra + "\n\n" if extra else "")
             + ident + "\n"
@@ -3497,6 +3543,7 @@ class Show:
         self._round_band_stings = 0
         self._round_last_band_turn = -99
         self._round_last_band_cue = ""
+        self._round_opened_with_bumper = False
         self._active_turn_idx = 0
         self._round_start_lines = len(self.lines)
         self._active_beat = None
@@ -3666,6 +3713,7 @@ class Show:
         start = len(self.lines)
         n = self.a.lines_per_round
         self._begin_round_beats(n)
+        self._maybe_opening_bumper(topic, is_livecoding=True)
         i = 0
         redo: list[tuple[str, str]] = []
         redo_budget = self.a.drop_retries * n

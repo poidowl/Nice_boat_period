@@ -1847,6 +1847,27 @@ fn mix_sfx_cue(samples: &mut Vec<i16>, sr: u32, cue: &str) {
                 })
                 .collect()
         }
+        "applause" => {
+            let n = (sr as usize * 520) / 1000;
+            let mut rng: u32 = 0xC1A9_2026;
+            (0..n)
+                .map(|i| {
+                    rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let noise = ((rng >> 16) as f32 / 32768.0) - 1.0;
+                    let t = i as f32 / sr_f;
+                    let clap_a = ((t * 17.0) % 1.0 * -11.0).exp();
+                    let clap_b = (((t * 23.0 + 0.37) % 1.0) * -13.0).exp();
+                    let body = (2.0 * std::f32::consts::PI * 980.0 * t).sin() * 0.22
+                        + (2.0 * std::f32::consts::PI * 1640.0 * t).sin() * 0.16;
+                    let swell = (i as f32 / (n.max(1) as f32 * 0.14)).min(1.0);
+                    let fade = (1.0 - 0.65 * i as f32 / n.max(1) as f32).max(0.0);
+                    (noise * 0.68 * (0.55 * clap_a + 0.45 * clap_b) + body * clap_a)
+                        * swell
+                        * fade
+                        * 0.24
+                })
+                .collect()
+        }
         _ => return,
     };
     if samples.len() < sfx.len() {

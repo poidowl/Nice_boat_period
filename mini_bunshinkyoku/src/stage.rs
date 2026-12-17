@@ -1102,6 +1102,13 @@ impl StageWorld {
             &self.guest_gene_spec,
         );
         if self.studio_sign_on {
+            let band_x0 = CROP_CENTRE_X + dx - CROP_HALF_W;
+            let band_x1 = CROP_CENTRE_X + dx + CROP_HALF_W;
+            draw_showbiz_curtain_valance(buf, band_x0, band_x1, frame_idx);
+            draw_studio_audience_gallery(buf, band_x0, band_x1, 468, sign_state, frame_idx);
+            if sign_state.is_festive() {
+                draw_showbiz_confetti(buf, band_x0, band_x1, frame_idx);
+            }
             draw_studio_cue_sign(
                 buf,
                 view_x(GUEST_MARK_X, self.camera_x) + dx,
@@ -2595,7 +2602,7 @@ fn draw_house_band_actor(
     frame_idx: u64,
 ) {
     let is_sad = cue_tag == "sad_trombone" || mood == ActingMood::SleepySink;
-    let is_rimshot = matches!(cue_tag, "rimshot" | "drumroll" | "outro");
+    let is_rimshot = matches!(cue_tag, "rimshot" | "drumroll" | "outro" | "opener");
     let groove_bob = if active {
         let spd = if is_sad { 0.14 } else { 0.34 };
         let amp = if is_sad { 4.0 } else { 7.0 };
@@ -3023,6 +3030,7 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StudioSignState {
     OnAirStandby,
+    CurtainUp,
     Showtime,
     Laugh,
     Applause,
@@ -3050,6 +3058,13 @@ impl StudioSignState {
                 "sad_trombone" => Self::SadOoh,
                 "drumroll" => Self::Drumroll,
                 "rimshot" => Self::Laugh,
+                "opener" => {
+                    if guest_speaking {
+                        Self::CurtainUp
+                    } else {
+                        Self::Applause
+                    }
+                }
                 "fanfare" | "ko_brass" | "walk_on" | "outro" => {
                     if guest_speaking {
                         Self::Showtime
@@ -3066,9 +3081,17 @@ impl StudioSignState {
         Self::OnAirStandby
     }
 
+    const fn is_festive(self) -> bool {
+        matches!(
+            self,
+            Self::CurtainUp | Self::Showtime | Self::Laugh | Self::Applause
+        )
+    }
+
     const fn label(self) -> &'static str {
         match self {
             Self::OnAirStandby => "ON AIR",
+            Self::CurtainUp => "CURTAIN UP",
             Self::Showtime => "SHOWTIME",
             Self::Laugh => "LAUGH!",
             Self::Applause => "APPLAUSE",
@@ -3083,6 +3106,7 @@ impl StudioSignState {
     const fn palette(self) -> ([u8; 3], [u8; 3], bool) {
         match self {
             Self::OnAirStandby => ([196, 58, 72], [148, 98, 24], false),
+            Self::CurtainUp => ([250, 196, 36], [244, 68, 92], true),
             Self::Showtime => ([250, 196, 36], [250, 196, 36], true),
             Self::Laugh => ([244, 68, 92], [250, 196, 36], true),
             Self::Applause => ([52, 211, 120], [250, 196, 36], true),
@@ -3101,7 +3125,7 @@ fn draw_studio_cue_sign(
     frame_idx: u64,
 ) {
     let (txt_col, bulb_col, excited) = sign.palette();
-    let box_w = 152;
+    let box_w = 164;
     let box_h = 34;
     let x0 = cx - box_w / 2;
     // Overhead studio rigging rods
@@ -3166,6 +3190,84 @@ fn draw_desk_footlights(
             fill_circle(buf, lx, desk_y, 3, bulb_col, if excited { 235 } else { 155 });
         } else {
             fill_circle(buf, lx, desk_y, 2, [58, 52, 42], 140);
+        }
+    }
+}
+
+/// Scalloped crimson velvet Broadway/late-night theater valance swags with golden tassel trim.
+fn draw_showbiz_curtain_valance(buf: &mut [u8], band_x0: i32, band_x1: i32, frame_idx: u64) {
+    let w = (band_x1 - band_x0).max(1);
+    fill_rect(buf, band_x0, 0, w, 12, [96, 14, 36], 235);
+    let swags = 5;
+    let swag_w = (w / swags).max(24);
+    let r = ((swag_w / 2) - 5).clamp(10, 35);
+    let sway = (((frame_idx as f32) * 0.05).sin() * 2.0) as i32;
+    for i in 0..swags {
+        let cx = (band_x0 + i * swag_w + swag_w / 2 + sway).clamp(band_x0 + r + 1, band_x1 - r - 2);
+        fill_circle(buf, cx, 6, r, [116, 18, 44], 225);
+        // Golden tassel drop between swags
+        if i > 0 {
+            let tx = (band_x0 + i * swag_w + sway).clamp(band_x0 + 6, band_x1 - 8);
+            fill_rect(buf, tx - 1, 8, 3, 14, [218, 165, 32], 235);
+            fill_circle(buf, tx, 24, 3, [218, 165, 32], 240);
+        }
+    }
+    fill_rect(buf, band_x0, 11, w, 2, [218, 165, 32], 215);
+}
+
+/// Cozy comedy-club gallery audience silhouettes behind the desk rail; they bounce & clap at climaxes!
+fn draw_studio_audience_gallery(
+    buf: &mut [u8],
+    band_x0: i32,
+    band_x1: i32,
+    desk_top_y: i32,
+    sign: StudioSignState,
+    frame_idx: u64,
+) {
+    let festive = sign.is_festive();
+    let sad = sign == StudioSignState::SadOoh;
+    let span = (band_x1 - band_x0 - 56).max(60);
+    let seats = 7i32;
+    for i in 0..seats {
+        let sx = band_x0 + 28 + (i * span) / (seats - 1).max(1);
+        let bob = if festive {
+            ((((frame_idx as f32) * 0.48 + (i as f32) * 1.15).sin() * 5.0) as i32).min(1)
+        } else if sad {
+            3
+        } else {
+            (((frame_idx as f32) * 0.07 + (i as f32) * 0.9).sin() * 1.2) as i32
+        };
+        let head_y = desk_top_y - 20 + bob;
+        // Rim highlight + dark velvet gallery silhouette
+        fill_circle(buf, sx, head_y - 1, 9, [112, 84, 34], if festive { 185 } else { 105 });
+        fill_circle(buf, sx, head_y, 8, [12, 16, 30], 230);
+        fill_rect(buf, sx - 11, head_y + 7, 22, 14, [12, 16, 30], 235);
+        if festive && ((frame_idx as i32 / 3 + i) % 2 == 0) {
+            // Tiny golden clap-sparkle beside cheering hands
+            fill_rect(buf, sx + 10, head_y + 2, 3, 3, [245, 188, 28], 225);
+            fill_rect(buf, sx - 13, head_y + 3, 2, 2, [244, 68, 92], 215);
+        }
+    }
+}
+
+/// Fluttering showbiz confetti ribbons during `CURTAIN UP`, `SHOWTIME`, `LAUGH!`, and `APPLAUSE`!
+fn draw_showbiz_confetti(buf: &mut [u8], band_x0: i32, band_x1: i32, frame_idx: u64) {
+    const COLORS: [[u8; 3]; 4] = [
+        [245, 188, 28],
+        [236, 64, 96],
+        [48, 204, 112],
+        [156, 118, 236],
+    ];
+    let inner_w = (band_x1 - band_x0 - 36).max(40) as u64;
+    for i in 0..18u64 {
+        let drift = (((frame_idx as f32) * 0.11 + (i as f32) * 0.8).sin() * 10.0) as i32;
+        let x = band_x0 + 18 + ((i * 73 + frame_idx * 2) % inner_w) as i32 + drift;
+        let y = 58 + ((frame_idx * (3 + (i % 3)) + i * 47) % 372) as i32;
+        if x >= band_x0 + 8 && x <= band_x1 - 12 {
+            let col = COLORS[(i as usize) % COLORS.len()];
+            let w = if (frame_idx + i) % 2 == 0 { 5 } else { 3 };
+            let h = if (frame_idx + i) % 3 == 0 { 3 } else { 5 };
+            fill_rect(buf, x, y, w, h, col, 215);
         }
     }
 }
@@ -6062,6 +6164,11 @@ mod layout_p1206_tests {
             StudioSignState::resolve(AirState::Live, ActingMood::Calm, false, false, 0.0, "", ""),
             StudioSignState::OnAirStandby,
         );
+        assert_eq!(
+            StudioSignState::resolve(AirState::Live, ActingMood::HypeJump, false, true, 0.9, "バンマス", "opener"),
+            StudioSignState::CurtainUp,
+        );
+        assert!(StudioSignState::CurtainUp.is_festive());
         assert_eq!(
             StudioSignState::resolve(AirState::Live, ActingMood::HypeJump, false, true, 0.9, "バンマス", "outro"),
             StudioSignState::Showtime,
