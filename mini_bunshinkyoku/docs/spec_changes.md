@@ -461,6 +461,10 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - files: mini_bunshinkyoku/src/kuda/akina.cjs, mini_bunshinkyoku/work/tts_live.jsonl
 - off: none named
 
+## a2ddab3 2026-12-18 06:08 JST - LIVE host runner: AKINA ref, private-pack runs with numeric-only result publishing, per-cycle host capabilities; fix M6 result write (findmnt) and host job_status format crash
+- files: mini_bunshinkyoku/scripts/live_autodeploy.py, mini_bunshinkyoku/scripts/live_host_job.py, mini_bunshinkyoku/scripts/live_hosts.py
+- off: live_autodeploy.off, live_runner.off
+
 ## Off switches referenced in code
 
 - air_watch.off: live dir absent; in mini_bunshinkyoku/scripts/air_watch.py
