@@ -1246,6 +1246,8 @@ _MAIN_SHOW_CHAOS_HINTS = (
     "Studio Chaos Cue (optional quick aside): Behind your glass wall, a flashy QUIZ show is buzzing away while you two haven't wrapped up your 'ZENZA' warm-up — riff off it like '後ろで早押しクイズしとるのに、俺らまだ前座ぞ!' if it fits naturally.",
     "Studio Chaos Cue (optional quick aside): Behind your glass wall, a live SUMO match is underway in the dohyo while you two refuse to step off stage — drop a quick callout like '後ろで相撲やっとるやん! こっちまだ前座やぞ!' if it fits naturally.",
     "Studio Chaos Cue (optional quick aside): Behind your glass wall, the WEATHER forecast is already rolling and an impatient stagehand is waving a 'MAKI!' / 'WRAP!' cue card from the wing — play off it like 'まだ前座ぞ、巻きカンペ出とるで!' if it fits naturally.",
+    "Studio Chaos Cue (optional quick aside): Behind your glass wall, a classy late-night TALK show has already seated its celebrity guest on the velvet sofa while you two refuse to wrap up your 'ZENZA' opening act — toss in a quick line like '後ろもう深夜トーク番組のゲスト座っとるがな!' if it fits naturally.",
+    "Studio Chaos Cue (optional quick aside): Behind your glass wall, a 2-hour cliffside suspense DRAMA is literally filming its lighthouse confession scene while you two are still babbling out front — drop a quick aside like '後ろで火サスみたいな崖ドラマ始まっとるで!' if it fits naturally.",
 )
 
 
