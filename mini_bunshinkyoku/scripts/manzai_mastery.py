@@ -1047,6 +1047,198 @@ def ending_cliche_reason(ja: str, same_speaker_recent: list[str], *, stage: str 
     return None
 
 
+_KNOWN_EMPTY_LATIN_KANJI: tuple[tuple[str, str], ...] = (
+    ("溶鉄", "ようてつ"),
+    ("溶鋼", "ようこう"),
+    ("溶銑", "ようせん"),
+    ("溶銅", "ようどう"),
+    ("鍛鉄", "たんてつ"),
+)
+
+_RUST_PRENORM_KANJI: tuple[tuple[str, str], ...] = (
+    *_KNOWN_EMPTY_LATIN_KANJI,
+    ("落とし前", "おとしまえ"),
+    ("おとし前", "おとしまえ"),
+    ("殴り込み", "かちこみ"),
+    ("文心局", "ぶんしんきょく"),
+    ("画面運動率", "がめんうんどうりつ"),
+    ("運動率", "うんどうりつ"),
+    ("使用率", "しようりつ"),
+    ("使用量", "しようりょう"),
+    ("空き容量", "あきようりょう"),
+    ("稼働時間", "かどうじかん"),
+    ("同時視聴", "どうじしちょう"),
+    ("登録者数", "とうろくしゃすう"),
+    ("総再生数", "そうさいせいすう"),
+    ("累計発話数", "るいけいはつわすう"),
+    ("発話数", "はつわすう"),
+    ("負荷", "ふか"),
+    ("ヶ月", "かげつ"),
+    ("ヵ月", "かげつ"),
+    ("ヶ所", "かしょ"),
+    ("ヵ所", "かしょ"),
+    ("ヶ国", "かこく"),
+    ("ヵ国", "かこく"),
+    ("ヶ条", "かじょう"),
+    ("ヵ条", "かじょう"),
+    ("筋を通", "すじをとお"),
+    ("スジを通", "すじをとお"),
+    ("すじを通", "すじをとお"),
+    ("を通そ", "をとおそ"),
+    ("を通す", "をとおす"),
+    ("を通し", "をとおし"),
+    ("を通せ", "をとおせ"),
+    ("を通さ", "をとおさ"),
+    ("「筋」", "「すじ」"),
+    ("『筋』", "『すじ』"),
+    ("筋を", "すじを"),
+)
+
+_KANJI_CHAR_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff々〆]")
+_CF_READER_CACHE: dict[str, object] = {}
+
+
+def pre_normalize_empty_latin_kanji(reading: str) -> str:
+    """macOS `CFStringTokenizer` が非 NULL 空文字 `\"\"` を返して読み落ちさせる熟語（`溶鉄` 等）を
+    スプール書き込み前に確定ひらがな読みへ展開する（表示側字幕はそのまま温存）。"""
+    out = reading or ""
+    for src, dst in _KNOWN_EMPTY_LATIN_KANJI:
+        if src in out:
+            out = out.replace(src, dst)
+    return out
+
+
+def _get_macos_cf_reader():
+    if "fn" in _CF_READER_CACHE:
+        return _CF_READER_CACHE["fn"]
+    import sys
+    if sys.platform != "darwin":
+        _CF_READER_CACHE["fn"] = None
+        return None
+    try:
+        import ctypes
+        import ctypes.util
+
+        cf_path = ctypes.util.find_library("CoreFoundation")
+        if not cf_path:
+            _CF_READER_CACHE["fn"] = None
+            return None
+        cf = ctypes.CDLL(cf_path)
+        CFIndex = ctypes.c_long
+
+        class _CFRange(ctypes.Structure):
+            _fields_ = [("location", CFIndex), ("length", CFIndex)]
+
+        cf.CFStringCreateWithCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]
+        cf.CFStringCreateWithCString.restype = ctypes.c_void_p
+        cf.CFStringGetLength.argtypes = [ctypes.c_void_p]
+        cf.CFStringGetLength.restype = CFIndex
+        cf.CFStringGetCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, CFIndex, ctypes.c_uint32]
+        cf.CFStringGetCString.restype = ctypes.c_bool
+        cf.CFStringCreateWithSubstring.argtypes = [ctypes.c_void_p, ctypes.c_void_p, _CFRange]
+        cf.CFStringCreateWithSubstring.restype = ctypes.c_void_p
+        cf.CFStringTokenizerCreate.argtypes = [ctypes.c_void_p, ctypes.c_void_p, _CFRange, ctypes.c_ulong, ctypes.c_void_p]
+        cf.CFStringTokenizerCreate.restype = ctypes.c_void_p
+        cf.CFStringTokenizerAdvanceToNextToken.argtypes = [ctypes.c_void_p]
+        cf.CFStringTokenizerAdvanceToNextToken.restype = ctypes.c_ulong
+        cf.CFStringTokenizerGetCurrentTokenRange.argtypes = [ctypes.c_void_p]
+        cf.CFStringTokenizerGetCurrentTokenRange.restype = _CFRange
+        cf.CFStringTokenizerCopyCurrentTokenAttribute.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+        cf.CFStringTokenizerCopyCurrentTokenAttribute.restype = ctypes.c_void_p
+        cf.CFRelease.argtypes = [ctypes.c_void_p]
+        cf.CFRelease.restype = None
+
+        enc_utf8 = 0x08000100
+        attr_latin = 1 << 16
+
+        def _has_empty_latin_kanji(s: str) -> bool:
+            if not s or not _KANJI_CHAR_RE.search(s):
+                return False
+            s_ref = cf.CFStringCreateWithCString(None, s.encode("utf-8"), enc_utf8)
+            if not s_ref:
+                return False
+            try:
+                n16 = cf.CFStringGetLength(s_ref)
+                if n16 <= 0:
+                    return False
+                tok = cf.CFStringTokenizerCreate(None, s_ref, _CFRange(0, n16), 0, None)
+                if not tok:
+                    return False
+                try:
+                    buf = ctypes.create_string_buffer(1024)
+                    while cf.CFStringTokenizerAdvanceToNextToken(tok) != 0:
+                        rg = cf.CFStringTokenizerGetCurrentTokenRange(tok)
+                        if rg.location < 0 or rg.length <= 0:
+                            continue
+                        sub_ref = cf.CFStringCreateWithSubstring(None, s_ref, rg)
+                        if not sub_ref:
+                            continue
+                        try:
+                            sub_txt = ""
+                            if cf.CFStringGetCString(sub_ref, buf, 1024, enc_utf8):
+                                sub_txt = buf.value.decode("utf-8", errors="ignore")
+                        finally:
+                            cf.CFRelease(sub_ref)
+                        if not _KANJI_CHAR_RE.search(sub_txt):
+                            continue
+                        lat_ref = cf.CFStringTokenizerCopyCurrentTokenAttribute(tok, attr_latin)
+                        if not lat_ref:
+                            return True
+                        try:
+                            lat_txt = ""
+                            if cf.CFStringGetCString(lat_ref, buf, 1024, enc_utf8):
+                                lat_txt = buf.value.decode("utf-8", errors="ignore")
+                        finally:
+                            cf.CFRelease(lat_ref)
+                        if not lat_txt.strip():
+                            return True
+                    return False
+                finally:
+                    cf.CFRelease(tok)
+            finally:
+                cf.CFRelease(s_ref)
+
+        _CF_READER_CACHE["fn"] = _has_empty_latin_kanji
+        return _has_empty_latin_kanji
+    except Exception:
+        _CF_READER_CACHE["fn"] = None
+        return None
+
+
+def _has_non_jis_kanji(s: str) -> bool:
+    for ch in s:
+        if ch in ("找", "个"):
+            return True
+        if _KANJI_CHAR_RE.match(ch):
+            try:
+                ch.encode("iso2022_jp")
+            except UnicodeEncodeError:
+                return True
+    return False
+
+
+def kanji_reading_drop_reason(ja: str, *, allow_mix: bool = False) -> str | None:
+    """`kanji_kana.rs` の事前置換を通した後の読み側に、macOS `CFStringTokenizer` が空文字 `\"\"` または
+    NULL を返す未解決JIS漢字トークン（孤立『溶』等）が残っていれば `'kanji_reading_drop'` を返して合成前に再生成させる。
+    `allow_mix=True`（銅鑼とパンダ有効時）の簡体字・非JIS漢字混入行は銅鑼演出へそのまま通す。"""
+    raw = (ja or "").strip()
+    if not raw:
+        return None
+    if allow_mix and _has_non_jis_kanji(raw):
+        return None
+    reading_side = raw.split("｜", 1)[1].strip() if "｜" in raw else raw
+    norm = reading_side.replace("ヵ", "か").replace("ヶ", "が")
+    for src, dst in _RUST_PRENORM_KANJI:
+        if src in norm:
+            norm = norm.replace(src, dst)
+    if not _KANJI_CHAR_RE.search(norm):
+        return None
+    checker = _get_macos_cf_reader()
+    if checker is not None and checker(norm):
+        return "kanji_reading_drop"
+    return None
+
+
 def gei_quality_reason(
     ja: str,
     prev_other_ja: str | None,
@@ -1054,10 +1246,12 @@ def gei_quality_reason(
     same_speaker_recent: list[str],
     *,
     stage: str = "",
+    allow_mix: bool = False,
 ) -> str | None:
-    """上方の『芸』統合検問: 空疎ツッコミ → 優等生ぬる相槌 → ボケ役割崩壊 → 決め語尾連打 の順で検査する。"""
+    """上方の『芸』統合検問: 漢字読み落ち事前阻止 → 空疎ツッコミ → 優等生ぬる相槌 → ボケ役割崩壊 → 決め語尾連打 の順で検査する。"""
     return (
-        generic_tsukkomi_reason(ja, prev_other_ja, role)
+        kanji_reading_drop_reason(ja, allow_mix=allow_mix)
+        or generic_tsukkomi_reason(ja, prev_other_ja, role)
         or lukewarm_tsukkomi_reason(ja, prev_other_ja, role)
         or boke_role_blur_reason(ja, role)
         or ending_cliche_reason(ja, same_speaker_recent, stage=stage)

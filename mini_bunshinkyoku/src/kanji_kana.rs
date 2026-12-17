@@ -27,6 +27,36 @@ pub fn is_kanji_char(c: char) -> bool {
     )
 }
 
+/// Refuse known lost readings and unresolved ideographs before feeding a lossy mora parser.
+pub fn validate_manzai_reading(subtitle: &str, reading: &str) -> Result<(), String> {
+    if let Some(ch) = reading.chars().find(|&ch| is_kanji_char(ch)) {
+        return Err(format!("manzai_reading_unresolved: U+{:04X}", ch as u32));
+    }
+    const TRACKED: &[(&str, &[&str])] = &[
+        ("溶鉄", &["ヨ", "ー", "テ", "ツ"]),
+        ("溶鋼", &["ヨ", "ー", "コ", "ー"]),
+        ("溶銑", &["ヨ", "ー", "セ", "ン"]),
+        ("溶銅", &["ヨ", "ー", "ド", "ー"]),
+        ("鍛鉄", &["タ", "ン", "テ", "ツ"]),
+    ];
+    let mut moras_cache: Option<Vec<String>> = None;
+    for &(word, needle) in TRACKED {
+        let required = subtitle.matches(word).count();
+        if required == 0 {
+            continue;
+        }
+        let moras = moras_cache.get_or_insert_with(|| crate::kuda::parse_moras(reading));
+        let read = moras
+            .windows(needle.len())
+            .filter(|w| w.iter().zip(needle.iter()).all(|(a, b)| a == b))
+            .count();
+        if read < required {
+            return Err(format!("manzai_reading_missing: {word} ({read}/{required})"));
+        }
+    }
+    Ok(())
+}
+
 /// Convert arbitrary Japanese text (including kanji, katakana, and numbers) into `kuda`-ready kana,
 /// preserving punctuation (`、`, `。`, `！`, `？`, `ー`) and particle orthography.
 pub fn to_spoken_hiragana(input: &str) -> String {
@@ -246,6 +276,11 @@ fn to_spoken_core(input: &str) -> String {
         .replace("シノギ", "しのぎ")
         .replace("ロボアンカ", "ろぼあんか")
         .replace("文心局", "ぶんしんきょく")
+        .replace("溶鉄", "ようてつ")
+        .replace("溶鋼", "ようこう")
+        .replace("溶銑", "ようせん")
+        .replace("溶銅", "ようどう")
+        .replace("鍛鉄", "たんてつ")
         .replace("画面運動率", "がめんうんどうりつ")
         .replace("運動率", "うんどうりつ")
         .replace("使用率", "しようりつ")
@@ -671,7 +706,14 @@ fn convert_kanji_tokens(s: &str) -> String {
                         CFRelease(mutable);
                     }
                     CFRelease(latin);
-                    out.push_str(converted.as_deref().unwrap_or(&orig_tok));
+                    // Keep unresolved text visible to the manzai reading check.
+                    // Some successful OS transforms return an empty token (e.g. "溶鉄" -> "").
+                    out.push_str(
+                        converted
+                            .as_deref()
+                            .filter(|reading| !reading.trim().is_empty())
+                            .unwrap_or(&orig_tok),
+                    );
                 } else {
                     out.push_str(&orig_tok);
                 }

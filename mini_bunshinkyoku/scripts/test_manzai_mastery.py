@@ -487,6 +487,62 @@ class ManzaiMasteryUnitTest(unittest.TestCase):
                 -95,
             )
 
+    def test_youtetsu_reading_preservation_and_cf_empty_latin_drop_regeneration(self):
+        import sys
+
+        # 1) "溶鉄" and sibling compounds preserve display subtitle while expanding to exact kana reading in Spool.write!
+        self.assertEqual(
+            mm.pre_normalize_empty_latin_kanji("画面が溶鉄ライブコーディング状態や！"),
+            "画面がようてつライブコーディング状態や！",
+        )
+        self.assertIsNone(mm.kanji_reading_drop_reason("画面が溶鉄ライブコーディング状態や！"))
+        self.assertIsNone(mm.kanji_reading_drop_reason("溶鋼と鍛鉄の火花が散っとるで！"))
+
+        with tempfile.TemporaryDirectory() as d:
+            w = Path(d)
+            sp = L.Spool(w)
+            sp.write(1, "Mac", "画面が溶鉄ライブコーディング状態や！", "llm", "test", "溶鉄", "maru3")
+            files = sorted((w / "manzai_spool").glob("*.json"))
+            payload = json.loads(files[-1].read_text(encoding="utf-8"))
+            self.assertEqual(
+                payload["text"],
+                "画面が溶鉄ライブコーディング状態や！｜画面がようてつライブコーディング状態や！",
+            )
+
+        # 2) On macOS CoreFoundation, isolated/unresolvable empty-Latin kanji ("溶が飛ぶ") is caught pre-spool & retried!
+        if sys.platform == "darwin":
+            self.assertEqual(mm.kanji_reading_drop_reason("ワシの画面の溶が飛び散っとるで！"), "kanji_reading_drop")
+            robo = MockLlama(ROBO_LINES, DECISION, 28.0)
+            maru = MockLlama(
+                ["ワシの画面の溶が飛び散っとるで！", "ワシの画面が溶鉄ライブコーディング状態や！"],
+                DECISION,
+                42.0,
+            )
+            with tempfile.TemporaryDirectory() as d:
+                try:
+                    a = L.build_args([
+                        "--work", d, "--talk-mode", "topic",
+                        "--robo-url", robo.url, "--maru3-url", maru.url,
+                        "--no-detect-model", "--no-topic-gen", "--beep-rate", "0",
+                    ])
+                    L.apply_cast(a)
+                    show = L.Show(a)
+                    show._begin_round_beats(8)
+                    show._activate_turn_beat(0, "maru3", "boke", "鉄工所")
+                    ok = show.air_llm("maru3", "boke", "鉄工所", "")
+                finally:
+                    robo.close()
+                    maru.close()
+                    JA_POOL["Mac"] = list(MARU_LINES)
+                self.assertTrue(ok)
+                sp_files = sorted((Path(d) / "manzai_spool").glob("*.json"))
+                self.assertEqual(len(sp_files), 1)
+                sp_last = json.loads(sp_files[-1].read_text(encoding="utf-8"))
+                self.assertEqual(
+                    sp_last["text"],
+                    "ワシの画面が溶鉄ライブコーディング状態や！｜ワシの画面がようてつライブコーディング状態や！",
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

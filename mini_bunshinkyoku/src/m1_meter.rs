@@ -60,14 +60,18 @@ static WORK_DIR: OnceLock<PathBuf> = OnceLock::new();
 /// Smoothed `step_and_render` time in microseconds (0 = not measured yet).
 static RENDER_US: AtomicU32 = AtomicU32::new(0);
 
-fn env_allows(name: &str) -> bool {
-    match std::env::var(name) {
-        Ok(v) => !matches!(
+fn env_value_allows(val: Option<&str>) -> bool {
+    match val {
+        Some(v) => !matches!(
             v.trim().to_ascii_lowercase().as_str(),
             "0" | "off" | "false" | "no"
         ),
-        Err(_) => true,
+        None => true,
     }
+}
+
+fn env_allows(name: &str) -> bool {
+    env_value_allows(std::env::var(name).ok().as_deref())
 }
 
 fn file_off(dir: &Path, name: &str) -> bool {
@@ -900,14 +904,13 @@ mod tests {
 
     #[test]
     fn env_switch_words() {
-        std::env::set_var("M1_HUD_TEST_SWITCH", "off");
-        assert!(!env_allows("M1_HUD_TEST_SWITCH"));
-        std::env::set_var("M1_HUD_TEST_SWITCH", "0");
-        assert!(!env_allows("M1_HUD_TEST_SWITCH"));
-        std::env::set_var("M1_HUD_TEST_SWITCH", "1");
-        assert!(env_allows("M1_HUD_TEST_SWITCH"));
-        std::env::remove_var("M1_HUD_TEST_SWITCH");
-        assert!(env_allows("M1_HUD_TEST_SWITCH"));
+        assert!(!env_value_allows(Some("off")));
+        assert!(!env_value_allows(Some("OFF")));
+        assert!(!env_value_allows(Some("0")));
+        assert!(!env_value_allows(Some("false")));
+        assert!(!env_value_allows(Some("no")));
+        assert!(env_value_allows(Some("1")));
+        assert!(env_value_allows(None));
     }
 
     #[test]

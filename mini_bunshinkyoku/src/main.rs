@@ -1904,6 +1904,12 @@ fn synth_utterance(
         && mini_bunshinkyoku::roles::role_of(speaker) == mini_bunshinkyoku::roles::Role::Mc
         && !work_dir.join("talk_mc.off").exists()
         && std::env::var("TALK_MC").as_deref() != Ok("0");
+    if is_manzai && !opts.talk_mc && zh_start.is_none() && matches!(state, AirState::Live | AirState::Beep) {
+        mini_bunshinkyoku::kanji_kana::validate_manzai_reading(
+            strip_factcheck_note(subtitle),
+            spoken_kana,
+        )?;
+    }
     use mini_bunshinkyoku::{air::VoiceTrack, kuda::synth::solo, roles::{cast_role,Role}};
     let masked = state == AirState::Beep;
     if (masked && beep_readings.is_empty()) || (!masked && !beep_readings.is_empty()) {

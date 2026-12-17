@@ -811,8 +811,10 @@ class Spool:
     def write(self, rnd: int, speaker: str, text: str, kind: str, brain: str, topic: str,
               role: str = "", extra: dict | None = None) -> int:
         seq = self.next_seq()
-        # 英字（芸名の Qwen/PC など）は M1 の読みに任せず、かなの読みを「字幕｜読み」で付ける
+        # 英字（芸名の Qwen/PC など）や CFStringTokenizer が空読みを返す熟語（溶鉄 等）は「字幕｜読み」でかな読みを添える
         kana = guard.tts_reading(text, {mc.CHAR[k]: mc.KANA[k] for k in KEYS})
+        if kind == "llm":
+            kana = mm.pre_normalize_empty_latin_kanji(kana)
         if kana != text and "｜" not in text:
             text = f"{text}｜{kana}"
         obj = {"seq": seq, "round": rnd, "speaker": speaker, "text": text, "kind": kind,
@@ -2720,7 +2722,9 @@ class Show:
         if not why and mm.mastery_on(self.work):
             same_sp = [t for kk, t in self.lines if kk == k]
             cur_stage = self._active_beat.stage if self._active_beat is not None else ""
-            why = mm.gei_quality_reason(text, prev_other, self._active_role, same_sp, stage=cur_stage)
+            why = mm.gei_quality_reason(
+                text, prev_other, self._active_role, same_sp, stage=cur_stage, allow_mix=self.lang_mix_on()
+            )
         if why:
             return None, why
         return text, None
@@ -2877,6 +2881,7 @@ class Show:
                 credit = f"{brain.model} {brain.label}" + (" 代役" if r["standin"] else "")
             else:
                 retry_map = {
+                    "kanji_reading_drop": " Avoid rare or isolated kanji compounds whose reading drops in TTS — rewrite using everyday spoken words or hiragana!",
                     "cliche_ending": " Avoid repeating the same sentence-ending catchphrase you just used; vary your Osaka ending!",
                     "generic_tsukkomi": " Do not use a bare なんでやねん alone — name the concrete object or claim from your partner's line (e.g. 〇〇ちゃうねん！ / 何が〇〇やねん！)!",
                     "lukewarm_tsukkomi": " Do not give a polite textbook compliment — cut sharply with a vivid Osaka everyday noun retort (e.g. どこの〇〇やねん！ / 商店街の〇〇ちゃうわ！)!",

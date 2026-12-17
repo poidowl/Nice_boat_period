@@ -3192,3 +3192,47 @@ fn manzai_six_pillars_bilabial_opening_and_palatal_ky_vot_invariance() {
         }
     }
 }
+
+#[cfg(test)]
+mod manzai_reading_contract_tests {
+    use super::*;
+    use crate::fuse::{inspect_event, GateOutcome, InputSource};
+    use crate::kanji_kana::validate_manzai_reading;
+
+    #[test]
+    fn youtetsu_survives_the_real_reading_and_score_for_both_seats() {
+        let subtitle = "画面が溶鉄ライブコーディング状態や！";
+        // Keep the two other words already resolved to make the test independent of
+        // CoreFoundation on Linux; the disputed source word is still raw kanji.
+        let queued = "画面が溶鉄ライブコーディング状態や！｜がめんが溶鉄ライブコーディングじょうたいや！";
+        let old_reading = "がめんがらいぶこーでぃんぐじょうたいや！";
+        for (speaker, seat) in [("PC", Seat::Pc), ("Mac", Seat::Mac)] {
+            let GateOutcome::Speak { subtitle: shown, spoken_kana, .. } =
+                inspect_event(speaker, queued, InputSource::Skit)
+            else {
+                panic!("the fixture should reach speech for {speaker}");
+            };
+            assert_eq!(shown, subtitle);
+            assert_eq!(spoken_kana, "がめんがようてつらいぶこーでぃんぐじょうたいや！");
+            assert!(validate_manzai_reading(&shown, old_reading).is_err());
+            assert!(validate_manzai_reading(&shown, &spoken_kana).is_ok());
+
+            let events = score(&spoken_kana, seat, 1.2).expect("duo speech plan").events;
+            let accepted: Vec<_> = events.iter().map(|e| e.raw.as_str()).collect();
+            assert!(
+                accepted.windows(4).any(|w| w == ["ヨ", "ー", "テ", "ツ"]),
+                "{speaker}: {accepted:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn missing_occurrence_or_remaining_kanji_is_not_a_success() {
+        assert!(validate_manzai_reading("溶鉄と溶鉄", "ようてつと").is_err());
+        assert!(validate_manzai_reading("溶鉄と溶鉄", "ようてつとヨウテツ").is_ok());
+        assert!(validate_manzai_reading("溶鋼と鍛鉄", "ようこうとたんてつ").is_ok());
+        assert!(validate_manzai_reading("溶鋼と鍛鉄", "ようこうと").is_err());
+        assert!(validate_manzai_reading("画面が読める", "画面がよめる").is_err());
+        assert!(validate_manzai_reading("もうええわ", "もうええわ！").is_ok());
+    }
+}
