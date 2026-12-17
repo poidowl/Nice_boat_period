@@ -465,6 +465,10 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - files: mini_bunshinkyoku/scripts/live_autodeploy.py, mini_bunshinkyoku/scripts/live_host_job.py, mini_bunshinkyoku/scripts/live_hosts.py
 - off: live_autodeploy.off, live_runner.off
 
+## 50eed94 2026-12-18 06:54 JST - MC: air Genesis MAXI from the station bank, badge actual route and retain AKINA fallback
+- files: mini_bunshinkyoku/scripts/render_sub_pgm.py, mini_bunshinkyoku/src/air.rs, mini_bunshinkyoku/src/kuda/akina.cjs, mini_bunshinkyoku/src/kuda/summit.rs, mini_bunshinkyoku/src/main.rs, mini_bunshinkyoku/work/tts_live.jsonl
+- off: none named
+
 ## Off switches referenced in code
 
 - air_watch.off: live dir absent; in mini_bunshinkyoku/scripts/air_watch.py
