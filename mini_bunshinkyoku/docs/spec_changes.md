@@ -389,6 +389,10 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - files: mini_bunshinkyoku/scripts/mc_brain.py, mini_bunshinkyoku/src/factcheck.rs
 - off: factcheck_v2.off
 
+## 472c980 2026-12-17 18:55 JST - feat(night-english): 22:00-06:00 JST English KOE1 voice broadcast + Japanese flash subtitles (SLOP night radio style)
+- files: mini_bunshinkyoku/scripts/manzai_loop.py, mini_bunshinkyoku/scripts/manzai_mastery.py, mini_bunshinkyoku/scripts/test_manzai_mastery.py, mini_bunshinkyoku/src/kuda/english.rs, mini_bunshinkyoku/src/kuda/synth.rs, mini_bunshinkyoku/src/kuda/talk.rs, mini_bunshinkyoku/src/m1_meter.rs, mini_bunshinkyoku/src/main.rs, mini_bunshinkyoku/src/stage.rs
+- off: duo_fs01.off, house_band.off, manzai_en.off, night_english.off, night_sleep.off, summit.off, talk_mc.off
+
 ## Off switches referenced in code
 
 - air_watch.off: live dir absent; in mini_bunshinkyoku/scripts/air_watch.py
@@ -406,7 +410,7 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - debayashi.off: live dir absent; in mini_bunshinkyoku/scripts/test_manzai_repo_dig.py
 - deploy_verify.off: live dir absent; in mini_bunshinkyoku/scripts/deploy_verify.py
 - duo_aizuchi.off: live dir absent; in mini_bunshinkyoku/src/main.rs
-- duo_fs01.off: live dir absent; in mini_bunshinkyoku/src/kuda/solo.rs
+- duo_fs01.off: live dir absent; in mini_bunshinkyoku/src/kuda/english.rs, mini_bunshinkyoku/src/kuda/solo.rs
 - duo_overlap.off: live dir absent; in mini_bunshinkyoku/src/main.rs
 - factcheck_v2.off: live dir absent; in mini_bunshinkyoku/scripts/mc_brain.py, mini_bunshinkyoku/src/factcheck.rs
 - hayakuchi_eq.off: live dir absent; in mini_bunshinkyoku/src/kuda/solo.rs
@@ -423,7 +427,7 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - manzai_beep.off: live dir absent; in mini_bunshinkyoku/scripts/manzai_loop.py, mini_bunshinkyoku/scripts/test_manzai_beep.py
 - manzai_debayashi.off: live dir absent; in mini_bunshinkyoku/scripts/manzai_repo_dig.py, mini_bunshinkyoku/scripts/test_manzai_mastery.py, mini_bunshinkyoku/scripts/test_manzai_repo_dig.py
 - manzai_edgy.off: live dir absent; in mini_bunshinkyoku/scripts/manzai_loop.py, mini_bunshinkyoku/scripts/test_manzai_beep.py
-- manzai_en.off: live dir absent; in mini_bunshinkyoku/scripts/manzai_loop.py
+- manzai_en.off: live dir absent; in mini_bunshinkyoku/scripts/manzai_loop.py, mini_bunshinkyoku/scripts/test_manzai_mastery.py
 - manzai_entertainer.off: live dir absent; in mini_bunshinkyoku/scripts/manzai_repo_dig.py, mini_bunshinkyoku/scripts/test_manzai_repo_dig.py
 - manzai_factcheck_trio.off: live dir absent; in mini_bunshinkyoku/scripts/manzai_repo_dig.py, mini_bunshinkyoku/scripts/test_manzai_repo_dig.py
 - manzai_lag_fix.off: live dir absent; in mini_bunshinkyoku/scripts/manzai_loop.py
@@ -441,6 +445,7 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - measured_bank_slots.off: live dir absent; in mini_bunshinkyoku/src/main.rs
 - measured_slots.off: live dir absent; in mini_bunshinkyoku/scripts/measured_slots.py
 - mouth_split.off: live dir absent; in mini_bunshinkyoku/src/main.rs, mini_bunshinkyoku/src/roles.rs
+- night_english.off: live dir absent; in mini_bunshinkyoku/scripts/manzai_loop.py, mini_bunshinkyoku/scripts/test_manzai_mastery.py, mini_bunshinkyoku/src/m1_meter.rs
 - night_sleep.off: live dir absent; in mini_bunshinkyoku/scripts/manzai_loop.py, mini_bunshinkyoku/scripts/test_manzai_mastery.py, mini_bunshinkyoku/src/m1_meter.rs, mini_bunshinkyoku/src/stage.rs
 - off..off: live dir absent; in mini_bunshinkyoku/src/nukumi_outfit.rs
 - pc_summit.off: live dir absent; in mini_bunshinkyoku/src/kuda/solo.rs, mini_bunshinkyoku/src/main.rs
