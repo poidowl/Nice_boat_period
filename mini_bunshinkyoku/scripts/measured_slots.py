@@ -9,6 +9,7 @@
   Mac応答時間 / PC応答時間   manzai_loop.log.jsonl の直近の行の ttft_ms
   Mac生成速度 / PC生成速度   同じく tok_s
   Mac消費電力 / PC消費電力 / 合計消費電力 / M1消費電力   power_watts.json（SwitchBot）
+  コード行数 / コードバイト数   browser_src/coop_module.good.js（画面に出てる最後に動作確認済みの版、measured_ts はそのファイルの更新時刻）
 古い計測は入れない（描画 60 秒、応答・速度 300 秒、電力 300 秒）。
 
 止めるには <work>/measured_slots.off を置く（次の書き込みで measured_metrics.json を消す）。
@@ -128,6 +129,19 @@ def collect(work: Path, now: float | None = None) -> list[dict]:
                 v = _num(pw.get(field))
                 if v is not None:
                     add(key, f"{v:.1f}ワット", ts)
+    # 4) いま画面に出てるライブコーディングのモジュール（最後に動作確認を通った版）の行数とバイト数
+    good = work / "browser_src" / "coop_module.good.js"
+    try:
+        raw = good.read_bytes()
+        mts = good.stat().st_mtime
+    except OSError:
+        raw = None
+    if raw:
+        text = raw.decode("utf-8", "replace")
+        n_lines = len(text.splitlines())
+        if n_lines > 0:
+            add("コード行数", f"{n_lines}行", mts)
+            add("コードバイト数", f"{len(raw)}バイト", mts)
     return rows
 
 

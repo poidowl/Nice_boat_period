@@ -73,5 +73,17 @@ class MeasuredSlotsTest(unittest.TestCase):
         self.assertTrue((self.d / ms.OFF_FILE).exists())
 
 
+
+    def test_code_lines_slot_from_aired_good_module(self):
+        import os
+        g = self.d / "browser_src" / "coop_module.good.js"
+        g.write_text("a\nb\nc\n", encoding="utf-8")
+        os.utime(g, (self.now - 7, self.now - 7))
+        (self.d / "browser_src" / "coop_module.js").write_text("x\n" * 50, encoding="utf-8")
+        rows = {r["key"]: r for r in ms.collect(self.d, self.now)}
+        self.assertEqual(rows["コード行数"]["value"], "3行")
+        self.assertEqual(rows["コード行数"]["measured_ts"], int(self.now - 7))
+        self.assertEqual(rows["コードバイト数"]["value"], "6バイト")
+
 if __name__ == "__main__":
     unittest.main()
