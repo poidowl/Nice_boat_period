@@ -2471,15 +2471,15 @@ function shape(peaks, level2) {
 }
 
 // Demon-resolver ERB pole-zero vocal tract + continuous glottal slope (-8.2 dB/oct) + Sundberg F0-F1 tracking + living wisp micro-motion
-function shapeDemonVoiced(f0, F1in, F2in, F3in, G1scale, level2, tSec, uMora, tailAmt, isNasal) {
+function shapeDemonVoiced(f0, F1in, F2in, F3in, G1scale, level2, tSec, uMora, tailAmt, isNasal, smile) {
   const wA = 0.6 * Math.sin(6.2831853 * 1.25 * tSec + 0.7) + 0.4 * Math.sin(6.2831853 * 2.6 * tSec + 2.1);
   const wB = 0.6 * Math.sin(6.2831853 * 1.65 * tSec + 1.4) + 0.4 * Math.sin(6.2831853 * 3.5 * tSec + 3.9);
   const wC = 0.6 * Math.sin(6.2831853 * 2.15 * tSec + 2.8) + 0.4 * Math.sin(6.2831853 * 4.4 * tSec + 0.5);
   const wispLift = clampD(0.5 + 0.25 * wA, 0, 1);
 
   let effF1 = clampD(F1in + 7 * wA, 220, 1050);
-  let effF2 = clampD(F2in + 26 * wB, 720, 3150);
-  let effF3 = clampD(F3in + 40 * wC, 2100, 3950);
+  let effF2 = clampD(F2in * (1 + 0.055 * smile) + 26 * wB, 720, 3150);
+  let effF3 = clampD(F3in * (1 + 0.045 * smile) + 40 * wC, 2100, 3950);
   const effF4 = clampD(4050 + 50 * wA - 35 * wC, 3650, 4750);
 
   let g1Boost = 0;
@@ -2501,8 +2501,8 @@ function shapeDemonVoiced(f0, F1in, F2in, F3in, G1scale, level2, tSec, uMora, ta
   const bw2 = 1.32 * (1 + 0.06 * wB);
   const bw3 = 1.58 * (1 + 0.06 * wC);
   const G1 = (13.2 + g1Boost) * clampD(G1scale, 0.35, 1.35);
-  const G2 = isNasal ? 4.5 : 15.2;
-  const G3 = isNasal ? 3.5 : 8.8 + 1.2 * wispLift;
+  const G2 = isNasal ? 4.5 : 15.2 + 2.5 * smile;
+  const G3 = isNasal ? 3.5 : 8.8 + 1.2 * wispLift + 3.5 * smile;
 
   const row = centres.map((f) => {
     if (f < 80) return 0;
@@ -2607,14 +2607,19 @@ function grammar(src2, phones2, profile, params, style = articulation) {
       const hz = baseHz * microPitch;
       const edgeEnv = voicedHere ? (.40+.20*voiced(t-2)+.20*voiced(t+2)+.10*voiced(t-4)+.10*voiced(t+4)) : 0;
       const share = voicedHere ? profile.periodicShare : 0;
-      phonation[curve.length] = {hz,share,clear: time >= m.b && !p.bands.some(([a,b])=> time>=a-.015 && time<=b+.015)};
       const air = (profile.airShare[v] || 0)*(1-.30*share);
       const airPeaks = profile.air.map(([f, w, x]) => [f, w, x * air * profile.airLevel]);
       const shimmerDb = 0.42 * Math.sin(6.2831853 * 3.7 * time + 1.2) + 0.28 * Math.sin(6.2831853 * 6.3 * time + 0.5);
       const inConsBand = p.bands.some(([a, b]) => time >= a - 0.015 && time <= b + 0.015);
       const lvl = (profile.loudness[v] || 0) * 10 ** ((p.loud[t] + shimmerDb) / 20) * (voicedHere ? (0.35 + 0.65 * edgeEnv) : 1);
+      phonation[curve.length] = {hz,share};
+      // Lift oral resonance through the vowel, easing out before the next mora.
+      const progress = clampD((time - m.b) / Math.max(.02, m.e - m.b), 0, 1);
+      const smile = voicedHere && !inConsBand && v !== "N"
+        ? Math.sin(Math.PI * progress) ** 2 * edgeEnv
+        : 0;
       const oral = voicedHere
-        ? shapeDemonVoiced(hz, p.F1[t], p.F2[t], p.F3[t], p.G1[t], lvl, time, clampD((time - m.b) / Math.max(0.02, m.e - m.b), 0, 1), end, v === "N")
+        ? shapeDemonVoiced(hz, p.F1[t], p.F2[t], p.F3[t], p.G1[t], lvl, time, progress, end, v === "N", smile)
         : (inConsBand
             ? shape([
                 [p.F1[t], profile.widths[0] * 1.12, profile.levels[0] * p.G1[t] * 0.35],

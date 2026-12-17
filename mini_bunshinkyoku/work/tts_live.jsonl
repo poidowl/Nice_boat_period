@@ -1,1 +1,1 @@
-{"kind":"CODE","file":"akina","title":"ぬくみ　母音の厚みと子音の強さ","detail":"周囲の声量に合わせて摩擦音を調整","en":"Link friction to nearby vowel levels","code":"gain2 * profile.frictionLevel * edge * pressure","result":"間と音程を維持 3bdf0b5"}
+{"kind":"TEST","file":"akina","title":"ぬくみ　母音の途中でほほえむ","detail":"母音の真ん中で響きを明るく","en":"Lift resonance through each vowel","code":"smile = sin(pi * progress)^2 * edgeEnv","result":"17文で口の動きと長さを維持"}
