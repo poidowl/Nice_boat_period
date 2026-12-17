@@ -346,6 +346,10 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - files: mini_bunshinkyoku/src/stage.rs
 - off: none named
 
+## 3621fc0 2026-12-17 16:16 JST - feat(neogeo-2d): perspective raster floor, 1-frame hit-stop flash & CRT scanlines
+- files: mini_bunshinkyoku/src/stage.rs
+- off: none named
+
 ## Off switches referenced in code
 
 - air_watch.off: live dir absent; in mini_bunshinkyoku/scripts/air_watch.py
