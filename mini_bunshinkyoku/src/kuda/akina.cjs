@@ -260,10 +260,10 @@ function sharpen(z, exponent = 0, radius = 5) {
 var FS01_SR = 48e3;
 var FS01_HOP = 480;
 var FS01_WIN = 2 * FS01_HOP;
-var FS01_ATOMS = 10;
+var FS01_ATOMS = 24;
 var FS01_RES_BANDS = 12;
 var FS01_HEADER_BYTES = 16;
-var FS01_ROW_BYTES = 52;
+var FS01_ROW_BYTES = 108;
 var FS01_ENC_FFT = 2048;
 var TWO_PI = 2 * Math.PI;
 var FS01_HANN = new Float64Array(FS01_WIN);
@@ -357,7 +357,7 @@ function buildFs01Bytes(rows, sampleCount = rows.length * FS01_HOP) {
     const res = row.resLevels || [];
     for (let b = 0; b < FS01_RES_BANDS; b++) {
       const lvl = res[b] || 0;
-      buf[off + 40 + b] = lvl > 0 ? packFs01Level(lvl) : 0;
+      buf[off + 96 + b] = lvl > 0 ? packFs01Level(lvl) : 0;
     }
   }
   return buf;
@@ -421,11 +421,10 @@ function emit(curve, centres2, {
   phaseReset, phonation
 } = {}) {
   let clock = 0, previous = 0;
-  const phaseBank = new Float64Array(20);
-  const prevFreqBank = new Float64Array(20);
+  const phaseBank = new Float64Array(26);
+  const prevFreqBank = new Float64Array(26);
   let prevPicked = new Set();
   const prevRes = new Float64Array(12);
-  let prevAtoms = [];
   let uniform = stream(seed);
   let inPhrase = false;
   const spectrum = bank(centres2);
@@ -436,21 +435,11 @@ function emit(curve, centres2, {
       const tailRes = Array(12).fill(0);
       let anyTail = false;
       for (let b = 0; b < 12; b++) {
-        prevRes[b] *= 0.64;
+        prevRes[b] *= 0.48;
         if (prevRes[b] > 1e-4) { tailRes[b] = prevRes[b]; anyTail = true; }
         else prevRes[b] = 0;
       }
-      const tailAtoms = [];
-      for (const a of prevAtoms) {
-        const nm = a.mag * 0.42;
-        if (nm > 3e-4) {
-          const ph = (a.phaseRad + tau * 0.01 * a.freqHz) % tau;
-          tailAtoms.push({ h: a.h, freqHz: a.freqHz, mag: nm, phaseRad: ph });
-          anyTail = true;
-        }
-      }
-      prevAtoms = tailAtoms;
-      rows.push({ atoms: tailAtoms, resLevels: tailRes });
+      rows.push({ atoms: [], resLevels: tailRes });
       previous = 0;
       prevFreqBank.fill(0);
       prevPicked.clear();
@@ -474,7 +463,7 @@ function emit(curve, centres2, {
     const note = phonation?.[t];
     if (note?.share) {
       const {hz, share} = note;
-      const maxOrder = 14;
+      const maxOrder = 24;
       previous = hz;
       // Advance continuous phase for ALL harmonics using exact quantized FS01 frequencies (0.000 rad OLA click!)
       for (let h = 1; h <= maxOrder; h++) {
@@ -483,9 +472,9 @@ function emit(curve, centres2, {
         phaseBank[h] = (phaseBank[h] + tau * 0.005 * (fPrev + qHz)) % tau;
         prevFreqBank[h] = qHz;
       }
-      for (let h = 1; h <= maxOrder && h*hz < 4200; h++) {
+      for (let h = 1; h <= maxOrder && h*hz < 7800; h++) {
         let power = 0;
-        const lock = share * Math.min(1, Math.max(0, (4300 - h*hz) / 1000));
+        const lock = share * Math.min(1, Math.max(0, (8000 - h*hz) / 1800));
         for (let k = Math.ceil((h-.5)*hz/50); k < Math.ceil((h+.5)*hz/50); k++) {
           if (k < 1 || k >= z.length) continue;
           const take = z[k]*lock;
@@ -495,20 +484,20 @@ function emit(curve, centres2, {
         if (power > 1e-10) {
           const mag = Math.sqrt(2*power)*scale*budget;
           // Gentle natural glottal phase dispersion (no harsh metallic buzz)
-          const disp = (h <= 3 ? -0.08 * (h - 1) : 0.29 * (h - 3) * (h - 3) + 1.12 * Math.sin(h * 2.399963));
+          const disp = (h === 1 ? 0 : h === 2 ? -0.52 : h === 3 ? -0.95 : 0.26 * (h - 3) * (h - 3) + 1.05 * Math.sin(h * 2.399963));
           atoms.push({h, freqHz: packFs01Freq(h * hz) * 0.25, mag, phaseRad: (phaseBank[h] + disp) % tau});
         }
       }
       // Lock H1 & H2 in slots 0..1 + apply +2.5 dB (1.33x) slot hysteresis to eliminate 100 Hz harmonic chatter!
-      if (atoms.length > 10) {
+      if (atoms.length > 24) {
         const pinned = atoms.filter(a => a.h <= 2);
         const restAtoms = atoms.filter(a => a.h > 2).sort((a,b) => {
           const sa = a.mag * (prevPicked.has(a.h) ? 1.33 : 1.0);
           const sb = b.mag * (prevPicked.has(b.h) ? 1.33 : 1.0);
           return sb - sa;
         });
-        const keep = restAtoms.slice(0, Math.max(0, 10 - pinned.length));
-        const drop = restAtoms.slice(Math.max(0, 10 - pinned.length));
+        const keep = restAtoms.slice(0, Math.max(0, 24 - pinned.length));
+        const drop = restAtoms.slice(Math.max(0, 24 - pinned.length));
         for (const a of drop) {
           const k = Math.round(a.freqHz/50);
           if (k >= 1 && k < z.length) z[k] += .5*(a.mag/(scale*budget))**2;
@@ -563,7 +552,9 @@ function emit(curve, centres2, {
       uniform();
     }
     const resLevels = residual(z).map((x, bi) => {
-      let target = x * scale * air * (bi >= 10 ? 0.24 : bi === 9 ? 0.48 : bi === 8 ? 0.72 : 1.0);
+      const vShare = note?.share || 0;
+      const voicedClean = vShare > 0 ? (bi <= 1 ? (1 - 0.94 * vShare) : bi <= 4 ? (1 - 0.86 * vShare) : bi === 5 ? (1 - 0.65 * vShare) : 1.0) : 1.0;
+      let target = x * scale * air * voicedClean * (bi >= 10 ? 0.36 : bi === 9 ? 0.60 : bi === 8 ? 0.82 : 1.0);
       if (bi >= 6) {
         const prev = prevRes[bi];
         if (prev > 1e-5) {
@@ -578,7 +569,6 @@ function emit(curve, centres2, {
       prevRes[bi] = target;
       return target;
     });
-    prevAtoms = atoms.map(a => ({ h: a.h, freqHz: a.freqHz, mag: a.mag, phaseRad: a.phaseRad }));
     rows.push({ atoms, resLevels });
   }
   return buildFs01Bytes(rows);
@@ -2088,10 +2078,10 @@ var settings_default = {
 var FS01_SR2 = 48e3;
 var FS01_HOP2 = 480;
 var FS01_WIN2 = 2 * FS01_HOP2;
-var FS01_ATOMS2 = 10;
+var FS01_ATOMS2 = 24;
 var FS01_RES_BANDS2 = 12;
 var FS01_HEADER_BYTES2 = 16;
-var FS01_ROW_BYTES2 = 52;
+var FS01_ROW_BYTES2 = 108;
 var FS01_ENC_FFT2 = 2048;
 var TWO_PI2 = 2 * Math.PI;
 var FS01_HANN2 = new Float64Array(FS01_WIN2);
@@ -2182,7 +2172,7 @@ function parseFs01Bytes(buf) {
     const resCodes = new Uint8Array(FS01_RES_BANDS2);
     const resLevels = new Float64Array(FS01_RES_BANDS2);
     for (let b = 0; b < FS01_RES_BANDS2; b++) {
-      const q = u8[off + 40 + b];
+      const q = u8[off + 96 + b];
       resCodes[b] = q;
       resLevels[b] = unpackFs01Level2(q);
     }
@@ -2460,20 +2450,20 @@ var voice = {
   alpha: 1.15,
   alpha3: 1.3,
   loudness: { a: 1, i: 0.86, u: 0.72, e: 1, o: 0.82, N: 0.58, cl: 0 },
-  air: [[4400, 450, 0.30], [5800, 550, 0.14]],
+  air: [[4500, 550, 0.22], [6600, 800, 0.18]],
   airShare: { a: 0.38, i: 0.48, u: 0.30, e: 0.40, o: 0.18, N: 0.14 },
   hiss: { s: 6200, z: 6000, ts: 6400, sh: 4600, ch: 4400, j: 4400, f: 3600, k: 2900, t: 4600, p: 1700, h: 2700 },
-  airLevel: 0.095,
+  airLevel: 0.11,
   frictionLevel: 0.10
 };
 var centres = Array.from({ length: 52 }, (_, i) => 950 * Math.expm1(i * Math.log1p(12e3 / 950) / 51));
-function shape(peaks, level2, bridgeGain = 0) {
+function shape(peaks, level2, bridge = 0) {
   const row = centres.map((f) => {
-    // Natural continuous pharyngeal-oral vocal-tract bridge (fills midHollow without sub-400Hz boom)
-    let s = bridgeGain > 0 ? bridgeGain / (1 + Math.pow((f - 1420) / 720, 2)) + 0.35 * bridgeGain / (1 + Math.pow(f / 900, 2)) : 0;
+    let s = bridge > 0 ? bridge / (1 + Math.pow((f - 1450) / 680, 2)) : 0;
     for (const [hz, width, height] of peaks) {
       const x = (f - hz) / width;
-      s += height / (1 + 0.78 * x * x);
+      const x2 = x * x;
+      s += height * (0.65 * Math.exp(-0.5 * x2) + 0.35 / (1 + 0.80 * x2));
     }
     return s;
   });
@@ -2520,14 +2510,14 @@ function grammar(src2, phones2, profile, params, style = articulation) {
       const share = voicedHere ? profile.periodicShare*(.40+.20*voiced(t-2)+.20*voiced(t+2)+.10*voiced(t-4)+.10*voiced(t+4)) : 0;
       phonation[curve.length] = {hz,share,clear: time >= m.b && !p.bands.some(([a,b])=> time>=a-.015 && time<=b+.015)};
       const air = (profile.airShare[v] || 0)*(1-.30*share);
-      const h1Body = voicedHere ? [[hz, 85, 1.32 * share]] : [];
+      const h1Body = voicedHere ? [[hz, 82, 1.12 * share], [4150, 560, 0.065 * share], [6200, 950, 0.022 * share]] : [];
       const oral = shape([
         ...h1Body,
-        [p.F1[t], profile.widths[0] * 1.12, profile.levels[0] * p.G1[t] * 0.86],
-        [p.F2[t], profile.widths[1] * 1.18, profile.levels[1] * 1.04],
-        [p.F3[t], profile.widths[2] * 1.12, profile.levels[2] * 0.43],
+        [p.F1[t], profile.widths[0] * 1.12, profile.levels[0] * p.G1[t] * 0.90],
+        [p.F2[t], profile.widths[1] * 1.16, profile.levels[1] * 1.04],
+        [p.F3[t], profile.widths[2] * 1.10, profile.levels[2] * 0.40],
         ...profile.air.map(([f, w, x]) => [f, w, x * air * profile.airLevel])
-      ], (profile.loudness[v] || 0) * 10 ** (p.loud[t] / 20), voicedHere ? 0.16 * share : 0);
+      ], (profile.loudness[v] || 0) * 10 ** (p.loud[t] / 20), voicedHere ? 0.08 * share : 0);
       for (const [a, b, hz, gain2] of p.bands) {
         const distance = Math.max(a - time, time - b, 0);
         if (distance > 0.015) continue;
@@ -2580,20 +2570,5 @@ for (const x of y) {
 }
 (0, import_strict3.default)(Number.isFinite(sum) && peak > 1e-5);
 var gain = Math.min(0.82 / peak, 0.063 / Math.sqrt(sum / y.length));
-// Split-band (>900 Hz) flat-magnitude 2-stage Schroeder All-Pass diffuser (2.27 ms & 3.60 ms @ 48 kHz)
-var lpState = 0, lpAlpha = 0.112; // ~900 Hz 1-pole crossover @ 48 kHz
-var ap1D = 109, ap1G = 0.28, ap1X = new Float64Array(ap1D), ap1Y = new Float64Array(ap1D), ap1I = 0;
-var ap2D = 173, ap2G = 0.22, ap2X = new Float64Array(ap2D), ap2Y = new Float64Array(ap2D), ap2I = 0;
-for (let i = 0; i < y.length; i++) {
-  const x0 = y[i];
-  lpState += lpAlpha * (x0 - lpState);
-  const hi = x0 - lpState;
-  const h1 = -ap1G * hi + ap1X[ap1I] + ap1G * ap1Y[ap1I];
-  ap1X[ap1I] = hi; ap1Y[ap1I] = h1; if (++ap1I === ap1D) ap1I = 0;
-  const h2 = -ap2G * h1 + ap2X[ap2I] + ap2G * ap2Y[ap2I];
-  ap2X[ap2I] = h1; ap2Y[ap2I] = h2; if (++ap2I === ap2D) ap2I = 0;
-  const s = (lpState + h2) * gain;
-  const cl = s > 0.98 ? 0.98 : s < -0.98 ? -0.98 : s;
-  out.writeInt16LE(Math.round(cl * 32767), 4 + 4 * marks.length + 2 * i);
-}
+for (let i = 0; i < y.length; i++) out.writeInt16LE(Math.round(y[i] * gain * 32767), 4 + 4 * marks.length + 2 * i);
 process.stdout.write(out);
