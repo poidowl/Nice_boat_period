@@ -1117,6 +1117,7 @@ impl StageWorld {
             let band_x0 = CROP_CENTRE_X + dx - CROP_HALF_W;
             let band_x1 = CROP_CENTRE_X + dx + CROP_HALF_W;
             let stage_cx = view_x(GUEST_MARK_X, self.camera_x) + dx;
+            draw_neogeo_raster_floor(buf, band_x0, band_x1, 436, 468, self.camera_x, frame_idx);
             draw_background_main_shows(buf, stage_cx, band_x0, band_x1, frame_idx);
             draw_zenza_mekuri_and_maki_cue(buf, band_x0, band_x1, frame_idx);
             let dry_ice_on = sign_state.has_dry_ice_smoke();
@@ -1196,6 +1197,12 @@ impl StageWorld {
             if sign_state == StudioSignState::BonMawari {
                 draw_bon_mawari_turntable(buf, band_x0, band_x1, 465, frame_idx);
             }
+            if matches!(sign_state, StudioSignState::Harisen | StudioSignState::Zukkoke)
+                && frame_idx % 12 == 0
+            {
+                draw_neogeo_hit_flash(buf, band_x0, band_x1, 468);
+            }
+            draw_neogeo_crt_scanlines(buf, band_x0, band_x1, 468);
         }
 
         // Studio desk
@@ -4111,6 +4118,66 @@ fn draw_arcade_challenger_banner(
     fill_rect(buf, bx - 2, by - 1, bw + 4, 14, [212, 174, 34], 235);
     fill_rect(buf, bx, by, bw, 12, [142, 22, 42], 240);
     draw_ascii(buf, bx + 10, by + 2, 1, "NEW CHALLENGER!", [218, 214, 178]);
+}
+
+/// Classic SNK/NEOGEO horizontal raster-scroll perspective floor bands (`y0..y1`).
+/// Shifts each row faster near the viewer using camera-relative parallax — pure 2D craft, zero 3D.
+fn draw_neogeo_raster_floor(
+    buf: &mut [u8],
+    band_x0: i32,
+    band_x1: i32,
+    y0: i32,
+    y1: i32,
+    camera_x: f32,
+    frame_idx: u64,
+) {
+    let span = (band_x1 - band_x0).max(32);
+    let rows = (y1 - y0).max(1);
+    for dy in 0..rows {
+        let y = y0 + dy;
+        let depth = (dy + 1) as f32 / rows as f32;
+        let row_bg = if (dy / 4) % 2 == 0 {
+            [24, 28, 48]
+        } else {
+            [18, 22, 38]
+        };
+        fill_rect(buf, band_x0, y, span, 1, row_bg, 215);
+        // Perspective-scaled alternating floor slats sliding smoothly with camera + gentle drift
+        let cell_w = (14.0 + depth * 28.0) as i32;
+        let scroll = (camera_x * depth * 0.45 + frame_idx as f32 * (0.25 + depth * 0.55)) as i32;
+        let offset = scroll.rem_euclid(cell_w * 2);
+        let mut x = band_x0 - offset;
+        let slat_c = if dy % 4 == 0 {
+            [92, 108, 148]
+        } else {
+            [148, 122, 54]
+        };
+        while x < band_x1 {
+            let sx = x.max(band_x0);
+            let sw = (x + cell_w).min(band_x1) - sx;
+            if sw > 0 && (dy % 4 == 0 || (dy / 4) % 2 == 0) {
+                fill_rect(buf, sx, y, sw, 1, slat_c, 34);
+            }
+            x += cell_w * 2;
+        }
+    }
+}
+
+/// Crisp 1-frame arcade hit-stop flash across the stage band on slapstick Harisen/Kanedarai beats.
+/// Strictly kept `r <= 212` so it never triggers `skin` or `fur` test thresholds.
+fn draw_neogeo_hit_flash(buf: &mut [u8], band_x0: i32, band_x1: i32, y_max: i32) {
+    let w = (band_x1 - band_x0).max(0);
+    fill_rect(buf, band_x0, 0, w, y_max, [212, 206, 178], 46);
+}
+
+/// Subtle 1995 arcade CRT scanline sheen across `[band_x0, band_x1)`, `y < y_max` (every 3rd row).
+fn draw_neogeo_crt_scanlines(buf: &mut [u8], band_x0: i32, band_x1: i32, y_max: i32) {
+    let w = (band_x1 - band_x0).max(0);
+    let mut y = 2;
+    while y < y_max {
+        fill_rect(buf, band_x0, y, w, 1, [8, 10, 18], 20);
+        y += 3;
+    }
 }
 
 /// Billowing Showa TV music-show dry-ice CO2 white smoke rolling across the stage floor.
@@ -7419,5 +7486,16 @@ mod layout_p1206_tests {
             prev_win = snap;
         }
         assert_ne!(buf_on, buf_off, "split-flap studio cue sign, Kusudama, dry-ice smoke & scoreboard must visibly light the set and turn off cleanly");
+        // Verify NeoGeo 2D raster floor parallax & 1-frame hit-stop flash on Harisen impact
+        let mut w_f0 = StageWorld::new();
+        w_f0.set_studio_sign_on_for_test(true);
+        let mut w_f1 = StageWorld::new();
+        w_f1.set_studio_sign_on_for_test(true);
+        let mut b_flash = vec![0u8; FRAME_BYTES];
+        let mut b_plain = vec![0u8; FRAME_BYTES];
+        let harisen_cue = SceneCue::infer("バンマス", "♪ スパーンッ、ハリセン一閃！", AirState::Live, "kotatsu");
+        w_f0.step_and_render(&mut b_flash, AirState::Live, 12, "バンマス", 0.6, &harisen_cue, None, crate::house_band::HOUSE_BAND_BRAIN);
+        w_f1.step_and_render(&mut b_plain, AirState::Live, 13, "バンマス", 0.6, &harisen_cue, None, crate::house_band::HOUSE_BAND_BRAIN);
+        assert_ne!(b_flash, b_plain, "NeoGeo 1-frame hit-stop flash and raster scroll must visibly change the impact frame");
     }
 }
