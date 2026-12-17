@@ -1132,7 +1132,7 @@ impl StageWorld {
 
             draw_theater_hardwood_floor(buf, band_x0, band_x1, 440, 468, self.camera_x);
             draw_background_main_shows(buf, stage_cx, band_x0, band_x1, frame_idx);
-            draw_zenza_mekuri_and_maki_cue(buf, band_x0, band_x1, frame_idx);
+            draw_zenza_mekuri_and_maki_cue(buf, band_x0, band_x1, sign_state, frame_idx);
             let dry_ice_on = !in_tame && sign_state.has_dry_ice_smoke();
             if !in_tame && sign_state.is_festive() {
                 draw_showbiz_searchlights(buf, band_x0, band_x1, frame_idx);
@@ -1202,6 +1202,9 @@ impl StageWorld {
             }
             if sign_state == StudioSignState::BonMawari {
                 draw_bon_mawari_turntable(buf, band_x0, band_x1, 465, frame_idx);
+            }
+            if sign_state == StudioSignState::Eyecatch {
+                draw_showbiz_eyecatch_card(buf, stage_cx, band_x0, band_x1, frame_idx);
             }
         }
 
@@ -2718,6 +2721,7 @@ fn draw_house_band_actor(
             | "kusudama"
             | "harisen"
             | "bon_mawari"
+            | "eyecatch"
     );
     let groove_bob = if active {
         let spd = if is_sad { 0.14 } else { 0.34 };
@@ -3218,6 +3222,12 @@ fn format_studio_scoreboard_line(
     pc_tok_s: f64,
     frame_idx: u64,
 ) -> String {
+    if sign == StudioSignState::Eyecatch {
+        return "STAY TUNED CH8".to_string();
+    }
+    if sign == StudioSignState::Yoisho {
+        return "OOGIRI ZABUTON".to_string();
+    }
     let has_speed = mac_tok_s > 0.0 || pc_tok_s > 0.0;
     let page = (frame_idx / 150) % 3;
     if sign == StudioSignState::BestTen || (has_speed && page == 0) {
@@ -3263,6 +3273,7 @@ enum StudioSignState {
     Kusudama,
     Harisen,
     BonMawari,
+    Eyecatch,
     BeepHazard,
 }
 
@@ -3286,6 +3297,7 @@ impl StudioSignState {
                 "kanedarai" => Self::Zukkoke,
                 "harisen" => Self::Harisen,
                 "bon_mawari" => Self::BonMawari,
+                "eyecatch" => Self::Eyecatch,
                 "kusudama" => Self::Kusudama,
                 "drumroll" => Self::Drumroll,
                 "rimshot" => Self::Laugh,
@@ -3338,6 +3350,7 @@ impl StudioSignState {
                 | Self::Kusudama
                 | Self::Harisen
                 | Self::BonMawari
+                | Self::Eyecatch
         )
     }
 
@@ -3352,7 +3365,7 @@ impl StudioSignState {
         match self {
             Self::Jackpot | Self::BestTen | Self::Kusudama => 6,
             Self::CurtainUp | Self::Showtime | Self::Applause | Self::Yoisho | Self::BonMawari => 5,
-            Self::Laugh | Self::Drumroll => 4,
+            Self::Laugh | Self::Drumroll | Self::Eyecatch => 4,
             Self::Harisen => 3,
             Self::OnAirStandby | Self::BeepHazard => 2,
             Self::SadOoh | Self::Zukkoke => 1,
@@ -3375,6 +3388,7 @@ impl StudioSignState {
             Self::Kusudama => "KUSUDAMA!",
             Self::Harisen => "HARISEN!",
             Self::BonMawari => "NEXT ACT!",
+            Self::Eyecatch => "EYE CATCH",
             Self::BeepHazard => "BEEP!",
         }
     }
@@ -3397,6 +3411,7 @@ impl StudioSignState {
             Self::Kusudama => ([250, 204, 28], [244, 68, 92], true),
             Self::Harisen => ([244, 68, 92], [250, 196, 36], true),
             Self::BonMawari => ([52, 218, 120], [245, 158, 11], true),
+            Self::Eyecatch => ([212, 182, 56], [56, 206, 136], true),
             Self::BeepHazard => ([251, 180, 20], [244, 68, 52], true),
         }
     }
@@ -4056,17 +4071,24 @@ fn draw_zenza_mekuri_and_maki_cue(
     buf: &mut [u8],
     band_x0: i32,
     band_x1: i32,
+    sign: StudioSignState,
     frame_idx: u64,
 ) {
-    // Left-corner Yose `ZENZA` (前座) mekuri stand
+    // Left-corner wooden Yose mekuri flip-card stand — flips to Featured Corner title when active!
     let mx = (band_x0 + 8).max(band_x0 + 2);
     let my = 414;
     if mx + 44 < band_x1 - 4 {
+        let (top_tag, bot_tag) = match sign {
+            StudioSignState::BestTen => ("TOP10", "CORNR"),
+            StudioSignState::Yoisho => ("OGIRI", "YOSE"),
+            StudioSignState::Eyecatch => ("CH.88", "CM-ID"),
+            _ => ("ZENZA", "OPEN"),
+        };
         fill_rect(buf, mx, my, 40, 50, [86, 56, 30], 240);
         fill_rect(buf, mx + 3, my + 4, 34, 40, [204, 198, 174], 240);
-        draw_ascii(buf, mx + 5, my + 12, 1, "ZENZA", [34, 36, 48]);
+        draw_ascii(buf, mx + 5, my + 12, 1, top_tag, [34, 36, 48]);
         fill_rect(buf, mx + 6, my + 24, 28, 2, [176, 36, 48], 220);
-        draw_ascii(buf, mx + 8, my + 30, 1, "OPEN", [64, 62, 72]);
+        draw_ascii(buf, mx + 5, my + 30, 1, bot_tag, [64, 62, 72]);
     }
 
     // Impatient stagehand `MAKI!` cue card peeking from the right wing during the back half of each show
@@ -4184,6 +4206,48 @@ fn draw_theater_house_swell(buf: &mut [u8], band_x0: i32, band_x1: i32, rem_fram
     if alpha > 0 {
         fill_rect(buf, band_x0, 0, w, 468, [208, 176, 74], alpha);
     }
+}
+
+/// Stage Breathing Form II (`舞台の呼吸・弐の型`): classy late-night TV Station-ID Eyecatch bumper card
+/// displayed during commercial-break / corner-transition vibraphone jingles (`StudioSignState::Eyecatch`).
+fn draw_showbiz_eyecatch_card(
+    buf: &mut [u8],
+    stage_cx: i32,
+    band_x0: i32,
+    band_x1: i32,
+    frame_idx: u64,
+) {
+    let cw = 196.min((band_x1 - band_x0 - 28).max(120));
+    let ch = 68;
+    let cx = (stage_cx - cw / 2).clamp(band_x0 + 14, band_x1 - cw - 14);
+    let cy = 166;
+    // Double brass-gold frame + midnight velvet station plaque (`r <= 210`)
+    fill_rect(buf, cx - 3, cy - 3, cw + 6, ch + 6, [206, 172, 54], 240);
+    fill_rect(buf, cx, cy, cw, ch, [18, 24, 44], 245);
+    fill_rect(buf, cx + 4, cy + 4, cw - 8, 2, [156, 128, 44], 210);
+    fill_rect(buf, cx + 4, cy + ch - 6, cw - 8, 2, [156, 128, 44], 210);
+
+    // 4-note jazz vibraphone equalizer bars on the left
+    const CHIME_COLS: [[u8; 3]; 4] = [
+        [208, 176, 56],
+        [56, 204, 136],
+        [82, 152, 226],
+        [206, 76, 112],
+    ];
+    for b in 0..4i32 {
+        let bounce = (((frame_idx as f32) * 0.36 + (b as f32) * 0.9).sin().abs() * 22.0) as i32;
+        let bh = (10 + bounce).min(34);
+        let bx = cx + 14 + b * 9;
+        let by = cy + 50 - bh;
+        fill_rect(buf, bx, by, 6, bh, CHIME_COLS[b as usize], 235);
+    }
+
+    // Station-ID typography
+    let tx = cx + 56;
+    draw_ascii(buf, tx, cy + 14, 1, "BUNSHIN TV CH.88", [208, 182, 76]);
+    fill_rect(buf, tx, cy + 26, (cw - 68).max(40), 2, [186, 46, 68], 225);
+    draw_ascii(buf, tx, cy + 33, 1, "EYE-CATCH BUMPER", [208, 212, 224]);
+    draw_ascii(buf, tx, cy + 46, 1, "STAY TUNED...", [124, 188, 156]);
 }
 
 /// Billowing Showa TV music-show dry-ice CO2 white smoke rolling across the stage floor.
@@ -7511,5 +7575,22 @@ mod layout_p1206_tests {
         // Release into BestTen climax -> warm house-light swell fires!
         w_tame.step_and_render(&mut b_tame, AirState::Live, 9, "バンマス", 0.6, &cue, None, crate::house_band::HOUSE_BAND_BRAIN);
         assert!(w_tame.tame_release_frames > 0, "breaking out of Drumroll into payoff must fire warm house-lights release swell");
+        // Verify Stage Breathing Form II (`舞台の呼吸・弐の型`): Eyecatch bumper card & Corner scoreboard lines
+        assert_eq!(
+            StudioSignState::resolve(AirState::Live, ActingMood::HypeJump, false, true, 0.9, "バンマス", "eyecatch"),
+            StudioSignState::Eyecatch,
+        );
+        assert_eq!(
+            format_studio_scoreboard_line(StudioSignState::Eyecatch, 40.0, 35.0, 0),
+            "STAY TUNED CH8",
+        );
+        assert_eq!(
+            format_studio_scoreboard_line(StudioSignState::Yoisho, 40.0, 35.0, 0),
+            "OOGIRI ZABUTON",
+        );
+        let eye_cue = SceneCue::infer("バンマス", "♪ パッパラ・ポンッ、チャンネルはそのままで！", AirState::Live, "kotatsu");
+        assert_eq!(eye_cue.gene_spec, "eyecatch");
+        let mut b_eye = vec![0u8; FRAME_BYTES];
+        w_tame.step_and_render(&mut b_eye, AirState::Live, 20, "バンマス", 0.6, &eye_cue, None, crate::house_band::HOUSE_BAND_BRAIN);
     }
 }

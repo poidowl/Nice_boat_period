@@ -1846,6 +1846,18 @@ class Show:
             self._round_opened_with_bumper = True
         return seq
 
+    def _maybe_eyecatch_bumper(self, topic: str, *, is_livecoding: bool) -> int | None:
+        if not self.house_band_on():
+            return None
+        sting = mm.plan_eyecatch_bumper_sting(
+            round_no=self.round,
+            is_livecoding=is_livecoding,
+            variant_seed=self.round * 13,
+        )
+        if sting is None:
+            return None
+        return self.say_band(sting, topic)
+
     def _maybe_house_band(self, turn_idx: int, role: str | None, topic: str,
                           beat, dig) -> int | None:
         if not self.house_band_on():
@@ -2399,6 +2411,8 @@ class Show:
                 about += self._active_dig.en_note + "\n"
         if self.edgy_on() and self.house_band_on():
             about += mm.world_show_flavor_en(max(1, self.round)) + "\n"
+            corner_spec = mm.plan_show_corner(max(1, self.round))
+            about += corner_spec.director_note_en + "\n"
             if (
                 getattr(self, "_active_turn_idx", -99) == 0
                 and getattr(self, "_round_opened_with_bumper", False)
@@ -2461,6 +2475,11 @@ class Show:
                     about += (
                         "Live Studio House Band Cue: The Dorifu 'Bon-Mawari' revolving-stage whistle just blew "
                         "('PEEP-PEEP! Next Act!') — hustle into the next gag like the set is spinning under your feet!\n"
+                    )
+                elif last_cue == "eyecatch":
+                    about += (
+                        "Live Studio House Band Cue: The classy Station-ID Eyecatch vibraphone bumper "
+                        "('Pa-pa-ra-PON! Stay tuned!') just played — welcome viewers back from the break smoothly!\n"
                     )
             else:
                 studio_sign_off = (Path(self.work) / "studio_sign.off").exists() if getattr(self, "work", None) else False
@@ -3818,6 +3837,7 @@ class Show:
         # ライブコンビ漫才コーディング中は、トークン毎秒は作品完成時だけ言う（P 12/5 20:09）
         if not cp.coop_on(self.work):
             self._say_round_wrap(topic)
+        self._maybe_eyecatch_bumper(topic, is_livecoding=True)
         self.lines = self.lines[-2:]
         self.en_lines = self.en_lines[-2:]
 
@@ -4034,6 +4054,8 @@ class Show:
         start = len(self.lines)
         turns = [(boke, "boke") if i % 2 == 0 else (tsk, "tsukkomi") for i in range(self.a.lines_per_round)]
         self._begin_round_beats(len(turns))
+        if self.round >= 3 and self.edgy_on():
+            self._maybe_opening_bumper(topic, is_livecoding=True)
         beat_cursor = 0
         redo_budget = self.a.drop_retries * len(turns)
         while turns:
@@ -4084,6 +4106,8 @@ class Show:
                 redo_budget -= len(redo)
                 turns = redo
         self._say_round_wrap(topic)
+        if self.round >= 2 and self.edgy_on():
+            self._maybe_eyecatch_bumper(topic, is_livecoding=True)
         # 次のお題に古い話を引きずらない
         self.lines = self.lines[-2:]
         self.en_lines = self.en_lines[-2:]

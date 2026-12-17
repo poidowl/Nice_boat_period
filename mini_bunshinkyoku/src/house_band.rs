@@ -82,6 +82,8 @@ pub enum BandCue {
     Harisen,
     /// Showa Dorifu Revolving-Stage ("Bon-Mawari") teardown whistle rush (*"PEEP-PEEP! Next Act!"*).
     BonMawari,
+    /// Classy TV Show Commercial-Break Eyecatch / Station-ID Bumper (*"Pa-pa-ra-PON! Stay tuned!"*).
+    Eyecatch,
 }
 
 impl BandCue {
@@ -103,6 +105,7 @@ impl BandCue {
             Self::Kusudama => "kusudama",
             Self::Harisen => "harisen",
             Self::BonMawari => "bon_mawari",
+            Self::Eyecatch => "eyecatch",
         }
     }
 
@@ -124,6 +127,7 @@ impl BandCue {
             "kusudama" | "taremaku" | "kusudama_open" | "celebrate" => Some(Self::Kusudama),
             "harisen" | "smack" | "hari" | "slap_fan" => Some(Self::Harisen),
             "bon_mawari" | "bonmawari" | "turntable" | "teardown" | "next_act" => Some(Self::BonMawari),
+            "eyecatch" | "eye_catch" | "cm_bumper" | "intermission" | "station_id" => Some(Self::Eyecatch),
             _ => None,
         }
     }
@@ -134,6 +138,17 @@ impl BandCue {
             return c;
         }
         for s in [subtitle, spoken_kana] {
+            if s.contains("アイキャッチ")
+                || s.contains("あいきゃっち")
+                || s.contains("チャンネルはそのまま")
+                || s.contains("ちゃんねるはそのまま")
+                || s.contains("パッパラ・ポン")
+                || s.contains("ぱっぱら、ぽん")
+                || s.contains("後半戦もお楽しみ")
+                || s.contains("こうはんせんもおたのしみ")
+            {
+                return Self::Eyecatch;
+            }
             if s.contains("くす玉")
                 || s.contains("くすだま")
                 || s.contains("パカッ")
@@ -337,6 +352,11 @@ impl BandCue {
                 "ぴぴっ、ぼんまわりてっしゅう、つぎいってみよう！",
                 "[House Band] PEEP-PEEP! Stage Turntable Rush — Next Act!",
             ),
+            Self::Eyecatch => (
+                "♪ パッパラ・ポンッ、チャンネルはそのままで！",
+                "ぱっぱら、ぽんっ、ちゃんねるはそのままーで！",
+                "[House Band] Pa-pa-ra-PON! Don't touch that dial — right back after this!",
+            ),
         }
     }
 
@@ -375,6 +395,8 @@ impl BandCue {
             Self::Harisen => &[440.00, 659.25, 220.00, 440.00, 523.25, 659.25, 523.25],
             // G4 - A4 - Bb4 - G4 -> D5 - Bb4 - G4 - D5 - Bb4 - G4 Dorifu Revolving-Stage Teardown Hustle
             Self::BonMawari => &[392.00, 440.00, 466.16, 392.00, 587.33, 466.16, 392.00, 587.33, 466.16, 392.00],
+            // C4 - E4 - G4 - A4 -> C5 - A4 - G4 - E5 - D5 - C5 Jazzy Major-6th TV Eyecatch Bumper Tag
+            Self::Eyecatch => &[261.63, 329.63, 392.00, 440.00, 523.25, 440.00, 392.00, 659.25, 587.33, 523.25],
         }
     }
 
@@ -574,6 +596,15 @@ pub fn configure_kuda_options(
             opts.scoop = Some(0.88);
             opts.flute_vib = Some(0.22);
         }
+        BandCue::Eyecatch => {
+            opts.uta_portamento_sec = 0.018;
+            opts.rate = Some(0.88);
+            opts.pau_s = 0.06;
+            opts.smile = Some(0.90);
+            opts.rd_base = Some(1.16);
+            opts.scoop = Some(0.88);
+            opts.flute_vib = Some(0.28);
+        }
     }
     cue
 }
@@ -621,6 +652,7 @@ mod tests {
             BandCue::Kusudama,
             BandCue::Harisen,
             BandCue::BonMawari,
+            BandCue::Eyecatch,
         ];
         let mut sad_pcm = Vec::new();
         let mut fanfare_pcm = Vec::new();

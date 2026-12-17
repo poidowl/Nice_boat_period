@@ -2045,6 +2045,38 @@ fn mix_sfx_cue(samples: &mut Vec<i16>, sr: u32, cue: &str) {
                 })
                 .collect()
         }
+        "eyecatch_chime" => {
+            // Classy late-night TV Station-ID 4-note jazz vibraphone arpeggio (C5-E5-G5-C6/A5) + soft brush swish!
+            let n = (sr as usize * 520) / 1000;
+            let mut rng: u32 = 0xCAFE_1981;
+            const NOTES: [(f32, f32, f32); 5] = [
+                (0.000, 523.25, 0.22),
+                (0.095, 659.25, 0.22),
+                (0.190, 783.99, 0.23),
+                (0.285, 880.00, 0.18),
+                (0.285, 1046.50, 0.22),
+            ];
+            (0..n)
+                .map(|i| {
+                    rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let noise = ((rng >> 16) as f32 / 32768.0) - 1.0;
+                    let t = i as f32 / sr_f;
+                    let trem = 0.82 + 0.18 * (2.0 * std::f32::consts::PI * 6.5 * t).sin();
+                    let mut vibe = 0.0f32;
+                    for &(onset, hz, amp) in &NOTES {
+                        if t >= onset {
+                            let dt = t - onset;
+                            let env = (-dt * 7.2).exp() * (dt * 180.0).min(1.0);
+                            let f1 = (2.0 * std::f32::consts::PI * hz * dt).sin();
+                            let f2 = (2.0 * std::f32::consts::PI * (hz * 2.0) * dt).sin() * 0.22 * (-dt * 16.0).exp();
+                            vibe += (f1 + f2) * env * amp;
+                        }
+                    }
+                    let brush = (-t * 5.5).exp() * noise * 0.045;
+                    vibe * trem + brush
+                })
+                .collect()
+        }
         _ => return,
     };
     if samples.len() < sfx.len() {

@@ -1638,6 +1638,7 @@ VALID_BAND_CUES = frozenset({
     "kusudama",
     "harisen",
     "bon_mawari",
+    "eyecatch",
 })
 
 _BAND_STING_SFX: dict[str, str] = {
@@ -1657,6 +1658,7 @@ _BAND_STING_SFX: dict[str, str] = {
     "kusudama": "kusudama_pop",
     "harisen": "harisen_smack",
     "bon_mawari": "whistle_rush",
+    "eyecatch": "eyecatch_chime",
 }
 
 _BAND_STING_VARIANTS: dict[str, tuple[tuple[str, str, int, str], ...]] = {
@@ -1721,6 +1723,10 @@ _BAND_STING_VARIANTS: dict[str, tuple[tuple[str, str, int, str], ...]] = {
     "bon_mawari": (
         ("♪ ピピッ、盆回り撤収、次いってみよう！｜ぴぴっ、ぼんまわりてっしゅう、つぎいってみよう！", "[House Band] PEEP-PEEP! Stage Turntable Rush — Next Act!", -25, "happy"),
     ),
+    "eyecatch": (
+        ("♪ パッパラ・ポンッ、チャンネルはそのままで！｜ぱっぱら、ぽんっ、ちゃんねるはそのままーで！", "[House Band] Pa-pa-ra-PON! Don't touch that dial — right back after this!", 0, "happy"),
+        ("♪ シュビドゥバ・ポンッ、後半戦もお楽しみに！｜しゅびどぅば、ぽんっ、こうはんせんもおたのしみに！", "[House Band] Shubi-duba-PON! Stay tuned for the next featured corner!", 0, "happy"),
+    ),
 }
 
 WORLD_SHOW_FLAVORS_EN: tuple[tuple[str, str], ...] = (
@@ -1779,6 +1785,84 @@ def make_house_band_sting(cue: str, variant_seed: int = 0) -> HouseBandSting:
         emotion=emotion,
         sfx_cue=sfx_cue,
     )
+
+
+
+@dataclass(frozen=True)
+class ShowCornerSpec:
+    corner_id: str
+    title_ja: str
+    banner_en: str
+    opener_cue: str
+    director_note_en: str
+
+
+SHOW_RUNDOWN_CORNERS: tuple[ShowCornerSpec, ...] = (
+    ShowCornerSpec(
+        corner_id="manzai",
+        title_ja="本編・しゃべくり漫才",
+        banner_en="MAIN ACT: STAND-UP MANZAI",
+        opener_cue="opener",
+        director_note_en=(
+            "Show Rundown [MAIN ACT — STAND-UP MANZAI]: Classic center-mic showcase! "
+            "Build crisp, escalating boke-and-tsukkomi observations with theatrical live-audience timing."
+        ),
+    ),
+    ShowCornerSpec(
+        corner_id="best_ten",
+        title_ja="名物コーナー・今週のザ・ベストテン",
+        banner_en="FEATURED CORNER: THE BEST TEN COUNTDOWN",
+        opener_cue="best_ten",
+        director_note_en=(
+            "Show Rundown [FEATURED CORNER — THE BEST TEN COUNTDOWN]: The Solari split-flap ranking board is live! "
+            "Frame your banter like a dramatic prime-time countdown show — playfully rank ridiculous highlights, "
+            "quirks, or partner habits on the spot toward a grand Number-One reveal!"
+        ),
+    ),
+    ShowCornerSpec(
+        corner_id="oogiri",
+        title_ja="名物コーナー・深夜の大喜利座布団勝負",
+        banner_en="FEATURED CORNER: LATE-NIGHT OOGIRI ZABUTON MATCH",
+        opener_cue="yose",
+        director_note_en=(
+            "Show Rundown [FEATURED CORNER — LATE-NIGHT OOGIRI ZABUTON MATCH]: Yose Oogiri corner! "
+            "Toss punchy riddle prompts ('Konna [topic] wa iya da!' / clever mitate twists) and compete "
+            "for 6 royal-purple Zabuton cushions (or threaten to have Yamada-kun confiscate them all)!"
+        ),
+    ),
+    ShowCornerSpec(
+        corner_id="revue",
+        title_ja="名物コーナー・公開バラエティレビュー",
+        banner_en="FEATURED CORNER: GRAND VARIETY REVUE",
+        opener_cue="cancan",
+        director_note_en=(
+            "Show Rundown [FEATURED CORNER — GRAND VARIETY REVUE]: Late-night theatrical talk & variety desk! "
+            "Trade breezy behind-the-curtain showbiz confessions, mock viewer letters, and grand finale energy."
+        ),
+    ),
+)
+
+
+def plan_show_corner(round_no: int) -> ShowCornerSpec:
+    """Maps 2-round broadcast blocks onto the 4-corner TV Show Rundown (`manzai` -> `best_ten` -> `oogiri` -> `revue`)."""
+    r = max(1, int(round_no or 1))
+    slot = ((r - 1) // 2) % len(SHOW_RUNDOWN_CORNERS)
+    return SHOW_RUNDOWN_CORNERS[slot]
+
+
+def plan_eyecatch_bumper_sting(
+    *,
+    round_no: int,
+    is_livecoding: bool = True,
+    variant_seed: int = 0,
+) -> HouseBandSting | None:
+    """Fires a classy commercial-break Station-ID Eyecatch bumper (`eyecatch` + `eyecatch_chime`)
+    at the end of every 2-round corner block (`round_no == 2, 4, 6, 8...`) right before switching corners."""
+    if not is_livecoding or int(round_no or 0) < 2:
+        return None
+    if int(round_no) % 2 == 0:
+        return make_house_band_sting("eyecatch", variant_seed)
+    return None
 
 
 def plan_opening_bumper_sting(
@@ -2018,6 +2102,10 @@ def _self_test() -> None:
         turn_idx=3, role="tsukkomi", dig_kind="entertainer_fumble_slap", last_ja_text="セットが崩れたがな！"
     )
     assert st_sad is not None and st_sad.cue == "sad_trombone" and st_sad.gap_ms > 0
+    assert [plan_show_corner(r).corner_id for r in (1, 3, 5, 7)] == ["manzai", "best_ten", "oogiri", "revue"]
+    assert plan_eyecatch_bumper_sting(round_no=1, is_livecoding=True) is None
+    ec = plan_eyecatch_bumper_sting(round_no=2, is_livecoding=True)
+    assert ec is not None and ec.cue == "eyecatch" and ec.sfx_cue == "eyecatch_chime"
     print("manzai_mastery shinzui v5 self-test: OK")
 
 

@@ -715,6 +715,18 @@ class ManzaiMasteryUnitTest(unittest.TestCase):
                 self.assertEqual(hr.sfx_cue, "harisen_smack")
                 bm = mm.make_house_band_sting("bon_mawari")
                 self.assertEqual(bm.sfx_cue, "whistle_rush")
+                ec = mm.make_house_band_sting("eyecatch")
+                self.assertEqual(ec.sfx_cue, "eyecatch_chime")
+                self.assertEqual(
+                    [mm.plan_show_corner(r).corner_id for r in (1, 3, 5, 7)],
+                    ["manzai", "best_ten", "oogiri", "revue"],
+                )
+                self.assertIsNone(mm.plan_eyecatch_bumper_sting(round_no=1, is_livecoding=True))
+                self.assertIsNone(mm.plan_eyecatch_bumper_sting(round_no=3, is_livecoding=True))
+                ec2 = mm.plan_eyecatch_bumper_sting(round_no=2, is_livecoding=True)
+                self.assertIsNotNone(ec2)
+                assert ec2 is not None
+                self.assertEqual(ec2.cue, "eyecatch")
                 flavors = {mm.world_show_flavor_en(r) for r in range(1, 7)}
                 self.assertEqual(len(flavors), 6)
 
@@ -775,6 +787,18 @@ class ManzaiMasteryUnitTest(unittest.TestCase):
                 _sys_op, usr_op = show.prompt_for("maru3", "drawer", "ネオン城")
                 self.assertIn("Comedy Show Curtain-Up Energy:", usr_op)
                 self.assertIn("World Showbiz Flavor", usr_op)
+                self.assertIn("MAIN ACT — STAND-UP MANZAI", usr_op)
+
+                # Featured Corners on Round 3 (Best Ten) & Round 5 (Oogiri) + Round 2 Eyecatch spooling
+                show.round = 2
+                ec_seq = show._maybe_eyecatch_bumper("ネオン城", is_livecoding=True)
+                self.assertIsNotNone(ec_seq)
+                show.round = 3
+                _sys_c3, usr_c3 = show.prompt_for("maru3", "drawer", "ネオン城")
+                self.assertIn("THE BEST TEN COUNTDOWN", usr_c3)
+                show.round = 5
+                _sys_c5, usr_c5 = show.prompt_for("robo", "watcher", "ネオン城")
+                self.assertIn("LATE-NIGHT OOGIRI ZABUTON MATCH", usr_c5)
 
                 # Comedian prompt right after a sad_trombone, kanedarai, or rimshot sting receives the band interplay cue
                 show._round_last_band_turn = 2
