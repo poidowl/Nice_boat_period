@@ -1222,26 +1222,30 @@ function vowelPitch(count, trace, atlas, question) {
     const [c,v] = atlas.phone(e.r);
     if (!["a","i","u","e","o","N"].includes(v)) continue;
     const center = e.from + e.n;
-    const left = Math.min(e.n, Math.ceil(e.n * (!c || /^(m|n|y|r|w|b|g|z)/.test(c) ? .9 : .43)));
-    const right = Math.min(next.n, Math.ceil(next.n * (next.r === "#" ? .77 : .58)));
-    for (let j = -left; j < right; j++) {
-      const t = center + j;
-      const edge = Math.min(j+left+.5, right-j-.5);
-      strength[t] = Math.max(strength[t], (v === "N" ? .62 : .86) *
-          Math.sin(Math.PI/2*Math.min(1,edge/2.5))**2);
-    }
-    // Let the incoming vowel lead in overlapping spans.
     const last = next.r === "#";
     const asking = last && question && i === trace.length-2;
+    // Carry the voice through vowels and sonorants. Leave genuine
+    // closures, devoiced morae and rests out of the bridge.
+    const connected = e.l !== "#" && !trace[i-1]?.weak &&
+      atlas.phone(e.l)[1] !== "cl" && (!c || /^(m|n|y|r|w)/.test(c));
+    const left = connected ? e.n : Math.ceil(e.n * (/^(b|d|g|z)/.test(c) ? .63 : .43));
+    const right = Math.ceil(next.n * (last ? .84 : .58));
     for (let j = -left; j < right; j++) {
       const t = center + j;
+      const edge = Math.min(connected ? 3 : j+left+.5, right-j-.5);
+      const weight = (v === "N" ? .75 : .94) *
+        Math.sin(Math.PI/2*Math.min(1,edge/2.4))**2;
       const x = i-begin + j/Math.max(1,j < 0 ? e.n : next.n);
-      const attack = Math.max(0,-j/left);
+      const attack = connected ? 0 : Math.max(0,-j/left);
       const release = Math.max(0,j/right);
-      const arch = 75*Math.exp(-(((x-1.25)/1.45)**2));
-      const lift = last ? (asking ? 62 : 26)*release*release : 0;
-      pitch[t] = 326 + arch + 23*Math.sin(1.52*x) - Math.min(24,2.6*x)
-        - (c ? 21 : 8)*attack*attack + lift;
+      // A single accent over the opening, then settle into the hand-off.
+      const arch = 66*Math.exp(-(((x-1.6)/1.8)**2));
+      const tail = last ? (asking ? 56 : -24)*release*release : 0;
+      const hz = 314 + arch + 15*Math.sin(1.15*x) - Math.min(31,2.5*x)
+        - 14*attack*attack + tail;
+      const mix = pitch[t] ? .5+.5*Math.cos(Math.PI*j/left) : 1;
+      pitch[t] += mix*(hz-pitch[t]);
+      strength[t] = Math.max(strength[t],weight);
     }
   }
   // Glide between connected nuclei without carrying pitch across silence.
@@ -1304,7 +1308,7 @@ function emit(curve, centres, {
       // One phase clock for all partials. FS01 stores phase at window centre.
       phaseClock = (phaseClock + tau * .005 * ((lastHz || hz) + hz)) % tau;
       lastHz = hz;
-      for (let h = 1; h <= 4; h++) {
+      for (let h = 1; h <= 5; h++) {
         let power = 0;
         const end = Math.ceil((h+.5)*hz/50);
         for (let k = Math.ceil((h-.5)*hz/50); k < end; k++) {
