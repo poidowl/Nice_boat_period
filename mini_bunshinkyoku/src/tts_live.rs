@@ -12,6 +12,7 @@ use std::{
 const H: i32 = 310;
 const W: i32 = PANEL_W;
 const PAGE_FRAMES: u64 = 9 * crate::stage::FPS as u64;
+const AKINA: &str = include_str!("kuda/akina.cjs");
 const NEMOTAN: &str = include_str!("kuda/nemotan.rs");
 const TALK: &str = include_str!("kuda/talk.rs");
 const SOLO: &str = include_str!("kuda/solo.rs");
@@ -87,6 +88,7 @@ fn render(raw: &str, rev: &str, res: &mut PollResult) -> Vec<Vec<u8>> {
             Verdict::Allow => {}
         }
         let (file, source) = match get("file").as_str() {
+            "akina" => ("akina", AKINA),
             "nemotan" => ("nemotan", NEMOTAN),
             "solo" => ("solo", SOLO),
             "" | "talk" => ("talk", TALK),
@@ -121,7 +123,10 @@ fn render(raw: &str, rev: &str, res: &mut PollResult) -> Vec<Vec<u8>> {
         draw_text(&mut img, 24, 120, en, MUTED);
         fill(&mut img, 22, 150, 393, 62, [6, 14, 26]);
         let label = loc
-            .map(|n| format!("RUST   kuda/{file}.rs   L{n}"))
+            .map(|n| match file {
+                "akina" => format!("JS   kuda/akina.cjs   L{n}"),
+                _ => format!("RUST   kuda/{file}.rs   L{n}"),
+            })
             .unwrap_or_else(|| "RUST   /   EXPERIMENT".into());
         draw_text(&mut img, 29, 156, &label, [112, 174, 231]);
         draw_text(&mut img, 29, 182, code, [196, 233, 255]);
@@ -145,7 +150,17 @@ pub(super) fn draw(buf: &mut [u8], frame: u64) {
     if pages.is_empty() {
         return;
     }
-    let img = &pages[((frame / PAGE_FRAMES) % pages.len() as u64) as usize];
+    // Share the top panel with LIVE LLM I/O. Advance only on TTS slots.
+    let slot = frame / PAGE_FRAMES;
+    let page = if super::LIVE_IO_TRACE.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+        if slot % 2 == 1 {
+            return;
+        }
+        slot / 2
+    } else {
+        slot
+    };
+    let img = &pages[(page % pages.len() as u64) as usize];
     let width = W as usize * 3;
     for (dst, src) in buf
         .chunks_exact_mut(crate::stage::WIDTH * 3)
