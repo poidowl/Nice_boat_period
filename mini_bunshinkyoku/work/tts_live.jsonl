@@ -1,1 +1,1 @@
-{"kind":"CODE","file":"akina","title":"ぬくみ　ささやきから話し声へ","detail":"間と長さはそのまま、母音に音程を","en":"Voiced vowels with the same timing","code":"const note = phonation?.[t];","result":"内蔵AKINA 有声版 84b3507"}
+{"kind":"CODE","file":"akina","title":"ぬくみ　母音の響きを調整","detail":"母音の中心で倍音を音程に合わせる","en":"Follow pitch inside voiced vowels","code":"const maxOrder = steady ? 16 : 8;","result":"間と抑揚は維持 3122e00"}
