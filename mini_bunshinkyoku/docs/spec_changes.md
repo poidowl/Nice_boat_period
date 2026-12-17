@@ -369,6 +369,10 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - files: mini_bunshinkyoku/scripts/manzai_loop.py, mini_bunshinkyoku/src/stage.rs
 - off: rust_nukumi.off
 
+## 6330336 2026-12-17 17:07 JST - feat(stage-breathing-2): 4-corner show rundown, Station-ID Eyecatch bumper & corner mekuri
+- files: mini_bunshinkyoku/scripts/manzai_loop.py, mini_bunshinkyoku/scripts/manzai_mastery.py, mini_bunshinkyoku/scripts/test_manzai_mastery.py, mini_bunshinkyoku/src/house_band.rs, mini_bunshinkyoku/src/main.rs, mini_bunshinkyoku/src/manzai.rs, mini_bunshinkyoku/src/stage.rs
+- off: studio_sign.off
+
 ## Off switches referenced in code
 
 - air_watch.off: live dir absent; in mini_bunshinkyoku/scripts/air_watch.py
