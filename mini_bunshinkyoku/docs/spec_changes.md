@@ -108,18 +108,41 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - files: mini_bunshinkyoku/scripts/auto_sync_minimal.sh, mini_bunshinkyoku/scripts/manzai_guard.py, mini_bunshinkyoku/scripts/spec_changes_doc.py, mini_bunshinkyoku/src/factcheck.rs, mini_bunshinkyoku/src/main.rs
 - off: cast_mask_keep_slots.off, measured_bank_slots.off, mini_live_work/cast_mask_keep_slots.off, mini_live_work/measured_bank_slots.off, mini_live_work/slot_bank_snapshot.off, mini_live_work/slot_passthrough.off, mini_live_work/spec_changes_doc.off, slot_bank_snapshot.off, slot_passthrough.off, spec_changes_doc.off
 
+## 5ac8105 2026-12-17 10:07 JST - autofix: deploy_verify (auto before/after-10min verdict per deploy, auto-revert opt-in), air_watch auto-diagnosis, shared air_stats
+  - deploy_verify.py: launchd jp.nukumi.deploy_verify (60 s). When .deployed_sha changes, 10 min later
+    compares the 10 min before vs after (silences >=5/>=8 s, max silence, air_lost, restart_lost,
+    gen->air p50/p90, drops/rejects by reason, measured/fabricated/none) and appends one verdict line per
+    commit to ~/nukumi_autofix/deploy_verdicts.jsonl (worse / not_worse / inconclusive; confounded when
+    another deploy lands inside the after window).
+  - Auto-revert convention: a commit is auto-reverted (git revert in a /tmp worktree + push; auto_sync
+    deploys it) only when its deploy is judged clearly worse, not confounded, Python-only, and EVERY commit
+    in that deploy carries the trailer line "Autorevert: ok". Rust commits are only recorded.
+    Commits without the trailer are never reverted.
+  - air_watch.py: on detection, attach the likely location automatically (diag/where): not_written,
+    written_not_picked, picked_not_synth, synth_stalled, synth_done_not_queued, queued_not_played, plus
+    sender restart (restart_lost) and spool backlog, from manzai_sender_timing.jsonl + spool + loop log.
+    air_watch.py --diagnose FROM TO lists every silence in a range with its location.
+  - air_stats.py: shared window metrics / gap tracer (dedupes rotated logs).
+  Off switches: ~/nukumi_autofix/deploy_verify.off (all), ~/nukumi_autofix/autorevert.off (verdicts only),
+  ~/nukumi_autofix/air_watch_diag.off (diagnosis only); existing air_watch.off unchanged.
+- files: mini_bunshinkyoku/scripts/air_stats.py, mini_bunshinkyoku/scripts/air_watch.py, mini_bunshinkyoku/scripts/deploy_verify.py
+- off: air_watch.off, air_watch_diag.off, autorevert.off, deploy_verify.off
+
 ## Off switches referenced in code
 
 - air_watch.off: live dir absent; in mini_bunshinkyoku/scripts/air_watch.py
+- air_watch_diag.off: live dir absent; in mini_bunshinkyoku/scripts/air_watch.py
 - astra.off: live dir absent; in mini_bunshinkyoku/src/astra_spot.rs
 - astra_duo.off: live dir absent; in mini_bunshinkyoku/src/kuda/solo.rs, mini_bunshinkyoku/src/main.rs
 - auto_sync_import_reload.off: live dir absent; in mini_bunshinkyoku/scripts/auto_sync_minimal.sh
 - autonomy_reject_fallback.off: live dir absent; in mini_bunshinkyoku/scripts/manzai_loop.py
+- autorevert.off: live dir absent; in mini_bunshinkyoku/scripts/deploy_verify.py
 - avatar.off: live dir absent; in mini_bunshinkyoku/scripts/test_avatar_contract.py, mini_bunshinkyoku/src/avatar.rs, mini_bunshinkyoku/src/main.rs, mini_bunshinkyoku/src/stage.rs
 - build_stamp.off: live dir absent; in mini_bunshinkyoku/src/m1_meter.rs
 - cast_mask_keep_slots.off: live dir absent; in mini_bunshinkyoku/src/main.rs
 - coop.off: live dir absent; in mini_bunshinkyoku/scripts/manzai_coop.py, mini_bunshinkyoku/scripts/publish_live_gist.py, mini_bunshinkyoku/scripts/test_coop.py
 - debayashi.off: live dir absent; in mini_bunshinkyoku/scripts/test_manzai_repo_dig.py
+- deploy_verify.off: live dir absent; in mini_bunshinkyoku/scripts/deploy_verify.py
 - duo_aizuchi.off: live dir absent; in mini_bunshinkyoku/src/main.rs
 - duo_fs01.off: live dir absent; in mini_bunshinkyoku/src/kuda/solo.rs
 - duo_overlap.off: live dir absent; in mini_bunshinkyoku/src/main.rs
@@ -152,7 +175,7 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - mc_llm.off: live dir absent; in mini_bunshinkyoku/scripts/manzai_loop.py
 - mc_popup.off: live dir absent; in mini_bunshinkyoku/scripts/test_layout_contract.py, mini_bunshinkyoku/src/layout.rs, mini_bunshinkyoku/src/main.rs
 - measured_bank_slots.off: live dir absent; in mini_bunshinkyoku/src/main.rs
-- measured_slots.off: live dir present (OFF now); in mini_bunshinkyoku/scripts/measured_slots.py
+- measured_slots.off: live dir absent; in mini_bunshinkyoku/scripts/measured_slots.py
 - mouth_split.off: live dir absent; in mini_bunshinkyoku/src/main.rs, mini_bunshinkyoku/src/roles.rs
 - off..off: live dir absent; in mini_bunshinkyoku/src/nukumi_outfit.rs
 - pc_summit.off: live dir absent; in mini_bunshinkyoku/src/kuda/solo.rs, mini_bunshinkyoku/src/main.rs
