@@ -254,6 +254,14 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - files: mini_bunshinkyoku/work/tts_live.jsonl
 - off: none named
 
+## a5170ad 2026-12-17 14:16 JST - AKINA host: separate Japanese articulation timing from whisper voice and write moving resonances into FS01
+- files: mini_bunshinkyoku/src/kuda/akina.cjs
+- off: none named
+
+## 1749ac6 2026-12-17 14:17 JST - Show the host articulation experiment and ASR tradeoff on air
+- files: mini_bunshinkyoku/work/tts_live.jsonl
+- off: none named
+
 ## Off switches referenced in code
 
 - air_watch.off: live dir absent; in mini_bunshinkyoku/scripts/air_watch.py
