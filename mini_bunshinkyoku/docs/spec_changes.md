@@ -365,6 +365,10 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - files: mini_bunshinkyoku/src/kuda/akina.cjs
 - off: none named
 
+## d1c1034 2026-12-17 16:40 JST - feat(stage-breathing-1): theatrical blackout pinspot & swell, hardwood stage & pure TV backdrop
+- files: mini_bunshinkyoku/scripts/manzai_loop.py, mini_bunshinkyoku/src/stage.rs
+- off: rust_nukumi.off
+
 ## Off switches referenced in code
 
 - air_watch.off: live dir absent; in mini_bunshinkyoku/scripts/air_watch.py
