@@ -261,9 +261,9 @@ var FS01_SR = 48e3;
 var FS01_HOP = 480;
 var FS01_WIN = 2 * FS01_HOP;
 var FS01_ATOMS = 24;
-var FS01_RES_BANDS = 12;
+var FS01_RES_BANDS = 36;
 var FS01_HEADER_BYTES = 16;
-var FS01_ROW_BYTES = 108;
+var FS01_ROW_BYTES = 132;
 var FS01_ENC_FFT = 2048;
 var TWO_PI = 2 * Math.PI;
 var FS01_HANN = new Float64Array(FS01_WIN);
@@ -280,7 +280,7 @@ for (let n = 0; n < FS01_WIN; n++) {
 var HANN_POWER_NORM = 2 / (FS01_WIN * hannSumSq);
 var FS01_RES_EDGES = new Float64Array(FS01_RES_BANDS + 1);
 for (let i = 0; i <= FS01_RES_BANDS; i++) {
-  FS01_RES_EDGES[i] = 400 * Math.pow(30, i / 12) - 200;
+  FS01_RES_EDGES[i] = 400 * Math.pow(30, i / 36) - 200;
 }
 var FS01_RES_BIN_RANGES = [];
 for (let b = 0; b < FS01_RES_BANDS; b++) {
@@ -397,8 +397,8 @@ function bank(f) {
   };
 }
 function residual(z) {
-  const levels = Array(12);
-  for (let j = 0; j < 12; j++) {
+  const levels = Array(36);
+  for (let j = 0; j < 36; j++) {
     let q = 0;
     for (const k of FS01_RES_BIN_RANGES[j]) q += z[k];
     levels[j] = Math.sqrt(q);
@@ -424,7 +424,7 @@ function emit(curve, centres2, {
   const phaseBank = new Float64Array(26);
   const prevFreqBank = new Float64Array(26);
   let prevPicked = new Set();
-  const prevRes = new Float64Array(12);
+  const prevRes = new Float64Array(36);
   let uniform = stream(seed);
   let inPhrase = false;
   const spectrum = bank(centres2);
@@ -432,9 +432,9 @@ function emit(curve, centres2, {
   for (let t = 0; t < curve.length; t++) {
     const r = curve[t];
     if (r.every((x) => x === 0)) {
-      const tailRes = Array(12).fill(0);
+      const tailRes = Array(36).fill(0);
       let anyTail = false;
-      for (let b = 0; b < 12; b++) {
+      for (let b = 0; b < 36; b++) {
         prevRes[b] *= 0.62;
         if (prevRes[b] > 1e-4) { tailRes[b] = prevRes[b]; anyTail = true; }
         else prevRes[b] = 0;
@@ -553,9 +553,9 @@ function emit(curve, centres2, {
     }
     const resLevels = residual(z).map((x, bi) => {
       const vShare = note?.share || 0;
-      const voicedClean = vShare > 0 ? (bi <= 1 ? (1 - 0.94 * vShare) : bi <= 4 ? (1 - 0.86 * vShare) : bi === 5 ? (1 - 0.65 * vShare) : 1.0) : 1.0;
-      let target = x * scale * air * voicedClean * (bi >= 11 ? 0.24 : bi === 10 ? 0.56 : bi === 9 ? 0.78 : bi === 8 ? 0.90 : 1.0);
-      if (bi >= 6) {
+      const voicedClean = vShare > 0 ? (bi <= 5 ? (1 - 0.94 * vShare) : bi <= 14 ? (1 - 0.86 * vShare) : bi <= 17 ? (1 - 0.62 * vShare) : 1.0) : 1.0;
+      let target = x * scale * air * voicedClean * (bi >= 33 ? 0.22 : bi >= 30 ? 0.56 : bi >= 27 ? 0.82 : bi >= 24 ? 0.92 : 1.0);
+      if (bi >= 18) {
         const prev = prevRes[bi];
         if (prev > 1e-5) {
           const maxUp = prev * 1.95 + 0.0025;
@@ -2079,9 +2079,9 @@ var FS01_SR2 = 48e3;
 var FS01_HOP2 = 480;
 var FS01_WIN2 = 2 * FS01_HOP2;
 var FS01_ATOMS2 = 24;
-var FS01_RES_BANDS2 = 12;
+var FS01_RES_BANDS2 = 36;
 var FS01_HEADER_BYTES2 = 16;
-var FS01_ROW_BYTES2 = 108;
+var FS01_ROW_BYTES2 = 132;
 var FS01_ENC_FFT2 = 2048;
 var TWO_PI2 = 2 * Math.PI;
 var FS01_HANN2 = new Float64Array(FS01_WIN2);
@@ -2098,7 +2098,7 @@ for (let n = 0; n < FS01_WIN2; n++) {
 var HANN_POWER_NORM2 = 2 / (FS01_WIN2 * hannSumSq2);
 var FS01_RES_EDGES2 = new Float64Array(FS01_RES_BANDS2 + 1);
 for (let i = 0; i <= FS01_RES_BANDS2; i++) {
-  FS01_RES_EDGES2[i] = 400 * Math.pow(30, i / 12) - 200;
+  FS01_RES_EDGES2[i] = 400 * Math.pow(30, i / 36) - 200;
 }
 var FS01_RES_BIN_RANGES2 = [];
 for (let b = 0; b < FS01_RES_BANDS2; b++) {
@@ -2379,7 +2379,7 @@ function decodeFs01Sparkless(buf, options = {}) {
       for (let b = 0; b < FS01_RES_BANDS2; b++) {
         const bins = FS01_RES_BIN_RANGES2[b];
         const lvl = row.resLevels[b] * residualScale;
-        const gain2 = lvl > 0 ? lvl * FS01_WIN2 / Math.sqrt(2 * bins.length) : 0;
+        const gain2 = (lvl > 0 && bins.length > 0) ? lvl * FS01_WIN2 / Math.sqrt(2 * bins.length) : 0;
         if (gain2 > 0) hasRes = true;
         for (let j = 0; j < bins.length; j++) {
           const ang = TWO_PI3 * rng();
@@ -2543,10 +2543,10 @@ function shapeDemonVoiced(f0, F1in, F2in, F3in, G1scale, level2, tSec, uMora, ta
       const c2 = clampD(effF3 * 1.08 + 200 * wC, 2900, 5100);
       const c3 = clampD(4200 + 1650 * sylRise + 640 * wA + 420 * tongueFront - 340 * wB, 3800, 7500);
       const fn = Math.log2(Math.max(1, f / 1000));
-      const diagSwirl = 2.0 * Math.sin(6.2831853 * (0.95 * tSec - 1.35 * fn) + 1.1) + 1.4 * Math.sin(6.2831853 * (1.55 * tSec - 2.05 * fn) + 2.7);
+      const diagSwirl = 3.2 * Math.sin(6.2831853 * (1.05 * tSec - 1.65 * fn) + 1.1) + 2.2 * Math.sin(6.2831853 * (1.75 * tSec - 2.45 * fn) + 2.7);
       const f1W = (10.5 + 2.0 * wA) * Math.exp(-0.5 * Math.pow((f - c1) / (220 + 60 * (0.5 + 0.5 * wA)), 2));
       const f2W = (11.5 + 2.2 * wC) * Math.exp(-0.5 * Math.pow((f - c2) / (280 + 85 * (0.5 - 0.5 * wB)), 2));
-      const tendril = (4.5 + 7.2 * wispPresence) * Math.exp(-0.5 * Math.pow((f - c3) / (580 + 200 * (0.5 + 0.5 * wC)), 2))
+      const tendril = (5.2 + 8.5 * wispPresence) * Math.exp(-0.5 * Math.pow((f - c3) / (340 + 110 * (0.5 + 0.5 * wC)), 2))
         + (1.2 + 5.2 * Math.pow(wispPresence, 1.4)) * Math.exp(-0.5 * Math.pow((f - (6200 + 850 * sylRise + 460 * wC)) / 1050, 2));
       const val1 = -8.0 * Math.exp(-0.5 * Math.pow((f - 0.5 * (c1 + c2)) / 220, 2));
       const val2 = -6.0 * Math.exp(-0.5 * Math.pow((f - 0.5 * (c2 + c3)) / 360, 2));
@@ -2596,13 +2596,21 @@ function grammar(src2, phones2, profile, params, style = articulation) {
       const x = i + (time-m.a)/Math.max(.01,m.e-m.a);
       const end = Math.max(0,1-(p.moras.at(-1).e-time)/.19);
       const asking = /[?？]$/.test(src2.trim()) && op.g.at(-1)==="カ";
-      const hz = profile.pitchHz + profile.accentHz*Math.exp(-(((x-1.65)/1.65)**2))
+      const baseHz = profile.pitchHz + profile.accentHz*Math.exp(-(((x-1.65)/1.65)**2))
         + 12*Math.sin(1.34*x) - Math.min(33,2.4*x) + (asking?52:-profile.fallHz)*end*end;
+      // Organic human laryngeal micro-vibrato (5.1 Hz) + slow breath-pressure drift (1.6 / 2.8 Hz)
+      const vibEnv = 0.55 + 0.45 * Math.sin(6.2831853 * 0.85 * time + 0.4);
+      const microPitch = 1
+        + 0.0044 * vibEnv * Math.sin(6.2831853 * 5.15 * time + 0.9)
+        + 0.0038 * Math.sin(6.2831853 * 1.63 * time + 2.1)
+        + 0.0022 * Math.sin(6.2831853 * 2.87 * time + 0.3);
+      const hz = baseHz * microPitch;
       const share = voicedHere ? profile.periodicShare*(.40+.20*voiced(t-2)+.20*voiced(t+2)+.10*voiced(t-4)+.10*voiced(t+4)) : 0;
       phonation[curve.length] = {hz,share,clear: time >= m.b && !p.bands.some(([a,b])=> time>=a-.015 && time<=b+.015)};
       const air = (profile.airShare[v] || 0)*(1-.30*share);
       const airPeaks = profile.air.map(([f, w, x]) => [f, w, x * air * profile.airLevel]);
-      const lvl = (profile.loudness[v] || 0) * 10 ** (p.loud[t] / 20);
+      const shimmerDb = 0.42 * Math.sin(6.2831853 * 3.7 * time + 1.2) + 0.28 * Math.sin(6.2831853 * 6.3 * time + 0.5);
+      const lvl = (profile.loudness[v] || 0) * 10 ** ((p.loud[t] + shimmerDb) / 20);
       const oral = voicedHere
         ? shapeDemonVoiced(hz, p.F1[t], p.F2[t], p.F3[t], p.G1[t], lvl, time, clampD((time - m.b) / Math.max(0.02, m.e - m.b), 0, 1), end, v === "N")
         : shape([
