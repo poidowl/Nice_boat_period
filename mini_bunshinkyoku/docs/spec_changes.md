@@ -413,6 +413,10 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - files: mini_bunshinkyoku/scripts/live_onair.py, mini_bunshinkyoku/scripts/live_onair_render.mjs
 - off: live_onair.off, manzai.off
 
+## af9afd0 2026-12-17 20:50 JST - LIVE: keep research narration on each regular speaker and verify specimen WAVs before enqueue
+- files: mini_bunshinkyoku/scripts/live_onair.py
+- off: live_onair.off
+
 ## Off switches referenced in code
 
 - air_watch.off: live dir absent; in mini_bunshinkyoku/scripts/air_watch.py
