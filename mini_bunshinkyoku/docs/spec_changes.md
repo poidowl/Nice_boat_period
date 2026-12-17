@@ -409,6 +409,10 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - files: mini_bunshinkyoku/src/kuda/english.rs, mini_bunshinkyoku/src/main.rs, mini_bunshinkyoku/src/manzai.rs
 - off: summit.off
 
+## 9e55c23 2026-12-17 20:30 JST - feat(live_onair): air LIVE current's 24kHz WAVs via manzai spool wav field; ledger only from manzai_ack aired
+- files: mini_bunshinkyoku/scripts/live_onair.py, mini_bunshinkyoku/scripts/live_onair_render.mjs
+- off: live_onair.off, manzai.off
+
 ## Off switches referenced in code
 
 - air_watch.off: live dir absent; in mini_bunshinkyoku/scripts/air_watch.py
@@ -434,13 +438,14 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - kikaku.off: live dir present (OFF now); in mini_bunshinkyoku/scripts/manzai_selfportrait.py, mini_bunshinkyoku/scripts/test_livecoding.py
 - left_changelog.off: live dir absent; in mini_bunshinkyoku/src/selfportrait.rs
 - live_autodeploy.off: live dir absent; in mini_bunshinkyoku/scripts/live_autodeploy.py
+- live_onair.off: live dir absent; in mini_bunshinkyoku/scripts/live_onair.py
 - m1_clock.off: live dir absent; in mini_bunshinkyoku/src/m1_meter.rs
 - m1_meter.off: live dir absent; in mini_bunshinkyoku/src/m1_meter.rs
 - mac_clear.off: live dir absent; in mini_bunshinkyoku/src/kuda/solo.rs, mini_bunshinkyoku/src/main.rs
 - mac_edge.off: live dir absent; in mini_bunshinkyoku/src/kuda/solo.rs, mini_bunshinkyoku/src/main.rs
 - mac_smile.off: live dir absent; in mini_bunshinkyoku/src/kuda/solo.rs, mini_bunshinkyoku/src/main.rs
 - mac_summit.off: live dir absent; in mini_bunshinkyoku/src/kuda/solo.rs, mini_bunshinkyoku/src/main.rs
-- manzai.off: live dir absent; in mini_bunshinkyoku/scripts/manzai_loop.py, mini_bunshinkyoku/scripts/test_manzai.py, mini_bunshinkyoku/scripts/yt_now_bridge.py, mini_bunshinkyoku/src/manzai.rs
+- manzai.off: live dir absent; in mini_bunshinkyoku/scripts/live_onair.py, mini_bunshinkyoku/scripts/manzai_loop.py, mini_bunshinkyoku/scripts/test_manzai.py, mini_bunshinkyoku/scripts/yt_now_bridge.py ...
 - manzai_beep.off: live dir absent; in mini_bunshinkyoku/scripts/manzai_loop.py, mini_bunshinkyoku/scripts/test_manzai_beep.py
 - manzai_debayashi.off: live dir absent; in mini_bunshinkyoku/scripts/manzai_repo_dig.py, mini_bunshinkyoku/scripts/test_manzai_mastery.py, mini_bunshinkyoku/scripts/test_manzai_repo_dig.py
 - manzai_edgy.off: live dir absent; in mini_bunshinkyoku/scripts/manzai_loop.py, mini_bunshinkyoku/scripts/test_manzai_beep.py
