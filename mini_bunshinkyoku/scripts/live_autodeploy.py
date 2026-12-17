@@ -434,7 +434,8 @@ def render_md(st, r, hist):
          "- テストした LIVE の版: %s — %s" % (q(r["sha"]), r.get("subject", "")),
          "- 結果: **%s**%s" % (r["result"], ("（理由: %s）" % r["reason"]) if r.get("reason") else ""),
          "- 本番の版（current）: %s　直前の安定版（previous）: %s" % (q((st.get("current") or "-")[:7]), q((st.get("previous") or "-")[:7])),
-         "- 漫才への一言: %s" % (r.get("on_air") or "なし"), ""]
+         "- 漫才への一言: %s" % (r.get("on_air") or "なし"),
+         "- 配信への接続（current の声が本当に鳴るか）: 同じブランチの ONAIR_HOOKUP.md を見る", ""]
     L.append("## テスト（M1 実機、taskpolicy -b / nice 19、失敗時は1回だけ再実行）")
     for t in r.get("tests", []):
         L += ["", "### %s rc=%s (%ss)" % (q(t["test"]), t["rc"], t["sec"]), "", "~~~", t["tail"], "~~~"]
