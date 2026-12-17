@@ -1,4 +1,4 @@
-/* TTS-LABO AKINA 0.12, procedural whisper grammar, FS01 + Sparkless.
+/* TTS-LABO AKINA 0.12, procedural voiced grammar, FS01 + Sparkless.
 MIT License
 
 Copyright (c) 2026 poidowl
@@ -418,8 +418,9 @@ function emit(curve, centres2, {
   ceiling = 186,
   air = 1,
   localRows,
-  phaseReset
+  phaseReset, phonation
 } = {}) {
+  let clock = 0, previous = 0;
   let uniform = stream(seed);
   let inPhrase = false;
   const spectrum = bank(centres2);
@@ -428,6 +429,7 @@ function emit(curve, centres2, {
     const r = curve[t];
     if (r.every((x) => x === 0)) {
       rows.push({ atoms: [], resLevels: Array(12).fill(0) });
+      previous = 0;
       inPhrase = false;
       continue;
     }
@@ -442,6 +444,27 @@ function emit(curve, centres2, {
       inPhrase = true;
     }
     const z = sharpen(spectrum(r), focus, radius);
+    // Route existing band power to common-phase partials on voiced rows.
+    // The remaining power still feeds FS01's independent peaks and residual.
+    const atoms = [];
+    const note = phonation?.[t];
+    if (note?.share) {
+      const {hz, share} = note;
+      clock = (clock + tau * .005 * ((previous || hz) + hz)) % tau;
+      previous = hz;
+      for (let h = 1; h <= 8 && h*hz < 3100; h++) {
+        let power = 0;
+        const lock = share * Math.min(1,(3500-h*hz)/1100);
+        for (let k = Math.ceil((h-.5)*hz/50); k < Math.ceil((h+.5)*hz/50); k++) {
+          const take = z[k]*lock;
+          power += take;
+          z[k] -= take;
+        }
+        if (power > 1e-10) atoms.push({freqHz:h*hz, mag:Math.sqrt(2*power)*scale*budget,
+          phaseRad:h*clock-.21*h*(h-1)});
+      }
+    } else previous = 0;
+    const bound = atoms.length;
     const peaks = [];
     for (let k = 2; k <= ceiling; k++) {
       const u = -Math.log(uniform());
@@ -449,7 +472,7 @@ function emit(curve, centres2, {
       peaks.push({ k, s: z[k] * Math.pow(u, dispersion) * w * w });
     }
     peaks.sort((a, b) => b.s - a.s);
-    const atoms = [], occupied = /* @__PURE__ */ new Set();
+    const occupied = /* @__PURE__ */ new Set();
     if (detail > 0)
       for (const { k, s } of peaks) {
         if (atoms.length === 10 || s <= 1e-10) break;
@@ -476,7 +499,7 @@ function emit(curve, centres2, {
           phaseRad: phase
         });
       }
-    for (let j = atoms.length; j < 10; j++) {
+    for (let j = atoms.length-bound; j < 10; j++) {
       uniform();
       uniform();
     }
@@ -2353,8 +2376,9 @@ var import_strict3 = __toESM(require("node:assert/strict"), 1);
 var import_node_fs = __toESM(require("node:fs"), 1);
 var import_node_path = __toESM(require("node:path"), 1);
 var import_node_os = __toESM(require("node:os"), 1);
-// Whisper voice. The Japanese articulation planner supplies moving centres.
+// Station voice. The Japanese articulation planner supplies moving centres.
 var voice = {
+  pitchHz: 305, accentHz: 60, fallHz: 48, periodicShare: .97,
   // Moving ridges: [bandwidth Hz, relative amplitude].
   widths: [95, 135, 220],
   levels: [1, 0.86, 0.48],
@@ -2375,6 +2399,7 @@ function shape(peaks, level2) {
 }
 var articulation = { CDUR: { "": 0, k: 70, g: 50, s: 100, z: 70, sh: 100, j: 70, t: 60, d: 40, ch: 80, ts: 80, n: 50, h: 70, f: 70, m: 50, y: 60, r: 25, w: 55, b: 40, p: 70 }, T: 30, Tvc: 30, Tvv: 40, Tpal: 40, smooth: 25, rate: 1.12, fin: 1.22 };
 function grammar(src2, phones2, profile, params, style = articulation) {
+  const phonation = [];
   const curve = [], trace2 = [];
   const silence = centres.map(() => 0);
   const rest = (n) => {
@@ -2400,7 +2425,18 @@ function grammar(src2, phones2, profile, params, style = articulation) {
       const time = (t + 1) / 200;
       while (i + 1 < p.moras.length && time > p.moras[i].e) i++;
       const m = p.moras[i], v = phones2[op.g[i]][1];
-      const air = profile.airShare[v] || 0;
+      // Smooth only inside a voiced interval. Fricatives, rests, devoiced
+      // vowels and geminate closures have no pitch of their own.
+      const voiced = j => j>=0 && j<p.n && p.voiced[j];
+      const voicedHere = voiced(t) && v !== "cl";
+      const x = i + (time-m.a)/Math.max(.01,m.e-m.a);
+      const end = Math.max(0,1-(p.moras.at(-1).e-time)/.19);
+      const asking = /[?？]$/.test(src2.trim()) && op.g.at(-1)==="カ";
+      const hz = profile.pitchHz + profile.accentHz*Math.exp(-(((x-1.65)/1.65)**2))
+        + 12*Math.sin(1.34*x) - Math.min(33,2.4*x) + (asking?52:-profile.fallHz)*end*end;
+      const share = voicedHere ? profile.periodicShare*(.5+.25*voiced(t-2)+.25*voiced(t+2)) : 0;
+      phonation[curve.length] = {hz,share};
+      const air = (profile.airShare[v] || 0)*(1-.65*share);
       const oral = shape([
         [p.F1[t], profile.widths[0], profile.levels[0] * p.G1[t]],
         [p.F2[t], profile.widths[1], profile.levels[1]],
@@ -2418,7 +2454,7 @@ function grammar(src2, phones2, profile, params, style = articulation) {
     }
   }
   rest(5);
-  return { koe: emit(curve, centres, { ...params, focus: 0.45 }), trace: trace2 };
+  return { koe: emit(curve, centres, { ...params, focus: 0.45, phonation }), trace: trace2 };
 }
 var base = process.env.AKINA_ATLAS || import_node_path.default.join(import_node_os.default.homedir(), ".config", "akina", "voice");
 var local = !!process.env.AKINA_ATLAS || import_node_fs.default.existsSync(base + ".json") || import_node_fs.default.existsSync(base + ".env");
