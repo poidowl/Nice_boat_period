@@ -1,0 +1,365 @@
+//! Good Old Days American Late-Night Show Live House Band (`バンマス`).
+//!
+//! Personifies the classic TV variety/talk-show house band into a single charismatic on-stage
+//! bandleader avatar (`バンマス`) whose live sound effects — punchline rimshots (*"Ba-dum, tss!"*),
+//! fumble sad trombones (*"Wah, wah, wah, waaaah..."*), unveiling brass fanfares, arena KO horn
+//! slams, walk-on swing riffs, and suspense drumrolls — are all synthesized directly through the
+//! built-in `kuda` physical vocal-tract TTS engine using per-mora `uta_hz` musical pitch contours
+//! and log-Hz `crit_damp2` portamento.
+
+use std::path::Path;
+
+use crate::kuda::{parse_moras, KudaOptions, KudaPreset};
+
+/// Canonical on-air speaker name for the single personified House Band avatar.
+pub const HOUSE_BAND_SPEAKER: &str = "バンマス";
+
+/// Credit shown in the C.B. lineup and on-air voice badge when the House Band plays.
+pub const HOUSE_BAND_BRAIN: &str = "House Band / KUDA Brass";
+
+/// Returns `true` when `speaker` refers to the personified on-stage House Band character.
+pub fn is_house_band(speaker: &str) -> bool {
+    let s = speaker.trim();
+    if s.is_empty() {
+        return false;
+    }
+    s == HOUSE_BAND_SPEAKER
+        || s == "生バンド"
+        || s == "ハウスバンド"
+        || s.contains("バンマス")
+        || s.contains("生バンド")
+}
+
+/// Pure env-value check (exposed for race-free unit tests without mutating process env).
+pub fn band_env_value_allows(val: Option<&str>) -> bool {
+    match val {
+        Some(v) => !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no"
+        ),
+        None => true,
+    }
+}
+
+/// Live check for `MANZAI_BAND=0` or `<work>/house_band.off`.
+pub fn house_band_enabled(work_dir: &Path) -> bool {
+    let env_ok = band_env_value_allows(std::env::var("MANZAI_BAND").ok().as_deref());
+    env_ok && !work_dir.join("house_band.off").exists()
+}
+
+/// Repertoire of classic American late-night show live band stings voiced via `kuda` TTS.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BandCue {
+    /// Classic punchline rimshot (*"Ba-dum, tss!"* / *"Dadan, chiin!"*).
+    Rimshot,
+    /// Fumble / flop descending chromatic slide trombone (*"Wah, wah, wah, waaaah..."*).
+    SadTrombone,
+    /// Completion unveiling major brass fanfare (*"Pa-pa-pa, PAAAN!"*).
+    Fanfare,
+    /// Arena KO / comeback big-band horn hit (*"Bwa-baba, JAAAN!"*).
+    KoBrass,
+    /// Viewer comment intrusion / guest walk-on swing riff (*"Shubi-dubap, Yeah!"*).
+    WalkOn,
+    /// Suspense / double-take setup drumroll sting (*"Drrrrr, JAN!"*).
+    Drumroll,
+}
+
+impl BandCue {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Rimshot => "rimshot",
+            Self::SadTrombone => "sad_trombone",
+            Self::Fanfare => "fanfare",
+            Self::KoBrass => "ko_brass",
+            Self::WalkOn => "walk_on",
+            Self::Drumroll => "drumroll",
+        }
+    }
+
+    pub fn from_tag(tag: &str) -> Option<Self> {
+        match tag.trim().to_ascii_lowercase().as_str() {
+            "rimshot" | "badum" | "tsukkomi" => Some(Self::Rimshot),
+            "sad_trombone" | "trombone" | "wahwah" | "fumble" => Some(Self::SadTrombone),
+            "fanfare" | "unveil" | "finale" => Some(Self::Fanfare),
+            "ko_brass" | "brass" | "ko" | "arena" => Some(Self::KoBrass),
+            "walk_on" | "walkon" | "swing" | "comment" => Some(Self::WalkOn),
+            "drumroll" | "roll" | "suspense" => Some(Self::Drumroll),
+            _ => None,
+        }
+    }
+
+    /// Infer the musical band cue from an explicit tag first, then from the scat text/kana.
+    pub fn infer(explicit_tag: &str, subtitle: &str, spoken_kana: &str) -> Self {
+        if let Some(c) = Self::from_tag(explicit_tag) {
+            return c;
+        }
+        for s in [subtitle, spoken_kana] {
+            if s.contains("ワ、ワ")
+                || s.contains("わ、わ")
+                || s.contains("ワァァ")
+                || s.contains("プワ")
+                || s.contains("ぷわ")
+            {
+                return Self::SadTrombone;
+            }
+            if s.contains("パッパ")
+                || s.contains("ぱっぱ")
+                || s.contains("パァァ")
+                || s.contains("ファンファーレ")
+            {
+                return Self::Fanfare;
+            }
+            if s.contains("ブワッ")
+                || s.contains("ぶわっ")
+                || s.contains("ジャァァ")
+                || s.contains("じゃぁー")
+            {
+                return Self::KoBrass;
+            }
+            if s.contains("シュビ")
+                || s.contains("しゅび")
+                || s.contains("イェー")
+                || s.contains("いぇー")
+            {
+                return Self::WalkOn;
+            }
+            if s.contains("ドゥル")
+                || s.contains("どぅる")
+                || s.contains("ドラム")
+                || s.contains("ジャンッ")
+            {
+                return Self::Drumroll;
+            }
+            if s.contains("バダム")
+                || s.contains("ばだむ")
+                || s.contains("ダダン")
+                || s.contains("だだん")
+                || s.contains("ツッ")
+                || s.contains("チーン")
+            {
+                return Self::Rimshot;
+            }
+        }
+        Self::Rimshot
+    }
+
+    /// Canonical `(display_subtitle, spoken_kana, english_caption)` for direct Rust callers/tests.
+    pub const fn canonical_line(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Self::Rimshot => ("♪ バダム、ツッ！", "ばだむ、つっ！", "[House Band] Ba-dum, tss!"),
+            Self::SadTrombone => (
+                "♪ ワ、ワ、ワ、ワァァン…",
+                "わ、わ、わ、わぁーん",
+                "[House Band] Wah, wah, wah, waaaah...",
+            ),
+            Self::Fanfare => (
+                "♪ パッパカ、パァァン！",
+                "ぱっぱか、ぱぁーん！",
+                "[House Band] Pa-pa-pa, PAAAN!",
+            ),
+            Self::KoBrass => (
+                "♪ ブワッ、ババ、ジャァァン！",
+                "ぶわっ、ばば、じゃぁーん！",
+                "[House Band] Bwa-baba, JAAAN!",
+            ),
+            Self::WalkOn => (
+                "♪ シュビドゥバッ、イェーイ！",
+                "しゅびどぅばっ、いぇーい！",
+                "[House Band] Shubi-dubap, Yeah!",
+            ),
+            Self::Drumroll => (
+                "♪ ドゥルルルル、ジャンッ！",
+                "どぅるるるる、じゃんっ！",
+                "[House Band] Drrrrr, JAN!",
+            ),
+        }
+    }
+
+    /// Anchor pitch contour (Hz) for this late-night band sting.
+    fn base_contour_hz(self) -> &'static [f64] {
+        match self {
+            // D3 -> A3 -> D3 tom/snare bounce + C5 bright dental-affricate hi-hat splash
+            Self::Rimshot => &[146.83, 220.00, 146.83, 523.25, 523.25],
+            // Bb3 -> A3 -> Ab3 -> G3 -> F#3 -> F3 descending chromatic slide trombone
+            Self::SadTrombone => &[233.08, 220.00, 207.65, 196.00, 185.00, 174.61],
+            // C4 - C4 - E4 - G4 -> C5 Tonight-Show trumpet fanfare
+            Self::Fanfare => &[261.63, 261.63, 329.63, 392.00, 523.25, 523.25, 523.25],
+            // G3 - Bb3 - Bb3 - D4 - F4 -> G4 punchy big-band horn hit
+            Self::KoBrass => &[196.00, 233.08, 233.08, 293.66, 349.23, 392.00, 392.00, 392.00],
+            // C4 - E4 - G4 - A4 - A4 -> C5 - D5 - C5 swing 6th/9th walk-on riff
+            Self::WalkOn => &[261.63, 329.63, 392.00, 440.00, 440.00, 523.25, 587.33, 523.25],
+            // D3 -> Eb3 -> E3 -> F3 -> F#3 -> D4 chromatic drumroll tension into brass hit
+            Self::Drumroll => &[146.83, 155.56, 164.81, 174.61, 185.00, 293.66, 293.66, 293.66],
+        }
+    }
+
+    /// Maps `base_contour_hz` onto the exact non-pause mora count of `spoken_kana` so `score.rs`
+    /// drives every mora on key regardless of phrasing variation.
+    pub fn melody_for(self, spoken_kana: &str) -> Vec<f64> {
+        let base = self.base_contour_hz();
+        let mora_count = parse_moras(spoken_kana)
+            .into_iter()
+            .filter(|m| m != "、")
+            .count();
+        if mora_count == 0 {
+            return base.to_vec();
+        }
+        if mora_count == base.len() {
+            return base.to_vec();
+        }
+        if mora_count == 1 {
+            return vec![*base.last().unwrap_or(&261.63)];
+        }
+        (0..mora_count)
+            .map(|i| {
+                let pos = (i * (base.len() - 1)) as f64 / (mora_count - 1) as f64;
+                let lo = (pos.floor() as usize).min(base.len() - 1);
+                let hi = (lo + 1).min(base.len() - 1);
+                let frac = pos - lo as f64;
+                // Log-frequency interpolation keeps musical intervals true across extra moras.
+                (base[lo].ln() * (1.0 - frac) + base[hi].ln() * frac).exp()
+            })
+            .collect()
+    }
+}
+
+/// Tunes `KudaOptions` so the built-in `kuda` vocal-tract TTS engine performs the House Band sting
+/// with brassy harmonic ring, chest resonance, and cue-appropriate musical portamento.
+pub fn configure_kuda_options(
+    opts: &mut KudaOptions,
+    explicit_tag: &str,
+    subtitle: &str,
+    spoken_kana: &str,
+) -> BandCue {
+    let cue = BandCue::infer(explicit_tag, subtitle, spoken_kana);
+    opts.talk_mc = false;
+    // `flat_hz` overrides `uta_hz` in `score.rs`; clear it so `uta_hz` drives the melody!
+    opts.flat_hz = None;
+    opts.clear_artic = Some(true);
+    opts.preset = KudaPreset::Genki;
+    opts.hz = Some(220.0);
+    opts.mucosal_ring = Some(true);
+    opts.mucosal_drive = Some(1.32);
+    opts.chest_body = Some(1.28);
+    opts.uta_hz = Some(cue.melody_for(spoken_kana));
+
+    match cue {
+        BandCue::Rimshot => {
+            opts.uta_portamento_sec = 0.012;
+            opts.rate = Some(0.80);
+            opts.pau_s = 0.07;
+            opts.smile = Some(0.68);
+            opts.rd_base = Some(1.18);
+            opts.scoop = Some(0.75);
+            opts.flute_vib = Some(0.0);
+        }
+        BandCue::SadTrombone => {
+            // Smooth 85 ms slide-trombone glissando across the descending chromatic fourth.
+            opts.uta_portamento_sec = 0.085;
+            opts.rate = Some(1.08);
+            opts.pau_s = 0.11;
+            opts.smile = Some(0.28);
+            opts.rd_base = Some(1.52);
+            opts.scoop = Some(1.35);
+            opts.flute_vib = Some(0.34);
+        }
+        BandCue::Fanfare => {
+            opts.uta_portamento_sec = 0.016;
+            opts.rate = Some(0.86);
+            opts.pau_s = 0.08;
+            opts.smile = Some(0.78);
+            opts.rd_base = Some(1.15);
+            opts.scoop = Some(0.85);
+            opts.flute_vib = Some(0.24);
+        }
+        BandCue::KoBrass => {
+            opts.uta_portamento_sec = 0.018;
+            opts.rate = Some(0.84);
+            opts.pau_s = 0.07;
+            opts.smile = Some(0.72);
+            opts.rd_base = Some(1.12);
+            opts.scoop = Some(0.90);
+            opts.flute_vib = Some(0.22);
+        }
+        BandCue::WalkOn => {
+            opts.uta_portamento_sec = 0.022;
+            opts.rate = Some(0.86);
+            opts.pau_s = 0.08;
+            opts.smile = Some(0.76);
+            opts.rd_base = Some(1.22);
+            opts.scoop = Some(0.95);
+            opts.flute_vib = Some(0.20);
+        }
+        BandCue::Drumroll => {
+            opts.uta_portamento_sec = 0.014;
+            opts.rate = Some(0.76);
+            opts.pau_s = 0.06;
+            opts.smile = Some(0.64);
+            opts.rd_base = Some(1.20);
+            opts.scoop = Some(0.80);
+            opts.flute_vib = Some(0.14);
+        }
+    }
+    cue
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kuda::{default_speaker_options, synth_utterance_timed};
+    use crate::roles::{role_of, Role};
+
+    #[test]
+    fn bandmaster_maps_to_guest_role_without_colliding_with_cast_or_mc() {
+        assert!(is_house_band(HOUSE_BAND_SPEAKER));
+        assert!(is_house_band("生バンド"));
+        assert!(is_house_band("ハウスバンド"));
+        assert!(!is_house_band("司会"));
+        assert!(!is_house_band("Mac"));
+        assert!(!is_house_band("PC"));
+        assert!(!is_house_band("ぬくみ"));
+        assert!(!is_house_band("ロボアンカ"));
+        assert!(!is_house_band("コンセントばあちゃん"));
+        assert_eq!(role_of(HOUSE_BAND_SPEAKER), Role::Guest);
+        assert!(band_env_value_allows(None));
+        assert!(band_env_value_allows(Some("1")));
+        assert!(!band_env_value_allows(Some("0")));
+        assert!(!band_env_value_allows(Some("off")));
+    }
+
+    #[test]
+    fn all_six_band_cues_synthesize_pitched_kuda_tts_with_lip_sync() {
+        let all = [
+            BandCue::Rimshot,
+            BandCue::SadTrombone,
+            BandCue::Fanfare,
+            BandCue::KoBrass,
+            BandCue::WalkOn,
+            BandCue::Drumroll,
+        ];
+        let mut sad_pcm = Vec::new();
+        let mut fanfare_pcm = Vec::new();
+        for cue in all {
+            let (sub, kana, _en) = cue.canonical_line();
+            assert_eq!(BandCue::infer("", sub, kana), cue);
+            let mut opts = default_speaker_options(HOUSE_BAND_SPEAKER);
+            let resolved = configure_kuda_options(&mut opts, cue.as_str(), sub, kana);
+            assert_eq!(resolved, cue);
+            assert!(opts.flat_hz.is_none(), "flat_hz must be None so uta_hz sings");
+            assert!(opts.uta_hz.as_ref().is_some_and(|u| !u.is_empty()));
+
+            let timed = synth_utterance_timed(kana, &opts, &[]).expect("kuda TTS band sting");
+            assert_eq!(timed.sr, 24_000);
+            assert!(timed.pcm.len() > 6_000, "{cue:?} too short: {}", timed.pcm.len());
+            let peak = timed.pcm.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
+            assert!(peak > 1_500, "{cue:?} must produce audible brass/scat level");
+            assert!(!timed.mouth.is_empty(), "{cue:?} must emit MouthSpan lip-sync");
+            if cue == BandCue::SadTrombone {
+                sad_pcm = timed.pcm;
+            } else if cue == BandCue::Fanfare {
+                fanfare_pcm = timed.pcm;
+            }
+        }
+        assert_ne!(sad_pcm, fanfare_pcm, "distinct band cues must render distinct waveforms");
+    }
+}

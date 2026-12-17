@@ -287,7 +287,11 @@ impl SceneCue {
         };
 
         let is_guest = crate::roles::role_of(speaker) == crate::roles::Role::Guest;
-        let gene_spec = if is_guest && !plan.gene.trim().is_empty() {
+        let gene_spec = if crate::house_band::is_house_band(speaker) {
+            crate::house_band::BandCue::infer("", subtitle, subtitle)
+                .as_str()
+                .to_string()
+        } else if is_guest && !plan.gene.trim().is_empty() {
             plan.gene.trim().to_ascii_lowercase()
         } else {
             String::new()
@@ -1131,19 +1135,42 @@ impl StageWorld {
         }
         if self.guest_presence > 0.04 && !self.guest_name.is_empty() {
             let gy = 308 - ((1.0 - self.guest_presence) * 260.0) as i32;
-            let gene = ActorGene::from_name_and_spec(&self.guest_name, &self.guest_gene_spec);
-            draw_guest_actor(
-                buf,
-                view_x(GUEST_MARK_X, self.camera_x) + dx,
-                gy,
-                0.78 + 0.12 * self.guest_presence,
-                &gene,
-                is_guest,
-                blink,
-                mouth_open,
-                cue.mood,
-                frame_idx,
-            );
+            let gx = view_x(GUEST_MARK_X, self.camera_x) + dx;
+            let g_scale = 0.78 + 0.12 * self.guest_presence;
+            if crate::house_band::is_house_band(&self.guest_name) {
+                let (spans, t_ms): (&[MouthSpan], Option<u32>) = match self.lip.as_ref() {
+                    Some((s, t)) if is_guest => (s.as_slice(), Some(*t)),
+                    _ => (&[], None),
+                };
+                let band_open = crate::avatar::mouth_target(is_guest, spans, t_ms, mouth_open)
+                    .max(if is_guest { mouth_open } else { 0.0 });
+                draw_house_band_actor(
+                    buf,
+                    gx,
+                    gy,
+                    g_scale,
+                    &self.guest_gene_spec,
+                    is_guest,
+                    blink,
+                    band_open,
+                    cue.mood,
+                    frame_idx,
+                );
+            } else {
+                let gene = ActorGene::from_name_and_spec(&self.guest_name, &self.guest_gene_spec);
+                draw_guest_actor(
+                    buf,
+                    gx,
+                    gy,
+                    g_scale,
+                    &gene,
+                    is_guest,
+                    blink,
+                    mouth_open,
+                    cue.mood,
+                    frame_idx,
+                );
+            }
         }
 
         // 4b. Panda between the two (Chinese slipped into a line): on the desk at the centre mark,
@@ -2471,6 +2498,351 @@ fn draw_guest_actor(
         2,
         tag_s.trim(),
         [255, 255, 255],
+    );
+}
+
+/// Good Old Days American Late-Night Show Personified One-Man House Bandmaster (`バンマス`).
+/// Wears a burgundy/gold fedora jazz hat, midnight-blue tuxedo with gold satin lapels & crimson
+/// bow-tie, cool dark jazz shades, Dizzy-style puffed cheeks, and plays a gleaming golden brass
+/// horn + cocktail rimshot cymbal in real-time sync with `kuda` TTS `MouthSpan` openness.
+#[allow(clippy::too_many_arguments)]
+fn draw_house_band_actor(
+    buf: &mut [u8],
+    gx: i32,
+    gy: i32,
+    scale: f32,
+    cue_tag: &str,
+    active: bool,
+    blink: bool,
+    mouth_open: f32,
+    mood: ActingMood,
+    frame_idx: u64,
+) {
+    let is_sad = cue_tag == "sad_trombone" || mood == ActingMood::SleepySink;
+    let is_rimshot = cue_tag == "rimshot" || cue_tag == "drumroll";
+    let groove_bob = if active {
+        let spd = if is_sad { 0.14 } else { 0.34 };
+        let amp = if is_sad { 4.0 } else { 7.0 };
+        (((frame_idx as f32) * spd).sin() * amp) as i32
+    } else {
+        (((frame_idx as f32) * 0.08).sin() * 2.0) as i32
+    };
+    let cy = gy + groove_bob;
+
+    // 1. Cocktail Hi-Hat / Rimshot Cymbal stand on Bandmaster's stage-right (viewer-left)
+    let cym_x = gx - scale_i(82, scale);
+    let cym_y = cy + scale_i(18, scale);
+    let cym_shake = if active && is_rimshot && mouth_open > 0.15 {
+        (((frame_idx * 3) % 5) as i32) - 2
+    } else {
+        0
+    };
+    fill_rect(
+        buf,
+        cym_x - scale_i(3, scale),
+        cym_y,
+        scale_i(6, scale).max(2),
+        scale_i(105, scale),
+        [148, 163, 184],
+        240,
+    );
+    fill_rect(
+        buf,
+        cym_x - scale_i(30, scale),
+        cym_y - scale_i(4, scale) + cym_shake,
+        scale_i(60, scale),
+        scale_i(9, scale).max(4),
+        [250, 204, 21],
+        255,
+    );
+    fill_rect(
+        buf,
+        cym_x - scale_i(18, scale),
+        cym_y - scale_i(9, scale) + cym_shake,
+        scale_i(36, scale),
+        scale_i(5, scale).max(3),
+        [254, 240, 138],
+        255,
+    );
+    if active && is_rimshot && mouth_open > 0.22 {
+        for dx_sp in [-34i32, 0, 32] {
+            fill_rect(
+                buf,
+                cym_x + scale_i(dx_sp, scale),
+                cym_y - scale_i(22, scale),
+                scale_i(5, scale).max(2),
+                scale_i(10, scale).max(4),
+                [254, 249, 195],
+                235,
+            );
+        }
+    }
+
+    // 2. Midnight-Blue Bandleader Tuxedo Jacket, Gold Satin Lapels, Dress Shirt & Crimson Bow-Tie
+    fill_circle(
+        buf,
+        gx,
+        cy + scale_i(96, scale),
+        scale_i(78, scale),
+        [15, 23, 42],
+        255,
+    );
+    // Gold satin tuxedo lapels
+    for lx in [-32i32, 16i32] {
+        fill_rect(
+            buf,
+            gx + scale_i(lx, scale),
+            cy + scale_i(48, scale),
+            scale_i(16, scale),
+            scale_i(62, scale),
+            [245, 158, 11],
+            255,
+        );
+    }
+    // Crisp white shirt front
+    fill_rect(
+        buf,
+        gx - scale_i(16, scale),
+        cy + scale_i(48, scale),
+        scale_i(32, scale),
+        scale_i(58, scale),
+        [248, 250, 252],
+        255,
+    );
+    // Crimson showbiz bow-tie
+    fill_rect(
+        buf,
+        gx - scale_i(20, scale),
+        cy + scale_i(48, scale),
+        scale_i(40, scale),
+        scale_i(12, scale).max(4),
+        [225, 29, 72],
+        255,
+    );
+    fill_circle(
+        buf,
+        gx,
+        cy + scale_i(54, scale),
+        scale_i(6, scale).max(3),
+        [251, 191, 36],
+        255,
+    );
+
+    // 3. Head + Dizzy-Gillespie Puffed Brass-Player Cheeks
+    fill_circle(buf, gx, cy, scale_i(64, scale), [253, 224, 182], 255);
+    let puff = if active {
+        scale_i((8.0 + mouth_open * 16.0) as i32, scale)
+    } else {
+        scale_i(6, scale)
+    };
+    let cheek_col = if active && mouth_open > 0.25 {
+        [251, 146, 120]
+    } else {
+        [249, 188, 155]
+    };
+    fill_circle(
+        buf,
+        gx - scale_i(44, scale),
+        cy + scale_i(16, scale),
+        puff.max(4),
+        cheek_col,
+        235,
+    );
+    fill_circle(
+        buf,
+        gx + scale_i(44, scale),
+        cy + scale_i(16, scale),
+        puff.max(4),
+        cheek_col,
+        235,
+    );
+
+    // 4. Burgundy & Gold Fedora Jazz Hat
+    let hat_drop = if is_sad { scale_i(6, scale) } else { 0 };
+    // Crown
+    fill_rect(
+        buf,
+        gx - scale_i(48, scale),
+        cy - scale_i(94, scale) + hat_drop,
+        scale_i(96, scale),
+        scale_i(40, scale),
+        [136, 19, 55],
+        255,
+    );
+    // Gold hatband ribbon
+    fill_rect(
+        buf,
+        gx - scale_i(48, scale),
+        cy - scale_i(64, scale) + hat_drop,
+        scale_i(96, scale),
+        scale_i(10, scale).max(4),
+        [250, 204, 21],
+        255,
+    );
+    // Wide jazz brim
+    fill_rect(
+        buf,
+        gx - scale_i(74, scale),
+        cy - scale_i(54, scale) + hat_drop,
+        scale_i(148, scale),
+        scale_i(12, scale).max(5),
+        [99, 12, 40],
+        255,
+    );
+    // Feather plume on fedora
+    fill_rect(
+        buf,
+        gx + scale_i(38, scale),
+        cy - scale_i(108, scale) + hat_drop,
+        scale_i(10, scale).max(3),
+        scale_i(36, scale),
+        [253, 224, 71],
+        245,
+    );
+
+    // 5. Cool Late-Night Dark Jazz Shades (Sunglasses) with spotlight glint
+    let sy = cy - scale_i(14, scale) + hat_drop / 2;
+    fill_rect(
+        buf,
+        gx - scale_i(48, scale),
+        sy - scale_i(4, scale),
+        scale_i(96, scale),
+        scale_i(6, scale).max(3),
+        [250, 204, 21],
+        255,
+    );
+    let lens_h = if blink { scale_i(8, scale).max(3) } else { scale_i(22, scale).max(6) };
+    for lx in [-44i32, 8i32] {
+        fill_rect(
+            buf,
+            gx + scale_i(lx, scale),
+            sy - scale_i(6, scale),
+            scale_i(36, scale),
+            lens_h,
+            [15, 23, 42],
+            250,
+        );
+        if !blink {
+            let glint = if active && (frame_idx / 4) % 2 == 0 {
+                [254, 240, 138]
+            } else {
+                [56, 189, 248]
+            };
+            fill_rect(
+                buf,
+                gx + scale_i(lx + 5, scale),
+                sy - scale_i(2, scale),
+                scale_i(10, scale).max(3),
+                scale_i(5, scale).max(2),
+                glint,
+                220,
+            );
+        }
+    }
+
+    // 6. Singing / Scatting Mouth synced to `kuda` MouthSpan + audio level
+    let mh = if active {
+        scale_i((6.0 + mouth_open * 26.0) as i32, scale).max(5)
+    } else {
+        scale_i(5, scale).max(3)
+    };
+    let mw = scale_i(30, scale).max(8);
+    let my = cy + scale_i(18, scale);
+    fill_rect(buf, gx - mw / 2, my, mw, mh, [90, 20, 32], 255);
+    if active && mh > 8 {
+        fill_rect(
+            buf,
+            gx - mw / 3,
+            my + mh / 2,
+            (mw * 2) / 3,
+            (mh / 2).max(2),
+            [216, 80, 96],
+            255,
+        );
+    }
+
+    // 7. Gleaming Golden Brass Trumpet / Slide-Trombone Bell (tilts down on sad_trombone!)
+    let horn_tilt_y = if is_sad {
+        scale_i(26, scale)
+    } else if active {
+        -scale_i((mouth_open * 14.0) as i32, scale)
+    } else {
+        0
+    };
+    let bell_x = gx + scale_i(78, scale);
+    let bell_y = cy + scale_i(20, scale) + horn_tilt_y;
+    // Brass leadpipe from mouth to bell
+    fill_rect(
+        buf,
+        gx + scale_i(12, scale),
+        my + scale_i(2, scale) + horn_tilt_y / 2,
+        scale_i(58, scale),
+        scale_i(11, scale).max(4),
+        [217, 119, 6],
+        255,
+    );
+    // 3 piston valves on top of the brass leadpipe
+    for v_idx in 0..3i32 {
+        let pressed = active && ((frame_idx as i32 + v_idx) % 3 == 0);
+        let vy_off = if pressed { 3 } else { 0 };
+        fill_rect(
+            buf,
+            gx + scale_i(24 + v_idx * 11, scale),
+            my - scale_i(9 - vy_off, scale) + horn_tilt_y / 2,
+            scale_i(6, scale).max(2),
+            scale_i(10, scale).max(3),
+            [254, 240, 138],
+            255,
+        );
+    }
+    let flare_r = scale_i(24, scale) + if active { scale_i((mouth_open * 10.0) as i32, scale) } else { 0 };
+    fill_circle(buf, bell_x, bell_y, flare_r.max(8), [245, 158, 11], 255);
+    fill_circle(
+        buf,
+        bell_x,
+        bell_y,
+        ((flare_r * 3) / 4).max(6),
+        [253, 224, 71],
+        255,
+    );
+    fill_circle(
+        buf,
+        bell_x,
+        bell_y,
+        (flare_r / 3).max(3),
+        [120, 53, 15],
+        255,
+    );
+
+    // Expanding live soundwave rings / sad-trombone blue drop out of the brass bell!
+    if active && mouth_open > 0.10 {
+        let wave_col = if is_sad { [125, 211, 252] } else { [254, 240, 138] };
+        for ring in 0..2i32 {
+            let phase = (((frame_idx as i32) * 4 + ring * 14) % 28).max(4);
+            let wx = bell_x + scale_i(18 + phase, scale);
+            let wy = bell_y + if is_sad { scale_i(phase / 2, scale) } else { -scale_i(phase / 3, scale) };
+            fill_rect(
+                buf,
+                wx,
+                wy - scale_i(10 + ring * 4, scale),
+                scale_i(5, scale).max(2),
+                scale_i(20 + ring * 8, scale),
+                wave_col,
+                215,
+            );
+        }
+    }
+
+    // 8. Gold-Trimmed Showbiz Nameplate (`BAND`)
+    fill_rect(buf, gx - 42, cy + scale_i(86, scale), 84, 24, [15, 23, 42], 235);
+    fill_rect(buf, gx - 42, cy + scale_i(86, scale), 84, 3, [250, 204, 21], 255);
+    draw_ascii(
+        buf,
+        gx - 24,
+        cy + scale_i(91, scale),
+        2,
+        "BAND",
+        [253, 224, 71],
     );
 }
 
@@ -5365,5 +5737,50 @@ mod layout_p1206_tests {
         assert_eq!(SPEC_LABEL_Y - MODEL_LABEL_Y, 24);
         assert!(TOK_S_LABEL_Y - SPEC_LABEL_Y >= 32);
         assert!(TOK_S_LABEL_Y + crate::nukumi_outfit::GLYPH_CELL as i32 + 3 <= crate::m1_meter::METER_Y);
+    }
+
+    #[test]
+    fn house_band_avatar_renders_on_stage_without_touching_mc() {
+        let mut world = StageWorld::new();
+        let mut buf_band = vec![0u8; FRAME_BYTES];
+        let mut buf_gen = vec![0u8; FRAME_BYTES];
+        let cue = SceneCue::infer("バンマス", "♪ バダム、ツッ！", AirState::Live, "kotatsu");
+        assert_eq!(cue.gene_spec, "rimshot");
+        let spans = vec![MouthSpan {
+            start_ms: 0,
+            end_ms: 600,
+            shape: "a",
+            depth: 1.0,
+        }];
+        for f in 0..24u64 {
+            world.set_lip(Some((std::sync::Arc::new(spans.clone()), (f * 33) as u32)));
+            world.step_and_render(
+                &mut buf_band,
+                AirState::Live,
+                f,
+                "バンマス",
+                0.75,
+                &cue,
+                None,
+                crate::house_band::HOUSE_BAND_BRAIN,
+            );
+        }
+        assert!(world.guest_presence > 0.8, "バンマス must slide onto center stage");
+
+        let mut generic_world = StageWorld::new();
+        let gen_cue = SceneCue::infer("謎ゲスト", "こんにちは", AirState::Live, "kotatsu");
+        for f in 0..24u64 {
+            generic_world.step_and_render(
+                &mut buf_gen,
+                AirState::Live,
+                f,
+                "謎ゲスト",
+                0.75,
+                &gen_cue,
+                None,
+                "guest",
+            );
+        }
+        assert_ne!(buf_band, buf_gen, "バンマス must render dedicated bandmaster avatar, not generic guest");
     }
 }

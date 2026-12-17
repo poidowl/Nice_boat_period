@@ -97,6 +97,7 @@ impl VoiceBank {
             || trimmed.contains("ぬくみ")
             || trimmed.contains("ロボ")
             || trimmed.contains(crate::roles::MC_NAME)
+            || crate::house_band::is_house_band(trimmed)
             || crate::roles::cast_role(trimmed).is_some()
             || self.overrides.contains_key(trimmed)
         {
@@ -186,6 +187,17 @@ pub fn default_speaker_options(speaker: &str) -> KudaOptions {
         opts.preset = KudaPreset::Clear;
     } else if speaker.contains("視聴者") {
         opts.preset = KudaPreset::Amae;
+    } else if crate::house_band::is_house_band(speaker) {
+        // Personified Late-Night House Bandmaster (`バンマス`): flat_hz=None so `uta_hz` drives brass pitch!
+        opts.preset = KudaPreset::Genki;
+        opts.flat_hz = None;
+        opts.hz = Some(220.0);
+        opts.clear_artic = Some(true);
+        opts.mucosal_ring = Some(true);
+        opts.mucosal_drive = Some(1.32);
+        opts.chest_body = Some(1.28);
+        opts.smile = Some(0.70);
+        opts.rate = Some(0.85);
     } else {
         // Procedural vocal DNA for guest characters (コンセントばあちゃん, BIOSチップ, LLM-spawned guests)
         let mut h: u32 = 2166136261;

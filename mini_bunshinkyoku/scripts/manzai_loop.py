@@ -846,6 +846,10 @@ class Spool:
                 sfx = v.strip().lower()
                 if sfx in rd.VALID_SFX and sfx != "none":
                     obj["sfx_cue"] = sfx
+            elif kk == "band_cue" and isinstance(v, str):
+                bc = v.strip().lower()
+                if bc in mm.VALID_BAND_CUES:
+                    obj["band_cue"] = bc
             elif kk in ("model", "spec", "machine", "en", "en_beep") and isinstance(v, str) and v:
                 obj[kk] = v  # en = 元の英語（fuse が見る）。en_beep = ピー音に当たる英単語（M1 が B+E…+P に替える）
         tmp = self.dir / f"{seq:016d}.tmp"
@@ -1754,6 +1758,62 @@ class Show:
         self.seq_meta[seq] = (time.monotonic(), self.round)
         self.last_seq.append(seq)
         self.log("mc", seq=seq, text=text, kind=kind, **({"en": en_line} if en_line else {}))
+        return seq
+
+    def house_band_on(self) -> bool:
+        """生バンド（バンマス × kuda TTSFX）が有効か。--no-band / MANZAI_BAND=0 / <work>/house_band.off で止まる。"""
+        if not getattr(self.a, "house_band", True):
+            return False
+        if os.environ.get("MANZAI_BAND", "1").strip().lower() in ("0", "off", "false", "no"):
+            return False
+        return not (self.work / "house_band.off").exists()
+
+    def say_band(self, sting: mm.HouseBandSting, topic: str) -> int | None:
+        if not self.house_band_on():
+            return None
+        extra = {
+            "band_cue": sting.cue,
+            "gap_ms": sting.gap_ms,
+            "emotion": sting.emotion,
+        }
+        if sting.en and self.en_on():
+            extra["en"] = sting.en
+        seq = self.spool.write(
+            self.round,
+            mm.HOUSE_BAND_SPEAKER,
+            sting.text,
+            "band",
+            mm.HOUSE_BAND_BRAIN,
+            topic,
+            "band",
+            extra,
+        )
+        self.seq_meta[seq] = (time.monotonic(), self.round)
+        self.last_seq.append(seq)
+        self.log("house_band", seq=seq, cue=sting.cue, text=sting.text, gap_ms=sting.gap_ms)
+        return seq
+
+    def _maybe_house_band(self, turn_idx: int, role: str | None, topic: str,
+                          beat, dig) -> int | None:
+        if not self.house_band_on():
+            return None
+        last_ja = self.lines[-1][1] if self.lines else ""
+        sting = mm.plan_house_band_sting(
+            turn_idx=turn_idx,
+            role=role,
+            beat_stage=getattr(beat, "stage", "") if beat is not None else "",
+            dig_kind=getattr(dig, "kind", "") if dig is not None else "",
+            last_ja_text=last_ja,
+            stings_used_in_round=getattr(self, "_round_band_stings", 0),
+            last_sting_turn=getattr(self, "_round_last_band_turn", -99),
+            variant_seed=self.round * 7 + len(self.lines),
+        )
+        if sting is None:
+            return None
+        seq = self.say_band(sting, topic)
+        if seq is not None:
+            self._round_band_stings = getattr(self, "_round_band_stings", 0) + 1
+            self._round_last_band_turn = turn_idx
         return seq
 
     def brain_for(self, k: str) -> tuple[Brain, bool]:
@@ -3405,6 +3465,8 @@ class Show:
         self._round_turn_idx = 0
         self._round_total_turns = max(1, int(total_turns or 8))
         self._round_nori_used = False
+        self._round_band_stings = 0
+        self._round_last_band_turn = -99
         self._round_start_lines = len(self.lines)
         self._active_beat = None
         self._active_dig = None
@@ -3592,6 +3654,8 @@ class Show:
                 i += 1
             topic = self.board.label_ja()
             self._activate_turn_beat(beat_idx, k, role, topic)
+            saved_beat = self._active_beat
+            saved_dig = self._active_dig
             try:
                 aired_ok = self.air_llm(k, role, topic, extra)
             finally:
@@ -3603,8 +3667,10 @@ class Show:
                 self.log("line_failed", who=k)
                 if self._hold_needed()[0]:
                     break
-            elif k == "maru3":
-                self._maybe_mc_chime(topic)
+            else:
+                self._maybe_house_band(beat_idx, role, topic, saved_beat, saved_dig)
+                if k == "maru3":
+                    self._maybe_mc_chime(topic)
             if guard.in_rut([t for _, t in self.lines[start:]]):
                 self.log("rut", score=guard.rut_score([t for _, t in self.lines[start:]]))
                 self.say_mc(mc.rut_break(), topic)
@@ -3843,6 +3909,8 @@ class Show:
             if not is_redo_head:
                 beat_cursor += 1
             self._activate_turn_beat(cur_beat_idx, k, role, topic)
+            saved_beat = self._active_beat
+            saved_dig = self._active_dig
             try:
                 aired_ok = self.air_llm(k, role, topic, extra)
             finally:
@@ -3854,8 +3922,10 @@ class Show:
                 self.log("line_failed", who=k)
                 if self._hold_needed()[0]:
                     break
-            elif k == "maru3":
-                self._maybe_mc_chime(topic)
+            else:
+                self._maybe_house_band(cur_beat_idx, role, topic, saved_beat, saved_dig)
+                if k == "maru3":
+                    self._maybe_mc_chime(topic)
             if guard.in_rut([t for _, t in self.lines[start:]]):
                 self.log("rut", score=guard.rut_score([t for _, t in self.lines[start:]]))
                 self.say_mc(mc.rut_break(), topic)
@@ -4094,6 +4164,9 @@ def build_args(argv=None):
     p.add_argument("--inject", action="store_true", default=e("MANZAI_INJECT", "0") in ("1", "on", "true"),
                    help="視聴者コメ拾い: <work>/manzai_inject/ のコメントを司会が拾い（お題：〇〇 は次のお題に）、"
                         "<work>/manzai_inject_alive を更新して yt_now_bridge にコメントを回してもらう（既定オフ）")
+    p.add_argument("--no-band", dest="house_band", action="store_false",
+                   default=e("MANZAI_BAND", "1").strip().lower() not in ("0", "off", "false", "no"),
+                   help="生バンド（バンマスの kuda TTS 生サウンドエフェクト）を止める。<work>/house_band.off でも止まる")
     p.add_argument("--drain", action="store_true", help="--rounds 指定時、最後の行の放送を待って終わる")
     a = p.parse_args(argv)
     if a.remeasure_every < 1:

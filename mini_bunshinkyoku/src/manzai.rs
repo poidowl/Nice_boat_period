@@ -112,6 +112,8 @@ pub enum LineKind {
     Llm,
     /// MC template line with measured numbers only.
     Mc,
+    /// Live Late-Night House Band (`バンマス`) musical TTS sting (curated vocal-horn scat, not LLM).
+    Band,
 }
 
 impl LineKind {
@@ -120,6 +122,7 @@ impl LineKind {
         match self {
             LineKind::Llm => "manzai_llm",
             LineKind::Mc => "manzai_mc",
+            LineKind::Band => "manzai_band",
         }
     }
 }
@@ -170,6 +173,8 @@ pub struct ManzaiLine {
     pub tendon_rate: Option<f64>,
     /// Optional whitelisted partner backchannel cue (`SAFE_AIZUCHI_CUES` only).
     pub aizuchi: Option<String>,
+    /// Optional House Band musical cue (`rimshot` | `sad_trombone` | `fanfare` | `ko_brass` | `walk_on` | `drumroll`).
+    pub band_cue: String,
 }
 
 impl ManzaiLine {
@@ -311,6 +316,7 @@ pub fn parse_line(body: &str) -> Option<ManzaiLine> {
     }
     let kind = match json_str(body, "kind").as_deref() {
         Some("mc") => LineKind::Mc,
+        Some("band") => LineKind::Band,
         Some("llm") | None => LineKind::Llm,
         Some(_) => return None,
     };
@@ -360,7 +366,7 @@ pub fn parse_line(body: &str) -> Option<ManzaiLine> {
         } else {
             0
         },
-        gap_ms: if kind == LineKind::Llm {
+        gap_ms: if matches!(kind, LineKind::Llm | LineKind::Band) {
             json_f64(body, "gap_ms")
                 .filter(|v| v.is_finite())
                 .map(|v| (v.round() as i32).clamp(-220, 1200))
@@ -381,6 +387,9 @@ pub fn parse_line(body: &str) -> Option<ManzaiLine> {
         } else {
             None
         },
+        band_cue: json_str(body, "band_cue")
+            .map(|t| t.trim().to_ascii_lowercase())
+            .unwrap_or_default(),
     })
 }
 
@@ -485,6 +494,7 @@ pub struct ManzaiGate {
     ack: PathBuf,
     off_file: PathBuf,
     mc_off_file: PathBuf,
+    band_off_file: PathBuf,
     voice_off_file: PathBuf,
     speed_file: PathBuf,
     /// Timing log (2026-12-17): `<work>/manzai_sender_timing.jsonl`. Observation only.
@@ -493,9 +503,11 @@ pub struct ManzaiGate {
     timing_picked: std::collections::HashMap<u64, u64>,
     env_on: bool,
     env_mc_on: bool,
+    env_band_on: bool,
     env_voice_on: bool,
     on: bool,
     mc_on: bool,
+    band_on: bool,
     voice_on: bool,
     last_switch_check: Option<Instant>,
     last_poll: Option<Instant>,
@@ -511,14 +523,17 @@ impl ManzaiGate {
             ack: work_dir.join("manzai_ack.jsonl"),
             off_file: work_dir.join("manzai.off"),
             mc_off_file: work_dir.join("manzai_mc.off"),
+            band_off_file: work_dir.join("house_band.off"),
             env_on: env_allows("MANZAI"),
             env_mc_on: env_allows("MANZAI_MC"),
+            env_band_on: env_allows("MANZAI_BAND"),
             env_voice_on: env_allows("MANZAI_VOICE_MAP"),
             voice_on: true,
             voice_off_file: work_dir.join("manzai_voice_map.off"),
             speed_file: work_dir.join("manzai_speed"),
             on: true,
             mc_on: true,
+            band_on: true,
             last_switch_check: None,
             last_poll: None,
             last_line: None,
@@ -535,6 +550,7 @@ impl ManzaiGate {
         self.last_switch_check = Some(now);
         self.on = self.env_on && !self.off_file.exists();
         self.mc_on = self.env_mc_on && !self.mc_off_file.exists();
+        self.band_on = self.env_band_on && !self.band_off_file.exists();
         self.voice_on = self.env_voice_on && !self.voice_off_file.exists();
     }
 
@@ -610,6 +626,10 @@ impl ManzaiGate {
             }
             if line.kind == LineKind::Mc && !self.mc_on {
                 self.ack(line.seq, "skipped", "killswitch_manzai_mc", 0, 0);
+                continue;
+            }
+            if line.kind == LineKind::Band && !self.band_on {
+                self.ack(line.seq, "skipped", "killswitch_house_band", 0, 0);
                 continue;
             }
             match line.role.as_str() {
@@ -1073,6 +1093,28 @@ mod tests {
         // No ack file at all is inert.
         let _ = fs::remove_file(work.join("manzai_ack.jsonl"));
         assert!(g.release_lost_on_restart(now, 120_000).is_empty());
+        let _ = fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn house_band_line_parses_and_respects_kill_switch() {
+        let raw = r##"{"seq":99,"round":3,"speaker":"バンマス","text":"♪ バダム、ツッ！｜ばだむ、つっ！","kind":"band","brain":"House Band / KUDA Brass","topic":"t","role":"band","band_cue":"rimshot","gap_ms":-45,"en":"[House Band] Ba-dum, tss!"}"##;
+        let parsed = parse_line(raw).expect("parse band line");
+        assert_eq!(parsed.kind, LineKind::Band);
+        assert_eq!(parsed.kind.src_tag(), "manzai_band");
+        assert_eq!(parsed.band_cue, "rimshot");
+        assert_eq!(parsed.gap_ms, Some(-45));
+        assert_eq!(parsed.en, "[House Band] Ba-dum, tss!");
+
+        let work = tmp_work("house_band_gate");
+        let spool = work.join("manzai_spool");
+        fs::create_dir_all(&spool).unwrap();
+        fs::write(work.join("house_band.off"), "").unwrap();
+        fs::write(spool.join("0000000000000099.json"), raw).unwrap();
+        let mut g = ManzaiGate::new(&work);
+        assert_eq!(g.take_next(Instant::now()), None);
+        let ack = fs::read_to_string(work.join("manzai_ack.jsonl")).unwrap();
+        assert!(ack.contains("killswitch_house_band"), "{ack}");
         let _ = fs::remove_dir_all(&work);
     }
 }

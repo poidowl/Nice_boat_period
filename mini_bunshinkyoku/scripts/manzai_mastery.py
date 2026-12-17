@@ -1615,6 +1615,105 @@ def align_fumble_rescue_gap(
     return default_slap
 
 
+# ---------------------------------------------------------------------------
+# Good Old Days American Late-Night Show Live House Band (バンマス × KUDA TTSFX)
+# ---------------------------------------------------------------------------
+
+HOUSE_BAND_SPEAKER = "バンマス"
+HOUSE_BAND_BRAIN = "House Band / KUDA Brass"
+VALID_BAND_CUES = frozenset({
+    "rimshot",
+    "sad_trombone",
+    "fanfare",
+    "ko_brass",
+    "walk_on",
+    "drumroll",
+})
+
+_BAND_STING_VARIANTS: dict[str, tuple[tuple[str, str, int, str], ...]] = {
+    "rimshot": (
+        ("♪ バダム、ツッ！｜ばだむ、つっ！", "[House Band] Ba-dum, tss!", -45, "happy"),
+        ("♪ ダダンッ、チーン！｜だだんっ、ちーん！", "[House Band] Ba-dum, CHING!", -40, "happy"),
+    ),
+    "sad_trombone": (
+        ("♪ ワ、ワ、ワ、ワァァン…｜わ、わ、わ、わぁーん", "[House Band] Wah, wah, wah, waaaah...", 85, "sleepy"),
+        ("♪ プワ、プワ、プワァァ…｜ぷわ、ぷわ、ぷわぁー", "[House Band] Bwah, bwah, bwaaaah...", 85, "sleepy"),
+    ),
+    "fanfare": (
+        ("♪ パッパカ、パァァン！｜ぱっぱか、ぱぁーん！", "[House Band] Pa-pa-pa, PAAAN!", -35, "happy"),
+        ("♪ タララッ、パァァン！｜たららっ、ぱぁーん！", "[House Band] Ta-da-da, PAAAN!", -35, "happy"),
+    ),
+    "ko_brass": (
+        ("♪ ブワッ、ババ、ジャァァン！｜ぶわっ、ばば、じゃぁーん！", "[House Band] Bwa-baba, JAAAN!", -40, "shocked"),
+        ("♪ ダダダッ、ジャァァン！｜だだだっ、じゃぁーん！", "[House Band] Da-da-da, JAAAN!", -40, "shocked"),
+    ),
+    "walk_on": (
+        ("♪ シュビドゥバッ、イェーイ！｜しゅびどぅばっ、いぇーい！", "[House Band] Shubi-dubap, Yeah!", -30, "happy"),
+        ("♪ ズンチャッ、パァァン！｜ずんちゃっ、ぱぁーん！", "[House Band] Ba-da-bap, PAAAN!", -30, "happy"),
+    ),
+    "drumroll": (
+        ("♪ ドゥルルルル、ジャンッ！｜どぅるるるる、じゃんっ！", "[House Band] Drrrrr, JAN!", -25, "shocked"),
+    ),
+}
+
+
+@dataclass(frozen=True)
+class HouseBandSting:
+    cue: str
+    text: str
+    en: str
+    gap_ms: int
+    emotion: str
+
+
+def make_house_band_sting(cue: str, variant_seed: int = 0) -> HouseBandSting:
+    key = cue if cue in _BAND_STING_VARIANTS else "rimshot"
+    variants = _BAND_STING_VARIANTS[key]
+    text, en, gap_ms, emotion = variants[abs(int(variant_seed)) % len(variants)]
+    return HouseBandSting(cue=key, text=text, en=en, gap_ms=gap_ms, emotion=emotion)
+
+
+def plan_house_band_sting(
+    *,
+    turn_idx: int,
+    role: str | None,
+    beat_stage: str = "",
+    dig_kind: str = "",
+    last_ja_text: str = "",
+    stings_used_in_round: int = 0,
+    last_sting_turn: int = -99,
+    variant_seed: int = 0,
+) -> HouseBandSting | None:
+    """Classic American late-night show house band director.
+
+    Fires at most 2 stings per round (never on consecutive turns) so every brass hit
+    or rimshot lands as a genuine showbiz punch rather than background noise.
+    """
+    if stings_used_in_round >= 2 or (turn_idx - last_sting_turn) <= 1:
+        return None
+    clean = (last_ja_text or "").split("｜")[0].strip()
+    if not clean or "■" in clean:
+        return None
+
+    # 1. Special live stage events take top showbiz priority
+    if dig_kind in ("entertainer_fumble_freeze", "entertainer_fumble_slap"):
+        if dig_kind == "entertainer_fumble_slap":
+            return make_house_band_sting("sad_trombone", variant_seed)
+        return None
+    if dig_kind == "entertainer_unveil_finale":
+        return make_house_band_sting("fanfare", variant_seed)
+    if dig_kind == "entertainer_arena_climax_roar":
+        return make_house_band_sting("ko_brass", variant_seed)
+    if dig_kind == "entertainer_comment_pulse_laugh":
+        return make_house_band_sting("walk_on", variant_seed)
+
+    # 2. Classic punchline rimshot right after a climax Tsukkomi retort (yamaba_ma / ochi)
+    if role == "tsukkomi" and beat_stage in ("yamaba_ma", "ochi") and stings_used_in_round == 0:
+        return make_house_band_sting("rimshot", variant_seed)
+
+    return None
+
+
 def _self_test() -> None:
     beats = []
     nori_used = False
@@ -1668,6 +1767,14 @@ def _self_test() -> None:
     assert trim_self_explanation("なんで冷蔵庫が歌うねん！つまり家電が壊れてるってことやろ。") == "なんで冷蔵庫が歌うねん！"
     nori_line = "そうそう、それもええやん！って、なるかい！"
     assert trim_self_explanation(nori_line) == nori_line
+    st_rim = plan_house_band_sting(
+        turn_idx=7, role="tsukkomi", beat_stage="yamaba_ma", last_ja_text="なんで冷蔵庫が歌うねん！"
+    )
+    assert st_rim is not None and st_rim.cue == "rimshot" and st_rim.gap_ms < 0
+    st_sad = plan_house_band_sting(
+        turn_idx=3, role="tsukkomi", dig_kind="entertainer_fumble_slap", last_ja_text="セットが崩れたがな！"
+    )
+    assert st_sad is not None and st_sad.cue == "sad_trombone" and st_sad.gap_ms > 0
     print("manzai_mastery shinzui v5 self-test: OK")
 
 

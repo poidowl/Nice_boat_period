@@ -1899,6 +1899,15 @@ fn synth_utterance(
     if let Some(v) = voice_override {
         mini_bunshinkyoku::kuda::apply_voice_override(&mut opts, v.rate, v.hz_scale, v.breath_scale);
     }
+    let is_band = mini_bunshinkyoku::house_band::is_house_band(speaker);
+    if is_band {
+        mini_bunshinkyoku::house_band::configure_kuda_options(
+            &mut opts,
+            &cue.gene_spec,
+            strip_factcheck_note(subtitle),
+            spoken_kana,
+        );
+    }
     opts.astra_rings = astra_rings;
     opts.talk_mc = matches!(state, AirState::Live | AirState::Beep)
         && mini_bunshinkyoku::roles::role_of(speaker) == mini_bunshinkyoku::roles::Role::Mc
@@ -1932,7 +1941,12 @@ fn synth_utterance(
             None => synth_utterance_timed(spoken_kana, &opts, beep_readings)?,
         }
     };
-    let mut voice_track = VoiceTrack { body: timed.voice_route, ..Default::default() };
+    let route_body = if is_band {
+        mini_bunshinkyoku::house_band::HOUSE_BAND_BRAIN
+    } else {
+        timed.voice_route
+    };
+    let mut voice_track = VoiceTrack { body: route_body, ..Default::default() };
     if masked {
         let legacy = work_dir.join("soft_pi.off").exists();
         voice_track.windows = nemotan::replace(&mut timed, &opts, legacy)?;
@@ -2970,7 +2984,12 @@ fn main() {
                         })
                     {
                         let cur_stage = load_stage_plan(&cfg.repo_dir, &cfg.work_dir);
-                        let mut meta = UtteranceMeta::empty("manzai", &ml.topic);
+                        let focus_tag = if ml.kind == mini_bunshinkyoku::manzai::LineKind::Band && !ml.band_cue.is_empty() {
+                            format!("manzai_band:{}", ml.band_cue)
+                        } else {
+                            "manzai".to_string()
+                        };
+                        let mut meta = UtteranceMeta::empty(&focus_tag, &ml.topic);
                         meta.script_id = ml.script_id();
                         meta.manzai_seq = ml.seq;
                         meta.manzai_brain = ml.brain.clone();
@@ -3179,6 +3198,11 @@ fn main() {
                                 &stage_plan,
                                 meta.line_no,
                             );
+                            if mini_bunshinkyoku::house_band::is_house_band(&speaker) {
+                                if let Some(bc) = meta.focus.strip_prefix("manzai_band:").filter(|s| !s.is_empty()) {
+                                    cue.gene_spec = bc.to_string();
+                                }
+                            }
                             if let Some(m) = mood_from_emotion(&meta.manzai_emotion) {
                                 cue.mood = m;
                             }
@@ -3263,7 +3287,13 @@ fn main() {
                                             cue,
                                         },
                                     );
-                                    if src_tag == "manzai_llm"
+                                    if src_tag == "manzai_band" && state == AirState::Live {
+                                        let gap = explicit_gap_ms.unwrap_or(-35).clamp(-220, 1200);
+                                        utt.entry_gap_ms = gap;
+                                        if gap < 0 {
+                                            utt.post_pad_frames = 2;
+                                        }
+                                    } else if src_tag == "manzai_llm"
                                         && state == AirState::Live
                                         && !cfg.work_dir.join("duo_overlap.off").exists()
                                     {

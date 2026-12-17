@@ -543,6 +543,95 @@ class ManzaiMasteryUnitTest(unittest.TestCase):
                     "ワシの画面が溶鉄ライブコーディング状態や！｜ワシの画面がようてつライブコーディング状態や！",
                 )
 
+    def test_house_band_late_night_stings_and_spool_integration(self):
+        # 1) All 5 showbiz triggers map to their iconic late-night band cues
+        rim = mm.plan_house_band_sting(
+            turn_idx=6, role="tsukkomi", beat_stage="yamaba_ma",
+            last_ja_text="冷蔵庫は歌劇場ちゃうねん！", variant_seed=0,
+        )
+        self.assertIsNotNone(rim)
+        self.assertEqual(rim.cue, "rimshot")
+        self.assertIn("バダム、ツッ！｜ばだむ、つっ！", rim.text)
+        self.assertLess(rim.gap_ms, 0)
+
+        sad = mm.plan_house_band_sting(
+            turn_idx=2, role="tsukkomi", dig_kind="entertainer_fumble_slap",
+            last_ja_text="セットの柱が崩れたがな！", variant_seed=0,
+        )
+        self.assertIsNotNone(sad)
+        self.assertEqual(sad.cue, "sad_trombone")
+        self.assertIn("ワ、ワ、ワ、ワァァン…｜わ、わ、わ、わぁーん", sad.text)
+        self.assertGreater(sad.gap_ms, 0)
+
+        fan = mm.plan_house_band_sting(
+            turn_idx=4, role="boke", dig_kind="entertainer_unveil_finale",
+            last_ja_text="ついに光る屋台が完成したで！", variant_seed=0,
+        )
+        self.assertIsNotNone(fan)
+        self.assertEqual(fan.cue, "fanfare")
+
+        ko = mm.plan_house_band_sting(
+            turn_idx=5, role="tsukkomi", dig_kind="entertainer_arena_climax_roar",
+            last_ja_text="大逆転ノックアウトや！", variant_seed=0,
+        )
+        self.assertIsNotNone(ko)
+        self.assertEqual(ko.cue, "ko_brass")
+
+        walk = mm.plan_house_band_sting(
+            turn_idx=3, role="tsukkomi", dig_kind="entertainer_comment_pulse_laugh",
+            last_ja_text="客席から鋭いツッコミ来たで！", variant_seed=0,
+        )
+        self.assertIsNotNone(walk)
+        self.assertEqual(walk.cue, "walk_on")
+
+        # Anti-spam: never fires on consecutive turns, on BEEP lines, or past 2 stings/round
+        self.assertIsNone(mm.plan_house_band_sting(
+            turn_idx=7, role="tsukkomi", beat_stage="ochi",
+            last_ja_text="もうええわ！", stings_used_in_round=1, last_sting_turn=6,
+        ))
+        self.assertIsNone(mm.plan_house_band_sting(
+            turn_idx=8, role="tsukkomi", beat_stage="ochi",
+            last_ja_text="もうええわ！", stings_used_in_round=2, last_sting_turn=4,
+        ))
+        self.assertIsNone(mm.plan_house_band_sting(
+            turn_idx=6, role="tsukkomi", beat_stage="yamaba_ma",
+            last_ja_text="それは■■やろ！",
+        ))
+
+        # 2) Spool integration & house_band.off kill switch
+        robo = MockLlama(ROBO_LINES, DECISION, 28.0)
+        maru = MockLlama(MARU_LINES, DECISION, 42.0)
+        with tempfile.TemporaryDirectory() as d:
+            try:
+                w = Path(d)
+                a = L.build_args([
+                    "--work", d, "--talk-mode", "topic",
+                    "--robo-url", robo.url, "--maru3-url", maru.url,
+                    "--no-detect-model", "--no-topic-gen",
+                ])
+                L.apply_cast(a)
+                show = L.Show(a)
+                show._begin_round_beats(8)
+                seq = show.say_band(rim, "冷蔵庫")
+                self.assertIsNotNone(seq)
+                files = sorted((w / "manzai_spool").glob("*.json"))
+                self.assertEqual(len(files), 1)
+                payload = json.loads(files[0].read_text(encoding="utf-8"))
+                self.assertEqual(payload["speaker"], "バンマス")
+                self.assertEqual(payload["kind"], "band")
+                self.assertEqual(payload["role"], "band")
+                self.assertEqual(payload["band_cue"], "rimshot")
+                self.assertEqual(payload["gap_ms"], -45)
+                self.assertEqual(payload["en"], "[House Band] Ba-dum, tss!")
+
+                # Kill switch <work>/house_band.off suppresses emission cleanly
+                (w / "house_band.off").write_text("", encoding="utf-8")
+                self.assertFalse(show.house_band_on())
+                self.assertIsNone(show.say_band(sad, "冷蔵庫"))
+            finally:
+                robo.close()
+                maru.close()
+
 
 if __name__ == "__main__":
     unittest.main()
