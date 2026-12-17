@@ -141,6 +141,10 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - files: mini_bunshinkyoku/scripts/browser_src_helper.py, mini_bunshinkyoku/scripts/coop_arena.py, mini_bunshinkyoku/scripts/coop_code.py, mini_bunshinkyoku/scripts/manzai_coop.py, mini_bunshinkyoku/scripts/manzai_loop.py, mini_bunshinkyoku/scripts/manzai_mastery.py, mini_bunshinkyoku/scripts/manzai_repo_dig.py, mini_bunshinkyoku/scripts/test_coop_arena.py, mini_bunshinkyoku/scripts/test_manzai_repo_dig.py
 - off: manzai_debayashi.off
 
+## 09bcc98 2026-12-17 10:46 JST - feat(manzai): Vol.19 viewer comment intrusion STAGE.pulse sync, chime->laugh house lights & target-aware yose parry
+- files: mini_bunshinkyoku/scripts/manzai_loop.py, mini_bunshinkyoku/scripts/manzai_mastery.py, mini_bunshinkyoku/scripts/manzai_repo_dig.py, mini_bunshinkyoku/scripts/test_manzai_repo_dig.py
+- off: manzai_debayashi.off
+
 ## Off switches referenced in code
 
 - air_watch.off: live dir absent; in mini_bunshinkyoku/scripts/air_watch.py
