@@ -310,6 +310,18 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - files: mini_bunshinkyoku/work/tts_live.jsonl
 - off: none named
 
+## 7d2352e 2026-12-17 15:09 JST - AKINA host: move the lower frication resonance through sustained consonants
+- files: mini_bunshinkyoku/src/kuda/akina.cjs
+- off: none named
+
+## 761da25 2026-12-17 15:09 JST - Show the host frication change on the live panel
+- files: mini_bunshinkyoku/work/tts_live.jsonl
+- off: none named
+
+## db19161 2026-12-17 15:11 JST - feat(chaos-backdrop): 5 rotating MAIN LIVE TV shows behind endless ZENZA opening act & MAKI cue
+- files: mini_bunshinkyoku/src/stage.rs
+- off: none named
+
 ## Off switches referenced in code
 
 - air_watch.off: live dir absent; in mini_bunshinkyoku/scripts/air_watch.py
