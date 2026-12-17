@@ -260,10 +260,10 @@ function sharpen(z, exponent = 0, radius = 5) {
 var FS01_SR = 48e3;
 var FS01_HOP = 480;
 var FS01_WIN = 2 * FS01_HOP;
-var FS01_ATOMS = 10;
+var FS01_ATOMS = 24;
 var FS01_RES_BANDS = 12;
 var FS01_HEADER_BYTES = 16;
-var FS01_ROW_BYTES = 52;
+var FS01_ROW_BYTES = 108;
 var FS01_ENC_FFT = 2048;
 var TWO_PI = 2 * Math.PI;
 var FS01_HANN = new Float64Array(FS01_WIN);
@@ -357,7 +357,7 @@ function buildFs01Bytes(rows, sampleCount = rows.length * FS01_HOP) {
     const res = row.resLevels || [];
     for (let b = 0; b < FS01_RES_BANDS; b++) {
       const lvl = res[b] || 0;
-      buf[off + 40 + b] = lvl > 0 ? packFs01Level(lvl) : 0;
+      buf[off + 96 + b] = lvl > 0 ? packFs01Level(lvl) : 0;
     }
   }
   return buf;
@@ -421,8 +421,8 @@ function emit(curve, centres2, {
   phaseReset, phonation
 } = {}) {
   let clock = 0, previous = 0;
-  const phaseBank = new Float64Array(20);
-  const prevFreqBank = new Float64Array(20);
+  const phaseBank = new Float64Array(26);
+  const prevFreqBank = new Float64Array(26);
   let prevPicked = new Set();
   const prevRes = new Float64Array(12);
   let uniform = stream(seed);
@@ -435,7 +435,7 @@ function emit(curve, centres2, {
       const tailRes = Array(12).fill(0);
       let anyTail = false;
       for (let b = 0; b < 12; b++) {
-        prevRes[b] *= 0.48;
+        prevRes[b] *= 0.62;
         if (prevRes[b] > 1e-4) { tailRes[b] = prevRes[b]; anyTail = true; }
         else prevRes[b] = 0;
       }
@@ -463,7 +463,7 @@ function emit(curve, centres2, {
     const note = phonation?.[t];
     if (note?.share) {
       const {hz, share} = note;
-      const maxOrder = 14;
+      const maxOrder = 24;
       previous = hz;
       // Advance continuous phase for ALL harmonics using exact quantized FS01 frequencies (0.000 rad OLA click!)
       for (let h = 1; h <= maxOrder; h++) {
@@ -472,9 +472,9 @@ function emit(curve, centres2, {
         phaseBank[h] = (phaseBank[h] + tau * 0.005 * (fPrev + qHz)) % tau;
         prevFreqBank[h] = qHz;
       }
-      for (let h = 1; h <= maxOrder && h*hz < 4200; h++) {
+      for (let h = 1; h <= maxOrder && h*hz < 6800; h++) {
         let power = 0;
-        const lock = share * Math.min(1, Math.max(0, (4300 - h*hz) / 1000));
+        const lock = share * Math.min(1, Math.max(0, (7000 - h*hz) / 1800));
         for (let k = Math.ceil((h-.5)*hz/50); k < Math.ceil((h+.5)*hz/50); k++) {
           if (k < 1 || k >= z.length) continue;
           const take = z[k]*lock;
@@ -484,20 +484,20 @@ function emit(curve, centres2, {
         if (power > 1e-10) {
           const mag = Math.sqrt(2*power)*scale*budget;
           // Gentle natural glottal phase dispersion (no harsh metallic buzz)
-          const disp = -0.095 * (h - 1) * Math.min(h, 6) + 0.18 * Math.sin(h * 1.618);
+          const disp = (h === 1 ? 0 : h === 2 ? -0.52 : h === 3 ? -0.95 : 0.26 * (h - 3) * (h - 3) + 1.05 * Math.sin(h * 2.399963));
           atoms.push({h, freqHz: packFs01Freq(h * hz) * 0.25, mag, phaseRad: (phaseBank[h] + disp) % tau});
         }
       }
       // Lock H1 & H2 in slots 0..1 + apply +2.5 dB (1.33x) slot hysteresis to eliminate 100 Hz harmonic chatter!
-      if (atoms.length > 10) {
+      if (atoms.length > 24) {
         const pinned = atoms.filter(a => a.h <= 2);
         const restAtoms = atoms.filter(a => a.h > 2).sort((a,b) => {
           const sa = a.mag * (prevPicked.has(a.h) ? 1.33 : 1.0);
           const sb = b.mag * (prevPicked.has(b.h) ? 1.33 : 1.0);
           return sb - sa;
         });
-        const keep = restAtoms.slice(0, Math.max(0, 10 - pinned.length));
-        const drop = restAtoms.slice(Math.max(0, 10 - pinned.length));
+        const keep = restAtoms.slice(0, Math.max(0, 24 - pinned.length));
+        const drop = restAtoms.slice(Math.max(0, 24 - pinned.length));
         for (const a of drop) {
           const k = Math.round(a.freqHz/50);
           if (k >= 1 && k < z.length) z[k] += .5*(a.mag/(scale*budget))**2;
@@ -552,7 +552,9 @@ function emit(curve, centres2, {
       uniform();
     }
     const resLevels = residual(z).map((x, bi) => {
-      let target = x * scale * air * (bi >= 10 ? 0.24 : bi === 9 ? 0.48 : bi === 8 ? 0.72 : 1.0);
+      const vShare = note?.share || 0;
+      const voicedClean = vShare > 0 ? (bi <= 1 ? (1 - 0.94 * vShare) : bi <= 4 ? (1 - 0.86 * vShare) : bi === 5 ? (1 - 0.65 * vShare) : 1.0) : 1.0;
+      let target = x * scale * air * voicedClean * (bi >= 10 ? 0.26 : bi === 9 ? 0.48 : bi === 8 ? 0.72 : 1.0);
       if (bi >= 6) {
         const prev = prevRes[bi];
         if (prev > 1e-5) {
@@ -2051,7 +2053,7 @@ function compile(src2, atlas, params = {}) {
 
 // ../AKINA/v12/AKINA12/engine/settings.json
 var settings_default = {
-  focus: 0.16,
+  focus: 0.0,
   spread: 3,
   scale: 1.13,
   soft: 0.08,
@@ -2076,10 +2078,10 @@ var settings_default = {
 var FS01_SR2 = 48e3;
 var FS01_HOP2 = 480;
 var FS01_WIN2 = 2 * FS01_HOP2;
-var FS01_ATOMS2 = 10;
+var FS01_ATOMS2 = 24;
 var FS01_RES_BANDS2 = 12;
 var FS01_HEADER_BYTES2 = 16;
-var FS01_ROW_BYTES2 = 52;
+var FS01_ROW_BYTES2 = 108;
 var FS01_ENC_FFT2 = 2048;
 var TWO_PI2 = 2 * Math.PI;
 var FS01_HANN2 = new Float64Array(FS01_WIN2);
@@ -2170,7 +2172,7 @@ function parseFs01Bytes(buf) {
     const resCodes = new Uint8Array(FS01_RES_BANDS2);
     const resLevels = new Float64Array(FS01_RES_BANDS2);
     for (let b = 0; b < FS01_RES_BANDS2; b++) {
-      const q = u8[off + 40 + b];
+      const q = u8[off + 96 + b];
       resCodes[b] = q;
       resLevels[b] = unpackFs01Level2(q);
     }
@@ -2448,15 +2450,94 @@ var voice = {
   alpha: 1.15,
   alpha3: 1.3,
   loudness: { a: 1, i: 0.86, u: 0.72, e: 1, o: 0.82, N: 0.58, cl: 0 },
-  air: [[4400, 450, 0.30], [5800, 550, 0.14]],
+  air: [[4500, 550, 0.22], [6600, 800, 0.18]],
   airShare: { a: 0.38, i: 0.48, u: 0.30, e: 0.40, o: 0.18, N: 0.14 },
   hiss: { s: 6200, z: 6000, ts: 6400, sh: 4600, ch: 4400, j: 4400, f: 3600, k: 2900, t: 4600, p: 1700, h: 2700 },
-  airLevel: 0.095,
+  airLevel: 0.088,
   frictionLevel: 0.10
 };
 var centres = Array.from({ length: 52 }, (_, i) => 950 * Math.expm1(i * Math.log1p(12e3 / 950) / 51));
+const hzToErbD = (hz) => 21.4 * Math.log10(1 + 0.00437 * Math.max(0, hz));
+const clampD = (x, lo, hi) => (x < lo ? lo : x > hi ? hi : x);
+const softMaxD = (a, b, k = 55) => 0.5 * (a + b + Math.sqrt((a - b) * (a - b) + k * k));
+
 function shape(peaks, level2) {
-  const row = centres.map((f) => peaks.reduce((sum2, [hz, width, height]) => sum2 + height * Math.exp(-0.5 * ((f - hz) / width) ** 2), 0));
+  const row = centres.map((f) => peaks.reduce((sum2, [hz, width, height]) => {
+    const x = (f - hz) / width;
+    return sum2 + height * Math.exp(-0.5 * x * x);
+  }, 0));
+  const scale = 0.055 * level2 / (Math.hypot(...row) || 1);
+  return row.map((v) => v * scale);
+}
+
+// Demon-resolver ERB pole-zero vocal tract + continuous glottal slope (-8.2 dB/oct) + Sundberg F0-F1 tracking + living wisp micro-motion
+function shapeDemonVoiced(f0, F1in, F2in, F3in, G1scale, level2, tSec, isNasal, airPeaks) {
+  const wA = 0.6 * Math.sin(6.2831853 * 1.25 * tSec + 0.7) + 0.4 * Math.sin(6.2831853 * 2.6 * tSec + 2.1);
+  const wB = 0.6 * Math.sin(6.2831853 * 1.65 * tSec + 1.4) + 0.4 * Math.sin(6.2831853 * 3.5 * tSec + 3.9);
+  const wC = 0.6 * Math.sin(6.2831853 * 2.15 * tSec + 2.8) + 0.4 * Math.sin(6.2831853 * 4.4 * tSec + 0.5);
+  const wispLift = clampD(0.5 + 0.25 * wA, 0, 1);
+
+  let effF1 = clampD(F1in + 7 * wA, 220, 1050);
+  let effF2 = clampD(F2in + 26 * wB, 720, 3150);
+  let effF3 = clampD(F3in + 40 * wC, 2100, 3950);
+  const effF4 = clampD(4050 + 50 * wA - 35 * wC, 3650, 4750);
+
+  let g1Boost = 0;
+  if (f0 > 250) {
+    const f1Floor = 1.07 * f0 + 24;
+    if (f1Floor > effF1 * 0.82) {
+      effF1 = softMaxD(effF1, f1Floor, 55);
+      effF2 = softMaxD(effF2, effF1 + 330, 75);
+      g1Boost = Math.min(3.5, 2.8 * Math.log2(Math.max(1, effF1 / Math.max(180, F1in))));
+    }
+  }
+
+  const e1 = hzToErbD(clampD(effF1, 175, 1450));
+  const e2 = hzToErbD(clampD(effF2, 520, 3350));
+  const e3 = hzToErbD(clampD(Math.max(effF2 + 280, effF3), 1650, 4150));
+  const e4 = hzToErbD(clampD(Math.max(effF3 + 380, effF4), 2900, 4850));
+
+  const bw1 = 1.28 * (1 + 0.05 * wA);
+  const bw2 = 1.32 * (1 + 0.06 * wB);
+  const bw3 = 1.58 * (1 + 0.06 * wC);
+  const G1 = (13.2 + g1Boost) * clampD(G1scale, 0.35, 1.35);
+  const G2 = isNasal ? 4.5 : 15.2;
+  const G3 = isNasal ? 3.5 : 8.8 + 1.2 * wispLift;
+
+  const row = centres.map((f) => {
+    if (f < 80) return 0;
+    const r = f / Math.max(80, f0);
+    const erbH = hzToErbD(f);
+    const oct = Math.log2(Math.max(1, r));
+    const h1Warm = 3.8 * Math.exp(-0.5 * Math.pow((r - 1.0) / 0.32, 2));
+    const subF1 = effF1 > 460 && f < effF1 * 0.72
+      ? -clampD((effF1 - 460) * 0.011, 0, 3.8) * (1 - f / (effF1 * 0.72))
+      : 0;
+    const hiCut = -6.0 * clampD((f - 3000) / 1500, 0, 1) - 18.0 * clampD((f - 4400) / 1600, 0, 1);
+    const glottalDb = -10.5 - 6.4 * oct + h1Warm + subF1 + hiCut;
+
+    const p1 = G1 * Math.exp(-0.5 * Math.pow((erbH - e1) / bw1, 2));
+    const p2 = G2 * Math.exp(-0.5 * Math.pow((erbH - e2) / bw2, 2)) * clampD((4900 - f) / 1500, 0.25, 1);
+    const p3 = G3 * Math.exp(-0.5 * Math.pow((erbH - e3) / bw3, 2)) * clampD((5400 - f) / 1500, 0.12, 1);
+    const p4 = 4.0 * Math.exp(-0.5 * Math.pow((erbH - e4) / 1.9, 2)) * clampD((5800 - f) / 1600, 0.06, 1);
+
+    const mid12 = 0.5 * (e1 + e2), sep12 = Math.max(0.5, e2 - e1);
+    const v12 = -clampD((sep12 - 2.4) * 1.35, 0, 5.2) * Math.exp(-0.5 * Math.pow((erbH - mid12) / Math.max(1.1, 0.34 * sep12), 2));
+    const mid23 = 0.5 * (e2 + e3), sep23 = Math.max(0.5, e3 - e2);
+    const v23 = -clampD((sep23 - 2.2) * 1.25, 0, 4.8) * Math.exp(-0.5 * Math.pow((erbH - mid23) / Math.max(1.1, 0.34 * sep23), 2));
+
+    const nasalTerm = isNasal
+      ? 6.5 * Math.exp(-0.5 * Math.pow((erbH - hzToErbD(270)) / 1.45, 2)) - 12.0 * Math.exp(-0.5 * Math.pow((erbH - hzToErbD(1280)) / 2.5, 2))
+      : 0;
+
+    let lin = Math.pow(10, (glottalDb + p1 + p2 + p3 + p4 + v12 + v23 + nasalTerm) / 20);
+    // Same-mouth coupled silky high-band breath contour (>2.5 kHz)
+    for (const [ahz, aw, ah] of airPeaks) {
+      const ax = (f - ahz) / aw;
+      lin += ah * Math.exp(-0.5 * ax * ax) * 0.55;
+    }
+    return lin;
+  });
   const scale = 0.055 * level2 / (Math.hypot(...row) || 1);
   return row.map((v) => v * scale);
 }
@@ -2500,14 +2581,16 @@ function grammar(src2, phones2, profile, params, style = articulation) {
       const share = voicedHere ? profile.periodicShare*(.40+.20*voiced(t-2)+.20*voiced(t+2)+.10*voiced(t-4)+.10*voiced(t+4)) : 0;
       phonation[curve.length] = {hz,share,clear: time >= m.b && !p.bands.some(([a,b])=> time>=a-.015 && time<=b+.015)};
       const air = (profile.airShare[v] || 0)*(1-.30*share);
-      const h1Body = voicedHere ? [[hz, 85, 1.48 * share]] : [];
-      const oral = shape([
-        ...h1Body,
-        [p.F1[t], profile.widths[0] * 1.15, profile.levels[0] * p.G1[t] * 0.86],
-        [p.F2[t], profile.widths[1] * 1.12, profile.levels[1] * 0.96],
-        [p.F3[t], profile.widths[2] * 1.08, profile.levels[2] * 0.44],
-        ...profile.air.map(([f, w, x]) => [f, w, x * air * profile.airLevel])
-      ], (profile.loudness[v] || 0) * 10 ** (p.loud[t] / 20));
+      const airPeaks = profile.air.map(([f, w, x]) => [f, w, x * air * profile.airLevel]);
+      const lvl = (profile.loudness[v] || 0) * 10 ** (p.loud[t] / 20);
+      const oral = voicedHere
+        ? shapeDemonVoiced(hz, p.F1[t], p.F2[t], p.F3[t], p.G1[t], lvl, time, v === "N", airPeaks)
+        : shape([
+            [p.F1[t], profile.widths[0] * 1.12, profile.levels[0] * p.G1[t] * 0.90],
+            [p.F2[t], profile.widths[1] * 1.16, profile.levels[1] * 1.04],
+            [p.F3[t], profile.widths[2] * 1.10, profile.levels[2] * 0.40],
+            ...airPeaks
+          ], lvl);
       for (const [a, b, hz, gain2] of p.bands) {
         const distance = Math.max(a - time, time - b, 0);
         if (distance > 0.015) continue;
