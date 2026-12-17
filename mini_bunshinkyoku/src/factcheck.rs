@@ -627,6 +627,9 @@ fn number_matches_measured(val: f64, measured_facts: &[f64]) -> bool {
 /// Returns `true` if `s` contains any quantitative number (ASCII/fullwidth digits, `"ゼロ"`,
 /// or quantitative Kanji numerals).
 pub fn contains_claim_number(s: &str) -> bool {
+    if v2_enabled() {
+        return contains_quantity_claim_v2(s);
+    }
     let s = scrub_non_numeric_tech_terms(s);
     if s.chars()
         .any(|c| c.is_ascii_digit() || ('０'..='９').contains(&c))
@@ -678,6 +681,222 @@ pub fn contains_claim_number(s: &str) -> bool {
                 return true;
             }
         }
+    }
+    false
+}
+
+
+// ---------------------------------------------------------------------------
+// factcheck v2 (2026-12-17): a numeric claim is defined structurally as a
+// *quantity expression*, not as "the line contains a numeral glyph".
+// Off switch: ~/nukumi_autofix/factcheck_v2.off restores the old detection.
+// ---------------------------------------------------------------------------
+
+/// Measurement units / counters that turn a numeral into a quantity (longest first).
+const QUANTITY_UNITS_JP: &[&str] = &[
+    "ミリ秒", "マイクロ秒", "ナノ秒", "キロバイト", "メガバイト", "ギガバイト", "パーセント", "トークン",
+    "フレーム", "ピクセル", "バイト", "ワット", "ボルト", "アンペア", "ヘルツ", "パスカル", "メートル",
+    "インチ", "グラム", "秒間", "時間", "分間", "週間", "年間", "秒", "分", "時", "日", "週",
+    "月", "年", "行", "度", "円", "倍", "割", "%", "個",
+];
+
+/// Latin unit suffixes attached to a number (`124KB`, `450W`, `30fps`, `0.01W`).
+const QUANTITY_UNITS_LATIN: &[&str] = &[
+    "msec", "ms", "sec", "s", "fps", "hz", "khz", "mhz", "ghz", "kb", "mb", "gb", "tb", "w", "kw",
+    "px", "db", "%",
+];
+
+fn v2_enabled() -> bool {
+    match std::env::var_os("HOME") {
+        Some(h) => !Path::new(&h).join("nukumi_autofix/factcheck_v2.off").exists(),
+        None => true,
+    }
+}
+
+fn nf_char(c: char) -> char {
+    // Fullwidth ASCII (digits, latin letters, %, .) -> ASCII.
+    if ('\u{FF01}'..='\u{FF5E}').contains(&c) {
+        char::from_u32(c as u32 - 0xFEE0).unwrap_or(c)
+    } else {
+        c
+    }
+}
+
+fn is_dec(c: char) -> bool {
+    c.is_ascii_digit()
+}
+fn is_latin(c: char) -> bool {
+    c.is_ascii_alphabetic() || c == '_'
+}
+fn is_kata(c: char) -> bool {
+    ('\u{30A1}'..='\u{30FA}').contains(&c) || c == 'ヴ' || c == 'ヵ' || c == 'ヶ'
+}
+fn is_kanji(c: char) -> bool {
+    ('\u{4E00}'..='\u{9FFF}').contains(&c)
+}
+fn is_kanji_digit(c: char) -> bool {
+    matches!(c, '〇' | '零' | '一' | '二' | '三' | '四' | '五' | '六' | '七' | '八' | '九')
+}
+fn is_kanji_mult(c: char) -> bool {
+    matches!(c, '十' | '百' | '千' | '万' | '億' | '兆')
+}
+
+/// If a measurement unit starts at `j`, return the index just after it.
+fn unit_end(cs: &[char], j: usize) -> Option<usize> {
+    for u in QUANTITY_UNITS_JP {
+        let uc: Vec<char> = u.chars().collect();
+        if j + uc.len() <= cs.len() && cs[j..j + uc.len()] == uc[..] {
+            return Some(j + uc.len());
+        }
+    }
+    None
+}
+
+/// Latin unit suffix occupying the whole latin run `cs[j..k]`.
+fn latin_run_is_unit(cs: &[char], j: usize, k: usize) -> bool {
+    let w: String = cs[j..k].iter().collect::<String>().to_ascii_lowercase();
+    QUANTITY_UNITS_LATIN.contains(&w.as_str())
+}
+
+/// Kanji `分` after `十` / `十二` is the lexical "じゅうぶん" (enough) unless a time context follows.
+fn fun_is_lexical(cs: &[char], num: &[char], unit_end_idx: usize) -> bool {
+    if cs.get(unit_end_idx.wrapping_sub(1)) != Some(&'分') {
+        return false;
+    }
+    if !(num == ['十'] || num == ['十', '二']) {
+        return false;
+    }
+    !matches!(cs.get(unit_end_idx), Some('後' | '前' | '間' | '経' | 'ほ' | 'く' | '以' | '未'))
+}
+
+/// Structural quantity detection (v2).
+fn contains_quantity_claim_v2(s: &str) -> bool {
+    let cs: Vec<char> = s.chars().map(nf_char).collect();
+    let n = cs.len();
+    let mut i = 0usize;
+    while i < n {
+        let c = cs[i];
+        // Hex colour `#d4c4a8` / literal `0xd4c4a8`: a code, not a quantity.
+        if c == '#' && i + 1 < n && cs[i + 1].is_ascii_hexdigit() {
+            let mut k = i + 1;
+            while k < n && cs[k].is_ascii_hexdigit() {
+                k += 1;
+            }
+            if matches!(k - i - 1, 3 | 4 | 6 | 8) {
+                i = k;
+                continue;
+            }
+        }
+        if c == '0' && i + 2 < n && (cs[i + 1] == 'x' || cs[i + 1] == 'X') && cs[i + 2].is_ascii_hexdigit()
+            && !(i > 0 && (is_dec(cs[i - 1]) || is_latin(cs[i - 1])))
+        {
+            let mut k = i + 2;
+            while k < n && cs[k].is_ascii_hexdigit() {
+                k += 1;
+            }
+            i = k;
+            continue;
+        }
+        if is_dec(c) {
+            let st = i;
+            i += 1;
+            while i < n {
+                if is_dec(cs[i]) || (cs[i] == ',' && i + 1 < n && is_dec(cs[i + 1])) {
+                    i += 1;
+                } else if cs[i] == '.' && i + 1 < n && is_dec(cs[i + 1]) {
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            let prev = if st > 0 { Some(cs[st - 1]) } else { None };
+            // Attached to a Latin letter before it (`M1`, `Qwen4`, `utf8`, `brightness7`, `canvas2d`): identifier.
+            if matches!(prev, Some(p) if is_latin(p)) {
+                let mut k = st - 1;
+                while k > 0 && is_latin(cs[k - 1]) {
+                    k -= 1;
+                }
+                let prefix = &cs[k..st];
+                let more_digits = i < n && is_dec(cs[i]);
+                let trailing_latin = i < n && is_latin(cs[i]);
+                let joined_before = k > 0 && matches!(cs[k - 1], '-' | '_' | '.');
+                // A lowercase English word glued to a value (`brightness7`, `number4`) reads as
+                // "parameter = value"; short or capitalised prefixes (`utf8`, `mp3`, `M1`, `Qwen4`)
+                // and letter-digit-letter names (`canvas2d`) are identifiers.
+                let parameter_value = !trailing_latin
+                    && !more_digits
+                    && !joined_before
+                    && prefix.len() >= 6
+                    && prefix.iter().all(|c| c.is_ascii_lowercase());
+                while i < n && (is_latin(cs[i]) || is_dec(cs[i])) {
+                    i += 1;
+                }
+                if parameter_value {
+                    return true;
+                }
+                continue;
+            }
+            // `GPT-4`, `H.264`, `Q4_K`: letter, joiner, digits.
+            if matches!(prev, Some('-' | '.' | '_')) && st >= 2 && is_latin(cs[st - 2]) {
+                continue;
+            }
+            // Latin suffix.
+            if i < n && is_latin(cs[i]) {
+                let mut k = i;
+                while k < n && is_latin(cs[k]) {
+                    k += 1;
+                }
+                if latin_run_is_unit(&cs, i, k) && !(k < n && is_dec(cs[k])) {
+                    return true;
+                }
+                // digits followed by non-unit Latin letters (`2D`, `4K`, `35B`, `1080p`): identifier.
+                i = k;
+                while i < n && is_dec(cs[i]) {
+                    i += 1;
+                }
+                continue;
+            }
+            // Bare Arabic number, or number + Japanese unit: a quantity.
+            return true;
+        }
+        if c == 'ゼ' && i + 1 < n && cs[i + 1] == 'ロ' {
+            let st = i;
+            i += 2;
+            let joined_before = st > 0 && is_kata(cs[st - 1]);
+            let joined_after = i < n && is_kata(cs[i]);
+            if joined_before || joined_after {
+                // `ゼロライン`: ゼロ is a morpheme inside a katakana compound, not a quantity.
+                continue;
+            }
+            if i < n && is_kanji(cs[i]) && unit_end(&cs, i).is_none() {
+                // `ゼロ番`: ゼロ + label kanji, an index name.
+                continue;
+            }
+            return true;
+        }
+        if is_kanji_digit(c) || is_kanji_mult(c) {
+            let st = i;
+            while i < n && (is_kanji_digit(cs[i]) || is_kanji_mult(cs[i])) {
+                i += 1;
+            }
+            let num = &cs[st..i];
+            if let Some(e) = unit_end(&cs, i) {
+                if !fun_is_lexical(&cs, num, e) {
+                    return true;
+                }
+                continue;
+            }
+            // Multi-character kanji numeral with a place multiplier (`六百`, `十七`, `三十五`)
+            // is a written number; `万一` (multiplier first, then digit) is not numeral order.
+            let compound = num.len() >= 2
+                && num.iter().any(|&x| is_kanji_mult(x))
+                && !(is_kanji_mult(num[0]) && matches!(num[0], '万' | '億' | '兆'));
+            if compound {
+                return true;
+            }
+            continue;
+        }
+        i += 1;
     }
     false
 }
@@ -1076,9 +1295,13 @@ mod tests {
                 other => panic!("{:?}", other),
             }
         }
-        // Goofs keep the existing detection: canvas2d is still tagged fabricated.
+        // v2: digits inside an identifier (canvas2d) are not a quantity; the old detection
+        // (factcheck_v2.off) still tags it fabricated.
         match factcheck_llm_line_with_facts("ワシのcanvas2dが暗い", &bank, &[2.0], 1_796_174_940) {
-            FactCheckOutcome::Pass { fact_status, .. } => assert_eq!(fact_status, FactStatus::Fabricated),
+            FactCheckOutcome::Pass { fact_status, .. } => assert_eq!(
+                fact_status,
+                if v2_enabled() { FactStatus::None } else { FactStatus::Fabricated }
+            ),
             other => panic!("{:?}", other),
         }
         assert_eq!(
@@ -1087,3 +1310,69 @@ mod tests {
         );
     }
 }
+
+    #[test]
+    fn v2_quantity_claim_is_structural_not_glyph_based() {
+        if !v2_enabled() {
+            return;
+        }
+        let bank = MeasurementBank::new();
+        // Not quantities: kanji numerals inside words/counters, katakana compounds, identifiers, colours.
+        for line in [
+            "一回回してまだコメント書いとんねんで！商店街で時計買うて説明書読むアホか！",
+            "セピアと光と影で半端な画だなんて、ってワシに言わんといてや、ゼロラインやがなアホ！",
+            "アイツのブラウザエラーが唯一本物やで、人間は、その力や！",
+            "スニーカー一足放り込んだ脱水機やがな、八回回してもガタガタ揺れてしゃあないやっちゃな",
+            "ゼロ番のそのブラックホールやで",
+            "アイツのcanvas2dが銭湯の脱水機やな",
+            "Canvas2Dが爆発しとるだけやないかい！",
+            "2Dの線やな",
+            "ワシのM1で3D描いとるんやで",
+            "背景は#d4c4a8やで",
+            "背景は0xd4c4a8やで",
+            "GPT-4みたいやな",
+            "今夜のおでんが一番うまいんや。",
+            "十分すぎる手応えやな",
+            "万が一のこともある",
+        ] {
+            match factcheck_llm_line(line, &bank) {
+                FactCheckOutcome::Pass { fact_status, subtitle, .. } => {
+                    assert_eq!(fact_status, FactStatus::None, "false positive on {}", line);
+                    assert!(!subtitle.contains(FABRICATED_NOTE), "{}", line);
+                }
+                other => panic!("unexpected {:?} for {}", other, line),
+            }
+        }
+        // Genuine LLM-written quantities the program did not supply: still tagged.
+        for line in [
+            "レイテンシ350ミリ秒や",
+            "描画時間120ミリ秒もかけて",
+            "アイツ一秒で戻って来んがな",
+            "六百行書いてたのに",
+            "四千九百行も打ち込んだのに",
+            "温度三度下げたで医者気取りやんか",
+            "4000ワットの電力で",
+            "コードバイト数が124KBも増えてる",
+            "待機電力は0.01Wしか食っとらんぞ！",
+            "自らの意思で三時間の睡眠を奪ったぞ！",
+            "視聴者数ゼロの夜だな。",
+            "輝度8はただの停電やで",
+            "二十回もやり直しとるやんか",
+            "もう十分後に始めよか",
+        ] {
+            match factcheck_llm_line(line, &bank) {
+                FactCheckOutcome::Pass { fact_status, subtitle, .. } => {
+                    assert_eq!(fact_status, FactStatus::Fabricated, "missed claim on {}", line);
+                    assert!(subtitle.ends_with(FABRICATED_NOTE), "{}", line);
+                }
+                other => panic!("unexpected {:?} for {}", other, line),
+            }
+        }
+        // Measured still comes only from program-filled slots.
+        let mut b2 = MeasurementBank::new();
+        b2.insert("応答時間", &[], "350ミリ秒".into(), 1_796_174_940);
+        match factcheck_llm_line("レイテンシ{応答時間}や", &b2) {
+            FactCheckOutcome::Pass { fact_status, .. } => assert_eq!(fact_status, FactStatus::Measured),
+            other => panic!("{:?}", other),
+        }
+    }

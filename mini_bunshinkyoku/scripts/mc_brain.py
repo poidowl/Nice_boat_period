@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 import re
 import time
 import urllib.error
@@ -150,11 +151,142 @@ _KANJI_NUMS = set("零〇一二三四五六七八九十百千万億兆")
 _UNIT_STARTS = set("秒分時日週月年回度人円割個本枚件台倍点歳匹杯%％ワパキメギデ")
 
 
+# --- factcheck v2 (Rust factcheck.rs `contains_quantity_claim_v2` と同じ構造判定) ---
+# 数値主張＝「量の表現」として構造で定義する。止め方: ~/nukumi_autofix/factcheck_v2.off（旧判定へ戻す）
+_Q_UNITS_JP = (
+    "ミリ秒", "マイクロ秒", "ナノ秒", "キロバイト", "メガバイト", "ギガバイト", "パーセント", "トークン",
+    "フレーム", "ピクセル", "バイト", "ワット", "ボルト", "アンペア", "ヘルツ", "パスカル", "メートル",
+    "インチ", "グラム", "秒間", "時間", "分間", "週間", "年間", "秒", "分", "時", "日", "週",
+    "月", "年", "行", "度", "円", "倍", "割", "%", "個",
+)
+_Q_UNITS_LATIN = frozenset(
+    ["msec", "ms", "sec", "s", "fps", "hz", "khz", "mhz", "ghz", "kb", "mb", "gb", "tb", "w", "kw", "px", "db", "%"]
+)
+_KD = set("〇零一二三四五六七八九")
+_KM = set("十百千万億兆")
+
+
+def _v2_enabled() -> bool:
+    return not (Path.home() / "nukumi_autofix" / "factcheck_v2.off").exists()
+
+
+def _is_latin(c: str) -> bool:
+    return c.isascii() and (c.isalpha() or c == "_")
+
+
+def _is_kata(c: str) -> bool:
+    return "\u30a1" <= c <= "\u30fa" or c in "ヴヵヶ"
+
+
+def _is_kanji(c: str) -> bool:
+    return "\u4e00" <= c <= "\u9fff"
+
+
+def _unit_end(cs: str, j: int):
+    for u in _Q_UNITS_JP:
+        if cs.startswith(u, j):
+            return j + len(u)
+    return None
+
+
+def contains_quantity_claim_v2(s: str) -> bool:
+    cs = "".join(chr(ord(c) - 0xFEE0) if "\uff01" <= c <= "\uff5e" else c for c in s)
+    n = len(cs)
+    i = 0
+    dec = lambda c: c.isascii() and c.isdigit()
+    while i < n:
+        c = cs[i]
+        if c == "#" and i + 1 < n and cs[i + 1] in "0123456789abcdefABCDEF":
+            k = i + 1
+            while k < n and cs[k] in "0123456789abcdefABCDEF":
+                k += 1
+            if k - i - 1 in (3, 4, 6, 8):
+                i = k
+                continue
+        if (c == "0" and i + 2 < n and cs[i + 1] in "xX" and cs[i + 2] in "0123456789abcdefABCDEF"
+                and not (i > 0 and (dec(cs[i - 1]) or _is_latin(cs[i - 1])))):
+            k = i + 2
+            while k < n and cs[k] in "0123456789abcdefABCDEF":
+                k += 1
+            i = k
+            continue
+        if dec(c):
+            st = i
+            i += 1
+            while i < n:
+                if dec(cs[i]) or (cs[i] == "," and i + 1 < n and dec(cs[i + 1])):
+                    i += 1
+                elif cs[i] == "." and i + 1 < n and dec(cs[i + 1]):
+                    i += 1
+                else:
+                    break
+            prev = cs[st - 1] if st > 0 else None
+            if prev is not None and _is_latin(prev):
+                k = st - 1
+                while k > 0 and _is_latin(cs[k - 1]):
+                    k -= 1
+                prefix = cs[k:st]
+                trailing_latin = i < n and _is_latin(cs[i])
+                more_digits = i < n and dec(cs[i])
+                joined_before = k > 0 and cs[k - 1] in "-_."
+                parameter_value = (not trailing_latin and not more_digits and not joined_before
+                                   and len(prefix) >= 6 and prefix.isascii() and prefix.isalpha() and prefix.islower())
+                while i < n and (_is_latin(cs[i]) or dec(cs[i])):
+                    i += 1
+                if parameter_value:
+                    return True
+                continue
+            if prev in ("-", ".", "_") and st >= 2 and _is_latin(cs[st - 2]):
+                continue
+            if i < n and _is_latin(cs[i]):
+                k = i
+                while k < n and _is_latin(cs[k]):
+                    k += 1
+                if cs[i:k].lower() in _Q_UNITS_LATIN and not (k < n and dec(cs[k])):
+                    return True
+                i = k
+                while i < n and dec(cs[i]):
+                    i += 1
+                continue
+            return True
+        if c == "ゼ" and cs.startswith("ゼロ", i):
+            st = i
+            i += 2
+            if (st > 0 and _is_kata(cs[st - 1])) or (i < n and _is_kata(cs[i])):
+                continue
+            if i < n and _is_kanji(cs[i]) and _unit_end(cs, i) is None:
+                continue
+            return True
+        if c in _KD or c in _KM:
+            st = i
+            while i < n and (cs[i] in _KD or cs[i] in _KM):
+                i += 1
+            num = cs[st:i]
+            e = _unit_end(cs, i)
+            if e is not None:
+                lexical = (cs[e - 1] == "分" and num in ("十", "十二")
+                           and not (e < n and cs[e] in "後前間経ほく以未"))
+                if not lexical:
+                    return True
+                continue
+            compound = len(num) >= 2 and any(ch in _KM for ch in num) and not (num[0] in "万億兆")
+            if compound:
+                return True
+            continue
+        i += 1
+    return False
+
+
 def has_unverified_numeric_claim(text: str) -> bool:
     """Rust `factcheck::contains_claim_number` と同じ判定で未検証の数値主張や未展開スロットを検出する。"""
     s = str(text or "").strip()
     if not s:
         return False
+    if _v2_enabled():
+        t = s
+        if any(c in t for c in "{}｛｝") or "〇〇" in t or "◯◯" in t:
+            return True
+        return contains_quantity_claim_v2(t)
     if any(c in s for c in "{}｛｝") or "〇〇" in s or "◯◯" in s:
         return True
     for term in _NON_NUMERIC_TECH_TERMS:
