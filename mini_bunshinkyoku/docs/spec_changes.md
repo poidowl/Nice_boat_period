@@ -217,6 +217,23 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - files: mini_bunshinkyoku/scripts/manzai_loop.py, mini_bunshinkyoku/scripts/manzai_mastery.py, mini_bunshinkyoku/scripts/test_manzai_mastery.py, mini_bunshinkyoku/src/house_band.rs, mini_bunshinkyoku/src/main.rs, mini_bunshinkyoku/src/manzai.rs, mini_bunshinkyoku/src/stage.rs
 - off: avatar.off, house_band.off, mouth_split.off, rust_nukumi.off, studio_sign.off
 
+## ae1bb61 2026-12-17 13:48 JST - feat(lang-mix): add Korean folk tiger (Gat + Taegeuk fan), Samulnori cue, and Taegeuk subtitle styling for Hangul leaks (#156)
+  Co-authored-by: poidowl <9944334+poidowl@users.noreply.github.com>
+- files: mini_bunshinkyoku/scripts/manzai_guard.py, mini_bunshinkyoku/scripts/manzai_loop.py, mini_bunshinkyoku/scripts/render_sub_pgm.py, mini_bunshinkyoku/scripts/test_manzai_langmix.py, mini_bunshinkyoku/src/air.rs, mini_bunshinkyoku/src/audio.rs, mini_bunshinkyoku/src/main.rs, mini_bunshinkyoku/src/manzai.rs, mini_bunshinkyoku/src/panda.rs, mini_bunshinkyoku/src/stage.rs
+- off: manzai_langmix.off, studio_sign.off, talk_mc.off
+
+## 59698b8 2026-12-17 13:50 JST - AKINA: coordinate the vowel core and low harmonic release across voiced runs for the host
+- files: mini_bunshinkyoku/src/kuda/akina.cjs
+- off: none named
+
+## ee5eab7 2026-12-17 13:50 JST - Show the host vowel gesture and timing check on the live panel
+- files: mini_bunshinkyoku/work/tts_live.jsonl
+- off: none named
+
+## 3bbf4b7 2026-12-17 13:54 JST - feat(comedy-show): curtain-up opener brass, crowd applause SFX, velvet drapes, confetti & audience gallery
+- files: mini_bunshinkyoku/scripts/manzai_loop.py, mini_bunshinkyoku/scripts/manzai_mastery.py, mini_bunshinkyoku/scripts/test_manzai_mastery.py, mini_bunshinkyoku/src/house_band.rs, mini_bunshinkyoku/src/main.rs, mini_bunshinkyoku/src/manzai.rs, mini_bunshinkyoku/src/stage.rs
+- off: house_band.off
+
 ## Off switches referenced in code
 
 - air_watch.off: live dir absent; in mini_bunshinkyoku/scripts/air_watch.py
