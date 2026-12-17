@@ -2393,7 +2393,7 @@ var voice = {
   pitchHz: 305, accentHz: 60, fallHz: 48, periodicShare: .97,
   // Moving ridges: [bandwidth Hz, relative amplitude].
   widths: [95, 135, 220],
-  levels: [1, 0.86, 0.48],
+  levels: [1, 0.72, 0.31],
   alpha: 1.15,
   alpha3: 1.3,
   loudness: { a: 1, i: 0.86, u: 0.72, e: 1, o: 0.82, N: 0.58, cl: 0 },
@@ -2448,7 +2448,7 @@ function grammar(src2, phones2, profile, params, style = articulation) {
         + 12*Math.sin(1.34*x) - Math.min(33,2.4*x) + (asking?52:-profile.fallHz)*end*end;
       const share = voicedHere ? profile.periodicShare*(.5+.25*voiced(t-2)+.25*voiced(t+2)) : 0;
       phonation[curve.length] = {hz,share,clear: time >= m.b && !p.bands.some(([a,b])=> time>=a-.015 && time<=b+.015)};
-      const air = (profile.airShare[v] || 0)*(1-.65*share);
+      const air = (profile.airShare[v] || 0)*(1-.30*share);
       const oral = shape([
         [p.F1[t], profile.widths[0], profile.levels[0] * p.G1[t]],
         [p.F2[t], profile.widths[1], profile.levels[1]],
@@ -2470,9 +2470,14 @@ function grammar(src2, phones2, profile, params, style = articulation) {
         // The upper ridge keeps the consonant identity. Move a lower
         // resonance through the constriction towards the vowel tract.
         const lower = Math.min(centre*.76, 3400+p.F2[t]*.68);
+        // Drive sustained frication from the local breath budget. Look
+        // across the release for the vowel level, not the closure minimum.
+        const endFrame = Math.min(p.n-1,Math.round(b*200));
+        const drive = Math.max(...p.loud.slice(Math.max(0,endFrame-8),endFrame+18));
+        const pressure = (.42 + .30*10**(drive/20)) * (sustained ? .85 : 1);
         const hiss = shape([[centre, 1000, 1], [hz, 730, .78],
           [lower + 1250*release + 350*aim, 680, turn]],
-          gain2 * profile.frictionLevel * edge);
+          gain2 * profile.frictionLevel * edge * pressure);
         const carry = (p.voiced[t] ? .88 : .19) + .08*turn;
         for (let k = 0; k < oral.length; k++) oral[k] = oral[k]*carry + hiss[k];
       }
