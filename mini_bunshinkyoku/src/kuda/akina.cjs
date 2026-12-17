@@ -1210,7 +1210,37 @@ function residual(z) {
   }
   return levels;
 }
+// MC: bind vowel energy to a shared oscillator before FS01 quantization.
+// Position the pitch accent inside each phrase, including across weak morae.
+function vowelPitch(count, trace, atlas) {
+  const strength = new Float64Array(count);
+  const pitch = new Float64Array(count);
+  for (let i = 0, begin = 0; i < trace.length; i++) {
+    const e = trace[i], next = trace[i+1];
+    if (e.r === "#") { begin = i+1; continue; }
+    if (!next || e.weak || next.l !== e.r) continue;
+    const [c,v] = atlas.phone(e.r);
+    if (!["a","i","u","e","o","N"].includes(v)) continue;
+    const center = e.from + e.n;
+    const left = Math.min(e.n, Math.ceil(e.n * (!c || /^(m|n|y|r|w|b|g|z)/.test(c) ? .79 : .43)));
+    const right = Math.min(next.n, Math.ceil(next.n * (next.r === "#" ? .73 : .53)));
+    for (let j = -left; j < right; j++) {
+      const t = center + j;
+      const edge = Math.min(j+left+.5, right-j-.5);
+      strength[t] = Math.max(strength[t], (v === "N" ? .55 : .74) *
+          Math.sin(Math.PI/2*Math.min(1,edge/2.5))**2);
+    }
+    const m = i-begin;
+    for (let t = e.from; t < center+next.n; t++) {
+      const x = m+(t-center)/Math.max(1,t<center ? e.n : next.n);
+      pitch[t] = 278 + 53*Math.exp(-(((x-1.5)/1.65)**2)) + 14*Math.sin(1.31*x)
+        - Math.min(24,2*x) - (next.r === "#" ? 27*Math.max(0,(t-center)/next.n) : 0);
+    }
+  }
+  return { strength, pitch };
+}
 function emit(curve, centres, {
+  voice,
   seed = 1785,
   detail = 1,
   scale = 1,
@@ -1227,6 +1257,7 @@ function emit(curve, centres, {
 } = {}) {
   let uniform = stream(seed);
   let inPhrase = false;
+  let phaseClock = 0, lastHz = 0;
   const spectrum = bank(centres);
   const rows = [];
   for (let t = 0; t < curve.length; t++) {
@@ -1247,14 +1278,31 @@ function emit(curve, centres, {
       inPhrase = true;
     }
     const z = sharpen(spectrum(r), focus, radius);
-    const peaks = [];
+    const atoms = [];
+    const hz = voice?.pitch[t], share = voice?.strength[t];
+    if (hz && share) {
+      // One phase clock for all partials. FS01 stores phase at window centre.
+      phaseClock = (phaseClock + tau * .005 * ((lastHz || hz) + hz)) % tau;
+      lastHz = hz;
+      for (let h = 1; h <= 3; h++) {
+        let power = 0;
+        const end = Math.ceil((h+.5)*hz/50);
+        for (let k = Math.ceil((h-.5)*hz/50); k < end; k++) {
+          power += z[k]*share;
+          z[k] *= 1-share;
+        }
+        if (power > 1e-10) atoms.push({ freqHz: h*hz,
+          mag: Math.sqrt(2*power)*scale*budget, phaseRad: h*phaseClock - .21*h*(h-1) });
+      }
+    } else lastHz = 0;
+    const bound = atoms.length; const peaks = [];
     for (let k = 2; k <= ceiling; k++) {
       const u = -Math.log(uniform());
       const w = 0.72 + 0.28 * Math.min(1, k / 33) + 0.23 * Math.exp(-Math.pow((k - 68) / 50, 2));
       peaks.push({ k, s: z[k] * Math.pow(u, dispersion) * w * w });
     }
     peaks.sort((a, b) => b.s - a.s);
-    const atoms = [], occupied = /* @__PURE__ */ new Set();
+    const occupied = /* @__PURE__ */ new Set();
     if (detail > 0)
       for (const { k, s } of peaks) {
         if (atoms.length === 10 || s <= 1e-10) break;
@@ -1281,7 +1329,7 @@ function emit(curve, centres, {
           phaseRad: phase
         });
       }
-    for (let j = atoms.length; j < 10; j++) {
+    for (let j = atoms.length - bound; j < 10; j++) {
       uniform();
       uniform();
     }
@@ -1554,7 +1602,8 @@ function compile(src, atlas, params = {}) {
     const { left, right, span } = e.tie;
     phaseReset[e.from + left + right + span] = true;
   }
-  const koe2 = emit(curve, atlas.centres, { ...params, localRows, phaseReset });
+  const voice = vowelPitch(curve.length, trace2, atlas);
+  const koe2 = emit(curve, atlas.centres, { ...params, localRows, phaseReset, voice });
   carry(koe2, curve, trace2, atlas, params);
   point(koe2, trace2, atlas, params);
   return { koe: koe2, trace: trace2, rows: curve.length };
