@@ -1765,6 +1765,38 @@ fn mood_from_emotion(emotion: &str) -> Option<mini_bunshinkyoku::stage::ActingMo
     }
 }
 
+/// Cushions an utterance waveform for the 22:00–06:00 JST bedside sleep broadcast:
+/// 1) warm 1-pole low-pass filter (`alpha = 0.50` @ 24 kHz, ~2.65 kHz corner) rounding off sharp sibilance,
+/// 2) calm bedside master gain (`0.38`, ~-8.4 dB),
+/// 3) smooth `tanh` soft-knee pillow ceiling (`±8200` i16, ~-12 dBFS) preventing any sudden peak startle,
+/// 4) gentle 18 ms fade-in and 28 ms fade-out eliminating edge clicks.
+fn apply_night_sleep_audio_cushion(samples: &mut [i16], sr: u32) {
+    if samples.is_empty() || sr == 0 {
+        return;
+    }
+    let len = samples.len();
+    let fade_in = ((sr as usize * 18) / 1000).max(1).min(len / 2).max(1);
+    let fade_out = ((sr as usize * 28) / 1000).max(1).min(len / 2).max(1);
+    let alpha = 0.50f32;
+    let gain = 0.38f32;
+    let ceiling = 8_200.0f32;
+    let mut lp = samples[0] as f32 * gain;
+    for (i, slot) in samples.iter_mut().enumerate() {
+        let raw = (*slot as f32) * gain;
+        lp += alpha * (raw - lp);
+        let mut env = 1.0f32;
+        if i < fade_in {
+            env *= i as f32 / fade_in as f32;
+        }
+        if i + fade_out > len {
+            let rem = len - i;
+            env *= rem as f32 / fade_out as f32;
+        }
+        let soft = ceiling * ((lp * env) / ceiling).tanh();
+        *slot = soft.round().clamp(-8_200.0, 8_200.0) as i16;
+    }
+}
+
 /// Synthesize a lightweight mono SFX cue (drumroll/slap/chime/cricket/laugh) and mix it
 /// into the start of `samples` so subtitle flash timing stays locked.
 fn mix_sfx_cue(samples: &mut Vec<i16>, sr: u32, cue: &str) {
@@ -2298,8 +2330,9 @@ fn synth_utterance(
     // Chinese or Hangul slipped into a manzai line: gong (zh) or kkwaenggwari (ko) at about where
     // it is spoken, and the matching centre motif (panda or Korean tiger) from the same sample.
     let fx_panda_motif = zh_leak.map(|(_, m)| m).unwrap_or_default();
+    let night_sleep = mini_bunshinkyoku::m1_meter::night_sleep_mode_active(work_dir);
     let fx_panda_sample = match zh_leak {
-        Some((frac, motif)) if state != AirState::NiceBoat => {
+        Some((frac, motif)) if state != AirState::NiceBoat && !night_sleep => {
             place_lang_fx(&mut samples, sr, &timed.mora_starts_ms, total_ms, frac, motif)
         }
         _ => None,
@@ -2647,8 +2680,9 @@ fn spawn_llm_prefetcher(
             } else {
                 "topic_only"
             };
-            let allow_beep_now =
-                dir.beep_policy != "suppress" && live_gap >= dir.min_live_between_beeps;
+            let allow_beep_now = !mini_bunshinkyoku::m1_meter::night_sleep_mode_active(&work_dir)
+                && dir.beep_policy != "suppress"
+                && live_gap >= dir.min_live_between_beeps;
 
             let recent_air = load_recent_air_lines(&work_dir, 16);
             turn = turn.wrapping_add(1);
@@ -2730,7 +2764,8 @@ fn spawn_comment_worker(
                 let (allow_beep, last_spk, meas_snap) = {
                     let fb = feedback.lock().unwrap();
                     (
-                        cur_dir.beep_policy != "suppress"
+                        !mini_bunshinkyoku::m1_meter::night_sleep_mode_active(&work_dir)
+                            && cur_dir.beep_policy != "suppress"
                             && fb.live_since_last_beep >= cur_dir.min_live_between_beeps,
                         fb.last_speaker.clone(),
                         fb.measurements.clone(),
@@ -3057,6 +3092,7 @@ fn main() {
     mini_bunshinkyoku::interview_status::watch(cfg.work_dir.clone());
     mini_bunshinkyoku::stage::set_rust_nukumi_off_file(cfg.work_dir.join("rust_nukumi.off"));
     mini_bunshinkyoku::stage::set_studio_sign_off_file(cfg.work_dir.join("studio_sign.off"));
+    mini_bunshinkyoku::stage::set_night_sleep_work_dir(cfg.work_dir.clone());
     mini_bunshinkyoku::stage::set_telemetry_work_dir(cfg.work_dir.clone());
     mini_bunshinkyoku::roles::set_mouth_split_off_file(cfg.work_dir.join("mouth_split.off"));
     mini_bunshinkyoku::avatar::set_off_file(cfg.work_dir.join("avatar.off"));
@@ -3350,18 +3386,26 @@ fn main() {
                         );
                         mini_bunshinkyoku::stage::char_tok_s_note(&ml.role, &ml.machine, ml.tok_s);
                         mini_bunshinkyoku::stage::char_ttft_note(&ml.role, &ml.machine, ml.ttft_ms);
-                        let per_line = if manzai_gate.voice_map_on(Instant::now()) {
-                            ml.voice
+                        if mini_bunshinkyoku::m1_meter::night_sleep_mode_active(&cfg.work_dir) {
+                            meta.manzai_voice = Some(mini_bunshinkyoku::manzai::VoiceOverride {
+                                rate: 0.80,
+                                hz_scale: 0.955,
+                                breath_scale: 1.25,
+                            });
                         } else {
-                            None
-                        };
-                        // Everyone (PC, Mac, MC) talks a bit faster; <work>/manzai_speed tunes it live.
-                        let combined_speed = manzai_gate.talk_speed()
-                            * ml.tendon_rate.unwrap_or(1.0);
-                        meta.manzai_voice = mini_bunshinkyoku::manzai::with_talk_speed(
-                            per_line,
-                            combined_speed,
-                        );
+                            let per_line = if manzai_gate.voice_map_on(Instant::now()) {
+                                ml.voice
+                            } else {
+                                None
+                            };
+                            // Everyone (PC, Mac, MC) talks a bit faster; <work>/manzai_speed tunes it live.
+                            let combined_speed = manzai_gate.talk_speed()
+                                * ml.tendon_rate.unwrap_or(1.0);
+                            meta.manzai_voice = mini_bunshinkyoku::manzai::with_talk_speed(
+                                per_line,
+                                combined_speed,
+                            );
+                        }
                         meta.line_no = 1;
                         meta.exp_id = cur_stage.exp_id.clone();
                         pending.push_back((
@@ -3512,6 +3556,20 @@ fn main() {
                             beep_readings,
                             beep_labels,
                         } => {
+                            let night_sleep_now =
+                                mini_bunshinkyoku::m1_meter::night_sleep_mode_active(&cfg.work_dir);
+                            if night_sleep_now && state == AirState::Beep {
+                                if meta.manzai_seq > 0 {
+                                    manzai_gate.ack(meta.manzai_seq, "dropped", "night_sleep_no_beep", 0, 0);
+                                }
+                                continue;
+                            }
+                            if night_sleep_now && mini_bunshinkyoku::house_band::is_house_band(&speaker) {
+                                if meta.manzai_seq > 0 {
+                                    manzai_gate.ack(meta.manzai_seq, "dropped", "night_sleep_no_band", 0, 0);
+                                }
+                                continue;
+                            }
                             if src_tag == "llm" && state == AirState::Beep {
                                 let cur_dir = load_deryou_directive(&cfg.repo_dir, &cfg.work_dir);
                                 let live_gap = feedback.lock().unwrap().live_since_last_beep;
@@ -3541,7 +3599,9 @@ fn main() {
                                     cue.gene_spec = bc.to_string();
                                 }
                             }
-                            if let Some(m) = mood_from_emotion(&meta.manzai_emotion) {
+                            if night_sleep_now {
+                                cue.mood = mini_bunshinkyoku::stage::ActingMood::SleepySink;
+                            } else if let Some(m) = mood_from_emotion(&meta.manzai_emotion) {
                                 cue.mood = m;
                             }
                             let air_id = next_air_id;
@@ -3593,8 +3653,14 @@ fn main() {
                             }
                             match synth_result {
                                 Ok(mut utt) => {
-                                    if state != AirState::NiceBoat && !meta.manzai_sfx_cue.is_empty() {
+                                    if !night_sleep_now
+                                        && state != AirState::NiceBoat
+                                        && !meta.manzai_sfx_cue.is_empty()
+                                    {
                                         mix_sfx_cue(&mut utt.samples, SAMPLE_RATE, &meta.manzai_sfx_cue);
+                                    }
+                                    if night_sleep_now {
+                                        apply_night_sleep_audio_cushion(&mut utt.samples, SAMPLE_RATE);
                                     }
                                     utt.script_id = meta.script_id.clone();
                                     if meta.manzai_seq > 0 {
@@ -3638,6 +3704,11 @@ fn main() {
                                         if gap < 0 {
                                             utt.post_pad_frames = 2;
                                         }
+                                    } else if matches!(src_tag, "manzai_llm" | "manzai_mc")
+                                        && state == AirState::Live
+                                        && night_sleep_now
+                                    {
+                                        utt.entry_gap_ms = explicit_gap_ms.unwrap_or(850).clamp(680, 1200);
                                     } else if src_tag == "manzai_llm"
                                         && state == AirState::Live
                                         && !cfg.work_dir.join("duo_overlap.off").exists()
@@ -3652,7 +3723,8 @@ fn main() {
                                             utt.post_pad_frames = 2;
                                         }
                                     }
-                                    if src_tag == "manzai_llm"
+                                    if !night_sleep_now
+                                        && src_tag == "manzai_llm"
                                         && state == AirState::Live
                                         && utt.fx_panda_sample.is_none()
                                         && utt.samples.len() >= (SAMPLE_RATE as usize * 3)
@@ -3878,6 +3950,29 @@ mod tests {
         // a line the fuse already dropped or tripped is left as it is
         let dropped = GateOutcome::SilentDrop { reason: "x".into() };
         assert!(matches!(english_through_fuse(dropped, &["bomb"]), GateOutcome::SilentDrop { .. }));
+    }
+
+    #[test]
+    fn night_sleep_audio_cushion_attenuates_volume_tames_highs_and_caps_peaks() {
+        let sr = 24_000u32;
+        let n = sr as usize / 2;
+        let mut warm: Vec<i16> = (0..n)
+            .map(|i| ((2.0 * std::f32::consts::PI * 320.0 * i as f32 / sr as f32).sin() * 18_000.0) as i16)
+            .collect();
+        let orig_rms = (warm.iter().map(|&s| (s as f64).powi(2)).sum::<f64>() / n as f64).sqrt();
+        apply_night_sleep_audio_cushion(&mut warm, sr);
+        let sleep_rms = (warm.iter().map(|&s| (s as f64).powi(2)).sum::<f64>() / n as f64).sqrt();
+        assert!(sleep_rms < orig_rms * 0.45, "bedside sleep cushion must drop RMS: {sleep_rms} vs {orig_rms}");
+
+        // Harsh 6.5 kHz piercing transient + full-scale ±32767 spike must be tamed strictly <= 8200
+        let mut harsh: Vec<i16> = (0..n)
+            .map(|i| if i % 40 == 0 { 32_767 } else { ((2.0 * std::f32::consts::PI * 6500.0 * i as f32 / sr as f32).sin() * 18_000.0) as i16 })
+            .collect();
+        apply_night_sleep_audio_cushion(&mut harsh, sr);
+        let peak = harsh.iter().map(|&s| s.unsigned_abs()).max().unwrap_or(0);
+        assert!(peak <= 8_200, "pillow ceiling must cap every sample <= 8200, got {peak}");
+        let harsh_rms = (harsh.iter().map(|&s| (s as f64).powi(2)).sum::<f64>() / n as f64).sqrt();
+        assert!(harsh_rms < sleep_rms * 0.80, "1-pole low-pass must roll off 6.5 kHz piercing highs ({harsh_rms} vs {sleep_rms})");
     }
 
     #[test]

@@ -877,5 +877,122 @@ class ManzaiMasteryUnitTest(unittest.TestCase):
                 maru.close()
 
 
+    def test_night_sleep_bedside_mode_mutes_band_beeps_sfx_and_makes_cast_drowsy(self):
+        # 22:00-06:00 JST window boundary test
+        for h in (22, 23, 0, 1, 3, 5):
+            self.assertTrue(mm.is_night_sleep_hour_jst(h), f"hour {h} must be NightSleep")
+        for h in (6, 7, 12, 18, 21):
+            self.assertFalse(mm.is_night_sleep_hour_jst(h), f"hour {h} must be Daytime")
+
+        # Softener replaces exclamation spikes with sleepy trailing ellipses across display & kana
+        self.assertEqual(
+            mm.soften_night_sleep_ja_text("なんでやねん！！めっちゃ眠たいわ！｜なんでやねん！めっちゃねむたいわ！"),
+            "なんでやねん…めっちゃ眠たいわ…｜なんでやねん…めっちゃねむたいわ…",
+        )
+        self.assertEqual(
+            mm.soften_night_sleep_ja_text("ほんまか？！もう寝よか！？"),
+            "ほんまか…？もう寝よか…？",
+        )
+
+        robo = MockLlama(ROBO_LINES, DECISION, 28.0)
+        maru = MockLlama(
+            ["ワシもふわぁ…今夜は静かにまったり流そなあ！！你好！｜わしもふわぁ…こんやはしずかにまったりながそなあ！にーはお！"],
+            DECISION,
+            42.0,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            try:
+                w = Path(tmp)
+                args = L.build_args(
+                    [
+                        "--work",
+                        tmp,
+                        "--robo-url",
+                        robo.url,
+                        "--maru3-url",
+                        maru.url,
+                        "--talk-mode",
+                        "topic",
+                        "--beep-rate",
+                        "0.8",
+                        "--no-detect-model",
+                        "--no-topic-gen",
+                    ]
+                )
+                L.apply_cast(args)
+                show = L.Show(args)
+                # Under unittest, night_sleep_on defaults False until marker / env turns it on
+                self.assertFalse(show.night_sleep_on())
+                self.assertTrue(show.house_band_on())
+                self.assertGreater(show.beep_rate(), 0.0)
+
+                # Turn on <work>/night_sleep.on -> bedside mode activates!
+                (w / "night_sleep.on").write_text("", encoding="utf-8")
+                self.assertTrue(show.night_sleep_on())
+                self.assertFalse(show.house_band_on())
+                self.assertEqual(show.beep_rate(), 0.0)
+                self.assertIsNone(show.pick_beep_word("robo"))
+
+                # House band stings & opening/eyecatch bumpers are completely muted
+                sad = mm.make_house_band_sting("sad_trombone")
+                self.assertIsNotNone(sad)
+                assert sad is not None
+                self.assertIsNone(show.say_band(sad, "羊の数え方"))
+
+                # Comedian prompt switches to drowsy pillow-talk director note without hype
+                show._begin_round_beats(8)
+                show._active_beat = mm.plan_beat(3, 8, "watcher")
+                _sys_p, usr_p = show.prompt_for("robo", "watcher", "羊の数え方")
+                self.assertIn(mm.NIGHT_SLEEP_DIRECTOR_EN, usr_p)
+                self.assertNotIn("World Showbiz Flavor", usr_p)
+                self.assertNotIn("Comedy Show Curtain-Up Energy", usr_p)
+
+                # JA translator note switches to soft drowsy Kansai murmur
+                ja_hint = show._ja_beat_hint()
+                self.assertIn(mm.NIGHT_SLEEP_JA_TRANSLATOR_NOTE, ja_hint)
+
+                # MC live state flags NIGHT SLEEP MODE and mid-round _maybe_mc_chime stays silent
+                mc_state = show._collect_mc_live_state()
+                self.assertIn("NIGHT SLEEP MODE", mc_state)
+                show._pending_mc_code = {"layer": "PIECE", "edit_summary": "test (+5 -1)"}
+                show._maybe_mc_chime("羊の数え方")
+                self.assertIsNone(show._pending_mc_code)
+
+                # say_mc marks sleepy emotion & 880ms calm gap without gong leak triggers
+                mc_seq = show.say_mc("ふわぁ…こんばんは、おやすみ深夜便です…你好！", "羊の数え方", kind="llm")
+                self.assertIsNotNone(mc_seq)
+
+                # Airing a comedian line strips !, strips harsh sfx/gong/aizuchi, and sets drowsy voice
+                ok = show.air_llm("maru3", "boke", "羊の数え方")
+                self.assertTrue(ok)
+                spooled_files = sorted((w / "manzai_spool").glob("*.json"))
+                self.assertEqual(len(spooled_files), 2)
+                mc_item = json.loads(spooled_files[0].read_text(encoding="utf-8"))
+                self.assertEqual(mc_item.get("emotion"), "sleepy")
+                self.assertEqual(mc_item.get("gap_ms"), 880)
+                self.assertNotIn("zh_start", mc_item)
+                self.assertNotIn("！", mc_item["text"])
+
+                item = json.loads(spooled_files[1].read_text(encoding="utf-8"))
+                self.assertNotIn("！", item["text"])
+                self.assertNotIn("!", item["text"])
+                self.assertIn("…", item["text"])
+                self.assertEqual(item.get("emotion"), "sleepy")
+                self.assertGreaterEqual(item.get("gap_ms", 0), 880)
+                self.assertAlmostEqual(item.get("voice_rate"), 0.80)
+                self.assertAlmostEqual(item.get("voice_hz_scale"), 0.955)
+                self.assertAlmostEqual(item.get("voice_breath_scale"), 1.25)
+                for forbidden_key in ("sfx_cue", "zh_start", "zh_end", "leak_lang", "aizuchi", "tendon_rate"):
+                    self.assertNotIn(forbidden_key, item)
+
+                # <work>/night_sleep.off overrides night_sleep.on cleanly
+                (w / "night_sleep.off").write_text("", encoding="utf-8")
+                self.assertFalse(show.night_sleep_on())
+                self.assertTrue(show.house_band_on())
+            finally:
+                robo.close()
+                maru.close()
+
+
 if __name__ == "__main__":
     unittest.main()

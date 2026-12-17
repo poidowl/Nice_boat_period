@@ -774,17 +774,38 @@ class McBrain:
         safe_state = sanitize_mc_text(live_state)[:1200]
         if not safe_event and not safe_state:
             return None
+        sleep_mode = "NIGHT SLEEP MODE" in safe_state
         if self._translator is not None:
-            user = (
-                "Your job: HOST this live AI comedy & live-coding broadcast naturally in ONE composed, quietly alluring English sentence (under 20 words).\n"
+            if sleep_mode:
+                user = (
+                    "Your job: It is late-night bedside sleep hours (22:00-06:00 JST) and viewers are sleeping. "
+                    "Murmur ONE very drowsy, yawning, cozy English sentence (under 16 words, NO exclamation marks, zero hype).\n"
+                    "NEVER output IP addresses, URLs, file paths, keys, tokens, raw variable names, or raw numbers/counts.\n"
+                    f"Moment / cue: {safe_event or 'quiet midnight check-in'}\n"
+                    f"Live backstage telemetry:\n{safe_state}\n"
+                    "Sleepy host whisper (1 short sentence):"
+                )
+            else:
+                user = (
+                    "Your job: HOST this live AI comedy & live-coding broadcast naturally in ONE composed, quietly alluring English sentence (under 20 words).\n"
                 "Do NOT recite boilerplate. Pick the most interesting behind-the-scenes detail viewers cannot see on screen.\n"
                 "NEVER output IP addresses, URLs, file paths, keys, tokens, raw variable names, or raw numbers/counts.\n"
                 f"Moment / cue: {safe_event or 'live check-in'}\n"
                 f"Live backstage telemetry:\n{safe_state}\n"
                 "Host line (1 short sentence):"
-            )
+                )
         else:
-            user = (
+            if sleep_mode:
+                user = (
+                    "いまは深夜22:00〜翌06:00の『おやすみ深夜便』で、視聴者は布団で寝とる最中や。\n"
+                    "司会のぬくみ自身もめちゃくちゃ眠そうに、あくび混じりの静かな小声の関西弁1文（45文字以内）でまったり囁け。\n"
+                    "絶対に盛り上げるな。『！』や大声や煽りは一切禁止。IP・URL・パス・キー・具体的な数値も絶対に出すな。\n"
+                    f"いまのタイミング: {safe_event or '深夜の静かな進行'}\n"
+                    f"裏側データ:\n{safe_state}\n"
+                    "眠そうな司会の小声1文:"
+                )
+            else:
+                user = (
                 "お前の仕事は、この24時間AI漫才＆ライブコーディング配信の司会（ぬくみ）や。\n"
                 "定型文は絶対使うな。下の「いまの裏側データ（画面に出てない情報含む）」から一番おもろいポイントを1つ拾って、\n"
                 "視聴者向けに自然な関西弁1文（55文字以内）で生実況・司会をしろ。\n"
@@ -792,7 +813,7 @@ class McBrain:
                 f"いまのタイミング: {safe_event or 'ライブ進行中'}\n"
                 f"裏側データ:\n{safe_state}\n"
                 "司会の一言:"
-            )
+                )
         out = self._ask(user, mode="host_live", force=force, max_tokens=104)
         if not out:
             return None

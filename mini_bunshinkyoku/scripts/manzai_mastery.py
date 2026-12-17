@@ -1800,6 +1800,49 @@ def make_house_band_sting(cue: str, variant_seed: int = 0) -> HouseBandSting:
 
 
 
+
+# ---------------------------------------------------------------------------
+# Overnight 22:00–06:00 JST Bedside Sleep Broadcast ("おやすみ深夜便")
+# ---------------------------------------------------------------------------
+
+NIGHT_SLEEP_DIRECTOR_EN = (
+    "Overnight Bedside Sleep Broadcast (22:00–06:00 JST): Listeners are sleeping! "
+    "Do NOT hype, shout, rush, escalate, or use exclamation marks. "
+    "Both of you are genuinely drowsy and half-asleep — murmur slow, cozy, meandering late-night "
+    "pillow-talk banter with soft yawns ('ふわぁ…', 'ねむた…') and gentle half-hearted sleepy replies."
+)
+
+NIGHT_SLEEP_JA_TRANSLATOR_NOTE = (
+    "【おやすみ深夜便（22:00〜06:00 JST）】視聴者は就寝中。絶対に盛り上げず、大声・早口・激しいツッコミ・『！』を封印せよ。"
+    "二人とも今にも寝落ちしそうな眠たい小声の関西弁（『ふわぁ…ねむたいなぁ…』『もうツッコむ元気もないわ…』等）で、まったりボソボソ訳すこと。"
+)
+
+NIGHT_SLEEP_AUTONOMY_NOTE_JA = (
+    "（※深夜22:00〜06:00おやすみモード：視聴者は就寝中。絶対に盛り上げず『！』も使わず、今にも寝落ちしそうな眠たい小声でまったりボソボソ話すこと）"
+)
+
+
+def is_night_sleep_hour_jst(hour: int) -> bool:
+    """Returns True during 22:00:00..05:59:59 JST (hours 22, 23, 0, 1, 2, 3, 4, 5)."""
+    h = int(hour) % 24
+    return h >= 22 or h < 6
+
+
+def soften_night_sleep_ja_text(text: str) -> str:
+    """Replaces sharp exclamation bursts ('！' / '!') with soft sleepy trailing ellipses ('…')
+    across both display and kana sides of a '｜'-delimited line so TTS never barks at night."""
+    if not text:
+        return text
+    parts = text.split("｜", 1)
+    out_parts = []
+    for seg in parts:
+        s = re.sub(r"[?？]+[!！]+|[!！]+[?？]+", "…？", seg)
+        s = re.sub(r"[!！]+", "…", s)
+        s = re.sub(r"…{2,}", "…", s)
+        out_parts.append(s)
+    return "｜".join(out_parts)
+
+
 @dataclass(frozen=True)
 class ShowCornerSpec:
     corner_id: str
@@ -2159,6 +2202,9 @@ def _self_test() -> None:
     assert ec is not None and ec.cue == "eyecatch" and ec.sfx_cue == "eyecatch_chime"
     cc4 = plan_eyecatch_bumper_sting(round_no=4, is_livecoding=True)
     assert cc4 is not None and cc4.cue == "curtain_call" and cc4.sfx_cue == "curtain_ovation"
+    assert not is_night_sleep_hour_jst(21) and is_night_sleep_hour_jst(22)
+    assert is_night_sleep_hour_jst(0) and is_night_sleep_hour_jst(5) and not is_night_sleep_hour_jst(6)
+    assert soften_night_sleep_ja_text("なんでやねん！！｜なんでやねん！！") == "なんでやねん…｜なんでやねん…"
     print("manzai_mastery shinzui v5 self-test: OK")
 
 

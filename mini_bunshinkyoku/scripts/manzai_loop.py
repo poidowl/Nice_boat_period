@@ -73,6 +73,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -1644,6 +1645,11 @@ class Show:
         lines: list[str] = [
             "Broadcast: 24/7 local-LLM autonomous station simulcasting live on YouTube Live + X (M1 encoder, M6 Mac Qwen4-35B, GALLERIA PC Gemma4 tandem).",
         ]
+        if self.night_sleep_on():
+            lines.append(
+                "NIGHT SLEEP MODE (22:00-06:00 JST): ON — viewers are sleeping in bed. "
+                "Speak softly, slowly, drowsily with gentle yawns, zero hype, and no exclamation marks."
+            )
         # 0) 放送局の版・稼働・視聴者コメント（now.txt）
         try:
             dep_p = Path(__file__).resolve().parent.parent / "target" / "release" / ".deployed_sha"
@@ -1746,6 +1752,9 @@ class Show:
                 text = live
                 kind = "llm"
                 en = ""
+        sleep_now = self.night_sleep_on()
+        if sleep_now and kind == "llm":
+            text = mm.soften_night_sleep_ja_text(text)
         text = mcb.sanitize_mc_text(text)
         if not text:
             return None
@@ -1754,6 +1763,9 @@ class Show:
             en_line = mcb.sanitize_mc_text(self._translate_mc_en(text))
         self._pace()
         extra: dict = {}
+        if sleep_now:
+            extra["emotion"] = "sleepy"
+            extra["gap_ms"] = 880
         if self.mc_brain.enabled():
             mc_lbl = (getattr(self.a, "mc_cb_model", "") or self.mc_brain.model or "").strip()
             if mc_lbl:
@@ -1766,7 +1778,7 @@ class Show:
                     extra["ttft_ms"] = int(meta["ttft_ms"])
         if en_line:
             extra["en"] = en_line
-        if kind == "llm" and text:
+        if kind == "llm" and text and not sleep_now:
             span = guard.zh_span(text)
             if span:
                 n = len(text)
@@ -1784,8 +1796,29 @@ class Show:
         self.log("mc", seq=seq, text=text, kind=kind, **({"en": en_line} if en_line else {}))
         return seq
 
+    def night_sleep_on(self) -> bool:
+        """おやすみ深夜便モード（22:00〜翌06:00 JST 自動オン）。
+        <work>/night_sleep.on または NIGHT_SLEEP=1 / MANZAI_NIGHT_SLEEP=1 で常時強制オン、
+        <work>/night_sleep.off または NIGHT_SLEEP=0 / MANZAI_NIGHT_SLEEP=0 で強制オフ。"""
+        for env_key in ("NIGHT_SLEEP", "MANZAI_NIGHT_SLEEP"):
+            raw = os.environ.get(env_key, "").strip().lower()
+            if raw in ("1", "on", "true", "yes"):
+                return True
+            if raw in ("0", "off", "false", "no"):
+                return False
+        if (self.work / "night_sleep.off").exists():
+            return False
+        if (self.work / "night_sleep.on").exists():
+            return True
+        if "unittest" in sys.modules:
+            return False
+        jst_hour = datetime.now(timezone(timedelta(hours=9))).hour
+        return mm.is_night_sleep_hour_jst(jst_hour)
+
     def house_band_on(self) -> bool:
-        """生バンド（バンマス × kuda TTSFX）が有効か。--no-band / MANZAI_BAND=0 / <work>/house_band.off で止まる。"""
+        """生バンド（バンマス × kuda TTSFX）が有効か。--no-band / MANZAI_BAND=0 / <work>/house_band.off / 深夜おやすみ便で止まる。"""
+        if self.night_sleep_on():
+            return False
         if not getattr(self.a, "house_band", True):
             return False
         if os.environ.get("MANZAI_BAND", "1").strip().lower() in ("0", "off", "false", "no"):
@@ -2059,6 +2092,9 @@ class Show:
     def _maybe_mc_chime(self, topic: str) -> None:
         """コード更新・裏側イベント・定期合いの手（--mc-every）があれば、Mac の発話直後に司会ぬくみが1文実況する。"""
         self._mac_spoke_count = getattr(self, "_mac_spoke_count", 0) + 1
+        if self.night_sleep_on():
+            self._pending_mc_code = None
+            return
         if not self.mc_llm_on() or not self.mc_brain.available():
             return
         recent_banter = [f"{SPEAKER.get(kk, kk)}: {tx}" for kk, tx in self.lines[-2:] if tx]
@@ -2290,6 +2326,8 @@ class Show:
         return ja, mapped
 
     def _ja_beat_hint(self, extra_ja_hint: str = "") -> str:
+        if self.night_sleep_on():
+            return mm.NIGHT_SLEEP_JA_TRANSLATOR_NOTE + (extra_ja_hint or "")
         if not self.edgy_on():
             return ""
         base = (
@@ -2341,7 +2379,9 @@ class Show:
         return out
 
     def beep_rate(self) -> float:
-        """このターンでピー音の言葉を狙わせる確率。MANZAI_BEEP_NUDGE=0 か <work>/manzai_beep.off で 0。"""
+        """このターンでピー音の言葉を狙わせる確率。深夜おやすみ便・MANZAI_BEEP_NUDGE=0・<work>/manzai_beep.off で 0。"""
+        if self.night_sleep_on():
+            return 0.0
         if os.environ.get("MANZAI_BEEP_NUDGE", "1").strip().lower() in ("0", "off", "false", "no"):
             return 0.0
         if (self.work / "manzai_beep.off").exists():
@@ -2388,7 +2428,7 @@ class Show:
             )
             if sync_block:
                 about += sync_block + "\n"
-                if "[LIVE MARTIAL-ARTS ARENA SYNC]" in sync_block:
+                if "[LIVE MARTIAL-ARTS ARENA SYNC]" in sync_block and not self.night_sleep_on():
                     my_corner = "RED CORNER (Mac, fighter `thinkP1`)" if k == "maru3" else "BLUE CORNER (PC, fighter `thinkP2`)"
                     foe_corner = "BLUE CORNER (PC)" if k == "maru3" else "RED CORNER (Mac)"
                     about += (
@@ -2404,12 +2444,15 @@ class Show:
                 "while PC (Quark) has a tiny 150M brain yet holds a 256K-token memory of the entire stream AND reads your full live code! "
                 "When PC calls out a specific visual detail, shader quirk, or old episode fumble, fire back directly about that exact detail!\n"
             )
-        if self._active_beat is not None and self.edgy_on() and mm.mastery_on(self.work):
-            if self._active_beat.en_director_note:
-                about += self._active_beat.en_director_note + "\n"
-        if self._active_dig is not None and self.edgy_on() and rd.repo_dig_on(self.work):
-            if self._active_dig.en_note:
-                about += self._active_dig.en_note + "\n"
+        if self.night_sleep_on():
+            about += mm.NIGHT_SLEEP_DIRECTOR_EN + "\n"
+        else:
+            if self._active_beat is not None and self.edgy_on() and mm.mastery_on(self.work):
+                if self._active_beat.en_director_note:
+                    about += self._active_beat.en_director_note + "\n"
+            if self._active_dig is not None and self.edgy_on() and rd.repo_dig_on(self.work):
+                if self._active_dig.en_note:
+                    about += self._active_dig.en_note + "\n"
         if self.edgy_on() and self.house_band_on():
             about += mm.world_show_flavor_en(max(1, self.round)) + "\n"
             corner_spec = mm.plan_show_corner(max(1, self.round))
@@ -2689,13 +2732,16 @@ class Show:
                     or dig_obj.kind.startswith(("entertainer_", "quick_change_", "yosou_", "factcheck_"))
                 )
             )
-            beat_suf = (
-                self._active_beat.autonomy_beat_note_ja
-                if (self._active_beat is not None and self.edgy_on() and mm.mastery_on(self.work) and not dig_is_full_beat)
-                else ""
-            )
-            if dig_suf or beat_suf:
-                auto_topic = f"{auto_topic}{dig_suf}{beat_suf}"
+            if self.night_sleep_on():
+                auto_topic = f"{auto_topic} {mm.NIGHT_SLEEP_AUTONOMY_NOTE_JA}"
+            else:
+                beat_suf = (
+                    self._active_beat.autonomy_beat_note_ja
+                    if (self._active_beat is not None and self.edgy_on() and mm.mastery_on(self.work) and not dig_is_full_beat)
+                    else ""
+                )
+                if dig_suf or beat_suf:
+                    auto_topic = f"{auto_topic}{dig_suf}{beat_suf}"
             auto_input = prev_txt
             try:
                 note_ja = mslots.prompt_note_ja(self.work)
@@ -3244,6 +3290,18 @@ class Show:
                 spool_extra["aizuchi"] = bp.aizuchi_cue
             if bp.nori_tsukkomi:
                 self._round_nori_used = True
+        if self.night_sleep_on():
+            r["text"] = mm.soften_night_sleep_ja_text(r["text"])
+            for _drop_key in ("sfx_cue", "zh_start", "zh_end", "leak_lang", "aizuchi", "tendon_rate"):
+                spool_extra.pop(_drop_key, None)
+            spool_extra["emotion"] = "sleepy"
+            spool_extra["gap_ms"] = max(880, int(spool_extra.get("gap_ms") or 0))
+            vo = {
+                "voice_rate": 0.80,
+                "voice_hz_scale": 0.955,
+                "voice_breath_scale": 1.25,
+            }
+            spool_extra.update(vo)
         seq = self.spool.write(self.round, SPEAKER[k], r["text"], "llm", credit, topic, k, spool_extra)
         self.seq_meta[seq] = (time.monotonic(), self.round)
         self.last_seq.append(seq)

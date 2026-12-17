@@ -285,6 +285,54 @@ pub fn jst_now() -> JstTime {
     jst_from_unix(secs)
 }
 
+/// Returns `true` during the overnight bedside sleep broadcast window (`22:00:00..=05:59:59 JST`).
+pub const fn is_night_sleep_hour_jst(hour: u32) -> bool {
+    hour >= 22 || hour < 6
+}
+
+/// Pure env predicate for `NIGHT_SLEEP` (`1`/`on`/`true`/`force` forces on; `0`/`off`/`false`/`no` forces off).
+pub fn night_sleep_env_override(val: Option<&str>) -> Option<bool> {
+    match val.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "on" | "true" | "force" | "yes") => Some(true),
+        Some("0" | "off" | "false" | "no") => Some(false),
+        _ => None,
+    }
+}
+
+/// Resolves overnight bedside sleep mode from marker files (`night_sleep.off` / `night_sleep.on`),
+/// optional `NIGHT_SLEEP` env override, and the JST wall-clock hour (`22:00..06:00`).
+pub fn night_sleep_mode_at_hour(
+    work_dir: Option<&std::path::Path>,
+    env_val: Option<&str>,
+    jst_hour: u32,
+    auto_clock: bool,
+) -> bool {
+    if let Some(dir) = work_dir {
+        if dir.join("night_sleep.off").exists() {
+            return false;
+        }
+        if dir.join("night_sleep.on").exists() {
+            return true;
+        }
+    }
+    if let Some(ov) = night_sleep_env_override(env_val) {
+        return ov;
+    }
+    auto_clock && is_night_sleep_hour_jst(jst_hour)
+}
+
+/// Live check for the 22:00–06:00 JST bedside sleep mode (`<work>/night_sleep.on` / `.off` overrides).
+/// Under `#[cfg(test)]`, wall-clock auto-activation stays off unless `night_sleep.on` is present so
+/// daytime regression suites remain 100% deterministic at any time of night.
+pub fn night_sleep_mode_active(work_dir: &std::path::Path) -> bool {
+    night_sleep_mode_at_hour(
+        Some(work_dir),
+        std::env::var("NIGHT_SLEEP").ok().as_deref(),
+        jst_now().hour,
+        !cfg!(test),
+    )
+}
+
 const GLYPHS: &str = "0123456789:年月日火水木金土（）#·abcdef ";
 const CELL: usize = 24;
 const GLYPH_HEX: &str = include_str!("../assets/clock_glyphs.hex");
@@ -690,6 +738,33 @@ mod tests {
         );
         assert_eq!(parse_cpu_pct("nothing here"), None);
         assert_eq!(parse_cpu_pct("CPU usage: 1% user, 2% sys, 250% idle"), None);
+    }
+
+    #[test]
+    fn night_sleep_jst_window_covers_22_to_06_and_obeys_marker_files() {
+        assert!(!is_night_sleep_hour_jst(21));
+        assert!(is_night_sleep_hour_jst(22));
+        assert!(is_night_sleep_hour_jst(23));
+        assert!(is_night_sleep_hour_jst(0));
+        assert!(is_night_sleep_hour_jst(3));
+        assert!(is_night_sleep_hour_jst(5));
+        assert!(!is_night_sleep_hour_jst(6));
+        assert!(!is_night_sleep_hour_jst(14));
+
+        assert!(night_sleep_mode_at_hour(None, None, 22, true));
+        assert!(night_sleep_mode_at_hour(None, None, 4, true));
+        assert!(!night_sleep_mode_at_hour(None, None, 6, true));
+        assert!(!night_sleep_mode_at_hour(None, Some("0"), 23, true));
+        assert!(night_sleep_mode_at_hour(None, Some("1"), 12, true));
+
+        let tmp = std::env::temp_dir().join(format!("night_sleep_ut_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("night_sleep.on"), b"").unwrap();
+        assert!(night_sleep_mode_active(&tmp));
+        std::fs::write(tmp.join("night_sleep.off"), b"").unwrap();
+        assert!(!night_sleep_mode_active(&tmp), "night_sleep.off takes top kill-switch priority");
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

@@ -612,6 +612,10 @@ pub struct StageWorld {
     /// Stage Breathing Form I (`舞台の呼吸・壱の型`): tracks hushed Drumroll blackout -> warm house-light release swell.
     was_in_tame: bool,
     tame_release_frames: u32,
+    /// Overnight 22:00–06:00 JST Bedside Sleep Mode (`おやすみ深夜便`): dimmed studio, sleepy cast, zero hype.
+    night_sleep_on: bool,
+    #[cfg(test)]
+    night_sleep_pinned: bool,
 }
 
 /// Kill switch file for the Rust ぬくみ experiment, checked once a second (`<work>/rust_nukumi.off`).
@@ -651,6 +655,25 @@ pub fn studio_sign_env_value_allows(val: Option<&str>) -> bool {
 fn studio_sign_on_now() -> bool {
     let file_off = STUDIO_SIGN_OFF_FILE.get().is_some_and(|p| p.exists());
     !file_off && studio_sign_env_value_allows(std::env::var("STUDIO_SIGN").ok().as_deref())
+}
+
+/// Work directory used to check `night_sleep.on` / `night_sleep.off` + 22:00–06:00 JST sleep mode.
+static NIGHT_SLEEP_WORK_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+pub fn set_night_sleep_work_dir(path: PathBuf) {
+    let _ = NIGHT_SLEEP_WORK_DIR.set(path);
+}
+
+fn night_sleep_on_now() -> bool {
+    match NIGHT_SLEEP_WORK_DIR.get() {
+        Some(dir) => crate::m1_meter::night_sleep_mode_active(dir),
+        None => crate::m1_meter::night_sleep_mode_at_hour(
+            None,
+            std::env::var("NIGHT_SLEEP").ok().as_deref(),
+            crate::m1_meter::jst_now().hour,
+            !cfg!(test),
+        ),
+    }
 }
 
 fn nukumi_mood_for(state: AirState, mood: ActingMood) -> rust_nukumi::NukumiMood {
@@ -731,6 +754,9 @@ impl StageWorld {
             kusudama_frames: 0,
             was_in_tame: false,
             tame_release_frames: 0,
+            night_sleep_on: night_sleep_on_now(),
+            #[cfg(test)]
+            night_sleep_pinned: false,
         }
     }
 
@@ -744,6 +770,12 @@ impl StageWorld {
     pub(crate) fn set_studio_sign_on_for_test(&mut self, on: bool) {
         self.studio_sign_on = on;
         self.studio_sign_pinned = true;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_night_sleep_on_for_test(&mut self, on: bool) {
+        self.night_sleep_on = on;
+        self.night_sleep_pinned = true;
     }
 
     #[cfg(test)]
@@ -875,6 +907,13 @@ impl StageWorld {
             if !sign_pinned {
                 self.studio_sign_on = studio_sign_on_now();
             }
+            #[cfg(test)]
+            let sleep_pinned = self.night_sleep_pinned;
+            #[cfg(not(test))]
+            let sleep_pinned = false;
+            if !sleep_pinned {
+                self.night_sleep_on = night_sleep_on_now();
+            }
         }
         for cmd in crate::avatar::drain() {
             self.avatars.apply(cmd);
@@ -960,7 +999,7 @@ impl StageWorld {
             self.panda_focus = 0.0;
         }
         let pan = (CROP_CENTRE_X as f32 - self.camera_x).round() as i32;
-        let blink = (frame_idx % 96) >= 92;
+        let blink = if self.night_sleep_on { (frame_idx % 90) >= 38 } else { (frame_idx % 96) >= 92 };
 
         if self.layout_on {
             // New layout: the studio (with its camera) moved to the right column; the centre is the gallery.
@@ -1005,7 +1044,7 @@ impl StageWorld {
                     level: if is_mc { mouth_open } else { 0.0 },
                     spans,
                     t_ms,
-                    mood: nukumi_mood_for(state, cue.mood),
+                    mood: nukumi_mood_for(state, if self.night_sleep_on { ActingMood::SleepySink } else { cue.mood }),
                 };
                 self.mc_drawn = true;
                 rn.step_and_draw(buf, rust_nukumi::BOX_X, rust_nukumi::BOX_Y, frame_idx, &lip);
@@ -1109,15 +1148,19 @@ impl StageWorld {
             col0,
         );
 
-        let sign_state = StudioSignState::resolve(
-            state,
-            cue.mood,
-            is_nukumi || is_robo,
-            is_guest,
-            self.guest_presence,
-            &self.guest_name,
-            &self.guest_gene_spec,
-        );
+        let sign_state = if self.night_sleep_on && state != AirState::Beep {
+            StudioSignState::NightSleep
+        } else {
+            StudioSignState::resolve(
+                state,
+                cue.mood,
+                is_nukumi || is_robo,
+                is_guest,
+                self.guest_presence,
+                &self.guest_name,
+                &self.guest_gene_spec,
+            )
+        };
         if self.studio_sign_on {
             let band_x0 = CROP_CENTRE_X + dx - CROP_HALF_W;
             let band_x1 = CROP_CENTRE_X + dx + CROP_HALF_W;
@@ -1147,7 +1190,10 @@ impl StageWorld {
             let live_pts = (((toks_snap[0] + toks_snap[1]) * 42.0) as u32
                 + (sign_state.zabuton_count() as u32) * 1150)
                 .min(9999);
-            if !in_tame
+            if sign_state == StudioSignState::NightSleep {
+                self.kusudama_frames = 0;
+                self.tame_release_frames = 0;
+            } else if !in_tame
                 && (sign_state == StudioSignState::Kusudama
                     || (sign_state.zabuton_count() >= 6 && sign_state.is_festive())
                     || (live_pts >= 9000 && sign_state.is_festive()))
@@ -1157,7 +1203,9 @@ impl StageWorld {
                 self.kusudama_frames -= 1;
             }
             let kusudama_open = !in_tame && self.kusudama_frames > 0;
-            if in_tame {
+            if sign_state == StudioSignState::NightSleep {
+                draw_night_sleep_bedside_veil(buf, stage_cx, band_x0, band_x1, frame_idx);
+            } else if in_tame {
                 draw_theater_blackout_pinspot(buf, stage_cx, band_x0, band_x1, frame_idx);
             } else if self.tame_release_frames > 0 {
                 draw_theater_house_swell(buf, band_x0, band_x1, self.tame_release_frames);
@@ -1264,16 +1312,17 @@ impl StageWorld {
                 if is_nukumi { 255 } else { 215 },
                 if is_nukumi { jaw_target } else { 0.0 },
             );
+        let eff_cast_mood = if self.night_sleep_on { ActingMood::SleepySink } else { cue.mood };
         if !mac_avatar {
             draw_nukumi(
                 buf,
                 nx,
                 ny,
                 self.nukumi_scale,
-                is_nukumi,
+                is_nukumi || self.night_sleep_on,
                 blink,
-                mouth_open,
-                cue.mood,
+                if is_nukumi { mouth_open } else { 0.0 },
+                eff_cast_mood,
                 frame_idx,
             );
         }
@@ -1295,6 +1344,14 @@ impl StageWorld {
                 if is_robo { jaw_target } else { 0.0 },
             );
         if !pc_avatar {
+            let mut sleepy_cue_buf;
+            let eff_robo_cue = if self.night_sleep_on {
+                sleepy_cue_buf = cue.clone();
+                sleepy_cue_buf.mood = ActingMood::SleepySink;
+                &sleepy_cue_buf
+            } else {
+                cue
+            };
             draw_robo_anka(
                 buf,
                 rx,
@@ -1304,9 +1361,14 @@ impl StageWorld {
                 blink,
                 mouth_open,
                 state,
-                cue,
+                eff_robo_cue,
                 frame_idx,
             );
+        }
+        if self.night_sleep_on && self.studio_sign_on {
+            let band_x0 = CROP_CENTRE_X + dx - CROP_HALF_W;
+            let band_x1 = CROP_CENTRE_X + dx + CROP_HALF_W;
+            draw_sleepy_cast_zzz(buf, nx, ny, rx, ry, band_x0, band_x1, frame_idx);
         }
 
         // 4. Render Center Prop Actor OR Summoned Guest Actor (sliding in from top/bottom wing!)
@@ -1458,7 +1520,7 @@ impl StageWorld {
                     level: if is_mc { mouth_open } else { 0.0 },
                     spans,
                     t_ms,
-                    mood: nukumi_mood_for(state, cue.mood),
+                    mood: nukumi_mood_for(state, if self.night_sleep_on { ActingMood::SleepySink } else { cue.mood }),
                 };
                 self.mc_popup.tick(is_mc, t_ms, frame_idx);
                 // Keep lip-sync running even while she is off-screen.
@@ -3242,8 +3304,11 @@ fn format_studio_scoreboard_line(
     if sign == StudioSignState::RescueSwing {
         return "BAND ASSIST OK".to_string();
     }
+    if sign == StudioSignState::NightSleep {
+        return "SLEEP 22-06JST".to_string();
+    }
     if sign == StudioSignState::CurtainCall {
-        return "NEXT CORNER >>".to_string();
+        return "NEXT CORNER...".to_string();
     }
     if sign == StudioSignState::Yoisho {
         return "OOGIRI ZABUTON".to_string();
@@ -3296,6 +3361,7 @@ enum StudioSignState {
     Eyecatch,
     RescueSwing,
     CurtainCall,
+    NightSleep,
     BeepHazard,
 }
 
@@ -3393,7 +3459,7 @@ impl StudioSignState {
             Self::CurtainUp | Self::Showtime | Self::Applause | Self::Yoisho | Self::BonMawari => 5,
             Self::Laugh | Self::Drumroll | Self::Eyecatch => 4,
             Self::Harisen | Self::RescueSwing => 3,
-            Self::OnAirStandby | Self::BeepHazard => 2,
+            Self::OnAirStandby | Self::NightSleep | Self::BeepHazard => 2,
             Self::SadOoh | Self::Zukkoke => 1,
         }
     }
@@ -3417,6 +3483,7 @@ impl StudioSignState {
             Self::Eyecatch => "EYE CATCH",
             Self::RescueSwing => "NICE SAVE!",
             Self::CurtainCall => "THANK YOU!",
+            Self::NightSleep => "GOOD NIGHT",
             Self::BeepHazard => "BEEP!",
         }
     }
@@ -3442,6 +3509,7 @@ impl StudioSignState {
             Self::Eyecatch => ([212, 182, 56], [56, 206, 136], true),
             Self::RescueSwing => ([56, 206, 136], [250, 196, 36], true),
             Self::CurtainCall => ([250, 204, 28], [244, 68, 92], true),
+            Self::NightSleep => ([158, 152, 198], [138, 102, 48], false),
             Self::BeepHazard => ([251, 180, 20], [244, 68, 52], true),
         }
     }
@@ -3606,6 +3674,17 @@ fn draw_desk_footlights(
     sign: StudioSignState,
     frame_idx: u64,
 ) {
+    if sign == StudioSignState::NightSleep {
+        for idx in -5..=5 {
+            let lx = cx + idx * 32;
+            if idx % 3 == 0 {
+                fill_circle(buf, lx, desk_y, 2, [142, 104, 48], 82);
+            } else {
+                fill_circle(buf, lx, desk_y, 2, [34, 32, 30], 70);
+            }
+        }
+        return;
+    }
     if sign.is_tame_pinspot() {
         for idx in -5..=5 {
             let lx = cx + idx * 32;
@@ -3666,7 +3745,7 @@ fn draw_studio_audience_gallery(
 ) {
     let festive = sign.is_festive();
     let zukkoke = sign == StudioSignState::Zukkoke;
-    let sad = sign == StudioSignState::SadOoh || zukkoke;
+    let sad = sign == StudioSignState::SadOoh || sign == StudioSignState::NightSleep || zukkoke;
     let span = (band_x1 - band_x0 - 56).max(60);
     let seats = 7i32;
     for i in 0..seats {
@@ -4115,6 +4194,7 @@ fn draw_zenza_mekuri_and_maki_cue(
             StudioSignState::Eyecatch => ("CH.88", "CM-ID"),
             StudioSignState::RescueSwing => ("SAVE!", "BAND"),
             StudioSignState::CurtainCall => ("BOW!", "NEXT"),
+            StudioSignState::NightSleep => ("SLEEP", "ZZZ.."),
             _ => ("ZENZA", "OPEN"),
         };
         fill_rect(buf, mx, my, 40, 50, [86, 56, 30], 240);
@@ -4126,7 +4206,7 @@ fn draw_zenza_mekuri_and_maki_cue(
 
     // Impatient stagehand `MAKI!` cue card peeking from the right wing during the back half of each show
     let phase = frame_idx % 180;
-    if phase >= 115 {
+    if sign != StudioSignState::NightSleep && phase >= 115 {
         const URGENCY: [&str; 4] = ["MAKI!", "NEXT!", "WRAP!", "GO!"];
         let label = URGENCY[((frame_idx / 180) as usize) % URGENCY.len()];
         let peek = ((phase - 115).min(12) as i32) * 5;
@@ -4354,6 +4434,60 @@ fn draw_curtain_call_ensemble(
         fill_circle(buf, bx - 5, by - 2, 3, [198, 42, 68], 240);
         fill_circle(buf, bx, by - 4, 3, [206, 56, 82], 245);
         fill_circle(buf, bx + 5, by - 2, 3, [198, 42, 68], 240);
+    }
+}
+
+/// Overnight 22:00–06:00 JST bedside night-lamp veil (`おやすみ深夜便`): dims dark-room screen glare,
+/// quiets the busy backdrop into a warm midnight-indigo study, and hangs a calm crescent moon & stars.
+fn draw_night_sleep_bedside_veil(
+    buf: &mut [u8],
+    stage_cx: i32,
+    band_x0: i32,
+    band_x1: i32,
+    frame_idx: u64,
+) {
+    let w = (band_x1 - band_x0).max(0);
+    // Soft midnight-indigo bedroom dimmer (`alpha = 122`) + warm low amber bedside glow near desk
+    fill_rect(buf, band_x0, 0, w, 468, [6, 9, 20], 122);
+    fill_rect(buf, band_x0, 396, w, 72, [74, 52, 26], 24);
+
+    // Calm crescent moon & 3 slow-breathing stars in the upper studio wing (`r <= 196`)
+    let moon_x = (stage_cx - 126).clamp(band_x0 + 24, band_x1 - 24);
+    let moon_y = 64;
+    fill_circle(buf, moon_x, moon_y, 11, [192, 182, 132], 185);
+    fill_circle(buf, moon_x + 4, moon_y - 3, 9, [10, 14, 28], 235);
+    const STARS: [(i32, i32); 3] = [(26, -12), (144, -8), (238, 6)];
+    for (idx, &(dx, dy)) in STARS.iter().enumerate() {
+        let sx = moon_x + dx;
+        let sy = (moon_y + dy).max(20);
+        if sx > band_x0 + 8 && sx < band_x1 - 8 {
+            let pulse = (((frame_idx as f32) * 0.04 + idx as f32 * 1.7).sin() * 45.0) as i32;
+            let a = (110 + pulse).clamp(60, 165) as u8;
+            fill_rect(buf, sx, sy, 2, 2, [178, 184, 212], a);
+        }
+    }
+}
+
+/// Softly rising `Z` / `z` sleep bubbles above Mac and PC during 22:00–06:00 JST bedside mode.
+fn draw_sleepy_cast_zzz(
+    buf: &mut [u8],
+    nx: i32,
+    ny: i32,
+    rx: i32,
+    ry: i32,
+    band_x0: i32,
+    band_x1: i32,
+    frame_idx: u64,
+) {
+    for (actor_idx, &(ax, ay)) in [(nx, ny), (rx, ry)].iter().enumerate() {
+        for step in 0..2i32 {
+            let cycle = ((frame_idx as i32 / 4) + actor_idx as i32 * 19 + step * 17).rem_euclid(36);
+            let zx = ax + 18 + step * 10 + ((cycle / 6) % 3);
+            let zy = (ay - 128 - cycle).clamp(48, 440);
+            if zx >= band_x0 + 6 && zx + 10 < band_x1 - 6 {
+                draw_ascii(buf, zx, zy, 1, "Z", [164, 170, 206]);
+            }
+        }
     }
 }
 
@@ -7714,7 +7848,7 @@ mod layout_p1206_tests {
         );
         assert_eq!(
             format_studio_scoreboard_line(StudioSignState::CurtainCall, 40.0, 35.0, 0),
-            "NEXT CORNER >>",
+            "NEXT CORNER...",
         );
         let rescue_cue = SceneCue::infer("バンマス", "♪ ズンチャッ、ドンマイ、空気変えていこー！", AirState::Live, "kotatsu");
         assert_eq!(rescue_cue.gene_spec, "rescue_swing");
@@ -7725,5 +7859,34 @@ mod layout_p1206_tests {
         w_tame.step_and_render(&mut b_bow0, AirState::Live, 0, "バンマス", 0.6, &bow_cue, None, crate::house_band::HOUSE_BAND_BRAIN);
         w_tame.step_and_render(&mut b_bow_peak, AirState::Live, 24, "バンマス", 0.6, &bow_cue, None, crate::house_band::HOUSE_BAND_BRAIN);
         assert_ne!(b_bow0, b_bow_peak, "CurtainCall synchronized company bow must visibly animate the cast");
+        // Verify Overnight 22:00-06:00 JST Bedside Sleep Mode (`StudioSignState::NightSleep`):
+        // dims screen glare, settles Solari onto GOOD NIGHT / SLEEP 22-06JST, and suppresses festive flashes.
+        let mut w_day = StageWorld::new();
+        w_day.set_studio_sign_on_for_test(true);
+        w_day.set_night_sleep_on_for_test(false);
+        let mut w_sleep = StageWorld::new();
+        w_sleep.set_studio_sign_on_for_test(true);
+        w_sleep.set_night_sleep_on_for_test(true);
+        let mut b_day = vec![0u8; FRAME_BYTES];
+        let mut b_sleep = vec![0u8; FRAME_BYTES];
+        let talk_cue = SceneCue::infer("Mac", "ふわぁ…もうねむたいわ…", AirState::Live, "kotatsu");
+        for f in 0..6u64 {
+            w_day.step_and_render(&mut b_day, AirState::Live, f, "Mac", 0.3, &talk_cue, None, "Qwen4");
+            w_sleep.step_and_render(&mut b_sleep, AirState::Live, f, "Mac", 0.3, &talk_cue, None, "Qwen4");
+        }
+        assert_eq!(
+            format_studio_scoreboard_line(StudioSignState::NightSleep, 42.0, 35.0, 0),
+            "SLEEP 22-06JST",
+        );
+        let mut luma_day: u64 = 0;
+        let mut luma_sleep: u64 = 0;
+        for y in 150..250usize {
+            for x in 540..740usize {
+                let idx = (y * WIDTH + x) * 4;
+                luma_day += b_day[idx] as u64 + b_day[idx + 1] as u64 + b_day[idx + 2] as u64;
+                luma_sleep += b_sleep[idx] as u64 + b_sleep[idx + 1] as u64 + b_sleep[idx + 2] as u64;
+            }
+        }
+        assert!(luma_sleep < luma_day, "NightSleep bedside veil must dim studio glare ({luma_sleep} vs {luma_day})");
     }
 }
