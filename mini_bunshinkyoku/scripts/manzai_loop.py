@@ -1280,6 +1280,7 @@ class Show:
         self.repo_dig = rd.RepoExcavator(self.work)
         self._active_beat: mm.BeatPlan | None = None
         self._active_dig: rd.TurnDigPlan | None = None
+        self._active_pulse_sync: mm.VisualPulseSync | None = None
         self._active_role: str | None = None
         self._round_turn_idx: int = 0
         self._round_total_turns: int = 8
@@ -2939,7 +2940,19 @@ class Show:
         if self._active_beat is not None and mm.mastery_on(self.work):
             bp = self._active_beat
             prev_p_ja = next((t for kk, t in reversed(self.lines) if kk != k), "")
-            spool_extra["gap_ms"] = mm.refine_ja_timing_gap(SPEAKER[k], r["text"], bp.gap_ms, prev_p_ja)
+            refined_gap = mm.refine_ja_timing_gap(SPEAKER[k], r["text"], bp.gap_ms, prev_p_ja)
+            if self._active_pulse_sync is not None and self._active_pulse_sync.active and rd.visual_sync_on(self.work):
+                refined_gap = mm.align_gap_to_visual_pulse(
+                    speaker=SPEAKER[k],
+                    role=role,
+                    stage=bp.stage,
+                    ja_text=r["text"],
+                    refined_gap_ms=refined_gap,
+                    tendon_rate=bp.tendon_rate,
+                    pulse_sync=self._active_pulse_sync,
+                    prev_air_end_ms=self._estimate_prev_air_end_ms(),
+                )
+            spool_extra["gap_ms"] = refined_gap
             if abs(bp.tendon_rate - 1.0) >= 0.02:
                 spool_extra["tendon_rate"] = round(bp.tendon_rate, 3)
             if bp.aizuchi_cue in mm.SAFE_AIZUCHI_WHITELIST:
@@ -3303,6 +3316,36 @@ class Show:
             out.append(self._roulette_pool.popleft())
         return out
 
+    def _estimate_prev_air_end_ms(self) -> int:
+        """直近のオンエア完了時刻 (`aired_ts_ms + dur_ms`) と先読みキュー内セリフ推定長から、
+        この行の直前セリフが鳴り終わる予定エポック時刻 (ms) を推定する。"""
+        try:
+            self.spool.poll_acks()
+        except Exception:
+            return 0
+        latest_end_ms = 0
+        latest_seq = -1
+        for seq, ack in (self.spool.acks or {}).items():
+            if isinstance(ack, dict) and ack.get("status") == "aired":
+                ts = int(ack.get("aired_ts_ms") or 0)
+                dur = int(ack.get("dur_ms") or 0)
+                if ts > 0 and (ts + max(0, dur)) > latest_end_ms:
+                    latest_end_ms = ts + max(0, dur)
+                    latest_seq = int(seq)
+        if latest_end_ms <= 0:
+            return int(time.time() * 1000)
+        now_ms = int(time.time() * 1000)
+        cursor_ms = max(latest_end_ms, now_ms - 1500)
+        for seq in sorted(self.inflight):
+            if seq <= latest_seq:
+                continue
+            ack = (self.spool.acks or {}).get(seq) or {}
+            if ack.get("status") in ("aired", "dropped", "skipped"):
+                continue
+            _, _, txt = self.inflight[seq]
+            cursor_ms += mm.estimate_utterance_air_ms(txt) + 40
+        return cursor_ms
+
     def _begin_round_beats(self, total_turns: int) -> None:
         self._round_turn_idx = 0
         self._round_total_turns = max(1, int(total_turns or 8))
@@ -3310,13 +3353,16 @@ class Show:
         self._round_start_lines = len(self.lines)
         self._active_beat = None
         self._active_dig = None
+        self._active_pulse_sync = None
 
     def _activate_turn_beat(self, turn_idx: int, k: str, role: str | None, topic: str) -> None:
         self._active_role = role
         if not role:
             self._active_beat = None
             self._active_dig = None
+            self._active_pulse_sync = None
             return
+        pulse_sync: mm.VisualPulseSync | None = None
         if mm.mastery_on(self.work):
             anchors: list[str] = []
             last_fumble = ""
@@ -3325,17 +3371,24 @@ class Show:
             code_lines = 0
             line_target = 0
             piece_turn = 0
-            if role in ("drawer", "watcher") and cp.coop_on(self.work):
-                dg = cp.live_studio_digest(self.work) or {}
-                full_code = dg.get("full_code") or ""
-                if full_code:
-                    anchors = mm.extract_code_anchors(full_code, max_items=3)
-                last_fumble = str(dg.get("last_fumble") or "")
-                piece_title_ja = str(dg.get("title_ja") or dg.get("theme") or "")
-                piece_goal_en = str(dg.get("goal") or "")
-                code_lines = int(dg.get("code_lines") or 0)
-                line_target = int(dg.get("line_target") or 0)
-                piece_turn = int(dg.get("turn") or 0)
+            full_code = ""
+            if cp.coop_on(self.work):
+                if role in ("drawer", "watcher"):
+                    dg = cp.live_studio_digest(self.work) or {}
+                    full_code = dg.get("full_code") or ""
+                    if full_code:
+                        anchors = mm.extract_code_anchors(full_code, max_items=3)
+                    last_fumble = str(dg.get("last_fumble") or "")
+                    piece_title_ja = str(dg.get("title_ja") or dg.get("theme") or "")
+                    piece_goal_en = str(dg.get("goal") or "")
+                    code_lines = int(dg.get("code_lines") or 0)
+                    line_target = int(dg.get("line_target") or 0)
+                    piece_turn = int(dg.get("turn") or 0)
+                if rd.visual_sync_on(self.work):
+                    pulse_sync = mm.analyze_visual_pulse_sync(self.work, full_code)
+                    if not (role in ("drawer", "watcher") or pulse_sync.live_fresh):
+                        pulse_sync = None
+            self._active_pulse_sync = pulse_sync
             round_ja = [t for _, t in self.lines[self._round_start_lines:]]
             prev_p_ja = next((t for kk, t in reversed(self.lines) if kk != k), "")
             prev_p_en = next((t for kk, t in reversed(self.en_lines) if kk != k and not t.startswith("Post-mortem")), "")
@@ -3357,11 +3410,14 @@ class Show:
                 line_target=line_target,
                 piece_turn=piece_turn,
                 max_turns=cp.MAX_TURNS,
+                pulse_sync=pulse_sync,
             )
         else:
             self._active_beat = None
+            self._active_pulse_sync = None
         if self.edgy_on() and rd.repo_dig_on(self.work):
             bp = self._active_beat
+            ps = self._active_pulse_sync
             self._active_dig = self.repo_dig.plan_turn(
                 round_no=self.round,
                 turn_idx=turn_idx,
@@ -3372,6 +3428,10 @@ class Show:
                 stage=(bp.stage if bp is not None else ""),
                 gap_ms=(bp.gap_ms if bp is not None else -45),
                 firepower_tier=(bp.firepower_tier if bp is not None else 2),
+                pulse_sync_active=bool(ps is not None and ps.active),
+                pulse_zone_ja=(ps.zone_ja if ps is not None else ""),
+                pulse_period_s=(round(ps.period_ms / 1000.0, 1) if (ps is not None and ps.period_ms > 0) else 0.0),
+                pulse_spam=bool(ps is not None and ps.spam),
             )
         else:
             self._active_dig = None
@@ -3470,6 +3530,7 @@ class Show:
             finally:
                 self._active_beat = None
                 self._active_dig = None
+                self._active_pulse_sync = None
                 self._active_role = None
             if not aired_ok:
                 self.log("line_failed", who=k)
@@ -3718,6 +3779,7 @@ class Show:
             finally:
                 self._active_beat = None
                 self._active_dig = None
+                self._active_pulse_sync = None
                 self._active_role = None
             if not aired_ok:
                 self.log("line_failed", who=k)

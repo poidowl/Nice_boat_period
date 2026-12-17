@@ -200,6 +200,18 @@ def debayashi_on(work: Path | str | None = None) -> bool:
     return True
 
 
+def visual_sync_on(work: Path | str | None = None) -> bool:
+    """成果コンテンツの 4〜6秒クライマックス (`STAGE.pulse`) と漫才山場カメラ (`wide` 溜め → `close` ハリセン衝撃波)・間を噛み合わせる視覚×漫才シンクロが有効か。"""
+    if not repo_dig_on(work):
+        return False
+    env = os.environ.get("MANZAI_VISUAL_SYNC", "1").strip().lower()
+    if env in ("0", "off", "false", "no"):
+        return False
+    if work is not None and (Path(work) / "manzai_visual_sync.off").exists():
+        return False
+    return True
+
+
 def is_prompt_hygiene_clean(text: str) -> bool:
     """プロンプト注入検査 (`cm._ALL_BAN`)・BEEP語・実在漫才師名に一切抵触しないか検証する。"""
     if not text:
@@ -3295,7 +3307,13 @@ class RepoExcavator:
             self._round_feint_last_turn = dig.feint_turn_idx
         return exp_id
 
-    def _actuate_entertainer_stage(self, dig: TurnDigPlan, *, mark_round_ent: bool = True) -> str:
+    def _actuate_entertainer_stage(
+        self,
+        dig: TurnDigPlan,
+        *,
+        mark_round_ent: bool = True,
+        track_turn_release: bool = False,
+    ) -> str:
         if not (dig.ent_theme or dig.ent_prop or dig.ent_blocking) or not entertainer_on(self.work):
             return ""
         exp_id, origin = apply_entertainer_stage_cue(
@@ -3315,6 +3333,8 @@ class RepoExcavator:
             if mark_round_ent:
                 self._round_ent_aired = True
                 self._round_ent_last_turn = dig.ent_turn_idx
+            elif track_turn_release:
+                self._round_ent_last_turn = dig.ent_turn_idx
         return exp_id
 
     def _record_final_exit_and_curtain(self, dig: TurnDigPlan) -> str:
@@ -3324,6 +3344,13 @@ class RepoExcavator:
         self._exit_count += 1
         self._prev_round_did_revolving_gag = bool(self._round_revolving_aired)
         if not debayashi_on(self.work) or dig.feint_blocking:
+            if (
+                not debayashi_on(self.work)
+                and not dig.feint_blocking
+                and not (dig.ent_theme or dig.ent_prop or dig.ent_blocking)
+                and (self._stage_feint_active or self._stage_ent_active)
+            ):
+                self._release_feint_if_active()
             return ""
         exp_id, origin = apply_entertainer_stage_cue(
             self.work,
@@ -3391,7 +3418,8 @@ class RepoExcavator:
             self._last_aired_sfx = dig.sfx_cue or "none"
 
         is_debayashi_walkon = dig.kind in ("entertainer_debayashi_walkon", "entertainer_revolving_door_return")
-        is_bookend_stage_cue = is_debayashi_walkon or dig.kind == "entertainer_wing_exit_setup"
+        is_visual_sync_cue = dig.kind in ("visual_pulse_sync_charge", "visual_pulse_sync_impact")
+        is_bookend_stage_cue = is_debayashi_walkon or dig.kind == "entertainer_wing_exit_setup" or is_visual_sync_cue
         if dig.kind == "entertainer_revolving_door_return":
             if not self._round_revolving_aired:
                 self._quick_change_seq += 1
@@ -3405,7 +3433,7 @@ class RepoExcavator:
                 "kind": dig.kind,
             }
 
-        # A) 構図予想屋への立ち位置フェイント発動 or 総合舞台/出囃子ステージ反映
+        # A) 構図予想屋への立ち位置フェイント発動 or 総合舞台/出囃子/視覚パルス同期ステージ反映
         if dig.feint_blocking and yosou_feint_on(self.work):
             exp_id = self._actuate_feint_blocking(dig)
             if exp_id:
@@ -3416,7 +3444,11 @@ class RepoExcavator:
                     "exp_id": exp_id,
                 }
         elif (dig.ent_theme or dig.ent_prop or dig.ent_blocking) and entertainer_on(self.work):
-            exp_id = self._actuate_entertainer_stage(dig, mark_round_ent=not is_bookend_stage_cue)
+            exp_id = self._actuate_entertainer_stage(
+                dig,
+                mark_round_ent=not is_bookend_stage_cue,
+                track_turn_release=is_visual_sync_cue,
+            )
             if dig.ent_event_key and dig.ent_event_key not in self._consumed_ent_keys:
                 self._consumed_ent_keys.append(dig.ent_event_key)
             if exp_id:
@@ -3697,7 +3729,8 @@ class RepoExcavator:
             plan = TurnDigPlan(**{**plan.__dict__, "is_final_ochi_turn": True})
         self._pending_turn_plan = plan
         if not repo_sfx_on(self.work):
-            is_bookend = plan.kind in (
+            is_vis_sync = plan.kind in ("visual_pulse_sync_charge", "visual_pulse_sync_impact")
+            is_bookend = is_vis_sync or plan.kind in (
                 "entertainer_debayashi_walkon",
                 "entertainer_revolving_door_return",
                 "entertainer_wing_exit_setup",
@@ -3707,7 +3740,11 @@ class RepoExcavator:
             elif plan.feint_blocking and yosou_feint_on(self.work):
                 self._actuate_feint_blocking(plan)
             elif (plan.ent_theme or plan.ent_prop or plan.ent_blocking) and entertainer_on(self.work):
-                self._actuate_entertainer_stage(plan, mark_round_ent=not is_bookend)
+                self._actuate_entertainer_stage(
+                    plan,
+                    mark_round_ent=not is_bookend,
+                    track_turn_release=is_vis_sync,
+                )
             elif (
                 (self._stage_feint_active or self._stage_ent_active)
                 and not plan.feint_blocking
@@ -3733,6 +3770,10 @@ class RepoExcavator:
         stage: str = "",
         gap_ms: int = -45,
         firepower_tier: int = 2,
+        pulse_sync_active: bool = False,
+        pulse_zone_ja: str = "",
+        pulse_period_s: float = 0.0,
+        pulse_spam: bool = False,
     ) -> TurnDigPlan | None:
         """このターンに注入する自己発掘フック・空耳天丼・予想屋裏かき・三者字幕・総合舞台＆出囃子退場演出・効果音＆感情を決定する。"""
         if not repo_dig_on(self.work):
@@ -4358,6 +4399,57 @@ class RepoExcavator:
                 if not self._soramimi_planted_on_air:
                     must_ja = sora_w
 
+        ent_thm = ""
+        ent_blk = ""
+        ent_cue = ""
+        ent_rno = 0
+        ent_tidx = 0
+        if (
+            stage == "yamaba_ma"
+            and pulse_sync_active
+            and not pulse_spam
+            and visual_sync_on(self.work)
+            and entertainer_on(self.work)
+            and not self._stage_feint_active
+            and not is_final_ochi
+        ):
+            p_sec = pulse_period_s if pulse_period_s > 0.0 else 5.0
+            z_ja = pulse_zone_ja or "画面ど真ん中"
+            ent_rno = int(round_no)
+            ent_tidx = idx
+            if is_boke:
+                kind = "visual_pulse_sync_charge"
+                ent_thm = "cyber"
+                ent_blk = "wide"
+                ent_cue = "視覚溜め同期"
+                if repo_sfx_on(self.work):
+                    emotion, sfx_cue = "deadpan", "cricket"
+                sync_en = (
+                    f" [STAGE CAMERA SYNC: WIDE CHARGE-UP] Camera pulls out wide on the ~{p_sec:.1f}s canvas cycle — "
+                    "point straight at the periodic flash and claim deadpan that the artwork itself is applauding your genius!"
+                )
+                en_note = (en_note + sync_en).strip()
+                vision_note = (
+                    f"{vision_note} | Visual-Manzai Sync: ~{p_sec:.1f}s pulse charging at {z_ja}".strip(" |")
+                )
+                auto_suffix = f"{auto_suffix}（視覚溜め同期：{z_ja}の約{p_sec:.1f}秒衝撃波を自分の手柄にこじつけろ）"
+            else:
+                kind = "visual_pulse_sync_impact"
+                ent_thm = "ninkyo"
+                ent_blk = "close"
+                ent_cue = "衝撃波ツッコミ同期"
+                if repo_sfx_on(self.work):
+                    emotion, sfx_cue = "tsukkomi", "slap"
+                sync_en = (
+                    f" [STAGE CAMERA SYNC: CLOSE-UP SHOCKWAVE SLAP] Camera punches in close right as the ~{p_sec:.1f}s burst fires — "
+                    "slam your harisen retort directly onto that flash as a blown-out street-stall contraption!"
+                )
+                en_note = (en_note + sync_en).strip()
+                vision_note = (
+                    f"{vision_note} | Visual-Manzai Sync: close-up harisen locked onto ~{p_sec:.1f}s shockwave at {z_ja}".strip(" |")
+                )
+                auto_suffix = f"{auto_suffix}（衝撃波ツッコミ同期：{z_ja}の爆発と同時にハリセン一閃で叩き斬れ）"
+
         plan = TurnDigPlan(
             kind=kind,
             en_note=en_note,
@@ -4372,6 +4464,11 @@ class RepoExcavator:
             must_contain_ja=must_ja,
             is_soramimi_callback=False,
             soramimi_key=sora_key,
+            ent_theme=ent_thm,
+            ent_blocking=ent_blk,
+            ent_cue_ja=ent_cue,
+            ent_round_no=ent_rno,
+            ent_turn_idx=ent_tidx,
             is_final_ochi_turn=is_final_ochi,
         )
         return self._store_turn_plan(plan, is_final_ochi=is_final_ochi)

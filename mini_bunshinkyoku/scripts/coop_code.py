@@ -392,6 +392,69 @@ TEXT_MASK_JS = "(function () {\n  function maskTxt(t) { return String(t).replace
 IX_GUARD = ('const __ix = function (k) { if (typeof k === "number" && Number.isInteger(k)) { return k; } '
             'throw new TypeError("index must be an integer"); };\n')
 
+STAGE_PULSE_SYNC_JS = (
+    "if (typeof STAGE === 'object' && STAGE && typeof STAGE.pulse === 'function' && "
+    "typeof STAGE.telemetry === 'function' && !STAGE.__pulseWrapped) {\n"
+    "  STAGE = (function (__st) {\n"
+    "    var __ut = {}, __pt = {}, __lastMs = 0, __emaMs = 0, __cnt = 0, __spam = 0;\n"
+    "    function __flush() {\n"
+    "      var m = {}, k;\n"
+    "      for (k in __ut) { if (Object.prototype.hasOwnProperty.call(__ut, k)) m[k] = __ut[k]; }\n"
+    "      for (k in __pt) { if (Object.prototype.hasOwnProperty.call(__pt, k)) m[k] = __pt[k]; }\n"
+    "      __st.telemetry(m);\n"
+    "    }\n"
+    "    var __prx = { __pulseWrapped: true };\n"
+    "    var __ks = ['W', 'H', 'canvas2d', 'clear', 'fade', 'glow', 'hex', 'rgba', 'shader', 'uniforms'];\n"
+    "    for (var __i = 0; __i < __ks.length; __i++) {\n"
+    "      (function (nm) {\n"
+    "        var v = __st[nm];\n"
+    "        __prx[nm] = (typeof v === 'function') ? function () { return v.apply(__st, arguments); } : v;\n"
+    "      })(__ks[__i]);\n"
+    "    }\n"
+    "    __prx.telemetry = function (o) {\n"
+    "      if (o && typeof o === 'object') {\n"
+    "        __ut = {};\n"
+    "        var n = 0, k;\n"
+    "        for (k in o) {\n"
+    "          if (!Object.prototype.hasOwnProperty.call(o, k) || k.indexOf('__pulse_') === 0) continue;\n"
+    "          __ut[k] = o[k];\n"
+    "          if (++n >= 16) break;\n"
+    "        }\n"
+    "      }\n"
+    "      __flush();\n"
+    "    };\n"
+    "    __prx.pulse = function (x, y, pw) {\n"
+    "      var now = Date.now();\n"
+    "      if (__lastMs > 0) {\n"
+    "        var dt = now - __lastMs;\n"
+    "        if (dt < 400) { __spam += 1; }\n"
+    "        else if (dt >= 1200 && dt <= 12000) {\n"
+    "          __emaMs = __emaMs > 0 ? Math.round(__emaMs * 0.6 + dt * 0.4) : dt;\n"
+    "          if (__spam > 0) __spam -= 1;\n"
+    "        }\n"
+    "      }\n"
+    "      __lastMs = now;\n"
+    "      __cnt += 1;\n"
+    "      var px = (typeof x === 'number' && isFinite(x)) ? Math.round(x) : 195;\n"
+    "      var py = (typeof y === 'number' && isFinite(y)) ? Math.round(y) : 169;\n"
+    "      var pp = (typeof pw === 'number' && isFinite(pw)) ? Math.round(Math.max(0.05, Math.min(4.0, pw)) * 100) / 100 : 1.0;\n"
+    "      __pt = {\n"
+    "        __pulse_ts_ms: now,\n"
+    "        __pulse_period_ms: __emaMs,\n"
+    "        __pulse_cnt: __cnt,\n"
+    "        __pulse_x: px,\n"
+    "        __pulse_y: py,\n"
+    "        __pulse_pow: pp,\n"
+    "        __pulse_spam: __spam >= 6\n"
+    "      };\n"
+    "      __flush();\n"
+    "      return __st.pulse(x, y, pw);\n"
+    "    };\n"
+    "    return __prx;\n"
+    "  })(STAGE);\n"
+    "}\n"
+)
+
 
 def guard_index(body: str, guards: list[tuple[int, int]]) -> str:
     """a[式] → a[__ix(式)]。式の値が整数でなければページで例外（→ そのモジュールは捨てて前の版へ）。
@@ -477,7 +540,7 @@ def wrap(body: str, names: list[str], toks: list | None = None) -> str:
     skip = hoisted_decls(toks if toks is not None else tokenize(body))
     pinned = [n for n in names if n not in skip]
     decl = ("let " + ", ".join(pinned) + ";\n") if pinned else ""
-    return '"use strict";\n' + TEXT_MASK_JS + IX_GUARD + decl + "{\n" + body + "\n}\n"
+    return '"use strict";\n' + TEXT_MASK_JS + IX_GUARD + decl + STAGE_PULSE_SYNC_JS + "{\n" + body + "\n}\n"
 
 
 _LEAKED_PROTO = re.compile(

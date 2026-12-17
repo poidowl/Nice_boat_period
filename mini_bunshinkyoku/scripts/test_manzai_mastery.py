@@ -351,6 +351,100 @@ class ManzaiMasteryUnitTest(unittest.TestCase):
                 JA_POOL["PC"] = list(ROBO_LINES)
                 JA_POOL["Mac"] = list(MARU_LINES)
 
+    def test_visual_pulse_sync_analysis_phase_lock_and_comedy_gags(self):
+        import manzai_repo_dig as rd
+
+        now_ms = 1_797_500_010_000
+        js_code = (
+            "return function update(t, dt) {\n"
+            "  const cyc = (t % 4.8) / 4.8;\n"
+            "  if (cyc > 0.96) { STATE.events.push('boom'); STAGE.pulse(480, 120, 1.35); }\n"
+            "};"
+        )
+        # 1) Static fallback analysis (no live pulse_sync.json yet)
+        ps_static = mm.analyze_visual_pulse_sync(None, js_code, now_ms=now_ms)
+        self.assertTrue(ps_static.active)
+        self.assertFalse(ps_static.live_fresh)
+        self.assertEqual(ps_static.source, "static")
+        self.assertEqual(ps_static.period_ms, 4800)
+        self.assertEqual(ps_static.zone_ja, "画面右寄り上部")
+
+        # 2) Live pulse_sync.json fusion + phase-locked yamaba_ma Boke & Tsukkomi gaps
+        with tempfile.TemporaryDirectory() as td:
+            w = Path(td)
+            bdir = w / "browser_src"
+            bdir.mkdir(parents=True)
+            t0_pulse = now_ms - 1200  # Next 5000ms pulse at t0_pulse + 5000 = now_ms + 3800
+            (bdir / "pulse_sync.json").write_text(
+                json.dumps({
+                    "count": 7,
+                    "last_ts_ms": t0_pulse,
+                    "period_ms": 5000,
+                    "x": 312,
+                    "y": 250,
+                    "power": 1.25,
+                    "spam": False,
+                    "ts": now_ms // 1000,
+                    "updated_ms": now_ms - 200,
+                }),
+                encoding="utf-8",
+            )
+            ps_live = mm.analyze_visual_pulse_sync(w, js_code, now_ms=now_ms)
+            self.assertTrue(ps_live.active)
+            self.assertTrue(ps_live.live_fresh)
+            self.assertEqual(ps_live.source, "live+static")
+            self.assertEqual(ps_live.period_ms, 5000)
+            self.assertEqual(ps_live.zone_ja, "画面ど真ん中")
+
+            # Boke deadpan line: align end of utterance + 90ms lead directly to t0_pulse + 5000
+            boke_line = "……ほら見ぃ、画面までワシの職人芸に拍手しとる証拠や。"
+            boke_dur = mm.estimate_utterance_air_ms(boke_line, tendon_rate=0.96)
+            prev_end_boke = (t0_pulse + 5000) - 90 - boke_dur - 740
+            locked_boke_gap = mm.align_gap_to_visual_pulse(
+                speaker="Mac",
+                role="drawer",
+                stage="yamaba_ma",
+                ja_text=boke_line,
+                refined_gap_ms=480,
+                tendon_rate=0.96,
+                pulse_sync=ps_live,
+                prev_air_end_ms=prev_end_boke,
+            )
+            self.assertEqual(locked_boke_gap, 740)
+            self.assertEqual(prev_end_boke + locked_boke_gap + boke_dur + 90, t0_pulse + 5000)
+
+            # Tsukkomi shockwave counter-slap: align prev_end + gap + 120ms slap directly onto t0_pulse + 5000!
+            prev_end_tsk = (t0_pulse + 5000) + 65  # Boke ended 65ms after pulse -> gap = -185ms puts +120ms slap right on pulse!
+            locked_tsk_gap = mm.align_gap_to_visual_pulse(
+                speaker="PC",
+                role="watcher",
+                stage="yamaba_ma",
+                ja_text="拍手ちゃうわ、カラクリ屋台の底が抜けとるだけやないかい！",
+                refined_gap_ms=-145,
+                tendon_rate=1.20,
+                pulse_sync=ps_live,
+                prev_air_end_ms=prev_end_tsk,
+            )
+            self.assertEqual(locked_tsk_gap, -185)
+            self.assertEqual(prev_end_tsk + locked_tsk_gap + 120, t0_pulse + 5000)
+
+            # Verify all 3 comedy routines pass strict prompt hygiene (zero cm._ALL_BAN substrings!)
+            bp_boke = mm.plan_beat(4, 8, "drawer", speaker_key="maru3", pulse_sync=ps_live)
+            bp_tsk = mm.plan_beat(5, 8, "watcher", speaker_key="robo", pulse_sync=ps_live)
+            ps_spam = mm.VisualPulseSync(**{**ps_live.__dict__, "spam": True})
+            bp_spam_mid = mm.plan_beat(3, 8, "watcher", speaker_key="robo", nori_already_used=True, pulse_sync=ps_spam)
+            bp_spam_yamaba = mm.plan_beat(5, 8, "watcher", speaker_key="robo", pulse_sync=ps_spam)
+
+            self.assertIn("VISUAL-MANZAI CLIMAX SYNC", bp_boke.en_director_note)
+            self.assertIn("拍手しとる証拠や", bp_boke.ja_translator_note)
+            self.assertIn("SHOCKWAVE COUNTER-SLAP SYNC", bp_tsk.en_director_note)
+            self.assertIn("カラクリ屋台の底が抜けて", bp_tsk.ja_translator_note)
+            self.assertIn("PULSE-SPASM ROAST", bp_spam_mid.en_director_note)
+            self.assertIn("PULSE-SPASM ROAST", bp_spam_yamaba.en_director_note)
+            for bp in (bp_boke, bp_tsk, bp_spam_mid, bp_spam_yamaba):
+                for txt in (bp.en_director_note, bp.ja_translator_note, bp.autonomy_beat_note_ja):
+                    self.assertTrue(rd.is_prompt_hygiene_clean(txt), txt)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -326,8 +326,34 @@ MODULE_TRIAL = "coop_module.trial"
 MODULE_BAD = "coop_module.bad"
 MODULE_STATUS = "module_status.json"
 ARENA_STATS = "arena_stats.json"
+PULSE_SYNC = "pulse_sync.json"
 MODULE_HANG_S = 2.5     # no frame for this long while a new module is on trial = hang -> rebuild Chrome
 MODULE_TRIAL_S = 3.0    # frames kept coming this long after a new module = it is good
+
+_PULSE_KEY_MAP = {
+    "__pulse_cnt": "count",
+    "__pulse_count": "count",
+    "__pulse_ts_ms": "last_ts_ms",
+    "__pulse_period_ms": "period_ms",
+    "__pulse_x": "x",
+    "__pulse_y": "y",
+    "__pulse_pow": "power",
+    "__pulse_pw": "power",
+    "__pulse_spam": "spam",
+}
+
+
+def split_pulse_telemetry(telem: dict) -> tuple[dict, dict]:
+    """Separate `__pulse_*` STAGE.pulse sync keys from user/arena `STAGE.telemetry` keys."""
+    clean: dict[str, Any] = {}
+    pulse: dict[str, Any] = {}
+    for k, v in (telem or {}).items():
+        mapped = _PULSE_KEY_MAP.get(k)
+        if mapped is not None:
+            pulse[mapped] = v
+        else:
+            clean[k] = v
+    return clean, pulse
 
 
 def write_text_atomic(path: Path, text: str) -> None:
@@ -384,6 +410,19 @@ def write_arena_stats(browser_dir: Path, stats: dict) -> None:
         payload = dict(stats)
         payload["ts"] = int(time.time())
         write_text_atomic(browser_dir / ARENA_STATS, json.dumps(payload, ensure_ascii=True, separators=(",", ":")))
+    except OSError:
+        pass
+
+
+def write_pulse_sync(browser_dir: Path, pulse: dict, sig: str = "") -> None:
+    try:
+        payload = dict(pulse)
+        if sig:
+            payload["sig"] = str(sig)[:40]
+        now_s = time.time()
+        payload["ts"] = int(now_s)
+        payload["updated_ms"] = int(now_s * 1000)
+        write_text_atomic(browser_dir / PULSE_SYNC, json.dumps(payload, ensure_ascii=True, separators=(",", ":")))
     except OSError:
         pass
 
@@ -1420,7 +1459,8 @@ def run_helper(args: argparse.Namespace) -> int:
         last_status_poll = 0.0
         last_status: dict[str, Any] | None = None
         last_status_t = 0.0
-        last_telemetry: dict[str, Any] | None = None
+        last_arena_telem: dict[str, Any] | None = None
+        last_pulse_telem: dict[str, Any] | None = None
 
         while not stop_event.is_set():
             if cproc.poll() is not None:
@@ -1532,7 +1572,8 @@ def run_helper(args: argparse.Namespace) -> int:
                     except OSError:
                         pass
                     trial.clear()
-            if now_mono - last_status_poll >= 1.0:
+            poll_iv = 0.5 if module_active[0] else 1.0
+            if now_mono - last_status_poll >= poll_iv:
                 last_status_poll = now_mono
                 try:
                     res = cdp.call("Runtime.evaluate",
@@ -1551,9 +1592,15 @@ def run_helper(args: argparse.Namespace) -> int:
                         if val.get("error"):
                             st["error"] = str(val.get("error"))
                         write_module_status(browser_dir, st)
-                    if isinstance(telem, dict) and telem and telem != last_telemetry:
-                        last_telemetry = telem
-                        write_arena_stats(browser_dir, telem)
+                    if isinstance(telem, dict) and telem:
+                        clean_telem, pulse_telem = split_pulse_telemetry(telem)
+                        if clean_telem and clean_telem != last_arena_telem:
+                            last_arena_telem = clean_telem
+                            write_arena_stats(browser_dir, clean_telem)
+                        if pulse_telem and pulse_telem != last_pulse_telem:
+                            last_pulse_telem = pulse_telem
+                            cur_sig = str((val or last_status or {}).get("sig") or "")
+                            write_pulse_sync(browser_dir, pulse_telem, sig=cur_sig)
                 except TimeoutError:
                     if trial:
                         mark_bad(browser_dir, trial["sig"])

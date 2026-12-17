@@ -844,6 +844,7 @@ def live_studio_digest(work) -> dict:
     arena_spec_summary = ca.summarize_spec_one_line(p.get("arena_spec") or p.get("prev_arena_spec") or "") if is_arena else ""
     arena_score = ca.format_arena_stats_for_banter(arena_stats) if is_arena else ""
     arena_belts = ca.format_hall_of_fame_banner(work) if is_arena else ""
+    pulse_sync = mm.analyze_visual_pulse_sync(work, code) if mm.mastery_on(work) else None
     return {
         "phase": phase,
         "theme": theme,
@@ -867,6 +868,7 @@ def live_studio_digest(work) -> dict:
         "arena_spec_summary": arena_spec_summary,
         "arena_score": arena_score,
         "arena_belts": arena_belts,
+        "pulse_sync": pulse_sync.to_dict() if pulse_sync is not None else {},
     }
 
 
@@ -926,6 +928,26 @@ def live_studio_sync_en(work, *, quark_insight: str = "") -> str:
         )
         if stakes_en.strip():
             lines.append("- Live Show Stakes:" + stakes_en)
+    ps_info = d.get("pulse_sync") or {}
+    if isinstance(ps_info, dict) and ps_info.get("active"):
+        p_sec = round(float(ps_info.get("period_ms") or 5000) / 1000.0, 1)
+        z_en = str(ps_info.get("zone_en") or "dead-center on canvas")
+        if ps_info.get("spam"):
+            lines.append(
+                f"- Visual Climax Rhythm: RAPID-FIRE PULSE SPASM detected at {z_en} "
+                "(roast the twitchy rhythm and space pulses out to one bold 4-6s climax impact!)"
+            )
+        elif ps_info.get("live_fresh"):
+            cnt = int(ps_info.get("pulse_count") or 0)
+            lines.append(
+                f"- Visual Climax Rhythm: Live ~{p_sec:.1f}s shockwave pulse firing at {z_en} "
+                f"(pulse #{cnt} on air — time your climax deadpan boast & tsukkomi slap right on the visual burst!)"
+            )
+        else:
+            lines.append(
+                f"- Visual Climax Rhythm: Periodic ~{p_sec:.1f}s climax cycle wired at {z_en} "
+                "(sync your climax boast & tsukkomi cut-in with the canvas eruption!)"
+            )
     if d.get("full_code") and mm.mastery_on(work):
         anchors = mm.extract_code_anchors(d["full_code"], max_items=5)
         if anchors:

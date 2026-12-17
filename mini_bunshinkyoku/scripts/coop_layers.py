@@ -231,7 +231,7 @@ def layer_coder_system(me: str, partner: str, layer: dict[str, str]) -> str:
             "- DO NOT call `STAGE.canvas2d()`, DO NOT call `STAGE.shader()`, DO NOT declare top-level `const st`, `const ctx`, `const W`, `const H`, or `const STATE`, and DO NOT write `return function update` — the host bundler already provides those and calls `layer_"
             + nm
             + "(ctx, STATE, t, dt, STAGE)` every frame on a 390x338 canvas (`STAGE.W=390`, `STAGE.H=338`)!\n"
-            "- 3-SECOND COLD-VIEWER COMPOSITION: Frame an unmistakable, oversized HERO focal subject filling 35-60% of the 390x338 canvas with 3 clear depth planes (grounded stage/backdrop, rich hero structure/materials, dynamic foreground motion) and a visible 4-6s periodic action/climax cycle — NEVER tiny scattered dots on an empty dark background!\n"
+            "- 3-SECOND COLD-VIEWER COMPOSITION & PULSE SYNC: Frame an unmistakable, oversized HERO focal subject filling 35-60% of the 390x338 canvas with 3 clear depth planes (grounded stage/backdrop, rich hero structure/materials, dynamic foreground motion) and a visible 4-6s periodic action/climax cycle — edge-trigger `STAGE.pulse(x, y, power)` ONCE per 4-6s climax impact (never every frame!) so the live manzai duo's Tsukkomi slap locks onto your shockwave!\n"
             "- STRICT <4ms FRAME BUDGET (ZERO `update_slow` DROPS): NEVER loop over `390*338` pixels or large 2D grids every frame! Cache detailed static textures/grain/surfaces ONCE onto an offscreen canvas (`const bg = document.createElement('canvas'); bg.width = 390; bg.height = 338; ... STATE."
             + nm
             + ".bg = bg;`) and draw it in <0.5ms with `ctx.drawImage(STATE."
@@ -354,10 +354,12 @@ def starter_code_for_layer(
         f"// Layer: {name} ({role}) | Subject: {clean_subj}\n"
         f"function layer_{name}(ctx, STATE, t, dt, STAGE) {{\n"
         f"  const W = STAGE.W, H = STAGE.H, cyc = (t % 4.5) / 4.5;\n"
-        f"  if (!STATE.{name}) STATE.{name} = {{ phase: 0 }};\n"
+        f"  if (!STATE.{name}) STATE.{name} = {{ phase: 0, lastPop: -1 }};\n"
         f"  STATE.{name}.phase += dt;\n"
         f"  const hop = cyc > 0.68 ? Math.sin(((cyc - 0.68) / 0.32) * Math.PI) : 0;\n"
         f"  const cx = W * 0.5 + Math.sin(t * 1.4) * 28, hy = 236 - hop * 54, sq = 1 + (0.2 - hop * 0.3) * Math.sin(t * 3.2);\n"
+        f"  const popIdx = Math.floor(t / 4.5);\n"
+        f"  if (cyc > 0.68 && STATE.{name}.lastPop !== popIdx) {{ STATE.{name}.lastPop = popIdx; if (STAGE.pulse) STAGE.pulse(cx, 242, 1.08); }}\n"
         f"  ctx.fillStyle = STAGE.hex({sky_c}); ctx.fillRect(0, 0, W, 242);\n"
         f"  ctx.fillStyle = STAGE.hex({flr_c}); ctx.fillRect(0, 242, W, H - 242);\n"
         f"  ctx.fillStyle = STAGE.rgba(0x050811, 0.42); ctx.beginPath(); ctx.ellipse(cx, 248, 72 * sq, 14, 0, 0, Math.PI * 2); ctx.fill();\n"

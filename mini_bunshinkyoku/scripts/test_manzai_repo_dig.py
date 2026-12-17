@@ -1539,6 +1539,108 @@ class RepoDigTests(unittest.TestCase):
                 st_t9 = json.loads((w / "stage.json").read_text(encoding="utf-8"))
                 self.assertEqual((st_t9["theme"], st_t9["prop"], st_t9["blocking"]), ("breeze", "", "wide"))
 
+    def test_visual_pulse_sync_yamaba_camera_choreography_and_e2e_spool_lock(self):
+        import manzai_coop as cp
+
+        now_ms = int(time.time() * 1000)
+        with tempfile.TemporaryDirectory() as d:
+            w = Path(d)
+            _seed_backstage_strata(w)
+            (w / "mimi_kansa.jsonl").write_text("", encoding="utf-8")
+            (w / "yosou_kouzu.jsonl").write_text("", encoding="utf-8")
+            (w / "manzai_debayashi.off").write_text("", encoding="utf-8")
+            (w / "stage.json").write_text(
+                json.dumps({
+                    "schema_version": 1,
+                    "exp_id": "exp_r91_sc_000910",
+                    "stance": "hold",
+                    "ts": int(time.time()),
+                    "ttl_sec": 2400,
+                    "theme": "kotatsu",
+                    "blocking": "std",
+                    "mood": "calm",
+                    "prop": "tea",
+                }, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            cp.save_state(w, {
+                "v": 3,
+                "phase": "build",
+                "piece": {
+                    "theme": "Festival Firework Clockwork",
+                    "title_ja": "祭りのカラクリ花火屋台",
+                    "goal": "A 5s mechanical lantern stall that erupts with a shockwave flash.",
+                    "turn": 4,
+                    "max_turns": 16,
+                    "lines": 120,
+                    "code": (
+                        "return function update(t, dt) {\n"
+                        "  if ((t % 5.0) < 0.02) STAGE.pulse(312, 250, 1.4);\n"
+                        "};"
+                    ),
+                },
+            })
+            bdir = w / "browser_src"
+            bdir.mkdir(parents=True)
+            t0_pulse = now_ms - 1000
+            (bdir / "pulse_sync.json").write_text(
+                json.dumps({
+                    "count": 4,
+                    "last_ts_ms": t0_pulse,
+                    "period_ms": 5000,
+                    "x": 312,
+                    "y": 250,
+                    "power": 1.4,
+                    "spam": False,
+                    "ts": now_ms // 1000,
+                    "updated_ms": now_ms - 100,
+                }),
+                encoding="utf-8",
+            )
+            sync_block = cp.live_studio_sync_en(w)
+            self.assertIn("Visual Climax Rhythm: Live ~5.0s shockwave pulse", sync_block)
+            self.assertTrue(rd.is_prompt_hygiene_clean(sync_block), sync_block)
+
+            a = L.build_args(["--work", d, "--no-mc", "--no-detect-model", "--beep-rate", "0", "--ahead", "60"])
+            L.apply_cast(a)
+            b_robo = FakeBrain("robo", "PC")
+            b_maru = FakeBrain("maru3", "Mac")
+            show = L.Show(a, brains={"robo": b_robo, "maru3": b_maru})
+            show.round = 1
+            show._begin_round_beats(10)
+
+            # Turn 6 (yamaba_ma Boke in 10-turn round): camera pulls wide (`cyber` / `wide`) with `deadpan` + `cricket`
+            show._activate_turn_beat(6, "maru3", "drawer", "カラクリ花火")
+            self.assertEqual(show._active_dig.kind, "visual_pulse_sync_charge")
+            self.assertTrue(rd.is_prompt_hygiene_clean(show._active_dig.en_note))
+            self.assertTrue(show.air_llm("maru3", "drawer", "カラクリ花火"))
+            st_t6 = json.loads((w / "stage.json").read_text(encoding="utf-8"))
+            self.assertEqual((st_t6["theme"], st_t6["blocking"]), ("cyber", "wide"))
+            sp_t6 = json.loads(sorted((w / "manzai_spool").glob("*.json"))[-1].read_text(encoding="utf-8"))
+            self.assertEqual((sp_t6.get("emotion"), sp_t6.get("sfx_cue")), ("deadpan", "cricket"))
+            self.assertGreaterEqual(sp_t6.get("gap_ms", 0), 420)
+
+            # Turn 7 (yamaba_ma Tsukkomi in 10-turn round): camera punches close (`ninkyo` / `close`) with `tsukkomi` + `slap`
+            show._activate_turn_beat(7, "robo", "watcher", "カラクリ花火")
+            self.assertEqual(show._active_dig.kind, "visual_pulse_sync_impact")
+            self.assertTrue(rd.is_prompt_hygiene_clean(show._active_dig.en_note))
+            self.assertTrue(show.air_llm("robo", "watcher", "カラクリ花火"))
+            st_t7 = json.loads((w / "stage.json").read_text(encoding="utf-8"))
+            self.assertEqual((st_t7["theme"], st_t7["blocking"]), ("ninkyo", "close"))
+            sp_t7 = json.loads(sorted((w / "manzai_spool").glob("*.json"))[-1].read_text(encoding="utf-8"))
+            self.assertEqual((sp_t7.get("emotion"), sp_t7.get("sfx_cue")), ("tsukkomi", "slap"))
+            self.assertLessEqual(sp_t7.get("gap_ms", 0), -145)
+
+            # Turn 9 (2 turns after Turn 7, debayashi.off): stage.json auto-restores original kotatsu/std!
+            show._activate_turn_beat(9, "robo", "watcher", "カラクリ花火")
+            self.assertTrue(show.air_llm("robo", "watcher", "カラクリ花火"))
+            st_t9 = json.loads((w / "stage.json").read_text(encoding="utf-8"))
+            self.assertEqual((st_t9["exp_id"], st_t9["theme"], st_t9["blocking"]), ("exp_r91_sc_000910", "kotatsu", "std"))
+
+            # Kill-switch check: manzai_visual_sync.off disables visual camera sync cleanly in 0s
+            (w / "manzai_visual_sync.off").write_text("", encoding="utf-8")
+            self.assertFalse(rd.visual_sync_on(w))
+
 
 if __name__ == "__main__":
     unittest.main()

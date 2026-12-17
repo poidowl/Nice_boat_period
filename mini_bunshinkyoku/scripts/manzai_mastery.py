@@ -308,6 +308,196 @@ def build_live_appeal_stakes(
     )
 
 
+@dataclass(frozen=True)
+class VisualPulseSync:
+    """成果コンテンツ側の 4〜6秒周期クライマックス (`STAGE.pulse` / `STATE.events` / `t % P`) と
+    漫才の山場 (`yamaba_ma`)・ツッコミ間 (`gap_ms`) を噛み合わせる視覚×漫才シンクロ解析結果。"""
+    active: bool
+    live_fresh: bool
+    source: str                # "live", "live+static", "static", "none"
+    period_ms: int             # 推定クライマックス周期 (例: 4500..5200 ms)
+    last_pulse_ms: int         # 直近の STAGE.pulse 発火エポック時刻 (ms, 0=未観測)
+    pulse_count: int
+    pulse_x: float
+    pulse_y: float
+    pulse_power: float
+    zone_ja: str               # 例: "画面ど真ん中", "画面右寄り上部"
+    zone_en: str               # 例: "dead-center on canvas", "upper-right canvas"
+    has_pulse_call: bool
+    has_event_burst: bool
+    spam: bool
+
+    def to_dict(self) -> dict:
+        return {
+            "active": self.active,
+            "live_fresh": self.live_fresh,
+            "source": self.source,
+            "period_ms": self.period_ms,
+            "last_pulse_ms": self.last_pulse_ms,
+            "pulse_count": self.pulse_count,
+            "pulse_x": round(self.pulse_x, 1),
+            "pulse_y": round(self.pulse_y, 1),
+            "pulse_power": round(self.pulse_power, 2),
+            "zone_ja": self.zone_ja,
+            "zone_en": self.zone_en,
+            "has_pulse_call": self.has_pulse_call,
+            "has_event_burst": self.has_event_burst,
+            "spam": self.spam,
+        }
+
+
+_STATIC_MOD_PERIOD_RE = re.compile(
+    r"(?:\bt\b|elapsed|sec|time)\s*%\s*([0-9]+(?:\.[0-9]+)?)\b"
+    r"|Math\.floor\s*\(\s*(?:\bt\b|elapsed|sec|time)\s*/\s*([0-9]+(?:\.[0-9]+)?)\s*\)"
+)
+_STATIC_PULSE_CALL_RE = re.compile(
+    r"STAGE\s*\.\s*pulse\s*\(\s*([^,)]+)?(?:,\s*([^,)]+))?(?:,\s*([^)]+))?\)"
+)
+_STATIC_EVENT_BURST_RE = re.compile(
+    r"\b(?:STATE\.events|cameraShake|flash|burst|eruption|shockwave)\b", re.IGNORECASE
+)
+
+
+def _describe_canvas_zone(x: float, y: float) -> tuple[str, str]:
+    """624x500 キャンバス上の STAGE.pulse 座標を観客が一目で分かる位置表現へ変換する。"""
+    if x < 205.0:
+        hz_ja, hz_en = "左寄り", "left side"
+    elif x > 419.0:
+        hz_ja, hz_en = "右寄り", "right side"
+    else:
+        hz_ja, hz_en = "中央", "center"
+    if y < 165.0:
+        vt_ja, vt_en = "上部", "upper"
+    elif y > 340.0:
+        vt_ja, vt_en = "足元", "lower"
+    else:
+        vt_ja, vt_en = "ど真ん中", "middle"
+    if hz_ja == "中央" and vt_ja == "ど真ん中":
+        return "画面ど真ん中", "dead-center on canvas"
+    if vt_ja == "ど真ん中":
+        return f"画面{hz_ja}", f"{hz_en} of the canvas"
+    if hz_ja == "中央":
+        return f"画面{vt_ja}", f"{vt_en} canvas"
+    return f"画面{hz_ja}{vt_ja}", f"{vt_en}-{hz_en.split()[0]} canvas"
+
+
+def analyze_visual_pulse_sync(
+    work: Path | str | None = None,
+    code: str = "",
+    *,
+    now_ms: int | None = None,
+) -> VisualPulseSync:
+    """ライブ `<work>/browser_src/pulse_sync.json` と JS 静的周期 (`t % P`, `STAGE.pulse`) を統合解析する。"""
+    import json as _json
+    import time as _time
+
+    cur_ms = int(now_ms if now_ms is not None else (_time.time() * 1000))
+    src_code = code or ""
+    has_pulse_call = bool(_STATIC_PULSE_CALL_RE.search(src_code))
+    has_event_burst = bool(_STATIC_EVENT_BURST_RE.search(src_code))
+
+    static_periods_ms: list[int] = []
+    for m in _STATIC_MOD_PERIOD_RE.finditer(src_code):
+        raw = m.group(1) or m.group(2) or ""
+        try:
+            val_s = float(raw)
+        except ValueError:
+            continue
+        if 1.8 <= val_s <= 10.0:
+            static_periods_ms.append(int(round(val_s * 1000.0)))
+    climax_candidates = [p for p in static_periods_ms if 3200 <= p <= 7200]
+    static_period_ms = climax_candidates[0] if climax_candidates else (static_periods_ms[0] if static_periods_ms else 0)
+
+    st_x, st_y, st_pw = 312.0, 250.0, 1.0
+    pm = _STATIC_PULSE_CALL_RE.search(src_code)
+    if pm:
+        for idx_arg, default_v, lo_v, hi_v in (
+            (1, 312.0, 0.0, 624.0),
+            (2, 250.0, 0.0, 500.0),
+            (3, 1.0, 0.05, 4.0),
+        ):
+            tok = (pm.group(idx_arg) or "").strip()
+            try:
+                parsed = float(tok)
+                val_c = max(lo_v, min(hi_v, parsed))
+            except ValueError:
+                val_c = default_v
+            if idx_arg == 1:
+                st_x = val_c
+            elif idx_arg == 2:
+                st_y = val_c
+            else:
+                st_pw = val_c
+
+    live_fresh = False
+    live_count = 0
+    live_last_ms = 0
+    live_period_ms = 0
+    live_x, live_y, live_pw = st_x, st_y, st_pw
+    live_spam = False
+    if work is not None:
+        pfile = Path(work) / "browser_src" / "pulse_sync.json"
+        try:
+            if pfile.is_file():
+                data = _json.loads(pfile.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    upd_ms = int(data.get("updated_ms") or (int(data.get("ts") or 0) * 1000))
+                    last_ts = int(float(data.get("last_ts_ms") or 0))
+                    cnt = int(float(data.get("count") or 0))
+                    age_ms = cur_ms - max(upd_ms, last_ts)
+                    if cnt > 0 and 0 <= age_ms <= 30_000:
+                        live_fresh = True
+                        live_count = cnt
+                        live_last_ms = last_ts
+                        live_period_ms = int(round(float(data.get("period_ms") or 0)))
+                        live_x = max(0.0, min(624.0, float(data.get("x") if data.get("x") is not None else st_x)))
+                        live_y = max(0.0, min(500.0, float(data.get("y") if data.get("y") is not None else st_y)))
+                        live_pw = max(0.05, min(4.0, float(data.get("power") if data.get("power") is not None else st_pw)))
+                        live_spam = bool(data.get("spam"))
+        except (OSError, ValueError, TypeError):
+            pass
+
+    period_ms = 0
+    if live_fresh and 1500 <= live_period_ms <= 10_000:
+        period_ms = live_period_ms
+    elif static_period_ms > 0:
+        period_ms = static_period_ms
+    elif live_fresh or has_pulse_call:
+        period_ms = 5000
+
+    px = live_x if live_fresh else st_x
+    py = live_y if live_fresh else st_y
+    ppw = live_pw if live_fresh else st_pw
+    zone_ja, zone_en = _describe_canvas_zone(px, py)
+
+    has_static = bool(has_pulse_call or (static_period_ms > 0 and has_event_burst))
+    if live_fresh and has_static:
+        source = "live+static"
+    elif live_fresh:
+        source = "live"
+    elif has_static:
+        source = "static"
+    else:
+        source = "none"
+    active = bool(live_fresh or has_static)
+    return VisualPulseSync(
+        active=active,
+        live_fresh=live_fresh,
+        source=source,
+        period_ms=period_ms,
+        last_pulse_ms=live_last_ms if live_fresh else 0,
+        pulse_count=live_count,
+        pulse_x=px,
+        pulse_y=py,
+        pulse_power=ppw,
+        zone_ja=zone_ja,
+        zone_en=zone_en,
+        has_pulse_call=has_pulse_call,
+        has_event_burst=has_event_burst,
+        spam=live_spam,
+    )
+
+
 def plan_beat(
     turn_idx: int,
     total_turns: int,
@@ -327,9 +517,10 @@ def plan_beat(
     line_target: int = 0,
     piece_turn: int = 0,
     max_turns: int = 16,
+    pulse_sync: VisualPulseSync | None = None,
 ) -> BeatPlan:
     """ラウンド内の位置と役から、漫才の6真髄（立ち話3度ズレ・0.1秒先代弁・呼吸の音楽・相方愛・見立て芸・一見さん3秒訴求）
-    を反映した5段階ビート演出・全経路翻訳ノート・自律ディレクティブ・相槌・間・話速を決定する。"""
+    および成果コンテンツ 4〜6秒クライマックス (`STAGE.pulse`) との視覚×漫才シンクロ芸を決定する。"""
     tot = max(1, int(total_turns or 8))
     idx = max(0, min(int(turn_idx or 0), tot - 1))
     raw_role = (role or "boke").strip().lower()
@@ -472,40 +663,86 @@ def plan_beat(
             autonomy_beat_note_ja=f"（最終オチ回収：{hook_ja_ref}を回収し28字以内のキレ味鋭い大阪弁ツッコミと「もうええわ！」でスパッと締めろ）",
         )
 
-    # Stage 4: YAMABA_MA (Audience-imagination blank pause +460ms -> -145ms Tier 5 explosive coordinate reset)
+    ps_clean = pulse_sync if (pulse_sync is not None and pulse_sync.active and not pulse_sync.spam) else None
+    ps_spam = pulse_sync if (pulse_sync is not None and pulse_sync.active and pulse_sync.spam) else None
+    ps_period_s = round((pulse_sync.period_ms / 1000.0), 1) if (pulse_sync is not None and pulse_sync.period_ms > 0) else 5.0
+    ps_zone_ja = pulse_sync.zone_ja if pulse_sync is not None else "画面ど真ん中"
+    ps_zone_en = pulse_sync.zone_en if pulse_sync is not None else "dead-center on canvas"
+
+    # Stage 4: YAMABA_MA (Audience-imagination blank pause +460ms -> -145ms Tier 5 explosive coordinate reset + Visual Pulse Sync)
     is_yamaba = (tot >= 6 and idx in (tot - 4, tot - 3)) or (tot < 6 and idx == tot - 2)
     if is_yamaba:
         aiz = pick_aizuchi_cue(speaker_key, "yamaba_ma", is_boke)
         if is_boke:
+            boke_gap = 520 if (ps_clean is not None and ps_clean.period_ms >= 4000) else 460
+            vis_boke_en = (
+                f" [VISUAL-MANZAI CLIMAX SYNC]: The live canvas fires a {ps_period_s:.1f}s shockwave flash at {ps_zone_en} — "
+                "claim with deadpan pride that this periodic visual burst is the screen itself applauding your crooked masterpiece right on cue!"
+                if ps_clean is not None else ""
+            )
+            vis_boke_ja = (
+                f" さらに約{ps_period_s:.1f}秒おきに{ps_zone_ja}がドカンと光る衝撃波を指差し、"
+                "『ほら見ぃ、画面までワシの職人芸に拍手しとる証拠や。』と自分の手柄にこじつけて真顔で言い切れ。"
+                if ps_clean is not None else ""
+            )
+            vis_boke_auto = (
+                f"（山場の真顔大ボケ・視覚×漫才シンクロ：約{ps_period_s:.1f}秒周期で{ps_zone_ja}が光る衝撃波を『画面がワシの芸に拍手しとる証拠や』と真顔で言い切れ）"
+                if ps_clean is not None else "（山場の真顔大ボケ：一拍溜めてから一番ぶっ飛んだ極論を大真面目な確信顔で言い切れ）"
+            )
             return BeatPlan(
                 stage="yamaba_ma", turn_idx=idx, total_turns=tot,
-                firepower_tier=2, tendon_step=0, tendon_rate=0.96, gap_ms=460,
+                firepower_tier=2, tendon_step=0, tendon_rate=0.96, gap_ms=boke_gap,
                 nori_tsukkomi=False, aizuchi_cue=aiz,
                 en_director_note=(
                     "Stage Beat [4/5 CLIMAX DEADPAN SNOWBALL]: Leave a calm deadpan pause, then push your crooked 3-degree logic "
                     "all the way to its most gloriously absurd extreme with a completely straight face."
-                    + anchor_clause + chem_clause
+                    + vis_boke_en + anchor_clause + chem_clause
                 ),
                 ja_translator_note=(
                     " 【山場の真顔大ボケ（溜めの間）】絶対に自分でツッコんだり疑問形にせず、一番ぶっ飛んだ極論を"
-                    f"『……せやから〇〇が世界の常識やで。』と真顔の確信トーンで言い切って客席に空白の間を作れ。{mitate_ja_clause}"
+                    f"『……せやから〇〇が世界の常識やで。』と真顔の確信トーンで言い切って客席に空白の間を作れ。{mitate_ja_clause}{vis_boke_ja}"
                 ),
-                autonomy_beat_note_ja="（山場の真顔大ボケ：一拍溜めてから一番ぶっ飛んだ極論を大真面目な確信顔で言い切れ）",
+                autonomy_beat_note_ja=vis_boke_auto,
             )
+        tsk_gap = -175 if ps_clean is not None else -145
+        vis_tsk_en = (
+            f" [SHOCKWAVE COUNTER-SLAP SYNC]: Ride the exact {ps_period_s:.1f}s visual burst at {ps_zone_en} as your punchline impact — "
+            "roast that flash not as applause, but as their rickety street-stall contraption blowing its bottom out!"
+            if ps_clean is not None else (
+                f" [PULSE-SPASM ROAST]: The canvas is twitching with hyper-rapid pulses at {ps_zone_en} — "
+                "roast it like a hiccuping goldfish and demand one clean 5-second climax punch!"
+                if ps_spam is not None else ""
+            )
+        )
+        vis_tsk_ja = (
+            f" ちょうど{ps_zone_ja}で弾ける約{ps_period_s:.1f}秒周期の衝撃波にハリセンをピタリと重ね、"
+            "『拍手ちゃうわ、カラクリ屋台の底が抜けて火花散っとるだけやないかい！』と視覚爆発ごと一刀両断しろ。"
+            if ps_clean is not None else (
+                f" {ps_zone_ja}がしゃっくりみたいに小刻みにビクビク痙攣しとるのを『金魚のしゃっくりか！』と豪快にツッコめ。"
+                if ps_spam is not None else ""
+            )
+        )
+        vis_tsk_auto = (
+            f"（山場ツッコミ最大火力5/5・視覚×漫才シンクロ：{ps_zone_ja}の約{ps_period_s:.1f}秒衝撃波とハリセンを完全同期させ『拍手ちゃうわ、屋台の底が抜けとるだけや！』と{warp_ja_ref}を一刀両断しろ）"
+            if ps_clean is not None else (
+                f"（山場ツッコミ最大火力5/5：{ps_zone_ja}のパルス連打痙攣を『しゃっくり出た金魚か！』と{warp_ja_ref}ごと一刀両断しろ）"
+                if ps_spam is not None else f"（山場ツッコミ最大火力5/5：客席が噴き出す0.1秒先に{warp_ja_ref}を強烈な日常名詞例えで一刀両断しろ）"
+            )
+        )
         return BeatPlan(
             stage="yamaba_ma", turn_idx=idx, total_turns=tot,
-            firepower_tier=5, tendon_step=3, tendon_rate=1.20, gap_ms=-145,
+            firepower_tier=5, tendon_step=3, tendon_rate=1.20, gap_ms=tsk_gap,
             nori_tsukkomi=False, aizuchi_cue=aiz,
             en_director_note=(
                 "Stage Beat [4/5 CLIMAX TSUKKOMI - Firepower 5/5 MAX AUDIENCE PROXY]: Cut in 0.1s before the audience bursts! "
                 "Name the exact absurd picture and slam reality back into place with affectionate exasperation!"
-                + warp_clause_en
+                + warp_clause_en + vis_tsk_en
             ),
             ja_translator_note=(
                 " For this climax tsukkomi, unleash full Osaka stage energy naming the exact absurdity "
-                f"(e.g. どこの〇〇やねん！ / お前が一番〇〇やないかい！). {warp_ja_ref}を日常名詞一発で豪快に叩き斬れ。"
+                f"(e.g. どこの〇〇やねん！ / お前が一番〇〇やないかい！). {warp_ja_ref}を日常名詞一発で豪快に叩き斬れ。{vis_tsk_ja}"
             ),
-            autonomy_beat_note_ja=f"（山場ツッコミ最大火力5/5：客席が噴き出す0.1秒先に{warp_ja_ref}を強烈な日常名詞例えで一刀両断しろ）",
+            autonomy_beat_note_ja=vis_tsk_auto,
         )
 
     # Stage 3: TENDON_ACCEL (Jazz interplay acceleration + Mid-round Stakes Re-hook + Nori-Tsukkomi pivot)
@@ -517,6 +754,15 @@ def plan_beat(
         aiz = pick_aizuchi_cue(speaker_key, "tendon_accel", is_boke)
         mid_stakes_en = stakes_en if step == 1 else ""
         mid_stakes_ja = stakes_ja if step == 1 else ""
+        spam_roast_en = (
+            f" [PULSE-SPASM ROAST]: On screen at {ps_zone_en}, pulses are firing way too fast like a shivering chihuahua — "
+            "roast that twitchy rhythm so the coder spaces it out to a proper 5-second climax!"
+            if (not is_boke and ps_spam is not None and step == 1) else ""
+        )
+        spam_roast_ja = (
+            f" {ps_zone_ja}が小刻みにビクビク光りすぎとるのを『しゃっくり出た金魚みたいに痙攣しとるやないか！』とツッコめ。"
+            if (not is_boke and ps_spam is not None and step == 1) else ""
+        )
         if is_boke:
             return BeatPlan(
                 stage="tendon_accel", turn_idx=idx, total_turns=tot,
@@ -542,11 +788,11 @@ def plan_beat(
                 en_director_note=(
                     "Stage Beat [3/5 NORI-TSUKKOMI JAZZ PIVOT]: Get swept into your partner's rhythm and agree warmly for half a beat "
                     "('Right, right, that sounds great—'), freeze in sudden realization, then snap ('—wait, NO IT DOESN'T!')."
-                    + warp_clause_en
+                    + warp_clause_en + spam_roast_en
                 ),
                 ja_translator_note=(
                     " Express this as classic Osaka Nori-Tsukkomi in ONE sentence: warmly play along before a comma, "
-                    "then pivot sharply with 「って、」 into a specific retort (e.g. そうそう、〜って、どこの〇〇やねん！)."
+                    f"then pivot sharply with 「って、」 into a specific retort (e.g. そうそう、〜って、どこの〇〇やねん！).{spam_roast_ja}"
                 ),
                 autonomy_beat_note_ja=f"（中盤ノリツッコミ：1文の前半で{warp_ja_ref}に楽しそうにノッてから「って、〇〇ちゃうわ！」と急反転しろ）",
             )
@@ -557,10 +803,10 @@ def plan_beat(
             en_director_note=(
                 f"Stage Beat [3/5 TENDON TSUKKOMI x{step} - Firepower 4/5]: Ride the backbeat and cut in briskly before your partner "
                 "settles, naming the recurring absurdity with crisp Osaka rhythm!"
-                + mid_stakes_en + warp_clause_en
+                + mid_stakes_en + warp_clause_en + spam_roast_en
             ),
             ja_translator_note=(
-                f" 【中盤テンポ加速ツッコミ（火力4/5）】食い気味のリズムで{warp_ja_ref}を具体的な日常名詞（例：商店街の〇〇か！）に例えてテンポよく斬れ。"
+                f" 【中盤テンポ加速ツッコミ（火力4/5）】食い気味のリズムで{warp_ja_ref}を具体的な日常名詞（例：商店街の〇〇か！）に例えてテンポよく斬れ。{spam_roast_ja}"
             ),
             autonomy_beat_note_ja=f"{mid_stakes_ja}（中盤加速ツッコミ：食い気味のリズムで{warp_ja_ref}を身近な日常名詞に例えて斬れ）",
         )
@@ -875,6 +1121,90 @@ def refine_ja_timing_gap(speaker: str, ja_text: str, planned_gap_ms: int, prev_p
     if _KUIGIMI_TSUKKOMI_HEAD.match(clean) or (speaker == "Mac" and clean.endswith(("！", "!")) and len(clean) <= 26):
         return min(int(planned_gap_ms), -125)
     return max(-220, min(1200, int(planned_gap_ms)))
+
+
+def estimate_utterance_air_ms(ja_text: str, tendon_rate: float = 1.0) -> int:
+    """関西弁セリフの実効オンエア発話長 (ms) を文字数・句読点ポーズ・話速倍率から軽量推定する。"""
+    clean = (ja_text or "").split("｜", 1)[0].strip()
+    if not clean:
+        return 900
+    pause_chars = sum(1 for c in clean if c in "、。！？!?…・")
+    spoken_chars = max(1, len(clean) - pause_chars)
+    rate = max(0.80, min(1.35, float(tendon_rate or 1.0)))
+    raw_ms = (spoken_chars * 128.0 + pause_chars * 140.0 + 180.0) / rate
+    return int(max(550, min(6800, round(raw_ms))))
+
+
+def align_gap_to_visual_pulse(
+    *,
+    speaker: str,
+    role: str | None,
+    stage: str,
+    ja_text: str,
+    refined_gap_ms: int,
+    tendon_rate: float = 1.0,
+    pulse_sync: "VisualPulseSync | None" = None,
+    prev_air_end_ms: int = 0,
+) -> int:
+    """成果コンテンツの `STAGE.pulse` 周期 `P` と直近発火時刻 `t0` に対し、
+    1) `yamaba_ma` ボケ (`[+420, +1150] ms`): セリフ言い切り終端を次の視覚パルス直前 (-90ms) へ位相ロック、
+    2) `yamaba_ma` ツッコミ (`[-215, -145] ms`): 食い気味入り+ハリセン打点 (+120ms) を視覚パルス衝撃波へ位相ロック、
+    3) 二度見の空白間 (`[+240, +960] ms`): 視覚パルスが弾けた直後 (+140ms) に「えっ、」と呆気に取られる間へ調整する。"""
+    base = max(-220, min(1200, int(refined_gap_ms)))
+    if pulse_sync is None or not pulse_sync.active or pulse_sync.spam:
+        return base
+    period = int(pulse_sync.period_ms or 0)
+    if not (1500 <= period <= 9500):
+        return base
+    raw_role = (role or "").strip().lower()
+    is_boke = raw_role in ("boke", "drawer", "ボケ")
+    clean = (ja_text or "").split("｜", 1)[0].strip()
+
+    # 実測エポックアンカーが無い静的同期時は、山場の溜めと食い気味のコントラストを鮮明化する
+    if not pulse_sync.live_fresh or pulse_sync.last_pulse_ms <= 0 or prev_air_end_ms <= 0:
+        if stage == "yamaba_ma":
+            if is_boke:
+                return max(base, 520) if period >= 4000 else max(base, 460)
+            return max(-215, min(base, -170))
+        return base
+
+    t0 = int(pulse_sync.last_pulse_ms)
+    anchor_end = int(prev_air_end_ms)
+
+    if stage == "yamaba_ma" and is_boke:
+        dur_ms = estimate_utterance_air_ms(clean, tendon_rate=tendon_rate)
+        lead_ms = 90
+        nominal_pulse = anchor_end + base + dur_ms + lead_ms
+        k = max(1, int(round((nominal_pulse - t0) / float(period))))
+        cand_gap = (t0 + k * period - lead_ms) - dur_ms - anchor_end
+        if 420 <= cand_gap <= 1150:
+            return int(cand_gap)
+        for dk in (-1, 1):
+            alt_k = k + dk
+            if alt_k >= 1:
+                alt_gap = (t0 + alt_k * period - lead_ms) - dur_ms - anchor_end
+                if 420 <= alt_gap <= 1150:
+                    return int(alt_gap)
+        return max(420, min(1150, base))
+
+    if stage == "yamaba_ma" and not is_boke:
+        slap_offset_ms = 120
+        nominal_slap = anchor_end + base + slap_offset_ms
+        k = max(0, int(round((nominal_slap - t0) / float(period))))
+        cand_gap = (t0 + k * period) - slap_offset_ms - anchor_end
+        if -215 <= cand_gap <= -145:
+            return int(cand_gap)
+        return max(-215, min(-145, min(base, -170)))
+
+    if _DOUBLE_TAKE_HEAD.match(clean) and not clean.endswith(("！", "!")):
+        react_after_pulse_ms = 140
+        nominal_start = anchor_end + base
+        k = max(0, int(round(((nominal_start - react_after_pulse_ms) - t0) / float(period))))
+        cand_gap = (t0 + k * period + react_after_pulse_ms) - anchor_end
+        if 240 <= cand_gap <= 960:
+            return int(cand_gap)
+
+    return base
 
 
 def _self_test() -> None:
