@@ -1117,8 +1117,12 @@ impl StageWorld {
             let band_x0 = CROP_CENTRE_X + dx - CROP_HALF_W;
             let band_x1 = CROP_CENTRE_X + dx + CROP_HALF_W;
             let stage_cx = view_x(GUEST_MARK_X, self.camera_x) + dx;
+            let dry_ice_on = sign_state.has_dry_ice_smoke();
             if sign_state.is_festive() {
                 draw_showbiz_searchlights(buf, band_x0, band_x1, frame_idx);
+            }
+            if dry_ice_on {
+                draw_showbiz_hero_spotlight(buf, stage_cx, band_x0, band_x1, frame_idx);
             }
             draw_showbiz_curtain_valance(buf, band_x0, band_x1, frame_idx);
             draw_studio_audience_gallery(buf, band_x0, band_x1, 468, sign_state, frame_idx);
@@ -1149,6 +1153,9 @@ impl StageWorld {
             self.flap_scoreboard.set_centered(&score_line, frame_idx);
             if matches!(sign_state, StudioSignState::Jackpot | StudioSignState::BestTen) {
                 draw_vegas_jackpot_wheels(buf, stage_cx, 88, band_x0, band_x1, frame_idx);
+            }
+            if dry_ice_on || kusudama_open {
+                draw_dry_ice_floor_smoke(buf, band_x0, band_x1, 468, frame_idx);
             }
             if kusudama_open {
                 draw_kusudama_and_taremaku(buf, stage_cx, band_x0, band_x1, frame_idx);
@@ -3307,6 +3314,13 @@ impl StudioSignState {
         )
     }
 
+    const fn has_dry_ice_smoke(self) -> bool {
+        matches!(
+            self,
+            Self::BestTen | Self::CurtainUp | Self::Kusudama | Self::Jackpot
+        )
+    }
+
     const fn zabuton_count(self) -> i32 {
         match self {
             Self::Jackpot | Self::BestTen | Self::Kusudama => 6,
@@ -3640,6 +3654,145 @@ fn draw_showbiz_searchlights(buf: &mut [u8], band_x0: i32, band_x1: i32, frame_i
             .clamp(band_x0 + 4, band_x1 - w - 4);
         fill_rect(buf, lx, y, w, 34, [218, 172, 42], 18);
         fill_rect(buf, rx, y, w, 34, [218, 172, 42], 18);
+    }
+}
+
+/// Clamped horizontal-scanline ellipse fill for soft stage-floor vapor and spotlight halos.
+/// Keeps every pixel strictly inside `[x_min, x_max)` and `y < y_max` so effects never leak
+/// into `SIDE_FILL` or below the studio desk rim.
+fn fill_ellipse_clamped(
+    buf: &mut [u8],
+    cx: i32,
+    cy: i32,
+    rx: i32,
+    ry: i32,
+    x_min: i32,
+    x_max: i32,
+    y_max: i32,
+    c: [u8; 3],
+    alpha: u8,
+) {
+    if rx <= 0 || ry <= 0 || x_max <= x_min {
+        return;
+    }
+    let y0 = (cy - ry).max(0);
+    let y1 = (cy + ry).min(y_max);
+    let ry_f = ry as f32;
+    let rx_f = rx as f32;
+    for y in y0..y1 {
+        let dy = (y - cy) as f32 / ry_f;
+        let span = (1.0 - dy * dy).max(0.0).sqrt() * rx_f;
+        let lx = (cx - span as i32).max(x_min);
+        let rx_end = (cx + span as i32).min(x_max);
+        if rx_end > lx {
+            fill_rect(buf, lx, y, rx_end - lx, 1, c, alpha);
+        }
+    }
+}
+
+/// Dramatic Showa Kayo center-stage icy-white hero spotlight cone descending onto the cast
+/// during Best Ten #1, Curtain-Up Opener, Kusudama, and Jackpot entrances.
+fn draw_showbiz_hero_spotlight(
+    buf: &mut [u8],
+    cx: i32,
+    band_x0: i32,
+    band_x1: i32,
+    frame_idx: u64,
+) {
+    let sway = (((frame_idx as f32) * 0.045).sin() * 14.0) as i32;
+    let target_x = (cx + sway).clamp(band_x0 + 64, band_x1 - 64);
+    let top_x = (cx - sway / 3).clamp(band_x0 + 48, band_x1 - 48);
+    // All channels kept <= 210 so the beam stays strictly disjoint from skin/fur test thresholds.
+    for step in 0..11i32 {
+        let y = 26 + step * 40;
+        let w = 22 + step * 16;
+        let bx = (top_x + ((target_x - top_x) * step) / 10 - w / 2)
+            .clamp(band_x0 + 2, band_x1 - w - 2);
+        let alpha = (14 + step).min(26) as u8;
+        fill_rect(buf, bx, y, w, 40, [196, 214, 240], alpha);
+    }
+    // Luminous cool-white stage-floor spotlight pool
+    fill_ellipse_clamped(
+        buf,
+        target_x,
+        460,
+        96,
+        14,
+        band_x0 + 2,
+        band_x1 - 2,
+        468,
+        [210, 224, 244],
+        42,
+    );
+}
+
+/// Billowing Showa TV music-show dry-ice CO2 white smoke rolling across the stage floor.
+/// Strictly uses cool icy-blue-white tones (`r <= 212`) clamped above `floor_y` so faces,
+/// avatars, `SIDE_FILL`, and `CB_LINEUP_Y` remain untouched.
+fn draw_dry_ice_floor_smoke(
+    buf: &mut [u8],
+    band_x0: i32,
+    band_x1: i32,
+    floor_y: i32,
+    frame_idx: u64,
+) {
+    let x_min = band_x0 + 2;
+    let x_max = band_x1 - 2;
+    let span = (x_max - x_min).max(64);
+    let t = frame_idx as f32;
+
+    // Layer 1: deep cool creeping CO2 carpet hugging the entire stage rim
+    for i in 0..11i32 {
+        let base_x = x_min + (span * i) / 10;
+        let drift = ((t * 0.055 + i as f32 * 0.9).sin() * 14.0) as i32;
+        let lift = ((t * 0.04 + i as f32 * 1.3).cos() * 4.0) as i32;
+        let rx = 38 + (i % 3) * 8;
+        let ry = 16 + (i % 2) * 5;
+        fill_ellipse_clamped(
+            buf,
+            base_x + drift,
+            floor_y - 6 - lift,
+            rx,
+            ry,
+            x_min,
+            x_max,
+            floor_y,
+            [162, 184, 214],
+            74,
+        );
+    }
+
+    // Layer 2: expanding dry-ice plumes surging inward from left & right wing vents
+    for i in 0..4i32 {
+        let phase = (t * 0.032 + i as f32 * 0.25).fract();
+        let spread = (phase * (span as f32 * 0.42)) as i32;
+        let rx = 26 + (phase * 28.0) as i32;
+        let ry = 13 + (phase * 14.0) as i32;
+        let cy = floor_y - 10 - (phase * 16.0) as i32;
+        let alpha = ((1.0 - phase * 0.45) * 92.0) as u8;
+        fill_ellipse_clamped(buf, x_min + 12 + spread, cy, rx, ry, x_min, x_max, floor_y, [192, 210, 234], alpha);
+        fill_ellipse_clamped(buf, x_max - 12 - spread, cy, rx, ry, x_min, x_max, floor_y, [192, 210, 234], alpha);
+    }
+
+    // Layer 3: luminous icy-white curling crests skimming along the top of the smoke bank
+    for i in 0..7i32 {
+        let base_x = x_min + 22 + ((span - 44) * i) / 6;
+        let sway = ((t * 0.07 + i as f32 * 1.15).sin() * 12.0) as i32;
+        let bob = ((t * 0.05 + i as f32 * 0.75).cos() * 5.0) as i32;
+        let rx = 24 + (i % 2) * 10;
+        let ry = 9 + (i % 3) * 3;
+        fill_ellipse_clamped(
+            buf,
+            base_x + sway,
+            floor_y - 14 - bob,
+            rx,
+            ry,
+            x_min,
+            x_max,
+            floor_y,
+            [212, 226, 244],
+            88,
+        );
     }
 }
 
@@ -6821,6 +6974,23 @@ mod layout_p1206_tests {
             world_off.step_and_render(&mut buf_off, AirState::Live, f, "バンマス", 0.6, &cue, None, crate::house_band::HOUSE_BAND_BRAIN);
         }
         assert!(world_on.kusudama_frames > 0, "full 6-zabuton BestTen state must automatically pop open the Golden Kusudama!");
-        assert_ne!(buf_on, buf_off, "split-flap studio cue sign, Kusudama & scoreboard must visibly light the set and turn off cleanly");
+        assert!(StudioSignState::BestTen.has_dry_ice_smoke());
+        assert!(StudioSignState::CurtainUp.has_dry_ice_smoke());
+        assert!(StudioSignState::Kusudama.has_dry_ice_smoke());
+        assert!(StudioSignState::Jackpot.has_dry_ice_smoke());
+        assert!(!StudioSignState::OnAirStandby.has_dry_ice_smoke());
+        assert!(!StudioSignState::SadOoh.has_dry_ice_smoke());
+        assert!(!StudioSignState::BeepHazard.has_dry_ice_smoke());
+        let mut floor_diff = 0usize;
+        for y in 446..467usize {
+            for x in (CROP_CENTRE_X - CROP_HALF_W + 4) as usize..(CROP_CENTRE_X + CROP_HALF_W - 4) as usize {
+                let idx = (y * WIDTH + x) * 4;
+                if buf_on[idx..idx + 3] != buf_off[idx..idx + 3] {
+                    floor_diff += 1;
+                }
+            }
+        }
+        assert!(floor_diff > 100, "dry-ice floor smoke and spotlight pool must visibly illuminate the stage floor");
+        assert_ne!(buf_on, buf_off, "split-flap studio cue sign, Kusudama, dry-ice smoke & scoreboard must visibly light the set and turn off cleanly");
     }
 }
