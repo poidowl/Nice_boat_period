@@ -1,1 +1,1 @@
-{"kind":"CODE","file":"akina","title":"ぬくみの声　滑舌の実験","detail":"子音から母音へ響きの山を動かす","en":"Move resonances through each syllable","code":"grammar(src, phones, voice, params)","result":"自動認識で24文中16文改善・5文悪化"}
+{"kind":"CODE","file":"akina","title":"ぬくみの声　内蔵版を有声へ","detail":"母音の芯を共通の周期で鳴らす","en":"Voice vowels with a shared phase clock","code":"const note = phonation?.[t];","result":"無声子音の摩擦と休止を残す"}
