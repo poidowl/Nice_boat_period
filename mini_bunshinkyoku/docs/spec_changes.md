@@ -338,6 +338,10 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - files: mini_bunshinkyoku/src/kuda/akina.cjs
 - off: none named
 
+## 108a3a6 2026-12-17 15:52 JST - fix(kuda/akina): R2 crystal clarity — quantized continuous phase bank, +2.5 dB slot hysteresis, F2 lift & residual CV cushion (#158)
+- files: mini_bunshinkyoku/src/kuda/akina.cjs
+- off: none named
+
 ## Off switches referenced in code
 
 - air_watch.off: live dir absent; in mini_bunshinkyoku/scripts/air_watch.py
