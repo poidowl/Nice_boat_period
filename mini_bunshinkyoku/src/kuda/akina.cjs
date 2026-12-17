@@ -435,7 +435,7 @@ function emit(curve, centres2, {
       const tailRes = Array(12).fill(0);
       let anyTail = false;
       for (let b = 0; b < 12; b++) {
-        prevRes[b] *= 0.48;
+        prevRes[b] *= 0.62;
         if (prevRes[b] > 1e-4) { tailRes[b] = prevRes[b]; anyTail = true; }
         else prevRes[b] = 0;
       }
@@ -472,9 +472,9 @@ function emit(curve, centres2, {
         phaseBank[h] = (phaseBank[h] + tau * 0.005 * (fPrev + qHz)) % tau;
         prevFreqBank[h] = qHz;
       }
-      for (let h = 1; h <= maxOrder && h*hz < 7800; h++) {
+      for (let h = 1; h <= maxOrder && h*hz < 6800; h++) {
         let power = 0;
-        const lock = share * Math.min(1, Math.max(0, (8000 - h*hz) / 1800));
+        const lock = share * Math.min(1, Math.max(0, (7000 - h*hz) / 1800));
         for (let k = Math.ceil((h-.5)*hz/50); k < Math.ceil((h+.5)*hz/50); k++) {
           if (k < 1 || k >= z.length) continue;
           const take = z[k]*lock;
@@ -554,7 +554,7 @@ function emit(curve, centres2, {
     const resLevels = residual(z).map((x, bi) => {
       const vShare = note?.share || 0;
       const voicedClean = vShare > 0 ? (bi <= 1 ? (1 - 0.94 * vShare) : bi <= 4 ? (1 - 0.86 * vShare) : bi === 5 ? (1 - 0.65 * vShare) : 1.0) : 1.0;
-      let target = x * scale * air * voicedClean * (bi >= 10 ? 0.36 : bi === 9 ? 0.60 : bi === 8 ? 0.82 : 1.0);
+      let target = x * scale * air * voicedClean * (bi >= 10 ? 0.26 : bi === 9 ? 0.48 : bi === 8 ? 0.72 : 1.0);
       if (bi >= 6) {
         const prev = prevRes[bi];
         if (prev > 1e-5) {
@@ -2453,7 +2453,7 @@ var voice = {
   air: [[4500, 550, 0.22], [6600, 800, 0.18]],
   airShare: { a: 0.38, i: 0.48, u: 0.30, e: 0.40, o: 0.18, N: 0.14 },
   hiss: { s: 6200, z: 6000, ts: 6400, sh: 4600, ch: 4400, j: 4400, f: 3600, k: 2900, t: 4600, p: 1700, h: 2700 },
-  airLevel: 0.11,
+  airLevel: 0.088,
   frictionLevel: 0.10
 };
 var centres = Array.from({ length: 52 }, (_, i) => 950 * Math.expm1(i * Math.log1p(12e3 / 950) / 51));
@@ -2510,7 +2510,7 @@ function grammar(src2, phones2, profile, params, style = articulation) {
       const share = voicedHere ? profile.periodicShare*(.40+.20*voiced(t-2)+.20*voiced(t+2)+.10*voiced(t-4)+.10*voiced(t+4)) : 0;
       phonation[curve.length] = {hz,share,clear: time >= m.b && !p.bands.some(([a,b])=> time>=a-.015 && time<=b+.015)};
       const air = (profile.airShare[v] || 0)*(1-.30*share);
-      const h1Body = voicedHere ? [[hz, 82, 1.12 * share], [4150, 560, 0.065 * share], [6200, 950, 0.022 * share]] : [];
+      const h1Body = voicedHere ? [[hz, 82, 1.16 * share], [4100, 580, 0.036 * share], [6000, 900, 0.009 * share]] : [];
       const oral = shape([
         ...h1Body,
         [p.F1[t], profile.widths[0] * 1.12, profile.levels[0] * p.G1[t] * 0.90],
