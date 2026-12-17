@@ -597,8 +597,9 @@ pub struct StageWorld {
     layout_on: bool,
     #[cfg(test)]
     layout_pinned: bool,
-    /// Frames left for the panda between the two (Chinese line); 0 = hidden.
+    /// Frames left for the language-leak motif between the two (Chinese panda / Korean tiger); 0 = hidden.
     panda_frames: u32,
+    panda_motif: crate::panda::LangMotif,
     /// Vintage TV studio hanging lit cue sign & chasing golden desk footlights (`studio_sign.off` / `STUDIO_SIGN=0`).
     studio_sign_on: bool,
     #[cfg(test)]
@@ -713,6 +714,7 @@ impl StageWorld {
             #[cfg(test)]
             layout_pinned: true,
             panda_frames: 0,
+            panda_motif: crate::panda::LangMotif::China,
             studio_sign_on: studio_sign_on_now(),
             #[cfg(test)]
             studio_sign_pinned: false,
@@ -788,10 +790,15 @@ impl StageWorld {
         self.rust_nukumi.as_ref().map(|r| r.look())
     }
 
-    /// Mouth timeline of the clip on air this frame (`None` between lines).
+    /// Show a language-leak motif (Chinese Panda or Korean Tiger) between the two for `panda::PANDA_FRAMES` frames.
+    pub fn trigger_motif(&mut self, motif: crate::panda::LangMotif) {
+        self.panda_motif = motif;
+        self.panda_frames = crate::panda::PANDA_FRAMES;
+    }
+
     /// Show the panda between the two for `panda::PANDA_FRAMES` frames (restarts if already up).
     pub fn trigger_panda(&mut self) {
-        self.panda_frames = crate::panda::PANDA_FRAMES;
+        self.trigger_motif(crate::panda::LangMotif::China);
     }
 
     pub fn panda_visible(&self) -> bool {
@@ -1241,18 +1248,19 @@ impl StageWorld {
             }
         }
 
-        // 4b. Panda between the two (Chinese slipped into a line): on the desk at the centre mark,
+        // 4b. Language-leak motif between the two (Chinese panda / Korean folk tiger): on the desk at the centre mark,
         // drawn before the zoom so it pans and zooms with the set.
         if self.panda_frames > 0 {
             let fade = crate::panda::fade_for(self.panda_frames);
             self.panda_anchor = ((view_x(GUEST_MARK_X, self.camera_x) + dx) as f32, PANDA_FOCUS_Y);
-            crate::panda::draw_panda(
+            crate::panda::draw_motif(
                 buf,
                 view_x(GUEST_MARK_X, self.camera_x) + dx,
                 468,
                 0.82,
                 frame_idx,
                 fade,
+                self.panda_motif,
             );
             self.panda_frames -= 1;
         }
@@ -5439,6 +5447,40 @@ mod tests {
     }
 
     #[test]
+    fn korean_motif_shows_between_the_two_and_zooms_in() {
+        // warm amber tiger fur pixels inside the viewfinder
+        fn tiger_fur(buf: &[u8]) -> usize {
+            let mut n = 0;
+            for y in 0..470usize {
+                for x in (CROP_CENTRE_X - CROP_HALF_W) as usize..(CROP_CENTRE_X + CROP_HALF_W) as usize {
+                    let i = (y * WIDTH + x) * 3;
+                    let (r, g, b) = (buf[i], buf[i + 1], buf[i + 2]);
+                    if r > 220 && (130..175).contains(&g) && b < 70 {
+                        n += 1;
+                    }
+                }
+            }
+            n
+        }
+        let mut world = StageWorld::new();
+        let before = tiger_fur(&panda_frame(&mut world, 20, AirState::Live));
+        world.trigger_motif(crate::panda::LangMotif::Korea);
+        let mut peak = 0;
+        let mut zoom_mid = 0.0;
+        for f in 21..21 + crate::panda::PANDA_FRAMES as u64 {
+            assert!(world.panda_visible());
+            let b = panda_frame(&mut world, f, AirState::Live);
+            peak = peak.max(tiger_fur(&b));
+            if f == 21 + 45 {
+                zoom_mid = world.camera_zoom;
+            }
+        }
+        assert!(peak > before + 3_000, "before {before} peak {peak}");
+        assert!(zoom_mid > 1.5, "zoom {zoom_mid}");
+        assert!(!world.panda_visible());
+    }
+
+    #[test]
     fn panda_zoom_eases_in_on_the_panda_and_back_out_to_the_held_lens() {
         let mut world = StageWorld::new();
         for f in 0..10 {
@@ -5507,12 +5549,18 @@ mod tests {
         let now = std::time::Instant::now();
         cb_manzai_note("robo", "PC", "", "", now);
         cb_manzai_note("maru3", "Mac", "", "", now);
-        for (name, panda) in [("panda_on", true), ("panda_off", false)] {
+        for (name, motif) in [
+            ("panda_on", Some(crate::panda::LangMotif::China)),
+            ("korea_on", Some(crate::panda::LangMotif::Korea)),
+            ("panda_off", None),
+        ] {
             let mut world = StageWorld::new();
             let mut buf = vec![0u8; FRAME_BYTES];
             for f in 0..60u64 {
-                if panda && f == 20 {
-                    world.trigger_panda();
+                if let Some(m) = motif {
+                    if f == 20 {
+                        world.trigger_motif(m);
+                    }
                 }
                 buf.fill(0);
                 world.step_and_render(&mut buf, AirState::Live, f, "Mac", 0.5, &SceneCue::default(), None, "Qwen4-35B-A3B");

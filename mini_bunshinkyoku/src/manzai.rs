@@ -152,9 +152,11 @@ pub struct ManzaiLine {
     pub emotion: String,
     /// Optional SFX cue from autonomy API (none|drumroll|slap|chime|cricket|laugh).
     pub sfx_cue: String,
-    /// Where the Chinese part of a comedian line starts, as a fraction (0..=1) of the subtitle
-    /// (`zh_start` from the orchestrator). Drives the gong (銅鑼) and the panda. None = no Chinese.
+    /// Where the Chinese/Hangul part of a comedian line starts, as a fraction (0..=1) of the subtitle
+    /// (`zh_start` from the orchestrator). Drives the percussion cue and the centre motif. None = no leak.
     pub zh_start: Option<f64>,
+    /// Which language leaked (`"zh"` = Chinese panda + gong, `"ko"` = Hangul Korean tiger + kkwaenggwari; empty when none).
+    pub leak_lang: String,
     /// English flash subtitle for the top centre of the screen (`en` from the orchestrator, written by
     /// the second-stage translation call). Comedian lines only; empty = none. NOT yet inspected: the
     /// air loop runs it through the fuse before use.
@@ -306,6 +308,13 @@ fn json_f64_array(obj: &str, field: &str) -> Vec<f64> {
         .collect()
 }
 
+fn is_hangul_char(ch: char) -> bool {
+    let cp = ch as u32;
+    (0xAC00..=0xD7AF).contains(&cp)
+        || (0x1100..=0x11FF).contains(&cp)
+        || (0x3130..=0x318F).contains(&cp)
+}
+
 /// Parse one spool file body. `None` = malformed (the file is removed and acked as dropped).
 pub fn parse_line(body: &str) -> Option<ManzaiLine> {
     let seq = json_u64(body, "seq")?;
@@ -346,6 +355,28 @@ pub fn parse_line(body: &str) -> Option<ManzaiLine> {
             json_f64(body, "zh_start").filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 1.0))
         } else {
             None
+        },
+        leak_lang: if kind == LineKind::Llm {
+            match json_str(body, "leak_lang")
+                .map(|s| s.trim().to_ascii_lowercase())
+                .as_deref()
+            {
+                Some("ko") => "ko".to_string(),
+                Some("zh") => "zh".to_string(),
+                _ => {
+                    let disp = json_str(body, "text").unwrap_or_default();
+                    let disp = disp.split_once('｜').map(|(d, _)| d).unwrap_or(&disp);
+                    if disp.chars().any(is_hangul_char) {
+                        "ko".to_string()
+                    } else if json_f64(body, "zh_start").is_some() {
+                        "zh".to_string()
+                    } else {
+                        String::new()
+                    }
+                }
+            }
+        } else {
+            String::new()
         },
         voice: if kind == LineKind::Llm {
             VoiceOverride::new(
@@ -1116,5 +1147,29 @@ mod tests {
         let ack = fs::read_to_string(work.join("manzai_ack.jsonl")).unwrap();
         assert!(ack.contains("killswitch_house_band"), "{ack}");
         let _ = fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn leak_lang_identifies_hangul_for_korean_motif_and_chinese_for_panda() {
+        let ko_explicit = parse_line(
+            r#"{"seq":1,"speaker":"Mac","text":"ワシ사랑やで｜わしさらんやで","kind":"llm","zh_start":0.28,"leak_lang":"ko"}"#,
+        )
+        .unwrap();
+        assert_eq!(ko_explicit.zh_start, Some(0.28));
+        assert_eq!(ko_explicit.leak_lang, "ko");
+
+        // Auto-fallback when leak_lang is omitted on a Hangul line
+        let ko_inferred = parse_line(
+            r#"{"seq":2,"speaker":"PC","text":"ボクの冷蔵庫は진짜すごいです","kind":"llm","zh_start":0.4}"#,
+        )
+        .unwrap();
+        assert_eq!(ko_inferred.leak_lang, "ko");
+
+        // Chinese line defaults to zh
+        let zh = parse_line(
+            r#"{"seq":3,"speaker":"Mac","text":"ワシ这个ええやろ","kind":"llm","zh_start":0.25}"#,
+        )
+        .unwrap();
+        assert_eq!(zh.leak_lang, "zh");
     }
 }

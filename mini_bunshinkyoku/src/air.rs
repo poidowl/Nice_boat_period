@@ -139,8 +139,10 @@ pub struct Utterance {
     /// On-air script identity (shelf:<id>, llm:<batch>, or empty). A change advances
     /// Rust ぬくみ's outfit when the clip starts playing.
     pub script_id: String,
-    /// Sample index at which the panda appears (Chinese line + gong); None = no panda.
+    /// Sample index at which the language-leak motif appears (Chinese panda / Korean tiger); None = none.
     pub fx_panda_sample: Option<usize>,
+    /// Which motif pops up at `fx_panda_sample` (`LangMotif::China` or `LangMotif::Korea`).
+    pub fx_panda_motif: crate::panda::LangMotif,
     /// Comedic turn-taking entry offset in ms (`< 0` = kuigimi acoustic overlap onto previous
     /// partner's decay tail; `> 0` = deliberate deadpan `ma` pre-delay; `0` = standard).
     pub entry_gap_ms: i32,
@@ -703,7 +705,7 @@ impl AirEngine {
             loop {
                 let mut voice_now = "";
                 let mut lip_now: Option<(Arc<Vec<MouthSpan>>, u32)> = None;
-                let mut panda_now = false;
+                let mut panda_now: Option<crate::panda::LangMotif> = None;
                 let mut en_now: Option<Arc<SubtitleOverlay>> = None;
                 let mut starting_script = String::new();
                 let (state, speaker, mouth, cue, overlay, brain, should_stop) = {
@@ -822,7 +824,9 @@ impl AirEngine {
                                     pcm_chunk[filled..filled + n]
                                         .copy_from_slice(&active.utt.samples[active.sample_cursor..end]);
                                     active.sample_cursor = end;
-                                    panda_now = active.utt.panda_cue_in(fc, end);
+                                    if active.utt.panda_cue_in(fc, end) {
+                                        panda_now = Some(active.utt.fx_panda_motif);
+                                    }
                                 } else if filled == 0 && active.pad_left > 0 {
                                     active.pad_left -= 1;
                                 }
@@ -891,8 +895,8 @@ impl AirEngine {
 
                 let mut frame_buf = vec![0u8; FRAME_BYTES];
                 stage_world.set_lip(lip_now);
-                if panda_now {
-                    stage_world.trigger_panda();
+                if let Some(motif) = panda_now {
+                    stage_world.trigger_motif(motif);
                 }
                 let render_t0 = Instant::now();
                 stage_world.step_and_render(
@@ -1180,6 +1184,7 @@ mod tests {
             voice_track: VoiceTrack::default(),
             post_pad_frames: 0,
             fx_panda_sample: None,
+            fx_panda_motif: crate::panda::LangMotif::China,
             mouth: Arc::new(Vec::new()),
             script_id: String::new(),
             entry_gap_ms: 0,
@@ -1253,6 +1258,7 @@ mod tests {
             voice_track: VoiceTrack::default(),
             post_pad_frames: 0,
             fx_panda_sample: None,
+            fx_panda_motif: crate::panda::LangMotif::China,
             mouth: Arc::new(Vec::new()),
             script_id: String::new(),
             entry_gap_ms: 0,

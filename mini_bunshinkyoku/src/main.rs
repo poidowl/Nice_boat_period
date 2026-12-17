@@ -414,8 +414,10 @@ struct UtteranceMeta {
     manzai_brain: String,
     /// Per-line voice override from the manzai spool (tok/s → speed / pitch); None = bank voice.
     manzai_voice: Option<mini_bunshinkyoku::manzai::VoiceOverride>,
-    /// Chinese starts at this fraction of a manzai line → gong + panda there. None = no Chinese.
+    /// Chinese/Hangul starts at this fraction of a manzai line → percussion cue + motif there. None = none.
     manzai_zh_start: Option<f64>,
+    /// Leaked language tag (`"zh"` = Panda + gong, `"ko"` = Korean tiger + kkwaenggwari).
+    manzai_leak_lang: String,
     /// Model id (with quant) for the Mac/PC subtitle credit; empty = none (司会, or unknown).
     manzai_model: String,
     /// Program-measured numeric facts from the manzai spool (`facts` / `facts_ts`).
@@ -447,6 +449,7 @@ impl UtteranceMeta {
             manzai_brain: String::new(),
             manzai_voice: None,
             manzai_zh_start: None,
+            manzai_leak_lang: String::new(),
             manzai_model: String::new(),
             manzai_facts: Vec::new(),
             manzai_facts_ts: 0,
@@ -1855,8 +1858,41 @@ fn mix_sfx_cue(samples: &mut Vec<i16>, sr: u32, cue: &str) {
     }
 }
 
-/// Mix the gong in at the mora onset found at `frac` of the line and return the sample the
-/// panda appears on. None when the clip is empty.
+/// Mix the language-leak percussion cue (Chinese gong or Korean kkwaenggwari + janggu) in at
+/// the mora onset found at `frac` of the line and return the sample the motif appears on.
+fn place_lang_fx(
+    samples: &mut Vec<i16>,
+    sr: u32,
+    mora_starts_ms: &[u32],
+    total_ms: u32,
+    frac: f64,
+    motif: mini_bunshinkyoku::panda::LangMotif,
+) -> Option<usize> {
+    if samples.is_empty() || !frac.is_finite() {
+        return None;
+    }
+    let at_ms = flash::time_at_fraction(frac, mora_starts_ms, total_ms);
+    let touched = match motif {
+        mini_bunshinkyoku::panda::LangMotif::China => {
+            mix_gong_samples(samples, sr, at_ms, GONG_LEVEL, GONG_TAIL_MS)
+        }
+        mini_bunshinkyoku::panda::LangMotif::Korea => {
+            mini_bunshinkyoku::audio::mix_kkwaenggwari_samples(
+                samples,
+                sr,
+                at_ms,
+                GONG_LEVEL,
+                GONG_TAIL_MS,
+            )
+        }
+    };
+    if touched == 0 {
+        return None;
+    }
+    Some(((sr as u64 * at_ms as u64 / 1000) as usize).min(samples.len() - 1))
+}
+
+#[cfg(test)]
 fn place_gong(
     samples: &mut Vec<i16>,
     sr: u32,
@@ -1864,14 +1900,14 @@ fn place_gong(
     total_ms: u32,
     frac: f64,
 ) -> Option<usize> {
-    if samples.is_empty() || !frac.is_finite() {
-        return None;
-    }
-    let at_ms = flash::time_at_fraction(frac, mora_starts_ms, total_ms);
-    if mix_gong_samples(samples, sr, at_ms, GONG_LEVEL, GONG_TAIL_MS) == 0 {
-        return None;
-    }
-    Some(((sr as u64 * at_ms as u64 / 1000) as usize).min(samples.len() - 1))
+    place_lang_fx(
+        samples,
+        sr,
+        mora_starts_ms,
+        total_ms,
+        frac,
+        mini_bunshinkyoku::panda::LangMotif::China,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1889,7 +1925,7 @@ fn synth_utterance(
     cue: SceneCue,
     brain: &str,
     voice_override: Option<mini_bunshinkyoku::manzai::VoiceOverride>,
-    zh_start: Option<f64>,
+    zh_leak: Option<(f64, mini_bunshinkyoku::panda::LangMotif)>,
     en_flash_text: &str,
     sub_model: &str,
     astra_rings: bool,
@@ -1913,7 +1949,7 @@ fn synth_utterance(
         && mini_bunshinkyoku::roles::role_of(speaker) == mini_bunshinkyoku::roles::Role::Mc
         && !work_dir.join("talk_mc.off").exists()
         && std::env::var("TALK_MC").as_deref() != Ok("0");
-    if is_manzai && !opts.talk_mc && zh_start.is_none() && matches!(state, AirState::Live | AirState::Beep) {
+    if is_manzai && !opts.talk_mc && zh_leak.is_none() && matches!(state, AirState::Live | AirState::Beep) {
         mini_bunshinkyoku::kanji_kana::validate_manzai_reading(
             strip_factcheck_note(subtitle),
             spoken_kana,
@@ -1959,11 +1995,12 @@ fn synth_utterance(
     let total_ms = (timed.pcm.len() as u64 * 1000 / sr.max(1) as u64) as u32;
     let mut samples = timed.pcm;
 
-    // Chinese slipped into a manzai line: gong at about where it is spoken (its position in the
-    // subtitle → the mora onset at that fraction; rough by design), panda from the same sample.
-    let fx_panda_sample = match zh_start {
-        Some(frac) if state != AirState::NiceBoat => {
-            place_gong(&mut samples, sr, &timed.mora_starts_ms, total_ms, frac)
+    // Chinese or Hangul slipped into a manzai line: gong (zh) or kkwaenggwari (ko) at about where
+    // it is spoken, and the matching centre motif (panda or Korean tiger) from the same sample.
+    let fx_panda_motif = zh_leak.map(|(_, m)| m).unwrap_or_default();
+    let fx_panda_sample = match zh_leak {
+        Some((frac, motif)) if state != AirState::NiceBoat => {
+            place_lang_fx(&mut samples, sr, &timed.mora_starts_ms, total_ms, frac, motif)
         }
         _ => None,
     };
@@ -1976,12 +2013,10 @@ fn synth_utterance(
     };
     let chunks = flash::plan_flash(display, spoken_kana, &timed.mora_starts_ms, total_ms);
     let english_line = flash::english_line(english).unwrap_or_default();
-    // Chinese line (Live or BEEP, no fact note, no English): the phrase with the gong character and what
-    // follows stay up, one character at a time, until the line is spoken. A BEEP line keeps its ■ mask and
-    // BEEP card inside the hold (P 12/6 9:37: on a BEEP line the Chinese was flashing away as usual).
-    // Anything else (and any failure here, e.g. no Pillow) keeps the usual flash phrases.
-    let hold = match zh_start {
-        Some(frac)
+    // Chinese/Hangul line (Live or BEEP, no fact note, no English): the phrase with the leaked character and what
+    // follows stay up, one character at a time, until the line is spoken.
+    let hold = match zh_leak {
+        Some((frac, _))
             if matches!(state, AirState::Live | AirState::Beep)
                 && english_line.is_empty() =>
         {
@@ -2049,6 +2084,7 @@ fn synth_utterance(
         mouth: Arc::new(timed.mouth),
         script_id: String::new(),
         fx_panda_sample,
+        fx_panda_motif,
         entry_gap_ms: 0,
     })
 }
@@ -2995,6 +3031,7 @@ fn main() {
                         meta.manzai_seq = ml.seq;
                         meta.manzai_brain = ml.brain.clone();
                         meta.manzai_zh_start = ml.zh_start;
+                        meta.manzai_leak_lang = ml.leak_lang.clone();
                         meta.manzai_en = ml.en.clone();
                         meta.manzai_model = ml.model.clone();
                         meta.manzai_en_beep = ml.en_beep.clone();
@@ -3238,7 +3275,14 @@ fn main() {
                                     meta.manzai_brain.as_str()
                                 },
                                 meta.manzai_voice,
-                                meta.manzai_zh_start,
+                                meta.manzai_zh_start.map(|frac| {
+                                    (
+                                        frac,
+                                        mini_bunshinkyoku::panda::LangMotif::from_leak_lang(
+                                            &meta.manzai_leak_lang,
+                                        ),
+                                    )
+                                }),
                                 &en_flash_text,
                                 &meta.manzai_model,
                                 astra_spot::enabled(src_tag, meta.line_no, state),
@@ -3644,6 +3688,20 @@ mod tests {
         // the start of the line rounds to the first mora
         let mut pcm2 = vec![0i16; 48_000];
         assert_eq!(place_gong(&mut pcm2, sr, &moras, 2_000, 0.0), Some(0));
+        // Korean Hangul leak places the Samulnori kkwaenggwari + janggu hit at the exact mora onset
+        let mut pcm_ko = vec![0i16; 48_000];
+        let s_ko = place_lang_fx(
+            &mut pcm_ko,
+            sr,
+            &moras,
+            2_000,
+            0.5,
+            mini_bunshinkyoku::panda::LangMotif::Korea,
+        )
+        .unwrap();
+        assert_eq!(s_ko, 24_000);
+        assert!(pcm_ko[..s_ko].iter().all(|&v| v == 0));
+        assert!(pcm_ko[s_ko..s_ko + 2_400].iter().any(|&v| v != 0));
     }
 
     #[test]
@@ -3687,6 +3745,7 @@ mod tests {
             script_id: String::new(),
             voice_track: Default::default(),
             fx_panda_sample: None,
+            fx_panda_motif: Default::default(),
             entry_gap_ms: 0,
         };
         let last = utt.overlay_at(4 * sr as usize - 1).unwrap();

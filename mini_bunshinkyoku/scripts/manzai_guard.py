@@ -356,7 +356,7 @@ def tts_reading(text: str, name_kana: dict[str, str]) -> str:
     return out
 
 
-_HANGUL = re.compile(r"[\uac00-\ud7af\u1100-\u11ff]")
+_HANGUL = re.compile(r"[\uac00-\ud7af\u1100-\u11ff\u3130-\u318f]")
 _KANA = re.compile(r"[\u3040-\u30ff]")
 _THINK = re.compile(r"<think>.*?</think>", re.S)
 SPEAKER_NAMES = ["PC", "Mac", "ロボアンカ", "ロボ", "丸三つぬくみ", "丸三つ", "着替えぬくみ", "ぬくみ", "司会", "まっく"]
@@ -404,6 +404,28 @@ def has_banned_name(s: str) -> bool:
     return any(n in (s or "") for n in BANNED_NAMES)
 
 
+def is_ko_char(ch: str) -> bool:
+    """ハングル1文字か。"""
+    return bool(_HANGUL.match(ch))
+
+
+def ko_flags(s: str) -> list[bool]:
+    """文字ごとに「ハングルか」。字幕で太極カラー（青＋紅縁）に出す位置。"""
+    return [is_ko_char(ch) for ch in s]
+
+
+def ko_span(s: str) -> tuple[int, int] | None:
+    """ハングルが混ざっている位置（最初の文字の位置, 最後の文字の次の位置）。無ければ None。"""
+    idx = [i for i, f in enumerate(ko_flags(s)) if f]
+    if not idx:
+        return None
+    return idx[0], idx[-1] + 1
+
+
+def has_ko(s: str) -> bool:
+    return ko_span(s) is not None
+
+
 def _is_zh_char(ch: str) -> bool:
     """has_leak / has_non_jis_kanji と同じ基準で、中国語（とハングル）とみなす1文字。"""
     if _HANGUL.match(ch) or ch in _SIMPLIFIED or ch in _CN_USAGE_KANJI:
@@ -417,7 +439,7 @@ def _is_zh_char(ch: str) -> bool:
 
 
 def zh_flags(s: str) -> list[bool]:
-    """文字ごとに「中国語（とハングル）とみなす字か」。字幕で赤く出す位置。
+    """文字ごとに「中国語（とハングル）とみなす字か」。字幕で強調する位置。
 
     判定は has_leak + has_non_jis_kanji と同じ（簡体字の表、中国語の言い回し、JIS X 0208 外の漢字、ハングル）。
     """
@@ -439,7 +461,7 @@ def zh_flags(s: str) -> list[bool]:
 
 
 def zh_span(s: str) -> tuple[int, int] | None:
-    """中国語が混ざっている位置（最初の文字の位置, 最後の文字の次の位置）。無ければ None（銅鑼の位置の元）。"""
+    """中国語・ハングルが混ざっている位置（最初の文字の位置, 最後の文字の次の位置）。無ければ None。"""
     idx = [i for i, f in enumerate(zh_flags(s)) if f]
     if not idx:
         return None
@@ -448,6 +470,18 @@ def zh_span(s: str) -> tuple[int, int] | None:
 
 def has_zh(s: str) -> bool:
     return zh_span(s) is not None
+
+
+def leak_lang(s: str) -> str:
+    """言語混入の種別を返す: ハングル主体・先頭ハングルなら `'ko'`、中国語混入なら `'zh'`、混入なしなら `''`。"""
+    flags = zh_flags(s)
+    idx = [i for i, f in enumerate(flags) if f]
+    if not idx:
+        return ""
+    ko_n = sum(1 for i in idx if is_ko_char(s[i]))
+    if ko_n > 0 and (is_ko_char(s[idx[0]]) or ko_n >= len(idx) - ko_n):
+        return "ko"
+    return "zh"
 
 
 def latin_words(s: str) -> list[str]:
