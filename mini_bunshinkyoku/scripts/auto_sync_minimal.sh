@@ -43,6 +43,22 @@ PY
   fi
 }
 
+# Regenerate docs/spec_changes.md from git log; commit+push it only when it changed and only that file.
+# Doc-only commits are skipped by the generator, so this never loops. Off: <live>/spec_changes_doc.off
+spec_changes_doc_tick() {
+  local repo_dir="$1" live_work_dir="$2" branch="$3" doc="mini_bunshinkyoku/docs/spec_changes.md"
+  [ -f "$live_work_dir/spec_changes_doc.off" ] && return 0
+  [ -f "$repo_dir/mini_bunshinkyoku/scripts/spec_changes_doc.py" ] || return 0
+  python3 "$repo_dir/mini_bunshinkyoku/scripts/spec_changes_doc.py" --repo "$repo_dir" --work "$live_work_dir" >/dev/null 2>&1 || return 0
+  [ "$(git -C "$repo_dir" rev-parse --abbrev-ref HEAD 2>/dev/null)" = "$branch" ] || return 0
+  if [ -n "$(git -C "$repo_dir" status --porcelain -- "$doc" 2>/dev/null)" ]; then
+    if git -C "$repo_dir" add -- "$doc" && git -C "$repo_dir" commit -q --only -m "docs: regenerate spec_changes.md from git log (auto)" -- "$doc"; then
+      git -C "$repo_dir" push -q origin "HEAD:$branch" 2>/dev/null && echo "[auto_sync] spec_changes.md regenerated and pushed" || echo "[auto_sync] spec_changes.md committed locally; push deferred"
+    fi
+  fi
+  return 0
+}
+
 main() {
   local repo_dir="${MINI_REPO_DIR:-$HOME/Nice_boat_period_minimal}"
   local branch="${MINI_BRANCH:-minimal}"
@@ -117,6 +133,7 @@ main() {
   if [ "$deployed_sha" = "$head_sha" ] && [ -x "$bin_path" ]; then
     sync_live_assets "$repo_dir" "$live_work_dir"
     run_deryou_tick "$repo_dir" "$live_work_dir"
+    spec_changes_doc_tick "$repo_dir" "$live_work_dir" "$branch"
     python3 "$repo_dir/mini_bunshinkyoku/scripts/publish_live_gist.py" --work "$live_work_dir" --repo "$repo_dir" >/dev/null 2>&1 || true
     write_sync_status "$status_file" "ok" "$head_sha" "$deployed_sha" "up-to-date"
     exit 0
@@ -225,6 +242,7 @@ PYIMP
     write_sync_status "$status_file" "error" "$head_sha" "$deployed_sha" "build failed at $head_sha"
   fi
   run_deryou_tick "$repo_dir" "$live_work_dir"
+  spec_changes_doc_tick "$repo_dir" "$live_work_dir" "$branch"
   python3 "$repo_dir/mini_bunshinkyoku/scripts/publish_live_gist.py" --work "$live_work_dir" --repo "$repo_dir" >/dev/null 2>&1 || true
 
   # Release the sync lock right after the live swap so post-swap cargo tests

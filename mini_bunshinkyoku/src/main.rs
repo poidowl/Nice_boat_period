@@ -2450,6 +2450,7 @@ fn spawn_measurement_sampler(
             m_pct,
             m_ts,
         );
+        publish_bank_slots(&work_dir, &fresh);
         if let Ok(mut fb) = feedback.lock() {
             fb.measurements = fresh;
         }
@@ -2480,6 +2481,79 @@ fn factcheck_tag(src_tag: &'static str, topic: &str) -> &'static str {
     } else {
         src_tag
     }
+}
+
+
+/// Work dir of the running station, for small side files shared with the Python guard.
+static FACTCHECK_WORK_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+fn factcheck_side_off(name: &str) -> bool {
+    FACTCHECK_WORK_DIR.get().map(|w| w.join(name).exists()).unwrap_or(false)
+}
+
+/// Publish exactly the slot keys the live factcheck snapshot (`fb.measurements`) resolves, so the
+/// Python guard passes only slots this bank can fill at that moment. When the cast-name mask still
+/// runs inside slots (cast_mask_keep_slots.off), keys containing a cast name are left out, because
+/// the mask rewrites them before lookup. Off switch: measured_bank_slots.off (file removed).
+fn publish_bank_slots(work_dir: &Path, bank: &mini_bunshinkyoku::factcheck::MeasurementBank) {
+    let path = work_dir.join("measured_bank_slots.json");
+    if work_dir.join("measured_bank_slots.off").exists() {
+        let _ = fs::remove_file(&path);
+        return;
+    }
+    let mask_in_slots = work_dir.join("cast_mask_keep_slots.off").exists();
+    let names = mini_bunshinkyoku::roles::cast_names();
+    let keys: Vec<String> = bank
+        .slot_keys()
+        .into_iter()
+        .filter(|k| !(mask_in_slots && names.iter().any(|n| !n.is_empty() && k.contains(n.as_str()))))
+        .collect();
+    let ts = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let quoted: Vec<String> = keys
+        .iter()
+        .map(|k| format!("\"{}\"", k.replace('\\', "\\\\").replace('"', "\\\"")))
+        .collect();
+    let body = format!("{{\"ts\":{},\"keys\":[{}]}}", ts, quoted.join(","));
+    let tmp = work_dir.join("measured_bank_slots.json.tmp");
+    if fs::write(&tmp, body).is_ok() {
+        let _ = fs::rename(&tmp, &path);
+    }
+}
+
+/// Replace cast names outside `{...}` / `｛...｝` slots only, so a slot key such as
+/// `{PC消費電力}` is not rewritten before the bank lookup.
+fn mask_cast_names_outside_slots(line: &str, masks: &[(String, String)]) -> String {
+    let apply = |seg: &str| {
+        let mut s = seg.to_string();
+        for (name, mask) in masks {
+            s = s.replace(name.as_str(), mask);
+        }
+        s
+    };
+    let chars: Vec<char> = line.chars().collect();
+    let mut out = String::new();
+    let mut seg = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '{' || c == '｛' {
+            let mut j = i + 1;
+            while j < chars.len() && !matches!(chars[j], '}' | '｝' | '{' | '｛') {
+                j += 1;
+            }
+            if j < chars.len() && matches!(chars[j], '}' | '｝') {
+                out.push_str(&apply(&seg));
+                seg.clear();
+                out.extend(&chars[i..=j]);
+                i = j + 1;
+                continue;
+            }
+        }
+        seg.push(c);
+        i += 1;
+    }
+    out.push_str(&apply(&seg));
+    out
 }
 
 /// (stage name, private-use mask) for each manzai stage name in `line`.
@@ -2534,8 +2608,14 @@ fn gate_and_factcheck_utterance_with_facts(
             Vec::new()
         };
         let mut masked_line = raw_line.to_string();
-        for (name, mask) in &masks {
-            masked_line = masked_line.replace(name.as_str(), mask);
+        if factcheck_side_off("cast_mask_keep_slots.off") {
+            for (name, mask) in &masks {
+                masked_line = masked_line.replace(name.as_str(), mask);
+            }
+        } else {
+            // Slot keys are program names, not comedian names: masking `PC` inside
+            // `{PC消費電力}` made a supplied slot unfillable (dropped 09:22:12).
+            masked_line = mask_cast_names_outside_slots(&masked_line, &masks);
         }
         match factcheck_llm_line_with_facts(&masked_line, bank, measured_facts, measured_facts_ts) {
             FactCheckOutcome::Drop { reason } => {
@@ -2642,6 +2722,8 @@ fn main() {
     let started = Instant::now();
     let initial_measurements =
         MeasurementBank::sample_host_and_work(&cfg.work_dir, 0, scene_seq, 0.0, 0);
+    let _ = FACTCHECK_WORK_DIR.set(cfg.work_dir.clone());
+    publish_bank_slots(&cfg.work_dir, &initial_measurements);
     let feedback = Arc::new(Mutex::new(AirFeedbackState {
         live_since_last_beep: 5,
         measurements: initial_measurements,

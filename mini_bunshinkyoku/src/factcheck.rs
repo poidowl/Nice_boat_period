@@ -87,6 +87,13 @@ impl MeasurementBank {
         self.entries.get(&normalize_slot_key(raw_key))
     }
 
+    /// Every key (canonical or alias) this bank resolves, i.e. what `get` can fill.
+    pub fn slot_keys(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.entries.keys().cloned().collect();
+        v.sort();
+        v
+    }
+
     pub fn available_slot_tags(&self) -> Vec<String> {
         self.prompt_keys
             .iter()

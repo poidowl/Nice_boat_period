@@ -5,8 +5,10 @@
 """
 from __future__ import annotations
 
+import json
 import os
 import re
+import time
 from pathlib import Path
 
 # 日本語で使わない簡体字の代表（deryou_kritik の検出と同じ方針の小さな表）。
@@ -510,12 +512,55 @@ SLOT_WORK = Path(os.environ.get("NUKUMI_WORK", str(Path.home() / "nukumi_mac_soz
 _SLOT_RE = re.compile(r"[{｛]([^{}｛｝]{1,24})[}｝]")
 
 
+def _norm_slot_key(k: str) -> str:
+    """Rust factcheck::normalize_slot_key と同じ正規化（全角英数→半角、ASCII 小文字、空白除去）。"""
+    out = []
+    for c in k.strip():
+        o = ord(c)
+        if 0xFF21 <= o <= 0xFF3A or 0xFF41 <= o <= 0xFF5A or 0xFF10 <= o <= 0xFF19:
+            c = chr(o - 0xFEE0)
+        if c.isascii():
+            c = c.lower()
+        if c.isspace():
+            continue
+        out.append(c)
+    return "".join(out)
+
+
+def _cast_names() -> list:
+    names = ["PC", "Mac"]
+    try:
+        combo = json.loads((SLOT_WORK / "manzai_combo.json").read_text(encoding="utf-8"))
+        for role in ("robo", "maru3"):
+            n = (combo.get(role) or {}).get("name")
+            if n and n not in names:
+                names.append(str(n))
+    except Exception:
+        pass
+    return names
+
+
 def slot_passthrough_keys() -> set:
+    """いま放送側の実測バンクが埋められる枠（正規化済みキー）。
+    放送バイナリが fb.measurements のスナップショットを書き出すたびに
+    measured_bank_slots.json を更新するので、それを正とする。無い／古い（90秒超）ときだけ
+    measured_metrics.json に戻り、その場合は芸人名（PC / Mac など）を含むキーを外す
+    （旧バイナリは factcheck 前に芸人名を伏せ字へ置換するので、その枠は埋められない）。
+    止める: slot_passthrough.off（全部通さない）/ slot_bank_snapshot.off（常に旧来の判定）。"""
     if (SLOT_WORK / "slot_passthrough.off").exists():
         return set()
+    if not (SLOT_WORK / "slot_bank_snapshot.off").exists():
+        try:
+            snap = json.loads((SLOT_WORK / "measured_bank_slots.json").read_text(encoding="utf-8"))
+            if time.time() - float(snap.get("ts", 0)) <= 90:
+                return {_norm_slot_key(str(k)) for k in snap.get("keys", []) if str(k).strip()}
+        except Exception:
+            pass
     try:
         import measured_slots as _ms
-        return {str(r["key"]).strip() for r in _ms.available(SLOT_WORK) if r.get("key")}
+        names = _cast_names()
+        return {_norm_slot_key(str(r["key"])) for r in _ms.available(SLOT_WORK)
+                if r.get("key") and not any(n in str(r["key"]) for n in names)}
     except Exception:
         return set()
 
@@ -525,7 +570,7 @@ def mask_live_slots(s: str) -> str:
     keys = slot_passthrough_keys()
     if not keys or not s:
         return s
-    return _SLOT_RE.sub(lambda m: "" if m.group(1).strip() in keys else m.group(0), s)
+    return _SLOT_RE.sub(lambda m: "" if _norm_slot_key(m.group(1)) in keys else m.group(0), s)
 
 
 def clean_en(raw: str, max_chars: int = 100) -> str:
