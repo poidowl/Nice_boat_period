@@ -401,6 +401,10 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - files: mini_bunshinkyoku/scripts/live_autodeploy.py
 - off: none named
 
+## c242ce5 2026-12-17 20:18 JST - live-autodeploy: MACHINE_STATUS points to ONAIR_HOOKUP.md (on-air hookup status)
+- files: mini_bunshinkyoku/scripts/live_autodeploy.py
+- off: none named
+
 ## Off switches referenced in code
 
 - air_watch.off: live dir absent; in mini_bunshinkyoku/scripts/air_watch.py
