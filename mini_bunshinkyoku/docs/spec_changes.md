@@ -99,6 +99,15 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - files: mini_bunshinkyoku/scripts/browser_src_helper.py, mini_bunshinkyoku/scripts/coop_code.py, mini_bunshinkyoku/scripts/coop_layers.py, mini_bunshinkyoku/scripts/coop_visual.py, mini_bunshinkyoku/scripts/manzai_coop.py, mini_bunshinkyoku/scripts/manzai_loop.py, mini_bunshinkyoku/scripts/manzai_mastery.py, mini_bunshinkyoku/scripts/manzai_repo_dig.py, mini_bunshinkyoku/scripts/test_coop_code.py, mini_bunshinkyoku/scripts/test_manzai_mastery.py, mini_bunshinkyoku/scripts/test_manzai_repo_dig.py
 - off: debayashi.off, manzai_debayashi.off, manzai_visual_sync.off
 
+## 74df37f 2026-12-17 10:04 JST - factcheck: keep cast-name mask out of {slot}s ({PC消費電力}/{Mac応答時間}/{Mac消費電力} were dropped unfilled_placeholder because the mask rewrote PC/Mac inside the key); publish the live bank's fillable keys to measured_bank_slots.json and manzai_guard passes only those; auto_sync regenerates docs/spec_changes.md from git log after deploy
+  Off: mini_live_work/cast_mask_keep_slots.off
+  Off: mini_live_work/measured_bank_slots.off
+  Off: mini_live_work/slot_bank_snapshot.off
+  Off: mini_live_work/slot_passthrough.off
+  Off: mini_live_work/spec_changes_doc.off
+- files: mini_bunshinkyoku/scripts/auto_sync_minimal.sh, mini_bunshinkyoku/scripts/manzai_guard.py, mini_bunshinkyoku/scripts/spec_changes_doc.py, mini_bunshinkyoku/src/factcheck.rs, mini_bunshinkyoku/src/main.rs
+- off: cast_mask_keep_slots.off, measured_bank_slots.off, mini_live_work/cast_mask_keep_slots.off, mini_live_work/measured_bank_slots.off, mini_live_work/slot_bank_snapshot.off, mini_live_work/slot_passthrough.off, mini_live_work/spec_changes_doc.off, slot_bank_snapshot.off, slot_passthrough.off, spec_changes_doc.off
+
 ## Off switches referenced in code
 
 - air_watch.off: live dir absent; in mini_bunshinkyoku/scripts/air_watch.py
@@ -108,6 +117,7 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - autonomy_reject_fallback.off: live dir absent; in mini_bunshinkyoku/scripts/manzai_loop.py
 - avatar.off: live dir absent; in mini_bunshinkyoku/scripts/test_avatar_contract.py, mini_bunshinkyoku/src/avatar.rs, mini_bunshinkyoku/src/main.rs, mini_bunshinkyoku/src/stage.rs
 - build_stamp.off: live dir absent; in mini_bunshinkyoku/src/m1_meter.rs
+- cast_mask_keep_slots.off: live dir absent; in mini_bunshinkyoku/src/main.rs
 - coop.off: live dir absent; in mini_bunshinkyoku/scripts/manzai_coop.py, mini_bunshinkyoku/scripts/publish_live_gist.py, mini_bunshinkyoku/scripts/test_coop.py
 - debayashi.off: live dir absent; in mini_bunshinkyoku/scripts/test_manzai_repo_dig.py
 - duo_aizuchi.off: live dir absent; in mini_bunshinkyoku/src/main.rs
@@ -141,6 +151,7 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - manzai_yosou_feint.off: live dir absent; in mini_bunshinkyoku/scripts/manzai_repo_dig.py, mini_bunshinkyoku/scripts/test_manzai_repo_dig.py
 - mc_llm.off: live dir absent; in mini_bunshinkyoku/scripts/manzai_loop.py
 - mc_popup.off: live dir absent; in mini_bunshinkyoku/scripts/test_layout_contract.py, mini_bunshinkyoku/src/layout.rs, mini_bunshinkyoku/src/main.rs
+- measured_bank_slots.off: live dir absent; in mini_bunshinkyoku/src/main.rs
 - measured_slots.off: live dir present (OFF now); in mini_bunshinkyoku/scripts/measured_slots.py
 - mouth_split.off: live dir absent; in mini_bunshinkyoku/src/main.rs, mini_bunshinkyoku/src/roles.rs
 - off..off: live dir absent; in mini_bunshinkyoku/src/nukumi_outfit.rs
@@ -152,9 +163,11 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - self.off: live dir absent; in mini_bunshinkyoku/scripts/manzai_loop.py
 - selfportrait.off: live dir absent; in mini_bunshinkyoku/scripts/manzai_loop.py, mini_bunshinkyoku/scripts/manzai_selfportrait.py, mini_bunshinkyoku/scripts/test_livecoding.py, mini_bunshinkyoku/scripts/test_selfportrait.py
 - selfportrait_v1yield.off: live dir absent; in mini_bunshinkyoku/scripts/manzai_selfportrait.py
+- slot_bank_snapshot.off: live dir absent; in mini_bunshinkyoku/scripts/manzai_guard.py
 - slot_passthrough.off: live dir absent; in mini_bunshinkyoku/scripts/manzai_guard.py
 - soft_pi.off: live dir absent; in mini_bunshinkyoku/src/main.rs
 - sp.off: live dir absent; in mini_bunshinkyoku/scripts/manzai_loop.py, mini_bunshinkyoku/scripts/test_selfportrait.py
+- spec_changes_doc.off: live dir absent; in mini_bunshinkyoku/scripts/auto_sync_minimal.sh, mini_bunshinkyoku/scripts/spec_changes_doc.py
 - st.off: live dir absent; in mini_bunshinkyoku/src/selfportrait.rs
 - sumgame.off: live dir present (OFF now); in mini_bunshinkyoku/scripts/manzai_selfportrait.py, mini_bunshinkyoku/scripts/test_livecoding.py
 - summit.off: live dir absent; in mini_bunshinkyoku/src/main.rs
