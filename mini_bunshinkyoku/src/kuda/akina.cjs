@@ -1215,6 +1215,7 @@ function residual(z) {
 function vowelPitch(count, trace, atlas, question) {
   const strength = new Float64Array(count);
   const pitch = new Float64Array(count);
+  const fall = new Float64Array(count);
   for (let i = 0, begin = 0; i < trace.length; i++) {
     const e = trace[i], next = trace[i+1];
     if (e.r === "#") { begin = i+1; continue; }
@@ -1245,6 +1246,9 @@ function vowelPitch(count, trace, atlas, question) {
         - 14*attack*attack + tail;
       const mix = pitch[t] ? .5+.5*Math.cos(Math.PI*j/left) : 1;
       pitch[t] += mix*(hz-pitch[t]);
+      // A connected run may contain several nuclei. Keep each outgoing
+      // gesture until its centre has passed into the next attack.
+      fall[t] = Math.max(fall[t], Math.max(0,(j+.5)/right));
       strength[t] = Math.max(strength[t],weight);
     }
   }
@@ -1264,7 +1268,7 @@ function vowelPitch(count, trace, atlas, question) {
       pitch[k] = Math.min(495, Math.max(220, 300+(pitch[k]-294)*142/89));
     }
   }
-  return { strength, pitch, progress };
+  return { strength, pitch, progress, fall };
 }
 function emit(curve, centres, {
   voice,
@@ -1320,8 +1324,12 @@ function emit(curve, centres, {
       // Redistribute row power inside the score. Keep the original
       // spectral detail within each band and let the low end return
       // on release. Do not create energy in an empty band.
-      const release = Math.max(0,(voice.progress[t]-.60)/.40);
-      const low = .13 + .32*release**2;
+      // Use the next 20 ms of the planned envelope to catch local releases.
+      const ahead = curve[t+2];
+      const drop = ahead ? Math.max(0, 1-Math.hypot(...ahead)/Math.max(1e-9,Math.hypot(...r))) : 1;
+      const u = Math.min(1,Math.max(voice.fall[t]*.36, (voice.progress[t]-.64)/.23, Math.max(0,drop-.34)*1.28));
+      const release = u*u*(3-2*u);
+      const low = .12 + .59*release;
       const target = [low, .76-low, .15, .09];
       const edges = [1, Math.ceil(1.5*hz/50), Math.ceil(3.5*hz/50), 70, 201];
       const powers = target.map((_,b) => {
@@ -1332,9 +1340,9 @@ function emit(curve, centres, {
       const sum = powers.reduce((a,b) => a+b,0);
       let adjusted = 0;
       for (let b = 0; b < 4; b++) {
-        const gain = Math.min(36, sum*target[b]/Math.max(1e-16,powers[b]));
+        const gain = Math.min(48, sum*target[b]/Math.max(1e-16,powers[b]));
         for (let k = edges[b]; k < edges[b+1]; k++) {
-          z[k] *= 1 + Math.min(1,share/.8)*(gain-1);
+          z[k] *= 1 + Math.min(1,share/.40)*(.84+.16*release)*(gain-1);
           adjusted += z[k];
         }
       }
