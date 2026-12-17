@@ -143,6 +143,14 @@ def finish_segment(st):
     log(event="segment_done", release=seg["release"], results=results)
     st["last_segment"] = {"release": seg["release"], "results": results, "finished": now_jst()}
     st["aired_release"] = seg["release"]
+    # A follow-up is earned by playback, never by a successful build.
+    st.pop("follow", None)
+    nxt = seg.get("follow")
+    if (nxt in ("stable", "flip") and seg.get("step") == "first"
+            and all(r["status"] == "aired" and r["route"] != "fallback" for r in results)):
+        st["follow"] = {"release": seg["release"], "step": nxt, "due": time.time()+180}
+    st["last_segment"]["step"] = seg.get("step")
+    st["last_segment"]["follow"] = st.get("follow")
     st["segment"] = None
     save_state(st)
     publish(st)
@@ -274,13 +282,13 @@ def research_duo(out):
             "_line":line})
 
 
-def start_segment(st, release_dir, sha):
+def start_segment(st, release_dir, sha, step="first"):
     WAVDIR.mkdir(parents=True, exist_ok=True)
-    prefix = "L" + sha[:7]
+    prefix = "L" + sha[:7] + ("" if step == "first" else "_"+step)
     t0 = time.time()
     show = release_dir / "concepts/live/research_show.mjs"
     renderer = show if show.is_file() else RENDER
-    r = subprocess.run(["/usr/sbin/taskpolicy", "-b", "/usr/bin/nice", "-n", "19", NODE, str(renderer), str(release_dir), str(WAVDIR), prefix],
+    r = subprocess.run(["/usr/sbin/taskpolicy", "-b", "/usr/bin/nice", "-n", "19", NODE, str(renderer), str(release_dir), str(WAVDIR), prefix, step],
                        capture_output=True, text=True, timeout=900, env=dict(os.environ, NODE_OPTIONS=""))
     if r.returncode != 0:
         log(event="render_failed", release=sha, err=(r.stderr or r.stdout)[-600:])
@@ -303,6 +311,11 @@ def start_segment(st, release_dir, sha):
                 raise ValueError("clip digest mismatch")
         elif t["what"].get("turn_kind") != "narration":
             raise ValueError("missing clip")
+    if OFF.exists() or (WORK / "manzai.off").exists() or (CUR.exists() and CUR.resolve()!=release_dir):
+        for t in out["turns"]:
+            if t.get("wav"):
+                (WAVDIR / t["wav"]).unlink(missing_ok=True)
+        return
     SPOOL.mkdir(parents=True, exist_ok=True)
     utts = []
     base = int(time.time() * 1000) * 10 + 7
@@ -327,7 +340,7 @@ def start_segment(st, release_dir, sha):
         os.replace(tmp, SPOOL / ("%016d.json" % seq))
         utts.append({"seq": seq, "utterance_id": t["utterance_id"], "wav": t.get("wav"), "wav_sha256": t.get("wav_sha256"),
                      "what": what, "how": t["how"], "artifacts": t["artifacts"]})
-    st["segment"] = {"release": sha, "enqueued_at": time.time(), "utts": utts}
+    st["segment"] = {"release": sha, "step": step, "follow": out.get("follow"), "enqueued_at": time.time(), "utts": utts}
     save_state(st)
     log(event="enqueued", release=sha, render_sec=round(time.time() - t0, 1), seqs=[u["seq"] for u in utts],
         lines=[u["what"]["display_text"] for u in utts])
@@ -351,9 +364,20 @@ def main():
         except FileNotFoundError:
             return
         sha = release_dir.name
+        step = "first"
         if sha == st.get("aired_release"):
-            return
-        start_segment(st, release_dir, sha)
+            nxt = st.get("follow")
+            if not nxt or nxt["release"] != sha or time.time() < nxt["due"]:
+                return
+            if (WORK / "live_follow.off").exists() or sum(1 for _ in SPOOL.glob("*.json")) > 6:
+                return
+            step = nxt["step"]
+            if step not in ("stable", "flip"):
+                return
+            # Consume before starting so a failed render cannot loop.
+            st.pop("follow")
+            save_state(st)
+        start_segment(st, release_dir, sha, step)
 
 
 if __name__ == "__main__":
