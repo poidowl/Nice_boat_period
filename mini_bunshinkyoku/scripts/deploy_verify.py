@@ -65,6 +65,12 @@ def commit_info(sha):
             "files": files, "rust": any(f.startswith(RUST_RE) for f in files), "autorevert_ok": trailer}
 
 
+def is_inert(f):
+    """放送に効かないファイル（docs/ と .md）。それだけのデプロイ（spec_changes.md の自動再生成など）は判定もせず、
+    ほかのデプロイの confounded にも数えない。"""
+    return f.startswith("mini_bunshinkyoku/docs/") or f.endswith(".md")
+
+
 def per10(w, k):
     v = w.get(k) or 0
     return v * 10.0 / max(w["min"], 0.1)
@@ -170,12 +176,15 @@ def run_once():
     if not deploys:
         deploys.append({"sha": sha, "t": mt, "prev": None, "done": True, "first_seen": True})
     elif deploys[-1]["sha"] != sha:
-        deploys.append({"sha": sha, "t": mt, "prev": deploys[-1]["sha"], "done": False})
+        prev = deploys[-1]["sha"]
+        files = [f for f in git("diff", "--name-only", prev, sha).stdout.splitlines() if f]
+        inert = bool(files) and all(is_inert(f) for f in files)
+        deploys.append({"sha": sha, "t": mt, "prev": prev, "done": inert, "inert": inert})
     del deploys[:-40]
     for i, dp in enumerate(deploys):
         if dp.get("done") or now < dp["t"] + WIN + 20:
             continue
-        verdict, sig, bw, aw, note = evaluate(dp["t"], others=[x["t"] for x in deploys])
+        verdict, sig, bw, aw, note = evaluate(dp["t"], others=[x["t"] for x in deploys if not x.get("inert")])
         rng = ("%s..%s" % (dp["prev"], dp["sha"])) if dp.get("prev") else dp["sha"]
         shas = [s for s in git("rev-list", "--reverse", rng).stdout.split() if s][-30:] or [dp["sha"]]
         infos = [commit_info(s) for s in shas]
@@ -230,7 +239,10 @@ def backtest(only, verbose=False):
     rl = sorted(j["ts_ms"] / 1000.0 for j in data["ack"] if j.get("reason") == "restart_lost")
     times = []
     for t, shas in groups:
-        rust = any(commit_info(s)["rust"] for s in shas)
+        infos = [commit_info(s) for s in shas]
+        if all(f and all(is_inert(x) for x in i["files"]) for i in infos for f in [i["files"]]):
+            continue
+        rust = any(i["rust"] for i in infos)
         dt = next((x for x in rl if t <= x <= t + 300), t + 60) if rust else t + 60
         times.append((dt, shas, rust))
     for i, (t, shas, rust) in enumerate(times):
