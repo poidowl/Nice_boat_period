@@ -234,6 +234,14 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - files: mini_bunshinkyoku/scripts/manzai_loop.py, mini_bunshinkyoku/scripts/manzai_mastery.py, mini_bunshinkyoku/scripts/test_manzai_mastery.py, mini_bunshinkyoku/src/house_band.rs, mini_bunshinkyoku/src/main.rs, mini_bunshinkyoku/src/manzai.rs, mini_bunshinkyoku/src/stage.rs
 - off: house_band.off
 
+## c06cced 2026-12-17 14:00 JST - Run the host through AKINA 0.12 whisper compiler and playback with local atlas support
+- files: mini_bunshinkyoku/src/kuda/akina.cjs
+- off: none named
+
+## c85bb0c 2026-12-17 14:00 JST - Show the AKINA whisper route on the broadcast panel
+- files: mini_bunshinkyoku/work/tts_live.jsonl
+- off: none named
+
 ## Off switches referenced in code
 
 - air_watch.off: live dir absent; in mini_bunshinkyoku/scripts/air_watch.py
