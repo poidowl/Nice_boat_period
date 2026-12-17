@@ -205,6 +205,10 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - files: mini_bunshinkyoku/src/kuda/akina.cjs
 - off: none named
 
+## b337c4b 2026-12-17 13:28 JST - feat(stage): restore live AKINA change cards above the diff feed and alternate with LLM I/O
+- files: mini_bunshinkyoku/src/tts_live.rs, mini_bunshinkyoku/work/tts_live.jsonl
+- off: none named
+
 ## Off switches referenced in code
 
 - air_watch.off: live dir absent; in mini_bunshinkyoku/scripts/air_watch.py
