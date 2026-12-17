@@ -286,6 +286,18 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - files: mini_bunshinkyoku/scripts/manzai_loop.py, mini_bunshinkyoku/scripts/manzai_mastery.py, mini_bunshinkyoku/scripts/test_manzai_mastery.py, mini_bunshinkyoku/src/house_band.rs, mini_bunshinkyoku/src/main.rs, mini_bunshinkyoku/src/manzai.rs, mini_bunshinkyoku/src/stage.rs
 - off: rust_nukumi.off
 
+## 84b3507 2026-12-17 14:34 JST - Reinstate voiced AKINA host after reproduction on the whisper baseline
+- files: mini_bunshinkyoku/src/kuda/akina.cjs
+- off: none named
+
+## 583cf11 2026-12-17 14:34 JST - Identify the voiced AKINA build on the live panel
+- files: mini_bunshinkyoku/work/tts_live.jsonl
+- off: none named
+
+## a1bb2f6 2026-12-17 14:38 JST - feat(dry-ice): Showa Kayo floor dry-ice white smoke & hero spotlight beam
+- files: mini_bunshinkyoku/src/stage.rs
+- off: none named
+
 ## Off switches referenced in code
 
 - air_watch.off: live dir absent; in mini_bunshinkyoku/scripts/air_watch.py
