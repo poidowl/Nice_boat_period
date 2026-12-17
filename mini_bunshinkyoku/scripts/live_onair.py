@@ -181,15 +181,40 @@ def research_duo(out):
     turns = out["turns"]
     data = turns[-1]["artifacts"]
     results = data["results"]
+    import ipaddress
+    combo = ml.load_combo(WORK) or {}
+    sources = {}
+    for key in ("maru3", "robo"):
+        sources[key] = "default"
+        if os.environ.get("MANZAI_"+key.upper()+"_URL"):
+            sources[key] = "env"
+            continue
+        candidate = (combo.get(key) or {}).get("url", "")
+        parsed = urlsplit(candidate)
+        default = urlsplit(getattr(args, key+"_url"))
+        try:
+            subnet = ipaddress.ip_network(default.hostname+"/24", strict=False)
+            if (parsed.scheme == default.scheme and parsed.path.rstrip("/") == "/v1"
+                    and parsed.port and not parsed.username and not parsed.password
+                    and not parsed.query and not parsed.fragment and subnet.is_private
+                    and ipaddress.ip_address(parsed.hostname) in subnet):
+                setattr(args, key+"_url", candidate)
+                sources[key] = "cast"
+        except (TypeError, ValueError):
+            pass
     if urlsplit(args.maru3_url).hostname == urlsplit(args.robo_url).hostname:
         data["duo"] = "same_host"
         return
     checks = data["duo"] = []
     lines = []
+    partner = None
+    seed_test = data.get("seedProbe") is not None
     for key, seat, row, job in [
         ("maru3", "Mac", results[0], "成分を残した条件。早とちりするボケ役。"),
         ("robo", "PC", results[1], "成分を減らした条件。早とちりを鋭く突っ込む役。"),
     ]:
+        if seed_test:
+            job = "同じ譜面の初回。早とちりするボケ役。" if seat == "Mac" else "同じ譜面で残差の乱数を変更。早とちりを鋭く突っ込む役。"
         hi, lo = row["highFlux"], row["lowFlux"]
         if hi == lo:
             return
@@ -200,6 +225,11 @@ def research_duo(out):
         brain = ml.Brain(key, url, active or model, seat, timeout=12)
         brain.logprobs_ok = False
         record = {"seat":seat, "condition":row["name"], "expected":expected, "status":"unavailable","model_detected":bool(active)}
+        record["endpoint_source"] = sources[key]
+        record["performer"] = seat
+        if not active and seat == "PC" and partner is not None:
+            brain = partner
+            record["performer"] = "Mac"
         checks.append(record)
         try:
             result = brain.chat(
@@ -223,6 +253,8 @@ def research_duo(out):
                     or ml.guard.beep_count(line)):
                 record["status"] = "guard"
                 continue
+            if seat == "Mac":
+                partner = brain
             lines.append(line)
             record["status"] = "verified_choice"
         except Exception as err:
@@ -235,8 +267,9 @@ def research_duo(out):
     # No generated text is made public in the machine ledger.
     for check, line in zip(checks, lines):
         seat = check["seat"]
+        note = "（Mac代役）" if check["performer"] != seat else ""
         turns.append({"utterance_id":turns[0]["utterance_id"]+"_"+seat,
-            "what":{"role":seat,"turn_kind":"narration","display_text":"研究漫才 "+seat},
+            "what":{"role":seat,"turn_kind":"narration","display_text":"研究漫才 "+seat+note},
             "how":{"method":"local_llm","check":check}, "artifacts":{},
             "_line":line})
 
@@ -286,7 +319,7 @@ def start_segment(st, release_dir, sha):
                "brain": "LIVE %s %s" % (sha[:7], "WAV" if t.get("wav") else "TTS"),
                "topic": "LIVE 実験 %s" % out.get("run", "")}
         if t.get("_line"):
-            obj.update(kind="llm", text=t["_line"], brain="LIVE "+speaker+" LLM")
+            obj.update(kind="llm", text=t["_line"], brain="LIVE "+what["display_text"]+" LLM")
         if t.get("wav"):
             obj["wav"] = "live_onair/" + t["wav"]
         tmp = SPOOL / ("%016d.tmp" % seq)
