@@ -1,1 +1,1 @@
-{"kind":"CODE","file":"akina","title":"ぬくみ　母音の響きを調整","detail":"母音の中心で倍音を音程に合わせる","en":"Follow pitch inside voiced vowels","code":"const maxOrder = steady ? 16 : 8;","result":"間と抑揚は維持 3122e00"}
+{"kind":"CODE","file":"akina","title":"ぬくみ　子音の途中も響きを動かす","detail":"サ行などで母音へ向かう動きを追加","en":"Shape sustained frication into the vowel","code":"const turn = sustained ? Math.sin(Math.PI*u)**2 : 0;","result":"音程と間を維持 7d2352e"}
