@@ -23,8 +23,22 @@ class TechHintTest(unittest.TestCase):
         self.assertTrue(all(tp.pick_hint(rng, 1.0) in tp.TECH_HINTS for _ in range(200)))
 
     def test_hint_reaches_prompt(self):
-        _, user = tp.build_prompt(20, ["ガチャガチャ"], [], "最新テクノロジー")
+        sys_p, user = tp.build_prompt(20, ["ガチャガチャ"], [], "最新テクノロジー")
         self.assertIn("最新テクノロジー", user)
+        self.assertIn("プチ修羅場", sys_p + user)
+
+    def test_all_manzai_loop_topics_pass_format_and_prompt_hygiene(self):
+        import manzai_loop as ml
+        import manzai_repo_dig as rd
+        import manzai_selfportrait as sp
+        self.assertIn("閉まらん自動ドア", ml.TOPICS)
+        self.assertIn("熱すぎるたこ焼き", ml.TOPICS)
+        for t in ml.TOPICS:
+            self.assertIsNone(tp.format_reason(t), f"bad topic format: {t} -> {tp.format_reason(t)}")
+            self.assertTrue(rd.is_prompt_hygiene_clean(t), f"hygiene hit in topic: {t}")
+        free_sys = sp.choose_system("maru3", [])
+        self.assertIn("65-80%", free_sys)
+        self.assertIn("65-80%", sp.TASK_FREE)
 
 
 if __name__ == "__main__":

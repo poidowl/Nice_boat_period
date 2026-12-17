@@ -1420,8 +1420,10 @@ FREE_SUBJECTS = (
 TASK_PARTNER = ("You are going to DRAW YOUR PARTNER {PARTNER} live, by writing an SVG, one line at a time, "
                 "while viewers (and {PARTNER}) watch your code appear.")
 TASK_FREE = ("You are going to DRAW {TITLE} live, by writing an SVG, one line at a time, while viewers watch your code appear. "
-             "Nobody gave you a sheet: design it yourself, cute and readable, with " + FREE_SHAPES + " shapes.")
-ORDER_FREE = ("- Then ONE element per line, back to front (big background shapes first, small details last). "
+             "Nobody gave you a sheet: make it an instant 3-second eye-catcher with " + FREE_SHAPES + " shapes — "
+             "start with a contrasting stage/backdrop shape, fill 65-80% of the 240x240 canvas with an oversized, expressive hero silhouette, "
+             "and include a funny or charming visual twist (big expressive eyes, steam/sparks, dramatic tilt, or comical accessory) — NEVER a tiny icon lost in empty space!")
+ORDER_FREE = ("- Then ONE element per line, back to front (contrasting stage/backdrop first, big 65-80% hero silhouette second, expressive eyes/highlights/gag detail last). "
               "Keep everything inside the canvas.")
 SPEC_FREE = "CANVAS: viewBox=\"0 0 {W} {H}\" (x right, y down). Centre the subject on x={CX}. Everything is a plain filled shape."
 
@@ -1885,11 +1887,12 @@ def choose_system(key: str, recent, own_last: str = "", partner_last: str = "") 
         f"Your last finished drawing: {own}.\n"
         f"{partner}'s last finished drawing: {prev}.\n\n"
         "It is your turn. Choose what YOU want to live-code / draw next as a free picture "
-        "(no reference sheet). Pick one cute, simple subject that can be read clearly with only "
-        "those filled shapes, in about 8 to 20 shapes. Do not pick a self-portrait or a portrait "
+        "(no reference sheet). Hook a cold first-time viewer in 3 seconds: pick one bold, expressive, slightly comical "
+        "character, food giant, creature, or contraption with a fun visual twist (not a plain tiny icon!) that fills 65-80% of the 240x240 canvas "
+        "and reads unmistakably with only those filled shapes, in about 8 to 20 shapes. Do not pick a self-portrait or a portrait "
         f"of {partner}.{avoid}\n\n"
         "Reply with ONE line of JSON only, no markdown fences, no extra text:\n"
-        '{"ja":"short Japanese title","en":"short English subject",'
+        '{"ja":"punchy Japanese title (<=12 chars)","en":"vivid English subject",'
         '"reason":"one short spoken sentence in plain ASCII, at most 16 words, why you want this"}'
     )
 

@@ -1356,24 +1356,23 @@ CONTRACT = ("THE CODE CONTRACT. The code is the BODY of a JavaScript function th
             "syntax (backticks, backslash, this, class, try, do, with, delete, async, await, ..., ?., regex, 'in', instanceof). "
             f"At most {cc.MAX_BYTES} bytes and {cc.MAX_LINES} lines.\n"
             "- NO CONSTANT CENTER GLOW: NEVER place a permanent glowing orb, radial spotlight, or unclosed STAGE.glow(true) blob in the middle of the screen (STAGE.W/2, STAGE.H/2) — it washes out the scene! Keep STAGE.glow(false) by default (only wrap tiny short-lived sparks and immediately call STAGE.glow(false)) and gate any shader flash by transient uPulse.\n"
+            "- 3-SECOND COLD-VIEWER HOOK (NO TINY-DOT SCREENSAVERS!): First-time viewers leave in 2 seconds if they see tiny scattered dots floating in empty black space! Anchor the 390x338 frame with (1) a grounded stage/horizon + multi-plane backdrop, (2) an oversized, instantly recognizable HERO focal subject filling 35-60% of the canvas (~130-220px), and (3) a 4-6 second cause-and-effect climax loop (charge -> launch/impact/eruption -> comic recoil).\n"
             "Skeleton:\n"
-            "const st = STAGE.canvas2d();\n"
-            "const ctx = st.ctx;\n"
-            "const cols = [0xff6e40, 0x40f5b8, 0x4f8bff];\n"
-            "const orbs = [];\n"
-            "for (let i = 0; i < 18; i++) {\n"
-            "  orbs.push({ x: 40 + (i * 53) % 310, y: 40 + (i * 71) % 258, vx: Math.cos(i) * 2.2, vy: Math.sin(i) * 2.2, c: cols[i % 3] });\n"
-            "}\n"
+            "const st = STAGE.canvas2d(), ctx = st.ctx;\n"
+            "let lastPop = -1;\n"
             "return function update(t, dt) {\n"
-            "  STAGE.clear(0x0e1322);\n"
-            "  for (let i = 0; i < orbs.length; i++) {\n"
-            "    const o = orbs[i];\n"
-            "    o.x += o.vx; o.y += o.vy;\n"
-            "    if (o.x < 10 || o.x > STAGE.W - 10) { o.vx = -o.vx; STAGE.pulse(o.x, o.y, 0.9); }\n"
-            "    if (o.y < 10 || o.y > STAGE.H - 10) { o.vy = -o.vy; STAGE.pulse(o.x, o.y, 0.9); }\n"
-            "    ctx.fillStyle = STAGE.hex(o.c);\n"
-            "    ctx.beginPath(); ctx.arc(o.x, o.y, 4, 0, Math.PI * 2); ctx.fill();\n"
-            "  }\n"
+            "  const cyc = (t % 4) / 4, hop = cyc > 0.65 ? Math.sin(((cyc - 0.65) / 0.35) * Math.PI) : 0;\n"
+            "  const sq = hop > 0 ? 1 - hop * 0.18 : 1 + cyc * 0.22, cx = 195 + Math.sin(t * 2.1) * 34, by = 248 - hop * 108;\n"
+            "  const popIdx = Math.floor(t / 4);\n"
+            "  if (cyc > 0.65 && popIdx !== lastPop) { lastPop = popIdx; STAGE.pulse(cx, 248, 1.1); }\n"
+            "  STAGE.clear(0x12192c);\n"
+            "  ctx.fillStyle = STAGE.hex(0x22304d); ctx.fillRect(0, 248, 390, 90);\n"
+            "  ctx.fillStyle = STAGE.rgba(0x070a12, 0.45); ctx.beginPath(); ctx.ellipse(cx, 254, 68 * sq, 14, 0, 0, Math.PI * 2); ctx.fill();\n"
+            "  ctx.fillStyle = STAGE.hex(0xff6e40); ctx.beginPath(); ctx.ellipse(cx, by - 58 / sq, 66 * sq, 58 / sq, 0, 0, Math.PI * 2); ctx.fill();\n"
+            "  ctx.fillStyle = STAGE.hex(0xffe082); ctx.beginPath(); ctx.ellipse(cx, by - 46 / sq, 42 * sq, 34 / sq, 0, 0, Math.PI * 2); ctx.fill();\n"
+            "  ctx.fillStyle = STAGE.hex(0xfffaf0); ctx.beginPath(); ctx.arc(cx - 22, by - 72 / sq, 13, 0, Math.PI * 2); ctx.arc(cx + 22, by - 72 / sq, 13, 0, Math.PI * 2); ctx.fill();\n"
+            "  ctx.fillStyle = STAGE.hex(0x12192c); ctx.beginPath(); ctx.arc(cx - 20 + hop * 3, by - 72 / sq, 6, 0, Math.PI * 2); ctx.arc(cx + 24 + hop * 3, by - 72 / sq, 6, 0, Math.PI * 2); ctx.fill();\n"
+            "  ctx.strokeStyle = STAGE.hex(0x40f5b8); ctx.lineWidth = 4; ctx.beginPath(); ctx.arc(cx, 248, 28 + hop * 95, Math.PI, 0); ctx.stroke();\n"
             "};")
 
 
@@ -1381,15 +1380,15 @@ def goal_system(me: str, call: int, last_piece: str = "", last_lines: int = 0, l
                past_titles: list[str] | None = None, seed_hint: str = "") -> str:
     name, partner = WHO[me], WHO[PARTNER[me]]
     if call == 1:
-        role = ("YOU PROPOSE. PRODUCER'S DIRECTIVE: 'We already know you can code — now unleash your ARTISTIC SENSE!' "
+        role = ("YOU PROPOSE. PRODUCER'S DIRECTIVE: 'We already know you can code — now unleash your ARTISTIC SENSE and stop first-time viewers dead in their tracks within 3 seconds!' "
                 "Be WILDLY IMAGINATIVE, SURREAL, AND UNEXPECTED, and treat the canvas like a living gallery painting, "
-                "indie animated short, or kinetic art piece: prioritize bold composition, evocative color palettes, atmospheric lighting, "
-                "visual storytelling, and unmistakable mood over dry tech demos — NEVER a plain neon grid, plain aurora, or simple orb swirl. "
+                "indie animated short, or kinetic arcade toy: require (1) an oversized 1-second-readable HERO subject filling 35-60% of the frame on a grounded stage, "
+                "and (2) a 4-6 second cause-and-effect climax loop (charge -> launch/collision/eruption -> comic aftermath) — NEVER a plain neon grid, plain aurora, or tiny orb swirl. "
                 "Pitch a GOAL, what counts as DONE, and a minimum line count for the finished code. Say AGREE: YES.")
     elif call == 2:
-        role = ("Your partner proposed the goal below. If it already has strong artistic vision, bold composition, and vivid mood, "
-                "repeat it with AGREE: YES. If it feels like a dry tech demo or lacks artistic flair, REVISE it into something more "
-                "striking, painterly, surreal, and visually unforgettable (still finishable in about 16 cycles) and say AGREE: NO.")
+        role = ("Your partner proposed the goal below. If it already has an oversized 1-second hero silhouette, vivid stage, and a hilarious/dramatic 4-6s action loop, "
+                "repeat it with AGREE: YES. If it feels like a dry tech demo, tiny floating dots, or passive scenery with no action climax, REVISE it into something "
+                "bold, kinetic, surreal, and visually unforgettable (still finishable in about 16 cycles) and say AGREE: NO.")
     else:
         role = ("Your partner revised the goal below. If you can live with it, repeat it with AGREE: YES. If not, counter ONCE with "
                 "AGREE: NO; the meeting closes after this, and the last version is the goal.")
@@ -1418,7 +1417,7 @@ def goal_system(me: str, call: int, last_piece: str = "", last_lines: int = 0, l
         load_note = f" The last piece's LINES was {last_lines}."
     return (BASE.format(me=name, partner=partner) + "\nFirst you two fix the GOAL, what counts as DONE, and LINES "
             "(how many non-empty lines of code the finished scene must have, a minimum). Aim for something wildly imaginative, "
-            "surreal, or hilariously unexpected that viewers will instantly grin at, and pick the visual medium that brings it to life "
+            "surreal, or hilariously unexpected that hooks a cold first-time viewer within 3 seconds, and pick the visual medium that brings it to life "
             "(luminous 2D cartoon/physics animation, chaotic ecosystem/arcade duel, surreal GLSL shader, 2D+shader hybrid, or 3D kinetic sculpture; "
             "no readable text, no external images)."
             + prior + load_note + "\n"
@@ -1426,9 +1425,9 @@ def goal_system(me: str, call: int, last_piece: str = "", last_lines: int = 0, l
             "Reply with EXACTLY these 8 lines and nothing else:\n"
             "JAB: one short tease about your partner's sloppy wording (or about their last piece if there was none yet)\n"
             "THEME: two to four words\n"
-            "GOAL: what scene you are making, at most 10 words\n"
-            "DONE WHEN: what must be visible for it to count as finished, at most 16 words\n"
-            "TITLE_JA: the scene's title in short Japanese, at most 12 characters\n"
+            "GOAL: what oversized hero + kinetic action scene you are making, at most 10 words\n"
+            "DONE WHEN: hero silhouette, stage depth, and periodic climax action visible, at most 16 words\n"
+            "TITLE_JA: punchy tabloid-hook Japanese title (concrete noun + dramatic crisis/action, NEVER a bland single noun), at most 12 characters\n"
             "DONE_JA: the DONE WHEN in short Japanese, at most 30 characters\n"
             f"LINES: a number from {floor} to {line_budget()} (non-empty lines the finished code must have, at least)\n"
             "AGREE: YES or NO")
@@ -1462,10 +1461,13 @@ def turn_system(me: str) -> str:
 def pc_system(me: str = "PC", partner: str = "Mac") -> str:
     return (BASE.format(me=me, partner=partner) + "\nThe GOAL, DONE WHEN, and the minimum CODE LINES are fixed. YOU DO NOT WRITE CODE. "
             "You cannot see the picture: read the code and imagine what it draws (shapes, sizes, positions, colours, "
-            "movement).\n"
+            "movement) and whether a first-time viewer tuning in for 3 seconds would stay or bounce!\n"
             "1. Compare the scene the CODE draws with the GOAL, DONE WHEN, and the line count (CODE LINES now vs the minimum).\n"
             f"2. JAB: one short tease about the sloppy bit in {partner}'s last edit (the code or the scene only).\n"
-            "3. MISSING: list up to 3 things still missing or wrong in the scene, most important first (if the code puts a constant glow, radial spotlight, or permanent STAGE.glow(true) in the center of the screen, list removing that center glare!). "
+            "3. MISSING: list up to 3 things still missing or wrong in the scene, most important first: "
+            "(a) if there is a constant center glow, radial spotlight, or permanent STAGE.glow(true), demand removing that center glare; "
+            "(b) if the canvas is mostly empty dark space or tiny scattered dots (<15px) without an oversized recognizable hero subject (35-60% of frame) and grounded stage, demand building the big hero silhouette & backdrop first; "
+            "(c) if shapes only wobble passively with no periodic 4-6s climax event (launch, collision, eruption, comic mishap), demand adding that spectacle loop! "
             "If nothing at all is missing, write NONE.\n"
             f"4. PICK: the number of the one thing {partner} should do next. Leave PICK out if MISSING is NONE.\n"
             "Be honest: write NONE only when the scene really meets the whole DONE WHEN and the code already has "
@@ -1499,11 +1501,11 @@ def mac_system(me: str = "Mac", partner: str = "PC") -> str:
             "DELETE CAP: When editing existing code, you may delete or replace AT MOST HALF as many lines as you add in that turn "
             "(removed <= floor(added / 2)). Build on top of the existing scene rather than erasing it. Nothing after the code.\n"
             "CRITICAL FOR LIVE VISUALS: Grow the scene progressively across cycles (16 -> 32 -> 64 -> 128 lines per turn). "
-            "ARTISTIC DIRECTION: We already know your coding chops — now show off your ARTISTIC SENSE! "
-            "Craft striking silhouettes, deliberate color harmony, atmospheric depth/lighting contrast, and expressive motion "
-            "rather than cluttered geometric soup. "
+            "ARTISTIC DIRECTION (3-SECOND SCROLL-STOPPER): We already know your coding chops — now hook cold viewers in 3 seconds! "
+            "Fill 35-60% of the 390x338 canvas with an unmistakable multi-part HERO silhouette on a grounded stage (foreground/midground/horizon), "
+            "and drive a 4-6 second periodic action/climax loop (charge, launch, collision, eruption, or slapstick recoil) — NEVER tiny scattered screensaver dots in an empty black void. "
             "On turn 1 (empty CODE), write a COMPLETE, RUNNABLE rough sketch within the turn's line budget "
-            "(basic silhouette, light, and `return function update(t, dt) { ... };`) so the picture starts simple and evolves visibly each cycle. "
+            "(oversized hero silhouette, grounded stage colours, periodic motion beat, and `return function update(t, dt) { ... };`) so viewers immediately see what you are building from turn 1. "
             "On every later turn, keep the scene runnable and NEVER place code after the final `return function update(t, dt)`.\n"
             "Be honest: agree YES only when the scene really meets the whole DONE WHEN and the code has at least the "
             "minimum line count.\n"
@@ -1788,8 +1790,8 @@ def mac_user(piece: dict, pc: dict, note: str = "", memory_note: str = "",
              f"{cyc_hdr} THIS TURN BUDGET: AT MOST {budget} lines "
              "(progressive growth: 16 -> 32 -> 64 -> 128).\n"
              f"CODE now: (empty). Start with CODE: and write a COMPLETE, RUNNABLE rough sketch in AT MOST {budget} lines "
-             "(simple silhouette, 1-2 basic meshes/lights, and `return function update(t, dt) { ... };` at the end) "
-             "so the scene starts minimal on turn 1 and evolves noticeably each cycle.\n")
+             "(grounded horizon/stage, an oversized 35-60% HERO silhouette, a 4-6s periodic motion beat, and `return function update(t, dt) { ... };` at the end — NEVER tiny scattered dots!) "
+             "so cold viewers immediately recognize the hero on turn 1 and watch it evolve each cycle.\n")
     if has_fb:
         s += _FB_MAC_NOTE + "\n"
     if note:

@@ -181,16 +181,17 @@ def design_system(coder_name: str, rev_name: str) -> str:
         f"Theme prompt: {AUTO_LAYERS_PROMPT_JA}\n"
         "Respond with ONLY a single JSON object (no prose outside JSON) describing:\n"
         '{\n'
-        '  "subject": "one concrete, surprising real-world subject (NOT in the AVOID list)",\n'
+        '  "subject": "one concrete, visually magnetic close-up hero subject with lively physical motion (NOT in the AVOID list)",\n'
         '  "layers": [\n'
-        '    {"name": "logic", "role": "what this layer computes", "owner": "Mac", "kind": "js"},\n'
-        '    {"name": "visual", "role": "what this layer draws", "owner": "Mac", "kind": "js"},\n'
+        '    {"name": "logic", "role": "what physical cycle, climax event and motion state this layer computes", "owner": "Mac", "kind": "js"},\n'
+        '    {"name": "visual", "role": "oversized 35-60% hero silhouette, multi-plane stage, materials and specular light", "owner": "Mac", "kind": "js"},\n'
         '    {"name": "shader", "role": "GPU post-process light/material", "owner": "PC", "kind": "shader"}\n'
         '  ]\n'
         '}\n'
         "Rules:\n"
         "- Choose 2 to 4 layers (at least one kind='js' layer, at most one kind='shader' layer).\n"
         "- Layer names must be short lowercase ASCII identifiers (letters/digits/underscore).\n"
+        "- 3-SECOND COLD-VIEWER HOOK: Pick a close-up, unmistakable hero mechanism, creature, craft, or physical phenomenon that fills 35-60% of the frame and has a clear 4-6s periodic action climax (e.g. escapement snap, espresso extraction burst, glassblowing gather, steam locomotive piston stroke, bioluminescent jellyfish pulse) — NEVER distant tiny specks in dark space!\n"
         "- NEVER reuse subjects, silhouettes, or categories from the AVOID list (avoid repeating wheat fields, candles, rainy streets, turbines, sunsets).\n"
         "- Jump across completely different real-world categories each piece (e.g. mechanical watchworks, marine biology, architecture, glassware, kitchen craft, astronomy, musical instruments, trains, botanicals, laboratory physics, textiles, weather).\n"
         "- NO fighters, NO arena, NO sumo.\n"
@@ -230,6 +231,7 @@ def layer_coder_system(me: str, partner: str, layer: dict[str, str]) -> str:
             "- DO NOT call `STAGE.canvas2d()`, DO NOT call `STAGE.shader()`, DO NOT declare top-level `const st`, `const ctx`, `const W`, `const H`, or `const STATE`, and DO NOT write `return function update` — the host bundler already provides those and calls `layer_"
             + nm
             + "(ctx, STATE, t, dt, STAGE)` every frame on a 390x338 canvas (`STAGE.W=390`, `STAGE.H=338`)!\n"
+            "- 3-SECOND COLD-VIEWER COMPOSITION: Frame an unmistakable, oversized HERO focal subject filling 35-60% of the 390x338 canvas with 3 clear depth planes (grounded stage/backdrop, rich hero structure/materials, dynamic foreground motion) and a visible 4-6s periodic action/climax cycle — NEVER tiny scattered dots on an empty dark background!\n"
             "- STRICT <4ms FRAME BUDGET (ZERO `update_slow` DROPS): NEVER loop over `390*338` pixels or large 2D grids every frame! Cache detailed static textures/grain/surfaces ONCE onto an offscreen canvas (`const bg = document.createElement('canvas'); bg.width = 390; bg.height = 338; ... STATE."
             + nm
             + ".bg = bg;`) and draw it in <0.5ms with `ctx.drawImage(STATE."
@@ -307,23 +309,79 @@ def parse_layer_plan(raw_text: str) -> tuple[str, list[dict[str, str]]]:
     return subject, layers_out
 
 
-def starter_code_for_layer(layer: dict[str, str], subject: str) -> str:
+_LOGIC_ONLY_LAYER_NAMES = frozenset({"logic", "physics", "sim", "simulation", "state", "data", "math"})
+_PREVIEW_PALETTES: tuple[tuple[str, str, str, str], ...] = (
+    ("0x162238", "0x243654", "0xff7a45", "0x48f0c8"),
+    ("0x1b2832", "0x2b3f4e", "0xf4b942", "0x67d5f8"),
+    ("0x231b2e", "0x372a47", "0xff6b8b", "0xffd166"),
+    ("0x162925", "0x23403a", "0xf29e4c", "0x8ce99a"),
+    ("0x241d18", "0x3a2e25", "0xe8a85a", "0x7cc6fe"),
+    ("0x1a2230", "0x2c394f", "0x56cfe1", "0xff9f1c"),
+)
+
+
+def _subject_preview_palette(subject: str) -> tuple[str, str, str, str]:
+    h = 2166136261
+    for b in (subject or "stage").encode("utf-8", "ignore"):
+        h = ((h ^ b) * 16777619) & 0xFFFFFFFF
+    return _PREVIEW_PALETTES[h % len(_PREVIEW_PALETTES)]
+
+
+def starter_code_for_layer(
+    layer: dict[str, str],
+    subject: str,
+    *,
+    draw_preview: bool | None = None,
+) -> str:
     name = layer["name"]
     role = layer.get("role") or name
     if layer.get("kind") == "shader":
         return cs.STARTER_SHADER
+    clean_subj = re.sub(r"[^\x20-\x7e]+", " ", (subject or "scene")).replace("*/", " ").strip()[:64]
+    show_underpaint = (name not in _LOGIC_ONLY_LAYER_NAMES) if draw_preview is None else bool(draw_preview)
+    if not show_underpaint:
+        return (
+            f"// Layer: {name} ({role}) | Subject: {clean_subj}\n"
+            f"function layer_{name}(ctx, STATE, t, dt, STAGE) {{\n"
+            f"  const W = STAGE.W, H = STAGE.H;\n"
+            f"  if (!STATE.{name}) STATE.{name} = {{ phase: 0, pulse: 0 }};\n"
+            f"  STATE.{name}.phase += dt;\n"
+            f"  STATE.{name}.pulse = 0.5 + 0.5 * Math.sin(t * 1.6);\n"
+            f"}}\n"
+        )
+    sky_c, flr_c, hero_c, acc_c = _subject_preview_palette(subject)
     return (
-        f"// Layer: {name} ({role}) | Subject: {subject}\n"
+        f"// Layer: {name} ({role}) | Subject: {clean_subj}\n"
         f"function layer_{name}(ctx, STATE, t, dt, STAGE) {{\n"
-        f"  const W = STAGE.W, H = STAGE.H;\n"
+        f"  const W = STAGE.W, H = STAGE.H, cyc = (t % 4.5) / 4.5;\n"
         f"  if (!STATE.{name}) STATE.{name} = {{ phase: 0 }};\n"
         f"  STATE.{name}.phase += dt;\n"
+        f"  const hop = cyc > 0.68 ? Math.sin(((cyc - 0.68) / 0.32) * Math.PI) : 0;\n"
+        f"  const cx = W * 0.5 + Math.sin(t * 1.4) * 28, hy = 236 - hop * 54, sq = 1 + (0.2 - hop * 0.3) * Math.sin(t * 3.2);\n"
+        f"  ctx.fillStyle = STAGE.hex({sky_c}); ctx.fillRect(0, 0, W, 242);\n"
+        f"  ctx.fillStyle = STAGE.hex({flr_c}); ctx.fillRect(0, 242, W, H - 242);\n"
+        f"  ctx.fillStyle = STAGE.rgba(0x050811, 0.42); ctx.beginPath(); ctx.ellipse(cx, 248, 72 * sq, 14, 0, 0, Math.PI * 2); ctx.fill();\n"
+        f"  ctx.fillStyle = STAGE.hex({hero_c}); ctx.beginPath(); ctx.ellipse(cx, hy - 56 / sq, 68 * sq, 58 / sq, 0, 0, Math.PI * 2); ctx.fill();\n"
+        f"  ctx.strokeStyle = STAGE.hex({acc_c}); ctx.lineWidth = 3; ctx.beginPath(); ctx.arc(cx, hy - 56 / sq, 82 + hop * 26, 0.2 + t * 0.9, 2.3 + t * 0.9); ctx.stroke();\n"
+        f"  ctx.beginPath(); ctx.arc(cx, hy - 56 / sq, 82 + hop * 26, 3.3 + t * 0.9, 5.4 + t * 0.9); ctx.stroke();\n"
         f"}}\n"
     )
 
 
 def init_layer_codes(plan: list[dict[str, str]], subject: str) -> dict[str, str]:
-    return {layer["name"]: starter_code_for_layer(layer, subject) for layer in plan}
+    js_layers = [lyr for lyr in plan if lyr.get("kind") != "shader"]
+    preview_nm = ""
+    if js_layers:
+        vis_cand = next((lyr["name"] for lyr in js_layers if lyr["name"] not in _LOGIC_ONLY_LAYER_NAMES), "")
+        preview_nm = vis_cand or js_layers[-1]["name"]
+    return {
+        layer["name"]: starter_code_for_layer(
+            layer,
+            subject,
+            draw_preview=(layer["name"] == preview_nm) if layer.get("kind") != "shader" else False,
+        )
+        for layer in plan
+    }
 
 
 def target_layer_for_turn(plan: list[dict[str, str]], turn: int) -> dict[str, str]:

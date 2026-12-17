@@ -314,6 +314,40 @@ class TestCoopLayersHardening(unittest.TestCase):
             "mini_bunshinkyoku",
         )
 
+    def test_starter_layers_render_immediate_stage_preview_without_pitch_black_turn(self):
+        plan = [dict(x) for x in cl.DEFAULT_PLAN]
+        codes = cl.init_layer_codes(plan, "Espresso extraction")
+        # Logic starter stays lightweight state-only; visual starter renders an animated horizon + hero preview (<30L)
+        self.assertNotIn("fillRect", codes["logic"])
+        self.assertIn("fillRect", codes["visual"])
+        self.assertIn("ellipse", codes["visual"])
+        vis_ne = sum(1 for ln in codes["visual"].splitlines() if ln.strip())
+        self.assertLess(vis_ne, 30, "starter visual must stay well below 45-line layer_shrunk guard")
+
+        # Editing logic on Turn 2 keeps the visual underpainting alive and passes Node runtime check
+        new_logic = (
+            "function layer_logic(ctx, STATE, t, dt, STAGE) {\n"
+            "  if (!STATE.logic) STATE.logic = { pressure: 0 };\n"
+            "  STATE.logic.pressure = 0.5 + 0.5 * Math.sin(t * 2.0);\n"
+            "}\n"
+        )
+        ok, bundled, rsn = cl.validate_layer_edit(plan, "logic", new_logic, codes)
+        self.assertTrue(ok, rsn)
+        self.assertIn("ellipse", bundled)
+
+        # Custom-named layers without a literal 'visual' name still assign preview to one JS layer
+        custom_plan = [
+            {"name": "physics", "role": "forces", "owner": "Mac", "kind": "js"},
+            {"name": "aquarium", "role": "jellyfish hero", "owner": "Mac", "kind": "js"},
+        ]
+        custom_codes = cl.init_layer_codes(custom_plan, "Bioluminescent jellyfish")
+        self.assertNotIn("fillRect", custom_codes["physics"])
+        self.assertIn("ellipse", custom_codes["aquarium"])
+        self.assertNotEqual(
+            cl._subject_preview_palette("Espresso extraction"),
+            cl._subject_preview_palette("Deep sea submarine"),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
