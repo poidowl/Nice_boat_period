@@ -857,7 +857,7 @@ use crate::kuda::{mouth_spans, text, MoraEvent, TimedUtterance};
 
 // AKINA 0.12 compiler + synthetic whisper atlas + Sparkless, embedded in
 // the binary so an atomic station update cannot pair mismatched versions.
-fn whisper(text: &str, events: &mut [MoraEvent]) -> Option<TimedUtterance> {
+fn whisper(text: &str, timing: &[TimedMora], events: &mut [MoraEvent]) -> Option<TimedUtterance> {
     use std::process::{Command, Stdio};
     use std::io::Write;
     let mut child = ["node", "/opt/homebrew/bin/node", "/usr/local/bin/node", "/usr/bin/node"]
@@ -871,7 +871,7 @@ fn whisper(text: &str, events: &mut [MoraEvent]) -> Option<TimedUtterance> {
     let word = |i: usize| -> Option<usize> {
         Some(u32::from_le_bytes(bytes.get(i..i+4)?.try_into().ok()?) as usize)
     };
-    if events.is_empty() || word(0)? != 2*events.len() { return None; }
+    if events.is_empty() || timing.len() != events.len() || word(0)? != 2*events.len() { return None; }
     let audio = bytes.get(4+8*events.len()..)?;
     if audio.is_empty() || audio.len()%960 != 0 { return None; }
     let ticks = audio.len()/960;
@@ -887,7 +887,18 @@ fn whisper(text: &str, events: &mut [MoraEvent]) -> Option<TimedUtterance> {
         starts.push(start);
         centres.push(centre);
     }
-    for (i,e) in events.iter_mut().enumerate() {
+    for i in 0..events.len() {
+        // AKINA 0.12 (`options.long = true`) rewrites same-clause `ヨ`/`*ョ` + `ウ` to `/o:/`
+        // (`きょう` == `きょー`, `ようてつ` == `よーてつ`). Project that exact vowel onto
+        // `events` after synthesis so `mouth` matches the `/o:/` waveform with 0-bit PCM change.
+        let akina_yo_long = i > 0
+            && timing[i - 1].source.end == timing[i].source.start
+            && (events[i - 1].raw == "ヨ" || events[i - 1].raw.ends_with('ョ'))
+            && events[i].raw == "ウ";
+        let e = &mut events[i];
+        if akina_yo_long {
+            e.v = Some(text::Vowel::O);
+        }
         let end = starts.get(i+1).copied().unwrap_or(ticks).min(centres[i]+7);
         if end <= starts[i] { return None; }
         let fraction = ((e.c_end-e.a)/(e.e-e.a).max(0.01)).clamp(0.,1.);
@@ -945,7 +956,7 @@ fn timed_station(reading: &str, targets: &[&str], allow_whisper: bool) -> Result
         && std::env::var("KOE_MC_AKINA").as_deref() != Ok("0") {
         // Keep the old score intact if the compiler rejects a reading.
         let mut original = events;
-        if let Some(voice) = whisper(&text, &mut original) { return Ok(voice); }
+        if let Some(voice) = whisper(&text, &sc.timing, &mut original) { return Ok(voice); }
         eprintln!("[MC] AKINA unavailable or reading unsupported, using Summit");
         return timed_station(reading, targets, false);
     }
@@ -2152,5 +2163,71 @@ fn akina_aim_stops_at_rests_and_preserves_carrier() {
             assert_eq!(a[..4], b[..4]);
             assert_eq!(a[32..], b[32..]);
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn proof_long_vowel_preserves_pcm_fingerprint_and_whisper_yo_holds() {
+    let pcm_fnv1a = |pcm: &[i16]| -> u64 {
+        pcm.iter().flat_map(|x| x.to_le_bytes()).fold(
+            0xcbf29ce484222325u64,
+            |h, byte| (h ^ u64::from(byte)).wrapping_mul(0x100000001b3),
+        )
+    };
+    for allow_whisper in [true, false] {
+        for (spelling, expected) in [("ねー", "e"), ("のー", "o"), ("なーー", "a"), ("ウォー", "o")] {
+            let sc = score(&text::summit_mora_text(spelling), 1.0).unwrap();
+            assert_eq!(sc.events[1].v, Some(expected));
+            let rendered = timed_station(spelling, &[], allow_whisper).unwrap();
+            for &start in &rendered.mora_starts_ms[1..] {
+                let span = rendered
+                    .mouth
+                    .iter()
+                    .find(|s| s.start_ms <= start && start < s.end_ms)
+                    .unwrap();
+                assert_eq!(span.shape, expected, "{spelling} (whisper={allow_whisper}) at {start} ms");
+            }
+        }
+        for (small, bar) in [("ねぇ", "ねー"), ("のぉ", "のー")] {
+            let a = timed_station(small, &[], allow_whisper).unwrap();
+            let b = timed_station(bar, &[], allow_whisper).unwrap();
+            assert_eq!(pcm_fnv1a(&a.pcm), pcm_fnv1a(&b.pcm));
+            assert_eq!(a.pcm, b.pcm);
+            assert_eq!(a.mora_starts_ms, b.mora_starts_ms);
+            assert_eq!(a.mouth, b.mouth);
+        }
+    }
+    let kyo_u = timed("きょう", &[]).unwrap();
+    if kyo_u.voice_route == "AKINA / FS01 / Sparkless" {
+        for (ou, bar) in [
+            ("きょう", "きょー"),
+            ("よう", "よー"),
+            ("ようてつ", "よーてつ"),
+            ("しょう", "しょー"),
+        ] {
+            let a = timed(ou, &[]).unwrap();
+            let b = timed(bar, &[]).unwrap();
+            assert_eq!(a.voice_route, "AKINA / FS01 / Sparkless");
+            assert_eq!(pcm_fnv1a(&a.pcm), pcm_fnv1a(&b.pcm), "{ou} vs {bar} PCM fingerprint");
+            assert_eq!(a.pcm, b.pcm);
+            assert_eq!(a.mora_starts_ms, b.mora_starts_ms);
+            assert_eq!(a.mouth, b.mouth, "{ou} vs {bar} mouth spans");
+            let hold_start = a.mora_starts_ms[1];
+            let hold_span = a
+                .mouth
+                .iter()
+                .find(|s| s.start_ms <= hold_start && hold_start < s.end_ms)
+                .unwrap();
+            assert_eq!(hold_span.shape, "o", "{ou} mora 1 must sustain 'o', not 'u'");
+        }
+        let paused = timed("よ、う", &[]).unwrap();
+        let u_start = paused.mora_starts_ms[1];
+        let u_span = paused
+            .mouth
+            .iter()
+            .find(|s| s.start_ms <= u_start && u_start < s.end_ms)
+            .unwrap();
+        assert_eq!(u_span.shape, "u", "paused 'よ、う' must keep 'u' across clause boundary");
     }
 }

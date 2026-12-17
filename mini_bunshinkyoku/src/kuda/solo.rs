@@ -3235,4 +3235,27 @@ mod manzai_reading_contract_tests {
         assert!(validate_manzai_reading("画面が読める", "画面がよめる").is_err());
         assert!(validate_manzai_reading("もうええわ", "もうええわ！").is_ok());
     }
+
+    #[test]
+    fn duo_long_vowels_sustain_resolved_mouth_with_identical_pcm() {
+        let tmp = std::env::temp_dir().join("koe_duo_long_vowel_mouth_test");
+        let _ = std::fs::create_dir_all(&tmp);
+        for who in ["PC", "Mac"] {
+            let opts = crate::kuda::default_speaker_options(who);
+            for (alt, bar, expected) in [("ねぇ", "ねー", "e"), ("のう", "のー", "o"), ("ようてつ", "よーてつ", "o")] {
+                let a = duo(who, alt, None, &tmp, &opts).unwrap();
+                let b = duo(who, bar, None, &tmp, &opts).unwrap();
+                assert_eq!(a.pcm, b.pcm, "{who}: {alt} vs {bar} PCM must match bit-for-bit");
+                assert_eq!(a.mora_starts_ms, b.mora_starts_ms);
+                assert_eq!(a.mouth, b.mouth);
+                let hold_start = b.mora_starts_ms[1];
+                let span = b
+                    .mouth
+                    .iter()
+                    .find(|s| s.start_ms <= hold_start && hold_start < s.end_ms)
+                    .unwrap();
+                assert_eq!(span.shape, expected, "{who}: {bar} mora 1 mouth");
+            }
+        }
+    }
 }

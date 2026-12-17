@@ -3409,6 +3409,40 @@ mod tests {
         assert_eq!(MOUTH_KEYS[top], "u");
     }
 
+    #[test]
+    fn proof_long_vowel_sets_avatar_target() {
+        use crate::kuda::synth::solo::summit_voice_checked;
+        let rn = RustNukumi::new(assets().unwrap());
+        for (reading, expected) in [("ねー", "e"), ("のー", "o")] {
+            let utterance = summit_voice_checked(reading, &[]).unwrap();
+            let start = utterance.mora_starts_ms[1];
+            let lip = LipInput {
+                speaking: true,
+                level: 0.5,
+                spans: &utterance.mouth,
+                t_ms: Some(start + 60 - LIP_AHEAD_MS),
+                ..Default::default()
+            };
+            let (weights, _) = rn.mouth_target(&lip);
+            assert_eq!(weights[key_index("-")], 0.0, "{reading} rest weight");
+            assert_eq!(weights[key_index(expected)], 1.0, "{reading} {expected} weight");
+        }
+        let kyo = summit_voice_checked("きょう", &[]).unwrap();
+        if kyo.voice_route == "AKINA / FS01 / Sparkless" {
+            let start = kyo.mora_starts_ms[1];
+            let lip = LipInput {
+                speaking: true,
+                level: 0.5,
+                spans: &kyo.mouth,
+                t_ms: Some(start + 60 - LIP_AHEAD_MS),
+                ..Default::default()
+            };
+            let (weights, _) = rn.mouth_target(&lip);
+            assert_eq!(weights[key_index("u")], 0.0, "きょう must not pucker to u on AKINA long o");
+            assert_eq!(weights[key_index("o")], 1.0, "きょう must sustain o on AKINA long o");
+        }
+    }
+
     /// `cargo test --release rust_nukumi_frame_cost -- --ignored --nocapture`
     #[test]
     #[ignore]
