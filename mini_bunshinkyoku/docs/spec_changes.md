@@ -473,6 +473,10 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - files: mini_bunshinkyoku/src/air.rs, mini_bunshinkyoku/src/kuda/akina.cjs, mini_bunshinkyoku/src/kuda/mod.rs, mini_bunshinkyoku/src/kuda/summit.rs, mini_bunshinkyoku/src/main.rs, mini_bunshinkyoku/work/tts_live.jsonl
 - off: join.off, soft_pi.off
 
+## 371520d 2026-12-18 08:37 JST - LIVE host runner: publish full stdout of every finished host job to LIVE_MACHINE results/jobs/<host>/<id> (5 MB cap with note); result_file in status.json and MACHINE_STATUS.md; run_private_script stays numbers-only
+- files: mini_bunshinkyoku/scripts/live_host_job.py, mini_bunshinkyoku/scripts/live_hosts.py
+- off: live_autodeploy.off, live_runner.off
+
 ## Off switches referenced in code
 
 - air_watch.off: live dir absent; in mini_bunshinkyoku/scripts/air_watch.py
