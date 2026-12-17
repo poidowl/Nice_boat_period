@@ -1,2 +1,2 @@
-{"kind":"CODE","file":"akina","title":"ぬくみの声　母音の聞き分け","detail":"母音ごとの響きの違いを残す","en":"Preserve the shape of each vowel","code":"const blend = .32 + .55*release;","result":"音の抜け際で補正を強める"}
-{"kind":"CODE","file":"akina","title":"ぬくみの声　響きの移り変わり","detail":"20ミリ秒先の強さから変化を予測","en":"Read the next 20 ms of the speech score","code":"const ahead = curve[t+2];","result":"音程と話す間隔の指定は維持"}
+{"kind":"CODE","file":"akina","title":"ぬくみの声　母音の動き","detail":"母音の途中で低い成分を引く","en":"Let upper harmonics carry the vowel","code":"const low = .12 + .59*release - .07*open;","result":"声の抜け際で低い響きを戻す"}
+{"kind":"TEST","file":"akina","title":"ぬくみの声　長い進行台詞","detail":"変更前後で口の動きの時刻を比較","en":"Compare speech timing before and after","code":"AKINA > FS01 > Sparkless","result":"長い台詞２本で時刻が一致"}
