@@ -185,6 +185,10 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - files: mini_bunshinkyoku/src/kuda/solo.rs, mini_bunshinkyoku/src/kuda/summit.rs, mini_bunshinkyoku/src/rust_nukumi.rs
 - off: none named
 
+## d0febe5 2026-12-17 12:37 JST - feat(mc): preserve vowel contours while brightening AKINA excitation and connecting sonorants
+- files: mini_bunshinkyoku/src/kuda/akina.cjs
+- off: none named
+
 ## Off switches referenced in code
 
 - air_watch.off: live dir absent; in mini_bunshinkyoku/scripts/air_watch.py
