@@ -1868,6 +1868,61 @@ fn mix_sfx_cue(samples: &mut Vec<i16>, sr: u32, cue: &str) {
                 })
                 .collect()
         }
+        "tub_bonk" => {
+            // Showa Dorifu / Shinkigeki aluminum washtub ("Kanedarai") metallic impact clang!
+            let n = (sr as usize * 440) / 1000;
+            let mut rng: u32 = 0x7A2A_1975;
+            (0..n)
+                .map(|i| {
+                    rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let noise = ((rng >> 16) as f32 / 32768.0) - 1.0;
+                    let t = i as f32 / sr_f;
+                    let wob = 1.0 + 0.009 * (2.0 * std::f32::consts::PI * 24.0 * t).sin();
+                    let hit = noise * (-t * 52.0).exp() * 0.55;
+                    let m1 = (2.0 * std::f32::consts::PI * 348.0 * wob * t).sin() * (-t * 8.5).exp() * 0.42;
+                    let m2 = (2.0 * std::f32::consts::PI * 554.0 * wob * t).sin() * (-t * 11.0).exp() * 0.32;
+                    let m3 = (2.0 * std::f32::consts::PI * 892.0 * wob * t).sin() * (-t * 14.5).exp() * 0.24;
+                    let m4 = (2.0 * std::f32::consts::PI * 1318.0 * t).sin() * (-t * 21.0).exp() * 0.18;
+                    (hit + m1 + m2 + m3 + m4) * 0.34
+                })
+                .collect()
+        }
+        "hyoshigi" => {
+            // Edo/Showa Yose hardwood clappers ("Chon, chon!")
+            let n = (sr as usize * 380) / 1000;
+            let second = (sr as usize * 185) / 1000;
+            let mut rng: u32 = 0x4E05_1603;
+            (0..n)
+                .map(|i| {
+                    rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let noise = ((rng >> 16) as f32 / 32768.0) - 1.0;
+                    let local_i = if i >= second { i - second } else { i };
+                    let lt = local_i as f32 / sr_f;
+                    let env = (-lt * 56.0).exp();
+                    let w1 = (2.0 * std::f32::consts::PI * 1840.0 * lt).sin() * 0.48;
+                    let w2 = (2.0 * std::f32::consts::PI * 2790.0 * lt).sin() * 0.34;
+                    let w3 = (2.0 * std::f32::consts::PI * 3620.0 * lt).sin() * 0.18;
+                    (w1 + w2 + w3 + noise * 0.28) * env * 0.36
+                })
+                .collect()
+        }
+        "jackpot_bell" => {
+            // 70s American Prime-Time Quiz & Vegas Game-Show rapid brass bell cascade!
+            let n = (sr as usize * 480) / 1000;
+            let step = (sr as usize * 86) / 1000;
+            (0..n)
+                .map(|i| {
+                    let strike_i = if step > 0 { i % step } else { i };
+                    let lt = strike_i as f32 / sr_f;
+                    let env = (-lt * 22.0).exp();
+                    let b1 = (2.0 * std::f32::consts::PI * 1318.5 * lt).sin() * 0.50;
+                    let b2 = (2.0 * std::f32::consts::PI * 1975.5 * lt).sin() * 0.32;
+                    let b3 = (2.0 * std::f32::consts::PI * 2637.0 * lt).sin() * 0.18;
+                    let fade = (1.0 - 0.25 * i as f32 / n.max(1) as f32).max(0.0);
+                    (b1 + b2 + b3) * env * fade * 0.30
+                })
+                .collect()
+        }
         _ => return,
     };
     if samples.len() < sfx.len() {

@@ -1630,6 +1630,10 @@ VALID_BAND_CUES = frozenset({
     "drumroll",
     "outro",
     "opener",
+    "kanedarai",
+    "yose",
+    "jackpot",
+    "cancan",
 })
 
 _BAND_STING_SFX: dict[str, str] = {
@@ -1641,6 +1645,10 @@ _BAND_STING_SFX: dict[str, str] = {
     "walk_on": "chime",
     "drumroll": "drumroll",
     "sad_trombone": "",
+    "kanedarai": "tub_bonk",
+    "yose": "hyoshigi",
+    "jackpot": "jackpot_bell",
+    "cancan": "applause",
 }
 
 _BAND_STING_VARIANTS: dict[str, tuple[tuple[str, str, int, str], ...]] = {
@@ -1675,7 +1683,50 @@ _BAND_STING_VARIANTS: dict[str, tuple[tuple[str, str, int, str], ...]] = {
         ("♪ タララッ、パッパラー、ショータイム！｜たららっ、ぱっぱらー、しょーたいむ！", "[House Band] Ta-da-da, pa-pa-raa, SHOWTIME!", 0, "happy"),
         ("♪ パッパラー、ズンチャッ、ショータイム！｜ぱっぱらー、ずんちゃっ、しょーたいむ！", "[House Band] Pa-pa-raa, ba-da-bap, SHOWTIME!", 0, "happy"),
     ),
+    "kanedarai": (
+        ("♪ カーンッ、ズコーッ！｜かーんっ、ずこーっ！", "[House Band] KAAN! Zukooh! (Falling Washtub!)", -20, "shocked"),
+        ("♪ ガシャーン、ズコーッ！｜がしゃーん、ずこーっ！", "[House Band] GASHAAN! Zukooh!", -20, "shocked"),
+    ),
+    "yose": (
+        ("♪ テケレッツノ、パッ、ヨイショー！｜てけれっつの、ぱっ、よいしょー！", "[House Band] Tekeretsu-no-pa, YOISHO!", -15, "happy"),
+        ("♪ トテチテター、ヨイショー！｜とてちてたー、よいしょー！", "[House Band] Tote-chite-taa, YOISHO!", -15, "happy"),
+    ),
+    "jackpot": (
+        ("♪ ピンポンピンポーン、ジャックポットォ！｜ぴんぽんぴんぽーん、じゃっくぽっとぉ！", "[House Band] Ding-ding-ding-ding, JACKPOT!", -30, "happy"),
+        ("♪ ピンポンピンポーン、大当たりィ！｜ぴんぽんぴんぽーん、おおあたりぃ！", "[House Band] Ding-ding-ding-ding, GRAND PRIZE!", -30, "happy"),
+    ),
+    "cancan": (
+        ("♪ タリラリラーン、カンカーン！｜たりらりらーん、かんかーん！", "[House Band] Ta-ri-ra-ri-raan, CAN-CAN!", -30, "happy"),
+    ),
 }
+
+WORLD_SHOW_FLAVORS_EN: tuple[tuple[str, str], ...] = (
+    (
+        "american_late_night",
+        "World Showbiz Flavor (American Late-Night Desk Show): Channel classic Tonight-Show / late-night comedy desk swagger — razor-sharp playful roasts, crisp punchlines, and infectious crowd work!",
+    ),
+    (
+        "japanese_yose_oogiri",
+        "World Showbiz Flavor (Japanese Yose & Oogiri Zabuton Show): Channel classic Showa Yose & Oogiri wit — stack clever mitate wordplay and twisty punchlines like you're aiming for ten golden Zabuton cushions!",
+    ),
+    (
+        "showa_dorifu_slapstick",
+        "World Showbiz Flavor (Showa Dorifu & Shinkigeki Slapstick Variety): Channel big physical & visual slapstick comedy — build outrageous escalations worthy of a falling metal Kanedarai tub and a full-studio Zukkoke!",
+    ),
+    (
+        "vegas_quiz_jackpot",
+        "World Showbiz Flavor (70s Prime-Time Quiz & Vegas Jackpot Game Show): Channel high-stakes game-show showmanship — hype live numbers, parameters, and reveals like million-dollar jackpot bells!",
+    ),
+    (
+        "euro_vaudeville_cancan",
+        "World Showbiz Flavor (European Music-Hall & Absurdist Cabaret): Channel Monty-Python / Moulin-Rouge vaudeville madness — deadpan premises accelerating into gloriously absurd high-tempo comedy!",
+    ),
+)
+
+
+def world_show_flavor_en(round_no: int) -> str:
+    idx = max(0, int(round_no or 1) - 1) % len(WORLD_SHOW_FLAVORS_EN)
+    return WORLD_SHOW_FLAVORS_EN[idx][1]
 
 
 @dataclass(frozen=True)
@@ -1711,16 +1762,20 @@ def plan_opening_bumper_sting(
     prev_piece_title: str = "",
     variant_seed: int = 0,
 ) -> HouseBandSting | None:
-    """Fires the Broadway/Tonight-Show Curtain-Up Opener (`opener` + studio applause)
-    when the comedy show raises its curtain (`round_no == 1`), switches to a brand-new
-    livecoding creation, or returns from a commercial/act bumper (`round_no % 2 == 1`)."""
+    """Fires an East-and-West Curtain-Up Opener (`opener` Broadway brass, `yose` Edo/Showa
+    debayashi + hyoshigi, or `cancan` Euro Music-Hall sprint) on show opening (`round_no == 1`),
+    brand-new livecoding creation switches, or odd act-break returns."""
     if not is_livecoding or round_no <= 0:
         return None
     cur_title = (piece_title or "").strip()
     old_title = (prev_piece_title or "").strip()
     piece_switched = bool(cur_title and old_title and cur_title != old_title)
-    if round_no == 1 or piece_switched or (round_no % 2 == 1):
+    if round_no == 1:
         return make_house_band_sting("opener", variant_seed)
+    if piece_switched or (round_no % 2 == 1):
+        cycle = ("opener", "yose", "cancan")
+        cue = cycle[((round_no // 2) + (1 if piece_switched else 0)) % len(cycle)]
+        return make_house_band_sting(cue, variant_seed)
     return None
 
 
@@ -1757,6 +1812,12 @@ _DRUMROLL_DIGS = frozenset({
 _BAND_DRUMROLL_SETUP_HEAD = re.compile(
     r"^(?:えっ?[、？?…\s]*(?:ちょっと)?|ん[？?…]|いや(?:ちょっと)?待(?:て|って)|ちょっと待(?:て|って)|はあ[？?]|まさか[、…\s])"
 )
+_SHOWA_SLAPSTICK_TSUKKOMI_RE = re.compile(
+    r"(?:なんでやねん|アホか|あほか|やかまし|誰が|どないなっとん|ボケェ|ズコー)"
+)
+_JACKPOT_PAYOFF_RE = re.compile(
+    r"(?:100%|１００％|完璧|大当たり|新記録|ジャックポット|優勝|大成功|満点)"
+)
 
 
 def plan_house_band_sting(
@@ -1770,11 +1831,11 @@ def plan_house_band_sting(
     last_sting_turn: int = -99,
     variant_seed: int = 0,
 ) -> HouseBandSting | None:
-    """Classic American late-night show house band director.
+    """All-time East & West showbiz house band director.
 
     Fires at most 2 stings per round (never on consecutive turns) across both `topic`
-    (`boke`/`tsukkomi`) and `livecoding` (`drawer`/`watcher`) broadcasts so every brass hit,
-    rimshot, or variety corner sign-off lands reliably on live air.
+    (`boke`/`tsukkomi`) and `livecoding` (`drawer`/`watcher`) broadcasts, spanning American
+    Late-Night, Showa Dorifu Kanedarai, Edo/Showa Yose Debayashi, 70s Quiz Jackpot, and Euro Can-Can.
     """
     if stings_used_in_round >= 2 or (turn_idx - last_sting_turn) <= 1:
         return None
@@ -1786,11 +1847,18 @@ def plan_house_band_sting(
     if dig_kind in _FUMBLE_FREEZE_DIGS:
         return None
     if dig_kind in _SAD_TROMBONE_DIGS:
-        return make_house_band_sting("sad_trombone", variant_seed)
+        # Alternate classic American Sad Trombone vs Showa Dorifu falling Kanedarai tub!
+        cue = "kanedarai" if (abs(int(variant_seed)) % 3 == 2) else "sad_trombone"
+        return make_house_band_sting(cue, variant_seed)
     if dig_kind in _FANFARE_DIGS:
-        return make_house_band_sting("fanfare", variant_seed)
+        cue = "jackpot" if (abs(int(variant_seed)) % 3 == 2) else "fanfare"
+        return make_house_band_sting(cue, variant_seed)
     if dig_kind in _KO_BRASS_DIGS:
         return make_house_band_sting("ko_brass", variant_seed)
+    if dig_kind == "entertainer_encore_ochi":
+        return make_house_band_sting("cancan", variant_seed)
+    if dig_kind == "entertainer_debayashi_walkon" and (abs(int(variant_seed)) % 2 == 1):
+        return make_house_band_sting("yose", variant_seed)
     if dig_kind in _WALK_ON_DIGS:
         return make_house_band_sting("walk_on", variant_seed)
     if dig_kind in _DRUMROLL_DIGS:
@@ -1810,14 +1878,25 @@ def plan_house_band_sting(
     ):
         return make_house_band_sting("drumroll", variant_seed)
 
-    # 3. Climax punchline rimshot right after yamaba_ma Tsukkomi/Watcher retort
+    # 2b. High-speed tendon_accel sprint or jackpot payoff celebration
+    if is_tsukkomi_turn and stings_used_in_round == 0 and beat_stage in ("tendon_accel", "yamaba_ma"):
+        if _JACKPOT_PAYOFF_RE.search(clean):
+            return make_house_band_sting("jackpot", variant_seed)
+        if beat_stage == "tendon_accel" and _SHOWA_SLAPSTICK_TSUKKOMI_RE.search(clean):
+            return make_house_band_sting("kanedarai", variant_seed)
+
+    # 3. Climax punchline rimshot (or Showa Kanedarai / Can-Can spice) right after yamaba_ma Tsukkomi
     if is_tsukkomi_turn and beat_stage == "yamaba_ma" and stings_used_in_round == 0:
+        if _SHOWA_SLAPSTICK_TSUKKOMI_RE.search(clean) and (abs(int(variant_seed)) % 3 == 2):
+            return make_house_band_sting("kanedarai", variant_seed)
         return make_house_band_sting("rimshot", variant_seed)
 
-    # 4. Round-closing Tonight-Show corner sign-off ("もうええわ" / ochi_callback)
+    # 4. Round-closing Tonight-Show / Yose / Cabaret sign-off ("もうええわ" / ochi_callback)
     if beat_stage in ("ochi_callback", "ochi") and (
         is_tsukkomi_turn or "もうええわ" in clean or "ありがとうございました" in clean
     ):
+        if "おあとがよろしい" in clean or "座布団" in clean:
+            return make_house_band_sting("yose", variant_seed)
         if "もうええわ" in clean or "ありがとうございました" in clean or stings_used_in_round >= 1:
             return make_house_band_sting("outro", variant_seed)
         return make_house_band_sting("rimshot", variant_seed)

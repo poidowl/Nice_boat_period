@@ -1104,18 +1104,29 @@ impl StageWorld {
         if self.studio_sign_on {
             let band_x0 = CROP_CENTRE_X + dx - CROP_HALF_W;
             let band_x1 = CROP_CENTRE_X + dx + CROP_HALF_W;
+            let stage_cx = view_x(GUEST_MARK_X, self.camera_x) + dx;
+            if sign_state.is_festive() {
+                draw_showbiz_searchlights(buf, band_x0, band_x1, frame_idx);
+            }
             draw_showbiz_curtain_valance(buf, band_x0, band_x1, frame_idx);
             draw_studio_audience_gallery(buf, band_x0, band_x1, 468, sign_state, frame_idx);
             if sign_state.is_festive() {
+                draw_showbiz_mirrorball(buf, stage_cx, band_x0, band_x1, frame_idx);
                 draw_showbiz_confetti(buf, band_x0, band_x1, frame_idx);
+            }
+            if sign_state == StudioSignState::Jackpot {
+                draw_vegas_jackpot_wheels(buf, stage_cx, 92, band_x0, band_x1, frame_idx);
             }
             draw_studio_cue_sign(
                 buf,
-                view_x(GUEST_MARK_X, self.camera_x) + dx,
+                stage_cx,
                 92,
                 sign_state,
                 frame_idx,
             );
+            if sign_state == StudioSignState::Zukkoke {
+                draw_kanedarai_drop(buf, stage_cx, band_x0, band_x1, frame_idx);
+            }
         }
 
         // Studio desk
@@ -1126,6 +1137,8 @@ impl StageWorld {
             fill_rect(buf, 220 + pan + dx + mark * 100, 472, 2, 16, desk_line, 160);
         }
         if self.studio_sign_on {
+            let band_x0 = CROP_CENTRE_X + dx - CROP_HALF_W;
+            let band_x1 = CROP_CENTRE_X + dx + CROP_HALF_W;
             draw_desk_footlights(
                 buf,
                 view_x(GUEST_MARK_X, self.camera_x) + dx,
@@ -1133,6 +1146,7 @@ impl StageWorld {
                 sign_state,
                 frame_idx,
             );
+            draw_zabuton_stack(buf, band_x0, band_x1, 466, sign_state);
         }
 
          // 2. Render ぬくみ on her mark. The camera, not the actor, does the moving.
@@ -2602,7 +2616,10 @@ fn draw_house_band_actor(
     frame_idx: u64,
 ) {
     let is_sad = cue_tag == "sad_trombone" || mood == ActingMood::SleepySink;
-    let is_rimshot = matches!(cue_tag, "rimshot" | "drumroll" | "outro" | "opener");
+    let is_rimshot = matches!(
+        cue_tag,
+        "rimshot" | "drumroll" | "outro" | "opener" | "kanedarai" | "yose" | "jackpot" | "cancan"
+    );
     let groove_bob = if active {
         let spd = if is_sad { 0.14 } else { 0.34 };
         let amp = if is_sad { 4.0 } else { 7.0 };
@@ -3036,6 +3053,9 @@ enum StudioSignState {
     Applause,
     Drumroll,
     SadOoh,
+    Zukkoke,
+    Yoisho,
+    Jackpot,
     BeepHazard,
 }
 
@@ -3056,8 +3076,17 @@ impl StudioSignState {
         if band_visible {
             return match guest_gene_spec {
                 "sad_trombone" => Self::SadOoh,
+                "kanedarai" => Self::Zukkoke,
                 "drumroll" => Self::Drumroll,
                 "rimshot" => Self::Laugh,
+                "yose" => {
+                    if guest_speaking {
+                        Self::Yoisho
+                    } else {
+                        Self::Applause
+                    }
+                }
+                "jackpot" => Self::Jackpot,
                 "opener" => {
                     if guest_speaking {
                         Self::CurtainUp
@@ -3065,7 +3094,7 @@ impl StudioSignState {
                         Self::Applause
                     }
                 }
-                "fanfare" | "ko_brass" | "walk_on" | "outro" => {
+                "fanfare" | "ko_brass" | "walk_on" | "outro" | "cancan" => {
                     if guest_speaking {
                         Self::Showtime
                     } else {
@@ -3084,8 +3113,23 @@ impl StudioSignState {
     const fn is_festive(self) -> bool {
         matches!(
             self,
-            Self::CurtainUp | Self::Showtime | Self::Laugh | Self::Applause
+            Self::CurtainUp
+                | Self::Showtime
+                | Self::Laugh
+                | Self::Applause
+                | Self::Yoisho
+                | Self::Jackpot
         )
+    }
+
+    const fn zabuton_count(self) -> i32 {
+        match self {
+            Self::Jackpot => 6,
+            Self::CurtainUp | Self::Showtime | Self::Applause | Self::Yoisho => 5,
+            Self::Laugh | Self::Drumroll => 4,
+            Self::OnAirStandby | Self::BeepHazard => 2,
+            Self::SadOoh | Self::Zukkoke => 1,
+        }
     }
 
     const fn label(self) -> &'static str {
@@ -3097,6 +3141,9 @@ impl StudioSignState {
             Self::Applause => "APPLAUSE",
             Self::Drumroll => "DRUMROLL",
             Self::SadOoh => "OOH...",
+            Self::Zukkoke => "ZUKKOKE!",
+            Self::Yoisho => "YOISHO!",
+            Self::Jackpot => "JACKPOT!",
             Self::BeepHazard => "BEEP!",
         }
     }
@@ -3112,6 +3159,9 @@ impl StudioSignState {
             Self::Applause => ([52, 211, 120], [250, 196, 36], true),
             Self::Drumroll => ([245, 158, 11], [245, 158, 11], true),
             Self::SadOoh => ([148, 130, 236], [116, 102, 188], false),
+            Self::Zukkoke => ([250, 148, 28], [244, 68, 92], true),
+            Self::Yoisho => ([245, 92, 56], [250, 196, 36], true),
+            Self::Jackpot => ([52, 224, 120], [250, 196, 36], true),
             Self::BeepHazard => ([251, 180, 20], [244, 68, 52], true),
         }
     }
@@ -3225,13 +3275,18 @@ fn draw_studio_audience_gallery(
     frame_idx: u64,
 ) {
     let festive = sign.is_festive();
-    let sad = sign == StudioSignState::SadOoh;
+    let zukkoke = sign == StudioSignState::Zukkoke;
+    let sad = sign == StudioSignState::SadOoh || zukkoke;
     let span = (band_x1 - band_x0 - 56).max(60);
     let seats = 7i32;
     for i in 0..seats {
-        let sx = band_x0 + 28 + (i * span) / (seats - 1).max(1);
+        let tilt_x = if zukkoke { if i % 2 == 0 { 5 } else { -5 } } else { 0 };
+        let sx = (band_x0 + 28 + (i * span) / (seats - 1).max(1) + tilt_x)
+            .clamp(band_x0 + 14, band_x1 - 16);
         let bob = if festive {
             ((((frame_idx as f32) * 0.48 + (i as f32) * 1.15).sin() * 5.0) as i32).min(1)
+        } else if zukkoke {
+            5
         } else if sad {
             3
         } else {
@@ -3250,7 +3305,7 @@ fn draw_studio_audience_gallery(
     }
 }
 
-/// Fluttering showbiz confetti ribbons during `CURTAIN UP`, `SHOWTIME`, `LAUGH!`, and `APPLAUSE`!
+/// Fluttering showbiz confetti ribbons during festive climaxes!
 fn draw_showbiz_confetti(buf: &mut [u8], band_x0: i32, band_x1: i32, frame_idx: u64) {
     const COLORS: [[u8; 3]; 4] = [
         [245, 188, 28],
@@ -3269,6 +3324,110 @@ fn draw_showbiz_confetti(buf: &mut [u8], band_x0: i32, band_x1: i32, frame_idx: 
             let h = if (frame_idx + i) % 3 == 0 { 3 } else { 5 };
             fill_rect(buf, x, y, w, h, col, 215);
         }
+    }
+}
+
+/// Sweeping twin premiere searchlight beams crossing behind the cast during festive peaks.
+fn draw_showbiz_searchlights(buf: &mut [u8], band_x0: i32, band_x1: i32, frame_idx: u64) {
+    let swing = (((frame_idx as f32) * 0.07).sin() * 44.0) as i32;
+    let mid = (band_x0 + band_x1) / 2;
+    for step in 0..10i32 {
+        let y = 440 - step * 38;
+        let w = 18 + step * 5;
+        let lx = (band_x0 + 42 + ((mid + swing - (band_x0 + 42)) * step) / 10)
+            .clamp(band_x0 + 4, band_x1 - w - 4);
+        let rx = (band_x1 - 42 - w - (((band_x1 - 42) - (mid - swing)) * step) / 10)
+            .clamp(band_x0 + 4, band_x1 - w - 4);
+        fill_rect(buf, lx, y, w, 34, [218, 172, 42], 18);
+        fill_rect(buf, rx, y, w, 34, [218, 172, 42], 18);
+    }
+}
+
+/// Glittering variety-hall disco mirrorball above the marquee sign.
+fn draw_showbiz_mirrorball(buf: &mut [u8], cx: i32, band_x0: i32, band_x1: i32, frame_idx: u64) {
+    let mx = cx.clamp(band_x0 + 36, band_x1 - 36);
+    let my = 46;
+    fill_rect(buf, mx, 12, 2, 20, [140, 148, 168], 210);
+    fill_circle(buf, mx, my, 14, [72, 82, 108], 245);
+    let spin = (frame_idx / 2) as i32;
+    for row in -2..=2i32 {
+        for col in -2..=2i32 {
+            if row * row + col * col <= 5 {
+                let fx = mx + col * 4;
+                let fy = my + row * 4;
+                let glint = ((row + col + spin) % 3) == 0;
+                let c = if glint { [218, 188, 64] } else { [152, 164, 196] };
+                fill_rect(buf, fx - 1, fy - 1, 3, 3, c, 240);
+            }
+        }
+    }
+    for s in 0..4i32 {
+        let ang = (frame_idx as f32) * 0.14 + (s as f32) * 1.57;
+        let sx = (mx + (ang.cos() * 24.0) as i32).clamp(band_x0 + 10, band_x1 - 14);
+        let sy = (my + (ang.sin() * 14.0) as i32).clamp(20, 82);
+        fill_rect(buf, sx, sy, 3, 3, [245, 188, 28], 220);
+    }
+}
+
+/// Showa Dorifu / Shinkigeki aluminum washtub (`Kanedarai`) dropping on a rope with comic stars!
+fn draw_kanedarai_drop(buf: &mut [u8], cx: i32, band_x0: i32, band_x1: i32, frame_idx: u64) {
+    let tx = cx.clamp(band_x0 + 46, band_x1 - 46);
+    let bounce = (((frame_idx as f32) * 0.55).sin().abs() * 14.0) as i32;
+    let ty = 156 - bounce;
+    fill_rect(buf, tx, 126, 2, (ty - 126).max(4), [148, 132, 96], 210);
+    // Metallic slate-silver trapezoid tub body + rolled rim
+    fill_rect(buf, tx - 30, ty, 60, 4, [202, 210, 224], 250);
+    fill_rect(buf, tx - 26, ty + 4, 52, 14, [164, 176, 198], 245);
+    fill_rect(buf, tx - 22, ty + 8, 44, 3, [126, 138, 162], 235);
+    // Comic impact star bursts
+    for k in [-36i32, 34i32] {
+        let sx = (tx + k).clamp(band_x0 + 10, band_x1 - 14);
+        fill_rect(buf, sx, ty + 4, 5, 5, [250, 196, 36], 235);
+    }
+}
+
+/// Twin Vegas game-show prize wheels spinning beside the `JACKPOT!` marquee.
+fn draw_vegas_jackpot_wheels(
+    buf: &mut [u8],
+    cx: i32,
+    top_y: i32,
+    band_x0: i32,
+    band_x1: i32,
+    frame_idx: u64,
+) {
+    const SEGS: [[u8; 3]; 3] = [[245, 188, 28], [236, 64, 96], [48, 204, 112]];
+    let wy = top_y + 17;
+    for side in [-102i32, 102i32] {
+        let wx = cx + side;
+        if wx >= band_x0 + 18 && wx <= band_x1 - 18 {
+            fill_circle(buf, wx, wy, 13, [24, 28, 46], 240);
+            let rot = ((frame_idx / 2) as usize) % 3;
+            fill_circle(buf, wx, wy, 10, SEGS[rot], 230);
+            fill_circle(buf, wx, wy, 5, SEGS[(rot + 1) % 3], 245);
+        }
+    }
+}
+
+/// Edo/Showa Yose & Oogiri stacked royal-purple Zabuton cushions on the studio desk corner!
+fn draw_zabuton_stack(
+    buf: &mut [u8],
+    band_x0: i32,
+    band_x1: i32,
+    desk_y: i32,
+    sign: StudioSignState,
+) {
+    let count = sign.zabuton_count().clamp(1, 6);
+    let zx = (band_x1 - 48).max(band_x0 + 16);
+    if zx + 36 > band_x1 - 4 {
+        return;
+    }
+    for idx in 0..count {
+        let zy = desk_y - 5 - idx * 6;
+        // Royal purple silk zabuton + gold brocade seam & corner tassels
+        fill_rect(buf, zx, zy, 34, 5, [118, 42, 168], 242);
+        fill_rect(buf, zx + 2, zy + 2, 30, 1, [168, 85, 224], 215);
+        fill_rect(buf, zx - 1, zy + 1, 3, 2, [245, 188, 28], 240);
+        fill_rect(buf, zx + 32, zy + 1, 3, 2, [245, 188, 28], 240);
     }
 }
 
@@ -6169,6 +6328,20 @@ mod layout_p1206_tests {
             StudioSignState::CurtainUp,
         );
         assert!(StudioSignState::CurtainUp.is_festive());
+        assert_eq!(
+            StudioSignState::resolve(AirState::Live, ActingMood::HypeJump, false, true, 0.9, "バンマス", "kanedarai"),
+            StudioSignState::Zukkoke,
+        );
+        assert_eq!(StudioSignState::Zukkoke.zabuton_count(), 1);
+        assert_eq!(
+            StudioSignState::resolve(AirState::Live, ActingMood::HypeJump, false, true, 0.9, "バンマス", "yose"),
+            StudioSignState::Yoisho,
+        );
+        assert_eq!(
+            StudioSignState::resolve(AirState::Live, ActingMood::HypeJump, false, true, 0.9, "バンマス", "jackpot"),
+            StudioSignState::Jackpot,
+        );
+        assert_eq!(StudioSignState::Jackpot.zabuton_count(), 6);
         assert_eq!(
             StudioSignState::resolve(AirState::Live, ActingMood::HypeJump, false, true, 0.9, "バンマス", "outro"),
             StudioSignState::Showtime,

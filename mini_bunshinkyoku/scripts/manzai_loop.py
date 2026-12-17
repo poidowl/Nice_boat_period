@@ -2379,13 +2379,14 @@ class Show:
             if self._active_dig.en_note:
                 about += self._active_dig.en_note + "\n"
         if self.edgy_on() and self.house_band_on():
+            about += mm.world_show_flavor_en(max(1, self.round)) + "\n"
             if (
                 getattr(self, "_active_turn_idx", -99) == 0
                 and getattr(self, "_round_opened_with_bumper", False)
             ):
                 about += (
                     "Comedy Show Curtain-Up Energy: The studio house band (バンマス) just kicked off the show "
-                    "with a blazing SHOWTIME brass fanfare and cheering studio applause — launch right into "
+                    "with a blazing SHOWTIME fanfare and cheering studio applause — launch right into "
                     "a hilarious, high-spirited opening observation with infectious comic swagger (hook a laugh from line one)!\n"
                 )
             elif (getattr(self, "_active_turn_idx", -99) - getattr(self, "_round_last_band_turn", -99)) == 1:
@@ -2395,6 +2396,11 @@ class Show:
                         "Live Studio House Band Cue: The studio bandmaster (バンマス) just blew a mocking "
                         "'Wah-wah-waaaah!' sad trombone at that fumble — snap at or play off the band's reaction "
                         "in passing as you deliver your line!\n"
+                    )
+                elif last_cue == "kanedarai":
+                    about += (
+                        "Live Studio House Band Cue: A Showa-variety metal Kanedarai washtub just crashed down "
+                        "('KAAN! Zukooh!') with a full-studio Zukkoke — rub your head or riff off that classic slapstick hit!\n"
                     )
                 elif last_cue == "drumroll":
                     about += (
@@ -2407,10 +2413,15 @@ class Show:
                         "with a crisp 'Ba-dum, tss!' rimshot and a burst of studio laughter — ride the crowd's "
                         "laugh wave and escalate the comedy one notch higher!\n"
                     )
-                elif last_cue == "walk_on":
+                elif last_cue in ("walk_on", "yose", "cancan"):
                     about += (
-                        "Live Studio House Band Cue: The studio bandmaster (バンマス) just hit an upbeat swing "
-                        "walk-on riff ('Shubi-dubap, Yeah!') — bounce right off that lively late-night show groove!\n"
+                        "Live Studio House Band Cue: The studio bandmaster (バンマス) just kicked in an upbeat "
+                        "variety festival riff — bounce right off that lively show-hall groove!\n"
+                    )
+                elif last_cue == "jackpot":
+                    about += (
+                        "Live Studio House Band Cue: Vegas jackpot bells ('Ding-ding-ding-ding, JACKPOT!') just went off "
+                        "across the studio — celebrate or roast the absurd grand-prize hype!\n"
                     )
         user = (
             (extra + "\n\n" if extra else "")

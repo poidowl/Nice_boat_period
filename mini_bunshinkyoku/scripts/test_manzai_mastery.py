@@ -691,6 +691,40 @@ class ManzaiMasteryUnitTest(unittest.TestCase):
                 self.assertIsNotNone(mm.plan_opening_bumper_sting(
                     round_no=2, is_livecoding=True, piece_title="溶鉄アリーナ", prev_piece_title="ネオン城",
                 ))
+                # Act-break rotation covers East & West show openers (opener / yose / cancan)
+                bumper_cues = {
+                    mm.plan_opening_bumper_sting(round_no=r, is_livecoding=True, piece_title="ネオン城").cue
+                    for r in (1, 3, 5, 7)
+                }
+                self.assertEqual(bumper_cues, {"opener", "yose", "cancan"})
+
+                # World showbiz cues (`kanedarai`, `yose`, `jackpot`, `cancan`) & 5-tradition flavor rotation
+                tarai = mm.make_house_band_sting("kanedarai")
+                self.assertEqual(tarai.sfx_cue, "tub_bonk")
+                yose = mm.make_house_band_sting("yose")
+                self.assertEqual(yose.sfx_cue, "hyoshigi")
+                jp = mm.make_house_band_sting("jackpot")
+                self.assertEqual(jp.sfx_cue, "jackpot_bell")
+                cc = mm.make_house_band_sting("cancan")
+                self.assertEqual(cc.sfx_cue, "applause")
+                flavors = {mm.world_show_flavor_en(r) for r in range(1, 6)}
+                self.assertEqual(len(flavors), 5)
+
+                jp_hit = mm.plan_house_band_sting(
+                    turn_idx=5, role="watcher", beat_stage="yamaba_ma",
+                    last_ja_text="100%大当たり新記録で完璧やないかい！",
+                )
+                self.assertIsNotNone(jp_hit)
+                assert jp_hit is not None
+                self.assertEqual(jp_hit.cue, "jackpot")
+
+                tarai_hit = mm.plan_house_band_sting(
+                    turn_idx=3, role="watcher", beat_stage="tendon_accel",
+                    last_ja_text="なんでやねんアホか、床まで抜けとるわ！",
+                )
+                self.assertIsNotNone(tarai_hit)
+                assert tarai_hit is not None
+                self.assertEqual(tarai_hit.cue, "kanedarai")
 
                 show.round = 1
                 show._begin_round_beats(8)
@@ -700,13 +734,20 @@ class ManzaiMasteryUnitTest(unittest.TestCase):
                 show._active_turn_idx = 0
                 _sys_op, usr_op = show.prompt_for("maru3", "drawer", "ネオン城")
                 self.assertIn("Comedy Show Curtain-Up Energy:", usr_op)
+                self.assertIn("World Showbiz Flavor", usr_op)
 
-                # Comedian prompt right after a sad_trombone or rimshot sting receives the band interplay cue
+                # Comedian prompt right after a sad_trombone, kanedarai, or rimshot sting receives the band interplay cue
                 show._round_last_band_turn = 2
                 show._round_last_band_cue = "sad_trombone"
                 show._active_turn_idx = 3
                 _sys_p, usr_p = show.prompt_for("robo", "watcher", "冷蔵庫")
                 self.assertIn("Live Studio House Band Cue:", usr_p)
+
+                show._round_last_band_turn = 2
+                show._round_last_band_cue = "kanedarai"
+                show._active_turn_idx = 3
+                _sys_k, usr_k = show.prompt_for("robo", "watcher", "冷蔵庫")
+                self.assertIn("Kanedarai", usr_k)
 
                 show._round_last_band_turn = 4
                 show._round_last_band_cue = "rimshot"
@@ -720,6 +761,7 @@ class ManzaiMasteryUnitTest(unittest.TestCase):
                 self.assertIsNone(show.say_band(sad, "冷蔵庫"))
                 _sys_p2, usr_p2 = show.prompt_for("robo", "watcher", "冷蔵庫")
                 self.assertNotIn("Live Studio House Band Cue:", usr_p2)
+                self.assertNotIn("World Showbiz Flavor", usr_p2)
             finally:
                 robo.close()
                 maru.close()

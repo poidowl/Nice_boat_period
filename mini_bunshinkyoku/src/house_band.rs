@@ -47,7 +47,7 @@ pub fn house_band_enabled(work_dir: &Path) -> bool {
     env_ok && !work_dir.join("house_band.off").exists()
 }
 
-/// Repertoire of classic American late-night show live band stings voiced via `kuda` TTS.
+/// Repertoire of all-time East & West showbiz live band stings voiced via `kuda` TTS.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BandCue {
     /// Classic punchline rimshot (*"Ba-dum, tss!"* / *"Dadan, chiin!"*).
@@ -66,6 +66,14 @@ pub enum BandCue {
     Outro,
     /// Curtain-up comedy show opening bumper (*"Ta-da-da, pa-pa-raa, SHOWTIME!"*).
     Opener,
+    /// Showa Dorifu / Shinkigeki falling metal washtub & zukkoke (*"KAAN! Zukooh!"*).
+    Kanedarai,
+    /// Edo/Showa Yose & Shoten Oogiri debayashi festival groove (*"Tekeretsu-no-pa, YOISHO!"*).
+    YoseDebayashi,
+    /// 70s Prime-Time Quiz & Vegas Game-Show jackpot bell fanfare (*"Ding-ding-ding, JACKPOT!"*).
+    QuizJackpot,
+    /// European Music-Hall / Monty Python / Moulin Rouge Can-Can sprint (*"Ta-ri-ra-ri-raan, CAN-CAN!"*).
+    VaudevilleCancan,
 }
 
 impl BandCue {
@@ -79,6 +87,10 @@ impl BandCue {
             Self::Drumroll => "drumroll",
             Self::Outro => "outro",
             Self::Opener => "opener",
+            Self::Kanedarai => "kanedarai",
+            Self::YoseDebayashi => "yose",
+            Self::QuizJackpot => "jackpot",
+            Self::VaudevilleCancan => "cancan",
         }
     }
 
@@ -92,6 +104,10 @@ impl BandCue {
             "drumroll" | "roll" | "suspense" => Some(Self::Drumroll),
             "outro" | "bumper" | "closing" | "moueewa" => Some(Self::Outro),
             "opener" | "curtain" | "showtime" | "intro" => Some(Self::Opener),
+            "kanedarai" | "tarai" | "zukkoke" | "dorifu" => Some(Self::Kanedarai),
+            "yose" | "yose_debayashi" | "debayashi" | "shoten" | "zabuton" => Some(Self::YoseDebayashi),
+            "jackpot" | "quiz" | "gameshow" | "bingo" => Some(Self::QuizJackpot),
+            "cancan" | "vaudeville" | "cabaret" | "galop" => Some(Self::VaudevilleCancan),
             _ => None,
         }
     }
@@ -108,6 +124,34 @@ impl BandCue {
                 || s.contains("たららっ、ぱっぱらー")
             {
                 return Self::Opener;
+            }
+            if s.contains("カーン")
+                || s.contains("かーん")
+                || s.contains("ズコー")
+                || s.contains("ずこー")
+            {
+                return Self::Kanedarai;
+            }
+            if s.contains("テケレッツ")
+                || s.contains("てけれっつ")
+                || s.contains("ヨイショ")
+                || s.contains("よいしょ")
+            {
+                return Self::YoseDebayashi;
+            }
+            if s.contains("ピンポン")
+                || s.contains("ぴんぽん")
+                || s.contains("ジャックポット")
+                || s.contains("じゃっくぽっと")
+            {
+                return Self::QuizJackpot;
+            }
+            if s.contains("タリラリ")
+                || s.contains("たりらり")
+                || s.contains("カンカーン")
+                || s.contains("かんかーん")
+            {
+                return Self::VaudevilleCancan;
             }
             if s.contains("ワ、ワ")
                 || s.contains("わ、わ")
@@ -206,10 +250,30 @@ impl BandCue {
                 "たららっ、ぱっぱらー、しょーたいむ！",
                 "[House Band] Ta-da-da, pa-pa-raa, SHOWTIME!",
             ),
+            Self::Kanedarai => (
+                "♪ カーンッ、ズコーッ！",
+                "かーんっ、ずこーっ！",
+                "[House Band] KAAN! Zukooh!",
+            ),
+            Self::YoseDebayashi => (
+                "♪ テケレッツノ、パッ、ヨイショー！",
+                "てけれっつの、ぱっ、よいしょー！",
+                "[House Band] Tekeretsu-no-pa, YOISHO!",
+            ),
+            Self::QuizJackpot => (
+                "♪ ピンポンピンポーン、ジャックポットォ！",
+                "ぴんぽんぴんぽーん、じゃっくぽっとぉ！",
+                "[House Band] Ding-ding-ding-ding, JACKPOT!",
+            ),
+            Self::VaudevilleCancan => (
+                "♪ タリラリラーン、カンカーン！",
+                "たりらりらーん、かんかーん！",
+                "[House Band] Ta-ri-ra-ri-raan, CAN-CAN!",
+            ),
         }
     }
 
-    /// Anchor pitch contour (Hz) for this late-night band sting.
+    /// Anchor pitch contour (Hz) for this late-night & world variety band sting.
     fn base_contour_hz(self) -> &'static [f64] {
         match self {
             // D3 -> A3 -> D3 tom/snare bounce + C5 bright dental-affricate hi-hat splash
@@ -228,6 +292,14 @@ impl BandCue {
             Self::Outro => &[392.00, 440.00, 523.25, 392.00, 329.63, 349.23, 392.00, 523.25],
             // C4 - D4 - E4 -> G4 - A4 - C5 -> D5 - E5 - C5 - C5 Broadway/Tonight-Show Curtain-Up Opener
             Self::Opener => &[261.63, 293.66, 329.63, 392.00, 440.00, 523.25, 587.33, 659.25, 523.25, 523.25],
+            // D5 metallic washtub ring -> B3 - G3 - E3 - D3 Showa Dorifu Zukkoke plunge
+            Self::Kanedarai => &[587.33, 587.33, 554.37, 246.94, 196.00, 164.81, 146.83],
+            // D4 - E4 - G4 - A4 - G4 -> D5 - A4 - C5 - D5 Japanese Yo-pentatonic Yose-bayashi
+            Self::YoseDebayashi => &[293.66, 329.63, 392.00, 440.00, 392.00, 587.33, 440.00, 523.25, 587.33, 587.33],
+            // C4 - E4 - C4 - E4 - G4 -> E4 - G4 - A4 - C5 - E5 Vegas Game-Show Jackpot Cascade
+            Self::QuizJackpot => &[261.63, 329.63, 261.63, 329.63, 392.00, 329.63, 392.00, 440.00, 523.25, 659.25],
+            // G4 - A4 - C5 - A4 - G4 -> D5 - D5 - B4 - C5 Offenbach Can-Can Cabaret Sprint
+            Self::VaudevilleCancan => &[392.00, 440.00, 523.25, 440.00, 392.00, 587.33, 587.33, 493.88, 523.25],
         }
     }
 
@@ -355,6 +427,42 @@ pub fn configure_kuda_options(
             opts.scoop = Some(0.94);
             opts.flute_vib = Some(0.28);
         }
+        BandCue::Kanedarai => {
+            opts.uta_portamento_sec = 0.032;
+            opts.rate = Some(0.80);
+            opts.pau_s = 0.07;
+            opts.smile = Some(0.55);
+            opts.rd_base = Some(1.26);
+            opts.scoop = Some(1.12);
+            opts.flute_vib = Some(0.30);
+        }
+        BandCue::YoseDebayashi => {
+            opts.uta_portamento_sec = 0.016;
+            opts.rate = Some(0.88);
+            opts.pau_s = 0.06;
+            opts.smile = Some(0.82);
+            opts.rd_base = Some(1.18);
+            opts.scoop = Some(0.88);
+            opts.flute_vib = Some(0.22);
+        }
+        BandCue::QuizJackpot => {
+            opts.uta_portamento_sec = 0.015;
+            opts.rate = Some(0.86);
+            opts.pau_s = 0.06;
+            opts.smile = Some(0.88);
+            opts.rd_base = Some(1.12);
+            opts.scoop = Some(0.96);
+            opts.flute_vib = Some(0.30);
+        }
+        BandCue::VaudevilleCancan => {
+            opts.uta_portamento_sec = 0.014;
+            opts.rate = Some(0.92);
+            opts.pau_s = 0.05;
+            opts.smile = Some(0.86);
+            opts.rd_base = Some(1.15);
+            opts.scoop = Some(0.90);
+            opts.flute_vib = Some(0.24);
+        }
     }
     cue
 }
@@ -394,6 +502,10 @@ mod tests {
             BandCue::Drumroll,
             BandCue::Outro,
             BandCue::Opener,
+            BandCue::Kanedarai,
+            BandCue::YoseDebayashi,
+            BandCue::QuizJackpot,
+            BandCue::VaudevilleCancan,
         ];
         let mut sad_pcm = Vec::new();
         let mut fanfare_pcm = Vec::new();
