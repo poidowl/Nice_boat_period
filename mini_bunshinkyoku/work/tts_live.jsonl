@@ -1,1 +1,1 @@
-{"kind":"CODE","file":"akina","title":"ぬくみ　子音の途中も響きを動かす","detail":"サ行などで母音へ向かう動きを追加","en":"Shape sustained frication into the vowel","code":"const turn = sustained ? Math.sin(Math.PI*u)**2 : 0;","result":"音程と間を維持 7d2352e"}
+{"kind":"CODE","file":"akina","title":"ぬくみ　母音の厚みと子音の強さ","detail":"周囲の声量に合わせて摩擦音を調整","en":"Link friction to nearby vowel levels","code":"gain2 * profile.frictionLevel * edge * pressure","result":"間と音程を維持 3bdf0b5"}
