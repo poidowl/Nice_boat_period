@@ -469,6 +469,10 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - files: mini_bunshinkyoku/scripts/render_sub_pgm.py, mini_bunshinkyoku/src/air.rs, mini_bunshinkyoku/src/kuda/akina.cjs, mini_bunshinkyoku/src/kuda/summit.rs, mini_bunshinkyoku/src/main.rs, mini_bunshinkyoku/work/tts_live.jsonl
 - off: none named
 
+## e6c1ff6 2026-12-18 07:03 JST - Genesis MAXI: reselect mora joins live and show paired JOIN LOSS on the speaking frame
+- files: mini_bunshinkyoku/src/air.rs, mini_bunshinkyoku/src/kuda/akina.cjs, mini_bunshinkyoku/src/kuda/mod.rs, mini_bunshinkyoku/src/kuda/summit.rs, mini_bunshinkyoku/src/main.rs, mini_bunshinkyoku/work/tts_live.jsonl
+- off: join.off, soft_pi.off
+
 ## Off switches referenced in code
 
 - air_watch.off: live dir absent; in mini_bunshinkyoku/scripts/air_watch.py
