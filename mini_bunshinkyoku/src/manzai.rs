@@ -175,7 +175,7 @@ pub struct ManzaiLine {
     pub tendon_rate: Option<f64>,
     /// Optional whitelisted partner backchannel cue (`SAFE_AIZUCHI_CUES` only).
     pub aizuchi: Option<String>,
-    /// Optional House Band musical cue (`rimshot` | `sad_trombone` | `fanfare` | `ko_brass` | `walk_on` | `drumroll` | `outro` | `opener` | `kanedarai` | `yose` | `jackpot` | `cancan` | `best_ten`).
+    /// Optional House Band musical cue (`rimshot` | `sad_trombone` | `fanfare` | `ko_brass` | `walk_on` | `drumroll` | `outro` | `opener` | `kanedarai` | `yose` | `jackpot` | `cancan` | `best_ten` | `kusudama` | `harisen` | `bon_mawari`).
     pub band_cue: String,
 }
 

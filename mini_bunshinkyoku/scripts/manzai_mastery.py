@@ -1635,6 +1635,9 @@ VALID_BAND_CUES = frozenset({
     "jackpot",
     "cancan",
     "best_ten",
+    "kusudama",
+    "harisen",
+    "bon_mawari",
 })
 
 _BAND_STING_SFX: dict[str, str] = {
@@ -1651,6 +1654,9 @@ _BAND_STING_SFX: dict[str, str] = {
     "jackpot": "jackpot_bell",
     "cancan": "applause",
     "best_ten": "patapata",
+    "kusudama": "kusudama_pop",
+    "harisen": "harisen_smack",
+    "bon_mawari": "whistle_rush",
 }
 
 _BAND_STING_VARIANTS: dict[str, tuple[tuple[str, str, int, str], ...]] = {
@@ -1703,6 +1709,17 @@ _BAND_STING_VARIANTS: dict[str, tuple[tuple[str, str, int, str], ...]] = {
     "best_ten": (
         ("♪ パタパタパタッ、今週の第1位ィ！｜ぱたぱたぱたっ、こんしゅうのだいいちいぃ！", "[House Band] Clack-clack-clack, Number One on The Best Ten!", -25, "happy"),
         ("♪ パタパタパタッ、ランキング発表ォ！｜ぱたぱたぱたっ、らんきんぐはっぴょうぉ！", "[House Band] Clack-clack-clack, Split-Flap Ranking Reveal!", -25, "happy"),
+    ),
+    "kusudama": (
+        ("♪ パカッ、祝・くす玉オープン！｜ぱかっ、しゅく、くすだまおーぷん！", "[House Band] POP! Golden Kusudama Grand Opening!", -30, "happy"),
+        ("♪ パカッ、満点くす玉大当たりィ！｜ぱかっ、まんてんくすだまおおあたりぃ！", "[House Band] POP! Full-Score Golden Kusudama!", -30, "happy"),
+    ),
+    "harisen": (
+        ("♪ スパーンッ、ハリセン一閃！｜すぱーんっ、はりせんいっせん！", "[House Band] SPAAN! Giant Harisen Paper-Fan Smack!", -40, "shocked"),
+        ("♪ バシィッ、巨大ハリセン直撃ィ！｜ばしぃっ、きょだいはりせんちょくげきぃ！", "[House Band] BASHII! Giant Harisen Direct Hit!", -40, "shocked"),
+    ),
+    "bon_mawari": (
+        ("♪ ピピッ、盆回り撤収、次いってみよう！｜ぴぴっ、ぼんまわりてっしゅう、つぎいってみよう！", "[House Band] PEEP-PEEP! Stage Turntable Rush — Next Act!", -25, "happy"),
     ),
 }
 
@@ -1825,8 +1842,14 @@ _BAND_DRUMROLL_SETUP_HEAD = re.compile(
 _SHOWA_SLAPSTICK_TSUKKOMI_RE = re.compile(
     r"(?:なんでやねん|アホか|あほか|やかまし|誰が|どないなっとん|ボケェ|ズコー)"
 )
+_HARISEN_TSUKKOMI_RE = re.compile(
+    r"(?:ハリセン|いい加減にせ|ええ加減にせ|しばくぞ|どつくぞ|目ぇ覚ませ|ツッコむぞ)"
+)
+_KUSUDAMA_CELEBRATE_RE = re.compile(
+    r"(?:くす玉|祝|座布団満杯|座布団10枚|座布団6枚|９０００点|9000点|満点|お披露目|完成や)"
+)
 _JACKPOT_PAYOFF_RE = re.compile(
-    r"(?:100%|１００％|完璧|大当たり|新記録|ジャックポット|優勝|大成功|満点)"
+    r"(?:100%|１００％|完璧|大当たり|新記録|ジャックポット|優勝|大成功)"
 )
 _BEST_TEN_RANKING_RE = re.compile(
     r"(?:第1位|１位|1位|一位|ベストテン|ランキング|スコア|得点|最速|首位|パタパタ)"
@@ -1865,7 +1888,9 @@ def plan_house_band_sting(
         return make_house_band_sting(cue, variant_seed)
     if dig_kind in _FANFARE_DIGS:
         pick = abs(int(variant_seed)) % 4
-        cue = "best_ten" if pick == 3 else ("jackpot" if pick == 2 else "fanfare")
+        cue = (
+            "kusudama" if pick == 1 else ("jackpot" if pick == 2 else ("best_ten" if pick == 3 else "fanfare"))
+        )
         return make_house_band_sting(cue, variant_seed)
     if dig_kind in _KO_BRASS_DIGS:
         return make_house_band_sting("ko_brass", variant_seed)
@@ -1892,8 +1917,12 @@ def plan_house_band_sting(
     ):
         return make_house_band_sting("drumroll", variant_seed)
 
-    # 2b. High-speed tendon_accel sprint, Showa Best-Ten ranking callout, or jackpot payoff
+    # 2b. High-speed tendon_accel sprint, Kusudama celebration, Best-Ten ranking, Harisen smack, or Jackpot
     if is_tsukkomi_turn and stings_used_in_round == 0 and beat_stage in ("tendon_accel", "yamaba_ma"):
+        if _KUSUDAMA_CELEBRATE_RE.search(clean):
+            return make_house_band_sting("kusudama", variant_seed)
+        if _HARISEN_TSUKKOMI_RE.search(clean):
+            return make_house_band_sting("harisen", variant_seed)
         if _BEST_TEN_RANKING_RE.search(clean):
             return make_house_band_sting("best_ten", variant_seed)
         if _JACKPOT_PAYOFF_RE.search(clean):
@@ -1901,19 +1930,27 @@ def plan_house_band_sting(
         if beat_stage == "tendon_accel" and _SHOWA_SLAPSTICK_TSUKKOMI_RE.search(clean):
             return make_house_band_sting("kanedarai", variant_seed)
 
-    # 3. Climax punchline rimshot (or Showa Kanedarai / Can-Can spice) right after yamaba_ma Tsukkomi
+    # 3. Climax punchline rimshot (or Showa Harisen / Kanedarai spice) right after yamaba_ma Tsukkomi
     if is_tsukkomi_turn and beat_stage == "yamaba_ma" and stings_used_in_round == 0:
-        if _SHOWA_SLAPSTICK_TSUKKOMI_RE.search(clean) and (abs(int(variant_seed)) % 3 == 2):
-            return make_house_band_sting("kanedarai", variant_seed)
+        if _SHOWA_SLAPSTICK_TSUKKOMI_RE.search(clean):
+            pick = abs(int(variant_seed)) % 4
+            if pick == 2:
+                return make_house_band_sting("kanedarai", variant_seed)
+            if pick == 3:
+                return make_house_band_sting("harisen", variant_seed)
         return make_house_band_sting("rimshot", variant_seed)
 
-    # 4. Round-closing Tonight-Show / Yose / Cabaret sign-off ("もうええわ" / ochi_callback)
+    # 4. Round-closing Tonight-Show / Dorifu Bon-Mawari / Yose sign-off ("もうええわ" / ochi_callback)
     if beat_stage in ("ochi_callback", "ochi") and (
         is_tsukkomi_turn or "もうええわ" in clean or "ありがとうございました" in clean
     ):
+        if "次いってみよう" in clean or "撤収" in clean:
+            return make_house_band_sting("bon_mawari", variant_seed)
         if "おあとがよろしい" in clean or "座布団" in clean:
             return make_house_band_sting("yose", variant_seed)
         if "もうええわ" in clean or "ありがとうございました" in clean or stings_used_in_round >= 1:
+            if abs(int(variant_seed)) % 3 == 2:
+                return make_house_band_sting("bon_mawari", variant_seed)
             return make_house_band_sting("outro", variant_seed)
         return make_house_band_sting("rimshot", variant_seed)
 

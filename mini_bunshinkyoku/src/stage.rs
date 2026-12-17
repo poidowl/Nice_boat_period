@@ -607,6 +607,8 @@ pub struct StageWorld {
     /// Showa "The Best Ten" & Quiz-Show mechanical Split-Flap (Solari) main marquee & ranking sub-board.
     flap_marquee: SplitFlapRow<10>,
     flap_scoreboard: SplitFlapRow<14>,
+    /// Hold timer for the Showa Golden Kusudama & Victory Tare-Maku banner (auto-fires on full Zabuton / 9000+ PTS).
+    kusudama_frames: u32,
 }
 
 /// Kill switch file for the Rust ぬくみ experiment, checked once a second (`<work>/rust_nukumi.off`).
@@ -723,6 +725,7 @@ impl StageWorld {
             studio_sign_pinned: false,
             flap_marquee: SplitFlapRow::new(),
             flap_scoreboard: SplitFlapRow::new(),
+            kusudama_frames: 0,
         }
     }
 
@@ -1119,11 +1122,23 @@ impl StageWorld {
             }
             draw_showbiz_curtain_valance(buf, band_x0, band_x1, frame_idx);
             draw_studio_audience_gallery(buf, band_x0, band_x1, 468, sign_state, frame_idx);
-            if sign_state.is_festive() {
-                draw_showbiz_mirrorball(buf, stage_cx, band_x0, band_x1, frame_idx);
-                draw_showbiz_confetti(buf, band_x0, band_x1, frame_idx);
-            }
             let toks_snap = CHAR_TOK_S.lock().map(|g| *g).unwrap_or([0.0; 3]);
+            let live_pts = (((toks_snap[0] + toks_snap[1]) * 42.0) as u32
+                + (sign_state.zabuton_count() as u32) * 1150)
+                .min(9999);
+            if sign_state == StudioSignState::Kusudama
+                || (sign_state.zabuton_count() >= 6 && sign_state.is_festive())
+                || (live_pts >= 9000 && sign_state.is_festive())
+            {
+                self.kusudama_frames = self.kusudama_frames.max(90);
+            } else if self.kusudama_frames > 0 {
+                self.kusudama_frames -= 1;
+            }
+            let kusudama_open = self.kusudama_frames > 0;
+            if sign_state.is_festive() || kusudama_open {
+                draw_showbiz_mirrorball(buf, stage_cx, band_x0, band_x1, frame_idx);
+                draw_showbiz_confetti(buf, band_x0, band_x1, frame_idx, kusudama_open);
+            }
             self.flap_marquee.set_centered(sign_state.label(), frame_idx);
             let score_line = format_studio_scoreboard_line(
                 sign_state,
@@ -1134,6 +1149,9 @@ impl StageWorld {
             self.flap_scoreboard.set_centered(&score_line, frame_idx);
             if matches!(sign_state, StudioSignState::Jackpot | StudioSignState::BestTen) {
                 draw_vegas_jackpot_wheels(buf, stage_cx, 88, band_x0, band_x1, frame_idx);
+            }
+            if kusudama_open {
+                draw_kusudama_and_taremaku(buf, stage_cx, band_x0, band_x1, frame_idx);
             }
             draw_studio_cue_sign(
                 buf,
@@ -1148,6 +1166,12 @@ impl StageWorld {
             );
             if sign_state == StudioSignState::Zukkoke {
                 draw_kanedarai_drop(buf, stage_cx, band_x0, band_x1, frame_idx);
+            }
+            if sign_state == StudioSignState::Harisen {
+                draw_giant_harisen_smack(buf, stage_cx, band_x0, band_x1, frame_idx);
+            }
+            if sign_state == StudioSignState::BonMawari {
+                draw_bon_mawari_turntable(buf, band_x0, band_x1, 465, frame_idx);
             }
         }
 
@@ -2661,6 +2685,9 @@ fn draw_house_band_actor(
             | "jackpot"
             | "cancan"
             | "best_ten"
+            | "kusudama"
+            | "harisen"
+            | "bon_mawari"
     );
     let groove_bob = if active {
         let spd = if is_sad { 0.14 } else { 0.34 };
@@ -3203,6 +3230,9 @@ enum StudioSignState {
     Yoisho,
     Jackpot,
     BestTen,
+    Kusudama,
+    Harisen,
+    BonMawari,
     BeepHazard,
 }
 
@@ -3224,6 +3254,9 @@ impl StudioSignState {
             return match guest_gene_spec {
                 "sad_trombone" => Self::SadOoh,
                 "kanedarai" => Self::Zukkoke,
+                "harisen" => Self::Harisen,
+                "bon_mawari" => Self::BonMawari,
+                "kusudama" => Self::Kusudama,
                 "drumroll" => Self::Drumroll,
                 "rimshot" => Self::Laugh,
                 "yose" => {
@@ -3268,14 +3301,18 @@ impl StudioSignState {
                 | Self::Yoisho
                 | Self::Jackpot
                 | Self::BestTen
+                | Self::Kusudama
+                | Self::Harisen
+                | Self::BonMawari
         )
     }
 
     const fn zabuton_count(self) -> i32 {
         match self {
-            Self::Jackpot | Self::BestTen => 6,
-            Self::CurtainUp | Self::Showtime | Self::Applause | Self::Yoisho => 5,
+            Self::Jackpot | Self::BestTen | Self::Kusudama => 6,
+            Self::CurtainUp | Self::Showtime | Self::Applause | Self::Yoisho | Self::BonMawari => 5,
             Self::Laugh | Self::Drumroll => 4,
+            Self::Harisen => 3,
             Self::OnAirStandby | Self::BeepHazard => 2,
             Self::SadOoh | Self::Zukkoke => 1,
         }
@@ -3294,6 +3331,9 @@ impl StudioSignState {
             Self::Yoisho => "YOISHO!",
             Self::Jackpot => "JACKPOT!",
             Self::BestTen => "BEST TEN!",
+            Self::Kusudama => "KUSUDAMA!",
+            Self::Harisen => "HARISEN!",
+            Self::BonMawari => "NEXT ACT!",
             Self::BeepHazard => "BEEP!",
         }
     }
@@ -3313,6 +3353,9 @@ impl StudioSignState {
             Self::Yoisho => ([245, 92, 56], [250, 196, 36], true),
             Self::Jackpot => ([52, 224, 120], [250, 196, 36], true),
             Self::BestTen => ([250, 204, 28], [52, 218, 120], true),
+            Self::Kusudama => ([250, 204, 28], [244, 68, 92], true),
+            Self::Harisen => ([244, 68, 92], [250, 196, 36], true),
+            Self::BonMawari => ([52, 218, 120], [245, 158, 11], true),
             Self::BeepHazard => ([251, 180, 20], [244, 68, 52], true),
         }
     }
@@ -3555,16 +3598,23 @@ fn draw_studio_audience_gallery(
     }
 }
 
-/// Fluttering showbiz confetti ribbons during festive climaxes!
-fn draw_showbiz_confetti(buf: &mut [u8], band_x0: i32, band_x1: i32, frame_idx: u64) {
+/// Fluttering showbiz confetti ribbons during festive climaxes (doubled to 36 when Kusudama opens!).
+fn draw_showbiz_confetti(
+    buf: &mut [u8],
+    band_x0: i32,
+    band_x1: i32,
+    frame_idx: u64,
+    kusudama_bonus: bool,
+) {
     const COLORS: [[u8; 3]; 4] = [
         [245, 188, 28],
         [236, 64, 96],
         [48, 204, 112],
         [156, 118, 236],
     ];
+    let count = if kusudama_bonus { 36u64 } else { 18u64 };
     let inner_w = (band_x1 - band_x0 - 36).max(40) as u64;
-    for i in 0..18u64 {
+    for i in 0..count {
         let drift = (((frame_idx as f32) * 0.11 + (i as f32) * 0.8).sin() * 10.0) as i32;
         let x = band_x0 + 18 + ((i * 73 + frame_idx * 2) % inner_w) as i32 + drift;
         let y = 58 + ((frame_idx * (3 + (i % 3)) + i * 47) % 372) as i32;
@@ -3572,7 +3622,7 @@ fn draw_showbiz_confetti(buf: &mut [u8], band_x0: i32, band_x1: i32, frame_idx: 
             let col = COLORS[(i as usize) % COLORS.len()];
             let w = if (frame_idx + i) % 2 == 0 { 5 } else { 3 };
             let h = if (frame_idx + i) % 3 == 0 { 3 } else { 5 };
-            fill_rect(buf, x, y, w, h, col, 215);
+            fill_rect(buf, x, y, w, h, col, 220);
         }
     }
 }
@@ -3655,6 +3705,106 @@ fn draw_vegas_jackpot_wheels(
             fill_circle(buf, wx, wy, 10, SEGS[rot], 230);
             fill_circle(buf, wx, wy, 5, SEGS[(rot + 1) % 3], 245);
         }
+    }
+}
+
+/// Showa Golden Kusudama split-open hemispheres, unrolling crimson-gold Victory Tare-Maku banner
+/// (`V-1ST`), and arcing concert paper-tape streamers (`紙テープ`) on full Zabuton / 9000+ PTS!
+fn draw_kusudama_and_taremaku(
+    buf: &mut [u8],
+    stage_cx: i32,
+    band_x0: i32,
+    band_x1: i32,
+    frame_idx: u64,
+) {
+    // Position cleanly on the left wing beside the Solari board; flip to right wing if panned left
+    let left_cand = stage_cx - 122;
+    let kx = if left_cand >= band_x0 + 26 {
+        left_cand
+    } else {
+        (stage_cx + 122).clamp(band_x0 + 26, band_x1 - 26)
+    };
+    let ky = 68;
+    fill_rect(buf, kx, 14, 2, 42, [218, 165, 32], 225);
+    // Split-open left & right golden brocade Kusudama shells
+    fill_circle(buf, kx - 12, ky, 11, [218, 168, 32], 245);
+    fill_circle(buf, kx + 12, ky, 11, [218, 168, 32], 245);
+    fill_rect(buf, kx - 20, ky - 2, 14, 4, [196, 36, 62], 240);
+    fill_rect(buf, kx + 6, ky - 2, 14, 4, [196, 36, 62], 240);
+    // Unrolling vertical crimson-rimmed gold Victory Tare-Maku banner (`NO1`)
+    let sway = (((frame_idx as f32) * 0.12).sin() * 2.0) as i32;
+    let bx = (kx - 13 + sway).clamp(band_x0 + 8, band_x1 - 34);
+    let by = ky + 10;
+    fill_rect(buf, bx - 2, by, 30, 76, [196, 36, 62], 242);
+    fill_rect(buf, bx, by + 2, 26, 72, [218, 196, 108], 245);
+    draw_ascii(buf, bx + 8, by + 8, 2, "N", [176, 20, 46]);
+    draw_ascii(buf, bx + 8, by + 28, 2, "O", [176, 20, 46]);
+    draw_ascii(buf, bx + 8, by + 48, 2, "1", [176, 20, 46]);
+    // Fluttering multi-color tassels under the Kusudama shells
+    for t_idx in 0..4i32 {
+        let tx = (kx - 16 + t_idx * 10 + sway).clamp(band_x0 + 8, band_x1 - 12);
+        let col = if t_idx % 2 == 0 { [236, 64, 96] } else { [48, 204, 112] };
+        fill_rect(buf, tx, ky + 11, 2, 16 + (t_idx % 2) * 5, col, 220);
+    }
+    // 4 arcing Showa concert paper-tape streamers (`紙テープ`) thrown from the gallery!
+    const TAPES: [[u8; 3]; 4] = [[245, 188, 28], [236, 64, 96], [48, 204, 112], [156, 118, 236]];
+    for (s_idx, &tcol) in TAPES.iter().enumerate() {
+        let base_x = band_x0 + 36 + (s_idx as i32) * 96;
+        for seg in 0..10i32 {
+            let wave = (((frame_idx as f32) * 0.22 + (seg as f32) * 0.45 + s_idx as f32).sin() * 8.0) as i32;
+            let px = (base_x + wave + seg * 2).clamp(band_x0 + 8, band_x1 - 12);
+            let py = 436 - seg * 18;
+            fill_rect(buf, px, py, 3, 12, tcol, 195);
+        }
+    }
+}
+
+/// Showa Konto & Manzai Giant Pleated Harisen accordion paper-fan slap (`スパーン！`)!
+fn draw_giant_harisen_smack(
+    buf: &mut [u8],
+    stage_cx: i32,
+    band_x0: i32,
+    band_x1: i32,
+    frame_idx: u64,
+) {
+    let snap = (((frame_idx as f32) * 0.75).sin() * 8.0) as i32;
+    let hx = (stage_cx - 38 + snap).clamp(band_x0 + 14, band_x1 - 92);
+    let hy = 160;
+    // Crimson grip tape handle
+    fill_rect(buf, hx, hy + 8, 18, 10, [206, 36, 62], 248);
+    // Expanding accordion-pleated kraft-ivory paper fan blade + 5 pleat ribs
+    for step in 0..5i32 {
+        let fx = hx + 18 + step * 12;
+        let fh = 14 + step * 4;
+        let fy = hy + 13 - fh / 2;
+        if fx + 12 <= band_x1 - 8 {
+            fill_rect(buf, fx, fy, 12, fh, [208, 198, 158], 246);
+            fill_rect(buf, fx, fy + fh / 3, 12, 1, [82, 90, 112], 220);
+            fill_rect(buf, fx, fy + (fh * 2) / 3, 12, 1, [82, 90, 112], 220);
+        }
+    }
+    // Comic golden impact rays at the fan tip
+    let tip_x = (hx + 80).min(band_x1 - 16);
+    fill_rect(buf, tip_x, hy - 2, 6, 6, [250, 196, 36], 240);
+    fill_rect(buf, tip_x + 4, hy + 12, 7, 5, [244, 68, 92], 235);
+    fill_rect(buf, tip_x, hy + 24, 6, 6, [250, 196, 36], 240);
+}
+
+/// Showa Dorifu revolving turntable (`盆回り`) racing chevron floor markers during set teardown!
+fn draw_bon_mawari_turntable(
+    buf: &mut [u8],
+    band_x0: i32,
+    band_x1: i32,
+    y: i32,
+    frame_idx: u64,
+) {
+    let span = (band_x1 - band_x0 - 24).max(32);
+    let scroll = ((frame_idx * 9) as i32).rem_euclid(28);
+    let mut x = band_x0 + 12 + scroll;
+    while x < band_x0 + 12 + span - 12 {
+        fill_rect(buf, x, y - 2, 10, 3, [245, 178, 24], 235);
+        fill_rect(buf, x + 6, y - 5, 4, 3, [52, 218, 120], 225);
+        x += 28;
     }
 }
 
@@ -6645,6 +6795,19 @@ mod layout_p1206_tests {
         assert!(row.slot_state(8, 18).1, "right slot is still clacking while left has settled");
         assert_eq!(row.slot_state(8, 40), ('!', false, false), "all slots lock into target");
 
+        assert_eq!(
+            StudioSignState::resolve(AirState::Live, ActingMood::HypeJump, false, true, 0.9, "バンマス", "kusudama"),
+            StudioSignState::Kusudama,
+        );
+        assert_eq!(
+            StudioSignState::resolve(AirState::Live, ActingMood::HypeJump, false, true, 0.9, "バンマス", "harisen"),
+            StudioSignState::Harisen,
+        );
+        assert_eq!(
+            StudioSignState::resolve(AirState::Live, ActingMood::HypeJump, false, true, 0.9, "バンマス", "bon_mawari"),
+            StudioSignState::BonMawari,
+        );
+
         let mut world_on = StageWorld::new();
         world_on.set_studio_sign_on_for_test(true);
         let mut world_off = StageWorld::new();
@@ -6657,6 +6820,7 @@ mod layout_p1206_tests {
             world_on.step_and_render(&mut buf_on, AirState::Live, f, "バンマス", 0.6, &cue, None, crate::house_band::HOUSE_BAND_BRAIN);
             world_off.step_and_render(&mut buf_off, AirState::Live, f, "バンマス", 0.6, &cue, None, crate::house_band::HOUSE_BAND_BRAIN);
         }
-        assert_ne!(buf_on, buf_off, "split-flap studio cue sign & scoreboard must visibly light the set and turn off cleanly");
+        assert!(world_on.kusudama_frames > 0, "full 6-zabuton BestTen state must automatically pop open the Golden Kusudama!");
+        assert_ne!(buf_on, buf_off, "split-flap studio cue sign, Kusudama & scoreboard must visibly light the set and turn off cleanly");
     }
 }

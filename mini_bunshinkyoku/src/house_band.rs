@@ -76,6 +76,12 @@ pub enum BandCue {
     VaudevilleCancan,
     /// Showa "The Best Ten" & Quiz Split-Flap ranking reveal fanfare (*"Clack-clack-clack, Number One!"*).
     BestTen,
+    /// Showa Variety Golden Kusudama split-open & victory banner fanfare (*"POP! Kusudama Open!"*).
+    Kusudama,
+    /// Showa Konto & Manzai Giant Pleated Harisen paper-fan smack (*"SPAAN! Harisen Smack!"*).
+    Harisen,
+    /// Showa Dorifu Revolving-Stage ("Bon-Mawari") teardown whistle rush (*"PEEP-PEEP! Next Act!"*).
+    BonMawari,
 }
 
 impl BandCue {
@@ -94,6 +100,9 @@ impl BandCue {
             Self::QuizJackpot => "jackpot",
             Self::VaudevilleCancan => "cancan",
             Self::BestTen => "best_ten",
+            Self::Kusudama => "kusudama",
+            Self::Harisen => "harisen",
+            Self::BonMawari => "bon_mawari",
         }
     }
 
@@ -112,6 +121,9 @@ impl BandCue {
             "jackpot" | "quiz" | "gameshow" | "bingo" => Some(Self::QuizJackpot),
             "cancan" | "vaudeville" | "cabaret" | "galop" => Some(Self::VaudevilleCancan),
             "best_ten" | "bestten" | "patapata" | "solari" | "ranking" => Some(Self::BestTen),
+            "kusudama" | "taremaku" | "kusudama_open" | "celebrate" => Some(Self::Kusudama),
+            "harisen" | "smack" | "hari" | "slap_fan" => Some(Self::Harisen),
+            "bon_mawari" | "bonmawari" | "turntable" | "teardown" | "next_act" => Some(Self::BonMawari),
             _ => None,
         }
     }
@@ -122,6 +134,29 @@ impl BandCue {
             return c;
         }
         for s in [subtitle, spoken_kana] {
+            if s.contains("くす玉")
+                || s.contains("くすだま")
+                || s.contains("パカッ")
+                || s.contains("ぱかっ")
+            {
+                return Self::Kusudama;
+            }
+            if s.contains("ハリセン")
+                || s.contains("はりせん")
+                || s.contains("スパーン")
+                || s.contains("すぱーん")
+            {
+                return Self::Harisen;
+            }
+            if s.contains("盆回り")
+                || s.contains("ぼんまわり")
+                || s.contains("ピピッ")
+                || s.contains("ぴぴっ")
+                || s.contains("次いってみよう")
+                || s.contains("つぎいってみよう")
+            {
+                return Self::BonMawari;
+            }
             if s.contains("パタパタ")
                 || s.contains("ぱたぱた")
                 || s.contains("ベストテン")
@@ -287,6 +322,21 @@ impl BandCue {
                 "ぱたぱたぱたっ、こんしゅうのだいいちいぃ！",
                 "[House Band] Clack-clack-clack, Number One on The Best Ten!",
             ),
+            Self::Kusudama => (
+                "♪ パカッ、祝・くす玉オープン！",
+                "ぱかっ、しゅく、くすだまおーぷん！",
+                "[House Band] POP! Golden Kusudama Grand Opening!",
+            ),
+            Self::Harisen => (
+                "♪ スパーンッ、ハリセン一閃！",
+                "すぱーんっ、はりせんいっせん！",
+                "[House Band] SPAAN! Giant Harisen Paper-Fan Smack!",
+            ),
+            Self::BonMawari => (
+                "♪ ピピッ、盆回り撤収、次いってみよう！",
+                "ぴぴっ、ぼんまわりてっしゅう、つぎいってみよう！",
+                "[House Band] PEEP-PEEP! Stage Turntable Rush — Next Act!",
+            ),
         }
     }
 
@@ -319,6 +369,12 @@ impl BandCue {
             Self::VaudevilleCancan => &[392.00, 440.00, 523.25, 440.00, 392.00, 587.33, 587.33, 493.88, 523.25],
             // G4 - G4 - G4 - C5 -> E5 - D5 - C5 - D5 - E5 - C5 Showa "The Best Ten" ranking brass fanfare
             Self::BestTen => &[392.00, 392.00, 392.00, 523.25, 659.25, 587.33, 523.25, 587.33, 659.25, 523.25],
+            // C4 - F4 - A4 - C5 -> D5 - E5 - C5 - D5 - E5 - C5 Showa Golden Kusudama Open Fanfare
+            Self::Kusudama => &[261.63, 349.23, 440.00, 523.25, 587.33, 659.25, 523.25, 587.33, 659.25, 523.25],
+            // A4 - E5 - A3 -> A4 - C5 - E5 - C5 Giant Harisen Whip-Crack Horn Stab
+            Self::Harisen => &[440.00, 659.25, 220.00, 440.00, 523.25, 659.25, 523.25],
+            // G4 - A4 - Bb4 - G4 -> D5 - Bb4 - G4 - D5 - Bb4 - G4 Dorifu Revolving-Stage Teardown Hustle
+            Self::BonMawari => &[392.00, 440.00, 466.16, 392.00, 587.33, 466.16, 392.00, 587.33, 466.16, 392.00],
         }
     }
 
@@ -491,6 +547,33 @@ pub fn configure_kuda_options(
             opts.scoop = Some(0.94);
             opts.flute_vib = Some(0.26);
         }
+        BandCue::Kusudama => {
+            opts.uta_portamento_sec = 0.018;
+            opts.rate = Some(0.86);
+            opts.pau_s = 0.06;
+            opts.smile = Some(0.90);
+            opts.rd_base = Some(1.14);
+            opts.scoop = Some(0.96);
+            opts.flute_vib = Some(0.28);
+        }
+        BandCue::Harisen => {
+            opts.uta_portamento_sec = 0.012;
+            opts.rate = Some(0.92);
+            opts.pau_s = 0.05;
+            opts.smile = Some(0.76);
+            opts.rd_base = Some(1.10);
+            opts.scoop = Some(0.95);
+            opts.flute_vib = Some(0.18);
+        }
+        BandCue::BonMawari => {
+            opts.uta_portamento_sec = 0.014;
+            opts.rate = Some(0.95);
+            opts.pau_s = 0.05;
+            opts.smile = Some(0.84);
+            opts.rd_base = Some(1.16);
+            opts.scoop = Some(0.88);
+            opts.flute_vib = Some(0.22);
+        }
     }
     cue
 }
@@ -535,6 +618,9 @@ mod tests {
             BandCue::QuizJackpot,
             BandCue::VaudevilleCancan,
             BandCue::BestTen,
+            BandCue::Kusudama,
+            BandCue::Harisen,
+            BandCue::BonMawari,
         ];
         let mut sad_pcm = Vec::new();
         let mut fanfare_pcm = Vec::new();

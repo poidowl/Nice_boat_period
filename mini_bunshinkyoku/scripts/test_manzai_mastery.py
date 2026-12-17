@@ -709,8 +709,38 @@ class ManzaiMasteryUnitTest(unittest.TestCase):
                 self.assertEqual(cc.sfx_cue, "applause")
                 bt = mm.make_house_band_sting("best_ten")
                 self.assertEqual(bt.sfx_cue, "patapata")
+                ks = mm.make_house_band_sting("kusudama")
+                self.assertEqual(ks.sfx_cue, "kusudama_pop")
+                hr = mm.make_house_band_sting("harisen")
+                self.assertEqual(hr.sfx_cue, "harisen_smack")
+                bm = mm.make_house_band_sting("bon_mawari")
+                self.assertEqual(bm.sfx_cue, "whistle_rush")
                 flavors = {mm.world_show_flavor_en(r) for r in range(1, 7)}
                 self.assertEqual(len(flavors), 6)
+
+                ks_hit = mm.plan_house_band_sting(
+                    turn_idx=5, role="watcher", beat_stage="yamaba_ma",
+                    last_ja_text="座布団満杯9000点で祝くす玉やないかい！",
+                )
+                self.assertIsNotNone(ks_hit)
+                assert ks_hit is not None
+                self.assertEqual(ks_hit.cue, "kusudama")
+
+                hr_hit = mm.plan_house_band_sting(
+                    turn_idx=3, role="watcher", beat_stage="tendon_accel",
+                    last_ja_text="ええ加減にせえハリセンで目ぇ覚ませ！",
+                )
+                self.assertIsNotNone(hr_hit)
+                assert hr_hit is not None
+                self.assertEqual(hr_hit.cue, "harisen")
+
+                bm_hit = mm.plan_house_band_sting(
+                    turn_idx=7, role="watcher", beat_stage="ochi_callback",
+                    last_ja_text="撤収や、次いってみよう！",
+                )
+                self.assertIsNotNone(bm_hit)
+                assert bm_hit is not None
+                self.assertEqual(bm_hit.cue, "bon_mawari")
 
                 bt_hit = mm.plan_house_band_sting(
                     turn_idx=5, role="watcher", beat_stage="yamaba_ma",

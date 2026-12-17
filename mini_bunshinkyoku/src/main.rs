@@ -1959,6 +1959,92 @@ fn mix_sfx_cue(samples: &mut Vec<i16>, sr: u32, cue: &str) {
                 })
                 .collect()
         }
+        "kusudama_pop" => {
+            // Showa Golden Kusudama shell pop ("Paka!") + bell chord + paper-streamer rustle & crowd cheer!
+            let n = (sr as usize * 560) / 1000;
+            let split_idx = (sr as usize * 55) / 1000;
+            let mut rng: u32 = 0x950D_1980;
+            (0..n)
+                .map(|i| {
+                    rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let noise = ((rng >> 16) as f32 / 32768.0) - 1.0;
+                    let t = i as f32 / sr_f;
+                    let pop_f = 310.0 + 340.0 * (t / 0.06).min(1.0);
+                    let pop = (2.0 * std::f32::consts::PI * pop_f * t).sin() * (-t * 46.0).exp() * 0.50
+                        + noise * (-t * 85.0).exp() * 0.38;
+                    let fanfare = if i >= split_idx {
+                        let lt = (i - split_idx) as f32 / sr_f;
+                        let env = (-lt * 4.8).exp();
+                        let b1 = (2.0 * std::f32::consts::PI * 1046.5 * lt).sin() * 0.34;
+                        let b2 = (2.0 * std::f32::consts::PI * 1318.5 * lt).sin() * 0.28;
+                        let b3 = (2.0 * std::f32::consts::PI * 1567.98 * lt).sin() * 0.24;
+                        let clap = ((lt * 19.0) % 1.0 * -11.0).exp() * noise * 0.36;
+                        (b1 + b2 + b3 + clap) * env
+                    } else {
+                        0.0
+                    };
+                    (pop + fanfare) * 0.32
+                })
+                .collect()
+        }
+        "harisen_smack" => {
+            // Showa Giant Pleated Harisen accordion paper-fan whip crack ("SPAAN!") + laugh!
+            let n = (sr as usize * 360) / 1000;
+            let main_idx = (sr as usize * 22) / 1000;
+            let laugh_idx = (sr as usize * 90) / 1000;
+            let mut rng: u32 = 0x8A21_5E00;
+            (0..n)
+                .map(|i| {
+                    rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let noise = ((rng >> 16) as f32 / 32768.0) - 1.0;
+                    let t = i as f32 / sr_f;
+                    let pre = noise * (-t * 150.0).exp() * 0.34;
+                    let crack = if i >= main_idx {
+                        let lt = (i - main_idx) as f32 / sr_f;
+                        let env = (-lt * 58.0).exp();
+                        let p1 = (2.0 * std::f32::consts::PI * 760.0 * lt).sin() * 0.38;
+                        let p2 = (2.0 * std::f32::consts::PI * 1880.0 * lt).sin() * 0.30;
+                        let p3 = (2.0 * std::f32::consts::PI * 3360.0 * lt).sin() * 0.20;
+                        (noise * 0.78 + p1 + p2 + p3) * env * 0.54
+                    } else {
+                        0.0
+                    };
+                    let chuckle = if i >= laugh_idx {
+                        let lt = (i - laugh_idx) as f32 / sr_f;
+                        let burst = ((lt * 11.0) % 1.0 * -9.5).exp();
+                        let v = (2.0 * std::f32::consts::PI * 540.0 * lt).sin() * 0.42 + noise * 0.28;
+                        v * burst * (-lt * 4.5).exp() * 0.26
+                    } else {
+                        0.0
+                    };
+                    (pre + crack + chuckle) * 0.42
+                })
+                .collect()
+        }
+        "whistle_rush" => {
+            // Showa Dorifu "Bon-Mawari" stagehand pea-whistle ("PEEP-PEEP!") + hurry snare rush!
+            let n = (sr as usize * 480) / 1000;
+            let mut rng: u32 = 0xB004_1977;
+            (0..n)
+                .map(|i| {
+                    rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let noise = ((rng >> 16) as f32 / 32768.0) - 1.0;
+                    let t = i as f32 / sr_f;
+                    let in_peep = (t < 0.13) || (0.165..0.32).contains(&t);
+                    let whistle = if in_peep {
+                        let pea = 0.55 + 0.45 * (2.0 * std::f32::consts::PI * 29.0 * t).sin();
+                        let w1 = (2.0 * std::f32::consts::PI * 2760.0 * t).sin() * 0.68;
+                        let w2 = (2.0 * std::f32::consts::PI * 5520.0 * t).sin() * 0.20;
+                        (w1 + w2 + noise * 0.12) * pea * 0.30
+                    } else {
+                        0.0
+                    };
+                    let snare = ((t * 16.0) % 1.0 * -15.0).exp() * noise * 0.24;
+                    let fade = (1.0 - 0.3 * i as f32 / n.max(1) as f32).max(0.0);
+                    (whistle + snare) * fade
+                })
+                .collect()
+        }
         _ => return,
     };
     if samples.len() < sfx.len() {

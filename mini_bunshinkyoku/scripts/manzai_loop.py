@@ -2428,6 +2428,21 @@ class Show:
                         "Live Studio House Band Cue: The Showa 'Best Ten' split-flap scoreboard just clacked open "
                         "('Clack-clack-clack, Number One!') — hype or roast that dramatic ranking reveal!\n"
                     )
+                elif last_cue == "kusudama":
+                    about += (
+                        "Live Studio House Band Cue: The overhead Showa Golden Kusudama sphere just popped open "
+                        "with confetti, paper-tape streamers, and a 'NO.1' victory banner — bask in or roast the over-the-top triumph!\n"
+                    )
+                elif last_cue == "harisen":
+                    about += (
+                        "Live Studio House Band Cue: A giant pleated Showa Harisen paper fan just smacked across "
+                        "the studio ('SPAAN!') — react to that thunderous classic slapstick fan hit!\n"
+                    )
+                elif last_cue == "bon_mawari":
+                    about += (
+                        "Live Studio House Band Cue: The Dorifu 'Bon-Mawari' revolving-stage whistle just blew "
+                        "('PEEP-PEEP! Next Act!') — hustle into the next gag like the set is spinning under your feet!\n"
+                    )
         user = (
             (extra + "\n\n" if extra else "")
             + ident + "\n"
