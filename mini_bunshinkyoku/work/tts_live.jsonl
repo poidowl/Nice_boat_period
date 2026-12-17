@@ -1,1 +1,1 @@
-{"kind":"CODE","file":"akina","title":"ぬくみの声　直前のささやきへ","detail":"母音の有声化を取り消し","en":"Restore the previous whisper","code":"decodeFs01Sparkless(koe, ...)","result":"声のつぶれを受けて切り戻し"}
+{"kind":"CODE","file":"akina","title":"ぬくみ　ささやきから話し声へ","detail":"間と長さはそのまま、母音に音程を","en":"Voiced vowels with the same timing","code":"const note = phonation?.[t];","result":"内蔵AKINA 有声版 84b3507"}
