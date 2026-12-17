@@ -1,1 +1,1 @@
-{"kind":"CODE","file":"akina","title":"ぬくみの声　内蔵版を有声へ","detail":"母音の芯を共通の周期で鳴らす","en":"Voice vowels with a shared phase clock","code":"const note = phonation?.[t];","result":"無声子音の摩擦と休止を残す"}
+{"kind":"CODE","file":"akina","title":"ぬくみの声　直前のささやきへ","detail":"母音の有声化を取り消し","en":"Restore the previous whisper","code":"decodeFs01Sparkless(koe, ...)","result":"声のつぶれを受けて切り戻し"}
