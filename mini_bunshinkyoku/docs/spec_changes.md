@@ -437,6 +437,10 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - files: mini_bunshinkyoku/scripts/live_onair.py
 - off: live_follow.off, manzai.off
 
+## b27d681 2026-12-17 21:26 JST - Keep the scheduled on-air replication across documentation-only LIVE updates
+- files: mini_bunshinkyoku/scripts/live_onair.py
+- off: live_follow.off
+
 ## Off switches referenced in code
 
 - air_watch.off: live dir absent; in mini_bunshinkyoku/scripts/air_watch.py
