@@ -172,7 +172,7 @@ def publish(st):
 
 def research_duo(out):
     """Blind split of the measurements. Keep the script if an endpoint is busy."""
-    if out.get("duo_probe") != True or (WORK / "live_duo.off").exists():
+    if out.get("duo_probe") is not True or (WORK / "live_duo.off").exists():
         return
     import manzai_loop as ml
     import re
@@ -195,9 +195,11 @@ def research_duo(out):
             return
         expected = "急" if hi > lo else "緩"
         model = getattr(args, key + "_model")
-        brain = ml.Brain(key, getattr(args, key + "_url"), model, seat, timeout=7)
+        url = getattr(args, key + "_url")
+        active, _ = ml.detect_live_model_id(url, timeout=2)
+        brain = ml.Brain(key, url, active or model, seat, timeout=12)
         brain.logprobs_ok = False
-        record = {"seat":seat, "condition":row["name"], "expected":expected, "status":"unavailable"}
+        record = {"seat":seat, "condition":row["name"], "expected":expected, "status":"unavailable","model_detected":bool(active)}
         checks.append(record)
         try:
             result = brain.chat(
@@ -205,7 +207,7 @@ def research_duo(out):
                 "大きい方の記号（急か緩）と縦棒、そのあとに音の変化に絡む面白い一言だけを出力。"
                 "形式は 記号|台詞 。台詞は日本語で三十文字以内。数字、英語、説明、名前なし。",
                 f"{job} 急（音の変化が激しい所）={hi:.6f} 緩（穏やかな所）={lo:.6f}",
-                max_tokens=64, temperature=0.35, timeout=7, ttft_timeout=4)
+                max_tokens=120, temperature=0.35, timeout=12, ttft_timeout=9)
             answer = result["text"].strip()
             match = re.fullmatch(r"([急緩])\s*[|｜]\s*([^|｜\r\n]{2,42})", answer)
             if not match:
@@ -225,6 +227,9 @@ def research_duo(out):
             record["status"] = "verified_choice"
         except Exception as err:
             record["status"] = type(err).__name__
+            record["http"] = getattr(err, "http_code", None)
+            record["cause"] = type(err.__cause__).__name__ if err.__cause__ else (
+                str(err) if str(err) in ("timeout","no content") else "unknown")
     if len(lines) != 2:
         return
     # No generated text is made public in the machine ledger.
