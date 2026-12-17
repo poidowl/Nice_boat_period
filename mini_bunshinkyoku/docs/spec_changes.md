@@ -322,6 +322,14 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - files: mini_bunshinkyoku/src/stage.rs
 - off: none named
 
+## 3bdf0b5 2026-12-17 15:15 JST - AKINA host: couple friction to local articulation level and redistribute vowel energy
+- files: mini_bunshinkyoku/src/kuda/akina.cjs
+- off: none named
+
+## 145f595 2026-12-17 15:15 JST - Update live host voice notes
+- files: mini_bunshinkyoku/work/tts_live.jsonl
+- off: none named
+
 ## Off switches referenced in code
 
 - air_watch.off: live dir absent; in mini_bunshinkyoku/scripts/air_watch.py
