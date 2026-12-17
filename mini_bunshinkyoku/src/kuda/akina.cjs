@@ -1340,9 +1340,13 @@ function emit(curve, centres, {
       const sum = powers.reduce((a,b) => a+b,0);
       let adjusted = 0;
       for (let b = 0; b < 4; b++) {
-        const gain = Math.min(48, sum*target[b]/Math.max(1e-16,powers[b]));
+        // Keep vowel contrasts in the score. A fixed power budget for
+        // every band erases differences between successive vowels.
+        const ratio = sum*target[b]/Math.max(1e-16,powers[b]);
+        const blend = .32 + .55*release;
+        const gain = Math.pow(Math.max(.02, Math.min(48,ratio)), blend);
         for (let k = edges[b]; k < edges[b+1]; k++) {
-          z[k] *= 1 + Math.min(1,share/.40)*(.84+.16*release)*(gain-1);
+          z[k] *= 1 + Math.min(1,share/.40)*(gain-1);
           adjusted += z[k];
         }
       }
