@@ -1228,13 +1228,13 @@ function vowelPitch(count, trace, atlas, question) {
     // closures, devoiced morae and rests out of the bridge.
     const connected = e.l !== "#" && !trace[i-1]?.weak &&
       atlas.phone(e.l)[1] !== "cl" && (!c || /^(m|n|y|r|w)/.test(c));
-    const left = connected ? e.n : Math.ceil(e.n * (/^(b|d|g|z)/.test(c) ? .63 : .43));
-    const right = Math.ceil(next.n * (last ? .84 : .58));
+    const left = connected ? e.n : Math.ceil(e.n * (/^(b|d|g|z)/.test(c) ? .73 : .49));
+    const right = Math.ceil(next.n * (last ? .91 : .64));
     for (let j = -left; j < right; j++) {
       const t = center + j;
       const edge = Math.min(connected ? 3 : j+left+.5, right-j-.5);
-      const weight = (v === "N" ? .75 : .94) *
-        Math.sin(Math.PI/2*Math.min(1,edge/2.4))**2;
+      const weight = (v === "N" ? .83 : .97) *
+        Math.sin(Math.PI/2*Math.min(1,edge/1.7))**2;
       const x = i-begin + j/Math.max(1,j < 0 ? e.n : next.n);
       const attack = connected ? 0 : Math.max(0,-j/left);
       const release = Math.max(0,j/right);
@@ -1252,7 +1252,19 @@ function vowelPitch(count, trace, atlas, question) {
   for (let t = 1; t < count; t++) {
     if (pitch[t] && pitch[t-1]) pitch[t] += .45*(pitch[t-1]-pitch[t]);
   }
-  return { strength, pitch };
+  // Full station contour. Map the central pitch range to 300..442 Hz.
+  // Track progress over connected runs, never through a rest.
+  const progress = new Float64Array(count);
+  for (let t = 0; t < count;) {
+    if (!strength[t]) { t++; continue; }
+    const start = t;
+    while (t < count && strength[t]) t++;
+    for (let k = start; k < t; k++) {
+      progress[k] = (k-start+.5)/(t-start);
+      pitch[k] = Math.min(495, Math.max(220, 300+(pitch[k]-294)*142/89));
+    }
+  }
+  return { strength, pitch, progress };
 }
 function emit(curve, centres, {
   voice,
@@ -1305,6 +1317,28 @@ function emit(curve, centres, {
         after += z[k];
       }
       if (after > 0) for (let k = 1; k < z.length; k++) z[k] *= before/after;
+      // Redistribute row power inside the score. Keep the original
+      // spectral detail within each band and let the low end return
+      // on release. Do not create energy in an empty band.
+      const release = Math.max(0,(voice.progress[t]-.60)/.40);
+      const low = .13 + .32*release**2;
+      const target = [low, .76-low, .15, .09];
+      const edges = [1, Math.ceil(1.5*hz/50), Math.ceil(3.5*hz/50), 70, 201];
+      const powers = target.map((_,b) => {
+        let p = 0;
+        for (let k = edges[b]; k < edges[b+1]; k++) p += z[k];
+        return p;
+      });
+      const sum = powers.reduce((a,b) => a+b,0);
+      let adjusted = 0;
+      for (let b = 0; b < 4; b++) {
+        const gain = Math.min(36, sum*target[b]/Math.max(1e-16,powers[b]));
+        for (let k = edges[b]; k < edges[b+1]; k++) {
+          z[k] *= 1 + Math.min(1,share/.8)*(gain-1);
+          adjusted += z[k];
+        }
+      }
+      if (adjusted > 0) for (let k = 1; k < 201; k++) z[k] *= sum/adjusted;
       // One phase clock for all partials. FS01 stores phase at window centre.
       phaseClock = (phaseClock + tau * .005 * ((lastHz || hz) + hz)) % tau;
       lastHz = hz;
@@ -2028,7 +2062,7 @@ var import_strict3 = __toESM(require("node:assert/strict"), 1);
 var bank2 = (0, import_node_zlib.brotliDecompressSync)(desk_default2);
 var line = process.argv[2].replace(/[…・　 ]+/gu, "\u3001").replace(/^[、。！？,.!?]+/u, "");
 (0, import_strict3.default)(/^[ぁ-ゖァ-ヴー、。！？,.!?]+$/u.test(line));
-var { koe, trace } = compile("AKINA 0.12\nGAP 5\nSAY " + line, indexAtlas(desk_default, bank2), { ...settings_default, tempo: 1.23, source: 12, focus: 0.38 });
+var { koe, trace } = compile("AKINA 0.12\nGAP 5\nSAY " + line, indexAtlas(desk_default, bank2), { ...settings_default, tempo: 1.16, source: 12, focus: 0.38 });
 var y = decodeFs01Sparkless(koe, { restartAfterRest: true, rowLocal: false });
 var marks = trace.filter((t) => t.r !== "#").flatMap((t) => [t.from, t.from + t.n]);
 var out = Buffer.alloc(4 + 4 * marks.length + 2 * y.length);
