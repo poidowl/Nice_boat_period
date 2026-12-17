@@ -10,7 +10,7 @@ live_autodeploy.py の cycle() から毎回呼ばれる（同じロックの中�
 止める: 各機の ~/nukumi_autofix/live_runner.off（依頼は保留され、外せば次の回で走る）。
 試験: live_autodeploy.py --host-test '<json>'  … LIVE を触らず、いまの LIVE 先頭に対して依頼を流す（id は test- 始まり）。
 """
-import hashlib, json, os, re, subprocess, time
+import hashlib, json, os, re, subprocess, time, urllib.request, urllib.error
 from pathlib import Path
 
 import live_autodeploy as la
@@ -28,6 +28,8 @@ MAX_START_TRIES = 30
 MARK_BEGIN = "<!-- live-hosts:begin -->"
 MARK_END = "<!-- live-hosts:end -->"
 DOC = "MACHINE_REQUESTS.md"
+MCP_QUEUE_URL = os.environ.get("LIVE_MCP_QUEUE_URL", "http://192.168.50.228:8099/jobs/pending")
+MCP_ACK_URL = os.environ.get("LIVE_MCP_ACK_URL", "http://192.168.50.228:8099/jobs/ack")
 
 
 def load():
@@ -82,6 +84,36 @@ def read_requests(sha, override=None):
             r.setdefault("id", "req%d" % i)
             reqs.append(r)
     return reqs, None
+
+
+def read_mcp_requests(url=None):
+    """GALLERIA cassette-mcp の LAN キュー (/jobs/pending) から保留中の m6/galleria 依頼を取る。"""
+    try:
+        with urllib.request.urlopen(url or MCP_QUEUE_URL, timeout=4) as r:
+            obj = json.loads(r.read().decode("utf-8"))
+    except Exception as e:
+        la.log(event="mcp_queue_poll_skip", err=str(e)[:200])
+        return []
+    items = obj.get("jobs", obj) if isinstance(obj, dict) else obj
+    out = []
+    for r in (items if isinstance(items, list) else []):
+        if isinstance(r, dict) and r.get("id"):
+            d = dict(r)
+            d["_source"] = "mcp"
+            out.append(d)
+    return out
+
+
+def ack_mcp_requests(ids, url=None):
+    if not ids:
+        return
+    try:
+        body = json.dumps({"ids": list(ids)}, ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(url or MCP_ACK_URL, data=body, headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=4) as r:
+            r.read()
+    except Exception as e:
+        la.log(event="mcp_queue_ack_skip", err=str(e)[:200])
 
 
 def R(host):
@@ -338,28 +370,41 @@ def process(head, override=None):
     reqs, perr = read_requests(head, override)
     if perr:
         la.log(event="host_requests_parse_error", err=perr)
+    mcp_reqs = read_mcp_requests() if override is None else []
+    mcp_acked = []
     live_ids = set()
-    for r in reqs:
+    for r in reqs + mcp_reqs:
         h = host_of(r)
         if h == "m1":
             continue
         rid = str(r.get("id"))
-        live_ids.add((h, rid))
+        is_mcp = r.get("_source") == "mcp"
+        if not is_mcp:
+            live_ids.add((h, rid))
         hh = h if h in REMOTE_HOSTS else "bad"
         key = "%s-%s-%s" % (hh, re.sub(r"[^A-Za-z0-9_.\-]", "_", rid)[:60], head[:7])
-        if key in jobs:
+        if is_mcp:
+            if any(str(j.get("id")) == rid for j in jobs.values()):
+                mcp_acked.append(rid)
+                continue
+        elif key in jobs:
             if jobs[key].get("state") == "superseded":
                 jobs[key]["state"] = "pending"
                 changed = True
             continue
-        ent = {"key": key, "id": rid, "host": h, "sha": head, "action": r.get("action"), "args": r.get("args") or {},
-               "ref": la.request_ref(r),
-               "request": r, "created": la.now_jst(), "tries": 0}
+        clean_r = {k: v for k, v in r.items() if k != "_source"}
+        ent = {"key": key, "id": rid, "host": h, "sha": head, "action": clean_r.get("action"), "args": clean_r.get("args") or {},
+               "ref": la.request_ref(clean_r),
+               "request": clean_r, "created": la.now_jst(), "tries": 0}
+        if is_mcp:
+            ent["source"] = "mcp"
         if h not in REMOTE_HOSTS:
             ent.update(state="done", ok=False, result="rejected: host %r not in %s" % (h, list(ALL_HOSTS)), at=la.now_jst())
         else:
-            err = la.validate_request(r)
-            needs = r.get("needs")
+            err = la.validate_request(clean_r)
+            if not err and clean_r.get("action") == "rerun":
+                err = "rerun is only for M1, not remote hosts"
+            needs = clean_r.get("needs")
             if not err and needs is not None and (not isinstance(needs, list) or any(n not in ("voicevox", "private_voice") for n in needs)):
                 err = "needs must be a list of ['voicevox', 'private_voice']"
             if err:
@@ -367,13 +412,18 @@ def process(head, override=None):
             else:
                 ent["state"] = "pending"
         jobs[key] = ent
+        if is_mcp:
+            mcp_acked.append(rid)
         changed = True
+    if mcp_acked:
+        save(st)
+        ack_mcp_requests(mcp_acked)
     if override is None:
         # 依頼が新しい版で別の中身に変わった/消えたら、古い版の未着手分は流さない
         for key, j in jobs.items():
             if j.get("state") != "pending":
                 continue
-            if str(j.get("id", "")).startswith("test-"):
+            if str(j.get("id", "")).startswith("test-") or j.get("source") == "mcp":
                 continue
             if j["sha"] == head:
                 if (j["host"], j["id"]) not in live_ids:
