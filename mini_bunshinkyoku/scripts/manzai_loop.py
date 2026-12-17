@@ -1751,16 +1751,21 @@ class Show:
                 self.log("mc_llm", **{**(self.mc_brain.last_meta or {}), "mode": "host_live", "text": live})  # last_meta にも mode がある（重複で落ちていた 12/17）
                 text = live
                 kind = "llm"
-                en = ""
+                en = getattr(self.mc_brain, "last_en", "") or ""
         sleep_now = self.night_sleep_on()
+        night_en_now = self.night_english_on()
         if sleep_now and kind == "llm":
             text = mm.soften_night_sleep_ja_text(text)
         text = mcb.sanitize_mc_text(text)
         if not text:
             return None
         en_line = mcb.sanitize_mc_text(en or "")
-        if not en_line and self.en_on():
+        if not en_line and (self.en_on() or night_en_now):
             en_line = mcb.sanitize_mc_text(self._translate_mc_en(text))
+        if night_en_now and not en_line:
+            en_line = mm.night_mc_fallback_en(text)
+        if sleep_now and en_line:
+            en_line = mm.soften_night_sleep_en_text(en_line)
         self._pace()
         extra: dict = {}
         if sleep_now:
@@ -1814,6 +1819,22 @@ class Show:
             return False
         jst_hour = datetime.now(timezone(timedelta(hours=9))).hour
         return mm.is_night_sleep_hour_jst(jst_hour)
+
+    def night_english_on(self) -> bool:
+        """夜間英語放送モード（22:00〜翌06:00 JST 既定オン：声は英語オンリー、画面は日本語フラッシュ字幕）。
+        <work>/night_english.off または NIGHT_ENGLISH=0 で日本語音声に戻し、
+        <work>/night_english.on または NIGHT_ENGLISH=1 で昼間でも英語音声＋日本語字幕を試せる。"""
+        for env_key in ("NIGHT_ENGLISH", "MANZAI_NIGHT_ENGLISH"):
+            raw = os.environ.get(env_key, "").strip().lower()
+            if raw in ("1", "on", "true", "yes"):
+                return True
+            if raw in ("0", "off", "false", "no"):
+                return False
+        if (self.work / "night_english.off").exists():
+            return False
+        if (self.work / "night_english.on").exists():
+            return True
+        return self.night_sleep_on()
 
     def house_band_on(self) -> bool:
         """生バンド（バンマス × kuda TTSFX）が有効か。--no-band / MANZAI_BAND=0 / <work>/house_band.off / 深夜おやすみ便で止まる。"""
@@ -3109,7 +3130,7 @@ class Show:
             if direct_ja:
                 ja_box["ja"] = direct_ja
                 ja_box["en_beep"] = ""
-                if self.en_on() and not r.get("en"):
+                if (self.en_on() or self.night_english_on()) and not r.get("en"):
                     ja_box["en_direct"] = self._translate_mc_en(direct_ja)
                 ja_box["done_at"] = time.monotonic()
                 return
@@ -3187,7 +3208,7 @@ class Show:
         mix = self.note_lang(brain.label, r["text"])
         if mix and self.lang_mix_on():
             spool_extra.update(mix)  # M1 が銅鑼とパンダを出す位置（字幕の何割目か）
-        if self.en_on() and r.get("en"):
+        if (self.en_on() or self.night_english_on()) and r.get("en"):
             spool_extra["en"] = r["en"]
             if r.get("en_beep"):
                 spool_extra["en_beep"] = r["en_beep"]
@@ -3294,6 +3315,10 @@ class Show:
             r["text"] = mm.soften_night_sleep_ja_text(r["text"])
             for _drop_key in ("sfx_cue", "zh_start", "zh_end", "leak_lang", "aizuchi", "tendon_rate"):
                 spool_extra.pop(_drop_key, None)
+            if self.night_english_on() and not spool_extra.get("en"):
+                spool_extra["en"] = self._translate_mc_en(r["text"]) or mm.night_mc_fallback_en(r["text"])
+            if spool_extra.get("en"):
+                spool_extra["en"] = mm.soften_night_sleep_en_text(str(spool_extra["en"]))
             spool_extra["emotion"] = "sleepy"
             spool_extra["gap_ms"] = max(880, int(spool_extra.get("gap_ms") or 0))
             vo = {

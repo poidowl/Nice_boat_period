@@ -1843,6 +1843,36 @@ def soften_night_sleep_ja_text(text: str) -> str:
     return "｜".join(out_parts)
 
 
+def soften_night_sleep_en_text(text: str) -> str:
+    """Softens exclamation spikes ('!' -> '...') in spoken English lines during 22:00-06:00 JST."""
+    if not text:
+        return text
+    s = re.sub(r"\?+!+|!+\?+", "...?", text)
+    s = re.sub(r"!+", "...", s)
+    s = re.sub(r"\.{4,}", "...", s)
+    return s.strip()
+
+
+def night_mc_fallback_en(ja_text: str) -> str:
+    """Deterministic drowsy ASCII English fallback for MC template announcements when LLMs are offline."""
+    t = (ja_text or "").strip()
+    if "反応の速さ" in t:
+        return "Yawn... I quietly measured how softly and slowly both machines are responding tonight..."
+    if "最初の一言まで" in t and "PC" in t:
+        return "PC is murmuring along at a calm, unhurried late-night pace..."
+    if "最初の一言まで" in t and "Mac" in t:
+        return "Mac is drifting along quietly through the midnight studio air too..."
+    if "コンビ名" in t and ("決めて" in t or "決まりました" in t):
+        return "Our sleepy midnight duo is settled in... let us drift along gently tonight..."
+    if "視聴者さん" in t and "お題" in t:
+        return "A quiet midnight viewer left us a cozy drawing theme for the next canvas..."
+    if "コメント" in t:
+        return "A soft late-night message arrived from a listener resting in the dark..."
+    if "お題" in t or "描" in t:
+        return "Let us watch the next quiet midnight sketch come together slowly..."
+    return "Good evening from our quiet late-night studio... please rest your eyes and drift off to sleep..." 
+
+
 @dataclass(frozen=True)
 class ShowCornerSpec:
     corner_id: str
@@ -2205,6 +2235,8 @@ def _self_test() -> None:
     assert not is_night_sleep_hour_jst(21) and is_night_sleep_hour_jst(22)
     assert is_night_sleep_hour_jst(0) and is_night_sleep_hour_jst(5) and not is_night_sleep_hour_jst(6)
     assert soften_night_sleep_ja_text("なんでやねん！！｜なんでやねん！！") == "なんでやねん…｜なんでやねん…"
+    assert soften_night_sleep_en_text("Good night everyone!! Really?!") == "Good night everyone... Really...?"
+    assert "sleep" in night_mc_fallback_en("こんばんは").lower()
     print("manzai_mastery shinzui v5 self-test: OK")
 
 

@@ -9,6 +9,8 @@ use crate::kuda::{
 use std::f64::consts::{PI, TAU};
 #[path = "solo.rs"]
 pub mod solo;
+#[path = "english.rs"]
+pub mod english;
 #[path = "sweet05.rs"]
 mod sweet05;
 #[path = "sweet09.rs"]

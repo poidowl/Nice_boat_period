@@ -333,6 +333,42 @@ pub fn night_sleep_mode_active(work_dir: &std::path::Path) -> bool {
     )
 }
 
+/// Resolves overnight English-audio + Japanese-flash-subtitle broadcast mode (`22:00..06:00 JST` default ON).
+/// - `<work>/night_english.off` or `NIGHT_ENGLISH=0` forces Japanese audio even during night hours.
+/// - `<work>/night_english.on` or `NIGHT_ENGLISH=1` forces English audio + Japanese flash subtitles anytime.
+/// - Otherwise follows `night_sleep_mode_at_hour` (`22:00..06:00 JST` or `<work>/night_sleep.on`).
+pub fn night_english_mode_at_hour(
+    work_dir: Option<&std::path::Path>,
+    night_en_env: Option<&str>,
+    night_sleep_env: Option<&str>,
+    jst_hour: u32,
+    auto_clock: bool,
+) -> bool {
+    if let Some(dir) = work_dir {
+        if dir.join("night_english.off").exists() {
+            return false;
+        }
+        if dir.join("night_english.on").exists() {
+            return true;
+        }
+    }
+    if let Some(ov) = night_sleep_env_override(night_en_env) {
+        return ov;
+    }
+    night_sleep_mode_at_hour(work_dir, night_sleep_env, jst_hour, auto_clock)
+}
+
+/// Live check for the 22:00–06:00 JST English-audio + Japanese-flash-subtitle mode.
+pub fn night_english_mode_active(work_dir: &std::path::Path) -> bool {
+    night_english_mode_at_hour(
+        Some(work_dir),
+        std::env::var("NIGHT_ENGLISH").ok().as_deref(),
+        std::env::var("NIGHT_SLEEP").ok().as_deref(),
+        jst_now().hour,
+        !cfg!(test),
+    )
+}
+
 const GLYPHS: &str = "0123456789:年月日火水木金土（）#·abcdef ";
 const CELL: usize = 24;
 const GLYPH_HEX: &str = include_str!("../assets/clock_glyphs.hex");
@@ -762,8 +798,14 @@ mod tests {
         std::fs::create_dir_all(&tmp).unwrap();
         std::fs::write(tmp.join("night_sleep.on"), b"").unwrap();
         assert!(night_sleep_mode_active(&tmp));
+        assert!(night_english_mode_active(&tmp), "NightSleep automatically enables Night English broadcast");
+        std::fs::write(tmp.join("night_english.off"), b"").unwrap();
+        assert!(!night_english_mode_active(&tmp), "night_english.off opts back into Japanese voice");
+        let _ = std::fs::remove_file(tmp.join("night_english.off"));
         std::fs::write(tmp.join("night_sleep.off"), b"").unwrap();
         assert!(!night_sleep_mode_active(&tmp), "night_sleep.off takes top kill-switch priority");
+        std::fs::write(tmp.join("night_english.on"), b"").unwrap();
+        assert!(night_english_mode_active(&tmp), "night_english.on allows daytime English testing");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

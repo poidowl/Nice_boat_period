@@ -3305,7 +3305,7 @@ fn format_studio_scoreboard_line(
         return "BAND ASSIST OK".to_string();
     }
     if sign == StudioSignState::NightSleep {
-        return "SLEEP 22-06JST".to_string();
+        return "EN SLEEP 22-06".to_string();
     }
     if sign == StudioSignState::CurtainCall {
         return "NEXT CORNER...".to_string();
@@ -4194,7 +4194,7 @@ fn draw_zenza_mekuri_and_maki_cue(
             StudioSignState::Eyecatch => ("CH.88", "CM-ID"),
             StudioSignState::RescueSwing => ("SAVE!", "BAND"),
             StudioSignState::CurtainCall => ("BOW!", "NEXT"),
-            StudioSignState::NightSleep => ("SLEEP", "ZZZ.."),
+            StudioSignState::NightSleep => ("EN-FM", "ZZZ.."),
             _ => ("ZENZA", "OPEN"),
         };
         fill_rect(buf, mx, my, 40, 50, [86, 56, 30], 240);
@@ -7876,7 +7876,7 @@ mod layout_p1206_tests {
         }
         assert_eq!(
             format_studio_scoreboard_line(StudioSignState::NightSleep, 42.0, 35.0, 0),
-            "SLEEP 22-06JST",
+            "EN SLEEP 22-06",
         );
         let mut luma_day: u64 = 0;
         let mut luma_sleep: u64 = 0;

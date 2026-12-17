@@ -2281,21 +2281,45 @@ fn synth_utterance(
         && mini_bunshinkyoku::roles::role_of(speaker) == mini_bunshinkyoku::roles::Role::Mc
         && !work_dir.join("talk_mc.off").exists()
         && std::env::var("TALK_MC").as_deref() != Ok("0");
-    if is_manzai && !opts.talk_mc && zh_leak.is_none() && matches!(state, AirState::Live | AirState::Beep) {
+    use mini_bunshinkyoku::{air::VoiceTrack, kuda::synth::{english as en_tts, solo}, roles::{cast_role,Role}};
+    let masked = state == AirState::Beep;
+    if (masked && beep_readings.is_empty()) || (!masked && !beep_readings.is_empty()) {
+        return Err("inconsistent_mask_request".into());
+    }
+    let night_english = mini_bunshinkyoku::m1_meter::night_english_mode_active(work_dir);
+    let en_spoken_src = if !en_flash_text.trim().is_empty() {
+        en_flash_text.trim()
+    } else {
+        english.trim()
+    };
+    let night_en_timed = if night_english
+        && !is_band
+        && state == AirState::Live
+        && beep_readings.is_empty()
+        && en_spoken_src.chars().any(|c| c.is_ascii_alphabetic())
+    {
+        en_tts::synth_english(speaker, en_spoken_src, voice_override, work_dir)
+    } else {
+        None
+    };
+    let spoke_night_english = night_en_timed.is_some();
+    if !spoke_night_english
+        && is_manzai
+        && !opts.talk_mc
+        && zh_leak.is_none()
+        && matches!(state, AirState::Live | AirState::Beep)
+    {
         mini_bunshinkyoku::kanji_kana::validate_manzai_reading(
             strip_factcheck_note(subtitle),
             spoken_kana,
         )?;
     }
-    use mini_bunshinkyoku::{air::VoiceTrack, kuda::synth::solo, roles::{cast_role,Role}};
-    let masked = state == AirState::Beep;
-    if (masked && beep_readings.is_empty()) || (!masked && !beep_readings.is_empty()) {
-        return Err("inconsistent_mask_request".into());
-    }
     let robot = matches!(cast_role(speaker), Some(Role::Maru3 | Role::Robo));
     // Mirai scores the host only. Do not silently switch that host's voice
     // if Summit rejects a line; the caller already logs synthesis failures.
-    let mut timed = if opts.talk_mc && !work_dir.join("summit.off").exists() {
+    let mut timed = if let Some(en_ut) = night_en_timed {
+        en_ut
+    } else if opts.talk_mc && !work_dir.join("summit.off").exists() {
         solo::summit_voice_checked(spoken_kana, beep_readings)
             .map_err(|reason| format!("summit_mc_rejected: {reason}"))?
     } else {
@@ -2344,8 +2368,19 @@ fn synth_utterance(
     } else {
         ""
     };
-    let chunks = flash::plan_flash(display, spoken_kana, &timed.mora_starts_ms, total_ms);
-    let english_line = flash::english_line(english).unwrap_or_default();
+    // In 22:00-06:00 JST Night English Broadcast (`ぬるいSLOP` mode), audio is 100% English
+    // while the lower-third flashes full-size Japanese subtitle phrases timed to the English speech.
+    let chunks = flash::plan_flash(
+        display,
+        if spoke_night_english { display } else { spoken_kana },
+        &timed.mora_starts_ms,
+        total_ms,
+    );
+    let english_line = if spoke_night_english {
+        String::new()
+    } else {
+        flash::english_line(english).unwrap_or_default()
+    };
     // Chinese/Hangul line (Live or BEEP, no fact note, no English): the phrase with the leaked character and what
     // follows stay up, one character at a time, until the line is spoken.
     let hold = match zh_leak {
@@ -2396,7 +2431,7 @@ fn synth_utterance(
     };
     // English flash at the top centre. Live uses the original English (mild-masked in the renderer).
     // Beep uses the already B+E…+P-covered text (empty when the mapping missed → no flash).
-    let en_flash = if matches!(state, AirState::Live | AirState::Beep) {
+    let en_flash = if matches!(state, AirState::Live | AirState::Beep) && !spoke_night_english {
         render_en_flash_frames(scripts_dir, work_dir, en_flash_text, total_ms, sr)
     } else {
         Vec::new()

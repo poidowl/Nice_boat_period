@@ -929,6 +929,7 @@ class ManzaiMasteryUnitTest(unittest.TestCase):
                 # Turn on <work>/night_sleep.on -> bedside mode activates!
                 (w / "night_sleep.on").write_text("", encoding="utf-8")
                 self.assertTrue(show.night_sleep_on())
+                self.assertTrue(show.night_english_on())
                 self.assertFalse(show.house_band_on())
                 self.assertEqual(show.beep_rate(), 0.0)
                 self.assertIsNone(show.pick_beep_word("robo"))
@@ -985,9 +986,31 @@ class ManzaiMasteryUnitTest(unittest.TestCase):
                 for forbidden_key in ("sfx_cue", "zh_start", "zh_end", "leak_lang", "aizuchi", "tendon_rate"):
                     self.assertNotIn(forbidden_key, item)
 
-                # <work>/night_sleep.off overrides night_sleep.on cleanly
+                # Both MC and comedian spool items carry calm spoken English ('en') + Japanese flash subtitle ('text')
+                self.assertTrue(bool(mc_item.get("en")))
+                self.assertNotIn("!", mc_item.get("en", ""))
+                self.assertTrue(bool(item.get("en")))
+                self.assertNotIn("!", item.get("en", ""))
+
+                # Even if --no-en (`manzai_en.off`) was set, night_english_on still guarantees `en` for English audio
+                (w / "manzai_en.off").write_text("", encoding="utf-8")
+                mc_seq2 = show.say_mc("まずは二人の反応の速さを測ってきました。", "羊の数え方", kind="mc")
+                self.assertIsNotNone(mc_seq2)
+                spooled2 = sorted((w / "manzai_spool").glob("*.json"))
+                self.assertTrue(bool(json.loads(spooled2[-1].read_text(encoding="utf-8")).get("en")))
+
+                # <work>/night_english.off disables English audio independently while keeping NightSleep active
+                (w / "night_english.off").write_text("", encoding="utf-8")
+                self.assertTrue(show.night_sleep_on())
+                self.assertFalse(show.night_english_on())
+                (w / "night_english.off").unlink()
+
+                # <work>/night_sleep.off overrides night_sleep.on cleanly, while night_english.on can test English anytime
                 (w / "night_sleep.off").write_text("", encoding="utf-8")
                 self.assertFalse(show.night_sleep_on())
+                self.assertFalse(show.night_english_on())
+                (w / "night_english.on").write_text("", encoding="utf-8")
+                self.assertTrue(show.night_english_on())
                 self.assertTrue(show.house_band_on())
             finally:
                 robo.close()
