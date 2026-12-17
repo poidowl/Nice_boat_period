@@ -429,6 +429,10 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - files: mini_bunshinkyoku/scripts/live_onair.py
 - off: live_duo.off
 
+## efdd3dd 2026-12-17 21:06 JST - LIVE: use saved local cast endpoints, label understudy and describe seed-only tests accurately
+- files: mini_bunshinkyoku/scripts/live_onair.py
+- off: none named
+
 ## Off switches referenced in code
 
 - air_watch.off: live dir absent; in mini_bunshinkyoku/scripts/air_watch.py
