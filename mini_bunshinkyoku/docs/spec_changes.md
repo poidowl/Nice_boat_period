@@ -453,6 +453,10 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - files: -
 - off: none named
 
+## 78fbd4d 2026-12-17 22:08 JST - LIVE host runner: keep all GALLERIA work in tmpfs /dev/shm (USB boot disk), refuse if not tmpfs
+- files: mini_bunshinkyoku/scripts/live_host_job.py, mini_bunshinkyoku/scripts/live_hosts.py
+- off: live_autodeploy.off, live_runner.off
+
 ## Off switches referenced in code
 
 - air_watch.off: live dir absent; in mini_bunshinkyoku/scripts/air_watch.py
