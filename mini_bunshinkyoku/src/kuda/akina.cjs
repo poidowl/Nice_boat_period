@@ -445,16 +445,18 @@ function emit(curve, centres2, {
     }
     const z = sharpen(spectrum(r), focus, radius);
     // Route existing band power to common-phase partials on voiced rows.
-    // The remaining power still feeds FS01's independent peaks and residual.
+    // Keep independent peaks in transitions and frication.
     const atoms = [];
     const note = phonation?.[t];
     if (note?.share) {
       const {hz, share} = note;
+      const steady = phonation[t-2]?.share && phonation[t+2]?.share && note.clear;
+      const maxOrder = steady ? 16 : 8;
       clock = (clock + tau * .005 * ((previous || hz) + hz)) % tau;
       previous = hz;
-      for (let h = 1; h <= 8 && h*hz < 3100; h++) {
+      for (let h = 1; h <= maxOrder && h*hz < (steady ? 4350 : 3100); h++) {
         let power = 0;
-        const lock = share * Math.min(1,(3500-h*hz)/1100);
+        const lock = share * (steady ? Math.min(1,(4450-h*hz)/750) : Math.min(1,(3500-h*hz)/1100));
         for (let k = Math.ceil((h-.5)*hz/50); k < Math.ceil((h+.5)*hz/50); k++) {
           const take = z[k]*lock;
           power += take;
@@ -462,6 +464,16 @@ function emit(curve, centres2, {
         }
         if (power > 1e-10) atoms.push({freqHz:h*hz, mag:Math.sqrt(2*power)*scale*budget,
           phaseRad:h*clock-.21*h*(h-1)});
+      }
+      // Spend the ten FS01 slots on the strongest harmonics across
+      // the moving vowel. Leave unused power in its original band.
+      if (atoms.length > 10) {
+        atoms.sort((a,b)=>b.mag-a.mag);
+        for (const a of atoms.splice(10)) {
+          const k = Math.round(a.freqHz/50);
+          z[k] += .5*(a.mag/(scale*budget))**2;
+        }
+        atoms.sort((a,b)=>a.freqHz-b.freqHz);
       }
     } else previous = 0;
     const bound = atoms.length;
@@ -473,7 +485,7 @@ function emit(curve, centres2, {
     }
     peaks.sort((a, b) => b.s - a.s);
     const occupied = /* @__PURE__ */ new Set();
-    if (detail > 0)
+    if (detail > 0 && !(note?.clear && bound && phonation[t-2]?.share && phonation[t+2]?.share))
       for (const { k, s } of peaks) {
         if (atoms.length === 10 || s <= 1e-10) break;
         if (occupied.has(k)) continue;
@@ -2435,7 +2447,7 @@ function grammar(src2, phones2, profile, params, style = articulation) {
       const hz = profile.pitchHz + profile.accentHz*Math.exp(-(((x-1.65)/1.65)**2))
         + 12*Math.sin(1.34*x) - Math.min(33,2.4*x) + (asking?52:-profile.fallHz)*end*end;
       const share = voicedHere ? profile.periodicShare*(.5+.25*voiced(t-2)+.25*voiced(t+2)) : 0;
-      phonation[curve.length] = {hz,share};
+      phonation[curve.length] = {hz,share,clear: time >= m.b && !p.bands.some(([a,b])=> time>=a-.015 && time<=b+.015)};
       const air = (profile.airShare[v] || 0)*(1-.65*share);
       const oral = shape([
         [p.F1[t], profile.widths[0], profile.levels[0] * p.G1[t]],
