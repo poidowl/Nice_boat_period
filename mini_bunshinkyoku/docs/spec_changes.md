@@ -209,6 +209,10 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - files: mini_bunshinkyoku/src/tts_live.rs, mini_bunshinkyoku/work/tts_live.jsonl
 - off: none named
 
+## cd4d972 2026-12-17 13:31 JST - feat(mc): retain vowel contrasts through AKINA resonance changes and refresh live notes
+- files: mini_bunshinkyoku/src/kuda/akina.cjs, mini_bunshinkyoku/work/tts_live.jsonl
+- off: none named
+
 ## Off switches referenced in code
 
 - air_watch.off: live dir absent; in mini_bunshinkyoku/scripts/air_watch.py
