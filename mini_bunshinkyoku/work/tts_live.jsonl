@@ -1,1 +1,1 @@
-{"kind":"TEST","file":"akina","title":"ぬくみ　母音の途中でほほえむ","detail":"母音の真ん中で響きを明るく","en":"Lift resonance through each vowel","code":"smile = sin(pi * progress)^2 * edgeEnv","result":"17文で口の動きと長さを維持"}
+{"kind":"TEST","file":"akina","title":"ぬくみ　Genesis MAXI","detail":"別の台詞の発声をつないで読む","en":"Select gestures from 1,000 lines","code":"AKINA -> FS01 -> Sparkless","result":"NOW に実際の発声経路を表示"}

@@ -863,10 +863,11 @@ fn whisper(text: &str, timing: &[TimedMora], events: &mut [MoraEvent]) -> Option
     let mut child = ["node", "/opt/homebrew/bin/node", "/usr/local/bin/node", "/usr/bin/node"]
         .iter().find_map(|exe| Command::new(exe).arg("-").arg(text)
             .env_remove("NODE_OPTIONS").stdin(Stdio::piped()).stdout(Stdio::piped())
-            .stderr(Stdio::null()).spawn().ok())?;
+            .stderr(Stdio::piped()).spawn().ok())?;
     let sent = child.stdin.take()?.write_all(include_bytes!("akina.cjs"));
     let output = child.wait_with_output().ok()?;
     if sent.is_err() || !output.status.success() { return None; }
+    let genesis = output.stderr.ends_with(b"GENESIS01");
     let bytes = output.stdout;
     let word = |i: usize| -> Option<usize> {
         Some(u32::from_le_bytes(bytes.get(i..i+4)?.try_into().ok()?) as usize)
@@ -911,7 +912,7 @@ fn whisper(text: &str, timing: &[TimedMora], events: &mut [MoraEvent]) -> Option
     let pcm = fusion::decimate(&wide, ticks*240).into_iter()
         .map(|x| (x*32767.).round() as i16).collect();
     Some(TimedUtterance {
-        sr: 24000, pcm, voice_route: "AKINA / FS01 / Sparkless",
+        sr: 24000, pcm, voice_route: if genesis { "Genesis / MAXI / FS01" } else { "AKINA / FS01 / Sparkless" },
         beep_ranges: vec![], mouth: mouth_spans(events, 0),
         mora_starts_ms: starts.iter().map(|t| (t*10) as u32).collect(),
     })

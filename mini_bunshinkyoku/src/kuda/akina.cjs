@@ -2669,6 +2669,37 @@ var src = "AKINA 0.12\nGAP 5\nSAY " + line;
 var { koe, trace } = local ? compile(src, indexAtlas(JSON.parse(import_node_fs.default.readFileSync(base + ".json", "utf8")), import_node_fs.default.readFileSync(base + ".env")), settings_default) : grammar(src, phones, voice, settings_default);
 var y = decodeFs01Sparkless(koe, { restartAfterRest: true, rowLocal: false });
 var marks = trace.filter((t) => t.r !== "#").flatMap((t) => [t.from, t.from + t.n]);
+// Genesis 01. Keep the original compiler available when the local bank is offline.
+function genesisPacket(reading, count) {
+  if (process.env.NUKUMI_GENESIS === "0" || !count) return null;
+  const fs = require("fs"), home = require("os").homedir();
+  const dir = home + "/.local/share/nukumi-genesis";
+  const script = dir + "/current/station.py";
+  if (!fs.existsSync(dir+"/current/credit.txt") || !fs.existsSync(script) || fs.existsSync(dir + "/off")) return null;
+  const job = require("child_process").spawnSync(
+    home + "/ttslabo_live_deploy/venv/bin/python", ["-B",script],
+    { input:reading, timeout:3500, killSignal:"SIGKILL", maxBuffer:16*1024*1024,
+      env:{...process.env,PATH:"/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin"} });
+  const stamp = (state) => {
+    try { fs.writeFileSync(dir+"/"+state+".stamp", String(Date.now()), {mode:0o600}); } catch {}
+  };
+  const buf = job.stdout, head = 4+8*count;
+  if (job.status !== 0 || !buf || buf.length<=head || buf.readUInt32LE(0)!==count*2
+      || (buf.length-head)%960) { stamp("fallback"); return null; }
+  let prev = 0;
+  for(let i=0;i<count;i++){
+    const a=buf.readUInt32LE(4+i*8), b=buf.readUInt32LE(8+i*8);
+    if(a<prev || b<=a || b>=(buf.length-head)/960) return null;
+    prev=b;
+  }
+  stamp("render");
+  return buf;
+}
+const packet = genesisPacket(line,marks.length/2);
+if(packet) {
+  process.stderr.write("GENESIS01");
+  process.stdout.write(packet);
+} else {
 var out = Buffer.alloc(4 + 4 * marks.length + 2 * y.length);
 out.writeUInt32LE(marks.length);
 marks.forEach((t, i) => out.writeUInt32LE(t, 4 + 4 * i));
@@ -2690,3 +2721,5 @@ for (let i = 0; i < y.length; i++) {
   out.writeInt16LE(Math.round(cl * 32767), 4 + 4 * marks.length + 2 * i);
 }
 process.stdout.write(out);
+
+}

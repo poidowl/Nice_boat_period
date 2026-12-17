@@ -834,6 +834,18 @@ impl AirEngine {
                                 if fc < active.utt.samples.len() && active.pre_wait_samples == 0 {
                                     let t_ms = (fc as u64 * 1000 / SAMPLE_RATE as u64) as u32;
                                     voice_now = active.utt.voice_track.at(fc);
+                                    if fc == 0 && active.sample_cursor > 0 && voice_now == "Genesis / MAXI / FS01" {
+                                        static FIRST: std::sync::Once = std::sync::Once::new();
+                                        FIRST.call_once(|| {
+                                            let _ = std::thread::Builder::new().spawn(|| {
+                                                if let Some(home) = std::env::var_os("HOME") {
+                                                    let marker = std::path::PathBuf::from(home)
+                                                        .join(".local/share/nukumi-genesis/air.stamp");
+                                                    let _ = std::fs::write(marker, b"Genesis01");
+                                                }
+                                            });
+                                        });
+                                    }
                                     lip_now = Some((Arc::clone(&active.utt.mouth), t_ms));
                                     en_now = active.utt.en_overlay_at(fc);
                                 }

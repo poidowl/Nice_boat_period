@@ -46,6 +46,12 @@ def compact_sub_model(name: str) -> str:
 
 def subtitle_model_credit(speaker: str, model: str) -> str:
     """Mac / PC の行だけ、短いモデル名を返す。司会や空の名前は出さない。"""
+    if model == "GENESIS_VOICE":
+        try:
+            with open(os.path.expanduser("~/.local/share/nukumi-genesis/current/credit.txt"), encoding="utf-8") as f:
+                return f.read(90).strip()
+        except OSError:
+            return "VOICEVOX"
     if (speaker or "").strip() not in ("Mac", "PC"):
         return ""
     return compact_sub_model(model)
@@ -404,7 +410,7 @@ const mFont = $.NSFont.systemFontOfSize(13);
 const mCol = $.NSColor.colorWithCalibratedRedGreenBlueAlpha(0.58, 0.64, 0.72, 1.0);
 const dM = $({'NSFont': mFont, 'NSColor': mCol});
 let mTxt = '';
-if (model && model.length > 0 && (spk === 'Mac' || spk === 'PC')) {
+if (model && model.length > 0 && (spk === 'Mac' || spk === 'PC' || model.indexOf('VOICEVOX:') === 0)) {
   mTxt = model.replace(/\bUD-/gi, '');
   if (mTxt.indexOf('デ量') >= 0) mTxt = '';
 }
@@ -806,7 +812,7 @@ const mFont = $.NSFont.systemFontOfSize(13);
 const mCol = $.NSColor.colorWithCalibratedRedGreenBlueAlpha(0.58, 0.64, 0.72, 1.0);
 const dM = $({'NSFont': mFont, 'NSColor': mCol});
 let mTxt = '';
-if (model && model.length > 0 && (spk === 'Mac' || spk === 'PC')) {
+if (model && model.length > 0 && (spk === 'Mac' || spk === 'PC' || model.indexOf('VOICEVOX:') === 0)) {
   mTxt = model.replace(/\bUD-/gi, '');
   if (mTxt.indexOf('デ量') >= 0) mTxt = '';
 }

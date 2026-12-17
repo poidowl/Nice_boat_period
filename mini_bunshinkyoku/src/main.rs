@@ -2341,6 +2341,9 @@ fn synth_utterance(
             None => synth_utterance_timed(spoken_kana, &opts, beep_readings)?,
         }
     };
+    let sub_model = if timed.voice_route == "Genesis / MAXI / FS01" {
+        "GENESIS_VOICE"
+    } else { sub_model };
     let route_body = if is_band {
         mini_bunshinkyoku::house_band::HOUSE_BAND_BRAIN
     } else {
@@ -2467,7 +2470,7 @@ fn synth_utterance(
 
 fn push_sub_model(cmd: &mut Command, speaker: &str, model: &str) {
     let m = model.trim();
-    if matches!(speaker, "Mac" | "PC") && !m.is_empty() {
+    if (matches!(speaker, "Mac" | "PC") && !m.is_empty()) || m == "GENESIS_VOICE" {
         cmd.arg("--model").arg(m);
     }
 }
