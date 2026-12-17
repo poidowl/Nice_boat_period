@@ -1,1 +1,1 @@
-{"kind":"TEST","file":"akina","title":"ぬくみ　Genesis MAXI","detail":"別の台詞の発声をつないで読む","en":"Select gestures from 1,000 lines","code":"AKINA -> FS01 -> Sparkless","result":"NOW に実際の発声経路を表示"}
+{"kind":"TEST","file":"Genesis","title":"ぬくみ　音のつなぎ目","detail":"同じ台詞で響きの段差を比較","en":"Mean join distance x 1000","code":"JOIN LOSS  before > after","result":"左が元の選択　右が再選択"}

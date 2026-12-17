@@ -1090,3 +1090,10 @@ mod tests {
         );
     }
 }
+
+// Side channel on the synthesis thread only. Drain into the queued utterance.
+std::thread_local! {
+    static JOIN_LOSS: std::cell::Cell<Option<(u16,u16)>> = std::cell::Cell::new(None);
+}
+pub fn take_join_loss() -> Option<(u16,u16)> { JOIN_LOSS.with(|x| x.take()) }
+pub(crate) fn record_join_loss(pair: (u16,u16)) { JOIN_LOSS.with(|x| x.set(Some(pair))); }

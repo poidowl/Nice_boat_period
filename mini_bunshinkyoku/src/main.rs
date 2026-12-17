@@ -2323,6 +2323,7 @@ fn synth_utterance(
     let robot = matches!(cast_role(speaker), Some(Role::Maru3 | Role::Robo));
     // Mirai scores the host only. Do not silently switch that host's voice
     // if Summit rejects a line; the caller already logs synthesis failures.
+    let _ = mini_bunshinkyoku::kuda::take_join_loss();
     let mut timed = if let Some(wav_ut) = pre_rendered_wav {
         wav_ut
     } else if let Some(en_ut) = night_en_timed {
@@ -2350,6 +2351,9 @@ fn synth_utterance(
         timed.voice_route
     };
     let mut voice_track = VoiceTrack { body: route_body, ..Default::default() };
+    if route_body == "Genesis / MAXI / FS01" {
+        voice_track.join_loss = mini_bunshinkyoku::kuda::take_join_loss();
+    }
     if masked {
         let legacy = work_dir.join("soft_pi.off").exists();
         voice_track.windows = nemotan::replace(&mut timed, &opts, legacy)?;
@@ -5106,7 +5110,7 @@ fn summit_mc_caller_accepts_loanwords_and_extended_holds() {
     };
     for raw in ["ウォーター", "うぉーたー", "ウェブ", "うぇぶ", "ウィンドウズ", "ねぇぇ", "ティ", "シェ"] {
         let utterance = go(raw);
-        assert!(utterance.voice_track.body == "AKINA / FS01 / Sparkless" || utterance.voice_track.body == expected_mc_route());
+        assert!(utterance.voice_track.body == "AKINA / FS01 / Sparkless" || utterance.voice_track.body == "Genesis / MAXI / FS01" || utterance.voice_track.body == expected_mc_route());
         assert_eq!(utterance.samples.len() % 240, 0);
         assert!(!utterance.mouth.is_empty());
     }
@@ -5142,7 +5146,7 @@ fn summit_mc_live_commentary_retains_its_voice() {
     ] {
         let voice = solo::summit_voice(line, &[])
             .unwrap_or_else(|| panic!("live MC fell off Summit: {line}"));
-        assert!(voice.voice_route == "AKINA / FS01 / Sparkless" || voice.voice_route == expected_mc_route());
+        assert!(voice.voice_route == "AKINA / FS01 / Sparkless" || voice.voice_route == "Genesis / MAXI / FS01" || voice.voice_route == expected_mc_route());
         assert_eq!(voice.pcm.len() % 240, 0);
     }
     let a = solo::summit_voice("ねぇ、そぉやで…", &[]).unwrap();

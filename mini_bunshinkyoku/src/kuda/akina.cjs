@@ -2674,11 +2674,11 @@ function genesisPacket(reading, count) {
   if (process.env.NUKUMI_GENESIS === "0" || !count) return null;
   const fs = require("fs"), home = require("os").homedir();
   const dir = home + "/.local/share/nukumi-genesis";
-  const script = dir + "/current/station.py";
+  const script = dir + (fs.existsSync(dir+"/current/join.ready") && !fs.existsSync(dir+"/join.off") ? "/current/station2.py" : "/current/station.py");
   if (!fs.existsSync(dir+"/current/credit.txt") || !fs.existsSync(script) || fs.existsSync(dir + "/off")) return null;
   const job = require("child_process").spawnSync(
     home + "/ttslabo_live_deploy/venv/bin/python", ["-B",script],
-    { input:reading, timeout:3500, killSignal:"SIGKILL", maxBuffer:16*1024*1024,
+    { input:reading, timeout:5000, killSignal:"SIGKILL", maxBuffer:16*1024*1024,
       env:{...process.env,PATH:"/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin"} });
   const stamp = (state) => {
     try { fs.writeFileSync(dir+"/"+state+".stamp", String(Date.now()), {mode:0o600}); } catch {}
@@ -2692,6 +2692,8 @@ function genesisPacket(reading, count) {
     if(a<prev || b<=a || b>=(buf.length-head)/960) return null;
     prev=b;
   }
+  const metric = /(?:^|\n)JOIN (\d+) (\d+) (\d+) (\d+)\s*$/.exec(String(job.stderr));
+  if (metric && +metric[3]) process.stderr.write(metric.slice(1,3).join(" ")+" ");
   stamp("render");
   return buf;
 }

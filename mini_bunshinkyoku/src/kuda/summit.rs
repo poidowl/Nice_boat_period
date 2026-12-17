@@ -868,6 +868,13 @@ fn whisper(text: &str, timing: &[TimedMora], events: &mut [MoraEvent]) -> Option
     let output = child.wait_with_output().ok()?;
     if sent.is_err() || !output.status.success() { return None; }
     let genesis = output.stderr.ends_with(b"GENESIS01");
+    if genesis {
+        let log = String::from_utf8_lossy(&output.stderr);
+        let mut values = log.split_whitespace().take(2).map(|v| v.parse::<u16>());
+        if let (Some(Ok(a)),Some(Ok(b))) = (values.next(), values.next()) {
+            crate::kuda::record_join_loss((a,b));
+        }
+    }
     let bytes = output.stdout;
     let word = |i: usize| -> Option<usize> {
         Some(u32::from_le_bytes(bytes.get(i..i+4)?.try_into().ok()?) as usize)

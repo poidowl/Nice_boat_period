@@ -92,6 +92,7 @@ pub struct FlashFrame {
 /// Labels are generated with the actual PCM, before the line is queued.
 #[derive(Default)]
 pub struct VoiceTrack {
+    pub join_loss: Option<(u16,u16)>,
     pub body: &'static str,
     pub mask: &'static str,
     pub windows: Vec<(usize,usize)>,
@@ -704,6 +705,7 @@ impl AirEngine {
 
             loop {
                 let mut voice_now = "";
+                let mut join_loss = None;
                 let mut lip_now: Option<(Arc<Vec<MouthSpan>>, u32)> = None;
                 let mut panda_now: Option<crate::panda::LangMotif> = None;
                 let mut en_now: Option<Arc<SubtitleOverlay>> = None;
@@ -834,6 +836,7 @@ impl AirEngine {
                                 if fc < active.utt.samples.len() && active.pre_wait_samples == 0 {
                                     let t_ms = (fc as u64 * 1000 / SAMPLE_RATE as u64) as u32;
                                     voice_now = active.utt.voice_track.at(fc);
+                                    join_loss = active.utt.voice_track.join_loss;
                                     if fc == 0 && active.sample_cursor > 0 && voice_now == "Genesis / MAXI / FS01" {
                                         static FIRST: std::sync::Once = std::sync::Once::new();
                                         FIRST.call_once(|| {
@@ -927,7 +930,20 @@ impl AirEngine {
                     }
                 }
                 if matches!(state, AirState::Live | AirState::Beep) {
-                    voice_badge(&mut frame_buf,voice_now);
+                    if let Some((a,b)) = join_loss {
+                        static FIRST_JOIN: std::sync::Once = std::sync::Once::new();
+                        FIRST_JOIN.call_once(|| {
+                            let _ = std::thread::Builder::new().spawn(move || {
+                                if let Some(home) = std::env::var_os("HOME") {
+                                    let p = std::path::PathBuf::from(home).join(".local/share/nukumi-genesis/join.stamp");
+                                    let _ = std::fs::write(p, format!("{a} {b}"));
+                                }
+                            });
+                        });
+                        voice_badge(&mut frame_buf,&format!("MAXI JOIN LOSS {a}->{b}"));
+                    } else {
+                        voice_badge(&mut frame_buf,voice_now);
+                    }
                 }
                 let render_dt = render_t0.elapsed();
                 crate::m1_meter::note_render(render_dt);
