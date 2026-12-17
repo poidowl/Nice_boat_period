@@ -177,6 +177,14 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - files: mini_bunshinkyoku/src/kuda/akina.cjs
 - off: none named
 
+## e7e180c 2026-12-17 12:27 JST - feat(mc): brighten AKINA vowels with four linked partials and a rising question tail
+- files: mini_bunshinkyoku/src/kuda/akina.cjs
+- off: none named
+
+## 3b4f954 2026-12-17 12:28 JST - fix(lip-sync): align AKINA whisper yo-long mouth to /o/ & add proof e2c1b45 0-bit PCM invariance contracts
+- files: mini_bunshinkyoku/src/kuda/solo.rs, mini_bunshinkyoku/src/kuda/summit.rs, mini_bunshinkyoku/src/rust_nukumi.rs
+- off: none named
+
 ## Off switches referenced in code
 
 - air_watch.off: live dir absent; in mini_bunshinkyoku/scripts/air_watch.py
