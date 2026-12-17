@@ -441,6 +441,18 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - files: mini_bunshinkyoku/scripts/live_onair.py
 - off: live_follow.off
 
+## 3c4a479 2026-12-17 21:49 JST - Host AKINA: reach vowel target in 20 ms after consonants (LIVE 02d1f68, 9 lines, timing preserved)
+- files: mini_bunshinkyoku/src/kuda/akina.cjs
+- off: none named
+
+## f3ee78a 2026-12-17 21:50 JST - LIVE: let machine_requests target M6/GALLERIA via host field; M1 dispatches over ssh and publishes hosts/<host>/status.json
+- files: mini_bunshinkyoku/scripts/live_autodeploy.py, mini_bunshinkyoku/scripts/live_host_job.py, mini_bunshinkyoku/scripts/live_hosts.py
+- off: live_autodeploy.off, live_runner.off
+
+## b478fe5 2026-12-17 21:50 JST - Merge remote-tracking branch 'origin/minimal' into minimal
+- files: -
+- off: none named
+
 ## Off switches referenced in code
 
 - air_watch.off: live dir absent; in mini_bunshinkyoku/scripts/air_watch.py
@@ -465,10 +477,11 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - house_band.off: live dir absent; in mini_bunshinkyoku/scripts/manzai_loop.py, mini_bunshinkyoku/scripts/test_manzai_mastery.py, mini_bunshinkyoku/src/house_band.rs, mini_bunshinkyoku/src/manzai.rs
 - kikaku.off: live dir present (OFF now); in mini_bunshinkyoku/scripts/manzai_selfportrait.py, mini_bunshinkyoku/scripts/test_livecoding.py
 - left_changelog.off: live dir absent; in mini_bunshinkyoku/src/selfportrait.rs
-- live_autodeploy.off: live dir absent; in mini_bunshinkyoku/scripts/live_autodeploy.py
+- live_autodeploy.off: live dir absent; in mini_bunshinkyoku/scripts/live_autodeploy.py, mini_bunshinkyoku/scripts/live_hosts.py
 - live_duo.off: live dir absent; in mini_bunshinkyoku/scripts/live_onair.py
 - live_follow.off: live dir absent; in mini_bunshinkyoku/scripts/live_onair.py
 - live_onair.off: live dir absent; in mini_bunshinkyoku/scripts/live_onair.py
+- live_runner.off: live dir absent; in mini_bunshinkyoku/scripts/live_host_job.py, mini_bunshinkyoku/scripts/live_hosts.py
 - m1_clock.off: live dir absent; in mini_bunshinkyoku/src/m1_meter.rs
 - m1_meter.off: live dir absent; in mini_bunshinkyoku/src/m1_meter.rs
 - mac_clear.off: live dir absent; in mini_bunshinkyoku/src/kuda/solo.rs, mini_bunshinkyoku/src/main.rs
