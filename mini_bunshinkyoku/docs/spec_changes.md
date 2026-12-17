@@ -274,6 +274,14 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - files: mini_bunshinkyoku/work/tts_live.jsonl
 - off: none named
 
+## 1367f50 2026-12-17 14:27 JST - Restore previous AKINA host articulation after compressed-sounding vowels
+- files: mini_bunshinkyoku/src/kuda/akina.cjs
+- off: none named
+
+## 31f922e 2026-12-17 14:27 JST - Update live panel for AKINA rollback
+- files: mini_bunshinkyoku/work/tts_live.jsonl
+- off: none named
+
 ## Off switches referenced in code
 
 - air_watch.off: live dir absent; in mini_bunshinkyoku/scripts/air_watch.py
