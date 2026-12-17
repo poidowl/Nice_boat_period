@@ -330,6 +330,10 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - files: mini_bunshinkyoku/work/tts_live.jsonl
 - off: none named
 
+## 9d73ffd 2026-12-17 15:19 JST - feat(chaos-callout): occasional Studio B & MAKI! cue reactions in manzai_loop
+- files: mini_bunshinkyoku/scripts/manzai_loop.py
+- off: studio_sign.off
+
 ## Off switches referenced in code
 
 - air_watch.off: live dir absent; in mini_bunshinkyoku/scripts/air_watch.py
@@ -395,7 +399,7 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - sp.off: live dir absent; in mini_bunshinkyoku/scripts/manzai_loop.py, mini_bunshinkyoku/scripts/test_selfportrait.py
 - spec_changes_doc.off: live dir absent; in mini_bunshinkyoku/scripts/auto_sync_minimal.sh, mini_bunshinkyoku/scripts/spec_changes_doc.py
 - st.off: live dir absent; in mini_bunshinkyoku/src/selfportrait.rs
-- studio_sign.off: live dir absent; in mini_bunshinkyoku/src/main.rs, mini_bunshinkyoku/src/stage.rs
+- studio_sign.off: live dir absent; in mini_bunshinkyoku/scripts/manzai_loop.py, mini_bunshinkyoku/src/main.rs, mini_bunshinkyoku/src/stage.rs
 - sumgame.off: live dir present (OFF now); in mini_bunshinkyoku/scripts/manzai_selfportrait.py, mini_bunshinkyoku/scripts/test_livecoding.py
 - summit.off: live dir absent; in mini_bunshinkyoku/src/main.rs
 - talk_mc.off: live dir absent; in mini_bunshinkyoku/src/main.rs
