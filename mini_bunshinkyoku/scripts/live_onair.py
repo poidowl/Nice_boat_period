@@ -1,0 +1,242 @@
+#!/usr/bin/env python3
+"""ぬくみLLM_live_onair: LIVE ブランチの current が作った声を、実際の配信に流す橋渡し（M1）。
+
+1. current（~/ttslabo_live_deploy/current）がまだ配信していない版なら、live_onair_render.mjs で
+   LIVE 自身の runShowEpisode を一回まわし、onPrepared24k で受けた 24 kHz WAV を
+   <work>/live_onair/ に置く（runShowEpisode が自分で書く模擬台帳は使い捨ての作業場所ごと捨てる）。
+2. 各発話を wav 付きで <work>/manzai_spool/ に入れる。送出機は次の発話の切れ目で拾い、WAV をそのまま鳴らす
+   （WAV が使えなければ通常の声で text を読み、ack reason に wav_fallback:<理由> を残す）。
+3. AIR_START / AIR_END は manzai_ack.jsonl の aired（aired_ts_ms, dur_ms）からだけ書く。
+   dropped / skipped / 届かず は AIR_* を書かない。鳴り終わった WAV は消す（録音は溜めない。ハッシュと譜面だけ残す）。
+4. 本物の台帳 ~/ttslabo_live_deploy/onair/aired_ledger.jsonl を LIVE_MACHINE の onair_ledger.jsonl に載せる。
+
+ペース: 本番の版が新しくなったときだけ 1 回（4 発話、約 30 秒）。止める: touch ~/nukumi_autofix/live_onair.off
+"""
+import fcntl, hashlib, json, os, shutil, subprocess, sys, time
+from datetime import datetime, timezone, timedelta
+from pathlib import Path
+
+HOME = Path.home()
+AUTOFIX = HOME / "nukumi_autofix"
+OFF = AUTOFIX / "live_onair.off"
+LOCK = AUTOFIX / "live_onair.lock"
+STATE = AUTOFIX / "live_onair_state.json"
+LOG = AUTOFIX / "live_onair.jsonl"
+DEPLOY = HOME / "ttslabo_live_deploy"
+CUR = DEPLOY / "current"
+LEDGER = DEPLOY / "onair" / "aired_ledger.jsonl"
+STATUS_WT = DEPLOY / "status_wt"
+DEPLOY_LOCK = AUTOFIX / "live_autodeploy.lock"
+WORK = Path(os.environ.get("MINI_LIVE_WORK_DIR", str(HOME / "nukumi_mac_sozai/mini_live_work")))
+WAVDIR = WORK / "live_onair"
+SPOOL = WORK / "manzai_spool"
+ACK = WORK / "manzai_ack.jsonl"
+RENDER = Path(__file__).resolve().parent / "live_onair_render.mjs"
+NODE = "/usr/local/bin/node"
+GIT = "/usr/bin/git"
+SEGMENT_TIMEOUT_S = 15 * 60
+JST = timezone(timedelta(hours=9))
+# LIVE の役 -> 舞台の話者。LLM の台詞ではない（LIVE の決定的な台本と実測値）ので kind=mc（数値の捏造チェック対象外）。
+STAGE = {"ぬくみ": ("司会", "mc"), "Mac": ("Mac", "maru3"), "PC": ("PC", "robo")}
+
+
+def now_jst():
+    return datetime.now(JST).strftime("%Y-%m-%d %H:%M:%S JST")
+
+
+def log(**kw):
+    kw = dict(time_jst=now_jst(), **kw)
+    with LOG.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(kw, ensure_ascii=False) + "\n")
+
+
+def load_state():
+    try:
+        return json.loads(STATE.read_text(encoding="utf-8"))
+    except Exception:
+        return {"aired_release": None, "segment": None}
+
+
+def save_state(st):
+    tmp = STATE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(st, ensure_ascii=False, indent=1), encoding="utf-8")
+    os.replace(tmp, STATE)
+
+
+def read_acks(seqs):
+    """seq -> {"queued_reason":..., "terminal": ack} (manzai_ack.jsonl は送出機が末尾だけ残して詰めることがある)"""
+    out = {s: {"queued_reason": None, "terminal": None} for s in seqs}
+    if not ACK.exists():
+        return out
+    for ln in ACK.read_text(encoding="utf-8", errors="replace").splitlines():
+        try:
+            a = json.loads(ln)
+        except ValueError:
+            continue
+        s = int(a.get("seq", 0))
+        if s not in out:
+            continue
+        st = a.get("status")
+        if st == "queued":
+            out[s]["queued_reason"] = a.get("reason") or ""
+        elif st in ("aired", "dropped", "skipped"):
+            out[s]["terminal"] = a
+    return out
+
+
+def iso(ms):
+    return datetime.fromtimestamp(ms / 1000, timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def append_ledger(rec):
+    LEDGER.parent.mkdir(parents=True, exist_ok=True)
+    with LEDGER.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+
+def finish_segment(st):
+    seg = st["segment"]
+    acks = read_acks([u["seq"] for u in seg["utts"]])
+    age = time.time() - seg["enqueued_at"]
+    done = all(acks[u["seq"]]["terminal"] for u in seg["utts"])
+    if not done and age < SEGMENT_TIMEOUT_S:
+        return False
+    results = []
+    for u in seg["utts"]:
+        a = acks[u["seq"]]
+        term = a["terminal"]
+        fb = a["queued_reason"] or ""
+        if term is None:  # 届かなかった: spool に残っていれば引っ込める
+            for p in (SPOOL / ("%016d.json" % u["seq"]),):
+                try:
+                    p.unlink()
+                except FileNotFoundError:
+                    pass
+            results.append({"utt": u["utterance_id"], "status": "lost"})
+        elif term.get("status") == "aired" and int(term.get("aired_ts_ms") or 0) > 0:
+            start = int(term["aired_ts_ms"])
+            dur = int(term.get("dur_ms") or 0)
+            fallback = fb.startswith("wav_fallback")
+            what = dict(u["what"])
+            if fallback:
+                what.update(actual_route="fallback_stable_sender_voice", fallback_reason=fb)
+            when = {
+                "program_id": "bunshin-live-onair",
+                "session_id": "bunshin-live-onair-" + seg["release"][:7],
+                "utterance_id": u["utterance_id"],
+                "utc_start": iso(start), "utc_end": iso(start + dur),
+                "jst_start": datetime.fromtimestamp(start / 1000, JST).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3] + " JST",
+                "sample_rate": 24000, "played_samples_24k": dur * 24,
+                "source": "manzai_ack.jsonl aired (mini_bunshinkyoku の実再生)", "ack_seq": u["seq"],
+            }
+            how = dict(u["how"], deployed_release=seg["release"])
+            art = dict(u["artifacts"], wav24k_sha256=u["wav_sha256"], wav24k_retained=False)
+            for phase in ("AIR_START", "AIR_END"):
+                append_ledger({"phase": phase, "when": when, "what": what, "how": how, "artifacts": art,
+                               "air_route": "fallback" if fallback else "LIVE_WAV"})
+            results.append({"utt": u["utterance_id"], "status": "aired", "jst": when["jst_start"],
+                            "dur_ms": dur, "route": "fallback" if fallback else "LIVE_WAV", "reason": fb or None,
+                            "text": u["what"]["display_text"]})
+        else:
+            results.append({"utt": u["utterance_id"], "status": term.get("status"), "reason": term.get("reason")})
+        try:
+            (WAVDIR / u["wav"]).unlink()
+        except FileNotFoundError:
+            pass
+    log(event="segment_done", release=seg["release"], results=results)
+    st["last_segment"] = {"release": seg["release"], "results": results, "finished": now_jst()}
+    st["aired_release"] = seg["release"]
+    st["segment"] = None
+    save_state(st)
+    publish(st)
+    return True
+
+
+def publish(st):
+    """本物の台帳と最新結果を LIVE_MACHINE に載せる（live_autodeploy と同じロックで、その作業ツリーを使う）。"""
+    if not STATUS_WT.exists():
+        return
+    with open(DEPLOY_LOCK, "w") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        g = lambda *a: subprocess.run([GIT, *a], cwd=str(STATUS_WT), capture_output=True, text=True, timeout=120)
+        g("fetch", "origin", "+refs/heads/LIVE_MACHINE:refs/remotes/origin/LIVE_MACHINE")
+        g("reset", "--hard", "refs/remotes/origin/LIVE_MACHINE")
+        if LEDGER.exists():
+            shutil.copyfile(LEDGER, STATUS_WT / "onair_ledger.jsonl")
+        (STATUS_WT / "onair_last.json").write_text(json.dumps(st.get("last_segment"), ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+        g("add", "onair_ledger.jsonl", "onair_last.json")
+        if g("diff", "--cached", "--quiet").returncode == 0:
+            return
+        g("-c", "user.name=live-onair (M1 bot)", "-c", "user.email=live-onair@users.noreply.github.com",
+          "commit", "-q", "-m", "[onair][automated] %s aired ledger" % (st.get("aired_release") or "")[:7])
+        r = g("push", "origin", "HEAD:refs/heads/LIVE_MACHINE")
+        log(event="publish", ok=r.returncode == 0, err=None if r.returncode == 0 else r.stderr[-300:])
+
+
+def start_segment(st, release_dir, sha):
+    WAVDIR.mkdir(parents=True, exist_ok=True)
+    prefix = "L" + sha[:7]
+    t0 = time.time()
+    r = subprocess.run(["/usr/sbin/taskpolicy", "-b", "/usr/bin/nice", "-n", "19", NODE, str(RENDER), str(release_dir), str(WAVDIR), prefix],
+                       capture_output=True, text=True, timeout=900, env=dict(os.environ, NODE_OPTIONS=""))
+    if r.returncode != 0:
+        log(event="render_failed", release=sha, err=(r.stderr or r.stdout)[-600:])
+        st["render_failed"] = {"release": sha, "at": now_jst()}
+        st["aired_release"] = sha  # 同じ版で繰り返し失敗し続けない（次の版で再挑戦）
+        save_state(st)
+        return
+    out = json.loads(r.stdout)
+    utts = []
+    base = int(time.time() * 1000) * 10 + 7
+    for i, t in enumerate(out["turns"]):
+        what = t["what"]
+        speaker, role = STAGE.get(what["role"], ("司会", "mc"))
+        seq = base + i
+        while (SPOOL / ("%016d.json" % seq)).exists():
+            seq += 10
+        text = what["display_text"]
+        kana = what.get("kana_reading") or ""
+        obj = {"seq": seq, "round": 0, "speaker": speaker, "role": role, "kind": "mc",
+               "text": (text + "｜" + kana) if kana else text,
+               "brain": "LIVE %s (carbon_koe %s)" % (sha[:7], t["how"].get("rev7", "")),
+               "topic": "LIVE 実験 %s" % out.get("run", ""), "wav": "live_onair/" + t["wav"]}
+        tmp = SPOOL / ("%016d.tmp" % seq)
+        tmp.write_text(json.dumps(obj, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, SPOOL / ("%016d.json" % seq))
+        utts.append({"seq": seq, "utterance_id": t["utterance_id"], "wav": t["wav"], "wav_sha256": t["wav_sha256"],
+                     "what": what, "how": t["how"], "artifacts": t["artifacts"]})
+    st["segment"] = {"release": sha, "enqueued_at": time.time(), "utts": utts}
+    save_state(st)
+    log(event="enqueued", release=sha, render_sec=round(time.time() - t0, 1), seqs=[u["seq"] for u in utts],
+        lines=[u["what"]["display_text"] for u in utts])
+
+
+def main():
+    AUTOFIX.mkdir(parents=True, exist_ok=True)
+    with open(LOCK, "w") as lk:
+        try:
+            fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return
+        st = load_state()
+        if st.get("segment"):
+            finish_segment(st)  # 流し中の区間は off でも結果だけは記録して閉じる
+            return
+        if OFF.exists() or (WORK / "manzai.off").exists():
+            return
+        try:
+            release_dir = CUR.resolve(strict=True)
+        except FileNotFoundError:
+            return
+        sha = release_dir.name
+        if sha == st.get("aired_release"):
+            return
+        start_segment(st, release_dir, sha)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as e:
+        log(event="error", err=repr(e)[:500])
+        sys.exit(1)
