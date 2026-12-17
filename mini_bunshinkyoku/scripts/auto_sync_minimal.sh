@@ -142,6 +142,45 @@ main() {
     if printf "%s\n" "$changed" | grep -qE "^mini_bunshinkyoku/scripts/(manzai_.*|coop_.*|mc_brain|quark_chronicle|simmer_governor)\.py$"; then
       need_manzai_reload=1
     fi
+    # 2026-12-17: manzai_loop が import している Python（measured_slots.py など）が変わっても再起動する。
+    # 対象は manzai_loop.py から辿れるローカル import の閉包（AST）。名前の手書き一覧は使わない。
+    # 止めるには <work>/auto_sync_import_reload.off を置く。
+    if [ "$need_manzai_reload" = "0" ] && [ ! -e "$live_work_dir/auto_sync_import_reload.off" ]; then
+      local imported
+      imported="$(python3 - "$repo_dir/mini_bunshinkyoku/scripts" <<'PYIMP' 2>/dev/null || true
+import ast, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+seen, stack = set(), ["manzai_loop"]
+while stack:
+    m = stack.pop()
+    if m in seen:
+        continue
+    f = root / (m + ".py")
+    if not f.exists():
+        continue
+    seen.add(m)
+    try:
+        tree = ast.parse(f.read_text(encoding="utf-8"))
+    except (SyntaxError, OSError):
+        continue
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Import):
+            for a in n.names:
+                stack.append(a.name.split(".")[0])
+        elif isinstance(n, ast.ImportFrom) and n.module and n.level == 0:
+            stack.append(n.module.split(".")[0])
+            for a in n.names:
+                stack.append(a.name)
+for m in sorted(seen):
+    print("mini_bunshinkyoku/scripts/%s.py" % m)
+PYIMP
+)"
+      if [ -n "$imported" ] && printf "%s\n" "$changed" | grep -qxF -f <(printf "%s\n" "$imported"); then
+        need_manzai_reload=1
+        echo "[auto_sync] changed file is imported by manzai_loop; reloading manzai_loop"
+      fi
+    fi
   fi
 
   if [ "$need_bridge_reload" = "1" ]; then
