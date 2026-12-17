@@ -128,6 +128,11 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - files: mini_bunshinkyoku/scripts/air_stats.py, mini_bunshinkyoku/scripts/air_watch.py, mini_bunshinkyoku/scripts/deploy_verify.py
 - off: air_watch.off, air_watch_diag.off, autorevert.off, deploy_verify.off
 
+## 9f064bd 2026-12-17 10:10 JST - deploy_verify: deploys that only touch docs/ or *.md (e.g. the auto spec_changes.md regen) are inert: not judged, and do not mark other deploys confounded
+  Off switch unchanged: ~/nukumi_autofix/deploy_verify.off
+- files: mini_bunshinkyoku/scripts/deploy_verify.py
+- off: deploy_verify.off
+
 ## Off switches referenced in code
 
 - air_watch.off: live dir absent; in mini_bunshinkyoku/scripts/air_watch.py
