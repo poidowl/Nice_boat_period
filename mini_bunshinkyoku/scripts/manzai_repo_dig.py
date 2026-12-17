@@ -698,6 +698,7 @@ class EntertainerSnapshot:
     comment_target_to: str = "both"
     comment_snippet_ja: str = ""
     comment_is_topic_req: bool = False
+    fumble_flavor: str = ""
 
 
 @dataclass(frozen=True)
@@ -2206,6 +2207,59 @@ def _extract_screened_viewer_intrusion(
     return len(clean_items), (last_stem or "disk"), tgt, snip, is_tp
 
 
+def _classify_fumble_flavor(
+    piece: dict,
+    last_t: dict,
+    mod_st: dict,
+    browser_broken: bool,
+) -> str:
+    """3D/2D 共同制作の崩れ原因 (`turns[-1].reason` / `piece.feedback[-1]` / `module_status.json`) を
+    生コード断片を一切漏らさず4種の上方舞台ハプニング見立てへ分類する。"""
+    chunks: list[str] = []
+    if isinstance(last_t, dict):
+        chunks.append(str(last_t.get("reason") or ""))
+    fb_list = piece.get("feedback") if isinstance(piece.get("feedback"), list) else []
+    if fb_list and isinstance(fb_list[-1], dict):
+        chunks.append(str(fb_list[-1].get("reason") or ""))
+        rows = fb_list[-1].get("rows")
+        if isinstance(rows, list):
+            chunks.extend(str(x) for x in rows[:3])
+    if isinstance(mod_st, dict) and mod_st.get("ok") is False:
+        chunks.append(str(mod_st.get("error") or mod_st.get("reason") or ""))
+    blob = " ".join(chunks).lower()
+    if any(k in blob for k in ("ng", "forbidden", "escape", "loader", "window", "eval", "import", "dom")):
+        return "contraband_prop"
+    if any(k in blob for k in ("unbalanced", "bracket", "paren", "brace", "syntax", "token", "eof", "parse")):
+        return "unbalanced_tilt"
+    if browser_broken or any(k in blob for k in ("runtime", "typeerror", "referenceerror", "slow", "timeout", "webgl", "crash")):
+        return "runtime_rollback"
+    return "air_swing"
+
+
+def _fumble_flavor_labels(flavor: str, browser_broken: bool = False) -> tuple[str, str]:
+    """`(en_gag_desc, ja_gag_desc)` を返す（英語は純 7-bit ASCII、日本語は読み落ちゼロの日常舞台語彙）。"""
+    fl = flavor or ("runtime_rollback" if browser_broken else "air_swing")
+    if fl == "contraband_prop":
+        return (
+            "a backstage prop-check confiscation after sneaking in a forbidden stage gadget",
+            "舞台袖の検問で持ち込み禁止の小道具を没収されたハプニング",
+        )
+    if fl == "unbalanced_tilt":
+        return (
+            "forgetting to tighten a bracket bolt so the 3D stage pillar tilted sideways",
+            "ボルトの締め忘れで舞台の柱が斜めに傾いた設計ミス",
+        )
+    if fl == "runtime_rollback":
+        return (
+            "a live 3D set short-circuit that tripped the safety breaker back to the previous working frame",
+            "本番中に舞台セットが火花を散らして安全装置で前の画面へ巻き戻った事故",
+        )
+    return (
+        "a grand theatrical brush swing that missed the canvas completely",
+        "大見得切って筆を振ったのに画面が1ミリも変わらん空振り事故",
+    )
+
+
 def analyze_entertainer_telemetry(
     work: Path,
     *,
@@ -2289,9 +2343,50 @@ def analyze_entertainer_telemetry(
     if avg_motion >= 0.0:
         facts.append(round(avg_motion, 1))
 
-    # 優先順位1: 3Dキャンバス崩壊・構文ファンブルを笑いと照明に反転するヴォードヴィル救済 (`fumble_rescue`)
+    # 優先順位1: 3Dキャンバス崩壊・構文ファンブル発生時の『STAGE.pulse 衝撃波 × 緊急青暗転 (`cyber`) × 事故の間 (`cricket`) → ハリセン救済 (`slap`)』
+    # 事故救済シンクロ芸 (`fumble_pulse_sync` / 非パルス時は従来の `fumble_rescue` へフォールバック)
     fumble_key = f"fumble:{piece_n}:{turn_i}:{int(browser_broken)}"
     if (browser_broken or turn_fumble) and fumble_key not in consumed_ent_keys:
+        fb_flavor = _classify_fumble_flavor(piece, last_t, mod_st, browser_broken)
+        ps_fb = None
+        if visual_sync_on(w):
+            try:
+                import manzai_mastery as _mm
+                ps_fb = _mm.analyze_visual_pulse_sync(w, code_str or str(coop.get("last_code") or ""))
+            except Exception:
+                ps_fb = None
+        if ps_fb is not None and ps_fb.active and not ps_fb.spam:
+            fb_p_sec = round(ps_fb.period_ms / 1000.0, 1) if ps_fb.period_ms > 0 else 5.0
+            if fb_p_sec > 0.0:
+                facts.append(fb_p_sec)
+            return EntertainerSnapshot(
+                mode="fumble_pulse_sync",
+                event_key=fumble_key,
+                has_urgent_cue=True,
+                theme="cyber",
+                prop="watt",
+                prop_ja_kw="電力",
+                blocking="wide",
+                sfx_cue="cricket",
+                emotion="awkward",
+                fumble_who=fumble_who,
+                browser_broken=browser_broken,
+                piece_n=piece_n,
+                code_lines=code_lines,
+                line_target=line_target,
+                progress_pct=progress_pct,
+                avg_motion_pct=avg_motion,
+                pending_comments=pending_comments,
+                jst_hour=jst_h,
+                slot_en=slot_en,
+                slot_ja=slot_ja,
+                facts=tuple(facts),
+                pulse_active=True,
+                pulse_period_s=fb_p_sec,
+                pulse_zone_ja=ps_fb.zone_ja or "画面ど真ん中",
+                pulse_zone_en=ps_fb.zone_en or "dead-center on canvas",
+                fumble_flavor=fb_flavor,
+            )
         return EntertainerSnapshot(
             mode="fumble_rescue",
             event_key=fumble_key,
@@ -2314,6 +2409,7 @@ def analyze_entertainer_telemetry(
             slot_en=slot_en,
             slot_ja=slot_ja,
             facts=tuple(facts),
+            fumble_flavor=fb_flavor,
         )
 
     # 優先順位1.2: 自作格闘アリーナ (`arena`) の KO 決着・逆転 KO・土壇場逆転ヒットの瞬間に発火する
@@ -2795,6 +2891,112 @@ def _build_entertainer_show_plan(
             ent_event_key=snap.event_key,
         )
 
+    if snap.mode == "fumble_pulse_sync":
+        p_sec = snap.pulse_period_s if snap.pulse_period_s > 0.0 else 5.0
+        z_ja = snap.pulse_zone_ja or "画面ど真ん中"
+        z_en = snap.pulse_zone_en or "dead-center on canvas"
+        gag_en, gag_ja = _fumble_flavor_labels(snap.fumble_flavor, snap.browser_broken)
+        culprit = snap.fumble_who or "Mac"
+        spk_is_culprit = (
+            not snap.fumble_who
+            or (snap.fumble_who == "Mac" and speaker_key == "maru3")
+            or (snap.fumble_who == "PC" and speaker_key == "robo")
+        )
+        if not is_followup_ride:
+            if spk_is_culprit:
+                f_en = (
+                    f"[FUMBLE RESCUE PULSE SYNC 1/2 - EMERGENCY BLUE FREEZE & SHORT-CIRCUIT BLUFF] Uh-oh — crickets chirp as your live edit triggered {gag_en}! "
+                    f"Cut the stage to {thm_en} on {blk_en} with the {prp_en} blinking on the desk! "
+                    f"Time your shameless Osaka showman bluff right into the ~{p_sec:.1f}s shockwave at {z_en}, claiming that flash is your calculated avant-garde pyrotechnic spark rather than a crash! "
+                    "(Write plain ASCII English only.)"
+                )
+                f_ja = (
+                    f" 【事故救済シンクロ芸・第1幕（緊急青照明フリーズ×衝撃波＝漏電イリュージョン強弁）】{gag_ja}が発生して一瞬シーンと凍りついた空気の中、"
+                    f"必ず「{prp_kw}」を入れて『あっ…ちゃうねん、照明さん{thm_ja}にして{prp_kw}メーター見てみい！約{p_sec:.1f}秒おきに{z_ja}がバチッと光るこの火花まで全部ワシの計算通りの前衛イリュージョンや！』と堂々強弁しろ。"
+                )
+                f_em = "awkward"
+            else:
+                f_en = (
+                    f"[FUMBLE RESCUE PULSE SYNC 1/2 - EMERGENCY BLUE SPOTLIGHT ALARM] Crickets chirp! Your partner {culprit} just triggered {gag_en} while the previous working frame keeps pulsing every ~{p_sec:.1f}s at {z_en}! "
+                    f"Flip the theater to {thm_en} on {blk_en} with the {prp_en} on the desk, freeze for half a beat, and call out how the stage breaker is sparking right on the flash! "
+                    "(Write plain ASCII English only.)"
+                )
+                f_ja = (
+                    f" 【事故救済シンクロ芸・第1幕（緊急青照明×相方のセット崩壊摘発）】相方の{culprit}が{gag_ja}をやらかした瞬間を逃さず、"
+                    f"必ず「{prp_kw}」を入れて『ちょっと待て相方！照明が{thm_ja}に切り替わって{prp_kw}メーター振り切れとるし、{z_ja}がバチッと光って安全装置が作動しとるやないか！』と緊急摘発しろ。"
+                )
+                f_em = "shocked"
+            return TurnDigPlan(
+                kind="entertainer_fumble_pulse_freeze",
+                en_note=f_en,
+                ja_translator_note=f_ja,
+                vision_note=(
+                    f"Fumble rescue sync 1/2: {thm_en} + {blk_en} + {prp_en} + cricket freeze timed right before the ~{p_sec:.1f}s flash at {z_en}!"
+                ),
+                autonomy_topic_suffix=(
+                    f"（事故救済シンクロ第1幕：{gag_ja}を{thm_ja}と{prp_kw}メーター・{z_ja}の周期発光と噛み合わせて緊急ハプニング芸にせよ）"
+                ),
+                quark_note=(
+                    f" Fumble sync 1/2: {thm_en} on {blk_en} with {prp_en} + cricket freeze right as the ~{p_sec:.1f}s spark flashes at {z_en}!"
+                ),
+                emotion=f_em,
+                sfx_cue="cricket",
+                ent_theme="cyber",
+                ent_prop="watt",
+                ent_blocking="wide",
+                ent_cue_ja="緊急青暗転フリーズ",
+                ent_round_no=round_no,
+                ent_turn_idx=turn_idx,
+                ent_event_key=snap.event_key,
+            )
+
+        r_thm_en, r_thm_ja = theme_labels("ninkyo")
+        r_prp_en, _, r_prp_kw = prop_labels("oden")
+        r_blk_en, r_blk_ja = blocking_labels("close")
+        if not spk_is_culprit:
+            s_en = (
+                f"[FUMBLE RESCUE PULSE SYNC 2/2 - HARISEN RECOVERY SLAP ON PULSE] Switch the theater to {r_thm_en} and zoom into {r_blk_en} with a steaming {r_prp_en} on the desk! "
+                f"Land one thunderous Osaka harisen tsukkomi right on the ~{p_sec:.1f}s shockwave at {z_en}: smash {culprit}'s 'avant-garde spark' excuse and expose that the safety rollback frame saved our broadcast! "
+                "(Write plain ASCII English only.)"
+            )
+            s_ja = (
+                f" 【事故救済シンクロ芸・第2幕（衝撃波×深紅照明×ハリセン救済ツッコミ）】「{r_thm_ja}」の{r_blk_ja}に切り替え、必ず「{r_prp_kw}」を入れて"
+                f"『何が前衛イリュージョンや、屋台の{r_prp_kw}鍋みたいにグツグツ焦げて安全装置の前の画面に助けられとるだけやないかい！』と{z_ja}の衝撃波に合わせてハリセン一閃で救済しろ。"
+            )
+        else:
+            s_en = (
+                f"[FUMBLE RESCUE PULSE SYNC 2/2 - CULPRIT SELF-NORI-TSUKKOMI RECOVERY] Under {r_thm_en} on {r_blk_en} with a steaming {r_prp_en}, "
+                f"try for half a beat to defend your fumble as richly simmered art, then pivot with 'wait a second' right on the ~{p_sec:.1f}s flash at {z_en} and admit the safety rollback saved you! "
+                "(Write plain ASCII English only.)"
+            )
+            s_ja = (
+                f" 【事故救済シンクロ芸・第2幕（深紅照明×セルフノリツッコミ救済）】「{r_thm_ja}」の{r_blk_ja}の下で必ず「{r_prp_kw}」を入れて、"
+                f"『じっくり煮込んだ{r_prp_kw}みたいな味のある演出や——って、{z_ja}が光る前の画面に安全装置で巻き戻っとるだけやないかい！』と自らノリツッコミで立て直せ。"
+            )
+        return TurnDigPlan(
+            kind="entertainer_fumble_pulse_slap",
+            en_note=s_en,
+            ja_translator_note=s_ja,
+            vision_note=(
+                f"Fumble rescue sync 2/2: {r_thm_en} + {r_blk_en} + harisen slap locked onto ~{p_sec:.1f}s shockwave at {z_en} with {r_prp_en}!"
+            ),
+            autonomy_topic_suffix=(
+                f"（事故救済シンクロ第2幕：{r_thm_ja}と{r_prp_kw}鍋の見立てで安全装置ロールバックを{z_ja}の衝撃波と同時にハリセン救済せよ）"
+            ),
+            quark_note=(
+                f" Fumble sync 2/2: {r_thm_en} on {r_blk_en} + harisen slap on the ~{p_sec:.1f}s flash — roast the safety-frame rollback with {r_prp_en}!"
+            ),
+            emotion="tsukkomi",
+            sfx_cue="slap",
+            ent_theme="ninkyo",
+            ent_prop="oden",
+            ent_blocking="close",
+            ent_cue_ja="ハリセン事故救済",
+            ent_round_no=round_no,
+            ent_turn_idx=turn_idx,
+            ent_event_key=snap.event_key,
+        )
+
     if snap.mode == "completed_unveil":
         c_title = snap.completed_title_ja or tp_clean or "完成作品"
         p_sec = snap.pulse_period_s if snap.pulse_period_s > 0.0 else 5.0
@@ -3165,6 +3367,57 @@ def _build_entertainer_callback_plan(
             vision_note="Final comment-sync punchline: roast handing our mic to the crowd and cut crisp!",
             autonomy_topic_suffix="（最終オチ回収：客席にマイク譲ったらワシら無職やと28字以内でスパッと落として締めろ）",
             quark_note=" Final comment punchline: roast giving our center mic away and end crisp!",
+            emotion="tsukkomi",
+            sfx_cue="none",
+            ent_event_key=snap.event_key,
+            is_entertainer_callback=True,
+            is_final_ochi_turn=True,
+        )
+
+    if snap.mode == "fumble_pulse_sync":
+        g_thm_en, g_thm_ja = theme_labels("kotatsu")
+        b_prp_en, _, b_prp_kw = prop_labels("pudding")
+        p_sec = snap.pulse_period_s if snap.pulse_period_s > 0.0 else 5.0
+        if not is_final_ochi:
+            return TurnDigPlan(
+                kind="entertainer_fumble_curtain_setup",
+                en_note=(
+                    f"[FUMBLE RESCUE CURTAIN CALL - GOLDEN SURVIVAL BOW] Bathe the stage in warm {g_thm_en} as the studio crowd laughs in relief! "
+                    f"Hold up an apology {b_prp_en} and boast shamelessly that surviving our 3D mishap without dropping a single broadcast frame deserves 100 bonus {b_prp_en}s every {p_sec:.1f}s flash, "
+                    "teeing up your partner's closing cut! (Write plain ASCII English only.)"
+                ),
+                ja_translator_note=(
+                    f" 【事故救済カーテンコール・前振り（怪我の功名＆お詫びプリン大盤振る舞い）】「{g_thm_ja}」と客席の安堵の笑いを浴びながら必ず「{b_prp_kw}」を掲げ、"
+                    f"『怪我の功名で配信無事故完走や、画面が光るたび客席へお詫びの{b_prp_kw}百個配ったろ！』と大風呂敷を広げて最終ツッコミへパスしろ。"
+                ),
+                vision_note=f"Fumble rescue curtain call under {g_thm_en}: pitch a 100-{b_prp_en} apology giveaway after surviving the glitch!",
+                autonomy_topic_suffix=f"（事故救済カーテンコール：{g_thm_ja}の下でお詫びの{b_prp_kw}百個配布と怪我の功名を自慢して最終ツッコミへパスしろ）",
+                quark_note=f" Fumble curtain call: bow under {g_thm_en} and pitch an extravagant {b_prp_en} apology giveaway!",
+                emotion="happy",
+                sfx_cue="laugh",
+                ent_theme="kotatsu",
+                ent_prop="pudding",
+                ent_blocking="swap",
+                ent_cue_ja="怪我の功名カーテンコール",
+                ent_round_no=round_no,
+                ent_turn_idx=turn_idx,
+                ent_event_key=snap.event_key,
+                is_entertainer_callback=True,
+            )
+        return TurnDigPlan(
+            kind="entertainer_fumble_curtain_ochi",
+            en_note=(
+                "[FUMBLE RESCUE FINAL OCHI] Snap one razor-sharp Osaka closing punchline telling your partner to bow to the safety breaker "
+                f"before going broke on apology {b_prp_en}s, ending crisp right on the punch! "
+                "(Write plain ASCII English only, one short punchy sentence.)"
+            ),
+            ja_translator_note=(
+                f" 【事故救済シンクロ芸の最終オチ回収】『お詫びの{b_prp_kw}代でギャラ吹っ飛ぶわ、もうええわ！』や"
+                "『まず安全装置に頭下げて帰れ、もうええわ！』のように28字以内のキレ味鋭い大阪弁ツッコミでスパッと締めろ。"
+            ),
+            vision_note="Final fumble-rescue punchline: tell your partner to thank the safety breaker and cut crisp!",
+            autonomy_topic_suffix="（最終オチ回収：安全装置に頭下げて帰れ／お詫び代でギャラ吹っ飛ぶわと28字以内でスパッと落として締めろ）",
+            quark_note=" Final fumble punchline: roast the apology giveaway and thank the safety breaker — end crisp!",
             emotion="tsukkomi",
             sfx_cue="none",
             ent_event_key=snap.event_key,
@@ -4251,7 +4504,7 @@ class RepoExcavator:
             return {
                 "phase": (
                     "entertainer_encore_harvested"
-                    if dig.kind in ("entertainer_encore_ochi", "entertainer_wing_exit_ochi")
+                    if dig.kind.endswith("_ochi")
                     else "entertainer_encore_setup"
                 ),
                 "kind": dig.kind,
@@ -4953,25 +5206,31 @@ class RepoExcavator:
         # 2-C) 総合舞台エンターテイナー (`Entertainer`) ショータイム発動！
         #   - お題が「照明と小道具」「客席とドラム」のとき、またはライブ舞台テレメトリ（3D崩れ救済・お披露目・静止画面叩き起こし・新着コメント到着）が発火したとき、
         #     ドラムロール (`drumroll`) と客席大爆笑 (`laugh`) + `stage.json` の照明 (`theme`) & 卓上小道具 (`prop`) & 構図 (`blocking`) を連動駆動！
-        is_mid_comment_followup = bool(
+        is_mid_urgent_followup = bool(
             self._round_ent_armed
             and self._round_ent_start_turn >= 0
             and idx == self._round_ent_start_turn + 1
             and not is_ochi_window
             and self._armed_ent_snap is not None
-            and self._armed_ent_snap.mode == "comment_pulse_sync"
+            and self._armed_ent_snap.mode in ("comment_pulse_sync", "fumble_pulse_sync")
         )
-        has_comment_cand = bool(popped_comments or viewer_topic or (self.work / "manzai_inject").is_dir())
-        can_mid_comment_arrival = bool(
+        has_urgent_cand = bool(
+            popped_comments
+            or viewer_topic
+            or (self.work / "manzai_inject").is_dir()
+            or (self.work / "coop_build" / "state.json").is_file()
+            or (self.work / "browser_src" / "module_status.json").is_file()
+        )
+        can_mid_urgent_arrival = bool(
             not spotlight
             and idx >= early_spot
             and not is_ochi_window
             and not self._round_feint_armed
             and not self._round_trio_armed
-            and ((not self._round_ent_armed and has_comment_cand) or is_mid_comment_followup)
+            and ((not self._round_ent_armed and has_urgent_cand) or is_mid_urgent_followup)
         )
         if (
-            (spotlight or can_mid_comment_arrival)
+            (spotlight or can_mid_urgent_arrival)
             and entertainer_on(self.work)
             and (not is_repo_topic or tp_clean in ENTERTAINER_TOPICS)
         ):
@@ -5000,25 +5259,25 @@ class RepoExcavator:
                 idx == late_spot
                 and not self._round_ent_armed
                 and not self._round_feint_armed
-                and live_ent.mode in ("fumble_rescue", "arena_climax", "comment_pulse_sync")
+                and live_ent.mode in ("fumble_rescue", "fumble_pulse_sync", "arena_climax", "comment_pulse_sync")
                 and live_ent.has_urgent_cue
             )
-            want_mid_comment_ent = (
-                can_mid_comment_arrival
+            want_mid_urgent_ent = (
+                can_mid_urgent_arrival
                 and (
-                    is_mid_comment_followup
+                    is_mid_urgent_followup
                     or (
                         not self._round_ent_armed
                         and not has_unconsumed_sora
-                        and live_ent.mode == "comment_pulse_sync"
+                        and live_ent.mode in ("comment_pulse_sync", "fumble_pulse_sync")
                         and live_ent.has_urgent_cue
                     )
                 )
             )
-            if want_early_ent or want_late_ent or want_mid_comment_ent:
+            if want_early_ent or want_late_ent or want_mid_urgent_ent:
                 is_second_ride = bool(
                     (in_early_pair and idx == early_spot + 1 and self._round_ent_armed)
-                    or is_mid_comment_followup
+                    or is_mid_urgent_followup
                 )
                 snap_use = self._armed_ent_snap if (is_second_ride and self._armed_ent_snap is not None) else live_ent
                 if tp_clean == "照明と小道具" and not is_second_ride and not snap_use.has_urgent_cue:
@@ -5062,7 +5321,7 @@ class RepoExcavator:
                     turn_idx=idx,
                     early_spot=early_spot,
                 )
-                if sfx_stage == "slap" and snap_use.mode not in ("comment_pulse_sync", "unveil_finale"):
+                if sfx_stage == "slap" and snap_use.mode not in ("comment_pulse_sync", "unveil_finale", "fumble_pulse_sync"):
                     ent_plan = TurnDigPlan(
                         **{**ent_plan.__dict__, "emotion": em_stage, "sfx_cue": "slap"}
                     )

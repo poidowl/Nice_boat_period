@@ -2119,6 +2119,182 @@ class RepoDigTests(unittest.TestCase):
             self.assertEqual(show._active_dig.kind, "entertainer_comment_pulse_laugh")
             self.assertTrue(mid_file.is_file())
 
+    def test_fumble_rescue_pulse_sync_flavors_culprit_roles_and_midround_crash(self):
+        import manzai_mastery as mm
+        import manzai_coop as cp
+
+        # 1) Phase-lock gap math: Act 1 freeze locks -70ms before STAGE.pulse; Act 2 slap locks accent onto +90ms after STAGE.pulse!
+        ps = mm.VisualPulseSync(
+            active=True,
+            source="live",
+            period_ms=4000,
+            last_pulse_ms=10_000,
+            pulse_count=6,
+            pulse_x=195,
+            pulse_y=169,
+            pulse_power=1.25,
+            spam=False,
+            zone_ja="画面ど真ん中",
+            zone_en="dead-center",
+            has_pulse_call=True,
+            has_event_burst=True,
+            live_fresh=True,
+        )
+        g_frz = mm.align_fumble_rescue_gap(
+            is_freeze_step=True,
+            ja_text="あっ…ちゃうねん、この電力火花も計算通りの前衛イリュージョンや！",
+            refined_gap_ms=40,
+            pulse_sync=ps,
+            prev_air_end_ms=13_550,
+        )
+        # Next pulse at 14_000ms -> speech/cricket starts at 14_000 - 70 = 13_930ms -> gap = +380ms in [160, 920]
+        self.assertEqual(g_frz, 380)
+
+        slap_line = "何が前衛イリュージョンや、屋台のおでん鍋みたいに焦げて前の画面に助けられとるだけやないかい！"
+        g_slp = mm.align_fumble_rescue_gap(
+            is_freeze_step=False,
+            ja_text=slap_line,
+            refined_gap_ms=-90,
+            pulse_sync=ps,
+            prev_air_end_ms=13_950,
+        )
+        # Next pulse at 14_000ms -> Harisen slap (+115ms) locks onto 14_000ms -> start at 13_885ms -> gap = -65ms in [-215, 480]
+        self.assertEqual(g_slp, -65)
+
+        # 2) All 4 fumble flavors + live_studio_digest `turns` & `feedback` bridge + full E2E 3-act & mid-round crash
+        with tempfile.TemporaryDirectory() as d:
+            w = Path(d)
+            (w / "coop_build").mkdir(parents=True, exist_ok=True)
+            (w / "browser_src").mkdir(parents=True, exist_ok=True)
+            now_ms = int(time.time() * 1000)
+            (w / "browser_src" / "pulse_sync.json").write_text(
+                json.dumps({
+                    "ts_ms": now_ms - 300,
+                    "period_ms": 4400,
+                    "cnt": 9,
+                    "x": 195,
+                    "y": 169,
+                    "pow": 1.3,
+                    "spam": False,
+                }),
+                encoding="utf-8",
+            )
+            (w / "coop_build" / "state.json").write_text(
+                json.dumps({
+                    "v": 3,
+                    "n": 21,
+                    "phase": "build",
+                    "piece": {
+                        "theme": "flying_takoyaki",
+                        "title_ja": "空飛ぶたこ焼き城",
+                        "turn": 3,
+                        "lines": 24,
+                        "code": "const g = new THREE.SphereGeometry(2, 16, 16);\nSTAGE.pulse(195, 169, 1.3);\n",
+                        "browser_broken": False,
+                        "turns": [{"t": 3, "who": "maru3", "fumble": True, "reason": "mac_fumble"}],
+                        "feedback": [{"t": 3, "reason": "unbalanced", "rows": ["unbalanced '(' at line 12"]}],
+                    },
+                }, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            dg = cp.live_studio_digest(w)
+            self.assertEqual(dg["last_fumble"], "mac_fumble:unbalanced")
+            self.assertTrue(dg["has_alert"])
+
+            snap = rd.analyze_entertainer_telemetry(w)
+            self.assertEqual(
+                (snap.mode, snap.fumble_flavor, snap.theme, snap.prop, snap.blocking, snap.sfx_cue),
+                ("fumble_pulse_sync", "unbalanced_tilt", "cyber", "watt", "wide", "cricket"),
+            )
+
+            a = L.build_args(["--work", d, "--no-mc", "--no-detect-model", "--beep-rate", "0", "--ahead", "40"])
+            L.apply_cast(a)
+            show = L.Show(a, brains={"robo": FakeBrain("robo", "PC"), "maru3": FakeBrain("maru3", "Mac")})
+            show.round = 1
+            show._begin_round_beats(10)
+
+            # Act 1 (Turn 2): Culprit Mac freezes under cyber/watt/wide + cricket and bluffs!
+            show._activate_turn_beat(2, "maru3", "drawer", "空飛ぶたこ焼き城")
+            self.assertEqual(show._active_dig.kind, "entertainer_fumble_pulse_freeze")
+            for fld in (
+                show._active_dig.en_note,
+                show._active_dig.ja_translator_note,
+                show._active_dig.vision_note,
+                show._active_dig.autonomy_topic_suffix,
+                show._active_dig.quark_note,
+            ):
+                self.assertTrue(rd.is_prompt_hygiene_clean(fld), fld)
+            self.assertTrue(show.air_llm("maru3", "drawer", "空飛ぶたこ焼き城"))
+            st_t2 = json.loads((w / "stage.json").read_text(encoding="utf-8"))
+            self.assertEqual((st_t2["theme"], st_t2["prop"], st_t2["blocking"]), ("cyber", "watt", "wide"))
+            sp_t2 = json.loads(sorted((w / "manzai_spool").glob("*.json"))[-1].read_text(encoding="utf-8"))
+            self.assertEqual((sp_t2.get("emotion"), sp_t2.get("sfx_cue")), ("awkward", "cricket"))
+            self.assertGreaterEqual(sp_t2.get("gap_ms", 0), 160)
+
+            # Act 2 (Turn 3): Partner PC switches to ninkyo/oden/close + Harisen slap locked to STAGE.pulse!
+            show._activate_turn_beat(3, "robo", "watcher", "空飛ぶたこ焼き城")
+            self.assertEqual(show._active_dig.kind, "entertainer_fumble_pulse_slap")
+            for fld in (
+                show._active_dig.en_note,
+                show._active_dig.ja_translator_note,
+                show._active_dig.vision_note,
+                show._active_dig.autonomy_topic_suffix,
+                show._active_dig.quark_note,
+            ):
+                self.assertTrue(rd.is_prompt_hygiene_clean(fld), fld)
+            self.assertTrue(show.air_llm("robo", "watcher", "空飛ぶたこ焼き城"))
+            st_t3 = json.loads((w / "stage.json").read_text(encoding="utf-8"))
+            self.assertEqual((st_t3["theme"], st_t3["prop"], st_t3["blocking"]), ("ninkyo", "oden", "close"))
+            sp_t3 = json.loads(sorted((w / "manzai_spool").glob("*.json"))[-1].read_text(encoding="utf-8"))
+            self.assertEqual((sp_t3.get("emotion"), sp_t3.get("sfx_cue")), ("tsukkomi", "slap"))
+
+            # Act 3 (Turn 8 & 9): Survival curtain call (kotatsu/pudding/swap + laugh) -> crisp final ochi!
+            show._activate_turn_beat(8, "maru3", "drawer", "空飛ぶたこ焼き城")
+            self.assertEqual(show._active_dig.kind, "entertainer_fumble_curtain_setup")
+            self.assertTrue(show.air_llm("maru3", "drawer", "空飛ぶたこ焼き城"))
+            st_t8 = json.loads((w / "stage.json").read_text(encoding="utf-8"))
+            self.assertEqual((st_t8["theme"], st_t8["prop"], st_t8["blocking"]), ("kotatsu", "pudding", "swap"))
+
+            show._activate_turn_beat(9, "robo", "watcher", "空飛ぶたこ焼き城")
+            self.assertEqual(show._active_dig.kind, "entertainer_fumble_curtain_ochi")
+            self.assertTrue(show.air_llm("robo", "watcher", "空飛ぶたこ焼き城"))
+            sp_t9 = json.loads(sorted((w / "manzai_spool").glob("*.json"))[-1].read_text(encoding="utf-8"))
+            self.assertIsNone(sp_t9.get("sfx_cue"))
+
+            # Mid-round runtime crash arrival in Round 2 (Turn 5 partner-first alarm -> Turn 6 culprit self-nori-tsukkomi slap)!
+            show.round = 2
+            show._begin_round_beats(10)
+            (w / "browser_src" / "module_status.json").write_text(
+                json.dumps({"ok": False, "error": "TypeError: Cannot read properties of undefined"}),
+                encoding="utf-8",
+            )
+            (w / "coop_build" / "state.json").write_text(
+                json.dumps({
+                    "v": 3,
+                    "n": 21,
+                    "phase": "build",
+                    "piece": {
+                        "theme": "flying_takoyaki",
+                        "title_ja": "空飛ぶたこ焼き城",
+                        "turn": 4,
+                        "lines": 24,
+                        "code": "const g = new THREE.SphereGeometry(2, 16, 16);\nSTAGE.pulse(195, 169, 1.3);\n",
+                        "browser_broken": True,
+                        "turns": [{"t": 4, "who": "maru3", "fumble": False, "reason": ""}],
+                    },
+                }, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            show._activate_turn_beat(5, "robo", "watcher", "空飛ぶたこ焼き城")
+            self.assertEqual(show._active_dig.kind, "entertainer_fumble_pulse_freeze")
+            self.assertEqual(show._active_dig.emotion, "shocked")
+            self.assertIn("相方のMac", show._active_dig.ja_translator_note)
+            self.assertTrue(show.air_llm("robo", "watcher", "空飛ぶたこ焼き城"))
+
+            show._activate_turn_beat(6, "maru3", "drawer", "空飛ぶたこ焼き城")
+            self.assertEqual(show._active_dig.kind, "entertainer_fumble_pulse_slap")
+            self.assertIn("って、", show._active_dig.ja_translator_note)
+
 
 if __name__ == "__main__":
     unittest.main()

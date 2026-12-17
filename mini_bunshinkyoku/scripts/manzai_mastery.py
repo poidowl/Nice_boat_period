@@ -1363,6 +1363,64 @@ def align_comment_intrusion_gap(
     return default_laugh
 
 
+def align_fumble_rescue_gap(
+    *,
+    is_freeze_step: bool,
+    ja_text: str = "",
+    refined_gap_ms: int = 0,
+    pulse_sync: "VisualPulseSync | None" = None,
+    prev_air_end_ms: int = 0,
+) -> int:
+    """3Dや描画の崩れ救済 (`fumble_pulse_sync`) 発生時の『事故救済シンクロ芸』二段位相ロック間計算:
+    1) 第1幕・緊急青照明フリーズ＆漏電強弁 (`is_freeze_step=True`, `[+160, +920] ms`):
+       発話開始（= `sfx_cue="cricket"` 事故の間＋`cyber` 緊急青照明＆`watt` 電力ブレーカー）を
+       `STAGE.pulse` 衝撃波の直前 (-70ms) へ位相ロックし、演者が言い訳を口にした瞬間に画面がバチッと光って
+       本当に舞台セットが漏電爆発したかのような上方ハプニング芸の間を作る（静的フォールバック +320ms）。
+    2) 第2幕・安全装置ツッコミ＆ハリセン一閃 (`is_freeze_step=False`, `[-215, +480] ms`):
+       セリフのツッコミ打点 (`tsukkomi_accent_offset_ms`) と `sfx_cue="slap"` を次の `STAGE.pulse` 直後 (+90ms) へロックしつつ
+       照明を `ninkyo`（深紅スポット）＋`oden`（煮詰まったおでん鍋）＋`close` へ切り替え、強弁を一刀両断する（静的フォールバック -155ms）。"""
+    base = max(-220, min(1200, int(refined_gap_ms)))
+    default_freeze = max(160, min(920, max(base, 320)))
+    default_slap = max(-215, min(480, min(base, -155)))
+    if pulse_sync is None or not pulse_sync.active or pulse_sync.spam:
+        return default_freeze if is_freeze_step else default_slap
+    if not pulse_sync.live_fresh or pulse_sync.last_pulse_ms <= 0 or prev_air_end_ms <= 0:
+        return default_freeze if is_freeze_step else default_slap
+
+    t0 = int(pulse_sync.last_pulse_ms)
+    anchor_end = int(prev_air_end_ms)
+    period = int(pulse_sync.period_ms or 0)
+
+    if is_freeze_step:
+        lead_before_pulse_ms = 70
+        direct_gap = (t0 - lead_before_pulse_ms) - anchor_end
+        if 160 <= direct_gap <= 920:
+            return int(direct_gap)
+        if 1500 <= period <= 9500:
+            k = max(0, int(round(((anchor_end + base + lead_before_pulse_ms) - t0) / float(period))))
+            for dk in (0, 1, -1):
+                alt_k = k + dk
+                if alt_k >= 0:
+                    cand_gap = (t0 + alt_k * period - lead_before_pulse_ms) - anchor_end
+                    if 160 <= cand_gap <= 920:
+                        return int(cand_gap)
+        return default_freeze
+
+    slap_offset_ms = 115
+    direct_slap = (t0 - slap_offset_ms) - anchor_end
+    if -215 <= direct_slap <= 480:
+        return int(direct_slap)
+    if 1500 <= period <= 9500:
+        k = max(0, int(round(((anchor_end + base + slap_offset_ms) - t0) / float(period))))
+        for dk in (0, 1, -1):
+            alt_k = k + dk
+            if alt_k >= 0:
+                cand_slap = (t0 + alt_k * period - slap_offset_ms) - anchor_end
+                if -215 <= cand_slap <= 480:
+                    return int(cand_slap)
+    return default_slap
+
+
 def _self_test() -> None:
     beats = []
     nori_used = False

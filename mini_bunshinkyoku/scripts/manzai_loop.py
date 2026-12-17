@@ -2980,6 +2980,17 @@ class Show:
                         pulse_sync=self._active_pulse_sync,
                         prev_air_end_ms=prev_end_ms,
                     )
+                elif self._active_dig is not None and self._active_dig.kind in (
+                    "entertainer_fumble_pulse_freeze",
+                    "entertainer_fumble_pulse_slap",
+                ):
+                    refined_gap = mm.align_fumble_rescue_gap(
+                        is_freeze_step=(self._active_dig.kind == "entertainer_fumble_pulse_freeze"),
+                        ja_text=r["text"],
+                        refined_gap_ms=refined_gap,
+                        pulse_sync=self._active_pulse_sync,
+                        prev_air_end_ms=prev_end_ms,
+                    )
                 else:
                     refined_gap = mm.align_gap_to_visual_pulse(
                         speaker=SPEAKER[k],
@@ -3417,8 +3428,9 @@ class Show:
                 dg = cp.live_studio_digest(self.work) or {}
                 jf = dg.get("just_finished") or {}
                 unveil_active = bool(isinstance(jf, dict) and jf.get("active"))
+                has_fumble_alert = bool(dg.get("has_alert") or dg.get("last_fumble"))
                 canvas_code = (dg.get("full_code") or "") or (str(jf.get("code") or "") if unveil_active else "")
-                if role in ("drawer", "watcher") or unveil_active:
+                if role in ("drawer", "watcher") or unveil_active or has_fumble_alert:
                     full_code = canvas_code
                     if full_code:
                         anchors = mm.extract_code_anchors(full_code, max_items=3)
@@ -3432,7 +3444,7 @@ class Show:
                     piece_turn = int(dg.get("turn") or (jf.get("turns") if unveil_active else 0) or 0)
                 if rd.visual_sync_on(self.work):
                     pulse_sync = mm.analyze_visual_pulse_sync(self.work, canvas_code)
-                    if not (role in ("drawer", "watcher") or pulse_sync.live_fresh or unveil_active or has_viewer_intrusion):
+                    if not (role in ("drawer", "watcher") or pulse_sync.live_fresh or unveil_active or has_viewer_intrusion or has_fumble_alert):
                         pulse_sync = None
             self._active_pulse_sync = pulse_sync
             round_ja = [t for _, t in self.lines[self._round_start_lines:]]

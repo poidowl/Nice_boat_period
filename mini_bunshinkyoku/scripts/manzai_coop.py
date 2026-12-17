@@ -874,10 +874,17 @@ def live_studio_digest(work) -> dict:
     turn = int(p.get("turn") or 0)
     diffs = _read_recent_mc_diffs(work, limit=2)
     b_health, b_alert = _read_browser_health(work, effective_code)
-    hist = p.get("history") or []
+    hist = p.get("turns") or p.get("history") or []
     last_fumble = ""
     if hist and isinstance(hist[-1], dict) and hist[-1].get("fumble"):
-        last_fumble = str(hist[-1].get("reason") or "edit_rejected")
+        base_rsn = str(hist[-1].get("reason") or "edit_rejected")
+        fb_list = p.get("feedback") if isinstance(p.get("feedback"), list) else []
+        fb_rsn = ""
+        if fb_list and isinstance(fb_list[-1], dict):
+            fb_rsn = str(fb_list[-1].get("reason") or "").strip()
+        last_fumble = f"{base_rsn}:{fb_rsn}" if (fb_rsn and fb_rsn != base_rsn) else base_rsn
+    elif b_alert:
+        last_fumble = "browser_error"
     is_arena = bool(p.get("arena"))
     arena_stats = ca.read_arena_stats(work) if is_arena else None
     arena_phase, arena_target = ca.target_module_for_turn(p, live_stats=arena_stats) if is_arena else ("", "")
