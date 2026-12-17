@@ -405,6 +405,10 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - files: mini_bunshinkyoku/scripts/live_autodeploy.py
 - off: none named
 
+## 2229e33 2026-12-17 20:23 JST - feat(live_onair): accept optional 24kHz mono WAV on ManzaiLine with TTS fallback
+- files: mini_bunshinkyoku/src/kuda/english.rs, mini_bunshinkyoku/src/main.rs, mini_bunshinkyoku/src/manzai.rs
+- off: summit.off
+
 ## Off switches referenced in code
 
 - air_watch.off: live dir absent; in mini_bunshinkyoku/scripts/air_watch.py
