@@ -15,12 +15,18 @@ launchd jp.nukumi.air_watch が 10 秒おきに1回ずつ呼ぶ。M1 のログ�
   2) manzai_spool が空 かつ manzai_loop のログが 60 秒進んでいない → auto_sync と同じやり方で
      kantoku_mini.py の子の manzai_loop.py に SIGTERM（kantoku が約2秒で起動し直す。Python だけ）。
      Rust の送り出し（mini_bunshinkyoku）には触らない。
-止め方: ~/nukumi_autofix/air_watch.off を置く（検知と記録は続け、直しだけ止める）。
+自動診断（2026-12-17 追加）: 検知したら air_stats.trace_gap で「無音のあいだ次の行がどの段階で待っていたか」を
+  manzai_sender_timing.jsonl + spool + manzai_loop ログから数え、記録の diag / where に書く:
+  not_written（生成側）/ written_not_picked（送り出しが拾わない）/ picked_not_synth / synth_stalled（合成で止まる）/
+  synth_done_not_queued / queued_not_played（再生側）、＋送り出し再起動（restart_lost）と spool の滞留。ログを手で掘らなくてよい。
+止め方: ~/nukumi_autofix/air_watch.off を置く（検知と記録は続け、直しだけ止める）。診断だけ止めるのは air_watch_diag.off。
 記録: ~/nukumi_autofix/air_watch.jsonl
 使い方: air_watch.py            … 1回判定（launchd）
         air_watch.py --backtest 2026-12-17T07:45:00 2026-12-17T07:48:30 [--step 1]
+        air_watch.py --diagnose 2026-12-17T08:56:00 2026-12-17T10:10:00 [最小秒数=5]   … その間の無音を全部診断
 """
 import json, os, sys, time, subprocess, glob
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 HOME = os.path.expanduser("~")
 W = HOME + "/nukumi_mac_sozai/mini_live_work"
@@ -28,6 +34,7 @@ D = HOME + "/nukumi_autofix"
 LOG = D + "/air_watch.jsonl"
 STATE = D + "/air_watch_state.json"
 OFF = D + "/air_watch.off"
+DIAG_OFF = D + "/air_watch_diag.off"   # 置くと自動診断（場所の推定）だけ止める
 
 SILENCE_S = 15.0
 LAT_P50_S = 40.0
@@ -255,6 +262,64 @@ def write(rec):
     with open(LOG, "a") as f:
         f.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
+def _hms(t):
+    return time.strftime("%H:%M:%S", time.localtime(t)) if t else None
+
+
+def diagnose(now, gap_from=None, gap_to=None, seq=None):
+    """無音の場所を自動で当てる（air_stats.trace_gap）。gap 未指定なら今続いている無音。結果は1行の説明つき dict。"""
+    import air_stats as A
+    t0 = (gap_from or now) - 240
+    d = A.load(t0, gap_to or now, kinds=("ack", "loop", "timing", "air", "mimi"), pad_s=60)
+    if gap_from is None:
+        sc = A.scenes(d)
+        ended = [x[1] for x in sc if x[0] <= now]
+        last_end = max(ended) if ended else now
+        gap_from = last_end
+        if now - last_end < 5.0:
+            # いまは鳴っている -> 直近25秒で終わった無音（10秒おきの見回りの間に起きたもの）を診断
+            gs = [g for g in A.gaps(sc, now - 25.0, now) if g[3] is not None]
+            if gs:
+                g = max(gs)
+                gap_from, gap_to, seq = g[1], g[2], g[3]
+    spool = []
+    if gap_to is None:
+        for f in glob.glob(W + "/manzai_spool/*.json"):
+            try:
+                spool.append(int(os.path.basename(f)[:-5]))
+            except ValueError:
+                pass
+    tr = A.trace_gap(d, gap_from, gap_to or now, seq, spool if gap_to is None else None)
+    rs = A.restart_near(d, gap_from, gap_to or now)
+    loc = tr.get("location")
+    why = A.STAGE_JA.get(loc, "不明")
+    if rs:
+        why = "送り出しの再起動（restart_lost %s）中の空き / " % ",".join(_hms(x) for x in rs) + why
+    if tr.get("seq") and not tr.get("timing_logged"):
+        why += "（送り出しの段階記録なし: manzai_sender_timing に seq が無い）"
+    if gap_to is None and len(spool) >= 3:
+        oldest = min(spool)
+        why += " / spool に %d 行たまっている（最古 %.0f 秒前に書かれた）" % (len(spool), now - (oldest // 10) / 1000.0)
+    out = {"silence": "%s-%s" % (_hms(gap_from), _hms(gap_to or now)), "silence_s": round((gap_to or now) - gap_from, 1),
+           "location": loc, "why": why, "stage_s": tr.get("stage_s"), "next_seq": tr.get("seq"),
+           "ongoing": gap_to is None, "spool_files": len(spool) if gap_to is None else None}
+    for k in ("written_s", "picked_s", "synth_start_s", "synth_end_s", "queued_s", "aired_s", "last_line_s", "last_loop_ev_s"):
+        if tr.get(k):
+            out[k[:-2]] = _hms(tr[k])
+    if tr.get("last_loop_ev"):
+        out["last_loop_ev"] = tr["last_loop_ev"]
+    return out
+
+
+def diagnose_range(a, b, min_s=5.0):
+    """a..b のあいだの min_s 秒以上の無音を全部診断して表示（バックテスト）。"""
+    import air_stats as A
+    d = A.load(a, b, pad_s=300)
+    for g, f, to, seq in A.gaps(A.scenes(d), a, b):
+        if g >= min_s and seq is not None:
+            print(json.dumps(diagnose(to + 1, f, to, seq), ensure_ascii=False))
+
+
 def main():
     now = time.time()
     st = {}
@@ -317,15 +382,25 @@ def main():
             except Exception as e:
                 res = "error: %s" % str(e)[:120]
             actions.append({"remedy": 2, "action": "restart_manzai_loop", "result": res})
+    diag = None
+    if detected and not os.path.exists(DIAG_OFF) and (ev == "detect" or now - st.get("last_diag", 0) >= 60):
+        st["last_diag"] = now
+        try:
+            diag = diagnose(now)
+        except Exception as e:
+            diag = {"error": str(e)[:160]}
     if ev or actions:
-        write({"ts": jst(now), "event": ev or "action", "reasons": reasons, "metrics": m,
+        write({"ts": jst(now), "event": ev or "action", "reasons": reasons, "metrics": m, "diag": diag,
+               "where": (diag or {}).get("why"),
                "off": off, "actions": actions,
                "incident_start": jst(st["incident_start"]) if st.get("incident_start") else None})
     json.dump(st, open(STATE + ".tmp", "w"), ensure_ascii=False, indent=1)
     os.replace(STATE + ".tmp", STATE)
 
 if __name__ == "__main__":
-    if len(sys.argv) >= 4 and sys.argv[1] == "--backtest":
+    if len(sys.argv) >= 4 and sys.argv[1] == "--diagnose":
+        diagnose_range(parse_jst(sys.argv[2]), parse_jst(sys.argv[3]), float(sys.argv[4]) if len(sys.argv) > 4 else 5.0)
+    elif len(sys.argv) >= 4 and sys.argv[1] == "--backtest":
         step = float(sys.argv[sys.argv.index("--step") + 1]) if "--step" in sys.argv else 10.0
         backtest(parse_jst(sys.argv[2]), parse_jst(sys.argv[3]), step)
     else:
