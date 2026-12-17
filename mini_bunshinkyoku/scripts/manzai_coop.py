@@ -819,12 +819,52 @@ def _read_browser_health(work, code: str) -> tuple[str, bool]:
     return "", False
 
 
+def recent_completed_unveil(work, st: dict | None = None, *, window_secs: float = 180.0, now: float | None = None) -> dict:
+    """作品完成直後で、次の作品の初回コード編集が通る前（画面に完成作品 `last_code` がまだ映り続けている間）のお披露目情報を返す。"""
+    state = st if isinstance(st, dict) else load_state(work)
+    p = state.get("piece") or {}
+    if (p.get("code") or "").strip():
+        return {"active": False}
+    last_code = str(state.get("last_code") or "")
+    fin_list = state.get("finished") or []
+    if not last_code.strip() or not fin_list or not isinstance(fin_list[-1], dict):
+        return {"active": False}
+    rec = fin_list[-1]
+    res = str(rec.get("result") or "")
+    if res not in ("complete", "cap"):
+        return {"active": False}
+    fin_at = float(rec.get("finished_at") or 0.0)
+    now_s = float(time.time() if now is None else now)
+    age_s = now_s - fin_at
+    if fin_at <= 0.0 or age_s < -5.0 or age_s > float(window_secs):
+        return {"active": False}
+    c_lines = int(rec.get("code_lines") or code_line_count(last_code))
+    t_lines = int(rec.get("lines") or state.get("last_lines") or c_lines)
+    n_idx = int(rec.get("n") or state.get("n") or 1)
+    return {
+        "active": True,
+        "n": n_idx,
+        "theme": str(rec.get("theme") or "").strip(),
+        "title_ja": str(rec.get("title_ja") or rec.get("theme") or "").strip(),
+        "goal": str(rec.get("goal") or "").strip(),
+        "result": res,
+        "turns": int(rec.get("turns") or 0),
+        "code_lines": c_lines,
+        "lines": t_lines,
+        "finished_at": fin_at,
+        "age_s": round(max(0.0, age_s), 1),
+        "code": last_code,
+    }
+
+
 def live_studio_digest(work) -> dict:
     """漫才・Quark 256Kレーダー・司会が共通で参照する『いま作っている現場の生状態』（LLM呼び出しゼロ）。"""
     st = load_state(work)
     phase = st.get("phase") or "goal"
     p = st.get("piece") or {}
     code = p.get("code") or ""
+    just_finished = recent_completed_unveil(work, st)
+    effective_code = code or (str(just_finished.get("code") or "") if just_finished.get("active") else "")
     theme = (p.get("theme") or "").strip()
     title_ja = (p.get("title_ja") or "").strip()
     goal = (p.get("goal") or "").strip()
@@ -833,7 +873,7 @@ def live_studio_digest(work) -> dict:
     target_lines = piece_line_target(p) if (goal or p.get("lines")) else 0
     turn = int(p.get("turn") or 0)
     diffs = _read_recent_mc_diffs(work, limit=2)
-    b_health, b_alert = _read_browser_health(work, code)
+    b_health, b_alert = _read_browser_health(work, effective_code)
     hist = p.get("history") or []
     last_fumble = ""
     if hist and isinstance(hist[-1], dict) and hist[-1].get("fumble"):
@@ -844,7 +884,7 @@ def live_studio_digest(work) -> dict:
     arena_spec_summary = ca.summarize_spec_one_line(p.get("arena_spec") or p.get("prev_arena_spec") or "") if is_arena else ""
     arena_score = ca.format_arena_stats_for_banter(arena_stats) if is_arena else ""
     arena_belts = ca.format_hall_of_fame_banner(work) if is_arena else ""
-    pulse_sync = mm.analyze_visual_pulse_sync(work, code) if mm.mastery_on(work) else None
+    pulse_sync = mm.analyze_visual_pulse_sync(work, effective_code) if mm.mastery_on(work) else None
     return {
         "phase": phase,
         "theme": theme,
@@ -857,6 +897,7 @@ def live_studio_digest(work) -> dict:
         "code_lines": code_lines,
         "line_target": target_lines,
         "full_code": code,
+        "just_finished": just_finished,
         "latest_diff": diffs[0] if diffs else "",
         "recent_diffs": diffs,
         "browser_health": b_health,
@@ -873,11 +914,38 @@ def live_studio_digest(work) -> dict:
 
 
 def live_studio_sync_en(work, *, quark_insight: str = "") -> str:
-    """M6 (Qwen4) の漫才プロンプトへ注入するコンパクトな現場同期ブロック（アリーナ対戦時は赤vs青トラッシュトーク特化）。"""
+    """M6 (Qwen4) の漫才プロンプトへ注入するコンパクトな現場同期ブロック（完成直後お披露目・アリーナ対戦特化）。"""
     if not coop_on(work):
         return ""
     d = live_studio_digest(work)
+    jf = d.get("just_finished") or {}
     if not d["theme"] and d["phase"] == "goal":
+        if isinstance(jf, dict) and jf.get("active"):
+            fin_title = jf.get("theme") or jf.get("title_ja") or "Completed Masterpiece"
+            fin_lines = int(jf.get("code_lines") or jf.get("lines") or 0)
+            fin_turns = int(jf.get("turns") or 0)
+            out_lines = [
+                f"[LIVE STUDIO GRAND UNVEILING FINALE] Just Completed: '{fin_title}' "
+                f"({fin_lines} lines finished in {fin_turns} cycles — live finished canvas still glowing on air!)"
+            ]
+            if jf.get("goal"):
+                out_lines.append(f"- Completed Artwork On Screen: {short(str(jf['goal']), 135)}")
+            ps_fin = d.get("pulse_sync") or {}
+            if isinstance(ps_fin, dict) and ps_fin.get("active") and not ps_fin.get("spam"):
+                p_sec = round(float(ps_fin.get("period_ms") or 5000) / 1000.0, 1)
+                z_en = str(ps_fin.get("zone_en") or "dead-center on canvas")
+                out_lines.append(
+                    f"- Unveiling Finale Sync: Completed artwork fires a ~{p_sec:.1f}s climax shockwave at {z_en} — "
+                    "sync your proud grand-finale unveiling bow, studio crowd cheers, and showman roast right to that visual burst!"
+                )
+            else:
+                out_lines.append(
+                    "- Unveiling Finale Showtime: Celebrate the newly finished creation on screen with grand Osaka showmanship, "
+                    "soak up the crowd cheers, and roast each other's victory bragging before picking the next theme!"
+                )
+            if quark_insight:
+                out_lines.append(f"- PC's 256K/Code Radar Note: {short(quark_insight, 135)} (fire back directly!)")
+            return "\n".join(out_lines)
         return "[LIVE STUDIO SYNC: Choosing the next coding piece theme and visual goal right now.]"
     if d.get("arena"):
         aph = d["arena_phase"] or "design"
@@ -2616,8 +2684,17 @@ def finish_piece(work, st: dict, result: str) -> None:
     st["last_archive"] = arch
     st["last_lines"] = piece_line_target(p)
     now = time.time()
-    st["finished"] = (st.get("finished") or [])[-(KEEP_FINISHED - 1):] + [
-        {"theme": p["theme"], "result": result, "turns": p["turn"], "lines": piece_line_target(p), "finished_at": now}]
+    st["finished"] = (st.get("finished") or [])[-(KEEP_FINISHED - 1):] + [{
+        "n": int(st.get("n") or 0) + 1,
+        "theme": p["theme"],
+        "title_ja": (p.get("title_ja") or "").strip(),
+        "goal": (p.get("goal") or "").strip(),
+        "result": result,
+        "turns": p["turn"],
+        "code_lines": code_line_count(p.get("code") or ""),
+        "lines": piece_line_target(p),
+        "finished_at": now,
+    }]
     prev_ts = [t for t in (st.get("finished_ts") or []) if isinstance(t, (int, float)) and t >= now - 7200.0]
     prev_ts.append(now)
     st["finished_ts"] = prev_ts

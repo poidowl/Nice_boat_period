@@ -683,6 +683,12 @@ class EntertainerSnapshot:
     slot_en: str = "afternoon matinee"
     slot_ja: str = "昼席"
     facts: tuple[float, ...] = ()
+    completed_title_ja: str = ""
+    completed_turns: int = 0
+    pulse_active: bool = False
+    pulse_period_s: float = 0.0
+    pulse_zone_ja: str = ""
+    pulse_zone_en: str = ""
 
 
 @dataclass(frozen=True)
@@ -2209,6 +2215,71 @@ def analyze_entertainer_telemetry(
             facts=tuple(facts),
         )
 
+    # 優先順位1.5: 成果コンテンツ完成直後（画面に完成作品 `last_code` が映り続けている180秒間）の
+    # 『STAGE.pulse 周期クライマックス × 客席大歓声 (`laugh`) × 3幕照明フィナーレ』完成お披露目シンクロ芸 (`completed_unveil`)
+    fin_list = coop.get("finished") if isinstance(coop.get("finished"), list) else []
+    last_code_str = str(coop.get("last_code") or "")
+    if not browser_broken and code_lines == 0 and last_code_str.strip() and fin_list and isinstance(fin_list[-1], dict):
+        fin_rec = fin_list[-1]
+        fin_res = str(fin_rec.get("result") or "")
+        fin_at = float(fin_rec.get("finished_at") or 0.0)
+        ts_now = time.time() if now_ts is None else float(now_ts)
+        fin_age = ts_now - fin_at
+        fin_n = int(fin_rec.get("n") or piece_n or len(fin_list))
+        fin_theme = sanitize_fossil_text(str(fin_rec.get("theme") or ""), max_chars=28)
+        fin_title_ja = sanitize_fossil_text(str(fin_rec.get("title_ja") or fin_theme or "新作"), max_chars=20)
+        fin_key = f"completed_unveil:{fin_n}:{fin_theme or fin_title_ja}"
+        if fin_res in ("complete", "cap") and fin_at > 0.0 and -5.0 <= fin_age <= 180.0 and fin_key not in consumed_ent_keys:
+            fin_cl = int(fin_rec.get("code_lines") or len([ln for ln in last_code_str.splitlines() if ln.strip()]))
+            fin_lt = int(fin_rec.get("lines") or coop.get("last_lines") or max(12, fin_cl))
+            fin_turns = int(fin_rec.get("turns") or 0)
+            if fin_cl > 0 and float(fin_cl) not in facts:
+                facts.append(float(fin_cl))
+            if fin_turns > 0 and float(fin_turns) not in facts:
+                facts.append(float(fin_turns))
+            p_act = False
+            p_sec = 5.0
+            p_z_ja = "画面ど真ん中"
+            p_z_en = "dead-center on canvas"
+            if visual_sync_on(w):
+                try:
+                    import manzai_mastery as _mm
+                    ps = _mm.analyze_visual_pulse_sync(w, last_code_str, now_ms=int(ts_now * 1000))
+                    if ps.active and not ps.spam:
+                        p_act = True
+                        p_sec = round((ps.period_ms / 1000.0), 1) if ps.period_ms > 0 else 5.0
+                        p_z_ja = ps.zone_ja
+                        p_z_en = ps.zone_en
+                except Exception:
+                    pass
+            return EntertainerSnapshot(
+                mode="completed_unveil",
+                event_key=fin_key,
+                has_urgent_cue=True,
+                theme="cyber",
+                prop="pudding",
+                prop_ja_kw="プリン",
+                blocking="wide",
+                sfx_cue="drumroll",
+                emotion="proud",
+                piece_n=fin_n,
+                code_lines=fin_cl,
+                line_target=fin_lt,
+                progress_pct=100,
+                avg_motion_pct=avg_motion,
+                pending_comments=pending_comments,
+                jst_hour=jst_h,
+                slot_en=slot_en,
+                slot_ja=slot_ja,
+                facts=tuple(facts),
+                completed_title_ja=fin_title_ja,
+                completed_turns=fin_turns,
+                pulse_active=p_act,
+                pulse_period_s=p_sec,
+                pulse_zone_ja=p_z_ja,
+                pulse_zone_en=p_z_en,
+            )
+
     # 優先順位2: 3D作品が完成間近 (>=75%, >=12行) のドラムロール付き引き全景お披露目 (`canvas_unveil`)
     unveil_key = f"unveil:{piece_n}:{line_target}"
     if (
@@ -2307,6 +2378,99 @@ def _build_entertainer_show_plan(
     blk_en, blk_ja = blocking_labels(snap.blocking)
     tp_clean = (topic or "").strip()
     tie_canvas = " around our live 3D canvas" if raw_role in ("drawer", "watcher") else ""
+
+    if snap.mode == "completed_unveil":
+        c_title = snap.completed_title_ja or tp_clean or "完成作品"
+        p_sec = snap.pulse_period_s if snap.pulse_period_s > 0.0 else 5.0
+        z_ja = snap.pulse_zone_ja or "画面ど真ん中"
+        z_en = snap.pulse_zone_en or "dead-center on canvas"
+        if not is_followup_ride:
+            pulse_clause_en = (
+                f"Time your grand unveiling announcement so right as you finish speaking, the ~{p_sec:.1f}s climax burst at {z_en} erupts like fireworks on your cue! "
+                if snap.pulse_active else
+                "Present the finished creation to the whole theater like a proud Osaka headliner! "
+            )
+            pulse_clause_ja = (
+                f"さらに約{p_sec:.1f}秒おきに{z_ja}で弾けるクライマックス衝撃波に口上の終わりをピタリと合わせ、"
+                f"『ジャジャーン！ついに「{c_title}」完成や！照明は{thm_ja}、祝勝会の{prp_kw}も出して、せーので画面ドカンと光れ！』と華やかに煽れ。"
+                if snap.pulse_active else
+                f"『ジャジャーン！ついに「{c_title}」完成や！照明は{thm_ja}、祝勝会の{prp_kw}も並べて全景でお客さんに大お披露目や！』と華やかに煽れ。"
+            )
+            return TurnDigPlan(
+                kind="entertainer_completion_fanfare",
+                en_note=(
+                    f"[COMPLETION UNVEILING FINALE 1/2 - DRUMROLL FANFARE] Our artwork '{c_title}' ({snap.code_lines} lines) is 100% COMPLETE and shining on screen! "
+                    f"Call a celebratory snare drumroll, bathe the stage in {thm_en}, pull the camera out to {blk_en}, set a celebratory {prp_en} on the desk, and boast proudly! "
+                    + pulse_clause_en + "(Write plain ASCII English only.)"
+                ),
+                ja_translator_note=(
+                    f" 【完成お披露目シンクロ芸・第1幕（ドラムロール＆ネオン全景ファンファーレ）】完成したばかりの作品のお披露目として、"
+                    f"必ず小道具ワード「{prp_kw}」を入れて、{pulse_clause_ja}"
+                ),
+                vision_note=(
+                    f"Completion unveiling fanfare 1/2: '{c_title}' ({snap.code_lines} lines) finished! "
+                    f"Drumroll + {thm_en} + {blk_en} + celebratory {prp_en}, teeing up the ~{p_sec:.1f}s climax burst at {z_en}!"
+                ),
+                autonomy_topic_suffix=(
+                    f"（完成お披露目ファンファーレ：「{c_title}」完成を祝して{thm_ja}と祝勝{prp_kw}で{z_ja}の約{p_sec:.1f}秒クライマックス発火へ口上を合わせろ）"
+                ),
+                quark_note=(
+                    f" Completion unveil 1/2: drumroll under {thm_en} on {blk_en} with {prp_en}, teeing up the ~{p_sec:.1f}s climax flash!"
+                ),
+                emotion="proud",
+                sfx_cue="drumroll",
+                ent_theme="cyber",
+                ent_prop="pudding",
+                ent_blocking="wide",
+                ent_cue_ja="完成お披露目ファンファーレ",
+                ent_round_no=round_no,
+                ent_turn_idx=turn_idx,
+                ent_event_key=snap.event_key,
+            )
+        fin_thm_en, fin_thm_ja = theme_labels("ninkyo")
+        fin_blk_en, fin_blk_ja = blocking_labels("close")
+        ov_clause_en = (
+            f"Ride the exact ~{p_sec:.1f}s visual burst at {z_en} as the stage blazes into {fin_thm_en} and the studio crowd erupts in cheers — "
+            "bask in the ovation for half a beat, then pivot into an Osaka nori-tsukkomi roasting how your partner turned a coding premiere into a flashy street-stall pudding festival! "
+            if snap.pulse_active else
+            f"As the lighting blazes into {fin_thm_en} and the crowd cheers, play along for half a beat, then roast the over-the-top {prp_en} premiere! "
+        )
+        ov_clause_ja = (
+            f"{z_ja}のクライマックス衝撃波と同時に「{fin_thm_ja}」の{fin_blk_ja}と客席大歓声が弾けるので、"
+            f"前半で『おおーっ光と同時に客席まで大喝采や、祝勝{prp_kw}も輝いとる——』と半拍ノッてから、"
+            f"『って、完成したん屋台の派手な電飾だけで机の{prp_kw}食いたいだけやないかい！』と明るくノリツッコミを入れろ。"
+            if snap.pulse_active else
+            f"「{fin_thm_ja}」と客席歓声に半拍ノッてから、『って、完成祝いに机へ{prp_kw}並べて{fin_blk_ja}にするな、商店街の福引き会場か！』とノリツッコミを入れろ。"
+        )
+        return TurnDigPlan(
+            kind="entertainer_completion_ovation",
+            en_note=(
+                "[COMPLETION UNVEILING FINALE 2/2 - CLIMAX CROWD OVATION & LIGHTING FINALE] "
+                + ov_clause_en + "(Write plain ASCII English only.)"
+            ),
+            ja_translator_note=(
+                f" 【完成お披露目シンクロ芸・第2幕（衝撃波×客席大歓声×深紅照明フィナーレ）】必ず「{prp_kw}」を入れて、{ov_clause_ja}"
+            ),
+            vision_note=(
+                f"Completion unveiling finale 2/2: {fin_thm_en} + {fin_blk_en} + crowd cheer synced to ~{p_sec:.1f}s burst at {z_en} — "
+                f"nori-tsukkomi the {prp_en} victory gala!"
+            ),
+            autonomy_topic_suffix=(
+                f"（完成お披露目フィナーレ：{z_ja}の衝撃波・{fin_thm_ja}・客席大歓声に半拍ノッてから祝勝{prp_kw}騒ぎへノリツッコミを入れろ）"
+            ),
+            quark_note=(
+                f" Completion unveil 2/2: ride the crowd cheer & {fin_thm_en} on {fin_blk_en} right on the ~{p_sec:.1f}s flash, then roast the {prp_en} gala!"
+            ),
+            emotion="happy",
+            sfx_cue="laugh",
+            ent_theme="ninkyo",
+            ent_prop="pudding",
+            ent_blocking="close",
+            ent_cue_ja="完成クライマックス大歓声",
+            ent_round_no=round_no,
+            ent_turn_idx=turn_idx,
+            ent_event_key=snap.event_key,
+        )
 
     if is_followup_ride:
         ride_blk = "swap" if snap.blocking != "swap" else "close"
@@ -2481,11 +2645,63 @@ def _build_entertainer_callback_plan(
     *,
     is_final_ochi: bool,
     raw_role: str,
+    round_no: int = 0,
+    turn_idx: int = 0,
 ) -> TurnDigPlan:
     """終盤 `ochi_callback` で客席歓声 (`laugh`) 付きのカーテンコールお辞儀 → 予算オーバー総ツッコミで締める二段アンコール計画。"""
     thm_en, thm_ja = theme_labels(snap.theme)
     prp_en, prp_ja, prp_kw = prop_labels(snap.prop)
     tie_canvas = " beside our live 3D canvas" if raw_role in ("drawer", "watcher") else ""
+
+    if snap.mode == "completed_unveil":
+        c_title = snap.completed_title_ja or "完成作品"
+        g_thm_en, g_thm_ja = theme_labels("kotatsu")
+        p_sec = snap.pulse_period_s if snap.pulse_period_s > 0.0 else 5.0
+        if not is_final_ochi:
+            return TurnDigPlan(
+                kind="entertainer_completion_curtain_setup",
+                en_note=(
+                    f"[COMPLETION UNVEILING CURTAIN CALL - GOLDEN FINALE BOW] Bathe the stage in {g_thm_en} as the crowd cheers for '{c_title}'! "
+                    f"Raise your celebratory {prp_en} and declare a ridiculous museum-ticket or 100-pudding giveaway every {p_sec:.1f}s the screen flashes, "
+                    "teeing up your partner's final cut! (Write plain ASCII English only.)"
+                ),
+                ja_translator_note=(
+                    f" 【完成祝賀カーテンコール・前振り（琥珀フィナーレ照明＆客席歓声）】「{g_thm_ja}」と客席の歓声を浴びながら祝勝の「{prp_kw}」を掲げ、"
+                    f"『画面が光るたびに入場料とって客席へ{prp_kw}百個配ったろ！』と大座長気取りでボケて相方の最終ツッコミへパスしろ。"
+                ),
+                vision_note=f"Golden curtain-call bow under {g_thm_en} with {prp_en}: pitch an extravagant museum encore for '{c_title}'!",
+                autonomy_topic_suffix=f"（完成祝賀カーテンコール：{g_thm_ja}の下で{prp_kw}百個配布の大風呂敷を広げて最終ツッコミへパスしろ）",
+                quark_note=f" Golden curtain call: bow under {g_thm_en} with {prp_en} and pitch a wild museum encore!",
+                emotion="happy",
+                sfx_cue="laugh",
+                ent_theme="kotatsu",
+                ent_prop="pudding",
+                ent_blocking="swap",
+                ent_cue_ja="完成祝賀カーテンコール",
+                ent_round_no=round_no,
+                ent_turn_idx=turn_idx,
+                ent_event_key=snap.event_key,
+                is_entertainer_callback=True,
+            )
+        return TurnDigPlan(
+            kind="entertainer_completion_curtain_ochi",
+            en_note=(
+                f"[COMPLETION UNVEILING FINAL OCHI] Snap one razor-sharp Osaka closing punchline roasting our over-budget '{c_title}' victory party "
+                f"and {prp_en} bill, ending crisp right on the punch! (Write plain ASCII English only, one short punchy sentence.)"
+            ),
+            ja_translator_note=(
+                f" 【完成お披露目フィナーレの最終オチ回収】『完成祝いの{prp_kw}代で大赤字や、もうええわ！』や"
+                "『作品より祝勝会の方が予算食うとるわ、もうええわ！』のように28字以内のキレ味鋭い大阪弁ツッコミでスパッと締めろ。"
+            ),
+            vision_note=f"Final unveiling punchline: roast the over-budget {prp_en} victory party and cut crisp!",
+            autonomy_topic_suffix=f"（最終オチ回収：完成祝いの{prp_kw}代で大赤字と28字以内でスパッと落として締めろ）",
+            quark_note=f" Final unveiling punchline: roast the {prp_en} victory bill and cut crisp!",
+            emotion="tsukkomi",
+            sfx_cue="none",
+            ent_event_key=snap.event_key,
+            is_entertainer_callback=True,
+            is_final_ochi_turn=True,
+        )
 
     if not is_final_ochi:
         return TurnDigPlan(
@@ -3976,7 +4192,7 @@ class RepoExcavator:
                 if is_pre_ochi:
                     self._round_ent_armed = True
                     cb_plan = _build_entertainer_callback_plan(
-                        ent_for_cb, is_final_ochi=False, raw_role=raw_role
+                        ent_for_cb, is_final_ochi=False, raw_role=raw_role, round_no=int(round_no), turn_idx=idx
                     )
                     if not repo_sfx_on(self.work):
                         cb_plan = TurnDigPlan(**{**cb_plan.__dict__, "emotion": "", "sfx_cue": "none"})
@@ -3986,7 +4202,7 @@ class RepoExcavator:
                         if ent_for_cb.event_key not in self._consumed_ent_keys:
                             self._consumed_ent_keys.append(ent_for_cb.event_key)
                     cb_plan = _build_entertainer_callback_plan(
-                        ent_for_cb, is_final_ochi=True, raw_role=raw_role
+                        ent_for_cb, is_final_ochi=True, raw_role=raw_role, round_no=int(round_no), turn_idx=idx
                     )
                     if not repo_sfx_on(self.work):
                         cb_plan = TurnDigPlan(**{**cb_plan.__dict__, "emotion": "", "sfx_cue": "none"})

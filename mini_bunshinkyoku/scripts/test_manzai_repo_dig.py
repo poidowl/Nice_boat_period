@@ -1641,6 +1641,147 @@ class RepoDigTests(unittest.TestCase):
             (w / "manzai_visual_sync.off").write_text("", encoding="utf-8")
             self.assertFalse(rd.visual_sync_on(w))
 
+    def test_completion_unveil_finale_sync_fanfare_ovation_and_curtain_call(self):
+        import manzai_coop as cp
+
+        now_ms = int(time.time() * 1000)
+        with tempfile.TemporaryDirectory() as d:
+            w = Path(d)
+            _seed_backstage_strata(w)
+            (w / "mimi_kansa.jsonl").write_text("", encoding="utf-8")
+            (w / "yosou_kouzu.jsonl").write_text("", encoding="utf-8")
+            (w / "manzai_debayashi.off").write_text("", encoding="utf-8")
+            (w / "stage.json").write_text(
+                json.dumps({
+                    "schema_version": 1,
+                    "exp_id": "exp_r92_sc_000920",
+                    "stance": "hold",
+                    "ts": int(time.time()),
+                    "ttl_sec": 2400,
+                    "theme": "breeze",
+                    "blocking": "std",
+                    "mood": "calm",
+                    "prop": "tea",
+                }, ensure_ascii=False),
+                encoding="utf-8",
+            )
+
+            # Build a piece with a 4.8s upper-right STAGE.pulse climax and call real cp.finish_piece()!
+            st = cp.new_state()
+            st["phase"] = "build"
+            st["piece"].update({
+                "theme": "Sky Lantern Clocktower",
+                "title_ja": "空飛ぶ提灯時計台",
+                "goal": "A brass festival clocktower launching glowing lanterns every 4.8s.",
+                "done_when": "Lantern burst fires with STAGE.pulse every 4.8s",
+                "turn": 7,
+                "lines": 24,
+                "code": (
+                    "const tower = new THREE.Group();\n" * 20
+                    + "return function update(t, dt) {\n"
+                    + "  if ((t % 4.8) < 0.02) STAGE.pulse(490, 110, 1.5);\n"
+                    + "};\n"
+                ),
+            })
+            cp.finish_piece(w, st, "complete")
+            cp.save_state(w, st)
+
+            # Immediately after completion: phase == "goal", piece.code == "", last_code holds finished piece!
+            unveil_info = cp.recent_completed_unveil(w)
+            self.assertTrue(unveil_info["active"])
+            self.assertEqual(unveil_info["title_ja"], "空飛ぶ提灯時計台")
+            self.assertEqual(unveil_info["turns"], 7)
+
+            bdir = w / "browser_src"
+            bdir.mkdir(parents=True)
+            t0_pulse = now_ms - 900
+            (bdir / "pulse_sync.json").write_text(
+                json.dumps({
+                    "count": 6,
+                    "last_ts_ms": t0_pulse,
+                    "period_ms": 4800,
+                    "x": 490,
+                    "y": 110,
+                    "power": 1.5,
+                    "spam": False,
+                    "ts": now_ms // 1000,
+                    "updated_ms": now_ms - 80,
+                }),
+                encoding="utf-8",
+            )
+
+            sync_en = cp.live_studio_sync_en(w)
+            self.assertIn("[LIVE STUDIO GRAND UNVEILING FINALE]", sync_en)
+            self.assertIn("Sky Lantern Clocktower", sync_en)
+            self.assertIn("~4.8s climax shockwave at upper-right canvas", sync_en)
+            self.assertTrue(rd.is_prompt_hygiene_clean(sync_en), sync_en)
+
+            a = L.build_args(["--work", d, "--no-mc", "--no-detect-model", "--beep-rate", "0", "--ahead", "60"])
+            L.apply_cast(a)
+            b_robo = FakeBrain("robo", "PC")
+            b_maru = FakeBrain("maru3", "Mac")
+            show = L.Show(a, brains={"robo": b_robo, "maru3": b_maru})
+            show.round = 1
+            show._begin_round_beats(10)
+
+            # Act 1 (Turn 2): Completion Fanfare (`drumroll` + `cyber` + `pudding` + `wide`)
+            show._activate_turn_beat(2, "maru3", "boke", "空飛ぶ提灯時計台")
+            self.assertEqual(show._active_dig.kind, "entertainer_completion_fanfare")
+            for fld in (
+                show._active_dig.en_note,
+                show._active_dig.ja_translator_note,
+                show._active_dig.vision_note,
+                show._active_dig.autonomy_topic_suffix,
+                show._active_dig.quark_note,
+            ):
+                self.assertTrue(rd.is_prompt_hygiene_clean(fld), fld)
+            self.assertTrue(show.air_llm("maru3", "boke", "空飛ぶ提灯時計台"))
+            st_t2 = json.loads((w / "stage.json").read_text(encoding="utf-8"))
+            self.assertEqual((st_t2["theme"], st_t2["prop"], st_t2["blocking"]), ("cyber", "pudding", "wide"))
+            sp_t2 = json.loads(sorted((w / "manzai_spool").glob("*.json"))[-1].read_text(encoding="utf-8"))
+            self.assertEqual((sp_t2.get("emotion"), sp_t2.get("sfx_cue")), ("proud", "drumroll"))
+            self.assertGreaterEqual(sp_t2.get("gap_ms", 0), 180)
+
+            # Act 2 (Turn 3): Climax Crowd Ovation & Crimson Lighting Finale (`laugh` + `ninkyo` + `pudding` + `close`)
+            show._activate_turn_beat(3, "robo", "tsukkomi", "空飛ぶ提灯時計台")
+            self.assertEqual(show._active_dig.kind, "entertainer_completion_ovation")
+            for fld in (
+                show._active_dig.en_note,
+                show._active_dig.ja_translator_note,
+                show._active_dig.vision_note,
+                show._active_dig.autonomy_topic_suffix,
+                show._active_dig.quark_note,
+            ):
+                self.assertTrue(rd.is_prompt_hygiene_clean(fld), fld)
+            self.assertTrue(show.air_llm("robo", "tsukkomi", "空飛ぶ提灯時計台"))
+            st_t3 = json.loads((w / "stage.json").read_text(encoding="utf-8"))
+            self.assertEqual((st_t3["theme"], st_t3["prop"], st_t3["blocking"]), ("ninkyo", "pudding", "close"))
+            sp_t3 = json.loads(sorted((w / "manzai_spool").glob("*.json"))[-1].read_text(encoding="utf-8"))
+            self.assertEqual((sp_t3.get("emotion"), sp_t3.get("sfx_cue")), ("happy", "laugh"))
+
+            # Act 3a (Turn 8 Pre-Ochi): Warm Golden Amber Curtain Call (`laugh` + `kotatsu` + `pudding` + `swap`)
+            show._activate_turn_beat(8, "maru3", "boke", "空飛ぶ提灯時計台")
+            self.assertEqual(show._active_dig.kind, "entertainer_completion_curtain_setup")
+            self.assertTrue(rd.is_prompt_hygiene_clean(show._active_dig.en_note))
+            self.assertTrue(show.air_llm("maru3", "boke", "空飛ぶ提灯時計台"))
+            st_t8 = json.loads((w / "stage.json").read_text(encoding="utf-8"))
+            self.assertEqual((st_t8["theme"], st_t8["prop"], st_t8["blocking"]), ("kotatsu", "pudding", "swap"))
+            sp_t8 = json.loads(sorted((w / "manzai_spool").glob("*.json"))[-1].read_text(encoding="utf-8"))
+            self.assertEqual((sp_t8.get("emotion"), sp_t8.get("sfx_cue")), ("happy", "laugh"))
+
+            # Act 3b (Turn 9 Final Ochi): Crisp closing cut (`sfx_cue` absent/none) + consumes event_key so Round 2 does not repeat!
+            show._activate_turn_beat(9, "robo", "tsukkomi", "空飛ぶ提灯時計台")
+            self.assertEqual(show._active_dig.kind, "entertainer_completion_curtain_ochi")
+            self.assertTrue(rd.is_prompt_hygiene_clean(show._active_dig.en_note))
+            self.assertTrue(show.air_llm("robo", "tsukkomi", "空飛ぶ提灯時計台"))
+            sp_t9 = json.loads(sorted((w / "manzai_spool").glob("*.json"))[-1].read_text(encoding="utf-8"))
+            self.assertIsNone(sp_t9.get("sfx_cue"))
+
+            show.round = 2
+            show._begin_round_beats(10)
+            show._activate_turn_beat(2, "maru3", "boke", "空飛ぶ提灯時計台")
+            self.assertNotEqual(show._active_dig.kind, "entertainer_completion_fanfare")
+
 
 if __name__ == "__main__":
     unittest.main()

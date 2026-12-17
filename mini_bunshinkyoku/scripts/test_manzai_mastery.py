@@ -445,6 +445,48 @@ class ManzaiMasteryUnitTest(unittest.TestCase):
                 for txt in (bp.en_director_note, bp.ja_translator_note, bp.autonomy_beat_note_ja):
                     self.assertTrue(rd.is_prompt_hygiene_clean(txt), txt)
 
+            # 3) Completion unveiling fanfare (-60ms lead) & crowd ovation (+80ms after pulse) phase-lock
+            fanfare_ja = "ジャジャーン！ついに完成や、照明サイバーに祝勝プリンも並べてせーので画面ドカンと光れ！"
+            fan_dur = mm.estimate_utterance_air_ms(fanfare_ja, tendon_rate=1.0)
+            prev_end_fan = (t0_pulse + 5000) - 60 - fan_dur - 440
+            locked_fan_gap = mm.align_unveil_ovation_gap(
+                is_fanfare_step=True,
+                ja_text=fanfare_ja,
+                refined_gap_ms=120,
+                tendon_rate=1.0,
+                pulse_sync=ps_live,
+                prev_air_end_ms=prev_end_fan,
+            )
+            self.assertEqual(locked_fan_gap, 440)
+            self.assertEqual(prev_end_fan + locked_fan_gap + fan_dur + 60, t0_pulse + 5000)
+
+            ovation_ja = "おおーっ客席まで大喝采で光っとる、って完成したん屋台の電飾とプリンだけやないかい！"
+            prev_end_ov = (t0_pulse + 5000) - 130  # Fanfare ended 130ms before pulse -> +210ms gap fires laugh +80ms on pulse!
+            locked_ov_gap = mm.align_unveil_ovation_gap(
+                is_fanfare_step=False,
+                ja_text=ovation_ja,
+                refined_gap_ms=-45,
+                tendon_rate=1.05,
+                pulse_sync=ps_live,
+                prev_air_end_ms=prev_end_ov,
+            )
+            self.assertEqual(locked_ov_gap, 210)
+            self.assertEqual(prev_end_ov + locked_ov_gap, t0_pulse + 5000 + 80)
+
+            # Static fallback when live timestamp anchor is absent
+            self.assertGreaterEqual(
+                mm.align_unveil_ovation_gap(
+                    is_fanfare_step=True, ja_text=fanfare_ja, refined_gap_ms=0, pulse_sync=ps_static, prev_air_end_ms=0
+                ),
+                320,
+            )
+            self.assertLessEqual(
+                mm.align_unveil_ovation_gap(
+                    is_fanfare_step=False, ja_text=ovation_ja, refined_gap_ms=0, pulse_sync=ps_static, prev_air_end_ms=0
+                ),
+                -95,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

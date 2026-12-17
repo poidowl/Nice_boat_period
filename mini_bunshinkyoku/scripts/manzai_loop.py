@@ -2942,16 +2942,30 @@ class Show:
             prev_p_ja = next((t for kk, t in reversed(self.lines) if kk != k), "")
             refined_gap = mm.refine_ja_timing_gap(SPEAKER[k], r["text"], bp.gap_ms, prev_p_ja)
             if self._active_pulse_sync is not None and self._active_pulse_sync.active and rd.visual_sync_on(self.work):
-                refined_gap = mm.align_gap_to_visual_pulse(
-                    speaker=SPEAKER[k],
-                    role=role,
-                    stage=bp.stage,
-                    ja_text=r["text"],
-                    refined_gap_ms=refined_gap,
-                    tendon_rate=bp.tendon_rate,
-                    pulse_sync=self._active_pulse_sync,
-                    prev_air_end_ms=self._estimate_prev_air_end_ms(),
-                )
+                prev_end_ms = self._estimate_prev_air_end_ms()
+                if self._active_dig is not None and self._active_dig.kind in (
+                    "entertainer_completion_fanfare",
+                    "entertainer_completion_ovation",
+                ):
+                    refined_gap = mm.align_unveil_ovation_gap(
+                        is_fanfare_step=(self._active_dig.kind == "entertainer_completion_fanfare"),
+                        ja_text=r["text"],
+                        refined_gap_ms=refined_gap,
+                        tendon_rate=bp.tendon_rate,
+                        pulse_sync=self._active_pulse_sync,
+                        prev_air_end_ms=prev_end_ms,
+                    )
+                else:
+                    refined_gap = mm.align_gap_to_visual_pulse(
+                        speaker=SPEAKER[k],
+                        role=role,
+                        stage=bp.stage,
+                        ja_text=r["text"],
+                        refined_gap_ms=refined_gap,
+                        tendon_rate=bp.tendon_rate,
+                        pulse_sync=self._active_pulse_sync,
+                        prev_air_end_ms=prev_end_ms,
+                    )
             spool_extra["gap_ms"] = refined_gap
             if abs(bp.tendon_rate - 1.0) >= 0.02:
                 spool_extra["tendon_rate"] = round(bp.tendon_rate, 3)
@@ -3372,21 +3386,26 @@ class Show:
             line_target = 0
             piece_turn = 0
             full_code = ""
+            unveil_active = False
             if cp.coop_on(self.work):
-                if role in ("drawer", "watcher"):
-                    dg = cp.live_studio_digest(self.work) or {}
-                    full_code = dg.get("full_code") or ""
+                dg = cp.live_studio_digest(self.work) or {}
+                jf = dg.get("just_finished") or {}
+                unveil_active = bool(isinstance(jf, dict) and jf.get("active"))
+                if role in ("drawer", "watcher") or unveil_active:
+                    full_code = (dg.get("full_code") or "") or (str(jf.get("code") or "") if unveil_active else "")
                     if full_code:
                         anchors = mm.extract_code_anchors(full_code, max_items=3)
                     last_fumble = str(dg.get("last_fumble") or "")
-                    piece_title_ja = str(dg.get("title_ja") or dg.get("theme") or "")
-                    piece_goal_en = str(dg.get("goal") or "")
-                    code_lines = int(dg.get("code_lines") or 0)
-                    line_target = int(dg.get("line_target") or 0)
-                    piece_turn = int(dg.get("turn") or 0)
+                    piece_title_ja = str(
+                        dg.get("title_ja") or dg.get("theme") or (jf.get("title_ja") if unveil_active else "") or ""
+                    )
+                    piece_goal_en = str(dg.get("goal") or (jf.get("goal") if unveil_active else "") or "")
+                    code_lines = int(dg.get("code_lines") or (jf.get("code_lines") if unveil_active else 0) or 0)
+                    line_target = int(dg.get("line_target") or (jf.get("lines") if unveil_active else 0) or 0)
+                    piece_turn = int(dg.get("turn") or (jf.get("turns") if unveil_active else 0) or 0)
                 if rd.visual_sync_on(self.work):
                     pulse_sync = mm.analyze_visual_pulse_sync(self.work, full_code)
-                    if not (role in ("drawer", "watcher") or pulse_sync.live_fresh):
+                    if not (role in ("drawer", "watcher") or pulse_sync.live_fresh or unveil_active):
                         pulse_sync = None
             self._active_pulse_sync = pulse_sync
             round_ja = [t for _, t in self.lines[self._round_start_lines:]]

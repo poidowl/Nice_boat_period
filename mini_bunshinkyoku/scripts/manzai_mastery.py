@@ -1207,6 +1207,59 @@ def align_gap_to_visual_pulse(
     return base
 
 
+def align_unveil_ovation_gap(
+    *,
+    is_fanfare_step: bool,
+    ja_text: str,
+    refined_gap_ms: int,
+    tendon_rate: float = 1.0,
+    pulse_sync: "VisualPulseSync | None" = None,
+    prev_air_end_ms: int = 0,
+) -> int:
+    """成果コンテンツ完成直後の二段お披露目シンクロ間計算:
+    1) 第1手ファンファーレ (`is_fanfare_step=True`, `[+180, +980] ms`):
+       『ジャジャーン！ついに完成！』の言い切り終端を次の `STAGE.pulse` 発火 60ms 手前へ位相ロックし、口上完了と同時に作品を炸裂させる。
+    2) 第2手クライマックス大歓声＆照明フィナーレ (`is_fanfare_step=False`, `[-160, +640] ms`):
+       発話開始（= `sfx_cue="laugh"` 客席大歓声＋深紅スポット転換）を `STAGE.pulse` 衝撃波ピーク直後 (+80ms) へ位相ロックし、
+       視覚爆発・照明フィナーレ・客席歓声の三位一体シンクロを実現する。"""
+    base = max(-220, min(1200, int(refined_gap_ms)))
+    if pulse_sync is None or not pulse_sync.active or pulse_sync.spam:
+        return max(base, 320) if is_fanfare_step else min(base, -95)
+    period = int(pulse_sync.period_ms or 0)
+    if not (1500 <= period <= 9500):
+        return max(base, 320) if is_fanfare_step else min(base, -95)
+    if not pulse_sync.live_fresh or pulse_sync.last_pulse_ms <= 0 or prev_air_end_ms <= 0:
+        return max(base, 320) if is_fanfare_step else min(base, -95)
+
+    t0 = int(pulse_sync.last_pulse_ms)
+    anchor_end = int(prev_air_end_ms)
+    clean = (ja_text or "").split("｜", 1)[0].strip()
+
+    if is_fanfare_step:
+        dur_ms = estimate_utterance_air_ms(clean, tendon_rate=tendon_rate)
+        lead_ms = 60
+        nominal_pulse = anchor_end + base + dur_ms + lead_ms
+        k = max(1, int(round((nominal_pulse - t0) / float(period))))
+        for dk in (0, -1, 1):
+            alt_k = k + dk
+            if alt_k >= 1:
+                cand_gap = (t0 + alt_k * period - lead_ms) - dur_ms - anchor_end
+                if 180 <= cand_gap <= 980:
+                    return int(cand_gap)
+        return max(180, min(980, max(base, 320)))
+
+    ovation_after_pulse_ms = 80
+    nominal_start = anchor_end + base
+    k = max(0, int(round(((nominal_start - ovation_after_pulse_ms) - t0) / float(period))))
+    for dk in (0, -1, 1):
+        alt_k = k + dk
+        if alt_k >= 0:
+            cand_gap = (t0 + alt_k * period + ovation_after_pulse_ms) - anchor_end
+            if -160 <= cand_gap <= 640:
+                return int(cand_gap)
+    return max(-160, min(640, min(base, -95)))
+
+
 def _self_test() -> None:
     beats = []
     nori_used = False
