@@ -193,6 +193,10 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - files: mini_bunshinkyoku/src/kuda/akina.cjs
 - off: none named
 
+## 65a9a40 2026-12-17 12:54 JST - feat(house-band): add late-night show 1-avatar bandmaster (バンマス) & live kuda uta_hz TTS stings
+- files: mini_bunshinkyoku/scripts/manzai_loop.py, mini_bunshinkyoku/scripts/manzai_mastery.py, mini_bunshinkyoku/scripts/test_manzai_mastery.py, mini_bunshinkyoku/src/house_band.rs, mini_bunshinkyoku/src/kuda/mod.rs, mini_bunshinkyoku/src/lib.rs, mini_bunshinkyoku/src/main.rs, mini_bunshinkyoku/src/manzai.rs, mini_bunshinkyoku/src/stage.rs
+- off: duo_overlap.off, house_band.off, manzai.off, manzai_mc.off, manzai_voice_map.off, soft_pi.off
+
 ## Off switches referenced in code
 
 - air_watch.off: live dir absent; in mini_bunshinkyoku/scripts/air_watch.py
@@ -212,6 +216,7 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - duo_fs01.off: live dir absent; in mini_bunshinkyoku/src/kuda/solo.rs
 - duo_overlap.off: live dir absent; in mini_bunshinkyoku/src/main.rs
 - hayakuchi_eq.off: live dir absent; in mini_bunshinkyoku/src/kuda/solo.rs
+- house_band.off: live dir absent; in mini_bunshinkyoku/scripts/manzai_loop.py, mini_bunshinkyoku/scripts/test_manzai_mastery.py, mini_bunshinkyoku/src/house_band.rs, mini_bunshinkyoku/src/manzai.rs
 - kikaku.off: live dir present (OFF now); in mini_bunshinkyoku/scripts/manzai_selfportrait.py, mini_bunshinkyoku/scripts/test_livecoding.py
 - left_changelog.off: live dir absent; in mini_bunshinkyoku/src/selfportrait.rs
 - m1_clock.off: live dir absent; in mini_bunshinkyoku/src/m1_meter.rs
