@@ -1,2 +1,1 @@
-{"kind":"CODE","file":"akina","title":"ぬくみの声　母音の動き","detail":"母音の途中で低い成分を引く","en":"Let upper harmonics carry the vowel","code":"const low = .12 + .59*release - .07*open;","result":"声の抜け際で低い響きを戻す"}
-{"kind":"TEST","file":"akina","title":"ぬくみの声　長い進行台詞","detail":"変更前後で口の動きの時刻を比較","en":"Compare speech timing before and after","code":"AKINA > FS01 > Sparkless","result":"長い台詞２本で時刻が一致"}
+{"kind":"CODE","file":"akina","title":"ぬくみの声　ささやき","detail":"司会用の音程と響きの補正を外す","en":"Run the AKINA whisper score directly","code":"AKINA 0.12 > FS01 > Sparkless","result":"かな譜からささやきを合成"}
