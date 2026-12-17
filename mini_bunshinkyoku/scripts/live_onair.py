@@ -346,6 +346,17 @@ def start_segment(st, release_dir, sha, step="first"):
         lines=[u["what"]["display_text"] for u in utts])
 
 
+def experiment_id(root):
+    # The current show imports only the metric and WAV encoder. Ignore docs-only releases.
+    h = hashlib.sha256()
+    for name in ("concepts/live/research_show.mjs", "concepts/live/fs01_d_metric.mjs", "src/wav.mjs"):
+        try:
+            h.update(hashlib.sha256((root / name).read_bytes()).digest())
+        except OSError:
+            return root.name  # legacy renderer, use exact release identity
+    return h.hexdigest()
+
+
 def main():
     AUTOFIX.mkdir(parents=True, exist_ok=True)
     with open(LOCK, "w") as lk:
@@ -365,9 +376,14 @@ def main():
             return
         sha = release_dir.name
         step = "first"
-        if sha == st.get("aired_release"):
+        key = experiment_id(release_dir)
+        aired = st.get("aired_release")
+        if sha == aired and "experiment_id" not in st:
+            st["experiment_id"] = key
+            save_state(st)
+        if sha == aired or key == st.get("experiment_id"):
             nxt = st.get("follow")
-            if not nxt or nxt["release"] != sha or time.time() < nxt["due"]:
+            if not nxt or nxt["release"] != aired or time.time() < nxt["due"]:
                 return
             if (WORK / "live_follow.off").exists() or sum(1 for _ in SPOOL.glob("*.json")) > 6:
                 return
@@ -377,6 +393,7 @@ def main():
             # Consume before starting so a failed render cannot loop.
             st.pop("follow")
             save_state(st)
+        st["experiment_id"] = key
         start_segment(st, release_dir, sha, step)
 
 
