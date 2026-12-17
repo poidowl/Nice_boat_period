@@ -472,9 +472,9 @@ function emit(curve, centres2, {
         phaseBank[h] = (phaseBank[h] + tau * 0.005 * (fPrev + qHz)) % tau;
         prevFreqBank[h] = qHz;
       }
-      for (let h = 1; h <= maxOrder && h*hz < 6800; h++) {
+      for (let h = 1; h <= maxOrder && h*hz < 5100; h++) {
         let power = 0;
-        const lock = share * Math.min(1, Math.max(0, (7000 - h*hz) / 1800));
+        const lock = share * Math.min(1, Math.max(0, (5150 - h*hz) / 1850));
         for (let k = Math.ceil((h-.5)*hz/50); k < Math.ceil((h+.5)*hz/50); k++) {
           if (k < 1 || k >= z.length) continue;
           const take = z[k]*lock;
@@ -554,7 +554,7 @@ function emit(curve, centres2, {
     const resLevels = residual(z).map((x, bi) => {
       const vShare = note?.share || 0;
       const voicedClean = vShare > 0 ? (bi <= 1 ? (1 - 0.94 * vShare) : bi <= 4 ? (1 - 0.86 * vShare) : bi === 5 ? (1 - 0.65 * vShare) : 1.0) : 1.0;
-      let target = x * scale * air * voicedClean * (bi >= 10 ? 0.26 : bi === 9 ? 0.48 : bi === 8 ? 0.72 : 1.0);
+      let target = x * scale * air * voicedClean * (bi >= 11 ? 0.24 : bi === 10 ? 0.56 : bi === 9 ? 0.78 : bi === 8 ? 0.90 : 1.0);
       if (bi >= 6) {
         const prev = prevRes[bi];
         if (prev > 1e-5) {
@@ -2471,7 +2471,7 @@ function shape(peaks, level2) {
 }
 
 // Demon-resolver ERB pole-zero vocal tract + continuous glottal slope (-8.2 dB/oct) + Sundberg F0-F1 tracking + living wisp micro-motion
-function shapeDemonVoiced(f0, F1in, F2in, F3in, G1scale, level2, tSec, isNasal, airPeaks) {
+function shapeDemonVoiced(f0, F1in, F2in, F3in, G1scale, level2, tSec, uMora, tailAmt, isNasal) {
   const wA = 0.6 * Math.sin(6.2831853 * 1.25 * tSec + 0.7) + 0.4 * Math.sin(6.2831853 * 2.6 * tSec + 2.1);
   const wB = 0.6 * Math.sin(6.2831853 * 1.65 * tSec + 1.4) + 0.4 * Math.sin(6.2831853 * 3.5 * tSec + 3.9);
   const wC = 0.6 * Math.sin(6.2831853 * 2.15 * tSec + 2.8) + 0.4 * Math.sin(6.2831853 * 4.4 * tSec + 0.5);
@@ -2531,10 +2531,30 @@ function shapeDemonVoiced(f0, F1in, F2in, F3in, G1scale, level2, tSec, isNasal, 
       : 0;
 
     let lin = Math.pow(10, (glottalDb + p1 + p2 + p3 + p4 + v12 + v23 + nasalTerm) / 20);
-    // Same-mouth coupled silky high-band breath contour (>2.5 kHz)
-    for (const [ahz, aw, ah] of airPeaks) {
-      const ax = (f - ahz) / aw;
-      lin += ah * Math.exp(-0.5 * ax * ax) * 0.55;
+    // Demon-resolver rising & swaying smoke-wisp filaments (3.0-7.6 kHz, 揺れながら登るたなびき)
+    if (f > 2100 && !isNasal) {
+      const jawOpen = clampD((effF1 - 320) / 520, 0, 1);
+      const tongueFront = clampD((effF2 - 960) / 1850, 0, 1);
+      const sylRise = Math.pow(clampD(uMora, 0, 1), 0.85);
+      const sylArch = Math.sin(Math.PI * clampD(uMora, 0.04, 0.96));
+      const wispPresence = clampD(0.24 + 0.30 * tongueFront + 0.16 * jawOpen + 0.28 * sylArch + 0.20 * wA - 0.70 * tailAmt, 0, 1);
+      const plumeCeil = clampD(3600 + 1100 * tongueFront + 600 * jawOpen + 900 * sylRise + 520 * wA - 1400 * tailAmt, 2400, 7200);
+      const c1 = clampD(Math.max(2550, effF2 * 1.15) + 140 * wB, 2450, 3700);
+      const c2 = clampD(effF3 * 1.08 + 200 * wC, 2900, 5100);
+      const c3 = clampD(4200 + 1650 * sylRise + 640 * wA + 420 * tongueFront - 340 * wB, 3800, 7500);
+      const fn = Math.log2(Math.max(1, f / 1000));
+      const diagSwirl = 2.0 * Math.sin(6.2831853 * (0.95 * tSec - 1.35 * fn) + 1.1) + 1.4 * Math.sin(6.2831853 * (1.55 * tSec - 2.05 * fn) + 2.7);
+      const f1W = (10.5 + 2.0 * wA) * Math.exp(-0.5 * Math.pow((f - c1) / (220 + 60 * (0.5 + 0.5 * wA)), 2));
+      const f2W = (11.5 + 2.2 * wC) * Math.exp(-0.5 * Math.pow((f - c2) / (280 + 85 * (0.5 - 0.5 * wB)), 2));
+      const tendril = (4.5 + 7.2 * wispPresence) * Math.exp(-0.5 * Math.pow((f - c3) / (580 + 200 * (0.5 + 0.5 * wC)), 2))
+        + (1.2 + 5.2 * Math.pow(wispPresence, 1.4)) * Math.exp(-0.5 * Math.pow((f - (6200 + 850 * sylRise + 460 * wC)) / 1050, 2));
+      const val1 = -8.0 * Math.exp(-0.5 * Math.pow((f - 0.5 * (c1 + c2)) / 220, 2));
+      const val2 = -6.0 * Math.exp(-0.5 * Math.pow((f - 0.5 * (c2 + c3)) / 360, 2));
+      const loC = -36 * clampD((2450 - f) / 1200, 0, 1);
+      const hiC = -(20 - 7.0 * wispPresence) * clampD((f - plumeCeil) / 3200, 0, 1);
+      const nyq = -26 * clampD((f - 7600) / 2800, 0, 1);
+      const wispDb = -41.5 + f1W + f2W + tendril + val1 + val2 + diagSwirl + loC + hiC + nyq - 16 * tailAmt * clampD((f - 1800) / 2200, 0, 1);
+      lin += Math.pow(10, wispDb / 20);
     }
     return lin;
   });
@@ -2584,7 +2604,7 @@ function grammar(src2, phones2, profile, params, style = articulation) {
       const airPeaks = profile.air.map(([f, w, x]) => [f, w, x * air * profile.airLevel]);
       const lvl = (profile.loudness[v] || 0) * 10 ** (p.loud[t] / 20);
       const oral = voicedHere
-        ? shapeDemonVoiced(hz, p.F1[t], p.F2[t], p.F3[t], p.G1[t], lvl, time, v === "N", airPeaks)
+        ? shapeDemonVoiced(hz, p.F1[t], p.F2[t], p.F3[t], p.G1[t], lvl, time, clampD((time - m.b) / Math.max(0.02, m.e - m.b), 0, 1), end, v === "N")
         : shape([
             [p.F1[t], profile.widths[0] * 1.12, profile.levels[0] * p.G1[t] * 0.90],
             [p.F2[t], profile.widths[1] * 1.16, profile.levels[1] * 1.04],
