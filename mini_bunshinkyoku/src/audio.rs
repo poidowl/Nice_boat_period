@@ -238,27 +238,99 @@ pub fn gong_samples(sample_rate: u32, amplitude: f64) -> Vec<f32> {
 /// (which sounded wrong under a loud vowel), while still keeping the gong at full level.
 pub const GONG_DUCK_RELEASE_MS: u32 = 80;
 
-/// Mix the gong additively into `samples` starting at `start_ms`, extending the clip with silence
-/// first if the ring would run past its end (by at most `max_tail_ms`). The gong stays at the
-/// requested amplitude. Where voice + gong would exceed the clip ceiling, the voice is ducked
-/// with a one-pole release (`GONG_DUCK_RELEASE_MS`) so the reduction holds across a vowel
-/// instead of switching on and off each sample. Returns the number of samples the gong touched.
-pub fn mix_gong_samples(
+/// Length of the synthesized Korean Samulnori strike (꽹과리 + 장구 / Kkwaenggwari + Janggu), in ms.
+pub const KKWAENGGWARI_MS: u32 = 950;
+
+/// Synthesize a deterministic Korean Samulnori Kkwaenggwari + Janggu hit ("꽹—덩!":
+/// bright small-brass gong with rapid upward pitch-bend shimmer + resonant hourglass-drum thump),
+/// peak-normalized to `amplitude` (0..0.95 of full scale).
+pub fn kkwaenggwari_samples(sample_rate: u32, amplitude: f64) -> Vec<f32> {
+    if sample_rate == 0 {
+        return Vec::new();
+    }
+    let n = (sample_rate as u64 * KKWAENGGWARI_MS as u64 / 1000) as usize;
+    if n == 0 {
+        return Vec::new();
+    }
+    let sr_f = sample_rate as f32;
+    let tau = std::f32::consts::TAU;
+    let mut raw = vec![0.0f32; n];
+    let mut rng: u32 = 0x4B4F_5449; // deterministic metallic strike transient seed
+    // Inharmonic Korean brass hand-gong partials (Hz, relative weight, decay rate 1/s)
+    let partials: [(f32, f32, f32); 6] = [
+        (615.0, 0.52, 3.8),
+        (968.0, 0.78, 4.4),
+        (1392.0, 0.64, 5.2),
+        (1915.0, 0.48, 6.4),
+        (2560.0, 0.34, 8.0),
+        (3340.0, 0.22, 10.5),
+    ];
+    let mut ph = [0.0f32; 6];
+    let mut janggu_ph = 0.0f32;
+    let mut peak = 0.0f32;
+    for (i, slot) in raw.iter_mut().enumerate() {
+        let t = i as f32 / sr_f;
+        // Characteristic Kkwaenggwari upward metallic pitch bend right after hammer strike
+        let bend = 1.0 + 0.036 * (1.0 - (-t * 46.0).exp()) * (-t * 4.5).exp();
+        let shimmer = 1.0 + 0.16 * (tau * 16.5 * t).sin();
+        let mut brass = 0.0f32;
+        for (p_idx, &(f0, w, dec)) in partials.iter().enumerate() {
+            ph[p_idx] = (ph[p_idx] + tau * f0 * bend / sr_f).rem_euclid(tau);
+            brass += ph[p_idx].sin() * w * (-t * dec).exp();
+        }
+        brass *= shimmer;
+
+        // Janggu hourglass-drum `덩` (Deong) low membrane drop (170 Hz -> 94 Hz) + bamboo-stick click
+        let jf = 94.0 + 76.0 * (-t * 28.0).exp();
+        janggu_ph = (janggu_ph + tau * jf / sr_f).rem_euclid(tau);
+        let drum = janggu_ph.sin() * (-t * 9.5).exp() * 0.72;
+
+        rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+        let noise = ((rng >> 16) as f32 / 32768.0) - 1.0;
+        let stick_attack = (noise * 0.55 + (tau * 1480.0 * t).sin() * 0.45) * (-t * 95.0).exp() * 0.65;
+
+        // Subtle second playful grace tap (`가락`) at 115 ms
+        let grace = if t >= 0.115 {
+            let tg = t - 0.115;
+            (tau * 985.0 * tg).sin() * (-tg * 24.0).exp() * 0.28
+        } else {
+            0.0
+        };
+
+        // Smooth 2 ms attack ramp to avoid zero-sample click
+        let atk = (t / 0.002).min(1.0);
+        let v = (brass * 0.58 + drum + stick_attack + grace) * atk;
+        *slot = v;
+        if v.abs() > peak {
+            peak = v.abs();
+        }
+    }
+    let gain = if peak > 1e-6 {
+        (amplitude.clamp(0.0, 0.95) as f32) / peak
+    } else {
+        0.0
+    };
+    for x in &mut raw {
+        *x *= gain;
+    }
+    raw
+}
+
+fn mix_ducked_fx(
     samples: &mut Vec<i16>,
     sample_rate: u32,
     start_ms: u32,
-    amplitude: f64,
     max_tail_ms: u32,
+    fx: &[f32],
 ) -> usize {
-    let gong = gong_samples(sample_rate, amplitude);
-    if gong.is_empty() {
+    if fx.is_empty() {
         return 0;
     }
     let s_idx = (sample_rate as u64 * start_ms as u64 / 1000) as usize;
     if s_idx > samples.len() {
         return 0;
     }
-    let want_end = s_idx + gong.len();
+    let want_end = s_idx + fx.len();
     let max_end = samples.len() + (sample_rate as u64 * max_tail_ms as u64 / 1000) as usize;
     let end = want_end.min(max_end);
     if end > samples.len() {
@@ -273,7 +345,7 @@ pub fn mix_gong_samples(
         1.0 - (-1.0 / tau.max(1.0)).exp()
     };
     let mut env = 1.0f32;
-    for (j, &g) in gong.iter().enumerate().take(end - s_idx) {
+    for (j, &g) in fx.iter().enumerate().take(end - s_idx) {
         let i = s_idx + j;
         let gv = g * full;
         let v = samples[i] as f32;
@@ -294,6 +366,35 @@ pub fn mix_gong_samples(
         samples[i] = m.round().clamp(-(i16::MAX as f32), i16::MAX as f32) as i16;
     }
     end - s_idx
+}
+
+/// Mix the gong additively into `samples` starting at `start_ms`, extending the clip with silence
+/// first if the ring would run past its end (by at most `max_tail_ms`). The gong stays at the
+/// requested amplitude. Where voice + gong would exceed the clip ceiling, the voice is ducked
+/// with a one-pole release (`GONG_DUCK_RELEASE_MS`) so the reduction holds across a vowel
+/// instead of switching on and off each sample. Returns the number of samples the gong touched.
+pub fn mix_gong_samples(
+    samples: &mut Vec<i16>,
+    sample_rate: u32,
+    start_ms: u32,
+    amplitude: f64,
+    max_tail_ms: u32,
+) -> usize {
+    let gong = gong_samples(sample_rate, amplitude);
+    mix_ducked_fx(samples, sample_rate, start_ms, max_tail_ms, &gong)
+}
+
+/// Mix the Korean Samulnori Kkwaenggwari + Janggu strike additively into `samples` at `start_ms`
+/// with the same smooth voice-ducking envelope as `mix_gong_samples`.
+pub fn mix_kkwaenggwari_samples(
+    samples: &mut Vec<i16>,
+    sample_rate: u32,
+    start_ms: u32,
+    amplitude: f64,
+    max_tail_ms: u32,
+) -> usize {
+    let fx = kkwaenggwari_samples(sample_rate, amplitude);
+    mix_ducked_fx(samples, sample_rate, start_ms, max_tail_ms, &fx)
 }
 
 /// Compute normalized mouth opening `0.0..=1.0` for a PCM audio chunk (`800` samples @ 24 kHz / 30 fps).
@@ -464,5 +565,19 @@ mod tests {
         assert_eq!(pcm[2_400], 0); // faded start
         assert!(chunk_mouth_open(&pcm[0..800]) == 0.0);
         assert!(chunk_mouth_open(&pcm[3_200..4_000]) > 0.5);
+    }
+
+    #[test]
+    fn kkwaenggwari_rings_deterministically_and_ducks_voice_without_clipping() {
+        let k = kkwaenggwari_samples(24_000, 0.45);
+        assert_eq!(k.len(), (24_000 * KKWAENGGWARI_MS / 1000) as usize);
+        let peak = k.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+        assert!((peak - 0.45).abs() < 0.01, "peak {peak}");
+        assert_eq!(k, kkwaenggwari_samples(24_000, 0.45));
+
+        let mut loud = vec![28_000i16; 24_000];
+        let touched = mix_kkwaenggwari_samples(&mut loud, 24_000, 100, 0.5, 500);
+        assert!(touched > 20_000);
+        assert!(loud.iter().all(|s| s.unsigned_abs() <= 32_000));
     }
 }

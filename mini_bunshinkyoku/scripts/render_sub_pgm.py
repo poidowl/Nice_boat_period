@@ -14,11 +14,15 @@ try:  # 中国語（簡体字・JIS 外の漢字・ハングル）の字を赤�
 except Exception:  # noqa: BLE001 -- 見つからなくても字幕は出す（色が付かないだけ）
     _guard = None
 
-# 中国語の字: 赤字に金縁（金縁の赤字）。キー合成（明るさ＝透明度）でも赤・金のまま出る明るさにしてある。
+# 中国語の字: 赤字に金縁。韓国語（ハングル）の字: 太極カラーの青字に紅縁。
+# キー合成（明るさ＝透明度）でも鮮やかに出るよう最大チャンネルを 255 にしてある。
 ZH_FILL = (255, 48, 48)
 ZH_EDGE = (255, 205, 64)
+KO_FILL = (56, 152, 255)
+KO_EDGE = (255, 68, 96)
 ZH_STROKE = 2
-ZH_MARK_ON, ZH_MARK_OFF = "\ue000", "\ue001"  # JXA（Mac の代替描画）に赤い範囲を渡す印（私用領域）
+ZH_MARK_ON, ZH_MARK_OFF = "\ue000", "\ue001"  # JXA（Mac の代替描画）に中国語（赤＋金縁）を渡す印
+KO_MARK_ON, KO_MARK_OFF = "\ue002", "\ue003"  # JXA（Mac の代替描画）にハングル（青＋紅縁）を渡す印
 
 CARD_W = 386
 PAD = 12
@@ -90,8 +94,20 @@ def zh_flags(s: str) -> list:
         return [False] * len(s)
 
 
+def leak_tags(s: str) -> list:
+    """文字ごとに `''`（通常）、`'zh'`（中国語: 赤＋金縁）、`'ko'`（ハングル: 青＋紅縁）を返す。"""
+    zf = zh_flags(s)
+    if _guard is None or not any(zf):
+        return ["zh" if f else "" for f in zf]
+    try:
+        kf = _guard.ko_flags(s)
+    except Exception:  # noqa: BLE001
+        kf = [False] * len(s)
+    return ["ko" if k else ("zh" if z else "") for z, k in zip(zf, kf)]
+
+
 def zh_runs(s: str) -> list:
-    """s を (文字列, 中国語か) の連続区間に分ける。"""
+    """s を (文字列, 中国語/ハングルか) の連続区間に分ける。"""
     flags = zh_flags(s)
     out: list = []
     for ch, f in zip(s, flags):
@@ -102,9 +118,29 @@ def zh_runs(s: str) -> list:
     return [(t, f) for t, f in out]
 
 
+def leak_runs(s: str) -> list:
+    """s を (文字列, '' | 'zh' | 'ko') の連続区間に分ける。"""
+    tags = leak_tags(s)
+    out: list = []
+    for ch, tag in zip(s, tags):
+        if out and out[-1][1] == tag:
+            out[-1][0] += ch
+        else:
+            out.append([ch, tag])
+    return [(t, tag) for t, tag in out]
+
+
 def mark_zh(s: str) -> str:
-    """中国語の区間を ZH_MARK_ON / ZH_MARK_OFF で囲む（JXA 用）。"""
-    return "".join(f"{ZH_MARK_ON}{t}{ZH_MARK_OFF}" if f else t for t, f in zh_runs(s))
+    """中国語の区間を ZH_MARK_ON/OFF、ハングルの区間を KO_MARK_ON/OFF で囲む（JXA 用）。"""
+    parts = []
+    for t, tag in leak_runs(s):
+        if tag == "ko":
+            parts.append(f"{KO_MARK_ON}{t}{KO_MARK_OFF}")
+        elif tag == "zh":
+            parts.append(f"{ZH_MARK_ON}{t}{ZH_MARK_OFF}")
+        else:
+            parts.append(t)
+    return "".join(parts)
 
 
 def _break_point(buf: str, max_chars: int) -> int:
@@ -244,8 +280,8 @@ def render_with_pillow(speaker: str, subtitle: str, state: str, out_ppm: str, en
             chunks.append((line[last:], False))
         if not chunks:
             chunks.append(("", False))
-        # 中国語の字は赤＋金縁（縁の分、幅を少し足す）。位置は行全体の判定を部分に切って使う。
-        line_flags = zh_flags(line)
+        # 中国語の字は赤＋金縁、ハングルの字は太極青＋紅縁（縁の分、幅を少し足す）。
+        line_tags = leak_tags(line)
         part_runs = []
         off = 0
         for part, is_mask in chunks:
@@ -255,22 +291,22 @@ def render_with_pillow(speaker: str, subtitle: str, state: str, out_ppm: str, en
                 continue
             runs, k = [], off
             for ch in part:
-                f = line_flags[k]
+                tag = line_tags[k]
                 k += 1
-                if runs and runs[-1][1] == f:
-                    runs[-1] = (runs[-1][0] + ch, f)
+                if runs and runs[-1][1] == tag:
+                    runs[-1] = (runs[-1][0] + ch, tag)
                 else:
-                    runs.append((ch, f))
+                    runs.append((ch, tag))
             part_runs.append(runs)
             off += len(part)
-        def run_w(t, f):
-            return int(draw.textlength(t, font=sub_font)) + (2 * ZH_STROKE if f else 0)
+        def run_w(t, tag):
+            return int(draw.textlength(t, font=sub_font)) + (2 * ZH_STROKE if tag else 0)
         widths = []
         for (part, is_mask), runs in zip(chunks, part_runs):
             if is_mask:
                 widths.append(int(draw.textlength(part, font=sub_font)) + 16)
             else:
-                widths.extend(run_w(t, f) for t, f in runs)
+                widths.extend(run_w(t, tag) for t, tag in runs)
         x = center_x(sum(widths))
         for (part, is_mask), runs in zip(chunks, part_runs):
             if is_mask:
@@ -279,13 +315,16 @@ def render_with_pillow(speaker: str, subtitle: str, state: str, out_ppm: str, en
                 draw.text((x + 8, y), part, font=sub_font, fill=(251, 191, 36))
                 x += mw + 16
                 continue
-            for t, f in runs:
-                if f:
+            for t, tag in runs:
+                if tag == "ko":
+                    draw.text((x + ZH_STROKE, y), t, font=sub_font, fill=KO_FILL,
+                              stroke_width=ZH_STROKE, stroke_fill=KO_EDGE)
+                elif tag == "zh":
                     draw.text((x + ZH_STROKE, y), t, font=sub_font, fill=ZH_FILL,
                               stroke_width=ZH_STROKE, stroke_fill=ZH_EDGE)
                 else:
                     draw.text((x, y), t, font=sub_font, fill=(248, 250, 252))
-                x += run_w(t, f)
+                x += run_w(t, tag)
 
     if english:
         en_font = ImageFont.truetype(font_path, 16)
@@ -378,19 +417,22 @@ if (mTxt && mTxt.length > 0) {
   $.NSString.stringWithString(mTxt).drawAtPointWithAttributes($.NSMakePoint(mX, headerY + 4), dM);
 }
 const d2 = $({'NSFont': subFont, 'NSColor': subCol});
-// 中国語の区間（\uE000 … \uE001 で囲んである）は赤字に金縁: 金色を8方向にずらして描いてから、赤を重ねる。
+// 中国語の区間（\uE000…\uE001）は赤字に金縁、ハングルの区間（\uE002…\uE003）は太極青字に紅縁。
 const dGold = $({'NSFont': subFont, 'NSColor': $.NSColor.colorWithCalibratedRedGreenBlueAlpha(1.0, 0.80, 0.25, 1.0)});
 const dRed = $({'NSFont': subFont, 'NSColor': $.NSColor.colorWithCalibratedRedGreenBlueAlpha(1.0, 0.19, 0.19, 1.0)});
+const dKoEdge = $({'NSFont': subFont, 'NSColor': $.NSColor.colorWithCalibratedRedGreenBlueAlpha(1.0, 0.27, 0.38, 1.0)});
+const dKoBlue = $({'NSFont': subFont, 'NSColor': $.NSColor.colorWithCalibratedRedGreenBlueAlpha(0.22, 0.60, 1.0, 1.0)});
 function runsOf(ln) {
   const out = [];
   let cur = '';
-  let red = false;
+  let tag = '';
   Array.from(ln).forEach((ch) => {
-    if (ch === '\uE000') { if (cur) out.push([cur, false]); cur = ''; red = true; }
-    else if (ch === '\uE001') { if (cur) out.push([cur, true]); cur = ''; red = false; }
+    if (ch === '\uE000') { if (cur) out.push([cur, tag]); cur = ''; tag = 'zh'; }
+    else if (ch === '\uE002') { if (cur) out.push([cur, tag]); cur = ''; tag = 'ko'; }
+    else if (ch === '\uE001' || ch === '\uE003') { if (cur) out.push([cur, tag]); cur = ''; tag = ''; }
     else { cur += ch; }
   });
-  if (cur) out.push([cur, red]);
+  if (cur) out.push([cur, tag]);
   return out;
 }
 sub.split('\n').forEach((ln, i) => {
@@ -402,10 +444,12 @@ sub.split('\n').forEach((ln, i) => {
   runs.forEach((r) => {
     const str = $.NSString.stringWithString(r[0]);
     if (r[1]) {
+      const edgeAttr = (r[1] === 'ko') ? dKoEdge : dGold;
+      const fillAttr = (r[1] === 'ko') ? dKoBlue : dRed;
       [[-2, 0], [2, 0], [0, -2], [0, 2], [-2, -2], [2, 2], [-2, 2], [2, -2]].forEach((o) => {
-        str.drawAtPointWithAttributes($.NSMakePoint(x + 2 + o[0], y + o[1]), dGold);
+        str.drawAtPointWithAttributes($.NSMakePoint(x + 2 + o[0], y + o[1]), edgeAttr);
       });
-      str.drawAtPointWithAttributes($.NSMakePoint(x + 2, y), dRed);
+      str.drawAtPointWithAttributes($.NSMakePoint(x + 2, y), fillAttr);
     } else {
       str.drawAtPointWithAttributes($.NSMakePoint(x, y), d2);
     }
@@ -628,7 +672,8 @@ def render_hold_pillow(out_dir: str, speaker: str, state: str, text: str, counts
     base = Image.open(base_ppm).convert("RGB")
     os.remove(base_ppm)
 
-    flags = zh_flags(text)
+    tags = leak_tags(text)
+    flags = [bool(t) for t in tags]
     scratch = ImageDraw.Draw(base)
     size, rows, step, widths = _hold_layout(scratch, font_path, text, flags)
     font = ImageFont.truetype(font_path, size)
@@ -653,7 +698,10 @@ def render_hold_pillow(out_dir: str, speaker: str, state: str, text: str, counts
                 if i >= n:
                     break
                 ch = text[i]
-                if flags[i]:
+                if tags[i] == "ko":
+                    draw.text((x + ZH_STROKE, y), ch, font=font, fill=KO_FILL,
+                              stroke_width=ZH_STROKE, stroke_fill=KO_EDGE)
+                elif tags[i] == "zh":
                     draw.text((x + ZH_STROKE, y), ch, font=font, fill=ZH_FILL,
                               stroke_width=ZH_STROKE, stroke_fill=ZH_EDGE)
                 else:
@@ -683,11 +731,12 @@ const HOLD_Y = 44, HOLD_BOTTOM = H - 2, SUB_MAX = 48, SUB_MIN = 22, MAX_W = W - 
 // 全文を字ごとに分ける（赤い字かどうかの印つき）
 const chars = [];
 (function () {
-  let red = false;
+  let tag = '';
   Array.from(marked).forEach((ch) => {
-    if (ch === '\uE000') { red = true; }
-    else if (ch === '\uE001') { red = false; }
-    else { chars.push({ch: ch, red: red, str: $.NSString.stringWithString(ch)}); }
+    if (ch === '\uE000') { tag = 'zh'; }
+    else if (ch === '\uE002') { tag = 'ko'; }
+    else if (ch === '\uE001' || ch === '\uE003') { tag = ''; }
+    else { chars.push({ch: ch, tag: tag, red: tag !== '', str: $.NSString.stringWithString(ch)}); }
   });
 })();
 function widthOf(s, attrs) { return $.NSString.stringWithString(s).sizeWithAttributes(attrs).width; }
@@ -740,6 +789,8 @@ const subFont = $.NSFont.boldSystemFontOfSize(size);
 const d2 = $({'NSFont': subFont, 'NSColor': subCol});
 const dGold = $({'NSFont': subFont, 'NSColor': $.NSColor.colorWithCalibratedRedGreenBlueAlpha(1.0, 0.80, 0.25, 1.0)});
 const dRed = $({'NSFont': subFont, 'NSColor': $.NSColor.colorWithCalibratedRedGreenBlueAlpha(1.0, 0.19, 0.19, 1.0)});
+const dKoEdge = $({'NSFont': subFont, 'NSColor': $.NSColor.colorWithCalibratedRedGreenBlueAlpha(1.0, 0.27, 0.38, 1.0)});
+const dKoBlue = $({'NSFont': subFont, 'NSColor': $.NSColor.colorWithCalibratedRedGreenBlueAlpha(0.22, 0.60, 1.0, 1.0)});
 const mFont = $.NSFont.systemFontOfSize(13);
 const mCol = $.NSColor.colorWithCalibratedRedGreenBlueAlpha(0.58, 0.64, 0.72, 1.0);
 const dM = $({'NSFont': mFont, 'NSColor': mCol});
@@ -778,8 +829,10 @@ counts.forEach((cnt, stepIdx) => {
       if (i >= n) break;
       const c = chars[i];
       if (c.red) {
-        GOLD_OFFSETS.forEach((o) => { c.str.drawAtPointWithAttributes($.NSMakePoint(x + STROKE + o[0], y + o[1]), dGold); });
-        c.str.drawAtPointWithAttributes($.NSMakePoint(x + STROKE, y), dRed);
+        const edgeAttr = (c.tag === 'ko') ? dKoEdge : dGold;
+        const fillAttr = (c.tag === 'ko') ? dKoBlue : dRed;
+        GOLD_OFFSETS.forEach((o) => { c.str.drawAtPointWithAttributes($.NSMakePoint(x + STROKE + o[0], y + o[1]), edgeAttr); });
+        c.str.drawAtPointWithAttributes($.NSMakePoint(x + STROKE, y), fillAttr);
       } else {
         c.str.drawAtPointWithAttributes($.NSMakePoint(x, y), d2);
       }

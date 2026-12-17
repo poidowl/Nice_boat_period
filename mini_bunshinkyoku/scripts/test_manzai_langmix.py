@@ -138,7 +138,13 @@ class SubtitleRedGoldTest(unittest.TestCase):
     def test_jxa_markers_wrap_only_the_chinese_runs(self):
         self.assertEqual(R.mark_zh("ワシ这个ええ顶上"),
                          f"ワシ{R.ZH_MARK_ON}这个{R.ZH_MARK_OFF}ええ{R.ZH_MARK_ON}顶{R.ZH_MARK_OFF}上")
+        self.assertEqual(R.mark_zh("ワシ사랑やで"),
+                         f"ワシ{R.KO_MARK_ON}사랑{R.KO_MARK_OFF}やで")
         self.assertEqual(R.mark_zh("ふつうの日本語"), "ふつうの日本語")  # 印なし → 今までと同じ描き方
+        self.assertEqual(guard.leak_lang("ワシ사랑やで"), "ko")
+        self.assertEqual(guard.leak_lang("ワシㅋㅋやで"), "ko")
+        self.assertEqual(guard.leak_lang("ワシ这个ええやろ"), "zh")
+        self.assertEqual(guard.leak_lang("ふつうの日本語"), "")
 
 
 class ShowLangMixTest(unittest.TestCase):
@@ -190,6 +196,7 @@ class ShowLangMixTest(unittest.TestCase):
         zh = next(o for o in llm if o["text"].startswith(ZH_LINE))
         self.assertAlmostEqual(zh["zh_start"], 7 / len(ZH_LINE), places=3)
         self.assertAlmostEqual(zh["zh_end"], 9 / len(ZH_LINE), places=3)
+        self.assertEqual(zh["leak_lang"], "zh")
         for o in llm:
             if not o["text"].startswith(ZH_LINE):
                 self.assertNotIn("zh_start", o)  # 英字だけの行は銅鑼なし
@@ -201,6 +208,17 @@ class ShowLangMixTest(unittest.TestCase):
         self.assertTrue(all(e["machine"] == "Mac" for e in mix))
         self.assertFalse([e for e in log if e["ev"] == "reject"])
         self.assertFalse(list(work.glob("*.tmp")))
+
+    def test_hangul_line_emits_ko_leak_lang_for_korean_motif(self):
+        ko_line = "ワシの冷蔵庫は사랑やで"
+        show, work, air, log = self._run([ko_line])
+        llm = [o for o in air.seen if o["kind"] == "llm"]
+        ko = next(o for o in llm if o["text"].startswith(ko_line))
+        self.assertAlmostEqual(ko["zh_start"], 7 / len(ko_line), places=3)
+        self.assertEqual(ko["leak_lang"], "ko")
+        stats = json.loads((work / L.LANG_STATS_NAME).read_text(encoding="utf-8"))
+        self.assertEqual(stats["machines"]["Mac"]["ko"], 1)
+        self.assertEqual(stats["machines"]["Mac"]["zh"], 0)
 
     def test_standin_lines_count_for_the_machine_that_wrote_them(self):
         robo = T.MockLlama([], T.DECISION, 28.0)
@@ -240,15 +258,17 @@ class ShowLangMixTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             sp = L.Spool(Path(d))
             seq = sp.write(1, "Mac", ZH_LINE, "llm", "x", "t", "maru3",
-                           {"zh_start": 0.4, "zh_end": 1.7, "zh_text": "这个", "voice_rate": 1.0})
+                           {"zh_start": 0.4, "zh_end": 1.7, "zh_text": "这个", "leak_lang": "ko", "voice_rate": 1.0})
             obj = json.loads((sp.dir / f"{seq:016d}.json").read_text(encoding="utf-8"))
             self.assertEqual(obj["zh_start"], 0.4)
             self.assertEqual(obj["zh_end"], 1.0)
+            self.assertEqual(obj["leak_lang"], "ko")
             self.assertNotIn("zh_text", obj)
-            seq = sp.write(1, "Mac", ZH_LINE, "llm", "x", "t", "maru3", {"zh_start": "0.4", "zh_end": True})
+            seq = sp.write(1, "Mac", ZH_LINE, "llm", "x", "t", "maru3", {"zh_start": "0.4", "zh_end": True, "leak_lang": "fr"})
             obj = json.loads((sp.dir / f"{seq:016d}.json").read_text(encoding="utf-8"))
             self.assertNotIn("zh_start", obj)
             self.assertNotIn("zh_end", obj)
+            self.assertNotIn("leak_lang", obj)
 
 
 if __name__ == "__main__":
