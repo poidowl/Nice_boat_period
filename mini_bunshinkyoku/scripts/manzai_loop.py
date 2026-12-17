@@ -1240,6 +1240,23 @@ def resolve_decision(d_robo: dict | None, d_maru3: dict | None, meas: dict) -> d
 # ---------------------------------------------------------------------------- orchestrator
 
 
+_MAIN_SHOW_CHAOS_HINTS = (
+    "Studio Chaos Cue (optional quick aside): Behind your glass wall, the main broadcast has already moved on to a breaking NEWS show (red ticker scrolling!) while you two refuse to leave your 'ZENZA / OPEN' opening-act spot — toss in a sharp aside like '後ろもうニュース始まっとるがな!' if it fits naturally.",
+    "Studio Chaos Cue (optional quick aside): Behind your glass wall, Studio B is literally airing a live COOKING show with a steaming pot and chef hat while you two are still doing your opening act — casually roast it like '後ろのスタジオもう料理番組になっとるがな!' if it fits naturally.",
+    "Studio Chaos Cue (optional quick aside): Behind your glass wall, a flashy QUIZ show is buzzing away while you two haven't wrapped up your 'ZENZA' warm-up — riff off it like '後ろで早押しクイズしとるのに、俺らまだ前座ぞ!' if it fits naturally.",
+    "Studio Chaos Cue (optional quick aside): Behind your glass wall, a live SUMO match is underway in the dohyo while you two refuse to step off stage — drop a quick callout like '後ろで相撲やっとるやん! こっちまだ前座やぞ!' if it fits naturally.",
+    "Studio Chaos Cue (optional quick aside): Behind your glass wall, the WEATHER forecast is already rolling and an impatient stagehand is waving a 'MAKI!' / 'WRAP!' cue card from the wing — play off it like 'まだ前座ぞ、巻きカンペ出とるで!' if it fits naturally.",
+)
+
+
+def _background_chaos_hint(round_num: int, turn_idx: int) -> str:
+    """Return an occasional Studio B chaos callout cue for the endless ZENZA opening act."""
+    if turn_idx < 1 or ((turn_idx + max(1, round_num)) % 4) != 2:
+        return ""
+    idx = (max(1, round_num) * 2 + turn_idx) % len(_MAIN_SHOW_CHAOS_HINTS)
+    return _MAIN_SHOW_CHAOS_HINTS[idx]
+
+
 class Show:
     def __init__(self, args, brains: dict[str, Brain] | None = None, spool: Spool | None = None):
         self.a = args
@@ -2443,6 +2460,15 @@ class Show:
                         "Live Studio House Band Cue: The Dorifu 'Bon-Mawari' revolving-stage whistle just blew "
                         "('PEEP-PEEP! Next Act!') — hustle into the next gag like the set is spinning under your feet!\n"
                     )
+            else:
+                studio_sign_off = (Path(self.work) / "studio_sign.off").exists() if getattr(self, "work", None) else False
+                if not studio_sign_off:
+                    chaos_hint = _background_chaos_hint(
+                        max(1, self.round),
+                        getattr(self, "_active_turn_idx", -99),
+                    )
+                    if chaos_hint:
+                        about += chaos_hint + "\n"
         user = (
             (extra + "\n\n" if extra else "")
             + ident + "\n"
