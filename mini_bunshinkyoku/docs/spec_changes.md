@@ -385,6 +385,10 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - files: mini_bunshinkyoku/scripts/dashboard_selfcheck.py
 - off: dashboard_selfcheck.off
 
+## 8fb4b84 2026-12-17 18:47 JST - factcheck v2: numeric claim = structural quantity expression (bare Arabic number, number+unit, multi-kanji numeral, standalone ゼロ); kanji numerals inside words/counters (一回, 唯一本物), ゼロ inside katakana compounds (ゼロライン), identifier digits (canvas2d, 2D, M1) and hex colours are not claims; mc_brain mirrors it. Off: ~/nukumi_autofix/factcheck_v2.off (old detection)
+- files: mini_bunshinkyoku/scripts/mc_brain.py, mini_bunshinkyoku/src/factcheck.rs
+- off: factcheck_v2.off
+
 ## Off switches referenced in code
 
 - air_watch.off: live dir absent; in mini_bunshinkyoku/scripts/air_watch.py
@@ -404,6 +408,7 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - duo_aizuchi.off: live dir absent; in mini_bunshinkyoku/src/main.rs
 - duo_fs01.off: live dir absent; in mini_bunshinkyoku/src/kuda/solo.rs
 - duo_overlap.off: live dir absent; in mini_bunshinkyoku/src/main.rs
+- factcheck_v2.off: live dir absent; in mini_bunshinkyoku/scripts/mc_brain.py, mini_bunshinkyoku/src/factcheck.rs
 - hayakuchi_eq.off: live dir absent; in mini_bunshinkyoku/src/kuda/solo.rs
 - house_band.off: live dir absent; in mini_bunshinkyoku/scripts/manzai_loop.py, mini_bunshinkyoku/scripts/test_manzai_mastery.py, mini_bunshinkyoku/src/house_band.rs, mini_bunshinkyoku/src/manzai.rs
 - kikaku.off: live dir present (OFF now); in mini_bunshinkyoku/scripts/manzai_selfportrait.py, mini_bunshinkyoku/scripts/test_livecoding.py
