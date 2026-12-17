@@ -145,6 +145,15 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - files: mini_bunshinkyoku/scripts/manzai_loop.py, mini_bunshinkyoku/scripts/manzai_mastery.py, mini_bunshinkyoku/scripts/manzai_repo_dig.py, mini_bunshinkyoku/scripts/test_manzai_repo_dig.py
 - off: manzai_debayashi.off
 
+## 5fee7e4 2026-12-17 11:05 JST - feat(mc): ぬくみに AKINA AIM を導入 / anticipate vowel gestures on the KOE1 clock
+  Port AKINA 0.3 zero-shift AIM and v12 nucleus steering to the host's own 28-band score. Keep LINE DANCE playback, pitch and mask timing. KOE_MC_AKINA=0 restores the previous host. Test pause boundaries and report the active route.
+- files: mini_bunshinkyoku/src/kuda/summit.rs, mini_bunshinkyoku/src/main.rs
+- off: none named
+
+## 74d0923 2026-12-17 11:05 JST - feat(manzai): Vol.20 fumble rescue STAGE.pulse sync, cyber cricket freeze -> ninkyo harisen slap & 4-flavor accident mitate
+- files: mini_bunshinkyoku/scripts/manzai_coop.py, mini_bunshinkyoku/scripts/manzai_loop.py, mini_bunshinkyoku/scripts/manzai_mastery.py, mini_bunshinkyoku/scripts/manzai_repo_dig.py, mini_bunshinkyoku/scripts/test_manzai_repo_dig.py
+- off: none named
+
 ## Off switches referenced in code
 
 - air_watch.off: live dir absent; in mini_bunshinkyoku/scripts/air_watch.py
