@@ -4174,7 +4174,7 @@ fn manzai_solo_preserves_masks_and_other_speakers() {
     assert_eq!(host.samples, reference.pcm);
     assert_eq!(*host.mouth, reference.mouth);
     let mask = go("司会", AirState::Beep, &["ぷりん"], true);
-    assert_eq!(mask.voice_track.body, "Solo02 / Summit Mirai");
+    assert_eq!(mask.voice_track.body, expected_mc_route());
     let (a, b) = mask.voice_track.windows[0];
     assert_eq!(&mask.samples[a..b], mini_bunshinkyoku::kuda::synth::soft_pi());
     let mac = go("Mac", AirState::Live, &[], true);
@@ -4542,7 +4542,7 @@ fn summit_mc_caller_accepts_loanwords_and_extended_holds() {
     };
     for raw in ["ウォーター", "うぉーたー", "ウェブ", "うぇぶ", "ウィンドウズ", "ねぇぇ", "ティ", "シェ"] {
         let utterance = go(raw);
-        assert_eq!(utterance.voice_track.body, "Solo02 / Summit Mirai");
+        assert_eq!(utterance.voice_track.body, expected_mc_route());
         assert_eq!(utterance.samples.len() % 240, 0);
         assert!(!utterance.mouth.is_empty());
     }
@@ -4552,6 +4552,18 @@ fn summit_mc_caller_accepts_loanwords_and_extended_holds() {
     assert_eq!(long.samples, explicit.samples);
     assert_eq!(*long.mouth, *explicit.mouth);
     std::fs::remove_dir_all(work).unwrap();
+}
+
+#[cfg(test)]
+fn expected_mc_route() -> &'static str {
+    let off = |name: &str| std::env::var(name).as_deref() == Ok("0");
+    if off("KOE_MC_LINE_DANCE") {
+        "Solo02 / Summit Mirai"
+    } else if off("KOE_MC_NUKUMI") || off("KOE_MC_AKINA") {
+        "KOE1 / LINE DANCE"
+    } else {
+        "AKINA AIM / KOE1 / LINE DANCE"
+    }
 }
 
 #[cfg(test)]
@@ -4566,7 +4578,7 @@ fn summit_mc_live_commentary_retains_its_voice() {
     ] {
         let voice = solo::summit_voice(line, &[])
             .unwrap_or_else(|| panic!("live MC fell off Summit: {line}"));
-        assert_eq!(voice.voice_route, "Solo02 / Summit Mirai");
+        assert_eq!(voice.voice_route, expected_mc_route());
         assert_eq!(voice.pcm.len() % 240, 0);
     }
     let a = solo::summit_voice("ねぇ、そぉやで…", &[]).unwrap();

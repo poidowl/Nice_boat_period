@@ -893,12 +893,15 @@ pub(super) fn timed(reading: &str, targets: &[&str]) -> Result<TimedUtterance, S
     let rows = resolve(&sc, n, register(&text)).ok_or("Summit returned no voice score")?;
     // Keep the original station score for masking and lip sync.
     let live = std::env::var("KOE_MC_LINE_DANCE").as_deref() != Ok("0");
+    let use_akina = live && std::env::var("KOE_MC_NUKUMI").as_deref() != Ok("0")
+        && std::env::var("KOE_MC_AKINA").as_deref() != Ok("0");
     let y = if live {
         let mut frames = rows;
         if std::env::var("KOE_MC_NUKUMI").as_deref() == Ok("0") {
             line_dance::voice(&mut frames, &sc);
         } else {
             line_dance::nukumi(&mut frames, &sc, register(&text));
+            if use_akina { line_dance::akina(&mut frames, &sc); }
         }
         line_dance::render(&frames)
     } else {
@@ -912,7 +915,7 @@ pub(super) fn timed(reading: &str, targets: &[&str]) -> Result<TimedUtterance, S
     Ok(TimedUtterance {
         sr: 24000,
         pcm: y.into_iter().map(|x| (x * 32767.).round() as i16).collect(),
-        voice_route: if live { "KOE1 / LINE DANCE" } else { "Solo02 / Summit Mirai" },
+        voice_route: if use_akina { "AKINA AIM / KOE1 / LINE DANCE" } else if live { "KOE1 / LINE DANCE" } else { "Solo02 / Summit Mirai" },
         beep_ranges,
         mora_starts_ms: sc.timing.iter().map(|m| m.start as u32 * 10).collect(),
         mouth: mouth_spans(&events, 0),
@@ -1258,8 +1261,73 @@ mod line_dance {
         }
         out
     }
-    // Nukumi: carry one expression across a breath. The old per-line median
-    // reset erased the difference between announcing, chatting and reacting.
+    // AKINA 0.3 AIM (shift 0) + 0.12 shape.clarify, adapted to KOE1.
+    // Use this utterance's own vowel nuclei. No external atlas or PCM.
+    // Leave the pitch, closure, breath, mask and animation clocks alone.
+    pub(super) fn akina(rows: &mut [Frame], sc: &super::Score) {
+        use super::{q, C, MoraKind};
+        type Shape = [f64; 28];
+        fn norm(v: &Shape) -> f64 {
+            v.iter().map(|x| x*x).sum::<f64>().sqrt()
+        }
+        fn nucleus(rows: &[Frame]) -> Option<Shape> {
+            let mut shape = [0.; 28];
+            for r in rows.iter().filter(|r| hz(r) > 60.) {
+                for (j, x) in shape.iter_mut().enumerate() {
+                    *x += amp(val(r[4+j])).powi(2);
+                }
+            }
+            let v = shape.map(f64::sqrt);
+            let a = norm(&v);
+            (a > 1e-5).then(|| v.map(|x| x/a))
+        }
+        fn steer(row: &mut Frame, target: &Shape, w: f64) {
+            if hz(row) <= 60. { return; }
+            let x: Shape = from_fn(|j| amp(val(row[4+j])));
+            let a = norm(&x);
+            if a <= 1e-5 { return; }
+            let y: Shape = from_fn(|j| {
+                if x[j] == 0. { 0. } else { mix(x[j], target[j]*a, w) }
+            });
+            let scale = a / norm(&y).max(1e-12);
+            for j in 0..28 {
+                if y[j] > 0. { row[4+j] = q(20. * (y[j]*scale).log10()); }
+            }
+        }
+        let tick = |s: f64| ((100.*s).round() as usize).min(rows.len());
+        let spans: Vec<_> = sc.events.iter().map(|e| {
+            let (lo, hi) = (tick(e.c_end), tick(e.e));
+            let mid = (lo + hi)/2;
+            if e.kind != MoraKind::Cv || e.devoiced || hi < lo+4 { return None; }
+            nucleus(&rows[mid-1..mid+2]).map(|v| (lo, mid, hi, v))
+        }).collect();
+        for (i, span) in spans.iter().enumerate() {
+            let Some(&(lo, mid, hi, ref v)) = span.as_ref() else { continue };
+            let width = 3.min(mid-lo).min(hi-mid);
+            for j in mid-width..mid+width {
+                let t = (j as f64 + 0.5 - mid as f64)/width as f64;
+                steer(&mut rows[j], v, 0.18 * (0.5 + 0.5*(PI*t).cos()));
+            }
+            let Some(Some((_, _, _, dest))) = spans.get(i+1) else { continue };
+            let e = &sc.events[i];
+            let next = &sc.events[i+1];
+            // A rest, inhale, moraic closure or nasal breaks the gesture.
+            if e.is_phrase_end || next.is_phrase_start || (e.e-next.a).abs() > 0.001
+                || next.v == e.v { continue; }
+            let (lead, strength) = match next.c {
+                C::None | C::W | C::Y => (5, 0.72),
+                C::M | C::N | C::R => (4, 0.48),
+                _ => (3, 0.28),
+            };
+            let n = lead.min(hi-mid);
+            for k in 0..n {
+                let t = (k+1) as f64/n as f64;
+                steer(&mut rows[hi-n+k], dest, strength*t*t*(3.-2.*t));
+            }
+        }
+    }
+
+    // Nukumi carries one expression across a breath.
     pub(super) fn nukumi(rows: &mut [Frame], sc: &super::Score, zone: usize) {
         use super::{bell, energy, median, q, set};
         let mid = median(rows.iter().map(hz).filter(|&f| f > 60.).collect());
@@ -1998,6 +2066,28 @@ fn host_holds_show_the_scored_vowel() {
         for &start in &t.mora_starts_ms[1..] {
             let span = t.mouth.iter().find(|s| s.start_ms <= start && start < s.end_ms).unwrap();
             assert_eq!(span.shape, expected, "{reading} at {start} ms");
+        }
+    }
+}
+
+#[test]
+fn akina_aim_stops_at_rests_and_preserves_carrier() {
+    for (reading, linked) in [("あい", true), ("あ、い", false), ("あっい", false)] {
+        let sc = score(reading, 1.).unwrap();
+        let split = (sc.events[0].e * 100.).round() as usize;
+        let mut rows = vec![[0;52]; sc.f0_fr.len()];
+        for (i, r) in rows.iter_mut().enumerate() {
+            set(r, 300.);
+            r[4..32].fill(85);
+            r[if i < split { 10 } else { 16 }] = 160;
+        }
+        let before = rows.clone();
+        line_dance::akina(&mut rows, &sc);
+        assert_eq!(rows[..split] != before[..split], linked);
+        assert_eq!(rows[split..], before[split..]);
+        for (a,b) in rows.iter().zip(before.iter()) {
+            assert_eq!(a[..4], b[..4]);
+            assert_eq!(a[32..], b[32..]);
         }
     }
 }
