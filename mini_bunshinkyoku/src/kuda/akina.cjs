@@ -425,6 +425,7 @@ function emit(curve, centres2, {
   const prevFreqBank = new Float64Array(20);
   let prevPicked = new Set();
   const prevRes = new Float64Array(12);
+  let prevAtoms = [];
   let uniform = stream(seed);
   let inPhrase = false;
   const spectrum = bank(centres2);
@@ -435,11 +436,21 @@ function emit(curve, centres2, {
       const tailRes = Array(12).fill(0);
       let anyTail = false;
       for (let b = 0; b < 12; b++) {
-        prevRes[b] *= 0.48;
+        prevRes[b] *= 0.64;
         if (prevRes[b] > 1e-4) { tailRes[b] = prevRes[b]; anyTail = true; }
         else prevRes[b] = 0;
       }
-      rows.push({ atoms: [], resLevels: tailRes });
+      const tailAtoms = [];
+      for (const a of prevAtoms) {
+        const nm = a.mag * 0.42;
+        if (nm > 3e-4) {
+          const ph = (a.phaseRad + tau * 0.01 * a.freqHz) % tau;
+          tailAtoms.push({ h: a.h, freqHz: a.freqHz, mag: nm, phaseRad: ph });
+          anyTail = true;
+        }
+      }
+      prevAtoms = tailAtoms;
+      rows.push({ atoms: tailAtoms, resLevels: tailRes });
       previous = 0;
       prevFreqBank.fill(0);
       prevPicked.clear();
@@ -484,7 +495,7 @@ function emit(curve, centres2, {
         if (power > 1e-10) {
           const mag = Math.sqrt(2*power)*scale*budget;
           // Gentle natural glottal phase dispersion (no harsh metallic buzz)
-          const disp = -0.095 * (h - 1) * Math.min(h, 6) + 0.18 * Math.sin(h * 1.618);
+          const disp = (h <= 3 ? -0.08 * (h - 1) : 0.29 * (h - 3) * (h - 3) + 1.12 * Math.sin(h * 2.399963));
           atoms.push({h, freqHz: packFs01Freq(h * hz) * 0.25, mag, phaseRad: (phaseBank[h] + disp) % tau});
         }
       }
@@ -567,6 +578,7 @@ function emit(curve, centres2, {
       prevRes[bi] = target;
       return target;
     });
+    prevAtoms = atoms.map(a => ({ h: a.h, freqHz: a.freqHz, mag: a.mag, phaseRad: a.phaseRad }));
     rows.push({ atoms, resLevels });
   }
   return buildFs01Bytes(rows);
@@ -2051,7 +2063,7 @@ function compile(src2, atlas, params = {}) {
 
 // ../AKINA/v12/AKINA12/engine/settings.json
 var settings_default = {
-  focus: 0.16,
+  focus: 0.0,
   spread: 3,
   scale: 1.13,
   soft: 0.08,
@@ -2455,8 +2467,16 @@ var voice = {
   frictionLevel: 0.10
 };
 var centres = Array.from({ length: 52 }, (_, i) => 950 * Math.expm1(i * Math.log1p(12e3 / 950) / 51));
-function shape(peaks, level2) {
-  const row = centres.map((f) => peaks.reduce((sum2, [hz, width, height]) => sum2 + height * Math.exp(-0.5 * ((f - hz) / width) ** 2), 0));
+function shape(peaks, level2, bridgeGain = 0) {
+  const row = centres.map((f) => {
+    // Natural continuous pharyngeal-oral vocal-tract bridge (fills midHollow without sub-400Hz boom)
+    let s = bridgeGain > 0 ? bridgeGain / (1 + Math.pow((f - 1420) / 720, 2)) + 0.35 * bridgeGain / (1 + Math.pow(f / 900, 2)) : 0;
+    for (const [hz, width, height] of peaks) {
+      const x = (f - hz) / width;
+      s += height / (1 + 0.78 * x * x);
+    }
+    return s;
+  });
   const scale = 0.055 * level2 / (Math.hypot(...row) || 1);
   return row.map((v) => v * scale);
 }
@@ -2500,14 +2520,14 @@ function grammar(src2, phones2, profile, params, style = articulation) {
       const share = voicedHere ? profile.periodicShare*(.40+.20*voiced(t-2)+.20*voiced(t+2)+.10*voiced(t-4)+.10*voiced(t+4)) : 0;
       phonation[curve.length] = {hz,share,clear: time >= m.b && !p.bands.some(([a,b])=> time>=a-.015 && time<=b+.015)};
       const air = (profile.airShare[v] || 0)*(1-.30*share);
-      const h1Body = voicedHere ? [[hz, 85, 1.48 * share]] : [];
+      const h1Body = voicedHere ? [[hz, 85, 1.32 * share]] : [];
       const oral = shape([
         ...h1Body,
-        [p.F1[t], profile.widths[0] * 1.15, profile.levels[0] * p.G1[t] * 0.86],
-        [p.F2[t], profile.widths[1] * 1.12, profile.levels[1] * 0.96],
-        [p.F3[t], profile.widths[2] * 1.08, profile.levels[2] * 0.44],
+        [p.F1[t], profile.widths[0] * 1.12, profile.levels[0] * p.G1[t] * 0.86],
+        [p.F2[t], profile.widths[1] * 1.18, profile.levels[1] * 1.04],
+        [p.F3[t], profile.widths[2] * 1.12, profile.levels[2] * 0.43],
         ...profile.air.map(([f, w, x]) => [f, w, x * air * profile.airLevel])
-      ], (profile.loudness[v] || 0) * 10 ** (p.loud[t] / 20));
+      ], (profile.loudness[v] || 0) * 10 ** (p.loud[t] / 20), voicedHere ? 0.16 * share : 0);
       for (const [a, b, hz, gain2] of p.bands) {
         const distance = Math.max(a - time, time - b, 0);
         if (distance > 0.015) continue;
@@ -2560,5 +2580,20 @@ for (const x of y) {
 }
 (0, import_strict3.default)(Number.isFinite(sum) && peak > 1e-5);
 var gain = Math.min(0.82 / peak, 0.063 / Math.sqrt(sum / y.length));
-for (let i = 0; i < y.length; i++) out.writeInt16LE(Math.round(y[i] * gain * 32767), 4 + 4 * marks.length + 2 * i);
+// Split-band (>900 Hz) flat-magnitude 2-stage Schroeder All-Pass diffuser (2.27 ms & 3.60 ms @ 48 kHz)
+var lpState = 0, lpAlpha = 0.112; // ~900 Hz 1-pole crossover @ 48 kHz
+var ap1D = 109, ap1G = 0.28, ap1X = new Float64Array(ap1D), ap1Y = new Float64Array(ap1D), ap1I = 0;
+var ap2D = 173, ap2G = 0.22, ap2X = new Float64Array(ap2D), ap2Y = new Float64Array(ap2D), ap2I = 0;
+for (let i = 0; i < y.length; i++) {
+  const x0 = y[i];
+  lpState += lpAlpha * (x0 - lpState);
+  const hi = x0 - lpState;
+  const h1 = -ap1G * hi + ap1X[ap1I] + ap1G * ap1Y[ap1I];
+  ap1X[ap1I] = hi; ap1Y[ap1I] = h1; if (++ap1I === ap1D) ap1I = 0;
+  const h2 = -ap2G * h1 + ap2X[ap2I] + ap2G * ap2Y[ap2I];
+  ap2X[ap2I] = h1; ap2Y[ap2I] = h2; if (++ap2I === ap2D) ap2I = 0;
+  const s = (lpState + h2) * gain;
+  const cl = s > 0.98 ? 0.98 : s < -0.98 ? -0.98 : s;
+  out.writeInt16LE(Math.round(cl * 32767), 4 + 4 * marks.length + 2 * i);
+}
 process.stdout.write(out);
