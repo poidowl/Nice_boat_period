@@ -350,6 +350,14 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - files: mini_bunshinkyoku/src/stage.rs
 - off: none named
 
+## bda745c 2026-12-17 16:20 JST - feat(akina): infuse demon_resolver ERB pole-zero vocal tract + clean 24-atom studio harmonics (R5b) (#159)
+  * fix(akina): dissolve synthetic transmission-path comb and phase-lock buzz (R3)
+  * fix(akina): remove all-pass ring, kill 200-2000Hz voiced STFT noise, extend studio harmonics to 7.8kHz (R4c)
+  * fix(akina): tuck 4-7kHz studio top-end into natural pocket (R4d)
+  * feat(akina): infuse demon_resolver ERB pole-zero vocal tract + -6.4 dB/oct glottal slope + living wisp (R5b)
+- files: mini_bunshinkyoku/src/kuda/akina.cjs
+- off: none named
+
 ## Off switches referenced in code
 
 - air_watch.off: live dir absent; in mini_bunshinkyoku/scripts/air_watch.py
