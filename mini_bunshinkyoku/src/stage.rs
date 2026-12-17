@@ -1123,6 +1123,7 @@ impl StageWorld {
             }
             if dry_ice_on {
                 draw_showbiz_hero_spotlight(buf, stage_cx, band_x0, band_x1, frame_idx);
+                draw_showbiz_laser_beams(buf, band_x0, band_x1, frame_idx);
             }
             draw_showbiz_curtain_valance(buf, band_x0, band_x1, frame_idx);
             draw_studio_audience_gallery(buf, band_x0, band_x1, 468, sign_state, frame_idx);
@@ -3609,6 +3610,33 @@ fn draw_studio_audience_gallery(
             fill_rect(buf, sx + 10, head_y + 2, 3, 3, [245, 188, 28], 225);
             fill_rect(buf, sx - 13, head_y + 3, 2, 2, [244, 68, 92], 215);
         }
+        // Showa Kayo concert handheld penlights swaying left & right in unison!
+        if sign.has_dry_ice_smoke() || sign == StudioSignState::Showtime {
+            const PENLIGHT_COLORS: [[u8; 3]; 4] = [
+                [216, 62, 134], // rose magenta
+                [214, 178, 36], // warm gold
+                [56, 206, 136], // emerald mint
+                [78, 152, 232], // ice cobalt
+            ];
+            let pc = PENLIGHT_COLORS[(i as usize) % PENLIGHT_COLORS.len()];
+            let sway = (((frame_idx as f32) * 0.24 + (i as f32) * 0.26).sin() * 9.0) as i32;
+            let hand_x = (sx + 9).clamp(band_x0 + 4, band_x1 - 4);
+            let hand_y = head_y + 6;
+            let tip_x = (hand_x + sway).clamp(band_x0 + 4, band_x1 - 4);
+            let tip_y = (hand_y - 18).max(400);
+            // Tiny dark grip handle
+            fill_rect(buf, hand_x - 1, hand_y - 2, 3, 5, [34, 38, 52], 235);
+            // Glowing swaying wand shaft (6 interpolated segments)
+            for s in 1..=6i32 {
+                let wx = hand_x + ((tip_x - hand_x) * s) / 6;
+                let wy = hand_y + ((tip_y - hand_y) * s) / 6;
+                fill_rect(buf, wx - 1, wy - 1, 3, 3, pc, 95);
+                fill_rect(buf, wx, wy, 2, 2, pc, 235);
+            }
+            // Luminous penlight tip halo + crisp core
+            fill_circle(buf, tip_x, tip_y, 4, pc, 68);
+            fill_circle(buf, tip_x, tip_y, 2, pc, 245);
+        }
     }
 }
 
@@ -3724,6 +3752,55 @@ fn draw_showbiz_hero_spotlight(
         [210, 224, 244],
         42,
     );
+}
+
+/// Thin sweeping Showa TV music-show laser beams fanning down from the left & right truss rigs.
+/// All channels remain strictly disjoint from `skin`, `cyan`, and `fur` test thresholds and
+/// clamped inside `[band_x0 + 2, band_x1 - 2)` above the studio desk rim (`y < 466`).
+fn draw_showbiz_laser_beams(buf: &mut [u8], band_x0: i32, band_x1: i32, frame_idx: u64) {
+    const LASER_COLORS: [[u8; 3]; 3] = [
+        [48, 214, 138], // neon emerald
+        [216, 56, 148], // razor magenta
+        [82, 148, 238], // sapphire ice
+    ];
+    let x_min = band_x0 + 2;
+    let x_max = band_x1 - 2;
+    let span = (x_max - x_min).max(64);
+    let lx0 = x_min + 26;
+    let rx0 = x_max - 26;
+    let y0 = 32;
+    let t = frame_idx as f32;
+    for k in 0..3i32 {
+        let c = LASER_COLORS[k as usize];
+        let sweep = ((t * (0.055 + k as f32 * 0.017) + k as f32 * 1.4).sin() * 52.0) as i32;
+        let left_tx = (x_min + span / 3 + k * (span / 6) + sweep).clamp(x_min + 6, x_max - 6);
+        let right_tx = (x_max - span / 3 - k * (span / 6) - sweep).clamp(x_min + 6, x_max - 6);
+        draw_thin_laser(buf, lx0, y0, left_tx, 448, x_min, x_max, 466, c);
+        draw_thin_laser(buf, rx0, y0, right_tx, 448, x_min, x_max, 466, c);
+    }
+}
+
+fn draw_thin_laser(
+    buf: &mut [u8],
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    x_min: i32,
+    x_max: i32,
+    y_max: i32,
+    c: [u8; 3],
+) {
+    let steps = (y1 - y0).abs().max((x1 - x0).abs()).max(1);
+    for s in (0..=steps).step_by(2) {
+        let x = x0 + ((x1 - x0) * s) / steps;
+        let y = y0 + ((y1 - y0) * s) / steps;
+        if x >= x_min + 1 && x + 1 < x_max && y >= 0 && y < y_max {
+            // Soft outer halo + razor-thin 1px laser core
+            fill_rect(buf, x - 1, y, 3, 2, c, 36);
+            fill_rect(buf, x, y, 1, 2, c, 175);
+        }
+    }
 }
 
 /// Billowing Showa TV music-show dry-ice CO2 white smoke rolling across the stage floor.
@@ -6991,6 +7068,16 @@ mod layout_p1206_tests {
             }
         }
         assert!(floor_diff > 100, "dry-ice floor smoke and spotlight pool must visibly illuminate the stage floor");
+        let mut laser_diff = 0usize;
+        for y in 60..140usize {
+            for x in (CROP_CENTRE_X - CROP_HALF_W + 4) as usize..(CROP_CENTRE_X + CROP_HALF_W - 4) as usize {
+                let idx = (y * WIDTH + x) * 4;
+                if buf_on[idx..idx + 3] != buf_off[idx..idx + 3] {
+                    laser_diff += 1;
+                }
+            }
+        }
+        assert!(laser_diff > 60, "sweeping concert laser beams must visibly illuminate the upper stage rig");
         assert_ne!(buf_on, buf_off, "split-flap studio cue sign, Kusudama, dry-ice smoke & scoreboard must visibly light the set and turn off cleanly");
     }
 }
