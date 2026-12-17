@@ -855,9 +855,63 @@ fn resolve(sc: &Score, n: usize, zone: usize) -> Option<Vec<Frame>> {
 
 use crate::kuda::{mouth_spans, text, MoraEvent, TimedUtterance};
 
+// AKINA 0.12 compiler + synthetic whisper atlas + Sparkless, embedded in
+// the binary so an atomic station update cannot pair mismatched versions.
+fn whisper(text: &str, events: &mut [MoraEvent]) -> Option<TimedUtterance> {
+    use std::process::{Command, Stdio};
+    use std::io::Write;
+    let mut child = ["node", "/opt/homebrew/bin/node", "/usr/local/bin/node", "/usr/bin/node"]
+        .iter().find_map(|exe| Command::new(exe).arg("-").arg(text)
+            .env_remove("NODE_OPTIONS").stdin(Stdio::piped()).stdout(Stdio::piped())
+            .stderr(Stdio::null()).spawn().ok())?;
+    let sent = child.stdin.take()?.write_all(include_bytes!("akina.cjs"));
+    let output = child.wait_with_output().ok()?;
+    if sent.is_err() || !output.status.success() { return None; }
+    let bytes = output.stdout;
+    let word = |i: usize| -> Option<usize> {
+        Some(u32::from_le_bytes(bytes.get(i..i+4)?.try_into().ok()?) as usize)
+    };
+    if events.is_empty() || word(0)? != 2*events.len() { return None; }
+    let audio = bytes.get(4+8*events.len()..)?;
+    if audio.is_empty() || audio.len()%960 != 0 { return None; }
+    let ticks = audio.len()/960;
+    let mut centres = Vec::new();
+    let mut starts = Vec::new();
+    for i in 0..events.len() {
+        let (left, centre) = (word(4+i*8)?, word(8+i*8)?);
+        if left >= centre || centre >= ticks { return None; }
+        let start = if i > 0 && left == centres[i-1] {
+            left + ((centre-left)/3).min(5)
+        } else { left };
+        if i > 0 && start <= starts[i-1] { return None; }
+        starts.push(start);
+        centres.push(centre);
+    }
+    for (i,e) in events.iter_mut().enumerate() {
+        let end = starts.get(i+1).copied().unwrap_or(ticks).min(centres[i]+7);
+        if end <= starts[i] { return None; }
+        let fraction = ((e.c_end-e.a)/(e.e-e.a).max(0.01)).clamp(0.,1.);
+        e.a = starts[i] as f64*0.01;
+        e.e = end as f64*0.01;
+        e.c_end = e.a + fraction*(e.e-e.a);
+    }
+    let wide: Vec<_> = audio.chunks_exact(2)
+        .map(|b| i16::from_le_bytes([b[0],b[1]]) as f32/32768.).collect();
+    let pcm = fusion::decimate(&wide, ticks*240).into_iter()
+        .map(|x| (x*32767.).round() as i16).collect();
+    Some(TimedUtterance {
+        sr: 24000, pcm, voice_route: "AKINA / FS01 / Sparkless",
+        beep_ranges: vec![], mouth: mouth_spans(events, 0),
+        mora_starts_ms: starts.iter().map(|t| (t*10) as u32).collect(),
+    })
+}
+
 // Keep the host at normal speed. The same score drives audio, mask windows,
 // subtitles and mouth motion. Never guess mask offsets on a parse mismatch.
 pub(super) fn timed(reading: &str, targets: &[&str]) -> Result<TimedUtterance, String> {
+    timed_station(reading, targets, true)
+}
+fn timed_station(reading: &str, targets: &[&str], allow_whisper: bool) -> Result<TimedUtterance, String> {
     let cleaned = reading.replace(['/', '|'], "、").replace(['\'', '’', '#', '0'], "");
     let text = text::summit_mora_text(&cleaned);
     let sc = score(&text, 1.00)?;
@@ -886,6 +940,15 @@ pub(super) fn timed(reading: &str, targets: &[&str]) -> Result<TimedUtterance, S
             p_len: 0, next_place: None, n_place: None, devoiced: m.devoiced,
         }
     }).collect();
+    // Only unmasked MC. Never estimate censorship windows from vowel centres.
+    if allow_whisper && targets.is_empty() && std::env::var("KOE_MC_WHISPER").as_deref() != Ok("0")
+        && std::env::var("KOE_MC_AKINA").as_deref() != Ok("0") {
+        // Keep the old score intact if the compiler rejects a reading.
+        let mut original = events;
+        if let Some(voice) = whisper(&text, &mut original) { return Ok(voice); }
+        eprintln!("[MC] AKINA unavailable or reading unsupported, using Summit");
+        return timed_station(reading, targets, false);
+    }
     let masks: Vec<_> = targets.iter().map(|s| text::summit_mora_text(s)).collect();
     let targets = &masks.iter().map(String::as_str).collect::<Vec<_>>();
     let beep_ranges = crate::kuda::mask_ranges(&events.iter().collect::<Vec<_>>(), targets)?;
