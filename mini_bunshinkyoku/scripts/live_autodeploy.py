@@ -60,12 +60,44 @@ PIP_ALLOW = {"numpy", "scipy", "soundfile", "librosa", "pyworld", "praat-parselm
 HF_ALLOW = {"Lami/Lux-Japanese-Speech-Corpus"}
 SAFE_NAME = re.compile(r"^[A-Za-z0-9_.\-]{1,80}$")
 SAFE_PATH = re.compile(r"^[A-Za-z0-9_.\-/]{1,200}$")
+REF_BRANCH = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/\-]{0,99}")
+REF_SHA = re.compile(r"[0-9a-f]{7,40}")
+SCRIPT_BARE = re.compile(r"[A-Za-z0-9_]+\.(mjs|py)")
+SCRIPT_PATH = re.compile(r"concepts/[A-Za-z0-9_.\-/]+\.(mjs|py)")
+ARGV_TOKEN = re.compile(r"\$?[A-Za-z0-9_.=:,+\-/]{1,200}")
+PRIVATE_SCRIPT = re.compile(r"[A-Za-z0-9_\-/]+\.(py|mjs|cjs|js)")
+RESULT_PATH = re.compile(r"results/[A-Za-z0-9_.\-]+(/[A-Za-z0-9_.\-]+)*")
+RESULT_MAX_BYTES = 4 * 2**20
+# run_private_script の標準出力の全文（live_host_job が結果ファイルに入れる）
+PRIVATE_STDOUT = {}
+TIMEOUT_MAX_MIN = 180
+# 依頼の ref で取り出した版（do_request がスクリプトの場所を決めるのに使う）
+RELEASE_REF = {}
+
+
+def request_ref(r):
+    """依頼の ref（別名 branch）。省略時は LIVE。"""
+    v = r.get("ref", r.get("branch"))
+    return "LIVE" if v in (None, "") else str(v)
+
+
+def script_relpath(s):
+    """run_live_script の script を、リポジトリ内の相対パスにする。裸の名前は concepts/live/ 直下。"""
+    s = str(s or "")
+    if ".." in s or "//" in s:
+        return None
+    if SCRIPT_BARE.fullmatch(s):
+        return "concepts/live/" + s
+    if SCRIPT_PATH.fullmatch(s):
+        return s
+    return None
 ACTIONS = {
     "npm_install": "そのコミットの package.json で npm ci/install（--ignore-scripts、リポジトリ内のみ）",
     "pip_install": "~/ttslabo_live_deploy/venv に許可リストのパッケージを入れる: " + ", ".join(sorted(PIP_ALLOW)),
     "fetch_hf_dataset": "Hugging Face のデータセットのファイルを ~/ttslabo_live_deploy/data/ に取る（許可: " + ", ".join(sorted(HF_ALLOW)) + "）",
-    "run_live_script": "concepts/live/ 直下の .mjs/.py を低優先度で実行し出力末尾を返す（引数は英数記号のみ、最長60分）",
+    "run_live_script": "リポジトリ内の .mjs/.py を低優先度で実行し出力末尾を返す（script は concepts/live/ 直下の名前、または concepts/ 以下のパス。ref で AKINA など別ブランチの版を指定できる。最長180分）",
     "rerun": "指定 sha（省略時は LIVE 先頭）をもう一度テスト→昇格する",
+    "run_private_script": "M6 / GALLERIA の非公開パック（NUKUMI_PRIVATE_VOICE_DIR）の中の .py/.mjs/.cjs を、そのパックの場所で低優先度で実行する。args.stdout を付ければ標準出力を全部ファイルに保存し、M1 が LIVE_MACHINE の results/<stdout> に数値と試験 ID だけを載せる",
 }
 
 
@@ -285,17 +317,43 @@ def validate_request(r):
                 return "bad file path %r" % f
     if a == "run_live_script":
         s = str(args.get("script") or "")
-        if not re.fullmatch(r"[A-Za-z0-9_]+\.(mjs|py)", s):
-            return "script must be a bare name like foo.mjs under concepts/live/"
+        if script_relpath(s) is None:
+            return "script must be a bare name like foo.mjs (under concepts/live/) or a repo path like concepts/akina/voiced/run.mjs"
         av = args.get("argv") or []
-        if not isinstance(av, list) or len(av) > 20 or any(not re.fullmatch(r"[A-Za-z0-9_.=:,+\-]{1,100}", str(x)) for x in av):
-            return "argv must be a list of up to 20 simple tokens"
+        if not isinstance(av, list) or len(av) > 20 or any(not ARGV_TOKEN.fullmatch(str(x)) or ".." in str(x) for x in av):
+            return "argv must be a list of up to 20 simple tokens (letters, digits, _ . = : , + - /)"
         try:
             m = int(args.get("timeout_min") or 30)
         except Exception:
             return "timeout_min must be an integer"
-        if not 1 <= m <= 60:
-            return "timeout_min must be 1..60"
+        if not 1 <= m <= TIMEOUT_MAX_MIN:
+            return "timeout_min must be 1..%d" % TIMEOUT_MAX_MIN
+    ref = request_ref(r)
+    if ref != "LIVE":
+        if not (REF_BRANCH.fullmatch(ref) or REF_SHA.fullmatch(ref)) or ".." in ref or "//" in ref or ref.endswith(("/", ".", ".lock")):
+            return "ref %r is not a branch name or commit sha" % ref
+        if a == "rerun":
+            return "ref is only for actions that run code from the repo (rerun always tests LIVE)"
+    if a == "run_private_script":
+        s = str(args.get("script") or "")
+        if not PRIVATE_SCRIPT.fullmatch(s) or ".." in s or s.startswith("/") or "//" in s:
+            return "script must be a relative path inside the private pack, like pilot/local.py"
+        av = args.get("argv") or []
+        if not isinstance(av, list) or len(av) > 20 or any(not ARGV_TOKEN.fullmatch(str(x)) or ".." in str(x) for x in av):
+            return "argv must be a list of up to 20 simple tokens (letters, digits, _ . = : , + - /)"
+        try:
+            m = int(args.get("timeout_min") or 30)
+        except Exception:
+            return "timeout_min must be an integer"
+        if not 1 <= m <= TIMEOUT_MAX_MIN:
+            return "timeout_min must be 1..%d" % TIMEOUT_MAX_MIN
+        so = args.get("stdout")
+        if so is not None and (not RESULT_PATH.fullmatch(str(so)) or ".." in str(so) or str(so).endswith("/")):
+            return "stdout must be a path under results/, like results/nukumi-1000/m6.jsonl"
+        if r.get("host", "m1") not in ("m6", "galleria"):
+            return "run_private_script runs only on host m6 or galleria (M1 is for transfer and summary only)"
+        if request_ref(r) != "LIVE":
+            return "ref is not used by run_private_script (the private pack is not in git)"
     if a == "rerun":
         s = args.get("sha")
         if s is not None and not re.fullmatch(r"[0-9a-f]{7,40}", str(s)):
@@ -342,12 +400,18 @@ def do_request(r, release):
             got.append("%s (%d bytes)" % (f, out_p.stat().st_size))
         return True, "saved under %s: %s" % (dest, "; ".join(got))
     if a == "run_live_script":
-        sp = release / "concepts/live" / args["script"]
+        rel = script_relpath(args["script"])
+        sp = release / rel
         if not sp.exists():
-            return False, "script not found in this commit: concepts/live/" + args["script"]
+            return False, "script not found in %s: %s" % (RELEASE_REF.get(str(release), "this commit"), rel)
         interp = [NODE] if sp.suffix == ".mjs" else [str(VENV / "bin/python") if (VENV / "bin/python").exists() else PY]
-        work = BASE / "script_work"
-        work.mkdir(exist_ok=True)
+        # concepts/ 以下のパス指定は、その版の取り出し場所で動かす（譜面などを相対パスで渡せる）。
+        # 裸の名前（concepts/live/ 直下）は今までどおり script_work で動かす。
+        if "/" in str(args["script"]):
+            work = release
+        else:
+            work = BASE / "script_work"
+            work.mkdir(exist_ok=True)
         rc, out = run(interp + [str(sp)] + [str(x) for x in args.get("argv") or []], cwd=str(work),
                       timeout=int(args.get("timeout_min") or 30) * 60, low=True)
         return rc == 0, "rc=%d\n%s" % (rc, tail(out, 30))

@@ -127,9 +127,123 @@ def poll_job(host, key):
     return None
 
 
+def fetch_stdout(host, key):
+    rc, out = ssh(host, "cat " + R(host) + "/outputs/%s.out 2>/dev/null" % key, timeout=120)
+    return out if rc == 0 else None
+
+
+def numbers_only(text):
+    """公開してよいのは数値と試験 ID だけ。JSON（1 個）か JSON Lines で、値が数値・真偽・null、
+    または error の種類名（英字だけ）のものだけ通す。文字列・配列の文字列・日本語が混ざれば載せない。"""
+    def ok_value(v, k=None):
+        if v is None or isinstance(v, (bool, int, float)):
+            return True
+        if isinstance(v, str):
+            return k == "error" and re.fullmatch(r"[A-Za-z_]{1,40}", v) is not None
+        if isinstance(v, list):
+            return all(ok_value(x) for x in v)
+        if isinstance(v, dict):
+            return all(re.fullmatch(r"[A-Za-z0-9_\-]{1,40}", str(kk)) is not None and ok_value(vv, kk) for kk, vv in v.items())
+        return False
+    body = (text or "").strip()
+    if not body:
+        return False, "empty output"
+    if len(body.encode("utf-8")) > la.RESULT_MAX_BYTES:
+        return False, "output too large"
+    try:
+        objs = [json.loads(body)]
+    except Exception:
+        objs = []
+        for i, line in enumerate(body.splitlines()):
+            if not line.strip():
+                continue
+            try:
+                objs.append(json.loads(line))
+            except Exception:
+                return False, "line %d is not JSON" % (i + 1)
+    for o in objs:
+        if not isinstance(o, dict) or not ok_value(o):
+            return False, "output has non-numeric content; not published"
+    return True, "%d records" % len(objs)
+
+
+def collect_stdout(h, key, j, res):
+    saved = res.get("stdout_saved")
+    if not saved:
+        return
+    path = saved.get("path") if isinstance(saved, dict) else None
+    if not path or not la.RESULT_PATH.fullmatch(str(path)):
+        j["published_stdout"] = "bad path"
+        return
+    text = fetch_stdout(h, key)
+    if text is None:
+        j["published_stdout"] = "stdout file missing on %s" % h
+        return
+    ok, why = numbers_only(text)
+    if not ok:
+        j["published_stdout"] = "not published: " + why
+        return
+    pend = j.setdefault("stdout_publish", {})
+    pend.update(path=path, text=text, check=why)
+    j["published_stdout"] = "pending publish to " + path
+
+
 def job_status(host, key):
-    rc, out = ssh(host, 'p=$(cat ' + R(host) + '/jobs/%s.pid 2>/dev/null); if [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then echo alive; else echo dead; tail -8 ' + R(host) + '/jobs/%s.log 2>/dev/null; fi' % (key, key))
+    # 注意: % は + より強く結合するので、文字列をつないでから % を当てる（括弧が無いと 03:40 から毎回 TypeError で止まっていた）
+    cmd = ('p=$(cat ' + R(host) + '/jobs/%s.pid 2>/dev/null); if [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then echo alive; else echo dead; tail -8 '
+           + R(host) + '/jobs/%s.log 2>/dev/null; fi') % (key, key)
+    rc, out = ssh(host, cmd)
     return out
+
+
+def probe_caps(host, hst):
+    """対象機の部品を最新にして、capabilities（VOICEVOX・非公開の声・ブランチ・空き容量）を取る。"""
+    ok, err = deploy_parts(host, hst)
+    if not ok:
+        return None, err
+    rc, out = ssh(host, "cd " + R(host) + " && /usr/bin/nice -n 19 python3 live_host_job.py " + host + " --capabilities", timeout=90)
+    for line in reversed(out.splitlines()):
+        if line.strip().startswith("{"):
+            try:
+                return json.loads(line), ""
+            except Exception:
+                break
+    return None, "capabilities probe failed: " + la.tail(out, 2)
+
+
+def missing_needs(req, caps):
+    """依頼の needs（例 ["voicevox", "private_voice"]）のうち、いま対象機に無いもの。"""
+    needs = req.get("needs") or []
+    if not isinstance(needs, list) or not caps:
+        return []
+    miss = []
+    for n in needs:
+        if n == "voicevox" and not (caps.get("voicevox") or {}).get("reachable"):
+            miss.append(n)
+        elif n == "private_voice" and not (caps.get("private_voice") or {}).get("present"):
+            miss.append(n)
+    return miss
+
+
+GAP_PATTERNS = (
+    ("voicevox", re.compile(r"(ECONNREFUSED[^\n]*50021|50021[^\n]*(refused|refus)|VOICEVOX_URL[^\n]*(not set|missing)|voicevox[^\n]*(unreachable|not running|connection refused))", re.I)),
+    ("private_voice", re.compile(r"(NUKUMI_PRIVATE_VOICE_DIR|private_voice)[^\n]*(not set|missing|No such file|ENOENT|not found)", re.I)),
+    ("ref", re.compile(r"ref not found on origin")),
+    ("script", re.compile(r"script not found in")),
+)
+
+
+def capability_gap(j, caps):
+    """失敗した依頼が、機能不足（部品・ブランチ・スクリプトが無い）で落ちたかを見分ける。"""
+    if j.get("state") != "done" or j.get("ok"):
+        return None
+    res = str(j.get("result") or "")
+    for name, pat in GAP_PATTERNS:
+        if pat.search(res):
+            return name
+    if caps and "Expected host at" in res:
+        return "akina_host_pin"
+    return None
 
 
 def remote_off(host):
@@ -162,11 +276,15 @@ def process(head, override=None):
                 changed = True
             continue
         ent = {"key": key, "id": rid, "host": h, "sha": head, "action": r.get("action"), "args": r.get("args") or {},
+               "ref": la.request_ref(r),
                "request": r, "created": la.now_jst(), "tries": 0}
         if h not in REMOTE_HOSTS:
             ent.update(state="done", ok=False, result="rejected: host %r not in %s" % (h, list(ALL_HOSTS)), at=la.now_jst())
         else:
             err = la.validate_request(r)
+            needs = r.get("needs")
+            if not err and needs is not None and (not isinstance(needs, list) or any(n not in ("voicevox", "private_voice") for n in needs)):
+                err = "needs must be a list of ['voicevox', 'private_voice']"
             if err:
                 ent.update(state="done", ok=False, result="rejected: " + err, at=la.now_jst())
             else:
@@ -189,6 +307,20 @@ def process(head, override=None):
             if not same or json.dumps(same[0], sort_keys=True) != json.dumps(j["request"], sort_keys=True):
                 j.update(state="superseded", note="superseded by LIVE " + head[:7])
                 changed = True
+    # 依頼を走らせる前に、各機でできることを確かめる（needs の判定と公開に使う）
+    for h in REMOTE_HOSTS:
+        hst = hosts.setdefault(h, {})
+        off = remote_off(h)
+        hst["reachable"] = off is not None
+        if off is not None:
+            hst["off"] = off
+            caps, cerr = probe_caps(h, hst)
+            if caps:
+                hst["capabilities"] = caps
+                hst.pop("capabilities_error", None)
+            else:
+                hst["capabilities_error"] = cerr
+        hst["checked"] = la.now_jst()
     for key, j in sorted(jobs.items(), key=lambda kv: kv[1].get("created", "")):
         h = j["host"]
         if h not in REMOTE_HOSTS:
@@ -211,7 +343,18 @@ def process(head, override=None):
                     j["note"] = "paused"
                     changed = True
                 continue
-            j.pop("note", None)
+            if j.get("note") == "paused":
+                j.pop("note", None)
+            caps = (hosts.get(h) or {}).get("capabilities")
+            miss = missing_needs(j["request"], caps)
+            if miss:
+                if j.get("note") != "waiting" or j.get("waiting_for") != miss:
+                    j.update(note="waiting", waiting_for=miss)
+                    changed = True
+                continue
+            if j.get("note") == "waiting":
+                j.pop("note", None)
+                j.pop("waiting_for", None)
             # 起動の ssh が時間切れでも、向こうで走り終えた結果があれば拾う（再起動で結果を消さない）
             if j.get("launch_attempted"):
                 res = poll_job(h, key)
@@ -219,7 +362,8 @@ def process(head, override=None):
                     j.update(state="done", ok=bool(res.get("ok")), result=res.get("result"), sec=res.get("sec"),
                              at=res.get("at"), started=res.get("started"), machine=res.get("machine"),
                              work_dir=res.get("work_dir"), work_fstype=res.get("work_fstype"))
-                    ssh(h, "rm -f " + R(h) + "/results/%s.json" % key)
+                    collect_stdout(h, key, j, res)
+                    ssh(h, ("rm -f " + R(h) + "/results/%s.json " + R(h) + "/outputs/%s.out") % (key, key))
                     la.log(event="host_job_done", host=h, key=key, ok=j["ok"], sec=j.get("sec"), note="late collect")
                     changed = True
                     continue
@@ -272,16 +416,10 @@ def process(head, override=None):
             j.update(state="done", ok=bool(res.get("ok")), result=res.get("result"), sec=res.get("sec"),
                      at=res.get("at"), started=res.get("started", j.get("started")), machine=res.get("machine"),
                      work_dir=res.get("work_dir"), work_fstype=res.get("work_fstype"))
+            collect_stdout(h, key, j, res)
             la.log(event="host_job_done", host=h, key=key, ok=j["ok"], sec=j.get("sec"))
-            ssh(h, "rm -f " + R(h) + "/results/%s.json" % key)
+            ssh(h, ("rm -f " + R(h) + "/results/%s.json " + R(h) + "/outputs/%s.out") % (key, key))
             changed = True
-    for h in REMOTE_HOSTS:
-        hst = hosts.setdefault(h, {})
-        off = remote_off(h)
-        hst["reachable"] = off is not None
-        if off is not None:
-            hst["off"] = off
-        hst["checked"] = la.now_jst()
     done = sorted([k for k, j in jobs.items() if j["state"] in ("done", "superseded")], key=lambda k: jobs[k].get("at") or jobs[k].get("created") or "")
     for k in done[:-80]:
         del jobs[k]
@@ -292,7 +430,13 @@ def process(head, override=None):
 
 
 def digest_of(st):
-    pub = {h: {k: v for k, v in (st.get("hosts", {}).get(h) or {}).items() if k not in ("checked",)} for h in REMOTE_HOSTS}
+    def stable(c):
+        if not isinstance(c, dict):
+            return c
+        c = {k: v for k, v in c.items() if k != "checked"}
+        return c
+    pub = {h: dict({k: v for k, v in (st.get("hosts", {}).get(h) or {}).items() if k not in ("checked", "capabilities")},
+                   capabilities=stable((st.get("hosts", {}).get(h) or {}).get("capabilities"))) for h in REMOTE_HOSTS}
     body = {"jobs": {k: {x: j.get(x) for x in ("state", "ok", "note", "result", "at")} for k, j in st.get("jobs", {}).items()}, "hosts": pub}
     return hashlib.sha256(json.dumps(body, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
@@ -303,9 +447,49 @@ def host_report(st, h):
     hs = st.get("hosts", {}).get(h) or {}
     out = []
     for j in jobs[:30]:
-        out.append({k: j.get(k) for k in ("id", "key", "sha", "action", "args", "state", "ok", "sec", "started", "at", "note", "result", "last_error", "work_dir", "work_fstype") if j.get(k) is not None})
+        out.append({k: j.get(k) for k in ("id", "key", "sha", "ref", "action", "args", "state", "ok", "sec", "started", "at", "note", "waiting_for", "result", "last_error", "work_dir", "work_fstype") if j.get(k) is not None})
     return {"host": h, "label": REMOTE_HOSTS[h]["label"], "updated": la.now_jst(), "reachable_from_m1": hs.get("reachable"),
-            "off_switch": "~/nukumi_autofix/live_runner.off", "off": hs.get("off"), "checked": hs.get("checked"), "jobs": out}
+            "off_switch": "~/nukumi_autofix/live_runner.off", "off": hs.get("off"), "checked": hs.get("checked"),
+            "capabilities": hs.get("capabilities"), "capabilities_error": hs.get("capabilities_error"),
+            "attention": attention(st, h), "jobs": out}
+
+
+def attention(st, h):
+    """Astra が人を挟まずに読める「止まっている理由」の一覧。"""
+    caps = (st.get("hosts", {}).get(h) or {}).get("capabilities")
+    out = []
+    for j in st.get("jobs", {}).values():
+        if j["host"] != h or j.get("state") == "superseded":
+            continue
+        if j.get("note") == "waiting":
+            out.append({"id": j["id"], "kind": "waiting_capability", "missing": j.get("waiting_for"),
+                        "next": "機能が揃えば次の回（約2分）で自動で走る"})
+            continue
+        gap = capability_gap(j, caps)
+        if gap:
+            out.append({"id": j["id"], "kind": "failed_missing_capability", "missing": gap, "ref": j.get("ref"),
+                        "detail": str(j.get("result") or "").strip().splitlines()[-1][:300] if str(j.get("result") or "").strip() else "",
+                        "next": "原因が解消したら同じ依頼を新しい id で出し直せば走る"})
+        elif j.get("state") == "done" and not j.get("ok") and str(j.get("result") or "").startswith("rejected:"):
+            out.append({"id": j["id"], "kind": "rejected", "detail": str(j.get("result"))[:300],
+                        "next": "MACHINE_REQUESTS.md の形式に合わせて新しい id で出し直す"})
+    return out[:20]
+
+
+def caps_lines(rep):
+    c = rep.get("capabilities")
+    if not c:
+        return ["- できること: 未取得%s" % (("（%s）" % rep["capabilities_error"]) if rep.get("capabilities_error") else ""), ""]
+    vv = c.get("voicevox") or {}
+    pv = c.get("private_voice") or {}
+    refs = c.get("refs") or {}
+    wd = c.get("work_dir") or {}
+    return ["- できること（%s 時点）: VOICEVOX %s / 非公開の声 %s / ブランチ %s / 作業場所の空き %s GiB（%s） / node %s" % (
+        c.get("checked"),
+        ("あり " + str(vv.get("version"))) if vv.get("reachable") else "なし（%s に応答なし）" % vv.get("url"),
+        "あり" if pv.get("present") else "なし",
+        ", ".join("%s %s" % (b, (s or "なし")[:7]) for b, s in refs.items()),
+        wd.get("free_gib"), wd.get("fstype"), c.get("node")), ""]
 
 
 def render_section(st):
@@ -316,6 +500,9 @@ def render_section(st):
         L.append("### %s（%s）— 到達: %s / 停止スイッチ: %s" % (rep["label"], h, "OK" if rep["reachable_from_m1"] else "NG",
                                                          "ON（保留中）" if rep.get("off") else "OFF"))
         L.append("")
+        L += caps_lines(rep)
+        for a in rep.get("attention") or []:
+            L.append("- 止まっている依頼 %s: %s（%s）→ %s" % (la.q(a.get("id")), a.get("kind"), a.get("missing") or a.get("detail") or "", a.get("next")))
         shown = [j for j in rep["jobs"] if j.get("state") != "superseded"]
         if not shown:
             L.append("- まだ依頼なし（結果ファイル: hosts/%s/status.json）" % h)
@@ -343,6 +530,8 @@ def render_doc():
          "LIVE ブランチの concepts/live/machine_requests.json にコミットすると、M1 の自動配備（約 2 分おき）が拾って実行し、結果をこの LIVE_MACHINE ブランチに書く。人の手はいらない。LIVE には機械側からコミットしない。", "",
          "## 形式", "", "~~~json", json.dumps(ex, ensure_ascii=False, indent=2), "~~~", "",
          "- host（省略可）: \"m1\"（既定）/ \"m6\" / \"galleria\"（PC）。それ以外は拒否して結果に理由を書く。",
+         "- ref（別名 branch、省略可）: 実行するコードのブランチ。省略時は LIVE。例 \"AKINA\" で origin/AKINA の先頭を取り出す。commit sha も可。rerun には使えない。",
+         "- needs（省略可、M6 / GALLERIA のみ）: [\"voicevox\", \"private_voice\"] のように書くと、それが揃うまで依頼を保留し、揃ったら自動で走らせる。",
          "- id: 依頼の名前（英数と _. - の 80 文字まで）。同じ id ＋ 同じ LIVE の版は一度だけ実行する。もう一度走らせたいときは id を変えるか、新しい版でコミットする。",
          "- action: 使える作業は下の表。任意のコマンドは受け付けない。M6 / GALLERIA でも同じ表の作業だけを同じ検査で通す。", "",
          "| action | 内容 |", "|---|---|"]
@@ -355,11 +544,48 @@ def render_doc():
           "- GALLERIA（PC）: hosts/galleria/status.json と同上",
           "- GALLERIA は USB メモリから起動しているので、GALLERIA での実行場所（コードの展開・venv・pip/npm のキャッシュ・HF のダウンロード・結果）はすべて RAM ディスク /dev/shm/nukumi_live_runner に置く。pip_install で入れた物は再起動で消えるが、次の依頼のときに自動で作り直す。作業場所が tmpfs でなければ実行を拒否する。各結果の work_dir / work_fstype に実行場所とファイルシステムの種類を書く。",
           "- 各機とも最低優先度（nice 19）で実行する。届かなかったときは次の回で自動で再試行する。", "",
+          "## 各機でできること（毎回自動で更新）", "",
+          "hosts/m6/status.json と hosts/galleria/status.json の capabilities に、VOICEVOX の応答と版、非公開の声があるかどうか（中身・ファイル名・数は載せない）、取れるブランチ（LIVE / AKINA / Astra）と sha、使える action、作業場所の空き容量を書く。MACHINE_STATUS.md の「他ホストの実行結果」にも一行で書く。",
+          "機能不足で止まっている依頼は、同じ status.json の attention に理由と次の動きを書く。",
+          "依頼のスクリプトには環境変数 VOICEVOX_URL（既定 http://127.0.0.1:50021）、NUKUMI_PRIVATE_VOICE_DIR（既定 M6 ~/nukumi-private、GALLERIA /dev/shm/nukumi-private）、LIVE_RELEASE_DIR（取り出した版の場所）、LIVE_WORK_DIR、AKINA_WORKTREE、AKINA_R8_HOST（AKINA voiced 2 が要求する bd06fe1 の akina.cjs）、AKINA_VOICED1_HOST（108a3a6 の akina.cjs）を渡す。argv に \"$AKINA_R8_HOST\" のように書くと、その値に置き換えて渡す。置き場所が違うときは、その機の ~/nukumi_autofix/live_runner_caps.json に VOICEVOX_URL / NUKUMI_PRIVATE_VOICE_DIR / AKINA_WORKTREE を書く。", "",
+          "## 研究版 AKINA と非公開パックの頼み方", "", "~~~json", json.dumps({"requests": [
+              {"id": "akina-wisp-m6-01", "host": "m6", "ref": "AKINA", "action": "run_live_script",
+               "args": {"script": "concepts/akina/voiced/run.mjs", "argv": ["$AKINA_R8_HOST", "concepts/akina/voiced/wisp.akina", "out_wisp"], "timeout_min": 10}},
+              {"id": "nukumi-m6-0-500", "host": "m6", "action": "run_private_script", "needs": ["voicevox", "private_voice"],
+               "args": {"script": "pilot/local.py", "argv": ["0", "500"], "timeout_min": 120, "stdout": "results/nukumi-1000/m6.jsonl"}},
+              {"id": "nukumi-pc-500-1000", "host": "galleria", "action": "run_private_script", "needs": ["voicevox", "private_voice"],
+               "args": {"script": "pilot/local.py", "argv": ["500", "1000"], "timeout_min": 120, "stdout": "results/nukumi-1000/pc.jsonl"}},
+          ]}, ensure_ascii=False, indent=2), "~~~", "",
+          "- ref に \"AKINA\" を付けると、その機で origin/AKINA の先頭を取り出して実行する。concepts/ 以下のパスで指定したスクリプトは、その版の取り出し場所で動く。",
+          "- run_private_script は非公開パックの中のスクリプトを、パックの場所で動かす。python はパックの .venv があればそれ、無ければ 3.10 以上の python3。同じスクリプトが既にその機で動いていれば二重に始めない。",
+          "- args.stdout を付けた run_private_script は、標準出力を全部 M1 が回収し、数値と試験 ID だけの JSON / JSON Lines であることを確かめてから LIVE_MACHINE の その場所に置く。文字列（error の種類名を除く）が混ざっていれば載せない。既に同じ場所に違う中身があれば上書きしない。",
+          "- 標準出力と標準エラーは結果の要約に載る。非公開の中身を標準エラーに出すスクリプトには stdout 保存を使わないこと。", "",
           "## 止めるとき", "",
           "- M1: ~/nukumi_autofix/live_autodeploy.off",
           "- M6 / GALLERIA: その機の ~/nukumi_autofix/live_runner.off（置いている間、その機あての依頼は保留。外せば次の回で走る）", "",
           "仕組み: M6 / GALLERIA には常駐ジョブを置かず、M1 が ssh で部品を配って起動し、結果を回収して push する（書き手は M1 だけ）。", ""]
     return "\n".join(L)
+
+
+def publish_stdouts(st):
+    """回収した標準出力を LIVE_MACHINE の results/ に置く。既に同じ場所に違う中身があれば上書きしない。"""
+    for j in st.get("jobs", {}).values():
+        pend = j.get("stdout_publish")
+        if not pend or pend.get("done"):
+            continue
+        dest = la.STATUS_WT / pend["path"]
+        text = pend["text"]
+        if not text.endswith("\n"):
+            text += "\n"
+        if dest.exists() and dest.read_text(encoding="utf-8") != text:
+            j["published_stdout"] = "not published: %s already exists with different content" % pend["path"]
+            pend["done"] = True
+            continue
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(text, encoding="utf-8")
+        j["published_stdout"] = "published " + pend["path"] + " (" + pend.get("check", "") + ")"
+        pend["done"] = True
+        pend.pop("text", None)
 
 
 def publish(st):
@@ -376,7 +602,10 @@ def publish(st):
         mdp = la.STATUS_WT / "MACHINE_STATUS.md"
         md = mdp.read_text(encoding="utf-8") if mdp.exists() else "# MACHINE_STATUS\n"
         mdp.write_text(splice(md, render_section(st)), encoding="utf-8")
+        publish_stdouts(st)
         la.git("add", "hosts", DOC, "MACHINE_STATUS.md", cwd=la.STATUS_WT)
+        if (la.STATUS_WT / "results").exists():
+            la.git("add", "results", cwd=la.STATUS_WT)
         st["published_digest"] = digest_of(st)
         if la.git("diff", "--cached", "--quiet", cwd=la.STATUS_WT)[0] == 0:
             st["published"] = True
