@@ -433,6 +433,10 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - files: mini_bunshinkyoku/scripts/live_onair.py
 - off: none named
 
+## dee348b 2026-12-17 21:14 JST - LIVE: allow one measured follow-up after confirmed playback, with quiet queue and release guards
+- files: mini_bunshinkyoku/scripts/live_onair.py
+- off: live_follow.off, manzai.off
+
 ## Off switches referenced in code
 
 - air_watch.off: live dir absent; in mini_bunshinkyoku/scripts/air_watch.py
@@ -459,6 +463,7 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - left_changelog.off: live dir absent; in mini_bunshinkyoku/src/selfportrait.rs
 - live_autodeploy.off: live dir absent; in mini_bunshinkyoku/scripts/live_autodeploy.py
 - live_duo.off: live dir absent; in mini_bunshinkyoku/scripts/live_onair.py
+- live_follow.off: live dir absent; in mini_bunshinkyoku/scripts/live_onair.py
 - live_onair.off: live dir absent; in mini_bunshinkyoku/scripts/live_onair.py
 - m1_clock.off: live dir absent; in mini_bunshinkyoku/src/m1_meter.rs
 - m1_meter.off: live dir absent; in mini_bunshinkyoku/src/m1_meter.rs
