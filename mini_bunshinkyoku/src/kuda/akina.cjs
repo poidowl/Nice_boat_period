@@ -2561,7 +2561,7 @@ function shapeDemonVoiced(f0, F1in, F2in, F3in, G1scale, level2, tSec, uMora, ta
   const scale = 0.055 * level2 / (Math.hypot(...row) || 1);
   return row.map((v) => v * scale);
 }
-var articulation = { CDUR: { "": 0, k: 70, g: 50, s: 100, z: 70, sh: 100, j: 70, t: 60, d: 40, ch: 80, ts: 80, n: 50, h: 70, f: 70, m: 50, y: 60, r: 25, w: 55, b: 40, p: 70 }, T: 30, Tvc: 30, Tvv: 40, Tpal: 40, smooth: 25, rate: 1.12, fin: 1.22 };
+var articulation = { CDUR: { "": 0, k: 70, g: 50, s: 100, z: 70, sh: 100, j: 70, t: 60, d: 40, ch: 80, ts: 80, n: 50, h: 70, f: 70, m: 50, y: 60, r: 25, w: 55, b: 40, p: 70 }, T: 20, Tvc: 30, Tvv: 40, Tpal: 40, smooth: 25, rate: 1.12, fin: 1.22 };
 function grammar(src2, phones2, profile, params, style = articulation) {
   const phonation = [];
   const curve = [], trace2 = [];
