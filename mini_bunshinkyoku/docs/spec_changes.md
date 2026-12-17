@@ -381,6 +381,10 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - files: mini_bunshinkyoku/scripts/manzai_loop.py, mini_bunshinkyoku/scripts/manzai_mastery.py, mini_bunshinkyoku/scripts/mc_brain.py, mini_bunshinkyoku/scripts/test_manzai_mastery.py, mini_bunshinkyoku/src/m1_meter.rs, mini_bunshinkyoku/src/main.rs, mini_bunshinkyoku/src/stage.rs
 - off: avatar.off, duo_overlap.off, house_band.off, manzai_beep.off, mouth_split.off, night_sleep.off, rust_nukumi.off, studio_sign.off
 
+## 311177c 2026-12-17 18:40 JST - feat(dashboard_selfcheck): 5-min render self-check of cassette-mcp /dashboard with auto-restore of last-good html (launchd jp.nukumi.dashboard_selfcheck, off: ~/nukumi_autofix/dashboard_selfcheck.off)
+- files: mini_bunshinkyoku/scripts/dashboard_selfcheck.py
+- off: dashboard_selfcheck.off
+
 ## Off switches referenced in code
 
 - air_watch.off: live dir absent; in mini_bunshinkyoku/scripts/air_watch.py
@@ -394,6 +398,7 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - build_stamp.off: live dir absent; in mini_bunshinkyoku/src/m1_meter.rs
 - cast_mask_keep_slots.off: live dir absent; in mini_bunshinkyoku/src/main.rs
 - coop.off: live dir absent; in mini_bunshinkyoku/scripts/manzai_coop.py, mini_bunshinkyoku/scripts/publish_live_gist.py, mini_bunshinkyoku/scripts/test_coop.py
+- dashboard_selfcheck.off: live dir absent; in mini_bunshinkyoku/scripts/dashboard_selfcheck.py
 - debayashi.off: live dir absent; in mini_bunshinkyoku/scripts/test_manzai_repo_dig.py
 - deploy_verify.off: live dir absent; in mini_bunshinkyoku/scripts/deploy_verify.py
 - duo_aizuchi.off: live dir absent; in mini_bunshinkyoku/src/main.rs
