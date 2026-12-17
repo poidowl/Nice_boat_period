@@ -442,24 +442,96 @@ fn tee_escape_url(u: &str) -> String {
     escape_level(u, &['|', '\''])
 }
 
-/// Builds the ffmpeg `-f tee` output string for YouTube + X from public tcUrls and relay-local URLs
-/// (both contain only dummy keys). YouTube keeps ffmpeg's default failure policy (a YouTube failure
-/// ends ffmpeg exactly as in single-output mode so the supervisor restarts the broadcaster), while X is
-/// `onfail=ignore` behind a drop-on-overflow fifo thread so a failing or stalled X can never stop or
-/// stall the encoder that feeds YouTube.
-fn tee_dual_output_spec(
-    primary_tcurl: &str,
-    primary_local_url: &str,
-    extra_tcurl: &str,
-    extra_local_url: &str,
-) -> String {
+/// Builds the ffmpeg `-f tee` output string: YouTube over its relay plus a local MPEG-TS/UDP feed that a
+/// separate X sender process (`XLeg`) republishes to X. YouTube keeps ffmpeg's default failure policy (a
+/// YouTube failure ends ffmpeg exactly as in single-output mode so the supervisor restarts the
+/// broadcaster). The X feed is `onfail=ignore`, and UDP never blocks or fails because a reader is gone,
+/// so nothing on the X side can stop or stall the encoder that feeds YouTube. Because X is its own
+/// process, a dead X leg (X relay Broken pipe, X ingest gone) is restarted alone, without touching
+/// ffmpeg or YouTube.
+fn tee_dual_output_spec(primary_tcurl: &str, primary_local_url: &str, x_udp_port: u16) -> String {
     format!(
-        "[f=flv:rtmp_tcurl={}]{}|[f=flv:onfail=ignore:use_fifo=1:fifo_options=drop_pkts_on_overflow=1\\\\:queue_size=600:rtmp_tcurl={}]{}",
+        "[f=flv:rtmp_tcurl={}]{}|[f=mpegts:onfail=ignore]udp://127.0.0.1:{}?pkt_size=1316",
         tee_escape_option_value(primary_tcurl),
         tee_escape_url(primary_local_url),
-        tee_escape_option_value(extra_tcurl),
-        tee_escape_url(extra_local_url),
+        x_udp_port,
     )
+}
+
+/// Reserve a loopback UDP port for the main ffmpeg -> X sender MPEG-TS feed.
+fn reserve_loopback_udp_port() -> Result<u16, String> {
+    std::net::UdpSocket::bind(("127.0.0.1", 0))
+        .and_then(|s| s.local_addr())
+        .map(|a| a.port())
+        .map_err(|e| format!("x_udp_port_failed: {}", e))
+}
+
+/// Off switch for the X-leg self-heal: `~/nukumi_autofix/x_leg_selfheal.off` disables restarts of the
+/// X sender (the X leg is still separate; it just stays down until the next sender restart).
+fn x_leg_selfheal_off() -> bool {
+    std::env::var_os("HOME")
+        .map(|h| PathBuf::from(h).join("nukumi_autofix").join("x_leg_selfheal.off").exists())
+        .unwrap_or(false)
+}
+
+const X_LEG_CHECK_INTERVAL: Duration = Duration::from_secs(2);
+const X_LEG_RESTART_BACKOFF_MAX: Duration = Duration::from_secs(60);
+/// An X sender that stayed up this long counts as healthy; the next failure restarts quickly again.
+const X_LEG_HEALTHY_AFTER: Duration = Duration::from_secs(60);
+
+/// The X leg: its own relay (dummy key -> real key, `openssl s_client` to X) and its own ffmpeg that
+/// reads the MPEG-TS/UDP feed from the main ffmpeg and publishes FLV/RTMP into that relay.
+struct XLeg {
+    endpoint: RtmpEndpoint,
+    udp_port: u16,
+    relay: Option<LocalRtmpRelay>,
+    sender: Option<Child>,
+    sender_started: Option<Instant>,
+    restarts: u64,
+}
+
+impl XLeg {
+    fn new(endpoint: RtmpEndpoint, udp_port: u16) -> Self {
+        Self { endpoint, udp_port, relay: None, sender: None, sender_started: None, restarts: 0 }
+    }
+
+    fn start(&mut self) -> Result<(), String> {
+        self.stop();
+        let relay = LocalRtmpRelay::spawn(self.endpoint.clone())?;
+        let url = relay.local_ffmpeg_url().to_string();
+        self.relay = Some(relay);
+        let input = format!(
+            "udp://127.0.0.1:{}?fifo_size=5000000&overrun_nonfatal=1&timeout=10000000",
+            self.udp_port
+        );
+        let child = Command::new(resolve_ffmpeg().unwrap_or_else(|| PathBuf::from("ffmpeg")))
+            .args(["-loglevel", "warning", "-fflags", "+genpts"])
+            .args(["-analyzeduration", "3000000", "-probesize", "5000000"])
+            .args(["-i", &input, "-c", "copy", "-f", "flv", &url])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .map_err(|e| format!("x_sender_spawn_failed: {}", e))?;
+        self.sender = Some(child);
+        self.sender_started = Some(Instant::now());
+        Ok(())
+    }
+
+    fn sender_alive(&mut self) -> bool {
+        matches!(self.sender.as_mut().map(|c| c.try_wait()), Some(Ok(None)))
+    }
+
+    fn stop(&mut self) {
+        if let Some(mut c) = self.sender.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        if let Some(r) = self.relay.take() {
+            r.shutdown();
+        }
+        self.sender_started = None;
+    }
 }
 
 struct ActiveClip {
@@ -492,6 +564,9 @@ pub struct AirEngine {
     ffmpeg: Child,
     relay: Option<LocalRtmpRelay>,
     relay_extra: Option<LocalRtmpRelay>,
+    x_leg: Option<Arc<Mutex<XLeg>>>,
+    x_watch_stop: Arc<AtomicBool>,
+    x_watch: Option<JoinHandle<()>>,
     fifo_path: PathBuf,
     _browser_src_guard: crate::browser_src::BrowserSrcGuard,
 }
@@ -527,6 +602,7 @@ impl AirEngine {
 
         let mut relay: Option<LocalRtmpRelay> = None;
         let mut relay_extra: Option<LocalRtmpRelay> = None;
+        let mut x_leg: Option<Arc<Mutex<XLeg>>> = None;
 
         let mut cmd = Command::new(resolve_ffmpeg().unwrap_or_else(|| PathBuf::from("ffmpeg")));
         cmd.args(["-y", "-loglevel", "warning"])
@@ -615,26 +691,19 @@ impl AirEngine {
             }
             AirTarget::ZeroKeyRtmpTee { primary, extra } => {
                 let primary_tcurl = primary.public_tcurl();
-                let extra_tcurl = extra.public_tcurl();
                 let ts_off = monotonic_rtmp_ts_offset_secs().to_string();
                 let r = LocalRtmpRelay::spawn(primary)?;
-                let r_extra = match LocalRtmpRelay::spawn(extra) {
-                    Ok(x) => x,
-                    Err(e) => {
-                        r.shutdown();
-                        return Err(e);
-                    }
-                };
-                let spec = tee_dual_output_spec(
-                    &primary_tcurl,
-                    r.local_ffmpeg_url(),
-                    &extra_tcurl,
-                    r_extra.local_ffmpeg_url(),
-                );
+                // X gets its own sender process fed by local MPEG-TS/UDP, so it can be restarted alone.
+                let x_udp_port = reserve_loopback_udp_port()?;
+                let mut leg = XLeg::new(extra, x_udp_port);
+                if let Err(e) = leg.start() {
+                    eprintln!("[mini_bunshinkyoku] x_leg start failed ({}); watchdog will retry", e);
+                }
+                let spec = tee_dual_output_spec(&primary_tcurl, r.local_ffmpeg_url(), x_udp_port);
                 cmd.args(["-output_ts_offset", &ts_off, "-map", "0:v:0", "-map", "1:a:0", "-f", "tee"])
                     .arg(spec);
                 relay = Some(r);
-                relay_extra = Some(r_extra);
+                x_leg = Some(Arc::new(Mutex::new(leg)));
             }
         }
 
@@ -949,7 +1018,7 @@ impl AirEngine {
             }
         });
 
-        Ok(Self {
+        let mut engine = Self {
             shared,
             stop_flag,
             abort_io,
@@ -959,9 +1028,55 @@ impl AirEngine {
             ffmpeg,
             relay,
             relay_extra,
+            x_leg: x_leg.clone(),
+            x_watch_stop: Arc::new(AtomicBool::new(false)),
+            x_watch: None,
             fifo_path,
             _browser_src_guard: crate::browser_src::BrowserSrcGuard,
-        })
+        };
+        engine.start_x_leg_watch();
+        Ok(engine)
+    }
+
+    /// Watches the separate X sender every 2 s; if it exited (X relay/ingest broke, UDP timeout, ...)
+    /// restart only the X relay + X sender with backoff 2 s -> 60 s. ffmpeg and YouTube are untouched.
+    fn start_x_leg_watch(&mut self) {
+        let Some(leg) = self.x_leg.clone() else {
+            return;
+        };
+        let stop = Arc::clone(&self.x_watch_stop);
+        self.x_watch = Some(thread::spawn(move || {
+            let mut backoff = X_LEG_CHECK_INTERVAL;
+            let mut next_attempt = Instant::now();
+            while !stop.load(Ordering::Relaxed) {
+                thread::sleep(X_LEG_CHECK_INTERVAL);
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                let Ok(mut leg) = leg.lock() else {
+                    break;
+                };
+                if leg.sender_alive() {
+                    if leg.sender_started.map(|t| t.elapsed() >= X_LEG_HEALTHY_AFTER).unwrap_or(false) {
+                        backoff = X_LEG_CHECK_INTERVAL;
+                    }
+                    continue;
+                }
+                if x_leg_selfheal_off() || Instant::now() < next_attempt {
+                    continue;
+                }
+                leg.restarts += 1;
+                match leg.start() {
+                    Ok(()) => eprintln!(
+                        "[mini_bunshinkyoku] x_leg_restart #{}: X sender + X relay restarted; ffmpeg/YouTube untouched",
+                        leg.restarts
+                    ),
+                    Err(e) => eprintln!("[mini_bunshinkyoku] x_leg_restart #{} failed: {}", leg.restarts, e),
+                }
+                next_attempt = Instant::now() + backoff;
+                backoff = (backoff * 2).min(X_LEG_RESTART_BACKOFF_MAX);
+            }
+        }));
     }
 
     pub fn enqueue(&self, utt: Utterance) {
@@ -1042,6 +1157,15 @@ impl AirEngine {
     }
 
     pub fn shutdown(mut self) {
+        self.x_watch_stop.store(true, Ordering::Relaxed);
+        if let Some(h) = self.x_watch.take() {
+            let _ = h.join();
+        }
+        if let Some(leg) = self.x_leg.take() {
+            if let Ok(mut leg) = leg.lock() {
+                leg.stop();
+            }
+        }
         let ffmpeg_dead = !matches!(self.ffmpeg.try_wait(), Ok(None));
         self.stop_flag.store(true, Ordering::Relaxed);
         if ffmpeg_dead {
@@ -1303,26 +1427,17 @@ mod tests {
     #[test]
     fn tee_dual_spec_has_both_slaves_x_ignores_failure_and_youtube_aborts() {
         let yt = fake_endpoint(true, "a.rtmp.youtube.com", 443, "live2", FAKE_YT_KEY);
-        let x = fake_endpoint(true, "x-ingest.example.com", 443, "x", FAKE_X_KEY);
         // Local URLs only ever carry same-length dummy keys, never the real ones.
         let yt_local = format!("rtmp://127.0.0.1:41001/live2/{}", "D".repeat(FAKE_YT_KEY.len()));
-        let x_local = format!("rtmp://127.0.0.1:41002/x/{}", "E".repeat(FAKE_X_KEY.len()));
-        let spec = tee_dual_output_spec(&yt.public_tcurl(), &yt_local, &x.public_tcurl(), &x_local);
+        let spec = tee_dual_output_spec(&yt.public_tcurl(), &yt_local, 41010);
 
         let slaves: Vec<&str> = spec.split('|').collect();
         assert_eq!(slaves.len(), 2, "{}", spec);
         assert!(slaves[0].starts_with("[f=flv:rtmp_tcurl=rtmps\\\\://a.rtmp.youtube.com\\\\:443/live2]rtmp://127.0.0.1:41001/live2/DDD"));
         assert!(!slaves[0].contains("onfail"), "YouTube must keep the default (abort) policy");
-        assert!(slaves[1].starts_with("[f=flv:onfail=ignore:use_fifo=1:fifo_options=drop_pkts_on_overflow=1\\\\:queue_size=600:rtmp_tcurl=rtmps\\\\://x-ingest.example.com\\\\:443/x]rtmp://127.0.0.1:41002/x/EEE"));
+        // X is fed over local MPEG-TS/UDP to a separate X sender process, never as an RTMP slave here.
+        assert_eq!(slaves[1], "[f=mpegts:onfail=ignore]udp://127.0.0.1:41010?pkt_size=1316");
         assert!(!spec.contains(FAKE_YT_KEY));
-        assert!(!spec.contains(FAKE_X_KEY));
-    }
-
-    #[test]
-    fn tee_dual_spec_uses_the_extra_scheme_as_is_for_plain_rtmp() {
-        let x = fake_endpoint(false, "x-ingest.example.com", 80, "live", FAKE_X_KEY);
-        let spec = tee_dual_output_spec("rtmps://a.rtmp.youtube.com:443/live2", "rtmp://127.0.0.1:1/live2/k", &x.public_tcurl(), "rtmp://127.0.0.1:2/live/k2");
-        assert!(spec.contains("rtmp_tcurl=rtmp\\\\://x-ingest.example.com\\\\:80/live]"), "{}", spec);
     }
 
     #[test]
@@ -1510,5 +1625,82 @@ mod tests {
         let off = monotonic_rtmp_ts_offset_secs();
         assert!(off < 864_000);
         assert!(off * 1000 < i32::MAX as u64);
+    }
+    /// X leg self-heal: after the X ingest dies, the separate X sender dies too; once the X ingest is
+    /// back on the same port, the X-leg watchdog restarts only the X sender + X relay and X receives
+    /// again, while the same main ffmpeg keeps feeding YouTube.
+    #[test]
+    fn dual_output_x_leg_reconnects_after_x_ingest_returns_without_restarting_ffmpeg() {
+        let Some(ffmpeg_bin) = resolve_ffmpeg() else {
+            eprintln!("skipped: ffmpeg not found");
+            return;
+        };
+        let (p_port, x_port) = (free_local_port(), free_local_port());
+        let p_out = temp_mp4_path("heal_primary").with_extension("flv");
+        let x_out1 = temp_mp4_path("heal_x1").with_extension("flv");
+        let x_out2 = temp_mp4_path("heal_x2").with_extension("flv");
+        let listen = |port: u16, out: &Path| {
+            Command::new(&ffmpeg_bin)
+                .args(["-y", "-loglevel", "error", "-analyzeduration", "1000000", "-listen", "1", "-i"])
+                .arg(format!("rtmp://127.0.0.1:{}/live2/ingest", port))
+                .args(["-c", "copy", "-f", "flv"])
+                .arg(out)
+                .stdin(Stdio::null())
+                .spawn()
+                .unwrap()
+        };
+        let size = |p: &Path| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+        let mut p_srv = listen(p_port, &p_out);
+        let mut x_srv = listen(x_port, &x_out1);
+        thread::sleep(Duration::from_millis(600));
+
+        let target = AirTarget::ZeroKeyRtmpTee {
+            primary: fake_endpoint(false, "127.0.0.1", p_port, "live2", FAKE_YT_KEY),
+            extra: fake_endpoint(false, "127.0.0.1", x_port, "live2", FAKE_X_KEY),
+        };
+        let mut engine = AirEngine::spawn(target, true, true).unwrap();
+        let ffmpeg_pid = engine.ffmpeg.id();
+        let waited = Instant::now();
+        while size(&x_out1) < 50_000 && waited.elapsed() < Duration::from_secs(15) {
+            thread::sleep(Duration::from_millis(250));
+        }
+        let x1 = size(&x_out1);
+        let x_sender_pid = engine
+            .x_leg
+            .as_ref()
+            .and_then(|l| l.lock().unwrap().sender.as_ref().map(|c| c.id()));
+
+        // X ingest dies (like the X relay losing b.live.x.com).
+        let _ = x_srv.kill();
+        let _ = x_srv.wait();
+        thread::sleep(Duration::from_millis(3000));
+        let p_mid = size(&p_out);
+
+        // X ingest comes back on the same port.
+        let mut x_srv2 = listen(x_port, &x_out2);
+        let waited = Instant::now();
+        while size(&x_out2) < 50_000 && waited.elapsed() < Duration::from_secs(40) {
+            thread::sleep(Duration::from_millis(250));
+        }
+        let resume_after = waited.elapsed();
+        let x2 = size(&x_out2);
+        let alive = engine.is_ffmpeg_alive();
+        let same_pid = engine.ffmpeg.id() == ffmpeg_pid;
+        let p_after = size(&p_out);
+        let restarts = engine.x_leg.as_ref().map(|l| l.lock().unwrap().restarts).unwrap_or(0);
+        engine.shutdown();
+        let _ = p_srv.kill();
+        let _ = p_srv.wait();
+        let _ = x_srv2.kill();
+        let _ = x_srv2.wait();
+        for f in [&p_out, &x_out1, &x_out2] {
+            let _ = std::fs::remove_file(f);
+        }
+        assert!(x_sender_pid.is_some(), "separate X sender process was not started");
+        assert!(x1 >= 50_000, "X ingest never received data: {}", x1);
+        assert!(alive && same_pid, "main ffmpeg must keep running across the X reconnect");
+        assert!(p_after > p_mid, "primary stopped growing during X outage/reconnect");
+        assert!(restarts >= 1, "X-leg watchdog never restarted the X sender");
+        assert!(x2 >= 50_000, "X output did not resume after the X ingest came back: {} bytes after {:?}", x2, resume_after);
     }
 }
