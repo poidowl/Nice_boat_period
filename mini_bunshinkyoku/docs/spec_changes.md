@@ -163,6 +163,11 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - files: mini_bunshinkyoku/scripts/manzai_loop.py, mini_bunshinkyoku/scripts/manzai_mastery.py, mini_bunshinkyoku/scripts/test_manzai_mastery.py, mini_bunshinkyoku/src/kanji_kana.rs, mini_bunshinkyoku/src/kuda/solo.rs, mini_bunshinkyoku/src/m1_meter.rs, mini_bunshinkyoku/src/main.rs
 - off: talk_mc.off
 
+## 3d06ad2 2026-12-17 11:43 JST - fix(mc): ぬくみの母音接続を拡充、司会の進行と問いかけをつなぐ
+  Cover five preceding vowels and add synthetic MC transitions. Raise source mismatch cost and shorten comma pauses. Keep AKINA FS01 and Sparkless.
+- files: mini_bunshinkyoku/src/kuda/akina.cjs
+- off: none named
+
 ## Off switches referenced in code
 
 - air_watch.off: live dir absent; in mini_bunshinkyoku/scripts/air_watch.py
