@@ -133,6 +133,10 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - files: mini_bunshinkyoku/scripts/deploy_verify.py
 - off: deploy_verify.off
 
+## c79d21d 2026-12-17 10:14 JST - feat(manzai,coop): Vol.17 completion unveiling finale sync (STAGE.pulse x crowd laugh ovation x 3-act lighting)
+- files: mini_bunshinkyoku/scripts/manzai_coop.py, mini_bunshinkyoku/scripts/manzai_loop.py, mini_bunshinkyoku/scripts/manzai_mastery.py, mini_bunshinkyoku/scripts/manzai_repo_dig.py, mini_bunshinkyoku/scripts/test_manzai_mastery.py, mini_bunshinkyoku/scripts/test_manzai_repo_dig.py
+- off: manzai_debayashi.off, manzai_visual_sync.off
+
 ## Off switches referenced in code
 
 - air_watch.off: live dir absent; in mini_bunshinkyoku/scripts/air_watch.py
