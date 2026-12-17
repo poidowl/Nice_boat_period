@@ -177,6 +177,9 @@ pub struct ManzaiLine {
     pub aizuchi: Option<String>,
     /// Optional House Band musical cue (`rimshot` | `sad_trombone` | `fanfare` | `ko_brass` | `walk_on` | `drumroll` | `outro` | `opener` | `kanedarai` | `yose` | `jackpot` | `cancan` | `best_ten` | `kusudama` | `harisen` | `bon_mawari` | `eyecatch` | `rescue_swing` | `curtain_call`).
     pub band_cue: String,
+    /// Optional pre-rendered 24 kHz mono 16-bit PCM WAV under `<work>/live_onair/` (<= 30 s).
+    /// Played directly instead of TTS when valid; falls back to normal TTS otherwise.
+    pub wav: Option<String>,
 }
 
 impl ManzaiLine {
@@ -421,6 +424,122 @@ pub fn parse_line(body: &str) -> Option<ManzaiLine> {
         band_cue: json_str(body, "band_cue")
             .map(|t| t.trim().to_ascii_lowercase())
             .unwrap_or_default(),
+        wav: json_str(body, "wav")
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty()),
+    })
+}
+
+/// Hard limits for external pre-rendered WAVs under `<work>/live_onair/`.
+pub const LIVE_ONAIR_WAV_SR: u32 = 24_000;
+pub const LIVE_ONAIR_WAV_MAX_SECS: usize = 30;
+pub const LIVE_ONAIR_WAV_MAX_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Build lip-sync mouth spans from 24 kHz mono PCM amplitude (40 ms windows).
+pub fn mouth_spans_from_pcm(pcm: &[i16], sr: u32) -> Vec<crate::kuda::MouthSpan> {
+    if pcm.is_empty() || sr == 0 {
+        return Vec::new();
+    }
+    let win = ((sr as usize) * 40 / 1000).max(1);
+    let mut out: Vec<crate::kuda::MouthSpan> = Vec::new();
+    let mut idx = 0usize;
+    while idx < pcm.len() {
+        let end = (idx + win).min(pcm.len());
+        let slice = &pcm[idx..end];
+        let sum_sq: f64 = slice.iter().map(|&s| {
+            let v = s as f64 / 32768.0;
+            v * v
+        }).sum();
+        let rms = (sum_sq / slice.len() as f64).sqrt() as f32;
+        let (shape, depth) = if rms < 0.015 {
+            ("-", 0.0)
+        } else if rms < 0.045 {
+            ("u", 0.45)
+        } else if rms < 0.10 {
+            ("e", 0.70)
+        } else {
+            ("a", (rms * 5.0).clamp(0.75, 1.0))
+        };
+        let start_ms = (idx as u64 * 1000 / sr as u64) as u32;
+        let end_ms = ((end as u64 * 1000 / sr as u64) as u32).max(start_ms + 1);
+        if let Some(last) = out.last_mut() {
+            if last.shape == shape {
+                last.end_ms = end_ms;
+                last.depth = last.depth.max(depth);
+                idx = end;
+                continue;
+            }
+        }
+        out.push(crate::kuda::MouthSpan {
+            start_ms,
+            end_ms,
+            shape,
+            depth,
+        });
+        idx = end;
+    }
+    out
+}
+
+/// Load and validate a pre-rendered LIVE WAV from `<work>/live_onair/`.
+/// Strictly enforces: path canonicalizes inside `<work>/live_onair/`, regular file <= 2 MiB,
+/// 24 kHz mono 16-bit PCM, non-empty, <= 30 s, non-silent, and RMS within safe ceiling.
+pub fn load_live_onair_wav(
+    work_dir: &Path,
+    wav_spec: &str,
+) -> Result<crate::kuda::TimedUtterance, &'static str> {
+    let spec = wav_spec.trim();
+    if spec.is_empty() {
+        return Err("empty_path");
+    }
+    let base_dir = work_dir.join("live_onair");
+    let canon_base = fs::canonicalize(&base_dir).map_err(|_| "dir_missing")?;
+    let candidate = if Path::new(spec).is_absolute() {
+        PathBuf::from(spec)
+    } else if spec.starts_with("live_onair/") {
+        work_dir.join(spec)
+    } else {
+        base_dir.join(spec)
+    };
+    let canon_path = fs::canonicalize(&candidate).map_err(|_| "not_found")?;
+    if !canon_path.starts_with(&canon_base) || !canon_path.is_file() {
+        return Err("outside_live_onair");
+    }
+    let meta = fs::metadata(&canon_path).map_err(|_| "stat_failed")?;
+    if meta.len() > LIVE_ONAIR_WAV_MAX_BYTES {
+        return Err("file_too_large");
+    }
+    let bytes = fs::read(&canon_path).map_err(|_| "read_failed")?;
+    let (sr, pcm) = crate::audio::decode_wav_mono16(&bytes)?;
+    if sr != LIVE_ONAIR_WAV_SR {
+        return Err("bad_sample_rate");
+    }
+    if pcm.is_empty() {
+        return Err("empty_pcm");
+    }
+    if pcm.len() > (LIVE_ONAIR_WAV_SR as usize) * LIVE_ONAIR_WAV_MAX_SECS {
+        return Err("too_long");
+    }
+    let peak = pcm.iter().map(|&s| s.unsigned_abs()).max().unwrap_or(0);
+    if peak == 0 {
+        return Err("silent");
+    }
+    let sum_sq: f64 = pcm.iter().map(|&s| {
+        let v = s as f64 / 32768.0;
+        v * v
+    }).sum();
+    let rms = (sum_sq / pcm.len() as f64).sqrt();
+    if !rms.is_finite() || rms > 0.85 {
+        return Err("peak_over");
+    }
+    let mouth = mouth_spans_from_pcm(&pcm, sr);
+    Ok(crate::kuda::TimedUtterance {
+        voice_route: "LIVE_WAV",
+        sr,
+        pcm,
+        beep_ranges: Vec::new(),
+        mora_starts_ms: Vec::new(),
+        mouth,
     })
 }
 
@@ -1171,5 +1290,83 @@ mod tests {
         )
         .unwrap();
         assert_eq!(zh.leak_lang, "zh");
+    }
+
+    fn make_test_wav(sr: u32, samples: &[i16]) -> Vec<u8> {
+        let data_bytes = (samples.len() * 2) as u32;
+        let mut buf = Vec::with_capacity(44 + data_bytes as usize);
+        buf.extend_from_slice(b"RIFF");
+        buf.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        buf.extend_from_slice(b"WAVE");
+        buf.extend_from_slice(b"fmt ");
+        buf.extend_from_slice(&16u32.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        buf.extend_from_slice(&1u16.to_le_bytes()); // mono
+        buf.extend_from_slice(&sr.to_le_bytes());
+        buf.extend_from_slice(&(sr * 2).to_le_bytes());
+        buf.extend_from_slice(&2u16.to_le_bytes());
+        buf.extend_from_slice(&16u16.to_le_bytes());
+        buf.extend_from_slice(b"data");
+        buf.extend_from_slice(&data_bytes.to_le_bytes());
+        for &s in samples {
+            buf.extend_from_slice(&s.to_le_bytes());
+        }
+        buf
+    }
+
+    #[test]
+    fn parse_line_reads_optional_wav() {
+        let body = r#"{"seq":1,"speaker":"Mac","text":"テスト","wav":"live_onair/test.wav"}"#;
+        let line = parse_line(body).unwrap();
+        assert_eq!(line.wav.as_deref(), Some("live_onair/test.wav"));
+
+        let body2 = r#"{"seq":2,"speaker":"Mac","text":"テスト"}"#;
+        let line2 = parse_line(body2).unwrap();
+        assert_eq!(line2.wav, None);
+    }
+
+    #[test]
+    fn load_live_onair_wav_validates_and_builds_mouth() {
+        let tmp = std::env::temp_dir().join(format!("live_onair_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let dir = tmp.join("live_onair");
+        fs::create_dir_all(&dir).unwrap();
+
+        // Valid 24 kHz mono 16-bit sine wave (0.2 s)
+        let samples: Vec<i16> = (0..4800)
+            .map(|i| (((i as f64) * 440.0 * 2.0 * std::f64::consts::PI / 24000.0).sin() * 8000.0) as i16)
+            .collect();
+        let good = dir.join("ok.wav");
+        fs::write(&good, make_test_wav(24000, &samples)).unwrap();
+
+        // Relative filename, live_onair/ prefix, and absolute path all work
+        let u1 = load_live_onair_wav(&tmp, "ok.wav").unwrap();
+        assert_eq!(u1.sr, 24000);
+        assert_eq!(u1.pcm.len(), 4800);
+        assert!(!u1.mouth.is_empty());
+        assert_eq!(u1.voice_route, "LIVE_WAV");
+        assert!(load_live_onair_wav(&tmp, "live_onair/ok.wav").is_ok());
+        assert!(load_live_onair_wav(&tmp, good.to_str().unwrap()).is_ok());
+
+        // Path outside live_onair/ is rejected
+        let outside = tmp.join("escape.wav");
+        fs::write(&outside, make_test_wav(24000, &samples)).unwrap();
+        assert_eq!(load_live_onair_wav(&tmp, "../escape.wav").err(), Some("outside_live_onair"));
+        assert_eq!(load_live_onair_wav(&tmp, outside.to_str().unwrap()).err(), Some("outside_live_onair"));
+
+        // Wrong sample rate rejected
+        let bad_sr = dir.join("sr16k.wav");
+        fs::write(&bad_sr, make_test_wav(16000, &samples)).unwrap();
+        assert_eq!(load_live_onair_wav(&tmp, "sr16k.wav").err(), Some("bad_sample_rate"));
+
+        // Silent WAV rejected
+        let silent = dir.join("silent.wav");
+        fs::write(&silent, make_test_wav(24000, &vec![0i16; 2400])).unwrap();
+        assert_eq!(load_live_onair_wav(&tmp, "silent.wav").err(), Some("silent"));
+
+        // Missing file rejected
+        assert_eq!(load_live_onair_wav(&tmp, "missing.wav").err(), Some("not_found"));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

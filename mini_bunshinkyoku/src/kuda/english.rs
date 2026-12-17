@@ -1024,82 +1024,84 @@ fn rule_g2p_word(w: &str) -> Vec<(Ph, u8)> {
         }
 
         // Trigraphs & digraphs (vowels + rhotics)
-        let mut take_v = |ph: Ph, adv: usize| {
-            let st = if !stressed_assigned {
-                stressed_assigned = true;
-                1
-            } else {
-                0
-            };
-            out.push((ph, st));
-            i += adv;
-        };
+        macro_rules! take_v {
+            ($ph:expr, $adv:expr) => {{
+                let st = if !stressed_assigned {
+                    stressed_assigned = true;
+                    1
+                } else {
+                    0
+                };
+                out.push(($ph, st));
+                i += $adv;
+            }};
+        }
 
         if rem.starts_with("igh") {
-            take_v(Ph::Ay, 3);
+            take_v!(Ph::Ay, 3);
             continue;
         }
         if rem.starts_with("ough") {
-            take_v(Ph::Ow, 4);
+            take_v!(Ph::Ow, 4);
             continue;
         }
         if rem.starts_with("augh") {
-            take_v(Ph::Ao, 4);
+            take_v!(Ph::Ao, 4);
             continue;
         }
         if rem.starts_with("eer") || rem.starts_with("ear") {
-            take_v(Ph::Ih, 3);
+            take_v!(Ph::Ih, 3);
             out.push((Ph::R, 0));
             continue;
         }
         if rem.starts_with("air") || rem.starts_with("are") {
-            take_v(Ph::Eh, 3);
+            take_v!(Ph::Eh, 3);
             out.push((Ph::R, 0));
             continue;
         }
         if rem.starts_with("ee") || rem.starts_with("ea") {
-            take_v(Ph::Iy, 2);
+            take_v!(Ph::Iy, 2);
             continue;
         }
         if rem.starts_with("oo") {
             let next_k = bytes.get(i + 2).copied() == Some(b'k') || bytes.get(i + 2).copied() == Some(b'd');
-            take_v(if next_k { Ph::Uh } else { Ph::Uw }, 2);
+            take_v!(if next_k { Ph::Uh } else { Ph::Uw }, 2);
             continue;
         }
         if rem.starts_with("ai") || rem.starts_with("ay") || rem.starts_with("ei") || rem.starts_with("ey") {
-            take_v(Ph::Ey, 2);
+            take_v!(Ph::Ey, 2);
             continue;
         }
         if rem.starts_with("oa") || rem.starts_with("oe") {
-            take_v(Ph::Ow, 2);
+            take_v!(Ph::Ow, 2);
             continue;
         }
         if rem.starts_with("oi") || rem.starts_with("oy") {
-            take_v(Ph::Oy, 2);
+            take_v!(Ph::Oy, 2);
             continue;
         }
         if rem.starts_with("ou") || rem.starts_with("ow") {
             let ow_end = rem == "ow" || rem.starts_with("ow") && rem.len() == 2;
-            take_v(if ow_end { Ph::Ow } else { Ph::Aw }, 2);
+            take_v!(if ow_end { Ph::Ow } else { Ph::Aw }, 2);
             continue;
         }
         if rem.starts_with("au") || rem.starts_with("aw") {
-            take_v(Ph::Ao, 2);
+            take_v!(Ph::Ao, 2);
             continue;
         }
         if (rem.starts_with("er") || rem.starts_with("ir") || rem.starts_with("ur"))
             && !rem.as_bytes().get(2).copied().is_some_and(is_v)
         {
-            take_v(Ph::Er, 2);
+            take_v!(Ph::Er, 2);
             continue;
         }
         if rem.starts_with("ar") && !rem.as_bytes().get(2).copied().is_some_and(is_v) {
-            take_v(Ph::Aa, 2);
+            take_v!(Ph::Aa, 2);
             out.push((Ph::R, 0));
             continue;
         }
         if rem.starts_with("or") && !rem.as_bytes().get(2).copied().is_some_and(is_v) {
-            take_v(Ph::Ao, 2);
+            take_v!(Ph::Ao, 2);
             out.push((Ph::R, 0));
             continue;
         }
@@ -1180,30 +1182,30 @@ fn rule_g2p_word(w: &str) -> Vec<(Ph, u8)> {
                 } else {
                     Ph::Ae
                 };
-                take_v(ph, 1);
+                take_v!(ph, 1);
             }
             b'e' => {
                 let ph = if is_magic_target { Ph::Iy } else { Ph::Eh };
-                take_v(ph, 1);
+                take_v!(ph, 1);
             }
             b'i' => {
                 let ph = if is_magic_target { Ph::Ay } else { Ph::Ih };
-                take_v(ph, 1);
+                take_v!(ph, 1);
             }
             b'o' => {
                 let ph = if is_magic_target { Ph::Ow } else { Ph::Aa };
-                take_v(ph, 1);
+                take_v!(ph, 1);
             }
             b'u' => {
                 let ph = if is_magic_target { Ph::Uw } else { Ph::Ah };
-                take_v(ph, 1);
+                take_v!(ph, 1);
             }
             b'y' => {
                 if i == 0 && i + 1 < end_limit && is_v(bytes[i + 1]) {
                     out.push((Ph::Y, 0));
                     i += 1;
                 } else if i + 1 == end_limit && len <= 3 {
-                    take_v(Ph::Ay, 1);
+                    take_v!(Ph::Ay, 1);
                 } else {
                     out.push((Ph::Iy, 0));
                     i += 1;

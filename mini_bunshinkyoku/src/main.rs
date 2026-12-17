@@ -428,6 +428,8 @@ struct UtteranceMeta {
     /// Emotion & SFX cues from GALLERIA autonomy API (`emotion` / `sfx_cue`).
     manzai_emotion: String,
     manzai_sfx_cue: String,
+    /// Optional pre-rendered 24 kHz mono 16-bit WAV path under `<work>/live_onair/`.
+    manzai_wav: Option<String>,
 }
 
 impl UtteranceMeta {
@@ -457,6 +459,7 @@ impl UtteranceMeta {
             manzai_aizuchi: None,
             manzai_emotion: String::new(),
             manzai_sfx_cue: String::new(),
+            manzai_wav: None,
         }
     }
 }
@@ -2262,6 +2265,7 @@ fn synth_utterance(
     sub_model: &str,
     astra_rings: bool,
     is_manzai: bool,
+    pre_rendered_wav: Option<mini_bunshinkyoku::kuda::TimedUtterance>,
 ) -> Result<Utterance, String> {
     let mut opts = voices.options_for_with_gene(speaker, &cue.gene_spec);
     if let Some(v) = voice_override {
@@ -2303,7 +2307,9 @@ fn synth_utterance(
         None
     };
     let spoke_night_english = night_en_timed.is_some();
-    if !spoke_night_english
+    let used_pre_rendered_wav = pre_rendered_wav.is_some();
+    if !used_pre_rendered_wav
+        && !spoke_night_english
         && is_manzai
         && !opts.talk_mc
         && zh_leak.is_none()
@@ -2317,7 +2323,9 @@ fn synth_utterance(
     let robot = matches!(cast_role(speaker), Some(Role::Maru3 | Role::Robo));
     // Mirai scores the host only. Do not silently switch that host's voice
     // if Summit rejects a line; the caller already logs synthesis failures.
-    let mut timed = if let Some(en_ut) = night_en_timed {
+    let mut timed = if let Some(wav_ut) = pre_rendered_wav {
+        wav_ut
+    } else if let Some(en_ut) = night_en_timed {
         en_ut
     } else if opts.talk_mc && !work_dir.join("summit.off").exists() {
         solo::summit_voice_checked(spoken_kana, beep_readings)
@@ -3412,6 +3420,7 @@ fn main() {
                         meta.manzai_aizuchi = ml.aizuchi.clone();
                         meta.manzai_emotion = ml.emotion.clone();
                         meta.manzai_sfx_cue = ml.sfx_cue.clone();
+                        meta.manzai_wav = ml.wav.clone();
                         mini_bunshinkyoku::stage::cb_manzai_note(
                             &ml.role,
                             &ml.speaker,
@@ -3652,6 +3661,27 @@ fn main() {
                             if meta.manzai_seq > 0 {
                                 manzai_gate.timing(meta.manzai_seq, "synth_start");
                             }
+                            let mut wav_fallback_reason: Option<String> = None;
+                            let pre_rendered_wav = if let Some(ref wav_spec) = meta.manzai_wav {
+                                if state != AirState::Live {
+                                    wav_fallback_reason = Some("wav_fallback:state_not_live".to_string());
+                                    None
+                                } else {
+                                    match mini_bunshinkyoku::manzai::load_live_onair_wav(&cfg.work_dir, wav_spec) {
+                                        Ok(wav_ut) => Some(wav_ut),
+                                        Err(why) => {
+                                            eprintln!(
+                                                "[live_onair] wav fallback seq={} spec={} reason={}",
+                                                meta.manzai_seq, wav_spec, why
+                                            );
+                                            wav_fallback_reason = Some(format!("wav_fallback:{}", why));
+                                            None
+                                        }
+                                    }
+                                }
+                            } else {
+                                None
+                            };
                             let synth_result = synth_utterance(
                                 air_id,
                                 &cfg.scripts_dir,
@@ -3682,6 +3712,7 @@ fn main() {
                                 &meta.manzai_model,
                                 astra_spot::enabled(src_tag, meta.line_no, state),
                                 meta.manzai_seq > 0,
+                                pre_rendered_wav,
                             );
                             if meta.manzai_seq > 0 {
                                 manzai_gate.timing(meta.manzai_seq, "synth_end");
@@ -3699,7 +3730,8 @@ fn main() {
                                     }
                                     utt.script_id = meta.script_id.clone();
                                     if meta.manzai_seq > 0 {
-                                        manzai_gate.ack(meta.manzai_seq, "queued", "", 0, 0);
+                                        let ack_reason = wav_fallback_reason.as_deref().unwrap_or("");
+                                        manzai_gate.ack(meta.manzai_seq, "queued", ack_reason, 0, 0);
                                     }
                                     if meta.manzai_seq > 0 {
                                         manzai_gate.timing(meta.manzai_seq, "queued");
@@ -4667,6 +4699,7 @@ fn manzai_solo_preserves_masks_and_other_speakers() {
             "",
             false,
             spool,
+            None,
         )
         .unwrap()
     };
@@ -4689,6 +4722,7 @@ fn manzai_solo_preserves_masks_and_other_speakers() {
         "",
         false,
         true,
+        None,
     );
     assert!(
         matches!(rejected, Err(ref message) if message.starts_with("summit_mc_rejected: unsupported")),
@@ -5064,6 +5098,7 @@ fn summit_mc_caller_accepts_loanwords_and_extended_holds() {
             9, Path::new("scripts"), &work, &bank, AirState::Live, "司会",
             &display, &reading, &[], "", SceneCue::default(), "", None, None, "",
             "", false, true,
+            None,
         ).unwrap_or_else(|err| panic!("MC line {raw:?}: {err}"))
     };
     for raw in ["ウォーター", "うぉーたー", "ウェブ", "うぇぶ", "ウィンドウズ", "ねぇぇ", "ティ", "シェ"] {
