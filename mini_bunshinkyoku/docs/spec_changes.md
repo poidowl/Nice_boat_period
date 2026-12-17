@@ -421,6 +421,10 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - files: mini_bunshinkyoku/scripts/render_sub_pgm.py
 - off: none named
 
+## 2b55da6 2026-12-17 20:56 JST - LIVE: give PC and Mac separate blinded comparisons and air checked local comedy through normal LLM guards
+- files: mini_bunshinkyoku/scripts/live_onair.py
+- off: live_duo.off
+
 ## Off switches referenced in code
 
 - air_watch.off: live dir absent; in mini_bunshinkyoku/scripts/air_watch.py
@@ -446,6 +450,7 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - kikaku.off: live dir present (OFF now); in mini_bunshinkyoku/scripts/manzai_selfportrait.py, mini_bunshinkyoku/scripts/test_livecoding.py
 - left_changelog.off: live dir absent; in mini_bunshinkyoku/src/selfportrait.rs
 - live_autodeploy.off: live dir absent; in mini_bunshinkyoku/scripts/live_autodeploy.py
+- live_duo.off: live dir absent; in mini_bunshinkyoku/scripts/live_onair.py
 - live_onair.off: live dir absent; in mini_bunshinkyoku/scripts/live_onair.py
 - m1_clock.off: live dir absent; in mini_bunshinkyoku/src/m1_meter.rs
 - m1_meter.off: live dir absent; in mini_bunshinkyoku/src/m1_meter.rs
