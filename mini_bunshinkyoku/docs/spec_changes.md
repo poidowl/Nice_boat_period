@@ -168,6 +168,11 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - files: mini_bunshinkyoku/src/kuda/akina.cjs
 - off: none named
 
+## 7b14969 2026-12-17 12:06 JST - feat(mc): ぬくみのささやきに母音ごとの笑みを加える
+  Move spectral peaks into and out of the nucleus before FS01 emission. Keep the AKINA timing, unvoiced segments and Sparkless restart policy.
+- files: mini_bunshinkyoku/src/kuda/akina.cjs
+- off: none named
+
 ## Off switches referenced in code
 
 - air_watch.off: live dir absent; in mini_bunshinkyoku/scripts/air_watch.py
