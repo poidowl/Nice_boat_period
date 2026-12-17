@@ -358,6 +358,13 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - files: mini_bunshinkyoku/src/kuda/akina.cjs
 - off: none named
 
+## bd06fe1 2026-12-17 16:38 JST - feat(akina): 36-band demon_resolver wisps + eliminate voiced-edge hiss spike (R8b) (#160)
+  * feat(akina): add demon_resolver rising & swaying smoke-wisp filaments (R6)
+  * feat(akina): 36-band fine ERB residual wisps + organic laryngeal micro-vibrato/shimmer (R7)
+  * fix(akina): eliminate +10.4 dB voiced-edge hiss spike (シュッ↑) and 80ms trailing noise pads (R8b)
+- files: mini_bunshinkyoku/src/kuda/akina.cjs
+- off: none named
+
 ## Off switches referenced in code
 
 - air_watch.off: live dir absent; in mini_bunshinkyoku/scripts/air_watch.py
