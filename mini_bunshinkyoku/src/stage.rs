@@ -1117,6 +1117,8 @@ impl StageWorld {
             let band_x0 = CROP_CENTRE_X + dx - CROP_HALF_W;
             let band_x1 = CROP_CENTRE_X + dx + CROP_HALF_W;
             let stage_cx = view_x(GUEST_MARK_X, self.camera_x) + dx;
+            draw_background_main_shows(buf, stage_cx, band_x0, band_x1, frame_idx);
+            draw_zenza_mekuri_and_maki_cue(buf, band_x0, band_x1, frame_idx);
             let dry_ice_on = sign_state.has_dry_ice_smoke();
             if sign_state.is_festive() {
                 draw_showbiz_searchlights(buf, band_x0, band_x1, frame_idx);
@@ -3799,6 +3801,200 @@ fn draw_thin_laser(
             // Soft outer halo + razor-thin 1px laser core
             fill_rect(buf, x - 1, y, 3, 2, c, 36);
             fill_rect(buf, x, y, 1, 2, c, 175);
+        }
+    }
+}
+
+/// Recessed glass-walled Studio B window cycling autonomously through 5 completely different
+/// TV programs (`NEWS`, `COOK`, `QUIZ`, `SUMO`, `WEATHER`) behind the endless foreground opening act!
+/// Every RGB channel is kept strictly disjoint from `skin` (`r > 220`), `cyan`, and `fur` thresholds.
+fn draw_background_main_shows(
+    buf: &mut [u8],
+    stage_cx: i32,
+    band_x0: i32,
+    band_x1: i32,
+    frame_idx: u64,
+) {
+    let win_w = 224.min((band_x1 - band_x0 - 36).max(120));
+    let win_h = 104;
+    let wx = (stage_cx - win_w / 2).clamp(band_x0 + 18, band_x1 - win_w - 18);
+    let wy = 148;
+    let show_idx = ((frame_idx / 180) % 5) as usize;
+    const SHOW_NAMES: [&str; 5] = ["NEWS", "COOK", "QUIZ", "SUMO", "WEATHER"];
+    let title = format!("MAIN: {}", SHOW_NAMES[show_idx]);
+
+    // Metallic studio-window bezel + dark recessed interior
+    fill_rect(buf, wx - 4, wy - 4, win_w + 8, win_h + 8, [44, 50, 66], 230);
+    fill_rect(buf, wx, wy, win_w, win_h, [18, 24, 40], 225);
+
+    // Inner show-specific set (strictly inside wx+2..wx+win_w-2, wy+18..wy+win_h-2)
+    let ix = wx + 2;
+    let iy = wy + 18;
+    let iw = win_w - 4;
+    let ih = win_h - 20;
+    let t = frame_idx as i32;
+    match show_idx {
+        0 => {
+            // NEWS: anchor silhouette at blue desk + scrolling crimson breaking ticker
+            fill_rect(buf, ix, iy, iw, ih, [20, 34, 68], 220);
+            fill_rect(buf, ix + 10, iy + 8, 56, 32, [38, 66, 118], 215);
+            fill_rect(buf, ix + 16, iy + 18, 12, 16, [72, 128, 192], 220);
+            fill_rect(buf, ix + 34, iy + 14, 14, 20, [56, 168, 124], 220);
+            // News anchor silhouette
+            let ax = ix + iw / 2 + 18;
+            fill_circle(buf, ax, iy + 30, 9, [26, 30, 44], 235);
+            fill_rect(buf, ax - 15, iy + 39, 30, 22, [26, 30, 44], 235);
+            fill_rect(buf, ix + 24, iy + 54, iw - 48, 14, [42, 74, 132], 230);
+            // Scrolling breaking-news ticker bar
+            fill_rect(buf, ix, iy + ih - 14, iw, 12, [176, 32, 48], 235);
+            let tick_x = ix + iw - ((t * 3) % (iw + 48));
+            for seg in 0..4 {
+                let sx = tick_x + seg * 18;
+                if sx >= ix + 2 && sx + 10 < ix + iw {
+                    fill_rect(buf, sx, iy + ih - 10, 10, 4, [212, 198, 144], 230);
+                }
+            }
+        }
+        1 => {
+            // COOK: warm kitchen tile backdrop, chef hat silhouette, simmering pot & rising steam
+            fill_rect(buf, ix, iy, iw, ih, [64, 42, 24], 220);
+            fill_rect(buf, ix, iy + 54, iw, ih - 54, [96, 72, 46], 230);
+            // Chef silhouette + tall white-ish toque (r <= 212)
+            let cx = ix + iw / 2 - 28;
+            fill_rect(buf, cx - 7, iy + 8, 14, 16, [206, 204, 190], 235);
+            fill_rect(buf, cx - 9, iy + 22, 18, 4, [188, 184, 168], 235);
+            fill_circle(buf, cx, iy + 34, 8, [30, 28, 34], 235);
+            fill_rect(buf, cx - 14, iy + 42, 28, 14, [196, 192, 178], 230);
+            // Simmering pot + glowing stove flame + rising wavy steam
+            let px = ix + iw / 2 + 28;
+            fill_rect(buf, px - 18, iy + 42, 36, 16, [120, 128, 144], 235);
+            fill_rect(buf, px - 22, iy + 44, 44, 3, [156, 164, 178], 235);
+            fill_rect(buf, px - 12, iy + 58, 24, 3, [208, 104, 34], 235);
+            for s in 0..3 {
+                let sy = iy + 36 - ((t / 2 + s * 9) % 24);
+                let sx = px - 10 + s * 10 + (((frame_idx as f32 * 0.15 + s as f32).sin() * 4.0) as i32);
+                fill_circle(buf, sx, sy, 4, [208, 212, 224], 150);
+            }
+        }
+        2 => {
+            // QUIZ: 3 buzzing contestant podiums, flashing answer tiles, spinning beacon
+            fill_rect(buf, ix, iy, iw, ih, [44, 22, 68], 225);
+            const TILE_COLORS: [[u8; 3]; 4] = [
+                [196, 48, 86],
+                [48, 132, 206],
+                [52, 186, 112],
+                [210, 168, 34],
+            ];
+            let active = ((frame_idx / 12) % 4) as usize;
+            for k in 0..4usize {
+                let tx = ix + 24 + (k as i32) * 44;
+                let alpha = if k == active { 235 } else { 115 };
+                fill_rect(buf, tx, iy + 8, 34, 20, TILE_COLORS[k], alpha);
+            }
+            // 3 contestant silhouettes behind glowing podiums
+            for p in 0..3i32 {
+                let px = ix + 44 + p * 66;
+                fill_circle(buf, px, iy + 42, 7, [22, 20, 34], 235);
+                fill_rect(buf, px - 11, iy + 49, 22, 10, [22, 20, 34], 235);
+                let buzz = (frame_idx / 18 + p as u64) % 3 == 0;
+                fill_rect(buf, px - 16, iy + 58, 32, 20, if buzz { [210, 168, 34] } else { [66, 52, 108] }, 230);
+            }
+        }
+        3 => {
+            // SUMO: hanging shrine canopy, clay dohyo ring, two wrestlers facing off
+            fill_rect(buf, ix, iy, iw, ih, [42, 34, 28], 225);
+            // Overhead canopy + tassels
+            fill_rect(buf, ix + 34, iy + 4, iw - 68, 12, [96, 72, 42], 235);
+            fill_rect(buf, ix + 34, iy + 16, 4, 18, [186, 42, 48], 235);
+            fill_rect(buf, ix + iw - 38, iy + 16, 4, 18, [64, 152, 86], 235);
+            // Clay ring floor
+            fill_ellipse_clamped(buf, ix + iw / 2, iy + 68, 86, 18, ix, ix + iw, iy + ih, [186, 154, 106], 225);
+            // Wrestler silhouettes lunging gently toward center
+            let lunge = (((frame_idx as f32 * 0.16).sin() * 6.0) as i32).abs();
+            let lx = ix + iw / 2 - 28 + lunge;
+            let rx = ix + iw / 2 + 28 - lunge;
+            fill_circle(buf, lx, iy + 42, 8, [30, 26, 26], 235);
+            fill_rect(buf, lx - 10, iy + 48, 20, 18, [30, 26, 26], 235);
+            fill_circle(buf, rx, iy + 42, 8, [30, 26, 26], 235);
+            fill_rect(buf, rx - 10, iy + 48, 20, 18, [30, 26, 26], 235);
+            // Gyoji fan accent
+            fill_circle(buf, ix + iw / 2, iy + 52, 5, [206, 168, 42], 235);
+        }
+        _ => {
+            // WEATHER: deep sky board, emerald stylized island, drifting clouds, sun & rain bars
+            fill_rect(buf, ix, iy, iw, ih, [22, 52, 78], 220);
+            fill_rect(buf, ix + 84, iy + 22, 34, 48, [56, 148, 88], 220);
+            fill_rect(buf, ix + 108, iy + 14, 24, 20, [56, 148, 88], 220);
+            // Sun symbol
+            fill_circle(buf, ix + 44, iy + 26, 11, [212, 168, 38], 230);
+            // Drifting cloud bank
+            let cx = ix + 110 + ((t / 2) % 68) - 24;
+            fill_circle(buf, cx, iy + 30, 10, [198, 208, 224], 215);
+            fill_circle(buf, cx + 12, iy + 32, 8, [198, 208, 224], 215);
+            // Rain ticks
+            for r in 0..4 {
+                let ry = iy + 44 + ((t * 2 + r * 7) % 24);
+                fill_rect(buf, cx - 2 + r * 6, ry, 2, 5, [86, 148, 212], 215);
+            }
+            // Presenter silhouette on right
+            fill_circle(buf, ix + iw - 30, iy + 36, 7, [26, 30, 42], 235);
+            fill_rect(buf, ix + iw - 40, iy + 43, 20, 34, [26, 30, 42], 235);
+        }
+    }
+
+    // Subtle glass reflection sheen & top-bar live indicator
+    for stripe in 0..2 {
+        let rx = wx + 28 + stripe * 96;
+        fill_rect(buf, rx, wy + 18, 12, win_h - 20, [202, 214, 232], 14);
+    }
+    fill_rect(buf, wx, wy, win_w, 16, [24, 28, 42], 235);
+    let tally_on = (frame_idx / 10) % 2 == 0;
+    fill_circle(
+        buf,
+        wx + 10,
+        wy + 8,
+        3,
+        if tally_on { [208, 38, 52] } else { [84, 28, 34] },
+        245,
+    );
+    draw_ascii(buf, wx + 18, wy + 4, 1, &title, [212, 214, 224]);
+    // Thin subtle vertical glass mullion dividing the control booth window
+    fill_rect(buf, wx + win_w / 2, wy + 16, 2, win_h - 16, [44, 50, 66], 165);
+}
+
+/// Wooden Yose `前座` (opening-act) flip-card stand at the left stage corner + impatient
+/// stagehand `MAKI!` cue card peeking from the right wing whenever the background TV show moves on.
+fn draw_zenza_mekuri_and_maki_cue(
+    buf: &mut [u8],
+    band_x0: i32,
+    band_x1: i32,
+    frame_idx: u64,
+) {
+    // Left-corner Yose `ZENZA` (前座) mekuri stand
+    let mx = (band_x0 + 8).max(band_x0 + 2);
+    let my = 414;
+    if mx + 44 < band_x1 - 4 {
+        fill_rect(buf, mx, my, 40, 50, [86, 56, 30], 240);
+        fill_rect(buf, mx + 3, my + 4, 34, 40, [204, 198, 174], 240);
+        draw_ascii(buf, mx + 5, my + 12, 1, "ZENZA", [34, 36, 48]);
+        fill_rect(buf, mx + 6, my + 24, 28, 2, [176, 36, 48], 220);
+        draw_ascii(buf, mx + 8, my + 30, 1, "OPEN", [64, 62, 72]);
+    }
+
+    // Impatient stagehand `MAKI!` cue card peeking from the right wing during the back half of each show
+    let phase = frame_idx % 180;
+    if phase >= 115 {
+        const URGENCY: [&str; 4] = ["MAKI!", "NEXT!", "WRAP!", "GO!"];
+        let label = URGENCY[((frame_idx / 180) as usize) % URGENCY.len()];
+        let peek = ((phase - 115).min(12) as i32) * 5;
+        let bob = (((frame_idx as f32) * 0.35).sin() * 4.0) as i32;
+        let cx = (band_x1 - peek - 6).max(band_x0 + 20);
+        let cy = 358 + bob;
+        let cw = 52.min(band_x1 - cx - 2);
+        if cw >= 28 {
+            fill_rect(buf, cx - 2, cy - 2, cw + 4, 28, [196, 36, 52], 235);
+            fill_rect(buf, cx, cy, cw, 24, [212, 206, 178], 245);
+            draw_ascii(buf, cx + 6, cy + 8, 1, label, [34, 30, 42]);
         }
     }
 }
@@ -7078,6 +7274,36 @@ mod layout_p1206_tests {
             }
         }
         assert!(laser_diff > 60, "sweeping concert laser beams must visibly illuminate the upper stage rig");
+        // Verify all 5 autonomous background MAIN LIVE programs render visibly behind the endless opening act
+        let mut prev_win = Vec::new();
+        for s in 0..5u64 {
+            let mut w_on = StageWorld::new();
+            w_on.set_studio_sign_on_for_test(true);
+            let mut w_off = StageWorld::new();
+            w_off.set_studio_sign_on_for_test(false);
+            let mut b_on = vec![0u8; FRAME_BYTES];
+            let mut b_off = vec![0u8; FRAME_BYTES];
+            let idle_cue = SceneCue::infer("Mac", "ほな前座の掴みいくでー", AirState::Live, "kotatsu");
+            let f = s * 180 + 130;
+            w_on.step_and_render(&mut b_on, AirState::Live, f, "Mac", 0.5, &idle_cue, None, "Gemma4");
+            w_off.step_and_render(&mut b_off, AirState::Live, f, "Mac", 0.5, &idle_cue, None, "Gemma4");
+            let mut win_diff = 0usize;
+            let mut snap = Vec::new();
+            for y in 152..248usize {
+                for x in 540..740usize {
+                    let idx = (y * WIDTH + x) * 4;
+                    if b_on[idx..idx + 3] != b_off[idx..idx + 3] {
+                        win_diff += 1;
+                    }
+                    snap.extend_from_slice(&b_on[idx..idx + 3]);
+                }
+            }
+            assert!(win_diff > 500, "background MAIN LIVE program slot {s} must visibly render behind the duo");
+            if !prev_win.is_empty() {
+                assert_ne!(snap, prev_win, "background MAIN LIVE program slot {s} must differ from previous show");
+            }
+            prev_win = snap;
+        }
         assert_ne!(buf_on, buf_off, "split-flap studio cue sign, Kusudama, dry-ice smoke & scoreboard must visibly light the set and turn off cleanly");
     }
 }
