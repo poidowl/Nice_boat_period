@@ -1282,6 +1282,8 @@ class Show:
         self._active_dig: rd.TurnDigPlan | None = None
         self._active_pulse_sync: mm.VisualPulseSync | None = None
         self._active_role: str | None = None
+        self._round_viewer_comments: list[dict] = []
+        self._round_viewer_topic: str = ""
         self._round_turn_idx: int = 0
         self._round_total_turns: int = 8
         self._round_nori_used: bool = False
@@ -2967,6 +2969,17 @@ class Show:
                         pulse_sync=self._active_pulse_sync,
                         prev_air_end_ms=prev_end_ms,
                     )
+                elif self._active_dig is not None and self._active_dig.kind in (
+                    "entertainer_comment_pulse_chime",
+                    "entertainer_comment_pulse_laugh",
+                ):
+                    refined_gap = mm.align_comment_intrusion_gap(
+                        is_chime_step=(self._active_dig.kind == "entertainer_comment_pulse_chime"),
+                        ja_text=r["text"],
+                        refined_gap_ms=refined_gap,
+                        pulse_sync=self._active_pulse_sync,
+                        prev_air_end_ms=prev_end_ms,
+                    )
                 else:
                     refined_gap = mm.align_gap_to_visual_pulse(
                         speaker=SPEAKER[k],
@@ -3399,12 +3412,14 @@ class Show:
             piece_turn = 0
             full_code = ""
             unveil_active = False
+            has_viewer_intrusion = bool(self._round_viewer_comments or self._round_viewer_topic)
             if cp.coop_on(self.work):
                 dg = cp.live_studio_digest(self.work) or {}
                 jf = dg.get("just_finished") or {}
                 unveil_active = bool(isinstance(jf, dict) and jf.get("active"))
+                canvas_code = (dg.get("full_code") or "") or (str(jf.get("code") or "") if unveil_active else "")
                 if role in ("drawer", "watcher") or unveil_active:
-                    full_code = (dg.get("full_code") or "") or (str(jf.get("code") or "") if unveil_active else "")
+                    full_code = canvas_code
                     if full_code:
                         anchors = mm.extract_code_anchors(full_code, max_items=3)
                     last_fumble = str(dg.get("last_fumble") or "")
@@ -3416,8 +3431,8 @@ class Show:
                     line_target = int(dg.get("line_target") or (jf.get("lines") if unveil_active else 0) or 0)
                     piece_turn = int(dg.get("turn") or (jf.get("turns") if unveil_active else 0) or 0)
                 if rd.visual_sync_on(self.work):
-                    pulse_sync = mm.analyze_visual_pulse_sync(self.work, full_code)
-                    if not (role in ("drawer", "watcher") or pulse_sync.live_fresh or unveil_active):
+                    pulse_sync = mm.analyze_visual_pulse_sync(self.work, canvas_code)
+                    if not (role in ("drawer", "watcher") or pulse_sync.live_fresh or unveil_active or has_viewer_intrusion):
                         pulse_sync = None
             self._active_pulse_sync = pulse_sync
             round_ja = [t for _, t in self.lines[self._round_start_lines:]]
@@ -3463,6 +3478,8 @@ class Show:
                 pulse_zone_ja=(ps.zone_ja if ps is not None else ""),
                 pulse_period_s=(round(ps.period_ms / 1000.0, 1) if (ps is not None and ps.period_ms > 0) else 0.0),
                 pulse_spam=bool(ps is not None and ps.spam),
+                popped_comments=self._round_viewer_comments,
+                viewer_topic=self._round_viewer_topic,
             )
         else:
             self._active_dig = None
@@ -3501,6 +3518,8 @@ class Show:
             self.inject.accept_orders = sp.roulette_on(self.work)
             self.inject.accept_targets = sp.sumgame_on(self.work)
         viewer_topic, comments = self.inject.pop_round() if self.inject else (None, [])
+        self._round_viewer_comments = list(comments or [])
+        self._round_viewer_topic = str(viewer_topic or "")
         if self.inject:
             for o in self.inject.take_orders():
                 # 視聴者の注文は外部由来の文字列なので、司会の行は kind=llm。流れたものだけルーレットの注文になる。
@@ -3764,6 +3783,8 @@ class Show:
         # コメントとお題は外部由来の文字列なので、司会の行は kind=llm（禁止語に当たったら NICE_BOAT）。
         # 拾うのは常にラウンドの頭だけ。ラウンドの途中に来たコメントは次の頭まで待つだけで、待ち時間は増えない。
         viewer_topic, comments = self.inject.pop_round() if self.inject else (None, [])
+        self._round_viewer_comments = list(comments or [])
+        self._round_viewer_topic = str(viewer_topic or "")
         if viewer_topic:
             topic = viewer_topic
             self.topics_used.append(topic)

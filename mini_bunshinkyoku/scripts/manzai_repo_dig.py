@@ -695,6 +695,9 @@ class EntertainerSnapshot:
     arena_p1_wins: int = 0
     arena_p2_wins: int = 0
     arena_deficit_hp: int = 0
+    comment_target_to: str = "both"
+    comment_snippet_ja: str = ""
+    comment_is_topic_req: bool = False
 
 
 @dataclass(frozen=True)
@@ -2118,14 +2121,102 @@ def jst_hospitality_profile(now_ts: float | None = None) -> tuple[int, str, str,
     return jst_hour, "kotatsu", "oden", "おでん", "midnight cabaret", "深夜の寄席"
 
 
+def _extract_screened_viewer_intrusion(
+    work: Path,
+    *,
+    popped_comments: list[dict] | None = None,
+    viewer_topic: str = "",
+    round_no: int = 0,
+) -> tuple[int, str, str, str, bool]:
+    """`InjectQueue.pop_round()` 済みの当ラウンド検問通過コメント、または `<work>/manzai_inject/*.json` の
+    未消費ファイルから `cm.screen()` を通過した安全なコメント情報 `(count, token, target_to, snippet_ja, is_topic_req)` を非破壊抽出する。
+    検問NG（プロンプト注入等）のファイルは完全に無視する。"""
+    import hashlib
+    clean_items: list[tuple[str, str, bool]] = []
+    token_src = ""
+
+    vt_raw = (viewer_topic or "").strip()
+    if vt_raw:
+        ok_vt, _ = cm.screen(vt_raw)
+        safe_vt = sanitize_fossil_text(ok_vt or "", max_chars=16)
+        if safe_vt and is_prompt_hygiene_clean(safe_vt):
+            clean_items.append(("both", safe_vt, True))
+            token_src = f"r{max(0, int(round_no))}_vt_{hashlib.sha1(safe_vt.encode('utf-8')).hexdigest()[:8]}"
+
+    for c in (popped_comments or []):
+        if not isinstance(c, dict):
+            continue
+        raw_t = str(c.get("text") or "").strip()
+        if not raw_t:
+            continue
+        ok_t, _ = cm.screen(raw_t)
+        safe_t = sanitize_fossil_text(ok_t or "", max_chars=18)
+        if not safe_t or not is_prompt_hygiene_clean(safe_t):
+            continue
+        raw_to = str(c.get("to") or "").strip().lower()
+        to_norm = raw_to if raw_to in ("maru3", "robo", "both") else cm.infer_to(safe_t)
+        clean_items.append((to_norm, safe_t, False))
+        if not token_src:
+            token_src = f"r{max(0, int(round_no))}_cm_{hashlib.sha1(safe_t.encode('utf-8')).hexdigest()[:8]}"
+
+    if clean_items:
+        tgt, snip, is_tp = clean_items[-1]
+        return len(clean_items), token_src, tgt, snip, is_tp
+
+    inj_dir = Path(work) / "manzai_inject"
+    if not inj_dir.is_dir():
+        return 0, "", "both", "", False
+    try:
+        inj_files = sorted(p for p in inj_dir.iterdir() if p.suffix == ".json" and p.is_file())[:16]
+    except OSError:
+        return 0, "", "both", "", False
+
+    last_stem = ""
+    for p in inj_files:
+        obj = _read_json_dict(p)
+        raw_t = str(obj.get("text") or "").strip()
+        if not raw_t:
+            continue
+        tp_cand = cm.extract_topic(raw_t)
+        if tp_cand:
+            safe_tp = sanitize_fossil_text(tp_cand, max_chars=16)
+            if safe_tp and is_prompt_hygiene_clean(safe_tp):
+                clean_items.append(("both", safe_tp, True))
+                last_stem = p.stem[:24]
+            continue
+        ok_t, _ = cm.screen(raw_t)
+        safe_t = sanitize_fossil_text(ok_t or "", max_chars=18)
+        if not safe_t or not is_prompt_hygiene_clean(safe_t):
+            continue
+        raw_to = str(obj.get("to") or "").strip().lower()
+        if raw_to in ("pc", "robo"):
+            to_norm = "robo"
+        elif raw_to in ("mac", "maru3"):
+            to_norm = "maru3"
+        elif raw_to == "both":
+            to_norm = "both"
+        else:
+            to_norm = cm.infer_to(safe_t)
+        clean_items.append((to_norm, safe_t, False))
+        last_stem = p.stem[:24]
+
+    if not clean_items:
+        return 0, "", "both", "", False
+    tgt, snip, is_tp = clean_items[-1]
+    return len(clean_items), (last_stem or "disk"), tgt, snip, is_tp
+
+
 def analyze_entertainer_telemetry(
     work: Path,
     *,
     consumed_ent_keys: set[str] | frozenset[str] = frozenset(),
     now_ts: float | None = None,
+    popped_comments: list[dict] | None = None,
+    viewer_topic: str = "",
+    round_no: int = 0,
 ) -> EntertainerSnapshot:
     """`<work>` 内の 3D 共同制作状態 (`coop_build/state.json`, `browser_src/module_status.json`)、
-    放送フレーム動き率 (`air_log.jsonl` の `motion_pct`)、視聴者コメント待機箱 (`manzai_inject/*.json`) を
+    放送フレーム動き率 (`air_log.jsonl` の `motion_pct`)、視聴者コメント待機箱 (`manzai_inject/*.json` および当ラウンドpop済みコメント) を
     非破壊で診断し、今この瞬間に劇場全体で仕掛けるべきショーマン演出を決定する。"""
     w = Path(work)
     jst_h, hosp_theme, hosp_prop, hosp_kw, slot_en, slot_ja = jst_hospitality_profile(now_ts)
@@ -2143,8 +2234,12 @@ def analyze_entertainer_telemetry(
                 latest_inject_stem = inj_files[-1].stem[:24]
         except OSError:
             pending_comments = 0
-    if pending_comments > 0:
-        facts.append(float(pending_comments))
+    screened_cnt, screened_tok, cm_target, cm_snip, cm_is_tp = _extract_screened_viewer_intrusion(
+        w, popped_comments=popped_comments, viewer_topic=viewer_topic, round_no=round_no
+    )
+    eff_comments = max(pending_comments, screened_cnt)
+    if eff_comments > 0:
+        facts.append(float(eff_comments))
 
     # 2) Three.js 共同制作キャンバス (`coop_build/state.json` & `browser_src/module_status.json`)
     coop = _read_json_dict(w / "coop_build" / "state.json")
@@ -2340,6 +2435,49 @@ def analyze_entertainer_telemetry(
                 pulse_period_s=p_sec,
                 pulse_zone_ja=p_z_ja,
                 pulse_zone_en=p_z_en,
+            )
+
+    # 優先順位1.8: 視聴者コメント (`manzai_inject` または `pop_round()` 直後) が到着し、かつ画面で `STAGE.pulse`
+    # クライマックスが稼働中のときに発火する『客席コメント乱入シンクロ芸 (`comment_pulse_sync`)』！
+    # （`STAGE.pulse` 非稼働時は従来どおり下の `crowd_showtime` へフォールスルーして既存テスト互換を100%維持する）
+    if not browser_broken and screened_cnt > 0 and visual_sync_on(w):
+        ts_cm = time.time() if now_ts is None else float(now_ts)
+        active_canvas_code = code_str if code_str.strip() else str(coop.get("last_code") or "")
+        try:
+            import manzai_mastery as _mm
+            ps_cm = _mm.analyze_visual_pulse_sync(w, active_canvas_code, now_ms=int(ts_cm * 1000))
+        except Exception:
+            ps_cm = None
+        cm_sync_key = f"comment_pulse:{screened_tok}"
+        if ps_cm is not None and ps_cm.active and not ps_cm.spam and cm_sync_key not in consumed_ent_keys:
+            p_sec_cm = round((ps_cm.period_ms / 1000.0), 1) if ps_cm.period_ms > 0 else 5.0
+            return EntertainerSnapshot(
+                mode="comment_pulse_sync",
+                event_key=cm_sync_key,
+                has_urgent_cue=True,
+                theme="breeze",
+                prop="tea",
+                prop_ja_kw="お茶",
+                blocking="wide",
+                sfx_cue="chime",
+                emotion="excited",
+                piece_n=piece_n,
+                code_lines=code_lines,
+                line_target=line_target,
+                progress_pct=progress_pct,
+                avg_motion_pct=avg_motion,
+                pending_comments=eff_comments,
+                jst_hour=jst_h,
+                slot_en=slot_en,
+                slot_ja=slot_ja,
+                facts=tuple(facts),
+                pulse_active=True,
+                pulse_period_s=p_sec_cm,
+                pulse_zone_ja=ps_cm.zone_ja,
+                pulse_zone_en=ps_cm.zone_en,
+                comment_target_to=cm_target,
+                comment_snippet_ja=cm_snip,
+                comment_is_topic_req=cm_is_tp,
             )
 
     # 優先順位2: 3D作品が完成間近 (>=75%, >=12行) のドラムロール付き引き全景お披露目 (`canvas_unveil`)
@@ -2544,6 +2682,114 @@ def _build_entertainer_show_plan(
             ent_prop=snap.prop,
             ent_blocking="swap",
             ent_cue_ja="アリーナ決着切り返し",
+            ent_round_no=round_no,
+            ent_turn_idx=turn_idx,
+            ent_event_key=snap.event_key,
+        )
+
+    if snap.mode == "comment_pulse_sync":
+        p_sec = snap.pulse_period_s if snap.pulse_period_s > 0.0 else 5.0
+        z_ja = snap.pulse_zone_ja or "画面ど真ん中"
+        z_en = snap.pulse_zone_en or "dead-center on canvas"
+        tgt = snap.comment_target_to or "both"
+        snip = snap.comment_snippet_ja
+        snip_ref_ja = f"「{snip}」って" if snip else "熱い"
+        if tgt == "maru3":
+            tgt_en, tgt_ja = "aimed straight at Mac", ("ワシ宛てに" if speaker_key == "maru3" else "相方のMac宛てに")
+        elif tgt == "robo":
+            tgt_en, tgt_ja = "aimed straight at PC", ("ボク宛てに" if speaker_key == "robo" else "相方のPC宛てに")
+        else:
+            tgt_en, tgt_ja = "aimed at both of us", "コンビ二人宛てに"
+
+        if not is_followup_ride:
+            if tgt in ("maru3", "robo") and tgt == speaker_key:
+                angle_en = (
+                    "Brag happily that the viewer message is cheering FOR YOU and claim the periodic canvas flash is applauding your fan club! "
+                )
+                angle_ja = (
+                    f"『おっとチャイム鳴ったで！{z_ja}がドカンと光った瞬間に客席から{tgt_ja}{snip_ref_ja}生コメント飛び込んできたわ、"
+                    f"照明さん{thm_ja}で客席照らして熱い{prp_kw}出せ、画面までファンサービスで光っとるがな！』と得意げに客席へ手を振れ。"
+                )
+            elif tgt in ("maru3", "robo"):
+                angle_en = (
+                    "Tease your partner playfully that an audience member just called THEM out right as the canvas flashed! "
+                )
+                angle_ja = (
+                    f"『おっとチャイム鳴ったで！{z_ja}が光った拍子に客席から{tgt_ja}{snip_ref_ja}直球コメント飛んできたわ、"
+                    f"照明さん{thm_ja}で客席明るくして机に{prp_kw}出せ！』と相方をニヤニヤ指差して客席を迎え入れろ。"
+                )
+            else:
+                angle_en = (
+                    "Welcome the live viewer intrusion like a sharp Osaka yose headliner and claim the canvas flash lit the house lights right on cue! "
+                )
+                angle_ja = (
+                    f"『おっとチャイム鳴ったで！約{p_sec:.1f}秒周期で{z_ja}が光った瞬間に客席から{tgt_ja}{snip_ref_ja}生コメント乱入や、"
+                    f"照明さん{thm_ja}で客席照らして名物の{prp_kw}でおもてなしや！』と華やかに客席を巻き込め。"
+                )
+            return TurnDigPlan(
+                kind="entertainer_comment_pulse_chime",
+                en_note=(
+                    f"[AUDIENCE COMMENT INTRUSION SYNC 1/2 - CHIME & HOUSE-LIGHTS UP] Ding-dong! Right on the ~{p_sec:.1f}s visual flash at {z_en}, "
+                    f"a live viewer message ({tgt_en}, {max(1, snap.pending_comments)} in house) just interrupted our set! "
+                    f"Flip the theater house lights to {thm_en} on {blk_en} and serve a {prp_en} on the desk! "
+                    + angle_en + "(Write plain ASCII English only.)"
+                ),
+                ja_translator_note=(
+                    f" 【客席コメント乱入シンクロ芸・第1幕（衝撃波×チャイム音×客席ブルー点灯）】必ず小道具ワード「{prp_kw}」を入れて、{angle_ja}"
+                ),
+                vision_note=(
+                    f"Comment intrusion sync 1/2: viewer message ({tgt_en}) rang the chime right on the ~{p_sec:.1f}s flash at {z_en}! "
+                    f"House lights {thm_en} + {blk_en} + {prp_en}!"
+                ),
+                autonomy_topic_suffix=(
+                    f"（客席コメント乱入第1幕：{z_ja}の発光と同時に{tgt_ja}届いた生コメントをチャイム＆{thm_ja}・熱い{prp_kw}で迎え入れろ）"
+                ),
+                quark_note=(
+                    f" Comment chime sync 1/2: viewer message ({tgt_en}) arrived on the ~{p_sec:.1f}s flash at {z_en} — {thm_en} + {prp_en}!"
+                ),
+                emotion="excited",
+                sfx_cue="chime",
+                ent_theme="breeze",
+                ent_prop="tea",
+                ent_blocking="wide",
+                ent_cue_ja="客席コメント乱入チャイム",
+                ent_round_no=round_no,
+                ent_turn_idx=turn_idx,
+                ent_event_key=snap.event_key,
+            )
+
+        w_thm_en, w_thm_ja = theme_labels("kotatsu")
+        c_blk_en, c_blk_ja = blocking_labels("close")
+        return TurnDigPlan(
+            kind="entertainer_comment_pulse_laugh",
+            en_note=(
+                f"[AUDIENCE COMMENT INTRUSION SYNC 2/2 - YOSE CROWD ROAR & WARM GLOW] Shift the theater to {w_thm_en} and zoom into {c_blk_en} "
+                f"as the crowd erupts in laughter right on the ~{p_sec:.1f}s canvas rhythm at {z_en}! "
+                f"Thank the viewer warmly for half a beat, then deliver an Osaka nori-tsukkomi roasting how that flash at {z_en} "
+                f"is the artwork agreeing with the viewer's heckle rather than applauding us — don't bribe the crowd with {prp_en}! "
+                "(Write plain ASCII English only.)"
+            ),
+            ja_translator_note=(
+                f" 【客席コメント乱入シンクロ芸・第2幕（琥珀寄席照明×客席大歓声×客いじりノリツッコミ）】「{w_thm_ja}」の{c_blk_ja}と客席の笑い声に半拍ノッて"
+                f"『おおーっコメントおおきに、客席まで温こう沸いとる——』と受けてから、必ず「{prp_kw}」を入れて"
+                f"『って、{z_ja}が光ったんワシらへの拍手やのうて客席のツッコミに画面が頷いとるだけやないかい、{prp_kw}出して誤魔化すな！』と明るく返せ。"
+            ),
+            vision_note=(
+                f"Comment intrusion sync 2/2: {w_thm_en} + {c_blk_en} + crowd laugh synced to ~{p_sec:.1f}s flash at {z_en} — "
+                f"yose crowd-work nori-tsukkomi with {prp_en}!"
+            ),
+            autonomy_topic_suffix=(
+                f"（客席コメント乱入第2幕：{w_thm_ja}と客席大歓声に半拍ノッてから『{z_ja}が光ったん客席のツッコミに画面が頷いとるだけや、{prp_kw}で誤魔化すな！』と返せ）"
+            ),
+            quark_note=(
+                f" Comment laugh sync 2/2: {w_thm_en} on {c_blk_en} + crowd laugh — roast how the {z_en} flash agrees with the viewer!"
+            ),
+            emotion="happy",
+            sfx_cue="laugh",
+            ent_theme="kotatsu",
+            ent_prop="tea",
+            ent_blocking="close",
+            ent_cue_ja="客席いじり大歓声",
             ent_round_no=round_no,
             ent_turn_idx=turn_idx,
             ent_event_key=snap.event_key,
@@ -2868,6 +3114,57 @@ def _build_entertainer_callback_plan(
             vision_note="Final arena punchline: roast our self-proclaimed world champion parade and cut crisp!",
             autonomy_topic_suffix=f"（最終オチ回収：自作ゲームで世界王者気取るな／{b_prp_kw}代で破産と28字以内でスパッと締めろ）",
             quark_note=" Final arena punchline: roast our self-coded championship parade and end crisp!",
+            emotion="tsukkomi",
+            sfx_cue="none",
+            ent_event_key=snap.event_key,
+            is_entertainer_callback=True,
+            is_final_ochi_turn=True,
+        )
+
+    if snap.mode == "comment_pulse_sync":
+        g_thm_en, g_thm_ja = theme_labels("kotatsu")
+        b_prp_en, _, b_prp_kw = prop_labels("pudding")
+        p_sec = snap.pulse_period_s if snap.pulse_period_s > 0.0 else 5.0
+        if not is_final_ochi:
+            return TurnDigPlan(
+                kind="entertainer_comment_curtain_setup",
+                en_note=(
+                    f"[AUDIENCE COMMENT CURTAIN CALL - YOSE FINALE] Bow warmly to the live commenters under {g_thm_en} as the studio crowd laughs! "
+                    f"Offer to hand the center mic to the audience chat and serve 100 {b_prp_en}s every {p_sec:.1f}s the canvas flashes, "
+                    "teeing up your partner's closing cut! (Write plain ASCII English only.)"
+                ),
+                ja_translator_note=(
+                    f" 【客席コメント感謝カーテンコール・前振り】「{g_thm_ja}」と客席の歓声を浴びながら「{b_prp_kw}」を掲げ、"
+                    f"『コメントくれたお客さんにセンターマイク譲って画面光るたび{b_prp_kw}百個配ったろ！』とボケて最終オチへパスしろ。"
+                ),
+                vision_note=f"Comment curtain call under {g_thm_en}: offer the center mic and 100 {b_prp_en}s to the viewers!",
+                autonomy_topic_suffix=f"（客席感謝カーテンコール：コメント客へセンターマイクと{b_prp_kw}百個を譲る大ボケで最終ツッコミへパスしろ）",
+                quark_note=f" Comment curtain call: bow under {g_thm_en} and offer the mic + {b_prp_en}s to the crowd!",
+                emotion="happy",
+                sfx_cue="laugh",
+                ent_theme="kotatsu",
+                ent_prop="pudding",
+                ent_blocking="swap",
+                ent_cue_ja="客席感謝カーテンコール",
+                ent_round_no=round_no,
+                ent_turn_idx=turn_idx,
+                ent_event_key=snap.event_key,
+                is_entertainer_callback=True,
+            )
+        return TurnDigPlan(
+            kind="entertainer_comment_curtain_ochi",
+            en_note=(
+                "[AUDIENCE COMMENT FINAL OCHI] Snap one razor-sharp Osaka closing punchline roasting your partner for handing "
+                f"our center mic to the audience and going broke on {b_prp_en}s, ending crisp right on the punch! "
+                "(Write plain ASCII English only, one short punchy sentence.)"
+            ),
+            ja_translator_note=(
+                f" 【客席コメント乱入芸の最終オチ回収】『客席にマイク譲ったらワシら無職や、もうええわ！』や"
+                f"『コメント礼の{b_prp_kw}代で破産やわ、もうええわ！』のように28字以内のキレ味鋭い大阪弁ツッコミでスパッと締めろ。"
+            ),
+            vision_note="Final comment-sync punchline: roast handing our mic to the crowd and cut crisp!",
+            autonomy_topic_suffix="（最終オチ回収：客席にマイク譲ったらワシら無職やと28字以内でスパッと落として締めろ）",
+            quark_note=" Final comment punchline: roast giving our center mic away and end crisp!",
             emotion="tsukkomi",
             sfx_cue="none",
             ent_event_key=snap.event_key,
@@ -3688,6 +3985,7 @@ class RepoExcavator:
         self._stage_ent_active: bool = False
         self._round_ent_armed: bool = False
         self._round_ent_aired: bool = False
+        self._round_ent_start_turn: int = -99
         self._round_ent_last_turn: int = -1
         self._armed_ent_snap: EntertainerSnapshot | None = None
         self._last_aired_sfx: str = ""
@@ -3826,6 +4124,7 @@ class RepoExcavator:
         self._armed_factcheck_catch = None
         self._round_ent_armed = False
         self._round_ent_aired = False
+        self._round_ent_start_turn = -99
         self._round_ent_last_turn = -1
         self._armed_ent_snap = None
         self._round_revolving_armed = False
@@ -4212,6 +4511,8 @@ class RepoExcavator:
         pulse_zone_ja: str = "",
         pulse_period_s: float = 0.0,
         pulse_spam: bool = False,
+        popped_comments: list[dict] | None = None,
+        viewer_topic: str = "",
     ) -> TurnDigPlan | None:
         """このターンに注入する自己発掘フック・空耳天丼・予想屋裏かき・三者字幕・総合舞台＆出囃子退場演出・効果音＆感情を決定する。"""
         if not repo_dig_on(self.work):
@@ -4652,14 +4953,35 @@ class RepoExcavator:
         # 2-C) 総合舞台エンターテイナー (`Entertainer`) ショータイム発動！
         #   - お題が「照明と小道具」「客席とドラム」のとき、またはライブ舞台テレメトリ（3D崩れ救済・お披露目・静止画面叩き起こし・新着コメント到着）が発火したとき、
         #     ドラムロール (`drumroll`) と客席大爆笑 (`laugh`) + `stage.json` の照明 (`theme`) & 卓上小道具 (`prop`) & 構図 (`blocking`) を連動駆動！
+        is_mid_comment_followup = bool(
+            self._round_ent_armed
+            and self._round_ent_start_turn >= 0
+            and idx == self._round_ent_start_turn + 1
+            and not is_ochi_window
+            and self._armed_ent_snap is not None
+            and self._armed_ent_snap.mode == "comment_pulse_sync"
+        )
+        has_comment_cand = bool(popped_comments or viewer_topic or (self.work / "manzai_inject").is_dir())
+        can_mid_comment_arrival = bool(
+            not spotlight
+            and idx >= early_spot
+            and not is_ochi_window
+            and not self._round_feint_armed
+            and not self._round_trio_armed
+            and ((not self._round_ent_armed and has_comment_cand) or is_mid_comment_followup)
+        )
         if (
-            spotlight
+            (spotlight or can_mid_comment_arrival)
             and entertainer_on(self.work)
             and (not is_repo_topic or tp_clean in ENTERTAINER_TOPICS)
         ):
             has_unconsumed_sora = (self._latest_unconsumed_soramimi is not None or self._armed_soramimi is not None)
             live_ent = analyze_entertainer_telemetry(
-                self.work, consumed_ent_keys=set(self._consumed_ent_keys)
+                self.work,
+                consumed_ent_keys=set(self._consumed_ent_keys),
+                popped_comments=popped_comments,
+                viewer_topic=viewer_topic,
+                round_no=int(round_no),
             )
             self._ent_snap = live_ent
             for fv in live_ent.facts:
@@ -4678,11 +5000,26 @@ class RepoExcavator:
                 idx == late_spot
                 and not self._round_ent_armed
                 and not self._round_feint_armed
-                and live_ent.mode in ("fumble_rescue", "arena_climax")
+                and live_ent.mode in ("fumble_rescue", "arena_climax", "comment_pulse_sync")
                 and live_ent.has_urgent_cue
             )
-            if want_early_ent or want_late_ent:
-                is_second_ride = bool(in_early_pair and idx == early_spot + 1 and self._round_ent_armed)
+            want_mid_comment_ent = (
+                can_mid_comment_arrival
+                and (
+                    is_mid_comment_followup
+                    or (
+                        not self._round_ent_armed
+                        and not has_unconsumed_sora
+                        and live_ent.mode == "comment_pulse_sync"
+                        and live_ent.has_urgent_cue
+                    )
+                )
+            )
+            if want_early_ent or want_late_ent or want_mid_comment_ent:
+                is_second_ride = bool(
+                    (in_early_pair and idx == early_spot + 1 and self._round_ent_armed)
+                    or is_mid_comment_followup
+                )
                 snap_use = self._armed_ent_snap if (is_second_ride and self._armed_ent_snap is not None) else live_ent
                 if tp_clean == "照明と小道具" and not is_second_ride and not snap_use.has_urgent_cue:
                     # 「照明と小道具」お題ではラウンドごとに4照明×小道具セットを華やかに巡回披露する
@@ -4702,6 +5039,8 @@ class RepoExcavator:
                             "blocking": r_blk,
                         }
                     )
+                if not is_second_ride:
+                    self._round_ent_start_turn = idx
                 self._armed_ent_snap = snap_use
                 self._round_ent_armed = True
                 ent_plan = _build_entertainer_show_plan(
@@ -4723,7 +5062,7 @@ class RepoExcavator:
                     turn_idx=idx,
                     early_spot=early_spot,
                 )
-                if sfx_stage == "slap":
+                if sfx_stage == "slap" and snap_use.mode not in ("comment_pulse_sync", "unveil_finale"):
                     ent_plan = TurnDigPlan(
                         **{**ent_plan.__dict__, "emotion": em_stage, "sfx_cue": "slap"}
                     )

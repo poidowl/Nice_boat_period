@@ -1309,6 +1309,60 @@ def align_arena_climax_gap(
     return default_cnt
 
 
+def align_comment_intrusion_gap(
+    *,
+    is_chime_step: bool,
+    ja_text: str = "",
+    refined_gap_ms: int = 0,
+    pulse_sync: "VisualPulseSync | None" = None,
+    prev_air_end_ms: int = 0,
+) -> int:
+    """視聴者コメント (`manzai_inject`) 到着時の『客席コメント乱入シンクロ芸』二段位相ロック間計算:
+    1) 第1手チャイム乱入＆客席ブルー点灯 (`is_chime_step=True`, `[+140, +880] ms`):
+       発話開始（= `sfx_cue="chime"` チャイム音＋`breeze` 客席照明点灯）を `STAGE.pulse` 衝撃波発火の直後 (+50ms) へ位相ロックし、
+       画面のクライマックス発光と同時に客席からコメントが飛び込んできた驚きを演出する（静的フォールバック +260ms）。
+    2) 第2手客席いじり返し＆大歓声 (`is_chime_step=False`, `[-185, +540] ms`):
+       発話開始（= `sfx_cue="laugh"` 客席大歓声＋`kotatsu` 琥珀寄席照明＆ドアップ）を次の `STAGE.pulse` 直後 (+75ms) へロックするか、
+       テンポよく -135ms 食い気味で客席へツッコみ返す。"""
+    base = max(-220, min(1200, int(refined_gap_ms)))
+    default_chime = max(140, min(880, max(base, 260)))
+    default_laugh = max(-185, min(540, min(base, -135)))
+    if pulse_sync is None or not pulse_sync.active or pulse_sync.spam:
+        return default_chime if is_chime_step else default_laugh
+    if not pulse_sync.live_fresh or pulse_sync.last_pulse_ms <= 0 or prev_air_end_ms <= 0:
+        return default_chime if is_chime_step else default_laugh
+
+    t0 = int(pulse_sync.last_pulse_ms)
+    anchor_end = int(prev_air_end_ms)
+    period = int(pulse_sync.period_ms or 0)
+
+    if is_chime_step:
+        chime_after_pulse_ms = 50
+        direct_gap = (t0 + chime_after_pulse_ms) - anchor_end
+        if 140 <= direct_gap <= 880:
+            return int(direct_gap)
+        if 1500 <= period <= 9500:
+            k = max(0, int(round(((anchor_end + base - chime_after_pulse_ms) - t0) / float(period))))
+            for dk in (0, 1, -1):
+                alt_k = k + dk
+                if alt_k >= 0:
+                    cand_gap = (t0 + alt_k * period + chime_after_pulse_ms) - anchor_end
+                    if 140 <= cand_gap <= 880:
+                        return int(cand_gap)
+        return default_chime
+
+    laugh_after_pulse_ms = 75
+    direct_l = (t0 + laugh_after_pulse_ms) - anchor_end
+    if -185 <= direct_l <= 540:
+        return int(direct_l)
+    if 1500 <= period <= 9500:
+        k = max(0, int(round(((anchor_end + base - laugh_after_pulse_ms) - t0) / float(period))))
+        cand_l = (t0 + k * period + laugh_after_pulse_ms) - anchor_end
+        if -185 <= cand_l <= 540:
+            return int(cand_l)
+    return default_laugh
+
+
 def _self_test() -> None:
     beats = []
     nori_used = False
