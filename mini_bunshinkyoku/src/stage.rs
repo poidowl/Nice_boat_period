@@ -604,6 +604,9 @@ pub struct StageWorld {
     studio_sign_on: bool,
     #[cfg(test)]
     studio_sign_pinned: bool,
+    /// Showa "The Best Ten" & Quiz-Show mechanical Split-Flap (Solari) main marquee & ranking sub-board.
+    flap_marquee: SplitFlapRow<10>,
+    flap_scoreboard: SplitFlapRow<14>,
 }
 
 /// Kill switch file for the Rust ぬくみ experiment, checked once a second (`<work>/rust_nukumi.off`).
@@ -718,6 +721,8 @@ impl StageWorld {
             studio_sign_on: studio_sign_on_now(),
             #[cfg(test)]
             studio_sign_pinned: false,
+            flap_marquee: SplitFlapRow::new(),
+            flap_scoreboard: SplitFlapRow::new(),
         }
     }
 
@@ -1028,9 +1033,13 @@ impl StageWorld {
                 cue.blocking.as_str().to_ascii_uppercase()
             )
         };
-        let pill_w = (hud_tag.len() as i32 * 12 + 24).max(120);
-        fill_rect(buf, hud_x + 96, 18, pill_w, 32, [15, 23, 42], 195);
-        draw_ascii(buf, hud_x + 108, 26, 2, &hud_tag, desk_line);
+        let pill_w = (hud_tag.len() as i32 * 13 + 22).max(120);
+        fill_rect(buf, hud_x + 96, 18, pill_w, 32, [15, 23, 42], 215);
+        if self.studio_sign_on {
+            draw_static_split_flap_strip(buf, hud_x + 106, 22, &hud_tag, desk_line);
+        } else {
+            draw_ascii(buf, hud_x + 108, 26, 2, &hud_tag, desk_line);
+        }
         if left_status_on() {
             draw_llm_panel(buf, &llm_panel_snapshot(), frame_idx);
         }
@@ -1114,14 +1123,27 @@ impl StageWorld {
                 draw_showbiz_mirrorball(buf, stage_cx, band_x0, band_x1, frame_idx);
                 draw_showbiz_confetti(buf, band_x0, band_x1, frame_idx);
             }
-            if sign_state == StudioSignState::Jackpot {
-                draw_vegas_jackpot_wheels(buf, stage_cx, 92, band_x0, band_x1, frame_idx);
+            let toks_snap = CHAR_TOK_S.lock().map(|g| *g).unwrap_or([0.0; 3]);
+            self.flap_marquee.set_centered(sign_state.label(), frame_idx);
+            let score_line = format_studio_scoreboard_line(
+                sign_state,
+                toks_snap[0],
+                toks_snap[1],
+                frame_idx,
+            );
+            self.flap_scoreboard.set_centered(&score_line, frame_idx);
+            if matches!(sign_state, StudioSignState::Jackpot | StudioSignState::BestTen) {
+                draw_vegas_jackpot_wheels(buf, stage_cx, 88, band_x0, band_x1, frame_idx);
             }
             draw_studio_cue_sign(
                 buf,
                 stage_cx,
-                92,
+                88,
+                band_x0,
+                band_x1,
                 sign_state,
+                &self.flap_marquee,
+                &self.flap_scoreboard,
                 frame_idx,
             );
             if sign_state == StudioSignState::Zukkoke {
@@ -1405,7 +1427,7 @@ impl StageWorld {
         // Top of the centre column: the current お題 of ライブコンビ漫才コーディング, Japanese over English (P 12/6 9:44).
         draw_coop_topic(buf);
         // Top of the right column (under JST clock): cumulative LLM output tokens + SwitchBot live power (W).
-        draw_telemetry_bar(buf);
+        draw_telemetry_bar(buf, self.studio_sign_on);
 
         let _ = state;
         let desk_line = desk_line_for(cue.theme);
@@ -1531,17 +1553,29 @@ impl StageWorld {
             );
             if let Some(t) = speed {
                 let tw = width(&t);
+                let tx = keep_in(cx, tw);
+                if self.studio_sign_on {
+                    draw_split_flap_plaque_bg(buf, tx - 4, TOK_S_LABEL_Y - 1, tw + 8, crate::nukumi_outfit::GLYPH_CELL as i32 + 2, clip);
+                }
                 crate::nukumi_outfit::draw_ui_text_clip(
                     buf,
                     WIDTH as i32,
                     HEIGHT as i32,
-                    keep_in(cx, tw),
+                    tx,
                     TOK_S_LABEL_Y,
                     &t,
                     who.name_colour(),
                     Some([10, 10, 14]),
                     clip,
                 );
+                if self.studio_sign_on {
+                    let hinge_y = TOK_S_LABEL_Y + (crate::nukumi_outfit::GLYPH_CELL as i32) / 2;
+                    let hx0 = (tx - 4).max(clip.0);
+                    let hx1 = (tx + tw + 4).min(clip.1);
+                    if hx1 > hx0 {
+                        fill_rect(buf, hx0, hinge_y, hx1 - hx0, 1, [8, 10, 16], 165);
+                    }
+                }
             }
             if who == Who::Pc && !mc_cpu_model.is_empty() && !crate::selfportrait::is_big_scroll() {
                 let cpu_label = format!("CPU: {mc_cpu_model}");
@@ -2618,7 +2652,15 @@ fn draw_house_band_actor(
     let is_sad = cue_tag == "sad_trombone" || mood == ActingMood::SleepySink;
     let is_rimshot = matches!(
         cue_tag,
-        "rimshot" | "drumroll" | "outro" | "opener" | "kanedarai" | "yose" | "jackpot" | "cancan"
+        "rimshot"
+            | "drumroll"
+            | "outro"
+            | "opener"
+            | "kanedarai"
+            | "yose"
+            | "jackpot"
+            | "cancan"
+            | "best_ten"
     );
     let groove_bob = if active {
         let spd = if is_sad { 0.14 } else { 0.34 };
@@ -3036,11 +3078,115 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
         '8' => [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110],
         '9' => [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00001, 0b01110],
         '%' => [0b11001, 0b11010, 0b00010, 0b00100, 0b01000, 0b01011, 0b10011],
+        '/' => [0b00001, 0b00010, 0b00010, 0b00100, 0b01000, 0b01000, 0b10000],
+        ':' => [0b00000, 0b01100, 0b01100, 0b00000, 0b01100, 0b01100, 0b00000],
         '-' => [0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000],
         '.' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b01100, 0b01100],
         '!' => [0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00000, 0b00100],
         '_' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b11111],
         _ => [0; 7],
+    }
+}
+
+/// Mechanical Showa "The Best Ten" / Quiz-Show Split-Flap (Solari) character drum row.
+#[derive(Clone, Debug)]
+struct SplitFlapRow<const N: usize> {
+    target: [char; N],
+    change_frame: [u64; N],
+    initialized: bool,
+}
+
+impl<const N: usize> Default for SplitFlapRow<N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const N: usize> SplitFlapRow<N> {
+    const fn new() -> Self {
+        Self {
+            target: [' '; N],
+            change_frame: [u64::MAX; N],
+            initialized: false,
+        }
+    }
+
+    fn set_centered(&mut self, text: &str, frame_idx: u64) {
+        let mut next = [' '; N];
+        let chars: Vec<char> = text
+            .chars()
+            .map(|c| c.to_ascii_uppercase())
+            .take(N)
+            .collect();
+        let start = (N.saturating_sub(chars.len())) / 2;
+        for (i, ch) in chars.into_iter().enumerate() {
+            if start + i < N {
+                next[start + i] = ch;
+            }
+        }
+        if !self.initialized {
+            self.target = next;
+            self.change_frame = [u64::MAX; N];
+            self.initialized = true;
+            return;
+        }
+        for i in 0..N {
+            if next[i] != self.target[i] {
+                self.target[i] = next[i];
+                self.change_frame[i] = frame_idx;
+            }
+        }
+    }
+
+    /// Returns `(visible_char, is_flipping, flip_lower_half)` for card `idx` at `frame_idx`.
+    fn slot_state(&self, idx: usize, frame_idx: u64) -> (char, bool, bool) {
+        const DRUM: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!.-:/ ";
+        let tgt = self.target[idx];
+        if !self.initialized || self.change_frame[idx] == u64::MAX {
+            return (tgt, false, false);
+        }
+        let elapsed = frame_idx.saturating_sub(self.change_frame[idx]);
+        let roll_budget = 6 + (idx as u64) * 2;
+        if elapsed >= roll_budget {
+            return (tgt, false, false);
+        }
+        let drum_idx = (((frame_idx as usize) / 2) + idx * 5) % DRUM.len();
+        (DRUM[drum_idx] as char, true, (elapsed % 2) == 1)
+    }
+}
+
+fn format_studio_scoreboard_line(
+    sign: StudioSignState,
+    mac_tok_s: f64,
+    pc_tok_s: f64,
+    frame_idx: u64,
+) -> String {
+    let has_speed = mac_tok_s > 0.0 || pc_tok_s > 0.0;
+    let page = (frame_idx / 150) % 3;
+    if sign == StudioSignState::BestTen || (has_speed && page == 0) {
+        if mac_tok_s >= pc_tok_s && mac_tok_s > 0.0 {
+            return format!("1ST MAC {:>3}T/S", (mac_tok_s.round() as u32).min(999));
+        } else if pc_tok_s > 0.0 {
+            return format!("1ST PC  {:>3}T/S", (pc_tok_s.round() as u32).min(999));
+        }
+        return "NO.1 BEST TEN!".to_string();
+    }
+    if matches!(sign, StudioSignState::Jackpot | StudioSignState::CurtainUp | StudioSignState::Showtime)
+        || (has_speed && page == 1)
+    {
+        let pts = (((mac_tok_s + pc_tok_s) * 42.0) as u32 + (sign.zabuton_count() as u32) * 1150)
+            .clamp(1200, 9999);
+        return format!("SCORE {:>4} PTS", pts);
+    }
+    if mac_tok_s > 0.0 && pc_tok_s > 0.0 {
+        format!(
+            "M{:>3} PC{:>3} Z{:>1}P",
+            (mac_tok_s.round() as u32).min(999),
+            (pc_tok_s.round() as u32).min(999),
+            sign.zabuton_count(),
+        )
+    } else {
+        format!("ZABUTON {:>2}/06P", sign.zabuton_count())
     }
 }
 
@@ -3056,6 +3202,7 @@ enum StudioSignState {
     Zukkoke,
     Yoisho,
     Jackpot,
+    BestTen,
     BeepHazard,
 }
 
@@ -3087,6 +3234,7 @@ impl StudioSignState {
                     }
                 }
                 "jackpot" => Self::Jackpot,
+                "best_ten" => Self::BestTen,
                 "opener" => {
                     if guest_speaking {
                         Self::CurtainUp
@@ -3119,12 +3267,13 @@ impl StudioSignState {
                 | Self::Applause
                 | Self::Yoisho
                 | Self::Jackpot
+                | Self::BestTen
         )
     }
 
     const fn zabuton_count(self) -> i32 {
         match self {
-            Self::Jackpot => 6,
+            Self::Jackpot | Self::BestTen => 6,
             Self::CurtainUp | Self::Showtime | Self::Applause | Self::Yoisho => 5,
             Self::Laugh | Self::Drumroll => 4,
             Self::OnAirStandby | Self::BeepHazard => 2,
@@ -3144,11 +3293,12 @@ impl StudioSignState {
             Self::Zukkoke => "ZUKKOKE!",
             Self::Yoisho => "YOISHO!",
             Self::Jackpot => "JACKPOT!",
+            Self::BestTen => "BEST TEN!",
             Self::BeepHazard => "BEEP!",
         }
     }
 
-    /// Palette chosen for classic 1960s/70s studio warmth while staying strictly disjoint from
+    /// Palette chosen for classic 1960s/70s/80s studio warmth while staying strictly disjoint from
     /// test skin (`r>220,g>160,b>140`), cyan (`r<90,g>160,b>180`), and panda-fur (`min>243`) bands.
     const fn palette(self) -> ([u8; 3], [u8; 3], bool) {
         match self {
@@ -3162,37 +3312,114 @@ impl StudioSignState {
             Self::Zukkoke => ([250, 148, 28], [244, 68, 92], true),
             Self::Yoisho => ([245, 92, 56], [250, 196, 36], true),
             Self::Jackpot => ([52, 224, 120], [250, 196, 36], true),
+            Self::BestTen => ([250, 204, 28], [52, 218, 120], true),
             Self::BeepHazard => ([251, 180, 20], [244, 68, 52], true),
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn draw_split_flap_card(
+    buf: &mut [u8],
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    scale: i32,
+    ch: char,
+    txt_col: [u8; 3],
+    flipping: bool,
+    flip_lower: bool,
+) {
+    let half_h = h / 2;
+    fill_rect(buf, x, y, w, half_h, [28, 33, 48], 248);
+    fill_rect(buf, x, y + half_h, w, h - half_h, [20, 24, 36], 248);
+    if flipping {
+        let leaf_y = if flip_lower { y + half_h + 1 } else { y + 2 };
+        fill_rect(buf, x + 1, leaf_y, (w - 2).max(1), (half_h - 3).max(2), [44, 48, 66], 245);
+        let edge_y = if flip_lower { y + h - 3 } else { y + half_h - 2 };
+        fill_rect(buf, x + 1, edge_y, (w - 2).max(1), 1, [182, 158, 76], 235);
+    }
+    if ch != ' ' {
+        let gw = 5 * scale;
+        let gh = 7 * scale;
+        let gx = x + (w - gw) / 2;
+        let gy = y + (h - gh) / 2;
+        let col = if flipping { [245, 196, 36] } else { txt_col };
+        let mut tmp = [0u8; 4];
+        let s = ch.encode_utf8(&mut tmp);
+        draw_ascii(buf, gx, gy, scale, s, col);
+    }
+    // Iconic Solari 1px horizontal split-flap center hinge slit & side axle pins
+    fill_rect(buf, x, y + half_h, w, 1, [7, 9, 15], 245);
+    fill_rect(buf, x, y + half_h - 1, 1, 2, [118, 128, 148], 225);
+    fill_rect(buf, x + w - 1, y + half_h - 1, 1, 2, [118, 128, 148], 225);
+}
+
+fn draw_static_split_flap_strip(buf: &mut [u8], x0: i32, y0: i32, text: &str, col: [u8; 3]) {
+    for (i, ch) in text.chars().take(18).enumerate() {
+        let tx = x0 + (i as i32) * 13;
+        draw_split_flap_card(buf, tx, y0, 12, 24, 2, ch, col, false, false);
+    }
+}
+
+fn draw_split_flap_plaque_bg(
+    buf: &mut [u8],
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    clip: (i32, i32),
+) {
+    let x0 = x.max(clip.0);
+    let x1 = (x + w).min(clip.1);
+    if x1 <= x0 || h < 4 {
+        return;
+    }
+    let cw = x1 - x0;
+    let half = h / 2;
+    fill_rect(buf, x0, y - 1, cw, h + 2, [68, 76, 98], 210);
+    fill_rect(buf, x0, y, cw, half, [24, 28, 42], 235);
+    fill_rect(buf, x0, y + half, cw, h - half, [16, 19, 30], 235);
+    fill_rect(buf, x0, y + half - 1, 2.min(cw), 3, [126, 136, 158], 225);
+    fill_rect(buf, (x1 - 2).max(x0), y + half - 1, 2.min(cw), 3, [126, 136, 158], 225);
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_studio_cue_sign(
     buf: &mut [u8],
     cx: i32,
     top_y: i32,
+    band_x0: i32,
+    band_x1: i32,
     sign: StudioSignState,
+    flap_marquee: &SplitFlapRow<10>,
+    flap_scoreboard: &SplitFlapRow<14>,
     frame_idx: u64,
 ) {
     let (txt_col, bulb_col, excited) = sign.palette();
-    let box_w = 164;
-    let box_h = 34;
-    let x0 = cx - box_w / 2;
+    let box_w = 166;
+    let main_h = 36;
+    let sub_h = 20;
+    let total_h = main_h + sub_h;
+    let x0 = (cx - box_w / 2).clamp(band_x0 + 6, (band_x1 - box_w - 6).max(band_x0 + 6));
+    let eff_cx = x0 + box_w / 2;
     // Overhead studio rigging rods
-    fill_rect(buf, cx - 54, (top_y - 36).max(52), 2, 36, [64, 72, 92], 210);
-    fill_rect(buf, cx + 52, (top_y - 36).max(52), 2, 36, [64, 72, 92], 210);
-    // Vintage marquee housing + brass rim
-    fill_rect(buf, x0 - 2, top_y - 2, box_w + 4, box_h + 4, [78, 86, 108], 235);
-    fill_rect(buf, x0, top_y, box_w, box_h, [18, 22, 36], 245);
+    fill_rect(buf, eff_cx - 56, (top_y - 34).max(52), 2, 34, [64, 72, 92], 210);
+    fill_rect(buf, eff_cx + 54, (top_y - 34).max(52), 2, 34, [64, 72, 92], 210);
+    // Vintage Solari split-flap cabinet + brass rim
+    fill_rect(buf, x0 - 2, top_y - 2, box_w + 4, total_h + 4, [82, 90, 112], 238);
+    fill_rect(buf, x0, top_y, box_w, total_h, [14, 17, 28], 248);
+    fill_rect(buf, x0, top_y + main_h - 1, box_w, 2, [74, 82, 104], 235);
 
-    // Chasing marquee bulbs along top & bottom edges
+    // Chasing marquee bulbs along top rim
     let phase = if excited {
         ((frame_idx / 3) % 3) as i32
     } else {
         ((frame_idx / 15) % 4) as i32
     };
-    for idx in 0..9 {
-        let bx = x0 + 12 + idx * 16;
+    for idx in 0..10 {
+        let bx = x0 + 10 + idx * 16;
         let lit = if excited {
             (idx + phase) % 2 == 0
         } else {
@@ -3203,21 +3430,44 @@ fn draw_studio_cue_sign(
         } else {
             ([56, 52, 44], 180)
         };
-        fill_rect(buf, bx, top_y + 3, 3, 3, col, alpha);
-        fill_rect(buf, bx, top_y + box_h - 6, 3, 3, col, alpha);
+        fill_rect(buf, bx, top_y + 2, 3, 3, col, alpha);
     }
 
-    let label = sign.label();
-    let char_px = 12; // scale=2 -> 5*2 + 2px spacing
-    let text_w = (label.len() as i32) * char_px - 2;
-    let tx = cx - text_w / 2;
-    let blink_on = !excited || ((frame_idx / 6) % 5 != 4);
-    let effective_txt = if blink_on {
-        txt_col
-    } else {
-        [txt_col[0] / 2, txt_col[1] / 2, txt_col[2] / 2]
-    };
-    draw_ascii(buf, tx, top_y + 10, 2, label, effective_txt);
+    // 1. Main 10-card Split-Flap Studio Marquee (`CURTAIN UP`, `BEST TEN!`, `ZUKKOKE!`, etc.)
+    for idx in 0..10usize {
+        let (ch, flipping, flip_lower) = flap_marquee.slot_state(idx, frame_idx);
+        let card_x = x0 + 8 + (idx as i32) * 15;
+        draw_split_flap_card(
+            buf,
+            card_x,
+            top_y + 8,
+            14,
+            24,
+            2,
+            ch,
+            txt_col,
+            flipping,
+            flip_lower,
+        );
+    }
+
+    // 2. Showa "The Best Ten" / Quiz 14-card Split-Flap Live Ranking & Scoreboard Sub-Deck
+    for idx in 0..14usize {
+        let (ch, flipping, flip_lower) = flap_scoreboard.slot_state(idx, frame_idx);
+        let card_x = x0 + 6 + (idx as i32) * 11;
+        draw_split_flap_card(
+            buf,
+            card_x,
+            top_y + main_h + 2,
+            10,
+            15,
+            1,
+            ch,
+            [210, 216, 226],
+            flipping,
+            flip_lower,
+        );
+    }
 }
 
 fn draw_desk_footlights(
@@ -3905,7 +4155,7 @@ pub fn telemetry_bar_lines(s: &TelemetrySnapshot) -> (Option<String>, Option<Str
 }
 
 /// Draws the top-right telemetry strip (cumulative output tokens + live SwitchBot wattage) under the JST clock.
-fn draw_telemetry_bar(buf: &mut [u8]) {
+fn draw_telemetry_bar(buf: &mut [u8], split_flap_style: bool) {
     if crate::selfportrait::is_big_scroll() {
         return;
     }
@@ -3921,9 +4171,13 @@ fn draw_telemetry_bar(buf: &mut [u8]) {
     let side_max_w = (w / 2 - center_half - 8).max(40);
     let rows = tok_row.is_some() as i32 + pwr_row.is_some() as i32;
     let h = 4 + rows * 22;
-    fill_rect(buf, x0, TELEMETRY_BAR_Y, w, h, [12, 16, 28], 215);
+    fill_rect(buf, x0, TELEMETRY_BAR_Y, w, h, [12, 16, 28], 225);
 
     let draw_row = |buf: &mut [u8], y: i32, left: &str, center: &str, right: &str, val_color: [u8; 3]| {
+        let clip_all = (x0, x0 + w);
+        if split_flap_style {
+            draw_split_flap_plaque_bg(buf, cx - center_half + 4, y + 1, center_half * 2 - 8, 18, clip_all);
+        }
         let cw = crate::nukumi_outfit::text_width_cjk(center);
         crate::nukumi_outfit::draw_ui_text_fit(
             buf,
@@ -3932,17 +4186,30 @@ fn draw_telemetry_bar(buf: &mut [u8]) {
             cx - cw / 2,
             y,
             center,
-            [148, 163, 184],
+            if split_flap_style { [250, 204, 28] } else { [148, 163, 184] },
             center_half * 2,
         );
         if !left.is_empty() {
             let lw = crate::nukumi_outfit::text_width_cjk(left).min(side_max_w);
             let lx = cx - center_half - lw;
+            if split_flap_style {
+                draw_split_flap_plaque_bg(buf, lx - 4, y + 1, lw + 8, 18, clip_all);
+            }
             crate::nukumi_outfit::draw_ui_text_fit(buf, WIDTH as i32, HEIGHT as i32, lx, y, left, val_color, side_max_w);
+            if split_flap_style {
+                fill_rect(buf, (lx - 4).max(x0), y + 10, (lw + 8).min(w), 1, [8, 10, 16], 155);
+            }
         }
         if !right.is_empty() {
+            let rw = crate::nukumi_outfit::text_width_cjk(right).min(side_max_w);
             let rx = cx + center_half;
+            if split_flap_style {
+                draw_split_flap_plaque_bg(buf, rx - 4, y + 1, rw + 8, 18, clip_all);
+            }
             crate::nukumi_outfit::draw_ui_text_fit(buf, WIDTH as i32, HEIGHT as i32, rx, y, right, val_color, side_max_w);
+            if split_flap_style {
+                fill_rect(buf, rx - 4, y + 10, (rw + 8).min(x0 + w - (rx - 4)), 1, [8, 10, 16], 155);
+            }
         }
     };
 
@@ -6230,7 +6497,7 @@ mod layout_p1206_tests {
         // Smoke-draw into a blank frame and verify pixels land inside the right-column top strip only.
         set_telemetry_for_test(Some(full));
         let mut buf = vec![0u8; FRAME_BYTES];
-        draw_telemetry_bar(&mut buf);
+        draw_telemetry_bar(&mut buf, true);
         set_telemetry_for_test(None);
         let lit_inside = (TELEMETRY_BAR_Y..TELEMETRY_BAR_Y + 48).any(|y| {
             (crate::layout::STUDIO_X0..crate::layout::STUDIO_X1).any(|x| {
@@ -6355,18 +6622,41 @@ mod layout_p1206_tests {
             StudioSignState::SadOoh,
         );
 
+        assert_eq!(
+            StudioSignState::resolve(AirState::Live, ActingMood::HypeJump, false, true, 0.9, "バンマス", "best_ten"),
+            StudioSignState::BestTen,
+        );
+        assert_eq!(
+            format_studio_scoreboard_line(StudioSignState::BestTen, 42.3, 28.1, 0),
+            "1ST MAC  42T/S",
+        );
+        assert_eq!(
+            format_studio_scoreboard_line(StudioSignState::BestTen, 28.1, 121.4, 0),
+            "1ST PC  121T/S",
+        );
+
+        // Mechanical SplitFlapRow rolls left-to-right on label change and locks into target
+        let mut row: SplitFlapRow<10> = SplitFlapRow::new();
+        row.set_centered("ON AIR", 0);
+        assert!(!row.slot_state(2, 0).1, "initial state starts settled");
+        row.set_centered("BEST TEN!", 10);
+        assert!(row.slot_state(1, 11).1, "changed slot clacks immediately after transition");
+        assert_eq!(row.slot_state(1, 18), ('B', false, false), "left slot settles first");
+        assert!(row.slot_state(8, 18).1, "right slot is still clacking while left has settled");
+        assert_eq!(row.slot_state(8, 40), ('!', false, false), "all slots lock into target");
+
         let mut world_on = StageWorld::new();
         world_on.set_studio_sign_on_for_test(true);
         let mut world_off = StageWorld::new();
         world_off.set_studio_sign_on_for_test(false);
         let mut buf_on = vec![0u8; FRAME_BYTES];
         let mut buf_off = vec![0u8; FRAME_BYTES];
-        let cue = SceneCue::infer("バンマス", "♪ パッパラッパ、シュビドゥバー！", AirState::Live, "kotatsu");
-        assert_eq!(cue.gene_spec, "outro");
+        let cue = SceneCue::infer("バンマス", "♪ パタパタパタッ、今週の第1位ィ！", AirState::Live, "kotatsu");
+        assert_eq!(cue.gene_spec, "best_ten");
         for f in 0..12u64 {
             world_on.step_and_render(&mut buf_on, AirState::Live, f, "バンマス", 0.6, &cue, None, crate::house_band::HOUSE_BAND_BRAIN);
             world_off.step_and_render(&mut buf_off, AirState::Live, f, "バンマス", 0.6, &cue, None, crate::house_band::HOUSE_BAND_BRAIN);
         }
-        assert_ne!(buf_on, buf_off, "studio cue sign & footlights must visibly light the set and turn off cleanly");
+        assert_ne!(buf_on, buf_off, "split-flap studio cue sign & scoreboard must visibly light the set and turn off cleanly");
     }
 }

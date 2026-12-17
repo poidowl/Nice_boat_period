@@ -1923,6 +1923,42 @@ fn mix_sfx_cue(samples: &mut Vec<i16>, sr: u32, cue: &str) {
                 })
                 .collect()
         }
+        "patapata" => {
+            // Showa "The Best Ten" & Quiz-Show mechanical Solari split-flap card clatter ("Pata-pata-pata... PITA!")
+            let n = (sr as usize * 540) / 1000;
+            let mut rng: u32 = 0xBE57_1978;
+            // 15 decelerating polycarbonate flap card snaps locking decisively at 465ms
+            const FLAP_ONSETS_MS: [u32; 15] = [
+                0, 26, 52, 79, 107, 136, 167, 200, 235, 273, 314, 359, 409, 464, 496,
+            ];
+            let onsets: Vec<usize> = FLAP_ONSETS_MS
+                .iter()
+                .map(|&ms| (sr as usize * ms as usize) / 1000)
+                .collect();
+            (0..n)
+                .map(|i| {
+                    rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let noise = ((rng >> 16) as f32 / 32768.0) - 1.0;
+                    let mut last_onset = 0usize;
+                    let mut is_final = false;
+                    for (idx, &o) in onsets.iter().enumerate() {
+                        if i >= o {
+                            last_onset = o;
+                            is_final = idx + 1 >= onsets.len();
+                        } else {
+                            break;
+                        }
+                    }
+                    let lt = (i - last_onset) as f32 / sr_f;
+                    let snap_env = (-lt * if is_final { 75.0 } else { 135.0 }).exp();
+                    let c1 = (2.0 * std::f32::consts::PI * 1460.0 * lt).sin() * 0.42;
+                    let c2 = (2.0 * std::f32::consts::PI * 2840.0 * lt).sin() * 0.32;
+                    let c3 = (2.0 * std::f32::consts::PI * 4180.0 * lt).sin() * 0.18;
+                    let gain = if is_final { 0.40 } else { 0.30 };
+                    (c1 + c2 + c3 + noise * 0.52) * snap_env * gain
+                })
+                .collect()
+        }
         _ => return,
     };
     if samples.len() < sfx.len() {

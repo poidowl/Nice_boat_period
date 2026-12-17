@@ -691,14 +691,14 @@ class ManzaiMasteryUnitTest(unittest.TestCase):
                 self.assertIsNotNone(mm.plan_opening_bumper_sting(
                     round_no=2, is_livecoding=True, piece_title="溶鉄アリーナ", prev_piece_title="ネオン城",
                 ))
-                # Act-break rotation covers East & West show openers (opener / yose / cancan)
+                # Act-break rotation covers East & West show openers (opener / best_ten / yose / cancan)
                 bumper_cues = {
                     mm.plan_opening_bumper_sting(round_no=r, is_livecoding=True, piece_title="ネオン城").cue
-                    for r in (1, 3, 5, 7)
+                    for r in (1, 3, 5, 7, 9)
                 }
-                self.assertEqual(bumper_cues, {"opener", "yose", "cancan"})
+                self.assertEqual(bumper_cues, {"opener", "best_ten", "yose", "cancan"})
 
-                # World showbiz cues (`kanedarai`, `yose`, `jackpot`, `cancan`) & 5-tradition flavor rotation
+                # World showbiz cues (`kanedarai`, `yose`, `jackpot`, `cancan`, `best_ten`) & 6-tradition flavor rotation
                 tarai = mm.make_house_band_sting("kanedarai")
                 self.assertEqual(tarai.sfx_cue, "tub_bonk")
                 yose = mm.make_house_band_sting("yose")
@@ -707,8 +707,18 @@ class ManzaiMasteryUnitTest(unittest.TestCase):
                 self.assertEqual(jp.sfx_cue, "jackpot_bell")
                 cc = mm.make_house_band_sting("cancan")
                 self.assertEqual(cc.sfx_cue, "applause")
-                flavors = {mm.world_show_flavor_en(r) for r in range(1, 6)}
-                self.assertEqual(len(flavors), 5)
+                bt = mm.make_house_band_sting("best_ten")
+                self.assertEqual(bt.sfx_cue, "patapata")
+                flavors = {mm.world_show_flavor_en(r) for r in range(1, 7)}
+                self.assertEqual(len(flavors), 6)
+
+                bt_hit = mm.plan_house_band_sting(
+                    turn_idx=5, role="watcher", beat_stage="yamaba_ma",
+                    last_ja_text="今週の第1位ランキング最速スコアやないかい！",
+                )
+                self.assertIsNotNone(bt_hit)
+                assert bt_hit is not None
+                self.assertEqual(bt_hit.cue, "best_ten")
 
                 jp_hit = mm.plan_house_band_sting(
                     turn_idx=5, role="watcher", beat_stage="yamaba_ma",

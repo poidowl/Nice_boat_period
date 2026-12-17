@@ -74,6 +74,8 @@ pub enum BandCue {
     QuizJackpot,
     /// European Music-Hall / Monty Python / Moulin Rouge Can-Can sprint (*"Ta-ri-ra-ri-raan, CAN-CAN!"*).
     VaudevilleCancan,
+    /// Showa "The Best Ten" & Quiz Split-Flap ranking reveal fanfare (*"Clack-clack-clack, Number One!"*).
+    BestTen,
 }
 
 impl BandCue {
@@ -91,6 +93,7 @@ impl BandCue {
             Self::YoseDebayashi => "yose",
             Self::QuizJackpot => "jackpot",
             Self::VaudevilleCancan => "cancan",
+            Self::BestTen => "best_ten",
         }
     }
 
@@ -108,6 +111,7 @@ impl BandCue {
             "yose" | "yose_debayashi" | "debayashi" | "shoten" | "zabuton" => Some(Self::YoseDebayashi),
             "jackpot" | "quiz" | "gameshow" | "bingo" => Some(Self::QuizJackpot),
             "cancan" | "vaudeville" | "cabaret" | "galop" => Some(Self::VaudevilleCancan),
+            "best_ten" | "bestten" | "patapata" | "solari" | "ranking" => Some(Self::BestTen),
             _ => None,
         }
     }
@@ -118,6 +122,14 @@ impl BandCue {
             return c;
         }
         for s in [subtitle, spoken_kana] {
+            if s.contains("パタパタ")
+                || s.contains("ぱたぱた")
+                || s.contains("ベストテン")
+                || s.contains("第1位")
+                || s.contains("だいいちい")
+            {
+                return Self::BestTen;
+            }
             if s.contains("ショータイム")
                 || s.contains("しょーたいむ")
                 || s.contains("タララッ、パッパラー")
@@ -270,6 +282,11 @@ impl BandCue {
                 "たりらりらーん、かんかーん！",
                 "[House Band] Ta-ri-ra-ri-raan, CAN-CAN!",
             ),
+            Self::BestTen => (
+                "♪ パタパタパタッ、今週の第1位ィ！",
+                "ぱたぱたぱたっ、こんしゅうのだいいちいぃ！",
+                "[House Band] Clack-clack-clack, Number One on The Best Ten!",
+            ),
         }
     }
 
@@ -300,6 +317,8 @@ impl BandCue {
             Self::QuizJackpot => &[261.63, 329.63, 261.63, 329.63, 392.00, 329.63, 392.00, 440.00, 523.25, 659.25],
             // G4 - A4 - C5 - A4 - G4 -> D5 - D5 - B4 - C5 Offenbach Can-Can Cabaret Sprint
             Self::VaudevilleCancan => &[392.00, 440.00, 523.25, 440.00, 392.00, 587.33, 587.33, 493.88, 523.25],
+            // G4 - G4 - G4 - C5 -> E5 - D5 - C5 - D5 - E5 - C5 Showa "The Best Ten" ranking brass fanfare
+            Self::BestTen => &[392.00, 392.00, 392.00, 523.25, 659.25, 587.33, 523.25, 587.33, 659.25, 523.25],
         }
     }
 
@@ -463,6 +482,15 @@ pub fn configure_kuda_options(
             opts.scoop = Some(0.90);
             opts.flute_vib = Some(0.24);
         }
+        BandCue::BestTen => {
+            opts.uta_portamento_sec = 0.015;
+            opts.rate = Some(0.88);
+            opts.pau_s = 0.06;
+            opts.smile = Some(0.86);
+            opts.rd_base = Some(1.13);
+            opts.scoop = Some(0.94);
+            opts.flute_vib = Some(0.26);
+        }
     }
     cue
 }
@@ -506,6 +534,7 @@ mod tests {
             BandCue::YoseDebayashi,
             BandCue::QuizJackpot,
             BandCue::VaudevilleCancan,
+            BandCue::BestTen,
         ];
         let mut sad_pcm = Vec::new();
         let mut fanfare_pcm = Vec::new();

@@ -1634,6 +1634,7 @@ VALID_BAND_CUES = frozenset({
     "yose",
     "jackpot",
     "cancan",
+    "best_ten",
 })
 
 _BAND_STING_SFX: dict[str, str] = {
@@ -1649,6 +1650,7 @@ _BAND_STING_SFX: dict[str, str] = {
     "yose": "hyoshigi",
     "jackpot": "jackpot_bell",
     "cancan": "applause",
+    "best_ten": "patapata",
 }
 
 _BAND_STING_VARIANTS: dict[str, tuple[tuple[str, str, int, str], ...]] = {
@@ -1698,6 +1700,10 @@ _BAND_STING_VARIANTS: dict[str, tuple[tuple[str, str, int, str], ...]] = {
     "cancan": (
         ("♪ タリラリラーン、カンカーン！｜たりらりらーん、かんかーん！", "[House Band] Ta-ri-ra-ri-raan, CAN-CAN!", -30, "happy"),
     ),
+    "best_ten": (
+        ("♪ パタパタパタッ、今週の第1位ィ！｜ぱたぱたぱたっ、こんしゅうのだいいちいぃ！", "[House Band] Clack-clack-clack, Number One on The Best Ten!", -25, "happy"),
+        ("♪ パタパタパタッ、ランキング発表ォ！｜ぱたぱたぱたっ、らんきんぐはっぴょうぉ！", "[House Band] Clack-clack-clack, Split-Flap Ranking Reveal!", -25, "happy"),
+    ),
 }
 
 WORLD_SHOW_FLAVORS_EN: tuple[tuple[str, str], ...] = (
@@ -1720,6 +1726,10 @@ WORLD_SHOW_FLAVORS_EN: tuple[tuple[str, str], ...] = (
     (
         "euro_vaudeville_cancan",
         "World Showbiz Flavor (European Music-Hall & Absurdist Cabaret): Channel Monty-Python / Moulin-Rouge vaudeville madness — deadpan premises accelerating into gloriously absurd high-tempo comedy!",
+    ),
+    (
+        "showa_best_ten_splitflap",
+        "World Showbiz Flavor (Showa 'The Best Ten' & Split-Flap Quiz Scoreboard): Channel classic Showa split-flap countdown showmanship — hype live tok/s speeds, scores, and rankings like a clacking Solari No.1 reveal!",
     ),
 )
 
@@ -1773,7 +1783,7 @@ def plan_opening_bumper_sting(
     if round_no == 1:
         return make_house_band_sting("opener", variant_seed)
     if piece_switched or (round_no % 2 == 1):
-        cycle = ("opener", "yose", "cancan")
+        cycle = ("opener", "best_ten", "yose", "cancan")
         cue = cycle[((round_no // 2) + (1 if piece_switched else 0)) % len(cycle)]
         return make_house_band_sting(cue, variant_seed)
     return None
@@ -1818,6 +1828,9 @@ _SHOWA_SLAPSTICK_TSUKKOMI_RE = re.compile(
 _JACKPOT_PAYOFF_RE = re.compile(
     r"(?:100%|１００％|完璧|大当たり|新記録|ジャックポット|優勝|大成功|満点)"
 )
+_BEST_TEN_RANKING_RE = re.compile(
+    r"(?:第1位|１位|1位|一位|ベストテン|ランキング|スコア|得点|最速|首位|パタパタ)"
+)
 
 
 def plan_house_band_sting(
@@ -1851,7 +1864,8 @@ def plan_house_band_sting(
         cue = "kanedarai" if (abs(int(variant_seed)) % 3 == 2) else "sad_trombone"
         return make_house_band_sting(cue, variant_seed)
     if dig_kind in _FANFARE_DIGS:
-        cue = "jackpot" if (abs(int(variant_seed)) % 3 == 2) else "fanfare"
+        pick = abs(int(variant_seed)) % 4
+        cue = "best_ten" if pick == 3 else ("jackpot" if pick == 2 else "fanfare")
         return make_house_band_sting(cue, variant_seed)
     if dig_kind in _KO_BRASS_DIGS:
         return make_house_band_sting("ko_brass", variant_seed)
@@ -1878,8 +1892,10 @@ def plan_house_band_sting(
     ):
         return make_house_band_sting("drumroll", variant_seed)
 
-    # 2b. High-speed tendon_accel sprint or jackpot payoff celebration
+    # 2b. High-speed tendon_accel sprint, Showa Best-Ten ranking callout, or jackpot payoff
     if is_tsukkomi_turn and stings_used_in_round == 0 and beat_stage in ("tendon_accel", "yamaba_ma"):
+        if _BEST_TEN_RANKING_RE.search(clean):
+            return make_house_band_sting("best_ten", variant_seed)
         if _JACKPOT_PAYOFF_RE.search(clean):
             return make_house_band_sting("jackpot", variant_seed)
         if beat_stage == "tendon_accel" and _SHOWA_SLAPSTICK_TSUKKOMI_RE.search(clean):

@@ -2423,6 +2423,11 @@ class Show:
                         "Live Studio House Band Cue: Vegas jackpot bells ('Ding-ding-ding-ding, JACKPOT!') just went off "
                         "across the studio — celebrate or roast the absurd grand-prize hype!\n"
                     )
+                elif last_cue == "best_ten":
+                    about += (
+                        "Live Studio House Band Cue: The Showa 'Best Ten' split-flap scoreboard just clacked open "
+                        "('Clack-clack-clack, Number One!') — hype or roast that dramatic ranking reveal!\n"
+                    )
         user = (
             (extra + "\n\n" if extra else "")
             + ident + "\n"
