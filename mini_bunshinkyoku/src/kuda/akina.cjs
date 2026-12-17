@@ -2605,20 +2605,24 @@ function grammar(src2, phones2, profile, params, style = articulation) {
         + 0.0038 * Math.sin(6.2831853 * 1.63 * time + 2.1)
         + 0.0022 * Math.sin(6.2831853 * 2.87 * time + 0.3);
       const hz = baseHz * microPitch;
-      const share = voicedHere ? profile.periodicShare*(.40+.20*voiced(t-2)+.20*voiced(t+2)+.10*voiced(t-4)+.10*voiced(t+4)) : 0;
+      const edgeEnv = voicedHere ? (.40+.20*voiced(t-2)+.20*voiced(t+2)+.10*voiced(t-4)+.10*voiced(t+4)) : 0;
+      const share = voicedHere ? profile.periodicShare : 0;
       phonation[curve.length] = {hz,share,clear: time >= m.b && !p.bands.some(([a,b])=> time>=a-.015 && time<=b+.015)};
       const air = (profile.airShare[v] || 0)*(1-.30*share);
       const airPeaks = profile.air.map(([f, w, x]) => [f, w, x * air * profile.airLevel]);
       const shimmerDb = 0.42 * Math.sin(6.2831853 * 3.7 * time + 1.2) + 0.28 * Math.sin(6.2831853 * 6.3 * time + 0.5);
-      const lvl = (profile.loudness[v] || 0) * 10 ** ((p.loud[t] + shimmerDb) / 20);
+      const inConsBand = p.bands.some(([a, b]) => time >= a - 0.015 && time <= b + 0.015);
+      const lvl = (profile.loudness[v] || 0) * 10 ** ((p.loud[t] + shimmerDb) / 20) * (voicedHere ? (0.35 + 0.65 * edgeEnv) : 1);
       const oral = voicedHere
         ? shapeDemonVoiced(hz, p.F1[t], p.F2[t], p.F3[t], p.G1[t], lvl, time, clampD((time - m.b) / Math.max(0.02, m.e - m.b), 0, 1), end, v === "N")
-        : shape([
-            [p.F1[t], profile.widths[0] * 1.12, profile.levels[0] * p.G1[t] * 0.90],
-            [p.F2[t], profile.widths[1] * 1.16, profile.levels[1] * 1.04],
-            [p.F3[t], profile.widths[2] * 1.10, profile.levels[2] * 0.40],
-            ...airPeaks
-          ], lvl);
+        : (inConsBand
+            ? shape([
+                [p.F1[t], profile.widths[0] * 1.12, profile.levels[0] * p.G1[t] * 0.35],
+                [p.F2[t], profile.widths[1] * 1.16, profile.levels[1] * 0.42],
+                [p.F3[t], profile.widths[2] * 1.10, profile.levels[2] * 0.22],
+                ...airPeaks
+              ], lvl * 0.45)
+            : centres.map(() => 0));
       for (const [a, b, hz, gain2] of p.bands) {
         const distance = Math.max(a - time, time - b, 0);
         if (distance > 0.015) continue;
@@ -2671,5 +2675,13 @@ for (const x of y) {
 }
 (0, import_strict3.default)(Number.isFinite(sum) && peak > 1e-5);
 var gain = Math.min(0.82 / peak, 0.063 / Math.sqrt(sum / y.length));
-for (let i = 0; i < y.length; i++) out.writeInt16LE(Math.round(y[i] * gain * 32767), 4 + 4 * marks.length + 2 * i);
+var rfSeed = 20261217 >>> 0, rfLp = 0;
+for (let i = 0; i < y.length; i++) {
+  rfSeed = (Math.imul(rfSeed, 1664525) + 1013904223) >>> 0;
+  const wn = (rfSeed / 4294967296 - 0.5) * 2;
+  rfLp += 0.08 * (wn - rfLp);
+  const s = y[i] * gain + rfLp * 0.0022; // ~-55 dB warm room air (zero digital vacuum, zero audible hiss)
+  const cl = s > 0.98 ? 0.98 : s < -0.98 ? -0.98 : s;
+  out.writeInt16LE(Math.round(cl * 32767), 4 + 4 * marks.length + 2 * i);
+}
 process.stdout.write(out);
