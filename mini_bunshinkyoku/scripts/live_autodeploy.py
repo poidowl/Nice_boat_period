@@ -154,14 +154,14 @@ def onair(text):
 
 def public_reason(out):
     if re.search(r"ERR_MODULE_NOT_FOUND|Cannot find module|ModuleNotFoundError|No module named", out):
-        return "missing_module", "LIVEのコードが、LIVEに入ってへん部品を読みにいって起動できへん"
+        return "missing_module", "部品が足りへん"
     if "[timeout" in out:
-        return "timeout", "テストが時間内に終わらへんかった"
+        return "timeout", "時間切れ"
     if re.search(r"AssertionError|assert", out):
-        return "assertion", "テストの判定で落ちた"
+        return "assertion", "判定で落ちた"
     if re.search(r"SyntaxError", out):
-        return "syntax", "コードの書き間違いで読み込めへん"
-    return "error", "テストがエラーで止まった"
+        return "syntax", "書き間違い"
+    return "error", "エラーで停止"
 
 
 def detail_reason(out):
@@ -486,7 +486,7 @@ def process(st, sha, why):
                 st["previous"] = Path(old).name
             st["current"] = sha
             report["result"] = "promoted"
-            report["on_air"] = onair("LIVEの新しい版がテストを通って、いまから本番の版になったで")
+            report["on_air"] = onair("ライブブランチの新版がテストを通って本番入りしたで")
             gh_status(st, sha, "success", "tested on M1 (%d tests) and promoted to current" % len(results))
         except Exception as e:
             report.update(result="promote_failed", reason=str(e)[:300])
@@ -495,7 +495,7 @@ def process(st, sha, why):
         kind, pub = public_reason(out)
         det = detail_reason(out)
         report.update(result="test_failed", reason=det, reason_kind=kind)
-        report["on_air"] = onair("LIVEの新しい版はテストで落ちた。%s。番組は前の版のまま続けるで" % pub)
+        report["on_air"] = onair("ライブブランチの新版は%sでテスト落ち、番組は前の版のままや" % pub)
         gh_status(st, sha, "failure", "tests failed twice on M1: " + det[:100])
     if stuck:
         gh_status(st, sha, "failure", "; ".join(stuck)[:140])
