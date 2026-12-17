@@ -377,6 +377,10 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - files: mini_bunshinkyoku/scripts/manzai_loop.py, mini_bunshinkyoku/scripts/manzai_mastery.py, mini_bunshinkyoku/scripts/test_manzai_mastery.py, mini_bunshinkyoku/src/house_band.rs, mini_bunshinkyoku/src/main.rs, mini_bunshinkyoku/src/manzai.rs, mini_bunshinkyoku/src/stage.rs
 - off: studio_sign.off
 
+## 6372750 2026-12-17 18:03 JST - feat(night-sleep): 22:00-06:00 JST bedside sleep mode — quiet cushioned audio, zero harsh SFX/BEEP & drowsy cast
+- files: mini_bunshinkyoku/scripts/manzai_loop.py, mini_bunshinkyoku/scripts/manzai_mastery.py, mini_bunshinkyoku/scripts/mc_brain.py, mini_bunshinkyoku/scripts/test_manzai_mastery.py, mini_bunshinkyoku/src/m1_meter.rs, mini_bunshinkyoku/src/main.rs, mini_bunshinkyoku/src/stage.rs
+- off: avatar.off, duo_overlap.off, house_band.off, manzai_beep.off, mouth_split.off, night_sleep.off, rust_nukumi.off, studio_sign.off
+
 ## Off switches referenced in code
 
 - air_watch.off: live dir absent; in mini_bunshinkyoku/scripts/air_watch.py
@@ -427,6 +431,7 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - measured_bank_slots.off: live dir absent; in mini_bunshinkyoku/src/main.rs
 - measured_slots.off: live dir absent; in mini_bunshinkyoku/scripts/measured_slots.py
 - mouth_split.off: live dir absent; in mini_bunshinkyoku/src/main.rs, mini_bunshinkyoku/src/roles.rs
+- night_sleep.off: live dir absent; in mini_bunshinkyoku/scripts/manzai_loop.py, mini_bunshinkyoku/scripts/test_manzai_mastery.py, mini_bunshinkyoku/src/m1_meter.rs, mini_bunshinkyoku/src/stage.rs
 - off..off: live dir absent; in mini_bunshinkyoku/src/nukumi_outfit.rs
 - pc_summit.off: live dir absent; in mini_bunshinkyoku/src/kuda/solo.rs, mini_bunshinkyoku/src/main.rs
 - roulette.off: live dir present (OFF now); in mini_bunshinkyoku/scripts/manzai_selfportrait.py, mini_bunshinkyoku/scripts/test_livecoding.py
