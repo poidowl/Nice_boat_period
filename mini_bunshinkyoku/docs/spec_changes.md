@@ -417,6 +417,10 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - files: mini_bunshinkyoku/scripts/live_onair.py
 - off: live_onair.off
 
+## 9903a73 2026-12-17 20:53 JST - Hold Lux source, author, CC BY 4.0 and processing label through each research clip
+- files: mini_bunshinkyoku/scripts/render_sub_pgm.py
+- off: none named
+
 ## Off switches referenced in code
 
 - air_watch.off: live dir absent; in mini_bunshinkyoku/scripts/air_watch.py
