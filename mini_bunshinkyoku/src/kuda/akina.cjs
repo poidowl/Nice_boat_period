@@ -421,6 +421,10 @@ function emit(curve, centres2, {
   phaseReset, phonation
 } = {}) {
   let clock = 0, previous = 0;
+  const phaseBank = new Float64Array(20);
+  const prevFreqBank = new Float64Array(20);
+  let prevPicked = new Set();
+  const prevRes = new Float64Array(12);
   let uniform = stream(seed);
   let inPhrase = false;
   const spectrum = bank(centres2);
@@ -428,9 +432,18 @@ function emit(curve, centres2, {
   for (let t = 0; t < curve.length; t++) {
     const r = curve[t];
     if (r.every((x) => x === 0)) {
-      rows.push({ atoms: [], resLevels: Array(12).fill(0) });
+      const tailRes = Array(12).fill(0);
+      let anyTail = false;
+      for (let b = 0; b < 12; b++) {
+        prevRes[b] *= 0.48;
+        if (prevRes[b] > 1e-4) { tailRes[b] = prevRes[b]; anyTail = true; }
+        else prevRes[b] = 0;
+      }
+      rows.push({ atoms: [], resLevels: tailRes });
       previous = 0;
-      inPhrase = false;
+      prevFreqBank.fill(0);
+      prevPicked.clear();
+      if (!anyTail) inPhrase = false;
       continue;
     }
     const start = localRows?.[t];
@@ -450,26 +463,39 @@ function emit(curve, centres2, {
     const note = phonation?.[t];
     if (note?.share) {
       const {hz, share} = note;
-      // Smooth continuous harmonic lock across all voiced frames (no 10ms steady/transition step!)
       const maxOrder = 14;
-      clock = (clock + tau * .005 * ((previous || hz) + hz)) % tau;
       previous = hz;
-      for (let h = 1; h <= maxOrder && h*hz < 4250; h++) {
+      // Advance continuous phase for ALL harmonics using exact quantized FS01 frequencies (0.000 rad OLA click!)
+      for (let h = 1; h <= maxOrder; h++) {
+        const qHz = packFs01Freq(h * hz) * 0.25;
+        const fPrev = prevFreqBank[h] > 0 ? prevFreqBank[h] : qHz;
+        phaseBank[h] = (phaseBank[h] + tau * 0.005 * (fPrev + qHz)) % tau;
+        prevFreqBank[h] = qHz;
+      }
+      for (let h = 1; h <= maxOrder && h*hz < 4200; h++) {
         let power = 0;
-        const lock = share * Math.min(1, Math.max(0, (4350 - h*hz) / 950));
+        const lock = share * Math.min(1, Math.max(0, (4300 - h*hz) / 1000));
         for (let k = Math.ceil((h-.5)*hz/50); k < Math.ceil((h+.5)*hz/50); k++) {
           if (k < 1 || k >= z.length) continue;
           const take = z[k]*lock;
           power += take;
           z[k] -= take;
         }
-        if (power > 1e-10) atoms.push({h, freqHz:h*hz, mag:Math.sqrt(2*power)*scale*budget,
-          phaseRad:h*clock - 0.08*h*(h-1)});
+        if (power > 1e-10) {
+          const mag = Math.sqrt(2*power)*scale*budget;
+          // Gentle natural glottal phase dispersion (no harsh metallic buzz)
+          const disp = -0.095 * (h - 1) * Math.min(h, 6) + 0.18 * Math.sin(h * 1.618);
+          atoms.push({h, freqHz: packFs01Freq(h * hz) * 0.25, mag, phaseRad: (phaseBank[h] + disp) % tau});
+        }
       }
-      // Always lock H1 & H2 in slots 0..1 so Sparkless never loses glottal phase-lock!
+      // Lock H1 & H2 in slots 0..1 + apply +2.5 dB (1.33x) slot hysteresis to eliminate 100 Hz harmonic chatter!
       if (atoms.length > 10) {
         const pinned = atoms.filter(a => a.h <= 2);
-        const restAtoms = atoms.filter(a => a.h > 2).sort((a,b) => b.mag - a.mag);
+        const restAtoms = atoms.filter(a => a.h > 2).sort((a,b) => {
+          const sa = a.mag * (prevPicked.has(a.h) ? 1.33 : 1.0);
+          const sb = b.mag * (prevPicked.has(b.h) ? 1.33 : 1.0);
+          return sb - sa;
+        });
         const keep = restAtoms.slice(0, Math.max(0, 10 - pinned.length));
         const drop = restAtoms.slice(Math.max(0, 10 - pinned.length));
         for (const a of drop) {
@@ -480,7 +506,12 @@ function emit(curve, centres2, {
         atoms.push(...pinned, ...keep);
         atoms.sort((a,b)=>a.freqHz-b.freqHz);
       }
-    } else previous = 0;
+      prevPicked = new Set(atoms.map(a => a.h));
+    } else {
+      previous = 0;
+      prevFreqBank.fill(0);
+      prevPicked.clear();
+    }
     const bound = atoms.length;
     const peaks = [];
     for (let k = 2; k <= ceiling; k++) {
@@ -520,7 +551,22 @@ function emit(curve, centres2, {
       uniform();
       uniform();
     }
-    const resLevels = residual(z).map((x, bi) => x * scale * air * (bi >= 10 ? 0.32 : bi === 9 ? 0.62 : 1.0));
+    const resLevels = residual(z).map((x, bi) => {
+      let target = x * scale * air * (bi >= 10 ? 0.24 : bi === 9 ? 0.48 : bi === 8 ? 0.72 : 1.0);
+      if (bi >= 6) {
+        const prev = prevRes[bi];
+        if (prev > 1e-5) {
+          const maxUp = prev * 1.95 + 0.0025;
+          const maxDn = prev * 0.42;
+          if (target > maxUp) target = maxUp;
+          else if (target < maxDn) target = maxDn;
+        } else if (target > 0.006) {
+          target = 0.006 + (target - 0.006) * 0.45;
+        }
+      }
+      prevRes[bi] = target;
+      return target;
+    });
     rows.push({ atoms, resLevels });
   }
   return buildFs01Bytes(rows);
@@ -2402,11 +2448,11 @@ var voice = {
   alpha: 1.15,
   alpha3: 1.3,
   loudness: { a: 1, i: 0.86, u: 0.72, e: 1, o: 0.82, N: 0.58, cl: 0 },
-  air: [[4500, 420, 0.36], [5900, 520, 0.18]],
-  airShare: { a: 0.44, i: 0.58, u: 0.36, e: 0.48, o: 0.22, N: 0.16 },
-  hiss: { s: 6400, z: 6200, ts: 6600, sh: 4800, ch: 4600, j: 4600, f: 3800, k: 3000, t: 4800, p: 1800, h: 2800 },
-  airLevel: 0.13,
-  frictionLevel: 0.11
+  air: [[4400, 450, 0.30], [5800, 550, 0.14]],
+  airShare: { a: 0.38, i: 0.48, u: 0.30, e: 0.40, o: 0.18, N: 0.14 },
+  hiss: { s: 6200, z: 6000, ts: 6400, sh: 4600, ch: 4400, j: 4400, f: 3600, k: 2900, t: 4600, p: 1700, h: 2700 },
+  airLevel: 0.095,
+  frictionLevel: 0.10
 };
 var centres = Array.from({ length: 52 }, (_, i) => 950 * Math.expm1(i * Math.log1p(12e3 / 950) / 51));
 function shape(peaks, level2) {
@@ -2451,15 +2497,15 @@ function grammar(src2, phones2, profile, params, style = articulation) {
       const asking = /[?？]$/.test(src2.trim()) && op.g.at(-1)==="カ";
       const hz = profile.pitchHz + profile.accentHz*Math.exp(-(((x-1.65)/1.65)**2))
         + 12*Math.sin(1.34*x) - Math.min(33,2.4*x) + (asking?52:-profile.fallHz)*end*end;
-      const share = voicedHere ? profile.periodicShare*(.5+.25*voiced(t-2)+.25*voiced(t+2)) : 0;
+      const share = voicedHere ? profile.periodicShare*(.40+.20*voiced(t-2)+.20*voiced(t+2)+.10*voiced(t-4)+.10*voiced(t+4)) : 0;
       phonation[curve.length] = {hz,share,clear: time >= m.b && !p.bands.some(([a,b])=> time>=a-.015 && time<=b+.015)};
       const air = (profile.airShare[v] || 0)*(1-.30*share);
-      const h1Body = voicedHere ? [[hz, 80, 1.35 * share]] : [];
+      const h1Body = voicedHere ? [[hz, 85, 1.48 * share]] : [];
       const oral = shape([
         ...h1Body,
-        [p.F1[t], profile.widths[0] * 1.12, profile.levels[0] * p.G1[t] * 0.88],
-        [p.F2[t], profile.widths[1] * 1.10, profile.levels[1] * 0.82],
-        [p.F3[t], profile.widths[2] * 1.05, profile.levels[2] * 0.52],
+        [p.F1[t], profile.widths[0] * 1.15, profile.levels[0] * p.G1[t] * 0.86],
+        [p.F2[t], profile.widths[1] * 1.12, profile.levels[1] * 0.96],
+        [p.F3[t], profile.widths[2] * 1.08, profile.levels[2] * 0.44],
         ...profile.air.map(([f, w, x]) => [f, w, x * air * profile.airLevel])
       ], (profile.loudness[v] || 0) * 10 ** (p.loud[t] / 20));
       for (const [a, b, hz, gain2] of p.bands) {
@@ -2492,7 +2538,7 @@ function grammar(src2, phones2, profile, params, style = articulation) {
     }
   }
   rest(5);
-  return { koe: emit(curve, centres, { ...params, focus: 0.45, phonation }), trace: trace2 };
+  return { koe: emit(curve, centres, { ...params, focus: 0.16, phonation }), trace: trace2 };
 }
 var base = process.env.AKINA_ATLAS || import_node_path.default.join(import_node_os.default.homedir(), ".config", "akina", "voice");
 var local = !!process.env.AKINA_ATLAS || import_node_fs.default.existsSync(base + ".json") || import_node_fs.default.existsSync(base + ".env");
