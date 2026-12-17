@@ -5,7 +5,9 @@
 """
 from __future__ import annotations
 
+import os
 import re
+from pathlib import Path
 
 # 日本語で使わない簡体字の代表（deryou_kritik の検出と同じ方針の小さな表）。
 # 1文字の簡体字漏れ（满・顶など）は下の JIS X 0208 判定で拾う。
@@ -500,6 +502,32 @@ _QUARK_TAGS = re.compile(r"\[/?(?:ASSISTANT|MONOLOGUE|USER|SYSTEM|TOOL_CALL|TOOL
 _EMOJI_STRIP = re.compile(r"[\U00010000-\U0010FFFF\u2600-\u27BF\uFE00-\uFE0F\u200B-\u200D]")
 
 
+# 実測スロット {描画時間} などを関門で落とさない（2026-12-17）。
+# 原因: clean_en は ASCII 以外を含む英語行を捨てるので、日本語キーの枠を含む英語の下書きが
+# 全部 en_empty で落ちていた。さらに reject_reason は { } を全部 placeholder として落とす。
+# 番組が今 measured_metrics.json で供給している枠だけを通す。止めるには <work>/slot_passthrough.off。
+SLOT_WORK = Path(os.environ.get("NUKUMI_WORK", str(Path.home() / "nukumi_mac_sozai" / "mini_live_work")))
+_SLOT_RE = re.compile(r"[{｛]([^{}｛｝]{1,24})[}｝]")
+
+
+def slot_passthrough_keys() -> set:
+    if (SLOT_WORK / "slot_passthrough.off").exists():
+        return set()
+    try:
+        import measured_slots as _ms
+        return {str(r["key"]).strip() for r in _ms.available(SLOT_WORK) if r.get("key")}
+    except Exception:
+        return set()
+
+
+def mask_live_slots(s: str) -> str:
+    """供給中の枠 {キー} を取り除いた文字列（判定用。本文は変えない）。"""
+    keys = slot_passthrough_keys()
+    if not keys or not s:
+        return s
+    return _SLOT_RE.sub(lambda m: "" if m.group(1).strip() in keys else m.group(0), s)
+
+
 def clean_en(raw: str, max_chars: int = 100) -> str:
     """英訳字幕（フラッシュ字幕用）の返事から1行だけ取り出す。使えなければ空文字。
     ASCII の英文だけ通す（かな・漢字・全角が残ったら捨てる）。禁止語は見ない（M1 の fuse が見る）。"""
@@ -519,7 +547,8 @@ def clean_en(raw: str, max_chars: int = 100) -> str:
             s = s[: cut + 1].strip()
     if not s or len(s) > max_chars or not re.search(r"[A-Za-z]", s):
         return ""
-    if any(ord(c) > 126 or ord(c) < 32 for c in s):
+    checked = mask_live_slots(s)
+    if any(ord(c) > 126 or ord(c) < 32 for c in checked):
         return ""
     return s
 
@@ -581,7 +610,7 @@ def reject_reason(line: str, recent: list[str], prev_other: str | None,
         return "banned_name"
     if not _KANA.search(line):
         return "no_kana"
-    if has_unfilled_placeholder(line):
+    if has_unfilled_placeholder(mask_live_slots(line)):
         return "placeholder"
     if has_datetime_or_measured_claim(line):
         return "datetime_claim"
