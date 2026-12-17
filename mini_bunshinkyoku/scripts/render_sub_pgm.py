@@ -612,6 +612,17 @@ def render_card(speaker: str, subtitle: str, state: str, out_ppm: str, english: 
 
 def render_flash(out_dir: str, speaker: str, state: str, note: str, english: str, phrases: list[str], model: str = "") -> None:
     os.makedirs(out_dir, exist_ok=True)
+    # Live specimens carry attribution in the display text. Rust splits it
+    # into 10-character flashes. Keep the credit on every frame, including
+    # the last held frame, without touching speech or the sample clock.
+    label = "".join("".join(phrases).split())
+    suffix = "LuxJapaneseSpeechCorpus©Lami/CCBY4.0"
+    if not note and label.endswith(suffix):
+        title = label[:-len(suffix)]
+        if title in ("原音", "再合成・十枠", "再合成・三枠", "再合成・一枠"):
+            speaker = "Lux  /  Lami (2025)"
+            english = "Lux Japanese Speech Corpus / CC BY 4.0"
+            phrases = [title if title != "原音" else "原音・音量調整"] * len(phrases)
     for i, phrase in enumerate(phrases):
         subtitle = f"{phrase}\n{note}" if note else phrase
         render_card(speaker, subtitle, state, os.path.join(out_dir, f"{i:04d}.ppm"), english, big=True, model=model)
