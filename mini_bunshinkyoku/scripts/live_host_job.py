@@ -13,12 +13,25 @@ M1 の live_autodeploy（live_hosts.py）が ssh でこのファイルを ~/nuku
 import json, os, shutil, subprocess, sys, time
 from pathlib import Path
 
+
+def _on_galleria():
+    import socket
+    return socket.gethostname().lower().startswith("galleria")
+
+
+
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+if _on_galleria():
+    # import 時の .pyc も USB ではなく tmpfs に書く
+    os.environ["PYTHONPYCACHEPREFIX"] = "/dev/shm/nukumi_live_runner/cache/pyc"
 import live_autodeploy as la  # noqa: E402
 
 HOME = Path.home()
-RUN = HOME / "nukumi_live_runner"
+ON_GALLERIA = _on_galleria()
+# GALLERIA は USB ディスク（/dev/sda1）から起動しているので、作業場所は RAM ディスク（tmpfs）の /dev/shm に置く。
+# M6 は内蔵 SSD なのでホームのまま。
+RUN = Path("/dev/shm/nukumi_live_runner") if ON_GALLERIA else HOME / "nukumi_live_runner"
 REL = RUN / "releases"
 RES = RUN / "results"
 REPO = HOME / "TTS-LABO"
@@ -54,6 +67,12 @@ def configure(host):
     la.PY = PY
     la.GIT = GIT
     la.LOWPRIO = LOW
+    if ON_GALLERIA:
+        for sub in ("tmp", "cache/pip", "cache/npm", "cache/hf"):
+            (RUN / sub).mkdir(parents=True, exist_ok=True)
+        os.environ.update(TMPDIR=str(RUN / "tmp"), PIP_CACHE_DIR=str(RUN / "cache/pip"),
+                          npm_config_cache=str(RUN / "cache/npm"), HF_HOME=str(RUN / "cache/hf"),
+                          XDG_CACHE_HOME=str(RUN / "cache"), PYTHONPYCACHEPREFIX=str(RUN / "cache/pyc"))
     la.ENV = dict(os.environ, PATH=str(HOME / ".local/bin") + ":/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin",
                   GIT_TERMINAL_PROMPT="0")
     orig = la.run
@@ -120,6 +139,33 @@ def ensure_pip():
     return None if rc == 0 else "pip bootstrap failed: " + la.tail(out, 3)
 
 
+def fstype(path):
+    p = subprocess.run(["findmnt", "-no", "FSTYPE", "-T", str(path)], capture_output=True, text=True, timeout=30)
+    return (p.stdout or "").strip()
+
+
+def galleria_guard():
+    """GALLERIA: 作業場所が tmpfs でなければ実行しない（USB への書き込みを構造的に不可能にする）。"""
+    if not ON_GALLERIA:
+        return None
+    RUN.mkdir(parents=True, exist_ok=True)
+    bad = []
+    for d in (RUN, RUN / "tmp", RUN / "cache"):
+        d.mkdir(parents=True, exist_ok=True)
+        ft = fstype(d)
+        if ft != "tmpfs":
+            bad.append("%s is %s" % (d, ft or "unknown"))
+    if bad:
+        return "refused: work dir not on tmpfs: " + "; ".join(bad)
+    used = sum(f.stat().st_size for f in RUN.rglob("*") if f.is_file())
+    free = shutil.disk_usage(str(RUN)).free
+    if used > 6 * 2**30 or free < 2 * 2**30:
+        # 古い release と キャッシュを捨てて作り直せるようにする
+        for sub in ("releases", "cache"):
+            shutil.rmtree(RUN / sub, ignore_errors=True)
+    return None
+
+
 def write_result(key, obj):
     RES.mkdir(parents=True, exist_ok=True)
     tmp = RES / (".%s.tmp" % key)
@@ -140,6 +186,10 @@ def main():
         write_result(key, dict(base, state="off", ok=False, result="live_runner.off present on %s" % host, at=la.now_jst()))
         return
     configure(host)
+    gerr = galleria_guard()
+    if gerr:
+        write_result(key, dict(base, state="done", ok=False, result=gerr, at=la.now_jst(), live_sha=sha))
+        return
     t0 = time.time()
     started = la.now_jst()
     try:
@@ -165,7 +215,8 @@ def main():
     except Exception as e:
         ok, res = False, "runner error: %s" % e
     write_result(key, dict(base, state="done", ok=bool(ok), sec=round(time.time() - t0, 1), started=started,
-                           result=str(res)[-6000:], at=la.now_jst(), node=str(NODE), python=str(PY), live_sha=sha))
+                           result=str(res)[-6000:], at=la.now_jst(), node=str(NODE), python=str(PY), live_sha=sha,
+                           work_dir=str(RUN), work_fstype=fstype(RUN)))
 
 
 if __name__ == "__main__":

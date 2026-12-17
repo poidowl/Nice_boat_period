@@ -16,8 +16,9 @@ from pathlib import Path
 import live_autodeploy as la
 
 REMOTE_HOSTS = {
-    "m6": {"ssh": "m6-builder", "label": "M6 Mac mini"},
-    "galleria": {"ssh": "galleria", "label": "GALLERIA（PC）"},
+    "m6": {"ssh": "m6-builder", "label": "M6 Mac mini", "run": "~/nukumi_live_runner"},
+    # GALLERIA は USB 起動。作業場所は tmpfs（/dev/shm）。USB には書かない。
+    "galleria": {"ssh": "galleria", "label": "GALLERIA（PC）", "run": "/dev/shm/nukumi_live_runner"},
 }
 ALL_HOSTS = ("m1",) + tuple(REMOTE_HOSTS)
 SSH_OPTS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=8"]
@@ -83,18 +84,22 @@ def read_requests(sha, override=None):
     return reqs, None
 
 
+def R(host):
+    return REMOTE_HOSTS[host]["run"]
+
+
 def deploy_parts(host, hst):
     files = {n: (SCRIPTS / n).read_bytes() for n in ("live_host_job.py", "live_autodeploy.py")}
     digest = hashlib.sha256(b"".join(files[n] for n in sorted(files))).hexdigest()[:16]
     if hst.get("parts") == digest:
-        rc, out = ssh(host, "test -f ~/nukumi_live_runner/live_host_job.py && test -f ~/nukumi_live_runner/live_autodeploy.py && echo yes")
+        rc, out = ssh(host, "test -f " + R(host) + "/live_host_job.py && test -f " + R(host) + "/live_autodeploy.py && echo yes")
         if rc == 0 and "yes" in out:
             return True, ""
     for n, b in files.items():
-        rc, out = put(host, b, "~/nukumi_live_runner/" + n)
+        rc, out = put(host, b, "" + R(host) + "/" + n)
         if rc:
             return False, "deploy %s failed: %s" % (n, la.tail(out, 2))
-    rc, out = ssh(host, "mkdir -p ~/nukumi_autofix ~/nukumi_live_runner/results ~/nukumi_live_runner/jobs")
+    rc, out = ssh(host, "mkdir -p ~/nukumi_autofix " + R(host) + "/results " + R(host) + "/jobs")
     if rc:
         return False, "mkdir failed: %s" % la.tail(out, 2)
     hst["parts"] = digest
@@ -102,10 +107,10 @@ def deploy_parts(host, hst):
 
 
 def start_job(host, key, sha, req):
-    rc, out = put(host, json.dumps(req, ensure_ascii=False).encode("utf-8"), "~/nukumi_live_runner/jobs/%s.json" % key)
+    rc, out = put(host, json.dumps(req, ensure_ascii=False).encode("utf-8"), "" + R(host) + "/jobs/%s.json" % key)
     if rc:
         return False, "put request failed: " + la.tail(out, 2)
-    cmd = ("cd ~/nukumi_live_runner && rm -f results/{k}.json && "
+    cmd = ("cd " + R(host) + " && rm -f results/{k}.json && "
            "nohup /usr/bin/nice -n 19 python3 live_host_job.py {h} {k} {s} jobs/{k}.json > jobs/{k}.log 2>&1 < /dev/null & "
            "echo started").format(k=key, h=host, s=sha)
     rc, out = ssh(host, cmd)
@@ -113,7 +118,7 @@ def start_job(host, key, sha, req):
 
 
 def poll_job(host, key):
-    rc, out = ssh(host, "cat ~/nukumi_live_runner/results/%s.json 2>/dev/null" % key)
+    rc, out = ssh(host, "cat " + R(host) + "/results/%s.json 2>/dev/null" % key)
     if rc == 0 and out.strip().startswith("{"):
         try:
             return json.loads(out)
@@ -123,7 +128,7 @@ def poll_job(host, key):
 
 
 def job_status(host, key):
-    rc, out = ssh(host, 'p=$(cat ~/nukumi_live_runner/jobs/%s.pid 2>/dev/null); if [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then echo alive; else echo dead; tail -8 ~/nukumi_live_runner/jobs/%s.log 2>/dev/null; fi' % (key, key))
+    rc, out = ssh(host, 'p=$(cat ' + R(host) + '/jobs/%s.pid 2>/dev/null); if [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then echo alive; else echo dead; tail -8 ' + R(host) + '/jobs/%s.log 2>/dev/null; fi' % (key, key))
     return out
 
 
@@ -212,8 +217,9 @@ def process(head, override=None):
                 res = poll_job(h, key)
                 if res is not None and res.get("state") != "off":
                     j.update(state="done", ok=bool(res.get("ok")), result=res.get("result"), sec=res.get("sec"),
-                             at=res.get("at"), started=res.get("started"), machine=res.get("machine"))
-                    ssh(h, "rm -f ~/nukumi_live_runner/results/%s.json" % key)
+                             at=res.get("at"), started=res.get("started"), machine=res.get("machine"),
+                             work_dir=res.get("work_dir"), work_fstype=res.get("work_fstype"))
+                    ssh(h, "rm -f " + R(h) + "/results/%s.json" % key)
                     la.log(event="host_job_done", host=h, key=key, ok=j["ok"], sec=j.get("sec"), note="late collect")
                     changed = True
                     continue
@@ -264,9 +270,10 @@ def process(head, override=None):
                 changed = True
                 continue
             j.update(state="done", ok=bool(res.get("ok")), result=res.get("result"), sec=res.get("sec"),
-                     at=res.get("at"), started=res.get("started", j.get("started")), machine=res.get("machine"))
+                     at=res.get("at"), started=res.get("started", j.get("started")), machine=res.get("machine"),
+                     work_dir=res.get("work_dir"), work_fstype=res.get("work_fstype"))
             la.log(event="host_job_done", host=h, key=key, ok=j["ok"], sec=j.get("sec"))
-            ssh(h, "rm -f ~/nukumi_live_runner/results/%s.json" % key)
+            ssh(h, "rm -f " + R(h) + "/results/%s.json" % key)
             changed = True
     for h in REMOTE_HOSTS:
         hst = hosts.setdefault(h, {})
@@ -296,7 +303,7 @@ def host_report(st, h):
     hs = st.get("hosts", {}).get(h) or {}
     out = []
     for j in jobs[:30]:
-        out.append({k: j.get(k) for k in ("id", "key", "sha", "action", "args", "state", "ok", "sec", "started", "at", "note", "result", "last_error") if j.get(k) is not None})
+        out.append({k: j.get(k) for k in ("id", "key", "sha", "action", "args", "state", "ok", "sec", "started", "at", "note", "result", "last_error", "work_dir", "work_fstype") if j.get(k) is not None})
     return {"host": h, "label": REMOTE_HOSTS[h]["label"], "updated": la.now_jst(), "reachable_from_m1": hs.get("reachable"),
             "off_switch": "~/nukumi_autofix/live_runner.off", "off": hs.get("off"), "checked": hs.get("checked"), "jobs": out}
 
@@ -346,6 +353,7 @@ def render_doc():
           "- M1: MACHINE_STATUS.md の machine_requests 節と status.json",
           "- M6: hosts/m6/status.json と MACHINE_STATUS.md の「他ホストの実行結果」節",
           "- GALLERIA（PC）: hosts/galleria/status.json と同上",
+          "- GALLERIA は USB メモリから起動しているので、GALLERIA での実行場所（コードの展開・venv・pip/npm のキャッシュ・HF のダウンロード・結果）はすべて RAM ディスク /dev/shm/nukumi_live_runner に置く。pip_install で入れた物は再起動で消えるが、次の依頼のときに自動で作り直す。作業場所が tmpfs でなければ実行を拒否する。各結果の work_dir / work_fstype に実行場所とファイルシステムの種類を書く。",
           "- 各機とも最低優先度（nice 19）で実行する。届かなかったときは次の回で自動で再試行する。", "",
           "## 止めるとき", "",
           "- M1: ~/nukumi_autofix/live_autodeploy.off",
