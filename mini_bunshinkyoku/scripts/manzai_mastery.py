@@ -1639,6 +1639,8 @@ VALID_BAND_CUES = frozenset({
     "harisen",
     "bon_mawari",
     "eyecatch",
+    "rescue_swing",
+    "curtain_call",
 })
 
 _BAND_STING_SFX: dict[str, str] = {
@@ -1659,6 +1661,8 @@ _BAND_STING_SFX: dict[str, str] = {
     "harisen": "harisen_smack",
     "bon_mawari": "whistle_rush",
     "eyecatch": "eyecatch_chime",
+    "rescue_swing": "swing_rescue",
+    "curtain_call": "curtain_ovation",
 }
 
 _BAND_STING_VARIANTS: dict[str, tuple[tuple[str, str, int, str], ...]] = {
@@ -1726,6 +1730,14 @@ _BAND_STING_VARIANTS: dict[str, tuple[tuple[str, str, int, str], ...]] = {
     "eyecatch": (
         ("♪ パッパラ・ポンッ、チャンネルはそのままで！｜ぱっぱら、ぽんっ、ちゃんねるはそのままーで！", "[House Band] Pa-pa-ra-PON! Don't touch that dial — right back after this!", 0, "happy"),
         ("♪ シュビドゥバ・ポンッ、後半戦もお楽しみに！｜しゅびどぅば、ぽんっ、こうはんせんもおたのしみに！", "[House Band] Shubi-duba-PON! Stay tuned for the next featured corner!", 0, "happy"),
+    ),
+    "rescue_swing": (
+        ("♪ ズンチャッ、ドンマイ、空気変えていこー！｜ずんちゃっ、どんまい、くうきかえていこー！", "[House Band] Ba-da-bap, don't sweat the flop — swing right back!", -20, "happy"),
+        ("♪ シュビドゥバッ、助け舟フォロー演奏ー！｜しゅびどぅばっ、たすけぶねふぉろーえんそうー！", "[House Band] Shubi-dubap! Bandmaster lifebuoy rescue groove!", -20, "happy"),
+    ),
+    "curtain_call": (
+        ("♪ パッパラー、一座お辞儀で、次のコーナーへ！｜ぱっぱらー、いちざおじぎで、つぎのこーなーへ！", "[House Band] Pa-pa-raa! Company bow & baton pass to the next corner!", 0, "happy"),
+        ("♪ タララッ、カーテンコールでバトンタッチィ！｜たららっ、かーてんこーるでばとんたっちぃ！", "[House Band] Ta-da-da! Grand Curtain Call & corner baton pass!", 0, "happy"),
     ),
 }
 
@@ -1856,13 +1868,36 @@ def plan_eyecatch_bumper_sting(
     is_livecoding: bool = True,
     variant_seed: int = 0,
 ) -> HouseBandSting | None:
-    """Fires a classy commercial-break Station-ID Eyecatch bumper (`eyecatch` + `eyecatch_chime`)
-    at the end of every 2-round corner block (`round_no == 2, 4, 6, 8...`) right before switching corners."""
+    """Alternates classy Station-ID Eyecatches (`round_no == 2, 6, 10...` -> `eyecatch`) with
+    Grand Company Curtain-Call Bows & Next-Corner Baton Passes (`round_no == 4, 8, 12...` -> `curtain_call`)."""
     if not is_livecoding or int(round_no or 0) < 2:
         return None
-    if int(round_no) % 2 == 0:
+    r = int(round_no)
+    if r % 4 == 0:
+        return make_house_band_sting("curtain_call", variant_seed)
+    if r % 2 == 0:
         return make_house_band_sting("eyecatch", variant_seed)
     return None
+
+
+def plan_curtain_call_baton_note_en(round_no: int, turn_idx: int, total_turns: int) -> str:
+    """On the final turn of a 2-round corner block (`round_no == 2, 4, 6, 8...`), prompts a warm
+    company bow / baton-pass sign-off naming the exact upcoming Featured Corner."""
+    r = int(round_no or 0)
+    tot = max(1, int(total_turns or 8))
+    if r < 2 or (r % 2) != 0 or tot < 2 or int(turn_idx) < (tot - 1):
+        return ""
+    nxt = plan_show_corner(r + 1)
+    if r % 4 == 0:
+        return (
+            f"Company Curtain-Call & Baton Pass: This final line closes out your current featured block! "
+            f"Take a warm, witty theatrical bow together with the bandmaster (一座お辞儀) and smoothly "
+            f"pass the baton to the upcoming [{nxt.banner_en}] ({nxt.title_ja})!"
+        )
+    return (
+        f"Show Bumper Handoff: This line wraps the block before the station Eyecatch break — "
+        f"tease or toss the baton briskly toward the upcoming [{nxt.banner_en}] ({nxt.title_ja})!"
+    )
 
 
 def plan_opening_bumper_sting(
@@ -1938,6 +1973,12 @@ _JACKPOT_PAYOFF_RE = re.compile(
 _BEST_TEN_RANKING_RE = re.compile(
     r"(?:第1位|１位|1位|一位|ベストテン|ランキング|スコア|得点|最速|首位|パタパタ)"
 )
+_AWKWARD_SLIP_RE = re.compile(
+    r"(?:スベっ|スベり|すべっ|シーンと|寒い空気|凍りつ|お通夜|空気が重|助け舟|フォローして|事故った)"
+)
+_CURTAIN_CALL_RE = re.compile(
+    r"(?:お辞儀|カーテンコール|次のコーナー|バトンタッチ|一座揃って)"
+)
 
 
 def plan_house_band_sting(
@@ -1949,6 +1990,7 @@ def plan_house_band_sting(
     last_ja_text: str = "",
     stings_used_in_round: int = 0,
     last_sting_turn: int = -99,
+    prev_band_cue: str = "",
     variant_seed: int = 0,
 ) -> HouseBandSting | None:
     """All-time East & West showbiz house band director.
@@ -1992,6 +2034,13 @@ def plan_house_band_sting(
         raw_role == "watcher" and (turn_idx % 2 == 1)
     )
 
+    # 1b. Stage Breathing Form III — Bandmaster Ensemble Rescue Swing!
+    # Swoops in to bail out the duo 2+ turns after a sad_trombone/kanedarai flop, or when someone admits bombing.
+    if prev_band_cue in ("sad_trombone", "kanedarai") and stings_used_in_round == 1:
+        return make_house_band_sting("rescue_swing", variant_seed)
+    if beat_stage not in ("tsukami", "ochi", "ochi_callback") and _AWKWARD_SLIP_RE.search(clean):
+        return make_house_band_sting("rescue_swing", variant_seed)
+
     # 2. Mid-round double-take suspense drumroll setup ("えっちょっと待って…" etc.)
     if (
         stings_used_in_round == 0
@@ -2026,8 +2075,10 @@ def plan_house_band_sting(
 
     # 4. Round-closing Tonight-Show / Dorifu Bon-Mawari / Yose sign-off ("もうええわ" / ochi_callback)
     if beat_stage in ("ochi_callback", "ochi") and (
-        is_tsukkomi_turn or "もうええわ" in clean or "ありがとうございました" in clean
+        is_tsukkomi_turn or "もうええわ" in clean or "ありがとうございました" in clean or _CURTAIN_CALL_RE.search(clean)
     ):
+        if _CURTAIN_CALL_RE.search(clean):
+            return make_house_band_sting("curtain_call", variant_seed)
         if "次いってみよう" in clean or "撤収" in clean:
             return make_house_band_sting("bon_mawari", variant_seed)
         if "おあとがよろしい" in clean or "座布団" in clean:
@@ -2106,6 +2157,8 @@ def _self_test() -> None:
     assert plan_eyecatch_bumper_sting(round_no=1, is_livecoding=True) is None
     ec = plan_eyecatch_bumper_sting(round_no=2, is_livecoding=True)
     assert ec is not None and ec.cue == "eyecatch" and ec.sfx_cue == "eyecatch_chime"
+    cc4 = plan_eyecatch_bumper_sting(round_no=4, is_livecoding=True)
+    assert cc4 is not None and cc4.cue == "curtain_call" and cc4.sfx_cue == "curtain_ovation"
     print("manzai_mastery shinzui v5 self-test: OK")
 
 

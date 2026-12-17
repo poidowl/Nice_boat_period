@@ -1206,6 +1206,12 @@ impl StageWorld {
             if sign_state == StudioSignState::Eyecatch {
                 draw_showbiz_eyecatch_card(buf, stage_cx, band_x0, band_x1, frame_idx);
             }
+            if sign_state == StudioSignState::RescueSwing {
+                draw_bandmaster_rescue_lifebuoy(buf, stage_cx, band_x0, band_x1, frame_idx);
+            }
+            if sign_state == StudioSignState::CurtainCall {
+                draw_curtain_call_ensemble(buf, stage_cx, band_x0, band_x1, frame_idx);
+            }
         }
 
         // Studio desk
@@ -1228,9 +1234,15 @@ impl StageWorld {
             draw_zabuton_stack(buf, band_x0, band_x1, 466, sign_state);
         }
 
-         // 2. Render ぬくみ on her mark. The camera, not the actor, does the moving.
+         // 2. Render ぬくみ on her mark. During CurtainCall, the whole company bows in unison!
+        let company_bow_dy = if self.studio_sign_on && sign_state == StudioSignState::CurtainCall {
+            let phase = ((frame_idx % 48) as f32 / 48.0) * std::f32::consts::PI;
+            (phase.sin() * 16.0) as i32
+        } else {
+            0
+        };
         let nx = view_x(self.nukumi_x, self.camera_x) + dx;
-        let ny = self.nukumi_y as i32;
+        let ny = self.nukumi_y as i32 + company_bow_dy;
         // T-43: a figure that became its partner's drawing is blitted from its cached sprite instead.
         let avatar_live = self.avatar_on && self.avatars.any();
         let jaw_target = if avatar_live {
@@ -1271,7 +1283,7 @@ impl StageWorld {
 
         // 3. Render ロボアンカ with spring scale, ColdData HUD visor & audio equalizer
         let rx = view_x(self.robo_x, self.camera_x) + dx;
-        let ry = self.robo_y as i32;
+        let ry = self.robo_y as i32 + company_bow_dy;
         let pc_avatar = avatar_live
             && self.avatars.draw(
                 buf,
@@ -1309,7 +1321,7 @@ impl StageWorld {
             );
         }
         if self.guest_presence > 0.04 && !self.guest_name.is_empty() {
-            let gy = 308 - ((1.0 - self.guest_presence) * 260.0) as i32;
+            let gy = 308 - ((1.0 - self.guest_presence) * 260.0) as i32 + company_bow_dy;
             let gx = view_x(GUEST_MARK_X, self.camera_x) + dx;
             let g_scale = 0.78 + 0.12 * self.guest_presence;
             if crate::house_band::is_house_band(&self.guest_name) {
@@ -2722,6 +2734,8 @@ fn draw_house_band_actor(
             | "harisen"
             | "bon_mawari"
             | "eyecatch"
+            | "rescue_swing"
+            | "curtain_call"
     );
     let groove_bob = if active {
         let spd = if is_sad { 0.14 } else { 0.34 };
@@ -3225,6 +3239,12 @@ fn format_studio_scoreboard_line(
     if sign == StudioSignState::Eyecatch {
         return "STAY TUNED CH8".to_string();
     }
+    if sign == StudioSignState::RescueSwing {
+        return "BAND ASSIST OK".to_string();
+    }
+    if sign == StudioSignState::CurtainCall {
+        return "NEXT CORNER >>".to_string();
+    }
     if sign == StudioSignState::Yoisho {
         return "OOGIRI ZABUTON".to_string();
     }
@@ -3274,6 +3294,8 @@ enum StudioSignState {
     Harisen,
     BonMawari,
     Eyecatch,
+    RescueSwing,
+    CurtainCall,
     BeepHazard,
 }
 
@@ -3298,6 +3320,8 @@ impl StudioSignState {
                 "harisen" => Self::Harisen,
                 "bon_mawari" => Self::BonMawari,
                 "eyecatch" => Self::Eyecatch,
+                "rescue_swing" => Self::RescueSwing,
+                "curtain_call" => Self::CurtainCall,
                 "kusudama" => Self::Kusudama,
                 "drumroll" => Self::Drumroll,
                 "rimshot" => Self::Laugh,
@@ -3351,6 +3375,8 @@ impl StudioSignState {
                 | Self::Harisen
                 | Self::BonMawari
                 | Self::Eyecatch
+                | Self::RescueSwing
+                | Self::CurtainCall
         )
     }
 
@@ -3363,10 +3389,10 @@ impl StudioSignState {
 
     const fn zabuton_count(self) -> i32 {
         match self {
-            Self::Jackpot | Self::BestTen | Self::Kusudama => 6,
+            Self::Jackpot | Self::BestTen | Self::Kusudama | Self::CurtainCall => 6,
             Self::CurtainUp | Self::Showtime | Self::Applause | Self::Yoisho | Self::BonMawari => 5,
             Self::Laugh | Self::Drumroll | Self::Eyecatch => 4,
-            Self::Harisen => 3,
+            Self::Harisen | Self::RescueSwing => 3,
             Self::OnAirStandby | Self::BeepHazard => 2,
             Self::SadOoh | Self::Zukkoke => 1,
         }
@@ -3389,6 +3415,8 @@ impl StudioSignState {
             Self::Harisen => "HARISEN!",
             Self::BonMawari => "NEXT ACT!",
             Self::Eyecatch => "EYE CATCH",
+            Self::RescueSwing => "NICE SAVE!",
+            Self::CurtainCall => "THANK YOU!",
             Self::BeepHazard => "BEEP!",
         }
     }
@@ -3412,6 +3440,8 @@ impl StudioSignState {
             Self::Harisen => ([244, 68, 92], [250, 196, 36], true),
             Self::BonMawari => ([52, 218, 120], [245, 158, 11], true),
             Self::Eyecatch => ([212, 182, 56], [56, 206, 136], true),
+            Self::RescueSwing => ([56, 206, 136], [250, 196, 36], true),
+            Self::CurtainCall => ([250, 204, 28], [244, 68, 92], true),
             Self::BeepHazard => ([251, 180, 20], [244, 68, 52], true),
         }
     }
@@ -3652,7 +3682,8 @@ fn draw_studio_audience_gallery(
         } else {
             (((frame_idx as f32) * 0.07 + (i as f32) * 0.9).sin() * 1.2) as i32
         };
-        let head_y = desk_top_y - 20 + bob;
+        let standing_lift = if sign == StudioSignState::CurtainCall { -4 } else { 0 };
+        let head_y = desk_top_y - 20 + bob + standing_lift;
         // Rim highlight + dark velvet gallery silhouette
         fill_circle(buf, sx, head_y - 1, 9, [112, 84, 34], if festive { 185 } else { 105 });
         fill_circle(buf, sx, head_y, 8, [12, 16, 30], 230);
@@ -4082,6 +4113,8 @@ fn draw_zenza_mekuri_and_maki_cue(
             StudioSignState::BestTen => ("TOP10", "CORNR"),
             StudioSignState::Yoisho => ("OGIRI", "YOSE"),
             StudioSignState::Eyecatch => ("CH.88", "CM-ID"),
+            StudioSignState::RescueSwing => ("SAVE!", "BAND"),
+            StudioSignState::CurtainCall => ("BOW!", "NEXT"),
             _ => ("ZENZA", "OPEN"),
         };
         fill_rect(buf, mx, my, 40, 50, [86, 56, 30], 240);
@@ -4248,6 +4281,80 @@ fn draw_showbiz_eyecatch_card(
     fill_rect(buf, tx, cy + 26, (cw - 68).max(40), 2, [186, 46, 68], 225);
     draw_ascii(buf, tx, cy + 33, 1, "EYE-CATCH BUMPER", [208, 212, 224]);
     draw_ascii(buf, tx, cy + 46, 1, "STAY TUNED...", [124, 188, 156]);
+}
+
+/// Stage Breathing Form III (`舞台の呼吸・参の型` — スベり救済): cheerful showbiz lifebuoy ring
+/// (`助け舟・救命浮き輪`) & rising brass eighth-notes thrown onto stage by the Bandmaster!
+fn draw_bandmaster_rescue_lifebuoy(
+    buf: &mut [u8],
+    stage_cx: i32,
+    band_x0: i32,
+    band_x1: i32,
+    frame_idx: u64,
+) {
+    let raw_x = if stage_cx + 124 < band_x1 - 24 {
+        stage_cx + 114
+    } else {
+        stage_cx - 114
+    };
+    let lx = raw_x.clamp(band_x0 + 28, band_x1 - 28);
+    let bob = (((frame_idx as f32) * 0.24).sin() * 6.0) as i32;
+    let ly = 216 + bob;
+
+    // Crimson & cream lifebuoy ring (`r <= 208`)
+    fill_circle(buf, lx, ly, 18, [198, 44, 62], 240);
+    fill_rect(buf, lx - 18, ly - 3, 36, 6, [206, 200, 182], 240);
+    fill_rect(buf, lx - 3, ly - 18, 6, 36, [206, 200, 182], 240);
+    fill_circle(buf, lx, ly, 9, [22, 28, 46], 245);
+
+    // Rising golden jazz rescue notes beside the lifebuoy
+    for n in 0..3i32 {
+        let ny = ly - 16 - (((frame_idx as i32 / 2) + n * 11) % 28);
+        let nx = (lx - 14 + n * 14).clamp(band_x0 + 8, band_x1 - 12);
+        fill_circle(buf, nx, ny, 3, [208, 178, 56], 235);
+        fill_rect(buf, nx + 2, ny - 9, 2, 9, [208, 178, 56], 235);
+        fill_rect(buf, nx + 2, ny - 9, 5, 2, [56, 204, 136], 230);
+    }
+}
+
+/// Stage Breathing Form III (`舞台の呼吸・参の型` — 一座カーテンコール): crimson velvet side-drape
+/// wings with golden tie-back cords, warm proscenium bow glow, and 3 tossed rose bouquets on the apron.
+fn draw_curtain_call_ensemble(
+    buf: &mut [u8],
+    stage_cx: i32,
+    band_x0: i32,
+    band_x1: i32,
+    frame_idx: u64,
+) {
+    let w = (band_x1 - band_x0).max(0);
+    fill_rect(buf, band_x0, 0, w, 468, [208, 176, 74], 22);
+
+    // Drawn crimson velvet side-curtain wings (`袖幕`) + golden tassel tie-backs
+    let wing_w = 18.min(w / 8);
+    if wing_w >= 8 {
+        let lx = band_x0 + 2;
+        let rx = band_x1 - wing_w - 2;
+        fill_rect(buf, lx, 28, wing_w, 438, [136, 22, 42], 225);
+        fill_rect(buf, lx + wing_w - 3, 28, 2, 438, [178, 36, 58], 225);
+        fill_rect(buf, lx, 246, wing_w + 3, 4, [206, 172, 54], 240);
+
+        fill_rect(buf, rx, 28, wing_w, 438, [136, 22, 42], 225);
+        fill_rect(buf, rx + 1, 28, 2, 438, [178, 36, 58], 225);
+        fill_rect(buf, rx - 3, 246, wing_w + 3, 4, [206, 172, 54], 240);
+    }
+
+    // 3 tossed stage-apron rose bouquets (`花束投げ入れ`) resting along the polished oak stage front
+    for k in -1..=1i32 {
+        let bx = (stage_cx + k * 92).clamp(band_x0 + 34, band_x1 - 34);
+        let settle = (((frame_idx as f32 * 0.18 + k as f32).sin().abs()) * 3.0) as i32;
+        let by = 454 - settle;
+        // Emerald stems + gold ribbon wrap + 3 crimson rose buds (`r <= 208`)
+        fill_rect(buf, bx - 7, by, 14, 5, [48, 168, 96], 235);
+        fill_rect(buf, bx - 3, by + 1, 6, 4, [208, 176, 54], 240);
+        fill_circle(buf, bx - 5, by - 2, 3, [198, 42, 68], 240);
+        fill_circle(buf, bx, by - 4, 3, [206, 56, 82], 245);
+        fill_circle(buf, bx + 5, by - 2, 3, [198, 42, 68], 240);
+    }
 }
 
 /// Billowing Showa TV music-show dry-ice CO2 white smoke rolling across the stage floor.
@@ -7592,5 +7699,31 @@ mod layout_p1206_tests {
         assert_eq!(eye_cue.gene_spec, "eyecatch");
         let mut b_eye = vec![0u8; FRAME_BYTES];
         w_tame.step_and_render(&mut b_eye, AirState::Live, 20, "バンマス", 0.6, &eye_cue, None, crate::house_band::HOUSE_BAND_BRAIN);
+        // Verify Stage Breathing Form III (`舞台の呼吸・参の型`): RescueSwing bailout & CurtainCall company bow
+        assert_eq!(
+            StudioSignState::resolve(AirState::Live, ActingMood::HypeJump, false, true, 0.9, "バンマス", "rescue_swing"),
+            StudioSignState::RescueSwing,
+        );
+        assert_eq!(
+            format_studio_scoreboard_line(StudioSignState::RescueSwing, 40.0, 35.0, 0),
+            "BAND ASSIST OK",
+        );
+        assert_eq!(
+            StudioSignState::resolve(AirState::Live, ActingMood::HypeJump, false, true, 0.9, "バンマス", "curtain_call"),
+            StudioSignState::CurtainCall,
+        );
+        assert_eq!(
+            format_studio_scoreboard_line(StudioSignState::CurtainCall, 40.0, 35.0, 0),
+            "NEXT CORNER >>",
+        );
+        let rescue_cue = SceneCue::infer("バンマス", "♪ ズンチャッ、ドンマイ、空気変えていこー！", AirState::Live, "kotatsu");
+        assert_eq!(rescue_cue.gene_spec, "rescue_swing");
+        let bow_cue = SceneCue::infer("バンマス", "♪ パッパラー、一座お辞儀で、次のコーナーへ！", AirState::Live, "kotatsu");
+        assert_eq!(bow_cue.gene_spec, "curtain_call");
+        let mut b_bow0 = vec![0u8; FRAME_BYTES];
+        let mut b_bow_peak = vec![0u8; FRAME_BYTES];
+        w_tame.step_and_render(&mut b_bow0, AirState::Live, 0, "バンマス", 0.6, &bow_cue, None, crate::house_band::HOUSE_BAND_BRAIN);
+        w_tame.step_and_render(&mut b_bow_peak, AirState::Live, 24, "バンマス", 0.6, &bow_cue, None, crate::house_band::HOUSE_BAND_BRAIN);
+        assert_ne!(b_bow0, b_bow_peak, "CurtainCall synchronized company bow must visibly animate the cast");
     }
 }

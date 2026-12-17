@@ -1871,6 +1871,7 @@ class Show:
             last_ja_text=last_ja,
             stings_used_in_round=getattr(self, "_round_band_stings", 0),
             last_sting_turn=getattr(self, "_round_last_band_turn", -99),
+            prev_band_cue=getattr(self, "_round_last_band_cue", ""),
             variant_seed=self.round * 7 + len(self.lines),
         )
         if sting is None:
@@ -2413,6 +2414,13 @@ class Show:
             about += mm.world_show_flavor_en(max(1, self.round)) + "\n"
             corner_spec = mm.plan_show_corner(max(1, self.round))
             about += corner_spec.director_note_en + "\n"
+            baton_note = mm.plan_curtain_call_baton_note_en(
+                max(1, self.round),
+                getattr(self, "_active_turn_idx", -99),
+                getattr(self, "_round_total_turns", 8),
+            )
+            if baton_note:
+                about += baton_note + "\n"
             if (
                 getattr(self, "_active_turn_idx", -99) == 0
                 and getattr(self, "_round_opened_with_bumper", False)
@@ -2480,6 +2488,17 @@ class Show:
                     about += (
                         "Live Studio House Band Cue: The classy Station-ID Eyecatch vibraphone bumper "
                         "('Pa-pa-ra-PON! Stay tuned!') just played — welcome viewers back from the break smoothly!\n"
+                    )
+                elif last_cue == "rescue_swing":
+                    about += (
+                        "Live Studio House Band Cue: The room nearly froze on that flop, so the bandmaster (バンマス) "
+                        "just threw you a showbiz lifebuoy with an upbeat 'Don't sweat it, swing right back!' rescue groove — "
+                        "thank or playfully roast the bandmaster for saving your skin and flip the stumble into a big laugh!\n"
+                    )
+                elif last_cue == "curtain_call":
+                    about += (
+                        "Live Studio House Band Cue: The entire company just took a grand Curtain-Call bow to a standing ovation "
+                        "and rose bouquets — ride that warm theatre glow right into the new corner!\n"
                     )
             else:
                 studio_sign_off = (Path(self.work) / "studio_sign.off").exists() if getattr(self, "work", None) else False

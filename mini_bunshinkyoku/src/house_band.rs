@@ -84,6 +84,10 @@ pub enum BandCue {
     BonMawari,
     /// Classy TV Show Commercial-Break Eyecatch / Station-ID Bumper (*"Pa-pa-ra-PON! Stay tuned!"*).
     Eyecatch,
+    /// Bandmaster upbeat Dixieland/Big-Band Rescue Swing rescuing an awkward flop (*"Don't sweat it — swing back!"*).
+    RescueSwing,
+    /// Grand Company Curtain-Call Bow & Next-Corner Baton-Pass Fanfare (*"Company bow — on to the next corner!"*).
+    CurtainCall,
 }
 
 impl BandCue {
@@ -106,6 +110,8 @@ impl BandCue {
             Self::Harisen => "harisen",
             Self::BonMawari => "bon_mawari",
             Self::Eyecatch => "eyecatch",
+            Self::RescueSwing => "rescue_swing",
+            Self::CurtainCall => "curtain_call",
         }
     }
 
@@ -128,6 +134,8 @@ impl BandCue {
             "harisen" | "smack" | "hari" | "slap_fan" => Some(Self::Harisen),
             "bon_mawari" | "bonmawari" | "turntable" | "teardown" | "next_act" => Some(Self::BonMawari),
             "eyecatch" | "eye_catch" | "cm_bumper" | "intermission" | "station_id" => Some(Self::Eyecatch),
+            "rescue_swing" | "rescue" | "save_swing" | "bailout" | "donmai" => Some(Self::RescueSwing),
+            "curtain_call" | "curtaincall" | "bow" | "ojigi" | "grand_finale" => Some(Self::CurtainCall),
             _ => None,
         }
     }
@@ -138,6 +146,28 @@ impl BandCue {
             return c;
         }
         for s in [subtitle, spoken_kana] {
+            if s.contains("ドンマイ")
+                || s.contains("どんまい")
+                || s.contains("空気変えて")
+                || s.contains("くうきかえて")
+                || s.contains("助け舟")
+                || s.contains("たすけぶね")
+                || s.contains("フォロー演奏")
+                || s.contains("ふぉろーえんそう")
+            {
+                return Self::RescueSwing;
+            }
+            if s.contains("カーテンコール")
+                || s.contains("かーてんこーる")
+                || s.contains("一座お辞儀")
+                || s.contains("いちざおじぎ")
+                || s.contains("次のコーナーへ")
+                || s.contains("つぎのこーなーへ")
+                || s.contains("バトンタッチ")
+                || s.contains("ばとんたっち")
+            {
+                return Self::CurtainCall;
+            }
             if s.contains("アイキャッチ")
                 || s.contains("あいきゃっち")
                 || s.contains("チャンネルはそのまま")
@@ -357,6 +387,16 @@ impl BandCue {
                 "ぱっぱら、ぽんっ、ちゃんねるはそのままーで！",
                 "[House Band] Pa-pa-ra-PON! Don't touch that dial — right back after this!",
             ),
+            Self::RescueSwing => (
+                "♪ ズンチャッ、ドンマイ、空気変えていこー！",
+                "ずんちゃっ、どんまい、くうきかえていこー！",
+                "[House Band] Ba-da-bap, don't sweat the flop — swing right back!",
+            ),
+            Self::CurtainCall => (
+                "♪ パッパラー、一座お辞儀で、次のコーナーへ！",
+                "ぱっぱらー、いちざおじぎで、つぎのこーなーへ！",
+                "[House Band] Pa-pa-raa! Company bow & baton pass to the next corner!",
+            ),
         }
     }
 
@@ -397,6 +437,10 @@ impl BandCue {
             Self::BonMawari => &[392.00, 440.00, 466.16, 392.00, 587.33, 466.16, 392.00, 587.33, 466.16, 392.00],
             // C4 - E4 - G4 - A4 -> C5 - A4 - G4 - E5 - D5 - C5 Jazzy Major-6th TV Eyecatch Bumper Tag
             Self::Eyecatch => &[261.63, 329.63, 392.00, 440.00, 523.25, 440.00, 392.00, 659.25, 587.33, 523.25],
+            // C4 - E4 - G4 - A4 - Bb4 - B4 -> C5 - G4 - A4 - C5 Chromatic Ragtime/Swing Rescue Turnaround
+            Self::RescueSwing => &[261.63, 329.63, 392.00, 440.00, 466.16, 493.88, 523.25, 392.00, 440.00, 523.25],
+            // G4 - C5 - D5 - E5 -> F5 - D5 - B4 - G4 - E5 - C5 Broadway/Golden-Age Curtain-Call Finale Cadence
+            Self::CurtainCall => &[392.00, 523.25, 587.33, 659.25, 698.46, 587.33, 493.88, 392.00, 659.25, 523.25],
         }
     }
 
@@ -605,6 +649,24 @@ pub fn configure_kuda_options(
             opts.scoop = Some(0.88);
             opts.flute_vib = Some(0.28);
         }
+        BandCue::RescueSwing => {
+            opts.uta_portamento_sec = 0.015;
+            opts.rate = Some(0.90);
+            opts.pau_s = 0.05;
+            opts.smile = Some(0.94);
+            opts.rd_base = Some(1.15);
+            opts.scoop = Some(0.92);
+            opts.flute_vib = Some(0.25);
+        }
+        BandCue::CurtainCall => {
+            opts.uta_portamento_sec = 0.020;
+            opts.rate = Some(0.84);
+            opts.pau_s = 0.06;
+            opts.smile = Some(0.92);
+            opts.rd_base = Some(1.18);
+            opts.scoop = Some(0.94);
+            opts.flute_vib = Some(0.30);
+        }
     }
     cue
 }
@@ -653,6 +715,8 @@ mod tests {
             BandCue::Harisen,
             BandCue::BonMawari,
             BandCue::Eyecatch,
+            BandCue::RescueSwing,
+            BandCue::CurtainCall,
         ];
         let mut sad_pcm = Vec::new();
         let mut fanfare_pcm = Vec::new();

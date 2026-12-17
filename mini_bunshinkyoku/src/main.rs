@@ -2077,6 +2077,76 @@ fn mix_sfx_cue(samples: &mut Vec<i16>, sr: u32, cue: &str) {
                 })
                 .collect()
         }
+        "swing_rescue" => {
+            // Upbeat jazz brush-snare shuffle + walking upright-bass turnaround + warm supportive crowd lift!
+            let n = (sr as usize * 500) / 1000;
+            let mut rng: u32 = 0x5A7E_1965;
+            const BASS_WALK: [(f32, f32); 4] = [
+                (0.00, 130.81),
+                (0.11, 164.81),
+                (0.22, 196.00),
+                (0.33, 261.63),
+            ];
+            (0..n)
+                .map(|i| {
+                    rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let noise = ((rng >> 16) as f32 / 32768.0) - 1.0;
+                    let t = i as f32 / sr_f;
+                    let mut bass = 0.0f32;
+                    for &(onset, hz) in &BASS_WALK {
+                        if t >= onset && t < onset + 0.13 {
+                            let dt = t - onset;
+                            let env = (-dt * 15.0).exp() * (dt * 220.0).min(1.0);
+                            bass += ((2.0 * std::f32::consts::PI * hz * dt).sin() * 0.75
+                                + (2.0 * std::f32::consts::PI * hz * 2.0 * dt).sin() * 0.25)
+                                * env
+                                * 0.30;
+                        }
+                    }
+                    let shuffle = (0.5 + 0.5 * (2.0 * std::f32::consts::PI * 9.0 * t).sin())
+                        * (-t * 3.2).exp()
+                        * noise
+                        * 0.16;
+                    let ding = if t >= 0.33 {
+                        let dt = t - 0.33;
+                        (-dt * 9.0).exp() * (2.0 * std::f32::consts::PI * 1046.5 * dt).sin() * 0.16
+                    } else {
+                        0.0
+                    };
+                    bass + shuffle + ding
+                })
+                .collect()
+        }
+        "curtain_ovation" => {
+            // Warm theatrical Curtain-Call brass-chime resolution chord + lush standing-ovation applause swell!
+            let n = (sr as usize * 620) / 1000;
+            let mut rng: u32 = 0xB077_1988;
+            let mut lp = 0.0f32;
+            (0..n)
+                .map(|i| {
+                    rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let noise = ((rng >> 16) as f32 / 32768.0) - 1.0;
+                    lp = lp * 0.72 + noise * 0.28;
+                    let bp = noise - lp;
+                    let t = i as f32 / sr_f;
+                    let swell = (t / 0.12).min(1.0) * (1.0 - ((t - 0.44).max(0.0) / 0.20)).max(0.0);
+                    let claps = (0.62
+                        + 0.20 * (2.0 * std::f32::consts::PI * 12.5 * t).sin()
+                        + 0.18 * (2.0 * std::f32::consts::PI * 19.0 * t).cos())
+                        * bp
+                        * swell
+                        * 0.34;
+                    let chord_env = (-t * 3.6).exp() * (t * 90.0).min(1.0);
+                    let chord = ((2.0 * std::f32::consts::PI * 523.25 * t).sin() * 0.26
+                        + (2.0 * std::f32::consts::PI * 659.25 * t).sin() * 0.22
+                        + (2.0 * std::f32::consts::PI * 783.99 * t).sin() * 0.22
+                        + (2.0 * std::f32::consts::PI * 1046.50 * t).sin() * 0.18)
+                        * chord_env
+                        * 0.28;
+                    claps + chord
+                })
+                .collect()
+        }
         _ => return,
     };
     if samples.len() < sfx.len() {

@@ -727,6 +727,38 @@ class ManzaiMasteryUnitTest(unittest.TestCase):
                 self.assertIsNotNone(ec2)
                 assert ec2 is not None
                 self.assertEqual(ec2.cue, "eyecatch")
+                cc4 = mm.plan_eyecatch_bumper_sting(round_no=4, is_livecoding=True)
+                self.assertIsNotNone(cc4)
+                assert cc4 is not None
+                self.assertEqual(cc4.cue, "curtain_call")
+                self.assertEqual(cc4.sfx_cue, "curtain_ovation")
+
+                # Stage Breathing Form III: Bandmaster RescueSwing bailout after flop or awkward slip + CurtainCall bow
+                resc_auto = mm.plan_house_band_sting(
+                    turn_idx=4, role="watcher", beat_stage="tenkai",
+                    last_ja_text="いや今の話どこ行くねん",
+                    stings_used_in_round=1, last_sting_turn=2, prev_band_cue="sad_trombone",
+                )
+                self.assertIsNotNone(resc_auto)
+                assert resc_auto is not None
+                self.assertEqual(resc_auto.cue, "rescue_swing")
+                self.assertEqual(resc_auto.sfx_cue, "swing_rescue")
+
+                resc_slip = mm.plan_house_band_sting(
+                    turn_idx=3, role="boke", beat_stage="tenkai",
+                    last_ja_text="あかん今の完全にスベって凍りついた、助け舟出して！",
+                )
+                self.assertIsNotNone(resc_slip)
+                assert resc_slip is not None
+                self.assertEqual(resc_slip.cue, "rescue_swing")
+
+                bow_hit = mm.plan_house_band_sting(
+                    turn_idx=7, role="tsukkomi", beat_stage="ochi_callback",
+                    last_ja_text="ほな一座揃ってお辞儀して次のコーナーへバトンタッチや！",
+                )
+                self.assertIsNotNone(bow_hit)
+                assert bow_hit is not None
+                self.assertEqual(bow_hit.cue, "curtain_call")
                 flavors = {mm.world_show_flavor_en(r) for r in range(1, 7)}
                 self.assertEqual(len(flavors), 6)
 
@@ -799,6 +831,20 @@ class ManzaiMasteryUnitTest(unittest.TestCase):
                 show.round = 5
                 _sys_c5, usr_c5 = show.prompt_for("robo", "watcher", "ネオン城")
                 self.assertIn("LATE-NIGHT OOGIRI ZABUTON MATCH", usr_c5)
+                # Round 4 final turn receives Company Curtain-Call & Baton Pass note naming Round 5 Oogiri
+                show.round = 4
+                show._round_total_turns = 8
+                show._active_turn_idx = 7
+                _sys_b4, usr_b4 = show.prompt_for("robo", "watcher", "ネオン城")
+                self.assertIn("Company Curtain-Call & Baton Pass:", usr_b4)
+                self.assertIn("LATE-NIGHT OOGIRI ZABUTON MATCH", usr_b4)
+
+                # RescueSwing interplay hook lets the duo thank/roast the bandmaster for the bailout
+                show._round_last_band_turn = 3
+                show._round_last_band_cue = "rescue_swing"
+                show._active_turn_idx = 4
+                _sys_rs, usr_rs = show.prompt_for("maru3", "drawer", "ネオン城")
+                self.assertIn("lifebuoy", usr_rs)
 
                 # Comedian prompt right after a sad_trombone, kanedarai, or rimshot sting receives the band interplay cue
                 show._round_last_band_turn = 2
