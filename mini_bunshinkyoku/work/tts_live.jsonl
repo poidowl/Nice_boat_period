@@ -1,1 +1,1 @@
-{"kind":"CODE","file":"akina","title":"ぬくみの声　ささやき","detail":"司会用の音程と響きの補正を外す","en":"Run the AKINA whisper score directly","code":"AKINA 0.12 > FS01 > Sparkless","result":"かな譜からささやきを合成"}
+{"kind":"CODE","file":"akina","title":"ぬくみの声　発声規則の実験","detail":"内蔵の発声断片を使わず、かなから合成","en":"Write whisper gestures from kana","code":"grammar(src, phones, voice, params)","result":"母音の響きと子音の動きを別々に記述"}
