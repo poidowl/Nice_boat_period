@@ -2955,6 +2955,18 @@ class Show:
                         pulse_sync=self._active_pulse_sync,
                         prev_air_end_ms=prev_end_ms,
                     )
+                elif self._active_dig is not None and self._active_dig.kind in (
+                    "entertainer_arena_climax_roar",
+                    "entertainer_arena_climax_counter",
+                ):
+                    refined_gap = mm.align_arena_climax_gap(
+                        is_roar_step=(self._active_dig.kind == "entertainer_arena_climax_roar"),
+                        is_ko=(self._active_dig.sfx_cue == "slap" or self._active_dig.kind == "entertainer_arena_climax_roar"),
+                        ja_text=r["text"],
+                        refined_gap_ms=refined_gap,
+                        pulse_sync=self._active_pulse_sync,
+                        prev_air_end_ms=prev_end_ms,
+                    )
                 else:
                     refined_gap = mm.align_gap_to_visual_pulse(
                         speaker=SPEAKER[k],

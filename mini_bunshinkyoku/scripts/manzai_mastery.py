@@ -1260,6 +1260,55 @@ def align_unveil_ovation_gap(
     return max(-160, min(640, min(base, -95)))
 
 
+def align_arena_climax_gap(
+    *,
+    is_roar_step: bool,
+    is_ko: bool = True,
+    ja_text: str = "",
+    refined_gap_ms: int = -120,
+    pulse_sync: "VisualPulseSync | None" = None,
+    prev_air_end_ms: int = 0,
+) -> int:
+    """自作格闘アリーナ (arena) の KO 決着・逆転ヒット時の二段実況×漫才シンクロ間計算:
+    1) 第1手リングサイド決着咆哮 (`is_roar_step=True`, `[-180, +520] ms`):
+       発話開始（= `sfx_cue="laugh"` 客席大歓声＋勝者コーナー色照明切替）を `STAGE.pulse` 衝撃波直後 (+60ms) へ位相ロック！
+    2) 第2手敗者言い訳ハリセン一閃 (`is_roar_step=False`, `[-215, +360] ms`):
+       食い気味入り＋ハリセン打点 (+110ms) を次の衝撃波パルスへロックするか、決着の熱量そのまま -175ms で叩き込む。"""
+    base = max(-220, min(1200, int(refined_gap_ms)))
+    default_roar = min(base, -145 if is_ko else -120)
+    default_cnt = max(-215, min(base, -175 if is_ko else -140))
+    if pulse_sync is None or not pulse_sync.active or pulse_sync.spam:
+        return default_roar if is_roar_step else default_cnt
+    if not pulse_sync.live_fresh or pulse_sync.last_pulse_ms <= 0 or prev_air_end_ms <= 0:
+        return default_roar if is_roar_step else default_cnt
+
+    t0 = int(pulse_sync.last_pulse_ms)
+    anchor_end = int(prev_air_end_ms)
+    period = int(pulse_sync.period_ms or 0)
+
+    if is_roar_step:
+        direct_gap = (t0 + 60) - anchor_end
+        if -180 <= direct_gap <= 520:
+            return int(direct_gap)
+        if 1500 <= period <= 9500:
+            k = max(0, int(round(((anchor_end + base - 60) - t0) / float(period))))
+            cand_gap = (t0 + k * period + 60) - anchor_end
+            if -180 <= cand_gap <= 520:
+                return int(cand_gap)
+        return max(-180, default_roar)
+
+    slap_offset_ms = 110
+    direct_cnt = (t0 - slap_offset_ms) - anchor_end
+    if -215 <= direct_cnt <= 360:
+        return int(direct_cnt)
+    if 1500 <= period <= 9500:
+        k = max(0, int(round(((anchor_end + base + slap_offset_ms) - t0) / float(period))))
+        cand_cnt = (t0 + k * period - slap_offset_ms) - anchor_end
+        if -215 <= cand_cnt <= 360:
+            return int(cand_cnt)
+    return default_cnt
+
+
 def _self_test() -> None:
     beats = []
     nori_used = False

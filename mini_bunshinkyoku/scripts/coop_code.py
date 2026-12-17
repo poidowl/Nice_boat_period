@@ -418,7 +418,7 @@ STAGE_PULSE_SYNC_JS = (
     "        for (k in o) {\n"
     "          if (!Object.prototype.hasOwnProperty.call(o, k) || k.indexOf('__pulse_') === 0) continue;\n"
     "          __ut[k] = o[k];\n"
-    "          if (++n >= 16) break;\n"
+    "          if (++n >= 17) break;\n"
     "        }\n"
     "      }\n"
     "      __flush();\n"

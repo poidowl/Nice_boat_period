@@ -1782,6 +1782,173 @@ class RepoDigTests(unittest.TestCase):
             show._activate_turn_beat(2, "maru3", "boke", "空飛ぶ提灯時計台")
             self.assertNotEqual(show._active_dig.kind, "entertainer_completion_fanfare")
 
+    def test_arena_climax_ko_and_comeback_sync_through_live_show(self):
+        import manzai_coop as cp
+        import manzai_mastery as mm
+
+        now_ms = int(time.time() * 1000)
+        t0_pulse = now_ms - 180
+
+        # 1) Direct unit check on align_arena_climax_gap
+        ps_arena = mm.VisualPulseSync(
+            True, True, "live", 4500, t0_pulse, 8, 460.0, 220.0, 1.55,
+            "画面右寄り", "right side of the canvas", True, True, False,
+        )
+        g_roar = mm.align_arena_climax_gap(
+            is_roar_step=True, is_ko=True, ja_text="ちゃうねん今のKOはボタン滑っただけや！",
+            refined_gap_ms=-45, pulse_sync=ps_arena, prev_air_end_ms=t0_pulse + 120,
+        )
+        self.assertEqual(g_roar, -60)  # (t0_pulse + 60) - (t0_pulse + 120) = -60ms locks onset right onto t0_pulse + 60ms!
+
+        g_slap = mm.align_arena_climax_gap(
+            is_roar_step=False, is_ko=True, ja_text="体力ゼロで吹っ飛んどるわ、ゲーセン小学生か！",
+            refined_gap_ms=-120, pulse_sync=ps_arena, prev_air_end_ms=(t0_pulse + 4500) + 55,
+        )
+        self.assertEqual(g_slap, -165)  # +110ms Harisen slap lands dead-on t0_pulse + 4500!
+
+        # 2) Full E2E Show round during a live Arena Battle where Blue Corner PC (side=2) just scored a 52-HP Comeback KO!
+        with tempfile.TemporaryDirectory() as d:
+            w = Path(d)
+            _seed_backstage_strata(w)
+            (w / "mimi_kansa.jsonl").write_text("", encoding="utf-8")
+            (w / "yosou_kouzu.jsonl").write_text("", encoding="utf-8")
+            (w / "manzai_debayashi.off").write_text("", encoding="utf-8")
+            (w / "stage.json").write_text(
+                json.dumps({
+                    "schema_version": 1,
+                    "exp_id": "exp_r93_sc_000930",
+                    "stance": "hold",
+                    "ts": int(time.time()),
+                    "ttl_sec": 2400,
+                    "theme": "breeze",
+                    "blocking": "std",
+                    "mood": "calm",
+                    "prop": "tea",
+                }, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            st = cp.new_state()
+            st["phase"] = "build"
+            st["piece"].update({
+                "theme": "Osaka Cyber Sumo Arena",
+                "title_ja": "大阪電脳相撲アリーナ",
+                "goal": "AI fighters clash with counter-throws and shockwave KOs.",
+                "arena": True,
+                "turn": 12,
+                "max_turns": 18,
+                "lines": 180,
+                "code": "return function update(t, dt) { STAGE.pulse(460, 220, 1.55); };\n",
+            })
+            cp.save_state(w, st)
+
+            bdir = w / "browser_src"
+            bdir.mkdir(parents=True)
+            (bdir / "arena_stats.json").write_text(
+                json.dumps({
+                    "bout": 4,
+                    "roundTime": 0.4,
+                    "winner": 0,
+                    "p1Wins": 1,
+                    "p2Wins": 2,
+                    "p1Hp": 100,
+                    "p2Hp": 100,
+                    "last_ko_winner": 2,
+                    "last_ko_bout": 3,
+                    "last_ko_comeback": True,
+                    "last_ko_deficit": 52,
+                    "last_ko_ts_ms": t0_pulse,
+                    "ts": int(time.time()),
+                }),
+                encoding="utf-8",
+            )
+            (bdir / "pulse_sync.json").write_text(
+                json.dumps({
+                    "count": 9,
+                    "last_ts_ms": t0_pulse,
+                    "period_ms": 4500,
+                    "x": 460,
+                    "y": 220,
+                    "power": 1.55,
+                    "spam": False,
+                    "ts": now_ms // 1000,
+                    "updated_ms": now_ms - 50,
+                }),
+                encoding="utf-8",
+            )
+
+            sync_en = cp.live_studio_sync_en(w)
+            self.assertIn("ARENA CLIMAX ALERT (COMEBACK KO IN BOUT #3!)", sync_en)
+            self.assertIn("Blue Corner PC overcame a 52-HP deficit", sync_en)
+            self.assertTrue(rd.is_prompt_hygiene_clean(sync_en), sync_en)
+
+            a = L.build_args(["--work", d, "--no-mc", "--no-detect-model", "--beep-rate", "0", "--ahead", "60"])
+            L.apply_cast(a)
+            b_robo = FakeBrain("robo", "PC")
+            b_maru = FakeBrain("maru3", "Mac")
+            show = L.Show(a, brains={"robo": b_robo, "maru3": b_maru})
+            show.round = 1
+            show._begin_round_beats(10)
+
+            # Act 1 (Turn 2): Red Corner Mac (`maru3`, loser of Bout #3!) speaks first -> Sore-Loser Arcade Excuse
+            # while Blue Corner PC's `cyber` + `watt` + `close` spotlight blazes & crowd roars (`laugh`)!
+            show._activate_turn_beat(2, "maru3", "drawer", "電脳相撲")
+            self.assertEqual(show._active_dig.kind, "entertainer_arena_climax_roar")
+            self.assertIn("SORE-LOSER RINGSIDE EXCUSE", show._active_dig.en_note)
+            for fld in (
+                show._active_dig.en_note,
+                show._active_dig.ja_translator_note,
+                show._active_dig.vision_note,
+                show._active_dig.autonomy_topic_suffix,
+                show._active_dig.quark_note,
+            ):
+                self.assertTrue(rd.is_prompt_hygiene_clean(fld), fld)
+            self.assertTrue(show.air_llm("maru3", "drawer", "電脳相撲"))
+            st_t2 = json.loads((w / "stage.json").read_text(encoding="utf-8"))
+            self.assertEqual((st_t2["theme"], st_t2["prop"], st_t2["blocking"]), ("cyber", "watt", "close"))
+            sp_t2 = json.loads(sorted((w / "manzai_spool").glob("*.json"))[-1].read_text(encoding="utf-8"))
+            self.assertEqual((sp_t2.get("emotion"), sp_t2.get("sfx_cue")), ("shocked", "laugh"))
+
+            # Act 2 (Turn 3): Blue Corner PC (`robo`, winner of Bout #3!) smashes Mac's excuse with Harisen `slap` on `swap`!
+            show._activate_turn_beat(3, "robo", "watcher", "電脳相撲")
+            self.assertEqual(show._active_dig.kind, "entertainer_arena_climax_counter")
+            self.assertIn("CHAMPION HARISEN COUNTER", show._active_dig.en_note)
+            for fld in (
+                show._active_dig.en_note,
+                show._active_dig.ja_translator_note,
+                show._active_dig.vision_note,
+                show._active_dig.autonomy_topic_suffix,
+                show._active_dig.quark_note,
+            ):
+                self.assertTrue(rd.is_prompt_hygiene_clean(fld), fld)
+            self.assertTrue(show.air_llm("robo", "watcher", "電脳相撲"))
+            st_t3 = json.loads((w / "stage.json").read_text(encoding="utf-8"))
+            self.assertEqual((st_t3["theme"], st_t3["prop"], st_t3["blocking"]), ("cyber", "watt", "swap"))
+            sp_t3 = json.loads(sorted((w / "manzai_spool").glob("*.json"))[-1].read_text(encoding="utf-8"))
+            self.assertEqual((sp_t3.get("emotion"), sp_t3.get("sfx_cue")), ("tsukkomi", "slap"))
+
+            # Act 3a (Turn 8 Pre-Ochi): Golden Championship Belt ceremony (`kotatsu` + `pudding` + `wide` + `laugh`)
+            show._activate_turn_beat(8, "maru3", "drawer", "電脳相撲")
+            self.assertEqual(show._active_dig.kind, "entertainer_arena_belt_setup")
+            self.assertTrue(rd.is_prompt_hygiene_clean(show._active_dig.en_note))
+            self.assertTrue(show.air_llm("maru3", "drawer", "電脳相撲"))
+            st_t8 = json.loads((w / "stage.json").read_text(encoding="utf-8"))
+            self.assertEqual((st_t8["theme"], st_t8["prop"], st_t8["blocking"]), ("kotatsu", "pudding", "wide"))
+            sp_t8 = json.loads(sorted((w / "manzai_spool").glob("*.json"))[-1].read_text(encoding="utf-8"))
+            self.assertEqual((sp_t8.get("emotion"), sp_t8.get("sfx_cue")), ("happy", "laugh"))
+
+            # Act 3b (Turn 9 Final Ochi): Crisp closing cut + consumes Bout #3 KO key so it does not repeat!
+            show._activate_turn_beat(9, "robo", "watcher", "電脳相撲")
+            self.assertEqual(show._active_dig.kind, "entertainer_arena_belt_ochi")
+            self.assertTrue(rd.is_prompt_hygiene_clean(show._active_dig.en_note))
+            self.assertTrue(show.air_llm("robo", "watcher", "電脳相撲"))
+            sp_t9 = json.loads(sorted((w / "manzai_spool").glob("*.json"))[-1].read_text(encoding="utf-8"))
+            self.assertIsNone(sp_t9.get("sfx_cue"))
+
+            show.round = 2
+            show._begin_round_beats(10)
+            show._activate_turn_beat(2, "maru3", "drawer", "電脳相撲")
+            self.assertNotEqual(show._active_dig.kind, "entertainer_arena_climax_roar")
+
 
 if __name__ == "__main__":
     unittest.main()

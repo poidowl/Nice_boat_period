@@ -884,6 +884,7 @@ def live_studio_digest(work) -> dict:
     arena_spec_summary = ca.summarize_spec_one_line(p.get("arena_spec") or p.get("prev_arena_spec") or "") if is_arena else ""
     arena_score = ca.format_arena_stats_for_banter(arena_stats) if is_arena else ""
     arena_belts = ca.format_hall_of_fame_banner(work) if is_arena else ""
+    arena_climax = ca.analyze_arena_climax(work, p, stats=arena_stats) if is_arena else {"active": False}
     pulse_sync = mm.analyze_visual_pulse_sync(work, effective_code) if mm.mastery_on(work) else None
     return {
         "phase": phase,
@@ -909,6 +910,7 @@ def live_studio_digest(work) -> dict:
         "arena_spec_summary": arena_spec_summary,
         "arena_score": arena_score,
         "arena_belts": arena_belts,
+        "arena_climax": arena_climax,
         "pulse_sync": pulse_sync.to_dict() if pulse_sync is not None else {},
     }
 
@@ -970,6 +972,28 @@ def live_studio_sync_en(work, *, quark_insight: str = "") -> str:
             lines.append(f"- Self-Designed Rules: {d['arena_spec_summary']}")
         if d.get("arena_score"):
             lines.append(f"- {d['arena_score']} (react directly to who is winning/losing!)")
+        ac = d.get("arena_climax") or {}
+        if isinstance(ac, dict) and ac.get("active"):
+            c_en = str(ac.get("corner_en") or "Red Corner Mac")
+            r_en = str(ac.get("rival_en") or "Blue Corner PC")
+            z_en = str(ac.get("ring_zone_en") or "center ring")
+            b_no = int(ac.get("bout") or 1)
+            def_hp = int(ac.get("deficit_hp") or 0)
+            if ac.get("kind") == "ko_comeback":
+                lines.append(
+                    f"- ARENA CLIMAX ALERT (COMEBACK KO IN BOUT #{b_no}!): {c_en} overcame a {def_hp}-HP deficit and blasted {r_en} with a 1.55x shockwave KO at {z_en}! "
+                    "Winner roar with the crowd cheer & corner spotlight; loser blurt out a shameless arcade excuse!"
+                )
+            elif ac.get("kind") == "ko_finish":
+                lines.append(
+                    f"- ARENA CLIMAX ALERT (KO FINISH IN BOUT #{b_no}!): {c_en} just knocked out {r_en} with a shockwave blast at {z_en}! "
+                    "Brag like a champion or make a hilarious sore-loser controller excuse!"
+                )
+            else:
+                lines.append(
+                    f"- ARENA CLIMAX ALERT (CLUTCH COMEBACK HIT IN BOUT #{b_no}!): {c_en} fought back from {def_hp} HP down with a shockwave counter at {z_en}! "
+                    "Hype the momentum flip and call your next knockout blow!"
+                )
         if d["recent_diffs"]:
             lines.append("- Latest Upgrades: " + " | ".join(d["recent_diffs"]))
         if d["browser_health"]:

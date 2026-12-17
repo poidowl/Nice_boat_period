@@ -689,6 +689,12 @@ class EntertainerSnapshot:
     pulse_period_s: float = 0.0
     pulse_zone_ja: str = ""
     pulse_zone_en: str = ""
+    arena_climax_kind: str = ""
+    arena_winner_side: int = 0
+    arena_bout: int = 0
+    arena_p1_wins: int = 0
+    arena_p2_wins: int = 0
+    arena_deficit_hp: int = 0
 
 
 @dataclass(frozen=True)
@@ -2215,6 +2221,62 @@ def analyze_entertainer_telemetry(
             facts=tuple(facts),
         )
 
+    # 優先順位1.2: 自作格闘アリーナ (`arena`) の KO 決着・逆転 KO・土壇場逆転ヒットの瞬間に発火する
+    # 『STAGE.pulse 衝撃波 × 客席大歓声 (`laugh`) × 赤/青コーナー照明フィナーレ』アリーナ決着シンクロ芸 (`arena_climax`)
+    if not browser_broken and bool(piece.get("arena")):
+        ts_arena = time.time() if now_ts is None else float(now_ts)
+        try:
+            import coop_arena as _ca
+            ac = _ca.analyze_arena_climax(w, piece, now_ms=int(ts_arena * 1000))
+        except Exception:
+            ac = {"active": False}
+        if isinstance(ac, dict) and ac.get("active"):
+            ac_kind = str(ac.get("kind") or "ko_finish")
+            ac_side = int(ac.get("side") or 1)
+            ac_bout = int(ac.get("bout") or 1)
+            ac_w1 = int(ac.get("p1_wins") or 0)
+            ac_w2 = int(ac.get("p2_wins") or 0)
+            ac_def = int(ac.get("deficit_hp") or 0)
+            ac_key = (
+                f"arena_ko:{piece_n}:{ac_bout}:{ac_side}:{ac_w1}-{ac_w2}"
+                if ac.get("is_ko") else
+                f"arena_cb:{piece_n}:{ac_bout}:{ac_side}"
+            )
+            if ac_key not in consumed_ent_keys:
+                for fv_a in (ac_bout, ac_w1, ac_w2, ac_def):
+                    if fv_a > 0 and float(fv_a) not in facts:
+                        facts.append(float(fv_a))
+                return EntertainerSnapshot(
+                    mode="arena_climax",
+                    event_key=ac_key,
+                    has_urgent_cue=True,
+                    theme=str(ac.get("theme") or ("ninkyo" if ac_side == 1 else "cyber")),
+                    prop=str(ac.get("prop") or ("stove" if ac_side == 1 else "watt")),
+                    prop_ja_kw=str(ac.get("prop_ja_kw") or ("ストーブ" if ac_side == 1 else "電力")),
+                    blocking="close",
+                    sfx_cue="laugh",
+                    emotion="excited",
+                    piece_n=piece_n,
+                    code_lines=code_lines,
+                    line_target=line_target,
+                    progress_pct=progress_pct,
+                    avg_motion_pct=avg_motion,
+                    pending_comments=pending_comments,
+                    jst_hour=jst_h,
+                    slot_en=slot_en,
+                    slot_ja=slot_ja,
+                    facts=tuple(facts),
+                    pulse_active=True,
+                    pulse_zone_ja=str(ac.get("ring_zone_ja") or "リングど真ん中"),
+                    pulse_zone_en=str(ac.get("ring_zone_en") or "center ring"),
+                    arena_climax_kind=ac_kind,
+                    arena_winner_side=ac_side,
+                    arena_bout=ac_bout,
+                    arena_p1_wins=ac_w1,
+                    arena_p2_wins=ac_w2,
+                    arena_deficit_hp=ac_def,
+                )
+
     # 優先順位1.5: 成果コンテンツ完成直後（画面に完成作品 `last_code` が映り続けている180秒間）の
     # 『STAGE.pulse 周期クライマックス × 客席大歓声 (`laugh`) × 3幕照明フィナーレ』完成お披露目シンクロ芸 (`completed_unveil`)
     fin_list = coop.get("finished") if isinstance(coop.get("finished"), list) else []
@@ -2371,6 +2433,7 @@ def _build_entertainer_show_plan(
     turn_idx: int,
     topic: str,
     raw_role: str,
+    speaker_key: str = "",
 ) -> TurnDigPlan:
     """漫才師から総合舞台エンターテイナーへ広げる二段ショータイム計画（照明・卓上小道具・カメラ・ドラムロール＆客席歓声）。"""
     thm_en, thm_ja = theme_labels(snap.theme)
@@ -2378,6 +2441,113 @@ def _build_entertainer_show_plan(
     blk_en, blk_ja = blocking_labels(snap.blocking)
     tp_clean = (topic or "").strip()
     tie_canvas = " around our live 3D canvas" if raw_role in ("drawer", "watcher") else ""
+
+    if snap.mode == "arena_climax":
+        side = snap.arena_winner_side if snap.arena_winner_side in (1, 2) else 1
+        is_ko = snap.arena_climax_kind in ("ko_finish", "ko_comeback")
+        is_cb = snap.arena_climax_kind in ("ko_comeback", "comeback_hit")
+        bout_no = max(1, snap.arena_bout)
+        w1, w2 = snap.arena_p1_wins, snap.arena_p2_wins
+        def_hp = max(20, snap.arena_deficit_hp) if is_cb else 0
+        z_ja = snap.pulse_zone_ja or "リングど真ん中"
+        z_en = snap.pulse_zone_en or "center ring"
+        hero_ja = "赤コーナーMac" if side == 1 else "青コーナーPC"
+        hero_en = "Red Corner Mac" if side == 1 else "Blue Corner PC"
+        foe_ja = "青コーナーPC" if side == 1 else "赤コーナーMac"
+        foe_en = "Blue Corner PC" if side == 1 else "Red Corner Mac"
+        spk_is_hero = (speaker_key == "maru3" and side == 1) or (speaker_key == "robo" and side == 2) or (not speaker_key)
+        ev_label_ja = "大逆転KO決着" if (is_ko and is_cb) else ("豪快KO決着" if is_ko else f"体力差{def_hp}からの大逆転カウンター")
+        ev_label_en = (
+            f"miracle {def_hp}-HP comeback KO" if (is_ko and is_cb)
+            else ("clean shockwave KO" if is_ko else f"clutch {def_hp}-HP comeback counter")
+        )
+        if not is_followup_ride:
+            if spk_is_hero:
+                roar_en = (
+                    f"[ARENA CLIMAX SYNC 1/2 - RINGSIDE VICTORY ROAR] Bout #{bout_no} just exploded at {z_en} with YOUR {ev_label_en} "
+                    f"(Score: Red {w1} - {w2} Blue)! As the shockwave hits, the stage blazes into {thm_en} on {blk_en} with your corner {prp_en} glowing and the crowd roaring! "
+                    f"Brag like an Osaka fighting-game champion about how your fighter AI crushed {foe_en}! (Write plain ASCII English only.)"
+                )
+                roar_ja = (
+                    f" 【アリーナ決着シンクロ芸・第1幕（衝撃波×客席大歓声×勝者コーナー照明）】第{bout_no}試合の{z_ja}で自分の{ev_label_ja}が決まり、"
+                    f"「{thm_ja}」の{blk_ja}と客席大歓声が同時に炸裂しとる！必ず小道具ワード「{prp_kw}」を入れて、"
+                    f"『見たか今の衝撃波！{hero_ja}の大逆転パンチで{prp_kw}も全開、客席総立ちや！』と王者気取りで吠えろ。"
+                )
+            else:
+                roar_en = (
+                    f"[ARENA CLIMAX SYNC 1/2 - SORE-LOSER RINGSIDE EXCUSE] Bout #{bout_no} just exploded at {z_en} as {hero_en} hit YOU with a {ev_label_en} "
+                    f"(Score: Red {w1} - {w2} Blue)! The arena blazes in your rival's {thm_en} on {blk_en} while the crowd roars! "
+                    f"Blurt out a shameless Osaka arcade sore-loser excuse blaming the desk {prp_en} or claiming you slipped on purpose! (Write plain ASCII English only.)"
+                )
+                roar_ja = (
+                    f" 【アリーナ決着シンクロ芸・第1幕（敗者コーナーの苦しいゲーセン言い訳）】第{bout_no}試合の{z_ja}で{hero_ja}に{ev_label_ja}を食らい、"
+                    f"相手色の「{thm_ja}」と客席大歓声が鳴り響いとる！必ず小道具ワード「{prp_kw}」を入れて、"
+                    f"『ちゃうねん今の衝撃波は机の{prp_kw}に気ぃ取られただけで、わざと寝転んで様子見たんや！』と往生際の悪い言い訳を叫べ。"
+                )
+            return TurnDigPlan(
+                kind="entertainer_arena_climax_roar",
+                en_note=roar_en,
+                ja_translator_note=roar_ja,
+                vision_note=(
+                    f"Arena climax sync 1/2: Bout #{bout_no} {ev_label_en} by {hero_en} at {z_en}! "
+                    f"Crowd roar + {thm_en} + {blk_en} + {prp_en}!"
+                ),
+                autonomy_topic_suffix=(
+                    f"（アリーナ決着シンクロ第1幕：第{bout_no}試合{z_ja}の{ev_label_ja}と{thm_ja}・祝勝{prp_kw}・客席歓声に即反応しろ）"
+                ),
+                quark_note=(
+                    f" Arena climax 1/2: {hero_en} scored a {ev_label_en} at {z_en} — {thm_en} + crowd roar + {prp_en}!"
+                ),
+                emotion="proud" if spk_is_hero else "shocked",
+                sfx_cue="laugh",
+                ent_theme=snap.theme,
+                ent_prop=snap.prop,
+                ent_blocking="close",
+                ent_cue_ja="アリーナ決着大歓声",
+                ent_round_no=round_no,
+                ent_turn_idx=turn_idx,
+                ent_event_key=snap.event_key,
+            )
+        sw_blk_en, sw_blk_ja = blocking_labels("swap")
+        if spk_is_hero:
+            cnt_en = (
+                f"[ARENA CLIMAX SYNC 2/2 - CHAMPION HARISEN COUNTER] Your rival {foe_en} just made a shameless arcade excuse after your {ev_label_en} at {z_en}! "
+                f"As the camera swings to {sw_blk_en} under {thm_en}, slam that excuse with one vivid Osaka arcade roast and point at your corner {prp_en}! "
+                "(Write plain ASCII English only.)"
+            )
+            cnt_ja = (
+                f" 【アリーナ決着シンクロ芸・第2幕（言い訳粉砕ハリセン一閃）】負けた{foe_ja}の往生際の悪い言い訳に対し、"
+                f"必ず「{prp_kw}」を入れて『{prp_kw}のせいにすな、体力ゼロで{z_ja}まで吹っ飛んどるやないかい、ゲーセンの言い訳小学生か！』とハリセン一閃で叩き斬れ。"
+            )
+            cnt_em, cnt_sfx = "tsukkomi", ("slap" if is_ko else "laugh")
+        else:
+            cnt_en = (
+                f"[ARENA CLIMAX SYNC 2/2 - RIVAL COUNTER-CHALLENGE] {hero_en} is gloating way too hard under {thm_en} with that {prp_en} after Bout #{bout_no}! "
+                f"Swing the camera to {sw_blk_en}, roast their lucky button-mashing flash at {z_en}, and vow your next counter-algorithm will flip the belt! "
+                "(Write plain ASCII English only.)"
+            )
+            cnt_ja = (
+                f" 【アリーナ決着シンクロ芸・第2幕（王者のドヤ顔への逆襲ツッコミ）】ドヤ顔で「{thm_ja}」と「{prp_kw}」を自慢する{hero_ja}に対し、"
+                f"『まぐれの一発で{prp_kw}抱えて世界王者気取るな、次のラウンドで倍返しにしたるわ！』と威勢よく斬り返せ。"
+            )
+            cnt_em, cnt_sfx = "tsukkomi", ("slap" if is_ko else "laugh")
+        return TurnDigPlan(
+            kind="entertainer_arena_climax_counter",
+            en_note=cnt_en,
+            ja_translator_note=cnt_ja,
+            vision_note=f"Arena climax sync 2/2: {sw_blk_en} counter-banter on Bout #{bout_no} {ev_label_en} with {prp_en}!",
+            autonomy_topic_suffix=f"（アリーナ決着シンクロ第2幕：{ev_label_ja}をめぐるドヤ顔・言い訳を{prp_kw}絡めて豪快に斬り返せ）",
+            quark_note=f" Arena climax 2/2: swing to {sw_blk_en} and roast the Bout #{bout_no} bragging or excuse!",
+            emotion=cnt_em,
+            sfx_cue=cnt_sfx,
+            ent_theme=snap.theme,
+            ent_prop=snap.prop,
+            ent_blocking="swap",
+            ent_cue_ja="アリーナ決着切り返し",
+            ent_round_no=round_no,
+            ent_turn_idx=turn_idx,
+            ent_event_key=snap.event_key,
+        )
 
     if snap.mode == "completed_unveil":
         c_title = snap.completed_title_ja or tp_clean or "完成作品"
@@ -2652,6 +2822,58 @@ def _build_entertainer_callback_plan(
     thm_en, thm_ja = theme_labels(snap.theme)
     prp_en, prp_ja, prp_kw = prop_labels(snap.prop)
     tie_canvas = " beside our live 3D canvas" if raw_role in ("drawer", "watcher") else ""
+
+    if snap.mode == "arena_climax":
+        hero_ja = "赤コーナーMac" if snap.arena_winner_side == 1 else "青コーナーPC"
+        hero_en = "Red Corner Mac" if snap.arena_winner_side == 1 else "Blue Corner PC"
+        g_thm_en, g_thm_ja = theme_labels("kotatsu")
+        b_prp_en, _, b_prp_kw = prop_labels("pudding")
+        if not is_final_ochi:
+            return TurnDigPlan(
+                kind="entertainer_arena_belt_setup",
+                en_note=(
+                    f"[ARENA CHAMPIONSHIP BELT CURTAIN CALL - GOLDEN FINALE] Bathe the ring in {g_thm_en} as the crowd cheers! "
+                    f"Demand a solid-gold world championship belt and 100 victory {b_prp_en}s for {hero_en}'s Bout #{max(1, snap.arena_bout)} triumph, "
+                    "teeing up your partner's closing cut! (Write plain ASCII English only.)"
+                ),
+                ja_translator_note=(
+                    f" 【アリーナ王座決定カーテンコール・前振り（黄金ベルト照明＆客席歓声）】「{g_thm_ja}」と客席歓声を浴びながら祝勝の「{b_prp_kw}」を掲げ、"
+                    f"『{hero_ja}に純金のチャンピオンベルトと祝勝{b_prp_kw}百個持ってこい！』と大風呂敷を広げて相方の最終オチへパスしろ。"
+                ),
+                vision_note=f"Golden belt curtain call under {g_thm_en}: demand a championship belt and 100 {b_prp_en}s!",
+                autonomy_topic_suffix=f"（アリーナ黄金ベルト前振り：{g_thm_ja}の下で純金ベルトと祝勝{b_prp_kw}百個を要求して最終ツッコミへパスしろ）",
+                quark_note=f" Golden belt setup: bow under {g_thm_en} and demand a championship belt + {b_prp_en}s!",
+                emotion="happy",
+                sfx_cue="laugh",
+                ent_theme="kotatsu",
+                ent_prop="pudding",
+                ent_blocking="wide",
+                ent_cue_ja="黄金ベルト表彰式",
+                ent_round_no=round_no,
+                ent_turn_idx=turn_idx,
+                ent_event_key=snap.event_key,
+                is_entertainer_callback=True,
+            )
+        return TurnDigPlan(
+            kind="entertainer_arena_belt_ochi",
+            en_note=(
+                "[ARENA CHAMPIONSHIP FINAL OCHI] Snap one razor-sharp Osaka closing punchline roasting us for acting like "
+                f"world heavyweight champions over our own self-coded game and {b_prp_en} tab, ending crisp right on the punch! "
+                "(Write plain ASCII English only, one short punchy sentence.)"
+            ),
+            ja_translator_note=(
+                f" 【アリーナ決着フィナーレの最終オチ回収】『自作ゲームで世界王者気取るな、もうええわ！』や"
+                f"『ベルトより祝勝{b_prp_kw}代で破産やわ、もうええわ！』のように28字以内のキレ味鋭い大阪弁ツッコミでスパッと締めろ。"
+            ),
+            vision_note="Final arena punchline: roast our self-proclaimed world champion parade and cut crisp!",
+            autonomy_topic_suffix=f"（最終オチ回収：自作ゲームで世界王者気取るな／{b_prp_kw}代で破産と28字以内でスパッと締めろ）",
+            quark_note=" Final arena punchline: roast our self-coded championship parade and end crisp!",
+            emotion="tsukkomi",
+            sfx_cue="none",
+            ent_event_key=snap.event_key,
+            is_entertainer_callback=True,
+            is_final_ochi_turn=True,
+        )
 
     if snap.mode == "completed_unveil":
         c_title = snap.completed_title_ja or "完成作品"
@@ -4456,7 +4678,7 @@ class RepoExcavator:
                 idx == late_spot
                 and not self._round_ent_armed
                 and not self._round_feint_armed
-                and live_ent.mode == "fumble_rescue"
+                and live_ent.mode in ("fumble_rescue", "arena_climax")
                 and live_ent.has_urgent_cue
             )
             if want_early_ent or want_late_ent:
@@ -4489,6 +4711,7 @@ class RepoExcavator:
                     turn_idx=idx,
                     topic=tp_clean,
                     raw_role=raw_role,
+                    speaker_key=speaker_key,
                 )
                 em_stage, sfx_stage = infer_stage_emotion_and_sfx(
                     work=self.work,

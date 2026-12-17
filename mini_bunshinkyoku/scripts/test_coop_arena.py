@@ -426,6 +426,84 @@ class CoopArenaUnitTest(unittest.TestCase):
         )
         self.assertTrue(ok2, rsn2)
 
+    def test_arena_climax_sticky_ledger_24key_budget_and_corner_lighting(self):
+        import browser_src_helper as bsh
+        import coop_code as cc
+
+        # 1) Bundled arena passes check & sets 1.55 KO pulse and 1.35 comeback pulse
+        bundled = ca.bundle_arena(
+            ca.STARTER_ENGINE, ca.STARTER_FIGHTER1, ca.STARTER_FIGHTER2, ca.STARTER_VISUAL, ca.STARTER_SHADER
+        )
+        chk = cc.check(bundled)
+        self.assertIn("1.55", chk.body)
+        self.assertIn("1.35", chk.body)
+        self.assertIn("if (++n >= 17) break;", chk.wrapped())
+
+        # 2) Simulate 0.5s helper polling across a dramatic Blue (PC) 56-HP deficit -> comeback hit -> KO -> Bout #2 reset!
+        tracker = bsh.new_arena_climax_tracker()
+        now_ms = 1_797_600_000_000
+
+        # Poll 1: Blue (p2) falls behind 32 HP vs Red (p1) 88 HP (deficit = 56 HP)
+        s1 = bsh.update_arena_climax_ledger(
+            tracker,
+            {"bout": 1, "winner": 0, "p1Wins": 1, "p2Wins": 0, "p1Hp": 88, "p2Hp": 32, "p2Action": "guard"},
+            {"last_ts_ms": now_ms, "power": 1.05},
+            now_ms=now_ms,
+        )
+        self.assertNotIn("last_comeback_side", s1)
+
+        # Poll 2: Blue lands a huge counter-combo flipping HP to 24 vs 32!
+        s2 = bsh.update_arena_climax_ledger(
+            tracker,
+            {"bout": 1, "winner": 0, "p1Wins": 1, "p2Wins": 0, "p1Hp": 24, "p2Hp": 32, "p2Action": "strike"},
+            {"last_ts_ms": now_ms + 500, "power": 1.35},
+            now_ms=now_ms + 500,
+        )
+        self.assertEqual(s2["last_comeback_side"], 2)
+        self.assertEqual(s2["last_comeback_deficit"], 56)
+
+        # Poll 3: Blue finishes the Comeback KO (winner=2, p2Wins=1), then Poll 4 resets to Bout #2 (winner=0, 100-100)!
+        bsh.update_arena_climax_ledger(
+            tracker,
+            {"bout": 1, "winner": 2, "p1Wins": 1, "p2Wins": 1, "p1Hp": 0, "p2Hp": 28, "p2Action": "strike"},
+            {"last_ts_ms": now_ms + 1000, "power": 1.55},
+            now_ms=now_ms + 1000,
+        )
+        s4 = bsh.update_arena_climax_ledger(
+            tracker,
+            {"bout": 2, "winner": 0, "p1Wins": 1, "p2Wins": 1, "p1Hp": 100, "p2Hp": 100, "p2Action": "idle"},
+            {"last_ts_ms": now_ms + 1000, "power": 1.55},
+            now_ms=now_ms + 2600,
+        )
+        # Sticky KO survives Bout #2 reset!
+        self.assertEqual(s4["last_ko_winner"], 2)
+        self.assertEqual(s4["last_ko_bout"], 1)
+        self.assertTrue(s4["last_ko_comeback"])
+        self.assertEqual(s4["p2Action"], "idle")
+
+        with tempfile.TemporaryDirectory() as td:
+            w = Path(td)
+            bdir = w / "browser_src"
+            bdir.mkdir(parents=True)
+            bsh.write_arena_stats(bdir, s4)
+            bsh.write_pulse_sync(bdir, {"count": 4, "last_ts_ms": now_ms + 1000, "period_ms": 4400, "x": 460, "y": 220, "power": 1.55, "spam": False})
+            ac_blue = ca.analyze_arena_climax(w, {"arena": True}, now_ms=now_ms + 3000)
+            self.assertTrue(ac_blue["active"])
+            self.assertEqual(ac_blue["kind"], "ko_comeback")
+            self.assertEqual(ac_blue["side"], 2)
+            self.assertEqual((ac_blue["theme"], ac_blue["prop"], ac_blue["corner_ja"]), ("cyber", "watt", "青コーナーPC"))
+            self.assertEqual(ac_blue["ring_zone_ja"], "青コーナー側ロープ際")
+
+            # Red Corner clean KO snapshot maps to crimson `ninkyo` + `stove`
+            ac_red = ca.analyze_arena_climax(
+                w, {"arena": True},
+                stats={"bout": 3, "winner": 1, "p1Wins": 2, "p2Wins": 1, "p1Hp": 64, "p2Hp": 0},
+                now_ms=now_ms + 4000,
+            )
+            self.assertTrue(ac_red["active"])
+            self.assertEqual(ac_red["kind"], "ko_finish")
+            self.assertEqual((ac_red["theme"], ac_red["prop"], ac_red["corner_ja"]), ("ninkyo", "stove", "赤コーナーMac"))
+
 
 if __name__ == "__main__":
     unittest.main()

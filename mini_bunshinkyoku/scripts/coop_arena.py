@@ -480,6 +480,8 @@ def bundle_arena(
         "let _lastTelemT = -99;\n"
         "let _prevHp1 = 100;\n"
         "let _prevHp2 = 100;\n"
+        "let _maxDef1 = 0;\n"
+        "let _maxDef2 = 0;\n"
         "let _prevBout = 1;\n"
         "let _prevWinner = 0;\n"
         "// === SHADER MODULE (shader.js) ===\n"
@@ -597,17 +599,27 @@ def bundle_arena(
         + "      _prevBout = curBout;\n"
         + "      _prevHp1 = +(p1.hp || 100);\n"
         + "      _prevHp2 = +(p2.hp || 100);\n"
+        + "      _maxDef1 = 0;\n"
+        + "      _maxDef2 = 0;\n"
         + "    }\n"
-        + "    const d1 = _prevHp1 - +(p1.hp || 0);\n"
-        + "    const d2 = _prevHp2 - +(p2.hp || 0);\n"
+        + "    const hp1Now = +(p1.hp || 0), hp2Now = +(p2.hp || 0);\n"
+        + "    if (hp2Now - hp1Now > _maxDef1) _maxDef1 = hp2Now - hp1Now;\n"
+        + "    if (hp1Now - hp2Now > _maxDef2) _maxDef2 = hp1Now - hp2Now;\n"
+        + "    const d1 = _prevHp1 - hp1Now;\n"
+        + "    const d2 = _prevHp2 - hp2Now;\n"
+        + "    const cb1 = (_maxDef1 >= 20 && (d2 >= 12 || (_prevHp1 < _prevHp2 && hp1Now >= hp2Now)));\n"
+        + "    const cb2 = (_maxDef2 >= 20 && (d1 >= 12 || (_prevHp2 < _prevHp1 && hp2Now >= hp1Now)));\n"
         + "    if (STAGE.pulse && (curWin > 0 && curWin !== _prevWinner)) {\n"
-        + "      STAGE.pulse((+(p1.x || W * 0.5) + +(p2.x || W * 0.5)) * 0.5, +(p1.y || H * 0.6) - 40, 1.25);\n"
+        + "      STAGE.pulse((+(p1.x || W * 0.5) + +(p2.x || W * 0.5)) * 0.5, +(p1.y || H * 0.6) - 40, 1.55);\n"
+        + "    } else if (STAGE.pulse && (cb1 || cb2)) {\n"
+        + "      const cx = cb1 ? +(p2.x || W * 0.6) : +(p1.x || W * 0.4);\n"
+        + "      STAGE.pulse(cx, +(p1.y || H * 0.6) - 42, 1.35);\n"
         + "    } else if (STAGE.pulse && (d1 >= 8 || d2 >= 8)) {\n"
         + "      const hx = d1 >= d2 ? +(p1.x || W * 0.4) : +(p2.x || W * 0.6);\n"
-        + "      STAGE.pulse(hx, +(p1.y || H * 0.6) - 42, Math.min(1.1, (Math.max(d1, d2)) / 18));\n"
+        + "      STAGE.pulse(hx, +(p1.y || H * 0.6) - 42, Math.min(1.08, (Math.max(d1, d2)) / 18));\n"
         + "    }\n"
-        + "    _prevHp1 = +(p1.hp || 0);\n"
-        + "    _prevHp2 = +(p2.hp || 0);\n"
+        + "    _prevHp1 = hp1Now;\n"
+        + "    _prevHp2 = hp2Now;\n"
         + "    const winChanged = curWin !== _prevWinner;\n"
         + "    _prevWinner = curWin;\n"
         + "    _drawArenaOverlay(a, ctx, STAGE);\n"
@@ -1250,6 +1262,132 @@ def format_arena_stats_for_banter(stats: dict | None) -> str:
     leader = "DEAD EVEN TIE" if w1 == w2 else ("Red(Mac) LEADS" if w1 > w2 else "Blue(PC) LEADS")
     hit_bit = f" | Hits {h1}-{h2}" if (h1 or h2) else ""
     return f"ARENA LIVE SCORE (Bout #{bout}): Red(Mac) {w1} - {w2} Blue(PC) [{leader}] | HP {hp1} vs {hp2}{hit_bit}"
+
+
+def analyze_arena_climax(
+    work,
+    piece: dict | None = None,
+    *,
+    stats: dict | None = None,
+    now_ms: int | None = None,
+    max_age_s: float = 45.0,
+) -> dict:
+    """アリーナの最新戦績 (`arena_stats.json`) と `pulse_sync.json` を統合解析し、
+    KO決着 (`ko_comeback` / `ko_finish`) または土壇場の逆転ヒット (`comeback_hit`) と対応コーナー照明・衝撃波位置を返す。"""
+    p = piece if isinstance(piece, dict) else {}
+    if p and not p.get("arena"):
+        return {"active": False}
+    st = stats if isinstance(stats, dict) else read_arena_stats(work, max_age_s=max_age_s)
+    if not isinstance(st, dict) or not st:
+        return {"active": False}
+
+    cur_ms = int(now_ms if now_ms is not None else (time.time() * 1000))
+    max_age_ms = int(max(5.0, float(max_age_s)) * 1000)
+    bout = max(1, int(st.get("bout") or 1))
+    w1 = max(0, int(st.get("p1Wins") or 0))
+    w2 = max(0, int(st.get("p2Wins") or 0))
+    hp1 = int(round(float(st.get("p1Hp") or 0.0)))
+    hp2 = int(round(float(st.get("p2Hp") or 0.0)))
+    live_win = int(st.get("winner") or 0)
+
+    # Sticky ledger fields stamped by browser_src_helper at 0.5s cadence
+    ko_side = int(st.get("last_ko_winner") or 0)
+    ko_bout = int(st.get("last_ko_bout") or 0)
+    ko_ts = int(st.get("last_ko_ts_ms") or 0)
+    ko_cb = bool(st.get("last_ko_comeback"))
+    ko_def = int(st.get("last_ko_deficit") or 0)
+    ko_fresh = ko_side in (1, 2) and (ko_ts <= 0 or (0 <= cur_ms - ko_ts <= max_age_ms))
+
+    if not ko_fresh and live_win in (1, 2):
+        ko_side = live_win
+        ko_bout = bout
+        ko_fresh = True
+        # Snapshot comeback heuristic: winner survived on <= 28 HP or tied/flipped match from behind
+        win_hp = hp1 if live_win == 1 else hp2
+        ko_cb = bool(win_hp <= 28 or (live_win == 1 and w1 <= w2 and w2 >= 1) or (live_win == 2 and w2 <= w1 and w1 >= 1))
+        if ko_cb and ko_def <= 0:
+            ko_def = max(22, 100 - max(1, win_hp))
+
+    cb_side = int(st.get("last_comeback_side") or 0)
+    cb_bout = int(st.get("last_comeback_bout") or 0)
+    cb_ts = int(st.get("last_comeback_ts_ms") or 0)
+    cb_def = int(st.get("last_comeback_deficit") or 0)
+    cb_fresh = cb_side in (1, 2) and (cb_ts <= 0 or (0 <= cur_ms - cb_ts <= int(max_age_ms * 0.8)))
+
+    if not ko_fresh and not cb_fresh:
+        # Direct snapshot clutch comeback detection: one fighter at <= 25 HP just took the HP lead!
+        if 0 < hp1 <= 25 and hp1 > hp2:
+            cb_side, cb_bout, cb_def, cb_fresh = 1, bout, max(25, 100 - hp1), True
+        elif 0 < hp2 <= 25 and hp2 > hp1:
+            cb_side, cb_bout, cb_def, cb_fresh = 2, bout, max(25, 100 - hp2), True
+
+    if not ko_fresh and not cb_fresh:
+        return {"active": False}
+
+    if ko_fresh:
+        kind = "ko_comeback" if ko_cb else "ko_finish"
+        side = ko_side
+        ev_bout = ko_bout or bout
+        deficit = ko_def
+        ev_ts = ko_ts or cur_ms
+    else:
+        kind = "comeback_hit"
+        side = cb_side
+        ev_bout = cb_bout or bout
+        deficit = max(20, cb_def)
+        ev_ts = cb_ts or cur_ms
+
+    # Pulse zone enrichment from pulse_sync.json when available
+    ring_zone_ja = "リングど真ん中"
+    ring_zone_en = "center ring"
+    pulse_pw = 1.55 if ko_fresh else 1.35
+    try:
+        pfile = Path(work) / "browser_src" / "pulse_sync.json"
+        if pfile.is_file():
+            pdata = json.loads(pfile.read_text(encoding="utf-8"))
+            if isinstance(pdata, dict):
+                px = float(pdata.get("x") if pdata.get("x") is not None else 312.0)
+                pulse_pw = float(pdata.get("power") if pdata.get("power") is not None else pulse_pw)
+                if px < 220.0:
+                    ring_zone_ja, ring_zone_en = "赤コーナー側ロープ際", "Red Corner ropes"
+                elif px > 404.0:
+                    ring_zone_ja, ring_zone_en = "青コーナー側ロープ際", "Blue Corner ropes"
+    except (OSError, ValueError, TypeError):
+        pass
+
+    if side == 1:
+        corner_ja, corner_en = "赤コーナーMac", "Red Corner Mac"
+        rival_ja, rival_en = "青コーナーPC", "Blue Corner PC"
+        theme, prop, prop_kw = "ninkyo", "stove", "ストーブ"
+    else:
+        corner_ja, corner_en = "青コーナーPC", "Blue Corner PC"
+        rival_ja, rival_en = "赤コーナーMac", "Red Corner Mac"
+        theme, prop, prop_kw = "cyber", "watt", "電力"
+
+    return {
+        "active": True,
+        "kind": kind,
+        "is_ko": bool(ko_fresh),
+        "is_comeback": bool(kind in ("ko_comeback", "comeback_hit")),
+        "side": side,
+        "bout": ev_bout,
+        "p1_wins": w1,
+        "p2_wins": w2,
+        "p1_hp": hp1,
+        "p2_hp": hp2,
+        "deficit_hp": deficit,
+        "event_ts_ms": ev_ts,
+        "corner_ja": corner_ja,
+        "corner_en": corner_en,
+        "rival_ja": rival_ja,
+        "rival_en": rival_en,
+        "theme": theme,
+        "prop": prop,
+        "prop_ja_kw": prop_kw,
+        "ring_zone_ja": ring_zone_ja,
+        "ring_zone_en": ring_zone_en,
+        "pulse_power": round(pulse_pw, 2),
+    }
 
 
 def crown_season_verdict_ja(stats: dict | None, lap: int = 1, belt_record: dict | None = None) -> str:
