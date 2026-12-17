@@ -1814,6 +1814,7 @@ class Show:
         if seq is not None:
             self._round_band_stings = getattr(self, "_round_band_stings", 0) + 1
             self._round_last_band_turn = turn_idx
+            self._round_last_band_cue = sting.cue
         return seq
 
     def brain_for(self, k: str) -> tuple[Brain, bool]:
@@ -2339,6 +2340,23 @@ class Show:
         if self._active_dig is not None and self.edgy_on() and rd.repo_dig_on(self.work):
             if self._active_dig.en_note:
                 about += self._active_dig.en_note + "\n"
+        if (
+            self.edgy_on()
+            and self.house_band_on()
+            and (getattr(self, "_active_turn_idx", -99) - getattr(self, "_round_last_band_turn", -99)) == 1
+        ):
+            last_cue = getattr(self, "_round_last_band_cue", "")
+            if last_cue == "sad_trombone":
+                about += (
+                    "Live Studio House Band Cue: The studio bandmaster (バンマス) just blew a mocking "
+                    "'Wah-wah-waaaah!' sad trombone at that fumble — snap at or play off the band's reaction "
+                    "in passing as you deliver your line!\n"
+                )
+            elif last_cue == "drumroll":
+                about += (
+                    "Live Studio House Band Cue: The studio bandmaster (バンマス) just hit a suspense drumroll "
+                    "('Drrrrr-JAN!') — ride that showbiz drumroll energy right into your reveal or retort!\n"
+                )
         user = (
             (extra + "\n\n" if extra else "")
             + ident + "\n"
@@ -3467,12 +3485,15 @@ class Show:
         self._round_nori_used = False
         self._round_band_stings = 0
         self._round_last_band_turn = -99
+        self._round_last_band_cue = ""
+        self._active_turn_idx = 0
         self._round_start_lines = len(self.lines)
         self._active_beat = None
         self._active_dig = None
         self._active_pulse_sync = None
 
     def _activate_turn_beat(self, turn_idx: int, k: str, role: str | None, topic: str) -> None:
+        self._active_turn_idx = turn_idx
         self._active_role = role
         if not role:
             self._active_beat = None

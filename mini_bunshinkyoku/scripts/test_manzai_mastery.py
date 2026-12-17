@@ -598,7 +598,61 @@ class ManzaiMasteryUnitTest(unittest.TestCase):
             last_ja_text="それは■■やろ！",
         ))
 
-        # 2) Spool integration & house_band.off kill switch
+        # 1b) Livecoding (`watcher` / `ochi_callback` / exact repo_dig kinds / `outro` + `drumroll`)
+        lc_rim = mm.plan_house_band_sting(
+            turn_idx=5, role="watcher", beat_stage="yamaba_ma",
+            last_ja_text="そこシェーダーの法線ひっくり返っとるがな！｜そこしぇーだーのほうせんひっくりかえっとるがな！",
+        )
+        self.assertIsNotNone(lc_rim)
+        assert lc_rim is not None
+        self.assertEqual(lc_rim.cue, "rimshot")
+        # Even-indexed solo-PC watcher boke turn must NOT falsely trigger a Tsukkomi rimshot
+        self.assertIsNone(mm.plan_house_band_sting(
+            turn_idx=4, role="watcher", beat_stage="yamaba_ma",
+            last_ja_text="ほな次は回転数を3000倍に盛ったろか｜ほなつぎはかいてんすうをさんぜんばいにもったろか",
+        ))
+        # Mid-round double-take setup triggers suspense drumroll
+        roll = mm.plan_house_band_sting(
+            turn_idx=3, role="watcher", beat_stage="tendon_accel",
+            last_ja_text="えっちょっと待って、今の座標どこ飛んだん…｜えっちょっとまって、いまのざひょうどことんだん",
+        )
+        self.assertIsNotNone(roll)
+        assert roll is not None
+        self.assertEqual(roll.cue, "drumroll")
+        # Exact manzai_repo_dig kinds fire in livecoding
+        self.assertIsNone(mm.plan_house_band_sting(
+            turn_idx=3, role="drawer", beat_stage="tenkai",
+            dig_kind="entertainer_fumble_pulse_freeze",
+            last_ja_text="あかん、床抜けた…",
+        ))
+        slap = mm.plan_house_band_sting(
+            turn_idx=4, role="watcher", beat_stage="tenkai",
+            dig_kind="entertainer_fumble_pulse_slap",
+            last_ja_text="見事に溶けとるやないかい！",
+        )
+        self.assertIsNotNone(slap)
+        assert slap is not None
+        self.assertEqual(slap.cue, "sad_trombone")
+        ovation = mm.plan_house_band_sting(
+            turn_idx=5, role="watcher", beat_stage="yamaba_ma",
+            dig_kind="entertainer_completion_ovation",
+            last_ja_text="完成お披露目や、見てくれこの輝き！",
+        )
+        self.assertIsNotNone(ovation)
+        assert ovation is not None
+        self.assertEqual(ovation.cue, "fanfare")
+        # Round closer (`ochi_callback` + "もうええわ") triggers Tonight-Show `outro` swing tag
+        outro = mm.plan_house_band_sting(
+            turn_idx=7, role="watcher", beat_stage="ochi_callback",
+            last_ja_text="いい加減にせえ、もうええわ！｜いいかげんにせえ、もうええわ！",
+            stings_used_in_round=1, last_sting_turn=4,
+        )
+        self.assertIsNotNone(outro)
+        assert outro is not None
+        self.assertEqual(outro.cue, "outro")
+        self.assertIn("♪", outro.text)
+
+        # 2) Spool integration, bandmaster call-and-response prompt hook & house_band.off kill switch
         robo = MockLlama(ROBO_LINES, DECISION, 28.0)
         maru = MockLlama(MARU_LINES, DECISION, 42.0)
         with tempfile.TemporaryDirectory() as d:
@@ -624,10 +678,19 @@ class ManzaiMasteryUnitTest(unittest.TestCase):
                 self.assertEqual(payload["gap_ms"], -45)
                 self.assertEqual(payload["en"], "[House Band] Ba-dum, tss!")
 
-                # Kill switch <work>/house_band.off suppresses emission cleanly
+                # Comedian prompt right after a sad_trombone sting receives the band interplay cue
+                show._round_last_band_turn = 2
+                show._round_last_band_cue = "sad_trombone"
+                show._active_turn_idx = 3
+                _sys_p, usr_p = show.prompt_for("robo", "watcher", "冷蔵庫")
+                self.assertIn("Live Studio House Band Cue:", usr_p)
+
+                # Kill switch <work>/house_band.off suppresses emission & interplay prompt cleanly
                 (w / "house_band.off").write_text("", encoding="utf-8")
                 self.assertFalse(show.house_band_on())
                 self.assertIsNone(show.say_band(sad, "冷蔵庫"))
+                _sys_p2, usr_p2 = show.prompt_for("robo", "watcher", "冷蔵庫")
+                self.assertNotIn("Live Studio House Band Cue:", usr_p2)
             finally:
                 robo.close()
                 maru.close()
