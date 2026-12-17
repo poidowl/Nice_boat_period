@@ -302,6 +302,14 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - files: mini_bunshinkyoku/src/stage.rs
 - off: none named
 
+## 3122e00 2026-12-17 14:54 JST - AKINA host: track pitch through vowel nuclei while preserving consonant transitions
+- files: mini_bunshinkyoku/src/kuda/akina.cjs
+- off: none named
+
+## 6658879 2026-12-17 14:54 JST - Show AKINA vowel change on the live panel
+- files: mini_bunshinkyoku/work/tts_live.jsonl
+- off: none named
+
 ## Off switches referenced in code
 
 - air_watch.off: live dir absent; in mini_bunshinkyoku/scripts/air_watch.py
