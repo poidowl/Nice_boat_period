@@ -154,6 +154,15 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - files: mini_bunshinkyoku/scripts/manzai_coop.py, mini_bunshinkyoku/scripts/manzai_loop.py, mini_bunshinkyoku/scripts/manzai_mastery.py, mini_bunshinkyoku/scripts/manzai_repo_dig.py, mini_bunshinkyoku/scripts/test_manzai_repo_dig.py
 - off: none named
 
+## 459b86e 2026-12-17 11:36 JST - feat(mc): ぬくみ本番を AKINA 0.12 → FS01 → Sparkless に切替
+  Compile unmasked MC readings with the bundled TTS-LABO engine and a synthetic Hitofude whisper atlas. Requires Node 18+. No recordings or private profiles. Keep existing masks, report fallback and allow KOE_MC_WHISPER=0 rollback.
+- files: mini_bunshinkyoku/src/kuda/akina.cjs, mini_bunshinkyoku/src/kuda/summit.rs, mini_bunshinkyoku/src/main.rs
+- off: none named
+
+## 8d296f4 2026-12-17 11:39 JST - fix(manzai-reading): debug & fix '溶鉄' CFStringTokenizer empty-Latin drop from proof a15275f + pre-spool retry & m1_meter env gate
+- files: mini_bunshinkyoku/scripts/manzai_loop.py, mini_bunshinkyoku/scripts/manzai_mastery.py, mini_bunshinkyoku/scripts/test_manzai_mastery.py, mini_bunshinkyoku/src/kanji_kana.rs, mini_bunshinkyoku/src/kuda/solo.rs, mini_bunshinkyoku/src/m1_meter.rs, mini_bunshinkyoku/src/main.rs
+- off: talk_mc.off
+
 ## Off switches referenced in code
 
 - air_watch.off: live dir absent; in mini_bunshinkyoku/scripts/air_watch.py
