@@ -170,6 +170,72 @@ def publish(st):
         log(event="publish", ok=r.returncode == 0, err=None if r.returncode == 0 else r.stderr[-300:])
 
 
+def research_duo(out):
+    """Blind split of the measurements. Keep the script if an endpoint is busy."""
+    if out.get("duo_probe") != True or (WORK / "live_duo.off").exists():
+        return
+    import manzai_loop as ml
+    import re
+    from urllib.parse import urlsplit
+    args = ml.build_args(["--work", str(WORK)])
+    turns = out["turns"]
+    data = turns[-1]["artifacts"]
+    results = data["results"]
+    if urlsplit(args.maru3_url).hostname == urlsplit(args.robo_url).hostname:
+        data["duo"] = "same_host"
+        return
+    checks = data["duo"] = []
+    lines = []
+    for key, seat, row, job in [
+        ("maru3", "Mac", results[0], "成分を残した条件。早とちりするボケ役。"),
+        ("robo", "PC", results[1], "成分を減らした条件。早とちりを鋭く突っ込む役。"),
+    ]:
+        hi, lo = row["highFlux"], row["lowFlux"]
+        if hi == lo:
+            return
+        expected = "急" if hi > lo else "緩"
+        model = getattr(args, key + "_model")
+        brain = ml.Brain(key, getattr(args, key + "_url"), model, seat, timeout=7)
+        brain.logprobs_ok = False
+        record = {"seat":seat, "condition":row["name"], "expected":expected, "status":"unavailable"}
+        checks.append(record)
+        try:
+            result = brain.chat(
+                "関西弁の漫才師。原音と復元音の実効次元の差を比較する。"
+                "大きい方の記号（急か緩）と縦棒、そのあとに音の変化に絡む面白い一言だけを出力。"
+                "形式は 記号|台詞 。台詞は日本語で三十文字以内。数字、英語、説明、名前なし。",
+                f"{job} 急（音の変化が激しい所）={hi:.6f} 緩（穏やかな所）={lo:.6f}",
+                max_tokens=64, temperature=0.35, timeout=7, ttft_timeout=4)
+            answer = result["text"].strip()
+            match = re.fullmatch(r"([急緩])\s*[|｜]\s*([^|｜\r\n]{2,42})", answer)
+            if not match:
+                record["status"] = "format"
+                continue
+            tag, line = match.groups()
+            record.update(choice=tag, ttft_ms=result.get("ttft_ms"))
+            if tag != expected:
+                record["status"] = "wrong"
+                continue
+            if (not re.fullmatch(r"[ぁ-んァ-ヶー一-龯々、。！？!?っ ]+", line)
+                    or ml.guard.reject_reason(line, lines, lines[-1] if lines else None, who=key)
+                    or ml.guard.beep_count(line)):
+                record["status"] = "guard"
+                continue
+            lines.append(line)
+            record["status"] = "verified_choice"
+        except Exception as err:
+            record["status"] = type(err).__name__
+    if len(lines) != 2:
+        return
+    # No generated text is made public in the machine ledger.
+    for check, line in zip(checks, lines):
+        seat = check["seat"]
+        turns.append({"utterance_id":turns[0]["utterance_id"]+"_"+seat,
+            "what":{"role":seat,"turn_kind":"narration","display_text":"研究漫才 "+seat},
+            "how":{"method":"local_llm","check":check}, "artifacts":{},
+            "_line":line})
+
+
 def start_segment(st, release_dir, sha):
     WAVDIR.mkdir(parents=True, exist_ok=True)
     prefix = "L" + sha[:7]
@@ -185,6 +251,11 @@ def start_segment(st, release_dir, sha):
         save_state(st)
         return
     out = json.loads(r.stdout)
+    try:
+        research_duo(out)
+    except (Exception, SystemExit) as e:
+        log(event="duo_skipped", error=type(e).__name__)
+        out["turns"][-1]["artifacts"]["duo_error"] = type(e).__name__
     for t in out["turns"]:
         name = t.get("wav")
         if name:
@@ -209,6 +280,8 @@ def start_segment(st, release_dir, sha):
                "text": (text + "｜" + kana) if kana else text,
                "brain": "LIVE %s %s" % (sha[:7], "WAV" if t.get("wav") else "TTS"),
                "topic": "LIVE 実験 %s" % out.get("run", "")}
+        if t.get("_line"):
+            obj.update(kind="llm", text=t["_line"], brain="LIVE "+speaker+" LLM")
         if t.get("wav"):
             obj["wav"] = "live_onair/" + t["wav"]
         tmp = SPOOL / ("%016d.tmp" % seq)
