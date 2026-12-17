@@ -486,6 +486,596 @@ function emit(curve, centres2, {
   return buildFs01Bytes(rows);
 }
 
+// ../AKINA/clear15/checkrepo/src/engines/hitofude.mjs
+var FP = 5;
+var K2V = {};
+for (const [row, cons] of [
+  ["\u30A2\u30A4\u30A6\u30A8\u30AA", ""],
+  ["\u30AB\u30AD\u30AF\u30B1\u30B3", "k"],
+  ["\u30B5\u30B7\u30B9\u30BB\u30BD", "s"],
+  ["\u30BF\u30C1\u30C4\u30C6\u30C8", "t"],
+  ["\u30CA\u30CB\u30CC\u30CD\u30CE", "n"],
+  ["\u30CF\u30D2\u30D5\u30D8\u30DB", "h"],
+  ["\u30DE\u30DF\u30E0\u30E1\u30E2", "m"],
+  ["\u30E4\u30FB\u30E6\u30FB\u30E8", "y"],
+  ["\u30E9\u30EA\u30EB\u30EC\u30ED", "r"],
+  ["\u30EF\u30FB\u30FB\u30FB\u30F2", "w"],
+  ["\u30AC\u30AE\u30B0\u30B2\u30B4", "g"],
+  ["\u30B6\u30B8\u30BA\u30BC\u30BE", "z"],
+  ["\u30C0\u30C2\u30C5\u30C7\u30C9", "d"],
+  ["\u30D0\u30D3\u30D6\u30D9\u30DC", "b"],
+  ["\u30D1\u30D4\u30D7\u30DA\u30DD", "p"]
+]) {
+  const chars = Array.from(row);
+  const vs = ["a", "i", "u", "e", "o"];
+  for (let i = 0; i < 5; i++) if (chars[i] !== "\u30FB") K2V[chars[i]] = [cons, vs[i]];
+}
+Object.assign(K2V, {
+  "\u30B7": ["sh", "i"],
+  "\u30C1": ["ch", "i"],
+  "\u30C4": ["ts", "u"],
+  "\u30B8": ["j", "i"],
+  "\u30C2": ["j", "i"],
+  "\u30C5": ["z", "u"],
+  "\u30D5": ["f", "u"],
+  "\u30F4": ["b", "u"],
+  "\u30F2": ["", "o"]
+});
+var SMALL = { "\u30E3": "a", "\u30E5": "u", "\u30E7": "o", "\u30A1": "a", "\u30A3": "i", "\u30A5": "u", "\u30A7": "e", "\u30A9": "o" };
+var PALC = { s: "sh", z: "j", t: "ch", d: "j" };
+var PAUSE = new Set(Array.from("\u3001\u3002\uFF0C\uFF0E,.!\uFF01?\uFF1F\u2026 \u3000"));
+var PLACE = {
+  p: "lab",
+  b: "lab",
+  m: "lab",
+  f: "lab",
+  w: "lab",
+  t: "alv",
+  d: "alv",
+  n: "alv",
+  s: "alv",
+  z: "alv",
+  ts: "alv",
+  r: "alv",
+  sh: "pal",
+  ch: "pal",
+  j: "pal",
+  y: "pal",
+  k: "vel",
+  g: "vel",
+  h: "glot",
+  "": null
+};
+var MANNER = {
+  p: "stop",
+  b: "stop",
+  t: "stop",
+  d: "stop",
+  k: "stop",
+  g: "stop",
+  m: "nas",
+  n: "nas",
+  s: "fric",
+  z: "fric",
+  sh: "fric",
+  j: "fric",
+  ch: "affr",
+  ts: "affr",
+  f: "fric",
+  h: "h",
+  r: "tap",
+  y: "glide",
+  w: "glide",
+  "": null
+};
+var VOICELESS = /* @__PURE__ */ new Set(["k", "s", "sh", "t", "ch", "ts", "h", "f", "p"]);
+var VOICED_OBS = /* @__PURE__ */ new Set(["g", "d", "b", "z", "j"]);
+var KOTOBA_PRM = {
+  alpha: 1.15,
+  alpha3: 1.3,
+  T: 30,
+  Tvc: 30,
+  Tvv: 40,
+  Tpal: 40,
+  undershoot: 80,
+  f1on: 280,
+  f1drop: true,
+  smooth: 30,
+  ou_long: true,
+  ei_long: true,
+  vdl: -4,
+  rdl: -4,
+  VT: { a: [850, 1400, 2800], i: [330, 2750, 3300], u: [380, 1300, 2650], e: [520, 2350, 3e3], o: [650, 1050, 2850] },
+  LE: { lab: [0.75, 280], alv: [0.4, 1250], pal: [0.3, 1850], velF: [0.95, 300], velB: [1.05, 350] },
+  gl: { y: [300, 2700, 3300], w: [360, 800, 2600] },
+  nasT: { m: [280, 1100, 2500], n: [280, 1600, 2700], N: [300, 1300, 2600] },
+  alvF2: 2350,
+  alvF3: 3e3,
+  sc: 6e3,
+  shc: 3600,
+  fg: 2.2,
+  fvg: 0.15,
+  ndl: -1.2,
+  asp: 3,
+  bg: 3,
+  r3: 2e3,
+  rtrack: true,
+  rate: 1,
+  fin: 1.5,
+  pau: 0.35,
+  qn: 0.1,
+  sil: -30,
+  qlev: -18,
+  decl: 1.5,
+  devmax: 0.045,
+  Nlev: -1,
+  fend: -6,
+  fend_at: 0.16,
+  CDUR: { "": 0, k: 70, g: 50, s: 100, z: 70, sh: 100, j: 70, t: 60, d: 40, ch: 80, ts: 80, n: 50, h: 70, f: 70, m: 50, y: 60, r: 25, w: 55, b: 40, p: 70 },
+  VDUR: { a: 90, e: 90, i: 80, o: 90, u: 85 },
+  VL: { a: 0, e: -0.5, i: -0.8, o: -0.3, u: -0.3 },
+  CL: {
+    k: [-12, -5],
+    t: [-12, -5],
+    p: [-12, -5],
+    ch: [-12, -4],
+    ts: [-12, -4],
+    g: [-4, -2],
+    d: [-4, -2],
+    b: [-4, -2],
+    s: [-3, -3],
+    sh: [-3, -3],
+    z: [-3, -2],
+    j: [-3, -2],
+    h: [-2.4, -1.6],
+    f: [-2.4, -1.6],
+    m: [-1.5, -1.5],
+    n: [-1.5, -1.5],
+    r: [-1, -1],
+    w: [-0.5, -0.5],
+    y: [-0.5, -0.5]
+  },
+  TAILT: { "stop-vl": -6, Q: -6, "fric-vl": -1, "h-vl": -1, stop: -2 },
+  HEAD0: { h: -4, f: -4, r: -2, y: -1, w: -1 }
+};
+function toKata(s) {
+  let out2 = "";
+  for (const ch of s) {
+    const code = ch.codePointAt(0);
+    out2 += code >= 12353 && code <= 12438 ? String.fromCodePoint(code + 96) : ch;
+  }
+  return out2;
+}
+var HA_LEXICAL_END = /* @__PURE__ */ new Set(["\u30CF\u30CF", "\u30C1\u30C1\u30CF\u30CF", "\u30B3\u30CE\u30CF", "\u30BD\u30CE\u30CF", "\u30A2\u30CE\u30CF", "\u30C9\u30CE\u30CF", "\u30A4\u30ED\u30CF", "\u30A2\u30ED\u30CF", "\u30E4\u30DE\u30CF", "\u30CA\u30CF"]);
+var HA_LAUGH_RE = /^(?:[アワウガエオ]|キャ|ギャ|ニャ)?ハ{2,}$/;
+var NO_TO_MO_U_RE = /^(?:ウエ(?![ンイ])|ウチ|ウシロ|ウラ|ウミ|ウタ(?![ンイ])|ウン|ウワサ|ウワギ|ウゴキ|ウサギ|ウナギ)/;
+var NO_ONLY_U_RE = /^(?:ウデ|ウソ|ウマ|ウシ)/;
+function tokenizeKana(text, extraCuts = null) {
+  const ms = [];
+  const cuts = /* @__PURE__ */ new Set();
+  let moraIdx = 0;
+  if (extraCuts) for (const c of extraCuts) cuts.add(c);
+  const kata = toKata(text).replace(/([アカサタナハマヤラワガザダバパ])ァ/g, "$1\u30FC").replace(/([イキシチニヒミリギジヂビピ])ィ/g, "$1\u30FC").replace(/([ウクスツヌフムユルグズヅブプ])ゥ/g, "$1\u30FC").replace(/([エケセテネヘメレゲゼデベペ])ェ/g, "$1\u30FC").replace(/([オコソトノホモヨロゴゾドボポ])ォ/g, "$1\u30FC");
+  for (const ch of kata) {
+    if (ch === "'" || ch === "\u2019") continue;
+    if (ch === "/" || ch === "|") {
+      if (moraIdx > 0) cuts.add(moraIdx);
+      continue;
+    }
+    if (PAUSE.has(ch)) {
+      if (ms.length && ms[ms.length - 1] !== "\u3001") ms.push("\u3001");
+    } else if (SMALL[ch] && ms.length && !["\u3001", "\u30C3", "\u30F3", "\u30FC"].includes(ms[ms.length - 1])) {
+      ms[ms.length - 1] += ch;
+    } else {
+      ms.push(ch);
+      moraIdx++;
+    }
+  }
+  while (ms.length && ms[ms.length - 1] === "\u3001") ms.pop();
+  return { ms, cuts };
+}
+function parseKana(t, pv) {
+  if (t === "\u30FC") return ["", pv, false];
+  const chars = Array.from(t);
+  if (chars.length === 2 && SMALL[chars[1]]) {
+    const [c2] = K2V[chars[0]] || ["", pv];
+    const v2 = SMALL[chars[1]];
+    if (c2 === "sh" || c2 === "ch" || c2 === "j") return [c2, v2, false];
+    if ("\u30E3\u30E5\u30E7".includes(chars[1])) {
+      if (PALC[c2]) return [PALC[c2], v2, false];
+      return [c2, v2, true];
+    }
+    return [c2 || "w", v2, false];
+  }
+  const [c, v] = K2V[t] || ["", pv];
+  return [c, v, false];
+}
+function fi(s) {
+  return Math.round(s * 1e3 / FP);
+}
+function linspace(a, b, k) {
+  if (k <= 0) return [];
+  if (k === 1) return [a];
+  const st = (b - a) / (k - 1), out2 = new Array(k);
+  for (let i = 0; i < k; i++) out2[i] = a + i * st;
+  out2[k - 1] = b;
+  return out2;
+}
+function clampSlice(n, a, b) {
+  const s = a == null ? 0 : a < 0 ? Math.max(0, n + a) : Math.min(n, a);
+  const e = b == null ? n : b < 0 ? Math.max(0, n + b) : Math.min(n, b);
+  return [s, e < s ? s : e];
+}
+function setslice(L, a, b, vals) {
+  const [s, e] = clampSlice(L.length, a, b);
+  if (typeof vals !== "object" || vals === null) {
+    for (let i = s; i < e; i++) L[i] = vals;
+  } else {
+    for (let i = s; i < e; i++) L[i] = vals[i - s];
+  }
+}
+function interp(x, xp, fp) {
+  const n = x.length;
+  if (!xp.length) return new Array(n).fill(0);
+  const out2 = new Array(n), last = xp.length - 1;
+  let j = 0;
+  for (let i = 0; i < n; i++) {
+    const v = x[i];
+    if (v < xp[0]) {
+      out2[i] = fp[0];
+      continue;
+    }
+    if (v >= xp[last]) {
+      out2[i] = fp[last];
+      continue;
+    }
+    while (j + 1 <= last && xp[j + 1] <= v) j++;
+    out2[i] = v === xp[j] ? fp[j] : fp[j] + (fp[j + 1] - fp[j]) / (xp[j + 1] - xp[j]) * (v - xp[j]);
+  }
+  return out2;
+}
+function smooth1(x, ms) {
+  const k = Math.max(1, Math.trunc(ms / FP)), n = x.length;
+  if (k <= 1 || n === 0) return Array.from(x);
+  const N = n + 2 * k, a = new Float64Array(N);
+  for (let i = 0; i < k; i++) {
+    a[i] = x[0];
+    a[k + n + i] = x[n - 1];
+  }
+  for (let i = 0; i < n; i++) a[k + i] = x[i];
+  const off = Math.floor((k - 1) / 2), out2 = new Array(n), inv = 1 / k;
+  for (let i = 0; i < n; i++) {
+    const j = i + k + off;
+    let s = 0;
+    for (let m = 0; m < k; m++) {
+      const q = j - m;
+      if (q >= 0 && q < N) s += a[q] * inv;
+    }
+    out2[i] = s;
+  }
+  return out2;
+}
+function tracksFromKana(text, pre = 0.6, post = 0.1, params = null) {
+  const P = Object.assign({}, KOTOBA_PRM, params || {});
+  const { ms, cuts } = tokenizeKana(text, P.phraseCuts || null);
+  const chunks = [];
+  let curChunk = [], mOrd = 0;
+  for (let j = 0; j < ms.length; j++) {
+    if (ms[j] === "\u3001") {
+      if (curChunk.length) {
+        chunks.push(curChunk);
+        curChunk = [];
+      }
+      continue;
+    }
+    if (cuts.has(mOrd) && curChunk.length) {
+      chunks.push(curChunk);
+      curChunk = [];
+    }
+    curChunk.push(j);
+    mOrd++;
+  }
+  if (curChunk.length) chunks.push(curChunk);
+  for (const idxs of chunks) {
+    if (P.ha_wa !== false && idxs.length >= 2 && ms[idxs[idxs.length - 1]] === "\u30CF") {
+      const prev = ms[idxs[idxs.length - 2]];
+      const chunkStr = idxs.map((i) => ms[i]).join("");
+      if (prev !== "\u30C3" && !HA_LEXICAL_END.has(chunkStr) && !HA_LAUGH_RE.test(chunkStr)) {
+        ms[idxs[idxs.length - 1]] = "\u30EF";
+      }
+    }
+    if (P.ou_long) {
+      let pv2 = null;
+      for (let k = 0; k < idxs.length; k++) {
+        const idx = idxs[k], t = ms[idx];
+        if (t === "\u30A6" && pv2 === "o") {
+          const prev = k > 0 ? ms[idxs[k - 1]] : "", prev2 = k > 1 ? ms[idxs[k - 2]] : "";
+          const tail = idxs.slice(k).map((i) => ms[i]).join("");
+          const blocked = prev === "\u30F2" || k >= 2 && (prev === "\u30CE" && (NO_TO_MO_U_RE.test(tail) || NO_ONLY_U_RE.test(tail)) || prev2 !== "\u30F3" && (prev === "\u30C8" || prev === "\u30E2") && NO_TO_MO_U_RE.test(tail));
+          if (!blocked) ms[idx] = "\u30FC";
+        } else if (P.ei_long && t === "\u30A4" && pv2 === "e") {
+          ms[idx] = "\u30FC";
+        }
+        pv2 = ms[idx] === "\u30C3" || ms[idx] === "\u30F3" ? null : parseKana(ms[idx], pv2 || "a")[1];
+      }
+    }
+  }
+  const ml = [];
+  let pv = "a";
+  for (let j = 0; j < ms.length; j++) {
+    const t = ms[j], fin = j + 1 === ms.length || ms[j + 1] === "\u3001";
+    if (t === "\u3001" || t === "\u30C3" || t === "\u30F3") {
+      ml.push({ t, cd: 0, vd: 0, final: fin, dev: false, kind: t === "\u3001" ? "pau" : t === "\u30C3" ? "Q" : "N", c: "", v: null, pal: false });
+    } else {
+      const [c, v, pal] = parseKana(t, pv);
+      pv = v;
+      ml.push({ t, cd: 0, vd: 0, final: fin, dev: false, kind: "CV", c, v, pal });
+    }
+  }
+  for (let j = 0; j < ml.length; j++) {
+    const q = ml[j];
+    if (q.kind !== "CV") continue;
+    const nx = j + 1 < ml.length ? ml[j + 1] : null;
+    const nvl = nx !== null && (nx.kind === "CV" && VOICELESS.has(nx.c) || nx.kind === "Q");
+    q.dev = !P.no_dev && (q.v === "i" || q.v === "u") && VOICELESS.has(q.c) && (nvl || q.final && q.c === "s");
+  }
+  const cd_s = P.cd_s ?? 1, vd_s = P.vd_s ?? 1;
+  for (const q of ml) {
+    if (q.kind === "pau") {
+      q.cd = 0;
+      q.vd = P.pau;
+      continue;
+    }
+    if (q.kind === "Q" || q.kind === "N") {
+      q.cd = 0;
+      q.vd = P.qn * (q.final && q.kind === "Q" ? 1.3 : 1);
+      continue;
+    }
+    let v = P.VDUR[q.v] / 1e3 * P.rate * vd_s;
+    if (q.dev) v = Math.min(v, P.devmax);
+    if (q.final) v *= P.fin;
+    q.cd = P.CDUR[q.c] / 1e3 * P.rate * cd_s;
+    q.vd = v;
+  }
+  if (P.vd_ms) {
+    let k = 0;
+    for (const q of ml) {
+      if (q.kind === "pau") continue;
+      if (k < P.vd_ms.length && P.vd_ms[k] != null) q.vd = P.vd_ms[k] / 1e3;
+      k++;
+    }
+  }
+  const seq = [];
+  let tt = pre;
+  for (const q of ml) {
+    const a = tt, b = a + q.cd, e = b + q.vd;
+    tt = e;
+    seq.push(Object.assign({}, q, { a, b: q.kind === "Q" ? e : q.kind === "N" || q.kind === "pau" ? a : b, e }));
+  }
+  const n = fi(tt + post) + 1;
+  const al = P.alpha, al3 = P.alpha3;
+  const sc = (f) => [f[0] * al, f[1] * al, f[2] * al3];
+  const vt = (s) => sc(P.VT[s.v]);
+  const onset2 = (c, V, v, pal) => {
+    const pl = PLACE[c], mn = MANNER[c];
+    if (mn === "glide") return sc(P.gl[c]);
+    if (pl === null) return V.slice();
+    let f2 = V[1];
+    if (pl !== "glot") {
+      const [k, cc] = P.LE[pl !== "vel" ? pl : v === "i" || v === "e" ? "velF" : "velB"];
+      f2 = k * V[1] + cc * al;
+    }
+    let f1 = V[0];
+    if (P.f1drop) {
+      if (["stop", "nas", "tap", "affr"].includes(mn)) f1 = Math.min(V[0], P.f1on * al);
+      else if (mn === "fric") f1 = Math.min(V[0], (P.f1on + 80) * al);
+    }
+    let f3 = V[2];
+    if (pl === "lab") f3 = V[2] - 250 * al3;
+    else if (pl === "vel") f3 = v === "i" || v === "e" ? Math.max(f2 + 400 * al, V[2] - 200 * al3) : Math.min(V[2], f2 + 900 * al);
+    else if (pl === "alv") f3 = 0.5 * V[2] + 0.5 * 2900 * al3;
+    else if (pl === "pal") f3 = Math.max(V[2], 3300 * al3);
+    let O = [f1, f2, f3];
+    if (pal) {
+      const I = sc(P.VT.i);
+      O = [0.5 * O[0] + 0.5 * I[0], 0.5 * O[1] + 0.5 * I[1], 0.5 * O[2] + 0.5 * I[2]];
+    }
+    return O;
+  };
+  const body = (c, V, v, O) => {
+    const mn = MANNER[c];
+    if (mn === "fric" || mn === "affr") return c === "f" ? O : [Math.min(V[0], 300 * al), O[1], O[2]];
+    if (mn === "stop") {
+      const B = O.slice();
+      if (PLACE[c] === "alv") {
+        B[1] = P.alvF2 * al;
+        B[2] = Math.max(O[2], P.alvF3 * al3);
+      }
+      B[0] = Math.min(V[0], 260 * al);
+      return B;
+    }
+    if (mn === "nas") {
+      const B = sc(P.nasT[c]);
+      if (c === "n" && v === "i") B[1] = 2200 * al;
+      return B;
+    }
+    if (mn === "h") return V.slice();
+    if (c === "r" && P.rtrack) return [350 * al, 1500 * al, P.r3];
+    return O;
+  };
+  const kp = [];
+  let cur = sc(P.VT.a), first = true;
+  for (let j = 0; j < seq.length; j++) {
+    const s = seq[j];
+    if (s.kind === "pau") continue;
+    if (s.kind === "Q" || s.kind === "N") {
+      let nx = null;
+      for (let q = j + 1; q < seq.length; q++) if (seq[q].kind === "CV") {
+        nx = seq[q];
+        break;
+      }
+      const adj = nx !== null && seq[j + 1] === nx && Boolean(nx.c);
+      if (s.kind === "N") {
+        let B;
+        if (adj) {
+          const pl = PLACE[nx.c];
+          B = sc(P.nasT[pl === "lab" ? "m" : pl === "alv" || pl === "pal" ? "n" : "N"]);
+          if (pl === "vel") B[1] = onset2(nx.c, vt(nx), nx.v, nx.pal)[1];
+        } else B = sc(P.nasT.N);
+        kp.push([s.a + P.Tvc / 1e3, ...B], [s.e, ...B]);
+      } else if (adj) {
+        const V2 = vt(nx), B = body(nx.c, V2, nx.v, onset2(nx.c, V2, nx.v, nx.pal));
+        kp.push([s.a + P.Tvc / 1e3, ...B], [s.e, ...B]);
+      }
+      continue;
+    }
+    const c = s.c, v = s.v;
+    let V = vt(s);
+    if (P.undershoot && s.e - s.b < P.undershoot / 1e3) {
+      const r = Math.max(0.4, (s.e - s.b) / (P.undershoot / 1e3));
+      V = [cur[0] + (V[0] - cur[0]) * r, cur[1] + (V[1] - cur[1]) * r, cur[2] + (V[2] - cur[2]) * r];
+    }
+    if (c) {
+      const O = onset2(c, V, v, s.pal), B = body(c, V, v, O);
+      if (!first && s.b > s.a) kp.push([s.a, ...B]);
+      kp.push([s.a + Math.min(P.Tvc / 1e3, (s.b - s.a) * 0.5), ...B]);
+      kp.push([Math.max(s.b - 5e-3, s.a), ...B]);
+      kp.push([s.b, ...O]);
+      const Tt = (P.T + (s.pal || MANNER[c] === "glide" ? P.Tpal : 0)) / 1e3;
+      kp.push([Math.min(s.b + Tt, s.e), ...V]);
+    } else {
+      kp.push([s.a + P.Tvv / 2e3, ...V]);
+    }
+    const nxc = j + 1 < seq.length && seq[j + 1].kind === "CV" && seq[j + 1].c ? seq[j + 1].c : "";
+    kp.push([s.e - (nxc ? P.Tvc / 1e3 : P.Tvv / 2e3), ...V]);
+    cur = V.slice();
+    first = false;
+  }
+  let Tr;
+  if (!kp.length) {
+    Tr = [new Array(n).fill(cur[0]), new Array(n).fill(cur[1]), new Array(n).fill(cur[2])];
+  } else {
+    kp.sort((a, b) => a[0] - b[0]);
+    const tfr = new Array(n);
+    for (let i = 0; i < n; i++) tfr[i] = i * FP / 1e3;
+    const xp = kp.map((q) => q[0]);
+    Tr = [0, 1, 2].map((j) => smooth1(interp(tfr, xp, kp.map((q) => q[j + 1])), P.smooth));
+  }
+  const G1 = new Array(n).fill(1);
+  const dl = new Array(n).fill(0);
+  const rawBands = [];
+  for (const s of seq) {
+    const i0 = fi(s.a), ib = fi(s.b), ie = fi(s.e);
+    if (s.kind === "Q") {
+      setslice(dl, i0, ie, -6);
+      continue;
+    }
+    if (s.kind === "N") {
+      setslice(G1, i0, ie, 0.87);
+      setslice(dl, i0, ie, P.ndl);
+      continue;
+    }
+    if (s.kind !== "CV" || ib <= i0) continue;
+    const c = s.c, v = s.v, nc = ib - i0;
+    if (c === "m" || c === "n") {
+      setslice(G1, i0, ib, 0.87);
+      setslice(dl, i0, ib, P.ndl);
+    }
+    const fp_ = ["s", "z", "sh", "j"].includes(c) ? [i0, ib] : c === "ch" || c === "ts" ? [i0 + Math.floor(nc / 2), ib] : null;
+    if (fp_) {
+      const cen = ["s", "z", "ts"].includes(c) ? P.sc : P.shc;
+      rawBands.push([fp_[0], fp_[1], cen, P.fg + cen / 2500]);
+      const [s0, e0] = clampSlice(n, fp_[0], fp_[1]), gm = VOICED_OBS.has(c) ? 0.45 : P.fvg;
+      for (let i = s0; i < e0; i++) G1[i] *= gm;
+    }
+    if (c === "h" || c === "f") {
+      setslice(G1, i0, ib, 0.4);
+      if (v === "i" && c === "h") rawBands.push([i0, ib, 3400, 2]);
+      else if (c === "f") rawBands.push([i0, ib, 1750, 1.08]);
+      else rawBands.push([i0, ib, Math.round(vt(s)[1]), 1.25]);
+    }
+    if (["k", "g", "t", "d", "p", "b", "ch", "ts"].includes(c)) {
+      const ce = i0 + (c === "ch" || c === "ts" ? Math.floor(nc / 2) : Math.max(1, nc - P.asp));
+      if (VOICED_OBS.has(c)) {
+        setslice(G1, i0, ce, 0.8);
+        setslice(dl, i0, ce, P.vdl);
+      } else setslice(dl, i0, ce, -6);
+      const cen = c === "k" || c === "g" ? v === "i" || v === "e" ? 3e3 : 1900 : ["t", "d", "ch", "ts"].includes(c) ? 4500 : 1200;
+      if (!VOICED_OBS.has(c)) rawBands.push([ce, Math.min(ce + 2, ib + 1), cen, P.bg + cen / 2500]);
+      if (c !== "ch" && c !== "ts") setslice(G1, ce, ib, VOICED_OBS.has(c) ? 1 : 0.4);
+    }
+    if (c === "r") setslice(dl, i0, ib, P.rdl);
+  }
+  const nxcls = (nx) => {
+    if (!nx || nx.kind === "pau") return "end";
+    if (nx.kind !== "CV") return nx.kind;
+    return nx.c ? MANNER[nx.c] + (VOICELESS.has(nx.c) ? "-vl" : "") : "V";
+  };
+  let L = new Array(n).fill(P.sil);
+  for (let j = 0; j < seq.length; j++) {
+    const s = seq[j], ia = fi(s.a), ib = fi(s.a + s.cd), ie = fi(s.e);
+    const nx = j + 1 < seq.length ? seq[j + 1] : null;
+    if (s.kind === "pau") continue;
+    if (s.kind === "Q") {
+      setslice(L, ia, ie, P.qlev);
+      continue;
+    }
+    if (s.kind === "N") {
+      setslice(L, ia, ie, P.Nlev);
+    } else {
+      if (P.CL[s.c] && ib > ia) {
+        const [c1, c2] = P.CL[s.c], im = ia + Math.trunc(0.7 * (ib - ia));
+        setslice(L, ia, im, c1);
+        setslice(L, im, ib, c2);
+      }
+      const lv = P.VL[s.v] + (s.dev ? -6 : 0);
+      setslice(L, ib, ie, lv);
+      if (P.HEAD0[s.c] !== void 0) {
+        const k = Math.min(8, ie - ib);
+        setslice(L, ib, ib + k, linspace(lv + P.HEAD0[s.c], lv, k));
+      } else {
+        const k = Math.min(3, ie - ib);
+        if (k > 0) setslice(L, ib, ib + k, linspace(Math.min(ib > 0 ? L[ib - 1] : P.sil, lv - 3), lv, k));
+      }
+    }
+    const cls = nxcls(nx);
+    if (cls === "end") {
+      const k = s.kind === "CV" ? ie - ib : ie - ia, h = Math.trunc(k * P.fend_at);
+      if (k - h > 0) setslice(L, ie - k + h, ie, linspace(L[ie - k + h], P.fend, k - h));
+    } else if (P.TAILT[cls] !== void 0) {
+      const lv = L[ie - 1], k = Math.min(12, ie - ib);
+      setslice(L, ie - k, ie, linspace(lv, lv + P.TAILT[cls] * 1.5, k));
+    }
+  }
+  const dc = linspace(0, 1, n);
+  for (let i = 0; i < n; i++) L[i] -= P.decl * dc[i];
+  L = smooth1(L, 10);
+  let mx = -Infinity;
+  for (let i = 0; i < n; i++) if (L[i] > mx) mx = L[i];
+  const loud = L.map((v) => v - mx);
+  const vo = new Array(n).fill(false);
+  for (const s of seq) {
+    if (s.kind === "pau" || s.kind === "Q") continue;
+    if (s.kind === "N" || !VOICELESS.has(s.c)) setslice(vo, fi(s.a), fi(s.a + s.cd), true);
+    if (!s.dev) setslice(vo, fi(s.a + s.cd), fi(s.e), true);
+  }
+  return {
+    fp_ms: FP,
+    n,
+    F1: Tr[0],
+    F2: Tr[1],
+    F3: Tr[2],
+    G1: smooth1(G1, 10),
+    dl: smooth1(dl, 10),
+    loud,
+    voiced: vo,
+    bands: rawBands.map(([a, b, c, g]) => [a * FP / 1e3, b * FP / 1e3, c, g]),
+    moras: seq.map((s) => ({ t: s.t, kind: s.kind, c: s.c, v: s.v, a: s.a, b: s.b, e: s.e }))
+  };
+}
+var PART = new Set(Array.from("\u30E2\u30CB\u30AC\u30F2\u30C7\u30D8\u30C6"));
+var _cs = new Float64Array(0);
+
 // ../AKINA/v12/AKINA12/engine/spell.mjs
 var dot = (x, y2) => x.reduce((s, v, j) => s + v * y2[j], 0);
 function unit(x) {
@@ -898,10 +1488,10 @@ function bindClosures(route, atlas) {
       continue;
     }
     for (let j = 0; j < 2; j++) {
-      const unit4 = route[i + j];
-      unit4.prior = unit4.e.edge;
-      unit4.schedule = unit4.e.len;
-      unit4.e = best[j];
+      const unit3 = route[i + j];
+      unit3.prior = unit3.e.edge;
+      unit3.schedule = unit3.e.len;
+      unit3.e = best[j];
     }
   }
 }
@@ -1758,48 +2348,35 @@ function decodeFs01Sparkless(buf, options = {}) {
   return out2;
 }
 
-// rulehost.mjs
+// directV.mjs
 var import_strict3 = __toESM(require("node:assert/strict"), 1);
 var import_node_fs = __toESM(require("node:fs"), 1);
 var import_node_path = __toESM(require("node:path"), 1);
 var import_node_os = __toESM(require("node:os"), 1);
-// Ridges: [centre Hz, width Hz, relative amplitude]. Shared air follows each vowel.
+// Whisper voice. The Japanese articulation planner supplies moving centres.
 var voice = {
-  ridges: {
-    a: [[1e3, 155, 1], [1700, 175, 0.68], [3900, 350, 0.43]],
-    i: [[490, 110, 0.58], [3040, 200, 0.46], [3940, 260, 1], [5450, 450, 0.46]],
-    u: [[575, 120, 0.85], [900, 135, 0.34], [1800, 195, 0.69], [3400, 330, 0.32]],
-    e: [[790, 175, 0.8], [2640, 190, 0.78], [3790, 260, 1]],
-    o: [[730, 135, 1], [1120, 145, 0.88], [3100, 260, 0.16]],
-    N: [[390, 140, 0.48], [730, 135, 1], [1650, 190, 0.36], [4200, 280, 0.25]]
-  },
+  // Moving ridges: [bandwidth Hz, relative amplitude].
+  widths: [95, 135, 220],
+  levels: [1, 0.86, 0.48],
+  alpha: 1.15,
+  alpha3: 1.3,
   loudness: { a: 1, i: 0.86, u: 0.72, e: 1, o: 0.82, N: 0.58, cl: 0 },
   air: [[4800, 350, 0.54], [5600, 350, 0.36], [7800, 650, 0.32], [9900, 720, 0.23]],
   airShare: { a: 0.64, i: 0.9, u: 0.54, e: 0.7, o: 0.32, N: 0.26 },
   hiss: { s: 9400, z: 9e3, ts: 9600, sh: 7150, ch: 7100, j: 7e3, f: 5800 },
-  advance: 0.22,
-  release: 8
+  airLevel: 0.68,
+  frictionLevel: 0.23
 };
 var centres = Array.from({ length: 52 }, (_, i) => 950 * Math.expm1(i * Math.log1p(12e3 / 950) / 51));
-var unit3 = (x) => Math.max(0, Math.min(1, x));
-function smooth2(x) {
-  x = unit3(x);
-  return x * x * (3 - 2 * x);
-}
 function shape(peaks, level2) {
   const row = centres.map((f) => peaks.reduce((sum2, [hz, width, height]) => sum2 + height * Math.exp(-0.5 * ((f - hz) / width) ** 2), 0));
   const scale = 0.055 * level2 / (Math.hypot(...row) || 1);
   return row.map((v) => v * scale);
 }
-var silence = centres.map(() => 0);
-function blend(a, b, t) {
-  return a.map((v, i) => v + (b[i] - v) * t);
-}
-function grammar(src2, phones2, profile, params) {
-  const vowels2 = { cl: silence };
-  for (const [v, p] of Object.entries(profile.ridges))
-    vowels2[v] = shape([...p, ...profile.air.map(([f, w, x]) => [f, w, x * profile.airShare[v]])], profile.loudness[v]);
+var articulation = { CDUR: { "": 0, k: 70, g: 50, s: 100, z: 70, sh: 100, j: 70, t: 60, d: 40, ch: 80, ts: 80, n: 50, h: 70, f: 70, m: 50, y: 60, r: 25, w: 55, b: 40, p: 70 }, T: 30, Tvc: 30, Tvv: 40, Tpal: 40, smooth: 25, rate: 1.12, fin: 1.22 };
+function grammar(src2, phones2, profile, params, style = articulation) {
   const curve = [], trace2 = [];
+  const silence = centres.map(() => 0);
   const rest = (n) => {
     for (let i = 0; i < n; i++) curve.push(silence);
   };
@@ -1809,51 +2386,39 @@ function grammar(src2, phones2, profile, params) {
       rest(op.n);
       continue;
     }
-    let prior = silence, closed = false;
-    for (const [i, g] of op.g.entries()) {
-      const [c, v] = phones2[g], next = phones2[op.g[i + 1]]?.[0];
-      const weak = /^[iu]$/.test(v) && /^(k|s|sh|t|ch|ts|h|f|p)$/.test(c) && /^(k|s|sh|t|ch|ts|h|f|p)$/.test(next);
-      const target = vowels2[v].map((x) => x * (weak ? 0.22 : 1));
-      const stop = /^(k|p|t|b|d|g|ch|ts)$/.test(c);
-      const hiss = profile.hiss[c];
-      const from = curve.length;
-      const dur2 = v === "cl" ? 9 : v === "N" ? 9 : hiss ? 14 : c === "r" ? 10 : c ? 12 : 10;
-      const n = Math.max(6, Math.round(dur2 / op.rate));
-      const burst = shape([[c === "k" ? v === "i" ? 3550 : 2350 : c === "p" || c === "b" ? 1300 : 6600, 950, 1], [5100, 1800, 0.52]], /^[bdg]$/.test(c) ? 0.35 : 0.83);
-      const friction = hiss ? shape([[hiss, 1250, 1], [hiss * 0.79, 850, 0.52]], c === "f" ? 0.74 : /^(sh|ch|j)$/.test(c) ? 1.55 : 1.18) : silence;
-      const glide = g.length === 2 && "\u30E3\u30E5\u30E7".includes(g[1]);
-      for (let j = 0; j < n; j++) {
-        const t = (j + 0.5) / n;
-        const reach = smooth2((t - 0.48 + profile.advance) / 0.68);
-        const towards = glide ? blend(vowels2.i, target, smooth2((t - 0.58) / 0.4)) : target;
-        let row;
-        if (v === "cl") row = blend(prior, silence, smooth2(t / 0.35));
-        else if (stop || hiss) {
-          const cutoff = stop ? 0.32 : 0.43;
-          const fire = stop ? closed ? 0.12 : 0.43 : 0.18;
-          const opening = closed ? 0.36 : stop && hiss ? 0.67 : hiss ? 0.62 : 0.49;
-          const lift = smooth2((t - opening) / (0.82 - opening));
-          const air = hiss ? smooth2((t - fire) / 0.14) * (1 - smooth2((t - opening) / 0.18)) : Math.exp(-((t - fire) ** 2) / 9e-3);
-          row = prior.map((p, k) => p * (1 - smooth2(t / cutoff)) + (hiss ? friction : burst)[k] * air + towards[k] * lift);
-        } else if (c === "m" || c === "n" || c === "r") {
-          const contact = c === "r" ? smooth2((t - 0.29) / 0.13) * (1 - smooth2((t - 0.48) / 0.14)) : smooth2(t / 0.28) * (1 - smooth2((t - 0.49) / 0.28));
-          const nasal = c === "m" ? vowels2.N.map((x) => x * 0.7) : vowels2.N;
-          row = blend(blend(prior, towards, reach), c === "r" ? silence : nasal, contact * 0.99);
-        } else if (c === "h") {
-          row = blend(prior, blend(shape(profile.air, 0.67), towards, smooth2((t - 0.4) / 0.48)), smooth2(t / 0.32));
-        } else if (c === "w" || c === "y") {
-          row = blend(blend(prior, c === "w" ? vowels2.o : vowels2.i, smooth2(t / 0.39)), target, smooth2((t - 0.44) / 0.51));
-        } else row = blend(prior, target, smooth2((t - 0.18) / 0.52)).map((x) => x * (1 - 0.32 * Math.sin(Math.PI * t) ** 2));
-        curve.push(row.map((x) => x * op.level));
-      }
-      trace2.push({ r: g, from, n });
-      prior = target;
-      closed = v === "cl";
+    const p = tracksFromKana(op.g.join(""), 0.04, 0.08, { ...style, alpha: profile.alpha, alpha3: profile.alpha3, rate: style.rate * op.rate });
+    if (p.moras.length !== op.g.length) throw Error("Mora mismatch");
+    const origin = curve.length;
+    let last = 0;
+    for (const [i2, m] of p.moras.entries()) {
+      const centre = Math.max(last + 2, Math.round((m.b + m.e) * 50));
+      trace2.push({ r: op.g[i2], from: origin + last, n: centre - last });
+      last = centre;
     }
-    for (let j = 1; j <= profile.release; j++) curve.push(prior.map((x) => op.level * x * (1 - smooth2(j / profile.release))));
+    let i = 0;
+    for (let t = 0; t < p.n; t += 2) {
+      const time = (t + 1) / 200;
+      while (i + 1 < p.moras.length && time > p.moras[i].e) i++;
+      const m = p.moras[i], v = phones2[op.g[i]][1];
+      const air = profile.airShare[v] || 0;
+      const oral = shape([
+        [p.F1[t], profile.widths[0], profile.levels[0] * p.G1[t]],
+        [p.F2[t], profile.widths[1], profile.levels[1]],
+        [p.F3[t], profile.widths[2], profile.levels[2]],
+        ...profile.air.map(([f, w, x]) => [f, w, x * air * profile.airLevel])
+      ], (profile.loudness[v] || 0) * 10 ** (p.loud[t] / 20));
+      for (const [a, b, hz, gain2] of p.bands) {
+        const distance = Math.max(a - time, time - b, 0);
+        if (distance > 0.015) continue;
+        const centre = profile.hiss[m.c] || hz;
+        const hiss = shape([[centre, 1e3, 1], [hz, 730, 0.78]], gain2 * profile.frictionLevel * Math.exp(-((distance / 8e-3) ** 2)));
+        for (let k = 0; k < oral.length; k++) oral[k] = oral[k] * (p.voiced[t] ? 0.88 : 0.19) + hiss[k];
+      }
+      curve.push(oral.map((x) => x * op.level));
+    }
   }
   rest(5);
-  return { koe: emit(curve, centres, params), trace: trace2 };
+  return { koe: emit(curve, centres, { ...params, focus: 0.45 }), trace: trace2 };
 }
 var base = process.env.AKINA_ATLAS || import_node_path.default.join(import_node_os.default.homedir(), ".config", "akina", "voice");
 var local = !!process.env.AKINA_ATLAS || import_node_fs.default.existsSync(base + ".json") || import_node_fs.default.existsSync(base + ".env");
