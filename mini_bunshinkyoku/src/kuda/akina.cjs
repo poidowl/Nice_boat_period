@@ -2458,9 +2458,23 @@ function grammar(src2, phones2, profile, params, style = articulation) {
       for (const [a, b, hz, gain2] of p.bands) {
         const distance = Math.max(a - time, time - b, 0);
         if (distance > 0.015) continue;
+        // Keep short releases intact. Sustained frication follows the
+        // constriction and opens into the next vowel as the constriction releases.
+        const sustained = b-a >= .045;
+        const u = Math.max(0, Math.min(1, (time-a)/Math.max(.005,b-a)));
+        const turn = sustained ? Math.sin(Math.PI*u)**2 : 0;
+        const release = Math.tanh((u-.5)*(b-a)/.011);
+        const edge = Math.exp(-((distance / .008) ** 2));
         const centre = profile.hiss[m.c] || hz;
-        const hiss = shape([[centre, 1e3, 1], [hz, 730, 0.78]], gain2 * profile.frictionLevel * Math.exp(-((distance / 8e-3) ** 2)));
-        for (let k = 0; k < oral.length; k++) oral[k] = oral[k] * (p.voiced[t] ? 0.88 : 0.19) + hiss[k];
+        const aim = Math.max(-1, Math.min(1, (p.F2[t]-1600)/1200));
+        // The upper ridge keeps the consonant identity. Move a lower
+        // resonance through the constriction towards the vowel tract.
+        const lower = Math.min(centre*.76, 3400+p.F2[t]*.68);
+        const hiss = shape([[centre, 1000, 1], [hz, 730, .78],
+          [lower + 1250*release + 350*aim, 680, turn]],
+          gain2 * profile.frictionLevel * edge);
+        const carry = (p.voiced[t] ? .88 : .19) + .08*turn;
+        for (let k = 0; k < oral.length; k++) oral[k] = oral[k]*carry + hiss[k];
       }
       curve.push(oral.map((x) => x * op.level));
     }
