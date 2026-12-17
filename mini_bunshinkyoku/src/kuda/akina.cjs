@@ -2457,15 +2457,86 @@ var voice = {
   frictionLevel: 0.10
 };
 var centres = Array.from({ length: 52 }, (_, i) => 950 * Math.expm1(i * Math.log1p(12e3 / 950) / 51));
-function shape(peaks, level2, bridge = 0) {
-  const row = centres.map((f) => {
-    let s = bridge > 0 ? bridge / (1 + Math.pow((f - 1450) / 680, 2)) : 0;
-    for (const [hz, width, height] of peaks) {
-      const x = (f - hz) / width;
-      const x2 = x * x;
-      s += height * (0.65 * Math.exp(-0.5 * x2) + 0.35 / (1 + 0.80 * x2));
+const hzToErbD = (hz) => 21.4 * Math.log10(1 + 0.00437 * Math.max(0, hz));
+const clampD = (x, lo, hi) => (x < lo ? lo : x > hi ? hi : x);
+const softMaxD = (a, b, k = 55) => 0.5 * (a + b + Math.sqrt((a - b) * (a - b) + k * k));
+
+function shape(peaks, level2) {
+  const row = centres.map((f) => peaks.reduce((sum2, [hz, width, height]) => {
+    const x = (f - hz) / width;
+    return sum2 + height * Math.exp(-0.5 * x * x);
+  }, 0));
+  const scale = 0.055 * level2 / (Math.hypot(...row) || 1);
+  return row.map((v) => v * scale);
+}
+
+// Demon-resolver ERB pole-zero vocal tract + continuous glottal slope (-8.2 dB/oct) + Sundberg F0-F1 tracking + living wisp micro-motion
+function shapeDemonVoiced(f0, F1in, F2in, F3in, G1scale, level2, tSec, isNasal, airPeaks) {
+  const wA = 0.6 * Math.sin(6.2831853 * 1.25 * tSec + 0.7) + 0.4 * Math.sin(6.2831853 * 2.6 * tSec + 2.1);
+  const wB = 0.6 * Math.sin(6.2831853 * 1.65 * tSec + 1.4) + 0.4 * Math.sin(6.2831853 * 3.5 * tSec + 3.9);
+  const wC = 0.6 * Math.sin(6.2831853 * 2.15 * tSec + 2.8) + 0.4 * Math.sin(6.2831853 * 4.4 * tSec + 0.5);
+  const wispLift = clampD(0.5 + 0.25 * wA, 0, 1);
+
+  let effF1 = clampD(F1in + 7 * wA, 220, 1050);
+  let effF2 = clampD(F2in + 26 * wB, 720, 3150);
+  let effF3 = clampD(F3in + 40 * wC, 2100, 3950);
+  const effF4 = clampD(4050 + 50 * wA - 35 * wC, 3650, 4750);
+
+  let g1Boost = 0;
+  if (f0 > 250) {
+    const f1Floor = 1.07 * f0 + 24;
+    if (f1Floor > effF1 * 0.82) {
+      effF1 = softMaxD(effF1, f1Floor, 55);
+      effF2 = softMaxD(effF2, effF1 + 330, 75);
+      g1Boost = Math.min(3.5, 2.8 * Math.log2(Math.max(1, effF1 / Math.max(180, F1in))));
     }
-    return s;
+  }
+
+  const e1 = hzToErbD(clampD(effF1, 175, 1450));
+  const e2 = hzToErbD(clampD(effF2, 520, 3350));
+  const e3 = hzToErbD(clampD(Math.max(effF2 + 280, effF3), 1650, 4150));
+  const e4 = hzToErbD(clampD(Math.max(effF3 + 380, effF4), 2900, 4850));
+
+  const bw1 = 1.28 * (1 + 0.05 * wA);
+  const bw2 = 1.32 * (1 + 0.06 * wB);
+  const bw3 = 1.58 * (1 + 0.06 * wC);
+  const G1 = (13.2 + g1Boost) * clampD(G1scale, 0.35, 1.35);
+  const G2 = isNasal ? 4.5 : 15.2;
+  const G3 = isNasal ? 3.5 : 8.8 + 1.2 * wispLift;
+
+  const row = centres.map((f) => {
+    if (f < 80) return 0;
+    const r = f / Math.max(80, f0);
+    const erbH = hzToErbD(f);
+    const oct = Math.log2(Math.max(1, r));
+    const h1Warm = 3.8 * Math.exp(-0.5 * Math.pow((r - 1.0) / 0.32, 2));
+    const subF1 = effF1 > 460 && f < effF1 * 0.72
+      ? -clampD((effF1 - 460) * 0.011, 0, 3.8) * (1 - f / (effF1 * 0.72))
+      : 0;
+    const hiCut = -6.0 * clampD((f - 3000) / 1500, 0, 1) - 18.0 * clampD((f - 4400) / 1600, 0, 1);
+    const glottalDb = -10.5 - 6.4 * oct + h1Warm + subF1 + hiCut;
+
+    const p1 = G1 * Math.exp(-0.5 * Math.pow((erbH - e1) / bw1, 2));
+    const p2 = G2 * Math.exp(-0.5 * Math.pow((erbH - e2) / bw2, 2)) * clampD((4900 - f) / 1500, 0.25, 1);
+    const p3 = G3 * Math.exp(-0.5 * Math.pow((erbH - e3) / bw3, 2)) * clampD((5400 - f) / 1500, 0.12, 1);
+    const p4 = 4.0 * Math.exp(-0.5 * Math.pow((erbH - e4) / 1.9, 2)) * clampD((5800 - f) / 1600, 0.06, 1);
+
+    const mid12 = 0.5 * (e1 + e2), sep12 = Math.max(0.5, e2 - e1);
+    const v12 = -clampD((sep12 - 2.4) * 1.35, 0, 5.2) * Math.exp(-0.5 * Math.pow((erbH - mid12) / Math.max(1.1, 0.34 * sep12), 2));
+    const mid23 = 0.5 * (e2 + e3), sep23 = Math.max(0.5, e3 - e2);
+    const v23 = -clampD((sep23 - 2.2) * 1.25, 0, 4.8) * Math.exp(-0.5 * Math.pow((erbH - mid23) / Math.max(1.1, 0.34 * sep23), 2));
+
+    const nasalTerm = isNasal
+      ? 6.5 * Math.exp(-0.5 * Math.pow((erbH - hzToErbD(270)) / 1.45, 2)) - 12.0 * Math.exp(-0.5 * Math.pow((erbH - hzToErbD(1280)) / 2.5, 2))
+      : 0;
+
+    let lin = Math.pow(10, (glottalDb + p1 + p2 + p3 + p4 + v12 + v23 + nasalTerm) / 20);
+    // Same-mouth coupled silky high-band breath contour (>2.5 kHz)
+    for (const [ahz, aw, ah] of airPeaks) {
+      const ax = (f - ahz) / aw;
+      lin += ah * Math.exp(-0.5 * ax * ax) * 0.55;
+    }
+    return lin;
   });
   const scale = 0.055 * level2 / (Math.hypot(...row) || 1);
   return row.map((v) => v * scale);
@@ -2510,14 +2581,16 @@ function grammar(src2, phones2, profile, params, style = articulation) {
       const share = voicedHere ? profile.periodicShare*(.40+.20*voiced(t-2)+.20*voiced(t+2)+.10*voiced(t-4)+.10*voiced(t+4)) : 0;
       phonation[curve.length] = {hz,share,clear: time >= m.b && !p.bands.some(([a,b])=> time>=a-.015 && time<=b+.015)};
       const air = (profile.airShare[v] || 0)*(1-.30*share);
-      const h1Body = voicedHere ? [[hz, 82, 1.16 * share], [4100, 580, 0.036 * share], [6000, 900, 0.009 * share]] : [];
-      const oral = shape([
-        ...h1Body,
-        [p.F1[t], profile.widths[0] * 1.12, profile.levels[0] * p.G1[t] * 0.90],
-        [p.F2[t], profile.widths[1] * 1.16, profile.levels[1] * 1.04],
-        [p.F3[t], profile.widths[2] * 1.10, profile.levels[2] * 0.40],
-        ...profile.air.map(([f, w, x]) => [f, w, x * air * profile.airLevel])
-      ], (profile.loudness[v] || 0) * 10 ** (p.loud[t] / 20), voicedHere ? 0.08 * share : 0);
+      const airPeaks = profile.air.map(([f, w, x]) => [f, w, x * air * profile.airLevel]);
+      const lvl = (profile.loudness[v] || 0) * 10 ** (p.loud[t] / 20);
+      const oral = voicedHere
+        ? shapeDemonVoiced(hz, p.F1[t], p.F2[t], p.F3[t], p.G1[t], lvl, time, v === "N", airPeaks)
+        : shape([
+            [p.F1[t], profile.widths[0] * 1.12, profile.levels[0] * p.G1[t] * 0.90],
+            [p.F2[t], profile.widths[1] * 1.16, profile.levels[1] * 1.04],
+            [p.F3[t], profile.widths[2] * 1.10, profile.levels[2] * 0.40],
+            ...airPeaks
+          ], lvl);
       for (const [a, b, hz, gain2] of p.bands) {
         const distance = Math.max(a - time, time - b, 0);
         if (distance > 0.015) continue;
