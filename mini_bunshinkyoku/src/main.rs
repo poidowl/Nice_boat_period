@@ -2452,6 +2452,13 @@ fn synth_utterance(
         Vec::new()
     };
 
+    if state == AirState::Live && mini_bunshinkyoku::roles::role_of(speaker) == Role::Mc
+        && !spoke_night_english && !used_pre_rendered_wav && timed.beep_ranges.is_empty()
+        && !work_dir.join("mc_ears.off").exists()
+    {
+        voice_track.ears = mini_bunshinkyoku::ear_board::prepare(
+            work_dir, spoken_kana, &timed.mora_starts_ms, total_ms, sr);
+    }
     Ok(Utterance {
         voice_track,
         air_id,
@@ -3734,6 +3741,9 @@ fn main() {
                                     }
                                     if night_sleep_now {
                                         apply_night_sleep_audio_cushion(&mut utt.samples, SAMPLE_RATE);
+                                    }
+                                    if let Some(board) = &utt.voice_track.ears {
+                                        board.listen(&utt.samples);
                                     }
                                     utt.script_id = meta.script_id.clone();
                                     if meta.manzai_seq > 0 {

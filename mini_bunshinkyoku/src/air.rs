@@ -92,6 +92,7 @@ pub struct FlashFrame {
 /// Labels are generated with the actual PCM, before the line is queued.
 #[derive(Default)]
 pub struct VoiceTrack {
+    pub ears: Option<Arc<crate::ear_board::Board>>,
     pub join_loss: Option<(u16,u16)>,
     pub body: &'static str,
     pub mask: &'static str,
@@ -700,12 +701,15 @@ impl AirEngine {
             let mut pcm_chunk = vec![0i16; SAMPLES_PER_FRAME];
             let mut frame_idx = 0u64;
             let mut stage_world = StageWorld::new();
+            let mut ear_hold: Option<(Arc<crate::ear_board::Board>,u64)> = None;
             stage_world.enable_rust_nukumi();
             let start_clock = Instant::now();
 
             loop {
                 let mut voice_now = "";
                 let mut join_loss = None;
+                let mut ear_now = None;
+                let mut playing = false;
                 let mut lip_now: Option<(Arc<Vec<MouthSpan>>, u32)> = None;
                 let mut panda_now: Option<crate::panda::LangMotif> = None;
                 let mut en_now: Option<Arc<SubtitleOverlay>> = None;
@@ -819,6 +823,12 @@ impl AirEngine {
                                     filled = wait_n;
                                 }
                                 let fc = active.sample_cursor;
+                                playing = true;
+                                if active.pre_wait_samples == 0 && active.utt.state == AirState::Live {
+                                    if let Some(board) = &active.utt.voice_track.ears {
+                                        ear_now = Some((Arc::clone(board), fc));
+                                    }
+                                }
                                 if filled < SAMPLES_PER_FRAME && active.sample_cursor < active.utt.samples.len() {
                                     let room = SAMPLES_PER_FRAME - filled;
                                     let end = (active.sample_cursor + room).min(active.utt.samples.len());
@@ -952,6 +962,15 @@ impl AirEngine {
                     crate::interview_status::draw(&mut frame_buf);
                 }
                 crate::m1_meter::draw(&mut frame_buf, frame_idx);
+                if playing || state != AirState::Live { ear_hold = None; }
+                if state == AirState::Live {
+                    if let Some((board, cursor)) = ear_now {
+                        board.draw(&mut frame_buf, (cursor as u64 * 1000 / SAMPLE_RATE as u64) as u32);
+                        ear_hold = Some((board,frame_idx + FPS as u64 * 2));
+                    } else if let Some((board, until)) = &ear_hold {
+                        if frame_idx <= *until { board.draw(&mut frame_buf, u32::MAX); }
+                    }
+                }
                 if frame_idx % 8 == 0 {
                     if let Ok(mut st) = shared_bg.lock() {
                         st.last_motion_pct = stage_world.last_motion_pct;

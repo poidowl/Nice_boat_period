@@ -1,0 +1,379 @@
+//! MC-only comparison. Each queued utterance owns its own replies. Never wait in the mixer.
+use crate::{fuse, nukumi_outfit::draw_ui_text_cjk};
+use std::{
+    path::{Path, PathBuf},
+    sync::{
+        mpsc::{sync_channel, SyncSender},
+        Arc, OnceLock,
+    },
+};
+
+#[cfg(target_os = "macos")]
+mod native {
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+        process::{Command, Stdio},
+        thread,
+        time::{Duration, Instant, SystemTime},
+    };
+    include!("ear_helpers.rs");
+
+    pub fn hear(dir: &Path, lane: usize, audio: &[u8]) -> Option<String> {
+        fs::create_dir_all(dir).ok()?;
+        let helper = if lane == 2 {
+            ensure_macos_sfspeech_helper(dir)?
+        } else {
+            ensure_macos_speech_transcriber_helper(dir)?
+        };
+        let wav = dir.join(format!("mc-{}.wav", std::process::id()));
+        fs::write(&wav, audio).ok()?;
+        let mut cmd = Command::new(helper);
+        cmd.arg(&wav);
+        if lane == 2 {
+            cmd.args(["unused", "--local"]);
+        } else {
+            cmd.args([
+                if lane == 0 { "--speech" } else { "--dictation" },
+                "--installed-only",
+            ]);
+        }
+        let out = run_command_with_timeout(cmd, Duration::from_secs(5));
+        let _ = fs::remove_file(wav);
+        let out = out?;
+        let status = [
+            "speech_transcriber:ok",
+            "dictation_transcriber:ok",
+            "on_device_ok",
+        ][lane];
+        let text = out.lines().find_map(|line| {
+            let mut fields = line.split('\t');
+            if fields.next()? == "STATUS" && fields.next()? == status {
+                fields.next()
+            } else {
+                None
+            }
+        })?;
+        if !safe(text) {
+            return None;
+        }
+        Some(crate::kanji_kana::to_spoken_hiragana_tts(text))
+    }
+    use super::safe;
+}
+
+fn safe(text: &str) -> bool {
+    !text.trim().is_empty() && matches!(fuse::check_text(text, true), fuse::Verdict::Allow)
+}
+
+fn kana(text: &str) -> Vec<char> {
+    text.chars()
+        .filter_map(|c| match c {
+            'ァ'..='ヶ' => char::from_u32(c as u32 - 0x60),
+            'ぁ'..='ゖ' | 'ー' => Some(c),
+            _ => None,
+        })
+        .collect()
+}
+
+// One gap before every reference letter, plus a final gap. Backtrace with
+// unit edit costs. An omitted letter never shifts the rest of the ASR row.
+#[derive(Default, Clone)]
+struct Cell {
+    extra: Vec<char>,
+    hit: Option<char>,
+}
+fn align(a: &[char], b: &[char]) -> Vec<Cell> {
+    let (mut i, mut j) = (a.len(), b.len());
+    let mut d = vec![vec![0usize; j + 1]; i + 1];
+    for x in 0..=i {
+        for y in 0..=j {
+            d[x][y] = if x == 0 || y == 0 {
+                x + y
+            } else {
+                (d[x - 1][y - 1] + usize::from(a[x - 1] != b[y - 1]))
+                    .min(1 + d[x - 1][y].min(d[x][y - 1]))
+            };
+        }
+    }
+    let mut cells = vec![Cell::default(); i + 1];
+    while i + j > 0 {
+        if i > 0 && j > 0 && d[i][j] == d[i - 1][j - 1] + usize::from(a[i - 1] != b[j - 1]) {
+            i -= 1;
+            j -= 1;
+            cells[i].hit = Some(b[j]);
+        } else if i > 0 && d[i][j] == d[i - 1][j] + 1 {
+            i -= 1;
+        } else {
+            j -= 1;
+            cells[i].extra.push(b[j]);
+        }
+    }
+    for cell in &mut cells {
+        cell.extra.reverse();
+    }
+    cells
+}
+
+pub struct Board {
+    text: Vec<char>,
+    times: Vec<u32>,
+    dir: PathBuf,
+    rate: u32,
+    rows: [OnceLock<Option<Vec<Cell>>>; 3],
+}
+pub fn prepare(
+    work: &Path,
+    text: &str,
+    starts: &[u32],
+    duration: u32,
+    rate: u32,
+) -> Option<Arc<Board>> {
+    if !safe(text) || duration == 0 {
+        return None;
+    }
+    let text = kana(text);
+    if text.is_empty() || text.len() > 512 {
+        return None;
+    }
+    let mut mora = Vec::new();
+    for (idx, &ch) in text.iter().enumerate() {
+        if idx == 0 || !"ぁぃぅぇぉゃゅょゎ".contains(ch) {
+            mora.push(idx);
+        }
+    }
+    let mut times = Vec::new();
+    for (i, &pos) in mora.iter().enumerate() {
+        let at = |n: usize| {
+            if n == mora.len() {
+                duration
+            } else {
+                if starts.is_empty() {
+                    (n as u64 * duration as u64 / mora.len() as u64) as u32
+                } else {
+                    starts[n * starts.len() / mora.len()].min(duration)
+                }
+            }
+        };
+        let t = at(i);
+        let len = mora.get(i + 1).copied().unwrap_or(text.len()) - pos;
+        for k in 0..len {
+            times.push(t + at(i + 1).saturating_sub(t) * k as u32 / len as u32);
+        }
+    }
+    Some(Arc::new(Board {
+        text,
+        times,
+        dir: work.join("mc_ears"),
+        rate,
+        rows: Default::default(),
+    }))
+}
+
+type Job = (Arc<Board>, Arc<Vec<u8>>);
+fn worker(lane: usize) -> SyncSender<Job> {
+    let (tx, rx) = sync_channel::<Job>(1);
+    let _ = std::thread::Builder::new()
+        .name(format!("mc-ear-{lane}"))
+        .spawn(move || {
+            while let Ok((board, pcm)) = rx.recv() {
+                if Arc::strong_count(&board) == 1 {
+                    continue;
+                }
+                let dir = board.dir.join(lane.to_string());
+                #[cfg(target_os = "macos")]
+                let answer = native::hear(&dir, lane, &pcm);
+                #[cfg(not(target_os = "macos"))]
+                let answer: Option<String> = {
+                    let _ = (dir, pcm);
+                    None
+                };
+                let result = answer
+                    .filter(|s| safe(s))
+                    .map(|s| kana(&s))
+                    .filter(|s| !s.is_empty() && s.len() <= 512)
+                    .map(|s| align(&board.text, &s));
+                let _ = board.rows[lane].set(result);
+            }
+        });
+    tx
+}
+
+impl Board {
+    pub fn listen(self: &Arc<Self>, samples: &[i16]) {
+        static WORKERS: OnceLock<[SyncSender<Job>; 3]> = OnceLock::new();
+        let wav = Arc::new(crate::audio::encode_wav_mono16(self.rate, samples));
+        for (i, tx) in WORKERS
+            .get_or_init(|| std::array::from_fn(worker))
+            .iter()
+            .enumerate()
+        {
+            if tx.try_send((self.clone(), wav.clone())).is_err() {
+                let _ = self.rows[i].set(None);
+            }
+        }
+    }
+
+    fn columns(&self, ms: u32) -> Vec<[Option<char>; 4]> {
+        let mut cols = Vec::new();
+        let rows = self
+            .rows
+            .each_ref()
+            .map(|r| r.get().and_then(Option::as_ref));
+        let n = self.times.partition_point(|t| *t <= ms);
+        for i in 0..=n {
+            if i == n && n != self.text.len() {
+                break;
+            }
+            let cells = rows.map(|r| r.map(|v| &v[i]));
+            let extra = cells
+                .iter()
+                .flatten()
+                .map(|c| c.extra.len())
+                .max()
+                .unwrap_or(0);
+            for j in 0..extra {
+                let [x, y, z] = cells.map(|c| c.and_then(|c| c.extra.get(j).copied()));
+                cols.push([None, x, y, z]);
+            }
+            if i < n {
+                let [x, y, z] = cells.map(|c| c.and_then(|c| c.hit));
+                cols.push([Some(self.text[i]), x, y, z]);
+            }
+        }
+        cols
+    }
+
+    pub fn draw(&self, frame: &mut [u8], ms: u32) {
+        let cols = self.columns(ms);
+        let window = &cols[cols.len().saturating_sub(14)..];
+        for row in 0..4 {
+            let y = 145 + row * 76;
+            let accent = [
+                [255, 210, 95],
+                [100, 241, 217],
+                [141, 199, 255],
+                [233, 167, 255],
+            ][row];
+            rect(frame, 20, y, 820, 72, [14, 22, 42]);
+            rect(frame, 20, y, 5, 72, accent);
+            let label = ["ぬくみ", "ASR 1", "ASR 2", "ASR 3"][row];
+            let sub = ["よみ", "Speech", "Dictation", "SFS"][row];
+            draw_ui_text_cjk(frame, 1280, 720, 34, y as i32 + 9, label, accent, None);
+            draw_ui_text_cjk(
+                frame,
+                1280,
+                720,
+                34,
+                y as i32 + 37,
+                sub,
+                [197, 209, 229],
+                None,
+            );
+            if row > 0 {
+                let status = match self.rows[row - 1].get() {
+                    None => "認識中",
+                    Some(None) => "結果なし",
+                    Some(Some(_)) => "",
+                };
+                if !status.is_empty() {
+                    draw_ui_text_cjk(
+                        frame,
+                        1280,
+                        720,
+                        162,
+                        y as i32 + 24,
+                        status,
+                        [168, 185, 209],
+                        None,
+                    );
+                    continue;
+                }
+            }
+            for (k, col) in window.iter().enumerate() {
+                let x = 158 + k * 48;
+                let active = k + 1 == window.len();
+                if active {
+                    rect(frame, x, y + 6, 48, 60, [43, 57, 83]);
+                }
+                let color = if row > 0 && col[row] != col[0] {
+                    [255, 143, 116]
+                } else {
+                    accent
+                };
+                if let Some(ch) = col[row] {
+                    let mut tile = [0; 24 * 24 * 3];
+                    draw_ui_text_cjk(&mut tile, 24, 24, 0, 0, &ch.to_string(), color, None);
+                    for (p, rgb) in tile.chunks_exact(3).enumerate() {
+                        if rgb != [0, 0, 0] {
+                            rect(
+                                frame,
+                                x + (p % 24) * 2,
+                                y + 12 + (p / 24) * 2,
+                                2,
+                                2,
+                                [rgb[0], rgb[1], rgb[2]],
+                            );
+                        }
+                    }
+                }
+                if active || col[row].is_none() {
+                    rect(frame, x + 5, y + 62, 38, 3, color);
+                }
+            }
+        }
+    }
+}
+fn rect(f: &mut [u8], x: usize, y: usize, w: usize, h: usize, c: [u8; 3]) {
+    for line in y..y + h {
+        let offset = (line * 1280 + x) * 3;
+        for p in f[offset..offset + w * 3].chunks_exact_mut(3) {
+            p.copy_from_slice(&c);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn small_kana_and_late_results() {
+        let b = prepare(Path::new("."), "きょう", &[40, 200], 380, 24000).unwrap();
+        assert_eq!(b.times, [40, 120, 200]);
+        let next = prepare(Path::new("."), "つぎ", &[], 300, 24000).unwrap();
+        b.rows[0]
+            .set(Some(align(&b.text, &kana("きょお"))))
+            .ok()
+            .unwrap();
+        assert_eq!(
+            next.columns(150),
+            vec![
+                [Some('つ'), None, None, None],
+                [Some('ぎ'), None, None, None]
+            ]
+        );
+        assert!(prepare(Path::new("."), "", &[], 300, 24000).is_none());
+    }
+    #[test]
+    fn holes_extra_and_clock() {
+        let board = prepare(Path::new("."), "ぬくみ", &[100, 220, 360], 500, 24000).unwrap();
+        assert!(board.columns(99).is_empty());
+        assert_eq!(board.columns(220).len(), 2);
+        for (i, s) in ["ぬみ", "ぬっくみ", "ぬぐみ"].iter().enumerate() {
+            board.rows[i]
+                .set(Some(align(&board.text, &kana(s))))
+                .ok()
+                .unwrap();
+        }
+        let c = board.columns(360);
+        assert_eq!(c[1], [None, None, Some('っ'), None]);
+        assert_eq!(c[2], [Some('く'), None, Some('く'), Some('ぐ')]);
+        assert_eq!(c[3], [Some('み'); 4]);
+        let mut frame = vec![0; 1280 * 720 * 3];
+        board.draw(&mut frame, 360);
+        assert!(frame.iter().any(|v| *v > 0));
+        if let Ok(path) = std::env::var("EAR_PREVIEW") {
+            std::fs::write(path, frame).unwrap();
+        }
+    }
+}

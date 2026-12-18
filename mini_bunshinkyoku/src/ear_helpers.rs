@@ -1,0 +1,431 @@
+// Shared by the live caption workers and mimi_kansa.
+const SPEECH_TRANSCRIBER_SWIFT_SRC: &str = r#"import Foundation
+import Speech
+import AVFoundation
+
+func sanitizeField(_ s: String) -> String {
+    return s
+        .replacingOccurrences(of: "\t", with: " ")
+        .replacingOccurrences(of: "\r", with: " ")
+        .replacingOccurrences(of: "\n", with: " ")
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+}
+
+@main
+struct MimiSpeechTranscriberMain {
+    static func main() async {
+        guard CommandLine.arguments.count >= 2 else {
+            print("STATUS\tspeech_transcriber:bad_args\t\t")
+            return
+        }
+        let wavURL = URL(fileURLWithPath: CommandLine.arguments[1])
+        let ja = Locale(identifier: "ja-JP")
+
+        do {
+            if !CommandLine.arguments.contains("--dictation"), SpeechTranscriber.isAvailable,
+               let locale = await SpeechTranscriber.supportedLocale(equivalentTo: ja) {
+                let t = SpeechTranscriber(
+                    locale: locale,
+                    transcriptionOptions: [],
+                    reportingOptions: [],
+                    attributeOptions: []
+                )
+                if let req = try await AssetInventory.assetInstallationRequest(supporting: [t]) {
+                    if CommandLine.arguments.contains("--installed-only") { return }
+                    try await req.downloadAndInstall()
+                }
+                let analyzer = SpeechAnalyzer(modules: [t])
+                let collector = Task<String, Error> {
+                    var out = ""
+                    for try await res in t.results where res.isFinal {
+                        out += String(res.text.characters)
+                    }
+                    return out
+                }
+                let file = try AVAudioFile(forReading: wavURL)
+                if let last = try await analyzer.analyzeSequence(from: file) {
+                    try await analyzer.finalizeAndFinish(through: last)
+                } else {
+                    await analyzer.cancelAndFinishNow()
+                }
+                let text = sanitizeField(try await collector.value)
+                if !text.isEmpty {
+                    print("STATUS\tspeech_transcriber:ok\t\(text)\t")
+                    return
+                }
+                print("STATUS\tspeech_transcriber:empty\t\t")
+                return
+            }
+
+            if !CommandLine.arguments.contains("--speech"), let locale = await DictationTranscriber.supportedLocale(equivalentTo: ja) {
+                let d = DictationTranscriber(locale: locale, preset: .shortDictation)
+                if let req = try await AssetInventory.assetInstallationRequest(supporting: [d]) {
+                    if CommandLine.arguments.contains("--installed-only") { return }
+                    try await req.downloadAndInstall()
+                }
+                let analyzer = SpeechAnalyzer(modules: [d])
+                let collector = Task<String, Error> {
+                    var out = ""
+                    for try await res in d.results where res.isFinal {
+                        out += String(res.text.characters)
+                    }
+                    return out
+                }
+                let file = try AVAudioFile(forReading: wavURL)
+                if let last = try await analyzer.analyzeSequence(from: file) {
+                    try await analyzer.finalizeAndFinish(through: last)
+                } else {
+                    await analyzer.cancelAndFinishNow()
+                }
+                let text = sanitizeField(try await collector.value)
+                if !text.isEmpty {
+                    print("STATUS\tdictation_transcriber:ok\t\(text)\t")
+                    return
+                }
+                print("STATUS\tdictation_transcriber:empty\t\t")
+                return
+            }
+
+            print("STATUS\tspeech_transcriber:unsupported\t\t")
+        } catch {
+            let errTag = sanitizeField(String(describing: error))
+            print("STATUS\tspeech_transcriber:err\t\(errTag)\t")
+        }
+    }
+}
+"#;
+
+const SFSPEECH_INFO_PLIST: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key>
+  <string>jp.poidowl.nukumi.mimi-kansa</string>
+  <key>CFBundleName</key>
+  <string>mimi_kansa</string>
+  <key>CFBundleVersion</key>
+  <string>1.0</string>
+  <key>NSSpeechRecognitionUsageDescription</key>
+  <string>文心局オンエア音声の読み上げ不備をオンデバイス監査するために使用します。</string>
+</dict>
+</plist>
+"#;
+
+const SFSPEECH_OBJC_SRC: &str = r#"#import <Foundation/Foundation.h>
+#import <Speech/Speech.h>
+#import <CoreFoundation/CoreFoundation.h>
+#include <stdio.h>
+#include <string.h>
+
+static NSString *sanitizeTab(NSString *s) {
+    if (!s) return @"";
+    NSString *a = [s stringByReplacingOccurrencesOfString:@"\t" withString:@" "];
+    a = [a stringByReplacingOccurrencesOfString:@"\r" withString:@" "];
+    return [a stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
+}
+
+static BOOL hasKanji(NSString *s) {
+    for (NSUInteger i = 0; i < s.length; i++) {
+        unichar c = [s characterAtIndex:i];
+        if ((c >= 0x4E00 && c <= 0x9FFF) || (c >= 0x3400 && c <= 0x4DBF) || c == 0x3005) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+static NSString *kataToHira(NSString *s) {
+    NSMutableString *out = [NSMutableString stringWithCapacity:s.length];
+    for (NSUInteger i = 0; i < s.length; i++) {
+        unichar c = [s characterAtIndex:i];
+        if (c >= 0x30A1 && c <= 0x30F6) {
+            unichar h = c - 0x60;
+            [out appendString:[NSString stringWithCharacters:&h length:1]];
+        } else if (c >= 0xFF10 && c <= 0xFF19) {
+            unichar d = c - 0xFF10 + '0';
+            [out appendString:[NSString stringWithCharacters:&d length:1]];
+        } else if (c != ' ' && c != 0x3000) {
+            [out appendString:[NSString stringWithCharacters:&c length:1]];
+        }
+    }
+    return out;
+}
+
+static NSString *toHiragana(NSString *s) {
+    if (!s || s.length == 0) return @"";
+    CFLocaleRef loc = CFLocaleCreate(kCFAllocatorDefault, CFSTR("ja"));
+    CFStringTokenizerRef tok = CFStringTokenizerCreate(
+        kCFAllocatorDefault,
+        (__bridge CFStringRef)s,
+        CFRangeMake(0, (CFIndex)s.length),
+        kCFStringTokenizerUnitWordBoundary,
+        loc
+    );
+    NSMutableString *acc = [NSMutableString string];
+    NSUInteger cursor = 0;
+    while (CFStringTokenizerAdvanceToNextToken(tok) != kCFStringTokenizerTokenNone) {
+        CFRange r = CFStringTokenizerGetCurrentTokenRange(tok);
+        if (r.location > (CFIndex)cursor) {
+            [acc appendString:[s substringWithRange:NSMakeRange(cursor, (NSUInteger)r.location - cursor)]];
+        }
+        NSString *sub = [s substringWithRange:NSMakeRange((NSUInteger)r.location, (NSUInteger)r.length)];
+        if (hasKanji(sub)) {
+            CFTypeRef lat = CFStringTokenizerCopyCurrentTokenAttribute(tok, kCFStringTokenizerAttributeLatinTranscription);
+            if (lat) {
+                CFMutableStringRef mut = CFStringCreateMutableCopy(kCFAllocatorDefault, 0, (CFStringRef)lat);
+                CFStringTransform(mut, NULL, kCFStringTransformLatinHiragana, false);
+                [acc appendString:(__bridge NSString *)mut];
+                CFRelease(mut);
+                CFRelease(lat);
+            } else {
+                [acc appendString:sub];
+            }
+        } else {
+            [acc appendString:sub];
+        }
+        cursor = (NSUInteger)(r.location + r.length);
+    }
+    if (cursor < s.length) {
+        [acc appendString:[s substringFromIndex:cursor]];
+    }
+    if (tok) CFRelease(tok);
+    if (loc) CFRelease(loc);
+    return kataToHira(acc);
+}
+
+static NSDictionary *recognizeOnce(SFSpeechRecognizer *rec, NSURL *wavURL, BOOL forceOnDevice, NSTimeInterval timeoutSec) {
+    SFSpeechURLRecognitionRequest *req = [[SFSpeechURLRecognitionRequest alloc] initWithURL:wavURL];
+    req.shouldReportPartialResults = NO;
+    if (forceOnDevice) {
+        req.requiresOnDeviceRecognition = YES;
+    }
+    __block BOOL done = NO;
+    __block NSString *bestText = @"";
+    __block BOOL hadErr = NO;
+    SFSpeechRecognitionTask *task = [rec recognitionTaskWithRequest:req resultHandler:^(SFSpeechRecognitionResult * _Nullable result, NSError * _Nullable error) {
+        if (result != nil && result.bestTranscription != nil) {
+            bestText = result.bestTranscription.formattedString ?: @"";
+            if (result.isFinal) {
+                done = YES;
+            }
+        }
+        if (error != nil) {
+            hadErr = YES;
+            done = YES;
+        }
+    }];
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:timeoutSec];
+    while (!done && [[NSDate date] compare:deadline] == NSOrderedAscending) {
+        [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.04]];
+    }
+    [task cancel];
+    return @{@"text": bestText ?: @"", @"err": @(hadErr)};
+}
+
+int main(int argc, const char *argv[]) {
+    @autoreleasepool {
+        if (argc < 3) {
+            printf("STATUS\tbad_args\t\t\n");
+            return 0;
+        }
+        NSString *wavPath = [NSString stringWithUTF8String:argv[1]];
+        NSString *flagPath = [NSString stringWithUTF8String:argv[2]];
+        BOOL localOnly = argc > 3 && strcmp(argv[3], "--local") == 0;
+        SFSpeechRecognizerAuthorizationStatus st = [SFSpeechRecognizer authorizationStatus];
+        if (localOnly && st != SFSpeechRecognizerAuthorizationStatusAuthorized) return 0;
+        if (st == SFSpeechRecognizerAuthorizationStatusNotDetermined) {
+            if (![[NSFileManager defaultManager] fileExistsAtPath:flagPath]) {
+                [@"1\n" writeToFile:flagPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+                __block BOOL authDone = NO;
+                __block SFSpeechRecognizerAuthorizationStatus newSt = st;
+                [SFSpeechRecognizer requestAuthorization:^(SFSpeechRecognizerAuthorizationStatus status) {
+                    newSt = status;
+                    authDone = YES;
+                }];
+                NSDate *authDeadline = [NSDate dateWithTimeIntervalSinceNow:2.5];
+                while (!authDone && [[NSDate date] compare:authDeadline] == NSOrderedAscending) {
+                    [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.04]];
+                }
+                st = newSt;
+            }
+            if (st != SFSpeechRecognizerAuthorizationStatusAuthorized) {
+                printf("STATUS\tauth_pending\t\t\n");
+                return 0;
+            }
+        }
+        if (st != SFSpeechRecognizerAuthorizationStatusAuthorized) {
+            printf("STATUS\tunauthorized\t\t\n");
+            return 0;
+        }
+        NSLocale *loc = [[NSLocale alloc] initWithLocaleIdentifier:@"ja-JP"];
+        SFSpeechRecognizer *rec = [[SFSpeechRecognizer alloc] initWithLocale:loc];
+        if (rec == nil || !rec.isAvailable) {
+            printf("STATUS\tunavailable\t\t\n");
+            return 0;
+        }
+        NSURL *wavURL = [NSURL fileURLWithPath:wavPath];
+        if (rec.supportsOnDeviceRecognition) {
+            NSDictionary *r1 = recognizeOnce(rec, wavURL, YES, 3.2);
+            NSString *t1 = r1[@"text"];
+            if (t1.length > 0) {
+                NSString *h1 = toHiragana(t1);
+                printf("STATUS\ton_device_ok\t%s\t%s\n", sanitizeTab(t1).UTF8String, sanitizeTab(h1).UTF8String);
+                return 0;
+            }
+        }
+        if (localOnly) return 0;
+        NSDictionary *r2 = recognizeOnce(rec, wavURL, NO, 3.2);
+        NSString *t2 = r2[@"text"];
+        if (t2.length > 0) {
+            NSString *h2 = toHiragana(t2);
+            printf("STATUS\tok\t%s\t%s\n", sanitizeTab(t2).UTF8String, sanitizeTab(h2).UTF8String);
+            return 0;
+        }
+        printf("STATUS\tempty\t\t\n");
+        return 0;
+    }
+}
+"#;
+
+fn fnv1a_32(bytes: &[u8]) -> u32 {
+    let mut h: u32 = 0x811c_9dc5;
+    for &b in bytes {
+        h ^= b as u32;
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    h
+}
+
+pub fn run_command_with_timeout(mut cmd: Command, timeout: Duration) -> Option<String> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = cmd.spawn().ok()?;
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                let out = child.wait_with_output().ok()?;
+                return Some(String::from_utf8_lossy(&out.stdout).to_string());
+            }
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                thread::sleep(Duration::from_millis(35));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn ensure_macos_speech_transcriber_helper(spool_dir: &Path) -> Option<PathBuf> {
+    let hash = fnv1a_32(SPEECH_TRANSCRIBER_SWIFT_SRC.as_bytes());
+    let bin_path = spool_dir.join(format!("mimi_speech_transcriber_{:08x}", hash));
+    if bin_path.is_file() {
+        return Some(bin_path);
+    }
+    let neg_marker = spool_dir.join(format!("mimi_speech_transcriber_{:08x}.unsupported", hash));
+    if let Ok(meta) = fs::metadata(&neg_marker) {
+        let fresh = meta
+            .modified()
+            .ok()
+            .and_then(|m| SystemTime::now().duration_since(m).ok())
+            .map(|d| d.as_secs() < 600)
+            .unwrap_or(false);
+        if fresh {
+            return None;
+        }
+    }
+
+    let _ = fs::create_dir_all(spool_dir);
+    let src_path = spool_dir.join("mimi_speech_transcriber.swift");
+    let tmp_bin = spool_dir.join(format!("mimi_speech_transcriber_{:08x}.tmp", hash));
+    fs::write(&src_path, SPEECH_TRANSCRIBER_SWIFT_SRC).ok()?;
+
+    let try_build = |dev_dir: Option<&str>| -> bool {
+        let _ = fs::remove_file(&tmp_bin);
+        let mut cmd = Command::new("/usr/bin/xcrun");
+        if let Some(d) = dev_dir {
+            cmd.env("DEVELOPER_DIR", d);
+        }
+        cmd.args(["swiftc", "-parse-as-library", "-O"])
+            .arg(&src_path)
+            .arg("-o")
+            .arg(&tmp_bin)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        cmd.status().map(|s| s.success()).unwrap_or(false) && tmp_bin.is_file()
+    };
+
+    let built = try_build(None)
+        || (Path::new("/Applications/Xcode.app/Contents/Developer").is_dir()
+            && try_build(Some("/Applications/Xcode.app/Contents/Developer")));
+    if !built {
+        let _ = fs::remove_file(&tmp_bin);
+        let _ = fs::write(&neg_marker, b"sdk_lt_26\n");
+        return None;
+    }
+    let _ = fs::remove_file(&neg_marker);
+    fs::rename(&tmp_bin, &bin_path).ok()?;
+    Some(bin_path)
+}
+
+#[cfg(target_os = "macos")]
+pub fn ensure_macos_sfspeech_helper(spool_dir: &Path) -> Option<PathBuf> {
+    let hash = fnv1a_32(SFSPEECH_OBJC_SRC.as_bytes()) ^ fnv1a_32(SFSPEECH_INFO_PLIST.as_bytes());
+    let bin_path = spool_dir.join(format!("mimi_sfspeech_{:08x}", hash));
+    if bin_path.is_file() {
+        return Some(bin_path);
+    }
+    let _ = fs::create_dir_all(spool_dir);
+    let src_path = spool_dir.join("mimi_sfspeech.m");
+    let plist_path = spool_dir.join("mimi_sfspeech_Info.plist");
+    let tmp_bin = spool_dir.join(format!("mimi_sfspeech_{:08x}.tmp", hash));
+    fs::write(&src_path, SFSPEECH_OBJC_SRC).ok()?;
+    fs::write(&plist_path, SFSPEECH_INFO_PLIST).ok()?;
+
+    // Pass sectcreate as exact 4 linker args so paths with spaces/utf8 work cleanly
+    let mut link_cmd = Command::new("/usr/bin/clang");
+    link_cmd
+        .args(["-O2", "-fobjc-arc"])
+        .arg(&src_path)
+        .args([
+            "-framework",
+            "Foundation",
+            "-framework",
+            "Speech",
+            "-framework",
+            "CoreFoundation",
+            "-Xlinker",
+            "-sectcreate",
+            "-Xlinker",
+            "__TEXT",
+            "-Xlinker",
+            "__info_plist",
+            "-Xlinker",
+        ])
+        .arg(&plist_path)
+        .arg("-o")
+        .arg(&tmp_bin);
+    let status = link_cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .ok()?;
+    if !status.success() || !tmp_bin.is_file() {
+        let _ = fs::remove_file(&tmp_bin);
+        return None;
+    }
+    fs::rename(&tmp_bin, &bin_path).ok()?;
+    Some(bin_path)
+}
