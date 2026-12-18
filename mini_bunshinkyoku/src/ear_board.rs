@@ -479,12 +479,7 @@ impl Board {
         let window = page(&cols);
         for row in 0..4 {
             let y = 145 + row * 76;
-            let accent = [
-                [255, 210, 95],
-                [100, 241, 217],
-                [141, 199, 255],
-                [233, 167, 255],
-            ][row];
+            let accent = [245, 248, 255];
             rect(frame, 20, y, 820, 72, [14, 22, 42]);
             rect(frame, 20, y, 5, 72, accent);
             let label = ["ぬくみ", "ASR 1", "ASR 2", "ASR 3"][row];
@@ -531,7 +526,7 @@ impl Board {
                     rect(frame, x, y + 6, 48, 60, [43, 57, 83]);
                 }
                 let color = if row > 0 && col[row] != col[0] {
-                    [255, 143, 116]
+                    [255, 170, 0]
                 } else {
                     accent
                 };
@@ -551,8 +546,13 @@ impl Board {
                         }
                     }
                 }
-                if active || col[row].is_none() {
-                    rect(frame, x + 5, y + 62, 38, 3, color);
+                // Ignore blank padding in another recognizer's insertion column.
+                if row > 0 && col[row] != col[0] {
+                    if col[row].is_none() {
+                        rect(frame, x + 9, y + 60, 30, 5, color);
+                    } else {
+                        rect(frame, x + 3, y + 62, 42, 3, color);
+                    }
                 }
             }
         }
@@ -718,7 +718,17 @@ mod tests {
         assert_eq!(c[3], [Some('み'); 4]);
         let mut frame = vec![0; 1280 * 720 * 3];
         board.draw(&mut frame, 360);
-        assert!(frame.iter().any(|v| *v > 0));
+        let pixel = |row: usize, col: usize, dy: usize| {
+            let i = ((145 + row * 76 + dy) * 1280 + 158 + col * 48 + 24) * 3;
+            &frame[i..i + 3]
+        };
+        for row in 0..4 {
+            assert_eq!(pixel(row, 3, 63), [43, 57, 83]); // matching, active
+        }
+        assert_eq!(pixel(1, 1, 63), [14, 22, 42]); // blank insertion padding
+        assert_eq!(pixel(2, 1, 63), [255, 170, 0]); // insertion
+        assert_eq!(pixel(1, 2, 60), [255, 170, 0]); // omission
+        assert_eq!(pixel(3, 2, 63), [255, 170, 0]); // substitution
         if let Ok(path) = std::env::var("EAR_PREVIEW") {
             std::fs::write(path, frame).unwrap();
         }
