@@ -3140,6 +3140,7 @@ fn main() {
     let _ = fs::create_dir_all(&cfg.work_dir);
     let mut scene_seq = load_last_scene_seq(&cfg.work_dir);
     let yosouya_tx = spawn_yosouya_trigger(cfg.repo_dir.clone(), cfg.work_dir.clone());
+    mini_bunshinkyoku::ear_board::warm_up(&cfg.work_dir);
     let mimi_tx = spawn_mimi_kansa_trigger(cfg.repo_dir.clone(), cfg.work_dir.clone());
     if scene_seq > 0 {
         // Pre-seal next scene prediction across restarts if air_log already has history

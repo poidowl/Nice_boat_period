@@ -19,15 +19,36 @@ mod native {
     };
     include!("ear_helpers.rs");
 
-    pub fn hear(dir: &Path, lane: usize, audio: &[u8]) -> Option<String> {
-        fs::create_dir_all(dir).ok()?;
+    pub fn warm(work: PathBuf) {
+        // Install the two local assets serially off the mixer. Never send audio during setup.
+        for (i, mode) in ["--speech", "--dictation"].iter().enumerate() {
+            let dir = work.join(i.to_string());
+            let Some(bin) = ensure_macos_speech_transcriber_helper(&dir) else {
+                continue;
+            };
+            let mut cmd = Command::new(bin);
+            cmd.args(["/dev/null", *mode, "--prepare"]);
+            let status = run_command_with_timeout(cmd, Duration::from_secs(90));
+            let ok = status
+                .as_deref()
+                .is_some_and(|s| s.lines().any(|l| l == "STATUS\tready"));
+            let _ = fs::write(
+                dir.join("setup.status"),
+                if ok { "ready" } else { "unavailable" },
+            );
+        }
+    }
+
+    pub fn hear(dir: &Path, lane: usize, audio: &[u8]) -> Result<String, &'static str> {
+        fs::create_dir_all(dir).map_err(|_| "保存不可")?;
         let helper = if lane == 2 {
-            ensure_macos_sfspeech_helper(dir)?
+            ensure_macos_sfspeech_helper(dir)
         } else {
-            ensure_macos_speech_transcriber_helper(dir)?
-        };
+            ensure_macos_speech_transcriber_helper(dir)
+        }
+        .ok_or("ビルド失敗")?;
         let wav = dir.join(format!("mc-{}.wav", std::process::id()));
-        fs::write(&wav, audio).ok()?;
+        fs::write(&wav, audio).map_err(|_| "保存不可")?;
         let mut cmd = Command::new(helper);
         cmd.arg(&wav);
         if lane == 2 {
@@ -40,27 +61,60 @@ mod native {
         }
         let out = run_command_with_timeout(cmd, Duration::from_secs(5));
         let _ = fs::remove_file(wav);
-        let out = out?;
-        let status = [
-            "speech_transcriber:ok",
-            "dictation_transcriber:ok",
-            "on_device_ok",
-        ][lane];
-        let text = out.lines().find_map(|line| {
-            let mut fields = line.split('\t');
-            if fields.next()? == "STATUS" && fields.next()? == status {
-                fields.next()
-            } else {
-                None
-            }
-        })?;
-        if !safe(text) {
-            return None;
-        }
-        Some(crate::kanji_kana::to_spoken_hiragana_tts(text))
+        let text = transcript(out.as_deref().ok_or("時間切れ")?, lane)?;
+        Ok(crate::kanji_kana::to_spoken_hiragana_tts(text))
     }
-    use super::safe;
+    use super::transcript;
 }
+
+#[cfg(any(target_os = "macos", test))]
+fn transcript(out: &str, lane: usize) -> Result<&str, &'static str> {
+    let mut fields = out
+        .lines()
+        .find_map(|s| s.strip_prefix("STATUS\t"))
+        .ok_or("起動失敗")?
+        .split('\t');
+    let code = fields.next().unwrap_or("");
+    let expected = [
+        "speech_transcriber:ok",
+        "dictation_transcriber:ok",
+        "on_device_ok",
+    ][lane];
+    if code != expected {
+        return Err(match code {
+            "asset" => "モデル準備中",
+            "unauthorized" | "auth_pending" => "権限なし",
+            "unavailable" | "unsupported" | "speech_transcriber:unsupported" => "非対応",
+            s if s.ends_with("empty") => "聞き取れず",
+            _ => "認識エラー",
+        });
+    }
+    let text = fields.next().unwrap_or("").trim();
+    if text.is_empty() {
+        return Err("聞き取れず");
+    }
+    if !safe(text) {
+        return Err("表示対象外");
+    }
+    Ok(text)
+}
+
+pub fn warm_up(work: &Path) {
+    #[cfg(target_os = "macos")]
+    if !work.join("mc_ears.off").exists() {
+        let dir = work.join("mc_ears");
+        let _ = std::thread::Builder::new()
+            .name("mc-ear-setup".into())
+            .spawn(move || {
+                let _guard = SETUP.lock().unwrap_or_else(|e| e.into_inner());
+                native::warm(dir);
+            });
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = work;
+}
+#[cfg(target_os = "macos")]
+static SETUP: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn safe(text: &str) -> bool {
     !text.trim().is_empty() && matches!(fuse::check_text(text, true), fuse::Verdict::Allow)
@@ -120,7 +174,7 @@ pub struct Board {
     times: Vec<u32>,
     dir: PathBuf,
     rate: u32,
-    rows: [OnceLock<Option<Vec<Cell>>>; 3],
+    rows: [OnceLock<Result<Vec<Cell>, &'static str>>; 3],
 }
 pub fn prepare(
     work: &Path,
@@ -182,23 +236,43 @@ fn worker(lane: usize) -> SyncSender<Job> {
                 }
                 let dir = board.dir.join(lane.to_string());
                 #[cfg(target_os = "macos")]
-                let answer = native::hear(&dir, lane, &pcm);
+                let answer =
+                    if lane < 2 && SETUP.try_lock().is_err() && !dir.join("setup.status").is_file()
+                    {
+                        Err("モデル準備中")
+                    } else {
+                        native::hear(&dir, lane, &pcm)
+                    };
                 #[cfg(not(target_os = "macos"))]
-                let answer: Option<String> = {
+                let answer: Result<String, &'static str> = {
                     let _ = (dir, pcm);
-                    None
+                    Err("非対応")
                 };
-                let result = answer
-                    .filter(|s| safe(s))
-                    .map(|s| kana(&s))
-                    .filter(|s| !s.is_empty() && s.len() <= 512)
-                    .map(|s| align(&board.text, &s));
+                let result = answer.and_then(|s| {
+                    if !safe(&s) {
+                        return Err("表示対象外");
+                    }
+                    let letters = kana(&s);
+                    if letters.is_empty() || letters.len() > 512 {
+                        return Err("かな変換不可");
+                    }
+                    Ok(align(&board.text, &letters))
+                });
+                let _ = std::fs::write(
+                    board.dir.join(lane.to_string()).join("last.status"),
+                    result.as_ref().err().copied().unwrap_or("ok"),
+                );
                 let _ = board.rows[lane].set(result);
             }
         });
     tx
 }
 
+// One shared page for the four aligned rows, including insertion columns.
+fn page(cols: &[[Option<char>; 4]]) -> &[[Option<char>; 4]] {
+    const WIDTH: usize = 14;
+    &cols[cols.len().saturating_sub(1) / WIDTH * WIDTH..]
+}
 impl Board {
     pub fn listen(self: &Arc<Self>, samples: &[i16]) {
         static WORKERS: OnceLock<[SyncSender<Job>; 3]> = OnceLock::new();
@@ -209,7 +283,7 @@ impl Board {
             .enumerate()
         {
             if tx.try_send((self.clone(), wav.clone())).is_err() {
-                let _ = self.rows[i].set(None);
+                let _ = self.rows[i].set(Err("混雑中"));
             }
         }
     }
@@ -219,7 +293,7 @@ impl Board {
         let rows = self
             .rows
             .each_ref()
-            .map(|r| r.get().and_then(Option::as_ref));
+            .map(|r| r.get().and_then(|result| result.as_ref().ok()));
         let n = self.times.partition_point(|t| *t <= ms);
         for i in 0..=n {
             if i == n && n != self.text.len() {
@@ -246,7 +320,7 @@ impl Board {
 
     pub fn draw(&self, frame: &mut [u8], ms: u32) {
         let cols = self.columns(ms);
-        let window = &cols[cols.len().saturating_sub(14)..];
+        let window = page(&cols);
         for row in 0..4 {
             let y = 145 + row * 76;
             let accent = [
@@ -273,8 +347,8 @@ impl Board {
             if row > 0 {
                 let status = match self.rows[row - 1].get() {
                     None => "認識中",
-                    Some(None) => "結果なし",
-                    Some(Some(_)) => "",
+                    Some(Err(reason)) => *reason,
+                    Some(Ok(_)) => "",
                 };
                 if !status.is_empty() {
                     draw_ui_text_cjk(
@@ -337,12 +411,49 @@ fn rect(f: &mut [u8], x: usize, y: usize, w: usize, h: usize, c: [u8; 3]) {
 mod tests {
     use super::*;
     #[test]
+    fn fixed_pages() {
+        let cols: Vec<_> = "あいうえおかきくけこさしすせそたちつてとなにぬねのはひふへ"
+            .chars()
+            .map(|c| [Some(c); 4])
+            .collect();
+        for n in 0..=29 {
+            let start = match n {
+                0..=14 => 0,
+                15..=28 => 14,
+                _ => 28,
+            };
+            assert_eq!(page(&cols[..n]), &cols[start..n]);
+        }
+    }
+    #[test]
+    fn backend_messages() {
+        for (i, code) in [
+            "speech_transcriber:ok",
+            "dictation_transcriber:ok",
+            "on_device_ok",
+        ]
+        .iter()
+        .enumerate()
+        {
+            assert_eq!(
+                transcript(&format!("STATUS\t{code}\tぬくみ\t"), i),
+                Ok("ぬくみ")
+            );
+        }
+        assert_eq!(transcript("STATUS\tunauthorized", 2), Err("権限なし"));
+        assert_eq!(transcript("STATUS\tasset", 1), Err("モデル準備中"));
+        assert_eq!(
+            transcript("STATUS\tspeech_transcriber:err\tprivate", 0),
+            Err("認識エラー")
+        );
+    }
+    #[test]
     fn small_kana_and_late_results() {
         let b = prepare(Path::new("."), "きょう", &[40, 200], 380, 24000).unwrap();
         assert_eq!(b.times, [40, 120, 200]);
         let next = prepare(Path::new("."), "つぎ", &[], 300, 24000).unwrap();
         b.rows[0]
-            .set(Some(align(&b.text, &kana("きょお"))))
+            .set(Ok(align(&b.text, &kana("きょお"))))
             .ok()
             .unwrap();
         assert_eq!(
@@ -361,7 +472,7 @@ mod tests {
         assert_eq!(board.columns(220).len(), 2);
         for (i, s) in ["ぬみ", "ぬっくみ", "ぬぐみ"].iter().enumerate() {
             board.rows[i]
-                .set(Some(align(&board.text, &kana(s))))
+                .set(Ok(align(&board.text, &kana(s))))
                 .ok()
                 .unwrap();
         }

@@ -18,6 +18,10 @@ struct MimiSpeechTranscriberMain {
             print("STATUS\tspeech_transcriber:bad_args\t\t")
             return
         }
+        guard #available(macOS 26.0, *) else {
+            print("STATUS\tspeech_transcriber:unsupported")
+            return
+        }
         let wavURL = URL(fileURLWithPath: CommandLine.arguments[1])
         let ja = Locale(identifier: "ja-JP")
 
@@ -31,9 +35,10 @@ struct MimiSpeechTranscriberMain {
                     attributeOptions: []
                 )
                 if let req = try await AssetInventory.assetInstallationRequest(supporting: [t]) {
-                    if CommandLine.arguments.contains("--installed-only") { return }
+                    if CommandLine.arguments.contains("--installed-only") { print("STATUS\tasset"); return }
                     try await req.downloadAndInstall()
                 }
+                if CommandLine.arguments.contains("--prepare") { print("STATUS\tready"); return }
                 let analyzer = SpeechAnalyzer(modules: [t])
                 let collector = Task<String, Error> {
                     var out = ""
@@ -60,9 +65,10 @@ struct MimiSpeechTranscriberMain {
             if !CommandLine.arguments.contains("--speech"), let locale = await DictationTranscriber.supportedLocale(equivalentTo: ja) {
                 let d = DictationTranscriber(locale: locale, preset: .shortDictation)
                 if let req = try await AssetInventory.assetInstallationRequest(supporting: [d]) {
-                    if CommandLine.arguments.contains("--installed-only") { return }
+                    if CommandLine.arguments.contains("--installed-only") { print("STATUS\tasset"); return }
                     try await req.downloadAndInstall()
                 }
+                if CommandLine.arguments.contains("--prepare") { print("STATUS\tready"); return }
                 let analyzer = SpeechAnalyzer(modules: [d])
                 let collector = Task<String, Error> {
                     var out = ""
@@ -232,7 +238,10 @@ int main(int argc, const char *argv[]) {
         NSString *flagPath = [NSString stringWithUTF8String:argv[2]];
         BOOL localOnly = argc > 3 && strcmp(argv[3], "--local") == 0;
         SFSpeechRecognizerAuthorizationStatus st = [SFSpeechRecognizer authorizationStatus];
-        if (localOnly && st != SFSpeechRecognizerAuthorizationStatusAuthorized) return 0;
+        if (localOnly && st != SFSpeechRecognizerAuthorizationStatusAuthorized) {
+            printf("STATUS\tunauthorized\n");
+            return 0;
+        }
         if (st == SFSpeechRecognizerAuthorizationStatusNotDetermined) {
             if (![[NSFileManager defaultManager] fileExistsAtPath:flagPath]) {
                 [@"1\n" writeToFile:flagPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
@@ -273,7 +282,10 @@ int main(int argc, const char *argv[]) {
                 return 0;
             }
         }
-        if (localOnly) return 0;
+        if (localOnly) {
+            printf("STATUS\t%s\n", rec.supportsOnDeviceRecognition ? "empty" : "unsupported");
+            return 0;
+        }
         NSDictionary *r2 = recognizeOnce(rec, wavURL, NO, 3.2);
         NSString *t2 = r2[@"text"];
         if (t2.length > 0) {
@@ -356,13 +368,16 @@ pub fn ensure_macos_speech_transcriber_helper(spool_dir: &Path) -> Option<PathBu
         if let Some(d) = dev_dir {
             cmd.env("DEVELOPER_DIR", d);
         }
-        cmd.args(["swiftc", "-parse-as-library", "-O"])
+        cmd.args(["swiftc", "-parse-as-library", "-Onone"])
             .arg(&src_path)
             .arg("-o")
             .arg(&tmp_bin)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        if let Ok(log) = fs::File::create(spool_dir.join("swift-build.log")) {
+            cmd.stderr(log);
+        }
         cmd.status().map(|s| s.success()).unwrap_or(false) && tmp_bin.is_file()
     };
 
