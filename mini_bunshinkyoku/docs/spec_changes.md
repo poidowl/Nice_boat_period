@@ -481,6 +481,10 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - files: mini_bunshinkyoku/scripts/live_hosts.py
 - off: live_runner.off
 
+## bc3a55d 2026-12-18 12:45 JST - Run Genesis FS01 unit selection and join optimization in the station Rust binary
+- files: mini_bunshinkyoku/src/kuda/akina.cjs, mini_bunshinkyoku/src/kuda/genesis.cjs, mini_bunshinkyoku/src/kuda/genesis.rs, mini_bunshinkyoku/src/kuda/summit.rs
+- off: join.off, path.off
+
 ## Off switches referenced in code
 
 - air_watch.off: live dir absent; in mini_bunshinkyoku/scripts/air_watch.py
@@ -503,6 +507,7 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - factcheck_v2.off: live dir absent; in mini_bunshinkyoku/scripts/mc_brain.py, mini_bunshinkyoku/src/factcheck.rs
 - hayakuchi_eq.off: live dir absent; in mini_bunshinkyoku/src/kuda/solo.rs
 - house_band.off: live dir absent; in mini_bunshinkyoku/scripts/manzai_loop.py, mini_bunshinkyoku/scripts/test_manzai_mastery.py, mini_bunshinkyoku/src/house_band.rs, mini_bunshinkyoku/src/manzai.rs
+- join.off: live dir absent; in mini_bunshinkyoku/src/kuda/genesis.rs
 - kikaku.off: live dir present (OFF now); in mini_bunshinkyoku/scripts/manzai_selfportrait.py, mini_bunshinkyoku/scripts/test_livecoding.py
 - left_changelog.off: live dir absent; in mini_bunshinkyoku/src/selfportrait.rs
 - live_autodeploy.off: live dir absent; in mini_bunshinkyoku/scripts/live_autodeploy.py, mini_bunshinkyoku/scripts/live_hosts.py
@@ -541,6 +546,7 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - night_english.off: live dir absent; in mini_bunshinkyoku/scripts/manzai_loop.py, mini_bunshinkyoku/scripts/test_manzai_mastery.py, mini_bunshinkyoku/src/m1_meter.rs
 - night_sleep.off: live dir absent; in mini_bunshinkyoku/scripts/manzai_loop.py, mini_bunshinkyoku/scripts/test_manzai_mastery.py, mini_bunshinkyoku/src/m1_meter.rs, mini_bunshinkyoku/src/stage.rs
 - off..off: live dir absent; in mini_bunshinkyoku/src/nukumi_outfit.rs
+- path.off: live dir absent; in mini_bunshinkyoku/src/kuda/genesis.rs
 - pc_summit.off: live dir absent; in mini_bunshinkyoku/src/kuda/solo.rs, mini_bunshinkyoku/src/main.rs
 - roulette.off: live dir present (OFF now); in mini_bunshinkyoku/scripts/manzai_selfportrait.py, mini_bunshinkyoku/scripts/test_livecoding.py
 - rust_nukumi.off: live dir absent; in mini_bunshinkyoku/src/main.rs, mini_bunshinkyoku/src/stage.rs
