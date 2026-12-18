@@ -344,7 +344,36 @@ fn word(r: &mut impl Read) -> Option<usize> {
     r.read_exact(&mut b).ok()?;
     Some(u32::from_le_bytes(b) as usize)
 }
-pub(super) fn render(text: &str, count: usize) -> Option<(Vec<u8>, [usize; 4])> {
+// A missing supplement is not a permanent decision. Check once per utterance.
+// The offline writer publishes complete files atomically. A failed load only
+// disables that file version, so the base voice stays available.
+fn clause_bank(path: &std::path::Path) -> Option<std::sync::Arc<Bank>> {
+    use std::sync::{Arc, Mutex};
+    struct Cached {
+        stamp: (std::time::SystemTime, u64),
+        bank: Option<Arc<Bank>>,
+    }
+    static CACHE: Mutex<Option<Cached>> = Mutex::new(None);
+    let meta = path.metadata().ok()?;
+    if !meta.is_file() || !(1..=32 * 1024 * 1024).contains(&meta.len()) {
+        return None;
+    }
+    let stamp = (meta.modified().ok()?, meta.len());
+    let mut cache = CACHE.lock().ok()?;
+    if let Some(old) = cache.as_ref() {
+        if stamp == old.stamp {
+            return old.bank.clone();
+        }
+    }
+    let bank = load("clauses").map(Arc::new);
+    *cache = Some(Cached {
+        stamp,
+        bank: bank.clone(),
+    });
+    bank
+}
+
+pub(super) fn render(text: &str, count: usize) -> Option<(Vec<u8>, [usize; 4], usize)> {
     if count == 0 || std::env::var("NUKUMI_GENESIS").as_deref() == Ok("0") {
         return None;
     }
@@ -363,13 +392,7 @@ pub(super) fn render(text: &str, count: usize) -> Option<(Vec<u8>, [usize; 4])> 
         let _ = BANK.set(load("bank")?);
     }
     let bank = BANK.get()?;
-    static EXTRA: OnceLock<Option<Bank>> = OnceLock::new();
-    let extra = EXTRA.get_or_init(|| {
-        let len = dir.join("current/clauses.json").metadata().ok()?.len();
-        (len > 0 && len <= 32 * 1024 * 1024)
-            .then(|| load("clauses"))
-            .flatten()
-    });
+    let extra = clause_bank(&dir.join("current/clauses.json"));
     let mut child = node("speak", text)?;
     let result = (|| {
         let mut reader = child.stdout.take()?;
@@ -396,11 +419,12 @@ pub(super) fn render(text: &str, count: usize) -> Option<(Vec<u8>, [usize; 4])> 
             return None;
         }
         let mut stats = resolve(bank, &line, data);
-        if let Some(extra) = extra {
-            if apply_clauses(extra, &line, data) > 0 {
-                // The base-only join diagnostic no longer describes the emitted score.
-                stats = [0; 4];
-            }
+        let hits = extra
+            .as_deref()
+            .map_or(0, |b| apply_clauses(b, &line, data));
+        if hits > 0 {
+            // The base-only join diagnostic no longer describes the emitted score.
+            stats = [0; 4];
         }
         child.stdin.take()?.write_all(data).ok()?;
         let mut audio = vec![];
@@ -412,7 +436,7 @@ pub(super) fn render(text: &str, count: usize) -> Option<(Vec<u8>, [usize; 4])> 
         {
             return None;
         }
-        Some((audio, stats))
+        Some((audio, stats, hits))
     })();
     if result.is_none() {
         let _ = child.kill();

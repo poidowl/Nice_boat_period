@@ -862,9 +862,9 @@ mod genesis;
 fn whisper(text: &str, timing: &[TimedMora], events: &mut [MoraEvent]) -> Option<TimedUtterance> {
     use std::process::{Command, Stdio};
     use std::io::Write;
-    let (bytes,genesis) = if let Some((pcm,stats))=genesis::render(text,events.len()) {
+    let (bytes,genesis) = if let Some((pcm,stats,hits))=genesis::render(text,events.len()) {
         if stats[2]>0 {crate::kuda::record_join_loss((stats[0] as u16,stats[1] as u16));}
-        (pcm,true)
+        (pcm,Some(hits))
     } else {
         let mut child = ["node", "/opt/homebrew/bin/node", "/usr/local/bin/node", "/usr/bin/node"]
             .iter().find_map(|exe| Command::new(exe).arg("-").arg(text)
@@ -873,7 +873,7 @@ fn whisper(text: &str, timing: &[TimedMora], events: &mut [MoraEvent]) -> Option
         let sent = child.stdin.take()?.write_all(include_bytes!("akina.cjs"));
         let output = child.wait_with_output().ok()?;
         if sent.is_err() || !output.status.success() { return None; }
-        (output.stdout,false)
+        (output.stdout,None)
     };
     let word = |i: usize| -> Option<usize> {
         Some(u32::from_le_bytes(bytes.get(i..i+4)?.try_into().ok()?) as usize)
@@ -918,7 +918,7 @@ fn whisper(text: &str, timing: &[TimedMora], events: &mut [MoraEvent]) -> Option
     let pcm = fusion::decimate(&wide, ticks*240).into_iter()
         .map(|x| (x*32767.).round() as i16).collect();
     Some(TimedUtterance {
-        sr: 24000, pcm, voice_route: if genesis { "Genesis / MAXI / FS01" } else { "AKINA / FS01 / Sparkless" },
+        sr: 24000, pcm, voice_route: match genesis { Some(0) => "Genesis / MAXI / FS01", Some(_) => "Genesis / MAXI + CLAUSE", None => "AKINA / FS01 / Sparkless" },
         beep_ranges: vec![], mouth: mouth_spans(events, 0),
         mora_starts_ms: starts.iter().map(|t| (t*10) as u32).collect(),
     })

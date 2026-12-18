@@ -2342,7 +2342,7 @@ fn synth_utterance(
             None => synth_utterance_timed(spoken_kana, &opts, beep_readings)?,
         }
     };
-    let sub_model = if timed.voice_route == "Genesis / MAXI / FS01" {
+    let sub_model = if matches!(timed.voice_route, "Genesis / MAXI / FS01" | "Genesis / MAXI + CLAUSE") {
         "GENESIS_VOICE"
     } else { sub_model };
     let route_body = if is_band {
@@ -2351,7 +2351,7 @@ fn synth_utterance(
         timed.voice_route
     };
     let mut voice_track = VoiceTrack { body: route_body, ..Default::default() };
-    if route_body == "Genesis / MAXI / FS01" {
+    if matches!(route_body, "Genesis / MAXI / FS01" | "Genesis / MAXI + CLAUSE") {
         voice_track.join_loss = mini_bunshinkyoku::kuda::take_join_loss();
     }
     if masked {
@@ -5110,7 +5110,7 @@ fn summit_mc_caller_accepts_loanwords_and_extended_holds() {
     };
     for raw in ["ウォーター", "うぉーたー", "ウェブ", "うぇぶ", "ウィンドウズ", "ねぇぇ", "ティ", "シェ"] {
         let utterance = go(raw);
-        assert!(utterance.voice_track.body == "AKINA / FS01 / Sparkless" || utterance.voice_track.body == "Genesis / MAXI / FS01" || utterance.voice_track.body == expected_mc_route());
+        assert!(utterance.voice_track.body == "AKINA / FS01 / Sparkless" || matches!(utterance.voice_track.body, "Genesis / MAXI / FS01" | "Genesis / MAXI + CLAUSE") || utterance.voice_track.body == expected_mc_route());
         assert_eq!(utterance.samples.len() % 240, 0);
         assert!(!utterance.mouth.is_empty());
     }
@@ -5146,7 +5146,7 @@ fn summit_mc_live_commentary_retains_its_voice() {
     ] {
         let voice = solo::summit_voice(line, &[])
             .unwrap_or_else(|| panic!("live MC fell off Summit: {line}"));
-        assert!(voice.voice_route == "AKINA / FS01 / Sparkless" || voice.voice_route == "Genesis / MAXI / FS01" || voice.voice_route == expected_mc_route());
+        assert!(voice.voice_route == "AKINA / FS01 / Sparkless" || matches!(voice.voice_route, "Genesis / MAXI / FS01" | "Genesis / MAXI + CLAUSE") || voice.voice_route == expected_mc_route());
         assert_eq!(voice.pcm.len() % 240, 0);
     }
     let a = solo::summit_voice("ねぇ、そぉやで…", &[]).unwrap();

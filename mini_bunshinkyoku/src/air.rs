@@ -837,7 +837,7 @@ impl AirEngine {
                                     let t_ms = (fc as u64 * 1000 / SAMPLE_RATE as u64) as u32;
                                     voice_now = active.utt.voice_track.at(fc);
                                     join_loss = active.utt.voice_track.join_loss;
-                                    if fc == 0 && active.sample_cursor > 0 && voice_now == "Genesis / MAXI / FS01" {
+                                    if fc == 0 && active.sample_cursor > 0 && matches!(voice_now, "Genesis / MAXI / FS01" | "Genesis / MAXI + CLAUSE") {
                                         static FIRST: std::sync::Once = std::sync::Once::new();
                                         FIRST.call_once(|| {
                                             let _ = std::thread::Builder::new().spawn(|| {
