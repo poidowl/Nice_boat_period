@@ -249,8 +249,67 @@ fn span(s: &str) -> Option<Span> {
     };
     (m.h.is_finite() && m.b > m.a && m.b < 1_000_000 && v.next().is_none()).then_some(m)
 }
-fn load() -> Option<Bank> {
-    let mut child = node("bank", "")?;
+// A supplementary take must cover the entire pause-delimited clause.
+// No individual unit from it can leak into a different clause.
+fn apply_clauses(extra: &Bank, line: &[Span], data: &mut [u8]) -> usize {
+    let rows = &mut data[16..];
+    let mut hits = 0;
+    for clause in line.chunk_by(|a, b| a.b == b.a) {
+        if clause.len() < 3 || clause.iter().any(|t| t.b > rows.len() / F) {
+            continue;
+        }
+        let Some(starts) = extra.get(&clause[0].key) else {
+            continue;
+        };
+        let mut best = f64::INFINITY;
+        let mut chosen = Vec::new();
+        for first in starts {
+            if first.m.l != "pau" {
+                continue;
+            }
+            let mut pos = first.m.a;
+            let mut cost = 0.;
+            let mut run = Vec::new();
+            for t in clause {
+                let Some(u) = extra
+                    .get(&t.key)
+                    .and_then(|v| v.iter().find(|x| x.src == first.src && x.m.a == pos))
+                else {
+                    break;
+                };
+                let m = &u.m;
+                if (m.s, m.e) != (t.s, t.e)
+                    || m.l != t.l
+                    || m.r != t.r
+                    || (m.h - t.h).abs() > 0.18
+                    || (m.b - m.a).abs_diff(t.b - t.a) > 3
+                {
+                    break;
+                }
+                cost += rank(u, t);
+                pos = m.b;
+                run.push(u);
+            }
+            if run.len() == clause.len() && run.last().unwrap().m.r == "pau" && cost < best {
+                best = cost;
+                chosen = run;
+            }
+        }
+        if chosen.is_empty() {
+            continue;
+        }
+        hits += 1;
+        for (u, t) in chosen.iter().zip(clause) {
+            for j in 0..t.b - t.a {
+                let offset = (t.a + j) * F;
+                rows[offset..offset + F].copy_from_slice(frame(u, j, t.b - t.a));
+            }
+        }
+    }
+    hits
+}
+fn load(mode: &str) -> Option<Bank> {
+    let mut child = node(mode, "")?;
     let mut read = || -> Option<Bank> {
         let mut bank = Bank::new();
         for row in BufReader::new(child.stdout.take()?).lines() {
@@ -301,9 +360,16 @@ pub(super) fn render(text: &str, count: usize) -> Option<(Vec<u8>, [usize; 4])> 
     }
     static BANK: OnceLock<Bank> = OnceLock::new();
     if BANK.get().is_none() {
-        let _ = BANK.set(load()?);
+        let _ = BANK.set(load("bank")?);
     }
     let bank = BANK.get()?;
+    static EXTRA: OnceLock<Option<Bank>> = OnceLock::new();
+    let extra = EXTRA.get_or_init(|| {
+        let len = dir.join("current/clauses.json").metadata().ok()?.len();
+        (len > 0 && len <= 32 * 1024 * 1024)
+            .then(|| load("clauses"))
+            .flatten()
+    });
     let mut child = node("speak", text)?;
     let result = (|| {
         let mut reader = child.stdout.take()?;
@@ -329,7 +395,13 @@ pub(super) fn render(text: &str, count: usize) -> Option<(Vec<u8>, [usize; 4])> 
         {
             return None;
         }
-        let stats = resolve(bank, &line, data);
+        let mut stats = resolve(bank, &line, data);
+        if let Some(extra) = extra {
+            if apply_clauses(extra, &line, data) > 0 {
+                // The base-only join diagnostic no longer describes the emitted score.
+                stats = [0; 4];
+            }
+        }
         child.stdin.take()?.write_all(data).ok()?;
         let mut audio = vec![];
         reader.take(64 * 1024 * 1024).read_to_end(&mut audio).ok()?;
@@ -359,7 +431,11 @@ mod tests {
     fn prefer_less_retiming_for_consonants() {
         for (key, expected) in [("k/a", 0.8), ("_/a", 0.32)] {
             let target = span(&format!("{key} 10 20 i u 5 1 0")).unwrap();
-            let mut unit = Unit { m: target.clone(), src: 0, data: vec![] };
+            let mut unit = Unit {
+                m: target.clone(),
+                src: 0,
+                data: vec![],
+            };
             assert_eq!(rank(&unit, &target), 0.);
             for end in [19, 21] {
                 unit.m.b = end;
@@ -371,8 +447,44 @@ mod tests {
     #[test]
     fn reject_invalid_spans() {
         assert!(span("k/a 10 11 i u 5 1 0").is_some());
-        for row in ["k/a 11 10 i u 5 1 0", "k/a 10 10 i u 5 1 0", "k/a 10 11 i u NaN 1 0"] {
+        for row in [
+            "k/a 11 10 i u 5 1 0",
+            "k/a 10 10 i u 5 1 0",
+            "k/a 10 11 i u NaN 1 0",
+        ] {
             assert!(span(row).is_none());
         }
+    }
+}
+
+#[cfg(test)]
+mod clause_tests {
+    use super::*;
+    #[test]
+    fn only_complete_matching_clause_is_replaced() {
+        let mut bank = Bank::new();
+        let mut line = Vec::new();
+        for (i, key) in ["k/a", "s/u", "t/o"].iter().enumerate() {
+            let m = span(&format!("{key} {} {} pau pau 5 1 1", i, i + 1)).unwrap();
+            line.push(m.clone());
+            bank.entry(key.to_string()).or_default().push(Unit {
+                src: 0,
+                m,
+                data: vec![9; F],
+            });
+        }
+        let mut packet = vec![0; 16 + 7 * F];
+        let mut suffix = line.clone();
+        for m in &mut suffix {
+            m.a += 4;
+            m.b += 4;
+        }
+        suffix[1].h += 1.;
+        line.extend(suffix);
+        assert_eq!(apply_clauses(&bank, &line, &mut packet), 1);
+        assert_eq!(packet[16..16 + 3 * F], vec![9; 3 * F]);
+        assert_eq!(packet[16 + 3 * F..], vec![0; 4 * F]);
+        bank.get_mut("s/u").unwrap()[0].src = 1;
+        assert_eq!(apply_clauses(&bank, &line, &mut packet), 0);
     }
 }

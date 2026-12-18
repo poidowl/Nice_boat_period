@@ -2,9 +2,9 @@
 const fs=require('node:fs'),path=require('node:path')
 const dir=path.join(require('node:os').homedir(),'.local/share/nukumi-genesis/current'),pilot=dir+'/pilot'
 const timer=setTimeout(()=>process.exit(1),5000)
-if(process.argv[1]==='bank'){
+if(['bank','clauses'].includes(process.argv[1])){
  async function streamBank(){
- for(const [[c,v],[l,r,h,s,e],i,a,b,hex] of JSON.parse(fs.readFileSync(dir+'/units.json','utf8'))){
+ for(const [[c,v],[l,r,h,s,e],i,a,b,hex] of JSON.parse(fs.readFileSync(dir+(process.argv[1]==='bank'?'/units.json':'/clauses.json'),'utf8'))){
   if(!(b>a&&a>=0&&hex.length===264*(b-a)&&/^[0-9a-f]+$/.test(hex)))throw Error('invalid span')
   if(!process.stdout.write([i,(c||'_')+'/'+v,a,b,l,r,h,+s,+e].join(' ')+'|'+hex+'\n')) await require('node:events').once(process.stdout,'drain')
  }
