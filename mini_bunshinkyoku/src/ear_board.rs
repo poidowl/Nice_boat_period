@@ -369,8 +369,60 @@ fn worker(lane: usize) -> SyncSender<Job> {
     tx
 }
 
-// One shared page for the four aligned rows, including insertion columns.
-fn page(cols: &[[Option<char>; 4]]) -> &[[Option<char>; 4]] {
+// Gap i follows letter i-1. Attach leading insertions to the first cell.
+fn packed(row: &[Cell], i: usize) -> impl Iterator<Item = char> + '_ {
+    row[0]
+        .extra
+        .iter()
+        .copied()
+        .filter(move |_| i == 0)
+        .chain(row[i].hit)
+        .chain(row[i + 1].extra.iter().copied())
+}
+
+fn draw_cluster(
+    frame: &mut [u8],
+    x: usize,
+    y: usize,
+    letters: impl Iterator<Item = char>,
+    n: usize,
+) {
+    let amber = [255, 170, 0];
+    let ink = [14, 22, 42];
+    rect(frame, x + 1, y + 4, 46, 64, [64, 43, 20]);
+    let step = if n == 2 { 22 } else { 11 };
+    for (j, ch) in letters.take(if n > 3 { 2 } else { 3 }).enumerate() {
+        draw_ui_text_cjk(
+            frame,
+            1280,
+            720,
+            (x + 1 + step * j) as i32,
+            (y + 4 + if n == 2 { 36 * j } else { 19 * j }) as i32,
+            &ch.to_string(),
+            amber,
+            None,
+        );
+    }
+    if n > 3 {
+        // Count includes all letters, including hidden letters.
+        let count = n.to_string();
+        let w = crate::nukumi_outfit::text_width_cjk(&count) as usize;
+        rect(frame, x + 1, y + 45, 46, 23, amber);
+        draw_ui_text_cjk(
+            frame,
+            1280,
+            720,
+            (x + (48usize.saturating_sub(w)) / 2) as i32,
+            y as i32 + 44,
+            &count,
+            ink,
+            None,
+        );
+    }
+}
+
+// Only the reference clock turns the page.
+fn page<T>(cols: &[T]) -> &[T] {
     const WIDTH: usize = 14;
     &cols[cols.len().saturating_sub(1) / WIDTH * WIDTH..]
 }
@@ -444,39 +496,14 @@ impl Board {
         }
     }
 
-    fn columns(&self, ms: u32) -> Vec<[Option<char>; 4]> {
-        let mut cols = Vec::new();
-        let rows = self
-            .rows
-            .each_ref()
-            .map(|r| r.get().and_then(|result| result.as_ref().ok()));
-        let n = self.times.partition_point(|t| *t <= ms);
-        for i in 0..=n {
-            if i == n && n != self.text.len() {
-                break;
-            }
-            let cells = rows.map(|r| r.map(|v| &v[i]));
-            let extra = cells
-                .iter()
-                .flatten()
-                .map(|c| c.extra.len())
-                .max()
-                .unwrap_or(0);
-            for j in 0..extra {
-                let [x, y, z] = cells.map(|c| c.and_then(|c| c.extra.get(j).copied()));
-                cols.push([None, x, y, z]);
-            }
-            if i < n {
-                let [x, y, z] = cells.map(|c| c.and_then(|c| c.hit));
-                cols.push([Some(self.text[i]), x, y, z]);
-            }
-        }
-        cols
+    fn visible(&self, ms: u32) -> &[char] {
+        &self.text[..self.times.partition_point(|t| *t <= ms)]
     }
 
     pub fn draw(&self, frame: &mut [u8], ms: u32) {
-        let cols = self.columns(ms);
-        let window = page(&cols);
+        let cols = self.visible(ms);
+        let window = page(cols);
+        let start = cols.len() - window.len();
         for row in 0..4 {
             let y = 145 + row * 76;
             let accent = [245, 248, 255];
@@ -519,18 +546,34 @@ impl Board {
                     continue;
                 }
             }
-            for (k, col) in window.iter().enumerate() {
+            let cells = row
+                .checked_sub(1)
+                .and_then(|lane| self.rows[lane].get()?.as_ref().ok());
+            for (k, &expected) in window.iter().enumerate() {
                 let x = 158 + k * 48;
                 let active = k + 1 == window.len();
                 if active {
                     rect(frame, x, y + 6, 48, 60, [43, 57, 83]);
                 }
-                let color = if row > 0 && col[row] != col[0] {
-                    [255, 170, 0]
+                let ch = if let Some(cells) = cells {
+                    let i = start + k;
+                    let n = usize::from(i == 0) * cells[0].extra.len()
+                        + usize::from(cells[i].hit.is_some())
+                        + cells[i + 1].extra.len();
+                    if n > 1 {
+                        draw_cluster(frame, x, y, packed(cells, i), n);
+                        continue;
+                    }
+                    packed(cells, i).next()
                 } else {
-                    accent
+                    Some(expected)
                 };
-                if let Some(ch) = col[row] {
+                let color = if ch == Some(expected) {
+                    accent
+                } else {
+                    [255, 170, 0]
+                };
+                if let Some(ch) = ch {
                     let mut tile = [0; 24 * 24 * 3];
                     draw_ui_text_cjk(&mut tile, 24, 24, 0, 0, &ch.to_string(), color, None);
                     for (p, rgb) in tile.chunks_exact(3).enumerate() {
@@ -546,9 +589,8 @@ impl Board {
                         }
                     }
                 }
-                // Ignore blank padding in another recognizer's insertion column.
-                if row > 0 && col[row] != col[0] {
-                    if col[row].is_none() {
+                if ch != Some(expected) {
+                    if ch.is_none() {
                         // Solid square, centered in the 48px kana cell, even without a font glyph.
                         rect(frame, x + 8, y + 20, 32, 32, color);
                     } else {
@@ -693,30 +735,47 @@ mod tests {
             .set(Ok(align(&b.text, &kana("きょお"))))
             .ok()
             .unwrap();
-        assert_eq!(
-            next.columns(150),
-            vec![
-                [Some('つ'), None, None, None],
-                [Some('ぎ'), None, None, None]
-            ]
-        );
+        assert_eq!(next.visible(150), &['つ', 'ぎ']);
+        assert!(next.rows[0].get().is_none());
         assert!(prepare(Path::new("."), "", &[], 300, 24000).is_none());
+    }
+    #[test]
+    fn fixed_diagonals() {
+        let b = prepare(Path::new("."), "ぬくみですよろしく", &[], 1200, 24000).unwrap();
+        for (lane, s) in [
+            "ぬるくみですよろしく",
+            "ぬるいくみですよろしく",
+            "ぬるいよくみですよろしく",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let r = align(&b.text, &kana(s));
+            assert_eq!(packed(&r, 0).count(), lane + 2);
+            assert_eq!(packed(&r, 1).collect::<String>(), "く");
+            b.rows[lane].set(Ok(r)).ok().unwrap();
+        }
+        let r = align(&kana("ぬく"), &kana("あぬくい"));
+        assert_eq!(packed(&r, 0).collect::<String>(), "あぬ");
+        assert_eq!(packed(&r, 1).collect::<String>(), "くい");
+        let mut frame = vec![0; 1280 * 720 * 3];
+        b.draw(&mut frame, 1200);
+        if let Ok(path) = std::env::var("CLUSTER") {
+            std::fs::write(path, frame).unwrap();
+        }
     }
     #[test]
     fn holes_extra_and_clock() {
         let board = prepare(Path::new("."), "ぬくみ", &[100, 220, 360], 500, 24000).unwrap();
-        assert!(board.columns(99).is_empty());
-        assert_eq!(board.columns(220).len(), 2);
+        assert!(board.visible(99).is_empty());
+        assert_eq!(board.visible(220).len(), 2);
         for (i, s) in ["ぬみ", "ぬっくみ", "ぬぐみ"].iter().enumerate() {
             board.rows[i]
                 .set(Ok(align(&board.text, &kana(s))))
                 .ok()
                 .unwrap();
         }
-        let c = board.columns(360);
-        assert_eq!(c[1], [None, None, Some('っ'), None]);
-        assert_eq!(c[2], [Some('く'), None, Some('く'), Some('ぐ')]);
-        assert_eq!(c[3], [Some('み'); 4]);
+        assert_eq!(board.visible(360), &['ぬ', 'く', 'み']);
         let mut frame = vec![0; 1280 * 720 * 3];
         board.draw(&mut frame, 360);
         let pixel = |row: usize, col: usize, dy: usize| {
@@ -724,16 +783,14 @@ mod tests {
             &frame[i..i + 3]
         };
         for row in 0..4 {
-            assert_eq!(pixel(row, 3, 63), [43, 57, 83]); // matching, active
+            assert_eq!(pixel(row, 2, 63), [43, 57, 83]); // matching, active
         }
-        assert_eq!(pixel(1, 1, 63), [14, 22, 42]); // blank insertion padding
-        assert_eq!(pixel(2, 1, 63), [255, 170, 0]); // insertion
-        assert_eq!(pixel(1, 1, 36), [14, 22, 42]); // no square for padding
+        assert_eq!(pixel(2, 0, 5), [64, 43, 20]);
         for dy in 20..52 {
-            assert_eq!(pixel(1, 2, dy), [255, 170, 0]); // omission
+            assert_eq!(pixel(1, 1, dy), [255, 170, 0]); // omission
         }
-        assert_eq!(pixel(1, 2, 60), [14, 22, 42]);
-        assert_eq!(pixel(3, 2, 63), [255, 170, 0]); // substitution
+        assert_eq!(pixel(1, 1, 60), [14, 22, 42]);
+        assert_eq!(pixel(3, 1, 63), [255, 170, 0]); // substitution
         if let Ok(path) = std::env::var("EAR_PREVIEW") {
             std::fs::write(path, frame).unwrap();
         }
