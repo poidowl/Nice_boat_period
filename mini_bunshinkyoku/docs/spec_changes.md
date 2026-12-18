@@ -537,6 +537,14 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - files: mini_bunshinkyoku/src/ear_board.rs, mini_bunshinkyoku/src/ear_helpers.rs
 - off: none named
 
+## 8578e92 2026-12-19 07:22 JST - Drive live SpeechAnalyzer with finite PCM input, retain partials and distinguish cancellations
+- files: mini_bunshinkyoku/src/ear_board.rs, mini_bunshinkyoku/src/ear_helpers.rs
+- off: none named
+
+## b1624eb 2026-12-19 07:23 JST - Identify disabled local dictation by Apple domain and remove duplicate SFS label
+- files: mini_bunshinkyoku/src/ear_board.rs, mini_bunshinkyoku/src/ear_helpers.rs
+- off: none named
+
 ## Off switches referenced in code
 
 - air_watch.off: live dir absent; in mini_bunshinkyoku/scripts/air_watch.py
