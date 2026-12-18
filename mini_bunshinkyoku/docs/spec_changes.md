@@ -505,6 +505,10 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - files: mini_bunshinkyoku/src/kuda/genesis.rs
 - off: none named
 
+## e0fc4bf 2026-12-18 18:50 JST - Genesis: embed Sparkless v2 for 132B FS01, preserve phrase resets and label SPK2 on air
+- files: mini_bunshinkyoku/src/air.rs, mini_bunshinkyoku/src/kuda/genesis.cjs, mini_bunshinkyoku/src/kuda/genesis.rs, mini_bunshinkyoku/src/kuda/sparkless_v2.cjs, mini_bunshinkyoku/src/kuda/sparkless_v2.test.cjs
+- off: none named
+
 ## Off switches referenced in code
 
 - air_watch.off: live dir absent; in mini_bunshinkyoku/scripts/air_watch.py
