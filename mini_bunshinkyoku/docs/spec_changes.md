@@ -489,6 +489,10 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - files: mini_bunshinkyoku/src/kuda/genesis.rs
 - off: none named
 
+## c8fe003 2026-12-18 14:30 JST - Genesis: use optional local FS01 examples only for matching complete clauses
+- files: mini_bunshinkyoku/scripts/prepare_clauses.py, mini_bunshinkyoku/src/kuda/genesis.cjs, mini_bunshinkyoku/src/kuda/genesis.rs
+- off: none named
+
 ## Off switches referenced in code
 
 - air_watch.off: live dir absent; in mini_bunshinkyoku/scripts/air_watch.py
