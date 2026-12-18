@@ -557,6 +557,14 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - files: mini_bunshinkyoku/src/ear_board.rs
 - off: none named
 
+## 2a939bf 2026-12-19 08:00 JST - Separate the presenter reading from all ASR rows with an 8px rule
+- files: mini_bunshinkyoku/src/ear_board.rs
+- off: none named
+
+## 4151bff 2026-12-19 08:01 JST - Sweep a full-width divider left to right once per MC utterance
+- files: mini_bunshinkyoku/src/ear_board.rs
+- off: none named
+
 ## Off switches referenced in code
 
 - air_watch.off: live dir absent; in mini_bunshinkyoku/scripts/air_watch.py
