@@ -599,6 +599,8 @@ impl Board {
                 }
             }
         }
+        // Center the separator in the gap below the reference, clear of both glyph rows.
+        rect(frame, 20, 215, 820, 8, [235, 242, 255]);
     }
 }
 fn rect(f: &mut [u8], x: usize, y: usize, w: usize, h: usize, c: [u8; 3]) {
@@ -778,6 +780,12 @@ mod tests {
         assert_eq!(board.visible(360), &['ぬ', 'く', 'み']);
         let mut frame = vec![0; 1280 * 720 * 3];
         board.draw(&mut frame, 360);
+        for y in 215..223 {
+            let i = (y * 1280 + 20) * 3;
+            assert!(frame[i..i + 820 * 3]
+                .chunks_exact(3)
+                .all(|p| p == [235, 242, 255]));
+        }
         let pixel = |row: usize, col: usize, dy: usize| {
             let i = ((145 + row * 76 + dy) * 1280 + 158 + col * 48 + 24) * 3;
             &frame[i..i + 3]
