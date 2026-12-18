@@ -11,6 +11,55 @@ func sanitizeField(_ s: String) -> String {
         .trimmingCharacters(in: .whitespacesAndNewlines)
 }
 
+@available(macOS 26.0, *)
+func prepareAsset(_ module: any SpeechModule) async throws -> Bool {
+    let modules = [module]
+    if await AssetInventory.status(forModules: modules) != .installed {
+        if CommandLine.arguments.contains("--installed-only") {
+            print("STATUS\tasset")
+            return false
+        }
+        if let req = try await AssetInventory.assetInstallationRequest(supporting: modules) {
+            try await req.downloadAndInstall()
+        }
+    }
+    if CommandLine.arguments.contains("--prepare") {
+        if await AssetInventory.status(forModules: modules) == .installed {
+            print("STATUS\tready")
+        } else {
+            print("STATUS\tasset")
+        }
+        return false
+    }
+    return true
+}
+
+@available(macOS 26.0, *)
+func analyze(_ url: URL, _ module: any SpeechModule, _ analyzer: SpeechAnalyzer) async throws {
+    guard let fmt = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [module]) else {
+        throw CocoaError(.fileReadUnsupportedScheme)
+    }
+    let source = try AVAudioFile(forReading: url)
+    let tmp = url.deletingLastPathComponent().appendingPathComponent(UUID().uuidString + ".wav")
+    let convert = source.fileFormat.sampleRate != fmt.sampleRate
+    defer { if convert { try? FileManager.default.removeItem(at: tmp) } }
+    if convert {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/afconvert")
+        proc.arguments = ["-f", "WAVE", "-d", "LEI16@\(Int(fmt.sampleRate))", "-c", "1", url.path, tmp.path]
+        try proc.run()
+        proc.waitUntilExit()
+        guard proc.terminationStatus == 0 else { throw CocoaError(.fileReadCorruptFile) }
+    }
+    let file = try AVAudioFile(forReading: convert ? tmp : url,
+                               commonFormat: fmt.commonFormat, interleaved: fmt.isInterleaved)
+    if let last = try await analyzer.analyzeSequence(from: file) {
+        try await analyzer.finalizeAndFinish(through: last)
+    } else {
+        await analyzer.cancelAndFinishNow()
+    }
+}
+
 @main
 struct MimiSpeechTranscriberMain {
     static func main() async {
@@ -34,11 +83,7 @@ struct MimiSpeechTranscriberMain {
                     reportingOptions: [],
                     attributeOptions: []
                 )
-                if let req = try await AssetInventory.assetInstallationRequest(supporting: [t]) {
-                    if CommandLine.arguments.contains("--installed-only") { print("STATUS\tasset"); return }
-                    try await req.downloadAndInstall()
-                }
-                if CommandLine.arguments.contains("--prepare") { print("STATUS\tready"); return }
+                guard try await prepareAsset(t) else { return }
                 let analyzer = SpeechAnalyzer(modules: [t])
                 let collector = Task<String, Error> {
                     var out = ""
@@ -47,12 +92,7 @@ struct MimiSpeechTranscriberMain {
                     }
                     return out
                 }
-                let file = try AVAudioFile(forReading: wavURL)
-                if let last = try await analyzer.analyzeSequence(from: file) {
-                    try await analyzer.finalizeAndFinish(through: last)
-                } else {
-                    await analyzer.cancelAndFinishNow()
-                }
+                try await analyze(wavURL, t, analyzer)
                 let text = sanitizeField(try await collector.value)
                 if !text.isEmpty {
                     print("STATUS\tspeech_transcriber:ok\t\(text)\t")
@@ -64,11 +104,7 @@ struct MimiSpeechTranscriberMain {
 
             if !CommandLine.arguments.contains("--speech"), let locale = await DictationTranscriber.supportedLocale(equivalentTo: ja) {
                 let d = DictationTranscriber(locale: locale, preset: .shortDictation)
-                if let req = try await AssetInventory.assetInstallationRequest(supporting: [d]) {
-                    if CommandLine.arguments.contains("--installed-only") { print("STATUS\tasset"); return }
-                    try await req.downloadAndInstall()
-                }
-                if CommandLine.arguments.contains("--prepare") { print("STATUS\tready"); return }
+                guard try await prepareAsset(d) else { return }
                 let analyzer = SpeechAnalyzer(modules: [d])
                 let collector = Task<String, Error> {
                     var out = ""
@@ -77,12 +113,7 @@ struct MimiSpeechTranscriberMain {
                     }
                     return out
                 }
-                let file = try AVAudioFile(forReading: wavURL)
-                if let last = try await analyzer.analyzeSequence(from: file) {
-                    try await analyzer.finalizeAndFinish(through: last)
-                } else {
-                    await analyzer.cancelAndFinishNow()
-                }
+                try await analyze(wavURL, d, analyzer)
                 let text = sanitizeField(try await collector.value)
                 if !text.isEmpty {
                     print("STATUS\tdictation_transcriber:ok\t\(text)\t")
@@ -199,24 +230,26 @@ static NSString *toHiragana(NSString *s) {
     return kataToHira(acc);
 }
 
-static NSDictionary *recognizeOnce(SFSpeechRecognizer *rec, NSURL *wavURL, BOOL forceOnDevice, NSTimeInterval timeoutSec) {
+static NSDictionary *recognizeOnce(SFSpeechRecognizer *rec, NSURL *wavURL, BOOL forceOnDevice, BOOL live, NSTimeInterval timeoutSec) {
     SFSpeechURLRecognitionRequest *req = [[SFSpeechURLRecognitionRequest alloc] initWithURL:wavURL];
-    req.shouldReportPartialResults = NO;
+    req.shouldReportPartialResults = live;
     if (forceOnDevice) {
         req.requiresOnDeviceRecognition = YES;
     }
     __block BOOL done = NO;
     __block NSString *bestText = @"";
-    __block BOOL hadErr = NO;
+    __block NSInteger errCode = 0;
     SFSpeechRecognitionTask *task = [rec recognitionTaskWithRequest:req resultHandler:^(SFSpeechRecognitionResult * _Nullable result, NSError * _Nullable error) {
         if (result != nil && result.bestTranscription != nil) {
-            bestText = result.bestTranscription.formattedString ?: @"";
+            if (result.bestTranscription.formattedString.length > 0) {
+                bestText = [result.bestTranscription.formattedString copy];
+            }
             if (result.isFinal) {
                 done = YES;
             }
         }
         if (error != nil) {
-            hadErr = YES;
+            errCode = error.code;
             done = YES;
         }
     }];
@@ -224,8 +257,9 @@ static NSDictionary *recognizeOnce(SFSpeechRecognizer *rec, NSURL *wavURL, BOOL 
     while (!done && [[NSDate date] compare:deadline] == NSOrderedAscending) {
         [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.04]];
     }
+    NSDictionary *answer = @{@"text": bestText, @"err": @(errCode), @"done": @(done)};
     [task cancel];
-    return @{@"text": bestText ?: @"", @"err": @(hadErr)};
+    return answer;
 }
 
 int main(int argc, const char *argv[]) {
@@ -274,11 +308,18 @@ int main(int argc, const char *argv[]) {
         }
         NSURL *wavURL = [NSURL fileURLWithPath:wavPath];
         if (rec.supportsOnDeviceRecognition) {
-            NSDictionary *r1 = recognizeOnce(rec, wavURL, YES, 3.2);
+            NSDictionary *r1 = recognizeOnce(rec, wavURL, YES, localOnly, localOnly ? 4.5 : 3.2);
             NSString *t1 = r1[@"text"];
             if (t1.length > 0) {
                 NSString *h1 = toHiragana(t1);
                 printf("STATUS\ton_device_ok\t%s\t%s\n", sanitizeTab(t1).UTF8String, sanitizeTab(h1).UTF8String);
+                return 0;
+            }
+            if (localOnly) {
+                long code = [r1[@"err"] longValue];
+                if (![r1[@"done"] boolValue]) printf("STATUS\tsfs_timeout\n");
+                else if (code && code != 1110) printf("STATUS\tsfs_error\t%ld\n", code);
+                else printf("STATUS\tempty\n");
                 return 0;
             }
         }
@@ -286,7 +327,7 @@ int main(int argc, const char *argv[]) {
             printf("STATUS\t%s\n", rec.supportsOnDeviceRecognition ? "empty" : "unsupported");
             return 0;
         }
-        NSDictionary *r2 = recognizeOnce(rec, wavURL, NO, 3.2);
+        NSDictionary *r2 = recognizeOnce(rec, wavURL, NO, NO, 3.2);
         NSString *t2 = r2[@"text"];
         if (t2.length > 0) {
             NSString *h2 = toHiragana(t2);

@@ -150,7 +150,7 @@ fn hann(t: i32, half: i32) -> f64 {
 }
 
 /// Windowed-sinc resampler, used once when the 48 kHz hit is played at another rate.
-fn resample_sinc(src: &[f32], src_sr: u32, dst_sr: u32) -> Vec<f32> {
+pub(crate) fn resample_sinc(src: &[f32], src_sr: u32, dst_sr: u32) -> Vec<f32> {
     if src.is_empty() || src_sr == 0 || dst_sr == 0 {
         return Vec::new();
     }

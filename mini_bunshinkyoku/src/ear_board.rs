@@ -19,24 +19,55 @@ mod native {
     };
     include!("ear_helpers.rs");
 
-    pub fn warm(work: PathBuf) {
-        // Install the two local assets serially off the mixer. Never send audio during setup.
-        for (i, mode) in ["--speech", "--dictation"].iter().enumerate() {
-            let dir = work.join(i.to_string());
-            let Some(bin) = ensure_macos_speech_transcriber_helper(&dir) else {
-                continue;
-            };
-            let mut cmd = Command::new(bin);
-            cmd.args(["/dev/null", *mode, "--prepare"]);
-            let status = run_command_with_timeout(cmd, Duration::from_secs(90));
-            let ok = status
-                .as_deref()
-                .is_some_and(|s| s.lines().any(|l| l == "STATUS\tready"));
-            let _ = fs::write(
-                dir.join("setup.status"),
-                if ok { "ready" } else { "unavailable" },
-            );
+    // Each model gets its own setup lock. No asset download on the audio path.
+    static SETUP: [std::sync::Mutex<Option<(Instant, Result<(), &'static str>)>>; 2] =
+        [const { std::sync::Mutex::new(None) }; 2];
+
+    pub fn warm(dir: PathBuf, lane: usize) {
+        let Ok(mut state) = SETUP[lane].try_lock() else {
+            return;
+        };
+        if state.is_some_and(|(at, _)| at.elapsed() < Duration::from_secs(60)) {
+            return;
         }
+        let result = (|| {
+            let bin = ensure_macos_speech_transcriber_helper(&dir).ok_or("ビルド失敗")?;
+            let mut cmd = Command::new(bin);
+            cmd.args(["/dev/null", ["--speech", "--dictation"][lane], "--prepare"]);
+            let status =
+                run_command_with_timeout(cmd, Duration::from_secs(90)).ok_or("準備時間切れ")?;
+            match status
+                .lines()
+                .find_map(|l| l.strip_prefix("STATUS\t"))
+                .and_then(|l| l.split('\t').next())
+            {
+                Some("ready") => Ok(()),
+                Some("speech_transcriber:unsupported") => Err("非対応"),
+                _ => Err("モデル準備失敗"),
+            }
+        })();
+        let _ = fs::write(dir.join("setup.status"), result.err().unwrap_or("ready"));
+        *state = Some((Instant::now(), result));
+    }
+
+    pub fn listen(dir: &Path, lane: usize, pcm: &[u8]) -> Result<String, &'static str> {
+        if lane == 2 {
+            return hear(dir, lane, pcm);
+        }
+        let state = *SETUP[lane].try_lock().map_err(|_| "モデル準備中")?;
+        let answer = match state {
+            Some((_, Ok(()))) => hear(dir, lane, pcm),
+            Some((_, Err(msg))) => Err(msg),
+            None => Err("モデル準備中"),
+        };
+        if (state.is_none()
+            || state.is_some_and(|(_, r)| r.is_err())
+            || answer == Err("モデル準備中"))
+            && state.is_none_or(|(at, _)| at.elapsed() >= Duration::from_secs(60))
+        {
+            super::start_setup(dir.to_owned(), lane);
+        }
+        answer
     }
 
     pub fn hear(dir: &Path, lane: usize, audio: &[u8]) -> Result<String, &'static str> {
@@ -82,6 +113,12 @@ fn transcript(out: &str, lane: usize) -> Result<&str, &'static str> {
     ][lane];
     if code != expected {
         return Err(match code {
+            "sfs_timeout" => "認識時間切れ",
+            "sfs_error" => match fields.next() {
+                Some("1100") => "認識競合",
+                Some("1101" | "1107") => "認識接続切れ",
+                _ => "認識エラー",
+            },
             "asset" => "モデル準備中",
             "unauthorized" | "auth_pending" => "権限なし",
             "unavailable" | "unsupported" | "speech_transcriber:unsupported" => "非対応",
@@ -102,19 +139,19 @@ fn transcript(out: &str, lane: usize) -> Result<&str, &'static str> {
 pub fn warm_up(work: &Path) {
     #[cfg(target_os = "macos")]
     if !work.join("mc_ears.off").exists() {
-        let dir = work.join("mc_ears");
-        let _ = std::thread::Builder::new()
-            .name("mc-ear-setup".into())
-            .spawn(move || {
-                let _guard = SETUP.lock().unwrap_or_else(|e| e.into_inner());
-                native::warm(dir);
-            });
+        for lane in 0..2 {
+            start_setup(work.join("mc_ears").join(lane.to_string()), lane);
+        }
     }
     #[cfg(not(target_os = "macos"))]
     let _ = work;
 }
 #[cfg(target_os = "macos")]
-static SETUP: std::sync::Mutex<()> = std::sync::Mutex::new(());
+fn start_setup(dir: PathBuf, lane: usize) {
+    let _ = std::thread::Builder::new()
+        .name(format!("mc-ear-setup-{lane}"))
+        .spawn(move || native::warm(dir, lane));
+}
 
 fn safe(text: &str) -> bool {
     !text.trim().is_empty() && matches!(fuse::check_text(text, true), fuse::Verdict::Allow)
@@ -228,6 +265,17 @@ pub fn prepare(
     }))
 }
 
+// Give the local decoders endpoint context without changing playback or its timestamps.
+fn recognition_wav(rate: u32, samples: &[i16]) -> Vec<u8> {
+    let src: Vec<_> = samples.iter().map(|&x| x as f32).collect();
+    let speech = crate::audio::resample_sinc(&src, rate, 16000);
+    let peak = speech.iter().fold(0f32, |p, x| p.max(x.abs()));
+    let gain = (26000.0 / peak.max(1.0)).min(8.0);
+    let mut pcm = vec![0; 2400];
+    pcm.extend(speech.iter().map(|&v| (gain * v).round() as i16));
+    pcm.resize(pcm.len() + 8000, 0);
+    crate::audio::encode_wav_mono16(16000, &pcm)
+}
 type Job = (Arc<Board>, Arc<Vec<u8>>);
 fn worker(lane: usize) -> SyncSender<Job> {
     let (tx, rx) = sync_channel::<Job>(1);
@@ -240,13 +288,7 @@ fn worker(lane: usize) -> SyncSender<Job> {
                 }
                 let dir = board.dir.join(lane.to_string());
                 #[cfg(target_os = "macos")]
-                let answer =
-                    if lane < 2 && SETUP.try_lock().is_err() && !dir.join("setup.status").is_file()
-                    {
-                        Err("モデル準備中")
-                    } else {
-                        native::hear(&dir, lane, &pcm)
-                    };
+                let answer = native::listen(&dir, lane, &pcm);
                 #[cfg(not(target_os = "macos"))]
                 let answer: Result<String, &'static str> = {
                     let _ = (dir, pcm);
@@ -337,7 +379,7 @@ impl Board {
             return;
         }
         static WORKERS: OnceLock<[SyncSender<Job>; 3]> = OnceLock::new();
-        let wav = Arc::new(crate::audio::encode_wav_mono16(self.rate, samples));
+        let wav = Arc::new(recognition_wav(self.rate, samples));
         for (i, tx) in WORKERS
             .get_or_init(|| std::array::from_fn(worker))
             .iter()
@@ -516,7 +558,21 @@ mod tests {
         }
     }
     #[test]
+    fn asr_copy() {
+        let (rate, pcm) =
+            crate::audio::decode_wav_mono16(&recognition_wav(24000, &[1000; 24000])).unwrap();
+        assert_eq!((rate, pcm.len()), (16000, 26400));
+        assert!(pcm[..2400].iter().chain(&pcm[18400..]).all(|&x| x == 0));
+        assert!(pcm[2400..18400].iter().all(|&x| x == 8000));
+    }
+    #[test]
     fn backend_messages() {
+        assert_eq!(transcript("STATUS\tsfs_timeout", 2), Err("認識時間切れ"));
+        assert_eq!(
+            transcript("STATUS\tsfs_error\t1101", 2),
+            Err("認識接続切れ")
+        );
+        assert_eq!(transcript("STATUS\tempty", 2), Err("聞き取れず"));
         for (i, code) in [
             "speech_transcriber:ok",
             "dictation_transcriber:ok",
