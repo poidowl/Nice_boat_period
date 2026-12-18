@@ -2,7 +2,7 @@
 use std::collections::HashMap;
 const F: usize = 132;
 const PENALTY: f64 = 0.065;
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct Span {
     key: String,
     a: usize,
@@ -160,7 +160,155 @@ fn path<'a>(options: &[Vec<&'a Unit>], spans: &[&Span], joins: bool) -> Vec<&'a 
     out.reverse();
     out
 }
-fn resolve(bank: &Bank, line: &[Span], packet: &mut [u8]) -> [usize; 4] {
+// Memoize only the two searches on the immutable base bank. Supplement
+// selection, frame writing and playback still run on every request.
+#[derive(Clone)]
+struct Answer {
+    key: Vec<Span>,
+    orig: Vec<&'static Unit>,
+    chosen: Vec<&'static Unit>,
+}
+#[derive(Default)]
+struct Notebook {
+    recent: std::collections::VecDeque<Answer>,
+    hits: usize,
+    searches: usize,
+}
+impl Notebook {
+    fn recall(&mut self, key: &[Span]) -> Option<Answer> {
+        let Some(i) = self.recent.iter().position(|a| a.key == key) else {
+            self.searches += 1;
+            return None;
+        };
+        let a = self.recent.remove(i)?;
+        self.hits += 1;
+        self.recent.push_front(a.clone());
+        Some(a)
+    }
+    fn remember(&mut self, a: Answer) {
+        if self.recent.len() >= 128 {
+            self.recent.pop_back();
+        }
+        self.recent.push_front(a);
+    }
+}
+static MEMORY: std::sync::LazyLock<std::sync::Mutex<Notebook>> =
+    std::sync::LazyLock::new(Default::default);
+fn relative(spans: &[&Span]) -> Vec<Span> {
+    spans
+        .iter()
+        .map(|s| {
+            let mut m = (**s).clone();
+            m.a -= spans[0].a;
+            m.b -= spans[0].a;
+            m
+        })
+        .collect()
+}
+fn solve(bank: &'static Bank, spans: &[&Span]) -> (Vec<&'static Unit>, Vec<&'static Unit>) {
+    let key = (spans.len() <= 64).then(|| relative(spans));
+    if let Some(a) = key.as_ref().and_then(|k| MEMORY.lock().ok()?.recall(k)) {
+        return (a.orig, a.chosen);
+    }
+    let initial: Vec<_> = spans
+        .iter()
+        .map(|m| {
+            let mut pool: Vec<_> = bank[&m.key].iter().collect();
+            pool.sort_by(|a, b| rank(a, m).total_cmp(&rank(b, m)));
+            pool.truncate(24);
+            pool
+        })
+        .collect();
+    let orig = path(&initial, spans, false);
+    let pools: Vec<_> = orig
+        .iter()
+        .enumerate()
+        .map(|(j, &u)| {
+            let mut pool = vec![u];
+            let m = spans[j];
+            if spans.len() > 1
+                && !(j > 0 && adjacent(orig[j - 1], u)
+                    || j + 1 < orig.len() && adjacent(u, orig[j + 1]))
+            {
+                let mut near: Vec<_> = bank[&m.key]
+                    .iter()
+                    .filter(|v| {
+                        !std::ptr::eq(*v, u)
+                            && v.m.l == u.m.l
+                            && v.m.r == u.m.r
+                            && (v.m.h - u.m.h).abs() < 0.06
+                            && rank(v, m) <= rank(u, m) + 0.65
+                    })
+                    .collect();
+                near.sort_by(|a, b| rank(a, m).total_cmp(&rank(b, m)));
+                pool.extend(near.into_iter().take(5));
+            }
+            pool
+        })
+        .collect();
+    let chosen = path(&pools, spans, true);
+
+    if let Some(key) = key {
+        if let Ok(mut m) = MEMORY.lock() {
+            m.remember(Answer {
+                key,
+                orig: orig.clone(),
+                chosen: chosen.clone(),
+            });
+        }
+    }
+    (orig, chosen)
+}
+// Keep only aggregate final-score joins by onset class. No lines, timestamps,
+// FS01 or PCM in the report. A large jump can also be a legitimate release.
+fn observe(dir: &std::path::Path, line: &[Span], data: &[u8], supplements: usize) {
+    const CLASSES: [&str; 11] = ["k", "s", "t", "h", "p", "sh", "ch", "ts", "f", "_", "other"];
+    #[derive(Default)]
+    struct Report {
+        calls: u64,
+        clauses: u64,
+        bins: [[u64; 3]; 11],
+    }
+    static LOG: std::sync::LazyLock<std::sync::Mutex<Report>> =
+        std::sync::LazyLock::new(Default::default);
+    let Ok(mut log) = LOG.lock() else { return };
+    log.calls += 1;
+    log.clauses += supplements as u64;
+    let rows = &data[16..];
+    for pair in line.windows(2) {
+        let t = &pair[1];
+        if pair[0].b != t.a || t.a == 0 || t.b > rows.len() / F {
+            continue;
+        }
+        let pos = t.a * F;
+        let d = jump(&shape(&rows[pos - F..pos]), &shape(&rows[pos..pos + F]));
+        let c = t.key.split('/').next().unwrap_or("");
+        let bin = &mut log.bins[CLASSES
+            .iter()
+            .position(|&s| s == c)
+            .unwrap_or(CLASSES.len() - 1)];
+        bin[0] += 1;
+        bin[1] += (d * 1000.).round() as u64;
+        bin[2] += (d >= 0.65) as u64;
+    }
+    if log.calls > 2 && log.calls % 16 != 0 {
+        return;
+    }
+    let Ok(mem) = MEMORY.lock() else { return };
+    let mut report = format!(
+        "renders {} reuse {} searches {} clauses {}\nonset joins sum_distance_x1000 ge650\n",
+        log.calls, mem.hits, mem.searches, log.clauses
+    );
+    drop(mem);
+    for (name, b) in CLASSES.iter().zip(log.bins) {
+        report.push_str(&format!("{} {} {} {}\n", name, b[0], b[1], b[2]));
+    }
+    let temp = dir.join(format!("join-study.{}.tmp", std::process::id()));
+    if std::fs::write(&temp, report).is_ok() {
+        let _ = std::fs::rename(temp, dir.join("join-study.txt"));
+    }
+}
+fn resolve(bank: &'static Bank, line: &[Span], packet: &mut [u8]) -> [usize; 4] {
     let rows = &mut packet[16..];
     assert_eq!(rows.len() % F, 0);
     let valid: Vec<_> = line
@@ -172,43 +320,7 @@ fn resolve(bank: &Bank, line: &[Span], packet: &mut [u8]) -> [usize; 4] {
     let mut changes = 0;
     let mut count = 0;
     for spans in valid.chunk_by(|a, b| a.b == b.a) {
-        let initial: Vec<_> = spans
-            .iter()
-            .map(|m| {
-                let mut pool: Vec<_> = bank[&m.key].iter().collect();
-                pool.sort_by(|a, b| rank(a, m).total_cmp(&rank(b, m)));
-                pool.truncate(24);
-                pool
-            })
-            .collect();
-        let orig = path(&initial, spans, false);
-        let pools: Vec<_> = orig
-            .iter()
-            .enumerate()
-            .map(|(j, &u)| {
-                let mut pool = vec![u];
-                let m = spans[j];
-                if spans.len() > 1
-                    && !(j > 0 && adjacent(orig[j - 1], u)
-                        || j + 1 < orig.len() && adjacent(u, orig[j + 1]))
-                {
-                    let mut near: Vec<_> = bank[&m.key]
-                        .iter()
-                        .filter(|v| {
-                            !std::ptr::eq(*v, u)
-                                && v.m.l == u.m.l
-                                && v.m.r == u.m.r
-                                && (v.m.h - u.m.h).abs() < 0.06
-                                && rank(v, m) <= rank(u, m) + 0.65
-                        })
-                        .collect();
-                    near.sort_by(|a, b| rank(a, m).total_cmp(&rank(b, m)));
-                    pool.extend(near.into_iter().take(5));
-                }
-                pool
-            })
-            .collect();
-        let chosen = path(&pools, spans, true);
+        let (orig, chosen) = solve(bank, spans);
         for (i, &u) in chosen.iter().enumerate() {
             let t = spans[i];
             let n = t.b - t.a;
@@ -457,6 +569,7 @@ pub(super) fn render(text: &str, count: usize) -> Option<(Vec<u8>, [usize; 4], u
         {
             return None;
         }
+        observe(&dir, &line, data, hits);
         Some((audio, stats, hits))
     })();
     if result.is_none() {
@@ -471,6 +584,37 @@ pub(super) fn render(text: &str, count: usize) -> Option<(Vec<u8>, [usize; 4], u
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reuse_tracks_context_pitch_and_duration_but_not_absolute_position() {
+        let a = span("k/u 1 7 pau r 5 1 0").unwrap();
+        let mut b = span("k/u 51 57 pau r 5 1 0").unwrap();
+        let mut m = Notebook::default();
+        m.remember(Answer {
+            key: relative(&[&a]),
+            orig: vec![],
+            chosen: vec![],
+        });
+        assert!(m.recall(&relative(&[&b])).is_some());
+        b.h += 0.01;
+        assert!(m.recall(&relative(&[&b])).is_none());
+        b.h = a.h;
+        b.b += 1;
+        assert!(m.recall(&relative(&[&b])).is_none());
+        b.b -= 1;
+        b.r = "s".into();
+        assert!(m.recall(&relative(&[&b])).is_none());
+        for i in 1..=130 {
+            b.b = b.a + i;
+            m.remember(Answer {
+                key: relative(&[&b]),
+                orig: vec![],
+                chosen: vec![],
+            });
+        }
+        assert_eq!(m.recent.len(), 128);
+        assert!(m.recall(&relative(&[&a])).is_none());
+    }
 
     #[test]
     fn only_extra_consonant_frames_advance_high_phase() {
