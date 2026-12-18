@@ -217,6 +217,14 @@ impl BandCue {
             {
                 return Self::Opener;
             }
+            // Match カンカーン before the shorter カーン.
+            if s.contains("タリラリ")
+                || s.contains("たりらり")
+                || s.contains("カンカーン")
+                || s.contains("かんかーん")
+            {
+                return Self::VaudevilleCancan;
+            }
             if s.contains("カーン")
                 || s.contains("かーん")
                 || s.contains("ズコー")
@@ -237,13 +245,6 @@ impl BandCue {
                 || s.contains("じゃっくぽっと")
             {
                 return Self::QuizJackpot;
-            }
-            if s.contains("タリラリ")
-                || s.contains("たりらり")
-                || s.contains("カンカーン")
-                || s.contains("かんかーん")
-            {
-                return Self::VaudevilleCancan;
             }
             if s.contains("ワ、ワ")
                 || s.contains("わ、わ")

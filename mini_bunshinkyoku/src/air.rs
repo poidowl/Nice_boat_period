@@ -701,6 +701,7 @@ impl AirEngine {
             let mut pcm_chunk = vec![0i16; SAMPLES_PER_FRAME];
             let mut frame_idx = 0u64;
             let mut stage_world = StageWorld::new();
+            let mut bridge_cursor = 0usize;
             let mut ear_hold: Option<(Arc<crate::ear_board::Board>,u64)> = None;
             stage_world.enable_rust_nukumi();
             let start_clock = Instant::now();
@@ -728,6 +729,7 @@ impl AirEngine {
                         )
                     } else if st.mode == AirState::NiceBoat {
                         st.overlap_tail.clear();
+                        bridge_cursor = 0;
                         pcm_chunk.fill(0);
                         (
                             AirState::NiceBoat,
@@ -779,7 +781,27 @@ impl AirEngine {
                                 }
                             }
                         }
+                        // Keep pending speech at the FIFO head. Do not acknowledge it,
+                        // animate its mouth or advance its sample clock during the bridge.
+                        let mut waiting = false;
+                        let mut band = false;
                         if st.current.is_none() {
+                            if let Some(board) = st.queue.front().and_then(|u| u.voice_track.ears.as_ref()) {
+                                let ready = board.ready(Instant::now());
+                                let riff = board.bridge;
+                                waiting = !ready || bridge_cursor != 0;
+                                if waiting && !riff.is_empty() {
+                                    playing = true;
+                                    band = true;
+                                    band_frame(&mut pcm_chunk, riff, bridge_cursor, ready);
+                                    bridge_cursor += SAMPLES_PER_FRAME;
+                                }
+                                if ready { bridge_cursor = 0; }
+                            } else {
+                                bridge_cursor = 0;
+                            }
+                        }
+                        if st.current.is_none() && !waiting {
                             if let Some(next_utt) = st.queue.pop_front() {
                                 let ts_ms = SystemTime::now()
                                     .duration_since(UNIX_EPOCH)
@@ -888,6 +910,18 @@ impl AirEngine {
                                 st.current = None;
                             }
                             out_tup
+                        } else if band {
+                            ear_hold = None;
+                            voice_now = "ASR / House Band";
+                            (
+                                AirState::Live,
+                                crate::house_band::HOUSE_BAND_SPEAKER.to_string(),
+                                chunk_mouth_open(&pcm_chunk),
+                                SceneCue::default(),
+                                None,
+                                crate::house_band::HOUSE_BAND_BRAIN.to_string(),
+                                false,
+                            )
                         } else {
                             pcm_chunk.fill(0);
                             for slot in pcm_chunk.iter_mut() {
@@ -1558,4 +1592,23 @@ mod tests {
         assert!(off < 864_000);
         assert!(off * 1000 < i32::MAX as u64);
     }
+}
+
+
+// Finish on a single 30 fps fade frame before the MC, with no overlap.
+fn band_frame(dst: &mut [i16], riff: &[i16], cursor: usize, release: bool) {
+    let n = dst.len() as i32;
+    for (i, sample) in dst.iter_mut().enumerate() {
+        let v = riff[(cursor + i) % riff.len()];
+        *sample = if release { (v as i32 * (n - 1 - i as i32) / n) as i16 } else { v };
+    }
+}
+
+#[test]
+fn band_frame_wraps_and_releases_to_zero() {
+    let mut frame = [0; 4];
+    band_frame(&mut frame, &[100, 200, 300], 2, false);
+    assert_eq!(frame, [300, 100, 200, 300]);
+    band_frame(&mut frame, &[400], 0, true);
+    assert_eq!(frame, [300, 200, 100, 0]);
 }

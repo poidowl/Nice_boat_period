@@ -2457,7 +2457,9 @@ fn synth_utterance(
         && !work_dir.join("mc_ears.off").exists()
     {
         voice_track.ears = mini_bunshinkyoku::ear_board::prepare(
-            work_dir, spoken_kana, &timed.mora_starts_ms, total_ms, sr);
+            work_dir, spoken_kana, &timed.mora_starts_ms, total_ms, sr)
+            .map(|b| b.with_band(cue.mood != mini_bunshinkyoku::stage::ActingMood::SleepySink
+                && mini_bunshinkyoku::house_band::house_band_enabled(work_dir)));
     }
     Ok(Utterance {
         voice_track,

@@ -174,6 +174,8 @@ pub struct Board {
     times: Vec<u32>,
     dir: PathBuf,
     rate: u32,
+    started: OnceLock<std::time::Instant>,
+    pub(crate) bridge: &'static [i16],
     rows: [OnceLock<Result<Vec<Cell>, &'static str>>; 3],
 }
 pub fn prepare(
@@ -220,6 +222,8 @@ pub fn prepare(
         times,
         dir: work.join("mc_ears"),
         rate,
+        started: OnceLock::new(),
+        bridge: &[],
         rows: Default::default(),
     }))
 }
@@ -231,7 +235,7 @@ fn worker(lane: usize) -> SyncSender<Job> {
         .name(format!("mc-ear-{lane}"))
         .spawn(move || {
             while let Ok((board, pcm)) = rx.recv() {
-                if Arc::strong_count(&board) == 1 {
+                if board.rows[lane].get().is_some() || Arc::strong_count(&board) == 1 {
                     continue;
                 }
                 let dir = board.dir.join(lane.to_string());
@@ -258,11 +262,13 @@ fn worker(lane: usize) -> SyncSender<Job> {
                     }
                     Ok(align(&board.text, &letters))
                 });
-                let _ = std::fs::write(
-                    board.dir.join(lane.to_string()).join("last.status"),
-                    result.as_ref().err().copied().unwrap_or("ok"),
-                );
-                let _ = board.rows[lane].set(result);
+                let status = result.as_ref().err().copied().unwrap_or("ok");
+                if board.rows[lane].set(result).is_ok() {
+                    let _ = std::fs::write(
+                        board.dir.join(lane.to_string()).join("last.status"),
+                        status,
+                    );
+                }
             }
         });
     tx
@@ -274,7 +280,62 @@ fn page(cols: &[[Option<char>; 4]]) -> &[[Option<char>; 4]] {
     &cols[cols.len().saturating_sub(1) / WIDTH * WIDTH..]
 }
 impl Board {
+    // Called on the producer, never under the mixer's lock.
+    pub fn with_band(self: Arc<Self>, enabled: bool) -> Arc<Self> {
+        use crate::{house_band as band, kuda};
+        static RIFF: OnceLock<Vec<i16>> = OnceLock::new();
+        let mut board = self;
+        if enabled {
+            let riff = RIFF.get_or_init(|| {
+                let cue = band::BandCue::RescueSwing;
+                let (title, kana) = (
+                    "♪ ズンチャッ、パラッパ",
+                    "ずんちゃっ、ぱらっぱ、ずんちゃっ、ぱっぱ",
+                );
+                let mut opts = kuda::default_speaker_options(band::HOUSE_BAND_SPEAKER);
+                band::configure_kuda_options(&mut opts, cue.as_str(), title, kana);
+                let Ok((sr, pcm, _)) = kuda::synth_utterance_pcm(kana, &opts, &[]) else {
+                    return vec![];
+                };
+                if sr != crate::audio::SAMPLE_RATE {
+                    return vec![];
+                }
+                let start = crate::air::voiced_start_sample(&pcm);
+                let end = crate::air::voiced_end_sample(&pcm);
+                let mut audio = pcm.get(start..end).unwrap_or_default().to_vec();
+                let len = audio.len();
+                for (i, s) in audio.iter_mut().enumerate() {
+                    let fade = i.min(len - 1 - i).min(240) as i32;
+                    *s = (*s as i32 * fade / 480) as i16;
+                }
+                audio
+            });
+            if let Some(b) = Arc::get_mut(&mut board) {
+                b.bridge = riff;
+            }
+        }
+        board
+    }
+
+    // Deadline starts at submission, so earlier turns count towards the wait.
+    pub(crate) fn ready(&self, now: std::time::Instant) -> bool {
+        let Some(start) = self.started.get() else {
+            return true;
+        };
+        if now.saturating_duration_since(*start) >= std::time::Duration::from_millis(5300) {
+            for row in &self.rows {
+                if row.get().is_none() {
+                    let _ = row.set(Err("時間切れ"));
+                }
+            }
+        }
+        self.rows.iter().all(|r| r.get().is_some())
+    }
+
     pub fn listen(self: &Arc<Self>, samples: &[i16]) {
+        if self.started.set(std::time::Instant::now()).is_err() {
+            return;
+        }
         static WORKERS: OnceLock<[SyncSender<Job>; 3]> = OnceLock::new();
         let wav = Arc::new(crate::audio::encode_wav_mono16(self.rate, samples));
         for (i, tx) in WORKERS
@@ -410,6 +471,35 @@ fn rect(f: &mut [u8], x: usize, y: usize, w: usize, h: usize, c: [u8; 3]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn wait_for_all_and_freeze_timeout() {
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let board = prepare(Path::new("."), "ぬくみ", &[0, 100, 200], 300, 24000)
+            .unwrap()
+            .with_band(true);
+        assert!(board.bridge.iter().any(|s| s.unsigned_abs() > 200));
+        board.started.set(now).unwrap();
+        board.rows[0].set(Err("非対応")).unwrap_or_default();
+        board.rows[1]
+            .set(Ok(align(&board.text, &kana("ぬみ"))))
+            .unwrap_or_default();
+        assert!(!board.ready(now));
+        assert!(board.ready(now + Duration::from_secs(6)));
+        assert!(board.rows[2]
+            .set(Ok(align(&board.text, &board.text)))
+            .is_err());
+        assert!(matches!(board.rows[2].get(), Some(Err("時間切れ"))));
+        let b = prepare(Path::new("."), "つぎ", &[], 300, 24000)
+            .unwrap()
+            .with_band(false);
+        assert!(b.bridge.is_empty());
+        b.started.set(now).unwrap();
+        for r in &b.rows {
+            let _ = r.set(Ok(align(&b.text, &b.text)));
+        }
+        assert!(b.ready(now));
+    }
     #[test]
     fn fixed_pages() {
         let cols: Vec<_> = "あいうえおかきくけこさしすせそたちつてとなにぬねのはひふへ"
