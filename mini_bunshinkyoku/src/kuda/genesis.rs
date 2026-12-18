@@ -70,6 +70,32 @@ fn frame(u: &Unit, j: usize, n: usize) -> &[u8] {
         * F;
     &u.data[k..k + F]
 }
+// A copied analysis window would replay the same burst every 10 ms.
+// Advance high partials only on extra copies, relative to the original.
+fn write_unit(rows: &mut [u8], u: &Unit, t: &Span) {
+    let n = t.b - t.a;
+    let mut copies = 0usize;
+    for j in 0..n {
+        let src = frame(u, j, n);
+        let at = (t.a + j) * F;
+        let dst = &mut rows[at..at + F];
+        dst.copy_from_slice(src);
+        if j == 0 || t.key.starts_with("_/") || !std::ptr::eq(src, frame(u, j - 1, n)) {
+            copies = 0;
+            continue;
+        }
+        copies += 1;
+        for peak in dst[..96].chunks_exact_mut(4) {
+            let q = u16::from_le_bytes([peak[0], peak[1]]) as usize;
+            if q >= 3000 * 4 && peak[2] != 0 {
+                // Quarter Hz, 10 ms hop, 256 phase steps per cycle.
+                let step = ((q % 400) * copies * 256 + 200) / 400;
+                peak[3] = peak[3].wrapping_add(step as u8);
+            }
+        }
+    }
+}
+
 fn best(v: &[f64]) -> usize {
     (0..v.len()).min_by(|&a, &b| v[a].total_cmp(&v[b])).unwrap()
 }
@@ -200,9 +226,7 @@ fn resolve(bank: &Bank, line: &[Span], packet: &mut [u8]) -> [usize; 4] {
                 count += 1;
             }
             changes += (!std::ptr::eq(u, orig[i])) as usize;
-            for j in 0..n {
-                rows[(t.a + j) * F..(t.a + j + 1) * F].copy_from_slice(frame(u, j, n));
-            }
+            write_unit(rows, u, t);
         }
     }
     debug_assert!(after <= before + 1e-7);
@@ -300,10 +324,7 @@ fn apply_clauses(extra: &Bank, line: &[Span], data: &mut [u8]) -> usize {
         }
         hits += 1;
         for (u, t) in chosen.iter().zip(clause) {
-            for j in 0..t.b - t.a {
-                let offset = (t.a + j) * F;
-                rows[offset..offset + F].copy_from_slice(frame(u, j, t.b - t.a));
-            }
+            write_unit(rows, u, t);
         }
     }
     hits
@@ -450,6 +471,29 @@ pub(super) fn render(text: &str, count: usize) -> Option<(Vec<u8>, [usize; 4], u
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_extra_consonant_frames_advance_high_phase() {
+        let mut m = span("s/a 0 1 pau pau 5 1 1").unwrap();
+        let mut data = vec![17; F];
+        // 3025 Hz advances a quarter cycle per hop. 2025 Hz stays untouched.
+        data[..8].copy_from_slice(&[68, 47, 100, 240, 164, 31, 100, 240]);
+        let u = Unit {
+            m: m.clone(),
+            src: 0,
+            data,
+        };
+        m.b = 3;
+        let mut rows = vec![0; F * 3];
+        write_unit(&mut rows, &u, &m);
+        let mut want = u.data.repeat(3);
+        want[F + 3] = 48;
+        want[2 * F + 3] = 112;
+        assert_eq!(rows, want);
+        m.key = "_/a".into();
+        write_unit(&mut rows, &u, &m);
+        assert_eq!(rows, u.data.repeat(3));
+    }
 
     #[test]
     fn prefer_less_retiming_for_consonants() {
