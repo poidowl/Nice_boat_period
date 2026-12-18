@@ -940,7 +940,7 @@ impl AirEngine {
                                 }
                             });
                         });
-                        voice_badge(&mut frame_buf,&format!("MAXI JOIN LOSS {a}->{b}"));
+                        voice_badge(&mut frame_buf,&format!("SPK2 JOIN LOSS {a}->{b}"));
                     } else {
                         voice_badge(&mut frame_buf,voice_now);
                     }

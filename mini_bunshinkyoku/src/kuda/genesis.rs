@@ -351,7 +351,7 @@ use std::{
     process::{Command, Stdio},
     sync::OnceLock,
 };
-const BRIDGE: &str = include_str!("genesis.cjs");
+const BRIDGE: &str = concat!(include_str!("genesis.cjs"), "\n", include_str!("sparkless_v2.cjs"));
 fn node(mode: &str, text: &str) -> Option<std::process::Child> {
     [
         "node",

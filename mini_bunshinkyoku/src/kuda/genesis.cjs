@@ -13,13 +13,12 @@ if(['bank','clauses'].includes(process.argv[1])){
 }else{
 const crypto=require('node:crypto')
 for(const [name,sha] of Object.entries({
- 'spark.cjs':'5f9b475ef07bdaad8ccd704ef47193841d8a5808739641e0182298ecec66faa0',
  'dsp.cjs':'025cbab4b919c8991e7616de8499a76066028a2e700b20080afc1d66e66ab360',
  'speak.cjs':'536f74ea36dd804c2b021d1241bb5708c0954285400458cb874eff9ca2abccf0'
 })) {
  if(crypto.createHash('sha256').update(fs.readFileSync(pilot+'/'+name)).digest('hex')!==sha)throw Error('pilot mismatch '+name)
 }
-const decode=require(pilot+'/spark.cjs')
+const decode=sparklessV2()
 const raw=fs.readFileSync(pilot+'/speak.cjs','utf8').split("const fs=require('fs');")[0]
 const sing=new Function('require',raw+'\nreturn sing;')(require('node:module').createRequire(pilot+'/speak.cjs'))
 const even=x=>x%1===.5?Math.floor(x)+(Math.floor(x)%2):Math.round(x)
