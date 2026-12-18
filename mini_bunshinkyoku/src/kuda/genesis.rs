@@ -21,8 +21,11 @@ struct Unit {
 type Bank = HashMap<String, Vec<Unit>>;
 fn rank(u: &Unit, t: &Span) -> f64 {
     let m = &u.m;
+    // Nearest-frame retiming can skip consonant attacks. Prefer a closer
+    // duration when the query has a consonant. Keep vowel scoring intact.
+    let duration = if t.key.starts_with("_/") { 0.32 } else { 0.8 };
     3. * ((m.l != t.l) as u8 + (m.r != t.r) as u8) as f64
-        + (m.b - m.a).abs_diff(t.b - t.a) as f64 * 0.32
+        + (m.b - m.a).abs_diff(t.b - t.a) as f64 * duration
         + 10. * (m.h - t.h).abs()
         + 1.2 * (m.s != t.s) as u8 as f64
         + 1.6 * (m.e != t.e) as u8 as f64
@@ -351,6 +354,19 @@ pub(super) fn render(text: &str, count: usize) -> Option<(Vec<u8>, [usize; 4])> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefer_less_retiming_for_consonants() {
+        for (key, expected) in [("k/a", 0.8), ("_/a", 0.32)] {
+            let target = span(&format!("{key} 10 20 i u 5 1 0")).unwrap();
+            let mut unit = Unit { m: target.clone(), src: 0, data: vec![] };
+            assert_eq!(rank(&unit, &target), 0.);
+            for end in [19, 21] {
+                unit.m.b = end;
+                assert_eq!(rank(&unit, &target), expected);
+            }
+        }
+    }
 
     #[test]
     fn reject_invalid_spans() {
