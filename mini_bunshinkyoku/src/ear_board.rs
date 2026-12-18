@@ -549,7 +549,8 @@ impl Board {
                 // Ignore blank padding in another recognizer's insertion column.
                 if row > 0 && col[row] != col[0] {
                     if col[row].is_none() {
-                        rect(frame, x + 9, y + 60, 30, 5, color);
+                        // Solid square, centered in the 48px kana cell, even without a font glyph.
+                        rect(frame, x + 8, y + 20, 32, 32, color);
                     } else {
                         rect(frame, x + 3, y + 62, 42, 3, color);
                     }
@@ -727,7 +728,11 @@ mod tests {
         }
         assert_eq!(pixel(1, 1, 63), [14, 22, 42]); // blank insertion padding
         assert_eq!(pixel(2, 1, 63), [255, 170, 0]); // insertion
-        assert_eq!(pixel(1, 2, 60), [255, 170, 0]); // omission
+        assert_eq!(pixel(1, 1, 36), [14, 22, 42]); // no square for padding
+        for dy in 20..52 {
+            assert_eq!(pixel(1, 2, dy), [255, 170, 0]); // omission
+        }
+        assert_eq!(pixel(1, 2, 60), [14, 22, 42]);
         assert_eq!(pixel(3, 2, 63), [255, 170, 0]); // substitution
         if let Ok(path) = std::env::var("EAR_PREVIEW") {
             std::fs::write(path, frame).unwrap();
