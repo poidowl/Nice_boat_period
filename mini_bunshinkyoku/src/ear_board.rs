@@ -599,8 +599,26 @@ impl Board {
                 }
             }
         }
-        // Center the separator in the gap below the reference, clear of both glyph rows.
-        rect(frame, 20, 215, 820, 8, [235, 242, 255]);
+        slash(frame, ms);
+    }
+}
+
+// One sweep per utterance. The audio cursor also handles dropped video frames.
+fn slash(frame: &mut [u8], ms: u32) {
+    const SWEEP: u32 = 200;
+    let tip = (1280 * ms.min(SWEEP) / SWEEP) as usize;
+    rect(frame, 0, 215, tip, 8, [235, 242, 255]);
+    if ms >= SWEEP {
+        return;
+    }
+    for (length, y, height, color) in [
+        (200, 215, 8, [107, 211, 255]),
+        (144, 217, 4, [255, 255, 255]),
+        (36, 214, 10, [189, 239, 255]),
+        (14, 213, 12, [255, 255, 255]),
+    ] {
+        let width = tip.min(length);
+        rect(frame, tip - width, y, width, height, color);
     }
 }
 fn rect(f: &mut [u8], x: usize, y: usize, w: usize, h: usize, c: [u8; 3]) {
@@ -740,6 +758,20 @@ mod tests {
         assert_eq!(next.visible(150), &['つ', 'ぎ']);
         assert!(next.rows[0].get().is_none());
         assert!(prepare(Path::new("."), "", &[], 300, 24000).is_none());
+    }
+    #[test]
+    fn full_width_sweep_once() {
+        for ms in [0, 33, 66, 100, 133, 166, 200, 201, u32::MAX] {
+            let mut frame = vec![0; 1280 * 720 * 3];
+            slash(&mut frame, ms);
+            let row = &frame[219 * 3840..220 * 3840];
+            let end = (ms.min(200) * 1280 / 200) as usize * 3;
+            assert!(row[..end].iter().all(|&v| v > 0));
+            assert!(row[end..].iter().all(|&v| v == 0));
+            if ms >= 200 {
+                assert!(row.chunks_exact(3).all(|p| p == [235, 242, 255]));
+            }
+        }
     }
     #[test]
     fn fixed_diagonals() {
