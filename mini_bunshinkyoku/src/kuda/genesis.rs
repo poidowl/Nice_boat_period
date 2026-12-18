@@ -1,0 +1,362 @@
+// Standard-library-only FS01 path search. One frame = 10 ms.
+use std::collections::HashMap;
+const F: usize = 132;
+const PENALTY: f64 = 0.065;
+#[derive(Clone)]
+struct Span {
+    key: String,
+    a: usize,
+    b: usize,
+    l: String,
+    r: String,
+    h: f64,
+    s: bool,
+    e: bool,
+}
+struct Unit {
+    m: Span,
+    src: usize,
+    data: Vec<u8>,
+}
+type Bank = HashMap<String, Vec<Unit>>;
+fn rank(u: &Unit, t: &Span) -> f64 {
+    let m = &u.m;
+    3. * ((m.l != t.l) as u8 + (m.r != t.r) as u8) as f64
+        + (m.b - m.a).abs_diff(t.b - t.a) as f64 * 0.32
+        + 10. * (m.h - t.h).abs()
+        + 1.2 * (m.s != t.s) as u8 as f64
+        + 1.6 * (m.e != t.e) as u8 as f64
+}
+fn adjacent(u: &Unit, v: &Unit) -> bool {
+    u.src == v.src && u.m.b == v.m.a
+}
+fn shape(frame: &[u8]) -> [f64; 16] {
+    let mut bins = [0.; 16];
+    for j in 0..60 {
+        let (hz, q) = if j < 24 {
+            let p = j * 4;
+            (
+                u16::from_le_bytes([frame[p], frame[p + 1]]) as f64 * 0.25,
+                frame[p + 2],
+            )
+        } else {
+            (
+                400. * 30f64.powf((j as f64 - 23.5) / 36.) - 200.,
+                frame[96 + j - 24],
+            )
+        };
+        if q != 0 {
+            bins[((4. * (1. + hz / 500.).log2()) as usize).min(15)] +=
+                10f64.powf((q as f64 - 210.) / 20.);
+        }
+    }
+    let sum = bins.iter().sum::<f64>().max(1e-15);
+    bins.map(|v| (v / sum).sqrt())
+}
+fn jump(a: &[f64; 16], b: &[f64; 16]) -> f64 {
+    a.iter()
+        .zip(b)
+        .map(|(x, y)| (x - y) * (x - y))
+        .sum::<f64>()
+        .sqrt()
+        / 2f64.sqrt()
+}
+fn frame(u: &Unit, j: usize, n: usize) -> &[u8] {
+    let k = (((j as f64 + 0.5) * (u.m.b - u.m.a) as f64 / n as f64) as usize)
+        .min(u.m.b - u.m.a - 1)
+        * F;
+    &u.data[k..k + F]
+}
+fn best(v: &[f64]) -> usize {
+    (0..v.len()).min_by(|&a, &b| v[a].total_cmp(&v[b])).unwrap()
+}
+fn path<'a>(options: &[Vec<&'a Unit>], spans: &[&Span], joins: bool) -> Vec<&'a Unit> {
+    let mut history = vec![];
+    let mut costs = vec![];
+    let mut ends = vec![];
+    for (i, pool) in options.iter().enumerate() {
+        let t = spans[i];
+        let n = t.b - t.a;
+        let mut back = vec![];
+        let mut next = vec![];
+        for (k, &u) in pool.iter().enumerate() {
+            let mut min = f64::INFINITY;
+            let mut idx = 0;
+            if i > 0 {
+                let start = if joins {
+                    shape(frame(u, 0, n))
+                } else {
+                    [0.; 16]
+                };
+                for (j, &old) in costs.iter().enumerate() {
+                    let cost = old
+                        + if joins {
+                            jump(&ends[j], &start)
+                        } else if adjacent(options[i - 1][j], u) {
+                            0.
+                        } else {
+                            5.
+                        };
+                    if cost < min {
+                        min = cost;
+                        idx = j;
+                    }
+                }
+            } else {
+                min = 0.;
+            }
+            next.push(
+                min + if !joins {
+                    rank(u, t)
+                } else if k == 0 {
+                    0.
+                } else {
+                    PENALTY
+                },
+            );
+            back.push(idx);
+        }
+        if joins {
+            ends = pool.iter().map(|u| shape(frame(u, n - 1, n))).collect();
+        }
+        costs = next;
+        history.push(back);
+    }
+    let mut k = best(&costs);
+    let mut out = vec![];
+    for i in (0..options.len()).rev() {
+        out.push(options[i][k]);
+        k = history[i][k];
+    }
+    out.reverse();
+    out
+}
+fn resolve(bank: &Bank, line: &[Span], packet: &mut [u8]) -> [usize; 4] {
+    let rows = &mut packet[16..];
+    assert_eq!(rows.len() % F, 0);
+    let valid: Vec<_> = line
+        .iter()
+        .filter(|m| m.b > m.a && m.b <= rows.len() / F && bank.contains_key(&m.key))
+        .collect();
+    let mut before = 0.;
+    let mut after = 0.;
+    let mut changes = 0;
+    let mut count = 0;
+    for spans in valid.chunk_by(|a, b| a.b == b.a) {
+        let initial: Vec<_> = spans
+            .iter()
+            .map(|m| {
+                let mut pool: Vec<_> = bank[&m.key].iter().collect();
+                pool.sort_by(|a, b| rank(a, m).total_cmp(&rank(b, m)));
+                pool.truncate(24);
+                pool
+            })
+            .collect();
+        let orig = path(&initial, spans, false);
+        let pools: Vec<_> = orig
+            .iter()
+            .enumerate()
+            .map(|(j, &u)| {
+                let mut pool = vec![u];
+                let m = spans[j];
+                if spans.len() > 1
+                    && !(j > 0 && adjacent(orig[j - 1], u)
+                        || j + 1 < orig.len() && adjacent(u, orig[j + 1]))
+                {
+                    let mut near: Vec<_> = bank[&m.key]
+                        .iter()
+                        .filter(|v| {
+                            !std::ptr::eq(*v, u)
+                                && v.m.l == u.m.l
+                                && v.m.r == u.m.r
+                                && (v.m.h - u.m.h).abs() < 0.06
+                                && rank(v, m) <= rank(u, m) + 0.65
+                        })
+                        .collect();
+                    near.sort_by(|a, b| rank(a, m).total_cmp(&rank(b, m)));
+                    pool.extend(near.into_iter().take(5));
+                }
+                pool
+            })
+            .collect();
+        let chosen = path(&pools, spans, true);
+        for (i, &u) in chosen.iter().enumerate() {
+            let t = spans[i];
+            let n = t.b - t.a;
+            if i > 0 {
+                let p = spans[i - 1];
+                let len = p.b - p.a;
+                before += jump(
+                    &shape(frame(orig[i - 1], len - 1, len)),
+                    &shape(frame(orig[i], 0, n)),
+                );
+                after += jump(
+                    &shape(frame(chosen[i - 1], len - 1, len)),
+                    &shape(frame(u, 0, n)),
+                );
+                count += 1;
+            }
+            changes += (!std::ptr::eq(u, orig[i])) as usize;
+            for j in 0..n {
+                rows[(t.a + j) * F..(t.a + j + 1) * F].copy_from_slice(frame(u, j, n));
+            }
+        }
+    }
+    debug_assert!(after <= before + 1e-7);
+    let scaled = |x: f64| (1000. * x / count.max(1) as f64).round_ties_even() as usize;
+    [scaled(before), scaled(after), count, changes]
+}
+
+use std::{
+    io::{BufRead, BufReader, Read, Write},
+    process::{Command, Stdio},
+    sync::OnceLock,
+};
+const BRIDGE: &str = include_str!("genesis.cjs");
+fn node(mode: &str, text: &str) -> Option<std::process::Child> {
+    [
+        "node",
+        "/opt/homebrew/bin/node",
+        "/usr/local/bin/node",
+        "/usr/bin/node",
+    ]
+    .iter()
+    .find_map(|exe| {
+        Command::new(exe)
+            .args(["-e", BRIDGE, "--", mode, text])
+            .env_remove("NODE_OPTIONS")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()
+    })
+}
+fn span(s: &str) -> Option<Span> {
+    let mut v = s.split_whitespace();
+    let m = Span {
+        key: v.next()?.into(),
+        a: v.next()?.parse().ok()?,
+        b: v.next()?.parse().ok()?,
+        l: v.next()?.into(),
+        r: v.next()?.into(),
+        h: v.next()?.parse().ok()?,
+        s: v.next()? == "1",
+        e: v.next()? == "1",
+    };
+    (m.h.is_finite() && m.b > m.a && m.b < 1_000_000 && v.next().is_none()).then_some(m)
+}
+fn load() -> Option<Bank> {
+    let mut child = node("bank", "")?;
+    let mut read = || -> Option<Bank> {
+        let mut bank = Bank::new();
+        for row in BufReader::new(child.stdout.take()?).lines() {
+            let row = row.ok()?;
+            let (src, rest) = row.split_once(' ')?;
+            let (meta, hex) = rest.split_once('|')?;
+            let m = span(meta)?;
+            if !hex.is_ascii() || hex.len() != (m.b - m.a) * F * 2 {
+                return None;
+            }
+            let data = (0..hex.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&hex[i..i + 2], 16))
+                .collect::<Result<Vec<_>, _>>()
+                .ok()?;
+            bank.entry(m.key.clone()).or_default().push(Unit {
+                src: src.parse().ok()?,
+                m,
+                data,
+            });
+        }
+        (!bank.is_empty()).then_some(bank)
+    };
+    let result = read();
+    if !child.wait().ok()?.success() {
+        return None;
+    }
+    result
+}
+fn word(r: &mut impl Read) -> Option<usize> {
+    let mut b = [0; 4];
+    r.read_exact(&mut b).ok()?;
+    Some(u32::from_le_bytes(b) as usize)
+}
+pub(super) fn render(text: &str, count: usize) -> Option<(Vec<u8>, [usize; 4])> {
+    if count == 0 || std::env::var("NUKUMI_GENESIS").as_deref() == Ok("0") {
+        return None;
+    }
+    let dir =
+        std::path::PathBuf::from(std::env::var_os("HOME")?).join(".local/share/nukumi-genesis");
+    if !dir.join("current/credit.txt").is_file()
+        || !dir.join("current/join.ready").exists()
+        || ["off", "join.off", "path.off"]
+            .iter()
+            .any(|x| dir.join(x).exists())
+    {
+        return None;
+    }
+    static BANK: OnceLock<Bank> = OnceLock::new();
+    if BANK.get().is_none() {
+        let _ = BANK.set(load()?);
+    }
+    let bank = BANK.get()?;
+    let mut child = node("speak", text)?;
+    let result = (|| {
+        let mut reader = child.stdout.take()?;
+        let n = word(&mut reader)?;
+        if !(17..=16_777_216).contains(&n) {
+            return None;
+        }
+        let mut body = vec![0; n];
+        reader.read_exact(&mut body).ok()?;
+        let i = body.iter().position(|&b| b == 0)?;
+        let line = std::str::from_utf8(&body[..i])
+            .ok()?
+            .lines()
+            .map(span)
+            .collect::<Option<Vec<_>>>()?;
+        let data = &mut body[i + 1..];
+        if line.len() != count
+            || data.get(..4)? != b"FS01"
+            || data.len() != 16 + word(&mut data.get(12..)?)? * F
+            || !line
+                .iter()
+                .any(|t| bank.contains_key(&t.key) && t.b <= (data.len() - 16) / F)
+        {
+            return None;
+        }
+        let stats = resolve(bank, &line, data);
+        child.stdin.take()?.write_all(data).ok()?;
+        let mut audio = vec![];
+        reader.take(64 * 1024 * 1024).read_to_end(&mut audio).ok()?;
+        if audio.len() < 4 + 8 * count + 960
+            || audio.len() >= 64 * 1024 * 1024
+            || word(&mut audio.as_slice())? != count * 2
+            || (audio.len() - 4 - 8 * count) % 960 != 0
+        {
+            return None;
+        }
+        Some((audio, stats))
+    })();
+    if result.is_none() {
+        let _ = child.kill();
+    }
+    if !child.wait().ok()?.success() {
+        return None;
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reject_invalid_spans() {
+        assert!(span("k/a 10 11 i u 5 1 0").is_some());
+        for row in ["k/a 11 10 i u 5 1 0", "k/a 10 10 i u 5 1 0", "k/a 10 11 i u NaN 1 0"] {
+            assert!(span(row).is_none());
+        }
+    }
+}

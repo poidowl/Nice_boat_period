@@ -1,0 +1,99 @@
+'use strict'
+const fs=require('node:fs'),path=require('node:path')
+const dir=path.join(require('node:os').homedir(),'.local/share/nukumi-genesis/current'),pilot=dir+'/pilot'
+const timer=setTimeout(()=>process.exit(1),5000)
+if(process.argv[1]==='bank'){
+ async function streamBank(){
+ for(const [[c,v],[l,r,h,s,e],i,a,b,hex] of JSON.parse(fs.readFileSync(dir+'/units.json','utf8'))){
+  if(!(b>a&&a>=0&&hex.length===264*(b-a)&&/^[0-9a-f]+$/.test(hex)))throw Error('invalid span')
+  if(!process.stdout.write([i,(c||'_')+'/'+v,a,b,l,r,h,+s,+e].join(' ')+'|'+hex+'\n')) await require('node:events').once(process.stdout,'drain')
+ }
+ }
+ streamBank().then(()=>clearTimeout(timer)).catch(()=>process.exit(1))
+}else{
+const crypto=require('node:crypto')
+for(const [name,sha] of Object.entries({
+ 'spark.cjs':'5f9b475ef07bdaad8ccd704ef47193841d8a5808739641e0182298ecec66faa0',
+ 'dsp.cjs':'025cbab4b919c8991e7616de8499a76066028a2e700b20080afc1d66e66ab360',
+ 'speak.cjs':'536f74ea36dd804c2b021d1241bb5708c0954285400458cb874eff9ca2abccf0'
+})) {
+ if(crypto.createHash('sha256').update(fs.readFileSync(pilot+'/'+name)).digest('hex')!==sha)throw Error('pilot mismatch '+name)
+}
+const decode=require(pilot+'/spark.cjs')
+const raw=fs.readFileSync(pilot+'/speak.cjs','utf8').split("const fs=require('fs');")[0]
+const sing=new Function('require',raw+'\nreturn sing;')(require('node:module').createRequire(pilot+'/speak.cjs'))
+const even=x=>x%1===.5?Math.floor(x)+(Math.floor(x)%2):Math.round(x)
+function score(line){
+ let t=9,spans=[],marks=[],base=[]
+ for(let j=0;j<line.length;j++){
+  let [r,c,v,dc,dv,h,i,n,,q]=line[j],a=even(t*256/240)
+  dc=even(dc*93.75); dv=even(dv*93.75); t+=dc+dv
+  base.push([r,c,v,dc*256/240,dv*256/240,h])
+  if(q&&i===n-1&&h&&'aiueo'.includes(v))base.push([r,null,v,0,14*256/240,Math.min(h+.3,6.5)])
+  if(v==='pau')continue
+  const b=even(t*256/240),next=line[j+1]
+  marks.push(a,b)
+  spans.push([(c||'_')+'/'+v,a,b,j?line[j-1][2]:'pau',next?(next[1]||next[2]):'pau',h,+(i===0),+(i===n-1)].join(' '))
+ }
+ return {marks,body:Buffer.concat([Buffer.from(spans.join('\n')+'\0'),Buffer.from(sing(base).koe)])}
+}
+// Match NumPy float32 eight-accumulator reductions, in one contiguous slice.
+function sum32(x){
+ const f=Math.fround
+ function block(i,n){
+  if(n<8){let s=0;for(let j=0;j<n;j++)s=f(s+x[i+j]);return s}
+  if(n>128){const l=Math.floor(n/16)*8;return f(block(i,l)+block(i+l,n-l))}
+  let b=new Float32Array(8),j=0
+  for(;j+8<=n;j+=8)for(let k=0;k<8;k++)b[k]+=x[i+j+k]
+  const four=k=>f(f(b[k]+b[k+1])+f(b[k+2]+b[k+3]))
+  let s=f(four(0)+four(4))
+  for(;j<n;j++)s=f(s+x[i+j])
+  return s
+ }
+ return block(0,x.length)
+}
+function pcm(koe){
+ const x=decode(koe,{restartAfterRest:true}),y=Buffer.alloc(x.length*2)
+ let peak=0,m=0,s=0
+ for(const v of x){peak=Math.max(peak,Math.abs(v));}
+ m=Math.fround(sum32(x)/x.length)
+ s=sum32(x.map(v=>Math.fround(v-m)**2))
+ if(!(s>0&&Number.isFinite(s)))throw Error('invalid PCM')
+ const f=Math.fround,g=f(Math.min(f(.78)/peak,f(.06)/f(Math.sqrt(f(s/x.length)))))
+ for(let i=0;i<x.length;i++){let v=f(f(x[i]*g)*32767);y.writeInt16LE(Math.sign(v)*even(Math.abs(v)),2*i)}
+ return y
+}
+async function query(text){
+ const speaker=Number(process.env.NUKUMI_STYLE || 69)
+ if(!Number.isSafeInteger(speaker)||speaker<0)throw Error('set NUKUMI_STYLE')
+ if(!text.trim()||text.length>2048)throw Error('text length')
+ const u=new URL('http://127.0.0.1:50021/audio_query')
+ u.search=new URLSearchParams({speaker,text})
+ const res=await fetch(u,{method:'POST',redirect:'error',signal:AbortSignal.timeout(3500)})
+ if(!res.ok)throw Error('query '+res.status)
+ return rows(await res.json())
+}
+function rows(q){
+ const out=[]
+ for(const a of q.accent_phrases){
+ a.moras.forEach((m,i)=>out.push([m.text,m.consonant??null,m.vowel,m.consonant_length||0,m.vowel_length,m.pitch,i,a.moras.length,a.accent,a.is_interrogative]))
+ if(a.pause_mora)out.push(['、',null,'pau',0,a.pause_mora.vowel_length,0,0,0,0,false])
+ }
+ return out
+}
+async function speak(){
+ const text=process.argv[2].replace(/[…・　 ]+/gu,"、").replace(/^[、。！？,.!?]+/u,"")
+ const {marks,body}=score(await query(text))
+ const len=Buffer.alloc(4);len.writeUInt32LE(body.length)
+ process.stdout.write(len);process.stdout.write(body)
+ const parts=[]
+ for await(const chunk of process.stdin)parts.push(chunk)
+ const audio=pcm(Buffer.concat(parts))
+ if(!marks.length||marks.at(-1)>=audio.length/960)throw Error('alignment')
+ const head=Buffer.alloc(4+marks.length*4)
+ ;[marks.length,...marks].forEach((v,i)=>head.writeUInt32LE(v,i*4))
+ process.stdout.write(head);process.stdout.write(audio)
+ clearTimeout(timer)
+}
+speak().catch(()=>process.exit(1))
+}

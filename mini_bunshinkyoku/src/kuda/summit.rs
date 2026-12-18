@@ -857,25 +857,24 @@ use crate::kuda::{mouth_spans, text, MoraEvent, TimedUtterance};
 
 // AKINA 0.12 compiler + synthetic whisper atlas + Sparkless, embedded in
 // the binary so an atomic station update cannot pair mismatched versions.
+#[path="genesis.rs"]
+mod genesis;
 fn whisper(text: &str, timing: &[TimedMora], events: &mut [MoraEvent]) -> Option<TimedUtterance> {
     use std::process::{Command, Stdio};
     use std::io::Write;
-    let mut child = ["node", "/opt/homebrew/bin/node", "/usr/local/bin/node", "/usr/bin/node"]
-        .iter().find_map(|exe| Command::new(exe).arg("-").arg(text)
-            .env_remove("NODE_OPTIONS").stdin(Stdio::piped()).stdout(Stdio::piped())
-            .stderr(Stdio::piped()).spawn().ok())?;
-    let sent = child.stdin.take()?.write_all(include_bytes!("akina.cjs"));
-    let output = child.wait_with_output().ok()?;
-    if sent.is_err() || !output.status.success() { return None; }
-    let genesis = output.stderr.ends_with(b"GENESIS01");
-    if genesis {
-        let log = String::from_utf8_lossy(&output.stderr);
-        let mut values = log.split_whitespace().take(2).map(|v| v.parse::<u16>());
-        if let (Some(Ok(a)),Some(Ok(b))) = (values.next(), values.next()) {
-            crate::kuda::record_join_loss((a,b));
-        }
-    }
-    let bytes = output.stdout;
+    let (bytes,genesis) = if let Some((pcm,stats))=genesis::render(text,events.len()) {
+        if stats[2]>0 {crate::kuda::record_join_loss((stats[0] as u16,stats[1] as u16));}
+        (pcm,true)
+    } else {
+        let mut child = ["node", "/opt/homebrew/bin/node", "/usr/local/bin/node", "/usr/bin/node"]
+            .iter().find_map(|exe| Command::new(exe).arg("-").arg(text)
+                .env_remove("NODE_OPTIONS").stdin(Stdio::piped()).stdout(Stdio::piped())
+                .stderr(Stdio::piped()).spawn().ok())?;
+        let sent = child.stdin.take()?.write_all(include_bytes!("akina.cjs"));
+        let output = child.wait_with_output().ok()?;
+        if sent.is_err() || !output.status.success() { return None; }
+        (output.stdout,false)
+    };
     let word = |i: usize| -> Option<usize> {
         Some(u32::from_le_bytes(bytes.get(i..i+4)?.try_into().ok()?) as usize)
     };

@@ -2664,44 +2664,12 @@ var base = process.env.AKINA_ATLAS || import_node_path.default.join(import_node_
 var local = !!process.env.AKINA_ATLAS || import_node_fs.default.existsSync(base + ".json") || import_node_fs.default.existsSync(base + ".env");
 var phones = { "\u30A2": ["", "a"], "\u30F3": ["", "N"], "\u30C3": ["", "cl"], "\u30AB": ["k", "a"], "\u30AD": ["k", "i"], "\u30AF": ["k", "u"], "\u30B1": ["k", "e"], "\u30B3": ["k", "o"], "\u30A4": ["", "i"], "\u30A8": ["", "e"], "\u30A6": ["", "u"], "\u30AA": ["", "o"], "\u30B5": ["s", "a"], "\u30B7": ["sh", "i"], "\u30B9": ["s", "u"], "\u30BB": ["s", "e"], "\u30BD": ["s", "o"], "\u30BF": ["t", "a"], "\u30C1": ["ch", "i"], "\u30C4": ["ts", "u"], "\u30C6": ["t", "e"], "\u30C8": ["t", "o"], "\u30CA": ["n", "a"], "\u30CB": ["n", "i"], "\u30CC": ["n", "u"], "\u30CD": ["n", "e"], "\u30CE": ["n", "o"], "\u30CF": ["h", "a"], "\u30EF": ["w", "a"], "\u30D2": ["h", "i"], "\u30D5": ["f", "u"], "\u30D8": ["h", "e"], "\u30DB": ["h", "o"], "\u30DE": ["m", "a"], "\u30DF": ["m", "i"], "\u30E0": ["m", "u"], "\u30E1": ["m", "e"], "\u30E2": ["m", "o"], "\u30E4": ["y", "a"], "\u30E6": ["y", "u"], "\u30E8": ["y", "o"], "\u30E9": ["r", "a"], "\u30EA": ["r", "i"], "\u30EB": ["r", "u"], "\u30EC": ["r", "e"], "\u30ED": ["r", "o"], "\u30AC": ["g", "a"], "\u30AE": ["g", "i"], "\u30B0": ["g", "u"], "\u30B2": ["g", "e"], "\u30B4": ["g", "o"], "\u30B6": ["z", "a"], "\u30B8": ["j", "i"], "\u30BA": ["z", "u"], "\u30BC": ["z", "e"], "\u30BE": ["z", "o"], "\u30C0": ["d", "a"], "\u30C7": ["d", "e"], "\u30C9": ["d", "o"], "\u30D0": ["b", "a"], "\u30D3": ["b", "i"], "\u30D6": ["b", "u"], "\u30D9": ["b", "e"], "\u30DC": ["b", "o"], "\u30D1": ["p", "a"], "\u30D4": ["p", "i"], "\u30D7": ["p", "u"], "\u30DA": ["p", "e"], "\u30DD": ["p", "o"], "\u30F4": ["b", "u"], "\u30AD\u30E3": ["k", "a"], "\u30AD\u30E5": ["k", "u"], "\u30AD\u30E7": ["k", "o"], "\u30AE\u30E3": ["g", "a"], "\u30AE\u30E5": ["g", "u"], "\u30AE\u30E7": ["g", "o"], "\u30B7\u30E3": ["sh", "a"], "\u30B7\u30E5": ["sh", "u"], "\u30B7\u30E7": ["sh", "o"], "\u30B8\u30E3": ["j", "a"], "\u30B8\u30E5": ["j", "u"], "\u30B8\u30E7": ["j", "o"], "\u30C1\u30E3": ["ch", "a"], "\u30C1\u30E5": ["ch", "u"], "\u30C1\u30E7": ["ch", "o"], "\u30CB\u30E3": ["n", "a"], "\u30CB\u30E5": ["n", "u"], "\u30CB\u30E7": ["n", "o"], "\u30D2\u30E3": ["h", "a"], "\u30D2\u30E5": ["h", "u"], "\u30D2\u30E7": ["h", "o"], "\u30D3\u30E3": ["b", "a"], "\u30D3\u30E5": ["b", "u"], "\u30D3\u30E7": ["b", "o"], "\u30D4\u30E3": ["p", "a"], "\u30D4\u30E5": ["p", "u"], "\u30D4\u30E7": ["p", "o"], "\u30DF\u30E3": ["m", "a"], "\u30DF\u30E5": ["m", "u"], "\u30DF\u30E7": ["m", "o"], "\u30EA\u30E3": ["r", "a"], "\u30EA\u30E5": ["r", "u"], "\u30EA\u30E7": ["r", "o"], "\u30D5\u30A1": ["f", "a"], "\u30D5\u30A3": ["f", "i"], "\u30D5\u30A7": ["f", "e"], "\u30D5\u30A9": ["f", "o"], "\u30C6\u30A3": ["t", "i"], "\u30C7\u30A3": ["d", "i"], "\u30C8\u30A5": ["t", "u"], "\u30C9\u30A5": ["d", "u"], "\u30A6\u30A3": ["w", "i"], "\u30A6\u30A7": ["w", "e"], "\u30A6\u30A9": ["w", "o"], "\u30B7\u30A7": ["sh", "e"], "\u30B8\u30A7": ["j", "e"], "\u30C1\u30A7": ["ch", "e"], "\u30C4\u30A1": ["ts", "a"], "\u30C4\u30A3": ["ts", "i"], "\u30C4\u30A7": ["ts", "e"], "\u30C4\u30A9": ["ts", "o"] };
 var line = process.argv[2].replace(/[…・　 ]+/gu, "\u3001").replace(/^[、。！？,.!?]+/u, "");
+if (!local) line = line.replace(/([ヨョよょ])[うウ]/gu, "$1ー");
 (0, import_strict3.default)(/^[ぁ-ゖァ-ヴー、。！？,.!?]+$/u.test(line));
 var src = "AKINA 0.12\nGAP 5\nSAY " + line;
 var { koe, trace } = local ? compile(src, indexAtlas(JSON.parse(import_node_fs.default.readFileSync(base + ".json", "utf8")), import_node_fs.default.readFileSync(base + ".env")), settings_default) : grammar(src, phones, voice, settings_default);
 var y = decodeFs01Sparkless(koe, { restartAfterRest: true, rowLocal: false });
 var marks = trace.filter((t) => t.r !== "#").flatMap((t) => [t.from, t.from + t.n]);
-// Genesis 01. Keep the original compiler available when the local bank is offline.
-function genesisPacket(reading, count) {
-  if (process.env.NUKUMI_GENESIS === "0" || !count) return null;
-  const fs = require("fs"), home = require("os").homedir();
-  const dir = home + "/.local/share/nukumi-genesis";
-  const script = dir + (fs.existsSync(dir+"/current/join.ready") && !fs.existsSync(dir+"/join.off") ? "/current/station2.py" : "/current/station.py");
-  if (!fs.existsSync(dir+"/current/credit.txt") || !fs.existsSync(script) || fs.existsSync(dir + "/off")) return null;
-  const job = require("child_process").spawnSync(
-    home + "/ttslabo_live_deploy/venv/bin/python", ["-B",script],
-    { input:reading, timeout:5000, killSignal:"SIGKILL", maxBuffer:16*1024*1024,
-      env:{...process.env,PATH:"/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin"} });
-  const stamp = (state) => {
-    try { fs.writeFileSync(dir+"/"+state+".stamp", String(Date.now()), {mode:0o600}); } catch {}
-  };
-  const buf = job.stdout, head = 4+8*count;
-  if (job.status !== 0 || !buf || buf.length<=head || buf.readUInt32LE(0)!==count*2
-      || (buf.length-head)%960) { stamp("fallback"); return null; }
-  let prev = 0;
-  for(let i=0;i<count;i++){
-    const a=buf.readUInt32LE(4+i*8), b=buf.readUInt32LE(8+i*8);
-    if(a<prev || b<=a || b>=(buf.length-head)/960) return null;
-    prev=b;
-  }
-  const metric = /(?:^|\n)JOIN (\d+) (\d+) (\d+) (\d+)\s*$/.exec(String(job.stderr));
-  if (metric && +metric[3]) process.stderr.write(metric.slice(1,3).join(" ")+" ");
-  stamp("render");
-  return buf;
-}
-const packet = genesisPacket(line,marks.length/2);
-if(packet) {
-  process.stderr.write("GENESIS01");
-  process.stdout.write(packet);
-} else {
 var out = Buffer.alloc(4 + 4 * marks.length + 2 * y.length);
 out.writeUInt32LE(marks.length);
 marks.forEach((t, i) => out.writeUInt32LE(t, 4 + 4 * i));
@@ -2723,5 +2691,3 @@ for (let i = 0; i < y.length; i++) {
   out.writeInt16LE(Math.round(cl * 32767), 4 + 4 * marks.length + 2 * i);
 }
 process.stdout.write(out);
-
-}
