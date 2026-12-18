@@ -533,6 +533,10 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - files: mini_bunshinkyoku/src/audio.rs, mini_bunshinkyoku/src/ear_board.rs, mini_bunshinkyoku/src/ear_helpers.rs
 - off: mc_ears.off
 
+## 2488cc4 2026-12-19 07:18 JST - Feed local SFS PCM buffers, use analyzer end-of-file completion and surface safe ASR codes
+- files: mini_bunshinkyoku/src/ear_board.rs, mini_bunshinkyoku/src/ear_helpers.rs
+- off: none named
+
 ## Off switches referenced in code
 
 - air_watch.off: live dir absent; in mini_bunshinkyoku/scripts/air_watch.py
