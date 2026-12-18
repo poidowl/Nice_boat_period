@@ -26,13 +26,13 @@ function score(line){
  let t=9,spans=[],marks=[],base=[]
  for(let j=0;j<line.length;j++){
   let [r,c,v,dc,dv,h,i,n,,q]=line[j],a=even(t*256/240)
-  dc=even(dc*93.75); dv=even(dv*93.75); t+=dc+dv
+  dc=even(dc*93.75); dv=even(dv*93.75); const onset=c?even((t+dc)*256/240)-a:0; t+=dc+dv
   base.push([r,c,v,dc*256/240,dv*256/240,h])
   if(q&&i===n-1&&h&&'aiueo'.includes(v))base.push([r,null,v,0,14*256/240,Math.min(h+.3,6.5)])
   if(v==='pau')continue
   const b=even(t*256/240),next=line[j+1]
   marks.push(a,b)
-  spans.push([(c||'_')+'/'+v,a,b,j?line[j-1][2]:'pau',next?(next[1]||next[2]):'pau',h,+(i===0),+(i===n-1)].join(' '))
+  spans.push([(c||'_')+'/'+v,a,b,j?line[j-1][2]:'pau',next?(next[1]||next[2]):'pau',h,+(i===0),+(i===n-1),onset].join(' '))
  }
  return {marks,body:Buffer.concat([Buffer.from(spans.join('\n')+'\0'),Buffer.from(sing(base).koe)])}
 }

@@ -5,6 +5,7 @@ const PENALTY: f64 = 0.065;
 #[derive(Clone, PartialEq)]
 struct Span {
     key: String,
+    onset: usize,
     a: usize,
     b: usize,
     l: String,
@@ -74,13 +75,27 @@ fn frame(u: &Unit, j: usize, n: usize) -> &[u8] {
 // Advance high partials only on extra copies, relative to the original.
 fn write_unit(rows: &mut [u8], u: &Unit, t: &Span) {
     let n = t.b - t.a;
+    // J49: keep the query onset intact on a single extra 10 ms hop.
+    // Only the suffix uses nearest-frame retiming. No change to joins.
+    let m = u.m.b - u.m.a;
+    let cut = t.onset;
+    let source = |j: usize| {
+        if n == m + 1 && cut > 0 && cut < m && !t.key.starts_with("_/") {
+            let k = if j < cut { j } else {
+                cut + (2 * (j - cut) + 1) * (m - cut) / (2 * (n - cut))
+            };
+            &u.data[k * F..(k + 1) * F]
+        } else {
+            frame(u, j, n)
+        }
+    };
     let mut copies = 0usize;
     for j in 0..n {
-        let src = frame(u, j, n);
+        let src = source(j);
         let at = (t.a + j) * F;
         let dst = &mut rows[at..at + F];
         dst.copy_from_slice(src);
-        if j == 0 || t.key.starts_with("_/") || !std::ptr::eq(src, frame(u, j - 1, n)) {
+        if j == 0 || t.key.starts_with("_/") || !std::ptr::eq(src, source(j - 1)) {
             copies = 0;
             continue;
         }
@@ -399,6 +414,7 @@ fn span(s: &str) -> Option<Span> {
         h: v.next()?.parse().ok()?,
         s: v.next()? == "1",
         e: v.next()? == "1",
+        onset: v.next().unwrap_or("0").parse().ok()?,
     };
     (m.h.is_finite() && m.b > m.a && m.b < 1_000_000 && v.next().is_none()).then_some(m)
 }
@@ -631,6 +647,23 @@ mod tests {
         }
         assert_eq!(m.recent.len(), 128);
         assert!(m.recall(&relative(&[&a])).is_none());
+    }
+
+    #[test]
+    fn one_hop_extends_suffix_without_repeating_attack() {
+        let u = Unit { m: span("k/a 0 6 pau pau 5 1 1").unwrap(), src: 0,
+            data: (0..6).flat_map(|i| vec![i; F]).collect() };
+        let mut t = span("k/a 0 7 pau pau 5 1 1 4").unwrap();
+        for n in 1..=10 {
+            t.b = n;
+            let mut rows = vec![0; F * n];
+            write_unit(&mut rows, &u, &t);
+            if n == 7 {
+                assert_eq!(rows.chunks_exact(F).map(|x|x[0]).collect::<Vec<_>>(), [0,1,2,3,4,5,5]);
+            } else {
+                for j in 0..n { assert_eq!(&rows[j*F..(j+1)*F], frame(&u,j,n)); }
+            }
+        }
     }
 
     #[test]
