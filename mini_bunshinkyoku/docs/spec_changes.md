@@ -509,6 +509,10 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - files: mini_bunshinkyoku/src/air.rs, mini_bunshinkyoku/src/kuda/genesis.cjs, mini_bunshinkyoku/src/kuda/genesis.rs, mini_bunshinkyoku/src/kuda/sparkless_v2.cjs, mini_bunshinkyoku/src/kuda/sparkless_v2.test.cjs
 - off: none named
 
+## c033d69 2026-12-18 20:42 JST - Genesis: score pitch movement into and out of vowel-only units
+- files: mini_bunshinkyoku/src/kuda/genesis.rs
+- off: none named
+
 ## Off switches referenced in code
 
 - air_watch.off: live dir absent; in mini_bunshinkyoku/scripts/air_watch.py
