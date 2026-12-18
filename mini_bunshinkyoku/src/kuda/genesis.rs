@@ -99,6 +99,18 @@ fn write_unit(rows: &mut [u8], u: &Unit, t: &Span) {
 fn best(v: &[f64]) -> usize {
     (0..v.len()).min_by(|&a, &b| v[a].total_cmp(&v[b])).unwrap()
 }
+// Keep the requested log-pitch contour across cuts, including the exit
+// from a vowel into a voiced consonant. Zero pitch means no target.
+fn contour(left: &Unit, right: &Unit, a: &Span, b: &Span) -> f64 {
+    if adjacent(left, right)
+        || !(a.key.starts_with("_/") || b.key.starts_with("_/"))
+        || [left.m.h, right.m.h, a.h, b.h].iter().any(|&h| h <= 0.)
+    {
+        return 0.;
+    }
+    25. * ((right.m.h - left.m.h) - (b.h - a.h)).abs()
+}
+
 fn path<'a>(options: &[Vec<&'a Unit>], spans: &[&Span], joins: bool) -> Vec<&'a Unit> {
     let mut history = vec![];
     let mut costs = vec![];
@@ -118,14 +130,15 @@ fn path<'a>(options: &[Vec<&'a Unit>], spans: &[&Span], joins: bool) -> Vec<&'a 
                     [0.; 16]
                 };
                 for (j, &old) in costs.iter().enumerate() {
-                    let cost = old
-                        + if joins {
-                            jump(&ends[j], &start)
-                        } else if adjacent(options[i - 1][j], u) {
-                            0.
-                        } else {
-                            5.
-                        };
+                    let prev = options[i - 1][j];
+                    let edge = if joins {
+                        jump(&ends[j], &start)
+                    } else if adjacent(prev, u) {
+                        0.
+                    } else {
+                        5. + contour(prev, u, spans[i - 1], t)
+                    };
+                    let cost = old + edge;
                     if cost < min {
                         min = cost;
                         idx = j;
@@ -637,6 +650,40 @@ mod tests {
         m.key = "_/a".into();
         write_unit(&mut rows, &u, &m);
         assert_eq!(rows, u.data.repeat(3));
+    }
+
+    #[test]
+    fn vowel_choice_accounts_for_the_next_voiced_consonant() {
+        let a = span("k/a 0 8 pau i 5.7 1 0").unwrap();
+        let b = span("_/i 8 15 a d 5.8 0 0").unwrap();
+        let c = span("d/a 15 26 i pau 5.7 0 1").unwrap();
+        let unit = |m: &Span, src, h| Unit {
+            m: Span { h, ..m.clone() },
+            src,
+            data: vec![],
+        };
+        let ka = unit(&a, 1, 5.95);
+        let i = unit(&b, 2, 6.05);
+        let flat = unit(&c, 3, 5.7);
+        let aligned = unit(&c, 4, 5.95);
+        let picks = path(
+            &[vec![&ka], vec![&i], vec![&flat, &aligned]],
+            &[&a, &b, &c],
+            false,
+        );
+        assert_eq!(picks[2].src, 4);
+        assert!(contour(&i, &flat, &b, &c) > 0.);
+        assert_eq!(contour(&i, &unit(&c, 2, 5.7), &b, &c), 0.);
+        assert_eq!(contour(&i, &unit(&c, 3, 0.), &b, &c), 0.);
+        assert_eq!(contour(&ka, &flat, &a, &c), 0.);
+        // Preserve an intentional rise rather than favoring a flat pitch.
+        let rise = Span {
+            h: 6.05,
+            ..c.clone()
+        };
+        assert!(
+            contour(&i, &unit(&c, 3, 6.30), &b, &rise) < contour(&i, &unit(&c, 4, 6.05), &b, &rise)
+        );
     }
 
     #[test]
