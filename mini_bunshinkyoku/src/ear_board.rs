@@ -50,13 +50,18 @@ mod native {
         *state = Some((Instant::now(), result));
     }
 
-    pub fn listen(dir: &Path, lane: usize, pcm: &[u8]) -> Result<String, &'static str> {
+    pub fn listen(
+        dir: &Path,
+        lane: usize,
+        pcm: &[u8],
+        detail: &std::sync::OnceLock<String>,
+    ) -> Result<String, &'static str> {
         if lane == 2 {
-            return hear(dir, lane, pcm);
+            return hear(dir, lane, pcm, detail);
         }
         let state = *SETUP[lane].try_lock().map_err(|_| "モデル準備中")?;
         let answer = match state {
-            Some((_, Ok(()))) => hear(dir, lane, pcm),
+            Some((_, Ok(()))) => hear(dir, lane, pcm, detail),
             Some((_, Err(msg))) => Err(msg),
             None => Err("モデル準備中"),
         };
@@ -70,7 +75,12 @@ mod native {
         answer
     }
 
-    pub fn hear(dir: &Path, lane: usize, audio: &[u8]) -> Result<String, &'static str> {
+    pub fn hear(
+        dir: &Path,
+        lane: usize,
+        audio: &[u8],
+        detail: &std::sync::OnceLock<String>,
+    ) -> Result<String, &'static str> {
         fs::create_dir_all(dir).map_err(|_| "保存不可")?;
         let helper = if lane == 2 {
             ensure_macos_sfspeech_helper(dir)
@@ -92,10 +102,35 @@ mod native {
         }
         let out = run_command_with_timeout(cmd, Duration::from_secs(5));
         let _ = fs::remove_file(wav);
-        let text = transcript(out.as_deref().ok_or("時間切れ")?, lane)?;
+        let out = out.as_deref().ok_or("時間切れ")?;
+        if let Some(msg) = super::diagnostic(out) {
+            let _ = detail.set(msg);
+        }
+        let text = transcript(out, lane)?;
         Ok(crate::kanji_kana::to_spoken_hiragana_tts(text))
     }
     use super::transcript;
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn diagnostic(out: &str) -> Option<String> {
+    let mut fields = out
+        .lines()
+        .find_map(|s| s.strip_prefix("STATUS\t"))?
+        .split('\t');
+    let kind = fields.next()?;
+    let code = fields.next()?.parse::<i64>().ok()?;
+    let stage = match kind {
+        "sfs_error" => "SFS",
+        "apple_error" => match fields.next()? {
+            "asset" => "モデル",
+            "input" => "入力",
+            "decode" => "解析",
+            _ => return None,
+        },
+        _ => return None,
+    };
+    Some(format!("{stage} E{code}"))
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -213,6 +248,7 @@ pub struct Board {
     rate: u32,
     started: OnceLock<std::time::Instant>,
     pub(crate) bridge: &'static [i16],
+    diagnostic: [OnceLock<String>; 3],
     rows: [OnceLock<Result<Vec<Cell>, &'static str>>; 3],
 }
 pub fn prepare(
@@ -261,6 +297,7 @@ pub fn prepare(
         rate,
         started: OnceLock::new(),
         bridge: &[],
+        diagnostic: Default::default(),
         rows: Default::default(),
     }))
 }
@@ -288,7 +325,7 @@ fn worker(lane: usize) -> SyncSender<Job> {
                 }
                 let dir = board.dir.join(lane.to_string());
                 #[cfg(target_os = "macos")]
-                let answer = native::listen(&dir, lane, &pcm);
+                let answer = native::listen(&dir, lane, &pcm, &board.diagnostic[lane]);
                 #[cfg(not(target_os = "macos"))]
                 let answer: Result<String, &'static str> = {
                     let _ = (dir, pcm);
@@ -304,7 +341,10 @@ fn worker(lane: usize) -> SyncSender<Job> {
                     }
                     Ok(align(&board.text, &letters))
                 });
-                let status = result.as_ref().err().copied().unwrap_or("ok");
+                let status = board.diagnostic[lane]
+                    .get()
+                    .map(String::as_str)
+                    .unwrap_or_else(|| result.as_ref().err().copied().unwrap_or("ok"));
                 if board.rows[lane].set(result).is_ok() {
                     let _ = std::fs::write(
                         board.dir.join(lane.to_string()).join("last.status"),
@@ -450,6 +490,10 @@ impl Board {
             if row > 0 {
                 let status = match self.rows[row - 1].get() {
                     None => "認識中",
+                    Some(Err("認識エラー")) => self.diagnostic[row - 1]
+                        .get()
+                        .map(String::as_str)
+                        .unwrap_or("認識エラー"),
                     Some(Err(reason)) => *reason,
                     Some(Ok(_)) => "",
                 };
@@ -564,6 +608,20 @@ mod tests {
         assert_eq!((rate, pcm.len()), (16000, 26400));
         assert!(pcm[..2400].iter().chain(&pcm[18400..]).all(|&x| x == 0));
         assert!(pcm[2400..18400].iter().all(|&x| x == 8000));
+    }
+    #[test]
+    fn diagnostic_only_displays_known_phases_and_numbers() {
+        assert_eq!(
+            diagnostic("STATUS\tapple_error\t-50\tinput").as_deref(),
+            Some("入力 E-50")
+        );
+        assert_eq!(
+            diagnostic("STATUS\tsfs_error\t203").as_deref(),
+            Some("SFS E203")
+        );
+        assert_eq!(diagnostic("STATUS\tapple_error\t42\tprivate"), None);
+        assert_eq!(diagnostic("STATUS\tsfs_error\tprivate"), None);
+        assert_eq!(diagnostic("STATUS\ton_device_ok\t123"), None);
     }
     #[test]
     fn backend_messages() {

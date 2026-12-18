@@ -53,7 +53,9 @@ func analyze(_ url: URL, _ module: any SpeechModule, _ analyzer: SpeechAnalyzer)
     }
     let file = try AVAudioFile(forReading: convert ? tmp : url,
                                commonFormat: fmt.commonFormat, interleaved: fmt.isInterleaved)
-    if let last = try await analyzer.analyzeSequence(from: file) {
+    if CommandLine.arguments.contains("--installed-only") {
+        try await analyzer.start(inputAudioFile: file, finishAfterFile: true)
+    } else if let last = try await analyzer.analyzeSequence(from: file) {
         try await analyzer.finalizeAndFinish(through: last)
     } else {
         await analyzer.cancelAndFinishNow()
@@ -72,6 +74,7 @@ struct MimiSpeechTranscriberMain {
             return
         }
         let wavURL = URL(fileURLWithPath: CommandLine.arguments[1])
+        var phase = "asset"
         let ja = Locale(identifier: "ja-JP")
 
         do {
@@ -92,7 +95,9 @@ struct MimiSpeechTranscriberMain {
                     }
                     return out
                 }
+                phase = "input"
                 try await analyze(wavURL, t, analyzer)
+                phase = "decode"
                 let text = sanitizeField(try await collector.value)
                 if !text.isEmpty {
                     print("STATUS\tspeech_transcriber:ok\t\(text)\t")
@@ -113,7 +118,9 @@ struct MimiSpeechTranscriberMain {
                     }
                     return out
                 }
+                phase = "input"
                 try await analyze(wavURL, d, analyzer)
+                phase = "decode"
                 let text = sanitizeField(try await collector.value)
                 if !text.isEmpty {
                     print("STATUS\tdictation_transcriber:ok\t\(text)\t")
@@ -125,6 +132,11 @@ struct MimiSpeechTranscriberMain {
 
             print("STATUS\tspeech_transcriber:unsupported\t\t")
         } catch {
+            if CommandLine.arguments.contains("--installed-only") {
+                let e = error as NSError
+                print("STATUS\tapple_error\t\(e.code)\t\(phase)")
+                return
+            }
             let errTag = sanitizeField(String(describing: error))
             print("STATUS\tspeech_transcriber:err\t\(errTag)\t")
         }
@@ -150,6 +162,7 @@ const SFSPEECH_INFO_PLIST: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 
 const SFSPEECH_OBJC_SRC: &str = r#"#import <Foundation/Foundation.h>
 #import <Speech/Speech.h>
+#import <AVFoundation/AVFoundation.h>
 #import <CoreFoundation/CoreFoundation.h>
 #include <stdio.h>
 #include <string.h>
@@ -231,7 +244,16 @@ static NSString *toHiragana(NSString *s) {
 }
 
 static NSDictionary *recognizeOnce(SFSpeechRecognizer *rec, NSURL *wavURL, BOOL forceOnDevice, BOOL live, NSTimeInterval timeoutSec) {
-    SFSpeechURLRecognitionRequest *req = [[SFSpeechURLRecognitionRequest alloc] initWithURL:wavURL];
+    SFSpeechAudioBufferRecognitionRequest *stream = live ? [SFSpeechAudioBufferRecognitionRequest new] : nil;
+    SFSpeechRecognitionRequest *req = stream;
+    if (!live) req = [[SFSpeechURLRecognitionRequest alloc] initWithURL:wavURL];
+    AVAudioFile *input = nil;
+    if (live) {
+        NSError *err = nil;
+        input = [[AVAudioFile alloc] initForReading:wavURL error:&err];
+        if (!input || input.length <= 0)
+            return @{@"text": @"", @"err": @(err ? err.code : -1), @"done": @YES};
+    }
     req.shouldReportPartialResults = live;
     if (forceOnDevice) {
         req.requiresOnDeviceRecognition = YES;
@@ -253,6 +275,18 @@ static NSDictionary *recognizeOnce(SFSpeechRecognizer *rec, NSURL *wavURL, BOOL 
             done = YES;
         }
     }];
+    if (live) {
+        while (input.framePosition < input.length) {
+            AVAudioPCMBuffer *buf = [[AVAudioPCMBuffer alloc] initWithPCMFormat:input.processingFormat frameCapacity:4096];
+            NSError *err = nil;
+            if (!buf || ![input readIntoBuffer:buf error:&err] || buf.frameLength == 0) {
+                [task cancel];
+                return @{@"text": @"", @"err": @(err ? err.code : -2), @"done": @YES};
+            }
+            [stream appendAudioPCMBuffer:buf];
+        }
+        [stream endAudio];
+    }
     NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:timeoutSec];
     while (!done && [[NSDate date] compare:deadline] == NSOrderedAscending) {
         [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.04]];
@@ -457,6 +491,8 @@ pub fn ensure_macos_sfspeech_helper(spool_dir: &Path) -> Option<PathBuf> {
         .args([
             "-framework",
             "Foundation",
+            "-framework",
+            "AVFoundation",
             "-framework",
             "Speech",
             "-framework",
