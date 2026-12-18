@@ -493,6 +493,10 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - files: mini_bunshinkyoku/scripts/prepare_clauses.py, mini_bunshinkyoku/src/kuda/genesis.cjs, mini_bunshinkyoku/src/kuda/genesis.rs
 - off: none named
 
+## 68e01e7 2026-12-18 14:44 JST - Genesis: pick up late local clauses and label actual matches on air
+- files: mini_bunshinkyoku/src/air.rs, mini_bunshinkyoku/src/kuda/genesis.rs, mini_bunshinkyoku/src/kuda/summit.rs, mini_bunshinkyoku/src/main.rs
+- off: none named
+
 ## Off switches referenced in code
 
 - air_watch.off: live dir absent; in mini_bunshinkyoku/scripts/air_watch.py
