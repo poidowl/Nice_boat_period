@@ -529,6 +529,10 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - files: mini_bunshinkyoku/src/air.rs, mini_bunshinkyoku/src/ear_board.rs, mini_bunshinkyoku/src/house_band.rs, mini_bunshinkyoku/src/main.rs
 - off: mc_ears.off
 
+## 97b4452 2026-12-19 07:06 JST - Recover MC ASR independently, condition decoder input and keep SFS partials
+- files: mini_bunshinkyoku/src/audio.rs, mini_bunshinkyoku/src/ear_board.rs, mini_bunshinkyoku/src/ear_helpers.rs
+- off: mc_ears.off
+
 ## Off switches referenced in code
 
 - air_watch.off: live dir absent; in mini_bunshinkyoku/scripts/air_watch.py
