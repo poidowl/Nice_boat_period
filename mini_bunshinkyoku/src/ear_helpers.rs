@@ -54,7 +54,19 @@ func analyze(_ url: URL, _ module: any SpeechModule, _ analyzer: SpeechAnalyzer)
     let file = try AVAudioFile(forReading: convert ? tmp : url,
                                commonFormat: fmt.commonFormat, interleaved: fmt.isInterleaved)
     if CommandLine.arguments.contains("--installed-only") {
-        try await analyzer.start(inputAudioFile: file, finishAfterFile: true)
+        // Own the input through EOF and finalization, including any converted file.
+        let (stream, sink) = AsyncStream<AnalyzerInput>.makeStream()
+        defer { sink.finish() }
+        while file.framePosition < file.length {
+            guard let block = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 4096)
+                else { throw CocoaError(.fileReadCorruptFile) }
+            try file.read(into: block)
+            guard block.frameLength > 0 else { throw CocoaError(.fileReadCorruptFile) }
+            sink.yield(AnalyzerInput(buffer: block))
+        }
+        sink.finish()
+        _ = try await analyzer.analyzeSequence(stream)
+        try await analyzer.finalizeAndFinishThroughEndOfInput()
     } else if let last = try await analyzer.analyzeSequence(from: file) {
         try await analyzer.finalizeAndFinish(through: last)
     } else {
@@ -74,6 +86,7 @@ struct MimiSpeechTranscriberMain {
             return
         }
         let wavURL = URL(fileURLWithPath: CommandLine.arguments[1])
+        let live = CommandLine.arguments.contains("--installed-only")
         var phase = "asset"
         let ja = Locale(identifier: "ja-JP")
 
@@ -83,20 +96,40 @@ struct MimiSpeechTranscriberMain {
                 let t = SpeechTranscriber(
                     locale: locale,
                     transcriptionOptions: [],
-                    reportingOptions: [],
+                    reportingOptions: live ? [.volatileResults] : [],
                     attributeOptions: []
                 )
                 guard try await prepareAsset(t) else { return }
                 let analyzer = SpeechAnalyzer(modules: [t])
                 let collector = Task<String, Error> {
-                    var out = ""
-                    for try await res in t.results where res.isFinal {
-                        out += String(res.text.characters)
+                    var finalText = ""
+                    var pending = ""
+                    do {
+                        for try await res in t.results {
+                            let chunk = String(res.text.characters)
+                            if res.isFinal {
+                                finalText += chunk
+                                pending = ""
+                            } else if live {
+                                pending = chunk
+                            }
+                        }
+                    } catch {
+                        if !live || sanitizeField(finalText + pending).isEmpty { throw error }
                     }
-                    return out
+                    return finalText + pending
                 }
                 phase = "input"
-                try await analyze(wavURL, t, analyzer)
+                do {
+                    try await analyze(wavURL, t, analyzer)
+                } catch {
+                    await analyzer.cancelAndFinishNow()
+                    if live, let partial = try? await collector.value, !sanitizeField(partial).isEmpty {
+                        print("STATUS\tspeech_transcriber:ok\t\(sanitizeField(partial))\t")
+                        return
+                    }
+                    throw error
+                }
                 phase = "decode"
                 let text = sanitizeField(try await collector.value)
                 if !text.isEmpty {
@@ -108,18 +141,38 @@ struct MimiSpeechTranscriberMain {
             }
 
             if !CommandLine.arguments.contains("--speech"), let locale = await DictationTranscriber.supportedLocale(equivalentTo: ja) {
-                let d = DictationTranscriber(locale: locale, preset: .shortDictation)
+                let d = DictationTranscriber(locale: locale, preset: live ? .progressiveShortDictation : .shortDictation)
                 guard try await prepareAsset(d) else { return }
                 let analyzer = SpeechAnalyzer(modules: [d])
                 let collector = Task<String, Error> {
-                    var out = ""
-                    for try await res in d.results where res.isFinal {
-                        out += String(res.text.characters)
+                    var finalText = ""
+                    var pending = ""
+                    do {
+                        for try await res in d.results {
+                            let chunk = String(res.text.characters)
+                            if res.isFinal {
+                                finalText += chunk
+                                pending = ""
+                            } else if live {
+                                pending = chunk
+                            }
+                        }
+                    } catch {
+                        if !live || sanitizeField(finalText + pending).isEmpty { throw error }
                     }
-                    return out
+                    return finalText + pending
                 }
                 phase = "input"
-                try await analyze(wavURL, d, analyzer)
+                do {
+                    try await analyze(wavURL, d, analyzer)
+                } catch {
+                    await analyzer.cancelAndFinishNow()
+                    if live, let partial = try? await collector.value, !sanitizeField(partial).isEmpty {
+                        print("STATUS\tdictation_transcriber:ok\t\(sanitizeField(partial))\t")
+                        return
+                    }
+                    throw error
+                }
                 phase = "decode"
                 let text = sanitizeField(try await collector.value)
                 if !text.isEmpty {
@@ -134,7 +187,16 @@ struct MimiSpeechTranscriberMain {
         } catch {
             if CommandLine.arguments.contains("--installed-only") {
                 let e = error as NSError
-                print("STATUS\tapple_error\t\(e.code)\t\(phase)")
+                let root = (e.userInfo[NSUnderlyingErrorKey] as? NSError) ?? e
+                let family: String
+                if error is CancellationError { family = "cancel" }
+                else if root.domain == NSOSStatusErrorDomain { family = "os" }
+                else if root.domain == NSCocoaErrorDomain { family = "cocoa" }
+                else if root.domain == NSPOSIXErrorDomain { family = "posix" }
+                else if root.domain.contains("Assistant") { family = "assistant" }
+                else if root.domain.contains("Speech") { family = "speech" }
+                else { family = "other" }
+                print("STATUS\tapple_error\t\(root.code)\t\(phase)\t\(family)")
                 return
             }
             let errTag = sanitizeField(String(describing: error))

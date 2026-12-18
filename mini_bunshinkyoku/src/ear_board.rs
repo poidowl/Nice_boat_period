@@ -130,7 +130,17 @@ fn diagnostic(out: &str) -> Option<String> {
         },
         _ => return None,
     };
-    Some(format!("{stage} E{code}"))
+    let family = match fields.next() {
+        Some("cancel") => " 中断",
+        Some("os") => " OS",
+        Some("cocoa") => " Cocoa",
+        Some("posix") => " POSIX",
+        Some("assistant") => " Ast",
+        Some("speech") => " Speech",
+        Some("other") => " その他",
+        _ => "",
+    };
+    Some(format!("{stage}{family} E{code}"))
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -611,6 +621,14 @@ mod tests {
     }
     #[test]
     fn diagnostic_only_displays_known_phases_and_numbers() {
+        assert_eq!(
+            diagnostic("STATUS\tapple_error\t0\tdecode\tcancel").as_deref(),
+            Some("解析 中断 E0")
+        );
+        assert_eq!(
+            diagnostic("STATUS\tapple_error\t0\tdecode\tprivate").as_deref(),
+            Some("解析 E0")
+        );
         assert_eq!(
             diagnostic("STATUS\tapple_error\t-50\tinput").as_deref(),
             Some("入力 E-50")
