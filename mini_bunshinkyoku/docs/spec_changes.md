@@ -497,6 +497,10 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - files: mini_bunshinkyoku/src/air.rs, mini_bunshinkyoku/src/kuda/genesis.rs, mini_bunshinkyoku/src/kuda/summit.rs, mini_bunshinkyoku/src/main.rs
 - off: none named
 
+## 2af02fa 2026-12-18 16:36 JST - Genesis: advance high-frequency phase on repeated frames in consonant-bearing moras
+- files: mini_bunshinkyoku/src/kuda/genesis.rs
+- off: none named
+
 ## Off switches referenced in code
 
 - air_watch.off: live dir absent; in mini_bunshinkyoku/scripts/air_watch.py
