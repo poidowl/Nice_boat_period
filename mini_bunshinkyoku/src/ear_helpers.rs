@@ -193,6 +193,7 @@ struct MimiSpeechTranscriberMain {
                 else if root.domain == NSOSStatusErrorDomain { family = "os" }
                 else if root.domain == NSCocoaErrorDomain { family = "cocoa" }
                 else if root.domain == NSPOSIXErrorDomain { family = "posix" }
+                else if root.domain == "kLSRErrorDomain" { family = "lsr" }
                 else if root.domain.contains("Assistant") { family = "assistant" }
                 else if root.domain.contains("Speech") { family = "speech" }
                 else { family = "other" }
@@ -323,6 +324,7 @@ static NSDictionary *recognizeOnce(SFSpeechRecognizer *rec, NSURL *wavURL, BOOL 
     __block BOOL done = NO;
     __block NSString *bestText = @"";
     __block NSInteger errCode = 0;
+    __block BOOL isLSR = NO;
     SFSpeechRecognitionTask *task = [rec recognitionTaskWithRequest:req resultHandler:^(SFSpeechRecognitionResult * _Nullable result, NSError * _Nullable error) {
         if (result != nil && result.bestTranscription != nil) {
             if (result.bestTranscription.formattedString.length > 0) {
@@ -334,6 +336,7 @@ static NSDictionary *recognizeOnce(SFSpeechRecognizer *rec, NSURL *wavURL, BOOL 
         }
         if (error != nil) {
             errCode = error.code;
+            isLSR = [error.domain isEqualToString:@"kLSRErrorDomain"];
             done = YES;
         }
     }];
@@ -353,7 +356,7 @@ static NSDictionary *recognizeOnce(SFSpeechRecognizer *rec, NSURL *wavURL, BOOL 
     while (!done && [[NSDate date] compare:deadline] == NSOrderedAscending) {
         [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.04]];
     }
-    NSDictionary *answer = @{@"text": bestText, @"err": @(errCode), @"done": @(done)};
+    NSDictionary *answer = @{@"text": bestText, @"err": @(errCode), @"lsr": @(isLSR), @"done": @(done)};
     [task cancel];
     return answer;
 }
@@ -414,7 +417,7 @@ int main(int argc, const char *argv[]) {
             if (localOnly) {
                 long code = [r1[@"err"] longValue];
                 if (![r1[@"done"] boolValue]) printf("STATUS\tsfs_timeout\n");
-                else if (code && code != 1110) printf("STATUS\tsfs_error\t%ld\n", code);
+                else if (code && code != 1110) printf("STATUS\tsfs_error\t%ld\t%s\n", code, [r1[@"lsr"] boolValue] ? "lsr" : "other");
                 else printf("STATUS\tempty\n");
                 return 0;
             }

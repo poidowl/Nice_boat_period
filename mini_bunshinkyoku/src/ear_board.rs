@@ -121,7 +121,7 @@ fn diagnostic(out: &str) -> Option<String> {
     let kind = fields.next()?;
     let code = fields.next()?.parse::<i64>().ok()?;
     let stage = match kind {
-        "sfs_error" => "SFS",
+        "sfs_error" => "",
         "apple_error" => match fields.next()? {
             "asset" => "モデル",
             "input" => "入力",
@@ -131,6 +131,9 @@ fn diagnostic(out: &str) -> Option<String> {
         _ => return None,
     };
     let family = match fields.next() {
+        Some("lsr") if code == 201 => return Some("Siri・音声入力 無効 E201".to_owned()),
+        Some("lsr") if code == 102 => return Some("モデル未導入 E102".to_owned()),
+        Some("lsr") => " LSR",
         Some("cancel") => " 中断",
         Some("os") => " OS",
         Some("cocoa") => " Cocoa",
@@ -140,7 +143,7 @@ fn diagnostic(out: &str) -> Option<String> {
         Some("other") => " その他",
         _ => "",
     };
-    Some(format!("{stage}{family} E{code}"))
+    Some(format!("{stage}{family} E{code}").trim_start().to_owned())
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -635,11 +638,22 @@ mod tests {
         );
         assert_eq!(
             diagnostic("STATUS\tsfs_error\t203").as_deref(),
-            Some("SFS E203")
+            Some("E203")
         );
         assert_eq!(diagnostic("STATUS\tapple_error\t42\tprivate"), None);
         assert_eq!(diagnostic("STATUS\tsfs_error\tprivate"), None);
         assert_eq!(diagnostic("STATUS\ton_device_ok\t123"), None);
+    }
+    #[test]
+    fn local_dictation_disabled() {
+        assert_eq!(
+            diagnostic("STATUS\tsfs_error\t201\tlsr").as_deref(),
+            Some("Siri・音声入力 無効 E201")
+        );
+        assert_eq!(
+            diagnostic("STATUS\tsfs_error\t201\tother").as_deref(),
+            Some("その他 E201")
+        );
     }
     #[test]
     fn backend_messages() {
