@@ -565,6 +565,10 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - files: mini_bunshinkyoku/src/ear_board.rs
 - off: none named
 
+## 5b36b1a 2026-12-19 08:33 JST - Recover live analyzer partials at deadline and retry one early local SFS E201 within budget
+- files: mini_bunshinkyoku/src/ear_board.rs, mini_bunshinkyoku/src/ear_helpers.rs
+- off: none named
+
 ## Off switches referenced in code
 
 - air_watch.off: live dir absent; in mini_bunshinkyoku/scripts/air_watch.py
