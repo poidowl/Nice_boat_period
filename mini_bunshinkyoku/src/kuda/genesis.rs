@@ -102,13 +102,17 @@ fn best(v: &[f64]) -> usize {
 // Keep the requested log-pitch contour across cuts, including the exit
 // from a vowel into a voiced consonant. Zero pitch means no target.
 fn contour(left: &Unit, right: &Unit, a: &Span, b: &Span) -> f64 {
-    if adjacent(left, right)
-        || !(a.key.starts_with("_/") || b.key.starts_with("_/"))
-        || [left.m.h, right.m.h, a.h, b.h].iter().any(|&h| h <= 0.)
-    {
+    if adjacent(left, right) || [left.m.h, right.m.h, a.h, b.h].iter().any(|&h| h <= 0.) {
         return 0.;
     }
-    25. * ((right.m.h - left.m.h) - (b.h - a.h)).abs()
+    // Consonants can interrupt voicing. Allow more pitch variation there.
+    let error = ((right.m.h - left.m.h) - (b.h - a.h)).abs();
+    if a.key.starts_with("_/") || b.key.starts_with("_/") {
+        25. * error
+    } else {
+        // Dead band in natural log Hz (about 1.7 semitones).
+        12. * (error - 0.10).max(0.)
+    }
 }
 
 fn path<'a>(options: &[Vec<&'a Unit>], spans: &[&Span], joins: bool) -> Vec<&'a Unit> {
@@ -675,7 +679,7 @@ mod tests {
         assert!(contour(&i, &flat, &b, &c) > 0.);
         assert_eq!(contour(&i, &unit(&c, 2, 5.7), &b, &c), 0.);
         assert_eq!(contour(&i, &unit(&c, 3, 0.), &b, &c), 0.);
-        assert_eq!(contour(&ka, &flat, &a, &c), 0.);
+        assert!(contour(&ka, &flat, &a, &c) > 0.);
         // Preserve an intentional rise rather than favoring a flat pitch.
         let rise = Span {
             h: 6.05,
@@ -684,6 +688,24 @@ mod tests {
         assert!(
             contour(&i, &unit(&c, 3, 6.30), &b, &rise) < contour(&i, &unit(&c, 4, 6.05), &b, &rise)
         );
+    }
+
+    #[test]
+    fn follow_pitch_between_two_consonant_initial_moras() {
+        let a = span("k/a 0 8 pau d 5.5 1 0").unwrap();
+        let b = span("d/a 8 16 a pau 5.7 0 1").unwrap();
+        let unit = |m: &Span, src, h| Unit {
+            m: Span { h, ..m.clone() },
+            src,
+            data: vec![],
+        };
+        let left = unit(&a, 1, 5.65);
+        let falling = unit(&b, 2, 5.6);
+        let rising = unit(&b, 3, 5.8);
+        let chosen = path(&[vec![&left], vec![&falling, &rising]], &[&a, &b], false);
+        assert_eq!(chosen[1].src, 3);
+        assert_eq!(contour(&left, &unit(&b, 1, 5.7), &a, &b), 0.);
+        assert_eq!(contour(&left, &unit(&b, 2, 0.), &a, &b), 0.);
     }
 
     #[test]
