@@ -100,9 +100,9 @@ mod native {
                 "--installed-only",
             ]);
         }
-        let out = run_command_with_timeout(cmd, Duration::from_secs(5));
+        let out = run_timed(cmd, Duration::from_secs(5), lane < 2);
         let _ = fs::remove_file(wav);
-        let out = out.as_deref().ok_or("時間切れ")?;
+        let out = out.as_deref().filter(|s| !s.is_empty()).ok_or("時間切れ")?;
         if let Some(msg) = super::diagnostic(out) {
             let _ = detail.set(msg);
         }
@@ -148,10 +148,12 @@ fn diagnostic(out: &str) -> Option<String> {
 
 #[cfg(any(target_os = "macos", test))]
 fn transcript(out: &str, lane: usize) -> Result<&str, &'static str> {
-    let mut fields = out
-        .lines()
-        .find_map(|s| s.strip_prefix("STATUS\t"))
-        .ok_or("起動失敗")?
+    let status = out.lines().find_map(|s| s.strip_prefix("STATUS\t"));
+    if lane < 2 && status.is_none() {
+        return out.lines().rev().find_map(|s| s.strip_prefix("PARTIAL\t")
+            .map(str::trim).filter(|t| !t.is_empty())).ok_or("時間切れ");
+    }
+    let mut fields = status.ok_or("起動失敗")?
         .split('\t');
     let code = fields.next().unwrap_or("");
     let expected = [
@@ -633,6 +635,14 @@ fn rect(f: &mut [u8], x: usize, y: usize, w: usize, h: usize, c: [u8; 3]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn latest_partial_only_when_no_final_status() {
+        let out = "PARTIAL\tあ\nPARTIAL\tあい\n";
+        assert_eq!(transcript(out, 1), Ok("あい"));
+        assert!(transcript(out, 2).is_err());
+        assert_eq!(transcript(&format!("{out}STATUS\tdictation_transcriber:ok\tう"), 1), Ok("う"));
+    }
+
     #[test]
     fn wait_for_all_and_freeze_timeout() {
         use std::time::{Duration, Instant};

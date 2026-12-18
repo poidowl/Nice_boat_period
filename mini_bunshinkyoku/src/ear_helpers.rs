@@ -113,6 +113,13 @@ struct MimiSpeechTranscriberMain {
                             } else if live {
                                 pending = chunk
                             }
+                            if live {
+                                let partial = sanitizeField(finalText + pending)
+                                if !partial.isEmpty {
+                                    print("PARTIAL\t\(partial)")
+                                    fflush(stdout)
+                                }
+                            }
                         }
                     } catch {
                         if !live || sanitizeField(finalText + pending).isEmpty { throw error }
@@ -155,6 +162,13 @@ struct MimiSpeechTranscriberMain {
                                 pending = ""
                             } else if live {
                                 pending = chunk
+                            }
+                            if live {
+                                let partial = sanitizeField(finalText + pending)
+                                if !partial.isEmpty {
+                                    print("PARTIAL\t\(partial)")
+                                    fflush(stdout)
+                                }
                             }
                         }
                     } catch {
@@ -407,7 +421,15 @@ int main(int argc, const char *argv[]) {
         }
         NSURL *wavURL = [NSURL fileURLWithPath:wavPath];
         if (rec.supportsOnDeviceRecognition) {
-            NSDictionary *r1 = recognizeOnce(rec, wavURL, YES, localOnly, localOnly ? 4.5 : 3.2);
+            NSTimeInterval start = NSProcessInfo.processInfo.systemUptime;
+            NSDictionary *r1 = recognizeOnce(rec, wavURL, YES, localOnly, localOnly ? 4.1 : 3.2);
+            // Retry only a fast local service refusal, never authorization failures.
+            if (localOnly && [r1[@"lsr"] boolValue] && [r1[@"err"] longValue] == 201 &&
+                ![r1[@"text"] length] && NSProcessInfo.processInfo.systemUptime - start < 1.5) {
+                [NSThread sleepForTimeInterval:0.35];
+                NSTimeInterval left = 4.1 - (NSProcessInfo.processInfo.systemUptime - start);
+                if (left > 0.5) r1 = recognizeOnce(rec, wavURL, YES, YES, left);
+            }
             NSString *t1 = r1[@"text"];
             if (t1.length > 0) {
                 NSString *h1 = toHiragana(t1);
@@ -449,21 +471,33 @@ fn fnv1a_32(bytes: &[u8]) -> u32 {
 }
 
 pub fn run_command_with_timeout(mut cmd: Command, timeout: Duration) -> Option<String> {
+    run_timed(cmd, timeout, false)
+}
+
+fn run_timed(mut cmd: Command, timeout: Duration, partial: bool) -> Option<String> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     let mut child = cmd.spawn().ok()?;
+    // Drain while running so incremental transcripts cannot fill the pipe.
+    let mut pipe = child.stdout.take()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        if pipe.read_to_end(&mut bytes).is_ok() { let _ = tx.send(String::from_utf8_lossy(&bytes).into_owned()); }
+    });
     let start = Instant::now();
     loop {
         match child.try_wait() {
             Ok(Some(_)) => {
-                let out = child.wait_with_output().ok()?;
-                return Some(String::from_utf8_lossy(&out.stdout).to_string());
+                return rx.recv_timeout(Duration::from_millis(100)).ok();
             }
             Ok(None) => {
                 if start.elapsed() >= timeout {
                     let _ = child.kill();
                     let _ = child.wait();
+                    if partial { return rx.recv_timeout(Duration::from_millis(100)).ok(); }
                     return None;
                 }
                 thread::sleep(Duration::from_millis(35));
