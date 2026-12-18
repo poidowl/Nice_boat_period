@@ -517,6 +517,10 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - files: mini_bunshinkyoku/src/kuda/genesis.rs
 - off: none named
 
+## 511e2a4 2026-12-19 06:15 JST - Show MC kana and three local ASR readings on the playback clock with aligned gaps
+- files: mini_bunshinkyoku/src/air.rs, mini_bunshinkyoku/src/bin/mimi_kansa.rs, mini_bunshinkyoku/src/ear_board.rs, mini_bunshinkyoku/src/ear_helpers.rs, mini_bunshinkyoku/src/lib.rs, mini_bunshinkyoku/src/main.rs
+- off: mc_ears.off
+
 ## Off switches referenced in code
 
 - air_watch.off: live dir absent; in mini_bunshinkyoku/scripts/air_watch.py
@@ -570,6 +574,7 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - manzai_visual_sync.off: live dir absent; in mini_bunshinkyoku/scripts/manzai_repo_dig.py, mini_bunshinkyoku/scripts/test_manzai_repo_dig.py
 - manzai_voice_map.off: live dir absent; in mini_bunshinkyoku/scripts/manzai_loop.py, mini_bunshinkyoku/scripts/test_manzai.py, mini_bunshinkyoku/src/manzai.rs
 - manzai_yosou_feint.off: live dir absent; in mini_bunshinkyoku/scripts/manzai_repo_dig.py, mini_bunshinkyoku/scripts/test_manzai_repo_dig.py
+- mc_ears.off: live dir absent; in mini_bunshinkyoku/src/main.rs
 - mc_llm.off: live dir absent; in mini_bunshinkyoku/scripts/manzai_loop.py
 - mc_popup.off: live dir absent; in mini_bunshinkyoku/scripts/test_layout_contract.py, mini_bunshinkyoku/src/layout.rs, mini_bunshinkyoku/src/main.rs
 - measured_bank_slots.off: live dir absent; in mini_bunshinkyoku/src/main.rs
