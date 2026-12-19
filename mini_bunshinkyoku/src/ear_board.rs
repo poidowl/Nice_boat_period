@@ -1,4 +1,5 @@
 //! MC-only comparison. Each queued utterance owns its own replies. Never wait in the mixer.
+pub mod history;
 use crate::{fuse, nukumi_outfit::draw_ui_text_cjk};
 use std::{
     path::{Path, PathBuf},

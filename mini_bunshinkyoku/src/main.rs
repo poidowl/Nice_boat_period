@@ -477,6 +477,7 @@ struct LastAiredScene {
 }
 
 struct InFlightLog {
+    ears: Option<Arc<mini_bunshinkyoku::ear_board::Board>>,
     src_tag: &'static str,
     state: AirState,
     speaker: String,
@@ -3216,6 +3217,7 @@ fn main() {
         && astra_spot::station_work(&cfg.work_dir);
     let mut next_air_id = 1u64;
     let mut llm_script_batch = 0u64;
+    let ear_history = mini_bunshinkyoku::ear_board::history::History::start(&cfg.work_dir);
     let mut in_flight_logs: HashMap<u64, InFlightLog> = HashMap::new();
     let mut last_aired: Option<LastAiredScene> = None;
     let cooldown = Duration::from_secs(cfg.auto_recover_sec.max(2));
@@ -3259,6 +3261,9 @@ fn main() {
                     &item.cue,
                     motion_pct,
                 );
+                if let (Some(log), Some(board)) = (&ear_history, &item.ears) {
+                    log.aired(board, &sid, aired_ts_ms);
+                }
                 write_mimi_spool_slot(
                     &cfg.work_dir,
                     scene_seq,
@@ -3780,6 +3785,7 @@ fn main() {
                                             subtitle,
                                             spoken_kana,
                                             samples: samples_copy,
+                                            ears: utt.voice_track.ears.clone(),
                                             meta,
                                             beep_labels,
                                             cue,
@@ -3959,6 +3965,9 @@ fn main() {
                 &item.cue,
                 motion_pct,
             );
+            if let (Some(log), Some(board)) = (&ear_history, &item.ears) {
+                log.aired(board, &sid, aired_ts_ms);
+            }
             write_mimi_spool_slot(
                 &cfg.work_dir,
                 scene_seq,
@@ -3979,6 +3988,9 @@ fn main() {
     }
 
     engine.shutdown();
+    if let Some(log) = ear_history {
+        log.finish();
+    }
     mini_bunshinkyoku::browser_src::shutdown();
     if ffmpeg_failed {
         process::exit(1);

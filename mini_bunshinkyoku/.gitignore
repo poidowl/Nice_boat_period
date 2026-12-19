@@ -18,6 +18,8 @@ work/suki.txt
 work/yosou_kouzu.jsonl
 work/jikken_kiroku.jsonl
 work/mimi_kansa.jsonl
+work/mc_ears.jsonl
+work/mc_ears/
 work/*.jsonl.1
 work/*.tmp
 work/mimi_spool/
