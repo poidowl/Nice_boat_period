@@ -573,6 +573,10 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - files: mini_bunshinkyoku/src/kuda/genesis.cjs, mini_bunshinkyoku/src/kuda/genesis.rs
 - off: none named
 
+## 6a8b322 2026-12-19 15:43 JST - Keep bounded local three-lane ASR kana and errors for aired MC scenes
+- files: mini_bunshinkyoku/.gitignore, mini_bunshinkyoku/src/ear_board.rs, mini_bunshinkyoku/src/ear_board/history.rs, mini_bunshinkyoku/src/main.rs
+- off: none named
+
 ## Off switches referenced in code
 
 - air_watch.off: live dir absent; in mini_bunshinkyoku/scripts/air_watch.py
