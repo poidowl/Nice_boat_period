@@ -27,3 +27,59 @@ python3 mini_bunshinkyoku/scripts/sync_genesis.py --rollback
 内蔵版に固定するには `touch "$d/off"`。更新だけ止めるには `touch "$d/hold"`。復帰は `rm -f "$d/off" "$d/hold"`。旧版と Git キャッシュは自動削除しない。
 
 オフライン回帰試験は `python3 mini_bunshinkyoku/scripts/test_sync_genesis.py`。
+
+## ぬくみの並列実験
+
+初回は minimal をビルドして反映する。Genesis 経路と外部レンダラが稼働する局で、auto_sync_minimal.sh の周期ごとに voice_lab.py が低優先度で起動する。音声生成は裏の実験完了を待たない。通常は次の順で進む。
+
+1. 同期時に局の band.cjs をレンダラと同じ版に固定する。実験側は発話を1つ要求する。
+2. 次の対象発話（0.25〜12秒）の FS01 をローカルに一度だけ保存。台詞の文字列・素材庫は渡さない。FS01 から声を再生できるので音声と同じ扱いにする。
+3. 次の同期周期に同じ発話を基準・bright・soft で再描画。既定2並列、10分間隔。3.3〜6.5 kHz の部分音を ±0.5 dB 動かしてから、配信と同じ承認モデル・レンダラに通す。無音と残差優勢のフレームはそのまま。結果は lab/take-* の最新3回分。放送用の入力や生成音はアップロードしない。
+4. 既定の放送は base。試聴を選んだ場合も、発話ごとに使う処理は1案のみ。研究の WAV を放送に流すことはない。
+
+### 試聴と確認
+
+リポジトリのルートで実行。各コマンドは独立して使える。
+
+```sh
+lab=mini_bunshinkyoku/scripts/voice_lab.py
+python3 "$lab" --status
+python3 "$lab" --air rotate
+python3 "$lab" --air bright
+python3 "$lab" --air base
+```
+
+- rotate は選択時と新しい回の完了時に基準・通過案を順番に試す。bright や soft で指定案を固定、base で試聴解除。選択は次回以降も保存される。busy は実験中で受付前。緊急停止は下記 off を使う。
+- 1.5秒以内に正しい長さと有限の振幅で描画でき、共通ゲインで飽和せず、基準からの RMS 差が1 dB以内で実際に WAV に差が出た案のみ通す。かわいさ、聞き取りやすさの判定はしない。指定案が通らない・別の版・期限切れ（2周期＋120秒）の場合は基準。外部レンダラ自体の失敗時は従来の内蔵版。
+- --status の waiting-release は同期待ち、waiting-score は発話またはその取り込み待ち、ready は試験完了。latest.json は試験結果、air.json は選択、history.json は直近64件の選択記録。実際にどの処理で描画したかは engines/last-render.json の trial、experiment、changed を見る。changed は FS01 の変更有無で、配信先への到達確認ではない。
+- 停止は `d="$HOME/.local/share/nukumi-genesis/engines/lab"; mkdir -p "$d"; touch "$d/off"`。発話の取り込みと試聴が止まり、実行中の研究は終了まで続く。再開は `rm "$d/off"`。既存の研究成果は残る。engines/hold と engines/off の間も研究休止。
+
+### 計画を変える
+
+lab/plan.json は任意。指定する項目だけ書く。例えば次で3並列、15分間隔に変更する。recipes は1〜8件で、値は下限Hz・上限Hz（含まず）・半dBの符号。jobs は1〜4、minutes は1〜1440。
+
+```json
+{"jobs":3,"minutes":15,"recipes":{"bright":[3300,6500,1],"soft":[3300,6500,-1],"mid":[1400,3100,1]}}
+```
+
+### Genesis 研究所と yata を併用する
+
+同じ plan.json に必要な項目を加える。ローカルの信頼するチェックアウトのみ指定する。実行環境は Python 3.10 以上、Node 20 以上。研究所は NumPy と既存の非公開環境、試験用コーパスが必要。
+
+```json
+{
+  "jobs": 2,
+  "yata": "/path/to/yata",
+  "institute": {
+    "checkout": "/path/to/TTS-LABO",
+    "private_dir": "/path/to/private-root",
+    "corpus": "/path/to/corpus-XXXX",
+    "ctc": "/path/to/japanese-ctc",
+    "minutes": 360
+  }
+}
+```
+
+yata を指定すると各 take の mirror/index.html に比較画面を生成。研究所は別ロック・別プロセスで毎回の同期から時刻を確認し、指定間隔（15分〜7日）で institute.py を起動する。既定は Genesis #30 の6研究。studies にローカル計画のパスを指定して対象を絞れる。認識済みコーパスなら ctc を省略できる。局の発話を自動で教師や学習素材に使わない。jobs は各プロセスの上限で両方が重なる場合がある。
+
+institute.json に実行結果と研究台帳のパスを記録。研究所の出力は自動削除しないため、保存容量に注意。研究所で得た処理式やモデルは自動採用しない。試聴への反映は上記の局内の帯域実験のみ。
