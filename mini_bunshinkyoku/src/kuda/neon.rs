@@ -148,7 +148,7 @@ fn synthesize(text: &str, mut events: Vec<MoraEvent>, engine: Engine) -> Result<
         .collect();
     let route = match u32::from_le_bytes(words.next().unwrap().try_into().unwrap()) {
         0 if engine != Engine::Genesis8519 => "Neon / DM02",
-        2 if engine == Engine::Genesis8519 => "Genesis / Neon 8519dac S1",
+        2 if engine == Engine::Genesis8519 => "Genesis / Neon 8519dac S2",
         1 if engine == Engine::LegacyB => "Neon / DM02 + Genesis B",
         id => return Err(format!("route observed={id}")),
     };
@@ -248,7 +248,7 @@ fn genesis_neon_live_mora_clock_and_route() {
         "おはよー、よくねむれた？またあしたも、おしゃべりしようね。",
     ] {
         let voice = live_mc(line, &[], &dir).unwrap();
-        assert_eq!(voice.voice_route, "Genesis / Neon 8519dac S1", "{line}");
+        assert_eq!(voice.voice_route, "Genesis / Neon 8519dac S2", "{line}");
         assert!(voice.mora_starts_ms.windows(2).all(|t| t[0] < t[1]));
         assert!(*voice.mora_starts_ms.last().unwrap() < voice.pcm.len() as u32 / 24);
         let peak = voice.pcm.iter().map(|v| v.unsigned_abs()).max().unwrap();
@@ -266,15 +266,15 @@ fn genesis_neon_live_mora_clock_and_route() {
     ] {
         let voice = live_mc(ellipsis, &[], &dir).unwrap();
         let control = live_mc(period, &[], &dir).unwrap();
-        assert_eq!(voice.voice_route, "Genesis / Neon 8519dac S1", "{ellipsis}");
-        assert_eq!(control.voice_route, "Genesis / Neon 8519dac S1", "{period}");
+        assert_eq!(voice.voice_route, "Genesis / Neon 8519dac S2", "{ellipsis}");
+        assert_eq!(control.voice_route, "Genesis / Neon 8519dac S2", "{period}");
         assert_eq!(voice.mora_starts_ms, control.mora_starts_ms);
         assert_eq!(voice.pcm, control.pcm);
     }
     assert!(packet("あ☃い", Engine::Genesis8519).is_err());
     let masked = live_mc("あいうえお", &["う"], &dir).unwrap();
     assert!(!masked.beep_ranges.is_empty());
-    assert_ne!(masked.voice_route, "Genesis / Neon 8519dac S1");
+    assert_ne!(masked.voice_route, "Genesis / Neon 8519dac S2");
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -287,7 +287,7 @@ fn live_genesis_keeps_expressive_moras() {
     for (line, n) in [("あっ！",2),("えっ…うそっ",5),("ねーー",3),("あーーーい",5),
                       ("きょうー",3),("まってっ",4),("おっ、そっか",5)] {
         let v = live_mc(line, &[], &dir).unwrap();
-        assert_eq!(v.voice_route, "Genesis / Neon 8519dac S1", "{line}");
+        assert_eq!(v.voice_route, "Genesis / Neon 8519dac S2", "{line}");
         assert_eq!(v.mora_starts_ms.len(), n, "{line}");
         assert!(v.mora_starts_ms.windows(2).all(|w| w[0]<w[1]));
         assert!(*v.mora_starts_ms.last().unwrap() < v.pcm.len() as u32/24);
@@ -312,7 +312,7 @@ fn neon_host_budget_uses_duration_across_160_moras() {
     let base = phrase.repeat(16);
     for (line, count) in [(base.clone(), 160), (base + "あ", 161)] {
         let v = live_mc(&line, &[], &dir).unwrap();
-        assert_eq!(v.voice_route, "Genesis / Neon 8519dac S1");
+        assert_eq!(v.voice_route, "Genesis / Neon 8519dac S2");
         assert_eq!(v.mora_starts_ms.len(), count);
         assert!(v.mora_starts_ms.windows(2).all(|w| w[0] < w[1]));
         assert!(*v.mora_starts_ms.last().unwrap() < v.pcm.len() as u32 / 24);
