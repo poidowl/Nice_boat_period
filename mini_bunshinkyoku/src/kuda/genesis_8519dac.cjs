@@ -122,10 +122,12 @@ function sineWindow(n) {
   return Float64Array.from({length: n}, (_, i) => Math.sin(Math.PI * i / n));
 }
 const UNVOICED_WINDOW = sineWindow(DM02_WIN);
-// S2, audition C: in the /t/ aspiration at 805 and 2875 ms the short
-// release window has already ended. Trial values, not an ASR optimum.
-const VOT_HIGH_GAIN = dbToLin(-3);
+// S3 trial: /t/ release stays intact. On the following 10 ms frames
+// fade the stop spectrum toward aspiration, then trim >3 kHz after
+// normalization. Values are listening candidates, not ASR optima.
 const VOT_CUTOFF_HZ = 3000;
+const VOT_HIGH_GAIN = dbToLin(-3); // S2 /k, p/
+const T_VOT = [[0.55, dbToLin(-6)], [0.20, dbToLin(-8)], [0.05, dbToLin(-9)]];
 const W2 = DM02_WIN / 2; // exact sum of squared sine samples
 // E[out_k^2] = (W2 / hop) * (2 * M^2 / FFT_N^2) for stationary independent blocks.
 const PARSEVAL_OLA_SCALE = FFT_N * Math.sqrt(DM02_HOP / (2 * W2));
@@ -1103,6 +1105,14 @@ function decodeDm02(buf, options = {}) {
   const { sr, hop, rows } = parseDm02Bytes(buf);
   const nRows = rows.length;
   const totalSamples = nRows * hop;
+  // S3 listening trial: add a unity-peak bandpass in parallel to
+  // the tract only. Geometric center of 1.5–3.2 kHz, +3 dB at center.
+  const presence = makeBiquad();
+  setBandpass(presence, Math.sqrt(1500 * 3200), 3200 - 1500, sr);
+  const presenceMix = dbToLin(3) - 1;
+  function tractWithPresence(x) {
+    return x + presenceMix * stepBiquad(presence, x);
+  }
   // Live PCM budget. Reject before allocating or rendering, never truncate speech.
   if (totalSamples > sr * 30) process.exit(42);
   const out = new Float32Array(totalSamples);
@@ -1340,12 +1350,14 @@ function decodeDm02(buf, options = {}) {
       if (fUnvoiced[a]) {
         b = a + 1;
         while (b < nRows && fUnvoiced[b]) b++;
-        for (let i = a; i < b; i++) unvRunIdx[i] = i - a;
         // Process contiguous same-manner sub-runs inside [a, b)
         for (let sa = a, sb; sa < b; sa = sb) {
           const m = unvMannerOf(rawCon[sa], rawPlc[sa]);
           sb = sa + 1;
           while (sb < b && unvMannerOf(rawCon[sb], rawPlc[sb]) === m) sb++;
+          // Release and drive share the same local clock, including
+          // transitions without a silent frame between manners.
+          for (let i = sa; i < sb; i++) unvRunIdx[i] = i - sa;
           const uLen = sb - sa;
           if (m === 4) {
             // Plosive stop burst: smooth local aerodynamic decay (WTW-guarded across full unvoiced run!) + cool /t/ ceiling
@@ -2063,7 +2075,7 @@ function decodeDm02(buf, options = {}) {
         }
 
         // Shared 5-pole 48 kHz DF2T cascade vocal tract H_VT(z)
-        const vtOut = stepTractChain(vt, ePer + nAsp + nLo + nExh);
+        const vtOut = tractWithPresence(stepTractChain(vt, ePer + nAsp + nLo + nExh));
 
         // F4: Coherent supraglottal 5.26-6.30 kHz cloud + 6th-order 8.95-10.85 kHz anterior organic angel air
         airSlow = 0.9990 * airSlow + 0.04471 * gauss();
@@ -2133,7 +2145,7 @@ function decodeDm02(buf, options = {}) {
       tractInit = false;
       for (let s = 0; s < hop; s++) {
         out[baseIdx + s] +=
-          stepTractChain(vt, 0.0) +
+          tractWithPresence(stepTractChain(vt, 0.0)) +
           stepAirChain(cloudCh, 0.0) +
           stepAirChain(airCh, 0.0) +
           stepBiquad(vFricBp2, stepBiquad(vFricBp1, 0.0)) * 0.0;
@@ -2147,12 +2159,17 @@ function decodeDm02(buf, options = {}) {
       const conI = conArr[i];
       const plcI = plcArr[i];
       const runIdx = unvRunIdx[i];
-      const atSpanStart = runIdx === 0 && (i === 0 || !fUnvoiced[i - 1]);
+      const atSpanStart = runIdx === 0;
       const isPlo = conI >= 0.90 && plcI < 0.78;
       const isPloBurst = isPlo && atSpanStart;
       const isPloVot = isPlo && !atSpanStart;
       const isAffBurst = conI >= 0.70 && conI < 0.90 && atSpanStart;
       const useBurstWin = isPloBurst;
+      // Use the same alveolar boundary as the drive ceiling above.
+      const tTail = isPloVot && plcI >= 0.58;
+      const [stopMix, highGain] = tTail
+        ? T_VOT[Math.min(runIdx - 1, T_VOT.length - 1)]
+        : [0.55, VOT_HIGH_GAIN];
 
       let maxBin = 3;
       let powSum = 0;
@@ -2162,10 +2179,10 @@ function decodeDm02(buf, options = {}) {
         maxBin = bin;
         let psdDb;
         if (isPloVot) {
-          // Aspirated VOT frames k >= 1 of /k, t, p/: blend 55% plosive + 45% vocal-tract aspiration
+          // Interpolate in dB, not linear power.
           const dPlo = evalDemonBodyUnvoicedPsdDb(freq, fDrive[i], f2Arr[i], plcI, 1.0, f3Arr[i], false);
           const dAsp = evalDemonBodyUnvoicedPsdDb(freq, fDrive[i], f2Arr[i], plcI, 0.35, f3Arr[i], false);
-          psdDb = 0.55 * dPlo + 0.45 * dAsp;
+          psdDb = stopMix * dPlo + (1 - stopMix) * dAsp;
         } else {
           psdDb = evalDemonBodyUnvoicedPsdDb(freq, fDrive[i], f2Arr[i], plcI, conI, f3Arr[i], isAffBurst);
         }
@@ -2182,7 +2199,7 @@ function decodeDm02(buf, options = {}) {
       for (let bin = 3; bin <= maxBin; bin++) {
         // Apply after power normalization so lower bands keep their level.
         const votHigh = isPloVot && bin * sr / FFT_N > VOT_CUTOFF_HZ;
-        const mag = binLin[bin] * scale * (votHigh ? VOT_HIGH_GAIN : 1);
+        const mag = binLin[bin] * scale * (votHigh ? highGain : 1);
         if (mag < 1e-12) continue;
         const theta = rng() * TWO_PI;
         const vr = mag * Math.cos(theta);
@@ -2560,7 +2577,7 @@ for (const m of marks) {
 }
 if(starts.some((t,i)=>i && t<=starts[i-1])) throw Error("invalid mora clock");
 if(process.argv[2]==="trace"){
-  console.log(JSON.stringify({source:"poidowl/TTS-LABO@8519dac",stationPatch:"S2",seed:20260419,hopMs:10,
+  console.log(JSON.stringify({source:"poidowl/TTS-LABO@8519dac",stationPatch:"S3",seed:20260419,hopMs:10,
     starts,marks,ticks,events:scoreEvents,wire:parseDm02Bytes(dm02).rows,
     limits:"Before decoder smoothing. Unattributed tuning constants have unknown provenance."}));
 }else{
