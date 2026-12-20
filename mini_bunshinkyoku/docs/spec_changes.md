@@ -597,6 +597,17 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - files: mini_bunshinkyoku/scripts/GENESIS.md, mini_bunshinkyoku/scripts/auto_sync_minimal.sh, mini_bunshinkyoku/scripts/band.cjs, mini_bunshinkyoku/scripts/sync_genesis.py, mini_bunshinkyoku/scripts/test_voice_lab.py, mini_bunshinkyoku/scripts/voice_lab.py, mini_bunshinkyoku/src/kuda/genesis.cjs
 - off: none named
 
+## 04eea04 2026-12-20 21:50 JST - ぬくみ司会にNeon純正DM02を投入し、送出済みASR三経路の共通脱落を記録 (#164)
+  * MC: src/kuda/neon_dm02.cjs (Neon DM02 live trial / aired ASR)
+  * MC: src/kuda/neon.rs (Neon DM02 live trial / aired ASR)
+  * MC: src/kuda/summit.rs (Neon DM02 live trial / aired ASR)
+  * MC: src/kuda/solo.rs (Neon DM02 live trial / aired ASR)
+  * MC: src/ear_board.rs (Neon DM02 live trial / aired ASR)
+  * MC: src/ear_board/history.rs (Neon DM02 live trial / aired ASR)
+  * MC: src/main.rs (Neon DM02 live trial / aired ASR)
+- files: mini_bunshinkyoku/src/ear_board.rs, mini_bunshinkyoku/src/ear_board/history.rs, mini_bunshinkyoku/src/kuda/neon.rs, mini_bunshinkyoku/src/kuda/neon_dm02.cjs, mini_bunshinkyoku/src/kuda/solo.rs, mini_bunshinkyoku/src/kuda/summit.rs, mini_bunshinkyoku/src/main.rs
+- off: neon.off, summit.off
+
 ## Off switches referenced in code
 
 - air_watch.off: live dir absent; in mini_bunshinkyoku/scripts/air_watch.py
@@ -656,6 +667,7 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - measured_bank_slots.off: live dir absent; in mini_bunshinkyoku/src/main.rs
 - measured_slots.off: live dir absent; in mini_bunshinkyoku/scripts/measured_slots.py
 - mouth_split.off: live dir absent; in mini_bunshinkyoku/src/main.rs, mini_bunshinkyoku/src/roles.rs
+- neon.off: live dir absent; in mini_bunshinkyoku/src/kuda/solo.rs, mini_bunshinkyoku/src/main.rs
 - night_english.off: live dir absent; in mini_bunshinkyoku/scripts/manzai_loop.py, mini_bunshinkyoku/scripts/test_manzai_mastery.py, mini_bunshinkyoku/src/m1_meter.rs
 - night_sleep.off: live dir absent; in mini_bunshinkyoku/scripts/manzai_loop.py, mini_bunshinkyoku/scripts/test_manzai_mastery.py, mini_bunshinkyoku/src/m1_meter.rs, mini_bunshinkyoku/src/stage.rs
 - off..off: live dir absent; in mini_bunshinkyoku/src/nukumi_outfit.rs
