@@ -26,6 +26,7 @@ SOFTWARE.
 */
 "use strict";
 const marks=[], starts=[];
+let scoreEvents;
 /**
  * neon/dm01/dm02_body_codec.mjs
  *
@@ -1221,6 +1222,7 @@ function resolveDemonDm02(text, options = {}) {
       starts.push(Math.floor((times[m.index]+times[end])/2));
     }
   }
+  scoreEvents = events;
   return buildDm02FromGestures(events, {
     leadMs: options.leadMs ?? 60,
     tailMs: options.tailMs ?? 80,
@@ -1234,8 +1236,15 @@ function synthesizeDemonDm02(text, options = {}) {
 }
 
 const {pcm} = synthesizeDemonDm02(process.argv[1]);
-const head = Buffer.alloc(4+4*starts.length);
+let mixed = null;
+if (process.argv[2] === 'B') {
+  try { mixed = genesisB(scoreEvents, pcm); }
+  catch { process.exit(2); } // station retries A in isolation
+}
+const output = mixed ?? pcm;
+const head = Buffer.alloc(8+4*starts.length);
+head.writeUInt32LE(mixed ? 1 : 0, 4+4*starts.length);
 head.writeUInt32LE(starts.length);
 starts.forEach((s,i)=>head.writeUInt32LE(s,4+4*i));
 process.stdout.write(head);
-process.stdout.write(Buffer.from(pcm.buffer,pcm.byteOffset,pcm.byteLength));
+process.stdout.write(Buffer.from(output.buffer,output.byteOffset,output.byteLength));
