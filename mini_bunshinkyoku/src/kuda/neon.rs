@@ -15,12 +15,12 @@ const HYBRID: &str = concat!(
     "\n",
     include_str!("neon_dm02.cjs")
 );
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Engine { Genesis8519, LegacyB, LegacyA }
 
-fn packet(text: &str, engine: Engine) -> Option<Vec<u8>> {
+fn packet(text: &str, engine: Engine) -> Result<Vec<u8>, String> {
     if text.len() > 1024 {
-        return None;
+        return Err("input_bytes".into());
     }
     let mut child = [
         "node",
@@ -48,28 +48,31 @@ fn packet(text: &str, engine: Engine) -> Option<Vec<u8>> {
             .stderr(Stdio::null())
             .spawn()
             .ok()
-    })?;
+    }).ok_or("node_spawn")?;
     let start = Instant::now();
-    let mut pipe = child.stdout.take()?.take(LIMIT + 1);
-    // Drain concurrently: a typical line is much larger than the pipe.
-    let reader = thread::Builder::new().spawn(move || {
-        let mut data = Vec::new();
-        pipe.read_to_end(&mut data).ok()?;
-        (data.len() <= LIMIT as usize).then_some(data)
-    });
-    if let Ok(reader) = reader {
+    let result = (|| -> Result<Vec<u8>, String> {
+        let mut pipe = child.stdout.take().ok_or("stdout")?.take(LIMIT + 1);
+        let reader = thread::Builder::new().spawn(move || {
+            let mut data = Vec::new();
+            pipe.read_to_end(&mut data).map_err(|_| "read")?;
+            (data.len() <= LIMIT as usize).then_some(data).ok_or("size")
+        }).map_err(|_| "reader_spawn")?;
         while start.elapsed() < Duration::from_secs(4) {
-            match child.try_wait() {
-                Ok(Some(status)) if status.success() => return reader.join().ok()?,
-                Ok(Some(_)) => return None,
-                Ok(None) => thread::sleep(Duration::from_millis(10)),
-                Err(_) => break,
+            match child.try_wait().map_err(|_| "wait")? {
+                Some(status) if status.success() => {
+                    return Ok(reader.join().map_err(|_| "reader_panic")??);
+                }
+                Some(status) => return Err(format!("node_exit code={:?}", status.code())),
+                None => thread::sleep(Duration::from_millis(10)),
             }
         }
+        Err("timeout".into())
+    })();
+    if result.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
     }
-    let _ = child.kill();
-    let _ = child.wait();
-    None
+    result
 }
 
 pub(super) fn render(
@@ -94,27 +97,49 @@ pub(super) fn render(
     take(text, events, Engine::LegacyA)
 }
 
-fn take(text: &str, mut events: Vec<MoraEvent>, engine: Engine) -> Option<TimedUtterance> {
+fn take(text: &str, events: Vec<MoraEvent>, engine: Engine) -> Option<TimedUtterance> {
+    let start = Instant::now();
+    match synthesize(text, events, engine) {
+        Ok(voice) => Some(voice),
+        Err(reason) => {
+            eprintln!("[MC] neon_reject engine={engine:?} elapsed_ms={} bytes={} stage={reason}",
+                      start.elapsed().as_millis(), text.len());
+            None
+        }
+    }
+}
+
+fn header(data: &[u8], expected: usize) -> Result<(), String> {
+    if data.len() < 4 || data.len() % 4 != 0 {
+        return Err("framing".into());
+    }
+    let observed = u32::from_le_bytes(data[..4].try_into().unwrap()) as usize;
+    if observed != expected {
+        return Err(format!("mora_count expected={expected} observed={observed}"));
+    }
+    if data.len() / 4 < expected + 2 {
+        return Err("short_header".into());
+    }
+    Ok(())
+}
+
+fn synthesize(text: &str, mut events: Vec<MoraEvent>, engine: Engine) -> Result<TimedUtterance, String> {
     if events.is_empty() || events.len() > 160 {
-        return None;
+        return Err(format!("event_count observed={}", events.len()));
     }
     let data = packet(text, engine)?;
-    let mut words = data.chunks_exact(4);
-    if !words.remainder().is_empty()
-        || u32::from_le_bytes(words.next()?.try_into().ok()?) as usize != events.len()
-    {
-        return None;
-    }
+    header(&data, events.len())?;
+    let mut words = data[4..].chunks_exact(4);
     let starts: Vec<_> = words
         .by_ref()
         .take(events.len())
         .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
         .collect();
-    let route = match u32::from_le_bytes(words.next()?.try_into().ok()?) {
+    let route = match u32::from_le_bytes(words.next().unwrap().try_into().unwrap()) {
         0 if engine != Engine::Genesis8519 => "Neon / DM02",
         2 if engine == Engine::Genesis8519 => "Genesis / Neon 8519dac",
         1 if engine == Engine::LegacyB => "Neon / DM02 + Genesis B",
-        _ => return None,
+        id => return Err(format!("route observed={id}")),
     };
     let wide: Vec<_> = words
         .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
@@ -123,7 +148,7 @@ fn take(text: &str, mut events: Vec<MoraEvent>, engine: Engine) -> Option<TimedU
         || wide.len() % 480 != 0
         || wide.iter().any(|x| !x.is_finite() || x.abs() > 1.)
     {
-        return None;
+        return Err("pcm".into());
     }
     let ticks = (wide.len() / 480) as u32;
     for (i, e) in events.iter_mut().enumerate() {
@@ -134,7 +159,7 @@ fn take(text: &str, mut events: Vec<MoraEvent>, engine: Engine) -> Option<TimedU
             .unwrap_or(ticks)
             .min(start.saturating_add(24));
         if start >= end || end > ticks || (i > 0 && start <= starts[i - 1]) {
-            return None;
+            return Err(format!("timing index={i} start={start} end={end} ticks={ticks}"));
         }
         let fraction = ((e.c_end - e.a) / (e.e - e.a).max(0.01)).clamp(0., 1.);
         e.a = start as f64 / 100.;
@@ -145,10 +170,10 @@ fn take(text: &str, mut events: Vec<MoraEvent>, engine: Engine) -> Option<TimedU
     let peak = audio.iter().fold(0f32, |p, x| p.max(x.abs()));
     let rms = (audio.iter().map(|x| x * x).sum::<f32>() / audio.len() as f32).sqrt();
     if rms < 0.001 {
-        return None;
+        return Err("low_rms".into());
     }
     let gain = (0.06 / rms).min(0.78 / peak);
-    Some(TimedUtterance {
+    Ok(TimedUtterance {
         sr: 24000,
         voice_route: route,
         pcm: audio
@@ -229,7 +254,7 @@ fn genesis_neon_live_mora_clock_and_route() {
         assert_eq!(voice.mora_starts_ms, control.mora_starts_ms);
         assert_eq!(voice.pcm, control.pcm);
     }
-    assert!(packet("あ☃い", Engine::Genesis8519).is_none());
+    assert!(packet("あ☃い", Engine::Genesis8519).is_err());
     let masked = live_mc("あいうえお", &["う"], &dir).unwrap();
     assert!(!masked.beep_ranges.is_empty());
     assert_ne!(masked.voice_route, "Genesis / Neon 8519dac");
@@ -250,4 +275,12 @@ fn live_genesis_keeps_expressive_moras() {
         assert!(v.mora_starts_ms.windows(2).all(|w| w[0]<w[1]));
         assert!(*v.mora_starts_ms.last().unwrap() < v.pcm.len() as u32/24);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn neon_header_distinguishes_missing_mora_from_truncation() {
+    assert_eq!(header(&[1,0,0,0], 2).unwrap_err(), "mora_count expected=2 observed=1");
+    assert_eq!(header(&[1,0,0,0], 1).unwrap_err(), "short_header");
+    assert_eq!(header(&[1,0,0], 1).unwrap_err(), "framing");
 }
