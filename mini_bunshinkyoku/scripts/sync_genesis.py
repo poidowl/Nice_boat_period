@@ -62,6 +62,9 @@ def smoke(folder):
 def stage(root, repo, ref, branch, files):
     sha = run("git", "rev-parse", ref, cwd=repo).decode().strip()
     blobs = {name: run("git", "show", f"{sha}:{src}", cwd=repo) for name, src in files.items()}
+    if branch == "Genesis":
+        # Pin the station's band adjustment with the exact renderer under test.
+        blobs["band.cjs"] = Path(__file__).with_name("band.cjs").read_bytes()
     model = root/"approved-model.json"
     if branch == "Genesis" and model.exists():
         if model.stat().st_size > 65536:
