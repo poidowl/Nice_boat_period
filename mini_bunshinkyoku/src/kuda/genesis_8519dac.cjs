@@ -122,6 +122,10 @@ function sineWindow(n) {
   return Float64Array.from({length: n}, (_, i) => Math.sin(Math.PI * i / n));
 }
 const UNVOICED_WINDOW = sineWindow(DM02_WIN);
+// S2, audition C: in the /t/ aspiration at 805 and 2875 ms the short
+// release window has already ended. Trial values, not an ASR optimum.
+const VOT_HIGH_GAIN = dbToLin(-3);
+const VOT_CUTOFF_HZ = 3000;
 const W2 = DM02_WIN / 2; // exact sum of squared sine samples
 // E[out_k^2] = (W2 / hop) * (2 * M^2 / FFT_N^2) for stationary independent blocks.
 const PARSEVAL_OLA_SCALE = FFT_N * Math.sqrt(DM02_HOP / (2 * W2));
@@ -2176,7 +2180,9 @@ function decodeDm02(buf, options = {}) {
         Math.sqrt(Math.max(powSum, 1e-18));
 
       for (let bin = 3; bin <= maxBin; bin++) {
-        const mag = binLin[bin] * scale;
+        // Apply after power normalization so lower bands keep their level.
+        const votHigh = isPloVot && bin * sr / FFT_N > VOT_CUTOFF_HZ;
+        const mag = binLin[bin] * scale * (votHigh ? VOT_HIGH_GAIN : 1);
         if (mag < 1e-12) continue;
         const theta = rng() * TWO_PI;
         const vr = mag * Math.cos(theta);
@@ -2554,7 +2560,7 @@ for (const m of marks) {
 }
 if(starts.some((t,i)=>i && t<=starts[i-1])) throw Error("invalid mora clock");
 if(process.argv[2]==="trace"){
-  console.log(JSON.stringify({source:"poidowl/TTS-LABO@8519dac",stationPatch:"S1",seed:20260419,hopMs:10,
+  console.log(JSON.stringify({source:"poidowl/TTS-LABO@8519dac",stationPatch:"S2",seed:20260419,hopMs:10,
     starts,marks,ticks,events:scoreEvents,wire:parseDm02Bytes(dm02).rows,
     limits:"Before decoder smoothing. Unattributed tuning constants have unknown provenance."}));
 }else{
