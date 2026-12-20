@@ -622,6 +622,10 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - files: mini_bunshinkyoku/src/kuda/genesis_8519dac.cjs, mini_bunshinkyoku/src/kuda/neon.rs
 - off: neon_8519dac.off, neon_b.off
 
+## 228a277 2026-12-21 06:31 JST - fix(mc): accept ellipses on the live Neon route (#167)
+- files: mini_bunshinkyoku/scripts/proof/neon_pause.smt2, mini_bunshinkyoku/src/kuda/genesis_8519dac.cjs, mini_bunshinkyoku/src/kuda/neon.rs
+- off: none named
+
 ## Off switches referenced in code
 
 - air_watch.off: live dir absent; in mini_bunshinkyoku/scripts/air_watch.py
