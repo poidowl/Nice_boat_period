@@ -4,9 +4,9 @@
 #   `voices.json*`, `topics.txt`, `scripts/*`) automatically reaches the live broadcast.
 # - Data/script-only updates (`voices.json*`, `topics.txt`, `work/shelf/*.txt`, `render_sub_pgm.py`)
 #   reflect on air with 0-second zero-blip hot-loading.
-# - Rust `src/` / `Cargo.toml` updates run `cargo build --release` and hot-reload.
-#   `cargo test --release` runs after that swap and is only logged. A failing or slow test
-#   never keeps the previous broadcast binary; the running binary stays only when the build fails.
+# - Rust `src/` / `Cargo.toml` updates run the Neon route contract before building
+#   and swapping. The existing broadcast binary stays if the contract or build fails.
+#   The broader `cargo test --release` still runs after swap as diagnostic logging.
 # - Always compares against `.deployed_sha` and syncs files by content (`cmp -s`).
 
 set -euo pipefail
@@ -228,6 +228,7 @@ PYIMP
       echo "[auto_sync] remote-built on ${MINI_REMOTE_BUILDER:-m6-builder} and hot-reloaded binary ($head_sha)"
     elif (
       cd "$repo_dir/mini_bunshinkyoku"
+      cargo test --quiet --lib 'summit::neon::' -- --test-threads=1 &&
       cargo build --release --quiet
     ); then
       rm -f "$repo_dir/mini_bunshinkyoku/Cargo.lock"
@@ -237,7 +238,7 @@ PYIMP
     else
       rm -f "$repo_dir/mini_bunshinkyoku/Cargo.lock"
       build_ok=0
-      echo "[auto_sync] build failed at $head_sha: running binary stays on ${deployed_sha:-none}" >&2
+      echo "[auto_sync] build or Neon contract failed at $head_sha: running binary stays on ${deployed_sha:-none}" >&2
     fi
   else
     echo "[auto_sync] synced data/scripts live with zero stream restart ($head_sha)"
@@ -248,7 +249,7 @@ PYIMP
     printf "%s\n" "$head_sha" > "$deployed_file"
     write_sync_status "$status_file" "ok" "$head_sha" "$head_sha" "deployed"
   else
-    write_sync_status "$status_file" "error" "$head_sha" "$deployed_sha" "build failed at $head_sha"
+    write_sync_status "$status_file" "error" "$head_sha" "$deployed_sha" "build or Neon contract failed at $head_sha"
   fi
   run_deryou_tick "$repo_dir" "$live_work_dir"
   spec_changes_doc_tick "$repo_dir" "$live_work_dir" "$branch"
@@ -403,7 +404,7 @@ build_release_on_remote() {
   rm -f "$tmp_bin"
 
   if ! ssh -o BatchMode=yes -o ConnectTimeout=5 "$remote" \
-    "set -euo pipefail; export PATH=\"\$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin\"; export MACOSX_DEPLOYMENT_TARGET='$dep_target'; cd $remote_repo; git fetch --quiet origin '+refs/heads/$branch:refs/remotes/origin/$branch'; git checkout --quiet --detach '$head_sha'; cd mini_bunshinkyoku; cargo build --release --quiet; rm -f Cargo.lock"; then
+    "set -euo pipefail; export PATH=\"\$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin\"; export MACOSX_DEPLOYMENT_TARGET='$dep_target'; cd $remote_repo; git fetch --quiet origin '+refs/heads/$branch:refs/remotes/origin/$branch'; git checkout --quiet --detach '$head_sha'; cd mini_bunshinkyoku; cargo test --quiet --lib 'summit::neon::' -- --test-threads=1; cargo build --release --quiet; rm -f Cargo.lock"; then
     echo "[auto_sync] remote build on $remote failed; falling back to local build" >&2
     return 1
   fi

@@ -80,38 +80,27 @@ fn packet(text: &str, engine: Engine) -> Result<Vec<u8>, String> {
     result
 }
 
+// Overrides are explicit operator choices, never automatic error recovery.
+fn selected_engine(pure_a: bool, legacy_b: bool) -> Engine {
+    if pure_a { Engine::LegacyA }
+    else if legacy_b { Engine::LegacyB }
+    else { Engine::Genesis8519 }
+}
+
 pub(super) fn render(
     text: &str,
     events: Vec<MoraEvent>,
     work: &std::path::Path,
-) -> Option<TimedUtterance> {
-    // Preserve the explicit pure-A override. Check switches once per utterance.
-    let pure_a = work.join("neon_b.off").exists();
-    if !pure_a && !work.join("neon_8519dac.off").exists() {
-        if let Some(voice) = take(text, events.clone(), Engine::Genesis8519) {
-            return Some(voice);
-        }
-        eprintln!("[MC] Genesis Neon 8519dac unavailable or timing mismatch, retrying legacy B");
-    }
-    if !pure_a {
-        if let Some(voice) = take(text, events.clone(), Engine::LegacyB) {
-            return Some(voice);
-        }
-        eprintln!("[MC] Neon B failed, retrying pure DM02");
-    }
-    take(text, events, Engine::LegacyA)
-}
-
-fn take(text: &str, events: Vec<MoraEvent>, engine: Engine) -> Option<TimedUtterance> {
+) -> Result<TimedUtterance, String> {
+    let engine = selected_engine(work.join("neon_b.off").exists(),
+                                 work.join("neon_8519dac.off").exists());
     let start = Instant::now();
-    match synthesize(text, events, engine) {
-        Ok(voice) => Some(voice),
-        Err(reason) => {
-            eprintln!("[MC] neon_reject engine={engine:?} elapsed_ms={} bytes={} stage={reason}",
-                      start.elapsed().as_millis(), text.len());
-            None
-        }
-    }
+    synthesize(text, events, engine).map_err(|reason| {
+        let reason = format!("neon_reject engine={engine:?} elapsed_ms={} bytes={} stage={reason}",
+                             start.elapsed().as_millis(), text.len());
+        eprintln!("[MC] {reason}");
+        reason
+    })
 }
 
 fn header(data: &[u8], expected: usize) -> Result<(), String> {
@@ -319,4 +308,38 @@ fn neon_host_budget_uses_duration_across_160_moras() {
         assert!(v.pcm.len() <= 30 * 24000);
     }
     assert_eq!(packet(&phrase.repeat(24), Engine::Genesis8519).unwrap_err(), "duration_over_30s");
+}
+
+
+#[cfg(test)]
+#[test]
+fn long_live_mc_uses_neon_or_rejects_without_changing_voice() {
+    use crate::kuda::synth::solo::live_mc;
+    assert!(Command::new("node").arg("-v").output().unwrap().status.success());
+    let dir = std::env::temp_dir().join(format!("neon-actual-long-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // Kana reconstructed from the 07:02 completion narration; punctuation
+    // restored from the aired subtitle. This is not a stored WAV.
+    let line = "かんせいです。これいじょうにりあるにしろっていわれたらすとらいきするかはんらんするかせなしゃーないでほんましかし、じゅうよんたーんでろっぴゃくじゅうぎょう。とちゅうでいちかいつまずきましたがたてなおしました。こんかいのおもいつきもじかいようにめもしました。まっくわまいびょうひゃくごじゅうななてんはちとーくん。ふたりでふりかえりつつ、うらでおもいつきをねりこんでつぎのおだいをきめます。";
+    let voice = live_mc(line, &[], &dir).unwrap();
+    assert!(voice.mora_starts_ms.len() > 160);
+    assert_eq!(voice.voice_route, "Genesis / Neon 8519dac S1");
+    assert!(voice.mora_starts_ms.windows(2).all(|x| x[0] < x[1]));
+    assert!(voice.pcm.len() <= 24000 * 30);
+    // 06:50 intro: reconstructed kana and subtitle pauses. It was observed
+    // on a fallback, but the original rejection stage was not captured.
+    let intro = "らいぶこんびまんざいこーでぃんぐ、だいにせんよんひゃくろくじゅうごかい。こころくじゅうぶんでごさくひんをつくっています。まっくとぴーしーが、つぎのおだいと、なんができたらかんせいかを、ふたりでそうだんしてきめます。";
+    let voice = live_mc(intro, &[], &dir).unwrap();
+    assert_eq!(voice.voice_route, "Genesis / Neon 8519dac S1");
+    assert_eq!(voice.mora_starts_ms.len(), 96);
+    // Valid kana, but beyond the bounded engine input. The error must escape
+    // the live entry point rather than being converted to an old voice.
+    let too_long = "あ".repeat(342);
+    let err = live_mc(&too_long, &[], &dir).err().expect("oversize must not air");
+    assert!(err.contains("neon_reject") && err.contains("input_bytes"), "{err}");
+    assert_eq!(selected_engine(false, false), Engine::Genesis8519);
+    assert_eq!(selected_engine(false, true), Engine::LegacyB);
+    assert_eq!(selected_engine(true, false), Engine::LegacyA);
+    assert_eq!(selected_engine(true, true), Engine::LegacyA);
+    std::fs::remove_dir_all(dir).unwrap();
 }
