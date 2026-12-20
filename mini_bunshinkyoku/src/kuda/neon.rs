@@ -8,7 +8,14 @@ use std::{
 };
 
 const LIMIT: u64 = 48000 * 4 * 30 + 1024;
-fn packet(text: &str) -> Option<Vec<u8>> {
+const HYBRID: &str = concat!(
+    include_str!("sparkless_v2.cjs"),
+    "\n",
+    include_str!("neon_b.cjs"),
+    "\n",
+    include_str!("neon_dm02.cjs")
+);
+fn packet(text: &str, hybrid: bool) -> Option<Vec<u8>> {
     if text.len() > 1024 {
         return None;
     }
@@ -21,7 +28,17 @@ fn packet(text: &str) -> Option<Vec<u8>> {
     .iter()
     .find_map(|exe| {
         Command::new(exe)
-            .args(["-e", include_str!("neon_dm02.cjs"), "--", text])
+            .args([
+                "-e",
+                if hybrid {
+                    HYBRID
+                } else {
+                    include_str!("neon_dm02.cjs")
+                },
+                "--",
+                text,
+                if hybrid { "B" } else { "A" },
+            ])
             .env_remove("NODE_OPTIONS")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -52,11 +69,25 @@ fn packet(text: &str) -> Option<Vec<u8>> {
     None
 }
 
-pub(super) fn render(text: &str, mut events: Vec<MoraEvent>) -> Option<TimedUtterance> {
+pub(super) fn render(
+    text: &str,
+    events: Vec<MoraEvent>,
+    work: &std::path::Path,
+) -> Option<TimedUtterance> {
+    if !work.join("neon_b.off").exists() {
+        if let Some(voice) = take(text, events.clone(), true) {
+            return Some(voice);
+        }
+        eprintln!("[MC] Neon B failed, retrying pure DM02");
+    }
+    take(text, events, false)
+}
+
+fn take(text: &str, mut events: Vec<MoraEvent>, hybrid: bool) -> Option<TimedUtterance> {
     if events.is_empty() || events.len() > 160 {
         return None;
     }
-    let data = packet(text)?;
+    let data = packet(text, hybrid)?;
     let mut words = data.chunks_exact(4);
     if !words.remainder().is_empty()
         || u32::from_le_bytes(words.next()?.try_into().ok()?) as usize != events.len()
@@ -68,6 +99,11 @@ pub(super) fn render(text: &str, mut events: Vec<MoraEvent>) -> Option<TimedUtte
         .take(events.len())
         .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
         .collect();
+    let route = match u32::from_le_bytes(words.next()?.try_into().ok()?) {
+        0 => "Neon / DM02",
+        1 if hybrid => "Neon / DM02 + Genesis B",
+        _ => return None,
+    };
     let wide: Vec<_> = words
         .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
         .collect();
@@ -102,7 +138,7 @@ pub(super) fn render(text: &str, mut events: Vec<MoraEvent>) -> Option<TimedUtte
     let gain = (0.06 / rms).min(0.78 / peak);
     Some(TimedUtterance {
         sr: 24000,
-        voice_route: "Neon / DM02",
+        voice_route: route,
         pcm: audio
             .iter()
             .map(|x| (x * gain * 32767.).round() as i16)
@@ -111,4 +147,28 @@ pub(super) fn render(text: &str, mut events: Vec<MoraEvent>) -> Option<TimedUtte
         beep_ranges: vec![],
         mora_starts_ms: starts.iter().map(|t| t * 10).collect(),
     })
+}
+
+#[cfg(test)]
+#[test]
+fn neon_b_keeps_clock_and_can_revert_per_line() {
+    use crate::kuda::synth::solo::live_mc;
+    if Command::new("node").arg("-v").output().is_err() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("neon-b-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let b = live_mc("めがくりくりのこ", &[], &dir).unwrap();
+    assert_eq!(b.voice_route, "Neon / DM02 + Genesis B");
+    let vowel = live_mc("あいうえお", &[], &dir).unwrap();
+    assert_eq!(vowel.voice_route, "Neon / DM02");
+    std::fs::write(dir.join("neon_b.off"), "").unwrap();
+    let a = live_mc("めがくりくりのこ", &[], &dir).unwrap();
+    assert_eq!(a.voice_route, "Neon / DM02");
+    assert_ne!(a.pcm, b.pcm);
+    assert_eq!(a.pcm.len(), b.pcm.len());
+    assert_eq!(a.mouth, b.mouth);
+    assert_eq!(a.mora_starts_ms, b.mora_starts_ms);
+    assert!(b.pcm.iter().all(|v| v.unsigned_abs() <= 25559));
+    std::fs::remove_dir_all(dir).unwrap();
 }
