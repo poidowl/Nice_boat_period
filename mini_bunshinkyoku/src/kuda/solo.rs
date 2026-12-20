@@ -4,6 +4,15 @@
 //! terrace-and-waterfall pitch, comedic rubato, articulation, lip-sync and masks.
 #[path = "summit.rs"]
 mod summit;
+
+/// The live switch never changes offline Summit callers or masked audio.
+pub fn live_mc(reading: &str, targets: &[&str], work: &std::path::Path) -> Result<crate::kuda::TimedUtterance, String> {
+    if !targets.is_empty() || work.join("neon.off").exists() {
+        return summit_voice_checked(reading, targets);
+    }
+    summit::station_voice(reading, targets, true, true)
+}
+
 pub fn summit_voice(reading: &str, targets: &[&str]) -> Option<crate::kuda::TimedUtterance> {
     summit_voice_checked(reading, targets).ok()
 }
