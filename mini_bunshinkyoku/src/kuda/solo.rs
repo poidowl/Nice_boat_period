@@ -10,7 +10,7 @@ pub fn live_mc(reading: &str, targets: &[&str], work: &std::path::Path) -> Resul
     if !targets.is_empty() || work.join("neon.off").exists() {
         return summit_voice_checked(reading, targets);
     }
-    summit::station_voice(reading, targets, true, true)
+    summit::station_voice(reading, targets, true, Some(work))
 }
 
 pub fn summit_voice(reading: &str, targets: &[&str]) -> Option<crate::kuda::TimedUtterance> {

@@ -930,13 +930,13 @@ pub(super) fn timed(reading: &str, targets: &[&str]) -> Result<TimedUtterance, S
     timed_station(reading, targets, true)
 }
 fn timed_station(reading: &str, targets: &[&str], allow_whisper: bool) -> Result<TimedUtterance, String> {
-    station_voice(reading, targets, allow_whisper, false)
+    station_voice(reading, targets, allow_whisper, None)
 }
 
 #[path = "neon.rs"]
 mod neon;
 
-pub(super) fn station_voice(reading: &str, targets: &[&str], allow_whisper: bool, try_neon: bool) -> Result<TimedUtterance, String> {
+pub(super) fn station_voice(reading: &str, targets: &[&str], allow_whisper: bool, live_work: Option<&std::path::Path>) -> Result<TimedUtterance, String> {
     let cleaned = reading.replace(['/', '|'], "、").replace(['\'', '’', '#', '0'], "");
     let text = text::summit_mora_text(&cleaned);
     let sc = score(&text, 1.00)?;
@@ -965,8 +965,8 @@ pub(super) fn station_voice(reading: &str, targets: &[&str], allow_whisper: bool
             p_len: 0, next_place: None, n_place: None, devoiced: m.devoiced,
         }
     }).collect();
-    if try_neon && targets.is_empty() {
-        if let Some(voice) = neon::render(&text, events.clone()) {
+    if let Some(work) = live_work.filter(|_| targets.is_empty()) {
+        if let Some(voice) = neon::render(&text, events.clone(), work) {
             return Ok(voice);
         }
         eprintln!("[MC] Neon DM02 unavailable or incompatible timing, retrying previous route");

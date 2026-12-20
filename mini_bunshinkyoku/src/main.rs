@@ -2343,7 +2343,7 @@ fn synth_utterance(
             None => synth_utterance_timed(spoken_kana, &opts, beep_readings)?,
         }
     };
-    let sub_model = if timed.voice_route == "Neon / DM02" { "NEON_DM02" } else if matches!(timed.voice_route, "Genesis / MAXI / FS01" | "Genesis / MAXI + CLAUSE") {
+    let sub_model = if timed.voice_route == "Neon / DM02 + Genesis B" { "NEON_GENESIS_B" } else if timed.voice_route == "Neon / DM02" { "NEON_DM02" } else if matches!(timed.voice_route, "Genesis / MAXI / FS01" | "Genesis / MAXI + CLAUSE") {
         "GENESIS_VOICE"
     } else { sub_model };
     let route_body = if is_band {
@@ -5139,7 +5139,7 @@ fn summit_mc_caller_accepts_loanwords_and_extended_holds() {
     };
     for raw in ["ウォーター", "うぉーたー", "ウェブ", "うぇぶ", "ウィンドウズ", "ねぇぇ", "ティ", "シェ"] {
         let utterance = go(raw);
-        assert!(utterance.voice_track.body == "Neon / DM02" || utterance.voice_track.body == "AKINA / FS01 / Sparkless" || matches!(utterance.voice_track.body, "Genesis / MAXI / FS01" | "Genesis / MAXI + CLAUSE") || utterance.voice_track.body == expected_mc_route());
+        assert!(matches!(utterance.voice_track.body, "Neon / DM02" | "Neon / DM02 + Genesis B") || utterance.voice_track.body == "AKINA / FS01 / Sparkless" || matches!(utterance.voice_track.body, "Genesis / MAXI / FS01" | "Genesis / MAXI + CLAUSE") || utterance.voice_track.body == expected_mc_route());
         assert_eq!(utterance.samples.len() % 240, 0);
         assert!(!utterance.mouth.is_empty());
     }
