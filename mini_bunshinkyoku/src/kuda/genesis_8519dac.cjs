@@ -1,5 +1,6 @@
 // poidowl/TTS-LABO Neon 8519daca9ea1b210b6d79d41be56f2f95d1f6e28
 // neon/dm01/{dm02_body_codec,demon_dm02_resolver}.mjs. Decoder only.
+// Station S1: use power-complementary unvoiced OLA and a reduced 12 ms stop boost.
 // Station additions: reject unknown kana, observe event indices, export timing + optional trace.
 /*
 MIT License
@@ -62,7 +63,7 @@ const DM02_HEADER_BYTES = 16;
 const DM02_ROW_BYTES = 8;
 const DM02_SR = 48000;
 const DM02_HOP = 480; // 10 ms @ 48 kHz
-const DM02_WIN = 960; // 20 ms Hann window (50% OLA)
+const DM02_WIN = 960; // 20 ms sine window (50% OLA)
 
 const DM02_F0_MIN = 215.0;
 const DM02_F0_MAX = 420.0;
@@ -115,17 +116,14 @@ const mix = (a, b, u) => a + (b - a) * u;
 const dbToLin = (db) => Math.pow(10, db / 20);
 const bell = (x, c, w) => Math.exp(-0.5 * ((x - c) / w) ** 2);
 
-const HANN_960 = new Float64Array(DM02_WIN);
-let W1 = 0;
-let W2 = 0;
-for (let i = 0; i < DM02_WIN; i++) {
-  const w = 0.5 - 0.5 * Math.cos((TWO_PI * i) / DM02_WIN);
-  HANN_960[i] = w;
-  W1 += w;
-  W2 += w * w;
+// S1: adjacent random-phase blocks add in expected power. At half-hop,
+// sin²(x) + sin²(x + π/2) = 1, avoiding a 100 Hz variance ripple.
+function sineWindow(n) {
+  return Float64Array.from({length: n}, (_, i) => Math.sin(Math.PI * i / n));
 }
-// Exact Parseval OLA scaling for 20ms Hann window @ 10ms hop, FFT_N=1024:
-//   E[out_k^2] = (W2 / hop) * (2 * M^2 / FFT_N^2) = A^2  ==>  M = A * FFT_N * sqrt(hop / (2 * W2))
+const UNVOICED_WINDOW = sineWindow(DM02_WIN);
+const W2 = DM02_WIN / 2; // exact sum of squared sine samples
+// E[out_k^2] = (W2 / hop) * (2 * M^2 / FFT_N^2) for stationary independent blocks.
 const PARSEVAL_OLA_SCALE = FFT_N * Math.sqrt(DM02_HOP / (2 * W2));
 
 function makeRng(seed = 20260419) {
@@ -1817,17 +1815,14 @@ function decodeDm02(buf, options = {}) {
   setBandpass(vFricBp2, 5500.0, 1300.0, sr);
   let invVfRms = 1.0 / Math.sqrt((0.5 * Math.PI * 1300.0) / sr);
 
-  // Crisp 12 ms (576-sample) Hann window for plosive / affricate frame-0 release bursts
+  // Keep the 12 ms Hann shape and its smooth edges. Cap its center gain
+  // at that of a same-length sine window (sqrt(3/4), -1.25 dB vs #171).
   const BURST_WIN = 576;
   const BURST_OFF = (DM02_WIN - BURST_WIN) >> 1;
-  const HANN_BURST = new Float64Array(BURST_WIN);
-  let W2_BURST = 0;
-  for (let s = 0; s < BURST_WIN; s++) {
-    const w = 0.5 - 0.5 * Math.cos((TWO_PI * s) / BURST_WIN);
-    HANN_BURST[s] = w;
-    W2_BURST += w * w;
-  }
-  const BURST_OLA_COMP = Math.sqrt(W2 / W2_BURST);
+  const BURST_WINDOW = Float64Array.from({length: BURST_WIN},
+    (_, i) => 0.5 - 0.5 * Math.cos(TWO_PI * i / BURST_WIN));
+  const BURST_OLA_COMP = Math.sqrt(DM02_WIN / BURST_WIN);
+  let lastBurst = -2;
 
   const fftRe = new Float64Array(FFT_N);
   const fftIm = new Float64Array(FFT_N);
@@ -2193,9 +2188,10 @@ function decodeDm02(buf, options = {}) {
 
       const startOut = baseIdx - (DM02_WIN >> 1);
       if (useBurstWin) {
+        lastBurst = i;
         for (let s = 0; s < BURST_WIN; s++) {
           const dst = startOut + BURST_OFF + s;
-          if (dst >= 0 && dst < totalSamples) out[dst] += fftRe[BURST_OFF + s] * HANN_BURST[s];
+          if (dst >= 0 && dst < totalSamples) out[dst] += fftRe[BURST_OFF + s] * BURST_WINDOW[s];
         }
       } else {
         // Symmetric voiced-edge taper on anterior sibilant (/s, ts/) adjacent to voiced vowels
@@ -2204,7 +2200,10 @@ function decodeDm02(buf, options = {}) {
         const trimSibLeft = isAntSib && i > 0 && fVoiced[i - 1] === 1;
         const trimSibRight = isAntSib && i + 1 < nRows && fVoiced[i + 1] === 1;
         for (let s = 0; s < DM02_WIN; s++) {
-          let w = HANN_960[s];
+          let w = UNVOICED_WINDOW[s];
+          // The release is short, so its overlap with aspiration is not
+          // a sine pair. Keep the original Hann fade-in on that half only.
+          if (lastBurst === i - 1 && s < hop) w *= w;
           if (trimSibLeft && s < hop) {
             const uL = (hop - s) / 144.0;
             w *= uL >= 1.0 ? 0.0 : 0.5 + 0.5 * Math.cos(Math.PI * uL);
@@ -2553,7 +2552,7 @@ for (const m of marks) {
 }
 if(starts.some((t,i)=>i && t<=starts[i-1])) throw Error("invalid mora clock");
 if(process.argv[2]==="trace"){
-  console.log(JSON.stringify({source:"poidowl/TTS-LABO@8519dac",seed:20260419,hopMs:10,
+  console.log(JSON.stringify({source:"poidowl/TTS-LABO@8519dac",stationPatch:"S1",seed:20260419,hopMs:10,
     starts,marks,ticks,events:scoreEvents,wire:parseDm02Bytes(dm02).rows,
     limits:"Before decoder smoothing. Unattributed tuning constants have unknown provenance."}));
 }else{
