@@ -117,10 +117,36 @@ function stationVoice(koe,decode,root){
   if(typeof id!=='string'||!/^[0-9a-f]{64}$/.test(id))throw Error('bad release')
   const folder=path.join(root,'Genesis',id),bytes=koe.readUInt32LE(8)*4
   if(!bytes||bytes>128*1024*1024)throw Error('bad length')
+  // Keep at most one short score for the next background tick. No text or bank.
+  const lab=path.join(root,'lab')
+  let input=koe, trial='base', experiment=null
+  if(fs.existsSync(lab) && !fs.existsSync(path.join(lab,'off')) && !fs.existsSync(path.join(root,'hold'))){
+   try{
+    const request=path.join(lab,'request')
+    if(bytes>=48000 && bytes<=48000*4*12 && fs.existsSync(request)){
+     const temp=path.join(lab,'.score-'+process.pid)
+     try{
+      fs.writeFileSync(temp,koe,{mode:0o600})
+      fs.renameSync(request,temp+'.claim')
+      fs.renameSync(temp,path.join(lab,'sample.koe'))
+     }finally{
+      for(const f of [temp,temp+'.claim'])try{fs.unlinkSync(f)}catch{}
+     }
+    }
+   }catch{} // sampling is expendable
+   try{
+    const selected=JSON.parse(fs.readFileSync(path.join(lab,'air.json'),'utf8'))
+    if(selected.release===id && selected.until>Date.now() && selected.recipe){
+     input=require(path.resolve(folder,'band.cjs'))(koe,selected.recipe)
+     trial=selected.name
+     experiment=selected.run
+    }
+   }catch{} // missing, stale or malformed plan: use the current voice
+  }
   const args=['render.cjs']
   if(active.model)args.push('model.json')
   const result=require('node:child_process').spawnSync(process.execPath,args,{
-   cwd:folder,input:koe,timeout:1500,killSignal:'SIGKILL',maxBuffer:bytes+65536,
+   cwd:folder,input,timeout:1500,killSignal:'SIGKILL',maxBuffer:bytes+65536,
    stdio:['pipe','pipe','ignore']
   })
   const out=result.stdout
@@ -129,7 +155,7 @@ function stationVoice(koe,decode,root){
   let lo=Infinity,hi=-Infinity
   for(const v of x){lo=Math.min(lo,v);hi=Math.max(hi,v)}
   if(!(hi-lo>1e-6&&lo>-100&&hi<100))throw Error('invalid PCM')
-  record({id,commit:active.commit,model:active.model,renderer:'Genesis'})
+  record({id,commit:active.commit,model:active.model,renderer:'Genesis',trial,experiment,changed:!input.equals(koe)})
   return x
  }catch(err){
   record({id,renderer:'embedded',error:err.message})
