@@ -1,0 +1,30 @@
+; Model of selected_engine and strict route return in neon.rs + summit.rs.
+; Does not prove Node audio quality, timing, or delivery outside these functions.
+(set-logic QF_LIA)
+(declare-const pure-a Bool)
+(declare-const legacy-b Bool)
+(declare-const success Bool)
+(define-fun selected () Int (ite pure-a 0 (ite legacy-b 1 2)))
+; 2 = Genesis, 1 = explicit legacy B, 0 = explicit A, -1 = rejection.
+(define-fun result () Int (ite success selected (- 1)))
+(push)
+(assert (and (not pure-a) (not legacy-b) (distinct selected 2)))
+(check-sat)
+(pop)
+(push)
+(assert (and (not pure-a) (not legacy-b) (not success) (distinct result (- 1))))
+(check-sat)
+(pop)
+(push)
+(assert (and (not pure-a) (not legacy-b) success (distinct result 2)))
+(check-sat)
+(pop)
+; Header includes count + route + one u32 per mora. Every accepted packet
+; with <= 1024 mora slots and <= 30s 48kHz float PCM fits the new byte limit.
+(declare-const moras Int)
+(declare-const samples Int)
+(push)
+(assert (and (<= 1 moras) (<= moras 1024) (<= 1 samples) (<= samples 1440000)))
+(assert (> (* 4 (+ samples moras 2)) (* 4 (+ 1440000 1024 2))))
+(check-sat)
+(pop)

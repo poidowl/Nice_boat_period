@@ -966,10 +966,9 @@ pub(super) fn station_voice(reading: &str, targets: &[&str], allow_whisper: bool
         }
     }).collect();
     if let Some(work) = live_work.filter(|_| targets.is_empty()) {
-        if let Some(voice) = neon::render(&text, events.clone(), work) {
-            return Ok(voice);
-        }
-        eprintln!("[MC] Neon DM02 unavailable or incompatible timing, retrying previous route");
+        // The on-air caller's existing rejection path skips an invalid line.
+        // Never silently replace the selected voice with a different renderer.
+        return neon::render(&text, events, work);
     }
     // Only unmasked MC. Never estimate censorship windows from vowel centres.
     if allow_whisper && targets.is_empty() && std::env::var("KOE_MC_WHISPER").as_deref() != Ok("0")
