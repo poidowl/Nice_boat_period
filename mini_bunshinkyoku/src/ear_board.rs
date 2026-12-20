@@ -258,6 +258,7 @@ fn align(a: &[char], b: &[char]) -> Vec<Cell> {
 }
 
 pub struct Board {
+    route: &'static str,
     text: Vec<char>,
     times: Vec<u32>,
     dir: PathBuf,
@@ -307,6 +308,7 @@ pub fn prepare(
         }
     }
     Some(Arc::new(Board {
+        route: "unknown",
         text,
         times,
         dir: work.join("mc_ears"),
@@ -430,6 +432,13 @@ fn page<T>(cols: &[T]) -> &[T] {
     &cols[cols.len().saturating_sub(1) / WIDTH * WIDTH..]
 }
 impl Board {
+    pub fn with_route(mut self: Arc<Self>, route: &'static str) -> Arc<Self> {
+        if let Some(board) = Arc::get_mut(&mut self) {
+            board.route = route;
+        }
+        self
+    }
+
     // Called on the producer, never under the mixer's lock.
     pub fn with_band(self: Arc<Self>, enabled: bool) -> Arc<Self> {
         use crate::{house_band as band, kuda};
