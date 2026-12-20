@@ -52,7 +52,7 @@ function sum32(x){
  return block(0,x.length)
 }
 function pcm(koe){
- const x=decode(koe,{restartAfterRest:true}),y=Buffer.alloc(x.length*2)
+ const x=stationVoice(koe,decode,path.join(dir,'..','engines')),y=Buffer.alloc(x.length*2)
  let peak=0,m=0,s=0
  for(const v of x){peak=Math.max(peak,Math.abs(v));}
  m=Math.fround(sum32(x)/x.length)
@@ -95,4 +95,44 @@ async function speak(){
  clearTimeout(timer)
 }
 speak().catch(()=>process.exit(1))
+}
+
+ // Pin one release for the whole utterance. Never send text or bank paths to the CLI.
+function stationVoice(koe,decode,root){
+ const fs=require('node:fs'),path=require('node:path')
+ const fallback=()=>decode(koe,{restartAfterRest:true})
+ const pointer=path.join(root,'Genesis.json')
+ if(!fs.existsSync(pointer)||fs.existsSync(path.join(root,'off')))return fallback()
+ function record(info){
+  try{
+   const tmp=path.join(root,'.render-'+process.pid)
+   fs.writeFileSync(tmp,JSON.stringify({...info,time:Date.now()}))
+   fs.renameSync(tmp,path.join(root,'last-render.json'))
+  }catch{} // diagnostics must never interrupt speech
+ }
+ let id
+ try{
+  const {active}=JSON.parse(fs.readFileSync(pointer,'utf8'))
+  id=active.id
+  if(typeof id!=='string'||!/^[0-9a-f]{64}$/.test(id))throw Error('bad release')
+  const folder=path.join(root,'Genesis',id),bytes=koe.readUInt32LE(8)*4
+  if(!bytes||bytes>128*1024*1024)throw Error('bad length')
+  const args=['render.cjs']
+  if(active.model)args.push('model.json')
+  const result=require('node:child_process').spawnSync(process.execPath,args,{
+   cwd:folder,input:koe,timeout:1500,killSignal:'SIGKILL',maxBuffer:bytes+65536,
+   stdio:['pipe','pipe','ignore']
+  })
+  const out=result.stdout
+  if(result.error||result.status!==0||out.length!==bytes)throw Error('renderer failed')
+  const x=new Float32Array(out.buffer.slice(out.byteOffset,out.byteOffset+bytes))
+  let lo=Infinity,hi=-Infinity
+  for(const v of x){lo=Math.min(lo,v);hi=Math.max(hi,v)}
+  if(!(hi-lo>1e-6&&lo>-100&&hi<100))throw Error('invalid PCM')
+  record({id,commit:active.commit,model:active.model,renderer:'Genesis'})
+  return x
+ }catch(err){
+  record({id,renderer:'embedded',error:err.message})
+  return fallback()
+ }
 }
