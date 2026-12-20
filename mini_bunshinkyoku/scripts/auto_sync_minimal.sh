@@ -124,6 +124,11 @@ main() {
     fi
   fi
 
+  # Independent of the broadcast binary's SHA, including up-to-date ticks.
+  if [ -f "$HOME/.local/share/nukumi-genesis/current/credit.txt" ]; then
+    nohup python3 -B "$repo_dir/mini_bunshinkyoku/scripts/sync_genesis.py" </dev/null >/dev/null 2>&1 &
+  fi
+
   local head_sha deployed_file deployed_sha bin_path
   head_sha="$(git rev-parse HEAD)"
   bin_path="$repo_dir/mini_bunshinkyoku/target/release/mini_bunshinkyoku"
