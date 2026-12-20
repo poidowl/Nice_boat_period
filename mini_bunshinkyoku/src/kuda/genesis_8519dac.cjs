@@ -2358,7 +2358,7 @@ function kanaToMoras(text) {
     if (ch === "、" || ch === "," || /\s/.test(ch)) moras.push({ type: "pause", kind: "comma" });
     else if (ch === "。" || ch === "." || ch === "！" || ch === "!" || ch === "？" || ch === "?")
       moras.push({ type: "pause", kind: "sent", question: ch === "？" || ch === "?" });
-    else if (ch === "ー") { if (moras.at(-1)?.type === "mora") moras.at(-1).long = true; }
+    else if (ch === "ー") { if (moras.at(-1)?.type === "mora") moras.at(-1).long = (moras.at(-1).long || 0) + 1; }
     else if (ch === "'" || ch === "’") { if (moras.at(-1)?.type === "mora") moras.at(-1).acc = true; }
     else if (ch === "っ") moras.push({ type: "sokuon" });
     else if (ch === "・") moras.push({ type: "bound" });
@@ -2397,7 +2397,7 @@ function buildClauseAps(items) {
     if (it.type === "sokuon") { if (lastMora) { pendGem = true; lastMora.preGem = true; } continue; }
     const nextK = items.slice(i + 1).find((x) => x.type === "mora")?.k ?? "";
     const curAp = aps.at(-1);
-    const m = { k: it.k, syms: [...it.syms], long: Boolean(it.long), acc: Boolean(it.acc), gem: pendGem };
+    const m = { k: it.k, syms: [...it.syms], long: it.long || 0, acc: Boolean(it.acc), gem: pendGem };
     pendGem = false;
     const isOhayo = m.k === "は" && lastMora?.k === "お" && nextK === "よ";
     const isTopic = (m.k === "は" || m.k === "へ") && !isOhayo && curAp.length >= 1 && !NON_PARTICLE_NEXT.has(nextK);
@@ -2414,8 +2414,8 @@ function buildClauseAps(items) {
       const a = ap[j], b = ap[j + 1], v = a.syms.at(-1);
       const isTeIi = (a.k === "て" || a.k === "で") && ap[j + 2]?.k === "い";
       const sameV = b.syms.length === 1 && b.k !== "い" && b.syms[0] === v;
-      if (!a.long && !b.acc && !b.gem && ((v === "o" && b.k === "う") || (v === "e" && b.k === "い" && !isTeIi) || sameV)) {
-        a.long = true; ap.splice(j + 1, 1);
+      if (!a.long && !b.long && !b.acc && !b.gem && ((v === "o" && b.k === "う") || (v === "e" && b.k === "い" && !isTeIi) || sameV)) {
+        a.long = 1; ap.splice(j + 1, 1);
       }
     }
   }
@@ -2495,7 +2495,9 @@ function resolveDemonDm02(text, options = {}) {
           const isGemFric = m.gem && s === 0 && FRICATIVES.has(sym);
           const durMs = isV ? (sym === "N" ? (m.long ? 130 : 80) : m.long ? 150 : m.preGem ? 55 : isClLast ? 115 : isApLast ? 95 : 85)
             : isGemFric ? (sym === "s" || sym === "sh" ? 205 : 140) : (CONS_MS[sym] ?? 40);
-          const ev = { ms: scaleMs(durMs), sym };
+          // Preserve extra written holds. Reuse the normal 150−85 ms extension.
+          const extraMs = s === syms.length-1 ? Math.max(0, m.long-1) * (150-85) : 0;
+          const ev = { ms: scaleMs(durMs + extraMs), sym };
           if (!flat) {
             if (isV || !VOICELESS.has(sym)) {
               const split = syms.length > 1 && !firstUnv ? (s === 0 ? [p0, p0 + (p1 - p0) * 0.25] : [p0 + (p1 - p0) * 0.25, p1]) : [p0, p1];
@@ -2507,6 +2509,12 @@ function resolveDemonDm02(text, options = {}) {
         marks.push({begin,end:events.length,k:m.k,gem:m.gem,long:m.long});
         cm++;
       }
+    }
+    // An utterance-final っ has no following consonant to lengthen.
+    // Give each trailing closure the existing unvoiced stop gap (50 ms).
+    for (let j=cl.items.length-1; j>=0 && cl.items[j].type==="sokuon"; j--) {
+      marks.push({begin:events.length,end:events.length+1,k:"っ",gem:false,long:0});
+      events.push({ms:scaleMs(50),sym:"sil"});
     }
     if (ci + 1 < clauses.length && cl.pauseAfter) {
       if (cl.pauseAfter === "comma") events.push({ ms: scaleMs(60), sym: "sil" }, { ms: scaleMs(70), sym: "br", driveDb: -42.5 }, { ms: scaleMs(60), sym: "sil" });
@@ -2538,9 +2546,10 @@ for (const m of marks) {
     start=scoreEvents[m.begin].sym==="sil" ? first : Math.floor((start+first)/2);
   }
   starts.push(start);
-  // Long vowel spelling consumes two ASR slots. The single vowel gesture has no
-  // acoustic boundary. Approximate the second slot at its midpoint.
-  if(m.long) starts.push(Math.floor((ticks[m.end-1]+end)/2));
+  // No acoustic boundaries inside a sustained vowel. Project each written
+  // slot onto equal fractions of the vowel, keeping the original midpoint for one.
+  const vowel=ticks[m.end-1];
+  for(let k=1;k<=m.long;k++) starts.push(vowel+Math.floor((end-vowel)*k/(m.long+1)));
 }
 if(starts.some((t,i)=>i && t<=starts[i-1])) throw Error("invalid mora clock");
 if(process.argv[2]==="trace"){
