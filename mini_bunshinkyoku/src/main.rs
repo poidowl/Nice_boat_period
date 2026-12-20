@@ -2330,7 +2330,7 @@ fn synth_utterance(
     } else if let Some(en_ut) = night_en_timed {
         en_ut
     } else if opts.talk_mc && !work_dir.join("summit.off").exists() {
-        solo::summit_voice_checked(spoken_kana, beep_readings)
+        solo::live_mc(spoken_kana, beep_readings, work_dir)
             .map_err(|reason| format!("summit_mc_rejected: {reason}"))?
     } else {
         let duo = if is_manzai && (state == AirState::Live || (masked && robot)) {
@@ -2343,7 +2343,7 @@ fn synth_utterance(
             None => synth_utterance_timed(spoken_kana, &opts, beep_readings)?,
         }
     };
-    let sub_model = if matches!(timed.voice_route, "Genesis / MAXI / FS01" | "Genesis / MAXI + CLAUSE") {
+    let sub_model = if timed.voice_route == "Neon / DM02" { "NEON_DM02" } else if matches!(timed.voice_route, "Genesis / MAXI / FS01" | "Genesis / MAXI + CLAUSE") {
         "GENESIS_VOICE"
     } else { sub_model };
     let route_body = if is_band {
@@ -2459,7 +2459,7 @@ fn synth_utterance(
     {
         voice_track.ears = mini_bunshinkyoku::ear_board::prepare(
             work_dir, spoken_kana, &timed.mora_starts_ms, total_ms, sr)
-            .map(|b| b.with_band(cue.mood != mini_bunshinkyoku::stage::ActingMood::SleepySink
+            .map(|b| b.with_route(timed.voice_route).with_band(cue.mood != mini_bunshinkyoku::stage::ActingMood::SleepySink
                 && mini_bunshinkyoku::house_band::house_band_enabled(work_dir)));
     }
     Ok(Utterance {
@@ -4761,10 +4761,14 @@ fn manzai_solo_preserves_masks_and_other_speakers() {
         "an unsupported MC line must not fall through to another voice"
     );
 
+    let trial = go("司会", AirState::Live, &[], true);
+    assert_eq!(trial.samples, solo::live_mc(kana, &[], work).unwrap().pcm);
+    std::fs::write(work.join("neon.off"), "").unwrap();
     let reference = solo::summit_voice(kana, &[]).unwrap();
     let host = go("司会", AirState::Live, &[], true);
     assert_eq!(host.samples, reference.pcm);
     assert_eq!(*host.mouth, reference.mouth);
+    std::fs::remove_file(work.join("neon.off")).unwrap();
     let mask = go("司会", AirState::Beep, &["ぷりん"], true);
     assert_eq!(mask.voice_track.body, expected_mc_route());
     let (a, b) = mask.voice_track.windows[0];
@@ -5135,7 +5139,7 @@ fn summit_mc_caller_accepts_loanwords_and_extended_holds() {
     };
     for raw in ["ウォーター", "うぉーたー", "ウェブ", "うぇぶ", "ウィンドウズ", "ねぇぇ", "ティ", "シェ"] {
         let utterance = go(raw);
-        assert!(utterance.voice_track.body == "AKINA / FS01 / Sparkless" || matches!(utterance.voice_track.body, "Genesis / MAXI / FS01" | "Genesis / MAXI + CLAUSE") || utterance.voice_track.body == expected_mc_route());
+        assert!(utterance.voice_track.body == "Neon / DM02" || utterance.voice_track.body == "AKINA / FS01 / Sparkless" || matches!(utterance.voice_track.body, "Genesis / MAXI / FS01" | "Genesis / MAXI + CLAUSE") || utterance.voice_track.body == expected_mc_route());
         assert_eq!(utterance.samples.len() % 240, 0);
         assert!(!utterance.mouth.is_empty());
     }
