@@ -930,6 +930,13 @@ pub(super) fn timed(reading: &str, targets: &[&str]) -> Result<TimedUtterance, S
     timed_station(reading, targets, true)
 }
 fn timed_station(reading: &str, targets: &[&str], allow_whisper: bool) -> Result<TimedUtterance, String> {
+    station_voice(reading, targets, allow_whisper, false)
+}
+
+#[path = "neon.rs"]
+mod neon;
+
+pub(super) fn station_voice(reading: &str, targets: &[&str], allow_whisper: bool, try_neon: bool) -> Result<TimedUtterance, String> {
     let cleaned = reading.replace(['/', '|'], "、").replace(['\'', '’', '#', '0'], "");
     let text = text::summit_mora_text(&cleaned);
     let sc = score(&text, 1.00)?;
@@ -958,6 +965,12 @@ fn timed_station(reading: &str, targets: &[&str], allow_whisper: bool) -> Result
             p_len: 0, next_place: None, n_place: None, devoiced: m.devoiced,
         }
     }).collect();
+    if try_neon && targets.is_empty() {
+        if let Some(voice) = neon::render(&text, events.clone()) {
+            return Ok(voice);
+        }
+        eprintln!("[MC] Neon DM02 unavailable or incompatible timing, retrying previous route");
+    }
     // Only unmasked MC. Never estimate censorship windows from vowel centres.
     if allow_whisper && targets.is_empty() && std::env::var("KOE_MC_WHISPER").as_deref() != Ok("0")
         && std::env::var("KOE_MC_AKINA").as_deref() != Ok("0") {
