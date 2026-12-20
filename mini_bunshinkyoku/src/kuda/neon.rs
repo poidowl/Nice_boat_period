@@ -7,11 +7,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-// Bound resource usage by input bytes and rendered PCM duration, rather than
-// an unrelated 160-mora cap. Each mora occupies at least one input byte.
 const MAX_INPUT_BYTES: usize = 1024;
-const MAX_PCM_SAMPLES: usize = 48000 * 30;
-const LIMIT: u64 = (4 * (MAX_PCM_SAMPLES + MAX_INPUT_BYTES + 2)) as u64;
+const PCM_BYTES: usize = 48000 * 4 * 30;
+// Count, one onset per event (at most one per input byte), route, PCM.
+const LIMIT: u64 = (8 + 4 * MAX_INPUT_BYTES + PCM_BYTES) as u64;
 const HYBRID: &str = concat!(
     include_str!("sparkless_v2.cjs"),
     "\n",
@@ -66,6 +65,8 @@ fn packet(text: &str, engine: Engine) -> Result<Vec<u8>, String> {
                 Some(status) if status.success() => {
                     return Ok(reader.join().map_err(|_| "reader_panic")??);
                 }
+                Some(status) if engine == Engine::Genesis8519 && status.code() == Some(42) =>
+                    return Err("duration_over_30s".into()),
                 Some(status) => return Err(format!("node_exit code={:?}", status.code())),
                 None => thread::sleep(Duration::from_millis(10)),
             }
@@ -117,11 +118,17 @@ fn header(data: &[u8], expected: usize) -> Result<(), String> {
 }
 
 fn synthesize(text: &str, mut events: Vec<MoraEvent>, engine: Engine) -> Result<TimedUtterance, String> {
-    if events.is_empty() || events.len() > MAX_INPUT_BYTES {
+    // Genesis checks the resolved duration before synthesis. Keep the
+    // previous bound for the two legacy workers without that preflight.
+    let max_events = if engine == Engine::Genesis8519 { text.len() } else { 160 };
+    if events.is_empty() || events.len() > max_events {
         return Err(format!("event_count observed={}", events.len()));
     }
     let data = packet(text, engine)?;
     header(&data, events.len())?;
+    if data.len() - (8 + 4 * events.len()) > PCM_BYTES {
+        return Err("duration_over_30s".into());
+    }
     let mut words = data[4..].chunks_exact(4);
     let starts: Vec<_> = words
         .by_ref()
@@ -138,7 +145,6 @@ fn synthesize(text: &str, mut events: Vec<MoraEvent>, engine: Engine) -> Result<
         .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
         .collect();
     if wide.is_empty()
-        || wide.len() > MAX_PCM_SAMPLES
         || wide.len() % 480 != 0
         || wide.iter().any(|x| !x.is_finite() || x.abs() > 1.)
     {
@@ -285,13 +291,32 @@ fn neon_header_distinguishes_missing_mora_from_truncation() {
     assert_eq!(header(&[1,0,0], 1).unwrap_err(), "framing");
 }
 
+#[cfg(test)]
+#[test]
+fn neon_host_budget_uses_duration_across_160_moras() {
+    use crate::kuda::synth::solo::live_mc;
+    if Command::new("node").arg("-v").output().is_err() { return; }
+    let dir = std::env::temp_dir().join(format!("neon-long-{}", std::process::id()));
+    let phrase = "それではつぎのてーま";
+    let base = phrase.repeat(16);
+    for (line, count) in [(base.clone(), 160), (base + "あ", 161)] {
+        let v = live_mc(&line, &[], &dir).unwrap();
+        assert_eq!(v.voice_route, "Genesis / Neon 8519dac S1");
+        assert_eq!(v.mora_starts_ms.len(), count);
+        assert!(v.mora_starts_ms.windows(2).all(|w| w[0] < w[1]));
+        assert!(*v.mora_starts_ms.last().unwrap() < v.pcm.len() as u32 / 24);
+        assert!(v.pcm.len() <= 30 * 24000);
+    }
+    assert_eq!(packet(&phrase.repeat(24), Engine::Genesis8519).unwrap_err(), "duration_over_30s");
+}
+
 
 #[cfg(test)]
 #[test]
 fn long_live_mc_uses_neon_or_rejects_without_changing_voice() {
     use crate::kuda::synth::solo::live_mc;
     assert!(Command::new("node").arg("-v").output().unwrap().status.success());
-    let dir = std::env::temp_dir().join(format!("neon-long-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("neon-actual-long-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     // Kana reconstructed from the 07:02 completion narration; punctuation
     // restored from the aired subtitle. This is not a stored WAV.
