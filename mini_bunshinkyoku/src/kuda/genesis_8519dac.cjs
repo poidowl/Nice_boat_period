@@ -1099,6 +1099,8 @@ function decodeDm02(buf, options = {}) {
   const { sr, hop, rows } = parseDm02Bytes(buf);
   const nRows = rows.length;
   const totalSamples = nRows * hop;
+  // Live PCM budget. Reject before allocating or rendering, never truncate speech.
+  if (totalSamples > sr * 30) process.exit(42);
   const out = new Float32Array(totalSamples);
   const baseSeed = (options.seed ?? 20260419) >>> 0;
   const rng = makeRng(baseSeed);
