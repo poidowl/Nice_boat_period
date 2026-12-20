@@ -127,6 +127,10 @@ main() {
   # Independent of the broadcast binary's SHA, including up-to-date ticks.
   if [ -f "$HOME/.local/share/nukumi-genesis/current/credit.txt" ]; then
     nohup python3 -B "$repo_dir/mini_bunshinkyoku/scripts/sync_genesis.py" </dev/null >/dev/null 2>&1 &
+    nohup nice -n 10 python3 -B "$repo_dir/mini_bunshinkyoku/scripts/voice_lab.py" </dev/null >/dev/null 2>&1 &
+    if [ -f "$HOME/.local/share/nukumi-genesis/engines/lab/plan.json" ]; then
+      nohup nice -n 15 python3 -B "$repo_dir/mini_bunshinkyoku/scripts/voice_lab.py" --institute </dev/null >/dev/null 2>&1 &
+    fi
   fi
 
   local head_sha deployed_file deployed_sha bin_path
