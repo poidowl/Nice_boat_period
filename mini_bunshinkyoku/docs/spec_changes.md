@@ -586,6 +586,17 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - files: mini_bunshinkyoku/scripts/GENESIS.md, mini_bunshinkyoku/scripts/auto_sync_minimal.sh, mini_bunshinkyoku/scripts/sync_genesis.py, mini_bunshinkyoku/scripts/test_sync_genesis.py, mini_bunshinkyoku/src/kuda/genesis.cjs
 - off: none named
 
+## 8644cf0 2026-12-20 17:39 JST - ぬくみの実発話を裏で並列試験し、選んだ処理だけを配信で聴く (#163)
+  * Parallel Nukumi rehearsal and on-air trials · scripts/band.cjs
+  * Parallel Nukumi rehearsal and on-air trials · scripts/voice_lab.py
+  * Parallel Nukumi rehearsal and on-air trials · scripts/sync_genesis.py
+  * Parallel Nukumi rehearsal and on-air trials · src/kuda/genesis.cjs
+  * Parallel Nukumi rehearsal and on-air trials · scripts/auto_sync_minimal.sh
+  * Parallel Nukumi rehearsal and on-air trials · scripts/test_voice_lab.py
+  * Parallel Nukumi rehearsal and on-air trials · scripts/GENESIS.md
+- files: mini_bunshinkyoku/scripts/GENESIS.md, mini_bunshinkyoku/scripts/auto_sync_minimal.sh, mini_bunshinkyoku/scripts/band.cjs, mini_bunshinkyoku/scripts/sync_genesis.py, mini_bunshinkyoku/scripts/test_voice_lab.py, mini_bunshinkyoku/scripts/voice_lab.py, mini_bunshinkyoku/src/kuda/genesis.cjs
+- off: none named
+
 ## Off switches referenced in code
 
 - air_watch.off: live dir absent; in mini_bunshinkyoku/scripts/air_watch.py
