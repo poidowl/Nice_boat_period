@@ -1,4 +1,4 @@
-//! Unmasked Japanese MC only. Keep the C audition's resolver, seed and body together.
+//! Live Japanese MC. Version follows the rendered packet into NOW and mc_ears.jsonl.
 use super::{fusion, mouth_spans, MoraEvent, TimedUtterance};
 use std::{
     io::Read,
@@ -15,7 +15,10 @@ const HYBRID: &str = concat!(
     "\n",
     include_str!("neon_dm02.cjs")
 );
-fn packet(text: &str, hybrid: bool) -> Option<Vec<u8>> {
+#[derive(Clone, Copy, PartialEq)]
+enum Engine { Genesis8519, LegacyB, LegacyA }
+
+fn packet(text: &str, engine: Engine) -> Option<Vec<u8>> {
     if text.len() > 1024 {
         return None;
     }
@@ -30,14 +33,14 @@ fn packet(text: &str, hybrid: bool) -> Option<Vec<u8>> {
         Command::new(exe)
             .args([
                 "-e",
-                if hybrid {
-                    HYBRID
-                } else {
-                    include_str!("neon_dm02.cjs")
+                match engine {
+                    Engine::Genesis8519 => include_str!("genesis_8519dac.cjs"),
+                    Engine::LegacyB => HYBRID,
+                    Engine::LegacyA => include_str!("neon_dm02.cjs"),
                 },
                 "--",
                 text,
-                if hybrid { "B" } else { "A" },
+                if engine == Engine::LegacyB { "B" } else { "A" },
             ])
             .env_remove("NODE_OPTIONS")
             .stdin(Stdio::null())
@@ -74,20 +77,28 @@ pub(super) fn render(
     events: Vec<MoraEvent>,
     work: &std::path::Path,
 ) -> Option<TimedUtterance> {
-    if !work.join("neon_b.off").exists() {
-        if let Some(voice) = take(text, events.clone(), true) {
+    // Preserve the explicit pure-A override. Check switches once per utterance.
+    let pure_a = work.join("neon_b.off").exists();
+    if !pure_a && !work.join("neon_8519dac.off").exists() {
+        if let Some(voice) = take(text, events.clone(), Engine::Genesis8519) {
+            return Some(voice);
+        }
+        eprintln!("[MC] Genesis Neon 8519dac unavailable or timing mismatch, retrying legacy B");
+    }
+    if !pure_a {
+        if let Some(voice) = take(text, events.clone(), Engine::LegacyB) {
             return Some(voice);
         }
         eprintln!("[MC] Neon B failed, retrying pure DM02");
     }
-    take(text, events, false)
+    take(text, events, Engine::LegacyA)
 }
 
-fn take(text: &str, mut events: Vec<MoraEvent>, hybrid: bool) -> Option<TimedUtterance> {
+fn take(text: &str, mut events: Vec<MoraEvent>, engine: Engine) -> Option<TimedUtterance> {
     if events.is_empty() || events.len() > 160 {
         return None;
     }
-    let data = packet(text, hybrid)?;
+    let data = packet(text, engine)?;
     let mut words = data.chunks_exact(4);
     if !words.remainder().is_empty()
         || u32::from_le_bytes(words.next()?.try_into().ok()?) as usize != events.len()
@@ -100,8 +111,9 @@ fn take(text: &str, mut events: Vec<MoraEvent>, hybrid: bool) -> Option<TimedUtt
         .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
         .collect();
     let route = match u32::from_le_bytes(words.next()?.try_into().ok()?) {
-        0 => "Neon / DM02",
-        1 if hybrid => "Neon / DM02 + Genesis B",
+        0 if engine != Engine::Genesis8519 => "Neon / DM02",
+        2 if engine == Engine::Genesis8519 => "Genesis / Neon 8519dac",
+        1 if engine == Engine::LegacyB => "Neon / DM02 + Genesis B",
         _ => return None,
     };
     let wide: Vec<_> = words
@@ -121,7 +133,7 @@ fn take(text: &str, mut events: Vec<MoraEvent>, hybrid: bool) -> Option<TimedUtt
             .copied()
             .unwrap_or(ticks)
             .min(start.saturating_add(24));
-        if start >= end || end > ticks {
+        if start >= end || end > ticks || (i > 0 && start <= starts[i - 1]) {
             return None;
         }
         let fraction = ((e.c_end - e.a) / (e.e - e.a).max(0.01)).clamp(0., 1.);
@@ -158,6 +170,7 @@ fn neon_b_keeps_clock_and_can_revert_per_line() {
     }
     let dir = std::env::temp_dir().join(format!("neon-b-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("neon_8519dac.off"), "").unwrap();
     let b = live_mc("めがくりくりのこ", &[], &dir).unwrap();
     assert_eq!(b.voice_route, "Neon / DM02 + Genesis B");
     let vowel = live_mc("あいうえお", &[], &dir).unwrap();
@@ -170,5 +183,41 @@ fn neon_b_keeps_clock_and_can_revert_per_line() {
     assert_eq!(a.mouth, b.mouth);
     assert_eq!(a.mora_starts_ms, b.mora_starts_ms);
     assert!(b.pcm.iter().all(|v| v.unsigned_abs() <= 25559));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn genesis_neon_live_mora_clock_and_route() {
+    use crate::kuda::synth::solo::live_mc;
+    if Command::new("node").arg("-v").output().is_err() { return; }
+    let dir = std::env::temp_dir().join(format!("genesis-8519-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for line in [
+        "はいどうもしかいのぬくみです",
+        "つづいてはつぎのおだいです",
+        "めがくりくりのこ",
+        "よーてつ",
+        "ちょっとまってくださいきってからいきます",
+        "それではつぎのおだいにまいりましょうきょうもとってもすてきなおたよりをありがとうございます",
+        "あのねもうすぐはるだね",
+        "すずしいかぜがふいてきた",
+        "あのねきょうわはれです",
+        "まるいおつきさまがみえます",
+        "あのねつぎのきょくをきいてね",
+        "まどのむこうですずがなった",
+        "ねえねえ、きょうもいっしょにあそぼうよ？",
+        "おはよー、よくねむれた？またあしたも、おしゃべりしようね。",
+    ] {
+        let voice = live_mc(line, &[], &dir).unwrap();
+        assert_eq!(voice.voice_route, "Genesis / Neon 8519dac", "{line}");
+        assert!(voice.mora_starts_ms.windows(2).all(|t| t[0] < t[1]));
+        assert!(*voice.mora_starts_ms.last().unwrap() < voice.pcm.len() as u32 / 24);
+        assert!(voice.pcm.iter().all(|v| v.unsigned_abs() <= 25559));
+    }
+    assert!(packet("あ☃い", Engine::Genesis8519).is_none());
+    let masked = live_mc("あいうえお", &["う"], &dir).unwrap();
+    assert!(!masked.beep_ranges.is_empty());
+    assert_ne!(masked.voice_route, "Genesis / Neon 8519dac");
     std::fs::remove_dir_all(dir).unwrap();
 }
