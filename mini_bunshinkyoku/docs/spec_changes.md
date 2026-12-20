@@ -626,6 +626,30 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - files: mini_bunshinkyoku/scripts/proof/neon_pause.smt2, mini_bunshinkyoku/src/kuda/genesis_8519dac.cjs, mini_bunshinkyoku/src/kuda/neon.rs
 - off: none named
 
+## bc49667 2026-12-21 06:40 JST - ぬくみの語尾「っ」と連続長音で旧音声に戻るのを防ぐ (#168)
+- files: mini_bunshinkyoku/src/kuda/genesis_8519dac.cjs, mini_bunshinkyoku/src/kuda/neon.rs, mini_bunshinkyoku/src/main.rs
+- off: none named
+
+## d9dd079 2026-12-21 06:41 JST - ぬくみのASR待ちを短縮し、実送出100件の声経路別集計を自動化 (#169)
+- files: mini_bunshinkyoku/src/air.rs, mini_bunshinkyoku/src/ear_board.rs, mini_bunshinkyoku/src/ear_board/history.rs
+- off: mc_ears_async.off
+
+## 2fff23a 2026-12-21 06:44 JST - Neonの合成失敗と予備経路に移る理由を記録 (#170)
+- files: mini_bunshinkyoku/src/kuda/neon.rs
+- off: none named
+
+## f137a5c 2026-12-21 06:51 JST - ぬくみのNeon送出音量を司会基準へ揃える（RMS 0.15、ピーク0.86） (#171)
+- files: mini_bunshinkyoku/src/kuda/neon.rs
+- off: none named
+
+## 1d595f3 2026-12-21 07:04 JST - Neon Genesis S1 無声子音の100 Hz周期揺れと破裂の突出を低減 (#172)
+- files: mini_bunshinkyoku/scripts/neon_s1_probe.py, mini_bunshinkyoku/src/kuda/genesis_8519dac.cjs, mini_bunshinkyoku/src/kuda/neon.rs, mini_bunshinkyoku/src/main.rs
+- off: none named
+
+## 7f5f26a 2026-12-21 07:08 JST - 長い司会進行でNeon S1が161モーラから別声に落ちる問題を修正 (#173)
+- files: mini_bunshinkyoku/src/kuda/genesis_8519dac.cjs, mini_bunshinkyoku/src/kuda/neon.rs
+- off: none named
+
 ## Off switches referenced in code
 
 - air_watch.off: live dir absent; in mini_bunshinkyoku/scripts/air_watch.py
@@ -680,6 +704,7 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - manzai_voice_map.off: live dir absent; in mini_bunshinkyoku/scripts/manzai_loop.py, mini_bunshinkyoku/scripts/test_manzai.py, mini_bunshinkyoku/src/manzai.rs
 - manzai_yosou_feint.off: live dir absent; in mini_bunshinkyoku/scripts/manzai_repo_dig.py, mini_bunshinkyoku/scripts/test_manzai_repo_dig.py
 - mc_ears.off: live dir absent; in mini_bunshinkyoku/src/ear_board.rs, mini_bunshinkyoku/src/main.rs
+- mc_ears_async.off: live dir absent; in mini_bunshinkyoku/src/ear_board.rs
 - mc_llm.off: live dir absent; in mini_bunshinkyoku/scripts/manzai_loop.py
 - mc_popup.off: live dir absent; in mini_bunshinkyoku/scripts/test_layout_contract.py, mini_bunshinkyoku/src/layout.rs, mini_bunshinkyoku/src/main.rs
 - measured_bank_slots.off: live dir absent; in mini_bunshinkyoku/src/main.rs
