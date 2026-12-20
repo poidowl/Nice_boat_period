@@ -264,6 +264,8 @@ pub struct Board {
     dir: PathBuf,
     rate: u32,
     started: OnceLock<std::time::Instant>,
+    wait_all: bool,
+    began_pending: OnceLock<bool>,
     pub(crate) bridge: &'static [i16],
     diagnostic: [OnceLock<String>; 3],
     rows: [OnceLock<Result<Vec<Cell>, &'static str>>; 3],
@@ -314,6 +316,8 @@ pub fn prepare(
         dir: work.join("mc_ears"),
         rate,
         started: OnceLock::new(),
+        wait_all: work.join("mc_ears_async.off").exists(),
+        began_pending: OnceLock::new(),
         bridge: &[],
         diagnostic: Default::default(),
         rows: Default::default(),
@@ -474,6 +478,19 @@ impl Board {
             }
         }
         board
+    }
+
+    // 800 ms = a budget for the opening caption, not an ASR timeout.
+    // Only the MC queue consults this. The logger still waits for final rows.
+    pub(crate) fn can_air(&self, now: std::time::Instant) -> bool {
+        if self.ready(now) { return true; }
+        let budget_elapsed = self.started.get().is_some_and(|t|
+            now.saturating_duration_since(*t) >= std::time::Duration::from_millis(800));
+        !self.wait_all && budget_elapsed
+    }
+
+    pub(crate) fn mark_air_start(&self) {
+        let _ = self.began_pending.set(self.rows.iter().any(|r| r.get().is_none()));
     }
 
     // Deadline starts at submission, so earlier turns count towards the wait.
@@ -682,6 +699,26 @@ mod tests {
         }
         assert!(b.ready(now));
     }
+    #[test]
+    fn release_the_voice_before_late_asr_without_freezing_it() {
+        use std::time::{Instant,Duration};
+        let now = Instant::now();
+        let b = prepare(Path::new("."), "あ", &[0], 300, 24000).unwrap();
+        b.started.set(now).unwrap();
+        assert!(!b.can_air(now + Duration::from_millis(799)));
+        assert!(b.can_air(now + Duration::from_millis(800)));
+        b.mark_air_start();
+        assert!(!b.ready(now + Duration::from_secs(1)));
+        for r in &b.rows { assert!(r.set(Ok(align(&b.text,&b.text))).is_ok()); }
+        assert!(b.ready(now + Duration::from_secs(2)));
+        assert_eq!(b.began_pending.get(),Some(&true));
+        let mut legacy = prepare(Path::new("."), "あ", &[0], 300, 24000).unwrap();
+        Arc::get_mut(&mut legacy).unwrap().wait_all = true;
+        legacy.started.set(now).unwrap();
+        assert!(!legacy.can_air(now + Duration::from_secs(1)));
+        assert!(legacy.can_air(now + Duration::from_secs(6)));
+    }
+
     #[test]
     fn fixed_pages() {
         let cols: Vec<_> = "あいうえおかきくけこさしすせそたちつてとなにぬねのはひふへ"

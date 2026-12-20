@@ -787,7 +787,7 @@ impl AirEngine {
                         let mut band = false;
                         if st.current.is_none() {
                             if let Some(board) = st.queue.front().and_then(|u| u.voice_track.ears.as_ref()) {
-                                let ready = board.ready(Instant::now());
+                                let ready = board.can_air(Instant::now());
                                 let riff = board.bridge;
                                 waiting = !ready || bridge_cursor != 0;
                                 if waiting && !riff.is_empty() {
@@ -803,6 +803,7 @@ impl AirEngine {
                         }
                         if st.current.is_none() && !waiting {
                             if let Some(next_utt) = st.queue.pop_front() {
+                                if let Some(b) = &next_utt.voice_track.ears { b.mark_air_start(); }
                                 let ts_ms = SystemTime::now()
                                     .duration_since(UNIX_EPOCH)
                                     .map(|d| d.as_millis() as u64)
