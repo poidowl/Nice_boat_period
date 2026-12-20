@@ -235,3 +235,19 @@ fn genesis_neon_live_mora_clock_and_route() {
     assert_ne!(masked.voice_route, "Genesis / Neon 8519dac");
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[cfg(test)]
+#[test]
+fn live_genesis_keeps_expressive_moras() {
+    use crate::kuda::synth::solo::live_mc;
+    if Command::new("node").arg("-v").output().is_err() { return; }
+    let dir = std::env::temp_dir().join(format!("neon-expressive-{}", std::process::id()));
+    for (line, n) in [("あっ！",2),("えっ…うそっ",5),("ねーー",3),("あーーーい",5),
+                      ("きょうー",3),("まってっ",4),("おっ、そっか",5)] {
+        let v = live_mc(line, &[], &dir).unwrap();
+        assert_eq!(v.voice_route, "Genesis / Neon 8519dac", "{line}");
+        assert_eq!(v.mora_starts_ms.len(), n, "{line}");
+        assert!(v.mora_starts_ms.windows(2).all(|w| w[0]<w[1]));
+        assert!(*v.mora_starts_ms.last().unwrap() < v.pcm.len() as u32/24);
+    }
+}
