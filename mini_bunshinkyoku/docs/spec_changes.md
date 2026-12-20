@@ -577,6 +577,15 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - files: mini_bunshinkyoku/.gitignore, mini_bunshinkyoku/src/ear_board.rs, mini_bunshinkyoku/src/ear_board/history.rs, mini_bunshinkyoku/src/main.rs
 - off: none named
 
+## 5f9dba6 2026-12-20 14:48 JST - 配信を止めずに Genesis の声を更新し、Neon は実験用に分ける (#162)
+  * Stage tested Genesis voice releases and separate Neon experiments
+  * Pin a renderer per utterance with embedded Sparkless fallback
+  * Poll TTS-LABO even when the broadcast SHA is unchanged
+  * Exercise offline release promotion, failure, fallback and rollback
+  * Document station rollout, monitoring and recovery
+- files: mini_bunshinkyoku/scripts/GENESIS.md, mini_bunshinkyoku/scripts/auto_sync_minimal.sh, mini_bunshinkyoku/scripts/sync_genesis.py, mini_bunshinkyoku/scripts/test_sync_genesis.py, mini_bunshinkyoku/src/kuda/genesis.cjs
+- off: none named
+
 ## Off switches referenced in code
 
 - air_watch.off: live dir absent; in mini_bunshinkyoku/scripts/air_watch.py
