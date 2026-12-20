@@ -172,7 +172,9 @@ fn synthesize(text: &str, mut events: Vec<MoraEvent>, engine: Engine) -> Result<
     if rms < 0.001 {
         return Err("low_rms".into());
     }
-    let gain = (0.06 / rms).min(0.78 / peak);
+    // Match Summit MC's speech RMS where possible. Preserve dynamics with
+    // one gain per line and reserve headroom for downstream mixing.
+    let gain = (0.15 / rms).min(0.86 / peak);
     Ok(TimedUtterance {
         sr: 24000,
         voice_route: route,
@@ -207,7 +209,7 @@ fn neon_b_keeps_clock_and_can_revert_per_line() {
     assert_eq!(a.pcm.len(), b.pcm.len());
     assert_eq!(a.mouth, b.mouth);
     assert_eq!(a.mora_starts_ms, b.mora_starts_ms);
-    assert!(b.pcm.iter().all(|v| v.unsigned_abs() <= 25559));
+    assert!(b.pcm.iter().all(|v| v.unsigned_abs() <= 28180));
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -238,7 +240,11 @@ fn genesis_neon_live_mora_clock_and_route() {
         assert_eq!(voice.voice_route, "Genesis / Neon 8519dac", "{line}");
         assert!(voice.mora_starts_ms.windows(2).all(|t| t[0] < t[1]));
         assert!(*voice.mora_starts_ms.last().unwrap() < voice.pcm.len() as u32 / 24);
-        assert!(voice.pcm.iter().all(|v| v.unsigned_abs() <= 25559));
+        let peak = voice.pcm.iter().map(|v| v.unsigned_abs()).max().unwrap();
+        let rms = (voice.pcm.iter().map(|&v| (v as f64).powi(2)).sum::<f64>()
+            / voice.pcm.len() as f64).sqrt() / 32767.;
+        assert!(peak <= 28180 && rms <= 0.1501, "{line}");
+        assert!(peak >= 28179 || rms >= 0.1499, "{line}");
     }
     // Regressions: sentence/medial ellipses in live narration must not route to
     // legacy. Compare the whole packet as well as the route and mora clock.
