@@ -215,6 +215,20 @@ fn genesis_neon_live_mora_clock_and_route() {
         assert!(*voice.mora_starts_ms.last().unwrap() < voice.pcm.len() as u32 / 24);
         assert!(voice.pcm.iter().all(|v| v.unsigned_abs() <= 25559));
     }
+    // Regressions: sentence/medial ellipses in live narration must not route to
+    // legacy. Compare the whole packet as well as the route and mora clock.
+    for (ellipsis, period) in [
+        ("ちょうどいいあたたかさになってきたわねぇ…", "ちょうどいいあたたかさになってきたわねぇ。"),
+        ("あのねぇ…つぎはなにをしようか？", "あのねぇ。つぎはなにをしようか？"),
+        ("まだ…まって……いまいくわ…", "まだ。まって。。いまいくわ。"),
+    ] {
+        let voice = live_mc(ellipsis, &[], &dir).unwrap();
+        let control = live_mc(period, &[], &dir).unwrap();
+        assert_eq!(voice.voice_route, "Genesis / Neon 8519dac", "{ellipsis}");
+        assert_eq!(control.voice_route, "Genesis / Neon 8519dac", "{period}");
+        assert_eq!(voice.mora_starts_ms, control.mora_starts_ms);
+        assert_eq!(voice.pcm, control.pcm);
+    }
     assert!(packet("あ☃い", Engine::Genesis8519).is_none());
     let masked = live_mc("あいうえお", &["う"], &dir).unwrap();
     assert!(!masked.beep_ranges.is_empty());
