@@ -658,6 +658,10 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - files: mini_bunshinkyoku/scripts/neon_s3_probe.py, mini_bunshinkyoku/src/kuda/genesis_8519dac.cjs, mini_bunshinkyoku/src/kuda/neon.rs, mini_bunshinkyoku/src/main.rs
 - off: none named
 
+## e63bf66 2026-12-21 08:52 JST - ぬくみ Neon Genesis S4 歯茎破裂と気息を一続きに減衰、固定EQとLF直結を撤去 (#178)
+- files: mini_bunshinkyoku/scripts/neon_s3_probe.py, mini_bunshinkyoku/src/kuda/genesis_8519dac.cjs, mini_bunshinkyoku/src/kuda/neon.rs, mini_bunshinkyoku/src/main.rs
+- off: none named
+
 ## Off switches referenced in code
 
 - air_watch.off: live dir absent; in mini_bunshinkyoku/scripts/air_watch.py
