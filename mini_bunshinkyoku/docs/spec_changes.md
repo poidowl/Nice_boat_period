@@ -806,6 +806,15 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - files: -
 - off: none named
 
+## d68fcb2 2026-12-22 02:47 JST - ぬくみ Neon Genesis S14「バッハ」「あっはっは」の子音を助詞判定で消さない
+- files: mini_bunshinkyoku/scripts/neon_s9.test.mjs, mini_bunshinkyoku/src/kuda/genesis_8519dac.cjs
+- off: none named
+
+## 85c178d 2026-12-22 02:48 JST - Merge pull request #195 from poidowl/fix/neon-s14-geminate-h-de3c3bc
+  ぬくみ Neon Genesis S14「バッハ」「あっはっは」の子音を助詞判定で消さない
+- files: -
+- off: none named
+
 ## Off switches referenced in code
 
 - air_watch.off: live dir absent; in mini_bunshinkyoku/scripts/air_watch.py
