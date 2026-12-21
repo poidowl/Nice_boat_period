@@ -224,3 +224,15 @@ test("fullwidth commas keep the station comma clock, route and PCM", () => {
     assert.equal(packet.readUInt32LE(4 + 4 * packet.readUInt32LE(0)), 2);
   }
 });
+
+test("a question after an ellipsis keeps the rise and a single sentence pause", () => {
+  for (const [line, question] of [
+    ["ほんと…？", "ほんと？"], ["えっ……？", "えっ？"],
+    ["おーい...?", "おーい?"], ["なに…？つぎは？", "なに？つぎは？"],
+  ]) {
+    assert.ok(run(line, "A").equals(run(question, "A")), line);
+  }
+  const last = line => JSON.parse(run(line, "trace")).events.at(-1);
+  const rising = last("ほんと…？"), falling = last("ほんと…");
+  assert.ok(rising.f0End > rising.f0 && falling.f0End < falling.f0);
+});
