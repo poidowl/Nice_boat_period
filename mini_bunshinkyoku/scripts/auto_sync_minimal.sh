@@ -229,7 +229,8 @@ PYIMP
     elif (
       cd "$repo_dir/mini_bunshinkyoku"
       cargo test --quiet --lib 'summit::neon::' -- --test-threads=1 &&
-      cargo build --release --quiet
+      python3 scripts/build_stamp_contract.py build "$head_sha" --target-dir target/staged-deploy &&
+      python3 scripts/build_stamp_contract.py install "$head_sha" target/staged-deploy/release target/release
     ); then
       rm -f "$repo_dir/mini_bunshinkyoku/Cargo.lock"
       reload_running_mini "$bin_path"
@@ -404,7 +405,7 @@ build_release_on_remote() {
   rm -f "$tmp_bin"
 
   if ! ssh -o BatchMode=yes -o ConnectTimeout=5 "$remote" \
-    "set -euo pipefail; export PATH=\"\$HOME/.cargo/bin:\$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin\"; export MACOSX_DEPLOYMENT_TARGET='$dep_target'; cd $remote_repo; git fetch --quiet origin '+refs/heads/$branch:refs/remotes/origin/$branch'; git checkout --quiet --detach '$head_sha'; cd mini_bunshinkyoku; cargo test --quiet --lib 'summit::neon::' -- --test-threads=1; cargo build --release --quiet; rm -f Cargo.lock"; then
+    "set -euo pipefail; export PATH=\"\$HOME/.cargo/bin:\$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin\"; export MACOSX_DEPLOYMENT_TARGET='$dep_target'; cd $remote_repo; git fetch --quiet origin '+refs/heads/$branch:refs/remotes/origin/$branch'; git checkout --quiet --detach '$head_sha'; cd mini_bunshinkyoku; cargo test --quiet --lib 'summit::neon::' -- --test-threads=1; python3 scripts/build_stamp_contract.py build '$head_sha'; rm -f Cargo.lock"; then
     echo "[auto_sync] remote build on $remote failed; falling back to local build" >&2
     return 1
   fi
@@ -423,6 +424,11 @@ build_release_on_remote() {
     return 1
   fi
 
+  if ! python3 "$(dirname "$bin_path")/../../scripts/build_stamp_contract.py" check "$head_sha" "$tmp_bin"; then
+    rm -f "$tmp_bin"
+    echo "[auto_sync] remote build stamp mismatch; refusing candidate" >&2
+    return 1
+  fi
   mv -f "$tmp_bin" "$bin_path"
 
   local sidecar tmp_sc
@@ -673,6 +679,7 @@ verify_scripts() {
   local repo_dir="$1"
   (
     cd "$repo_dir/mini_bunshinkyoku"
+    python3 -B -m unittest discover -s scripts -p test_build_stamp_contract.py >/dev/null
     if [ -f "scripts/yt_now_bridge.py" ]; then
       python3 scripts/yt_now_bridge.py --self-test >/dev/null
     fi
