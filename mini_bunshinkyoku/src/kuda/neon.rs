@@ -19,7 +19,13 @@ const HYBRID: &str = concat!(
     include_str!("neon_dm02.cjs")
 );
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Engine { Genesis8519, LegacyB, LegacyA }
+enum Engine { GenesisThree, Genesis8519, LegacyB, LegacyA }
+
+impl Engine {
+    fn is_genesis(self) -> bool {
+        matches!(self, Self::GenesisThree | Self::Genesis8519)
+    }
+}
 
 fn packet(text: &str, engine: Engine) -> Result<Vec<u8>, String> {
     if text.len() > MAX_INPUT_BYTES {
@@ -37,13 +43,17 @@ fn packet(text: &str, engine: Engine) -> Result<Vec<u8>, String> {
             .args([
                 "-e",
                 match engine {
-                    Engine::Genesis8519 => include_str!("genesis_8519dac.cjs"),
+                    Engine::GenesisThree | Engine::Genesis8519 => include_str!("genesis_8519dac.cjs"),
                     Engine::LegacyB => HYBRID,
                     Engine::LegacyA => include_str!("neon_dm02.cjs"),
                 },
                 "--",
                 text,
-                if engine == Engine::LegacyB { "B" } else { "A" },
+                match engine {
+                    Engine::GenesisThree => "three",
+                    Engine::LegacyB => "B",
+                    _ => "A",
+                },
             ])
             .env_remove("NODE_OPTIONS")
             .stdin(Stdio::null())
@@ -65,7 +75,7 @@ fn packet(text: &str, engine: Engine) -> Result<Vec<u8>, String> {
                 Some(status) if status.success() => {
                     return Ok(reader.join().map_err(|_| "reader_panic")??);
                 }
-                Some(status) if engine == Engine::Genesis8519 && status.code() == Some(42) =>
+                Some(status) if engine.is_genesis() && status.code() == Some(42) =>
                     return Err("duration_over_30s".into()),
                 Some(status) => return Err(format!("node_exit code={:?}", status.code())),
                 None => thread::sleep(Duration::from_millis(10)),
@@ -88,7 +98,13 @@ pub(super) fn render(
     // Preserve the explicit pure-A override. Check switches once per utterance.
     let pure_a = work.join("neon_b.off").exists();
     if !pure_a && !work.join("neon_8519dac.off").exists() {
-        if let Some(voice) = take(text, events.clone(), Engine::Genesis8519) {
+        // Per-utterance rollback to the previous full S14 mix, without a restart.
+        let engine = if work.join("neon_three.off").exists() {
+            Engine::Genesis8519
+        } else {
+            Engine::GenesisThree
+        };
+        if let Some(voice) = take(text, events.clone(), engine) {
             return Some(voice);
         }
         eprintln!("[MC] Genesis Neon 8519dac unavailable or timing mismatch, retrying legacy B");
@@ -131,7 +147,7 @@ fn header(data: &[u8], expected: usize) -> Result<(), String> {
 fn synthesize(text: &str, mut events: Vec<MoraEvent>, engine: Engine) -> Result<TimedUtterance, String> {
     // Genesis checks the resolved duration before synthesis. Keep the
     // previous bound for the two legacy workers without that preflight.
-    let max_events = if engine == Engine::Genesis8519 { text.len() } else { 160 };
+    let max_events = if engine.is_genesis() { text.len() } else { 160 };
     if events.is_empty() || events.len() > max_events {
         return Err(format!("event_count observed={}", events.len()));
     }
@@ -147,7 +163,8 @@ fn synthesize(text: &str, mut events: Vec<MoraEvent>, engine: Engine) -> Result<
         .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
         .collect();
     let route = match u32::from_le_bytes(words.next().unwrap().try_into().unwrap()) {
-        0 if engine != Engine::Genesis8519 => "Neon / DM02",
+        0 if !engine.is_genesis() => "Neon / DM02",
+        3 if engine == Engine::GenesisThree => "Genesis / Neon 8519dac S14T",
         2 if engine == Engine::Genesis8519 => "Genesis / Neon 8519dac S14",
         1 if engine == Engine::LegacyB => "Neon / DM02 + Genesis B",
         id => return Err(format!("route observed={id}")),
@@ -248,7 +265,7 @@ fn genesis_neon_live_mora_clock_and_route() {
         "おはよー、よくねむれた？またあしたも、おしゃべりしようね。",
     ] {
         let voice = live_mc(line, &[], &dir).unwrap();
-        assert_eq!(voice.voice_route, "Genesis / Neon 8519dac S14", "{line}");
+        assert_eq!(voice.voice_route, "Genesis / Neon 8519dac S14T", "{line}");
         assert!(voice.mora_starts_ms.windows(2).all(|t| t[0] < t[1]));
         assert!(*voice.mora_starts_ms.last().unwrap() < voice.pcm.len() as u32 / 24);
         let peak = voice.pcm.iter().map(|v| v.unsigned_abs()).max().unwrap();
@@ -266,15 +283,15 @@ fn genesis_neon_live_mora_clock_and_route() {
     ] {
         let voice = live_mc(ellipsis, &[], &dir).unwrap();
         let control = live_mc(period, &[], &dir).unwrap();
-        assert_eq!(voice.voice_route, "Genesis / Neon 8519dac S14", "{ellipsis}");
-        assert_eq!(control.voice_route, "Genesis / Neon 8519dac S14", "{period}");
+        assert_eq!(voice.voice_route, "Genesis / Neon 8519dac S14T", "{ellipsis}");
+        assert_eq!(control.voice_route, "Genesis / Neon 8519dac S14T", "{period}");
         assert_eq!(voice.mora_starts_ms, control.mora_starts_ms);
         assert_eq!(voice.pcm, control.pcm);
     }
     assert!(packet("あ☃い", Engine::Genesis8519).is_err());
     let masked = live_mc("あいうえお", &["う"], &dir).unwrap();
     assert!(!masked.beep_ranges.is_empty());
-    assert_ne!(masked.voice_route, "Genesis / Neon 8519dac S14");
+    assert!(!masked.voice_route.starts_with("Genesis / Neon 8519dac"));
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -287,7 +304,7 @@ fn live_genesis_keeps_expressive_moras() {
     for (line, n) in [("あっ！",2),("えっ…うそっ",5),("ねーー",3),("あーーーい",5),
                       ("きょうー",3),("まってっ",4),("おっ、そっか",5)] {
         let v = live_mc(line, &[], &dir).unwrap();
-        assert_eq!(v.voice_route, "Genesis / Neon 8519dac S14", "{line}");
+        assert_eq!(v.voice_route, "Genesis / Neon 8519dac S14T", "{line}");
         assert_eq!(v.mora_starts_ms.len(), n, "{line}");
         assert!(v.mora_starts_ms.windows(2).all(|w| w[0]<w[1]));
         assert!(*v.mora_starts_ms.last().unwrap() < v.pcm.len() as u32/24);
@@ -312,7 +329,7 @@ fn neon_host_budget_uses_duration_across_160_moras() {
     let base = phrase.repeat(16);
     for (line, count) in [(base.clone(), 160), (base + "あ", 161)] {
         let v = live_mc(&line, &[], &dir).unwrap();
-        assert_eq!(v.voice_route, "Genesis / Neon 8519dac S14");
+        assert_eq!(v.voice_route, "Genesis / Neon 8519dac S14T");
         assert_eq!(v.mora_starts_ms.len(), count);
         assert!(v.mora_starts_ms.windows(2).all(|w| w[0] < w[1]));
         assert!(*v.mora_starts_ms.last().unwrap() < v.pcm.len() as u32 / 24);
@@ -364,5 +381,30 @@ fn neon_keeps_every_repeated_closure_in_live_mc() {
     let hold = live_mc("なー。", &[], &dir).unwrap();
     assert_eq!(spelling.pcm, hold.pcm);
     assert_eq!(spelling.mora_starts_ms, hold.mora_starts_ms);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn three_stems_switch_keeps_s14_clock_and_restores_full_mix() {
+    use crate::kuda::synth::solo::live_mc;
+    let dir = std::env::temp_dir().join(format!("neon-three-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let line = "ほしのひかり、すこしずつ、ちかづいてきたよ。";
+    let render = || live_mc(line, &[], &dir).unwrap();
+    let three = render();
+    assert_eq!(three.voice_route, "Genesis / Neon 8519dac S14T");
+    // The live NOW strip starts at x=44 and is cropped at x=288.
+    assert!(44 + three.voice_route.len() as i32 * crate::selfportrait_font::CELL_W <= 288);
+    let rollback = dir.join("neon_three.off");
+    std::fs::write(&rollback, "").unwrap();
+    let full = render();
+    assert_eq!(full.voice_route, "Genesis / Neon 8519dac S14");
+    assert_eq!(three.mora_starts_ms, full.mora_starts_ms);
+    assert_eq!(three.mouth, full.mouth);
+    assert_eq!(three.pcm.len(), full.pcm.len());
+    assert_ne!(three.pcm, full.pcm);
+    std::fs::remove_file(rollback).unwrap();
+    assert_eq!(render().pcm, three.pcm);
     std::fs::remove_dir_all(dir).unwrap();
 }
