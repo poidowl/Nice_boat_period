@@ -1,4 +1,4 @@
-"""Compare a trusted S3 decoder path (argument) with the live decoder.
+"""Compare a trusted earlier decoder path (argument) with the live decoder.
 Offline 24 kHz approximation. These signal deltas do not measure ASR or preference.
 """
 import subprocess
@@ -17,7 +17,12 @@ EXAMPLES = [
 ]
 
 
-def render(path, text):
+TEXTS = EXAMPLES + ["あしたのあさは、あたたかいおちゃをいれようね。",
+                        "きょうもいちにち、おつかれさま。",
+                        "とおくのそらにきっと、そっとあがった。"] + LINES
+
+
+def render(path, text, *, pcm=False):
     source = path.read_text(encoding="utf-8")
     marker = "const useBurstWin = isPloBurst;"
     if source.count(marker) != 1:
@@ -32,6 +37,8 @@ def render(path, text):
     y = signal.fftconvolve(x, signal.firwin(81, .46, window="blackman"), "same")[::2]
     assert np.isfinite(y).all() and np.max(abs(y)) > 0
     y *= min(.15 / np.sqrt(np.mean(y*y)), .86 / np.max(abs(y)))
+    if pcm:
+        return r.stdout[:head], y
     high = signal.sosfilt(signal.butter(4, 3000, fs=24000, btype="highpass", output="sos"), y)
     mid = signal.sosfilt(signal.butter(4, [1500, 3200], fs=24000, btype="bandpass", output="sos"), y)
     return r.stdout[:head], ticks, high, mid
@@ -55,10 +62,7 @@ def isolation(high):
 
 def compare(old):
     mids, tails, releases, gaps, worst, all_peaks = [], [], [], [], [], []
-    texts = EXAMPLES + ["あしたのあさは、あたたかいおちゃをいれようね。",
-                        "きょうもいちにち、おつかれさま。",
-                        "とおくのそらにきっと、そっとあがった。"] + LINES
-    for n, text in enumerate(texts):
+    for n, text in enumerate(TEXTS):
         a, before, h0, m0 = render(old, text)
         b, after, h1, m1 = render(DECODER, text)
         assert a == b and len(h0) == len(h1) and before.keys() == after.keys(), text
