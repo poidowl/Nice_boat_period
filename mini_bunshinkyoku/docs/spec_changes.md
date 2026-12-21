@@ -824,6 +824,15 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - files: -
 - off: none named
 
+## eb1d977 2026-12-22 06:40 JST - ぬくみ Neon Genesis S14「クォーター」「グァム」などの8表記で予備音声への切り替えを防ぐ
+- files: mini_bunshinkyoku/scripts/neon_s9.test.mjs, mini_bunshinkyoku/src/kuda/genesis_8519dac.cjs
+- off: none named
+
+## b77dfaf 2026-12-22 06:41 JST - Merge pull request #197 from poidowl/fix/neon-s14-kw-gw-8c1a449
+  ぬくみ Neon Genesis S14「クォーター」「グァム」などの8表記で予備音声への切り替えを防ぐ
+- files: -
+- off: none named
+
 ## Off switches referenced in code
 
 - air_watch.off: live dir absent; in mini_bunshinkyoku/scripts/air_watch.py
