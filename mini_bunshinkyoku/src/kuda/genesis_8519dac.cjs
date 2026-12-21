@@ -1,6 +1,7 @@
 // poidowl/TTS-LABO Neon 8519daca9ea1b210b6d79d41be56f2f95d1f6e28
 // neon/dm01/{dm02_body_codec,demon_dm02_resolver}.mjs. Decoder only.
-// Station S1: use power-complementary unvoiced OLA and a reduced 12 ms stop boost.
+// Station S9: separate geminate releases, keep weak vowels before っ,
+// and soften isolated upper-band transients before the room floor.
 // Station additions: reject unknown kana, observe event indices, export timing + optional trace.
 /*
 MIT License
@@ -138,6 +139,9 @@ function stopEnvelope(startDb, endDb) {
 const P_HIGH = stopEnvelope(-10, -11);
 const K_HIGH = stopEnvelope(-3, -7);
 const T_HIGH = stopEnvelope(-8.75, -10);
+// S9 trial: /tt/ releases after 110 ms of silence. Ease the top end
+// into the aspiration instead of stressing its first 5 ms. Empirical.
+const TT_HIGH = stopEnvelope(-18, -2);
 const W2 = DM02_WIN / 2; // exact sum of squared sine samples
 // E[out_k^2] = (W2 / hop) * (2 * M^2 / FFT_N^2) for stationary independent blocks.
 const PARSEVAL_OLA_SCALE = FFT_N * Math.sqrt(DM02_HOP / (2 * W2));
@@ -602,7 +606,10 @@ function updateTractChain(ch, driveDb, f0, F1, F2, F3, nasal, constr, place, sr 
 
   // Effort-coupled glottal spectral tilt (Fant 1995) + F0-tracking H1 glottal formant
   setHighShelf1(ch.glTilt, 605.0, -15.6 - 5.2 * soft * (1.0 - 0.65 * alvNas), sr);
-  setPeak(ch.glH1, clamp(f0, DM02_F0_MIN, DM02_F0_MAX), 1.32, 5.2 + 3.2 * soft + 7.3 * jaw - 4.0 * alvNas, sr);
+  // S9 trial: reduce H1 dominance on oral vowels only. Use the same
+  // tract for harmonic normalization and rendering. Keep the S8 Rd floor.
+  const oralTrim = 2.5 * nonNas * clamp(1 - constr * 4, 0, 1);
+  setPeak(ch.glH1, clamp(f0, DM02_F0_MIN, DM02_F0_MAX), 1.32, 5.2 + 3.2 * soft + 7.3 * jaw - 4.0 * alvNas - oralTrim, sr);
 
   // Tracheal & hypopharyngeal anti-resonances (+ alveolar nasal FN2 ~ 1350 Hz)
   setPeak(ch.trachZ, 1255.0, 1.10, -0.15 * (1.0 - 0.50 * nasal) * (1.0 - alvNas), sr);
@@ -1101,6 +1108,50 @@ function pctArr(arr, q) {
   return s[clamp(Math.floor((s.length - 1) * q), 0, s.length - 1)];
 }
 
+// S9 trial: soften brief upper-band peaks while leaving sustained
+// frication and the low band alone. A forward/backward split keeps the
+// correction in phase. The extra 3.2 kHz filter is detector-only.
+function softenTransients(out, sr) {
+  const chunk = Math.round(sr / 400); // 2.5 ms
+  const n = Math.ceil(out.length / chunk);
+  const hi = new Float32Array(out.length);
+  const hp = makeBiquad(), detector = makeBiquad();
+  setHP2(detector, 3200, Math.SQRT1_2, sr);
+  setHP2(hp, 2300, Math.SQRT1_2, sr);
+  for (let i = 0; i < out.length; i++) hi[i] = stepBiquad(hp, out[i]);
+  hp.z1 = hp.z2 = 0;
+  const energy = new Float64Array(n);
+  for (let i = out.length - 1; i >= 0; i--) {
+    hi[i] = stepBiquad(hp, hi[i]);
+    const h = stepBiquad(detector, hi[i]);
+    energy[Math.floor(i / chunk)] += h * h;
+  }
+  // Compare the log envelope with the louder flank (15–45 ms away).
+  // Trial knee at +8 dB, at most 7 dB of reduction. Overlapping
+  // corrections share one smooth envelope rather than adding up.
+  const db = energy.map(p => 10 * Math.log10(p / chunk + 1e-10));
+  const gain = new Float64Array(n).fill(1);
+  for (let i = 0; i < n; i++) {
+    if (db[i] < -80) continue;
+    let left = 0, right = 0;
+    for (let k = 6; k < 18; k++) {
+      left += db[Math.max(0, i - k)];
+      right += db[Math.min(n - 1, i + k)];
+    }
+    const excess = db[i] - Math.max(left, right) / 12 - 8;
+    if (excess <= 0) continue;
+    const reduction = 1 - dbToLin(-Math.min(7, excess));
+    for (let j = Math.max(0, i - 4); j <= Math.min(n - 1, i + 4); j++) {
+      const d = Math.max(0, Math.abs(i - j) - 1);
+      gain[j] = Math.min(gain[j], 1 - reduction * (0.5 + 0.5 * Math.cos(Math.PI * d / 4)));
+    }
+  }
+  for (let i = 0; i < out.length; i++) {
+    const t = i / chunk - 0.5, j = Math.floor(t);
+    out[i] += hi[i] * (mix(gain[Math.max(0, j)], gain[Math.min(n - 1, j + 1)], t - j) - 1);
+  }
+}
+
 /**
  * Decode DM02 (`8 B / 10 ms`) strictly through `demon`'s locked physical vocal instrument!
  *
@@ -1160,11 +1211,16 @@ function decodeDm02(buf, options = {}) {
   // immediately preceding a plosive/affricate unvoiced frame (constr >= 0.70); purely local predicate!
   const isStopClosure = new Uint8Array(nRows);
   const shortClosure = new Uint8Array(nRows);
+  const longRelease = new Uint8Array(nRows);
   for (let a = 0; a < nRows; ) {
     if (fVoiced[a] || fUnvoiced[a]) { a++; continue; }
     let b = a + 1;
     while (b < nRows && !fVoiced[b] && !fUnvoiced[b]) b++;
     const spanLen = b - a;
+    // S9: the resolver leaves 2 hops before /t/, 11 before /tt/.
+    // Lead and post-breath silence are at most 10 hops on their own.
+    // Extra written っ extend the gap beyond the 12-hop floor classifier.
+    if (spanLen >= 11 && b < nRows) longRelease[b] = 1;
     if (
       a > 0 &&
       b < nRows &&
@@ -1405,7 +1461,9 @@ function decodeDm02(buf, options = {}) {
             for (let i = sa; i < sb; i++) {
               const k = i - sa;
               const isAnt = plcArr[i] >= 0.85;
-              const ceil = isAnt ? -49.5 : plcArr[i] >= 0.55 ? -47.5 : -50.0;
+              // S9: keep the /s/ edges tapered but share the /sh/ body
+              // ceiling. Quiet frication was being read as a closure.
+              const ceil = plcArr[i] >= 0.55 ? -47.5 : -50.0;
               const antFade = uLen >= 5 ? -16.5 : -8.5;
               const antFade2 = uLen >= 6 ? -12.5 : 0.0;
               const edgeEnv =
@@ -2223,7 +2281,8 @@ function decodeDm02(buf, options = {}) {
       if (isPloBurst) {
         // Latch place at release so overlapping windows cannot disagree.
         // Use raw place: /k/ before /o/ can otherwise look bilabial.
-        stopHigh = alveolar ? T_HIGH : rawPlc[i] < 0.25 ? P_HIGH : K_HIGH;
+        if (alveolar) stopHigh = longRelease[i] ? TT_HIGH : T_HIGH;
+        else stopHigh = rawPlc[i] < 0.25 ? P_HIGH : K_HIGH;
         alveolarScale = 1;
       }
       if (alveolar && atSpanStart) {
@@ -2236,8 +2295,11 @@ function decodeDm02(buf, options = {}) {
         const nextDrive = j < nRows && rows[j].f0 > 0 ? rawDrive[j] : -35;
         alveolarScale = dbToLin(clamp(nextDrive + 35, -8, 0));
       }
-      const stopMix = alveolar && isPloVot
-        ? T_STOP_MIX[Math.min(runIdx - 1, T_STOP_MIX.length - 1)] : 0.55;
+      let stopMix = 0.55;
+      if (alveolar && isPloVot) {
+        // Retain some stop energy through the /tt/ aspiration (trial mix).
+        stopMix = stopHigh === TT_HIGH ? 0.36 : T_STOP_MIX[Math.min(runIdx - 1, T_STOP_MIX.length - 1)];
+      }
 
       let maxBin = 3;
       let powSum = 0;
@@ -2340,6 +2402,7 @@ function decodeDm02(buf, options = {}) {
   // Pass 4 (F7): Full-Buffer Continuous 2-Component Velvet Room Floor &
   //              Airtight Voiceless Stop Occlusion + 20 Hz DC Blocker -> C^1 Soft Clipper
   // -------------------------------------------------------------------------
+  softenTransients(out, sr);
   const floorGauss = () => {
     const u1 = Math.max(1e-9, floorRng());
     const u2 = floorRng();
@@ -2616,7 +2679,15 @@ function resolveDemonDm02(text, options = {}) {
         for (let s = 0; s < syms.length; s++) {
           const sym = syms[s], isV = VOWELS.has(sym);
           if (s === 0 && UNVOICED_STOPS.has(sym) && (m.gem || cm > 0)) events.push({ ms: scaleMs(m.gem ? 110 : 20), sym: "sil" });
-          if (isV && m.devoiced) { events.push({ ms: scaleMs(50), sym, voiced: false, driveDb: -58.0 }); continue; }
+          if (isV && m.devoiced) {
+            // S9: in きって / しゅっぱつ, a fully devoiced vowel can merge
+            // with the following closure. Keep a weak nucleus in the same
+            // 50 ms slot. The 12 dB reduction is a listening trial.
+            const cue = m.preGem ? { f0: p0, f0End: p1, driveDb: vDrv - 12 }
+                                 : { voiced: false, driveDb: -58.0 };
+            events.push({ ms: scaleMs(50), sym, ...cue });
+            continue;
+          }
           const isGemFric = m.gem && s === 0 && FRICATIVES.has(sym);
           const durMs = isV ? (sym === "N" ? (m.long ? 130 : 80) : m.long ? 150 : m.preGem ? 55 : isClLast ? 115 : isApLast ? 95 : 85)
             : isGemFric ? (sym === "s" || sym === "sh" ? 205 : 140) : (CONS_MS[sym] ?? 40);
@@ -2691,7 +2762,7 @@ for (const m of marks) {
 }
 if(starts.some((t,i)=>i && t<=starts[i-1])) throw Error("invalid mora clock");
 if(process.argv[2]==="trace"){
-  console.log(JSON.stringify({source:"poidowl/TTS-LABO@8519dac",stationPatch:"S8",seed:20260419,hopMs:10,
+  console.log(JSON.stringify({source:"poidowl/TTS-LABO@8519dac",stationPatch:"S9",seed:20260419,hopMs:10,
     starts,marks,ticks,events:scoreEvents,wire:parseDm02Bytes(dm02).rows,
     limits:"Before decoder smoothing. Unattributed tuning constants have unknown provenance."}));
 }else{

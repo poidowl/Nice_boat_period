@@ -46,7 +46,8 @@ function render(source, text) {
   return { starts, pcm: pcm.map(x => x * gain) };
 }
 
-// Only a 50 -> 20 ms medial singleton closure may shift downstream onsets.
+// S8 -> S9 must keep every gesture time. Only S7 -> S8/S9 may
+// move downstream onsets for a 50 -> 20 ms medial singleton closure.
 // Repeated っ can contain 50 ms gaps too. Exclude them using the score.
 function checkClock(a, b, text) {
   const old = JSON.parse(run(previous, text, "trace"));
@@ -57,11 +58,16 @@ function checkClock(a, b, text) {
   assert.deepEqual(b.starts, now.starts, text);
   assert.deepEqual(old.marks, now.marks, text);
   assert.equal(old.events.length, now.events.length, text);
+  if (old.stationPatch === "S8") {
+    assert.deepEqual(now.ticks, old.ticks, text);
+    assert.deepEqual(b.starts, a.starts, text);
+    assert.equal(a.pcm.length, b.pcm.length, text);
+  }
   const cuts = [];
   for (const [i, event] of old.events.entries()) {
     const next = now.events[i];
     assert.equal(next.sym, event.sym, text);
-    const singleton = event.sym === "sil" && event.ms === 50 &&
+    const singleton = old.stationPatch === "S7" && event.sym === "sil" && event.ms === 50 &&
       old.marks.some(m => m.begin === i && !m.gem && m.end > i + 1) &&
       ["k", "t", "p", "ch", "ts"].includes(old.events[i + 1]?.sym);
     assert.equal(next.ms, singleton ? 20 : event.ms, text);
