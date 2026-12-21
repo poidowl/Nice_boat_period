@@ -755,6 +755,15 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - files: -
 - off: none named
 
+## b00a43c 2026-12-21 13:44 JST - fix(deploy): reject blank or wrong build stamps before swap
+- files: mini_bunshinkyoku/build.rs, mini_bunshinkyoku/scripts/auto_sync_minimal.sh, mini_bunshinkyoku/scripts/build_stamp_contract.py, mini_bunshinkyoku/scripts/proof/build_stamp.smt2, mini_bunshinkyoku/scripts/test_build_stamp_contract.py, mini_bunshinkyoku/src/main.rs
+- off: none named
+
+## 105738d 2026-12-21 13:44 JST - Merge pull request #191 from poidowl/fix/build-stamp-contract-20261221
+  出荷前に本物の版番号と更新時刻を照合する
+- files: -
+- off: none named
+
 ## Off switches referenced in code
 
 - air_watch.off: live dir absent; in mini_bunshinkyoku/scripts/air_watch.py
