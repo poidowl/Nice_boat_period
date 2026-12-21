@@ -665,8 +665,15 @@ def strip_latin(s: str) -> str:
     return t.strip(" 、")
 
 
+def valid_unicode_text(text: str) -> bool:
+    """Reject a replacement character or an unpaired UTF-16 surrogate; never guess the lost text."""
+    return all(ch != "\ufffd" and not 0xd800 <= ord(ch) <= 0xdfff for ch in text)
+
+
 def clean_line(raw: str, max_chars: int = 60) -> str:
     """LLMの返事から1行だけ取り出す。思考タグ、話者名、引用符、マークダウンを外す。"""
+    if not valid_unicode_text(raw or ""):
+        return ""
     s = _THINK.sub("", raw or "")
     s = s.replace("<think>", "").replace("</think>", "")
     lines = [ln.strip() for ln in s.splitlines() if ln.strip()]
@@ -835,6 +842,8 @@ def reject_reason(line: str, recent: list[str], prev_other: str | None,
     allow_mix=True: 中国語・ハングル混じり（lang_leak / non_jis_kanji）と英字混じり（latin）は落とさない
     （P: 言語混乱もモデル評価のうち）。关亡婆 は allow_mix でも落とす。
     """
+    if not valid_unicode_text(line or ""):
+        return "unicode_corruption"
     if not line or len(norm(line)) < 2:
         return "empty"
     if has_banned_name(line):

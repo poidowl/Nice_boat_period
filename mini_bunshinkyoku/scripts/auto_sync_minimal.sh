@@ -679,7 +679,8 @@ verify_scripts() {
   local repo_dir="$1"
   (
     cd "$repo_dir/mini_bunshinkyoku"
-    python3 -B -m unittest discover -s scripts -p test_build_stamp_contract.py >/dev/null
+    python3 -B -m unittest discover -s scripts -p test_build_stamp_contract.py >/dev/null || return 1
+    python3 -B -m unittest discover -s scripts -p test_unicode_contract.py >/dev/null || return 1
     if [ -f "scripts/yt_now_bridge.py" ]; then
       python3 scripts/yt_now_bridge.py --self-test >/dev/null
     fi
