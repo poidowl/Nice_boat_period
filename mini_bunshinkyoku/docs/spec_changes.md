@@ -686,6 +686,15 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - files: mini_bunshinkyoku/scripts/neon_s7_probe.mjs, mini_bunshinkyoku/src/kuda/genesis_8519dac.cjs, mini_bunshinkyoku/src/kuda/neon.rs, mini_bunshinkyoku/src/main.rs
 - off: none named
 
+## fe355c6 2026-12-21 10:44 JST - 促音と長母音が一つの発声を共有する場合のモーラ時刻衝突を修正
+- files: mini_bunshinkyoku/src/kuda/genesis_8519dac.cjs, mini_bunshinkyoku/src/kuda/neon.rs
+- off: none named
+
+## 40b1d00 2026-12-21 10:44 JST - Merge pull request #184 from poidowl/fix/neon-s8-shared-vowel-clock-fe355c6
+  ぬくみ S8「えっえー」などで拍の時刻が重なり別の声に切り替わる問題を修正
+- files: -
+- off: none named
+
 ## Off switches referenced in code
 
 - air_watch.off: live dir absent; in mini_bunshinkyoku/scripts/air_watch.py
