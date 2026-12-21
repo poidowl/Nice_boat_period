@@ -1,7 +1,7 @@
 // poidowl/TTS-LABO Neon 8519daca9ea1b210b6d79d41be56f2f95d1f6e28
 // neon/dm01/{dm02_body_codec,demon_dm02_resolver}.mjs. Decoder only.
-// Station S9: separate geminate releases, keep weak vowels before っ,
-// and soften isolated upper-band transients before the room floor.
+// Station S10: partial voicing between voiceless consonants, oral H1/F2
+// balance and faster upper-band breath variation. Keep the S9 clock.
 // Station additions: reject unknown kana, observe event indices, export timing + optional trace.
 /*
 MIT License
@@ -139,9 +139,10 @@ function stopEnvelope(startDb, endDb) {
 const P_HIGH = stopEnvelope(-10, -11);
 const K_HIGH = stopEnvelope(-3, -7);
 const T_HIGH = stopEnvelope(-8.75, -10);
-// S9 trial: /tt/ releases after 110 ms of silence. Ease the top end
-// into the aspiration instead of stressing its first 5 ms. Empirical.
-const TT_HIGH = stopEnvelope(-18, -2);
+// /tt/ follows 110 ms of closure. Keep S9's subdued attack but let
+// the aspiration rise another 3 dB to distinguish a soft /tt/ from
+// a pause (e.g. そっと). The ordinary /t/ envelope is unchanged.
+const TT_HIGH = stopEnvelope(-18, 1);
 const W2 = DM02_WIN / 2; // exact sum of squared sine samples
 // E[out_k^2] = (W2 / hop) * (2 * M^2 / FFT_N^2) for stationary independent blocks.
 const PARSEVAL_OLA_SCALE = FFT_N * Math.sqrt(DM02_HOP / (2 * W2));
@@ -592,9 +593,10 @@ function updateTractChain(ch, driveDb, f0, F1, F2, F3, nasal, constr, place, sr 
 
   // Physical female cascade bandwidths (dual-anchored 2.5-3.2 kHz warmth + clean G5/G6/G8/G9!)
   const B1 = (140.0 + 82.0 * jaw + 22.0 * closeV) * (1.0 + 0.35 * nasal + 0.24 * constr + 0.14 * soft);
+  // S10: ease the extra rounding bandwidth and the shelf together.
   const B2 =
     (102.0 + 46.0 * back) *
-    (1.0 + 0.45 * round) *
+    (1.0 + 0.35 * round) *
     (1.0 - 0.20 * alvStop) *
     (1.0 + 0.38 * nasal + 0.26 * constr + 0.14 * soft);
   const B3 = (126.0 + 26.0 * back) * (1.0 + 0.28 * nasal + 0.20 * constr + 0.08 * soft);
@@ -606,9 +608,9 @@ function updateTractChain(ch, driveDb, f0, F1, F2, F3, nasal, constr, place, sr 
 
   // Effort-coupled glottal spectral tilt (Fant 1995) + F0-tracking H1 glottal formant
   setHighShelf1(ch.glTilt, 605.0, -15.6 - 5.2 * soft * (1.0 - 0.65 * alvNas), sr);
-  // S9 trial: reduce H1 dominance on oral vowels only. Use the same
-  // tract for harmonic normalization and rendering. Keep the S8 Rd floor.
-  const oralTrim = 2.5 * nonNas * clamp(1 - constr * 4, 0, 1);
+  // S10 trial: back off the extra H1 boost as the jaw opens (4.5 dB
+  // trim at jaw=1). Keep the tilt, nasal branch and S8 Rd floor intact.
+  const oralTrim = (2.5 + 2 * jaw) * nonNas * clamp(1 - constr * 4, 0, 1);
   setPeak(ch.glH1, clamp(f0, DM02_F0_MIN, DM02_F0_MAX), 1.32, 5.2 + 3.2 * soft + 7.3 * jaw - 4.0 * alvNas - oralTrim, sr);
 
   // Tracheal & hypopharyngeal anti-resonances (+ alveolar nasal FN2 ~ 1350 Hz)
@@ -634,7 +636,7 @@ function updateTractChain(ch, driveDb, f0, F1, F2, F3, nasal, constr, place, sr 
   }
 
   // Lip rounding (/o/) & soft effort shelf + place-aware voiced constriction shadow + epilaryngeal 2.58 kHz warmth
-  const roundGain = -14.5 * round - 4.2 * softMelt * (1.0 - alvStop);
+  const roundGain = -13.5 * round - 4.2 * softMelt * (1.0 - alvStop);
   setHighShelf1(ch.roundSh, round > 0.15 ? 2080.0 : 2150.0, roundGain, sr);
   const conFc = mix(3100.0, 1200.0, labOcc);
   const conGain = mix(-7.5, -2.5, alvStop) * constr - 10.5 * labOcc;
@@ -1078,21 +1080,26 @@ function buildDm02FromGestures(events, options = {}) {
       }
     }
 
+    // A partly devoiced vowel still occupies one gesture. Retain its
+    // original pitch trajectory and switch from aspiration to voicing
+    // inside the slot. Always leave at least one hop for the nucleus.
+    const leadHops = Math.min(nF - 1, Math.round((ev.devoicedLeadMs ?? 0) / 10));
     for (let j = 0; j < nF; j++) {
       if (isSil) {
         rows.push({ f0: 0, driveDb: -96 });
       } else {
         const u = nF > 1 ? j / (nF - 1) : 0.5;
-        const f0 = isUnv ? 0 : (evF0B !== undefined ? mix(evF0A ?? defaultF0, evF0B, u) : (evF0A ?? defaultF0));
+        const aspirated = j < leadHops;
+        const f0 = isUnv || aspirated ? 0 : (evF0B !== undefined ? mix(evF0A ?? defaultF0, evF0B, u) : (evF0A ?? defaultF0));
         const driveDb = ev.driveDb ?? (isUnv ? (constrVal < 0.25 ? -56.0 : -45.0) : defaultDrive);
         rows.push({
           f0,
-          driveDb,
+          driveDb: aspirated ? -58 : driveDb,
           f1: ev.f1 ?? g.f1,
           f2: ev.f2 ?? g.f2,
           f3: ev.f3 ?? g.f3,
           nasal: ev.nasal ?? g.nasal,
-          constr: constrVal,
+          constr: aspirated ? 5 / 15 : constrVal,
           place: ev.place ?? g.place,
         });
       }
@@ -1532,7 +1539,12 @@ function decodeDm02(buf, options = {}) {
       clamp((rawDrive[a] + 50.0) / 12.0, 0.0, 1.0) *
       clamp((2.2 - peakEarlyRise) / 1.8, 0.0, 1.0) *
       clamp((entryJump - 4.0) / 8.0, 0.0, 1.0);
-    const nOn = Math.min(prevIsUnv || rawNas[a] > 0.30 ? 3 : 4, Math.max(1, Math.floor(len * 0.65)));
+    // An isolated short vowel leading into a closure (あっ) has no
+    // consonant to mask the attack. Ease in until its last hop to
+    // avoid a brief treble spike between the two quiet intervals.
+    const shortAttack = !prevIsUnv && isStopClosure[b] && len <= 6;
+    const nOn = shortAttack ? Math.max(1, len - 1)
+      : Math.min(prevIsUnv || rawNas[a] > 0.30 ? 3 : 4, Math.max(1, Math.floor(len * 0.65)));
     const onDepth = prevIsUnv ? 12.5 : rawNas[a] > 0.30 ? 13.0 : 18.0;
 
     // Local offset hardness detector (strictly 0 on already-faded WTW where late drop >= 2.2 dB!)
@@ -1938,6 +1950,10 @@ function decodeDm02(buf, options = {}) {
   let cycDtScale = 1.0;
   let curLf = getLfCached(0.92);
   let airSlow = 0;
+  // S10 trial: ~5 ms correlation at 48 kHz. Normalize the innovation
+  // to keep unit variance before clamping the upper-band envelope.
+  const airMemory = 0.996;
+  const airStep = Math.sqrt(1 - airMemory * airMemory);
 
   // Slew-smoothed physiological vocal-tract parameters (click-proof on chaos bytes!)
   let tractInit = false;
@@ -2163,7 +2179,9 @@ function decodeDm02(buf, options = {}) {
         aspHpY1 = aspHpY;
         aspLpY1 += aAspLp * (aspHpY - aspLpY1);
         const aspRatio = (0.226 + 0.012 * jawInst + 0.145 * softInst + 0.015 * conInst) * clamp(1.0 - 0.78 * nasInst, 0.16, 1.0) * clamp(1.0 - 1.35 * relax, 0.0, 1.0);
-        const nAsp = aspLpY1 * invAspRms * aspRatio * perScale * eg;
+        // S10 trial: slightly less noise through the resonant tract.
+        // Increasing it here also increased the pharyngeal comb.
+        const nAsp = 0.90 * aspLpY1 * invAspRms * aspRatio * perScale * eg;
 
         // Low-band glottal airflow breath (< 900 Hz, pre-cascade -> G10 HIR 0-1k in [25.5, 30.0] dB)
         loAspY1 = loAspG * (gauss() * (0.45 + 0.95 * ug)) + loAspA * loAspY1;
@@ -2187,14 +2205,14 @@ function decodeDm02(buf, options = {}) {
         const vtOut = stepTractChain(vt, ePer + nAsp + nLo + nExh);
 
         // F4: Breathy supraglottal 5.26-6.30 kHz cloud + 6th-order 8.95-10.85 kHz anterior organic angel air
-        airSlow = 0.9990 * airSlow + 0.04471 * gauss();
-        const slowMod = clamp(1.0 + 0.22 * airSlow, 0.55, 1.55);
+        airSlow = airMemory * airSlow + airStep * gauss();
+        const slowMod = clamp(1.0 + 0.45 * airSlow, 0.55, 1.55);
         const cloudGain = isOnset ? cloudLinB * uEnv : isRelease ? cloudLinA * uEnv : cloudLinA + (cloudLinB - cloudLinA) * uFrame;
         const cloudMod = (0.86 + 0.20 * ug) * 1.10;
         // S5: normalized periodic partials plus flow-modulated noise.
         const cloudExc =
           (-0.52 * eLF * (1.0 + shimCur) * perScale * invCloudPer +
-            0.45 * gauss() * cloudMod * slowMod * invCloudNoiRms) *
+            0.55 * gauss() * cloudMod * slowMod * invCloudNoiRms) *
           cloudGain;
         const cloudOut = stepAirChain(cloudCh, cloudExc);
 
@@ -2680,11 +2698,12 @@ function resolveDemonDm02(text, options = {}) {
           const sym = syms[s], isV = VOWELS.has(sym);
           if (s === 0 && UNVOICED_STOPS.has(sym) && (m.gem || cm > 0)) events.push({ ms: scaleMs(m.gem ? 110 : 20), sym: "sil" });
           if (isV && m.devoiced) {
-            // S9: in きって / しゅっぱつ, a fully devoiced vowel can merge
-            // with the following closure. Keep a weak nucleus in the same
-            // 50 ms slot. The 12 dB reduction is a listening trial.
+            // S9 keeps all 50 ms weakly voiced before っ. Between
+            // voiceless consonants keep just the last 30 ms (S10 trial).
+            // Final す in です/ます stays fully devoiced, even at a comma.
             const cue = m.preGem ? { f0: p0, f0End: p1, driveDb: vDrv - 12 }
-                                 : { voiced: false, driveDb: -58.0 };
+              : isClLast ? { voiced: false, driveDb: -58 }
+              : { f0: p0, f0End: p1, driveDb: vDrv - 11, devoicedLeadMs: scaleMs(20) };
             events.push({ ms: scaleMs(50), sym, ...cue });
             continue;
           }
@@ -2762,7 +2781,7 @@ for (const m of marks) {
 }
 if(starts.some((t,i)=>i && t<=starts[i-1])) throw Error("invalid mora clock");
 if(process.argv[2]==="trace"){
-  console.log(JSON.stringify({source:"poidowl/TTS-LABO@8519dac",stationPatch:"S9",seed:20260419,hopMs:10,
+  console.log(JSON.stringify({source:"poidowl/TTS-LABO@8519dac",stationPatch:"S10",seed:20260419,hopMs:10,
     starts,marks,ticks,events:scoreEvents,wire:parseDm02Bytes(dm02).rows,
     limits:"Before decoder smoothing. Unattributed tuning constants have unknown provenance."}));
 }else{
