@@ -1,7 +1,7 @@
 // poidowl/TTS-LABO Neon 8519daca9ea1b210b6d79d41be56f2f95d1f6e28
 // neon/dm01/{dm02_body_codec,demon_dm02_resolver}.mjs. Decoder only.
-// Station S10: partial voicing between voiceless consonants, oral H1/F2
-// balance and faster upper-band breath variation. Keep the S9 clock.
+// Station S11: soften isolated attacks and fine treble peaks. Lower the
+// first two resonances together on rounded oral vowels. Keep S10 timing.
 // Station additions: reject unknown kana, observe event indices, export timing + optional trace.
 /*
 MIT License
@@ -205,9 +205,7 @@ function clampDemonBodyF0(f0Hz) {
   return clamp(f, DM02_F0_MIN, DM02_F0_MAX);
 }
 
-// ---------------------------------------------------------------------------
 // Output Safety: C^1/C^2 Odd-Symmetric Soft Clipper (F7)
-// ---------------------------------------------------------------------------
 function softClipC1(v, threshold = 0.85, headroom = 0.10) {
   if (!Number.isFinite(v)) return 0;
   const av = Math.abs(v);
@@ -215,10 +213,8 @@ function softClipC1(v, threshold = 0.85, headroom = 0.10) {
   return (v < 0 ? -1 : 1) * (threshold + headroom * Math.tanh((av - threshold) / headroom));
 }
 
-// ---------------------------------------------------------------------------
 // F1: Exact Fant (1995) LF Glottal Flow Derivative E(tau) & Flow Ug(tau)
 //     Standard acoustic negative-GCI polarity: E(Te) = -1.0 before RMS norm
-// ---------------------------------------------------------------------------
 const LF_MAX_H = 64;
 const LF_AM_BASE = 0.70; // Calibrated chink floor for U_g^2 aspiration AM (centers G4 cleanly inside [0.16, 0.28])
 const LF_CACHE = new Map();
@@ -384,9 +380,7 @@ function computeModalRd(driveDb, F1, nasal, constr) {
   return clamp(0.775 - tighten + 0.035 * soft + 0.025 * jaw + 0.02 * nasal + 0.03 * constr, 0.71, 1.00);
 }
 
-// ---------------------------------------------------------------------------
 // F2: 48 kHz Direct Form II Transposed (DF2T) Biquad Primitives & Shared Cascade
-// ---------------------------------------------------------------------------
 function makeBiquad() {
   return { b0: 1, b1: 0, b2: 0, a1: 0, a2: 0, z1: 0, z2: 0 };
 }
@@ -601,8 +595,11 @@ function updateTractChain(ch, driveDb, f0, F1, F2, F3, nasal, constr, place, sr 
     (1.0 + 0.38 * nasal + 0.26 * constr + 0.14 * soft);
   const B3 = (126.0 + 26.0 * back) * (1.0 + 0.28 * nasal + 0.20 * constr + 0.08 * soft);
 
-  setRes(ch.f1, F1, B1, sr);
-  setRes(ch.f2, F2, B2, sr);
+  // Model lip extension as a joint F1/F2 shift. Fade it out for the
+  // closed /w/ glide and consonants. Use the same tract to normalize.
+  const oralRound = round * clamp(1 - constr * 4, 0, 1) * (1 - closeV);
+  setRes(ch.f1, F1 - 120 * oralRound, B1, sr);
+  setRes(ch.f2, F2 - 270 * oralRound, B2, sr);
   setRes(ch.f3, F3, B3, sr);
   setRes(ch.f4, 4200.0 + 35.0 * (1.0 - back), 350.0, sr);
 
@@ -661,11 +658,9 @@ function evalChainMag2(ch, freq, sr = DM02_SR) {
   return m2;
 }
 
-// ---------------------------------------------------------------------------
 // F4: Coherent Supraglottal 5.26-6.30 kHz Cloud Chain (LF + U_g^2 Noise)
 //     + 6th-Order 9.95-12.35 kHz Anterior Studio Angel Air (ZERO 7.2-8.5 kHz Canyon Leak!)
 //     + Synchronized Analytical Voiced High-Band PSD for evalDemonBodyVoicedAirPsdDb / encodeDm02
-// ---------------------------------------------------------------------------
 const BUTTER4_Q1 = 0.541196100146197;
 const BUTTER4_Q2 = 1.3065629648763766;
 const BUTTER6_Q1 = 0.5176380902050415;
@@ -769,7 +764,8 @@ function computeAirGainDb(driveDb, F1, F2, nasal, constr, withPalLift = true) {
   const palLift = withPalLift ? 5.5 * highFront : 0.0;
   const closeBackCut = -5.5 * closeBack;
   const conBoost = constr > 0.30 ? 2.5 * (constr - 0.30) : 0.0;
-  return driveDb - 32.2 + darkCut + jawSoftAir + effortCut + palLift + closeBackCut + conBoost;
+  const closeLift = withPalLift ? 2 * highFront * clamp(1 - constr * 4, 0, 1) : 0;
+  return driveDb - 32.2 + closeLift + darkCut + jawSoftAir + effortCut + palLift + closeBackCut + conBoost;
 }
 
 const _evalCh = makeTractChain(DM02_SR);
@@ -929,9 +925,7 @@ function evalDemonBodyUnvoicedPsdDb(freq, driveDb, F2, place, constr = 1.0, F3 =
   return driveDb - 26.0 + loPop + mainPeak + backCut + midValley + alvLoCut + airSheen + canyon72 + topRoll;
 }
 
-// ---------------------------------------------------------------------------
 // Binary Pack / Parse (`8 B / 10 ms = 6.4 kbps`)
-// ---------------------------------------------------------------------------
 function buildDm02Bytes(rows, sr = DM02_SR, hop = DM02_HOP) {
   const nRows = rows.length;
   const buf = Buffer.alloc(DM02_HEADER_BYTES + nRows * DM02_ROW_BYTES);
@@ -1086,15 +1080,21 @@ function buildDm02FromGestures(events, options = {}) {
     const leadHops = Math.min(nF - 1, Math.round((ev.devoicedLeadMs ?? 0) / 10));
     for (let j = 0; j < nF; j++) {
       if (isSil) {
-        rows.push({ f0: 0, driveDb: -96 });
+        // Fade the breath into the neighboring silence without moving any tick.
+        const d = events[ei + 1]?.sym === "br" ? nF - j : j + 1;
+        if (d * 10 <= (ev.breathMs ?? 0)) {
+          rows.push({ ...DM02_GESTURES.br, f0: 0, driveDb: -36 - 2 * (d * 10 / ev.breathMs) ** 2 });
+        } else rows.push({ f0: 0, driveDb: -96 });
       } else {
         const u = nF > 1 ? j / (nF - 1) : 0.5;
         const aspirated = j < leadHops;
         const f0 = isUnv || aspirated ? 0 : (evF0B !== undefined ? mix(evF0A ?? defaultF0, evF0B, u) : (evF0A ?? defaultF0));
         const driveDb = ev.driveDb ?? (isUnv ? (constrVal < 0.25 ? -56.0 : -45.0) : defaultDrive);
+        // /ss, shsh/: build up from a quiet constriction over two hops.
+        const hold = ev.fricativeHoldMs ? clamp((ev.fricativeHoldMs / 10 + 1 - j) / 2, 0, 1) : 0;
         rows.push({
           f0,
-          driveDb: aspirated ? -58 : driveDb,
+          driveDb: aspirated ? -58 : driveDb - 14 * hold,
           f1: ev.f1 ?? g.f1,
           f2: ev.f2 ?? g.f2,
           f3: ev.f3 ?? g.f3,
@@ -1113,6 +1113,50 @@ function pctArr(arr, q) {
   if (!arr.length) return 0;
   const s = arr.slice().sort((a, b) => a - b);
   return s[clamp(Math.floor((s.length - 1) * q), 0, s.length - 1)];
+}
+
+// A brief spike can fit inside a single 2.5 ms frame. Trim only the
+// part above the local treble envelope, with a 2 ms shoulder either side.
+function smoothTreble(out, sr) {
+  const hop = Math.round(sr / 1000);
+  const band = new Float32Array(out.length);
+  const hp = makeBiquad();
+  setHP2(hp, 2400, Math.SQRT1_2, sr);
+  for (let i = 0; i < out.length; i++) band[i] = stepBiquad(hp, out[i]);
+  hp.z1 = hp.z2 = 0;
+  const power = new Float64Array(Math.ceil(out.length / hop));
+  for (let i = out.length - 1; i >= 0; i--) {
+    const x = stepBiquad(hp, band[i]);
+    band[i] = x;
+    power[Math.floor(i / hop)] += x * x;
+  }
+  const gain = new Float64Array(power.length).fill(1);
+  // Compare with the local 15 ms median and the louder 20–40 ms
+  // flank. Take the larger correction once, capped at 5 dB.
+  const window = new Float64Array(15);
+  const db = power.map(x => 10 * Math.log10(x / hop + 1e-10));
+  for (let i = 7; i + 7 < power.length; i++) {
+    if (power[i] < hop * 1e-8) continue;
+    window.set(power.subarray(i - 7, i + 8));
+    let excess = 10 * Math.log10(power[i] / Math.max(hop * 1e-9, window.sort()[7])) - 5;
+    if (i >= 40 && i + 40 < power.length) {
+      let head = 0, tail = 0;
+      for (let j = 20; j < 40; j++) {
+        head += db[i - j];
+        tail += db[i + j];
+      }
+      excess = Math.max(excess, db[i] - Math.max(head, tail) / 20 - 11);
+    }
+    if (excess <= 0) continue;
+    const reduction = 1 - dbToLin(-Math.min(5, 0.8 * excess));
+    for (let k = -2; k <= 2; k++) {
+      gain[i + k] = Math.min(gain[i + k], 1 - reduction * (0.5 + 0.5 * Math.cos(Math.PI * k / 3)));
+    }
+  }
+  for (let i = 0; i < out.length; i++) {
+    const t = i / hop - 0.5, j = Math.floor(t);
+    out[i] += band[i] * (mix(gain[Math.max(0, j)], gain[Math.min(gain.length - 1, j + 1)], t - j) - 1);
+  }
 }
 
 // S9 trial: soften brief upper-band peaks while leaving sustained
@@ -1500,7 +1544,8 @@ function decodeDm02(buf, options = {}) {
           } else {
             // Manner 0 soft closure / residual exhale
             for (let i = sa; i < sb; i++) {
-              fDrive[i] = clamp(fDrive[i] - 7.5, -78.0, -52.0);
+              // Pre-fricative inhale (-38..-36) needs more headroom than a quiet exhale (-42.5).
+              fDrive[i] = rawDrive[i] > -41 ? Math.min(rawDrive[i] - 8, -43.5) : clamp(fDrive[i] - 7.5, -78, -52);
             }
           }
         }
@@ -1545,7 +1590,11 @@ function decodeDm02(buf, options = {}) {
     const shortAttack = !prevIsUnv && isStopClosure[b] && len <= 6;
     const nOn = shortAttack ? Math.max(1, len - 1)
       : Math.min(prevIsUnv || rawNas[a] > 0.30 ? 3 : 4, Math.max(1, Math.floor(len * 0.65)));
-    const onDepth = prevIsUnv ? 12.5 : rawNas[a] > 0.30 ? 13.0 : 18.0;
+    // In a short voiced island between silences (えっ、でっか) the
+    // two ramps would compress most of the vowel into one sharp peak.
+    // Keep the closure silent and distribute the energy inside the vowel.
+    const isolated = !prevIsUnv && len <= 11 && b < nRows && !fUnvoiced[b];
+    const onDepth = isolated && len <= 6 ? 7 : prevIsUnv ? 12.5 : rawNas[a] > 0.30 ? 13.0 : 18.0;
 
     // Local offset hardness detector (strictly 0 on already-faded WTW where late drop >= 2.2 dB!)
     const nextIsSil = b < nRows && !fVoiced[b] && !fUnvoiced[b];
@@ -1558,8 +1607,9 @@ function decodeDm02(buf, options = {}) {
       clamp((rawDrive[b - 1] + 52.0) / 12.0, 0.0, 1.0) *
       clamp((2.2 - peakLateDrop) / 1.8, 0.0, 1.0);
     const isQuietOpenEnd = nextIsSil && !nextIsStopClo && rawDrive[b - 1] <= -35.5 && rawDrive[b - 1] >= -40.5;
-    const nOff = isQuietOpenEnd && len >= 8 ? 7 : 4;
-    const offDepth = isQuietOpenEnd && len >= 8 ? 12.5 : 9.0;
+    const slowEnd = !isolated && isQuietOpenEnd && len >= 8;
+    const nOff = slowEnd ? 7 : 4;
+    const offDepth = isolated ? (len <= 6 ? 1 : 4) : slowEnd ? 12.5 : 9.0;
     if (wOn > 0.25 || wOff > 0.25) {
       for (let i = a; i < b; i++) spanIsSynth[i] = 1;
     }
@@ -1601,7 +1651,7 @@ function decodeDm02(buf, options = {}) {
 
       // 3) Place-tracking oral stop/tap release burst & alveolar nasal release transient (F11)
       if (i > a && rawNas[i - 1] < 0.25 && conArr[i - 1] > 0.18 && conArr[i] < conArr[i - 1] - 0.08) {
-        releaseBurst[i] = clamp((conArr[i - 1] - conArr[i]) * 2.2, 0.0, 1.0);
+        releaseBurst[i] = (isolated ? 0.5 : 1) * clamp((conArr[i - 1] - conArr[i]) * 2.2, 0.0, 1.0);
         releasePlace[i] = rawPlc[i - 1];
       } else if (i > a && rawNas[i - 1] > 0.30 && rawNas[i] < 0.15 && rawPlc[i - 1] > 0.50) {
         releaseBurst[i] = 0.55;
@@ -2179,9 +2229,9 @@ function decodeDm02(buf, options = {}) {
         aspHpY1 = aspHpY;
         aspLpY1 += aAspLp * (aspHpY - aspLpY1);
         const aspRatio = (0.226 + 0.012 * jawInst + 0.145 * softInst + 0.015 * conInst) * clamp(1.0 - 0.78 * nasInst, 0.16, 1.0) * clamp(1.0 - 1.35 * relax, 0.0, 1.0);
-        // S10 trial: slightly less noise through the resonant tract.
+        // S11 trial: slightly less noise through the resonant tract.
         // Increasing it here also increased the pharyngeal comb.
-        const nAsp = 0.90 * aspLpY1 * invAspRms * aspRatio * perScale * eg;
+        const nAsp = 0.85 * aspLpY1 * invAspRms * aspRatio * perScale * eg;
 
         // Low-band glottal airflow breath (< 900 Hz, pre-cascade -> G10 HIR 0-1k in [25.5, 30.0] dB)
         loAspY1 = loAspG * (gauss() * (0.45 + 0.95 * ug)) + loAspA * loAspY1;
@@ -2212,7 +2262,7 @@ function decodeDm02(buf, options = {}) {
         // S5: normalized periodic partials plus flow-modulated noise.
         const cloudExc =
           (-0.52 * eLF * (1.0 + shimCur) * perScale * invCloudPer +
-            0.55 * gauss() * cloudMod * slowMod * invCloudNoiRms) *
+            0.6 * gauss() * cloudMod * slowMod * invCloudNoiRms) *
           cloudGain;
         const cloudOut = stepAirChain(cloudCh, cloudExc);
 
@@ -2398,9 +2448,9 @@ function decodeDm02(buf, options = {}) {
         const trimSibRight = isAntSib && i + 1 < nRows && fVoiced[i + 1] === 1;
         for (let s = 0; s < DM02_WIN; s++) {
           let w = UNVOICED_WINDOW[s];
-          // The release is short, so its overlap with aspiration is not
-          // a sine pair. Keep the original Hann fade-in on that half only.
-          if (lastBurst === i - 1 && s < hop) w *= w;
+          // Fade the first half with zero slope when there is no full
+          // preceding window. Keep the sine pairs inside the fricative.
+          if (s < hop && (lastBurst === i - 1 || !fUnvoiced[i - 1])) w *= w;
           if (trimSibLeft && s < hop) {
             const uL = (hop - s) / 144.0;
             w *= uL >= 1.0 ? 0.0 : 0.5 + 0.5 * Math.cos(Math.PI * uL);
@@ -2421,6 +2471,7 @@ function decodeDm02(buf, options = {}) {
   //              Airtight Voiceless Stop Occlusion + 20 Hz DC Blocker -> C^1 Soft Clipper
   // -------------------------------------------------------------------------
   softenTransients(out, sr);
+  smoothTreble(out, sr);
   const floorGauss = () => {
     const u1 = Math.max(1e-9, floorRng());
     const u2 = floorRng();
@@ -2701,9 +2752,11 @@ function resolveDemonDm02(text, options = {}) {
             // S9 keeps all 50 ms weakly voiced before っ. Between
             // voiceless consonants keep just the last 30 ms (S10 trial).
             // Final す in です/ます stays fully devoiced, even at a comma.
+            // Ease the drop into the next stop after an affricate.
+            const loss = syms[0] === "ch" || syms[0] === "ts" ? 12.5 : 11;
             const cue = m.preGem ? { f0: p0, f0End: p1, driveDb: vDrv - 12 }
               : isClLast ? { voiced: false, driveDb: -58 }
-              : { f0: p0, f0End: p1, driveDb: vDrv - 11, devoicedLeadMs: scaleMs(20) };
+              : { f0: p0, f0End: p1, driveDb: vDrv - loss, devoicedLeadMs: scaleMs(20) };
             events.push({ ms: scaleMs(50), sym, ...cue });
             continue;
           }
@@ -2713,6 +2766,7 @@ function resolveDemonDm02(text, options = {}) {
           // Preserve extra written holds. Reuse the normal 150−85 ms extension.
           const extraMs = s === syms.length-1 ? Math.max(0, m.long-1) * (150-85) : 0;
           const ev = { ms: scaleMs(durMs + extraMs), sym };
+          if (isGemFric && (sym === "s" || sym === "sh")) ev.fricativeHoldMs = scaleMs(80);
           if (!flat) {
             if (isV || !VOICELESS.has(sym)) {
               const split = syms.length > 1 && !firstUnv ? (s === 0 ? [p0, p0 + (p1 - p0) * 0.25] : [p0 + (p1 - p0) * 0.25, p1]) : [p0, p1];
@@ -2732,8 +2786,15 @@ function resolveDemonDm02(text, options = {}) {
       events.push({ms:scaleMs(50),sym:"sil"});
     }
     if (ci + 1 < clauses.length && cl.pauseAfter) {
-      if (cl.pauseAfter === "comma") events.push({ ms: scaleMs(60), sym: "sil" }, { ms: scaleMs(70), sym: "br", driveDb: -42.5 }, { ms: scaleMs(60), sym: "sil" });
-      else events.push({ ms: scaleMs(90), sym: "sil" }, { ms: scaleMs(70), sym: "br", driveDb: -42.5 }, { ms: scaleMs(100), sym: "sil" });
+      if (cl.pauseAfter === "comma") {
+        const next = clauses[ci + 1].items.find(x => x.type !== "bound");
+        const inhale = FRICATIVES.has(next?.syms?.[0]);
+        events.push(
+          { ms: scaleMs(60), sym: "sil", breathMs: inhale ? scaleMs(20) : 0 },
+          { ms: scaleMs(70), sym: "br", driveDb: inhale ? -36 : -42.5 },
+          { ms: scaleMs(60), sym: "sil", breathMs: inhale ? scaleMs(40) : 0 }
+        );
+      } else events.push({ ms: scaleMs(90), sym: "sil" }, { ms: scaleMs(70), sym: "br", driveDb: -42.5 }, { ms: scaleMs(100), sym: "sil" });
     }
   }
   scoreEvents=events;
@@ -2781,7 +2842,7 @@ for (const m of marks) {
 }
 if(starts.some((t,i)=>i && t<=starts[i-1])) throw Error("invalid mora clock");
 if(process.argv[2]==="trace"){
-  console.log(JSON.stringify({source:"poidowl/TTS-LABO@8519dac",stationPatch:"S10",seed:20260419,hopMs:10,
+  console.log(JSON.stringify({source:"poidowl/TTS-LABO@8519dac",stationPatch:"S11",seed:20260419,hopMs:10,
     starts,marks,ticks,events:scoreEvents,wire:parseDm02Bytes(dm02).rows,
     limits:"Before decoder smoothing. Unattributed tuning constants have unknown provenance."}));
 }else{

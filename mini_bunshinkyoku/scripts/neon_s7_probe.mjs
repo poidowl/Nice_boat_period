@@ -1,5 +1,6 @@
 // Offline comparison. Supply trusted local checkouts and a previous decoder.
 // node scripts/neon_s7_probe.mjs CORE_DIR PREVIOUS.cjs LINES.json
+// Use --attacks in place of LINES.json for the S11 transient sweep.
 // Tested with TTS-LABO core@23c63aff and Helium@0b1a58bc
 // concepts/helium/results/core_gate_v23.json (14 rows), or scripts/testdata/neon_core_20.json.
 // Core simulates 24 kHz with its own FIR. No live mix or Apple ASR here.
@@ -13,7 +14,16 @@ const [core, before, corpus] = process.argv.slice(2);
 assert(core && before && corpus, "Expected CORE_DIR PREVIOUS.cjs LINES.json");
 const { evaluateFullEarGate, evaluateBroadcastAirGate } =
   await import(pathToFileURL(resolve(core, "src/unified_gate.mjs")));
-const data = JSON.parse(readFileSync(corpus, "utf8"));
+function attackLines() {
+  const fixture = name => JSON.parse(readFileSync(new URL(`./testdata/${name}.json`, import.meta.url), "utf8"));
+  const kana = "あいうえおかきくけこさしすせそたちつてとなにぬねのはひふへほまみむめもやゆよらりるれろわがぎぐげござじずぜぞだでどばびぶべぼぱぴぷぺぽ";
+  return [
+    ...fixture("neon_core_20"), ...fixture("neon_attack_lines"),
+    ...["った。", "っか。", "っぱ。", "。"].flatMap(end => Array.from(kana, c => c + end)),
+  ];
+}
+
+const data = corpus === "--attacks" ? attackLines() : JSON.parse(readFileSync(corpus, "utf8"));
 const lines = Array.isArray(data) ? data : data.rows.map(r => r.line);
 assert(lines.length && lines.every(s => typeof s === "string" && s.trim()), "Empty input");
 const previous = readFileSync(before, "utf8");
@@ -96,46 +106,80 @@ function measure(gate) {
   };
 }
 
-const rows = [];
-for (const text of lines) {
-  const a = render(previous, text), b = render(current, text);
-  const shorterClosures = checkClock(a, b, text);
-  const results = {};
-  for (const [label, { pcm }] of [["before", a], ["after", b]]) {
-    results[label] = {
-      wide: measure(evaluateFullEarGate(pcm, 48000, text)),
-      core24: measure(evaluateBroadcastAirGate(pcm, 48000, text)),
-    };
+// A peak can straddle a 5 ms frame. Test all five integer-ms alignments
+// at both rates, counting each input only once. Keep Core unmodified.
+if (corpus === "--attacks") {
+  const { evaluateMimi01 } = await import(pathToFileURL(resolve(core, "src/mimi_audit.mjs")));
+  const { decimate48kTo24kAir } = await import(pathToFileURL(resolve(core, "src/core_blindspots.mjs")));
+  const failures = { before: 0, after: 0 };
+  for (const text of lines) {
+    const a = render(previous, text), b = render(current, text);
+    assert.deepEqual(a.starts, b.starts, text);
+    assert.equal(a.pcm.length, b.pcm.length, text);
+    for (const [label, { pcm }] of [["before", a], ["after", b]]) {
+      const air = decimate48kTo24kAir(pcm, 48000).samples24k;
+      let worst;
+      for (const [samples, sr] of [[pcm, 48000], [air, 24000]]) {
+        for (let ms = 0; ms < 5; ms++) {
+          const peak = evaluateMimi01(samples.subarray(ms * sr / 1000), sr).rules.SOLO.events[0];
+          if (peak && (!worst || peak.violationDb > worst.violationDb))
+            worst = { sr, offsetMs: ms, peakMs: ms + peak.peakMs, violationDb: peak.violationDb };
+        }
+      }
+      if (worst) {
+        failures[label]++;
+        console.log(JSON.stringify({ label, text, ...worst }));
+      }
+    }
   }
-  rows.push(results);
-  console.log(JSON.stringify({ text, shorterClosures, ...results }));
+  console.log(JSON.stringify({ lines: lines.length, failures }));
+  process.exitCode = failures.after ? 1 : 0;
+} else {
+  compareGates();
 }
 
-for (const label of ["before", "after"]) {
-  for (const rate of ["wide", "core24"]) {
-    const batch = rows.map(r => r[label][rate]);
-    const count = id => batch.filter(r => r.failed.includes(id)).length;
-    // A count deficit proves at least that many misses. Counts alone
-    // cannot locate substitutions or catch a loss offset by an insertion.
-    const qs = tokens => tokens.filter(t => t === "Q").length;
-    const mean = key => batch.reduce((s, r) => s + r[key], 0) / batch.length;
-    console.log(JSON.stringify({
-      label, rate, lines: batch.length, mimiFailures: count("MIMI_01"),
-      yodelFailures: rate === "core24" ? count("MANIFOLD_YODEL_CHIM") : undefined,
-      survivalFailures: rate === "core24" ? count("ONAIR_24K_SURVIVAL") : undefined,
-      apparitionFailures: rate === "core24" ? count("SPECTRAL_APPARITION") : undefined,
-      cinderellaFailures: count("CINDERELLA_GLASSBOX"), caressFailures: count("AIR_CARESS_1D"),
-      blindPasses: batch.length - count("BLIND_PHONEME_ASR"),
-      meanMedianD: batch.every(r => Number.isFinite(r.medianD)) ? mean("medianD") : null,
-      meanF2MinusMudDb: mean("f2MinusMudDb"),
-      f80Failures: batch.filter(r => r.yata.some(id => id.startsWith("F80_"))).length,
-      f88Failures: batch.filter(r => r.yata.some(id => id.startsWith("F88_"))).length,
-      excessQMin: batch.reduce((n, r) => n + Math.max(0, qs(r.decoded) - qs(r.expected)), 0),
-      spuriousQOnPlainLines: batch.filter(r => !r.expected.includes("Q"))
-        .reduce((n, r) => n + qs(r.decoded), 0),
-      missingQMin: batch.reduce((n, r) => n + Math.max(0, qs(r.expected) - qs(r.decoded)), 0),
-      vowelFailures: count("VOWEL_SOBRIETY"), meanPassed: mean("passed"),
-      total: batch[0].total, blindPct: mean("blindPct"), caressPct: mean("caressPct"),
-    }));
+function compareGates() {
+  const rows = [];
+  for (const text of lines) {
+    const a = render(previous, text), b = render(current, text);
+    const shorterClosures = checkClock(a, b, text);
+    const results = {};
+    for (const [label, { pcm }] of [["before", a], ["after", b]]) {
+      results[label] = {
+        wide: measure(evaluateFullEarGate(pcm, 48000, text)),
+        core24: measure(evaluateBroadcastAirGate(pcm, 48000, text)),
+      };
+    }
+    rows.push(results);
+    console.log(JSON.stringify({ text, shorterClosures, ...results }));
+  }
+
+  for (const label of ["before", "after"]) {
+    for (const rate of ["wide", "core24"]) {
+      const batch = rows.map(r => r[label][rate]);
+      const count = id => batch.filter(r => r.failed.includes(id)).length;
+      // A count deficit proves at least that many misses. Counts alone
+      // cannot locate substitutions or catch a loss offset by an insertion.
+      const qs = tokens => tokens.filter(t => t === "Q").length;
+      const mean = key => batch.reduce((s, r) => s + r[key], 0) / batch.length;
+      console.log(JSON.stringify({
+        label, rate, lines: batch.length, mimiFailures: count("MIMI_01"),
+        yodelFailures: rate === "core24" ? count("MANIFOLD_YODEL_CHIM") : undefined,
+        survivalFailures: rate === "core24" ? count("ONAIR_24K_SURVIVAL") : undefined,
+        apparitionFailures: rate === "core24" ? count("SPECTRAL_APPARITION") : undefined,
+        cinderellaFailures: count("CINDERELLA_GLASSBOX"), caressFailures: count("AIR_CARESS_1D"),
+        blindPasses: batch.length - count("BLIND_PHONEME_ASR"),
+        meanMedianD: batch.every(r => Number.isFinite(r.medianD)) ? mean("medianD") : null,
+        meanF2MinusMudDb: mean("f2MinusMudDb"),
+        f80Failures: batch.filter(r => r.yata.some(id => id.startsWith("F80_"))).length,
+        f88Failures: batch.filter(r => r.yata.some(id => id.startsWith("F88_"))).length,
+        excessQMin: batch.reduce((n, r) => n + Math.max(0, qs(r.decoded) - qs(r.expected)), 0),
+        spuriousQOnPlainLines: batch.filter(r => !r.expected.includes("Q"))
+          .reduce((n, r) => n + qs(r.decoded), 0),
+        missingQMin: batch.reduce((n, r) => n + Math.max(0, qs(r.expected) - qs(r.decoded)), 0),
+        vowelFailures: count("VOWEL_SOBRIETY"), meanPassed: mean("passed"),
+        total: batch[0].total, blindPct: mean("blindPct"), caressPct: mean("caressPct"),
+      }));
+    }
   }
 }

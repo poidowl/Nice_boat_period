@@ -97,9 +97,83 @@ test("only /tt/ shifts the treble from the burst into aspiration", () => {
   }
 });
 
-test("the S10 trace and packet preserve the shared long-vowel clock", () => {
+test("えっ before a comma has a sustained nucleus and a quiet gap", () => {
+  const pcm = render("えっ、ほんまに。", [60, 120, 360, 530, 580, 720]);
+  const centre = power(pcm, 75, 100, true);
+  // The onset and offset ramps used to leave a narrow peak near 85 ms.
+  assert(centre < 2 * power(pcm, 100, 115, true));
+  assert(power(pcm, 75, 100) > 100 * power(pcm, 155, 180));
+});
+
+test("お and こ concentrate more energy below 1.1 kHz than あ", () => {
+  // Hann-windowed power in two bands of a steady 100 ms vowel.
+  function ratio(line, starts, fromMs) {
+    const pcm = render(line, starts);
+    const n = 4800;
+    const window = Float64Array.from(pcm.subarray(fromMs * 48, fromMs * 48 + n),
+      (x, i) => x * (1 - Math.cos(2 * Math.PI * i / (n - 1))));
+    function band(lo, hi) {
+      let sum = 0;
+      for (let f = lo; f < hi; f += 10) {
+        const w = 2 * Math.PI * f / 48000;
+        let re = 0, im = 0;
+        for (let i = 0; i < n; i++) {
+          re += window[i] * Math.cos(w * i);
+          im += window[i] * Math.sin(w * i);
+        }
+        sum += re * re + im * im;
+      }
+      return sum;
+    }
+    return band(800, 1100) / band(1100, 1500);
+  }
+  const open = ratio("あー。", [60, 130], 90);
+  assert(ratio("おー。", [60, 130], 90) > 2 * open);
+  assert(ratio("こー。", [60, 190], 150) > 2 * open);
+});
+
+test("まっさ and まっしろ build up friction inside the same 21 hops", () => {
+  for (const [line, sym] of [["まっさ", "s"], ["まっしろ", "sh"], ["まさ", "s"], ["ましろ", "sh"]]) {
+    const { starts, ticks, events, wire } = JSON.parse(run(line, "trace"));
+    const k = events.findIndex(e => e.sym === sym);
+    const rows = wire.slice(ticks[k], ticks[k + 1]);
+    assert(rows.every(r => r.f0 === 0 && r.driveDb > -60));
+    const full = rows.at(-1).driveDb;
+    if (!line.includes("っ")) {
+      assert(rows.every(r => r.driveDb === full));
+      continue;
+    }
+    assert.deepEqual(starts.slice(0, 3), [6, 17, 27]);
+    assert.equal(rows.length, 21);
+    assert(rows.slice(0, 8).every(r => r.driveDb < full - 13));
+    assert(rows[8].driveDb > full - 8 && rows[8].driveDb < full - 6);
+    assert(rows.slice(9).every(r => r.driveDb === full));
+    const pcm = render(line, starts.map(t => t * 10));
+    assert(power(pcm, 270, 350, true) > 4 * power(pcm, 190, 240, true));
+  }
+});
+
+test("a comma eases into a fricative without borrowing time from either clause", () => {
+  for (const next of ["すきな", "しろい", "ほほ", "あさ"]) {
+    const { events, ticks, wire, starts } = JSON.parse(run("あした、" + next, "trace"));
+    const k = events.findIndex(e => e.sym === "br");
+    assert.deepEqual(ticks.slice(k - 1, k + 3), [52, 58, 65, 71]);
+    assert.equal(starts[3], 71);
+    const pause = wire.slice(52, 71);
+    assert(pause.every(r => r.f0 === 0));
+    const audible = pause.flatMap((r, i) => r.driveDb > -80 ? [i] : []);
+    const [start, count] = next === "あさ" ? [6, 7] : [4, 13];
+    assert.deepEqual(audible, Array.from({ length: count }, (_, i) => start + i));
+    if (next !== "あさ") {
+      assert(pause[4].driveDb < pause[6].driveDb && pause[16].driveDb < pause[12].driveDb);
+      assert(pause[6].driveDb > -37 && pause[6].driveDb < -35);
+    }
+  }
+});
+
+test("the S11 trace and packet preserve the shared long-vowel clock", () => {
   const trace = JSON.parse(run("えっえー", "trace"));
-  assert.equal(trace.stationPatch, "S10");
+  assert.equal(trace.stationPatch, "S11");
   assert.deepEqual(trace.starts, [6, 12, 17, 22]);
   const pcm = render("えっえー", trace.starts.map(t => t * trace.hopMs));
   assert.equal(pcm.length, trace.wire.length * 480);
