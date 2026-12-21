@@ -404,7 +404,7 @@ build_release_on_remote() {
   rm -f "$tmp_bin"
 
   if ! ssh -o BatchMode=yes -o ConnectTimeout=5 "$remote" \
-    "set -euo pipefail; export PATH=\"\$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin\"; export MACOSX_DEPLOYMENT_TARGET='$dep_target'; cd $remote_repo; git fetch --quiet origin '+refs/heads/$branch:refs/remotes/origin/$branch'; git checkout --quiet --detach '$head_sha'; cd mini_bunshinkyoku; cargo test --quiet --lib 'summit::neon::' -- --test-threads=1; cargo build --release --quiet; rm -f Cargo.lock"; then
+    "set -euo pipefail; export PATH=\"\$HOME/.cargo/bin:\$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin\"; export MACOSX_DEPLOYMENT_TARGET='$dep_target'; cd $remote_repo; git fetch --quiet origin '+refs/heads/$branch:refs/remotes/origin/$branch'; git checkout --quiet --detach '$head_sha'; cd mini_bunshinkyoku; cargo test --quiet --lib 'summit::neon::' -- --test-threads=1; cargo build --release --quiet; rm -f Cargo.lock"; then
     echo "[auto_sync] remote build on $remote failed; falling back to local build" >&2
     return 1
   fi
@@ -455,7 +455,7 @@ log_remote_cargo_tests() {
   log="$(mktemp "${TMPDIR:-/tmp}/auto_sync_remote_test.XXXXXX")" || return 1
   local rc=0
   if ssh -o BatchMode=yes -o ConnectTimeout=5 "$remote" \
-    "set -euo pipefail; export PATH=\"\$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin\"; export MACOSX_DEPLOYMENT_TARGET='$dep_target'; cd $remote_repo/mini_bunshinkyoku; cargo test --release --quiet; rm -f Cargo.lock" >"$log" 2>&1; then
+    "set -euo pipefail; export PATH=\"\$HOME/.cargo/bin:\$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin\"; export MACOSX_DEPLOYMENT_TARGET='$dep_target'; cd $remote_repo/mini_bunshinkyoku; cargo test --release --quiet; rm -f Cargo.lock" >"$log" 2>&1; then
     rc=0
   else
     rc=$?
