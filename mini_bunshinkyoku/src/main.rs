@@ -2209,6 +2209,15 @@ fn place_lang_fx(
                 GONG_TAIL_MS,
             )
         }
+        mini_bunshinkyoku::panda::LangMotif::America => {
+            mini_bunshinkyoku::audio::mix_liberty_bell_samples(
+                samples,
+                sr,
+                at_ms,
+                GONG_LEVEL,
+                GONG_TAIL_MS,
+            )
+        }
     };
     if touched == 0 {
         return None;
@@ -2301,7 +2310,10 @@ fn synth_utterance(
         && !spoke_night_english
         && is_manzai
         && !opts.talk_mc
-        && zh_leak.is_none()
+        && matches!(
+            zh_leak,
+            None | Some((_, mini_bunshinkyoku::panda::LangMotif::America))
+        )
         && matches!(state, AirState::Live | AirState::Beep)
     {
         mini_bunshinkyoku::kanji_kana::validate_manzai_reading(
@@ -2388,8 +2400,9 @@ fn synth_utterance(
     // Chinese/Hangul line (Live or BEEP, no fact note, no English): the phrase with the leaked character and what
     // follows stay up, one character at a time, until the line is spoken.
     let hold = match zh_leak {
-        Some((frac, _))
-            if matches!(state, AirState::Live | AirState::Beep)
+        Some((frac, motif))
+            if motif != mini_bunshinkyoku::panda::LangMotif::America
+                && matches!(state, AirState::Live | AirState::Beep)
                 && english_line.is_empty() =>
         {
             flash::plan_zh_hold(display, &chunks, frac, &timed.mora_starts_ms, total_ms)
@@ -4185,6 +4198,20 @@ mod tests {
         assert_eq!(s_ko, 24_000);
         assert!(pcm_ko[..s_ko].iter().all(|&v| v == 0));
         assert!(pcm_ko[s_ko..s_ko + 2_400].iter().any(|&v| v != 0));
+        // Prose English leak places the Liberty Bell + Brass Fanfare cue at the exact mora onset
+        let mut pcm_en = vec![0i16; 48_000];
+        let s_en = place_lang_fx(
+            &mut pcm_en,
+            sr,
+            &moras,
+            2_000,
+            0.5,
+            mini_bunshinkyoku::panda::LangMotif::America,
+        )
+        .unwrap();
+        assert_eq!(s_en, 24_000);
+        assert!(pcm_en[..s_en].iter().all(|&v| v == 0));
+        assert!(pcm_en[s_en..s_en + 2_400].iter().any(|&v| v != 0));
     }
 
     #[test]

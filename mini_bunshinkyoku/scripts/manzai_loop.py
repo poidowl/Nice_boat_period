@@ -827,7 +827,7 @@ class Spool:
                 obj[kk] = max(-220, min(1200, int(v)))
             elif kk in ("zh_start", "zh_end") and isinstance(v, (int, float)) and not isinstance(v, bool):
                 obj[kk] = round(min(1.0, max(0.0, float(v))), 4)
-            elif kk == "leak_lang" and isinstance(v, str) and v in ("zh", "ko"):
+            elif kk == "leak_lang" and isinstance(v, str) and v in ("zh", "ko", "en"):
                 obj[kk] = v
             elif kk == "aizuchi" and isinstance(v, str) and v in mm.SAFE_AIZUCHI_WHITELIST:
                 obj[kk] = v
@@ -1784,16 +1784,16 @@ class Show:
         if en_line:
             extra["en"] = en_line
         if kind == "llm" and text and not sleep_now:
-            span = guard.zh_span(text)
-            if span:
+            leak = guard.any_leak_span(text)
+            if leak:
+                s0, s1, ll = leak
                 n = len(text)
-                extra["zh_start"] = span[0] / n
-                extra["zh_end"] = span[1] / n
-                ll = guard.leak_lang(text)
-                if ll:
-                    extra["leak_lang"] = ll
+                extra["zh_start"] = s0 / n
+                extra["zh_end"] = s1 / n
+                extra["leak_lang"] = ll
+                z_sp = guard.zh_span(text)
                 self.log("lang_mix", machine="司会", latin=guard.latin_words(text),
-                         zh=text[span[0]:span[1]], leak_lang=ll, text=text,
+                         zh=text[z_sp[0]:z_sp[1]] if z_sp else "", leak_lang=ll, text=text,
                          zh_start=extra["zh_start"], zh_end=extra["zh_end"])
         seq = self.spool.write(self.round, MC_SPEAKER, text, kind, "テンプレ台本", topic, "mc", extra or None)
         self.seq_meta[seq] = (time.monotonic(), self.round)
@@ -2374,28 +2374,33 @@ class Show:
             return False
         return not getattr(self.a, "no_lang_mix", False) and not (self.work / "manzai_langmix.off").exists()
 
-    def note_lang(self, machine: str, text: str) -> dict:
+    def note_lang(self, machine: str, text: str, src_en: str = "") -> dict:
         """流す行1本ぶん、書いた台（Mac / PC）の英字・中国語・ハングル・全行を数えて保存する。混入位置と種別も返す。"""
         latin = guard.latin_words(text)
-        span = guard.zh_span(text)
-        ll = guard.leak_lang(text) if span else ""
+        z_span = guard.zh_span(text)
+        leak = guard.any_leak_span(text, src_en=src_en)
         st = self.lang_stats.setdefault("machines", {}).setdefault(machine or "?", {"lines": 0, "latin": 0, "zh": 0})
         st["lines"] = st.get("lines", 0) + 1
         if latin:
             st["latin"] = st.get("latin", 0) + 1
-        if span:
-            if ll == "ko":
+        if z_span:
+            z_flags = guard.zh_flags(text)
+            z_idx = [i for i, f in enumerate(z_flags) if f]
+            ko_n = sum(1 for i in z_idx if guard.is_ko_char(text[i]))
+            if ko_n > 0 and (guard.is_ko_char(text[z_idx[0]]) or ko_n >= len(z_idx) - ko_n):
                 st["ko"] = st.get("ko", 0) + 1
             else:
                 st["zh"] = st.get("zh", 0) + 1
         self.lang_stats["updated_ms"] = now_ms()
         save_lang_stats(self.lang_stats_path, self.lang_stats)
         out: dict = {}
-        if span and text:
+        if leak and text:
+            s0, s1, ll = leak
             n = len(text)
-            out = {"zh_start": span[0] / n, "zh_end": span[1] / n, "leak_lang": ll or "zh"}
-        if latin or span:
-            self.log("lang_mix", machine=machine, latin=latin, zh=text[span[0]:span[1]] if span else "",
+            out = {"zh_start": s0 / n, "zh_end": s1 / n, "leak_lang": ll}
+        if latin or z_span or leak:
+            self.log("lang_mix", machine=machine, latin=latin,
+                     zh=text[z_span[0]:z_span[1]] if z_span else "",
                      text=text, **out)
         return out
 
@@ -3205,7 +3210,7 @@ class Show:
                 self.voice.observe_line(k, rec[-1])
             vo = self.voice.fields(k)
         spool_extra = dict(vo)
-        mix = self.note_lang(brain.label, r["text"])
+        mix = self.note_lang(brain.label, r["text"], src_en=str(r.get("en") or ""))
         if mix and self.lang_mix_on():
             spool_extra.update(mix)  # M1 が銅鑼とパンダを出す位置（字幕の何割目か）
         if (self.en_on() or self.night_english_on()) and r.get("en"):
@@ -3589,7 +3594,7 @@ class Show:
             ja = (ja or "").strip()
             if not ja:
                 return
-            mix = self.note_lang("PC", ja) if self.lang_mix_on() else {}
+            mix = self.note_lang("PC", ja, src_en=pc_note) if self.lang_mix_on() else {}
             rb = self.brains["robo"]
             ex = {"en": pc_note, "machine": "PC", "model": rb.cb_model, "spec": rb.cb_spec}
             if mix.get("zh_start") is not None and mix.get("zh_end") is not None:

@@ -141,9 +141,9 @@ pub struct Utterance {
     /// On-air script identity (shelf:<id>, llm:<batch>, or empty). A change advances
     /// Rust ぬくみ's outfit when the clip starts playing.
     pub script_id: String,
-    /// Sample index at which the language-leak motif appears (Chinese panda / Korean tiger); None = none.
+    /// Sample index at which the language-leak motif appears (Chinese panda / Korean tiger / American Statue of Liberty); None = none.
     pub fx_panda_sample: Option<usize>,
-    /// Which motif pops up at `fx_panda_sample` (`LangMotif::China` or `LangMotif::Korea`).
+    /// Which motif pops up at `fx_panda_sample` (`LangMotif::China`, `Korea`, or `America`).
     pub fx_panda_motif: crate::panda::LangMotif,
     /// Comedic turn-taking entry offset in ms (`< 0` = kuigimi acoustic overlap onto previous
     /// partner's decay tail; `> 0` = deliberate deadpan `ma` pre-delay; `0` = standard).

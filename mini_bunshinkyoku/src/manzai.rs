@@ -366,6 +366,7 @@ pub fn parse_line(body: &str) -> Option<ManzaiLine> {
             {
                 Some("ko") => "ko".to_string(),
                 Some("zh") => "zh".to_string(),
+                Some("en") => "en".to_string(),
                 _ => {
                     let disp = json_str(body, "text").unwrap_or_default();
                     let disp = disp.split_once('｜').map(|(d, _)| d).unwrap_or(&disp);
@@ -1290,6 +1291,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(zh.leak_lang, "zh");
+
+        // Prose English word leak ("stew") carries leak_lang="en" for Statue of Liberty
+        let en = parse_line(
+            r#"{"seq":4,"speaker":"Mac","text":"ワシのstewやん｜わしのえすてぃーいーだぶりゅーやん","kind":"llm","zh_start":0.33,"leak_lang":"en"}"#,
+        )
+        .unwrap();
+        assert_eq!(en.zh_start, Some(0.33));
+        assert_eq!(en.leak_lang, "en");
     }
 
     fn make_test_wav(sr: u32, samples: &[i16]) -> Vec<u8> {

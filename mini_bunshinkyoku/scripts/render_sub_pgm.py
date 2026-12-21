@@ -15,14 +15,18 @@ except Exception:  # noqa: BLE001 -- 見つからなくても字幕は出す（�
     _guard = None
 
 # 中国語の字: 赤字に金縁。韓国語（ハングル）の字: 太極カラーの青字に紅縁。
+# 一般英単語漏れ（stew 等）の字: 自由の女神の緑青ミントにロイヤルブルー縁。
 # キー合成（明るさ＝透明度）でも鮮やかに出るよう最大チャンネルを 255 にしてある。
 ZH_FILL = (255, 48, 48)
 ZH_EDGE = (255, 205, 64)
 KO_FILL = (56, 152, 255)
 KO_EDGE = (255, 68, 96)
+EN_FILL = (104, 255, 198)
+EN_EDGE = (36, 104, 255)
 ZH_STROKE = 2
 ZH_MARK_ON, ZH_MARK_OFF = "\ue000", "\ue001"  # JXA（Mac の代替描画）に中国語（赤＋金縁）を渡す印
 KO_MARK_ON, KO_MARK_OFF = "\ue002", "\ue003"  # JXA（Mac の代替描画）にハングル（青＋紅縁）を渡す印
+EN_MARK_ON, EN_MARK_OFF = "\ue004", "\ue005"  # JXA（Mac の代替描画）に英単語漏れ（緑青ミント＋青縁）を渡す印
 
 CARD_W = 386
 PAD = 12
@@ -101,15 +105,19 @@ def zh_flags(s: str) -> list:
 
 
 def leak_tags(s: str) -> list:
-    """文字ごとに `''`（通常）、`'zh'`（中国語: 赤＋金縁）、`'ko'`（ハングル: 青＋紅縁）を返す。"""
+    """文字ごとに `''`（通常）、`'zh'`（中国語: 赤＋金縁）、`'ko'`（ハングル: 青＋紅縁）、`'en'`（英単語漏れ: 緑青＋青縁）を返す。"""
     zf = zh_flags(s)
-    if _guard is None or not any(zf):
+    if _guard is None:
         return ["zh" if f else "" for f in zf]
     try:
-        kf = _guard.ko_flags(s)
+        kf = _guard.ko_flags(s) if any(zf) else [False] * len(s)
     except Exception:  # noqa: BLE001
         kf = [False] * len(s)
-    return ["ko" if k else ("zh" if z else "") for z, k in zip(zf, kf)]
+    try:
+        ef = _guard.en_flags(s)
+    except Exception:  # noqa: BLE001
+        ef = [False] * len(s)
+    return ["ko" if k else ("zh" if z else ("en" if e else "")) for z, k, e in zip(zf, kf, ef)]
 
 
 def zh_runs(s: str) -> list:
@@ -137,13 +145,15 @@ def leak_runs(s: str) -> list:
 
 
 def mark_zh(s: str) -> str:
-    """中国語の区間を ZH_MARK_ON/OFF、ハングルの区間を KO_MARK_ON/OFF で囲む（JXA 用）。"""
+    """中国語の区間を ZH_MARK_ON/OFF、ハングルの区間を KO_MARK_ON/OFF、英単語漏れの区間を EN_MARK_ON/OFF で囲む（JXA 用）。"""
     parts = []
     for t, tag in leak_runs(s):
         if tag == "ko":
             parts.append(f"{KO_MARK_ON}{t}{KO_MARK_OFF}")
         elif tag == "zh":
             parts.append(f"{ZH_MARK_ON}{t}{ZH_MARK_OFF}")
+        elif tag == "en":
+            parts.append(f"{EN_MARK_ON}{t}{EN_MARK_OFF}")
         else:
             parts.append(t)
     return "".join(parts)
@@ -161,6 +171,12 @@ def _break_point(buf: str, max_chars: int) -> int:
     sp = buf.rfind(" ")
     if sp >= max_chars // 2:
         return sp + 1
+    if buf and buf[-1].isascii() and buf[-1].isalpha():
+        i = len(buf)
+        while i > 0 and buf[i - 1].isascii() and buf[i - 1].isalpha():
+            i -= 1
+        if i >= max_chars // 2:
+            return i
     return len(buf)
 
 
@@ -328,6 +344,9 @@ def render_with_pillow(speaker: str, subtitle: str, state: str, out_ppm: str, en
                 elif tag == "zh":
                     draw.text((x + ZH_STROKE, y), t, font=sub_font, fill=ZH_FILL,
                               stroke_width=ZH_STROKE, stroke_fill=ZH_EDGE)
+                elif tag == "en":
+                    draw.text((x + ZH_STROKE, y), t, font=sub_font, fill=EN_FILL,
+                              stroke_width=ZH_STROKE, stroke_fill=EN_EDGE)
                 else:
                     draw.text((x, y), t, font=sub_font, fill=(248, 250, 252))
                 x += run_w(t, tag)
@@ -377,7 +396,7 @@ $.NSColor.blackColor.setFill;
 $.NSBezierPath.fillRect($.NSMakeRect(0, 0, W, H));
 const isBeep = (st === 'BEEP');
 const spkFont = $.NSFont.boldSystemFontOfSize(hasNote ? 21 : 22);
-const subPlain = sub.replace(/[\uE000\uE001]/g, '');
+const subPlain = sub.replace(/[\uE000-\uE005]/g, '');
 const subSize = isBig ? fitFlashSize(subPlain, (en && en.length > 0) ? 36 : 48) : 24;
 const subFont = $.NSFont.boldSystemFontOfSize(subSize);
 const noteFont = $.NSFont.boldSystemFontOfSize(20);
@@ -423,11 +442,13 @@ if (mTxt && mTxt.length > 0) {
   $.NSString.stringWithString(mTxt).drawAtPointWithAttributes($.NSMakePoint(mX, headerY + 4), dM);
 }
 const d2 = $({'NSFont': subFont, 'NSColor': subCol});
-// 中国語の区間（\uE000…\uE001）は赤字に金縁、ハングルの区間（\uE002…\uE003）は太極青字に紅縁。
+// 中国語の区間（\uE000…\uE001）は赤字に金縁、ハングルの区間（\uE002…\uE003）は太極青字に紅縁、英単語漏れ（\uE004…\uE005）は自由の女神ミントに青縁。
 const dGold = $({'NSFont': subFont, 'NSColor': $.NSColor.colorWithCalibratedRedGreenBlueAlpha(1.0, 0.80, 0.25, 1.0)});
 const dRed = $({'NSFont': subFont, 'NSColor': $.NSColor.colorWithCalibratedRedGreenBlueAlpha(1.0, 0.19, 0.19, 1.0)});
 const dKoEdge = $({'NSFont': subFont, 'NSColor': $.NSColor.colorWithCalibratedRedGreenBlueAlpha(1.0, 0.27, 0.38, 1.0)});
 const dKoBlue = $({'NSFont': subFont, 'NSColor': $.NSColor.colorWithCalibratedRedGreenBlueAlpha(0.22, 0.60, 1.0, 1.0)});
+const dEnEdge = $({'NSFont': subFont, 'NSColor': $.NSColor.colorWithCalibratedRedGreenBlueAlpha(0.14, 0.41, 1.0, 1.0)});
+const dEnMint = $({'NSFont': subFont, 'NSColor': $.NSColor.colorWithCalibratedRedGreenBlueAlpha(0.41, 1.0, 0.78, 1.0)});
 function runsOf(ln) {
   const out = [];
   let cur = '';
@@ -435,7 +456,8 @@ function runsOf(ln) {
   Array.from(ln).forEach((ch) => {
     if (ch === '\uE000') { if (cur) out.push([cur, tag]); cur = ''; tag = 'zh'; }
     else if (ch === '\uE002') { if (cur) out.push([cur, tag]); cur = ''; tag = 'ko'; }
-    else if (ch === '\uE001' || ch === '\uE003') { if (cur) out.push([cur, tag]); cur = ''; tag = ''; }
+    else if (ch === '\uE004') { if (cur) out.push([cur, tag]); cur = ''; tag = 'en'; }
+    else if (ch === '\uE001' || ch === '\uE003' || ch === '\uE005') { if (cur) out.push([cur, tag]); cur = ''; tag = ''; }
     else { cur += ch; }
   });
   if (cur) out.push([cur, tag]);
@@ -450,8 +472,8 @@ sub.split('\n').forEach((ln, i) => {
   runs.forEach((r) => {
     const str = $.NSString.stringWithString(r[0]);
     if (r[1]) {
-      const edgeAttr = (r[1] === 'ko') ? dKoEdge : dGold;
-      const fillAttr = (r[1] === 'ko') ? dKoBlue : dRed;
+      const edgeAttr = (r[1] === 'ko') ? dKoEdge : ((r[1] === 'en') ? dEnEdge : dGold);
+      const fillAttr = (r[1] === 'ko') ? dKoBlue : ((r[1] === 'en') ? dEnMint : dRed);
       [[-2, 0], [2, 0], [0, -2], [0, 2], [-2, -2], [2, 2], [-2, 2], [2, -2]].forEach((o) => {
         str.drawAtPointWithAttributes($.NSMakePoint(x + 2 + o[0], y + o[1]), edgeAttr);
       });

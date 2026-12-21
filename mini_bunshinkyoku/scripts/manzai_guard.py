@@ -472,16 +472,168 @@ def has_zh(s: str) -> bool:
     return zh_span(s) is not None
 
 
-def leak_lang(s: str) -> str:
-    """言語混入の種別を返す: ハングル主体・先頭ハングルなら `'ko'`、中国語混入なら `'zh'`、混入なしなら `''`。"""
-    flags = zh_flags(s)
-    idx = [i for i, f in enumerate(flags) if f]
-    if not idx:
-        return ""
-    ko_n = sum(1 for i in idx if is_ko_char(s[i]))
-    if ko_n > 0 and (is_ko_char(s[idx[0]]) or ko_n >= len(idx) - ko_n):
-        return "ko"
-    return "zh"
+# コード識別子・予約語・リポジトリ固有語（関数名やライブコーディング用語で自由の女神が誤爆しないための除外表）。
+# 一般英単語（stew, already, fridge, delicious 等）はここに入れず、英日言語混乱（'en'）として検出する。
+_CODE_TECH_ALLOW = {
+    # 言語予約語・型・頻出コード語
+    "CONST", "LET", "VAR", "MUT", "PUB", "IMPL", "STRUCT", "ENUM", "MATCH", "ASYNC", "AWAIT",
+    "RETURN", "IMPORT", "FROM", "CLASS", "DEF", "SELF", "TRUE", "FALSE", "NULL", "NONE", "VOID",
+    "STATIC", "TRAIT", "WHERE", "CRATE", "SUPER", "MOD", "TYPE", "EXTERN", "UNSAFE", "DYN",
+    "EXPORT", "DEFAULT", "MODULE", "ARRAY", "OBJECT", "STRING", "NUMBER", "BOOLEAN", "FLOAT",
+    "VEC", "OPTION", "RESULT", "SOME", "ERR", "BOX", "ARC", "RC", "PATH", "HASH", "MAP", "SET",
+    # 描画・シェーダ・ライブコーディング頻出識別子
+    "PARTICLE", "PARTICLES", "VELOCITY", "RADIUS", "ANGLE", "ALPHA", "COLOR", "COLORS",
+    "WIDTH", "HEIGHT", "WINDOW", "DOCUMENT", "CONTEXT", "UNIFORM", "VARYING", "ATTRIBUTE",
+    "VERTEX", "FRAGMENT", "TEXTURE", "BUFFER", "MATRIX", "CAMERA", "MESH", "SCENE", "MATH",
+    # リポジトリ・ブランチ・音声系固有名
+    "MAIN", "MINIMAL", "CORE", "CARBON", "CARGO", "GIT", "COMMIT", "BRANCH", "MERGE", "PULL", "PUSH",
+    "NEON", "GENESIS", "SUMMIT", "HELIUM", "KUDA", "TOKIKO", "YATA", "ROWOTS", "CHIGO",
+    "MANZAI", "BUNSHINKYOKU", "SLOP", "ASTRA", "NUKUMI", "AKINA", "MARU", "ROBO", "NEMOTAN",
+    "MAC", "LINUX", "WINDOWS", "DARWIN", "APPKIT", "PILLOW", "FFMPEG", "WIFI",
+}
+
+def _discover_repo_fn_allow() -> set[str]:
+    """このリポジトリ自身の Rust `fn` / Python `def` 単一語関数名を起動時に自動収集して誤爆を防ぐ。
+    ただし英語原文 `src_en` に同じ英単語が含まれていて訳し残した場合は、翻訳漏れとして優先検出する。"""
+    here = Path(__file__).resolve().parent
+    found: set[str] = set()
+    pat = re.compile(r"\b(?:fn|def)\s+([a-z]{3,})\b")
+    for sub, ext in ((here.parent / "src", "*.rs"), (here, "*.py")):
+        if not sub.is_dir():
+            continue
+        for fp in sub.rglob(ext):
+            try:
+                txt = fp.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            for m in pat.finditer(txt):
+                found.add(m.group(1).upper())
+    return found
+
+
+_REPO_FN_ALLOW = _discover_repo_fn_allow()
+_ALPHA_RUN = re.compile(r"[A-Za-zＡ-Ｚａ-ｚ]+")
+_EN_SRC_WORD = re.compile(r"[A-Za-z]+")
+_IDENT_PREV_CHARS = set("_./\\:-#@$`'([{<0123456789０１２３４５６７８９")
+_IDENT_NEXT_CHARS = set("_/\\-([{<)]}>`'0123456789０１２３４５６７８９")
+_CALL_SPAN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\([^()]*\)")
+
+
+def _backtick_mask(s: str) -> list[bool]:
+    """バッククォート `...` で囲まれたコード断片や `fn(arg1, arg2)` の呼び出し引数位置を True にする。"""
+    mask = [False] * len(s)
+    ticks = [i for i, ch in enumerate(s) if ch == "`"]
+    for idx in range(0, len(ticks) - 1, 2):
+        for k in range(ticks[idx], ticks[idx + 1] + 1):
+            mask[k] = True
+    for m in _CALL_SPAN_RE.finditer(s):
+        for k in range(m.start(), m.end()):
+            mask[k] = True
+    return mask
+
+
+def en_leak_spans(s: str, src_en: str = "") -> list[tuple[int, int]]:
+    """日本語の台詞にうっかり混入した一般英単語（stew, already 等）の区間一覧を返す。
+
+    関数名・ファイル名・コード識別子・技術略語・単位・草（www）を除外する規則:
+      1. 3文字以上のみ（1〜2文字の記号・単位・変数 x, fn, rs, AI, OK, M1 等は除外）
+      2. 小文字のみ（`stew`）または先頭のみ大文字（`Stew`）の自然語形のみ
+         （`ALL_CAPS` の略語 `ASR`/`RMS` や、途中に大文字を含む `camelCase`/`PascalCase` の `drawMotif`/`AirState`/`WebGL` は除外）
+      3. 前後に `_` `(` `[` `/` `::` `-` 数字 バッククォート等のコード構文や単位結合が無いこと、
+         直後が `.rs` `.py` `.sin` 等の拡張子・メンバ参照（`.` + ASCII英数字/`_`）でないこと
+      4. `www` 等の笑い表現でないこと
+      5. `LATIN_ALLOW`・`LATIN_READING`・`_CODE_TECH_ALLOW` に登録された技術語・固有名でないこと
+    """
+    import unicodedata
+
+    if not s:
+        return []
+    bt = _backtick_mask(s)
+    src_words = {m.group(0).upper() for m in _EN_SRC_WORD.finditer(src_en or "") if len(m.group(0)) >= 3}
+    n = len(s)
+    spans: list[tuple[int, int]] = []
+    for m in _ALPHA_RUN.finditer(s):
+        st, ed = m.start(), m.end()
+        if any(bt[st:ed]):
+            continue
+        word = unicodedata.normalize("NFKC", m.group(0))
+        if len(word) < 3 or not word.isascii() or not word.isalpha():
+            continue
+        # ALL_CAPS acronym or camelCase / PascalCase identifier -> not an untranslated prose word
+        if word.isupper() or any(ch.isupper() for ch in word[1:]):
+            continue
+        low = word.lower()
+        if set(low) == {"w"}:
+            continue
+        prev_ch = s[st - 1] if st > 0 else ""
+        next_ch = s[ed] if ed < n else ""
+        if prev_ch and prev_ch in _IDENT_PREV_CHARS:
+            continue
+        if next_ch and next_ch in _IDENT_NEXT_CHARS:
+            continue
+        # File extensions / member access (`factcheck.rs`, `Math.sin`, `manzai_en.off`), while keeping sentence-end `stew.`
+        if next_ch in (".", "．") and ed + 1 < n and s[ed + 1].isascii() and (s[ed + 1].isalnum() or s[ed + 1] == "_"):
+            continue
+        # Rust path separator `foo::bar`
+        if s[ed:ed + 2] == "::":
+            continue
+        up = word.upper()
+        if up in LATIN_ALLOW or up in LATIN_READING or up in _CODE_TECH_ALLOW:
+            continue
+        # リポジトリ内の裸の単一語関数名（parse, blit, tokenize 等）は除外。
+        # ただし英語原文 src_en にその単語があり日本語へ訳し忘れた場合（例: smile / warm の訳し漏れ）は検出する。
+        if up in _REPO_FN_ALLOW and up not in src_words:
+            continue
+        spans.append((st, ed))
+    return spans
+
+
+def en_leak_words(s: str, src_en: str = "") -> list[str]:
+    """日本語の台詞に混入した一般英単語（自由の女神モチーフ対象）のリスト。"""
+    return [s[st:ed] for st, ed in en_leak_spans(s, src_en=src_en)]
+
+
+def en_flags(s: str, src_en: str = "") -> list[bool]:
+    """文字ごとに「混入した一般英単語か」。字幕で自由の女神カラー（緑青ミント＋ロイヤルブルー縁）に出す位置。"""
+    flags = [False] * len(s)
+    for st, ed in en_leak_spans(s, src_en=src_en):
+        for k in range(st, ed):
+            flags[k] = True
+    return flags
+
+
+def en_span(s: str, src_en: str = "") -> tuple[int, int] | None:
+    """混入した一般英単語の位置（最初の文字の位置, 最後の文字の次の位置）。無ければ None。"""
+    spans = en_leak_spans(s, src_en=src_en)
+    if not spans:
+        return None
+    return spans[0][0], spans[-1][1]
+
+
+def has_en_leak(s: str, src_en: str = "") -> bool:
+    return bool(en_leak_spans(s, src_en=src_en))
+
+
+def any_leak_span(s: str, src_en: str = "") -> tuple[int, int, str] | None:
+    """中国語(`'zh'`)・ハングル(`'ko'`)・一般英単語(`'en'`)の混入区間 `(start, end, lang)` を返す。
+    中国語・ハングル混入がある行は既存のパンダ／韓国虎の判定を100%優先し、両方無い行のみ一般英単語(`'en'`)を見る。"""
+    z_sp = zh_span(s)
+    if z_sp is not None:
+        flags = zh_flags(s)
+        idx = [i for i, f in enumerate(flags) if f]
+        ko_n = sum(1 for i in idx if is_ko_char(s[i]))
+        cjk_lang = "ko" if (ko_n > 0 and (is_ko_char(s[idx[0]]) or ko_n >= len(idx) - ko_n)) else "zh"
+        return z_sp[0], z_sp[1], cjk_lang
+    e_sp = en_span(s, src_en=src_en)
+    if e_sp is not None:
+        return e_sp[0], e_sp[1], "en"
+    return None
+
+
+def leak_lang(s: str, src_en: str = "") -> str:
+    """言語混入の種別を返す: ハングルなら `'ko'`、中国語なら `'zh'`、一般英単語なら `'en'`、混入なしなら `''`。"""
+    hit = any_leak_span(s, src_en=src_en)
+    return hit[2] if hit is not None else ""
 
 
 def latin_words(s: str) -> list[str]:
