@@ -2673,6 +2673,13 @@ for (const m of marks) {
     const gemBegin=m.begin+extra;
     start=ticks[gemBegin];
     starts.push(start);
+    // Without a consonant, っ and the long vowel share one gesture.
+    // Split all slots together: two independent midpoints would collide.
+    if (gemBegin + 1 === m.end && m.long) {
+      const slots = m.long + 2;
+      for (let k=1; k<slots; k++) starts.push(start+Math.floor((end-start)*k/slots));
+      continue;
+    }
     const first=ticks[gemBegin+1];
     start=scoreEvents[gemBegin].sym==="sil" ? first : Math.floor((start+first)/2);
   }
