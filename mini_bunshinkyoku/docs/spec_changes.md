@@ -682,6 +682,10 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - files: mini_bunshinkyoku/scripts/neon_s7_probe.mjs, mini_bunshinkyoku/src/kuda/genesis_8519dac.cjs, mini_bunshinkyoku/src/kuda/neon.rs, mini_bunshinkyoku/src/main.rs
 - off: none named
 
+## aa9d9ad 2026-12-21 10:22 JST - ぬくみ Neon Genesis S8 ち・つと両唇の破裂を丸め、語中の閉鎖と弱い語尾を調整 (#183)
+- files: mini_bunshinkyoku/scripts/neon_s7_probe.mjs, mini_bunshinkyoku/src/kuda/genesis_8519dac.cjs, mini_bunshinkyoku/src/kuda/neon.rs, mini_bunshinkyoku/src/main.rs
+- off: none named
+
 ## Off switches referenced in code
 
 - air_watch.off: live dir absent; in mini_bunshinkyoku/scripts/air_watch.py
