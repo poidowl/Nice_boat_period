@@ -815,6 +815,15 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - files: -
 - off: none named
 
+## c838b20 2026-12-22 05:34 JST - 漫才のUTF-8文字化けを翻訳と送出前の契約で拒否
+- files: mini_bunshinkyoku/scripts/auto_sync_minimal.sh, mini_bunshinkyoku/scripts/manzai_guard.py, mini_bunshinkyoku/scripts/manzai_loop.py, mini_bunshinkyoku/scripts/proof/unicode_contract.smt2, mini_bunshinkyoku/scripts/test_unicode_contract.py
+- off: none named
+
+## 04cc7d4 2026-12-22 05:41 JST - Merge pull request #196 from poidowl/fix/manzai-unicode-contract-342bf38
+  漫才の文字化けを送出前に拒否（Unicode契約・シフトレフト）
+- files: -
+- off: none named
+
 ## Off switches referenced in code
 
 - air_watch.off: live dir absent; in mini_bunshinkyoku/scripts/air_watch.py
