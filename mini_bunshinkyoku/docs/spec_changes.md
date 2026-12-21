@@ -662,6 +662,10 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - files: mini_bunshinkyoku/scripts/neon_s3_probe.py, mini_bunshinkyoku/src/kuda/genesis_8519dac.cjs, mini_bunshinkyoku/src/kuda/neon.rs, mini_bunshinkyoku/src/main.rs
 - off: none named
 
+## e3b3be5 2026-12-21 09:19 JST - ぬくみ Neon Genesis S5 高域の周期倍音を復帰し、気息と歯茎リリースを抑制 (#180)
+- files: mini_bunshinkyoku/scripts/neon_s3_probe.py, mini_bunshinkyoku/scripts/neon_s5_probe.py, mini_bunshinkyoku/src/kuda/genesis_8519dac.cjs, mini_bunshinkyoku/src/kuda/neon.rs, mini_bunshinkyoku/src/main.rs
+- off: none named
+
 ## Off switches referenced in code
 
 - air_watch.off: live dir absent; in mini_bunshinkyoku/scripts/air_watch.py
