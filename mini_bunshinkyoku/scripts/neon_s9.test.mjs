@@ -256,3 +256,16 @@ test("geminated は and へ retain /h/ while particles still use /wa/ and /e/", 
   render("マッハ", [60, 170, 240]);
   render("えっへー", [60, 120, 190, 330]);
 });
+
+test("kw and gw keep the glide inside one mora", () => {
+  for (const [base, stop] of [["く", "k"], ["ぐ", "g"]]) {
+    for (const [small, vowel] of Object.entries({ぁ:"a", ぃ:"i", ぇ:"e", ぉ:"o"})) {
+      const line = base + small;
+      const trace = JSON.parse(run(line, "trace"));
+      assert.deepEqual(trace.starts, [6], line);
+      assert.deepEqual(trace.events.map(e => e.sym), [stop, "w", vowel], line);
+    }
+  }
+  render("クォーター", [60, 220, 300, 440]);
+  render("グァム", [60, 220]);
+});
