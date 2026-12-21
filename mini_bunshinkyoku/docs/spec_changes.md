@@ -779,6 +779,15 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - files: mini_bunshinkyoku/src/main.rs
 - off: none named
 
+## 4ffcdbc 2026-12-21 14:41 JST - ぬくみ Neon Genesis S14・全角カンマで予備音声へ切り替わる不具合を修正
+- files: mini_bunshinkyoku/scripts/neon_s9.test.mjs, mini_bunshinkyoku/src/kuda/genesis_8519dac.cjs
+- off: none named
+
+## d9547c4 2026-12-21 14:42 JST - Merge pull request #192 from poidowl/fix/neon-s14-fullwidth-comma-8ed72b9
+  ぬくみ Neon Genesis S14・全角カンマで予備音声へ切り替わる不具合を修正
+- files: -
+- off: none named
+
 ## Off switches referenced in code
 
 - air_watch.off: live dir absent; in mini_bunshinkyoku/scripts/air_watch.py
