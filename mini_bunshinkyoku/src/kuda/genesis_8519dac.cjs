@@ -122,9 +122,8 @@ function sineWindow(n) {
   return Float64Array.from({length: n}, (_, i) => Math.sin(Math.PI * i / n));
 }
 const UNVOICED_WINDOW = sineWindow(DM02_WIN);
-// S6 listening trial. Share one sample clock across the release and VOT.
+// Share one sample clock across the release and VOT.
 // The 45 ms curve has zero slope at both ends. Gains are empirical dB.
-const VOT_CUTOFF_HZ = 3000;
 const T_STOP_MIX = [0.55, 0.20, 0.05];
 function stopEnvelope(startDb, endDb) {
   const duration = 4.5 * DM02_HOP;
@@ -133,10 +132,12 @@ function stopEnvelope(startDb, endDb) {
     return dbToLin(startDb + (endDb - startDb) * u * u * (3 - 2 * u));
   });
 }
-const P_HIGH = stopEnvelope(-6, -10);
-// A deeper /k/ tail exposed the release in the S6 comparison.
-const K_HIGH = stopEnvelope(-3, -4);
-const T_HIGH = stopEnvelope(-6.5, -13.5);
+// S7 trial with the smooth band split. /p/ and /k/ target さんぽ and
+// あるいていく. A steep /t/ tail isolated its burst, while -9 dB at
+// release cost a っ in Core BlindASR. These are corpus choices only.
+const P_HIGH = stopEnvelope(-10, -11);
+const K_HIGH = stopEnvelope(-3, -7);
+const T_HIGH = stopEnvelope(-8.75, -10);
 const W2 = DM02_WIN / 2; // exact sum of squared sine samples
 // E[out_k^2] = (W2 / hop) * (2 * M^2 / FFT_N^2) for stationary independent blocks.
 const PARSEVAL_OLA_SCALE = FFT_N * Math.sqrt(DM02_HOP / (2 * W2));
@@ -1854,6 +1855,12 @@ function decodeDm02(buf, options = {}) {
   let lastBurst = -2;
   let alveolarScale = 1, stopHigh = K_HIGH;
   const highRe = new Float64Array(FFT_N), highIm = new Float64Array(FFT_N);
+  // S7 listening trial: ease from dry to attenuated across 2–3.2 kHz.
+  // These are amplitudes of the same complex bin, so weights sum to one.
+  const stopHighWeight = Float64Array.from({length: halfN}, (_, k) => {
+    const u = clamp((k * sr / FFT_N - 2000) / 1200, 0, 1);
+    return u * u * (3 - 2 * u);
+  });
 
   const fftRe = new Float64Array(FFT_N);
   const fftIm = new Float64Array(FFT_N);
@@ -1878,15 +1885,20 @@ function decodeDm02(buf, options = {}) {
   const invHop = 1.0 / hop;
   const invTwoPi = 1.0 / TWO_PI;
 
-  // S6: cap rises only across adjacent open, non-nasal voiced frames.
-  // A released consonant must not leave its vowel repaying the prior dip.
+  // S7: limit rapid F2 rises between open frames (e.g. を→よ), leaving
+  // normal vowel attacks free to follow drive. 350 Hz/hop is empirical.
   const openFrame = i => fVoiced[i] && conArr[i] < 0.15 && nasArr[i] < 0.15;
+  // smoothSpanF2 spreads one step over three hops. Protect its two
+  // shoulders too, without ever linking across a closure or a pause.
+  const glide = j => j > 0 && j < nRows && openFrame(j - 1) && openFrame(j)
+    && f2Arr[j] - f2Arr[j - 1] > 350;
   const cloudDb = new Float64Array(nRows + 1);
   const airDb = new Float64Array(nRows + 1);
   for (let i = 0; i < nRows; i++) {
     if (!fVoiced[i]) continue;
     const target = cloud => computeAirGainDb(fDrive[i], f1Arr[i], f2Arr[i], nasArr[i], conArr[i], cloud);
-    const linked = i > 0 && openFrame(i - 1) && openFrame(i);
+    const linked = i > 0 && openFrame(i - 1) && openFrame(i)
+      && (glide(i - 1) || glide(i) || glide(i + 1));
     cloudDb[i] = Math.min(target(true), linked ? cloudDb[i - 1] + 4 : Infinity);
     airDb[i] = Math.min(target(false), linked ? airDb[i - 1] + 4 : Infinity);
   }
@@ -1962,7 +1974,11 @@ function decodeDm02(buf, options = {}) {
         } else {
           relFc = mix(3000.0, 3550.0, clamp((rPlace - 0.58) / 0.20, 0.0, 1.0));
           relBw = 1100.0;
-          relGainDb = -18.5;
+          // DM02 place 11: trim the tap in ところ and the /d/ in だけ
+          // separately. Keep the pre-release turbulence and /z, j/ intact.
+          const tap = rawCon[i - 1] === 8 / 15 && rPlace === 11 / 15;
+          const stop = rawCon[i - 1] === 9 / 15 && rPlace === 11 / 15;
+          relGainDb = tap ? -20.5 : stop ? -21.5 : -18.5;
         }
         setBandpass(relBp, relFc, relBw, sr);
         invRelRms = 1.0 / Math.sqrt((Math.PI * relBw) / sr);
@@ -2253,11 +2269,16 @@ function decodeDm02(buf, options = {}) {
         // EQ. Adjacent overlapping frames use identical gain at each dst.
         highRe.fill(0);
         highIm.fill(0);
-        for (let k = Math.floor(VOT_CUTOFF_HZ * FFT_N / sr) + 1; k <= maxBin; k++) {
-          highRe[k] = highRe[FFT_N - k] = fftRe[k];
-          highIm[k] = fftIm[k];
-          highIm[FFT_N - k] = -fftIm[k];
-          fftRe[k] = fftRe[FFT_N - k] = fftIm[k] = fftIm[FFT_N - k] = 0;
+        for (let k = 3; k <= maxBin; k++) {
+          const w = stopHighWeight[k];
+          if (w === 0) continue;
+          highRe[k] = highRe[FFT_N - k] = fftRe[k] * w;
+          highIm[k] = fftIm[k] * w;
+          highIm[FFT_N - k] = -highIm[k];
+          fftRe[k] -= highRe[k];
+          fftIm[k] -= highIm[k];
+          fftRe[FFT_N - k] = fftRe[k];
+          fftIm[FFT_N - k] = -fftIm[k];
         }
         fftInPlace(highRe, highIm, true);
       }
@@ -2649,7 +2670,7 @@ for (const m of marks) {
 }
 if(starts.some((t,i)=>i && t<=starts[i-1])) throw Error("invalid mora clock");
 if(process.argv[2]==="trace"){
-  console.log(JSON.stringify({source:"poidowl/TTS-LABO@8519dac",stationPatch:"S6",seed:20260419,hopMs:10,
+  console.log(JSON.stringify({source:"poidowl/TTS-LABO@8519dac",stationPatch:"S7",seed:20260419,hopMs:10,
     starts,marks,ticks,events:scoreEvents,wire:parseDm02Bytes(dm02).rows,
     limits:"Before decoder smoothing. Unattributed tuning constants have unknown provenance."}));
 }else{
