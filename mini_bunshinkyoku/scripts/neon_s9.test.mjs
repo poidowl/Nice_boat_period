@@ -236,3 +236,11 @@ test("a question after an ellipsis keeps the rise and a single sentence pause", 
   const rising = last("ほんと…？"), falling = last("ほんと…");
   assert.ok(rising.f0End > rising.f0 && falling.f0End < falling.f0);
 });
+
+test("trailing middle dots cannot hide a clause-final っ", () => {
+  for (const line of ["あっ・・・", "えっ・・？", "おっっ・、まって", "あっ・っ・", "おっ・っ、そうか"]) {
+    assert.ok(run(line, "A").equals(run(line.replaceAll("・", ""), "A")), line);
+  }
+  render("あっ・っ・", [60, 120, 170]);
+  render("あっ・あ", [60, 120, 180]);
+});

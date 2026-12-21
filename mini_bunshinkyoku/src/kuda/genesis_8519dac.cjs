@@ -2790,9 +2790,9 @@ function resolveDemonDm02(text, options = {}) {
         cm++;
       }
     }
-    // An utterance-final っ has no following consonant to lengthen.
-    // Keep 50 ms per trailing closure.
-    for (let j=cl.items.length-1; j>=0 && cl.items[j].type==="sokuon"; j--) {
+    // Keep 50 ms per final っ, skipping silent ・ boundaries.
+    for (let j=cl.items.length-1; j>=0 && cl.items[j].type!=="mora"; j--) {
+      if (cl.items[j].type!=="sokuon") continue;
       marks.push({begin:events.length,end:events.length+1,k:"っ",gem:false,long:0});
       events.push({ms:scaleMs(50),sym:"sil"});
     }
