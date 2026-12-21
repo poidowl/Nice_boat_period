@@ -719,6 +719,20 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - files: mini_bunshinkyoku/scripts/manzai_guard.py, mini_bunshinkyoku/scripts/manzai_loop.py, mini_bunshinkyoku/scripts/render_sub_pgm.py, mini_bunshinkyoku/scripts/test_manzai_langmix.py, mini_bunshinkyoku/src/air.rs, mini_bunshinkyoku/src/audio.rs, mini_bunshinkyoku/src/main.rs, mini_bunshinkyoku/src/manzai.rs, mini_bunshinkyoku/src/panda.rs, mini_bunshinkyoku/src/stage.rs
 - off: manzai_en.off, manzai_langmix.off
 
+## 7ad4e9c 2026-12-21 12:03 JST - ぬくみ Neon Genesis S11 短い発声の高域の突起を抑え、口を丸めた「お」の響きを分ける
+  Preserve the S10 mora clock and closure lengths. Keep short voiced islands from collapsing into a single peak, soften millisecond-scale treble outliers, and move the two oral resonances together on rounded vowels. Check the Core MIMI detector at five frame offsets across 409 inputs.
+- files: mini_bunshinkyoku/scripts/neon_s7_probe.mjs, mini_bunshinkyoku/scripts/neon_s9.test.mjs, mini_bunshinkyoku/scripts/testdata/neon_attack_lines.json, mini_bunshinkyoku/src/kuda/genesis_8519dac.cjs, mini_bunshinkyoku/src/kuda/neon.rs, mini_bunshinkyoku/src/main.rs
+- off: none named
+
+## cf54c25 2026-12-21 12:13 JST - ぬくみ Neon Genesis S11 摩擦促音に構えを入れ、読点の息と閉鎖を分ける
+- files: mini_bunshinkyoku/scripts/neon_s9.test.mjs, mini_bunshinkyoku/src/kuda/genesis_8519dac.cjs
+- off: none named
+
+## cefe573 2026-12-21 12:16 JST - Merge pull request #187 from poidowl/mc/neon-s11-smooth
+  ぬくみ Neon Genesis S11 高域の突起を抑え、「お」と摩擦促音、読点の息を調整
+- files: mini_bunshinkyoku/src/main.rs
+- off: none named
+
 ## Off switches referenced in code
 
 - air_watch.off: live dir absent; in mini_bunshinkyoku/scripts/air_watch.py
