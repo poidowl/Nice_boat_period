@@ -348,6 +348,18 @@ fn neon_keeps_every_repeated_closure_in_live_mc() {
         assert!(v.mora_starts_ms.windows(2).all(|w| w[0] < w[1]), "{line}");
         assert!(*v.mora_starts_ms.last().unwrap() < v.pcm.len() as u32 / 24);
     }
+    // One continuous vowel gesture must accommodate both っ and a hold.
+    for (line, starts) in [
+        ("えっえー", &[60, 120, 170, 220][..]),
+        ("おっおう", &[60, 120, 170, 220]),
+        ("あっっあーー", &[60, 120, 170, 220, 280, 330]),
+        ("あっ、あー", &[60, 120, 360, 430]),
+        ("あっかー", &[60, 120, 230, 360]),
+    ] {
+        let v = live_mc(line, &[], &dir).unwrap();
+        assert_eq!(v.voice_route, current_route, "{line}");
+        assert_eq!(v.mora_starts_ms, starts, "{line}");
+    }
     let spelling = live_mc("なぁ…", &[], &dir).unwrap();
     let hold = live_mc("なー。", &[], &dir).unwrap();
     assert_eq!(spelling.pcm, hold.pcm);
