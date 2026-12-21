@@ -647,7 +647,7 @@ class Brain:
                         raise SlowTtftError(f"ttft>{ttft_timeout:.1f}s", wait_ms=int((time.monotonic() - t0) * 1000))
                     if time.monotonic() - t0 > to:
                         raise LlmError("timeout")
-                    line = raw.decode("utf-8", "replace").strip()
+                    line = raw.decode("utf-8", "strict").strip()
                     if not line.startswith("data:"):
                         continue
                     data = line[5:].strip()
@@ -704,6 +704,8 @@ class Brain:
             mt.record_tokens(self.work, self.key, toks)
         if t_first is None or not text:
             raise LlmError("no content")
+        if not guard.valid_unicode_text("".join(text)):
+            raise LlmError("unicode_corruption")
         gen_after_first = t_end - t_first
         wall_tps = (toks - 1) / gen_after_first if toks > 1 and gen_after_first > 0.05 else None
         tps, src = tok_s_from(timings, wall_tps)
@@ -750,6 +752,7 @@ class Brain:
         """英語の1行をこってこての関西弁1行にする（推論オフ・短い出力・ストリームなし）。
         使えない返事や通信の失敗は空文字（その行は流さない）。ピー音の語に当たる英語は last_en_beep に残す。"""
         self.last_en_beep = ""
+        self.last_ja_error = ""
         user = (f"(Previous partner line, do not translate) {prev}\n" if prev else "") + f"Line to translate: {text}"
         slot_note = mslots.translator_note(text)
         if self.is_inkling():
@@ -776,10 +779,18 @@ class Brain:
                                      headers={"Content-Type": "application/json"})
         try:
             with self.gate.manzai(), urllib.request.urlopen(req, timeout=to) as r:
-                obj = json.loads(r.read().decode("utf-8", "replace"))
+                obj = json.loads(r.read().decode("utf-8", "strict"))
             raw = obj["choices"][0]["message"]["content"] or ""
+            if not isinstance(raw, str):
+                return ""
+            if not guard.valid_unicode_text(raw):
+                self.last_ja_error = "unicode_corruption"
+                return ""
             tr_toks = (obj.get("usage") or {}).get("completion_tokens") or (max(1, len(raw) // 2) if raw else 0)
             mt.record_tokens(self.work, self.key, tr_toks)
+        except UnicodeDecodeError:
+            self.last_ja_error = "invalid_utf8"
+            return ""
         except (urllib.error.URLError, OSError, ValueError, KeyError, IndexError, TypeError):
             return ""
         ja, mapped = split_enword(strip_think(raw))
@@ -810,7 +821,10 @@ class Spool:
         return s
 
     def write(self, rnd: int, speaker: str, text: str, kind: str, brain: str, topic: str,
-              role: str = "", extra: dict | None = None) -> int:
+              role: str = "", extra: dict | None = None) -> int | None:
+        # Do not let an invalid subtitle enter the reading conversion or spool.
+        if not guard.valid_unicode_text(text):
+            return None
         seq = self.next_seq()
         # 英字（芸名の Qwen/PC など）や CFStringTokenizer が空読みを返す熟語（溶鉄 等）は「字幕｜読み」でかな読みを添える
         kana = guard.tts_reading(text, {mc.CHAR[k]: mc.KANA[k] for k in KEYS})
@@ -855,6 +869,9 @@ class Spool:
                     obj["band_cue"] = bc
             elif kk in ("model", "spec", "machine", "en", "en_beep") and isinstance(v, str) and v:
                 obj[kk] = v  # en = 元の英語（fuse が見る）。en_beep = ピー音に当たる英単語（M1 が B+E…+P に替える）
+        # Check the final fields too (including generated kana and optional English).
+        if any(isinstance(v, str) and not guard.valid_unicode_text(v) for v in obj.values()):
+            return None
         tmp = self.dir / f"{seq:016d}.tmp"
         tmp.write_text(json.dumps(obj, ensure_ascii=False), encoding="utf-8")
         os.replace(tmp, self.dir / f"{seq:016d}.json")
@@ -1464,7 +1481,8 @@ class Show:
     # -- logging
     def log(self, ev: str, **kw) -> None:
         kw.update(ev=ev, ts_ms=now_ms(), round=self.round)
-        line = json.dumps(kw, ensure_ascii=False)
+        # Keep diagnostics writable even for a rejected lone surrogate.
+        line = json.dumps(kw, ensure_ascii=False).encode("utf-8", "backslashreplace").decode("utf-8")
         print(line, flush=True)
         try:
             if self.log_path.exists() and self.log_path.stat().st_size > 2_000_000:
@@ -1796,6 +1814,9 @@ class Show:
                          zh=text[z_sp[0]:z_sp[1]] if z_sp else "", leak_lang=ll, text=text,
                          zh_start=extra["zh_start"], zh_end=extra["zh_end"])
         seq = self.spool.write(self.round, MC_SPEAKER, text, kind, "テンプレ台本", topic, "mc", extra or None)
+        if seq is None:
+            self.log("unicode_reject", stage="spool", speaker=MC_SPEAKER)
+            return None
         self.seq_meta[seq] = (time.monotonic(), self.round)
         self.last_seq.append(seq)
         self.log("mc", seq=seq, text=text, kind=kind, **({"en": en_line} if en_line else {}))
@@ -1868,6 +1889,9 @@ class Show:
             "band",
             extra,
         )
+        if seq is None:
+            self.log("unicode_reject", stage="spool", speaker=mm.HOUSE_BAND_SPEAKER)
+            return None
         self.seq_meta[seq] = (time.monotonic(), self.round)
         self.last_seq.append(seq)
         self.log(
@@ -2304,10 +2328,19 @@ class Show:
         """関西弁と、ピー音に当たる英語の印（無ければ空）を返す。専用翻訳脳（--ja-url）があれば最優先し、
         なければ自分のセリフは自分で訳し、不可・失敗時だけ相方へフォールバック。
         Quark 150M 等の英語トークナイザ専用小型モデルは日本語翻訳できないため、最初から相方（Mac）で訳す。"""
+        def checked_ja(brain):
+            ja = brain.translate_ja(text, k, prev, beep, self.a.en_timeout, beat_hint=self._ja_beat_hint(extra_ja_hint))
+            why = getattr(brain, "last_ja_error", "") or ""
+            if not guard.valid_unicode_text(ja or ""):
+                ja, why = "", "unicode_corruption"
+            if why:
+                self.log("unicode_reject", stage="translate", machine=brain.label, why=why)
+                return ""
+            return ja
         ja_b = getattr(self, "ja_brain", None)
         if ja_b is not None:
             t0 = time.monotonic()
-            ja = ja_b.translate_ja(text, k, prev, beep, self.a.en_timeout, beat_hint=self._ja_beat_hint(extra_ja_hint))
+            ja = checked_ja(ja_b)
             mapped = getattr(ja_b, "last_en_beep", "") or ""
             if ja:
                 if beep and not mapped:
@@ -2333,12 +2366,12 @@ class Show:
         fallback_k = OTHER[primary_k]
         brain = self.brains[primary_k]
         t0 = time.monotonic()
-        ja = brain.translate_ja(text, k, prev, beep, self.a.en_timeout, beat_hint=self._ja_beat_hint(extra_ja_hint))
+        ja = checked_ja(brain)
         mapped = getattr(brain, "last_en_beep", "") or ""
         if not ja and can_ja(fallback_k):
             brain = self.brains[fallback_k]
             t0 = time.monotonic()
-            ja = brain.translate_ja(text, k, prev, beep, self.a.en_timeout, beat_hint=self._ja_beat_hint(extra_ja_hint))
+            ja = checked_ja(brain)
             mapped = getattr(brain, "last_en_beep", "") or ""
         if beep and ja and not mapped:
             self.log("en_beep_unmap", en=text, ja=ja, machine=brain.label)
@@ -3007,6 +3040,8 @@ class Show:
         """訳した関西弁を見張りに通す。通れば (text, None)、ダメなら (None, why)。英字だけなら消して再判定。"""
         recent = [t for _, t in self.lines]
         prev_other = next((t for kk, t in reversed(self.lines) if kk != k), None)
+        if not guard.valid_unicode_text(ja or ""):
+            return None, "unicode_corruption"
         cleaned_in = mm.trim_self_explanation(ja or "") if mm.mastery_on(self.work) else (ja or "")
         text = guard.clean_line(cleaned_in, self.a.max_chars)
         if not text:
@@ -3333,6 +3368,9 @@ class Show:
             }
             spool_extra.update(vo)
         seq = self.spool.write(self.round, SPEAKER[k], r["text"], "llm", credit, topic, k, spool_extra)
+        if seq is None:
+            self.log("unicode_reject", stage="spool", speaker=SPEAKER[k])
+            return False
         self.seq_meta[seq] = (time.monotonic(), self.round)
         self.last_seq.append(seq)
         self.inflight[seq] = (k, role, r["text"])
@@ -3602,6 +3640,9 @@ class Show:
                 if mix.get("leak_lang"):
                     ex["leak_lang"] = mix["leak_lang"]
             seq = self.spool.write(self.round, SPEAKER["robo"], ja, "llm", "PC", topic, role="drawer", extra=ex)
+            if seq is None:
+                self.log("unicode_reject", stage="spool", speaker=SPEAKER["robo"])
+                return
             self.last_seq.append(seq)
             self.lines.append(("robo", ja))
             self.en_lines.append(("robo", pc_note))
