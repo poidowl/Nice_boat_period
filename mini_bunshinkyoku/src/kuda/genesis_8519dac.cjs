@@ -2662,7 +2662,7 @@ function buildClauseAps(items) {
     const m = { k: it.k, syms: [...it.syms], long: it.long || 0, acc: Boolean(it.acc), gem: pendGem };
     pendGem = 0;
     const isOhayo = m.k === "は" && lastMora?.k === "お" && nextK === "よ";
-    const isTopic = (m.k === "は" || m.k === "へ") && !isOhayo && curAp.length >= 1 && !NON_PARTICLE_NEXT.has(nextK);
+    const isTopic = (m.k === "は" || m.k === "へ") && !m.gem && !isOhayo && curAp.length >= 1 && !NON_PARTICLE_NEXT.has(nextK);
     if (isTopic) m.syms = m.k === "は" ? ["w", "a"] : ["e"];
     curAp.push(m);
     lastMora = m;

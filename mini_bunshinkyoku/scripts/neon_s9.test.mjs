@@ -244,3 +244,15 @@ test("trailing middle dots cannot hide a clause-final っ", () => {
   render("あっ・っ・", [60, 120, 170]);
   render("あっ・あ", [60, 120, 180]);
 });
+
+test("geminated は and へ retain /h/ while particles still use /wa/ and /e/", () => {
+  const phones = line => JSON.parse(run(line, "trace")).events.map(e => e.sym);
+  assert.deepEqual(phones("バッハ"), ["b", "a", "h", "a"]);
+  assert.deepEqual(phones("バッハはどう").slice(0, 6), ["b", "a", "h", "a", "w", "a"]);
+  assert.deepEqual(phones("あっはっは"), ["a", "h", "a", "h", "a"]);
+  assert.deepEqual(phones("えっへー"), ["e", "h", "e"]);
+  assert.deepEqual(phones("わたしは").slice(-2), ["w", "a"]);
+  assert.deepEqual(phones("ここへ").slice(-2), ["o", "e"]);
+  render("マッハ", [60, 170, 240]);
+  render("えっへー", [60, 120, 190, 330]);
+});
