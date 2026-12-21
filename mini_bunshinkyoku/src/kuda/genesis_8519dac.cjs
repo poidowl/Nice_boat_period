@@ -367,6 +367,9 @@ function evalLfHarmDbCont(lf, kReal) {
   return lf.harmDb[k0] * (1.0 - u) + lf.harmDb[k0 + 1] * u;
 }
 
+// S8 trial: halve weak-voice opening, retaining the modal floor. Use
+// the same increment in harmonic calibration, onset and cycle updates.
+const RELAX_RD = 0.50;
 function computeModalRd(driveDb, F1, nasal, constr) {
   const soft = clamp((-25.5 - driveDb) / 12.0, 0.0, 1.5);
   const jaw = clamp((F1 - 710.0) / 240.0, 0.0, 1.2);
@@ -1170,8 +1173,8 @@ function decodeDm02(buf, options = {}) {
       rows[b].constr >= 0.70
     ) {
       for (let k = a; k < b; k++) isStopClosure[k] = 1;
-      // Only ordinary 50 ms medial stops, never the 110 ms geminate gap.
-      if (spanLen === 5 && fVoiced[a - 1] && rows[b].constr >= 0.90)
+      // Only ordinary 20 ms medial stops, never the 110 ms geminate gap.
+      if (spanLen === 2 && fVoiced[a - 1] && rows[b].constr >= 0.90)
         shortClosure.fill(1, a, b);
     }
     a = b;
@@ -1382,14 +1385,15 @@ function decodeDm02(buf, options = {}) {
               fDrive[sa] = clamp(fDrive[sa], -74.0, maxDrv);
             }
           } else if (m === 3) {
-            // Affricate (/ch, ts/): crisp frame-0 stop release + continuous sibilant tail
+            // S8: ち・つ had a 5 dB step above their own frication.
+            // Use the tail ceiling from the release, keeping the stop spectrum.
+            const sibCeil = -47.5;
             const nextIsV = sb < nRows && fVoiced[sb] === 1;
             for (let i = sa; i < sb; i++) {
               const k = i - sa;
               if (k === 0) {
-                fDrive[i] = clamp(fDrive[i] + 3.0, -68.0, -42.5);
+                fDrive[i] = clamp(fDrive[i], -68.0, sibCeil);
               } else {
-                const sibCeil = -47.5;
                 const tailFade = uLen >= 3 && k === uLen - 1 ? (nextIsV ? -8.5 : -3.5) : 0.0;
                 fDrive[i] = clamp(Math.min(fDrive[i], sibCeil) + tailFade, -74.0, sibCeil);
               }
@@ -1743,7 +1747,7 @@ function decodeDm02(buf, options = {}) {
       const drive = fDrive[i];
       const relaxF = clamp((-37.5 - drive) / 12.5, 0.0, 1.0);
       const creakF = relaxF * clamp((270.0 - f0) / 30.0, 0.0, 1.0) * (1.0 - 0.8 * nasArr[i]);
-      const RdBase = computeModalRd(drive, f1Arr[i], nasArr[i], conArr[i]) + 0.95 * relaxF;
+      const RdBase = computeModalRd(drive, f1Arr[i], nasArr[i], conArr[i]) + RELAX_RD * relaxF;
       updateTractChain(normCh, drive, f0, f1Arr[i], f2Arr[i], f3Arr[i], nasArr[i], conArr[i], plcArr[i], sr);
       const maxK = Math.min(44, Math.floor(11000.0 / f0Safe));
       const cLoK = Math.max(1, Math.floor(4600.0 / f0Safe));
@@ -1834,6 +1838,7 @@ function decodeDm02(buf, options = {}) {
   // F11 Place-tracking RMS-normalized oral/nasal release burst + labial secondary lip-parting puff
   const relBp = makeBiquad();
   const relBpHi = makeBiquad();
+  const lipRoll = makeBiquad();
   setBandpass(relBp, 2400.0, 750.0, sr);
   setBandpass(relBpHi, 2850.0, 1300.0, sr);
   const invRelHiRms = 1.0 / Math.sqrt((Math.PI * 1300.0) / sr);
@@ -1967,6 +1972,10 @@ function decodeDm02(buf, options = {}) {
           relBw = 750.0;
           relGainDb = -16.5;
           relLabialHi = true;
+          // S8: both lip bursts contribute to the 5 ms spike in おぼえてる.
+          // Roll off their sum above the upper edge of the low resonance.
+          lipRoll.z1 = lipRoll.z2 = 0;
+          setLP2(lipRoll, relFc + relBw / 2, Math.SQRT1_2, sr);
         } else if (rPlace < 0.58) {
           relFc = clamp(f2A * 0.92, 1600.0, 2750.0);
           relBw = 900.0;
@@ -1990,7 +1999,7 @@ function decodeDm02(buf, options = {}) {
         updateTractChain(vt, sDrv, sF0, sF1, sF2, sF3, sNas, sCon, sPlc, sr);
         const RdInit = computeModalRd(sDrv, sF1, sNas, sCon);
         const relInit = clamp((-37.5 - sDrv) / 12.5, 0.0, 1.0);
-        curLf = getLfCached(RdInit + 0.95 * relInit);
+        curLf = getLfCached(RdInit + RELAX_RD * relInit);
         cycGain = 1.0;
         cycDtScale = 1.0;
         tractInit = true;
@@ -2080,7 +2089,9 @@ function decodeDm02(buf, options = {}) {
 
         // F6: Strictly gated below -37.5 dB (0.00% overlap with > -37 dB loud 'めが'!)
         const relax = clamp((-37.5 - drvInst) / 12.5, 0.0, 1.0);
-        const exhMix = 0.68 * Math.pow(relax, 1.45);
+        // S8: cap exhale power at a trial 3%. On quiet tails Core picked
+        // two periods even with alternating creak off. Keep the pulse clock.
+        const exhMix = Math.min(0.03, 0.68 * Math.pow(relax, 1.45));
         const perScale = Math.sqrt(Math.max(0.20, 1.0 - exhMix));
 
         // Periodic glottal derivative excitation
@@ -2142,6 +2153,7 @@ function decodeDm02(buf, options = {}) {
           if (relLabialHi) {
             const bEnvHi = uFrame < 0.60 ? Math.sin((Math.PI * uFrame) / 0.60) : 0.0;
             relOut += stepBiquad(relBpHi, gauss()) * invRelHiRms * bEnvHi * relScale * 0.596; // -4.5 dB crisp lip-parting puff
+            relOut = stepBiquad(lipRoll, relOut);
           }
         }
 
@@ -2168,7 +2180,7 @@ function decodeDm02(buf, options = {}) {
           cycGain = (1.0 + alt * 0.05 * creakGate) * cycRmsNorm;
           cycDtScale = 1.0 / (1.0 + alt * 0.004 * creakGate);
           const RdModal = computeModalRd(drvInst, f1Inst, nasInst, conInst);
-          const RdCyc = clamp(RdModal + 0.95 * relax + (-alt) * 0.02 * creakGate, 0.68, 2.15);
+          const RdCyc = clamp(RdModal + RELAX_RD * relax + (-alt) * 0.02 * creakGate, 0.68, 2.15);
           curLf = getLfCached(RdCyc);
 
           const jitScale = (1.0 + 0.25 * jawInst + 0.20 * softInst) * (1.0 - 0.30 * nasInst) * (1.0 + 0.85 * edgeInst);
@@ -2589,19 +2601,21 @@ function resolveDemonDm02(text, options = {}) {
         const m = ap[j], isClLast = ai === aps.length - 1 && j === M - 1, isApLast = j === M - 1;
         const uCl = totM > 1 ? cm / (totM - 1) : 0;
         const baseDrv = -26.2 - ai * 1.5 - 8.2 * Math.pow(uCl, 1.12) + 2.8 * Math.sin(Math.PI * Math.pow(uCl, 0.72));
+        // S8 trial: sustain declarative endings at -36 dB instead of
+        // dropping to -41.5 or below. Leave questions and short calls alone.
         const vDrv = totM <= 2 ? (cl.isComma ? (cm === 0 ? -27.8 : -30.0) : (cm === 0 ? -26.2 : -29.0))
-          : isClLast ? (cl.isQuestion ? clamp(baseDrv, -33.5, -28.5) : cl.isComma ? Math.min(baseDrv - 2.5, -36.5) : Math.min(baseDrv - 5.2, -41.5))
+          : isClLast ? (cl.isQuestion ? clamp(baseDrv, -33.5, -28.5) : cl.isComma ? Math.min(baseDrv - 2.5, -36.5) : -36.0)
           : (cm === totM - 2 && !cl.isQuestion && !cl.isComma ? baseDrv - 2.6 : baseDrv);
         const p0 = pNode[j], p1 = pNode[j + 1], syms = m.syms;
         const firstUnv = !VOWELS.has(syms[0]) && VOICELESS.has(syms[0]);
         const begin = events.length;
-        // Each additional written っ gets its own closure, using the existing
-        // 50 ms stop gap. The final っ keeps the original geminate rendering.
+        // Each additional written っ keeps its 50 ms hold.
+        // The final っ keeps the original geminate rendering.
         const extraGem = Math.max(0, m.gem - 1);
         for (let g = 0; g < extraGem; g++) events.push({ ms: scaleMs(50), sym: "sil" });
         for (let s = 0; s < syms.length; s++) {
           const sym = syms[s], isV = VOWELS.has(sym);
-          if (s === 0 && UNVOICED_STOPS.has(sym) && (m.gem || cm > 0)) events.push({ ms: scaleMs(m.gem ? 110 : 50), sym: "sil" });
+          if (s === 0 && UNVOICED_STOPS.has(sym) && (m.gem || cm > 0)) events.push({ ms: scaleMs(m.gem ? 110 : 20), sym: "sil" });
           if (isV && m.devoiced) { events.push({ ms: scaleMs(50), sym, voiced: false, driveDb: -58.0 }); continue; }
           const isGemFric = m.gem && s === 0 && FRICATIVES.has(sym);
           const durMs = isV ? (sym === "N" ? (m.long ? 130 : 80) : m.long ? 150 : m.preGem ? 55 : isClLast ? 115 : isApLast ? 95 : 85)
@@ -2622,7 +2636,7 @@ function resolveDemonDm02(text, options = {}) {
       }
     }
     // An utterance-final っ has no following consonant to lengthen.
-    // Give each trailing closure the existing unvoiced stop gap (50 ms).
+    // Keep 50 ms per trailing closure.
     for (let j=cl.items.length-1; j>=0 && cl.items[j].type==="sokuon"; j--) {
       marks.push({begin:events.length,end:events.length+1,k:"っ",gem:false,long:0});
       events.push({ms:scaleMs(50),sym:"sil"});
@@ -2670,7 +2684,7 @@ for (const m of marks) {
 }
 if(starts.some((t,i)=>i && t<=starts[i-1])) throw Error("invalid mora clock");
 if(process.argv[2]==="trace"){
-  console.log(JSON.stringify({source:"poidowl/TTS-LABO@8519dac",stationPatch:"S7",seed:20260419,hopMs:10,
+  console.log(JSON.stringify({source:"poidowl/TTS-LABO@8519dac",stationPatch:"S8",seed:20260419,hopMs:10,
     starts,marks,ticks,events:scoreEvents,wire:parseDm02Bytes(dm02).rows,
     limits:"Before decoder smoothing. Unattributed tuning constants have unknown provenance."}));
 }else{

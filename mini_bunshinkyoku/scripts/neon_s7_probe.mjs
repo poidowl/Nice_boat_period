@@ -1,5 +1,5 @@
 // Offline comparison. Supply trusted local checkouts and a previous decoder.
-// node scripts/neon_s7_probe.mjs CORE_DIR S6.cjs LINES.json
+// node scripts/neon_s7_probe.mjs CORE_DIR PREVIOUS.cjs LINES.json
 // Tested with TTS-LABO core@23c63aff and Helium@0b1a58bc
 // concepts/helium/results/core_gate_v23.json (14 rows), or a JSON kana array.
 // Core simulates 24 kHz with its own FIR. No live mix or Apple ASR here.
@@ -19,10 +19,14 @@ assert(lines.length && lines.every(s => typeof s === "string" && s.trim()), "Emp
 const previous = readFileSync(before, "utf8");
 const current = readFileSync(new URL("../src/kuda/genesis_8519dac.cjs", import.meta.url), "utf8");
 
-function render(source, text) {
-  const packet = execFileSync(process.execPath, ["-e", source, "--", text, "A"], {
+function run(source, text, mode) {
+  return execFileSync(process.execPath, ["-e", source, "--", text, mode], {
     maxBuffer: 6 * 1024 * 1024, timeout: 30000,
   });
+}
+
+function render(source, text) {
+  const packet = run(source, text, "A");
   const offset = 8 + 4 * packet.readUInt32LE(0);
   assert.equal(packet.readUInt32LE(offset - 4), 2, "Unexpected route");
   assert(packet.length > offset && (packet.length - offset) % (480 * 4) === 0);
@@ -37,7 +41,36 @@ function render(source, text) {
   assert(peak > 0 && peak <= 1, "Invalid decoder samples");
   // Match the comparison protocol at 48 kHz. Rust applies gain after decimation.
   const gain = Math.min(0.15 / Math.sqrt(energy / pcm.length), 0.86 / peak);
-  return { header: packet.subarray(0, offset), pcm: pcm.map(x => x * gain) };
+  const starts = Array.from({length: packet.readUInt32LE(0)}, (_, i) => packet.readUInt32LE(4 + i * 4));
+  assert(starts.every((t, i) => t * 480 < pcm.length && (!i || t > starts[i - 1])), text);
+  return { starts, pcm: pcm.map(x => x * gain) };
+}
+
+// Only a 50 -> 20 ms medial singleton closure may shift downstream onsets.
+// Repeated っ can contain 50 ms gaps too. Exclude them using the score.
+function checkClock(a, b, text) {
+  const old = JSON.parse(run(previous, text, "trace"));
+  const now = JSON.parse(run(current, text, "trace"));
+  assert.equal(old.hopMs, 10);
+  assert.equal(now.hopMs, old.hopMs);
+  assert.deepEqual(a.starts, old.starts, text);
+  assert.deepEqual(b.starts, now.starts, text);
+  assert.deepEqual(old.marks, now.marks, text);
+  assert.equal(old.events.length, now.events.length, text);
+  const cuts = [];
+  for (const [i, event] of old.events.entries()) {
+    const next = now.events[i];
+    assert.equal(next.sym, event.sym, text);
+    const singleton = event.sym === "sil" && event.ms === 50 &&
+      old.marks.some(m => m.begin === i && !m.gem && m.end > i + 1) &&
+      ["k", "t", "p", "ch", "ts"].includes(old.events[i + 1]?.sym);
+    assert.equal(next.ms, singleton ? 20 : event.ms, text);
+    if (singleton) cuts.push(old.ticks[i]);
+  }
+  const adjusted = a.starts.map(t => t - 3 * cuts.filter(start => start < t).length);
+  assert.deepEqual(adjusted, b.starts, text);
+  assert.equal(a.pcm.length - b.pcm.length, cuts.length * 3 * 480, text);
+  return cuts.length;
 }
 
 function measure(gate) {
@@ -45,6 +78,11 @@ function measure(gate) {
     passed: gate.passedCount, total: gate.totalChecks, failed: gate.failedIds,
     events: gate.raw.mimi.rules.SOLO.events,
     blindPct: gate.observations.blindAsr.accuracyPct,
+    expected: gate.raw.blindAsr.expectedTokens,
+    decoded: gate.raw.blindAsr.decodedTokens,
+    f2MinusMudDb: gate.raw.blindAsr.f2MinusMudDb,
+    vowelSpanDb: gate.raw.blindAsr.cochlearVowelSpanDb,
+    yodelChimera: gate.raw.yodelChimera,
     caressPct: gate.raw.caress.caressScorePct,
     driftDb: gate.raw.sobriety.plateauDriftDb,
   };
@@ -53,8 +91,7 @@ function measure(gate) {
 const rows = [];
 for (const text of lines) {
   const a = render(previous, text), b = render(current, text);
-  assert.deepEqual(a.header, b.header, text);
-  assert.equal(a.pcm.length, b.pcm.length, text);
+  const shorterClosures = checkClock(a, b, text);
   const results = {};
   for (const [label, { pcm }] of [["before", a], ["after", b]]) {
     results[label] = {
@@ -63,16 +100,23 @@ for (const text of lines) {
     };
   }
   rows.push(results);
-  console.log(JSON.stringify({ text, ...results }));
+  console.log(JSON.stringify({ text, shorterClosures, ...results }));
 }
 
 for (const label of ["before", "after"]) {
   for (const rate of ["wide", "core24"]) {
     const batch = rows.map(r => r[label][rate]);
     const count = id => batch.filter(r => r.failed.includes(id)).length;
+    // A count deficit proves at least that many misses. Counts alone
+    // cannot locate substitutions or catch a loss offset by an insertion.
+    const qs = tokens => tokens.filter(t => t === "Q").length;
     const mean = key => batch.reduce((s, r) => s + r[key], 0) / batch.length;
     console.log(JSON.stringify({
       label, rate, lines: batch.length, mimiFailures: count("MIMI_01"),
+      yodelFailures: rate === "core24" ? count("MANIFOLD_YODEL_CHIM") : undefined,
+      spuriousQOnPlainLines: batch.filter(r => !r.expected.includes("Q"))
+        .reduce((n, r) => n + qs(r.decoded), 0),
+      missingQMin: batch.reduce((n, r) => n + Math.max(0, qs(r.expected) - qs(r.decoded)), 0),
       vowelFailures: count("VOWEL_SOBRIETY"), meanPassed: mean("passed"),
       total: batch[0].total, blindPct: mean("blindPct"), caressPct: mean("caressPct"),
     }));
