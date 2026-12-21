@@ -788,6 +788,15 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - files: -
 - off: none named
 
+## df46bcf 2026-12-21 18:46 JST - ぬくみ Neon Genesis S14「ほんと…？」で消えていた疑問の抑揚を戻す
+- files: mini_bunshinkyoku/scripts/neon_s9.test.mjs, mini_bunshinkyoku/src/kuda/genesis_8519dac.cjs
+- off: none named
+
+## 0089ea7 2026-12-21 18:46 JST - Merge pull request #193 from poidowl/fix/neon-s14-ellipsis-question-3b80541
+  ぬくみ Neon Genesis S14「ほんと…？」で消えていた疑問の抑揚を戻す
+- files: -
+- off: none named
+
 ## Off switches referenced in code
 
 - air_watch.off: live dir absent; in mini_bunshinkyoku/scripts/air_watch.py
