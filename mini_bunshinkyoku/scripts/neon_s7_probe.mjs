@@ -1,7 +1,7 @@
 // Offline comparison. Supply trusted local checkouts and a previous decoder.
 // node scripts/neon_s7_probe.mjs CORE_DIR PREVIOUS.cjs LINES.json
 // Tested with TTS-LABO core@23c63aff and Helium@0b1a58bc
-// concepts/helium/results/core_gate_v23.json (14 rows), or a JSON kana array.
+// concepts/helium/results/core_gate_v23.json (14 rows), or scripts/testdata/neon_core_20.json.
 // Core simulates 24 kHz with its own FIR. No live mix or Apple ASR here.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
@@ -46,7 +46,7 @@ function render(source, text) {
   return { starts, pcm: pcm.map(x => x * gain) };
 }
 
-// S8 -> S9 must keep every gesture time. Only S7 -> S8/S9 may
+// From S8 onward, keep every gesture time. Only S7 -> S8+ may
 // move downstream onsets for a 50 -> 20 ms medial singleton closure.
 // Repeated っ can contain 50 ms gaps too. Exclude them using the score.
 function checkClock(a, b, text) {
@@ -58,7 +58,7 @@ function checkClock(a, b, text) {
   assert.deepEqual(b.starts, now.starts, text);
   assert.deepEqual(old.marks, now.marks, text);
   assert.equal(old.events.length, now.events.length, text);
-  if (old.stationPatch === "S8") {
+  if (old.stationPatch !== "S7") {
     assert.deepEqual(now.ticks, old.ticks, text);
     assert.deepEqual(b.starts, a.starts, text);
     assert.equal(a.pcm.length, b.pcm.length, text);
@@ -91,6 +91,8 @@ function measure(gate) {
     yodelChimera: gate.raw.yodelChimera,
     caressPct: gate.raw.caress.caressScorePct,
     driftDb: gate.raw.sobriety.plateauDriftDb,
+    medianD: gate.observations.cinderella.medianD,
+    yata: gate.raw.yata.falsifiers.filter(f => f.triggered).map(f => f.id),
   };
 }
 
@@ -120,6 +122,15 @@ for (const label of ["before", "after"]) {
     console.log(JSON.stringify({
       label, rate, lines: batch.length, mimiFailures: count("MIMI_01"),
       yodelFailures: rate === "core24" ? count("MANIFOLD_YODEL_CHIM") : undefined,
+      survivalFailures: rate === "core24" ? count("ONAIR_24K_SURVIVAL") : undefined,
+      apparitionFailures: rate === "core24" ? count("SPECTRAL_APPARITION") : undefined,
+      cinderellaFailures: count("CINDERELLA_GLASSBOX"), caressFailures: count("AIR_CARESS_1D"),
+      blindPasses: batch.length - count("BLIND_PHONEME_ASR"),
+      meanMedianD: batch.every(r => Number.isFinite(r.medianD)) ? mean("medianD") : null,
+      meanF2MinusMudDb: mean("f2MinusMudDb"),
+      f80Failures: batch.filter(r => r.yata.some(id => id.startsWith("F80_"))).length,
+      f88Failures: batch.filter(r => r.yata.some(id => id.startsWith("F88_"))).length,
+      excessQMin: batch.reduce((n, r) => n + Math.max(0, qs(r.decoded) - qs(r.expected)), 0),
       spuriousQOnPlainLines: batch.filter(r => !r.expected.includes("Q"))
         .reduce((n, r) => n + qs(r.decoded), 0),
       missingQMin: batch.reduce((n, r) => n + Math.max(0, qs(r.expected) - qs(r.decoded)), 0),

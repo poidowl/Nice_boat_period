@@ -32,13 +32,56 @@ function power(pcm, fromMs, toMs, high = false) {
   return sum / ((toMs - fromMs) * 48);
 }
 
-test("きって keeps a weak vowel before the closure, きて stays devoiced", () => {
+test("きって voices the whole short vowel, きて only its tail", () => {
   const single = render("きて", [60, 170]);
   const double = render("きって", [60, 170, 280]);
   const vowel = power(double, 120, 170);
-  assert(vowel > 10 * power(single, 120, 170));
+  assert(power(double, 120, 135) > 10 * power(single, 120, 135));
+  assert(power(single, 145, 165) > 10 * power(single, 120, 135));
+  assert(vowel > power(single, 120, 170));
   assert(vowel > 100 * power(double, 190, 260));
   assert(vowel < power(double, 360, 410));
+});
+
+test("あした and すきな have a 30 ms nucleus without moving the next closure", () => {
+  const line = "あした、すきなところへいこう。";
+  const trace = JSON.parse(run(line, "trace"));
+  const pcm = render(line, [60, 150, 330, 710, 900, 1070, 1200, 1370, 1540, 1650, 1750, 1840, 1990]);
+  assert.equal(pcm.length, 2150 * 48);
+  for (const [mora, sym, start] of [["し", "i", 28], ["す", "u", 85]]) {
+    const k = trace.marks.find(m => m.k === mora).end - 1;
+    assert.equal(trace.events[k].sym, sym);
+    assert.equal(trace.ticks[k], start);
+    assert.deepEqual(trace.events[k + 1], { ms: 20, sym: "sil" });
+    const rows = trace.wire.slice(start, trace.ticks[k + 1]);
+    assert.deepEqual(rows.map(r => r.f0 > 0), [false, false, true, true, true]);
+    assert(rows.slice(0, 2).every(r => r.constr === 5 / 15 && r.driveDb < -57));
+    assert(rows.slice(2).every(r => r.constr === 0 && r.driveDb > -41 && r.driveDb < -34));
+    const t = start * 10;
+    const nucleus = power(pcm, t + 25, t + 45);
+    assert(nucleus > 10 * power(pcm, t, t + 15));
+    assert(nucleus > 100 * power(pcm, t + 55, t + 65));
+  }
+});
+
+test("です and ます keep a fully unvoiced す at a comma and at sentence end", () => {
+  const { marks, events, ticks, wire } = JSON.parse(run("です、わかります。", "trace"));
+  const endings = marks.filter(m => m.k === "す");
+  assert.equal(endings.length, 2);
+  for (const { end } of endings) {
+    assert.equal(events[end - 1].sym, "u");
+    const rows = wire.slice(ticks[end - 1], ticks[end]);
+    assert.equal(rows.length, 5);
+    assert(rows.every(r => r.f0 === 0 && r.driveDb < -57));
+  }
+});
+
+test("あっ eases into the vowel without filling the 110 ms closure", () => {
+  const pcm = render("あっというまに、あさになったね。",
+    [60, 120, 230, 380, 470, 560, 700, 1050, 1140, 1370, 1510, 1610, 1720, 1860]);
+  const body = power(pcm, 90, 110);
+  assert(power(pcm, 70, 90) < 1.2 * body);
+  assert(body > 100 * power(pcm, 150, 200));
 });
 
 test("only /tt/ shifts the treble from the burst into aspiration", () => {
@@ -54,9 +97,9 @@ test("only /tt/ shifts the treble from the burst into aspiration", () => {
   }
 });
 
-test("the S9 trace and packet preserve the shared long-vowel clock", () => {
+test("the S10 trace and packet preserve the shared long-vowel clock", () => {
   const trace = JSON.parse(run("えっえー", "trace"));
-  assert.equal(trace.stationPatch, "S9");
+  assert.equal(trace.stationPatch, "S10");
   assert.deepEqual(trace.starts, [6, 12, 17, 22]);
   const pcm = render("えっえー", trace.starts.map(t => t * trace.hopMs));
   assert.equal(pcm.length, trace.wire.length * 480);
