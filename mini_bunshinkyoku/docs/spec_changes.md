@@ -678,6 +678,10 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - files: mini_bunshinkyoku/scripts/auto_sync_minimal.sh, mini_bunshinkyoku/scripts/proof/neon_sokuon.smt2, mini_bunshinkyoku/src/ear_helpers.rs, mini_bunshinkyoku/src/factcheck.rs, mini_bunshinkyoku/src/house_band.rs, mini_bunshinkyoku/src/kuda/genesis_8519dac.cjs, mini_bunshinkyoku/src/kuda/neon.rs, mini_bunshinkyoku/src/layout.rs, mini_bunshinkyoku/src/layout_tests.rs, mini_bunshinkyoku/src/main.rs, mini_bunshinkyoku/src/nukumi_outfit.rs, mini_bunshinkyoku/src/selfportrait.rs, mini_bunshinkyoku/src/stage.rs, mini_bunshinkyoku/src/tts_live.rs
 - off: none named
 
+## b768925 2026-12-21 09:57 JST - ぬくみ Neon Genesis S7 母音の立ち上がりを戻し、破裂音の帯域境界を滑らかに (#182)
+- files: mini_bunshinkyoku/scripts/neon_s7_probe.mjs, mini_bunshinkyoku/src/kuda/genesis_8519dac.cjs, mini_bunshinkyoku/src/kuda/neon.rs, mini_bunshinkyoku/src/main.rs
+- off: none named
+
 ## Off switches referenced in code
 
 - air_watch.off: live dir absent; in mini_bunshinkyoku/scripts/air_watch.py
