@@ -670,6 +670,14 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - files: mini_bunshinkyoku/scripts/neon_s6_probe.py, mini_bunshinkyoku/src/kuda/genesis_8519dac.cjs, mini_bunshinkyoku/src/kuda/neon.rs, mini_bunshinkyoku/src/main.rs
 - off: none named
 
+## 5b1cbdc 2026-12-21 09:40 JST - 連続する「っ」を落とさず、配信前の回帰検査に入れる (#179)
+  * fix(mc): preserve repeated sokuon and gate live route before swap
+  * fix(ship): restore strict full gate and integrate S6
+  ---------
+  Co-authored-by: poidowl <9944334+poidowl@users.noreply.github.com>
+- files: mini_bunshinkyoku/scripts/auto_sync_minimal.sh, mini_bunshinkyoku/scripts/proof/neon_sokuon.smt2, mini_bunshinkyoku/src/ear_helpers.rs, mini_bunshinkyoku/src/factcheck.rs, mini_bunshinkyoku/src/house_band.rs, mini_bunshinkyoku/src/kuda/genesis_8519dac.cjs, mini_bunshinkyoku/src/kuda/neon.rs, mini_bunshinkyoku/src/layout.rs, mini_bunshinkyoku/src/layout_tests.rs, mini_bunshinkyoku/src/main.rs, mini_bunshinkyoku/src/nukumi_outfit.rs, mini_bunshinkyoku/src/selfportrait.rs, mini_bunshinkyoku/src/stage.rs, mini_bunshinkyoku/src/tts_live.rs
+- off: none named
+
 ## Off switches referenced in code
 
 - air_watch.off: live dir absent; in mini_bunshinkyoku/scripts/air_watch.py
