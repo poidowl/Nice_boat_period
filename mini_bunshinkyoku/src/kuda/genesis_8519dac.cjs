@@ -1123,10 +1123,10 @@ function pctArr(arr, q) {
 // A brief spike can fit inside a single 2.5 ms frame. Trim only the
 // part above the local treble envelope, with a 2 ms shoulder either side.
 function smoothTreble(out, sr) {
-  const hop = Math.round(sr / 1000);
+  const hop = Math.round(sr / 2000);
   const band = new Float32Array(out.length);
   const hp = makeBiquad();
-  setHP2(hp, 2400, Math.SQRT1_2, sr);
+  setHP2(hp, 2800, Math.SQRT1_2, sr);
   for (let i = 0; i < out.length; i++) band[i] = stepBiquad(hp, out[i]);
   hp.z1 = hp.z2 = 0;
   const power = new Float64Array(Math.ceil(out.length / hop));
@@ -1135,31 +1135,33 @@ function smoothTreble(out, sr) {
     band[i] = x;
     power[Math.floor(i / hop)] += x * x;
   }
+  // Overlap 1 ms energy windows by half to catch peaks straddling a boundary.
+  for (let i = 0; i + 1 < power.length; i++) power[i] = (power[i] + power[i + 1]) * 0.5;
   const gain = new Float64Array(power.length).fill(1);
   // Compare with the local 15 ms median and the louder 20–40 ms
-  // flank. Take the larger correction once, capped at 5 dB.
-  const window = new Float64Array(15);
+  // flank. Take the larger correction once, capped at 7 dB.
+  const window = new Float64Array(29);
   const db = power.map(x => 10 * Math.log10(x / hop + 1e-10));
-  for (let i = 7; i + 7 < power.length; i++) {
+  for (let i = 14; i + 15 < power.length; i++) {
     if (power[i] < hop * 1e-8) continue;
-    window.set(power.subarray(i - 7, i + 8));
-    let excess = 10 * Math.log10(power[i] / Math.max(hop * 1e-9, window.sort()[7])) - 5;
-    if (i >= 40 && i + 40 < power.length) {
+    window.set(power.subarray(i - 14, i + 15));
+    let excess = 10 * Math.log10(power[i] / Math.max(hop * 1e-9, window.sort()[14])) - 5;
+    if (i >= 80 && i + 80 < power.length) {
       let head = 0, tail = 0;
-      for (let j = 20; j < 40; j++) {
+      for (let j = 40; j < 80; j += 2) {
         head += db[i - j];
         tail += db[i + j];
       }
       excess = Math.max(excess, db[i] - Math.max(head, tail) / 20 - 11);
     }
     if (excess <= 0) continue;
-    const reduction = 1 - dbToLin(-Math.min(5, 0.8 * excess));
-    for (let k = -2; k <= 2; k++) {
-      gain[i + k] = Math.min(gain[i + k], 1 - reduction * (0.5 + 0.5 * Math.cos(Math.PI * k / 3)));
+    const reduction = 1 - dbToLin(-Math.min(7, 1.4 * excess));
+    for (let k = -4; k <= 4; k++) {
+      gain[i + k] = Math.min(gain[i + k], 1 - reduction * (0.5 + 0.5 * Math.cos(Math.PI * k / 5)));
     }
   }
   for (let i = 0; i < out.length; i++) {
-    const t = i / hop - 0.5, j = Math.floor(t);
+    const t = i / hop - 1, j = Math.floor(t);
     out[i] += band[i] * (mix(gain[Math.max(0, j)], gain[Math.min(gain.length - 1, j + 1)], t - j) - 1);
   }
 }
@@ -2112,7 +2114,7 @@ function decodeDm02(buf, options = {}) {
           // separately. Keep the pre-release turbulence and /z, j/ intact.
           const tap = rawCon[i - 1] === 8 / 15 && rPlace === 11 / 15;
           const stop = rawCon[i - 1] === 9 / 15 && rPlace === 11 / 15;
-          relGainDb = tap ? -20.5 : stop ? -21.5 : -18.5;
+          relGainDb = tap ? -23.5 : stop ? -21.5 : -18.5;
         }
         setBandpass(relBp, relFc, relBw, sr);
         invRelRms = 1.0 / Math.sqrt((Math.PI * relBw) / sr);
