@@ -695,6 +695,30 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - files: -
 - off: none named
 
+## 915fc26 2026-12-21 10:56 JST - ぬくみ Neon Genesis S9 促音の手前に弱い母音を残し、短い高域の突起を抑える
+  Keep the S8 mora clock, including #184. Ease /tt/ into aspiration, support frication and oral vowels, and attenuate isolated treble peaks before the station mix. Add packet and clock regressions.
+- files: mini_bunshinkyoku/scripts/neon_s7_probe.mjs, mini_bunshinkyoku/scripts/neon_s9.test.mjs, mini_bunshinkyoku/src/kuda/genesis_8519dac.cjs, mini_bunshinkyoku/src/kuda/neon.rs, mini_bunshinkyoku/src/main.rs
+- off: none named
+
+## 93e133a 2026-12-21 11:23 JST - Merge pull request #185 from poidowl/mc/neon-s9-articulation
+  ぬくみ Neon Genesis S9 促音の輪郭を残し、短い高域の突起を抑える
+- files: -
+- off: none named
+
+## 2aa4f6f 2026-12-21 11:38 JST - ぬくみ Neon Genesis S10 無声子音の間に弱い母音を残し、高域の息と促音を調整
+  Keep the S9 clock and polite endings. Retain 30 ms of weak voicing in medial high vowels, ease isolated attacks, and clarify the release of /tt/. Trim open-vowel H1 and redistribute breath toward the upper bands. Include the 20-line Core comparison corpus and packet regressions.
+- files: mini_bunshinkyoku/scripts/neon_s7_probe.mjs, mini_bunshinkyoku/scripts/neon_s9.test.mjs, mini_bunshinkyoku/scripts/testdata/neon_core_20.json, mini_bunshinkyoku/src/kuda/genesis_8519dac.cjs, mini_bunshinkyoku/src/kuda/neon.rs, mini_bunshinkyoku/src/main.rs
+- off: none named
+
+## 3e225e1 2026-12-21 11:49 JST - Merge pull request #186 from poidowl/mc/neon-s10-vowel-cues
+  ぬくみ Neon Genesis S10 語中に弱い母音を残し、促音と高域の息を調整
+- files: -
+- off: none named
+
+## 8818b23 2026-12-21 12:03 JST - feat(lang-mix): add Statue of Liberty, Liberty Bell fanfare, and mint-blue subtitles for English prose leaks
+- files: mini_bunshinkyoku/scripts/manzai_guard.py, mini_bunshinkyoku/scripts/manzai_loop.py, mini_bunshinkyoku/scripts/render_sub_pgm.py, mini_bunshinkyoku/scripts/test_manzai_langmix.py, mini_bunshinkyoku/src/air.rs, mini_bunshinkyoku/src/audio.rs, mini_bunshinkyoku/src/main.rs, mini_bunshinkyoku/src/manzai.rs, mini_bunshinkyoku/src/panda.rs, mini_bunshinkyoku/src/stage.rs
+- off: manzai_en.off, manzai_langmix.off
+
 ## Off switches referenced in code
 
 - air_watch.off: live dir absent; in mini_bunshinkyoku/scripts/air_watch.py
@@ -735,7 +759,7 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - manzai_beep.off: live dir absent; in mini_bunshinkyoku/scripts/manzai_loop.py, mini_bunshinkyoku/scripts/test_manzai_beep.py
 - manzai_debayashi.off: live dir absent; in mini_bunshinkyoku/scripts/manzai_repo_dig.py, mini_bunshinkyoku/scripts/test_manzai_mastery.py, mini_bunshinkyoku/scripts/test_manzai_repo_dig.py
 - manzai_edgy.off: live dir absent; in mini_bunshinkyoku/scripts/manzai_loop.py, mini_bunshinkyoku/scripts/test_manzai_beep.py
-- manzai_en.off: live dir absent; in mini_bunshinkyoku/scripts/manzai_loop.py, mini_bunshinkyoku/scripts/test_manzai_mastery.py
+- manzai_en.off: live dir absent; in mini_bunshinkyoku/scripts/manzai_guard.py, mini_bunshinkyoku/scripts/manzai_loop.py, mini_bunshinkyoku/scripts/test_manzai_mastery.py
 - manzai_entertainer.off: live dir absent; in mini_bunshinkyoku/scripts/manzai_repo_dig.py, mini_bunshinkyoku/scripts/test_manzai_repo_dig.py
 - manzai_factcheck_trio.off: live dir absent; in mini_bunshinkyoku/scripts/manzai_repo_dig.py, mini_bunshinkyoku/scripts/test_manzai_repo_dig.py
 - manzai_lag_fix.off: live dir absent; in mini_bunshinkyoku/scripts/manzai_loop.py
