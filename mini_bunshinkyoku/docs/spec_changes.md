@@ -755,6 +755,10 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - files: -
 - off: none named
 
+## 1b29b66 2026-12-21 13:34 JST - ぬくみ Neon Genesis S13 読点の吸気を止め、強い「い」の音量を抑える
+- files: mini_bunshinkyoku/scripts/neon_s9.test.mjs, mini_bunshinkyoku/src/kuda/genesis_8519dac.cjs, mini_bunshinkyoku/src/kuda/neon.rs, mini_bunshinkyoku/src/main.rs
+- off: none named
+
 ## b00a43c 2026-12-21 13:44 JST - fix(deploy): reject blank or wrong build stamps before swap
 - files: mini_bunshinkyoku/build.rs, mini_bunshinkyoku/scripts/auto_sync_minimal.sh, mini_bunshinkyoku/scripts/build_stamp_contract.py, mini_bunshinkyoku/scripts/proof/build_stamp.smt2, mini_bunshinkyoku/scripts/test_build_stamp_contract.py, mini_bunshinkyoku/src/main.rs
 - off: none named
@@ -762,6 +766,17 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 ## 105738d 2026-12-21 13:44 JST - Merge pull request #191 from poidowl/fix/build-stamp-contract-20261221
   出荷前に本物の版番号と更新時刻を照合する
 - files: -
+- off: none named
+
+## 358c7f4 2026-12-21 14:02 JST - ぬくみ Neon Genesis S14 読点と強い「い」の抑制を保ち、高域の息を少し戻す
+  Keep the S13 pause floor and source trim. Raise the high-front air coefficient from -1 to +1 dB and cloud noise from 0.48 to 0.54. Cover らららら、らららら in the quiet-pause test.
+  Core 24 kHz mean 9.75 to 10.05 on 20 lines, 8.59 to 8.61 on 121. Extra Q counts remain 11 and 47. Attack AIR_CARESS failures rise from 44 to 48.
+- files: mini_bunshinkyoku/scripts/neon_s9.test.mjs, mini_bunshinkyoku/src/kuda/genesis_8519dac.cjs, mini_bunshinkyoku/src/kuda/neon.rs, mini_bunshinkyoku/src/main.rs
+- off: none named
+
+## 2719459 2026-12-21 14:03 JST - Merge pull request #190 from poidowl/mc/neon-s13-quiet
+  ぬくみ Neon Genesis S13・S14 読点を静かにし、強い「い」を抑えて高域の息を調整
+- files: mini_bunshinkyoku/src/main.rs
 - off: none named
 
 ## Off switches referenced in code
