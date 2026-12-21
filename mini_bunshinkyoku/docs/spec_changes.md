@@ -746,6 +746,15 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - files: -
 - off: none named
 
+## f78d4fe 2026-12-21 13:15 JST - fix(deploy): include M6 local Node bin in remote gate PATH
+- files: mini_bunshinkyoku/scripts/auto_sync_minimal.sh
+- off: none named
+
+## 879c401 2026-12-21 13:16 JST - Merge pull request #189 from poidowl/fix/m6-node-path-20261221
+  M6の出荷ゲートでNodeを見つける
+- files: -
+- off: none named
+
 ## Off switches referenced in code
 
 - air_watch.off: live dir absent; in mini_bunshinkyoku/scripts/air_watch.py
