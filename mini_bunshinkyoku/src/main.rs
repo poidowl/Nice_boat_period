@@ -69,8 +69,6 @@ struct Config {
     repo_dir: PathBuf,
     work_dir: PathBuf,
     scripts_dir: PathBuf,
-    shelf_dir: PathBuf,
-    shelf_history: Option<PathBuf>,
     target: AirTarget,
     llm_url: Option<String>,
     llm_model: String,
@@ -100,8 +98,6 @@ fn parse_args() -> Result<Config, String> {
     let repo_dir = resolve_repo_dir();
     let mut work_dir = PathBuf::from("./work");
     let mut scripts_dir_override: Option<PathBuf> = None;
-    let mut shelf_dir_override: Option<PathBuf> = None;
-    let mut shelf_history: Option<PathBuf> = None;
     let mut out_mp4 = PathBuf::from("./work/air_preview.mp4");
     let mut from_obs = false;
     let mut doctor_obs = false;
@@ -129,15 +125,10 @@ fn parse_args() -> Result<Config, String> {
                     scripts_dir_override = Some(PathBuf::from(v));
                 }
             }
-            "--shelf-dir" | "--shelf" => {
-                if let Some(v) = args.next() {
-                    shelf_dir_override = Some(PathBuf::from(v));
-                }
-            }
-            "--shelf-history" => {
-                if let Some(v) = args.next() {
-                    shelf_history = Some(PathBuf::from(v));
-                }
+            // Legacy options still accepted by launch scripts. The current live
+            // path does not consume shelf scripts or track shelf history.
+            "--shelf-dir" | "--shelf" | "--shelf-history" => {
+                let _ = args.next();
             }
             "--out" => {
                 if let Some(v) = args.next() {
@@ -278,14 +269,11 @@ fn parse_args() -> Result<Config, String> {
             }
         }
     };
-    let shelf_dir = shelf_dir_override.unwrap_or_else(|| work_dir.join("shelf"));
 
     Ok(Config {
         repo_dir,
         work_dir,
         scripts_dir,
-        shelf_dir,
-        shelf_history,
         target,
         llm_url,
         llm_model,
@@ -341,8 +329,8 @@ fn print_usage() {
            --obs-config-dir <DIR>   Override OBS Studio config directory\n\
            --out <MP4>              Local preview MP4 output path (default: ./work/air_preview.mp4)\n\
            --work <DIR>             Working directory for STOP, now.txt, voices.json (default: ./work)\n\
-           --shelf-dir <DIR>        Skit shelf directory (default: <work>/shelf)\n\
-           --shelf-history <PATH>   Persistent history file to avoid repeating recent skits\n\
+           --shelf-dir <DIR>        Legacy shelf directory (accepted for compatibility)\n\
+           --shelf-history <PATH>   Legacy shelf history (accepted for compatibility)\n\
            --scripts <DIR>          Scripts directory containing render_sub_pgm.py (default: ./scripts)\n\
            --llm-url <URL>          Optional OpenAI-compatible /v1/chat/completions endpoint\n\
            --llm-model <NAME>       Model name for --llm-url (default: Qwen3-30B-A3B-Instruct-2507-4bit)\n\
@@ -3031,6 +3019,7 @@ fn english_through_fuse(outcome: GateOutcome, english: &[&str]) -> GateOutcome {
     outcome
 }
 
+#[cfg(test)]
 fn gate_and_factcheck_utterance(
     spk: &str,
     raw_line: &str,

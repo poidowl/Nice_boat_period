@@ -2476,15 +2476,15 @@ function splitClauses(moras) {
 
 function buildClauseAps(items) {
   const aps = [[]];
-  let pendGem = false, lastMora = null;
+  let pendGem = 0, lastMora = null;
   for (let i = 0; i < items.length; i++) {
     const it = items[i];
     if (it.type === "bound") { if (aps.at(-1).length) aps.push([]); continue; }
-    if (it.type === "sokuon") { if (lastMora) { pendGem = true; lastMora.preGem = true; } continue; }
+    if (it.type === "sokuon") { pendGem++; if (lastMora) lastMora.preGem = true; continue; }
     const nextK = items.slice(i + 1).find((x) => x.type === "mora")?.k ?? "";
     const curAp = aps.at(-1);
     const m = { k: it.k, syms: [...it.syms], long: it.long || 0, acc: Boolean(it.acc), gem: pendGem };
-    pendGem = false;
+    pendGem = 0;
     const isOhayo = m.k === "は" && lastMora?.k === "お" && nextK === "よ";
     const isTopic = (m.k === "は" || m.k === "へ") && !isOhayo && curAp.length >= 1 && !NON_PARTICLE_NEXT.has(nextK);
     if (isTopic) m.syms = m.k === "は" ? ["w", "a"] : ["e"];
@@ -2574,6 +2574,10 @@ function resolveDemonDm02(text, options = {}) {
         const p0 = pNode[j], p1 = pNode[j + 1], syms = m.syms;
         const firstUnv = !VOWELS.has(syms[0]) && VOICELESS.has(syms[0]);
         const begin = events.length;
+        // Each additional written っ gets its own closure, using the existing
+        // 50 ms stop gap. The final っ keeps the original geminate rendering.
+        const extraGem = Math.max(0, m.gem - 1);
+        for (let g = 0; g < extraGem; g++) events.push({ ms: scaleMs(50), sym: "sil" });
         for (let s = 0; s < syms.length; s++) {
           const sym = syms[s], isV = VOWELS.has(sym);
           if (s === 0 && UNVOICED_STOPS.has(sym) && (m.gem || cm > 0)) events.push({ ms: scaleMs(m.gem ? 110 : 50), sym: "sil" });
@@ -2592,7 +2596,7 @@ function resolveDemonDm02(text, options = {}) {
           }
           events.push(ev);
         }
-        marks.push({begin,end:events.length,k:m.k,gem:m.gem,long:m.long});
+        marks.push({begin,end:events.length,k:m.k,gem:Boolean(m.gem),gemCount:m.gem,long:m.long});
         cm++;
       }
     }
@@ -2627,9 +2631,15 @@ for (const m of marks) {
   let start=ticks[m.begin], end=ticks[m.end];
   // A geminate shares the closure/frication with the next mora.
   if(m.gem){
+    const extra = Math.max(0, m.gemCount - 1);
+    // Extra closures have distinct onsets; project the last geminate just
+    // as before, so a single っ preserves the old waveform and clock.
+    for (let g=0; g<extra; g++) starts.push(ticks[m.begin+g]);
+    const gemBegin=m.begin+extra;
+    start=ticks[gemBegin];
     starts.push(start);
-    const first=ticks[m.begin+1];
-    start=scoreEvents[m.begin].sym==="sil" ? first : Math.floor((start+first)/2);
+    const first=ticks[gemBegin+1];
+    start=scoreEvents[gemBegin].sym==="sil" ? first : Math.floor((start+first)/2);
   }
   starts.push(start);
   // No acoustic boundaries inside a sustained vowel. Project each written

@@ -470,7 +470,7 @@ fn fnv1a_32(bytes: &[u8]) -> u32 {
     h
 }
 
-pub fn run_command_with_timeout(mut cmd: Command, timeout: Duration) -> Option<String> {
+pub fn run_command_with_timeout(cmd: Command, timeout: Duration) -> Option<String> {
     run_timed(cmd, timeout, false)
 }
 

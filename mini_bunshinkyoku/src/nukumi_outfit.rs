@@ -766,11 +766,6 @@ fn blend_px(buf: &mut [u8], x: i32, y: i32, c: [u8; 3], a: u8) {
     blend_px_wh(buf, WIDTH as i32, HEIGHT as i32, x, y, c, a);
 }
 
-fn draw_glyph_wh(buf: &mut [u8], buf_w: i32, buf_h: i32, i: usize, x: i32, y: i32, c: [u8; 3], a_scale: u8) {
-    let Some(cell) = glyph_cell(i) else { return };
-    draw_cell_wh(buf, buf_w, buf_h, cell, x, y, c, a_scale);
-}
-
 fn draw_cell_wh(buf: &mut [u8], buf_w: i32, buf_h: i32, cell: &[u8], x: i32, y: i32, c: [u8; 3], a_scale: u8) {
     for gy in 0..GLYPH_CELL {
         for gx in 0..GLYPH_CELL {
@@ -924,12 +919,6 @@ pub fn draw_ui_text_clip(
         }
     }
     drawn
-}
-
-/// One glyph cell box-filtered down to `size` x `size` px (for headings that must fit a column).
-fn draw_glyph_scaled(buf: &mut [u8], buf_w: i32, buf_h: i32, i: usize, x: i32, y: i32, c: [u8; 3], size: i32) {
-    let Some(cell) = glyph_cell(i) else { return };
-    draw_cell_scaled(buf, buf_w, buf_h, cell, x, y, c, size);
 }
 
 fn draw_cell_scaled(buf: &mut [u8], buf_w: i32, buf_h: i32, cell: &[u8], x: i32, y: i32, c: [u8; 3], size: i32) {
