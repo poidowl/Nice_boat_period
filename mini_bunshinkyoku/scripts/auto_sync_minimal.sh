@@ -43,20 +43,41 @@ PY
   fi
 }
 
-# Regenerate docs/spec_changes.md from git log; commit+push it only when it changed and only that file.
-# Doc-only commits are skipped by the generator, so this never loops. Off: <live>/spec_changes_doc.off
-spec_changes_doc_tick() {
+# Publish generated docs from a separate index and commit. Neither success
+# nor failure creates a local branch commit or changes a hand-edited file.
+spec_changes_doc_tick() (
   local repo_dir="$1" live_work_dir="$2" branch="$3" doc="mini_bunshinkyoku/docs/spec_changes.md"
   [ -f "$live_work_dir/spec_changes_doc.off" ] && return 0
   [ -f "$repo_dir/mini_bunshinkyoku/scripts/spec_changes_doc.py" ] || return 0
-  python3 "$repo_dir/mini_bunshinkyoku/scripts/spec_changes_doc.py" --repo "$repo_dir" --work "$live_work_dir" >/dev/null 2>&1 || return 0
-  [ "$(git -C "$repo_dir" rev-parse --abbrev-ref HEAD 2>/dev/null)" = "$branch" ] || return 0
-  if [ -n "$(git -C "$repo_dir" status --porcelain -- "$doc" 2>/dev/null)" ]; then
-    if git -C "$repo_dir" add -- "$doc" && git -C "$repo_dir" commit -q --only -m "docs: regenerate spec_changes.md from git log (auto)" -- "$doc"; then
-      git -C "$repo_dir" push -q origin "HEAD:$branch" 2>/dev/null && echo "[auto_sync] spec_changes.md regenerated and pushed" || echo "[auto_sync] spec_changes.md committed locally; push deferred"
-    fi
+  cd "$repo_dir" || return 0
+  [ "$(git symbolic-ref --short HEAD 2>/dev/null)" = "$branch" ] || return 0
+  local base dir blob tree commit
+  base="$(git rev-parse HEAD)" || return 0
+  [ "$base" = "$(git rev-parse "origin/$branch")" ] || return 0
+  dir="$(mktemp -d "${TMPDIR:-/tmp}/nice_boat_docs.XXXXXX")" || return 0
+  trap 'rm -rf "$dir"' EXIT
+  python3 mini_bunshinkyoku/scripts/spec_changes_doc.py --repo "$repo_dir" --work "$live_work_dir" \
+    --ref "$base" --output "$dir/spec_changes.md" >/dev/null 2>&1 || return 0
+  [ -f "$dir/spec_changes.md" ] || return 0
+  blob="$(git hash-object -w "$dir/spec_changes.md")" || return 0
+  [ "$blob" != "$(git rev-parse "$base:$doc" 2>/dev/null)" ] || return 0
+  export GIT_INDEX_FILE="$dir/index"
+  git read-tree "$base" || return 0
+  git update-index --add --cacheinfo "100644,$blob,$doc" || return 0
+  tree="$(git write-tree)" || return 0
+  commit="$(git commit-tree "$tree" -p "$base" -m "docs: regenerate spec_changes.md from git log (auto)")" || return 0
+  if git push -q origin "$commit:refs/heads/$branch" 2>/dev/null; then
+    echo "[auto_sync] spec_changes.md regenerated and pushed"
+  else
+    echo "[auto_sync] spec_changes.md push deferred (local branch unchanged)" >&2
   fi
-  return 0
+)
+
+# Do not let an uncommitted tracked edit become part of the broadcast
+# binary, even if Git could fast-forward around that edit.
+tracked_tree_clean() {
+  git diff --quiet --ignore-submodules=none -- &&
+    git diff --cached --quiet --ignore-submodules=none --
 }
 
 main() {
@@ -102,6 +123,14 @@ main() {
   local local_sha remote_sha
   local_sha="$(git rev-parse HEAD)"
   remote_sha="$(git rev-parse "origin/$branch")"
+
+  if ! tracked_tree_clean; then
+    local last_deployed
+    last_deployed="$(cat mini_bunshinkyoku/target/release/.deployed_sha 2>/dev/null || true)"
+    echo "[auto_sync] refusing update: tracked worktree or index changes; no checkout or broadcast changes" >&2
+    write_sync_status "$status_file" "error" "$local_sha" "$last_deployed" "tracked changes before sync; preserve and clean deployment checkout"
+    exit 1
+  fi
 
   if [ "$local_sha" != "$remote_sha" ]; then
     if git merge-base --is-ancestor "$local_sha" "$remote_sha"; then

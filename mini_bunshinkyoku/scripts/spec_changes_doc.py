@@ -24,6 +24,7 @@ def main():
     ap.add_argument("--work", default=str(Path.home() / "nukumi_mac_sozai" / "mini_live_work"))
     ap.add_argument("--since", default="2026-12-17 00:00")
     ap.add_argument("--ref", default="HEAD")
+    ap.add_argument("--output", type=Path)
     a = ap.parse_args()
     repo, work = Path(a.repo), Path(a.work)
     if (work / "spec_changes_doc.off").exists():
@@ -69,7 +70,7 @@ def main():
         out.append("- %s: live dir %s; in %s%s" % (name, live, ", ".join(src[:4]), " ..." if len(src) > 4 else ""))
     out.append("")
     text = "\n".join(out)
-    dst = repo / DOC
+    dst = a.output if a.output is not None else repo / DOC
     dst.parent.mkdir(parents=True, exist_ok=True)
     if dst.exists() and dst.read_text(encoding="utf-8") == text:
         return 0
