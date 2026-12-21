@@ -5128,7 +5128,7 @@ fn summit_mc_caller_accepts_loanwords_and_extended_holds() {
     };
     for raw in ["ウォーター", "うぉーたー", "ウェブ", "うぇぶ", "ウィンドウズ", "ねぇぇ", "ティ", "シェ"] {
         let utterance = go(raw);
-        assert!(matches!(utterance.voice_track.body, "Genesis / Neon 8519dac S10" | "Neon / DM02" | "Neon / DM02 + Genesis B") || utterance.voice_track.body == "AKINA / FS01 / Sparkless" || matches!(utterance.voice_track.body, "Genesis / MAXI / FS01" | "Genesis / MAXI + CLAUSE") || utterance.voice_track.body == expected_mc_route());
+        assert!(matches!(utterance.voice_track.body, "Genesis / Neon 8519dac S11" | "Neon / DM02" | "Neon / DM02 + Genesis B") || utterance.voice_track.body == "AKINA / FS01 / Sparkless" || matches!(utterance.voice_track.body, "Genesis / MAXI / FS01" | "Genesis / MAXI + CLAUSE") || utterance.voice_track.body == expected_mc_route());
         assert_eq!(utterance.samples.len() % 240, 0);
         assert!(!utterance.mouth.is_empty());
     }

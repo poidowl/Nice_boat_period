@@ -1,7 +1,7 @@
 // poidowl/TTS-LABO Neon 8519daca9ea1b210b6d79d41be56f2f95d1f6e28
 // neon/dm01/{dm02_body_codec,demon_dm02_resolver}.mjs. Decoder only.
-// Station S10: partial voicing between voiceless consonants, oral H1/F2
-// balance and faster upper-band breath variation. Keep the S9 clock.
+// Station S11: soften isolated attacks and fine treble peaks. Lower the
+// first two resonances together on rounded oral vowels. Keep S10 timing.
 // Station additions: reject unknown kana, observe event indices, export timing + optional trace.
 /*
 MIT License
@@ -601,8 +601,11 @@ function updateTractChain(ch, driveDb, f0, F1, F2, F3, nasal, constr, place, sr 
     (1.0 + 0.38 * nasal + 0.26 * constr + 0.14 * soft);
   const B3 = (126.0 + 26.0 * back) * (1.0 + 0.28 * nasal + 0.20 * constr + 0.08 * soft);
 
-  setRes(ch.f1, F1, B1, sr);
-  setRes(ch.f2, F2, B2, sr);
+  // Model lip extension as a joint F1/F2 shift. Fade it out for the
+  // closed /w/ glide and consonants. Use the same tract to normalize.
+  const oralRound = round * clamp(1 - constr * 4, 0, 1) * (1 - closeV);
+  setRes(ch.f1, F1 - 120 * oralRound, B1, sr);
+  setRes(ch.f2, F2 - 270 * oralRound, B2, sr);
   setRes(ch.f3, F3, B3, sr);
   setRes(ch.f4, 4200.0 + 35.0 * (1.0 - back), 350.0, sr);
 
@@ -1115,6 +1118,50 @@ function pctArr(arr, q) {
   return s[clamp(Math.floor((s.length - 1) * q), 0, s.length - 1)];
 }
 
+// A brief spike can fit inside a single 2.5 ms frame. Trim only the
+// part above the local treble envelope, with a 2 ms shoulder either side.
+function smoothTreble(out, sr) {
+  const hop = Math.round(sr / 1000);
+  const band = new Float32Array(out.length);
+  const hp = makeBiquad();
+  setHP2(hp, 2400, Math.SQRT1_2, sr);
+  for (let i = 0; i < out.length; i++) band[i] = stepBiquad(hp, out[i]);
+  hp.z1 = hp.z2 = 0;
+  const power = new Float64Array(Math.ceil(out.length / hop));
+  for (let i = out.length - 1; i >= 0; i--) {
+    const x = stepBiquad(hp, band[i]);
+    band[i] = x;
+    power[Math.floor(i / hop)] += x * x;
+  }
+  const gain = new Float64Array(power.length).fill(1);
+  // Compare with the local 15 ms median and the louder 20–40 ms
+  // flank. Take the larger correction once, capped at 5 dB.
+  const window = new Float64Array(15);
+  const db = power.map(x => 10 * Math.log10(x / hop + 1e-10));
+  for (let i = 7; i + 7 < power.length; i++) {
+    if (power[i] < hop * 1e-8) continue;
+    window.set(power.subarray(i - 7, i + 8));
+    let excess = 10 * Math.log10(power[i] / Math.max(hop * 1e-9, window.sort()[7])) - 5;
+    if (i >= 40 && i + 40 < power.length) {
+      let head = 0, tail = 0;
+      for (let j = 20; j < 40; j++) {
+        head += db[i - j];
+        tail += db[i + j];
+      }
+      excess = Math.max(excess, db[i] - Math.max(head, tail) / 20 - 11);
+    }
+    if (excess <= 0) continue;
+    const reduction = 1 - dbToLin(-Math.min(5, 0.8 * excess));
+    for (let k = -2; k <= 2; k++) {
+      gain[i + k] = Math.min(gain[i + k], 1 - reduction * (0.5 + 0.5 * Math.cos(Math.PI * k / 3)));
+    }
+  }
+  for (let i = 0; i < out.length; i++) {
+    const t = i / hop - 0.5, j = Math.floor(t);
+    out[i] += band[i] * (mix(gain[Math.max(0, j)], gain[Math.min(gain.length - 1, j + 1)], t - j) - 1);
+  }
+}
+
 // S9 trial: soften brief upper-band peaks while leaving sustained
 // frication and the low band alone. A forward/backward split keeps the
 // correction in phase. The extra 3.2 kHz filter is detector-only.
@@ -1545,7 +1592,11 @@ function decodeDm02(buf, options = {}) {
     const shortAttack = !prevIsUnv && isStopClosure[b] && len <= 6;
     const nOn = shortAttack ? Math.max(1, len - 1)
       : Math.min(prevIsUnv || rawNas[a] > 0.30 ? 3 : 4, Math.max(1, Math.floor(len * 0.65)));
-    const onDepth = prevIsUnv ? 12.5 : rawNas[a] > 0.30 ? 13.0 : 18.0;
+    // In a short voiced island between silences (えっ、でっか) the
+    // two ramps would compress most of the vowel into one sharp peak.
+    // Keep the closure silent and distribute the energy inside the vowel.
+    const isolated = !prevIsUnv && len <= 11 && b < nRows && !fUnvoiced[b];
+    const onDepth = isolated && len <= 6 ? 7 : prevIsUnv ? 12.5 : rawNas[a] > 0.30 ? 13.0 : 18.0;
 
     // Local offset hardness detector (strictly 0 on already-faded WTW where late drop >= 2.2 dB!)
     const nextIsSil = b < nRows && !fVoiced[b] && !fUnvoiced[b];
@@ -1558,8 +1609,9 @@ function decodeDm02(buf, options = {}) {
       clamp((rawDrive[b - 1] + 52.0) / 12.0, 0.0, 1.0) *
       clamp((2.2 - peakLateDrop) / 1.8, 0.0, 1.0);
     const isQuietOpenEnd = nextIsSil && !nextIsStopClo && rawDrive[b - 1] <= -35.5 && rawDrive[b - 1] >= -40.5;
-    const nOff = isQuietOpenEnd && len >= 8 ? 7 : 4;
-    const offDepth = isQuietOpenEnd && len >= 8 ? 12.5 : 9.0;
+    const slowEnd = !isolated && isQuietOpenEnd && len >= 8;
+    const nOff = slowEnd ? 7 : 4;
+    const offDepth = isolated ? (len <= 6 ? 1 : 4) : slowEnd ? 12.5 : 9.0;
     if (wOn > 0.25 || wOff > 0.25) {
       for (let i = a; i < b; i++) spanIsSynth[i] = 1;
     }
@@ -1601,7 +1653,7 @@ function decodeDm02(buf, options = {}) {
 
       // 3) Place-tracking oral stop/tap release burst & alveolar nasal release transient (F11)
       if (i > a && rawNas[i - 1] < 0.25 && conArr[i - 1] > 0.18 && conArr[i] < conArr[i - 1] - 0.08) {
-        releaseBurst[i] = clamp((conArr[i - 1] - conArr[i]) * 2.2, 0.0, 1.0);
+        releaseBurst[i] = (isolated ? 0.5 : 1) * clamp((conArr[i - 1] - conArr[i]) * 2.2, 0.0, 1.0);
         releasePlace[i] = rawPlc[i - 1];
       } else if (i > a && rawNas[i - 1] > 0.30 && rawNas[i] < 0.15 && rawPlc[i - 1] > 0.50) {
         releaseBurst[i] = 0.55;
@@ -2179,9 +2231,9 @@ function decodeDm02(buf, options = {}) {
         aspHpY1 = aspHpY;
         aspLpY1 += aAspLp * (aspHpY - aspLpY1);
         const aspRatio = (0.226 + 0.012 * jawInst + 0.145 * softInst + 0.015 * conInst) * clamp(1.0 - 0.78 * nasInst, 0.16, 1.0) * clamp(1.0 - 1.35 * relax, 0.0, 1.0);
-        // S10 trial: slightly less noise through the resonant tract.
+        // S11 trial: slightly less noise through the resonant tract.
         // Increasing it here also increased the pharyngeal comb.
-        const nAsp = 0.90 * aspLpY1 * invAspRms * aspRatio * perScale * eg;
+        const nAsp = 0.85 * aspLpY1 * invAspRms * aspRatio * perScale * eg;
 
         // Low-band glottal airflow breath (< 900 Hz, pre-cascade -> G10 HIR 0-1k in [25.5, 30.0] dB)
         loAspY1 = loAspG * (gauss() * (0.45 + 0.95 * ug)) + loAspA * loAspY1;
@@ -2212,7 +2264,7 @@ function decodeDm02(buf, options = {}) {
         // S5: normalized periodic partials plus flow-modulated noise.
         const cloudExc =
           (-0.52 * eLF * (1.0 + shimCur) * perScale * invCloudPer +
-            0.55 * gauss() * cloudMod * slowMod * invCloudNoiRms) *
+            0.6 * gauss() * cloudMod * slowMod * invCloudNoiRms) *
           cloudGain;
         const cloudOut = stepAirChain(cloudCh, cloudExc);
 
@@ -2398,9 +2450,9 @@ function decodeDm02(buf, options = {}) {
         const trimSibRight = isAntSib && i + 1 < nRows && fVoiced[i + 1] === 1;
         for (let s = 0; s < DM02_WIN; s++) {
           let w = UNVOICED_WINDOW[s];
-          // The release is short, so its overlap with aspiration is not
-          // a sine pair. Keep the original Hann fade-in on that half only.
-          if (lastBurst === i - 1 && s < hop) w *= w;
+          // Fade the first half with zero slope when there is no full
+          // preceding window. Keep the sine pairs inside the fricative.
+          if (s < hop && (lastBurst === i - 1 || !fUnvoiced[i - 1])) w *= w;
           if (trimSibLeft && s < hop) {
             const uL = (hop - s) / 144.0;
             w *= uL >= 1.0 ? 0.0 : 0.5 + 0.5 * Math.cos(Math.PI * uL);
@@ -2421,6 +2473,7 @@ function decodeDm02(buf, options = {}) {
   //              Airtight Voiceless Stop Occlusion + 20 Hz DC Blocker -> C^1 Soft Clipper
   // -------------------------------------------------------------------------
   softenTransients(out, sr);
+  smoothTreble(out, sr);
   const floorGauss = () => {
     const u1 = Math.max(1e-9, floorRng());
     const u2 = floorRng();
@@ -2781,7 +2834,7 @@ for (const m of marks) {
 }
 if(starts.some((t,i)=>i && t<=starts[i-1])) throw Error("invalid mora clock");
 if(process.argv[2]==="trace"){
-  console.log(JSON.stringify({source:"poidowl/TTS-LABO@8519dac",stationPatch:"S10",seed:20260419,hopMs:10,
+  console.log(JSON.stringify({source:"poidowl/TTS-LABO@8519dac",stationPatch:"S11",seed:20260419,hopMs:10,
     starts,marks,ticks,events:scoreEvents,wire:parseDm02Bytes(dm02).rows,
     limits:"Before decoder smoothing. Unattributed tuning constants have unknown provenance."}));
 }else{
