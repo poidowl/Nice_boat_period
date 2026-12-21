@@ -32,16 +32,9 @@ const { DM02_SR,DM02_HOP,buildDm02FromGestures,decodeDm02,parseDm02Bytes } = (()
  *
  * DM02 — Pure Physical `demon`-Instrument Format (`8 B / 10 ms = 6.4 kbps`).
  *
- * Subtraction-first ("削ぎ落とし") format design:
- *   Instead of encoding arbitrary 69-D spectra (which lets clumsy resolvers write non-demon
- *   chest buzz, dark /e/, vertical trenches, and smears sharp formant bells via global PCA),
- *   DM02 hardwires `demon`'s measured physical vocal instrument directly into the decoder:
- *     - Fixed effort/jaw-coupled exact Newton-solved Fant (1995) LF glottal derivative & Ug(tau) flow
- *     - Fixed 5-pole DF2T cascade vocal tract (F1..F5 + trachea/nasal/piriform zeros)
- *     - Fixed upper anatomy: `F4` (~4.2 kHz angel bell), `F5` (~4.88 kHz), Fant higher-pole
- *       correction, and `demon`'s invariant `7.25 kHz` piriform fossa canyon + `8.5–15 kHz` studio air
- *     - Pitch-synchronous glottal open-phase aspiration (voice + air fused in every glottal cycle)
- *     - Built-in local articulatory inertia & laryngeal aerodynamics (zero utterance-global drive switches)
+ * The station's "three" monitor retains vt_per, vt_breath and cloud_per.
+ * Keep random draws in the same order, including muted noise and OLA phases:
+ * later LF cycles and aspiration share the random stream with these paths.
  *
  *   Each 8-byte row (`10 ms`) exposes ONLY physiological gestures inside `demon`'s anatomy:
  *     [0..1] f0Q16         : 0 (unvoiced/silence) or 1..65535 -> [215..420 Hz]
@@ -1230,6 +1223,7 @@ function decodeDm02(buf, options = {}) {
   const totalSamples = nRows * hop;
   // Live PCM budget. Reject before allocating or rendering, never truncate speech.
   if (totalSamples > sr * 30) process.exit(42);
+  const three = options.three === true;
   const out = new Float32Array(totalSamples);
   const baseSeed = (options.seed ?? 20260419) >>> 0;
   const rng = makeRng(baseSeed);
@@ -2267,7 +2261,7 @@ function decodeDm02(buf, options = {}) {
         // Keep periodic excitation fixed as the cloud noise rises from 0.48.
         const cloudExc =
           (-0.52 * eLF * (1.0 + shimCur) * perScale * invCloudPer +
-            0.54 * gauss() * cloudMod * slowMod * invCloudNoiRms) *
+            (three ? 0 : 0.54) * gauss() * cloudMod * slowMod * invCloudNoiRms) *
           cloudGain;
         const cloudOut = stepAirChain(cloudCh, cloudExc);
 
@@ -2298,7 +2292,7 @@ function decodeDm02(buf, options = {}) {
           vFricOut = stepBiquad(vFricBp2, stepBiquad(vFricBp1, vfIn)) * invVfRms * vAlvAmt * dbToLin(drvInst - 19.5);
         }
 
-        out[baseIdx + s] += vtOut + cloudOut + airOut + relOut + vFricOut;
+        out[baseIdx + s] += three ? vtOut + cloudOut : vtOut + cloudOut + airOut + relOut + vFricOut;
 
         // Advance living mucosal clock & latch LF/F6 parameters STRICTLY at cycle wrap (phi >= TWO_PI -> C^0 exact!)
         phi1 += dPhi * cycDtScale * (1.0 + jitCur);
@@ -2331,7 +2325,7 @@ function decodeDm02(buf, options = {}) {
         out[baseIdx + s] +=
           stepTractChain(vt, 0.0) +
           stepAirChain(cloudCh, 0.0) +
-          stepAirChain(airCh, 0.0) +
+          (three ? 0 : stepAirChain(airCh, 0.0)) +
           stepBiquad(vFricBp2, stepBiquad(vFricBp1, 0.0)) * 0.0;
       }
     }
@@ -2413,7 +2407,7 @@ function decodeDm02(buf, options = {}) {
       }
       // br also spans the shoulders of a pause before a fricative.
       // Consume the same noise phases, but leave this gap to the room floor.
-      if (conI < 0.25) continue;
+      if (three || conI < 0.25) continue; // Skip both OLA windows after phase draws.
       if (isPlo) {
         // Split the same realization. No extra random phases, no global
         // EQ. Adjacent overlapping frames use identical gain at each dst.
@@ -2811,12 +2805,13 @@ function resolveDemonDm02(text, options = {}) {
 
 function synthesizeDemonDm02(text, options = {}) {
   const dm02 = resolveDemonDm02(text, options);
-  const pcm = decodeDm02(dm02, { seed: options.seed ?? 20260419 });
+  const pcm = decodeDm02(dm02, { seed: options.seed ?? 20260419, three: options.three });
   return { dm02, pcm, sr: DM02_SR, hop: DM02_HOP };
 }
 
 // Read the exact gesture clock. Never infer mora positions from rendered loudness.
-const {pcm,dm02}=synthesizeDemonDm02(process.argv[1]);
+const three = process.argv[2] === "three";
+const {pcm,dm02}=synthesizeDemonDm02(process.argv[1], {three});
 const ticks=[6]; // default leadMs=60
 for (const e of scoreEvents) ticks.push(ticks.at(-1)+Math.max(1,Math.round((e.ms??80)/10)));
 if ((ticks.at(-1)+8)*DM02_HOP!==pcm.length) throw Error("DM02 clock mismatch");
@@ -2857,7 +2852,7 @@ if(process.argv[2]==="trace"){
   const head=Buffer.alloc(8+4*starts.length);
   head.writeUInt32LE(starts.length);
   starts.forEach((t,i)=>head.writeUInt32LE(t,4+i*4));
-  head.writeUInt32LE(2,4+4*starts.length);
+  head.writeUInt32LE(three ? 3 : 2,4+4*starts.length);
   process.stdout.write(head);
   process.stdout.write(Buffer.from(pcm.buffer,pcm.byteOffset,pcm.byteLength));
 }
