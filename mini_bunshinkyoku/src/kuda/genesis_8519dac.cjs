@@ -2606,7 +2606,9 @@ function normalizeJa(text) {
   for (const [k, v] of KANJI_RULES) if (s.includes(k)) s = s.replaceAll(k, v);
   // The station already treats U+2026 as a sentence pause. Keep all morae.
   return s.replace(/[\u30a1-\u30f6]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0x60))
-    .replaceAll("…", "。");
+    .replaceAll("…", "。")
+    // splitClauses keeps the first pause. Give a trailing question its pitch.
+    .replace(/[。.]+(?=[?？])/g, "");
 }
 
 function kanaToMoras(text) {
