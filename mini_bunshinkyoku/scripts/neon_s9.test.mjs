@@ -105,26 +105,58 @@ test("えっ before a comma has a sustained nucleus and a quiet gap", () => {
   assert(power(pcm, 75, 100) > 100 * power(pcm, 155, 180));
 });
 
-test("お and こ concentrate more energy below 1.1 kHz than あ", () => {
-  // Hann-windowed power in two bands of a steady 100 ms vowel.
-  function ratio(line, starts, fromMs) {
-    const pcm = render(line, starts);
-    const n = 4800;
-    const window = Float64Array.from(pcm.subarray(fromMs * 48, fromMs * 48 + n),
-      (x, i) => x * (1 - Math.cos(2 * Math.PI * i / (n - 1))));
-    function band(lo, hi) {
-      let sum = 0;
-      for (let f = lo; f < hi; f += 10) {
-        const w = 2 * Math.PI * f / 48000;
-        let re = 0, im = 0;
-        for (let i = 0; i < n; i++) {
-          re += window[i] * Math.cos(w * i);
-          im += window[i] * Math.sin(w * i);
-        }
-        sum += re * re + im * im;
+// Compare Hann-windowed band powers within one audio segment.
+function bands(pcm, fromMs, durationMs) {
+  const n = durationMs * 48;
+  const window = Float64Array.from(pcm.subarray(fromMs * 48, fromMs * 48 + n),
+    (x, i) => x * (1 - Math.cos(2 * Math.PI * i / (n - 1))));
+  return (lo, hi) => {
+    let sum = 0;
+    for (let f = lo; f < hi; f += 10) {
+      const w = 2 * Math.PI * f / 48000;
+      let re = 0, im = 0;
+      for (let i = 0; i < n; i++) {
+        re += window[i] * Math.cos(w * i);
+        im += window[i] * Math.sin(w * i);
       }
-      return sum;
+      sum += re * re + im * im;
     }
+    return sum;
+  };
+}
+
+test("the fourth ら keeps its tap and the room floor fades after the vowel", () => {
+  const pcm = render("なななな、らららら。", [60, 190, 320, 450, 800, 910, 1020, 1130]);
+  assert.equal(pcm.length, 1350 * 48);
+  const tap = power(pcm, 1150, 1157, true);
+  const vowel = power(pcm, 1165, 1205, true);
+  assert(tap > vowel && tap < 7 * vowel);
+  assert(power(pcm, 1295, 1345, true) < power(pcm, 1270, 1290, true));
+  assert(power(pcm, 1340, 1350) < power(pcm, 1295, 1310) / 50);
+});
+
+test("さ retains more relative upper-band energy than し alongside an oral resonance", () => {
+  const pcm = render("さしすせそ。", [60, 290, 470, 700, 930]);
+  function ratio(start) {
+    const band = bands(pcm, start, 70);
+    return band(2400, 3600) / band(6000, 8500);
+  }
+  const sa = ratio(85);
+  assert(sa > 0.1 && sa < 1);
+  assert(ratio(315) > 1);
+});
+
+test("う concentrates more energy around 1.7 kHz than い", () => {
+  function ratio(line) {
+    const band = bands(render(line, [60, 130]), 90, 80);
+    return band(1350, 1890) / band(1900, 2350);
+  }
+  assert(ratio("うー。") > 4 * ratio("いー。"));
+});
+
+test("お and こ concentrate more energy below 1.1 kHz than あ", () => {
+  function ratio(line, starts, fromMs) {
+    const band = bands(render(line, starts), fromMs, 100);
     return band(800, 1100) / band(1100, 1500);
   }
   const open = ratio("あー。", [60, 130], 90);
@@ -171,9 +203,9 @@ test("a comma eases into a fricative without borrowing time from either clause",
   }
 });
 
-test("the S11 trace and packet preserve the shared long-vowel clock", () => {
+test("the S12 trace and packet preserve the shared long-vowel clock", () => {
   const trace = JSON.parse(run("えっえー", "trace"));
-  assert.equal(trace.stationPatch, "S11");
+  assert.equal(trace.stationPatch, "S12");
   assert.deepEqual(trace.starts, [6, 12, 17, 22]);
   const pcm = render("えっえー", trace.starts.map(t => t * trace.hopMs));
   assert.equal(pcm.length, trace.wire.length * 480);

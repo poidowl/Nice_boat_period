@@ -1,7 +1,7 @@
 // poidowl/TTS-LABO Neon 8519daca9ea1b210b6d79d41be56f2f95d1f6e28
 // neon/dm01/{dm02_body_codec,demon_dm02_resolver}.mjs. Decoder only.
-// Station S11: soften isolated attacks and fine treble peaks. Lower the
-// first two resonances together on rounded oral vowels. Keep S10 timing.
+// Station S12: distinguish close vowels, soften the releases and
+// balance the sibilants. Keep the S11 gesture and mora clocks.
 // Station additions: reject unknown kana, observe event indices, export timing + optional trace.
 /*
 MIT License
@@ -597,9 +597,12 @@ function updateTractChain(ch, driveDb, f0, F1, F2, F3, nasal, constr, place, sr 
 
   // Model lip extension as a joint F1/F2 shift. Fade it out for the
   // closed /w/ glide and consonants. Use the same tract to normalize.
-  const oralRound = round * clamp(1 - constr * 4, 0, 1) * (1 - closeV);
-  setRes(ch.f1, F1 - 120 * oralRound, B1, sr);
-  setRes(ch.f2, F2 - 270 * oralRound, B2, sr);
+  // Keep /u/ distinct from /i/ without pulling /w/ toward a vowel.
+  const openOral = clamp(1 - constr * 4, 0, 1);
+  const oralClose = closeBackU * clamp((F2 - 1400) / 400, 0, 1) * openOral;
+  const oralRound = round * openOral * (1 - closeV);
+  setRes(ch.f1, F1 - 120 * oralRound - 35 * oralClose - 120 * highFrontH * openOral, B1, sr);
+  setRes(ch.f2, F2 - 270 * oralRound - 300 * oralClose, B2, sr);
   setRes(ch.f3, F3, B3, sr);
   setRes(ch.f4, 4200.0 + 35.0 * (1.0 - back), 350.0, sr);
 
@@ -869,7 +872,9 @@ function evalDemonBodyUnvoicedPsdDb(freq, driveDb, F2, place, constr = 1.0, F3 =
     const sPeak = 22.0 * bell(freq, 7000.0, 950.0);
     const sLoCut = -34.0 * clamp((4800.0 - freq) / 2800.0, 0.0, 1.35);
     const sTop = freq > 8600.0 ? -34.0 * clamp((freq - 8600.0) / 1800.0, 0.0, 1.5) : 0.0;
-    const sCurve = sPeak + sLoCut + sTop;
+    // /s, ts/: share the fixed window power with a lower oral resonance.
+    const sBody = 20 - 10 * ((freq - 2950) / 700) ** 2;
+    const sCurve = Math.max(sPeak + sLoCut + sTop, sBody);
 
     // Postalveolar /sh, ch/: clean 4.18 kHz peak, zero loPop mud, clean 2.54/3.20 kHz restraint
     const shPeak = 22.0 * bell(freq, 4180.0, 620.0) + 4.5 * bell(freq, 5300.0, 700.0);
@@ -1300,9 +1305,7 @@ function decodeDm02(buf, options = {}) {
   const rawCon = Float64Array.from(conArr);
   const rawPlc = Float64Array.from(plcArr);
 
-  // -------------------------------------------------------------------------
   // Pass 1: Local Vocal-Tract Inertia, Coarticulation, Aerodynamics & Microprosody
-  // -------------------------------------------------------------------------
   // 1A) Physical jaw/tongue/velum inertia across contiguous voiced spans
   const smoothSpan = (arr, passes, alpha = 0.22) => {
     const tmp = new Float64Array(nRows);
@@ -1824,10 +1827,8 @@ function decodeDm02(buf, options = {}) {
     }
   }
 
-  // -------------------------------------------------------------------------
   // Pass 2: Exact Analytical Parseval Calibration of Glottal Excitation Gain
   //         for Shared 48 kHz DF2T Cascade Vocal Tract
-  // -------------------------------------------------------------------------
   const halfN = FFT_N >> 1;
   const kExhHp = Math.tan((Math.PI * 380.0) / sr);
   const exhHpG = 1.0 / (1.0 + kExhHp);
@@ -1913,13 +1914,11 @@ function decodeDm02(buf, options = {}) {
     }
   }
 
-  // -------------------------------------------------------------------------
   // Pass 3: Coherent 48 kHz LF Glottal Source (F1) + Flow-Modulated Aspiration
   //         (F3) + F6 Creak/Exhale -> Shared DF2T Cascade Vocal Tract (F2)
   //         + Breathy 5.26-6.30 kHz Cloud & 9.95-12.35 kHz Angel Air (F4)
   //         + Place-Tracking Release Bursts & Voiced Fricatives (F11)
   //         + 5-Manner Unvoiced Consonant Engine (F10)
-  // -------------------------------------------------------------------------
   const gauss = () => {
     const u1 = Math.max(1e-9, rng());
     const u2 = rng();
@@ -2038,9 +2037,11 @@ function decodeDm02(buf, options = {}) {
     const v1 = i + 1 < nRows && fVoiced[i + 1] === 1;
     const isOnset = !v0 && v1;
     const isRelease = v0 && !v1;
-    // Full 10 ms silence-to-voiced adduction (lowers OnSlp -> 11-16 & removes ShmE onset cliff);
-    // crisp 4 ms after unvoiced consonant so voiced H1 never bleeds back into /s, sh, t, k/ windows!
-    const onsetLen = fUnvoiced[i] === 1 ? 192 : hop;
+    // Ease frication out as voicing rises. Retain 4 ms of overlap for
+    // affricates, /t/, long stop closures and quiet stop releases.
+    const join = v1 && fUnvoiced[i] && (conArr[i] < 0.70 ||
+      (rawPlc[i] < 0.55 && rawDrive[i + 1] > -35 && !longRelease[i - unvRunIdx[i]]));
+    const onsetLen = fUnvoiced[i] ? (join ? 96 : 192) : hop;
     const onsetStartS = isOnset ? hop - onsetLen : 0;
 
     if (v0 || v1) {
@@ -2251,18 +2252,18 @@ function decodeDm02(buf, options = {}) {
           nExh = elpY * invExhRms * Math.sqrt(exhMix) * (0.94 + 0.06 * r2 * r2) * exg;
         }
 
-        // Shared 5-pole 48 kHz DF2T cascade vocal tract H_VT(z)
-        const vtOut = stepTractChain(vt, ePer + nAsp + nLo + nExh);
+        // Couple the voiced body gently to pitch, leaving release and air independent.
+        const vtOut = stepTractChain(vt, ePer + nAsp + nLo + nExh) * (1 + 0.001 * (f0Inst - 290));
 
         // F4: Breathy supraglottal 5.26-6.30 kHz cloud + 6th-order 8.95-10.85 kHz anterior organic angel air
         airSlow = airMemory * airSlow + airStep * gauss();
         const slowMod = clamp(1.0 + 0.45 * airSlow, 0.55, 1.55);
         const cloudGain = isOnset ? cloudLinB * uEnv : isRelease ? cloudLinA * uEnv : cloudLinA + (cloudLinB - cloudLinA) * uFrame;
         const cloudMod = (0.86 + 0.20 * ug) * 1.10;
-        // S5: normalized periodic partials plus flow-modulated noise.
+        // S12: reduce cloud noise by 20%, retaining the periodic component.
         const cloudExc =
           (-0.52 * eLF * (1.0 + shimCur) * perScale * invCloudPer +
-            0.6 * gauss() * cloudMod * slowMod * invCloudNoiRms) *
+            0.48 * gauss() * cloudMod * slowMod * invCloudNoiRms) *
           cloudGain;
         const cloudOut = stepAirChain(cloudCh, cloudExc);
 
@@ -2274,7 +2275,7 @@ function decodeDm02(buf, options = {}) {
         let relOut = 0.0;
         if (rBurst > 0.05) {
           const bEnv = uFrame < 0.70 ? Math.sin((Math.PI * uFrame) / 0.70) : 0.0;
-          const relScale = rBurst * dbToLin(drvInst + relGainDb);
+          const relScale = 0.5 * rBurst * dbToLin(drvInst + relGainDb);
           relOut = stepBiquad(relBp, gauss()) * invRelRms * bEnv * relScale;
           if (relLabialHi) {
             const bEnvHi = uFrame < 0.60 ? Math.sin((Math.PI * uFrame) / 0.60) : 0.0;
@@ -2391,7 +2392,7 @@ function decodeDm02(buf, options = {}) {
       const scale =
         PARSEVAL_OLA_SCALE *
         (useBurstWin ? BURST_OLA_COMP : 1.0) *
-        dbToLin(fDrive[i]) /
+        dbToLin(fDrive[i] - (join ? 8 : fVoiced[i - 1] ? 10 : 0)) /
         Math.sqrt(Math.max(powSum, 1e-18));
 
       for (let bin = 3; bin <= maxBin; bin++) {
@@ -2441,11 +2442,10 @@ function decodeDm02(buf, options = {}) {
           if (dst >= 0 && dst < totalSamples) out[dst] += fftRe[BURST_OFF + s] * BURST_WINDOW[s];
         }
       } else {
-        // Symmetric voiced-edge taper on anterior sibilant (/s, ts/) adjacent to voiced vowels
-        // Prevents 7.25 kHz anterior frication from bleeding into neighboring voiced piriform canyon LTAS!
+        // Taper the outer half-window next to voicing. Interior OLA pairs stay intact.
         const isAntSib = conI >= 0.50 && plcI >= 0.82;
         const trimSibLeft = isAntSib && i > 0 && fVoiced[i - 1] === 1;
-        const trimSibRight = isAntSib && i + 1 < nRows && fVoiced[i + 1] === 1;
+        const trimSibRight = join || (v1 && isAntSib);
         for (let s = 0; s < DM02_WIN; s++) {
           let w = UNVOICED_WINDOW[s];
           // Fade the first half with zero slope when there is no full
@@ -2466,10 +2466,8 @@ function decodeDm02(buf, options = {}) {
     }
   }
 
-  // -------------------------------------------------------------------------
   // Pass 4 (F7): Full-Buffer Continuous 2-Component Velvet Room Floor &
   //              Airtight Voiceless Stop Occlusion + 20 Hz DC Blocker -> C^1 Soft Clipper
-  // -------------------------------------------------------------------------
   softenTransients(out, sr);
   smoothTreble(out, sr);
   const floorGauss = () => {
@@ -2498,6 +2496,9 @@ function decodeDm02(buf, options = {}) {
   let voiLin = 0;
 
   const dcR = Math.exp((-TWO_PI * 20.0) / sr);
+  // Fade the room floor over the resolver's 80 ms tail. Keep the hiss
+  // at its voiced level as the last vowel dies away.
+  const tailN = 8 * hop;
   let dcX1 = 0;
   let dcY1 = 0;
 
@@ -2522,7 +2523,8 @@ function decodeDm02(buf, options = {}) {
     const edge = i < edgeFadeN ? 0.5 - 0.5 * Math.cos((Math.PI * i) / edgeFadeN) : 1.0;
 
     // Mandatory F7 stage order: room floor -> 20 Hz DC blocker -> C^1 soft clipper (ceiling 0.95 < 0.96!)
-    const x = out[i] + edge * (wLow * gLow + roomAirY1 * gAir);
+    const tail = i < totalSamples - tailN ? 1 : 0.5 - 0.5 * Math.cos(Math.PI * (totalSamples - 1 - i) / tailN);
+    const x = out[i] + edge * tail * (wLow * gLow + roomAirY1 * (tail < 1 ? gAirVoiced : gAir));
     const y = x - dcX1 + dcR * dcY1;
     dcX1 = x;
     dcY1 = y;
@@ -2842,7 +2844,7 @@ for (const m of marks) {
 }
 if(starts.some((t,i)=>i && t<=starts[i-1])) throw Error("invalid mora clock");
 if(process.argv[2]==="trace"){
-  console.log(JSON.stringify({source:"poidowl/TTS-LABO@8519dac",stationPatch:"S11",seed:20260419,hopMs:10,
+  console.log(JSON.stringify({source:"poidowl/TTS-LABO@8519dac",stationPatch:"S12",seed:20260419,hopMs:10,
     starts,marks,ticks,events:scoreEvents,wire:parseDm02Bytes(dm02).rows,
     limits:"Before decoder smoothing. Unattributed tuning constants have unknown provenance."}));
 }else{
