@@ -2545,12 +2545,7 @@ return {DM02_SR,DM02_HOP,buildDm02FromGestures,decodeDm02,parseDm02Bytes};
 })();
 const marks=[];
 let scoreEvents;
-/**
- * neon/dm01/demon_dm02_resolver.mjs — Ultra-Thin Zero-EQ Japanese -> DM02 Resolver (M3)
- * Pure symbolic phonology + causal multi-AP Tokyo prosody. Zero weights/audio/deps.
- */
-
-
+// neon/dm01/demon_dm02_resolver.mjs (M3)
 const KANA_MAP = Object.freeze({
   あ:["a"],い:["i"],う:["u"],え:["e"],お:["o"],か:["k","a"],き:["k","i"],く:["k","u"],け:["k","e"],こ:["k","o"],
   さ:["s","a"],し:["sh","i"],す:["s","u"],せ:["s","e"],そ:["s","o"],た:["t","a"],ち:["ch","i"],つ:["ts","u"],て:["t","e"],と:["t","o"],
@@ -2566,6 +2561,8 @@ const KANA_MAP = Object.freeze({
   りゃ:["r","y","a"],りゅ:["r","y","u"],りょ:["r","y","o"],ぎゃ:["g","y","a"],ぎゅ:["g","y","u"],ぎょ:["g","y","o"],
   じゃ:["j","a"],じゅ:["j","u"],じょ:["j","o"],びゃ:["b","y","a"],びゅ:["b","y","u"],びょ:["b","y","o"],
   ぴゃ:["p","y","a"],ぴゅ:["p","y","u"],ぴょ:["p","y","o"],
+  くぁ:["k","w","a"],くぃ:["k","w","i"],くぇ:["k","w","e"],くぉ:["k","w","o"],
+  ぐぁ:["g","w","a"],ぐぃ:["g","w","i"],ぐぇ:["g","w","e"],ぐぉ:["g","w","o"],
   ふぁ:["f","a"],ふぃ:["f","i"],ふぇ:["f","e"],ふぉ:["f","o"],てぃ:["t","i"],でぃ:["d","i"],とぅ:["t","u"],どぅ:["d","u"],
   しぇ:["sh","e"],じぇ:["j","e"],ちぇ:["ch","e"],つぁ:["ts","a"],つぃ:["ts","i"],つぇ:["ts","e"],つぉ:["ts","o"],
   ゔぁ:["v","a"],ゔぃ:["v","i"],ゔ:["v","u"],ゔぇ:["v","e"],ゔぉ:["v","o"],うぃ:["w","i"],うぇ:["w","e"],うぉ:["w","o"],
