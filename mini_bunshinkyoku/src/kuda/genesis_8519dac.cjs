@@ -2615,7 +2615,7 @@ function kanaToMoras(text) {
   const moras = [];
   for (let i = 0; i < s.length; i++) {
     const ch = s[i];
-    if (ch === "、" || ch === "," || /\s/.test(ch)) moras.push({ type: "pause", kind: "comma" });
+    if (ch === "、" || ch === "，" || ch === "," || /\s/.test(ch)) moras.push({ type: "pause", kind: "comma" });
     else if (ch === "。" || ch === "." || ch === "！" || ch === "!" || ch === "？" || ch === "?")
       moras.push({ type: "pause", kind: "sent", question: ch === "？" || ch === "?" });
     else if (ch === "ー") { if (moras.at(-1)?.type === "mora") moras.at(-1).long = (moras.at(-1).long || 0) + 1; }

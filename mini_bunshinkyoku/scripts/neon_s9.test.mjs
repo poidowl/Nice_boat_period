@@ -216,3 +216,11 @@ test("the S14 trace and packet preserve the shared long-vowel clock", () => {
   const pcm = render("えっえー", trace.starts.map(t => t * trace.hopMs));
   assert.equal(pcm.length, trace.wire.length * 480);
 });
+
+test("fullwidth commas keep the station comma clock, route and PCM", () => {
+  for (const line of ["えっ，そう？", "あー，きょう", "あ，い，う"]) {
+    const packet = run(line, "A");
+    assert.deepEqual(packet, run(line.replaceAll("，", "、"), "A"));
+    assert.equal(packet.readUInt32LE(4 + 4 * packet.readUInt32LE(0)), 2);
+  }
+});
