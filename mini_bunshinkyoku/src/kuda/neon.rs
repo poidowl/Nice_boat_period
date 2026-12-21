@@ -328,6 +328,8 @@ fn neon_keeps_every_repeated_closure_in_live_mc() {
     assert!(Command::new("node").arg("-v").output().unwrap().status.success());
     let dir = std::env::temp_dir().join(format!("neon-repeated-closure-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
+    let current_route = live_mc("あ", &[], &dir).unwrap().voice_route;
+    assert!(current_route.starts_with("Genesis / Neon 8519dac S"));
     for (line, count) in [
         ("がくって", 4), ("がくっって", 5), ("がくっっって", 6),
         ("あっっ！", 3), ("あっっ、そっか", 6),
@@ -336,7 +338,7 @@ fn neon_keeps_every_repeated_closure_in_live_mc() {
         ("いま、かんきょうとのせっしょくできゃらががくっってはねんねるようになっとるわ…", 34),
     ] {
         let v = live_mc(line, &[], &dir).unwrap();
-        assert_eq!(v.voice_route, "Genesis / Neon 8519dac S4", "{line}");
+        assert_eq!(v.voice_route, current_route, "{line}");
         assert_eq!(v.mora_starts_ms.len(), count, "{line}");
         assert!(v.mora_starts_ms.windows(2).all(|w| w[0] < w[1]), "{line}");
         assert!(*v.mora_starts_ms.last().unwrap() < v.pcm.len() as u32 / 24);

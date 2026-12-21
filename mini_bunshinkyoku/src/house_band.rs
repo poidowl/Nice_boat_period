@@ -287,6 +287,8 @@ impl BandCue {
             if s.contains("ドゥル")
                 || s.contains("どぅる")
                 || s.contains("ドラム")
+                || s.contains("ダラララ")
+                || s.contains("だららら")
                 || s.contains("ジャンッ")
             {
                 return Self::Drumroll;

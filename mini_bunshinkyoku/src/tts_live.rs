@@ -13,6 +13,7 @@ const H: i32 = 310;
 const W: i32 = PANEL_W;
 const PAGE_FRAMES: u64 = 9 * crate::stage::FPS as u64;
 const AKINA: &str = include_str!("kuda/akina.cjs");
+const GENESIS: &str = include_str!("kuda/genesis.rs");
 const NEMOTAN: &str = include_str!("kuda/nemotan.rs");
 const TALK: &str = include_str!("kuda/talk.rs");
 const SOLO: &str = include_str!("kuda/solo.rs");
@@ -89,6 +90,7 @@ fn render(raw: &str, rev: &str, res: &mut PollResult) -> Vec<Vec<u8>> {
         }
         let (file, source) = match get("file").as_str() {
             "akina" => ("akina", AKINA),
+            "Genesis" | "genesis" => ("genesis", GENESIS),
             "nemotan" => ("nemotan", NEMOTAN),
             "solo" => ("solo", SOLO),
             "" | "talk" => ("talk", TALK),

@@ -5317,11 +5317,11 @@ fn char_speed_line(tok: f64, ttft_ms: f64) -> Option<String> {
 /// y of the full model name: right under the desk line (y=468), leaving clear headroom above the M1 meter (y=564).
 pub const MODEL_LABEL_Y: i32 = 474;
 /// y of the machine-spec labels, right under the model name.
-pub const SPEC_LABEL_Y: i32 = MODEL_LABEL_Y + 22;
+pub const SPEC_LABEL_Y: i32 = MODEL_LABEL_Y + 24;
 /// Extra vertical breathing room separating static model/machine specs from live measured TTFT & tok/s.
-pub const SPEC_PERF_GAP: i32 = 4;
+pub const SPEC_PERF_GAP: i32 = 8;
 /// The live measured TTFT + tokens-per-second line sits below the spec label and stays clear of METER_Y (564).
-pub const TOK_S_LABEL_Y: i32 = SPEC_LABEL_Y + 22 + SPEC_PERF_GAP;
+pub const TOK_S_LABEL_Y: i32 = SPEC_LABEL_Y + 24 + SPEC_PERF_GAP;
 /// y of the tandem CPU-side LLM model badge above PC's head (right under the top-right telemetry strip).
 pub const PC_CPU_MODEL_Y: i32 = TELEMETRY_BAR_Y + 56;
 
@@ -7709,7 +7709,8 @@ mod layout_p1206_tests {
         assert!(!row.slot_state(2, 0).1, "initial state starts settled");
         row.set_centered("BEST TEN!", 10);
         assert!(row.slot_state(1, 11).1, "changed slot clacks immediately after transition");
-        assert_eq!(row.slot_state(1, 18), ('B', false, false), "left slot settles first");
+        assert_eq!(row.slot_state(0, 18), ('B', false, false), "left slot settles first");
+        assert_eq!(row.slot_state(1, 18), ('E', false, false), "next slot then settles");
         assert!(row.slot_state(8, 18).1, "right slot is still clacking while left has settled");
         assert_eq!(row.slot_state(8, 40), ('!', false, false), "all slots lock into target");
 
@@ -7749,7 +7750,7 @@ mod layout_p1206_tests {
         let mut floor_diff = 0usize;
         for y in 446..467usize {
             for x in (CROP_CENTRE_X - CROP_HALF_W + 4) as usize..(CROP_CENTRE_X + CROP_HALF_W - 4) as usize {
-                let idx = (y * WIDTH + x) * 4;
+                let idx = (y * WIDTH + x) * 3;
                 if buf_on[idx..idx + 3] != buf_off[idx..idx + 3] {
                     floor_diff += 1;
                 }
@@ -7759,7 +7760,7 @@ mod layout_p1206_tests {
         let mut laser_diff = 0usize;
         for y in 60..140usize {
             for x in (CROP_CENTRE_X - CROP_HALF_W + 4) as usize..(CROP_CENTRE_X + CROP_HALF_W - 4) as usize {
-                let idx = (y * WIDTH + x) * 4;
+                let idx = (y * WIDTH + x) * 3;
                 if buf_on[idx..idx + 3] != buf_off[idx..idx + 3] {
                     laser_diff += 1;
                 }
@@ -7783,7 +7784,7 @@ mod layout_p1206_tests {
             let mut snap = Vec::new();
             for y in 152..248usize {
                 for x in 540..740usize {
-                    let idx = (y * WIDTH + x) * 4;
+                    let idx = (y * WIDTH + x) * 3;
                     if b_on[idx..idx + 3] != b_off[idx..idx + 3] {
                         win_diff += 1;
                     }
@@ -7808,8 +7809,8 @@ mod layout_p1206_tests {
             w_tame.step_and_render(&mut b_tame, AirState::Live, f, "バンマス", 0.6, &drum_cue, None, crate::house_band::HOUSE_BAND_BRAIN);
         }
         assert!(w_tame.was_in_tame, "Drumroll must engage hushed pinspot tame state");
-        let wing_px = ((300 * WIDTH + (CROP_CENTRE_X - CROP_HALF_W + 18) as usize) * 4) as usize;
-        let spot_px = ((300 * WIDTH + CROP_CENTRE_X as usize) * 4) as usize;
+        let wing_px = ((300 * WIDTH + (CROP_CENTRE_X - CROP_HALF_W + 18) as usize) * 3) as usize;
+        let spot_px = ((300 * WIDTH + CROP_CENTRE_X as usize) * 3) as usize;
         let wing_luma = b_tame[wing_px] as u32 + b_tame[wing_px + 1] as u32 + b_tame[wing_px + 2] as u32;
         let spot_luma = b_tame[spot_px] as u32 + b_tame[spot_px + 1] as u32 + b_tame[spot_px + 2] as u32;
         assert!(spot_luma > wing_luma + 40, "center pinspot ({spot_luma}) must stand out brightly against hushed blackout wings ({wing_luma})");
@@ -7882,7 +7883,7 @@ mod layout_p1206_tests {
         let mut luma_sleep: u64 = 0;
         for y in 150..250usize {
             for x in 540..740usize {
-                let idx = (y * WIDTH + x) * 4;
+                let idx = (y * WIDTH + x) * 3;
                 luma_day += b_day[idx] as u64 + b_day[idx + 1] as u64 + b_day[idx + 2] as u64;
                 luma_sleep += b_sleep[idx] as u64 + b_sleep[idx + 1] as u64 + b_sleep[idx + 2] as u64;
             }
