@@ -205,9 +205,7 @@ function clampDemonBodyF0(f0Hz) {
   return clamp(f, DM02_F0_MIN, DM02_F0_MAX);
 }
 
-// ---------------------------------------------------------------------------
 // Output Safety: C^1/C^2 Odd-Symmetric Soft Clipper (F7)
-// ---------------------------------------------------------------------------
 function softClipC1(v, threshold = 0.85, headroom = 0.10) {
   if (!Number.isFinite(v)) return 0;
   const av = Math.abs(v);
@@ -215,10 +213,8 @@ function softClipC1(v, threshold = 0.85, headroom = 0.10) {
   return (v < 0 ? -1 : 1) * (threshold + headroom * Math.tanh((av - threshold) / headroom));
 }
 
-// ---------------------------------------------------------------------------
 // F1: Exact Fant (1995) LF Glottal Flow Derivative E(tau) & Flow Ug(tau)
 //     Standard acoustic negative-GCI polarity: E(Te) = -1.0 before RMS norm
-// ---------------------------------------------------------------------------
 const LF_MAX_H = 64;
 const LF_AM_BASE = 0.70; // Calibrated chink floor for U_g^2 aspiration AM (centers G4 cleanly inside [0.16, 0.28])
 const LF_CACHE = new Map();
@@ -384,9 +380,7 @@ function computeModalRd(driveDb, F1, nasal, constr) {
   return clamp(0.775 - tighten + 0.035 * soft + 0.025 * jaw + 0.02 * nasal + 0.03 * constr, 0.71, 1.00);
 }
 
-// ---------------------------------------------------------------------------
 // F2: 48 kHz Direct Form II Transposed (DF2T) Biquad Primitives & Shared Cascade
-// ---------------------------------------------------------------------------
 function makeBiquad() {
   return { b0: 1, b1: 0, b2: 0, a1: 0, a2: 0, z1: 0, z2: 0 };
 }
@@ -664,11 +658,9 @@ function evalChainMag2(ch, freq, sr = DM02_SR) {
   return m2;
 }
 
-// ---------------------------------------------------------------------------
 // F4: Coherent Supraglottal 5.26-6.30 kHz Cloud Chain (LF + U_g^2 Noise)
 //     + 6th-Order 9.95-12.35 kHz Anterior Studio Angel Air (ZERO 7.2-8.5 kHz Canyon Leak!)
 //     + Synchronized Analytical Voiced High-Band PSD for evalDemonBodyVoicedAirPsdDb / encodeDm02
-// ---------------------------------------------------------------------------
 const BUTTER4_Q1 = 0.541196100146197;
 const BUTTER4_Q2 = 1.3065629648763766;
 const BUTTER6_Q1 = 0.5176380902050415;
@@ -772,7 +764,8 @@ function computeAirGainDb(driveDb, F1, F2, nasal, constr, withPalLift = true) {
   const palLift = withPalLift ? 5.5 * highFront : 0.0;
   const closeBackCut = -5.5 * closeBack;
   const conBoost = constr > 0.30 ? 2.5 * (constr - 0.30) : 0.0;
-  return driveDb - 32.2 + darkCut + jawSoftAir + effortCut + palLift + closeBackCut + conBoost;
+  const closeLift = withPalLift ? 2 * highFront * clamp(1 - constr * 4, 0, 1) : 0;
+  return driveDb - 32.2 + closeLift + darkCut + jawSoftAir + effortCut + palLift + closeBackCut + conBoost;
 }
 
 const _evalCh = makeTractChain(DM02_SR);
@@ -932,9 +925,7 @@ function evalDemonBodyUnvoicedPsdDb(freq, driveDb, F2, place, constr = 1.0, F3 =
   return driveDb - 26.0 + loPop + mainPeak + backCut + midValley + alvLoCut + airSheen + canyon72 + topRoll;
 }
 
-// ---------------------------------------------------------------------------
 // Binary Pack / Parse (`8 B / 10 ms = 6.4 kbps`)
-// ---------------------------------------------------------------------------
 function buildDm02Bytes(rows, sr = DM02_SR, hop = DM02_HOP) {
   const nRows = rows.length;
   const buf = Buffer.alloc(DM02_HEADER_BYTES + nRows * DM02_ROW_BYTES);
@@ -1089,15 +1080,21 @@ function buildDm02FromGestures(events, options = {}) {
     const leadHops = Math.min(nF - 1, Math.round((ev.devoicedLeadMs ?? 0) / 10));
     for (let j = 0; j < nF; j++) {
       if (isSil) {
-        rows.push({ f0: 0, driveDb: -96 });
+        // Fade the breath into the neighboring silence without moving any tick.
+        const d = events[ei + 1]?.sym === "br" ? nF - j : j + 1;
+        if (d * 10 <= (ev.breathMs ?? 0)) {
+          rows.push({ ...DM02_GESTURES.br, f0: 0, driveDb: -36 - 2 * (d * 10 / ev.breathMs) ** 2 });
+        } else rows.push({ f0: 0, driveDb: -96 });
       } else {
         const u = nF > 1 ? j / (nF - 1) : 0.5;
         const aspirated = j < leadHops;
         const f0 = isUnv || aspirated ? 0 : (evF0B !== undefined ? mix(evF0A ?? defaultF0, evF0B, u) : (evF0A ?? defaultF0));
         const driveDb = ev.driveDb ?? (isUnv ? (constrVal < 0.25 ? -56.0 : -45.0) : defaultDrive);
+        // /ss, shsh/: build up from a quiet constriction over two hops.
+        const hold = ev.fricativeHoldMs ? clamp((ev.fricativeHoldMs / 10 + 1 - j) / 2, 0, 1) : 0;
         rows.push({
           f0,
-          driveDb: aspirated ? -58 : driveDb,
+          driveDb: aspirated ? -58 : driveDb - 14 * hold,
           f1: ev.f1 ?? g.f1,
           f2: ev.f2 ?? g.f2,
           f3: ev.f3 ?? g.f3,
@@ -1547,7 +1544,8 @@ function decodeDm02(buf, options = {}) {
           } else {
             // Manner 0 soft closure / residual exhale
             for (let i = sa; i < sb; i++) {
-              fDrive[i] = clamp(fDrive[i] - 7.5, -78.0, -52.0);
+              // Pre-fricative inhale (-38..-36) needs more headroom than a quiet exhale (-42.5).
+              fDrive[i] = rawDrive[i] > -41 ? Math.min(rawDrive[i] - 8, -43.5) : clamp(fDrive[i] - 7.5, -78, -52);
             }
           }
         }
@@ -2754,9 +2752,11 @@ function resolveDemonDm02(text, options = {}) {
             // S9 keeps all 50 ms weakly voiced before っ. Between
             // voiceless consonants keep just the last 30 ms (S10 trial).
             // Final す in です/ます stays fully devoiced, even at a comma.
+            // Ease the drop into the next stop after an affricate.
+            const loss = syms[0] === "ch" || syms[0] === "ts" ? 12.5 : 11;
             const cue = m.preGem ? { f0: p0, f0End: p1, driveDb: vDrv - 12 }
               : isClLast ? { voiced: false, driveDb: -58 }
-              : { f0: p0, f0End: p1, driveDb: vDrv - 11, devoicedLeadMs: scaleMs(20) };
+              : { f0: p0, f0End: p1, driveDb: vDrv - loss, devoicedLeadMs: scaleMs(20) };
             events.push({ ms: scaleMs(50), sym, ...cue });
             continue;
           }
@@ -2766,6 +2766,7 @@ function resolveDemonDm02(text, options = {}) {
           // Preserve extra written holds. Reuse the normal 150−85 ms extension.
           const extraMs = s === syms.length-1 ? Math.max(0, m.long-1) * (150-85) : 0;
           const ev = { ms: scaleMs(durMs + extraMs), sym };
+          if (isGemFric && (sym === "s" || sym === "sh")) ev.fricativeHoldMs = scaleMs(80);
           if (!flat) {
             if (isV || !VOICELESS.has(sym)) {
               const split = syms.length > 1 && !firstUnv ? (s === 0 ? [p0, p0 + (p1 - p0) * 0.25] : [p0 + (p1 - p0) * 0.25, p1]) : [p0, p1];
@@ -2785,8 +2786,15 @@ function resolveDemonDm02(text, options = {}) {
       events.push({ms:scaleMs(50),sym:"sil"});
     }
     if (ci + 1 < clauses.length && cl.pauseAfter) {
-      if (cl.pauseAfter === "comma") events.push({ ms: scaleMs(60), sym: "sil" }, { ms: scaleMs(70), sym: "br", driveDb: -42.5 }, { ms: scaleMs(60), sym: "sil" });
-      else events.push({ ms: scaleMs(90), sym: "sil" }, { ms: scaleMs(70), sym: "br", driveDb: -42.5 }, { ms: scaleMs(100), sym: "sil" });
+      if (cl.pauseAfter === "comma") {
+        const next = clauses[ci + 1].items.find(x => x.type !== "bound");
+        const inhale = FRICATIVES.has(next?.syms?.[0]);
+        events.push(
+          { ms: scaleMs(60), sym: "sil", breathMs: inhale ? scaleMs(20) : 0 },
+          { ms: scaleMs(70), sym: "br", driveDb: inhale ? -36 : -42.5 },
+          { ms: scaleMs(60), sym: "sil", breathMs: inhale ? scaleMs(40) : 0 }
+        );
+      } else events.push({ ms: scaleMs(90), sym: "sil" }, { ms: scaleMs(70), sym: "br", driveDb: -42.5 }, { ms: scaleMs(100), sym: "sil" });
     }
   }
   scoreEvents=events;

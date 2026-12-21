@@ -132,6 +132,45 @@ test("お and こ concentrate more energy below 1.1 kHz than あ", () => {
   assert(ratio("こー。", [60, 190], 150) > 2 * open);
 });
 
+test("まっさ and まっしろ build up friction inside the same 21 hops", () => {
+  for (const [line, sym] of [["まっさ", "s"], ["まっしろ", "sh"], ["まさ", "s"], ["ましろ", "sh"]]) {
+    const { starts, ticks, events, wire } = JSON.parse(run(line, "trace"));
+    const k = events.findIndex(e => e.sym === sym);
+    const rows = wire.slice(ticks[k], ticks[k + 1]);
+    assert(rows.every(r => r.f0 === 0 && r.driveDb > -60));
+    const full = rows.at(-1).driveDb;
+    if (!line.includes("っ")) {
+      assert(rows.every(r => r.driveDb === full));
+      continue;
+    }
+    assert.deepEqual(starts.slice(0, 3), [6, 17, 27]);
+    assert.equal(rows.length, 21);
+    assert(rows.slice(0, 8).every(r => r.driveDb < full - 13));
+    assert(rows[8].driveDb > full - 8 && rows[8].driveDb < full - 6);
+    assert(rows.slice(9).every(r => r.driveDb === full));
+    const pcm = render(line, starts.map(t => t * 10));
+    assert(power(pcm, 270, 350, true) > 4 * power(pcm, 190, 240, true));
+  }
+});
+
+test("a comma eases into a fricative without borrowing time from either clause", () => {
+  for (const next of ["すきな", "しろい", "ほほ", "あさ"]) {
+    const { events, ticks, wire, starts } = JSON.parse(run("あした、" + next, "trace"));
+    const k = events.findIndex(e => e.sym === "br");
+    assert.deepEqual(ticks.slice(k - 1, k + 3), [52, 58, 65, 71]);
+    assert.equal(starts[3], 71);
+    const pause = wire.slice(52, 71);
+    assert(pause.every(r => r.f0 === 0));
+    const audible = pause.flatMap((r, i) => r.driveDb > -80 ? [i] : []);
+    const [start, count] = next === "あさ" ? [6, 7] : [4, 13];
+    assert.deepEqual(audible, Array.from({ length: count }, (_, i) => start + i));
+    if (next !== "あさ") {
+      assert(pause[4].driveDb < pause[6].driveDb && pause[16].driveDb < pause[12].driveDb);
+      assert(pause[6].driveDb > -37 && pause[6].driveDb < -35);
+    }
+  }
+});
+
 test("the S11 trace and packet preserve the shared long-vowel clock", () => {
   const trace = JSON.parse(run("えっえー", "trace"));
   assert.equal(trace.stationPatch, "S11");
