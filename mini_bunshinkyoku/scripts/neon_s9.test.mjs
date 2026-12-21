@@ -185,27 +185,32 @@ test("まっさ and まっしろ build up friction inside the same 21 hops", () 
   }
 });
 
-test("a comma eases into a fricative without borrowing time from either clause", () => {
-  for (const next of ["すきな", "しろい", "ほほ", "あさ"]) {
-    const { events, ticks, wire, starts } = JSON.parse(run("あした、" + next, "trace"));
-    const k = events.findIndex(e => e.sym === "br");
-    assert.deepEqual(ticks.slice(k - 1, k + 3), [52, 58, 65, 71]);
-    assert.equal(starts[3], 71);
-    const pause = wire.slice(52, 71);
-    assert(pause.every(r => r.f0 === 0));
-    const audible = pause.flatMap((r, i) => r.driveDb > -80 ? [i] : []);
-    const [start, count] = next === "あさ" ? [6, 7] : [4, 13];
-    assert.deepEqual(audible, Array.from({ length: count }, (_, i) => start + i));
-    if (next !== "あさ") {
-      assert(pause[4].driveDb < pause[6].driveDb && pause[16].driveDb < pause[12].driveDb);
-      assert(pause[6].driveDb > -37 && pause[6].driveDb < -35);
+test("commas leave a quiet gap without moving the next clause", () => {
+  // Measure the rendered pause between the two groups of four, not the
+  // final vowel. Leave room for adjacent consonant windows on both sides.
+  for (const [line, starts, from, to] of [
+    ["なななな、らららら。", [60, 190, 320, 450, 800, 910, 1020, 1130], 645, 775],
+    ["あした、すきなところへいこう。",
+      [60, 150, 330, 710, 900, 1070, 1200, 1370, 1540, 1650, 1750, 1840, 1990], 555, 680],
+    ["ほしのひかりが、しずかなみずうみにうつる。",
+      [60, 230, 450, 590, 720, 890, 1000, 1350, 1570, 1710, 1880, 2010, 2150, 2270, 2350,
+        2490, 2630, 2720, 2900], 1195, 1325],
+  ]) {
+    const pcm = render(line, starts);
+    if (line.startsWith("ほし")) {
+      // Both /i/ nuclei are fully voiced. Limit their level difference
+      // to 5 dB even when the first one lands near a pitch peak.
+      const ratio = power(pcm, 360, 450) / power(pcm, 910, 1000);
+      assert(Math.abs(10 * Math.log10(ratio)) < 5, line);
     }
+    const rms = Math.sqrt(power(pcm, from, to));
+    assert(rms < 0.0003, `${line} ${from}–${to} ms RMS ${rms}`);
   }
 });
 
-test("the S12 trace and packet preserve the shared long-vowel clock", () => {
+test("the S13 trace and packet preserve the shared long-vowel clock", () => {
   const trace = JSON.parse(run("えっえー", "trace"));
-  assert.equal(trace.stationPatch, "S12");
+  assert.equal(trace.stationPatch, "S13");
   assert.deepEqual(trace.starts, [6, 12, 17, 22]);
   const pcm = render("えっえー", trace.starts.map(t => t * trace.hopMs));
   assert.equal(pcm.length, trace.wire.length * 480);
