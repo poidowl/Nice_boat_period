@@ -3135,6 +3135,12 @@ fn gate_and_factcheck_utterance_with_facts(
 fn main() {
     use std::collections::HashMap;
 
+    // Inspect the exact label used by the renderer, with no live IO.
+    if std::env::args().skip(1).eq(["--build-stamp".to_string()]) {
+        println!("{}\n{}", option_env!("BUILD_STAMP_REVISION").unwrap_or(""), mini_bunshinkyoku::build_stamp::compiled_text());
+        return;
+    }
+
     let cfg = match parse_args() {
         Ok(c) => c,
         Err(e) => {
