@@ -189,6 +189,7 @@ test("commas leave a quiet gap without moving the next clause", () => {
   // Measure the rendered pause between the two groups of four, not the
   // final vowel. Leave room for adjacent consonant windows on both sides.
   for (const [line, starts, from, to] of [
+    ["らららら、らららら。", [60, 170, 280, 390, 720, 830, 940, 1050], 565, 695],
     ["なななな、らららら。", [60, 190, 320, 450, 800, 910, 1020, 1130], 645, 775],
     ["あした、すきなところへいこう。",
       [60, 150, 330, 710, 900, 1070, 1200, 1370, 1540, 1650, 1750, 1840, 1990], 555, 680],
@@ -208,9 +209,9 @@ test("commas leave a quiet gap without moving the next clause", () => {
   }
 });
 
-test("the S13 trace and packet preserve the shared long-vowel clock", () => {
+test("the S14 trace and packet preserve the shared long-vowel clock", () => {
   const trace = JSON.parse(run("えっえー", "trace"));
-  assert.equal(trace.stationPatch, "S13");
+  assert.equal(trace.stationPatch, "S14");
   assert.deepEqual(trace.starts, [6, 12, 17, 22]);
   const pcm = render("えっえー", trace.starts.map(t => t * trace.hopMs));
   assert.equal(pcm.length, trace.wire.length * 480);

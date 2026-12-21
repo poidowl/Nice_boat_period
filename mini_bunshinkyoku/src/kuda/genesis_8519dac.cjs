@@ -1,7 +1,6 @@
 // poidowl/TTS-LABO Neon 8519daca9ea1b210b6d79d41be56f2f95d1f6e28
 // neon/dm01/{dm02_body_codec,demon_dm02_resolver}.mjs. Decoder only.
-// Station S13: leave punctuation quiet and ease strong close front vowels.
-// Keep the S12 gesture and mora clocks.
+// Station S14: restore some upper air. Keep S13 quiet pauses and vowel trim.
 // Station additions: reject unknown kana, observe event indices, export timing + optional trace.
 /*
 MIT License
@@ -767,7 +766,7 @@ function computeAirGainDb(driveDb, F1, F2, nasal, constr, withPalLift = true) {
   const palLift = withPalLift ? 5.5 * highFront : 0.0;
   const closeBackCut = -5.5 * closeBack;
   const conBoost = constr > 0.30 ? 2.5 * (constr - 0.30) : 0.0;
-  const closeLift = withPalLift ? -highFront * clamp(1 - constr * 4, 0, 1) : 0;
+  const closeLift = withPalLift ? highFront * clamp(1 - constr * 4, 0, 1) : 0;
   return driveDb - 32.2 + closeLift + darkCut + jawSoftAir + effortCut + palLift + closeBackCut + conBoost;
 }
 
@@ -2265,10 +2264,10 @@ function decodeDm02(buf, options = {}) {
         const slowMod = clamp(1.0 + 0.45 * airSlow, 0.55, 1.55);
         const cloudGain = isOnset ? cloudLinB * uEnv : isRelease ? cloudLinA * uEnv : cloudLinA + (cloudLinB - cloudLinA) * uFrame;
         const cloudMod = (0.86 + 0.20 * ug) * 1.10;
-        // S12: reduce cloud noise by 20%, retaining the periodic component.
+        // Keep periodic excitation fixed as the cloud noise rises from 0.48.
         const cloudExc =
           (-0.52 * eLF * (1.0 + shimCur) * perScale * invCloudPer +
-            0.48 * gauss() * cloudMod * slowMod * invCloudNoiRms) *
+            0.54 * gauss() * cloudMod * slowMod * invCloudNoiRms) *
           cloudGain;
         const cloudOut = stepAirChain(cloudCh, cloudExc);
 
@@ -2852,7 +2851,7 @@ for (const m of marks) {
 }
 if(starts.some((t,i)=>i && t<=starts[i-1])) throw Error("invalid mora clock");
 if(process.argv[2]==="trace"){
-  console.log(JSON.stringify({source:"poidowl/TTS-LABO@8519dac",stationPatch:"S13",seed:20260419,hopMs:10,
+  console.log(JSON.stringify({source:"poidowl/TTS-LABO@8519dac",stationPatch:"S14",seed:20260419,hopMs:10,
     starts,marks,ticks,events:scoreEvents,wire:parseDm02Bytes(dm02).rows,
     limits:"Before decoder smoothing. Unattributed tuning constants have unknown provenance."}));
 }else{
