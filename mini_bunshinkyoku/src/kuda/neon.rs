@@ -320,3 +320,30 @@ fn neon_host_budget_uses_duration_across_160_moras() {
     }
     assert_eq!(packet(&phrase.repeat(24), Engine::Genesis8519).unwrap_err(), "duration_over_30s");
 }
+
+#[cfg(test)]
+#[test]
+fn neon_keeps_every_repeated_closure_in_live_mc() {
+    use crate::kuda::synth::solo::live_mc;
+    assert!(Command::new("node").arg("-v").output().unwrap().status.success());
+    let dir = std::env::temp_dir().join(format!("neon-repeated-closure-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (line, count) in [
+        ("がくって", 4), ("がくっって", 5), ("がくっっって", 6),
+        ("あっっ！", 3), ("あっっ、そっか", 6),
+        ("あっっさ", 4), ("あっっあ", 4), ("っって", 3), ("なぁ…", 2), ("わるなぁ…", 4),
+        // Reconstructed from the 09:00:03 aired subtitle and ASR reading.
+        ("いま、かんきょうとのせっしょくできゃらががくっってはねんねるようになっとるわ…", 34),
+    ] {
+        let v = live_mc(line, &[], &dir).unwrap();
+        assert_eq!(v.voice_route, "Genesis / Neon 8519dac S4", "{line}");
+        assert_eq!(v.mora_starts_ms.len(), count, "{line}");
+        assert!(v.mora_starts_ms.windows(2).all(|w| w[0] < w[1]), "{line}");
+        assert!(*v.mora_starts_ms.last().unwrap() < v.pcm.len() as u32 / 24);
+    }
+    let spelling = live_mc("なぁ…", &[], &dir).unwrap();
+    let hold = live_mc("なー。", &[], &dir).unwrap();
+    assert_eq!(spelling.pcm, hold.pcm);
+    assert_eq!(spelling.mora_starts_ms, hold.mora_starts_ms);
+    std::fs::remove_dir_all(dir).unwrap();
+}
