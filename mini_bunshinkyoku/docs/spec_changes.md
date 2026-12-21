@@ -833,6 +833,15 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - files: -
 - off: none named
 
+## 0591812 2026-12-22 07:37 JST - ぬくみの日本語司会をNeon S14の3成分に切り替え、発話単位で元に戻せるようにする
+- files: mini_bunshinkyoku/scripts/neon_three.test.mjs, mini_bunshinkyoku/src/kuda/genesis_8519dac.cjs, mini_bunshinkyoku/src/kuda/neon.rs, mini_bunshinkyoku/src/main.rs
+- off: neon_8519dac.off, neon_b.off, neon_three.off
+
+## a1af607 2026-12-22 07:47 JST - Merge pull request #198 from poidowl/astra/nukumi-three-voice
+  ぬくみの日本語司会をS14Tの3成分に切り替える
+- files: -
+- off: none named
+
 ## Off switches referenced in code
 
 - air_watch.off: live dir absent; in mini_bunshinkyoku/scripts/air_watch.py
@@ -896,6 +905,7 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - neon.off: live dir absent; in mini_bunshinkyoku/src/kuda/solo.rs, mini_bunshinkyoku/src/main.rs
 - neon_8519dac.off: live dir absent; in mini_bunshinkyoku/src/kuda/neon.rs
 - neon_b.off: live dir absent; in mini_bunshinkyoku/src/kuda/neon.rs
+- neon_three.off: live dir absent; in mini_bunshinkyoku/src/kuda/neon.rs
 - night_english.off: live dir absent; in mini_bunshinkyoku/scripts/manzai_loop.py, mini_bunshinkyoku/scripts/test_manzai_mastery.py, mini_bunshinkyoku/src/m1_meter.rs
 - night_sleep.off: live dir absent; in mini_bunshinkyoku/scripts/manzai_loop.py, mini_bunshinkyoku/scripts/test_manzai_mastery.py, mini_bunshinkyoku/src/m1_meter.rs, mini_bunshinkyoku/src/stage.rs
 - off..off: live dir absent; in mini_bunshinkyoku/src/nukumi_outfit.rs
