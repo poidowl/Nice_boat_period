@@ -797,6 +797,15 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - files: -
 - off: none named
 
+## 06ee5fc 2026-12-21 22:44 JST - ぬくみ Neon Genesis S14「あっ・・・」で促音が落ちて別の声に切り替わる問題を修正
+- files: mini_bunshinkyoku/scripts/neon_s9.test.mjs, mini_bunshinkyoku/src/kuda/genesis_8519dac.cjs
+- off: none named
+
+## bd54a71 2026-12-21 22:44 JST - Merge pull request #194 from poidowl/fix/neon-s14-final-closure-b7767aa
+  ぬくみ Neon Genesis S14「あっ・・・」で促音が落ちて別の声に切り替わる問題を修正
+- files: -
+- off: none named
+
 ## Off switches referenced in code
 
 - air_watch.off: live dir absent; in mini_bunshinkyoku/scripts/air_watch.py
