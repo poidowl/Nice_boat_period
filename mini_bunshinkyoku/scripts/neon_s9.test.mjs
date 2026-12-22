@@ -282,3 +282,23 @@ test("small e glides and voiced chi combinations stay on one mora", () => {
   render("ヒェー！", [60, 240]);
   render("ヂェット", [60, 170, 280]);
 });
+
+test("standalone laughter keeps every h without changing adjacent particles", () => {
+  const phones = line => JSON.parse(run(line, "trace")).events.map(e => e.sym).join("");
+  assert.equal(phones("あはは"), "ahaha");
+  assert.equal(phones("ワハハ"), "wahaha");
+  assert.equal(phones("ははは"), "hahaha");
+  assert.equal(phones("えへへー"), "ehehe");
+  assert.equal(phones("へへへ"), "hehehe");
+  assert.ok(phones("あはは、ぼくは").endsWith("wa"));
+  assert.ok(phones("えへへ、ここへ").endsWith("oe"));
+  assert.ok(phones("ぼくははじめて").includes("kuwaha"));
+});
+
+test("long laughter retains the old clock if restoring h would exceed 30 s", () => {
+  const packet = execFileSync(process.execPath, ["-e", decoder, "--", "は".repeat(180), "three"],
+    {maxBuffer: 6 * 1024 * 1024});
+  assert.equal(packet.readUInt32LE(0), 180);
+  assert.equal(packet.readUInt32LE(4 + 4 * 180), 3);
+  assert.ok(packet.length - (8 + 4 * 180) <= 30 * 48000 * 4);
+});
