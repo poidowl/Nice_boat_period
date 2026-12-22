@@ -1935,6 +1935,8 @@ pub struct RustNukumi {
     /// 流し目 (sultry side glance) window end, and the weight easing in/out of it.
     nagashime_until: f32,
     sultry: f32,
+    /// 待つ顔 weight (0..1): composed listening face between lines.
+    wait: f32,
     /// 見つめ返し: steady camera hold after a side glance or at the start of a line.
     look_back_until: f32,
     /// Slow, deliberate blink (0.40 s) progress and its scheduled start.
@@ -1993,6 +1995,9 @@ const LIP_AHEAD_MS: u32 = 45;
 /// 話す口: the widest her lips part while talking (1.0 = the baked Canvas key, which gapes to the
 /// throat and tongue). A composed host speaks with small, unhurried lips.
 pub const TALK_OPEN_MAX: f32 = 0.62;
+/// 待つ顔: resting lid drop and faint closed smile while she waits between lines.
+pub const WAIT_LID: f32 = 0.14;
+pub const WAIT_SMILE: f32 = 0.22;
 /// Least opening on a voiced mora, so lip-sync still reads at MC scale.
 const TALK_OPEN_MIN: f32 = 0.30;
 
@@ -2518,6 +2523,7 @@ impl RustNukumi {
             last_t: -1.0,
             nagashime_until: -1.0,
             sultry: 0.0,
+            wait: 0.0,
             look_back_until: -1.0,
             slow_blink_t: -1.0,
             slow_blink_at: -1.0,
@@ -2985,11 +2991,21 @@ impl RustNukumi {
         let ks = 1.0 - (-DT * if sultry_to > self.sultry { 3.2 } else { 2.2 }).exp();
         self.sultry += (sultry_to - self.sultry) * ks;
 
+        // 待つ顔: between lines (Calm, not leaving) she settles into a composed listening face —
+        // lids a touch lowered and a faint closed smile — instead of staring wide-eyed.
+        let wait_to = if !lip.speaking && !self.leaving && lip.mood == NukumiMood::Calm && self.linger <= 0.0 {
+            1.0
+        } else {
+            0.0
+        };
+        let kw = 1.0 - (-DT * if wait_to > self.wait { 1.6 } else { 9.0 }).exp();
+        self.wait += (wait_to - self.wait) * kw;
+
         // Lid bias: drops slightly when looking down at cue card, in a side glance, or in Sleepy mood.
         let script_look = (self.face.gaze[1] - 0.6).max(0.0) * 0.08;
         let lid_to = match lip.mood {
             NukumiMood::Sleepy => 0.30f32.max(0.30 * self.sultry),
-            _ => script_look.max(0.30 * self.sultry),
+            _ => script_look.max(0.30 * self.sultry).max(WAIT_LID * self.wait),
         };
         self.lid_bias += (lid_to - self.lid_bias) * (1.0 - (-DT * 6.0).exp());
         blink = blink.max(b2).max(b3).max(self.lid_bias).clamp(0.0, 1.0);
@@ -3041,7 +3057,7 @@ impl RustNukumi {
             NukumiMood::Trouble => (0.0, 0.90, 0.0),
             NukumiMood::Focus => (0.0, 0.0, 0.85),
             NukumiMood::Sleepy => (0.12, 0.0, 0.0),
-            NukumiMood::Calm => (self.after_smile, 0.0, 0.0),
+            NukumiMood::Calm => (self.after_smile.max(WAIT_SMILE * self.wait), 0.0, 0.0),
         };
         let ke = 1.0 - (-DT * 5.5).exp();
         self.face.smile += (sm_to.max(self.after_smile * (1.0 - tr_to)) - self.face.smile) * ke;
@@ -3594,6 +3610,61 @@ mod tests {
                 out.extend_from_slice(&buf);
                 std::fs::write(dir.join(format!("talk_{key}_{tag}.ppm")), out).unwrap();
             }
+        }
+    }
+
+    #[test]
+    fn waiting_face_settles_composed_and_lets_go_when_she_speaks() {
+        let mut rn = RustNukumi::new(assets().unwrap());
+        let idle = LipInput::default();
+        for f in 0..180u64 {
+            let _ = rn.step(f, &idle, BOX_X, BOX_Y);
+        }
+        assert!(rn.wait > 0.95, "wait {}", rn.wait);
+        assert!((rn.lid_bias - WAIT_LID).abs() < 0.03, "lids rest a touch lowered: {}", rn.lid_bias);
+        assert!(rn.face.smile > 0.8 * WAIT_SMILE, "faint closed smile: {}", rn.face.smile);
+        let spans = [MouthSpan { start_ms: 0, end_ms: 2000, shape: "a", depth: 1.0 }];
+        for f in 180..190u64 {
+            let lip = LipInput {
+                speaking: true,
+                level: 0.6,
+                spans: &spans,
+                t_ms: Some(((f - 180) * 33) as u32),
+                ..Default::default()
+            };
+            let _ = rn.step(f, &lip, BOX_X, BOX_Y);
+        }
+        assert!(rn.wait < 0.1, "eyes open up as soon as she talks: {}", rn.wait);
+    }
+
+    /// 待つ顔 preview: `RUST_NUKUMI_DUMP=/dir cargo test --release dump_nukumi_wait_face -- --ignored`
+    /// Runs her idle (not speaking, Calm) for 12 s and writes the open-eyed frames every 2 s.
+    #[test]
+    #[ignore]
+    fn dump_nukumi_wait_face() {
+        let Some(dir) = std::env::var_os("RUST_NUKUMI_DUMP") else { return };
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut rn = RustNukumi::new(assets().unwrap());
+        rn.label_off = true;
+        let mut n = 0;
+        let mut want = 60u64;
+        for f in 0..600u64 {
+            let lip = LipInput { t_ms: Some(f as u32 * 33), ..Default::default() };
+            let (ox, oy, blink) = rn.step(f, &lip, BOX_X, BOX_Y);
+            if f < want || blink > 0.35 || n >= 6 {
+                continue;
+            }
+            let mut buf = vec![0u8; FRAME_BYTES];
+            for px in buf.chunks_mut(3) {
+                px.copy_from_slice(&[26, 30, 42]);
+            }
+            rn.draw(&mut buf, ox, oy, blink, rn.brow);
+            let mut out = format!("P6\n{} {}\n255\n", WIDTH, HEIGHT).into_bytes();
+            out.extend_from_slice(&buf);
+            std::fs::write(dir.join(format!("wait_{n}.ppm")), out).unwrap();
+            n += 1;
+            want = f + 60;
         }
     }
 
