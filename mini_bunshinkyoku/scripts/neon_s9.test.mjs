@@ -302,3 +302,17 @@ test("long laughter retains the old clock if restoring h would exceed 30 s", () 
   assert.equal(packet.readUInt32LE(4 + 4 * 180), 3);
   assert.ok(packet.length - (8 + 4 * 180) <= 30 * 48000 * 4);
 });
+
+test("a question after an exclamation keeps one rising sentence boundary", () => {
+  for (const [line, question] of [
+    ["ほんと！？", "ほんと？"], ["えっ!!?", "えっ?"], ["おーい…！?", "おーい?"],
+    ["なに!？つぎは！", "なに？つぎは！"],
+  ]) {
+    for (const mode of ["three", "A"]) {
+      assert.ok(run(line, mode).equals(run(question, mode)), line);
+    }
+  }
+  const last = line => JSON.parse(run(line, "trace")).events.at(-1);
+  const rising = last("ほんと！？"), falling = last("ほんと！！");
+  assert.ok(rising.f0End > rising.f0 && falling.f0End < falling.f0);
+});

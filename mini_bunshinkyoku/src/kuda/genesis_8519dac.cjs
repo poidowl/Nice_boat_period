@@ -2606,7 +2606,7 @@ function normalizeJa(text) {
   return s.replace(/[\u30a1-\u30f6]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0x60))
     .replaceAll("…", "。")
     // splitClauses keeps the first pause. Give a trailing question its pitch.
-    .replace(/[。.]+(?=[?？])/g, "");
+    .replace(/[。.!！]+(?=[?？])/g, "");
 }
 
 function kanaToMoras(text) {
