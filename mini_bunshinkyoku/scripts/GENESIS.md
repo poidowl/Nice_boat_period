@@ -15,12 +15,14 @@ TTS-LABO の Genesis に concepts/genesis/on_air が入った後、minimal を�
 ```json
 {
   "abi": 1,
-  "files": ["concepts/genesis/kokoro/runtime.mjs", "concepts/genesis/kokoro/runtime.test.mjs"],
-  "tests": ["concepts/genesis/kokoro/runtime.test.mjs"]
+  "files": ["concepts/genesis/on_air/runtime.mjs", "concepts/genesis/on_air/runtime.test.mjs"],
+  "tests": ["concepts/genesis/on_air/runtime.test.mjs"]
 }
 ```
 
 例のファイル名は説明用。実際の配信入口である `on_air/render.cjs` から `./source/concepts/genesis/...` を参照する。依存同士の相対 import は元の構造で解決される。`files` は `concepts/genesis/`、`concepts/akina/neon/`、`test/` 配下の JS ソースに限定する（最大128ファイル、合計16 MiB）。音声素材やモデルデータ、シンボリックリンクは対象外。`tests` は同じ一覧内の Node テスト（1〜16本）。テストまたは描画の失敗・ファイル欠損・マニフェストの不意な消失では直前の版を保持する。従来の3ファイルだけのリリースはそのまま対応。心理モデルそのものを有効化するには、著者が配信用入口と必要なローカルデータを明示的に接続する必要がある。
+
+Kokoro 配信用の宣言では `clock_probe` を必須にする（`files` 内の JS パス）。本番と同じ入口を呼ぶ薄い試験用 CLI として、標準入力 JSON `{"reading":"きょーー"}` を受け、標準出力で JSON `moras`（実際の読み順）、`marks`（各 [開始, 中心, 終端]、10 ms刻み）、`fs01` / `before_fs01`、`pcm_f32` / `before_pcm_f32`（メタデータ投影前後の実際のバイト列 Base64）を返す。局側は独立に固定8ケースを検査、同一拍数でも語の違い、長音・連続/終端促音の脱落、逆順や重複時刻、PCM/FS01の変更、欠損・非有限値を拒否する。テスト専用の偽の出力ではなく配信入口の実装から取る。数値と音声は試験中だけローカルに置く。これは実装と接続して初めて働くゲートであり、現在の3ファイルの旧リリースを変更するものではない。
 
 以下はリポジトリのルートから実行。status.json は同期、last-render.json は直近の外部レンダラ試行結果。画面の局バイナリ版とは別に確認する。
 

@@ -13,6 +13,8 @@ import subprocess
 import tempfile
 import time
 
+from genesis_clock_gate import verify_probe
+
 GENESIS = {name: "concepts/genesis/on_air/" + name
            for name in ("render.cjs", "sparkless.cjs", "sieve.cjs")}
 RELEASE_PATH = "concepts/genesis/on_air/release.json"
@@ -68,7 +70,7 @@ def manifest(raw):
     if len(raw) > 65536:
         raise ValueError("oversized release manifest")
     spec = json.loads(raw)
-    if not isinstance(spec, dict) or set(spec) != {"abi", "files", "tests"} or type(spec["abi"]) is not int or spec["abi"] != 1:
+    if not isinstance(spec, dict) or set(spec) not in ({"abi", "files", "tests"}, {"abi", "files", "tests", "clock_probe"}) or type(spec["abi"]) is not int or spec["abi"] != 1:
         raise ValueError("unsupported Genesis release manifest")
     files, tests = spec["files"], spec["tests"]
     if (not isinstance(files, list) or not isinstance(tests, list)
@@ -81,6 +83,10 @@ def manifest(raw):
             raise ValueError("invalid Genesis runtime path")
     if len(set(files)) != len(files) or any(not isinstance(t, str) or t not in files or not t.endswith((".cjs", ".mjs")) for t in tests) or len(set(tests)) != len(tests):
         raise ValueError("invalid Genesis release tests")
+    probe = spec.get("clock_probe")
+    if any(name.startswith("concepts/genesis/kokoro/") for name in files) or probe is not None:
+        if not isinstance(probe, str) or probe not in files:
+            raise ValueError("Kokoro release requires an actual station clock probe")
     return files, tests
 
 
@@ -121,6 +127,9 @@ def verify_genesis(folder):
     if (folder/"release.json").exists():
         _, tests = manifest((folder/"release.json").read_bytes())
         run("node", "--test", *["source/" + t for t in tests], cwd=folder, timeout=60)
+        probe = json.loads((folder/"release.json").read_bytes()).get("clock_probe")
+        if probe is not None:
+            verify_probe(run, folder, probe)
     smoke(folder)
 
 

@@ -89,8 +89,8 @@ assert.equal(require('./last-render.json').renderer,'embedded')
             git("init", "-b", "Genesis")
             for path in list(s.GENESIS.values()) + list(s.NEON):
                 put(path, "// fixture")
-            dep = "concepts/genesis/kokoro/runtime.cjs"
-            test = "concepts/genesis/kokoro/runtime.test.cjs"
+            dep = "concepts/genesis/on_air/runtime.cjs"
+            test = "concepts/genesis/on_air/runtime.test.cjs"
             put(dep, "module.exports=0.25")
             put(test, "const {test}=require('node:test');test('positive',()=>require('node:assert/strict').ok(require('./runtime.cjs')>0))")
             spec = {"abi": 1, "files": [dep, test], "tests": [test]}
@@ -98,7 +98,7 @@ assert.equal(require('./last-render.json').renderer,'embedded')
             put(s.GENESIS["render.cjs"], """
 const n=require('fs').readFileSync(0).readUInt32LE(8)
 const out=new Float32Array(n)
-out[0]=require('./source/concepts/genesis/kokoro/runtime.cjs')
+out[0]=require('./source/concepts/genesis/on_air/runtime.cjs')
 process.stdout.write(Buffer.from(out.buffer))
 """)
             self.assertTrue(stage())
@@ -125,6 +125,29 @@ process.stdout.write(Buffer.from(out.buffer))
             (repo/s.RELEASE_PATH).unlink()
             self.assertFalse(stage())  # no silent downgrade
             self.assertEqual(active, s.read(pointer)["active"])
+
+    def test_clock_probe_is_run_before_activation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            source = folder/"source/concepts/genesis/kokoro"
+            source.mkdir(parents=True)
+            probe = "concepts/genesis/kokoro/probe.mjs"
+            test = "concepts/genesis/kokoro/gate.test.mjs"
+            (source/"gate.test.mjs").write_text("import test from 'node:test'; test('author tests pass',()=>{});")
+            (source/"probe.mjs").write_text("console.log(JSON.stringify({moras:['きょーー']}))")
+            (folder/"release.json").write_text(json.dumps({"abi": 1, "files": [probe, test], "tests": [test], "clock_probe": probe}))
+            # Even a successful author test suite cannot let a bad projection through.
+            with self.assertRaisesRegex(ValueError, "mora identity/order mismatch"):
+                s.verify_genesis(folder)
+
+    def test_kokoro_needs_independent_clock_probe(self):
+        dep = "concepts/genesis/kokoro/voice.mjs"
+        test = "concepts/genesis/kokoro/test.mjs"
+        probe = "concepts/genesis/kokoro/station-probe.mjs"
+        spec = {"abi": 1, "files": [dep, test, probe], "tests": [test]}
+        with self.assertRaises(ValueError):
+            s.manifest(json.dumps(spec).encode())
+        s.manifest(json.dumps({**spec, "clock_probe": probe}).encode())
 
     def test_manifest_rejects_invalid_paths_and_types(self):
         for item in ["../bad.mjs", "/tmp/evil.cjs", "data/voice.mjs",
