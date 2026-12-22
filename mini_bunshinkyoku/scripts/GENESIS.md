@@ -43,6 +43,38 @@ python3 mini_bunshinkyoku/scripts/sync_genesis.py --rollback
 
 オフライン回帰試験は `python3 mini_bunshinkyoku/scripts/test_sync_genesis.py`。
 
+### Kokoro と司会の接続を人工データで試す
+
+既定は無効。ここで確認するのは出力形式、時刻、版の切り替えだけ。実モデルの公開送出は保留。音質や素材の利用条件、クレジットはこの検査では判定しない。
+
+局のリポジトリ直下から実行する。Git、Python 3.10 以上、Node 20 以上、局をビルドできる Rust と Cargo が必要。最後の引数には公開版 TTS-LABO のコミット `3c90748f193e0cfe36aaed9ad45f294dddb898aa` を含むローカル Git リポジトリを指定する。作業ツリーの変更や私用ファイルは読まない。
+
+```sh
+cd mini_bunshinkyoku
+(cd scripts && python3 -B -m unittest test_genesis_clock_gate test_sync_genesis test_voice_lab)
+RUSTFLAGS="-D warnings" cargo test --offline --lib kokoro::tests
+python3 -B scripts/check_kokoro.py /path/to/TTS-LABO
+```
+
+最後のコマンドは一時 HOME で公開テスト用の人工データを生成し、実際の同期処理と Rust の司会入口を実行する。局の起動、送出、ネット取得は行わない。長音・促音の8例、マスクの除外、無効時の経路、誤ったハッシュ、促音欠落、同じコードでのデータ更新、補正の有無、旧版への復帰と同期保留を試す。通常の Cargo テストで対象外となる `kokoro_station_test::station_fixture` もこのコマンドが実行する。
+
+#### 私用モデルの設定契約
+
+同期プロセスと局プロセスの両方に同じ3項目を渡す。検査済みの版ごとにディレクトリを分け、ファイルの上書きは避ける。
+
+| 環境変数 | 値 |
+| --- | --- |
+| `KOKORO_DIR` | Git 管理外の私用ディレクトリの絶対パス |
+| `KOKORO_LAWS_SHA256` | `voice.laws.json` のファイル全体の SHA-256 |
+| `KOKORO_UNITS_SHA256` | `units.json` のファイル全体の SHA-256 |
+
+ハッシュはどちらも小文字の16進64桁。信頼できる配布元で確認済みの値を別に渡す。改行を含む実バイトが対象。`units.json` の `model` は前者と一致し、`unit` が尺度を持つ。ファイル、実ハッシュ、私用パスはリポジトリやログに書かない。自動同期による私用ファイルの転送はない。試験用の空ファイルを実機の有効化に使わない。
+
+- `runtime.mjs` を宣言した版は、同期時に独立した8例の検査に加えて、同じ読みを実入口に渡す。KKR1 の拍数、UTF-8 区間、開始・子音終了・核中心・終端と全 PCM バイトを検査する。各拍の時刻は10 ms 単位。時刻と 48 kHz モノラル Float32 の音声は同じ譜面に由来する。
+- 成功時だけ `engines/Genesis.json` の `active` にコードと補正モデルの版 ID、および検査した私用ファイル2点の組を識別する `kokoro` をまとめて反映する。どちらかのファイルを替えたら同一コードでも再検査する。失敗時は直前の採用記録を保持する。旧版に戻す場合は旧版に対応するファイルと信頼値を先に用意する。局と同期の両方が同じ版を参照するまで、発声は従来の経路に戻る。
+- 局側は `NUKUMI_KOKORO=1` の明示時だけ、既存の Genesis 有効条件を満たし、MAXI が第1候補の日本語司会で試す。明示的な別経路、停止指定、マスク、他の話者には介入しない。読みとモーラ列だけを標準入力で渡す。演出の数値は指定しない。版・ファイル不一致、未対応音、パケット異常、子プロセスの1.5秒超過では、その一行を従来の経路に戻す。
+- `~/.local/share/nukumi-genesis/kokoro.off` があれば次の行からこの経路だけを停止する。`engines/last-kokoro.json` の `packet-produced` は出力の記録。Rust が受け付けた行は `Genesis / Kokoro / FS01` と表示し、24 kHz に変換して字幕と口の時刻を渡す。MAXI の接合成績や実験用の音声収集には加えない。既存の MAXI 用クレジットをこの経路に転用しない。どの記録も配信先での再生は保証しない。
+
 ## ぬくみの並列実験
 
 初回は minimal をビルドして反映する。Genesis 経路と外部レンダラが稼働する局で、auto_sync_minimal.sh の周期ごとに voice_lab.py が低優先度で起動する。音声生成は裏の実験完了を待たない。通常は次の順で進む。

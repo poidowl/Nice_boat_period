@@ -21,6 +21,7 @@ CASES = {
     "あっ、け": ["あ", "っ", "け"],
 }
 MAX_FRAMES = 3000
+KOKORO_ENTRY = "concepts/genesis/kokoro/runtime.mjs"
 
 
 def decode(raw):
@@ -69,11 +70,46 @@ def verify(reading, result):
     return True
 
 
-def verify_probe(run, folder, path):
-    for reading in CASES:
-        # Never give the expected output to the candidate.
+def verify_packet(reading, proof, packet):
+    """Check actual CLI output against the station's text and the verified probe."""
+    wanted = CASES[reading]
+    pcm = decode(proof["pcm_f32"])
+    size = 12 + 24 * len(wanted)
+    header = struct.pack("<4sII", b"KKR1", len(wanted), len(pcm) // (4 * 480))
+    if len(packet) != size + len(pcm) or packet[:12] != header or packet[size:] != pcm:
+        raise ValueError("KKR1 header, size or PCM mismatch")
+    cursor, previous = 0, 0
+    frames = len(pcm) // (4 * 480)
+    for i, name in enumerate(wanted):
+        pause = reading.startswith("、", cursor)
+        cursor += int(pause)
+        start = len(reading[:cursor].encode())
+        cursor += len(name)
+        stop = len(reading[:cursor].encode())
+        a, b, left, onset_end, centre, end = struct.unpack_from("<6I", packet, 12 + 24*i)
+        # In these eight readings only these moras have a separate onset.
+        onset = name in {"きょ", "みゅ", "け"}
+        if ((a, b) != (start, stop) or [left, centre, end] != proof["marks"][i]
+                or not 0 < left <= onset_end < centre < end < frames
+                or centre != (onset_end + end) // 2 or (onset_end > left) != onset
+                or (i and (previous < left) != pause)):
+            raise ValueError("KKR1 source or clock mismatch")
+        previous = end
+
+
+def verify_probe(run, folder, path, *, kokoro=False):
+    kana = str.maketrans({i: i + 96 for i in range(ord("ぁ"), ord("ゖ") + 1)})
+    for reading, wanted in CASES.items():
+        # Only the reading goes to the probe. The CLI gets the actual station input.
         request = json.dumps({"reading": reading}, ensure_ascii=False).encode()
         raw = run("node", "source/" + path, cwd=folder, data=request, timeout=8)
         if len(raw) > 4 * MAX_FRAMES * 480 * 4:
             raise ValueError("oversized clock probe output")
-        verify(reading, json.loads(raw))
+        proof = json.loads(raw)
+        verify(reading, proof)
+        if kokoro:
+            moras = [m.translate(kana) for m in wanted]
+            data = json.dumps({"text": reading, "moras": moras}, ensure_ascii=False).encode()
+            args = ["--sieve", "model.json"] if (folder/"model.json").is_file() else []
+            packet = run("node", "source/" + KOKORO_ENTRY, *args, cwd=folder, data=data, timeout=8)
+            verify_packet(reading, proof, packet)
