@@ -2648,7 +2648,8 @@ function splitClauses(moras) {
   return clauses;
 }
 
-function buildClauseAps(items) {
+function buildClauseAps(items, keepH) {
+  const laugh = keepH && /^(?:[あわ]?は{2,}|え?へ{2,})$/.test(items.map(x => x.type === "bound" ? "・" : x.k).join(""));
   const aps = [[]];
   let pendGem = 0, lastMora = null;
   for (let i = 0; i < items.length; i++) {
@@ -2660,7 +2661,7 @@ function buildClauseAps(items) {
     const m = { k: it.k, syms: [...it.syms], long: it.long || 0, acc: Boolean(it.acc), gem: pendGem };
     pendGem = 0;
     const isOhayo = m.k === "は" && lastMora?.k === "お" && nextK === "よ";
-    const isTopic = (m.k === "は" || m.k === "へ") && !m.gem && !isOhayo && curAp.length >= 1 && !NON_PARTICLE_NEXT.has(nextK);
+    const isTopic = (m.k === "は" || m.k === "へ") && !laugh && !m.gem && !isOhayo && curAp.length >= 1 && !NON_PARTICLE_NEXT.has(nextK);
     if (isTopic) m.syms = m.k === "は" ? ["w", "a"] : ["e"];
     curAp.push(m);
     lastMora = m;
@@ -2722,7 +2723,7 @@ function buildApPitchNodes(ap, apPeak, totM, isLastAp, cl) {
   return pNode;
 }
 
-function resolveDemonDm02(text, options = {}) {
+function resolveDemonDm02(text, options = {}, keepH = true) {
   const speed = options.speed ?? 1.0, flat = Boolean(options.flat);
   const clauses = splitClauses(kanaToMoras(text));
   if (!clauses.length) throw new Error("resolveDemonDm02: empty text");
@@ -2730,7 +2731,7 @@ function resolveDemonDm02(text, options = {}) {
   const events = [];
 
   for (let ci = 0; ci < clauses.length; ci++) {
-    const cl = clauses[ci], aps = buildClauseAps(cl.items);
+    const cl = clauses[ci], aps = buildClauseAps(cl.items, keepH);
     const totM = aps.reduce((a, ap) => a + ap.length, 0);
     const prevSent = ci > 0 && clauses[ci - 1].pauseAfter === "sent";
     const clTop = ci === 0 ? 354 : prevSent ? 348 - ((ci * 7) % 16) : 300 - ((ci * 11) % 24);
@@ -2742,26 +2743,22 @@ function resolveDemonDm02(text, options = {}) {
         const m = ap[j], isClLast = ai === aps.length - 1 && j === M - 1, isApLast = j === M - 1;
         const uCl = totM > 1 ? cm / (totM - 1) : 0;
         const baseDrv = -26.2 - ai * 1.5 - 8.2 * Math.pow(uCl, 1.12) + 2.8 * Math.sin(Math.PI * Math.pow(uCl, 0.72));
-        // S8 trial: sustain declarative endings at -36 dB instead of
-        // dropping to -41.5 or below. Leave questions and short calls alone.
+        // S8: sustain declarative endings at -36 dB.
         const vDrv = totM <= 2 ? (cl.isComma ? (cm === 0 ? -27.8 : -30.0) : (cm === 0 ? -26.2 : -29.0))
           : isClLast ? (cl.isQuestion ? clamp(baseDrv, -33.5, -28.5) : cl.isComma ? Math.min(baseDrv - 2.5, -36.5) : -36.0)
           : (cm === totM - 2 && !cl.isQuestion && !cl.isComma ? baseDrv - 2.6 : baseDrv);
         const p0 = pNode[j], p1 = pNode[j + 1], syms = m.syms;
         const firstUnv = !VOWELS.has(syms[0]) && VOICELESS.has(syms[0]);
         const begin = events.length;
-        // Each additional written っ keeps its 50 ms hold.
-        // The final っ keeps the original geminate rendering.
+        // Each extra っ adds 50 ms.
         const extraGem = Math.max(0, m.gem - 1);
         for (let g = 0; g < extraGem; g++) events.push({ ms: scaleMs(50), sym: "sil" });
         for (let s = 0; s < syms.length; s++) {
           const sym = syms[s], isV = VOWELS.has(sym);
           if (s === 0 && UNVOICED_STOPS.has(sym) && (m.gem || cm > 0)) events.push({ ms: scaleMs(m.gem ? 110 : 20), sym: "sil" });
           if (isV && m.devoiced) {
-            // S9 keeps all 50 ms weakly voiced before っ. Between
-            // voiceless consonants keep just the last 30 ms (S10 trial).
-            // Final す in です/ます stays fully devoiced, even at a comma.
-            // Ease the drop into the next stop after an affricate.
+            // Voice 50 ms before っ, last 30 ms between voiceless consonants,
+            // none for final す in です/ます.
             const loss = syms[0] === "ch" || syms[0] === "ts" ? 12.5 : 11;
             const cue = m.preGem ? { f0: p0, f0End: p1, driveDb: vDrv - 12 }
               : isClLast ? { voiced: false, driveDb: -58 }
@@ -2806,8 +2803,14 @@ function resolveDemonDm02(text, options = {}) {
       } else events.push({ ms: scaleMs(90), sym: "sil" }, { ms: scaleMs(70), sym: "br", driveDb: -42.5 }, { ms: scaleMs(100), sym: "sil" });
     }
   }
+  const leadMs = options.leadMs ?? 60, tailMs = options.tailMs ?? 80;
+  // If restored /h/ exceeds the live budget, retry the old score once.
+  if (keepH && events.reduce((ms, e) => ms + e.ms, leadMs + tailMs) > 30000) {
+    marks.length = 0;
+    return resolveDemonDm02(text, options, false);
+  }
   scoreEvents=events;
-  return buildDm02FromGestures(events, { leadMs: options.leadMs ?? 60, tailMs: options.tailMs ?? 80 });
+  return buildDm02FromGestures(events, {leadMs, tailMs});
 }
 
 function synthesizeDemonDm02(text, options = {}) {
@@ -2828,8 +2831,7 @@ for (const m of marks) {
   // A geminate shares the closure/frication with the next mora.
   if(m.gem){
     const extra = Math.max(0, m.gemCount - 1);
-    // Extra closures have distinct onsets; project the last geminate just
-    // as before, so a single っ preserves the old waveform and clock.
+    // Keep separate onsets for extra closures.
     for (let g=0; g<extra; g++) starts.push(ticks[m.begin+g]);
     const gemBegin=m.begin+extra;
     start=ticks[gemBegin];
