@@ -2253,21 +2253,24 @@ function decodeDm02(buf, options = {}) {
         // Couple the voiced body gently to pitch, leaving release and air independent.
         const vtOut = stepTractChain(vt, ePer + nAsp + nLo + nExh) * (1 + 0.001 * (f0Inst - 290));
 
-        // F4: Breathy supraglottal 5.26-6.30 kHz cloud + 6th-order 8.95-10.85 kHz anterior organic angel air
-        airSlow = airMemory * airSlow + airStep * gauss();
-        const slowMod = clamp(1.0 + 0.45 * airSlow, 0.55, 1.55);
+        // S14T omits air and cloud noise. Each skipped gauss() still
+        // consumes two draws so later breath, jitter and shimmer stay aligned.
         const cloudGain = isOnset ? cloudLinB * uEnv : isRelease ? cloudLinA * uEnv : cloudLinA + (cloudLinB - cloudLinA) * uFrame;
-        const cloudMod = (0.86 + 0.20 * ug) * 1.10;
-        // Keep periodic excitation fixed as the cloud noise rises from 0.48.
-        const cloudExc =
-          (-0.52 * eLF * (1.0 + shimCur) * perScale * invCloudPer +
-            (three ? 0 : 0.54) * gauss() * cloudMod * slowMod * invCloudNoiRms) *
-          cloudGain;
+        let cloudExc = -0.52 * eLF * (1.0 + shimCur) * perScale * invCloudPer;
+        let airOut = 0;
+        if (three) {
+          for (let draw = 0; draw < 6; draw++) rng();
+        } else {
+          airSlow = airMemory * airSlow + airStep * gauss();
+          const slowMod = clamp(1.0 + 0.45 * airSlow, 0.55, 1.55);
+          const cloudMod = (0.86 + 0.20 * ug) * 1.10;
+          cloudExc += 0.54 * gauss() * cloudMod * slowMod * invCloudNoiRms;
+          const airMod = slowMod * (0.48 + 0.96 * ug) * 1.11;
+          const airGain = isOnset ? airLinB * uEnv : isRelease ? airLinA * uEnv : airLinA + (airLinB - airLinA) * uFrame;
+          airOut = stepAirChain(airCh, gauss() * airMod * airGain);
+        }
+        cloudExc *= cloudGain;
         const cloudOut = stepAirChain(cloudCh, cloudExc);
-
-        const airMod = slowMod * (0.48 + 0.96 * ug) * 1.11;
-        const airGain = isOnset ? airLinB * uEnv : isRelease ? airLinA * uEnv : airLinA + (airLinB - airLinA) * uFrame;
-        const airOut = stepAirChain(airCh, gauss() * airMod * airGain);
 
         // F11 RMS-normalized place-tracking release burst (g/d/b/r/n -> V)
         let relOut = 0.0;
@@ -2398,6 +2401,7 @@ function decodeDm02(buf, options = {}) {
         const mag = binLin[bin] * scale;
         if (mag < 1e-12) continue;
         const theta = rng() * TWO_PI;
+        if (three) continue;
         const vr = mag * Math.cos(theta);
         const vi = mag * Math.sin(theta);
         fftRe[bin] = vr;

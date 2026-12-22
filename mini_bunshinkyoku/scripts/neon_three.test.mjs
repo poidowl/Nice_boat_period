@@ -33,9 +33,9 @@ function reference(source) {
   return source;
 }
 
-function run(program, line, mode, route) {
+function run(program, line, mode, route, stats) {
   const chunks = [];
-  runInNewContext(program, {Buffer, process: {
+  runInNewContext(program, {Buffer, stats, process: {
     argv: ["node", line, mode], stdout: {write: chunk => chunks.push(chunk)},
   }});
   const [header, pcm] = chunks;
@@ -59,4 +59,20 @@ test("S14T equals vt_per + vt_breath + cloud_per through station processing", ()
     }
     assert(error < 1e-6, `maximum absolute error ${error}`);
   }
+});
+
+test("S14T skips three noise transforms per voiced sample without shifting the RNG", () => {
+  const counted = decoder
+    .replace("const rng = makeRng(baseSeed);",
+      "const next = makeRng(baseSeed), rng = () => { stats.draws++; return next(); };")
+    .replace("const gauss = () => {", "$& stats.gauss++;")
+    .replace("const cloudOut = stepAirChain(cloudCh, cloudExc);", "$& stats.voiced++;");
+  const full = { draws: 0, gauss: 0, voiced: 0 }, trial = { ...full };
+  const line = "すずしいかぜ、ぱっとふいた。";
+  run(counted, line, "A", 2, full);
+  run(counted, line, "three", 3, trial);
+  assert.ok(full.voiced > 0 && full.draws > 0);
+  assert.equal(trial.voiced, full.voiced);
+  assert.equal(trial.draws, full.draws);
+  assert.equal(full.gauss - trial.gauss, 3 * full.voiced);
 });
