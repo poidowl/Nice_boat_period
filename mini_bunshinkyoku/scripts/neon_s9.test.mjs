@@ -333,3 +333,22 @@ test("スィ and ズィ keep the alveolar fricative and share one mora", () => {
   }
   assert.equal(JSON.parse(run("スイーツ", "trace")).starts.length, 4);
 });
+
+test("a final っ after a pause retains its own silent beat", () => {
+  for (const [line, count, holds] of [
+    ["あ、っ", 2, 1], ["えっ…っ", 3, 1], ["あいう、っっ", 5, 2],
+    ["あーっ！っっ", 5, 2], ["オッ、ッ・ッ！", 4, 2],
+  ]) {
+    const t = JSON.parse(run(line, "trace"));
+    assert.equal(t.starts.length, count, line);
+    assert.deepEqual(t.marks.slice(-holds).map(m => m.k), Array(holds).fill("っ"));
+    assert.deepEqual(t.events.slice(-holds).map(e => [e.sym, e.ms]), Array(holds).fill(["sil", 50]));
+    const packet = run(line, "three");
+    assert.equal(packet.readUInt32LE(0), count);
+    assert.equal(packet.readUInt32LE(4 + 4 * count), 3);
+    assert.deepEqual(t.starts, t.starts.map((_, i) => packet.readUInt32LE(4 + i * 4)));
+  }
+  render("あ、っ", [60, 370]);
+  assert.throws(() => execFileSync(process.execPath, ["-e", decoder, "--", "っ、っ", "three"],
+    { stdio: "pipe" }), err => err.stderr.toString().includes("resolveDemonDm02: empty text"));
+});
