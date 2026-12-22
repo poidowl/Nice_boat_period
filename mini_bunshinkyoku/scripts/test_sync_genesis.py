@@ -1,4 +1,5 @@
 """Offline station integration test. Run with python3 scripts/test_sync_genesis.py."""
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -67,6 +68,73 @@ assert.equal(require('./last-render.json').renderer,'embedded')
             self.assertTrue((root/"hold").exists())
             self.assertTrue(s.sync(root, repo.as_uri()))
             self.assertEqual(initial, s.read(pointer)["active"])
+
+    def test_manifest_updates_dependencies_and_retains_last_good(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root/"lab"
+            repo.mkdir()
+            def git(*args):
+                s.run("git", "-c", "user.name=Test", "-c", "user.email=station@example.org",
+                      *args, cwd=repo)
+            def put(path, value):
+                f = repo/path
+                f.parent.mkdir(parents=True, exist_ok=True)
+                f.write_text(value)
+            def stage():
+                git("add", ".")
+                git("commit", "-m", "release")
+                git("branch", "-f", "Neon")
+                return s.sync(root, repo.as_uri())
+            git("init", "-b", "Genesis")
+            for path in list(s.GENESIS.values()) + list(s.NEON):
+                put(path, "// fixture")
+            dep = "concepts/genesis/kokoro/runtime.cjs"
+            test = "concepts/genesis/kokoro/runtime.test.cjs"
+            put(dep, "module.exports=0.25")
+            put(test, "const {test}=require('node:test');test('positive',()=>require('node:assert/strict').ok(require('./runtime.cjs')>0))")
+            spec = {"abi": 1, "files": [dep, test], "tests": [test]}
+            put(s.RELEASE_PATH, json.dumps(spec))
+            put(s.GENESIS["render.cjs"], """
+const n=require('fs').readFileSync(0).readUInt32LE(8)
+const out=new Float32Array(n)
+out[0]=require('./source/concepts/genesis/kokoro/runtime.cjs')
+process.stdout.write(Buffer.from(out.buffer))
+""")
+            self.assertTrue(stage())
+            pointer = root/"Genesis.json"
+            old = s.read(pointer)["active"]
+            self.assertTrue(old["manifest"])
+            put(dep, "module.exports=0.5")
+            self.assertTrue(stage())  # dependency-only change must activate
+            active = s.read(pointer)["active"]
+            self.assertNotEqual(old["id"], active["id"])
+            self.assertNotEqual(old["commit"], active["commit"])
+            dest = root/"Genesis"/active["id"]
+            self.assertEqual("module.exports=0.5", (dest/("source/"+dep)).read_text())
+            put(dep, "module.exports=-1")
+            self.assertFalse(stage())  # manifest-declared test rejects
+            self.assertEqual(active, s.read(pointer)["active"])
+            put(dep, "module.exports=0.5")
+            put(test, "require('node:fs').writeFileSync(__dirname+'/runtime.cjs', 'module.exports=0.75')")
+            self.assertFalse(stage())  # tests cannot mutate a content-addressed release
+            self.assertEqual(active, s.read(pointer)["active"])
+            put(s.RELEASE_PATH, json.dumps({**spec, "files": [dep, test, "concepts/genesis/../secret.js"]}))
+            self.assertFalse(stage())
+            self.assertEqual(active, s.read(pointer)["active"])
+            (repo/s.RELEASE_PATH).unlink()
+            self.assertFalse(stage())  # no silent downgrade
+            self.assertEqual(active, s.read(pointer)["active"])
+
+    def test_manifest_rejects_invalid_paths_and_types(self):
+        for item in ["../bad.mjs", "/tmp/evil.cjs", "data/voice.mjs",
+                     "concepts/genesis/voice.json", "concepts/genesis/x/../bad.mjs",
+                     "concepts/genesis//bad.mjs", "concepts/genesis/bad\\name.mjs",
+                     ["concepts/genesis/a.mjs"]]:
+            with self.subTest(item=item):
+                with self.assertRaises(ValueError):
+                    s.manifest(json.dumps({"abi": 1, "files": [item], "tests": [item]}).encode())
+
 
 
 if __name__ == "__main__":

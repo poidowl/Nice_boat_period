@@ -5,9 +5,22 @@ TTS-LABO の Genesis に concepts/genesis/on_air が入った後、minimal を�
 同期には Git、Python 3、Node が必要。配信ユーザー権限で poidowl/TTS-LABO の Genesis のレンダラと Neon のテストを実行するので、両ブランチの書き込み権限を管理すること。別の信頼済みミラーは NUKUMI_LAB_REMOTE で指定できる。初回取得は各ブランチの浅い fetch。通信に失敗しても配信は前版を使う。
 
 - Genesis の render.cjs、sparkless.cjs、sieve.cjs と任意の approved-model.json をまとめ、試験音の長さ・有限値・振幅を検査してから Genesis.json を原子的に更新する。音質の優劣は判定しない。
+- 追加コードが必要な場合は Genesis の `concepts/genesis/on_air/release.json` に下記マニフェストを置く。同じコミットの依存ファイルを `source/` 以下の元のパスに保存し、宣言テストと FS01 の実レンダラを実行してから切り替える。依存だけが変わったマージも自動検査。未接続の研究コードや私的な規則表は勝手に放送へ流さない。
 - 発話ごとに1版を使う。描画失敗、1.5秒超過、異常な PCM は同じ発話を内蔵版で再生成する。次の発話では再度試す。
 - Neon は DM01 テスト合格版を Neon.json に記録する。放送には使わない。
 - 研究結果の自動採用はしない。承認した篩のモデルを下記ディレクトリに approved-model.json として一時ファイルから rename すると、次の同期で試験される。取り除けば次の同期で補正なしに戻る。
+
+### Genesis の配信用依存ファイルの宣言
+
+```json
+{
+  "abi": 1,
+  "files": ["concepts/genesis/kokoro/runtime.mjs", "concepts/genesis/kokoro/runtime.test.mjs"],
+  "tests": ["concepts/genesis/kokoro/runtime.test.mjs"]
+}
+```
+
+例のファイル名は説明用。実際の配信入口である `on_air/render.cjs` から `./source/concepts/genesis/...` を参照する。依存同士の相対 import は元の構造で解決される。`files` は `concepts/genesis/`、`concepts/akina/neon/`、`test/` 配下の JS ソースに限定する（最大128ファイル、合計16 MiB）。音声素材やモデルデータ、シンボリックリンクは対象外。`tests` は同じ一覧内の Node テスト（1〜16本）。テストまたは描画の失敗・ファイル欠損・マニフェストの不意な消失では直前の版を保持する。従来の3ファイルだけのリリースはそのまま対応。心理モデルそのものを有効化するには、著者が配信用入口と必要なローカルデータを明示的に接続する必要がある。
 
 以下はリポジトリのルートから実行。status.json は同期、last-render.json は直近の外部レンダラ試行結果。画面の局バイナリ版とは別に確認する。
 
