@@ -248,6 +248,7 @@ fn genesis_neon_live_mora_clock_and_route() {
     if Command::new("node").arg("-v").output().is_err() { return; }
     let dir = std::env::temp_dir().join(format!("genesis-8519-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("maxi.off"), "").unwrap();
     for line in [
         "はいどうもしかいのぬくみです",
         "つづいてはつぎのおだいです",
@@ -301,6 +302,8 @@ fn live_genesis_keeps_expressive_moras() {
     use crate::kuda::synth::solo::live_mc;
     if Command::new("node").arg("-v").output().is_err() { return; }
     let dir = std::env::temp_dir().join(format!("neon-expressive-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("maxi.off"), "").unwrap();
     for (line, n) in [("あっ！",2),("えっ…うそっ",5),("ねーー",3),("あーーーい",5),
                       ("きょうー",3),("まってっ",4),("おっ、そっか",5)] {
         let v = live_mc(line, &[], &dir).unwrap();
@@ -309,6 +312,7 @@ fn live_genesis_keeps_expressive_moras() {
         assert!(v.mora_starts_ms.windows(2).all(|w| w[0]<w[1]));
         assert!(*v.mora_starts_ms.last().unwrap() < v.pcm.len() as u32/24);
     }
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[cfg(test)]
@@ -325,6 +329,8 @@ fn neon_host_budget_uses_duration_across_160_moras() {
     use crate::kuda::synth::solo::live_mc;
     if Command::new("node").arg("-v").output().is_err() { return; }
     let dir = std::env::temp_dir().join(format!("neon-long-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("maxi.off"), "").unwrap();
     let phrase = "それではつぎのてーま";
     let base = phrase.repeat(16);
     for (line, count) in [(base.clone(), 160), (base + "あ", 161)] {
@@ -336,6 +342,7 @@ fn neon_host_budget_uses_duration_across_160_moras() {
         assert!(v.pcm.len() <= 30 * 24000);
     }
     assert_eq!(packet(&phrase.repeat(24), Engine::Genesis8519).unwrap_err(), "duration_over_30s");
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[cfg(test)]
@@ -345,6 +352,7 @@ fn neon_keeps_every_repeated_closure_in_live_mc() {
     assert!(Command::new("node").arg("-v").output().unwrap().status.success());
     let dir = std::env::temp_dir().join(format!("neon-repeated-closure-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("maxi.off"), "").unwrap();
     let current_route = live_mc("あ", &[], &dir).unwrap().voice_route;
     assert!(current_route.starts_with("Genesis / Neon 8519dac S"));
     for (line, count) in [
@@ -390,6 +398,7 @@ fn three_stems_switch_keeps_s14_clock_and_restores_full_mix() {
     use crate::kuda::synth::solo::live_mc;
     let dir = std::env::temp_dir().join(format!("neon-three-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("maxi.off"), "").unwrap();
     let line = "ほしのひかり、すこしずつ、ちかづいてきたよ。";
     let render = || live_mc(line, &[], &dir).unwrap();
     let three = render();
@@ -406,5 +415,26 @@ fn three_stems_switch_keeps_s14_clock_and_restores_full_mix() {
     assert_ne!(three.pcm, full.pcm);
     std::fs::remove_file(rollback).unwrap();
     assert_eq!(render().pcm, three.pcm);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn live_maxi_priority_and_explicit_neon_switches() {
+    use super::{maxi_order, MaxiOrder};
+    let dir = std::env::temp_dir().join(format!("mc-maxi-select-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    assert_eq!(maxi_order(&dir), MaxiOrder::First);
+    for name in ["neon_three.off", "neon_8519dac.off", "neon_b.off"] {
+        let path = dir.join(name);
+        std::fs::write(&path, "").unwrap();
+        assert_eq!(maxi_order(&dir), MaxiOrder::Backup);
+        std::fs::write(dir.join("maxi.off"), "").unwrap();
+        assert_eq!(maxi_order(&dir), MaxiOrder::Off);
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(maxi_order(&dir), MaxiOrder::Off);
+        std::fs::remove_file(dir.join("maxi.off")).unwrap();
+        assert_eq!(maxi_order(&dir), MaxiOrder::First);
+    }
     std::fs::remove_dir_all(dir).unwrap();
 }

@@ -859,22 +859,29 @@ use crate::kuda::{mouth_spans, text, MoraEvent, TimedUtterance};
 // the binary so an atomic station update cannot pair mismatched versions.
 #[path="genesis.rs"]
 mod genesis;
-fn whisper(text: &str, timing: &[TimedMora], events: &mut [MoraEvent]) -> Option<TimedUtterance> {
+fn maxi_voice(text: &str, timing: &[TimedMora], events: &mut [MoraEvent]) -> Option<TimedUtterance> {
+    let (bytes, stats, clauses) = genesis::render(text, events.len())?;
+    let voice = fs01_voice(&bytes, Some(clauses), timing, events)?;
+    if stats[2] > 0 {
+        crate::kuda::record_join_loss((stats[0] as u16, stats[1] as u16));
+    }
+    Some(voice)
+}
+
+fn akina_voice(text: &str, timing: &[TimedMora], events: &mut [MoraEvent]) -> Option<TimedUtterance> {
     use std::process::{Command, Stdio};
     use std::io::Write;
-    let (bytes,genesis) = if let Some((pcm,stats,hits))=genesis::render(text,events.len()) {
-        if stats[2]>0 {crate::kuda::record_join_loss((stats[0] as u16,stats[1] as u16));}
-        (pcm,Some(hits))
-    } else {
-        let mut child = ["node", "/opt/homebrew/bin/node", "/usr/local/bin/node", "/usr/bin/node"]
-            .iter().find_map(|exe| Command::new(exe).arg("-").arg(text)
-                .env_remove("NODE_OPTIONS").stdin(Stdio::piped()).stdout(Stdio::piped())
-                .stderr(Stdio::piped()).spawn().ok())?;
-        let sent = child.stdin.take()?.write_all(include_bytes!("akina.cjs"));
-        let output = child.wait_with_output().ok()?;
-        if sent.is_err() || !output.status.success() { return None; }
-        (output.stdout,None)
-    };
+    let mut child = ["node", "/opt/homebrew/bin/node", "/usr/local/bin/node", "/usr/bin/node"]
+        .iter().find_map(|exe| Command::new(exe).arg("-").arg(text)
+            .env_remove("NODE_OPTIONS").stdin(Stdio::piped()).stdout(Stdio::piped())
+            .stderr(Stdio::piped()).spawn().ok())?;
+    let sent = child.stdin.take()?.write_all(include_bytes!("akina.cjs"));
+    let output = child.wait_with_output().ok()?;
+    if sent.is_err() || !output.status.success() { return None; }
+    fs01_voice(&output.stdout, None, timing, events)
+}
+
+fn fs01_voice(bytes: &[u8], genesis: Option<usize>, timing: &[TimedMora], events: &mut [MoraEvent]) -> Option<TimedUtterance> {
     let word = |i: usize| -> Option<usize> {
         Some(u32::from_le_bytes(bytes.get(i..i+4)?.try_into().ok()?) as usize)
     };
@@ -936,6 +943,20 @@ fn timed_station(reading: &str, targets: &[&str], allow_whisper: bool) -> Result
 #[path = "neon.rs"]
 mod neon;
 
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum MaxiOrder { First, Backup, Off }
+
+fn maxi_order(work: &std::path::Path) -> MaxiOrder {
+    if work.join("maxi.off").exists() {
+        MaxiOrder::Off
+    } else if ["neon_three.off", "neon_8519dac.off", "neon_b.off"]
+        .iter().any(|name| work.join(name).exists()) {
+        MaxiOrder::Backup
+    } else {
+        MaxiOrder::First
+    }
+}
+
 pub(super) fn station_voice(reading: &str, targets: &[&str], allow_whisper: bool, live_work: Option<&std::path::Path>) -> Result<TimedUtterance, String> {
     let cleaned = reading.replace(['/', '|'], "、").replace(['\'', '’', '#', '0'], "");
     let text = text::summit_mora_text(&cleaned);
@@ -965,18 +986,32 @@ pub(super) fn station_voice(reading: &str, targets: &[&str], allow_whisper: bool
             p_len: 0, next_place: None, n_place: None, devoiced: m.devoiced,
         }
     }).collect();
-    if let Some(work) = live_work.filter(|_| targets.is_empty()) {
+    // Only unmasked MC. Never estimate censorship windows from vowel centres.
+    let enable_fs01 = allow_whisper && targets.is_empty()
+        && std::env::var("KOE_MC_WHISPER").as_deref() != Ok("0")
+        && std::env::var("KOE_MC_AKINA").as_deref() != Ok("0");
+    let live_work = live_work.filter(|_| targets.is_empty());
+    // Read the priority once per line. Keep explicit Neon choices and the
+    // no-Neon (offline / neon.off) order. Never retry a failed MAXI query.
+    let order = live_work.map_or(MaxiOrder::First, maxi_order);
+    if enable_fs01 && order == MaxiOrder::First {
+        if let Some(voice) = maxi_voice(&text, &sc.timing, &mut events.clone()) {
+            return Ok(voice);
+        }
+    }
+    if let Some(work) = live_work {
         if let Some(voice) = neon::render(&text, events.clone(), work) {
             return Ok(voice);
         }
         eprintln!("[MC] Neon DM02 unavailable or incompatible timing, retrying previous route");
     }
-    // Only unmasked MC. Never estimate censorship windows from vowel centres.
-    if allow_whisper && targets.is_empty() && std::env::var("KOE_MC_WHISPER").as_deref() != Ok("0")
-        && std::env::var("KOE_MC_AKINA").as_deref() != Ok("0") {
-        // Keep the old score intact if the compiler rejects a reading.
-        let mut original = events;
-        if let Some(voice) = whisper(&text, &sc.timing, &mut original) { return Ok(voice); }
+    if enable_fs01 {
+        if order == MaxiOrder::Backup {
+            if let Some(voice) = maxi_voice(&text, &sc.timing, &mut events.clone()) {
+                return Ok(voice);
+            }
+        }
+        if let Some(voice) = akina_voice(&text, &sc.timing, &mut events.clone()) { return Ok(voice); }
         eprintln!("[MC] AKINA unavailable or reading unsupported, using Summit");
         return timed_station(reading, targets, false);
     }
