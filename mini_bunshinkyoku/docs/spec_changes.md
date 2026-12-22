@@ -856,6 +856,15 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - files: mini_bunshinkyoku/assets/rust_nukumi/wardrobe_0.rnpz.b64, mini_bunshinkyoku/assets/rust_nukumi/wardrobe_11.rnpz.b64, mini_bunshinkyoku/assets/rust_nukumi/wardrobe_13.rnpz.b64, mini_bunshinkyoku/assets/rust_nukumi/wardrobe_7.rnpz.b64
 - off: none named
 
+## 4f03a1a 2026-12-22 10:46 JST - ぬくみ S14Tの波形と乱数順を保ち、出力しないノイズと位相の計算を省く
+- files: mini_bunshinkyoku/scripts/neon_three.test.mjs, mini_bunshinkyoku/src/kuda/genesis_8519dac.cjs
+- off: none named
+
+## 7bdc91b 2026-12-22 10:46 JST - Merge pull request #200 from poidowl/perf/neon-s14t-muted-noise-0b9b587
+  ぬくみ S14Tの波形と乱数順を保ち、出力しないノイズと位相の計算を省く
+- files: -
+- off: none named
+
 ## Off switches referenced in code
 
 - air_watch.off: live dir absent; in mini_bunshinkyoku/scripts/air_watch.py
