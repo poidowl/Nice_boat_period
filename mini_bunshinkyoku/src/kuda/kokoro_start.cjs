@@ -35,14 +35,20 @@ function checkRelease(dir, active) {
       !spec.files.includes(entry)) throw Error();
 }
 
+// Reserved launcher exit codes. Never copy an exception into the station log.
+let failure = 40; // active pointer or staged release
 async function launch() {
   const { active } = JSON.parse(fs.readFileSync(path.join(root, "Genesis.json"), "utf8"));
   const { KOKORO_LAWS_SHA256: laws, KOKORO_UNITS_SHA256: units } = process.env;
   const pin = (s) => typeof s === "string" && /^[0-9a-f]{64}$/.test(s);
   if (!active || active.manifest !== true || !pin(active.id) ||
       typeof active.model !== "boolean" || typeof active.commit !== "string" ||
-      !/^[0-9a-f]{40}$/.test(active.commit) || !pin(laws) || !pin(units) ||
-      active.kokoro !== sha().update(laws + ":" + units).digest("hex")) throw Error();
+      !/^[0-9a-f]{40}$/.test(active.commit)) throw Error();
+  if (!pin(laws) || !pin(units) ||
+      active.kokoro !== sha().update(laws + ":" + units).digest("hex")) {
+    process.exitCode = 41; // pair not approved for this release
+    return;
+  }
   const dir = path.join(fs.realpathSync(path.join(root, "Genesis")), active.id);
   if (fs.realpathSync(dir) !== dir) throw Error();
   checkRelease(dir, active);
@@ -63,6 +69,7 @@ async function launch() {
   const file = path.join(dir, "source", entry);
   const args = active.model ? ["--sieve", path.join(dir, "model.json")] : [];
   process.argv = [process.execPath, file, ...args];
+  failure = 42; // runtime load
   await import(pathToFileURL(file).href);
 }
-launch().catch(() => { process.exitCode = 1; });
+launch().catch(() => { process.exitCode = failure; });

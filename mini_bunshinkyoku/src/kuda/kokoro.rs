@@ -29,17 +29,25 @@ fn request(text: &str, events: &[MoraEvent]) -> Option<String> {
     ))
 }
 
-fn call(input: String) -> Option<Vec<u8>> {
-    request_node(
-        input,
-        include_str!("kokoro_start.cjs"),
-        Duration::from_millis(1500),
-    )
+// Only fixed codes cross the station boundary. runtime.mjs deliberately
+// reports a stage (e.g. render covers missing phones), not its exception.
+fn failure(code: Option<i32>, diagnostic: &[u8]) -> &'static str {
+    match (code, diagnostic) {
+        (Some(40), _) => "kokoro_release",
+        (Some(41), _) => "kokoro_pair_mismatch",
+        (Some(42), _) => "kokoro_runtime",
+        (Some(1), b"Kokoro rejected: input\n") => "kokoro_request",
+        (Some(1), b"Kokoro rejected: voice\n") => "kokoro_private_voice",
+        (Some(1), b"Kokoro rejected: sieve\n") => "kokoro_sieve",
+        (Some(1), b"Kokoro rejected: render\n") => "kokoro_render",
+        (Some(1), b"Kokoro rejected: output\n") => "kokoro_output",
+        _ => "kokoro_node",
+    }
 }
 
-fn request_node(input: String, program: &str, timeout: Duration) -> Option<Vec<u8>> {
+fn request_node(input: String, program: &str, timeout: Duration) -> Result<Vec<u8>, &'static str> {
     if input.len() > 16384 {
-        return None;
+        return Err("kokoro_request");
     }
     let start = Instant::now();
     let mut child = [
@@ -67,43 +75,56 @@ fn request_node(input: String, program: &str, timeout: Duration) -> Option<Vec<u
         cmd.args(["-e", program])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .ok()
-    })?;
+    })
+    .ok_or("kokoro_node")?;
     let body = (|| {
-        let mut pipe = child.stdout.take()?.take(LIMIT + 1);
-        let mut stdin = child.stdin.take()?;
+        let io = "kokoro_io";
+        let mut pipe = child.stdout.take().ok_or(io)?.take(LIMIT + 1);
+        let mut diagnostic = child.stderr.take().ok_or(io)?.take(64);
+        let mut stdin = child.stdin.take().ok_or(io)?;
         let read = thread::Builder::new()
             .spawn(move || {
                 let mut b = Vec::new();
-                pipe.read_to_end(&mut b).ok()?;
-                (b.len() as u64 <= LIMIT).then_some(b)
+                pipe.read_to_end(&mut b).map_err(|_| io)?;
+                if b.len() as u64 > LIMIT {
+                    return Err("kokoro_packet");
+                }
+                // The CLI writes just one short, fixed status on failure.
+                let mut reason = Vec::new();
+                diagnostic.read_to_end(&mut reason).map_err(|_| io)?;
+                Ok((b, reason))
             })
-            .ok()?;
+            .map_err(|_| io)?;
         let send = thread::Builder::new()
             .spawn(move || stdin.write_all(input.as_bytes()))
-            .ok()?;
+            .map_err(|_| io)?;
         while start.elapsed() < timeout {
-            if let Some(status) = child.try_wait().ok()? {
-                if !status.success() {
-                    return None;
-                }
-                // The deadline covers both pipes too. Never join a blocked
+            if let Some(status) = child.try_wait().map_err(|_| io)? {
+                // The deadline covers the pipes too. Never join a blocked
                 // reader if a descendant inherited the pipe.
                 if !read.is_finished() || !send.is_finished() {
                     thread::sleep(Duration::from_millis(1));
                     continue;
                 }
-                send.join().ok()?.ok()?;
-                let b = read.join().ok()??;
-                return (start.elapsed() < timeout).then_some(b);
+                let (b, reason) = read.join().map_err(|_| io)??;
+                let sent = send.join().map_err(|_| io)?;
+                if !status.success() {
+                    return Err(failure(status.code(), &reason));
+                }
+                sent.map_err(|_| io)?;
+                if start.elapsed() >= timeout {
+                    return Err("kokoro_timeout");
+                }
+                return Ok(b);
             }
             thread::sleep(Duration::from_millis(5));
         }
-        None
+        Err("kokoro_timeout")
     })();
-    if body.is_none() {
+    if body.is_err() {
         let _ = child.kill();
         let _ = child.wait();
     }
@@ -229,37 +250,49 @@ fn decode(data: &[u8], timing: &[TimedMora], events: &[MoraEvent]) -> Option<Tim
     })
 }
 
+// Selection depends only on operator intent, never on model readiness.
+// Missing approval, an unreadable switch directory or a damaged install
+// cannot turn an explicitly selected line into a different speaker.
+pub(super) fn selected() -> Result<bool, String> {
+    if std::env::var("NUKUMI_KOKORO").as_deref() != Ok("1")
+        || std::env::var("NUKUMI_GENESIS").as_deref() == Ok("0")
+    {
+        return Ok(false);
+    }
+    let home = PathBuf::from(std::env::var_os("HOME").ok_or("kokoro_config")?);
+    if !home.is_absolute() {
+        return Err("kokoro_config".into());
+    }
+    let root = home.join(".local/share/nukumi-genesis");
+    for name in ["kokoro.off", "off", "join.off", "path.off", "engines/off"] {
+        if root.join(name).try_exists().map_err(|_| "kokoro_switch")? {
+            return Ok(false);
+        }
+    }
+    if !root.join("current/credit.txt").is_file() || !root.join("current/join.ready").is_file() {
+        return Err("kokoro_not_ready".into());
+    }
+    Ok(true)
+}
+
 pub(super) fn render(
     text: &str,
     timing: &[TimedMora],
     events: &[MoraEvent],
-) -> Option<TimedUtterance> {
-    if std::env::var("NUKUMI_KOKORO").as_deref() != Ok("1")
-        || std::env::var("NUKUMI_GENESIS").as_deref() == Ok("0")
-    {
-        return None;
-    }
-    let home = PathBuf::from(std::env::var_os("HOME")?);
-    let root = home.join(".local/share/nukumi-genesis");
-    if !home.is_absolute()
-        || !PathBuf::from(std::env::var_os("KOKORO_DIR")?).is_absolute()
+) -> Result<TimedUtterance, String> {
+    if !PathBuf::from(std::env::var_os("KOKORO_DIR").ok_or("kokoro_config")?).is_absolute()
         || std::env::var_os("KOKORO_LAWS_SHA256").is_none()
         || std::env::var_os("KOKORO_UNITS_SHA256").is_none()
-        || !root.join("current/credit.txt").is_file()
-        || !root.join("current/join.ready").exists()
-        || ["off", "join.off", "path.off", "engines/off", "kokoro.off"]
-            .iter()
-            .any(|n| root.join(n).exists())
     {
-        return None;
+        return Err("kokoro_config".into());
     }
-    let result = request(text, events)
-        .and_then(call)
-        .and_then(|data| decode(&data, timing, events));
-    if result.is_none() {
-        eprintln!("[MC] Kokoro rejected or exceeded the line deadline, using the existing full-line route");
-    }
-    result
+    let input = request(text, events).ok_or("kokoro_request")?;
+    let packet = request_node(
+        input,
+        include_str!("kokoro_start.cjs"),
+        Duration::from_millis(1500),
+    )?;
+    decode(&packet, timing, events).ok_or_else(|| "kokoro_packet".into())
 }
 
 #[cfg(test)]
@@ -339,9 +372,23 @@ mod tests {
             send("process.stdin.resume();process.stdout.write('OK')", 2000).unwrap(),
             b"OK"
         );
-        assert!(send("process.stdout.write('KKR1');process.exitCode=1", 2000).is_none());
-        assert!(send("process.stdout.write('KKR1');setInterval(()=>{},2000)", 150).is_none());
-        assert!(send("process.stdout.write(Buffer.alloc(6000000))", 2000).is_none());
+        assert_eq!(
+            send("process.stdout.write('KKR1');process.exitCode=1", 2000).unwrap_err(),
+            "kokoro_node"
+        );
+        assert_eq!(
+            send("process.stdout.write('KKR1');setInterval(()=>{},2000)", 150).unwrap_err(),
+            "kokoro_timeout"
+        );
+        assert_eq!(
+            send("process.stdout.write(Buffer.alloc(6000000))", 2000).unwrap_err(),
+            "kokoro_packet"
+        );
+        assert_eq!(
+            failure(Some(1), b"Kokoro rejected: render\nextra"),
+            "kokoro_node"
+        );
+        assert_eq!(failure(None, b"Kokoro rejected: voice\n"), "kokoro_node");
     }
 
     #[test]
