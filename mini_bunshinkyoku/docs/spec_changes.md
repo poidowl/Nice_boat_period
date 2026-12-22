@@ -851,6 +851,11 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - files: -
 - off: none named
 
+## 0ec1b5d 2026-12-22 10:33 JST - ぬくみ 衣装修正: ボクシングのタオルを首の後ろへ、ファー襟元を服にフィット (#161)
+  Co-authored-by: poidowl <9944334+poidowl@users.noreply.github.com>
+- files: mini_bunshinkyoku/assets/rust_nukumi/wardrobe_0.rnpz.b64, mini_bunshinkyoku/assets/rust_nukumi/wardrobe_11.rnpz.b64, mini_bunshinkyoku/assets/rust_nukumi/wardrobe_13.rnpz.b64, mini_bunshinkyoku/assets/rust_nukumi/wardrobe_7.rnpz.b64
+- off: none named
+
 ## Off switches referenced in code
 
 - air_watch.off: live dir absent; in mini_bunshinkyoku/scripts/air_watch.py
