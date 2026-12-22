@@ -2645,7 +2645,8 @@ function splitClauses(moras) {
       }
     } else cur.items.push(m);
   }
-  if (cur.items.some((x) => x.type === "mora")) clauses.push(cur);
+  // A final っ alone needs prior speech.
+  if (cur.items.some(x => x.type === "mora" || (clauses.length && x.type === "sokuon"))) clauses.push(cur);
   return clauses;
 }
 
