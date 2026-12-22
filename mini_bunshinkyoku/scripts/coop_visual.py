@@ -132,14 +132,47 @@ def note_browser_status(work, piece: dict, now=None) -> None:
         piece["browser_broken"] = True
 
 
+def _read_pulse_spam(work) -> bool:
+    """<work>/browser_src/pulse_sync.json から STAGE.pulse 毎フレーム連打スパム状態を軽量検知する。"""
+    if not work:
+        return False
+    import json
+    from pathlib import Path
+    try:
+        p = Path(work) / "browser_src" / "pulse_sync.json"
+        if not p.is_file():
+            return False
+        d = json.loads(p.read_text(encoding="utf-8"))
+        if not isinstance(d, dict) or not d.get("spam"):
+            return False
+        upd_ms = int(d.get("updated_ts_ms") or d.get("last_pulse_ts_ms") or 0)
+        if upd_ms > 0 and (int(time.time() * 1000) - upd_ms) > 45_000:
+            return False
+        return True
+    except (OSError, ValueError, TypeError):
+        return False
+
+
 def visual_hint(work, piece: dict) -> str:
-    """Mac へ渡すビジュアル健全性ヒント（ブラウザエラー＋静的チェック＋書き直し指示）。"""
+    """Mac へ渡すビジュアル健全性ヒント（ブラウザエラー＋静的チェック＋パルス連打抑制＋書き直し指示）。"""
     code = piece.get("code") or ""
+    modular = bool(piece.get("split") or piece.get("arena") or piece.get("layers_mode") == "auto")
     hints: list[str] = []
     bnote = browser_note(work, code)
     if bnote:
         hints.append(bnote)
-    if code.strip():
+        if modular and "over 8 ms" in bnote:
+            hints.append(
+                "PERFORMANCE FIX: `update()` exceeded the 8ms frame budget! Cache static textures/noise/gradients "
+                "once onto an offscreen canvas (`document.createElement('canvas')` stored on `STATE`) and draw it with "
+                "`ctx.drawImage(...)`, keeping per-frame loops under ~120 shapes."
+            )
+    if _read_pulse_spam(work):
+        hints.append(
+            "PULSE RHYTHM FIX: `STAGE.pulse(...)` is firing almost every frame (<400ms), washing out the shockwave! "
+            "Edge-trigger `STAGE.pulse(x, y, power)` ONCE per 4-6 second climax impact (e.g. `const popIdx = Math.floor(t / 4.5); if (cyc > 0.68 && popIdx !== lastPop) { lastPop = popIdx; STAGE.pulse(...); }`)."
+        )
+    if code.strip() and not modular:
         info = analyze_runnable(code)
         if not info["has_return"]:
             hints.append(
@@ -152,10 +185,16 @@ def visual_hint(work, piece: dict) -> str:
                 "(unreachable dead code that never runs). Move all geometry/scene setup BEFORE `return`."
             )
     if piece.get("browser_broken") and int(piece.get("turn") or 0) >= BROKEN_REWRITE_TURNS:
-        hints.append(
-            "NOTE: this scene has failed to render for multiple turns. "
-            "Rewrite cleanly from scratch using CODE: (60-100 complete runnable lines) instead of patching broken lines."
-        )
+        if modular:
+            hints.append(
+                "NOTE: the live bundle is failing in Chrome. Clean up heavy per-frame loops or broken expressions in "
+                "THIS target module/layer ONLY (do NOT add `STAGE.canvas2d()` or `return function update`)."
+            )
+        else:
+            hints.append(
+                "NOTE: this scene has failed to render for multiple turns. "
+                "Rewrite cleanly from scratch using CODE: (60-100 complete runnable lines) instead of patching broken lines."
+            )
     return "\n".join(hints)
 
 

@@ -60,8 +60,21 @@ class SimmerGovernor:
         self._persist(reason)
         return prev, self.level, reason
 
-    def observe_turn(self, idle_wait_ms: int, queue_depth: int, ahead: int = 2) -> dict:
-        """1ターン終了時の実測待ち時間と未放送キュー数から、次ターンの火加減レベルを更新する。"""
+    def cap_level(self) -> int | None:
+        """<work>/simmer_cap.json {"max_level": N, "until_ts_ms": T} が有効なら N を返す（air_watch が書く）。"""
+        if self.work is None:
+            return None
+        try:
+            d = json.loads((self.work / "simmer_cap.json").read_text(encoding="utf-8"))
+            if time.time() * 1000 < float(d.get("until_ts_ms", 0)):
+                return max(0, min(MAX_LEVEL, int(d.get("max_level", MAX_LEVEL))))
+        except (OSError, ValueError, TypeError):
+            pass
+        return None
+
+    def observe_turn(self, idle_wait_ms: int, queue_depth: int, ahead: int = 2, backlog: bool = False) -> dict:
+        """1ターン終了時の実測待ち時間と未放送キュー数から、次ターンの火加減レベルを更新する。
+        backlog=True（放送側が詰まって待たされている）なら余裕と見なさず、上げずに1段下げる。"""
         w = max(0, int(idle_wait_ms))
         q = max(0, int(queue_depth))
         ah = max(1, int(ahead))
@@ -80,9 +93,20 @@ class SimmerGovernor:
                 self.level -= 1
                 reason = "low_slack_step_down"
         elif w >= HIGH_WAIT_MS and q >= ah:
-            if self.level < MAX_LEVEL:
+            if backlog:
+                # 行列が詰まったまま長く待った＝余裕ではなく放送側の滞留。火力は上げない
+                if self.level > 0:
+                    self.level -= 1
+                    reason = "backlog_step_down"
+                else:
+                    reason = "backlog_hold"
+            elif self.level < MAX_LEVEL:
                 self.level += 1
                 reason = "high_slack_step_up"
+        cap = self.cap_level()
+        if cap is not None and self.level > cap:
+            self.level = cap
+            reason = "cap_file"
 
         changed = self.level != prev
         if changed:
@@ -102,6 +126,9 @@ class SimmerGovernor:
     def plan_for(self, who: str, *, is_quark: bool = False, attempt: int = 0) -> dict:
         """指定された芸人（'robo' / 'maru3'）の今ターンの推論パラメータ計画を返す。
         リトライ時（attempt > 0）は安全のため常に L0（思考オフ最速）に落とす。"""
+        cap = self.cap_level()
+        if cap is not None and self.level > cap:
+            self.level = cap
         lvl = 0 if attempt > 0 else self.level
         if is_quark:
             if lvl == 0:

@@ -4,9 +4,9 @@
 #   `voices.json*`, `topics.txt`, `scripts/*`) automatically reaches the live broadcast.
 # - Data/script-only updates (`voices.json*`, `topics.txt`, `work/shelf/*.txt`, `render_sub_pgm.py`)
 #   reflect on air with 0-second zero-blip hot-loading.
-# - Rust `src/` / `Cargo.toml` updates run `cargo build --release` and hot-reload.
-#   `cargo test --release` runs after that swap and is only logged. A failing or slow test
-#   never keeps the previous broadcast binary; the running binary stays only when the build fails.
+# - Rust `src/` / `Cargo.toml` updates run the Neon route contract before building
+#   and swapping. The existing broadcast binary stays if the contract or build fails.
+#   The broader `cargo test --release` still runs after swap as diagnostic logging.
 # - Always compares against `.deployed_sha` and syncs files by content (`cmp -s`).
 
 set -euo pipefail
@@ -37,6 +37,26 @@ with open(out, "w", encoding="utf-8") as f:
     f.write("\n")
 PY
   mv -f "$tmp" "$status_file" 2>/dev/null || rm -f "$tmp"
+  local tmp_mirror="${NICE_BOAT_TMP_SYNC_STATUS:-/tmp/nice_boat_sync_status.json}"
+  if [ -f "$status_file" ]; then
+    cp -f "$status_file" "${tmp_mirror}.tmp.$$" 2>/dev/null && chmod 0644 "${tmp_mirror}.tmp.$$" 2>/dev/null && mv -f "${tmp_mirror}.tmp.$$" "$tmp_mirror" 2>/dev/null || rm -f "${tmp_mirror}.tmp.$$" 2>/dev/null || true
+  fi
+}
+
+# Regenerate docs/spec_changes.md from git log; commit+push it only when it changed and only that file.
+# Doc-only commits are skipped by the generator, so this never loops. Off: <live>/spec_changes_doc.off
+spec_changes_doc_tick() {
+  local repo_dir="$1" live_work_dir="$2" branch="$3" doc="mini_bunshinkyoku/docs/spec_changes.md"
+  [ -f "$live_work_dir/spec_changes_doc.off" ] && return 0
+  [ -f "$repo_dir/mini_bunshinkyoku/scripts/spec_changes_doc.py" ] || return 0
+  python3 "$repo_dir/mini_bunshinkyoku/scripts/spec_changes_doc.py" --repo "$repo_dir" --work "$live_work_dir" >/dev/null 2>&1 || return 0
+  [ "$(git -C "$repo_dir" rev-parse --abbrev-ref HEAD 2>/dev/null)" = "$branch" ] || return 0
+  if [ -n "$(git -C "$repo_dir" status --porcelain -- "$doc" 2>/dev/null)" ]; then
+    if git -C "$repo_dir" add -- "$doc" && git -C "$repo_dir" commit -q --only -m "docs: regenerate spec_changes.md from git log (auto)" -- "$doc"; then
+      git -C "$repo_dir" push -q origin "HEAD:$branch" 2>/dev/null && echo "[auto_sync] spec_changes.md regenerated and pushed" || echo "[auto_sync] spec_changes.md committed locally; push deferred"
+    fi
+  fi
+  return 0
 }
 
 main() {
@@ -104,6 +124,15 @@ main() {
     fi
   fi
 
+  # Independent of the broadcast binary's SHA, including up-to-date ticks.
+  if [ -f "$HOME/.local/share/nukumi-genesis/current/credit.txt" ]; then
+    nohup python3 -B "$repo_dir/mini_bunshinkyoku/scripts/sync_genesis.py" </dev/null >/dev/null 2>&1 &
+    nohup nice -n 10 python3 -B "$repo_dir/mini_bunshinkyoku/scripts/voice_lab.py" </dev/null >/dev/null 2>&1 &
+    if [ -f "$HOME/.local/share/nukumi-genesis/engines/lab/plan.json" ]; then
+      nohup nice -n 15 python3 -B "$repo_dir/mini_bunshinkyoku/scripts/voice_lab.py" --institute </dev/null >/dev/null 2>&1 &
+    fi
+  fi
+
   local head_sha deployed_file deployed_sha bin_path
   head_sha="$(git rev-parse HEAD)"
   bin_path="$repo_dir/mini_bunshinkyoku/target/release/mini_bunshinkyoku"
@@ -113,6 +142,7 @@ main() {
   if [ "$deployed_sha" = "$head_sha" ] && [ -x "$bin_path" ]; then
     sync_live_assets "$repo_dir" "$live_work_dir"
     run_deryou_tick "$repo_dir" "$live_work_dir"
+    spec_changes_doc_tick "$repo_dir" "$live_work_dir" "$branch"
     python3 "$repo_dir/mini_bunshinkyoku/scripts/publish_live_gist.py" --work "$live_work_dir" --repo "$repo_dir" >/dev/null 2>&1 || true
     write_sync_status "$status_file" "ok" "$head_sha" "$deployed_sha" "up-to-date"
     exit 0
@@ -138,6 +168,45 @@ main() {
     if printf "%s\n" "$changed" | grep -qE "^mini_bunshinkyoku/scripts/(manzai_.*|coop_.*|mc_brain|quark_chronicle|simmer_governor)\.py$"; then
       need_manzai_reload=1
     fi
+    # 2026-12-17: manzai_loop が import している Python（measured_slots.py など）が変わっても再起動する。
+    # 対象は manzai_loop.py から辿れるローカル import の閉包（AST）。名前の手書き一覧は使わない。
+    # 止めるには <work>/auto_sync_import_reload.off を置く。
+    if [ "$need_manzai_reload" = "0" ] && [ ! -e "$live_work_dir/auto_sync_import_reload.off" ]; then
+      local imported
+      imported="$(python3 - "$repo_dir/mini_bunshinkyoku/scripts" <<'PYIMP' 2>/dev/null || true
+import ast, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+seen, stack = set(), ["manzai_loop"]
+while stack:
+    m = stack.pop()
+    if m in seen:
+        continue
+    f = root / (m + ".py")
+    if not f.exists():
+        continue
+    seen.add(m)
+    try:
+        tree = ast.parse(f.read_text(encoding="utf-8"))
+    except (SyntaxError, OSError):
+        continue
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Import):
+            for a in n.names:
+                stack.append(a.name.split(".")[0])
+        elif isinstance(n, ast.ImportFrom) and n.module and n.level == 0:
+            stack.append(n.module.split(".")[0])
+            for a in n.names:
+                stack.append(a.name)
+for m in sorted(seen):
+    print("mini_bunshinkyoku/scripts/%s.py" % m)
+PYIMP
+)"
+      if [ -n "$imported" ] && printf "%s\n" "$changed" | grep -qxF -f <(printf "%s\n" "$imported"); then
+        need_manzai_reload=1
+        echo "[auto_sync] changed file is imported by manzai_loop; reloading manzai_loop"
+      fi
+    fi
   fi
 
   if [ "$need_bridge_reload" = "1" ]; then
@@ -155,18 +224,22 @@ main() {
     if build_release_on_remote "$branch" "$head_sha" "$bin_path"; then
       used_remote_build=1
       reload_running_mini "$bin_path"
+      release_lost_manzai_lines "$live_work_dir"
       echo "[auto_sync] remote-built on ${MINI_REMOTE_BUILDER:-m6-builder} and hot-reloaded binary ($head_sha)"
     elif (
       cd "$repo_dir/mini_bunshinkyoku"
-      cargo build --release --quiet
+      cargo test --quiet --lib 'summit::neon::' -- --test-threads=1 &&
+      python3 scripts/build_stamp_contract.py build "$head_sha" --target-dir target/staged-deploy &&
+      python3 scripts/build_stamp_contract.py install "$head_sha" target/staged-deploy/release target/release
     ); then
       rm -f "$repo_dir/mini_bunshinkyoku/Cargo.lock"
       reload_running_mini "$bin_path"
+      release_lost_manzai_lines "$live_work_dir"
       echo "[auto_sync] built locally and hot-reloaded binary ($head_sha)"
     else
       rm -f "$repo_dir/mini_bunshinkyoku/Cargo.lock"
       build_ok=0
-      echo "[auto_sync] build failed at $head_sha: running binary stays on ${deployed_sha:-none}" >&2
+      echo "[auto_sync] build or Neon contract failed at $head_sha: running binary stays on ${deployed_sha:-none}" >&2
     fi
   else
     echo "[auto_sync] synced data/scripts live with zero stream restart ($head_sha)"
@@ -177,9 +250,10 @@ main() {
     printf "%s\n" "$head_sha" > "$deployed_file"
     write_sync_status "$status_file" "ok" "$head_sha" "$head_sha" "deployed"
   else
-    write_sync_status "$status_file" "error" "$head_sha" "$deployed_sha" "build failed at $head_sha"
+    write_sync_status "$status_file" "error" "$head_sha" "$deployed_sha" "build or Neon contract failed at $head_sha"
   fi
   run_deryou_tick "$repo_dir" "$live_work_dir"
+  spec_changes_doc_tick "$repo_dir" "$live_work_dir" "$branch"
   python3 "$repo_dir/mini_bunshinkyoku/scripts/publish_live_gist.py" --work "$live_work_dir" --repo "$repo_dir" >/dev/null 2>&1 || true
 
   # Release the sync lock right after the live swap so post-swap cargo tests
@@ -198,6 +272,86 @@ main() {
     exit 1
   fi
 }
+
+# After a binary swap the old process takes the manzai lines it already pulled from
+# manzai_spool/ with it. manzai_loop.py keeps waiting for their acks (its 60 s
+# --air-timeout) and writes nothing new, which was most of the ~36 s dead air after
+# every Rust deploy. Right after the old process is gone, ack those lost seqs as
+# "dropped" (reason "restart_lost") so the next line is ready before the new one starts.
+# A seq counts as lost when manzai_loop wrote it in the last 120 s, its spool file is
+# gone and it has no aired/dropped/skipped ack. Never fails the sync.
+release_lost_manzai_lines() {
+  local live_work_dir="$1"
+  python3 - "$live_work_dir" <<'PY' || true
+import json, os, sys, time
+
+work = sys.argv[1]
+ack_path = os.path.join(work, "manzai_ack.jsonl")
+log_path = os.path.join(work, "manzai_loop.log.jsonl")
+spool = os.path.join(work, "manzai_spool")
+now_ms = int(time.time() * 1000)
+max_age_ms = 120_000
+
+
+def tail_lines(path, nbytes=262144):
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, 2)
+            size = f.tell()
+            f.seek(max(0, size - nbytes))
+            data = f.read()
+    except OSError:
+        return []
+    return data.decode("utf-8", "replace").splitlines()
+
+
+written = set()
+for ln in tail_lines(log_path):
+    try:
+        e = json.loads(ln)
+    except ValueError:
+        continue
+    seq, ts = e.get("seq"), e.get("ts_ms")
+    if e.get("ev") in ("line", "mc") and isinstance(seq, int) and seq > 0 \
+            and isinstance(ts, (int, float)) and now_ms - ts <= max_age_ms:
+        written.add(seq)
+
+terminal, queued = set(), set()
+for ln in tail_lines(ack_path):
+    try:
+        a = json.loads(ln)
+        seq = int(a.get("seq") or 0)
+    except (ValueError, TypeError):
+        continue
+    st = a.get("status")
+    if st in ("aired", "dropped", "skipped"):
+        terminal.add(seq)
+    elif st == "queued" and now_ms - int(a.get("ts_ms") or 0) <= max_age_ms:
+        queued.add(seq)
+
+in_spool = set()
+try:
+    for name in os.listdir(spool):
+        if name.endswith(".json"):
+            try:
+                in_spool.add(int(name[:-5]))
+            except ValueError:
+                pass
+except OSError:
+    pass
+
+lost = sorted((written | queued) - terminal - in_spool - {0})
+if lost:
+    with open(ack_path, "a", encoding="utf-8") as f:
+        for seq in lost:
+            f.write(json.dumps({"seq": seq, "status": "dropped", "reason": "restart_lost",
+                                "ts_ms": now_ms, "aired_ts_ms": 0, "dur_ms": 0},
+                               separators=(",", ":")) + "\n")
+print("[auto_sync] released %d manzai line(s) the old binary took with it (restart_lost): %s"
+      % (len(lost), ",".join(str(s) for s in lost)))
+PY
+}
+
 
 # Safely reloads running manzai_loop.py when manzai_*.py or coop_*.py changed,
 # without touching mini_bunshinkyoku or live streams.
@@ -251,7 +405,7 @@ build_release_on_remote() {
   rm -f "$tmp_bin"
 
   if ! ssh -o BatchMode=yes -o ConnectTimeout=5 "$remote" \
-    "set -euo pipefail; export PATH=\"\$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin\"; export MACOSX_DEPLOYMENT_TARGET='$dep_target'; cd $remote_repo; git fetch --quiet origin '+refs/heads/$branch:refs/remotes/origin/$branch'; git checkout --quiet --detach '$head_sha'; cd mini_bunshinkyoku; cargo build --release --quiet; rm -f Cargo.lock"; then
+    "set -euo pipefail; export PATH=\"\$HOME/.cargo/bin:\$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin\"; export MACOSX_DEPLOYMENT_TARGET='$dep_target'; cd $remote_repo; git fetch --quiet origin '+refs/heads/$branch:refs/remotes/origin/$branch'; git checkout --quiet --detach '$head_sha'; cd mini_bunshinkyoku; cargo test --quiet --lib 'summit::neon::' -- --test-threads=1; python3 scripts/build_stamp_contract.py build '$head_sha'; rm -f Cargo.lock"; then
     echo "[auto_sync] remote build on $remote failed; falling back to local build" >&2
     return 1
   fi
@@ -270,6 +424,11 @@ build_release_on_remote() {
     return 1
   fi
 
+  if ! python3 "$(dirname "$bin_path")/../../scripts/build_stamp_contract.py" check "$head_sha" "$tmp_bin"; then
+    rm -f "$tmp_bin"
+    echo "[auto_sync] remote build stamp mismatch; refusing candidate" >&2
+    return 1
+  fi
   mv -f "$tmp_bin" "$bin_path"
 
   local sidecar tmp_sc
@@ -302,7 +461,7 @@ log_remote_cargo_tests() {
   log="$(mktemp "${TMPDIR:-/tmp}/auto_sync_remote_test.XXXXXX")" || return 1
   local rc=0
   if ssh -o BatchMode=yes -o ConnectTimeout=5 "$remote" \
-    "set -euo pipefail; export PATH=\"\$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin\"; export MACOSX_DEPLOYMENT_TARGET='$dep_target'; cd $remote_repo/mini_bunshinkyoku; cargo test --release --quiet; rm -f Cargo.lock" >"$log" 2>&1; then
+    "set -euo pipefail; export PATH=\"\$HOME/.cargo/bin:\$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin\"; export MACOSX_DEPLOYMENT_TARGET='$dep_target'; cd $remote_repo/mini_bunshinkyoku; cargo test --release --quiet; rm -f Cargo.lock" >"$log" 2>&1; then
     rc=0
   else
     rc=$?
@@ -520,6 +679,8 @@ verify_scripts() {
   local repo_dir="$1"
   (
     cd "$repo_dir/mini_bunshinkyoku"
+    python3 -B -m unittest discover -s scripts -p test_build_stamp_contract.py >/dev/null || return 1
+    python3 -B -m unittest discover -s scripts -p test_unicode_contract.py >/dev/null || return 1
     if [ -f "scripts/yt_now_bridge.py" ]; then
       python3 scripts/yt_now_bridge.py --self-test >/dev/null
     fi

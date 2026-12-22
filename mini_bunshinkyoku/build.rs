@@ -10,8 +10,8 @@
 //! `Merge pull request #N from ...`, `Merge #N: ...`, or a squash subject ending in `(#N)`,
 //! of HEAD or the latest such commit on first-parent history.
 //!
-//! Git missing, a detached or shallow checkout, or a failed command must never
-//! fail the build: the crate just gets empty strings and draws nothing.
+//! Source archives and debug builds may have no Git metadata. A release from
+//! a Git checkout must carry a valid stamp; deployment separately checks its identity.
 
 #[path = "src/build_stamp_watch.rs"]
 mod build_stamp_watch;
@@ -21,10 +21,34 @@ fn main() {
     let (pr, sha) = read_stamp();
     println!("cargo:rustc-env=BUILD_STAMP_PR={pr}");
     println!("cargo:rustc-env=BUILD_STAMP_SHA={sha}");
-    let epoch = commit_time(&sha).map(|t| t.to_string()).unwrap_or_default();
+    let epoch = nonempty_env("BUILD_STAMP_EPOCH").unwrap_or_else(|| commit_time(&sha).map(|t| t.to_string()).unwrap_or_default());
+    let revision = nonempty_env("BUILD_STAMP_REVISION").or_else(|| {
+        let dir = std::env::var("CARGO_MANIFEST_DIR").ok()?;
+        git(&dir, &["rev-parse", "HEAD"]).map(|s| s.trim().to_string())
+    }).unwrap_or_default();
+    // Release builds from a Git checkout must not turn a temporary Git
+    // failure into a successful, permanently blank broadcast stamp.
+    // Source archives and developer debug builds remain supported.
+    let in_git_checkout = std::env::var("CARGO_MANIFEST_DIR").ok()
+        .and_then(|d| std::path::Path::new(&d).parent().map(|p| p.join(".git").exists()))
+        .unwrap_or(false);
+    if nonempty_env("BUILD_STAMP_REVISION").is_some()
+        || (std::env::var("PROFILE").as_deref() == Ok("release") && in_git_checkout)
+    {
+        assert!(
+            revision.len() == 40 && revision.bytes().all(|b| b.is_ascii_hexdigit())
+            && (7..=12).contains(&sha.len()) && revision.starts_with(&sha)
+            && matches!(epoch.parse::<i64>(), Ok(0..=253_402_268_399))
+            && (pr.is_empty() || pr.parse::<u32>().is_ok()),
+            "invalid release build stamp; do not ship"
+        );
+    }
+    println!("cargo:rustc-env=BUILD_STAMP_REVISION={revision}");
     println!("cargo:rustc-env=BUILD_STAMP_EPOCH={epoch}");
     println!("cargo:rerun-if-env-changed=BUILD_STAMP_PR");
     println!("cargo:rerun-if-env-changed=BUILD_STAMP_SHA");
+    println!("cargo:rerun-if-env-changed=BUILD_STAMP_EPOCH");
+    println!("cargo:rerun-if-env-changed=BUILD_STAMP_REVISION");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=src/build_stamp_watch.rs");
     if let Ok(manifest) = std::env::var("CARGO_MANIFEST_DIR") {

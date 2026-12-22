@@ -9,6 +9,8 @@ use crate::kuda::{
 use std::f64::consts::{PI, TAU};
 #[path = "solo.rs"]
 pub mod solo;
+#[path = "english.rs"]
+pub mod english;
 #[path = "sweet05.rs"]
 mod sweet05;
 #[path = "sweet09.rs"]
@@ -443,6 +445,8 @@ fn render_mc(rows: &[Frame], n: usize) -> Vec<f32> {
 
 fn render_motion<const SOFT: bool>(rows: &[Frame], n: usize, trim: bool, depth: f64) -> Vec<f32> {
     // Minimum phase via the real cepstrum; phase residuals share a single cycle clock.
+    // Only the MC calls this with phase motion enabled. The duo and /pi:/ stay dry.
+    let pulse = !SOFT && depth > 0. && std::env::var("KOE_MC_PULSE").as_deref() != Ok("0");
     let mut rng = Rng::new(144);
     let mut y = vec![0f32; n];
     let eg: [f64; 257] = std::array::from_fn(|j| erb(j as f64 * 24000. / 512., 28, 10800.));
@@ -587,6 +591,24 @@ fn render_motion<const SOFT: bool>(rows: &[Frame], n: usize, trim: bool, depth: 
                         0.
                     };
                     tone[j] += a * (phase + d).cos()
+                }
+            }
+        }
+        // Here y still holds only the 12-band air. Tie its power to the
+        // oscillator clock, easing in/out and preserving energy per voiced run.
+        if pulse {
+            let air = &mut y[start * H..start * H + len];
+            let (mut before, mut after) = (0., 0.);
+            for (j, sample) in air.iter_mut().enumerate() {
+                let ramp = (j.min(len - 1 - j) as f64 / 156.).min(1.);
+                before += (*sample as f64).powi(2);
+                *sample *= (1. + 0.85 * ramp * clocks[j].cos()).sqrt() as f32;
+                after += (*sample as f64).powi(2);
+            }
+            if after > 0. {
+                let scale = (before / after).sqrt() as f32;
+                for sample in air {
+                    *sample *= scale;
                 }
             }
         }
@@ -1738,6 +1760,1033 @@ pub(super) fn voice(sc: &Score, x: &[f32], text: &str) -> Option<Vec<f32>> {
     }
     Some(y)
 }
+
+
+/// Dedicated Manzai Duo (`Mac` / `PC` via `solo.rs`) KOE1 resolver.
+/// Kept 100% isolated from `talk::resolve` / `summit.rs` so MC (`司会`) verifies TTS-LABO Neon & Astra untouched.
+mod duo_manzai_koe1 {
+    use super::*;
+    pub(super) fn clear_vowels_duo(rows: &mut [Frame], events: &[crate::kuda::MoraEvent]) {
+        if std::env::var("KOE_CLEAR_VOWELS").as_deref() == Ok("0") {
+            return;
+        }
+        let h = grid::<28>(10800.);
+        for e in events {
+            if e.devoiced || e.v.is_none() || !matches!(e.kind, MoraKind::Cv | MoraKind::Long) {
+                continue;
+            }
+            // Protect consonant release, the palatal glide and closing transition (scaled on fast vowels).
+            let v_dur = (e.e - e.c_end).max(0.01);
+            let guard_sc = (v_dur / 0.08).clamp(0.45, 1.0);
+            let onset = (if e.pal { 0.038 } else { 0.012 }) * guard_sc;
+            let start = ((e.c_end + onset) * 100.).round() as usize;
+            let end = ((e.e * 100.).round() as usize).min(rows.len());
+            if start < end {
+                smooth_vowel(&mut rows[start..end], &h);
+            }
+        }
+    }
+
+    // Keep vowel aspiration inside the moving spectral envelope. Compare
+    // integrated ERB-cell power, not a single FFT bin against a whole vowel.
+    // Preserve consonants, transitions, the clock and the renderer RNG sequence.
+    pub(super) fn shared_vowel_filter_duo(rows: &mut [Frame], events: &[crate::kuda::MoraEvent]) {
+        if std::env::var("KOE_VOWEL_FILTER").as_deref() == Ok("0") {
+            return;
+        }
+        let bands = grid::<12>(11000.);
+        for e in events {
+            if e.devoiced || e.v.is_none() || !matches!(e.kind, MoraKind::Cv | MoraKind::Long) {
+                continue;
+            }
+            let v_dur = (e.e - e.c_end).max(0.01);
+            let guard_sc = (v_dur / 0.08).clamp(0.45, 1.0);
+            let begin = e.c_end + (if e.pal { 0.036 } else { 0.012 }) * guard_sc;
+            let first = (begin * 100.).round() as usize;
+            let last = (((e.e - 0.010 * guard_sc) * 100.).round() as usize).min(rows.len());
+            // Use the same time anchors for resonance and aspiration. Keep
+            // both ends and never bridge a break in voicing. Interpolate in dB.
+            let mut a = first;
+            while a < last {
+                while a < last && hz(&rows[a]) == 0. { a += 1; }
+                let mut b = a;
+                while b < last && hz(&rows[b]) > 0. { b += 1; }
+                let len = b - a;
+                if len >= 4 {
+                    let steps = ((len * 60 + 68) / 136).max(2) - 1;
+                    let mut left = a;
+                    for step in 1..=steps {
+                        let right = a + (step * (len - 1) + steps / 2) / steps;
+                        let x = rows[left];
+                        let y = rows[right];
+                        for i in left + 1..right {
+                            let u = (i - left) as f64 / (right - left) as f64;
+                            for j in (4..32).chain(40..52) {
+                                let v = (x[j] as f64 * (1. - u) + y[j] as f64 * u).round() as u8;
+                                rows[i][j] = if j < 40 { v } else if rows[i][j] == 0 { 0 } else { v.max(1) };
+                            }
+                        }
+                        left = right;
+                    }
+                }
+                a = b;
+            }
+            for i in first..last {
+                let t = (i as f64 + 0.5) * 0.01;
+                let mix = ((t - begin).min(e.e - 0.010 - t) / 0.020).clamp(0., 1.);
+                let m = &mut rows[i];
+                let f = hz(m);
+                if mix <= 0. || f < 70. {
+                    continue;
+                }
+                let body: [f64; 28] = std::array::from_fn(|j| val(m[4 + j]));
+                let mut power = [0.; 12];
+                for k in 1..=(10800. / f) as usize {
+                    let freq = k as f64 * f;
+                    let u = erb(freq, 12, 11000.).clamp(0., 11.);
+                    let b = u as usize;
+                    let p = 0.5 * pow(interp(&body, erb(freq, 28, 10800.)));
+                    power[b] += p * (1. - u.fract());
+                    power[(b + 1).min(11)] += p * u.fract();
+                }
+                let total: f64 = power.iter().sum();
+                for (j, v) in m[40..].iter_mut().enumerate() {
+                    if *v == 0 {
+                        continue;
+                    }
+                    let lo = if j == 0 { 0. } else { (bands[j - 1] + bands[j]) * 0.5 };
+                    let hi = if j == 11 { 12000. } else { (bands[j] + bands[j + 1]) * 0.5 };
+                    let bins = (hi - lo) / (24000. / 512.);
+                    // Soft floor for sparse harmonics. Allow more breath above 2 kHz.
+                    let support = 0.60 * power[j] + 0.20 * (power[j.saturating_sub(1)] + power[(j + 1).min(11)]);
+                    let margin = 24. - 12. * ((bands[j] - 2000.) / 3500.).clamp(0., 1.);
+                    let ceiling = db((support + total * 0.001) / bins) - margin;
+                    let excess = (val(*v) - ceiling).clamp(0., 14.);
+                    *v = q(val(*v) - mix * excess).max(1);
+                }
+            }
+        }
+    }
+
+
+    fn target(v: &str) -> [f64; 4] {
+        match v {
+            "a" => [825., 1360., 3280., 0.],
+            "i" => [335., 2950., 3720., -1.8],
+            "e" => [585., 2360., 3360., -1.],
+            "o" => [510., 940., 3080., -1.],
+            "n" => [285., 1180., 2420., -5.2],
+            "b" => [245., 820., 2220., -5.8],
+            "y" => [320., 2880., 3720., -2.2],
+            "w" => [355., 810., 2620., -2.5],
+            _ => [385., 1340., 2920., -2.4],
+        }
+    }
+    fn envelope(h: f64, [a, b, c, _]: [f64; 4]) -> f64 {
+        db(pow(-20. * (h.max(370.) / 370.).log2())
+            + pow(-4. - 12. * bell(a, 320., 135.) - 14. * (1. + ((h - a) / 185.).powi(2)).log2())
+            + pow(-11. - 4. * bell(b, 3000., 370.) - 13. * (1. + ((h - b) / 230.).powi(2)).log2())
+            + pow(-22. - 7. * bell(b, 1150., 500.) - 12. * (1. + ((h - c) / 320.).powi(2)).log2())
+            + pow(-33. - 12. * (1. + ((h - 4580.) / 550.).powi(2)).log2()))
+    }
+    const OPEN: [f64; 28] = [
+        0., 0., 0., 0., 0., -1., -3., -5., -7., -7., -7., -10., -16., -18., -21., -32., -42., -47.,
+        -45., -38., -42., -45., -50., -58., -64., -64., -63., -68.,
+    ];
+    // Support the vowel body without changing pitch, air or the phase clock.
+    // The fundamental already dominates many frames. Prefer the second harmonic
+    // when it is weak, and bring in the third only in the lower register.
+    fn warmth(m: &mut Frame, grid: &[f64; 28], vowel: f64) {
+        let f = hz(m);
+        if f == 0. || vowel <= 0. {
+            return;
+        }
+        let body: [f64; 28] = std::array::from_fn(|j| val(m[4 + j]));
+        let at = |freq| interp(&body, erb(freq, 28, 10800.));
+        let gap = at(f) - at(2. * f);
+        let support = (2.8 + 0.24 * gap).clamp(1.0, 5.8);
+        for (j, &freq) in grid.iter().enumerate() {
+            let k = freq / f;
+            let lift = 0.55 * bell(k, 1., 0.28)
+                + support * bell(k, 2., 0.34)
+                + 2.4 * bell(k, 3., 0.38) * bell(freq, 720., 205.);
+            let taper = ((1250. - freq) / 300.).clamp(0., 1.);
+            m[4 + j] = q(body[j] + vowel * lift * taper);
+        }
+    }
+
+    // Separate speaking pitch from the register centres used for spectral colour.
+    // Keep the low register and let emphasis rise smoothly into a soft ceiling.
+    fn mc_pitch(zone: usize, ratio: f64) -> f64 {
+        let f = [254., 286., 318.][zone] * ratio.max(0.);
+        if f > 340. {
+            340. + 62. * ((f - 340.) / 62.).tanh()
+        } else {
+            f.max(180.)
+        }
+    }
+
+    // Approximate lip spreading by shifting the upper vowel resonances.
+    // Leave the fundamental, vowel body and noise track alone.
+    fn smile(m: &mut Frame, h: &[f64; 28], amount: f64, release: f64) {
+        if amount <= 0. || hz(m) == 0. {
+            return;
+        }
+        let body: [f64; 28] = std::array::from_fn(|j| val(m[4 + j]));
+        for (j, &u) in h.iter().enumerate() {
+            if !(950.0..5200.).contains(&u) {
+                continue;
+            }
+            let band = ((u - 950.) / 650.).min(1.) * ((5200. - u) / 1550.).min(1.);
+            let spread = amount * band;
+            let source = u / (1. + 0.052 * spread);
+            let shifted = interp(&body, erb(source, 28, 10800.));
+            let lift = spread * (2.9 * bell(u, 2480., 1000.) - 1.7 * release);
+            let delta = (shifted - body[j] + lift).clamp(-2.5, 4.5);
+            m[4 + j] = q(body[j] + delta);
+        }
+    }
+
+    // Match the broad vowel colour only. Upper harmonics track rapid F0
+    // movement, so lifting individual lines there can sound like chirps.
+    fn talk_colour(m: &mut Frame, h: &[f64; 28], vowel: f64) {
+        let f = hz(m);
+        if f == 0. {
+            return;
+        }
+        let reg = ((f - 235.) / 114.).clamp(0., 1.);
+        let strength = 0.66 + 0.34 * vowel;
+        for (j, &u) in h.iter().enumerate() {
+            if m[4 + j] == 0 || u >= 3000. {
+                continue;
+            }
+            let gain = -(1.6 + 1.2 * reg) * bell(u, 330., 180.)
+                + (3.8 - 0.9 * reg) * bell(u, 1160., 330.)
+                + (2.4 - 1.7 * reg) * bell(u, 1720., 320.);
+            m[4 + j] = q(val(m[4 + j]) + strength * gain);
+        }
+    }
+
+    // Gesture01: 7 snapshots of the 28 voiced ERB bands from the two
+    // /maN/ examples. No waveform, pitch, residual phase or noise data.
+    const MA: [[u8; 28]; 7] = [
+        [
+            135, 135, 135, 134, 126, 117, 108, 97, 88, 88, 82, 75, 83, 76, 55, 48, 49, 45, 40, 17, 26,
+            27, 28, 2, 0, 0, 14, 0,
+        ],
+        [
+            133, 133, 133, 133, 131, 129, 126, 125, 128, 134, 138, 130, 119, 118, 98, 78, 63, 61, 65,
+            92, 76, 88, 63, 45, 17, 27, 49, 18,
+        ],
+        [
+            136, 136, 136, 136, 135, 134, 133, 132, 132, 140, 150, 155, 146, 148, 133, 110, 97, 89, 87,
+            108, 103, 106, 79, 61, 35, 38, 67, 34,
+        ],
+        [
+            135, 135, 135, 135, 134, 134, 136, 138, 142, 147, 154, 159, 152, 149, 139, 116, 104, 96,
+            98, 122, 113, 118, 88, 72, 36, 37, 70, 45,
+        ],
+        [
+            138, 138, 138, 138, 138, 138, 140, 142, 148, 152, 150, 144, 136, 138, 126, 103, 93, 79, 79,
+            104, 103, 111, 81, 59, 47, 36, 71, 59,
+        ],
+        [
+            146, 146, 146, 146, 146, 142, 136, 130, 122, 116, 109, 102, 96, 103, 101, 81, 74, 69, 56,
+            61, 60, 83, 56, 33, 26, 19, 42, 44,
+        ],
+        [
+            147, 147, 147, 147, 147, 144, 139, 130, 121, 113, 107, 97, 86, 94, 100, 89, 73, 72, 58, 58,
+            47, 78, 69, 22, 14, 4, 24, 39,
+        ],
+    ];
+
+    fn ma_colour(m: &mut Frame, step: f64, mix: f64) {
+        let f = hz(m);
+        if f == 0. || mix <= 0. {
+            return;
+        }
+        let step = step.clamp(0., 6.);
+        let k = (step as usize).min(5);
+        let u = step - k as f64;
+        let body: [f64; 28] = std::array::from_fn(|j| val(m[4 + j]));
+        let gesture: [f64; 28] =
+            std::array::from_fn(|j| val(MA[k][j]) * (1. - u) + val(MA[k + 1][j]) * u);
+        // Match harmonic energy at the host's F0; restrict large excursions.
+        let level = energy(&body, f);
+        let offset = level - energy(&gesture, f);
+        let mut next = body;
+        for j in 0..28 {
+            let delta = (gesture[j] + offset - body[j]).clamp(-12., 12.);
+            next[j] += mix * delta * if j < 18 { 0.58 } else { 0.22 };
+        }
+        let trim = level - energy(&next, f);
+        for j in 0..28 {
+            m[4 + j] = q(next[j] + trim);
+        }
+    }
+
+    fn quiet_vowel(m: &mut Frame, mix: f64) {
+        if hz(m) == 0. || mix <= 0. {
+            return;
+        }
+        for air in &mut m[40..] {
+            *air = q(val(*air) - 10. * mix);
+        }
+    }
+
+    fn gestures(sc: &Control, rows: &mut [Frame], vowel: &[f64]) {
+        for (idx, e) in sc.events.iter().enumerate() {
+            if e.devoiced || e.v.is_none() || e.e <= e.c_end {
+                continue;
+            }
+            let ma = false;
+            let nasal = sc
+                .events
+                .get(idx + 1)
+                .is_some_and(|n| n.kind == MoraKind::N);
+            let last = ((e.e * 100.).ceil() as usize).min(rows.len());
+            for i in (e.a * 100.) as usize..last {
+                let t = (i as f64 + 0.5) * 0.01;
+                if t < e.a || t >= e.e {
+                    continue;
+                }
+                if ma && e.c_end > e.a {
+                    let step = if t < e.c_end {
+                        (t - e.a) / (e.c_end - e.a)
+                    } else {
+                        let open = (t - e.c_end) / (e.e - e.c_end);
+                        1. + open * if nasal { 5. } else { 3. }
+                    };
+                    let mix = ((t - e.a).min(e.e - t) / 0.025).clamp(0., 1.);
+                    ma_colour(&mut rows[i], step, mix);
+                }
+                // Protect consonants and both sides of the vowel boundary.
+                let inside = (t - e.c_end).min(e.e - t);
+                let mix = ((inside - 0.015) / 0.025).clamp(0., 1.);
+                quiet_vowel(&mut rows[i], mix * vowel[i]);
+            }
+        }
+    }
+
+    // Place cues live around the release. Keep the existing score clock,
+    // voiced/unvoiced decisions and the dictionary's /ma/ envelope.
+    fn articulation(c: C, dt: f64, duration: f64, f2: f64) -> (f64, f64, f64) {
+        if duration <= 0. || dt < -duration || dt >= 0.040 {
+            return (f2, 0., 0.);
+        }
+        let locus = match c {
+            C::M | C::B | C::P => 720.,
+            C::N | C::D | C::T | C::R => 1850.,
+            C::K | C::G => if f2 < 1150. { 1180. } else if f2 > 2100. { (f2 + 260.).min(2850.) } else { f2 + 280. },
+            _ => return (f2, 0., 0.),
+        };
+        // Approach the constriction then release into the vowel.
+        let span = if dt < 0. { duration.min(0.035) } else { 0.044 };
+        let weight = (1. - dt.abs() / span).max(0.);
+        let pull = if matches!(c, C::M | C::B | C::P) { 0.68 } else { 0.48 };
+        let colour = f2 + pull * weight * (locus - f2);
+        if dt >= 0. {
+            return (colour, 0., 0.);
+        }
+        if c == C::R {
+            let tap = bell(dt, -duration * 0.5, 0.007);
+            return (colour, 0., -4. * tap);
+        }
+        if !matches!(c, C::K | C::G | C::P | C::B | C::T | C::D) {
+            return (colour, 0., 0.);
+        }
+        let release = bell(dt, -0.016, 0.008);
+        let closure = ((-dt - 0.024) / 0.012).clamp(0., 1.);
+        let air = 2.5 * release - 4. * closure;
+        (colour, air, -2. * closure)
+    }
+
+    // Preserve the fricative tail into the vowel. Only affricates need a
+    // quiet closure before the hiss. Work in relative time for fast speech.
+    fn sibilant_db(c: C, phase: f64) -> f64 {
+        if !(0.0..1.0).contains(&phase) {
+            return 0.;
+        }
+        match c {
+            C::Ch | C::Ts => -7. * (1. - (phase / 0.64).min(1.).powi(2)).powi(2),
+            C::S | C::Sh => {
+                let ease = -2.5 * bell(phase, 0., 0.23);
+                ease + 1.5 * bell(phase, 0.75, 0.14)
+            }
+            _ => 0.,
+        }
+    }
+
+    // A moraic nasal anticipates the next closure. These are partial F2
+    // targets for this voice, not transcriptions of the following vowel.
+    fn nasal_f2(place: Option<Place>, phase: f64) -> f64 {
+        let base = target("n")[1];
+        let goal = match place {
+            Some(Place::Lab) => 890.,
+            Some(Place::Alv) => 1480.,
+            Some(Place::Pal) => 1750.,
+            Some(Place::VelA) => 1290.,
+            Some(Place::Vel) => 1420.,
+            Some(Place::VelF) => 1590.,
+            _ => return base,
+        };
+        let u = (phase / 0.72).clamp(0., 1.);
+        base + (goal - base) * u * u * (3. - 2. * u)
+    }
+
+    // Partial adjustment to the guide spectrum. Keep the central portion
+    // of the frication distinct and taper to zero at both boundaries.
+    fn breath_colour(c: C, v: &str, pal: bool, phase: f64) -> (f64, f64) {
+        if !(0.0..1.0).contains(&phase) {
+            return (0., 0.);
+        }
+        let mix = (PI * phase).sin();
+        match c {
+            C::H if pal || v == "i" => (3300., 3. * mix),
+            C::H if v == "a" => (1640., 1.8 * mix),
+            C::H if v == "o" => (1150., 1.8 * mix),
+            C::H if v == "e" => (2430., 1.2 * mix),
+            C::F if v == "u" && !pal => (5200., -3.5 * mix),
+            _ => (0., 0.),
+        }
+    }
+
+    // One articulation per event. No frame indices or clock in this description.
+    // The caller maps the consonant to [0,1) and the vowel to [1,2].
+    #[derive(Clone, Copy)]
+    enum Gesture {
+        Glide { from: [f64; 4], to: [f64; 4] },
+        Buzz { closure: f64 },
+    }
+
+    impl Gesture {
+        fn plan(c: C, v: &str, phrase_start: bool) -> Option<Self> {
+            match c {
+                C::Y | C::W => Some(Self::Glide {
+                    from: target(if c == C::Y { "y" } else { "w" }),
+                    to: target(v),
+                }),
+                C::Z | C::J => Some(Self::Buzz {
+                    closure: if phrase_start { 4. } else { 1.5 },
+                }),
+                _ => None,
+            }
+        }
+
+        fn apply(self, phase: f64, form: &mut [f64; 4], air: &mut f64) {
+            match self {
+                Self::Glide { from, to } if (0.0..1.30).contains(&phase) => {
+                    // Retain the glide into the vowel, then meet the vowel at zero slope.
+                    let u = ((phase - 0.58) / 0.72).clamp(0., 1.);
+                    let open = u * u * (3. - 2. * u);
+                    for j in 0..4 {
+                        form[j] = from[j] + open * (to[j] - from[j]);
+                    }
+                }
+                Self::Buzz { closure } if (0.0..1.0).contains(&phase) => {
+                    // Ease friction while retaining the periodic part of voiced Z/J.
+                    let pulse = (PI * phase).sin();
+                    *air -= closure * pulse * (1. - phase);
+                    form[3] += 2. * pulse;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Read-only score lanes used by both Astra resolvers. MC runs on KUDA's
+    // clock with a PCM guide. Solo builds only these lanes on its own 10 ms clock.
+    pub(super) fn resolve_duo_manzai(sc: &super::Control, native: Option<&[f32]>, zone: usize) -> Option<Vec<Frame>> {
+        let count = native.map_or(sc.f0_fr.len(), |x| x.len().div_ceil(H));
+        let h = grid::<28>(10800.);
+        let g = grid::<12>(11000.);
+        let sample = |s: &[f64], i: usize| interp(s, (i as f64 + 0.5) * 0.01 / sc.fpz - 0.5);
+        let mut form = vec![target("b"); count];
+        let mut motion = vec![0.; count];
+        let mut vowel = motion.clone();
+        let mut plosive = motion.clone();
+        let mut breath = vec![(0., 0.); count];
+        let mut release_db = motion.clone();
+        let mut closure_db = motion.clone();
+        let mut spread = motion.clone();
+        let mut phrase_start = 0.;
+        let mut air = vec![[-95.; 12]; count];
+        let mut vo = vec![0.; count];
+        let mut nasal_kind = vec![0u8; count];
+        let mut vstop_mask = vec![false; count];
+        for (ev_idx, e) in sc.events.iter().enumerate() {
+            let pre_closed = e.is_phrase_start || ev_idx == 0 || matches!(sc.events[ev_idx - 1].kind, MoraKind::Pau | MoraKind::Q) || (e.a - sc.events[ev_idx - 1].e) > 0.015;
+            if matches!(e.kind, MoraKind::Pau | MoraKind::Q) {
+                continue;
+            }
+            if e.is_phrase_start {
+                phrase_start = e.a;
+            }
+            let v = if e.kind == MoraKind::N {
+                "n"
+            } else {
+                e.v.map(|v| v.as_str()).unwrap_or("u")
+            };
+            let after_q = ev_idx > 0 && sc.events[ev_idx - 1].kind == MoraKind::Q;
+            let b = e.c_end;
+            let plan = if b > e.a && e.e > b && e.v.is_some() && !e.devoiced {
+                Gesture::plan(e.c, v, e.is_phrase_start)
+            } else {
+                None
+            };
+            for i in (e.a * 100.) as usize..((e.e * 100.).ceil() as usize).min(count) {
+                let t = (i as f64 + 0.5) * 0.01;
+                if t < e.a || t >= e.e {
+                    continue;
+                }
+                vo[i] = sample(sc.vo_sm, i);
+                form[i] = target(v);
+                if e.kind == MoraKind::N {
+                    nasal_kind[i] = 2;
+                    let phase = (t - e.a) / (e.e - e.a);
+                    form[i][1] = nasal_f2(e.n_place, phase);
+                }
+                let cons = t < b;
+                let c_dur = (b - e.a).max(0.01);
+                let c_phase = ((t - e.a) / c_dur).clamp(0.0, 1.0);
+                if matches!(e.c, C::K | C::P | C::T | C::G | C::B | C::D) {
+                    plosive[i] = if t < b - 0.016 { 0.85 } else { bell(t, b - 0.008, 0.008) };
+                } else if matches!(e.c, C::Ch | C::Ts) && cons {
+                    plosive[i] = if !pre_closed && c_phase < 0.40 { 0.85 } else { bell(c_phase, if pre_closed { 0.16 } else { 0.44 }, 0.10) };
+                }
+                if cons {
+                    motion[i] = 1.;
+                    let in_vstop_closure = t < (b - 0.013).max(e.a + 0.008);
+                    match e.c {
+                        C::M => {
+                            form[i] = if e.pal { [255., 1920., 2720., -1.8] } else { [250., 680., 2360., -1.4] };
+                            nasal_kind[i] = 1;
+                        }
+                        C::N => {
+                            form[i] = if e.pal { [270., 2280., 2940., -2.4] } else { [275., 1760., 2740., -2.2] };
+                            nasal_kind[i] = 2;
+                        }
+                        C::B => {
+                            form[i] = if e.pal { [235., 1920., 2780., -5.0] } else { [235., 750., 2320., -5.2] };
+                            vstop_mask[i] = in_vstop_closure;
+                        }
+                        C::D => { form[i] = [240., 1820., 2760., -4.8]; vstop_mask[i] = in_vstop_closure; }
+                        C::Z => form[i] = [325., 1800., 2760., -2.8],
+                        C::J => form[i] = [320., 2380., 3060., -2.8],
+                        C::G => { vstop_mask[i] = in_vstop_closure; form[i] = match v {
+                            "i" => [245., 2540., 2980., -4.6],
+                            "e" => [248., 2260., 2780., -4.6],
+                            "a" => [252., 1680., 2280., -4.6],
+                            _ => [240., 1180., 2240., -4.8],
+                        }; },
+                        C::P => form[i] = if e.pal { [248., 1960., 2820., -3.2] } else { [248., 740., 2380., -3.2] },
+                        C::T => form[i] = [265., 1840., 2820., -3.2],
+                        C::K => form[i] = if e.pal || v == "i" {
+                            [255., 2580., 3080., -3.2]
+                        } else if v == "e" {
+                            [268., 2280., 2760., -3.2]
+                        } else if v == "a" {
+                            [275., 1720., 2240., -3.2]
+                        } else {
+                            [265., 1180., 2220., -3.2]
+                        },
+                        C::S | C::Ts => form[i] = [315., 1820., 2840., -2.8],
+                        C::Sh | C::Ch => form[i] = [305., 2380., 3080., -2.8],
+                        C::Y => form[i] = target("y"),
+                        C::W => form[i] = target("w"),
+                        C::R => {
+                            form[i] = [375., 1740., 2600., -2.4];
+                            vo[i] *= 0.72
+                        }
+                        _ => {}
+                    }
+                    let center = match e.c {
+                        C::S => 5450.,
+                        C::Sh => 3380.,
+                        C::Ch => 3420.,
+                        C::Ts => 5250.,
+                        C::J => 3320.,
+                        C::Z => 5050.,
+                        C::H => if e.pal || v == "i" {
+                            3250.
+                        } else if v == "e" {
+                            2280.
+                        } else if v == "a" {
+                            1560.
+                        } else if v == "o" {
+                            1080.
+                        } else {
+                            1380.
+                        },
+                        C::F => 1750.,
+                        C::K => if e.pal {
+                            if after_q { 2920. } else if c_dur >= 0.035 { 2520. } else { 2480. }
+                        } else if v == "i" {
+                            2880.
+                        } else if v == "e" {
+                            2320.
+                        } else if v == "a" {
+                            1760.
+                        } else if v == "u" {
+                            1420.
+                        } else {
+                            1260.
+                        },
+                        C::G => if e.pal || v == "i" {
+                            2560.
+                        } else if v == "e" {
+                            2240.
+                        } else if v == "a" {
+                            1660.
+                        } else {
+                            1200.
+                        },
+                        C::T => if v == "i" { 3950. } else if v == "o" || v == "u" { 3550. } else { 3780. },
+                        C::D => if v == "o" || v == "u" { 2850. } else { 3250. },
+                        C::B => if e.pal { 1920. } else { 1020. },
+                        C::P => if e.pal { 2050. } else { 1120. },
+                        _ => 0.,
+                    };
+                    let aff_open_ph = if pre_closed { 0.0 } else if e.c == C::Ts { 0.40 } else { 0.28 };
+                    let aff_closed = matches!(e.c, C::Ts | C::Ch) && c_phase < aff_open_ph && c_dur >= 0.025;
+                    let vstop_closed = matches!(e.c, C::B | C::D | C::G) && in_vstop_closure;
+                    // TTS-LABO `切符 != ヒップ` rule: crisp 1-frame (~12ms) burst on `/ki, ky/` and `/p, py/`, 18-22ms on `/t, k(a/o/u)/`!
+                    let vot_win = match e.c {
+                        C::P => if after_q { 0.017 } else { 0.014 },
+                        C::T => 0.018,
+                        C::K => if e.pal {
+                            if after_q { 0.015 } else { 0.017 }
+                        } else if v == "i" {
+                            0.020
+                        } else {
+                            0.025
+                        },
+                        _ => 0.020,
+                    };
+                    let ustop_closed = matches!(e.c, C::P | C::T | C::K) && t < (b - vot_win) && c_dur > vot_win + 0.004;
+                    if center > 0. && !aff_closed && !vstop_closed && !ustop_closed {
+                        let mut strength =
+                            (1.16 * sample(sc.fric_sm, i) + 1.80 * sample(sc.burst_sm, i)).min(1.);
+                        strength = if matches!(e.c, C::K | C::G | C::T | C::D | C::B | C::P) {
+                            strength.max(0.92 * bell(t, b - 0.007, 0.007))
+                        } else if matches!(e.c, C::Ts | C::Ch) {
+                            let u_af = ((c_phase - aff_open_ph) / (1.0 - aff_open_ph).max(0.1)).clamp(0.0, 1.0);
+                            strength.max(0.84 * (PI * u_af).sin().max(0.28))
+                        } else {
+                            strength.max(0.66 * (PI * c_phase).sin())
+                        };
+                        let width = if matches!(e.c, C::K | C::G) && e.pal {
+                            0.25
+                        } else if matches!(e.c, C::K | C::G) {
+                            0.32
+                        } else if matches!(e.c, C::S | C::Ts | C::Z) {
+                            0.38
+                        } else if matches!(e.c, C::Sh | C::Ch | C::J) {
+                            0.46
+                        } else if matches!(e.c, C::P | C::B) {
+                            0.72
+                        } else {
+                            0.54
+                        };
+                        let burst_lift = match e.c {
+                            C::K => if e.pal { 4.5 } else { 4.2 },
+                            C::T => 3.8,
+                            C::P => 3.4,
+                            C::G => 3.4,
+                            C::D => 3.0,
+                            C::B => 2.2,
+                            C::Ch | C::Ts => 3.2,
+                            C::S | C::Sh => 1.6,
+                            _ => 0.0,
+                        };
+                        for j in 0..12 {
+                            let roll_hi = ((g[j] - 5850.0).max(0.0) / 340.0).min(18.0);
+                            let place_hi_cut = if matches!(e.c, C::K | C::G) && e.pal {
+                                ((g[j] - 3850.0).max(0.0) / 310.0).min(11.5)
+                            } else if matches!(e.c, C::K | C::G) && v != "i" {
+                                ((g[j] - 3650.0).max(0.0) / 280.0).min(11.5)
+                            } else if matches!(e.c, C::P | C::B) && !e.pal {
+                                ((g[j] - 2150.0).max(0.0) / 260.0).min(10.5)
+                            } else if matches!(e.c, C::P | C::B) && e.pal {
+                                ((g[j] - 3150.0).max(0.0) / 300.0).min(9.5)
+                            } else {
+                                0.0
+                            };
+                            let mut z = -43.6 + burst_lift + 2. * db(strength.max(0.002))
+                                - 10. * ((g[j] / center).log2() / width).powi(2)
+                                - roll_hi
+                                - place_hi_cut;
+                            if matches!(e.c, C::H | C::F) {
+                                z = z.max(-48.5 - 11. * (g[j] / target(v)[1]).log2().abs() - roll_hi)
+                            }
+                            air[i][j] = z;
+                        }
+                    }
+                } else if e.devoiced {
+                    vo[i] = 0.;
+                    motion[i] = 1.;
+                    let dev_c = if v == "i" || e.pal { 3150. } else { 1720. };
+                    for j in 0..12 {
+                        let roll_hi = ((g[j] - 5850.0).max(0.0) / 340.0).min(18.0);
+                        air[i][j] = -44.5 - 12. * (g[j] / dev_c).log2().abs() - roll_hi;
+                    }
+                } else if e.kind != MoraKind::N {
+                    vowel[i] = 1.;
+                    // Ease into each greeting, relax on rounded vowels, smile
+                    // again just before the last vowel trails off.
+                    let opening = bell(t - phrase_start, 0.21, 0.16);
+                    let closing = if e.is_phrase_end {
+                        bell(e.e - t, 0.085, 0.07)
+                    } else {
+                        0.
+                    };
+                    let lips = match v {
+                        "o" | "u" => 0.48,
+                        "i" => 0.8,
+                        _ => 1.,
+                    };
+                    spread[i] = lips * (0.70 + 0.38 * opening + 0.40 * closing).min(1.1);
+                }
+                if e.v.is_some() && e.kind != MoraKind::N {
+                    let (f2, burst, closure) = articulation(e.c, t - b, b - e.a, form[i][1]);
+                    if !e.pal {
+                        form[i][1] = f2;
+                        release_db[i] = burst;
+                        closure_db[i] = closure;
+                    } else if matches!(e.c, C::K | C::G | C::P | C::B) {
+                        release_db[i] = burst;
+                        closure_db[i] = closure;
+                    }
+                }
+                if cons {
+                    let phase = (t - e.a) / (b - e.a);
+                    breath[i] = breath_colour(e.c, v, e.pal, phase);
+                    if !pre_closed || !matches!(e.c, C::Ch | C::Ts) { release_db[i] += sibilant_db(e.c, phase); }
+                    if native.is_none() {
+                        // Solo supplies its own breath and burst envelopes.
+                        release_db[i] += match e.c {
+                            C::F => 7. * (PI * phase).sin(),
+                            C::H => -5. * (PI * phase).sin(),
+                            C::P => 2.0 * bell(t, b - 0.007, 0.007),
+                            _ => 0.,
+                        };
+                    }
+                }
+                if let Some(action) = plan {
+                    let phase = if cons {
+                        (t - e.a) / (b - e.a)
+                    } else {
+                        1. + (t - b) / (e.e - b)
+                    };
+                    action.apply(phase, &mut form[i], &mut release_db[i]);
+                }
+                if e.pal {
+                    let is_sib_pal = matches!(e.c, C::Ch | C::Sh | C::J);
+                    if is_sib_pal {
+                        let pal_post = (0.016 * ((e.e - b) / 0.08).clamp(0.50, 1.0)).max(0.008);
+                        if (b - 0.014..b + pal_post).contains(&t) {
+                            form[i] = target("y");
+                        }
+                    } else {
+                        let v_dur = (e.e - b).max(0.02);
+                        let glide_dur = (0.44 * v_dur).clamp(0.022, 0.046);
+                        if t >= b - 0.014 && t < b {
+                            form[i] = target("y");
+                        } else if t >= b && t < b + glide_dur && v != "i" {
+                            let u_p = ((t - b) / glide_dur).clamp(0.0, 1.0);
+                            let s_p = u_p * u_p * (3.0 - 2.0 * u_p);
+                            let y_t = target("y");
+                            let v_t = form[i];
+                            for k_f in 0..4 {
+                                form[i][k_f] = y_t[k_f] + s_p * (v_t[k_f] - y_t[k_f]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Measure median vowel nucleus duration so fast manzai speech tightens formant & voicing-edge
+        // smoothing bandwidths proportionally (preventing F1/F2 undershoot and -4 dB short-vowel choking),
+        // while normal/slow speech (>= 80 ms vowels) keeps exact legacy sigma = 1.12 / 1.10!
+        // Solo manzai voices (`native.is_none()`) tighten formant & voicing-edge Gaussian kernels
+        // across the full live speed range (1.15x..1.65x) so 50-75 ms vowels lock onto F1/F2 targets
+        // and unvoiced-flanked vowels never lose 4 dB, while MC (`native.is_some()`) stays 100% untouched.
+        let (form_sigma, edge_sigma) = if native.is_none() {
+            (0.68, 0.62)
+        } else {
+            (1.12, 1.10)
+        };
+        for j in 0..4 {
+            let v = smooth(&form.iter().map(|z| z[j]).collect::<Vec<_>>(), form_sigma);
+            for i in 0..count {
+                form[i][j] = v[i]
+            }
+        }
+        let valid: Vec<_> = (0..count).filter(|&i| vo[i] > 0.105).collect();
+        if valid.len() < 4 {
+            return None;
+        }
+        let center = median(valid.iter().map(|&i| sample(sc.f0_fr, i)).collect());
+        if !(70.0..600.).contains(&center) {
+            return None;
+        }
+        let edge = smooth(
+            &vo.iter()
+                .map(|&v| if v > 0.105 { 1. } else { 0. })
+                .collect::<Vec<_>>(),
+            edge_sigma,
+        );
+        let mut rows = vec![[0; 52]; count];
+        let mut rng = Rng::new(327);
+        let (mut pos, mut vel) = (0., 0.);
+        for i in 0..count {
+            let drive = rng.uniform_f64(-1., 1.) + rng.uniform_f64(-1., 1.) + rng.uniform_f64(-1., 1.);
+            vel += 0.01 * (930. * (drive - pos) - 30. * vel);
+            pos += 0.01 * vel;
+            let m = &mut rows[i];
+            m[2] = if vo[i] <= 0.105 && plosive[i] > 0.35 { 40 } else { 128 };
+            m[3] = 16;
+            m[32..40].copy_from_slice(&[128, 239, 36, 63, 175, 200, 15, 52]);
+            if vo[i] > 0.105 {
+                let wob = pos.tanh();
+                let f =
+                    (327. * (sample(sc.f0_fr, i) / center).powf(0.83) * 2f64.powf(wob * 49. / 1200.))
+                        .clamp(175., 493.);
+                set(m, f);
+                let [a, b, c, offset] = form[i];
+                let amp = -16.4
+                    + closure_db[i]
+                    + offset
+                    + 2. * db(vo[i])
+                    + 0.9 * db(sample(sc.p_lung_sm, i).clamp(0.19, 2.))
+                    + 1.3 * wob
+                    - 2.8 * (1. - edge[i]);
+                let mut body = h.map(|z| envelope(z, form[i]));
+                let base = interp(&body, erb(f, 28, 10800.));
+                let opened = 0.68 * bell(a, 935., 150.) * bell(b, 1640., 330.);
+                for j in 0..28 {
+                    let mut z = body[j] - base;
+                    if vstop_mask[i] {
+                        z -= 16.5 * ((h[j] - 350.) / 240.).clamp(0., 1.);
+                    } else if nasal_kind[i] > 0 {
+                        if nasal_kind[i] == 1 {
+                            z += 9.5 * bell(h[j], 235., 115.)
+                                - 14.5 * bell(h[j], 880., 230.)
+                                - 12.5 * bell(h[j], 1680., 340.)
+                                - 11.5 * ((h[j] - 480.) / 340.).clamp(0., 1.);
+                        } else {
+                            z += 6.5 * bell(h[j], 265., 110.)
+                                + 3.4 * bell(h[j], 1060., 190.)
+                                - 12.5 * bell(h[j], 1440., 230.)
+                                - 9.5 * bell(h[j], 2460., 300.)
+                                - 6.5 * ((h[j] - 1650.) / 520.).clamp(0., 1.);
+                        }
+                    } else if a < 320. {
+                        z -= 10. * ((h[j] - 420.) / 320.).clamp(0., 1.);
+                    }
+                    body[j] = (if h[j] < 280. && nasal_kind[i] == 0 { 0. } else { z.max(-63.) }) * (1. - opened)
+                        + opened * OPEN[j]
+                        - ((sample(sc.rd_sm, i) - 1.4) * 5.).clamp(-3., 6.) * (h[j] / 2600.).min(1.);
+                }
+                let norm = energy(&body, f);
+                for j in 0..28 {
+                    m[4 + j] = q(amp + body[j] - norm)
+                }
+                for j in 0..12 {
+                    air[i][j] = air[i][j].max(
+                        amp - 51. + 6. * bell(g[j], b, 480.) + 3. * bell(g[j], c, 730.)
+                            - (g[j] - 4000.).max(0.) / 550.
+                            + (24. * (sample(sc.chink_sm, i) - 0.09)).clamp(-3., 3.),
+                    );
+                }
+            }
+            for j in 0..12 {
+                m[40 + j] = q(air[i][j])
+            }
+        }
+        // Recover local emphasis and consonant cues from the native guide.
+        let gain = if let Some(x) = native {
+            // Keep the guide calibration independent of playback edge shaping.
+            let first = render_mode::<false>(&rows, x.len());
+            let diff: Vec<_> = x
+                .chunks(H)
+                .zip(first.chunks(H))
+                .map(|(a, b)| level(a) - level(b))
+                .collect();
+            let mid = median(valid.iter().map(|&i| diff[i]).collect());
+            smooth(
+                &diff
+                    .iter()
+                    .map(|&d| (d - mid).clamp(-10., 10.))
+                    .collect::<Vec<_>>(),
+                0.95,
+            )
+        } else {
+            vec![0.; count]
+        };
+        let near = smooth(&motion, 1.15);
+        let w = smooth(&vowel, 1.2);
+        let mut onset = vec![0.; count];
+        let mut end = onset.clone();
+        let mut a = 0;
+        while a < count {
+            if hz(&rows[a]) == 0. {
+                a += 1;
+                continue;
+            }
+            let mut b = a + 1;
+            while b < count && hz(&rows[b]) > 0. {
+                b += 1
+            }
+            let release = b - a >= 6 && rows[b..(b + 11).min(count)].iter().all(|m| hz(m) == 0.);
+            for i in a..b {
+                if b - a >= 5 {
+                    onset[i] = (-((i - a) as f64) / 2.2).exp()
+                }
+                if release {
+                    end[i] = (-((b - 1 - i) as f64) / 4.6).exp()
+                }
+            }
+            a = b;
+        }
+        for (i, m) in rows.iter_mut().enumerate() {
+            let f = hz(m);
+            if f == 0. && motion[i] == 0. {
+                continue;
+            }
+            let spectrum = native.map(|x| guide(x, i));
+            if f > 0. {
+                let df = sample(sc.f0_fr, i);
+                let mut body: [f64; 28] = std::array::from_fn(|j| val(m[4 + j]));
+                if let Some(spectrum) = spectrum
+                    .as_ref()
+                    .filter(|_| df > 70. && (df - f).abs() < 100.)
+                {
+                    let delta: [f64; 28] = std::array::from_fn(|j| {
+                        let k = (h[j] / df).round().max(1.);
+                        interp(spectrum, k * df / 46.875) - body[j]
+                    });
+                    let offset = median(delta[..6].to_vec());
+                    for j in 0..28 {
+                        body[j] += (0.24 + 0.4 * near[i]) * (delta[j] - offset).clamp(-12., 12.)
+                    }
+                }
+                for j in 0..28 {
+                    body[j] = val(q(body[j]
+                        + 0.64 * gain[i]
+                        + vowel[i]
+                            * (2.6 * bell(h[j], 2550., 1250.)
+                                + 1.2 * bell(h[j], 1300., 400.))));
+                }
+                // Bloom: open vowels, ease into each voiced run, and release at phrase ends.
+                let cents = 110.4 * (f / 327.).log2() - 77. * onset[i] + 39. * end[i];
+                let nf = f * 2f64.powf(cents / 1200.);
+                set(m, nf);
+                let w_oral = if nasal_kind[i] > 0 || vstop_mask[i] { 0.0 } else { w[i] };
+                let z = h.map(|u| {
+                    let tilt = w_oral
+                        * (3.8 * bell(u, 3430., 1050.)
+                            - 1.9 * bell(u, 990., 440.)
+                            - 3. * bell(u, 6600., 1750.));
+                    interp(
+                        &body,
+                        erb(
+                            u / (1. + w_oral * (0.028 + 0.056 * bell(u, 2440., 1400.))),
+                            28,
+                            10800.,
+                        ),
+                    ) + tilt
+                });
+                let adj = energy(&body, f) - energy(&z, nf) - 4.5 * end[i];
+                for j in 0..28 {
+                    m[4 + j] = q(z[j] + adj)
+                }
+            }
+            for j in 0..12 {
+                let mut d = val(m[40 + j]);
+                if let Some(spectrum) = spectrum.as_ref().filter(|_| motion[i] > 0.) {
+                    let u = g[j] / 46.875;
+                    let donor = db((pow(interp(spectrum, u - 1.))
+                        + 2. * pow(interp(spectrum, u))
+                        + pow(interp(spectrum, u + 1.)))
+                        / 4.);
+                    if f == 0. {
+                        d = db(0.36 * pow(d) + 0.64 * pow(donor))
+                    } else if g[j] > 1200. {
+                        d += 0.4 * (donor - d).clamp(-5., 6.)
+                    }
+                }
+                let (focus, mix) = breath[i];
+                if mix != 0. {
+                    let width = if mix < 0. { 2200. } else { 750. };
+                    let gate = ((d + 80.) * 0.05).clamp(0., 1.);
+                    d += mix * gate * bell(g[j], focus, width);
+                }
+                // Do not turn near-silent bins into a broadband burst.
+                let cue = release_db[i] * ((d + 80.) / 20.).clamp(0., 1.);
+                m[40 + j] = q(d
+                    + cue
+                    + (0.288 * gain[i]).clamp(-3., 3.)
+                    + plosive[i] * 3.0 * bell(g[j], form[i][1].clamp(900., 3200.), 560.)
+                    - w[i] * 5.8 * ((g[j] - 2350.).max(0.) / 2500.).min(1.45));
+            }
+        }
+        // Transfer relative colour across registers while keeping within-line intonation.
+        let peak = |m: &Frame| val(*m[4..32].iter().max().unwrap());
+        let strong: Vec<_> = valid
+            .iter()
+            .copied()
+            .filter(|&i| peak(&rows[i]) > -42.5 && (145.0..560.).contains(&hz(&rows[i])))
+            .collect();
+        if strong.is_empty() {
+            return None;
+        }
+        let base = median(strong.iter().map(|&i| hz(&rows[i])).collect());
+        let baseline: [f64; 40] = std::array::from_fn(|j| {
+            let ids = if j < 28 { &strong } else { &valid };
+            median(
+                ids.iter()
+                    .map(|&i| val(rows[i][if j < 28 { 4 + j } else { 12 + j }]) - peak(&rows[i]))
+                    .collect(),
+            )
+        });
+        let spread = smooth(&spread, 2.2);
+        for i in valid {
+            let m = &mut rows[i];
+            let f = mc_pitch(zone, hz(m) / base);
+            set(m, f);
+            let weights = CENTERS.map(|c| bell(f, c, 64.));
+            let sum = weights.iter().sum::<f64>();
+            let adj: [f64; 40] = std::array::from_fn(|j| {
+                let cap = if j < 28 { 10. } else { 7. };
+                ((0..3).map(|k| weights[k] * PROFILE[k][j]).sum::<f64>() / sum - baseline[j])
+                    .clamp(-cap, cap)
+            });
+            let w_oral = if nasal_kind[i] > 0 || vstop_mask[i] { 0.0 } else { w[i] };
+            for (j, v) in smooth(&adj[..28], 0.68).iter().enumerate() {
+                let pg = if j >= 5 && (vstop_mask[i] || nasal_kind[i] == 1) {
+                    0.06
+                } else if j >= 6 && nasal_kind[i] == 2 {
+                    0.18
+                } else {
+                    1.0
+                };
+                m[4 + j] = q(val(m[4 + j]) + 0.58 * pg * v)
+            }
+            if !(native.is_none() && (nasal_kind[i] > 0 || vstop_mask[i])) {
+                for j in 0..12 {
+                    m[40 + j] = q(val(m[40 + j]) + 0.45 * adj[28 + j])
+                }
+            }
+            warmth(m, &h, w_oral);
+            smile(m, &h, spread[i] * w_oral, end[i]);
+            talk_colour(m, &h, w_oral);
+        }
+        gestures(sc, &mut rows, &vowel);
+        Some(rows)
+    }
+}
+use duo_manzai_koe1::{clear_vowels_duo, resolve_duo_manzai, shared_vowel_filter_duo};
 
 #[cfg(test)]
 mod tests {

@@ -779,7 +779,8 @@ fn parse_assets(layers: &str, parts: &str) -> Option<Assets> {
 }
 
 /// Hanging 後れ毛 centre-line control points (sprite space), shared by the drawing and the fit check.
-const STRAND_HANG: [[f32; 2]; 4] = [[142.0, 145.0], [123.0, 182.0], [153.0, 212.0], [137.0, 263.0]];
+/// The root sits high and left enough to tuck under both normal bangs and parted wanlen hairlines.
+const STRAND_HANG: [[f32; 2]; 4] = [[133.0, 128.0], [129.0, 174.0], [151.0, 210.0], [137.0, 263.0]];
 
 fn straight_px(premul: &[u8], w: usize, h: usize, x: usize, y: usize) -> Option<[f32; 4]> {
     if x >= w || y >= h {
@@ -854,7 +855,29 @@ fn strand_fit(base: &[u8], over: &[u8], w: usize, h: usize) -> ([f32; 3], bool) 
     if hair.len() < 30 {
         return (FALLBACK, false);
     }
-    let rgb = median3(&mut hair);
+    let mut rgb = median3(&mut hair);
+    // If a dark side accessory (e.g. wrestling earguard) sits over the side-hair sample, the side
+    // median looks black even on brown hair. Check the bangs right above the root: genuine black
+    // hair stays dark there (or is skin on wanlen), while brown hair under an earguard reads warm.
+    if rgb[0].max(rgb[1]).max(rgb[2]) < 70.0 {
+        let mut bangs: Vec<[f32; 3]> = Vec::new();
+        for y in (128..144).step_by(2) {
+            for x in (145..175).step_by(3) {
+                if let Some(p) = straight_px(base, w, h, x, y) {
+                    let c = [p[0], p[1], p[2]];
+                    if p[3] > 230.0 && colour_dist(c, skin) > 48.0 {
+                        bangs.push(c);
+                    }
+                }
+            }
+        }
+        if bangs.len() >= 15 {
+            let b = median3(&mut bangs);
+            if hair_like(b) && b[0].max(b[1]).max(b[2]) > 90.0 {
+                rgb = b;
+            }
+        }
+    }
     // How much of the hanging strand's path (past the fringe) the upper layer covers.
     let mut covered = 0;
     let n = 16;
@@ -884,7 +907,7 @@ fn strand_shape(hair: [f32; 3], loose: f32, swing: f32) -> Option<Shape> {
     let vis = l * l * (3.0 - 2.0 * l);
     // Cubic Bézier control points: hanging (over the cheek) and tucked (folded up along the hairline).
     let hang = STRAND_HANG;
-    let tuck = [[141.0f32, 146.0], [133.0, 156.0], [125.0, 168.0], [119.0, 182.0]];
+    let tuck = [[133.0f32, 128.0], [128.0, 148.0], [123.0, 166.0], [119.0, 182.0]];
     let ctrl: Vec<[f32; 2]> = (0..4)
         .map(|i| {
             [
@@ -3574,6 +3597,40 @@ mod tests {
         }
     }
 
+    #[test]
+    fn proof_long_vowel_sets_avatar_target() {
+        use crate::kuda::synth::solo::summit_voice_checked;
+        let rn = RustNukumi::new(assets().unwrap());
+        for (reading, expected) in [("ねー", "e"), ("のー", "o")] {
+            let utterance = summit_voice_checked(reading, &[]).unwrap();
+            let start = utterance.mora_starts_ms[1];
+            let lip = LipInput {
+                speaking: true,
+                level: 0.5,
+                spans: &utterance.mouth,
+                t_ms: Some(start + 60 - LIP_AHEAD_MS),
+                ..Default::default()
+            };
+            let (weights, _) = rn.mouth_target(&lip);
+            assert_eq!(weights[key_index("-")], 0.0, "{reading} rest weight");
+            assert_eq!(weights[key_index(expected)], 1.0, "{reading} {expected} weight");
+        }
+        let kyo = summit_voice_checked("きょう", &[]).unwrap();
+        if kyo.voice_route == "AKINA / FS01 / Sparkless" {
+            let start = kyo.mora_starts_ms[1];
+            let lip = LipInput {
+                speaking: true,
+                level: 0.5,
+                spans: &kyo.mouth,
+                t_ms: Some(start + 60 - LIP_AHEAD_MS),
+                ..Default::default()
+            };
+            let (weights, _) = rn.mouth_target(&lip);
+            assert_eq!(weights[key_index("u")], 0.0, "きょう must not pucker to u on AKINA long o");
+            assert_eq!(weights[key_index("o")], 1.0, "きょう must sustain o on AKINA long o");
+        }
+    }
+
     /// `cargo test --release rust_nukumi_frame_cost -- --ignored --nocapture`
     #[test]
     #[ignore]
@@ -4828,9 +4885,12 @@ mod tests {
         assert!(inside > 120, "strand visible on the cheek ({inside} px)");
         assert_eq!(all, inside, "strand stays on her right cheek");
         // It is darker than the skin it crosses (hair over skin), at the mid cheek.
-        let i = (((BOX_Y + 200) as usize) * WIDTH + (BOX_X + 137) as usize) * 3;
-        let lum = |b: &[u8]| b[i] as u32 + b[i + 1] as u32 + b[i + 2] as u32;
-        assert!(lum(&hang) + 60 < lum(&tucked), "hair darker than skin at the cheek");
+        let lum_at = |b: &[u8], x: i32| {
+            let i = (((BOX_Y + 200) as usize) * WIDTH + (BOX_X + x) as usize) * 3;
+            b[i] as u32 + b[i + 1] as u32 + b[i + 2] as u32
+        };
+        let dark = (130..=145).any(|x| lum_at(&hang, x) + 60 < lum_at(&tucked, x));
+        assert!(dark, "hair darker than skin at the cheek");
         // Swing moves the tip, not the root.
         let tip = px_diff(&hang, &swung, sx0, BOX_Y + 230, sx1, sy1);
         let root = px_diff(&hang, &swung, sx0, sy0, sx1, BOX_Y + 160);
@@ -5008,6 +5068,22 @@ mod tests {
                     "{key}: strand colour {:?} too close to skin (reads as a scar)",
                     a.strand_rgb
                 );
+                // Root must sit inside hair (never floating on bare forehead skin, even on wanlen).
+                let (rx, ry) = (STRAND_HANG[0][0].round() as usize, STRAND_HANG[0][1].round() as usize);
+                if let Some(p) = straight_px(&a.base_premul, a.under.w, a.under.h, rx, ry) {
+                    assert!(
+                        colour_dist([p[0], p[1], p[2]], skin) > 48.0,
+                        "{key}: strand root ({rx},{ry}) sits on bare skin {:?}",
+                        p
+                    );
+                }
+                if key == "wrestling" {
+                    assert!(
+                        a.strand_rgb[0] > 120.0,
+                        "wrestling should pick auburn bangs, not black earguard: {:?}",
+                        a.strand_rgb
+                    );
+                }
             }
         }
         for key in ["abaya", "luchador", "sparring"] {

@@ -92,6 +92,8 @@ pub struct FlashFrame {
 /// Labels are generated with the actual PCM, before the line is queued.
 #[derive(Default)]
 pub struct VoiceTrack {
+    pub ears: Option<Arc<crate::ear_board::Board>>,
+    pub join_loss: Option<(u16,u16)>,
     pub body: &'static str,
     pub mask: &'static str,
     pub windows: Vec<(usize,usize)>,
@@ -139,8 +141,10 @@ pub struct Utterance {
     /// On-air script identity (shelf:<id>, llm:<batch>, or empty). A change advances
     /// Rust ぬくみ's outfit when the clip starts playing.
     pub script_id: String,
-    /// Sample index at which the panda appears (Chinese line + gong); None = no panda.
+    /// Sample index at which the language-leak motif appears (Chinese panda / Korean tiger / American Statue of Liberty); None = none.
     pub fx_panda_sample: Option<usize>,
+    /// Which motif pops up at `fx_panda_sample` (`LangMotif::China`, `Korea`, or `America`).
+    pub fx_panda_motif: crate::panda::LangMotif,
     /// Comedic turn-taking entry offset in ms (`< 0` = kuigimi acoustic overlap onto previous
     /// partner's decay tail; `> 0` = deliberate deadpan `ma` pre-delay; `0` = standard).
     pub entry_gap_ms: i32,
@@ -697,13 +701,18 @@ impl AirEngine {
             let mut pcm_chunk = vec![0i16; SAMPLES_PER_FRAME];
             let mut frame_idx = 0u64;
             let mut stage_world = StageWorld::new();
+            let mut bridge_cursor = 0usize;
+            let mut ear_hold: Option<(Arc<crate::ear_board::Board>,u64)> = None;
             stage_world.enable_rust_nukumi();
             let start_clock = Instant::now();
 
             loop {
                 let mut voice_now = "";
+                let mut join_loss = None;
+                let mut ear_now = None;
+                let mut playing = false;
                 let mut lip_now: Option<(Arc<Vec<MouthSpan>>, u32)> = None;
-                let mut panda_now = false;
+                let mut panda_now: Option<crate::panda::LangMotif> = None;
                 let mut en_now: Option<Arc<SubtitleOverlay>> = None;
                 let mut starting_script = String::new();
                 let (state, speaker, mouth, cue, overlay, brain, should_stop) = {
@@ -720,6 +729,7 @@ impl AirEngine {
                         )
                     } else if st.mode == AirState::NiceBoat {
                         st.overlap_tail.clear();
+                        bridge_cursor = 0;
                         pcm_chunk.fill(0);
                         (
                             AirState::NiceBoat,
@@ -771,8 +781,29 @@ impl AirEngine {
                                 }
                             }
                         }
+                        // Keep pending speech at the FIFO head. Do not acknowledge it,
+                        // animate its mouth or advance its sample clock during the bridge.
+                        let mut waiting = false;
+                        let mut band = false;
                         if st.current.is_none() {
+                            if let Some(board) = st.queue.front().and_then(|u| u.voice_track.ears.as_ref()) {
+                                let ready = board.can_air(Instant::now());
+                                let riff = board.bridge;
+                                waiting = !ready || bridge_cursor != 0;
+                                if waiting && !riff.is_empty() {
+                                    playing = true;
+                                    band = true;
+                                    band_frame(&mut pcm_chunk, riff, bridge_cursor, ready);
+                                    bridge_cursor += SAMPLES_PER_FRAME;
+                                }
+                                if ready { bridge_cursor = 0; }
+                            } else {
+                                bridge_cursor = 0;
+                            }
+                        }
+                        if st.current.is_none() && !waiting {
                             if let Some(next_utt) = st.queue.pop_front() {
+                                if let Some(b) = &next_utt.voice_track.ears { b.mark_air_start(); }
                                 let ts_ms = SystemTime::now()
                                     .duration_since(UNIX_EPOCH)
                                     .map(|d| d.as_millis() as u64)
@@ -815,6 +846,12 @@ impl AirEngine {
                                     filled = wait_n;
                                 }
                                 let fc = active.sample_cursor;
+                                playing = true;
+                                if active.pre_wait_samples == 0 && active.utt.state == AirState::Live {
+                                    if let Some(board) = &active.utt.voice_track.ears {
+                                        ear_now = Some((Arc::clone(board), fc));
+                                    }
+                                }
                                 if filled < SAMPLES_PER_FRAME && active.sample_cursor < active.utt.samples.len() {
                                     let room = SAMPLES_PER_FRAME - filled;
                                     let end = (active.sample_cursor + room).min(active.utt.samples.len());
@@ -822,7 +859,9 @@ impl AirEngine {
                                     pcm_chunk[filled..filled + n]
                                         .copy_from_slice(&active.utt.samples[active.sample_cursor..end]);
                                     active.sample_cursor = end;
-                                    panda_now = active.utt.panda_cue_in(fc, end);
+                                    if active.utt.panda_cue_in(fc, end) {
+                                        panda_now = Some(active.utt.fx_panda_motif);
+                                    }
                                 } else if filled == 0 && active.pad_left > 0 {
                                     active.pad_left -= 1;
                                 }
@@ -830,6 +869,19 @@ impl AirEngine {
                                 if fc < active.utt.samples.len() && active.pre_wait_samples == 0 {
                                     let t_ms = (fc as u64 * 1000 / SAMPLE_RATE as u64) as u32;
                                     voice_now = active.utt.voice_track.at(fc);
+                                    join_loss = active.utt.voice_track.join_loss;
+                                    if fc == 0 && active.sample_cursor > 0 && matches!(voice_now, "Genesis / MAXI / FS01" | "Genesis / MAXI + CLAUSE") {
+                                        static FIRST: std::sync::Once = std::sync::Once::new();
+                                        FIRST.call_once(|| {
+                                            let _ = std::thread::Builder::new().spawn(|| {
+                                                if let Some(home) = std::env::var_os("HOME") {
+                                                    let marker = std::path::PathBuf::from(home)
+                                                        .join(".local/share/nukumi-genesis/air.stamp");
+                                                    let _ = std::fs::write(marker, b"Genesis01");
+                                                }
+                                            });
+                                        });
+                                    }
                                     lip_now = Some((Arc::clone(&active.utt.mouth), t_ms));
                                     en_now = active.utt.en_overlay_at(fc);
                                 }
@@ -859,6 +911,18 @@ impl AirEngine {
                                 st.current = None;
                             }
                             out_tup
+                        } else if band {
+                            ear_hold = None;
+                            voice_now = "ASR / House Band";
+                            (
+                                AirState::Live,
+                                crate::house_band::HOUSE_BAND_SPEAKER.to_string(),
+                                chunk_mouth_open(&pcm_chunk),
+                                SceneCue::default(),
+                                None,
+                                crate::house_band::HOUSE_BAND_BRAIN.to_string(),
+                                false,
+                            )
                         } else {
                             pcm_chunk.fill(0);
                             for slot in pcm_chunk.iter_mut() {
@@ -891,8 +955,8 @@ impl AirEngine {
 
                 let mut frame_buf = vec![0u8; FRAME_BYTES];
                 stage_world.set_lip(lip_now);
-                if panda_now {
-                    stage_world.trigger_panda();
+                if let Some(motif) = panda_now {
+                    stage_world.trigger_motif(motif);
                 }
                 let render_t0 = Instant::now();
                 stage_world.step_and_render(
@@ -911,7 +975,20 @@ impl AirEngine {
                     }
                 }
                 if matches!(state, AirState::Live | AirState::Beep) {
-                    voice_badge(&mut frame_buf,voice_now);
+                    if let Some((a,b)) = join_loss {
+                        static FIRST_JOIN: std::sync::Once = std::sync::Once::new();
+                        FIRST_JOIN.call_once(|| {
+                            let _ = std::thread::Builder::new().spawn(move || {
+                                if let Some(home) = std::env::var_os("HOME") {
+                                    let p = std::path::PathBuf::from(home).join(".local/share/nukumi-genesis/join.stamp");
+                                    let _ = std::fs::write(p, format!("{a} {b}"));
+                                }
+                            });
+                        });
+                        voice_badge(&mut frame_buf,&format!("SPK2 JOIN LOSS {a}->{b}"));
+                    } else {
+                        voice_badge(&mut frame_buf,voice_now);
+                    }
                 }
                 let render_dt = render_t0.elapsed();
                 crate::m1_meter::note_render(render_dt);
@@ -920,6 +997,15 @@ impl AirEngine {
                     crate::interview_status::draw(&mut frame_buf);
                 }
                 crate::m1_meter::draw(&mut frame_buf, frame_idx);
+                if playing || state != AirState::Live { ear_hold = None; }
+                if state == AirState::Live {
+                    if let Some((board, cursor)) = ear_now {
+                        board.draw(&mut frame_buf, (cursor as u64 * 1000 / SAMPLE_RATE as u64) as u32);
+                        ear_hold = Some((board,frame_idx + FPS as u64 * 2));
+                    } else if let Some((board, until)) = &ear_hold {
+                        if frame_idx <= *until { board.draw(&mut frame_buf, u32::MAX); }
+                    }
+                }
                 if frame_idx % 8 == 0 {
                     if let Ok(mut st) = shared_bg.lock() {
                         st.last_motion_pct = stage_world.last_motion_pct;
@@ -1180,6 +1266,7 @@ mod tests {
             voice_track: VoiceTrack::default(),
             post_pad_frames: 0,
             fx_panda_sample: None,
+            fx_panda_motif: crate::panda::LangMotif::China,
             mouth: Arc::new(Vec::new()),
             script_id: String::new(),
             entry_gap_ms: 0,
@@ -1253,6 +1340,7 @@ mod tests {
             voice_track: VoiceTrack::default(),
             post_pad_frames: 0,
             fx_panda_sample: None,
+            fx_panda_motif: crate::panda::LangMotif::China,
             mouth: Arc::new(Vec::new()),
             script_id: String::new(),
             entry_gap_ms: 0,
@@ -1505,4 +1593,23 @@ mod tests {
         assert!(off < 864_000);
         assert!(off * 1000 < i32::MAX as u64);
     }
+}
+
+
+// Finish on a single 30 fps fade frame before the MC, with no overlap.
+fn band_frame(dst: &mut [i16], riff: &[i16], cursor: usize, release: bool) {
+    let n = dst.len() as i32;
+    for (i, sample) in dst.iter_mut().enumerate() {
+        let v = riff[(cursor + i) % riff.len()];
+        *sample = if release { (v as i32 * (n - 1 - i as i32) / n) as i16 } else { v };
+    }
+}
+
+#[test]
+fn band_frame_wraps_and_releases_to_zero() {
+    let mut frame = [0; 4];
+    band_frame(&mut frame, &[100, 200, 300], 2, false);
+    assert_eq!(frame, [300, 100, 200, 300]);
+    band_frame(&mut frame, &[400], 0, true);
+    assert_eq!(frame, [300, 200, 100, 0]);
 }

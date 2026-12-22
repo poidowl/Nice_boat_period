@@ -14,11 +14,19 @@ try:  # 中国語（簡体字・JIS 外の漢字・ハングル）の字を赤�
 except Exception:  # noqa: BLE001 -- 見つからなくても字幕は出す（色が付かないだけ）
     _guard = None
 
-# 中国語の字: 赤字に金縁（金縁の赤字）。キー合成（明るさ＝透明度）でも赤・金のまま出る明るさにしてある。
+# 中国語の字: 赤字に金縁。韓国語（ハングル）の字: 太極カラーの青字に紅縁。
+# 一般英単語漏れ（stew 等）の字: 自由の女神の緑青ミントにロイヤルブルー縁。
+# キー合成（明るさ＝透明度）でも鮮やかに出るよう最大チャンネルを 255 にしてある。
 ZH_FILL = (255, 48, 48)
 ZH_EDGE = (255, 205, 64)
+KO_FILL = (56, 152, 255)
+KO_EDGE = (255, 68, 96)
+EN_FILL = (104, 255, 198)
+EN_EDGE = (36, 104, 255)
 ZH_STROKE = 2
-ZH_MARK_ON, ZH_MARK_OFF = "\ue000", "\ue001"  # JXA（Mac の代替描画）に赤い範囲を渡す印（私用領域）
+ZH_MARK_ON, ZH_MARK_OFF = "\ue000", "\ue001"  # JXA（Mac の代替描画）に中国語（赤＋金縁）を渡す印
+KO_MARK_ON, KO_MARK_OFF = "\ue002", "\ue003"  # JXA（Mac の代替描画）にハングル（青＋紅縁）を渡す印
+EN_MARK_ON, EN_MARK_OFF = "\ue004", "\ue005"  # JXA（Mac の代替描画）に英単語漏れ（緑青ミント＋青縁）を渡す印
 
 CARD_W = 386
 PAD = 12
@@ -42,6 +50,12 @@ def compact_sub_model(name: str) -> str:
 
 def subtitle_model_credit(speaker: str, model: str) -> str:
     """Mac / PC の行だけ、短いモデル名を返す。司会や空の名前は出さない。"""
+    if model == "GENESIS_VOICE":
+        try:
+            with open(os.path.expanduser("~/.local/share/nukumi-genesis/current/credit.txt"), encoding="utf-8") as f:
+                return f.read(90).strip()
+        except OSError:
+            return "VOICEVOX"
     if (speaker or "").strip() not in ("Mac", "PC"):
         return ""
     return compact_sub_model(model)
@@ -90,8 +104,24 @@ def zh_flags(s: str) -> list:
         return [False] * len(s)
 
 
+def leak_tags(s: str) -> list:
+    """文字ごとに `''`（通常）、`'zh'`（中国語: 赤＋金縁）、`'ko'`（ハングル: 青＋紅縁）、`'en'`（英単語漏れ: 緑青＋青縁）を返す。"""
+    zf = zh_flags(s)
+    if _guard is None:
+        return ["zh" if f else "" for f in zf]
+    try:
+        kf = _guard.ko_flags(s) if any(zf) else [False] * len(s)
+    except Exception:  # noqa: BLE001
+        kf = [False] * len(s)
+    try:
+        ef = _guard.en_flags(s)
+    except Exception:  # noqa: BLE001
+        ef = [False] * len(s)
+    return ["ko" if k else ("zh" if z else ("en" if e else "")) for z, k, e in zip(zf, kf, ef)]
+
+
 def zh_runs(s: str) -> list:
-    """s を (文字列, 中国語か) の連続区間に分ける。"""
+    """s を (文字列, 中国語/ハングルか) の連続区間に分ける。"""
     flags = zh_flags(s)
     out: list = []
     for ch, f in zip(s, flags):
@@ -102,9 +132,31 @@ def zh_runs(s: str) -> list:
     return [(t, f) for t, f in out]
 
 
+def leak_runs(s: str) -> list:
+    """s を (文字列, '' | 'zh' | 'ko') の連続区間に分ける。"""
+    tags = leak_tags(s)
+    out: list = []
+    for ch, tag in zip(s, tags):
+        if out and out[-1][1] == tag:
+            out[-1][0] += ch
+        else:
+            out.append([ch, tag])
+    return [(t, tag) for t, tag in out]
+
+
 def mark_zh(s: str) -> str:
-    """中国語の区間を ZH_MARK_ON / ZH_MARK_OFF で囲む（JXA 用）。"""
-    return "".join(f"{ZH_MARK_ON}{t}{ZH_MARK_OFF}" if f else t for t, f in zh_runs(s))
+    """中国語の区間を ZH_MARK_ON/OFF、ハングルの区間を KO_MARK_ON/OFF、英単語漏れの区間を EN_MARK_ON/OFF で囲む（JXA 用）。"""
+    parts = []
+    for t, tag in leak_runs(s):
+        if tag == "ko":
+            parts.append(f"{KO_MARK_ON}{t}{KO_MARK_OFF}")
+        elif tag == "zh":
+            parts.append(f"{ZH_MARK_ON}{t}{ZH_MARK_OFF}")
+        elif tag == "en":
+            parts.append(f"{EN_MARK_ON}{t}{EN_MARK_OFF}")
+        else:
+            parts.append(t)
+    return "".join(parts)
 
 
 def _break_point(buf: str, max_chars: int) -> int:
@@ -119,6 +171,12 @@ def _break_point(buf: str, max_chars: int) -> int:
     sp = buf.rfind(" ")
     if sp >= max_chars // 2:
         return sp + 1
+    if buf and buf[-1].isascii() and buf[-1].isalpha():
+        i = len(buf)
+        while i > 0 and buf[i - 1].isascii() and buf[i - 1].isalpha():
+            i -= 1
+        if i >= max_chars // 2:
+            return i
     return len(buf)
 
 
@@ -244,8 +302,8 @@ def render_with_pillow(speaker: str, subtitle: str, state: str, out_ppm: str, en
             chunks.append((line[last:], False))
         if not chunks:
             chunks.append(("", False))
-        # 中国語の字は赤＋金縁（縁の分、幅を少し足す）。位置は行全体の判定を部分に切って使う。
-        line_flags = zh_flags(line)
+        # 中国語の字は赤＋金縁、ハングルの字は太極青＋紅縁（縁の分、幅を少し足す）。
+        line_tags = leak_tags(line)
         part_runs = []
         off = 0
         for part, is_mask in chunks:
@@ -255,22 +313,22 @@ def render_with_pillow(speaker: str, subtitle: str, state: str, out_ppm: str, en
                 continue
             runs, k = [], off
             for ch in part:
-                f = line_flags[k]
+                tag = line_tags[k]
                 k += 1
-                if runs and runs[-1][1] == f:
-                    runs[-1] = (runs[-1][0] + ch, f)
+                if runs and runs[-1][1] == tag:
+                    runs[-1] = (runs[-1][0] + ch, tag)
                 else:
-                    runs.append((ch, f))
+                    runs.append((ch, tag))
             part_runs.append(runs)
             off += len(part)
-        def run_w(t, f):
-            return int(draw.textlength(t, font=sub_font)) + (2 * ZH_STROKE if f else 0)
+        def run_w(t, tag):
+            return int(draw.textlength(t, font=sub_font)) + (2 * ZH_STROKE if tag else 0)
         widths = []
         for (part, is_mask), runs in zip(chunks, part_runs):
             if is_mask:
                 widths.append(int(draw.textlength(part, font=sub_font)) + 16)
             else:
-                widths.extend(run_w(t, f) for t, f in runs)
+                widths.extend(run_w(t, tag) for t, tag in runs)
         x = center_x(sum(widths))
         for (part, is_mask), runs in zip(chunks, part_runs):
             if is_mask:
@@ -279,13 +337,19 @@ def render_with_pillow(speaker: str, subtitle: str, state: str, out_ppm: str, en
                 draw.text((x + 8, y), part, font=sub_font, fill=(251, 191, 36))
                 x += mw + 16
                 continue
-            for t, f in runs:
-                if f:
+            for t, tag in runs:
+                if tag == "ko":
+                    draw.text((x + ZH_STROKE, y), t, font=sub_font, fill=KO_FILL,
+                              stroke_width=ZH_STROKE, stroke_fill=KO_EDGE)
+                elif tag == "zh":
                     draw.text((x + ZH_STROKE, y), t, font=sub_font, fill=ZH_FILL,
                               stroke_width=ZH_STROKE, stroke_fill=ZH_EDGE)
+                elif tag == "en":
+                    draw.text((x + ZH_STROKE, y), t, font=sub_font, fill=EN_FILL,
+                              stroke_width=ZH_STROKE, stroke_fill=EN_EDGE)
                 else:
                     draw.text((x, y), t, font=sub_font, fill=(248, 250, 252))
-                x += run_w(t, f)
+                x += run_w(t, tag)
 
     if english:
         en_font = ImageFont.truetype(font_path, 16)
@@ -332,7 +396,7 @@ $.NSColor.blackColor.setFill;
 $.NSBezierPath.fillRect($.NSMakeRect(0, 0, W, H));
 const isBeep = (st === 'BEEP');
 const spkFont = $.NSFont.boldSystemFontOfSize(hasNote ? 21 : 22);
-const subPlain = sub.replace(/[\uE000\uE001]/g, '');
+const subPlain = sub.replace(/[\uE000-\uE005]/g, '');
 const subSize = isBig ? fitFlashSize(subPlain, (en && en.length > 0) ? 36 : 48) : 24;
 const subFont = $.NSFont.boldSystemFontOfSize(subSize);
 const noteFont = $.NSFont.boldSystemFontOfSize(20);
@@ -365,7 +429,7 @@ const mFont = $.NSFont.systemFontOfSize(13);
 const mCol = $.NSColor.colorWithCalibratedRedGreenBlueAlpha(0.58, 0.64, 0.72, 1.0);
 const dM = $({'NSFont': mFont, 'NSColor': mCol});
 let mTxt = '';
-if (model && model.length > 0 && (spk === 'Mac' || spk === 'PC')) {
+if (model && model.length > 0 && (spk === 'Mac' || spk === 'PC' || model.indexOf('VOICEVOX:') === 0)) {
   mTxt = model.replace(/\bUD-/gi, '');
   if (mTxt.indexOf('デ量') >= 0) mTxt = '';
 }
@@ -378,19 +442,25 @@ if (mTxt && mTxt.length > 0) {
   $.NSString.stringWithString(mTxt).drawAtPointWithAttributes($.NSMakePoint(mX, headerY + 4), dM);
 }
 const d2 = $({'NSFont': subFont, 'NSColor': subCol});
-// 中国語の区間（\uE000 … \uE001 で囲んである）は赤字に金縁: 金色を8方向にずらして描いてから、赤を重ねる。
+// 中国語の区間（\uE000…\uE001）は赤字に金縁、ハングルの区間（\uE002…\uE003）は太極青字に紅縁、英単語漏れ（\uE004…\uE005）は自由の女神ミントに青縁。
 const dGold = $({'NSFont': subFont, 'NSColor': $.NSColor.colorWithCalibratedRedGreenBlueAlpha(1.0, 0.80, 0.25, 1.0)});
 const dRed = $({'NSFont': subFont, 'NSColor': $.NSColor.colorWithCalibratedRedGreenBlueAlpha(1.0, 0.19, 0.19, 1.0)});
+const dKoEdge = $({'NSFont': subFont, 'NSColor': $.NSColor.colorWithCalibratedRedGreenBlueAlpha(1.0, 0.27, 0.38, 1.0)});
+const dKoBlue = $({'NSFont': subFont, 'NSColor': $.NSColor.colorWithCalibratedRedGreenBlueAlpha(0.22, 0.60, 1.0, 1.0)});
+const dEnEdge = $({'NSFont': subFont, 'NSColor': $.NSColor.colorWithCalibratedRedGreenBlueAlpha(0.14, 0.41, 1.0, 1.0)});
+const dEnMint = $({'NSFont': subFont, 'NSColor': $.NSColor.colorWithCalibratedRedGreenBlueAlpha(0.41, 1.0, 0.78, 1.0)});
 function runsOf(ln) {
   const out = [];
   let cur = '';
-  let red = false;
+  let tag = '';
   Array.from(ln).forEach((ch) => {
-    if (ch === '\uE000') { if (cur) out.push([cur, false]); cur = ''; red = true; }
-    else if (ch === '\uE001') { if (cur) out.push([cur, true]); cur = ''; red = false; }
+    if (ch === '\uE000') { if (cur) out.push([cur, tag]); cur = ''; tag = 'zh'; }
+    else if (ch === '\uE002') { if (cur) out.push([cur, tag]); cur = ''; tag = 'ko'; }
+    else if (ch === '\uE004') { if (cur) out.push([cur, tag]); cur = ''; tag = 'en'; }
+    else if (ch === '\uE001' || ch === '\uE003' || ch === '\uE005') { if (cur) out.push([cur, tag]); cur = ''; tag = ''; }
     else { cur += ch; }
   });
-  if (cur) out.push([cur, red]);
+  if (cur) out.push([cur, tag]);
   return out;
 }
 sub.split('\n').forEach((ln, i) => {
@@ -402,10 +472,12 @@ sub.split('\n').forEach((ln, i) => {
   runs.forEach((r) => {
     const str = $.NSString.stringWithString(r[0]);
     if (r[1]) {
+      const edgeAttr = (r[1] === 'ko') ? dKoEdge : ((r[1] === 'en') ? dEnEdge : dGold);
+      const fillAttr = (r[1] === 'ko') ? dKoBlue : ((r[1] === 'en') ? dEnMint : dRed);
       [[-2, 0], [2, 0], [0, -2], [0, 2], [-2, -2], [2, 2], [-2, 2], [2, -2]].forEach((o) => {
-        str.drawAtPointWithAttributes($.NSMakePoint(x + 2 + o[0], y + o[1]), dGold);
+        str.drawAtPointWithAttributes($.NSMakePoint(x + 2 + o[0], y + o[1]), edgeAttr);
       });
-      str.drawAtPointWithAttributes($.NSMakePoint(x + 2, y), dRed);
+      str.drawAtPointWithAttributes($.NSMakePoint(x + 2, y), fillAttr);
     } else {
       str.drawAtPointWithAttributes($.NSMakePoint(x, y), d2);
     }
@@ -568,6 +640,17 @@ def render_card(speaker: str, subtitle: str, state: str, out_ppm: str, english: 
 
 def render_flash(out_dir: str, speaker: str, state: str, note: str, english: str, phrases: list[str], model: str = "") -> None:
     os.makedirs(out_dir, exist_ok=True)
+    # Live specimens carry attribution in the display text. Rust splits it
+    # into 10-character flashes. Keep the credit on every frame, including
+    # the last held frame, without touching speech or the sample clock.
+    label = "".join("".join(phrases).split())
+    suffix = "LuxJapaneseSpeechCorpus©Lami/CCBY4.0"
+    if not note and label.endswith(suffix):
+        title = label[:-len(suffix)]
+        if title in ("原音", "再合成・十枠", "再合成・三枠", "再合成・一枠"):
+            speaker = "Lux  /  Lami (2025)"
+            english = "Lux Japanese Speech Corpus / CC BY 4.0"
+            phrases = [title if title != "原音" else "原音・音量調整"] * len(phrases)
     for i, phrase in enumerate(phrases):
         subtitle = f"{phrase}\n{note}" if note else phrase
         render_card(speaker, subtitle, state, os.path.join(out_dir, f"{i:04d}.ppm"), english, big=True, model=model)
@@ -628,7 +711,8 @@ def render_hold_pillow(out_dir: str, speaker: str, state: str, text: str, counts
     base = Image.open(base_ppm).convert("RGB")
     os.remove(base_ppm)
 
-    flags = zh_flags(text)
+    tags = leak_tags(text)
+    flags = [bool(t) for t in tags]
     scratch = ImageDraw.Draw(base)
     size, rows, step, widths = _hold_layout(scratch, font_path, text, flags)
     font = ImageFont.truetype(font_path, size)
@@ -653,7 +737,10 @@ def render_hold_pillow(out_dir: str, speaker: str, state: str, text: str, counts
                 if i >= n:
                     break
                 ch = text[i]
-                if flags[i]:
+                if tags[i] == "ko":
+                    draw.text((x + ZH_STROKE, y), ch, font=font, fill=KO_FILL,
+                              stroke_width=ZH_STROKE, stroke_fill=KO_EDGE)
+                elif tags[i] == "zh":
                     draw.text((x + ZH_STROKE, y), ch, font=font, fill=ZH_FILL,
                               stroke_width=ZH_STROKE, stroke_fill=ZH_EDGE)
                 else:
@@ -683,11 +770,12 @@ const HOLD_Y = 44, HOLD_BOTTOM = H - 2, SUB_MAX = 48, SUB_MIN = 22, MAX_W = W - 
 // 全文を字ごとに分ける（赤い字かどうかの印つき）
 const chars = [];
 (function () {
-  let red = false;
+  let tag = '';
   Array.from(marked).forEach((ch) => {
-    if (ch === '\uE000') { red = true; }
-    else if (ch === '\uE001') { red = false; }
-    else { chars.push({ch: ch, red: red, str: $.NSString.stringWithString(ch)}); }
+    if (ch === '\uE000') { tag = 'zh'; }
+    else if (ch === '\uE002') { tag = 'ko'; }
+    else if (ch === '\uE001' || ch === '\uE003') { tag = ''; }
+    else { chars.push({ch: ch, tag: tag, red: tag !== '', str: $.NSString.stringWithString(ch)}); }
   });
 })();
 function widthOf(s, attrs) { return $.NSString.stringWithString(s).sizeWithAttributes(attrs).width; }
@@ -740,11 +828,13 @@ const subFont = $.NSFont.boldSystemFontOfSize(size);
 const d2 = $({'NSFont': subFont, 'NSColor': subCol});
 const dGold = $({'NSFont': subFont, 'NSColor': $.NSColor.colorWithCalibratedRedGreenBlueAlpha(1.0, 0.80, 0.25, 1.0)});
 const dRed = $({'NSFont': subFont, 'NSColor': $.NSColor.colorWithCalibratedRedGreenBlueAlpha(1.0, 0.19, 0.19, 1.0)});
+const dKoEdge = $({'NSFont': subFont, 'NSColor': $.NSColor.colorWithCalibratedRedGreenBlueAlpha(1.0, 0.27, 0.38, 1.0)});
+const dKoBlue = $({'NSFont': subFont, 'NSColor': $.NSColor.colorWithCalibratedRedGreenBlueAlpha(0.22, 0.60, 1.0, 1.0)});
 const mFont = $.NSFont.systemFontOfSize(13);
 const mCol = $.NSColor.colorWithCalibratedRedGreenBlueAlpha(0.58, 0.64, 0.72, 1.0);
 const dM = $({'NSFont': mFont, 'NSColor': mCol});
 let mTxt = '';
-if (model && model.length > 0 && (spk === 'Mac' || spk === 'PC')) {
+if (model && model.length > 0 && (spk === 'Mac' || spk === 'PC' || model.indexOf('VOICEVOX:') === 0)) {
   mTxt = model.replace(/\bUD-/gi, '');
   if (mTxt.indexOf('デ量') >= 0) mTxt = '';
 }
@@ -778,8 +868,10 @@ counts.forEach((cnt, stepIdx) => {
       if (i >= n) break;
       const c = chars[i];
       if (c.red) {
-        GOLD_OFFSETS.forEach((o) => { c.str.drawAtPointWithAttributes($.NSMakePoint(x + STROKE + o[0], y + o[1]), dGold); });
-        c.str.drawAtPointWithAttributes($.NSMakePoint(x + STROKE, y), dRed);
+        const edgeAttr = (c.tag === 'ko') ? dKoEdge : dGold;
+        const fillAttr = (c.tag === 'ko') ? dKoBlue : dRed;
+        GOLD_OFFSETS.forEach((o) => { c.str.drawAtPointWithAttributes($.NSMakePoint(x + STROKE + o[0], y + o[1]), edgeAttr); });
+        c.str.drawAtPointWithAttributes($.NSMakePoint(x + STROKE, y), fillAttr);
       } else {
         c.str.drawAtPointWithAttributes($.NSMakePoint(x, y), d2);
       }

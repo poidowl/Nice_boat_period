@@ -13,9 +13,13 @@ Mac と PC が交代で、自分の体（chardesign-b の銀の一体型／黒�
 """
 from __future__ import annotations
 
+import http.client
+import io
 import json
 import os
+import socket
 import threading
+import urllib.parse
 import time
 from contextlib import contextmanager, nullcontext
 import urllib.error
@@ -284,6 +288,85 @@ def server_root(url: str) -> str:
     return u[:-3] if u.endswith("/v1") else u
 
 
+# --- T-44 (2026-12-17, ローカル自律担当): M6 の取り合い対策 -------------------------------------------
+# Splash（M6 :8090）は /apply-template はあるが /completion が無い。前は /v1/chat/completions に落ちて
+# 「漫才に譲る」が効かず、絵の長い生成（15〜35 秒）が maru3 の台詞を待たせていた。
+# いまは /v1/completions（生プロンプト = apply-template の結果 + それまでに書いた分）で同じく
+# 「漫才が来たら即切る（プリフィル中でも）→ 空いたら続きから」を行う。
+# 止めるには <work>/selfportrait_v1yield.off（自動ロールバックもこのファイルを置く）か MANZAI_SP_V1_YIELD=0。
+V1_YIELD_OFF = Path.home() / "nukumi_mac_sozai" / "mini_live_work" / "selfportrait_v1yield.off"
+PREFILL_CUT_MAX = 3   # 続けてプリフィル中に切られたら、次の1回はトークンが出るまで切らない（絵が飢えないように）
+_CUT_ERRORS = (OSError, http.client.HTTPException, ValueError)
+
+
+def v1_yield_on() -> bool:
+    if os.environ.get("MANZAI_SP_V1_YIELD", "1").strip().lower() in ("0", "off", "false", "no"):
+        return False
+    return not V1_YIELD_OFF.exists()
+
+
+class _GateCut:
+    """漫才（gate）が使い始めた瞬間に、絵の接続のソケットを切る（ヘッダー待ち＝プリフィル中でも）。"""
+
+    def __init__(self, gate, allow_prefill_cut: bool = True):
+        self.gate = gate
+        self.allow = allow_prefill_cut
+        self.fired = False
+        self.got_token = False
+        self.conn = None
+        self.resp = None
+        self._done = threading.Event()
+
+    def attach(self, conn) -> None:
+        self.conn = conn
+        self._done = threading.Event()
+        if self.gate is None or not hasattr(self.gate, "busy"):
+            return
+        threading.Thread(target=self._run, args=(conn, self._done), daemon=True, name="sp-gatecut").start()
+
+    def _run(self, conn, done) -> None:
+        while not done.is_set():
+            if self.gate.busy() and (self.allow or self.got_token):
+                self.fired = True
+                try:
+                    # RST で閉じる（FIN だけだと Splash は書き込みが通り続けて、生成を止めるのが数秒遅れる）
+                    conn.sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, b"\x01\x00\x00\x00\x00\x00\x00\x00")
+                except Exception:
+                    pass
+                try:
+                    conn.sock.shutdown(socket.SHUT_RDWR)
+                except Exception:
+                    pass
+                return
+            self.gate.wait(0.05)
+
+    def close(self) -> None:
+        self._done.set()
+        # resp（makefile）が残っているとソケットの fd が閉じず、サーバーが切断に気づかない。両方閉じる。
+        for obj in (self.resp, self.conn):
+            try:
+                if obj is not None:
+                    obj.close()
+            except Exception:
+                pass
+        self.resp = None
+
+
+def _open_sse(url: str, body: dict, timeout: float, cut: "_GateCut"):
+    u = urllib.parse.urlsplit(url)
+    conn = http.client.HTTPConnection(u.hostname, u.port or 80, timeout=timeout)
+    conn.connect()
+    cut.attach(conn)
+    conn.request("POST", u.path or "/", body=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
+    resp = conn.getresponse()
+    if resp.status >= 400:
+        data = resp.read()
+        cut.close()
+        raise urllib.error.HTTPError(url, resp.status, resp.reason, resp.headers, io.BytesIO(data))
+    cut.resp = resp
+    return resp
+
+
 class Yielder:
     """「今は漫才がそのモデルを使っているか」。同じプロセスの BrainGate と、サーバーの /slots
     （自分の枠以外が処理中か）の両方を見る。/slots が無いサーバーでは gate だけ。"""
@@ -457,6 +540,7 @@ def _stream_yielding_inner(url: str, model: str, system: str, user: str, max_tok
     t0 = time.monotonic()
     gen_s = 0.0
     stats.update(yields=0, chunks=0, yield_wait_s=0.0)
+    prefill_cuts = 0
     while used < max_tokens and not should_stop():
         w0 = time.monotonic()
         if not y.wait_turn(grace, should_stop):
@@ -466,67 +550,125 @@ def _stream_yielding_inner(url: str, model: str, system: str, user: str, max_tok
                 "cache_prompt": True}
         if slot is not None:
             body["id_slot"] = slot
-        req = urllib.request.Request(root + "/completion", data=json.dumps(body).encode(),
-                                     headers={"Content-Type": "application/json"})
         stats["chunks"] += 1
         finished = False
         yielded = False
+        raw_v1 = False
         c0 = time.monotonic()
+        cut = _GateCut(gate, allow_prefill_cut=prefill_cuts < PREFILL_CUT_MAX)
+        resp = None
         try:
-            resp = urllib.request.urlopen(req, timeout=timeout)
+            resp = _open_sse(root + "/completion", body, timeout, cut)
         except urllib.error.HTTPError as exc:
-            # Splash / oMLX / OpenAI 互換サーバー等で /completion が無い場合は /v1/chat/completions へ自動フォールバック
-            if exc.code in (400, 404, 405, 422, 501) and used == 0:
+            if exc.code in (400, 404, 405, 422, 501) and v1_yield_on():
+                # Splash: /completion 無し → /v1/completions（生プロンプト）で同じく譲りながら続きを書く（T-44）
+                raw_v1 = True
+                body = {"model": model, "prompt": tmpl + text, "max_tokens": max_tokens - used,
+                        "temperature": 0.4, "stream": True}
+                try:
+                    resp = _open_sse(root + "/v1/completions", body, timeout, cut)
+                except urllib.error.HTTPError as exc2:
+                    cut.close()
+                    if exc2.code in (400, 404, 405, 422, 501) and used == 0:
+                        yield from _stream_chat_completions(
+                            url, model, system, user, max_tokens, timeout, stats,
+                            should_stop=should_stop, max_lines=max_lines,
+                        )
+                        return
+                    raise
+                except _CUT_ERRORS:
+                    if not cut.fired:
+                        cut.close()
+                        raise
+                    resp = None
+            elif exc.code in (400, 404, 405, 422, 501) and used == 0:
+                # Splash / oMLX / OpenAI 互換サーバー等で /completion が無い場合は /v1/chat/completions へ自動フォールバック
+                cut.close()
                 yield from _stream_chat_completions(
                     url, model, system, user, max_tokens, timeout, stats,
                     should_stop=should_stop, max_lines=max_lines,
                 )
                 return
-            raise
-        with resp as r:
-            for raw in r:
-                s = raw.decode("utf-8", "replace").strip()
-                if s.startswith("data:"):
-                    try:
-                        j = json.loads(s[5:].strip())
-                    except ValueError:
-                        j = {}
-                    c = j.get("content") or ""
-                    if c:
-                        if "ttft_s" not in stats:
-                            stats["ttft_s"] = round(time.monotonic() - t0, 2)
-                        used += 1
-                        text += c
-                    if j.get("stop"):
-                        finished = True
-                        stats["tokens"] = used
-                        timings = j.get("timings") or {}
-                        if timings:
-                            stats["timings"] = timings
-                        try:
-                            pps = float((timings or {}).get("predicted_per_second") or 0)
-                        except (TypeError, ValueError):
-                            pps = 0.0
-                        if 0 < pps < 10000:
-                            stats["tok_s"] = pps
-                    # 書き終わった行を出す
-                    while True:
-                        nl = text.find("\n", emitted)
-                        if nl < 0:
+            else:
+                cut.close()
+                raise
+        except _CUT_ERRORS:
+            if not cut.fired:
+                cut.close()
+                raise
+            resp = None
+        if resp is not None:
+            try:
+                for raw in resp:
+                    s = raw.decode("utf-8", "replace").strip()
+                    if s.startswith("data:"):
+                        payload = s[5:].strip()
+                        if payload == "[DONE]":
+                            finished = True
+                            stats["tokens"] = used
                             break
-                        line = strip_think_prefix(text[emitted:nl]).rstrip()
-                        emitted = nl + 1
-                        if line.strip():
-                            n_lines += 1
-                            yield line
-                    if finished:
+                        try:
+                            j = json.loads(payload)
+                        except ValueError:
+                            j = {}
+                        if raw_v1:
+                            chs = j.get("choices") if isinstance(j.get("choices"), list) else []
+                            ch = chs[0] if chs and isinstance(chs[0], dict) else {}
+                            c = ch.get("text") or ""
+                            stop = ch.get("finish_reason") is not None
+                        else:
+                            c = j.get("content") or ""
+                            stop = bool(j.get("stop"))
+                        if c:
+                            cut.got_token = True
+                            if "ttft_s" not in stats:
+                                stats["ttft_s"] = round(time.monotonic() - t0, 2)
+                            used += 1
+                            text += c
+                        if stop:
+                            finished = True
+                            stats["tokens"] = used
+                            timings = j.get("timings") or {}
+                            if timings:
+                                stats["timings"] = timings
+                            try:
+                                pps = float((timings or {}).get("predicted_per_second") or 0)
+                            except (TypeError, ValueError, AttributeError):
+                                pps = 0.0
+                            if 0 < pps < 10000:
+                                stats["tok_s"] = pps
+                        # 書き終わった行を出す
+                        while True:
+                            nl = text.find("\n", emitted)
+                            if nl < 0:
+                                break
+                            line = strip_think_prefix(text[emitted:nl]).rstrip()
+                            emitted = nl + 1
+                            if line.strip():
+                                n_lines += 1
+                                yield line
+                        if finished:
+                            break
+                    if should_stop() or n_lines >= cap:
+                        finished = True
                         break
-                if should_stop() or n_lines >= cap:
-                    finished = True
-                    break
-                if y.must_yield():
-                    yielded = True
-                    break  # with を抜けると接続が切れ、サーバーは次のトークンで止まる
+                    if y.must_yield():
+                        yielded = True
+                        break  # 接続を切ると、サーバーは次のトークンで止まる
+            except _CUT_ERRORS:
+                if not cut.fired:
+                    raise
+            finally:
+                cut.close()
+        if cut.fired and not finished:
+            yielded = True
+        if yielded:
+            stats["cut_prefill"] = stats.get("cut_prefill", 0) + (0 if cut.got_token else 1)
+            prefill_cuts = 0 if cut.got_token else prefill_cuts + 1
+        else:
+            prefill_cuts = 0
+        if raw_v1:
+            stats["v1_yield"] = True
         gen_s += time.monotonic() - c0
         if yielded:
             stats["yields"] += 1
@@ -1278,8 +1420,10 @@ FREE_SUBJECTS = (
 TASK_PARTNER = ("You are going to DRAW YOUR PARTNER {PARTNER} live, by writing an SVG, one line at a time, "
                 "while viewers (and {PARTNER}) watch your code appear.")
 TASK_FREE = ("You are going to DRAW {TITLE} live, by writing an SVG, one line at a time, while viewers watch your code appear. "
-             "Nobody gave you a sheet: design it yourself, cute and readable, with " + FREE_SHAPES + " shapes.")
-ORDER_FREE = ("- Then ONE element per line, back to front (big background shapes first, small details last). "
+             "Nobody gave you a sheet: make it an instant 3-second eye-catcher with " + FREE_SHAPES + " shapes — "
+             "start with a contrasting stage/backdrop shape, fill 65-80% of the 240x240 canvas with an oversized, expressive hero silhouette, "
+             "and include a funny or charming visual twist (big expressive eyes, steam/sparks, dramatic tilt, or comical accessory) — NEVER a tiny icon lost in empty space!")
+ORDER_FREE = ("- Then ONE element per line, back to front (contrasting stage/backdrop first, big 65-80% hero silhouette second, expressive eyes/highlights/gag detail last). "
               "Keep everything inside the canvas.")
 SPEC_FREE = "CANVAS: viewBox=\"0 0 {W} {H}\" (x right, y down). Centre the subject on x={CX}. Everything is a plain filled shape."
 
@@ -1743,11 +1887,12 @@ def choose_system(key: str, recent, own_last: str = "", partner_last: str = "") 
         f"Your last finished drawing: {own}.\n"
         f"{partner}'s last finished drawing: {prev}.\n\n"
         "It is your turn. Choose what YOU want to live-code / draw next as a free picture "
-        "(no reference sheet). Pick one cute, simple subject that can be read clearly with only "
-        "those filled shapes, in about 8 to 20 shapes. Do not pick a self-portrait or a portrait "
+        "(no reference sheet). Hook a cold first-time viewer in 3 seconds: pick one bold, expressive, slightly comical "
+        "character, food giant, creature, or contraption with a fun visual twist (not a plain tiny icon!) that fills 65-80% of the 240x240 canvas "
+        "and reads unmistakably with only those filled shapes, in about 8 to 20 shapes. Do not pick a self-portrait or a portrait "
         f"of {partner}.{avoid}\n\n"
         "Reply with ONE line of JSON only, no markdown fences, no extra text:\n"
-        '{"ja":"short Japanese title","en":"short English subject",'
+        '{"ja":"punchy Japanese title (<=12 chars)","en":"vivid English subject",'
         '"reason":"one short spoken sentence in plain ASCII, at most 16 words, why you want this"}'
     )
 

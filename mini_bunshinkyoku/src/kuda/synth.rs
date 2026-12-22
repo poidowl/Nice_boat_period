@@ -1792,4 +1792,4 @@ fn rings(sc: &mut super::score::Score, seed: i64) {
 
 #[path = "talk.rs"]
 mod talk;
-pub use talk::{soft_pi::soft_pi, solo};
+pub use talk::{english, soft_pi::soft_pi, solo};

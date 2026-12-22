@@ -380,6 +380,9 @@ def _apply_special_if_needed(work, st: dict) -> bool:
             and bool(piece.get("layers_mode") == "auto") == want_auto_layers
             and bool(piece.get("split")) == want_split
             and bool(piece.get("endless")) == want_endless):
+        if not piece.get("special_fixed_title"):
+            piece["special_fixed_title"] = True
+            save_state(work, st)
         return False
     # 特別企画へ切り替え（現在の進行中コードがあればアーカイブは触らず、新規に特別企画を開始）
     st["n"] = int(st.get("n") or 0) + 1
@@ -397,7 +400,7 @@ def _apply_special_if_needed(work, st: dict) -> bool:
             else ("3層分離で磨き上げる" if is_series else "時間無制限で磨き続ける")
         )).strip(),
         "lines": int(entry.get("lines") or 850),
-        "coder": str(entry.get("coder") or ("maru3" if (want_split or want_arena or st.get("tiny_robo")) else piece_coder(piece))),
+        "coder": str(entry.get("coder") or ("maru3" if (want_split or want_arena or want_auto_layers or st.get("tiny_robo")) else piece_coder(piece))),
         "endless": want_endless,
         "split": want_split,
         "arena": want_arena,
@@ -407,6 +410,7 @@ def _apply_special_if_needed(work, st: dict) -> bool:
         "starter": want_starter,
         "max_turns": want_max_turns,
         "series_mode": is_series,
+        "special_fixed_title": True,
         "lap": _count_archived_laps(work, want_theme) + 1,
         "started_at": now,
         "last_grew_at": now,
@@ -815,12 +819,52 @@ def _read_browser_health(work, code: str) -> tuple[str, bool]:
     return "", False
 
 
+def recent_completed_unveil(work, st: dict | None = None, *, window_secs: float = 180.0, now: float | None = None) -> dict:
+    """作品完成直後で、次の作品の初回コード編集が通る前（画面に完成作品 `last_code` がまだ映り続けている間）のお披露目情報を返す。"""
+    state = st if isinstance(st, dict) else load_state(work)
+    p = state.get("piece") or {}
+    if (p.get("code") or "").strip():
+        return {"active": False}
+    last_code = str(state.get("last_code") or "")
+    fin_list = state.get("finished") or []
+    if not last_code.strip() or not fin_list or not isinstance(fin_list[-1], dict):
+        return {"active": False}
+    rec = fin_list[-1]
+    res = str(rec.get("result") or "")
+    if res not in ("complete", "cap"):
+        return {"active": False}
+    fin_at = float(rec.get("finished_at") or 0.0)
+    now_s = float(time.time() if now is None else now)
+    age_s = now_s - fin_at
+    if fin_at <= 0.0 or age_s < -5.0 or age_s > float(window_secs):
+        return {"active": False}
+    c_lines = int(rec.get("code_lines") or code_line_count(last_code))
+    t_lines = int(rec.get("lines") or state.get("last_lines") or c_lines)
+    n_idx = int(rec.get("n") or state.get("n") or 1)
+    return {
+        "active": True,
+        "n": n_idx,
+        "theme": str(rec.get("theme") or "").strip(),
+        "title_ja": str(rec.get("title_ja") or rec.get("theme") or "").strip(),
+        "goal": str(rec.get("goal") or "").strip(),
+        "result": res,
+        "turns": int(rec.get("turns") or 0),
+        "code_lines": c_lines,
+        "lines": t_lines,
+        "finished_at": fin_at,
+        "age_s": round(max(0.0, age_s), 1),
+        "code": last_code,
+    }
+
+
 def live_studio_digest(work) -> dict:
     """漫才・Quark 256Kレーダー・司会が共通で参照する『いま作っている現場の生状態』（LLM呼び出しゼロ）。"""
     st = load_state(work)
     phase = st.get("phase") or "goal"
     p = st.get("piece") or {}
     code = p.get("code") or ""
+    just_finished = recent_completed_unveil(work, st)
+    effective_code = code or (str(just_finished.get("code") or "") if just_finished.get("active") else "")
     theme = (p.get("theme") or "").strip()
     title_ja = (p.get("title_ja") or "").strip()
     goal = (p.get("goal") or "").strip()
@@ -829,17 +873,26 @@ def live_studio_digest(work) -> dict:
     target_lines = piece_line_target(p) if (goal or p.get("lines")) else 0
     turn = int(p.get("turn") or 0)
     diffs = _read_recent_mc_diffs(work, limit=2)
-    b_health, b_alert = _read_browser_health(work, code)
-    hist = p.get("history") or []
+    b_health, b_alert = _read_browser_health(work, effective_code)
+    hist = p.get("turns") or p.get("history") or []
     last_fumble = ""
     if hist and isinstance(hist[-1], dict) and hist[-1].get("fumble"):
-        last_fumble = str(hist[-1].get("reason") or "edit_rejected")
+        base_rsn = str(hist[-1].get("reason") or "edit_rejected")
+        fb_list = p.get("feedback") if isinstance(p.get("feedback"), list) else []
+        fb_rsn = ""
+        if fb_list and isinstance(fb_list[-1], dict):
+            fb_rsn = str(fb_list[-1].get("reason") or "").strip()
+        last_fumble = f"{base_rsn}:{fb_rsn}" if (fb_rsn and fb_rsn != base_rsn) else base_rsn
+    elif b_alert:
+        last_fumble = "browser_error"
     is_arena = bool(p.get("arena"))
     arena_stats = ca.read_arena_stats(work) if is_arena else None
     arena_phase, arena_target = ca.target_module_for_turn(p, live_stats=arena_stats) if is_arena else ("", "")
     arena_spec_summary = ca.summarize_spec_one_line(p.get("arena_spec") or p.get("prev_arena_spec") or "") if is_arena else ""
     arena_score = ca.format_arena_stats_for_banter(arena_stats) if is_arena else ""
     arena_belts = ca.format_hall_of_fame_banner(work) if is_arena else ""
+    arena_climax = ca.analyze_arena_climax(work, p, stats=arena_stats) if is_arena else {"active": False}
+    pulse_sync = mm.analyze_visual_pulse_sync(work, effective_code) if mm.mastery_on(work) else None
     return {
         "phase": phase,
         "theme": theme,
@@ -852,6 +905,7 @@ def live_studio_digest(work) -> dict:
         "code_lines": code_lines,
         "line_target": target_lines,
         "full_code": code,
+        "just_finished": just_finished,
         "latest_diff": diffs[0] if diffs else "",
         "recent_diffs": diffs,
         "browser_health": b_health,
@@ -863,15 +917,44 @@ def live_studio_digest(work) -> dict:
         "arena_spec_summary": arena_spec_summary,
         "arena_score": arena_score,
         "arena_belts": arena_belts,
+        "arena_climax": arena_climax,
+        "pulse_sync": pulse_sync.to_dict() if pulse_sync is not None else {},
     }
 
 
 def live_studio_sync_en(work, *, quark_insight: str = "") -> str:
-    """M6 (Qwen4) の漫才プロンプトへ注入するコンパクトな現場同期ブロック（アリーナ対戦時は赤vs青トラッシュトーク特化）。"""
+    """M6 (Qwen4) の漫才プロンプトへ注入するコンパクトな現場同期ブロック（完成直後お披露目・アリーナ対戦特化）。"""
     if not coop_on(work):
         return ""
     d = live_studio_digest(work)
+    jf = d.get("just_finished") or {}
     if not d["theme"] and d["phase"] == "goal":
+        if isinstance(jf, dict) and jf.get("active"):
+            fin_title = jf.get("theme") or jf.get("title_ja") or "Completed Masterpiece"
+            fin_lines = int(jf.get("code_lines") or jf.get("lines") or 0)
+            fin_turns = int(jf.get("turns") or 0)
+            out_lines = [
+                f"[LIVE STUDIO GRAND UNVEILING FINALE] Just Completed: '{fin_title}' "
+                f"({fin_lines} lines finished in {fin_turns} cycles — live finished canvas still glowing on air!)"
+            ]
+            if jf.get("goal"):
+                out_lines.append(f"- Completed Artwork On Screen: {short(str(jf['goal']), 135)}")
+            ps_fin = d.get("pulse_sync") or {}
+            if isinstance(ps_fin, dict) and ps_fin.get("active") and not ps_fin.get("spam"):
+                p_sec = round(float(ps_fin.get("period_ms") or 5000) / 1000.0, 1)
+                z_en = str(ps_fin.get("zone_en") or "dead-center on canvas")
+                out_lines.append(
+                    f"- Unveiling Finale Sync: Completed artwork fires a ~{p_sec:.1f}s climax shockwave at {z_en} — "
+                    "sync your proud grand-finale unveiling bow, studio crowd cheers, and showman roast right to that visual burst!"
+                )
+            else:
+                out_lines.append(
+                    "- Unveiling Finale Showtime: Celebrate the newly finished creation on screen with grand Osaka showmanship, "
+                    "soak up the crowd cheers, and roast each other's victory bragging before picking the next theme!"
+                )
+            if quark_insight:
+                out_lines.append(f"- PC's 256K/Code Radar Note: {short(quark_insight, 135)} (fire back directly!)")
+            return "\n".join(out_lines)
         return "[LIVE STUDIO SYNC: Choosing the next coding piece theme and visual goal right now.]"
     if d.get("arena"):
         aph = d["arena_phase"] or "design"
@@ -896,6 +979,28 @@ def live_studio_sync_en(work, *, quark_insight: str = "") -> str:
             lines.append(f"- Self-Designed Rules: {d['arena_spec_summary']}")
         if d.get("arena_score"):
             lines.append(f"- {d['arena_score']} (react directly to who is winning/losing!)")
+        ac = d.get("arena_climax") or {}
+        if isinstance(ac, dict) and ac.get("active"):
+            c_en = str(ac.get("corner_en") or "Red Corner Mac")
+            r_en = str(ac.get("rival_en") or "Blue Corner PC")
+            z_en = str(ac.get("ring_zone_en") or "center ring")
+            b_no = int(ac.get("bout") or 1)
+            def_hp = int(ac.get("deficit_hp") or 0)
+            if ac.get("kind") == "ko_comeback":
+                lines.append(
+                    f"- ARENA CLIMAX ALERT (COMEBACK KO IN BOUT #{b_no}!): {c_en} overcame a {def_hp}-HP deficit and blasted {r_en} with a 1.55x shockwave KO at {z_en}! "
+                    "Winner roar with the crowd cheer & corner spotlight; loser blurt out a shameless arcade excuse!"
+                )
+            elif ac.get("kind") == "ko_finish":
+                lines.append(
+                    f"- ARENA CLIMAX ALERT (KO FINISH IN BOUT #{b_no}!): {c_en} just knocked out {r_en} with a shockwave blast at {z_en}! "
+                    "Brag like a champion or make a hilarious sore-loser controller excuse!"
+                )
+            else:
+                lines.append(
+                    f"- ARENA CLIMAX ALERT (CLUTCH COMEBACK HIT IN BOUT #{b_no}!): {c_en} fought back from {def_hp} HP down with a shockwave counter at {z_en}! "
+                    "Hype the momentum flip and call your next knockout blow!"
+                )
         if d["recent_diffs"]:
             lines.append("- Latest Upgrades: " + " | ".join(d["recent_diffs"]))
         if d["browser_health"]:
@@ -910,10 +1015,45 @@ def live_studio_sync_en(work, *, quark_insight: str = "") -> str:
     ]
     if d["goal"]:
         lines.append(f"- Visual Goal: {short(d['goal'], 135)}")
+    if mm.mastery_on(work):
+        stakes_en, _ = mm.build_live_appeal_stakes(
+            piece_title_ja=str(d.get("title_ja") or d.get("theme") or ""),
+            piece_goal_en=str(d.get("goal") or ""),
+            code_lines=int(d.get("code_lines") or 0),
+            line_target=int(d.get("line_target") or 0),
+            piece_turn=int(d.get("turn") or 0),
+            max_turns=MAX_TURNS,
+            last_fumble=str(d.get("last_fumble") or ""),
+        )
+        if stakes_en.strip():
+            lines.append("- Live Show Stakes:" + stakes_en)
+    ps_info = d.get("pulse_sync") or {}
+    if isinstance(ps_info, dict) and ps_info.get("active"):
+        p_sec = round(float(ps_info.get("period_ms") or 5000) / 1000.0, 1)
+        z_en = str(ps_info.get("zone_en") or "dead-center on canvas")
+        if ps_info.get("spam"):
+            lines.append(
+                f"- Visual Climax Rhythm: RAPID-FIRE PULSE SPASM detected at {z_en} "
+                "(roast the twitchy rhythm and space pulses out to one bold 4-6s climax impact!)"
+            )
+        elif ps_info.get("live_fresh"):
+            cnt = int(ps_info.get("pulse_count") or 0)
+            lines.append(
+                f"- Visual Climax Rhythm: Live ~{p_sec:.1f}s shockwave pulse firing at {z_en} "
+                f"(pulse #{cnt} on air — time your climax deadpan boast & tsukkomi slap right on the visual burst!)"
+            )
+        else:
+            lines.append(
+                f"- Visual Climax Rhythm: Periodic ~{p_sec:.1f}s climax cycle wired at {z_en} "
+                "(sync your climax boast & tsukkomi cut-in with the canvas eruption!)"
+            )
     if d.get("full_code") and mm.mastery_on(work):
         anchors = mm.extract_code_anchors(d["full_code"], max_items=5)
         if anchors:
             lines.append("- Concrete Code Tokens on Screen: " + ", ".join(anchors) + " (anchor any joke or metaphor to a concrete token!)")
+            mitate_en = mm.format_mitate_hints_en(anchors)
+            if mitate_en:
+                lines.append(f"- Street-Level Mitate Visual Hooks (NEVER recite raw camelCase aloud; roast what it looks like!): {mitate_en}")
     if d["recent_diffs"]:
         lines.append("- Latest Code Diffs: " + " | ".join(d["recent_diffs"]))
     if d["browser_health"]:
@@ -984,6 +1124,7 @@ def snapshot(work) -> dict:
             "summary_ja": cc.summary_ja(p.get("code") or ""),
             "goal_log_n": len(p.get("goal_log") or []),
             "recent_60m": recent_finished_count(work, st),
+            "special_fixed_title": bool(p.get("special_fixed_title")),
             "last_coop_result": st.get("last_coop_result") or ""}
 
 
@@ -1336,24 +1477,23 @@ CONTRACT = ("THE CODE CONTRACT. The code is the BODY of a JavaScript function th
             "syntax (backticks, backslash, this, class, try, do, with, delete, async, await, ..., ?., regex, 'in', instanceof). "
             f"At most {cc.MAX_BYTES} bytes and {cc.MAX_LINES} lines.\n"
             "- NO CONSTANT CENTER GLOW: NEVER place a permanent glowing orb, radial spotlight, or unclosed STAGE.glow(true) blob in the middle of the screen (STAGE.W/2, STAGE.H/2) — it washes out the scene! Keep STAGE.glow(false) by default (only wrap tiny short-lived sparks and immediately call STAGE.glow(false)) and gate any shader flash by transient uPulse.\n"
+            "- 3-SECOND COLD-VIEWER HOOK (NO TINY-DOT SCREENSAVERS!): First-time viewers leave in 2 seconds if they see tiny scattered dots floating in empty black space! Anchor the 390x338 frame with (1) a grounded stage/horizon + multi-plane backdrop, (2) an oversized, instantly recognizable HERO focal subject filling 35-60% of the canvas (~130-220px), and (3) a 4-6 second cause-and-effect climax loop (charge -> launch/impact/eruption -> comic recoil).\n"
             "Skeleton:\n"
-            "const st = STAGE.canvas2d();\n"
-            "const ctx = st.ctx;\n"
-            "const cols = [0xff6e40, 0x40f5b8, 0x4f8bff];\n"
-            "const orbs = [];\n"
-            "for (let i = 0; i < 18; i++) {\n"
-            "  orbs.push({ x: 40 + (i * 53) % 310, y: 40 + (i * 71) % 258, vx: Math.cos(i) * 2.2, vy: Math.sin(i) * 2.2, c: cols[i % 3] });\n"
-            "}\n"
+            "const st = STAGE.canvas2d(), ctx = st.ctx;\n"
+            "let lastPop = -1;\n"
             "return function update(t, dt) {\n"
-            "  STAGE.clear(0x0e1322);\n"
-            "  for (let i = 0; i < orbs.length; i++) {\n"
-            "    const o = orbs[i];\n"
-            "    o.x += o.vx; o.y += o.vy;\n"
-            "    if (o.x < 10 || o.x > STAGE.W - 10) { o.vx = -o.vx; STAGE.pulse(o.x, o.y, 0.9); }\n"
-            "    if (o.y < 10 || o.y > STAGE.H - 10) { o.vy = -o.vy; STAGE.pulse(o.x, o.y, 0.9); }\n"
-            "    ctx.fillStyle = STAGE.hex(o.c);\n"
-            "    ctx.beginPath(); ctx.arc(o.x, o.y, 4, 0, Math.PI * 2); ctx.fill();\n"
-            "  }\n"
+            "  const cyc = (t % 4) / 4, hop = cyc > 0.65 ? Math.sin(((cyc - 0.65) / 0.35) * Math.PI) : 0;\n"
+            "  const sq = hop > 0 ? 1 - hop * 0.18 : 1 + cyc * 0.22, cx = 195 + Math.sin(t * 2.1) * 34, by = 248 - hop * 108;\n"
+            "  const popIdx = Math.floor(t / 4);\n"
+            "  if (cyc > 0.65 && popIdx !== lastPop) { lastPop = popIdx; STAGE.pulse(cx, 248, 1.1); }\n"
+            "  STAGE.clear(0x12192c);\n"
+            "  ctx.fillStyle = STAGE.hex(0x22304d); ctx.fillRect(0, 248, 390, 90);\n"
+            "  ctx.fillStyle = STAGE.rgba(0x070a12, 0.45); ctx.beginPath(); ctx.ellipse(cx, 254, 68 * sq, 14, 0, 0, Math.PI * 2); ctx.fill();\n"
+            "  ctx.fillStyle = STAGE.hex(0xff6e40); ctx.beginPath(); ctx.ellipse(cx, by - 58 / sq, 66 * sq, 58 / sq, 0, 0, Math.PI * 2); ctx.fill();\n"
+            "  ctx.fillStyle = STAGE.hex(0xffe082); ctx.beginPath(); ctx.ellipse(cx, by - 46 / sq, 42 * sq, 34 / sq, 0, 0, Math.PI * 2); ctx.fill();\n"
+            "  ctx.fillStyle = STAGE.hex(0xfffaf0); ctx.beginPath(); ctx.arc(cx - 22, by - 72 / sq, 13, 0, Math.PI * 2); ctx.arc(cx + 22, by - 72 / sq, 13, 0, Math.PI * 2); ctx.fill();\n"
+            "  ctx.fillStyle = STAGE.hex(0x12192c); ctx.beginPath(); ctx.arc(cx - 20 + hop * 3, by - 72 / sq, 6, 0, Math.PI * 2); ctx.arc(cx + 24 + hop * 3, by - 72 / sq, 6, 0, Math.PI * 2); ctx.fill();\n"
+            "  ctx.strokeStyle = STAGE.hex(0x40f5b8); ctx.lineWidth = 4; ctx.beginPath(); ctx.arc(cx, 248, 28 + hop * 95, Math.PI, 0); ctx.stroke();\n"
             "};")
 
 
@@ -1361,15 +1501,15 @@ def goal_system(me: str, call: int, last_piece: str = "", last_lines: int = 0, l
                past_titles: list[str] | None = None, seed_hint: str = "") -> str:
     name, partner = WHO[me], WHO[PARTNER[me]]
     if call == 1:
-        role = ("YOU PROPOSE. PRODUCER'S DIRECTIVE: 'We already know you can code — now unleash your ARTISTIC SENSE!' "
+        role = ("YOU PROPOSE. PRODUCER'S DIRECTIVE: 'We already know you can code — now unleash your ARTISTIC SENSE and stop first-time viewers dead in their tracks within 3 seconds!' "
                 "Be WILDLY IMAGINATIVE, SURREAL, AND UNEXPECTED, and treat the canvas like a living gallery painting, "
-                "indie animated short, or kinetic art piece: prioritize bold composition, evocative color palettes, atmospheric lighting, "
-                "visual storytelling, and unmistakable mood over dry tech demos — NEVER a plain neon grid, plain aurora, or simple orb swirl. "
+                "indie animated short, or kinetic arcade toy: require (1) an oversized 1-second-readable HERO subject filling 35-60% of the frame on a grounded stage, "
+                "and (2) a 4-6 second cause-and-effect climax loop (charge -> launch/collision/eruption -> comic aftermath) — NEVER a plain neon grid, plain aurora, or tiny orb swirl. "
                 "Pitch a GOAL, what counts as DONE, and a minimum line count for the finished code. Say AGREE: YES.")
     elif call == 2:
-        role = ("Your partner proposed the goal below. If it already has strong artistic vision, bold composition, and vivid mood, "
-                "repeat it with AGREE: YES. If it feels like a dry tech demo or lacks artistic flair, REVISE it into something more "
-                "striking, painterly, surreal, and visually unforgettable (still finishable in about 16 cycles) and say AGREE: NO.")
+        role = ("Your partner proposed the goal below. If it already has an oversized 1-second hero silhouette, vivid stage, and a hilarious/dramatic 4-6s action loop, "
+                "repeat it with AGREE: YES. If it feels like a dry tech demo, tiny floating dots, or passive scenery with no action climax, REVISE it into something "
+                "bold, kinetic, surreal, and visually unforgettable (still finishable in about 16 cycles) and say AGREE: NO.")
     else:
         role = ("Your partner revised the goal below. If you can live with it, repeat it with AGREE: YES. If not, counter ONCE with "
                 "AGREE: NO; the meeting closes after this, and the last version is the goal.")
@@ -1398,7 +1538,7 @@ def goal_system(me: str, call: int, last_piece: str = "", last_lines: int = 0, l
         load_note = f" The last piece's LINES was {last_lines}."
     return (BASE.format(me=name, partner=partner) + "\nFirst you two fix the GOAL, what counts as DONE, and LINES "
             "(how many non-empty lines of code the finished scene must have, a minimum). Aim for something wildly imaginative, "
-            "surreal, or hilariously unexpected that viewers will instantly grin at, and pick the visual medium that brings it to life "
+            "surreal, or hilariously unexpected that hooks a cold first-time viewer within 3 seconds, and pick the visual medium that brings it to life "
             "(luminous 2D cartoon/physics animation, chaotic ecosystem/arcade duel, surreal GLSL shader, 2D+shader hybrid, or 3D kinetic sculpture; "
             "no readable text, no external images)."
             + prior + load_note + "\n"
@@ -1406,9 +1546,9 @@ def goal_system(me: str, call: int, last_piece: str = "", last_lines: int = 0, l
             "Reply with EXACTLY these 8 lines and nothing else:\n"
             "JAB: one short tease about your partner's sloppy wording (or about their last piece if there was none yet)\n"
             "THEME: two to four words\n"
-            "GOAL: what scene you are making, at most 10 words\n"
-            "DONE WHEN: what must be visible for it to count as finished, at most 16 words\n"
-            "TITLE_JA: the scene's title in short Japanese, at most 12 characters\n"
+            "GOAL: what oversized hero + kinetic action scene you are making, at most 10 words\n"
+            "DONE WHEN: hero silhouette, stage depth, and periodic climax action visible, at most 16 words\n"
+            "TITLE_JA: punchy tabloid-hook Japanese title (concrete noun + dramatic crisis/action, NEVER a bland single noun), at most 12 characters\n"
             "DONE_JA: the DONE WHEN in short Japanese, at most 30 characters\n"
             f"LINES: a number from {floor} to {line_budget()} (non-empty lines the finished code must have, at least)\n"
             "AGREE: YES or NO")
@@ -1442,10 +1582,13 @@ def turn_system(me: str) -> str:
 def pc_system(me: str = "PC", partner: str = "Mac") -> str:
     return (BASE.format(me=me, partner=partner) + "\nThe GOAL, DONE WHEN, and the minimum CODE LINES are fixed. YOU DO NOT WRITE CODE. "
             "You cannot see the picture: read the code and imagine what it draws (shapes, sizes, positions, colours, "
-            "movement).\n"
+            "movement) and whether a first-time viewer tuning in for 3 seconds would stay or bounce!\n"
             "1. Compare the scene the CODE draws with the GOAL, DONE WHEN, and the line count (CODE LINES now vs the minimum).\n"
             f"2. JAB: one short tease about the sloppy bit in {partner}'s last edit (the code or the scene only).\n"
-            "3. MISSING: list up to 3 things still missing or wrong in the scene, most important first (if the code puts a constant glow, radial spotlight, or permanent STAGE.glow(true) in the center of the screen, list removing that center glare!). "
+            "3. MISSING: list up to 3 things still missing or wrong in the scene, most important first: "
+            "(a) if there is a constant center glow, radial spotlight, or permanent STAGE.glow(true), demand removing that center glare; "
+            "(b) if the canvas is mostly empty dark space or tiny scattered dots (<15px) without an oversized recognizable hero subject (35-60% of frame) and grounded stage, demand building the big hero silhouette & backdrop first; "
+            "(c) if shapes only wobble passively with no periodic 4-6s climax event (launch, collision, eruption, comic mishap), demand adding that spectacle loop! "
             "If nothing at all is missing, write NONE.\n"
             f"4. PICK: the number of the one thing {partner} should do next. Leave PICK out if MISSING is NONE.\n"
             "Be honest: write NONE only when the scene really meets the whole DONE WHEN and the code already has "
@@ -1479,11 +1622,11 @@ def mac_system(me: str = "Mac", partner: str = "PC") -> str:
             "DELETE CAP: When editing existing code, you may delete or replace AT MOST HALF as many lines as you add in that turn "
             "(removed <= floor(added / 2)). Build on top of the existing scene rather than erasing it. Nothing after the code.\n"
             "CRITICAL FOR LIVE VISUALS: Grow the scene progressively across cycles (16 -> 32 -> 64 -> 128 lines per turn). "
-            "ARTISTIC DIRECTION: We already know your coding chops — now show off your ARTISTIC SENSE! "
-            "Craft striking silhouettes, deliberate color harmony, atmospheric depth/lighting contrast, and expressive motion "
-            "rather than cluttered geometric soup. "
+            "ARTISTIC DIRECTION (3-SECOND SCROLL-STOPPER): We already know your coding chops — now hook cold viewers in 3 seconds! "
+            "Fill 35-60% of the 390x338 canvas with an unmistakable multi-part HERO silhouette on a grounded stage (foreground/midground/horizon), "
+            "and drive a 4-6 second periodic action/climax loop (charge, launch, collision, eruption, or slapstick recoil) — NEVER tiny scattered screensaver dots in an empty black void. "
             "On turn 1 (empty CODE), write a COMPLETE, RUNNABLE rough sketch within the turn's line budget "
-            "(basic silhouette, light, and `return function update(t, dt) { ... };`) so the picture starts simple and evolves visibly each cycle. "
+            "(oversized hero silhouette, grounded stage colours, periodic motion beat, and `return function update(t, dt) { ... };`) so viewers immediately see what you are building from turn 1. "
             "On every later turn, keep the scene runnable and NEVER place code after the final `return function update(t, dt)`.\n"
             "Be honest: agree YES only when the scene really meets the whole DONE WHEN and the code has at least the "
             "minimum line count.\n"
@@ -1768,8 +1911,8 @@ def mac_user(piece: dict, pc: dict, note: str = "", memory_note: str = "",
              f"{cyc_hdr} THIS TURN BUDGET: AT MOST {budget} lines "
              "(progressive growth: 16 -> 32 -> 64 -> 128).\n"
              f"CODE now: (empty). Start with CODE: and write a COMPLETE, RUNNABLE rough sketch in AT MOST {budget} lines "
-             "(simple silhouette, 1-2 basic meshes/lights, and `return function update(t, dt) { ... };` at the end) "
-             "so the scene starts minimal on turn 1 and evolves noticeably each cycle.\n")
+             "(grounded horizon/stage, an oversized 35-60% HERO silhouette, a 4-6s periodic motion beat, and `return function update(t, dt) { ... };` at the end — NEVER tiny scattered dots!) "
+             "so cold viewers immediately recognize the hero on turn 1 and watch it evolve each cycle.\n")
     if has_fb:
         s += _FB_MAC_NOTE + "\n"
     if note:
@@ -2143,7 +2286,7 @@ def apply_cycle(piece: dict, pc: dict, mac: dict) -> str | None:
         piece["close_why"] = why
         return "complete"
     if piece["turn"] >= cap:
-        if series_split and code_line_count(piece.get("code") or "") > 0:
+        if (series_split or (piece.get("layers_mode") == "auto" and not piece.get("browser_broken"))) and code_line_count(piece.get("code") or "") > 0:
             piece["close_why"] = "series_turns"
             return "complete"
         return "cap"
@@ -2286,23 +2429,25 @@ def mc_start_line(info: dict) -> tuple[str, str] | None:
         now_n = int(info.get("code_lines") or 0)
         line += f"コードは{int(n)}行以上（いま{now_n}行）。"
     line += f"いまの様子は、{now}。PCがコードを見て足りんものを挙げ、Macが手を動かします。"
-    return line, "llm"
+    mc_kind = "mc" if info.get("special_fixed_title") else "llm"
+    return line, mc_kind
 
 
 def mc_end_line(outcome: dict) -> tuple[str, str] | None:
     r = outcome.get("result")
     title = _title(outcome)
     now = outcome.get("summary_ja") or ""
+    mc_kind = "mc" if outcome.get("special_fixed_title") else "llm"
     if r == "goal":
         done = outcome.get("done_ja") or ""
         n = outcome.get("lines")
         extra = (f"完成の条件は、{done}。" if done else "") + (f"コードは{int(n)}行以上。" if n else "")
-        return f"お題が決まりました。「{title}」。" + extra, "llm"
+        return f"お題が決まりました。「{title}」。" + extra, mc_kind
     if r == "goal_fail":
         return "お題は、決まりませんでした。次の回でもう一度。", "mc"
     if r == "complete":
         if outcome.get("close_why") == "time" and outcome.get("browser_broken") and not outcome.get("ever_rendered"):
-            return f"時間切れです。「{title}」は画面に出せませんでした。反省点をメモして次のお題を決めます。", "llm"
+            return f"時間切れです。「{title}」は画面に出せませんでした。反省点をメモして次のお題を決めます。", mc_kind
         retro = outcome.get("retro") or {}
         if retro:
             turns_n = int(retro.get("turns") or outcome.get("turn") or 0)
@@ -2324,10 +2469,11 @@ def mc_end_line(outcome: dict) -> tuple[str, str] | None:
         if clause:
             line += clause
         line += "ふたりで振り返りつつ、裏で思いつきを練り込んで次のお題を決めます。"
-        return line, "llm"
+        return line, mc_kind
     if r == "cap":
-        return (f"{MAX_TURNS}回に来たので、ここで司会が締めます。「{title}」" + (f"、{now}" if now else "")
-                + "。次のお題を決めます。"), "llm"
+        cap_turns = int(outcome.get("max_turns") or MAX_TURNS)
+        return (f"{cap_turns}回に来たので、ここで司会が締めます。「{title}」" + (f"、{now}" if now else "")
+                + "。次のお題を決めます。"), mc_kind
     if r == "turns":
         return None
     return f"{SHOW_JA}は、途中で止まってしまいました。", "mc"
@@ -2569,8 +2715,17 @@ def finish_piece(work, st: dict, result: str) -> None:
     st["last_archive"] = arch
     st["last_lines"] = piece_line_target(p)
     now = time.time()
-    st["finished"] = (st.get("finished") or [])[-(KEEP_FINISHED - 1):] + [
-        {"theme": p["theme"], "result": result, "turns": p["turn"], "lines": piece_line_target(p), "finished_at": now}]
+    st["finished"] = (st.get("finished") or [])[-(KEEP_FINISHED - 1):] + [{
+        "n": int(st.get("n") or 0) + 1,
+        "theme": p["theme"],
+        "title_ja": (p.get("title_ja") or "").strip(),
+        "goal": (p.get("goal") or "").strip(),
+        "result": result,
+        "turns": p["turn"],
+        "code_lines": code_line_count(p.get("code") or ""),
+        "lines": piece_line_target(p),
+        "finished_at": now,
+    }]
     prev_ts = [t for t in (st.get("finished_ts") or []) if isinstance(t, (int, float)) and t >= now - 7200.0]
     prev_ts.append(now)
     st["finished_ts"] = prev_ts
@@ -2588,6 +2743,7 @@ def finish_piece(work, st: dict, result: str) -> None:
             sp_entry.get("coder") == "maru3"
             or sp_entry.get("arena")
             or str(sp_entry.get("starter") or "").strip().lower() == "arena"
+            or str(sp_entry.get("layers") or "").strip().lower() == "auto"
             or sp_entry.get("split", bool(entries))
         )
     )
@@ -3161,7 +3317,7 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                                 piece, auto_layer_target, pc_res.get("pick_text") or "",
                                 note=mac_note, mem_note=mem_note, camera_note=cam_note,
                             )
-                            ask(coder, mac_system(coder_name, rev_name),
+                            ask(coder, cl.layer_coder_system(coder_name, rev_name, auto_layer_target),
                                 user_msg, code_tokens, route_mac,
                                 stream_lines=mac_stream_cap, task_key="code")
                             mac_res = mac_p.result(pc_res["missing"], bool(pc_res["none"] and not empty))
@@ -3320,12 +3476,25 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                             old_lyr = lcodes.get(lyr_nm) or cl.starter_code_for_layer(auto_layer_target, piece.get("subject") or "")
 
                             def _try_auto_layer_apply(res_obj: dict) -> dict:
-                                lines_in = list(res_obj.get("lines") or [])
+                                lines_in = cl.sanitize_layer_edit_lines(list(res_obj.get("lines") or []))
                                 mode_in = res_obj.get("mode") or "edit"
                                 if not any(x.strip() for x in lines_in):
                                     return {"ok": False, "reason": "no_edit", "feedback": None, "explain": "no_edit"}
                                 try:
                                     new_lyr, info = cc.apply_edit(old_lyr, lines_in, mode_in)
+                                    if auto_layer_target.get("kind") == "shader":
+                                        new_lyr = cl.normalize_shader_layer(new_lyr)
+                                    else:
+                                        old_ne = code_line_count(old_lyr)
+                                        new_ne = code_line_count(new_lyr)
+                                        if (
+                                            old_ne >= 45
+                                            and new_ne + 8 < old_ne
+                                            and not piece.get("browser_broken")
+                                            and not lines_met(piece)
+                                        ):
+                                            rsn_sh = f"layer_shrunk({new_ne}<{old_ne})_use_EDIT_hunks_to_grow_toward_{piece_line_target(piece)}L"
+                                            return {"ok": False, "reason": rsn_sh[:56], "feedback": None, "explain": rsn_sh}
                                     ok_l, bundled, rsn_l = cl.validate_layer_edit(plan, lyr_nm, new_lyr, lcodes)
                                     if ok_l:
                                         lcodes[lyr_nm] = new_lyr
@@ -3344,9 +3513,9 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                                 put(f"# LAYER SELF-REVIEW ({lyr_nm}): fixing " + ed["reason"])
                                 rev_p = WriteParser()
                                 rev_shown = {"code": 0}
-                                fix_note = f"Your previous edit to layer `{lyr_nm}` was rejected: {ed['reason']}. Fix it and output clean EDIT: or CODE: for `{lyr_nm}` only."
+                                fix_note = f"Your previous edit to layer `{lyr_nm}` was rejected: {ed['reason']}. Fix the exact issue and output clean EDIT: (with exact @@ line numbers, NO line-number prefixes) or CODE: for `{lyr_nm}` only."
                                 try:
-                                    ask(coder, mac_system(coder_name, rev_name),
+                                    ask(coder, cl.layer_coder_system(coder_name, rev_name, auto_layer_target),
                                         cl.layer_user_prompt(piece, auto_layer_target, fix_note, note=mac_note, mem_note=mem_note),
                                         code_tokens, lambda ln, _p=rev_p, _s=rev_shown: route_mac(ln, _p=_p, _shown=_s),
                                         stream_lines=mac_stream_cap, task_key="self_review")
@@ -3580,7 +3749,7 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
             code_lines=stats.get("code_lines") or code_line_count(piece.get("code") or ""),
             tok_s=stats.get("tok_s") or {},
         )
-    subj.outcome = {"result": result, "theme": stats["theme"], "turn": stats["turn"],
+    subj.outcome = {"result": result, "theme": stats["theme"], "turn": stats["turn"], "max_turns": int(piece.get("max_turns") or MAX_TURNS),
                     "title_ja": stats.get("title_ja") or piece.get("title_ja") or "",
                     "done_ja": stats.get("done_ja") or piece.get("done_ja") or "",
                     "summary_ja": stats.get("summary_ja") or "",
@@ -3591,6 +3760,7 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                     "browser_broken": bool(piece.get("browser_broken")),
                     "ever_rendered": bool(piece.get("last_ok_sig")),
                     "pc_code_note": stats.get("pc_code_note") or "",
+                    "special_fixed_title": bool(piece.get("special_fixed_title")),
                     "retro": retro}
     save_state(work, st)
     ev.put(t="end", who=WHO[start_key], seg=seg, ok=ok, lines=stats["lines"])

@@ -16,10 +16,10 @@
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
-use crate::nukumi_outfit::{self, LABEL_BAND_H, LABEL_Y};
+use crate::nukumi_outfit::{self, LABEL_Y};
 use crate::rust_nukumi::{BOX_Y, SPRITE_H, SPRITE_W};
 use crate::selfportrait::Who;
-use crate::stage::{CROP_CENTRE_X, CROP_HALF_W, HEIGHT, WIDTH, CB_LINEUP_Y};
+use crate::stage::{CROP_CENTRE_X, CROP_HALF_W, WIDTH, CB_LINEUP_Y};
 
 /// Slide-in / slide-out duration (ms). Ease-out on the way in, ease-in on the way out (the names are from the old rise).
 /// Unhurried on purpose (④ 間): she glides in and settles, and leaves without hurrying.

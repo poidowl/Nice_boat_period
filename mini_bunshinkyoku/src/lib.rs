@@ -1,4 +1,5 @@
 pub mod air;
+pub mod ear_board;
 pub mod audio;
 pub mod avatar;
 pub mod browser_src;
@@ -6,6 +7,7 @@ pub mod build_stamp;
 pub mod factcheck;
 pub mod flash;
 pub mod fuse;
+pub mod house_band;
 pub mod inflate;
 pub mod interview_status;
 pub mod jsonl_io;

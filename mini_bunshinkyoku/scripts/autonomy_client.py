@@ -48,6 +48,25 @@ def live_canvas_png_b64(work: Path | str) -> str | None:
         return None
 
 
+def _tok_int(v) -> int:
+    try:
+        return max(0, int(v))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _pc_tokens(res: dict, metrics: dict) -> int:
+    """PC-side output tokens of one autonomy turn (cassette-mcp output_tokens; fallback metrics.gen_n + senses.gen_n)."""
+    n = _tok_int(res.get("output_tokens")) or _tok_int(res.get("pc_tokens"))
+    if n:
+        return n
+    n = _tok_int(metrics.get("gen_n")) if isinstance(metrics, dict) else 0
+    senses = res.get("senses")
+    if isinstance(senses, dict) and senses.get("ok"):
+        n += _tok_int(senses.get("gen_n"))
+    return n
+
+
 class AutonomyClient:
     """HTTP client for cassette-mcp (/api/autonomy/* and /api/listen)."""
 
@@ -174,6 +193,7 @@ class AutonomyClient:
             "tok_s": round(float(gen_tps), 1) if isinstance(gen_tps, (int, float)) and gen_tps > 0 else None,
             "kv_hit_ratio": metrics.get("kv_hit_ratio"),
             "senses": res.get("senses"),
+            "tokens": _pc_tokens(res, metrics),  # tokfix: PC-side output tokens (GALLERIA :8083 + :8082)
         }
 
     def listen(self, *, audio_b64: str, image_b64: str | None = None, mode: str = "director") -> dict | None:

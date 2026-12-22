@@ -45,6 +45,7 @@ fn hidden_x_puts_the_mc_beyond_the_right_edge_and_her_height_never_changes() {
     assert_eq!(hx, mc_hidden_x());
     assert!(hx >= WIDTH as i32, "hidden = the box starts at the right edge of the frame");
     let (px_, py_) = mc_park();
+    assert_eq!(hy, py_, "hidden height matches parked height");
     assert_eq!(mc_box_at(1.0), (px_, py_));
     let mut last_x = i32::MAX;
     for i in 0..=20 {
@@ -517,7 +518,7 @@ fn dump_studio_samples() {
     use crate::stage::{PropKind, StageBlocking};
     let Ok(dir) = std::env::var("MC_POPUP_PREVIEW_DIR") else { return };
     std::fs::create_dir_all(&dir).unwrap();
-    let mut go = |name: &str, speaker: &str, frames: u64, cue: crate::stage::SceneCue, panda: bool| {
+    let go = |name: &str, speaker: &str, frames: u64, cue: crate::stage::SceneCue, panda: bool| {
         let mut w = StageWorld::new();
         w.enable_rust_nukumi();
         w.set_layout_on_for_test(true);

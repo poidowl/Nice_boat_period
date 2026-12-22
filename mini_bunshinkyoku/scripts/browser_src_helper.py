@@ -326,8 +326,147 @@ MODULE_TRIAL = "coop_module.trial"
 MODULE_BAD = "coop_module.bad"
 MODULE_STATUS = "module_status.json"
 ARENA_STATS = "arena_stats.json"
+PULSE_SYNC = "pulse_sync.json"
 MODULE_HANG_S = 2.5     # no frame for this long while a new module is on trial = hang -> rebuild Chrome
 MODULE_TRIAL_S = 3.0    # frames kept coming this long after a new module = it is good
+
+_PULSE_KEY_MAP = {
+    "__pulse_cnt": "count",
+    "__pulse_count": "count",
+    "__pulse_ts_ms": "last_ts_ms",
+    "__pulse_period_ms": "period_ms",
+    "__pulse_x": "x",
+    "__pulse_y": "y",
+    "__pulse_pow": "power",
+    "__pulse_pw": "power",
+    "__pulse_spam": "spam",
+}
+
+
+def split_pulse_telemetry(telem: dict) -> tuple[dict, dict]:
+    """Separate `__pulse_*` STAGE.pulse sync keys from user/arena `STAGE.telemetry` keys."""
+    clean: dict[str, Any] = {}
+    pulse: dict[str, Any] = {}
+    for k, v in (telem or {}).items():
+        mapped = _PULSE_KEY_MAP.get(k)
+        if mapped is not None:
+            pulse[mapped] = v
+        else:
+            clean[k] = v
+    return clean, pulse
+
+
+def new_arena_climax_tracker() -> dict[str, Any]:
+    return {
+        "bout": 0,
+        "prev_winner": 0,
+        "prev_w1": 0,
+        "prev_w2": 0,
+        "prev_hp1": 100.0,
+        "prev_hp2": 100.0,
+        "max_def1": 0.0,
+        "max_def2": 0.0,
+        "sticky": {},
+    }
+
+
+def update_arena_climax_ledger(
+    tracker: dict[str, Any],
+    clean_telem: dict[str, Any],
+    pulse_telem: dict[str, Any] | None = None,
+    now_ms: int | None = None,
+) -> dict[str, Any]:
+    """0.5秒ポーリング間でアリーナのKO決着・逆転KO・土壇場逆転ヒットを粘着追跡し、
+    1.5秒ポーズ後に次バウトへリセットされても漫才側が決着を取り逃さないよう `arena_stats.json` へ刻印する。"""
+    if not isinstance(clean_telem, dict) or "p1Hp" not in clean_telem or "p2Hp" not in clean_telem:
+        return dict(clean_telem or {})
+    cur_ms = int(now_ms if now_ms is not None else (time.time() * 1000))
+    p_ts = int(float((pulse_telem or {}).get("last_ts_ms") or 0))
+    ev_ms = p_ts if (p_ts > 0 and abs(cur_ms - p_ts) <= 5000) else cur_ms
+
+    bout = max(1, int(clean_telem.get("bout") or 1))
+    win = int(clean_telem.get("winner") or 0)
+    w1 = max(0, int(clean_telem.get("p1Wins") or 0))
+    w2 = max(0, int(clean_telem.get("p2Wins") or 0))
+    hp1 = float(clean_telem.get("p1Hp") or 0.0)
+    hp2 = float(clean_telem.get("p2Hp") or 0.0)
+    sticky: dict[str, Any] = dict(tracker.get("sticky") or {})
+
+    prev_bout = int(tracker.get("bout") or 0)
+    prev_w1 = int(tracker.get("prev_w1") or 0)
+    prev_w2 = int(tracker.get("prev_w2") or 0)
+    prev_win = int(tracker.get("prev_winner") or 0)
+    prev_hp1 = float(tracker.get("prev_hp1") if prev_bout == bout else 100.0)
+    prev_hp2 = float(tracker.get("prev_hp2") if prev_bout == bout else 100.0)
+    max_def1 = float(tracker.get("max_def1") if prev_bout == bout else 0.0)
+    max_def2 = float(tracker.get("max_def2") if prev_bout == bout else 0.0)
+
+    # If wins reset (new piece / season), clear sticky ledger
+    if (w1 < prev_w1 or w2 < prev_w2) and w1 == 0 and w2 == 0 and bout <= 1:
+        sticky.clear()
+        prev_w1 = prev_w2 = prev_win = 0
+        max_def1 = max_def2 = 0.0
+
+    # Detect KO either on live winner banner or on win-count jump across bout boundary
+    ko_side = 0
+    ko_bout = bout
+    ko_def = 0.0
+    if win in (1, 2) and (win != prev_win or bout != prev_bout):
+        ko_side = win
+        ko_bout = bout
+        ko_def = max(max_def1, hp2 - hp1) if win == 1 else max(max_def2, hp1 - hp2)
+    elif w1 > prev_w1 and sticky.get("last_ko_bout") != max(1, prev_bout or bout):
+        ko_side = 1
+        ko_bout = max(1, prev_bout if bout > prev_bout else bout)
+        ko_def = float(tracker.get("max_def1") or 0.0)
+    elif w2 > prev_w2 and sticky.get("last_ko_bout") != max(1, prev_bout or bout):
+        ko_side = 2
+        ko_bout = max(1, prev_bout if bout > prev_bout else bout)
+        ko_def = float(tracker.get("max_def2") or 0.0)
+
+    if hp2 - hp1 > max_def1:
+        max_def1 = hp2 - hp1
+    if hp1 - hp2 > max_def2:
+        max_def2 = hp1 - hp2
+
+    if ko_side in (1, 2):
+        was_behind_wins = (ko_side == 1 and prev_w1 < prev_w2) or (ko_side == 2 and prev_w2 < prev_w1)
+        win_hp = hp1 if (ko_side == 1 and win == 1) else (hp2 if (ko_side == 2 and win == 2) else 100.0)
+        is_cb_ko = bool(ko_def >= 22.0 or was_behind_wins or (0.0 < win_hp <= 25.0))
+        sticky["last_ko_winner"] = ko_side
+        sticky["last_ko_bout"] = ko_bout
+        sticky["last_ko_comeback"] = is_cb_ko
+        sticky["last_ko_deficit"] = int(round(max(ko_def, (100.0 - win_hp) if is_cb_ko and win_hp < 100.0 else 0.0)))
+        sticky["last_ko_ts_ms"] = ev_ms
+    elif prev_bout == bout and win == 0:
+        d1 = prev_hp1 - hp1
+        d2 = prev_hp2 - hp2
+        cb1 = max_def1 >= 22.0 and ((prev_hp1 < prev_hp2 and hp1 >= hp2) or d2 >= 14.0)
+        cb2 = max_def2 >= 22.0 and ((prev_hp2 < prev_hp1 and hp2 >= hp1) or d1 >= 14.0)
+        if cb1 and not (sticky.get("last_comeback_bout") == bout and sticky.get("last_comeback_side") == 1):
+            sticky["last_comeback_side"] = 1
+            sticky["last_comeback_bout"] = bout
+            sticky["last_comeback_deficit"] = int(round(max_def1))
+            sticky["last_comeback_ts_ms"] = ev_ms
+        elif cb2 and not (sticky.get("last_comeback_bout") == bout and sticky.get("last_comeback_side") == 2):
+            sticky["last_comeback_side"] = 2
+            sticky["last_comeback_bout"] = bout
+            sticky["last_comeback_deficit"] = int(round(max_def2))
+            sticky["last_comeback_ts_ms"] = ev_ms
+
+    tracker["bout"] = bout
+    tracker["prev_winner"] = win
+    tracker["prev_w1"] = w1
+    tracker["prev_w2"] = w2
+    tracker["prev_hp1"] = hp1
+    tracker["prev_hp2"] = hp2
+    tracker["max_def1"] = max_def1
+    tracker["max_def2"] = max_def2
+    tracker["sticky"] = sticky
+
+    out = dict(clean_telem)
+    out.update(sticky)
+    return out
 
 
 def write_text_atomic(path: Path, text: str) -> None:
@@ -384,6 +523,19 @@ def write_arena_stats(browser_dir: Path, stats: dict) -> None:
         payload = dict(stats)
         payload["ts"] = int(time.time())
         write_text_atomic(browser_dir / ARENA_STATS, json.dumps(payload, ensure_ascii=True, separators=(",", ":")))
+    except OSError:
+        pass
+
+
+def write_pulse_sync(browser_dir: Path, pulse: dict, sig: str = "") -> None:
+    try:
+        payload = dict(pulse)
+        if sig:
+            payload["sig"] = str(sig)[:40]
+        now_s = time.time()
+        payload["ts"] = int(now_s)
+        payload["updated_ms"] = int(now_s * 1000)
+        write_text_atomic(browser_dir / PULSE_SYNC, json.dumps(payload, ensure_ascii=True, separators=(",", ":")))
     except OSError:
         pass
 
@@ -1420,7 +1572,9 @@ def run_helper(args: argparse.Namespace) -> int:
         last_status_poll = 0.0
         last_status: dict[str, Any] | None = None
         last_status_t = 0.0
-        last_telemetry: dict[str, Any] | None = None
+        last_arena_telem: dict[str, Any] | None = None
+        last_pulse_telem: dict[str, Any] | None = None
+        arena_tracker = new_arena_climax_tracker()
 
         while not stop_event.is_set():
             if cproc.poll() is not None:
@@ -1532,7 +1686,8 @@ def run_helper(args: argparse.Namespace) -> int:
                     except OSError:
                         pass
                     trial.clear()
-            if now_mono - last_status_poll >= 1.0:
+            poll_iv = 0.5 if module_active[0] else 1.0
+            if now_mono - last_status_poll >= poll_iv:
                 last_status_poll = now_mono
                 try:
                     res = cdp.call("Runtime.evaluate",
@@ -1551,9 +1706,17 @@ def run_helper(args: argparse.Namespace) -> int:
                         if val.get("error"):
                             st["error"] = str(val.get("error"))
                         write_module_status(browser_dir, st)
-                    if isinstance(telem, dict) and telem and telem != last_telemetry:
-                        last_telemetry = telem
-                        write_arena_stats(browser_dir, telem)
+                    if isinstance(telem, dict) and telem:
+                        clean_telem, pulse_telem = split_pulse_telemetry(telem)
+                        if clean_telem:
+                            enriched_arena = update_arena_climax_ledger(arena_tracker, clean_telem, pulse_telem)
+                            if enriched_arena != last_arena_telem:
+                                last_arena_telem = enriched_arena
+                                write_arena_stats(browser_dir, enriched_arena)
+                        if pulse_telem and pulse_telem != last_pulse_telem:
+                            last_pulse_telem = pulse_telem
+                            cur_sig = str((val or last_status or {}).get("sig") or "")
+                            write_pulse_sync(browser_dir, pulse_telem, sig=cur_sig)
                 except TimeoutError:
                     if trial:
                         mark_bad(browser_dir, trial["sig"])

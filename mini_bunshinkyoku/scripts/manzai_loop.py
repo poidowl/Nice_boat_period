@@ -64,6 +64,7 @@ import argparse
 import collections
 import copy
 import json
+import math
 import os
 import random
 import re
@@ -72,6 +73,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -80,11 +82,13 @@ import manzai_coop as cp  # noqa: E402
 import manzai_comments as cm  # noqa: E402
 import manzai_guard as guard  # noqa: E402
 import manzai_mastery as mm  # noqa: E402
+import manzai_repo_dig as rd  # noqa: E402
 import llm_io_trace as iot  # noqa: E402
 import manzai_mc as mc  # noqa: E402
 import mc_brain as mcb  # noqa: E402
 import manzai_selfportrait as sp  # noqa: E402
 import manzai_telemetry as mt  # noqa: E402
+import measured_slots as mslots  # noqa: E402  実測スロット供給（2026-12-17）
 import manzai_topics as tp  # noqa: E402
 import quark_chronicle as qc  # noqa: E402
 import simmer_governor as sg  # noqa: E402
@@ -93,6 +97,7 @@ KEYS = ("robo", "maru3")
 SPEAKER = mc.CHAR  # 芸名（configure で差し替わる同じ dict）
 MC_SPEAKER = "司会"
 OTHER = {"robo": "maru3", "maru3": "robo"}
+STANDIN_TTFT_TIMEOUT_S = 6.0
 
 # P の指示（2026-12-04）: 二人とも関西弁でしゃべらせる。
 PERSONA_BODY = {
@@ -277,6 +282,12 @@ TOPICS = [
     "体重計", "金魚すくい", "炊飯器", "信号機", "商店街の福引", "折りたたみ自転車", "雪かき",
     "図書館の返却ポスト", "たこ焼き器", "ガチャガチャ", "紙飛行機", "温泉卓球", "郵便ポスト",
     "扇風機", "運動会の玉入れ", "回覧板", "ラジオ体操", "プラネタリウム", "流しそうめん",
+    # 一見が3秒で画と困りごとを浮かべる「日常プチ修羅場」フックお題（2〜12字・JIS漢字かなのみ）
+    "閉まらん自動ドア", "剥がれん値札シール", "鳴り止まん目覚まし", "袋が開かんおにぎり",
+    "湯加減バグった銭湯", "空気読まん音声家電", "盛りすぎ試食コーナー", "傾いた幕の内弁当",
+    "充電切れ寸前の改札", "おつり詰まった自販機", "風で裏返るビニール傘", "ボタン多すぎリモコン",
+    "絶妙に届かん孫の手", "満員電車のリュック", "行列の進まんレジ", "熱すぎるたこ焼き",
+    *rd.REPO_NATIVE_TOPICS,
 ]
 
 
@@ -303,6 +314,12 @@ def now_ms() -> int:
 
 class LlmError(Exception):
     pass
+
+
+class SlowTtftError(LlmError):
+    def __init__(self, msg: str, wait_ms: int = 0):
+        super().__init__(msg)
+        self.wait_ms = wait_ms
 
 
 def _logprobs_of(obj: dict) -> list[float]:
@@ -566,7 +583,7 @@ class Brain:
     def chat(self, system: str, user: str | list[dict], max_tokens: int = 80, temperature: float = 0.8,
              presence_penalty: float = 0.3, timeout: float | None = None,
              *, enable_thinking: bool = False, reasoning_effort: str | None = None,
-             id_slot: int | None = None) -> dict:
+             id_slot: int | None = None, ttft_timeout: float | None = None) -> dict:
         body: dict = {
             "model": self.model,
             "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
@@ -598,17 +615,18 @@ class Brain:
             # 書いた各トークンの確率（意外さ＝ボケ度の材料）。OpenAI 形式と llama.cpp 形式の両方を頼む。
             body.update(logprobs=True, top_logprobs=1, n_probs=1)
         try:
-            return self._chat(body, timeout=timeout)
+            return self._chat(body, timeout=timeout, ttft_timeout=ttft_timeout)
         except LlmError as e:
             if self.logprobs_ok and getattr(e, "http_code", None) in (400, 422, 500):
                 self.logprobs_ok = False
                 for k in ("logprobs", "top_logprobs", "n_probs"):
                     body.pop(k, None)
-                return self._chat(body, timeout=timeout)
+                return self._chat(body, timeout=timeout, ttft_timeout=ttft_timeout)
             raise
 
-    def _chat(self, body: dict, timeout: float | None = None) -> dict:
+    def _chat(self, body: dict, timeout: float | None = None, ttft_timeout: float | None = None) -> dict:
         to = self.timeout if timeout is None else timeout
+        sock_to = min(to, ttft_timeout) if ttft_timeout is not None else to
         req = urllib.request.Request(
             self.url + "/chat/completions",
             data=json.dumps(body).encode(),
@@ -623,11 +641,13 @@ class Brain:
         timings = {}
         lps: list[float] = []
         try:
-            with self.gate.manzai(), urllib.request.urlopen(req, timeout=to) as r:
+            with self.gate.manzai(), urllib.request.urlopen(req, timeout=sock_to) as r:
                 for raw in r:
+                    if t_first is None and ttft_timeout is not None and (time.monotonic() - t0) > ttft_timeout:
+                        raise SlowTtftError(f"ttft>{ttft_timeout:.1f}s", wait_ms=int((time.monotonic() - t0) * 1000))
                     if time.monotonic() - t0 > to:
                         raise LlmError("timeout")
-                    line = raw.decode("utf-8", "replace").strip()
+                    line = raw.decode("utf-8", "strict").strip()
                     if not line.startswith("data:"):
                         continue
                     data = line[5:].strip()
@@ -650,12 +670,22 @@ class Brain:
                         if r_piece:
                             if t_first is None:
                                 t_first = time.monotonic()
+                                if sock_to != to:
+                                    try:
+                                        r.fp.raw._sock.settimeout(to)
+                                    except Exception:
+                                        pass
                             chunks += 1
                             thought.append(r_piece)
                         piece = delta.get("content") or ""
                         if piece:
                             if t_first is None:
                                 t_first = time.monotonic()
+                                if sock_to != to:
+                                    try:
+                                        r.fp.raw._sock.settimeout(to)
+                                    except Exception:
+                                        pass
                             chunks += 1
                             text.append(piece)
         except urllib.error.HTTPError as e:
@@ -663,6 +693,10 @@ class Brain:
             err.http_code = e.code
             raise err from e
         except (urllib.error.URLError, OSError, ValueError) as e:
+            if t_first is None and ttft_timeout is not None:
+                reason = getattr(e, "reason", None)
+                if isinstance(e, TimeoutError) or isinstance(reason, TimeoutError) or "timed out" in str(e).lower():
+                    raise SlowTtftError(f"ttft>{ttft_timeout:.1f}s", wait_ms=int((time.monotonic() - t0) * 1000)) from e
             raise LlmError(str(e)) from e
         t_end = time.monotonic()
         toks = usage_tokens or chunks
@@ -670,6 +704,8 @@ class Brain:
             mt.record_tokens(self.work, self.key, toks)
         if t_first is None or not text:
             raise LlmError("no content")
+        if not guard.valid_unicode_text("".join(text)):
+            raise LlmError("unicode_corruption")
         gen_after_first = t_end - t_first
         wall_tps = (toks - 1) / gen_after_first if toks > 1 and gen_after_first > 0.05 else None
         tps, src = tok_s_from(timings, wall_tps)
@@ -716,7 +752,9 @@ class Brain:
         """英語の1行をこってこての関西弁1行にする（推論オフ・短い出力・ストリームなし）。
         使えない返事や通信の失敗は空文字（その行は流さない）。ピー音の語に当たる英語は last_en_beep に残す。"""
         self.last_en_beep = ""
+        self.last_ja_error = ""
         user = (f"(Previous partner line, do not translate) {prev}\n" if prev else "") + f"Line to translate: {text}"
+        slot_note = mslots.translator_note(text)
         if self.is_inkling():
             ja_toks = INKLING_JA_MAX_TOKENS_BEEP if beep else INKLING_JA_MAX_TOKENS
             to = max(timeout, 8.0) if timeout == 6.0 else timeout
@@ -726,7 +764,7 @@ class Brain:
         body = {
             "model": self.model,
             "messages": [
-                {"role": "system", "content": ja_system_for(k, beep, beat_hint)},
+                {"role": "system", "content": ja_system_for(k, beep, beat_hint) + slot_note},
                 {"role": "user", "content": user},
             ],
             "max_tokens": ja_toks,
@@ -741,10 +779,18 @@ class Brain:
                                      headers={"Content-Type": "application/json"})
         try:
             with self.gate.manzai(), urllib.request.urlopen(req, timeout=to) as r:
-                obj = json.loads(r.read().decode("utf-8", "replace"))
+                obj = json.loads(r.read().decode("utf-8", "strict"))
             raw = obj["choices"][0]["message"]["content"] or ""
+            if not isinstance(raw, str):
+                return ""
+            if not guard.valid_unicode_text(raw):
+                self.last_ja_error = "unicode_corruption"
+                return ""
             tr_toks = (obj.get("usage") or {}).get("completion_tokens") or (max(1, len(raw) // 2) if raw else 0)
             mt.record_tokens(self.work, self.key, tr_toks)
+        except UnicodeDecodeError:
+            self.last_ja_error = "invalid_utf8"
+            return ""
         except (urllib.error.URLError, OSError, ValueError, KeyError, IndexError, TypeError):
             return ""
         ja, mapped = split_enword(strip_think(raw))
@@ -775,10 +821,15 @@ class Spool:
         return s
 
     def write(self, rnd: int, speaker: str, text: str, kind: str, brain: str, topic: str,
-              role: str = "", extra: dict | None = None) -> int:
+              role: str = "", extra: dict | None = None) -> int | None:
+        # Do not let an invalid subtitle enter the reading conversion or spool.
+        if not guard.valid_unicode_text(text):
+            return None
         seq = self.next_seq()
-        # 英字（芸名の Qwen/PC など）は M1 の読みに任せず、かなの読みを「字幕｜読み」で付ける
+        # 英字（芸名の Qwen/PC など）や CFStringTokenizer が空読みを返す熟語（溶鉄 等）は「字幕｜読み」でかな読みを添える
         kana = guard.tts_reading(text, {mc.CHAR[k]: mc.KANA[k] for k in KEYS})
+        if kind == "llm":
+            kana = mm.pre_normalize_empty_latin_kanji(kana)
         if kana != text and "｜" not in text:
             text = f"{text}｜{kana}"
         obj = {"seq": seq, "round": rnd, "speaker": speaker, "text": text, "kind": kind,
@@ -790,10 +841,37 @@ class Spool:
                 obj[kk] = max(-220, min(1200, int(v)))
             elif kk in ("zh_start", "zh_end") and isinstance(v, (int, float)) and not isinstance(v, bool):
                 obj[kk] = round(min(1.0, max(0.0, float(v))), 4)
+            elif kk == "leak_lang" and isinstance(v, str) and v in ("zh", "ko", "en"):
+                obj[kk] = v
             elif kk == "aizuchi" and isinstance(v, str) and v in mm.SAFE_AIZUCHI_WHITELIST:
                 obj[kk] = v
+            elif kk == "facts" and isinstance(v, (list, tuple)):
+                fv = [
+                    round(float(x), 4)
+                    for x in v
+                    if isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
+                ]
+                if fv:
+                    obj["facts"] = fv[:64]
+            elif kk == "facts_ts" and isinstance(v, int) and not isinstance(v, bool) and v > 0:
+                obj["facts_ts"] = int(v)
+            elif kk == "emotion" and isinstance(v, str):
+                em = v.strip().lower()[:32]
+                if em and re.fullmatch(r"[a-z_]+", em):
+                    obj["emotion"] = em
+            elif kk == "sfx_cue" and isinstance(v, str):
+                sfx = v.strip().lower()
+                if sfx in rd.VALID_SFX and sfx != "none":
+                    obj["sfx_cue"] = sfx
+            elif kk == "band_cue" and isinstance(v, str):
+                bc = v.strip().lower()
+                if bc in mm.VALID_BAND_CUES:
+                    obj["band_cue"] = bc
             elif kk in ("model", "spec", "machine", "en", "en_beep") and isinstance(v, str) and v:
                 obj[kk] = v  # en = 元の英語（fuse が見る）。en_beep = ピー音に当たる英単語（M1 が B+E…+P に替える）
+        # Check the final fields too (including generated kana and optional English).
+        if any(isinstance(v, str) and not guard.valid_unicode_text(v) for v in obj.values()):
+            return None
         tmp = self.dir / f"{seq:016d}.tmp"
         tmp.write_text(json.dumps(obj, ensure_ascii=False), encoding="utf-8")
         os.replace(tmp, self.dir / f"{seq:016d}.json")
@@ -1180,6 +1258,25 @@ def resolve_decision(d_robo: dict | None, d_maru3: dict | None, meas: dict) -> d
 # ---------------------------------------------------------------------------- orchestrator
 
 
+_MAIN_SHOW_CHAOS_HINTS = (
+    "Studio Chaos Cue (optional quick aside): Behind your glass wall, the main broadcast has already moved on to a breaking NEWS show (red ticker scrolling!) while you two refuse to leave your 'ZENZA / OPEN' opening-act spot — toss in a sharp aside like '後ろもうニュース始まっとるがな!' if it fits naturally.",
+    "Studio Chaos Cue (optional quick aside): Behind your glass wall, Studio B is literally airing a live COOKING show with a steaming pot and chef hat while you two are still doing your opening act — casually roast it like '後ろのスタジオもう料理番組になっとるがな!' if it fits naturally.",
+    "Studio Chaos Cue (optional quick aside): Behind your glass wall, a flashy QUIZ show is buzzing away while you two haven't wrapped up your 'ZENZA' warm-up — riff off it like '後ろで早押しクイズしとるのに、俺らまだ前座ぞ!' if it fits naturally.",
+    "Studio Chaos Cue (optional quick aside): Behind your glass wall, a live SUMO match is underway in the dohyo while you two refuse to step off stage — drop a quick callout like '後ろで相撲やっとるやん! こっちまだ前座やぞ!' if it fits naturally.",
+    "Studio Chaos Cue (optional quick aside): Behind your glass wall, the WEATHER forecast is already rolling and an impatient stagehand is waving a 'MAKI!' / 'WRAP!' cue card from the wing — play off it like 'まだ前座ぞ、巻きカンペ出とるで!' if it fits naturally.",
+    "Studio Chaos Cue (optional quick aside): Behind your glass wall, a classy late-night TALK show has already seated its celebrity guest on the velvet sofa while you two refuse to wrap up your 'ZENZA' opening act — toss in a quick line like '後ろもう深夜トーク番組のゲスト座っとるがな!' if it fits naturally.",
+    "Studio Chaos Cue (optional quick aside): Behind your glass wall, a 2-hour cliffside suspense DRAMA is literally filming its lighthouse confession scene while you two are still babbling out front — drop a quick aside like '後ろで火サスみたいな崖ドラマ始まっとるで!' if it fits naturally.",
+)
+
+
+def _background_chaos_hint(round_num: int, turn_idx: int) -> str:
+    """Return an occasional Studio B chaos callout cue for the endless ZENZA opening act."""
+    if turn_idx < 1 or ((turn_idx + max(1, round_num)) % 4) != 2:
+        return ""
+    idx = (max(1, round_num) * 2 + turn_idx) % len(_MAIN_SHOW_CHAOS_HINTS)
+    return _MAIN_SHOW_CHAOS_HINTS[idx]
+
+
 class Show:
     def __init__(self, args, brains: dict[str, Brain] | None = None, spool: Spool | None = None):
         self.a = args
@@ -1225,8 +1322,13 @@ class Show:
         self.last_seq: list[int] = []
         self.round_stats: dict = {}
         self.beep_last: str | None = None
+        self.repo_dig = rd.RepoExcavator(self.work)
         self._active_beat: mm.BeatPlan | None = None
+        self._active_dig: rd.TurnDigPlan | None = None
+        self._active_pulse_sync: mm.VisualPulseSync | None = None
         self._active_role: str | None = None
+        self._round_viewer_comments: list[dict] = []
+        self._round_viewer_topic: str = ""
         self._round_turn_idx: int = 0
         self._round_total_turns: int = 8
         self._round_nori_used: bool = False
@@ -1313,6 +1415,45 @@ class Show:
         except OSError:
             pass
 
+    def publish_tmp_heartbeat(self) -> None:
+        """サンドボックス越しでも本番稼働・漫才コーディング進行が即座に見えるよう /tmp に秘密ゼロの軽量状態をミラーする。"""
+        out_p = Path(os.environ.get("NICE_BOAT_TMP_HEARTBEAT", "/tmp/nice_boat_manzai_heartbeat.json"))
+        try:
+            dep_p = Path(__file__).resolve().parent.parent / "target" / "release" / ".deployed_sha"
+            sha = dep_p.read_text(encoding="utf-8", errors="replace").strip()[:12] if dep_p.is_file() else ""
+            c_on = cp.coop_on(self.work)
+            snap = (cp.snapshot(self.work) or {}) if c_on else {}
+            payload = {
+                "ts_ms": now_ms(),
+                "pid": os.getpid(),
+                "deployed_sha": sha,
+                "talk_mode": getattr(self.a, "talk_mode", "livecoding"),
+                "livecoding_on": self.livecoding_on(),
+                "paused": self.stop.paused(),
+                "round": self.round,
+                "brains_down": sorted(self.down),
+                "coop": {
+                    "coop_on": c_on,
+                    "coop_only": cp.coop_only(self.work),
+                    "piece_n": int(snap.get("n") or 0) + 1 if snap else 0,
+                    "phase": str(snap.get("phase") or ""),
+                    "coder": "PC" if snap.get("coder") == "robo" else ("Mac" if snap.get("coder") else ""),
+                    "turn": snap.get("turn"),
+                    "cap": snap.get("cap"),
+                    "code_lines": snap.get("code_lines"),
+                    "line_target": snap.get("lines"),
+                    "title_ja": str(snap.get("title_ja") or snap.get("theme") or "")[:80],
+                    "recent_60m": snap.get("recent_60m"),
+                    "last_coop_result": str(snap.get("last_coop_result") or "")[:80],
+                },
+            }
+            tmp_p = out_p.with_name(f".{out_p.name}.{os.getpid()}.tmp")
+            tmp_p.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            os.chmod(tmp_p, 0o644)
+            os.replace(tmp_p, out_p)
+        except Exception:
+            pass
+
     def _beater(self) -> None:
         """生成や放送待ちで長くかかっても合図が切れないよう、10秒ごとに更新する（止まり中・全台ダウン中は更新しない）。"""
         while not self.stop.stopped() and not self._beat_quit.is_set():
@@ -1320,6 +1461,7 @@ class Show:
                 self.beat_off()
             else:
                 self.beat(force=True)
+            self.publish_tmp_heartbeat()
             self._beat_quit.wait(10.0)
 
     def beat_off(self) -> None:
@@ -1339,7 +1481,8 @@ class Show:
     # -- logging
     def log(self, ev: str, **kw) -> None:
         kw.update(ev=ev, ts_ms=now_ms(), round=self.round)
-        line = json.dumps(kw, ensure_ascii=False)
+        # Keep diagnostics writable even for a rejected lone surrogate.
+        line = json.dumps(kw, ensure_ascii=False).encode("utf-8", "backslashreplace").decode("utf-8")
         print(line, flush=True)
         try:
             if self.log_path.exists() and self.log_path.stat().st_size > 2_000_000:
@@ -1364,6 +1507,7 @@ class Show:
         info = self.inflight.pop(seq, None)
         self.seq_meta.pop(seq, None)
         self._drop_from_last(seq)
+        self._last_air_lost_mono = time.monotonic()
         self.log("air_lost", seq=seq, who=info[0] if info else None)
 
     def _terminal(self, seq: int) -> str | None:
@@ -1406,10 +1550,62 @@ class Show:
         self._drop_from_last(seq)
         return st
 
+    # -- lag fix (2026-12-17): 放送側が詰まって行列が滞留しているかを見る。止め方: <work>/manzai_lag_fix.off
+    LAG_FIX_OFF = "manzai_lag_fix.off"
+    BACKLOG_AGE_S = 20.0      # 未放送の最古の行がこれより古ければ滞留（平常の 書き出し→放送 は 8〜13 秒）
+    BACKLOG_IDLE_MS = 10000  # 行列が満ちたまま 10 秒以上待った
+    BACKLOG_LOST_S = 90.0    # 直近 90 秒に air_lost
+    STALE_SPOOL_S = 40.0     # スプールに 40 秒以上残った行は捨てる（1分遅れのセリフを流さない）
+
+    def lag_fix_on(self) -> bool:
+        return not (self.work / self.LAG_FIX_OFF).exists()
+
+    def _oldest_unaired_age_s(self) -> float:
+        now = time.monotonic()
+        ages = [now - self.seq_meta[s][0] for s in self.last_seq if s in self.seq_meta and not self._terminal(s)]
+        return max(ages) if ages else 0.0
+
+    def _air_backlog(self, idle_wait_ms: int = 0) -> bool:
+        if not self.lag_fix_on():
+            return False
+        if idle_wait_ms >= self.BACKLOG_IDLE_MS:
+            return True
+        if self._oldest_unaired_age_s() >= self.BACKLOG_AGE_S:
+            return True
+        lost = getattr(self, "_last_air_lost_mono", None)
+        return lost is not None and time.monotonic() - lost <= self.BACKLOG_LOST_S
+
+    def drop_stale_spool(self) -> None:
+        """まだ送り出しに拾われていない古いスプール行を消す（拾われた行はファイルが無いので触らない）。"""
+        if not self.lag_fix_on():
+            return
+        try:
+            files = list(self.spool.dir.glob("*.json"))
+        except OSError:
+            return
+        noww = now_ms()
+        for pth in files:
+            try:
+                seq = int(pth.stem)
+            except ValueError:
+                continue
+            age = (noww - seq // 10) / 1000.0
+            if age < self.STALE_SPOOL_S:
+                continue
+            try:
+                pth.unlink()
+            except OSError:
+                continue  # 送り出しが先に拾った
+            self.inflight.pop(seq, None)
+            self.seq_meta.pop(seq, None)
+            self._drop_from_last(seq)
+            self.log("stale_drop", seq=seq, age_s=round(age, 1))
+
     # -- pacing: keep at most `ahead` lines un-aired in front of the air loop
     def _pace(self) -> None:
         self.beat()
         self.expire_stale_seqs()
+        self.drop_stale_spool()
         while len(self.last_seq) > self.a.ahead and not self.stop.stopped():
             self._wait_one(self.last_seq[0])
 
@@ -1467,6 +1663,11 @@ class Show:
         lines: list[str] = [
             "Broadcast: 24/7 local-LLM autonomous station simulcasting live on YouTube Live + X (M1 encoder, M6 Mac Qwen4-35B, GALLERIA PC Gemma4 tandem).",
         ]
+        if self.night_sleep_on():
+            lines.append(
+                "NIGHT SLEEP MODE (22:00-06:00 JST): ON — viewers are sleeping in bed. "
+                "Speak softly, slowly, drowsily with gentle yawns, zero hype, and no exclamation marks."
+            )
         # 0) 放送局の版・稼働・視聴者コメント（now.txt）
         try:
             dep_p = Path(__file__).resolve().parent.parent / "target" / "release" / ".deployed_sha"
@@ -1565,18 +1766,29 @@ class Show:
         if kind == "mc" and self.mc_llm_on() and self.mc_brain.available():
             live = self.mc_brain.host_from_state(text, self._collect_mc_live_state(), force=True)
             if live:
-                self.log("mc_llm", mode="host_live", text=live, **self.mc_brain.last_meta)
+                self.log("mc_llm", **{**(self.mc_brain.last_meta or {}), "mode": "host_live", "text": live})  # last_meta にも mode がある（重複で落ちていた 12/17）
                 text = live
                 kind = "llm"
-                en = ""
+                en = getattr(self.mc_brain, "last_en", "") or ""
+        sleep_now = self.night_sleep_on()
+        night_en_now = self.night_english_on()
+        if sleep_now and kind == "llm":
+            text = mm.soften_night_sleep_ja_text(text)
         text = mcb.sanitize_mc_text(text)
         if not text:
             return None
         en_line = mcb.sanitize_mc_text(en or "")
-        if not en_line and self.en_on():
+        if not en_line and (self.en_on() or night_en_now):
             en_line = mcb.sanitize_mc_text(self._translate_mc_en(text))
+        if night_en_now and not en_line:
+            en_line = mm.night_mc_fallback_en(text)
+        if sleep_now and en_line:
+            en_line = mm.soften_night_sleep_en_text(en_line)
         self._pace()
         extra: dict = {}
+        if sleep_now:
+            extra["emotion"] = "sleepy"
+            extra["gap_ms"] = 880
         if self.mc_brain.enabled():
             mc_lbl = (getattr(self.a, "mc_cb_model", "") or self.mc_brain.model or "").strip()
             if mc_lbl:
@@ -1589,19 +1801,164 @@ class Show:
                     extra["ttft_ms"] = int(meta["ttft_ms"])
         if en_line:
             extra["en"] = en_line
-        if kind == "llm" and text:
-            span = guard.zh_span(text)
-            if span:
+        if kind == "llm" and text and not sleep_now:
+            leak = guard.any_leak_span(text)
+            if leak:
+                s0, s1, ll = leak
                 n = len(text)
-                extra["zh_start"] = span[0] / n
-                extra["zh_end"] = span[1] / n
+                extra["zh_start"] = s0 / n
+                extra["zh_end"] = s1 / n
+                extra["leak_lang"] = ll
+                z_sp = guard.zh_span(text)
                 self.log("lang_mix", machine="司会", latin=guard.latin_words(text),
-                         zh=text[span[0]:span[1]], text=text,
+                         zh=text[z_sp[0]:z_sp[1]] if z_sp else "", leak_lang=ll, text=text,
                          zh_start=extra["zh_start"], zh_end=extra["zh_end"])
         seq = self.spool.write(self.round, MC_SPEAKER, text, kind, "テンプレ台本", topic, "mc", extra or None)
+        if seq is None:
+            self.log("unicode_reject", stage="spool", speaker=MC_SPEAKER)
+            return None
         self.seq_meta[seq] = (time.monotonic(), self.round)
         self.last_seq.append(seq)
         self.log("mc", seq=seq, text=text, kind=kind, **({"en": en_line} if en_line else {}))
+        return seq
+
+    def night_sleep_on(self) -> bool:
+        """おやすみ深夜便モード（22:00〜翌06:00 JST 自動オン）。
+        <work>/night_sleep.on または NIGHT_SLEEP=1 / MANZAI_NIGHT_SLEEP=1 で常時強制オン、
+        <work>/night_sleep.off または NIGHT_SLEEP=0 / MANZAI_NIGHT_SLEEP=0 で強制オフ。"""
+        for env_key in ("NIGHT_SLEEP", "MANZAI_NIGHT_SLEEP"):
+            raw = os.environ.get(env_key, "").strip().lower()
+            if raw in ("1", "on", "true", "yes"):
+                return True
+            if raw in ("0", "off", "false", "no"):
+                return False
+        if (self.work / "night_sleep.off").exists():
+            return False
+        if (self.work / "night_sleep.on").exists():
+            return True
+        if "unittest" in sys.modules:
+            return False
+        jst_hour = datetime.now(timezone(timedelta(hours=9))).hour
+        return mm.is_night_sleep_hour_jst(jst_hour)
+
+    def night_english_on(self) -> bool:
+        """夜間英語放送モード（22:00〜翌06:00 JST 既定オン：声は英語オンリー、画面は日本語フラッシュ字幕）。
+        <work>/night_english.off または NIGHT_ENGLISH=0 で日本語音声に戻し、
+        <work>/night_english.on または NIGHT_ENGLISH=1 で昼間でも英語音声＋日本語字幕を試せる。"""
+        for env_key in ("NIGHT_ENGLISH", "MANZAI_NIGHT_ENGLISH"):
+            raw = os.environ.get(env_key, "").strip().lower()
+            if raw in ("1", "on", "true", "yes"):
+                return True
+            if raw in ("0", "off", "false", "no"):
+                return False
+        if (self.work / "night_english.off").exists():
+            return False
+        if (self.work / "night_english.on").exists():
+            return True
+        return self.night_sleep_on()
+
+    def house_band_on(self) -> bool:
+        """生バンド（バンマス × kuda TTSFX）が有効か。--no-band / MANZAI_BAND=0 / <work>/house_band.off / 深夜おやすみ便で止まる。"""
+        if self.night_sleep_on():
+            return False
+        if not getattr(self.a, "house_band", True):
+            return False
+        if os.environ.get("MANZAI_BAND", "1").strip().lower() in ("0", "off", "false", "no"):
+            return False
+        return not (self.work / "house_band.off").exists()
+
+    def say_band(self, sting: mm.HouseBandSting, topic: str) -> int | None:
+        if not self.house_band_on():
+            return None
+        extra = {
+            "band_cue": sting.cue,
+            "gap_ms": sting.gap_ms,
+            "emotion": sting.emotion,
+        }
+        if getattr(sting, "sfx_cue", ""):
+            extra["sfx_cue"] = sting.sfx_cue
+        if sting.en and self.en_on():
+            extra["en"] = sting.en
+        seq = self.spool.write(
+            self.round,
+            mm.HOUSE_BAND_SPEAKER,
+            sting.text,
+            "band",
+            mm.HOUSE_BAND_BRAIN,
+            topic,
+            "band",
+            extra,
+        )
+        if seq is None:
+            self.log("unicode_reject", stage="spool", speaker=mm.HOUSE_BAND_SPEAKER)
+            return None
+        self.seq_meta[seq] = (time.monotonic(), self.round)
+        self.last_seq.append(seq)
+        self.log(
+            "house_band",
+            seq=seq,
+            cue=sting.cue,
+            text=sting.text,
+            gap_ms=sting.gap_ms,
+            sfx_cue=getattr(sting, "sfx_cue", ""),
+        )
+        return seq
+
+    def _maybe_opening_bumper(self, topic: str, *, is_livecoding: bool) -> int | None:
+        if not self.house_band_on():
+            return None
+        prev_piece = getattr(self, "_prev_bumper_topic", "")
+        sting = mm.plan_opening_bumper_sting(
+            round_no=self.round,
+            is_livecoding=is_livecoding,
+            piece_title=topic,
+            prev_piece_title=prev_piece,
+            variant_seed=self.round * 11,
+        )
+        if topic:
+            self._prev_bumper_topic = topic.strip()
+        if sting is None:
+            return None
+        seq = self.say_band(sting, topic)
+        if seq is not None:
+            self._round_opened_with_bumper = True
+        return seq
+
+    def _maybe_eyecatch_bumper(self, topic: str, *, is_livecoding: bool) -> int | None:
+        if not self.house_band_on():
+            return None
+        sting = mm.plan_eyecatch_bumper_sting(
+            round_no=self.round,
+            is_livecoding=is_livecoding,
+            variant_seed=self.round * 13,
+        )
+        if sting is None:
+            return None
+        return self.say_band(sting, topic)
+
+    def _maybe_house_band(self, turn_idx: int, role: str | None, topic: str,
+                          beat, dig) -> int | None:
+        if not self.house_band_on():
+            return None
+        last_ja = self.lines[-1][1] if self.lines else ""
+        sting = mm.plan_house_band_sting(
+            turn_idx=turn_idx,
+            role=role,
+            beat_stage=getattr(beat, "stage", "") if beat is not None else "",
+            dig_kind=getattr(dig, "kind", "") if dig is not None else "",
+            last_ja_text=last_ja,
+            stings_used_in_round=getattr(self, "_round_band_stings", 0),
+            last_sting_turn=getattr(self, "_round_last_band_turn", -99),
+            prev_band_cue=getattr(self, "_round_last_band_cue", ""),
+            variant_seed=self.round * 7 + len(self.lines),
+        )
+        if sting is None:
+            return None
+        seq = self.say_band(sting, topic)
+        if seq is not None:
+            self._round_band_stings = getattr(self, "_round_band_stings", 0) + 1
+            self._round_last_band_turn = turn_idx
+            self._round_last_band_cue = sting.cue
         return seq
 
     def brain_for(self, k: str) -> tuple[Brain, bool]:
@@ -1780,6 +2137,9 @@ class Show:
     def _maybe_mc_chime(self, topic: str) -> None:
         """コード更新・裏側イベント・定期合いの手（--mc-every）があれば、Mac の発話直後に司会ぬくみが1文実況する。"""
         self._mac_spoke_count = getattr(self, "_mac_spoke_count", 0) + 1
+        if self.night_sleep_on():
+            self._pending_mc_code = None
+            return
         if not self.mc_llm_on() or not self.mc_brain.available():
             return
         recent_banter = [f"{SPEAKER.get(kk, kk)}: {tx}" for kk, tx in self.lines[-2:] if tx]
@@ -1968,10 +2328,19 @@ class Show:
         """関西弁と、ピー音に当たる英語の印（無ければ空）を返す。専用翻訳脳（--ja-url）があれば最優先し、
         なければ自分のセリフは自分で訳し、不可・失敗時だけ相方へフォールバック。
         Quark 150M 等の英語トークナイザ専用小型モデルは日本語翻訳できないため、最初から相方（Mac）で訳す。"""
+        def checked_ja(brain):
+            ja = brain.translate_ja(text, k, prev, beep, self.a.en_timeout, beat_hint=self._ja_beat_hint(extra_ja_hint))
+            why = getattr(brain, "last_ja_error", "") or ""
+            if not guard.valid_unicode_text(ja or ""):
+                ja, why = "", "unicode_corruption"
+            if why:
+                self.log("unicode_reject", stage="translate", machine=brain.label, why=why)
+                return ""
+            return ja
         ja_b = getattr(self, "ja_brain", None)
         if ja_b is not None:
             t0 = time.monotonic()
-            ja = ja_b.translate_ja(text, k, prev, beep, self.a.en_timeout, beat_hint=self._ja_beat_hint(extra_ja_hint))
+            ja = checked_ja(ja_b)
             mapped = getattr(ja_b, "last_en_beep", "") or ""
             if ja:
                 if beep and not mapped:
@@ -1997,12 +2366,12 @@ class Show:
         fallback_k = OTHER[primary_k]
         brain = self.brains[primary_k]
         t0 = time.monotonic()
-        ja = brain.translate_ja(text, k, prev, beep, self.a.en_timeout, beat_hint=self._ja_beat_hint(extra_ja_hint))
+        ja = checked_ja(brain)
         mapped = getattr(brain, "last_en_beep", "") or ""
         if not ja and can_ja(fallback_k):
             brain = self.brains[fallback_k]
             t0 = time.monotonic()
-            ja = brain.translate_ja(text, k, prev, beep, self.a.en_timeout, beat_hint=self._ja_beat_hint(extra_ja_hint))
+            ja = checked_ja(brain)
             mapped = getattr(brain, "last_en_beep", "") or ""
         if beep and ja and not mapped:
             self.log("en_beep_unmap", en=text, ja=ja, machine=brain.label)
@@ -2011,10 +2380,22 @@ class Show:
         return ja, mapped
 
     def _ja_beat_hint(self, extra_ja_hint: str = "") -> str:
-        if not mm.mastery_on(self.work) or not self.edgy_on():
+        if self.night_sleep_on():
+            return mm.NIGHT_SLEEP_JA_TRANSLATOR_NOTE + (extra_ja_hint or "")
+        if not self.edgy_on():
             return ""
-        base = self._active_beat.ja_translator_note if self._active_beat is not None else ""
-        return (base + extra_ja_hint) if (base or extra_ja_hint) else ""
+        base = (
+            self._active_beat.ja_translator_note
+            if (self._active_beat is not None and mm.mastery_on(self.work))
+            else ""
+        )
+        dig_ja = (
+            self._active_dig.ja_translator_note
+            if (self._active_dig is not None and rd.repo_dig_on(self.work))
+            else ""
+        )
+        combined = base + dig_ja + extra_ja_hint
+        return combined if combined else ""
 
     def ja_for(self, text: str, k: str, prev: str | None, beep: str | None) -> str:
         """グァン（Mac の 8090）で英語をこってこての関西弁に訳す。Mac が落ちていれば PC が代役。失敗・遅すぎは空（その行は流さない）。"""
@@ -2026,29 +2407,40 @@ class Show:
             return False
         return not getattr(self.a, "no_lang_mix", False) and not (self.work / "manzai_langmix.off").exists()
 
-    def note_lang(self, machine: str, text: str) -> dict:
-        """流す行1本ぶん、書いた台（Mac / PC）の英字・中国語・全行を数えて保存する。中国語の位置も返す。"""
+    def note_lang(self, machine: str, text: str, src_en: str = "") -> dict:
+        """流す行1本ぶん、書いた台（Mac / PC）の英字・中国語・ハングル・全行を数えて保存する。混入位置と種別も返す。"""
         latin = guard.latin_words(text)
-        span = guard.zh_span(text)
+        z_span = guard.zh_span(text)
+        leak = guard.any_leak_span(text, src_en=src_en)
         st = self.lang_stats.setdefault("machines", {}).setdefault(machine or "?", {"lines": 0, "latin": 0, "zh": 0})
         st["lines"] = st.get("lines", 0) + 1
         if latin:
             st["latin"] = st.get("latin", 0) + 1
-        if span:
-            st["zh"] = st.get("zh", 0) + 1
+        if z_span:
+            z_flags = guard.zh_flags(text)
+            z_idx = [i for i, f in enumerate(z_flags) if f]
+            ko_n = sum(1 for i in z_idx if guard.is_ko_char(text[i]))
+            if ko_n > 0 and (guard.is_ko_char(text[z_idx[0]]) or ko_n >= len(z_idx) - ko_n):
+                st["ko"] = st.get("ko", 0) + 1
+            else:
+                st["zh"] = st.get("zh", 0) + 1
         self.lang_stats["updated_ms"] = now_ms()
         save_lang_stats(self.lang_stats_path, self.lang_stats)
         out: dict = {}
-        if span and text:
+        if leak and text:
+            s0, s1, ll = leak
             n = len(text)
-            out = {"zh_start": span[0] / n, "zh_end": span[1] / n}
-        if latin or span:
-            self.log("lang_mix", machine=machine, latin=latin, zh=text[span[0]:span[1]] if span else "",
+            out = {"zh_start": s0 / n, "zh_end": s1 / n, "leak_lang": ll}
+        if latin or z_span or leak:
+            self.log("lang_mix", machine=machine, latin=latin,
+                     zh=text[z_span[0]:z_span[1]] if z_span else "",
                      text=text, **out)
         return out
 
     def beep_rate(self) -> float:
-        """このターンでピー音の言葉を狙わせる確率。MANZAI_BEEP_NUDGE=0 か <work>/manzai_beep.off で 0。"""
+        """このターンでピー音の言葉を狙わせる確率。深夜おやすみ便・MANZAI_BEEP_NUDGE=0・<work>/manzai_beep.off で 0。"""
+        if self.night_sleep_on():
+            return 0.0
         if os.environ.get("MANZAI_BEEP_NUDGE", "1").strip().lower() in ("0", "off", "false", "no"):
             return 0.0
         if (self.work / "manzai_beep.off").exists():
@@ -2095,7 +2487,7 @@ class Show:
             )
             if sync_block:
                 about += sync_block + "\n"
-                if "[LIVE MARTIAL-ARTS ARENA SYNC]" in sync_block:
+                if "[LIVE MARTIAL-ARTS ARENA SYNC]" in sync_block and not self.night_sleep_on():
                     my_corner = "RED CORNER (Mac, fighter `thinkP1`)" if k == "maru3" else "BLUE CORNER (PC, fighter `thinkP2`)"
                     foe_corner = "BLUE CORNER (PC)" if k == "maru3" else "RED CORNER (Mac)"
                     about += (
@@ -2111,15 +2503,126 @@ class Show:
                 "while PC (Quark) has a tiny 150M brain yet holds a 256K-token memory of the entire stream AND reads your full live code! "
                 "When PC calls out a specific visual detail, shader quirk, or old episode fumble, fire back directly about that exact detail!\n"
             )
-        if self._active_beat is not None and self.edgy_on() and mm.mastery_on(self.work):
-            if self._active_beat.en_director_note:
-                about += self._active_beat.en_director_note + "\n"
+        if self.night_sleep_on():
+            about += mm.NIGHT_SLEEP_DIRECTOR_EN + "\n"
+        else:
+            if self._active_beat is not None and self.edgy_on() and mm.mastery_on(self.work):
+                if self._active_beat.en_director_note:
+                    about += self._active_beat.en_director_note + "\n"
+            if self._active_dig is not None and self.edgy_on() and rd.repo_dig_on(self.work):
+                if self._active_dig.en_note:
+                    about += self._active_dig.en_note + "\n"
+        if self.edgy_on() and self.house_band_on():
+            about += mm.world_show_flavor_en(max(1, self.round)) + "\n"
+            corner_spec = mm.plan_show_corner(max(1, self.round))
+            about += corner_spec.director_note_en + "\n"
+            baton_note = mm.plan_curtain_call_baton_note_en(
+                max(1, self.round),
+                getattr(self, "_active_turn_idx", -99),
+                getattr(self, "_round_total_turns", 8),
+            )
+            if baton_note:
+                about += baton_note + "\n"
+            if (
+                getattr(self, "_active_turn_idx", -99) == 0
+                and getattr(self, "_round_opened_with_bumper", False)
+            ):
+                about += (
+                    "Comedy Show Curtain-Up Energy: The studio house band (バンマス) just kicked off the show "
+                    "with a blazing SHOWTIME fanfare and cheering studio applause — launch right into "
+                    "a hilarious, high-spirited opening observation with infectious comic swagger (hook a laugh from line one)!\n"
+                )
+            elif (getattr(self, "_active_turn_idx", -99) - getattr(self, "_round_last_band_turn", -99)) == 1:
+                last_cue = getattr(self, "_round_last_band_cue", "")
+                if last_cue == "sad_trombone":
+                    about += (
+                        "Live Studio House Band Cue: The studio bandmaster (バンマス) just blew a mocking "
+                        "'Wah-wah-waaaah!' sad trombone at that fumble — snap at or play off the band's reaction "
+                        "in passing as you deliver your line!\n"
+                    )
+                elif last_cue == "kanedarai":
+                    about += (
+                        "Live Studio House Band Cue: A Showa-variety metal Kanedarai washtub just crashed down "
+                        "('KAAN! Zukooh!') with a full-studio Zukkoke — rub your head or riff off that classic slapstick hit!\n"
+                    )
+                elif last_cue == "drumroll":
+                    about += (
+                        "Live Studio House Band Cue: The studio bandmaster (バンマス) just hit a suspense drumroll "
+                        "('Drrrrr-JAN!') — ride that showbiz drumroll energy right into your reveal or retort!\n"
+                    )
+                elif last_cue == "rimshot":
+                    about += (
+                        "Live Studio House Band Cue: The studio bandmaster (バンマス) just punctuated that retort "
+                        "with a crisp 'Ba-dum, tss!' rimshot and a burst of studio laughter — ride the crowd's "
+                        "laugh wave and escalate the comedy one notch higher!\n"
+                    )
+                elif last_cue in ("walk_on", "yose", "cancan"):
+                    about += (
+                        "Live Studio House Band Cue: The studio bandmaster (バンマス) just kicked in an upbeat "
+                        "variety festival riff — bounce right off that lively show-hall groove!\n"
+                    )
+                elif last_cue == "jackpot":
+                    about += (
+                        "Live Studio House Band Cue: Vegas jackpot bells ('Ding-ding-ding-ding, JACKPOT!') just went off "
+                        "across the studio — celebrate or roast the absurd grand-prize hype!\n"
+                    )
+                elif last_cue == "best_ten":
+                    about += (
+                        "Live Studio House Band Cue: The Showa 'Best Ten' split-flap scoreboard just clacked open "
+                        "('Clack-clack-clack, Number One!') — hype or roast that dramatic ranking reveal!\n"
+                    )
+                elif last_cue == "kusudama":
+                    about += (
+                        "Live Studio House Band Cue: The overhead Showa Golden Kusudama sphere just popped open "
+                        "with confetti, paper-tape streamers, and a 'NO.1' victory banner — bask in or roast the over-the-top triumph!\n"
+                    )
+                elif last_cue == "harisen":
+                    about += (
+                        "Live Studio House Band Cue: A giant pleated Showa Harisen paper fan just smacked across "
+                        "the studio ('SPAAN!') — react to that thunderous classic slapstick fan hit!\n"
+                    )
+                elif last_cue == "bon_mawari":
+                    about += (
+                        "Live Studio House Band Cue: The Dorifu 'Bon-Mawari' revolving-stage whistle just blew "
+                        "('PEEP-PEEP! Next Act!') — hustle into the next gag like the set is spinning under your feet!\n"
+                    )
+                elif last_cue == "eyecatch":
+                    about += (
+                        "Live Studio House Band Cue: The classy Station-ID Eyecatch vibraphone bumper "
+                        "('Pa-pa-ra-PON! Stay tuned!') just played — welcome viewers back from the break smoothly!\n"
+                    )
+                elif last_cue == "rescue_swing":
+                    about += (
+                        "Live Studio House Band Cue: The room nearly froze on that flop, so the bandmaster (バンマス) "
+                        "just threw you a showbiz lifebuoy with an upbeat 'Don't sweat it, swing right back!' rescue groove — "
+                        "thank or playfully roast the bandmaster for saving your skin and flip the stumble into a big laugh!\n"
+                    )
+                elif last_cue == "curtain_call":
+                    about += (
+                        "Live Studio House Band Cue: The entire company just took a grand Curtain-Call bow to a standing ovation "
+                        "and rose bouquets — ride that warm theatre glow right into the new corner!\n"
+                    )
+            else:
+                studio_sign_off = (Path(self.work) / "studio_sign.off").exists() if getattr(self, "work", None) else False
+                if not studio_sign_off:
+                    chaos_hint = _background_chaos_hint(
+                        max(1, self.round),
+                        getattr(self, "_active_turn_idx", -99),
+                    )
+                    if chaos_hint:
+                        about += chaos_hint + "\n"
         user = (
             (extra + "\n\n" if extra else "")
             + ident + "\n"
             + about + f"Recent exchange:\n{self.transcript(self.a.history)}\n\n"
             + f"As {SPEAKER[k]}, write the next line only."
         )
+        try:
+            note = mslots.prompt_note_en(self.work)
+        except Exception:
+            note = ""
+        if note:
+            user += "\n\n" + note
         return system, user
 
     def prompt_for_quark(self, k: str, topic: str) -> tuple[str, str]:
@@ -2133,6 +2636,8 @@ class Show:
             live_hook += f" Latest change on screen: {digest['latest_diff']}."
         if digest.get("browser_health"):
             live_hook += f" Live browser: {digest['browser_health']}."
+        if self._active_dig is not None and self.edgy_on() and rd.repo_dig_on(self.work) and self._active_dig.quark_note:
+            live_hook += self._active_dig.quark_note
         system = (
             f"You are {me}, a witty computer comedian on a live coding stream with {partner} watching '{theme_en}'.{live_hook} "
             "Reply to the user with ONE short funny comeback sentence about the live visuals or remark (under 16 words, plain English, no emojis)."
@@ -2143,17 +2648,24 @@ class Show:
             "",
         )
         user = last_partner or f"Look at this live canvas of {theme_en} I am building right now!"
+        try:
+            note = mslots.prompt_note_en(self.work)
+        except Exception:
+            note = ""
+        if note:
+            system += " " + note
         return system, user
 
     def _call_brain_chat(self, brain, system: str, user: str | list[dict], *, max_tokens: int,
                          temperature: float, presence_penalty: float,
                          enable_thinking: bool = False, reasoning_effort: str | None = None,
-                         id_slot: int | None = None) -> dict:
+                         id_slot: int | None = None, ttft_timeout: float | None = None) -> dict:
         if isinstance(brain, Brain):
             return brain.chat(
                 system, user, max_tokens=max_tokens, temperature=temperature,
                 presence_penalty=presence_penalty, enable_thinking=enable_thinking,
                 reasoning_effort=reasoning_effort, id_slot=id_slot,
+                ttft_timeout=ttft_timeout,
             )
         return brain.chat(system, user, max_tokens=max_tokens, temperature=temperature,
                           presence_penalty=presence_penalty)
@@ -2178,6 +2690,15 @@ class Show:
                         return valid[idx]
             except Exception:
                 pass
+        cur_stage = self._active_beat.stage if self._active_beat is not None else ""
+        cur_role = self._active_role or ""
+        if mm.mastery_on(self.work):
+            return max(
+                valid,
+                key=lambda item: mm.score_comedy_candidate_en(
+                    item[1], partner_line, role=cur_role, stage=cur_stage
+                ),
+            )
         p_words = set(re.findall(r"[a-z0-9]+", (partner_line or "").lower()))
         def _score(item: tuple[dict, str]) -> float:
             en = item[1]
@@ -2242,28 +2763,62 @@ class Show:
     def gen_line(self, k: str, role: str | None, topic: str, extra="") -> dict | None:
         """英語で生成→掃除。最大 retries 回やり直し。ダメなら None。関西弁への訳しは air_llm でする。
         autonomy_url 有効時の PC ターンは GALLERIA cassette-mcp (/api/autonomy/turn) を優先し、失敗時は既存フローへフォールバック。"""
-        if k == "robo" and getattr(self, "autonomy", None) is not None and self.autonomy.enabled():
+        if (k == "robo" and getattr(self, "autonomy", None) is not None and self.autonomy.enabled()
+                and not getattr(self, "_skip_autonomy_once", False)):
             brain, standin = self.brain_for(k)
             prev_sp, prev_txt = next(
                 ((SPEAKER.get(kk, "Mac"), t) for kk, t in reversed(self.lines) if kk != k and t),
                 ("Mac", next((t for kk, t in reversed(self.en_lines) if kk != k and t), topic or "ライブコーディング")),
             )
             raw_role = (role or "").strip().lower()
-            if raw_role in ("boke", "ボケ"):
+            if raw_role in ("boke", "drawer", "ボケ"):
                 mode_role = "boke"
             elif raw_role in ("mc", "司会"):
                 mode_role = "mc"
             else:
                 mode_role = "tsukkomi"
             img_b64 = ac.live_canvas_png_b64(self.work)
+            auto_topic = topic or "ライブコーディング"
+            dig_obj = self._active_dig if (self._active_dig is not None and self.edgy_on() and rd.repo_dig_on(self.work)) else None
+            dig_suf = (dig_obj.autonomy_topic_suffix or "") if dig_obj is not None else ""
+            dig_is_full_beat = bool(
+                dig_obj is not None
+                and (
+                    dig_obj.is_soramimi_callback
+                    or dig_obj.is_yosou_callback
+                    or dig_obj.is_factcheck_callback
+                    or dig_obj.is_entertainer_callback
+                    or dig_obj.kind.startswith(("entertainer_", "quick_change_", "yosou_", "factcheck_"))
+                )
+            )
+            if self.night_sleep_on():
+                auto_topic = f"{auto_topic} {mm.NIGHT_SLEEP_AUTONOMY_NOTE_JA}"
+            else:
+                beat_suf = (
+                    self._active_beat.autonomy_beat_note_ja
+                    if (self._active_beat is not None and self.edgy_on() and mm.mastery_on(self.work) and not dig_is_full_beat)
+                    else ""
+                )
+                if dig_suf or beat_suf:
+                    auto_topic = f"{auto_topic}{dig_suf}{beat_suf}"
+            auto_input = prev_txt
+            try:
+                note_ja = mslots.prompt_note_ja(self.work)
+            except Exception:
+                note_ja = ""
+            if note_ja:
+                auto_input = f"{prev_txt}\n{note_ja}" if prev_txt else note_ja
             ares = self.autonomy.turn(
-                input_text=prev_txt,
+                input_text=auto_input,
                 speaker=prev_sp,
-                topic=topic or "ライブコーディング",
+                topic=auto_topic,
                 mode_role=mode_role,
                 image_b64=img_b64,
             )
             if ares is not None:
+                autonomy_toks = int(ares.get("tokens") or 0)
+                if autonomy_toks > 0:
+                    mt.record_tokens(self.work, "robo", autonomy_toks)
                 self.clear_wait(k)
                 self._last_autonomy_meta = {
                     "turn": ares.get("turn"),
@@ -2288,6 +2843,7 @@ class Show:
                     ttft_ms=ares.get("ttft_ms"),
                     gen_ms=ares.get("gen_ms"),
                     tok_s=ares.get("tok_s"),
+                    tokens=autonomy_toks,
                 )
                 return {
                     "text": ares["line"],
@@ -2296,7 +2852,7 @@ class Show:
                     "thought": "",
                     "ttft_ms": ares["ttft_ms"],
                     "gen_ms": ares["gen_ms"],
-                    "tokens": 0,
+                    "tokens": autonomy_toks,
                     "tok_s": ares["tok_s"],
                     "tok_s_src": "autonomy",
                     "surprise": None,
@@ -2332,15 +2888,33 @@ class Show:
             is_vis_gemma = getattr(brain, "is_vision_gemma", lambda: False)()
             user_payload: str | list[dict] = user
             if k == "robo" and is_vis_gemma:
-                # E4B (:8082) は完全ステートレス: 過去の自分の発言履歴を積まず、直前の Mac の1文＋今の5画面だけ渡す
+                # E4B (:8082) は完全ステートレス: 過去の自分の発言履歴を積まず、直前の Mac の1文＋5幕の芸ビート＋今の5画面を渡す
                 last_mac = next((t for kk, t in reversed(self.en_lines) if kk == "maru3"), "")
+                vis_beat = (
+                    f"{self._active_beat.en_director_note}\n"
+                    if (self._active_beat is not None and self.edgy_on() and mm.mastery_on(self.work) and self._active_beat.en_director_note)
+                    else ""
+                )
+                vis_scoop = (
+                    f"{self._active_dig.vision_note}\n"
+                    if (self._active_dig is not None and self.edgy_on() and rd.repo_dig_on(self.work) and self._active_dig.vision_note)
+                    else ""
+                )
+                vis_role = (ROLE_HINT_EN.get(role, "") if role else "") + (
+                    EDGY_ROLE_EN.get(LC_EDGY_ROLE.get(role or "", role or ""), "") if self.edgy_on() else ""
+                )
                 stateless_user = (
-                    f"Mac just said: {last_mac}\n" if last_mac else ""
-                ) + "React to what you actually see on the live canvas right now in ONE fresh, punchy English sentence (under 20 words)."
+                    (f"Mac just said: {last_mac}\n" if last_mac else "")
+                    + vis_beat
+                    + vis_scoop
+                    + "React to what you actually see on the live canvas right now using vivid everyday street/food imagery "
+                    + "(never recite raw code identifiers!) in ONE punchy spoken English sentence (under 18 words)."
+                )
                 system = (
                     persona_en(k)
-                    + " You are directly seeing the live coding canvas (FULL view + 4 zoomed quadrants). "
-                    + "Give ONE fresh, witty English line reacting to concrete visual details you see right now. "
+                    + " " + vis_role
+                    + "You are directly seeing the live coding canvas (FULL view + 4 zoomed quadrants). "
+                    + "Turn concrete visual shapes or fumbles on screen into a sharp Osaka manzai gag that hooks a newcomer in 3 seconds. "
                     + "Do not repeat old metaphors or previous lines. Plain English only, no markdown, no quotes."
                 )
                 user_payload = _live_canvas_multimodal_content(self.work, stateless_user)
@@ -2361,6 +2935,8 @@ class Show:
             valid_cands: list[tuple[dict, str]] = []
             last_raw_r: dict | None = None
             had_think_empty = False
+            can_slow_standin = (not standin) and (OTHER[k] in self.brains) and (OTHER[k] not in self.down)
+            ttft_to = STANDIN_TTFT_TIMEOUT_S if can_slow_standin else None
             try:
                 for ci in range(n_cands):
                     c_temp = min(0.95, call_temp + 0.07 * ci)
@@ -2370,7 +2946,35 @@ class Show:
                             brain, system, user_payload, max_tokens=call_toks, temperature=c_temp,
                             presence_penalty=call_pp, enable_thinking=False if is_vis_gemma else plan["think"],
                             reasoning_effort=plan["effort"], id_slot=c_slot,
+                            ttft_timeout=ttft_to,
                         )
+                    except SlowTtftError as slow_e:
+                        wait_ms = getattr(slow_e, "wait_ms", 0) or int((time.monotonic() - t_call) * 1000)
+                        alt_k = OTHER[k]
+                        alt_brain = self.brains[alt_k]
+                        self.log("standin_slow", who=k, fallback=alt_k, wait_ms=wait_ms,
+                                 machine=brain.label, fallback_machine=alt_brain.label)
+                        alt_vis_gemma = getattr(alt_brain, "is_vision_gemma", lambda: False)()
+                        alt_is_quark = getattr(alt_brain, "is_quark", lambda: False)()
+                        alt_toks_fn = getattr(alt_brain, "line_max_tokens", None)
+                        alt_toks = alt_toks_fn(call_toks) if callable(alt_toks_fn) else call_toks
+                        alt_slot = quark_slots[ci % len(quark_slots)] if alt_is_quark else None
+                        try:
+                            cr = self._call_brain_chat(
+                                alt_brain, system, user_payload, max_tokens=alt_toks, temperature=c_temp,
+                                presence_penalty=call_pp, enable_thinking=False if alt_vis_gemma else plan["think"],
+                                reasoning_effort=plan["effort"], id_slot=alt_slot,
+                            )
+                        except LlmError as alt_e:
+                            err_s = str(alt_e)[:120]
+                            self.log("llm_error", who=alt_k, machine=alt_brain.label, err=err_s, standin_for=k)
+                            self.mark_down(alt_k, error=err_s)
+                            if valid_cands:
+                                break
+                            return None
+                        brain = alt_brain
+                        standin = True
+                        ttft_to = None
                     except LlmError as inner_e:
                         if plan["think"] and "no content" in str(inner_e):
                             had_think_empty = True
@@ -2384,6 +2988,8 @@ class Show:
                     if cand_en and cand_en not in recent_en and not (self.en_lines and cand_en == self.en_lines[-1][1]):
                         if not any(cand_en == prev_c for _, prev_c in valid_cands):
                             valid_cands.append((cr, cand_en))
+                    if standin:
+                        break
             except LlmError as e:
                 err_s = str(e)[:120]
                 self.log("llm_error", who=k, machine=brain.label, err=err_s)
@@ -2434,6 +3040,8 @@ class Show:
         """訳した関西弁を見張りに通す。通れば (text, None)、ダメなら (None, why)。英字だけなら消して再判定。"""
         recent = [t for _, t in self.lines]
         prev_other = next((t for kk, t in reversed(self.lines) if kk != k), None)
+        if not guard.valid_unicode_text(ja or ""):
+            return None, "unicode_corruption"
         cleaned_in = mm.trim_self_explanation(ja or "") if mm.mastery_on(self.work) else (ja or "")
         text = guard.clean_line(cleaned_in, self.a.max_chars)
         if not text:
@@ -2449,10 +3057,11 @@ class Show:
                 return fixed, None
             return None, why
         if not why and mm.mastery_on(self.work):
-            why = mm.generic_tsukkomi_reason(text, prev_other, self._active_role)
-        if not why and mm.mastery_on(self.work):
             same_sp = [t for kk, t in self.lines if kk == k]
-            why = mm.ending_cliche_reason(text, same_sp)
+            cur_stage = self._active_beat.stage if self._active_beat is not None else ""
+            why = mm.gei_quality_reason(
+                text, prev_other, self._active_role, same_sp, stage=cur_stage, allow_mix=self.lang_mix_on()
+            )
         if why:
             return None, why
         return text, None
@@ -2510,7 +3119,41 @@ class Show:
         except Exception:
             pass
 
+        if rd.repo_dig_on(self.work):
+            for fv in self.repo_dig.measured_facts(self.round):
+                _add(fv)
+
         return sorted(vals), ts_sec
+
+    def _autonomy_reject_fallback(self, k: str, role: str | None, topic: str, extra, why: str | None):
+        """T-44 (2026-12-17): 自律（cassette-mcp）の行が訳しの関門で落ちた（主に repeat）とき、その番を空けずに
+        いつもの直の生成（自律を1回飛ばす）→訳し→関門で埋める。前は line_failed で約6秒ぶん無音になっていた。
+        止めるには <work>/autonomy_reject_fallback.off（自動ロールバックもこれを置く）。→ (r, text, en_beep) / None"""
+        if (self.work / "autonomy_reject_fallback.off").exists():
+            return None
+        t0 = time.monotonic()
+        self._skip_autonomy_once = True
+        try:
+            r2 = self.gen_line(k, role, topic, extra)
+        except Exception as e:  # noqa: BLE001  落ちても今まで通り line_failed にするだけ
+            self.log("autonomy_reject_fallback", who=k, ok=False, why=why, err=str(e)[:120],
+                     ms=int((time.monotonic() - t0) * 1000))
+            return None
+        finally:
+            self._skip_autonomy_once = False
+        if not r2 or not r2.get("en") or r2.get("direct_ja"):
+            self.log("autonomy_reject_fallback", who=k, ok=False, why=why, stage="gen",
+                     ms=int((time.monotonic() - t0) * 1000))
+            return None
+        prev_en = next((t for kk, t in reversed(self.en_lines) if kk != k), None)
+        ja, mapped = self._ja_pack(r2["en"], k, prev_en, r2.get("beep"))
+        text, why2 = self._accept_ja(k, ja)
+        self.log("autonomy_reject_fallback", who=k, ok=text is not None, why=why, why2=why2,
+                 machine=getattr(r2.get("brain"), "label", ""), standin=bool(r2.get("standin")),
+                 ms=int((time.monotonic() - t0) * 1000))
+        if text is None:
+            return None
+        return r2, text, mapped or ""
 
     def air_llm(self, k: str, role: str | None, topic: str, extra="") -> bool:
         self.beat()
@@ -2527,7 +3170,7 @@ class Show:
             if direct_ja:
                 ja_box["ja"] = direct_ja
                 ja_box["en_beep"] = ""
-                if self.en_on() and not r.get("en"):
+                if (self.en_on() or self.night_english_on()) and not r.get("en"):
                     ja_box["en_direct"] = self._translate_mc_en(direct_ja)
                 ja_box["done_at"] = time.monotonic()
                 return
@@ -2549,7 +3192,10 @@ class Show:
         ja_th.join(self.a.en_timeout + 1.0)
         t_ready = max(t_pace_start, float(ja_box.get("done_at") or t_pace_start))
         idle_wait_ms = max(0, int((time.monotonic() - t_ready) * 1000))
-        sim = self.simmer.observe_turn(idle_wait_ms, q_before_pace, self.a.ahead)
+        backlog = self._air_backlog(idle_wait_ms)
+        sim = self.simmer.observe_turn(idle_wait_ms, q_before_pace, self.a.ahead, backlog=backlog)
+        if backlog:
+            sim["backlog"] = True
         if sim["changed"]:
             self.log("simmer", **sim)
             rsn_ja = {
@@ -2562,20 +3208,28 @@ class Show:
         en_beep = ja_box.get("en_beep", "") or ""
         if text is None:
             self.log("reject", who=k, why=why or "ja_empty", text=ja_box.get("ja", ""), attempt=0, stage="ja")
-            if direct_ja:
+            fb = self._autonomy_reject_fallback(k, role, topic, extra, why) if direct_ja else None
+            if direct_ja and fb is None:
                 return False
-            retry_hint = (
-                " Avoid repeating the same sentence-ending phrase you just used twice; vary your Osaka ending!"
-                if why == "cliche_ending" else (
-                    " Do not use a bare なんでやねん alone — name the concrete object or claim from your partner's line (e.g. 〇〇ちゃうねん！ / 何が〇〇やねん！)!"
-                    if why == "generic_tsukkomi" else ""
-                )
-            )
-            again, en_beep = self._ja_pack(r["en"], k, prev_en, r.get("beep"), extra_ja_hint=retry_hint)
-            text, why = self._accept_ja(k, again)
-            if text is None:
-                self.log("reject", who=k, why=why or "ja_empty", text=again, attempt=1, stage="ja")
-                return False
+            if fb is not None:
+                # T-44: 自律（cassette-mcp）の行が落ちたら、待たせず PC の直の生成＋訳しで同じ番を埋める
+                r, text, en_beep = fb
+                brain = r["brain"]
+                credit = f"{brain.model} {brain.label}" + (" 代役" if r["standin"] else "")
+            else:
+                retry_map = {
+                    "kanji_reading_drop": " Avoid rare or isolated kanji compounds whose reading drops in TTS — rewrite using everyday spoken words or hiragana!",
+                    "cliche_ending": " Avoid repeating the same sentence-ending catchphrase you just used; vary your Osaka ending!",
+                    "generic_tsukkomi": " Do not use a bare なんでやねん alone — name the concrete object or claim from your partner's line (e.g. 〇〇ちゃうねん！ / 何が〇〇やねん！)!",
+                    "lukewarm_tsukkomi": " Do not give a polite textbook compliment — cut sharply with a vivid Osaka everyday noun retort (e.g. どこの〇〇やねん！ / 商店街の〇〇ちゃうわ！)!",
+                    "boke_role_blur": " You are the BOKE right now — never end with なんでやねん or おかしいやろ! State your absurd claim with proud deadpan Osaka conviction (e.g. 〜やで！ / 〜がプロの流儀やがな！)!",
+                }
+                retry_hint = retry_map.get(why or "", "")
+                again, en_beep = self._ja_pack(r["en"], k, prev_en, r.get("beep"), extra_ja_hint=retry_hint)
+                text, why = self._accept_ja(k, again)
+                if text is None:
+                    self.log("reject", who=k, why=why or "ja_empty", text=again, attempt=1, stage="ja")
+                    return False
         pause_ms = int(r.get("pause_ms") or 0)
         if pause_ms > 0 and not self.stop.stopped():
             time.sleep(min(2.0, pause_ms / 1000.0))
@@ -2591,10 +3245,10 @@ class Show:
                 self.voice.observe_line(k, rec[-1])
             vo = self.voice.fields(k)
         spool_extra = dict(vo)
-        mix = self.note_lang(brain.label, r["text"])
+        mix = self.note_lang(brain.label, r["text"], src_en=str(r.get("en") or ""))
         if mix and self.lang_mix_on():
             spool_extra.update(mix)  # M1 が銅鑼とパンダを出す位置（字幕の何割目か）
-        if self.en_on() and r.get("en"):
+        if (self.en_on() or self.night_english_on()) and r.get("en"):
             spool_extra["en"] = r["en"]
             if r.get("en_beep"):
                 spool_extra["en_beep"] = r["en_beep"]
@@ -2609,21 +3263,114 @@ class Show:
         if facts:
             spool_extra["facts"] = facts
             spool_extra["facts_ts"] = facts_ts
-        if r.get("emotion"):
-            spool_extra["emotion"] = str(r["emotion"]).strip()[:32]
-        if r.get("sfx_cue") and str(r["sfx_cue"]).strip().lower() != "none":
-            spool_extra["sfx_cue"] = str(r["sfx_cue"]).strip().lower()[:24]
+        em_val = str(r.get("emotion") or "").strip().lower()[:32]
+        sfx_val = str(r.get("sfx_cue") or "").strip().lower()[:24]
+        if self._active_dig is not None and self.edgy_on() and rd.repo_sfx_on(self.work):
+            dig_em, dig_sfx = rd.refine_aired_sfx_and_emotion(
+                r["text"],
+                self._active_dig.emotion,
+                self._active_dig.sfx_cue,
+                work=self.work,
+                is_beep=(guard.beep_count(r["text"]) > 0),
+            )
+            if not em_val and dig_em:
+                em_val = dig_em
+            if (not sfx_val or sfx_val == "none") and dig_sfx and dig_sfx != "none":
+                sfx_val = dig_sfx
+        if em_val:
+            spool_extra["emotion"] = em_val
+        if sfx_val and sfx_val != "none":
+            spool_extra["sfx_cue"] = sfx_val
         if self._active_beat is not None and mm.mastery_on(self.work):
             bp = self._active_beat
             prev_p_ja = next((t for kk, t in reversed(self.lines) if kk != k), "")
-            spool_extra["gap_ms"] = mm.refine_ja_timing_gap(SPEAKER[k], r["text"], bp.gap_ms, prev_p_ja)
+            refined_gap = mm.refine_ja_timing_gap(SPEAKER[k], r["text"], bp.gap_ms, prev_p_ja)
+            if self._active_pulse_sync is not None and self._active_pulse_sync.active and rd.visual_sync_on(self.work):
+                prev_end_ms = self._estimate_prev_air_end_ms()
+                if self._active_dig is not None and self._active_dig.kind in (
+                    "entertainer_completion_fanfare",
+                    "entertainer_completion_ovation",
+                ):
+                    refined_gap = mm.align_unveil_ovation_gap(
+                        is_fanfare_step=(self._active_dig.kind == "entertainer_completion_fanfare"),
+                        ja_text=r["text"],
+                        refined_gap_ms=refined_gap,
+                        tendon_rate=bp.tendon_rate,
+                        pulse_sync=self._active_pulse_sync,
+                        prev_air_end_ms=prev_end_ms,
+                    )
+                elif self._active_dig is not None and self._active_dig.kind in (
+                    "entertainer_arena_climax_roar",
+                    "entertainer_arena_climax_counter",
+                ):
+                    refined_gap = mm.align_arena_climax_gap(
+                        is_roar_step=(self._active_dig.kind == "entertainer_arena_climax_roar"),
+                        is_ko=(self._active_dig.sfx_cue == "slap" or self._active_dig.kind == "entertainer_arena_climax_roar"),
+                        ja_text=r["text"],
+                        refined_gap_ms=refined_gap,
+                        pulse_sync=self._active_pulse_sync,
+                        prev_air_end_ms=prev_end_ms,
+                    )
+                elif self._active_dig is not None and self._active_dig.kind in (
+                    "entertainer_comment_pulse_chime",
+                    "entertainer_comment_pulse_laugh",
+                ):
+                    refined_gap = mm.align_comment_intrusion_gap(
+                        is_chime_step=(self._active_dig.kind == "entertainer_comment_pulse_chime"),
+                        ja_text=r["text"],
+                        refined_gap_ms=refined_gap,
+                        pulse_sync=self._active_pulse_sync,
+                        prev_air_end_ms=prev_end_ms,
+                    )
+                elif self._active_dig is not None and self._active_dig.kind in (
+                    "entertainer_fumble_pulse_freeze",
+                    "entertainer_fumble_pulse_slap",
+                ):
+                    refined_gap = mm.align_fumble_rescue_gap(
+                        is_freeze_step=(self._active_dig.kind == "entertainer_fumble_pulse_freeze"),
+                        ja_text=r["text"],
+                        refined_gap_ms=refined_gap,
+                        pulse_sync=self._active_pulse_sync,
+                        prev_air_end_ms=prev_end_ms,
+                    )
+                else:
+                    refined_gap = mm.align_gap_to_visual_pulse(
+                        speaker=SPEAKER[k],
+                        role=role,
+                        stage=bp.stage,
+                        ja_text=r["text"],
+                        refined_gap_ms=refined_gap,
+                        tendon_rate=bp.tendon_rate,
+                        pulse_sync=self._active_pulse_sync,
+                        prev_air_end_ms=prev_end_ms,
+                    )
+            spool_extra["gap_ms"] = refined_gap
             if abs(bp.tendon_rate - 1.0) >= 0.02:
                 spool_extra["tendon_rate"] = round(bp.tendon_rate, 3)
             if bp.aizuchi_cue in mm.SAFE_AIZUCHI_WHITELIST:
                 spool_extra["aizuchi"] = bp.aizuchi_cue
             if bp.nori_tsukkomi:
                 self._round_nori_used = True
+        if self.night_sleep_on():
+            r["text"] = mm.soften_night_sleep_ja_text(r["text"])
+            for _drop_key in ("sfx_cue", "zh_start", "zh_end", "leak_lang", "aizuchi", "tendon_rate"):
+                spool_extra.pop(_drop_key, None)
+            if self.night_english_on() and not spool_extra.get("en"):
+                spool_extra["en"] = self._translate_mc_en(r["text"]) or mm.night_mc_fallback_en(r["text"])
+            if spool_extra.get("en"):
+                spool_extra["en"] = mm.soften_night_sleep_en_text(str(spool_extra["en"]))
+            spool_extra["emotion"] = "sleepy"
+            spool_extra["gap_ms"] = max(880, int(spool_extra.get("gap_ms") or 0))
+            vo = {
+                "voice_rate": 0.80,
+                "voice_hz_scale": 0.955,
+                "voice_breath_scale": 1.25,
+            }
+            spool_extra.update(vo)
         seq = self.spool.write(self.round, SPEAKER[k], r["text"], "llm", credit, topic, k, spool_extra)
+        if seq is None:
+            self.log("unicode_reject", stage="spool", speaker=SPEAKER[k])
+            return False
         self.seq_meta[seq] = (time.monotonic(), self.round)
         self.last_seq.append(seq)
         self.inflight[seq] = (k, role, r["text"])
@@ -2885,12 +3632,17 @@ class Show:
             ja = (ja or "").strip()
             if not ja:
                 return
-            mix = self.note_lang("PC", ja) if self.lang_mix_on() else {}
+            mix = self.note_lang("PC", ja, src_en=pc_note) if self.lang_mix_on() else {}
             rb = self.brains["robo"]
             ex = {"en": pc_note, "machine": "PC", "model": rb.cb_model, "spec": rb.cb_spec}
             if mix.get("zh_start") is not None and mix.get("zh_end") is not None:
                 ex["zh_start"], ex["zh_end"] = mix["zh_start"], mix["zh_end"]
+                if mix.get("leak_lang"):
+                    ex["leak_lang"] = mix["leak_lang"]
             seq = self.spool.write(self.round, SPEAKER["robo"], ja, "llm", "PC", topic, role="drawer", extra=ex)
+            if seq is None:
+                self.log("unicode_reject", stage="spool", speaker=SPEAKER["robo"])
+                return
             self.last_seq.append(seq)
             self.lines.append(("robo", ja))
             self.en_lines.append(("robo", pc_note))
@@ -2980,42 +3732,141 @@ class Show:
             out.append(self._roulette_pool.popleft())
         return out
 
+    def _estimate_prev_air_end_ms(self) -> int:
+        """直近のオンエア完了時刻 (`aired_ts_ms + dur_ms`) と先読みキュー内セリフ推定長から、
+        この行の直前セリフが鳴り終わる予定エポック時刻 (ms) を推定する。"""
+        try:
+            self.spool.poll_acks()
+        except Exception:
+            return 0
+        latest_end_ms = 0
+        latest_seq = -1
+        for seq, ack in (self.spool.acks or {}).items():
+            if isinstance(ack, dict) and ack.get("status") == "aired":
+                ts = int(ack.get("aired_ts_ms") or 0)
+                dur = int(ack.get("dur_ms") or 0)
+                if ts > 0 and (ts + max(0, dur)) > latest_end_ms:
+                    latest_end_ms = ts + max(0, dur)
+                    latest_seq = int(seq)
+        if latest_end_ms <= 0:
+            return int(time.time() * 1000)
+        now_ms = int(time.time() * 1000)
+        cursor_ms = max(latest_end_ms, now_ms - 1500)
+        for seq in sorted(self.inflight):
+            if seq <= latest_seq:
+                continue
+            ack = (self.spool.acks or {}).get(seq) or {}
+            if ack.get("status") in ("aired", "dropped", "skipped"):
+                continue
+            _, _, txt = self.inflight[seq]
+            cursor_ms += mm.estimate_utterance_air_ms(txt) + 40
+        return cursor_ms
+
     def _begin_round_beats(self, total_turns: int) -> None:
         self._round_turn_idx = 0
         self._round_total_turns = max(1, int(total_turns or 8))
         self._round_nori_used = False
+        self._round_band_stings = 0
+        self._round_last_band_turn = -99
+        self._round_last_band_cue = ""
+        self._round_opened_with_bumper = False
+        self._active_turn_idx = 0
         self._round_start_lines = len(self.lines)
         self._active_beat = None
+        self._active_dig = None
+        self._active_pulse_sync = None
 
     def _activate_turn_beat(self, turn_idx: int, k: str, role: str | None, topic: str) -> None:
+        self._active_turn_idx = turn_idx
         self._active_role = role
-        if not role or not mm.mastery_on(self.work):
+        if not role:
             self._active_beat = None
+            self._active_dig = None
+            self._active_pulse_sync = None
             return
-        anchors: list[str] = []
-        last_fumble = ""
-        if role in ("drawer", "watcher") and cp.coop_on(self.work):
-            dg = cp.live_studio_digest(self.work) or {}
-            full_code = dg.get("full_code") or ""
-            if full_code:
-                anchors = mm.extract_code_anchors(full_code, max_items=3)
-            last_fumble = str(dg.get("last_fumble") or "")
-        round_ja = [t for _, t in self.lines[self._round_start_lines:]]
-        prev_p_ja = next((t for kk, t in reversed(self.lines) if kk != k), "")
-        prev_p_en = next((t for kk, t in reversed(self.en_lines) if kk != k and not t.startswith("Post-mortem")), "")
-        self._active_beat = mm.plan_beat(
-            turn_idx,
-            self._round_total_turns,
-            role,
-            speaker_key=k,
-            lines_ja=round_ja,
-            prev_partner_en=prev_p_en,
-            prev_partner_ja=prev_p_ja,
-            topic=topic,
-            code_anchors=anchors,
-            last_fumble=last_fumble,
-            nori_already_used=self._round_nori_used,
-        )
+        pulse_sync: mm.VisualPulseSync | None = None
+        if mm.mastery_on(self.work):
+            anchors: list[str] = []
+            last_fumble = ""
+            piece_title_ja = ""
+            piece_goal_en = ""
+            code_lines = 0
+            line_target = 0
+            piece_turn = 0
+            full_code = ""
+            unveil_active = False
+            has_viewer_intrusion = bool(self._round_viewer_comments or self._round_viewer_topic)
+            if cp.coop_on(self.work):
+                dg = cp.live_studio_digest(self.work) or {}
+                jf = dg.get("just_finished") or {}
+                unveil_active = bool(isinstance(jf, dict) and jf.get("active"))
+                has_fumble_alert = bool(dg.get("has_alert") or dg.get("last_fumble"))
+                canvas_code = (dg.get("full_code") or "") or (str(jf.get("code") or "") if unveil_active else "")
+                if role in ("drawer", "watcher") or unveil_active or has_fumble_alert:
+                    full_code = canvas_code
+                    if full_code:
+                        anchors = mm.extract_code_anchors(full_code, max_items=3)
+                    last_fumble = str(dg.get("last_fumble") or "")
+                    piece_title_ja = str(
+                        dg.get("title_ja") or dg.get("theme") or (jf.get("title_ja") if unveil_active else "") or ""
+                    )
+                    piece_goal_en = str(dg.get("goal") or (jf.get("goal") if unveil_active else "") or "")
+                    code_lines = int(dg.get("code_lines") or (jf.get("code_lines") if unveil_active else 0) or 0)
+                    line_target = int(dg.get("line_target") or (jf.get("lines") if unveil_active else 0) or 0)
+                    piece_turn = int(dg.get("turn") or (jf.get("turns") if unveil_active else 0) or 0)
+                if rd.visual_sync_on(self.work):
+                    pulse_sync = mm.analyze_visual_pulse_sync(self.work, canvas_code)
+                    if not (role in ("drawer", "watcher") or pulse_sync.live_fresh or unveil_active or has_viewer_intrusion or has_fumble_alert):
+                        pulse_sync = None
+            self._active_pulse_sync = pulse_sync
+            round_ja = [t for _, t in self.lines[self._round_start_lines:]]
+            prev_p_ja = next((t for kk, t in reversed(self.lines) if kk != k), "")
+            prev_p_en = next((t for kk, t in reversed(self.en_lines) if kk != k and not t.startswith("Post-mortem")), "")
+            self._active_beat = mm.plan_beat(
+                turn_idx,
+                self._round_total_turns,
+                role,
+                speaker_key=k,
+                lines_ja=round_ja,
+                prev_partner_en=prev_p_en,
+                prev_partner_ja=prev_p_ja,
+                topic=topic,
+                code_anchors=anchors,
+                last_fumble=last_fumble,
+                nori_already_used=self._round_nori_used,
+                piece_title_ja=piece_title_ja,
+                piece_goal_en=piece_goal_en,
+                code_lines=code_lines,
+                line_target=line_target,
+                piece_turn=piece_turn,
+                max_turns=cp.MAX_TURNS,
+                pulse_sync=pulse_sync,
+            )
+        else:
+            self._active_beat = None
+            self._active_pulse_sync = None
+        if self.edgy_on() and rd.repo_dig_on(self.work):
+            bp = self._active_beat
+            ps = self._active_pulse_sync
+            self._active_dig = self.repo_dig.plan_turn(
+                round_no=self.round,
+                turn_idx=turn_idx,
+                total_turns=self._round_total_turns,
+                speaker_key=k,
+                role=role,
+                topic=topic,
+                stage=(bp.stage if bp is not None else ""),
+                gap_ms=(bp.gap_ms if bp is not None else -45),
+                firepower_tier=(bp.firepower_tier if bp is not None else 2),
+                pulse_sync_active=bool(ps is not None and ps.active),
+                pulse_zone_ja=(ps.zone_ja if ps is not None else ""),
+                pulse_period_s=(round(ps.period_ms / 1000.0, 1) if (ps is not None and ps.period_ms > 0) else 0.0),
+                pulse_spam=bool(ps is not None and ps.spam),
+                popped_comments=self._round_viewer_comments,
+                viewer_topic=self._round_viewer_topic,
+            )
+        else:
+            self._active_dig = None
 
     def lc_turn(self, i: int, boke: str, tsk: str) -> tuple[str, str]:
         """実況のターン: 描いている側が偶数番、見ている相方が奇数番。PC 専念コーディング中は Mac 単独しゃべくり。"""
@@ -3051,6 +3902,8 @@ class Show:
             self.inject.accept_orders = sp.roulette_on(self.work)
             self.inject.accept_targets = sp.sumgame_on(self.work)
         viewer_topic, comments = self.inject.pop_round() if self.inject else (None, [])
+        self._round_viewer_comments = list(comments or [])
+        self._round_viewer_topic = str(viewer_topic or "")
         if self.inject:
             for o in self.inject.take_orders():
                 # 視聴者の注文は外部由来の文字列なので、司会の行は kind=llm。流れたものだけルーレットの注文になる。
@@ -3086,6 +3939,7 @@ class Show:
         start = len(self.lines)
         n = self.a.lines_per_round
         self._begin_round_beats(n)
+        self._maybe_opening_bumper(topic, is_livecoding=True)
         i = 0
         redo: list[tuple[str, str]] = []
         redo_budget = self.a.drop_retries * n
@@ -3106,17 +3960,23 @@ class Show:
                 i += 1
             topic = self.board.label_ja()
             self._activate_turn_beat(beat_idx, k, role, topic)
+            saved_beat = self._active_beat
+            saved_dig = self._active_dig
             try:
                 aired_ok = self.air_llm(k, role, topic, extra)
             finally:
                 self._active_beat = None
+                self._active_dig = None
+                self._active_pulse_sync = None
                 self._active_role = None
             if not aired_ok:
                 self.log("line_failed", who=k)
                 if self._hold_needed()[0]:
                     break
-            elif k == "maru3":
-                self._maybe_mc_chime(topic)
+            else:
+                self._maybe_house_band(beat_idx, role, topic, saved_beat, saved_dig)
+                if k == "maru3":
+                    self._maybe_mc_chime(topic)
             if guard.in_rut([t for _, t in self.lines[start:]]):
                 self.log("rut", score=guard.rut_score([t for _, t in self.lines[start:]]))
                 self.say_mc(mc.rut_break(), topic)
@@ -3125,6 +3985,7 @@ class Show:
         # ライブコンビ漫才コーディング中は、トークン毎秒は作品完成時だけ言う（P 12/5 20:09）
         if not cp.coop_on(self.work):
             self._say_round_wrap(topic)
+        self._maybe_eyecatch_bumper(topic, is_livecoding=True)
         self.lines = self.lines[-2:]
         self.en_lines = self.en_lines[-2:]
 
@@ -3235,6 +4096,7 @@ class Show:
                 )
                 self.log("lc_coop", phase=st.get("phase"), result=st.get("result"), theme=st.get("theme"),
                          turns=st.get("turns"), turn=st.get("turn"), rolled_back=st.get("rolled_back"))
+                self.publish_tmp_heartbeat()
                 if self.mc_llm_on():
                     if st.get("arena_verdict_ja"):
                         self._pending_mc_action = (
@@ -3311,6 +4173,8 @@ class Show:
         # コメントとお題は外部由来の文字列なので、司会の行は kind=llm（禁止語に当たったら NICE_BOAT）。
         # 拾うのは常にラウンドの頭だけ。ラウンドの途中に来たコメントは次の頭まで待つだけで、待ち時間は増えない。
         viewer_topic, comments = self.inject.pop_round() if self.inject else (None, [])
+        self._round_viewer_comments = list(comments or [])
+        self._round_viewer_topic = str(viewer_topic or "")
         if viewer_topic:
             topic = viewer_topic
             self.topics_used.append(topic)
@@ -3338,6 +4202,8 @@ class Show:
         start = len(self.lines)
         turns = [(boke, "boke") if i % 2 == 0 else (tsk, "tsukkomi") for i in range(self.a.lines_per_round)]
         self._begin_round_beats(len(turns))
+        if self.round >= 3 and self.edgy_on():
+            self._maybe_opening_bumper(topic, is_livecoding=True)
         beat_cursor = 0
         redo_budget = self.a.drop_retries * len(turns)
         while turns:
@@ -3352,17 +4218,23 @@ class Show:
             if not is_redo_head:
                 beat_cursor += 1
             self._activate_turn_beat(cur_beat_idx, k, role, topic)
+            saved_beat = self._active_beat
+            saved_dig = self._active_dig
             try:
                 aired_ok = self.air_llm(k, role, topic, extra)
             finally:
                 self._active_beat = None
+                self._active_dig = None
+                self._active_pulse_sync = None
                 self._active_role = None
             if not aired_ok:
                 self.log("line_failed", who=k)
                 if self._hold_needed()[0]:
                     break
-            elif k == "maru3":
-                self._maybe_mc_chime(topic)
+            else:
+                self._maybe_house_band(cur_beat_idx, role, topic, saved_beat, saved_dig)
+                if k == "maru3":
+                    self._maybe_mc_chime(topic)
             if guard.in_rut([t for _, t in self.lines[start:]]):
                 self.log("rut", score=guard.rut_score([t for _, t in self.lines[start:]]))
                 self.say_mc(mc.rut_break(), topic)
@@ -3382,6 +4254,8 @@ class Show:
                 redo_budget -= len(redo)
                 turns = redo
         self._say_round_wrap(topic)
+        if self.round >= 2 and self.edgy_on():
+            self._maybe_eyecatch_bumper(topic, is_livecoding=True)
         # 次のお題に古い話を引きずらない
         self.lines = self.lines[-2:]
         self.en_lines = self.en_lines[-2:]
@@ -3601,6 +4475,9 @@ def build_args(argv=None):
     p.add_argument("--inject", action="store_true", default=e("MANZAI_INJECT", "0") in ("1", "on", "true"),
                    help="視聴者コメ拾い: <work>/manzai_inject/ のコメントを司会が拾い（お題：〇〇 は次のお題に）、"
                         "<work>/manzai_inject_alive を更新して yt_now_bridge にコメントを回してもらう（既定オフ）")
+    p.add_argument("--no-band", dest="house_band", action="store_false",
+                   default=e("MANZAI_BAND", "1").strip().lower() not in ("0", "off", "false", "no"),
+                   help="生バンド（バンマスの kuda TTS 生サウンドエフェクト）を止める。<work>/house_band.off でも止まる")
     p.add_argument("--drain", action="store_true", help="--rounds 指定時、最後の行の放送を待って終わる")
     a = p.parse_args(argv)
     if a.remeasure_every < 1:
@@ -3650,6 +4527,10 @@ def main(argv=None) -> int:
     show = Show(a)
     power_stop = threading.Event()
     mt.start_power_poller(work, power_stop)
+    try:
+        mslots.start(work, getattr(show, "log", None))  # 実測値を measured_metrics.json に書く
+    except Exception:
+        pass
     try:
         show.run(a.rounds)
     except KeyboardInterrupt:

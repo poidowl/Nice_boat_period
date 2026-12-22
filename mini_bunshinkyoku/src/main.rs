@@ -69,8 +69,6 @@ struct Config {
     repo_dir: PathBuf,
     work_dir: PathBuf,
     scripts_dir: PathBuf,
-    shelf_dir: PathBuf,
-    shelf_history: Option<PathBuf>,
     target: AirTarget,
     llm_url: Option<String>,
     llm_model: String,
@@ -100,8 +98,6 @@ fn parse_args() -> Result<Config, String> {
     let repo_dir = resolve_repo_dir();
     let mut work_dir = PathBuf::from("./work");
     let mut scripts_dir_override: Option<PathBuf> = None;
-    let mut shelf_dir_override: Option<PathBuf> = None;
-    let mut shelf_history: Option<PathBuf> = None;
     let mut out_mp4 = PathBuf::from("./work/air_preview.mp4");
     let mut from_obs = false;
     let mut doctor_obs = false;
@@ -129,15 +125,10 @@ fn parse_args() -> Result<Config, String> {
                     scripts_dir_override = Some(PathBuf::from(v));
                 }
             }
-            "--shelf-dir" | "--shelf" => {
-                if let Some(v) = args.next() {
-                    shelf_dir_override = Some(PathBuf::from(v));
-                }
-            }
-            "--shelf-history" => {
-                if let Some(v) = args.next() {
-                    shelf_history = Some(PathBuf::from(v));
-                }
+            // Legacy options still accepted by launch scripts. The current live
+            // path does not consume shelf scripts or track shelf history.
+            "--shelf-dir" | "--shelf" | "--shelf-history" => {
+                let _ = args.next();
             }
             "--out" => {
                 if let Some(v) = args.next() {
@@ -278,14 +269,11 @@ fn parse_args() -> Result<Config, String> {
             }
         }
     };
-    let shelf_dir = shelf_dir_override.unwrap_or_else(|| work_dir.join("shelf"));
 
     Ok(Config {
         repo_dir,
         work_dir,
         scripts_dir,
-        shelf_dir,
-        shelf_history,
         target,
         llm_url,
         llm_model,
@@ -341,8 +329,8 @@ fn print_usage() {
            --obs-config-dir <DIR>   Override OBS Studio config directory\n\
            --out <MP4>              Local preview MP4 output path (default: ./work/air_preview.mp4)\n\
            --work <DIR>             Working directory for STOP, now.txt, voices.json (default: ./work)\n\
-           --shelf-dir <DIR>        Skit shelf directory (default: <work>/shelf)\n\
-           --shelf-history <PATH>   Persistent history file to avoid repeating recent skits\n\
+           --shelf-dir <DIR>        Legacy shelf directory (accepted for compatibility)\n\
+           --shelf-history <PATH>   Legacy shelf history (accepted for compatibility)\n\
            --scripts <DIR>          Scripts directory containing render_sub_pgm.py (default: ./scripts)\n\
            --llm-url <URL>          Optional OpenAI-compatible /v1/chat/completions endpoint\n\
            --llm-model <NAME>       Model name for --llm-url (default: Qwen3-30B-A3B-Instruct-2507-4bit)\n\
@@ -414,8 +402,10 @@ struct UtteranceMeta {
     manzai_brain: String,
     /// Per-line voice override from the manzai spool (tok/s → speed / pitch); None = bank voice.
     manzai_voice: Option<mini_bunshinkyoku::manzai::VoiceOverride>,
-    /// Chinese starts at this fraction of a manzai line → gong + panda there. None = no Chinese.
+    /// Chinese/Hangul starts at this fraction of a manzai line → percussion cue + motif there. None = none.
     manzai_zh_start: Option<f64>,
+    /// Leaked language tag (`"zh"` = Panda + gong, `"ko"` = Korean tiger + kkwaenggwari).
+    manzai_leak_lang: String,
     /// Model id (with quant) for the Mac/PC subtitle credit; empty = none (司会, or unknown).
     manzai_model: String,
     /// Program-measured numeric facts from the manzai spool (`facts` / `facts_ts`).
@@ -426,6 +416,8 @@ struct UtteranceMeta {
     /// Emotion & SFX cues from GALLERIA autonomy API (`emotion` / `sfx_cue`).
     manzai_emotion: String,
     manzai_sfx_cue: String,
+    /// Optional pre-rendered 24 kHz mono 16-bit WAV path under `<work>/live_onair/`.
+    manzai_wav: Option<String>,
 }
 
 impl UtteranceMeta {
@@ -447,6 +439,7 @@ impl UtteranceMeta {
             manzai_brain: String::new(),
             manzai_voice: None,
             manzai_zh_start: None,
+            manzai_leak_lang: String::new(),
             manzai_model: String::new(),
             manzai_facts: Vec::new(),
             manzai_facts_ts: 0,
@@ -454,6 +447,7 @@ impl UtteranceMeta {
             manzai_aizuchi: None,
             manzai_emotion: String::new(),
             manzai_sfx_cue: String::new(),
+            manzai_wav: None,
         }
     }
 }
@@ -471,6 +465,7 @@ struct LastAiredScene {
 }
 
 struct InFlightLog {
+    ears: Option<Arc<mini_bunshinkyoku::ear_board::Board>>,
     src_tag: &'static str,
     state: AirState,
     speaker: String,
@@ -1762,6 +1757,38 @@ fn mood_from_emotion(emotion: &str) -> Option<mini_bunshinkyoku::stage::ActingMo
     }
 }
 
+/// Cushions an utterance waveform for the 22:00–06:00 JST bedside sleep broadcast:
+/// 1) warm 1-pole low-pass filter (`alpha = 0.50` @ 24 kHz, ~2.65 kHz corner) rounding off sharp sibilance,
+/// 2) calm bedside master gain (`0.38`, ~-8.4 dB),
+/// 3) smooth `tanh` soft-knee pillow ceiling (`±8200` i16, ~-12 dBFS) preventing any sudden peak startle,
+/// 4) gentle 18 ms fade-in and 28 ms fade-out eliminating edge clicks.
+fn apply_night_sleep_audio_cushion(samples: &mut [i16], sr: u32) {
+    if samples.is_empty() || sr == 0 {
+        return;
+    }
+    let len = samples.len();
+    let fade_in = ((sr as usize * 18) / 1000).max(1).min(len / 2).max(1);
+    let fade_out = ((sr as usize * 28) / 1000).max(1).min(len / 2).max(1);
+    let alpha = 0.50f32;
+    let gain = 0.38f32;
+    let ceiling = 8_200.0f32;
+    let mut lp = samples[0] as f32 * gain;
+    for (i, slot) in samples.iter_mut().enumerate() {
+        let raw = (*slot as f32) * gain;
+        lp += alpha * (raw - lp);
+        let mut env = 1.0f32;
+        if i < fade_in {
+            env *= i as f32 / fade_in as f32;
+        }
+        if i + fade_out > len {
+            let rem = len - i;
+            env *= rem as f32 / fade_out as f32;
+        }
+        let soft = ceiling * ((lp * env) / ceiling).tanh();
+        *slot = soft.round().clamp(-8_200.0, 8_200.0) as i16;
+    }
+}
+
 /// Synthesize a lightweight mono SFX cue (drumroll/slap/chime/cricket/laugh) and mix it
 /// into the start of `samples` so subtitle flash timing stays locked.
 fn mix_sfx_cue(samples: &mut Vec<i16>, sr: u32, cue: &str) {
@@ -1844,6 +1871,306 @@ fn mix_sfx_cue(samples: &mut Vec<i16>, sr: u32, cue: &str) {
                 })
                 .collect()
         }
+        "applause" => {
+            let n = (sr as usize * 520) / 1000;
+            let mut rng: u32 = 0xC1A9_2026;
+            (0..n)
+                .map(|i| {
+                    rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let noise = ((rng >> 16) as f32 / 32768.0) - 1.0;
+                    let t = i as f32 / sr_f;
+                    let clap_a = ((t * 17.0) % 1.0 * -11.0).exp();
+                    let clap_b = (((t * 23.0 + 0.37) % 1.0) * -13.0).exp();
+                    let body = (2.0 * std::f32::consts::PI * 980.0 * t).sin() * 0.22
+                        + (2.0 * std::f32::consts::PI * 1640.0 * t).sin() * 0.16;
+                    let swell = (i as f32 / (n.max(1) as f32 * 0.14)).min(1.0);
+                    let fade = (1.0 - 0.65 * i as f32 / n.max(1) as f32).max(0.0);
+                    (noise * 0.68 * (0.55 * clap_a + 0.45 * clap_b) + body * clap_a)
+                        * swell
+                        * fade
+                        * 0.24
+                })
+                .collect()
+        }
+        "tub_bonk" => {
+            // Showa Dorifu / Shinkigeki aluminum washtub ("Kanedarai") metallic impact clang!
+            let n = (sr as usize * 440) / 1000;
+            let mut rng: u32 = 0x7A2A_1975;
+            (0..n)
+                .map(|i| {
+                    rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let noise = ((rng >> 16) as f32 / 32768.0) - 1.0;
+                    let t = i as f32 / sr_f;
+                    let wob = 1.0 + 0.009 * (2.0 * std::f32::consts::PI * 24.0 * t).sin();
+                    let hit = noise * (-t * 52.0).exp() * 0.55;
+                    let m1 = (2.0 * std::f32::consts::PI * 348.0 * wob * t).sin() * (-t * 8.5).exp() * 0.42;
+                    let m2 = (2.0 * std::f32::consts::PI * 554.0 * wob * t).sin() * (-t * 11.0).exp() * 0.32;
+                    let m3 = (2.0 * std::f32::consts::PI * 892.0 * wob * t).sin() * (-t * 14.5).exp() * 0.24;
+                    let m4 = (2.0 * std::f32::consts::PI * 1318.0 * t).sin() * (-t * 21.0).exp() * 0.18;
+                    (hit + m1 + m2 + m3 + m4) * 0.34
+                })
+                .collect()
+        }
+        "hyoshigi" => {
+            // Edo/Showa Yose hardwood clappers ("Chon, chon!")
+            let n = (sr as usize * 380) / 1000;
+            let second = (sr as usize * 185) / 1000;
+            let mut rng: u32 = 0x4E05_1603;
+            (0..n)
+                .map(|i| {
+                    rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let noise = ((rng >> 16) as f32 / 32768.0) - 1.0;
+                    let local_i = if i >= second { i - second } else { i };
+                    let lt = local_i as f32 / sr_f;
+                    let env = (-lt * 56.0).exp();
+                    let w1 = (2.0 * std::f32::consts::PI * 1840.0 * lt).sin() * 0.48;
+                    let w2 = (2.0 * std::f32::consts::PI * 2790.0 * lt).sin() * 0.34;
+                    let w3 = (2.0 * std::f32::consts::PI * 3620.0 * lt).sin() * 0.18;
+                    (w1 + w2 + w3 + noise * 0.28) * env * 0.36
+                })
+                .collect()
+        }
+        "jackpot_bell" => {
+            // 70s American Prime-Time Quiz & Vegas Game-Show rapid brass bell cascade!
+            let n = (sr as usize * 480) / 1000;
+            let step = (sr as usize * 86) / 1000;
+            (0..n)
+                .map(|i| {
+                    let strike_i = if step > 0 { i % step } else { i };
+                    let lt = strike_i as f32 / sr_f;
+                    let env = (-lt * 22.0).exp();
+                    let b1 = (2.0 * std::f32::consts::PI * 1318.5 * lt).sin() * 0.50;
+                    let b2 = (2.0 * std::f32::consts::PI * 1975.5 * lt).sin() * 0.32;
+                    let b3 = (2.0 * std::f32::consts::PI * 2637.0 * lt).sin() * 0.18;
+                    let fade = (1.0 - 0.25 * i as f32 / n.max(1) as f32).max(0.0);
+                    (b1 + b2 + b3) * env * fade * 0.30
+                })
+                .collect()
+        }
+        "patapata" => {
+            // Showa "The Best Ten" & Quiz-Show mechanical Solari split-flap card clatter ("Pata-pata-pata... PITA!")
+            let n = (sr as usize * 540) / 1000;
+            let mut rng: u32 = 0xBE57_1978;
+            // 15 decelerating polycarbonate flap card snaps locking decisively at 465ms
+            const FLAP_ONSETS_MS: [u32; 15] = [
+                0, 26, 52, 79, 107, 136, 167, 200, 235, 273, 314, 359, 409, 464, 496,
+            ];
+            let onsets: Vec<usize> = FLAP_ONSETS_MS
+                .iter()
+                .map(|&ms| (sr as usize * ms as usize) / 1000)
+                .collect();
+            (0..n)
+                .map(|i| {
+                    rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let noise = ((rng >> 16) as f32 / 32768.0) - 1.0;
+                    let mut last_onset = 0usize;
+                    let mut is_final = false;
+                    for (idx, &o) in onsets.iter().enumerate() {
+                        if i >= o {
+                            last_onset = o;
+                            is_final = idx + 1 >= onsets.len();
+                        } else {
+                            break;
+                        }
+                    }
+                    let lt = (i - last_onset) as f32 / sr_f;
+                    let snap_env = (-lt * if is_final { 75.0 } else { 135.0 }).exp();
+                    let c1 = (2.0 * std::f32::consts::PI * 1460.0 * lt).sin() * 0.42;
+                    let c2 = (2.0 * std::f32::consts::PI * 2840.0 * lt).sin() * 0.32;
+                    let c3 = (2.0 * std::f32::consts::PI * 4180.0 * lt).sin() * 0.18;
+                    let gain = if is_final { 0.40 } else { 0.30 };
+                    (c1 + c2 + c3 + noise * 0.52) * snap_env * gain
+                })
+                .collect()
+        }
+        "kusudama_pop" => {
+            // Showa Golden Kusudama shell pop ("Paka!") + bell chord + paper-streamer rustle & crowd cheer!
+            let n = (sr as usize * 560) / 1000;
+            let split_idx = (sr as usize * 55) / 1000;
+            let mut rng: u32 = 0x950D_1980;
+            (0..n)
+                .map(|i| {
+                    rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let noise = ((rng >> 16) as f32 / 32768.0) - 1.0;
+                    let t = i as f32 / sr_f;
+                    let pop_f = 310.0 + 340.0 * (t / 0.06).min(1.0);
+                    let pop = (2.0 * std::f32::consts::PI * pop_f * t).sin() * (-t * 46.0).exp() * 0.50
+                        + noise * (-t * 85.0).exp() * 0.38;
+                    let fanfare = if i >= split_idx {
+                        let lt = (i - split_idx) as f32 / sr_f;
+                        let env = (-lt * 4.8).exp();
+                        let b1 = (2.0 * std::f32::consts::PI * 1046.5 * lt).sin() * 0.34;
+                        let b2 = (2.0 * std::f32::consts::PI * 1318.5 * lt).sin() * 0.28;
+                        let b3 = (2.0 * std::f32::consts::PI * 1567.98 * lt).sin() * 0.24;
+                        let clap = ((lt * 19.0) % 1.0 * -11.0).exp() * noise * 0.36;
+                        (b1 + b2 + b3 + clap) * env
+                    } else {
+                        0.0
+                    };
+                    (pop + fanfare) * 0.32
+                })
+                .collect()
+        }
+        "harisen_smack" => {
+            // Showa Giant Pleated Harisen accordion paper-fan whip crack ("SPAAN!") + laugh!
+            let n = (sr as usize * 360) / 1000;
+            let main_idx = (sr as usize * 22) / 1000;
+            let laugh_idx = (sr as usize * 90) / 1000;
+            let mut rng: u32 = 0x8A21_5E00;
+            (0..n)
+                .map(|i| {
+                    rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let noise = ((rng >> 16) as f32 / 32768.0) - 1.0;
+                    let t = i as f32 / sr_f;
+                    let pre = noise * (-t * 150.0).exp() * 0.34;
+                    let crack = if i >= main_idx {
+                        let lt = (i - main_idx) as f32 / sr_f;
+                        let env = (-lt * 58.0).exp();
+                        let p1 = (2.0 * std::f32::consts::PI * 760.0 * lt).sin() * 0.38;
+                        let p2 = (2.0 * std::f32::consts::PI * 1880.0 * lt).sin() * 0.30;
+                        let p3 = (2.0 * std::f32::consts::PI * 3360.0 * lt).sin() * 0.20;
+                        (noise * 0.78 + p1 + p2 + p3) * env * 0.54
+                    } else {
+                        0.0
+                    };
+                    let chuckle = if i >= laugh_idx {
+                        let lt = (i - laugh_idx) as f32 / sr_f;
+                        let burst = ((lt * 11.0) % 1.0 * -9.5).exp();
+                        let v = (2.0 * std::f32::consts::PI * 540.0 * lt).sin() * 0.42 + noise * 0.28;
+                        v * burst * (-lt * 4.5).exp() * 0.26
+                    } else {
+                        0.0
+                    };
+                    (pre + crack + chuckle) * 0.42
+                })
+                .collect()
+        }
+        "whistle_rush" => {
+            // Showa Dorifu "Bon-Mawari" stagehand pea-whistle ("PEEP-PEEP!") + hurry snare rush!
+            let n = (sr as usize * 480) / 1000;
+            let mut rng: u32 = 0xB004_1977;
+            (0..n)
+                .map(|i| {
+                    rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let noise = ((rng >> 16) as f32 / 32768.0) - 1.0;
+                    let t = i as f32 / sr_f;
+                    let in_peep = (t < 0.13) || (0.165..0.32).contains(&t);
+                    let whistle = if in_peep {
+                        let pea = 0.55 + 0.45 * (2.0 * std::f32::consts::PI * 29.0 * t).sin();
+                        let w1 = (2.0 * std::f32::consts::PI * 2760.0 * t).sin() * 0.68;
+                        let w2 = (2.0 * std::f32::consts::PI * 5520.0 * t).sin() * 0.20;
+                        (w1 + w2 + noise * 0.12) * pea * 0.30
+                    } else {
+                        0.0
+                    };
+                    let snare = ((t * 16.0) % 1.0 * -15.0).exp() * noise * 0.24;
+                    let fade = (1.0 - 0.3 * i as f32 / n.max(1) as f32).max(0.0);
+                    (whistle + snare) * fade
+                })
+                .collect()
+        }
+        "eyecatch_chime" => {
+            // Classy late-night TV Station-ID 4-note jazz vibraphone arpeggio (C5-E5-G5-C6/A5) + soft brush swish!
+            let n = (sr as usize * 520) / 1000;
+            let mut rng: u32 = 0xCAFE_1981;
+            const NOTES: [(f32, f32, f32); 5] = [
+                (0.000, 523.25, 0.22),
+                (0.095, 659.25, 0.22),
+                (0.190, 783.99, 0.23),
+                (0.285, 880.00, 0.18),
+                (0.285, 1046.50, 0.22),
+            ];
+            (0..n)
+                .map(|i| {
+                    rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let noise = ((rng >> 16) as f32 / 32768.0) - 1.0;
+                    let t = i as f32 / sr_f;
+                    let trem = 0.82 + 0.18 * (2.0 * std::f32::consts::PI * 6.5 * t).sin();
+                    let mut vibe = 0.0f32;
+                    for &(onset, hz, amp) in &NOTES {
+                        if t >= onset {
+                            let dt = t - onset;
+                            let env = (-dt * 7.2).exp() * (dt * 180.0).min(1.0);
+                            let f1 = (2.0 * std::f32::consts::PI * hz * dt).sin();
+                            let f2 = (2.0 * std::f32::consts::PI * (hz * 2.0) * dt).sin() * 0.22 * (-dt * 16.0).exp();
+                            vibe += (f1 + f2) * env * amp;
+                        }
+                    }
+                    let brush = (-t * 5.5).exp() * noise * 0.045;
+                    vibe * trem + brush
+                })
+                .collect()
+        }
+        "swing_rescue" => {
+            // Upbeat jazz brush-snare shuffle + walking upright-bass turnaround + warm supportive crowd lift!
+            let n = (sr as usize * 500) / 1000;
+            let mut rng: u32 = 0x5A7E_1965;
+            const BASS_WALK: [(f32, f32); 4] = [
+                (0.00, 130.81),
+                (0.11, 164.81),
+                (0.22, 196.00),
+                (0.33, 261.63),
+            ];
+            (0..n)
+                .map(|i| {
+                    rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let noise = ((rng >> 16) as f32 / 32768.0) - 1.0;
+                    let t = i as f32 / sr_f;
+                    let mut bass = 0.0f32;
+                    for &(onset, hz) in &BASS_WALK {
+                        if t >= onset && t < onset + 0.13 {
+                            let dt = t - onset;
+                            let env = (-dt * 15.0).exp() * (dt * 220.0).min(1.0);
+                            bass += ((2.0 * std::f32::consts::PI * hz * dt).sin() * 0.75
+                                + (2.0 * std::f32::consts::PI * hz * 2.0 * dt).sin() * 0.25)
+                                * env
+                                * 0.30;
+                        }
+                    }
+                    let shuffle = (0.5 + 0.5 * (2.0 * std::f32::consts::PI * 9.0 * t).sin())
+                        * (-t * 3.2).exp()
+                        * noise
+                        * 0.16;
+                    let ding = if t >= 0.33 {
+                        let dt = t - 0.33;
+                        (-dt * 9.0).exp() * (2.0 * std::f32::consts::PI * 1046.5 * dt).sin() * 0.16
+                    } else {
+                        0.0
+                    };
+                    bass + shuffle + ding
+                })
+                .collect()
+        }
+        "curtain_ovation" => {
+            // Warm theatrical Curtain-Call brass-chime resolution chord + lush standing-ovation applause swell!
+            let n = (sr as usize * 620) / 1000;
+            let mut rng: u32 = 0xB077_1988;
+            let mut lp = 0.0f32;
+            (0..n)
+                .map(|i| {
+                    rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let noise = ((rng >> 16) as f32 / 32768.0) - 1.0;
+                    lp = lp * 0.72 + noise * 0.28;
+                    let bp = noise - lp;
+                    let t = i as f32 / sr_f;
+                    let swell = (t / 0.12).min(1.0) * (1.0 - ((t - 0.44).max(0.0) / 0.20)).max(0.0);
+                    let claps = (0.62
+                        + 0.20 * (2.0 * std::f32::consts::PI * 12.5 * t).sin()
+                        + 0.18 * (2.0 * std::f32::consts::PI * 19.0 * t).cos())
+                        * bp
+                        * swell
+                        * 0.34;
+                    let chord_env = (-t * 3.6).exp() * (t * 90.0).min(1.0);
+                    let chord = ((2.0 * std::f32::consts::PI * 523.25 * t).sin() * 0.26
+                        + (2.0 * std::f32::consts::PI * 659.25 * t).sin() * 0.22
+                        + (2.0 * std::f32::consts::PI * 783.99 * t).sin() * 0.22
+                        + (2.0 * std::f32::consts::PI * 1046.50 * t).sin() * 0.18)
+                        * chord_env
+                        * 0.28;
+                    claps + chord
+                })
+                .collect()
+        }
         _ => return,
     };
     if samples.len() < sfx.len() {
@@ -1855,8 +2182,50 @@ fn mix_sfx_cue(samples: &mut Vec<i16>, sr: u32, cue: &str) {
     }
 }
 
-/// Mix the gong in at the mora onset found at `frac` of the line and return the sample the
-/// panda appears on. None when the clip is empty.
+/// Mix the language-leak percussion cue (Chinese gong or Korean kkwaenggwari + janggu) in at
+/// the mora onset found at `frac` of the line and return the sample the motif appears on.
+fn place_lang_fx(
+    samples: &mut Vec<i16>,
+    sr: u32,
+    mora_starts_ms: &[u32],
+    total_ms: u32,
+    frac: f64,
+    motif: mini_bunshinkyoku::panda::LangMotif,
+) -> Option<usize> {
+    if samples.is_empty() || !frac.is_finite() {
+        return None;
+    }
+    let at_ms = flash::time_at_fraction(frac, mora_starts_ms, total_ms);
+    let touched = match motif {
+        mini_bunshinkyoku::panda::LangMotif::China => {
+            mix_gong_samples(samples, sr, at_ms, GONG_LEVEL, GONG_TAIL_MS)
+        }
+        mini_bunshinkyoku::panda::LangMotif::Korea => {
+            mini_bunshinkyoku::audio::mix_kkwaenggwari_samples(
+                samples,
+                sr,
+                at_ms,
+                GONG_LEVEL,
+                GONG_TAIL_MS,
+            )
+        }
+        mini_bunshinkyoku::panda::LangMotif::America => {
+            mini_bunshinkyoku::audio::mix_liberty_bell_samples(
+                samples,
+                sr,
+                at_ms,
+                GONG_LEVEL,
+                GONG_TAIL_MS,
+            )
+        }
+    };
+    if touched == 0 {
+        return None;
+    }
+    Some(((sr as u64 * at_ms as u64 / 1000) as usize).min(samples.len() - 1))
+}
+
+#[cfg(test)]
 fn place_gong(
     samples: &mut Vec<i16>,
     sr: u32,
@@ -1864,14 +2233,14 @@ fn place_gong(
     total_ms: u32,
     frac: f64,
 ) -> Option<usize> {
-    if samples.is_empty() || !frac.is_finite() {
-        return None;
-    }
-    let at_ms = flash::time_at_fraction(frac, mora_starts_ms, total_ms);
-    if mix_gong_samples(samples, sr, at_ms, GONG_LEVEL, GONG_TAIL_MS) == 0 {
-        return None;
-    }
-    Some(((sr as u64 * at_ms as u64 / 1000) as usize).min(samples.len() - 1))
+    place_lang_fx(
+        samples,
+        sr,
+        mora_starts_ms,
+        total_ms,
+        frac,
+        mini_bunshinkyoku::panda::LangMotif::China,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1889,43 +2258,103 @@ fn synth_utterance(
     cue: SceneCue,
     brain: &str,
     voice_override: Option<mini_bunshinkyoku::manzai::VoiceOverride>,
-    zh_start: Option<f64>,
+    zh_leak: Option<(f64, mini_bunshinkyoku::panda::LangMotif)>,
     en_flash_text: &str,
     sub_model: &str,
     astra_rings: bool,
     is_manzai: bool,
+    pre_rendered_wav: Option<mini_bunshinkyoku::kuda::TimedUtterance>,
 ) -> Result<Utterance, String> {
     let mut opts = voices.options_for_with_gene(speaker, &cue.gene_spec);
     if let Some(v) = voice_override {
         mini_bunshinkyoku::kuda::apply_voice_override(&mut opts, v.rate, v.hz_scale, v.breath_scale);
+    }
+    let is_band = mini_bunshinkyoku::house_band::is_house_band(speaker);
+    if is_band {
+        mini_bunshinkyoku::house_band::configure_kuda_options(
+            &mut opts,
+            &cue.gene_spec,
+            strip_factcheck_note(subtitle),
+            spoken_kana,
+        );
     }
     opts.astra_rings = astra_rings;
     opts.talk_mc = matches!(state, AirState::Live | AirState::Beep)
         && mini_bunshinkyoku::roles::role_of(speaker) == mini_bunshinkyoku::roles::Role::Mc
         && !work_dir.join("talk_mc.off").exists()
         && std::env::var("TALK_MC").as_deref() != Ok("0");
-    use mini_bunshinkyoku::{air::VoiceTrack, kuda::synth::solo, roles::{cast_role,Role}};
+    use mini_bunshinkyoku::{air::VoiceTrack, kuda::synth::{english as en_tts, solo}, roles::{cast_role,Role}};
     let masked = state == AirState::Beep;
     if (masked && beep_readings.is_empty()) || (!masked && !beep_readings.is_empty()) {
         return Err("inconsistent_mask_request".into());
     }
+    let night_english = mini_bunshinkyoku::m1_meter::night_english_mode_active(work_dir);
+    let en_spoken_src = if !en_flash_text.trim().is_empty() {
+        en_flash_text.trim()
+    } else {
+        english.trim()
+    };
+    let night_en_timed = if night_english
+        && !is_band
+        && state == AirState::Live
+        && beep_readings.is_empty()
+        && en_spoken_src.chars().any(|c| c.is_ascii_alphabetic())
+    {
+        en_tts::synth_english(speaker, en_spoken_src, voice_override, work_dir)
+    } else {
+        None
+    };
+    let spoke_night_english = night_en_timed.is_some();
+    let used_pre_rendered_wav = pre_rendered_wav.is_some();
+    if !used_pre_rendered_wav
+        && !spoke_night_english
+        && is_manzai
+        && !opts.talk_mc
+        && matches!(
+            zh_leak,
+            None | Some((_, mini_bunshinkyoku::panda::LangMotif::America))
+        )
+        && matches!(state, AirState::Live | AirState::Beep)
+    {
+        mini_bunshinkyoku::kanji_kana::validate_manzai_reading(
+            strip_factcheck_note(subtitle),
+            spoken_kana,
+        )?;
+    }
     let robot = matches!(cast_role(speaker), Some(Role::Maru3 | Role::Robo));
-    // Mirai scores the host only. The duo scores each seat before Summit rendering.
-    let direct = if opts.talk_mc && !work_dir.join("summit.off").exists() {
-        solo::summit_voice(spoken_kana, beep_readings)
+    // Mirai scores the host only. Do not silently switch that host's voice
+    // if Summit rejects a line; the caller already logs synthesis failures.
+    let _ = mini_bunshinkyoku::kuda::take_join_loss();
+    let mut timed = if let Some(wav_ut) = pre_rendered_wav {
+        wav_ut
+    } else if let Some(en_ut) = night_en_timed {
+        en_ut
+    } else if opts.talk_mc && !work_dir.join("summit.off").exists() {
+        solo::live_mc(spoken_kana, beep_readings, work_dir)
+            .map_err(|reason| format!("summit_mc_rejected: {reason}"))?
     } else {
-        None
+        let duo = if is_manzai && (state == AirState::Live || (masked && robot)) {
+            solo::duo_with_masks(speaker, spoken_kana, voice_override, work_dir, &opts, beep_readings)
+        } else {
+            None
+        };
+        match duo {
+            Some(timed) => timed,
+            None => synth_utterance_timed(spoken_kana, &opts, beep_readings)?,
+        }
     };
-    let duo = direct.or_else(|| if is_manzai && (state == AirState::Live || (masked && robot)) {
-        solo::duo_with_masks(speaker, spoken_kana, voice_override, work_dir, &opts, beep_readings)
+    let sub_model = if timed.voice_route == "Neon / DM02 + Genesis B" { "NEON_GENESIS_B" } else if timed.voice_route == "Neon / DM02" { "NEON_DM02" } else if matches!(timed.voice_route, "Genesis / MAXI / FS01" | "Genesis / MAXI + CLAUSE") {
+        "GENESIS_VOICE"
+    } else { sub_model };
+    let route_body = if is_band {
+        mini_bunshinkyoku::house_band::HOUSE_BAND_BRAIN
     } else {
-        None
-    });
-    let mut timed = match duo {
-        Some(timed) => timed,
-        None => synth_utterance_timed(spoken_kana, &opts, beep_readings)?,
+        timed.voice_route
     };
-    let mut voice_track = VoiceTrack { body: timed.voice_route, ..Default::default() };
+    let mut voice_track = VoiceTrack { body: route_body, ..Default::default() };
+    if matches!(route_body, "Genesis / MAXI / FS01" | "Genesis / MAXI + CLAUSE") {
+        voice_track.join_loss = mini_bunshinkyoku::kuda::take_join_loss();
+    }
     if masked {
         let legacy = work_dir.join("soft_pi.off").exists();
         voice_track.windows = nemotan::replace(&mut timed, &opts, legacy)?;
@@ -1938,11 +2367,13 @@ fn synth_utterance(
     let total_ms = (timed.pcm.len() as u64 * 1000 / sr.max(1) as u64) as u32;
     let mut samples = timed.pcm;
 
-    // Chinese slipped into a manzai line: gong at about where it is spoken (its position in the
-    // subtitle → the mora onset at that fraction; rough by design), panda from the same sample.
-    let fx_panda_sample = match zh_start {
-        Some(frac) if state != AirState::NiceBoat => {
-            place_gong(&mut samples, sr, &timed.mora_starts_ms, total_ms, frac)
+    // Chinese or Hangul slipped into a manzai line: gong (zh) or kkwaenggwari (ko) at about where
+    // it is spoken, and the matching centre motif (panda or Korean tiger) from the same sample.
+    let fx_panda_motif = zh_leak.map(|(_, m)| m).unwrap_or_default();
+    let night_sleep = mini_bunshinkyoku::m1_meter::night_sleep_mode_active(work_dir);
+    let fx_panda_sample = match zh_leak {
+        Some((frac, motif)) if state != AirState::NiceBoat && !night_sleep => {
+            place_lang_fx(&mut samples, sr, &timed.mora_starts_ms, total_ms, frac, motif)
         }
         _ => None,
     };
@@ -1953,15 +2384,25 @@ fn synth_utterance(
     } else {
         ""
     };
-    let chunks = flash::plan_flash(display, spoken_kana, &timed.mora_starts_ms, total_ms);
-    let english_line = flash::english_line(english).unwrap_or_default();
-    // Chinese line (Live or BEEP, no fact note, no English): the phrase with the gong character and what
-    // follows stay up, one character at a time, until the line is spoken. A BEEP line keeps its ■ mask and
-    // BEEP card inside the hold (P 12/6 9:37: on a BEEP line the Chinese was flashing away as usual).
-    // Anything else (and any failure here, e.g. no Pillow) keeps the usual flash phrases.
-    let hold = match zh_start {
-        Some(frac)
-            if matches!(state, AirState::Live | AirState::Beep)
+    // In 22:00-06:00 JST Night English Broadcast (`ぬるいSLOP` mode), audio is 100% English
+    // while the lower-third flashes full-size Japanese subtitle phrases timed to the English speech.
+    let chunks = flash::plan_flash(
+        display,
+        if spoke_night_english { display } else { spoken_kana },
+        &timed.mora_starts_ms,
+        total_ms,
+    );
+    let english_line = if spoke_night_english {
+        String::new()
+    } else {
+        flash::english_line(english).unwrap_or_default()
+    };
+    // Chinese/Hangul line (Live or BEEP, no fact note, no English): the phrase with the leaked character and what
+    // follows stay up, one character at a time, until the line is spoken.
+    let hold = match zh_leak {
+        Some((frac, motif))
+            if motif != mini_bunshinkyoku::panda::LangMotif::America
+                && matches!(state, AirState::Live | AirState::Beep)
                 && english_line.is_empty() =>
         {
             flash::plan_zh_hold(display, &chunks, frac, &timed.mora_starts_ms, total_ms)
@@ -2007,12 +2448,21 @@ fn synth_utterance(
     };
     // English flash at the top centre. Live uses the original English (mild-masked in the renderer).
     // Beep uses the already B+E…+P-covered text (empty when the mapping missed → no flash).
-    let en_flash = if matches!(state, AirState::Live | AirState::Beep) {
+    let en_flash = if matches!(state, AirState::Live | AirState::Beep) && !spoke_night_english {
         render_en_flash_frames(scripts_dir, work_dir, en_flash_text, total_ms, sr)
     } else {
         Vec::new()
     };
 
+    if state == AirState::Live && mini_bunshinkyoku::roles::role_of(speaker) == Role::Mc
+        && !spoke_night_english && !used_pre_rendered_wav && timed.beep_ranges.is_empty()
+        && !work_dir.join("mc_ears.off").exists()
+    {
+        voice_track.ears = mini_bunshinkyoku::ear_board::prepare(
+            work_dir, spoken_kana, &timed.mora_starts_ms, total_ms, sr)
+            .map(|b| b.with_route(timed.voice_route).with_band(cue.mood != mini_bunshinkyoku::stage::ActingMood::SleepySink
+                && mini_bunshinkyoku::house_band::house_band_enabled(work_dir)));
+    }
     Ok(Utterance {
         voice_track,
         air_id,
@@ -2028,13 +2478,14 @@ fn synth_utterance(
         mouth: Arc::new(timed.mouth),
         script_id: String::new(),
         fx_panda_sample,
+        fx_panda_motif,
         entry_gap_ms: 0,
     })
 }
 
 fn push_sub_model(cmd: &mut Command, speaker: &str, model: &str) {
     let m = model.trim();
-    if matches!(speaker, "Mac" | "PC") && !m.is_empty() {
+    if (matches!(speaker, "Mac" | "PC") && !m.is_empty()) || m == "GENESIS_VOICE" {
         cmd.arg("--model").arg(m);
     }
 }
@@ -2290,8 +2741,9 @@ fn spawn_llm_prefetcher(
             } else {
                 "topic_only"
             };
-            let allow_beep_now =
-                dir.beep_policy != "suppress" && live_gap >= dir.min_live_between_beeps;
+            let allow_beep_now = !mini_bunshinkyoku::m1_meter::night_sleep_mode_active(&work_dir)
+                && dir.beep_policy != "suppress"
+                && live_gap >= dir.min_live_between_beeps;
 
             let recent_air = load_recent_air_lines(&work_dir, 16);
             turn = turn.wrapping_add(1);
@@ -2373,7 +2825,8 @@ fn spawn_comment_worker(
                 let (allow_beep, last_spk, meas_snap) = {
                     let fb = feedback.lock().unwrap();
                     (
-                        cur_dir.beep_policy != "suppress"
+                        !mini_bunshinkyoku::m1_meter::night_sleep_mode_active(&work_dir)
+                            && cur_dir.beep_policy != "suppress"
                             && fb.live_since_last_beep >= cur_dir.min_live_between_beeps,
                         fb.last_speaker.clone(),
                         fb.measurements.clone(),
@@ -2449,6 +2902,7 @@ fn spawn_measurement_sampler(
             m_pct,
             m_ts,
         );
+        publish_bank_slots(&work_dir, &fresh);
         if let Ok(mut fb) = feedback.lock() {
             fb.measurements = fresh;
         }
@@ -2481,6 +2935,79 @@ fn factcheck_tag(src_tag: &'static str, topic: &str) -> &'static str {
     }
 }
 
+
+/// Work dir of the running station, for small side files shared with the Python guard.
+static FACTCHECK_WORK_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+fn factcheck_side_off(name: &str) -> bool {
+    FACTCHECK_WORK_DIR.get().map(|w| w.join(name).exists()).unwrap_or(false)
+}
+
+/// Publish exactly the slot keys the live factcheck snapshot (`fb.measurements`) resolves, so the
+/// Python guard passes only slots this bank can fill at that moment. When the cast-name mask still
+/// runs inside slots (cast_mask_keep_slots.off), keys containing a cast name are left out, because
+/// the mask rewrites them before lookup. Off switch: measured_bank_slots.off (file removed).
+fn publish_bank_slots(work_dir: &Path, bank: &mini_bunshinkyoku::factcheck::MeasurementBank) {
+    let path = work_dir.join("measured_bank_slots.json");
+    if work_dir.join("measured_bank_slots.off").exists() {
+        let _ = fs::remove_file(&path);
+        return;
+    }
+    let mask_in_slots = work_dir.join("cast_mask_keep_slots.off").exists();
+    let names = mini_bunshinkyoku::roles::cast_names();
+    let keys: Vec<String> = bank
+        .slot_keys()
+        .into_iter()
+        .filter(|k| !(mask_in_slots && names.iter().any(|n| !n.is_empty() && k.contains(n.as_str()))))
+        .collect();
+    let ts = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let quoted: Vec<String> = keys
+        .iter()
+        .map(|k| format!("\"{}\"", k.replace('\\', "\\\\").replace('"', "\\\"")))
+        .collect();
+    let body = format!("{{\"ts\":{},\"keys\":[{}]}}", ts, quoted.join(","));
+    let tmp = work_dir.join("measured_bank_slots.json.tmp");
+    if fs::write(&tmp, body).is_ok() {
+        let _ = fs::rename(&tmp, &path);
+    }
+}
+
+/// Replace cast names outside `{...}` / `｛...｝` slots only, so a slot key such as
+/// `{PC消費電力}` is not rewritten before the bank lookup.
+fn mask_cast_names_outside_slots(line: &str, masks: &[(String, String)]) -> String {
+    let apply = |seg: &str| {
+        let mut s = seg.to_string();
+        for (name, mask) in masks {
+            s = s.replace(name.as_str(), mask);
+        }
+        s
+    };
+    let chars: Vec<char> = line.chars().collect();
+    let mut out = String::new();
+    let mut seg = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '{' || c == '｛' {
+            let mut j = i + 1;
+            while j < chars.len() && !matches!(chars[j], '}' | '｝' | '{' | '｛') {
+                j += 1;
+            }
+            if j < chars.len() && matches!(chars[j], '}' | '｝') {
+                out.push_str(&apply(&seg));
+                seg.clear();
+                out.extend(&chars[i..=j]);
+                i = j + 1;
+                continue;
+            }
+        }
+        seg.push(c);
+        i += 1;
+    }
+    out.push_str(&apply(&seg));
+    out
+}
+
 /// (stage name, private-use mask) for each manzai stage name in `line`.
 fn cast_name_masks(line: &str) -> Vec<(String, String)> {
     mini_bunshinkyoku::roles::cast_names()
@@ -2505,6 +3032,7 @@ fn english_through_fuse(outcome: GateOutcome, english: &[&str]) -> GateOutcome {
     outcome
 }
 
+#[cfg(test)]
 fn gate_and_factcheck_utterance(
     spk: &str,
     raw_line: &str,
@@ -2533,8 +3061,14 @@ fn gate_and_factcheck_utterance_with_facts(
             Vec::new()
         };
         let mut masked_line = raw_line.to_string();
-        for (name, mask) in &masks {
-            masked_line = masked_line.replace(name.as_str(), mask);
+        if factcheck_side_off("cast_mask_keep_slots.off") {
+            for (name, mask) in &masks {
+                masked_line = masked_line.replace(name.as_str(), mask);
+            }
+        } else {
+            // Slot keys are program names, not comedian names: masking `PC` inside
+            // `{PC消費電力}` made a supplied slot unfillable (dropped 09:22:12).
+            masked_line = mask_cast_names_outside_slots(&masked_line, &masks);
         }
         match factcheck_llm_line_with_facts(&masked_line, bank, measured_facts, measured_facts_ts) {
             FactCheckOutcome::Drop { reason } => {
@@ -2601,6 +3135,12 @@ fn gate_and_factcheck_utterance_with_facts(
 fn main() {
     use std::collections::HashMap;
 
+    // Inspect the exact label used by the renderer, with no live IO.
+    if std::env::args().skip(1).eq(["--build-stamp".to_string()]) {
+        println!("{}\n{}", option_env!("BUILD_STAMP_REVISION").unwrap_or(""), mini_bunshinkyoku::build_stamp::compiled_text());
+        return;
+    }
+
     let cfg = match parse_args() {
         Ok(c) => c,
         Err(e) => {
@@ -2611,6 +3151,7 @@ fn main() {
     let _ = fs::create_dir_all(&cfg.work_dir);
     let mut scene_seq = load_last_scene_seq(&cfg.work_dir);
     let yosouya_tx = spawn_yosouya_trigger(cfg.repo_dir.clone(), cfg.work_dir.clone());
+    mini_bunshinkyoku::ear_board::warm_up(&cfg.work_dir);
     let mimi_tx = spawn_mimi_kansa_trigger(cfg.repo_dir.clone(), cfg.work_dir.clone());
     if scene_seq > 0 {
         // Pre-seal next scene prediction across restarts if air_log already has history
@@ -2619,6 +3160,8 @@ fn main() {
 
     mini_bunshinkyoku::interview_status::watch(cfg.work_dir.clone());
     mini_bunshinkyoku::stage::set_rust_nukumi_off_file(cfg.work_dir.join("rust_nukumi.off"));
+    mini_bunshinkyoku::stage::set_studio_sign_off_file(cfg.work_dir.join("studio_sign.off"));
+    mini_bunshinkyoku::stage::set_night_sleep_work_dir(cfg.work_dir.clone());
     mini_bunshinkyoku::stage::set_telemetry_work_dir(cfg.work_dir.clone());
     mini_bunshinkyoku::roles::set_mouth_split_off_file(cfg.work_dir.join("mouth_split.off"));
     mini_bunshinkyoku::avatar::set_off_file(cfg.work_dir.join("avatar.off"));
@@ -2641,6 +3184,8 @@ fn main() {
     let started = Instant::now();
     let initial_measurements =
         MeasurementBank::sample_host_and_work(&cfg.work_dir, 0, scene_seq, 0.0, 0);
+    let _ = FACTCHECK_WORK_DIR.set(cfg.work_dir.clone());
+    publish_bank_slots(&cfg.work_dir, &initial_measurements);
     let feedback = Arc::new(Mutex::new(AirFeedbackState {
         live_since_last_beep: 5,
         measurements: initial_measurements,
@@ -2666,10 +3211,21 @@ fn main() {
     let mut pending: VecDeque<(String, String, InputSource, &'static str, UtteranceMeta)> =
         VecDeque::new();
     let mut manzai_gate = mini_bunshinkyoku::manzai::ManzaiGate::new(&cfg.work_dir);
+    // Lines the previous process had pulled but never aired died with it: ack them dropped
+    // now so manzai_loop.py writes the next line at once instead of waiting out 60 s.
+    let restart_lost = manzai_gate
+        .release_lost_on_restart(mini_bunshinkyoku::manzai::now_ms(), 120_000);
+    if !restart_lost.is_empty() {
+        eprintln!(
+            "[mini_bunshinkyoku] released {} manzai line(s) lost with the previous process (restart_lost)",
+            restart_lost.len()
+        );
+    }
     let mut spot_due = !matches!(cfg.target, AirTarget::LocalMp4(_))
         && astra_spot::station_work(&cfg.work_dir);
     let mut next_air_id = 1u64;
     let mut llm_script_batch = 0u64;
+    let ear_history = mini_bunshinkyoku::ear_board::history::History::start(&cfg.work_dir);
     let mut in_flight_logs: HashMap<u64, InFlightLog> = HashMap::new();
     let mut last_aired: Option<LastAiredScene> = None;
     let cooldown = Duration::from_secs(cfg.auto_recover_sec.max(2));
@@ -2713,6 +3269,9 @@ fn main() {
                     &item.cue,
                     motion_pct,
                 );
+                if let (Some(log), Some(board)) = (&ear_history, &item.ears) {
+                    log.aired(board, &sid, aired_ts_ms);
+                }
                 write_mimi_spool_slot(
                     &cfg.work_dir,
                     scene_seq,
@@ -2871,11 +3430,17 @@ fn main() {
                         })
                     {
                         let cur_stage = load_stage_plan(&cfg.repo_dir, &cfg.work_dir);
-                        let mut meta = UtteranceMeta::empty("manzai", &ml.topic);
+                        let focus_tag = if ml.kind == mini_bunshinkyoku::manzai::LineKind::Band && !ml.band_cue.is_empty() {
+                            format!("manzai_band:{}", ml.band_cue)
+                        } else {
+                            "manzai".to_string()
+                        };
+                        let mut meta = UtteranceMeta::empty(&focus_tag, &ml.topic);
                         meta.script_id = ml.script_id();
                         meta.manzai_seq = ml.seq;
                         meta.manzai_brain = ml.brain.clone();
                         meta.manzai_zh_start = ml.zh_start;
+                        meta.manzai_leak_lang = ml.leak_lang.clone();
                         meta.manzai_en = ml.en.clone();
                         meta.manzai_model = ml.model.clone();
                         meta.manzai_en_beep = ml.en_beep.clone();
@@ -2885,6 +3450,7 @@ fn main() {
                         meta.manzai_aizuchi = ml.aizuchi.clone();
                         meta.manzai_emotion = ml.emotion.clone();
                         meta.manzai_sfx_cue = ml.sfx_cue.clone();
+                        meta.manzai_wav = ml.wav.clone();
                         mini_bunshinkyoku::stage::cb_manzai_note(
                             &ml.role,
                             &ml.speaker,
@@ -2894,18 +3460,26 @@ fn main() {
                         );
                         mini_bunshinkyoku::stage::char_tok_s_note(&ml.role, &ml.machine, ml.tok_s);
                         mini_bunshinkyoku::stage::char_ttft_note(&ml.role, &ml.machine, ml.ttft_ms);
-                        let per_line = if manzai_gate.voice_map_on(Instant::now()) {
-                            ml.voice
+                        if mini_bunshinkyoku::m1_meter::night_sleep_mode_active(&cfg.work_dir) {
+                            meta.manzai_voice = Some(mini_bunshinkyoku::manzai::VoiceOverride {
+                                rate: 0.80,
+                                hz_scale: 0.955,
+                                breath_scale: 1.25,
+                            });
                         } else {
-                            None
-                        };
-                        // Everyone (PC, Mac, MC) talks a bit faster; <work>/manzai_speed tunes it live.
-                        let combined_speed = manzai_gate.talk_speed()
-                            * ml.tendon_rate.unwrap_or(1.0);
-                        meta.manzai_voice = mini_bunshinkyoku::manzai::with_talk_speed(
-                            per_line,
-                            combined_speed,
-                        );
+                            let per_line = if manzai_gate.voice_map_on(Instant::now()) {
+                                ml.voice
+                            } else {
+                                None
+                            };
+                            // Everyone (PC, Mac, MC) talks a bit faster; <work>/manzai_speed tunes it live.
+                            let combined_speed = manzai_gate.talk_speed()
+                                * ml.tendon_rate.unwrap_or(1.0);
+                            meta.manzai_voice = mini_bunshinkyoku::manzai::with_talk_speed(
+                                per_line,
+                                combined_speed,
+                            );
+                        }
                         meta.line_no = 1;
                         meta.exp_id = cur_stage.exp_id.clone();
                         pending.push_back((
@@ -3014,6 +3588,7 @@ fn main() {
                             eprintln!("[fuse] dropped line: {}", reason);
                             if meta.manzai_seq > 0 {
                                 manzai_gate.ack(meta.manzai_seq, "dropped", &reason, 0, 0);
+                                manzai_gate.timing(meta.manzai_seq, "dropped");
                             }
                         }
                         GateOutcome::TriggerNiceBoat { reason } => {
@@ -3055,6 +3630,20 @@ fn main() {
                             beep_readings,
                             beep_labels,
                         } => {
+                            let night_sleep_now =
+                                mini_bunshinkyoku::m1_meter::night_sleep_mode_active(&cfg.work_dir);
+                            if night_sleep_now && state == AirState::Beep {
+                                if meta.manzai_seq > 0 {
+                                    manzai_gate.ack(meta.manzai_seq, "dropped", "night_sleep_no_beep", 0, 0);
+                                }
+                                continue;
+                            }
+                            if night_sleep_now && mini_bunshinkyoku::house_band::is_house_band(&speaker) {
+                                if meta.manzai_seq > 0 {
+                                    manzai_gate.ack(meta.manzai_seq, "dropped", "night_sleep_no_band", 0, 0);
+                                }
+                                continue;
+                            }
                             if src_tag == "llm" && state == AirState::Beep {
                                 let cur_dir = load_deryou_directive(&cfg.repo_dir, &cfg.work_dir);
                                 let live_gap = feedback.lock().unwrap().live_since_last_beep;
@@ -3079,7 +3668,14 @@ fn main() {
                                 &stage_plan,
                                 meta.line_no,
                             );
-                            if let Some(m) = mood_from_emotion(&meta.manzai_emotion) {
+                            if mini_bunshinkyoku::house_band::is_house_band(&speaker) {
+                                if let Some(bc) = meta.focus.strip_prefix("manzai_band:").filter(|s| !s.is_empty()) {
+                                    cue.gene_spec = bc.to_string();
+                                }
+                            }
+                            if night_sleep_now {
+                                cue.mood = mini_bunshinkyoku::stage::ActingMood::SleepySink;
+                            } else if let Some(m) = mood_from_emotion(&meta.manzai_emotion) {
                                 cue.mood = m;
                             }
                             let air_id = next_air_id;
@@ -3092,7 +3688,31 @@ fn main() {
                                     .unwrap_or_default(),
                                 _ => String::new(),
                             };
-                            match synth_utterance(
+                            if meta.manzai_seq > 0 {
+                                manzai_gate.timing(meta.manzai_seq, "synth_start");
+                            }
+                            let mut wav_fallback_reason: Option<String> = None;
+                            let pre_rendered_wav = if let Some(ref wav_spec) = meta.manzai_wav {
+                                if state != AirState::Live {
+                                    wav_fallback_reason = Some("wav_fallback:state_not_live".to_string());
+                                    None
+                                } else {
+                                    match mini_bunshinkyoku::manzai::load_live_onair_wav(&cfg.work_dir, wav_spec) {
+                                        Ok(wav_ut) => Some(wav_ut),
+                                        Err(why) => {
+                                            eprintln!(
+                                                "[live_onair] wav fallback seq={} spec={} reason={}",
+                                                meta.manzai_seq, wav_spec, why
+                                            );
+                                            wav_fallback_reason = Some(format!("wav_fallback:{}", why));
+                                            None
+                                        }
+                                    }
+                                }
+                            } else {
+                                None
+                            };
+                            let synth_result = synth_utterance(
                                 air_id,
                                 &cfg.scripts_dir,
                                 &cfg.work_dir,
@@ -3110,19 +3730,44 @@ fn main() {
                                     meta.manzai_brain.as_str()
                                 },
                                 meta.manzai_voice,
-                                meta.manzai_zh_start,
+                                meta.manzai_zh_start.map(|frac| {
+                                    (
+                                        frac,
+                                        mini_bunshinkyoku::panda::LangMotif::from_leak_lang(
+                                            &meta.manzai_leak_lang,
+                                        ),
+                                    )
+                                }),
                                 &en_flash_text,
                                 &meta.manzai_model,
                                 astra_spot::enabled(src_tag, meta.line_no, state),
                                 meta.manzai_seq > 0,
-                            ) {
+                                pre_rendered_wav,
+                            );
+                            if meta.manzai_seq > 0 {
+                                manzai_gate.timing(meta.manzai_seq, "synth_end");
+                            }
+                            match synth_result {
                                 Ok(mut utt) => {
-                                    if state != AirState::NiceBoat && !meta.manzai_sfx_cue.is_empty() {
+                                    if !night_sleep_now
+                                        && state != AirState::NiceBoat
+                                        && !meta.manzai_sfx_cue.is_empty()
+                                    {
                                         mix_sfx_cue(&mut utt.samples, SAMPLE_RATE, &meta.manzai_sfx_cue);
+                                    }
+                                    if night_sleep_now {
+                                        apply_night_sleep_audio_cushion(&mut utt.samples, SAMPLE_RATE);
+                                    }
+                                    if let Some(board) = &utt.voice_track.ears {
+                                        board.listen(&utt.samples);
                                     }
                                     utt.script_id = meta.script_id.clone();
                                     if meta.manzai_seq > 0 {
-                                        manzai_gate.ack(meta.manzai_seq, "queued", "", 0, 0);
+                                        let ack_reason = wav_fallback_reason.as_deref().unwrap_or("");
+                                        manzai_gate.ack(meta.manzai_seq, "queued", ack_reason, 0, 0);
+                                    }
+                                    if meta.manzai_seq > 0 {
+                                        manzai_gate.timing(meta.manzai_seq, "queued");
                                     }
                                     {
                                         let mut fb = feedback.lock().unwrap();
@@ -3148,12 +3793,24 @@ fn main() {
                                             subtitle,
                                             spoken_kana,
                                             samples: samples_copy,
+                                            ears: utt.voice_track.ears.clone(),
                                             meta,
                                             beep_labels,
                                             cue,
                                         },
                                     );
-                                    if src_tag == "manzai_llm"
+                                    if src_tag == "manzai_band" && state == AirState::Live {
+                                        let gap = explicit_gap_ms.unwrap_or(-35).clamp(-220, 1200);
+                                        utt.entry_gap_ms = gap;
+                                        if gap < 0 {
+                                            utt.post_pad_frames = 2;
+                                        }
+                                    } else if matches!(src_tag, "manzai_llm" | "manzai_mc")
+                                        && state == AirState::Live
+                                        && night_sleep_now
+                                    {
+                                        utt.entry_gap_ms = explicit_gap_ms.unwrap_or(850).clamp(680, 1200);
+                                    } else if src_tag == "manzai_llm"
                                         && state == AirState::Live
                                         && !cfg.work_dir.join("duo_overlap.off").exists()
                                     {
@@ -3167,7 +3824,8 @@ fn main() {
                                             utt.post_pad_frames = 2;
                                         }
                                     }
-                                    if src_tag == "manzai_llm"
+                                    if !night_sleep_now
+                                        && src_tag == "manzai_llm"
                                         && state == AirState::Live
                                         && utt.fx_panda_sample.is_none()
                                         && utt.samples.len() >= (SAMPLE_RATE as usize * 3)
@@ -3220,6 +3878,7 @@ fn main() {
                                             0,
                                             0,
                                         );
+                                        manzai_gate.timing(meta.manzai_seq, "dropped");
                                     }
                                 }
                             }
@@ -3314,6 +3973,9 @@ fn main() {
                 &item.cue,
                 motion_pct,
             );
+            if let (Some(log), Some(board)) = (&ear_history, &item.ears) {
+                log.aired(board, &sid, aired_ts_ms);
+            }
             write_mimi_spool_slot(
                 &cfg.work_dir,
                 scene_seq,
@@ -3334,6 +3996,9 @@ fn main() {
     }
 
     engine.shutdown();
+    if let Some(log) = ear_history {
+        log.finish();
+    }
     mini_bunshinkyoku::browser_src::shutdown();
     if ffmpeg_failed {
         process::exit(1);
@@ -3392,6 +4057,29 @@ mod tests {
         // a line the fuse already dropped or tripped is left as it is
         let dropped = GateOutcome::SilentDrop { reason: "x".into() };
         assert!(matches!(english_through_fuse(dropped, &["bomb"]), GateOutcome::SilentDrop { .. }));
+    }
+
+    #[test]
+    fn night_sleep_audio_cushion_attenuates_volume_tames_highs_and_caps_peaks() {
+        let sr = 24_000u32;
+        let n = sr as usize / 2;
+        let mut warm: Vec<i16> = (0..n)
+            .map(|i| ((2.0 * std::f32::consts::PI * 320.0 * i as f32 / sr as f32).sin() * 18_000.0) as i16)
+            .collect();
+        let orig_rms = (warm.iter().map(|&s| (s as f64).powi(2)).sum::<f64>() / n as f64).sqrt();
+        apply_night_sleep_audio_cushion(&mut warm, sr);
+        let sleep_rms = (warm.iter().map(|&s| (s as f64).powi(2)).sum::<f64>() / n as f64).sqrt();
+        assert!(sleep_rms < orig_rms * 0.45, "bedside sleep cushion must drop RMS: {sleep_rms} vs {orig_rms}");
+
+        // Harsh 6.5 kHz piercing transient + full-scale ±32767 spike must be tamed strictly <= 8200
+        let mut harsh: Vec<i16> = (0..n)
+            .map(|i| if i % 40 == 0 { 32_767 } else { ((2.0 * std::f32::consts::PI * 6500.0 * i as f32 / sr as f32).sin() * 18_000.0) as i16 })
+            .collect();
+        apply_night_sleep_audio_cushion(&mut harsh, sr);
+        let peak = harsh.iter().map(|&s| s.unsigned_abs()).max().unwrap_or(0);
+        assert!(peak <= 8_200, "pillow ceiling must cap every sample <= 8200, got {peak}");
+        let harsh_rms = (harsh.iter().map(|&s| (s as f64).powi(2)).sum::<f64>() / n as f64).sqrt();
+        assert!(harsh_rms < sleep_rms * 0.80, "1-pole low-pass must roll off 6.5 kHz piercing highs ({harsh_rms} vs {sleep_rms})");
     }
 
     #[test]
@@ -3502,6 +4190,34 @@ mod tests {
         // the start of the line rounds to the first mora
         let mut pcm2 = vec![0i16; 48_000];
         assert_eq!(place_gong(&mut pcm2, sr, &moras, 2_000, 0.0), Some(0));
+        // Korean Hangul leak places the Samulnori kkwaenggwari + janggu hit at the exact mora onset
+        let mut pcm_ko = vec![0i16; 48_000];
+        let s_ko = place_lang_fx(
+            &mut pcm_ko,
+            sr,
+            &moras,
+            2_000,
+            0.5,
+            mini_bunshinkyoku::panda::LangMotif::Korea,
+        )
+        .unwrap();
+        assert_eq!(s_ko, 24_000);
+        assert!(pcm_ko[..s_ko].iter().all(|&v| v == 0));
+        assert!(pcm_ko[s_ko..s_ko + 2_400].iter().any(|&v| v != 0));
+        // Prose English leak places the Liberty Bell + Brass Fanfare cue at the exact mora onset
+        let mut pcm_en = vec![0i16; 48_000];
+        let s_en = place_lang_fx(
+            &mut pcm_en,
+            sr,
+            &moras,
+            2_000,
+            0.5,
+            mini_bunshinkyoku::panda::LangMotif::America,
+        )
+        .unwrap();
+        assert_eq!(s_en, 24_000);
+        assert!(pcm_en[..s_en].iter().all(|&v| v == 0));
+        assert!(pcm_en[s_en..s_en + 2_400].iter().any(|&v| v != 0));
     }
 
     #[test]
@@ -3545,6 +4261,7 @@ mod tests {
             script_id: String::new(),
             voice_track: Default::default(),
             fx_panda_sample: None,
+            fx_panda_motif: Default::default(),
             entry_gap_ms: 0,
         };
         let last = utt.overlay_at(4 * sr as usize - 1).unwrap();
@@ -4036,15 +4753,46 @@ fn manzai_solo_preserves_masks_and_other_speakers() {
             "",
             false,
             spool,
+            None,
         )
         .unwrap()
     };
+    let rejected = synth_utterance(
+        9,
+        Path::new("scripts"),
+        work,
+        &bank,
+        AirState::Live,
+        "司会",
+        "ねぇ※",
+        "ねぇ※",
+        &[],
+        "",
+        SceneCue::default(),
+        "",
+        None,
+        None,
+        "",
+        "",
+        false,
+        true,
+        None,
+    );
+    assert!(
+        matches!(rejected, Err(ref message) if message.starts_with("summit_mc_rejected: unsupported")),
+        "an unsupported MC line must not fall through to another voice"
+    );
+
+    let trial = go("司会", AirState::Live, &[], true);
+    assert_eq!(trial.samples, solo::live_mc(kana, &[], work).unwrap().pcm);
+    std::fs::write(work.join("neon.off"), "").unwrap();
     let reference = solo::summit_voice(kana, &[]).unwrap();
     let host = go("司会", AirState::Live, &[], true);
     assert_eq!(host.samples, reference.pcm);
     assert_eq!(*host.mouth, reference.mouth);
+    std::fs::remove_file(work.join("neon.off")).unwrap();
     let mask = go("司会", AirState::Beep, &["ぷりん"], true);
-    assert_eq!(mask.voice_track.body, "Solo02 / Summit Mirai");
+    assert_eq!(mask.voice_track.body, expected_mc_route());
     let (a, b) = mask.voice_track.windows[0];
     assert_eq!(&mask.samples[a..b], mini_bunshinkyoku::kuda::synth::soft_pi());
     let mac = go("Mac", AirState::Live, &[], true);
@@ -4395,3 +5143,67 @@ fn human_master_manzai_routine_end_to_end() {
     }
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[cfg(test)]
+#[test]
+fn summit_mc_caller_accepts_loanwords_and_extended_holds() {
+    let bank = VoiceBank::load_optional(Path::new("work/voices.json.example"));
+    let work = std::env::temp_dir().join(format!("mc-mora-route-{}", std::process::id()));
+    std::fs::create_dir_all(&work).unwrap();
+    let go = |raw| {
+        let (display, _, reading) = mini_bunshinkyoku::fuse::split_display_kana_tts(raw);
+        synth_utterance(
+            9, Path::new("scripts"), &work, &bank, AirState::Live, "司会",
+            &display, &reading, &[], "", SceneCue::default(), "", None, None, "",
+            "", false, true,
+            None,
+        ).unwrap_or_else(|err| panic!("MC line {raw:?}: {err}"))
+    };
+    for raw in ["ウォーター", "うぉーたー", "ウェブ", "うぇぶ", "ウィンドウズ", "ねぇぇ", "ティ", "シェ"] {
+        let utterance = go(raw);
+        assert!(matches!(utterance.voice_track.body, "Genesis / Neon 8519dac S14T" | "Genesis / Neon 8519dac S14" | "Neon / DM02" | "Neon / DM02 + Genesis B") || utterance.voice_track.body == "AKINA / FS01 / Sparkless" || matches!(utterance.voice_track.body, "Genesis / MAXI / FS01" | "Genesis / MAXI + CLAUSE") || utterance.voice_track.body == expected_mc_route());
+        assert_eq!(utterance.samples.len() % 240, 0);
+        assert!(!utterance.mouth.is_empty());
+    }
+    let (short, long) = (go("ねぇ"), go("ねぇぇ"));
+    assert!(short.samples.len() < long.samples.len());
+    let explicit = go("ねーー");
+    assert_eq!(long.samples, explicit.samples);
+    assert_eq!(*long.mouth, *explicit.mouth);
+    std::fs::remove_dir_all(work).unwrap();
+}
+
+#[cfg(test)]
+fn expected_mc_route() -> &'static str {
+    let off = |name: &str| std::env::var(name).as_deref() == Ok("0");
+    if off("KOE_MC_LINE_DANCE") {
+        "Solo02 / Summit Mirai"
+    } else if off("KOE_MC_NUKUMI") || off("KOE_MC_AKINA") {
+        "KOE1 / LINE DANCE"
+    } else {
+        "AKINA AIM / KOE1 / LINE DANCE"
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn summit_mc_live_commentary_retains_its_voice() {
+    use mini_bunshinkyoku::kuda::synth::solo;
+    for line in [
+        "えいぞうがちょっとずつ、ゆれてくるわねぇ…",
+        "えいぞうがちょっとずつ、ゆれてくるわねー…",
+        "らいぶこんびまんざいこーでぃんぐ、だいせんにひゃくごかい。こころくじゅうぶんでななさくひんをつくっています。まっくとぴーしーが、つぎのおだいと、なんができたらかんせいかを、ふたりでそうだんしてきめます。",
+        "てんぽがめっちゃあらっぽく、どらまちっくになってたわ。",
+    ] {
+        let voice = solo::summit_voice(line, &[])
+            .unwrap_or_else(|| panic!("live MC fell off Summit: {line}"));
+        assert!(voice.voice_route == "AKINA / FS01 / Sparkless" || matches!(voice.voice_route, "Genesis / MAXI / FS01" | "Genesis / MAXI + CLAUSE") || voice.voice_route == expected_mc_route());
+        assert_eq!(voice.pcm.len() % 240, 0);
+    }
+    let a = solo::summit_voice("ねぇ、そぉやで…", &[]).unwrap();
+    let b = solo::summit_voice("ねー、そーやで…", &[]).unwrap();
+    assert_eq!(a.pcm, b.pcm);
+    assert_eq!(a.mora_starts_ms, b.mora_starts_ms);
+    assert_eq!(*a.mouth, *b.mouth);
+}
+

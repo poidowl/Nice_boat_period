@@ -60,14 +60,18 @@ static WORK_DIR: OnceLock<PathBuf> = OnceLock::new();
 /// Smoothed `step_and_render` time in microseconds (0 = not measured yet).
 static RENDER_US: AtomicU32 = AtomicU32::new(0);
 
-fn env_allows(name: &str) -> bool {
-    match std::env::var(name) {
-        Ok(v) => !matches!(
+fn env_value_allows(val: Option<&str>) -> bool {
+    match val {
+        Some(v) => !matches!(
             v.trim().to_ascii_lowercase().as_str(),
             "0" | "off" | "false" | "no"
         ),
-        Err(_) => true,
+        None => true,
     }
+}
+
+fn env_allows(name: &str) -> bool {
+    env_value_allows(std::env::var(name).ok().as_deref())
 }
 
 fn file_off(dir: &Path, name: &str) -> bool {
@@ -279,6 +283,90 @@ pub fn jst_now() -> JstTime {
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
     jst_from_unix(secs)
+}
+
+/// Returns `true` during the overnight bedside sleep broadcast window (`22:00:00..=05:59:59 JST`).
+pub const fn is_night_sleep_hour_jst(hour: u32) -> bool {
+    hour >= 22 || hour < 6
+}
+
+/// Pure env predicate for `NIGHT_SLEEP` (`1`/`on`/`true`/`force` forces on; `0`/`off`/`false`/`no` forces off).
+pub fn night_sleep_env_override(val: Option<&str>) -> Option<bool> {
+    match val.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "on" | "true" | "force" | "yes") => Some(true),
+        Some("0" | "off" | "false" | "no") => Some(false),
+        _ => None,
+    }
+}
+
+/// Resolves overnight bedside sleep mode from marker files (`night_sleep.off` / `night_sleep.on`),
+/// optional `NIGHT_SLEEP` env override, and the JST wall-clock hour (`22:00..06:00`).
+pub fn night_sleep_mode_at_hour(
+    work_dir: Option<&std::path::Path>,
+    env_val: Option<&str>,
+    jst_hour: u32,
+    auto_clock: bool,
+) -> bool {
+    if let Some(dir) = work_dir {
+        if dir.join("night_sleep.off").exists() {
+            return false;
+        }
+        if dir.join("night_sleep.on").exists() {
+            return true;
+        }
+    }
+    if let Some(ov) = night_sleep_env_override(env_val) {
+        return ov;
+    }
+    auto_clock && is_night_sleep_hour_jst(jst_hour)
+}
+
+/// Live check for the 22:00–06:00 JST bedside sleep mode (`<work>/night_sleep.on` / `.off` overrides).
+/// Under `#[cfg(test)]`, wall-clock auto-activation stays off unless `night_sleep.on` is present so
+/// daytime regression suites remain 100% deterministic at any time of night.
+pub fn night_sleep_mode_active(work_dir: &std::path::Path) -> bool {
+    night_sleep_mode_at_hour(
+        Some(work_dir),
+        std::env::var("NIGHT_SLEEP").ok().as_deref(),
+        jst_now().hour,
+        !cfg!(test),
+    )
+}
+
+/// Resolves overnight English-audio + Japanese-flash-subtitle broadcast mode (`22:00..06:00 JST` default ON).
+/// - `<work>/night_english.off` or `NIGHT_ENGLISH=0` forces Japanese audio even during night hours.
+/// - `<work>/night_english.on` or `NIGHT_ENGLISH=1` forces English audio + Japanese flash subtitles anytime.
+/// - Otherwise follows `night_sleep_mode_at_hour` (`22:00..06:00 JST` or `<work>/night_sleep.on`).
+pub fn night_english_mode_at_hour(
+    work_dir: Option<&std::path::Path>,
+    night_en_env: Option<&str>,
+    night_sleep_env: Option<&str>,
+    jst_hour: u32,
+    auto_clock: bool,
+) -> bool {
+    if let Some(dir) = work_dir {
+        if dir.join("night_english.off").exists() {
+            return false;
+        }
+        if dir.join("night_english.on").exists() {
+            return true;
+        }
+    }
+    if let Some(ov) = night_sleep_env_override(night_en_env) {
+        return ov;
+    }
+    night_sleep_mode_at_hour(work_dir, night_sleep_env, jst_hour, auto_clock)
+}
+
+/// Live check for the 22:00–06:00 JST English-audio + Japanese-flash-subtitle mode.
+pub fn night_english_mode_active(work_dir: &std::path::Path) -> bool {
+    night_english_mode_at_hour(
+        Some(work_dir),
+        std::env::var("NIGHT_ENGLISH").ok().as_deref(),
+        std::env::var("NIGHT_SLEEP").ok().as_deref(),
+        jst_now().hour,
+        !cfg!(test),
+    )
 }
 
 const GLYPHS: &str = "0123456789:年月日火水木金土（）#·abcdef ";
@@ -689,6 +777,39 @@ mod tests {
     }
 
     #[test]
+    fn night_sleep_jst_window_covers_22_to_06_and_obeys_marker_files() {
+        assert!(!is_night_sleep_hour_jst(21));
+        assert!(is_night_sleep_hour_jst(22));
+        assert!(is_night_sleep_hour_jst(23));
+        assert!(is_night_sleep_hour_jst(0));
+        assert!(is_night_sleep_hour_jst(3));
+        assert!(is_night_sleep_hour_jst(5));
+        assert!(!is_night_sleep_hour_jst(6));
+        assert!(!is_night_sleep_hour_jst(14));
+
+        assert!(night_sleep_mode_at_hour(None, None, 22, true));
+        assert!(night_sleep_mode_at_hour(None, None, 4, true));
+        assert!(!night_sleep_mode_at_hour(None, None, 6, true));
+        assert!(!night_sleep_mode_at_hour(None, Some("0"), 23, true));
+        assert!(night_sleep_mode_at_hour(None, Some("1"), 12, true));
+
+        let tmp = std::env::temp_dir().join(format!("night_sleep_ut_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("night_sleep.on"), b"").unwrap();
+        assert!(night_sleep_mode_active(&tmp));
+        assert!(night_english_mode_active(&tmp), "NightSleep automatically enables Night English broadcast");
+        std::fs::write(tmp.join("night_english.off"), b"").unwrap();
+        assert!(!night_english_mode_active(&tmp), "night_english.off opts back into Japanese voice");
+        let _ = std::fs::remove_file(tmp.join("night_english.off"));
+        std::fs::write(tmp.join("night_sleep.off"), b"").unwrap();
+        assert!(!night_sleep_mode_active(&tmp), "night_sleep.off takes top kill-switch priority");
+        std::fs::write(tmp.join("night_english.on"), b"").unwrap();
+        assert!(night_english_mode_active(&tmp), "night_english.on allows daytime English testing");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
     fn jst_conversion_matches_known_instants() {
         // 2026-12-03 18:24:05 UTC = 2026-12-04 03:24:05 JST, a Friday.
         let t = jst_from_unix(1_796_322_245);
@@ -900,14 +1021,13 @@ mod tests {
 
     #[test]
     fn env_switch_words() {
-        std::env::set_var("M1_HUD_TEST_SWITCH", "off");
-        assert!(!env_allows("M1_HUD_TEST_SWITCH"));
-        std::env::set_var("M1_HUD_TEST_SWITCH", "0");
-        assert!(!env_allows("M1_HUD_TEST_SWITCH"));
-        std::env::set_var("M1_HUD_TEST_SWITCH", "1");
-        assert!(env_allows("M1_HUD_TEST_SWITCH"));
-        std::env::remove_var("M1_HUD_TEST_SWITCH");
-        assert!(env_allows("M1_HUD_TEST_SWITCH"));
+        assert!(!env_value_allows(Some("off")));
+        assert!(!env_value_allows(Some("OFF")));
+        assert!(!env_value_allows(Some("0")));
+        assert!(!env_value_allows(Some("false")));
+        assert!(!env_value_allows(Some("no")));
+        assert!(env_value_allows(Some("1")));
+        assert!(env_value_allows(None));
     }
 
     #[test]

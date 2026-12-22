@@ -611,6 +611,61 @@ return function update(t, dt) {
             C.check(glued)
         self.assertIn("protocol_header", str(cm.exception))
 
+    def test_stage_pulse_sync_wrapper_and_helper_telemetry_split(self):
+        import browser_src_helper as bsh
+        import coop_layers as cl
+        import coop_visual as cv
+        import json
+        import tempfile
+        import time
+        from pathlib import Path
+
+        src = "return function update(t, dt) { if ((t % 4.5) < 0.02) STAGE.pulse(312, 240, 1.2); };"
+        chk = C.check(src)
+        wrapped = chk.wrapped()
+        self.assertIn("__pulseWrapped", wrapped)
+        self.assertIn("__pulse_period_ms", wrapped)
+        self.assertIn("__pulse_spam", wrapped)
+        # Keep let-declaration invariant intact for existing checker consumers
+        self.assertTrue(wrapped.startswith('"use strict";\n' + C.TEXT_MASK_JS + C.IX_GUARD + "let "))
+
+        # Starter layer preview edge-triggers STAGE.pulse once per 4.5s hop
+        starter = cl.starter_code_for_layer({"name": "hero", "kind": "js", "owns": "hero"}, "festival lantern", draw_preview=True)
+        self.assertIn("STAGE.pulse(cx, 242, 1.08)", starter)
+        self.assertIn("lastPop", starter)
+        C.check(starter)
+
+        # Helper splits __pulse_* telemetry cleanly (matching STAGE_PULSE_SYNC_JS keys) without polluting arena_stats.json
+        mixed = {
+            "p1_hp": 82,
+            "p2_hp": 64,
+            "__pulse_cnt": 5,
+            "__pulse_ts_ms": 1797000123456,
+            "__pulse_period_ms": 4520,
+            "__pulse_x": 312,
+            "__pulse_y": 242,
+            "__pulse_pow": 1.08,
+            "__pulse_spam": False,
+        }
+        clean_arena, pulse_only = bsh.split_pulse_telemetry(mixed)
+        self.assertEqual(clean_arena, {"p1_hp": 82, "p2_hp": 64})
+        self.assertEqual(pulse_only["count"], 5)
+        self.assertEqual(pulse_only["power"], 1.08)
+        self.assertEqual(pulse_only["period_ms"], 4520)
+        self.assertEqual(pulse_only["last_ts_ms"], 1797000123456)
+        self.assertFalse(pulse_only["spam"])
+
+        with tempfile.TemporaryDirectory() as td:
+            w = Path(td)
+            bdir = w / "browser_src"
+            bdir.mkdir(parents=True)
+            bsh.write_pulse_sync(bdir, {**pulse_only, "spam": True}, sig="abc12345")
+            hint = cv.visual_hint(w, {"code": src})
+            self.assertIn("PULSE RHYTHM FIX", hint)
+            saved = json.loads((bdir / "pulse_sync.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved["sig"], "abc12345")
+            self.assertGreater(saved["updated_ms"], int((time.time() - 5) * 1000))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)

@@ -5,7 +5,11 @@
 """
 from __future__ import annotations
 
+import json
+import os
 import re
+import time
+from pathlib import Path
 
 # 日本語で使わない簡体字の代表（deryou_kritik の検出と同じ方針の小さな表）。
 # 1文字の簡体字漏れ（满・顶など）は下の JIS X 0208 判定で拾う。
@@ -67,9 +71,99 @@ LATIN_READING = {
     "LLM": "えるえるえむ", "CM": "しーえむ", "PC": "ぴーしー", "WIKI": "うぃき", "QWEN": "くえん",
     "QUARK": "くおーく", "NANBEIGE": "なんべいじ", "SPLASH": "すぷらっしゅ", "GLSL": "じーえるえすえる",
     "AI": "えーあい", "OK": "おーけー", "TV": "てれび", "CPU": "しーぴーゆー", "GPU": "じーぴーゆー",
-    "M1": "えむわん", "M6": "えむしっくす", "VS": "ぶいえす", "MAC": "まっく",
+    "M1": "えむわん", "M2": "えむつー", "M3": "えむすりー", "M4": "えむふぉー", "M5": "えむふぁいぶ",
+    "M6": "えむしっくす", "VS": "ぶいえす", "MAC": "まっく",
     "ERROR": "えらー", "ERRORS": "えらー",
+    # Summit MC / live-coding tech vocabulary so raw Latin never drops `summit_kana`
+    "PYTHON": "ぱいそん", "RUST": "らすと", "JS": "じぇーえす", "JAVASCRIPT": "じゃばすくりぷと",
+    "VISUAL": "びじゅある", "VISUALS": "びじゅある", "LOGIC": "ろじっく", "SHADER": "しぇーだー",
+    "SHADERS": "しぇーだー", "LAYER": "れいやー", "LAYERS": "れいやー", "STAGE": "すてーじ",
+    "STATE": "すてーと", "CANVAS": "きゃんばす", "CANVAS2D": "きゃんばすつーでぃー",
+    "ENGINE": "えんじん", "ARENA": "ありーな", "SPEC": "すぺっく", "CODE": "こーど",
+    "UPDATE": "あっぷでーと", "RENDER": "れんだー", "PIXEL": "ぴくせる", "PIXELS": "ぴくせる",
+    "FRAME": "ふれーむ", "FRAMES": "ふれーむ", "FPS": "えふぴーえす", "RGB": "あーるじーびー",
+    "RGBA": "あーるじーびーえー", "WEBGL": "うぇぶじーえる", "WEBGL2": "うぇぶじーえるつー",
+    "THREE": "すりー", "CHROME": "くろーむ", "YOUTUBE": "ゆーちゅーぶ", "LIVE": "らいぶ",
+    "DIFF": "でぃふ", "DIFFS": "でぃふ", "IDEA": "あいでぃあ", "IDEAS": "あいでぃあ",
+    "REAL": "りある", "AUTO": "おーと", "SPLIT": "すぷりっと", "LOOP": "るーぷ",
+    "FUNCTION": "ふぁんくしょん", "BUG": "ばぐ", "GLITCH": "ぐりっち", "MEMORY": "めもり",
+    "STACK": "すたっく", "CACHE": "きゃっしゅ", "PROMISE": "ぷろみす", "RECURSION": "りかーしょん",
+    "QWEN4": "くえんふぉー", "QWEN3": "くえんすりー", "GEMMA": "じぇま", "GEMMA4": "じぇまふぉー",
+    "3D": "すりーでぃー", "2D": "つーでぃー", "4K": "よんけー", "8K": "はちけー",
+    "35B": "さんじゅうごびー", "30B": "さんじゅうびー", "27B": "にじゅうななびー",
+    "26B": "にじゅうろくびー", "150M": "ひゃくごじゅうえむ", "A3B": "えーすりーびー",
+    "OBS": "おーびーえす", "RAM": "らむ", "ROM": "ろむ", "USB": "ゆーえすびー",
+    "SNS": "えすえぬえす", "BGM": "びーじーえむ", "NG": "えぬじー", "SE": "えすいー",
+    "MV": "えむぶい", "API": "えーぴーあい", "HUD": "はっど", "KO": "けーおー",
+    "HP": "えいちぴー", "UI": "ゆーあい", "UX": "ゆーえっくす", "OS": "おーえす",
+    "HTTP": "えいちてぃーてぃーぴー", "JSON": "じぇいそん", "HTML": "えいちてぃーえむえる",
+    "CSS": "しーえすえす", "RTX": "あーるてぃーえっくす", "RTX4060": "あーるてぃーえっくすよんまるろくまる",
+    "RTX4090": "あーるてぃーえっくすよんまるきゅうまる", "GEFO": "じーふぉ", "GEFO4060": "じーふぉよんまるろくまる",
+    "TOK": "とーくん", "TPS": "てぃーぴーえす", "TTFT": "てぃーてぃーえふてぃー",
 }
+
+_LETTER_KANA = {
+    "A": "えー", "B": "びー", "C": "しー", "D": "でぃー", "E": "いー", "F": "えふ", "G": "じー",
+    "H": "えいち", "I": "あい", "J": "じぇー", "K": "けー", "L": "える", "M": "えむ", "N": "えぬ",
+    "O": "おー", "P": "ぴー", "Q": "きゅー", "R": "あーる", "S": "えす", "T": "てぃー", "U": "ゆー",
+    "V": "ぶい", "W": "だぶりゅー", "X": "えっくす", "Y": "わい", "Z": "ぜっと",
+}
+
+_CIRCLED_NUM_KANA = {
+    chr(0x2460 + i): k
+    for i, k in enumerate((
+        "いち", "に", "さん", "よん", "ご", "ろく", "なな", "はち", "きゅう", "じゅう",
+        "じゅういち", "じゅうに", "じゅうさん", "じゅうよん", "じゅうご",
+        "じゅうろく", "じゅうなな", "じゅうはち", "じゅうきゅう", "にじゅう",
+    ))
+}
+
+_NUM_UNIT_RE = re.compile(
+    r"([0-9０-９]+(?:[.,．][0-9０-９]+)?)\s*"
+    r"(tok/s|kHz|MHz|GHz|Hz|kW|mW|W|Ｗ|ms|fps|FPS|TB|GB|MB|KB|px|L|s|w)"
+    r"(?![A-Za-zＡ-Ｚａ-ｚ])"
+)
+_UNIT_KANA = {
+    "tok/s": "とーくんぱーびょう",
+    "khz": "きろへるつ", "mhz": "めがへるつ", "ghz": "ぎがへるつ", "hz": "へるつ",
+    "kw": "きろわっと", "mw": "みりわっと", "w_upper": "わっと", "w_lower": "わら",
+    "ms": "みりびょう", "fps": "ふれーむ", "tb": "てらばいと", "gb": "ぎがばいと",
+    "mb": "めがばいと", "kb": "きろばいと", "px": "ぴくせる", "l": "ぎょう", "s": "びょう",
+}
+_WIFI_RE = re.compile(r"(?i)(?<![A-Za-z])wi[-\u2010-\u2015]?fi(?![A-Za-z])")
+_SMALL_VOWEL_MAP = {
+    "ぁ": "あ", "ァ": "あ",
+    "ぃ": "い", "ィ": "い",
+    "ぅ": "う", "ゥ": "う",
+    "ぇ": "え", "ェ": "え",
+    "ぉ": "お", "ォ": "お",
+}
+_PURE_VOWEL_MAP = {
+    "あ": "あ", "ア": "あ",
+    "い": "い", "イ": "い",
+    "う": "う", "ウ": "う",
+    "え": "え", "エ": "え",
+    "お": "お", "オ": "お",
+}
+_PAUSE_CHARS = set("、,。.!！?？・…，　 \n\t\r")
+_FOLLOW_NO_COMMA = set("はがをにへでとやもかの、,。.!！?？・…，　 \n\t\r")
+
+
+def _spell_ascii_letters(letters: str) -> str:
+    return "".join(_LETTER_KANA.get(ch, "") for ch in letters.upper())
+
+
+def _is_summit_safe_char(ch: str) -> bool:
+    if ch in _PAUSE_CHARS or ch in ("ー", "%", "％", "℃", "々", "〆", "\\x00"):
+        return True
+    if "0" <= ch <= "9" or "０" <= ch <= "９":
+        return True
+    cp = ord(ch)
+    if 0x3041 <= cp <= 0x3094 or cp == 0x3094:  # ぁ..ゔ
+        return True
+    if 0x30A1 <= cp <= 0x30F4:  # ァ..ヴ (ヵ/ヶ handled explicitly above)
+        return True
+    return _is_cjk_ideograph(ch)
 
 
 def allow_latin_in(name: str) -> None:
@@ -81,31 +175,188 @@ def allow_latin_in(name: str) -> None:
 
 
 def tts_reading(text: str, name_kana: dict[str, str]) -> str:
-    """読み上げ用: 芸名をかなに、許可リストの英字をかなにする（数字はそのまま、M1 が読む）。
+    """読み上げ用: 芸名をかなに、英字・約物・記号を Summit MC / kuda が確実に読める形へ正規化する。
 
-    置き換えた語（芸名・許可英字）の直後の「は」「へ」は助詞なので「わ」「え」で渡す
-    （「ボケはMac」→「ボケはまっく」、「LLMは」→「えるえるえむわ」）。それ以外の「は」の判定は
-    Rust 側（kanji_kana::to_spoken_hiragana_tts）が元の文字種を見て行う。表示字幕は変えない。
+    置き換えた語（芸名・英字・閉じ括弧）の直後の「は」「へ」は助詞なので「わ」「え」で渡す
+    （「ボケはMac」→「ボケはまっく」、「LLMは」→「えるえるえむわ」、「「回転寿司」は」→「回転寿司わ」）。
+    それ以外の「は」の判定は Rust 側（kanji_kana::to_spoken_hiragana_tts）が元の文字種を見て行う。
+    表示字幕は変えない。
     """
     import unicodedata
 
+    if not text:
+        return ""
     mark = "\x00"  # 置き換えた語の終わり（助詞判定用、最後に必ず消す）
     out = text.replace(mark, "")
+
+    # 1. 丸数字 ①..⑳ → ひらがな（factcheck 側へ余計な数字を増やさず Summit でも落ちない）
+    for c_num, k_num in _CIRCLED_NUM_KANA.items():
+        if c_num in out:
+            out = out.replace(c_num, k_num + mark)
+
+    # 2. 小書き ヵ/ヶ/ゕ/ゖ: 助数詞（ヶ月/ヶ所/ヶ国/ヶ条）は正確な読みへ、地名等の単独 ヶ は「が」へ
+    for k_src, k_dst in (
+        ("ヶ月", "かげつ"), ("ヵ月", "かげつ"), ("ゕ月", "かげつ"), ("ゖ月", "かげつ"),
+        ("ヶ所", "かしょ"), ("ヵ所", "かしょ"), ("ヶ国", "かこく"), ("ヵ国", "かこく"),
+        ("ヶ条", "かじょう"), ("ヵ条", "かじょう"),
+    ):
+        if k_src in out:
+            out = out.replace(k_src, k_dst)
+    out = out.replace("ヵ", "か").replace("ヶ", "が").replace("ゕ", "か").replace("ゖ", "か")
+
+    # 3. ハイフン付き定番語（Wi-Fi 等）と 芸名置換
+    out = _WIFI_RE.sub("わいふぁい" + mark, out)
     for name, kana in sorted(name_kana.items(), key=lambda kv: -len(kv[0])):
         if name and kana:
             out = out.replace(name, kana + mark)
 
-    def rep(m):
-        w = unicodedata.normalize("NFKC", m.group(0)).upper()
+    # 4. 数値直後の単位（0.01W, 6.2ms, 60fps, 32GB, 180L 等）は数値部分を残して単位だけかな化
+    def _rep_unit(m: re.Match[str]) -> str:
+        num_part, u_raw = m.group(1), m.group(2)
+        if u_raw in ("W", "Ｗ"):
+            uk = _UNIT_KANA["w_upper"]
+        elif u_raw == "w":
+            uk = _UNIT_KANA["w_lower"]
+        else:
+            uk = _UNIT_KANA.get(u_raw.lower(), "")
+        return f"{num_part}{uk}{mark}" if uk else m.group(0)
+
+    out = _NUM_UNIT_RE.sub(_rep_unit, out)
+
+    # 5. 数字範囲のハイフン/波ダッシュ（2〜12, 16-24）→ から
+    out = re.sub(r"(?<=[0-9０-９])\s*[〜～~\-－–—]\s*(?=[0-9０-９])", "から", out)
+
+    # 6. 残りの英数字混在トークン: 辞書一致 → 英字+数字分割 → アルファベット単文字読みフォールバック
+    def _rep_alnum(m: re.Match[str]) -> str:
+        tok = m.group(0)
+        if not re.search(r"[A-Za-zＡ-Ｚａ-ｚ]", tok):
+            return tok
+        w = unicodedata.normalize("NFKC", tok).upper()
         r = LATIN_READING.get(w)
-        return m.group(0) if r is None else r + mark
+        if r is not None:
+            return r + mark
+        # Split into pure-letter vs pure-digit runs so e.g. `R2` -> `あーる2`, `Ep12` -> `いーぴー12`
+        parts: list[str] = []
+        for sub in re.findall(r"[A-Za-z]+|[0-9]+", unicodedata.normalize("NFKC", tok)):
+            if sub.isdigit():
+                parts.append(sub)
+            else:
+                up = sub.upper()
+                parts.append(LATIN_READING.get(up) or _spell_ascii_letters(up))
+        return "".join(parts) + mark
 
-    out = re.sub(r"[A-Za-zＡ-Ｚａ-ｚ0-9０-９]+", lambda m: rep(m) if re.search(r"[A-Za-zＡ-Ｚａ-ｚ]", m.group(0)) else m.group(0), out)
-    out = out.replace(mark + "は", "わ").replace(mark + "へ", "え")
-    return out.replace(mark, "")
+    out = re.sub(r"[A-Za-zＡ-Ｚａ-ｚ0-9０-９_]+", lambda m: _rep_alnum(m) if re.search(r"[A-Za-zＡ-Ｚａ-ｚ_]", m.group(0)) else m.group(0), out.replace("_", " "))
+
+    # 7. 引用符・括弧・記号の正規化（閉じ引用符直後の助詞「は」「へ」は mark で「わ」「え」を維持）
+    out = re.sub(r"[「『“‘\"'‹«〈《【〔［\[]+", "", out)
+    out = re.sub(r"[」』”’\"'›»〉》】〕］\]]+", mark, out)
+    # 丸括弧は補足説明なので読点区切りにしつつ、閉じ括弧直後の助詞「は」「へ」も mark で保護
+    out = re.sub(r"[（(]+", "、", out)
+
+    def _rep_close_paren(m: re.Match[str]) -> str:
+        end_idx = m.end()
+        nxt = out[end_idx] if end_idx < len(out) else ""
+        return mark if (not nxt or nxt in _FOLLOW_NO_COMMA) else (mark + "、")
+
+    out = re.sub(r"[）)]+", _rep_close_paren, out)
+
+    # 意味を持つ記号のかな化 & 区切り記号の読点化
+    for sym, sym_kana in (
+        ("+", "ぷらす"), ("＋", "ぷらす"),
+        ("&", "あんど"), ("＆", "あんど"),
+        ("@", "あっと"), ("＠", "あっと"),
+        ("#", "しゃーぷ"), ("＃", "しゃーぷ"),
+        ("×", "かける"),
+        ("=", "いこーる"), ("＝", "いこーる"),
+    ):
+        if sym in out:
+            out = out.replace(sym, sym_kana + mark)
+
+    out = re.sub(r"[：:；;／/—―–−\-→⇒←↔｜|]+", "、", out)
+
+    # 8. 波ダッシュ（〜 / ～ / ~）: 直前が母音を持つかな/漢字なら長音「ー」、それ以外は読点
+    buf: list[str] = []
+    for ch in out:
+        if ch in ("〜", "～", "~"):
+            prev_real = next((p for p in reversed(buf) if p != mark), "")
+            if (
+                prev_real
+                and prev_real not in _PAUSE_CHARS
+                and prev_real not in ("ん", "ン", "っ", "ッ", "ー")
+                and not ("0" <= prev_real <= "9" or "０" <= prev_real <= "９")
+            ):
+                buf.append("ー")
+            else:
+                buf.append("、")
+        else:
+            buf.append(ch)
+    out = "".join(buf)
+
+    # 9. 助詞「は」「へ」の確定 & mark 除去
+    out = out.replace(mark + "は", "わ").replace(mark + "へ", "え").replace(mark, "")
+
+    # 10. Summit 非対応の残存絵文字・装飾記号（※★♪等）を除去/読点化
+    cleaned_chars: list[str] = []
+    for ch in out:
+        if _is_summit_safe_char(ch):
+            cleaned_chars.append(ch)
+        else:
+            if cleaned_chars and cleaned_chars[-1] not in _PAUSE_CHARS:
+                cleaned_chars.append("、")
+    out = "".join(cleaned_chars)
+
+    # 11. 単独小書き母音（あぁ→あー、おぉ→おー、行頭ぁ→あ 等）と孤立長音「ー」（んー、っー、3ー、先頭ー）の安全化
+    norm_chars: list[str] = []
+    for ch in out:
+        if ch in _SMALL_VOWEL_MAP:
+            base_v = _SMALL_VOWEL_MAP[ch]
+            prev = norm_chars[-1] if norm_chars else ""
+            # summit_kana allows small vowels after consonant kana or `うぃ/うぇ/うぉ`
+            if prev in ("う", "ウ") and base_v in ("い", "え", "お"):
+                norm_chars.append(ch)
+            elif (
+                not prev
+                or prev in _PAUSE_CHARS
+                or prev in _PURE_VOWEL_MAP
+                or prev in _SMALL_VOWEL_MAP
+                or prev in ("ん", "ン", "っ", "ッ", "ー", "ゃ", "ゅ", "ょ", "ャ", "ュ", "ョ")
+                or ("0" <= prev <= "9" or "０" <= prev <= "９")
+            ):
+                if _PURE_VOWEL_MAP.get(prev) == base_v:
+                    norm_chars.append("ー")
+                else:
+                    norm_chars.append(base_v)
+            else:
+                norm_chars.append(ch)
+        elif ch in ("ゃ", "ゅ", "ょ", "ャ", "ュ", "ョ"):
+            prev = norm_chars[-1] if norm_chars else ""
+            if not prev or prev in _PAUSE_CHARS or prev in ("ん", "ン", "っ", "ッ", "ー") or ("0" <= prev <= "9" or "０" <= prev <= "９"):
+                norm_chars.append({"ゃ": "や", "ゅ": "ゆ", "ょ": "よ", "ャ": "や", "ュ": "ゆ", "ョ": "よ"}[ch])
+            else:
+                norm_chars.append(ch)
+        elif ch == "ー":
+            prev = norm_chars[-1] if norm_chars else ""
+            if (
+                not prev
+                or prev in _PAUSE_CHARS
+                or prev in ("ん", "ン", "っ", "ッ", "ー")
+                or ("0" <= prev <= "9" or "０" <= prev <= "９")
+            ):
+                continue
+            norm_chars.append(ch)
+        else:
+            norm_chars.append(ch)
+    out = "".join(norm_chars)
+
+    # 先頭・連続読点の軽い整頓（元の句読点は維持）
+    out = re.sub(r"、{2,}", "、", out)
+    out = re.sub(r"^、+", "", out)
+    out = re.sub(r"、+(?=[。！？!?])", "", out)
+    out = re.sub(r"、+$", "", out)
+    return out
 
 
-_HANGUL = re.compile(r"[\uac00-\ud7af\u1100-\u11ff]")
+_HANGUL = re.compile(r"[\uac00-\ud7af\u1100-\u11ff\u3130-\u318f]")
 _KANA = re.compile(r"[\u3040-\u30ff]")
 _THINK = re.compile(r"<think>.*?</think>", re.S)
 SPEAKER_NAMES = ["PC", "Mac", "ロボアンカ", "ロボ", "丸三つぬくみ", "丸三つ", "着替えぬくみ", "ぬくみ", "司会", "まっく"]
@@ -153,6 +404,28 @@ def has_banned_name(s: str) -> bool:
     return any(n in (s or "") for n in BANNED_NAMES)
 
 
+def is_ko_char(ch: str) -> bool:
+    """ハングル1文字か。"""
+    return bool(_HANGUL.match(ch))
+
+
+def ko_flags(s: str) -> list[bool]:
+    """文字ごとに「ハングルか」。字幕で太極カラー（青＋紅縁）に出す位置。"""
+    return [is_ko_char(ch) for ch in s]
+
+
+def ko_span(s: str) -> tuple[int, int] | None:
+    """ハングルが混ざっている位置（最初の文字の位置, 最後の文字の次の位置）。無ければ None。"""
+    idx = [i for i, f in enumerate(ko_flags(s)) if f]
+    if not idx:
+        return None
+    return idx[0], idx[-1] + 1
+
+
+def has_ko(s: str) -> bool:
+    return ko_span(s) is not None
+
+
 def _is_zh_char(ch: str) -> bool:
     """has_leak / has_non_jis_kanji と同じ基準で、中国語（とハングル）とみなす1文字。"""
     if _HANGUL.match(ch) or ch in _SIMPLIFIED or ch in _CN_USAGE_KANJI:
@@ -166,7 +439,7 @@ def _is_zh_char(ch: str) -> bool:
 
 
 def zh_flags(s: str) -> list[bool]:
-    """文字ごとに「中国語（とハングル）とみなす字か」。字幕で赤く出す位置。
+    """文字ごとに「中国語（とハングル）とみなす字か」。字幕で強調する位置。
 
     判定は has_leak + has_non_jis_kanji と同じ（簡体字の表、中国語の言い回し、JIS X 0208 外の漢字、ハングル）。
     """
@@ -188,7 +461,7 @@ def zh_flags(s: str) -> list[bool]:
 
 
 def zh_span(s: str) -> tuple[int, int] | None:
-    """中国語が混ざっている位置（最初の文字の位置, 最後の文字の次の位置）。無ければ None（銅鑼の位置の元）。"""
+    """中国語・ハングルが混ざっている位置（最初の文字の位置, 最後の文字の次の位置）。無ければ None。"""
     idx = [i for i, f in enumerate(zh_flags(s)) if f]
     if not idx:
         return None
@@ -197,6 +470,170 @@ def zh_span(s: str) -> tuple[int, int] | None:
 
 def has_zh(s: str) -> bool:
     return zh_span(s) is not None
+
+
+# コード識別子・予約語・リポジトリ固有語（関数名やライブコーディング用語で自由の女神が誤爆しないための除外表）。
+# 一般英単語（stew, already, fridge, delicious 等）はここに入れず、英日言語混乱（'en'）として検出する。
+_CODE_TECH_ALLOW = {
+    # 言語予約語・型・頻出コード語
+    "CONST", "LET", "VAR", "MUT", "PUB", "IMPL", "STRUCT", "ENUM", "MATCH", "ASYNC", "AWAIT",
+    "RETURN", "IMPORT", "FROM", "CLASS", "DEF", "SELF", "TRUE", "FALSE", "NULL", "NONE", "VOID",
+    "STATIC", "TRAIT", "WHERE", "CRATE", "SUPER", "MOD", "TYPE", "EXTERN", "UNSAFE", "DYN",
+    "EXPORT", "DEFAULT", "MODULE", "ARRAY", "OBJECT", "STRING", "NUMBER", "BOOLEAN", "FLOAT",
+    "VEC", "OPTION", "RESULT", "SOME", "ERR", "BOX", "ARC", "RC", "PATH", "HASH", "MAP", "SET",
+    # 描画・シェーダ・ライブコーディング頻出識別子
+    "PARTICLE", "PARTICLES", "VELOCITY", "RADIUS", "ANGLE", "ALPHA", "COLOR", "COLORS",
+    "WIDTH", "HEIGHT", "WINDOW", "DOCUMENT", "CONTEXT", "UNIFORM", "VARYING", "ATTRIBUTE",
+    "VERTEX", "FRAGMENT", "TEXTURE", "BUFFER", "MATRIX", "CAMERA", "MESH", "SCENE", "MATH",
+    # リポジトリ・ブランチ・音声系固有名
+    "MAIN", "MINIMAL", "CORE", "CARBON", "CARGO", "GIT", "COMMIT", "BRANCH", "MERGE", "PULL", "PUSH",
+    "NEON", "GENESIS", "SUMMIT", "HELIUM", "KUDA", "TOKIKO", "YATA", "ROWOTS", "CHIGO",
+    "MANZAI", "BUNSHINKYOKU", "SLOP", "ASTRA", "NUKUMI", "AKINA", "MARU", "ROBO", "NEMOTAN",
+    "MAC", "LINUX", "WINDOWS", "DARWIN", "APPKIT", "PILLOW", "FFMPEG", "WIFI",
+}
+
+def _discover_repo_fn_allow() -> set[str]:
+    """このリポジトリ自身の Rust `fn` / Python `def` 単一語関数名を起動時に自動収集して誤爆を防ぐ。
+    ただし英語原文 `src_en` に同じ英単語が含まれていて訳し残した場合は、翻訳漏れとして優先検出する。"""
+    here = Path(__file__).resolve().parent
+    found: set[str] = set()
+    pat = re.compile(r"\b(?:fn|def)\s+([a-z]{3,})\b")
+    for sub, ext in ((here.parent / "src", "*.rs"), (here, "*.py")):
+        if not sub.is_dir():
+            continue
+        for fp in sub.rglob(ext):
+            try:
+                txt = fp.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            for m in pat.finditer(txt):
+                found.add(m.group(1).upper())
+    return found
+
+
+_REPO_FN_ALLOW = _discover_repo_fn_allow()
+_ALPHA_RUN = re.compile(r"[A-Za-zＡ-Ｚａ-ｚ]+")
+_EN_SRC_WORD = re.compile(r"[A-Za-z]+")
+_IDENT_PREV_CHARS = set("_./\\:-#@$`'([{<0123456789０１２３４５６７８９")
+_IDENT_NEXT_CHARS = set("_/\\-([{<)]}>`'0123456789０１２３４５６７８９")
+_CALL_SPAN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\([^()]*\)")
+
+
+def _backtick_mask(s: str) -> list[bool]:
+    """バッククォート `...` で囲まれたコード断片や `fn(arg1, arg2)` の呼び出し引数位置を True にする。"""
+    mask = [False] * len(s)
+    ticks = [i for i, ch in enumerate(s) if ch == "`"]
+    for idx in range(0, len(ticks) - 1, 2):
+        for k in range(ticks[idx], ticks[idx + 1] + 1):
+            mask[k] = True
+    for m in _CALL_SPAN_RE.finditer(s):
+        for k in range(m.start(), m.end()):
+            mask[k] = True
+    return mask
+
+
+def en_leak_spans(s: str, src_en: str = "") -> list[tuple[int, int]]:
+    """日本語の台詞にうっかり混入した一般英単語（stew, already 等）の区間一覧を返す。
+
+    関数名・ファイル名・コード識別子・技術略語・単位・草（www）を除外する規則:
+      1. 3文字以上のみ（1〜2文字の記号・単位・変数 x, fn, rs, AI, OK, M1 等は除外）
+      2. 小文字のみ（`stew`）または先頭のみ大文字（`Stew`）の自然語形のみ
+         （`ALL_CAPS` の略語 `ASR`/`RMS` や、途中に大文字を含む `camelCase`/`PascalCase` の `drawMotif`/`AirState`/`WebGL` は除外）
+      3. 前後に `_` `(` `[` `/` `::` `-` 数字 バッククォート等のコード構文や単位結合が無いこと、
+         直後が `.rs` `.py` `.sin` 等の拡張子・メンバ参照（`.` + ASCII英数字/`_`）でないこと
+      4. `www` 等の笑い表現でないこと
+      5. `LATIN_ALLOW`・`LATIN_READING`・`_CODE_TECH_ALLOW` に登録された技術語・固有名でないこと
+    """
+    import unicodedata
+
+    if not s:
+        return []
+    bt = _backtick_mask(s)
+    src_words = {m.group(0).upper() for m in _EN_SRC_WORD.finditer(src_en or "") if len(m.group(0)) >= 3}
+    n = len(s)
+    spans: list[tuple[int, int]] = []
+    for m in _ALPHA_RUN.finditer(s):
+        st, ed = m.start(), m.end()
+        if any(bt[st:ed]):
+            continue
+        word = unicodedata.normalize("NFKC", m.group(0))
+        if len(word) < 3 or not word.isascii() or not word.isalpha():
+            continue
+        # ALL_CAPS acronym or camelCase / PascalCase identifier -> not an untranslated prose word
+        if word.isupper() or any(ch.isupper() for ch in word[1:]):
+            continue
+        low = word.lower()
+        if set(low) == {"w"}:
+            continue
+        prev_ch = s[st - 1] if st > 0 else ""
+        next_ch = s[ed] if ed < n else ""
+        if prev_ch and prev_ch in _IDENT_PREV_CHARS:
+            continue
+        if next_ch and next_ch in _IDENT_NEXT_CHARS:
+            continue
+        # File extensions / member access (`factcheck.rs`, `Math.sin`, `manzai_en.off`), while keeping sentence-end `stew.`
+        if next_ch in (".", "．") and ed + 1 < n and s[ed + 1].isascii() and (s[ed + 1].isalnum() or s[ed + 1] == "_"):
+            continue
+        # Rust path separator `foo::bar`
+        if s[ed:ed + 2] == "::":
+            continue
+        up = word.upper()
+        if up in LATIN_ALLOW or up in LATIN_READING or up in _CODE_TECH_ALLOW:
+            continue
+        # リポジトリ内の裸の単一語関数名（parse, blit, tokenize 等）は除外。
+        # ただし英語原文 src_en にその単語があり日本語へ訳し忘れた場合（例: smile / warm の訳し漏れ）は検出する。
+        if up in _REPO_FN_ALLOW and up not in src_words:
+            continue
+        spans.append((st, ed))
+    return spans
+
+
+def en_leak_words(s: str, src_en: str = "") -> list[str]:
+    """日本語の台詞に混入した一般英単語（自由の女神モチーフ対象）のリスト。"""
+    return [s[st:ed] for st, ed in en_leak_spans(s, src_en=src_en)]
+
+
+def en_flags(s: str, src_en: str = "") -> list[bool]:
+    """文字ごとに「混入した一般英単語か」。字幕で自由の女神カラー（緑青ミント＋ロイヤルブルー縁）に出す位置。"""
+    flags = [False] * len(s)
+    for st, ed in en_leak_spans(s, src_en=src_en):
+        for k in range(st, ed):
+            flags[k] = True
+    return flags
+
+
+def en_span(s: str, src_en: str = "") -> tuple[int, int] | None:
+    """混入した一般英単語の位置（最初の文字の位置, 最後の文字の次の位置）。無ければ None。"""
+    spans = en_leak_spans(s, src_en=src_en)
+    if not spans:
+        return None
+    return spans[0][0], spans[-1][1]
+
+
+def has_en_leak(s: str, src_en: str = "") -> bool:
+    return bool(en_leak_spans(s, src_en=src_en))
+
+
+def any_leak_span(s: str, src_en: str = "") -> tuple[int, int, str] | None:
+    """中国語(`'zh'`)・ハングル(`'ko'`)・一般英単語(`'en'`)の混入区間 `(start, end, lang)` を返す。
+    中国語・ハングル混入がある行は既存のパンダ／韓国虎の判定を100%優先し、両方無い行のみ一般英単語(`'en'`)を見る。"""
+    z_sp = zh_span(s)
+    if z_sp is not None:
+        flags = zh_flags(s)
+        idx = [i for i, f in enumerate(flags) if f]
+        ko_n = sum(1 for i in idx if is_ko_char(s[i]))
+        cjk_lang = "ko" if (ko_n > 0 and (is_ko_char(s[idx[0]]) or ko_n >= len(idx) - ko_n)) else "zh"
+        return z_sp[0], z_sp[1], cjk_lang
+    e_sp = en_span(s, src_en=src_en)
+    if e_sp is not None:
+        return e_sp[0], e_sp[1], "en"
+    return None
+
+
+def leak_lang(s: str, src_en: str = "") -> str:
+    """言語混入の種別を返す: ハングルなら `'ko'`、中国語なら `'zh'`、一般英単語なら `'en'`、混入なしなら `''`。"""
+    hit = any_leak_span(s, src_en=src_en)
+    return hit[2] if hit is not None else ""
 
 
 def latin_words(s: str) -> list[str]:
@@ -228,8 +665,15 @@ def strip_latin(s: str) -> str:
     return t.strip(" 、")
 
 
+def valid_unicode_text(text: str) -> bool:
+    """Reject a replacement character or an unpaired UTF-16 surrogate; never guess the lost text."""
+    return all(ch != "\ufffd" and not 0xd800 <= ord(ch) <= 0xdfff for ch in text)
+
+
 def clean_line(raw: str, max_chars: int = 60) -> str:
     """LLMの返事から1行だけ取り出す。思考タグ、話者名、引用符、マークダウンを外す。"""
+    if not valid_unicode_text(raw or ""):
+        return ""
     s = _THINK.sub("", raw or "")
     s = s.replace("<think>", "").replace("</think>", "")
     lines = [ln.strip() for ln in s.splitlines() if ln.strip()]
@@ -253,6 +697,75 @@ _QUARK_TAGS = re.compile(r"\[/?(?:ASSISTANT|MONOLOGUE|USER|SYSTEM|TOOL_CALL|TOOL
 _EMOJI_STRIP = re.compile(r"[\U00010000-\U0010FFFF\u2600-\u27BF\uFE00-\uFE0F\u200B-\u200D]")
 
 
+# 実測スロット {描画時間} などを関門で落とさない（2026-12-17）。
+# 原因: clean_en は ASCII 以外を含む英語行を捨てるので、日本語キーの枠を含む英語の下書きが
+# 全部 en_empty で落ちていた。さらに reject_reason は { } を全部 placeholder として落とす。
+# 番組が今 measured_metrics.json で供給している枠だけを通す。止めるには <work>/slot_passthrough.off。
+SLOT_WORK = Path(os.environ.get("NUKUMI_WORK", str(Path.home() / "nukumi_mac_sozai" / "mini_live_work")))
+_SLOT_RE = re.compile(r"[{｛]([^{}｛｝]{1,24})[}｝]")
+
+
+def _norm_slot_key(k: str) -> str:
+    """Rust factcheck::normalize_slot_key と同じ正規化（全角英数→半角、ASCII 小文字、空白除去）。"""
+    out = []
+    for c in k.strip():
+        o = ord(c)
+        if 0xFF21 <= o <= 0xFF3A or 0xFF41 <= o <= 0xFF5A or 0xFF10 <= o <= 0xFF19:
+            c = chr(o - 0xFEE0)
+        if c.isascii():
+            c = c.lower()
+        if c.isspace():
+            continue
+        out.append(c)
+    return "".join(out)
+
+
+def _cast_names() -> list:
+    names = ["PC", "Mac"]
+    try:
+        combo = json.loads((SLOT_WORK / "manzai_combo.json").read_text(encoding="utf-8"))
+        for role in ("robo", "maru3"):
+            n = (combo.get(role) or {}).get("name")
+            if n and n not in names:
+                names.append(str(n))
+    except Exception:
+        pass
+    return names
+
+
+def slot_passthrough_keys() -> set:
+    """いま放送側の実測バンクが埋められる枠（正規化済みキー）。
+    放送バイナリが fb.measurements のスナップショットを書き出すたびに
+    measured_bank_slots.json を更新するので、それを正とする。無い／古い（90秒超）ときだけ
+    measured_metrics.json に戻り、その場合は芸人名（PC / Mac など）を含むキーを外す
+    （旧バイナリは factcheck 前に芸人名を伏せ字へ置換するので、その枠は埋められない）。
+    止める: slot_passthrough.off（全部通さない）/ slot_bank_snapshot.off（常に旧来の判定）。"""
+    if (SLOT_WORK / "slot_passthrough.off").exists():
+        return set()
+    if not (SLOT_WORK / "slot_bank_snapshot.off").exists():
+        try:
+            snap = json.loads((SLOT_WORK / "measured_bank_slots.json").read_text(encoding="utf-8"))
+            if time.time() - float(snap.get("ts", 0)) <= 90:
+                return {_norm_slot_key(str(k)) for k in snap.get("keys", []) if str(k).strip()}
+        except Exception:
+            pass
+    try:
+        import measured_slots as _ms
+        names = _cast_names()
+        return {_norm_slot_key(str(r["key"])) for r in _ms.available(SLOT_WORK)
+                if r.get("key") and not any(n in str(r["key"]) for n in names)}
+    except Exception:
+        return set()
+
+
+def mask_live_slots(s: str) -> str:
+    """供給中の枠 {キー} を取り除いた文字列（判定用。本文は変えない）。"""
+    keys = slot_passthrough_keys()
+    if not keys or not s:
+        return s
+    return _SLOT_RE.sub(lambda m: "" if _norm_slot_key(m.group(1)) in keys else m.group(0), s)
+
+
 def clean_en(raw: str, max_chars: int = 100) -> str:
     """英訳字幕（フラッシュ字幕用）の返事から1行だけ取り出す。使えなければ空文字。
     ASCII の英文だけ通す（かな・漢字・全角が残ったら捨てる）。禁止語は見ない（M1 の fuse が見る）。"""
@@ -272,7 +785,8 @@ def clean_en(raw: str, max_chars: int = 100) -> str:
             s = s[: cut + 1].strip()
     if not s or len(s) > max_chars or not re.search(r"[A-Za-z]", s):
         return ""
-    if any(ord(c) > 126 or ord(c) < 32 for c in s):
+    checked = mask_live_slots(s)
+    if any(ord(c) > 126 or ord(c) < 32 for c in checked):
         return ""
     return s
 
@@ -328,13 +842,15 @@ def reject_reason(line: str, recent: list[str], prev_other: str | None,
     allow_mix=True: 中国語・ハングル混じり（lang_leak / non_jis_kanji）と英字混じり（latin）は落とさない
     （P: 言語混乱もモデル評価のうち）。关亡婆 は allow_mix でも落とす。
     """
+    if not valid_unicode_text(line or ""):
+        return "unicode_corruption"
     if not line or len(norm(line)) < 2:
         return "empty"
     if has_banned_name(line):
         return "banned_name"
     if not _KANA.search(line):
         return "no_kana"
-    if has_unfilled_placeholder(line):
+    if has_unfilled_placeholder(mask_live_slots(line)):
         return "placeholder"
     if has_datetime_or_measured_claim(line):
         return "datetime_claim"

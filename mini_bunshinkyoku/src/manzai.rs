@@ -112,6 +112,8 @@ pub enum LineKind {
     Llm,
     /// MC template line with measured numbers only.
     Mc,
+    /// Live Late-Night House Band (`バンマス`) musical TTS sting (curated vocal-horn scat, not LLM).
+    Band,
 }
 
 impl LineKind {
@@ -120,6 +122,7 @@ impl LineKind {
         match self {
             LineKind::Llm => "manzai_llm",
             LineKind::Mc => "manzai_mc",
+            LineKind::Band => "manzai_band",
         }
     }
 }
@@ -149,9 +152,11 @@ pub struct ManzaiLine {
     pub emotion: String,
     /// Optional SFX cue from autonomy API (none|drumroll|slap|chime|cricket|laugh).
     pub sfx_cue: String,
-    /// Where the Chinese part of a comedian line starts, as a fraction (0..=1) of the subtitle
-    /// (`zh_start` from the orchestrator). Drives the gong (銅鑼) and the panda. None = no Chinese.
+    /// Where the Chinese/Hangul part of a comedian line starts, as a fraction (0..=1) of the subtitle
+    /// (`zh_start` from the orchestrator). Drives the percussion cue and the centre motif. None = no leak.
     pub zh_start: Option<f64>,
+    /// Which language leaked (`"zh"` = Chinese panda + gong, `"ko"` = Hangul Korean tiger + kkwaenggwari; empty when none).
+    pub leak_lang: String,
     /// English flash subtitle for the top centre of the screen (`en` from the orchestrator, written by
     /// the second-stage translation call). Comedian lines only; empty = none. NOT yet inspected: the
     /// air loop runs it through the fuse before use.
@@ -170,6 +175,11 @@ pub struct ManzaiLine {
     pub tendon_rate: Option<f64>,
     /// Optional whitelisted partner backchannel cue (`SAFE_AIZUCHI_CUES` only).
     pub aizuchi: Option<String>,
+    /// Optional House Band musical cue (`rimshot` | `sad_trombone` | `fanfare` | `ko_brass` | `walk_on` | `drumroll` | `outro` | `opener` | `kanedarai` | `yose` | `jackpot` | `cancan` | `best_ten` | `kusudama` | `harisen` | `bon_mawari` | `eyecatch` | `rescue_swing` | `curtain_call`).
+    pub band_cue: String,
+    /// Optional pre-rendered 24 kHz mono 16-bit PCM WAV under `<work>/live_onair/` (<= 30 s).
+    /// Played directly instead of TTS when valid; falls back to normal TTS otherwise.
+    pub wav: Option<String>,
 }
 
 impl ManzaiLine {
@@ -301,6 +311,13 @@ fn json_f64_array(obj: &str, field: &str) -> Vec<f64> {
         .collect()
 }
 
+fn is_hangul_char(ch: char) -> bool {
+    let cp = ch as u32;
+    (0xAC00..=0xD7AF).contains(&cp)
+        || (0x1100..=0x11FF).contains(&cp)
+        || (0x3130..=0x318F).contains(&cp)
+}
+
 /// Parse one spool file body. `None` = malformed (the file is removed and acked as dropped).
 pub fn parse_line(body: &str) -> Option<ManzaiLine> {
     let seq = json_u64(body, "seq")?;
@@ -311,6 +328,7 @@ pub fn parse_line(body: &str) -> Option<ManzaiLine> {
     }
     let kind = match json_str(body, "kind").as_deref() {
         Some("mc") => LineKind::Mc,
+        Some("band") => LineKind::Band,
         Some("llm") | None => LineKind::Llm,
         Some(_) => return None,
     };
@@ -341,6 +359,29 @@ pub fn parse_line(body: &str) -> Option<ManzaiLine> {
         } else {
             None
         },
+        leak_lang: if kind == LineKind::Llm {
+            match json_str(body, "leak_lang")
+                .map(|s| s.trim().to_ascii_lowercase())
+                .as_deref()
+            {
+                Some("ko") => "ko".to_string(),
+                Some("zh") => "zh".to_string(),
+                Some("en") => "en".to_string(),
+                _ => {
+                    let disp = json_str(body, "text").unwrap_or_default();
+                    let disp = disp.split_once('｜').map(|(d, _)| d).unwrap_or(&disp);
+                    if disp.chars().any(is_hangul_char) {
+                        "ko".to_string()
+                    } else if json_f64(body, "zh_start").is_some() {
+                        "zh".to_string()
+                    } else {
+                        String::new()
+                    }
+                }
+            }
+        } else {
+            String::new()
+        },
         voice: if kind == LineKind::Llm {
             VoiceOverride::new(
                 json_f64(body, "voice_rate"),
@@ -360,7 +401,7 @@ pub fn parse_line(body: &str) -> Option<ManzaiLine> {
         } else {
             0
         },
-        gap_ms: if kind == LineKind::Llm {
+        gap_ms: if matches!(kind, LineKind::Llm | LineKind::Band) {
             json_f64(body, "gap_ms")
                 .filter(|v| v.is_finite())
                 .map(|v| (v.round() as i32).clamp(-220, 1200))
@@ -381,6 +422,125 @@ pub fn parse_line(body: &str) -> Option<ManzaiLine> {
         } else {
             None
         },
+        band_cue: json_str(body, "band_cue")
+            .map(|t| t.trim().to_ascii_lowercase())
+            .unwrap_or_default(),
+        wav: json_str(body, "wav")
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty()),
+    })
+}
+
+/// Hard limits for external pre-rendered WAVs under `<work>/live_onair/`.
+pub const LIVE_ONAIR_WAV_SR: u32 = 24_000;
+pub const LIVE_ONAIR_WAV_MAX_SECS: usize = 30;
+pub const LIVE_ONAIR_WAV_MAX_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Build lip-sync mouth spans from 24 kHz mono PCM amplitude (40 ms windows).
+pub fn mouth_spans_from_pcm(pcm: &[i16], sr: u32) -> Vec<crate::kuda::MouthSpan> {
+    if pcm.is_empty() || sr == 0 {
+        return Vec::new();
+    }
+    let win = ((sr as usize) * 40 / 1000).max(1);
+    let mut out: Vec<crate::kuda::MouthSpan> = Vec::new();
+    let mut idx = 0usize;
+    while idx < pcm.len() {
+        let end = (idx + win).min(pcm.len());
+        let slice = &pcm[idx..end];
+        let sum_sq: f64 = slice.iter().map(|&s| {
+            let v = s as f64 / 32768.0;
+            v * v
+        }).sum();
+        let rms = (sum_sq / slice.len() as f64).sqrt() as f32;
+        let (shape, depth) = if rms < 0.015 {
+            ("-", 0.0)
+        } else if rms < 0.045 {
+            ("u", 0.45)
+        } else if rms < 0.10 {
+            ("e", 0.70)
+        } else {
+            ("a", (rms * 5.0).clamp(0.75, 1.0))
+        };
+        let start_ms = (idx as u64 * 1000 / sr as u64) as u32;
+        let end_ms = ((end as u64 * 1000 / sr as u64) as u32).max(start_ms + 1);
+        if let Some(last) = out.last_mut() {
+            if last.shape == shape {
+                last.end_ms = end_ms;
+                last.depth = last.depth.max(depth);
+                idx = end;
+                continue;
+            }
+        }
+        out.push(crate::kuda::MouthSpan {
+            start_ms,
+            end_ms,
+            shape,
+            depth,
+        });
+        idx = end;
+    }
+    out
+}
+
+/// Load and validate a pre-rendered LIVE WAV from `<work>/live_onair/`.
+/// Strictly enforces: path canonicalizes inside `<work>/live_onair/`, regular file <= 2 MiB,
+/// 24 kHz mono 16-bit PCM, non-empty, <= 30 s, non-silent, and RMS within safe ceiling.
+pub fn load_live_onair_wav(
+    work_dir: &Path,
+    wav_spec: &str,
+) -> Result<crate::kuda::TimedUtterance, &'static str> {
+    let spec = wav_spec.trim();
+    if spec.is_empty() {
+        return Err("empty_path");
+    }
+    let base_dir = work_dir.join("live_onair");
+    let canon_base = fs::canonicalize(&base_dir).map_err(|_| "dir_missing")?;
+    let candidate = if Path::new(spec).is_absolute() {
+        PathBuf::from(spec)
+    } else if spec.starts_with("live_onair/") {
+        work_dir.join(spec)
+    } else {
+        base_dir.join(spec)
+    };
+    let canon_path = fs::canonicalize(&candidate).map_err(|_| "not_found")?;
+    if !canon_path.starts_with(&canon_base) || !canon_path.is_file() {
+        return Err("outside_live_onair");
+    }
+    let meta = fs::metadata(&canon_path).map_err(|_| "stat_failed")?;
+    if meta.len() > LIVE_ONAIR_WAV_MAX_BYTES {
+        return Err("file_too_large");
+    }
+    let bytes = fs::read(&canon_path).map_err(|_| "read_failed")?;
+    let (sr, pcm) = crate::audio::decode_wav_mono16(&bytes)?;
+    if sr != LIVE_ONAIR_WAV_SR {
+        return Err("bad_sample_rate");
+    }
+    if pcm.is_empty() {
+        return Err("empty_pcm");
+    }
+    if pcm.len() > (LIVE_ONAIR_WAV_SR as usize) * LIVE_ONAIR_WAV_MAX_SECS {
+        return Err("too_long");
+    }
+    let peak = pcm.iter().map(|&s| s.unsigned_abs()).max().unwrap_or(0);
+    if peak == 0 {
+        return Err("silent");
+    }
+    let sum_sq: f64 = pcm.iter().map(|&s| {
+        let v = s as f64 / 32768.0;
+        v * v
+    }).sum();
+    let rms = (sum_sq / pcm.len() as f64).sqrt();
+    if !rms.is_finite() || rms > 0.85 {
+        return Err("peak_over");
+    }
+    let mouth = mouth_spans_from_pcm(&pcm, sr);
+    Ok(crate::kuda::TimedUtterance {
+        voice_route: "LIVE_WAV",
+        sr,
+        pcm,
+        beep_ranges: Vec::new(),
+        mora_starts_ms: Vec::new(),
+        mouth,
     })
 }
 
@@ -485,13 +645,20 @@ pub struct ManzaiGate {
     ack: PathBuf,
     off_file: PathBuf,
     mc_off_file: PathBuf,
+    band_off_file: PathBuf,
     voice_off_file: PathBuf,
     speed_file: PathBuf,
+    /// Timing log (2026-12-17): `<work>/manzai_sender_timing.jsonl`. Observation only.
+    timing: PathBuf,
+    /// seq -> pickup time (ms) for lines taken but not yet queued/dropped.
+    timing_picked: std::collections::HashMap<u64, u64>,
     env_on: bool,
     env_mc_on: bool,
+    env_band_on: bool,
     env_voice_on: bool,
     on: bool,
     mc_on: bool,
+    band_on: bool,
     voice_on: bool,
     last_switch_check: Option<Instant>,
     last_poll: Option<Instant>,
@@ -502,17 +669,22 @@ impl ManzaiGate {
     pub fn new(work_dir: &Path) -> Self {
         Self {
             spool: work_dir.join("manzai_spool"),
+            timing: work_dir.join("manzai_sender_timing.jsonl"),
+            timing_picked: std::collections::HashMap::new(),
             ack: work_dir.join("manzai_ack.jsonl"),
             off_file: work_dir.join("manzai.off"),
             mc_off_file: work_dir.join("manzai_mc.off"),
+            band_off_file: work_dir.join("house_band.off"),
             env_on: env_allows("MANZAI"),
             env_mc_on: env_allows("MANZAI_MC"),
+            env_band_on: env_allows("MANZAI_BAND"),
             env_voice_on: env_allows("MANZAI_VOICE_MAP"),
             voice_on: true,
             voice_off_file: work_dir.join("manzai_voice_map.off"),
             speed_file: work_dir.join("manzai_speed"),
             on: true,
             mc_on: true,
+            band_on: true,
             last_switch_check: None,
             last_poll: None,
             last_line: None,
@@ -529,6 +701,7 @@ impl ManzaiGate {
         self.last_switch_check = Some(now);
         self.on = self.env_on && !self.off_file.exists();
         self.mc_on = self.env_mc_on && !self.mc_off_file.exists();
+        self.band_on = self.env_band_on && !self.band_off_file.exists();
         self.voice_on = self.env_voice_on && !self.voice_off_file.exists();
     }
 
@@ -606,13 +779,59 @@ impl ManzaiGate {
                 self.ack(line.seq, "skipped", "killswitch_manzai_mc", 0, 0);
                 continue;
             }
+            if line.kind == LineKind::Band && !self.band_on {
+                self.ack(line.seq, "skipped", "killswitch_house_band", 0, 0);
+                continue;
+            }
             match line.role.as_str() {
                 "robo" => crate::roles::register_cast(&line.speaker, crate::roles::Role::Robo),
                 "maru3" => crate::roles::register_cast(&line.speaker, crate::roles::Role::Maru3),
                 _ => {}
             }
             self.last_line = Some(now);
+            let t = now_ms();
+            if line.seq > 0 {
+                self.timing_picked.insert(line.seq, t);
+                if self.timing_picked.len() > 256 {
+                    let cutoff = t.saturating_sub(600_000);
+                    self.timing_picked.retain(|_, &mut v| v >= cutoff);
+                }
+            }
+            self.timing_write(line.seq, "picked", t);
             return Some(line);
+        }
+    }
+
+    /// Append one timing event. Never affects air behaviour (errors ignored).
+    fn timing_write(&self, seq: u64, ev: &str, ts_ms: u64) {
+        if let Ok(meta) = fs::metadata(&self.timing) {
+            if meta.len() > 8 * 1024 * 1024 {
+                let _ = fs::rename(&self.timing, self.timing.with_extension("jsonl.1"));
+            }
+        }
+        let picked = self.timing_picked.get(&seq).copied().unwrap_or(0);
+        let since = if picked > 0 && ts_ms >= picked { ts_ms - picked } else { 0 };
+        let line = format!(
+            "{{\"seq\":{},\"ev\":\"{}\",\"ts_ms\":{},\"since_picked_ms\":{},\"spool_written_ms\":{}}}\n",
+            seq,
+            ev,
+            ts_ms,
+            since,
+            seq / 10
+        );
+        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&self.timing) {
+            let _ = f.write_all(line.as_bytes());
+        }
+    }
+
+    /// Timing event for a taken manzai line (`synth_start`, `synth_end`, `queued`, `dropped`).
+    pub fn timing(&mut self, seq: u64, ev: &str) {
+        if seq == 0 {
+            return;
+        }
+        self.timing_write(seq, ev, now_ms());
+        if ev == "queued" || ev == "dropped" {
+            self.timing_picked.remove(&seq);
         }
     }
 
@@ -645,6 +864,51 @@ impl ManzaiGate {
                 self.ack(seq, "dropped", &why, 0, 0);
             }
         }
+    }
+
+    /// Ack every manzai seq that the previous air process took with it, as "dropped"
+    /// ("restart_lost"). A line the old process had already pulled from the spool and acked
+    /// "queued" (but never "aired") is gone once that process exits, yet the orchestrator
+    /// keeps waiting for it (its 60 s air timeout) and writes nothing new meanwhile: that
+    /// wait was most of the dead air after every binary deploy or ffmpeg-exit restart.
+    /// Call once at startup, before taking any line. Only "queued" acks newer than
+    /// max_age_ms count; older ones the orchestrator has already given up on.
+    pub fn release_lost_on_restart(&self, now_ms: u64, max_age_ms: u64) -> Vec<u64> {
+        let Ok(bytes) = fs::read(&self.ack) else {
+            return Vec::new();
+        };
+        let tail = &bytes[bytes.len().saturating_sub(ACK_KEEP_BYTES as usize)..];
+        let text = String::from_utf8_lossy(tail);
+        let mut order: Vec<u64> = Vec::new();
+        let mut state: std::collections::HashMap<u64, (bool, u64)> =
+            std::collections::HashMap::new();
+        for ln in text.lines() {
+            let Some(seq) = json_u64(ln, "seq").filter(|s| *s > 0) else {
+                continue;
+            };
+            let Some(st) = json_str(ln, "status") else {
+                continue;
+            };
+            let ts = json_u64(ln, "ts_ms").unwrap_or(0);
+            let e = state.entry(seq).or_insert_with(|| {
+                order.push(seq);
+                (false, 0)
+            });
+            match st.as_str() {
+                "aired" | "dropped" | "skipped" => e.0 = true,
+                "queued" if e.1 == 0 => e.1 = ts,
+                _ => {}
+            }
+        }
+        let mut lost = Vec::new();
+        for seq in order {
+            let (terminal, queued_ts) = state[&seq];
+            if !terminal && queued_ts > 0 && now_ms.saturating_sub(queued_ts) <= max_age_ms {
+                self.ack(seq, "dropped", "restart_lost", 0, 0);
+                lost.push(seq);
+            }
+        }
+        lost
     }
 }
 
@@ -953,5 +1217,165 @@ mod tests {
         let (c1, c2) = pick_musical_aizuchi(&l1.speaker, &l1.text, Some(1.06), l1.aizuchi.as_deref());
         assert_eq!(c1, "ん？");
         assert_eq!(c2, "えっ？");
+    }
+
+    #[test]
+    fn restart_releases_only_recent_queued_lines_that_never_aired() {
+        let work = tmp_work("restart_lost");
+        let now = 10_000_000u64;
+        let lines = [
+            format!(r#"{{"seq":11,"status":"queued","reason":"","ts_ms":{},"aired_ts_ms":0,"dur_ms":0}}"#, now - 9_000),
+            format!(r#"{{"seq":11,"status":"aired","reason":"","ts_ms":{},"aired_ts_ms":1,"dur_ms":4000}}"#, now - 8_000),
+            format!(r#"{{"seq":12,"status":"queued","reason":"","ts_ms":{},"aired_ts_ms":0,"dur_ms":0}}"#, now - 5_000),
+            format!(r#"{{"seq":13,"status":"queued","reason":"","ts_ms":{},"aired_ts_ms":0,"dur_ms":0}}"#, now - 500_000),
+            format!(r#"{{"seq":14,"status":"queued","reason":"","ts_ms":{},"aired_ts_ms":0,"dur_ms":0}}"#, now - 4_000),
+            format!(r#"{{"seq":14,"status":"dropped","reason":"persona_drift","ts_ms":{},"aired_ts_ms":0,"dur_ms":0}}"#, now - 3_000),
+            format!(r#"{{"seq":15,"status":"queued","reason":"","ts_ms":{},"aired_ts_ms":0,"dur_ms":0}}"#, now - 1_000),
+        ];
+        fs::write(work.join("manzai_ack.jsonl"), lines.join("
+") + "
+").unwrap();
+        let g = ManzaiGate::new(&work);
+        assert_eq!(g.release_lost_on_restart(now, 120_000), vec![12, 15]);
+        let ack = fs::read_to_string(work.join("manzai_ack.jsonl")).unwrap();
+        assert!(ack.contains(r#""seq":12,"status":"dropped","reason":"restart_lost""#), "{}", ack);
+        // A second start finds nothing left to release.
+        assert!(g.release_lost_on_restart(now + 1, 120_000).is_empty());
+        // No ack file at all is inert.
+        let _ = fs::remove_file(work.join("manzai_ack.jsonl"));
+        assert!(g.release_lost_on_restart(now, 120_000).is_empty());
+        let _ = fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn house_band_line_parses_and_respects_kill_switch() {
+        let raw = r##"{"seq":99,"round":3,"speaker":"バンマス","text":"♪ バダム、ツッ！｜ばだむ、つっ！","kind":"band","brain":"House Band / KUDA Brass","topic":"t","role":"band","band_cue":"rimshot","gap_ms":-45,"en":"[House Band] Ba-dum, tss!"}"##;
+        let parsed = parse_line(raw).expect("parse band line");
+        assert_eq!(parsed.kind, LineKind::Band);
+        assert_eq!(parsed.kind.src_tag(), "manzai_band");
+        assert_eq!(parsed.band_cue, "rimshot");
+        assert_eq!(parsed.gap_ms, Some(-45));
+        assert_eq!(parsed.en, "[House Band] Ba-dum, tss!");
+
+        let work = tmp_work("house_band_gate");
+        let spool = work.join("manzai_spool");
+        fs::create_dir_all(&spool).unwrap();
+        fs::write(work.join("house_band.off"), "").unwrap();
+        fs::write(spool.join("0000000000000099.json"), raw).unwrap();
+        let mut g = ManzaiGate::new(&work);
+        assert_eq!(g.take_next(Instant::now()), None);
+        let ack = fs::read_to_string(work.join("manzai_ack.jsonl")).unwrap();
+        assert!(ack.contains("killswitch_house_band"), "{ack}");
+        let _ = fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn leak_lang_identifies_hangul_for_korean_motif_and_chinese_for_panda() {
+        let ko_explicit = parse_line(
+            r#"{"seq":1,"speaker":"Mac","text":"ワシ사랑やで｜わしさらんやで","kind":"llm","zh_start":0.28,"leak_lang":"ko"}"#,
+        )
+        .unwrap();
+        assert_eq!(ko_explicit.zh_start, Some(0.28));
+        assert_eq!(ko_explicit.leak_lang, "ko");
+
+        // Auto-fallback when leak_lang is omitted on a Hangul line
+        let ko_inferred = parse_line(
+            r#"{"seq":2,"speaker":"PC","text":"ボクの冷蔵庫は진짜すごいです","kind":"llm","zh_start":0.4}"#,
+        )
+        .unwrap();
+        assert_eq!(ko_inferred.leak_lang, "ko");
+
+        // Chinese line defaults to zh
+        let zh = parse_line(
+            r#"{"seq":3,"speaker":"Mac","text":"ワシ这个ええやろ","kind":"llm","zh_start":0.25}"#,
+        )
+        .unwrap();
+        assert_eq!(zh.leak_lang, "zh");
+
+        // Prose English word leak ("stew") carries leak_lang="en" for Statue of Liberty
+        let en = parse_line(
+            r#"{"seq":4,"speaker":"Mac","text":"ワシのstewやん｜わしのえすてぃーいーだぶりゅーやん","kind":"llm","zh_start":0.33,"leak_lang":"en"}"#,
+        )
+        .unwrap();
+        assert_eq!(en.zh_start, Some(0.33));
+        assert_eq!(en.leak_lang, "en");
+    }
+
+    fn make_test_wav(sr: u32, samples: &[i16]) -> Vec<u8> {
+        let data_bytes = (samples.len() * 2) as u32;
+        let mut buf = Vec::with_capacity(44 + data_bytes as usize);
+        buf.extend_from_slice(b"RIFF");
+        buf.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        buf.extend_from_slice(b"WAVE");
+        buf.extend_from_slice(b"fmt ");
+        buf.extend_from_slice(&16u32.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        buf.extend_from_slice(&1u16.to_le_bytes()); // mono
+        buf.extend_from_slice(&sr.to_le_bytes());
+        buf.extend_from_slice(&(sr * 2).to_le_bytes());
+        buf.extend_from_slice(&2u16.to_le_bytes());
+        buf.extend_from_slice(&16u16.to_le_bytes());
+        buf.extend_from_slice(b"data");
+        buf.extend_from_slice(&data_bytes.to_le_bytes());
+        for &s in samples {
+            buf.extend_from_slice(&s.to_le_bytes());
+        }
+        buf
+    }
+
+    #[test]
+    fn parse_line_reads_optional_wav() {
+        let body = r#"{"seq":1,"speaker":"Mac","text":"テスト","wav":"live_onair/test.wav"}"#;
+        let line = parse_line(body).unwrap();
+        assert_eq!(line.wav.as_deref(), Some("live_onair/test.wav"));
+
+        let body2 = r#"{"seq":2,"speaker":"Mac","text":"テスト"}"#;
+        let line2 = parse_line(body2).unwrap();
+        assert_eq!(line2.wav, None);
+    }
+
+    #[test]
+    fn load_live_onair_wav_validates_and_builds_mouth() {
+        let tmp = std::env::temp_dir().join(format!("live_onair_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let dir = tmp.join("live_onair");
+        fs::create_dir_all(&dir).unwrap();
+
+        // Valid 24 kHz mono 16-bit sine wave (0.2 s)
+        let samples: Vec<i16> = (0..4800)
+            .map(|i| (((i as f64) * 440.0 * 2.0 * std::f64::consts::PI / 24000.0).sin() * 8000.0) as i16)
+            .collect();
+        let good = dir.join("ok.wav");
+        fs::write(&good, make_test_wav(24000, &samples)).unwrap();
+
+        // Relative filename, live_onair/ prefix, and absolute path all work
+        let u1 = load_live_onair_wav(&tmp, "ok.wav").unwrap();
+        assert_eq!(u1.sr, 24000);
+        assert_eq!(u1.pcm.len(), 4800);
+        assert!(!u1.mouth.is_empty());
+        assert_eq!(u1.voice_route, "LIVE_WAV");
+        assert!(load_live_onair_wav(&tmp, "live_onair/ok.wav").is_ok());
+        assert!(load_live_onair_wav(&tmp, good.to_str().unwrap()).is_ok());
+
+        // Path outside live_onair/ is rejected
+        let outside = tmp.join("escape.wav");
+        fs::write(&outside, make_test_wav(24000, &samples)).unwrap();
+        assert_eq!(load_live_onair_wav(&tmp, "../escape.wav").err(), Some("outside_live_onair"));
+        assert_eq!(load_live_onair_wav(&tmp, outside.to_str().unwrap()).err(), Some("outside_live_onair"));
+
+        // Wrong sample rate rejected
+        let bad_sr = dir.join("sr16k.wav");
+        fs::write(&bad_sr, make_test_wav(16000, &samples)).unwrap();
+        assert_eq!(load_live_onair_wav(&tmp, "sr16k.wav").err(), Some("bad_sample_rate"));
+
+        // Silent WAV rejected
+        let silent = dir.join("silent.wav");
+        fs::write(&silent, make_test_wav(24000, &vec![0i16; 2400])).unwrap();
+        assert_eq!(load_live_onair_wav(&tmp, "silent.wav").err(), Some("silent"));
+
+        // Missing file rejected
+        assert_eq!(load_live_onair_wav(&tmp, "missing.wav").err(), Some("not_found"));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

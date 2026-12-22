@@ -38,6 +38,7 @@ SWITCHBOT_API_BASE = "https://api.switch-bot.com/v1.1"
 DEFAULT_POLL_SEC = 50.0  # 3 plugs * (86400 / 50) = 5,184 req/day (< 10,000 free quota)
 MIN_POLL_SEC = 20.0
 HTTP_TIMEOUT_SEC = 8.0
+POWER_CARRY_SEC = 240.0
 
 _TOK_LOCK = threading.Lock()
 _KEY_TO_FIELD = {
@@ -305,6 +306,18 @@ def poll_once(cfg: dict[str, Any], work: Path | None = None, *, fetcher=get_plug
 
     if all(v is None for v in readings.values()):
         return None
+
+    # 1台ぶんのAPI取りこぼしで画面の数値が一瞬消えるのを防ぐ:
+    # 失敗したプラグは直前の実測値（POWER_CARRY_SEC 以内）を引き継ぐ。
+    if work is not None:
+        try:
+            prev = json.loads((Path(work) / "power_watts.json").read_text())
+            if time.time() - float(prev.get("ts", 0)) <= POWER_CARRY_SEC:
+                for key in ("mac", "pc", "total", "m1"):
+                    if ids[key] and readings[key] is None and prev.get(f"{key}_w") is not None:
+                        readings[key] = float(prev[f"{key}_w"])
+        except (OSError, ValueError, TypeError):
+            pass
 
     payload = compute_watts(
         mac_w=readings["mac"],

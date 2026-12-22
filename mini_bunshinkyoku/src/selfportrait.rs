@@ -69,12 +69,6 @@ impl Who {
             Who::Pc => "PC",
         }
     }
-    fn file(self) -> &'static str {
-        match self {
-            Who::Mac => "mac.svg",
-            Who::Pc => "pc.svg",
-        }
-    }
     /// The slot's box on the panel `(x, width)`. Mac left, PC right; both stand on the same floor.
     fn slot_box(self) -> (f32, f32) {
         match self {
@@ -1007,6 +1001,7 @@ impl Panel {
         (String::new(), "Mac & PC live coding (SVG)".to_string())
     }
 
+    #[cfg(test)]
     fn header(&self) -> String {
         let (ja, en) = self.header_pair();
         if ja.is_empty() { en } else if en.is_empty() { ja } else { format!("{ja}  {en}") }

@@ -88,6 +88,18 @@ class GuardTest(unittest.TestCase):
         self.assertEqual(guard.tts_reading("Macの歯は強い", names), "まっくの歯は強い")
         self.assertEqual(guard.tts_reading("M6のLLMは0.3秒", names), "えむしっくすのえるえるえむわ0.3秒")
 
+    def test_tts_reading_normalizes_summit_mc_hazards_and_preserves_beep_words(self):
+        names = {mc.CHAR[k]: mc.KANA[k] for k in L.KEYS}
+        # Quotes, circled numbers, particles after quotes, units, tech terms, wave dashes, small ヶ, orphaned ー
+        self.assertEqual(guard.tts_reading("「回転寿司」は人気", names), "回転寿司わ人気")
+        self.assertEqual(guard.tts_reading("世界格闘技②ムエタイは激戦", names), "世界格闘技にムエタイは激戦")
+        self.assertEqual(guard.tts_reading("世界格闘技②は激戦", names), "世界格闘技にわ激戦")
+        self.assertEqual(guard.tts_reading("ワシが「筋」を通している。", names), "ワシが筋を通している。")
+        self.assertEqual(guard.tts_reading("PythonとWebGL2で60fps・6.2ms・0.01W", names), "ぱいそんとうぇぶじーえるつーで60ふれーむ・6.2みりびょう・0.01わっと")
+        self.assertEqual(guard.tts_reading("visualとlogicの2〜12層、ほんま〜！", names), "びじゅあるとろじっくの2から12層、ほんまー！")
+        self.assertEqual(guard.tts_reading("3ヶ月のWi-FiはXで同時配信", names), "3かげつのわいふぁいわえっくすで同時配信")
+        self.assertEqual(guard.tts_reading("ーあぁ、んー、っー、3ー、ねぇ※", names), "あー、ん、っ、3、ねぇ")
+
     def test_rut(self):
         same = ["ワシは冷蔵庫や、冷蔵庫の中で寝とるんや"] * 10
         self.assertTrue(guard.in_rut(same))

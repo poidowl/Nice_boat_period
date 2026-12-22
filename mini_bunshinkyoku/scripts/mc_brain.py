@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 import re
 import time
 import urllib.error
@@ -31,7 +32,8 @@ MC_SYSTEM_BASE = (
     "絶対ルール:\n"
     "- 自然な関西弁の日本語だけで1文（55文字以内）。定型文は使わず毎回自分の言葉で話す。\n"
     "- IPアドレス・URL・ファイルパス・キー・トークン・変数名・関数名・絵文字は絶対禁止。\n"
-    "- コード更新のときは、プログラム用語をそのまま読まず、画面上の動きや見た目がどう進化したかに噛み砕いて伝える。"
+    "- コード更新のときは、プログラム用語をそのまま読まず、画面上の動きや見た目がどう進化したかに噛み砕いて伝える。\n"
+    "- 裏側データの具体的な数値（行数・秒数・ワット数・回数・フレーム数など）はそのまま言わず、勢いや変化の感触に噛み砕いて伝える。"
 )
 
 _PREFIX_RE = re.compile(r"^(?:司会|ぬくみ|MC|ホスト)\s*[：:]\s*")
@@ -111,8 +113,198 @@ _TECH_KANA: tuple[tuple[re.Pattern[str], str], ...] = tuple(
         ("cache", "キャッシュ"),
         ("frame", "フレーム"),
         ("pixel", "ピクセル"),
+        ("visuals", "ビジュアル"),
+        ("visual", "ビジュアル"),
+        ("logic", "ロジック"),
+        ("layers", "レイヤー"),
+        ("layer", "レイヤー"),
+        ("stage", "ステージ"),
+        ("engine", "エンジン"),
+        ("arena", "アリーナ"),
+        ("state", "ステート"),
+        ("webgl2", "ウェブジーエル"),
+        ("webgl", "ウェブジーエル"),
+        ("glsl", "シェーダー"),
+        ("gemma", "ジェマ"),
+        ("fps", "フレームレート"),
     )
 )
+
+# factcheck.rs (`contains_claim_number`) と同一基準の非数値技術名・慣用句リスト。
+# 司会 LLM (`kind="llm"`) が未検証の生数値を口走って放送上で『LLMあるある、数値の捏造です』が
+# 誤貼付されるのを未然に防ぎ、None を返して検証済みテンプレ司会 (`kind="mc"`) へクリーンに委ねる。
+_NON_NUMERIC_TECH_TERMS = (
+    "Gefo4060", "RTX4060", "RTX4090", "WebGL2", "Q4_K_XL", "Q3_K_XL",
+    "Qwen4", "Qwen3", "35B", "30B", "A3B", "4060",
+    "M1", "M2", "M3", "M4", "M5", "M6", "3D", "2D", "4K", "8K",
+)
+_NON_NUMERIC_IDIOMS = (
+    "統一", "兆候", "前兆", "七味唐辛子", "七味", "三味線", "八百長", "四苦八苦",
+    "千鳥足", "千載一遇", "十人十色", "十中八九", "百発百中", "百も承知", "一期一会",
+    "一石二鳥", "ワシら二人", "万が一", "万歳", "万全", "万能", "万年", "十二分", "十分",
+    "一番", "一緒", "一人", "一言", "一つ", "一旦", "一瞬", "一杯", "一気", "一生",
+    "一応", "一歩", "一発", "一息", "一晩", "一筋", "一面", "一変", "一斉", "一択",
+    "一途", "一流", "一般", "一環", "一礼", "一蹴", "一掃", "一新", "一転", "一線",
+    "一目", "一直線", "一休み", "一段落", "一安心", "二の次", "二言目", "三言目", "一丁目",
+)
+_KANJI_NUMS = set("零〇一二三四五六七八九十百千万億兆")
+_UNIT_STARTS = set("秒分時日週月年回度人円割個本枚件台倍点歳匹杯%％ワパキメギデ")
+
+
+# --- factcheck v2 (Rust factcheck.rs `contains_quantity_claim_v2` と同じ構造判定) ---
+# 数値主張＝「量の表現」として構造で定義する。止め方: ~/nukumi_autofix/factcheck_v2.off（旧判定へ戻す）
+_Q_UNITS_JP = (
+    "ミリ秒", "マイクロ秒", "ナノ秒", "キロバイト", "メガバイト", "ギガバイト", "パーセント", "トークン",
+    "フレーム", "ピクセル", "バイト", "ワット", "ボルト", "アンペア", "ヘルツ", "パスカル", "メートル",
+    "インチ", "グラム", "秒間", "時間", "分間", "週間", "年間", "秒", "分", "時", "日", "週",
+    "月", "年", "行", "度", "円", "倍", "割", "%", "個",
+)
+_Q_UNITS_LATIN = frozenset(
+    ["msec", "ms", "sec", "s", "fps", "hz", "khz", "mhz", "ghz", "kb", "mb", "gb", "tb", "w", "kw", "px", "db", "%"]
+)
+_KD = set("〇零一二三四五六七八九")
+_KM = set("十百千万億兆")
+
+
+def _v2_enabled() -> bool:
+    return not (Path.home() / "nukumi_autofix" / "factcheck_v2.off").exists()
+
+
+def _is_latin(c: str) -> bool:
+    return c.isascii() and (c.isalpha() or c == "_")
+
+
+def _is_kata(c: str) -> bool:
+    return "\u30a1" <= c <= "\u30fa" or c in "ヴヵヶ"
+
+
+def _is_kanji(c: str) -> bool:
+    return "\u4e00" <= c <= "\u9fff"
+
+
+def _unit_end(cs: str, j: int):
+    for u in _Q_UNITS_JP:
+        if cs.startswith(u, j):
+            return j + len(u)
+    return None
+
+
+def contains_quantity_claim_v2(s: str) -> bool:
+    cs = "".join(chr(ord(c) - 0xFEE0) if "\uff01" <= c <= "\uff5e" else c for c in s)
+    n = len(cs)
+    i = 0
+    dec = lambda c: c.isascii() and c.isdigit()
+    while i < n:
+        c = cs[i]
+        if c == "#" and i + 1 < n and cs[i + 1] in "0123456789abcdefABCDEF":
+            k = i + 1
+            while k < n and cs[k] in "0123456789abcdefABCDEF":
+                k += 1
+            if k - i - 1 in (3, 4, 6, 8):
+                i = k
+                continue
+        if (c == "0" and i + 2 < n and cs[i + 1] in "xX" and cs[i + 2] in "0123456789abcdefABCDEF"
+                and not (i > 0 and (dec(cs[i - 1]) or _is_latin(cs[i - 1])))):
+            k = i + 2
+            while k < n and cs[k] in "0123456789abcdefABCDEF":
+                k += 1
+            i = k
+            continue
+        if dec(c):
+            st = i
+            i += 1
+            while i < n:
+                if dec(cs[i]) or (cs[i] == "," and i + 1 < n and dec(cs[i + 1])):
+                    i += 1
+                elif cs[i] == "." and i + 1 < n and dec(cs[i + 1]):
+                    i += 1
+                else:
+                    break
+            prev = cs[st - 1] if st > 0 else None
+            if prev is not None and _is_latin(prev):
+                k = st - 1
+                while k > 0 and _is_latin(cs[k - 1]):
+                    k -= 1
+                prefix = cs[k:st]
+                trailing_latin = i < n and _is_latin(cs[i])
+                more_digits = i < n and dec(cs[i])
+                joined_before = k > 0 and cs[k - 1] in "-_."
+                parameter_value = (not trailing_latin and not more_digits and not joined_before
+                                   and len(prefix) >= 6 and prefix.isascii() and prefix.isalpha() and prefix.islower())
+                while i < n and (_is_latin(cs[i]) or dec(cs[i])):
+                    i += 1
+                if parameter_value:
+                    return True
+                continue
+            if prev in ("-", ".", "_") and st >= 2 and _is_latin(cs[st - 2]):
+                continue
+            if i < n and _is_latin(cs[i]):
+                k = i
+                while k < n and _is_latin(cs[k]):
+                    k += 1
+                if cs[i:k].lower() in _Q_UNITS_LATIN and not (k < n and dec(cs[k])):
+                    return True
+                i = k
+                while i < n and dec(cs[i]):
+                    i += 1
+                continue
+            return True
+        if c == "ゼ" and cs.startswith("ゼロ", i):
+            st = i
+            i += 2
+            if (st > 0 and _is_kata(cs[st - 1])) or (i < n and _is_kata(cs[i])):
+                continue
+            if i < n and _is_kanji(cs[i]) and _unit_end(cs, i) is None:
+                continue
+            return True
+        if c in _KD or c in _KM:
+            st = i
+            while i < n and (cs[i] in _KD or cs[i] in _KM):
+                i += 1
+            num = cs[st:i]
+            e = _unit_end(cs, i)
+            if e is not None:
+                lexical = (cs[e - 1] == "分" and num in ("十", "十二")
+                           and not (e < n and cs[e] in "後前間経ほく以未"))
+                if not lexical:
+                    return True
+                continue
+            compound = len(num) >= 2 and any(ch in _KM for ch in num) and not (num[0] in "万億兆")
+            if compound:
+                return True
+            continue
+        i += 1
+    return False
+
+
+def has_unverified_numeric_claim(text: str) -> bool:
+    """Rust `factcheck::contains_claim_number` と同じ判定で未検証の数値主張や未展開スロットを検出する。"""
+    s = str(text or "").strip()
+    if not s:
+        return False
+    if _v2_enabled():
+        t = s
+        if any(c in t for c in "{}｛｝") or "〇〇" in t or "◯◯" in t:
+            return True
+        return contains_quantity_claim_v2(t)
+    if any(c in s for c in "{}｛｝") or "〇〇" in s or "◯◯" in s:
+        return True
+    for term in _NON_NUMERIC_TECH_TERMS:
+        s = re.sub(rf"(?<![A-Za-z0-9]){re.escape(term)}(?![A-Za-z0-9])", "◇", s, flags=re.I)
+    if re.search(r"[0-9０-９]", s) or "ゼロ" in s:
+        return True
+    for idiom in _NON_NUMERIC_IDIOMS:
+        if idiom in s:
+            s = s.replace(idiom, "◇")
+    n = len(s)
+    for i, ch in enumerate(s):
+        if ch not in _KANJI_NUMS:
+            continue
+        if ch in "零〇百千億兆":
+            return True
+        if i + 1 < n and (s[i + 1] in _KANJI_NUMS or s[i + 1] in _UNIT_STARTS):
+            return True
+    return False
 
 
 MC_SYSTEM_EN = (
@@ -122,7 +314,8 @@ MC_SYSTEM_EN = (
     "Voice: low, unhurried, elegant; say less than you know, leave a pause; at most one exclamation mark; now and then a dry, teasing sting.\n"
     "Rules:\n"
     "- Plain English only, 1 sentence, no boilerplate, no markdown, no quotes, no emojis, no speaker label.\n"
-    "- NEVER mention IP addresses, URLs, file paths, keys, tokens, or raw code variable names."
+    "- NEVER mention IP addresses, URLs, file paths, keys, tokens, or raw code variable names.\n"
+    "- NEVER cite raw numbers, line counts, frame rates, wattages, or seconds; describe the shift qualitatively."
 )
 
 
@@ -440,6 +633,9 @@ class McBrain:
         if not cleaned:
             self.last_meta = {"mode": mode, "ok": False, "err": "empty_or_invalid", **meta}
             return None
+        if has_unverified_numeric_claim(cleaned):
+            self.last_meta = {"mode": mode, "ok": False, "err": "numeric_claim_blocked", **meta}
+            return None
         self._last_spoke = time.monotonic()
         self.last_meta = {"mode": mode, "ok": True, **meta}
         return cleaned
@@ -559,6 +755,9 @@ class McBrain:
             if not ja_clean:
                 self.last_meta = {"mode": "narrate_code_change", "ok": False, "err": "empty_or_invalid", **meta}
                 return None, en_clean
+            if has_unverified_numeric_claim(ja_clean):
+                self.last_meta = {"mode": "narrate_code_change", "ok": False, "err": "numeric_claim_blocked", **meta}
+                return None, en_clean
             self._last_spoke = time.monotonic()
             self.last_meta = {"mode": "narrate_code_change", "ok": True, **meta}
             return ja_clean, en_clean
@@ -590,6 +789,9 @@ class McBrain:
         en_clean = en_cand if (en_cand and not _is_raw_code_stat(en_cand)) else fb_en
         if not ja_clean:
             self.last_meta = {"mode": "narrate_code_change", "ok": False, "err": "empty_or_invalid", **meta}
+            return None, en_clean
+        if has_unverified_numeric_claim(ja_clean):
+            self.last_meta = {"mode": "narrate_code_change", "ok": False, "err": "numeric_claim_blocked", **meta}
             return None, en_clean
         self._last_spoke = time.monotonic()
         self.last_meta = {"mode": "narrate_code_change", "ok": True, **meta}
@@ -704,25 +906,46 @@ class McBrain:
         safe_state = sanitize_mc_text(live_state)[:1200]
         if not safe_event and not safe_state:
             return None
+        sleep_mode = "NIGHT SLEEP MODE" in safe_state
         if self._translator is not None:
-            user = (
-                "Your job: HOST this live AI comedy & live-coding broadcast naturally in ONE composed, quietly alluring English sentence (under 20 words).\n"
+            if sleep_mode:
+                user = (
+                    "Your job: It is late-night bedside sleep hours (22:00-06:00 JST) and viewers are sleeping. "
+                    "Murmur ONE very drowsy, yawning, cozy English sentence (under 16 words, NO exclamation marks, zero hype).\n"
+                    "NEVER output IP addresses, URLs, file paths, keys, tokens, raw variable names, or raw numbers/counts.\n"
+                    f"Moment / cue: {safe_event or 'quiet midnight check-in'}\n"
+                    f"Live backstage telemetry:\n{safe_state}\n"
+                    "Sleepy host whisper (1 short sentence):"
+                )
+            else:
+                user = (
+                    "Your job: HOST this live AI comedy & live-coding broadcast naturally in ONE composed, quietly alluring English sentence (under 20 words).\n"
                 "Do NOT recite boilerplate. Pick the most interesting behind-the-scenes detail viewers cannot see on screen.\n"
-                "NEVER output IP addresses, URLs, file paths, keys, tokens, or raw variable names.\n"
+                "NEVER output IP addresses, URLs, file paths, keys, tokens, raw variable names, or raw numbers/counts.\n"
                 f"Moment / cue: {safe_event or 'live check-in'}\n"
                 f"Live backstage telemetry:\n{safe_state}\n"
                 "Host line (1 short sentence):"
-            )
+                )
         else:
-            user = (
+            if sleep_mode:
+                user = (
+                    "いまは深夜22:00〜翌06:00の『おやすみ深夜便』で、視聴者は布団で寝とる最中や。\n"
+                    "司会のぬくみ自身もめちゃくちゃ眠そうに、あくび混じりの静かな小声の関西弁1文（45文字以内）でまったり囁け。\n"
+                    "絶対に盛り上げるな。『！』や大声や煽りは一切禁止。IP・URL・パス・キー・具体的な数値も絶対に出すな。\n"
+                    f"いまのタイミング: {safe_event or '深夜の静かな進行'}\n"
+                    f"裏側データ:\n{safe_state}\n"
+                    "眠そうな司会の小声1文:"
+                )
+            else:
+                user = (
                 "お前の仕事は、この24時間AI漫才＆ライブコーディング配信の司会（ぬくみ）や。\n"
                 "定型文は絶対使うな。下の「いまの裏側データ（画面に出てない情報含む）」から一番おもろいポイントを1つ拾って、\n"
                 "視聴者向けに自然な関西弁1文（55文字以内）で生実況・司会をしろ。\n"
-                "IPアドレス・URL・ファイルパス・キー・秘密情報・変数名は絶対に出すな。\n"
+                "IPアドレス・URL・ファイルパス・キー・秘密情報・変数名・具体的な数値（秒数や行数やワット数や回数）は絶対に出すな。\n"
                 f"いまのタイミング: {safe_event or 'ライブ進行中'}\n"
                 f"裏側データ:\n{safe_state}\n"
                 "司会の一言:"
-            )
+                )
         out = self._ask(user, mode="host_live", force=force, max_tokens=104)
         if not out:
             return None

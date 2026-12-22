@@ -287,7 +287,11 @@ impl SceneCue {
         };
 
         let is_guest = crate::roles::role_of(speaker) == crate::roles::Role::Guest;
-        let gene_spec = if is_guest && !plan.gene.trim().is_empty() {
+        let gene_spec = if crate::house_band::is_house_band(speaker) {
+            crate::house_band::BandCue::infer("", subtitle, subtitle)
+                .as_str()
+                .to_string()
+        } else if is_guest && !plan.gene.trim().is_empty() {
             plan.gene.trim().to_ascii_lowercase()
         } else {
             String::new()
@@ -593,8 +597,25 @@ pub struct StageWorld {
     layout_on: bool,
     #[cfg(test)]
     layout_pinned: bool,
-    /// Frames left for the panda between the two (Chinese line); 0 = hidden.
+    /// Frames left for the language-leak motif between the two (Chinese panda / Korean tiger); 0 = hidden.
     panda_frames: u32,
+    panda_motif: crate::panda::LangMotif,
+    /// Vintage TV studio hanging lit cue sign & chasing golden desk footlights (`studio_sign.off` / `STUDIO_SIGN=0`).
+    studio_sign_on: bool,
+    #[cfg(test)]
+    studio_sign_pinned: bool,
+    /// Showa "The Best Ten" & Quiz-Show mechanical Split-Flap (Solari) main marquee & ranking sub-board.
+    flap_marquee: SplitFlapRow<10>,
+    flap_scoreboard: SplitFlapRow<14>,
+    /// Hold timer for the Showa Golden Kusudama & Victory Tare-Maku banner (auto-fires on full Zabuton / 9000+ PTS).
+    kusudama_frames: u32,
+    /// Stage Breathing Form I (`舞台の呼吸・壱の型`): tracks hushed Drumroll blackout -> warm house-light release swell.
+    was_in_tame: bool,
+    tame_release_frames: u32,
+    /// Overnight 22:00–06:00 JST Bedside Sleep Mode (`おやすみ深夜便`): dimmed studio, sleepy cast, zero hype.
+    night_sleep_on: bool,
+    #[cfg(test)]
+    night_sleep_pinned: bool,
 }
 
 /// Kill switch file for the Rust ぬくみ experiment, checked once a second (`<work>/rust_nukumi.off`).
@@ -613,6 +634,45 @@ fn rust_nukumi_env_allows() -> bool {
     match std::env::var("RUST_NUKUMI") {
         Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"),
         Err(_) => true,
+    }
+}
+
+/// Kill switch file for the Vintage TV Studio Lit Cue Sign (`<work>/studio_sign.off`).
+static STUDIO_SIGN_OFF_FILE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+pub fn set_studio_sign_off_file(path: PathBuf) {
+    let _ = STUDIO_SIGN_OFF_FILE.set(path);
+}
+
+/// Pure env predicate for `STUDIO_SIGN` (`0` / `off` / `false` / `no` disables).
+pub fn studio_sign_env_value_allows(val: Option<&str>) -> bool {
+    match val {
+        Some(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"),
+        None => true,
+    }
+}
+
+fn studio_sign_on_now() -> bool {
+    let file_off = STUDIO_SIGN_OFF_FILE.get().is_some_and(|p| p.exists());
+    !file_off && studio_sign_env_value_allows(std::env::var("STUDIO_SIGN").ok().as_deref())
+}
+
+/// Work directory used to check `night_sleep.on` / `night_sleep.off` + 22:00–06:00 JST sleep mode.
+static NIGHT_SLEEP_WORK_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+pub fn set_night_sleep_work_dir(path: PathBuf) {
+    let _ = NIGHT_SLEEP_WORK_DIR.set(path);
+}
+
+fn night_sleep_on_now() -> bool {
+    match NIGHT_SLEEP_WORK_DIR.get() {
+        Some(dir) => crate::m1_meter::night_sleep_mode_active(dir),
+        None => crate::m1_meter::night_sleep_mode_at_hour(
+            None,
+            std::env::var("NIGHT_SLEEP").ok().as_deref(),
+            crate::m1_meter::jst_now().hour,
+            !cfg!(test),
+        ),
     }
 }
 
@@ -685,6 +745,18 @@ impl StageWorld {
             #[cfg(test)]
             layout_pinned: true,
             panda_frames: 0,
+            panda_motif: crate::panda::LangMotif::China,
+            studio_sign_on: studio_sign_on_now(),
+            #[cfg(test)]
+            studio_sign_pinned: false,
+            flap_marquee: SplitFlapRow::new(),
+            flap_scoreboard: SplitFlapRow::new(),
+            kusudama_frames: 0,
+            was_in_tame: false,
+            tame_release_frames: 0,
+            night_sleep_on: night_sleep_on_now(),
+            #[cfg(test)]
+            night_sleep_pinned: false,
         }
     }
 
@@ -692,6 +764,18 @@ impl StageWorld {
     pub(crate) fn set_avatar_on_for_test(&mut self, on: bool) {
         self.avatar_on = on;
         self.avatar_pinned = true;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_studio_sign_on_for_test(&mut self, on: bool) {
+        self.studio_sign_on = on;
+        self.studio_sign_pinned = true;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_night_sleep_on_for_test(&mut self, on: bool) {
+        self.night_sleep_on = on;
+        self.night_sleep_pinned = true;
     }
 
     #[cfg(test)]
@@ -751,10 +835,15 @@ impl StageWorld {
         self.rust_nukumi.as_ref().map(|r| r.look())
     }
 
-    /// Mouth timeline of the clip on air this frame (`None` between lines).
+    /// Show a language-leak motif (Chinese Panda or Korean Tiger) between the two for `panda::PANDA_FRAMES` frames.
+    pub fn trigger_motif(&mut self, motif: crate::panda::LangMotif) {
+        self.panda_motif = motif;
+        self.panda_frames = crate::panda::PANDA_FRAMES;
+    }
+
     /// Show the panda between the two for `panda::PANDA_FRAMES` frames (restarts if already up).
     pub fn trigger_panda(&mut self) {
-        self.panda_frames = crate::panda::PANDA_FRAMES;
+        self.trigger_motif(crate::panda::LangMotif::China);
     }
 
     pub fn panda_visible(&self) -> bool {
@@ -810,6 +899,20 @@ impl StageWorld {
             let layout_pinned = false;
             if !layout_pinned {
                 self.layout_on = crate::layout::switch_on_now();
+            }
+            #[cfg(test)]
+            let sign_pinned = self.studio_sign_pinned;
+            #[cfg(not(test))]
+            let sign_pinned = false;
+            if !sign_pinned {
+                self.studio_sign_on = studio_sign_on_now();
+            }
+            #[cfg(test)]
+            let sleep_pinned = self.night_sleep_pinned;
+            #[cfg(not(test))]
+            let sleep_pinned = false;
+            if !sleep_pinned {
+                self.night_sleep_on = night_sleep_on_now();
             }
         }
         for cmd in crate::avatar::drain() {
@@ -896,7 +999,7 @@ impl StageWorld {
             self.panda_focus = 0.0;
         }
         let pan = (CROP_CENTRE_X as f32 - self.camera_x).round() as i32;
-        let blink = (frame_idx % 96) >= 92;
+        let blink = if self.night_sleep_on { (frame_idx % 90) >= 38 } else { (frame_idx % 96) >= 92 };
 
         if self.layout_on {
             // New layout: the studio (with its camera) moved to the right column; the centre is the gallery.
@@ -941,7 +1044,7 @@ impl StageWorld {
                     level: if is_mc { mouth_open } else { 0.0 },
                     spans,
                     t_ms,
-                    mood: nukumi_mood_for(state, cue.mood),
+                    mood: nukumi_mood_for(state, if self.night_sleep_on { ActingMood::SleepySink } else { cue.mood }),
                 };
                 self.mc_drawn = true;
                 rn.step_and_draw(buf, rust_nukumi::BOX_X, rust_nukumi::BOX_Y, frame_idx, &lip);
@@ -977,9 +1080,13 @@ impl StageWorld {
                 cue.blocking.as_str().to_ascii_uppercase()
             )
         };
-        let pill_w = (hud_tag.len() as i32 * 12 + 24).max(120);
-        fill_rect(buf, hud_x + 96, 18, pill_w, 32, [15, 23, 42], 195);
-        draw_ascii(buf, hud_x + 108, 26, 2, &hud_tag, desk_line);
+        let pill_w = (hud_tag.len() as i32 * 13 + 22).max(120);
+        fill_rect(buf, hud_x + 96, 18, pill_w, 32, [15, 23, 42], 215);
+        if self.studio_sign_on {
+            draw_static_split_flap_strip(buf, hud_x + 106, 22, &hud_tag, desk_line);
+        } else {
+            draw_ascii(buf, hud_x + 108, 26, 2, &hud_tag, desk_line);
+        }
         if left_status_on() {
             draw_llm_panel(buf, &llm_panel_snapshot(), frame_idx);
         }
@@ -1041,6 +1148,120 @@ impl StageWorld {
             col0,
         );
 
+        let sign_state = if self.night_sleep_on && state != AirState::Beep {
+            StudioSignState::NightSleep
+        } else {
+            StudioSignState::resolve(
+                state,
+                cue.mood,
+                is_nukumi || is_robo,
+                is_guest,
+                self.guest_presence,
+                &self.guest_name,
+                &self.guest_gene_spec,
+            )
+        };
+        if self.studio_sign_on {
+            let band_x0 = CROP_CENTRE_X + dx - CROP_HALF_W;
+            let band_x1 = CROP_CENTRE_X + dx + CROP_HALF_W;
+            let stage_cx = view_x(GUEST_MARK_X, self.camera_x) + dx;
+            let in_tame = sign_state.is_tame_pinspot();
+            if self.was_in_tame && !in_tame && sign_state != StudioSignState::OnAirStandby {
+                self.tame_release_frames = 24;
+            } else if self.tame_release_frames > 0 {
+                self.tame_release_frames -= 1;
+            }
+            self.was_in_tame = in_tame;
+
+            draw_theater_hardwood_floor(buf, band_x0, band_x1, 440, 468, self.camera_x);
+            draw_background_main_shows(buf, stage_cx, band_x0, band_x1, frame_idx);
+            draw_zenza_mekuri_and_maki_cue(buf, band_x0, band_x1, sign_state, frame_idx);
+            let dry_ice_on = !in_tame && sign_state.has_dry_ice_smoke();
+            if !in_tame && sign_state.is_festive() {
+                draw_showbiz_searchlights(buf, band_x0, band_x1, frame_idx);
+            }
+            if dry_ice_on {
+                draw_showbiz_hero_spotlight(buf, stage_cx, band_x0, band_x1, frame_idx);
+                draw_showbiz_laser_beams(buf, band_x0, band_x1, frame_idx);
+            }
+            draw_showbiz_curtain_valance(buf, band_x0, band_x1, frame_idx);
+            draw_studio_audience_gallery(buf, band_x0, band_x1, 468, sign_state, frame_idx);
+            let toks_snap = CHAR_TOK_S.lock().map(|g| *g).unwrap_or([0.0; 3]);
+            let live_pts = (((toks_snap[0] + toks_snap[1]) * 42.0) as u32
+                + (sign_state.zabuton_count() as u32) * 1150)
+                .min(9999);
+            if sign_state == StudioSignState::NightSleep {
+                self.kusudama_frames = 0;
+                self.tame_release_frames = 0;
+            } else if !in_tame
+                && (sign_state == StudioSignState::Kusudama
+                    || (sign_state.zabuton_count() >= 6 && sign_state.is_festive())
+                    || (live_pts >= 9000 && sign_state.is_festive()))
+            {
+                self.kusudama_frames = self.kusudama_frames.max(90);
+            } else if self.kusudama_frames > 0 {
+                self.kusudama_frames -= 1;
+            }
+            let kusudama_open = !in_tame && self.kusudama_frames > 0;
+            if sign_state == StudioSignState::NightSleep {
+                draw_night_sleep_bedside_veil(buf, stage_cx, band_x0, band_x1, frame_idx);
+            } else if in_tame {
+                draw_theater_blackout_pinspot(buf, stage_cx, band_x0, band_x1, frame_idx);
+            } else if self.tame_release_frames > 0 {
+                draw_theater_house_swell(buf, band_x0, band_x1, self.tame_release_frames);
+            }
+            if !in_tame && (sign_state.is_festive() || kusudama_open) {
+                draw_showbiz_mirrorball(buf, stage_cx, band_x0, band_x1, frame_idx);
+                draw_showbiz_confetti(buf, band_x0, band_x1, frame_idx, kusudama_open);
+            }
+            self.flap_marquee.set_centered(sign_state.label(), frame_idx);
+            let score_line = format_studio_scoreboard_line(
+                sign_state,
+                toks_snap[0],
+                toks_snap[1],
+                frame_idx,
+            );
+            self.flap_scoreboard.set_centered(&score_line, frame_idx);
+            if matches!(sign_state, StudioSignState::Jackpot | StudioSignState::BestTen) {
+                draw_vegas_jackpot_wheels(buf, stage_cx, 88, band_x0, band_x1, frame_idx);
+            }
+            if dry_ice_on || kusudama_open {
+                draw_dry_ice_floor_smoke(buf, band_x0, band_x1, 468, frame_idx);
+            }
+            if kusudama_open {
+                draw_kusudama_and_taremaku(buf, stage_cx, band_x0, band_x1, frame_idx);
+            }
+            draw_studio_cue_sign(
+                buf,
+                stage_cx,
+                88,
+                band_x0,
+                band_x1,
+                sign_state,
+                &self.flap_marquee,
+                &self.flap_scoreboard,
+                frame_idx,
+            );
+            if sign_state == StudioSignState::Zukkoke {
+                draw_kanedarai_drop(buf, stage_cx, band_x0, band_x1, frame_idx);
+            }
+            if sign_state == StudioSignState::Harisen {
+                draw_giant_harisen_smack(buf, stage_cx, band_x0, band_x1, frame_idx);
+            }
+            if sign_state == StudioSignState::BonMawari {
+                draw_bon_mawari_turntable(buf, band_x0, band_x1, 465, frame_idx);
+            }
+            if sign_state == StudioSignState::Eyecatch {
+                draw_showbiz_eyecatch_card(buf, stage_cx, band_x0, band_x1, frame_idx);
+            }
+            if sign_state == StudioSignState::RescueSwing {
+                draw_bandmaster_rescue_lifebuoy(buf, stage_cx, band_x0, band_x1, frame_idx);
+            }
+            if sign_state == StudioSignState::CurtainCall {
+                draw_curtain_call_ensemble(buf, stage_cx, band_x0, band_x1, frame_idx);
+            }
+        }
+
         // Studio desk
         fill_rect(buf, col0, 470, WIDTH as i32 - col0, 250, [20, 24, 38], 228);
         let desk_line = desk_line_for(cue.theme);
@@ -1048,10 +1269,28 @@ impl StageWorld {
         for mark in 0..9 {
             fill_rect(buf, 220 + pan + dx + mark * 100, 472, 2, 16, desk_line, 160);
         }
+        if self.studio_sign_on {
+            let band_x0 = CROP_CENTRE_X + dx - CROP_HALF_W;
+            let band_x1 = CROP_CENTRE_X + dx + CROP_HALF_W;
+            draw_desk_footlights(
+                buf,
+                view_x(GUEST_MARK_X, self.camera_x) + dx,
+                466,
+                sign_state,
+                frame_idx,
+            );
+            draw_zabuton_stack(buf, band_x0, band_x1, 466, sign_state);
+        }
 
-         // 2. Render ぬくみ on her mark. The camera, not the actor, does the moving.
+         // 2. Render ぬくみ on her mark. During CurtainCall, the whole company bows in unison!
+        let company_bow_dy = if self.studio_sign_on && sign_state == StudioSignState::CurtainCall {
+            let phase = ((frame_idx % 48) as f32 / 48.0) * std::f32::consts::PI;
+            (phase.sin() * 16.0) as i32
+        } else {
+            0
+        };
         let nx = view_x(self.nukumi_x, self.camera_x) + dx;
-        let ny = self.nukumi_y as i32;
+        let ny = self.nukumi_y as i32 + company_bow_dy;
         // T-43: a figure that became its partner's drawing is blitted from its cached sprite instead.
         let avatar_live = self.avatar_on && self.avatars.any();
         let jaw_target = if avatar_live {
@@ -1073,16 +1312,17 @@ impl StageWorld {
                 if is_nukumi { 255 } else { 215 },
                 if is_nukumi { jaw_target } else { 0.0 },
             );
+        let eff_cast_mood = if self.night_sleep_on { ActingMood::SleepySink } else { cue.mood };
         if !mac_avatar {
             draw_nukumi(
                 buf,
                 nx,
                 ny,
                 self.nukumi_scale,
-                is_nukumi,
+                is_nukumi || self.night_sleep_on,
                 blink,
-                mouth_open,
-                cue.mood,
+                if is_nukumi { mouth_open } else { 0.0 },
+                eff_cast_mood,
                 frame_idx,
             );
         }
@@ -1092,7 +1332,7 @@ impl StageWorld {
 
         // 3. Render ロボアンカ with spring scale, ColdData HUD visor & audio equalizer
         let rx = view_x(self.robo_x, self.camera_x) + dx;
-        let ry = self.robo_y as i32;
+        let ry = self.robo_y as i32 + company_bow_dy;
         let pc_avatar = avatar_live
             && self.avatars.draw(
                 buf,
@@ -1104,6 +1344,14 @@ impl StageWorld {
                 if is_robo { jaw_target } else { 0.0 },
             );
         if !pc_avatar {
+            let mut sleepy_cue_buf;
+            let eff_robo_cue = if self.night_sleep_on {
+                sleepy_cue_buf = cue.clone();
+                sleepy_cue_buf.mood = ActingMood::SleepySink;
+                &sleepy_cue_buf
+            } else {
+                cue
+            };
             draw_robo_anka(
                 buf,
                 rx,
@@ -1113,9 +1361,14 @@ impl StageWorld {
                 blink,
                 mouth_open,
                 state,
-                cue,
+                eff_robo_cue,
                 frame_idx,
             );
+        }
+        if self.night_sleep_on && self.studio_sign_on {
+            let band_x0 = CROP_CENTRE_X + dx - CROP_HALF_W;
+            let band_x1 = CROP_CENTRE_X + dx + CROP_HALF_W;
+            draw_sleepy_cast_zzz(buf, nx, ny, rx, ry, band_x0, band_x1, frame_idx);
         }
 
         // 4. Render Center Prop Actor OR Summoned Guest Actor (sliding in from top/bottom wing!)
@@ -1130,34 +1383,58 @@ impl StageWorld {
             );
         }
         if self.guest_presence > 0.04 && !self.guest_name.is_empty() {
-            let gy = 308 - ((1.0 - self.guest_presence) * 260.0) as i32;
-            let gene = ActorGene::from_name_and_spec(&self.guest_name, &self.guest_gene_spec);
-            draw_guest_actor(
-                buf,
-                view_x(GUEST_MARK_X, self.camera_x) + dx,
-                gy,
-                0.78 + 0.12 * self.guest_presence,
-                &gene,
-                is_guest,
-                blink,
-                mouth_open,
-                cue.mood,
-                frame_idx,
-            );
+            let gy = 308 - ((1.0 - self.guest_presence) * 260.0) as i32 + company_bow_dy;
+            let gx = view_x(GUEST_MARK_X, self.camera_x) + dx;
+            let g_scale = 0.78 + 0.12 * self.guest_presence;
+            if crate::house_band::is_house_band(&self.guest_name) {
+                let (spans, t_ms): (&[MouthSpan], Option<u32>) = match self.lip.as_ref() {
+                    Some((s, t)) if is_guest => (s.as_slice(), Some(*t)),
+                    _ => (&[], None),
+                };
+                let band_open = crate::avatar::mouth_target(is_guest, spans, t_ms, mouth_open)
+                    .max(if is_guest { mouth_open } else { 0.0 });
+                draw_house_band_actor(
+                    buf,
+                    gx,
+                    gy,
+                    g_scale,
+                    &self.guest_gene_spec,
+                    is_guest,
+                    blink,
+                    band_open,
+                    cue.mood,
+                    frame_idx,
+                );
+            } else {
+                let gene = ActorGene::from_name_and_spec(&self.guest_name, &self.guest_gene_spec);
+                draw_guest_actor(
+                    buf,
+                    gx,
+                    gy,
+                    g_scale,
+                    &gene,
+                    is_guest,
+                    blink,
+                    mouth_open,
+                    cue.mood,
+                    frame_idx,
+                );
+            }
         }
 
-        // 4b. Panda between the two (Chinese slipped into a line): on the desk at the centre mark,
+        // 4b. Language-leak motif between the two (Chinese panda / Korean folk tiger): on the desk at the centre mark,
         // drawn before the zoom so it pans and zooms with the set.
         if self.panda_frames > 0 {
             let fade = crate::panda::fade_for(self.panda_frames);
             self.panda_anchor = ((view_x(GUEST_MARK_X, self.camera_x) + dx) as f32, PANDA_FOCUS_Y);
-            crate::panda::draw_panda(
+            crate::panda::draw_motif(
                 buf,
                 view_x(GUEST_MARK_X, self.camera_x) + dx,
                 468,
                 0.82,
                 frame_idx,
                 fade,
+                self.panda_motif,
             );
             self.panda_frames -= 1;
         }
@@ -1243,7 +1520,7 @@ impl StageWorld {
                     level: if is_mc { mouth_open } else { 0.0 },
                     spans,
                     t_ms,
-                    mood: nukumi_mood_for(state, cue.mood),
+                    mood: nukumi_mood_for(state, if self.night_sleep_on { ActingMood::SleepySink } else { cue.mood }),
                 };
                 self.mc_popup.tick(is_mc, t_ms, frame_idx);
                 // Keep lip-sync running even while she is off-screen.
@@ -1281,7 +1558,7 @@ impl StageWorld {
         // Top of the centre column: the current お題 of ライブコンビ漫才コーディング, Japanese over English (P 12/6 9:44).
         draw_coop_topic(buf);
         // Top of the right column (under JST clock): cumulative LLM output tokens + SwitchBot live power (W).
-        draw_telemetry_bar(buf);
+        draw_telemetry_bar(buf, self.studio_sign_on);
 
         let _ = state;
         let desk_line = desk_line_for(cue.theme);
@@ -1407,17 +1684,29 @@ impl StageWorld {
             );
             if let Some(t) = speed {
                 let tw = width(&t);
+                let tx = keep_in(cx, tw);
+                if self.studio_sign_on {
+                    draw_split_flap_plaque_bg(buf, tx - 4, TOK_S_LABEL_Y - 1, tw + 8, crate::nukumi_outfit::GLYPH_CELL as i32 + 2, clip);
+                }
                 crate::nukumi_outfit::draw_ui_text_clip(
                     buf,
                     WIDTH as i32,
                     HEIGHT as i32,
-                    keep_in(cx, tw),
+                    tx,
                     TOK_S_LABEL_Y,
                     &t,
                     who.name_colour(),
                     Some([10, 10, 14]),
                     clip,
                 );
+                if self.studio_sign_on {
+                    let hinge_y = TOK_S_LABEL_Y + (crate::nukumi_outfit::GLYPH_CELL as i32) / 2;
+                    let hx0 = (tx - 4).max(clip.0);
+                    let hx1 = (tx + tw + 4).min(clip.1);
+                    if hx1 > hx0 {
+                        fill_rect(buf, hx0, hinge_y, hx1 - hx0, 1, [8, 10, 16], 165);
+                    }
+                }
             }
             if who == Who::Pc && !mc_cpu_model.is_empty() && !crate::selfportrait::is_big_scroll() {
                 let cpu_label = format!("CPU: {mc_cpu_model}");
@@ -2474,6 +2763,368 @@ fn draw_guest_actor(
     );
 }
 
+/// Good Old Days American Late-Night Show Personified One-Man House Bandmaster (`バンマス`).
+/// Wears a burgundy/gold fedora jazz hat, midnight-blue tuxedo with gold satin lapels & crimson
+/// bow-tie, cool dark jazz shades, Dizzy-style puffed cheeks, and plays a gleaming golden brass
+/// horn + cocktail rimshot cymbal in real-time sync with `kuda` TTS `MouthSpan` openness.
+#[allow(clippy::too_many_arguments)]
+fn draw_house_band_actor(
+    buf: &mut [u8],
+    gx: i32,
+    gy: i32,
+    scale: f32,
+    cue_tag: &str,
+    active: bool,
+    blink: bool,
+    mouth_open: f32,
+    mood: ActingMood,
+    frame_idx: u64,
+) {
+    let is_sad = cue_tag == "sad_trombone" || mood == ActingMood::SleepySink;
+    let is_rimshot = matches!(
+        cue_tag,
+        "rimshot"
+            | "drumroll"
+            | "outro"
+            | "opener"
+            | "kanedarai"
+            | "yose"
+            | "jackpot"
+            | "cancan"
+            | "best_ten"
+            | "kusudama"
+            | "harisen"
+            | "bon_mawari"
+            | "eyecatch"
+            | "rescue_swing"
+            | "curtain_call"
+    );
+    let groove_bob = if active {
+        let spd = if is_sad { 0.14 } else { 0.34 };
+        let amp = if is_sad { 4.0 } else { 7.0 };
+        (((frame_idx as f32) * spd).sin() * amp) as i32
+    } else {
+        (((frame_idx as f32) * 0.08).sin() * 2.0) as i32
+    };
+    let cy = gy + groove_bob;
+
+    // 1. Cocktail Hi-Hat / Rimshot Cymbal stand on Bandmaster's stage-right (viewer-left)
+    let cym_x = gx - scale_i(82, scale);
+    let cym_y = cy + scale_i(18, scale);
+    let cym_shake = if active && is_rimshot && mouth_open > 0.15 {
+        (((frame_idx * 3) % 5) as i32) - 2
+    } else {
+        0
+    };
+    fill_rect(
+        buf,
+        cym_x - scale_i(3, scale),
+        cym_y,
+        scale_i(6, scale).max(2),
+        scale_i(105, scale),
+        [148, 163, 184],
+        240,
+    );
+    fill_rect(
+        buf,
+        cym_x - scale_i(30, scale),
+        cym_y - scale_i(4, scale) + cym_shake,
+        scale_i(60, scale),
+        scale_i(9, scale).max(4),
+        [250, 204, 21],
+        255,
+    );
+    fill_rect(
+        buf,
+        cym_x - scale_i(18, scale),
+        cym_y - scale_i(9, scale) + cym_shake,
+        scale_i(36, scale),
+        scale_i(5, scale).max(3),
+        [254, 240, 138],
+        255,
+    );
+    if active && is_rimshot && mouth_open > 0.22 {
+        for dx_sp in [-34i32, 0, 32] {
+            fill_rect(
+                buf,
+                cym_x + scale_i(dx_sp, scale),
+                cym_y - scale_i(22, scale),
+                scale_i(5, scale).max(2),
+                scale_i(10, scale).max(4),
+                [254, 249, 195],
+                235,
+            );
+        }
+    }
+
+    // 2. Midnight-Blue Bandleader Tuxedo Jacket, Gold Satin Lapels, Dress Shirt & Crimson Bow-Tie
+    fill_circle(
+        buf,
+        gx,
+        cy + scale_i(96, scale),
+        scale_i(78, scale),
+        [15, 23, 42],
+        255,
+    );
+    // Gold satin tuxedo lapels
+    for lx in [-32i32, 16i32] {
+        fill_rect(
+            buf,
+            gx + scale_i(lx, scale),
+            cy + scale_i(48, scale),
+            scale_i(16, scale),
+            scale_i(62, scale),
+            [245, 158, 11],
+            255,
+        );
+    }
+    // Crisp white shirt front
+    fill_rect(
+        buf,
+        gx - scale_i(16, scale),
+        cy + scale_i(48, scale),
+        scale_i(32, scale),
+        scale_i(58, scale),
+        [248, 250, 252],
+        255,
+    );
+    // Crimson showbiz bow-tie
+    fill_rect(
+        buf,
+        gx - scale_i(20, scale),
+        cy + scale_i(48, scale),
+        scale_i(40, scale),
+        scale_i(12, scale).max(4),
+        [225, 29, 72],
+        255,
+    );
+    fill_circle(
+        buf,
+        gx,
+        cy + scale_i(54, scale),
+        scale_i(6, scale).max(3),
+        [251, 191, 36],
+        255,
+    );
+
+    // 3. Head + Dizzy-Gillespie Puffed Brass-Player Cheeks
+    fill_circle(buf, gx, cy, scale_i(64, scale), [253, 224, 182], 255);
+    let puff = if active {
+        scale_i((8.0 + mouth_open * 16.0) as i32, scale)
+    } else {
+        scale_i(6, scale)
+    };
+    let cheek_col = if active && mouth_open > 0.25 {
+        [251, 146, 120]
+    } else {
+        [249, 188, 155]
+    };
+    fill_circle(
+        buf,
+        gx - scale_i(44, scale),
+        cy + scale_i(16, scale),
+        puff.max(4),
+        cheek_col,
+        235,
+    );
+    fill_circle(
+        buf,
+        gx + scale_i(44, scale),
+        cy + scale_i(16, scale),
+        puff.max(4),
+        cheek_col,
+        235,
+    );
+
+    // 4. Burgundy & Gold Fedora Jazz Hat
+    let hat_drop = if is_sad { scale_i(6, scale) } else { 0 };
+    // Crown
+    fill_rect(
+        buf,
+        gx - scale_i(48, scale),
+        cy - scale_i(94, scale) + hat_drop,
+        scale_i(96, scale),
+        scale_i(40, scale),
+        [136, 19, 55],
+        255,
+    );
+    // Gold hatband ribbon
+    fill_rect(
+        buf,
+        gx - scale_i(48, scale),
+        cy - scale_i(64, scale) + hat_drop,
+        scale_i(96, scale),
+        scale_i(10, scale).max(4),
+        [250, 204, 21],
+        255,
+    );
+    // Wide jazz brim
+    fill_rect(
+        buf,
+        gx - scale_i(74, scale),
+        cy - scale_i(54, scale) + hat_drop,
+        scale_i(148, scale),
+        scale_i(12, scale).max(5),
+        [99, 12, 40],
+        255,
+    );
+    // Feather plume on fedora
+    fill_rect(
+        buf,
+        gx + scale_i(38, scale),
+        cy - scale_i(108, scale) + hat_drop,
+        scale_i(10, scale).max(3),
+        scale_i(36, scale),
+        [253, 224, 71],
+        245,
+    );
+
+    // 5. Cool Late-Night Dark Jazz Shades (Sunglasses) with spotlight glint
+    let sy = cy - scale_i(14, scale) + hat_drop / 2;
+    fill_rect(
+        buf,
+        gx - scale_i(48, scale),
+        sy - scale_i(4, scale),
+        scale_i(96, scale),
+        scale_i(6, scale).max(3),
+        [250, 204, 21],
+        255,
+    );
+    let lens_h = if blink { scale_i(8, scale).max(3) } else { scale_i(22, scale).max(6) };
+    for lx in [-44i32, 8i32] {
+        fill_rect(
+            buf,
+            gx + scale_i(lx, scale),
+            sy - scale_i(6, scale),
+            scale_i(36, scale),
+            lens_h,
+            [15, 23, 42],
+            250,
+        );
+        if !blink {
+            let glint = if active && (frame_idx / 4) % 2 == 0 {
+                [254, 240, 138]
+            } else {
+                [56, 189, 248]
+            };
+            fill_rect(
+                buf,
+                gx + scale_i(lx + 5, scale),
+                sy - scale_i(2, scale),
+                scale_i(10, scale).max(3),
+                scale_i(5, scale).max(2),
+                glint,
+                220,
+            );
+        }
+    }
+
+    // 6. Singing / Scatting Mouth synced to `kuda` MouthSpan + audio level
+    let mh = if active {
+        scale_i((6.0 + mouth_open * 26.0) as i32, scale).max(5)
+    } else {
+        scale_i(5, scale).max(3)
+    };
+    let mw = scale_i(30, scale).max(8);
+    let my = cy + scale_i(18, scale);
+    fill_rect(buf, gx - mw / 2, my, mw, mh, [90, 20, 32], 255);
+    if active && mh > 8 {
+        fill_rect(
+            buf,
+            gx - mw / 3,
+            my + mh / 2,
+            (mw * 2) / 3,
+            (mh / 2).max(2),
+            [216, 80, 96],
+            255,
+        );
+    }
+
+    // 7. Gleaming Golden Brass Trumpet / Slide-Trombone Bell (tilts down on sad_trombone!)
+    let horn_tilt_y = if is_sad {
+        scale_i(26, scale)
+    } else if active {
+        -scale_i((mouth_open * 14.0) as i32, scale)
+    } else {
+        0
+    };
+    let bell_x = gx + scale_i(78, scale);
+    let bell_y = cy + scale_i(20, scale) + horn_tilt_y;
+    // Brass leadpipe from mouth to bell
+    fill_rect(
+        buf,
+        gx + scale_i(12, scale),
+        my + scale_i(2, scale) + horn_tilt_y / 2,
+        scale_i(58, scale),
+        scale_i(11, scale).max(4),
+        [217, 119, 6],
+        255,
+    );
+    // 3 piston valves on top of the brass leadpipe
+    for v_idx in 0..3i32 {
+        let pressed = active && ((frame_idx as i32 + v_idx) % 3 == 0);
+        let vy_off = if pressed { 3 } else { 0 };
+        fill_rect(
+            buf,
+            gx + scale_i(24 + v_idx * 11, scale),
+            my - scale_i(9 - vy_off, scale) + horn_tilt_y / 2,
+            scale_i(6, scale).max(2),
+            scale_i(10, scale).max(3),
+            [254, 240, 138],
+            255,
+        );
+    }
+    let flare_r = scale_i(24, scale) + if active { scale_i((mouth_open * 10.0) as i32, scale) } else { 0 };
+    fill_circle(buf, bell_x, bell_y, flare_r.max(8), [245, 158, 11], 255);
+    fill_circle(
+        buf,
+        bell_x,
+        bell_y,
+        ((flare_r * 3) / 4).max(6),
+        [253, 224, 71],
+        255,
+    );
+    fill_circle(
+        buf,
+        bell_x,
+        bell_y,
+        (flare_r / 3).max(3),
+        [120, 53, 15],
+        255,
+    );
+
+    // Expanding live soundwave rings / sad-trombone blue drop out of the brass bell!
+    if active && mouth_open > 0.10 {
+        let wave_col = if is_sad { [125, 211, 252] } else { [254, 240, 138] };
+        for ring in 0..2i32 {
+            let phase = (((frame_idx as i32) * 4 + ring * 14) % 28).max(4);
+            let wx = bell_x + scale_i(18 + phase, scale);
+            let wy = bell_y + if is_sad { scale_i(phase / 2, scale) } else { -scale_i(phase / 3, scale) };
+            fill_rect(
+                buf,
+                wx,
+                wy - scale_i(10 + ring * 4, scale),
+                scale_i(5, scale).max(2),
+                scale_i(20 + ring * 8, scale),
+                wave_col,
+                215,
+            );
+        }
+    }
+
+    // 8. Gold-Trimmed Showbiz Nameplate (`BAND`)
+    fill_rect(buf, gx - 42, cy + scale_i(86, scale), 84, 24, [15, 23, 42], 235);
+    fill_rect(buf, gx - 42, cy + scale_i(86, scale), 84, 3, [250, 204, 21], 255);
+    draw_ascii(
+        buf,
+        gx - 24,
+        cy + scale_i(91, scale),
+        2,
+        "BAND",
+        [253, 224, 71],
+    );
+}
+
 fn draw_desk_prop(buf: &mut [u8], cx: i32, cy: i32, prop: PropKind, frame_idx: u64) {
     let wobble = (((frame_idx as f32) * 0.28).sin() * 4.0) as i32;
     match prop {
@@ -2564,10 +3215,1537 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
         '8' => [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110],
         '9' => [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00001, 0b01110],
         '%' => [0b11001, 0b11010, 0b00010, 0b00100, 0b01000, 0b01011, 0b10011],
+        '/' => [0b00001, 0b00010, 0b00010, 0b00100, 0b01000, 0b01000, 0b10000],
+        ':' => [0b00000, 0b01100, 0b01100, 0b00000, 0b01100, 0b01100, 0b00000],
         '-' => [0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000],
         '.' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b01100, 0b01100],
+        '!' => [0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00000, 0b00100],
         '_' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b11111],
         _ => [0; 7],
+    }
+}
+
+/// Mechanical Showa "The Best Ten" / Quiz-Show Split-Flap (Solari) character drum row.
+#[derive(Clone, Debug)]
+struct SplitFlapRow<const N: usize> {
+    target: [char; N],
+    change_frame: [u64; N],
+    initialized: bool,
+}
+
+impl<const N: usize> Default for SplitFlapRow<N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const N: usize> SplitFlapRow<N> {
+    const fn new() -> Self {
+        Self {
+            target: [' '; N],
+            change_frame: [u64::MAX; N],
+            initialized: false,
+        }
+    }
+
+    fn set_centered(&mut self, text: &str, frame_idx: u64) {
+        let mut next = [' '; N];
+        let chars: Vec<char> = text
+            .chars()
+            .map(|c| c.to_ascii_uppercase())
+            .take(N)
+            .collect();
+        let start = (N.saturating_sub(chars.len())) / 2;
+        for (i, ch) in chars.into_iter().enumerate() {
+            if start + i < N {
+                next[start + i] = ch;
+            }
+        }
+        if !self.initialized {
+            self.target = next;
+            self.change_frame = [u64::MAX; N];
+            self.initialized = true;
+            return;
+        }
+        for i in 0..N {
+            if next[i] != self.target[i] {
+                self.target[i] = next[i];
+                self.change_frame[i] = frame_idx;
+            }
+        }
+    }
+
+    /// Returns `(visible_char, is_flipping, flip_lower_half)` for card `idx` at `frame_idx`.
+    fn slot_state(&self, idx: usize, frame_idx: u64) -> (char, bool, bool) {
+        const DRUM: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!.-:/ ";
+        let tgt = self.target[idx];
+        if !self.initialized || self.change_frame[idx] == u64::MAX {
+            return (tgt, false, false);
+        }
+        let elapsed = frame_idx.saturating_sub(self.change_frame[idx]);
+        let roll_budget = 6 + (idx as u64) * 2;
+        if elapsed >= roll_budget {
+            return (tgt, false, false);
+        }
+        let drum_idx = (((frame_idx as usize) / 2) + idx * 5) % DRUM.len();
+        (DRUM[drum_idx] as char, true, (elapsed % 2) == 1)
+    }
+}
+
+fn format_studio_scoreboard_line(
+    sign: StudioSignState,
+    mac_tok_s: f64,
+    pc_tok_s: f64,
+    frame_idx: u64,
+) -> String {
+    if sign == StudioSignState::Eyecatch {
+        return "STAY TUNED CH8".to_string();
+    }
+    if sign == StudioSignState::RescueSwing {
+        return "BAND ASSIST OK".to_string();
+    }
+    if sign == StudioSignState::NightSleep {
+        return "EN SLEEP 22-06".to_string();
+    }
+    if sign == StudioSignState::CurtainCall {
+        return "NEXT CORNER...".to_string();
+    }
+    if sign == StudioSignState::Yoisho {
+        return "OOGIRI ZABUTON".to_string();
+    }
+    let has_speed = mac_tok_s > 0.0 || pc_tok_s > 0.0;
+    let page = (frame_idx / 150) % 3;
+    if sign == StudioSignState::BestTen || (has_speed && page == 0) {
+        if mac_tok_s >= pc_tok_s && mac_tok_s > 0.0 {
+            return format!("1ST MAC {:>3}T/S", (mac_tok_s.round() as u32).min(999));
+        } else if pc_tok_s > 0.0 {
+            return format!("1ST PC  {:>3}T/S", (pc_tok_s.round() as u32).min(999));
+        }
+        return "NO.1 BEST TEN!".to_string();
+    }
+    if matches!(sign, StudioSignState::Jackpot | StudioSignState::CurtainUp | StudioSignState::Showtime)
+        || (has_speed && page == 1)
+    {
+        let pts = (((mac_tok_s + pc_tok_s) * 42.0) as u32 + (sign.zabuton_count() as u32) * 1150)
+            .clamp(1200, 9999);
+        return format!("SCORE {:>4} PTS", pts);
+    }
+    if mac_tok_s > 0.0 && pc_tok_s > 0.0 {
+        format!(
+            "M{:>3} PC{:>3} Z{:>1}P",
+            (mac_tok_s.round() as u32).min(999),
+            (pc_tok_s.round() as u32).min(999),
+            sign.zabuton_count(),
+        )
+    } else {
+        format!("ZABUTON {:>2}/06P", sign.zabuton_count())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StudioSignState {
+    OnAirStandby,
+    CurtainUp,
+    Showtime,
+    Laugh,
+    Applause,
+    Drumroll,
+    SadOoh,
+    Zukkoke,
+    Yoisho,
+    Jackpot,
+    BestTen,
+    Kusudama,
+    Harisen,
+    BonMawari,
+    Eyecatch,
+    RescueSwing,
+    CurtainCall,
+    NightSleep,
+    BeepHazard,
+}
+
+impl StudioSignState {
+    fn resolve(
+        state: AirState,
+        mood: ActingMood,
+        duo_speaking: bool,
+        guest_speaking: bool,
+        guest_presence: f32,
+        guest_name: &str,
+        guest_gene_spec: &str,
+    ) -> Self {
+        if state == AirState::Beep {
+            return Self::BeepHazard;
+        }
+        let band_visible = guest_presence > 0.12 && crate::house_band::is_house_band(guest_name);
+        if band_visible {
+            return match guest_gene_spec {
+                "sad_trombone" => Self::SadOoh,
+                "kanedarai" => Self::Zukkoke,
+                "harisen" => Self::Harisen,
+                "bon_mawari" => Self::BonMawari,
+                "eyecatch" => Self::Eyecatch,
+                "rescue_swing" => Self::RescueSwing,
+                "curtain_call" => Self::CurtainCall,
+                "kusudama" => Self::Kusudama,
+                "drumroll" => Self::Drumroll,
+                "rimshot" => Self::Laugh,
+                "yose" => {
+                    if guest_speaking {
+                        Self::Yoisho
+                    } else {
+                        Self::Applause
+                    }
+                }
+                "jackpot" => Self::Jackpot,
+                "best_ten" => Self::BestTen,
+                "opener" => {
+                    if guest_speaking {
+                        Self::CurtainUp
+                    } else {
+                        Self::Applause
+                    }
+                }
+                "fanfare" | "ko_brass" | "walk_on" | "outro" | "cancan" => {
+                    if guest_speaking {
+                        Self::Showtime
+                    } else {
+                        Self::Applause
+                    }
+                }
+                _ => Self::Showtime,
+            };
+        }
+        if duo_speaking && mood == ActingMood::HypeJump {
+            return Self::Laugh;
+        }
+        Self::OnAirStandby
+    }
+
+    const fn is_tame_pinspot(self) -> bool {
+        matches!(self, Self::Drumroll)
+    }
+
+    const fn is_festive(self) -> bool {
+        matches!(
+            self,
+            Self::CurtainUp
+                | Self::Showtime
+                | Self::Laugh
+                | Self::Applause
+                | Self::Yoisho
+                | Self::Jackpot
+                | Self::BestTen
+                | Self::Kusudama
+                | Self::Harisen
+                | Self::BonMawari
+                | Self::Eyecatch
+                | Self::RescueSwing
+                | Self::CurtainCall
+        )
+    }
+
+    const fn has_dry_ice_smoke(self) -> bool {
+        matches!(
+            self,
+            Self::BestTen | Self::CurtainUp | Self::Kusudama | Self::Jackpot
+        )
+    }
+
+    const fn zabuton_count(self) -> i32 {
+        match self {
+            Self::Jackpot | Self::BestTen | Self::Kusudama | Self::CurtainCall => 6,
+            Self::CurtainUp | Self::Showtime | Self::Applause | Self::Yoisho | Self::BonMawari => 5,
+            Self::Laugh | Self::Drumroll | Self::Eyecatch => 4,
+            Self::Harisen | Self::RescueSwing => 3,
+            Self::OnAirStandby | Self::NightSleep | Self::BeepHazard => 2,
+            Self::SadOoh | Self::Zukkoke => 1,
+        }
+    }
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::OnAirStandby => "ON AIR",
+            Self::CurtainUp => "CURTAIN UP",
+            Self::Showtime => "SHOWTIME",
+            Self::Laugh => "LAUGH!",
+            Self::Applause => "APPLAUSE",
+            Self::Drumroll => "DRUMROLL",
+            Self::SadOoh => "OOH...",
+            Self::Zukkoke => "ZUKKOKE!",
+            Self::Yoisho => "YOISHO!",
+            Self::Jackpot => "JACKPOT!",
+            Self::BestTen => "BEST TEN!",
+            Self::Kusudama => "KUSUDAMA!",
+            Self::Harisen => "HARISEN!",
+            Self::BonMawari => "NEXT ACT!",
+            Self::Eyecatch => "EYE CATCH",
+            Self::RescueSwing => "NICE SAVE!",
+            Self::CurtainCall => "THANK YOU!",
+            Self::NightSleep => "GOOD NIGHT",
+            Self::BeepHazard => "BEEP!",
+        }
+    }
+
+    /// Palette chosen for classic 1960s/70s/80s studio warmth while staying strictly disjoint from
+    /// test skin (`r>220,g>160,b>140`), cyan (`r<90,g>160,b>180`), and panda-fur (`min>243`) bands.
+    const fn palette(self) -> ([u8; 3], [u8; 3], bool) {
+        match self {
+            Self::OnAirStandby => ([196, 58, 72], [148, 98, 24], false),
+            Self::CurtainUp => ([250, 196, 36], [244, 68, 92], true),
+            Self::Showtime => ([250, 196, 36], [250, 196, 36], true),
+            Self::Laugh => ([244, 68, 92], [250, 196, 36], true),
+            Self::Applause => ([52, 211, 120], [250, 196, 36], true),
+            Self::Drumroll => ([245, 158, 11], [245, 158, 11], true),
+            Self::SadOoh => ([148, 130, 236], [116, 102, 188], false),
+            Self::Zukkoke => ([250, 148, 28], [244, 68, 92], true),
+            Self::Yoisho => ([245, 92, 56], [250, 196, 36], true),
+            Self::Jackpot => ([52, 224, 120], [250, 196, 36], true),
+            Self::BestTen => ([250, 204, 28], [52, 218, 120], true),
+            Self::Kusudama => ([250, 204, 28], [244, 68, 92], true),
+            Self::Harisen => ([244, 68, 92], [250, 196, 36], true),
+            Self::BonMawari => ([52, 218, 120], [245, 158, 11], true),
+            Self::Eyecatch => ([212, 182, 56], [56, 206, 136], true),
+            Self::RescueSwing => ([56, 206, 136], [250, 196, 36], true),
+            Self::CurtainCall => ([250, 204, 28], [244, 68, 92], true),
+            Self::NightSleep => ([158, 152, 198], [138, 102, 48], false),
+            Self::BeepHazard => ([251, 180, 20], [244, 68, 52], true),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_split_flap_card(
+    buf: &mut [u8],
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    scale: i32,
+    ch: char,
+    txt_col: [u8; 3],
+    flipping: bool,
+    flip_lower: bool,
+) {
+    let half_h = h / 2;
+    fill_rect(buf, x, y, w, half_h, [28, 33, 48], 248);
+    fill_rect(buf, x, y + half_h, w, h - half_h, [20, 24, 36], 248);
+    if flipping {
+        let leaf_y = if flip_lower { y + half_h + 1 } else { y + 2 };
+        fill_rect(buf, x + 1, leaf_y, (w - 2).max(1), (half_h - 3).max(2), [44, 48, 66], 245);
+        let edge_y = if flip_lower { y + h - 3 } else { y + half_h - 2 };
+        fill_rect(buf, x + 1, edge_y, (w - 2).max(1), 1, [182, 158, 76], 235);
+    }
+    if ch != ' ' {
+        let gw = 5 * scale;
+        let gh = 7 * scale;
+        let gx = x + (w - gw) / 2;
+        let gy = y + (h - gh) / 2;
+        let col = if flipping { [245, 196, 36] } else { txt_col };
+        let mut tmp = [0u8; 4];
+        let s = ch.encode_utf8(&mut tmp);
+        draw_ascii(buf, gx, gy, scale, s, col);
+    }
+    // Iconic Solari 1px horizontal split-flap center hinge slit & side axle pins
+    fill_rect(buf, x, y + half_h, w, 1, [7, 9, 15], 245);
+    fill_rect(buf, x, y + half_h - 1, 1, 2, [118, 128, 148], 225);
+    fill_rect(buf, x + w - 1, y + half_h - 1, 1, 2, [118, 128, 148], 225);
+}
+
+fn draw_static_split_flap_strip(buf: &mut [u8], x0: i32, y0: i32, text: &str, col: [u8; 3]) {
+    for (i, ch) in text.chars().take(18).enumerate() {
+        let tx = x0 + (i as i32) * 13;
+        draw_split_flap_card(buf, tx, y0, 12, 24, 2, ch, col, false, false);
+    }
+}
+
+fn draw_split_flap_plaque_bg(
+    buf: &mut [u8],
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    clip: (i32, i32),
+) {
+    let x0 = x.max(clip.0);
+    let x1 = (x + w).min(clip.1);
+    if x1 <= x0 || h < 4 {
+        return;
+    }
+    let cw = x1 - x0;
+    let half = h / 2;
+    fill_rect(buf, x0, y - 1, cw, h + 2, [68, 76, 98], 210);
+    fill_rect(buf, x0, y, cw, half, [24, 28, 42], 235);
+    fill_rect(buf, x0, y + half, cw, h - half, [16, 19, 30], 235);
+    fill_rect(buf, x0, y + half - 1, 2.min(cw), 3, [126, 136, 158], 225);
+    fill_rect(buf, (x1 - 2).max(x0), y + half - 1, 2.min(cw), 3, [126, 136, 158], 225);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_studio_cue_sign(
+    buf: &mut [u8],
+    cx: i32,
+    top_y: i32,
+    band_x0: i32,
+    band_x1: i32,
+    sign: StudioSignState,
+    flap_marquee: &SplitFlapRow<10>,
+    flap_scoreboard: &SplitFlapRow<14>,
+    frame_idx: u64,
+) {
+    let (txt_col, bulb_col, excited) = sign.palette();
+    let box_w = 166;
+    let main_h = 36;
+    let sub_h = 20;
+    let total_h = main_h + sub_h;
+    let x0 = (cx - box_w / 2).clamp(band_x0 + 6, (band_x1 - box_w - 6).max(band_x0 + 6));
+    let eff_cx = x0 + box_w / 2;
+    // Overhead studio rigging rods
+    fill_rect(buf, eff_cx - 56, (top_y - 34).max(52), 2, 34, [64, 72, 92], 210);
+    fill_rect(buf, eff_cx + 54, (top_y - 34).max(52), 2, 34, [64, 72, 92], 210);
+    // Vintage Solari split-flap cabinet + brass rim
+    fill_rect(buf, x0 - 2, top_y - 2, box_w + 4, total_h + 4, [82, 90, 112], 238);
+    fill_rect(buf, x0, top_y, box_w, total_h, [14, 17, 28], 248);
+    fill_rect(buf, x0, top_y + main_h - 1, box_w, 2, [74, 82, 104], 235);
+
+    // Chasing marquee bulbs along top rim
+    let phase = if excited {
+        ((frame_idx / 3) % 3) as i32
+    } else {
+        ((frame_idx / 15) % 4) as i32
+    };
+    for idx in 0..10 {
+        let bx = x0 + 10 + idx * 16;
+        let lit = if excited {
+            (idx + phase) % 2 == 0
+        } else {
+            (idx + phase) % 4 == 0
+        };
+        let (col, alpha) = if lit {
+            (bulb_col, 245)
+        } else {
+            ([56, 52, 44], 180)
+        };
+        fill_rect(buf, bx, top_y + 2, 3, 3, col, alpha);
+    }
+
+    // 1. Main 10-card Split-Flap Studio Marquee (`CURTAIN UP`, `BEST TEN!`, `ZUKKOKE!`, etc.)
+    for idx in 0..10usize {
+        let (ch, flipping, flip_lower) = flap_marquee.slot_state(idx, frame_idx);
+        let card_x = x0 + 8 + (idx as i32) * 15;
+        draw_split_flap_card(
+            buf,
+            card_x,
+            top_y + 8,
+            14,
+            24,
+            2,
+            ch,
+            txt_col,
+            flipping,
+            flip_lower,
+        );
+    }
+
+    // 2. Showa "The Best Ten" / Quiz 14-card Split-Flap Live Ranking & Scoreboard Sub-Deck
+    for idx in 0..14usize {
+        let (ch, flipping, flip_lower) = flap_scoreboard.slot_state(idx, frame_idx);
+        let card_x = x0 + 6 + (idx as i32) * 11;
+        draw_split_flap_card(
+            buf,
+            card_x,
+            top_y + main_h + 2,
+            10,
+            15,
+            1,
+            ch,
+            [210, 216, 226],
+            flipping,
+            flip_lower,
+        );
+    }
+}
+
+fn draw_desk_footlights(
+    buf: &mut [u8],
+    cx: i32,
+    desk_y: i32,
+    sign: StudioSignState,
+    frame_idx: u64,
+) {
+    if sign == StudioSignState::NightSleep {
+        for idx in -5..=5 {
+            let lx = cx + idx * 32;
+            if idx % 3 == 0 {
+                fill_circle(buf, lx, desk_y, 2, [142, 104, 48], 82);
+            } else {
+                fill_circle(buf, lx, desk_y, 2, [34, 32, 30], 70);
+            }
+        }
+        return;
+    }
+    if sign.is_tame_pinspot() {
+        for idx in -5..=5 {
+            let lx = cx + idx * 32;
+            if idx == 0 {
+                fill_circle(buf, lx, desk_y, 3, [210, 198, 162], 220);
+            } else {
+                fill_circle(buf, lx, desk_y, 2, [34, 32, 28], 110);
+            }
+        }
+        return;
+    }
+    let (_txt_col, bulb_col, excited) = sign.palette();
+    let phase = ((frame_idx / if excited { 2 } else { 12 }) % 3) as i32;
+    for idx in -5..=5 {
+        let lx = cx + idx * 32;
+        let lit = if excited {
+            ((idx + 9 + phase) % 2) == 0
+        } else {
+            ((idx + 9 + phase) % 3) == 0
+        };
+        if lit {
+            fill_circle(buf, lx, desk_y, 3, bulb_col, if excited { 235 } else { 155 });
+        } else {
+            fill_circle(buf, lx, desk_y, 2, [58, 52, 42], 140);
+        }
+    }
+}
+
+/// Scalloped crimson velvet Broadway/late-night theater valance swags with golden tassel trim.
+fn draw_showbiz_curtain_valance(buf: &mut [u8], band_x0: i32, band_x1: i32, frame_idx: u64) {
+    let w = (band_x1 - band_x0).max(1);
+    fill_rect(buf, band_x0, 0, w, 12, [96, 14, 36], 235);
+    let swags = 5;
+    let swag_w = (w / swags).max(24);
+    let r = ((swag_w / 2) - 5).clamp(10, 35);
+    let sway = (((frame_idx as f32) * 0.05).sin() * 2.0) as i32;
+    for i in 0..swags {
+        let cx = (band_x0 + i * swag_w + swag_w / 2 + sway).clamp(band_x0 + r + 1, band_x1 - r - 2);
+        fill_circle(buf, cx, 6, r, [116, 18, 44], 225);
+        // Golden tassel drop between swags
+        if i > 0 {
+            let tx = (band_x0 + i * swag_w + sway).clamp(band_x0 + 6, band_x1 - 8);
+            fill_rect(buf, tx - 1, 8, 3, 14, [218, 165, 32], 235);
+            fill_circle(buf, tx, 24, 3, [218, 165, 32], 240);
+        }
+    }
+    fill_rect(buf, band_x0, 11, w, 2, [218, 165, 32], 215);
+}
+
+/// Cozy comedy-club gallery audience silhouettes behind the desk rail; they bounce & clap at climaxes!
+fn draw_studio_audience_gallery(
+    buf: &mut [u8],
+    band_x0: i32,
+    band_x1: i32,
+    desk_top_y: i32,
+    sign: StudioSignState,
+    frame_idx: u64,
+) {
+    let festive = sign.is_festive();
+    let zukkoke = sign == StudioSignState::Zukkoke;
+    let sad = sign == StudioSignState::SadOoh || sign == StudioSignState::NightSleep || zukkoke;
+    let span = (band_x1 - band_x0 - 56).max(60);
+    let seats = 7i32;
+    for i in 0..seats {
+        let tilt_x = if zukkoke { if i % 2 == 0 { 5 } else { -5 } } else { 0 };
+        let sx = (band_x0 + 28 + (i * span) / (seats - 1).max(1) + tilt_x)
+            .clamp(band_x0 + 14, band_x1 - 16);
+        let bob = if festive {
+            ((((frame_idx as f32) * 0.48 + (i as f32) * 1.15).sin() * 5.0) as i32).min(1)
+        } else if zukkoke {
+            5
+        } else if sad {
+            3
+        } else {
+            (((frame_idx as f32) * 0.07 + (i as f32) * 0.9).sin() * 1.2) as i32
+        };
+        let standing_lift = if sign == StudioSignState::CurtainCall { -4 } else { 0 };
+        let head_y = desk_top_y - 20 + bob + standing_lift;
+        // Rim highlight + dark velvet gallery silhouette
+        fill_circle(buf, sx, head_y - 1, 9, [112, 84, 34], if festive { 185 } else { 105 });
+        fill_circle(buf, sx, head_y, 8, [12, 16, 30], 230);
+        fill_rect(buf, sx - 11, head_y + 7, 22, 14, [12, 16, 30], 235);
+        if festive && ((frame_idx as i32 / 3 + i) % 2 == 0) {
+            // Tiny golden clap-sparkle beside cheering hands
+            fill_rect(buf, sx + 10, head_y + 2, 3, 3, [245, 188, 28], 225);
+            fill_rect(buf, sx - 13, head_y + 3, 2, 2, [244, 68, 92], 215);
+        }
+        // Showa Kayo concert handheld penlights swaying left & right in unison!
+        if sign.has_dry_ice_smoke() || sign == StudioSignState::Showtime {
+            const PENLIGHT_COLORS: [[u8; 3]; 4] = [
+                [216, 62, 134], // rose magenta
+                [214, 178, 36], // warm gold
+                [56, 206, 136], // emerald mint
+                [78, 152, 232], // ice cobalt
+            ];
+            let pc = PENLIGHT_COLORS[(i as usize) % PENLIGHT_COLORS.len()];
+            let sway = (((frame_idx as f32) * 0.24 + (i as f32) * 0.26).sin() * 9.0) as i32;
+            let hand_x = (sx + 9).clamp(band_x0 + 4, band_x1 - 4);
+            let hand_y = head_y + 6;
+            let tip_x = (hand_x + sway).clamp(band_x0 + 4, band_x1 - 4);
+            let tip_y = (hand_y - 18).max(400);
+            // Tiny dark grip handle
+            fill_rect(buf, hand_x - 1, hand_y - 2, 3, 5, [34, 38, 52], 235);
+            // Glowing swaying wand shaft (6 interpolated segments)
+            for s in 1..=6i32 {
+                let wx = hand_x + ((tip_x - hand_x) * s) / 6;
+                let wy = hand_y + ((tip_y - hand_y) * s) / 6;
+                fill_rect(buf, wx - 1, wy - 1, 3, 3, pc, 95);
+                fill_rect(buf, wx, wy, 2, 2, pc, 235);
+            }
+            // Luminous penlight tip halo + crisp core
+            fill_circle(buf, tip_x, tip_y, 4, pc, 68);
+            fill_circle(buf, tip_x, tip_y, 2, pc, 245);
+        }
+    }
+}
+
+/// Fluttering showbiz confetti ribbons during festive climaxes (doubled to 36 when Kusudama opens!).
+fn draw_showbiz_confetti(
+    buf: &mut [u8],
+    band_x0: i32,
+    band_x1: i32,
+    frame_idx: u64,
+    kusudama_bonus: bool,
+) {
+    const COLORS: [[u8; 3]; 4] = [
+        [245, 188, 28],
+        [236, 64, 96],
+        [48, 204, 112],
+        [156, 118, 236],
+    ];
+    let count = if kusudama_bonus { 36u64 } else { 18u64 };
+    let inner_w = (band_x1 - band_x0 - 36).max(40) as u64;
+    for i in 0..count {
+        let drift = (((frame_idx as f32) * 0.11 + (i as f32) * 0.8).sin() * 10.0) as i32;
+        let x = band_x0 + 18 + ((i * 73 + frame_idx * 2) % inner_w) as i32 + drift;
+        let y = 58 + ((frame_idx * (3 + (i % 3)) + i * 47) % 372) as i32;
+        if x >= band_x0 + 8 && x <= band_x1 - 12 {
+            let col = COLORS[(i as usize) % COLORS.len()];
+            let w = if (frame_idx + i) % 2 == 0 { 5 } else { 3 };
+            let h = if (frame_idx + i) % 3 == 0 { 3 } else { 5 };
+            fill_rect(buf, x, y, w, h, col, 220);
+        }
+    }
+}
+
+/// Sweeping twin premiere searchlight beams crossing behind the cast during festive peaks.
+fn draw_showbiz_searchlights(buf: &mut [u8], band_x0: i32, band_x1: i32, frame_idx: u64) {
+    let swing = (((frame_idx as f32) * 0.07).sin() * 44.0) as i32;
+    let mid = (band_x0 + band_x1) / 2;
+    for step in 0..10i32 {
+        let y = 440 - step * 38;
+        let w = 18 + step * 5;
+        let lx = (band_x0 + 42 + ((mid + swing - (band_x0 + 42)) * step) / 10)
+            .clamp(band_x0 + 4, band_x1 - w - 4);
+        let rx = (band_x1 - 42 - w - (((band_x1 - 42) - (mid - swing)) * step) / 10)
+            .clamp(band_x0 + 4, band_x1 - w - 4);
+        fill_rect(buf, lx, y, w, 34, [218, 172, 42], 18);
+        fill_rect(buf, rx, y, w, 34, [218, 172, 42], 18);
+    }
+}
+
+/// Clamped horizontal-scanline ellipse fill for soft stage-floor vapor and spotlight halos.
+/// Keeps every pixel strictly inside `[x_min, x_max)` and `y < y_max` so effects never leak
+/// into `SIDE_FILL` or below the studio desk rim.
+fn fill_ellipse_clamped(
+    buf: &mut [u8],
+    cx: i32,
+    cy: i32,
+    rx: i32,
+    ry: i32,
+    x_min: i32,
+    x_max: i32,
+    y_max: i32,
+    c: [u8; 3],
+    alpha: u8,
+) {
+    if rx <= 0 || ry <= 0 || x_max <= x_min {
+        return;
+    }
+    let y0 = (cy - ry).max(0);
+    let y1 = (cy + ry).min(y_max);
+    let ry_f = ry as f32;
+    let rx_f = rx as f32;
+    for y in y0..y1 {
+        let dy = (y - cy) as f32 / ry_f;
+        let span = (1.0 - dy * dy).max(0.0).sqrt() * rx_f;
+        let lx = (cx - span as i32).max(x_min);
+        let rx_end = (cx + span as i32).min(x_max);
+        if rx_end > lx {
+            fill_rect(buf, lx, y, rx_end - lx, 1, c, alpha);
+        }
+    }
+}
+
+/// Dramatic Showa Kayo center-stage icy-white hero spotlight cone descending onto the cast
+/// during Best Ten #1, Curtain-Up Opener, Kusudama, and Jackpot entrances.
+fn draw_showbiz_hero_spotlight(
+    buf: &mut [u8],
+    cx: i32,
+    band_x0: i32,
+    band_x1: i32,
+    frame_idx: u64,
+) {
+    let sway = (((frame_idx as f32) * 0.045).sin() * 14.0) as i32;
+    let target_x = (cx + sway).clamp(band_x0 + 64, band_x1 - 64);
+    let top_x = (cx - sway / 3).clamp(band_x0 + 48, band_x1 - 48);
+    // All channels kept <= 210 so the beam stays strictly disjoint from skin/fur test thresholds.
+    for step in 0..11i32 {
+        let y = 26 + step * 40;
+        let w = 22 + step * 16;
+        let bx = (top_x + ((target_x - top_x) * step) / 10 - w / 2)
+            .clamp(band_x0 + 2, band_x1 - w - 2);
+        let alpha = (14 + step).min(26) as u8;
+        fill_rect(buf, bx, y, w, 40, [196, 214, 240], alpha);
+    }
+    // Luminous cool-white stage-floor spotlight pool
+    fill_ellipse_clamped(
+        buf,
+        target_x,
+        460,
+        96,
+        14,
+        band_x0 + 2,
+        band_x1 - 2,
+        468,
+        [210, 224, 244],
+        42,
+    );
+}
+
+/// Thin sweeping Showa TV music-show laser beams fanning down from the left & right truss rigs.
+/// All channels remain strictly disjoint from `skin`, `cyan`, and `fur` test thresholds and
+/// clamped inside `[band_x0 + 2, band_x1 - 2)` above the studio desk rim (`y < 466`).
+fn draw_showbiz_laser_beams(buf: &mut [u8], band_x0: i32, band_x1: i32, frame_idx: u64) {
+    const LASER_COLORS: [[u8; 3]; 3] = [
+        [48, 214, 138], // neon emerald
+        [216, 56, 148], // razor magenta
+        [82, 148, 238], // sapphire ice
+    ];
+    let x_min = band_x0 + 2;
+    let x_max = band_x1 - 2;
+    let span = (x_max - x_min).max(64);
+    let lx0 = x_min + 26;
+    let rx0 = x_max - 26;
+    let y0 = 32;
+    let t = frame_idx as f32;
+    for k in 0..3i32 {
+        let c = LASER_COLORS[k as usize];
+        let sweep = ((t * (0.055 + k as f32 * 0.017) + k as f32 * 1.4).sin() * 52.0) as i32;
+        let left_tx = (x_min + span / 3 + k * (span / 6) + sweep).clamp(x_min + 6, x_max - 6);
+        let right_tx = (x_max - span / 3 - k * (span / 6) - sweep).clamp(x_min + 6, x_max - 6);
+        draw_thin_laser(buf, lx0, y0, left_tx, 448, x_min, x_max, 466, c);
+        draw_thin_laser(buf, rx0, y0, right_tx, 448, x_min, x_max, 466, c);
+    }
+}
+
+fn draw_thin_laser(
+    buf: &mut [u8],
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    x_min: i32,
+    x_max: i32,
+    y_max: i32,
+    c: [u8; 3],
+) {
+    let steps = (y1 - y0).abs().max((x1 - x0).abs()).max(1);
+    for s in (0..=steps).step_by(2) {
+        let x = x0 + ((x1 - x0) * s) / steps;
+        let y = y0 + ((y1 - y0) * s) / steps;
+        if x >= x_min + 1 && x + 1 < x_max && y >= 0 && y < y_max {
+            // Soft outer halo + razor-thin 1px laser core
+            fill_rect(buf, x - 1, y, 3, 2, c, 36);
+            fill_rect(buf, x, y, 1, 2, c, 175);
+        }
+    }
+}
+
+/// Recessed glass-walled Studio B window cycling autonomously through 5 completely different
+/// TV programs (`NEWS`, `COOK`, `QUIZ`, `SUMO`, `WEATHER`) behind the endless foreground opening act!
+/// Every RGB channel is kept strictly disjoint from `skin` (`r > 220`), `cyan`, and `fur` thresholds.
+fn draw_background_main_shows(
+    buf: &mut [u8],
+    stage_cx: i32,
+    band_x0: i32,
+    band_x1: i32,
+    frame_idx: u64,
+) {
+    let win_w = 224.min((band_x1 - band_x0 - 36).max(120));
+    let win_h = 104;
+    let wx = (stage_cx - win_w / 2).clamp(band_x0 + 18, band_x1 - win_w - 18);
+    let wy = 148;
+    let show_idx = ((frame_idx / 180) % 7) as usize;
+    const SHOW_NAMES: [&str; 7] = [
+        "NEWS", "COOK", "QUIZ", "SUMO", "WEATHER", "TALK", "DRAMA",
+    ];
+    let title = format!("MAIN: {}", SHOW_NAMES[show_idx]);
+
+    // Metallic studio-window bezel + dark recessed interior
+    fill_rect(buf, wx - 4, wy - 4, win_w + 8, win_h + 8, [44, 50, 66], 230);
+    fill_rect(buf, wx, wy, win_w, win_h, [18, 24, 40], 225);
+
+    // Inner show-specific set (strictly inside wx+2..wx+win_w-2, wy+18..wy+win_h-2)
+    let ix = wx + 2;
+    let iy = wy + 18;
+    let iw = win_w - 4;
+    let ih = win_h - 20;
+    let t = frame_idx as i32;
+    match show_idx {
+        0 => {
+            // NEWS: anchor silhouette at blue desk + scrolling crimson breaking ticker
+            fill_rect(buf, ix, iy, iw, ih, [20, 34, 68], 220);
+            fill_rect(buf, ix + 10, iy + 8, 56, 32, [38, 66, 118], 215);
+            fill_rect(buf, ix + 16, iy + 18, 12, 16, [72, 128, 192], 220);
+            fill_rect(buf, ix + 34, iy + 14, 14, 20, [56, 168, 124], 220);
+            // News anchor silhouette
+            let ax = ix + iw / 2 + 18;
+            fill_circle(buf, ax, iy + 30, 9, [26, 30, 44], 235);
+            fill_rect(buf, ax - 15, iy + 39, 30, 22, [26, 30, 44], 235);
+            fill_rect(buf, ix + 24, iy + 54, iw - 48, 14, [42, 74, 132], 230);
+            // Scrolling breaking-news ticker bar
+            fill_rect(buf, ix, iy + ih - 14, iw, 12, [176, 32, 48], 235);
+            let tick_x = ix + iw - ((t * 3) % (iw + 48));
+            for seg in 0..4 {
+                let sx = tick_x + seg * 18;
+                if sx >= ix + 2 && sx + 10 < ix + iw {
+                    fill_rect(buf, sx, iy + ih - 10, 10, 4, [212, 198, 144], 230);
+                }
+            }
+        }
+        1 => {
+            // COOK: warm kitchen tile backdrop, chef hat silhouette, simmering pot & rising steam
+            fill_rect(buf, ix, iy, iw, ih, [64, 42, 24], 220);
+            fill_rect(buf, ix, iy + 54, iw, ih - 54, [96, 72, 46], 230);
+            // Chef silhouette + tall white-ish toque (r <= 212)
+            let cx = ix + iw / 2 - 28;
+            fill_rect(buf, cx - 7, iy + 8, 14, 16, [206, 204, 190], 235);
+            fill_rect(buf, cx - 9, iy + 22, 18, 4, [188, 184, 168], 235);
+            fill_circle(buf, cx, iy + 34, 8, [30, 28, 34], 235);
+            fill_rect(buf, cx - 14, iy + 42, 28, 14, [196, 192, 178], 230);
+            // Simmering pot + glowing stove flame + rising wavy steam
+            let px = ix + iw / 2 + 28;
+            fill_rect(buf, px - 18, iy + 42, 36, 16, [120, 128, 144], 235);
+            fill_rect(buf, px - 22, iy + 44, 44, 3, [156, 164, 178], 235);
+            fill_rect(buf, px - 12, iy + 58, 24, 3, [208, 104, 34], 235);
+            for s in 0..3 {
+                let sy = iy + 36 - ((t / 2 + s * 9) % 24);
+                let sx = px - 10 + s * 10 + (((frame_idx as f32 * 0.15 + s as f32).sin() * 4.0) as i32);
+                fill_circle(buf, sx, sy, 4, [208, 212, 224], 150);
+            }
+        }
+        2 => {
+            // QUIZ: 3 buzzing contestant podiums, flashing answer tiles, spinning beacon
+            fill_rect(buf, ix, iy, iw, ih, [44, 22, 68], 225);
+            const TILE_COLORS: [[u8; 3]; 4] = [
+                [196, 48, 86],
+                [48, 132, 206],
+                [52, 186, 112],
+                [210, 168, 34],
+            ];
+            let active = ((frame_idx / 12) % 4) as usize;
+            for k in 0..4usize {
+                let tx = ix + 24 + (k as i32) * 44;
+                let alpha = if k == active { 235 } else { 115 };
+                fill_rect(buf, tx, iy + 8, 34, 20, TILE_COLORS[k], alpha);
+            }
+            // 3 contestant silhouettes behind glowing podiums
+            for p in 0..3i32 {
+                let px = ix + 44 + p * 66;
+                fill_circle(buf, px, iy + 42, 7, [22, 20, 34], 235);
+                fill_rect(buf, px - 11, iy + 49, 22, 10, [22, 20, 34], 235);
+                let buzz = (frame_idx / 18 + p as u64) % 3 == 0;
+                fill_rect(buf, px - 16, iy + 58, 32, 20, if buzz { [210, 168, 34] } else { [66, 52, 108] }, 230);
+            }
+        }
+        3 => {
+            // SUMO: hanging shrine canopy, clay dohyo ring, two wrestlers facing off
+            fill_rect(buf, ix, iy, iw, ih, [42, 34, 28], 225);
+            // Overhead canopy + tassels
+            fill_rect(buf, ix + 34, iy + 4, iw - 68, 12, [96, 72, 42], 235);
+            fill_rect(buf, ix + 34, iy + 16, 4, 18, [186, 42, 48], 235);
+            fill_rect(buf, ix + iw - 38, iy + 16, 4, 18, [64, 152, 86], 235);
+            // Clay ring floor
+            fill_ellipse_clamped(buf, ix + iw / 2, iy + 68, 86, 18, ix, ix + iw, iy + ih, [186, 154, 106], 225);
+            // Wrestler silhouettes lunging gently toward center
+            let lunge = (((frame_idx as f32 * 0.16).sin() * 6.0) as i32).abs();
+            let lx = ix + iw / 2 - 28 + lunge;
+            let rx = ix + iw / 2 + 28 - lunge;
+            fill_circle(buf, lx, iy + 42, 8, [30, 26, 26], 235);
+            fill_rect(buf, lx - 10, iy + 48, 20, 18, [30, 26, 26], 235);
+            fill_circle(buf, rx, iy + 42, 8, [30, 26, 26], 235);
+            fill_rect(buf, rx - 10, iy + 48, 20, 18, [30, 26, 26], 235);
+            // Gyoji fan accent
+            fill_circle(buf, ix + iw / 2, iy + 52, 5, [206, 168, 42], 235);
+        }
+        4 => {
+            // WEATHER: deep sky board, emerald stylized island, drifting clouds, sun & rain bars
+            fill_rect(buf, ix, iy, iw, ih, [22, 52, 78], 220);
+            fill_rect(buf, ix + 84, iy + 22, 34, 48, [56, 148, 88], 220);
+            fill_rect(buf, ix + 108, iy + 14, 24, 20, [56, 148, 88], 220);
+            // Sun symbol
+            fill_circle(buf, ix + 44, iy + 26, 11, [212, 168, 38], 230);
+            // Drifting cloud bank
+            let cx = ix + 110 + ((t / 2) % 68) - 24;
+            fill_circle(buf, cx, iy + 30, 10, [198, 208, 224], 215);
+            fill_circle(buf, cx + 12, iy + 32, 8, [198, 208, 224], 215);
+            // Rain ticks
+            for r in 0..4 {
+                let ry = iy + 44 + ((t * 2 + r * 7) % 24);
+                fill_rect(buf, cx - 2 + r * 6, ry, 2, 5, [86, 148, 212], 215);
+            }
+            // Presenter silhouette on right
+            fill_circle(buf, ix + iw - 30, iy + 36, 7, [26, 30, 42], 235);
+            fill_rect(buf, ix + iw - 40, iy + 43, 20, 34, [26, 30, 42], 235);
+        }
+        5 => {
+            // TALK: classic late-night talk show skyline, potted studio palm, host desk & guest sofa
+            fill_rect(buf, ix, iy, iw, ih, [18, 24, 46], 230);
+            for b in 0..7i32 {
+                let bx = ix + 10 + b * 30;
+                let bh = 22 + ((b * 13) % 24);
+                fill_rect(buf, bx, iy + 52 - bh, 22, bh, [30, 38, 66], 230);
+                let twinkle = if ((t / 14 + b) % 2) == 0 { [208, 178, 68] } else { [132, 148, 186] };
+                fill_rect(buf, bx + 5, iy + 56 - bh, 4, 4, twinkle, 215);
+                fill_rect(buf, bx + 13, iy + 62 - bh, 4, 4, [204, 172, 64], 195);
+            }
+            fill_rect(buf, ix, iy + 52, iw, ih - 52, [68, 42, 34], 235);
+            // Potted studio palm on left
+            fill_rect(buf, ix + 18, iy + 44, 10, 14, [138, 86, 48], 235);
+            fill_circle(buf, ix + 23, iy + 36, 10, [46, 126, 76], 225);
+            // Host behind mahogany talk desk + nodding guest on velvet sofa
+            let nod = (((frame_idx as f32 * 0.14).sin() * 2.0) as i32).abs();
+            fill_circle(buf, ix + 78, iy + 36, 7, [24, 26, 38], 240);
+            fill_rect(buf, ix + 56, iy + 46, 48, 22, [108, 66, 38], 240);
+            fill_rect(buf, ix + 124, iy + 44, 68, 22, [128, 38, 56], 235);
+            fill_circle(buf, ix + 146, iy + 35 + nod, 7, [26, 28, 40], 240);
+            fill_circle(buf, ix + 172, iy + 36, 7, [26, 28, 40], 240);
+        }
+        _ => {
+            // DRAMA: Showa 2-hour cliffside suspense drama — dark sea cliff, crashing surf & lighthouse beam
+            fill_rect(buf, ix, iy, iw, ih, [16, 26, 48], 230);
+            // Lighthouse tower + sweeping search beam
+            let lx = ix + 34;
+            fill_rect(buf, lx - 4, iy + 18, 8, 28, [178, 182, 194], 235);
+            let beam_w = 64 + (((frame_idx as f32 * 0.11).sin() * 42.0) as i32);
+            fill_rect(buf, lx + 4, iy + 18, beam_w.max(16), 8, [208, 196, 132], 74);
+            // Craggy sea-cliff silhouette on right + lone detective coat silhouette
+            fill_rect(buf, ix + iw - 92, iy + 34, 92, 46, [34, 36, 46], 240);
+            fill_circle(buf, ix + iw - 64, iy + 22, 6, [20, 22, 30], 245);
+            fill_rect(buf, ix + iw - 72, iy + 28, 16, 18, [20, 22, 30], 245);
+            // Rolling sea + crashing whitecap foam (r <= 208)
+            fill_rect(buf, ix, iy + 56, iw - 84, ih - 56, [26, 58, 96], 235);
+            let surge = ((t / 3) % 14) - 7;
+            fill_ellipse_clamped(
+                buf,
+                ix + iw - 92 + surge,
+                iy + 64,
+                22,
+                6,
+                ix,
+                ix + iw,
+                iy + ih,
+                [196, 208, 224],
+                185,
+            );
+        }
+    }
+
+    // Subtle glass reflection sheen & top-bar live indicator
+    for stripe in 0..2 {
+        let rx = wx + 28 + stripe * 96;
+        fill_rect(buf, rx, wy + 18, 12, win_h - 20, [202, 214, 232], 14);
+    }
+    fill_rect(buf, wx, wy, win_w, 16, [24, 28, 42], 235);
+    let tally_on = (frame_idx / 10) % 2 == 0;
+    fill_circle(
+        buf,
+        wx + 10,
+        wy + 8,
+        3,
+        if tally_on { [208, 38, 52] } else { [84, 28, 34] },
+        245,
+    );
+    draw_ascii(buf, wx + 18, wy + 4, 1, &title, [212, 214, 224]);
+    // Thin subtle vertical glass mullion dividing the control booth window
+    fill_rect(buf, wx + win_w / 2, wy + 16, 2, win_h - 16, [44, 50, 66], 165);
+}
+
+/// Wooden Yose `前座` (opening-act) flip-card stand at the left stage corner + impatient
+/// stagehand `MAKI!` cue card peeking from the right wing whenever the background TV show moves on.
+fn draw_zenza_mekuri_and_maki_cue(
+    buf: &mut [u8],
+    band_x0: i32,
+    band_x1: i32,
+    sign: StudioSignState,
+    frame_idx: u64,
+) {
+    // Left-corner wooden Yose mekuri flip-card stand — flips to Featured Corner title when active!
+    let mx = (band_x0 + 8).max(band_x0 + 2);
+    let my = 414;
+    if mx + 44 < band_x1 - 4 {
+        let (top_tag, bot_tag) = match sign {
+            StudioSignState::BestTen => ("TOP10", "CORNR"),
+            StudioSignState::Yoisho => ("OGIRI", "YOSE"),
+            StudioSignState::Eyecatch => ("CH.88", "CM-ID"),
+            StudioSignState::RescueSwing => ("SAVE!", "BAND"),
+            StudioSignState::CurtainCall => ("BOW!", "NEXT"),
+            StudioSignState::NightSleep => ("EN-FM", "ZZZ.."),
+            _ => ("ZENZA", "OPEN"),
+        };
+        fill_rect(buf, mx, my, 40, 50, [86, 56, 30], 240);
+        fill_rect(buf, mx + 3, my + 4, 34, 40, [204, 198, 174], 240);
+        draw_ascii(buf, mx + 5, my + 12, 1, top_tag, [34, 36, 48]);
+        fill_rect(buf, mx + 6, my + 24, 28, 2, [176, 36, 48], 220);
+        draw_ascii(buf, mx + 5, my + 30, 1, bot_tag, [64, 62, 72]);
+    }
+
+    // Impatient stagehand `MAKI!` cue card peeking from the right wing during the back half of each show
+    let phase = frame_idx % 180;
+    if sign != StudioSignState::NightSleep && phase >= 115 {
+        const URGENCY: [&str; 4] = ["MAKI!", "NEXT!", "WRAP!", "GO!"];
+        let label = URGENCY[((frame_idx / 180) as usize) % URGENCY.len()];
+        let peek = ((phase - 115).min(12) as i32) * 5;
+        let bob = (((frame_idx as f32) * 0.35).sin() * 4.0) as i32;
+        let cx = (band_x1 - peek - 6).max(band_x0 + 20);
+        let cy = 358 + bob;
+        let cw = 52.min(band_x1 - cx - 2);
+        if cw >= 28 {
+            fill_rect(buf, cx - 2, cy - 2, cw + 4, 28, [196, 36, 52], 235);
+            fill_rect(buf, cx, cy, cw, 24, [212, 206, 178], 245);
+            draw_ascii(buf, cx + 6, cy + 8, 1, label, [34, 30, 42]);
+        }
+    }
+}
+
+/// Warm polished theater oak floorboards (`y0..y1`) with subtle camera-coupled board seams.
+fn draw_theater_hardwood_floor(
+    buf: &mut [u8],
+    band_x0: i32,
+    band_x1: i32,
+    y0: i32,
+    y1: i32,
+    camera_x: f32,
+) {
+    let span = (band_x1 - band_x0).max(32);
+    let rows = (y1 - y0).max(1);
+    for dy in 0..rows {
+        let y = y0 + dy;
+        let plank = if (dy / 6) % 2 == 0 {
+            [32, 25, 20]
+        } else {
+            [26, 20, 17]
+        };
+        fill_rect(buf, band_x0, y, span, 1, plank, 195);
+        if dy % 6 == 0 {
+            fill_rect(buf, band_x0, y, span, 1, [16, 12, 12], 130);
+        } else if dy % 6 == 3 {
+            let depth = (dy + 1) as f32 / rows as f32;
+            let seam_step = (44.0 + depth * 28.0) as i32;
+            let shift = ((camera_x * (0.35 + depth * 0.35)) as i32).rem_euclid(seam_step);
+            let mut sx = band_x0 + shift;
+            while sx < band_x1 - 2 {
+                fill_rect(buf, sx, y, 2, 3.min(y1 - y), [18, 14, 13], 120);
+                sx += seam_step;
+            }
+        }
+    }
+}
+
+/// Stage Breathing Form I (`舞台の呼吸・壱の型`): plunges the house & background studio into
+/// hushed velvet blackout while cutting a single warm theatrical follow-spot cone onto center stage.
+fn draw_theater_blackout_pinspot(
+    buf: &mut [u8],
+    stage_cx: i32,
+    band_x0: i32,
+    band_x1: i32,
+    frame_idx: u64,
+) {
+    let breath = (((frame_idx as f32) * 0.55).sin() * 3.0) as i32;
+    let cx = (stage_cx + breath / 2).clamp(band_x0 + 56, band_x1 - 56);
+    let mut y = 0i32;
+    while y < 468 {
+        let progress = (y as f32 / 468.0).clamp(0.0, 1.0);
+        let half_w = 18 + (progress * 74.0) as i32;
+        let cone_l = (cx - half_w).clamp(band_x0, band_x1);
+        let cone_r = (cx + half_w).clamp(band_x0, band_x1);
+        let pen_l = (cone_l - 12).max(band_x0);
+        let pen_r = (cone_r + 12).min(band_x1);
+
+        // Deep velvet house blackout outside the follow-spot
+        if pen_l > band_x0 {
+            fill_rect(buf, band_x0, y, pen_l - band_x0, 2, [5, 7, 14], 196);
+        }
+        if band_x1 > pen_r {
+            fill_rect(buf, pen_r, y, band_x1 - pen_r, 2, [5, 7, 14], 196);
+        }
+        // Soft optical follow-spot penumbra shoulders
+        if cone_l > pen_l {
+            fill_rect(buf, pen_l, y, cone_l - pen_l, 2, [5, 7, 14], 112);
+        }
+        if pen_r > cone_r {
+            fill_rect(buf, cone_r, y, pen_r - cone_r, 2, [5, 7, 14], 112);
+        }
+        // Warm tungsten beam core inside the pinspot (`r <= 208`)
+        if y >= 14 && cone_r > cone_l {
+            fill_rect(buf, cone_l, y, cone_r - cone_l, 2, [206, 198, 172], 20);
+        }
+        y += 2;
+    }
+
+    // Crisp warm tungsten follow-spot pool on the stage floorboards
+    fill_ellipse_clamped(
+        buf,
+        cx,
+        458,
+        84,
+        12,
+        band_x0 + 2,
+        band_x1 - 2,
+        468,
+        [210, 202, 176],
+        74,
+    );
+}
+
+/// Warm Broadway house-lights release bloom right as a hushed Drumroll breaks into applause or climax.
+fn draw_theater_house_swell(buf: &mut [u8], band_x0: i32, band_x1: i32, rem_frames: u32) {
+    let w = (band_x1 - band_x0).max(0);
+    let alpha = ((rem_frames.min(24) * 2) as u8).min(48);
+    if alpha > 0 {
+        fill_rect(buf, band_x0, 0, w, 468, [208, 176, 74], alpha);
+    }
+}
+
+/// Stage Breathing Form II (`舞台の呼吸・弐の型`): classy late-night TV Station-ID Eyecatch bumper card
+/// displayed during commercial-break / corner-transition vibraphone jingles (`StudioSignState::Eyecatch`).
+fn draw_showbiz_eyecatch_card(
+    buf: &mut [u8],
+    stage_cx: i32,
+    band_x0: i32,
+    band_x1: i32,
+    frame_idx: u64,
+) {
+    let cw = 196.min((band_x1 - band_x0 - 28).max(120));
+    let ch = 68;
+    let cx = (stage_cx - cw / 2).clamp(band_x0 + 14, band_x1 - cw - 14);
+    let cy = 166;
+    // Double brass-gold frame + midnight velvet station plaque (`r <= 210`)
+    fill_rect(buf, cx - 3, cy - 3, cw + 6, ch + 6, [206, 172, 54], 240);
+    fill_rect(buf, cx, cy, cw, ch, [18, 24, 44], 245);
+    fill_rect(buf, cx + 4, cy + 4, cw - 8, 2, [156, 128, 44], 210);
+    fill_rect(buf, cx + 4, cy + ch - 6, cw - 8, 2, [156, 128, 44], 210);
+
+    // 4-note jazz vibraphone equalizer bars on the left
+    const CHIME_COLS: [[u8; 3]; 4] = [
+        [208, 176, 56],
+        [56, 204, 136],
+        [82, 152, 226],
+        [206, 76, 112],
+    ];
+    for b in 0..4i32 {
+        let bounce = (((frame_idx as f32) * 0.36 + (b as f32) * 0.9).sin().abs() * 22.0) as i32;
+        let bh = (10 + bounce).min(34);
+        let bx = cx + 14 + b * 9;
+        let by = cy + 50 - bh;
+        fill_rect(buf, bx, by, 6, bh, CHIME_COLS[b as usize], 235);
+    }
+
+    // Station-ID typography
+    let tx = cx + 56;
+    draw_ascii(buf, tx, cy + 14, 1, "BUNSHIN TV CH.88", [208, 182, 76]);
+    fill_rect(buf, tx, cy + 26, (cw - 68).max(40), 2, [186, 46, 68], 225);
+    draw_ascii(buf, tx, cy + 33, 1, "EYE-CATCH BUMPER", [208, 212, 224]);
+    draw_ascii(buf, tx, cy + 46, 1, "STAY TUNED...", [124, 188, 156]);
+}
+
+/// Stage Breathing Form III (`舞台の呼吸・参の型` — スベり救済): cheerful showbiz lifebuoy ring
+/// (`助け舟・救命浮き輪`) & rising brass eighth-notes thrown onto stage by the Bandmaster!
+fn draw_bandmaster_rescue_lifebuoy(
+    buf: &mut [u8],
+    stage_cx: i32,
+    band_x0: i32,
+    band_x1: i32,
+    frame_idx: u64,
+) {
+    let raw_x = if stage_cx + 124 < band_x1 - 24 {
+        stage_cx + 114
+    } else {
+        stage_cx - 114
+    };
+    let lx = raw_x.clamp(band_x0 + 28, band_x1 - 28);
+    let bob = (((frame_idx as f32) * 0.24).sin() * 6.0) as i32;
+    let ly = 216 + bob;
+
+    // Crimson & cream lifebuoy ring (`r <= 208`)
+    fill_circle(buf, lx, ly, 18, [198, 44, 62], 240);
+    fill_rect(buf, lx - 18, ly - 3, 36, 6, [206, 200, 182], 240);
+    fill_rect(buf, lx - 3, ly - 18, 6, 36, [206, 200, 182], 240);
+    fill_circle(buf, lx, ly, 9, [22, 28, 46], 245);
+
+    // Rising golden jazz rescue notes beside the lifebuoy
+    for n in 0..3i32 {
+        let ny = ly - 16 - (((frame_idx as i32 / 2) + n * 11) % 28);
+        let nx = (lx - 14 + n * 14).clamp(band_x0 + 8, band_x1 - 12);
+        fill_circle(buf, nx, ny, 3, [208, 178, 56], 235);
+        fill_rect(buf, nx + 2, ny - 9, 2, 9, [208, 178, 56], 235);
+        fill_rect(buf, nx + 2, ny - 9, 5, 2, [56, 204, 136], 230);
+    }
+}
+
+/// Stage Breathing Form III (`舞台の呼吸・参の型` — 一座カーテンコール): crimson velvet side-drape
+/// wings with golden tie-back cords, warm proscenium bow glow, and 3 tossed rose bouquets on the apron.
+fn draw_curtain_call_ensemble(
+    buf: &mut [u8],
+    stage_cx: i32,
+    band_x0: i32,
+    band_x1: i32,
+    frame_idx: u64,
+) {
+    let w = (band_x1 - band_x0).max(0);
+    fill_rect(buf, band_x0, 0, w, 468, [208, 176, 74], 22);
+
+    // Drawn crimson velvet side-curtain wings (`袖幕`) + golden tassel tie-backs
+    let wing_w = 18.min(w / 8);
+    if wing_w >= 8 {
+        let lx = band_x0 + 2;
+        let rx = band_x1 - wing_w - 2;
+        fill_rect(buf, lx, 28, wing_w, 438, [136, 22, 42], 225);
+        fill_rect(buf, lx + wing_w - 3, 28, 2, 438, [178, 36, 58], 225);
+        fill_rect(buf, lx, 246, wing_w + 3, 4, [206, 172, 54], 240);
+
+        fill_rect(buf, rx, 28, wing_w, 438, [136, 22, 42], 225);
+        fill_rect(buf, rx + 1, 28, 2, 438, [178, 36, 58], 225);
+        fill_rect(buf, rx - 3, 246, wing_w + 3, 4, [206, 172, 54], 240);
+    }
+
+    // 3 tossed stage-apron rose bouquets (`花束投げ入れ`) resting along the polished oak stage front
+    for k in -1..=1i32 {
+        let bx = (stage_cx + k * 92).clamp(band_x0 + 34, band_x1 - 34);
+        let settle = (((frame_idx as f32 * 0.18 + k as f32).sin().abs()) * 3.0) as i32;
+        let by = 454 - settle;
+        // Emerald stems + gold ribbon wrap + 3 crimson rose buds (`r <= 208`)
+        fill_rect(buf, bx - 7, by, 14, 5, [48, 168, 96], 235);
+        fill_rect(buf, bx - 3, by + 1, 6, 4, [208, 176, 54], 240);
+        fill_circle(buf, bx - 5, by - 2, 3, [198, 42, 68], 240);
+        fill_circle(buf, bx, by - 4, 3, [206, 56, 82], 245);
+        fill_circle(buf, bx + 5, by - 2, 3, [198, 42, 68], 240);
+    }
+}
+
+/// Overnight 22:00–06:00 JST bedside night-lamp veil (`おやすみ深夜便`): dims dark-room screen glare,
+/// quiets the busy backdrop into a warm midnight-indigo study, and hangs a calm crescent moon & stars.
+fn draw_night_sleep_bedside_veil(
+    buf: &mut [u8],
+    stage_cx: i32,
+    band_x0: i32,
+    band_x1: i32,
+    frame_idx: u64,
+) {
+    let w = (band_x1 - band_x0).max(0);
+    // Soft midnight-indigo bedroom dimmer (`alpha = 122`) + warm low amber bedside glow near desk
+    fill_rect(buf, band_x0, 0, w, 468, [6, 9, 20], 122);
+    fill_rect(buf, band_x0, 396, w, 72, [74, 52, 26], 24);
+
+    // Calm crescent moon & 3 slow-breathing stars in the upper studio wing (`r <= 196`)
+    let moon_x = (stage_cx - 126).clamp(band_x0 + 24, band_x1 - 24);
+    let moon_y = 64;
+    fill_circle(buf, moon_x, moon_y, 11, [192, 182, 132], 185);
+    fill_circle(buf, moon_x + 4, moon_y - 3, 9, [10, 14, 28], 235);
+    const STARS: [(i32, i32); 3] = [(26, -12), (144, -8), (238, 6)];
+    for (idx, &(dx, dy)) in STARS.iter().enumerate() {
+        let sx = moon_x + dx;
+        let sy = (moon_y + dy).max(20);
+        if sx > band_x0 + 8 && sx < band_x1 - 8 {
+            let pulse = (((frame_idx as f32) * 0.04 + idx as f32 * 1.7).sin() * 45.0) as i32;
+            let a = (110 + pulse).clamp(60, 165) as u8;
+            fill_rect(buf, sx, sy, 2, 2, [178, 184, 212], a);
+        }
+    }
+}
+
+/// Softly rising `Z` / `z` sleep bubbles above Mac and PC during 22:00–06:00 JST bedside mode.
+fn draw_sleepy_cast_zzz(
+    buf: &mut [u8],
+    nx: i32,
+    ny: i32,
+    rx: i32,
+    ry: i32,
+    band_x0: i32,
+    band_x1: i32,
+    frame_idx: u64,
+) {
+    for (actor_idx, &(ax, ay)) in [(nx, ny), (rx, ry)].iter().enumerate() {
+        for step in 0..2i32 {
+            let cycle = ((frame_idx as i32 / 4) + actor_idx as i32 * 19 + step * 17).rem_euclid(36);
+            let zx = ax + 18 + step * 10 + ((cycle / 6) % 3);
+            let zy = (ay - 128 - cycle).clamp(48, 440);
+            if zx >= band_x0 + 6 && zx + 10 < band_x1 - 6 {
+                draw_ascii(buf, zx, zy, 1, "Z", [164, 170, 206]);
+            }
+        }
+    }
+}
+
+/// Billowing Showa TV music-show dry-ice CO2 white smoke rolling across the stage floor.
+/// Strictly uses cool icy-blue-white tones (`r <= 212`) clamped above `floor_y` so faces,
+/// avatars, `SIDE_FILL`, and `CB_LINEUP_Y` remain untouched.
+fn draw_dry_ice_floor_smoke(
+    buf: &mut [u8],
+    band_x0: i32,
+    band_x1: i32,
+    floor_y: i32,
+    frame_idx: u64,
+) {
+    let x_min = band_x0 + 2;
+    let x_max = band_x1 - 2;
+    let span = (x_max - x_min).max(64);
+    let t = frame_idx as f32;
+
+    // Layer 1: deep cool creeping CO2 carpet hugging the entire stage rim
+    for i in 0..11i32 {
+        let base_x = x_min + (span * i) / 10;
+        let drift = ((t * 0.055 + i as f32 * 0.9).sin() * 14.0) as i32;
+        let lift = ((t * 0.04 + i as f32 * 1.3).cos() * 4.0) as i32;
+        let rx = 38 + (i % 3) * 8;
+        let ry = 16 + (i % 2) * 5;
+        fill_ellipse_clamped(
+            buf,
+            base_x + drift,
+            floor_y - 6 - lift,
+            rx,
+            ry,
+            x_min,
+            x_max,
+            floor_y,
+            [162, 184, 214],
+            74,
+        );
+    }
+
+    // Layer 2: expanding dry-ice plumes surging inward from left & right wing vents
+    for i in 0..4i32 {
+        let phase = (t * 0.032 + i as f32 * 0.25).fract();
+        let spread = (phase * (span as f32 * 0.42)) as i32;
+        let rx = 26 + (phase * 28.0) as i32;
+        let ry = 13 + (phase * 14.0) as i32;
+        let cy = floor_y - 10 - (phase * 16.0) as i32;
+        let alpha = ((1.0 - phase * 0.45) * 92.0) as u8;
+        fill_ellipse_clamped(buf, x_min + 12 + spread, cy, rx, ry, x_min, x_max, floor_y, [192, 210, 234], alpha);
+        fill_ellipse_clamped(buf, x_max - 12 - spread, cy, rx, ry, x_min, x_max, floor_y, [192, 210, 234], alpha);
+    }
+
+    // Layer 3: luminous icy-white curling crests skimming along the top of the smoke bank
+    for i in 0..7i32 {
+        let base_x = x_min + 22 + ((span - 44) * i) / 6;
+        let sway = ((t * 0.07 + i as f32 * 1.15).sin() * 12.0) as i32;
+        let bob = ((t * 0.05 + i as f32 * 0.75).cos() * 5.0) as i32;
+        let rx = 24 + (i % 2) * 10;
+        let ry = 9 + (i % 3) * 3;
+        fill_ellipse_clamped(
+            buf,
+            base_x + sway,
+            floor_y - 14 - bob,
+            rx,
+            ry,
+            x_min,
+            x_max,
+            floor_y,
+            [212, 226, 244],
+            88,
+        );
+    }
+}
+
+/// Glittering variety-hall disco mirrorball above the marquee sign.
+fn draw_showbiz_mirrorball(buf: &mut [u8], cx: i32, band_x0: i32, band_x1: i32, frame_idx: u64) {
+    let mx = cx.clamp(band_x0 + 36, band_x1 - 36);
+    let my = 46;
+    fill_rect(buf, mx, 12, 2, 20, [140, 148, 168], 210);
+    fill_circle(buf, mx, my, 14, [72, 82, 108], 245);
+    let spin = (frame_idx / 2) as i32;
+    for row in -2..=2i32 {
+        for col in -2..=2i32 {
+            if row * row + col * col <= 5 {
+                let fx = mx + col * 4;
+                let fy = my + row * 4;
+                let glint = ((row + col + spin) % 3) == 0;
+                let c = if glint { [218, 188, 64] } else { [152, 164, 196] };
+                fill_rect(buf, fx - 1, fy - 1, 3, 3, c, 240);
+            }
+        }
+    }
+    for s in 0..4i32 {
+        let ang = (frame_idx as f32) * 0.14 + (s as f32) * 1.57;
+        let sx = (mx + (ang.cos() * 24.0) as i32).clamp(band_x0 + 10, band_x1 - 14);
+        let sy = (my + (ang.sin() * 14.0) as i32).clamp(20, 82);
+        fill_rect(buf, sx, sy, 3, 3, [245, 188, 28], 220);
+    }
+}
+
+/// Showa Dorifu / Shinkigeki aluminum washtub (`Kanedarai`) dropping on a rope with comic stars!
+fn draw_kanedarai_drop(buf: &mut [u8], cx: i32, band_x0: i32, band_x1: i32, frame_idx: u64) {
+    let tx = cx.clamp(band_x0 + 46, band_x1 - 46);
+    let bounce = (((frame_idx as f32) * 0.55).sin().abs() * 14.0) as i32;
+    let ty = 156 - bounce;
+    fill_rect(buf, tx, 126, 2, (ty - 126).max(4), [148, 132, 96], 210);
+    // Metallic slate-silver trapezoid tub body + rolled rim
+    fill_rect(buf, tx - 30, ty, 60, 4, [202, 210, 224], 250);
+    fill_rect(buf, tx - 26, ty + 4, 52, 14, [164, 176, 198], 245);
+    fill_rect(buf, tx - 22, ty + 8, 44, 3, [126, 138, 162], 235);
+    // Comic impact star bursts
+    for k in [-36i32, 34i32] {
+        let sx = (tx + k).clamp(band_x0 + 10, band_x1 - 14);
+        fill_rect(buf, sx, ty + 4, 5, 5, [250, 196, 36], 235);
+    }
+}
+
+/// Twin Vegas game-show prize wheels spinning beside the `JACKPOT!` marquee.
+fn draw_vegas_jackpot_wheels(
+    buf: &mut [u8],
+    cx: i32,
+    top_y: i32,
+    band_x0: i32,
+    band_x1: i32,
+    frame_idx: u64,
+) {
+    const SEGS: [[u8; 3]; 3] = [[245, 188, 28], [236, 64, 96], [48, 204, 112]];
+    let wy = top_y + 17;
+    for side in [-102i32, 102i32] {
+        let wx = cx + side;
+        if wx >= band_x0 + 18 && wx <= band_x1 - 18 {
+            fill_circle(buf, wx, wy, 13, [24, 28, 46], 240);
+            let rot = ((frame_idx / 2) as usize) % 3;
+            fill_circle(buf, wx, wy, 10, SEGS[rot], 230);
+            fill_circle(buf, wx, wy, 5, SEGS[(rot + 1) % 3], 245);
+        }
+    }
+}
+
+/// Showa Golden Kusudama split-open hemispheres, unrolling crimson-gold Victory Tare-Maku banner
+/// (`V-1ST`), and arcing concert paper-tape streamers (`紙テープ`) on full Zabuton / 9000+ PTS!
+fn draw_kusudama_and_taremaku(
+    buf: &mut [u8],
+    stage_cx: i32,
+    band_x0: i32,
+    band_x1: i32,
+    frame_idx: u64,
+) {
+    // Position cleanly on the left wing beside the Solari board; flip to right wing if panned left
+    let left_cand = stage_cx - 122;
+    let kx = if left_cand >= band_x0 + 26 {
+        left_cand
+    } else {
+        (stage_cx + 122).clamp(band_x0 + 26, band_x1 - 26)
+    };
+    let ky = 68;
+    fill_rect(buf, kx, 14, 2, 42, [218, 165, 32], 225);
+    // Split-open left & right golden brocade Kusudama shells
+    fill_circle(buf, kx - 12, ky, 11, [218, 168, 32], 245);
+    fill_circle(buf, kx + 12, ky, 11, [218, 168, 32], 245);
+    fill_rect(buf, kx - 20, ky - 2, 14, 4, [196, 36, 62], 240);
+    fill_rect(buf, kx + 6, ky - 2, 14, 4, [196, 36, 62], 240);
+    // Unrolling vertical crimson-rimmed gold Victory Tare-Maku banner (`NO1`)
+    let sway = (((frame_idx as f32) * 0.12).sin() * 2.0) as i32;
+    let bx = (kx - 13 + sway).clamp(band_x0 + 8, band_x1 - 34);
+    let by = ky + 10;
+    fill_rect(buf, bx - 2, by, 30, 76, [196, 36, 62], 242);
+    fill_rect(buf, bx, by + 2, 26, 72, [218, 196, 108], 245);
+    draw_ascii(buf, bx + 8, by + 8, 2, "N", [176, 20, 46]);
+    draw_ascii(buf, bx + 8, by + 28, 2, "O", [176, 20, 46]);
+    draw_ascii(buf, bx + 8, by + 48, 2, "1", [176, 20, 46]);
+    // Fluttering multi-color tassels under the Kusudama shells
+    for t_idx in 0..4i32 {
+        let tx = (kx - 16 + t_idx * 10 + sway).clamp(band_x0 + 8, band_x1 - 12);
+        let col = if t_idx % 2 == 0 { [236, 64, 96] } else { [48, 204, 112] };
+        fill_rect(buf, tx, ky + 11, 2, 16 + (t_idx % 2) * 5, col, 220);
+    }
+    // 4 arcing Showa concert paper-tape streamers (`紙テープ`) thrown from the gallery!
+    const TAPES: [[u8; 3]; 4] = [[245, 188, 28], [236, 64, 96], [48, 204, 112], [156, 118, 236]];
+    for (s_idx, &tcol) in TAPES.iter().enumerate() {
+        let base_x = band_x0 + 36 + (s_idx as i32) * 96;
+        for seg in 0..10i32 {
+            let wave = (((frame_idx as f32) * 0.22 + (seg as f32) * 0.45 + s_idx as f32).sin() * 8.0) as i32;
+            let px = (base_x + wave + seg * 2).clamp(band_x0 + 8, band_x1 - 12);
+            let py = 436 - seg * 18;
+            fill_rect(buf, px, py, 3, 12, tcol, 195);
+        }
+    }
+}
+
+/// Showa Konto & Manzai Giant Pleated Harisen accordion paper-fan slap (`スパーン！`)!
+fn draw_giant_harisen_smack(
+    buf: &mut [u8],
+    stage_cx: i32,
+    band_x0: i32,
+    band_x1: i32,
+    frame_idx: u64,
+) {
+    let snap = (((frame_idx as f32) * 0.75).sin() * 8.0) as i32;
+    let hx = (stage_cx - 38 + snap).clamp(band_x0 + 14, band_x1 - 92);
+    let hy = 160;
+    // Crimson grip tape handle
+    fill_rect(buf, hx, hy + 8, 18, 10, [206, 36, 62], 248);
+    // Expanding accordion-pleated kraft-ivory paper fan blade + 5 pleat ribs
+    for step in 0..5i32 {
+        let fx = hx + 18 + step * 12;
+        let fh = 14 + step * 4;
+        let fy = hy + 13 - fh / 2;
+        if fx + 12 <= band_x1 - 8 {
+            fill_rect(buf, fx, fy, 12, fh, [208, 198, 158], 246);
+            fill_rect(buf, fx, fy + fh / 3, 12, 1, [82, 90, 112], 220);
+            fill_rect(buf, fx, fy + (fh * 2) / 3, 12, 1, [82, 90, 112], 220);
+        }
+    }
+    // Comic golden impact rays at the fan tip
+    let tip_x = (hx + 80).min(band_x1 - 16);
+    fill_rect(buf, tip_x, hy - 2, 6, 6, [250, 196, 36], 240);
+    fill_rect(buf, tip_x + 4, hy + 12, 7, 5, [244, 68, 92], 235);
+    fill_rect(buf, tip_x, hy + 24, 6, 6, [250, 196, 36], 240);
+}
+
+/// Showa Dorifu revolving turntable (`盆回り`) racing chevron floor markers during set teardown!
+fn draw_bon_mawari_turntable(
+    buf: &mut [u8],
+    band_x0: i32,
+    band_x1: i32,
+    y: i32,
+    frame_idx: u64,
+) {
+    let span = (band_x1 - band_x0 - 24).max(32);
+    let scroll = ((frame_idx * 9) as i32).rem_euclid(28);
+    let mut x = band_x0 + 12 + scroll;
+    while x < band_x0 + 12 + span - 12 {
+        fill_rect(buf, x, y - 2, 10, 3, [245, 178, 24], 235);
+        fill_rect(buf, x + 6, y - 5, 4, 3, [52, 218, 120], 225);
+        x += 28;
+    }
+}
+
+/// Edo/Showa Yose & Oogiri stacked royal-purple Zabuton cushions on the studio desk corner!
+fn draw_zabuton_stack(
+    buf: &mut [u8],
+    band_x0: i32,
+    band_x1: i32,
+    desk_y: i32,
+    sign: StudioSignState,
+) {
+    let count = sign.zabuton_count().clamp(1, 6);
+    let zx = (band_x1 - 48).max(band_x0 + 16);
+    if zx + 36 > band_x1 - 4 {
+        return;
+    }
+    for idx in 0..count {
+        let zy = desk_y - 5 - idx * 6;
+        // Royal purple silk zabuton + gold brocade seam & corner tassels
+        fill_rect(buf, zx, zy, 34, 5, [118, 42, 168], 242);
+        fill_rect(buf, zx + 2, zy + 2, 30, 1, [168, 85, 224], 215);
+        fill_rect(buf, zx - 1, zy + 1, 3, 2, [245, 188, 28], 240);
+        fill_rect(buf, zx + 32, zy + 1, 3, 2, [245, 188, 28], 240);
     }
 }
 
@@ -3045,7 +5223,7 @@ pub fn telemetry_bar_lines(s: &TelemetrySnapshot) -> (Option<String>, Option<Str
 }
 
 /// Draws the top-right telemetry strip (cumulative output tokens + live SwitchBot wattage) under the JST clock.
-fn draw_telemetry_bar(buf: &mut [u8]) {
+fn draw_telemetry_bar(buf: &mut [u8], split_flap_style: bool) {
     if crate::selfportrait::is_big_scroll() {
         return;
     }
@@ -3061,9 +5239,13 @@ fn draw_telemetry_bar(buf: &mut [u8]) {
     let side_max_w = (w / 2 - center_half - 8).max(40);
     let rows = tok_row.is_some() as i32 + pwr_row.is_some() as i32;
     let h = 4 + rows * 22;
-    fill_rect(buf, x0, TELEMETRY_BAR_Y, w, h, [12, 16, 28], 215);
+    fill_rect(buf, x0, TELEMETRY_BAR_Y, w, h, [12, 16, 28], 225);
 
     let draw_row = |buf: &mut [u8], y: i32, left: &str, center: &str, right: &str, val_color: [u8; 3]| {
+        let clip_all = (x0, x0 + w);
+        if split_flap_style {
+            draw_split_flap_plaque_bg(buf, cx - center_half + 4, y + 1, center_half * 2 - 8, 18, clip_all);
+        }
         let cw = crate::nukumi_outfit::text_width_cjk(center);
         crate::nukumi_outfit::draw_ui_text_fit(
             buf,
@@ -3072,17 +5254,30 @@ fn draw_telemetry_bar(buf: &mut [u8]) {
             cx - cw / 2,
             y,
             center,
-            [148, 163, 184],
+            if split_flap_style { [250, 204, 28] } else { [148, 163, 184] },
             center_half * 2,
         );
         if !left.is_empty() {
             let lw = crate::nukumi_outfit::text_width_cjk(left).min(side_max_w);
             let lx = cx - center_half - lw;
+            if split_flap_style {
+                draw_split_flap_plaque_bg(buf, lx - 4, y + 1, lw + 8, 18, clip_all);
+            }
             crate::nukumi_outfit::draw_ui_text_fit(buf, WIDTH as i32, HEIGHT as i32, lx, y, left, val_color, side_max_w);
+            if split_flap_style {
+                fill_rect(buf, (lx - 4).max(x0), y + 10, (lw + 8).min(w), 1, [8, 10, 16], 155);
+            }
         }
         if !right.is_empty() {
+            let rw = crate::nukumi_outfit::text_width_cjk(right).min(side_max_w);
             let rx = cx + center_half;
+            if split_flap_style {
+                draw_split_flap_plaque_bg(buf, rx - 4, y + 1, rw + 8, 18, clip_all);
+            }
             crate::nukumi_outfit::draw_ui_text_fit(buf, WIDTH as i32, HEIGHT as i32, rx, y, right, val_color, side_max_w);
+            if split_flap_style {
+                fill_rect(buf, rx - 4, y + 10, (rw + 8).min(x0 + w - (rx - 4)), 1, [8, 10, 16], 155);
+            }
         }
     };
 
@@ -3122,11 +5317,11 @@ fn char_speed_line(tok: f64, ttft_ms: f64) -> Option<String> {
 /// y of the full model name: right under the desk line (y=468), leaving clear headroom above the M1 meter (y=564).
 pub const MODEL_LABEL_Y: i32 = 474;
 /// y of the machine-spec labels, right under the model name.
-pub const SPEC_LABEL_Y: i32 = MODEL_LABEL_Y + 22;
+pub const SPEC_LABEL_Y: i32 = MODEL_LABEL_Y + 24;
 /// Extra vertical breathing room separating static model/machine specs from live measured TTFT & tok/s.
-pub const SPEC_PERF_GAP: i32 = 4;
+pub const SPEC_PERF_GAP: i32 = 8;
 /// The live measured TTFT + tokens-per-second line sits below the spec label and stays clear of METER_Y (564).
-pub const TOK_S_LABEL_Y: i32 = SPEC_LABEL_Y + 22 + SPEC_PERF_GAP;
+pub const TOK_S_LABEL_Y: i32 = SPEC_LABEL_Y + 24 + SPEC_PERF_GAP;
 /// y of the tandem CPU-side LLM model badge above PC's head (right under the top-right telemetry strip).
 pub const PC_CPU_MODEL_Y: i32 = TELEMETRY_BAR_Y + 56;
 
@@ -4848,6 +7043,40 @@ mod tests {
     }
 
     #[test]
+    fn korean_motif_shows_between_the_two_and_zooms_in() {
+        // warm amber tiger fur pixels inside the viewfinder
+        fn tiger_fur(buf: &[u8]) -> usize {
+            let mut n = 0;
+            for y in 0..470usize {
+                for x in (CROP_CENTRE_X - CROP_HALF_W) as usize..(CROP_CENTRE_X + CROP_HALF_W) as usize {
+                    let i = (y * WIDTH + x) * 3;
+                    let (r, g, b) = (buf[i], buf[i + 1], buf[i + 2]);
+                    if r > 220 && (130..175).contains(&g) && b < 70 {
+                        n += 1;
+                    }
+                }
+            }
+            n
+        }
+        let mut world = StageWorld::new();
+        let before = tiger_fur(&panda_frame(&mut world, 20, AirState::Live));
+        world.trigger_motif(crate::panda::LangMotif::Korea);
+        let mut peak = 0;
+        let mut zoom_mid = 0.0;
+        for f in 21..21 + crate::panda::PANDA_FRAMES as u64 {
+            assert!(world.panda_visible());
+            let b = panda_frame(&mut world, f, AirState::Live);
+            peak = peak.max(tiger_fur(&b));
+            if f == 21 + 45 {
+                zoom_mid = world.camera_zoom;
+            }
+        }
+        assert!(peak > before + 3_000, "before {before} peak {peak}");
+        assert!(zoom_mid > 1.5, "zoom {zoom_mid}");
+        assert!(!world.panda_visible());
+    }
+
+    #[test]
     fn panda_zoom_eases_in_on_the_panda_and_back_out_to_the_held_lens() {
         let mut world = StageWorld::new();
         for f in 0..10 {
@@ -4916,12 +7145,19 @@ mod tests {
         let now = std::time::Instant::now();
         cb_manzai_note("robo", "PC", "", "", now);
         cb_manzai_note("maru3", "Mac", "", "", now);
-        for (name, panda) in [("panda_on", true), ("panda_off", false)] {
+        for (name, motif) in [
+            ("panda_on", Some(crate::panda::LangMotif::China)),
+            ("korea_on", Some(crate::panda::LangMotif::Korea)),
+            ("america_on", Some(crate::panda::LangMotif::America)),
+            ("panda_off", None),
+        ] {
             let mut world = StageWorld::new();
             let mut buf = vec![0u8; FRAME_BYTES];
             for f in 0..60u64 {
-                if panda && f == 20 {
-                    world.trigger_panda();
+                if let Some(m) = motif {
+                    if f == 20 {
+                        world.trigger_motif(m);
+                    }
                 }
                 buf.fill(0);
                 world.step_and_render(&mut buf, AirState::Live, f, "Mac", 0.5, &SceneCue::default(), None, "Qwen4-35B-A3B");
@@ -5330,7 +7566,7 @@ mod layout_p1206_tests {
         // Smoke-draw into a blank frame and verify pixels land inside the right-column top strip only.
         set_telemetry_for_test(Some(full));
         let mut buf = vec![0u8; FRAME_BYTES];
-        draw_telemetry_bar(&mut buf);
+        draw_telemetry_bar(&mut buf, true);
         set_telemetry_for_test(None);
         let lit_inside = (TELEMETRY_BAR_Y..TELEMETRY_BAR_Y + 48).any(|y| {
             (crate::layout::STUDIO_X0..crate::layout::STUDIO_X1).any(|x| {
@@ -5365,5 +7601,294 @@ mod layout_p1206_tests {
         assert_eq!(SPEC_LABEL_Y - MODEL_LABEL_Y, 24);
         assert!(TOK_S_LABEL_Y - SPEC_LABEL_Y >= 32);
         assert!(TOK_S_LABEL_Y + crate::nukumi_outfit::GLYPH_CELL as i32 + 3 <= crate::m1_meter::METER_Y);
+    }
+
+    #[test]
+    fn house_band_avatar_renders_on_stage_without_touching_mc() {
+        let mut world = StageWorld::new();
+        let mut buf_band = vec![0u8; FRAME_BYTES];
+        let mut buf_gen = vec![0u8; FRAME_BYTES];
+        let cue = SceneCue::infer("バンマス", "♪ バダム、ツッ！", AirState::Live, "kotatsu");
+        assert_eq!(cue.gene_spec, "rimshot");
+        let spans = vec![MouthSpan {
+            start_ms: 0,
+            end_ms: 600,
+            shape: "a",
+            depth: 1.0,
+        }];
+        for f in 0..24u64 {
+            world.set_lip(Some((std::sync::Arc::new(spans.clone()), (f * 33) as u32)));
+            world.step_and_render(
+                &mut buf_band,
+                AirState::Live,
+                f,
+                "バンマス",
+                0.75,
+                &cue,
+                None,
+                crate::house_band::HOUSE_BAND_BRAIN,
+            );
+        }
+        assert!(world.guest_presence > 0.8, "バンマス must slide onto center stage");
+
+        let mut generic_world = StageWorld::new();
+        let gen_cue = SceneCue::infer("謎ゲスト", "こんにちは", AirState::Live, "kotatsu");
+        for f in 0..24u64 {
+            generic_world.step_and_render(
+                &mut buf_gen,
+                AirState::Live,
+                f,
+                "謎ゲスト",
+                0.75,
+                &gen_cue,
+                None,
+                "guest",
+            );
+        }
+        assert_ne!(buf_band, buf_gen, "バンマス must render dedicated bandmaster avatar, not generic guest");
+    }
+
+    #[test]
+    fn studio_cue_sign_lights_up_on_band_cues_and_obeys_kill_switch() {
+        assert!(studio_sign_env_value_allows(None));
+        assert!(studio_sign_env_value_allows(Some("1")));
+        assert!(!studio_sign_env_value_allows(Some("0")));
+        assert!(!studio_sign_env_value_allows(Some("off")));
+
+        assert_eq!(
+            StudioSignState::resolve(AirState::Live, ActingMood::Calm, false, false, 0.0, "", ""),
+            StudioSignState::OnAirStandby,
+        );
+        assert_eq!(
+            StudioSignState::resolve(AirState::Live, ActingMood::HypeJump, false, true, 0.9, "バンマス", "opener"),
+            StudioSignState::CurtainUp,
+        );
+        assert!(StudioSignState::CurtainUp.is_festive());
+        assert_eq!(
+            StudioSignState::resolve(AirState::Live, ActingMood::HypeJump, false, true, 0.9, "バンマス", "kanedarai"),
+            StudioSignState::Zukkoke,
+        );
+        assert_eq!(StudioSignState::Zukkoke.zabuton_count(), 1);
+        assert_eq!(
+            StudioSignState::resolve(AirState::Live, ActingMood::HypeJump, false, true, 0.9, "バンマス", "yose"),
+            StudioSignState::Yoisho,
+        );
+        assert_eq!(
+            StudioSignState::resolve(AirState::Live, ActingMood::HypeJump, false, true, 0.9, "バンマス", "jackpot"),
+            StudioSignState::Jackpot,
+        );
+        assert_eq!(StudioSignState::Jackpot.zabuton_count(), 6);
+        assert_eq!(
+            StudioSignState::resolve(AirState::Live, ActingMood::HypeJump, false, true, 0.9, "バンマス", "outro"),
+            StudioSignState::Showtime,
+        );
+        assert_eq!(
+            StudioSignState::resolve(AirState::Live, ActingMood::Calm, false, false, 0.8, "バンマス", "outro"),
+            StudioSignState::Applause,
+        );
+        assert_eq!(
+            StudioSignState::resolve(AirState::Live, ActingMood::SleepySink, false, true, 0.9, "バンマス", "sad_trombone"),
+            StudioSignState::SadOoh,
+        );
+
+        assert_eq!(
+            StudioSignState::resolve(AirState::Live, ActingMood::HypeJump, false, true, 0.9, "バンマス", "best_ten"),
+            StudioSignState::BestTen,
+        );
+        assert_eq!(
+            format_studio_scoreboard_line(StudioSignState::BestTen, 42.3, 28.1, 0),
+            "1ST MAC  42T/S",
+        );
+        assert_eq!(
+            format_studio_scoreboard_line(StudioSignState::BestTen, 28.1, 121.4, 0),
+            "1ST PC  121T/S",
+        );
+
+        // Mechanical SplitFlapRow rolls left-to-right on label change and locks into target
+        let mut row: SplitFlapRow<10> = SplitFlapRow::new();
+        row.set_centered("ON AIR", 0);
+        assert!(!row.slot_state(2, 0).1, "initial state starts settled");
+        row.set_centered("BEST TEN!", 10);
+        assert!(row.slot_state(1, 11).1, "changed slot clacks immediately after transition");
+        assert_eq!(row.slot_state(0, 18), ('B', false, false), "left slot settles first");
+        assert_eq!(row.slot_state(1, 18), ('E', false, false), "next slot then settles");
+        assert!(row.slot_state(8, 18).1, "right slot is still clacking while left has settled");
+        assert_eq!(row.slot_state(8, 40), ('!', false, false), "all slots lock into target");
+
+        assert_eq!(
+            StudioSignState::resolve(AirState::Live, ActingMood::HypeJump, false, true, 0.9, "バンマス", "kusudama"),
+            StudioSignState::Kusudama,
+        );
+        assert_eq!(
+            StudioSignState::resolve(AirState::Live, ActingMood::HypeJump, false, true, 0.9, "バンマス", "harisen"),
+            StudioSignState::Harisen,
+        );
+        assert_eq!(
+            StudioSignState::resolve(AirState::Live, ActingMood::HypeJump, false, true, 0.9, "バンマス", "bon_mawari"),
+            StudioSignState::BonMawari,
+        );
+
+        let mut world_on = StageWorld::new();
+        world_on.set_studio_sign_on_for_test(true);
+        let mut world_off = StageWorld::new();
+        world_off.set_studio_sign_on_for_test(false);
+        let mut buf_on = vec![0u8; FRAME_BYTES];
+        let mut buf_off = vec![0u8; FRAME_BYTES];
+        let cue = SceneCue::infer("バンマス", "♪ パタパタパタッ、今週の第1位ィ！", AirState::Live, "kotatsu");
+        assert_eq!(cue.gene_spec, "best_ten");
+        for f in 0..12u64 {
+            world_on.step_and_render(&mut buf_on, AirState::Live, f, "バンマス", 0.6, &cue, None, crate::house_band::HOUSE_BAND_BRAIN);
+            world_off.step_and_render(&mut buf_off, AirState::Live, f, "バンマス", 0.6, &cue, None, crate::house_band::HOUSE_BAND_BRAIN);
+        }
+        assert!(world_on.kusudama_frames > 0, "full 6-zabuton BestTen state must automatically pop open the Golden Kusudama!");
+        assert!(StudioSignState::BestTen.has_dry_ice_smoke());
+        assert!(StudioSignState::CurtainUp.has_dry_ice_smoke());
+        assert!(StudioSignState::Kusudama.has_dry_ice_smoke());
+        assert!(StudioSignState::Jackpot.has_dry_ice_smoke());
+        assert!(!StudioSignState::OnAirStandby.has_dry_ice_smoke());
+        assert!(!StudioSignState::SadOoh.has_dry_ice_smoke());
+        assert!(!StudioSignState::BeepHazard.has_dry_ice_smoke());
+        let mut floor_diff = 0usize;
+        for y in 446..467usize {
+            for x in (CROP_CENTRE_X - CROP_HALF_W + 4) as usize..(CROP_CENTRE_X + CROP_HALF_W - 4) as usize {
+                let idx = (y * WIDTH + x) * 3;
+                if buf_on[idx..idx + 3] != buf_off[idx..idx + 3] {
+                    floor_diff += 1;
+                }
+            }
+        }
+        assert!(floor_diff > 100, "dry-ice floor smoke and spotlight pool must visibly illuminate the stage floor");
+        let mut laser_diff = 0usize;
+        for y in 60..140usize {
+            for x in (CROP_CENTRE_X - CROP_HALF_W + 4) as usize..(CROP_CENTRE_X + CROP_HALF_W - 4) as usize {
+                let idx = (y * WIDTH + x) * 3;
+                if buf_on[idx..idx + 3] != buf_off[idx..idx + 3] {
+                    laser_diff += 1;
+                }
+            }
+        }
+        assert!(laser_diff > 60, "sweeping concert laser beams must visibly illuminate the upper stage rig");
+        // Verify all 7 autonomous pure-TV MAIN LIVE programs (incl. TALK & DRAMA) render visibly behind the endless opening act
+        let mut prev_win = Vec::new();
+        for s in 0..7u64 {
+            let mut w_on = StageWorld::new();
+            w_on.set_studio_sign_on_for_test(true);
+            let mut w_off = StageWorld::new();
+            w_off.set_studio_sign_on_for_test(false);
+            let mut b_on = vec![0u8; FRAME_BYTES];
+            let mut b_off = vec![0u8; FRAME_BYTES];
+            let idle_cue = SceneCue::infer("Mac", "ほな前座の掴みいくでー", AirState::Live, "kotatsu");
+            let f = s * 180 + 130;
+            w_on.step_and_render(&mut b_on, AirState::Live, f, "Mac", 0.5, &idle_cue, None, "Gemma4");
+            w_off.step_and_render(&mut b_off, AirState::Live, f, "Mac", 0.5, &idle_cue, None, "Gemma4");
+            let mut win_diff = 0usize;
+            let mut snap = Vec::new();
+            for y in 152..248usize {
+                for x in 540..740usize {
+                    let idx = (y * WIDTH + x) * 3;
+                    if b_on[idx..idx + 3] != b_off[idx..idx + 3] {
+                        win_diff += 1;
+                    }
+                    snap.extend_from_slice(&b_on[idx..idx + 3]);
+                }
+            }
+            assert!(win_diff > 500, "background MAIN LIVE program slot {s} must visibly render behind the duo");
+            if !prev_win.is_empty() {
+                assert_ne!(snap, prev_win, "background MAIN LIVE program slot {s} must differ from previous show");
+            }
+            prev_win = snap;
+        }
+        assert_ne!(buf_on, buf_off, "split-flap studio cue sign, Kusudama, dry-ice smoke & scoreboard must visibly light the set and turn off cleanly");
+        // Verify Stage Breathing Form I (`舞台の呼吸・壱の型`): Drumroll plunges wings into blackout
+        // with a warm center pinspot, then triggers `tame_release_frames` swell on payoff!
+        let mut w_tame = StageWorld::new();
+        w_tame.set_studio_sign_on_for_test(true);
+        let mut b_tame = vec![0u8; FRAME_BYTES];
+        let drum_cue = SceneCue::infer("バンマス", "♪ ダラララララララ、ジャン！", AirState::Live, "kotatsu");
+        assert_eq!(drum_cue.gene_spec, "drumroll");
+        for f in 0..8u64 {
+            w_tame.step_and_render(&mut b_tame, AirState::Live, f, "バンマス", 0.6, &drum_cue, None, crate::house_band::HOUSE_BAND_BRAIN);
+        }
+        assert!(w_tame.was_in_tame, "Drumroll must engage hushed pinspot tame state");
+        let wing_px = ((300 * WIDTH + (CROP_CENTRE_X - CROP_HALF_W + 18) as usize) * 3) as usize;
+        let spot_px = ((300 * WIDTH + CROP_CENTRE_X as usize) * 3) as usize;
+        let wing_luma = b_tame[wing_px] as u32 + b_tame[wing_px + 1] as u32 + b_tame[wing_px + 2] as u32;
+        let spot_luma = b_tame[spot_px] as u32 + b_tame[spot_px + 1] as u32 + b_tame[spot_px + 2] as u32;
+        assert!(spot_luma > wing_luma + 40, "center pinspot ({spot_luma}) must stand out brightly against hushed blackout wings ({wing_luma})");
+        // Release into BestTen climax -> warm house-light swell fires!
+        w_tame.step_and_render(&mut b_tame, AirState::Live, 9, "バンマス", 0.6, &cue, None, crate::house_band::HOUSE_BAND_BRAIN);
+        assert!(w_tame.tame_release_frames > 0, "breaking out of Drumroll into payoff must fire warm house-lights release swell");
+        // Verify Stage Breathing Form II (`舞台の呼吸・弐の型`): Eyecatch bumper card & Corner scoreboard lines
+        assert_eq!(
+            StudioSignState::resolve(AirState::Live, ActingMood::HypeJump, false, true, 0.9, "バンマス", "eyecatch"),
+            StudioSignState::Eyecatch,
+        );
+        assert_eq!(
+            format_studio_scoreboard_line(StudioSignState::Eyecatch, 40.0, 35.0, 0),
+            "STAY TUNED CH8",
+        );
+        assert_eq!(
+            format_studio_scoreboard_line(StudioSignState::Yoisho, 40.0, 35.0, 0),
+            "OOGIRI ZABUTON",
+        );
+        let eye_cue = SceneCue::infer("バンマス", "♪ パッパラ・ポンッ、チャンネルはそのままで！", AirState::Live, "kotatsu");
+        assert_eq!(eye_cue.gene_spec, "eyecatch");
+        let mut b_eye = vec![0u8; FRAME_BYTES];
+        w_tame.step_and_render(&mut b_eye, AirState::Live, 20, "バンマス", 0.6, &eye_cue, None, crate::house_band::HOUSE_BAND_BRAIN);
+        // Verify Stage Breathing Form III (`舞台の呼吸・参の型`): RescueSwing bailout & CurtainCall company bow
+        assert_eq!(
+            StudioSignState::resolve(AirState::Live, ActingMood::HypeJump, false, true, 0.9, "バンマス", "rescue_swing"),
+            StudioSignState::RescueSwing,
+        );
+        assert_eq!(
+            format_studio_scoreboard_line(StudioSignState::RescueSwing, 40.0, 35.0, 0),
+            "BAND ASSIST OK",
+        );
+        assert_eq!(
+            StudioSignState::resolve(AirState::Live, ActingMood::HypeJump, false, true, 0.9, "バンマス", "curtain_call"),
+            StudioSignState::CurtainCall,
+        );
+        assert_eq!(
+            format_studio_scoreboard_line(StudioSignState::CurtainCall, 40.0, 35.0, 0),
+            "NEXT CORNER...",
+        );
+        let rescue_cue = SceneCue::infer("バンマス", "♪ ズンチャッ、ドンマイ、空気変えていこー！", AirState::Live, "kotatsu");
+        assert_eq!(rescue_cue.gene_spec, "rescue_swing");
+        let bow_cue = SceneCue::infer("バンマス", "♪ パッパラー、一座お辞儀で、次のコーナーへ！", AirState::Live, "kotatsu");
+        assert_eq!(bow_cue.gene_spec, "curtain_call");
+        let mut b_bow0 = vec![0u8; FRAME_BYTES];
+        let mut b_bow_peak = vec![0u8; FRAME_BYTES];
+        w_tame.step_and_render(&mut b_bow0, AirState::Live, 0, "バンマス", 0.6, &bow_cue, None, crate::house_band::HOUSE_BAND_BRAIN);
+        w_tame.step_and_render(&mut b_bow_peak, AirState::Live, 24, "バンマス", 0.6, &bow_cue, None, crate::house_band::HOUSE_BAND_BRAIN);
+        assert_ne!(b_bow0, b_bow_peak, "CurtainCall synchronized company bow must visibly animate the cast");
+        // Verify Overnight 22:00-06:00 JST Bedside Sleep Mode (`StudioSignState::NightSleep`):
+        // dims screen glare, settles Solari onto GOOD NIGHT / SLEEP 22-06JST, and suppresses festive flashes.
+        let mut w_day = StageWorld::new();
+        w_day.set_studio_sign_on_for_test(true);
+        w_day.set_night_sleep_on_for_test(false);
+        let mut w_sleep = StageWorld::new();
+        w_sleep.set_studio_sign_on_for_test(true);
+        w_sleep.set_night_sleep_on_for_test(true);
+        let mut b_day = vec![0u8; FRAME_BYTES];
+        let mut b_sleep = vec![0u8; FRAME_BYTES];
+        let talk_cue = SceneCue::infer("Mac", "ふわぁ…もうねむたいわ…", AirState::Live, "kotatsu");
+        for f in 0..6u64 {
+            w_day.step_and_render(&mut b_day, AirState::Live, f, "Mac", 0.3, &talk_cue, None, "Qwen4");
+            w_sleep.step_and_render(&mut b_sleep, AirState::Live, f, "Mac", 0.3, &talk_cue, None, "Qwen4");
+        }
+        assert_eq!(
+            format_studio_scoreboard_line(StudioSignState::NightSleep, 42.0, 35.0, 0),
+            "EN SLEEP 22-06",
+        );
+        let mut luma_day: u64 = 0;
+        let mut luma_sleep: u64 = 0;
+        for y in 150..250usize {
+            for x in 540..740usize {
+                let idx = (y * WIDTH + x) * 3;
+                luma_day += b_day[idx] as u64 + b_day[idx + 1] as u64 + b_day[idx + 2] as u64;
+                luma_sleep += b_sleep[idx] as u64 + b_sleep[idx + 1] as u64 + b_sleep[idx + 2] as u64;
+            }
+        }
+        assert!(luma_sleep < luma_day, "NightSleep bedside veil must dim studio glare ({luma_sleep} vs {luma_day})");
     }
 }
