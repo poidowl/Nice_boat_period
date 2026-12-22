@@ -269,3 +269,16 @@ test("kw and gw keep the glide inside one mora", () => {
   render("クォーター", [60, 220, 300, 440]);
   render("グァム", [60, 220]);
 });
+
+test("small e glides and voiced chi combinations stay on one mora", () => {
+  for (const [base, consonant] of Object.entries({き:"k", ぎ:"g", に:"n", ひ:"h", み:"m", り:"r", び:"b", ぴ:"p"})) {
+    const trace = JSON.parse(run(base + "ぇ", "trace"));
+    assert.deepEqual(trace.starts, [6]);
+    assert.deepEqual(trace.events.map(e => e.sym), [consonant, "y", "e"]);
+  }
+  for (const small of "ゃゅぇょ") {
+    assert.ok(run("ぢ" + small, "three").equals(run("じ" + small, "three")), small);
+  }
+  render("ヒェー！", [60, 240]);
+  render("ヂェット", [60, 170, 280]);
+});
