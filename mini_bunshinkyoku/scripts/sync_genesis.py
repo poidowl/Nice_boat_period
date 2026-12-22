@@ -2,6 +2,7 @@
 import argparse
 import array
 import fcntl
+from functools import partial
 import hashlib
 import json
 import math
@@ -13,7 +14,7 @@ import subprocess
 import tempfile
 import time
 
-from genesis_clock_gate import verify_probe
+from genesis_clock_gate import KOKORO_ENTRY, verify_probe
 
 GENESIS = {name: "concepts/genesis/on_air/" + name
            for name in ("render.cjs", "sparkless.cjs", "sieve.cjs")}
@@ -37,9 +38,15 @@ def read(path):
     return json.loads(path.read_text()) if path.exists() else {}
 
 
-def run(*cmd, cwd, data=None, timeout=30):
-    env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
-    env.pop("NODE_OPTIONS", None)
+def run(*cmd, cwd, data=None, timeout=30, private=False):
+    # Neither git, release tests, nor unrelated renderers need these pins.
+    if private:
+        keys = ("PATH", "HOME", "TMPDIR", "KOKORO_DIR", "KOKORO_LAWS_SHA256", "KOKORO_UNITS_SHA256")
+        env = {k: os.environ[k] for k in keys if k in os.environ}
+    else:
+        env = {k: v for k, v in os.environ.items() if not k.startswith("KOKORO_")}
+        env.update(GIT_TERMINAL_PROMPT="0")
+        env.pop("NODE_OPTIONS", None)
     result = subprocess.run(cmd, cwd=cwd, input=data, stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, timeout=timeout, env=env)
     if result.returncode:
@@ -122,15 +129,81 @@ def release_dependencies(repo, sha):
     return blobs
 
 
+def kokoro_pair():
+    """Local binding only. The trusted pins must come from outside the release."""
+    directory = Path(os.environ.get("KOKORO_DIR", ""))
+    laws = os.environ.get("KOKORO_LAWS_SHA256", "")
+    units = os.environ.get("KOKORO_UNITS_SHA256", "")
+    error = "Kokoro private pair unavailable or mismatched"
+    if not directory.is_absolute() or not all(re.fullmatch("[0-9a-f]{64}", p) for p in (laws, units)):
+        raise ValueError(error)
+    try:
+        def checked(name, pin):
+            file = directory/name
+            if not file.is_file():
+                raise ValueError(error)
+            data = file.read_bytes()
+            if hashlib.sha256(data).hexdigest() != pin:
+                raise ValueError(error)
+            return data
+
+        checked("voice.laws.json", laws)
+        scales = json.loads(checked("units.json", units))
+        if not isinstance(scales, dict) or scales.get("model") != laws:
+            raise ValueError(error)
+    except (OSError, ValueError):
+        raise ValueError(error) from None
+    return hashlib.sha256((laws + ":" + units).encode("ascii")).hexdigest()
+
+
 def verify_genesis(folder):
     # Only tests declared by the same commit and staged with the renderer.
     if (folder/"release.json").exists():
-        _, tests = manifest((folder/"release.json").read_bytes())
+        data = (folder/"release.json").read_bytes()
+        files, tests = manifest(data)
         run("node", "--test", *["source/" + t for t in tests], cwd=folder, timeout=60)
-        probe = json.loads((folder/"release.json").read_bytes()).get("clock_probe")
+        probe = json.loads(data).get("clock_probe")
         if probe is not None:
-            verify_probe(run, folder, probe)
+            verify_probe(partial(run, private=True), folder, probe, kokoro=KOKORO_ENTRY in files)
     smoke(folder)
+
+
+def release_id(blobs):
+    digest = hashlib.sha256()
+    for name, blob in sorted(blobs.items()):
+        digest.update(name.encode()+b"\0"+hashlib.sha256(blob).digest())
+    return digest.hexdigest()
+
+
+def release_matches(folder, key):
+    """Check the whole tree, including the optional sieve and any extra files."""
+    if folder.is_symlink() or not folder.is_dir():
+        return False
+    blobs = {}
+    for path in folder.rglob("*"):
+        if path.is_symlink() or not (path.is_dir() or path.is_file()):
+            return False
+        if path.is_file():
+            blobs[path.relative_to(folder).as_posix()] = path.read_bytes()
+    return release_id(blobs) == key
+
+
+def verify_previous(root, old):
+    key = old.get("id")
+    if not isinstance(key, str) or not re.fullmatch("[0-9a-f]{64}", key):
+        raise ValueError("invalid previous release")
+    folder = root/"Genesis"/key
+    if not release_matches(folder, key) or bool(old.get("model")) != (folder/"model.json").is_file():
+        raise ValueError("previous release changed")
+    pair = kokoro_pair() if (folder/"source"/KOKORO_ENTRY).is_file() else None
+    if old.get("kokoro") and old["kokoro"] != pair:
+        raise ValueError("restore the previously verified Kokoro pair first")
+    verify_genesis(folder)
+    if not release_matches(folder, key) or (pair and kokoro_pair() != pair):
+        raise ValueError("previous release changed during verification")
+    if pair:
+        # Pre-adapter releases only acquire a binding after full verification.
+        old["kokoro"] = pair
 
 
 def stage(root, repo, ref, branch, files):
@@ -145,10 +218,8 @@ def stage(root, repo, ref, branch, files):
         if model.stat().st_size > 65536:
             raise ValueError("oversized model")
         blobs["model.json"] = model.read_bytes()
-    digest = hashlib.sha256()
-    for name, blob in sorted(blobs.items()):
-        digest.update(name.encode()+b"\0"+hashlib.sha256(blob).digest())
-    key = digest.hexdigest()
+    key = release_id(blobs)
+    pair = kokoro_pair() if "source/" + KOKORO_ENTRY in blobs else None
     pointer = root/(branch+".json")
     state = read(pointer)
     active = state.get("active", {})
@@ -157,8 +228,12 @@ def stage(root, repo, ref, branch, files):
     versions = root/branch
     versions.mkdir(exist_ok=True)
     dest = versions/key
-    if active.get("id") == key and all((dest/name).is_file() and (dest/name).read_bytes() == blob
-                                        for name, blob in blobs.items()):
+    if branch == "Genesis" and active.get("kokoro") and not pair:
+        raise ValueError("Kokoro entry disappeared; retain active release")
+    if (active.get("id") == key and active.get("kokoro") == pair
+            and active.get("model") == ("model.json" in blobs)
+            and bool(active.get("manifest")) == ("release.json" in blobs)
+            and release_matches(dest, key)):
         return dict(head=sha, version=key, changed=False)
     with tempfile.TemporaryDirectory(dir=versions) as tmp:
         folder = Path(tmp)
@@ -169,19 +244,19 @@ def stage(root, repo, ref, branch, files):
             verify_genesis(folder)
         else:
             run("node", "--test", "test/dm01_codec.test.mjs", cwd=folder)
-        if branch == "Genesis" and (
-            {f.relative_to(folder).as_posix() for f in folder.rglob("*") if f.is_file() or f.is_symlink()} != set(blobs)
-            or any((folder/name).is_symlink() or (folder/name).read_bytes() != blob
-                   for name, blob in blobs.items())
-        ):
+        if branch == "Genesis" and not release_matches(folder, key):
             raise ValueError("Genesis tests changed staged content")
         if not dest.exists():
             folder.rename(dest)
-        elif not all((dest/name).read_bytes() == blob for name, blob in blobs.items()):
+        elif not release_matches(dest, key):
             raise ValueError("release content mismatch")
     candidate = dict(id=key, commit=sha, model="model.json" in blobs)
     if branch == "Genesis" and "release.json" in blobs:
         candidate["manifest"] = True
+    if pair:
+        if kokoro_pair() != pair:
+            raise ValueError("Kokoro pair changed during staging")
+        candidate["kokoro"] = pair
     publish(pointer, dict(active=candidate, previous=active, time=int(time.time())))
     return dict(head=sha, version=key, changed=True)
 
@@ -200,7 +275,7 @@ def sync(root, remote, rollback=False):
             old = state.get("previous")
             if not old:
                 raise ValueError("no previous release; use off for the embedded renderer")
-            verify_genesis(root/"Genesis"/old["id"])
+            verify_previous(root, old)
             hold.touch()
             publish(path, dict(active=old, previous=state["active"], time=int(time.time())))
             return True

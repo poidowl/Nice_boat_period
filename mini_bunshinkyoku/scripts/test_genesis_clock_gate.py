@@ -36,3 +36,36 @@ class Clock(unittest.TestCase):
                     result[field] = value
                     with self.assertRaises(ValueError):
                         g.verify("きょーー", result)
+
+
+class Packet(unittest.TestCase):
+    def setUp(self):
+        self.proof = fixture()
+        self.proof["marks"] = [[1, 3, 4], [4, 5, 7], [7, 9, 11]]
+        self.packet = bytearray(struct.pack("<4sII", b"KKR1", 3, 12))
+        self.packet.extend(struct.pack("<6I", 0, 6, 1, 2, 3, 4))
+        self.packet.extend(struct.pack("<6I", 6, 9, 4, 4, 5, 7))
+        self.packet.extend(struct.pack("<6I", 9, 12, 7, 7, 9, 11))
+        self.packet.extend(g.decode(self.proof["pcm_f32"]))
+
+    def test_valid_holds(self):
+        g.verify("きょーー", self.proof)
+        g.verify_packet("きょーー", self.proof, self.packet)
+
+    def test_cli_cannot_change_a_mark_or_one_sample(self):
+        for offset in [0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 44, 48, 56, 80, 84, -1]:
+            with self.subTest(offset=offset):
+                changed = self.packet.copy()
+                changed[offset] ^= 1
+                with self.assertRaises(ValueError):
+                    g.verify_packet("きょーー", self.proof, changed)
+        for packet in (b"", self.packet[:-1], self.packet + b"\0"):
+            with self.assertRaises(ValueError):
+                g.verify_packet("きょーー", self.proof, packet)
+
+    def test_same_bad_pause_in_both_outputs_rejected(self):
+        self.proof["marks"][2] = [8, 9, 11]
+        struct.pack_into("<II", self.packet, 68, 8, 8)
+        g.verify("きょーー", self.proof)
+        with self.assertRaises(ValueError):
+            g.verify_packet("きょーー", self.proof, self.packet)

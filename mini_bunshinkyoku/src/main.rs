@@ -4726,6 +4726,10 @@ mod tests {
     }
 }
 #[cfg(test)]
+#[path = "kuda/kokoro_station_test.rs"]
+mod kokoro_station_test;
+
+#[cfg(test)]
 #[test]
 fn manzai_solo_preserves_masks_and_other_speakers() {
     use mini_bunshinkyoku::kuda::synth::solo;

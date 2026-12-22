@@ -855,6 +855,9 @@ fn resolve(sc: &Score, n: usize, zone: usize) -> Option<Vec<Frame>> {
 
 use crate::kuda::{mouth_spans, text, MoraEvent, TimedUtterance};
 
+#[path = "kokoro.rs"]
+mod kokoro;
+
 // AKINA 0.12 compiler + synthetic whisper atlas + Sparkless, embedded in
 // the binary so an atomic station update cannot pair mismatched versions.
 #[path="genesis.rs"]
@@ -995,6 +998,11 @@ pub(super) fn station_voice(reading: &str, targets: &[&str], allow_whisper: bool
     // no-Neon (offline / neon.off) order. Never retry a failed MAXI query.
     let order = live_work.map_or(MaxiOrder::First, maxi_order);
     if enable_fs01 && order == MaxiOrder::First {
+        // A selected Kokoro owns the line, including any error. Only an
+        // intentional opt-out may continue to the existing station routes.
+        if live_work.is_some() && kokoro::selected()? {
+            return kokoro::render(&text, &sc.timing, &events);
+        }
         if let Some(voice) = maxi_voice(&text, &sc.timing, &mut events.clone()) {
             return Ok(voice);
         }

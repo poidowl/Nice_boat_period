@@ -1,5 +1,8 @@
 """Offline station integration test. Run with python3 scripts/test_sync_genesis.py."""
+import hashlib
 import json
+import os
+from unittest.mock import patch
 import tempfile
 import unittest
 from pathlib import Path
@@ -139,6 +142,45 @@ process.stdout.write(Buffer.from(out.buffer))
             # Even a successful author test suite cannot let a bad projection through.
             with self.assertRaisesRegex(ValueError, "mora identity/order mismatch"):
                 s.verify_genesis(folder)
+
+    def test_private_pair_uses_exact_bytes_and_requires_coherent_units(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {}, clear=True):
+            folder = Path(tmp)
+            laws = folder/"voice.laws.json"
+            units = folder/"units.json"
+            laws.write_bytes(b"{}")
+            units.write_bytes(b"{}")
+            with self.assertRaises(ValueError):
+                s.kokoro_pair()
+            def pin(path):
+                return hashlib.sha256(path.read_bytes()).hexdigest()
+            os.environ.update(KOKORO_DIR=tmp, KOKORO_LAWS_SHA256=pin(laws),
+                              KOKORO_UNITS_SHA256=pin(units))
+            # Both hashes match but the two files have no link.
+            with self.assertRaises(ValueError):
+                s.kokoro_pair()
+            units.write_text(json.dumps(dict(model=pin(laws))))
+            os.environ["KOKORO_UNITS_SHA256"] = pin(units)
+            self.assertEqual(len(s.kokoro_pair()), 64)
+            laws.write_bytes(b"{}\n")
+            with self.assertRaisesRegex(ValueError, "^Kokoro private pair unavailable or mismatched$"):
+                s.kokoro_pair()
+
+    def test_rollback_rejects_an_unexpected_file_before_running_code(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            key = s.release_id({"render.cjs": b"// fixture"})
+            old = root/"Genesis"/key
+            old.mkdir(parents=True)
+            (old/"render.cjs").write_text("// fixture")
+            pointer = root/"Genesis.json"
+            s.publish(pointer, {"active": {"id": "active"}, "previous": {"id": key}})
+            before = pointer.read_bytes()
+            (old/"extra.js").write_text("// unexpected")
+            with self.assertRaisesRegex(ValueError, "previous release changed"):
+                s.sync(root, "", rollback=True)
+            self.assertEqual(pointer.read_bytes(), before)
+            self.assertFalse((root/"hold").exists())
 
     def test_kokoro_needs_independent_clock_probe(self):
         dep = "concepts/genesis/kokoro/voice.mjs"
