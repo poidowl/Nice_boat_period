@@ -316,3 +316,20 @@ test("a question after an exclamation keeps one rising sentence boundary", () =>
   const rising = last("ほんと！？"), falling = last("ほんと！！");
   assert.ok(rising.f0End > rising.f0 && falling.f0End < falling.f0);
 });
+
+test("スィ and ズィ keep the alveolar fricative and share one mora", () => {
+  for (const [line, onset, count] of [
+    ["スィーツ", "s", 3], ["ずぃー", "z", 2], ["ズィッパー", "z", 4],
+    ["あっすぃーと", "s", 5],
+  ]) {
+    const trace = JSON.parse(run(line, "trace"));
+    const mark = trace.marks.find(m => m.k === (onset === "s" ? "すぃ" : "ずぃ"));
+    assert.deepEqual(trace.events.slice(mark.begin, mark.end).map(e => e.sym), [onset, "i"]);
+    assert.equal(trace.starts.length, count);
+    render(line, trace.starts.map(t => t * trace.hopMs));
+    const three = run(line, "three");
+    assert.equal(three.readUInt32LE(0), count);
+    assert.equal(three.readUInt32LE(4 + 4 * count), 3);
+  }
+  assert.equal(JSON.parse(run("スイーツ", "trace")).starts.length, 4);
+});
