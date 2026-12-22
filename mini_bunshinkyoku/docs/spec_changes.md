@@ -842,6 +842,15 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - files: -
 - off: none named
 
+## 3b027b1 2026-12-22 09:44 JST - 日本語司会で旧GenesisのMAXI辞書とFS01を優先し、し・ひの子音の記述を集計
+- files: mini_bunshinkyoku/src/kuda/genesis.rs, mini_bunshinkyoku/src/kuda/neon.rs, mini_bunshinkyoku/src/kuda/summit.rs
+- off: maxi.off, neon.off, neon_8519dac.off, neon_b.off, neon_three.off
+
+## 29eb7a2 2026-12-22 09:48 JST - Merge pull request #199 from poidowl/astra/genesis-mc-return
+  日本語司会を旧Genesisの素材辞書 MAXI＋FS01 に戻す
+- files: -
+- off: none named
+
 ## Off switches referenced in code
 
 - air_watch.off: live dir absent; in mini_bunshinkyoku/scripts/air_watch.py
@@ -895,6 +904,7 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - manzai_visual_sync.off: live dir absent; in mini_bunshinkyoku/scripts/manzai_repo_dig.py, mini_bunshinkyoku/scripts/test_manzai_repo_dig.py
 - manzai_voice_map.off: live dir absent; in mini_bunshinkyoku/scripts/manzai_loop.py, mini_bunshinkyoku/scripts/test_manzai.py, mini_bunshinkyoku/src/manzai.rs
 - manzai_yosou_feint.off: live dir absent; in mini_bunshinkyoku/scripts/manzai_repo_dig.py, mini_bunshinkyoku/scripts/test_manzai_repo_dig.py
+- maxi.off: live dir absent; in mini_bunshinkyoku/src/kuda/neon.rs, mini_bunshinkyoku/src/kuda/summit.rs
 - mc_ears.off: live dir absent; in mini_bunshinkyoku/src/ear_board.rs, mini_bunshinkyoku/src/main.rs
 - mc_ears_async.off: live dir absent; in mini_bunshinkyoku/src/ear_board.rs
 - mc_llm.off: live dir absent; in mini_bunshinkyoku/scripts/manzai_loop.py
@@ -902,10 +912,10 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - measured_bank_slots.off: live dir absent; in mini_bunshinkyoku/src/main.rs
 - measured_slots.off: live dir absent; in mini_bunshinkyoku/scripts/measured_slots.py
 - mouth_split.off: live dir absent; in mini_bunshinkyoku/src/main.rs, mini_bunshinkyoku/src/roles.rs
-- neon.off: live dir absent; in mini_bunshinkyoku/src/kuda/solo.rs, mini_bunshinkyoku/src/main.rs
-- neon_8519dac.off: live dir absent; in mini_bunshinkyoku/src/kuda/neon.rs
-- neon_b.off: live dir absent; in mini_bunshinkyoku/src/kuda/neon.rs
-- neon_three.off: live dir absent; in mini_bunshinkyoku/src/kuda/neon.rs
+- neon.off: live dir absent; in mini_bunshinkyoku/src/kuda/solo.rs, mini_bunshinkyoku/src/kuda/summit.rs, mini_bunshinkyoku/src/main.rs
+- neon_8519dac.off: live dir absent; in mini_bunshinkyoku/src/kuda/neon.rs, mini_bunshinkyoku/src/kuda/summit.rs
+- neon_b.off: live dir absent; in mini_bunshinkyoku/src/kuda/neon.rs, mini_bunshinkyoku/src/kuda/summit.rs
+- neon_three.off: live dir absent; in mini_bunshinkyoku/src/kuda/neon.rs, mini_bunshinkyoku/src/kuda/summit.rs
 - night_english.off: live dir absent; in mini_bunshinkyoku/scripts/manzai_loop.py, mini_bunshinkyoku/scripts/test_manzai_mastery.py, mini_bunshinkyoku/src/m1_meter.rs
 - night_sleep.off: live dir absent; in mini_bunshinkyoku/scripts/manzai_loop.py, mini_bunshinkyoku/scripts/test_manzai_mastery.py, mini_bunshinkyoku/src/m1_meter.rs, mini_bunshinkyoku/src/stage.rs
 - off..off: live dir absent; in mini_bunshinkyoku/src/nukumi_outfit.rs
