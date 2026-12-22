@@ -125,7 +125,22 @@ main() {
   fi
 
   # Independent of the broadcast binary's SHA, including up-to-date ticks.
+  # A changed synchronizer must pass isolated tests before it can promote code
+  # from Genesis. The existing broadcast and immutable release stay available.
   if [ -f "$HOME/.local/share/nukumi-genesis/current/credit.txt" ]; then
+    local genesis_gate_sha genesis_gate_stamp
+    genesis_gate_sha="$(git hash-object mini_bunshinkyoku/scripts/sync_genesis.py)-$(git hash-object mini_bunshinkyoku/scripts/test_sync_genesis.py)-$(git hash-object mini_bunshinkyoku/scripts/band.cjs)-$(git hash-object mini_bunshinkyoku/scripts/voice_lab.py)-$(git hash-object mini_bunshinkyoku/scripts/test_voice_lab.py)-$(git hash-object mini_bunshinkyoku/scripts/genesis_clock_gate.py)-$(git hash-object mini_bunshinkyoku/scripts/test_genesis_clock_gate.py)"
+    genesis_gate_stamp="$live_work_dir/.genesis_sync_verified"
+    if [ "$(cat "$genesis_gate_stamp" 2>/dev/null || true)" != "$genesis_gate_sha" ]; then
+      if (cd mini_bunshinkyoku/scripts && python3 -B -m unittest test_sync_genesis test_voice_lab test_genesis_clock_gate); then
+        printf '%s\n' "$genesis_gate_sha" > "$genesis_gate_stamp.tmp.$$"
+        mv -f "$genesis_gate_stamp.tmp.$$" "$genesis_gate_stamp"
+      else
+        echo "[auto_sync] Genesis synchronizer gate failed; previous renderer retained" >&2
+        write_sync_status "$status_file" "error" "$remote_sha" "" "Genesis sync gate failed"
+        exit 1
+      fi
+    fi
     nohup python3 -B "$repo_dir/mini_bunshinkyoku/scripts/sync_genesis.py" </dev/null >/dev/null 2>&1 &
     nohup nice -n 10 python3 -B "$repo_dir/mini_bunshinkyoku/scripts/voice_lab.py" </dev/null >/dev/null 2>&1 &
     if [ -f "$HOME/.local/share/nukumi-genesis/engines/lab/plan.json" ]; then
