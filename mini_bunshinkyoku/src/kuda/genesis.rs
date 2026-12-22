@@ -291,6 +291,35 @@ fn solve(bank: &'static Bank, spans: &[&Span]) -> (Vec<&'static Unit>, Vec<&'sta
     }
     (orig, chosen)
 }
+// Record both FS01 fields independently. A spectral peak is not a
+// voicing decision. Do not retain the frame, its position or the reading.
+#[derive(Default)]
+struct Frication {
+    // sh/i, h/i. Columns are neither, atoms alone, residual alone, both.
+    counts: [[u64; 4]; 2],
+}
+impl Frication {
+    fn observe(&mut self, line: &[Span], rows: &[u8]) {
+        for m in line {
+            let class = match m.key.as_str() {
+                "sh/i" | "sh/I" => 0,
+                "h/i" | "h/I" => 1,
+                _ => continue,
+            };
+            if m.b > rows.len() / F || m.a >= m.b || m.onset == 0 {
+                continue;
+            }
+            let end = m.a + m.onset.min(m.b - m.a);
+            for frame in rows[m.a * F..end * F].chunks_exact(F) {
+                let atoms = frame[..96].chunks_exact(4)
+                    .any(|a| a[2] != 0 && (a[0] != 0 || a[1] != 0));
+                let residual = frame[96..].iter().any(|&b| b != 0);
+                self.counts[class][usize::from(atoms) + 2 * usize::from(residual)] += 1;
+            }
+        }
+    }
+}
+
 // Keep only aggregate final-score joins by onset class. No lines, timestamps,
 // FS01 or PCM in the report. A large jump can also be a legitimate release.
 fn observe(dir: &std::path::Path, line: &[Span], data: &[u8], supplements: usize) {
@@ -300,6 +329,7 @@ fn observe(dir: &std::path::Path, line: &[Span], data: &[u8], supplements: usize
         calls: u64,
         clauses: u64,
         bins: [[u64; 3]; 11],
+        frication: Frication,
     }
     static LOG: std::sync::LazyLock<std::sync::Mutex<Report>> =
         std::sync::LazyLock::new(Default::default);
@@ -307,6 +337,7 @@ fn observe(dir: &std::path::Path, line: &[Span], data: &[u8], supplements: usize
     log.calls += 1;
     log.clauses += supplements as u64;
     let rows = &data[16..];
+    log.frication.observe(line, rows);
     for pair in line.windows(2) {
         let t = &pair[1];
         if pair[0].b != t.a || t.a == 0 || t.b > rows.len() / F {
@@ -334,6 +365,14 @@ fn observe(dir: &std::path::Path, line: &[Span], data: &[u8], supplements: usize
     drop(mem);
     for (name, b) in CLASSES.iter().zip(log.bins) {
         report.push_str(&format!("{} {} {} {}\n", name, b[0], b[1], b[2]));
+    }
+    let mut fields = String::from("onset silent atoms_only residual_only both\n");
+    for (name, c) in ["sh/i", "h/i"].iter().zip(log.frication.counts) {
+        fields.push_str(&format!("{name} {} {} {} {}\n", c[0], c[1], c[2], c[3]));
+    }
+    let temp = dir.join(format!("onset-fields.{}.tmp", std::process::id()));
+    if std::fs::write(&temp, fields).is_ok() {
+        let _ = std::fs::rename(temp, dir.join("onset-fields.txt"));
     }
     let temp = dir.join(format!("join-study.{}.tmp", std::process::id()));
     if std::fs::write(&temp, report).is_ok() {
@@ -617,6 +656,24 @@ pub(super) fn render(text: &str, count: usize) -> Option<(Vec<u8>, [usize; 4], u
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn onset_fields_are_independent_and_do_not_count_the_vowel() {
+        let line = [
+            span("sh/i 0 3 pau h 5 1 0 2").unwrap(),
+            span("h/I 3 6 i k 0 0 0 2").unwrap(),
+            span("h/a 6 7 i pau 5 0 1 1").unwrap(),
+        ];
+        let mut data = [0u8; 7 * F];
+        data[96] = 4;
+        data[F + 92] = 3;
+        data[F + 94] = 1;
+        data[2 * F..3 * F].fill(1);
+        data[4 * F..5 * F].fill(1);
+        let mut counts = Frication::default();
+        counts.observe(&line, &data);
+        assert_eq!(counts.counts, [[0, 1, 1, 0], [1, 0, 0, 1]]);
+    }
 
     #[test]
     fn reuse_tracks_context_pitch_and_duration_but_not_absolute_position() {
