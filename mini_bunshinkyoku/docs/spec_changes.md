@@ -865,6 +865,11 @@ Do not edit by hand. Off switch: mini_live_work/spec_changes_doc.off
 - files: -
 - off: none named
 
+## 4bb5800 2026-12-22 11:21 JST - ぬくみ 話す口: 開きを品よく抑え、垂れた八重歯を歯並びに揃える (#153)
+  Co-authored-by: poidowl <9944334+poidowl@users.noreply.github.com>
+- files: mini_bunshinkyoku/src/rust_nukumi.rs
+- off: none named
+
 ## Off switches referenced in code
 
 - air_watch.off: live dir absent; in mini_bunshinkyoku/scripts/air_watch.py
