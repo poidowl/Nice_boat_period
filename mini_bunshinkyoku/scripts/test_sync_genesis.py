@@ -31,11 +31,11 @@ class IndependentStation(unittest.TestCase):
             with self.assertRaises(ValueError):
                 s.audition_status(*args)
 
-    def test_gate_rejects_changed_packet(self):
+    def test_gate_rejects_symbolic_fallback(self):
         from types import SimpleNamespace
         with tempfile.TemporaryDirectory() as tmp, patch.object(s,"run"), patch.object(s.subprocess,"run") as cli:
             cli.side_effect = [SimpleNamespace(returncode=0,stdout=b"KKR1"+v*1920) for v in [b"a",b"b"]]
-            with self.assertRaisesRegex(ValueError,"depends on fitted"):
+            with self.assertRaisesRegex(ValueError,"must require the fitted voice"):
                 s.verify_independent_dm02(Path(tmp))
 
     def test_untrusted_release_cannot_skip_station_gate(self):

@@ -80,6 +80,10 @@ fn file_off(dir: &Path, name: &str) -> bool {
 
 /// Turns the HUD on (unless the env switches say no) and starts the sampler thread on macOS.
 pub fn start(work_dir: PathBuf) {
+    if let Some(rev) = option_env!("BUILD_STAMP_REVISION").filter(|s| !s.is_empty()) {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+        let _ = STATION_AT.set(station_activation(&work_dir, rev, now));
+    }
     let _ = WORK_DIR.set(work_dir);
     let meter = env_allows("M1_METER");
     METER_ENV_ON.store(meter, Ordering::Relaxed);
@@ -91,6 +95,83 @@ pub fn start(work_dir: PathBuf) {
             .name("m1-meter".into())
             .spawn(sampler_loop);
     }
+}
+
+static STATION_AT: OnceLock<u64> = OnceLock::new();
+
+fn station_activation(dir: &Path, rev: &str, now: u64) -> u64 {
+    let file = dir.join("station-activation.txt");
+    if let Ok(last) = std::fs::read_to_string(&file) {
+        if let Some((old, at)) = last.split_once(' ') {
+            if old == rev {
+                if let Ok(at) = at.parse::<u64>() {
+                    if at > 0 && at <= now { return at; }
+                }
+            }
+        }
+    }
+    let tmp = file.with_extension(format!("{}.tmp", std::process::id()));
+    if let Err(err) = std::fs::write(&tmp, format!("{rev} {now}")).and_then(|_| std::fs::rename(tmp, file)) {
+        eprintln!("station activation unavailable: {err}");
+    }
+    now
+}
+
+// Only report a packet from this activation, never a fetched revision or an
+// earlier packet of the same release after rollback. The pair alone does not
+// establish usage: the station verifier must also have checked the renderer.
+fn mc_stamp(pointer: &str, packet: &str) -> Option<String> {
+    use crate::manzai::{json_str, json_u64};
+    let active = pointer.split_once("\"active\"")?.1.trim_start().strip_prefix(':')?
+        .trim_start().strip_prefix('{')?.split_once('}')?.0;
+    let commit = json_str(active, "commit")?;
+    let id = json_str(active, "id")?;
+    let at = json_u64(pointer, "time")?;
+    if commit.len() != 40 || id.len() != 64 || !commit.bytes().chain(id.bytes()).all(|b| b.is_ascii_hexdigit())
+        || id != json_str(packet, "id")? || commit != json_str(packet, "commit")?
+        || json_str(packet, "state")? != "packet-produced"
+        || json_str(packet, "renderer")? != "Kokoro"
+        || !(1..=253402300799).contains(&at) || json_u64(packet, "time")? / 1000 < at {
+        return None;
+    }
+    let rules = match json_str(active, "rules").as_deref() {
+        Some("ON") => "ON",
+        Some("OFF") => "OFF",
+        _ => "--",
+    };
+    let j = jst_from_unix(at as i64);
+    Some(format!("MC {} RULES {} {:02}:{:02}:{:02} JST", &commit[..7], rules, j.hour, j.minute, j.second))
+}
+
+fn live_labels(build: &str, station: u64, genesis: &str, neon: &str, packet: &str) -> (String, Option<String>) {
+    use crate::manzai::json_u64;
+    let at = [genesis, neon].iter().filter_map(|s| json_u64(s, "time"))
+        .filter(|&n| n <= 253402268399).fold(station, u64::max);
+    let base = build.rsplit_once(" · ").filter(|(_, d)| d.ends_with(" JST")).map_or(build, |(v, _)| v);
+    let label = if at > 0 && !base.is_empty() {
+        let t = jst_from_unix(at as i64);
+        format!("{base} {:02}/{:02} {:02}:{:02}:{:02} JST", t.month,t.day,t.hour,t.minute,t.second)
+    } else {
+        build.to_owned()
+    };
+    (label, mc_stamp(genesis, packet))
+}
+
+// Sample the atomic pointers for the frame being painted. In particular,
+// never wait for the next one-second HUD timer after a packet is produced.
+fn current_labels() -> (String, Option<String>) {
+    let root = std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share/nukumi-genesis/engines"));
+    let read = |name: &str| root.as_ref().and_then(|dir| std::fs::read_to_string(dir.join(name)).ok()).unwrap_or_default();
+    let packet = read("last-kokoro.json");
+    live_labels(crate::build_stamp::compiled_text(), *STATION_AT.get().unwrap_or(&0),
+        &read("Genesis.json"), &read("Neon.json"), &packet)
+}
+
+fn paint_mc_stamp(buf: &mut [u8], text: &str) {
+    let width = text.len() as i32 * 12;
+    let x = STAMP_RIGHT - width;
+    fill_rect(buf, x - 6, STAMP_Y - 18, width + 12, 18, STAMP_BACK, 220);
+    draw_ascii(buf, x, STAMP_Y - 16, 2, text, STAMP_TEXT);
 }
 
 fn refresh_file_switches() {
@@ -701,7 +782,11 @@ pub fn draw(buf: &mut [u8], frame_idx: u64) {
         paint_clock(buf, &jst_now());
     }
     if stamp_on() {
-        paint_build_stamp(buf, crate::build_stamp::compiled_text());
+        let (latest, mc) = current_labels();
+        if let Some(text) = mc.as_deref() {
+            paint_mc_stamp(buf, text);
+        }
+        paint_build_stamp(buf, &latest);
     }
 }
 
@@ -1111,6 +1196,32 @@ mod tests {
         assert_eq!(tmp, silent);
         assert!(paint_build_stamp(&mut tmp, "5a9ee77").is_some());
         assert_ne!(tmp, silent);
+    }
+
+    #[test]
+    fn mc_stamp_tracks_valid_packets_and_uses_activation_time() {
+        let ptr = r#"{"active":{"id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","commit":"1234567890123456789012345678901234567890","rules":"ON"},"previous":{"rules":"OFF"},"time":1797995580}"#;
+        let packet = ptr.replace("1797995580", "1797995748665").replace("previous", "unused").replace("\"active\"", "\"renderer\":\"Kokoro\",\"state\":\"packet-produced\",\"active\"");
+        let build = "#228 · 065145c · 12/13 09:48 JST";
+        let (new, mc) = live_labels(build, 1797995570, ptr, "", &packet);
+        assert!(mc.is_some());
+        assert_eq!(new, "#228 · 065145c 12/23 12:13:00 JST");
+        assert!(STAMP_RIGHT - stamp_width(&new) - STAMP_PAD_X > CROP_R, "width {}", stamp_width(&new));
+        assert_eq!(live_labels(build, 1797995570, ptr, "", "").0, new);
+        assert!(live_labels(build, 1797995581, ptr, "", &packet).0.ends_with("12:13:01 JST"));
+        assert!(live_labels(build, 1797995570, ptr, r#"{"time":1797995582}"#, &packet).0.ends_with("12:13:02 JST"));
+        assert_eq!(mc_stamp(ptr, &packet).unwrap(), "MC 1234567 RULES ON 12:13:00 JST");
+        for bad in ["aaaa", "1234567", "packet-produced", "Kokoro", "1797995748665"] {
+            assert!(mc_stamp(ptr, &packet.replace(bad,"0")).is_none());
+        }
+        assert!(mc_stamp(&ptr.replace("rules","unknown"), &packet).unwrap().contains("RULES --"));
+        let off = mc_stamp(&ptr.replace("ON","OFF"), &packet).unwrap();
+        assert!(off.contains("RULES OFF"));
+        assert!(STAMP_RIGHT - off.len() as i32 * 12 - 6 > 843);
+        assert!(STAMP_Y - 18 >= METER_Y + METER_H);
+        let mut buf = vec![0; WIDTH as usize * HEIGHT as usize * 3];
+        paint_mc_stamp(&mut buf, &off);
+        assert!(buf.iter().any(|&b| b > 100));
     }
 
     #[test]
