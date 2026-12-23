@@ -309,7 +309,9 @@ pub(super) fn render(
     let timeout = if dm02_requested() {
         Duration::from_millis((2500 + events.len() as u64 * 100).min(20000))
     } else {
-        Duration::from_millis(1500)
+        // A short FS01 request alone can use 1.48 s with local reading
+        // analysis. Keep a finite deadline for a stalled child.
+        Duration::from_secs(3)
     };
     let (packet, credited) = request_node(input, include_str!("kokoro_start.cjs"), timeout)?;
     let mut decoded = decode(&packet, timing, events).ok_or("kokoro_packet")?;
