@@ -303,11 +303,15 @@ pub(super) fn render(
         }
     }
     let input = request(text, events).ok_or("kokoro_request")?;
-    let packet = request_node(
-        input,
-        include_str!("kokoro_start.cjs"),
-        Duration::from_millis(1500),
-    )?;
+    // DM02 loads and validates its private rule table on each utterance.
+    // Budget for longer live narration rather than rejecting an otherwise
+    // valid render at the legacy FS01 deadline. No alternate voice.
+    let timeout = if dm02_requested() {
+        Duration::from_millis((2500 + events.len() as u64 * 100).min(20000))
+    } else {
+        Duration::from_millis(1500)
+    };
+    let packet = request_node(input, include_str!("kokoro_start.cjs"), timeout)?;
     let mut decoded = decode(&packet, timing, events).ok_or("kokoro_packet")?;
     if dm02_requested() {
         decoded.voice_route = DM02_ROUTE;
