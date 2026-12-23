@@ -223,7 +223,22 @@ process.stdout.write(Buffer.from(out.buffer))
                 s.kokoro_pair()
             units.write_text(json.dumps(dict(model=pin(laws))))
             os.environ["KOKORO_UNITS_SHA256"] = pin(units)
-            self.assertEqual(len(s.kokoro_pair()), 64)
+            key = s.kokoro_pair()
+            self.assertEqual(len(key), 64)
+            profiles = folder/"kokoro-pairs"
+            profiles.mkdir()
+            profile = profiles/(key + ".json")
+            profile.write_text(json.dumps(dict(KOKORO_DIR=tmp, KOKORO_LAWS_SHA256=pin(laws),
+                KOKORO_UNITS_SHA256=pin(units), credit="VOICEVOX:満別花丸")))
+            profile.chmod(0o600)
+            (profiles/"selected").write_text(key)
+            os.environ["KOKORO_FORMAT"] = "fs01"
+            os.environ["KOKORO_UNITS_SHA256"] = "0"*64
+            s.selected_pair(folder/"engines")
+            self.assertEqual(s.kokoro_pair(), key)
+            profile.chmod(0o644)
+            with self.assertRaises(ValueError):
+                s.selected_pair(folder/"engines")
             laws.write_bytes(b"{}\n")
             with self.assertRaisesRegex(ValueError, "^Kokoro private pair unavailable or mismatched$"):
                 s.kokoro_pair()
