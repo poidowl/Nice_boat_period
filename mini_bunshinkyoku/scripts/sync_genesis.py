@@ -156,6 +156,74 @@ def kokoro_pair():
     return hashlib.sha256((laws + ":" + units).encode("ascii")).hexdigest()
 
 
+# The station owns these checks. A candidate cannot opt out by omitting tests
+# from its release manifest. All inputs are synthetic, never a broadcast clip.
+DM02_CHECK = r"""
+import assert from 'node:assert/strict';
+import {buildDm02Bytes, separateDm02, decodeDm02} from './source/concepts/akina/neon/codec.mjs';
+import {renderLine} from './source/concepts/genesis/kokoro/runtime.mjs';
+const read = {text:'きょー、あっけ', moras:['キョ','ー','ア','ッ','ケ']};
+const forbidden = new Proxy({}, {get(){throw Error('fitted control read')}});
+const direct = renderLine(read, forbidden, undefined, 'dm02');
+assert.equal(direct.dm02.toString('ascii',0,4),'DM02');
+assert.deepEqual(direct.pcm,decodeDm02(direct.dm02,{seed:20260419}));
+function vowel(f0) {
+  return {f0,driveDb:-30,f1:650,f2:1500,f3:3200,nasal:0,constr:0.4,place:0.8};
+}
+const rows = (f0,tail) => buildDm02Bytes([
+  ...Array(18).fill(vowel(f0)), ...Array(6).fill({...vowel(f0),driveDb:-45}),
+  ...Array(6).fill({...vowel(f0),f0:0,constr:1}),
+  ...Array(24).fill({f0:0,driveDb:-96}), ...Array(24).fill(vowel(tail))
+]);
+const a = separateDm02(rows(240,240),{seed:3});
+const b = separateDm02(rows(360,360),{seed:3});
+assert.notDeepEqual(a.stems.vt_per,b.stems.vt_per);
+for (const key of ['vt_breath','cloud_noi','air_noi','vfric_rel','unv_ola']) {
+  const x=a.stems[key], y=b.stems[key];
+  assert(x.length===a.out.length && x.some(v=>v!==0));
+  assert(x.every((v,i)=>Number.isFinite(v) && v===y[i]));
+}
+assert.deepEqual(a.out.slice(0,20*480),decodeDm02(rows(240,360),{seed:3}).slice(0,20*480));
+"""
+
+
+def verify_independent_dm02(folder):
+    run("node", "--input-type=module", "-e", DM02_CHECK, cwd=folder, timeout=10)
+    # Run the actual CLI twice with different, pinned, non-acoustic files.
+    with tempfile.TemporaryDirectory() as tmp:
+        env = {"PATH": os.environ["PATH"], "HOME": tmp, "KOKORO_DIR": tmp}
+        packets = []
+        for raw in (b"no fitted data", b'{"A":null,"P":false}'):
+            laws = hashlib.sha256(raw).hexdigest()
+            units = json.dumps({"model": laws, "unit": {}}).encode()
+            (Path(tmp)/"voice.laws.json").write_bytes(raw)
+            (Path(tmp)/"units.json").write_bytes(units)
+            env.update(KOKORO_LAWS_SHA256=laws, KOKORO_UNITS_SHA256=hashlib.sha256(units).hexdigest())
+            result = subprocess.run(["node", "source/" + KOKORO_ENTRY, "--dm02"],
+                input=json.dumps({"text":"きょー、あっけ","moras":["キョ","ー","ア","ッ","ケ"]}).encode(),
+                cwd=folder, env=env, capture_output=True, timeout=10)
+            if result.returncode or result.stdout[:4] != b"KKR1" or len(result.stdout) <= 132:
+                raise ValueError("DM02 requires fitted controls or returned an invalid packet")
+            packets.append(result.stdout)
+        if packets[0] != packets[1]:
+            raise ValueError("DM02 depends on fitted control bytes")
+
+
+def audition_status(root, active, sha, key, pair, mode):
+    # Local pin only during an explicit listening comparison. Neon and upstream
+    # fetches continue. Remove the pin under sync.lock to resume promotion.
+    pin = root/"dm02-audition.id"
+    if not pin.exists():
+        return None
+    keep = pin.read_text().strip()
+    if (not re.fullmatch("[0-9a-f]{64}", keep) or active.get("id") != keep
+            or active.get("kokoro_format") != "dm02" or mode != "dm02"
+            or not pair or active.get("kokoro") != pair
+            or not release_matches(root/"Genesis"/keep, keep)):
+        raise ValueError("invalid DM02 audition binding")
+    return dict(head=sha, version=keep, candidate=key, changed=False, audition=True)
+
+
 def verify_genesis(folder):
     # Only tests declared by the same commit and staged with the renderer.
     if (folder/"release.json").exists():
@@ -167,6 +235,8 @@ def verify_genesis(folder):
             wanted = os.environ.get("KOKORO_FORMAT", "fs01")
             if wanted not in ("fs01", "dm02") or (wanted == "dm02" and (folder/"model.json").is_file()):
                 raise ValueError("incompatible Kokoro format")
+            if wanted == "dm02" and KOKORO_ENTRY in files:
+                verify_independent_dm02(folder)
             verify_probe(partial(run, private=True), folder, probe, kokoro=KOKORO_ENTRY in files, dm02=wanted == "dm02")
     smoke(folder)
 
@@ -236,6 +306,12 @@ def stage(root, repo, ref, branch, files):
     if branch == "Genesis" and active.get("kokoro") and not pair:
         raise ValueError("Kokoro entry disappeared; retain active release")
     mode = os.environ.get("KOKORO_FORMAT", "fs01") if pair else "fs01"
+    if branch == "Genesis":
+        pinned = audition_status(root, active, sha, key, pair, mode)
+        if pinned is not None:
+            return pinned
+        if active.get("kokoro_format") == "dm02" and mode != "dm02":
+            raise ValueError("automatic DM02 downgrade refused")
     if (active.get("id") == key and active.get("kokoro") == pair
             and active.get("kokoro_format", "fs01") == mode
             and active.get("model") == ("model.json" in blobs)
@@ -279,6 +355,8 @@ def sync(root, remote, rollback=False):
             return False
         hold = root/"hold"
         if rollback:
+            if (root/"dm02-audition.id").exists():
+                raise ValueError("release the DM02 audition pin before rollback")
             path = root/"Genesis.json"
             state = read(path)
             old = state.get("previous")

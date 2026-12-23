@@ -10,6 +10,47 @@ from pathlib import Path
 import sync_genesis as s
 
 
+class IndependentStation(unittest.TestCase):
+    def test_pin_requires_verified_tree_and_pair(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            key = s.release_id({"entry":b"selected"})
+            active = dict(id=key, kokoro="pair", kokoro_format="dm02")
+            args = root, active, "remote", "other", "pair", "dm02"
+            self.assertIsNone(s.audition_status(*args))
+            (root/"dm02-audition.id").write_text(key)
+            folder = root/"Genesis"/key
+            folder.mkdir(parents=True)
+            (folder/"entry").write_bytes(b"selected")
+            status = s.audition_status(*args)
+            self.assertEqual((status["version"],status["candidate"],status["changed"]), (key,"other",False))
+            for pair, mode in [("wrong","dm02"),("pair","fs01")]:
+                with self.assertRaises(ValueError):
+                    s.audition_status(*args[:4],pair,mode)
+            (folder/"entry").write_bytes(b"changed")
+            with self.assertRaises(ValueError):
+                s.audition_status(*args)
+
+    def test_gate_rejects_changed_packet(self):
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as tmp, patch.object(s,"run"), patch.object(s.subprocess,"run") as cli:
+            cli.side_effect = [SimpleNamespace(returncode=0,stdout=b"KKR1"+v*1920) for v in [b"a",b"b"]]
+            with self.assertRaisesRegex(ValueError,"depends on fitted"):
+                s.verify_independent_dm02(Path(tmp))
+
+    def test_untrusted_release_cannot_skip_station_gate(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ,KOKORO_FORMAT="dm02"):
+            folder = Path(tmp)
+            test = "test/candidate.mjs"
+            probe = "concepts/genesis/kokoro/station-probe.mjs"
+            (folder/"release.json").write_text(json.dumps(dict(abi=1,clock_probe=probe,
+                files=[test,probe,s.KOKORO_ENTRY], tests=[test])))
+            with patch.object(s,"run"), patch.object(s,"verify_independent_dm02",side_effect=ValueError("blocked")), patch.object(s,"verify_probe") as clock:
+                with self.assertRaisesRegex(ValueError,"blocked"):
+                    s.verify_genesis(folder)
+                clock.assert_not_called()
+
+
 class Releases(unittest.TestCase):
     def test_switch_failure_and_hold(self):
         with tempfile.TemporaryDirectory() as tmp:
