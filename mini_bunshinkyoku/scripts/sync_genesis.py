@@ -230,8 +230,8 @@ def verify_genesis(folder):
                 raise ValueError("incompatible Kokoro format")
             if wanted == "dm02" and KOKORO_ENTRY in files:
                 verify_independent_dm02(folder)
-                checked_rules = True
             verify_probe(partial(run, private=True), folder, probe, kokoro=KOKORO_ENTRY in files, dm02=wanted == "dm02")
+            checked_rules = KOKORO_ENTRY in files
     smoke(folder)
     return checked_rules
 
@@ -300,13 +300,17 @@ def stage(root, repo, ref, branch, files):
     dest = versions/key
     if branch == "Genesis" and active.get("kokoro") and not pair:
         raise ValueError("Kokoro entry disappeared; retain active release")
-    mode = os.environ.get("KOKORO_FORMAT", "fs01") if pair else "fs01"
+    # Missing configuration must not silently select a different renderer.
+    # Explicit choices use the same release and clock checks in either direction.
+    mode = os.environ.get("KOKORO_FORMAT") if pair else None
+    if pair and mode is None and active.get("kokoro_format", "fs01") != "fs01":
+        raise ValueError("missing Kokoro format selection")
+    if mode is None:
+        mode = "fs01"
     if branch == "Genesis":
         pinned = audition_status(root, active, sha, key, pair, mode)
         if pinned is not None:
             return pinned
-        if active.get("kokoro_format") == "dm02" and mode != "dm02":
-            raise ValueError("automatic DM02 downgrade refused")
     if (active.get("id") == key and active.get("kokoro") == pair
             and active.get("kokoro_format", "fs01") == mode
             and active.get("model") == ("model.json" in blobs)
@@ -337,8 +341,8 @@ def stage(root, repo, ref, branch, files):
         candidate["kokoro"] = pair
         if mode == "dm02":
             candidate["kokoro_format"] = mode
-            if checked_rules is True:
-                candidate["rules"] = "ON"
+        if checked_rules is True:
+            candidate["rules"] = "ON"
     publish(pointer, dict(active=candidate, previous=active, time=int(time.time())))
     return dict(head=sha, version=key, changed=True)
 
