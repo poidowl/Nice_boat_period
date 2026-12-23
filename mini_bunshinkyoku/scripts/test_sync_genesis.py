@@ -243,6 +243,23 @@ process.stdout.write(Buffer.from(out.buffer))
             with self.assertRaisesRegex(ValueError, "^Kokoro private pair unavailable or mismatched$"):
                 s.kokoro_pair()
 
+    def test_pair_only_reuses_previous_release_without_fetch_or_hold(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(s, "kokoro_pair", return_value="b"), \
+                patch.object(s, "verify_previous") as verify, patch.object(s, "run", side_effect=AssertionError):
+            root = Path(tmp)/"engines"
+            root.mkdir()
+            path = root/"Genesis.json"
+            a = dict(id="same", kokoro="a")
+            b = dict(a, kokoro="b")
+            s.publish(path, dict(active=a, previous=dict(b, id="different")))
+            with self.assertRaises(ValueError):
+                s.sync(root, "", pair_only=True)
+            s.publish(path, dict(active=a, previous=b))
+            self.assertTrue(s.sync(root, "", pair_only=True))
+            verify.assert_called_once_with(root, b)
+            self.assertEqual(s.read(path)["active"], b)
+            self.assertFalse((root/"hold").exists())
+
     def test_rollback_rejects_an_unexpected_file_before_running_code(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
