@@ -33,6 +33,14 @@ python3 mini_bunshinkyoku/scripts/sync_genesis.py
 cat "$d/status.json" "$d/last-render.json"
 ```
 
+### 同じ FS01 版で承認済みの現行組と直前組を切り替える
+
+1. 局と同じ私用設定で、退避した対象組の `kokoro-pairs/selected` を原子的に戻す。起動時の組へ戻す場合は `selected` を私用領域へ退避し、同期にも起動時の3変数を渡す。両組のファイルは残す。
+2. `python3 mini_bunshinkyoku/scripts/sync_genesis.py --pair-only` を実行する。既存の検証を通し、定期同期待ち・Git 取得・局の再ビルド・再接続なしで次の発話から反映する。新しい版や未承認の組には従来の通常同期を使う。
+3. `Genesis.json` の承認組と更新時刻を確認し、切替後の対象経路の `mc_ears.jsonl` と `air_log.jsonl` を同じ `scene_id` で照合する。司会 LIVE の実送出時刻を完了時刻とする。`packet-produced` は合成のみ。
+
+### 版の復帰と同期保留
+
 前版に戻して同期を保留する。同期中は終了後に再実行する。
 
 ```sh

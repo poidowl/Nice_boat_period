@@ -369,7 +369,7 @@ def stage(root, repo, ref, branch, files):
     return dict(head=sha, version=key, changed=True)
 
 
-def sync(root, remote, rollback=False):
+def sync(root, remote, rollback=False, *, pair_only=False):
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (root/"sync.lock").open("a") as lock:
         try:
@@ -377,16 +377,29 @@ def sync(root, remote, rollback=False):
         except BlockingIOError:
             return False
         hold = root/"hold"
-        if rollback:
+        selected_pair(root)
+        if rollback or pair_only:
+            if pair_only and (rollback or hold.exists() or (root/"off").exists() or (root/"approved-model.json").exists()):
+                raise ValueError("private switch unavailable")
             if (root/"dm02-audition.id").exists():
                 raise ValueError("release the DM02 audition pin before rollback")
             path = root/"Genesis.json"
             state = read(path)
             old = state.get("previous")
+            if pair_only:
+                active, key = state["active"], kokoro_pair()
+                if active.get("kokoro") == key:
+                    return True
+                # Only the previously verified pair on this exact FS01 release.
+                if (not old or not active.get("kokoro") or active.get("model")
+                        or active.get("kokoro_format", "fs01") != "fs01"
+                        or dict(active, kokoro=key) != old):
+                    raise ValueError("use regular sync for a new release or pair")
             if not old:
                 raise ValueError("no previous release; use off for the embedded renderer")
             verify_previous(root, old)
-            hold.touch()
+            if rollback:
+                hold.touch()
             publish(path, dict(active=old, previous=state["active"], time=int(time.time())))
             return True
         if hold.exists() or (root/"off").exists():
@@ -411,10 +424,11 @@ def sync(root, remote, rollback=False):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rollback", action="store_true")
+    parser.add_argument("--pair-only", action="store_true",
+                        help="activate the selected current/previous FS01 pair locally without fetching")
     args = parser.parse_args()
     os.umask(0o077)
     directory = Path.home()/".local/share/nukumi-genesis/engines"
     remote = os.environ.get("NUKUMI_LAB_REMOTE", "https://github.com/poidowl/TTS-LABO.git")
-    selected_pair(directory)
-    if not sync(directory, remote, args.rollback):
+    if not sync(directory, remote, args.rollback, pair_only=args.pair_only):
         raise SystemExit(1)
