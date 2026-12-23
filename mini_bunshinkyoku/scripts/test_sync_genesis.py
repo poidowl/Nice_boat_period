@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import subprocess
 from unittest.mock import patch
 import tempfile
 import unittest
@@ -242,6 +243,59 @@ process.stdout.write(Buffer.from(out.buffer))
             laws.write_bytes(b"{}\n")
             with self.assertRaisesRegex(ValueError, "^Kokoro private pair unavailable or mismatched$"):
                 s.kokoro_pair()
+
+    def test_fs01_credit_follows_active_pair(self):
+        from render_sub_pgm import subtitle_model_credit
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, HOME=tmp):
+            folder = Path(tmp)/".local/share/nukumi-genesis"
+            root = folder/"engines"
+            profiles = folder/"kokoro-pairs"
+            profiles.mkdir(parents=True)
+            files = {"source/" + s.KOKORO_ENTRY: b"process.stdout.write('ok')",
+                     "release.json": json.dumps(dict(abi=1, clock_probe=s.KOKORO_ENTRY,
+                                                      files=[s.KOKORO_ENTRY])).encode()}
+            version = s.release_id(files)
+            for name, body in files.items():
+                dest = root/"Genesis"/version/name
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(body)
+            active = dict(manifest=True, commit="0"*40, model=False, id=version)
+            launch = (Path(__file__).resolve().parents[1]/"src/kuda/kokoro_start.cjs").read_text()
+            def run():
+                return subprocess.run(["node", "-e", launch], capture_output=True, timeout=5,
+                                      env=dict(PATH=os.environ["PATH"], HOME=tmp))
+            os.environ["KOKORO_FORMAT"] = "fs01"
+            for i, (credit, tag, model) in enumerate([
+                ("VOICEVOX:満別花丸", b"FS01-HANAMARU", "KOKORO_FS01_CREDIT"),
+                ("VOICEVOX:春日部つむぎ", b"FS01-TSUMUGI", "KOKORO_FS01_TSUMUGI"),
+            ]):
+                pair = folder/str(i)
+                pair.mkdir()
+                laws = str(i).encode()
+                pin = hashlib.sha256(laws).hexdigest()
+                units = json.dumps(dict(model=pin)).encode()
+                (pair/"voice.laws.json").write_bytes(laws)
+                (pair/"units.json").write_bytes(units)
+                unit_pin = hashlib.sha256(units).hexdigest()
+                key = hashlib.sha256((pin + ":" + unit_pin).encode()).hexdigest()
+                profile = profiles/(key + ".json")
+                data = dict(KOKORO_DIR=str(pair), KOKORO_LAWS_SHA256=pin,
+                            KOKORO_UNITS_SHA256=unit_pin, credit=credit)
+                profile.write_text(json.dumps(data))
+                profile.chmod(0o600)
+                (profiles/"selected").write_text(key)
+                s.selected_pair(root)
+                if i:
+                    self.assertEqual(run().stderr, b"FS01-HANAMARU")
+                s.publish(root/"Genesis.json", dict(active=dict(active, kokoro=key)))
+                result = run()
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (0, b"ok", tag))
+                self.assertEqual(subtitle_model_credit("司会", model), credit)
+                self.assertEqual(subtitle_model_credit("別人", model), "")
+            profile.write_text(json.dumps(dict(data, credit="VOICEVOX:unknown")))
+            with self.assertRaises(ValueError):
+                s.selected_pair(root)
+            self.assertEqual(run().returncode, 40)
 
     def test_pair_only_reuses_previous_release_without_fetch_or_hold(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(s, "kokoro_pair", return_value="b"), \

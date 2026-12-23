@@ -45,17 +45,19 @@ async function launch() {
       !/^[0-9a-f]{40}$/.test(active.commit)) throw Error();
   // The sync selector can advance while the current line is rendering.
   // Look up only the immutable approval for this line's active snapshot.
-  let credited = false;
+  let marker = "";
   if (!pin(active.kokoro)) throw Error();
   const profile = path.join(root, "..", "kokoro-pairs", active.kokoro + ".json");
   const stat = fs.lstatSync(profile, { throwIfNoEntry: false });
   if (stat) {
     if (!stat.isFile() || stat.uid !== process.getuid() || (stat.mode & 0o077)) throw Error();
     const data = JSON.parse(fs.readFileSync(profile, "utf8"));
-    if (data.credit !== "VOICEVOX:満別花丸" || !path.isAbsolute(data.KOKORO_DIR) ||
+    if (data.credit === "VOICEVOX:満別花丸") marker = "FS01-HANAMARU";
+    else if (data.credit === "VOICEVOX:春日部つむぎ") marker = "FS01-TSUMUGI";
+    else throw Error();
+    if (!path.isAbsolute(data.KOKORO_DIR) ||
         (process.env.KOKORO_FORMAT || "fs01") !== "fs01" || active.model) throw Error();
     for (const k of ["KOKORO_DIR", "KOKORO_LAWS_SHA256", "KOKORO_UNITS_SHA256"]) process.env[k] = data[k];
-    credited = true;
   }
   const { KOKORO_LAWS_SHA256: laws, KOKORO_UNITS_SHA256: units } = process.env;
   if (!pin(laws) || !pin(units) ||
@@ -88,7 +90,7 @@ async function launch() {
   const args = mode === "dm02" ? ["--dm02"] : active.model ? ["--sieve", path.join(dir, "model.json")] : [];
   process.argv = [process.execPath, file, ...args];
   failure = 42; // runtime load
-  if (credited) fs.writeSync(2, "FS01-HANAMARU");
+  if (marker) fs.writeSync(2, marker);
   await import(pathToFileURL(file).href);
 }
 launch().catch(() => { process.exitCode = failure; });
