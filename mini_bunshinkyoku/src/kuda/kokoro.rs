@@ -51,7 +51,7 @@ fn failure(code: Option<i32>, diagnostic: &[u8]) -> &'static str {
     }
 }
 
-fn request_node(input: String, program: &str, timeout: Duration) -> Result<Vec<u8>, &'static str> {
+fn request_node(input: String, program: &str, timeout: Duration) -> Result<(Vec<u8>, bool), &'static str> {
     if input.len() > 16384 {
         return Err("kokoro_request");
     }
@@ -119,13 +119,13 @@ fn request_node(input: String, program: &str, timeout: Duration) -> Result<Vec<u
                 let (b, reason) = read.join().map_err(|_| io)??;
                 let sent = send.join().map_err(|_| io)?;
                 if !status.success() {
-                    return Err(failure(status.code(), &reason));
+                    return Err(failure(status.code(), reason.strip_prefix(b"FS01-HANAMARU").unwrap_or(&reason)));
                 }
                 sent.map_err(|_| io)?;
                 if start.elapsed() >= timeout {
                     return Err("kokoro_timeout");
                 }
-                return Ok(b);
+                return Ok((b, reason.starts_with(b"FS01-HANAMARU")));
             }
             thread::sleep(Duration::from_millis(5));
         }
@@ -311,10 +311,12 @@ pub(super) fn render(
     } else {
         Duration::from_millis(1500)
     };
-    let packet = request_node(input, include_str!("kokoro_start.cjs"), timeout)?;
+    let (packet, credited) = request_node(input, include_str!("kokoro_start.cjs"), timeout)?;
     let mut decoded = decode(&packet, timing, events).ok_or("kokoro_packet")?;
     if dm02_requested() {
         decoded.voice_route = DM02_ROUTE;
+    } else if credited {
+        decoded.voice_route = "Genesis / Kokoro / FS01 / Hanamaru";
     }
     Ok(decoded)
 }
@@ -394,7 +396,7 @@ mod tests {
         let send = |program, ms| request_node("{}".into(), program, Duration::from_millis(ms));
         assert_eq!(
             send("process.stdin.resume();process.stdout.write('OK')", 2000).unwrap(),
-            b"OK"
+            (b"OK".to_vec(), false)
         );
         assert_eq!(
             send("process.stdout.write('KKR1');process.exitCode=1", 2000).unwrap_err(),

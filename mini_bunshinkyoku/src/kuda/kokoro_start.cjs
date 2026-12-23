@@ -39,11 +39,25 @@ function checkRelease(dir, active) {
 let failure = 40; // active pointer or staged release
 async function launch() {
   const { active } = JSON.parse(fs.readFileSync(path.join(root, "Genesis.json"), "utf8"));
-  const { KOKORO_LAWS_SHA256: laws, KOKORO_UNITS_SHA256: units } = process.env;
   const pin = (s) => typeof s === "string" && /^[0-9a-f]{64}$/.test(s);
   if (!active || active.manifest !== true || !pin(active.id) ||
       typeof active.model !== "boolean" || typeof active.commit !== "string" ||
       !/^[0-9a-f]{40}$/.test(active.commit)) throw Error();
+  // The sync selector can advance while the current line is rendering.
+  // Look up only the immutable approval for this line's active snapshot.
+  let credited = false;
+  if (!pin(active.kokoro)) throw Error();
+  const profile = path.join(root, "..", "kokoro-pairs", active.kokoro + ".json");
+  const stat = fs.lstatSync(profile, { throwIfNoEntry: false });
+  if (stat) {
+    if (!stat.isFile() || stat.uid !== process.getuid() || (stat.mode & 0o077)) throw Error();
+    const data = JSON.parse(fs.readFileSync(profile, "utf8"));
+    if (data.credit !== "VOICEVOX:満別花丸" || !path.isAbsolute(data.KOKORO_DIR) ||
+        (process.env.KOKORO_FORMAT || "fs01") !== "fs01" || active.model) throw Error();
+    for (const k of ["KOKORO_DIR", "KOKORO_LAWS_SHA256", "KOKORO_UNITS_SHA256"]) process.env[k] = data[k];
+    credited = true;
+  }
+  const { KOKORO_LAWS_SHA256: laws, KOKORO_UNITS_SHA256: units } = process.env;
   if (!pin(laws) || !pin(units) ||
       active.kokoro !== sha().update(laws + ":" + units).digest("hex")) {
     process.exitCode = 41; // pair not approved for this release
@@ -74,6 +88,7 @@ async function launch() {
   const args = mode === "dm02" ? ["--dm02"] : active.model ? ["--sieve", path.join(dir, "model.json")] : [];
   process.argv = [process.execPath, file, ...args];
   failure = 42; // runtime load
+  if (credited) fs.writeSync(2, "FS01-HANAMARU");
   await import(pathToFileURL(file).href);
 }
 launch().catch(() => { process.exitCode = failure; });

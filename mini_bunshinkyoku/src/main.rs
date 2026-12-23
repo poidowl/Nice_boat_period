@@ -2343,7 +2343,9 @@ fn synth_utterance(
             None => synth_utterance_timed(spoken_kana, &opts, beep_readings)?,
         }
     };
-    let sub_model = if timed.voice_route == "Neon / DM02 + Genesis B" { "NEON_GENESIS_B" } else if timed.voice_route == "Neon / DM02" { "NEON_DM02" } else if matches!(timed.voice_route, "Genesis / MAXI / FS01" | "Genesis / MAXI + CLAUSE") {
+    let sub_model = if timed.voice_route == "Genesis / Kokoro / FS01 / Hanamaru" {
+        "KOKORO_FS01_CREDIT"
+    } else if timed.voice_route == "Neon / DM02 + Genesis B" { "NEON_GENESIS_B" } else if timed.voice_route == "Neon / DM02" { "NEON_DM02" } else if matches!(timed.voice_route, "Genesis / MAXI / FS01" | "Genesis / MAXI + CLAUSE") {
         "GENESIS_VOICE"
     } else { sub_model };
     let route_body = if is_band {
@@ -2485,7 +2487,7 @@ fn synth_utterance(
 
 fn push_sub_model(cmd: &mut Command, speaker: &str, model: &str) {
     let m = model.trim();
-    if (matches!(speaker, "Mac" | "PC") && !m.is_empty()) || m == "GENESIS_VOICE" {
+    if (matches!(speaker, "Mac" | "PC") && !m.is_empty()) || m == "GENESIS_VOICE" || (speaker == "司会" && m == "KOKORO_FS01_CREDIT") {
         cmd.arg("--model").arg(m);
     }
 }

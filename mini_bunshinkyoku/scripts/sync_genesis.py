@@ -129,6 +129,28 @@ def release_dependencies(repo, sha):
     return blobs
 
 
+def selected_pair(root):
+    """Only the operator selects a private profile. Keep old profiles for in-flight lines."""
+    profiles = root.parent/"kokoro-pairs"
+    selector = profiles/"selected"
+    if not selector.exists():
+        return
+    key = selector.read_text().strip()
+    if not re.fullmatch("[0-9a-f]{64}", key):
+        raise ValueError("invalid private selection")
+    profile = profiles/(key + ".json")
+    if profile.is_symlink() or profile.stat().st_mode & 0o077 or profile.stat().st_uid != os.getuid():
+        raise ValueError("unsafe private profile")
+    data = json.loads(profile.read_text())
+    if (root/"approved-model.json").exists():
+        raise ValueError("private profile requires plain FS01")
+    if data.get("credit") != "VOICEVOX:満別花丸" or os.environ.get("KOKORO_FORMAT", "fs01") != "fs01":
+        raise ValueError("unexpected FS01 credit or format")
+    os.environ.update({k: data[k] for k in ("KOKORO_DIR", "KOKORO_LAWS_SHA256", "KOKORO_UNITS_SHA256")})
+    if kokoro_pair() != key:
+        raise ValueError("private selection mismatch")
+
+
 def kokoro_pair():
     """Local binding only. The trusted pins must come from outside the release."""
     directory = Path(os.environ.get("KOKORO_DIR", ""))
@@ -393,5 +415,6 @@ if __name__ == "__main__":
     os.umask(0o077)
     directory = Path.home()/".local/share/nukumi-genesis/engines"
     remote = os.environ.get("NUKUMI_LAB_REMOTE", "https://github.com/poidowl/TTS-LABO.git")
+    selected_pair(directory)
     if not sync(directory, remote, args.rollback):
         raise SystemExit(1)
