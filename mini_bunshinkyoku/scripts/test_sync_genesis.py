@@ -39,7 +39,7 @@ class IndependentStation(unittest.TestCase):
             s.publish(pointer, dict(active=current))
             with patch.object(s, "run", return_value=b"revision"), patch.object(
                 s, "release_dependencies", return_value={"source/"+s.KOKORO_ENTRY: b"entry"}
-            ), patch.object(s, "kokoro_pair", return_value="pair"), patch.object(s, "verify_genesis") as check:
+            ), patch.object(s, "kokoro_pair", return_value="pair"), patch.object(s, "verify_genesis", return_value=True) as check:
                 del os.environ["KOKORO_FORMAT"]
                 with self.assertRaises(ValueError):
                     s.stage(root, root, "Genesis", "Genesis", {})
@@ -49,6 +49,7 @@ class IndependentStation(unittest.TestCase):
                 check.assert_called_once()
                 state = s.read(pointer)
                 self.assertEqual(state["active"].get("kokoro_format", "fs01"), "fs01")
+                self.assertEqual(state["active"]["rules"], "ON")
                 self.assertEqual(state["previous"], current)
 
     def test_gate_rejects_symbolic_fallback(self):

@@ -230,8 +230,8 @@ def verify_genesis(folder):
                 raise ValueError("incompatible Kokoro format")
             if wanted == "dm02" and KOKORO_ENTRY in files:
                 verify_independent_dm02(folder)
-                checked_rules = True
             verify_probe(partial(run, private=True), folder, probe, kokoro=KOKORO_ENTRY in files, dm02=wanted == "dm02")
+            checked_rules = KOKORO_ENTRY in files
     smoke(folder)
     return checked_rules
 
@@ -341,8 +341,8 @@ def stage(root, repo, ref, branch, files):
         candidate["kokoro"] = pair
         if mode == "dm02":
             candidate["kokoro_format"] = mode
-            if checked_rules is True:
-                candidate["rules"] = "ON"
+        if checked_rules is True:
+            candidate["rules"] = "ON"
     publish(pointer, dict(active=candidate, previous=active, time=int(time.time())))
     return dict(head=sha, version=key, changed=True)
 
