@@ -31,6 +31,26 @@ class IndependentStation(unittest.TestCase):
             with self.assertRaises(ValueError):
                 s.audition_status(*args)
 
+    def test_explicit_fs01_after_dm02(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, KOKORO_FORMAT="fs01"):
+            root = Path(tmp)
+            pointer = root/"Genesis.json"
+            current = dict(id="selected", kokoro="pair", kokoro_format="dm02")
+            s.publish(pointer, dict(active=current))
+            with patch.object(s, "run", return_value=b"revision"), patch.object(
+                s, "release_dependencies", return_value={"source/"+s.KOKORO_ENTRY: b"entry"}
+            ), patch.object(s, "kokoro_pair", return_value="pair"), patch.object(s, "verify_genesis") as check:
+                del os.environ["KOKORO_FORMAT"]
+                with self.assertRaises(ValueError):
+                    s.stage(root, root, "Genesis", "Genesis", {})
+                self.assertEqual(s.read(pointer)["active"], current)
+                os.environ["KOKORO_FORMAT"] = "fs01"
+                self.assertTrue(s.stage(root, root, "Genesis", "Genesis", {})["changed"])
+                check.assert_called_once()
+                state = s.read(pointer)
+                self.assertEqual(state["active"].get("kokoro_format", "fs01"), "fs01")
+                self.assertEqual(state["previous"], current)
+
     def test_gate_rejects_symbolic_fallback(self):
         from types import SimpleNamespace
         with tempfile.TemporaryDirectory() as tmp, patch.object(s,"run"), patch.object(s.subprocess,"run") as cli:
