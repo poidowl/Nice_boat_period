@@ -52,6 +52,8 @@ def subtitle_model_credit(speaker: str, model: str) -> str:
     """司会の専用出典と Mac / PC のモデル名を分ける。"""
     if speaker == "司会" and model == "KOKORO_FS01_CREDIT":
         return "VOICEVOX:満別花丸"
+    if speaker == "司会" and model == "KOKORO_FS01_TSUMUGI":
+        return "VOICEVOX:春日部つむぎ"
     if model == "GENESIS_VOICE":
         try:
             with open(os.path.expanduser("~/.local/share/nukumi-genesis/current/credit.txt"), encoding="utf-8") as f:

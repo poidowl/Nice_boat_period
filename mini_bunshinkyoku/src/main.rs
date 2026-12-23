@@ -2345,6 +2345,8 @@ fn synth_utterance(
     };
     let sub_model = if timed.voice_route == "Genesis / Kokoro / FS01 / Hanamaru" {
         "KOKORO_FS01_CREDIT"
+    } else if timed.voice_route == "Genesis / Kokoro / FS01 / Tsumugi" {
+        "KOKORO_FS01_TSUMUGI"
     } else if timed.voice_route == "Neon / DM02 + Genesis B" { "NEON_GENESIS_B" } else if timed.voice_route == "Neon / DM02" { "NEON_DM02" } else if matches!(timed.voice_route, "Genesis / MAXI / FS01" | "Genesis / MAXI + CLAUSE") {
         "GENESIS_VOICE"
     } else { sub_model };
@@ -2487,7 +2489,7 @@ fn synth_utterance(
 
 fn push_sub_model(cmd: &mut Command, speaker: &str, model: &str) {
     let m = model.trim();
-    if (matches!(speaker, "Mac" | "PC") && !m.is_empty()) || m == "GENESIS_VOICE" || (speaker == "司会" && m == "KOKORO_FS01_CREDIT") {
+    if (matches!(speaker, "Mac" | "PC") && !m.is_empty()) || m == "GENESIS_VOICE" || (speaker == "司会" && matches!(m, "KOKORO_FS01_CREDIT" | "KOKORO_FS01_TSUMUGI")) {
         cmd.arg("--model").arg(m);
     }
 }
