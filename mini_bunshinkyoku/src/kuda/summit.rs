@@ -997,6 +997,9 @@ pub(super) fn station_voice(reading: &str, targets: &[&str], allow_whisper: bool
     // Read the priority once per line. Keep explicit Neon choices and the
     // no-Neon (offline / neon.off) order. Never retry a failed MAXI query.
     let order = live_work.map_or(MaxiOrder::First, maxi_order);
+    if live_work.is_some() && kokoro::dm02_requested() {
+        return kokoro::render(&text, &sc.timing, &events);
+    }
     if enable_fs01 && order == MaxiOrder::First {
         // A selected Kokoro owns the line, including any error. Only an
         // intentional opt-out may continue to the existing station routes.

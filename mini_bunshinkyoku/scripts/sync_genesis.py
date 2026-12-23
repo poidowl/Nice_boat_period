@@ -164,7 +164,10 @@ def verify_genesis(folder):
         run("node", "--test", *["source/" + t for t in tests], cwd=folder, timeout=60)
         probe = json.loads(data).get("clock_probe")
         if probe is not None:
-            verify_probe(partial(run, private=True), folder, probe, kokoro=KOKORO_ENTRY in files)
+            wanted = os.environ.get("KOKORO_FORMAT", "fs01")
+            if wanted not in ("fs01", "dm02") or (wanted == "dm02" and (folder/"model.json").is_file()):
+                raise ValueError("incompatible Kokoro format")
+            verify_probe(partial(run, private=True), folder, probe, kokoro=KOKORO_ENTRY in files, dm02=wanted == "dm02")
     smoke(folder)
 
 
@@ -196,6 +199,8 @@ def verify_previous(root, old):
     if not release_matches(folder, key) or bool(old.get("model")) != (folder/"model.json").is_file():
         raise ValueError("previous release changed")
     pair = kokoro_pair() if (folder/"source"/KOKORO_ENTRY).is_file() else None
+    if pair and old.get("kokoro_format", "fs01") != os.environ.get("KOKORO_FORMAT", "fs01"):
+        raise ValueError("restore the intended Kokoro format first")
     if old.get("kokoro") and old["kokoro"] != pair:
         raise ValueError("restore the previously verified Kokoro pair first")
     verify_genesis(folder)
@@ -230,7 +235,9 @@ def stage(root, repo, ref, branch, files):
     dest = versions/key
     if branch == "Genesis" and active.get("kokoro") and not pair:
         raise ValueError("Kokoro entry disappeared; retain active release")
+    mode = os.environ.get("KOKORO_FORMAT", "fs01") if pair else "fs01"
     if (active.get("id") == key and active.get("kokoro") == pair
+            and active.get("kokoro_format", "fs01") == mode
             and active.get("model") == ("model.json" in blobs)
             and bool(active.get("manifest")) == ("release.json" in blobs)
             and release_matches(dest, key)):
@@ -257,6 +264,8 @@ def stage(root, repo, ref, branch, files):
         if kokoro_pair() != pair:
             raise ValueError("Kokoro pair changed during staging")
         candidate["kokoro"] = pair
+        if mode == "dm02":
+            candidate["kokoro_format"] = mode
     publish(pointer, dict(active=candidate, previous=active, time=int(time.time())))
     return dict(head=sha, version=key, changed=True)
 

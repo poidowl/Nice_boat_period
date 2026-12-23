@@ -2,7 +2,11 @@
 use super::*;
 use mini_bunshinkyoku::kuda::synth::solo;
 
-const ROUTE: &str = "Genesis / Kokoro / FS01";
+fn route() -> &'static str {
+    if std::env::var("KOKORO_FORMAT").as_deref() == Ok("dm02") {
+        "Genesis / AKINA / DM02"
+    } else { "Genesis / Kokoro / FS01" }
+}
 const MIXED: &str = "きって、きょーーと。";
 
 // The normal cargo gate needs no checkout of the external lab or private
@@ -98,7 +102,7 @@ fn station_fixture() {
     }
     let host = host.unwrap();
     if mode == "existing" {
-        assert_ne!(host.voice_track.body, ROUTE);
+        assert_ne!(host.voice_track.body, route());
         assert!(!host.samples.is_empty());
         if masked {
             assert_eq!(host.voice_track.windows.len(), 1);
@@ -116,14 +120,15 @@ fn station_fixture() {
         }
         return;
     }
-    assert_eq!(host.voice_track.body, ROUTE);
+    assert_eq!(host.voice_track.body, route());
     if mode == "selected" {
+        assert!(!host.samples.is_empty());
         return;
     }
     assert_eq!(mode, "enabled");
     let read = |text| solo::live_mc(text, &[], &work).unwrap();
     let line = read(MIXED);
-    assert_eq!(line.voice_route, ROUTE);
+    assert_eq!(line.voice_route, route());
     assert_eq!(line.sr, 24000);
     assert_eq!(line.pcm.len(), 119 * 240);
     assert!(line.pcm.iter().any(|&v| v != 0));
@@ -151,8 +156,8 @@ fn station_fixture() {
         ]
     );
 
-    assert_eq!(host.voice_track.at(0), ROUTE);
-    assert_eq!(host.voice_track.at(line.pcm.len() - 1), ROUTE);
+    assert_eq!(host.voice_track.at(0), route());
+    assert_eq!(host.voice_track.at(line.pcm.len() - 1), route());
     assert!(host.voice_track.join_loss.is_none());
     assert!(host.samples == line.pcm);
     assert_eq!(*host.mouth, line.mouth);
@@ -168,16 +173,16 @@ fn station_fixture() {
         ("あっ、け", 3),
     ] {
         let voice = read(text);
-        assert_eq!(voice.voice_route, ROUTE, "{text}");
+        assert_eq!(voice.voice_route, route(), "{text}");
         assert_eq!(voice.mora_starts_ms.len(), count);
         assert!(voice.mora_starts_ms.windows(2).all(|v| v[0] < v[1]));
     }
     assert_ne!(
         solo::summit_voice_checked(MIXED, &[]).unwrap().voice_route,
-        ROUTE
+        route()
     );
     let masked = solo::live_mc(MIXED, &["きって"], &work).unwrap();
-    assert_ne!(masked.voice_route, ROUTE);
+    assert_ne!(masked.voice_route, route());
     assert_eq!(masked.beep_ranges.len(), 1);
     // The missing middle phone must not fall back or yield a partial utterance.
     let missing = solo::live_mc("あふぁい", &[], &work);
