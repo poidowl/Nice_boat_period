@@ -448,7 +448,8 @@ fn tee_escape_url(u: &str) -> String {
 /// (both contain only dummy keys). YouTube keeps ffmpeg's default failure policy (a YouTube failure
 /// ends ffmpeg exactly as in single-output mode so the supervisor restarts the broadcaster), while X is
 /// `onfail=ignore` behind a drop-on-overflow fifo thread so a failing or stalled X can never stop or
-/// stall the encoder that feeds YouTube.
+/// stall the encoder that feeds YouTube. After an X queue overflow, skip
+/// dependent frames until a keyframe can be decoded without the lost packets.
 fn tee_dual_output_spec(
     primary_tcurl: &str,
     primary_local_url: &str,
@@ -456,7 +457,7 @@ fn tee_dual_output_spec(
     extra_local_url: &str,
 ) -> String {
     format!(
-        "[f=flv:rtmp_tcurl={}]{}|[f=flv:onfail=ignore:use_fifo=1:fifo_options=drop_pkts_on_overflow=1\\\\:queue_size=600:rtmp_tcurl={}]{}",
+        "[f=flv:rtmp_tcurl={}]{}|[f=flv:onfail=ignore:use_fifo=1:fifo_options=drop_pkts_on_overflow=1\\\\:queue_size=600\\\\:restart_with_keyframe=1:rtmp_tcurl={}]{}",
         tee_escape_option_value(primary_tcurl),
         tee_escape_url(primary_local_url),
         tee_escape_option_value(extra_tcurl),
@@ -1395,7 +1396,7 @@ mod tests {
         assert_eq!(slaves.len(), 2, "{}", spec);
         assert!(slaves[0].starts_with("[f=flv:rtmp_tcurl=rtmps\\\\://a.rtmp.youtube.com\\\\:443/live2]rtmp://127.0.0.1:41001/live2/DDD"));
         assert!(!slaves[0].contains("onfail"), "YouTube must keep the default (abort) policy");
-        assert!(slaves[1].starts_with("[f=flv:onfail=ignore:use_fifo=1:fifo_options=drop_pkts_on_overflow=1\\\\:queue_size=600:rtmp_tcurl=rtmps\\\\://x-ingest.example.com\\\\:443/x]rtmp://127.0.0.1:41002/x/EEE"));
+        assert!(slaves[1].starts_with("[f=flv:onfail=ignore:use_fifo=1:fifo_options=drop_pkts_on_overflow=1\\\\:queue_size=600\\\\:restart_with_keyframe=1:rtmp_tcurl=rtmps\\\\://x-ingest.example.com\\\\:443/x]rtmp://127.0.0.1:41002/x/EEE"));
         assert!(!spec.contains(FAKE_YT_KEY));
         assert!(!spec.contains(FAKE_X_KEY));
     }
