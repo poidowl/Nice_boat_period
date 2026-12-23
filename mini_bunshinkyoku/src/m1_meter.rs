@@ -167,13 +167,6 @@ fn current_labels() -> (String, Option<String>) {
         &read("Genesis.json"), &read("Neon.json"), &packet)
 }
 
-fn paint_mc_stamp(buf: &mut [u8], text: &str) {
-    let width = text.len() as i32 * 12;
-    let x = STAMP_RIGHT - width;
-    fill_rect(buf, x - 6, STAMP_Y - 18, width + 12, 18, STAMP_BACK, 220);
-    draw_ascii(buf, x, STAMP_Y - 16, 2, text, STAMP_TEXT);
-}
-
 fn refresh_file_switches() {
     if let Some(dir) = WORK_DIR.get() {
         METER_FILE_OFF.store(file_off(dir, "m1_meter.off"), Ordering::Relaxed);
@@ -782,10 +775,7 @@ pub fn draw(buf: &mut [u8], frame_idx: u64) {
         paint_clock(buf, &jst_now());
     }
     if stamp_on() {
-        let (latest, mc) = current_labels();
-        if let Some(text) = mc.as_deref() {
-            paint_mc_stamp(buf, text);
-        }
+        let (latest, _) = current_labels();
         paint_build_stamp(buf, &latest);
     }
 }
@@ -1217,11 +1207,11 @@ mod tests {
         assert!(mc_stamp(&ptr.replace("rules","unknown"), &packet).unwrap().contains("RULES --"));
         let off = mc_stamp(&ptr.replace("ON","OFF"), &packet).unwrap();
         assert!(off.contains("RULES OFF"));
-        assert!(STAMP_RIGHT - off.len() as i32 * 12 - 6 > 843);
-        assert!(STAMP_Y - 18 >= METER_Y + METER_H);
-        let mut buf = vec![0; WIDTH as usize * HEIGHT as usize * 3];
-        paint_mc_stamp(&mut buf, &off);
-        assert!(buf.iter().any(|&b| b > 100));
+        let mut buf = blank();
+        paint_build_stamp(&mut buf, &new);
+        let top = STAMP_Y as usize * WIDTH * 3;
+        assert!(buf[..top].iter().all(|&b| b == 7));
+        assert!(buf[top..].iter().any(|&b| b > 100));
     }
 
     #[test]
