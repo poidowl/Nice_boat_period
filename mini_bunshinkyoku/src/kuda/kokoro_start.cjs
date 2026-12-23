@@ -67,7 +67,11 @@ async function launch() {
     } catch {} // Diagnostics are best effort.
   });
   const file = path.join(dir, "source", entry);
-  const args = active.model ? ["--sieve", path.join(dir, "model.json")] : [];
+  const mode = process.env.KOKORO_FORMAT || "fs01";
+  if (mode !== "fs01" && mode !== "dm02") throw Error();
+  if (mode === "dm02" && (active.kokoro_format !== "dm02" || active.model)) throw Error();
+  if (mode === "fs01" && active.kokoro_format === "dm02") throw Error();
+  const args = mode === "dm02" ? ["--dm02"] : active.model ? ["--sieve", path.join(dir, "model.json")] : [];
   process.argv = [process.execPath, file, ...args];
   failure = 42; // runtime load
   await import(pathToFileURL(file).href);

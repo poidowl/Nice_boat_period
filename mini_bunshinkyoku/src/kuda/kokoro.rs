@@ -11,6 +11,12 @@ use std::{
 
 const LIMIT: u64 = 12 + 360 * 24 + 3000 * 480 * 4;
 const ROUTE: &str = "Genesis / Kokoro / FS01";
+const DM02_ROUTE: &str = "Genesis / AKINA / DM02";
+
+pub(super) fn dm02_requested() -> bool {
+    std::env::var("NUKUMI_KOKORO").as_deref() == Ok("1")
+        && std::env::var("KOKORO_FORMAT").as_deref() == Ok("dm02")
+}
 
 fn request(text: &str, events: &[MoraEvent]) -> Option<String> {
     use crate::manzai::json_escape;
@@ -64,6 +70,7 @@ fn request_node(input: String, program: &str, timeout: Duration) -> Result<Vec<u
         for key in [
             "HOME",
             "PATH",
+            "KOKORO_FORMAT",
             "KOKORO_DIR",
             "KOKORO_LAWS_SHA256",
             "KOKORO_UNITS_SHA256",
@@ -286,13 +293,26 @@ pub(super) fn render(
     {
         return Err("kokoro_config".into());
     }
+    if dm02_requested() {
+        let root = PathBuf::from(std::env::var_os("HOME").ok_or("kokoro_config")?)
+            .join(".local/share/nukumi-genesis");
+        for name in ["kokoro.off", "engines/off"] {
+            if root.join(name).try_exists().map_err(|_| "kokoro_switch")? {
+                return Err("kokoro_switch".into());
+            }
+        }
+    }
     let input = request(text, events).ok_or("kokoro_request")?;
     let packet = request_node(
         input,
         include_str!("kokoro_start.cjs"),
         Duration::from_millis(1500),
     )?;
-    decode(&packet, timing, events).ok_or_else(|| "kokoro_packet".into())
+    let mut decoded = decode(&packet, timing, events).ok_or("kokoro_packet")?;
+    if dm02_requested() {
+        decoded.voice_route = DM02_ROUTE;
+    }
+    Ok(decoded)
 }
 
 #[cfg(test)]

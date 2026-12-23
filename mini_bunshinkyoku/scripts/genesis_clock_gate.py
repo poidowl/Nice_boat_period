@@ -20,6 +20,7 @@ CASES = {
     "あっ": ["あ", "っ"],
     "あっ、け": ["あ", "っ", "け"],
 }
+DM02_CASES = {**CASES, "えっ…っ": ["え", "っ", "っ"]}
 MAX_FRAMES = 3000
 KOKORO_ENTRY = "concepts/genesis/kokoro/runtime.mjs"
 
@@ -30,24 +31,31 @@ def decode(raw):
     return base64.b64decode(raw, validate=True)
 
 
-def verify(reading, result):
+def verify(reading, result, *, dm02=False):
     # Exact ordered spelling, not merely the same count.
-    wanted = CASES[reading]
+    wanted = DM02_CASES[reading]
     if result.get("moras") != wanted:
         raise ValueError("Genesis mora identity/order mismatch: " + reading)
-    score = decode(result.get("fs01"))
-    base_score = decode(result.get("before_fs01"))
+    kind = "dm02" if dm02 else "fs01"
+    score = decode(result.get(kind))
+    base_score = decode(result.get("before_" + kind))
     pcm = decode(result.get("pcm_f32"))
     base_pcm = decode(result.get("before_pcm_f32"))
     if score != base_score or pcm != base_pcm:
         raise ValueError("clock projection must not modify score or PCM: " + reading)
     if len(score) < 16:
-        raise ValueError("truncated FS01")
-    magic, rate, samples, frames = struct.unpack_from("<4sIII", score)
-    if (magic != b"FS01" or rate != 48000 or not 1 <= frames <= MAX_FRAMES
-            or samples != 480 * frames or len(score) != 16 + 132 * frames
-            or len(pcm) != 4 * samples):
-        raise ValueError("invalid FS01/PCM clock")
+        raise ValueError("truncated score")
+    if dm02:
+        magic, version, rate, hop, frames = struct.unpack_from("<4sHIHI", score)
+        if (magic != b"DM02" or version != 1 or rate != 48000 or hop != 480 or not 1 <= frames <= MAX_FRAMES
+                or len(score) != 16 + 8 * frames or len(pcm) != 1920 * frames):
+            raise ValueError("invalid DM02/PCM clock")
+    else:
+        magic, rate, samples, frames = struct.unpack_from("<4sIII", score)
+        if (magic != b"FS01" or rate != 48000 or not 1 <= frames <= MAX_FRAMES
+                or samples != 480 * frames or len(score) != 16 + 132 * frames
+                or len(pcm) != 4 * samples):
+            raise ValueError("invalid FS01/PCM clock")
     lo, hi = math.inf, -math.inf
     for (value,) in struct.iter_unpack("<f", pcm):
         if not math.isfinite(value) or not -100 < value < 100:
@@ -72,7 +80,7 @@ def verify(reading, result):
 
 def verify_packet(reading, proof, packet):
     """Check actual CLI output against the station's text and the verified probe."""
-    wanted = CASES[reading]
+    wanted = DM02_CASES[reading]
     pcm = decode(proof["pcm_f32"])
     size = 12 + 24 * len(wanted)
     header = struct.pack("<4sII", b"KKR1", len(wanted), len(pcm) // (4 * 480))
@@ -81,7 +89,7 @@ def verify_packet(reading, proof, packet):
     cursor, previous = 0, 0
     frames = len(pcm) // (4 * 480)
     for i, name in enumerate(wanted):
-        pause = reading.startswith("、", cursor)
+        pause = reading[cursor:cursor+1] in {"、", "…"}
         cursor += int(pause)
         start = len(reading[:cursor].encode())
         cursor += len(name)
@@ -97,19 +105,20 @@ def verify_packet(reading, proof, packet):
         previous = end
 
 
-def verify_probe(run, folder, path, *, kokoro=False):
+def verify_probe(run, folder, path, *, kokoro=False, dm02=False):
     kana = str.maketrans({i: i + 96 for i in range(ord("ぁ"), ord("ゖ") + 1)})
-    for reading, wanted in CASES.items():
+    for reading, wanted in (DM02_CASES if dm02 else CASES).items():
         # Only the reading goes to the probe. The CLI gets the actual station input.
         request = json.dumps({"reading": reading}, ensure_ascii=False).encode()
-        raw = run("node", "source/" + path, cwd=folder, data=request, timeout=8)
+        args = ["--dm02"] if dm02 else []
+        raw = run("node", "source/" + path, *args, cwd=folder, data=request, timeout=8)
         if len(raw) > 4 * MAX_FRAMES * 480 * 4:
             raise ValueError("oversized clock probe output")
         proof = json.loads(raw)
-        verify(reading, proof)
+        verify(reading, proof, dm02=dm02)
         if kokoro:
             moras = [m.translate(kana) for m in wanted]
             data = json.dumps({"text": reading, "moras": moras}, ensure_ascii=False).encode()
-            args = ["--sieve", "model.json"] if (folder/"model.json").is_file() else []
+            args = ["--dm02"] if dm02 else ["--sieve", "model.json"] if (folder/"model.json").is_file() else []
             packet = run("node", "source/" + KOKORO_ENTRY, *args, cwd=folder, data=data, timeout=8)
             verify_packet(reading, proof, packet)
