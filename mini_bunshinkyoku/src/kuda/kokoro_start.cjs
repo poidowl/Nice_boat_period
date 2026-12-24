@@ -101,7 +101,7 @@ async function launch(line) {
     }
     let result;
     try { result = runtime.renderLine(JSON.parse(line), cache.voice); }
-    catch { return reply(Buffer.from([1])); }
+    catch (e) { return reply(Buffer.from([e.message === "Reading analysis unavailable" ? 2 : 1])); }
     // KKR1, identical to the one-shot CLI on the little-endian station.
     const {marks, pcm} = result;
     const header = Buffer.alloc(12 + 24 * marks.length);

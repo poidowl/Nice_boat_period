@@ -3407,8 +3407,16 @@ fn main() {
                 }
             }
 
-            if engine.queued_len() < 1 {
-                if pending.is_empty() {
+            let queued = engine.queued_len();
+            let ahead = if queued == 1 && pending.is_empty() && !spot_due
+                && !mini_bunshinkyoku::m1_meter::night_english_mode_active(&cfg.work_dir)
+                && std::env::var("NUKUMI_KOKORO").as_deref() == Ok("1")
+                && std::env::var("KOKORO_FORMAT").as_deref() != Ok("dm02")
+            {
+                manzai_gate.take_mc_ahead(Instant::now())
+            } else { None };
+            if queued == 0 || ahead.is_some() {
+                if ahead.is_none() && pending.is_empty() {
                     if let Ok(c_batch) = comment_rep_rx.try_recv() {
                         for (idx, (s, r)) in c_batch.lines.into_iter().enumerate() {
                             let mut m = c_batch.meta.clone();
@@ -3427,8 +3435,7 @@ fn main() {
                 // Manzai spool first (inert when empty). While lines keep coming the shelf
                 // waits; 30 s without a new line and the shelf takes over again.
                 if pending.is_empty() {
-                    if let Some(ml) = manzai_gate
-                        .take_next(Instant::now())
+                    if let Some(ml) = ahead.or_else(|| manzai_gate.take_next(Instant::now()))
                         .and_then(|ml| {
                             // Backstop for the orchestrator's own pronoun guard.
                             let disp = ml.text.split_once('｜').map(|(d, _)| d).unwrap_or(&ml.text);
@@ -3725,7 +3732,7 @@ fn main() {
                             } else {
                                 None
                             };
-                            let synth_result = synth_utterance(
+                            let synth_result = engine.with_mc_headroom(src_tag == "manzai_mc", || synth_utterance(
                                 air_id,
                                 &cfg.scripts_dir,
                                 &cfg.work_dir,
@@ -3756,7 +3763,7 @@ fn main() {
                                 astra_spot::enabled(src_tag, meta.line_no, state),
                                 meta.manzai_seq > 0,
                                 pre_rendered_wav,
-                            );
+                            ));
                             if meta.manzai_seq > 0 {
                                 manzai_gate.timing(meta.manzai_seq, "synth_end");
                             }
