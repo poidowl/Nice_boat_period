@@ -37,7 +37,7 @@ function checkRelease(dir, active) {
 
 // Reserved launcher exit codes. Never copy an exception into the station log.
 let failure = 40; // active pointer or staged release
-async function launch() {
+async function launch(line) {
   const { active } = JSON.parse(fs.readFileSync(path.join(root, "Genesis.json"), "utf8"));
   const pin = (s) => typeof s === "string" && /^[0-9a-f]{64}$/.test(s);
   if (!active || active.manifest !== true || !pin(active.id) ||
@@ -60,6 +60,7 @@ async function launch() {
         (process.env.KOKORO_FORMAT || "fs01") !== "fs01" || active.model) throw Error();
     for (const k of ["KOKORO_DIR", "KOKORO_LAWS_SHA256", "KOKORO_UNITS_SHA256"]) process.env[k] = data[k];
   }
+  if (line !== undefined && marker !== "FS01-AIERU") return reply(Buffer.alloc(0));
   const { KOKORO_LAWS_SHA256: laws, KOKORO_UNITS_SHA256: units } = process.env;
   if (!pin(laws) || !pin(units) ||
       active.kokoro !== sha().update(laws + ":" + units).digest("hex")) {
@@ -71,7 +72,7 @@ async function launch() {
   checkRelease(dir, active);
   // The CLI checks both private files' bytes as it reads them. No paths,
   // voice fingerprints, text or audio in the diagnostic. No playback claim.
-  process.once("exit", (code) => {
+  const report = (code) => {
     if (code !== 0 || !process.stdout.bytesWritten) return;
     const file = path.join(root, ".kokoro-" + process.pid);
     try {
@@ -82,8 +83,39 @@ async function launch() {
       fs.writeFileSync(file, JSON.stringify(info), { mode: 0o600, flag: "wx" });
       fs.renameSync(file, path.join(root, "last-kokoro.json"));
     } catch {} // Diagnostics are best effort.
-  });
+  };
   const file = path.join(dir, "source", entry);
+  if (line !== undefined) {
+    // Revalidate the active release and private bytes for every line.
+    // Reuse only the parsed, hash-bound pair and the module's JIT state.
+    const runtime = await import(pathToFileURL(file).href);
+    if (!runtime.loadPrivate || !runtime.renderLine) return reply(Buffer.alloc(0));
+    const key = active.id + ":" + active.kokoro;
+    if (cache?.key !== key) {
+      cache = {key, voice: runtime.loadPrivate(process.env)};
+    } else {
+      for (const [name, pin] of [["voice.laws.json", laws], ["units.json", units]]) {
+        const data = fs.readFileSync(path.join(process.env.KOKORO_DIR, name));
+        if (sha().update(data).digest("hex") !== pin) throw Error();
+      }
+    }
+    let result;
+    try { result = runtime.renderLine(JSON.parse(line), cache.voice); }
+    catch { return reply(Buffer.from([1])); }
+    // KKR1, identical to the one-shot CLI on the little-endian station.
+    const {marks, pcm} = result;
+    const header = Buffer.alloc(12 + 24 * marks.length);
+    header.write("KKR1");
+    header.writeUInt32LE(marks.length, 4);
+    header.writeUInt32LE(pcm.length / 480, 8);
+    let pos = 12;
+    for (const {from,to,start,cEnd,centre,end} of marks)
+      for (const n of [from,to,start,cEnd,centre,end]) pos = header.writeUInt32LE(n, pos);
+    reply(Buffer.concat([header, Buffer.from(pcm.buffer, pcm.byteOffset, pcm.byteLength)]));
+    report(0);
+    return;
+  }
+  process.once("exit", report);
   const mode = process.env.KOKORO_FORMAT || "fs01";
   if (mode !== "fs01" && mode !== "dm02") throw Error();
   if (mode === "dm02" && (active.kokoro_format !== "dm02" || active.model)) throw Error();
@@ -94,4 +126,18 @@ async function launch() {
   if (marker) fs.writeSync(2, marker);
   await import(pathToFileURL(file).href);
 }
-launch().catch(() => { process.exitCode = failure; });
+let cache;
+function reply(bytes) {
+  const size = Buffer.alloc(4);
+  size.writeUInt32LE(bytes.length);
+  process.stdout.write(size);
+  process.stdout.write(bytes);
+}
+async function serve() {
+  for await (const line of require("node:readline").createInterface({input:process.stdin})) {
+    await launch(line);
+    if (process.exitCode) process.exit(process.exitCode);
+  }
+}
+if (typeof warm !== "undefined" && warm) serve().catch(() => process.exit(failure));
+else launch().catch(() => { process.exitCode = failure; });

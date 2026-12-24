@@ -55,14 +55,8 @@ const HANAMARU: &str = "Genesis / Kokoro / FS01 / Hanamaru";
 const AIERU: &str = "Genesis / Kokoro / FS01 / Aieru";
 const TSUMUGI: &str = "Genesis / Kokoro / FS01 / Tsumugi";
 
-fn request_node(
-    input: String, program: &str, timeout: Duration,
-) -> Result<(Vec<u8>, &'static str), &'static str> {
-    if input.len() > 16384 {
-        return Err("kokoro_request");
-    }
-    let start = Instant::now();
-    let mut child = [
+fn spawn_node(program: &str) -> Result<std::process::Child, &'static str> {
+    [
         "node",
         "/opt/homebrew/bin/node",
         "/usr/local/bin/node",
@@ -92,7 +86,71 @@ fn request_node(
             .spawn()
             .ok()
     })
-    .ok_or("kokoro_node")?;
+    .ok_or("kokoro_node")
+}
+
+// Keep one warm FS01 runtime on the sender thread. Each response is
+// length-prefixed, and a timeout discards the entire pipe, never the next line.
+thread_local! {
+    static WARM: std::cell::RefCell<Option<std::process::Child>> = const { std::cell::RefCell::new(None) };
+}
+
+fn fs01(input: String) -> Result<(Vec<u8>, &'static str), &'static str> {
+    let start = Instant::now();
+    let timeout = Duration::from_millis(1500);
+    if input.len() > 16384 || input.contains('\n') { return Err("kokoro_request"); }
+    WARM.with(|slot| {
+        let mut child = match slot.take() {
+            Some(c) => c,
+            None => spawn_node(concat!("const warm = true;\n", include_str!("kokoro_start.cjs")))?,
+        };
+        let mut tx = child.stdin.take().unwrap();
+        let mut rx = child.stdout.take().unwrap();
+        let (send, recv) = std::sync::mpsc::channel();
+        let work = input.clone();
+        let job = thread::Builder::new().spawn(move || {
+            let result = (|| -> std::io::Result<_> {
+                tx.write_all(work.as_bytes())?;
+                tx.write_all(b"\n")?;
+                let mut header = [0; 4];
+                rx.read_exact(&mut header)?;
+                let n = u32::from_le_bytes(header);
+                if n as u64 > LIMIT { return Err(std::io::ErrorKind::InvalidData.into()); }
+                let mut bytes = vec![0; n as usize];
+                rx.read_exact(&mut bytes)?;
+                Ok((tx, rx, bytes))
+            })();
+            let _ = send.send(result);
+        });
+        let response = if job.is_ok() {
+            recv.recv_timeout(timeout.saturating_sub(start.elapsed())).map_err(|_| "kokoro_timeout")
+        } else { Err("kokoro_io") };
+        let err = match response {
+            Ok(Ok((tx, rx, bytes))) if !bytes.is_empty() => {
+                child.stdin = Some(tx);
+                child.stdout = Some(rx);
+                slot.replace(Some(child));
+                return if bytes == [1] { Err("kokoro_render") } else { Ok((bytes, AIERU)) };
+            }
+            Ok(Ok(_)) => None, // another profile: use its original CLI
+            Ok(Err(_)) => Some("kokoro_io"),
+            Err(e) => Some(e),
+        };
+        let _ = child.kill();
+        let _ = child.wait();
+        if let Some(e) = err { return Err(e); }
+        request_node(input, include_str!("kokoro_start.cjs"), timeout.saturating_sub(start.elapsed()))
+    })
+}
+
+fn request_node(
+    input: String, program: &str, timeout: Duration,
+) -> Result<(Vec<u8>, &'static str), &'static str> {
+    if input.len() > 16384 {
+        return Err("kokoro_request");
+    }
+    let start = Instant::now();
+    let mut child = spawn_node(program)?;
     let body = (|| {
         let io = "kokoro_io";
         let mut pipe = child.stdout.take().ok_or(io)?.take(LIMIT + 1);
@@ -321,15 +379,12 @@ pub(super) fn render(
         }
     }
     let input = request(text, events).ok_or("kokoro_request")?;
-    // DM02 loads and validates its private rule table on each utterance.
-    // Budget for longer live narration rather than rejecting an otherwise
-    // valid render at the legacy FS01 deadline. No alternate voice.
-    let timeout = if dm02_requested() {
-        Duration::from_millis((2500 + events.len() as u64 * 100).min(20000))
+    let (packet, route) = if dm02_requested() {
+        let timeout = Duration::from_millis((2500 + events.len() as u64 * 100).min(20000));
+        request_node(input, include_str!("kokoro_start.cjs"), timeout)?
     } else {
-        Duration::from_millis(1500)
+        fs01(input)?
     };
-    let (packet, route) = request_node(input, include_str!("kokoro_start.cjs"), timeout)?;
     let mut decoded = decode(&packet, timing, events).ok_or("kokoro_packet")?;
     if dm02_requested() {
         decoded.voice_route = DM02_ROUTE;
@@ -407,6 +462,20 @@ mod tests {
         packet.push(0);
         assert!(read(&packet).is_none());
         assert_eq!(events[1].a, 0.);
+    }
+
+    #[test]
+    #[ignore = "requires the locally approved Aieru pair"]
+    fn warm_aieru_matches_cli() {
+        let input = r#"{"text":"こんにちは","moras":["コ","ン","ニ","チ","ハ"]}"#;
+        let expected = request_node(input.into(), include_str!("kokoro_start.cjs"), Duration::from_secs(5)).unwrap();
+        assert_eq!(expected.1, AIERU);
+        for _ in 0..3 {
+            let start = Instant::now();
+            let got = fs01(input.into()).unwrap();
+            eprintln!("FS01 {:?}", start.elapsed());
+            assert!(got == expected);
+        }
     }
 
     #[test]
