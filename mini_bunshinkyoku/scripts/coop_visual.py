@@ -170,7 +170,7 @@ def visual_hint(work, piece: dict) -> str:
     if _read_pulse_spam(work):
         hints.append(
             "PULSE RHYTHM FIX: `STAGE.pulse(...)` is firing almost every frame (<400ms), washing out the shockwave! "
-            "Edge-trigger `STAGE.pulse(x, y, power)` ONCE per 4-6 second climax impact (e.g. `const popIdx = Math.floor(t / 4.5); if (cyc > 0.68 && popIdx !== lastPop) { lastPop = popIdx; STAGE.pulse(...); }`)."
+            "Use an edge trigger instead of firing on every frame."
         )
     if code.strip() and not modular:
         info = analyze_runnable(code)

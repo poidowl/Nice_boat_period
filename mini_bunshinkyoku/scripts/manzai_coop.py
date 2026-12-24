@@ -380,6 +380,9 @@ def _apply_special_if_needed(work, st: dict) -> bool:
             and bool(piece.get("layers_mode") == "auto") == want_auto_layers
             and bool(piece.get("split")) == want_split
             and bool(piece.get("endless")) == want_endless):
+        if not (want_arena or want_split or want_auto_layers) and piece.get("goal") != entry["goal"].strip():
+            piece["goal"] = entry["goal"].strip()
+            save_state(work, st)
         if not piece.get("special_fixed_title"):
             piece["special_fixed_title"] = True
             save_state(work, st)
@@ -1034,7 +1037,7 @@ def live_studio_sync_en(work, *, quark_insight: str = "") -> str:
         if ps_info.get("spam"):
             lines.append(
                 f"- Visual Climax Rhythm: RAPID-FIRE PULSE SPASM detected at {z_en} "
-                "(roast the twitchy rhythm and space pulses out to one bold 4-6s climax impact!)"
+                "(roast the twitchy rhythm!)"
             )
         elif ps_info.get("live_fresh"):
             cnt = int(ps_info.get("pulse_count") or 0)
@@ -1447,8 +1450,7 @@ TONE = ("The host's tone rule: you REALLY cooperate on the work like an insepara
 
 BASE = ("You are {me}, a computer comedian on a live manzai stream called ライブコンビ漫才コーディング. "
         "Your partner is {partner}. On screen, you two "
-        "build ONE live visual piece or autonomous mini-simulation together on a 390x338 canvas "
-        "(GLSL neon shader, 2D luminous particle flow, autonomous arcade/ecosystem physics, 2D+GLSL hybrid, or 3D scene). "
+        "build ONE live visual piece or autonomous mini-simulation together on a 390x338 canvas. "
         "Mac writes the code toward the goal, and also fixes rejected lines. PC does not write code: PC looks at the new lines "
         "that just went on screen and any rejected parts, and talks. Mac's spoken lines reply to what PC said. "
         "The piece is shown live in the centre of the stream. "
@@ -1476,24 +1478,10 @@ CONTRACT = ("THE CODE CONTRACT. The code is the BODY of a JavaScript function th
             "page escape (window, globalThis, self, location, navigator, constructor, __proto__, prototype, call, apply, bind, toString, Object, Reflect, Proxy, WebGLRenderer, domElement), "
             "syntax (backticks, backslash, this, class, try, do, with, delete, async, await, ..., ?., regex, 'in', instanceof). "
             f"At most {cc.MAX_BYTES} bytes and {cc.MAX_LINES} lines.\n"
-            "- NO CONSTANT CENTER GLOW: NEVER place a permanent glowing orb, radial spotlight, or unclosed STAGE.glow(true) blob in the middle of the screen (STAGE.W/2, STAGE.H/2) — it washes out the scene! Keep STAGE.glow(false) by default (only wrap tiny short-lived sparks and immediately call STAGE.glow(false)) and gate any shader flash by transient uPulse.\n"
-            "- 3-SECOND COLD-VIEWER HOOK (NO TINY-DOT SCREENSAVERS!): First-time viewers leave in 2 seconds if they see tiny scattered dots floating in empty black space! Anchor the 390x338 frame with (1) a grounded stage/horizon + multi-plane backdrop, (2) an oversized, instantly recognizable HERO focal subject filling 35-60% of the canvas (~130-220px), and (3) a 4-6 second cause-and-effect climax loop (charge -> launch/impact/eruption -> comic recoil).\n"
             "Skeleton:\n"
             "const st = STAGE.canvas2d(), ctx = st.ctx;\n"
-            "let lastPop = -1;\n"
             "return function update(t, dt) {\n"
-            "  const cyc = (t % 4) / 4, hop = cyc > 0.65 ? Math.sin(((cyc - 0.65) / 0.35) * Math.PI) : 0;\n"
-            "  const sq = hop > 0 ? 1 - hop * 0.18 : 1 + cyc * 0.22, cx = 195 + Math.sin(t * 2.1) * 34, by = 248 - hop * 108;\n"
-            "  const popIdx = Math.floor(t / 4);\n"
-            "  if (cyc > 0.65 && popIdx !== lastPop) { lastPop = popIdx; STAGE.pulse(cx, 248, 1.1); }\n"
-            "  STAGE.clear(0x12192c);\n"
-            "  ctx.fillStyle = STAGE.hex(0x22304d); ctx.fillRect(0, 248, 390, 90);\n"
-            "  ctx.fillStyle = STAGE.rgba(0x070a12, 0.45); ctx.beginPath(); ctx.ellipse(cx, 254, 68 * sq, 14, 0, 0, Math.PI * 2); ctx.fill();\n"
-            "  ctx.fillStyle = STAGE.hex(0xff6e40); ctx.beginPath(); ctx.ellipse(cx, by - 58 / sq, 66 * sq, 58 / sq, 0, 0, Math.PI * 2); ctx.fill();\n"
-            "  ctx.fillStyle = STAGE.hex(0xffe082); ctx.beginPath(); ctx.ellipse(cx, by - 46 / sq, 42 * sq, 34 / sq, 0, 0, Math.PI * 2); ctx.fill();\n"
-            "  ctx.fillStyle = STAGE.hex(0xfffaf0); ctx.beginPath(); ctx.arc(cx - 22, by - 72 / sq, 13, 0, Math.PI * 2); ctx.arc(cx + 22, by - 72 / sq, 13, 0, Math.PI * 2); ctx.fill();\n"
-            "  ctx.fillStyle = STAGE.hex(0x12192c); ctx.beginPath(); ctx.arc(cx - 20 + hop * 3, by - 72 / sq, 6, 0, Math.PI * 2); ctx.arc(cx + 24 + hop * 3, by - 72 / sq, 6, 0, Math.PI * 2); ctx.fill();\n"
-            "  ctx.strokeStyle = STAGE.hex(0x40f5b8); ctx.lineWidth = 4; ctx.beginPath(); ctx.arc(cx, 248, 28 + hop * 95, Math.PI, 0); ctx.stroke();\n"
+            "  // Draw here.\n"
             "};")
 
 
@@ -1582,13 +1570,10 @@ def turn_system(me: str) -> str:
 def pc_system(me: str = "PC", partner: str = "Mac") -> str:
     return (BASE.format(me=me, partner=partner) + "\nThe GOAL, DONE WHEN, and the minimum CODE LINES are fixed. YOU DO NOT WRITE CODE. "
             "You cannot see the picture: read the code and imagine what it draws (shapes, sizes, positions, colours, "
-            "movement) and whether a first-time viewer tuning in for 3 seconds would stay or bounce!\n"
+            "movement).\n"
             "1. Compare the scene the CODE draws with the GOAL, DONE WHEN, and the line count (CODE LINES now vs the minimum).\n"
             f"2. JAB: one short tease about the sloppy bit in {partner}'s last edit (the code or the scene only).\n"
-            "3. MISSING: list up to 3 things still missing or wrong in the scene, most important first: "
-            "(a) if there is a constant center glow, radial spotlight, or permanent STAGE.glow(true), demand removing that center glare; "
-            "(b) if the canvas is mostly empty dark space or tiny scattered dots (<15px) without an oversized recognizable hero subject (35-60% of frame) and grounded stage, demand building the big hero silhouette & backdrop first; "
-            "(c) if shapes only wobble passively with no periodic 4-6s climax event (launch, collision, eruption, comic mishap), demand adding that spectacle loop! "
+            "3. MISSING: list up to 3 things still missing or wrong in the scene, most important first. "
             "If nothing at all is missing, write NONE.\n"
             f"4. PICK: the number of the one thing {partner} should do next. Leave PICK out if MISSING is NONE.\n"
             "Be honest: write NONE only when the scene really meets the whole DONE WHEN and the code already has "
@@ -1622,11 +1607,8 @@ def mac_system(me: str = "Mac", partner: str = "PC") -> str:
             "DELETE CAP: When editing existing code, you may delete or replace AT MOST HALF as many lines as you add in that turn "
             "(removed <= floor(added / 2)). Build on top of the existing scene rather than erasing it. Nothing after the code.\n"
             "CRITICAL FOR LIVE VISUALS: Grow the scene progressively across cycles (16 -> 32 -> 64 -> 128 lines per turn). "
-            "ARTISTIC DIRECTION (3-SECOND SCROLL-STOPPER): We already know your coding chops — now hook cold viewers in 3 seconds! "
-            "Fill 35-60% of the 390x338 canvas with an unmistakable multi-part HERO silhouette on a grounded stage (foreground/midground/horizon), "
-            "and drive a 4-6 second periodic action/climax loop (charge, launch, collision, eruption, or slapstick recoil) — NEVER tiny scattered screensaver dots in an empty black void. "
             "On turn 1 (empty CODE), write a COMPLETE, RUNNABLE rough sketch within the turn's line budget "
-            "(oversized hero silhouette, grounded stage colours, periodic motion beat, and `return function update(t, dt) { ... };`) so viewers immediately see what you are building from turn 1. "
+            "ending with `return function update(t, dt) { ... };`.\n"
             "On every later turn, keep the scene runnable and NEVER place code after the final `return function update(t, dt)`.\n"
             "Be honest: agree YES only when the scene really meets the whole DONE WHEN and the code has at least the "
             "minimum line count.\n"
@@ -1911,8 +1893,7 @@ def mac_user(piece: dict, pc: dict, note: str = "", memory_note: str = "",
              f"{cyc_hdr} THIS TURN BUDGET: AT MOST {budget} lines "
              "(progressive growth: 16 -> 32 -> 64 -> 128).\n"
              f"CODE now: (empty). Start with CODE: and write a COMPLETE, RUNNABLE rough sketch in AT MOST {budget} lines "
-             "(grounded horizon/stage, an oversized 35-60% HERO silhouette, a 4-6s periodic motion beat, and `return function update(t, dt) { ... };` at the end — NEVER tiny scattered dots!) "
-             "so cold viewers immediately recognize the hero on turn 1 and watch it evolve each cycle.\n")
+             "ending with `return function update(t, dt) { ... };`.\n")
     if has_fb:
         s += _FB_MAC_NOTE + "\n"
     if note:
@@ -3122,7 +3103,7 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                         elif endless:
                             hint = _ENDLESS_POLISH_HINTS[(n - 1) % len(_ENDLESS_POLISH_HINTS)]
                         else:
-                            hint = "layer more luminous motion and polish"
+                            hint = "work toward the goal"
                         pc_res = {"jab": "", "missing": [hint], "none": False,
                                   "pick": 1, "pick_text": hint, "add": [], "fumble": False}
                 else:
@@ -3136,7 +3117,7 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                             rev_sys = pc_system(rev_name, coder_name)
                             rev_usr = pc_user(
                                 piece, note,
-                                diversity_note="" if (arena_mode or split_mode) else _visual_diversity_note(work, st.get("n") or 0),
+                                diversity_note=_visual_diversity_note(work, st.get("n") or 0) if auto_layers_mode else "",
                             )
                         ask(reviewer, rev_sys, rev_usr, PC_TOKENS, route_pc,
                             ask_timeout=min(timeout, PC_TIMEOUT), task_key="review")
@@ -3202,7 +3183,7 @@ def play_coop(work, subj, brains: dict, events=None, should_stop=lambda: False, 
                         # On auto_layer_design (turn 1 subject invention), do NOT inject past ideas from
                         # coop_memory — they echo-chamber the model back into the exact same subject (e.g. wheat field).
                         mem_note = "" if auto_layer_design else cm.prompt_block(work)
-                        if not arena_mode and not split_mode:
+                        if auto_layers_mode:
                             div_note = _visual_diversity_note(work, st.get("n") or 0)
                             if div_note:
                                 mem_note = (div_note + "\n\n" + mem_note).strip() if mem_note else div_note
