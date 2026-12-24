@@ -25,6 +25,29 @@ use crate::stage::{
 
 pub const SAMPLES_PER_FRAME: usize = (SAMPLE_RATE / FPS) as usize; // 800 samples @ 24 kHz / 30 fps
 const FFMPEG_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+thread_local! {
+    static MC_UNTIL: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
+
+pub(crate) fn mc_budget() -> Duration {
+    let left = MC_UNTIL.with(|t| t.get()).map(|t| t.saturating_duration_since(Instant::now()))
+        .unwrap_or_default();
+    left.clamp(Duration::from_millis(1500), Duration::from_secs(3))
+}
+
+#[cfg(test)]
+#[test]
+fn mc_budget_only_uses_remaining_playback() {
+    assert_eq!(mc_budget(), Duration::from_millis(1500));
+    MC_UNTIL.with(|t| {
+        t.set(Some(Instant::now() + Duration::from_secs(6)));
+        assert_eq!(mc_budget(), Duration::from_secs(3));
+        t.set(Some(Instant::now()));
+        assert_eq!(mc_budget(), Duration::from_millis(1500));
+        t.set(None);
+    });
+}
+
 static NEXT_FIFO_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Finds the `ffmpeg` the broadcast uses. `MINI_FFMPEG` wins, then `PATH`, then the Hermes tools
@@ -1060,6 +1083,23 @@ impl AirEngine {
 
     pub fn last_motion_pct(&self) -> f32 {
         self.shared.lock().map(|s| s.last_motion_pct).unwrap_or(0.0)
+    }
+
+    // Use only playback already committed to the audio thread. Reserve time
+    // for overlap, captions and the existing opening bridge. Never hold its lock during synthesis.
+    pub fn with_mc_headroom<T>(&self, mc: bool, render: impl FnOnce() -> T) -> T {
+        if !mc { return render(); }
+        let until = {
+            let st = self.shared.lock().unwrap();
+            let playing = st.current.as_ref().map_or(0, |c| c.voiced_end.saturating_sub(c.sample_cursor));
+            let queued = st.queue.front().map_or(0, |u| u.samples.len());
+            let ms = (playing + queued) as u64 * 1000 / SAMPLE_RATE as u64;
+            Instant::now() + Duration::from_millis(ms.saturating_sub(2000))
+        };
+        let old = MC_UNTIL.with(|t| t.replace(Some(until)));
+        let result = render();
+        MC_UNTIL.with(|t| t.set(old));
+        result
     }
 
     pub fn queued_len(&self) -> usize {

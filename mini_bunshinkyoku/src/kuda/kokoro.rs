@@ -97,7 +97,7 @@ thread_local! {
 
 fn fs01(input: String) -> Result<(Vec<u8>, &'static str), &'static str> {
     let start = Instant::now();
-    let timeout = Duration::from_millis(1500);
+    let timeout = crate::air::mc_budget();
     if input.len() > 16384 || input.contains('\n') { return Err("kokoro_request"); }
     WARM.with(|slot| {
         let mut child = match slot.take() {
@@ -108,17 +108,26 @@ fn fs01(input: String) -> Result<(Vec<u8>, &'static str), &'static str> {
         let mut rx = child.stdout.take().unwrap();
         let (send, recv) = std::sync::mpsc::channel();
         let work = input.clone();
+        let deadline = start + timeout;
         let job = thread::Builder::new().spawn(move || {
             let result = (|| -> std::io::Result<_> {
-                tx.write_all(work.as_bytes())?;
-                tx.write_all(b"\n")?;
-                let mut header = [0; 4];
-                rx.read_exact(&mut header)?;
-                let n = u32::from_le_bytes(header);
-                if n as u64 > LIMIT { return Err(std::io::ErrorKind::InvalidData.into()); }
-                let mut bytes = vec![0; n as usize];
-                rx.read_exact(&mut bytes)?;
-                Ok((tx, rx, bytes))
+                for attempt in 0..2 {
+                    tx.write_all(work.as_bytes())?;
+                    tx.write_all(b"\n")?;
+                    let mut header = [0; 4];
+                    rx.read_exact(&mut header)?;
+                    let n = u32::from_le_bytes(header);
+                    if n as u64 > LIMIT { return Err(std::io::ErrorKind::InvalidData.into()); }
+                    let mut bytes = vec![0; n as usize];
+                    rx.read_exact(&mut bytes)?;
+                    // Retry only a transient local reader failure while covered by prior audio.
+                    if bytes == [2] && attempt == 0 && timeout > Duration::from_millis(1500)
+                        && deadline.saturating_duration_since(Instant::now()) > Duration::from_millis(800) {
+                        continue;
+                    }
+                    return Ok((tx, rx, bytes));
+                }
+                unreachable!()
             })();
             let _ = send.send(result);
         });
@@ -130,7 +139,11 @@ fn fs01(input: String) -> Result<(Vec<u8>, &'static str), &'static str> {
                 child.stdin = Some(tx);
                 child.stdout = Some(rx);
                 slot.replace(Some(child));
-                return if bytes == [1] { Err("kokoro_render") } else { Ok((bytes, AIERU)) };
+                return match bytes.as_slice() {
+                    [1] => Err("kokoro_render"),
+                    [2] => Err("kokoro_reading_unavailable"),
+                    _ => Ok((bytes, AIERU)),
+                };
             }
             Ok(Ok(_)) => None, // another profile: use its original CLI
             Ok(Err(_)) => Some("kokoro_io"),
