@@ -600,6 +600,12 @@ def check(src: str) -> Checked:
                                  detail=f"extra {text}")
                 op, start, need, start_line, start_k = stack.pop()
                 if op == "[":
+                    # 値を置く位置の配列はキー式ではない。内側の参照は既に検査済み。
+                    before = toks[start_k - 1][1] if start_k else ""
+                    if not need and (not start_k or before in ("=", "(", "[", ":", "?")
+                                     or (before == "," and stack and stack[-1][0] in ("(", "["))
+                                     or (before == "return" and (start_k < 2 or toks[start_k - 2][1] != "."))):
+                        continue
                     inner = toks[start_k + 1:k]
                     strs = [t for t in inner if t[0] == "str"]
                     if strs:
