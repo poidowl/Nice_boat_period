@@ -3712,6 +3712,17 @@ fn main() {
                             if meta.manzai_seq > 0 {
                                 manzai_gate.timing(meta.manzai_seq, "synth_start");
                             }
+                            // Only a scheduled, cleared line can request the existing bridge.
+                            // Positive entry gaps (including inferred comic pauses) stay silent.
+                            let _bridge = if meta.manzai_seq > 0 && !night_sleep_now
+                                && !mini_bunshinkyoku::m1_meter::night_english_mode_active(&cfg.work_dir)
+                                && mini_bunshinkyoku::house_band::house_band_enabled(&cfg.work_dir)
+                                && !cfg.work_dir.join("mc_ears.off").exists()
+                                && mini_bunshinkyoku::manzai::infer_manzai_entry_gap_ms(
+                                    &speaker, &raw_line, meta.manzai_gap_ms) <= 0
+                            {
+                                engine.preparing_line(meta.manzai_seq)
+                            } else { None };
                             let mut wav_fallback_reason: Option<String> = None;
                             let pre_rendered_wav = if let Some(ref wav_spec) = meta.manzai_wav {
                                 if state != AirState::Live {

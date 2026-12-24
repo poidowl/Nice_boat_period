@@ -495,7 +495,42 @@ struct ActiveClip {
     pad_left: u32,
 }
 
+// A producer-scoped wait. No queued utterance, clock or ack is created.
+#[derive(Default)]
+struct Preparation {
+    empty_frames: usize,
+    samples: usize,
+}
+
+impl Preparation {
+    fn advance(&mut self, empty: bool, daytime: bool) -> Option<usize> {
+        if !empty || !daytime {
+            self.empty_frames = 0;
+            return None;
+        }
+        self.empty_frames += 1;
+        // Leave normal inter-line breathing room alone (200 ms).
+        if self.empty_frames <= FPS as usize / 5 { return None; }
+        let cursor = self.samples;
+        self.samples += SAMPLES_PER_FRAME;
+        Some(cursor)
+    }
+}
+
+pub struct Preparing<'a>(&'a AirEngine, u64);
+
+impl Drop for Preparing<'_> {
+    fn drop(&mut self) {
+        let wait = self.0.shared.lock().unwrap().preparing.take();
+        if let Some(w) = wait.filter(|w| w.samples > 0) {
+            eprintln!("[house_band] preparation seq={} mixed_frames={}", self.1, w.samples / SAMPLES_PER_FRAME);
+        }
+    }
+}
+
 struct SharedQueue {
+    bridge: &'static [i16],
+    preparing: Option<Preparation>,
     mode: AirState,
     nice_boat_reason: Option<String>,
     nice_boat_since: Option<Instant>,
@@ -707,6 +742,8 @@ impl AirEngine {
         });
 
         let shared = Arc::new(Mutex::new(SharedQueue {
+            bridge: &[],
+            preparing: None,
             mode: AirState::Live,
             nice_boat_reason: None,
             nice_boat_since: None,
@@ -824,6 +861,17 @@ impl AirEngine {
                                 bridge_cursor = 0;
                             }
                         }
+                        // Never extend a wait into the first frame of a ready line.
+                        let empty = st.current.is_none() && st.queue.is_empty() && st.overlap_tail.is_empty();
+                        let mut covering = false;
+                        if let Some(w) = st.preparing.as_mut() {
+                            if let Some(cursor) = w.advance(empty, (6..22).contains(&crate::m1_meter::jst_now().hour)) {
+                                band_frame(&mut pcm_chunk, st.bridge, cursor, false);
+                                playing = true;
+                                band = true;
+                                covering = true;
+                            }
+                        }
                         if st.current.is_none() && !waiting {
                             if let Some(next_utt) = st.queue.pop_front() {
                                 if let Some(b) = &next_utt.voice_track.ears { b.mark_air_start(); }
@@ -936,7 +984,7 @@ impl AirEngine {
                             out_tup
                         } else if band {
                             ear_hold = None;
-                            voice_now = "ASR / House Band";
+                            voice_now = if covering { "House Band" } else { "ASR / House Band" };
                             (
                                 AirState::Live,
                                 crate::house_band::HOUSE_BAND_SPEAKER.to_string(),
@@ -1069,9 +1117,20 @@ impl AirEngine {
         })
     }
 
+    // Reuse only the previously prepared MC bridge. Never synthesize from the mixer.
+    pub fn preparing_line(&self, seq: u64) -> Option<Preparing<'_>> {
+        let mut st = self.shared.lock().unwrap();
+        if st.mode == AirState::NiceBoat || st.bridge.is_empty() { return None; }
+        st.preparing = Some(Preparation::default());
+        Some(Preparing(self, seq))
+    }
+
     pub fn enqueue(&self, utt: Utterance) {
         let mut st = self.shared.lock().unwrap();
         if st.mode != AirState::NiceBoat {
+            if let Some(board) = &utt.voice_track.ears {
+                st.bridge = board.bridge;
+            }
             st.queue.push_back(utt);
         }
     }
@@ -1643,6 +1702,20 @@ fn band_frame(dst: &mut [i16], riff: &[i16], cursor: usize, release: bool) {
         let v = riff[(cursor + i) % riff.len()];
         *sample = if release { (v as i32 * (n - 1 - i as i32) / n) as i16 } else { v };
     }
+}
+
+#[test]
+fn preparation_only_covers_an_empty_daytime_queue() {
+    let mut w = Preparation::default();
+    for _ in 0..FPS {
+        assert_eq!(w.advance(true, false), None);
+        assert_eq!(w.advance(false, true), None);
+    }
+    for _ in 0..FPS / 5 { assert_eq!(w.advance(true, true), None); }
+    assert_eq!(w.advance(true, true), Some(0));
+    assert_eq!(w.advance(true, true), Some(SAMPLES_PER_FRAME));
+    assert_eq!(w.advance(false, true), None);
+    assert_eq!(w.advance(true, false), None);
 }
 
 #[test]
