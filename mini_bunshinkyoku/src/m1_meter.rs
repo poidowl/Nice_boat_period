@@ -764,7 +764,7 @@ pub fn paint_build_stamp(buf: &mut [u8], text: &str) -> Option<(i32, i32, i32, i
 
 const AIERU_LABEL: &str = "機械学習素材提供　VOICEVOX:あいえるたん";
 
-fn aieru_active() -> Option<bool> {
+pub fn aieru_active() -> Option<bool> {
     use crate::manzai::json_str;
     let home = PathBuf::from(std::env::var_os("HOME")?).join(".local/share/nukumi-genesis");
     let pointer = std::fs::read_to_string(home.join("engines/Genesis.json")).ok()?;
