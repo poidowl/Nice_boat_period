@@ -672,7 +672,6 @@ pub struct ManzaiGate {
     voice_on: bool,
     last_switch_check: Option<Instant>,
     last_poll: Option<Instant>,
-    last_ahead: Option<Instant>,
     last_line: Option<Instant>,
 }
 
@@ -698,7 +697,6 @@ impl ManzaiGate {
             band_on: true,
             last_switch_check: None,
             last_poll: None,
-            last_ahead: None,
             last_line: None,
         }
     }
@@ -761,33 +759,17 @@ impl ManzaiGate {
 
     /// Next line to air, or `None`. Rate-limited directory scan; inert when the spool is absent.
     pub fn take_next(&mut self, now: Instant) -> Option<ManzaiLine> {
-        self.take_head(now, false)
-    }
-
-    // Only claim an MC at the FIFO head. Never skip over another role.
-    pub fn take_mc_ahead(&mut self, now: Instant) -> Option<ManzaiLine> {
-        self.take_head(now, true)
-    }
-
-    fn take_head(&mut self, now: Instant, mc_only: bool) -> Option<ManzaiLine> {
-        let poll = if mc_only { &mut self.last_ahead } else { &mut self.last_poll };
-        if poll.is_some_and(|t| now.duration_since(t) < POLL_EVERY) {
+        if self.last_poll.is_some_and(|t| now.duration_since(t) < POLL_EVERY) {
             return None;
         }
-        *poll = Some(now);
+        self.last_poll = Some(now);
         self.refresh_switches(now);
         loop {
             let files = self.spool_files();
             let path = files.first()?.clone();
             let body = fs::read_to_string(&path).unwrap_or_default();
-            let parsed = parse_line(&body);
-            // Both scripted ("mc") and live ("llm") commentary use the MC voice.
-            if mc_only && (!self.on || !self.mc_on || !matches!(&parsed, Some(l)
-                if l.kind != LineKind::Band && crate::roles::role_of(&l.speaker) == crate::roles::Role::Mc)) {
-                return None;
-            }
             let _ = fs::remove_file(&path);
-            let Some(line) = parsed else {
+            let Some(line) = parse_line(&body) else {
                 let seq = path
                     .file_stem()
                     .and_then(|s| s.to_str())
@@ -1108,17 +1090,18 @@ mod tests {
     }
 
     #[test]
-    fn mc_ahead_preserves_spool_order() {
+    fn daytime_fifo_preserves_spool_order() {
         let work = tmp_work("mc_ahead");
         put(&work, 3, r#"{"seq":3,"speaker":"司会","text":"三番目","kind":"llm"}"#);
         put(&work, 1, r#"{"seq":1,"speaker":"Mac","text":"一番目","kind":"llm"}"#);
         put(&work, 2, r#"{"seq":2,"speaker":"司会","text":"二番目","kind":"mc"}"#);
         let mut g = ManzaiGate::new(&work);
         let t = Instant::now();
-        assert!(g.take_mc_ahead(t).is_none());
+        put(&work, 4, r#"{"seq":4,"speaker":"バンマス","text":"四番目","kind":"band","band_cue":"cancan"}"#);
         assert_eq!(g.take_next(t).unwrap().seq, 1);
-        assert_eq!(g.take_mc_ahead(t + 2 * POLL_EVERY).unwrap().seq, 2);
-        assert_eq!(g.take_mc_ahead(t + 3 * POLL_EVERY).unwrap().seq, 3);
+        assert_eq!(g.take_next(t + POLL_EVERY).unwrap().seq, 2);
+        assert_eq!(g.take_next(t + 2 * POLL_EVERY).unwrap().seq, 3);
+        assert_eq!(g.take_next(t + 3 * POLL_EVERY).unwrap().seq, 4);
         assert!(g.take_next(t + 4 * POLL_EVERY).is_none());
         let _ = fs::remove_dir_all(work);
     }
