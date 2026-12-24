@@ -3408,12 +3408,13 @@ fn main() {
             }
 
             let queued = engine.queued_len();
+            // Prepare the FIFO head while one line is queued, even when it follows the MC.
             let ahead = if queued == 1 && pending.is_empty() && !spot_due
                 && !mini_bunshinkyoku::m1_meter::night_english_mode_active(&cfg.work_dir)
                 && std::env::var("NUKUMI_KOKORO").as_deref() == Ok("1")
                 && std::env::var("KOKORO_FORMAT").as_deref() != Ok("dm02")
             {
-                manzai_gate.take_mc_ahead(Instant::now())
+                manzai_gate.take_next(Instant::now())
             } else { None };
             if queued == 0 || ahead.is_some() {
                 if ahead.is_none() && pending.is_empty() {
