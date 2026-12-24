@@ -142,6 +142,9 @@ class SubtitleRedGoldTest(unittest.TestCase):
                          f"ワシ{R.KO_MARK_ON}사랑{R.KO_MARK_OFF}やで")
         self.assertEqual(R.mark_zh("ワシのstewが冷めるで"),
                          f"ワシの{R.EN_MARK_ON}stew{R.EN_MARK_OFF}が冷めるで")
+        self.assertEqual(R.mark_zh("ワシприветやで"),
+                         f"ワシ{R.RU_MARK_ON}привет{R.RU_MARK_OFF}やで")
+        self.assertEqual(R.mark_zh("マジか(ﾟДﾟ)やばい"), "マジか(ﾟДﾟ)やばい")  # 顔文字の単独 Д は無印
         self.assertEqual(R.mark_zh("factcheck.rsのvalidate_manzai_reading()直した"),
                          "factcheck.rsのvalidate_manzai_reading()直した")  # 関数名・ファイル名は無印
         self.assertEqual(R.mark_zh("ふつうの日本語"), "ふつうの日本語")  # 印なし → 今までと同じ描き方
@@ -149,7 +152,11 @@ class SubtitleRedGoldTest(unittest.TestCase):
         self.assertEqual(guard.leak_lang("ワシㅋㅋやで"), "ko")
         self.assertEqual(guard.leak_lang("ワシ这个ええやろ"), "zh")
         self.assertEqual(guard.leak_lang("ワシのstewが冷めるで"), "en")
+        self.assertEqual(guard.leak_lang("ワシの冷蔵庫はприветやで"), "ru")
+        self.assertEqual(guard.leak_lang("マジか(ﾟДﾟ)やばい"), "")
         self.assertEqual(guard.leak_lang("ふつうの日本語"), "")
+        self.assertIn("ぷりびえと", guard.tts_reading("ワシはприветやで", {}))
+        self.assertIn("はらしょー", guard.tts_reading("ボクはхорошоだよ", {}))
 
 
 class ShowLangMixTest(unittest.TestCase):
@@ -226,6 +233,23 @@ class ShowLangMixTest(unittest.TestCase):
         self.assertEqual(ko["leak_lang"], "ko")
         stats = json.loads((work / L.LANG_STATS_NAME).read_text(encoding="utf-8"))
         self.assertEqual(stats["machines"]["Mac"]["ko"], 1)
+        self.assertEqual(stats["machines"]["Mac"]["zh"], 0)
+
+    def test_cyrillic_line_emits_ru_leak_lang_for_russian_motif_and_transliterates_reading(self):
+        ru_line = "ワシの冷蔵庫はприветやで"
+        kaomoji_line = "ワシの冷蔵庫(ﾟДﾟ)歌いだすんや"
+        show, work, air, log = self._run([ru_line, kaomoji_line])
+        llm = [o for o in air.seen if o["kind"] == "llm"]
+        ru = next(o for o in llm if o["text"].startswith(ru_line))
+        self.assertAlmostEqual(ru["zh_start"], 7 / len(ru_line), places=3)
+        self.assertAlmostEqual(ru["zh_end"], 13 / len(ru_line), places=3)
+        self.assertEqual(ru["leak_lang"], "ru")
+        self.assertIn("ぷりびえと", ru["text"].split("｜")[1])
+        kao = next(o for o in llm if o["text"].startswith(kaomoji_line))
+        self.assertNotIn("zh_start", kao)
+        self.assertNotIn("leak_lang", kao)
+        stats = json.loads((work / L.LANG_STATS_NAME).read_text(encoding="utf-8"))
+        self.assertEqual(stats["machines"]["Mac"]["ru"], 1)
         self.assertEqual(stats["machines"]["Mac"]["zh"], 0)
 
     def test_english_prose_leak_stew_emits_en_liberty_while_function_names_do_not(self):

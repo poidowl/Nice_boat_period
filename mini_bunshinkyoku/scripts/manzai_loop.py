@@ -841,7 +841,7 @@ class Spool:
                 obj[kk] = max(-220, min(1200, int(v)))
             elif kk in ("zh_start", "zh_end") and isinstance(v, (int, float)) and not isinstance(v, bool):
                 obj[kk] = round(min(1.0, max(0.0, float(v))), 4)
-            elif kk == "leak_lang" and isinstance(v, str) and v in ("zh", "ko", "en"):
+            elif kk == "leak_lang" and isinstance(v, str) and v in ("zh", "ko", "en", "ru"):
                 obj[kk] = v
             elif kk == "aizuchi" and isinstance(v, str) and v in mm.SAFE_AIZUCHI_WHITELIST:
                 obj[kk] = v
@@ -2424,6 +2424,8 @@ class Show:
                 st["ko"] = st.get("ko", 0) + 1
             else:
                 st["zh"] = st.get("zh", 0) + 1
+        if leak and leak[2] == "ru":
+            st["ru"] = st.get("ru", 0) + 1
         self.lang_stats["updated_ms"] = now_ms()
         save_lang_stats(self.lang_stats_path, self.lang_stats)
         out: dict = {}

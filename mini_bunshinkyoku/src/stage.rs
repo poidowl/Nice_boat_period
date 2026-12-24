@@ -7149,6 +7149,7 @@ mod tests {
             ("panda_on", Some(crate::panda::LangMotif::China)),
             ("korea_on", Some(crate::panda::LangMotif::Korea)),
             ("america_on", Some(crate::panda::LangMotif::America)),
+            ("russia_on", Some(crate::panda::LangMotif::Russia)),
             ("panda_off", None),
         ] {
             let mut world = StageWorld::new();

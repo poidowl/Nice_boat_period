@@ -492,6 +492,109 @@ pub fn mix_liberty_bell_samples(
     mix_ducked_fx(samples, sample_rate, start_ms, max_tail_ms, &fx)
 }
 
+/// Length of the synthesized Russian Zvon Bell + Balalaika minor-key flourish cue, in ms.
+pub const BALALAIKA_MS: u32 = 1000;
+
+/// Synthesize a deterministic Russian Zvon Cathedral Bell + A-harmonic-minor Balalaika 3-string
+/// plucked run & tremolo ("ДЗЫНЬ! Тили-тили-бом!": deep A3/A4 bronze bell + brisk plucked spruce
+/// Balalaika run `A4 -> C5 -> E5 -> G#5 -> A5` with final tremolo strum), peak-normalized to `amplitude`.
+pub fn balalaika_samples(sample_rate: u32, amplitude: f64) -> Vec<f32> {
+    if sample_rate == 0 {
+        return Vec::new();
+    }
+    let n = (sample_rate as u64 * BALALAIKA_MS as u64 / 1000) as usize;
+    if n == 0 {
+        return Vec::new();
+    }
+    let sr_f = sample_rate as f32;
+    let tau = std::f32::consts::TAU;
+    let mut raw = vec![0.0f32; n];
+    let mut rng: u32 = 0x041C_0418; // "МИ" (Мишка) deterministic pick transient seed
+
+    // Deep Russian Zvon bronze bell partials anchored on A3 (220 Hz) & A4 (440 Hz) with minor-third C5 overtone
+    let zvon_partials: [(f32, f32, f32); 5] = [
+        (220.00, 0.50, 2.5),
+        (440.00, 0.72, 3.3),
+        (523.25, 0.46, 4.1),
+        (659.25, 0.36, 5.2),
+        (1318.51, 0.24, 7.6),
+    ];
+    // Brisk A-harmonic-minor Balalaika plucked flourish (onset_s, freq_hz, weight)
+    // A4 (0ms) -> C5 (78ms) -> E5 (156ms) -> G#5 (234ms) -> A5 tremolo (312ms, 370ms, 428ms, 486ms)
+    let plucks: [(f32, f32, f32); 8] = [
+        (0.000, 440.00, 0.85),
+        (0.078, 523.25, 0.88),
+        (0.156, 659.25, 0.92),
+        (0.234, 830.61, 0.95), // G#5 raised harmonic-minor leading tone!
+        (0.312, 880.00, 1.00), // A5 resolution + tremolo strums
+        (0.370, 880.00, 0.76),
+        (0.428, 880.00, 0.64),
+        (0.486, 880.00, 0.82),
+    ];
+    // Warm A-minor accompaniment double-stop on the final resolution at 312 ms (A3 + E4 + C5)
+    let chord_hz: [f32; 3] = [220.00, 329.63, 523.25];
+
+    let mut bell_ph = [0.0f32; 5];
+    let mut peak = 0.0f32;
+    for (i, slot) in raw.iter_mut().enumerate() {
+        let t = i as f32 / sr_f;
+        rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+        let noise = ((rng >> 16) as f32 / 32768.0) - 1.0;
+
+        let mut bell = 0.0f32;
+        for (p_idx, &(hz, w, dec)) in zvon_partials.iter().enumerate() {
+            bell_ph[p_idx] = (bell_ph[p_idx] + tau * hz / sr_f).rem_euclid(tau);
+            bell += bell_ph[p_idx].sin() * w * (-t * dec).exp();
+        }
+        let bell_att = (t * 320.0).min(1.0);
+
+        // Triangular spruce-body plucked Balalaika strings (bright odd/even harmonics with fast upper-partial damping)
+        let mut strings = 0.0f32;
+        for &(t0, f0, wt) in &plucks {
+            if t >= t0 {
+                let dt = t - t0;
+                let pick = noise * (-dt * 140.0).exp() * 0.34;
+                let h1 = (tau * f0 * dt).sin() * (-dt * 6.5).exp() * 0.60;
+                let h2 = (tau * f0 * 2.002 * dt).sin() * (-dt * 9.5).exp() * 0.38;
+                let h3 = (tau * f0 * 3.005 * dt).sin() * (-dt * 14.0).exp() * 0.24;
+                let h4 = (tau * f0 * 4.010 * dt).sin() * (-dt * 20.0).exp() * 0.14;
+                let p_att = (dt * 600.0).min(1.0);
+                strings += (h1 + h2 + h3 + h4 + pick) * p_att * wt;
+            }
+        }
+        if t >= 0.312 {
+            let dt = t - 0.312;
+            let c_att = (dt * 250.0).min(1.0) * (-dt * 4.4).exp();
+            for &cf in &chord_hz {
+                strings += ((tau * cf * dt).sin() * 0.55 + (tau * cf * 2.0 * dt).sin() * 0.28) * c_att * 0.32;
+            }
+        }
+
+        let tail_fade = ((BALALAIKA_MS as f32 / 1000.0 - t) * 14.0).clamp(0.0, 1.0);
+        let s = (bell * bell_att * 0.42 + strings * 0.62) * tail_fade;
+        *slot = s;
+        peak = peak.max(s.abs());
+    }
+    let gain = (amplitude.clamp(0.0, 0.95) as f32) / peak.max(1e-6);
+    for slot in &mut raw {
+        *slot *= gain;
+    }
+    raw
+}
+
+/// Mix the Russian Zvon Bell + Balalaika flourish additively into `samples` at `start_ms`
+/// with the same smooth voice-ducking envelope as `mix_gong_samples`.
+pub fn mix_balalaika_samples(
+    samples: &mut Vec<i16>,
+    sample_rate: u32,
+    start_ms: u32,
+    amplitude: f64,
+    max_tail_ms: u32,
+) -> usize {
+    let fx = balalaika_samples(sample_rate, amplitude);
+    mix_ducked_fx(samples, sample_rate, start_ms, max_tail_ms, &fx)
+}
+
 /// Compute normalized mouth opening `0.0..=1.0` for a PCM audio chunk (`800` samples @ 24 kHz / 30 fps).
 pub fn chunk_mouth_open(chunk: &[i16]) -> f32 {
     if chunk.is_empty() {
@@ -672,6 +775,20 @@ mod tests {
 
         let mut loud = vec![28_000i16; 24_000];
         let touched = mix_kkwaenggwari_samples(&mut loud, 24_000, 100, 0.5, 500);
+        assert!(touched > 20_000);
+        assert!(loud.iter().all(|s| s.unsigned_abs() <= 32_000));
+    }
+
+    #[test]
+    fn balalaika_rings_deterministically_and_ducks_voice_without_clipping() {
+        let b = balalaika_samples(24_000, 0.45);
+        assert_eq!(b.len(), (24_000 * BALALAIKA_MS / 1000) as usize);
+        let peak = b.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+        assert!((peak - 0.45).abs() < 0.01, "peak {peak}");
+        assert_eq!(b, balalaika_samples(24_000, 0.45));
+
+        let mut loud = vec![28_000i16; 24_000];
+        let touched = mix_balalaika_samples(&mut loud, 24_000, 100, 0.5, 500);
         assert!(touched > 20_000);
         assert!(loud.iter().all(|s| s.unsigned_abs() <= 32_000));
     }

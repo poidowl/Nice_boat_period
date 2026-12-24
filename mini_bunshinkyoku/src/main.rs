@@ -2218,6 +2218,15 @@ fn place_lang_fx(
                 GONG_TAIL_MS,
             )
         }
+        mini_bunshinkyoku::panda::LangMotif::Russia => {
+            mini_bunshinkyoku::audio::mix_balalaika_samples(
+                samples,
+                sr,
+                at_ms,
+                GONG_LEVEL,
+                GONG_TAIL_MS,
+            )
+        }
     };
     if touched == 0 {
         return None;
