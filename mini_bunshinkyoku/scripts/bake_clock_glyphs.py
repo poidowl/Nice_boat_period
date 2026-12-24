@@ -17,7 +17,7 @@ import sys
 from PIL import Image, ImageDraw, ImageFont
 
 # Clock glyphs first (indices 0..20 must stay put). Stamp chars follow.
-GLYPHS = "0123456789:年月日火水木金土（）#·abcdef "
+GLYPHS = "0123456789:年月日火水木金土（）#·abcdef 機械学習素材提供　VOICEXあいえるたん"
 CELL = 24
 BASELINE = 20
 FONT = "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc"
@@ -29,7 +29,9 @@ def main():
     advances = bytearray()
     cells = bytearray()
     for ch in GLYPHS:
-        if ch == " ":
+        if ch == "　":
+            adv = CELL
+        elif ch == " ":
             adv = 8
         else:
             adv = min(CELL, int(round(font.getlength(ch))) + 1)

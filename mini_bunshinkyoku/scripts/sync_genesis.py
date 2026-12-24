@@ -144,7 +144,7 @@ def selected_pair(root):
     data = json.loads(profile.read_text())
     if (root/"approved-model.json").exists():
         raise ValueError("private profile requires plain FS01")
-    if (data.get("credit") not in ("VOICEVOX:満別花丸", "VOICEVOX:春日部つむぎ")
+    if (data.get("credit") not in ("VOICEVOX:満別花丸", "VOICEVOX:春日部つむぎ", "VOICEVOX:あいえるたん")
             or os.environ.get("KOKORO_FORMAT", "fs01") != "fs01"):
         raise ValueError("unexpected FS01 credit or format")
     os.environ.update({k: data[k] for k in ("KOKORO_DIR", "KOKORO_LAWS_SHA256", "KOKORO_UNITS_SHA256")})

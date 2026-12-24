@@ -443,7 +443,7 @@ pub fn night_english_mode_active(work_dir: &std::path::Path) -> bool {
     )
 }
 
-const GLYPHS: &str = "0123456789:年月日火水木金土（）#·abcdef ";
+const GLYPHS: &str = "0123456789:年月日火水木金土（）#·abcdef 機械学習素材提供　VOICEXあいえるたん";
 const CELL: usize = 24;
 const GLYPH_HEX: &str = include_str!("../assets/clock_glyphs.hex");
 
@@ -692,10 +692,9 @@ fn stamp_width(text: &str) -> i32 {
         .sum()
 }
 
-fn draw_glyph_scaled(buf: &mut [u8], i: usize, x: i32, y: i32, c: [u8; 3]) {
+fn draw_glyph_scaled(buf: &mut [u8], i: usize, x: i32, y: i32, c: [u8; 3], dst: i32) {
     let Some(cell) = glyph_cell(i) else { return };
     let src = CELL as i32;
-    let dst = STAMP_CELL;
     for oy in 0..dst {
         let sy0 = oy * src / dst;
         let sy1 = ((oy + 1) * src / dst).max(sy0 + 1);
@@ -756,11 +755,45 @@ pub fn paint_build_stamp(buf: &mut [u8], text: &str) -> Option<(i32, i32, i32, i
             draw_ascii(buf, x, gy + 5, 2, ch.encode_utf8(&mut [0; 4]), STAMP_TEXT);
             x += 12;
         } else if let Some(i) = GLYPHS.chars().position(|c| c == ch) {
-            draw_glyph_scaled(buf, i, x, gy, STAMP_TEXT);
+            draw_glyph_scaled(buf, i, x, gy, STAMP_TEXT, STAMP_CELL);
             x += stamp_advance(i);
         }
     }
     Some((pill_x, pill_y, pill_w, pill_h))
+}
+
+const AIERU_LABEL: &str = "機械学習素材提供　VOICEVOX:あいえるたん";
+
+fn aieru_active() -> Option<bool> {
+    use crate::manzai::json_str;
+    let home = PathBuf::from(std::env::var_os("HOME")?).join(".local/share/nukumi-genesis");
+    let pointer = std::fs::read_to_string(home.join("engines/Genesis.json")).ok()?;
+    let active = pointer.split_once("\"active\"")?.1.split_once('}')?.0;
+    let key = json_str(active, "kokoro")?;
+    if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let profile = std::fs::read_to_string(home.join("kokoro-pairs").join(format!("{key}.json"))).ok()?;
+    Some(json_str(&profile, "credit")? == "VOICEVOX:あいえるたん")
+}
+
+const CREDIT_CELL: i32 = 20;
+
+fn credit_advance(i: usize) -> i32 {
+    (glyph_advance(i) * CREDIT_CELL + CELL as i32 / 2) / CELL as i32
+}
+
+fn credit_width() -> i32 {
+    AIERU_LABEL.chars().map(glyph_index).map(credit_advance).sum::<i32>() + STAMP_PAD_X * 2
+}
+
+fn paint_aieru_credit(buf: &mut [u8]) {
+    let mut x = STAMP_PAD_X;
+    fill_rect(buf, 0, STAMP_Y, credit_width(), STAMP_H, STAMP_BACK, 220);
+    for i in AIERU_LABEL.chars().map(glyph_index) {
+        draw_glyph_scaled(buf, i, x, STAMP_Y + (STAMP_H - CREDIT_CELL) / 2, STAMP_TEXT, CREDIT_CELL);
+        x += credit_advance(i);
+    }
 }
 
 /// Draws whatever is switched on. Cheap: one tiny struct copy, two small blits.
@@ -773,6 +806,9 @@ pub fn draw(buf: &mut [u8], frame_idx: u64) {
     }
     if clock_on() {
         paint_clock(buf, &jst_now());
+    }
+    if WORK_DIR.get().is_some() && aieru_active() == Some(true) {
+        paint_aieru_credit(buf);
     }
     if stamp_on() {
         let (latest, _) = current_labels();
@@ -928,11 +964,17 @@ mod tests {
     }
 
     #[test]
+    fn aieru_credit_fits_left_column() {
+        assert!(AIERU_LABEL.chars().all(|c| GLYPHS.contains(c)));
+        assert!(credit_width() < 437);
+    }
+
+    #[test]
     fn glyph_asset_has_every_glyph() {
         let n = GLYPHS.chars().count();
         assert_eq!(glyph_bytes().len(), n + n * CELL * CELL);
         for i in 0..n {
-            if GLYPHS.chars().nth(i) == Some(' ') {
+            if GLYPHS.chars().nth(i).unwrap().is_whitespace() {
                 continue;
             }
             assert!(
