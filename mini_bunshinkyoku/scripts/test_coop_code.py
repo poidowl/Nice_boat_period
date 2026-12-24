@@ -110,6 +110,8 @@ BYPASS = [
     ("template literal", "const s = `${1}`;"),
     ("plain template", "const s = `x`;"),
     ("computed string key", "const f = scene['constructor'];"),
+    ("computed concat inside array", "const lines = ['a', scene['fe' + 'tch']];"),
+    ("computed concat after array", "const f = ['a','b']['con' + 'structor'];"),
     ("computed concat", "const f = scene['fe' + 'tch'];"),
     ("string literal word", "const s = 'fetch';"),
     ("backslash escape", "const s = '\\u0066';"),
@@ -214,6 +216,8 @@ HARMLESS = [
     # P 12/5 20:25: ふつうの文字列、typed array、添字、top、group キーは通す
     ("string key via THREE (Mesh is not NG)", "const f = THREE['Mesh'];"),
     ("ordinary strings: color, name, linear", "const m = new THREE.MeshStandardMaterial({ color: '#ff8800', name: 'hull', blending: 'linear' });"),
+    ("string array", "const lines = ['a','b'];"),
+    ("nested string arrays", "const rows = [['a','b'], ['c','d']];"),
     ("double-quoted hello", 'const s = "hello";'),
     ("shader string with compare and // comment", "const m = new THREE.ShaderMaterial({ vertexShader: 'void main() { if (x < 1.0) gl_Position = vec4(1.0); }', fragmentShader: 'void main() { // color  gl_FragColor = vec4(1.0); }' });"),
     ("Float32Array + BufferAttribute + string key position", "const g = new THREE.BufferGeometry();\nconst pos = new Float32Array([0, 0, 0, 1, 1, 0]);\ng.setAttribute('position', new THREE.BufferAttribute(pos, 3));\nconst arr = g.attributes;"),
