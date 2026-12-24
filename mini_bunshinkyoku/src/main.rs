@@ -3732,7 +3732,7 @@ fn main() {
                             } else {
                                 None
                             };
-                            let synth_result = engine.with_mc_headroom(src_tag == "manzai_mc", || synth_utterance(
+                            let synth_result = engine.with_mc_headroom(mini_bunshinkyoku::roles::role_of(&speaker) == mini_bunshinkyoku::roles::Role::Mc, || synth_utterance(
                                 air_id,
                                 &cfg.scripts_dir,
                                 &cfg.work_dir,
