@@ -52,6 +52,7 @@ fn failure(code: Option<i32>, diagnostic: &[u8]) -> &'static str {
 }
 
 const HANAMARU: &str = "Genesis / Kokoro / FS01 / Hanamaru";
+const AIERU: &str = "Genesis / Kokoro / FS01 / Aieru";
 const TSUMUGI: &str = "Genesis / Kokoro / FS01 / Tsumugi";
 
 fn request_node(
@@ -127,6 +128,8 @@ fn request_node(
                     (HANAMARU, rest)
                 } else if let Some(rest) = reason.strip_prefix(b"FS01-TSUMUGI") {
                     (TSUMUGI, rest)
+                } else if let Some(rest) = reason.strip_prefix(b"FS01-AIERU") {
+                    (AIERU, rest)
                 } else {
                     (ROUTE, reason.as_slice())
                 };
@@ -413,7 +416,7 @@ mod tests {
             send("process.stdin.resume();process.stdout.write('OK')", 2000).unwrap(),
             (b"OK".to_vec(), ROUTE)
         );
-        for (marker, route) in [("FS01-HANAMARU", HANAMARU), ("FS01-TSUMUGI", TSUMUGI)] {
+        for (marker, route) in [("FS01-HANAMARU", HANAMARU), ("FS01-TSUMUGI", TSUMUGI), ("FS01-AIERU", AIERU)] {
             let program = format!("process.stderr.write('{marker}');process.stdout.write('OK')");
             assert_eq!(send(&program, 2000).unwrap(), (b"OK".to_vec(), route));
         }

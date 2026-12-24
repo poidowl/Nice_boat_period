@@ -54,6 +54,7 @@ async function launch() {
     const data = JSON.parse(fs.readFileSync(profile, "utf8"));
     if (data.credit === "VOICEVOX:満別花丸") marker = "FS01-HANAMARU";
     else if (data.credit === "VOICEVOX:春日部つむぎ") marker = "FS01-TSUMUGI";
+    else if (data.credit === "VOICEVOX:あいえるたん") marker = "FS01-AIERU";
     else throw Error();
     if (!path.isAbsolute(data.KOKORO_DIR) ||
         (process.env.KOKORO_FORMAT || "fs01") !== "fs01" || active.model) throw Error();

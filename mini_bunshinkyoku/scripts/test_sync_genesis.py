@@ -266,6 +266,7 @@ process.stdout.write(Buffer.from(out.buffer))
                                       env=dict(PATH=os.environ["PATH"], HOME=tmp))
             os.environ["KOKORO_FORMAT"] = "fs01"
             for i, (credit, tag, model) in enumerate([
+                ("VOICEVOX:あいえるたん", b"FS01-AIERU", None),
                 ("VOICEVOX:満別花丸", b"FS01-HANAMARU", "KOKORO_FS01_CREDIT"),
                 ("VOICEVOX:春日部つむぎ", b"FS01-TSUMUGI", "KOKORO_FS01_TSUMUGI"),
             ]):
@@ -286,10 +287,13 @@ process.stdout.write(Buffer.from(out.buffer))
                 (profiles/"selected").write_text(key)
                 s.selected_pair(root)
                 if i:
-                    self.assertEqual(run().stderr, b"FS01-HANAMARU")
+                    self.assertEqual(run().stderr, previous_tag)
                 s.publish(root/"Genesis.json", dict(active=dict(active, kokoro=key)))
                 result = run()
                 self.assertEqual((result.returncode, result.stdout, result.stderr), (0, b"ok", tag))
+                previous_tag = tag
+                if model is None:  # persistent HUD credit
+                    continue
                 self.assertEqual(subtitle_model_credit("司会", model), credit)
                 self.assertEqual(subtitle_model_credit("別人", model), "")
             profile.write_text(json.dumps(dict(data, credit="VOICEVOX:unknown")))
