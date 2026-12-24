@@ -1450,24 +1450,19 @@ class PastTitles(Env, unittest.TestCase):
         self.assertTrue(C._apply_special_if_needed(self.work, st))
         self.assertFalse(st["piece"].get("endless"))
 
-    def test_skeleton_and_prompts_enforce_3second_hero_stage_and_climax_loop(self):
+    def test_runnable_skeleton_and_open_ended_coding_and_review(self):
         import coop_layers as cl
         import coop_split as cs
         skel = C.CONTRACT.split("Skeleton:\n", 1)[1]
         chk = cc.check(skel)
         self.assertLessEqual(C.code_line_count(skel), C.turn_edit_budget(0))
         self.assertFalse(cs.has_unclosed_canvas_glow(skel))
-        self.assertNotIn("arc(o.x, o.y, 4,", skel, "tiny r=4 dot screensaver skeleton is retired")
-        self.assertIn("ellipse(", skel)
-        self.assertIn("STAGE.pulse(", skel)
         rt_ok, rt_err = cl._verify_layer_runtime_node(chk.wrapped())
         self.assertTrue(rt_ok, rt_err)
-        self.assertIn("35-60%", C.mac_system())
-        self.assertIn("4-6 second", C.mac_system())
-        self.assertIn("35-60%", C.pc_system())
-        self.assertIn("tabloid-hook", C.goal_system("maru3", 1))
-        u0 = C.mac_user(C.new_piece("maru3") | {"goal": "g", "done_when": "d", "turn": 0}, {})
-        self.assertIn("oversized 35-60% HERO silhouette", u0)
+        piece = C.new_piece("maru3") | {"goal": "g", "done_when": "d", "turn": 0}
+        for msg in (C.mac_system(), C.pc_system(), C.mac_user(piece, {}), C.pc_user(piece)):
+            for forced in ("35-60%", "4-6", "3-SECOND", "HERO", "VISUAL LOOK TARGET", "real-world"):
+                self.assertNotIn(forced, msg)
 
 
 if __name__ == "__main__":
