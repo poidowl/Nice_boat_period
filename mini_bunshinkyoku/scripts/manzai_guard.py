@@ -247,6 +247,19 @@ def tts_reading(text: str, name_kana: dict[str, str]) -> str:
 
     out = re.sub(r"[A-Za-zＡ-Ｚａ-ｚ0-9０-９_]+", lambda m: _rep_alnum(m) if re.search(r"[A-Za-zＡ-Ｚａ-ｚ_]", m.group(0)) else m.group(0), out.replace("_", " "))
 
+    # 6b. ロシア語キリル文字トークンのひらがな音写（顔文字 `(ﾟДﾟ)` の単独 Д は除外）
+    if _CYRILLIC.search(out):
+        rf = ru_flags(out)
+
+        def _rep_cyr(m: re.Match[str]) -> str:
+            st_i, ed_i = m.start(), m.end()
+            if not any(rf[st_i:ed_i]):
+                return m.group(0)
+            k = cyrillic_word_to_kana(m.group(0))
+            return (k + mark) if k else m.group(0)
+
+        out = _CYRILLIC_RUN.sub(_rep_cyr, out)
+
     # 7. 引用符・括弧・記号の正規化（閉じ引用符直後の助詞「は」「へ」は mark で「わ」「え」を維持）
     out = re.sub(r"[「『“‘\"'‹«〈《【〔［\[]+", "", out)
     out = re.sub(r"[」』”’\"'›»〉》】〕］\]]+", mark, out)
@@ -357,9 +370,104 @@ def tts_reading(text: str, name_kana: dict[str, str]) -> str:
 
 
 _HANGUL = re.compile(r"[\uac00-\ud7af\u1100-\u11ff\u3130-\u318f]")
+_CYRILLIC = re.compile(r"[\u0400-\u052f\u2de0-\u2dff\ua640-\ua69f]")
+_CYRILLIC_RUN = re.compile(r"[\u0400-\u052f\u2de0-\u2dff\ua640-\ua69f]+")
+_KAOMOJI_FLANK = set("ﾟ´｀°゜^＾・ω(（)）")
 _KANA = re.compile(r"[\u3040-\u30ff]")
 _THINK = re.compile(r"<think>.*?</think>", re.S)
 SPEAKER_NAMES = ["PC", "Mac", "ロボアンカ", "ロボ", "丸三つぬくみ", "丸三つ", "着替えぬくみ", "ぬくみ", "司会", "まっく"]
+
+# 頻出ロシア語単語の自然な日本語ひらがな読み（Summit / kuda 100% 安全な文字のみ）
+_RU_WORD_KANA = {
+    "привет": "ぷりびえと",
+    "хорошо": "はらしょー",
+    "спасибо": "すぱしーば",
+    "пожалуйста": "ぱじゃーるすた",
+    "да": "だー",
+    "нет": "にえと",
+    "это": "えーた",
+    "очень": "おーちえん",
+    "ура": "うらー",
+    "товарищ": "たわーりしゅ",
+    "борщ": "ぼるしち",
+    "водка": "うぉっか",
+    "пирожки": "ぴろしき",
+    "матрёшка": "まとりょーしか",
+    "матрешка": "まとりょーしか",
+    "балалайка": "ばららいか",
+    "мишка": "みーしか",
+    "москва": "もすくわ",
+    "россия": "ろしあ",
+    "код": "こーど",
+    "система": "しすてま",
+    "работает": "らぼーたえと",
+    "проблема": "ぷらぶれーま",
+    "почему": "ぱちむー",
+    "конечно": "かにえしな",
+    "давай": "だばい",
+}
+
+# 任意のキリル文字混入をひらがなへ音写する汎用テーブル（子音＋母音結合も処理）
+_RU_CV = {
+    "б": ("ぶ", {"а": "ば", "и": "び", "у": "ぶ", "е": "べ", "э": "べ", "о": "ぼ", "ё": "びょ", "ю": "びゅ", "я": "びゃ"}),
+    "в": ("ぶ", {"а": "ば", "и": "び", "у": "ぶ", "е": "べ", "э": "べ", "о": "ぼ", "ё": "びょ", "ю": "びゅ", "я": "びゃ"}),
+    "г": ("ぐ", {"а": "が", "и": "ぎ", "у": "ぐ", "е": "げ", "э": "げ", "о": "ご", "ё": "ぎょ", "ю": "ぎゅ", "я": "ぎゃ"}),
+    "д": ("ど", {"а": "だ", "и": "でい", "у": "どぅ", "е": "で", "э": "で", "о": "ど", "ё": "ぢょ", "ю": "ぢゅ", "я": "ぢゃ"}),
+    "ж": ("じゅ", {"а": "じゃ", "и": "じ", "у": "じゅ", "е": "じえ", "э": "じえ", "о": "じょ", "ё": "じょ", "ю": "じゅ", "я": "じゃ"}),
+    "з": ("ず", {"а": "ざ", "и": "じ", "у": "ず", "е": "ぜ", "э": "ぜ", "о": "ぞ", "ё": "じょ", "ю": "じゅ", "я": "じゃ"}),
+    "к": ("く", {"а": "か", "и": "き", "у": "く", "е": "け", "э": "け", "о": "こ", "ё": "きょ", "ю": "きゅ", "я": "きゃ"}),
+    "л": ("る", {"а": "ら", "и": "り", "у": "る", "е": "れ", "э": "れ", "о": "ろ", "ё": "りょ", "ю": "りゅ", "я": "りゃ"}),
+    "м": ("む", {"а": "ま", "и": "み", "у": "む", "е": "め", "э": "め", "о": "も", "ё": "みょ", "ю": "みゅ", "я": "みゃ"}),
+    "н": ("ん", {"а": "な", "и": "に", "у": "ぬ", "е": "ね", "э": "ね", "о": "の", "ё": "にょ", "ю": "にゅ", "я": "にゃ"}),
+    "п": ("ぷ", {"а": "ぱ", "и": "ぴ", "у": "ぷ", "е": "ぺ", "э": "ぺ", "о": "ぽ", "ё": "ぴょ", "ю": "ぴゅ", "я": "ぴゃ"}),
+    "р": ("る", {"а": "ら", "и": "り", "у": "る", "е": "れ", "э": "れ", "о": "ろ", "ё": "りょ", "ю": "りゅ", "я": "りゃ"}),
+    "с": ("す", {"а": "さ", "и": "し", "у": "す", "е": "せ", "э": "せ", "о": "そ", "ё": "しょ", "ю": "しゅ", "я": "しゃ"}),
+    "т": ("と", {"а": "た", "и": "ち", "у": "とぅ", "е": "て", "э": "て", "о": "と", "ё": "ちょ", "ю": "ちゅ", "я": "ちゃ"}),
+    "ф": ("ふ", {"а": "ふあ", "и": "ふい", "у": "ふ", "е": "ふえ", "э": "ふえ", "о": "ふお", "ё": "ふよ", "ю": "ふゆ", "я": "ふや"}),
+    "х": ("は", {"а": "は", "и": "ひ", "у": "ふ", "е": "へ", "э": "へ", "о": "ほ", "ё": "ひょ", "ю": "ひゅ", "я": "ひゃ"}),
+    "ц": ("つ", {"а": "つあ", "и": "つい", "у": "つ", "е": "つえ", "э": "つえ", "о": "つお"}),
+    "ч": ("ち", {"а": "ちゃ", "и": "ち", "у": "ちゅ", "е": "ちえ", "э": "ちえ", "о": "ちょ", "ё": "ちょ", "ю": "ちゅ", "я": "ちゃ"}),
+    "ш": ("しゅ", {"а": "しゃ", "и": "し", "у": "しゅ", "е": "しえ", "э": "しえ", "о": "しょ", "ё": "しょ", "ю": "しゅ", "я": "しゃ"}),
+    "щ": ("しゅ", {"а": "しゃ", "и": "し", "у": "しゅ", "е": "しえ", "э": "しえ", "о": "しょ", "ё": "しょ", "ю": "しゅ", "я": "しゃ"}),
+}
+_RU_SOLO_VOWEL = {
+    "а": "あ", "е": "え", "ё": "よー", "и": "い", "й": "い",
+    "о": "お", "у": "う", "ы": "うい", "э": "え", "ю": "ゆ", "я": "や",
+    "ъ": "", "ь": "",
+}
+
+
+def cyrillic_word_to_kana(word: str) -> str:
+    """キリル文字の単語を Summit / kuda 安全なひらがな読みへ変換する。"""
+    low = (word or "").lower()
+    if not low:
+        return ""
+    preset = _RU_WORD_KANA.get(low)
+    if preset is not None:
+        return preset
+    out: list[str] = []
+    i = 0
+    n = len(low)
+    while i < n:
+        ch = low[i]
+        if ch in _RU_CV:
+            base_k, v_map = _RU_CV[ch]
+            nxt = low[i + 1] if i + 1 < n else ""
+            if nxt in v_map:
+                # どぅ / とぅ の小書きぅは summit_kana 非対応なので「ど」「と」に寄せる
+                mapped = v_map[nxt].replace("どぅ", "ど").replace("とぅ", "と")
+                out.append(mapped)
+                i += 2
+                continue
+            if nxt in ("ь", "ъ"):
+                out.append(base_k)
+                i += 2
+                continue
+            out.append(base_k)
+        elif ch in _RU_SOLO_VOWEL:
+            out.append(_RU_SOLO_VOWEL[ch])
+        i += 1
+    return "".join(out)
 
 
 def add_speaker_names(*names: str) -> None:
@@ -391,9 +499,42 @@ def jaccard4(a: str, b: str) -> float:
     return len(ga & gb) / len(ga | gb)
 
 
+def is_ru_char(ch: str) -> bool:
+    """キリル文字1文字か。"""
+    return bool(_CYRILLIC.match(ch))
+
+
+def ru_flags(s: str) -> list[bool]:
+    """文字ごとに「ロシア語キリル文字か」（顔文字 `(ﾟДﾟ)` の単独 Д は除外）。"""
+    n = len(s)
+    flags = [False] * n
+    for i, ch in enumerate(s):
+        if not is_ru_char(ch):
+            continue
+        if ch == "Д":
+            prev_c = s[i - 1] if i > 0 else ""
+            next_c = s[i + 1] if i + 1 < n else ""
+            if (prev_c in _KAOMOJI_FLANK or next_c in _KAOMOJI_FLANK) and not (is_ru_char(prev_c) or is_ru_char(next_c)):
+                continue
+        flags[i] = True
+    return flags
+
+
+def ru_span(s: str) -> tuple[int, int] | None:
+    """キリル文字が混ざっている位置（最初の文字の位置, 最後の文字の次の位置）。無ければ None。"""
+    idx = [i for i, f in enumerate(ru_flags(s)) if f]
+    if not idx:
+        return None
+    return idx[0], idx[-1] + 1
+
+
+def has_ru(s: str) -> bool:
+    return ru_span(s) is not None
+
+
 def has_leak(s: str) -> bool:
-    """中国語・韓国語の混入。"""
-    return bool(_HANGUL.search(s)) or any(c in _SIMPLIFIED for c in s) or any(b in s for b in _ZH_BIGRAMS)
+    """中国語・韓国語・ロシア語キリル文字の混入。"""
+    return bool(_HANGUL.search(s)) or has_ru(s) or any(c in _SIMPLIFIED for c in s) or any(b in s for b in _ZH_BIGRAMS)
 
 
 # 放送で言わせない名前（P の決まり）。言語混じりを流すときも、これだけは作り直す。
@@ -615,9 +756,12 @@ def has_en_leak(s: str, src_en: str = "") -> bool:
 
 
 def any_leak_span(s: str, src_en: str = "") -> tuple[int, int, str] | None:
-    """中国語(`'zh'`)・ハングル(`'ko'`)・一般英単語(`'en'`)の混入区間 `(start, end, lang)` を返す。
-    中国語・ハングル混入がある行は既存のパンダ／韓国虎の判定を100%優先し、両方無い行のみ一般英単語(`'en'`)を見る。"""
+    """ロシア語キリル(`'ru'`)・中国語(`'zh'`)・ハングル(`'ko'`)・一般英単語(`'en'`)の混入区間 `(start, end, lang)` を返す。
+    キリル文字または中国語・ハングル混入がある場合は先に現れた方を優先し、どちらも無い行のみ一般英単語(`'en'`)を見る。"""
+    r_sp = ru_span(s)
     z_sp = zh_span(s)
+    if r_sp is not None and (z_sp is None or r_sp[0] <= z_sp[0]):
+        return r_sp[0], r_sp[1], "ru"
     if z_sp is not None:
         flags = zh_flags(s)
         idx = [i for i, f in enumerate(flags) if f]
@@ -631,7 +775,7 @@ def any_leak_span(s: str, src_en: str = "") -> tuple[int, int, str] | None:
 
 
 def leak_lang(s: str, src_en: str = "") -> str:
-    """言語混入の種別を返す: ハングルなら `'ko'`、中国語なら `'zh'`、一般英単語なら `'en'`、混入なしなら `''`。"""
+    """言語混入の種別を返す: ロシア語キリルなら `'ru'`、ハングルなら `'ko'`、中国語なら `'zh'`、一般英単語なら `'en'`、混入なしなら `''`。"""
     hit = any_leak_span(s, src_en=src_en)
     return hit[2] if hit is not None else ""
 

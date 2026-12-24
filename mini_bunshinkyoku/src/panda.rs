@@ -1,8 +1,9 @@
-//! 言語混入モチーフ（中国語・韓国語・一般英単語が混ざった行で、二人の間に ~2.5 秒出る）。絵のファイルは使わず、幾何図形で描く。
+//! 言語混入モチーフ（中国語・韓国語・一般英単語・ロシア語キリル文字が混ざった行で、二人の間に ~2.5 秒出る）。絵のファイルは使わず、幾何図形で描く。
 //!
 //! - `LangMotif::China`: 白黒パンダ＋笹（丸を積んだだけにはしない: 白黒の頭・耳・たれ目の黒い目のまわり・鼻と口・ほっぺ・腕と足と肉球・笹）。
 //! - `LangMotif::Korea`: 伝統の黒笠「カッ（갓）」をかぶり、赤青の「太極扇（태극선）」を仰ぐ韓国民画風の虎「ホランイ（호랑이）」。
 //! - `LangMotif::America`: 七つの光芒の冠をかぶり、右手に揺れる黄金の松明・左手に独立宣言の銘板を掲げ、星条旗の台座に立つ緑青銅の「自由の女神（Statue of Liberty）」。
+//! - `LangMotif::Russia`: ふわふわ耳当て帽「ウシャンカ（Ушанка）」と刺繍入りルバシカを着て三角胴の「バラライカ（Балалайка）」を抱えるヒグマ「ミーシカ（Мишка）」＋足元の赤頭巾「マトリョーシカ（Матрёшка）」。
 //!
 //! いずれも下絵に一旦不透明で描いてから、`fade` で丸ごと重ねる（部品ごとに半透明を重ねて黒が透けるのを避ける）。
 
@@ -15,6 +16,7 @@ pub enum LangMotif {
     China,
     Korea,
     America,
+    Russia,
 }
 
 impl LangMotif {
@@ -24,6 +26,8 @@ impl LangMotif {
             Self::Korea
         } else if t.eq_ignore_ascii_case("en") {
             Self::America
+        } else if t.eq_ignore_ascii_case("ru") {
+            Self::Russia
         } else {
             Self::China
         }
@@ -63,6 +67,17 @@ const FLAME_ORANGE: [u8; 3] = [255, 128, 32];
 const FLAME_CORE: [u8; 3] = [255, 246, 172];
 const STONE_BASE: [u8; 3] = [188, 184, 174];
 const STONE_SHADE: [u8; 3] = [136, 132, 124];
+
+// ロシア・キリル文字漏れモチーフ（ウシャンカ帽のヒグマ Мишка ＋ 三角胴バラライカ ＋ マトリョーシカ）の色パレット
+const BEAR_BROWN: [u8; 3] = [142, 84, 44];
+const BEAR_SHADE: [u8; 3] = [102, 56, 28];
+const BEAR_MUZZLE: [u8; 3] = [236, 206, 168];
+const USHANKA_FUR: [u8; 3] = [172, 178, 190];
+const USHANKA_LIGHT: [u8; 3] = [214, 220, 230];
+const USHANKA_CROWN: [u8; 3] = [78, 92, 76];
+const RUS_RED: [u8; 3] = [216, 38, 52];
+const RUS_BLUE: [u8; 3] = [28, 88, 198];
+const SPRUCE_LIGHT: [u8; 3] = [230, 178, 102];
 const USA_NAVY: [u8; 3] = [28, 64, 152];
 const USA_RED: [u8; 3] = [218, 44, 62];
 const USA_WHITE: [u8; 3] = [248, 248, 250];
@@ -635,11 +650,263 @@ fn draw_america_opaque(buf: &mut [u8], cx: f32, base_y: f32, s: f32, frame_idx: 
     }
 }
 
+/// 三角胴の木製ロシア民族楽器「バラライカ（Балалайка）」を描く。
+fn draw_balalaika(buf: &mut [u8], bx: f32, by: f32, tilt: f32, s: f32) {
+    let (sn, cs) = tilt.sin_cos();
+    let rot_pt = |u: f32, v: f32| -> (f32, f32) { (bx + u * cs - v * sn, by + u * sn + v * cs) };
+
+    // 細長いネックと角度のついた3ペグのヘッド（上へ伸びる）
+    for step in 0..42 {
+        let v = -(16.0 + step as f32 * 1.55) * s;
+        let (px, py) = rot_pt(0.0, v);
+        ellipse(buf, px, py, 2.7 * s, 2.2 * s, tilt, BEAR_SHADE);
+        if step % 7 == 3 && step < 34 {
+            ellipse(buf, px, py, 2.9 * s, 1.1 * s, tilt, GOLD);
+        }
+    }
+    for (du, dv) in [(-4.2f32, -80.0f32), (4.2, -82.5), (-4.0, -86.0)] {
+        let (px, py) = rot_pt(du * s, dv * s);
+        ellipse(buf, px, py, 2.0 * s, 2.0 * s, 0.0, GOLD);
+    }
+    let (hx, hy) = rot_pt(0.0, -83.5 * s);
+    ellipse(buf, hx, hy, 3.8 * s, 6.2 * s, tilt + 0.12, BEAR_SHADE);
+
+    // 正三角形のバラライカ胴（外縁 BEAR_SHADE → トウヒ材 SPRUCE_LIGHT → 右半分のべっ甲ピックガード WOOD）
+    tri(
+        buf,
+        rot_pt(0.0, -29.0 * s),
+        rot_pt(-26.0 * s, 21.5 * s),
+        rot_pt(26.0 * s, 21.5 * s),
+        BEAR_SHADE,
+    );
+    tri(
+        buf,
+        rot_pt(0.0, -24.5 * s),
+        rot_pt(-22.2 * s, 18.5 * s),
+        rot_pt(22.2 * s, 18.5 * s),
+        SPRUCE_LIGHT,
+    );
+    tri(
+        buf,
+        rot_pt(1.2 * s, -21.5 * s),
+        rot_pt(1.2 * s, 5.5 * s),
+        rot_pt(14.5 * s, 5.5 * s),
+        WOOD,
+    );
+
+    // 丸いサウンドホール・ロゼッタ飾り・ブリッジ・滑らかな3本の弦
+    let (shx, shy) = rot_pt(0.0, 3.0 * s);
+    ellipse(buf, shx, shy, 5.6 * s, 5.6 * s, 0.0, RUS_RED);
+    ellipse(buf, shx, shy, 4.2 * s, 4.2 * s, 0.0, INK);
+    let (brx, bry) = rot_pt(0.0, 13.0 * s);
+    ellipse(buf, brx, bry, 9.2 * s, 1.8 * s, tilt, BEAR_SHADE);
+    for su in [-1.5f32, 0.0, 1.5] {
+        for st in 0..108 {
+            let v = (13.0 - st as f32 * 0.9) * s;
+            let (sx, sy) = rot_pt(su * s * 0.78, v);
+            blend_px(buf, sx.round() as i32, sy.round() as i32, GOLD, 185);
+        }
+    }
+}
+
+/// 左手そばでちょこんと揺れる赤頭巾のミニ「マトリョーシカ（Матрёшка）」を描く。
+fn draw_matryoshka(buf: &mut [u8], mx: f32, base_y: f32, rock: f32, frame_idx: u64, s: f32) {
+    // くびれのある木製だるま型シルエット（下胴＋上頭、真っ赤なバブーシュカ頭巾）
+    let lower_y = base_y - 18.0 * s;
+    let upper_y = base_y - 40.0 * s + rock * 0.3;
+    let ux = mx + rock;
+    ellipse(buf, mx, lower_y, 17.5 * s, 19.5 * s, 0.0, INK);
+    ellipse(buf, mx, lower_y, 16.0 * s, 18.0 * s, 0.0, RUS_RED);
+    ellipse(buf, ux, upper_y, 14.5 * s, 15.5 * s, 0.0, INK);
+    ellipse(buf, ux, upper_y, 13.0 * s, 14.0 * s, 0.0, RUS_RED);
+
+    // 頭巾の白い水玉模様と顎元の結びリボン
+    for (dx, dy) in [(-9.5f32, -5.0f32), (9.5, -5.0), (-11.0, 3.0), (11.0, 3.0), (0.0, -11.2)] {
+        ellipse(buf, ux + dx * s, upper_y + dy * s, 1.5 * s, 1.5 * s, 0.0, FUR);
+    }
+    ellipse(buf, ux - 3.5 * s, upper_y + 12.2 * s, 3.2 * s, 2.0 * s, -0.35, GOLD);
+    ellipse(buf, ux + 3.5 * s, upper_y + 12.2 * s, 3.2 * s, 2.0 * s, 0.35, GOLD);
+
+    // 丸いクリーム色の顔・金色の前髪・ぱっちり目・赤いほっぺ
+    ellipse(buf, ux, upper_y + 1.0 * s, 9.2 * s, 8.8 * s, 0.0, TIGER_CREAM);
+    ellipse(buf, ux - 3.2 * s, upper_y - 5.2 * s, 4.8 * s, 2.4 * s, -0.25, GOLD);
+    ellipse(buf, ux + 3.2 * s, upper_y - 5.2 * s, 4.8 * s, 2.4 * s, 0.25, GOLD);
+    let blink = (frame_idx + 19) % 55 >= 52;
+    for side in [-1.0f32, 1.0] {
+        let ex = ux + side * 3.6 * s;
+        let ey = upper_y + 0.8 * s;
+        if blink {
+            rect(buf, ex - 1.8 * s, ey, 3.6 * s, 1.2 * s, INK);
+        } else {
+            ellipse(buf, ex, ey, 1.7 * s, 2.0 * s, 0.0, INK);
+            ellipse(buf, ex - 0.5 * s, ey - 0.6 * s, 0.7 * s, 0.7 * s, 0.0, FUR);
+        }
+        ellipse(buf, ux + side * 5.8 * s, upper_y + 3.8 * s, 2.2 * s, 1.5 * s, 0.0, PINK);
+    }
+    ellipse(buf, ux, upper_y + 4.6 * s, 2.0 * s, 1.2 * s, 0.0, RUS_RED);
+
+    // お腹のホフロマ塗り風・金色前掛けと赤い花＋緑の葉
+    ellipse(buf, mx, lower_y + 2.0 * s, 10.5 * s, 11.5 * s, 0.0, GOLD);
+    ellipse(buf, mx - 4.5 * s, lower_y + 3.5 * s, 4.0 * s, 2.0 * s, -0.45, BAMBOO);
+    ellipse(buf, mx + 4.5 * s, lower_y + 3.5 * s, 4.0 * s, 2.0 * s, 0.45, BAMBOO);
+    for a in 0..5 {
+        let ang = (a as f32) * std::f32::consts::TAU / 5.0;
+        ellipse(
+            buf,
+            mx + ang.cos() * 3.2 * s,
+            lower_y + 1.5 * s + ang.sin() * 3.2 * s,
+            2.4 * s,
+            2.4 * s,
+            0.0,
+            RUS_RED,
+        );
+    }
+    ellipse(buf, mx, lower_y + 1.5 * s, 2.0 * s, 2.0 * s, 0.0, FUR);
+}
+
+/// ロシアモチーフ（耳当て毛皮帽ウシャンカ＋刺繍ルバシカ＋バラライカのヒグマ「ミーシカ」＋ミニマトリョーシカ）を不透明で下絵に描く。
+fn draw_russia_opaque(buf: &mut [u8], cx: f32, base_y: f32, s: f32, frame_idx: u64) {
+    let phase = (frame_idx as f32) * 0.22;
+    let sway = phase.sin() * 2.2 * s;
+    let bx = cx + sway * 0.45;
+    let hx = cx + sway;
+    let body_cy = base_y - 46.0 * s;
+    let head_cy = base_y - 120.0 * s;
+
+    // 1. 座ったヒグマの胴体（深紅のロシア民族衣装ルバシカ／コソヴォロートカ＋金刺繍帯）
+    ellipse(buf, bx, body_cy, 51.0 * s, 48.0 * s, 0.0, BEAR_SHADE);
+    ellipse(buf, bx, body_cy - 1.0 * s, 49.0 * s, 46.0 * s, 0.0, RUS_RED);
+    // コソヴォロートカ特有の左寄り縦前立てとスラヴ金刺繍＋腰の金帯
+    rect(buf, bx - 13.0 * s, body_cy - 34.0 * s, 7.5 * s, 44.0 * s, GOLD);
+    for k in 0..5 {
+        let dy = body_cy - (29.0 - k as f32 * 8.0) * s;
+        ellipse(buf, bx - 9.2 * s, dy, 2.0 * s, 2.0 * s, 0.0, RUS_BLUE);
+        ellipse(buf, bx - 9.2 * s, dy + 4.0 * s, 1.6 * s, 1.6 * s, 0.0, FUR);
+    }
+    rect(buf, bx - 44.0 * s, body_cy + 10.0 * s, 88.0 * s, 6.5 * s, GOLD);
+    rect(buf, bx - 44.0 * s, body_cy + 12.2 * s, 88.0 * s, 2.0 * s, RUS_BLUE);
+    // 胸元の白・青・赤ロシア三色旗リボンバッジ
+    rect(buf, bx + 9.0 * s, body_cy - 17.0 * s, 15.0 * s, 3.4 * s, FUR);
+    rect(buf, bx + 9.0 * s, body_cy - 13.6 * s, 15.0 * s, 3.4 * s, RUS_BLUE);
+    rect(buf, bx + 9.0 * s, body_cy - 10.2 * s, 15.0 * s, 3.4 * s, RUS_RED);
+    rect(buf, bx + 8.2 * s, body_cy - 17.8 * s, 16.6 * s, 1.0 * s, GOLD);
+
+    // どっしり座った熊の足とベージュの肉球
+    for side in [-1.0f32, 1.0] {
+        let fx = bx + side * 29.0 * s;
+        let fy = base_y - 12.0 * s;
+        ellipse(buf, fx, fy, 22.0 * s, 14.5 * s, side * 0.22, BEAR_SHADE);
+        ellipse(buf, fx, fy - 1.0 * s, 20.0 * s, 13.0 * s, side * 0.22, BEAR_BROWN);
+        ellipse(buf, fx + side * 2.5 * s, fy + 1.2 * s, 8.8 * s, 6.5 * s, 0.0, BEAR_MUZZLE);
+        for t in [-1.0f32, 0.0, 1.0] {
+            ellipse(buf, fx + side * 2.5 * s + t * 6.6 * s, fy - 7.8 * s, 2.8 * s, 2.8 * s, 0.0, BEAR_MUZZLE);
+        }
+    }
+
+    // 2. 左手そば（下部ステータス帯より上で全身くっきり見える高さ）に抱えた赤頭巾マトリョーシカ
+    ellipse(buf, bx - 39.0 * s, body_cy - 2.0 * s, 14.0 * s, 25.0 * s, 0.45, RUS_RED);
+    let m_rock = (phase * 1.35).cos() * 1.6 * s;
+    draw_matryoshka(buf, bx - 54.0 * s, base_y - 26.0 * s, m_rock, frame_idx, s);
+    ellipse(buf, bx - 40.0 * s, body_cy + 14.0 * s, 10.5 * s, 9.0 * s, 0.20, BEAR_BROWN);
+
+    // 3. 右手前に構えた三角胴のバラライカ（Балалайка）＋弦をかき鳴らす右手
+    let b_tilt = 0.20 + 0.05 * (phase * 1.4).sin();
+    let strum = (phase * 2.6).sin() * 2.0 * s;
+    draw_balalaika(buf, bx + 48.0 * s, base_y - 68.0 * s, b_tilt, s);
+    ellipse(buf, bx + 33.0 * s, body_cy - 7.0 * s, 13.0 * s, 22.0 * s, -0.78, RUS_RED);
+    ellipse(buf, bx + 41.0 * s, body_cy - 14.0 * s + strum, 10.0 * s, 8.5 * s, -0.35, BEAR_SHADE);
+    ellipse(buf, bx + 41.0 * s, body_cy - 14.5 * s + strum, 8.8 * s, 7.4 * s, -0.35, BEAR_BROWN);
+
+    // 4. 丸いヒグマの耳（ウシャンカの両脇からのぞく）
+    for side in [-1.0f32, 1.0] {
+        let ex = hx + side * 39.0 * s;
+        let ey = head_cy - 30.0 * s;
+        ellipse(buf, ex, ey, 14.0 * s, 14.0 * s, 0.0, BEAR_SHADE);
+        ellipse(buf, ex, ey, 11.8 * s, 11.8 * s, 0.0, BEAR_BROWN);
+        ellipse(buf, ex, ey + 1.0 * s, 6.2 * s, 6.2 * s, 0.0, BEAR_MUZZLE);
+    }
+
+    // 5. ミーシカの丸くて優しいヒグマ顔
+    ellipse(buf, hx, head_cy, 48.0 * s, 40.0 * s, 0.0, BEAR_SHADE);
+    ellipse(buf, hx, head_cy - 1.0 * s, 46.0 * s, 38.0 * s, 0.0, BEAR_BROWN);
+    for side in [-1.0f32, 1.0] {
+        ellipse(buf, hx + side * 24.0 * s, head_cy + 11.0 * s, 21.0 * s, 17.0 * s, 0.0, BEAR_BROWN);
+    }
+    // ぷっくりしたベージュの口周り（マズル）・黒い鼻・にっこり口・ほっぺ
+    ellipse(buf, hx, head_cy + 14.5 * s, 20.0 * s, 14.5 * s, 0.0, BEAR_MUZZLE);
+    ellipse(buf, hx, head_cy + 8.5 * s, 8.2 * s, 5.6 * s, 0.0, INK);
+    ellipse(buf, hx - 2.0 * s, head_cy + 7.2 * s, 2.5 * s, 1.4 * s, -0.2, SHADE);
+    rect(buf, hx - 1.0 * s, head_cy + 13.0 * s, 2.0 * s, 6.5 * s, INK);
+    for side in [-1.0f32, 1.0] {
+        let mx = hx + side * 5.8 * s;
+        let my = head_cy + 19.5 * s;
+        ellipse(buf, mx, my, 5.8 * s, 3.8 * s, 0.0, INK);
+        ellipse(buf, mx, my - 1.6 * s, 4.4 * s, 3.0 * s, 0.0, BEAR_MUZZLE);
+        ellipse(buf, hx + side * 31.0 * s, head_cy + 13.5 * s, 6.8 * s, 4.4 * s, 0.0, PINK);
+    }
+    // つぶらな瞳（まばたき付き）
+    let blink = frame_idx % 50 >= 47;
+    for side in [-1.0f32, 1.0] {
+        let ex = hx + side * 17.5 * s;
+        let ey = head_cy - 2.0 * s;
+        if blink {
+            rect(buf, ex - 5.0 * s, ey - 1.0 * s, 10.0 * s, 2.4 * s, INK);
+        } else {
+            ellipse(buf, ex, ey, 6.2 * s, 6.8 * s, 0.0, INK);
+            ellipse(buf, ex - 1.8 * s, ey - 2.0 * s, 2.0 * s, 2.0 * s, 0.0, FUR);
+            ellipse(buf, ex + 1.4 * s, ey + 1.8 * s, 1.0 * s, 1.0 * s, 0.0, FUR);
+        }
+    }
+
+    // 6. ロシアの冬帽「ウシャンカ（Ушанка）」（両頬の横に垂れるふわふわ耳当て＋もこもこ前庇＋金縁の赤い星章）
+    let hat_y = head_cy - 32.0 * s;
+    // オリーブ色のキルティング頭頂部
+    ellipse(buf, hx, hat_y - 10.0 * s, 40.0 * s, 19.0 * s, 0.0, INK);
+    ellipse(buf, hx, hat_y - 10.0 * s, 38.0 * s, 17.5 * s, 0.0, USHANKA_CROWN);
+    // 両脇に垂れ下がるもこもこ毛皮の耳当てフラップ（揺れに追従）
+    let flap_sway = (phase * 1.2).sin() * 1.5 * s;
+    for side in [-1.0f32, 1.0] {
+        let fx = hx + side * 44.5 * s + flap_sway * 0.4;
+        let fy = hat_y + 21.0 * s;
+        ellipse(buf, fx, fy, 10.5 * s, 22.0 * s, side * -0.10, INK);
+        ellipse(buf, fx, fy, 9.0 * s, 20.5 * s, side * -0.10, USHANKA_FUR);
+        ellipse(buf, fx - side * 1.5 * s, fy - 3.0 * s, 6.0 * s, 14.5 * s, side * -0.10, USHANKA_LIGHT);
+        // 耳当て先端の結び紐
+        rect(buf, fx - 1.0 * s, fy + 19.5 * s, 2.0 * s, 7.5 * s, INK);
+    }
+    // 分厚くもこもこした銀灰色の羊毛フロントバイザー（丸い毛束を重ねて毛皮感を出す）
+    ellipse(buf, hx, hat_y - 1.0 * s, 45.0 * s, 14.5 * s, 0.0, INK);
+    ellipse(buf, hx, hat_y - 1.0 * s, 43.2 * s, 12.8 * s, 0.0, USHANKA_FUR);
+    for p in -3i32..=3 {
+        let px = hx + (p as f32) * 11.0 * s;
+        let py = hat_y - 1.5 * s + ((p.abs() % 2) as f32) * 1.2 * s;
+        ellipse(buf, px, py, 9.5 * s, 9.8 * s, 0.0, USHANKA_LIGHT);
+    }
+    // 正面の金縁・赤い五芒星コカルダ（帽章）
+    let star_y = hat_y - 2.0 * s;
+    ellipse(buf, hx, star_y, 8.2 * s, 8.2 * s, 0.0, GOLD);
+    ellipse(buf, hx, star_y, 6.6 * s, 6.6 * s, 0.0, USHANKA_FUR);
+    for k in 0..5 {
+        let ang = -std::f32::consts::FRAC_PI_2 + (k as f32) * std::f32::consts::TAU / 5.0;
+        ellipse(
+            buf,
+            hx + ang.cos() * 3.0 * s,
+            star_y + ang.sin() * 3.0 * s,
+            2.4 * s,
+            4.2 * s,
+            ang + std::f32::consts::FRAC_PI_2,
+            RUS_RED,
+        );
+    }
+    ellipse(buf, hx, star_y, 2.8 * s, 2.8 * s, 0.0, RUS_RED);
+}
+
 fn draw_opaque_for(motif: LangMotif, buf: &mut [u8], cx: f32, base_y: f32, s: f32, frame_idx: u64) {
     match motif {
         LangMotif::China => draw_panda_opaque(buf, cx, base_y, s, frame_idx),
         LangMotif::Korea => draw_korea_opaque(buf, cx, base_y, s, frame_idx),
         LangMotif::America => draw_america_opaque(buf, cx, base_y, s, frame_idx),
+        LangMotif::Russia => draw_russia_opaque(buf, cx, base_y, s, frame_idx),
     }
 }
 
@@ -811,6 +1078,45 @@ mod tests {
             assert!(flame > 350, "torch flame & gold {flame}");
             assert!(navy > 120, "stars & stripes navy canton {navy}");
             assert!(usa_red > 100, "stars & stripes crimson stripes {usa_red}");
+        }
+    }
+
+    #[test]
+    fn russian_mishka_wears_ushanka_holds_balalaika_with_matryoshka_and_stays_in_bounds() {
+        assert_eq!(LangMotif::from_leak_lang("ru"), LangMotif::Russia);
+        assert_eq!(LangMotif::from_leak_lang("RU"), LangMotif::Russia);
+
+        for f_idx in [0u64, 14, 33, 48] {
+            let mut buf = frame();
+            draw_motif(&mut buf, 640, 468, 1.0, f_idx, 1.0, LangMotif::Russia);
+            let (x0, y0, x1, y1) = bounds(640, 468, 1.0);
+            let (mut bear, mut ushanka, mut tunic_red, mut spruce, mut outside) = (0, 0, 0, 0, 0);
+            for y in 0..HEIGHT as i32 {
+                for x in 0..WIDTH as i32 {
+                    let i = ((y as usize) * WIDTH + x as usize) * 3;
+                    let px = [buf[i], buf[i + 1], buf[i + 2]];
+                    if px == [40, 40, 40] {
+                        continue;
+                    }
+                    if x < x0 || x >= x1 || y < y0 || y >= y1 {
+                        outside += 1;
+                    }
+                    if px == BEAR_BROWN || px == BEAR_SHADE || px == BEAR_MUZZLE {
+                        bear += 1;
+                    } else if px == USHANKA_FUR || px == USHANKA_LIGHT || px == USHANKA_CROWN {
+                        ushanka += 1;
+                    } else if px == RUS_RED {
+                        tunic_red += 1;
+                    } else if px == SPRUCE_LIGHT {
+                        spruce += 1;
+                    }
+                }
+            }
+            assert_eq!(outside, 0, "Russian motif must fit strictly inside bounds() at frame {f_idx}");
+            assert!(bear > 3000, "mishka bear fur {bear}");
+            assert!(ushanka > 1800, "ushanka fur hat {ushanka}");
+            assert!(tunic_red > 3000, "kosovorotka tunic & matryoshka scarf {tunic_red}");
+            assert!(spruce > 280, "triangular balalaika spruce body {spruce}");
         }
     }
 

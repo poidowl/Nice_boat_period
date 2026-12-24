@@ -318,6 +318,13 @@ fn is_hangul_char(ch: char) -> bool {
         || (0x3130..=0x318F).contains(&cp)
 }
 
+fn is_cyrillic_char(ch: char) -> bool {
+    let cp = ch as u32;
+    (0x0400..=0x052F).contains(&cp)
+        || (0x2DE0..=0x2DFF).contains(&cp)
+        || (0xA640..=0xA69F).contains(&cp)
+}
+
 /// Parse one spool file body. `None` = malformed (the file is removed and acked as dropped).
 pub fn parse_line(body: &str) -> Option<ManzaiLine> {
     let seq = json_u64(body, "seq")?;
@@ -367,11 +374,14 @@ pub fn parse_line(body: &str) -> Option<ManzaiLine> {
                 Some("ko") => "ko".to_string(),
                 Some("zh") => "zh".to_string(),
                 Some("en") => "en".to_string(),
+                Some("ru") => "ru".to_string(),
                 _ => {
                     let disp = json_str(body, "text").unwrap_or_default();
                     let disp = disp.split_once('｜').map(|(d, _)| d).unwrap_or(&disp);
                     if disp.chars().any(is_hangul_char) {
                         "ko".to_string()
+                    } else if disp.chars().any(is_cyrillic_char) {
+                        "ru".to_string()
                     } else if json_f64(body, "zh_start").is_some() {
                         "zh".to_string()
                     } else {
@@ -1332,6 +1342,21 @@ mod tests {
         let body2 = r#"{"seq":2,"speaker":"Mac","text":"テスト"}"#;
         let line2 = parse_line(body2).unwrap();
         assert_eq!(line2.wav, None);
+    }
+
+    #[test]
+    fn parse_line_reads_and_infers_russian_cyrillic_leak_lang() {
+        let explicit = r#"{"seq":1,"speaker":"Mac","text":"ワシの冷蔵庫はприветやで","zh_start":0.47,"zh_end":0.87,"leak_lang":"ru"}"#;
+        let l1 = parse_line(explicit).unwrap();
+        assert_eq!(l1.zh_start, Some(0.47));
+        assert_eq!(l1.leak_lang, "ru");
+        assert_eq!(crate::panda::LangMotif::from_leak_lang(&l1.leak_lang), crate::panda::LangMotif::Russia);
+
+        // Legacy spool entry with zh_start but omitted leak_lang auto-infers Russia from Cyrillic chars
+        let inferred = r#"{"seq":2,"speaker":"PC","text":"ボクのхорошоなコード","zh_start":0.23,"zh_end":0.69}"#;
+        let l2 = parse_line(inferred).unwrap();
+        assert_eq!(l2.zh_start, Some(0.23));
+        assert_eq!(l2.leak_lang, "ru");
     }
 
     #[test]
