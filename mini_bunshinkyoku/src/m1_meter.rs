@@ -764,7 +764,7 @@ pub fn paint_build_stamp(buf: &mut [u8], text: &str) -> Option<(i32, i32, i32, i
 
 const AIERU_LABEL: &str = "機械学習素材提供　VOICEVOX:あいえるたん";
 
-pub fn aieru_active() -> Option<bool> {
+fn aieru_active() -> Option<bool> {
     use crate::manzai::json_str;
     let home = PathBuf::from(std::env::var_os("HOME")?).join(".local/share/nukumi-genesis");
     let pointer = std::fs::read_to_string(home.join("engines/Genesis.json")).ok()?;
@@ -798,6 +798,10 @@ fn paint_aieru_credit(buf: &mut [u8]) {
 
 /// Draws whatever is switched on. Cheap: one tiny struct copy, two small blits.
 pub fn draw(buf: &mut [u8], frame_idx: u64) {
+    draw_with_voice(buf, frame_idx, "");
+}
+
+pub fn draw_with_voice(buf: &mut [u8], frame_idx: u64, voice: &str) {
     if frame_idx % FPS as u64 == 0 {
         refresh_file_switches();
     }
@@ -807,7 +811,14 @@ pub fn draw(buf: &mut [u8], frame_idx: u64) {
     if clock_on() {
         paint_clock(buf, &jst_now());
     }
-    if WORK_DIR.get().is_some() && aieru_active() == Some(true) {
+    // Follow an in-flight MC line across the time boundary, including Japanese fallback.
+    let credit = match voice {
+        "MC / EN-KOE1 Night" => false,
+        "Genesis / Kokoro / FS01 / Aieru" => true,
+        _ => WORK_DIR.get().is_some_and(|dir| !night_english_mode_active(dir))
+            && aieru_active() == Some(true),
+    };
+    if credit {
         paint_aieru_credit(buf);
     }
     if stamp_on() {

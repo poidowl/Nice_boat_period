@@ -2303,9 +2303,7 @@ fn synth_utterance(
     } else {
         english.trim()
     };
-    // The English night voice would bypass the selected Japanese Genesis MC.
     let night_en_timed = if night_english
-        && !(opts.talk_mc && mini_bunshinkyoku::m1_meter::aieru_active() == Some(true))
         && !is_band
         && state == AirState::Live
         && beep_readings.is_empty()

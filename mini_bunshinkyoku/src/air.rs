@@ -996,7 +996,7 @@ impl AirEngine {
                 if crate::stage::left_status_on() {
                     crate::interview_status::draw(&mut frame_buf);
                 }
-                crate::m1_meter::draw(&mut frame_buf, frame_idx);
+                crate::m1_meter::draw_with_voice(&mut frame_buf, frame_idx, voice_now);
                 if playing || state != AirState::Live { ear_hold = None; }
                 if state == AirState::Live {
                     if let Some((board, cursor)) = ear_now {
