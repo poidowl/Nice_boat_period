@@ -781,7 +781,9 @@ impl ManzaiGate {
             let path = files.first()?.clone();
             let body = fs::read_to_string(&path).unwrap_or_default();
             let parsed = parse_line(&body);
-            if mc_only && (!self.on || !self.mc_on || !matches!(&parsed, Some(l) if l.kind == LineKind::Mc)) {
+            // Both scripted ("mc") and live ("llm") commentary use the MC voice.
+            if mc_only && (!self.on || !self.mc_on || !matches!(&parsed, Some(l)
+                if l.kind != LineKind::Band && crate::roles::role_of(&l.speaker) == crate::roles::Role::Mc)) {
                 return None;
             }
             let _ = fs::remove_file(&path);
@@ -1108,6 +1110,7 @@ mod tests {
     #[test]
     fn mc_ahead_preserves_spool_order() {
         let work = tmp_work("mc_ahead");
+        put(&work, 3, r#"{"seq":3,"speaker":"司会","text":"三番目","kind":"llm"}"#);
         put(&work, 1, r#"{"seq":1,"speaker":"Mac","text":"一番目","kind":"llm"}"#);
         put(&work, 2, r#"{"seq":2,"speaker":"司会","text":"二番目","kind":"mc"}"#);
         let mut g = ManzaiGate::new(&work);
@@ -1115,7 +1118,8 @@ mod tests {
         assert!(g.take_mc_ahead(t).is_none());
         assert_eq!(g.take_next(t).unwrap().seq, 1);
         assert_eq!(g.take_mc_ahead(t + 2 * POLL_EVERY).unwrap().seq, 2);
-        assert!(g.take_next(t + 3 * POLL_EVERY).is_none());
+        assert_eq!(g.take_mc_ahead(t + 3 * POLL_EVERY).unwrap().seq, 3);
+        assert!(g.take_next(t + 4 * POLL_EVERY).is_none());
         let _ = fs::remove_dir_all(work);
     }
 

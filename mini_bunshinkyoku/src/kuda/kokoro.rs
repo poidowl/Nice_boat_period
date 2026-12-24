@@ -120,9 +120,9 @@ fn fs01(input: String) -> Result<(Vec<u8>, &'static str), &'static str> {
                     if n as u64 > LIMIT { return Err(std::io::ErrorKind::InvalidData.into()); }
                     let mut bytes = vec![0; n as usize];
                     rx.read_exact(&mut bytes)?;
-                    // Retry only a transient local reader failure while covered by prior audio.
-                    if bytes == [2] && attempt == 0 && timeout > Duration::from_millis(1500)
-                        && deadline.saturating_duration_since(Instant::now()) > Duration::from_millis(800) {
+                    // Retry only a transient local reader failure within the original deadline.
+                    if bytes == [2] && attempt == 0
+                        && deadline.saturating_duration_since(Instant::now()) > Duration::from_millis(500) {
                         continue;
                     }
                     return Ok((tx, rx, bytes));
