@@ -327,7 +327,7 @@ for ln in tail_lines(log_path):
     except ValueError:
         continue
     seq, ts = e.get("seq"), e.get("ts_ms")
-    if e.get("ev") in ("line", "mc") and isinstance(seq, int) and seq > 0 \
+    if e.get("ev") in ("line", "mc", "house_band") and isinstance(seq, int) and seq > 0 \
             and isinstance(ts, (int, float)) and now_ms - ts <= max_age_ms:
         written.add(seq)
 
