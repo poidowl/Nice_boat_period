@@ -597,6 +597,46 @@ pub fn mix_balalaika_samples(
 
 /// Compute normalized mouth opening `0.0..=1.0` for a PCM audio chunk (`800` samples @ 24 kHz / 30 fps).
 pub fn chunk_mouth_open(chunk: &[i16]) -> f32 {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        // SAFETY: the Blood leaf borrows exactly these i16 samples for this call.
+        // The pointer is aligned even for an empty slice, which is never read.
+        unsafe { station_blood_mouth(chunk.as_ptr(), chunk.len()) }
+    }
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    mouth_reference(chunk)
+}
+
+// The generated Apple silicon leaf is linked directly into the station.
+// No compiler, dynamic library or Blood runtime is needed at deployment.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+core::arch::global_asm!(include_str!("blood_mouth/mouth.s"), options(raw));
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+extern "C" {
+    fn station_blood_mouth(ptr: *const i16, len: usize) -> f32;
+}
+
+#[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn blood_mouth_matches_rust_bits() {
+    let mut state = 12345u32;
+    let mut pcm = [0i16; 800];
+    for frame in 0..4096 {
+        for s in &mut pcm {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            *s = (((state >> 16) as i32 - 32768) / (1 + frame % 128)) as i16;
+        }
+        if frame < 100 { pcm.fill(if frame == 0 { 0 } else { 345 + frame as i16 }); }
+        assert_eq!(chunk_mouth_open(&pcm).to_bits(), mouth_reference(&pcm).to_bits());
+    }
+    for len in [0, 1, 31, 32, 799] {
+        assert_eq!(chunk_mouth_open(&pcm[..len]).to_bits(), mouth_reference(&pcm[..len]).to_bits());
+    }
+}
+
+#[cfg(any(test, not(all(target_os = "macos", target_arch = "aarch64"))))]
+fn mouth_reference(chunk: &[i16]) -> f32 {
     if chunk.is_empty() {
         return 0.0;
     }

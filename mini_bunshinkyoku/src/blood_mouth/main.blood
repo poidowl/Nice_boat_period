@@ -1,0 +1,15 @@
+namespace mouthbench;
+@export("mouth")
+pub fn mouth(chunk: [i16]) -> f32 {
+    if chunk.len == 0 { return 0.0f32; }
+    let sq_sum: f64 = 0.0;
+    for i: u64 in 0..chunk.len {
+        let s = chunk[i];
+        let v: f64 = s.to_f64() / 32768.0;
+        sq_sum += v * v;
+    }
+    let rms = (sq_sum / chunk.len.to_f64()).sqrt().to_f32();
+    if rms < 0.012f32 { return 0.0f32; }
+    return ((rms - 0.012f32) * 7.5f32).clamp(0.0f32, 1.0f32);
+}
+pub fn main() -> u8 { let pcm: [i16; 1] = [0]; return mouth(pcm[0..1]).to_u8(); }

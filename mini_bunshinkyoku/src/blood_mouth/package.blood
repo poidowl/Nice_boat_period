@@ -1,0 +1,1 @@
+Package { name: "mouthbench", ffi: Ffi { symbols: ["mouth"] } }
