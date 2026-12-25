@@ -217,6 +217,9 @@ def load_special(work) -> dict | None:
     try:
         d = json.loads(p.read_text(encoding="utf-8"))
         if isinstance(d, dict):
+            # Keep the operator's fallback intact while the duo chooses ornaments.
+            if d.get("duo_ornaments") is True and cx.christmas_ornament_mode(work):
+                return None
             if d.get("theme") and d.get("goal"):
                 return d
             ser = d.get("series")
