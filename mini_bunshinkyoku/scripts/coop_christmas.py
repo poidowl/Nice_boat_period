@@ -100,10 +100,15 @@ def manifest_path(work) -> Path:
 def classify_ornament_theme(theme: str = "", goal: str = "", title_ja: str = "", subject: str = "") -> str:
     """作品の題名・ゴールから正規化テーマキーを返す（同じテーマ被り判定用）。"""
     blob = " ".join(s for s in (title_ja, subject, theme, goal) if s).lower()
-    for key, words in _THEME_KEYWORDS:
-        for w in words:
-            if w in blob:
-                return key
+    for field in (theme, title_ja, subject, goal):
+        value = (field or "").lower()
+        for key, words in _THEME_KEYWORDS:
+            for w in words:
+                if w.isascii():
+                    if re.search(r"(?<![a-z])" + re.escape(w) + r"s?(?![a-z])", value):
+                        return key
+                elif w in value:
+                    return key
     # キーワード表に無い独自モチーフは英数字スラッグ先頭語をキーにする
     ascii_words = re.findall(r"[a-z]{3,}", blob)
     stop = {"christmas", "xmas", "ornament", "festive", "holiday", "glowing", "cute", "the", "and", "with", "for"}

@@ -34,6 +34,20 @@ class CoopChristmasTest(unittest.TestCase):
         self.assertEqual(cx.classify_ornament_theme(title_ja="黄金のジングルベル"), "bell")
         self.assertEqual(cx.classify_ornament_theme(theme="Holly Wreath"), "wreath")
 
+    def test_words_and_main_subject(self):
+        self.assertNotEqual(cx.classify_ornament_theme(goal="Create whatever"), "hat")
+        self.assertEqual(cx.classify_ornament_theme(theme="Hats"), "hat")
+        self.assertEqual(cx.classify_ornament_theme(theme="Golden bells", goal="on a tree"), "bell")
+
+    def test_duo_ornaments_yield_back_to_fixed_theme(self):
+        import manzai_coop as cp
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            (work / "coop_special.json").write_text('{"theme":"free","goal":"create","duo_ornaments":true}')
+            self.assertIsNone(cp.load_special(work))
+            (work / "christmas_decor.off").touch()
+            self.assertEqual(cp.load_special(work)["theme"], "free")
+
     def test_duplicate_theme_promotes_new_and_demotes_old_to_mini(self):
         with tempfile.TemporaryDirectory() as td:
             work = Path(td)
