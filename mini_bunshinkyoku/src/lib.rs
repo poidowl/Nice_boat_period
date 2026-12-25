@@ -4,6 +4,7 @@ pub mod audio;
 pub mod avatar;
 pub mod browser_src;
 pub mod build_stamp;
+pub mod christmas;
 pub mod factcheck;
 pub mod flash;
 pub mod fuse;
