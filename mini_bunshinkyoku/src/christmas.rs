@@ -70,68 +70,28 @@ pub struct OrnamentSnap {
 #[derive(Default)]
 struct OrnamentCache {
     sig: Option<(u64, SystemTime)>,
-    snap: Arc<OrnamentSnap>,
+    snap: Arc<Gallery>,
 }
 
-#[derive(Clone, Copy)]
-struct Slot {
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-    string_top_y: i32,
-}
-
-/// 14 prominent "cluttered festive" spots around the edges, studio ceiling, and bottom strip.
-/// Every slot strictly avoids the M1 meter (870..1270, 564..676), JST clock (890..1270, 2..34),
-/// build stamp (870..1270, 694..720), and Japanese subtitle text (445..835, 528..676).
+// Centre x/y, width and clockwise tilt. Newest prints sit on top.
+// Two cascading piles leave the live drawing, clock, credits and caption text open.
+type Slot = (i32, i32, i32, i32);
 const FEATURED_SLOTS: &[Slot] = &[
-    Slot { x: 872, y: 52, w: 76, h: 66, string_top_y: 36 },     // Studio ceiling left
-    Slot { x: 1188, y: 52, w: 76, h: 66, string_top_y: 36 },    // Studio ceiling right
-    Slot { x: 354, y: 598, w: 76, h: 66, string_top_y: 582 },   // Left col bottom-right (beside subtitle)
-    Slot { x: 358, y: 14, w: 70, h: 60, string_top_y: 2 },      // Left col top-right
-    Slot { x: 1028, y: 50, w: 74, h: 64, string_top_y: 36 },    // Studio ceiling centre
-    Slot { x: 270, y: 636, w: 74, h: 64, string_top_y: 622 },   // Left col bottom
-    Slot { x: 10, y: 624, w: 74, h: 64, string_top_y: 610 },    // Left col bottom-left
-    Slot { x: 186, y: 642, w: 74, h: 64, string_top_y: 628 },   // Left col bottom mid-right
-    Slot { x: 96, y: 634, w: 74, h: 64, string_top_y: 620 },    // Left col bottom mid-left
-    Slot { x: 356, y: 520, w: 74, h: 64, string_top_y: 506 },   // Left col right lower-mid
-    Slot { x: 358, y: 444, w: 72, h: 62, string_top_y: 430 },   // Left col right mid
-    Slot { x: 1190, y: 484, w: 74, h: 64, string_top_y: 472 },  // Studio right above M1 meter
-    Slot { x: 874, y: 484, w: 74, h: 64, string_top_y: 472 },   // Studio left above M1 meter
-    Slot { x: 614, y: 682, w: 50, h: 36, string_top_y: 682 },   // Centre bottom diorama showcase
+    (339, 381, 246, -16), (914, 158, 216, 13), (152, 486, 213, 19),
+    (328, 576, 201, 11), (1074, 141, 178, -14), (1220, 204, 184, -11),
+    (911, 469, 140, -17), (101, 308, 178, 17), (311, 228, 154, 16),
+    (83, 570, 120, -21), (1225, 468, 144, -9), (178, 621, 123, -8),
+    (904, 298, 104, 19), (203, 273, 121, -22),
 ];
-
-/// 24 tiny discreet spots for older duplicate-theme pieces ("どっかちっこくして目立たんとこうつす").
 const MINI_SLOTS: &[Slot] = &[
-    // Thin vertical gutter between centre & right studio (x=845..863)
-    Slot { x: 844, y: 62, w: 20, h: 18, string_top_y: 56 },
-    Slot { x: 844, y: 112, w: 20, h: 18, string_top_y: 106 },
-    Slot { x: 844, y: 162, w: 20, h: 18, string_top_y: 156 },
-    Slot { x: 844, y: 212, w: 20, h: 18, string_top_y: 206 },
-    Slot { x: 844, y: 262, w: 20, h: 18, string_top_y: 256 },
-    Slot { x: 844, y: 312, w: 20, h: 18, string_top_y: 306 },
-    Slot { x: 844, y: 362, w: 20, h: 18, string_top_y: 356 },
-    Slot { x: 844, y: 412, w: 20, h: 18, string_top_y: 406 },
-    Slot { x: 844, y: 462, w: 20, h: 18, string_top_y: 456 },
-    Slot { x: 844, y: 512, w: 20, h: 18, string_top_y: 506 },
-    Slot { x: 844, y: 562, w: 20, h: 18, string_top_y: 556 },
-    Slot { x: 844, y: 612, w: 20, h: 18, string_top_y: 606 },
-    Slot { x: 844, y: 662, w: 20, h: 18, string_top_y: 656 },
-    // Far-left quiet strip tucked near the edge (x=6..34)
-    Slot { x: 6, y: 578, w: 28, h: 24, string_top_y: 572 },
-    Slot { x: 6, y: 544, w: 28, h: 24, string_top_y: 538 },
-    Slot { x: 6, y: 510, w: 28, h: 24, string_top_y: 504 },
-    Slot { x: 6, y: 476, w: 28, h: 24, string_top_y: 470 },
-    Slot { x: 6, y: 442, w: 28, h: 24, string_top_y: 436 },
-    // Quiet tucked corners along the centre bottom snow edge
-    Slot { x: 526, y: 690, w: 28, h: 24, string_top_y: 686 },
-    Slot { x: 560, y: 692, w: 28, h: 24, string_top_y: 688 },
-    Slot { x: 676, y: 692, w: 28, h: 24, string_top_y: 688 },
-    Slot { x: 710, y: 690, w: 28, h: 24, string_top_y: 686 },
-    // Very bottom left corners
-    Slot { x: 40, y: 692, w: 26, h: 22, string_top_y: 688 },
-    Slot { x: 398, y: 692, w: 26, h: 22, string_top_y: 688 },
+    (398, 217, 113, -24), (865, 287, 101, 16), (105, 347, 112, 21),
+    (200, 385, 73, 12), (1210, 304, 82, -15), (68, 241, 65, 21),
+    (411, 185, 61, 14), (983, 230, 65, -21), (249, 667, 59, 13),
+    (1262, 379, 77, 14), (166, 196, 64, -22), (11, 303, 63, -9),
+    (278, 147, 67, -16), (845, 241, 50, 11), (796, 70, 78, -9),
+    (409, 103, 76, 19), (1177, 82, 62, 15), (23, 171, 50, 11),
+    (876, 75, 57, -15), (452, 80, 57, 14), (953, 340, 49, -12),
+    (1014, 500, 56, 18), (1216, 92, 60, -21), (1261, 256, 56, 12),
 ];
 
 fn env_value_allows(val: Option<&str>) -> bool {
@@ -169,7 +129,7 @@ pub fn draw(buf: &mut [u8], frame_idx: u64) {
         return;
     }
     let snap = poll_ornaments(frame_idx);
-    draw_with_ornaments(buf, frame_idx, &snap);
+    draw_gallery(buf, frame_idx, &snap);
 }
 
 /// Unconditionally paints the base Christmas overlay (no external ornaments).
@@ -179,6 +139,10 @@ pub fn draw_always(buf: &mut [u8], frame_idx: u64) {
 
 /// Unconditionally paints the base Christmas overlay + the given ornament snapshot.
 pub fn draw_with_ornaments(buf: &mut [u8], frame_idx: u64, snap: &OrnamentSnap) {
+    draw_gallery(buf, frame_idx, &Gallery::new(snap));
+}
+
+fn draw_gallery(buf: &mut [u8], frame_idx: u64, gallery: &Gallery) {
     if buf.len() < WIDTH * HEIGHT * 3 {
         return;
     }
@@ -208,14 +172,8 @@ pub fn draw_with_ornaments(buf: &mut [u8], frame_idx: u64, snap: &OrnamentSnap) 
     draw_left_bottom_snow_edge(buf, t);
     draw_centre_bottom_diorama(buf, frame_idx, t);
 
-    // 7. Discreet tiny demoted duplicate-theme ornaments tucked into the margins.
-    for (idx, orn) in snap.mini.iter().take(MINI_SLOTS.len()).enumerate() {
-        draw_ornament_badge(buf, orn, MINI_SLOTS[idx], idx, t, true);
-    }
-
-    // 8. Prominent handmade ornaments coded by Mac & PC hung around the screen edges!
-    for (idx, orn) in snap.featured.iter().take(FEATURED_SLOTS.len()).enumerate() {
-        draw_ornament_badge(buf, orn, FEATURED_SLOTS[idx], idx, t, false);
+    for (offset, row) in &gallery.rows {
+        buf[*offset..*offset + row.len()].copy_from_slice(row);
     }
 
     // 9. Corner holly clusters (leaves + 3 red berries) framing the screen corners and studio ceiling.
@@ -231,7 +189,7 @@ pub fn draw_with_ornaments(buf: &mut [u8], frame_idx: u64, snap: &OrnamentSnap) 
 
 // --------------------------------------------------------------------------- ornament manifest loader
 
-fn poll_ornaments(frame_idx: u64) -> Arc<OrnamentSnap> {
+fn poll_ornaments(frame_idx: u64) -> Arc<Gallery> {
     let cache = ORNAMENTS.get_or_init(|| Mutex::new(OrnamentCache::default()));
     let should_poll = frame_idx % ((FPS as u64) * 2) == 0;
     if !should_poll {
@@ -241,7 +199,7 @@ fn poll_ornaments(frame_idx: u64) -> Arc<OrnamentSnap> {
             .unwrap_or_default();
     }
     let Some(work) = WORK_DIR.get() else {
-        return Arc::new(OrnamentSnap::default());
+        return Arc::new(Gallery::default());
     };
     let dir = work.join("christmas_ornaments");
     let mpath = dir.join("manifest.json");
@@ -253,7 +211,7 @@ fn poll_ornaments(frame_idx: u64) -> Arc<OrnamentSnap> {
         return g.snap.clone();
     }
     g.sig = sig;
-    g.snap = Arc::new(load_ornaments_from_dir(&dir));
+    g.snap = Arc::new(Gallery::new(&load_ornaments_from_dir(&dir)));
     g.snap.clone()
 }
 
@@ -383,112 +341,57 @@ fn parse_ornament_item(dir: &Path, obj: &str) -> Option<Ornament> {
     })
 }
 
-fn draw_ornament_badge(buf: &mut [u8], orn: &Ornament, slot: Slot, idx: usize, t: f32, mini: bool) {
-    let sway = if mini {
-        0
-    } else {
-        ((t * 1.65 + idx as f32 * 1.13).sin() * 2.0).round() as i32
-    };
-    let x0 = slot.x + sway;
-    let y0 = slot.y;
-    let w = slot.w;
-    let h = slot.h;
-    let cx = x0 + w / 2;
-
-    // Hanging golden string & top ornament cap
-    if slot.string_top_y < y0 {
-        let str_alpha = if mini { 120 } else { 195 };
-        for sy in slot.string_top_y..y0 {
-            blend_px(buf, cx, sy, GOLD, str_alpha);
-        }
-        if !mini {
-            fill_rect(buf, cx - 4, y0 - 4, 9, 4, GOLD, 240);
-            fill_rect(buf, cx - 2, y0 - 6, 5, 2, GOLD_BRIGHT, 230);
-        }
-    }
-
-    // Soft drop shadow
-    let corner = if mini { 3 } else { 8 };
-    let border = if mini { 1 } else { 2 };
-    let frame_col = FRAME_PALETTE[idx % FRAME_PALETTE.len()];
-    let max_alpha: u8 = if mini { 188 } else { 246 };
-    let dark_alpha: u8 = if mini { 135 } else { 185 };
-
-    for dy in 0..h {
-        for dx in 0..w {
-            // Rounded rectangle mask
-            let rx = if dx < corner {
-                corner - dx
-            } else if dx >= w - corner {
-                dx - (w - corner - 1)
-            } else {
-                0
-            };
-            let ry = if dy < corner {
-                corner - dy
-            } else if dy >= h - corner {
-                dy - (h - corner - 1)
-            } else {
-                0
-            };
-            if rx * rx + ry * ry > corner * corner {
-                continue;
-            }
-            let on_outer = dx < border
-                || dx >= w - border
-                || dy < border
-                || dy >= h - border
-                || (rx > 0 && ry > 0 && rx * rx + ry * ry > (corner - border).max(0).pow(2));
-            if on_outer {
-                blend_px(buf, x0 + dx, y0 + dy, frame_col, if mini { 175 } else { 242 });
-                continue;
-            }
-            if !mini
-                && (dx == border || dx == w - border - 1 || dy == border || dy == h - border - 1)
-            {
-                blend_px(buf, x0 + dx, y0 + dy, GOLD_BRIGHT, 200);
-                continue;
-            }
-
-            // Bilinear sample from the captured duo artwork
-            let sx = ((dx - border) as f32) * (orn.w.saturating_sub(1) as f32)
-                / ((w - 2 * border).max(1) as f32);
-            let sy = ((dy - border) as f32) * (orn.h.saturating_sub(1) as f32)
-                / ((h - 2 * border).max(1) as f32);
-            let ix0 = (sx.floor() as usize).min(orn.w - 1);
-            let iy0 = (sy.floor() as usize).min(orn.h - 1);
-            let ix1 = (ix0 + 1).min(orn.w - 1);
-            let iy1 = (iy0 + 1).min(orn.h - 1);
-            let fx = sx - ix0 as f32;
-            let fy = sy - iy0 as f32;
-            let sample = |x: usize, y: usize| -> [f32; 3] {
-                let i = (y * orn.w + x) * 3;
-                [orn.rgb[i] as f32, orn.rgb[i + 1] as f32, orn.rgb[i + 2] as f32]
-            };
-            let c00 = sample(ix0, iy0);
-            let c10 = sample(ix1, iy0);
-            let c01 = sample(ix0, iy1);
-            let c11 = sample(ix1, iy1);
-            let mut rgb = [0u8; 3];
-            for ch in 0..3 {
-                let top = c00[ch] * (1.0 - fx) + c10[ch] * fx;
-                let bot = c01[ch] * (1.0 - fx) + c11[ch] * fx;
-                rgb[ch] = (top * (1.0 - fy) + bot * fy).round().clamp(0.0, 255.0) as u8;
-            }
-            let luma = rgb[0].max(rgb[1]).max(rgb[2]);
-            let a = if luma < 20 { dark_alpha } else { max_alpha };
-            blend_px(buf, x0 + dx, y0 + dy, rgb, a);
-        }
-    }
-
-    // Tiny twinkling star accent on top-right corner of featured ornaments
-    if !mini {
-        let tw = 0.55 + 0.45 * (t * 3.0 + idx as f32 * 1.4).sin();
-        draw_star(buf, x0 + w - 4, y0 + 4, 3, GOLD_BRIGHT, (235.0 * tw) as u8);
-    }
+// Rotate and scale only on manifest changes. Each tilted print is convex,
+// so its visible pixels form a single contiguous RGB run per scanline.
+#[derive(Default)]
+struct Gallery {
+    rows: Vec<(usize, Vec<u8>)>,
 }
 
-// --------------------------------------------------------------------------- base festive primitives
+impl Gallery {
+    fn new(snap: &OrnamentSnap) -> Self {
+        let mut gallery = Self::default();
+        for (prints, slots) in [(&snap.mini, MINI_SLOTS), (&snap.featured, FEATURED_SLOTS)] {
+            for (idx, (orn, &slot)) in prints.iter().rev().zip(slots).enumerate().rev() {
+                gallery.add(orn, slot, FRAME_PALETTE[idx % FRAME_PALETTE.len()]);
+            }
+        }
+        gallery
+    }
+
+    fn add(&mut self, orn: &Ornament, (cx, cy, w, degrees): Slot, trim: [u8; 3]) {
+        let h = w * 7 / 8;
+        let (sin, cos) = (degrees as f32).to_radians().sin_cos();
+        let radius = (w * 2 / 3) + 2;
+        let rim = if w >= 120 { 5 } else { 3 };
+        for y in (cy - radius).max(0)..(cy + radius).min(HEIGHT as i32) {
+            let mut row = Vec::with_capacity((radius * 6) as usize);
+            let mut start = 0;
+            for x in (cx - radius).max(0)..(cx + radius).min(WIDTH as i32) {
+                let dx = (x - cx) as f32;
+                let dy = (y - cy) as f32;
+                let u = (dx * cos + dy * sin).round() as i32 + w / 2;
+                let v = (dy * cos - dx * sin).round() as i32 + h / 2;
+                let edge = u.min(w - u - 1).min(v.min(h - v - 1));
+                if edge < 0 { continue; }
+                if row.is_empty() { start = (y as usize * WIDTH + x as usize) * 3; }
+                match edge {
+                    0 => row.extend_from_slice(&INK),
+                    1 => row.extend_from_slice(&GOLD_BRIGHT),
+                    n if n < rim => row.extend_from_slice(&trim),
+                    n if n == rim => row.extend_from_slice(&GOLD),
+                    _ => {
+                        let sx = (u - rim) as usize * orn.w / (w - 2 * rim) as usize;
+                        let sy = (v - rim) as usize * orn.h / (h - 2 * rim) as usize;
+                        let i = (sy * orn.w + sx) * 3;
+                        row.extend_from_slice(&orn.rgb[i..i + 3]);
+                    }
+                }
+            }
+            if !row.is_empty() { self.rows.push((start, row)); }
+        }
+    }
+}
 
 fn circle(buf: &mut [u8], cx: i32, cy: i32, r: i32, c: [u8; 3], a: u8) {
     if r <= 0 || a == 0 {
@@ -1008,6 +911,10 @@ mod tests {
             count_lit(870, 1270, STAMP_Y as usize, (STAMP_Y + STAMP_H) as usize),
             0,
             "build stamp text area must stay clean"
+        );
+        assert_eq!(
+            count_lit(494, 784, 132, 478), 0,
+            "live coding canvas centre stays open"
         );
         assert_eq!(
             count_lit(445, 835, 528, 675),
