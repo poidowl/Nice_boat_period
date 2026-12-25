@@ -36,6 +36,8 @@ class CoopChristmasTest(unittest.TestCase):
 
     def test_words_and_main_subject(self):
         self.assertNotEqual(cx.classify_ornament_theme(goal="Create whatever"), "hat")
+        self.assertEqual(cx.classify_ornament_theme(theme="Santa Sleigh Stardust"), "sleigh")
+        self.assertEqual(cx.classify_ornament_theme(theme="Santa Hat"), "hat")
         self.assertEqual(cx.classify_ornament_theme(theme="Hats"), "hat")
         self.assertEqual(cx.classify_ornament_theme(theme="Golden bells", goal="on a tree"), "bell")
 

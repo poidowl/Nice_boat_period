@@ -56,6 +56,8 @@ XMAS_ORNAMENT_HINTS: tuple[tuple[str, str], ...] = (
 )
 
 _THEME_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("sleigh", ("santa sleigh", "santa's sleigh", "サンタソリ", "サンタのソリ", "サンタのそり")),
+    ("hat", ("santa hat", "santa's hat", "サンタ帽")),
     ("santa", ("santa", "サンタ", "claus", "クロース")),
     ("reindeer", ("reindeer", "rudolph", "トナカイ", "ルドルフ", "馴鹿")),
     ("tree", ("tree", "ツリー", "もみの木", "モミの木", "christmas tree", "xmas tree")),
