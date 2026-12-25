@@ -49,6 +49,7 @@ import urllib.error
 from pathlib import Path
 
 import coop_arena as ca
+import coop_christmas as cx
 import coop_code as cc
 import manzai_mastery as mm
 import coop_layers as cl
@@ -1486,7 +1487,7 @@ CONTRACT = ("THE CODE CONTRACT. The code is the BODY of a JavaScript function th
 
 
 def goal_system(me: str, call: int, last_piece: str = "", last_lines: int = 0, load: dict | None = None,
-               past_titles: list[str] | None = None, seed_hint: str = "") -> str:
+               past_titles: list[str] | None = None, seed_hint: str = "", xmas: bool = False) -> str:
     name, partner = WHO[me], WHO[PARTNER[me]]
     if call == 1:
         role = ("YOU PROPOSE. PRODUCER'S DIRECTIVE: 'We already know you can code — now unleash your ARTISTIC SENSE and stop first-time viewers dead in their tracks within 3 seconds!' "
@@ -1524,12 +1525,13 @@ def goal_system(me: str, call: int, last_piece: str = "", last_lines: int = 0, l
             load_note += f" The last piece's LINES was {last_lines}."
     elif last_lines:
         load_note = f" The last piece's LINES was {last_lines}."
+    xmas_note = cx.xmas_prompt_addendum() if xmas else ""
     return (BASE.format(me=name, partner=partner) + "\nFirst you two fix the GOAL, what counts as DONE, and LINES "
             "(how many non-empty lines of code the finished scene must have, a minimum). Aim for something wildly imaginative, "
             "surreal, or hilariously unexpected that hooks a cold first-time viewer within 3 seconds, and pick the visual medium that brings it to life "
             "(luminous 2D cartoon/physics animation, chaotic ecosystem/arcade duel, surreal GLSL shader, 2D+shader hybrid, or 3D kinetic sculpture; "
             "no readable text, no external images)."
-            + prior + load_note + "\n"
+            + xmas_note + prior + load_note + "\n"
             + TONE + "\n" + role + "\n"
             "Reply with EXACTLY these 8 lines and nothing else:\n"
             "JAB: one short tease about your partner's sloppy wording (or about their last piece if there was none yet)\n"
@@ -2620,6 +2622,12 @@ def _visual_contrast_directive(piece_n: int) -> str:
 
 def _visual_diversity_note(work, piece_n: int) -> str:
     parts = [_visual_contrast_directive(piece_n)]
+    if cx.christmas_ornament_mode(work):
+        parts.append(
+            "--- CHRISTMAS ORNAMENT SPECIAL ---\n"
+            + cx.xmas_prompt_addendum().strip()
+            + f"\nSuggested ornament idea for this piece: {cx.pick_xmas_hint(work)}."
+        )
     ban = _recent_visual_ban_block(work)
     if ban:
         parts.append(ban)
@@ -2693,6 +2701,7 @@ def _rotate_single_special_if_stuck(work, st: dict, theme: str) -> dict | None:
 def finish_piece(work, st: dict, result: str) -> None:
     p = st["piece"]
     arch = archive_piece(work, st, result)
+    cx.record_completed_ornament(work, p, int(st.get("n") or 0) + 1)
     st["last_archive"] = arch
     st["last_lines"] = piece_line_target(p)
     now = time.time()
@@ -3754,7 +3763,8 @@ def _goal_take(st: dict, work, ask, put, reset, show_card, should_stop, stats, l
     who = piece["first"]
     last_piece = (st.get("finished") or [{}])[-1].get("theme", "") if st.get("finished") else ""
     past = recent_past_titles(work, st)
-    seed_hint = pick_goal_hint()
+    xmas_on = cx.christmas_ornament_mode(work)
+    seed_hint = cx.pick_xmas_hint(work) if xmas_on else pick_goal_hint()
     load = cpu_load() if load is None else load
     last_lines = last_line_target(st)
     floor, default = line_bounds(last_lines, load)
@@ -3779,7 +3789,7 @@ def _goal_take(st: dict, work, ask, put, reset, show_card, should_stop, stats, l
                     put(("# JAB: " if k == "JAB" else f"{k}: ") + v)
 
             idea_hint = cm.goal_idea_hint(work) if call == 1 else ""
-            ask(who, goal_system(who, call, last_piece, last_lines, load, past, seed_hint),
+            ask(who, goal_system(who, call, last_piece, last_lines, load, past, seed_hint, xmas=xmas_on),
                 goal_user(cur, call, last_lines, load, past, seed_hint, retried, idea_hint=idea_hint), GOAL_TOKENS, route,
                 task_key="goal")
             got = parse_goal("\n".join(buf))

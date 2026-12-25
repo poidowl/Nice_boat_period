@@ -3179,6 +3179,7 @@ fn main() {
     mini_bunshinkyoku::roles::set_mouth_split_off_file(cfg.work_dir.join("mouth_split.off"));
     mini_bunshinkyoku::avatar::set_off_file(cfg.work_dir.join("avatar.off"));
     mini_bunshinkyoku::layout::set_off_file(cfg.work_dir.join("mc_popup.off"));
+    mini_bunshinkyoku::christmas::set_work_dir(cfg.work_dir.clone());
     mini_bunshinkyoku::rust_nukumi::set_wardrobe_paths(
         mini_bunshinkyoku::nukumi_outfit::NukumiPaths::for_air(&cfg.repo_dir, &cfg.work_dir),
     );
