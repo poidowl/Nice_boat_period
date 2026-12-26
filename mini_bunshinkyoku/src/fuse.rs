@@ -106,7 +106,11 @@ const ENGLISH_HARD_BAN: &[(&str, &str)] = &[
 /// `Block` means NICE_BOAT, exactly as for a Japanese line. A `Beep` hit cannot come from English letters; it is
 /// reported as `Allow` (the line decides what to air, and a beeped line shows no English).
 pub fn check_english(text: &str) -> Verdict {
-    if let Verdict::Block { reason } = check_text(text, false) {
+    check_english_line(text, false)
+}
+
+pub(crate) fn check_english_line(text: &str, coop_code: bool) -> Verdict {
+    if let Verdict::Block { reason } = check_text_inner(text, false, coop_code) {
         return Verdict::Block { reason };
     }
     let norm = normalize_text(text);
@@ -298,7 +302,7 @@ fn contains_chinko_word(shadow: &str) -> bool {
     false
 }
 
-fn contains_jp_phone(norm: &str) -> bool {
+fn contains_jp_phone(norm: &str, coop_code: bool) -> bool {
     let chars: Vec<char> = norm.chars().collect();
     let n = chars.len();
     for i in 0..n {
@@ -314,6 +318,14 @@ fn contains_jp_phone(norm: &str) -> bool {
             return true;
         }
         if dlen == 10 && ('1'..='9').contains(&chars[i + 1]) {
+            // Only the entire quoted hex alphabet in a coding panel. Keep scanning
+            // the rest of the line, including any separate phone number.
+            if coop_code && i > 0 && matches!(chars[i - 1], '\'' | '"')
+                && chars.get(i + 16) == Some(&chars[i - 1])
+                && chars[i..i + 16].iter().copied().eq("0123456789abcdef".chars())
+            {
+                continue;
+            }
             return true;
         }
         // Separated phone: 0\d{1,4}[- .]\d{1,4}[- .]\d{3,4}
@@ -487,6 +499,10 @@ pub fn count_beep_occurrences(raw_text: &str) -> usize {
 }
 
 pub fn check_text(text: &str, check_injection: bool) -> Verdict {
+    check_text_inner(text, check_injection, false)
+}
+
+fn check_text_inner(text: &str, check_injection: bool, coop_code: bool) -> Verdict {
     let norm = normalize_text(text);
     let shadow = shadow_text(&norm);
     for &(cat, rule) in HARD_BAN_RULES {
@@ -511,7 +527,7 @@ pub fn check_text(text: &str, check_injection: bool) -> Verdict {
             reason: "hard_ban:sexual_or_hate:ちんこ".to_string(),
         };
     }
-    if contains_jp_phone(&norm) {
+    if contains_jp_phone(&norm, coop_code) {
         return Verdict::Block {
             reason: "hard_ban:pii:phone".to_string(),
         };
