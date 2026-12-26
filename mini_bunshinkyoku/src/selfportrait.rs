@@ -11,7 +11,7 @@
 //! Per frame the stage only copies the cached picture (`draw_panel`), plus a blinking cursor. No Python, no
 //! osascript, no re-parse per frame (the #69 lesson). The file is looked at no more than every 200 ms, and only
 //! read when its size changed.
-use crate::fuse::{check_english, Verdict};
+use crate::fuse::{check_english, check_english_line, Verdict};
 use crate::selfportrait_font as font;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -1316,8 +1316,9 @@ impl Panel {
                 if raw.trim().is_empty() {
                     return None;
                 }
-                // 1. The fuse first, on the raw line, before anything is drawn. No exemption.
-                match check_english(&raw) {
+                // 1. Check the raw line before drawing. Cards use ordinary text rules.
+                let coop_code = self.coop_mode && json_bool(ev, "card") != Some(true);
+                match check_english_line(&raw, coop_code) {
                     Verdict::Block { reason } => {
                         self.aborted_seg = Some(seg);
                         self.drawing = None;
@@ -1463,7 +1464,7 @@ impl Panel {
                 let shown = if raw.trim().is_empty() {
                     None
                 } else {
-                    match check_english(&raw) {
+                    match check_english_line(&raw, true) {
                         Verdict::Block { reason } => {
                             self.aborted_seg = Some(seg);
                             self.drawing = None;
@@ -3235,6 +3236,27 @@ mod desk_view_tests {
         p.apply_event(r#"{"t":"desk","who":"Mac","seg":"s1","meta":"0:0","mark":"","shape":""}"#);
         let img = p.build_code_column();
         assert!(ink(&img, DESK_CAPTION_JA_Y, PANEL_H, Some(DESK_CAPTION_FG)) > 50);
+    }
+
+    #[test]
+    fn coop_hex_alphabet_is_code_only_and_does_not_hide_other_bans() {
+        let decl = "const hexChars = '0123456789ABCDEF';";
+        let mut p = Panel::new();
+        p.apply_event(START);
+        assert_eq!(p.apply_event(r#"{"t":"line","who":"Mac","seg":"s1","text":"+ const hexChars = '0123456789ABCDEF';"}"#), None);
+        assert!(!p.rows.is_empty());
+        assert_eq!(p.apply_event(r#"{"t":"code","who":"Mac","seg":"s1","m":"0:36:0:1","text":"const hexChars = '0123456789ABCDEF';"}"#), None);
+        assert_eq!(p.desk.as_ref().unwrap().zoom.last().unwrap().1, decl);
+        assert!(matches!(check_english(decl), Verdict::Block { .. }));
+        assert_eq!(p.apply_event(r#"{"t":"line","who":"Mac","seg":"s1","card":true,"text":"'0123456789ABCDEF'"}"#).as_deref(), Some("selfportrait:hard_ban:pii:phone"));
+        for bad in ["0123456789", "'0123456789'", "'0123456789ABCDE'", "'0123456789ABCDEF0'",
+                    "'0123456789ABCDEF' 09012345678", "03-1234-5678 '0123456789ABCDEF'",
+                    "'0123456789ABCDEF' 0123456789", "'0123456789ABCDEF' x@example.com",
+                    "'0123456789ABCDEF' https://example.com"] {
+            p.apply_event(START);
+            let event = format!(r#"{{"t":"code","who":"Mac","seg":"s1","text":"{bad}"}}"#);
+            assert!(p.apply_event(&event).is_some_and(|s| s.starts_with("selfportrait:hard_ban:")), "{bad}");
+        }
     }
 
     #[test]
