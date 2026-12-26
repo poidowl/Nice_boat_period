@@ -1,0 +1,932 @@
+/// Pure-Blood FS01 (132 B / 10 ms) Vocal Compiler & Zero-Allocation Sparkless v2 Decoder.
+/// Matches `concepts/genesis/quickstart/fs01_vocalizer.mjs` and unmodified
+/// `concepts/genesis/on_air/bloody_bunshinkyoku.sparkless.cjs` with zero C FFI and zero warm heap allocations.
+namespace bloody_bunshinkyoku.sparkless;
+
+
+@derive(Copy)
+pub struct Atom {
+    pub freq_q: u16,
+    pub mag_q: u8,
+    pub ph_q: u8,
+    pub freq_hz: f64,
+    pub mag: f64,
+    pub phase_rad: f64,
+}
+
+pub fn empty_atom() -> Atom {
+    Atom { freq_q: 0u16, mag_q: 0u8, ph_q: 0u8, freq_hz: 0.0, mag: 0.0, phase_rad: 0.0 }
+}
+
+/// Preallocated reusable workspace guaranteeing zero heap allocations per frame.
+pub struct SparklessWorkspace {
+    pub spec_re: Vec<f64>,
+    pub spec_im: Vec<f64>,
+    pub res_re: Vec<f64>,
+    pub res_im: Vec<f64>,
+    pub mid_re: Vec<f64>,
+    pub mid_im: Vec<f64>,
+    pub buf_re: Vec<f64>,
+    pub buf_im: Vec<f64>,
+    pub tone_buf: Vec<f64>,
+    pub res_levels: Vec<f64>,
+    pub atoms: Vec<Atom>,
+    pub rng: bloody_bunshinkyoku.math_dsp.Xoshiro,
+    pub in_phrase: bool,
+    pub prev_h1_hz: f64,
+    pub prev_depth: f64,
+    pub prev_res_rms: f64,
+}
+
+pub fn new_workspace(seed: u32) -> SparklessWorkspace {
+    let atoms: Vec<Atom> = Vec.with_capacity(bloody_bunshinkyoku.math_dsp.FS01_ATOMS)
+    for _k in 0..bloody_bunshinkyoku.math_dsp.FS01_ATOMS {
+        atoms.push(empty_atom())
+    }
+    SparklessWorkspace {
+        spec_re: Vec.filled(bloody_bunshinkyoku.math_dsp.WIN, 0.0),
+        spec_im: Vec.filled(bloody_bunshinkyoku.math_dsp.WIN, 0.0),
+        res_re: Vec.filled(bloody_bunshinkyoku.math_dsp.WIN, 0.0),
+        res_im: Vec.filled(bloody_bunshinkyoku.math_dsp.WIN, 0.0),
+        mid_re: Vec.filled(bloody_bunshinkyoku.math_dsp.WIN, 0.0),
+        mid_im: Vec.filled(bloody_bunshinkyoku.math_dsp.WIN, 0.0),
+        buf_re: Vec.filled(bloody_bunshinkyoku.math_dsp.M64, 0.0),
+        buf_im: Vec.filled(bloody_bunshinkyoku.math_dsp.M64, 0.0),
+        tone_buf: Vec.filled(bloody_bunshinkyoku.math_dsp.WIN, 0.0),
+        res_levels: Vec.filled(bloody_bunshinkyoku.math_dsp.FS01_RES_BANDS, 0.0),
+        atoms: atoms,
+        rng: bloody_bunshinkyoku.math_dsp.xoshiro_seed(seed),
+        in_phrase: false,
+        prev_h1_hz: 0.0,
+        prev_depth: 0.0,
+        prev_res_rms: 0.0,
+    }
+}
+
+pub fn reset_workspace(mut ws: SparklessWorkspace, seed: u32) {
+    ws.rng = bloody_bunshinkyoku.math_dsp.xoshiro_seed(seed)
+    ws.in_phrase = false
+    ws.prev_h1_hz = 0.0
+    ws.prev_depth = 0.0
+    ws.prev_res_rms = 0.0
+}
+
+fn detect_fundamental_h1(atoms: [Atom], prev_h1_hz: f64) -> i64 {
+    let best_idx: i64 = -1i64
+    let best_score: f64 = -1.0
+    for k in 0..bloody_bunshinkyoku.math_dsp.FS01_ATOMS {
+        let c = atoms[k]
+        if c.mag_q == 0u8 || c.freq_q == 0u16 {
+            continue
+        }
+        let f = c.freq_hz
+        if f < 70.0 || f > 650.0 {
+            continue
+        }
+        let harm_support: f64 = 0.0
+        let has_sub: bool = false
+        for j in 0..bloody_bunshinkyoku.math_dsp.FS01_ATOMS {
+            if j == k {
+                continue
+            }
+            let o = atoms[j]
+            if o.mag_q == 0u8 || o.freq_q == 0u16 {
+                continue
+            }
+            let ratio = o.freq_hz / f
+            if ratio >= 0.46 && ratio <= 0.54 && o.mag > c.mag * 0.22 {
+                has_sub = true
+            } else if ratio >= 1.92 && ratio <= 2.08 {
+                harm_support += 0.55 * o.mag
+            } else if ratio >= 2.90 && ratio <= 3.10 {
+                harm_support += 0.35 * o.mag
+            } else if ratio >= 3.88 && ratio <= 4.12 {
+                harm_support += 0.22 * o.mag
+            } else if ratio >= 4.86 && ratio <= 5.14 {
+                harm_support += 0.15 * o.mag
+            }
+        }
+        let score = c.mag + harm_support
+        if has_sub {
+            score = score * 0.35
+        }
+        if prev_h1_hz > 0.0 {
+            let oct_diff = std.f64.abs(std.f64.log2(f / prev_h1_hz))
+            if oct_diff < 0.28 {
+                score = score * 1.18
+            } else if oct_diff > 0.85 && oct_diff < 1.15 {
+                score = score * 0.72
+            }
+        }
+        if score > best_score {
+            best_score = score
+            best_idx = k.to_i64()
+        }
+    }
+    best_idx
+}
+
+@derive(Copy)
+pub struct RenderOpts {
+    pub restart_after_rest: bool,
+    pub plosive_guard: bool,
+    pub fricative_guard: bool,
+}
+
+/// Strictly zero-allocation Sparkless v2 10 ms frame step into overlap-add buffers.
+pub fn render_fs01_row_into(
+    fs01_bytes: [u8],
+    row_idx: u64,
+    mut ws: SparklessWorkspace,
+    tables: bloody_bunshinkyoku.math_dsp.DspTables,
+    mut y: [f64],
+    mut norm: [f64],
+    residual_scale: f64,
+    glottal_depth: f64,
+    seed: u32,
+    opts: RenderOpts,
+) {
+    let off = bloody_bunshinkyoku.math_dsp.FS01_HEADER_BYTES + row_idx * bloody_bunshinkyoku.math_dsp.FS01_ROW_BYTES
+    let two_pi = std.f64.TAU
+    let all_atoms_zero = true
+    for k in 0..bloody_bunshinkyoku.math_dsp.FS01_ATOMS {
+        let idx = off + k * 4u64
+        let freq_q = bloody_bunshinkyoku.math_dsp.read_u16_le(fs01_bytes, idx)
+        let mag_q = fs01_bytes[idx + 2u64]
+        let ph_q = fs01_bytes[idx + 3u64]
+        if mag_q != 0u8 && freq_q != 0u16 {
+            all_atoms_zero = false
+        }
+        ws.atoms[k] = Atom {
+            freq_q: freq_q,
+            mag_q: mag_q,
+            ph_q: ph_q,
+            freq_hz: freq_q.to_f64() * 0.25,
+            mag: bloody_bunshinkyoku.math_dsp.unpack_fs01_level(mag_q),
+            phase_rad: ph_q.to_f64() * two_pi / 256.0,
+        }
+    }
+    let all_res_zero = true
+    for b in 0..bloody_bunshinkyoku.math_dsp.FS01_RES_BANDS {
+        let q = fs01_bytes[off + 96u64 + b]
+        if q != 0u8 {
+            all_res_zero = false
+        }
+        ws.res_levels[b] = bloody_bunshinkyoku.math_dsp.unpack_fs01_level(q)
+    }
+
+    if opts.restart_after_rest {
+        if all_atoms_zero && all_res_zero {
+            ws.in_phrase = false
+        } else if !ws.in_phrase {
+            ws.rng = bloody_bunshinkyoku.math_dsp.xoshiro_seed(seed)
+            for b in 0..bloody_bunshinkyoku.math_dsp.FS01_RES_BANDS {
+                let n_draws = 4u64 * tables.res_bin_lens[b]
+                for _j in 0..n_draws {
+                    let _ = bloody_bunshinkyoku.math_dsp.xoshiro_next_f64(mut ws.rng)
+                }
+            }
+            ws.in_phrase = true
+        }
+    }
+
+    for n in 0..bloody_bunshinkyoku.math_dsp.WIN {
+        ws.tone_buf[n] = 0.0
+    }
+    let total_atom_pow: f64 = 0.0
+    let t0 = tables.win_t[0]
+    for k in 0..bloody_bunshinkyoku.math_dsp.FS01_ATOMS {
+        let a = ws.atoms[k]
+        if a.mag_q == 0u8 || a.freq_q == 0u16 {
+            continue
+        }
+        total_atom_pow += 0.5 * a.mag * a.mag
+        let omega = two_pi * a.freq_hz
+        let step = omega / bloody_bunshinkyoku.math_dsp.SR_F64
+        let (s_step, c_step) = std.f64.sin_cos(step)
+        let phi0 = omega * t0 + a.phase_rad
+        let (s, c) = std.f64.sin_cos(phi0)
+        let amp = a.mag
+        for n in 0..bloody_bunshinkyoku.math_dsp.WIN {
+            ws.tone_buf[n] = ws.tone_buf[n] + amp * c
+            let nc = c * c_step - s * s_step
+            s = s * c_step + c * s_step
+            c = nc
+        }
+    }
+
+    let h1_idx = detect_fundamental_h1(ws.atoms.view_of(), ws.prev_h1_hz)
+    let has_h1 = h1_idx >= 0i64
+    let h1_mag = if has_h1 { ws.atoms[h1_idx.to_u64()].mag } else { 0.0 }
+    let h1_freq = if has_h1 { ws.atoms[h1_idx.to_u64()].freq_hz } else { 0.0 }
+    let h1_phase = if has_h1 { ws.atoms[h1_idx.to_u64()].phase_rad } else { 0.0 }
+    let voiced_pow = 0.5 * h1_mag * h1_mag
+    let voiced_ratio = if total_atom_pow > 1e-12 { voiced_pow / total_atom_pow } else { 0.0 }
+    let is_voiced = has_h1 && h1_mag > 0.006 && voiced_ratio > 0.06
+    ws.prev_h1_hz = if is_voiced { h1_freq } else { 0.0 }
+
+    let has_res = false
+    let cur_res_pow: f64 = 0.0
+    let hi_res_pow: f64 = 0.0
+    if residual_scale > 0.0 {
+        for n in 0..bloody_bunshinkyoku.math_dsp.WIN {
+            ws.spec_re[n] = 0.0
+            ws.spec_im[n] = 0.0
+        }
+        for b in 0..bloody_bunshinkyoku.math_dsp.FS01_RES_BANDS {
+            let b_off = tables.res_bin_offsets[b]
+            let b_len = tables.res_bin_lens[b]
+            let lvl = ws.res_levels[b] * residual_scale
+            cur_res_pow += lvl * lvl
+            if b >= 21u64 {
+                hi_res_pow += lvl * lvl
+            }
+            let gain = if lvl > 0.0 && b_len > 0u64 {
+                (lvl * bloody_bunshinkyoku.math_dsp.WIN.to_f64()) / std.f64.sqrt(2.0 * b_len.to_f64())
+            } else {
+                0.0
+            }
+            if gain > 0.0 {
+                has_res = true
+            }
+            for j in 0..b_len {
+                let ang = two_pi * bloody_bunshinkyoku.math_dsp.xoshiro_next_f64(mut ws.rng)
+                if gain > 0.0 {
+                    let k = tables.res_bins_flat[b_off + j]
+                    let (si, co) = std.f64.sin_cos(ang)
+                    let re = gain * co
+                    let im = gain * si
+                    ws.spec_re[k] = re
+                    ws.spec_im[k] = im
+                    if k > 0u64 && k < bloody_bunshinkyoku.math_dsp.HOP {
+                        ws.spec_re[bloody_bunshinkyoku.math_dsp.WIN - k] = re
+                        ws.spec_im[bloody_bunshinkyoku.math_dsp.WIN - k] = -im
+                    }
+                }
+            }
+        }
+        if has_res {
+            bloody_bunshinkyoku.math_dsp.ifft960_into(
+                ws.spec_re.view_of(),
+                ws.spec_im.view_of(),
+                mut ws.res_re,
+                mut ws.res_im,
+                mut ws.mid_re,
+                mut ws.mid_im,
+                mut ws.buf_re,
+                mut ws.buf_im,
+                tables,
+            )
+            let target_d: f64 = 0.0
+            if glottal_depth > 0.0 && is_voiced {
+                let u_v = bloody_bunshinkyoku.math_dsp.clamp_f64((voiced_ratio - 0.06) / 0.28, 0.0, 1.0)
+                let smooth_v = u_v * u_v * (3.0 - 2.0 * u_v)
+                let mag_w = bloody_bunshinkyoku.math_dsp.clamp_f64((h1_mag - 0.006) / 0.012, 0.0, 1.0)
+                let fric_relax: f64 = 1.0
+                if opts.fricative_guard && total_atom_pow > 1e-10 {
+                    let hi_ratio = hi_res_pow / total_atom_pow
+                    if hi_ratio > 0.05 {
+                        fric_relax = 1.0 / (1.0 + (hi_ratio - 0.05) / 0.14)
+                    }
+                }
+                target_d = glottal_depth * smooth_v * mag_w * fric_relax
+            }
+            let d = if is_voiced { 0.76 * target_d + 0.24 * ws.prev_depth } else { 0.0 }
+            ws.prev_depth = d
+
+            if d > 1e-4 && has_h1 {
+                let rms_inv = 1.0 / std.f64.sqrt((1.0 - d) * (1.0 - d) + 0.75 * (1.0 - d) * d + (35.0 / 128.0) * d * d)
+                let omega = two_pi * h1_freq
+                let step = omega / bloody_bunshinkyoku.math_dsp.SR_F64
+                let (s_step, c_step) = std.f64.sin_cos(step)
+                let phi0 = omega * t0 + h1_phase
+                let (s, c) = std.f64.sin_cos(phi0)
+                for n in 0..bloody_bunshinkyoku.math_dsp.WIN {
+                    let u = 0.5 + 0.5 * c
+                    ws.res_re[n] = ws.res_re[n] * ((1.0 - d) + d * u * u) * rms_inv
+                    let nc = c * c_step - s * s_step
+                    s = s * c_step + c * s_step
+                    c = nc
+                }
+            } else if opts.plosive_guard {
+                let cur_rms = std.f64.sqrt(cur_res_pow)
+                if ws.prev_res_rms < 0.0025 && cur_rms > 0.008 && cur_rms > ws.prev_res_rms * 5.0 {
+                    for n in 0..bloody_bunshinkyoku.math_dsp.WIN {
+                        ws.res_re[n] = ws.res_re[n] * tables.plosive_env[n]
+                    }
+                }
+            }
+        } else {
+            ws.prev_depth = 0.0
+        }
+    } else {
+        ws.prev_depth = 0.0
+    }
+    ws.prev_res_rms = std.f64.sqrt(cur_res_pow)
+
+    let base2 = row_idx * bloody_bunshinkyoku.math_dsp.HOP
+    for n in 0..bloody_bunshinkyoku.math_dsp.WIN {
+        let res_term = if has_res { ws.res_re[n] * tables.sqrt_hann[n] } else { 0.0 }
+        y[base2 + n] = y[base2 + n] + ws.tone_buf[n] * tables.hann[n] + res_term
+        norm[base2 + n] = norm[base2 + n] + tables.hann[n]
+    }
+}
+
+@derive(Copy)
+pub enum Fs01Error {
+    BadHeader,
+    BadSize,
+}
+
+/// Decode a complete FS01 (132 B/row) binary packet into peak-safe 48 kHz mono f64 PCM.
+pub fn decode_fs01_sparkless(
+    fs01_bytes: [u8],
+    depth_scale: f64,
+    seed: u32,
+    plosive_guard: bool,
+) -> Vec<f64> fails { Fs01Error } {
+    if fs01_bytes.len() < bloody_bunshinkyoku.math_dsp.FS01_HEADER_BYTES {
+        fail .BadHeader
+    }
+    if fs01_bytes[0] != 70u8 || fs01_bytes[1] != 83u8 || fs01_bytes[2] != 48u8 || fs01_bytes[3] != 49u8 {
+        fail .BadHeader
+    }
+    let sr = bloody_bunshinkyoku.math_dsp.read_u32_le(fs01_bytes, 4u64)
+    let sample_count = bloody_bunshinkyoku.math_dsp.read_u32_le(fs01_bytes, 8u64).to_u64()
+    let row_count = bloody_bunshinkyoku.math_dsp.read_u32_le(fs01_bytes, 12u64).to_u64()
+    let expected_rows = (sample_count + bloody_bunshinkyoku.math_dsp.HOP - 1u64) / bloody_bunshinkyoku.math_dsp.HOP
+    if sr != bloody_bunshinkyoku.math_dsp.SR || sample_count == 0u64 || row_count != expected_rows {
+        fail .BadHeader
+    }
+    if fs01_bytes.len() != bloody_bunshinkyoku.math_dsp.FS01_HEADER_BYTES + row_count * bloody_bunshinkyoku.math_dsp.FS01_ROW_BYTES {
+        fail .BadSize
+    }
+    let tables = bloody_bunshinkyoku.math_dsp.build_dsp_tables()
+    let ws = new_workspace(seed)
+    let buf_len = row_count * bloody_bunshinkyoku.math_dsp.HOP + bloody_bunshinkyoku.math_dsp.HOP
+    let y: Vec<f64> = Vec.filled(buf_len, 0.0)
+    let norm: Vec<f64> = Vec.filled(buf_len, 0.0)
+    let g_depth = bloody_bunshinkyoku.math_dsp.clamp_f64(0.42 * depth_scale, 0.0, 0.85)
+
+    let opts = RenderOpts { restart_after_rest: true, plosive_guard: plosive_guard, fricative_guard: true }
+    for i in 0..row_count {
+        render_fs01_row_into(
+            fs01_bytes,
+            i,
+            mut ws,
+            tables,
+            mut y,
+            mut norm,
+            0.92,
+            g_depth,
+            seed,
+            opts,
+        )
+    }
+
+    let pad_front = bloody_bunshinkyoku.math_dsp.HOP >> 1u64
+    let out: Vec<f64> = Vec.with_capacity(sample_count)
+    let sum_sq: f64 = 0.0
+    let peak: f64 = 0.0
+    for i in 0..sample_count {
+        let idx = pad_front + i
+        let denom = bloody_bunshinkyoku.math_dsp.max_f64(norm[idx], 0.5)
+        let v = y[idx] / denom
+        out.push(v)
+        sum_sq += v * v
+        let a = std.f64.abs(v)
+        if a > peak { peak = a }
+    }
+    let rms = std.f64.sqrt(sum_sq / bloody_bunshinkyoku.math_dsp.max_f64(1.0, sample_count.to_f64()))
+    if rms > 1e-6 {
+        let gain = 0.14 / rms
+        if peak * gain > 0.88 {
+            gain = 0.88 / peak
+        }
+        for i in 0..sample_count {
+            out[i] = out[i] * gain
+        }
+    }
+    out
+}
+
+/// Station ABI 1 counterpart of `concepts/genesis/on_air/sieve.cjs` (`nukumi-sieve-1`).
+pub fn restore_fs01_sieve(
+    fs01_bytes: [u8],
+    center16: [f64],
+    contour16: [f64],
+    tol16: [f64],
+    axes_flat: [f64],
+    n_axes: u64,
+    bounds_lo: [f64],
+    bounds_hi: [f64],
+) -> Vec<u8> {
+    let out = fs01_bytes.to_vec()
+    let edges: Vec<f64> = Vec.with_capacity(7u64)
+    edges.push(400.0); edges.push(750.0); edges.push(1200.0); edges.push(1800.0)
+    edges.push(2700.0); edges.push(4000.0); edges.push(6500.0)
+
+    let total_rows = (fs01_bytes.len() - bloody_bunshinkyoku.math_dsp.FS01_HEADER_BYTES) / bloody_bunshinkyoku.math_dsp.FS01_ROW_BYTES
+    let run_levels: Vec<f64> = Vec.new()
+    let run_shifts: Vec<Vec<f64>> = Vec.new()
+    let run_ats: Vec<Vec<u64>> = Vec.new()
+    let run_bands: Vec<Vec<u64>> = Vec.new()
+
+    let r: u64 = 0u64
+    while r <= total_rows {
+        let active = false
+        let lvl: f64 = 0.0
+        let shift16: Vec<f64> = Vec.filled(16u64, 0.0)
+        let ats: Vec<u64> = Vec.new()
+        let bands: Vec<u64> = Vec.new()
+        if r < total_rows {
+            let off = bloody_bunshinkyoku.math_dsp.FS01_HEADER_BYTES + r * bloody_bunshinkyoku.math_dsp.FS01_ROW_BYTES
+            let energy: Vec<f64> = Vec.filled(16u64, 0.0)
+            for i in 0..60u64 {
+                let at = off + (if i < 24u64 { 4u64 * i + 2u64 } else { 96u64 + i - 24u64 })
+                let q = fs01_bytes[at]
+                if q == 0u8 { continue }
+                let hz = if i < 24u64 {
+                    bloody_bunshinkyoku.math_dsp.read_u16_le(fs01_bytes, at - 2u64).to_f64() * 0.25
+                } else {
+                    400.0 * std.f64.pow(30.0, ((i - 24u64).to_f64() + 0.5) / 36.0) - 200.0
+                }
+                let band: u64 = 0u64
+                while band < 7u64 && hz > edges[band] { band += 1u64 }
+                if i >= 24u64 { band += 8u64 }
+                energy[band] = energy[band] + std.f64.pow(10.0, (q.to_f64() - 210.0) / 20.0)
+                ats.push(at)
+                bands.push(band)
+            }
+            let total_e: f64 = 0.0
+            let low_e: f64 = 0.0
+            for b in 0..16u64 {
+                total_e += energy[b]
+                if b < 8u64 { low_e += energy[b] }
+            }
+            if total_e > 1e-6 && low_e > total_e * 0.5 {
+                active = true
+                lvl = 10.0 * std.f64.log10(total_e)
+                let x16: Vec<f64> = Vec.filled(16u64, 0.0)
+                let resid16: Vec<f64> = Vec.filled(16u64, 0.0)
+                for b in 0..16u64 {
+                    let ratio = bloody_bunshinkyoku.math_dsp.max_f64(energy[b] / total_e, 1e-6)
+                    let v = 10.0 * std.f64.log10(ratio) - center16[b]
+                    x16[b] = v
+                    resid16[b] = v
+                }
+                for ax in 0..n_axes {
+                    let base = ax * 16u64
+                    let z: f64 = 0.0
+                    for b in 0..16u64 { z += x16[b] * axes_flat[base + b] }
+                    let ch = bloody_bunshinkyoku.math_dsp.clamp_f64(z, bounds_lo[ax], bounds_hi[ax]) - z
+                    for b in 0..16u64 {
+                        shift16[b] = shift16[b] + ch * axes_flat[base + b]
+                        resid16[b] = resid16[b] - z * axes_flat[base + b]
+                    }
+                }
+                for b in 0..16u64 {
+                    let cl = bloody_bunshinkyoku.math_dsp.clamp_f64(resid16[b], -tol16[b], tol16[b])
+                    shift16[b] = shift16[b] + cl - resid16[b]
+                }
+            }
+        }
+        if active {
+            run_levels.push(lvl)
+            run_shifts.push(shift16)
+            run_ats.push(ats)
+            run_bands.push(bands)
+        } else {
+            let rn = run_levels.len()
+            if rn > 0u64 {
+                let gains: Vec<f64> = Vec.filled(rn, 0.0)
+                if rn >= 8u64 {
+                    let lo_l = run_levels[0]
+                    let hi_l = run_levels[0]
+                    for j in 1..rn {
+                        if run_levels[j] < lo_l { lo_l = run_levels[j] }
+                        if run_levels[j] > hi_l { hi_l = run_levels[j] }
+                    }
+                    if hi_l - lo_l < 1.5 {
+                        let arc: Vec<f64> = Vec.with_capacity(rn)
+                        let sum_a: f64 = 0.0
+                        for j in 0..rn {
+                            let xp = (j.to_f64() * 15.0) / (rn - 1u64).to_f64()
+                            let k = xp.floor().to_u64()
+                            let kk = if k > 14u64 { 14u64 } else { k }
+                            let av = contour16[kk] + (xp - kk.to_f64()) * (contour16[kk + 1u64] - contour16[kk])
+                            arc.push(av)
+                            sum_a += av
+                        }
+                        let avg_a = sum_a / rn.to_f64()
+                        for j in 0..rn {
+                            gains[j] = bloody_bunshinkyoku.math_dsp.clamp_f64(arc[j] - avg_a, -4.0, 4.0)
+                        }
+                    } else {
+                        for j in 1..(rn - 1u64) {
+                            let a = run_levels[j - 1u64]
+                            let b = run_levels[j]
+                            let c = run_levels[j + 1u64]
+                            let med = if a <= b {
+                                if b <= c { b } else if a <= c { c } else { a }
+                            } else {
+                                if a <= c { a } else if b <= c { c } else { b }
+                            }
+                            let jump = med - b
+                            if std.f64.abs(jump) > 9.0 { gains[j] = jump }
+                        }
+                    }
+                }
+                for j in 0..rn {
+                    let s_len = run_ats[j].len()
+                    for si in 0..s_len {
+                        let at = run_ats[j][si]
+                        let bd = run_bands[j][si]
+                        let adj = bloody_bunshinkyoku.math_dsp.clamp_f64(run_shifts[j][bd] + gains[j], -8.0, 8.0)
+                        let val = fs01_bytes[at].to_f64() + 1.5 * adj
+                        let q_i = bloody_bunshinkyoku.math_dsp.round_even_f64(val)
+                        let clamped_q = if q_i < 1i64 { 1u8 } else if q_i > 255i64 { 255u8 } else { q_i.to_u8() }
+                        out[at] = clamped_q
+                    }
+                }
+                run_levels.clear()
+                run_shifts.clear()
+                run_ats.clear()
+                run_bands.clear()
+            }
+        }
+        r += 1u64
+    }
+    out
+}
+
+/// Station ABI 1 renderer: validates `FS01` (48 kHz, 132 B/row) and outputs raw `Float32LE` mono bytes.
+pub fn render_station_fs01_to_f32le(fs01_bytes: [u8], apply_sieve: bool, center16: [f64], contour16: [f64], tol16: [f64], axes_flat: [f64], n_axes: u64, bounds_lo: [f64], bounds_hi: [f64]) -> Vec<u8> fails { Fs01Error } {
+    if fs01_bytes.len() < 148u64 {
+        fail .BadSize
+    }
+    let active_bytes = if apply_sieve && center16.len() == 16u64 && contour16.len() == 16u64 && tol16.len() == 16u64 && n_axes >= 1u64 {
+        restore_fs01_sieve(fs01_bytes, center16, contour16, tol16, axes_flat, n_axes, bounds_lo, bounds_hi)
+    } else {
+        fs01_bytes.to_vec()
+    }
+    let pcm = decode_fs01_sparkless(active_bytes.view_of(), 1.0, 108u32, false)?
+    bloody_bunshinkyoku.math_dsp.encode_f32le_bytes(pcm.view_of())
+}
+
+/// One 141-lane Genesis vocal frame (flat 129 env + 5 ap + 1 levelDb).
+pub struct VocalFrame {
+    pub active: bool,
+    pub hz: f64,
+    pub env129: Vec<f64>,
+    pub ap5: Vec<f64>,
+    pub level_db: f64,
+}
+
+pub fn rest_frame() -> VocalFrame {
+    VocalFrame {
+        active: false,
+        hz: 0.0,
+        env129: Vec.new(),
+        ap5: Vec.new(),
+        level_db: -90.0,
+    }
+}
+
+/// Compile Genesis 141-lane frames into standard 132 B/row FS01 binary bytes
+/// with laryngeal physiology, asymmetric glottal closure skew, vowel minimum phase,
+/// 36-band silky breath curve, and living interior respiratory pause floor.
+pub fn compile_frames_to_fs01_132(frames: [VocalFrame]) -> Vec<u8> {
+    let n_frames = frames.len()
+    let is_unv: Vec<u8> = Vec.filled(n_frames, 0u8)
+    let first_act: i64 = -1i64
+    let last_act: i64 = -1i64
+    for i in 0..n_frames {
+        if !frames[i].active {
+            continue
+        }
+        if first_act < 0i64 { first_act = i.to_i64() }
+        last_act = i.to_i64()
+        if frames[i].ap5[0] > 0.65 && frames[i].ap5[1] > 0.65 {
+            is_unv[i] = 1u8
+        }
+    }
+
+    let raw_lvl: Vec<f64> = Vec.filled(n_frames, -90.0)
+    let lvl_sm: Vec<f64> = Vec.filled(n_frames, -90.0)
+    let f0_sm: Vec<f64> = Vec.filled(n_frames, 285.0)
+    let voiced_lvls: Vec<f64> = Vec.with_capacity(n_frames)
+    let env_sm: Vec<Vec<f64>> = Vec.with_capacity(n_frames)
+    let last_hz: f64 = 285.0
+    let two_pi = std.f64.TAU
+
+    for i in 0..n_frames {
+        if !frames[i].active {
+            f0_sm[i] = last_hz
+            env_sm.push(Vec.new())
+            continue
+        }
+        let hz_in = frames[i].hz
+        if std.f64.is_finite(hz_in) && hz_in >= 70.0 && hz_in <= 850.0 {
+            last_hz = hz_in
+        }
+        if is_unv[i] == 0u8 && n_frames >= 12u64 {
+            let t_sec = (i * bloody_bunshinkyoku.math_dsp.HOP).to_f64() / bloody_bunshinkyoku.math_dsp.SR_F64
+            let drift = 0.009 * (
+                0.55 * std.f64.sin(two_pi * 5.3 * t_sec)
+                + 0.30 * std.f64.sin(two_pi * 12.7 * t_sec + 1.1)
+                + 0.15 * std.f64.sin(two_pi * 21.3 * t_sec + 2.4)
+            )
+            f0_sm[i] = last_hz * (1.0 + drift)
+        } else {
+            f0_sm[i] = last_hz
+        }
+        raw_lvl[i] = frames[i].level_db
+        if is_unv[i] == 0u8 {
+            voiced_lvls.push(frames[i].level_db)
+        }
+        env_sm.push(frames[i].env129.clone())
+    }
+    voiced_lvls.sort_by { a, b =>
+        if a < b { std.Ordering.Less } else if a > b { std.Ordering.Greater } else { std.Ordering.Equal }
+    }
+    let med_voiced = if voiced_lvls.len() > 0u64 { voiced_lvls[voiced_lvls.len() >> 1u64] } else { -24.0 }
+
+    // Physiological whisper-aspiration bridge across burst -> devoiced vowel
+    for i in 1..n_frames {
+        if !frames[i - 1u64].active || !frames[i].active {
+            continue
+        }
+        if is_unv[i - 1u64] == 0u8 || is_unv[i] == 0u8 {
+            continue
+        }
+        let p_lvl = raw_lvl[i - 1u64]
+        let c_lvl = raw_lvl[i]
+        if c_lvl > -82.0 && c_lvl < -60.0 && p_lvl > -72.0 && p_lvl - c_lvl > 2.4 {
+            raw_lvl[i] = bloody_bunshinkyoku.math_dsp.min_f64(-57.5, p_lvl - 2.4)
+            for k in 28..bloody_bunshinkyoku.math_dsp.N_ENV {
+                let bridged = env_sm[i - 1u64][k] - 2.4
+                if bridged > env_sm[i][k] {
+                    env_sm[i][k] = bridged
+                }
+            }
+        }
+    }
+
+    let rel_voiced: Vec<f64> = Vec.filled(n_frames, 0.0)
+    for i in 0..n_frames {
+        if !frames[i].active {
+            continue
+        }
+        let lvl = raw_lvl[i]
+        let d_next: u64 = 99u64
+        for g in 1..5u64 {
+            if i + g >= n_frames || !frames[i + g].active {
+                d_next = g
+                break
+            }
+        }
+        let d_prev: u64 = 99u64
+        for g in 1..3u64 {
+            if i < g || !frames[i - g].active {
+                d_prev = g
+                break
+            }
+        }
+        if d_next == 1u64 { lvl -= 10.5 }
+        else if d_next == 2u64 { lvl -= 5.5 }
+        else if d_next == 3u64 { lvl -= 2.5 }
+        else if d_next == 4u64 { lvl -= 0.8 }
+        if is_unv[i] == 0u8 {
+            if d_prev == 1u64 { lvl -= 4.5 }
+            else if d_prev == 2u64 { lvl -= 1.5 }
+            if i > 0u64 && frames[i - 1u64].active && is_unv[i - 1u64] == 1u8 && (lvl - raw_lvl[i - 1u64]) > 20.0 {
+                lvl -= 2.0
+            }
+            if n_frames >= 12u64 {
+                let i0 = if i > 2u64 { i - 2u64 } else { 0u64 }
+                let i1 = if i + 2u64 < n_frames { i + 2u64 } else { n_frames - 1u64 }
+                let d_st = 12.0 * std.f64.log2(bloody_bunshinkyoku.math_dsp.max_f64(70.0, f0_sm[i1]) / bloody_bunshinkyoku.math_dsp.max_f64(70.0, f0_sm[i0]))
+                lvl += bloody_bunshinkyoku.math_dsp.clamp_f64(-0.26 * d_st, -1.0, 1.0)
+            }
+            rel_voiced[i] = bloody_bunshinkyoku.math_dsp.clamp_f64((lvl - med_voiced + 6.0) / 10.0, 0.0, 1.0)
+        }
+        lvl_sm[i] = lvl
+    }
+
+    if n_frames >= 12u64 {
+        for _pass in 0..2u64 {
+            let prev = rel_voiced.clone()
+            for i in 1..(n_frames - 1u64) {
+                if frames[i - 1u64].active && frames[i].active && frames[i + 1u64].active
+                    && is_unv[i - 1u64] == 0u8 && is_unv[i] == 0u8 && is_unv[i + 1u64] == 0u8 {
+                    rel_voiced[i] = 0.25 * prev[i - 1u64] + 0.50 * prev[i] + 0.25 * prev[i + 1u64]
+                }
+            }
+        }
+        for i in 0..n_frames {
+            if !frames[i].active || is_unv[i] == 1u8 {
+                continue
+            }
+            let waist_tuck = 2.2 * (1.0 - std.f64.pow(rel_voiced[i], 1.8))
+            for k in 0..bloody_bunshinkyoku.math_dsp.N_ENV {
+                let f = if k == 0u64 { 46.875 } else { k.to_f64() * bloody_bunshinkyoku.math_dsp.BIN_HZ }
+                let z1 = std.f64.log2(f / 335.0) / 0.52
+                let z2 = std.f64.log2(f / 1650.0) / 0.56
+                let z3 = std.f64.log2(f / 4800.0) / 0.60
+                env_sm[i][k] = env_sm[i][k]
+                    + 1.0 * std.f64.exp(-0.5 * z1 * z1)
+                    - waist_tuck * std.f64.exp(-0.5 * z2 * z2)
+                    + 1.8 * std.f64.exp(-0.5 * z3 * z3)
+            }
+        }
+    }
+
+    // Real-cepstrum vowel-tract minimum phase (smoothed across consecutive voiced frames)
+    let min_ph: Vec<Vec<f64>> = Vec.with_capacity(n_frames)
+    for i in 0..n_frames {
+        if frames[i].active {
+            min_ph.push(bloody_bunshinkyoku.math_dsp.compute_min_phase_grid(env_sm[i].view_of()))
+        } else {
+            min_ph.push(Vec.new())
+        }
+    }
+    for _pass in 0..2u64 {
+        let prev_mp = min_ph.clone()
+        for i in 1..(n_frames - 1u64) {
+            if prev_mp[i - 1u64].len() == bloody_bunshinkyoku.math_dsp.N_ENV
+                && prev_mp[i].len() == bloody_bunshinkyoku.math_dsp.N_ENV
+                && prev_mp[i + 1u64].len() == bloody_bunshinkyoku.math_dsp.N_ENV
+                && is_unv[i - 1u64] == 0u8 && is_unv[i] == 0u8 && is_unv[i + 1u64] == 0u8 {
+                for k in 0..bloody_bunshinkyoku.math_dsp.N_ENV {
+                    min_ph[i][k] = 0.25 * prev_mp[i - 1u64][k] + 0.50 * prev_mp[i][k] + 0.25 * prev_mp[i + 1u64][k]
+                }
+            }
+        }
+    }
+
+    // Precompute harmonic dispersion & drift tables
+    let harm_disp: Vec<f64> = Vec.filled(bloody_bunshinkyoku.math_dsp.FS01_ATOMS + 1u64, 0.0)
+    let drift_rate: Vec<f64> = Vec.filled(bloody_bunshinkyoku.math_dsp.FS01_ATOMS + 1u64, 0.0)
+    let drift_ph: Vec<f64> = Vec.filled(bloody_bunshinkyoku.math_dsp.FS01_ATOMS + 1u64, 0.0)
+    for h in 1..(bloody_bunshinkyoku.math_dsp.FS01_ATOMS + 1u64) {
+        let hf = h.to_f64()
+        harm_disp[h] = if h <= 5u64 {
+            0.37 * (hf - 1.0)
+        } else {
+            std.f64.rem_euclid(hf * 2.399963229728653 + hf * hf * 0.41887902, two_pi)
+        }
+        drift_rate[h] = 42.0 * (0.7 + 0.6 * (((h * 7919u64) % 97u64).to_f64() / 97.0))
+        drift_ph[h] = std.f64.fract(hf * 1.61803398875) * two_pi
+    }
+
+    let res_edges: Vec<u64> = Vec.with_capacity(bloody_bunshinkyoku.math_dsp.FS01_RES_BANDS + 1u64)
+    for i in 0..(bloody_bunshinkyoku.math_dsp.FS01_RES_BANDS + 1u64) {
+        let hz = 400.0 * std.f64.pow(30.0, i.to_f64() / bloody_bunshinkyoku.math_dsp.FS01_RES_BANDS.to_f64()) - 200.0
+        res_edges.push(std.f64.ceil(hz / 50.0).to_u64())
+    }
+
+    let total_bytes = bloody_bunshinkyoku.math_dsp.FS01_HEADER_BYTES + bloody_bunshinkyoku.math_dsp.FS01_ROW_BYTES * n_frames
+    let out = Vec.filled(total_bytes, 0u8)
+    out[0] = 70u8
+    out[1] = 83u8
+    out[2] = 48u8
+    out[3] = 49u8
+    let hdr = std.bytes.Bytes.with_capacity(12u64)
+    hdr.push_u32_le(bloody_bunshinkyoku.math_dsp.SR)
+    hdr.push_u32_le((bloody_bunshinkyoku.math_dsp.HOP * n_frames).to_u32())
+    hdr.push_u32_le(n_frames.to_u32())
+    let hb = hdr.view_of()
+    for j in 0..12u64 {
+        out[4u64 + j] = hb[j]
+    }
+
+    let angle: f64 = 0.0
+    let prev_hz: f64 = 0.0
+    let h_pow: Vec<f64> = Vec.filled(bloody_bunshinkyoku.math_dsp.FS01_ATOMS, 0.0)
+    let n_pow: Vec<f64> = Vec.filled(bloody_bunshinkyoku.math_dsp.FS01_RES_BANDS, 0.0)
+
+    for i in 0..n_frames {
+        let off = bloody_bunshinkyoku.math_dsp.FS01_HEADER_BYTES + i * bloody_bunshinkyoku.math_dsp.FS01_ROW_BYTES
+        if !frames[i].active || lvl_sm[i] < -85.0 {
+            angle = 0.0
+            prev_hz = 0.0
+            if !frames[i].active
+                && i.to_i64() > first_act + 2i64
+                && i.to_i64() < last_act - 1i64
+                && i >= 2u64
+                && !frames[i - 1u64].active
+                && !frames[i - 2u64].active {
+                for b in 0..18u64 {
+                    let dec = ((b * 8u64) / 10u64).to_i64()
+                    let v = 24i64 - dec
+                    out[off + 96u64 + b] = if v > 1i64 { v.to_u8() } else { 1u8 }
+                }
+            }
+            continue
+        }
+        let hz = bloody_bunshinkyoku.math_dsp.clamp_f64(f0_sm[i], 70.0, 850.0)
+        let t_sec = (i * bloody_bunshinkyoku.math_dsp.HOP).to_f64() / bloody_bunshinkyoku.math_dsp.SR_F64
+        if prev_hz > 0.0 {
+            angle = std.f64.fract(angle + 0.005 * (prev_hz + hz))
+        }
+        prev_hz = hz
+
+        let aper0 = bloody_bunshinkyoku.math_dsp.clamp_f64(frames[i].ap5[0], 0.0, 1.0)
+        let aper1 = bloody_bunshinkyoku.math_dsp.clamp_f64(frames[i].ap5[1], 0.0, 1.0)
+        let aper2 = bloody_bunshinkyoku.math_dsp.clamp_f64(frames[i].ap5[2], 0.0, 1.0)
+        let aper3 = bloody_bunshinkyoku.math_dsp.clamp_f64(frames[i].ap5[3], 0.0, 1.0)
+        let aper4 = bloody_bunshinkyoku.math_dsp.clamp_f64(frames[i].ap5[4], 0.0, 1.0)
+        let voice_deg = bloody_bunshinkyoku.math_dsp.clamp_f64(1.0 - aper0 * 1.35, 0.0, 1.0)
+
+        let raw_sum: f64 = 0.0
+        for k in 0..bloody_bunshinkyoku.math_dsp.FS01_ATOMS {
+            let freq = (k + 1u64).to_f64() * hz
+            let p = if freq >= 12000.0 {
+                0.0
+            } else {
+                let d = std.f64.pow(10.0, 0.1 * bloody_bunshinkyoku.math_dsp.interp129(env_sm[i].view_of(), freq))
+                let sh = compute_share(freq, aper0, aper1, aper2, aper3, aper4, voice_deg)
+                d * hz * (1.0 - sh)
+            }
+            h_pow[k] = p
+            raw_sum += p
+        }
+        for b in 0..bloody_bunshinkyoku.math_dsp.FS01_RES_BANDS {
+            let p: f64 = 0.0
+            let lo_b = res_edges[b]
+            let hi_b = res_edges[b + 1u64]
+            for kk in lo_b..hi_b {
+                let f = kk.to_f64() * 50.0
+                let d = std.f64.pow(10.0, 0.1 * bloody_bunshinkyoku.math_dsp.interp129(env_sm[i].view_of(), f))
+                let sh = if f <= 24.5 * hz {
+                    compute_share(f, aper0, aper1, aper2, aper3, aper4, voice_deg)
+                } else {
+                    1.0
+                }
+                p += 50.0 * d * sh
+            }
+            n_pow[b] = p
+            raw_sum += p
+        }
+
+        let budget = std.f64.pow(10.0, 0.1 * lvl_sm[i]) / bloody_bunshinkyoku.math_dsp.max_f64(1e-16, raw_sum)
+        let has_mp = min_ph[i].len() == bloody_bunshinkyoku.math_dsp.N_ENV
+        let mp_h1 = if has_mp { bloody_bunshinkyoku.math_dsp.interp129(min_ph[i].view_of(), hz) } else { 0.0 }
+
+        for k in 0..bloody_bunshinkyoku.math_dsp.FS01_ATOMS {
+            let lvl = bloody_bunshinkyoku.math_dsp.q_level(std.f64.sqrt(2.0 * h_pow[k] * budget))
+            if lvl == 0u8 {
+                continue
+            }
+            let h = k + 1u64
+            let freq = hz * h.to_f64()
+            let vowel_ph: f64 = 0.0
+            if has_mp && h <= 7u64 {
+                let w_low = 1.0 - bloody_bunshinkyoku.math_dsp.clamp_f64((freq - 1500.0) / 1100.0, 0.0, 1.0)
+                let rel_mp = bloody_bunshinkyoku.math_dsp.interp129(min_ph[i].view_of(), freq) - h.to_f64() * mp_h1
+                vowel_ph = 0.20 * w_low * bloody_bunshinkyoku.math_dsp.clamp_f64(rel_mp, -1.0, 1.0)
+            }
+            let ph = two_pi * angle * h.to_f64() + harm_disp[h] + vowel_ph
+            if freq > 2300.0 {
+                let depth = bloody_bunshinkyoku.math_dsp.clamp_f64((freq - 2300.0) / 2200.0, 0.0, 1.0) * 1.85
+                ph += depth * std.f64.sin(two_pi * drift_rate[h] * t_sec + drift_ph[h])
+            }
+            let fq = bloody_bunshinkyoku.math_dsp.round_even_f64(freq * 4.0)
+            let fqu = if fq < 0i64 { 0u16 } else if fq > 65535i64 { 65535u16 } else { fq.to_u16() }
+            let pq = bloody_bunshinkyoku.math_dsp.round_even_f64((256.0 * ph) / two_pi) & 255i64
+            let idx = off + 4u64 * k
+            out[idx] = (fqu & 255u16).to_u8()
+            out[idx + 1u64] = (fqu >> 8u16).to_u8()
+            out[idx + 2u64] = lvl
+            out[idx + 3u64] = pq.to_u8()
+        }
+        for b in 0..bloody_bunshinkyoku.math_dsp.FS01_RES_BANDS {
+            out[off + 96u64 + b] = bloody_bunshinkyoku.math_dsp.q_level(std.f64.sqrt(n_pow[b] * budget))
+        }
+    }
+    out
+}
+
+fn compute_share(f: f64, a0: f64, a1: f64, a2: f64, a3: f64, a4: f64, voice_deg: f64) -> f64 {
+    let pos = bloody_bunshinkyoku.math_dsp.clamp_f64(f / 3000.0, 0.0, 4.0)
+    let v = if pos < 1.0 {
+        a0 + (a1 - a0) * pos
+    } else if pos < 2.0 {
+        a1 + (a2 - a1) * (pos - 1.0)
+    } else if pos < 3.0 {
+        a2 + (a3 - a2) * (pos - 2.0)
+    } else {
+        a3 + (a4 - a3) * (pos - 3.0)
+    }
+    let raw = v * v
+    if voice_deg <= 0.05 {
+        return raw
+    }
+    let hi_u = bloody_bunshinkyoku.math_dsp.clamp_f64((f - 4500.0) / 2900.0, 0.0, 1.0)
+    let hi_s = hi_u * hi_u * (3.0 - 2.0 * hi_u)
+    let mid_u = bloody_bunshinkyoku.math_dsp.clamp_f64((f - 2200.0) / 2100.0, 0.0, 1.0)
+    let mid_shimmer = 0.0035 * mid_u * mid_u * (3.0 - 2.0 * mid_u)
+    let clean = raw * (0.0004 + mid_shimmer + (1.0 - 0.0004 - mid_shimmer) * hi_s)
+    voice_deg * clean + (1.0 - voice_deg) * raw
+}

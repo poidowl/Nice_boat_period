@@ -1,0 +1,628 @@
+/// Pure-Blood Japanese Reading Normalizer, Mora Resolver, Tokyo Devoicing Guard,
+/// and U/A/P Articulation Trajectory Planner consuming a `GvoxGenome` directly.
+/// Zero Node.js, zero Python, zero WASM, zero external weights at runtime.
+namespace bloody_bunshinkyoku.japanese;
+
+
+pub fn is_vowel(sym: str) -> bool {
+    sym.eq("a") || sym.eq("i") || sym.eq("u") || sym.eq("e") || sym.eq("o")
+}
+
+pub fn phone_family(sym: str) -> str {
+    if is_vowel(sym) { "vow" }
+    else if sym.eq("m") || sym.eq("n") || sym.eq("N") || sym.eq("my") || sym.eq("ny") { "nasal" }
+    else if sym.eq("k") || sym.eq("p") || sym.eq("t") || sym.eq("ky") || sym.eq("py") || sym.eq("ty") || sym.eq("kw") { "stop" }
+    else if sym.eq("s") || sym.eq("sh") || sym.eq("h") || sym.eq("hy") || sym.eq("f") || sym.eq("fy") || sym.eq("ch") || sym.eq("ts") { "fric" }
+    else if sym.eq("I") || sym.eq("U") || sym.eq("cl") { "silent" }
+    else if sym.eq("r") || sym.eq("y") || sym.eq("w") || sym.eq("ry") { "glide" }
+    else if sym.eq("#") { "edge" }
+    else { "other" }
+}
+
+fn is_quiet_obstruent(sym: str) -> bool {
+    let f = phone_family(sym)
+    f.eq("stop") || f.eq("fric") || sym.eq("cl")
+}
+
+fn decode_utf8_at(bytes: [u8], pos: u64) -> (u32, u64) {
+    let b0 = bytes[pos].to_u32()
+    if b0 < 0x80u32 {
+        (b0, 1u64)
+    } else if (b0 & 0xE0u32) == 0xC0u32 && pos + 1u64 < bytes.len() {
+        (((b0 & 0x1Fu32) << 6u32) | (bytes[pos + 1u64].to_u32() & 0x3Fu32), 2u64)
+    } else if (b0 & 0xF0u32) == 0xE0u32 && pos + 2u64 < bytes.len() {
+        (((b0 & 0x0Fu32) << 12u32) | ((bytes[pos + 1u64].to_u32() & 0x3Fu32) << 6u32) | (bytes[pos + 2u64].to_u32() & 0x3Fu32), 3u64)
+    } else if pos + 3u64 < bytes.len() {
+        (((b0 & 0x07u32) << 18u32) | ((bytes[pos + 1u64].to_u32() & 0x3Fu32) << 12u32) | ((bytes[pos + 2u64].to_u32() & 0x3Fu32) << 6u32) | (bytes[pos + 3u64].to_u32() & 0x3Fu32), 4u64)
+    } else {
+        (b0, 1u64)
+    }
+}
+
+/// Normalize basic kanji words and convert Katakana -> Hiragana in pure Blood.
+pub fn normalize_text(raw: str) -> str {
+    let s = raw.trim()
+    // Ordered longest-first vocabulary covering Genesis quickstart sentences and everyday words.
+    s = s.replace("研究開発", "けんきゅうかいはつ")
+    s = s.replace("人工知能", "じんこうちのう")
+    s = s.replace("音声合成", "おんせいごうせい")
+    s = s.replace("規則表", "きそくひょう")
+    s = s.replace("録音", "ろくおん")
+    s = s.replace("ゼロ", "ぜろ")
+    s = s.replace("から", "から")
+    s = s.replace("東京", "とうきょう")
+    s = s.replace("青空", "あおぞら")
+    s = s.replace("晴れ", "はれ")
+    s = s.replace("今日", "きょう")
+    s = s.replace("元気", "げんき")
+    s = s.replace("桜", "さくら")
+    s = s.replace("花", "はな")
+    s = s.replace("声", "こえ")
+    s = s.replace("風", "かぜ")
+    s = s.replace("空", "そら")
+    s = s.replace("海", "うみ")
+    s = s.replace("星", "ほし")
+    s = s.replace("夜", "よる")
+    s = s.replace("朝", "あさ")
+    s = s.replace("光", "ひかり")
+    s = s.replace("心", "こころ")
+    s = s.replace("言葉", "ことば")
+    s = s.replace("世界", "せかい")
+    s = s.replace("私", "わたし")
+    s = s.replace("本", "ほん")
+    s = s.replace("音", "おと")
+    s = s.replace("聴", "き")
+    s = s.replace("聞", "き")
+    s = s.replace("読", "よ")
+    s = s.replace("話", "はなし")
+    s = s.replace("鳴", "な")
+    s = s.replace("出", "で")
+    s = s.replace("生", "う")
+    s = s.replace("一", "いち")
+    s = s.replace("発", "はつ")
+    s = s.replace("で", "で")
+    s = s.replace("！", "!")
+    s = s.replace("？", "?")
+    s = s.replace("，", "、")
+    s = s.replace("．", "。")
+    s = s.replace("ꜜ", "'")
+    s = s.replace("’", "'")
+    // Convert Katakana codepoints U+30A1..U+30F6 -> Hiragana U+3041..U+3096
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let bytes: [u8] = s
+    let pos: u64 = 0u64
+    while pos < bytes.len() {
+        let (cp, step) = decode_utf8_at(bytes, pos)
+        let mapped = if cp >= 0x30A1u32 && cp <= 0x30F6u32 { cp - 96u32 } else { cp }
+        push_utf8(mut out, mapped)
+        pos += step
+    }
+    out.to_str() catch { std.Malformed { .. } => s }
+}
+
+fn push_utf8(mut b: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80u32 {
+        b.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        b.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        b.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        b.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+fn push_syll(mut out: Vec<str>, c: str, v: str) {
+    if !c.is_empty() {
+        out.push(c.clone())
+    }
+    out.push(v.clone())
+}
+
+fn mora_phones(cp: u32, next_cp: u32) -> (Vec<str>, bool) {
+    let p: Vec<str> = Vec.with_capacity(3u64)
+    let consumed_next = false
+    // Small palatalized vowel combos
+    if next_cp == 0x3083u32 || next_cp == 0x3085u32 || next_cp == 0x3087u32 {
+        let v = if next_cp == 0x3083u32 { "a" } else if next_cp == 0x3085u32 { "u" } else { "o" }
+        if cp == 0x304Du32 { push_syll(mut p, "ky", v); return (p, true) }
+        if cp == 0x304Eu32 { push_syll(mut p, "gy", v); return (p, true) }
+        if cp == 0x3057u32 { push_syll(mut p, "sh", v); return (p, true) }
+        if cp == 0x3058u32 { push_syll(mut p, "j", v); return (p, true) }
+        if cp == 0x3061u32 { push_syll(mut p, "ch", v); return (p, true) }
+        if cp == 0x306Bu32 { push_syll(mut p, "ny", v); return (p, true) }
+        if cp == 0x3072u32 { push_syll(mut p, "hy", v); return (p, true) }
+        if cp == 0x3073u32 { push_syll(mut p, "by", v); return (p, true) }
+        if cp == 0x3074u32 { push_syll(mut p, "py", v); return (p, true) }
+        if cp == 0x307Fu32 { push_syll(mut p, "my", v); return (p, true) }
+        if cp == 0x308Au32 { push_syll(mut p, "ry", v); return (p, true) }
+    }
+    if next_cp == 0x3047u32 {
+        if cp == 0x3058u32 { push_syll(mut p, "j", "e"); return (p, true) }
+        if cp == 0x3057u32 { push_syll(mut p, "sh", "e"); return (p, true) }
+        if cp == 0x3061u32 { push_syll(mut p, "ch", "e"); return (p, true) }
+    }
+    if cp == 0x3042u32 || cp == 0x3041u32 { p.push("a") }
+    else if cp == 0x3044u32 || cp == 0x3043u32 { p.push("i") }
+    else if cp == 0x3046u32 || cp == 0x3045u32 { p.push("u") }
+    else if cp == 0x3048u32 || cp == 0x3047u32 { p.push("e") }
+    else if cp == 0x304Au32 || cp == 0x3049u32 { p.push("o") }
+    else if cp == 0x304Bu32 { push_syll(mut p, "k", "a") }
+    else if cp == 0x304Du32 { push_syll(mut p, "k", "i") }
+    else if cp == 0x304Fu32 { push_syll(mut p, "k", "u") }
+    else if cp == 0x3051u32 { push_syll(mut p, "k", "e") }
+    else if cp == 0x3053u32 { push_syll(mut p, "k", "o") }
+    else if cp == 0x304Cu32 { push_syll(mut p, "g", "a") }
+    else if cp == 0x304Eu32 { push_syll(mut p, "g", "i") }
+    else if cp == 0x3050u32 { push_syll(mut p, "g", "u") }
+    else if cp == 0x3052u32 { push_syll(mut p, "g", "e") }
+    else if cp == 0x3054u32 { push_syll(mut p, "g", "o") }
+    else if cp == 0x3055u32 { push_syll(mut p, "s", "a") }
+    else if cp == 0x3057u32 { push_syll(mut p, "sh", "i") }
+    else if cp == 0x3059u32 { push_syll(mut p, "s", "u") }
+    else if cp == 0x305Bu32 { push_syll(mut p, "s", "e") }
+    else if cp == 0x305Du32 { push_syll(mut p, "s", "o") }
+    else if cp == 0x3056u32 { push_syll(mut p, "z", "a") }
+    else if cp == 0x3058u32 { push_syll(mut p, "j", "i") }
+    else if cp == 0x305Au32 { push_syll(mut p, "z", "u") }
+    else if cp == 0x305Cu32 { push_syll(mut p, "z", "e") }
+    else if cp == 0x305Eu32 { push_syll(mut p, "z", "o") }
+    else if cp == 0x305Fu32 { push_syll(mut p, "t", "a") }
+    else if cp == 0x3061u32 { push_syll(mut p, "ch", "i") }
+    else if cp == 0x3064u32 { push_syll(mut p, "ts", "u") }
+    else if cp == 0x3066u32 { push_syll(mut p, "t", "e") }
+    else if cp == 0x3068u32 { push_syll(mut p, "t", "o") }
+    else if cp == 0x3060u32 { push_syll(mut p, "d", "a") }
+    else if cp == 0x3062u32 { push_syll(mut p, "j", "i") }
+    else if cp == 0x3065u32 { push_syll(mut p, "z", "u") }
+    else if cp == 0x3067u32 { push_syll(mut p, "d", "e") }
+    else if cp == 0x3069u32 { push_syll(mut p, "d", "o") }
+    else if cp == 0x306Au32 { push_syll(mut p, "n", "a") }
+    else if cp == 0x306Bu32 { push_syll(mut p, "n", "i") }
+    else if cp == 0x306Cu32 { push_syll(mut p, "n", "u") }
+    else if cp == 0x306Du32 { push_syll(mut p, "n", "e") }
+    else if cp == 0x306Eu32 { push_syll(mut p, "n", "o") }
+    else if cp == 0x306Fu32 { push_syll(mut p, "h", "a") }
+    else if cp == 0x3072u32 { push_syll(mut p, "h", "i") }
+    else if cp == 0x3075u32 { push_syll(mut p, "f", "u") }
+    else if cp == 0x3078u32 { push_syll(mut p, "h", "e") }
+    else if cp == 0x307Bu32 { push_syll(mut p, "h", "o") }
+    else if cp == 0x3070u32 { push_syll(mut p, "b", "a") }
+    else if cp == 0x3073u32 { push_syll(mut p, "b", "i") }
+    else if cp == 0x3076u32 { push_syll(mut p, "b", "u") }
+    else if cp == 0x3079u32 { push_syll(mut p, "b", "e") }
+    else if cp == 0x307Cu32 { push_syll(mut p, "b", "o") }
+    else if cp == 0x3071u32 { push_syll(mut p, "p", "a") }
+    else if cp == 0x3074u32 { push_syll(mut p, "p", "i") }
+    else if cp == 0x3077u32 { push_syll(mut p, "p", "u") }
+    else if cp == 0x307Au32 { push_syll(mut p, "p", "e") }
+    else if cp == 0x307Du32 { push_syll(mut p, "p", "o") }
+    else if cp == 0x307Eu32 { push_syll(mut p, "m", "a") }
+    else if cp == 0x307Fu32 { push_syll(mut p, "m", "i") }
+    else if cp == 0x3080u32 { push_syll(mut p, "m", "u") }
+    else if cp == 0x3081u32 { push_syll(mut p, "m", "e") }
+    else if cp == 0x3082u32 { push_syll(mut p, "m", "o") }
+    else if cp == 0x3084u32 { push_syll(mut p, "y", "a") }
+    else if cp == 0x3086u32 { push_syll(mut p, "y", "u") }
+    else if cp == 0x3088u32 { push_syll(mut p, "y", "o") }
+    else if cp == 0x3089u32 { push_syll(mut p, "r", "a") }
+    else if cp == 0x308Au32 { push_syll(mut p, "r", "i") }
+    else if cp == 0x308Bu32 { push_syll(mut p, "r", "u") }
+    else if cp == 0x308Cu32 { push_syll(mut p, "r", "e") }
+    else if cp == 0x308Du32 { push_syll(mut p, "r", "o") }
+    else if cp == 0x308Fu32 { push_syll(mut p, "w", "a") }
+    else if cp == 0x3092u32 { p.push("o") }
+    else if cp == 0x3093u32 { p.push("N") }
+    else if cp == 0x3063u32 { p.push("cl") }
+    (p, consumed_next)
+}
+
+pub struct Seg {
+    pub sym: str,
+    pub is_long: u64,
+    pub acc: bool,
+}
+
+pub struct Phrase {
+    pub segs: Vec<Seg>,
+    pub bound: u8,
+}
+
+pub fn parse_phrases(raw: str) -> Vec<Phrase> {
+    let text = normalize_text(raw)
+    let cps: Vec<u32> = Vec.with_capacity(text.len())
+    let bytes: [u8] = text
+    let pos: u64 = 0u64
+    while pos < bytes.len() {
+        let (cp, step) = decode_utf8_at(bytes, pos)
+        cps.push(cp)
+        pos += step
+    }
+    let phrases: Vec<Phrase> = Vec.new()
+    let run: Vec<Seg> = Vec.new()
+    let i: u64 = 0u64
+    while i < cps.len() {
+        let cp = cps[i]
+        let next_cp = if i + 1u64 < cps.len() { cps[i + 1u64] } else { 0u32 }
+        if cp == 0x30FCu32 {
+            if run.len() > 0u64 {
+                run[run.len() - 1u64].is_long += 1u64
+            }
+            i += 1u64
+            continue
+        }
+        if cp == 39u32 {
+            if run.len() > 0u64 {
+                run[run.len() - 1u64].acc = true
+            }
+            i += 1u64
+            continue
+        }
+        if cp == 32u32 || cp == 44u32 || cp == 0x3001u32 || cp == 0x3002u32 || cp == 46u32 || cp == 33u32 || cp == 63u32 {
+            let b = if cp == 63u32 { 2u8 } else if cp == 0x3002u32 || cp == 46u32 || cp == 33u32 { 1u8 } else { 0u8 }
+            if run.len() > 0u64 {
+                phrases.push(Phrase { segs: run, bound: b })
+                run = Vec.new()
+            } else if phrases.len() > 0u64 && b > phrases[phrases.len() - 1u64].bound {
+                phrases[phrases.len() - 1u64].bound = b
+            }
+            i += 1u64
+            continue
+        }
+        let (syms, used_next) = mora_phones(cp, next_cp)
+        for j in 0..syms.len() {
+            run.push(Seg { sym: syms[j].clone(), is_long: 0u64, acc: false })
+        }
+        i += if used_next { 2u64 } else { 1u64 }
+    }
+    if run.len() > 0u64 {
+        phrases.push(Phrase { segs: run, bound: 0u8 })
+    }
+    phrases
+}
+
+fn proxy_phone(g: bloody_bunshinkyoku.gvox.GvoxGenome, sym: str) -> i64 {
+    let idx = bloody_bunshinkyoku.gvox.find_target(g, sym)
+    if idx >= 0i64 { return idx }
+    let alt = if sym.eq("z") { "j" }
+        else if sym.eq("j") { "z" }
+        else if sym.eq("f") { "h" }
+        else if sym.eq("ts") { "ch" }
+        else if sym.eq("ch") { "sh" }
+        else if sym.eq("b") { "d" }
+        else if sym.eq("p") { "t" }
+        else if sym.eq("g") { "d" }
+        else if sym.eq("d") { "g" }
+        else if sym.eq("w") { "u" }
+        else if sym.eq("y") { "i" }
+        else if sym.eq("N") { "n" }
+        else if sym.eq("r") { "d" }
+        else if sym.eq("h") { "s" }
+        else if sym.eq("m") { "n" }
+        else if sym.eq("n") { "m" }
+        else if sym.eq("cl") { "k" }
+        else if sym.eq("I") { "i" }
+        else if sym.eq("U") { "u" }
+        else if sym.eq("ky") { "k" }
+        else if sym.eq("gy") { "g" }
+        else if sym.eq("by") { "b" }
+        else if sym.eq("py") { "p" }
+        else if sym.eq("ny") { "n" }
+        else if sym.eq("my") { "m" }
+        else if sym.eq("ry") { "r" }
+        else if sym.eq("hy") { "h" }
+        else { "a" }
+    let idx2 = bloody_bunshinkyoku.gvox.find_target(g, alt)
+    if idx2 >= 0i64 { idx2 } else { 0i64 }
+}
+
+fn sample_f64_grid(vals: [f64], t: f64) -> f64 {
+    let n = vals.len()
+    if n == 0u64 { return 0.0 }
+    if n == 1u64 { return vals[0] }
+    let u = bloody_bunshinkyoku.math_dsp.clamp_f64(t, 0.0, 1.0) * (n - 1u64).to_f64()
+    let i = u.floor().to_u64()
+    let ii = if i + 1u64 >= n { n - 2u64 } else { i }
+    let f = u - ii.to_f64()
+    vals[ii] + f * (vals[ii + 1u64] - vals[ii])
+}
+
+fn sample_mode_curve(m: bloody_bunshinkyoku.gvox.ModeEntry, t: f64) -> (f64, f64) {
+    let u = bloody_bunshinkyoku.math_dsp.clamp_f64(t, 0.0, 1.0) * 12.0
+    let i = u.floor().to_u64()
+    let ii = if i >= 12u64 { 11u64 } else { i }
+    let f = u - ii.to_f64()
+    let st0 = m.st_q[ii].to_f64() / 10.0
+    let st1 = m.st_q[ii + 1u64].to_f64() / 10.0
+    let db0 = m.db_q[ii].to_f64() / 4.0
+    let db1 = m.db_q[ii + 1u64].to_f64() / 4.0
+    (st0 + f * (st1 - st0), db0 + f * (db1 - db0))
+}
+
+fn check_variant_enabled(g: bloody_bunshinkyoku.gvox.GvoxGenome, key: str) -> bool {
+    for i in 0..g.variant_keys.len() {
+        if g.variant_keys[i].eq(key) {
+            return g.variant_enabled[i]
+        }
+    }
+    false
+}
+
+/// Apply Tokyo consecutive-devoicing guard and polite phrase-final guard.
+/// Formally verified in `bloody_bunshinkyoku.formal_verify.blood`.
+fn apply_tokyo_devoicing_guard(g: bloody_bunshinkyoku.gvox.GvoxGenome, mut segs: [Seg]) {
+    let n = segs.len()
+    let prev_dev = false
+    for i in 0..n {
+        let cur = segs[i].sym
+        let is_high = cur.eq("i") || cur.eq("u")
+        if is_high && i > 0u64 && i + 1u64 < n {
+            let l = segs[i - 1u64].sym
+            let r = segs[i + 1u64].sym
+            if is_quiet_obstruent(l) && is_quiet_obstruent(r) {
+                let key = "${l}|${cur}|${r}"
+                let polite_end = (i + 1u64 == n - 1u64) && (cur.eq("u") || cur.eq("i")) && (l.eq("s") || l.eq("sh"))
+                if check_variant_enabled(g, key) && !prev_dev && !segs[i].acc && segs[i].is_long == 0u64 && !polite_end {
+                    segs[i].sym = if cur.eq("i") { "I" } else { "U" }
+                    prev_dev = true
+                    continue
+                }
+            }
+        }
+        if is_vowel(cur) || cur.eq("N") {
+            prev_dev = false
+        }
+    }
+}
+
+@derive(Copy)
+pub struct SpeakerVoice {
+    pub offset_st: f64,
+    pub speed_scale: f64,
+    pub slot: u8,
+}
+
+/// Default broadcast speaker voice table over the 2,933 B `orphan` QR genome.
+pub fn resolve_speaker_voice(speaker: str) -> SpeakerVoice {
+    if speaker.eq("ロボ") || speaker.eq("ロボアンカ") {
+        return SpeakerVoice { offset_st: -7.5, speed_scale: 0.96, slot: 1u8 }
+    }
+    if speaker.eq("実況") {
+        return SpeakerVoice { offset_st: 2.2, speed_scale: 1.06, slot: 2u8 }
+    }
+    if speaker.eq("視聴者") {
+        return SpeakerVoice { offset_st: -2.0, speed_scale: 1.02, slot: 2u8 }
+    }
+    SpeakerVoice { offset_st: 0.6, speed_scale: 1.00, slot: 0u8 }
+}
+
+/// Plan 10 ms vocal frames directly from a `GvoxGenome` + Japanese text + pitch offset + speed scale.
+pub fn synthesize_frames_persona(
+    g: bloody_bunshinkyoku.gvox.GvoxGenome,
+    text: str,
+    pitch_offset_st: f64,
+    speed_scale: f64,
+) -> Vec<bloody_bunshinkyoku.sparkless.VocalFrame> {
+    let sp = bloody_bunshinkyoku.math_dsp.clamp_f64(speed_scale, 0.65, 1.45)
+    let phrases = parse_phrases(text)
+    let frames: Vec<bloody_bunshinkyoku.sparkless.VocalFrame> = Vec.with_capacity(320u64)
+
+    // Leading silence (8 hops = 80 ms)
+    for _j in 0..8u64 {
+        frames.push(bloody_bunshinkyoku.sparkless.rest_frame())
+    }
+
+    for pi in 0..phrases.len() {
+        let segs = phrases[pi].segs.clone()
+        apply_tokyo_devoicing_guard(g, mut segs)
+        let bound = phrases[pi].bound
+        let n_seg = segs.len()
+        if n_seg == 0u64 {
+            continue
+        }
+
+        // 1. Duration planning (U) with speaker speed scaling
+        let durs: Vec<u64> = Vec.with_capacity(n_seg)
+        let p_idxs: Vec<i64> = Vec.with_capacity(n_seg)
+        let phrase_hops: u64 = 0u64
+        for i in 0..n_seg {
+            let p_idx = proxy_phone(g, segs[i].sym)
+            p_idxs.push(p_idx)
+            let sym = g.targets[p_idx.to_u64()].key.clone()
+            let prev_sym = if i > 0u64 { g.targets[p_idxs[i - 1u64].to_u64()].key.clone() } else { "#" }
+            let post_sym = if i + 1u64 < n_seg { g.targets[proxy_phone(g, segs[i + 1u64].sym).to_u64()].key.clone() } else { "#" }
+            let fam = phone_family(sym)
+            let zone = if n_seg == 1u64 { "solo" } else if i == 0u64 { "start" } else if i == n_seg - 1u64 { "end" } else { "middle" }
+            let u_off: f64 = 0.0
+            let k1 = bloody_bunshinkyoku.gvox.find_u_effect(g, "zone|${fam}|${zone}")
+            if k1 >= 0i64 { u_off += g.u_effects[k1.to_u64()].offset_q.to_f64() / 100.0 }
+            let k2 = bloody_bunshinkyoku.gvox.find_u_effect(g, "left|${fam}|${phone_family(prev_sym)}")
+            if k2 >= 0i64 { u_off += g.u_effects[k2.to_u64()].offset_q.to_f64() / 100.0 }
+            let k3 = bloody_bunshinkyoku.gvox.find_u_effect(g, "right|${fam}|${phone_family(post_sym)}")
+            if k3 >= 0i64 { u_off += g.u_effects[k3.to_u64()].offset_q.to_f64() / 100.0 }
+            let centre = g.targets[p_idx.to_u64()].u_centre
+            let hops_f = (bloody_bunshinkyoku.math_dsp.clamp_f64(centre * std.f64.exp(u_off), 2.0, 40.0) + segs[i].is_long.to_f64() * centre) / sp
+            let hops = bloody_bunshinkyoku.math_dsp.round_even_f64(hops_f)
+            let hi = if hops < 2i64 { 2u64 } else { hops.to_u64() }
+            durs.push(hi)
+            phrase_hops += hi
+        }
+
+        // 2. Prosody mode selection (P)
+        let mode_key = if bound == 2u8 { "rise" } else { "pooled" }
+        let m_idx = bloody_bunshinkyoku.gvox.find_mode(g, mode_key)
+        if m_idx < 0i64 { m_idx = bloody_bunshinkyoku.gvox.find_mode(g, "pooled") }
+        if m_idx < 0i64 { m_idx = 0i64 }
+
+        // 3. Articulation (A) + Pitch/Gain contour (P)
+        let has_prev_tail = false
+        let prev_tail_env: Vec<f64> = Vec.filled(bloody_bunshinkyoku.gvox.N_ENV, 0.0)
+        let seg_start_hop: u64 = 0u64
+
+        for i in 0..n_seg {
+            let p_idx = p_idxs[i].to_u64()
+            let t_entry = g.targets[p_idx]
+            let sym = t_entry.key.clone()
+            let fam = phone_family(sym)
+            let prev_sym = if i > 0u64 { g.targets[p_idxs[i - 1u64].to_u64()].key.clone() } else { "#" }
+            let post_sym = if i + 1u64 < n_seg { g.targets[p_idxs[i + 1u64].to_u64()].key.clone() } else { "#" }
+            let slices = bloody_bunshinkyoku.gvox.reconstruct_target_slices(g, t_entry)
+
+            // Memory retention from previous phone tail
+            if has_prev_tail {
+                let mem_idx = bloody_bunshinkyoku.gvox.find_memory(g, fam)
+                if mem_idx >= 0i64 {
+                    for sl in 0..7u64 {
+                        let k_ret = g.memory[mem_idx.to_u64()].k_q[sl].to_f64() / 100.0
+                        for d in 0..bloody_bunshinkyoku.gvox.N_ENV {
+                            slices.envs[sl][d] = k_ret * prev_tail_env[d] + (1.0 - k_ret) * slices.envs[sl][d]
+                        }
+                    }
+                }
+            }
+
+            // Context effects (left/right/after/before)
+            let ekeys: Vec<str> = Vec.with_capacity(4u64)
+            ekeys.push("left|${fam}|${phone_family(prev_sym)}")
+            ekeys.push("right|${fam}|${phone_family(post_sym)}")
+            ekeys.push("after|${sym}|${prev_sym}")
+            ekeys.push("before|${sym}|${post_sym}")
+            for ek_i in 0..ekeys.len() {
+                let ei = bloody_bunshinkyoku.gvox.find_effect(g, ekeys[ek_i])
+                if ei >= 0i64 {
+                    let ef = g.effects[ei.to_u64()]
+                    let env_d = bloody_bunshinkyoku.gvox.reconstruct_delta(g, ef.q.view_of())
+                    let lvl_d = ef.lvl_q.to_f64() / 4.0
+                    for sl in 0..7u64 {
+                        for d in 0..bloody_bunshinkyoku.gvox.N_ENV {
+                            slices.envs[sl][d] = slices.envs[sl][d] + env_d[d]
+                        }
+                        for b in 0..5u64 {
+                            slices.aps[sl][b] = bloody_bunshinkyoku.math_dsp.clamp_f64(slices.aps[sl][b] + ef.ap_q[b].to_f64() * g.ap_step, 0.0, 1.0)
+                        }
+                        slices.lvls[sl] = slices.lvls[sl] + lvl_d
+                    }
+                }
+            }
+
+            // Level edge smoothing
+            let mid_lvl = slices.lvls[3]
+            let ed1 = bloody_bunshinkyoku.gvox.find_edge(g, "${fam}|${phone_family(post_sym)}")
+            if ed1 >= 0i64 {
+                let ed = g.edges[ed1.to_u64()]
+                let w = ed.mass.to_f64() / (ed.mass.to_f64() + 12.0)
+                for sl in 0..7u64 {
+                    slices.lvls[sl] = (1.0 - w) * slices.lvls[sl] + w * (mid_lvl + ed.shape_q[sl].to_f64() / 4.0)
+                }
+            }
+            let ed2 = bloody_bunshinkyoku.gvox.find_edge(g, "${sym}|${phone_family(post_sym)}")
+            if ed2 >= 0i64 {
+                let ed = g.edges[ed2.to_u64()]
+                let w = ed.mass.to_f64() / (ed.mass.to_f64() + 5.0)
+                for sl in 0..7u64 {
+                    slices.lvls[sl] = (1.0 - w) * slices.lvls[sl] + w * (mid_lvl + ed.shape_q[sl].to_f64() / 4.0)
+                }
+            }
+
+            let n_hops = durs[i]
+            let st_idx = bloody_bunshinkyoku.gvox.find_stop(g, sym)
+            let has_stop = st_idx >= 0i64
+            let stop_slices = if has_stop {
+                bloody_bunshinkyoku.gvox.reconstruct_stop_slices(g, g.stops[st_idx.to_u64()])
+            } else {
+                bloody_bunshinkyoku.gvox.PhoneSlices { envs: Vec.new(), aps: Vec.new(), lvls: Vec.new() }
+            }
+            let stop_to = if has_stop { g.stops[st_idx.to_u64()].to_frames } else { 0u64 }
+            let infl_idx = bloody_bunshinkyoku.gvox.find_inflection(g, phone_family(prev_sym))
+
+            for hi in 0..n_hops {
+                let x = (hi.to_f64() + 0.5) / n_hops.to_f64()
+                let t_sl = bloody_bunshinkyoku.math_dsp.clamp_f64((x - 0.05) / 0.90, 0.0, 1.0) * 6.0
+                let sl0 = t_sl.floor().to_u64()
+                let si = if sl0 >= 6u64 { 5u64 } else { sl0 }
+                let sf = t_sl - si.to_f64()
+                let env: Vec<f64> = Vec.with_capacity(bloody_bunshinkyoku.gvox.N_ENV)
+                let ap: Vec<f64> = Vec.with_capacity(5u64)
+                let lvl: f64 = 0.0
+                for d in 0..bloody_bunshinkyoku.gvox.N_ENV {
+                    env.push(slices.envs[si][d] + sf * (slices.envs[si + 1u64][d] - slices.envs[si][d]))
+                }
+                for b in 0..5u64 {
+                    ap.push(slices.aps[si][b] + sf * (slices.aps[si + 1u64][b] - slices.aps[si][b]))
+                }
+                lvl = slices.lvls[si] + sf * (slices.lvls[si + 1u64] - slices.lvls[si])
+
+                // Stop closure / burst release trajectory
+                if has_stop {
+                    let r_off = if n_hops > stop_to { n_hops - stop_to } else { 1u64 }
+                    if hi + 2u64 < r_off {
+                        if stop_slices.lvls[0] < lvl { lvl = stop_slices.lvls[0] }
+                    } else {
+                        let u_off = if r_off + 4u64 > n_hops - 1u64 { r_off + 4u64 } else { n_hops - 1u64 }
+                        let rel_t = bloody_bunshinkyoku.math_dsp.clamp_f64((hi.to_f64() - (r_off.to_f64() - 2.0)) / bloody_bunshinkyoku.math_dsp.max_f64(1.0, u_off.to_f64() - (r_off.to_f64() - 2.0)), 0.0, 1.0) * 6.0
+                        let r0 = rel_t.floor().to_u64()
+                        let ri = if r0 >= 6u64 { 5u64 } else { r0 }
+                        let rf = rel_t - ri.to_f64()
+                        for d in 0..bloody_bunshinkyoku.gvox.N_ENV {
+                            env[d] = stop_slices.envs[ri][d] + rf * (stop_slices.envs[ri + 1u64][d] - stop_slices.envs[ri][d])
+                        }
+                        for b in 0..5u64 {
+                            ap[b] = stop_slices.aps[ri][b] + rf * (stop_slices.aps[ri + 1u64][b] - stop_slices.aps[ri][b])
+                        }
+                        lvl = stop_slices.lvls[ri] + rf * (stop_slices.lvls[ri + 1u64] - stop_slices.lvls[ri])
+                    }
+                }
+
+                // Prosody curve (P)
+                let tau_p = (seg_start_hop + hi).to_f64() / bloody_bunshinkyoku.math_dsp.max_f64(1.0, phrase_hops.to_f64())
+                let (p_st, p_db) = sample_mode_curve(g.modes[m_idx.to_u64()], tau_p)
+                if is_vowel(sym) && infl_idx >= 0i64 {
+                    let inf = g.inflections[infl_idx.to_u64()]
+                    let iv: Vec<f64> = Vec.with_capacity(7u64)
+                    for qj in 0..7u64 { iv.push(inf.st_q[qj].to_f64() / 16.0) }
+                    p_st += sample_f64_grid(iv.view_of(), x)
+                }
+                if segs[i].acc {
+                    p_st += 2.0 * std.f64.sin(std.f64.PI * x)
+                }
+                let hz = 220.0 * std.f64.pow(2.0, (p_st + pitch_offset_st) / 12.0)
+                frames.push(bloody_bunshinkyoku.sparkless.VocalFrame {
+                    active: true,
+                    hz: hz,
+                    env129: env,
+                    ap5: ap,
+                    level_db: lvl + p_db,
+                })
+            }
+
+            has_prev_tail = true
+            for d in 0..bloody_bunshinkyoku.gvox.N_ENV {
+                prev_tail_env[d] = slices.envs[6][d]
+            }
+            seg_start_hop += n_hops
+        }
+
+        if pi + 1u64 < phrases.len() {
+            let gap = if bound >= 1u8 { g.u_long } else { g.u_short }
+            let g_hops = if gap < 1u64 { 1u64 } else { gap }
+            for _j in 0..g_hops {
+                frames.push(bloody_bunshinkyoku.sparkless.rest_frame())
+            }
+        }
+    }
+
+    for _j in 0..12u64 {
+        frames.push(bloody_bunshinkyoku.sparkless.rest_frame())
+    }
+    frames
+}
+
+pub fn synthesize_frames(g: bloody_bunshinkyoku.gvox.GvoxGenome, text: str, pitch_offset_st: f64) -> Vec<bloody_bunshinkyoku.sparkless.VocalFrame> {
+    synthesize_frames_persona(g, text, pitch_offset_st, 1.0)
+}

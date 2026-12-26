@@ -4,3 +4,13 @@ target/
 .DS_Store
 .agents/
 __pycache__/
+out/
+*.mp4
+*.pcm
+*.f32
+bloody_bunshinkyoku/work/air_preview.mp4
+bloody_bunshinkyoku/work/state.json
+bloody_bunshinkyoku/work/air_log.jsonl
+bloody_bunshinkyoku/work/now.txt
+bloody_bunshinkyoku/work/STOP
+*service_account*.json

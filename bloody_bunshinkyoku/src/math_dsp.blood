@@ -1,0 +1,670 @@
+/// Pure-Blood DSP primitives, Xoshiro128** PRNG, FFT256, IFFT960,
+/// WAV PCM16 codec, and GVOX vowel-free ASCII spell + RFC-1951 inflate decoder.
+/// Zero C FFI, zero unsafe, zero external dependencies.
+namespace bloody_bunshinkyoku.math_dsp;
+
+pub const SR: u32 = 48000u32
+pub const SR_F64: f64 = 48000.0
+pub const HOP: u64 = 480u64
+pub const WIN: u64 = 960u64
+pub const FS01_ATOMS: u64 = 24u64
+pub const FS01_RES_BANDS: u64 = 36u64
+pub const FS01_HEADER_BYTES: u64 = 16u64
+pub const FS01_ROW_BYTES: u64 = 132u64
+pub const N_ENV: u64 = 129u64
+pub const BIN_HZ: f64 = 46.875
+pub const M15: u64 = 15u64
+pub const M64: u64 = 64u64
+pub const GVOX_QR_MAX_BYTES: u64 = 2953u64
+
+pub fn clamp_f64(x: f64, lo: f64, hi: f64) -> f64 requires lo <= hi {
+    if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
+}
+
+pub fn max_f64(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+pub fn min_f64(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+pub fn round_even_f64(x: f64) -> i64 {
+    std.f64.round_ties_even(x).to_i64()
+}
+
+pub fn q_level(x: f64) -> u8 {
+    let safe = if x > 1e-12 { x } else { 1e-12 }
+    let raw = round_even_f64(210.0 + 40.0 * std.f64.log10(safe))
+    if raw <= 0i64 {
+        0u8
+    } else if raw >= 255i64 {
+        255u8
+    } else {
+        raw.to_u8()
+    }
+}
+
+pub fn unpack_fs01_level(q: u8) -> f64 ensures { r => r >= 0.0 } {
+    if q == 0u8 {
+        0.0
+    } else {
+        let exponent = (q.to_f64() - 210.0) / 40.0
+        std.f64.pow(10.0, exponent)
+    }
+}
+
+pub fn interp129(arr: [f64], f_hz: f64) -> f64 {
+    let pos = clamp_f64(f_hz / BIN_HZ, 0.0, 128.0)
+    let a = pos.floor().to_u64()
+    let ai = if a > 127u64 { 127u64 } else { a }
+    let frac = pos - ai.to_f64()
+    arr[ai] + (arr[ai + 1u64] - arr[ai]) * frac
+}
+
+/// Bit-exact Xoshiro128** PRNG matching `concepts/genesis/on_air/sparkless.cjs`.
+@derive(Copy, Eq)
+pub struct Xoshiro {
+    pub s0: u32,
+    pub s1: u32,
+    pub s2: u32,
+    pub s3: u32,
+}
+
+@overflow(wrap)
+pub fn xoshiro_seed(seed: u32) -> Xoshiro {
+    let s0 = seed ^ 2654435769u32
+    let s1 = (s0 ^ 2246822507u32) * 3266489909u32
+    let s2 = (s1 ^ 668265263u32) * 374761393u32
+    let s3 = (s2 ^ 2654435769u32) * 2246822507u32
+    Xoshiro { s0: s0, s1: s1, s2: s2, s3: s3 }
+}
+
+@overflow(wrap)
+pub fn xoshiro_next_f64(mut rng: Xoshiro) -> f64 {
+    let t = rng.s1 << 9u32
+    let r0 = rng.s1 * 5u32
+    let r1 = (r0 << 7u32) | (r0 >> 25u32)
+    let r2 = r1 * 9u32
+    rng.s2 = rng.s2 ^ rng.s0
+    rng.s3 = rng.s3 ^ rng.s1
+    rng.s1 = rng.s1 ^ rng.s2
+    rng.s0 = rng.s0 ^ rng.s3
+    rng.s2 = rng.s2 ^ t
+    rng.s3 = (rng.s3 << 11u32) | (rng.s3 >> 21u32)
+    r2.to_f64() / 4294967296.0
+}
+
+/// Precomputed twiddle & window tables for zero-allocation Sparkless / IFFT960.
+pub struct DspTables {
+    pub hann: Vec<f64>,
+    pub sqrt_hann: Vec<f64>,
+    pub win_t: Vec<f64>,
+    pub tw_c: Vec<f64>,
+    pub tw_s: Vec<f64>,
+    pub w15_c: Vec<f64>,
+    pub w15_s: Vec<f64>,
+    pub plosive_env: Vec<f64>,
+    pub res_bin_offsets: Vec<u64>,
+    pub res_bin_lens: Vec<u64>,
+    pub res_bins_flat: Vec<u64>,
+}
+
+pub fn build_dsp_tables() -> DspTables {
+    let two_pi = std.f64.TAU
+    let hann: Vec<f64> = Vec.with_capacity(WIN)
+    let sqrt_hann: Vec<f64> = Vec.with_capacity(WIN)
+    let win_t: Vec<f64> = Vec.with_capacity(WIN)
+    for n in 0..WIN {
+        let w = 0.5 - 0.5 * std.f64.cos(two_pi * n.to_f64() / WIN.to_f64())
+        hann.push(w)
+        sqrt_hann.push(std.f64.sqrt(max_f64(0.0, w)))
+        win_t.push((n.to_i64() - HOP.to_i64()).to_f64() / SR_F64)
+    }
+
+    let tw_c: Vec<f64> = Vec.with_capacity(M15 * M64)
+    let tw_s: Vec<f64> = Vec.with_capacity(M15 * M64)
+    for r in 0..M15 {
+        for c in 0..M64 {
+            let a = two_pi * (r * c).to_f64() / WIN.to_f64()
+            let (si, co) = std.f64.sin_cos(a)
+            tw_c.push(co)
+            tw_s.push(si)
+        }
+    }
+
+    let w15_c: Vec<f64> = Vec.with_capacity(M15 * M15)
+    let w15_s: Vec<f64> = Vec.with_capacity(M15 * M15)
+    for p in 0..M15 {
+        for q in 0..M15 {
+            let a = two_pi * (p * q).to_f64() / M15.to_f64()
+            let (si, co) = std.f64.sin_cos(a)
+            w15_c.push(co)
+            w15_s.push(si)
+        }
+    }
+
+    let orig_e: f64 = 0.0
+    let shaped_e: f64 = 0.0
+    let plosive_env: Vec<f64> = Vec.with_capacity(WIN)
+    for n in 0..WIN {
+        let e = if n < 360u64 {
+            let u = n.to_f64() / 360.0
+            0.26 + 0.74 * (0.5 - 0.5 * std.f64.cos(std.f64.PI * u))
+        } else {
+            1.0
+        }
+        plosive_env.push(e)
+        let w2 = hann[n]
+        orig_e += w2
+        shaped_e += w2 * e * e
+    }
+    let pnorm = std.f64.sqrt(orig_e / max_f64(1e-12, shaped_e))
+    for n in 0..WIN {
+        plosive_env[n] = plosive_env[n] * pnorm
+    }
+
+    let edges: Vec<f64> = Vec.with_capacity(FS01_RES_BANDS + 1u64)
+    for i in 0..(FS01_RES_BANDS + 1u64) {
+        edges.push(400.0 * std.f64.pow(30.0, i.to_f64() / 36.0) - 200.0)
+    }
+    let res_bin_offsets: Vec<u64> = Vec.with_capacity(FS01_RES_BANDS)
+    let res_bin_lens: Vec<u64> = Vec.with_capacity(FS01_RES_BANDS)
+    let res_bins_flat: Vec<u64> = Vec.with_capacity(HOP + 16u64)
+    for b in 0..FS01_RES_BANDS {
+        let lo = edges[b]
+        let hi = edges[b + 1u64]
+        let start = res_bins_flat.len()
+        res_bin_offsets.push(start)
+        let cnt: u64 = 0u64
+        for k in 0..(HOP + 1u64) {
+            let hz = k.to_f64() * SR_F64 / WIN.to_f64()
+            if hz >= lo && hz < hi {
+                res_bins_flat.push(k)
+                cnt += 1u64
+            }
+        }
+        res_bin_lens.push(cnt)
+    }
+
+    DspTables {
+        hann: hann,
+        sqrt_hann: sqrt_hann,
+        win_t: win_t,
+        tw_c: tw_c,
+        tw_s: tw_s,
+        w15_c: w15_c,
+        w15_s: w15_s,
+        plosive_env: plosive_env,
+        res_bin_offsets: res_bin_offsets,
+        res_bin_lens: res_bin_lens,
+        res_bins_flat: res_bins_flat,
+    }
+}
+
+/// In-place 64-point inverse radix-2 FFT. Zero heap allocations.
+pub fn fft64_inv(mut re: [f64], mut im: [f64]) {
+    let n: u64 = 64u64
+    let j: u64 = 0u64
+    for i in 1..n {
+        let bit: u64 = n >> 1u64
+        while (j & bit) != 0u64 {
+            j = j ^ bit
+            bit = bit >> 1u64
+        }
+        j = j ^ bit
+        if i < j {
+            let tr = re[i]
+            re[i] = re[j]
+            re[j] = tr
+            let ti = im[i]
+            im[i] = im[j]
+            im[j] = ti
+        }
+    }
+    let len: u64 = 2u64
+    while len <= n {
+        let half = len >> 1u64
+        let ang = std.f64.TAU / len.to_f64()
+        let (w_im, w_re) = std.f64.sin_cos(ang)
+        let i: u64 = 0u64
+        while i < n {
+            let u_re: f64 = 1.0
+            let u_im: f64 = 0.0
+            for jj in 0..half {
+                let a = i + jj
+                let b = a + half
+                let t_re = re[b] * u_re - im[b] * u_im
+                let t_im = re[b] * u_im + im[b] * u_re
+                re[b] = re[a] - t_re
+                im[b] = im[a] - t_im
+                re[a] = re[a] + t_re
+                im[a] = im[a] + t_im
+                let nr = u_re * w_re - u_im * w_im
+                u_im = u_re * w_im + u_im * w_re
+                u_re = nr
+            }
+            i += len
+        }
+        len = len << 1u64
+    }
+    for i in 0..n {
+        re[i] = re[i] / 64.0
+        im[i] = im[i] / 64.0
+    }
+}
+
+/// Zero-allocation mixed-radix 15x64 = 960 inverse FFT using preallocated scratch.
+pub fn ifft960_into(
+    in_re: [f64],
+    in_im: [f64],
+    mut out_re: [f64],
+    mut out_im: [f64],
+    mut mid_re: [f64],
+    mut mid_im: [f64],
+    mut buf_re: [f64],
+    mut buf_im: [f64],
+    tables: DspTables,
+) {
+    for n0 in 0..M15 {
+        for n1 in 0..M64 {
+            let idx = n1 * M15 + n0
+            buf_re[n1] = in_re[idx]
+            buf_im[n1] = in_im[idx]
+        }
+        fft64_inv(mut buf_re, mut buf_im)
+        let base2 = n0 * M64
+        for k1 in 0..M64 {
+            let wr = tables.tw_c[base2 + k1]
+            let wi = tables.tw_s[base2 + k1]
+            mid_re[base2 + k1] = buf_re[k1] * wr - buf_im[k1] * wi
+            mid_im[base2 + k1] = buf_re[k1] * wi + buf_im[k1] * wr
+        }
+    }
+    let scale = 1.0 / M15.to_f64()
+    for k1 in 0..M64 {
+        for k0 in 0..M15 {
+            let sr: f64 = 0.0
+            let si: f64 = 0.0
+            let w_base = k0 * M15
+            for n0 in 0..M15 {
+                let mid_idx = n0 * M64 + k1
+                let mr = mid_re[mid_idx]
+                let mi = mid_im[mid_idx]
+                let wc = tables.w15_c[w_base + n0]
+                let ws = tables.w15_s[w_base + n0]
+                sr += mr * wc - mi * ws
+                si += mr * ws + mi * wc
+            }
+            let k = k0 * M64 + k1
+            out_re[k] = sr * scale
+            out_im[k] = si * scale
+        }
+    }
+}
+
+/// In-place 256-point radix-2 FFT for real-cepstrum vowel-tract minimum phase.
+pub fn fft256(mut re: [f64], mut im: [f64], inv: bool) {
+    let n: u64 = 256u64
+    let j: u64 = 0u64
+    for i in 1..n {
+        let bit: u64 = n >> 1u64
+        while (j & bit) != 0u64 {
+            j = j ^ bit
+            bit = bit >> 1u64
+        }
+        j = j ^ bit
+        if i < j {
+            let tr = re[i]
+            re[i] = re[j]
+            re[j] = tr
+            let ti = im[i]
+            im[i] = im[j]
+            im[j] = ti
+        }
+    }
+    let sign = if inv { 1.0 } else { -1.0 }
+    let len: u64 = 2u64
+    while len <= n {
+        let half = len >> 1u64
+        let ang = sign * std.f64.TAU / len.to_f64()
+        let (w_im, w_re) = std.f64.sin_cos(ang)
+        let i: u64 = 0u64
+        while i < n {
+            let u_re: f64 = 1.0
+            let u_im: f64 = 0.0
+            for jj in 0..half {
+                let a = i + jj
+                let b = a + half
+                let t_re = re[b] * u_re - im[b] * u_im
+                let t_im = re[b] * u_im + im[b] * u_re
+                re[b] = re[a] - t_re
+                im[b] = im[a] - t_im
+                re[a] = re[a] + t_re
+                im[a] = im[a] + t_im
+                let nr = u_re * w_re - u_im * w_im
+                u_im = u_re * w_im + u_im * w_re
+                u_re = nr
+            }
+            i += len
+        }
+        len = len << 1u64
+    }
+    if inv {
+        for i in 0..n {
+            re[i] = re[i] / 256.0
+            im[i] = im[i] / 256.0
+        }
+    }
+}
+
+pub fn compute_min_phase_grid(env_row: [f64]) -> Vec<f64> {
+    let re: Vec<f64> = Vec.filled(256u64, 0.0)
+    let im: Vec<f64> = Vec.filled(256u64, 0.0)
+    let ln10_div_20 = std.f64.ln(10.0) / 20.0
+    for k in 0..N_ENV {
+        let km = if k > 0u64 { k - 1u64 } else { 0u64 }
+        let kp = if k + 1u64 < N_ENV { k + 1u64 } else { N_ENV - 1u64 }
+        let db = 0.25 * env_row[km] + 0.5 * env_row[k] + 0.25 * env_row[kp]
+        let v = db * ln10_div_20
+        re[k] = v
+        if k > 0u64 && k < 128u64 {
+            re[256u64 - k] = v
+        }
+    }
+    fft256(mut re, mut im, true)
+    for k in 0..256u64 {
+        im[k] = 0.0
+    }
+    for n in 1..128u64 {
+        re[n] = re[n] * 2.0
+    }
+    for n in 20..128u64 {
+        let z = (n.to_f64() - 20.0) / 8.0
+        re[n] = re[n] * std.f64.exp(-0.5 * z * z)
+    }
+    re[128u64] = 0.0
+    for n in 129..256u64 {
+        re[n] = 0.0
+    }
+    fft256(mut re, mut im, false)
+    let out: Vec<f64> = Vec.with_capacity(N_ENV)
+    for k in 0..N_ENV {
+        out.push(im[k])
+    }
+    out
+}
+
+pub fn read_u16_le(bytes: [u8], off: u64) -> u16 {
+    let b0 = bytes[off].to_u16()
+    let b1 = bytes[off + 1u64].to_u16()
+    b0 | (b1 << 8u16)
+}
+
+pub fn read_i16_le(bytes: [u8], off: u64) -> i16 {
+    read_u16_le(bytes, off).to_i16()
+}
+
+pub fn read_u32_le(bytes: [u8], off: u64) -> u32 {
+    let b0 = bytes[off].to_u32()
+    let b1 = bytes[off + 1u64].to_u32()
+    let b2 = bytes[off + 2u64].to_u32()
+    let b3 = bytes[off + 3u64].to_u32()
+    b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+}
+
+/// Encode mono f64 samples (`[-1..1]`) to standard 16-bit PCM WAV bytes.
+pub fn encode_wav_pcm16(samples: [f64], sr: u32) -> Vec<u8> {
+    let n_samp = samples.len()
+    let data_bytes = (n_samp * 2u64).to_u32()
+    let riff_size = 36u32 + data_bytes
+    let out = std.bytes.Bytes.with_capacity(44u64 + data_bytes.to_u64())
+    out.push_str("RIFF")
+    out.push_u32_le(riff_size)
+    out.push_str("WAVE")
+    out.push_str("fmt ")
+    out.push_u32_le(16u32)
+    out.push_u16_le(1u16)
+    out.push_u16_le(1u16)
+    out.push_u32_le(sr)
+    out.push_u32_le(sr * 2u32)
+    out.push_u16_le(2u16)
+    out.push_u16_le(16u16)
+    out.push_str("data")
+    out.push_u32_le(data_bytes)
+    for i in 0..n_samp {
+        let clamped = clamp_f64(samples[i], -1.0, 1.0)
+        let q = round_even_f64(clamped * 32767.0)
+        let s16 = if q < -32768i64 {
+            -32768i16
+        } else if q > 32767i64 {
+            32767i16
+        } else {
+            q.to_i16()
+        }
+        out.push_u16_le(s16.to_u16())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+@derive(Copy)
+pub enum DecodeError {
+    BadFormat,
+    TooLarge,
+}
+
+/// Exact vowel-free 64-character ASCII alphabet matching `quickstart/gvox.mjs`.
+fn gvox_char_value(ch: u8) -> i32 {
+    let tbl = "0123456789BCDFGHJKLMNPQRSTVWXYZbcdfghjklmnpqrstvwxyz-_~.!$*+=:@#"
+    let bytes: [u8] = tbl
+    for i in 0..64u64 {
+        if bytes[i] == ch {
+            return i.to_i32()
+        }
+    }
+    -1i32
+}
+
+/// Decode a `gvox1:` vowel-free ASCII spell string into compressed `GVOX` bytes.
+pub fn decode_gvox_spell(spell: str) -> Vec<u8> fails { DecodeError } {
+    let trimmed = spell.trim()
+    let clean: Vec<u8> = Vec.with_capacity(trimmed.len())
+    let raw_bytes: [u8] = trimmed
+    for i in 0..raw_bytes.len() {
+        let c = raw_bytes[i]
+        if c != 32u8 && c != 10u8 && c != 13u8 && c != 9u8 {
+            clean.push(c)
+        }
+    }
+    let prefix: [u8] = "gvox1:"
+    if clean.len() < 8u64 {
+        fail .BadFormat
+    }
+    for i in 0..6u64 {
+        if clean[i] != prefix[i] {
+            fail .BadFormat
+        }
+    }
+    let body_len = clean.len() - 6u64
+    if body_len % 4u64 == 1u64 {
+        fail .BadFormat
+    }
+    let out_len = (body_len * 3u64) / 4u64
+    let out: Vec<u8> = Vec.with_capacity(out_len)
+    let i: u64 = 0u64
+    while i < body_len {
+        let v0 = gvox_char_value(clean[6u64 + i])
+        let v1 = gvox_char_value(clean[6u64 + i + 1u64])
+        if v0 < 0i32 || v1 < 0i32 {
+            fail .BadFormat
+        }
+        let has2 = i + 2u64 < body_len
+        let has3 = i + 3u64 < body_len
+        let v2 = if has2 { gvox_char_value(clean[6u64 + i + 2u64]) } else { 0i32 }
+        let v3 = if has3 { gvox_char_value(clean[6u64 + i + 3u64]) } else { 0i32 }
+        if (has2 && v2 < 0i32) || (has3 && v3 < 0i32) {
+            fail .BadFormat
+        }
+        let triple = (v0.to_u32() << 18u32) | (v1.to_u32() << 12u32) | (v2.to_u32() << 6u32) | v3.to_u32()
+        out.push(((triple >> 16u32) & 255u32).to_u8())
+        if has2 && out.len() < out_len {
+            out.push(((triple >> 8u32) & 255u32).to_u8())
+        }
+        if has3 && out.len() < out_len {
+            out.push((triple & 255u32).to_u8())
+        }
+        i += 4u64
+    }
+    out
+}
+
+/// Inflate a framed `GVOX` binary payload (`"GVOX" | ver=1 | flags | rawLen u16 LE | deflateRaw`).
+pub fn inflate_gvox_payload(bytes: [u8]) -> Vec<u8> fails { DecodeError } {
+    if bytes.len() < 10u64 {
+        fail .BadFormat
+    }
+    if bytes[0] != 71u8 || bytes[1] != 86u8 || bytes[2] != 79u8 || bytes[3] != 88u8 {
+        fail .BadFormat
+    }
+    if bytes[4] != 1u8 {
+        fail .BadFormat
+    }
+    if bytes.len() > GVOX_QR_MAX_BYTES {
+        fail .TooLarge
+    }
+    let expected = read_u16_le(bytes, 6u64).to_u64()
+    let opts = std.compress.deflate.Options { max_out: 65536u64, max_blocks: 4096u64, size_hint: expected }
+    let inflated = std.compress.deflate.inflate(bytes[8..bytes.len()], opts) catch {
+        _ => { fail .BadFormat }
+    }
+    if inflated.len() != expected {
+        fail .BadFormat
+    }
+    inflated
+}
+
+pub fn abs_i32(x: i32) -> i32 {
+    if x < 0i32 { -x } else { x }
+}
+
+/// Fast critic estimating energy, peak, NaN-free health, and abrupt jumps.
+@derive(Copy, Eq)
+pub struct AcousticMetrics {
+    pub sample_count: u64,
+    pub rms_milli: u64,
+    pub peak_milli: u64,
+    pub max_step_milli: u64,
+    pub nan_count: u64,
+}
+
+pub fn measure_acoustic_metrics(samples: [f64]) -> AcousticMetrics {
+    let n = samples.len()
+    let sum_sq: f64 = 0.0
+    let peak: f64 = 0.0
+    let max_step: f64 = 0.0
+    let prev: f64 = 0.0
+    let nan_cnt: u64 = 0u64
+    for i in 0..n {
+        let v = samples[i]
+        if !std.f64.is_finite(v) {
+            nan_cnt += 1u64
+        } else {
+            sum_sq += v * v
+            let a = std.f64.abs(v)
+            if a > peak { peak = a }
+            if i > 0u64 {
+                let d = std.f64.abs(v - prev)
+                if d > max_step { max_step = d }
+            }
+            prev = v
+        }
+    }
+    let rms = if n > 0u64 { std.f64.sqrt(sum_sq / n.to_f64()) } else { 0.0 }
+    AcousticMetrics {
+        sample_count: n,
+        rms_milli: (rms * 1000.0).floor().to_u64(),
+        peak_milli: (peak * 1000.0).floor().to_u64(),
+        max_step_milli: (max_step * 1000.0).floor().to_u64(),
+        nan_count: nan_cnt,
+    }
+}
+
+/// Convert mono f64 samples (`[-1..1]`) to i16 PCM in-place with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn f64_to_pcm16_into(samples: [f64], mut out_i16: [i16]) {
+    let n = if samples.len() < out_i16.len() { samples.len() } else { out_i16.len() }
+    for i in 0..n {
+        let clamped = clamp_f64(samples[i], -1.0, 1.0)
+        let q = round_even_f64(clamped * 32767.0)
+        out_i16[i] = if q < -32768i64 {
+            -32768i16
+        } else if q > 32767i64 {
+            32767i16
+        } else {
+            q.to_i16()
+        }
+    }
+}
+
+/// Exact IEEE-754 binary32 little-endian bit conversion (pure Blood, zero unsafe).
+pub fn f64_to_f32_bits(val: f64) -> u32 {
+    if !std.f64.is_finite(val) {
+        if val != val { return 0x7FC00000u32 }
+        return if val < 0.0 { 0xFF800000u32 } else { 0x7F800000u32 }
+    }
+    let sign: u32 = if val < 0.0 { 0x80000000u32 } else { 0u32 }
+    let a = std.f64.abs(val)
+    if a == 0.0 {
+        return sign
+    }
+    if a >= 3.4028234663852886e38 {
+        return sign | 0x7F800000u32
+    }
+    let exp_f = std.f64.floor(std.f64.log2(a)).to_i32()
+    // Ensure a / 2^exp_f is strictly inside [1.0, 2.0) even on log2 boundary rounding
+    let p = std.f64.pow(2.0, exp_f.to_f64())
+    let norm = a / p
+    if norm >= 2.0 {
+        exp_f += 1i32
+        norm = norm * 0.5
+    } else if norm < 1.0 {
+        exp_f -= 1i32
+        norm = norm * 2.0
+    }
+    if exp_f < -126i32 {
+        // Subnormal binary32
+        let scaled = a / std.f64.pow(2.0, -149.0)
+        let mant = round_even_f64(scaled)
+        let m_u32 = if mant < 0i64 { 0u32 } else if mant > 0x00800000i64 { 0x00800000u32 } else { mant.to_u32() }
+        return sign | m_u32
+    }
+    let biased = exp_f + 127i32
+    if biased >= 255i32 {
+        return sign | 0x7F800000u32
+    }
+    let frac = (norm - 1.0) * 8388608.0
+    let mant_i = round_even_f64(frac)
+    if mant_i >= 8388608i64 {
+        let next_b = biased + 1i32
+        if next_b >= 255i32 {
+            return sign | 0x7F800000u32
+        }
+        return sign | (next_b.to_u32() << 23u32)
+    }
+    sign | (biased.to_u32() << 23u32) | mant_i.to_u32()
+}
+
+/// Encode mono f64 samples into headerless Float32LE bytes for Station ABI 1 stdout.
+pub fn encode_f32le_bytes(samples: [f64]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(samples.len() * 4u64)
+    for i in 0..samples.len() {
+        out.push_u32_le(f64_to_f32_bits(samples[i]))
+    }
+    std.bytes.Bytes.into_vec(move out)
+}

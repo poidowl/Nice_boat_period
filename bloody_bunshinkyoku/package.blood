@@ -1,0 +1,9 @@
+/// Bloody Bunshinkyoku: zero-GC, zero-OBS, zero-VOICEVOX native Blood live broadcast playout engine
+/// with linear "No Text, No Air" safety fuse, 48 kHz GVOX single-QR Sparkless TTS, 30fps RGB24 studio,
+/// dual-pipe FFmpeg muxer, Secret-wiped zero-ps RTMPS relay, Station ABI 1 renderer, and formal verifier.
+Package {
+    name: "bloody_bunshinkyoku"
+    entry: "bloody_bunshinkyoku.main"
+    caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Random, .Scheduler]
+    test_caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Random, .Scheduler]
+}

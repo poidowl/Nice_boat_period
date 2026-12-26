@@ -1,0 +1,304 @@
+/// Bloody Bunshinkyoku native CLI (`bloody_bunshinkyoku`).
+///
+/// Modes:
+///   --verify [--mermaid]                       Exhaustive 4-model formal verifier + mutation gates
+///   --doctor-obs [--obs-config-dir <dir>]      Redacted OBS endpoint check (zero key bytes printed)
+///   --check-line "<speaker>：<text>" [--comment]  Linear safety fuse + 48 kHz TTS + 1 kHz beep check
+///   --station-render                           Station ABI 1: stdin FS01 -> stdout Float32LE mono
+///   --dry-run-frames <N>                       Zero-ffmpeg full-stack benchmark (TTS + beep + 1280x720 RGB24)
+///   [--out <mp4>] [--duration-sec <N>] [--offline-fast] [--work <dir>] [--shelf <dir>] [--sw-encode]
+///   [--from-obs | --rtmp-url <url>] [--obs-config-dir <dir>] [--plain-rtmp] [--auto-recover-sec <N>]
+namespace bloody_bunshinkyoku;
+
+fn print_line(s: str) -> bool needs { std.sys.Stdio } {
+    let line = s.clone()
+    line.push("\n")
+    std.sys.Stdio.write_out(line) catch {
+        std.sys.IoError { .. } => { return false }
+    }
+    true
+}
+
+fn find_flag(args: [str], name: str, fallback: str) -> str {
+    let i: u64 = 0u64
+    while i + 1u64 < args.len() {
+        if args[i].eq(name) {
+            return args[i + 1u64].clone()
+        }
+        i += 1u64
+    }
+    fallback.clone()
+}
+
+fn has_flag(args: [str], name: str) -> bool {
+    for i in 0..args.len() {
+        if args[i].eq(name) { return true }
+    }
+    false
+}
+
+fn resolve_default_genome(explicit: str) -> str needs { std.sys.Fs } {
+    if !explicit.is_empty() { return explicit.clone() }
+    let cands: Vec<str> = Vec.new()
+    cands.push("presets/orphan.gvox.txt")
+    cands.push("bloody_bunshinkyoku/presets/orphan.gvox.txt")
+    cands.push("../presets/orphan.gvox.txt")
+    for i in 0..cands.len() {
+        let ex = std.sys.Fs.exists(cands[i]) catch { std.sys.IoError { .. } => false }
+        if ex { return cands[i].clone() }
+    }
+    "bloody_bunshinkyoku/presets/orphan.gvox.txt"
+}
+
+fn resolve_default_obs_dir(explicit: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if !explicit.is_empty() { return explicit.clone() }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if std.os.target() is .MacOs {
+        return "${home}/Library/Application Support/obs-studio"
+    }
+    let mac_d = "${home}/Library/Application Support/obs-studio"
+    let mac_ex = std.sys.Fs.exists(mac_d) catch { std.sys.IoError { .. } => false }
+    if mac_ex { return mac_d }
+    "${home}/.config/obs-studio"
+}
+
+fn load_genome_or_err(path: str) -> Option<bloody_bunshinkyoku.gvox.GvoxGenome> needs { std.sys.Fs, std.sys.Stdio } {
+    let spell = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("Failed to read genome: $path")
+            return Option.None
+        }
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("Genome is not valid UTF-8: $path")
+            return Option.None
+        }
+    }
+    let g = bloody_bunshinkyoku.gvox.decode_spell(spell) catch {
+        bloody_bunshinkyoku.math_dsp.DecodeError.BadFormat | bloody_bunshinkyoku.math_dsp.DecodeError.TooLarge => {
+            std.sys.Stdio.eprintln("Invalid GVOX genome: $path")
+            return Option.None
+        }
+    }
+    Option.Some(move g)
+}
+
+fn cmd_verify(args: [str]) -> u8 needs { std.sys.Stdio } {
+    if has_flag(args, "--mermaid") {
+        if !print_line(bloody_bunshinkyoku.formal_verify.emit_mermaid_statechart()) { return 1u8 }
+        return 0u8
+    }
+    let reports = bloody_bunshinkyoku.formal_verify.verify_all_broadcast_models()
+    let all_ok = true
+    for i in 0..reports.len() {
+        if !(reports[i].verdict is .Proved) || !reports[i].mutant_caught {
+            all_ok = false
+        }
+    }
+    if !print_line(bloody_bunshinkyoku.formal_verify.format_reports_json(reports.view_of())) { return 1u8 }
+    if all_ok { 0u8 } else { 1u8 }
+}
+
+fn cmd_doctor_obs(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let obs_dir = resolve_default_obs_dir(find_flag(args, "--obs-config-dir", ""))
+    let plain = has_flag(args, "--plain-rtmp")
+    let running = bloody_bunshinkyoku.obs_import.is_obs_process_running()
+    let ep = bloody_bunshinkyoku.obs_import.load_from_obs_dir(obs_dir, !plain) catch {
+        e => {
+            let ob = if running { "true" } else { "false" }
+            let msg = bloody_bunshinkyoku.obs_import.obs_error_str(e)
+            let _ = print_line("{\"ok\":false,\"obs_running\":${ob},\"error\":\"${msg}\"}")
+            return 1u8
+        }
+    }
+    let json = bloody_bunshinkyoku.obs_import.format_doctor_json(ep, running)
+    bloody_bunshinkyoku.obs_import.destroy_endpoint(move ep)
+    if !print_line(json) { return 1u8 }
+    0u8
+}
+
+fn cmd_check_line(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let raw = find_flag(args, "--check-line", "")
+    let is_comment = has_flag(args, "--comment")
+    let fuse_only = has_flag(args, "--fuse-only")
+    let g_path = resolve_default_genome(find_flag(args, "--genome", ""))
+    let g_opt = load_genome_or_err(g_path)
+    let .Some(genome) = g_opt else { return 1u8 }
+
+    let skit = bloody_bunshinkyoku.shelf.parse_skit_txt("check", raw)
+    let spk = if skit.lines.len() > 0u64 { skit.lines[0].speaker.clone() } else { "ぬくみ" }
+    let body = if skit.lines.len() > 0u64 { skit.lines[0].raw_utterance.clone() } else { raw }
+    let src = if is_comment {
+        bloody_bunshinkyoku.fuse.InputSource.ViewerComment
+    } else {
+        bloody_bunshinkyoku.fuse.InputSource.Skit
+    }
+    let dec = bloody_bunshinkyoku.fuse.inspect_event(1u64, src, spk, body)
+    match move dec {
+        .Cleared { ticket } => {
+            if fuse_only {
+                let tid = bloody_bunshinkyoku.fuse.ticket_air_id(ticket)
+                let st_str = bloody_bunshinkyoku.fuse.air_state_str(bloody_bunshinkyoku.fuse.ticket_state(ticket))
+                let tspk = bloody_bunshinkyoku.fuse.ticket_speaker(ticket)
+                let tsub = bloody_bunshinkyoku.fuse.ticket_subtitle(ticket)
+                let tkana = bloody_bunshinkyoku.fuse.ticket_kana(ticket)
+                let tbc = bloody_bunshinkyoku.fuse.ticket_beep_span_count(ticket)
+                bloody_bunshinkyoku.fuse.discard_ticket(move ticket)
+                if !print_line("{\"ok\":true,\"fuseOnly\":true,\"airId\":${tid},\"state\":\"${st_str}\",\"speaker\":\"${tspk}\",\"subtitle\":\"${tsub}\",\"kana\":\"${tkana}\",\"beepSpanCount\":${tbc}}") {
+                    return 1u8
+                }
+                return 0u8
+            }
+            let clip = bloody_bunshinkyoku.air.synthesize_clip_from_ticket(move ticket, genome, 0.0, 1.0)
+            let st_str = bloody_bunshinkyoku.fuse.air_state_str(clip.state)
+            let b = std.bytes.Bytes.with_capacity(512u64)
+            b.push_str("{\"ok\":true,\"state\":\"")
+            b.push_str(st_str)
+            b.push_str("\",\"speaker\":\"")
+            b.push_str(clip.speaker)
+            b.push_str("\",\"subtitle\":\"")
+            b.push_str(clip.redacted_subtitle)
+            b.push_str("\",\"sampleRate\":48000,\"samples\":")
+            b.push_u64(clip.pcm.len())
+            b.push_str(",\"beepSpansMs\":[")
+            for i in 0..clip.beep_spans_ms.len() {
+                let (s_ms, e_ms) = clip.beep_spans_ms[i]
+                b.push_str("[")
+                b.push_u64(s_ms.to_u64())
+                b.push_str(",")
+                b.push_u64(e_ms.to_u64())
+                b.push_str("]")
+                if i + 1u64 < clip.beep_spans_ms.len() { b.push_byte(44u8) }
+            }
+            b.push_str("]}")
+            let js = b.to_str() catch { std.Malformed { .. } => "{\"ok\":false}" }
+            if !print_line(js) { return 1u8 }
+            0u8
+        }
+        .SilentDrop { reason } => {
+            if !print_line("{\"ok\":true,\"state\":\"SILENT_DROP\",\"reason\":\"${reason}\"}") { return 1u8 }
+            0u8
+        }
+        .TriggerNiceBoat { reason } => {
+            if !print_line("{\"ok\":true,\"state\":\"NICE_BOAT\",\"reason\":\"${reason}\"}") { return 1u8 }
+            0u8
+        }
+    }
+}
+
+fn cmd_station_render() -> u8 needs { std.sys.Stdio } {
+    let input = std.bytes.Bytes.with_capacity(8192u64)
+    loop {
+        let n = std.sys.Stdio.read_in(mut input) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("stdin read failed")
+                return 1u8
+            }
+        }
+        if n == 0u64 { break }
+    }
+    let empty_f: Vec<f64> = Vec.new()
+    let f32_bytes = bloody_bunshinkyoku.sparkless.render_station_fs01_to_f32le(
+        input.view_of(),
+        false,
+        empty_f.view_of(),
+        empty_f.view_of(),
+        empty_f.view_of(),
+        empty_f.view_of(),
+        0u64,
+        empty_f.view_of(),
+        empty_f.view_of(),
+    ) catch {
+        bloody_bunshinkyoku.sparkless.Fs01Error.BadHeader | bloody_bunshinkyoku.sparkless.Fs01Error.BadSize => {
+            std.sys.Stdio.eprintln("invalid station FS01")
+            return 1u8
+        }
+    }
+    std.sys.Stdio.write_out(f32_bytes.view_of()) catch {
+        std.sys.IoError { .. } => { return 1u8 }
+    }
+    0u8
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let args = std.os.args()
+    if has_flag(args.view_of(), "--help") || has_flag(args.view_of(), "-h") {
+        let _ = print_line("bloody_bunshinkyoku (Blood 0.0.23) — --verify | --doctor-obs | --check-line | --station-render | --dry-run-frames N | --from-obs | --out file.mp4")
+        return 0u8
+    }
+    if has_flag(args.view_of(), "--verify") {
+        return cmd_verify(args.view_of())
+    }
+    if has_flag(args.view_of(), "--doctor-obs") {
+        return cmd_doctor_obs(args.view_of())
+    }
+    if has_flag(args.view_of(), "--check-line") {
+        return cmd_check_line(args.view_of())
+    }
+    if has_flag(args.view_of(), "--station-render") {
+        return cmd_station_render()
+    }
+
+    let work_dir = find_flag(args.view_of(), "--work", "bloody_bunshinkyoku/work")
+    let shelf_dir = find_flag(args.view_of(), "--shelf", "${work_dir}/shelf")
+    let g_path = resolve_default_genome(find_flag(args.view_of(), "--genome", ""))
+    let g_opt = load_genome_or_err(g_path)
+    let .Some(genome) = g_opt else { return 1u8 }
+
+    if has_flag(args.view_of(), "--dry-run-frames") {
+        let n_frames = std.num.parse_u64(find_flag(args.view_of(), "--dry-run-frames", "90")) ?? 90u64
+        let rep = bloody_bunshinkyoku.air.run_dry_broadcast(work_dir, shelf_dir, genome, n_frames)
+        let motion_milli = (rep.last_motion_pct * 1000.0).floor().to_u64()
+        let st_hit = if rep.stop_triggered { "true" } else { "false" }
+        let _ = print_line("{\"ok\":true,\"frames\":${rep.frames_rendered},\"wallMs\":${rep.wall_ms},\"audioSamples\":${rep.audio_samples},\"sampleRate\":48000,\"liveClips\":${rep.live_clips},\"beepClips\":${rep.beep_clips},\"niceBoatTriggers\":${rep.nice_boat_triggers},\"droppedComments\":${rep.dropped_comments},\"motionPctMilli\":${motion_milli},\"stopTriggered\":${st_hit}}")
+        return 0u8
+    }
+
+    let from_obs = has_flag(args.view_of(), "--from-obs")
+    let rtmp_url = find_flag(args.view_of(), "--rtmp-url", "")
+    let plain_rtmp = has_flag(args.view_of(), "--plain-rtmp")
+    let out_mp4 = find_flag(args.view_of(), "--out", "${work_dir}/air_preview.mp4")
+    let dur_str = find_flag(args.view_of(), "--duration-sec", if from_obs || !rtmp_url.is_empty() { "0" } else { "12" })
+    let dur_sec = std.num.parse_u64(dur_str) ?? 12u64
+    let rec_sec = std.num.parse_u64(find_flag(args.view_of(), "--auto-recover-sec", "8")) ?? 8u64
+    let sw_encode = has_flag(args.view_of(), "--sw-encode")
+    let realtime = !has_flag(args.view_of(), "--offline-fast")
+
+    let maybe_ep: Option<bloody_bunshinkyoku.obs_import.SecureRtmpEndpoint> = if from_obs {
+        if bloody_bunshinkyoku.obs_import.is_obs_process_running() {
+            std.sys.Stdio.eprintln("obs_running_interlock: OBS process detected; aborting live output")
+            return 1u8
+        }
+        let obs_dir = resolve_default_obs_dir(find_flag(args.view_of(), "--obs-config-dir", ""))
+        let ep = bloody_bunshinkyoku.obs_import.load_from_obs_dir(obs_dir, !plain_rtmp) catch {
+            e => {
+                std.sys.Stdio.eprintln(bloody_bunshinkyoku.obs_import.obs_error_str(e))
+                return 1u8
+            }
+        }
+        Option.Some(move ep)
+    } else if !rtmp_url.is_empty() {
+        let ep = bloody_bunshinkyoku.obs_import.parse_full_url(rtmp_url, !plain_rtmp) catch {
+            e => {
+                std.sys.Stdio.eprintln(bloody_bunshinkyoku.obs_import.obs_error_str(e))
+                return 1u8
+            }
+        }
+        Option.Some(move ep)
+    } else {
+        Option.None
+    }
+
+    let cfg = bloody_bunshinkyoku.air.BroadcastConfig {
+        work_dir: work_dir,
+        shelf_dir: shelf_dir,
+        out_mp4: out_mp4,
+        live_rtmp: from_obs || !rtmp_url.is_empty(),
+        duration_sec: dur_sec,
+        auto_recover_sec: rec_sec,
+        sw_encode: sw_encode,
+        realtime: realtime,
+    }
+    provide { std.tasks.PoolTasks } {
+        bloody_bunshinkyoku.air.run_ffmpeg_broadcast(cfg, genome, move maybe_ep)
+    }
+}

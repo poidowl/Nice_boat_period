@@ -1,0 +1,412 @@
+/// Zero-allocation 1280x720 @ 30fps procedural RGB24 broadcast studio & NICE_BOAT standby renderer.
+/// Uses preallocated motion-telemetry grid and an embedded 5x7 ASCII bitmap font (`max_heap_allocs: 0`).
+namespace bloody_bunshinkyoku.stage;
+
+pub const WIDTH: u64 = 1280u64
+pub const HEIGHT: u64 = 720u64
+pub const FRAME_BYTES: u64 = 2764800u64 // 1280 * 720 * 3
+const GRID_W: u64 = 160u64
+const GRID_H: u64 = 90u64
+
+@derive(Copy, Eq)
+pub enum StageTheme {
+    Kotatsu,
+    Cyber,
+    Ninkyo,
+    Breeze,
+}
+
+@derive(Copy)
+pub struct StageCue {
+    pub state: bloody_bunshinkyoku.fuse.AirState,
+    pub theme: StageTheme,
+    pub speaker_slot: u8, // 0=nukumi, 1=robo, 2=guest
+    pub mouth_open: f64,
+    pub has_beep_mask: bool,
+    pub subtitle_glyph_count: u32,
+    pub beep_box_pos: u32,
+    pub subtitle_hash: u32,
+}
+
+pub fn default_cue() -> StageCue {
+    StageCue {
+        state: bloody_bunshinkyoku.fuse.AirState.Live,
+        theme: StageTheme.Kotatsu,
+        speaker_slot: 0u8,
+        mouth_open: 0.0,
+        has_beep_mask: false,
+        subtitle_glyph_count: 14u32,
+        beep_box_pos: 0u32,
+        subtitle_hash: 108u32,
+    }
+}
+
+pub struct StageWorld {
+    pub nukumi_scale: f64,
+    pub robo_scale: f64,
+    pub guest_slide: f64,
+    pub prev_luma: Vec<u8>,
+    pub has_prev: bool,
+    pub last_motion_pct: f64,
+}
+
+pub fn new_stage_world() -> StageWorld {
+    StageWorld {
+        nukumi_scale: 1.0,
+        robo_scale: 0.92,
+        guest_slide: 0.0,
+        prev_luma: Vec.filled(GRID_W * GRID_H, 0u8),
+        has_prev: false,
+        last_motion_pct: 0.0,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+fn put_px(mut frame: [u8], x: i64, y: i64, r: u8, g: u8, b: u8) {
+    if x < 0i64 || y < 0i64 { return }
+    let ux = x.to_u64()
+    let uy = y.to_u64()
+    if ux >= WIDTH || uy >= HEIGHT { return }
+    let off = (uy * WIDTH + ux) * 3u64
+    if off + 2u64 >= frame.len() { return }
+    frame[off] = r
+    frame[off + 1u64] = g
+    frame[off + 2u64] = b
+}
+
+@budget(max_heap_allocs: 0)
+fn fill_rect(mut frame: [u8], x0: i64, y0: i64, w: i64, h: i64, r: u8, g: u8, b: u8) {
+    let sx = if x0 < 0i64 { 0i64 } else { x0 }
+    let sy = if y0 < 0i64 { 0i64 } else { y0 }
+    let ex = if x0 + w > WIDTH.to_i64() { WIDTH.to_i64() } else { x0 + w }
+    let ey = if y0 + h > HEIGHT.to_i64() { HEIGHT.to_i64() } else { y0 + h }
+    if ex <= sx || ey <= sy { return }
+    let y = sy
+    while y < ey {
+        let row = y.to_u64() * WIDTH * 3u64
+        let x = sx
+        while x < ex {
+            let off = row + x.to_u64() * 3u64
+            if off + 2u64 < frame.len() {
+                frame[off] = r
+                frame[off + 1u64] = g
+                frame[off + 2u64] = b
+            }
+            x += 1i64
+        }
+        y += 1i64
+    }
+}
+
+@budget(max_heap_allocs: 0)
+fn fill_circle(mut frame: [u8], cx: i64, cy: i64, rad: i64, r: u8, g: u8, b: u8) {
+    if rad <= 0i64 { return }
+    let r2 = rad * rad
+    let dy = -rad
+    while dy <= rad {
+        let py = cy + dy
+        if py >= 0i64 && py < HEIGHT.to_i64() {
+            let dx = -rad
+            while dx <= rad {
+                if dx * dx + dy * dy <= r2 {
+                    put_px(mut frame, cx + dx, py, r, g, b)
+                }
+                dx += 1i64
+            }
+        }
+        dy += 1i64
+    }
+}
+
+// Compact 5x7 uppercase ASCII row bits (5 bits per row, packed into 35 bits inside u64).
+@budget(max_heap_allocs: 0)
+fn glyph_bits(ch: u8) -> u64 {
+    if ch == 65u8 { return 0x1E87F18C62u64 } // A
+    if ch == 66u8 { return 0x3E8C7F8C7Eu64 } // B
+    if ch == 67u8 { return 0x1E8421085Eu64 } // C
+    if ch == 68u8 { return 0x3C8C6318FCu64 } // D
+    if ch == 69u8 { return 0x3E843F087Eu64 } // E
+    if ch == 70u8 { return 0x3E843F0840u64 } // F
+    if ch == 71u8 { return 0x1E842718DEu64 } // G
+    if ch == 72u8 { return 0x228C7F18E2u64 } // H
+    if ch == 73u8 { return 0x1C2108421Cu64 } // I
+    if ch == 75u8 { return 0x2295314922u64 } // K
+    if ch == 76u8 { return 0x208421087Eu64 } // L
+    if ch == 77u8 { return 0x22D56B18E2u64 } // M
+    if ch == 78u8 { return 0x22CC6B98E2u64 } // N
+    if ch == 79u8 { return 0x1C8C6318DCu64 } // O
+    if ch == 80u8 { return 0x3E8C7E0840u64 } // P
+    if ch == 82u8 { return 0x3E8C7E2922u64 } // R
+    if ch == 83u8 { return 0x1E841C087Cu64 } // S
+    if ch == 84u8 { return 0x3E21084210u64 } // T
+    if ch == 85u8 { return 0x228C6318DCu64 } // U
+    if ch == 86u8 { return 0x228C629488u64 } // V
+    if ch == 87u8 { return 0x228C6B5522u64 } // W
+    if ch == 88u8 { return 0x228A2228A2u64 } // X
+    if ch == 89u8 { return 0x228A210840u64 } // Y
+    if ch == 90u8 { return 0x3E0888423Eu64 } // Z
+    if ch == 48u8 { return 0x1C8E6B38DCu64 } // 0
+    if ch == 49u8 { return 0x086108421Cu64 } // 1
+    if ch == 50u8 { return 0x1C8844213Eu64 } // 2
+    if ch == 51u8 { return 0x1C883808DCu64 } // 3
+    if ch == 52u8 { return 0x04314BFE21u64 } // 4
+    if ch == 56u8 { return 0x1C8C5D18DCu64 } // 8
+    if ch == 45u8 { return 0x00003E0000u64 } // -
+    if ch == 58u8 { return 0x0020002000u64 } // :
+    0u64
+}
+
+@budget(max_heap_allocs: 0)
+fn draw_ascii(mut frame: [u8], text: str, x0: i64, y0: i64, scale: i64, r: u8, g: u8, b: u8) {
+    let bytes: [u8] = text
+    let cx = x0
+    for i in 0..bytes.len() {
+        let ch = bytes[i]
+        if ch == 32u8 {
+            cx += 6i64 * scale
+            continue
+        }
+        let bits = glyph_bits(ch)
+        for row in 0..7u64 {
+            let shift = (6u64 - row) * 5u64
+            let row_bits = (bits >> shift) & 31u64
+            for col in 0..5u64 {
+                if ((row_bits >> (4u64 - col)) & 1u64) != 0u64 {
+                    fill_rect(mut frame, cx + col.to_i64() * scale, y0 + row.to_i64() * scale, scale, scale, r, g, b)
+                }
+            }
+        }
+        cx += 6i64 * scale
+    }
+}
+
+@budget(max_heap_allocs: 0)
+fn draw_background(mut frame: [u8], theme: StageTheme, frame_idx: u64) {
+    let top_r: i64 = 24i64; let top_g: i64 = 18i64; let top_b: i64 = 26i64
+    let bot_r: i64 = 58i64; let bot_g: i64 = 34i64; let bot_b: i64 = 36i64
+    match theme {
+        .Kotatsu => {
+            top_r = 26i64; top_g = 19i64; top_b = 26i64
+            bot_r = 66i64; bot_g = 36i64; bot_b = 32i64
+        }
+        .Cyber => {
+            top_r = 10i64; top_g = 16i64; top_b = 28i64
+            bot_r = 18i64; bot_g = 42i64; bot_b = 62i64
+        }
+        .Ninkyo => {
+            top_r = 32i64; top_g = 10i64; top_b = 14i64
+            bot_r = 76i64; bot_g = 18i64; bot_b = 22i64
+        }
+        .Breeze => {
+            top_r = 16i64; top_g = 24i64; top_b = 42i64
+            bot_r = 34i64; bot_g = 56i64; bot_b = 76i64
+        }
+    }
+    let y: u64 = 0u64
+    while y < HEIGHT {
+        let t = y.to_i64()
+        let rr = (top_r + ((bot_r - top_r) * t) / HEIGHT.to_i64()).to_u8()
+        let gg = (top_g + ((bot_g - top_g) * t) / HEIGHT.to_i64()).to_u8()
+        let bb = (top_b + ((bot_b - top_b) * t) / HEIGHT.to_i64()).to_u8()
+        // Subtle animated horizontal scan band
+        if (y + frame_idx) % 24u64 == 0u64 {
+            rr = if rr < 245u8 { rr + 8u8 } else { 255u8 }
+            gg = if gg < 245u8 { gg + 8u8 } else { 255u8 }
+            bb = if bb < 245u8 { bb + 10u8 } else { 255u8 }
+        }
+        let row = y * WIDTH * 3u64
+        let x: u64 = 0u64
+        while x < WIDTH {
+            let off = row + x * 3u64
+            frame[off] = rr
+            frame[off + 1u64] = gg
+            frame[off + 2u64] = bb
+            x += 1u64
+        }
+        y += 1u64
+    }
+}
+
+@budget(max_heap_allocs: 0)
+fn render_nice_boat(mut frame: [u8], frame_idx: u64) {
+    let phase = frame_idx.to_f64() * 0.045
+    // Calm sky + horizon + ocean
+    let y: u64 = 0u64
+    while y < HEIGHT {
+        let row = y * WIDTH * 3u64
+        let rr: u8 = 0u8; let gg: u8 = 0u8; let bb: u8 = 0u8
+        if y < 380u64 {
+            let t = y.to_i64()
+            rr = (28i64 + (90i64 * t) / 380i64).to_u8()
+            gg = (58i64 + (112i64 * t) / 380i64).to_u8()
+            bb = (108i64 + (110i64 * t) / 380i64).to_u8()
+        } else {
+            let dt = (y - 380u64).to_f64()
+            let wave = std.f64.sin(dt * 0.14 - phase * 2.0) * 14.0
+            let rr_i = (24.0 + wave * 0.5).floor().to_i64()
+            let gg_i = (86.0 + wave).floor().to_i64()
+            let bb_i = (138.0 + wave * 1.2).floor().to_i64()
+            rr = if rr_i < 0i64 { 0u8 } else if rr_i > 255i64 { 255u8 } else { rr_i.to_u8() }
+            gg = if gg_i < 0i64 { 0u8 } else if gg_i > 255i64 { 255u8 } else { gg_i.to_u8() }
+            bb = if bb_i < 0i64 { 0u8 } else if bb_i > 255i64 { 255u8 } else { bb_i.to_u8() }
+        }
+        let x: u64 = 0u64
+        while x < WIDTH {
+            let off = row + x * 3u64
+            frame[off] = rr
+            frame[off + 1u64] = gg
+            frame[off + 2u64] = bb
+            x += 1u64
+        }
+        y += 1u64
+    }
+    // Warm sun + gentle cruising boat silhouette
+    fill_circle(mut frame, 940i64, 210i64, 52i64, 255u8, 224u8, 168u8)
+    let bx = ((frame_idx * 2u64) % 1400u64).to_i64() - 120i64
+    let by = 368i64 + (std.f64.sin(phase) * 7.0).floor().to_i64()
+    fill_rect(mut frame, bx, by, 140i64, 26i64, 240u8, 244u8, 248u8)
+    fill_rect(mut frame, bx + 18i64, by - 22i64, 84i64, 22i64, 218u8, 228u8, 238u8)
+    fill_rect(mut frame, bx + 52i64, by - 46i64, 18i64, 24i64, 200u8, 66u8, 66u8)
+    // Standby banner (zero dialogue subtitle)
+    fill_rect(mut frame, 260i64, 560i64, 760i64, 76i64, 12i64.to_u8(), 28i64.to_u8(), 44i64.to_u8())
+    draw_ascii(mut frame, "NICE BOAT - CALM STANDBY", 340i64, 586i64, 4i64, 230u8, 244u8, 255u8)
+}
+
+@budget(max_heap_allocs: 0)
+fn update_motion_pct(frame: [u8], mut world: StageWorld) {
+    let changed: u64 = 0u64
+    let total = GRID_W * GRID_H
+    let gy: u64 = 0u64
+    while gy < GRID_H {
+        let py = gy * 8u64
+        let gx: u64 = 0u64
+        while gx < GRID_W {
+            let px = gx * 8u64
+            let off = (py * WIDTH + px) * 3u64
+            let lum = ((frame[off].to_u32() * 3u32 + frame[off + 1u64].to_u32() * 4u32 + frame[off + 2u64].to_u32()) >> 3u32).to_u8()
+            let idx = gy * GRID_W + gx
+            if world.has_prev {
+                let d = if lum > world.prev_luma[idx] { lum - world.prev_luma[idx] } else { world.prev_luma[idx] - lum }
+                if d > 8u8 { changed += 1u64 }
+            }
+            world.prev_luma[idx] = lum
+            gx += 1u64
+        }
+        gy += 1u64
+    }
+    if world.has_prev {
+        world.last_motion_pct = (changed.to_f64() * 100.0) / total.to_f64()
+    }
+    world.has_prev = true
+}
+
+/// Strictly zero-allocation 1280x720 @ 30fps studio frame renderer.
+@budget(max_heap_allocs: 0)
+pub fn render_studio_frame_into(
+    mut frame: [u8],
+    mut world: StageWorld,
+    frame_idx: u64,
+    cue: StageCue,
+) {
+    if frame.len() < FRAME_BYTES { return }
+
+    if cue.state is .NiceBoat {
+        render_nice_boat(mut frame, frame_idx)
+        update_motion_pct(frame, mut world)
+        return
+    }
+
+    draw_background(mut frame, cue.theme, frame_idx)
+
+    // Smooth spotlight scale springs
+    let tgt_n = if cue.speaker_slot == 0u8 { 1.12 } else { 0.88 }
+    let tgt_r = if cue.speaker_slot == 1u8 { 1.12 } else { 0.88 }
+    world.nukumi_scale = world.nukumi_scale + (tgt_n - world.nukumi_scale) * 0.22
+    world.robo_scale = world.robo_scale + (tgt_r - world.robo_scale) * 0.22
+
+    let t = frame_idx.to_f64() * 0.08
+    let bob_n = (std.f64.sin(t) * 5.0).floor().to_i64()
+    let bob_r = (std.f64.sin(t + 1.8) * 4.0).floor().to_i64()
+    let mouth = bloody_bunshinkyoku.math_dsp.clamp_f64(cue.mouth_open, 0.0, 1.0)
+    let blink = (frame_idx % 120u64) > 114u64
+
+    // Kotatsu desk bar + warm stove ember indicator
+    fill_rect(mut frame, 140i64, 468i64, 1000i64, 84i64, 96i64.to_u8(), 56i64.to_u8(), 38i64.to_u8())
+    fill_rect(mut frame, 140i64, 468i64, 1000i64, 8i64, 168u8, 104u8, 66u8)
+    let pulse = (std.f64.sin(frame_idx.to_f64() * 0.2) * 35.0).floor().to_i64()
+    let er_i = 210i64 + pulse
+    let er = if er_i > 255i64 { 255u8 } else { er_i.to_u8() }
+    fill_circle(mut frame, 640i64, 434i64, 18i64, er, 86u8, 42u8)
+
+    // Avatar 0: Nukumi (left, warm coral/cream)
+    let n_rad = (78.0 * world.nukumi_scale).floor().to_i64()
+    let nx = 380i64
+    let ny = 310i64 + bob_n
+    fill_circle(mut frame, nx, ny + n_rad + 48i64, (n_rad * 7i64) / 6i64, 218u8, 118u8, 128u8)
+    fill_circle(mut frame, nx, ny, n_rad, 252u8, 224u8, 206u8)
+    // Eyes
+    let n_eye_h = if blink { 3i64 } else { 14i64 }
+    fill_rect(mut frame, nx - 28i64, ny - 14i64, 14i64, n_eye_h, 46u8, 34u8, 42u8)
+    fill_rect(mut frame, nx + 14i64, ny - 14i64, 14i64, n_eye_h, 46u8, 34u8, 42u8)
+    // Mouth driven by 48 kHz RMS
+    let n_mh = 4i64 + (mouth * (if cue.speaker_slot == 0u8 { 28.0 } else { 0.0 })).floor().to_i64()
+    fill_rect(mut frame, nx - 16i64, ny + 22i64, 32i64, n_mh, 214u8, 76u8, 92u8)
+
+    // Avatar 1: Robo-Anchor (right, cyber-steel CRT monitor + LED mouth bar)
+    let r_rad = (78.0 * world.robo_scale).floor().to_i64()
+    let rx = 900i64
+    let ry = 310i64 + bob_r
+    fill_rect(mut frame, rx - r_rad - 12i64, ry - r_rad + 6i64, (r_rad + 12i64) * 2i64, (r_rad + 4i64) * 2i64, 62u8, 76u8, 96u8)
+    fill_rect(mut frame, rx - r_rad + 6i64, ry - r_rad + 22i64, (r_rad - 6i64) * 2i64, (r_rad - 12i64) * 2i64, 20u8, 30u8, 46u8)
+    let led_r: u8 = if cue.state is .Beep { 255u8 } else { 72u8 }
+    let led_g: u8 = if cue.state is .Beep { 176u8 } else { 226u8 }
+    let led_b: u8 = if cue.state is .Beep { 48u8 } else { 196u8 }
+    fill_rect(mut frame, rx - 38i64, ry - 18i64, 22i64, 12i64, led_r, led_g, led_b)
+    fill_rect(mut frame, rx + 16i64, ry - 18i64, 22i64, 12i64, led_r, led_g, led_b)
+    let r_bars = 1i64 + (mouth * (if cue.speaker_slot == 1u8 { 5.0 } else { 0.0 })).floor().to_i64()
+    let bi: i64 = 0i64
+    while bi < 6i64 {
+        let on = bi < r_bars
+        fill_rect(mut frame, rx - 42i64 + bi * 15i64, ry + 20i64, 10i64, 18i64,
+            if on { led_r } else { 36u8 },
+            if on { led_g } else { 52u8 },
+            if on { led_b } else { 68u8 })
+        bi += 1i64
+    }
+
+    // Top-left live badge
+    if cue.state is .Beep {
+        let flash = (frame_idx / 6u64) % 2u64 == 0u64
+        fill_rect(mut frame, 36i64, 30i64, 380i64, 46i64, if flash { 218u8 } else { 172u8 }, 118u8, 20u8)
+        draw_ascii(mut frame, "BEEP 1KHZ REDACTED", 54i64, 43i64, 3i64, 20u8, 16u8, 12u8)
+    } else {
+        fill_rect(mut frame, 36i64, 30i64, 340i64, 46i64, 18u8, 134u8, 92u8)
+        draw_ascii(mut frame, "LIVE 48KHZ BLOOD", 54i64, 43i64, 3i64, 240u8, 255u8, 248u8)
+    }
+
+    // Bottom subtitle card with procedural cadence blocks and bright amber ■■■ redaction blocks
+    fill_rect(mut frame, 60i64, 566i64, 1160i64, 118i64, 14u8, 18u8, 26u8)
+    let bar_r: u8 = if cue.speaker_slot == 0u8 { 244u8 } else if cue.speaker_slot == 1u8 { 76u8 } else { 232u8 }
+    let bar_g: u8 = if cue.speaker_slot == 0u8 { 132u8 } else if cue.speaker_slot == 1u8 { 208u8 } else { 196u8 }
+    let bar_b: u8 = if cue.speaker_slot == 0u8 { 148u8 } else if cue.speaker_slot == 1u8 { 188u8 } else { 92u8 }
+    fill_rect(mut frame, 60i64, 566i64, 14i64, 118i64, bar_r, bar_g, bar_b)
+
+    let sp_label = if cue.speaker_slot == 0u8 { "NUKUMI" } else if cue.speaker_slot == 1u8 { "ROBO" } else { "GUEST" }
+    draw_ascii(mut frame, sp_label, 96i64, 582i64, 3i64, bar_r, bar_g, bar_b)
+
+    let n_glyph = if cue.subtitle_glyph_count < 4u32 { 4u32 } else if cue.subtitle_glyph_count > 30u32 { 30u32 } else { cue.subtitle_glyph_count }
+    let gi: u32 = 0u32
+    while gi < n_glyph {
+        let bx = 96i64 + gi.to_i64() * 34i64
+        let is_redacted = cue.has_beep_mask && gi >= cue.beep_box_pos && gi < cue.beep_box_pos + 3u32
+        if is_redacted {
+            fill_rect(mut frame, bx, 622i64, 28i64, 32i64, 248u8, 166u8, 28u8)
+        } else {
+            let h_var = ((cue.subtitle_hash + gi * 17u32) % 9u32).to_i64()
+            fill_rect(mut frame, bx, 630i64 - h_var / 2i64, 24i64, 14i64 + h_var, 224u8, 232u8, 240u8)
+        }
+        gi += 1u32
+    }
+
+    update_motion_pct(frame, mut world)
+}

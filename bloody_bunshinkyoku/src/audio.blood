@@ -1,0 +1,84 @@
+/// Zero-allocation 48 kHz broadcast audio utilities:
+/// 1 kHz beep splicer (3 ms anti-click fades), RMS mouth-opening tracker, and s16le byte packer.
+namespace bloody_bunshinkyoku.audio;
+
+pub const SAMPLE_RATE: u32 = 48000u32
+pub const FPS: u32 = 30u32
+pub const SAMPLES_PER_FRAME: u64 = 1600u64 // 48000 / 30 = 1600 samples/frame (3200 B s16le)
+
+/// Overwrite `[start_ms, end_ms)` in-place with a 1 kHz sine tone and 3 ms linear boundary fades.
+@budget(max_heap_allocs: 0)
+pub fn splice_beep_samples_into(
+    mut samples: [i16],
+    sr: u32,
+    start_ms: u32,
+    end_ms: u32,
+    freq_hz: f64,
+    amplitude: f64,
+) -> u64 {
+    if end_ms <= start_ms || samples.len() == 0u64 || sr == 0u32 {
+        return 0u64
+    }
+    let s_raw = (sr.to_u64() * start_ms.to_u64()) / 1000u64
+    let e_raw = (sr.to_u64() * end_ms.to_u64()) / 1000u64
+    let s_idx = if s_raw > samples.len() { samples.len() } else { s_raw }
+    let e_idx = if e_raw > samples.len() { samples.len() } else { e_raw }
+    if e_idx <= s_idx {
+        return 0u64
+    }
+    let span_len = e_idx - s_idx
+    let amp = bloody_bunshinkyoku.math_dsp.clamp_f64(amplitude, 0.0, 0.95) * 32767.0
+    let fade_raw = (sr.to_u64() * 3u64) / 1000u64
+    let half_len = span_len / 2u64
+    let fade = if fade_raw > half_len { half_len } else { fade_raw }
+    let omega = std.f64.TAU * freq_hz / sr.to_f64()
+
+    for rel in 0..span_len {
+        let env = if fade > 0u64 && rel < fade {
+            rel.to_f64() / fade.to_f64()
+        } else if fade > 0u64 && rel + fade >= span_len {
+            (span_len - 1u64 - rel).to_f64() / fade.to_f64()
+        } else {
+            1.0
+        }
+        let q = bloody_bunshinkyoku.math_dsp.round_even_f64(amp * env * std.f64.sin(omega * rel.to_f64()))
+        samples[s_idx + rel] = if q < -32768i64 {
+            -32768i16
+        } else if q > 32767i64 {
+            32767i16
+        } else {
+            q.to_i16()
+        }
+    }
+    span_len
+}
+
+/// Compute normalized mouth opening `0.0..=1.0` for a PCM audio chunk with zero heap allocation.
+@budget(max_heap_allocs: 0)
+pub fn chunk_mouth_open(chunk: [i16]) -> f64 ensures { r => r >= 0.0 && r <= 1.0 } {
+    if chunk.len() == 0u64 {
+        return 0.0
+    }
+    let sq_sum: f64 = 0.0
+    for i in 0..chunk.len() {
+        let v = chunk[i].to_f64() / 32768.0
+        sq_sum += v * v
+    }
+    let rms = std.f64.sqrt(sq_sum / chunk.len().to_f64())
+    if rms < 0.012 {
+        return 0.0
+    }
+    bloody_bunshinkyoku.math_dsp.clamp_f64((rms - 0.012) * 7.5, 0.0, 1.0)
+}
+
+/// Pack `i16` mono PCM samples into little-endian bytes in-place with zero heap allocation.
+@budget(max_heap_allocs: 0)
+pub fn pack_s16le_into(chunk: [i16], mut out_bytes: [u8]) {
+    let max_n = out_bytes.len() / 2u64
+    let n = if chunk.len() < max_n { chunk.len() } else { max_n }
+    for i in 0..n {
+        let bits = chunk[i].to_u16()
+        out_bytes[i * 2u64] = (bits & 255u16).to_u8()
+        out_bytes[i * 2u64 + 1u64] = (bits >> 8u16).to_u8()
+    }
+}

@@ -70,3 +70,8 @@ python3 scripts/yt_inbox_bridge.py \
 ## 台本を足す
 
 長時間配信の画面はそのまま、今ある台本の言い回しだけを磨いて `mini_bunshinkyoku` の棚とお題ファイルへ置きます。手順は `mini_bunshinkyoku/README.md` の「台本を磨く」です。
+
+## ネイティブ Blood 版（`bloody_bunshinkyoku`）
+
+外部 TTS サーバー不要・ゼロ GC の単一ネイティブバイナリ版（Blood `v0.0.23`、48 kHz `orphan.gvox.txt` 内蔵、線形型ヒューズ、ゼロ `ps` リーク RTMPS リレー、4 モデル形式検証）は [`bloody_bunshinkyoku/README.md`](bloody_bunshinkyoku/README.md) を参照してください。
+

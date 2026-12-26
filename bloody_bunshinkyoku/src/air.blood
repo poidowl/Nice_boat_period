@@ -1,0 +1,614 @@
+/// Dual-pipe FFmpeg broadcast engine (`pipe:0` 1280x720@30fps RGB24 + FIFO 48 kHz s16le mono),
+/// linear `ClearedAirTicket` TTS + 1 kHz beep packager, and headless dry-run benchmark loop.
+namespace bloody_bunshinkyoku.air;
+
+pub struct ReadyClip {
+    pub air_id: u64,
+    pub state: bloody_bunshinkyoku.fuse.AirState,
+    pub speaker: str,
+    pub speaker_slot: u8,
+    pub redacted_subtitle: str,
+    pub pcm: Vec<i16>,
+    pub beep_spans_ms: Vec<(u32, u32)>,
+    pub has_beep_mask: bool,
+    pub glyph_count: u32,
+    pub beep_box_pos: u32,
+    pub subtitle_hash: u32,
+    pub post_pad_frames: u32,
+}
+
+fn char_len_utf8(s: str) -> u32 {
+    let bs: [u8] = s
+    let count: u32 = 0u32
+    let i: u64 = 0u64
+    while i < bs.len() {
+        let (_cp, step) = bloody_bunshinkyoku.japanese.decode_utf8_at(bs, i)
+        if step == 0u64 { break }
+        count += 1u32
+        i += step
+    }
+    count
+}
+
+fn find_beep_box_char_pos(sub: str) -> u32 {
+    let bs: [u8] = sub
+    let mark: [u8] = "■"
+    let char_idx: u32 = 0u32
+    let i: u64 = 0u64
+    while i + mark.len() <= bs.len() {
+        let ok = for j in 0..mark.len() {
+            if bs[i + j] != mark[j] { break false }
+        } else {
+            true
+        }
+        if ok { return char_idx }
+        let (_cp, step) = bloody_bunshinkyoku.japanese.decode_utf8_at(bs, i)
+        if step == 0u64 { break }
+        char_idx += 1u32
+        i += step
+    }
+    0u32
+}
+
+@overflow(wrap)
+fn hash_str_u32(s: str) -> u32 {
+    let bs: [u8] = s
+    let h: u32 = 2166136261u32
+    for i in 0..bs.len() {
+        h = (h ^ bs[i].to_u32()) * 16777619u32
+    }
+    h
+}
+
+/// Sole consumer of `ClearedAirTicket`: synthesizes 48 kHz mono `i16` PCM via GVOX + Sparkless v2
+/// and splices 1 kHz beep tones over every redacted `KanaSpan`.
+pub fn synthesize_clip_from_ticket(
+    move ticket: bloody_bunshinkyoku.fuse.ClearedAirTicket,
+    genome: bloody_bunshinkyoku.gvox.GvoxGenome,
+    pitch_bias: f64,
+    speed_bias: f64,
+) -> ReadyClip {
+    let (air_id, state, speaker, sub, kana, spans) = bloody_bunshinkyoku.fuse.consume_ticket(move ticket)
+    let voice = bloody_bunshinkyoku.japanese.resolve_speaker_voice(speaker)
+    let off_st = voice.offset_st + pitch_bias
+    let speed = bloody_bunshinkyoku.math_dsp.clamp_f64(voice.speed_scale * speed_bias, 0.65, 1.45)
+
+    let frames = bloody_bunshinkyoku.japanese.synthesize_frames_persona(genome, kana, off_st, speed)
+    let fs01 = bloody_bunshinkyoku.sparkless.compile_frames_to_fs01_132(frames.view_of())
+    let depth_scale = if genome.vessel31.len() > 16u64 { genome.vessel31[16] } else { 1.0 }
+    let pcm_f64 = bloody_bunshinkyoku.sparkless.decode_fs01_sparkless(fs01.view_of(), depth_scale, 108u32, false) catch {
+        bloody_bunshinkyoku.sparkless.Fs01Error.BadHeader | bloody_bunshinkyoku.sparkless.Fs01Error.BadSize => Vec.new()
+    }
+    let pcm: Vec<i16> = Vec.filled(pcm_f64.len(), 0i16)
+    bloody_bunshinkyoku.math_dsp.f64_to_pcm16_into(pcm_f64.view_of(), mut pcm)
+
+    let total_ms = ((pcm.len() * 1000u64) / bloody_bunshinkyoku.audio.SAMPLE_RATE.to_u64()).to_u32()
+    let lead_ms: u32 = if total_ms > 240u32 { 80u32 } else { 0u32 }
+    let active_ms: u32 = if total_ms > 240u32 { total_ms - 200u32 } else { total_ms }
+    let beep_ms_list: Vec<(u32, u32)> = Vec.new()
+    for i in 0..spans.len() {
+        let sp = spans[i]
+        let tot = if sp.total_chars > 0u64 { sp.total_chars } else { 1u64 }
+        let s_ms = lead_ms + ((active_ms.to_u64() * sp.start_char) / tot).to_u32()
+        let e_ms_raw = lead_ms + ((active_ms.to_u64() * sp.end_char) / tot).to_u32()
+        let e_ms = if e_ms_raw < s_ms + 180u32 { s_ms + 180u32 } else { e_ms_raw }
+        let e_clamped = if e_ms > total_ms { total_ms } else { e_ms }
+        let _ = bloody_bunshinkyoku.audio.splice_beep_samples_into(
+            mut pcm,
+            bloody_bunshinkyoku.audio.SAMPLE_RATE,
+            s_ms,
+            e_clamped,
+            1000.0,
+            0.38,
+        )
+        beep_ms_list.push((s_ms, e_clamped))
+    }
+
+    ReadyClip {
+        air_id: air_id,
+        state: state,
+        speaker: speaker,
+        speaker_slot: voice.slot,
+        redacted_subtitle: sub.clone(),
+        pcm: pcm,
+        beep_spans_ms: beep_ms_list,
+        has_beep_mask: state is .Beep,
+        glyph_count: char_len_utf8(sub),
+        beep_box_pos: if state is .Beep { find_beep_box_char_pos(sub) } else { 0u32 },
+        subtitle_hash: hash_str_u32(sub),
+        post_pad_frames: 6u32,
+    }
+}
+
+pub struct DryRunReport {
+    pub frames_rendered: u64,
+    pub wall_ms: u64,
+    pub audio_samples: u64,
+    pub live_clips: u64,
+    pub beep_clips: u64,
+    pub nice_boat_triggers: u64,
+    pub dropped_comments: u64,
+    pub last_motion_pct: f64,
+    pub stop_triggered: bool,
+}
+
+fn fill_cue_from_clip(clip: ReadyClip, mouth: f64, theme: bloody_bunshinkyoku.stage.StageTheme) -> bloody_bunshinkyoku.stage.StageCue {
+    bloody_bunshinkyoku.stage.StageCue {
+        state: clip.state,
+        theme: theme,
+        speaker_slot: clip.speaker_slot,
+        mouth_open: mouth,
+        has_beep_mask: clip.has_beep_mask,
+        subtitle_glyph_count: clip.glyph_count,
+        beep_box_pos: clip.beep_box_pos,
+        subtitle_hash: clip.subtitle_hash,
+    }
+}
+
+fn render_next_clip(
+    mut sh: bloody_bunshinkyoku.shelf.SkitShelf,
+    work_dir: str,
+    genome: bloody_bunshinkyoku.gvox.GvoxGenome,
+    air_id: u64,
+) -> (bloody_bunshinkyoku.fuse.GateDecision, bool) needs { std.sys.Fs } {
+    let now_txt = bloody_bunshinkyoku.shelf.poll_viewer_now(work_dir)
+    if !now_txt.is_empty() {
+        let dec = bloody_bunshinkyoku.fuse.inspect_event(
+            air_id,
+            bloody_bunshinkyoku.fuse.InputSource.ViewerComment,
+            "視聴者",
+            now_txt,
+        )
+        return (dec, true)
+    }
+    let ln = bloody_bunshinkyoku.shelf.next_line(mut sh)
+    let _ = genome
+    let dec = bloody_bunshinkyoku.fuse.inspect_event(
+        air_id,
+        bloody_bunshinkyoku.fuse.InputSource.Skit,
+        ln.speaker,
+        ln.raw_utterance,
+    )
+    (dec, false)
+}
+
+/// Zero-ffmpeg full-stack broadcast loop benchmark: shelf -> linear fuse -> 48 kHz GVOX TTS -> beep -> 1280x720 RGB24.
+pub fn run_dry_broadcast(
+    work_dir: str,
+    shelf_dir: str,
+    genome: bloody_bunshinkyoku.gvox.GvoxGenome,
+    frames_to_run: u64,
+) -> DryRunReport needs { std.sys.Fs, std.sys.Clock } {
+    let t0 = std.time.Timer.start()
+    let sh = bloody_bunshinkyoku.shelf.load_shelf_dir(shelf_dir)
+    let world = bloody_bunshinkyoku.stage.new_stage_world()
+    let frame_buf: Vec<u8> = Vec.filled(bloody_bunshinkyoku.stage.FRAME_BYTES, 0u8)
+    let pcm_chunk: Vec<i16> = Vec.filled(bloody_bunshinkyoku.audio.SAMPLES_PER_FRAME, 0i16)
+    let pcm_bytes: Vec<u8> = Vec.filled(bloody_bunshinkyoku.audio.SAMPLES_PER_FRAME * 2u64, 0u8)
+
+    let live_clips: u64 = 0u64
+    let beep_clips: u64 = 0u64
+    let nb_cnt: u64 = 0u64
+    let drop_cnt: u64 = 0u64
+    let total_samples: u64 = 0u64
+    let stop_hit = false
+    let next_id: u64 = 1u64
+
+    let cur_clip: Option<ReadyClip> = Option.None
+    let cursor: u64 = 0u64
+    let pad_left: u32 = 0u32
+
+    for f_idx in 0..frames_to_run {
+        if f_idx % 15u64 == 0u64 && bloody_bunshinkyoku.shelf.is_stop_file_present(work_dir) {
+            stop_hit = true
+            nb_cnt += 1u64
+            cur_clip = Option.None
+        }
+        let cue = bloody_bunshinkyoku.stage.default_cue()
+        if stop_hit {
+            cue.state = bloody_bunshinkyoku.fuse.AirState.NiceBoat
+            for j in 0..bloody_bunshinkyoku.audio.SAMPLES_PER_FRAME { pcm_chunk[j] = 0i16 }
+        } else {
+            if cur_clip is .None {
+                let (dec, is_comment) = render_next_clip(mut sh, work_dir, genome, next_id)
+                next_id += 1u64
+                match move dec {
+                    .Cleared { ticket } => {
+                        let clip = synthesize_clip_from_ticket(move ticket, genome, 0.0, 1.0)
+                        if clip.state is .Beep { beep_clips += 1u64 } else { live_clips += 1u64 }
+                        total_samples += clip.pcm.len()
+                        pad_left = clip.post_pad_frames
+                        cursor = 0u64
+                        cur_clip = Option.Some(move clip)
+                    }
+                    .SilentDrop { reason: _ } => {
+                        if is_comment { drop_cnt += 1u64 }
+                    }
+                    .TriggerNiceBoat { reason: _ } => {
+                        nb_cnt += 1u64
+                        cue.state = bloody_bunshinkyoku.fuse.AirState.NiceBoat
+                    }
+                }
+            }
+            for j in 0..bloody_bunshinkyoku.audio.SAMPLES_PER_FRAME { pcm_chunk[j] = 0i16 }
+            if cur_clip is .Some(ref_clip) {
+                let pcm_len = ref_clip.pcm.len()
+                if cursor < pcm_len {
+                    let rem = pcm_len - cursor
+                    let take = if rem < bloody_bunshinkyoku.audio.SAMPLES_PER_FRAME { rem } else { bloody_bunshinkyoku.audio.SAMPLES_PER_FRAME }
+                    for j in 0..take {
+                        pcm_chunk[j] = ref_clip.pcm[cursor + j]
+                    }
+                    cursor += take
+                } else if pad_left > 0u32 {
+                    pad_left -= 1u32
+                }
+                let mouth = bloody_bunshinkyoku.audio.chunk_mouth_open(pcm_chunk.view_of())
+                cue = fill_cue_from_clip(ref_clip, mouth, bloody_bunshinkyoku.stage.StageTheme.Kotatsu)
+                if cursor >= pcm_len && pad_left == 0u32 {
+                    cur_clip = Option.None
+                }
+            }
+        }
+        bloody_bunshinkyoku.audio.pack_s16le_into(pcm_chunk.view_of(), mut pcm_bytes)
+        bloody_bunshinkyoku.stage.render_studio_frame_into(mut frame_buf, mut world, f_idx, cue)
+    }
+
+    DryRunReport {
+        frames_rendered: frames_to_run,
+        wall_ms: t0.elapsed_ms(),
+        audio_samples: total_samples,
+        live_clips: live_clips,
+        beep_clips: beep_clips,
+        nice_boat_triggers: nb_cnt,
+        dropped_comments: drop_cnt,
+        last_motion_pct: world.last_motion_pct,
+        stop_triggered: stop_hit,
+    }
+}
+
+pub struct BroadcastConfig {
+    pub work_dir: str,
+    pub shelf_dir: str,
+    pub out_mp4: str,
+    pub live_rtmp: bool,
+    pub duration_sec: u64,
+    pub auto_recover_sec: u64,
+    pub sw_encode: bool,
+    pub realtime: bool,
+}
+
+priv fn build_ffmpeg_args(
+    fifo_path: str,
+    out_mp4: str,
+    sw_encode: bool,
+    live_rtmp: bool,
+    tcurl: str,
+    local_rtmp_url: str,
+) -> Vec<str> {
+    let args: Vec<str> = Vec.new()
+    args.push("-y")
+    args.push("-loglevel"); args.push("warning")
+    args.push("-thread_queue_size"); args.push("64")
+    args.push("-probesize"); args.push("32")
+    args.push("-analyzeduration"); args.push("0")
+    args.push("-f"); args.push("rawvideo")
+    args.push("-pix_fmt"); args.push("rgb24")
+    args.push("-s"); args.push("1280x720")
+    args.push("-r"); args.push("30")
+    args.push("-i"); args.push("pipe:0")
+
+    args.push("-thread_queue_size"); args.push("512")
+    args.push("-probesize"); args.push("32")
+    args.push("-analyzeduration"); args.push("0")
+    args.push("-f"); args.push("s16le")
+    args.push("-ar"); args.push("48000")
+    args.push("-ac"); args.push("1")
+    args.push("-i"); args.push(fifo_path.clone())
+
+    if (std.os.target() is .MacOs) && !sw_encode {
+        args.push("-c:v"); args.push("h264_videotoolbox")
+        args.push("-realtime"); args.push("1")
+        args.push("-prio_speed"); args.push("1")
+        args.push("-bf"); args.push("0")
+        args.push("-constant_bit_rate"); args.push("1")
+        args.push("-b:v"); args.push("2500k")
+        args.push("-maxrate"); args.push("2500k")
+        args.push("-bufsize"); args.push("5000k")
+    } else {
+        args.push("-c:v"); args.push("libx264")
+        args.push("-preset"); args.push("veryfast")
+        args.push("-tune"); args.push("zerolatency")
+        args.push("-crf"); args.push("21")
+    }
+    args.push("-pix_fmt"); args.push("yuv420p")
+    args.push("-g"); args.push("60")
+    args.push("-c:a"); args.push("aac")
+    args.push("-b:a"); args.push("128k")
+    args.push("-ar"); args.push("48000")
+    args.push("-ac"); args.push("2")
+    if live_rtmp {
+        args.push("-rtmp_tcurl"); args.push(tcurl.clone())
+        args.push("-f"); args.push("flv")
+        args.push(local_rtmp_url.clone())
+    } else {
+        args.push("-movflags"); args.push("+faststart")
+        args.push(out_mp4.clone())
+    }
+    args
+}
+
+priv fn remove_file_quiet(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.remove(path) catch {
+        std.sys.IoError { .. } => { return false }
+    }
+    true
+}
+
+priv fn close_fd_quiet(move fd: std.os.Fd) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.close(move fd) catch {
+        std.sys.IoError { .. } => { return false }
+    }
+    true
+}
+
+priv fn task_sleep_quiet(ms: i64) -> bool needs { std.tasks.Tasks } {
+    std.tasks.sleep(std.time.millis(ms)) catch {
+        std.tasks.Cancelled { .. } => { return false }
+    }
+    true
+}
+
+priv fn run_fifo_audio_writer(fifo_path: str, audio_ch: std.sync.Channel<Vec<u8>>) needs { std.sys.Fs } {
+    let fifo_fd = std.sys.Fs.open(fifo_path, std.sys.OpenHow.ReadWrite) catch {
+        std.sys.IoError { .. } => { return }
+    }
+    loop {
+        let pkt = std.sync.Channel.recv(audio_ch) catch {
+            std.sync.ChannelClosed { .. } => { break }
+        }
+        std.sys.Fs.write_all(fifo_fd, pkt.view_of()) catch {
+            std.sys.IoError { .. } => { break }
+        }
+    }
+    let _ = close_fd_quiet(move fifo_fd)
+}
+
+linear struct RelayLaunch {
+    lfd: std.os.Fd,
+    ep: bloody_bunshinkyoku.obs_import.SecureRtmpEndpoint,
+    dummy_key: str,
+}
+
+/// Dual-pipe FFmpeg broadcast muxer (supports local MP4 preview and zero-`ps`-key RTMPS live output).
+pub fn run_ffmpeg_broadcast(
+    cfg: BroadcastConfig,
+    genome: bloody_bunshinkyoku.gvox.GvoxGenome,
+    move maybe_ep: Option<bloody_bunshinkyoku.obs_import.SecureRtmpEndpoint>,
+) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let pid = std.sys.Process.pid()
+    let fifo_path = "/tmp/bloody_bunshinkyoku_${pid}.pcm"
+    let _ = remove_file_quiet(fifo_path)
+    let mk_args: Vec<str> = Vec.new()
+    mk_args.push(fifo_path.clone())
+    let mk_cmd = std.sys.Command {
+        program: "mkfifo",
+        args: mk_args,
+        cwd: "",
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Inherit,
+        timeout_ns: 5000000000u64,
+    }
+    let mk_out = std.sys.Process.run(mk_cmd) catch {
+        std.sys.IoError { .. } => {
+            if move maybe_ep is .Some(ep) { bloody_bunshinkyoku.obs_import.destroy_endpoint(move ep) }
+            std.sys.Stdio.eprintln("mkfifo failed")
+            return 1u8
+        }
+        std.sys.Nonzero { .. } => {
+            if move maybe_ep is .Some(ep) { bloody_bunshinkyoku.obs_import.destroy_endpoint(move ep) }
+            std.sys.Stdio.eprintln("mkfifo nonzero exit")
+            return 1u8
+        }
+    }
+    let mk_ok = match mk_out.status {
+        .Code { code } => code == 0u8,
+        .Signal { number: _ } | .Unknown => false,
+    }
+    if !mk_ok {
+        if move maybe_ep is .Some(ep) { bloody_bunshinkyoku.obs_import.destroy_endpoint(move ep) }
+        return 1u8
+    }
+
+    let tcurl = ""
+    let local_url = ""
+    let relay_ch: std.sync.Channel<RelayLaunch> = std.sync.Channel.new(1u64)
+    let has_relay = false
+    if move maybe_ep is .Some(ep) {
+        tcurl = bloody_bunshinkyoku.obs_import.public_tcurl(ep)
+        let nonce = std.time.wall_ns().to_u64() ^ (pid.to_u64() << 17u64)
+        let (lfd, _port, dkey, lurl) = bloody_bunshinkyoku.rtmp_relay.bind_local_relay(ep.app, ep.key_len, nonce) catch {
+            std.sys.IoError { .. } => {
+                bloody_bunshinkyoku.obs_import.destroy_endpoint(move ep)
+                std.sync.Channel.close_drain(move relay_ch) { move item =>
+                    let RelayLaunch { lfd: a, ep: b, dummy_key: _ } = move item
+                    std.sys.Net.close_quiet(move a)
+                    bloody_bunshinkyoku.obs_import.destroy_endpoint(move b)
+                }
+                let _ = remove_file_quiet(fifo_path)
+                std.sys.Stdio.eprintln("rtmp relay bind failed")
+                return 1u8
+            }
+        }
+        local_url = lurl
+        let launch = RelayLaunch { lfd: lfd, ep: ep, dummy_key: dkey }
+        let send_res = std.sync.Channel.try_send(relay_ch, move launch)
+        match move send_res {
+            .Ok(()) => { has_relay = true }
+            .Err(.Full { item }) | .Err(.Closed { item }) => {
+                let RelayLaunch { lfd: a, ep: b, dummy_key: _ } = move item
+                std.sys.Net.close_quiet(move a)
+                bloody_bunshinkyoku.obs_import.destroy_endpoint(move b)
+            }
+        }
+    }
+    std.sync.Channel.close(relay_ch)
+
+    let ff_args = build_ffmpeg_args(fifo_path, cfg.out_mp4, cfg.sw_encode, cfg.live_rtmp, tcurl, local_url)
+    let ff_spawn_cmd = std.sys.Command {
+        program: "ffmpeg",
+        args: ff_args,
+        cwd: "",
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Inherit,
+        timeout_ns: 0u64,
+    }
+    let ff_child = std.sys.spawn_stdin(ff_spawn_cmd) catch {
+        std.sys.IoError { .. } => {
+            std.sync.Channel.close_drain(move relay_ch) { move item =>
+                let RelayLaunch { lfd: a, ep: b, dummy_key: _ } = move item
+                std.sys.Net.close_quiet(move a)
+                bloody_bunshinkyoku.obs_import.destroy_endpoint(move b)
+            }
+            let _ = remove_file_quiet(fifo_path)
+            std.sys.Stdio.eprintln("ffmpeg spawn failed")
+            return 1u8
+        }
+    }
+
+    let stop_flag = std.sync.Atomic.new(false)
+    let audio_ch: std.sync.Channel<Vec<u8>> = std.sync.Channel.new(64u64)
+    let audio_sink = audio_ch.sink()
+    let max_frames: u64 = if cfg.duration_sec > 0u64 { cfg.duration_sec * bloody_bunshinkyoku.audio.FPS.to_u64() } else { 0u64 }
+
+    let sh = bloody_bunshinkyoku.shelf.load_shelf_dir(cfg.shelf_dir)
+    let world = bloody_bunshinkyoku.stage.new_stage_world()
+    let frame_buf: Vec<u8> = Vec.filled(bloody_bunshinkyoku.stage.FRAME_BYTES, 0u8)
+    let pcm_chunk: Vec<i16> = Vec.filled(bloody_bunshinkyoku.audio.SAMPLES_PER_FRAME, 0i16)
+
+    let _ = scope {
+        let relay_task: Option<std.tasks.Task<(), std.tasks.NoError>> = if has_relay {
+            Option.Some(fork {
+                let got = std.sync.Channel.try_recv(relay_ch)
+                match move got {
+                    .Ok(launch) => {
+                        let RelayLaunch { lfd, ep, dummy_key } = move launch
+                        bloody_bunshinkyoku.rtmp_relay.run_relay_session(move lfd, move ep, dummy_key, stop_flag)
+                    }
+                    .Err(.Empty) | .Err(.Closed) => { }
+                }
+            })
+        } else {
+            Option.None
+        }
+
+        let audio_task = fork {
+            run_fifo_audio_writer(fifo_path, audio_ch)
+        }
+
+        let start_t = std.time.Timer.start()
+        let cur_clip: Option<ReadyClip> = Option.None
+        let cursor: u64 = 0u64
+        let pad_left: u32 = 0u32
+        let next_id: u64 = 1u64
+        let manual_stop = false
+        let auto_nb_frames: u64 = 0u64
+        let f_idx: u64 = 0u64
+
+        while max_frames == 0u64 || f_idx < max_frames {
+            if f_idx % 15u64 == 0u64 {
+                if bloody_bunshinkyoku.shelf.is_stop_file_present(cfg.work_dir) {
+                    manual_stop = true
+                    cur_clip = Option.None
+                } else if manual_stop {
+                    manual_stop = false
+                }
+            }
+            let cue = bloody_bunshinkyoku.stage.default_cue()
+            for j in 0..bloody_bunshinkyoku.audio.SAMPLES_PER_FRAME { pcm_chunk[j] = 0i16 }
+            if manual_stop || auto_nb_frames > 0u64 {
+                cue.state = bloody_bunshinkyoku.fuse.AirState.NiceBoat
+                if auto_nb_frames > 0u64 { auto_nb_frames -= 1u64 }
+            } else {
+                if cur_clip is .None {
+                    let (dec, _is_c) = render_next_clip(mut sh, cfg.work_dir, genome, next_id)
+                    next_id += 1u64
+                    match move dec {
+                        .Cleared { ticket } => {
+                            let clip = synthesize_clip_from_ticket(move ticket, genome, 0.0, 1.0)
+                            pad_left = clip.post_pad_frames
+                            cursor = 0u64
+                            cur_clip = Option.Some(move clip)
+                        }
+                        .SilentDrop { reason: _ } => { }
+                        .TriggerNiceBoat { reason: _ } => {
+                            auto_nb_frames = cfg.auto_recover_sec * bloody_bunshinkyoku.audio.FPS.to_u64()
+                            cue.state = bloody_bunshinkyoku.fuse.AirState.NiceBoat
+                        }
+                    }
+                }
+                if cur_clip is .Some(ref_clip) {
+                    let pcm_len = ref_clip.pcm.len()
+                    if cursor < pcm_len {
+                        let rem = pcm_len - cursor
+                        let take = if rem < bloody_bunshinkyoku.audio.SAMPLES_PER_FRAME { rem } else { bloody_bunshinkyoku.audio.SAMPLES_PER_FRAME }
+                        for j in 0..take { pcm_chunk[j] = ref_clip.pcm[cursor + j] }
+                        cursor += take
+                    } else if pad_left > 0u32 {
+                        pad_left -= 1u32
+                    }
+                    let mouth = bloody_bunshinkyoku.audio.chunk_mouth_open(pcm_chunk.view_of())
+                    cue = fill_cue_from_clip(ref_clip, mouth, bloody_bunshinkyoku.stage.StageTheme.Kotatsu)
+                    if cursor >= pcm_len && pad_left == 0u32 {
+                        cur_clip = Option.None
+                    }
+                }
+            }
+
+            let abuf: Vec<u8> = Vec.filled(bloody_bunshinkyoku.audio.SAMPLES_PER_FRAME * 2u64, 0u8)
+            bloody_bunshinkyoku.audio.pack_s16le_into(pcm_chunk.view_of(), mut abuf)
+            bloody_bunshinkyoku.stage.render_studio_frame_into(mut frame_buf, mut world, f_idx, cue)
+
+            let sent = std.sync.Sink.send(audio_sink, move abuf)
+            if sent is .Err(_) { break }
+            ff_child.write_all(frame_buf.view_of()) catch { std.sys.IoError { .. } => { break } }
+
+            f_idx += 1u64
+            if cfg.realtime {
+                let target_ms = (f_idx * 1000u64) / bloody_bunshinkyoku.audio.FPS.to_u64()
+                let elapsed_ms = start_t.elapsed_ms()
+                if target_ms > elapsed_ms {
+                    if !task_sleep_quiet((target_ms - elapsed_ms).to_i64()) { break }
+                }
+            }
+        }
+
+        stop_flag.store(true, std.sync.Ordering.Relaxed)
+        std.sync.Sink.close(audio_sink)
+        std.sync.Sink.release(move audio_sink)
+        ff_child.close_stdin()
+        std.tasks.Task.join_ok(move audio_task)
+        if move relay_task is .Some(rt) {
+            std.tasks.Task.join_ok(move rt)
+        }
+    }
+
+    std.sync.Channel.release(move audio_ch)
+    std.sync.Channel.close_drain(move relay_ch) { move item =>
+        let RelayLaunch { lfd: a, ep: b, dummy_key: _ } = move item
+        std.sys.Net.close_quiet(move a)
+        bloody_bunshinkyoku.obs_import.destroy_endpoint(move b)
+    }
+
+    let exit_res = ff_child.close_exit() catch {
+        std.sys.IoError { .. } => {
+            let _ = remove_file_quiet(fifo_path)
+            return 1u8
+        }
+    }
+    let _ = remove_file_quiet(fifo_path)
+    match exit_res {
+        .Code { code } => code,
+        .Signal { number: _ } | .Unknown => 1u8,
+    }
+}
