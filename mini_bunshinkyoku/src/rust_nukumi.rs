@@ -2621,66 +2621,138 @@ impl RustNukumi {
         (self.rng >> 8) as f32 / (1u32 << 24) as f32
     }
 
+    /// Returns `(start_ms, end_ms, has_voiced_after)` when `t_ms` falls inside a rest/pause —
+    /// either an explicit `"-"` span or an inter-span gap emitted by `kuda::mouth_spans`.
+    fn pause_window_at(spans: &[MouthSpan], t_ms: u32) -> Option<(u32, u32, bool)> {
+        if spans.is_empty() {
+            return None;
+        }
+        if let Some(sp) = spans.iter().rfind(|s| s.start_ms <= t_ms && t_ms < s.end_ms) {
+            return (sp.shape == "-").then(|| {
+                (
+                    sp.start_ms,
+                    sp.end_ms,
+                    spans.iter().any(|n| n.start_ms >= sp.end_ms && n.shape != "-"),
+                )
+            });
+        }
+        if t_ms < spans[0].start_ms {
+            return (spans[0].shape != "-").then_some((0, spans[0].start_ms, true));
+        }
+        let prev = spans.iter().rfind(|s| s.end_ms <= t_ms)?;
+        let next = spans.iter().find(|s| t_ms < s.start_ms)?;
+        (next.start_ms > prev.end_ms).then_some((prev.end_ms, next.start_ms, next.shape != "-"))
+    }
+
     /// Target mouth key and opening depth for this frame, like Canvasぬくみ's `shapeInfo` +
     /// `blendTarget`: the mouth leads the sound by 45 ms and starts into the next shape 60 ms early.
     fn mouth_target(&self, lip: &LipInput<'_>) -> ([f32; MOUTH_KEYS.len()], f32) {
         let mut w = [0.0; MOUTH_KEYS.len()];
+        let rest_or_inhale = |w: &mut [f32; MOUTH_KEYS.len()]| -> f32 {
+            if self.inhale > 0.05 {
+                let k = (0.30 * self.inhale).clamp(0.0, 0.30);
+                w[0] = 1.0 - k;
+                w[key_index("a")] = k;
+                TALK_OPEN_MIN
+            } else {
+                w[0] = 1.0;
+                1.0
+            }
+        };
+        let pre_open = |w: &mut [f32; MOUTH_KEYS.len()], n: &MouthSpan, until: u32| -> Option<f32> {
+            if until < 60 && n.shape != "-" && n.shape != "n" {
+                let mix = (1.0 - until as f32 / 60.0) * 0.45;
+                w[0] = 1.0 - mix;
+                w[key_index(n.shape)] = mix;
+                Some(talk_open(n.depth.clamp(0.2, 1.15) / 1.15))
+            } else {
+                None
+            }
+        };
         if let (true, Some(t0)) = (lip.speaking, lip.t_ms) {
             if !lip.spans.is_empty() {
                 let t = t0 + LIP_AHEAD_MS;
-                let i = lip.spans.iter().rposition(|s| s.start_ms <= t);
-                let cur = i.map(|i| &lip.spans[i]);
-                match cur {
-                    Some(s) if t < s.end_ms + 120 => {
-                        let next = lip.spans.get(i.unwrap() + 1);
-                        let until = next
-                            .map(|n| n.start_ms.saturating_sub(t))
-                            .unwrap_or(u32::MAX);
-                        let is_bilabial = s.shape == "n";
-                        let is_shallow_cv = s.depth <= 0.60
-                            && next.is_some_and(|n| n.shape == s.shape && n.depth > s.depth + 0.2);
-                        let mix = if is_bilabial {
-                            if until < 18 {
-                                (1.0 - until as f32 / 18.0) * 0.35
-                            } else {
-                                0.0
-                            }
-                        } else if is_shallow_cv {
-                            if until < 20 {
-                                (1.0 - until as f32 / 20.0) * 0.45
-                            } else {
-                                0.0
-                            }
-                        } else if until < 60 {
-                            (1.0 - until as f32 / 60.0) * 0.6
+                let Some(idx) = lip.spans.iter().rposition(|s| s.start_ms <= t) else {
+                    let first = &lip.spans[0];
+                    let until = first.start_ms.saturating_sub(t);
+                    let open = pre_open(&mut w, first, until).unwrap_or_else(|| rest_or_inhale(&mut w));
+                    return (w, open);
+                };
+                let s = &lip.spans[idx];
+                let next = lip.spans.get(idx + 1);
+                if s.shape == "-" {
+                    if let Some(n) = next {
+                        let until = n.start_ms.saturating_sub(t);
+                        if let Some(open) = pre_open(&mut w, n, until) {
+                            return (w, open);
+                        }
+                    }
+                    let open = rest_or_inhale(&mut w);
+                    return (w, open);
+                }
+                let gap_to_next = next.map(|n| n.start_ms.saturating_sub(s.end_ms));
+                let continuous_next = gap_to_next.is_some_and(|g| g <= 45);
+                let in_voiced = t < s.end_ms;
+                let in_micro_bridge = !in_voiced && continuous_next && t < s.end_ms + 45;
+                let in_tail = !in_voiced && next.is_none() && t < s.end_ms + 35;
+                if in_voiced || in_micro_bridge || in_tail {
+                    let until = next
+                        .map(|n| n.start_ms.saturating_sub(t))
+                        .unwrap_or(u32::MAX);
+                    let is_bilabial = s.shape == "n";
+                    let is_shallow_cv = s.depth <= 0.60
+                        && next.is_some_and(|n| n.shape == s.shape && n.depth > s.depth + 0.2);
+                    let mix = if !continuous_next {
+                        0.0
+                    } else if is_bilabial {
+                        if until < 18 {
+                            (1.0 - until as f32 / 18.0) * 0.35
                         } else {
                             0.0
-                        };
-                        let since = t.saturating_sub(s.start_ms) as f32;
-                        let sus = if since > 280.0 {
-                            0.85 + 0.15 * (-(since - 280.0) / 300.0).exp()
+                        }
+                    } else if is_shallow_cv {
+                        if until < 20 {
+                            (1.0 - until as f32 / 20.0) * 0.45
                         } else {
-                            1.0
-                        };
-                        let s_depth = if is_shallow_cv {
-                            s.depth * 0.55
-                        } else {
-                            s.depth
-                        };
-                        w[key_index(s.shape)] += 1.0 - mix;
-                        let mut depth = s_depth * (1.0 - mix);
-                        if let Some(n) = next {
+                            0.0
+                        }
+                    } else if until < 60 {
+                        (1.0 - until as f32 / 60.0) * 0.6
+                    } else {
+                        0.0
+                    };
+                    let since = t.saturating_sub(s.start_ms) as f32;
+                    let sus = if since > 280.0 {
+                        0.85 + 0.15 * (-(since - 280.0) / 300.0).exp()
+                    } else {
+                        1.0
+                    };
+                    let s_depth = if is_shallow_cv {
+                        s.depth * 0.55
+                    } else {
+                        s.depth
+                    };
+                    w[key_index(s.shape)] += 1.0 - mix;
+                    let mut depth = s_depth * (1.0 - mix);
+                    if let Some(n) = next {
+                        if mix > 0.0 {
                             w[key_index(n.shape)] += mix;
                             depth += n.depth * mix;
                         }
-                        let amp = 0.8 + 0.35 * (self.level * 1.4).min(1.0);
-                        return (w, talk_open((depth * sus * amp).clamp(0.2, 1.15) / 1.15));
                     }
-                    _ => {
-                        w[0] = 1.0;
-                        return (w, 1.0);
+                    let amp = 0.8 + 0.35 * (self.level * 1.4).min(1.0);
+                    return (w, talk_open((depth * sus * amp).clamp(0.2, 1.15) / 1.15));
+                }
+                // Real comma/phrase gap (>= 45 ms) or utterance tail past 35 ms: close promptly,
+                // breathe lightly when `inhale` rises, and pre-open into the next phrase.
+                if let Some(n) = next {
+                    let until = n.start_ms.saturating_sub(t);
+                    if let Some(open) = pre_open(&mut w, n, until) {
+                        return (w, open);
                     }
                 }
+                let open = rest_or_inhale(&mut w);
+                return (w, open);
             }
         }
         if lip.speaking && lip.level > 0.08 {
@@ -2857,38 +2929,42 @@ impl RustNukumi {
         let mut inhale_to = 0.0f32;
         if lip.speaking {
             if let Some(t_ms) = lip.t_ms {
-                if let Some(sp) = lip
+                if let Some((p_start, p_end, has_after)) = Self::pause_window_at(lip.spans, t_ms) {
+                    let gap = p_end.saturating_sub(p_start);
+                    let rem = p_end.saturating_sub(t_ms);
+                    if gap >= 240 && rem <= 320 && has_after {
+                        inhale_to = (1.0 - rem as f32 / 320.0).clamp(0.0, 1.0);
+                    }
+                    if gap >= 220 && self.pause_seen_ms != Some(p_start) {
+                        self.pause_seen_ms = Some(p_start);
+                        if lip.mood != NukumiMood::Focus && self.rand() < 0.5 {
+                            self.gaze_to = if self.rand() < 0.55 {
+                                [-0.3, 1.45] // quick glance down at cue card
+                            } else {
+                                [-2.3, 0.12] // quick glance left towards stage / comedians
+                            };
+                            self.gaze_hold_until = t + 0.34;
+                        }
+                    }
+                } else if let Some(sp) = lip
                     .spans
                     .iter()
-                    .rfind(|s| s.start_ms <= t_ms && t_ms < s.end_ms)
+                    .rfind(|s| s.start_ms <= t_ms && t_ms < s.end_ms && s.shape != "-")
                 {
-                    if sp.shape == "-" {
-                        let gap = sp.end_ms.saturating_sub(sp.start_ms);
-                        let rem = sp.end_ms.saturating_sub(t_ms);
-                        if gap >= 240
-                            && rem <= 320
-                            && lip.spans.iter().any(|n| n.start_ms >= sp.end_ms && n.shape != "-")
-                        {
-                            inhale_to = (1.0 - rem as f32 / 320.0).clamp(0.0, 1.0);
-                        }
-                        if gap >= 220 && self.pause_seen_ms != Some(sp.start_ms) {
-                            self.pause_seen_ms = Some(sp.start_ms);
-                            if lip.mood != NukumiMood::Focus && self.rand() < 0.5 {
-                                self.gaze_to = if self.rand() < 0.55 {
-                                    [-0.3, 1.45] // quick glance down at cue card
-                                } else {
-                                    [-2.3, 0.12] // quick glance left towards stage / comedians
-                                };
-                                self.gaze_hold_until = t + 0.34;
-                            }
-                        }
-                    } else if self.last_mora_start != Some(sp.start_ms) {
+                    if self.last_mora_start != Some(sp.start_ms) {
+                        let prev_end = lip
+                            .spans
+                            .iter()
+                            .filter(|p| p.end_ms <= sp.start_ms)
+                            .max_by_key(|p| p.end_ms);
                         let after_pause = sp.start_ms <= 80
-                            || lip.spans.iter().any(|p| {
-                                p.shape == "-"
-                                    && p.end_ms <= sp.start_ms
-                                    && sp.start_ms.saturating_sub(p.end_ms) <= 40
-                                    && p.end_ms.saturating_sub(p.start_ms) >= 180
+                            || prev_end.is_none_or(|p| {
+                                if p.shape == "-" {
+                                    p.end_ms.saturating_sub(p.start_ms) >= 180
+                                        && sp.start_ms.saturating_sub(p.end_ms) <= 40
+                                } else {
+                                    sp.start_ms.saturating_sub(p.end_ms) >= 180
+                                }
                             });
                         if after_pause {
                             self.talk_nod = self.talk_nod.max(1.4);
@@ -3604,6 +3680,56 @@ mod tests {
             peak1 - dip2 >= 0.08,
             "repeated CV syllable dips cleanly at consonant onset (peak1={peak1}, dip2={dip2})"
         );
+    }
+
+    #[test]
+    fn inter_span_comma_gaps_close_promptly_inhale_pre_open_and_nod_on_resume() {
+        let mut rn = RustNukumi::new(assets().unwrap());
+        // No explicit "-" spans, matching `kuda::mouth_spans` output across a 360 ms comma pause.
+        let spans = vec![
+            MouthSpan { start_ms: 0, end_ms: 600, shape: "a", depth: 1.0 },
+            MouthSpan { start_ms: 960, end_ms: 1500, shape: "o", depth: 1.0 },
+        ];
+        // At t_ms = 620 (t = 665, 65 ms past "a" end) the target is already closed "-", not lingering on "a".
+        let lip_gap = LipInput {
+            speaking: true,
+            level: 0.4,
+            spans: &spans,
+            t_ms: Some(620),
+            ..Default::default()
+        };
+        let (w_gap, _) = rn.mouth_target(&lip_gap);
+        assert!(w_gap[0] > 0.95, "comma gap targets closed '-' promptly (w0={})", w_gap[0]);
+        assert_eq!(w_gap[key_index("a")], 0.0, "comma gap does not leave 'a' open");
+
+        let mut max_inhale = 0.0f32;
+        let mut pre_open_o = 0.0f32;
+        let mut nod_on_resume = 0.0f32;
+        for f in 0..35u32 {
+            let t_ms = f * 33;
+            let lip = LipInput {
+                speaking: true,
+                level: 0.5,
+                spans: &spans,
+                t_ms: Some(t_ms),
+                ..Default::default()
+            };
+            let _ = rn.step(f as u64, &lip, BOX_X, BOX_Y);
+            if (700..=890).contains(&t_ms) {
+                max_inhale = max_inhale.max(rn.inhale);
+            }
+            if t_ms == 891 {
+                // t = 891 + 45 = 936 ms, 24 ms before "o" at 960 ms -> pre-open blends "o".
+                let (w_pre, _) = rn.mouth_target(&lip);
+                pre_open_o = w_pre[key_index("o")];
+            }
+            if (960..1030).contains(&t_ms) {
+                nod_on_resume = nod_on_resume.max(rn.talk_nod);
+            }
+        }
+        assert!(max_inhale > 0.2, "inhale rises in inter-span comma gap ({max_inhale})");
+        assert!(pre_open_o > 0.15, "mouth pre-opens into 'o' before phrase resumes ({pre_open_o})");
+        assert!(nod_on_resume > 0.9, "talk_nod fires when resuming after comma gap ({nod_on_resume})");
     }
 
     #[test]
