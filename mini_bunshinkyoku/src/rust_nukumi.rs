@@ -2636,7 +2636,22 @@ impl RustNukumi {
                         let until = next
                             .map(|n| n.start_ms.saturating_sub(t))
                             .unwrap_or(u32::MAX);
-                        let mix = if until < 60 {
+                        let is_bilabial = s.shape == "n";
+                        let is_shallow_cv = s.depth <= 0.60
+                            && next.is_some_and(|n| n.shape == s.shape && n.depth > s.depth + 0.2);
+                        let mix = if is_bilabial {
+                            if until < 18 {
+                                (1.0 - until as f32 / 18.0) * 0.35
+                            } else {
+                                0.0
+                            }
+                        } else if is_shallow_cv {
+                            if until < 20 {
+                                (1.0 - until as f32 / 20.0) * 0.45
+                            } else {
+                                0.0
+                            }
+                        } else if until < 60 {
                             (1.0 - until as f32 / 60.0) * 0.6
                         } else {
                             0.0
@@ -2647,8 +2662,13 @@ impl RustNukumi {
                         } else {
                             1.0
                         };
+                        let s_depth = if is_shallow_cv {
+                            s.depth * 0.55
+                        } else {
+                            s.depth
+                        };
                         w[key_index(s.shape)] += 1.0 - mix;
-                        let mut depth = s.depth * (1.0 - mix);
+                        let mut depth = s_depth * (1.0 - mix);
                         if let Some(n) = next {
                             w[key_index(n.shape)] += mix;
                             depth += n.depth * mix;
@@ -2681,15 +2701,25 @@ impl RustNukumi {
             self.avg_level += (self.level - self.avg_level) * 0.04;
         }
         let (target, depth) = self.mouth_target(lip);
-        // Open fast (30 ms), close slower (65 ms), as in Canvasぬくみ.
+        // Open fast (30 ms), close bilabials (m/b/p/n/q) fast (20 ms), close rest slower (65 ms).
+        let n_idx = key_index("n");
+        let closing_bilabial = target[n_idx] > self.mouth_w[n_idx] + 0.05;
         let opening = target[0] < self.mouth_w[0];
         // 余韻: right after a line her lips close unhurriedly instead of snapping shut.
         let close_tau = if (self.linger > 0.0 || self.was_speaking) && !lip.speaking { 0.17 } else { 0.065 };
-        let k = 1.0 - (-DT / if opening { 0.030 } else { close_tau }).exp();
+        let tau = if closing_bilabial {
+            0.020
+        } else if opening {
+            0.030
+        } else {
+            close_tau
+        };
+        let k = 1.0 - (-DT / tau).exp();
         for (w, t) in self.mouth_w.iter_mut().zip(target) {
             *w += (t - *w) * k;
         }
-        self.open += (depth - self.open) * (1.0 - (-DT / 0.045f32).exp());
+        let open_tau = if lip.speaking { 0.024 } else { 0.045 };
+        self.open += (depth - self.open) * (1.0 - (-DT / open_tau).exp());
 
         let t = frame_idx as f32 * DT;
         if self.last_t < 0.0 || t < self.last_t || t > self.last_t + 5.0 {
@@ -3507,6 +3537,73 @@ mod tests {
             .max_by(|&i, &j| rn.mouth_w[i].total_cmp(&rn.mouth_w[j]))
             .unwrap();
         assert_eq!(MOUTH_KEYS[top], "u");
+    }
+
+    #[test]
+    fn bilabials_close_lips_and_repeated_cv_syllables_articulate_without_pumping_long_vowels() {
+        let mut rn = RustNukumi::new(assets().unwrap());
+        let n_idx = key_index("n");
+        let bilabial = vec![
+            MouthSpan { start_ms: 0, end_ms: 150, shape: "a", depth: 1.0 },
+            MouthSpan { start_ms: 150, end_ms: 205, shape: "n", depth: 1.0 },
+            MouthSpan { start_ms: 205, end_ms: 350, shape: "a", depth: 1.0 },
+            MouthSpan { start_ms: 350, end_ms: 405, shape: "n", depth: 1.0 },
+            MouthSpan { start_ms: 405, end_ms: 560, shape: "a", depth: 1.0 },
+        ];
+        let mut max_n1 = 0.0f32;
+        let mut max_n2 = 0.0f32;
+        for f in 0..17u32 {
+            let t_ms = f * 33;
+            let lip = LipInput {
+                speaking: true,
+                level: 0.6,
+                spans: &bilabial,
+                t_ms: Some(t_ms),
+                ..Default::default()
+            };
+            let _ = rn.step(f as u64, &lip, BOX_X, BOX_Y);
+            let t_lead = t_ms + LIP_AHEAD_MS;
+            if (150..205).contains(&t_lead) {
+                max_n1 = max_n1.max(rn.mouth_w[n_idx]);
+            }
+            if (350..405).contains(&t_lead) {
+                max_n2 = max_n2.max(rn.mouth_w[n_idx]);
+            }
+        }
+        assert!(max_n1 > 0.72, "first m/b/p closure reaches tight lip press ({max_n1})");
+        assert!(max_n2 > 0.72, "second m/b/p closure reaches tight lip press ({max_n2})");
+
+        let mut rn2 = RustNukumi::new(assets().unwrap());
+        let koko = vec![
+            MouthSpan { start_ms: 0, end_ms: 45, shape: "o", depth: 0.55 },
+            MouthSpan { start_ms: 45, end_ms: 155, shape: "o", depth: 1.0 },
+            MouthSpan { start_ms: 155, end_ms: 200, shape: "o", depth: 0.55 },
+            MouthSpan { start_ms: 200, end_ms: 310, shape: "o", depth: 1.0 },
+        ];
+        let mut peak1 = 0.0f32;
+        let mut dip2 = f32::INFINITY;
+        for f in 0..10u32 {
+            let t_ms = f * 33;
+            let lip = LipInput {
+                speaking: true,
+                level: 0.6,
+                spans: &koko,
+                t_ms: Some(t_ms),
+                ..Default::default()
+            };
+            let _ = rn2.step(f as u64, &lip, BOX_X, BOX_Y);
+            let t_lead = t_ms + LIP_AHEAD_MS;
+            if (45..155).contains(&t_lead) {
+                peak1 = peak1.max(rn2.open);
+            }
+            if (155..200).contains(&t_lead) {
+                dip2 = dip2.min(rn2.open);
+            }
+        }
+        assert!(
+            peak1 - dip2 >= 0.08,
+            "repeated CV syllable dips cleanly at consonant onset (peak1={peak1}, dip2={dip2})"
+        );
     }
 
     #[test]
