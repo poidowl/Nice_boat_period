@@ -24,7 +24,7 @@ fn is_quiet_obstruent(sym: str) -> bool {
     f.eq("stop") || f.eq("fric") || sym.eq("cl")
 }
 
-fn decode_utf8_at(bytes: [u8], pos: u64) -> (u32, u64) {
+pub fn decode_utf8_at(bytes: [u8], pos: u64) -> (u32, u64) {
     let b0 = bytes[pos].to_u32()
     if b0 < 0x80u32 {
         (b0, 1u64)
@@ -355,8 +355,8 @@ fn check_variant_enabled(g: bloody_bunshinkyoku.gvox.GvoxGenome, key: str) -> bo
 }
 
 /// Apply Tokyo consecutive-devoicing guard and polite phrase-final guard.
-/// Formally verified in `bloody_bunshinkyoku.formal_verify.blood`.
-fn apply_tokyo_devoicing_guard(g: bloody_bunshinkyoku.gvox.GvoxGenome, mut segs: [Seg]) {
+/// Formally verified directly on production code in `bloody_bunshinkyoku.formal_verify.blood`.
+pub fn apply_tokyo_devoicing_guard(g: bloody_bunshinkyoku.gvox.GvoxGenome, mut segs: [Seg]) {
     let n = segs.len()
     let prev_dev = false
     for i in 0..n {
@@ -381,6 +381,18 @@ fn apply_tokyo_devoicing_guard(g: bloody_bunshinkyoku.gvox.GvoxGenome, mut segs:
     }
 }
 
+pub fn mouth_shape_code_for_phone(sym: str) -> u8 {
+    if sym.eq("a") { return 1u8 }
+    if sym.eq("o") { return 2u8 }
+    if sym.eq("e") { return 3u8 }
+    if sym.eq("i") || sym.eq("u") { return 4u8 }
+    if sym.eq("f") || sym.eq("w") || sym.eq("s") || sym.eq("sh") || sym.eq("t") || sym.eq("r") || sym.eq("ry") {
+        return 5u8
+    }
+    if sym.eq("n") || sym.eq("m") || sym.eq("N") { return 6u8 }
+    0u8
+}
+
 @derive(Copy)
 pub struct SpeakerVoice {
     pub offset_st: f64,
@@ -390,8 +402,11 @@ pub struct SpeakerVoice {
 
 /// Default broadcast speaker voice table over the 2,933 B `orphan` QR genome.
 pub fn resolve_speaker_voice(speaker: str) -> SpeakerVoice {
-    if speaker.eq("ロボ") || speaker.eq("ロボアンカ") {
+    if speaker.eq("ロボ") || speaker.eq("ロボアンカ") || speaker.eq("PC") {
         return SpeakerVoice { offset_st: -7.5, speed_scale: 0.96, slot: 1u8 }
+    }
+    if speaker.contains("司会") || speaker.eq("着替えぬくみ") {
+        return SpeakerVoice { offset_st: -0.8, speed_scale: 1.02, slot: 3u8 }
     }
     if speaker.eq("実況") {
         return SpeakerVoice { offset_st: 2.2, speed_scale: 1.06, slot: 2u8 }
@@ -402,16 +417,19 @@ pub fn resolve_speaker_voice(speaker: str) -> SpeakerVoice {
     SpeakerVoice { offset_st: 0.6, speed_scale: 1.00, slot: 0u8 }
 }
 
-/// Plan 10 ms vocal frames directly from a `GvoxGenome` + Japanese text + pitch offset + speed scale.
-pub fn synthesize_frames_persona(
+/// Plan 10 ms vocal frames + kai-style `MouthSpan` vowel timetable from a `GvoxGenome`.
+pub fn synthesize_frames_and_mouth(
     g: bloody_bunshinkyoku.gvox.GvoxGenome,
     text: str,
     pitch_offset_st: f64,
     speed_scale: f64,
-) -> Vec<bloody_bunshinkyoku.sparkless.VocalFrame> {
+    breath_scale: f64,
+) -> (Vec<bloody_bunshinkyoku.sparkless.VocalFrame>, Vec<bloody_bunshinkyoku.audio.MouthSpan>) {
     let sp = bloody_bunshinkyoku.math_dsp.clamp_f64(speed_scale, 0.65, 1.45)
+    let br = bloody_bunshinkyoku.math_dsp.clamp_f64(breath_scale, 0.60, 1.85)
     let phrases = parse_phrases(text)
     let frames: Vec<bloody_bunshinkyoku.sparkless.VocalFrame> = Vec.with_capacity(320u64)
+    let mouth_spans: Vec<bloody_bunshinkyoku.audio.MouthSpan> = Vec.with_capacity(48u64)
 
     // Leading silence (8 hops = 80 ms)
     for _j in 0..8u64 {
@@ -541,6 +559,9 @@ pub fn synthesize_frames_persona(
             let stop_to = if has_stop { g.stops[st_idx.to_u64()].to_frames } else { 0u64 }
             let infl_idx = bloody_bunshinkyoku.gvox.find_inflection(g, phone_family(prev_sym))
 
+            let seg_start_frame = frames.len()
+            let raw_seg_sym = segs[i].sym
+            let sh_code = mouth_shape_code_for_phone(raw_seg_sym)
             for hi in 0..n_hops {
                 let x = (hi.to_f64() + 0.5) / n_hops.to_f64()
                 let t_sl = bloody_bunshinkyoku.math_dsp.clamp_f64((x - 0.05) / 0.90, 0.0, 1.0) * 6.0
@@ -554,7 +575,8 @@ pub fn synthesize_frames_persona(
                     env.push(slices.envs[si][d] + sf * (slices.envs[si + 1u64][d] - slices.envs[si][d]))
                 }
                 for b in 0..5u64 {
-                    ap.push(slices.aps[si][b] + sf * (slices.aps[si + 1u64][b] - slices.aps[si][b]))
+                    let raw_ap = slices.aps[si][b] + sf * (slices.aps[si + 1u64][b] - slices.aps[si][b])
+                    ap.push(bloody_bunshinkyoku.math_dsp.clamp_f64(raw_ap * br, 0.0, 1.0))
                 }
                 lvl = slices.lvls[si] + sf * (slices.lvls[si + 1u64] - slices.lvls[si])
 
@@ -573,7 +595,8 @@ pub fn synthesize_frames_persona(
                             env[d] = stop_slices.envs[ri][d] + rf * (stop_slices.envs[ri + 1u64][d] - stop_slices.envs[ri][d])
                         }
                         for b in 0..5u64 {
-                            ap[b] = stop_slices.aps[ri][b] + rf * (stop_slices.aps[ri + 1u64][b] - stop_slices.aps[ri][b])
+                            let raw_ap = stop_slices.aps[ri][b] + rf * (stop_slices.aps[ri + 1u64][b] - stop_slices.aps[ri][b])
+                            ap[b] = bloody_bunshinkyoku.math_dsp.clamp_f64(raw_ap * br, 0.0, 1.0)
                         }
                         lvl = stop_slices.lvls[ri] + rf * (stop_slices.lvls[ri + 1u64] - stop_slices.lvls[ri])
                     }
@@ -601,6 +624,18 @@ pub fn synthesize_frames_persona(
                 })
             }
 
+            if sh_code > 0u8 {
+                let s_ms = (seg_start_frame * 10u64).to_u32()
+                let e_ms = (frames.len() * 10u64).to_u32()
+                let depth = if segs[i].acc { 1.08 } else { 0.94 }
+                mouth_spans.push(bloody_bunshinkyoku.audio.MouthSpan {
+                    start_ms: s_ms,
+                    end_ms: e_ms,
+                    shape_code: sh_code,
+                    depth: depth,
+                })
+            }
+
             has_prev_tail = true
             for d in 0..bloody_bunshinkyoku.gvox.N_ENV {
                 prev_tail_env[d] = slices.envs[6][d]
@@ -620,6 +655,16 @@ pub fn synthesize_frames_persona(
     for _j in 0..12u64 {
         frames.push(bloody_bunshinkyoku.sparkless.rest_frame())
     }
+    (frames, mouth_spans)
+}
+
+pub fn synthesize_frames_persona(
+    g: bloody_bunshinkyoku.gvox.GvoxGenome,
+    text: str,
+    pitch_offset_st: f64,
+    speed_scale: f64,
+) -> Vec<bloody_bunshinkyoku.sparkless.VocalFrame> {
+    let (frames, _spans) = synthesize_frames_and_mouth(g, text, pitch_offset_st, speed_scale, 1.0)
     frames
 }
 

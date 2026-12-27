@@ -1,11 +1,12 @@
-/// Bloody Bunshinkyoku native CLI (`bloody_bunshinkyoku`).
+/// Bloody Minimal Bunshinkyoku v2 native CLI (`bloody_bunshinkyoku`).
 ///
 /// Modes:
-///   --verify [--mermaid]                       Exhaustive 4-model formal verifier + mutation gates
+///   --verify [--mermaid]                       5-model production-connected formal verifier + mutation gates
 ///   --doctor-obs [--obs-config-dir <dir>]      Redacted OBS endpoint check (zero key bytes printed)
-///   --check-line "<speaker>：<text>" [--comment]  Linear safety fuse + 48 kHz TTS + 1 kHz beep check
+///   --check-line "<speaker>：<text>" [--comment]  Linear safety fuse + 4-mouth role + 48 kHz TTS + 1 kHz beep check
 ///   --station-render                           Station ABI 1: stdin FS01 -> stdout Float32LE mono
-///   --dry-run-frames <N>                       Zero-ffmpeg full-stack benchmark (TTS + beep + 1280x720 RGB24)
+///   --mouth-rms                                `blood_mouth` ABI: stdin s16le PCM -> stdout normalized mouth [0..1]
+///   --dry-run-frames <N>                       Zero-ffmpeg full-stack benchmark (`manzai_spool` + House Band + 4-char RGB24)
 ///   [--out <mp4>] [--duration-sec <N>] [--offline-fast] [--work <dir>] [--shelf <dir>] [--sw-encode]
 ///   [--from-obs | --rtmp-url <url>] [--obs-config-dir <dir>] [--plain-rtmp] [--auto-recover-sec <N>]
 namespace bloody_bunshinkyoku;
@@ -125,13 +126,24 @@ fn cmd_check_line(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let .Some(genome) = g_opt else { return 1u8 }
 
     let skit = bloody_bunshinkyoku.shelf.parse_skit_txt("check", raw)
-    let spk = if skit.lines.len() > 0u64 { skit.lines[0].speaker.clone() } else { "ぬくみ" }
+    let spk = if skit.lines.len() > 0u64 { skit.lines[0].speaker.clone() } else { "Mac" }
     let body = if skit.lines.len() > 0u64 { skit.lines[0].raw_utterance.clone() } else { raw }
+
+    if !is_comment && bloody_bunshinkyoku.house_band.is_house_band(spk) && !fuse_only {
+        let bclip = bloody_bunshinkyoku.air.synthesize_house_band_clip(1u64, 0u64, 0u64, genome, "", body)
+        if !print_line("{\"ok\":true,\"state\":\"LIVE\",\"role\":\"guest\",\"houseBand\":true,\"speaker\":\"${bclip.speaker}\",\"subtitle\":\"${bclip.redacted_subtitle}\",\"sampleRate\":48000,\"samples\":${bclip.pcm.len()},\"mouthSpans\":${bclip.mouth_spans.len()}}") {
+            return 1u8
+        }
+        return 0u8
+    }
+
     let src = if is_comment {
         bloody_bunshinkyoku.fuse.InputSource.ViewerComment
     } else {
         bloody_bunshinkyoku.fuse.InputSource.Skit
     }
+    let cast = bloody_bunshinkyoku.roles.new_cast_registry()
+    let role_str = bloody_bunshinkyoku.roles.role_as_str(bloody_bunshinkyoku.roles.role_of(cast, spk))
     let dec = bloody_bunshinkyoku.fuse.inspect_event(1u64, src, spk, body)
     match move dec {
         .Cleared { ticket } => {
@@ -143,22 +155,26 @@ fn cmd_check_line(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
                 let tkana = bloody_bunshinkyoku.fuse.ticket_kana(ticket)
                 let tbc = bloody_bunshinkyoku.fuse.ticket_beep_span_count(ticket)
                 bloody_bunshinkyoku.fuse.discard_ticket(move ticket)
-                if !print_line("{\"ok\":true,\"fuseOnly\":true,\"airId\":${tid},\"state\":\"${st_str}\",\"speaker\":\"${tspk}\",\"subtitle\":\"${tsub}\",\"kana\":\"${tkana}\",\"beepSpanCount\":${tbc}}") {
+                if !print_line("{\"ok\":true,\"fuseOnly\":true,\"airId\":${tid},\"state\":\"${st_str}\",\"role\":\"${role_str}\",\"speaker\":\"${tspk}\",\"subtitle\":\"${tsub}\",\"kana\":\"${tkana}\",\"beepSpanCount\":${tbc}}") {
                     return 1u8
                 }
                 return 0u8
             }
             let clip = bloody_bunshinkyoku.air.synthesize_clip_from_ticket(move ticket, genome, 0.0, 1.0)
             let st_str = bloody_bunshinkyoku.fuse.air_state_str(clip.state)
-            let b = std.bytes.Bytes.with_capacity(512u64)
+            let b = std.bytes.Bytes.with_capacity(640u64)
             b.push_str("{\"ok\":true,\"state\":\"")
             b.push_str(st_str)
+            b.push_str("\",\"role\":\"")
+            b.push_str(role_str)
             b.push_str("\",\"speaker\":\"")
             b.push_str(clip.speaker)
             b.push_str("\",\"subtitle\":\"")
             b.push_str(clip.redacted_subtitle)
             b.push_str("\",\"sampleRate\":48000,\"samples\":")
             b.push_u64(clip.pcm.len())
+            b.push_str(",\"mouthSpans\":")
+            b.push_u64(clip.mouth_spans.len())
             b.push_str(",\"beepSpansMs\":[")
             for i in 0..clip.beep_spans_ms.len() {
                 let (s_ms, e_ms) = clip.beep_spans_ms[i]
@@ -175,11 +191,11 @@ fn cmd_check_line(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
             0u8
         }
         .SilentDrop { reason } => {
-            if !print_line("{\"ok\":true,\"state\":\"SILENT_DROP\",\"reason\":\"${reason}\"}") { return 1u8 }
+            if !print_line("{\"ok\":true,\"state\":\"SILENT_DROP\",\"role\":\"${role_str}\",\"reason\":\"${reason}\"}") { return 1u8 }
             0u8
         }
         .TriggerNiceBoat { reason } => {
-            if !print_line("{\"ok\":true,\"state\":\"NICE_BOAT\",\"reason\":\"${reason}\"}") { return 1u8 }
+            if !print_line("{\"ok\":true,\"state\":\"NICE_BOAT\",\"role\":\"${role_str}\",\"reason\":\"${reason}\"}") { return 1u8 }
             0u8
         }
     }
@@ -219,10 +235,27 @@ fn cmd_station_render() -> u8 needs { std.sys.Stdio } {
     0u8
 }
 
+fn cmd_mouth_rms() -> u8 needs { std.sys.Stdio } {
+    let input = std.bytes.Bytes.with_capacity(4096u64)
+    loop {
+        let n = std.sys.Stdio.read_in(mut input) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("stdin read failed")
+                return 1u8
+            }
+        }
+        if n == 0u64 { break }
+    }
+    let open = bloody_bunshinkyoku.audio.mouth_open_from_s16le_bytes(input.view_of())
+    let milli = (open * 1000.0).floor().to_u64()
+    if !print_line("{\"ok\":true,\"mouthOpenMilli\":${milli}}") { return 1u8 }
+    0u8
+}
+
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
     let args = std.os.args()
     if has_flag(args.view_of(), "--help") || has_flag(args.view_of(), "-h") {
-        let _ = print_line("bloody_bunshinkyoku (Blood 0.0.23) — --verify | --doctor-obs | --check-line | --station-render | --dry-run-frames N | --from-obs | --out file.mp4")
+        let _ = print_line("bloody_bunshinkyoku v2 (Blood 0.0.23, minimal-compatible) — --verify | --doctor-obs | --check-line | --station-render | --mouth-rms | --dry-run-frames N | --from-obs | --out file.mp4")
         return 0u8
     }
     if has_flag(args.view_of(), "--verify") {
@@ -237,6 +270,9 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Proces
     if has_flag(args.view_of(), "--station-render") {
         return cmd_station_render()
     }
+    if has_flag(args.view_of(), "--mouth-rms") {
+        return cmd_mouth_rms()
+    }
 
     let work_dir = find_flag(args.view_of(), "--work", "bloody_bunshinkyoku/work")
     let shelf_dir = find_flag(args.view_of(), "--shelf", "${work_dir}/shelf")
@@ -249,7 +285,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Proces
         let rep = bloody_bunshinkyoku.air.run_dry_broadcast(work_dir, shelf_dir, genome, n_frames)
         let motion_milli = (rep.last_motion_pct * 1000.0).floor().to_u64()
         let st_hit = if rep.stop_triggered { "true" } else { "false" }
-        let _ = print_line("{\"ok\":true,\"frames\":${rep.frames_rendered},\"wallMs\":${rep.wall_ms},\"audioSamples\":${rep.audio_samples},\"sampleRate\":48000,\"liveClips\":${rep.live_clips},\"beepClips\":${rep.beep_clips},\"niceBoatTriggers\":${rep.nice_boat_triggers},\"droppedComments\":${rep.dropped_comments},\"motionPctMilli\":${motion_milli},\"stopTriggered\":${st_hit}}")
+        let _ = print_line("{\"ok\":true,\"frames\":${rep.frames_rendered},\"wallMs\":${rep.wall_ms},\"audioSamples\":${rep.audio_samples},\"sampleRate\":48000,\"liveClips\":${rep.live_clips},\"beepClips\":${rep.beep_clips},\"manzaiClips\":${rep.manzai_clips},\"bandClips\":${rep.band_clips},\"niceBoatTriggers\":${rep.nice_boat_triggers},\"droppedComments\":${rep.dropped_comments},\"motionPctMilli\":${motion_milli},\"stopTriggered\":${st_hit}}")
         return 0u8
     }
 

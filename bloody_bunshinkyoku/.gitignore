@@ -1,0 +1,12 @@
+out/
+*.mp4
+*.wav
+*.pcm
+*.f32
+work/STOP
+work/now.txt
+work/voices.json
+work/manzai_speed
+work/*.off
+work/manzai_spool/
+work/manzai_ack.jsonl

@@ -1,5 +1,7 @@
-/// Zero-allocation 1280x720 @ 30fps procedural RGB24 broadcast studio & NICE_BOAT standby renderer.
-/// Uses preallocated motion-telemetry grid and an embedded 5x7 ASCII bitmap font (`max_heap_allocs: 0`).
+/// Zero-allocation 1280x720 @ 30fps procedural RGB24 `minimal` 4-character broadcast studio
+/// (Centre `Maru3` ぬくみ / `Mac`, Left-Centre `Robo` / `PC`, Right-Column outfit-changing `MC` Rust ぬくみ,
+/// Slide-in `Guest` / `バンマス` House Band leader, Top-Centre fuse-gated English `en` flash card,
+/// C.B. corner brain telemetry, and `NICE_BOAT` standby renderer; `max_heap_allocs: 0`).
 namespace bloody_bunshinkyoku.stage;
 
 pub const WIDTH: u64 = 1280u64
@@ -16,12 +18,23 @@ pub enum StageTheme {
     Breeze,
 }
 
-@derive(Copy)
 pub struct StageCue {
     pub state: bloody_bunshinkyoku.fuse.AirState,
     pub theme: StageTheme,
-    pub speaker_slot: u8, // 0=nukumi, 1=robo, 2=guest
+    pub role: bloody_bunshinkyoku.roles.Role,
+    pub speaker_slot: u8, // 0=maru3, 1=robo, 2=guest, 3=mc
     pub mouth_open: f64,
+    pub mouth_maru3: f64,
+    pub mouth_robo: f64,
+    pub mouth_mc: f64,
+    pub mouth_guest: f64,
+    pub round_outfit: u32,
+    pub is_band: bool,
+    pub has_en_flash: bool,
+    pub en_glyph_count: u32,
+    pub en_has_beep: bool,
+    pub leak_kind: u8, // 0=none, 1=zh panda, 2=ko tiger
+    pub tok_s_tenths: u32,
     pub has_beep_mask: bool,
     pub subtitle_glyph_count: u32,
     pub beep_box_pos: u32,
@@ -32,8 +45,20 @@ pub fn default_cue() -> StageCue {
     StageCue {
         state: bloody_bunshinkyoku.fuse.AirState.Live,
         theme: StageTheme.Kotatsu,
+        role: bloody_bunshinkyoku.roles.Role.Maru3,
         speaker_slot: 0u8,
         mouth_open: 0.0,
+        mouth_maru3: 0.0,
+        mouth_robo: 0.0,
+        mouth_mc: 0.0,
+        mouth_guest: 0.0,
+        round_outfit: 0u32,
+        is_band: false,
+        has_en_flash: false,
+        en_glyph_count: 0u32,
+        en_has_beep: false,
+        leak_kind: 0u8,
+        tok_s_tenths: 0u32,
         has_beep_mask: false,
         subtitle_glyph_count: 14u32,
         beep_box_pos: 0u32,
@@ -44,7 +69,12 @@ pub fn default_cue() -> StageCue {
 pub struct StageWorld {
     pub nukumi_scale: f64,
     pub robo_scale: f64,
+    pub mc_scale: f64,
     pub guest_slide: f64,
+    pub jaw_maru3: f64,
+    pub jaw_robo: f64,
+    pub jaw_mc: f64,
+    pub jaw_guest: f64,
     pub prev_luma: Vec<u8>,
     pub has_prev: bool,
     pub last_motion_pct: f64,
@@ -54,7 +84,12 @@ pub fn new_stage_world() -> StageWorld {
     StageWorld {
         nukumi_scale: 1.0,
         robo_scale: 0.92,
+        mc_scale: 0.94,
         guest_slide: 0.0,
+        jaw_maru3: 0.0,
+        jaw_robo: 0.0,
+        jaw_mc: 0.0,
+        jaw_guest: 0.0,
         prev_luma: Vec.filled(GRID_W * GRID_H, 0u8),
         has_prev: false,
         last_motion_pct: 0.0,
@@ -130,12 +165,14 @@ fn glyph_bits(ch: u8) -> u64 {
     if ch == 71u8 { return 0x1E842718DEu64 } // G
     if ch == 72u8 { return 0x228C7F18E2u64 } // H
     if ch == 73u8 { return 0x1C2108421Cu64 } // I
+    if ch == 74u8 { return 0x0E1084291Cu64 } // J
     if ch == 75u8 { return 0x2295314922u64 } // K
     if ch == 76u8 { return 0x208421087Eu64 } // L
     if ch == 77u8 { return 0x22D56B18E2u64 } // M
     if ch == 78u8 { return 0x22CC6B98E2u64 } // N
     if ch == 79u8 { return 0x1C8C6318DCu64 } // O
     if ch == 80u8 { return 0x3E8C7E0840u64 } // P
+    if ch == 81u8 { return 0x1C8C63595Eu64 } // Q
     if ch == 82u8 { return 0x3E8C7E2922u64 } // R
     if ch == 83u8 { return 0x1E841C087Cu64 } // S
     if ch == 84u8 { return 0x3E21084210u64 } // T
@@ -150,10 +187,31 @@ fn glyph_bits(ch: u8) -> u64 {
     if ch == 50u8 { return 0x1C8844213Eu64 } // 2
     if ch == 51u8 { return 0x1C883808DCu64 } // 3
     if ch == 52u8 { return 0x04314BFE21u64 } // 4
+    if ch == 53u8 { return 0x3E843C08DCu64 } // 5
+    if ch == 54u8 { return 0x1C843E18DCu64 } // 6
+    if ch == 55u8 { return 0x3E08442108u64 } // 7
     if ch == 56u8 { return 0x1C8C5D18DCu64 } // 8
+    if ch == 57u8 { return 0x1C8C5F08DCu64 } // 9
     if ch == 45u8 { return 0x00003E0000u64 } // -
+    if ch == 46u8 { return 0x0000000080u64 } // .
+    if ch == 47u8 { return 0x0210842100u64 } // /
     if ch == 58u8 { return 0x0020002000u64 } // :
     0u64
+}
+
+@budget(max_heap_allocs: 0)
+fn draw_glyph(mut frame: [u8], ch: u8, cx: i64, y0: i64, scale: i64, r: u8, g: u8, b: u8) {
+    let bits = glyph_bits(ch)
+    if bits == 0u64 { return }
+    for row in 0..7u64 {
+        let shift = (6u64 - row) * 5u64
+        let row_bits = (bits >> shift) & 31u64
+        for col in 0..5u64 {
+            if ((row_bits >> (4u64 - col)) & 1u64) != 0u64 {
+                fill_rect(mut frame, cx + col.to_i64() * scale, y0 + row.to_i64() * scale, scale, scale, r, g, b)
+            }
+        }
+    }
 }
 
 @budget(max_heap_allocs: 0)
@@ -162,22 +220,56 @@ fn draw_ascii(mut frame: [u8], text: str, x0: i64, y0: i64, scale: i64, r: u8, g
     let cx = x0
     for i in 0..bytes.len() {
         let ch = bytes[i]
-        if ch == 32u8 {
-            cx += 6i64 * scale
-            continue
-        }
-        let bits = glyph_bits(ch)
-        for row in 0..7u64 {
-            let shift = (6u64 - row) * 5u64
-            let row_bits = (bits >> shift) & 31u64
-            for col in 0..5u64 {
-                if ((row_bits >> (4u64 - col)) & 1u64) != 0u64 {
-                    fill_rect(mut frame, cx + col.to_i64() * scale, y0 + row.to_i64() * scale, scale, scale, r, g, b)
-                }
-            }
+        if ch != 32u8 {
+            draw_glyph(mut frame, ch, cx, y0, scale, r, g, b)
         }
         cx += 6i64 * scale
     }
+}
+
+@budget(max_heap_allocs: 0)
+fn draw_u32_tenths(mut frame: [u8], tenths: u32, x0: i64, y0: i64, scale: i64, r: u8, g: u8, b: u8) {
+    let whole = tenths / 10u32
+    let frac = tenths % 10u32
+    let d2 = (whole / 100u32) % 10u32
+    let d1 = (whole / 10u32) % 10u32
+    let d0 = whole % 10u32
+    let cx = x0
+    if whole >= 100u32 {
+        draw_glyph(mut frame, (48u32 + d2).to_u8(), cx, y0, scale, r, g, b)
+        cx += 6i64 * scale
+    }
+    if whole >= 10u32 {
+        draw_glyph(mut frame, (48u32 + d1).to_u8(), cx, y0, scale, r, g, b)
+        cx += 6i64 * scale
+    }
+    draw_glyph(mut frame, (48u32 + d0).to_u8(), cx, y0, scale, r, g, b)
+    cx += 6i64 * scale
+    draw_glyph(mut frame, 46u8, cx, y0, scale, r, g, b)
+    cx += 4i64 * scale
+    draw_glyph(mut frame, (48u32 + frac).to_u8(), cx, y0, scale, r, g, b)
+}
+
+@budget(max_heap_allocs: 0)
+fn draw_kai_mouth(mut frame: [u8], cx: i64, cy: i64, width: i64, open: f64) {
+    let h = 4i64 + (open * 28.0).floor().to_i64()
+    // Dark-red mouth cavity (`puppets.js` / `avatar.rs` kai mouth style)
+    fill_rect(mut frame, cx - width / 2i64, cy, width, h, 118u8, 26u8, 42u8)
+    if h >= 10i64 {
+        // Warm pink tongue peeking inside lower half
+        let th = h / 2i64
+        fill_rect(mut frame, cx - width / 3i64, cy + h - th, (width * 2i64) / 3i64, th, 236u8, 112u8, 128u8)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+fn outfit_rgb(round_outfit: u32) -> (u8, u8, u8) {
+    let idx = round_outfit % 5u32
+    if idx == 0u32 { return (224u8, 112u8, 72u8) }  // Rust terracotta
+    if idx == 1u32 { return (76u8, 168u8, 214u8) }  // Sky cardigan
+    if idx == 2u32 { return (148u8, 108u8, 218u8) } // Night lavender
+    if idx == 3u32 { return (84u8, 188u8, 132u8) }  // Matcha jacket
+    (232u8, 174u8, 64u8)                            // Showbiz gold
 }
 
 @budget(max_heap_allocs: 0)
@@ -208,7 +300,6 @@ fn draw_background(mut frame: [u8], theme: StageTheme, frame_idx: u64) {
         let rr = (top_r + ((bot_r - top_r) * t) / HEIGHT.to_i64()).to_u8()
         let gg = (top_g + ((bot_g - top_g) * t) / HEIGHT.to_i64()).to_u8()
         let bb = (top_b + ((bot_b - top_b) * t) / HEIGHT.to_i64()).to_u8()
-        // Subtle animated horizontal scan band
         if (y + frame_idx) % 24u64 == 0u64 {
             rr = if rr < 245u8 { rr + 8u8 } else { 255u8 }
             gg = if gg < 245u8 { gg + 8u8 } else { 255u8 }
@@ -230,7 +321,6 @@ fn draw_background(mut frame: [u8], theme: StageTheme, frame_idx: u64) {
 @budget(max_heap_allocs: 0)
 fn render_nice_boat(mut frame: [u8], frame_idx: u64) {
     let phase = frame_idx.to_f64() * 0.045
-    // Calm sky + horizon + ocean
     let y: u64 = 0u64
     while y < HEIGHT {
         let row = y * WIDTH * 3u64
@@ -260,15 +350,13 @@ fn render_nice_boat(mut frame: [u8], frame_idx: u64) {
         }
         y += 1u64
     }
-    // Warm sun + gentle cruising boat silhouette
     fill_circle(mut frame, 940i64, 210i64, 52i64, 255u8, 224u8, 168u8)
     let bx = ((frame_idx * 2u64) % 1400u64).to_i64() - 120i64
     let by = 368i64 + (std.f64.sin(phase) * 7.0).floor().to_i64()
     fill_rect(mut frame, bx, by, 140i64, 26i64, 240u8, 244u8, 248u8)
     fill_rect(mut frame, bx + 18i64, by - 22i64, 84i64, 22i64, 218u8, 228u8, 238u8)
     fill_rect(mut frame, bx + 52i64, by - 46i64, 18i64, 24i64, 200u8, 66u8, 66u8)
-    // Standby banner (zero dialogue subtitle)
-    fill_rect(mut frame, 260i64, 560i64, 760i64, 76i64, 12i64.to_u8(), 28i64.to_u8(), 44i64.to_u8())
+    fill_rect(mut frame, 260i64, 560i64, 760i64, 76i64, 12u8, 28u8, 44u8)
     draw_ascii(mut frame, "NICE BOAT - CALM STANDBY", 340i64, 586i64, 4i64, 230u8, 244u8, 255u8)
 }
 
@@ -300,7 +388,7 @@ fn update_motion_pct(frame: [u8], mut world: StageWorld) {
     world.has_prev = true
 }
 
-/// Strictly zero-allocation 1280x720 @ 30fps studio frame renderer.
+/// Strictly zero-allocation 1280x720 @ 30fps `minimal` 4-character studio renderer.
 @budget(max_heap_allocs: 0)
 pub fn render_studio_frame_into(
     mut frame: [u8],
@@ -318,80 +406,167 @@ pub fn render_studio_frame_into(
 
     draw_background(mut frame, cue.theme, frame_idx)
 
-    // Smooth spotlight scale springs
-    let tgt_n = if cue.speaker_slot == 0u8 { 1.12 } else { 0.88 }
-    let tgt_r = if cue.speaker_slot == 1u8 { 1.12 } else { 0.88 }
+    // Smooth spotlight scale & slide springs + 4-way independent jaw easing
+    let tgt_n = if (cue.role is .Maru3) || cue.speaker_slot == 0u8 { 1.10 } else { 0.90 }
+    let tgt_r = if (cue.role is .Robo) || cue.speaker_slot == 1u8 { 1.10 } else { 0.90 }
+    let tgt_m = if (cue.role is .Mc) || cue.speaker_slot == 3u8 { 1.08 } else { 0.92 }
+    let tgt_g = if (cue.role is .Guest) || cue.speaker_slot == 2u8 { 1.0 } else { 0.0 }
     world.nukumi_scale = world.nukumi_scale + (tgt_n - world.nukumi_scale) * 0.22
     world.robo_scale = world.robo_scale + (tgt_r - world.robo_scale) * 0.22
+    world.mc_scale = world.mc_scale + (tgt_m - world.mc_scale) * 0.22
+    world.guest_slide = world.guest_slide + (tgt_g - world.guest_slide) * 0.25
+
+    world.jaw_maru3 = bloody_bunshinkyoku.audio.ease_jaw(world.jaw_maru3, cue.mouth_maru3)
+    world.jaw_robo = bloody_bunshinkyoku.audio.ease_jaw(world.jaw_robo, cue.mouth_robo)
+    world.jaw_mc = bloody_bunshinkyoku.audio.ease_jaw(world.jaw_mc, cue.mouth_mc)
+    world.jaw_guest = bloody_bunshinkyoku.audio.ease_jaw(world.jaw_guest, cue.mouth_guest)
 
     let t = frame_idx.to_f64() * 0.08
     let bob_n = (std.f64.sin(t) * 5.0).floor().to_i64()
     let bob_r = (std.f64.sin(t + 1.8) * 4.0).floor().to_i64()
-    let mouth = bloody_bunshinkyoku.math_dsp.clamp_f64(cue.mouth_open, 0.0, 1.0)
+    let bob_m = (std.f64.sin(t + 3.1) * 4.0).floor().to_i64()
     let blink = (frame_idx % 120u64) > 114u64
 
-    // Kotatsu desk bar + warm stove ember indicator
-    fill_rect(mut frame, 140i64, 468i64, 1000i64, 84i64, 96i64.to_u8(), 56i64.to_u8(), 38i64.to_u8())
-    fill_rect(mut frame, 140i64, 468i64, 1000i64, 8i64, 168u8, 104u8, 66u8)
-    let pulse = (std.f64.sin(frame_idx.to_f64() * 0.2) * 35.0).floor().to_i64()
-    let er_i = 210i64 + pulse
-    let er = if er_i > 255i64 { 255u8 } else { er_i.to_u8() }
-    fill_circle(mut frame, 640i64, 434i64, 18i64, er, 86u8, 42u8)
+    // Center-stage Manzai Ninpachi stand mic + Kotatsu desk bar
+    fill_rect(mut frame, 120i64, 472i64, 820i64, 78i64, 96u8, 56u8, 38u8)
+    fill_rect(mut frame, 120i64, 472i64, 820i64, 8i64, 168u8, 104u8, 66u8)
+    fill_rect(mut frame, 526i64, 344i64, 8i64, 128i64, 186u8, 194u8, 204u8)
+    fill_circle(mut frame, 530i64, 336i64, 13i64, 224u8, 228u8, 236u8)
 
-    // Avatar 0: Nukumi (left, warm coral/cream)
-    let n_rad = (78.0 * world.nukumi_scale).floor().to_i64()
-    let nx = 380i64
-    let ny = 310i64 + bob_n
-    fill_circle(mut frame, nx, ny + n_rad + 48i64, (n_rad * 7i64) / 6i64, 218u8, 118u8, 128u8)
+    // Top-Centre English `en` Flash Card (fuse-inspected!)
+    if cue.has_en_flash {
+        fill_rect(mut frame, 390i64, 24i64, 500i64, 54i64, 16u8, 26u8, 42u8)
+        fill_rect(mut frame, 390i64, 24i64, 500i64, 4i64, 96u8, 214u8, 255u8)
+        draw_ascii(mut frame, "EN", 404i64, 41i64, 2i64, 96u8, 214u8, 255u8)
+        let en_n = if cue.en_glyph_count < 4u32 { 4u32 } else if cue.en_glyph_count > 22u32 { 22u32 } else { cue.en_glyph_count }
+        let ei: u32 = 0u32
+        while ei < en_n {
+            let ex = 444i64 + ei.to_i64() * 19i64
+            if cue.en_has_beep && ei >= 3u32 && ei < 6u32 {
+                fill_rect(mut frame, ex, 38i64, 15i64, 22i64, 248u8, 166u8, 28u8)
+            } else {
+                fill_rect(mut frame, ex, 43i64, 14i64, 12i64, 216u8, 236u8, 252u8)
+            }
+            ei += 1u32
+        }
+    }
+
+    // Character 1: Centre Maru3 ぬくみ (`ぬくみ` / `Mac` — classic three-circle silhouette + kai mouth)
+    let n_rad = (68.0 * world.nukumi_scale).floor().to_i64()
+    let nx = 340i64
+    let ny = 316i64 + bob_n
+    // Maru3 twin side buns + body + head
+    fill_circle(mut frame, nx - n_rad + 6i64, ny - n_rad / 2i64, n_rad / 3i64, 238u8, 146u8, 158u8)
+    fill_circle(mut frame, nx + n_rad - 6i64, ny - n_rad / 2i64, n_rad / 3i64, 238u8, 146u8, 158u8)
+    fill_circle(mut frame, nx, ny + n_rad + 42i64, (n_rad * 7i64) / 6i64, 218u8, 118u8, 128u8)
     fill_circle(mut frame, nx, ny, n_rad, 252u8, 224u8, 206u8)
-    // Eyes
-    let n_eye_h = if blink { 3i64 } else { 14i64 }
-    fill_rect(mut frame, nx - 28i64, ny - 14i64, 14i64, n_eye_h, 46u8, 34u8, 42u8)
-    fill_rect(mut frame, nx + 14i64, ny - 14i64, 14i64, n_eye_h, 46u8, 34u8, 42u8)
-    // Mouth driven by 48 kHz RMS
-    let n_mh = 4i64 + (mouth * (if cue.speaker_slot == 0u8 { 28.0 } else { 0.0 })).floor().to_i64()
-    fill_rect(mut frame, nx - 16i64, ny + 22i64, 32i64, n_mh, 214u8, 76u8, 92u8)
+    let n_eye_h = if blink { 3i64 } else { 13i64 }
+    fill_rect(mut frame, nx - 25i64, ny - 12i64, 12i64, n_eye_h, 46u8, 34u8, 42u8)
+    fill_rect(mut frame, nx + 13i64, ny - 12i64, 12i64, n_eye_h, 46u8, 34u8, 42u8)
+    draw_kai_mouth(mut frame, nx, ny + 18i64, 28i64, world.jaw_maru3)
 
-    // Avatar 1: Robo-Anchor (right, cyber-steel CRT monitor + LED mouth bar)
-    let r_rad = (78.0 * world.robo_scale).floor().to_i64()
-    let rx = 900i64
-    let ry = 310i64 + bob_r
-    fill_rect(mut frame, rx - r_rad - 12i64, ry - r_rad + 6i64, (r_rad + 12i64) * 2i64, (r_rad + 4i64) * 2i64, 62u8, 76u8, 96u8)
-    fill_rect(mut frame, rx - r_rad + 6i64, ry - r_rad + 22i64, (r_rad - 6i64) * 2i64, (r_rad - 12i64) * 2i64, 20u8, 30u8, 46u8)
+    // Character 2: Robo-Anchor (`ロボアンカ` / `PC` — cyber-steel CRT monitor + 6-bar equalizer mouth)
+    let r_rad = (68.0 * world.robo_scale).floor().to_i64()
+    let rx = 720i64
+    let ry = 316i64 + bob_r
+    fill_rect(mut frame, rx - r_rad - 10i64, ry - r_rad + 6i64, (r_rad + 10i64) * 2i64, (r_rad + 4i64) * 2i64, 62u8, 76u8, 96u8)
+    fill_rect(mut frame, rx - r_rad + 6i64, ry - r_rad + 20i64, (r_rad - 6i64) * 2i64, (r_rad - 12i64) * 2i64, 20u8, 30u8, 46u8)
     let led_r: u8 = if cue.state is .Beep { 255u8 } else { 72u8 }
     let led_g: u8 = if cue.state is .Beep { 176u8 } else { 226u8 }
     let led_b: u8 = if cue.state is .Beep { 48u8 } else { 196u8 }
-    fill_rect(mut frame, rx - 38i64, ry - 18i64, 22i64, 12i64, led_r, led_g, led_b)
-    fill_rect(mut frame, rx + 16i64, ry - 18i64, 22i64, 12i64, led_r, led_g, led_b)
-    let r_bars = 1i64 + (mouth * (if cue.speaker_slot == 1u8 { 5.0 } else { 0.0 })).floor().to_i64()
+    fill_rect(mut frame, rx - 34i64, ry - 16i64, 20i64, 11i64, led_r, led_g, led_b)
+    fill_rect(mut frame, rx + 14i64, ry - 16i64, 20i64, 11i64, led_r, led_g, led_b)
+    let r_bars = 1i64 + (world.jaw_robo * 5.2).floor().to_i64()
     let bi: i64 = 0i64
     while bi < 6i64 {
-        let on = bi < r_bars
-        fill_rect(mut frame, rx - 42i64 + bi * 15i64, ry + 20i64, 10i64, 18i64,
+        let on = bi < r_bars && world.jaw_robo > 0.03
+        fill_rect(mut frame, rx - 38i64 + bi * 13i64, ry + 18i64, 9i64, 16i64,
             if on { led_r } else { 36u8 },
             if on { led_g } else { 52u8 },
             if on { led_b } else { 68u8 })
         bi += 1i64
     }
 
-    // Top-left live badge
-    if cue.state is .Beep {
-        let flash = (frame_idx / 6u64) % 2u64 == 0u64
-        fill_rect(mut frame, 36i64, 30i64, 380i64, 46i64, if flash { 218u8 } else { 172u8 }, 118u8, 20u8)
-        draw_ascii(mut frame, "BEEP 1KHZ REDACTED", 54i64, 43i64, 3i64, 20u8, 16u8, 12u8)
-    } else {
-        fill_rect(mut frame, 36i64, 30i64, 340i64, 46i64, 18u8, 134u8, 92u8)
-        draw_ascii(mut frame, "LIVE 48KHZ BLOOD", 54i64, 43i64, 3i64, 240u8, 255u8, 248u8)
+    // Character 3: Right-Column MC Rust ぬくみ (`司会` / 着替えぬくみ — per-round outfit palette!)
+    let (out_r, out_g, out_b) = outfit_rgb(cue.round_outfit)
+    let m_rad = (56.0 * world.mc_scale).floor().to_i64()
+    let mx = 1096i64
+    let my = 304i64 + bob_m
+    fill_rect(mut frame, 984i64, 146i64, 236i64, 396i64, 18u8, 22u8, 32u8)
+    fill_rect(mut frame, 984i64, 146i64, 236i64, 5i64, out_r, out_g, out_b)
+    draw_ascii(mut frame, "MC STUDIO", 1020i64, 164i64, 2i64, out_r, out_g, out_b)
+    fill_circle(mut frame, mx, my + m_rad + 38i64, (m_rad * 7i64) / 6i64, out_r, out_g, out_b)
+    fill_circle(mut frame, mx, my, m_rad, 252u8, 226u8, 210u8)
+    fill_rect(mut frame, mx - m_rad / 2i64, my - m_rad - 10i64, m_rad, 14i64, out_r, out_g, out_b)
+    fill_rect(mut frame, mx - 20i64, my - 10i64, 10i64, n_eye_h, 42u8, 32u8, 40u8)
+    fill_rect(mut frame, mx + 10i64, my - 10i64, 10i64, n_eye_h, 42u8, 32u8, 40u8)
+    draw_kai_mouth(mut frame, mx, my + 15i64, 22i64, world.jaw_mc)
+
+    // Character 4: Slide-in Guest / `バンマス` House Band leader
+    if world.guest_slide > 0.04 {
+        let gx = (118.0 * world.guest_slide).floor().to_i64()
+        let gy = 326i64
+        let grad = 48i64
+        let (gr, gg, gb) = if cue.is_band { (238u8, 184u8, 52u8) } else { (112u8, 198u8, 156u8) }
+        fill_circle(mut frame, gx, gy + grad + 30i64, grad, gr, gg, gb)
+        fill_circle(mut frame, gx, gy, grad, 246u8, 220u8, 196u8)
+        if cue.is_band {
+            // Bandleader gold brimmed hat + brass horn accent
+            fill_rect(mut frame, gx - 54i64, gy - grad - 6i64, 108i64, 10i64, 244u8, 196u8, 58u8)
+            fill_rect(mut frame, gx - 34i64, gy - grad - 28i64, 68i64, 22i64, 198u8, 142u8, 28u8)
+        }
+        fill_rect(mut frame, gx - 18i64, gy - 8i64, 10i64, 9i64, 34u8, 28u8, 28u8)
+        fill_rect(mut frame, gx + 8i64, gy - 8i64, 10i64, 9i64, 34u8, 28u8, 28u8)
+        draw_kai_mouth(mut frame, gx, gy + 14i64, 20i64, world.jaw_guest)
     }
 
-    // Bottom subtitle card with procedural cadence blocks and bright amber ■■■ redaction blocks
+    // Language-leak centre badge (`zh` panda / `ko` tiger)
+    if cue.leak_kind == 1u8 {
+        fill_rect(mut frame, 474i64, 102i64, 118i64, 32i64, 242u8, 242u8, 246u8)
+        draw_ascii(mut frame, "ZH PANDA", 484i64, 111i64, 2i64, 24u8, 24u8, 28u8)
+    } else if cue.leak_kind == 2u8 {
+        fill_rect(mut frame, 474i64, 102i64, 118i64, 32i64, 244u8, 152u8, 42u8)
+        draw_ascii(mut frame, "KO TIGER", 484i64, 111i64, 2i64, 24u8, 18u8, 12u8)
+    }
+
+    // Top-left live badge + C.B. character brain telemetry
+    if cue.state is .Beep {
+        let flash = (frame_idx / 6u64) % 2u64 == 0u64
+        fill_rect(mut frame, 36i64, 26i64, 336i64, 42i64, if flash { 218u8 } else { 172u8 }, 118u8, 20u8)
+        draw_ascii(mut frame, "BEEP 1KHZ REDACTED", 50i64, 38i64, 2i64, 20u8, 16u8, 12u8)
+    } else if cue.is_band {
+        fill_rect(mut frame, 36i64, 26i64, 336i64, 42i64, 178u8, 126u8, 22u8)
+        draw_ascii(mut frame, "HOUSE BAND 48KHZ", 50i64, 38i64, 2i64, 255u8, 248u8, 228u8)
+    } else {
+        fill_rect(mut frame, 36i64, 26i64, 336i64, 42i64, 18u8, 134u8, 92u8)
+        draw_ascii(mut frame, "LIVE MINIMAL BLOOD", 50i64, 38i64, 2i64, 240u8, 255u8, 248u8)
+    }
+
+    // Left C.B. Brain Telemetry Line (`MAC C.B.` / `PC C.B.` + `TOK/S`)
+    fill_rect(mut frame, 36i64, 78i64, 304i64, 32i64, 14u8, 20u8, 30u8)
+    let cb_tag = if cue.role is .Robo { "PC C.B." } else if cue.role is .Mc { "MC C.B." } else if cue.is_band { "BAND FS01" } else { "MAC C.B." }
+    draw_ascii(mut frame, cb_tag, 48i64, 87i64, 2i64, 152u8, 220u8, 255u8)
+    if cue.tok_s_tenths > 0u32 {
+        draw_u32_tenths(mut frame, cue.tok_s_tenths, 178i64, 87i64, 2i64, 255u8, 226u8, 128u8)
+        draw_ascii(mut frame, "T/S", 258i64, 87i64, 2i64, 180u8, 198u8, 214u8)
+    }
+
+    // Bottom subtitle card with role-colored accent bar and bright amber ■■■ redaction blocks
     fill_rect(mut frame, 60i64, 566i64, 1160i64, 118i64, 14u8, 18u8, 26u8)
-    let bar_r: u8 = if cue.speaker_slot == 0u8 { 244u8 } else if cue.speaker_slot == 1u8 { 76u8 } else { 232u8 }
-    let bar_g: u8 = if cue.speaker_slot == 0u8 { 132u8 } else if cue.speaker_slot == 1u8 { 208u8 } else { 196u8 }
-    let bar_b: u8 = if cue.speaker_slot == 0u8 { 148u8 } else if cue.speaker_slot == 1u8 { 188u8 } else { 92u8 }
+    let (bar_r, bar_g, bar_b) = match cue.role {
+        .Maru3 | .Station => (244u8, 132u8, 148u8),
+        .Robo => (76u8, 208u8, 188u8),
+        .Mc => (out_r, out_g, out_b),
+        .Guest => if cue.is_band { (244u8, 196u8, 58u8) } else { (124u8, 214u8, 156u8) },
+    }
     fill_rect(mut frame, 60i64, 566i64, 14i64, 118i64, bar_r, bar_g, bar_b)
 
-    let sp_label = if cue.speaker_slot == 0u8 { "NUKUMI" } else if cue.speaker_slot == 1u8 { "ROBO" } else { "GUEST" }
+    let sp_label = match cue.role {
+        .Maru3 | .Station => "MAC / NUKUMI",
+        .Robo => "PC / ROBO",
+        .Mc => "MC / SHIKAI",
+        .Guest => if cue.is_band { "BANMASU / BAND" } else { "GUEST" },
+    }
     draw_ascii(mut frame, sp_label, 96i64, 582i64, 3i64, bar_r, bar_g, bar_b)
 
     let n_glyph = if cue.subtitle_glyph_count < 4u32 { 4u32 } else if cue.subtitle_glyph_count > 30u32 { 30u32 } else { cue.subtitle_glyph_count }

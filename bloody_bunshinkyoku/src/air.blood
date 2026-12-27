@@ -1,16 +1,28 @@
 /// Dual-pipe FFmpeg broadcast engine (`pipe:0` 1280x720@30fps RGB24 + FIFO 48 kHz s16le mono),
+/// active `minimal` scheduler (`work/STOP` -> `work/now.txt` -> `work/manzai_spool/*.json` + `manzai_ack.jsonl` -> `shelf`),
+/// 4-way independent kai-style 45 ms lead `MouthSpan` lip-sync, `バンマス` House Band stings,
 /// linear `ClearedAirTicket` TTS + 1 kHz beep packager, and headless dry-run benchmark loop.
 namespace bloody_bunshinkyoku.air;
 
 pub struct ReadyClip {
     pub air_id: u64,
+    pub manzai_seq: u64,
+    pub manzai_round: u64,
     pub state: bloody_bunshinkyoku.fuse.AirState,
+    pub role: bloody_bunshinkyoku.roles.Role,
     pub speaker: str,
     pub speaker_slot: u8,
     pub redacted_subtitle: str,
     pub pcm: Vec<i16>,
+    pub mouth_spans: Vec<bloody_bunshinkyoku.audio.MouthSpan>,
     pub beep_spans_ms: Vec<(u32, u32)>,
     pub has_beep_mask: bool,
+    pub is_band: bool,
+    pub en_flash: str,
+    pub en_glyph_count: u32,
+    pub en_has_beep: bool,
+    pub leak_kind: u8,
+    pub tok_s_tenths: u32,
     pub glyph_count: u32,
     pub beep_box_pos: u32,
     pub subtitle_hash: u32,
@@ -60,20 +72,30 @@ fn hash_str_u32(s: str) -> u32 {
     h
 }
 
-/// Sole consumer of `ClearedAirTicket`: synthesizes 48 kHz mono `i16` PCM via GVOX + Sparkless v2
-/// and splices 1 kHz beep tones over every redacted `KanaSpan`.
-pub fn synthesize_clip_from_ticket(
+/// Core linear `ClearedAirTicket` consumer with full `minimal` cast, voice override, and `en` flash support.
+pub fn synthesize_clip_for_cast(
     move ticket: bloody_bunshinkyoku.fuse.ClearedAirTicket,
     genome: bloody_bunshinkyoku.gvox.GvoxGenome,
-    pitch_bias: f64,
+    cast: bloody_bunshinkyoku.roles.CastRegistry,
+    vtable: bloody_bunshinkyoku.roles.VoiceTable,
+    pitch_bias_st: f64,
     speed_bias: f64,
+    breath_bias: f64,
+    manzai_seq: u64,
+    manzai_round: u64,
+    en_raw: str,
+    en_beep_raw: str,
+    leak_lang: str,
+    tok_s: f64,
+    post_pad_frames: u32,
 ) -> ReadyClip {
     let (air_id, state, speaker, sub, kana, spans) = bloody_bunshinkyoku.fuse.consume_ticket(move ticket)
-    let voice = bloody_bunshinkyoku.japanese.resolve_speaker_voice(speaker)
-    let off_st = voice.offset_st + pitch_bias
-    let speed = bloody_bunshinkyoku.math_dsp.clamp_f64(voice.speed_scale * speed_bias, 0.65, 1.45)
+    let resolved = bloody_bunshinkyoku.roles.resolve_cast_voice(cast, vtable, speaker)
+    let off_st = resolved.offset_st + pitch_bias_st
+    let speed = bloody_bunshinkyoku.math_dsp.clamp_f64(resolved.speed_scale * speed_bias, 0.65, 1.45)
+    let breath = bloody_bunshinkyoku.math_dsp.clamp_f64(resolved.breath_scale * breath_bias, 0.60, 1.85)
 
-    let frames = bloody_bunshinkyoku.japanese.synthesize_frames_persona(genome, kana, off_st, speed)
+    let (frames, mouth_spans) = bloody_bunshinkyoku.japanese.synthesize_frames_and_mouth(genome, kana, off_st, speed, breath)
     let fs01 = bloody_bunshinkyoku.sparkless.compile_frames_to_fs01_132(frames.view_of())
     let depth_scale = if genome.vessel31.len() > 16u64 { genome.vessel31[16] } else { 1.0 }
     let pcm_f64 = bloody_bunshinkyoku.sparkless.decode_fs01_sparkless(fs01.view_of(), depth_scale, 108u32, false) catch {
@@ -104,19 +126,97 @@ pub fn synthesize_clip_from_ticket(
         beep_ms_list.push((s_ms, e_clamped))
     }
 
+    let (safe_en, en_beep_hit) = bloody_bunshinkyoku.manzai.inspect_english_flash(state, en_raw, en_beep_raw)
+    let leak_kind: u8 = if leak_lang.eq("zh") { 1u8 } else if leak_lang.eq("ko") { 2u8 } else { 0u8 }
+    let tok_tenths: u32 = if tok_s > 0.0 { (tok_s * 10.0).floor().to_u32() } else { 0u32 }
+    let is_band = bloody_bunshinkyoku.house_band.is_house_band(speaker)
+
     ReadyClip {
         air_id: air_id,
+        manzai_seq: manzai_seq,
+        manzai_round: manzai_round,
         state: state,
+        role: resolved.role,
         speaker: speaker,
-        speaker_slot: voice.slot,
+        speaker_slot: resolved.speaker_slot,
         redacted_subtitle: sub.clone(),
         pcm: pcm,
+        mouth_spans: mouth_spans,
         beep_spans_ms: beep_ms_list,
         has_beep_mask: state is .Beep,
+        is_band: is_band,
+        en_flash: safe_en.clone(),
+        en_glyph_count: char_len_utf8(safe_en),
+        en_has_beep: en_beep_hit,
+        leak_kind: leak_kind,
+        tok_s_tenths: tok_tenths,
         glyph_count: char_len_utf8(sub),
         beep_box_pos: if state is .Beep { find_beep_box_char_pos(sub) } else { 0u32 },
         subtitle_hash: hash_str_u32(sub),
-        post_pad_frames: 6u32,
+        post_pad_frames: post_pad_frames,
+    }
+}
+
+/// Backward-compatible single-call wrapper consuming a linear `ClearedAirTicket`.
+pub fn synthesize_clip_from_ticket(
+    move ticket: bloody_bunshinkyoku.fuse.ClearedAirTicket,
+    genome: bloody_bunshinkyoku.gvox.GvoxGenome,
+    pitch_bias: f64,
+    speed_bias: f64,
+) -> ReadyClip {
+    let cast = bloody_bunshinkyoku.roles.new_cast_registry()
+    let vtable = bloody_bunshinkyoku.roles.empty_voice_table()
+    synthesize_clip_for_cast(
+        move ticket,
+        genome,
+        cast,
+        vtable,
+        pitch_bias,
+        speed_bias,
+        1.0,
+        0u64,
+        0u64,
+        "",
+        "",
+        "",
+        0.0,
+        6u32,
+    )
+}
+
+pub fn synthesize_house_band_clip(
+    air_id: u64,
+    manzai_seq: u64,
+    manzai_round: u64,
+    genome: bloody_bunshinkyoku.gvox.GvoxGenome,
+    cue_tag: str,
+    raw_text: str,
+) -> ReadyClip {
+    let bcue = bloody_bunshinkyoku.house_band.resolve_band_cue(cue_tag, raw_text)
+    let (pcm, mspans, sub) = bloody_bunshinkyoku.house_band.synthesize_band_sting(genome, bcue, 1.0)
+    ReadyClip {
+        air_id: air_id,
+        manzai_seq: manzai_seq,
+        manzai_round: manzai_round,
+        state: bloody_bunshinkyoku.fuse.AirState.Live,
+        role: bloody_bunshinkyoku.roles.Role.Guest,
+        speaker: bloody_bunshinkyoku.house_band.HOUSE_BAND_SPEAKER,
+        speaker_slot: 2u8,
+        redacted_subtitle: sub.clone(),
+        pcm: pcm,
+        mouth_spans: mspans,
+        beep_spans_ms: Vec.new(),
+        has_beep_mask: false,
+        is_band: true,
+        en_flash: "",
+        en_glyph_count: 0u32,
+        en_has_beep: false,
+        leak_kind: 0u8,
+        tok_s_tenths: 0u32,
+        glyph_count: char_len_utf8(sub),
+        beep_box_pos: 0u32,
+        subtitle_hash: hash_str_u32(sub),
+        post_pad_frames: 3u32,
     }
 }
 
@@ -126,18 +226,45 @@ pub struct DryRunReport {
     pub audio_samples: u64,
     pub live_clips: u64,
     pub beep_clips: u64,
+    pub manzai_clips: u64,
+    pub band_clips: u64,
     pub nice_boat_triggers: u64,
     pub dropped_comments: u64,
     pub last_motion_pct: f64,
     pub stop_triggered: bool,
 }
 
-fn fill_cue_from_clip(clip: ReadyClip, mouth: f64, theme: bloody_bunshinkyoku.stage.StageTheme) -> bloody_bunshinkyoku.stage.StageCue {
+@budget(max_heap_allocs: 0)
+pub fn fill_cue_from_clip(
+    clip: ReadyClip,
+    t_ms: u32,
+    rms_mouth: f64,
+    mouth_split: bool,
+    theme: bloody_bunshinkyoku.stage.StageTheme,
+) -> bloody_bunshinkyoku.stage.StageCue {
+    let mouths = bloody_bunshinkyoku.roles.mouths_for(clip.role, mouth_split)
+    let spans = clip.mouth_spans.view_of()
+    let m_maru3 = bloody_bunshinkyoku.audio.mouth_target_at(mouths.maru3, spans, Option.Some(t_ms), rms_mouth)
+    let m_robo = bloody_bunshinkyoku.audio.mouth_target_at(mouths.robo, spans, Option.Some(t_ms), rms_mouth)
+    let m_mc = bloody_bunshinkyoku.audio.mouth_target_at(mouths.mc, spans, Option.Some(t_ms), rms_mouth)
+    let m_guest = bloody_bunshinkyoku.audio.mouth_target_at(mouths.guest, spans, Option.Some(t_ms), rms_mouth)
     bloody_bunshinkyoku.stage.StageCue {
         state: clip.state,
         theme: theme,
+        role: clip.role,
         speaker_slot: clip.speaker_slot,
-        mouth_open: mouth,
+        mouth_open: rms_mouth,
+        mouth_maru3: m_maru3,
+        mouth_robo: m_robo,
+        mouth_mc: m_mc,
+        mouth_guest: m_guest,
+        round_outfit: clip.manzai_round.to_u32(),
+        is_band: clip.is_band,
+        has_en_flash: !clip.en_flash.is_empty(),
+        en_glyph_count: clip.en_glyph_count,
+        en_has_beep: clip.en_has_beep,
+        leak_kind: clip.leak_kind,
+        tok_s_tenths: clip.tok_s_tenths,
         has_beep_mask: clip.has_beep_mask,
         subtitle_glyph_count: clip.glyph_count,
         beep_box_pos: clip.beep_box_pos,
@@ -145,12 +272,31 @@ fn fill_cue_from_clip(clip: ReadyClip, mouth: f64, theme: bloody_bunshinkyoku.st
     }
 }
 
-fn render_next_clip(
+priv fn gap_ms_to_pad_frames(gap_ms: i32) -> u32 {
+    if gap_ms <= -90i32 { return 1u32 }
+    if gap_ms < 0i32 { return 2u32 }
+    let extra = (gap_ms.to_u32() * 30u32) / 1000u32
+    if extra < 4u32 { 4u32 } else if extra > 36u32 { 36u32 } else { extra }
+}
+
+enum NextAirItem {
+    IdleHold,
+    Ready { clip: ReadyClip, is_manzai: bool, is_band: bool },
+    CommentDropped,
+    NiceBoat { reason: str, manzai_seq: u64 },
+}
+
+priv fn schedule_next_air_item(
     mut sh: bloody_bunshinkyoku.shelf.SkitShelf,
+    mut mz_gate: bloody_bunshinkyoku.manzai.ManzaiGate,
+    mut cast: bloody_bunshinkyoku.roles.CastRegistry,
+    vtable: bloody_bunshinkyoku.roles.VoiceTable,
     work_dir: str,
     genome: bloody_bunshinkyoku.gvox.GvoxGenome,
     air_id: u64,
-) -> (bloody_bunshinkyoku.fuse.GateDecision, bool) needs { std.sys.Fs } {
+    now_ms: u64,
+) -> NextAirItem needs { std.sys.Fs } {
+    // 1. Viewer live comment intrusion (`work/now.txt`)
     let now_txt = bloody_bunshinkyoku.shelf.poll_viewer_now(work_dir)
     if !now_txt.is_empty() {
         let dec = bloody_bunshinkyoku.fuse.inspect_event(
@@ -159,28 +305,110 @@ fn render_next_clip(
             "視聴者",
             now_txt,
         )
-        return (dec, true)
+        return match move dec {
+            .Cleared { ticket } => {
+                let clip = synthesize_clip_for_cast(
+                    move ticket, genome, cast, vtable,
+                    0.0, 1.0, 1.0, 0u64, mz_gate.active_round,
+                    "", "", "", 0.0, 5u32,
+                )
+                NextAirItem.Ready { clip: clip, is_manzai: false, is_band: false }
+            }
+            .SilentDrop { reason: _ } | .TriggerNiceBoat { reason: _ } => NextAirItem.CommentDropped,
+        }
     }
+
+    // 2. Active `minimal` Manzai spool (`work/manzai_spool/*.json`)
+    if bloody_bunshinkyoku.manzai.poll_next_manzai_line(mut mz_gate, mut cast, now_ms) is .Some(mline) {
+        if (mline.kind is .Band) || bloody_bunshinkyoku.house_band.is_house_band(mline.speaker) {
+            bloody_bunshinkyoku.manzai.write_ack(work_dir, mline.seq, "queued", "house_band", now_ms, 0u64, 0u64)
+            let bclip = synthesize_house_band_clip(air_id, mline.seq, mline.round, genome, mline.band_cue, mline.text)
+            return NextAirItem.Ready { clip: bclip, is_manzai: true, is_band: true }
+        }
+
+        let dec = bloody_bunshinkyoku.fuse.inspect_event(
+            air_id,
+            bloody_bunshinkyoku.fuse.InputSource.Skit,
+            mline.speaker,
+            mline.text,
+        )
+        return match move dec {
+            .Cleared { ticket } => {
+                let sw = bloody_bunshinkyoku.manzai.read_switches(work_dir)
+                let talk_spd = bloody_bunshinkyoku.manzai.read_talk_speed(work_dir)
+                let vo = if sw.voice_on {
+                    bloody_bunshinkyoku.manzai.apply_talk_speed(mline.voice, talk_spd)
+                } else {
+                    bloody_bunshinkyoku.manzai.apply_talk_speed(Option.None, talk_spd)
+                }
+                let pitch_st = 12.0 * (std.f64.ln(vo.hz_scale) / 0.6931471805599453)
+                let spd_mul = vo.rate * mline.tendon_rate
+                let gap = bloody_bunshinkyoku.manzai.infer_manzai_entry_gap_ms(
+                    mline.speaker, mline.text, mline.has_gap_ms, mline.gap_ms,
+                )
+                let pad_frames = gap_ms_to_pad_frames(gap)
+                bloody_bunshinkyoku.manzai.write_ack(work_dir, mline.seq, "queued", "ok", now_ms, 0u64, 0u64)
+                let clip = synthesize_clip_for_cast(
+                    move ticket, genome, cast, vtable,
+                    pitch_st, spd_mul, vo.breath_scale,
+                    mline.seq, mline.round,
+                    mline.en, mline.en_beep, mline.leak_lang, mline.tok_s, pad_frames,
+                )
+                NextAirItem.Ready { clip: clip, is_manzai: true, is_band: false }
+            }
+            .SilentDrop { reason } => {
+                bloody_bunshinkyoku.manzai.write_ack(work_dir, mline.seq, "dropped", reason, now_ms, 0u64, 0u64)
+                NextAirItem.IdleHold
+            }
+            .TriggerNiceBoat { reason } => {
+                bloody_bunshinkyoku.manzai.write_ack(work_dir, mline.seq, "dropped", "nice_boat:${reason}", now_ms, 0u64, 0u64)
+                NextAirItem.NiceBoat { reason: reason, manzai_seq: mline.seq }
+            }
+        }
+    }
+
+    // 3. Respect 30 s Manzai HOLD before falling back to static shelf
+    let sw_hold = bloody_bunshinkyoku.manzai.read_switches(work_dir)
+    if bloody_bunshinkyoku.manzai.is_holding(mz_gate, now_ms, sw_hold.manzai_on) {
+        return NextAirItem.IdleHold
+    }
+
+    // 4. Static shelf fallback
     let ln = bloody_bunshinkyoku.shelf.next_line(mut sh)
-    let _ = genome
     let dec = bloody_bunshinkyoku.fuse.inspect_event(
         air_id,
         bloody_bunshinkyoku.fuse.InputSource.Skit,
         ln.speaker,
         ln.raw_utterance,
     )
-    (dec, false)
+    match move dec {
+        .Cleared { ticket } => {
+            let clip = synthesize_clip_for_cast(
+                move ticket, genome, cast, vtable,
+                0.0, 1.0, 1.0, 0u64, 0u64,
+                "", "", "", 0.0, 6u32,
+            )
+            NextAirItem.Ready { clip: clip, is_manzai: false, is_band: false }
+        }
+        .SilentDrop { reason: _ } => NextAirItem.IdleHold,
+        .TriggerNiceBoat { reason } => NextAirItem.NiceBoat { reason: reason, manzai_seq: 0u64 },
+    }
 }
 
-/// Zero-ffmpeg full-stack broadcast loop benchmark: shelf -> linear fuse -> 48 kHz GVOX TTS -> beep -> 1280x720 RGB24.
+/// Zero-ffmpeg full-stack broadcast loop benchmark: manzai_spool / now.txt / shelf -> linear fuse -> 48 kHz GVOX TTS + House Band -> beep -> 1280x720 RGB24.
 pub fn run_dry_broadcast(
     work_dir: str,
     shelf_dir: str,
     genome: bloody_bunshinkyoku.gvox.GvoxGenome,
     frames_to_run: u64,
-) -> DryRunReport needs { std.sys.Fs, std.sys.Clock } {
+) -> DryRunReport needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
     let t0 = std.time.Timer.start()
     let sh = bloody_bunshinkyoku.shelf.load_shelf_dir(shelf_dir)
+    let mz_gate = bloody_bunshinkyoku.manzai.new_manzai_gate(work_dir)
+    let cast = bloody_bunshinkyoku.roles.new_cast_registry()
+    let vtable = bloody_bunshinkyoku.roles.load_voices_table(work_dir)
+    let ms_env = std.sys.Env.var("MOUTH_SPLIT") ?? ""
+    let mouth_split = bloody_bunshinkyoku.roles.mouth_split_enabled(work_dir, ms_env)
     let world = bloody_bunshinkyoku.stage.new_stage_world()
     let frame_buf: Vec<u8> = Vec.filled(bloody_bunshinkyoku.stage.FRAME_BYTES, 0u8)
     let pcm_chunk: Vec<i16> = Vec.filled(bloody_bunshinkyoku.audio.SAMPLES_PER_FRAME, 0i16)
@@ -188,6 +416,8 @@ pub fn run_dry_broadcast(
 
     let live_clips: u64 = 0u64
     let beep_clips: u64 = 0u64
+    let manzai_clips: u64 = 0u64
+    let band_clips: u64 = 0u64
     let nb_cnt: u64 = 0u64
     let drop_cnt: u64 = 0u64
     let total_samples: u64 = 0u64
@@ -197,12 +427,23 @@ pub fn run_dry_broadcast(
     let cur_clip: Option<ReadyClip> = Option.None
     let cursor: u64 = 0u64
     let pad_left: u32 = 0u32
+    let clip_start_ms: u64 = 0u64
 
     for f_idx in 0..frames_to_run {
-        if f_idx % 15u64 == 0u64 && bloody_bunshinkyoku.shelf.is_stop_file_present(work_dir) {
-            stop_hit = true
-            nb_cnt += 1u64
-            cur_clip = Option.None
+        let sim_now_ms = 1700000000000u64 + (f_idx * 1000u64) / 30u64
+        if f_idx % 15u64 == 0u64 {
+            vtable = bloody_bunshinkyoku.roles.load_voices_table(work_dir)
+            mouth_split = bloody_bunshinkyoku.roles.mouth_split_enabled(work_dir, ms_env)
+            if bloody_bunshinkyoku.shelf.is_stop_file_present(work_dir) {
+                stop_hit = true
+                nb_cnt += 1u64
+                if cur_clip is .Some(rc) {
+                    if rc.manzai_seq > 0u64 {
+                        bloody_bunshinkyoku.manzai.write_ack(work_dir, rc.manzai_seq, "dropped", "nice_boat:manual_stop", sim_now_ms, 0u64, 0u64)
+                    }
+                }
+                cur_clip = Option.None
+            }
         }
         let cue = bloody_bunshinkyoku.stage.default_cue()
         if stop_hit {
@@ -210,29 +451,31 @@ pub fn run_dry_broadcast(
             for j in 0..bloody_bunshinkyoku.audio.SAMPLES_PER_FRAME { pcm_chunk[j] = 0i16 }
         } else {
             if cur_clip is .None {
-                let (dec, is_comment) = render_next_clip(mut sh, work_dir, genome, next_id)
+                let item = schedule_next_air_item(mut sh, mut mz_gate, mut cast, vtable, work_dir, genome, next_id, sim_now_ms)
                 next_id += 1u64
-                match move dec {
-                    .Cleared { ticket } => {
-                        let clip = synthesize_clip_from_ticket(move ticket, genome, 0.0, 1.0)
+                match move item {
+                    .Ready { clip, is_manzai, is_band } => {
                         if clip.state is .Beep { beep_clips += 1u64 } else { live_clips += 1u64 }
+                        if is_manzai { manzai_clips += 1u64 }
+                        if is_band { band_clips += 1u64 }
                         total_samples += clip.pcm.len()
                         pad_left = clip.post_pad_frames
                         cursor = 0u64
+                        clip_start_ms = sim_now_ms
                         cur_clip = Option.Some(move clip)
                     }
-                    .SilentDrop { reason: _ } => {
-                        if is_comment { drop_cnt += 1u64 }
-                    }
-                    .TriggerNiceBoat { reason: _ } => {
+                    .CommentDropped => { drop_cnt += 1u64 }
+                    .NiceBoat { reason: _, manzai_seq: _ } => {
                         nb_cnt += 1u64
                         cue.state = bloody_bunshinkyoku.fuse.AirState.NiceBoat
                     }
+                    .IdleHold => { }
                 }
             }
             for j in 0..bloody_bunshinkyoku.audio.SAMPLES_PER_FRAME { pcm_chunk[j] = 0i16 }
             if cur_clip is .Some(ref_clip) {
                 let pcm_len = ref_clip.pcm.len()
+                let t_ms = ((cursor * 1000u64) / bloody_bunshinkyoku.audio.SAMPLE_RATE.to_u64()).to_u32()
                 if cursor < pcm_len {
                     let rem = pcm_len - cursor
                     let take = if rem < bloody_bunshinkyoku.audio.SAMPLES_PER_FRAME { rem } else { bloody_bunshinkyoku.audio.SAMPLES_PER_FRAME }
@@ -243,9 +486,13 @@ pub fn run_dry_broadcast(
                 } else if pad_left > 0u32 {
                     pad_left -= 1u32
                 }
-                let mouth = bloody_bunshinkyoku.audio.chunk_mouth_open(pcm_chunk.view_of())
-                cue = fill_cue_from_clip(ref_clip, mouth, bloody_bunshinkyoku.stage.StageTheme.Kotatsu)
+                let rms_m = bloody_bunshinkyoku.audio.chunk_mouth_open(pcm_chunk.view_of())
+                cue = fill_cue_from_clip(ref_clip, t_ms, rms_m, mouth_split, bloody_bunshinkyoku.stage.StageTheme.Kotatsu)
                 if cursor >= pcm_len && pad_left == 0u32 {
+                    if ref_clip.manzai_seq > 0u64 {
+                        let dur_ms = (pcm_len * 1000u64) / bloody_bunshinkyoku.audio.SAMPLE_RATE.to_u64()
+                        bloody_bunshinkyoku.manzai.write_ack(work_dir, ref_clip.manzai_seq, "aired", "ok", sim_now_ms, clip_start_ms, dur_ms)
+                    }
                     cur_clip = Option.None
                 }
             }
@@ -260,6 +507,8 @@ pub fn run_dry_broadcast(
         audio_samples: total_samples,
         live_clips: live_clips,
         beep_clips: beep_clips,
+        manzai_clips: manzai_clips,
+        band_clips: band_clips,
         nice_boat_triggers: nb_cnt,
         dropped_comments: drop_cnt,
         last_motion_pct: world.last_motion_pct,
@@ -385,7 +634,7 @@ pub fn run_ffmpeg_broadcast(
     cfg: BroadcastConfig,
     genome: bloody_bunshinkyoku.gvox.GvoxGenome,
     move maybe_ep: Option<bloody_bunshinkyoku.obs_import.SecureRtmpEndpoint>,
-) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     let pid = std.sys.Process.pid()
     let fifo_path = "/tmp/bloody_bunshinkyoku_${pid}.pcm"
     let _ = remove_file_quiet(fifo_path)
@@ -482,6 +731,11 @@ pub fn run_ffmpeg_broadcast(
     let max_frames: u64 = if cfg.duration_sec > 0u64 { cfg.duration_sec * bloody_bunshinkyoku.audio.FPS.to_u64() } else { 0u64 }
 
     let sh = bloody_bunshinkyoku.shelf.load_shelf_dir(cfg.shelf_dir)
+    let mz_gate = bloody_bunshinkyoku.manzai.new_manzai_gate(cfg.work_dir)
+    let cast = bloody_bunshinkyoku.roles.new_cast_registry()
+    let vtable = bloody_bunshinkyoku.roles.load_voices_table(cfg.work_dir)
+    let ms_env = std.sys.Env.var("MOUTH_SPLIT") ?? ""
+    let mouth_split = bloody_bunshinkyoku.roles.mouth_split_enabled(cfg.work_dir, ms_env)
     let world = bloody_bunshinkyoku.stage.new_stage_world()
     let frame_buf: Vec<u8> = Vec.filled(bloody_bunshinkyoku.stage.FRAME_BYTES, 0u8)
     let pcm_chunk: Vec<i16> = Vec.filled(bloody_bunshinkyoku.audio.SAMPLES_PER_FRAME, 0i16)
@@ -510,15 +764,26 @@ pub fn run_ffmpeg_broadcast(
         let cur_clip: Option<ReadyClip> = Option.None
         let cursor: u64 = 0u64
         let pad_left: u32 = 0u32
+        let clip_start_ms: u64 = 0u64
         let next_id: u64 = 1u64
         let manual_stop = false
         let auto_nb_frames: u64 = 0u64
         let f_idx: u64 = 0u64
 
         while max_frames == 0u64 || f_idx < max_frames {
+            let now_wall_ms = (std.time.wall_ns() / 1000000i64).to_u64()
+            if f_idx % 30u64 == 0u64 {
+                vtable = bloody_bunshinkyoku.roles.load_voices_table(cfg.work_dir)
+                mouth_split = bloody_bunshinkyoku.roles.mouth_split_enabled(cfg.work_dir, ms_env)
+            }
             if f_idx % 15u64 == 0u64 {
                 if bloody_bunshinkyoku.shelf.is_stop_file_present(cfg.work_dir) {
                     manual_stop = true
+                    if cur_clip is .Some(rc) {
+                        if rc.manzai_seq > 0u64 {
+                            bloody_bunshinkyoku.manzai.write_ack(cfg.work_dir, rc.manzai_seq, "dropped", "nice_boat:manual_stop", now_wall_ms, 0u64, 0u64)
+                        }
+                    }
                     cur_clip = Option.None
                 } else if manual_stop {
                     manual_stop = false
@@ -531,17 +796,17 @@ pub fn run_ffmpeg_broadcast(
                 if auto_nb_frames > 0u64 { auto_nb_frames -= 1u64 }
             } else {
                 if cur_clip is .None {
-                    let (dec, _is_c) = render_next_clip(mut sh, cfg.work_dir, genome, next_id)
+                    let item = schedule_next_air_item(mut sh, mut mz_gate, mut cast, vtable, cfg.work_dir, genome, next_id, now_wall_ms)
                     next_id += 1u64
-                    match move dec {
-                        .Cleared { ticket } => {
-                            let clip = synthesize_clip_from_ticket(move ticket, genome, 0.0, 1.0)
+                    match move item {
+                        .Ready { clip, is_manzai: _, is_band: _ } => {
                             pad_left = clip.post_pad_frames
                             cursor = 0u64
+                            clip_start_ms = now_wall_ms
                             cur_clip = Option.Some(move clip)
                         }
-                        .SilentDrop { reason: _ } => { }
-                        .TriggerNiceBoat { reason: _ } => {
+                        .CommentDropped | .IdleHold => { }
+                        .NiceBoat { reason: _, manzai_seq: _ } => {
                             auto_nb_frames = cfg.auto_recover_sec * bloody_bunshinkyoku.audio.FPS.to_u64()
                             cue.state = bloody_bunshinkyoku.fuse.AirState.NiceBoat
                         }
@@ -549,6 +814,7 @@ pub fn run_ffmpeg_broadcast(
                 }
                 if cur_clip is .Some(ref_clip) {
                     let pcm_len = ref_clip.pcm.len()
+                    let t_ms = ((cursor * 1000u64) / bloody_bunshinkyoku.audio.SAMPLE_RATE.to_u64()).to_u32()
                     if cursor < pcm_len {
                         let rem = pcm_len - cursor
                         let take = if rem < bloody_bunshinkyoku.audio.SAMPLES_PER_FRAME { rem } else { bloody_bunshinkyoku.audio.SAMPLES_PER_FRAME }
@@ -557,9 +823,13 @@ pub fn run_ffmpeg_broadcast(
                     } else if pad_left > 0u32 {
                         pad_left -= 1u32
                     }
-                    let mouth = bloody_bunshinkyoku.audio.chunk_mouth_open(pcm_chunk.view_of())
-                    cue = fill_cue_from_clip(ref_clip, mouth, bloody_bunshinkyoku.stage.StageTheme.Kotatsu)
+                    let rms_m = bloody_bunshinkyoku.audio.chunk_mouth_open(pcm_chunk.view_of())
+                    cue = fill_cue_from_clip(ref_clip, t_ms, rms_m, mouth_split, bloody_bunshinkyoku.stage.StageTheme.Kotatsu)
                     if cursor >= pcm_len && pad_left == 0u32 {
+                        if ref_clip.manzai_seq > 0u64 {
+                            let dur_ms = (pcm_len * 1000u64) / bloody_bunshinkyoku.audio.SAMPLE_RATE.to_u64()
+                            bloody_bunshinkyoku.manzai.write_ack(cfg.work_dir, ref_clip.manzai_seq, "aired", "ok", now_wall_ms, clip_start_ms, dur_ms)
+                        }
                         cur_clip = Option.None
                     }
                 }
