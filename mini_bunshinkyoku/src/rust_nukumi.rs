@@ -1639,6 +1639,27 @@ fn blit_warped_bilinear(
     let y_max = ((oy_f + (fh as f32 + 2.0) * scale).ceil() as i32).min(HEIGHT as i32);
     let (tw_i, th_i) = (tw as i32, th as i32);
 
+    // Local chin/jaw-drop warp (horizontal mask LUT in texture x, works for full and mip2).
+    // Strictly zero for sy <= 272 (protects headset mic tip at sy <= 268, nose, eyes),
+    // |sx - 210| >= 74 (protects side hair/earrings), and sy >= 336 (protects collar/torso).
+    let jaw_on = pose.jaw_drop > 0.015;
+    let mut wx_lut = [0i32; 420];
+    if jaw_on {
+        for (x_tex, slot) in wx_lut.iter_mut().enumerate().take(tw.min(420)) {
+            let sx = (x_tex as f32 + 0.5) / tex_scale;
+            let d = (sx - 210.0).abs();
+            let wx = if d <= 36.0 {
+                1.0
+            } else if d < 74.0 {
+                let u = (d - 36.0) / 38.0;
+                1.0 - u * u * (3.0 - 2.0 * u)
+            } else {
+                0.0
+            };
+            *slot = (wx * 256.0).round() as i32;
+        }
+    }
+
     for fy_scr in y_min..y_max {
         let qy = (fy_scr as f32 + 0.5 - oy_f) / scale;
         if qy < -6.0 || qy > fh as f32 + 0.5 {
@@ -1673,6 +1694,20 @@ fn blit_warped_bilinear(
         };
 
         let (_, sy_mid) = inv_row(210.0);
+        let jaw_row_fp = if jaw_on && sy_mid > 272.0 && sy_mid < 336.0 {
+            let wy = if sy_mid < 290.0 {
+                let u = (sy_mid - 272.0) / 18.0;
+                u * u * (3.0 - 2.0 * u)
+            } else if sy_mid <= 308.0 {
+                1.0
+            } else {
+                let u = (sy_mid - 308.0) / 28.0;
+                1.0 - u * u * (3.0 - 2.0 * u)
+            };
+            (pose.jaw_drop * wy * tex_scale * 256.0).round() as i32
+        } else {
+            0
+        };
         let r0 = (sy_mid.floor() as i32 - 8).clamp(0, fh as i32 - 1) as usize;
         let r1 = (sy_mid.ceil() as i32 + 8).clamp(0, fh as i32 - 1) as usize;
         let mut s_min = fw as u16;
@@ -1706,9 +1741,15 @@ fn blit_warped_bilinear(
         let row_dst = (fy_scr as usize) * WIDTH;
         for fx_scr in x_start..x_end {
             let ix = u_fp >> 8;
-            let iy = v_fp >> 8;
+            let v_eff = if jaw_row_fp > 0 {
+                let ix_c = ix.clamp(0, (tw_i - 1).min(419)) as usize;
+                v_fp - ((jaw_row_fp * wx_lut[ix_c]) >> 8)
+            } else {
+                v_fp
+            };
+            let iy = v_eff >> 8;
             let fx = (u_fp & 255) as u32;
-            let fy = (v_fp & 255) as u32;
+            let fy = (v_eff & 255) as u32;
             u_fp += du_fp;
             v_fp += dv_fp;
 
@@ -1916,6 +1957,8 @@ pub struct NukumiPose {
     /// Subpixel screen-space offset `(dx, dy)` (e.g. fractional popup slide-in/out).
     pub sub_x: f32,
     pub sub_y: f32,
+    /// Downward chin/jaw drop coupled to vowel opening in sprite pixels (EMA order: a > e > o > i > u).
+    pub jaw_drop: f32,
 }
 
 /// What the stage knows about ぬくみ's voice and mood this frame.
@@ -1938,6 +1981,7 @@ pub struct RustNukumi {
     label_off: bool,
     mouth_w: [f32; MOUTH_KEYS.len()],
     open: f32,
+    jaw_cur: f32,
     level: f32,
     avg_level: f32,
     brow: f32,
@@ -2041,6 +2085,21 @@ fn talk_open(x: f32) -> f32 {
 
 fn key_index(k: &str) -> usize {
     MOUTH_KEYS.iter().position(|m| *m == k).unwrap_or(0)
+}
+
+/// Chin drop (sprite px at full opening) per mouth key, following Japanese EMA jaw measurements
+/// (Kawahara, Erickson & Suemitsu 2017: a > e > o > i > u).
+fn key_jaw(k: &str) -> f32 {
+    match k {
+        "a" => 3.0,
+        "e" => 2.4,
+        "o" => 2.1,
+        "i" => 1.2,
+        "u" => 0.9,
+        "t" | "r" => 1.0,
+        "f" | "s" | "sh" | "w" => 0.6,
+        _ => 0.0,
+    }
 }
 
 /// Linearly mixes plain vs raised-brow eye shapes (`0..1`) without snapping at `0.5`.
@@ -2526,6 +2585,7 @@ impl RustNukumi {
             label_off,
             mouth_w,
             open: 1.0,
+            jaw_cur: 0.0,
             level: 0.0,
             avg_level: 0.25,
             brow: 0.0,
@@ -3353,6 +3413,15 @@ impl RustNukumi {
         self.strand_swing_v += acc * DT;
         self.strand_swing = (self.strand_swing + self.strand_swing_v * DT).clamp(-6.0, 6.0);
 
+        let raw_jaw: f32 = self
+            .mouth_w
+            .iter()
+            .enumerate()
+            .map(|(i, &w)| w * key_jaw(MOUTH_KEYS[i]))
+            .sum::<f32>()
+            * self.open;
+        self.jaw_cur += (raw_jaw - self.jaw_cur) * (1.0 - (-DT / 0.040f32).exp());
+
         self.pose = NukumiPose {
             body_lean,
             head_tilt: self.head_tilt_cur,
@@ -3360,6 +3429,7 @@ impl RustNukumi {
             head_nod,
             sub_x: 0.0,
             sub_y: 0.0,
+            jaw_drop: self.jaw_cur,
         };
         (x, y, blink)
     }
@@ -4646,6 +4716,118 @@ mod tests {
         assert_eq!(px_diff(&base, &tilted, BOX_X, BOX_Y + 370, BOX_X + 420, BOX_Y + 570), 0);
         assert!(px_diff(&base, &nodded, BOX_X + 40, BOX_Y + 10, BOX_X + 380, BOX_Y + 315) > 2_000);
         assert_eq!(px_diff(&base, &nodded, BOX_X, BOX_Y + 370, BOX_X + 420, BOX_Y + 570), 0);
+    }
+
+    #[test]
+    fn jaw_drops_chin_smoothly_on_open_vowels_without_moving_headset_mic_hair_or_torso() {
+        // EMA Japanese vowel jaw-drop order (Kawahara, Erickson & Suemitsu 2017): a > e > o > i > u > n/rest.
+        assert!(key_jaw("a") > key_jaw("e"));
+        assert!(key_jaw("e") > key_jaw("o"));
+        assert!(key_jaw("o") > key_jaw("i"));
+        assert!(key_jaw("i") > key_jaw("u"));
+        assert!(key_jaw("u") > key_jaw("n"));
+        assert_eq!(key_jaw("n"), 0.0);
+        assert_eq!(key_jaw("-"), 0.0);
+
+        let a = assets().unwrap();
+        let draw = |jaw_drop: f32, scale: f32, ox: i32, oy: i32| {
+            let mut rn = RustNukumi::new(Arc::clone(&a));
+            rn.label_off = true;
+            rn.mouth_w = [0.0; MOUTH_KEYS.len()];
+            rn.mouth_w[key_index("a")] = 1.0;
+            rn.open = TALK_OPEN_MAX;
+            rn.set_pose(NukumiPose {
+                jaw_drop,
+                ..Default::default()
+            });
+            let mut buf = vec![0u8; FRAME_BYTES];
+            rn.draw_ex(&mut buf, ox, oy, scale, 0.0, 0.0, false, None);
+            buf
+        };
+
+        // Measure subpixel y of the chin bottom contour (bright face skin -> darker neck shadow).
+        let chin_edge_y = |buf: &[u8], x0: i32, x1: i32, y0: i32, y1: i32| -> f64 {
+            let row_luma = |y: i32| -> f64 {
+                let mut sum = 0.0;
+                for x in x0..x1 {
+                    let i = ((y as usize) * WIDTH + (x as usize)) * 3;
+                    sum += 0.299 * buf[i] as f64 + 0.587 * buf[i + 1] as f64 + 0.114 * buf[i + 2] as f64;
+                }
+                sum / (x1 - x0).max(1) as f64
+            };
+            let mut wy = 0.0;
+            let mut w = 0.0;
+            for y in (y0 + 1)..(y1 - 1) {
+                let drop = (row_luma(y - 1) - row_luma(y + 1)).max(0.0);
+                wy += y as f64 * drop;
+                w += drop;
+            }
+            wy / w.max(1e-6)
+        };
+
+        let still = draw(0.0, 1.0, BOX_X, BOX_Y);
+        let dropped = draw(3.0, 1.0, BOX_X, BOX_Y);
+        let chin_diff = px_diff(&still, &dropped, BOX_X + 180, BOX_Y + 286, BOX_X + 240, BOX_Y + 322);
+        assert!(chin_diff > 150, "chin/jaw shadow moves visibly ({chin_diff} px)");
+        let y0 = chin_edge_y(&still, BOX_X + 202, BOX_X + 218, BOX_Y + 292, BOX_Y + 314);
+        let y1 = chin_edge_y(&dropped, BOX_X + 202, BOX_X + 218, BOX_Y + 292, BOX_Y + 314);
+        assert!(y1 > y0 + 1.5, "chin edge moves downward ({y0:.3} -> {y1:.3})");
+
+        // Strictly untouched: headset mic tip, eyes/nose above y=270, outer side hair, lower torso.
+        assert_eq!(px_diff(&still, &dropped, BOX_X + 242, BOX_Y + 255, BOX_X + 260, BOX_Y + 269), 0, "headset mic tip untouched");
+        assert_eq!(px_diff(&still, &dropped, BOX_X, BOX_Y, BOX_X + 420, BOX_Y + 270), 0, "eyes and nose untouched");
+        assert_eq!(px_diff(&still, &dropped, BOX_X, BOX_Y, BOX_X + 130, BOX_Y + 570), 0, "left outer hair untouched");
+        assert_eq!(px_diff(&still, &dropped, BOX_X + 290, BOX_Y, BOX_X + 420, BOX_Y + 570), 0, "right outer hair untouched");
+        assert_eq!(px_diff(&still, &dropped, BOX_X, BOX_Y + 370, BOX_X + 420, BOX_Y + 570), 0, "lower torso untouched");
+
+        // MC_SCALE (0.52, mip2 path) also drops the chin smoothly downward.
+        let (mx, my) = crate::layout::mc_park();
+        let sc = crate::layout::MC_SCALE;
+        let mc_still = draw(0.0, sc, mx, my);
+        let mc_drop = draw(3.0, sc, mx, my);
+        let cx0 = mx + (180.0 * sc).floor() as i32;
+        let cx1 = mx + (240.0 * sc).ceil() as i32;
+        let cy0 = my + (286.0 * sc).floor() as i32;
+        let cy1 = my + (322.0 * sc).ceil() as i32;
+        assert!(px_diff(&mc_still, &mc_drop, cx0, cy0, cx1, cy1) > 40, "mip2 chin moves");
+        let ex0 = mx + (202.0 * sc).floor() as i32;
+        let ex1 = mx + (218.0 * sc).ceil() as i32;
+        let ey0 = my + (292.0 * sc).floor() as i32;
+        let ey1 = my + (314.0 * sc).ceil() as i32;
+        let my0 = chin_edge_y(&mc_still, ex0, ex1, ey0, ey1);
+        let my1 = chin_edge_y(&mc_drop, ex0, ex1, ey0, ey1);
+        assert!(my1 > my0 + 0.7, "mip2 chin edge moves down ({my0:.3} -> {my1:.3})");
+    }
+
+    /// `RUST_NUKUMI_DUMP=/dir cargo test --release dump_nukumi_jaw_drop_sheet -- --ignored`
+    #[test]
+    #[ignore]
+    fn dump_nukumi_jaw_drop_sheet() {
+        let Some(dir) = std::env::var_os("RUST_NUKUMI_DUMP") else { return };
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = assets().unwrap();
+        for (tag, key, open, jaw) in [
+            ("rest", "-", 1.0f32, 0.0f32),
+            ("a_still", "a", TALK_OPEN_MAX, 0.0),
+            ("a_jaw", "a", TALK_OPEN_MAX, key_jaw("a") * TALK_OPEN_MAX),
+            ("e_jaw", "e", TALK_OPEN_MAX, key_jaw("e") * TALK_OPEN_MAX),
+            ("o_jaw", "o", TALK_OPEN_MAX, key_jaw("o") * TALK_OPEN_MAX),
+            ("u_jaw", "u", TALK_OPEN_MAX, key_jaw("u") * TALK_OPEN_MAX),
+        ] {
+            let mut rn = RustNukumi::new(Arc::clone(&a));
+            rn.label_off = true;
+            rn.mouth_w = [0.0; MOUTH_KEYS.len()];
+            rn.mouth_w[key_index(key)] = 1.0;
+            rn.open = open;
+            rn.set_pose(NukumiPose { jaw_drop: jaw, ..Default::default() });
+            let mut buf = vec![0u8; FRAME_BYTES];
+            for px in buf.chunks_mut(3) { px.copy_from_slice(&[34, 38, 52]); }
+            rn.draw_ex(&mut buf, BOX_X, BOX_Y, 1.0, 0.0, 0.0, false, None);
+            let mut out = format!("P6\n{} {}\n255\n", WIDTH, HEIGHT).into_bytes();
+            out.extend_from_slice(&buf);
+            std::fs::write(dir.join(format!("jaw_{tag}.ppm")), out).unwrap();
+        }
     }
 
     /// `RUST_NUKUMI_DUMP=/dir cargo test --release dump_nukumi_expression_sheet -- --ignored`
