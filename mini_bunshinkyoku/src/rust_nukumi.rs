@@ -1139,12 +1139,24 @@ fn lerp_shape(a: &Shape, b: &Shape, t: f32) -> Shape {
     }
 }
 
-/// Squashes the shape vertically around its anchor (mouth opening by loudness).
-fn scale_y(shape: &Shape, sy: f32) -> Shape {
+/// Scales a mouth key around its anchor (`sy` vertically, plus gentle horizontal puckering on
+/// rounded vowels `u`/`w`/`o`/`sh` so quiet speech keeps a round pucker instead of flattening).
+fn scale_mouth(shape: &Shape, key: &str, sy: f32) -> Shape {
+    let sx = match key {
+        "u" | "w" => 0.72 + 0.28 * sy,
+        "o" => 0.78 + 0.22 * sy,
+        "sh" => 0.88 + 0.12 * sy,
+        _ => 1.0,
+    };
+    let ax = shape.anchor[0];
     let ay = shape.anchor[1];
     let f = |p: &Vec<Vec<[f32; 2]>>| -> Vec<Vec<[f32; 2]>> {
         p.iter()
-            .map(|q| q.iter().map(|v| [v[0], ay + (v[1] - ay) * sy]).collect())
+            .map(|q| {
+                q.iter()
+                    .map(|v| [ax + (v[0] - ax) * sx, ay + (v[1] - ay) * sy])
+                    .collect()
+            })
             .collect()
     };
     let ops = shape
@@ -1158,7 +1170,23 @@ fn scale_y(shape: &Shape, sy: f32) -> Shape {
             } => {
                 let paint = match paint {
                     Paint::Linear(g, s) => Paint::Linear(
-                        [g[0], ay + (g[1] - ay) * sy, g[2], ay + (g[3] - ay) * sy],
+                        [
+                            ax + (g[0] - ax) * sx,
+                            ay + (g[1] - ay) * sy,
+                            ax + (g[2] - ax) * sx,
+                            ay + (g[3] - ay) * sy,
+                        ],
+                        s.clone(),
+                    ),
+                    Paint::Radial(g, s) => Paint::Radial(
+                        [
+                            ax + (g[0] - ax) * sx,
+                            ay + (g[1] - ay) * sy,
+                            g[2] * sx.min(sy),
+                            ax + (g[3] - ax) * sx,
+                            ay + (g[4] - ay) * sy,
+                            g[5] * sx.max(sy),
+                        ],
                         s.clone(),
                     ),
                     other => other.clone(),
@@ -1180,6 +1208,12 @@ fn scale_y(shape: &Shape, sy: f32) -> Shape {
         anchor: shape.anchor,
         ops,
     }
+}
+
+/// Squashes the shape vertically around its anchor (mouth opening by loudness).
+#[allow(dead_code)]
+fn scale_y(shape: &Shape, sy: f32) -> Shape {
+    scale_mouth(shape, "", sy)
 }
 
 // ---------------------------------------------------------------- raster
@@ -1992,14 +2026,13 @@ const SHEEN_SECS: f32 = 2.6;
 const BACK_GLOW: f32 = 0.24;
 const LIP_AHEAD_MS: u32 = 45;
 
-/// 話す口: the widest her lips part while talking (1.0 = the baked Canvas key, which gapes to the
-/// throat and tongue). A composed host speaks with small, unhurried lips.
-pub const TALK_OPEN_MAX: f32 = 0.62;
+/// 話す口: the widest her lips part while talking against the composed Canvas vowel keys.
+pub const TALK_OPEN_MAX: f32 = 0.92;
 /// 待つ顔: resting lid drop and faint closed smile while she waits between lines.
 pub const WAIT_LID: f32 = 0.14;
 pub const WAIT_SMILE: f32 = 0.22;
-/// Least opening on a voiced mora, so lip-sync still reads at MC scale.
-const TALK_OPEN_MIN: f32 = 0.30;
+/// Least opening on a voiced mora, so lip-sync still reads at MC scale without flattening lips.
+const TALK_OPEN_MIN: f32 = 0.48;
 
 /// Maps a raw opening `x` in 0..1 (loudness × mora depth) into her composed talking range.
 fn talk_open(x: f32) -> f32 {
@@ -3394,8 +3427,8 @@ impl RustNukumi {
                 let sy = self.open;
                 let (ma, mb) = if (sy - 1.0).abs() > 0.02 {
                     (
-                        scale_y(ma, if i0 == 0 { 1.0 } else { sy }),
-                        scale_y(mb, if i1 == 0 { 1.0 } else { sy }),
+                        scale_mouth(ma, MOUTH_KEYS[i0], if i0 == 0 { 1.0 } else { sy }),
+                        scale_mouth(mb, MOUTH_KEYS[i1], if i1 == 0 { 1.0 } else { sy }),
                     )
                 } else {
                     (ma.clone(), mb.clone())
@@ -3535,11 +3568,11 @@ mod tests {
         for i in 0..MOUTH_KEYS.len() {
             let k1 = MOUTH_KEYS[i];
             let m1 = a.mouth.get(k1).unwrap();
-            let d1 = deform_mouth(&scale_y(m1, if i == 0 { 1.0 } else { 0.45 }), &face);
+            let d1 = deform_mouth(&scale_mouth(m1, k1, if i == 0 { 1.0 } else { 0.45 }), &face);
             for j in (i + 1)..MOUTH_KEYS.len() {
                 let k2 = MOUTH_KEYS[j];
                 let m2 = a.mouth.get(k2).unwrap();
-                let d2 = deform_mouth(&scale_y(m2, 0.45), &face);
+                let d2 = deform_mouth(&scale_mouth(m2, k2, 0.45), &face);
                 assert!(compatible(m1, m2), "raw mouth pair ({k1}, {k2}) must be vertex-compatible");
                 assert!(
                     compatible(&d1, &d2),
@@ -3765,7 +3798,7 @@ mod tests {
 
     #[test]
     fn talking_lips_stay_small_and_the_hanging_canine_is_gone() {
-        // 八重歯: the raw Canvas keys do have the spike; every loaded key has none left.
+        // 八重歯: both raw baked Canvas keys and loaded keys now have a uniform rounded tooth line.
         let raw = std::fs::read_to_string(
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/rust_nukumi/gingham_parts.txt"),
         )
@@ -3776,10 +3809,10 @@ mod tests {
                 assert!(yaeba_spikes(sh).is_empty(), "mouth {k} still has a hanging canine");
             }
         }
-        // The untrimmed `e` key from the file does have one (so the check above is not vacuous).
+        // Raw baked `e` key itself has no canine spike now.
         let e_start = raw.find("S mouth e ").unwrap();
         let e_end = e_start + raw[e_start..].find("\nend").unwrap();
-        let mut e_shape = Shape { anchor: [210.0, 261.12], ops: Vec::new() };
+        let mut e_shape = Shape { anchor: [210.0, 260.0], ops: Vec::new() };
         let mut open: Option<(Paint, Vec<Vec<[f32; 2]>>)> = None;
         for line in raw[e_start..e_end].lines() {
             let mut it = line.split_whitespace();
@@ -3807,8 +3840,37 @@ mod tests {
                 _ => {}
             }
         }
-        assert!(!yaeba_spikes(&e_shape).is_empty(), "the baked `e` key has the canine spike");
-        assert!(yaeba_spikes(&trim_yaeba(e_shape)).is_empty());
+        assert!(yaeba_spikes(&e_shape).is_empty(), "raw baked `e` key has uniform teeth");
+
+        // `trim_yaeba` itself still strips a synthetic hanging canine spike if any legacy asset has one.
+        let synthetic_spike = Shape {
+            anchor: [210.0, 260.0],
+            ops: vec![Op::Fill {
+                evenodd: false,
+                paint: Paint::Solid([250.0, 245.0, 240.0, 1.0]),
+                polys: vec![vec![
+                    [196.0, 250.0], [224.0, 250.0], [224.0, 255.0],
+                    [220.0, 255.0], [216.0, 255.0], [212.0, 255.0],
+                    [208.0, 255.0], [204.0, 255.0], [201.0, 255.0],
+                    [199.5, 258.5], [198.0, 255.0], [196.0, 255.0],
+                ]],
+            }],
+        };
+        assert!(!yaeba_spikes(&synthetic_spike).is_empty(), "synthetic spike detected");
+        assert!(yaeba_spikes(&trim_yaeba(synthetic_spike)).is_empty(), "trim_yaeba removes spike");
+
+        // Rounded vowels `u` and `o` stay narrower than `a` and `e` even at TALK_OPEN_MIN.
+        let mouth_width = |key: &str, sy: f32| -> f32 {
+            let s = scale_mouth(a.mouth.get(key).unwrap(), key, sy);
+            let mut bd = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+            shape_bounds(&[&s], &mut bd);
+            bd[2] - bd[0]
+        };
+        let w_u = mouth_width("u", TALK_OPEN_MIN);
+        let w_o = mouth_width("o", TALK_OPEN_MIN);
+        let w_a = mouth_width("a", TALK_OPEN_MIN);
+        let w_e = mouth_width("e", TALK_OPEN_MIN);
+        assert!(w_u < w_o && w_o < w_a && w_a < w_e, "vowel width order u({w_u}) < o({w_o}) < a({w_a}) < e({w_e})");
 
         // Lips: a loud, deep line never parts them past TALK_OPEN_MAX, and they still move.
         let mut rn = RustNukumi::new(assets().unwrap());
@@ -3837,7 +3899,7 @@ mod tests {
         }
         assert!(hi <= TALK_OPEN_MAX + 1e-3, "widest {hi}");
         assert!(hi - lo > 0.12, "lips still move: {lo}..{hi}");
-        assert!(lo >= 0.25, "voiced morae still part the lips: {lo}");
+        assert!(lo >= 0.40, "voiced morae still part the lips: {lo}");
     }
 
     /// 話す口 preview: `RUST_NUKUMI_DUMP=/dir cargo test --release dump_nukumi_talk_sheet -- --ignored`
