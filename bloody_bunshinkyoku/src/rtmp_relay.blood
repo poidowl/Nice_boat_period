@@ -1,0 +1,362 @@
+/// Zero-`ps`-leakage local RTMP -> RTMPS (`openssl s_client`) proxy.
+/// `ffmpeg` publishes to `rtmp://127.0.0.1:<port>/<app>/<same_len_dummy_key>`.
+/// This relay passes the 3,073-byte C0/C1/C2 handshake verbatim and swaps every occurrence of
+/// `dummy_key` across split TCP read boundaries with `Secret<Vec<u8>>` before wiping on shutdown.
+namespace bloody_bunshinkyoku.rtmp_relay;
+
+pub const RTMP_HANDSHAKE_BYTES: u64 = 3073u64
+pub const COMMAND_SCAN_WINDOW_BYTES: u64 = 131072u64
+
+pub struct KeyScrubber {
+    pub total_in: u64,
+    pub work: Vec<u8>,
+}
+
+pub fn new_scrubber() -> KeyScrubber {
+    KeyScrubber {
+        total_in: 0u64,
+        work: Vec.with_capacity(1024u64),
+    }
+}
+
+pub fn replace_in_place(mut buf: [u8], dummy: [u8], real_key: [u8]) {
+    let klen = dummy.len()
+    if klen == 0u64 || klen != real_key.len() || buf.len() < klen {
+        return
+    }
+    let i: u64 = 0u64
+    while i + klen <= buf.len() {
+        let matched = for j in 0..klen {
+            if buf[i + j] != dummy[j] { break false }
+        } else {
+            true
+        }
+        if matched {
+            for j in 0..klen {
+                buf[i + j] = real_key[j]
+            }
+            i += klen
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+pub fn longest_suffix_matching_prefix(buf: [u8], pattern: [u8]) -> u64 {
+    if buf.len() == 0u64 || pattern.len() <= 1u64 {
+        return 0u64
+    }
+    let max_k = if pattern.len() - 1u64 < buf.len() { pattern.len() - 1u64 } else { buf.len() }
+    let k = max_k
+    while k >= 1u64 {
+        let base = buf.len() - k
+        let matched = for j in 0..k {
+            if buf[base + j] != pattern[j] { break false }
+        } else {
+            true
+        }
+        if matched { return k }
+        k -= 1u64
+    }
+    0u64
+}
+
+/// Process one TCP chunk (or final flush with `is_eof = true`), holding back only a trailing prefix match.
+pub fn scrub_chunk(
+    mut sc: KeyScrubber,
+    chunk: [u8],
+    dummy: [u8],
+    real_key: [u8],
+    is_eof: bool,
+) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(chunk.len() + sc.work.len())
+    if is_eof {
+        if sc.work.len() > 0u64 {
+            replace_in_place(mut sc.work, dummy, real_key)
+            for i in 0..sc.work.len() { out.push(sc.work[i]) }
+            sc.work.clear()
+        }
+        return out
+    }
+    let start_off: u64 = 0u64
+    if sc.total_in < RTMP_HANDSHAKE_BYTES {
+        let rem = RTMP_HANDSHAKE_BYTES - sc.total_in
+        let take = if rem < chunk.len() { rem } else { chunk.len() }
+        for i in 0..take {
+            out.push(chunk[i])
+        }
+        sc.total_in += take
+        start_off = take
+        if start_off >= chunk.len() {
+            return out
+        }
+    }
+
+    let post_hs = sc.total_in - RTMP_HANDSHAKE_BYTES
+    if post_hs < COMMAND_SCAN_WINDOW_BYTES && dummy.len() > 0u64 && dummy.len() == real_key.len() {
+        for i in start_off..chunk.len() {
+            sc.work.push(chunk[i])
+        }
+        sc.total_in += chunk.len() - start_off
+        replace_in_place(mut sc.work, dummy, real_key)
+        let hold = longest_suffix_matching_prefix(sc.work.view_of(), dummy)
+        let flush_len = sc.work.len() - hold
+        for i in 0..flush_len {
+            out.push(sc.work[i])
+        }
+        if hold == 0u64 {
+            sc.work.clear()
+        } else if flush_len > 0u64 {
+            let kept: Vec<u8> = Vec.with_capacity(hold)
+            for i in flush_len..sc.work.len() {
+                kept.push(sc.work[i])
+            }
+            sc.work = kept
+        }
+    } else {
+        if sc.work.len() > 0u64 {
+            replace_in_place(mut sc.work, dummy, real_key)
+            for i in 0..sc.work.len() { out.push(sc.work[i]) }
+            sc.work.clear()
+        }
+        for i in start_off..chunk.len() {
+            out.push(chunk[i])
+        }
+        sc.total_in += chunk.len() - start_off
+    }
+    out
+}
+
+@overflow(wrap)
+pub fn generate_same_len_dummy(key_len: u64, seed_nonce: u64) -> str {
+    let alpha: [u8] = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789"
+    let out: Vec<u8> = Vec.with_capacity(key_len)
+    if key_len >= 10u64 {
+        let pfx: [u8] = "__NBK_"
+        for i in 0..pfx.len() { out.push(pfx[i]) }
+    }
+    let st = seed_nonce ^ 0x9E3779B97F4A7C15u64
+    if st == 0u64 { st = 0x5EEDCAFE12345678u64 }
+    while out.len() < key_len {
+        st = st ^ (st >> 12u64)
+        st = st ^ (st << 25u64)
+        st = st ^ (st >> 27u64)
+        let idx = (st * 0x2545F4914F6CDD1Du64) % alpha.len()
+        out.push(alpha[idx])
+    }
+    std.sys.decode_utf8_lossy(out)
+}
+
+pub fn bind_local_relay(
+    app: str,
+    key_len: u64,
+    seed_nonce: u64,
+) -> (std.os.Fd, u16, str, str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let addr = std.sys.SocketAddr.parse_ip("127.0.0.1", 0u16) catch {
+        std.Malformed { .. } => { fail std.sys.io(std.sys.IoKind.Invalid, "127.0.0.1") }
+    }
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 8i32 })?
+    let port = std.sys.Net.local_port(listener) catch {
+        e => {
+            std.sys.Net.close_quiet(move listener)
+            fail e
+        }
+    }
+    let dummy = generate_same_len_dummy(key_len, seed_nonce)
+    let url = "rtmp://127.0.0.1:${port}/${app}/${dummy}"
+    (listener, port, dummy, url)
+}
+
+fn str_bytes_copy(s: str) -> Vec<u8> {
+    let b: [u8] = s
+    let out: Vec<u8> = Vec.with_capacity(b.len())
+    for i in 0..b.len() { out.push(b[i]) }
+    out
+}
+
+fn scrub_with_secret(
+    secret: std.crypto.Secret<Vec<u8>>,
+    mut sc: KeyScrubber,
+    chunk: [u8],
+    dummy: [u8],
+) -> Vec<u8> {
+    std.crypto.Secret.with_bytes(secret) { real_k =>
+        scrub_chunk(mut sc, chunk, dummy, real_k, false)
+    }
+}
+
+fn scrub_flush_secret(
+    secret: std.crypto.Secret<Vec<u8>>,
+    mut sc: KeyScrubber,
+    dummy: [u8],
+) -> Vec<u8> {
+    let empty_buf: Vec<u8> = Vec.new()
+    std.crypto.Secret.with_bytes(secret) { real_k =>
+        scrub_chunk(mut sc, empty_buf.view_of(), dummy, real_k, true)
+    }
+}
+
+fn send_all_ok(fd: std.os.Fd, data: [u8]) -> bool needs { std.sys.Net } {
+    std.sys.Net.send(fd, data) catch {
+        std.sys.IoError { .. } => { return false }
+    }
+    true
+}
+
+fn accept_and_close_listener(
+    move listener_fd: std.os.Fd,
+) -> Option<std.os.Fd> needs { std.sys.Net } {
+    let accepted: Option<std.os.Fd> = try {
+        Option.Some(std.sys.Net.accept(listener_fd)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None
+    }
+    // Immediately close listener so no second local process can connect.
+    std.sys.Net.close_quiet(move listener_fd)
+    accepted
+}
+
+priv fn shutdown_write_quiet(fd: std.os.Fd) -> bool needs { std.sys.Net } {
+    std.sys.Net.shutdown_write(fd) catch {
+        std.sys.IoError { .. } => { return false }
+    }
+    true
+}
+
+priv fn write_child_quiet(mut child: std.sys.IoChild, data: [u8]) -> bool {
+    child.write_all(data) catch {
+        std.sys.IoError { .. } => { return false }
+    }
+    true
+}
+
+priv fn relay_tls_loop(
+    client_fd: std.os.Fd,
+    host: str,
+    port: u16,
+    secret: std.crypto.Secret<Vec<u8>>,
+    dummy_bytes: [u8],
+    stop_flag: std.sync.Atomic<bool>,
+) needs { std.sys.Net, std.sys.Process } {
+    let args: Vec<str> = Vec.new()
+    args.push("s_client")
+    args.push("-quiet")
+    args.push("-servername")
+    args.push(host.clone())
+    args.push("-connect")
+    args.push("${host}:${port}")
+    let cmd = std.sys.Command {
+        program: "openssl",
+        args: args,
+        cwd: "",
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Null,
+        timeout_ns: 0u64,
+    }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch {
+        std.sys.IoError { .. } => { return }
+    }
+    let sc = new_scrubber()
+    let rx_buf = std.bytes.Bytes.with_capacity(8192u64)
+    let down_buf = std.bytes.Bytes.with_capacity(8192u64)
+    loop {
+        if stop_flag.load(std.sync.Ordering.Relaxed) { break }
+        rx_buf.clear()
+        let n = std.sys.Net.recv(client_fd, mut rx_buf) catch {
+            std.sys.IoError { .. } => 0u64
+        }
+        if n == 0u64 {
+            let tail = scrub_flush_secret(secret, mut sc, dummy_bytes)
+            if tail.len() > 0u64 {
+                let _ = write_child_quiet(mut child, tail.view_of())
+            }
+            break
+        }
+        let out_bytes = scrub_with_secret(secret, mut sc, rx_buf.view_of(), dummy_bytes)
+        if out_bytes.len() > 0u64 {
+            if !write_child_quiet(mut child, out_bytes.view_of()) { break }
+        }
+        down_buf.clear()
+        let dn = child.read_stdout_within(mut down_buf, 1000000u64) catch {
+            std.sys.IoError { .. } => 0u64
+        }
+        if dn > 0u64 {
+            if !send_all_ok(client_fd, down_buf.view_of()) { break }
+        }
+    }
+    child.abort()
+}
+
+priv fn relay_tcp_stream(
+    client_fd: std.os.Fd,
+    upstream_fd: std.os.Fd,
+    secret: std.crypto.Secret<Vec<u8>>,
+    dummy_bytes: [u8],
+    stop_flag: std.sync.Atomic<bool>,
+) needs { std.sys.Net } {
+    let sc = new_scrubber()
+    let rx_buf = std.bytes.Bytes.with_capacity(8192u64)
+    loop {
+        if stop_flag.load(std.sync.Ordering.Relaxed) { break }
+        rx_buf.clear()
+        let n = std.sys.Net.recv(client_fd, mut rx_buf) catch {
+            std.sys.IoError { .. } => 0u64
+        }
+        if n == 0u64 {
+            let tail = scrub_flush_secret(secret, mut sc, dummy_bytes)
+            if tail.len() > 0u64 {
+                let _ = send_all_ok(upstream_fd, tail.view_of())
+            }
+            break
+        }
+        let out_bytes = scrub_with_secret(secret, mut sc, rx_buf.view_of(), dummy_bytes)
+        if out_bytes.len() > 0u64 {
+            if !send_all_ok(upstream_fd, out_bytes.view_of()) { break }
+        }
+    }
+    let _ = shutdown_write_quiet(upstream_fd)
+}
+
+priv fn relay_tcp_loop(
+    client_fd: std.os.Fd,
+    host: str,
+    port: u16,
+    secret: std.crypto.Secret<Vec<u8>>,
+    dummy_bytes: [u8],
+    stop_flag: std.sync.Atomic<bool>,
+) needs { std.sys.Net } {
+    let up_addr = std.sys.SocketAddr.parse_ip(host, port) catch {
+        std.Malformed { .. } => { return }
+    }
+    let upstream_opt: Option<std.os.Fd> = try {
+        Option.Some(std.sys.Net.connect(up_addr, .None)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None
+    }
+    if move upstream_opt is .Some(upstream_fd) {
+        relay_tcp_stream(client_fd, upstream_fd, secret, dummy_bytes, stop_flag)
+        std.sys.Net.close_quiet(move upstream_fd)
+    }
+}
+
+/// Accept one local `ffmpeg` RTMP client, close the listener immediately, swap `dummy_key` -> `Secret`
+/// in memory, forward over `openssl s_client` (TLS) or plain TCP, and wipe the secret before returning.
+pub fn run_relay_session(
+    move listener_fd: std.os.Fd,
+    move ep: bloody_bunshinkyoku.obs_import.SecureRtmpEndpoint,
+    dummy_key: str,
+    stop_flag: std.sync.Atomic<bool>,
+) needs { std.sys.Net, std.sys.Process } {
+    let (tls, host, port, secret_key) = bloody_bunshinkyoku.obs_import.into_parts(move ep)
+    let client_opt = accept_and_close_listener(move listener_fd)
+    if move client_opt is .Some(client_fd) {
+        let dummy_bytes = str_bytes_copy(dummy_key)
+        if tls {
+            relay_tls_loop(client_fd, host, port, secret_key, dummy_bytes.view_of(), stop_flag)
+        } else {
+            relay_tcp_loop(client_fd, host, port, secret_key, dummy_bytes.view_of(), stop_flag)
+        }
+        std.sys.Net.close_quiet(move client_fd)
+    }
+    std.crypto.Secret.wipe(move secret_key)
+}

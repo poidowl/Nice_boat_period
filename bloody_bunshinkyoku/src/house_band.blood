@@ -1,0 +1,257 @@
+/// Late-Night Show Live House Band (`バンマス`) synthesized natively at 48 kHz
+/// through `orphan.gvox.txt` + `FS01 + Sparkless v2` with musical pitch contours
+/// and smooth log-Hz portamento — zero external WAV files required.
+namespace bloody_bunshinkyoku.house_band;
+
+pub const HOUSE_BAND_SPEAKER: str = "バンマス"
+pub const HOUSE_BAND_BRAIN: str = "House Band / FS01 Brass"
+
+pub fn is_house_band(speaker: str) -> bool {
+    let s = speaker.trim()
+    if s.is_empty() { return false }
+    s.eq(HOUSE_BAND_SPEAKER)
+        || s.eq("生バンド")
+        || s.eq("ハウスバンド")
+        || s.contains("バンマス")
+        || s.contains("生バンド")
+}
+
+pub fn house_band_enabled(work_dir: str, env_val: str) -> bool needs { std.sys.Fs } {
+    if !bloody_bunshinkyoku.roles.env_flag_allows(env_val) { return false }
+    let off = std.sys.Fs.exists("${work_dir}/house_band.off") catch {
+        std.sys.IoError { .. } => false
+    }
+    !off
+}
+
+@derive(Copy, Eq)
+pub enum BandCue {
+    Rimshot,
+    SadTrombone,
+    Fanfare,
+    KoBrass,
+    WalkOn,
+    Drumroll,
+    Outro,
+    Opener,
+    Kanedarai,
+    YoseDebayashi,
+    QuizJackpot,
+    VaudevilleCancan,
+    BestTen,
+    Kusudama,
+    Harisen,
+    BonMawari,
+    Eyecatch,
+    RescueSwing,
+    CurtainCall,
+}
+
+pub fn cue_as_str(cue: BandCue) -> str {
+    match cue {
+        .Rimshot => "rimshot",
+        .SadTrombone => "sad_trombone",
+        .Fanfare => "fanfare",
+        .KoBrass => "ko_brass",
+        .WalkOn => "walk_on",
+        .Drumroll => "drumroll",
+        .Outro => "outro",
+        .Opener => "opener",
+        .Kanedarai => "kanedarai",
+        .YoseDebayashi => "yose",
+        .QuizJackpot => "jackpot",
+        .VaudevilleCancan => "cancan",
+        .BestTen => "best_ten",
+        .Kusudama => "kusudama",
+        .Harisen => "harisen",
+        .BonMawari => "bon_mawari",
+        .Eyecatch => "eyecatch",
+        .RescueSwing => "rescue_swing",
+        .CurtainCall => "curtain_call",
+    }
+}
+
+priv fn ascii_lower_trim(raw: str) -> str {
+    let t = raw.trim()
+    let bs: [u8] = t
+    let out = std.bytes.Bytes.with_capacity(bs.len())
+    for i in 0..bs.len() {
+        let c = bs[i]
+        out.push_byte(if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c })
+    }
+    out.to_str() catch { std.Malformed { .. } => t.clone() }
+}
+
+pub fn cue_from_tag(tag: str) -> Option<BandCue> {
+    let t = ascii_lower_trim(tag)
+    if t.eq("rimshot") || t.eq("badum") || t.eq("tsukkomi") { return Option.Some(BandCue.Rimshot) }
+    if t.eq("sad_trombone") || t.eq("trombone") || t.eq("wahwah") || t.eq("fumble") { return Option.Some(BandCue.SadTrombone) }
+    if t.eq("fanfare") || t.eq("unveil") || t.eq("finale") { return Option.Some(BandCue.Fanfare) }
+    if t.eq("ko_brass") || t.eq("brass") || t.eq("ko") || t.eq("arena") { return Option.Some(BandCue.KoBrass) }
+    if t.eq("walk_on") || t.eq("walkon") || t.eq("swing") || t.eq("comment") { return Option.Some(BandCue.WalkOn) }
+    if t.eq("drumroll") || t.eq("roll") || t.eq("suspense") { return Option.Some(BandCue.Drumroll) }
+    if t.eq("outro") || t.eq("bumper") || t.eq("closing") || t.eq("moueewa") { return Option.Some(BandCue.Outro) }
+    if t.eq("opener") || t.eq("curtain") || t.eq("showtime") || t.eq("intro") { return Option.Some(BandCue.Opener) }
+    if t.eq("kanedarai") || t.eq("tarai") || t.eq("zukkoke") || t.eq("dorifu") { return Option.Some(BandCue.Kanedarai) }
+    if t.eq("yose") || t.eq("yose_debayashi") || t.eq("debayashi") || t.eq("shoten") || t.eq("zabuton") { return Option.Some(BandCue.YoseDebayashi) }
+    if t.eq("jackpot") || t.eq("quiz") || t.eq("gameshow") || t.eq("bingo") { return Option.Some(BandCue.QuizJackpot) }
+    if t.eq("cancan") || t.eq("vaudeville") || t.eq("cabaret") || t.eq("galop") { return Option.Some(BandCue.VaudevilleCancan) }
+    if t.eq("best_ten") || t.eq("bestten") || t.eq("patapata") || t.eq("solari") || t.eq("ranking") { return Option.Some(BandCue.BestTen) }
+    if t.eq("kusudama") || t.eq("taremaku") || t.eq("kusudama_open") || t.eq("celebrate") { return Option.Some(BandCue.Kusudama) }
+    if t.eq("harisen") || t.eq("smack") || t.eq("hari") || t.eq("slap_fan") { return Option.Some(BandCue.Harisen) }
+    if t.eq("bon_mawari") || t.eq("bonmawari") || t.eq("turntable") || t.eq("teardown") || t.eq("next_act") { return Option.Some(BandCue.BonMawari) }
+    if t.eq("eyecatch") || t.eq("eye_catch") || t.eq("cm_bumper") || t.eq("intermission") || t.eq("station_id") { return Option.Some(BandCue.Eyecatch) }
+    if t.eq("rescue_swing") || t.eq("rescue") || t.eq("save_swing") || t.eq("bailout") || t.eq("donmai") { return Option.Some(BandCue.RescueSwing) }
+    if t.eq("curtain_call") || t.eq("curtaincall") || t.eq("bow") || t.eq("ojigi") || t.eq("grand_finale") { return Option.Some(BandCue.CurtainCall) }
+    Option.None
+}
+
+/// Resolve a `BandCue` from an explicit `band_cue` tag or from display text keywords.
+pub fn resolve_band_cue(explicit_tag: str, text: str) -> BandCue {
+    if cue_from_tag(explicit_tag) is .Some(c) {
+        return c
+    }
+    if text.contains("わぁ") || text.contains("とほほ") || text.contains("トロンボーン") {
+        return BandCue.SadTrombone
+    }
+    if text.contains("ぱーん") || text.contains("ファンファーレ") {
+        return BandCue.Fanfare
+    }
+    if text.contains("たらい") || text.contains("ずっこけ") {
+        return BandCue.Kanedarai
+    }
+    if text.contains("てけれつ") || text.contains("よいしょ") {
+        return BandCue.YoseDebayashi
+    }
+    if text.contains("はりせん") || text.contains("すぱーん") {
+        return BandCue.Harisen
+    }
+    BandCue.Rimshot
+}
+
+/// Curated vocal-brass scat script `(display_subtitle, kana_reading, musical_hz_keypoints)`.
+pub fn band_score_for(cue: BandCue) -> (str, str, Vec<f64>) {
+    let hz: Vec<f64> = Vec.new()
+    match cue {
+        .Rimshot => {
+            hz.push(196.0); hz.push(146.8); hz.push(329.6); hz.push(392.0)
+            ("♪ダダン、チーン！", "だだん、ちーん", hz)
+        }
+        .SadTrombone => {
+            hz.push(246.9); hz.push(233.1); hz.push(220.0); hz.push(196.0)
+            ("♪ワァ、ワァ、ワァ、ワァァー…", "わー、わー、わー、わーあー", hz)
+        }
+        .Fanfare => {
+            hz.push(261.6); hz.push(329.6); hz.push(392.0); hz.push(523.3)
+            ("♪パパパ、パーン！", "ぱぱぱ、ぱーん", hz)
+        }
+        .KoBrass => {
+            hz.push(174.6); hz.push(220.0); hz.push(261.6); hz.push(349.2)
+            ("♪ブァババ、ジャーン！", "ぶあばば、じゃーん", hz)
+        }
+        .WalkOn => {
+            hz.push(220.0); hz.push(277.2); hz.push(329.6); hz.push(392.0)
+            ("♪シュビドゥバ、イェーイ！", "しゅびどぅば、いえーい", hz)
+        }
+        .Drumroll => {
+            hz.push(185.0); hz.push(196.0); hz.push(220.0); hz.push(392.0)
+            ("♪ドゥルルル、ジャン！", "どぅるるる、じゃん", hz)
+        }
+        .Outro => {
+            hz.push(329.6); hz.push(293.7); hz.push(261.6); hz.push(392.0)
+            ("♪パパラッパ、もうええわ！", "ぱぱらっぱ、もうええわ", hz)
+        }
+        .Opener => {
+            hz.push(261.6); hz.push(329.6); hz.push(392.0); hz.push(440.0)
+            ("♪タダダ、パパラー、開演！", "ただだ、ぱぱらー", hz)
+        }
+        .Kanedarai => {
+            hz.push(440.0); hz.push(293.7); hz.push(196.0); hz.push(146.8)
+            ("♪カーン！ズコーッ！", "かーん、ずこーっ", hz)
+        }
+        .YoseDebayashi => {
+            hz.push(293.7); hz.push(329.6); hz.push(392.0); hz.push(440.0)
+            ("♪テケレッツノパ、ヨイショ！", "てけれっつのぱ、よいしょ", hz)
+        }
+        .QuizJackpot => {
+            hz.push(392.0); hz.push(440.0); hz.push(493.9); hz.push(587.3)
+            ("♪カランカラン、大当たり！", "からんからん、ぱーん", hz)
+        }
+        .VaudevilleCancan => {
+            hz.push(293.7); hz.push(329.6); hz.push(392.0); hz.push(329.6)
+            ("♪タリラリラーン、カンカン！", "たりらりらーん、かんかん", hz)
+        }
+        .BestTen => {
+            hz.push(261.6); hz.push(311.1); hz.push(392.0); hz.push(523.3)
+            ("♪パタパタパタ、第一位！", "ぱたぱたぱた、じゃん", hz)
+        }
+        .Kusudama => {
+            hz.push(329.6); hz.push(392.0); hz.push(493.9); hz.push(587.3)
+            ("♪パン！くす玉オープン！", "ぱん、ぱぱらぱーん", hz)
+        }
+        .Harisen => {
+            hz.push(392.0); hz.push(220.0); hz.push(261.6); hz.push(196.0)
+            ("♪スパーン！ハリセン一閃！", "すぱーん、ばしっ", hz)
+        }
+        .BonMawari => {
+            hz.push(440.0); hz.push(440.0); hz.push(329.6); hz.push(261.6)
+            ("♪ピーッピーッ！盆回り転換！", "ぴーっぴーっ、じゃん", hz)
+        }
+        .Eyecatch => {
+            hz.push(261.6); hz.push(329.6); hz.push(440.0); hz.push(392.0)
+            ("♪パパラポン！文心局！", "ぱぱらぽん", hz)
+        }
+        .RescueSwing => {
+            hz.push(220.0); hz.push(261.6); hz.push(329.6); hz.push(349.2)
+            ("♪ドンマイ、スウィング復帰！", "しゅびどぅば、どんまい", hz)
+        }
+        .CurtainCall => {
+            hz.push(261.6); hz.push(329.6); hz.push(392.0); hz.push(523.3)
+            ("♪一座礼、次のコーナーへ！", "ぱぱらぱーん、よいしょ", hz)
+        }
+    }
+}
+
+/// Synthesize a 48 kHz mono `i16` House Band sting with musical log-Hz pitch portamento
+/// and kai-style `MouthSpan` timetable directly via `FS01 + Sparkless v2`.
+pub fn synthesize_band_sting(
+    genome: bloody_bunshinkyoku.gvox.GvoxGenome,
+    cue: BandCue,
+    speed_bias: f64,
+) -> (Vec<i16>, Vec<bloody_bunshinkyoku.audio.MouthSpan>, str) {
+    let (subtitle, kana, hz_curve) = band_score_for(cue)
+    let spd = bloody_bunshinkyoku.math_dsp.clamp_f64(1.08 * speed_bias, 0.80, 1.45)
+    let (frames, spans) = bloody_bunshinkyoku.japanese.synthesize_frames_and_mouth(genome, kana, -3.5, spd, 1.15)
+
+    // Impose musical brass pitch contour with smooth log-Hz portamento across active frames
+    let active_total: u64 = 0u64
+    for i in 0..frames.len() {
+        if frames[i].active { active_total += 1u64 }
+    }
+    if active_total > 0u64 && hz_curve.len() >= 2u64 {
+        let seen: u64 = 0u64
+        let log_cur = std.f64.ln(hz_curve[0])
+        for i in 0..frames.len() {
+            if frames[i].active {
+                let u = (seen.to_f64() / bloody_bunshinkyoku.math_dsp.max_f64(1.0, (active_total - 1u64).to_f64())) * (hz_curve.len() - 1u64).to_f64()
+                let idx0 = u.floor().to_u64()
+                let ii = if idx0 + 1u64 >= hz_curve.len() { hz_curve.len() - 2u64 } else { idx0 }
+                let frac = u - ii.to_f64()
+                let tgt_log = std.f64.ln(hz_curve[ii]) * (1.0 - frac) + std.f64.ln(hz_curve[ii + 1u64]) * frac
+                log_cur = log_cur + (tgt_log - log_cur) * 0.35
+                frames[i].hz = bloody_bunshinkyoku.math_dsp.clamp_f64(std.f64.exp(log_cur), 95.0, 680.0)
+                frames[i].level_db = frames[i].level_db + 1.4
+                seen += 1u64
+            }
+        }
+    }
+
+    let fs01 = bloody_bunshinkyoku.sparkless.compile_frames_to_fs01_132(frames.view_of())
+    let depth_scale = if genome.vessel31.len() > 16u64 { genome.vessel31[16] } else { 1.0 }
+    let pcm_f64 = bloody_bunshinkyoku.sparkless.decode_fs01_sparkless(fs01.view_of(), depth_scale, 108u32, false) catch {
+        bloody_bunshinkyoku.sparkless.Fs01Error.BadHeader | bloody_bunshinkyoku.sparkless.Fs01Error.BadSize => Vec.new()
+    }
+    let pcm: Vec<i16> = Vec.filled(pcm_f64.len(), 0i16)
+    bloody_bunshinkyoku.math_dsp.f64_to_pcm16_into(pcm_f64.view_of(), mut pcm)
+    (pcm, spans, subtitle)
+}

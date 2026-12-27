@@ -1,0 +1,701 @@
+/// Active `minimal` Manzai Spool & Ack Protocol (`<work>/manzai_spool/*.json` + `<work>/manzai_ack.jsonl`),
+/// per-utterance `VoiceOverride` + `<work>/manzai_speed` (`1.15` default), Osaka Manzai turn-taking
+/// `infer_manzai_entry_gap_ms` (`-130 ms` kuigimi to `+480 ms` deadpan *ma*), whitelisted `SAFE_AIZUCHI_CUES`,
+/// live kill switches, 30 s shelf `HOLD`, and linear-fuse-gated English `en` flash subtitle inspection.
+namespace bloody_bunshinkyoku.manzai;
+
+pub const HOLD_MS: u64 = 30000u64
+pub const ACK_MAX_BYTES: u64 = 524288u64 // 512 KiB
+pub const ACK_KEEP_BYTES: u64 = 131072u64 // 128 KiB
+
+pub const VOICE_RATE_MIN: f64 = 0.90
+pub const VOICE_RATE_MAX: f64 = 1.10
+pub const VOICE_HZ_MIN: f64 = 0.95
+pub const VOICE_HZ_MAX: f64 = 1.05
+pub const VOICE_BREATH_MIN: f64 = 0.80
+pub const VOICE_BREATH_MAX: f64 = 1.30
+
+pub const TALK_SPEED_DEFAULT: f64 = 1.15
+pub const TALK_SPEED_MIN: f64 = 0.80
+pub const TALK_SPEED_MAX: f64 = 1.50
+
+@derive(Copy)
+pub struct VoiceOverride {
+    pub rate: f64,
+    pub hz_scale: f64,
+    pub breath_scale: f64,
+}
+
+pub fn neutral_voice_override() -> VoiceOverride {
+    VoiceOverride { rate: 1.0, hz_scale: 1.0, breath_scale: 1.0 }
+}
+
+pub fn build_voice_override(
+    rate_opt: Option<f64>,
+    hz_opt: Option<f64>,
+    breath_opt: Option<f64>,
+) -> Option<VoiceOverride> {
+    let (ok_r, r_raw): (bool, f64) = match rate_opt { .Some(v) => (v > 0.0, v), .None => (false, 1.0) }
+    let (ok_h, h_raw): (bool, f64) = match hz_opt { .Some(v) => (v > 0.0, v), .None => (false, 1.0) }
+    let (ok_b, b_raw): (bool, f64) = match breath_opt { .Some(v) => (v > 0.0, v), .None => (false, 1.0) }
+    if !ok_r && !ok_h && !ok_b {
+        return Option.None
+    }
+    let r = if ok_r { bloody_bunshinkyoku.math_dsp.clamp_f64(r_raw, VOICE_RATE_MIN, VOICE_RATE_MAX) } else { 1.0 }
+    let h = if ok_h { bloody_bunshinkyoku.math_dsp.clamp_f64(h_raw, VOICE_HZ_MIN, VOICE_HZ_MAX) } else { 1.0 }
+    let b = if ok_b { bloody_bunshinkyoku.math_dsp.clamp_f64(b_raw, VOICE_BREATH_MIN, VOICE_BREATH_MAX) } else { 1.0 }
+    Option.Some(VoiceOverride { rate: r, hz_scale: h, breath_scale: b })
+}
+
+pub fn apply_talk_speed(v_opt: Option<VoiceOverride>, speed: f64) -> VoiceOverride {
+    let base = match v_opt {
+        .Some(v) => v,
+        .None => neutral_voice_override(),
+    }
+    if speed <= 0.0 { return base }
+    let sp = bloody_bunshinkyoku.math_dsp.clamp_f64(speed, TALK_SPEED_MIN, TALK_SPEED_MAX)
+    VoiceOverride {
+        rate: base.rate * sp,
+        hz_scale: base.hz_scale,
+        breath_scale: base.breath_scale,
+    }
+}
+
+@derive(Copy, Eq)
+pub enum LineKind {
+    Llm,
+    Mc,
+    Band,
+}
+
+pub fn line_kind_src_tag(k: LineKind) -> str {
+    match k {
+        .Llm => "manzai_llm",
+        .Mc => "manzai_mc",
+        .Band => "manzai_band",
+    }
+}
+
+pub struct ManzaiLine {
+    pub seq: u64,
+    pub round: u64,
+    pub speaker: str,
+    pub text: str,
+    pub kind: LineKind,
+    pub brain: str,
+    pub topic: str,
+    pub role: str,
+    pub voice: Option<VoiceOverride>,
+    pub model: str,
+    pub spec: str,
+    pub machine: str,
+    pub tok_s: f64,
+    pub ttft_ms: f64,
+    pub emotion: str,
+    pub sfx_cue: str,
+    pub has_zh_start: bool,
+    pub zh_start: f64,
+    pub leak_lang: str,
+    pub en: str,
+    pub en_beep: str,
+    pub has_gap_ms: bool,
+    pub gap_ms: i32,
+    pub tendon_rate: f64,
+    pub aizuchi: str,
+    pub band_cue: str,
+}
+
+priv fn hex_digit_val(b: u8) -> i32 {
+    if b >= 48u8 && b <= 57u8 { return (b - 48u8).to_i32() }
+    if b >= 65u8 && b <= 70u8 { return (b - 65u8 + 10u8).to_i32() }
+    if b >= 97u8 && b <= 102u8 { return (b - 97u8 + 10u8).to_i32() }
+    -1i32
+}
+
+priv fn push_utf8_cp(mut b: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80u32 {
+        b.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        b.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        b.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        b.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+/// Extract a string field from a flat JSON spool object (handles `\"`, `\\`, `\n`, `\r`, `\t`, `\uXXXX`).
+pub fn json_str(obj: str, field: str) -> Option<str> {
+    let pat = "\"${field}\""
+    let from: u64 = 0u64
+    while from < obj.len() {
+        let sub = obj[from..obj.len()]
+        let rel = sub.find(pat) catch { std.NotFound { .. } => { return Option.None } }
+        let pos = from + rel
+        let after = obj[(pos + pat.len())..obj.len()].trim()
+        if after.starts_with(":") {
+            let val = after[1..after.len()].trim()
+            if val.starts_with("\"") {
+                let bs: [u8] = val
+                let out = std.bytes.Bytes.with_capacity(bs.len())
+                let i: u64 = 1u64
+                while i < bs.len() {
+                    let c = bs[i]
+                    if c == 34u8 {
+                        let s = out.to_str() catch { std.Malformed { .. } => { return Option.None } }
+                        return Option.Some(s)
+                    }
+                    if c == 92u8 {
+                        if i + 1u64 >= bs.len() { return Option.None }
+                        let nx = bs[i + 1u64]
+                        if nx == 110u8 { out.push_byte(10u8); i += 2u64; continue }
+                        if nx == 114u8 { out.push_byte(13u8); i += 2u64; continue }
+                        if nx == 116u8 { out.push_byte(9u8); i += 2u64; continue }
+                        if nx == 117u8 {
+                            if i + 5u64 >= bs.len() { return Option.None }
+                            let d0 = hex_digit_val(bs[i + 2u64])
+                            let d1 = hex_digit_val(bs[i + 3u64])
+                            let d2 = hex_digit_val(bs[i + 4u64])
+                            let d3 = hex_digit_val(bs[i + 5u64])
+                            if d0 < 0i32 || d1 < 0i32 || d2 < 0i32 || d3 < 0i32 { return Option.None }
+                            let cp = ((d0 << 12i32) | (d1 << 8i32) | (d2 << 4i32) | d3).to_u32()
+                            if cp < 0xD800u32 || cp > 0xDFFFu32 {
+                                push_utf8_cp(mut out, cp)
+                            }
+                            i += 6u64
+                            continue
+                        }
+                        out.push_byte(nx)
+                        i += 2u64
+                        continue
+                    }
+                    out.push_byte(c)
+                    i += 1u64
+                }
+                return Option.None
+            }
+        }
+        from = pos + pat.len()
+    }
+    Option.None
+}
+
+pub fn json_u64(obj: str, field: str) -> Option<u64> {
+    let pat = "\"${field}\""
+    let pos = obj.find(pat) catch { std.NotFound { .. } => { return Option.None } }
+    let after = obj[(pos + pat.len())..obj.len()].trim()
+    if !after.starts_with(":") { return Option.None }
+    let val = after[1..after.len()].trim()
+    let bs: [u8] = val
+    let end: u64 = 0u64
+    while end < bs.len() && bs[end] >= 48u8 && bs[end] <= 57u8 {
+        end += 1u64
+    }
+    if end == 0u64 { return Option.None }
+    try {
+        Option.Some(std.num.parse_u64(val[0..end])?)
+    } catch {
+        std.Overflow { .. } | std.Malformed { .. } => Option.None
+    }
+}
+
+pub fn json_f64(obj: str, field: str) -> Option<f64> {
+    let pat = "\"${field}\""
+    let pos = obj.find(pat) catch { std.NotFound { .. } => { return Option.None } }
+    let after = obj[(pos + pat.len())..obj.len()].trim()
+    if !after.starts_with(":") { return Option.None }
+    let val = after[1..after.len()].trim()
+    let bs: [u8] = val
+    let end: u64 = 0u64
+    while end < bs.len() {
+        let c = bs[end]
+        let ok = (c >= 48u8 && c <= 57u8) || c == 46u8 || c == 45u8 || c == 43u8 || c == 101u8 || c == 69u8
+        if !ok { break }
+        end += 1u64
+    }
+    if end == 0u64 { return Option.None }
+    try {
+        Option.Some(std.num.parse_f64(val[0..end])?)
+    } catch {
+        std.Malformed { .. } => Option.None
+    }
+}
+
+pub fn json_escape(s: str) -> str {
+    let bs: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(bs.len() + 8u64)
+    for i in 0..bs.len() {
+        let c = bs[i]
+        if c == 92u8 { out.push_str("\\\\") }
+        else if c == 34u8 { out.push_str("\\\"") }
+        else if c == 10u8 { out.push_str("\\n") }
+        else if c == 13u8 { out.push_str("\\r") }
+        else if c == 9u8 { out.push_str("\\t") }
+        else if c >= 32u8 { out.push_byte(c) }
+    }
+    std.sys.decode_utf8_lossy(std.bytes.Bytes.into_vec(move out))
+}
+
+priv fn utf8_char_count(s: str) -> u64 {
+    let bs: [u8] = s
+    let cnt: u64 = 0u64
+    let i: u64 = 0u64
+    while i < bs.len() {
+        let b0 = bs[i]
+        let step = if b0 < 0x80u8 { 1u64 }
+            else if (b0 & 0xE0u8) == 0xC0u8 { 2u64 }
+            else if (b0 & 0xF0u8) == 0xE0u8 { 3u64 }
+            else { 4u64 }
+        cnt += 1u64
+        i += if i + step <= bs.len() { step } else { 1u64 }
+    }
+    cnt
+}
+
+priv fn detect_hangul_or_cyrillic(disp: str) -> str {
+    let bs: [u8] = disp
+    let i: u64 = 0u64
+    while i < bs.len() {
+        let b0 = bs[i].to_u32()
+        if (b0 & 0xF0u32) == 0xE0u32 && i + 2u64 < bs.len() {
+            let cp = ((b0 & 0x0Fu32) << 12u32)
+                | ((bs[i + 1u64].to_u32() & 0x3Fu32) << 6u32)
+                | (bs[i + 2u64].to_u32() & 0x3Fu32)
+            if (cp >= 0xAC00u32 && cp <= 0xD7AFu32) || (cp >= 0x1100u32 && cp <= 0x11FFu32) || (cp >= 0x3130u32 && cp <= 0x318Fu32) {
+                return "ko"
+            }
+            i += 3u64
+        } else if (b0 & 0xE0u32) == 0xC0u32 && i + 1u64 < bs.len() {
+            let cp = ((b0 & 0x1Fu32) << 6u32) | (bs[i + 1u64].to_u32() & 0x3Fu32)
+            if cp >= 0x0400u32 && cp <= 0x052Fu32 {
+                return "ru"
+            }
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+    }
+    ""
+}
+
+/// Parse one `<work>/manzai_spool/*.json` payload (`None` = malformed -> removed & acked `dropped`).
+pub fn parse_manzai_line(body: str) -> Option<ManzaiLine> {
+    let .Some(seq) = json_u64(body, "seq") else { return Option.None }
+    let .Some(spk_raw) = json_str(body, "speaker") else { return Option.None }
+    let .Some(txt_raw) = json_str(body, "text") else { return Option.None }
+    let speaker = spk_raw.trim().clone()
+    let text = txt_raw.trim().clone()
+    if speaker.is_empty() || text.is_empty() || utf8_char_count(speaker) > 20u64 {
+        return Option.None
+    }
+    let kind = match json_str(body, "kind") {
+        .None => LineKind.Llm,
+        .Some(k) => {
+            let kt = k.trim()
+            if kt.eq("llm") { LineKind.Llm }
+            else if kt.eq("mc") { LineKind.Mc }
+            else if kt.eq("band") { LineKind.Band }
+            else { return Option.None }
+        }
+    }
+    let round = json_u64(body, "round") ?? 0u64
+    let brain = json_str(body, "brain") ?? ""
+    let topic = json_str(body, "topic") ?? ""
+    let role = (json_str(body, "role") ?? "").trim().clone()
+    let model = json_str(body, "model") ?? ""
+    let spec = json_str(body, "spec") ?? ""
+    let machine = json_str(body, "machine") ?? ""
+    let tok_s_raw = json_f64(body, "tok_s") ?? 0.0
+    let tok_s = if tok_s_raw > 0.0 { tok_s_raw } else { 0.0 }
+    let ttft_raw = json_f64(body, "ttft_ms") ?? 0.0
+    let ttft_ms = if ttft_raw > 0.0 { ttft_raw } else { 0.0 }
+    let emotion = (json_str(body, "emotion") ?? "").trim().clone()
+    let sfx_cue = (json_str(body, "sfx_cue") ?? "").trim().clone()
+    let en = (json_str(body, "en") ?? "").trim().clone()
+    let en_beep = if kind is .Llm { (json_str(body, "en_beep") ?? "").trim().clone() } else { "" }
+
+    let (has_zh, zh_v): (bool, f64) = if kind is .Llm {
+        match json_f64(body, "zh_start") {
+            .Some(v) => (true, bloody_bunshinkyoku.math_dsp.clamp_f64(v, 0.0, 1.0)),
+            .None => (false, 0.0),
+        }
+    } else {
+        (false, 0.0)
+    }
+
+    let leak_lang = if kind is .Llm {
+        let explicit_ll = (json_str(body, "leak_lang") ?? "").trim().clone()
+        if explicit_ll.eq("ko") || explicit_ll.eq("zh") || explicit_ll.eq("en") || explicit_ll.eq("ru") {
+            explicit_ll
+        } else {
+            let (disp, _k) = bloody_bunshinkyoku.fuse.split_display_and_kana(text)
+            let auto_l = detect_hangul_or_cyrillic(disp)
+            if !auto_l.is_empty() { auto_l }
+            else if has_zh { "zh" }
+            else { "" }
+        }
+    } else {
+        ""
+    }
+
+    let voice: Option<VoiceOverride> = if kind is .Llm {
+        build_voice_override(
+            json_f64(body, "voice_rate"),
+            json_f64(body, "voice_hz_scale"),
+            json_f64(body, "voice_breath_scale"),
+        )
+    } else {
+        Option.None
+    }
+
+    let (has_gap, gap_v): (bool, i32) = if (kind is .Llm) || (kind is .Band) {
+        match json_f64(body, "gap_ms") {
+            .Some(v) => {
+                let cl = bloody_bunshinkyoku.math_dsp.clamp_f64(v, -220.0, 1200.0)
+                (true, bloody_bunshinkyoku.math_dsp.round_even_f64(cl).to_i32())
+            }
+            .None => (false, 0i32),
+        }
+    } else {
+        (false, 0i32)
+    }
+
+    let tendon_raw = json_f64(body, "tendon_rate") ?? 1.0
+    let tendon_rate = bloody_bunshinkyoku.math_dsp.clamp_f64(if tendon_raw > 0.0 { tendon_raw } else { 1.0 }, 0.85, 1.35)
+    let aizuchi_raw = (json_str(body, "aizuchi") ?? "").trim().clone()
+    let aizuchi = if is_safe_aizuchi_cue(aizuchi_raw) { aizuchi_raw } else { "" }
+    let band_cue = (json_str(body, "band_cue") ?? "").trim().clone()
+
+    Option.Some(ManzaiLine {
+        seq: seq,
+        round: round,
+        speaker: speaker,
+        text: text,
+        kind: kind,
+        brain: brain,
+        topic: topic,
+        role: role,
+        voice: voice,
+        model: model,
+        spec: spec,
+        machine: machine,
+        tok_s: tok_s,
+        ttft_ms: ttft_ms,
+        emotion: emotion,
+        sfx_cue: sfx_cue,
+        has_zh_start: has_zh,
+        zh_start: zh_v,
+        leak_lang: leak_lang,
+        en: en,
+        en_beep: en_beep,
+        has_gap_ms: has_gap,
+        gap_ms: gap_v,
+        tendon_rate: tendon_rate,
+        aizuchi: aizuchi,
+        band_cue: band_cue,
+    })
+}
+
+/// Whitelisted partner backchannel cues (`SAFE_AIZUCHI_CUES` from `minimal/src/manzai.rs`).
+pub fn is_safe_aizuchi_cue(s: str) -> bool {
+    s.eq("はい") || s.eq("おん") || s.eq("おう") || s.eq("うん") || s.eq("ええ") || s.eq("ほう")
+        || s.eq("ん？") || s.eq("え？") || s.eq("えっ？") || s.eq("あぁ？") || s.eq("いや") || s.eq("おい")
+}
+
+/// Infer human-grade Osaka Manzai turn-taking gap (`-130 ms` kuigimi to `+480 ms` deadpan *ma*).
+pub fn infer_manzai_entry_gap_ms(speaker: str, text: str, has_explicit: bool, explicit_gap_ms: i32) -> i32 {
+    if has_explicit {
+        if explicit_gap_ms < -220i32 { return -220i32 }
+        if explicit_gap_ms > 1200i32 { return 1200i32 }
+        return explicit_gap_ms
+    }
+    if !speaker.eq("Mac") && !speaker.eq("PC") {
+        return 0i32
+    }
+    let (disp_raw, _k) = bloody_bunshinkyoku.fuse.split_display_and_kana(text)
+    let disp = disp_raw.trim()
+    if disp.is_empty() { return 0i32 }
+    if disp.starts_with("……") || disp.starts_with("…") || disp.starts_with("...") {
+        return 480i32
+    }
+    if (disp.starts_with("えっ、") || disp.starts_with("え？") || disp.starts_with("えっ？") || disp.starts_with("ん？"))
+        && !disp.ends_with("！") && !disp.ends_with("!") {
+        return 240i32
+    }
+    if disp.starts_with("あかんわ") || disp.starts_with("しゃあない") || disp.starts_with("かなわん")
+        || disp.starts_with("つかれた") || disp.starts_with("だめだこりゃ") || disp.starts_with("とほほ") {
+        return 340i32
+    }
+    if disp.contains("なにいう") || disp.contains("何言う") || disp.contains("何いう")
+        || disp.contains("なんでや") || disp.contains("何でや") || disp.contains("ちゃう")
+        || disp.contains("ちがう") || disp.contains("違う") || disp.contains("いや待")
+        || disp.contains("ちょっと待") || disp.contains("待て待て") || disp.contains("やかまし")
+        || disp.contains("うそつけ") || disp.contains("嘘つけ") || disp.contains("どないや")
+        || disp.contains("あほ") || disp.contains("アホ") || disp.contains("しらんがな")
+        || disp.contains("知らんがな") || disp.contains("なるかい") || disp.contains("あるかい")
+        || disp.contains("お前が") || disp.contains("あんたが") || disp.contains("誰が")
+        || disp.contains("だれが") || disp.contains("どこが") {
+        return -130i32
+    }
+    if disp.starts_with("そうそう") || disp.starts_with("せやせや") || disp.starts_with("せやな")
+        || disp.starts_with("ええやん") || disp.starts_with("なるほど") || disp.starts_with("たしかに")
+        || disp.starts_with("って、") {
+        return -80i32
+    }
+    if speaker.eq("Mac") && utf8_char_count(disp) <= 18u64 && (disp.ends_with("！") || disp.ends_with("!")) {
+        return -105i32
+    }
+    -45i32
+}
+
+/// Gate the English top-centre flash subtitle (`en`) through the linear safety fuse!
+/// - Returns `(safe_en, has_beep_box)`.
+/// - Hard-ban or prompt-injection in `en` suppresses the flash completely (`""`).
+/// - On a `Beep` Japanese line, `en` is hidden unless `en_beep` maps the redacted span (`"■■■"`).
+pub fn inspect_english_flash(
+    jp_state: bloody_bunshinkyoku.fuse.AirState,
+    en_raw: str,
+    en_beep_raw: str,
+) -> (str, bool) {
+    let en = en_raw.trim()
+    if en.is_empty() { return ("", false) }
+    if jp_state is .NiceBoat { return ("", false) }
+
+    let dec = bloody_bunshinkyoku.fuse.inspect_event(
+        0u64,
+        bloody_bunshinkyoku.fuse.InputSource.ViewerComment,
+        "en_flash",
+        en,
+    )
+    match move dec {
+        .SilentDrop { reason: _ } | .TriggerNiceBoat { reason: _ } => ("", false),
+        .Cleared { ticket } => {
+            let en_state = bloody_bunshinkyoku.fuse.ticket_state(ticket)
+            let cleaned = bloody_bunshinkyoku.fuse.ticket_subtitle(ticket)
+            bloody_bunshinkyoku.fuse.discard_ticket(move ticket)
+            if jp_state is .Beep {
+                let eb = en_beep_raw.trim()
+                if eb.is_empty() || !cleaned.contains(eb) {
+                    return ("", false)
+                }
+                return (cleaned.replace(eb, "■■■"), true)
+            }
+            (cleaned, en_state is .Beep)
+        }
+    }
+}
+
+@derive(Copy, Eq)
+pub struct ManzaiSwitches {
+    pub manzai_on: bool,
+    pub mc_on: bool,
+    pub band_on: bool,
+    pub voice_on: bool,
+}
+
+@derive(Copy, Eq)
+pub enum SpoolIntakeVerdict {
+    Accept,
+    DropMalformed,
+    SkipManzaiOff,
+    SkipMcOff,
+    SkipBandOff,
+}
+
+/// Pure intake decision helper (directly verified in `formal_verify.blood` Model 5).
+@budget(max_heap_allocs: 0)
+pub fn decide_spool_intake(
+    is_valid_json: bool,
+    kind: LineKind,
+    sw: ManzaiSwitches,
+) -> SpoolIntakeVerdict {
+    if !is_valid_json { return SpoolIntakeVerdict.DropMalformed }
+    if !sw.manzai_on { return SpoolIntakeVerdict.SkipManzaiOff }
+    if (kind is .Mc) && !sw.mc_on { return SpoolIntakeVerdict.SkipMcOff }
+    if (kind is .Band) && !sw.band_on { return SpoolIntakeVerdict.SkipBandOff }
+    SpoolIntakeVerdict.Accept
+}
+
+pub struct ManzaiGate {
+    pub work_dir: str,
+    pub has_last_line: bool,
+    pub last_line_ms: u64,
+    pub active_seq: u64,
+    pub active_round: u64,
+}
+
+pub fn new_manzai_gate(work_dir: str) -> ManzaiGate {
+    ManzaiGate {
+        work_dir: work_dir.clone(),
+        has_last_line: false,
+        last_line_ms: 0u64,
+        active_seq: 0u64,
+        active_round: 0u64,
+    }
+}
+
+pub fn is_holding(gate: ManzaiGate, now_ms: u64, manzai_on: bool) -> bool {
+    manzai_on && gate.has_last_line && now_ms >= gate.last_line_ms && (now_ms - gate.last_line_ms) < HOLD_MS
+}
+
+priv fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        Option.Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => Option.None
+    }
+}
+
+pub fn read_talk_speed(work_dir: str) -> f64 needs { std.sys.Fs } {
+    let p = "${work_dir}/manzai_speed"
+    let .Some(txt) = read_text_opt(p) else { return TALK_SPEED_DEFAULT }
+    let v = std.num.parse_f64(txt.trim()) catch { std.Malformed { .. } => TALK_SPEED_DEFAULT }
+    if v <= 0.0 { return TALK_SPEED_DEFAULT }
+    bloody_bunshinkyoku.math_dsp.clamp_f64(v, TALK_SPEED_MIN, TALK_SPEED_MAX)
+}
+
+priv fn file_absent(path: str) -> bool needs { std.sys.Fs } {
+    let ex = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    !ex
+}
+
+pub fn read_switches(work_dir: str) -> ManzaiSwitches needs { std.sys.Fs } {
+    ManzaiSwitches {
+        manzai_on: file_absent("${work_dir}/manzai.off"),
+        mc_on: file_absent("${work_dir}/manzai_mc.off"),
+        band_on: file_absent("${work_dir}/house_band.off"),
+        voice_on: file_absent("${work_dir}/manzai_voice_map.off"),
+    }
+}
+
+/// Append one ack event to `<work>/manzai_ack.jsonl` with 512 KiB -> 128 KiB tail cap.
+pub fn write_ack(
+    work_dir: str,
+    seq: u64,
+    status: str,
+    reason: str,
+    ts_ms: u64,
+    aired_ts_ms: u64,
+    dur_ms: u64,
+) needs { std.sys.Fs } {
+    let ack_path = "${work_dir}/manzai_ack.jsonl"
+    let prev = match read_text_opt(ack_path) {
+        .Some(s) => s,
+        .None => "",
+    }
+    let kept = if prev.len() > ACK_MAX_BYTES {
+        let start = prev.len() - ACK_KEEP_BYTES
+        let tail = prev[start..prev.len()]
+        let nl = tail.find("\n") catch { std.NotFound { .. } => 0u64 }
+        tail[(nl + 1u64)..tail.len()].clone()
+    } else {
+        prev
+    }
+    let st_esc = json_escape(status)
+    let rs_esc = json_escape(reason)
+    let line = "{\"seq\":${seq},\"status\":\"${st_esc}\",\"reason\":\"${rs_esc}\",\"ts_ms\":${ts_ms},\"aired_ts_ms\":${aired_ts_ms},\"dur_ms\":${dur_ms}}\n"
+    let combined = "${kept}${line}"
+    let _ = std.sys.write_text(ack_path, combined) catch {
+        std.sys.IoError { .. } => { return }
+    }
+}
+
+priv fn remove_quiet(path: str) needs { std.sys.Fs } {
+    std.sys.Fs.remove(path) catch {
+        std.sys.IoError { .. } => { return }
+    }
+}
+
+priv fn parse_stem_seq(filename: str) -> u64 {
+    let dot = filename.find(".") catch { std.NotFound { .. } => filename.len() }
+    std.num.parse_u64(filename[0..dot]) catch {
+        std.Overflow { .. } | std.Malformed { .. } => 0u64
+    }
+}
+
+priv fn str_lex_lt(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let n = if ab.len() < bb.len() { ab.len() } else { bb.len() }
+    for i in 0..n {
+        if ab[i] < bb[i] { return true }
+        if ab[i] > bb[i] { return false }
+    }
+    ab.len() < bb.len()
+}
+
+/// Poll `<work>/manzai_spool/*.json` in lexicographic order, apply kill switches, register dynamic cast,
+/// and return the next `ManzaiLine` to air (writing `dropped` / `skipped` acks for rejected files).
+pub fn poll_next_manzai_line(
+    mut gate: ManzaiGate,
+    mut cast: bloody_bunshinkyoku.roles.CastRegistry,
+    now_ms: u64,
+) -> Option<ManzaiLine> needs { std.sys.Fs } {
+    let spool_dir = "${gate.work_dir}/manzai_spool"
+    let ex = std.sys.Fs.exists(spool_dir) catch { std.sys.IoError { .. } => false }
+    if !ex { return Option.None }
+
+    let sw = read_switches(gate.work_dir)
+    loop {
+        let entries = std.sys.Fs.list(spool_dir) catch { std.sys.IoError { .. } => Vec.new() }
+        let best_name = ""
+        for i in 0..entries.len() {
+            let nm = entries[i].name
+            if !nm.ends_with(".json") { continue }
+            if best_name.is_empty() || str_lex_lt(nm, best_name) {
+                best_name = nm.clone()
+            }
+        }
+        if best_name.is_empty() { return Option.None }
+        let full = "${spool_dir}/${best_name}"
+        let body_opt = read_text_opt(full)
+        remove_quiet(full)
+
+        let .Some(body) = body_opt else {
+            write_ack(gate.work_dir, parse_stem_seq(best_name), "dropped", "malformed_spool_file", now_ms, 0u64, 0u64)
+            continue
+        }
+        let parsed = parse_manzai_line(body)
+        let .Some(line) = parsed else {
+            write_ack(gate.work_dir, parse_stem_seq(best_name), "dropped", "malformed_spool_file", now_ms, 0u64, 0u64)
+            continue
+        }
+        let verdict = decide_spool_intake(true, line.kind, sw)
+        match verdict {
+            .DropMalformed => {
+                write_ack(gate.work_dir, line.seq, "dropped", "malformed_spool_file", now_ms, 0u64, 0u64)
+                continue
+            }
+            .SkipManzaiOff => {
+                write_ack(gate.work_dir, line.seq, "skipped", "killswitch_manzai", now_ms, 0u64, 0u64)
+                continue
+            }
+            .SkipMcOff => {
+                write_ack(gate.work_dir, line.seq, "skipped", "killswitch_manzai_mc", now_ms, 0u64, 0u64)
+                continue
+            }
+            .SkipBandOff => {
+                write_ack(gate.work_dir, line.seq, "skipped", "killswitch_house_band", now_ms, 0u64, 0u64)
+                continue
+            }
+            .Accept => {
+                if line.role.eq("robo") {
+                    bloody_bunshinkyoku.roles.register_cast(mut cast, line.speaker, bloody_bunshinkyoku.roles.Role.Robo)
+                } else if line.role.eq("maru3") {
+                    bloody_bunshinkyoku.roles.register_cast(mut cast, line.speaker, bloody_bunshinkyoku.roles.Role.Maru3)
+                }
+                gate.has_last_line = true
+                gate.last_line_ms = now_ms
+                gate.active_seq = line.seq
+                gate.active_round = line.round
+                return Option.Some(move line)
+            }
+        }
+    }
+}

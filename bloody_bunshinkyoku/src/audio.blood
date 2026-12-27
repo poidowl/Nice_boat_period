@@ -1,0 +1,170 @@
+/// Zero-allocation 48 kHz broadcast audio utilities:
+/// 1 kHz beep splicer (3 ms anti-click fades), kai-style 45 ms lead vowel `MouthSpan` lip-sync,
+/// RMS mouth-opening tracker (`blood_mouth` parity), and s16le byte packer.
+namespace bloody_bunshinkyoku.audio;
+
+pub const SAMPLE_RATE: u32 = 48000u32
+pub const FPS: u32 = 30u32
+pub const SAMPLES_PER_FRAME: u64 = 1600u64 // 48000 / 30 = 1600 samples/frame (3200 B s16le)
+
+/// Lead time for kai-style lip-sync (`minimal/src/avatar.rs` & `rust_nukumi.rs`: 45 ms ahead of audio).
+pub const LIP_AHEAD_MS: u32 = 45u32
+/// 30 fps jaw easing factor (`minimal/src/avatar.rs`: 0.6).
+pub const JAW_EASE: f64 = 0.6
+
+// Shape codes: 0="-" (closed), 1="a" (1.0), 2="o" (0.8), 3="e" (0.55), 4="i"/"u" (0.35), 5=fric/glide (0.3), 6="n" (0.0)
+@derive(Copy)
+pub struct MouthSpan {
+    pub start_ms: u32,
+    pub end_ms: u32,
+    pub shape_code: u8,
+    pub depth: f64,
+}
+
+@budget(max_heap_allocs: 0)
+pub fn open_for_shape(shape_code: u8) -> f64 {
+    if shape_code == 1u8 { return 1.0 }
+    if shape_code == 2u8 { return 0.8 }
+    if shape_code == 3u8 { return 0.55 }
+    if shape_code == 4u8 { return 0.35 }
+    if shape_code == 5u8 { return 0.30 }
+    0.0
+}
+
+/// Kai-style 45 ms lead vowel timetable jaw target (`0.0..=1.0`) with RMS fallback when `spans` is empty.
+@budget(max_heap_allocs: 0)
+pub fn mouth_target_at(
+    speaking: bool,
+    spans: [MouthSpan],
+    t_ms_opt: Option<u32>,
+    rms_level: f64,
+) -> f64 ensures { r => r >= 0.0 && r <= 1.0 } {
+    if !speaking {
+        return 0.0
+    }
+    if (t_ms_opt is .Some(t_ms)) && spans.len() > 0u64 {
+        let t = t_ms + LIP_AHEAD_MS
+        let hit_idx: i64 = -1i64
+        for i in 0..spans.len() {
+            if spans[i].start_ms <= t {
+                hit_idx = i.to_i64()
+            } else {
+                break
+            }
+        }
+        if hit_idx >= 0i64 {
+            let s = spans[hit_idx.to_u64()]
+            if t < s.end_ms + 120u32 {
+                let d = bloody_bunshinkyoku.math_dsp.clamp_f64(s.depth, 0.2, 1.15)
+                return bloody_bunshinkyoku.math_dsp.clamp_f64(open_for_shape(s.shape_code) * d, 0.0, 1.0)
+            }
+        }
+        return 0.0
+    }
+    if rms_level > 0.08 {
+        bloody_bunshinkyoku.math_dsp.clamp_f64(0.25 + rms_level, 0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ease_jaw(cur: f64, target: f64) -> f64 ensures { r => r >= 0.0 && r <= 1.0 } {
+    bloody_bunshinkyoku.math_dsp.clamp_f64(cur + (target - cur) * JAW_EASE, 0.0, 1.0)
+}
+
+/// Overwrite `[start_ms, end_ms)` in-place with a 1 kHz sine tone and 3 ms linear boundary fades.
+@budget(max_heap_allocs: 0)
+pub fn splice_beep_samples_into(
+    mut samples: [i16],
+    sr: u32,
+    start_ms: u32,
+    end_ms: u32,
+    freq_hz: f64,
+    amplitude: f64,
+) -> u64 {
+    if end_ms <= start_ms || samples.len() == 0u64 || sr == 0u32 {
+        return 0u64
+    }
+    let s_raw = (sr.to_u64() * start_ms.to_u64()) / 1000u64
+    let e_raw = (sr.to_u64() * end_ms.to_u64()) / 1000u64
+    let s_idx = if s_raw > samples.len() { samples.len() } else { s_raw }
+    let e_idx = if e_raw > samples.len() { samples.len() } else { e_raw }
+    if e_idx <= s_idx {
+        return 0u64
+    }
+    let span_len = e_idx - s_idx
+    let amp = bloody_bunshinkyoku.math_dsp.clamp_f64(amplitude, 0.0, 0.95) * 32767.0
+    let fade_raw = (sr.to_u64() * 3u64) / 1000u64
+    let half_len = span_len / 2u64
+    let fade = if fade_raw > half_len { half_len } else { fade_raw }
+    let omega = std.f64.TAU * freq_hz / sr.to_f64()
+
+    for rel in 0..span_len {
+        let env = if fade > 0u64 && rel < fade {
+            rel.to_f64() / fade.to_f64()
+        } else if fade > 0u64 && rel + fade >= span_len {
+            (span_len - 1u64 - rel).to_f64() / fade.to_f64()
+        } else {
+            1.0
+        }
+        let q = bloody_bunshinkyoku.math_dsp.round_even_f64(amp * env * std.f64.sin(omega * rel.to_f64()))
+        samples[s_idx + rel] = if q < -32768i64 {
+            -32768i16
+        } else if q > 32767i64 {
+            32767i16
+        } else {
+            q.to_i16()
+        }
+    }
+    span_len
+}
+
+/// Compute normalized mouth opening `0.0..=1.0` for a PCM audio chunk with zero heap allocation
+/// (exact formula parity with `mini_bunshinkyoku/src/blood_mouth/main.blood`).
+@budget(max_heap_allocs: 0)
+pub fn chunk_mouth_open(chunk: [i16]) -> f64 ensures { r => r >= 0.0 && r <= 1.0 } {
+    if chunk.len() == 0u64 {
+        return 0.0
+    }
+    let sq_sum: f64 = 0.0
+    for i in 0..chunk.len() {
+        let v = chunk[i].to_f64() / 32768.0
+        sq_sum += v * v
+    }
+    let rms = std.f64.sqrt(sq_sum / chunk.len().to_f64())
+    if rms < 0.012 {
+        return 0.0
+    }
+    bloody_bunshinkyoku.math_dsp.clamp_f64((rms - 0.012) * 7.5, 0.0, 1.0)
+}
+
+/// Compute normalized mouth opening `0.0..=1.0` directly from headerless `s16le` byte slices (`--mouth-rms`).
+@budget(max_heap_allocs: 0)
+pub fn mouth_open_from_s16le_bytes(raw: [u8]) -> f64 ensures { r => r >= 0.0 && r <= 1.0 } {
+    let n = raw.len() / 2u64
+    if n == 0u64 { return 0.0 }
+    let sq_sum: f64 = 0.0
+    for i in 0..n {
+        let lo = raw[i * 2u64].to_u16()
+        let hi = raw[i * 2u64 + 1u64].to_u16()
+        let s = (lo | (hi << 8u16)).to_i16()
+        let v = s.to_f64() / 32768.0
+        sq_sum += v * v
+    }
+    let rms = std.f64.sqrt(sq_sum / n.to_f64())
+    if rms < 0.012 { return 0.0 }
+    bloody_bunshinkyoku.math_dsp.clamp_f64((rms - 0.012) * 7.5, 0.0, 1.0)
+}
+
+/// Pack `i16` mono PCM samples into little-endian bytes in-place with zero heap allocation.
+@budget(max_heap_allocs: 0)
+pub fn pack_s16le_into(chunk: [i16], mut out_bytes: [u8]) {
+    let max_n = out_bytes.len() / 2u64
+    let n = if chunk.len() < max_n { chunk.len() } else { max_n }
+    for i in 0..n {
+        let bits = chunk[i].to_u16()
+        out_bytes[i * 2u64] = (bits & 255u16).to_u8()
+        out_bytes[i * 2u64 + 1u64] = (bits >> 8u16).to_u8()
+    }
+}

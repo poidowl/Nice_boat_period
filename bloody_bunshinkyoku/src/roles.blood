@@ -1,0 +1,330 @@
+/// Active `minimal` 5-role stage cast (`Maru3`, `Robo`, `Mc`, `Guest`, `Station`),
+/// dynamic manzai comedian `CastRegistry` (`PC` -> `Robo`, `Mac` -> `Maru3`, plus renamed cast),
+/// 4-way independent `Mouths` routing with `<work>/mouth_split.off` kill switch,
+/// and live `<work>/voices.json` persona voice loader.
+namespace bloody_bunshinkyoku.roles;
+
+pub const MC_NAME: str = "司会"
+pub const DEFAULT_ROBO_NAME: str = "PC"
+pub const DEFAULT_MARU3_NAME: str = "Mac"
+const CAST_MAX: u64 = 16u64
+
+@derive(Copy, Eq)
+pub enum Role {
+    /// Centre-stage three-circle ぬくみ (`ぬくみ` / `Mac`).
+    Maru3,
+    /// Left-centre CRT robot anchor (`ロボアンカ` / `PC`).
+    Robo,
+    /// Right-column outfit-changing Rust ぬくみ (`司会` / `司会ぬくみ` / `着替えぬくみ`).
+    Mc,
+    /// Summoned guest or `バンマス` House Band leader.
+    Guest,
+    /// Nobody / station standby (empty speaker or `局`).
+    Station,
+}
+
+pub fn role_as_str(r: Role) -> str {
+    match r {
+        .Maru3 => "maru3",
+        .Robo => "robo",
+        .Mc => "mc",
+        .Guest => "guest",
+        .Station => "station",
+    }
+}
+
+pub struct CastEntry {
+    pub name: str,
+    pub role: Role,
+}
+
+pub struct CastRegistry {
+    pub entries: Vec<CastEntry>,
+}
+
+pub fn new_cast_registry() -> CastRegistry {
+    CastRegistry { entries: Vec.new() }
+}
+
+/// Register a dynamic manzai comedian stage name (`Robo` or `Maru3` only, matching `minimal/src/roles.rs`).
+pub fn register_cast(mut reg: CastRegistry, name: str, role: Role) {
+    let trimmed = name.trim()
+    if trimmed.is_empty() { return }
+    if !(role is .Robo) && !(role is .Maru3) { return }
+    for i in 0..reg.entries.len() {
+        if reg.entries[i].name.eq(trimmed) {
+            reg.entries[i].role = role
+            return
+        }
+    }
+    if reg.entries.len() >= CAST_MAX {
+        let next: Vec<CastEntry> = Vec.with_capacity(CAST_MAX)
+        for i in 1u64..reg.entries.len() {
+            next.push(CastEntry {
+                name: reg.entries[i].name.clone(),
+                role: reg.entries[i].role,
+            })
+        }
+        reg.entries = next
+    }
+    reg.entries.push(CastEntry { name: trimmed.clone(), role: role })
+}
+
+pub fn cast_role(reg: CastRegistry, name: str) -> Option<Role> {
+    let s = name.trim()
+    if s.eq(DEFAULT_ROBO_NAME) { return Option.Some(Role.Robo) }
+    if s.eq(DEFAULT_MARU3_NAME) { return Option.Some(Role.Maru3) }
+    for i in 0..reg.entries.len() {
+        if reg.entries[i].name.eq(s) {
+            return Option.Some(reg.entries[i].role)
+        }
+    }
+    Option.None
+}
+
+/// Resolve the underlying voice table key (`PC` -> `ロボアンカ`, `Mac` -> `ぬくみ`, otherwise speaker).
+pub fn voice_key(reg: CastRegistry, speaker: str) -> str {
+    let s = speaker.trim()
+    match cast_role(reg, s) {
+        .Some(.Robo) => "ロボアンカ",
+        .Some(.Maru3) => "ぬくみ",
+        .Some(.Mc) | .Some(.Guest) | .Some(.Station) | .None => s.clone(),
+    }
+}
+
+/// Map a speaker name to its stage `Role`. Checks registered cast first, then `司会` before `ぬくみ`
+/// so `"司会ぬくみ"` / `"着替えぬくみ"` always route to the right-column MC.
+pub fn role_of(reg: CastRegistry, speaker: str) -> Role {
+    let s = speaker.trim()
+    if cast_role(reg, s) is .Some(r) {
+        return r
+    }
+    if s.is_empty() || s.eq("局") {
+        Role.Station
+    } else if s.contains(MC_NAME) || s.eq("着替えぬくみ") {
+        Role.Mc
+    } else if s.contains("ロボ") {
+        Role.Robo
+    } else if s.contains("ぬくみ") {
+        Role.Maru3
+    } else {
+        Role.Guest
+    }
+}
+
+@derive(Copy, Eq)
+pub struct Mouths {
+    pub maru3: bool,
+    pub robo: bool,
+    pub guest: bool,
+    pub mc: bool,
+}
+
+/// 4-way independent mouth routing (`split = true`), or legacy shared-nukumi fallback (`split = false`).
+@budget(max_heap_allocs: 0)
+pub fn mouths_for(role: Role, split: bool) -> Mouths {
+    let legacy_nukumi = (role is .Maru3) || (role is .Station) || (role is .Mc)
+    if split {
+        Mouths {
+            maru3: (role is .Maru3) || (role is .Station),
+            robo: role is .Robo,
+            guest: role is .Guest,
+            mc: role is .Mc,
+        }
+    } else {
+        Mouths {
+            maru3: legacy_nukumi,
+            robo: role is .Robo,
+            guest: role is .Guest,
+            mc: legacy_nukumi,
+        }
+    }
+}
+
+pub fn env_flag_allows(val: str) -> bool {
+    let t = val.trim()
+    if t.is_empty() { return true }
+    !(t.eq("0") || t.eq("off") || t.eq("OFF") || t.eq("false") || t.eq("FALSE") || t.eq("no") || t.eq("NO"))
+}
+
+pub fn mouth_split_enabled(work_dir: str, env_val: str) -> bool needs { std.sys.Fs } {
+    if !env_flag_allows(env_val) { return false }
+    let off_exists = std.sys.Fs.exists("${work_dir}/mouth_split.off") catch {
+        std.sys.IoError { .. } => false
+    }
+    !off_exists
+}
+
+@derive(Copy)
+pub struct ResolvedVoice {
+    pub offset_st: f64,
+    pub speed_scale: f64,
+    pub breath_scale: f64,
+    pub role: Role,
+    pub speaker_slot: u8, // legacy 0=maru3, 1=robo, 2=guest, 3=mc
+}
+
+pub fn role_to_slot(r: Role) -> u8 {
+    match r {
+        .Maru3 | .Station => 0u8,
+        .Robo => 1u8,
+        .Guest => 2u8,
+        .Mc => 3u8,
+    }
+}
+
+pub struct VoiceConfigEntry {
+    pub name: str,
+    pub has_hz: bool,
+    pub hz: f64,
+    pub has_rate: bool,
+    pub rate: f64,
+    pub has_asp: bool,
+    pub asp: f64,
+}
+
+pub struct VoiceTable {
+    pub entries: Vec<VoiceConfigEntry>,
+}
+
+pub fn empty_voice_table() -> VoiceTable {
+    VoiceTable { entries: Vec.new() }
+}
+
+priv fn extract_num_after(section: str, key: str) -> Option<f64> {
+    let pat = "\"${key}\""
+    let pos = section.find(pat) catch { std.NotFound { .. } => { return Option.None } }
+    let rest = section[(pos + pat.len())..section.len()].trim()
+    if !rest.starts_with(":") { return Option.None }
+    let val_s = rest[1..rest.len()].trim()
+    if val_s.starts_with("null") { return Option.None }
+    let bs: [u8] = val_s
+    let end: u64 = 0u64
+    while end < bs.len() {
+        let c = bs[end]
+        let ok = (c >= 48u8 && c <= 57u8) || c == 46u8 || c == 45u8 || c == 43u8
+        if !ok { break }
+        end += 1u64
+    }
+    if end == 0u64 { return Option.None }
+    let tok = val_s[0..end]
+    let v: f64 = std.num.parse_f64(tok) catch { std.Malformed { .. } => -1.0 }
+    if v > 0.0 { Option.Some(v) } else { Option.None }
+}
+
+/// Parse `<work>/voices.json` speaker blocks (`hz` / `flatHz`, `rate`, `asp`).
+pub fn parse_voices_json(raw: str) -> VoiceTable {
+    let entries: Vec<VoiceConfigEntry> = Vec.new()
+    let keys: Vec<str> = Vec.new()
+    keys.push("ぬくみ")
+    keys.push("ロボアンカ")
+    keys.push("デ量")
+    keys.push("司会")
+    keys.push("Mac")
+    keys.push("PC")
+    keys.push("バンマス")
+
+    for i in 0..keys.len() {
+        let k = keys[i]
+        let needle = "\"${k}\""
+        let pos = raw.find(needle) catch { std.NotFound { .. } => { continue } }
+        let after = raw[(pos + needle.len())..raw.len()]
+        let open_b = after.find("{") catch { std.NotFound { .. } => { continue } }
+        let body_from = after[(open_b + 1u64)..after.len()]
+        let close_b = body_from.find("}") catch { std.NotFound { .. } => { continue } }
+        let block = body_from[0..close_b]
+
+        let hz_opt = match extract_num_after(block, "flatHz") {
+            .Some(v) => Option.Some(v),
+            .None => extract_num_after(block, "hz"),
+        }
+        let rate_opt = extract_num_after(block, "rate")
+        let asp_opt = extract_num_after(block, "asp")
+
+        let (has_hz, hz_v): (bool, f64) = match hz_opt { .Some(v) => (true, v), .None => (false, 0.0) }
+        let (has_rt, rt_v): (bool, f64) = match rate_opt { .Some(v) => (true, v), .None => (false, 1.0) }
+        let (has_as, as_v): (bool, f64) = match asp_opt { .Some(v) => (true, v), .None => (false, 0.03) }
+        entries.push(VoiceConfigEntry {
+            name: k.clone(),
+            has_hz: has_hz,
+            hz: hz_v,
+            has_rate: has_rt,
+            rate: rt_v,
+            has_asp: has_as,
+            asp: as_v,
+        })
+    }
+    VoiceTable { entries: entries }
+}
+
+pub fn load_voices_table(work_dir: str) -> VoiceTable needs { std.sys.Fs } {
+    let p = "${work_dir}/voices.json"
+    let ex = std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => false }
+    if !ex { return empty_voice_table() }
+    let raw = std.sys.Fs.read_text(p) catch {
+        std.sys.IoError { .. } => { return empty_voice_table() }
+        std.Malformed { .. } => { return empty_voice_table() }
+    }
+    parse_voices_json(raw)
+}
+
+priv fn default_base_voice(vkey: str, role: Role) -> (f64, f64, f64) {
+    if vkey.eq("バンマス") || vkey.contains("バンマス") || vkey.contains("生バンド") {
+        return (-4.2, 1.04, 1.18)
+    }
+    if vkey.eq("デ量") {
+        return (-4.5, 0.94, 0.95)
+    }
+    if vkey.eq("視聴者") {
+        return (-2.0, 1.02, 1.00)
+    }
+    if vkey.eq("実況") {
+        return (2.2, 1.06, 1.00)
+    }
+    match role {
+        .Robo => (-7.5, 0.96, 1.25),
+        .Mc => (-0.8, 1.02, 0.95),
+        .Guest => (-1.6, 1.00, 1.00),
+        .Maru3 | .Station => (0.6, 1.00, 0.92),
+    }
+}
+
+/// Resolve full speaker voice parameters combining `CastRegistry`, `<work>/voices.json`, and persona defaults.
+pub fn resolve_cast_voice(
+    reg: CastRegistry,
+    vtable: VoiceTable,
+    speaker: str,
+) -> ResolvedVoice {
+    let role = role_of(reg, speaker)
+    let vkey = voice_key(reg, speaker)
+    let (off_st, spd, br) = default_base_voice(vkey, role)
+
+    // Check exact speaker override first (e.g. "PC", "Mac"), then mapped voice_key (e.g. "ロボアンカ", "ぬくみ")
+    let trimmed = speaker.trim()
+    for pass in 0..2u64 {
+        let target = if pass == 0u64 { vkey } else { trimmed }
+        for i in 0..vtable.entries.len() {
+            let e = vtable.entries[i]
+            if e.name.eq(target) {
+                if e.has_hz && e.hz > 40.0 {
+                    // Base orphan genome reference pitch is ~245 Hz
+                    off_st = bloody_bunshinkyoku.math_dsp.clamp_f64(12.0 * (std.f64.ln(e.hz / 245.0) / 0.6931471805599453), -14.0, 10.0)
+                }
+                if e.has_rate {
+                    spd = bloody_bunshinkyoku.math_dsp.clamp_f64(e.rate, 0.65, 1.45)
+                }
+                if e.has_asp {
+                    br = bloody_bunshinkyoku.math_dsp.clamp_f64(e.asp / 0.032, 0.65, 1.85)
+                }
+            }
+        }
+    }
+
+    ResolvedVoice {
+        offset_st: off_st,
+        speed_scale: spd,
+        breath_scale: br,
+        role: role,
+        speaker_slot: role_to_slot(role),
+    }
+}
