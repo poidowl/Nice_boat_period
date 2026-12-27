@@ -375,6 +375,124 @@ fn yaeba_spikes(shape: &Shape) -> Vec<(f32, f32, f32, f32)> {
     spikes
 }
 
+/// Separate 八重歯 layer over the morphed mouth. Every mouth key gets the same
+/// operations, so the 13 keys remain vertex-compatible.
+fn add_yaeba_layer(mut shape: Shape, key: &str) -> Shape {
+    if !MOUTH_KEYS.contains(&key) {
+        return shape;
+    }
+    let teeth: Vec<usize> = shape
+        .ops
+        .iter()
+        .enumerate()
+        .filter_map(|(i, op)| match op {
+            Op::Fill {
+                paint: Paint::Linear(_, stops),
+                polys,
+                ..
+            } if stops.len() == 2
+                && stops[0].1[0] == 255.0
+                && stops[0].1[1] == 252.0
+                && stops[0].1[2] == 247.0
+                && stops[1].1[0] == 246.0
+                && stops[1].1[1] == 238.0
+                && stops[1].1[2] == 232.0
+                && polys.len() == 1 =>
+            {
+                Some(i)
+            }
+            _ => None,
+        })
+        .collect();
+    // A newly baked asset may already contain the Canvas 八重歯 layer.
+    if teeth.len() != 1 {
+        return shape;
+    }
+    let i = teeth[0];
+    let Op::Fill {
+        paint: Paint::Linear(g, stops),
+        polys,
+        ..
+    } = &shape.ops[i]
+    else {
+        return shape;
+    };
+    let p = &polys[0];
+    if p.len() != 43 {
+        return shape;
+    }
+    let x0 = p[0][0];
+    let tw = p[1][0] - x0;
+    let cw = tw / 4.0;
+    let y1 = g[3] - cw * 0.4;
+    let fx = x0 + cw * 0.55;
+    let fw = (3.0 * 0.8f32).max(cw * 0.32);
+    let visible = !matches!(key, "-" | "n" | "u" | "o" | "w") && stops[0].1[3] > 0.0;
+    let fh = if visible { cw * 0.32 } else { 0.0 };
+    let xr = fx + fw / 2.0;
+    let xl = fx - fw / 2.0;
+    let tip = [fx, y1 + fh + 0.8];
+    let mut poly = vec![[xr, y1]];
+    let quad = |a: [f32; 2], c: [f32; 2], b: [f32; 2], t: f32| -> [f32; 2] {
+        let u = 1.0 - t;
+        [
+            u * u * a[0] + 2.0 * u * t * c[0] + t * t * b[0],
+            u * u * a[1] + 2.0 * u * t * c[1] + t * t * b[1],
+        ]
+    };
+    for j in 1..=10 {
+        poly.push(quad([xr, y1], [xr, y1 + fh], tip, j as f32 / 10.0));
+    }
+    for j in 1..=10 {
+        poly.push(quad(tip, [xl, y1 + fh], [xl, y1], j as f32 / 10.0));
+    }
+    let alpha = if visible { stops[0].1[3] } else { 0.0 };
+    let fill = Paint::Linear(
+        *g,
+        stops
+            .iter()
+            .map(|(o, c)| (*o, [c[0], c[1], c[2], alpha]))
+            .collect(),
+    );
+    // Outline only the hanging sides, leaving the connection to the teeth seamless.
+    let mut edge: Vec<[f32; 2]> = Vec::with_capacity(poly.len() * 2);
+    let hw = 0.4f32;
+    for (j, v) in poly.iter().enumerate() {
+        let a = poly[j.saturating_sub(1)];
+        let b = poly[(j + 1).min(poly.len() - 1)];
+        let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+        let len = (dx * dx + dy * dy).sqrt().max(0.0001);
+        edge.push([v[0] - dy / len * hw, v[1] + dx / len * hw]);
+    }
+    for j in (0..poly.len()).rev() {
+        let v = poly[j];
+        let a = poly[j.saturating_sub(1)];
+        let b = poly[(j + 1).min(poly.len() - 1)];
+        let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+        let len = (dx * dx + dy * dy).sqrt().max(0.0001);
+        edge.push([v[0] + dy / len * hw, v[1] - dx / len * hw]);
+    }
+    let Some(end) = (i + 1..shape.ops.len()).find(|&j| matches!(shape.ops[j], Op::Restore)) else {
+        return shape;
+    };
+    shape.ops.splice(
+        end..end,
+        [
+            Op::Fill {
+                evenodd: false,
+                paint: fill,
+                polys: vec![poly],
+            },
+            Op::Fill {
+                evenodd: false,
+                paint: Paint::Solid([205.0, 170.0, 165.0, 0.35 * alpha]),
+                polys: vec![edge],
+            },
+        ],
+    );
+    shape
+}
+
 fn parse_parts(txt: &str) -> Option<(HashMap<String, Shape>, HashMap<String, Shape>)> {
     let mut eyes = HashMap::new();
     let mut mouth = HashMap::new();
@@ -436,7 +554,10 @@ fn parse_parts(txt: &str) -> Option<(HashMap<String, Shape>, HashMap<String, Sha
                 let (part, key, shape) = cur.take()?;
                 match part.as_str() {
                     "eyes" => eyes.insert(key, shape),
-                    "mouth" => mouth.insert(key, trim_yaeba(shape)),
+                    "mouth" => {
+                        let shape = add_yaeba_layer(trim_yaeba(shape), &key);
+                        mouth.insert(key, shape)
+                    }
                     _ => None,
                 };
             }
@@ -3867,8 +3988,8 @@ mod tests {
     }
 
     #[test]
-    fn talking_lips_stay_small_and_the_hanging_canine_is_gone() {
-        // 八重歯: both raw baked Canvas keys and loaded keys now have a uniform rounded tooth line.
+    fn talking_lips_stay_small_and_the_hanging_canine_is_restored() {
+        // 八重歯: loaded open-mouth keys have a separate layer; closed and rounded keys do not.
         let raw = std::fs::read_to_string(
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/rust_nukumi/gingham_parts.txt"),
         )
@@ -3876,7 +3997,16 @@ mod tests {
         let a = assets().unwrap();
         for k in MOUTH_KEYS {
             if let Some(sh) = a.mouth.get(k) {
-                assert!(yaeba_spikes(sh).is_empty(), "mouth {k} still has a hanging canine");
+                let layers: Vec<f32> = sh.ops.iter().filter_map(|op| match op {
+                    Op::Fill { paint: Paint::Linear(_, stops), polys, .. }
+                        if stops.len() == 2 && stops[0].1[0] == 255.0
+                            && stops[0].1[1] == 252.0 && stops[0].1[2] == 247.0
+                            && polys.len() == 1 && polys[0].len() == 21 => Some(stops[0].1[3]),
+                    _ => None,
+                }).collect();
+                assert_eq!(layers.len(), 1, "mouth {k}: expected one 八重歯 layer");
+                let expected = !matches!(k, "-" | "n" | "u" | "o" | "w");
+                assert_eq!(layers[0] > 0.0, expected, "mouth {k}: unexpected 八重歯 visibility");
             }
         }
         // Raw baked `e` key itself has no canine spike now.
