@@ -2376,7 +2376,7 @@ fn deform_mouth(shape: &Shape, face: &NukumiFace) -> Shape {
                             && c[0] >= 250.0
                             && c[1] >= 215.0
                             && (0.2..0.6).contains(&c[3])
-                            && poly_max_y(&polys) > ay + 3.0 =>
+                            && poly_max_y(&polys) > ay + 0.5 =>
                     {
                         let (mut x0, mut x1, mut y0, mut y1) = (f32::MAX, f32::MIN, f32::MAX, f32::MIN);
                         for v in polys.iter().flatten() {
@@ -3520,6 +3520,37 @@ mod tests {
         assert!(BOX_X + a.under.w as i32 <= WIDTH as i32);
         assert!(BOX_Y + a.under.h as i32 <= HEIGHT as i32);
         assert!(BOX_X >= 843, "stays out of the vertical crop");
+    }
+
+    #[test]
+    fn every_mouth_key_pair_is_vertex_compatible_before_and_after_deform() {
+        let a = assets().unwrap();
+        let face = NukumiFace {
+            smile: 0.7,
+            smirk: 0.6,
+            gloss: 0.8,
+            ..Default::default()
+        };
+        let mut checked = 0usize;
+        for i in 0..MOUTH_KEYS.len() {
+            let k1 = MOUTH_KEYS[i];
+            let m1 = a.mouth.get(k1).unwrap();
+            let d1 = deform_mouth(&scale_y(m1, if i == 0 { 1.0 } else { 0.45 }), &face);
+            for j in (i + 1)..MOUTH_KEYS.len() {
+                let k2 = MOUTH_KEYS[j];
+                let m2 = a.mouth.get(k2).unwrap();
+                let d2 = deform_mouth(&scale_y(m2, 0.45), &face);
+                assert!(compatible(m1, m2), "raw mouth pair ({k1}, {k2}) must be vertex-compatible");
+                assert!(
+                    compatible(&d1, &d2),
+                    "deformed mouth pair ({k1}, {k2}) must remain vertex-compatible (ops {} vs {})",
+                    d1.ops.len(),
+                    d2.ops.len()
+                );
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, 78);
     }
 
     #[test]
