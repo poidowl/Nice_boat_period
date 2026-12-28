@@ -1200,6 +1200,10 @@ def piece_line_target(piece: dict) -> int:
         return LINES_DEFAULT
     if piece.get("split") or piece.get("arena") or piece.get("layers_mode") == "auto":
         return max(LINES_MIN, min(DESK_LINES_MAX, n))
+    if piece.get("special_fixed_title"):
+        # An operator-selected special may request a larger piece than the
+        # regular duo-selected rotation. Keep the actual code/desk limits.
+        return max(LINES_MIN, min(DESK_LINES_MAX, cc.MAX_LINES, cc.MAX_BYTES // BYTES_PER_LINE, n))
     return clamp_lines(n)
 
 
