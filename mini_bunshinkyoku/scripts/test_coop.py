@@ -406,6 +406,21 @@ class Rules(unittest.TestCase):
         self.assertLessEqual(C.line_budget(), C.LINES_MAX)
         self.assertLessEqual(C.line_budget() * C.BYTES_PER_LINE, cc.MAX_BYTES)
 
+    def test_fixed_special_honors_600_line_goal(self):
+        p = self.piece(self._n_lines(250))
+        p.update(lines=600, special_fixed_title=True, turn=4)
+        p["browser_broken"] = False
+        p["last_ok_sig"] = cc.sig_of(p["code"].rstrip("\n") + "\n")
+        self.assertEqual(C.piece_line_target(p), 600)
+        self.assertFalse(C.lines_met(p))
+        self.assertIsNone(C.should_close(p))
+        self.assertIsNone(C.apply_cycle(p, self.pc_res(none=True), self.mac_res(agree=True, code=None)))
+        p["code"] = self._n_lines(600)
+        p["last_ok_sig"] = cc.sig_of(p["code"].rstrip("\n") + "\n")
+        self.assertTrue(C.lines_met(p))
+        self.assertEqual(C.should_close(p), "complete")
+        self.assertEqual(C.piece_line_target({"lines": 600}), C.LINES_MAX)
+
     def test_none_on_an_empty_scene_does_not_count(self):
         p = self.piece()
         self.assertIsNone(C.apply_cycle(p, self.pc_res(none=True), self.mac_res(code=None, agree=True)))
