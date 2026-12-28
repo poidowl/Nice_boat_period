@@ -31,6 +31,57 @@ class Contract(unittest.TestCase):
             self.assertEqual((dst/"mini_bunshinkyoku").read_text(), "old")
             self.assertEqual(sorted(x.name for x in dst.iterdir()), sorted(x.name for x in src.iterdir()))
 
+    def test_legacy_sync_cannot_inadvertently_stage_or_swap_rust(self):
+        for args in [["build"], ["check", "bin"], ["install", "src", "dest"]]:
+            for flags in [[], ["--rust", "--blood"]]:
+                argv = ["stamp", args[0], "c"*40, *args[1:], *flags]
+                with patch("sys.argv", argv), patch("sys.stderr"), self.assertRaises(SystemExit) as fail:
+                    c.main()
+                self.assertEqual(fail.exception.code, 2)
+
+    def test_blood_requires_both_a_real_probe_and_a_replay(self):
+        revision = "b"*40
+        output = revision + "\nHUD\n"
+        def proc(data):
+            return c.subprocess.CompletedProcess([], 0, stdout=data)
+
+        with patch.object(c, "metadata", return_value=({}, output)):
+            for probe, audit in [(b"", b"{}"), (c.MYNA_ABI, b"{}"),
+                                 (c.MYNA_ABI, b'{"frame":1,"actor":2,"op":1,"observed":1,"ja_flash":0}'),
+                                 (c.MYNA_ABI, b'{"frame":1,"actor":1,"op":1,"observed":1}')]:
+                with patch.object(c.subprocess, "run", side_effect=[proc(output), proc(probe), proc(audit)]):
+                    with self.assertRaises(ValueError):
+                        c.check(revision, "studio", blood=True)
+            good = b'{"frame":1,"actor":1,"op":1,"observed":1,"ja_flash":0}'
+            with patch.object(c.subprocess, "run", side_effect=[proc(output), proc(c.MYNA_ABI), proc(good)]) as run:
+                c.check(revision, "studio", blood=True)
+                packet = run.call_args.kwargs["input"]
+                self.assertEqual(len(packet), 48)
+                self.assertEqual(packet[8:10], bytes([18, 1]))
+
+    def test_separate_blood_stage_and_return_to_cargo(self):
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            sources, output = base/"release", base/"live"
+            sources.mkdir()
+            (base/"myna").mkdir()
+            for name in ("mini_bunshinkyoku", *c.SIDECARS):
+                (sources/name).write_text("rust")
+            (base/"myna/mini_bunshinkyoku").write_text("blood")
+            with patch.object(c, "check") as verify:
+                c.install("a"*40, sources, output, blood=True)
+                self.assertTrue(verify.call_args.kwargs["blood"])
+                self.assertEqual((output/"mini_bunshinkyoku").read_text(), "blood")
+                self.assertTrue(all((output/name).read_text()=="rust" for name in c.SIDECARS))
+                with patch.object(c, "check", side_effect=ValueError("bad candidate")):
+                    with self.assertRaises(ValueError):
+                        c.install("a"*40, sources, output)
+                self.assertEqual((output/"mini_bunshinkyoku").read_text(), "blood")
+                c.install("a"*40, sources, output)
+                self.assertEqual((output/"mini_bunshinkyoku").read_text(), "rust")
+            with self.assertRaises(ValueError):
+                c.stage_blood(None, {})
+
     def test_expected_identity_from_git(self):
         rev = c.git("rev-parse", "HEAD")
         env, expected = c.metadata(rev)

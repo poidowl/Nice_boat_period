@@ -1,0 +1,120 @@
+/// An interlude, entirely separate from the live forecaster. The pictures
+/// contain RGB cells only. A draft is a trace of Image.new, paste, paste.
+/// Try competing compact drawing programs. Matching a finished picture
+/// and matching an author's actual operations are two different tests.
+namespace myna.flags;
+
+@derive(Eq)
+pub struct Image {
+    pub x1: u64 = 0u64, pub x2: u64 = 0u64, pub x3: u64 = 0u64,
+    pub y1: u64 = 0u64, pub y2: u64 = 0u64, pub y3: u64 = 0u64,
+    pub p0: u64 = 0u64, pub p1: u64 = 0u64, pub p2: u64 = 0u64,
+    pub p3: u64 = 0u64, pub p4: u64 = 0u64, pub p5: u64 = 0u64,
+    pub p6: u64 = 0u64, pub p7: u64 = 0u64, pub p8: u64 = 0u64,
+}
+
+@derive(Copy, Eq)
+pub struct Stroke {
+    pub color: u64 = 0u64, pub x: u64 = 0u64, pub y: u64 = 0u64,
+    pub right: u64 = 0u64, pub bottom: u64 = 0u64,
+}
+
+@derive(Eq)
+pub struct Trace {
+    pub picture: u64 = 0u64,
+    pub s0: Stroke = Stroke {},
+    pub s1: Stroke = Stroke {},
+    pub s2: Stroke = Stroke {},
+}
+
+pub fn pixel(p: Image, x: u64, y: u64) -> u64 {
+    if y < p.y1 { return if x < p.x1 { p.p0 } else if x < p.x2 { p.p1 } else { p.p2 } }
+    if y < p.y2 { return if x < p.x1 { p.p3 } else if x < p.x2 { p.p4 } else { p.p5 } }
+    if x < p.x1 { p.p6 } else if x < p.x2 { p.p7 } else { p.p8 }
+}
+
+fn covers(s: Stroke, x: u64, y: u64) -> bool {
+    s.x <= x && x < s.right && s.y <= y && y < s.bottom
+}
+
+pub fn painted(t: Trace, x: u64, y: u64, steps: u64) -> u64 {
+    if steps >= 3u64 && covers(t.s2, x, y) { return t.s2.color }
+    if steps >= 2u64 && covers(t.s1, x, y) { return t.s1.color }
+    if steps >= 1u64 && covers(t.s0, x, y) { return t.s0.color }
+    0x253853u64
+}
+
+pub fn reverse(t: Trace) -> Trace {
+    Trace { picture: t.picture, s0: t.s0, s1: t.s2, s2: t.s1 }
+}
+
+fn supported(p: Image) -> bool {
+    p.x1 > 0u64 && p.x1 < p.x2 && p.x2 < p.x3 &&
+    p.y1 > 0u64 && p.y1 < p.y2 && p.y2 < p.y3 && p.p0 != p.p1 &&
+    p.p0 == p.p2 && p.p0 == p.p6 && p.p0 == p.p8 &&
+    p.p1 == p.p3 && p.p1 == p.p4 && p.p1 == p.p5 && p.p1 == p.p7
+}
+
+pub fn larger(p: Image) -> u64 {
+    let corners = (p.x1+p.x3-p.x2) * (p.y1+p.y3-p.y2)
+    if 2u64*corners > p.x3*p.y3 { p.p0 } else { p.p1 }
+}
+
+// Bit 0: choose the more common colour or take the upper left.
+// Bit 1: put the horizontal band first or put the vertical band first.
+// Bit 2: use fixed coordinates from draft A or read the edges of the picture.
+pub fn apply(n: u64, program: u64) -> Trace {
+    let p = myna.samples.picture(n)
+    if !supported(p) { return Trace {} }
+    let color = if (program & 1u64) != 0u64 { larger(p) } else { p.p0 }
+    let ink = if color == p.p0 { p.p1 } else { p.p0 }
+    let guide = if (program & 4u64) != 0u64 { myna.samples.picture(1u64) } else { p }
+    let t = Trace {
+        picture: n,
+        s0: Stroke { color, right: p.x3, bottom: p.y3 },
+        s1: Stroke { color: ink, x: guide.x1, right: guide.x2, bottom: p.y3 },
+        s2: Stroke { color: ink, y: guide.y1, right: p.x3, bottom: guide.y2 },
+    }
+    if (program & 2u64) != 0u64 { reverse(t) } else { t }
+}
+
+@derive(Copy, Eq)
+pub struct Fit { pub count: u64 = 0u64, pub program: u64 = 0u64, pub mask: u64 = 0u64 }
+
+// Inspect only A/B/C (same picture) and optionally G. H/I are held apart.
+pub fn infer(include_contrast: bool) -> Fit {
+    let fit = Fit {}
+    let end = if include_contrast { 5u64 } else { 4u64 }
+    for program in 0u64..8u64 {
+        let ok = for i in 1u64..end {
+            let seen = myna.samples.draft(i)
+            if apply(seen.picture, program) != seen { break false }
+        } else { true }
+        if ok {
+            fit.count += 1u64; fit.program = program
+            fit.mask |= 1u64 << program
+        }
+    }
+    fit
+}
+
+// Refuse when either the fit or the target is ambiguous.
+pub fn imitate(fit: Fit, picture: u64) -> Trace {
+    if fit.count != 1u64 { return Trace {} }
+    apply(picture, fit.program)
+}
+
+// Check every constant rectangle, including boundaries if the candidate uses
+// coordinates from a different grid. No downsampled preview in this test.
+pub fn same_pixels(p: Image, t: Trace) -> bool {
+    if t.picture == 0u64 || t.s0.right != p.x3 || t.s0.bottom != p.y3 { return false }
+    let xs: Vec<u64> = [0u64,p.x1,p.x2,t.s1.x,t.s1.right,t.s2.x,t.s2.right]
+    let ys: Vec<u64> = [0u64,p.y1,p.y2,t.s1.y,t.s1.bottom,t.s2.y,t.s2.bottom]
+    for j in 0u64..ys.len() {
+        for i in 0u64..xs.len() {
+            let x = xs[i]; let y = ys[j]
+            if x < p.x3 && y < p.y3 && pixel(p,x,y) != painted(t,x,y,3u64) { return false }
+        }
+    }
+    true
+}

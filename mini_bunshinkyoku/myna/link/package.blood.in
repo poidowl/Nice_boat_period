@@ -1,0 +1,11 @@
+Package {
+    name: "myna"
+    entry: "broadcast.main"
+    caps: [.Env, .Stdio, .Process]
+    ffi: Ffi {
+        symbols: ["myna_studio_run"]
+        common: Link { lib_dirs: ["host"], libs: ["myna_studio"] }
+        linux: Link { libs: ["gcc_s","m","rt","pthread","dl","util"] }
+        macos: Link { frameworks: ["CoreFoundation"] }
+    }
+}

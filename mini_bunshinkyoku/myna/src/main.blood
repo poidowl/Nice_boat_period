@@ -1,0 +1,19 @@
+namespace myna;
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let a = std.os.args()
+    myna.dispatch(a.view_of())
+}
+
+pub fn dispatch(a: [str]) -> u8 needs { std.sys.Process, std.sys.Stdio } {
+    if a.len() == 1u64 && a[0].eq("--probe") {
+        std.sys.Stdio.write_out("MYNA/1 1280x720@30 rgb24 s16le/24000/1\n") catch {
+            std.sys.IoError { .. } => { return 1u8 }
+        }
+        return 0u8
+    }
+    if a.len() == 1u64 && (a[0].eq("--audit") || a[0].eq("--raw")) {
+        return myna.air.inspect(a[0].eq("--raw"))
+    }
+    myna.air.run(a)
+}

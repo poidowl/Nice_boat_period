@@ -1,0 +1,371 @@
+namespace myna.learn;
+
+fn tick(mut b: Book, id: u8, state: u8) {
+    let h = std.bytes.Bytes.zeroed(48u64)
+    let p = h.slice_mut(0u64,48u64)
+    p[4] = state; p[6] = 4u8
+    if id != 0u8 { p[5] = 1u8; p[8] = id }
+    step(mut b,p)
+}
+
+fn wait_frames(mut b: Book, n: u64) {
+    for _i in 0u64..n { tick(mut b,0u8,1u8) }
+}
+
+fn train(mut b: Book) {
+    tick(mut b,18u8,1u8)
+    for _i in 0u64..2u64 {
+        tick(mut b,1u8,1u8); tick(mut b,4u8,1u8); tick(mut b,3u8,1u8)
+    }
+    tick(mut b,1u8,1u8)
+    wait_frames(mut b,SETTLE)
+}
+
+test "settle before updating, never revise support on screen" {
+    let b = empty()
+    train(mut b)
+    assert b.bet.next_op == 4u64 && b.bet.seen == 2u64
+    assert b.plays == 0u64
+    wait_frames(mut b,MIN_READ-1u64)
+    tick(mut b,4u8,1u8)
+    assert b.plays == 1u64 && b.wins == 1u64
+    assert b.view.next_op == 4u64 && b.view.count == 2u64 && b.view.seen == 2u64
+    assert forecast(b,0u64,1u64).count == 3u64
+    tick(mut b,3u8,1u8)
+    assert b.plays == 1u64 && b.view.count == 2u64 && b.result == 4u64
+    wait_frames(mut b, REVEAL)
+    assert b.reveal == 0u64
+}
+
+test "fast rows, shields and interrupted forecasts cannot create a TV win" {
+    let b = empty()
+    train(mut b)
+    wait_frames(mut b,MIN_READ-2u64); tick(mut b,4u8,1u8)
+    assert b.plays == 0u64 && b.matched == 1u64
+    wait_frames(mut b,MIN_READ); tick(mut b,3u8,2u8)
+    assert !b.visible && b.plays == 0u64
+    wait_frames(mut b,MIN_READ); tick(mut b,0u8,2u8)
+    tick(mut b,1u8,1u8)
+    assert b.plays == 0u64
+    wait_frames(mut b,MIN_READ+SETTLE); tick(mut b,2u8,1u8)
+    assert b.plays == 1u64 && b.wins == 0u64 && b.result == 2u64
+    assert b.view.next_op == 4u64
+}
+
+test "cuts, loss and editor switch reset only continuity" {
+    let b = empty()
+    train(mut b)
+    tick(mut b,19u8,1u8)
+    assert !b.visible && b.actor == 2u64
+    tick(mut b,1u8,1u8)
+    assert b.bet.next_op == 0u64
+    tick(mut b,18u8,1u8)
+    tick(mut b,1u8,1u8)
+    wait_frames(mut b,SETTLE)
+    assert b.bet.next_op == 4u64
+    tick(mut b,16u8,1u8)
+    tick(mut b,3u8,1u8)
+    assert forecast(b,0u64,1u64).seen == 2u64
+    tick(mut b,20u8,1u8)
+    assert !b.visible && b.lost == 1u64
+    tick(mut b,4u8,1u8)
+    assert !b.visible && b.actor == 0u64
+    tick(mut b,19u8,1u8)
+    tick(mut b,4u8,0u8)
+    assert !b.visible && b.actor == 0u64
+    tick(mut b,18u8,1u8); tick(mut b,1u8,1u8)
+    wait_frames(mut b, STALE)
+    assert !b.visible && b.shown == 0u64
+}
+
+test "ties abstain but previous two actions can disambiguate" {
+    let b = empty()
+    tick(mut b,19u8,1u8)
+    for _i in 0u64..2u64 {
+        tick(mut b,1u8,1u8); tick(mut b,4u8,1u8); tick(mut b,3u8,1u8)
+        tick(mut b,16u8,1u8)
+        tick(mut b,2u8,1u8); tick(mut b,4u8,1u8); tick(mut b,5u8,1u8)
+        tick(mut b,16u8,1u8)
+    }
+    assert forecast(b,0u64,4u64).next_op == 0u64
+    assert forecast(b,1u64,4u64).next_op == 3u64
+    assert forecast(b,2u64,4u64).next_op == 5u64
+    assert forecast(b,2u64,4u64).other == 4u64
+    tick(mut b,1u8,1u8); tick(mut b,4u8,1u8)
+    let d = b.disagreement
+    tick(mut b,3u8,1u8)
+    assert b.disagreement == d+1u64 && b.helped > 0u64
+    assert b.joint >= b.disagreement && b.plays == 0u64
+}
+
+test "interludes yield to the first coded move and replays do not train" {
+    let b = empty()
+    tick(mut b,18u8,1u8); tick(mut b,22u8,1u8)
+    assert b.visible && b.prelude == PRELUDE
+    tick(mut b,16u8,1u8)
+    assert b.prelude > 0u64
+    tick(mut b,1u8,1u8)
+    assert b.prelude == 0u64 && b.observed == 1u64
+    train(mut b)
+    assert b.motif.first == 1u64 && b.motif.last == 4u64 && b.motif.next_op == 3u64
+    tick(mut b,17u8,1u8)
+    assert b.recap == REPLAY
+    let total = b.observed
+    wait_frames(mut b,REPLAY)
+    assert !b.visible && b.observed == total && b.plays == 0u64
+    tick(mut b,19u8,1u8); tick(mut b,22u8,1u8)
+    assert b.prelude == 0u64
+}
+
+test "same packet contains multiple rows, no prediction can see into them" {
+    let b = empty()
+    train(mut b)
+    wait_frames(mut b,MIN_READ)
+    let h = std.bytes.Bytes.zeroed(48u64)
+    let p = h.slice_mut(0u64,48u64)
+    p[4] = 1u8; p[5] = 3u8; p[8] = 2u8; p[9] = 4u8; p[10] = 3u8
+    step(mut b,p)
+    assert b.plays == 1u64 && b.wins == 0u64 && b.result == 2u64
+    assert b.observed == 10u64
+}
+
+test "a miss shows the actual counterexample, frozen before and after" {
+    let b = empty()
+    train(mut b)
+    wait_frames(mut b,MIN_READ)
+    tick(mut b,2u8,1u8)
+    assert b.public_miss && b.exception.next_op == 4u64 && b.instead == 2u64
+    assert b.exception.count == 2u64 && b.exception.seen == 2u64 && b.previous == 0u64
+    tick(mut b,17u8,1u8)
+    assert b.lesson == LESSON && b.recap > REPLAY
+    // Interrupting the verdict must never allow the replay clock to underflow.
+    tick(mut b,0u8,2u8)
+    assert b.recap <= REPLAY
+    wait_frames(mut b,REPLAY)
+    assert b.lesson > 0u64 && b.recap == 0u64 && b.observed == 8u64
+    assert b.previous == 0u64 && b.exception.count == 2u64
+    tick(mut b,19u8,1u8)
+    assert !b.visible && b.lesson == 0u64 && b.instead == 0u64
+}
+
+test "a miss can be studied without claiming that it aired" {
+    let b = empty()
+    train(mut b)
+    tick(mut b,2u8,1u8)
+    tick(mut b,17u8,1u8)
+    assert !b.public_miss && b.plays == 0u64 && b.lesson == LESSON
+    wait_frames(mut b,REPLAY+LESSON)
+    assert b.last == 0u64 && b.instead == 0u64 && b.plays == 0u64
+}
+
+test "a visual construction needs two witnessed links in every supported triple" {
+    let b = empty()
+    train(mut b)
+    assert b.practical.count == 0u64 && b.linked_total == 0u64
+    tick(mut b,132u8,1u8); tick(mut b,3u8,1u8)
+    tick(mut b,1u8,1u8); tick(mut b,4u8,1u8); tick(mut b,131u8,1u8)
+    assert b.practical.count == 0u64 && b.linked_total == 0u64
+    for _i in 0u64..2u64 {
+        tick(mut b,1u8,1u8); tick(mut b,132u8,1u8); tick(mut b,131u8,1u8)
+    }
+    assert b.practical.count == 2u64 && b.linked_total == 2u64
+    assert myna.bench.intervention(b.practical) == 4u64
+    tick(mut b,19u8,1u8)
+    tick(mut b,1u8,1u8); tick(mut b,132u8,1u8); tick(mut b,131u8,1u8)
+    assert b.practical.count == 0u64 && b.linked_total == 3u64
+    tick(mut b,1u8,1u8); tick(mut b,132u8,1u8)
+    tick(mut b,16u8,1u8); tick(mut b,131u8,1u8)
+    assert b.practical.count == 0u64 && b.linked_total == 3u64
+}
+
+test "burst card holds a finished pattern while live scoring continues" {
+    let b = empty()
+    train(mut b)
+    tick(mut b,4u8,1u8)
+    let frozen = b.snapshot
+    assert frozen.next_op != 0u64 && b.collecting && b.shown == 0u64
+    for _i in 0u64..10u64 {
+        tick(mut b,3u8,1u8); tick(mut b,1u8,1u8); tick(mut b,4u8,1u8)
+    }
+    assert b.snapshot == frozen && b.plays == 0u64 && b.tested > 20u64
+    assert b.observed == 38u64 && b.bet.next_op == 0u64
+    wait_frames(mut b,SETTLE-1u64)
+    assert b.collecting && b.shown == 0u64
+    tick(mut b,0u8,1u8)
+    assert !b.collecting && b.shown == 1u64
+    wait_frames(mut b,MIN_READ-2u64)
+    tick(mut b,3u8,1u8)
+    assert b.plays == 0u64
+    tick(mut b,17u8,1u8)
+    assert b.recap == REPLAY && !b.collecting
+}
+
+fn part(mut b: Book) {
+    tick(mut b,1u8,1u8); tick(mut b,132u8,1u8); tick(mut b,131u8,1u8)
+}
+
+test "only the rejected draft is removed, never an aired miss" {
+    let b = empty()
+    tick(mut b,18u8,1u8); tick(mut b,22u8,1u8)
+    part(mut b); part(mut b)
+    tick(mut b,17u8,1u8)
+    assert b.kept == 6u64 && b.draft_n == 0u64
+    tick(mut b,18u8,1u8); tick(mut b,22u8,1u8)
+    part(mut b)
+    assert b.practical.count == 3u64
+    tick(mut b,1u8,1u8)
+    wait_frames(mut b,SETTLE+MIN_READ)
+    tick(mut b,2u8,1u8)
+    assert b.plays == 1u64 && b.wins == 0u64
+    tick(mut b,25u8,1u8); tick(mut b,17u8,1u8)
+    assert b.correction != 0u64 && b.reason == 25u64 && b.visible
+    assert b.undone == 5u64 && b.kept == 6u64 && b.plays == 1u64 && b.wins == 0u64
+    tick(mut b,18u8,1u8); tick(mut b,22u8,1u8)
+    assert forecast(b,0u64,1u64).seen == 2u64
+    part(mut b)
+    assert b.practical.count == 3u64
+    tick(mut b,26u8,1u8)
+    assert b.discarded == 3u64 && b.reason == 26u64 && b.actor == 1u64
+    tick(mut b,2u8,1u8); tick(mut b,7u8,1u8); tick(mut b,17u8,1u8)
+    assert b.kept == 8u64 && b.undone == 8u64 && b.observed == 16u64
+    assert forecast(b,0u64,1u64).seen == 2u64
+}
+
+test "a gap, abort or interrupted take cannot poison the next editor" {
+    let b = empty()
+    for reason in [0u8,20u8,23u8,25u8,26u8,27u8,28u8] {
+        tick(mut b,19u8,1u8); tick(mut b,22u8,1u8)
+        part(mut b); part(mut b)
+        wait_frames(mut b,STALE+1u64)
+        assert forecast(b,0u64,1u64).next_op == 4u64
+        tick(mut b,reason,if reason == 0u8 { 0u8 } else { 2u8 })
+        assert !b.visible
+        tick(mut b,17u8,1u8)
+        tick(mut b,19u8,1u8)
+        assert forecast(b,0u64,1u64).seen == 0u64
+    }
+    assert b.kept == 0u64 && b.observed == b.undone
+}
+
+test "a same-frame rejection cannot bury an on-air answer" {
+    let b = empty()
+    tick(mut b,18u8,1u8); tick(mut b,22u8,1u8)
+    train(mut b)
+    wait_frames(mut b,MIN_READ)
+    let h = std.bytes.Bytes.zeroed(48u64)
+    let p = h.slice_mut(0u64,48u64)
+    p[4] = 1u8; p[5] = 4u8
+    p[8] = 2u8; p[9] = 25u8; p[10] = 17u8; p[11] = 19u8
+    step(mut b,p)
+    assert b.plays == 1u64 && b.wins == 0u64
+    assert b.last_answer == 2u64 && b.last_editor == 1u64 && b.actor == 2u64
+    assert b.undone == 8u64 && b.kept == 0u64
+}
+
+test "the add receiver and the part are different witnesses, neither can predict the future" {
+    for position in [4u8,132u8,68u8] {
+        let b = empty()
+        tick(mut b,18u8,1u8)
+        part(mut b); part(mut b); part(mut b)
+        wait_frames(mut b,SETTLE+MIN_READ)
+        assert b.bet.next_op == 1u64
+        tick(mut b,position,1u8)
+        let want = if position == 68u8 { 2u64 } else if position == 132u8 { 1u64 } else { 0u64 }
+        assert b.last_relation == want && b.miss_relation == want
+        assert b.last_answer == 4u64 && b.plays == 1u64 && b.wins == 0u64
+        assert b.exception.next_op == 1u64 && b.exception.seen == 2u64 && b.instead == 4u64
+        tick(mut b,16u8,1u8)
+        tick(mut b,68u8,1u8)
+        assert b.miss_relation == 0u64
+    }
+}
+
+// A prior completed edit supports colour, this edit supports position.
+// One break between examples avoids implying a transition across examples.
+fn pairs(mut b: Book, c: u8, n:u64) {
+    for _i in 0u64..n {
+        tick(mut b,1u8,1u8); tick(mut b,c,1u8)
+        tick(mut b,16u8,1u8)
+    }
+}
+
+fn contrast(mut b: Book, n: u64) {
+    tick(mut b,18u8,1u8); tick(mut b,22u8,1u8)
+    pairs(mut b,2u8,n)
+    tick(mut b,17u8,1u8)
+    tick(mut b,18u8,1u8); tick(mut b,22u8,1u8)
+    pairs(mut b,4u8,2u64)
+    tick(mut b,1u8,1u8)
+}
+
+test "memory can harm or help and one split cannot become two broadcast wins" {
+    for actual in 2u64..5u64 {
+        let b = empty()
+        contrast(mut b,4u64)
+        assert b.current.next_op == 2u64 && b.fresh.next_op == 4u64
+        assert b.fresh.seen == 2u64 && b.current.seen == 6u64
+        tick(mut b,actual.to_u8(),1u8)
+        tick(mut b,17u8,1u8)
+        // Earlier, both observers read examples 3 and 4 of the colour edit.
+        assert b.shared == 3u64 && b.both_hit == 2u64
+        assert b.divided == 1u64 && b.plays == 0u64
+        assert (b.help == 1u64) == (actual == 2u64)
+        assert (b.harm == 1u64) == (actual == 4u64)
+        assert showing_memory(b) == (actual != 3u64)
+        if actual != 3u64 {
+            assert b.delta.old.count == 4u64 && b.delta.fresh.count == 2u64
+            assert b.delta.actual == actual && b.delta.editor == 1u64
+            tick(mut b,0u8,2u8)
+            assert !showing_memory(b)
+        }
+        tick(mut b,19u8,1u8)
+        assert b.delta.actual == 0u64 && !showing_memory(b)
+    }
+}
+
+test "one-sided answers have separate denominators even if the other condition abstains" {
+    let b = empty()
+    contrast(mut b,2u64)
+    assert b.current.next_op == 0u64 && b.fresh.next_op == 4u64
+    assert b.extra == 2u64 && b.extra_hit == 0u64
+    tick(mut b,4u8,1u8)
+    assert b.silent == 1u64 && b.silent_hit == 1u64 && b.shared == 0u64
+    assert b.divided == 0u64 && b.plays == 0u64
+    tick(mut b,25u8,1u8)
+    assert b.harm == 0u64 && b.delta.actual == 0u64
+    tick(mut b,18u8,1u8); tick(mut b,22u8,1u8)
+    tick(mut b,1u8,1u8); tick(mut b,2u8,1u8)
+    assert b.extra == 3u64 && b.extra_hit == 1u64
+}
+
+test "a displayed split is frozen on the actual answer and a televised miss takes priority" {
+    let b = empty()
+    contrast(mut b,4u64)
+    wait_frames(mut b,SETTLE+MIN_READ)
+    assert b.bet.next_op == 2u64 && b.fresh_view.next_op == 4u64
+    tick(mut b,4u8,1u8)
+    tick(mut b,17u8,1u8)
+    assert b.plays == 1u64 && b.wins == 0u64
+    assert b.fresh_view.next_op == 4u64 && b.harm == 1u64
+    wait_frames(mut b,REVEAL)
+    assert b.public_miss && b.lesson != 0u64 && !showing_memory(b)
+}
+
+test "fresh observer is local to a take, including reviews, partial input and other editors" {
+    let b = empty()
+    contrast(mut b,4u64)
+    tick(mut b,26u8,1u8)
+    tick(mut b,1u8,1u8)
+    assert b.fresh.next_op == 0u64 && b.current.next_op == 2u64
+    tick(mut b,19u8,1u8)
+    tick(mut b,1u8,1u8)
+    assert b.fresh.next_op == 0u64 && b.current.next_op == 0u64
+    tick(mut b,20u8,1u8)
+    tick(mut b,18u8,1u8)
+    let old = b.extra
+    pairs(mut b,2u8,4u64)
+    tick(mut b,1u8,1u8)
+    assert b.partial && b.fresh.next_op == 0u64 && b.extra == old
+    tick(mut b,17u8,1u8)
+    assert b.kept == 8u64
+}

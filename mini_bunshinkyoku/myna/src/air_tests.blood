@@ -1,0 +1,34 @@
+namespace myna.air;
+
+test "single encode, PCM untouched at input, no network other than a local dummy relay" {
+    let a: Vec<str> = ["--myna-v1","ffmpeg","/tmp/test.pcm","cpu","relay","32","rtmps://example.invalid/app","rtmp://127.0.0.1:43182/app/dummy"]
+    assert valid(a)
+    let args = encoder(a)
+    let h264 = 0u64; let pcm = 0u64
+    for i in 0u64..args.len() {
+        if args[i] == "libx264" { h264 += 1u64 }
+        if args[i] == "24000" { pcm += 1u64 }
+    }
+    assert h264 == 1u64 && pcm == 1u64 && args[args.len()-1u64] == a[7]
+    assert !local_sink("rtmp://127.0.0.1:1234@host.invalid/app/dummy")
+    assert !local_sink("rtmp://127.0.0.1:0/app/dummy")
+    assert !local_sink("rtmp://example.invalid:1935/app/dummy")
+    assert !local_sink("rtmp://127.0.0.1:10/app/dummy|bad")
+    assert !local_pair("[f=flv:rtmp_tcurl=tc]rtmp://127.0.0.1:10/app/dummy|[f=flv:onfail=ignore:use_fifo=1:rtmp_tcurl=v]rtmp://host.invalid:80/app/k")
+    assert local_pair("[f=flv:rtmp_tcurl=tc]rtmp://127.0.0.1:10/app/dummy|[f=flv:onfail=ignore:use_fifo=1:rtmp_tcurl=v]rtmp://127.0.0.1:11/app/k")
+}
+
+test "reject incomplete pairs and out of range clock offsets" {
+    let a: Vec<str> = ["--myna-v1","ffmpeg","/tmp/test.pcm","vt","pair","864000","[f=flv:rtmp_tcurl=tc]rtmp://127.0.0.1:10/app/dummy"]
+    assert !valid(a)
+    assert !local_pair(a[6])
+    let b: Vec<str> = ["--myna-v1","ffmpeg","/tmp/test.pcm","vt","file","/tmp/test.mp4"]
+    assert valid(b)
+    let args = encoder(b)
+    let found = false
+    for i in 0u64..args.len() {
+        if args[i] == "h264_videotoolbox" { found = true }
+        assert args[i] != "libx264"
+    }
+    assert found
+}

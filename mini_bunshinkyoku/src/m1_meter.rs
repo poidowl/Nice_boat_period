@@ -517,6 +517,16 @@ fn draw_glyph(buf: &mut [u8], i: usize, x: i32, y: i32, c: [u8; 3]) {
 
 /// Draws the clock right-aligned to [`CLOCK_RIGHT`]; returns its pill rectangle `(x, y, w, h)`.
 pub fn paint_clock(buf: &mut [u8], t: &JstTime) -> (i32, i32, i32, i32) {
+    if crate::air::blood_enabled() {
+        let stamp = format!("{:04}-{:02}-{:02} {:02}:{:02}", t.year, t.month, t.day, t.hour, t.minute);
+        let w = stamp.len() as i32 * 18 + SIDE_GAP + 36;
+        let x = CLOCK_RIGHT - w;
+        let pill = (x - 10, CLOCK_Y, w + 20, CLOCK_H);
+        fill_rect(buf, pill.0, pill.1, pill.2, pill.3, [15, 23, 42], 205);
+        draw_ascii(buf, x, CLOCK_Y + 5, 3, &stamp, CLOCK_TEXT);
+        draw_ascii(buf, CLOCK_RIGHT - 36, CLOCK_Y + 10, 2, "JST", [148, 163, 184]);
+        return pill;
+    }
     let date = clock_glyphs(t);
     let time = clock_time_glyphs(t);
     let width_of = |g: &[usize]| g.iter().map(|&i| glyph_advance(i)).sum::<i32>();

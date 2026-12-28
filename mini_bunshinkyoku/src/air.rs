@@ -23,6 +23,19 @@ use crate::stage::{
     SceneCue, StageWorld, SubtitleOverlay, FPS, FRAME_BYTES, HEIGHT, OTHER_LINE_BRAIN, WIDTH,
 };
 
+// Set once by the statically linked studio on entry. No process-wide env changes.
+static EMBEDDED: AtomicBool = AtomicBool::new(false);
+#[doc(hidden)]
+pub fn use_embedded_sender() {
+    EMBEDDED.store(true, Ordering::Release);
+}
+pub(crate) fn embedded() -> bool {
+    EMBEDDED.load(Ordering::Acquire)
+}
+pub fn blood_enabled() -> bool {
+    embedded() || std::env::var_os("MINI_BLOOD_AIR").is_some()
+}
+
 pub const SAMPLES_PER_FRAME: usize = (SAMPLE_RATE / FPS) as usize; // 800 samples @ 24 kHz / 30 fps
 const FFMPEG_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 thread_local! {
@@ -550,6 +563,7 @@ pub struct AirEngine {
     video_worker: Option<JoinHandle<()>>,
     audio_worker: Option<JoinHandle<()>>,
     ffmpeg: Child,
+    blood: bool,
     relay: Option<LocalRtmpRelay>,
     relay_extra: Option<LocalRtmpRelay>,
     fifo_path: PathBuf,
@@ -570,6 +584,9 @@ pub fn monotonic_rtmp_ts_offset_secs() -> u64 {
 
 impl AirEngine {
     pub fn spawn(target: AirTarget, sw_encode: bool, realtime: bool) -> Result<Self, String> {
+        let sender = crate::myna::sender()?;
+        let blood = sender.is_some();
+        let mut tape = if blood { crate::myna::Tape::open()? } else { None };
         let seq = NEXT_FIFO_SEQ.fetch_add(1, Ordering::Relaxed);
         let fifo_path = PathBuf::from(format!(
             "/tmp/mini_bunshinkyoku_{}_{}.pcm",
@@ -585,92 +602,113 @@ impl AirEngine {
             return Err("mkfifo_failed".into());
         }
 
+        struct FifoGuard<'a>(&'a Path);
+        impl Drop for FifoGuard<'_> {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(self.0);
+            }
+        }
+        let fifo_guard = FifoGuard(&fifo_path);
         let mut relay: Option<LocalRtmpRelay> = None;
         let mut relay_extra: Option<LocalRtmpRelay> = None;
 
-        let mut cmd = Command::new(resolve_ffmpeg().unwrap_or_else(|| PathBuf::from("ffmpeg")));
-        cmd.args(["-y", "-loglevel", "warning"])
-            .args([
-                "-thread_queue_size",
-                "64",
-                "-probesize",
-                "32",
-                "-analyzeduration",
-                "0",
-                "-f",
-                "rawvideo",
-                "-pix_fmt",
-                "rgb24",
-            ])
-            .args([
-                "-s",
-                &format!("{}x{}", WIDTH, HEIGHT),
-                "-r",
-                &FPS.to_string(),
-                "-i",
-                "pipe:0",
-            ])
-            .args([
-                "-thread_queue_size",
-                "512",
-                "-probesize",
-                "32",
-                "-analyzeduration",
-                "0",
-                "-f",
-                "s16le",
-                "-ar",
-                &SAMPLE_RATE.to_string(),
-                "-ac",
-                "1",
-            ])
-            .arg("-i")
-            .arg(&fifo_path);
-
-        if cfg!(target_os = "macos") && !sw_encode {
-            cmd.args([
-                "-c:v",
-                "h264_videotoolbox",
-                "-realtime",
-                "1",
-                "-prio_speed",
-                "1",
-                "-bf",
-                "0",
-                "-constant_bit_rate",
-                "1",
-                "-b:v",
-                "2500k",
-                "-maxrate",
-                "2500k",
-                "-bufsize",
-                "5000k",
-            ]);
+        let encoder = resolve_ffmpeg().unwrap_or_else(|| PathBuf::from("ffmpeg"));
+        let mut cmd = if let Some(path) = sender.as_ref() {
+            crate::myna::command(path, &encoder, &fifo_path, sw_encode)
         } else {
-            cmd.args([
-                "-c:v",
-                "libx264",
-                "-preset",
-                "veryfast",
-                "-tune",
-                "zerolatency",
-                "-crf",
-                "21",
-            ]);
-        }
-        cmd.args(["-pix_fmt", "yuv420p", "-g", "60"])
-            .args(["-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2"]);
+            let mut cmd = Command::new(encoder);
+            cmd.args(["-y", "-loglevel", "warning"])
+                .args([
+                    "-thread_queue_size",
+                    "64",
+                    "-probesize",
+                    "32",
+                    "-analyzeduration",
+                    "0",
+                    "-f",
+                    "rawvideo",
+                    "-pix_fmt",
+                    "rgb24",
+                ])
+                .args([
+                    "-s",
+                    &format!("{}x{}", WIDTH, HEIGHT),
+                    "-r",
+                    &FPS.to_string(),
+                    "-i",
+                    "pipe:0",
+                ])
+                .args([
+                    "-thread_queue_size",
+                    "512",
+                    "-probesize",
+                    "32",
+                    "-analyzeduration",
+                    "0",
+                    "-f",
+                    "s16le",
+                    "-ar",
+                    &SAMPLE_RATE.to_string(),
+                    "-ac",
+                    "1",
+                ])
+                .arg("-i")
+                .arg(&fifo_path);
+
+            if cfg!(target_os = "macos") && !sw_encode {
+                cmd.args([
+                    "-c:v",
+                    "h264_videotoolbox",
+                    "-realtime",
+                    "1",
+                    "-prio_speed",
+                    "1",
+                    "-bf",
+                    "0",
+                    "-constant_bit_rate",
+                    "1",
+                    "-b:v",
+                    "2500k",
+                    "-maxrate",
+                    "2500k",
+                    "-bufsize",
+                    "5000k",
+                ]);
+            } else {
+                cmd.args([
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "veryfast",
+                    "-tune",
+                    "zerolatency",
+                    "-crf",
+                    "21",
+                ]);
+            }
+            cmd.args(["-pix_fmt", "yuv420p", "-g", "60"])
+                .args(["-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2"]);
+            cmd
+        };
 
         match target {
             AirTarget::LocalMp4(path) => {
-                cmd.args(["-movflags", "+faststart"]).arg(path);
+                if blood {
+                    cmd.arg("file").arg(std::path::absolute(&path).map_err(|_| "myna_mp4_path")?);
+                } else {
+                    cmd.args(["-movflags", "+faststart"]).arg(path);
+                }
             }
             AirTarget::ZeroKeyRtmp(endpoint) => {
                 let tcurl = endpoint.public_tcurl();
                 let ts_off = monotonic_rtmp_ts_offset_secs().to_string();
                 let r = LocalRtmpRelay::spawn(endpoint)?;
-                cmd.args(["-output_ts_offset", &ts_off, "-rtmp_tcurl", &tcurl, "-f", "flv"])
-                    .arg(r.local_ffmpeg_url());
+                if blood {
+                    cmd.args(["relay", &ts_off, &tcurl, r.local_ffmpeg_url()]);
+                } else {
+                    cmd.args(["-output_ts_offset", &ts_off, "-rtmp_tcurl", &tcurl, "-f", "flv"])
+                        .arg(r.local_ffmpeg_url());
+                }
                 relay = Some(r);
             }
             AirTarget::ZeroKeyRtmpTee { primary, extra } => {
@@ -691,13 +729,22 @@ impl AirEngine {
                     &extra_tcurl,
                     r_extra.local_ffmpeg_url(),
                 );
-                cmd.args(["-output_ts_offset", &ts_off, "-map", "0:v:0", "-map", "1:a:0", "-f", "tee"])
-                    .arg(spec);
+                if blood {
+                    cmd.args(["pair", &ts_off, &spec]);
+                } else {
+                    cmd.args(["-output_ts_offset", &ts_off, "-map", "0:v:0", "-map", "1:a:0", "-f", "tee"])
+                        .arg(spec);
+                }
                 relay = Some(r);
                 relay_extra = Some(r_extra);
             }
         }
 
+        // Exactly one playout process. With Blood it owns both raw input formats and the encoder.
+        if blood {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
         let mut ffmpeg = match cmd.stdin(Stdio::piped()).stderr(Stdio::inherit()).spawn() {
             Ok(child) => child,
             Err(e) => {
@@ -707,22 +754,24 @@ impl AirEngine {
                 if let Some(r) = relay_extra {
                     r.shutdown();
                 }
-                let _ = std::fs::remove_file(&fifo_path);
                 return Err(format!("ffmpeg_spawn_failed: {}", e));
             }
         };
         let mut video_in = ffmpeg.stdin.take().ok_or("missing_ffmpeg_stdin")?;
+        std::mem::forget(fifo_guard); // AirEngine::shutdown_checked now owns cleanup.
 
         let stop_flag = Arc::new(AtomicBool::new(false));
         let abort_io = Arc::new(AtomicBool::new(false));
-        let (video_tx, video_rx) = mpsc::sync_channel::<Vec<u8>>(4);
+        let (video_tx, video_rx) = mpsc::sync_channel::<([u8; crate::myna::HEAD], Vec<u8>)>(4);
         let (audio_tx, audio_rx) = mpsc::sync_channel::<Vec<u8>>(64);
 
         let video_worker = thread::spawn(move || {
-            while let Ok(frame) = video_rx.recv() {
+            while let Ok((meta, frame)) = video_rx.recv() {
+                if blood && video_in.write_all(&meta).is_err() { break; }
                 if video_in.write_all(&frame).is_err() {
                     break;
                 }
+                if let Some(log) = &mut tape { log.record(meta); }
             }
         });
 
@@ -761,6 +810,7 @@ impl AirEngine {
             let mut pcm_chunk = vec![0i16; SAMPLES_PER_FRAME];
             let mut frame_idx = 0u64;
             let mut stage_world = StageWorld::new();
+            let mut myna = crate::myna::Gate::new();
             let mut bridge_cursor = 0usize;
             let mut ear_hold: Option<(Arc<crate::ear_board::Board>,u64)> = None;
             stage_world.enable_rust_nukumi();
@@ -1089,9 +1139,16 @@ impl AirEngine {
                 for &s in &pcm_chunk {
                     pcm_bytes.extend_from_slice(&s.to_le_bytes());
                 }
+                let meta = if blood {
+                    let shield = crate::stage::left_status_on()
+                        || ear_hold.as_ref().is_some_and(|(_, until)| frame_idx <= *until)
+                        || crate::roles::role_of(&speaker) == crate::roles::Role::Mc
+                        || en_now.as_ref().is_some_and(|card| card.width > crate::layout::CENTRE_W as usize);
+                    myna.frame(state == AirState::Live, stage_world.myna_layout(), shield)
+                } else { [0; crate::myna::HEAD] };
                 // Send audio first (tiny 1.6 KB packet), then video (2.76 MB frame) onto independent queues
                 if !send_with_stop(&audio_tx, pcm_bytes, &stop_mixer)
-                    || !send_with_stop(&video_tx, frame_buf, &stop_mixer)
+                    || !send_with_stop(&video_tx, (meta, frame_buf), &stop_mixer)
                 {
                     break;
                 }
@@ -1113,6 +1170,7 @@ impl AirEngine {
             video_worker: Some(video_worker),
             audio_worker: Some(audio_worker),
             ffmpeg,
+            blood,
             relay,
             relay_extra,
             fifo_path,
@@ -1225,7 +1283,12 @@ impl AirEngine {
         None
     }
 
-    pub fn shutdown(mut self) {
+    pub fn shutdown(self) {
+        let _ = self.shutdown_checked();
+    }
+
+    /// Include errors that occur while the sender writes the trailer.
+    pub fn shutdown_checked(mut self) -> bool {
         let ffmpeg_dead = !matches!(self.ffmpeg.try_wait(), Ok(None));
         self.stop_flag.store(true, Ordering::Relaxed);
         if ffmpeg_dead {
@@ -1240,20 +1303,29 @@ impl AirEngine {
         // Let ffmpeg finish flushing once mixer drops both channel senders; force-kill after grace
         // so wedged ffmpeg cannot keep video_worker/audio_worker blocked in pipe writes.
         let deadline = Instant::now() + FFMPEG_SHUTDOWN_GRACE;
-        loop {
+        let clean = loop {
             match self.ffmpeg.try_wait() {
-                Ok(Some(_)) | Err(_) => break,
+                Ok(Some(status)) => break status.success(),
+                Err(_) => break false,
                 Ok(None) => {
                     if Instant::now() >= deadline {
                         self.abort_io.store(true, Ordering::Relaxed);
+                        if self.blood {
+                            // Both the blocked Blood sender and its encoder belong
+                            // to this dedicated group, never to the MC or launcher.
+                            unsafe extern "C" { fn killpg(pgrp: i32, sig: i32) -> i32; }
+                            if let Ok(group) = i32::try_from(self.ffmpeg.id()) {
+                                if group > 1 { unsafe { killpg(group, 9); } }
+                            }
+                        }
                         let _ = self.ffmpeg.kill();
                         let _ = self.ffmpeg.wait();
-                        break;
+                        break false;
                     }
                     thread::sleep(Duration::from_millis(25));
                 }
             }
-        }
+        };
         self.abort_io.store(true, Ordering::Relaxed);
         if let Some(h) = self.video_worker.take() {
             let _ = h.join();
@@ -1269,6 +1341,7 @@ impl AirEngine {
         }
         crate::browser_src::shutdown();
         let _ = std::fs::remove_file(&self.fifo_path);
+        clean
     }
 }
 
@@ -1567,7 +1640,23 @@ mod tests {
         };
         let mut engine = AirEngine::spawn(target, true, true).unwrap();
         let args = process_args(engine.ffmpeg.id());
-        assert!(args.contains("-f tee"), "{}", args);
+        let mut args = args;
+        if std::env::var_os("MINI_BLOOD_AIR").is_some() {
+            assert!(args.contains("--myna-v1") && args.contains(" pair "));
+            // When the sender runs, the encoder is its child. Check both process command lines.
+            let mut child = String::new();
+            for _ in 0..100 {
+                let list = Command::new("ps").args(["-axo", "ppid=,args="]).output().unwrap();
+                child = String::from_utf8_lossy(&list.stdout).lines()
+                    .find(|l| l.split_whitespace().next() == Some(&engine.ffmpeg.id().to_string())
+                        && l.contains("-f tee")).unwrap_or_default().to_owned();
+                if !child.is_empty() { break; }
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert!(!child.is_empty(), "Blood did not launch a tee encoder");
+            args.push_str(&child);
+        }
+        assert!(args.contains("-f tee"));
         assert!(!args.contains(FAKE_YT_KEY) && !args.contains(FAKE_X_KEY), "key leaked in ps: {}", args);
 
         // The fake ingests analyze ~1 s of stream before they start writing their file.
@@ -1658,7 +1747,7 @@ mod tests {
         thread::sleep(Duration::from_millis(200));
 
         let t0 = Instant::now();
-        engine.shutdown();
+        assert!(!engine.shutdown_checked());
         assert!(
             t0.elapsed() < Duration::from_secs(2),
             "shutdown hung after ffmpeg exited: {:?}",

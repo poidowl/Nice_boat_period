@@ -103,6 +103,16 @@ fn env_value_allows(val: Option<&str>) -> bool {
     })
 }
 
+// The Myna programme uses a clean frame. A seasonal show can opt back in.
+// Leave the default for the existing Rust-only studio unchanged.
+fn trim_enabled(blood: bool, setting: Option<&str>) -> bool {
+    if blood {
+        return setting.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"));
+    }
+    env_value_allows(setting)
+}
+
 /// Registers the broadcast work directory for `<work>/christmas_decor.off` and `<work>/christmas_ornaments/`.
 pub fn set_work_dir(dir: PathBuf) {
     let _ = WORK_DIR.set(dir);
@@ -110,7 +120,7 @@ pub fn set_work_dir(dir: PathBuf) {
 
 /// Returns true when Christmas decorations should be drawn.
 pub fn is_on(frame_idx: u64) -> bool {
-    let env_ok = *ENV_ON.get_or_init(|| env_value_allows(std::env::var("CHRISTMAS_DECOR").ok().as_deref()));
+    let env_ok = *ENV_ON.get_or_init(|| trim_enabled(crate::air::blood_enabled(), std::env::var("CHRISTMAS_DECOR").ok().as_deref()));
     if !env_ok {
         return false;
     }
@@ -830,6 +840,15 @@ mod tests {
             }
         }
         Ornament { theme: theme.into(), w, h, rgb, featured }
+    }
+
+    #[test]
+    fn myna_uses_a_clean_frame_unless_explicitly_decorated() {
+        assert!(trim_enabled(false, None));
+        assert!(!trim_enabled(true, None));
+        assert!(!trim_enabled(true, Some("")));
+        assert!(trim_enabled(true, Some(" on ")));
+        assert!(!trim_enabled(true, Some("off")));
     }
 
     #[test]

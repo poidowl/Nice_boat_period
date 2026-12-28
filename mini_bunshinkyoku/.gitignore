@@ -28,3 +28,8 @@ work/shelf/kobo_*.txt
 *switchbot*.env
 work/token_totals.json
 work/power_watts.json
+
+# Optional MYNA/1 operation tape from a local broadcast.
+*.myn
+myna/.blood/
+myna/**/__pycache__/

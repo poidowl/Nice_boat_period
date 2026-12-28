@@ -1,0 +1,294 @@
+/// A three-move study, as a diagram. These marks visualise the *operator*,
+/// never the artist's original coordinates, canvas or a fabricated edit.
+namespace myna.stage;
+
+fn glyph(mut p: [u8], id: u64, x: i64, y: i64, c: u64, u: i64) {
+    if id == 1u64 {
+        let h = 4i64 + u*12i64/30i64
+        rect(mut p,x-h,y-h,h*2i64,h*2i64,c)
+        rect(mut p,x-h+3i64,y-h+3i64,h*2i64-6i64,h*2i64-6i64,INK)
+    } else if id == 2u64 {
+        orb(mut p,x-11i64,y+4i64,9i64,ROSE)
+        orb(mut p,x,y-8i64,9i64,GOLD)
+        orb(mut p,x+11i64,y+4i64,9i64,MINT)
+    } else if id == 3u64 {
+        let shift = 15i64-u*9i64/30i64
+        rect(mut p,x-11i64-shift,y-11i64,13i64,22i64,c)
+        rect(mut p,x-2i64+shift,y-11i64,13i64,22i64,BLUE)
+        rect(mut p,x-3i64,y-3i64,6i64,6i64,ICE)
+    } else if id == 4u64 {
+        rect(mut p,x-19i64,y-1i64,38i64,2i64,LINE)
+        orb(mut p,x-17i64+34i64*u/30i64,y,7i64,c)
+    } else if id == 5u64 {
+        for j in 0u64..26u64 {
+            let s = j.to_i64() - 13i64
+            rect(mut p,x+s*(30i64-u)/24i64,y+s*u/24i64,5i64,4i64,c)
+        }
+    } else if id == 6u64 || id == 12u64 {
+        star(mut p,x,y,8i64+u/3i64,c)
+    } else if id == 7u64 {
+        rect(mut p,x-17i64,y-11i64,34i64,22i64,c)
+        orb(mut p,x,y,9i64,INK)
+        orb(mut p,x,y,3i64+u/10i64,BLUE)
+    } else if id == 8u64 || id == 11u64 {
+        for j in 0u64..5u64 {
+            let k = j.to_i64()-2i64
+            if k*6i64+12i64 <= u { orb(mut p,x+8i64*k,y+k*k*4i64-8i64,3i64,c) }
+        }
+    } else {
+        let size = 10i64 + u/3i64
+        rect(mut p,x-size,y-12i64,size*2i64,24i64,c)
+    }
+}
+
+fn reprise(mut p: [u8], b: myna.learn.Book) {
+    let r = b.motif
+    let t = myna.learn.REPLAY - b.recap
+    let now = t/60u64
+    let id = myna.bench.operation(r,now)
+    title(mut p,80u64,158i64,126i64,MINT)
+    title(mut p,id,158i64,171i64,ICE)
+    title(mut p,161u64,158i64,241i64,DUST)
+    title(mut p,170u64+id,235i64,239i64,BLUE)
+    let x0 = 86i64
+    for i in 0u64..3u64 {
+        let x = x0 + 131i64*i.to_i64()
+        let move_id = myna.bench.operation(r,i)
+        let c = if i > now { DUST } else if i == now { GOLD } else { MINT }
+        rect(mut p,x-50i64,298i64,100i64,76i64,INK)
+        rect(mut p,x-50i64,298i64,100i64,3i64,c)
+        let phase = if i == now && t%60u64 < 30u64 { (t%60u64).to_i64() } else { 30i64 }
+        if i <= now { glyph(mut p,move_id,x,328i64,c,phase) }
+        centred(mut p,26u64+move_id,x,349i64,c)
+        if i < 2u64 { arrow(mut p,x+54i64,343i64,if i < now { MINT } else { LINE }) }
+    }
+    title(mut p,159u64,27i64,387i64,DUST)
+    let end = num(mut p,r.count,235i64,386i64,MINT)
+    title(mut p,94u64,end+7i64,388i64,ICE)
+    rect(mut p,22i64,461i64,(392u64*(t+1u64)/myna.learn.REPLAY).to_i64(),3i64,MINT)
+}
+
+fn score(mut p: [u8], n: u64, d: u64, x: i64, y: i64, c: u64) {
+    // Keep digits intact without covering the next label on a long show.
+    if d == 0u64 {
+        title(mut p,65u64,x,y,DUST)
+    } else if d < 100000u64 {
+        let _ = ratio(mut p,n,d,x,y,c)
+    } else {
+        let end = num(mut p,(100u64*n)/d,x,y,c)
+        title(mut p,162u64,end+2i64,y,c)
+    }
+}
+
+fn notebook(mut p: [u8], b: myna.learn.Book) {
+    rect(mut p,6i64,478i64,425i64,210i64,INK)
+    rect(mut p,23i64,480i64,390i64,2i64,LINE)
+    title(mut p,81u64,24i64,502i64,ICE)
+    let end = num(mut p,b.disagreement,199i64,501i64,GOLD)
+    title(mut p,94u64,end+4i64,502i64,DUST)
+    let counts: Vec<u64> = [b.helped,b.hurt,b.disagreement-b.helped-b.hurt]
+    for i in 0u64..3u64 {
+        let y = 542i64 + i.to_i64()*33i64
+        let color = if i == 0u64 { MINT } else if i == 1u64 { BLUE } else { ROSE }
+        title(mut p,if i == 2u64 { 152u64 } else { 84u64+i },24i64,y,DUST)
+        rect(mut p,158i64,y+5i64,168i64,9i64,LINE)
+        if b.disagreement > 0u64 {
+            rect(mut p,158i64,y+5i64,(counts[i]*168u64/b.disagreement).to_i64(),9i64,color)
+        }
+        let _ = num(mut p,counts[i],343i64,y-1i64,color)
+    }
+    title(mut p,163u64,23i64,642i64,DUST)
+}
+
+// No words from the source. Only transitions actually observed in this take.
+// The before/after columns describe one update, not the latest aggregate.
+fn lesson_panel(mut p: [u8], b: myna.learn.Book) {
+    let r = b.exception
+    let t = myna.learn.LESSON - b.lesson
+    centred(mut p, if b.public_miss { 190u64 } else { 191u64 },218i64,125i64,ROSE)
+    let x = 54i64
+    if r.first != 0u64 {
+        title(mut p,26u64+r.first,x,178i64,ICE)
+        x += width(26u64+r.first)+8i64
+        arrow(mut p,x,189i64,DUST)
+        x += 34i64
+    } else { x += 37i64 }
+    title(mut p,26u64+r.last,x,178i64,ICE)
+    title(mut p,192u64,x+width(26u64+r.last)+8i64,178i64,DUST)
+    rect(mut p,23i64,215i64,390i64,1i64,LINE)
+    let small = r.seen < 1000u64
+    centred(mut p,193u64,226i64,233i64,DUST)
+    centred(mut p,194u64,355i64,233i64,MINT)
+    for i in 0u64..2u64 {
+        let y = 277i64+i.to_i64()*64i64
+        let id = if i == 0u64 { r.next_op } else { b.instead }
+        let c = if i == 0u64 { GOLD } else { MINT }
+        let n = if i == 0u64 { r.count } else { b.previous }
+        let label = if i == 0u64 { if b.public_miss { 195u64 } else { 197u64 } } else { 196u64 }
+        title(mut p,label,25i64,y+3i64,DUST)
+        title(mut p,26u64+id,79i64,y,c)
+        let offset = if small { 198i64 } else { 151i64 }
+        score(mut p,n,r.seen,offset,y,ICE)
+        if small { arrow(mut p,287i64,y+10i64,DUST) }
+        if t >= 24u64 { score(mut p,n+i,r.seen+1u64,offset+129i64,y,c) }
+        rect(mut p,26i64,y+35i64,380i64,4i64,LINE)
+        let phase = if t < 24u64 { 0u64 } else if t < 54u64 { t-24u64 } else { 30u64 }
+        let before = 380u64*n/r.seen
+        let after = 380u64*(n+i)/(r.seen+1u64)
+        let len = (before*(30u64-phase)+after*phase) / 30u64
+        rect(mut p,26i64,y+35i64,len.to_i64(),4i64,c)
+    }
+    if t >= 24u64 {
+        let label = if b.miss_relation != 0u64 { 219u64+b.miss_relation }
+                    else if b.previous == 0u64 { 198u64 } else { 199u64 }
+        centred(mut p,label,218i64,382i64,ICE)
+    }
+    rect(mut p,22i64,461i64,(392u64*(t+1u64)/myna.learn.LESSON).to_i64(),3i64,MINT)
+}
+
+// Robot and sockets are fixed. The eye assembly on either side executes
+// the learned three operations, with exactly one skipped on the right.
+fn puppet(mut p: [u8], x: i64, y: i64, e: myna.bench.Eyes, active: u64, c: u64) {
+    rect(mut p,x-84i64,y-62i64,168i64,134i64,INK)
+    rect(mut p,x-3i64,y-46i64,6i64,18i64,DUST)
+    orb(mut p,x,y-48i64,6i64,GOLD)
+    for j in 0u64..2u64 {
+        let side = if j == 0u64 { -1i64 } else { 1i64 }
+        rect(mut p,x-6i64+side*56i64,y-9i64,12i64,26i64,0x488BC6u64)
+        rect(mut p,x-3i64+side*61i64,y-6i64,6i64,20i64,0xA9DCFFu64)
+    }
+    rect(mut p,x-46i64,y-32i64,92i64,74i64,0x488BC6u64)
+    rect(mut p,x-53i64,y-25i64,106i64,59i64,0x488BC6u64)
+    rect(mut p,x-49i64,y-24i64,98i64,54i64,0xA9DCFFu64)
+    rect(mut p,x-43i64,y-17i64,86i64,41i64,SKY)
+    rect(mut p,x-37i64,y-22i64,74i64,50i64,SKY)
+    rect(mut p,x-6i64,y+17i64,12i64,3i64,ICE)
+    for j in 0u64..2u64 {
+        let side = if j == 0u64 { -1i64 } else { 1i64 }
+        let moves = e.positioned > 0u64
+        let a = if moves { e.positioned.to_i64() } else { 30i64 }
+        let focus = if moves { 19i64*a/30i64 } else if active == 4u64 { 0i64 } else { 18i64 }
+        let cx = x+side*focus
+        let cy = y-3i64
+        if e.made {
+            let pigment = if e.color > 12u64 { ROSE } else { GOLD }
+            let r = 9i64+e.scale.to_i64()/6i64
+            let dy = e.angle.to_i64()/4i64
+            let rim = if e.attached { pigment } else { DUST }
+            orb(mut p,cx,cy,r,rim)
+            if !e.attached {
+                orb(mut p,cx,cy,r-2i64,SKY)
+            } else {
+                if dy > 0i64 {
+                    for z in 0u64..15u64 {
+                        let w = z.to_i64()-7i64
+                        rect(mut p,cx+w,cy+w*dy/8i64-2i64,2i64,4i64,INK)
+                    }
+                } else {
+                    orb(mut p,cx+1i64,cy,4i64,INK)
+                    orb(mut p,cx+3i64,cy-2i64,2i64,ICE)
+                }
+            }
+        }
+    }
+    rect(mut p,x-37i64,y+46i64,74i64,11i64,0x488BC6u64)
+    rect(mut p,x-50i64,y+56i64,100i64,10i64,c)
+    if e.attached { star(mut p,x+59i64,y-33i64,6i64,c) }
+}
+
+fn run_bench(mut p: [u8], r: myna.learn.Rule, t: u64, skip: u64) {
+    centred(mut p,202u64,218i64,122i64,ICE)
+    centred(mut p,203u64,113i64,169i64,MINT)
+    centred(mut p,if skip == 4u64 { 204u64 } else if skip == 2u64 { 205u64 }
+              else if skip == 5u64 { 206u64 } else { 207u64 },321i64,169i64,ROSE)
+    puppet(mut p,113i64,265i64,myna.bench.execute(r,t,0u64),skip,MINT)
+    puppet(mut p,321i64,265i64,myna.bench.execute(r,t,skip),skip,ROSE)
+    let k = t/60u64
+    for i in 0u64..3u64 {
+        let x = 86i64 + 131i64*i.to_i64()
+        let id = myna.bench.operation(r,i)
+        let c = if i > k { DUST } else if i == k { GOLD } else { MINT }
+        centred(mut p,26u64+id,x,346i64,c)
+        if i < 2u64 { arrow(mut p,x+54i64,357i64,if i < k { MINT } else { LINE }) }
+        if i == k { rect(mut p,x-34i64,371i64,68i64,3i64,c) }
+    }
+    title(mut p,208u64,27i64,387i64,DUST)
+    let end = num(mut p,r.count,287i64,386i64,MINT)
+    title(mut p,94u64,end+7i64,388i64,ICE)
+    rect(mut p,22i64,461i64,(392u64*(t+1u64)/myna.learn.REPLAY).to_i64(),3i64,MINT)
+}
+
+// Only the counter and bar advance at source rate. Never expose an answer
+// buffered for a later round. A card shows something already observed.
+fn hand_panel(mut p: [u8], b: myna.learn.Book) {
+    let r = b.snapshot
+    let known = r.next_op != 0u64
+    title(mut p, if known { 211u64 } else { 210u64 },166i64,143i64,ICE)
+    let end = num(mut p,b.observed,168i64,193i64,MINT)
+    title(mut p,212u64,end+7i64,193i64,DUST)
+    rect(mut p,168i64,243i64,224i64,4i64,LINE)
+    let n = 224u64*(myna.learn.SETTLE-b.age)/myna.learn.SETTLE
+    rect(mut p,168i64,243i64,n.to_i64(),4i64,BLUE)
+    rect(mut p,22i64,287i64,392i64,1i64,LINE)
+    if known {
+        for i in 0u64..3u64 {
+            let x = 86i64+131i64*i.to_i64()
+            let id = myna.bench.operation(r,i)
+            rect(mut p,x-50i64,301i64,100i64,74i64,INK)
+            glyph(mut p,id,x,330i64,MINT,30i64)
+            centred(mut p,26u64+id,x,345i64,ICE)
+            if i < 2u64 { arrow(mut p,x+54i64,343i64,BLUE) }
+        }
+        title(mut p,159u64,26i64,388i64,DUST)
+        let x = num(mut p,r.count,238i64,386i64,MINT)
+        title(mut p,94u64,x+7i64,388i64,ICE)
+    } else {
+        title(mut p,78u64,24i64,314i64,DUST)
+        title(mut p,13u64+r.last,198i64,311i64,ICE)
+        title(mut p,161u64,24i64,365i64,DUST)
+        title(mut p,170u64+r.last,131i64,363i64,BLUE)
+        title(mut p,213u64,24i64,382i64,MINT)
+    }
+}
+
+// A retrospective, never a second live win. Both decisions were computed
+// immediately before the same target. Show the matched prefix on each side.
+fn digits(n: u64) -> i64 {
+    let value = n
+    let px = 12i64
+    while value >= 10u64 { value /= 10u64; px += 12i64 }
+    px
+}
+
+fn memory_choice(mut p: [u8], cx: i64, caption: u64, r: myna.learn.Rule, actual: u64) {
+    let shade = if r.next_op == actual { MINT } else { ROSE }
+    rect(mut p,cx-96i64,185i64,192i64,170i64,INK)
+    rect(mut p,cx-96i64,185i64,192i64,3i64,shade)
+    centred(mut p,caption,cx,200i64,DUST)
+    let start = cx - width(26u64+r.last)/2i64
+    if r.first != 0u64 {
+        start -= (width(26u64+r.first)+34i64)/2i64
+        title(mut p,26u64+r.first,start,231i64,ICE)
+        start += width(26u64+r.first)+6i64
+        arrow(mut p,start,241i64,DUST)
+        start += 28i64
+    }
+    title(mut p,26u64+r.last,start,231i64,ICE)
+    centred(mut p,13u64+r.next_op,cx,274i64,shade)
+    let length = if r.seen < 100000u64 { digits(r.count)+digits(r.seen)+14i64 }
+                 else { digits(100u64*r.count/r.seen)+18i64 }
+    score(mut p,r.count,r.seen,cx-length/2i64,313i64,ICE)
+}
+
+fn memory_panel(mut p: [u8], b: myna.learn.Book) {
+    let v = b.delta
+    let helped = v.old.next_op == v.actual
+    let shade = if helped { MINT } else { ROSE }
+    centred(mut p,if helped { 224u64 } else { 225u64 },218i64,128i64,shade)
+    memory_choice(mut p,116i64,222u64,v.fresh,v.actual)
+    memory_choice(mut p,320i64,223u64,v.old,v.actual)
+    let x = 217i64-(width(226u64)+18i64+width(13u64+v.actual))/2i64
+    title(mut p,226u64,x,380i64,DUST)
+    title(mut p,13u64+v.actual,x+width(226u64)+18i64,377i64,ICE)
+    rect(mut p,22i64,461i64,(392u64*b.lesson/myna.learn.LESSON).to_i64(),3i64,shade)
+}

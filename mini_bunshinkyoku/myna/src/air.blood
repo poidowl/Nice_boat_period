@@ -1,0 +1,271 @@
+/// Sender owns the video/audio input contracts and starts exactly one encoder.
+/// Relay endpoints are local with dummy stream names. No OBS, credentials, or shell.
+namespace myna.air;
+
+pub const HEAD: u64 = 48u64
+pub const RGB: u64 = 2764800u64
+pub const TOTAL: u64 = HEAD + RGB
+
+fn encoder(a: [str]) -> Vec<str> {
+    let v: Vec<str> = Vec.new()
+    v.push("-nostdin")
+    v.push("-y"); v.push("-loglevel"); v.push("warning")
+    v.push("-thread_queue_size"); v.push("64")
+    v.push("-probesize"); v.push("32")
+    v.push("-analyzeduration"); v.push("0")
+    v.push("-f"); v.push("rawvideo")
+    v.push("-pix_fmt"); v.push("rgb24")
+    v.push("-s"); v.push("1280x720")
+    v.push("-r"); v.push("30")
+    v.push("-i"); v.push("pipe:0")
+    v.push("-thread_queue_size"); v.push("512")
+    v.push("-probesize"); v.push("32")
+    v.push("-analyzeduration"); v.push("0")
+    v.push("-f"); v.push("s16le")
+    v.push("-ar"); v.push("24000"); v.push("-ac"); v.push("1")
+    v.push("-i"); v.push(a[2].clone())
+    if a[3].eq("vt") {
+        v.push("-c:v"); v.push("h264_videotoolbox")
+        v.push("-realtime"); v.push("1"); v.push("-prio_speed"); v.push("1")
+        v.push("-bf"); v.push("0"); v.push("-constant_bit_rate"); v.push("1")
+        v.push("-b:v"); v.push("2500k"); v.push("-maxrate"); v.push("2500k")
+        v.push("-bufsize"); v.push("5000k")
+    } else {
+        v.push("-c:v"); v.push("libx264"); v.push("-preset"); v.push("veryfast")
+        v.push("-tune"); v.push("zerolatency"); v.push("-crf"); v.push("21")
+    }
+    v.push("-pix_fmt"); v.push("yuv420p"); v.push("-g"); v.push("60")
+    v.push("-c:a"); v.push("aac"); v.push("-b:a"); v.push("128k")
+    v.push("-ar"); v.push("48000"); v.push("-ac"); v.push("2")
+    if a[4].eq("file") {
+        v.push("-movflags"); v.push("+faststart"); v.push(a[5].clone())
+    } else {
+        v.push("-output_ts_offset"); v.push(a[5].clone())
+        if a[4].eq("relay") {
+            v.push("-rtmp_tcurl"); v.push(a[6].clone())
+            v.push("-f"); v.push("flv"); v.push(a[7].clone())
+        } else {
+            v.push("-map"); v.push("0:v:0"); v.push("-map"); v.push("1:a:0")
+            v.push("-f"); v.push("tee"); v.push(a[6].clone())
+        }
+    }
+    v
+}
+
+// The public tcUrl may describe an external service. A media sink must
+// always be a local relay. Reject additional slaves, including on the right.
+fn local_sink(s: str) -> bool {
+    if !s.starts_with("rtmp://127.0.0.1:") || s.contains("|") || s.contains("@") { return false }
+    let fields = s.split("/")
+    if fields.len() < 5u64 || fields[3].is_empty() || fields[fields.len()-1u64].is_empty() { return false }
+    let parts = fields[2].split(":")
+    if parts.len() != 2u64 || parts[0] != "127.0.0.1" { return false }
+    let port = std.num.parse_u64(parts[1]) ?? 0u64
+    port > 0u64 && port < 65536u64
+}
+
+fn local_pair(v: str) -> bool {
+    let pair = v.split("|")
+    if pair.len() != 2u64 || !pair[0].starts_with("[f=flv:rtmp_tcurl=") ||
+        !pair[1].starts_with("[f=flv:onfail=ignore:use_fifo=1:") { return false }
+    for i in 0u64..2u64 {
+        let piece = pair[i].split("]")
+        if piece.len() != 2u64 || !local_sink(piece[1]) { return false }
+    }
+    true
+}
+
+fn valid(a: [str]) -> bool {
+    if a.len() < 6u64 || !a[0].eq("--myna-v1") || a[1].is_empty() || !a[2].starts_with("/") { return false }
+    if !a[3].eq("cpu") && !a[3].eq("vt") { return false }
+    if a[4].eq("file") { return a.len() == 6u64 && a[5].starts_with("/") }
+    if (std.num.parse_u64(a[5]) ?? 864000u64) >= 864000u64 { return false }
+    if a[4].eq("relay") { return a.len() == 8u64 && local_sink(a[7]) }
+    a[4].eq("pair") && a.len() == 7u64 && local_pair(a[6])
+}
+
+// A cap per read prevents stealing a byte of the next frame, including on a pipe.
+fn packet(mut p: std.bytes.Bytes, size: u64) -> u8 needs { std.sys.Stdio } {
+    p.clear()
+    while p.len() < size {
+        let n = std.sys.Stdio.read_in_max(mut p, size - p.len()) catch {
+            std.sys.IoError { .. } => { return 3u8 }
+        }
+        if n == 0u64 { return if p.len() == 0u64 { 1u8 } else { 2u8 } }
+    }
+    let h = p.view_of()
+    if h[0] != 77u8 || h[1] != 89u8 || h[2] != 78u8 || h[3] != 1u8 || h[4] > 2u8 || h[5] > 40u8 || h[6] > 7u8 || h[7] != 0u8 {
+        return 4u8
+    }
+    for i in 0u64..40u64 {
+        let id = h[i+8u64]
+        if i >= h[5].to_u64() {
+            if id != 0u8 { return 4u8 }
+        } else if id == 0u8 || (id >= 13u8 && id < 16u8) ||
+            id == 24u8 || (id > 28u8 && id != 68u8 && id <= 128u8) || id > 140u8 { return 4u8 }
+    }
+    0u8
+}
+
+// Optional, opt-in CLI for checking a recording without a voice, video or station.
+// The last row reports all intermediate predictions, even inside a single packet.
+fn detail(mut line: std.bytes.Bytes, name: str, v: u64) {
+    line.push_str(",\""); line.push_str(name); line.push_str("\":"); line.push_u64(v)
+}
+
+fn audit(b: myna.learn.Book, mut line: std.bytes.Bytes) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    line.clear()
+    line.push_str("{\"frame\":"); line.push_u64(b.clock)
+    detail(mut line,"actor",b.actor)
+    detail(mut line,"op",b.last)
+    detail(mut line,"shown",b.shown)
+    detail(mut line,"bet",b.bet.next_op)
+    detail(mut line,"collecting",if b.collecting { 1u64 } else { 0u64 })
+    detail(mut line,"held_a",b.snapshot.first)
+    detail(mut line,"held_b",b.snapshot.last)
+    detail(mut line,"held_c",b.snapshot.next_op)
+    detail(mut line,"a",b.view.first)
+    detail(mut line,"b",b.view.last)
+    detail(mut line,"forecast",b.view.next_op)
+    detail(mut line,"frequency",b.view.other)
+    detail(mut line,"support",b.view.count)
+    detail(mut line,"opportunities",b.view.seen)
+    detail(mut line,"answer",if b.reveal > 0u64 { b.result } else { 0u64 })
+    detail(mut line,"on_air",b.plays)
+    detail(mut line,"last_answer",b.last_answer)
+    detail(mut line,"last_editor",b.last_editor)
+    detail(mut line,"last_relation",b.last_relation)
+    detail(mut line,"miss_relation",b.miss_relation)
+    detail(mut line,"hits",b.wins)
+    detail(mut line,"observed",b.observed)
+    detail(mut line,"provisional",b.draft_n)
+    detail(mut line,"retained",b.kept)
+    detail(mut line,"rolled_back",b.undone)
+    detail(mut line,"correction",b.correction)
+    detail(mut line,"reason",b.reason)
+    detail(mut line,"discarded",b.discarded)
+    detail(mut line,"tested",b.tested)
+    detail(mut line,"matched",b.matched)
+    detail(mut line,"paired",b.joint)
+    detail(mut line,"ordered_hits",b.joint_wins)
+    detail(mut line,"frequency_hits",b.alt_wins)
+    detail(mut line,"disagreed",b.disagreement)
+    detail(mut line,"order_only",b.helped)
+    detail(mut line,"frequency_only",b.hurt)
+    detail(mut line,"fresh",b.fresh_view.next_op)
+    detail(mut line,"fresh_n",b.fresh_view.count)
+    detail(mut line,"fresh_total",b.fresh_view.seen)
+    detail(mut line,"memory_shared",b.shared)
+    detail(mut line,"memory_split",b.divided)
+    detail(mut line,"memory_both",b.both_hit)
+    detail(mut line,"memory_help",b.help)
+    detail(mut line,"memory_harm",b.harm)
+    detail(mut line,"memory_extra",b.extra)
+    detail(mut line,"memory_extra_hits",b.extra_hit)
+    detail(mut line,"memory_silent",b.silent)
+    detail(mut line,"memory_silent_hits",b.silent_hit)
+    detail(mut line,"contrast",if myna.learn.showing_memory(b) { 1u64 } else { 0u64 })
+    detail(mut line,"contrast_step",b.delta.step)
+    detail(mut line,"contrast_old",b.delta.old.next_op)
+    detail(mut line,"contrast_fresh",b.delta.fresh.next_op)
+    detail(mut line,"contrast_actual",b.delta.actual)
+    detail(mut line,"lost",b.lost)
+    detail(mut line,"replay",b.recap)
+    detail(mut line,"intro",b.prelude)
+    detail(mut line,"motif_a",b.motif.first)
+    detail(mut line,"motif_b",b.motif.last)
+    detail(mut line,"motif_next",b.motif.next_op)
+    detail(mut line,"motif_n",b.motif.count)
+    detail(mut line,"linked",b.linked_total)
+    detail(mut line,"part_a",b.practical.first)
+    detail(mut line,"part_b",b.practical.last)
+    detail(mut line,"part_next",b.practical.next_op)
+    detail(mut line,"part_count",b.practical.count)
+    detail(mut line,"lesson",b.lesson)
+    detail(mut line,"miss_a",b.exception.first)
+    detail(mut line,"miss_b",b.exception.last)
+    detail(mut line,"miss_bet",b.exception.next_op)
+    detail(mut line,"miss_n",b.exception.count)
+    detail(mut line,"miss_total",b.exception.seen)
+    detail(mut line,"instead",b.instead)
+    detail(mut line,"instead_n",b.previous)
+    detail(mut line,"televised",if b.public_miss { 1u64 } else { 0u64 })
+    detail(mut line,"ja_flash",myna.stage.caption(b))
+    detail(mut line,"visible",if b.visible { 1u64 } else { 0u64 })
+    line.push_str("}\n")
+    std.sys.Stdio.write_out(line)?
+}
+
+pub fn inspect(raw: bool) -> u8 needs { std.sys.Stdio } {
+    let size = if raw { TOTAL } else { HEAD }
+    let input = std.bytes.Bytes.with_capacity(size)
+    let line = std.bytes.Bytes.with_capacity(2304u64)
+    let book = myna.learn.empty()
+    loop {
+        let code = packet(mut input,size)
+        if code == 1u8 { return 0u8 }
+        if code != 0u8 { return 65u8 }
+        myna.learn.step(mut book,input.view_range(0u64,HEAD))
+        if raw {
+            if book.visible { myna.stage.draw(mut input.slice_mut(HEAD,TOTAL),book) }
+            std.sys.Stdio.write_out(input.view_range(HEAD,TOTAL)) catch {
+                std.sys.IoError { .. } => { return 74u8 }
+            }
+        } else {
+            audit(book,mut line) catch {
+                std.sys.IoError { .. } => { return 74u8 }
+            }
+        }
+    }
+}
+
+pub fn run(a: [str]) -> u8 needs { std.sys.Process, std.sys.Stdio } {
+    if !valid(a) {
+        std.sys.Stdio.eprintln("myna-air: expected MYNA/1 from the studio. Use --probe for the ABI.")
+        return 64u8
+    }
+    let input = std.bytes.Bytes.with_capacity(TOTAL)
+    // Do not leave an encoder waiting for an audio FIFO if the producer
+    // disappears or sends a malformed envelope before frame one.
+    if packet(mut input,TOTAL) != 0u8 { return 65u8 }
+    let cmd = std.sys.Command {
+        program: a[1].clone(), args: encoder(a), cwd: "",
+        stdout: std.sys.Stream.Null, stderr: std.sys.Stream.Inherit, timeout_ns: 0u64,
+    }
+    let ff = std.sys.spawn_stdin(cmd) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("myna-air: encoder launch failed")
+            return 70u8
+        }
+    }
+    let book = myna.learn.empty()
+    let result = 0u8
+    loop {
+        myna.learn.step(mut book, input.view_range(0u64, HEAD))
+        if book.visible {
+            myna.stage.draw(mut input.slice_mut(HEAD, TOTAL), book)
+        }
+        let data = input.view_of()
+        ff.write_all(data[HEAD..TOTAL]) catch {
+            std.sys.IoError { .. } => { result = 74u8; break }
+        }
+        let code = packet(mut input, TOTAL)
+        if code != 0u8 {
+            if code != 1u8 { result = 65u8 }
+            break
+        }
+    }
+    if result != 0u8 {
+        ff.abort()
+        std.sys.Stdio.eprintln("myna-air: invalid packet or encoder pipe closed")
+        return result
+    }
+    ff.close_stdin()
+    let exit = ff.close_exit() catch {
+        std.sys.IoError { .. } => { return 71u8 }
+    }
+    match exit {
+        .Code { code } => code,
+        .Signal { number: _ } | .Unknown => 1u8,
+    }
+}

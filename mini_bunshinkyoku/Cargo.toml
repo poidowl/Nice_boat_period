@@ -12,3 +12,10 @@ license = "MIT"
 opt-level = 3
 lto = "fat"
 codegen-units = 1
+
+# A library input to the Blood executable. Does not replace the regular Cargo binary.
+[[example]]
+name = "myna_studio"
+path = "myna/link/host.rs"
+crate-type = ["staticlib"]
+test = false
