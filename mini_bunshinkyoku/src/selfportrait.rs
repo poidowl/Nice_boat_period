@@ -726,6 +726,8 @@ pub fn subject_label(s: &str) -> String {
 /// the お題 in Japanese and English (both already through the fuse) and a short English "now doing" for Mac and PC.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CoopNow {
+    /// Does not restart when either editor posts another cycle heading.
+    pub topic_started: Instant,
     pub topic_ja: String,
     /// Empty while the お題 is still being chosen.
     pub topic_en: String,
@@ -871,6 +873,7 @@ impl Desk {
 }
 
 pub struct Panel {
+    myna: crate::myna::Tap,
     img: Vec<u8>,
     visible: bool,
     drawing: Option<(Who, String)>,
@@ -946,6 +949,7 @@ impl Default for Panel {
 impl Panel {
     pub fn new() -> Panel {
         let mut p = Panel {
+            myna: crate::myna::Tap::new(),
             img: vec![0; (PANEL_W * PANEL_H * 3) as usize],
             visible: false,
             drawing: None,
@@ -1259,6 +1263,7 @@ impl Panel {
                         None => String::new(),
                     }
                 };
+                self.myna.start(self.coop_mode && !self.big_scroll_mode, &json_str(ev, "coder").unwrap_or_default());
                 self.r_reg = parse_reg("r_reg");
                 self.w_reg = parse_reg("w_reg");
                 self.term_lines.clear();
@@ -1275,9 +1280,15 @@ impl Panel {
                     } else {
                         String::new()
                     };
+                    let topic_en = coop_topic_en(json_str(ev, "topic_en").as_deref());
+                    let topic_started = prev.as_ref()
+                        .filter(|c| c.topic_en == topic_en && c.topic_ja == label_ja)
+                        .map(|c| c.topic_started)
+                        .unwrap_or_else(Instant::now);
                     Some(CoopNow {
+                        topic_started,
                         topic_ja: label_ja.clone(),
-                        topic_en: coop_topic_en(json_str(ev, "topic_en").as_deref()),
+                        topic_en,
                         mac: prev.as_ref().map(|c| c.mac).unwrap_or(""),
                         pc: prev.as_ref().map(|c| c.pc).unwrap_or(""),
                         coder,
@@ -1348,6 +1359,7 @@ impl Panel {
                 // 2. Text-show lines skip the SVG whitelist and go to the terminal.
                 if self.coop_mode {
                     if json_bool(ev, "card") != Some(true) {
+                        self.myna.heading(&raw);
                         if let (Some((mac, pc)), Some(c)) = (coop_doing(&raw), self.coop_now.as_mut()) {
                             c.mac = mac;
                             c.pc = pc;
@@ -1482,6 +1494,17 @@ impl Panel {
                         Verdict::Allow => Some(display_text(&raw).chars().take(CODE_COLS).collect::<String>()),
                     }
                 };
+                // New, allowed edit rows only. Never train on the old-code zoom, cards or "+ ..." echoes.
+                if f.len() == 4 && get(3) == 1 && get(1) > 0 && get(2) == 0
+                    && m.split(':').all(|v| v.parse::<usize>().is_ok())
+                    && json_bool(ev, "card") != Some(true)
+                {
+                    if shown.as_deref() == Some("BEEEP") {
+                        self.myna.reset();
+                    } else if shown.is_some() {
+                        self.myna.code(&raw);
+                    }
+                }
                 // The zoom keeps the indent (spaces only; the text itself already passed the fuse).
                 let shown = shown.map(|t| {
                     if t == "BEEEP" {
@@ -1524,6 +1547,7 @@ impl Panel {
                     self.term_lines.clear();
                 }
                 if json_bool(ev, "code") == Some(true) {
+                    self.myna.reset();
                     self.rows.clear();
                     self.big_scroll_lines.clear();
                 }
@@ -1532,6 +1556,7 @@ impl Panel {
             }
             "end" => {
                 if self.drawing.as_ref().map(|(w, s)| (*w, s.as_str())) == Some((who, seg.as_str())) {
+                    self.myna.end(json_bool(ev, "ok") == Some(true));
                     self.drawing = None;
                     self.redraw_text();
                     // T-43: a partner portrait that ended cleanly (the writer said ok, nothing aborted) becomes the figure.
@@ -2084,6 +2109,8 @@ pub fn poll(work_dir: &Path, now: Instant) -> PollResult {
     let Ok(meta) = std::fs::metadata(&w.path) else { return res };
     let len = meta.len();
     if len < w.pos {
+        let mut p = panel().lock().unwrap_or_else(|e| e.into_inner());
+        crate::myna::publish(&mut p.myna, true);
         w.pos = 0; // the writer started a fresh file
     }
     if len == w.pos {
@@ -2108,6 +2135,7 @@ pub fn poll(work_dir: &Path, now: Instant) -> PollResult {
     if res.lines > 0 {
         publish(&p);
     }
+    crate::myna::publish(&mut p.myna, res.nice_boat.is_some());
     let cmds = p.take_avatar_cmds();
     drop(p);
     crate::avatar::queue(cmds);
@@ -2537,6 +2565,10 @@ impl Panel {
     }
 
     fn build_code_column(&self) -> Vec<u8> {
+        self.code_column_for(crate::air::blood_enabled())
+    }
+
+    fn code_column_for(&self, blood: bool) -> Vec<u8> {
         let mut img = vec![0u8; (PANEL_W * PANEL_H * 3) as usize];
         fill(&mut img, 0, 0, PANEL_W, PANEL_H, CODE_BG);
         if self.coop_mode {
@@ -2549,9 +2581,11 @@ impl Panel {
         // bottom first, with no backing box, so later rows of code paint over it and hide it.
         let mut extra_head_bottom: i32 = 0;
         if self.coop_mode {
-            crate::nukumi_outfit::draw_ui_text_fit(
-                &mut img, PANEL_W, PANEL_H, 10, DESK_CAPTION_JA_Y, DESK_CAPTION_JA, DESK_CAPTION_FG, HEAD_MAX_W,
-            );
+            if !blood {
+                crate::nukumi_outfit::draw_ui_text_fit(
+                    &mut img, PANEL_W, PANEL_H, 10, DESK_CAPTION_JA_Y, DESK_CAPTION_JA, DESK_CAPTION_FG, HEAD_MAX_W,
+                );
+            }
             crate::nukumi_outfit::draw_ui_text(
                 &mut img, PANEL_W, PANEL_H, 10, DESK_CAPTION_EN_Y, DESK_CAPTION_EN, DESK_CAPTION_FG, None,
             );
@@ -2849,6 +2883,10 @@ pub fn draw_code_column(buf: &mut [u8], frame_idx: u64) {
     }
 }
 
+pub(crate) fn myna_notebook() -> bool {
+    CHANGELOG_SNAP.try_lock().map(|g| g.is_some()).unwrap_or(true)
+}
+
 /// True while the active left column is in `big_scroll` mode (rowots: TTS handles Japanese audio, EN flash handles subtitles).
 pub fn is_big_scroll() -> bool {
     GALLERY
@@ -3003,6 +3041,19 @@ mod desk_caption_tests {
             }
         }
         n
+    }
+
+    #[test]
+    fn myna_has_no_permanent_japanese_desk_caption_before_the_first_edit() {
+        let mut p = Panel::new();
+        p.coop_mode = true;
+        let img = p.code_column_for(true);
+        let stride = PANEL_W as usize * 3;
+        let start = DESK_CAPTION_JA_Y as usize * stride;
+        let end = DESK_CAPTION_EN_Y as usize * stride;
+        assert!(img[start..end].chunks_exact(3).all(|px| px == CODE_BG));
+        assert!(img[end..].chunks_exact(3).any(|px| px != CODE_BG));
+        assert_ne!(img, p.code_column_for(false));
     }
 
     #[test]
@@ -3257,6 +3308,27 @@ mod desk_view_tests {
             let event = format!(r#"{{"t":"code","who":"Mac","seg":"s1","text":"{bad}"}}"#);
             assert!(p.apply_event(&event).is_some_and(|s| s.starts_with("selfportrait:hard_ban:")), "{bad}");
         }
+    }
+
+    #[test]
+    fn myna_joins_only_the_allowed_edit_lane() {
+        let mut p = Panel::new();
+        p.myna = crate::myna::Tap::listening();
+        p.apply_event(&START.replace(r#""fmt":"coop""#, r#""fmt":"coop","coder":"robo""#));
+        p.apply_event(&desk_ev(&[], "", 0));
+        p.apply_event(r##"{"t":"line","who":"Mac","seg":"s1","text":"# cycle 3: Mac edits"}"##);
+        p.apply_event(&code_ev("c.position.y=1;", 0, true));
+        p.apply_event(&code_ev("c.position.y=1;", 0, false));
+        p.apply_event(&code_ev("c.position.y=1;", 0, true).replace("s1", "other"));
+        p.apply_event(&code_ev("c.position.y=1;", 9, true));
+        p.apply_event(&code_ev("c.position.y=1;", 0, true).replace("0:1", "x:1"));
+        p.apply_event(r#"{"t":"line","who":"Mac","seg":"s1","text":"+ scene.add(c);"}"#);
+        p.apply_event(r#"{"t":"code","who":"Mac","seg":"s1","card":true,"m":"0:5:0:1","text":"c.rotation.z=1;"}"#);
+        p.apply_event(&code_ev("scene.add(c);", 0, true));
+        assert_eq!(p.myna.observed(), &[19, 22, 18, 4, 0x80 | 3]);
+        p.apply_event(r#"{"t":"end","who":"Mac","seg":"s1","ok":true}"#);
+        p.apply_event(&code_ev("c.rotation.z=0;", 0, true));
+        assert_eq!(p.myna.observed(), &[19, 22, 18, 4, 0x80 | 3, 17]);
     }
 
     #[test]

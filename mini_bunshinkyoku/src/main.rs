@@ -3145,7 +3145,7 @@ fn gate_and_factcheck_utterance_with_facts(
     }
 }
 
-fn main() {
+pub(crate) fn main() {
     use std::collections::HashMap;
 
     // Inspect the exact label used by the renderer, with no live IO.
@@ -4028,7 +4028,11 @@ fn main() {
         }
     }
 
-    engine.shutdown();
+    let clean = engine.shutdown_checked();
+    if !clean && mini_bunshinkyoku::air::blood_enabled() {
+        eprintln!("[mini_bunshinkyoku] Blood sender did not finish cleanly.");
+        ffmpeg_failed = true;
+    }
     if let Some(log) = ear_history {
         log.finish();
     }

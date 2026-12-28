@@ -1,0 +1,126 @@
+/// Only English persists. Flash a translation once, then remove the whole plate.
+/// No external text, future rows, blinking, event queue or timing changes.
+namespace myna.stage;
+
+fn cue(t: u64, start: u64, duration: u64, id: u64) -> u64 {
+    if t >= start && t < start + duration { id } else { 0u64 }
+}
+
+fn flag_caption(t: u64) -> u64 {
+    if t < 120u64 { return cue(t,20u64,36u64,323u64) }
+    if t < 240u64 { return cue(t,160u64,38u64,326u64) }
+    if t < 330u64 { return cue(t,259u64,36u64,328u64) }
+    if t < 500u64 { return cue(t,444u64,38u64,338u64) }
+    if t < 615u64 { return cue(t,560u64,40u64,332u64) }
+    cue(t,669u64,40u64,334u64)
+}
+
+fn skip_caption(op: u64) -> u64 {
+    if op == 2u64 { 317u64 } else if op == 4u64 { 318u64 }
+    else if op == 5u64 { 319u64 } else if op == 10u64 { 320u64 }
+    else { 321u64 }
+}
+
+pub fn caption(b: myna.learn.Book) -> u64 {
+    if !b.visible { return 0u64 }
+    if b.prelude > 0u64 { return flag_caption(myna.learn.PRELUDE-b.prelude) }
+    if b.correction > 0u64 {
+        let id = if b.reason == 25u64 { 303u64 } else if b.reason == 26u64 { 304u64 } else { 305u64 }
+        return cue(myna.learn.CORRECTION-b.correction,8u64,38u64,id)
+    }
+    if b.reveal > 0u64 {
+        let id = if b.result == b.view.next_op { 370u64+b.result } else { 390u64+b.result }
+        return cue(myna.learn.REVEAL-b.reveal,4u64,32u64,id)
+    }
+    if b.recap > 0u64 {
+        let skip = myna.bench.intervention(b.practical)
+        let t = myna.learn.REPLAY - b.recap
+        if skip != 0u64 { return cue(t,65u64,42u64,skip_caption(skip)) }
+        return cue(t,12u64,36u64,321u64)
+    }
+    if b.lesson > 0u64 {
+        let t = myna.learn.LESSON-b.lesson
+        if myna.learn.showing_memory(b) {
+            if t < 58u64 { return cue(t,9u64,38u64,309u64) }
+            let id = if b.delta.old.next_op == b.delta.actual { 306u64 } else { 307u64 }
+            return cue(t,120u64,38u64,id)
+        }
+        if t < 60u64 { return cue(t,9u64,38u64,if b.public_miss { 310u64 } else { 311u64 }) }
+        let id = if b.miss_relation != 0u64 { 313u64+b.miss_relation }
+                 else if b.previous == 0u64 { 312u64 } else { 313u64 }
+        return cue(t,120u64,40u64,id)
+    }
+    if b.ending || b.collecting || b.view.next_op == 0u64 { return 0u64 }
+    cue(b.shown,10u64,24u64,350u64+b.view.next_op)
+}
+
+fn flash(mut p: [u8], b: myna.learn.Book) {
+    let id = caption(b)
+    if id == 0u64 { return }
+    let tint = if b.reveal > 0u64 { if b.result == b.view.next_op { MINT } else { ROSE } }
+               else if b.shown > 0u64 { GOLD } else { MINT }
+    let pad = width(id)/2i64+11i64
+    rect(mut p,218i64-pad,419i64,pad*2i64,40i64,0x040A16u64)
+    rect(mut p,218i64-pad,421i64,3i64,36i64,tint)
+    let h = myna.titles.get(id).h
+    centred(mut p,id,218i64,439i64-h.to_i64()/2i64,ICE)
+}
+
+test "captions follow the visible decision only, including a different outcome" {
+    let b = myna.learn.empty()
+    b.view = myna.learn.Rule { next_op: 1u64 }
+    b.result = 4u64
+    assert caption(b) == 0u64
+    b.visible = true
+    b.shown = 9u64
+    assert caption(b) == 0u64
+    b.shown = 10u64
+    assert caption(b) == 351u64
+    b.shown = 34u64
+    assert caption(b) == 0u64
+    b.reveal = 66u64
+    assert caption(b) == 0u64
+    b.reveal = 62u64
+    assert caption(b) == 394u64
+    b.result = 1u64
+    assert caption(b) == 371u64
+    b.reveal = 30u64
+    assert caption(b) == 0u64
+    b.visible = false
+    assert caption(b) == 0u64
+}
+
+test "two independent observations can disagree on the same move" {
+    let b = myna.learn.empty()
+    b.visible = true; b.lesson = myna.learn.LESSON
+    b.delta.actual = 4u64
+    b.delta.old = myna.learn.Rule { next_op: 2u64 }
+    b.delta.fresh = myna.learn.Rule { next_op: 4u64 }
+    assert caption(b) == 0u64
+    b.lesson = 160u64
+    assert caption(b) == 309u64
+    b.lesson = 85u64
+    assert caption(b) == 0u64
+    b.lesson = 30u64
+    assert caption(b) == 307u64
+    b.delta.actual = 2u64
+    assert caption(b) == 306u64
+}
+
+test "flash cards fit the reserved strip" {
+    let active = 0u64
+    for t in 0u64..720u64 {
+        let id = flag_caption(t)
+        if id == 0u64 { continue }
+        active += 1u64
+        assert width(id) > 0i64 && width(id) <= 386i64
+    }
+    assert active == 228u64
+    for op in 1u64..13u64 {
+        for i in 0u64..6u64 {
+            let id = 350u64+i*20u64+op
+            assert width(id) > 0i64 && width(id) <= 386i64
+            assert myna.titles.get(id).h <= 26u64
+        }
+    }
+}

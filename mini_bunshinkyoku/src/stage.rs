@@ -794,6 +794,9 @@ impl StageWorld {
         self.layout_pinned = true;
     }
 
+    /// Report the layout actually rendered on this frame, including hot switches.
+    pub(crate) fn myna_layout(&self) -> bool { self.layout_on }
+
     /// Turns on the Rust ぬくみ in the right column unless `RUST_NUKUMI=0`. If the compiled-in
     /// assets do not parse, this silently leaves her off and the stage draws as before.
     /// When wardrobe paths have been set (`rust_nukumi::set_wardrobe_paths`), she starts
@@ -1555,7 +1558,7 @@ impl StageWorld {
         // Roster and Japanese subtitle sit on top of the MC (P: 字幕は今の場所のまま).
         draw_cb_lineup(buf, active_speaker, brain);
 
-        // Top of the centre column: the current お題 of ライブコンビ漫才コーディング, Japanese over English (P 12/6 9:44).
+        // Current coding challenge. The Blood edition leads with English.
         draw_coop_topic(buf);
         // Top of the right column (under JST clock): cumulative LLM output tokens + SwitchBot live power (W).
         draw_telemetry_bar(buf, self.studio_sign_on);
@@ -4997,12 +5000,39 @@ pub fn coop_topic_lines(c: &crate::selfportrait::CoopNow) -> (String, String) {
     }
 }
 
+// In the Blood edition the topic stays in English. Show the Japanese topic
+// once on entry. No flashing opacity and
+// no change to the MC, ASR or dialogue subtitle lanes.
+fn topic_flash(age_ms: u128) -> bool {
+    (750..2150).contains(&age_ms)
+}
+
 /// Draws the お題 plate (only while a coop take is on). Both texts came through the fuse in `selfportrait`.
 fn draw_coop_topic(buf: &mut [u8]) {
-    let Some(c) = crate::selfportrait::coop_now(std::time::Instant::now()) else { return };
+    let now = std::time::Instant::now();
+    let Some(c) = crate::selfportrait::coop_now(now) else { return };
     let (ja, en) = coop_topic_lines(&c);
     let x0 = crate::layout::CENTRE_X0;
     let max_w = crate::layout::CENTRE_W - 16;
+    if crate::air::blood_enabled() {
+        let en = if en.is_ascii() { en } else { COOP_TOPIC_WAIT_EN.to_string() };
+        let line_h = 24;
+        let flash = !c.topic_ja.is_empty() && topic_flash(now.saturating_duration_since(c.topic_started).as_millis());
+        let en_lines = crate::nukumi_outfit::wrap_ui_text(&en, max_w, 4).len().max(1) as i32;
+        let ja_lines = if flash { crate::nukumi_outfit::wrap_ui_text(&ja, max_w, 3).len() as i32 } else { 0 };
+        let height = 4 + line_h * (en_lines + ja_lines);
+        fill_rect(buf, x0, COOP_TOPIC_Y, crate::layout::CENTRE_W, height, [12, 16, 28], 230);
+        crate::nukumi_outfit::draw_ui_text_wrap(
+            buf, WIDTH as i32, HEIGHT as i32, x0 + 8, COOP_TOPIC_Y + 1, &en, [237, 248, 255], max_w, line_h, 4,
+        );
+        if flash {
+            crate::nukumi_outfit::draw_ui_text_wrap(
+                buf, WIDTH as i32, HEIGHT as i32, x0 + 8, COOP_TOPIC_Y + 1 + en_lines * line_h,
+                &ja, [143, 239, 216], max_w, line_h, 3,
+            );
+        }
+        return;
+    }
     let ja_line_h = 22;
     let en_line_h = 20;
     let ja_lines = crate::nukumi_outfit::wrap_ui_text(&ja, max_w, 4).len().max(1) as i32;
@@ -7429,6 +7459,15 @@ mod frame_cost_t24 {
         println!("STAGE_FRAME_MS {spk} {:.3}", total.as_secs_f64() * 1000.0 / n as f64);
     }
     #[test]
+    fn topic_flash_appears_once_then_leaves_room_for_the_drawing() {
+        for t in [0u128, 749, 2150, 15_000, 30_000] {
+            assert!(!topic_flash(t));
+        }
+        assert!(topic_flash(750));
+        assert!(topic_flash(2149));
+    }
+
+    #[test]
     fn english_flash_plate_sits_top_centre_and_stays_off_everything_else() {
         let card = SubtitleOverlay { width: 396, height: 92, rgb: vec![0; 396 * 92 * 3] };
         let mut buf = vec![0u8; WIDTH * HEIGHT * 3];
@@ -7482,6 +7521,7 @@ mod layout_p1206_tests {
             assert!(w > 0 && w <= crate::layout::CENTRE_W - 4, "{m}: {w}px");
         }
         let c = crate::selfportrait::CoopNow {
+            topic_started: std::time::Instant::now(),
             topic_ja: "雨の路地裏灯り".into(),
             topic_en: "Rainy Cobblestone Alley".into(),
             mac: "Writing new code",

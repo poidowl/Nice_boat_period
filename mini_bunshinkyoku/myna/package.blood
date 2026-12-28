@@ -1,0 +1,7 @@
+/// Native programme output for the current station. No microphone, credentials or network capability.
+Package {
+    name: "myna"
+    entry: "myna.main"
+    caps: [.Env, .Stdio, .Process]
+    test_caps: [.Env, .Stdio, .Process]
+}

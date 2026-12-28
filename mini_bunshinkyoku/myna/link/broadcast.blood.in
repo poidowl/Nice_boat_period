@@ -1,0 +1,16 @@
+/// The programme starts here. Sender subprocesses use this same executable.
+/// The studio keeps all existing station inputs, presenter, audio and keys.
+namespace broadcast;
+
+extern service Studio {
+    fn run() -> u8 = "myna_studio_run"
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let a = std.os.args()
+    if a.len() != 0u64 && (a[0].eq("--myna-v1") || a[0].eq("--probe") ||
+        a[0].eq("--audit") || a[0].eq("--raw")) {
+        return myna.dispatch(a.view_of())
+    }
+    provide { Studio } { Studio.run() }
+}

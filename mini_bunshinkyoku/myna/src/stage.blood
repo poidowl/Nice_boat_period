@@ -1,0 +1,294 @@
+/// Programme art, clipped to the left column on every write. One unscaled
+/// title per phrase; no external fonts, decoded files, HTML or evaluation.
+namespace myna.stage;
+
+const SKY: u64 = 0x0E172Bu64
+const INK: u64 = 0x091126u64
+const ICE: u64 = 0xEBF7FFu64
+const MINT: u64 = 0x61F5C6u64
+const BLUE: u64 = 0x87C6FFu64
+const ROSE: u64 = 0xFF846Fu64
+const GOLD: u64 = 0xFFD269u64
+const DUST: u64 = 0xACBEDAu64
+const LINE: u64 = 0x2D4261u64
+
+fn dot(mut p: [u8], x: i64, y: i64, c: u64, alpha: u64) {
+    if x < 6i64 || x >= 431i64 || y < 54i64 || y >= 688i64 || alpha == 0u64 { return }
+    let off = (y.to_u64() * 1280u64 + x.to_u64()) * 3u64
+    let r = (c >> 16u64) & 255u64
+    let g = (c >> 8u64) & 255u64
+    let b = c & 255u64
+    if alpha == 7u64 {
+        p[off] = r.to_u8()
+        p[off + 1u64] = g.to_u8()
+        p[off + 2u64] = b.to_u8()
+    } else {
+        let a = 7u64 - alpha
+        p[off] = ((r * alpha + p[off].to_u64() * a) / 7u64).to_u8()
+        p[off + 1u64] = ((g * alpha + p[off+1u64].to_u64() * a) / 7u64).to_u8()
+        p[off + 2u64] = ((b * alpha + p[off+2u64].to_u64() * a) / 7u64).to_u8()
+    }
+}
+
+fn rect(mut p: [u8], x: i64, y: i64, w: i64, h: i64, c: u64) {
+    let v = 0i64
+    while v < h {
+        let u = 0i64
+        while u < w { dot(mut p, x+u, y+v, c, 7u64); u += 1i64 }
+        v += 1i64
+    }
+}
+
+fn orb(mut p: [u8], x: i64, y: i64, r: i64, c: u64) {
+    let j = -r
+    while j <= r {
+        let i = -r
+        while i <= r {
+            let d = i*i + j*j
+            if d <= r*r { dot(mut p, x+i, y+j, c, 7u64) }
+            else if d < r*r+r+r { dot(mut p, x+i, y+j, c, 3u64) }
+            i += 1i64
+        }
+        j += 1i64
+    }
+}
+
+fn title(mut p: [u8], id: u64, x: i64, y: i64, c: u64) {
+    let t = myna.titles.get(id)
+    let data: [u8] = t.runs
+    let pos = 0u64
+    for i in 0u64..data.len() {
+        let d = data[i].to_u64() - 40u64
+        let a = d / 10u64
+        let n = d % 10u64 + 1u64
+        if a > 0u64 {
+            for j in 0u64..n {
+                let k = pos + j
+                dot(mut p, x+(k%t.w).to_i64(), y+(k/t.w).to_i64(), c, a)
+            }
+        }
+        pos += n
+    }
+}
+
+fn width(id: u64) -> i64 { myna.titles.get(id).w.to_i64() }
+
+fn num(mut p: [u8], n: u64, x: i64, y: i64, c: u64) -> i64 {
+    let power = 1u64
+    while power <= n/10u64 { power *= 10u64 }
+    let head = x
+    while power > 0u64 {
+        title(mut p, 100u64 + (n/power)%10u64, head, y+2i64, c)
+        head += 12i64
+        power /= 10u64
+    }
+    head
+}
+
+fn ratio(mut p: [u8], n: u64, d: u64, x: i64, y: i64, c: u64) -> i64 {
+    let xx = num(mut p, n, x, y, c)
+    title(mut p, 110u64, xx+2i64, y-1i64, DUST)
+    num(mut p, d, xx+14i64, y, c)
+}
+
+fn arrow(mut p: [u8], x: i64, y: i64, c: u64) {
+    rect(mut p, x, y-1i64, 23i64, 3i64, c)
+    for j in 0u64..8u64 {
+        let t = j.to_i64()
+        rect(mut p, x+20i64-t, y-t, 4i64, 2i64, c)
+        rect(mut p, x+20i64-t, y+t, 4i64, 2i64, c)
+    }
+}
+
+fn star(mut p: [u8], x: i64, y: i64, r: i64, c: u64) {
+    let j = -r
+    while j <= r {
+        let a = if j < 0i64 { -j } else { j }
+        let w = r/(a+1i64)
+        rect(mut p, x-w, y+j, 2i64*w+1i64, 1i64, c)
+        j += 1i64
+    }
+}
+
+// The myna bows on a miss and lifts its wing on a hit.
+fn myna_bird(mut p: [u8], b: myna.learn.Book, c: u64) {
+    let hit = b.reveal > 0u64 && b.result == b.view.next_op
+    let miss = b.reveal > 0u64 && !hit
+    let pulse = (b.clock % 72u64).to_i64()
+    let lift = if pulse < 36i64 { pulse/9i64 } else { (72i64-pulse)/9i64 }
+    let hop = if hit { (b.reveal%18u64).to_i64() } else { 0i64 }
+    let y = 214i64-lift - hop*(18i64-hop)/7i64
+    let dy = if miss { 11i64 } else { 0i64 }
+    let x = 83i64
+    orb(mut p, x, 211i64, 60i64, 0x20395Au64)
+    orb(mut p, x, 211i64, 55i64, 0x184063u64)
+    for j in 0u64..22u64 {
+        let h = j.to_i64()
+        rect(mut p, x-54i64+h, y+30i64-h, 28i64, 5i64, 0x112140u64)
+    }
+    rect(mut p, x-15i64, 250i64, 6i64, 13i64, GOLD)
+    rect(mut p, x+9i64, 250i64, 6i64, 13i64, GOLD)
+    rect(mut p, x-17i64, 261i64, 14i64, 4i64, GOLD)
+    rect(mut p, x+8i64, 261i64, 14i64, 4i64, GOLD)
+    orb(mut p, x-3i64, y+11i64, 35i64, INK)
+    orb(mut p, x+6i64, y+18i64, 23i64, 0x2F5476u64)
+    orb(mut p, x+9i64, y+19i64, 20i64, 0x75DDD7u64)
+    let wy = if hit { y-12i64 } else { y+14i64 }
+    orb(mut p, x-22i64, wy, 18i64, 0x132943u64)
+    orb(mut p, x-27i64, wy-3i64, 11i64, 0x3378A3u64)
+    rect(mut p, x-33i64, wy-4i64, 15i64, 4i64, ICE)
+    let ey = y-20i64+dy
+    orb(mut p, x+9i64, ey, 32i64, INK)
+    orb(mut p, x-10i64, ey-26i64, 10i64, INK)
+    orb(mut p, x-14i64, ey-20i64, 6i64, 0x2F5476u64)
+    for j in 0u64..23u64 {
+        let l = j.to_i64()
+        let h = (22i64-l)/2i64
+        rect(mut p, x+36i64+l, ey+4i64-h, 1i64, h+2i64, GOLD)
+        rect(mut p, x+36i64+l, ey+6i64+hop/4i64, 1i64, h, 0xFF963Du64)
+    }
+    orb(mut p, x+2i64, ey+10i64, 5i64, GOLD)
+    orb(mut p, x-4i64, ey+8i64, 4i64, GOLD)
+    if miss || b.clock%113u64 < 4u64 {
+        rect(mut p, x+11i64, ey-3i64, 17i64, 4i64, ICE)
+        if miss { orb(mut p, x+24i64, ey+8i64, 4i64, BLUE) }
+    } else {
+        orb(mut p, x+19i64, ey-3i64, 11i64, GOLD)
+        orb(mut p, x+20i64, ey-3i64, 9i64, ICE)
+        orb(mut p, x+22i64, ey-3i64, 6i64, INK)
+        orb(mut p, x+24i64, ey-5i64, 2i64, ICE)
+    }
+    star(mut p, 36i64, 163i64, lift+3i64, c)
+    star(mut p, 125i64, 152i64, 6i64-lift, GOLD)
+    if hit { star(mut p, 39i64, 238i64, 7i64, ICE) }
+}
+
+pub fn draw(mut p: [u8], b: myna.learn.Book) {
+    if !b.visible || p.len() != 2764800u64 { return }
+    english(mut p,b)
+    flash(mut p,b)
+}
+
+fn english(mut p: [u8], b: myna.learn.Book) {
+    let r = b.view
+    let known = !b.collecting && r.next_op != 0u64 && !b.ending
+    let done = b.reveal != 0u64
+    let hit = done && b.result == r.next_op
+    let c = if done { if hit { MINT } else { ROSE } } else if known { GOLD } else { BLUE }
+    rect(mut p, 6i64, 54i64, 425i64, 424i64, SKY)
+    rect(mut p, 6i64, 54i64, 425i64, 4i64, c)
+    rect(mut p, 6i64, 58i64, 425i64, 49i64, INK)
+    if b.notebook { notebook(mut p,b) }
+    title(mut p, if b.rehearsal { 71u64 } else { 68u64 }, 23i64, 74i64, MINT)
+    if b.prelude > 0u64 {
+        flag_panel(mut p,b.prelude)
+        return
+    }
+    title(mut p, 50u64, 112i64, 69i64, ICE)
+    if b.round_actor != 0u64 {
+        title(mut p, 82u64, 300i64, 74i64, DUST)
+        title(mut p, 68u64+b.round_actor, 360i64, 72i64, ICE)
+    }
+    if b.correction > 0u64 {
+        myna_bird(mut p,b,ROSE)
+        title(mut p,if b.reason == 25u64 { 214u64 } else if b.reason == 26u64 { 215u64 } else { 216u64 },166i64,154i64,ROSE)
+        let end = num(mut p,b.discarded,167i64,217i64,ICE)
+        title(mut p,217u64,end+7i64,218i64,DUST)
+        rect(mut p,22i64,287i64,392i64,1i64,LINE)
+        centred(mut p,218u64,218i64,316i64,MINT)
+        centred(mut p,219u64,218i64,369i64,DUST)
+        rect(mut p,22i64,461i64,(392u64*b.correction/myna.learn.CORRECTION).to_i64(),3i64,ROSE)
+        return
+    }
+    if myna.learn.showing_memory(b) {
+        memory_panel(mut p,b)
+        return
+    }
+    if b.lesson > 0u64 && b.recap == 0u64 && !done {
+        lesson_panel(mut p,b)
+        return
+    }
+    if b.recap > 0u64 && !done {
+        let skip = myna.bench.intervention(b.practical)
+        if skip != 0u64 {
+            run_bench(mut p,b.practical,myna.learn.REPLAY - b.recap,skip)
+            return
+        }
+    }
+    myna_bird(mut p, b, c)
+    if b.collecting {
+        hand_panel(mut p,b)
+        return
+    }
+    if b.recap > 0u64 && !done {
+        reprise(mut p,b)
+        return
+    }
+    let xx = 168i64
+    if done {
+        title(mut p, 54u64, xx, 132i64, DUST)
+        title(mut p, 13u64+r.next_op, xx+57i64, 131i64, GOLD)
+        title(mut p, 52u64, xx, 174i64, DUST)
+        title(mut p, b.result, xx, 206i64, ICE)
+        title(mut p, if hit { 55u64 } else { 56u64 }, 345i64, 166i64, c)
+        rect(mut p, xx, 264i64, 234i64, 3i64, LINE)
+        rect(mut p, xx, 264i64, (b.reveal*234u64/myna.learn.REVEAL).to_i64(), 3i64, c)
+    } else {
+        title(mut p, if known { 51u64 } else { 53u64 }, xx, 139i64, DUST)
+        title(mut p, if known { r.next_op } else { r.last }, xx, 178i64, c)
+        if known {
+            title(mut p, 74u64, xx, 239i64, ICE)
+            orb(mut p, 390i64, 248i64, if b.clock%30u64 < 16u64 { 5i64 } else { 3i64 }, c)
+        } else {
+            title(mut p, if b.ending { 91u64 } else { 57u64 }, xx, 239i64, ICE)
+        }
+    }
+    rect(mut p, 22i64, 287i64, 392i64, 1i64, LINE)
+    if known || done {
+        let ax = 22i64
+        if r.first != 0u64 {
+            title(mut p, 26u64+r.first, ax, 299i64, ICE)
+            ax += width(26u64+r.first)+4i64
+            arrow(mut p, ax, 310i64, DUST)
+            ax += 28i64
+        }
+        title(mut p, 26u64+r.last, ax, 299i64, ICE)
+        ax += width(26u64+r.last)+4i64
+        arrow(mut p, ax, 310i64, GOLD)
+        ax += 28i64
+        title(mut p, 26u64+r.next_op, ax, 299i64, GOLD)
+        let offset = if r.seen < 100u64 { 335i64 } else { 272i64 }
+        if r.seen < 100u64 { title(mut p,83u64,287i64,302i64,DUST) }
+        score(mut p,r.count,r.seen,offset,300i64,ICE)
+        if done && b.last_relation != 0u64 {
+            centred(mut p,219u64+b.last_relation,218i64,343i64,MINT)
+        } else if b.fresh_view.next_op != 0u64 && b.fresh_view.next_op != r.next_op {
+            title(mut p,228u64,23i64,344i64,DUST)
+            title(mut p,13u64+b.fresh_view.next_op,190i64,343i64,BLUE)
+        } else {
+            title(mut p, 59u64, 23i64, 344i64, DUST)
+            if r.other != 0u64 {
+                title(mut p, 13u64+r.other, 186i64, 343i64, BLUE)
+            } else {
+                title(mut p, 76u64, 186i64, 344i64, DUST)
+            }
+        }
+    } else {
+        title(mut p, 64u64, 22i64, 300i64, DUST)
+        let left = 185i64
+        if b.first != 0u64 {
+            title(mut p, 26u64+b.first, left, 299i64, ICE)
+            left += width(26u64+b.first)+7i64
+            arrow(mut p, left, 310i64, BLUE)
+            left += 31i64
+        }
+        title(mut p, 26u64+b.last, left, 299i64, ICE)
+        title(mut p,161u64,22i64,343i64,DUST)
+        title(mut p,170u64+b.last,128i64,343i64,BLUE)
+    }
+    rect(mut p, 22i64, 381i64, 392i64, 1i64, LINE)
+    title(mut p, 61u64, 23i64, 391i64, ICE)
+    score(mut p, b.wins, b.plays, 121i64, 390i64, MINT)
+    title(mut p, 99u64, 269i64, 391i64, DUST)
+    let _ = num(mut p, b.observed, 349i64, 390i64, ICE)
+}

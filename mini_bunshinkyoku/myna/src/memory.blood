@@ -1,0 +1,53 @@
+/// Same drawing event, same actor, same rule. The second observer has no
+/// evidence from earlier accepted turns. Both read only the preceding events.
+namespace myna.learn;
+
+pub struct Difference {
+    pub old: Rule,
+    pub fresh: Rule,
+    pub actual: u64 = 0u64,
+    pub editor: u64 = 0u64,
+    pub step: u64 = 0u64,
+}
+
+pub fn blank_pair() -> Difference { Difference { old: Rule {}, fresh: Rule {} } }
+
+// The pre-take snapshot is also the exact intervention "forget earlier takes".
+// Discarded takes never enter that snapshot. Never subtract across a cut.
+fn this_turn(b: Book) -> Rule {
+    if !b.in_take || b.partial || b.last == 0u64 { return Rule {} }
+    ordered(b,b.first,b.last,true)
+}
+
+// Includes fast operations. Independent of both the on-air scoreboard and the
+// order-vs-frequency experiment. Retain the last split decision with a winner.
+fn compare_memory(mut b: Book, actual: u64) {
+    if !b.in_take || b.partial || b.last == 0u64 { return }
+    let old = b.current
+    let fresh = b.fresh
+    let x = old.next_op
+    let y = fresh.next_op
+    if x != 0u64 && y != 0u64 {
+        b.shared += 1u64
+        if x == y {
+            if actual == x { b.both_hit += 1u64 }
+            return
+        }
+        b.divided += 1u64
+        if actual == x { b.help += 1u64 }
+        else if actual == y { b.harm += 1u64 }
+        else { return }
+        b.delta = Difference { old, fresh, actual, editor: b.actor, step: b.observed }
+    } else if x != 0u64 {
+        b.extra += 1u64
+        if actual == x { b.extra_hit += 1u64 }
+    } else if y != 0u64 {
+        b.silent += 1u64
+        if actual == y { b.silent_hit += 1u64 }
+    }
+}
+
+pub fn showing_memory(b: Book) -> bool {
+    b.visible && b.lesson > 0u64 && b.recap == 0u64 && b.reveal == 0u64 &&
+    b.correction == 0u64 && !b.public_miss && b.delta.actual != 0u64
+}

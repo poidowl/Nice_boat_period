@@ -1,0 +1,363 @@
+/// Predict the next recognised operation, not the next line or a private thought.
+/// Warm counters across takes; never join transitions across authors or cuts.
+/// Every comparison uses the same previously observed target operations.
+namespace myna.learn;
+
+pub const ALPHABET: u64 = 13u64
+pub const ROWS: u64 = 1u64 + ALPHABET + ALPHABET * ALPHABET
+// Wait for a short lull before inviting the audience to predict. Every
+// input is still scored internally. Never queue the stream behind a title.
+pub const SETTLE: u64 = 15u64
+pub const MIN_READ: u64 = 36u64
+pub const REVEAL: u64 = 66u64
+pub const STALE: u64 = 450u64
+pub const LEAVE: u64 = 105u64
+pub const REPLAY: u64 = 180u64
+pub const LESSON: u64 = 174u64
+pub const PRELUDE: u64 = 720u64
+pub const CORRECTION: u64 = 105u64
+
+@derive(Copy, Eq)
+pub struct Rule {
+    pub first: u64 = 0u64,
+    pub last: u64 = 0u64,
+    pub next_op: u64 = 0u64,
+    pub count: u64 = 0u64,
+    pub seen: u64 = 0u64,
+    pub other: u64 = 0u64,
+}
+
+pub struct Book {
+    pub bins: Vec<u64>,
+    // A single active edit. Bounded snapshots separate learning from the
+    // immutable prequential ledger. Only an uninterrupted take can commit.
+    pub saved_bins: Vec<u64>, pub saved_links: Vec<u64>,
+    pub in_take: bool = false, pub partial: bool = false,
+    pub draft_n: u64 = 0u64, pub kept: u64 = 0u64, pub undone: u64 = 0u64,
+    pub discarded: u64 = 0u64, pub correction: u64 = 0u64, pub reason: u64 = 0u64,
+    pub notice_actor: u64 = 0u64,
+    // Count only triples with two explicit links between component names.
+    // No names or source are needed in the sender.
+    pub linked: Vec<u64>,
+    pub same_before: bool = false,
+    pub linked_total: u64 = 0u64,
+    pub practical: Rule,
+    pub actor: u64 = 0u64,
+    pub first: u64 = 0u64,
+    pub last: u64 = 0u64,
+    pub age: u64 = 0u64,
+    pub clock: u64 = 0u64,
+    pub ending: bool = false,
+    pub reveal: u64 = 0u64,
+    pub result: u64 = 0u64,
+    pub bet: Rule,
+    pub view: Rule,
+    pub current: Rule,
+    pub fresh: Rule, pub fresh_view: Rule, pub delta: Difference,
+    pub shared: u64 = 0u64, pub divided: u64 = 0u64, pub both_hit: u64 = 0u64,
+    pub help: u64 = 0u64, pub harm: u64 = 0u64,
+    pub extra: u64 = 0u64, pub extra_hit: u64 = 0u64,
+    pub silent: u64 = 0u64, pub silent_hit: u64 = 0u64,
+    pub shown: u64 = 0u64,
+    pub wins: u64 = 0u64,
+    pub plays: u64 = 0u64,
+    // Survives an end-of-take, edit rejection or cut in the same envelope.
+    pub last_answer: u64 = 0u64,
+    pub last_editor: u64 = 0u64,
+    pub last_relation: u64 = 0u64,
+    pub miss_relation: u64 = 0u64,
+    pub alt_wins: u64 = 0u64,
+    pub joint_wins: u64 = 0u64,
+    pub joint: u64 = 0u64,
+    pub observed: u64 = 0u64,
+    pub tested: u64 = 0u64,
+    pub matched: u64 = 0u64,
+    pub lost: u64 = 0u64,
+    pub visible: bool = false,
+    pub collecting: bool = false,
+    pub display_until: u64 = 0u64,
+    pub snapshot: Rule,
+    pub round_actor: u64 = 0u64,
+    pub disagreement: u64 = 0u64,
+    pub helped: u64 = 0u64,
+    pub hurt: u64 = 0u64,
+    pub notebook: bool = false,
+    pub rehearsal: bool = false,
+    pub prelude: u64 = 0u64,
+    pub next_intro: u64 = 0u64,
+    pub motif: Rule,
+    pub recap: u64 = 0u64,
+    // A miss is more interesting than a score. Freeze the two counts at
+    // the instant of the exception. Prefer an actually broadcast forecast.
+    pub exception: Rule,
+    pub instead: u64 = 0u64,
+    pub previous: u64 = 0u64,
+    pub public_miss: bool = false,
+    pub lesson: u64 = 0u64,
+}
+
+pub fn empty() -> Book {
+    Book {
+        bins: Vec.filled(3u64 * ROWS * ALPHABET, 0u64),
+        saved_bins: Vec.filled(3u64 * ROWS * ALPHABET, 0u64),
+        saved_links: Vec.filled(3u64 * ROWS * ALPHABET, 0u64),
+        linked: Vec.filled(3u64 * ROWS * ALPHABET, 0u64), practical: Rule {}, snapshot: Rule {},
+        fresh: Rule {}, fresh_view: Rule {}, delta: blank_pair(),
+        bet: Rule {}, view: Rule {}, current: Rule {}, motif: Rule {}, exception: Rule {},
+    }
+}
+
+fn row(actor: u64, first: u64, last: u64) -> u64 {
+    let t = if first == 0u64 { last } else { 1u64 + ALPHABET + first * ALPHABET + last }
+    (actor * ROWS + t) * ALPHABET
+}
+
+fn best(book: Book, a: u64, b: u64, recent: bool) -> Rule {
+    let off = row(book.actor,a,b)
+    let top = 0u64
+    let count = 0u64
+    let seen = 0u64
+    for i in 1u64..ALPHABET {
+        let c = if recent { book.bins[off+i] - book.saved_bins[off+i] } else { book.bins[off+i] }
+        seen += c
+        if c > count { count = c; top = i }
+        else if c == count { top = 0u64 }
+    }
+    if count < 2u64 { top = 0u64 }
+    Rule { first: a, last: b, next_op: top, count, seen }
+}
+
+fn ordered(b: Book, prev: u64, last: u64, recent: bool) -> Rule {
+    if prev != 0u64 {
+        let pair = best(b,prev,last,recent)
+        if pair.next_op != 0u64 { return pair }
+    }
+    best(b,0u64,last,recent)
+}
+
+pub fn forecast(b: Book, prev: u64, last: u64) -> Rule {
+    if last == 0u64 || last >= ALPHABET || prev >= ALPHABET { return Rule {} }
+    let r = ordered(b,prev,last,false)
+    r.other = best(b,0u64,0u64,false).next_op
+    r
+}
+
+fn stop(mut b: Book) {
+    b.first = 0u64; b.last = 0u64; b.shown = 0u64
+    b.bet = Rule {}; b.current = Rule {}
+    b.fresh = Rule {}; b.fresh_view = Rule {}; b.delta = blank_pair()
+    b.visible = false; b.reveal = 0u64; b.ending = false
+    b.result = 0u64; b.view = Rule {}; b.age = 0u64
+    b.motif = Rule {}; b.recap = 0u64; b.prelude = 0u64
+    b.exception = Rule {}; b.instead = 0u64; b.previous = 0u64
+    b.miss_relation = 0u64; b.public_miss = false; b.lesson = 0u64
+    b.practical = Rule {}; b.same_before = false
+    b.collecting = false; b.display_until = 0u64; b.snapshot = Rule {}
+    b.correction = 0u64; b.reason = 0u64; b.notice_actor = 0u64
+}
+
+// Never erase a scored failure, a fast target or a displayed bet.
+// Only the two predictive tables can be restored to their previous state.
+fn rollback(mut b: Book) {
+    if b.in_take {
+        if b.draft_n != 0u64 {
+            for i in 0u64..b.bins.len() {
+                b.bins[i] = b.saved_bins[i]
+                b.linked[i] = b.saved_links[i]
+            }
+            b.undone += b.draft_n
+        }
+        b.draft_n = 0u64; b.in_take = false; b.partial = false
+    }
+}
+
+fn begin(mut b: Book, partial: bool) {
+    rollback(mut b)
+    for i in 0u64..b.bins.len() {
+        b.saved_bins[i] = b.bins[i]
+        b.saved_links[i] = b.linked[i]
+    }
+    b.in_take = true; b.partial = partial
+}
+
+fn outcome(mut b: Book, id: u64) {
+    let n = b.draft_n
+    let who = b.actor
+    rollback(mut b)
+    stop(mut b)
+    if n != 0u64 {
+        b.reason = id; b.correction = CORRECTION
+        b.notice_actor = who; b.discarded = n
+    }
+    if id == 26u64 { begin(mut b,false) }
+    else { b.actor = 0u64 }
+}
+
+// Choose the most repeated *completed* three-operation sequence seen this
+// take. Its replay can never settle a bet or become a training example.
+fn remember(mut b: Book, id: u64, same: bool) {
+    if b.first == 0u64 { return }
+    let k = row(b.actor, b.first, b.last)
+    if same && b.same_before {
+        b.linked[k+id] += 1u64
+        b.linked_total += 1u64
+        let count = b.linked[k+id]
+        let sample = Rule { first: b.first, last: b.last, next_op: id, count }
+        if count > b.practical.count && myna.bench.intervention(sample) != 0u64 {
+            b.practical = sample
+        }
+    }
+    b.bins[k+id] += 1u64
+    let r = best(b,b.first,b.last,false)
+    if b.motif.first == b.first && b.motif.last == b.last {
+        b.motif = if r.next_op != 0u64 { r } else { Rule {} }
+    } else if r.next_op == id && r.count > b.motif.count {
+        b.motif = r
+    }
+}
+
+// Settle the previous visible prediction before learning the new transition.
+priv fn observe(mut b: Book, id: u64, permitted: bool, same: bool, receiver: bool) {
+    if b.ending { stop(mut b) }
+    b.age = 0u64; b.recap = 0u64; b.prelude = 0u64
+    b.correction = 0u64
+    b.observed += 1u64
+    if b.in_take { b.draft_n += 1u64 } else { b.kept += 1u64 }
+    // Only a witnessed add -> position transition can say what moved.
+    let relation = if b.last == 3u64 && id == 4u64 {
+        if receiver { 2u64 } else if same { 1u64 } else { 0u64 }
+    } else { 0u64 }
+    compare_memory(mut b,id)
+    let old = b.current
+    if old.next_op != 0u64 {
+        b.tested += 1u64
+        if old.next_op == id { b.matched += 1u64 }
+        if old.other != 0u64 {
+            b.joint += 1u64
+            if id == old.other { b.alt_wins += 1u64 }
+            if id == old.next_op { b.joint_wins += 1u64 }
+            if old.other != old.next_op {
+                b.disagreement += 1u64
+                if id == old.next_op { b.helped += 1u64 }
+                if id == old.other { b.hurt += 1u64 }
+            }
+        }
+    }
+    let aired = permitted && b.shown >= MIN_READ && b.reveal == 0u64 && b.bet.next_op != 0u64
+    if old.next_op != 0u64 && old.next_op != id && (aired || b.instead == 0u64) {
+        b.miss_relation = relation
+        b.exception = old
+        b.instead = id
+        b.previous = b.bins[row(b.actor,old.first,old.last) + id]
+        b.public_miss = aired
+    }
+    if aired {
+        b.plays += 1u64
+        b.last_answer = id
+        b.last_editor = b.actor
+        b.last_relation = relation
+        b.view = b.bet
+        b.round_actor = b.actor
+        b.result = id
+        b.reveal = REVEAL
+        if id == b.bet.next_op { b.wins += 1u64 }
+    }
+    b.shown = 0u64; b.bet = Rule {}
+    if b.last != 0u64 {
+        let i = row(b.actor, 0u64, 0u64) + id
+        let j = row(b.actor, 0u64, b.last) + id
+        b.bins[i] += 1u64
+        b.bins[j] += 1u64
+        remember(mut b, id, same)
+    }
+    b.same_before = same && b.last != 0u64
+    b.first = b.last; b.last = id
+    b.current = forecast(b, b.first, b.last)
+    b.fresh = this_turn(b)
+}
+
+// 0 = cut; 2 = protected programme, still learn but never cover or grade a hidden bet.
+// The recorded flag experiment may run once per 10 minutes, only while
+// waiting for the very first operation. A new live operation always wins.
+pub fn step(mut b: Book, h: [u8]) {
+    b.clock += 1u64
+    b.notebook = (h[6] & 1u8) != 0u8
+    b.rehearsal = (h[6] & 2u8) != 0u8
+    if h[4] == 0u8 { rollback(mut b); stop(mut b); b.actor = 0u64; return }
+    let allowed = h[4] == 1u8
+    if b.correction > 0u64 { b.correction -= 1u64 }
+    if !allowed { b.shown = 0u64; b.bet = Rule {}; b.reveal = 0u64 }
+    if b.reveal > 0u64 { b.reveal -= 1u64 }
+    if b.recap > 0u64 {
+        // If a protected scene interrupts the verdict, drop only that delay.
+        if b.reveal == 0u64 && b.recap > REPLAY { b.recap = REPLAY }
+        else { b.recap -= 1u64 }
+    }
+    else if b.lesson > 0u64 && b.reveal == 0u64 { b.lesson -= 1u64 }
+    if b.prelude > 0u64 && allowed { b.prelude -= 1u64 }
+    if b.last != 0u64 {
+        b.age += 1u64
+        if b.age >= STALE || (b.ending && b.age >= LEAVE && b.recap == 0u64 && b.lesson == 0u64) { stop(mut b) }
+    }
+    for n in 0u64..h[5].to_u64() {
+        let value = h[8u64 + n]
+        let same = value >= 128u8
+        let id = (value & 63u8).to_u64()
+        if id == 25u64 || id == 26u64 || id == 27u64 {
+            if b.in_take { outcome(mut b,id) }
+        } else if id == 28u64 {
+            begin(mut b,true)
+        } else if id == 17u64 {
+            if b.partial { outcome(mut b,27u64); continue }
+            b.kept += b.draft_n; b.draft_n = 0u64; b.in_take = false
+            b.prelude = 0u64
+            if b.last != 0u64 && !b.ending {
+                b.ending = true; b.shown = 0u64; b.bet = Rule {}; b.age = 0u64
+                if b.motif.next_op != 0u64 || b.practical.next_op != 0u64 { b.recap = REPLAY + b.reveal }
+                else { b.recap = 0u64 }
+                if b.instead != 0u64 || b.delta.actual != 0u64 { b.lesson = LESSON }
+            }
+        } else if id == 22u64 {
+            begin(mut b,false)
+            if (h[6] & 4u8) != 0u8 && b.clock >= b.next_intro && b.last == 0u64 {
+                b.prelude = PRELUDE
+                b.next_intro = b.clock + 18000u64
+            }
+        } else if id == 16u64 || id == 18u64 || id == 19u64 || id == 21u64 {
+            let intro = b.prelude
+            stop(mut b)
+            b.prelude = intro
+            if id != 16u64 { b.actor = if id == 21u64 { 0u64 } else { id - 17u64 } }
+        } else if id > 0u64 && id < ALPHABET {
+            if b.actor != 0u64 { observe(mut b, id, allowed, same, value == 68u8) }
+        } else {
+            rollback(mut b)
+            if id != 23u64 { b.lost += 1u64; begin(mut b,true) }
+            stop(mut b)
+            b.actor = 0u64
+        }
+    }
+    if b.age == 90u64 && !b.ending && b.current.next_op == 0u64 &&
+        b.reveal == 0u64 && (b.motif.next_op != 0u64 || b.practical.next_op != 0u64) { b.recap = REPLAY }
+    b.visible = allowed && (b.last != 0u64 || b.prelude > 0u64 || b.correction > 0u64)
+    // A burst has one stable reading card. Its label is explicitly about
+    // completed operations, never a forecast. The support is frozen too.
+    let was_collecting = b.collecting
+    b.collecting = b.visible && !b.ending && b.last != 0u64 &&
+        b.age < SETTLE && b.reveal == 0u64 && b.recap == 0u64
+    if b.collecting && (!was_collecting || b.clock >= b.display_until) {
+        b.snapshot = if b.practical.next_op != 0u64 { b.practical }
+                     else if b.motif.next_op != 0u64 { b.motif }
+                     else { Rule { last: b.last } }
+        b.display_until = b.clock + MIN_READ
+    }
+    if b.reveal == 0u64 {
+        b.view = b.current
+        b.fresh_view = b.fresh
+        b.round_actor = if b.correction > 0u64 { b.notice_actor } else { b.actor }
+        if b.visible && !b.collecting && b.recap == 0u64 && !b.ending && b.current.next_op != 0u64 {
+            b.bet = b.current
+            b.shown += 1u64
+        }
+    }
+}

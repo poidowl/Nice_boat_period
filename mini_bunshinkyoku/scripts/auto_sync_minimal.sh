@@ -59,6 +59,28 @@ spec_changes_doc_tick() {
   return 0
 }
 
+# Mode selection belongs to the existing sync process, never to a viewer or a coder.
+requested_playout() {
+  local requested="${MINI_PLAYOUT:-}" live_root="$1"
+  if [ -z "$requested" ]; then
+    requested=blood
+    if [ -f "$live_root/myna.rust" ]; then requested=rust; fi
+  fi
+  case "$requested" in
+    rust|blood) printf '%s\n' "$requested" ;;
+    *) echo "[auto_sync] MINI_PLAYOUT must be rust or blood" >&2; return 1 ;;
+  esac
+}
+
+playout_source_changed() {
+  local mode="$1"
+  local pattern="^mini_bunshinkyoku/(Cargo\.toml|build\.rs|src/|assets/)"
+  if [ "$mode" = blood ]; then
+    pattern="${pattern}|^mini_bunshinkyoku/myna/(src/|link/|package\.blood|build\.sh)"
+  fi
+  grep -E "$pattern" >/dev/null
+}
+
 main() {
   local repo_dir="${MINI_REPO_DIR:-$HOME/Nice_boat_period_minimal}"
   local branch="${MINI_BRANCH:-minimal}"
@@ -149,12 +171,20 @@ main() {
   fi
 
   local head_sha deployed_file deployed_sha bin_path
+  # The station runs Blood by default. A failed build must not silently
+  # install a Rust-only station or mark the requested mode as deployed.
+  local playout installed_playout mode_file
+  local stage=target/staged-deploy blood_flag=--rust
+  playout="$(requested_playout "$live_work_dir")" || return 1
+  if [ "$playout" = blood ]; then stage=target/staged-blood; blood_flag=--blood; fi
   head_sha="$(git rev-parse HEAD)"
   bin_path="$repo_dir/mini_bunshinkyoku/target/release/mini_bunshinkyoku"
   deployed_file="$repo_dir/mini_bunshinkyoku/target/release/.deployed_sha"
   deployed_sha="$(cat "$deployed_file" 2>/dev/null || true)"
 
-  if [ "$deployed_sha" = "$head_sha" ] && [ -x "$bin_path" ]; then
+  mode_file="$(dirname "$bin_path")/.deployed_playout"
+  installed_playout="$(cat "$mode_file" 2>/dev/null || echo rust)"
+  if [ "$playout" = "$installed_playout" ] && [ "$deployed_sha" = "$head_sha" ] && [ -x "$bin_path" ]; then
     sync_live_assets "$repo_dir" "$live_work_dir"
     run_deryou_tick "$repo_dir" "$live_work_dir"
     spec_changes_doc_tick "$repo_dir" "$live_work_dir" "$branch"
@@ -169,12 +199,12 @@ main() {
   local need_bin_reload=0
   local need_bridge_reload=0
   local need_manzai_reload=0
-  if [ -z "$deployed_sha" ] || [ ! -x "$bin_path" ] || ! git cat-file -e "${deployed_sha}^{commit}" 2>/dev/null; then
+  if [ "$installed_playout" != "$playout" ] || [ -z "$deployed_sha" ] || [ ! -x "$bin_path" ] || ! git cat-file -e "${deployed_sha}^{commit}" 2>/dev/null; then
     need_bin_reload=1
   else
     local changed
     changed="$(git diff --name-only "$deployed_sha" "$head_sha" || true)"
-    if printf "%s\n" "$changed" | grep -qE "^mini_bunshinkyoku/(Cargo\.toml|build\.rs|src/|assets/)"; then
+    if printf "%s\n" "$changed" | playout_source_changed "$playout"; then
       need_bin_reload=1
     fi
     if printf "%s\n" "$changed" | grep -q "^mini_bunshinkyoku/scripts/yt_now_bridge\.py$"; then
@@ -236,7 +266,7 @@ PYIMP
   local build_ok=1
   local used_remote_build=0
   if [ "$need_bin_reload" = "1" ]; then
-    if build_release_on_remote "$branch" "$head_sha" "$bin_path"; then
+    if build_release_on_remote "$branch" "$head_sha" "$bin_path" "$playout"; then
       used_remote_build=1
       reload_running_mini "$bin_path"
       release_lost_manzai_lines "$live_work_dir"
@@ -244,8 +274,8 @@ PYIMP
     elif (
       cd "$repo_dir/mini_bunshinkyoku"
       cargo test --quiet --lib 'summit::neon::' -- --test-threads=1 &&
-      python3 scripts/build_stamp_contract.py build "$head_sha" --target-dir target/staged-deploy &&
-      python3 scripts/build_stamp_contract.py install "$head_sha" target/staged-deploy/release target/release
+      python3 scripts/build_stamp_contract.py build "$head_sha" --target-dir "$stage" $blood_flag &&
+      python3 scripts/build_stamp_contract.py install "$head_sha" "$stage/release" target/release $blood_flag
     ); then
       rm -f "$repo_dir/mini_bunshinkyoku/Cargo.lock"
       reload_running_mini "$bin_path"
@@ -262,6 +292,10 @@ PYIMP
 
   if [ "$build_ok" = "1" ]; then
     mkdir -p "$(dirname "$deployed_file")"
+    if [ "$installed_playout" != "$playout" ] || [ "$playout" = blood ]; then
+      printf "%s\n" "$playout" > "$mode_file.tmp.$$"
+      mv -f "$mode_file.tmp.$$" "$mode_file"
+    fi
     printf "%s\n" "$head_sha" > "$deployed_file"
     write_sync_status "$status_file" "ok" "$head_sha" "$head_sha" "deployed"
   else
@@ -415,18 +449,25 @@ build_release_on_remote() {
     return 1
   fi
 
+  local extra_build=--rust binary_dir=target/release sidecar_dir=target/release blood_flag=--rust
+  if [ "${4:-rust}" = blood ]; then
+    extra_build="--blood --target-dir target/staged-blood"
+    binary_dir=target/staged-blood/myna
+    sidecar_dir=target/staged-blood/release
+    blood_flag=--blood
+  fi
   local tmp_bin="${bin_path}.new"
   mkdir -p "$(dirname "$bin_path")"
   rm -f "$tmp_bin"
 
   if ! ssh -o BatchMode=yes -o ConnectTimeout=5 "$remote" \
-    "set -euo pipefail; export PATH=\"\$HOME/.cargo/bin:\$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin\"; export MACOSX_DEPLOYMENT_TARGET='$dep_target'; cd $remote_repo; git fetch --quiet origin '+refs/heads/$branch:refs/remotes/origin/$branch'; git checkout --quiet --detach '$head_sha'; cd mini_bunshinkyoku; cargo test --quiet --lib 'summit::neon::' -- --test-threads=1; python3 scripts/build_stamp_contract.py build '$head_sha'; rm -f Cargo.lock"; then
+    "set -euo pipefail; export PATH=\"\$HOME/.cargo/bin:\$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin\"; export MACOSX_DEPLOYMENT_TARGET='$dep_target'; cd $remote_repo; git fetch --quiet origin '+refs/heads/$branch:refs/remotes/origin/$branch'; git checkout --quiet --detach '$head_sha'; cd mini_bunshinkyoku; cargo test --quiet --lib 'summit::neon::' -- --test-threads=1; python3 scripts/build_stamp_contract.py build '$head_sha' $extra_build; rm -f Cargo.lock"; then
     echo "[auto_sync] remote build on $remote failed; falling back to local build" >&2
     return 1
   fi
 
   if ! scp -q -o BatchMode=yes -o ConnectTimeout=5 \
-    "$remote:$remote_repo/mini_bunshinkyoku/target/release/mini_bunshinkyoku" "$tmp_bin"; then
+    "$remote:$remote_repo/mini_bunshinkyoku/$binary_dir/mini_bunshinkyoku" "$tmp_bin"; then
     rm -f "$tmp_bin"
     echo "[auto_sync] scp from $remote failed; falling back to local build" >&2
     return 1
@@ -439,7 +480,7 @@ build_release_on_remote() {
     return 1
   fi
 
-  if ! python3 "$(dirname "$bin_path")/../../scripts/build_stamp_contract.py" check "$head_sha" "$tmp_bin"; then
+  if ! python3 "$(dirname "$bin_path")/../../scripts/build_stamp_contract.py" check "$head_sha" "$tmp_bin" $blood_flag; then
     rm -f "$tmp_bin"
     echo "[auto_sync] remote build stamp mismatch; refusing candidate" >&2
     return 1
@@ -450,7 +491,7 @@ build_release_on_remote() {
   for sidecar in yosouya_kouzu mimi_kansa; do
     tmp_sc="$(dirname "$bin_path")/${sidecar}.new"
     if scp -q -o BatchMode=yes -o ConnectTimeout=5 \
-      "$remote:$remote_repo/mini_bunshinkyoku/target/release/$sidecar" "$tmp_sc" 2>/dev/null; then
+      "$remote:$remote_repo/mini_bunshinkyoku/$sidecar_dir/$sidecar" "$tmp_sc" 2>/dev/null; then
       chmod +x "$tmp_sc"
       mv -f "$tmp_sc" "$(dirname "$bin_path")/$sidecar"
     else
@@ -609,6 +650,19 @@ self_test_cargo_report() {
   repo="$dir/repo"
   out="$dir/out"
   mkdir -p "$fake" "$repo/mini_bunshinkyoku"
+  (
+    unset MINI_PLAYOUT
+    test "$(requested_playout "$repo")" = blood
+    test "$(MINI_PLAYOUT=rust requested_playout "$repo")" = rust
+    touch "$repo/myna.rust"
+    test "$(requested_playout "$repo")" = rust
+    test "$(MINI_PLAYOUT=blood requested_playout "$repo")" = blood
+    if MINI_PLAYOUT=nope requested_playout "$repo" 2>/dev/null; then exit 1; fi
+    printf "%s\n" mini_bunshinkyoku/myna/src/learn.blood | playout_source_changed blood
+    printf "%s\n" mini_bunshinkyoku/src/air.rs | playout_source_changed rust
+    if printf "%s\n" mini_bunshinkyoku/myna/link/broadcast.blood.in | playout_source_changed rust; then exit 1; fi
+    if printf "%s\n" mini_bunshinkyoku/myna/README.md | playout_source_changed blood; then exit 1; fi
+  )
   cat > "$fake/cargo" <<'EOF'
 #!/bin/sh
 mode="${FAKE_CARGO_MODE:-fail}"

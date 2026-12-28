@@ -2,6 +2,8 @@
 
 `ローカルLLM → Nice_boat_period → OBS` から **OBS・VOICEVOX・Node.js をすべて撤去**し、純Rust単一バイナリ（外部クレート `0`）＋内蔵物理声道TTS `tokiko`（`src/kuda/`）＋`ffmpeg` / `openssl` 直送だけで番組映像・口パク・Niceboat字幕・1kHzピー音・緊急避難（`NICE_BOAT`）・鍵ゼロ露出RTMPS送出を完結させる最小放送エンジンです。
 
+自動更新は [Blood 送出版と「硝子の九官鳥」](myna/README.md) が標準です。共同制作のコードから次の手を予告し、外れも画面に残します。司会は従来の局が担当します。通常の Cargo ビルドはそのまま使えます。
+
 ## ディレクトリ構成（外部クレート `0`）
 
 - `src/kuda/` — **純Rust内蔵 `tokiko`（KUDA）4分岐ケリー・ロックバウム声道TTS**（0バイト重み・24kHz合成 約90ms・`work/voices.json` ホットリロード対応）。ぬくみは tokiko main [v0.2.1](https://github.com/poidowl/tokiko/commit/e7b7ff4) の Carbon 声道・藤崎モデル（声の高さの平均を `hz` に合わせる）・首/胸の低域共鳴・文間吸気で合成する。設定名は `Carbon`（旧 `clear`）、`Neon`（旧 `kawaii`）に対応。

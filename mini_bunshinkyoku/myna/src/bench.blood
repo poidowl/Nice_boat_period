@@ -1,0 +1,72 @@
+/// A local counterfactual. Only the order comes from the live editor. The
+/// two toy eyes and their target sockets are this experiment's test fixture.
+/// No execution of the author's JavaScript or arbitrary coordinates.
+namespace myna.bench;
+
+@derive(Copy, Eq)
+pub struct Eyes {
+    pub made: bool = false,
+    pub attached: bool = false,
+    pub positioned: u64 = 0u64,
+    pub color: u64 = 0u64,
+    pub scale: u64 = 0u64,
+    pub angle: u64 = 0u64,
+}
+
+pub fn operation(r: myna.learn.Rule, i: u64) -> u64 {
+    if i == 0u64 { r.first } else if i == 1u64 { r.last } else { r.next_op }
+}
+
+// Only demonstrate an operation that was actually in a complete three-step
+// construction. Otherwise show the generic diagram of the observed operations.
+pub fn intervention(r: myna.learn.Rule) -> u64 {
+    if r.first != 1u64 || r.count < 2u64 { return 0u64 }
+    let k = if r.last == 3u64 { r.next_op } else if r.next_op == 3u64 { r.last } else { 0u64 }
+    if k == 2u64 || k == 4u64 || k == 5u64 || k == 10u64 { k } else { 0u64 }
+}
+
+pub fn execute(r: myna.learn.Rule, t: u64, skip: u64) -> Eyes {
+    let e = Eyes {}
+    for i in 0u64..3u64 {
+        if t < i*60u64 { break }
+        let op = operation(r,i)
+        let at = t-i*60u64
+        let v = if at >= 30u64 { 30u64 } else { at }
+        if op == skip { continue }
+        if op == 1u64 { e.made = true }
+        else if e.made {
+            if op == 3u64 { e.attached = true }
+            else if op == 4u64 { e.positioned = v }
+            else if op == 2u64 { e.color = v }
+            else if op == 10u64 { e.scale = v }
+            else if op == 5u64 { e.angle = v }
+        }
+    }
+    e
+}
+
+test "removing position keeps both eyes, shape and attachment" {
+    let r = myna.learn.Rule { first: 1u64, last: 4u64, next_op: 3u64, count: 5u64 }
+    assert intervention(r) == 4u64
+    assert execute(r,59u64,0u64) == execute(r,59u64,4u64)
+    assert !execute(r,119u64,0u64).attached
+    let both = execute(r,179u64,0u64)
+    let ablated = execute(r,179u64,intervention(r))
+    assert both.attached && ablated.attached && both.made && ablated.made
+    assert both.positioned == 30u64 && ablated.positioned == 0u64
+    assert !execute(r,179u64,1u64).attached
+    assert intervention(myna.learn.Rule { first: 7u64, last: 4u64, next_op: 3u64, count: 8u64 }) == 0u64
+}
+
+test "a toy robot never illustrates an operation the trace did not contain" {
+    for k in 1u64..13u64 {
+        let r = myna.learn.Rule { first: 1u64, last: 3u64, next_op: k, count: 2u64 }
+        let skip = intervention(r)
+        let eligible = k == 2u64 || k == 4u64 || k == 5u64 || k == 10u64
+        assert (skip != 0u64) == eligible
+        if skip != 0u64 {
+            assert skip == k
+            assert execute(r,179u64,0u64) != execute(r,179u64,skip)
+        }
+    }
+}
