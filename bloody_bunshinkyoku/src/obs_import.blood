@@ -1,0 +1,340 @@
+/// OBS Studio profile reader (`--from-obs`) and active OBS process interlock.
+/// Keeps the stream key exclusively inside `std.crypto.Secret<Vec<u8>>` (zero-logged, explicitly wiped).
+namespace bloody_bunshinkyoku.obs_import;
+
+@derive(Copy, Eq)
+pub enum ObsError {
+    EmptyKey,
+    InvalidKeyChars,
+    UnsupportedScheme,
+    MissingAppPath,
+    InvalidHost,
+    InvalidPort,
+    ConfigMissing,
+    ServiceJsonMissing,
+    ObsRunning,
+}
+
+pub fn obs_error_str(e: ObsError) -> str {
+    match e {
+        .EmptyKey => "obs_service_empty_key",
+        .InvalidKeyChars => "obs_service_invalid_key_chars",
+        .UnsupportedScheme => "obs_service_unsupported_scheme",
+        .MissingAppPath => "obs_service_missing_app_path",
+        .InvalidHost => "obs_service_invalid_host",
+        .InvalidPort => "obs_service_invalid_port",
+        .ConfigMissing => "obs_profiles_dir_missing",
+        .ServiceJsonMissing => "obs_service_json_missing",
+        .ObsRunning => "obs_running_interlock",
+    }
+}
+
+/// Linear endpoint holding the stream key inside a DSE-proof wiped `Secret<Vec<u8>>`.
+pub linear struct SecureRtmpEndpoint {
+    pub tls: bool,
+    pub host: str,
+    pub port: u16,
+    pub app: str,
+    pub key_len: u64,
+    pub secret_key: std.crypto.Secret<Vec<u8>>,
+}
+
+pub fn destroy_endpoint(move ep: SecureRtmpEndpoint) {
+    let SecureRtmpEndpoint { tls: _, host: _, port: _, app: _, key_len: _, secret_key } = move ep
+    std.crypto.Secret.wipe(move secret_key)
+}
+
+pub fn into_parts(move ep: SecureRtmpEndpoint) -> (bool, str, u16, std.crypto.Secret<Vec<u8>>) {
+    let SecureRtmpEndpoint { tls, host, port, app: _, key_len: _, secret_key } = move ep
+    (tls, host, port, secret_key)
+}
+
+/// Public `tcUrl` safe for `ffmpeg -rtmp_tcurl` (contains zero stream key bytes).
+pub fn public_tcurl(ep: SecureRtmpEndpoint) -> str {
+    let scheme = if ep.tls { "rtmps" } else { "rtmp" }
+    "${scheme}://${ep.host}:${ep.port}/${ep.app}"
+}
+
+/// Redacted JSON diagnostics for `--doctor-obs` (prints `key_len` only, never the key).
+pub fn format_doctor_json(ep: SecureRtmpEndpoint, obs_running: bool) -> str {
+    let scheme = if ep.tls { "rtmps" } else { "rtmp" }
+    let ob = if obs_running { "true" } else { "false" }
+    "{\"ok\":true,\"obs_running\":${ob},\"scheme\":\"${scheme}\",\"host\":\"${ep.host}\",\"port\":${ep.port},\"app\":\"${ep.app}\",\"key_len\":${ep.key_len}}"
+}
+
+fn is_valid_key_ascii(bytes: [u8]) -> bool {
+    if bytes.len() == 0u64 { return false }
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b < 32u8 || b >= 127u8 { return false }
+    }
+    true
+}
+
+fn is_valid_host(s: str) -> bool {
+    let bytes: [u8] = s
+    if bytes.len() == 0u64 { return false }
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        let ok = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 46u8 || b == 45u8
+        if !ok { return false }
+    }
+    true
+}
+
+fn parse_host_port(host_port: str, default_port: u16) -> (str, u16) fails { ObsError } {
+    let parts = host_port.split(":")
+    if parts.len() == 1u64 {
+        if !is_valid_host(host_port) { fail .InvalidHost }
+        if default_port == 0u16 { fail .InvalidPort }
+        return (host_port.clone(), default_port)
+    }
+    if parts.len() == 2u64 {
+        let h = parts[0]
+        let p_str = parts[1]
+        if !is_valid_host(h) { fail .InvalidHost }
+        let p_u64 = std.num.parse_u64(p_str) catch {
+            std.Malformed { .. } => { fail .InvalidPort }
+            std.Overflow { .. } => { fail .InvalidPort }
+        }
+        if p_u64 == 0u64 || p_u64 > 65535u64 { fail .InvalidPort }
+        return (h.clone(), p_u64.to_u16())
+    }
+    fail .InvalidHost
+}
+
+fn ascii_lower(s: str) -> str {
+    let bs: [u8] = s
+    let out: Vec<u8> = Vec.with_capacity(bs.len())
+    for i in 0..bs.len() {
+        let b = bs[i]
+        out.push(if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b })
+    }
+    std.text.from_utf8_slice(out.view_of()) catch {
+        std.Malformed { .. } => s.clone()
+    }
+}
+
+fn str_to_vec_u8(s: str) -> Vec<u8> {
+    let bs: [u8] = s
+    let out: Vec<u8> = Vec.with_capacity(bs.len())
+    for i in 0..bs.len() { out.push(bs[i]) }
+    out
+}
+
+pub fn parse_endpoint(
+    server: str,
+    key: str,
+    service_hint: str,
+    upgrade_yt_tls: bool,
+) -> SecureRtmpEndpoint fails { ObsError } {
+    let clean_key = key.trim()
+    let key_bytes = str_to_vec_u8(clean_key)
+    if key_bytes.len() == 0u64 { fail .EmptyKey }
+    if !is_valid_key_ascii(key_bytes.view_of()) { fail .InvalidKeyChars }
+
+    let srv = server.trim()
+    let resolved = if srv.is_empty() || srv.eq("auto") || srv.eq("AUTO") {
+        let lower = ascii_lower(service_hint)
+        if lower.contains("youtube") {
+            "rtmps://a.rtmp.youtube.com:443/live2"
+        } else {
+            fail .UnsupportedScheme
+        }
+    } else {
+        srv
+    }
+
+    let tls = false
+    let def_port: u16 = 1935u16
+    let rest = ""
+    if resolved.starts_with("rtmps://") {
+        tls = true
+        def_port = 443u16
+        rest = resolved[8..resolved.len()].clone()
+    } else if resolved.starts_with("rtmp://") {
+        tls = false
+        def_port = 1935u16
+        rest = resolved[7..resolved.len()].clone()
+    } else {
+        fail .UnsupportedScheme
+    }
+
+    while rest.ends_with("/") {
+        rest = rest[0..(rest.len() - 1u64)].clone()
+    }
+    let si = rest.find("/") catch { std.NotFound { .. } => { fail .MissingAppPath } }
+    let host_port = rest[0..si].clone()
+    let app = rest[(si + 1u64)..rest.len()].clone()
+    while app.starts_with("/") { app = app[1..app.len()].clone() }
+    while app.ends_with("/") { app = app[0..(app.len() - 1u64)].clone() }
+    if app.is_empty() { fail .MissingAppPath }
+
+    let (host, port) = parse_host_port(host_port, def_port)?
+    if upgrade_yt_tls && !tls {
+        let lh = ascii_lower(host)
+        if lh.ends_with(".rtmp.youtube.com") {
+            tls = true
+            if port == 1935u16 { port = 443u16 }
+        }
+    }
+    let klen = key_bytes.len()
+    let secret = std.crypto.Secret.new(move key_bytes)
+    SecureRtmpEndpoint {
+        tls: tls,
+        host: host,
+        port: port,
+        app: app,
+        key_len: klen,
+        secret_key: secret,
+    }
+}
+
+pub fn parse_full_url(url: str, upgrade_yt_tls: bool) -> SecureRtmpEndpoint fails { ObsError } {
+    let trimmed = url.trim().clone()
+    while trimmed.ends_with("/") { trimmed = trimmed[0..(trimmed.len() - 1u64)].clone() }
+    let bytes: [u8] = trimmed
+    let last_slash: i64 = -1i64
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        if bytes[i] == 47u8 { last_slash = i.to_i64() }
+        i += 1u64
+    }
+    if last_slash < 8i64 { fail .MissingAppPath }
+    let si = last_slash.to_u64()
+    let srv = trimmed[0..si].clone()
+    let key = trimmed[(si + 1u64)..trimmed.len()].clone()
+    parse_endpoint(srv, key, "", upgrade_yt_tls)?
+}
+
+fn extract_json_str(json: str, field: str) -> str {
+    let needle = "\"${field}\""
+    let found = json.find(needle) catch { std.NotFound { .. } => { return "" } }
+    let pos = found + needle.len()
+    let bytes: [u8] = json
+    while pos < bytes.len() && (bytes[pos] == 32u8 || bytes[pos] == 9u8 || bytes[pos] == 10u8 || bytes[pos] == 13u8) {
+        pos += 1u64
+    }
+    if pos >= bytes.len() || bytes[pos] != 58u8 { return "" } // ':'
+    pos += 1u64
+    while pos < bytes.len() && (bytes[pos] == 32u8 || bytes[pos] == 9u8 || bytes[pos] == 10u8 || bytes[pos] == 13u8) {
+        pos += 1u64
+    }
+    if pos >= bytes.len() || bytes[pos] != 34u8 { return "" } // '"'
+    pos += 1u64
+    let out: Vec<u8> = Vec.new()
+    while pos < bytes.len() {
+        let b = bytes[pos]
+        if b == 92u8 && pos + 1u64 < bytes.len() {
+            pos += 1u64
+            let esc = bytes[pos]
+            if esc == 110u8 { out.push(10u8) }
+            else if esc == 114u8 { out.push(13u8) }
+            else if esc == 116u8 { out.push(9u8) }
+            else { out.push(esc) }
+            pos += 1u64
+            continue
+        }
+        if b == 34u8 { break }
+        out.push(b)
+        pos += 1u64
+    }
+    std.sys.decode_utf8_lossy(out)
+}
+
+fn parse_global_ini_profile(ini: str) -> (str, str) {
+    let lines = ini.split("\n")
+    let in_basic = false
+    let profile_dir = ""
+    let profile_name = ""
+    for i in 0..lines.len() {
+        let s = lines[i].trim()
+        if s.starts_with("[") && s.ends_with("]") {
+            in_basic = s.eq("[Basic]")
+            continue
+        }
+        if !in_basic { continue }
+        if s.starts_with("ProfileDir=") {
+            profile_dir = s[11..s.len()].trim().clone()
+        } else if s.starts_with("Profile=") {
+            profile_name = s[8..s.len()].trim().clone()
+        }
+    }
+    (profile_dir, profile_name)
+}
+
+/// Read OBS `global.ini` -> `basic/profiles/<dir>/service.json` via `std.sys.Fs` (works under `MemFs`!).
+pub fn load_from_obs_dir(obs_dir: str, upgrade_yt_tls: bool) -> SecureRtmpEndpoint needs { std.sys.Fs } fails { ObsError } {
+    let profiles_root = "${obs_dir}/basic/profiles"
+    let root_ok = std.sys.Fs.exists(profiles_root) catch {
+        std.sys.IoError { .. } => false
+    }
+    if !root_ok { fail .ConfigMissing }
+
+    let candidates: Vec<str> = Vec.new()
+    let ini_path = "${obs_dir}/global.ini"
+    let ini_ex = std.sys.Fs.exists(ini_path) catch { std.sys.IoError { .. } => false }
+    if ini_ex {
+        let ini_opt: Option<str> = try {
+            Option.Some(std.sys.Fs.read_text(ini_path)?)
+        } catch {
+            std.sys.IoError { .. } => Option.None
+            std.Malformed { .. } => Option.None
+        }
+        if ini_opt is .Some(ini_text) {
+            let (pdir, pname) = parse_global_ini_profile(ini_text)
+            if !pdir.is_empty() {
+                candidates.push("${profiles_root}/${pdir}/service.json")
+            }
+            if !pname.is_empty() {
+                candidates.push("${profiles_root}/${pname}/service.json")
+            }
+        }
+    }
+    let entries = std.sys.Fs.list(profiles_root) catch {
+        std.sys.IoError { .. } => Vec.new()
+    }
+    for i in 0..entries.len() {
+        candidates.push("${profiles_root}/${entries[i].name}/service.json")
+    }
+
+    for i in 0..candidates.len() {
+        let p = candidates[i]
+        let ex = std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => false }
+        if !ex { continue }
+        let json = std.sys.Fs.read_text(p) catch {
+            std.sys.IoError { .. } => { continue }
+            std.Malformed { .. } => { continue }
+        }
+        let srv = extract_json_str(json, "server")
+        let key = extract_json_str(json, "key")
+        let svc = extract_json_str(json, "service")
+        if !key.is_empty() {
+            return parse_endpoint(srv, key, svc, upgrade_yt_tls)?
+        }
+    }
+    fail .ServiceJsonMissing
+}
+
+/// Abort live broadcast startup if an OBS process is running (`pgrep -ix obs`).
+pub fn is_obs_process_running() -> bool needs { std.sys.Process } {
+    let args: Vec<str> = Vec.new()
+    args.push("-ix")
+    args.push("obs")
+    let cmd = std.sys.Command {
+        program: "pgrep",
+        args: args,
+        cwd: "",
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        timeout_ns: 2000000000u64,
+    }
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => { return false }
+        std.sys.Nonzero { .. } => { return false }
+    }
+    match out.status {
+        .Code { code } => code == 0u8,
+        .Signal { number: _ } | .Unknown => false,
+    }
+}

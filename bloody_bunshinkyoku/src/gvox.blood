@@ -1,0 +1,772 @@
+/// Pure-Blood GVOX v1 Single-QR Voice Genome Decoder, Privacy Auditor & Eigen+Lie Breeder.
+/// Byte-exact parity with `concepts/genesis/quickstart/bloody_bunshinkyoku.gvox.mjs` (<= 2,953 B binary,
+/// vowel-free ASCII spell `gvox1:...`, zero raw audio, zero neural weights).
+namespace bloody_bunshinkyoku.gvox;
+
+
+pub const N_ENV: u64 = 129u64
+
+pub struct TargetEntry {
+    pub key: str,
+    pub u_centre: f64,
+    pub q3: Vec<i8>,
+    pub dq0: Vec<i8>,
+    pub dq6: Vec<i8>,
+    pub ap_q: Vec<u8>,
+    pub lvl_q: Vec<u8>,
+}
+
+pub struct EffectEntry {
+    pub key: str,
+    pub mass: u64,
+    pub q: Vec<i8>,
+    pub ap_q: Vec<i8>,
+    pub lvl_q: i8,
+}
+
+pub struct StopEntry {
+    pub key: str,
+    pub mass: u64,
+    pub to_frames: u64,
+    pub q_flat: Vec<i8>,
+    pub ap_flat: Vec<u8>,
+    pub lvl_flat: Vec<u8>,
+}
+
+pub struct EdgeEntry {
+    pub key: str,
+    pub mass: u64,
+    pub shape_q: Vec<i8>,
+}
+
+pub struct MemoryEntry {
+    pub key: str,
+    pub k_q: Vec<u8>,
+}
+
+pub struct UEffectEntry {
+    pub key: str,
+    pub offset_q: i8,
+}
+
+pub struct ModeEntry {
+    pub key: str,
+    pub st_q: Vec<i8>,
+    pub db_q: Vec<i8>,
+}
+
+pub struct InflectionEntry {
+    pub key: str,
+    pub st_q: Vec<i8>,
+}
+
+pub struct GvoxGenome {
+    pub byte_length: u64,
+    pub name: str,
+    pub synth_sec: u64,
+    pub q_step: u64,
+    pub rank: u64,
+    pub eff_rank: u64,
+    pub mean_dct_k: u64,
+    pub basis_dct_k: u64,
+    pub eff_scale: f64,
+    pub ap_step: f64,
+    pub stop_knots: Vec<u8>,
+    pub u_base: f64,
+    pub u_short: u64,
+    pub u_long: u64,
+    pub p_base_st: f64,
+    pub p_base_db: f64,
+    pub vessel31: Vec<f64>,
+    pub mean_rec: Vec<f64>,
+    pub basis_rec: Vec<Vec<f64>>,
+    pub scales: Vec<f64>,
+    pub targets: Vec<TargetEntry>,
+    pub effects: Vec<EffectEntry>,
+    pub stops: Vec<StopEntry>,
+    pub edges: Vec<EdgeEntry>,
+    pub memory: Vec<MemoryEntry>,
+    pub u_effects: Vec<UEffectEntry>,
+    pub modes: Vec<ModeEntry>,
+    pub inflections: Vec<InflectionEntry>,
+    pub variant_keys: Vec<str>,
+    pub variant_enabled: Vec<bool>,
+}
+
+@derive(Copy, Eq)
+pub struct GvoxAudit {
+    pub ok: bool,
+    pub byte_length: u64,
+    pub fits_single_qr: bool,
+    pub target_count: u64,
+    pub rank: u64,
+}
+
+pub fn audit_genome(g: GvoxGenome) -> GvoxAudit ensures { a => !a.ok || a.byte_length <= bloody_bunshinkyoku.math_dsp.GVOX_QR_MAX_BYTES } {
+    let fits = g.byte_length <= bloody_bunshinkyoku.math_dsp.GVOX_QR_MAX_BYTES
+    let ok = fits && g.rank >= 8u64 && g.rank <= 16u64 && g.targets.len() >= 5u64
+    GvoxAudit {
+        ok: ok,
+        byte_length: g.byte_length,
+        fits_single_qr: fits,
+        target_count: g.targets.len(),
+        rank: g.rank,
+    }
+}
+
+struct Reader {
+    pub data: Vec<u8>,
+    pub pos: u64,
+}
+
+fn rd_u8(mut r: Reader) -> u8 fails { bloody_bunshinkyoku.math_dsp.DecodeError } {
+    if r.pos >= r.data.len() { fail .BadFormat }
+    let v = r.data[r.pos]
+    r.pos += 1u64
+    v
+}
+
+fn rd_i8(mut r: Reader) -> i8 fails { bloody_bunshinkyoku.math_dsp.DecodeError } {
+    rd_u8(mut r)?.to_i8()
+}
+
+fn rd_u16(mut r: Reader) -> u16 fails { bloody_bunshinkyoku.math_dsp.DecodeError } {
+    if r.pos + 2u64 > r.data.len() { fail .BadFormat }
+    let v = bloody_bunshinkyoku.math_dsp.read_u16_le(r.data.view_of(), r.pos)
+    r.pos += 2u64
+    v
+}
+
+fn rd_i16(mut r: Reader) -> i16 fails { bloody_bunshinkyoku.math_dsp.DecodeError } {
+    rd_u16(mut r)?.to_i16()
+}
+
+fn rd_str(mut r: Reader) -> str fails { bloody_bunshinkyoku.math_dsp.DecodeError } {
+    let n = rd_u8(mut r)?.to_u64()
+    if r.pos + n > r.data.len() { fail .BadFormat }
+    let sl = r.data[r.pos..(r.pos + n)]
+    r.pos += n
+    std.text.from_utf8_slice(sl) catch { std.Malformed { .. } => { fail .BadFormat } }
+}
+
+fn expand_key(k: str) -> str {
+    let s = k.clone()
+    if s.starts_with("L:") {
+        let rest = s[2..s.len()].clone()
+        let pfx = "left|"
+        pfx.push(rest)
+        s = pfx
+    } else if s.starts_with("R:") {
+        let rest = s[2..s.len()].clone()
+        let pfx = "right|"
+        pfx.push(rest)
+        s = pfx
+    } else if s.starts_with("A:") {
+        let rest = s[2..s.len()].clone()
+        let pfx = "after|"
+        pfx.push(rest)
+        s = pfx
+    } else if s.starts_with("B:") {
+        let rest = s[2..s.len()].clone()
+        let pfx = "before|"
+        pfx.push(rest)
+        s = pfx
+    } else if s.starts_with("Z:") {
+        let rest = s[2..s.len()].clone()
+        let pfx = "zone|"
+        pfx.push(rest)
+        s = pfx
+    }
+    s = s.replace("|V|", "|vow|")
+    s = s.replace("|T|", "|stop|")
+    s = s.replace("|F|", "|fric|")
+    s = s.replace("|N|", "|nasal|")
+    s = s.replace("|G|", "|glide|")
+    s = s.replace("|S|", "|silent|")
+    if s.ends_with("|V") { let b = s[0..(s.len() - 2u64)].clone(); b.push("|vow"); s = b }
+    else if s.ends_with("|T") { let b = s[0..(s.len() - 2u64)].clone(); b.push("|stop"); s = b }
+    else if s.ends_with("|F") { let b = s[0..(s.len() - 2u64)].clone(); b.push("|fric"); s = b }
+    else if s.ends_with("|N") { let b = s[0..(s.len() - 2u64)].clone(); b.push("|nasal"); s = b }
+    else if s.ends_with("|G") { let b = s[0..(s.len() - 2u64)].clone(); b.push("|glide"); s = b }
+    else if s.ends_with("|S") { let b = s[0..(s.len() - 2u64)].clone(); b.push("|silent"); s = b }
+    s
+}
+
+@overflow(wrap)
+fn u8_add(a: u8, b: u8) -> u8 {
+    a + b
+}
+
+fn rd_keys_ex(mut r: Reader, expand: bool) -> Vec<str> fails { bloody_bunshinkyoku.math_dsp.DecodeError } {
+    let count = rd_u8(mut r)?.to_u64()
+    let byte_len = rd_u16(mut r)?.to_u64()
+    if byte_len == 0u64 {
+        return Vec.new()
+    }
+    if r.pos + byte_len > r.data.len() { fail .BadFormat }
+    let s = std.text.from_utf8_slice(r.data[r.pos..(r.pos + byte_len)]) catch {
+        std.Malformed { .. } => { fail .BadFormat }
+    }
+    r.pos += byte_len
+    let parts = s.split("\n")
+    if parts.len() != count {
+        fail .BadFormat
+    }
+    if expand {
+        for part in mut parts {
+            part = expand_key(part)
+        }
+    }
+    parts
+}
+
+fn rd_keys(mut r: Reader) -> Vec<str> fails { bloody_bunshinkyoku.math_dsp.DecodeError } {
+    rd_keys_ex(mut r, false)?
+}
+
+fn rd_nibbles(mut r: Reader, count: u64) -> Vec<u8> fails { bloody_bunshinkyoku.math_dsp.DecodeError } {
+    let n_bytes = (count + 1u64) / 2u64
+    let out: Vec<u8> = Vec.with_capacity(count)
+    for _i in 0..n_bytes {
+        let b = rd_u8(mut r)?
+        out.push((b >> 4u8) & 15u8)
+        if out.len() < count {
+            out.push(b & 15u8)
+        }
+    }
+    out
+}
+
+fn idct129(coeffs: [f64]) -> Vec<f64> {
+    let out: Vec<f64> = Vec.filled(N_ENV, 0.0)
+    let k_len = coeffs.len()
+    let inv_n = 1.0 / N_ENV.to_f64()
+    let sc0 = std.f64.sqrt(inv_n)
+    let sc1 = std.f64.sqrt(2.0 * inv_n)
+    for k in 0..k_len {
+        let c = coeffs[k]
+        if c == 0.0 {
+            continue
+        }
+        let sc = if k == 0u64 { sc0 } else { sc1 }
+        let kf = k.to_f64()
+        for n in 0..N_ENV {
+            let ang = std.f64.PI * (n.to_f64() + 0.5) * kf * inv_n
+            out[n] = out[n] + c * sc * std.f64.cos(ang)
+        }
+    }
+    out
+}
+
+fn log_mass_decode(q: u8) -> u64 {
+    let m = std.f64.pow(2.0, q.to_f64() / 16.0) - 1.0
+    let r = m.round().to_i64()
+    if r < 1i64 { 1u64 } else { r.to_u64() }
+}
+
+/// Decode a `gvox1:` spell text directly into a full reconstructed `GvoxGenome`.
+pub fn decode_spell(spell: str) -> GvoxGenome fails { bloody_bunshinkyoku.math_dsp.DecodeError } {
+    let packed = bloody_bunshinkyoku.math_dsp.decode_gvox_spell(spell)?
+    decode_bytes(packed.view_of())?
+}
+
+/// Decode framed `GVOX` binary bytes into a full reconstructed `GvoxGenome`.
+pub fn decode_bytes(packed: [u8]) -> GvoxGenome fails { bloody_bunshinkyoku.math_dsp.DecodeError } {
+    let raw = bloody_bunshinkyoku.math_dsp.inflate_gvox_payload(packed)?
+    let r = Reader { data: raw, pos: 0u64 }
+    let ver = rd_u8(mut r)?
+    if ver != 1u8 { fail .BadFormat }
+    let q_step = rd_u8(mut r)?.to_u64()
+    let rank = rd_u8(mut r)?.to_u64()
+    let eff_rank = rd_u8(mut r)?.to_u64()
+    let mean_dct_k = rd_u8(mut r)?.to_u64()
+    let basis_dct_k = rd_u8(mut r)?.to_u64()
+    let eff_scale = rd_u8(mut r)?.to_f64() / 10.0
+    let ap_step = rd_u8(mut r)?.to_f64() / 100.0
+    let n_stop_k = rd_u8(mut r)?.to_u64()
+    let stop_knots: Vec<u8> = Vec.with_capacity(n_stop_k)
+    for _i in 0..n_stop_k {
+        stop_knots.push(rd_u8(mut r)?)
+    }
+
+    let name = rd_str(mut r)?
+    let synth_sec = rd_u16(mut r)?.to_u64()
+    let u_base = rd_u8(mut r)?.to_f64()
+    let u_short = rd_u8(mut r)?.to_u64()
+    let u_long = rd_u8(mut r)?.to_u64()
+    let p_base_st = rd_i16(mut r)?.to_f64() / 100.0
+    let p_base_db = rd_i16(mut r)?.to_f64() / 100.0
+
+    let vessel31: Vec<f64> = Vec.with_capacity(31u64)
+    for _i in 0..31u64 {
+        vessel31.push(rd_i16(mut r)?.to_f64() / 1000.0)
+    }
+
+    let mean_c: Vec<f64> = Vec.with_capacity(mean_dct_k)
+    for _i in 0..mean_dct_k {
+        mean_c.push(rd_i8(mut r)?.to_f64() * 4.0)
+    }
+    let mean_rec = idct129(mean_c.view_of())
+
+    let basis_rec: Vec<Vec<f64>> = Vec.with_capacity(rank)
+    for _rr in 0..rank {
+        let bc: Vec<f64> = Vec.with_capacity(basis_dct_k)
+        for _k in 0..basis_dct_k {
+            bc.push(rd_i8(mut r)?.to_f64() / 120.0)
+        }
+        basis_rec.push(idct129(bc.view_of()))
+    }
+    let scales: Vec<f64> = Vec.with_capacity(rank)
+    for _rr in 0..rank {
+        scales.push(rd_u16(mut r)?.to_f64() / 1000.0)
+    }
+
+    // Targets
+    let t_keys = rd_keys(mut r)?
+    let n_t = t_keys.len()
+    let t_u: Vec<f64> = Vec.with_capacity(n_t)
+    for _i in 0..n_t { t_u.push(rd_u8(mut r)?.to_f64() / 2.0) }
+    let t_q3: Vec<Vec<i8>> = Vec.with_capacity(n_t)
+    let t_dq0: Vec<Vec<i8>> = Vec.with_capacity(n_t)
+    let t_dq6: Vec<Vec<i8>> = Vec.with_capacity(n_t)
+    let t_ap: Vec<Vec<u8>> = Vec.with_capacity(n_t)
+    let t_lvl: Vec<Vec<u8>> = Vec.with_capacity(n_t)
+    for _i in 0..n_t {
+        t_q3.push(Vec.filled(rank, 0i8))
+        t_dq0.push(Vec.filled(rank, 0i8))
+        t_dq6.push(Vec.filled(rank, 0i8))
+        t_ap.push(Vec.filled(15u64, 0u8))
+        t_lvl.push(Vec.filled(3u64, 0u8))
+    }
+    for rr in 0..rank {
+        for i in 0..n_t { t_q3[i][rr] = rd_i8(mut r)? }
+    }
+    for rr in 0..rank {
+        for i in 0..n_t { t_dq0[i][rr] = rd_i8(mut r)? }
+    }
+    for rr in 0..rank {
+        for i in 0..n_t { t_dq6[i][rr] = rd_i8(mut r)? }
+    }
+    let t_d0: Vec<u8> = Vec.with_capacity(n_t)
+    let t_c1: Vec<u8> = Vec.with_capacity(n_t)
+    let t_d2: Vec<u8> = Vec.with_capacity(n_t)
+    for _i in 0..n_t { t_d0.push(rd_u8(mut r)?) }
+    for _i in 0..n_t { t_c1.push(rd_u8(mut r)?) }
+    for _i in 0..n_t { t_d2.push(rd_u8(mut r)?) }
+    for i in 0..n_t {
+        t_lvl[i][0] = u8_add(t_c1[i], t_d0[i])
+        t_lvl[i][1] = t_c1[i]
+        t_lvl[i][2] = u8_add(t_c1[i], t_d2[i])
+    }
+    let t_ap_flat = rd_nibbles(mut r, n_t * 15u64)?
+    let api: u64 = 0u64
+    for s in 0..3u64 {
+        for b in 0..5u64 {
+            for i in 0..n_t {
+                t_ap[i][s * 5u64 + b] = t_ap_flat[api]
+                api += 1u64
+            }
+        }
+    }
+    let targets: Vec<TargetEntry> = Vec.with_capacity(n_t)
+    for i in 0..n_t {
+        targets.push(TargetEntry {
+            key: t_keys[i].clone(),
+            u_centre: t_u[i],
+            q3: t_q3[i].clone(),
+            dq0: t_dq0[i].clone(),
+            dq6: t_dq6[i].clone(),
+            ap_q: t_ap[i].clone(),
+            lvl_q: t_lvl[i].clone(),
+        })
+    }
+
+    // Effects
+    let e_keys = rd_keys_ex(mut r, true)?
+    let n_e = e_keys.len()
+    let e_mass: Vec<u64> = Vec.with_capacity(n_e)
+    for _i in 0..n_e { e_mass.push(log_mass_decode(rd_u8(mut r)?)) }
+    let e_q: Vec<Vec<i8>> = Vec.with_capacity(n_e)
+    let e_ap: Vec<Vec<i8>> = Vec.with_capacity(n_e)
+    for _i in 0..n_e {
+        e_q.push(Vec.filled(eff_rank, 0i8))
+        e_ap.push(Vec.filled(5u64, 0i8))
+    }
+    for rr in 0..eff_rank {
+        for i in 0..n_e { e_q[i][rr] = rd_i8(mut r)? }
+    }
+    for b in 0..5u64 {
+        for i in 0..n_e { e_ap[i][b] = rd_i8(mut r)? }
+    }
+    let e_lvl: Vec<i8> = Vec.with_capacity(n_e)
+    for _i in 0..n_e { e_lvl.push(rd_i8(mut r)?) }
+    let effects: Vec<EffectEntry> = Vec.with_capacity(n_e)
+    for i in 0..n_e {
+        effects.push(EffectEntry {
+            key: e_keys[i].clone(),
+            mass: e_mass[i],
+            q: e_q[i].clone(),
+            ap_q: e_ap[i].clone(),
+            lvl_q: e_lvl[i],
+        })
+    }
+
+    // Stops
+    let s_keys = rd_keys(mut r)?
+    let n_s = s_keys.len()
+    let s_mass: Vec<u64> = Vec.with_capacity(n_s)
+    let s_to: Vec<u64> = Vec.with_capacity(n_s)
+    for _i in 0..n_s { s_mass.push(log_mass_decode(rd_u8(mut r)?)) }
+    for _i in 0..n_s { s_to.push(rd_u8(mut r)?.to_u64()) }
+    let s_q: Vec<Vec<i8>> = Vec.with_capacity(n_s)
+    let s_lvl: Vec<Vec<u8>> = Vec.with_capacity(n_s)
+    let s_ap: Vec<Vec<u8>> = Vec.with_capacity(n_s)
+    for _i in 0..n_s {
+        s_q.push(Vec.filled(n_stop_k * rank, 0i8))
+        s_lvl.push(Vec.filled(n_stop_k, 0u8))
+        s_ap.push(Vec.filled(n_stop_k * 5u64, 0u8))
+    }
+    for kn in 0..n_stop_k {
+        for rr in 0..rank {
+            for i in 0..n_s { s_q[i][kn * rank + rr] = rd_i8(mut r)? }
+        }
+        for i in 0..n_s { s_lvl[i][kn] = rd_u8(mut r)? }
+    }
+    let s_ap_flat = rd_nibbles(mut r, n_s * n_stop_k * 5u64)?
+    let sapi: u64 = 0u64
+    for kn in 0..n_stop_k {
+        for b in 0..5u64 {
+            for i in 0..n_s {
+                s_ap[i][kn * 5u64 + b] = s_ap_flat[sapi]
+                sapi += 1u64
+            }
+        }
+    }
+    let stops: Vec<StopEntry> = Vec.with_capacity(n_s)
+    for i in 0..n_s {
+        stops.push(StopEntry {
+            key: s_keys[i].clone(),
+            mass: s_mass[i],
+            to_frames: s_to[i],
+            q_flat: s_q[i].clone(),
+            ap_flat: s_ap[i].clone(),
+            lvl_flat: s_lvl[i].clone(),
+        })
+    }
+
+    // Edges
+    let ed_keys = rd_keys_ex(mut r, true)?
+    let n_ed = ed_keys.len()
+    let ed_mass: Vec<u64> = Vec.with_capacity(n_ed)
+    for _i in 0..n_ed { ed_mass.push(log_mass_decode(rd_u8(mut r)?)) }
+    let ed_shapes: Vec<Vec<i8>> = Vec.with_capacity(n_ed)
+    let ed_raw: Vec<Vec<u8>> = Vec.with_capacity(n_ed)
+    for _i in 0..n_ed {
+        ed_shapes.push(Vec.filled(7u64, 0i8))
+        ed_raw.push(Vec.filled(7u64, 0u8))
+    }
+    for j in 0..7u64 {
+        for i in 0..n_ed {
+            let d = rd_u8(mut r)?
+            let acc = if j == 0u64 { d } else { u8_add(ed_raw[i][j - 1u64], d) }
+            ed_raw[i][j] = acc
+            ed_shapes[i][j] = acc.to_i8()
+        }
+    }
+    let edges: Vec<EdgeEntry> = Vec.with_capacity(n_ed)
+    for i in 0..n_ed {
+        edges.push(EdgeEntry { key: ed_keys[i].clone(), mass: ed_mass[i], shape_q: ed_shapes[i].clone() })
+    }
+
+    // Memory
+    let m_keys = rd_keys(mut r)?
+    let n_m = m_keys.len()
+    let m_k: Vec<Vec<u8>> = Vec.with_capacity(n_m)
+    for _i in 0..n_m { m_k.push(Vec.filled(7u64, 0u8)) }
+    for j in 0..7u64 {
+        for i in 0..n_m {
+            let d = rd_u8(mut r)?
+            m_k[i][j] = if j == 0u64 { d } else { u8_add(m_k[i][j - 1u64], d) }
+        }
+    }
+    let memory: Vec<MemoryEntry> = Vec.with_capacity(n_m)
+    for i in 0..n_m {
+        memory.push(MemoryEntry { key: m_keys[i].clone(), k_q: m_k[i].clone() })
+    }
+
+    // U effects
+    let ue_keys = rd_keys_ex(mut r, true)?
+    let u_effects: Vec<UEffectEntry> = Vec.with_capacity(ue_keys.len())
+    for i in 0..ue_keys.len() {
+        u_effects.push(UEffectEntry { key: ue_keys[i].clone(), offset_q: rd_i8(mut r)? })
+    }
+
+    // P modes
+    let mo_keys = rd_keys(mut r)?
+    let modes: Vec<ModeEntry> = Vec.with_capacity(mo_keys.len())
+    for i in 0..mo_keys.len() {
+        let st_q: Vec<i8> = Vec.with_capacity(13u64)
+        let db_q: Vec<i8> = Vec.with_capacity(13u64)
+        let st_acc: u8 = 0u8
+        let db_acc: u8 = 0u8
+        for j in 0..13u64 {
+            let d = rd_u8(mut r)?
+            st_acc = if j == 0u64 { d } else { u8_add(st_acc, d) }
+            st_q.push(st_acc.to_i8())
+        }
+        for j in 0..13u64 {
+            let d = rd_u8(mut r)?
+            db_acc = if j == 0u64 { d } else { u8_add(db_acc, d) }
+            db_q.push(db_acc.to_i8())
+        }
+        modes.push(ModeEntry { key: mo_keys[i].clone(), st_q: st_q, db_q: db_q })
+    }
+
+    // P inflections
+    let inf_keys = rd_keys(mut r)?
+    let inflections: Vec<InflectionEntry> = Vec.with_capacity(inf_keys.len())
+    for i in 0..inf_keys.len() {
+        let st_q: Vec<i8> = Vec.with_capacity(7u64)
+        for _j in 0..7u64 { st_q.push(rd_i8(mut r)?) }
+        inflections.push(InflectionEntry { key: inf_keys[i].clone(), st_q: st_q })
+    }
+
+    // Variants bitmask
+    let v_keys = rd_keys(mut r)?
+    let v_bytes = (v_keys.len() + 7u64) / 8u64
+    let v_masks: Vec<u8> = Vec.with_capacity(v_bytes)
+    for _i in 0..v_bytes { v_masks.push(rd_u8(mut r)?) }
+    let v_en: Vec<bool> = Vec.with_capacity(v_keys.len())
+    for i in 0..v_keys.len() {
+        let byte = v_masks[i >> 3u64]
+        v_en.push(((byte >> (i & 7u64).to_u8()) & 1u8) == 1u8)
+    }
+
+    GvoxGenome {
+        byte_length: packed.len(),
+        name: name,
+        synth_sec: synth_sec,
+        q_step: q_step,
+        rank: rank,
+        eff_rank: eff_rank,
+        mean_dct_k: mean_dct_k,
+        basis_dct_k: basis_dct_k,
+        eff_scale: eff_scale,
+        ap_step: ap_step,
+        stop_knots: stop_knots,
+        u_base: u_base,
+        u_short: u_short,
+        u_long: u_long,
+        p_base_st: p_base_st,
+        p_base_db: p_base_db,
+        vessel31: vessel31,
+        mean_rec: mean_rec,
+        basis_rec: basis_rec,
+        scales: scales,
+        targets: targets,
+        effects: effects,
+        stops: stops,
+        edges: edges,
+        memory: memory,
+        u_effects: u_effects,
+        modes: modes,
+        inflections: inflections,
+        variant_keys: v_keys,
+        variant_enabled: v_en,
+    }
+}
+
+pub fn find_target(g: GvoxGenome, key: str) -> i64 {
+    for i in 0..g.targets.len() {
+        if g.targets[i].key.eq(key) {
+            return i.to_i64()
+        }
+    }
+    -1i64
+}
+
+pub fn find_stop(g: GvoxGenome, key: str) -> i64 {
+    for i in 0..g.stops.len() {
+        if g.stops[i].key.eq(key) {
+            return i.to_i64()
+        }
+    }
+    -1i64
+}
+
+pub fn find_effect(g: GvoxGenome, key: str) -> i64 {
+    for i in 0..g.effects.len() {
+        if g.effects[i].key.eq(key) {
+            return i.to_i64()
+        }
+    }
+    -1i64
+}
+
+pub fn find_edge(g: GvoxGenome, key: str) -> i64 {
+    for i in 0..g.edges.len() {
+        if g.edges[i].key.eq(key) {
+            return i.to_i64()
+        }
+    }
+    -1i64
+}
+
+pub fn find_memory(g: GvoxGenome, key: str) -> i64 {
+    for i in 0..g.memory.len() {
+        if g.memory[i].key.eq(key) {
+            return i.to_i64()
+        }
+    }
+    -1i64
+}
+
+pub fn find_mode(g: GvoxGenome, key: str) -> i64 {
+    for i in 0..g.modes.len() {
+        if g.modes[i].key.eq(key) {
+            return i.to_i64()
+        }
+    }
+    -1i64
+}
+
+pub fn find_inflection(g: GvoxGenome, key: str) -> i64 {
+    for i in 0..g.inflections.len() {
+        if g.inflections[i].key.eq(key) {
+            return i.to_i64()
+        }
+    }
+    -1i64
+}
+
+pub fn find_u_effect(g: GvoxGenome, key: str) -> i64 {
+    for i in 0..g.u_effects.len() {
+        if g.u_effects[i].key.eq(key) {
+            return i.to_i64()
+        }
+    }
+    -1i64
+}
+
+pub fn reconstruct_env(g: GvoxGenome, q_unq: [f64]) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(N_ENV)
+    for d in 0..N_ENV {
+        let s = g.mean_rec[d]
+        for r in 0..g.rank {
+            s += q_unq[r] * g.scales[r] * g.basis_rec[r][d]
+        }
+        out.push(s)
+    }
+    out
+}
+
+pub fn reconstruct_delta(g: GvoxGenome, q: [i8]) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(N_ENV)
+    for d in 0..N_ENV {
+        let s: f64 = 0.0
+        for r in 0..g.eff_rank {
+            s += q[r].to_f64() * g.eff_scale * g.basis_rec[r][d]
+        }
+        out.push(s)
+    }
+    out
+}
+
+/// Reconstruct 7 spectral slices (`env129`, `ap5`, `level_db`) for one phone target.
+pub struct PhoneSlices {
+    pub envs: Vec<Vec<f64>>,
+    pub aps: Vec<Vec<f64>>,
+    pub lvls: Vec<f64>,
+}
+
+pub fn reconstruct_target_slices(g: GvoxGenome, t: TargetEntry) -> PhoneSlices {
+    let qs = g.q_step.to_f64()
+    let q3_u: Vec<f64> = Vec.with_capacity(g.rank)
+    let q0_u: Vec<f64> = Vec.with_capacity(g.rank)
+    let q6_u: Vec<f64> = Vec.with_capacity(g.rank)
+    for r in 0..g.rank {
+        let v3 = bloody_bunshinkyoku.math_dsp.clamp_f64(t.q3[r].to_f64() * qs, -127.0, 127.0)
+        q3_u.push(v3)
+        q0_u.push(bloody_bunshinkyoku.math_dsp.clamp_f64(v3 + t.dq0[r].to_f64() * qs, -127.0, 127.0))
+        q6_u.push(bloody_bunshinkyoku.math_dsp.clamp_f64(v3 + t.dq6[r].to_f64() * qs, -127.0, 127.0))
+    }
+    let e0 = reconstruct_env(g, q0_u.view_of())
+    let e3 = reconstruct_env(g, q3_u.view_of())
+    let e6 = reconstruct_env(g, q6_u.view_of())
+
+    let envs: Vec<Vec<f64>> = Vec.with_capacity(7u64)
+    let aps: Vec<Vec<f64>> = Vec.with_capacity(7u64)
+    let lvls: Vec<f64> = Vec.with_capacity(7u64)
+    let k_lvls: Vec<f64> = Vec.with_capacity(3u64)
+    for s in 0..3u64 {
+        k_lvls.push(t.lvl_q[s].to_f64() / 2.0 - 100.0)
+    }
+    for i in 0..7u64 {
+        let is_first = i <= 3u64
+        let frac = if is_first { i.to_f64() / 3.0 } else { (i - 3u64).to_f64() / 3.0 }
+        let s0 = if is_first { 0u64 } else { 1u64 }
+        let s1 = s0 + 1u64
+        let row: Vec<f64> = Vec.with_capacity(N_ENV)
+        for d in 0..N_ENV {
+            let a = if is_first { e0[d] } else { e3[d] }
+            let b = if is_first { e3[d] } else { e6[d] }
+            row.push(a + frac * (b - a))
+        }
+        envs.push(move row)
+        let ap: Vec<f64> = Vec.with_capacity(5u64)
+        for b in 0..5u64 {
+            let av = bloody_bunshinkyoku.math_dsp.clamp_f64(t.ap_q[s0 * 5u64 + b].to_f64() * g.ap_step, 0.0, 1.0)
+            let bv = bloody_bunshinkyoku.math_dsp.clamp_f64(t.ap_q[s1 * 5u64 + b].to_f64() * g.ap_step, 0.0, 1.0)
+            ap.push(av + frac * (bv - av))
+        }
+        aps.push(move ap)
+        lvls.push(k_lvls[s0] + frac * (k_lvls[s1] - k_lvls[s0]))
+    }
+    PhoneSlices { envs: envs, aps: aps, lvls: lvls }
+}
+
+pub fn reconstruct_stop_slices(g: GvoxGenome, st: StopEntry) -> PhoneSlices {
+    let qs = g.q_step.to_f64()
+    let nk = g.stop_knots.len()
+    let k_envs: Vec<Vec<f64>> = Vec.with_capacity(nk)
+    let k_aps: Vec<Vec<f64>> = Vec.with_capacity(nk)
+    let k_lvls: Vec<f64> = Vec.with_capacity(nk)
+    let acc: Vec<f64> = Vec.filled(g.rank, 0.0)
+    for kn in 0..nk {
+        for r in 0..g.rank {
+            let v = st.q_flat[kn * g.rank + r].to_f64() * qs
+            acc[r] = bloody_bunshinkyoku.math_dsp.clamp_f64(if kn == 0u64 { v } else { acc[r] + v }, -127.0, 127.0)
+        }
+        k_envs.push(reconstruct_env(g, acc.view_of()))
+        let ap: Vec<f64> = Vec.with_capacity(5u64)
+        for b in 0..5u64 {
+            ap.push(bloody_bunshinkyoku.math_dsp.clamp_f64(st.ap_flat[kn * 5u64 + b].to_f64() * g.ap_step, 0.0, 1.0))
+        }
+        k_aps.push(move ap)
+        k_lvls.push(st.lvl_flat[kn].to_f64() / 2.0 - 100.0)
+    }
+    let envs: Vec<Vec<f64>> = Vec.with_capacity(7u64)
+    let aps: Vec<Vec<f64>> = Vec.with_capacity(7u64)
+    let lvls: Vec<f64> = Vec.with_capacity(7u64)
+    for i in 0..7u64 {
+        let lo: u64 = 0u64
+        while lo + 2u64 < nk && g.stop_knots[lo + 1u64].to_u64() < i {
+            lo += 1u64
+        }
+        let s0 = g.stop_knots[lo].to_f64()
+        let s1 = g.stop_knots[lo + 1u64].to_f64()
+        let frac = bloody_bunshinkyoku.math_dsp.clamp_f64((i.to_f64() - s0) / bloody_bunshinkyoku.math_dsp.max_f64(1.0, s1 - s0), 0.0, 1.0)
+        let row: Vec<f64> = Vec.with_capacity(N_ENV)
+        for d in 0..N_ENV {
+            row.push(k_envs[lo][d] + frac * (k_envs[lo + 1u64][d] - k_envs[lo][d]))
+        }
+        envs.push(move row)
+        let ap: Vec<f64> = Vec.with_capacity(5u64)
+        for b in 0..5u64 {
+            ap.push(k_aps[lo][b] + frac * (k_aps[lo + 1u64][b] - k_aps[lo][b]))
+        }
+        aps.push(move ap)
+        lvls.push(k_lvls[lo] + frac * (k_lvls[lo + 1u64] - k_lvls[lo]))
+    }
+    PhoneSlices { envs: envs, aps: aps, lvls: lvls }
+}

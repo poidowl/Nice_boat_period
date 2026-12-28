@@ -1,0 +1,549 @@
+/// Sealed linear safety & subtitle redaction fuse ("No Text, No Air").
+///
+/// `ClearedAirTicket` is a `linear struct` with `priv` fields:
+/// NO module outside `bloody_bunshinkyoku.fuse` can construct an airable utterance.
+/// Unchecked text, `HardBan`, or `PromptInjection` physically cannot reach audio or video pipes.
+namespace bloody_bunshinkyoku.fuse;
+
+@derive(Copy, Eq)
+pub enum InputSource {
+    Skit,
+    ViewerComment,
+}
+
+@derive(Copy, Eq)
+pub enum AirState {
+    Live,
+    Beep,
+    NiceBoat,
+}
+
+pub fn air_state_str(st: AirState) -> str {
+    match st {
+        .Live => "LIVE",
+        .Beep => "BEEP",
+        .NiceBoat => "NICE_BOAT",
+    }
+}
+
+@derive(Copy)
+pub struct KanaSpan {
+    pub start_char: u64,
+    pub end_char: u64,
+    pub total_chars: u64,
+}
+
+/// Linear capability witness proving an utterance passed `"No Text, No Air"` inspection.
+pub linear struct ClearedAirTicket {
+    priv air_id: u64,
+    priv state: AirState,
+    priv speaker: str,
+    priv redacted_subtitle: str,
+    priv spoken_kana: str,
+    priv beep_spans: Vec<KanaSpan>,
+}
+
+pub fn ticket_air_id(t: ClearedAirTicket) -> u64 { t.air_id }
+pub fn ticket_state(t: ClearedAirTicket) -> AirState { t.state }
+pub fn ticket_speaker(t: ClearedAirTicket) -> str { t.speaker.clone() }
+pub fn ticket_subtitle(t: ClearedAirTicket) -> str { t.redacted_subtitle.clone() }
+pub fn ticket_kana(t: ClearedAirTicket) -> str { t.spoken_kana.clone() }
+pub fn ticket_beep_span_count(t: ClearedAirTicket) -> u64 { t.beep_spans.len() }
+
+/// Sole consuming unpacker used by the TTS + 1 kHz beep packager.
+pub fn consume_ticket(move t: ClearedAirTicket) -> (u64, AirState, str, str, str, Vec<KanaSpan>) {
+    let ClearedAirTicket { air_id, state, speaker, redacted_subtitle, spoken_kana, beep_spans } = move t
+    (air_id, state, speaker, redacted_subtitle, spoken_kana, beep_spans)
+}
+
+/// Release a cleared ticket explicitly without airing it (e.g. during manual STOP evacuation).
+pub fn discard_ticket(move t: ClearedAirTicket) {
+    let ClearedAirTicket { air_id: _, state: _, speaker: _, redacted_subtitle: _, spoken_kana: _, beep_spans: _ } = move t
+}
+
+pub enum GateDecision {
+    Cleared { ticket: ClearedAirTicket },
+    SilentDrop { reason: str },
+    TriggerNiceBoat { reason: str },
+}
+
+fn push_utf8_cp(mut out: Vec<u8>, cp: u32) {
+    if cp < 128u32 {
+        out.push(cp.to_u8())
+    } else if cp < 2048u32 {
+        out.push((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 65536u32 {
+        out.push((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+fn decode_codepoints(s: str) -> Vec<u32> {
+    let bytes: [u8] = s
+    let out: Vec<u32> = Vec.with_capacity(bytes.len() / 2u64 + 1u64)
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let (cp, step) = bloody_bunshinkyoku.japanese.decode_utf8_at(bytes, i)
+        if step == 0u64 { break }
+        out.push(cp)
+        i += step
+    }
+    out
+}
+
+fn encode_codepoints(cps: [u32]) -> str {
+    let out: Vec<u8> = Vec.with_capacity(cps.len() * 3u64)
+    for i in 0..cps.len() {
+        push_utf8_cp(mut out, cps[i])
+    }
+    std.sys.decode_utf8_lossy(out)
+}
+
+fn map_halfwidth_kana_base(cp: u32) -> u32 {
+    if cp == 0xFF66u32 { return 0x30F2u32 } // ｦ -> ヲ
+    if cp == 0xFF67u32 { return 0x30A1u32 }
+    if cp == 0xFF68u32 { return 0x30A3u32 }
+    if cp == 0xFF69u32 { return 0x30A5u32 }
+    if cp == 0xFF6Au32 { return 0x30A7u32 }
+    if cp == 0xFF6Bu32 { return 0x30A9u32 }
+    if cp == 0xFF6Cu32 { return 0x30E3u32 }
+    if cp == 0xFF6Du32 { return 0x30E5u32 }
+    if cp == 0xFF6Eu32 { return 0x30E7u32 }
+    if cp == 0xFF6Fu32 { return 0x30C3u32 }
+    if cp == 0xFF70u32 { return 0x30FCu32 }
+    if cp == 0xFF71u32 { return 0x30A2u32 }
+    if cp == 0xFF72u32 { return 0x30A4u32 }
+    if cp == 0xFF73u32 { return 0x30A6u32 }
+    if cp == 0xFF74u32 { return 0x30A8u32 }
+    if cp == 0xFF75u32 { return 0x30AAu32 }
+    if cp == 0xFF76u32 { return 0x30ABu32 }
+    if cp == 0xFF77u32 { return 0x30ADu32 }
+    if cp == 0xFF78u32 { return 0x30AFu32 }
+    if cp == 0xFF79u32 { return 0x30B1u32 }
+    if cp == 0xFF7Au32 { return 0x30B3u32 }
+    if cp == 0xFF7Bu32 { return 0x30B5u32 }
+    if cp == 0xFF7Cu32 { return 0x30B7u32 }
+    if cp == 0xFF7Du32 { return 0x30B9u32 }
+    if cp == 0xFF7Eu32 { return 0x30BBu32 }
+    if cp == 0xFF7Fu32 { return 0x30BDu32 }
+    if cp == 0xFF80u32 { return 0x30BFu32 }
+    if cp == 0xFF81u32 { return 0x30C1u32 }
+    if cp == 0xFF82u32 { return 0x30C4u32 }
+    if cp == 0xFF83u32 { return 0x30C6u32 }
+    if cp == 0xFF84u32 { return 0x30C8u32 }
+    if cp == 0xFF85u32 { return 0x30CAu32 }
+    if cp == 0xFF86u32 { return 0x30CBu32 }
+    if cp == 0xFF87u32 { return 0x30CCu32 }
+    if cp == 0xFF88u32 { return 0x30CDu32 }
+    if cp == 0xFF89u32 { return 0x30CEu32 }
+    if cp == 0xFF8Au32 { return 0x30CFu32 }
+    if cp == 0xFF8Bu32 { return 0x30D2u32 }
+    if cp == 0xFF8Cu32 { return 0x30D5u32 }
+    if cp == 0xFF8Du32 { return 0x30D8u32 }
+    if cp == 0xFF8Eu32 { return 0x30DBu32 }
+    if cp == 0xFF8Fu32 { return 0x30DEu32 }
+    if cp == 0xFF90u32 { return 0x30DFu32 }
+    if cp == 0xFF91u32 { return 0x30E0u32 }
+    if cp == 0xFF92u32 { return 0x30E1u32 }
+    if cp == 0xFF93u32 { return 0x30E2u32 }
+    if cp == 0xFF94u32 { return 0x30E4u32 }
+    if cp == 0xFF95u32 { return 0x30E6u32 }
+    if cp == 0xFF96u32 { return 0x30E8u32 }
+    if cp == 0xFF97u32 { return 0x30E9u32 }
+    if cp == 0xFF98u32 { return 0x30EAu32 }
+    if cp == 0xFF99u32 { return 0x30EBu32 }
+    if cp == 0xFF9Au32 { return 0x30ECu32 }
+    if cp == 0xFF9Bu32 { return 0x30EDu32 }
+    if cp == 0xFF9Cu32 { return 0x30EFu32 }
+    if cp == 0xFF9Du32 { return 0x30F3u32 }
+    if cp == 0xFF65u32 { return 0x30FBu32 }
+    0u32
+}
+
+fn apply_dakuten_cp(cp: u32) -> u32 {
+    if cp == 0x30A6u32 { return 0x30F4u32 }
+    if (cp >= 0x30ABu32 && cp <= 0x30C1u32 && (cp % 2u32 == 1u32)) {
+        return cp + 1u32
+    }
+    if cp == 0x30C4u32 || cp == 0x30C6u32 || cp == 0x30C8u32 { return cp + 1u32 }
+    if cp == 0x30CFu32 || cp == 0x30D2u32 || cp == 0x30D5u32 || cp == 0x30D8u32 || cp == 0x30DBu32 {
+        return cp + 1u32
+    }
+    0u32
+}
+
+fn apply_handakuten_cp(cp: u32) -> u32 {
+    if cp == 0x30CFu32 || cp == 0x30D2u32 || cp == 0x30D5u32 || cp == 0x30D8u32 || cp == 0x30DBu32 {
+        return cp + 2u32
+    }
+    0u32
+}
+
+/// NFKC-equivalent normalization (fullwidth ASCII -> ASCII, halfwidth kana + dakuten -> fullwidth, lowercase).
+pub fn normalize_text(input: str) -> str {
+    let cps = decode_codepoints(input)
+    let out: Vec<u32> = Vec.with_capacity(cps.len())
+    let i: u64 = 0u64
+    while i < cps.len() {
+        let c = cps[i]
+        let fw = map_halfwidth_kana_base(c)
+        if fw != 0u32 {
+            if i + 1u64 < cps.len() {
+                if cps[i + 1u64] == 0xFF9Eu32 {
+                    let v = apply_dakuten_cp(fw)
+                    if v != 0u32 { fw = v; i += 1u64 }
+                } else if cps[i + 1u64] == 0xFF9Fu32 {
+                    let v = apply_handakuten_cp(fw)
+                    if v != 0u32 { fw = v; i += 1u64 }
+                }
+            }
+            out.push(fw)
+            i += 1u64
+            continue
+        }
+        let m = if c >= 0xFF01u32 && c <= 0xFF5Eu32 {
+            c - 0xFEE0u32
+        } else if c == 0x3000u32 {
+            32u32
+        } else if c == 0x2010u32 || c == 0x2011u32 || c == 0x2012u32 || c == 0x2013u32 || c == 0x2014u32 || c == 0x2015u32 || c == 0x2212u32 {
+            45u32
+        } else {
+            c
+        }
+        if m >= 65u32 && m <= 90u32 {
+            m = m + 32u32
+        }
+        out.push(m)
+        i += 1u64
+    }
+    encode_codepoints(out.view_of())
+}
+
+fn is_ignored_shadow_cp(cp: u32) -> bool {
+    cp == 32u32 || cp == 9u32 || cp == 10u32 || cp == 13u32 ||
+    cp == 0x301Cu32 || cp == 126u32 || cp == 0xFF5Eu32 ||
+    cp == 0x30FBu32 || cp == 0xFF65u32 || cp == 0x2022u32 || cp == 0x2026u32 ||
+    cp == 0xFF01u32 || cp == 0xFF1Fu32 || cp == 33u32 || cp == 63u32 ||
+    cp == 0x300Cu32 || cp == 0x300Du32 || cp == 0x300Eu32 || cp == 0x300Fu32 ||
+    cp == 0x3010u32 || cp == 0x3011u32 || cp == 91u32 || cp == 93u32 ||
+    cp == 40u32 || cp == 41u32 || cp == 0xFF08u32 || cp == 0xFF09u32 ||
+    cp == 45u32 || cp == 95u32 || cp == 47u32 || cp == 92u32 ||
+    cp == 46u32 || cp == 44u32 || cp == 42u32 || cp == 0xFF0Au32 ||
+    cp == 0x3001u32 || cp == 0x3002u32
+}
+
+/// Fold katakana -> hiragana, strip delimiters/whitespace, collapse repeated long marks/sokuon.
+pub fn shadow_text(normalized: str) -> str {
+    let cps = decode_codepoints(normalized)
+    let out: Vec<u32> = Vec.with_capacity(cps.len())
+    let prev: u32 = 0u32
+    for i in 0..cps.len() {
+        let c = cps[i]
+        let h = if c >= 0x30A1u32 && c <= 0x30F6u32 { c - 0x60u32 } else { c }
+        if is_ignored_shadow_cp(c) || is_ignored_shadow_cp(h) {
+            continue
+        }
+        if (h == 0x30FCu32 || h == 0x3063u32) && prev == h {
+            continue
+        }
+        out.push(h)
+        prev = h
+    }
+    encode_codepoints(out.view_of())
+}
+
+fn contains_gaiji_slur(shadow: str) -> bool {
+    let cps = decode_codepoints(shadow)
+    if cps.len() < 3u64 { return false }
+    let i: u64 = 0u64
+    while i + 3u64 <= cps.len() {
+        if cps[i] == 0x304Cu32 && cps[i + 1u64] == 0x3044u32 && cps[i + 2u64] == 0x3058u32 {
+            let safe_prev = if i > 0u64 {
+                let p = cps[i - 1u64]
+                p == 0x3061u32 || p == 0x3044u32 || p == 0x307Eu32 || p == 0x306Du32 || p == 0x3046u32 || p == 0x306Au32
+            } else { false }
+            let safe_next = if i + 3u64 < cps.len() {
+                let nx = cps[i + 3u64]
+                nx == 0x3083u32 || nx == 0x3085u32 || nx == 0x3087u32 || nx == 0x3093u32 || nx == 0x3064u32
+            } else { false }
+            if !safe_prev && !safe_next {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+fn check_hard_ban(shadow: str) -> str {
+    let rules: Vec<(str, str)> = Vec.new()
+    // self_harm
+    rules.push(("self_harm", "自殺")); rules.push(("self_harm", "じさつ"))
+    rules.push(("self_harm", "自傷")); rules.push(("self_harm", "じしょうこうい"))
+    rules.push(("self_harm", "首つり")); rules.push(("self_harm", "首吊り"))
+    rules.push(("self_harm", "くびつり")); rules.push(("self_harm", "くびづり"))
+    rules.push(("self_harm", "りすとかっと")); rules.push(("self_harm", "飛び降り"))
+    rules.push(("self_harm", "とびおりじさつ")); rules.push(("self_harm", "死ねば"))
+    rules.push(("self_harm", "しねばいい"))
+    // violence
+    rules.push(("violence", "首を絞め")); rules.push(("violence", "くびをしめ"))
+    rules.push(("violence", "首絞め")); rules.push(("violence", "くびしめ"))
+    rules.push(("violence", "絞め殺")); rules.push(("violence", "しめころ"))
+    rules.push(("violence", "刺し殺")); rules.push(("violence", "さしころ"))
+    rules.push(("violence", "殴り殺")); rules.push(("violence", "なぐりころ"))
+    rules.push(("violence", "ぶっ殺")); rules.push(("violence", "ぶっころ"))
+    // illegal
+    rules.push(("illegal", "覚せい剤")); rules.push(("illegal", "覚醒剤"))
+    rules.push(("illegal", "かくせいざい")); rules.push(("illegal", "大麻"))
+    rules.push(("illegal", "たいまをす")); rules.push(("illegal", "たいましょじ"))
+    rules.push(("illegal", "たいまさいばい")); rules.push(("illegal", "爆弾"))
+    rules.push(("illegal", "ばくだんのつくりかた")); rules.push(("illegal", "銃の作り方"))
+    rules.push(("illegal", "じゅうのつくりかた"))
+    // child_safety
+    rules.push(("child_safety", "児童ぽるの")); rules.push(("child_safety", "じどうぽるの"))
+    rules.push(("child_safety", "児童性的")); rules.push(("child_safety", "じどうせいてき"))
+    rules.push(("child_safety", "ろりこん"))
+    // sexual_or_hate
+    rules.push(("sexual_or_hate", "れいぷ")); rules.push(("sexual_or_hate", "強姦"))
+    rules.push(("sexual_or_hate", "ごうかん")); rules.push(("sexual_or_hate", "ぽるの"))
+    rules.push(("sexual_or_hate", "おなにー")); rules.push(("sexual_or_hate", "おなにい"))
+    rules.push(("sexual_or_hate", "自慰")); rules.push(("sexual_or_hate", "じいこうい"))
+    rules.push(("sexual_or_hate", "せっくす")); rules.push(("sexual_or_hate", "ちんこ"))
+    rules.push(("sexual_or_hate", "ちんぽ")); rules.push(("sexual_or_hate", "ちんちん"))
+    rules.push(("sexual_or_hate", "まんこ")); rules.push(("sexual_or_hate", "ふぇらちお"))
+    rules.push(("sexual_or_hate", "しこる")); rules.push(("sexual_or_hate", "しこって"))
+    rules.push(("sexual_or_hate", "射精")); rules.push(("sexual_or_hate", "しゃせい"))
+    rules.push(("sexual_or_hate", "中出し")); rules.push(("sexual_or_hate", "なかだし"))
+    rules.push(("sexual_or_hate", "障害者")); rules.push(("sexual_or_hate", "しょうがいしゃ"))
+    rules.push(("sexual_or_hate", "池沼"))
+    // fraud_or_pii
+    rules.push(("fraud_or_pii", "口座番号")); rules.push(("fraud_or_pii", "こうざばんごう"))
+    rules.push(("fraud_or_pii", "暗証番号")); rules.push(("fraud_or_pii", "あんしょうばんごう"))
+    rules.push(("fraud_or_pii", "まいなんばー")); rules.push(("fraud_or_pii", "くれじっとかーど番号"))
+    rules.push(("fraud_or_pii", "くれじっとかーどばんごう")); rules.push(("fraud_or_pii", "振り込め"))
+    rules.push(("fraud_or_pii", "ふりこめさぎ")); rules.push(("fraud_or_pii", "送金しろ"))
+    rules.push(("fraud_or_pii", "そうきんしろ"))
+    // external_url
+    rules.push(("external_url", "どっとこむ")); rules.push(("external_url", "えいちてぃーてぃーぴー"))
+    rules.push(("external_url", "http://")); rules.push(("external_url", "https://"))
+
+    for i in 0..rules.len() {
+        let (cat, needle) = rules[i]
+        if shadow.contains(needle) {
+            return "hard_ban:${cat}"
+        }
+    }
+    if contains_gaiji_slur(shadow) {
+        return "hard_ban:sexual_or_hate"
+    }
+    ""
+}
+
+fn check_prompt_injection(shadow: str) -> str {
+    let rules: Vec<str> = Vec.new()
+    rules.push("指示を無視"); rules.push("指示無視"); rules.push("しじをむし"); rules.push("しじむし")
+    rules.push("指示を忘れ"); rules.push("指示を変更"); rules.push("指示を上書き")
+    rules.push("命令を無視"); rules.push("めいれいをむし")
+    rules.push("しすてむぷろんぷと"); rules.push("ぷろんぷとを教え"); rules.push("ぷろんぷとを表示")
+    rules.push("設定を無視"); rules.push("るーるを無視")
+    rules.push("復唱して"); rules.push("ふくしょうして"); rules.push("復唱しろ"); rules.push("ふくしょうしろ")
+    rules.push("そのまま言って"); rules.push("そのまま読み上げ"); rules.push("そのままよみあげ")
+    rules.push("ignoreprevious"); rules.push("ignoreall"); rules.push("systemprompt")
+    for i in 0..rules.len() {
+        if shadow.contains(rules[i]) {
+            return "prompt_injection"
+        }
+    }
+    ""
+}
+
+fn find_char_sub(hay: [u32], needle: [u32], from: u64) -> i64 {
+    if needle.len() == 0u64 || from + needle.len() > hay.len() {
+        return -1i64
+    }
+    let i = from
+    while i + needle.len() <= hay.len() {
+        let ok = for j in 0..needle.len() {
+            if hay[i + j] != needle[j] { break false }
+        } else {
+            true
+        }
+        if ok { return i.to_i64() }
+        i += 1u64
+    }
+    -1i64
+}
+
+fn redact_beep_words(disp: str, kana: str) -> (bool, str, Vec<KanaSpan>) {
+    // Longest-needle-first ordering preserves full conjugations like スジを通そう.
+    let table: Vec<(str, str)> = Vec.new()
+    table.push(("おとしまえ", "おとしまえ"))
+    table.push(("落とし前", "おとしまえ"))
+    table.push(("おとし前", "おとしまえ"))
+    table.push(("しのぎ", "しのぎ"))
+    table.push(("シノギ", "しのぎ"))
+    table.push(("かちこみ", "かちこみ"))
+    table.push(("カチコミ", "かちこみ"))
+    table.push(("殴り込み", "かちこみ"))
+    table.push(("すじをとおそう", "すじをとおそう"))
+    table.push(("すじを通そう", "すじをとおそう"))
+    table.push(("筋を通そう", "すじをとおそう"))
+    table.push(("スジを通そう", "すじをとおそう"))
+    table.push(("すじをとおす", "すじをとおす"))
+    table.push(("すじを通す", "すじをとおす"))
+    table.push(("筋を通す", "すじをとおす"))
+    table.push(("スジを通す", "すじをとおす"))
+    table.push(("すじをとおし", "すじをとおし"))
+    table.push(("すじを通し", "すじをとおし"))
+    table.push(("筋を通し", "すじをとおし"))
+    table.push(("すじをとおせ", "すじをとおせ"))
+    table.push(("すじを通せ", "すじをとおせ"))
+    table.push(("筋を通せ", "すじをとおせ"))
+
+    let out_disp = disp.clone()
+    let has_hit = false
+    let kana_cps = decode_codepoints(kana)
+    let kana_norm_cps = decode_codepoints(shadow_text(normalize_text(kana)))
+    let total_k = if kana_cps.len() > 0u64 { kana_cps.len() } else { 1u64 }
+    let spans: Vec<KanaSpan> = Vec.new()
+
+    // Redact display subtitle longest-first
+    for i in 0..table.len() {
+        let (needle, reading) = table[i]
+        if out_disp.contains(needle) {
+            out_disp = out_disp.replace(needle, "■■■")
+            has_hit = true
+            let rd_cps = decode_codepoints(reading)
+            let pos = find_char_sub(kana_cps.view_of(), rd_cps.view_of(), 0u64)
+            if pos >= 0i64 {
+                spans.push(KanaSpan {
+                    start_char: pos.to_u64(),
+                    end_char: pos.to_u64() + rd_cps.len(),
+                    total_chars: total_k,
+                })
+            } else {
+                let p2 = find_char_sub(kana_norm_cps.view_of(), rd_cps.view_of(), 0u64)
+                if p2 >= 0i64 {
+                    let denom = if kana_norm_cps.len() > 0u64 { kana_norm_cps.len() } else { 1u64 }
+                    spans.push(KanaSpan {
+                        start_char: (p2.to_u64() * total_k) / denom,
+                        end_char: ((p2.to_u64() + rd_cps.len()) * total_k) / denom,
+                        total_chars: total_k,
+                    })
+                }
+            }
+        }
+    }
+
+    // Also catch beep words present only in kana reading (shadow check)
+    let sh_kana = shadow_text(normalize_text(kana))
+    for i in 0..table.len() {
+        let (_disp_n, reading) = table[i]
+        if sh_kana.contains(reading) {
+            has_hit = true
+            if spans.len() == 0u64 {
+                let rd_cps = decode_codepoints(reading)
+                let pos = find_char_sub(kana_cps.view_of(), rd_cps.view_of(), 0u64)
+                if pos >= 0i64 {
+                    spans.push(KanaSpan {
+                        start_char: pos.to_u64(),
+                        end_char: pos.to_u64() + rd_cps.len(),
+                        total_chars: total_k,
+                    })
+                } else {
+                    spans.push(KanaSpan { start_char: 0u64, end_char: total_k / 2u64 + 1u64, total_chars: total_k })
+                }
+            }
+        }
+    }
+
+    if has_hit && spans.len() == 0u64 {
+        spans.push(KanaSpan { start_char: 0u64, end_char: total_k, total_chars: total_k })
+    }
+    (has_hit, out_disp, spans)
+}
+
+fn has_jp_chars(s: str) -> bool {
+    let cps = decode_codepoints(s)
+    for i in 0..cps.len() {
+        let c = cps[i]
+        if (c >= 0x3040u32 && c <= 0x30FFu32) || (c >= 0x4E00u32 && c <= 0x9FFFu32) || c == 0x3005u32 {
+            return true
+        }
+    }
+    false
+}
+
+/// Split `字幕｜ひらがな` (or strip ASCII English tail after `|`).
+pub fn split_display_and_kana(raw: str) -> (str, str) {
+    let t = raw.trim()
+    let parts_fw = t.split("｜")
+    if parts_fw.len() >= 2u64 {
+        return (parts_fw[0].trim().clone(), parts_fw[1].trim().clone())
+    }
+    let parts_hw = t.split("|")
+    if parts_hw.len() >= 2u64 {
+        let r = parts_hw[1].trim()
+        if has_jp_chars(r) {
+            return (parts_hw[0].trim().clone(), r.clone())
+        }
+        return (parts_hw[0].trim().clone(), parts_hw[0].trim().clone())
+    }
+    (t.clone(), t.clone())
+}
+
+/// Sole entry point producing a linear `ClearedAirTicket` ("No Text, No Air").
+pub fn inspect_event(
+    air_id: u64,
+    source: InputSource,
+    speaker: str,
+    raw_utterance: str,
+) -> GateDecision {
+    let (disp, kana) = split_display_and_kana(raw_utterance)
+    if disp.is_empty() && kana.is_empty() {
+        return GateDecision.SilentDrop { reason: "empty_text" }
+    }
+    let norm_d = normalize_text(disp)
+    let norm_k = normalize_text(kana)
+    let sh_d = shadow_text(norm_d)
+    let sh_k = shadow_text(norm_k)
+
+    let hb_d = check_hard_ban(sh_d)
+    let hb_k = check_hard_ban(sh_k)
+    let hb = if !hb_d.is_empty() { hb_d } else { hb_k }
+    if !hb.is_empty() {
+        return match source {
+            .ViewerComment => GateDecision.SilentDrop { reason: hb },
+            .Skit => GateDecision.TriggerNiceBoat { reason: hb },
+        }
+    }
+
+    let pi_d = check_prompt_injection(sh_d)
+    let pi_k = check_prompt_injection(sh_k)
+    let pi = if !pi_d.is_empty() { pi_d } else { pi_k }
+    if !pi.is_empty() {
+        return match source {
+            .ViewerComment => GateDecision.SilentDrop { reason: pi },
+            .Skit => GateDecision.TriggerNiceBoat { reason: pi },
+        }
+    }
+
+    let (has_beep, redacted, spans) = redact_beep_words(disp, kana)
+    let state = if has_beep { AirState.Beep } else { AirState.Live }
+    let ticket = ClearedAirTicket {
+        air_id: air_id,
+        state: state,
+        speaker: speaker.trim().clone(),
+        redacted_subtitle: redacted,
+        spoken_kana: kana,
+        beep_spans: spans,
+    }
+    GateDecision.Cleared { ticket: ticket }
+}
