@@ -785,7 +785,8 @@ fn credit_width() -> i32 {
 }
 
 pub(crate) fn draw_credit(buf: &mut [u8], voice: &str, visibility: f32) {
-    if !matches!(voice, "Genesis / Kokoro / FS01 / Aieru" | "Genesis / Kokoro / FS01 / Aieru / EN+DE") || visibility <= 0.0 {
+    if !matches!(voice, "Genesis / Kokoro / FS01 / Aieru" | "Genesis / Kokoro / FS01 / Aieru / EN"
+        | "Genesis / Kokoro / FS01 / Aieru / EN+DE") || visibility <= 0.0 {
         return;
     }
     let width = credit_width();
@@ -990,6 +991,9 @@ mod tests {
         let mut title = blank.clone();
         draw_credit(&mut title, "Genesis / Kokoro / FS01 / Aieru / EN+DE", 1.0);
         assert_eq!(buf, title);
+        let mut english = blank.clone();
+        draw_credit(&mut english, "Genesis / Kokoro / FS01 / Aieru / EN", 1.0);
+        assert_eq!(buf, english);
     }
 
     #[test]

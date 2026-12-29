@@ -2360,7 +2360,8 @@ fn synth_utterance(
     } else if let Some(en_ut) = night_en_timed {
         en_ut
     } else if opts.talk_mc && !work_dir.join("summit.off").exists() {
-        if !night_english && !masked && is_manzai && subtitle.contains([':', '：']) {
+        if !night_english && !masked && state == AirState::Live
+            && subtitle.chars().any(|c| c.is_ascii_alphabetic() || matches!(c, 'Ａ'..='Ｚ' | 'ａ'..='ｚ')) {
             solo::live_title_mc(spoken_kana, work_dir, strip_factcheck_note(subtitle))
         } else {
             solo::live_mc(spoken_kana, beep_readings, work_dir)
