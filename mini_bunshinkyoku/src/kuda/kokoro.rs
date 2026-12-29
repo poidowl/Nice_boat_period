@@ -303,7 +303,8 @@ fn to_24k(x: Vec<f32>) -> Option<Vec<i16>> {
 
 fn decode(data: &[u8], timing: &[TimedMora], events: &[MoraEvent]) -> Option<TimedUtterance> {
     let word = |i: usize| Some(u32::from_le_bytes(data.get(i..i + 4)?.try_into().ok()?) as usize);
-    let title = data.get(..4)? == b"KKT1";
+    let words = data.get(..4)? == b"KKE1";
+    let title = words || data.get(..4)? == b"KKT1";
     if !title && data.get(..4)? != b"KKR1" {
         return None;
     }
@@ -327,10 +328,14 @@ fn decode(data: &[u8], timing: &[TimedMora], events: &[MoraEvent]) -> Option<Tim
         let (from, to) = (word(a)?, word(a + 4)?);
         let (left, c, mid, end) = (word(a + 8)?, word(a + 12)?, word(a + 16)?, word(a + 20)?);
         // A zero consonant boundary cannot occur in KKR1 (leading pad).
-        // KKT1 uses it only for the contiguous title, with a mouth ID in mid.
+        // KKT1 is contiguous. KKE1 permits separate English words, each
+        // still anchored to the approved input and monotonic clock.
         if title && c == 0 {
             if from != m.source.start || to != m.source.end || left == 0 || left < prev
-                || end <= left || end >= ticks || last_foreign.is_some_and(|last| last != i || left != prev) {
+                || end <= left || end >= ticks || last_foreign.is_some_and(|last| {
+                    if words { last == i && timing[i - 1].source.end == from && left != prev }
+                    else { last != i || left != prev }
+                }) {
                 return None;
             }
             let shape = *["-", "a", "i", "u", "e", "o", "n", "f", "w", "s", "sh", "t", "r"].get(mid)?;
@@ -444,7 +449,8 @@ pub(super) fn render(
     } else {
         fs01(input, caption)?
     };
-    let title = packet.starts_with(b"KKT1");
+    let words = packet.starts_with(b"KKE1");
+    let title = words || packet.starts_with(b"KKT1");
     if title && (caption.is_none() || dm02 || route != AIERU || myna.is_some()) {
         return Err("kokoro_packet".into());
     }
@@ -452,7 +458,8 @@ pub(super) fn render(
     if dm02 {
         decoded.voice_route = DM02_ROUTE;
     } else {
-        decoded.voice_route = if title { "Genesis / Kokoro / FS01 / Aieru / EN+DE" } else { route };
+        decoded.voice_route = if words { "Genesis / Kokoro / FS01 / Aieru / EN" }
+            else if title { "Genesis / Kokoro / FS01 / Aieru / EN+DE" } else { route };
     }
     Ok(decoded)
 }
@@ -500,6 +507,27 @@ mod tests {
         for (i, bad) in [(12, 1), (28, 13), (32, 6), (2, b'R')] {
             let mut broken = packet.clone();
             broken[i] = bad;
+            assert!(read(&broken).is_none());
+        }
+    }
+
+    #[test]
+    fn separated_english_spans_keep_japanese_clock() {
+        let timing = super::super::score("あああ", 1.).unwrap().timing;
+        let events = [vowel(), vowel(), vowel()];
+        let mut packet = b"KKE1".to_vec();
+        for n in [3u32, 14, 0, 3, 1, 0, 9, 4, 3, 6, 4, 4, 6, 8, 6, 9, 8, 0, 2, 13] {
+            packet.extend_from_slice(&n.to_le_bytes());
+        }
+        packet.resize(84 + 14 * 480 * 4, 0);
+        packet[84 + 480 * 4..88 + 480 * 4].copy_from_slice(&1f32.to_le_bytes());
+        let read = |bytes: &[u8]| decode(bytes, &timing, &events);
+        let v = read(&packet).unwrap();
+        assert_eq!(v.mora_starts_ms, [10, 40, 80]);
+        assert_eq!(v.mouth.iter().map(|m| m.shape).collect::<Vec<_>>(), ["s", "a", "i"]);
+        for (at, bad) in [(2,b'T'),(60,5),(68,7),(76,13)] {
+            let mut broken = packet.clone();
+            broken[at] = bad;
             assert!(read(&broken).is_none());
         }
     }

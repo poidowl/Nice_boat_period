@@ -106,7 +106,8 @@ async function launch(line) {
       // Optional across rolling upgrades. Only import from the verified release.
       try {
         const title = await import(pathToFileURL(path.join(path.dirname(file), "title.mjs")).href);
-        result = title.renderTitle(reading, envelope.caption, cache.voice);
+        result = title.renderTitle(reading, envelope.caption, cache.voice)
+          ?? title.renderWords?.(reading, envelope.caption, cache.voice);
       } catch { /* preserve the original station reading */ }
     }
     try { result ??= runtime.renderLine(reading, cache.voice); }
@@ -114,7 +115,7 @@ async function launch(line) {
     // KKR1, identical to the one-shot CLI on the little-endian station.
     const {marks, pcm} = result;
     const header = Buffer.alloc(12 + 24 * marks.length);
-    header.write(result.phones ? "KKT1" : "KKR1");
+    header.write(result.english ? "KKE1" : result.phones ? "KKT1" : "KKR1");
     header.writeUInt32LE(marks.length, 4);
     header.writeUInt32LE(pcm.length / 480, 8);
     let pos = 12;
