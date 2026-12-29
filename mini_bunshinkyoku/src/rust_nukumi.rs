@@ -1868,6 +1868,24 @@ pub struct NukumiFace {
     pub smirk: f32,
     /// Lip gloss & evening rouge (0..1): deeper berry tint and a wet lower-lip highlight.
     pub gloss: f32,
+    /// 見開き (0..1): upper lids lift off the iris, lower lids drop a hair (surprise / interest).
+    pub wide: f32,
+    /// 伏し目 (0..1): inner brow ends rise softly (sorrow / apology); lids & gaze are lowered in `step`.
+    pub downcast: f32,
+    /// 考える目 (0..1): her left brow (screen right) arches up, the other settles, lower lids lift.
+    pub think: f32,
+}
+
+/// 目の演技: artistic eye-acting targets (0..1 each, held until changed). Deciding *when* is the
+/// caller's job; `RustNukumi` only eases into and out of them so the eyes never snap.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct EyeActing {
+    /// 見開き: surprise / interest. Fast to open (~80 ms), slow to relax.
+    pub wide: f32,
+    /// 伏し目: gaze and lids sink unhurriedly, inner brows rise (sorrow / apology).
+    pub down: f32,
+    /// 考える目: eyes drift up and aside, one brow arches (thinking / recalling).
+    pub think: f32,
 }
 
 impl NukumiFace {
@@ -1881,6 +1899,9 @@ impl NukumiFace {
             && self.wet < 0.01
             && self.smirk < 0.01
             && self.gloss < 0.01
+            && self.wide < 0.01
+            && self.downcast < 0.01
+            && self.think < 0.01
             && !(0.001..0.999).contains(&self.kira)
     }
 }
@@ -2036,6 +2057,11 @@ pub struct RustNukumi {
     leaving: bool,
     was_leaving: bool,
     parting: f32,
+    /// 目の演技: caller targets, eased weights (wide, down, think) and the one-shot brow flash clock.
+    eye_to: EyeActing,
+    eye_cur: EyeActing,
+    flash_t: f32,
+    flash_amp: f32,
     /// 後れ毛: one loose strand over her right cheek (screen left). Lifecycle state, progress of
     /// the current fall/tuck, the time the next change may start, how far it hangs (0 = tucked),
     /// its spring swing (px at the tip) and the head toss that puts it back.
@@ -2137,8 +2163,19 @@ fn poly_max_y(polys: &[Vec<[f32; 2]>]) -> f32 {
         .fold(f32::MIN, f32::max)
 }
 
-fn lift_lower_sclera(polys: &[Vec<[f32; 2]>], smile: f32) -> Vec<Vec<[f32; 2]>> {
-    if smile <= 0.01 {
+/// Upper-lid lift for 見開き at sprite `x` (px): most at the eye centre, none at the corners.
+fn wide_lift(x: f32, wide: f32) -> f32 {
+    if wide <= 0.0 {
+        return 0.0;
+    }
+    let ex = if x < 210.0 { 170.0 } else { 250.0 };
+    2.3 * wide * (1.0 - ((x - ex) / 23.0).powi(2)).max(0.0)
+}
+
+/// Reshapes the sclera almond: `lower` lifts the lower lid (smile crescent / thinking squint,
+/// negative drops it), `wide` raises the upper edge for 見開き. Corners stay put.
+fn reshape_sclera(polys: &[Vec<[f32; 2]>], lower: f32, wide: f32) -> Vec<Vec<[f32; 2]>> {
+    if lower.abs() <= 0.01 && wide <= 0.01 {
         return polys.to_vec();
     }
     polys
@@ -2146,10 +2183,13 @@ fn lift_lower_sclera(polys: &[Vec<[f32; 2]>], smile: f32) -> Vec<Vec<[f32; 2]>> 
         .map(|p| {
             p.iter()
                 .map(|&[x, y]| {
+                    let ex = if x < 210.0 { 170.0 } else { 250.0 };
                     if y > 181.8 {
-                        let ex = if x < 210.0 { 170.0 } else { 250.0 };
                         let arch = (1.0 - ((x - ex) / 21.0).powi(2)).max(0.0);
-                        [x, y - 3.1 * smile * arch]
+                        [x, y - 3.1 * lower * arch]
+                    } else if y < 181.0 && wide > 0.01 {
+                        let near_top = ((181.0 - y) / 9.4).clamp(0.0, 1.0);
+                        [x, y - wide_lift(x, wide) * near_top]
                     } else {
                         [x, y]
                     }
@@ -2176,6 +2216,9 @@ fn deform_eyes(shape: &Shape, face: &NukumiFace, is_closed: bool) -> Shape {
     let mut saves: Vec<usize> = Vec::new();
     let mut clip_depth = 0usize;
     let mut ops = Vec::with_capacity(shape.ops.len() + 1);
+    // Lower-lid lift (smile crescent + thinking squint − 見開き drop) and 見開き upper-lid raise.
+    let lower = face.smile + 0.45 * face.think - 0.3 * face.wide;
+    let wide = if is_closed { 0.0 } else { face.wide.clamp(0.0, 1.0) };
 
     for op in &shape.ops {
         match op {
@@ -2189,7 +2232,7 @@ fn deform_eyes(shape: &Shape, face: &NukumiFace, is_closed: bool) -> Shape {
             }
             Op::Clip { evenodd, polys } => {
                 let next_polys = if !is_closed && clip_depth == 0 {
-                    lift_lower_sclera(polys, face.smile)
+                    reshape_sclera(polys, lower, wide)
                 } else {
                     polys.clone()
                 };
@@ -2217,10 +2260,21 @@ fn deform_eyes(shape: &Shape, face: &NukumiFace, is_closed: bool) -> Shape {
                                     let t_in = 1.0 - t_out;
                                     let t_mid = 4.0 * t_in * t_out;
                                     let inward = if x < 210.0 { 1.0 } else { -1.0 };
-                                    let dx = inward * (1.5 * face.trouble + 1.6 * face.focus) * t_in;
+                                    // 考える目: her left brow (screen right) arches; the other settles inward.
+                                    let (think_dx, think_dy) = if x >= 210.0 {
+                                        (0.0, -3.0 * face.think * (0.55 + 0.45 * t_mid))
+                                    } else {
+                                        (0.6 * face.think * t_in, 0.9 * face.think * t_in)
+                                    };
+                                    let dx = inward
+                                        * ((1.5 * face.trouble + 1.6 * face.focus + 0.9 * face.downcast) * t_in
+                                            + think_dx);
                                     let dy = face.trouble * (-4.2 * t_in - 0.6 * t_mid + 4.8 * t_out)
                                         + face.focus * (3.6 * t_in + 0.7 * t_mid - 1.5 * t_out)
-                                        + face.smile * (-1.4 * t_mid - 0.3 * t_in + 1.1 * t_out);
+                                        + face.smile * (-1.4 * t_mid - 0.3 * t_in + 1.1 * t_out)
+                                        // 伏し目: inner ends rise softly (sorrow), outer ends relax.
+                                        + face.downcast * (-4.2 * t_in - 0.3 * t_mid + 2.6 * t_out)
+                                        + think_dy;
                                     [x + dx, y + dy]
                                 })
                                 .collect()
@@ -2236,7 +2290,7 @@ fn deform_eyes(shape: &Shape, face: &NukumiFace, is_closed: bool) -> Shape {
                     ops.push(Op::Fill {
                         evenodd: *evenodd,
                         paint: paint.clone(),
-                        polys: lift_lower_sclera(polys, face.smile),
+                        polys: reshape_sclera(polys, lower, wide),
                     });
                 } else if !is_closed && clip_depth == 1 && save_depth == 1 {
                     // Iris, rim, pupil, lower crescent, catchlights, sparkle (excludes save_depth==2 lid shadow).
@@ -2286,6 +2340,17 @@ fn deform_eyes(shape: &Shape, face: &NukumiFace, is_closed: bool) -> Shape {
                         paint: shift_paint(&paint, dx, dy),
                         polys: next_polys,
                     });
+                } else if !is_closed && clip_depth == 1 && save_depth == 2 && wide > 0.01 {
+                    // Upper-lid shadow on the eyeball rides up with the 見開き lid.
+                    let next_polys = polys
+                        .iter()
+                        .map(|p| p.iter().map(|&[x, y]| [x, y - wide_lift(x, wide)]).collect())
+                        .collect();
+                    ops.push(Op::Fill {
+                        evenodd: *evenodd,
+                        paint: shift_paint(paint, 0.0, -1.6 * wide),
+                        polys: next_polys,
+                    });
                 } else if !is_closed && clip_depth == 2 {
                     // Vintage overlay glint pass (`showa2` / `sepia` / `tv`).
                     let next_polys = if *evenodd {
@@ -2313,7 +2378,7 @@ fn deform_eyes(shape: &Shape, face: &NukumiFace, is_closed: bool) -> Shape {
                     });
                 } else if clip_depth == 0
                     && save_depth == 0
-                    && (face.smile > 0.01 || face.trouble > 0.01 || face.liner > 0.01)
+                    && (face.smile > 0.01 || face.trouble > 0.01 || face.liner > 0.01 || wide > 0.01)
                 {
                     // Upper-lid skin mask and lash line: keep mask ceiling (y < 166) anchored.
                     let next_polys: Vec<Vec<[f32; 2]>> = polys
@@ -2327,7 +2392,8 @@ fn deform_eyes(shape: &Shape, face: &NukumiFace, is_closed: bool) -> Shape {
                                         let t_out =
                                             (((x - 210.0).abs() - 18.4) / 43.2).clamp(0.0, 1.0);
                                         let dy = face.smile * (0.45 + 1.55 * t_out * t_out)
-                                            + face.trouble * (2.0 * t_out - 0.5 * (1.0 - t_out));
+                                            + face.trouble * (2.0 * t_out - 0.5 * (1.0 - t_out))
+                                            - wide_lift(x, wide);
                                         [x, y + dy]
                                     }
                                 })
@@ -2632,6 +2698,10 @@ impl RustNukumi {
             leaving: false,
             was_leaving: false,
             parting: 0.0,
+            eye_to: EyeActing::default(),
+            eye_cur: EyeActing::default(),
+            flash_t: -1.0,
+            flash_amp: 0.0,
             strand_state: StrandState::Loose,
             strand_p: 0.0,
             strand_next: 18.0,
@@ -2656,6 +2726,28 @@ impl RustNukumi {
 
     pub fn set_face(&mut self, face: NukumiFace) {
         self.face = face;
+    }
+
+    /// 目の演技: sets the eye-acting targets (each clamped to 0..1). They stay until changed;
+    /// the eyes ease in/out with their own timing (見開き quick, 伏し目 unhurried).
+    pub fn set_eye_acting(&mut self, e: EyeActing) {
+        self.eye_to = EyeActing {
+            wide: e.wide.clamp(0.0, 1.0),
+            down: e.down.clamp(0.0, 1.0),
+            think: e.think.clamp(0.0, 1.0),
+        };
+    }
+
+    /// Current eye-acting targets (as last set).
+    pub fn eye_acting(&self) -> EyeActing {
+        self.eye_to
+    }
+
+    /// 眉クイ: one quick eyebrow flash for an emphasised word (`strength` 0..1). Rises in ~90 ms,
+    /// holds ~140 ms and relaxes over ~300 ms; the eyes open a touch with it.
+    pub fn brow_flash(&mut self, strength: f32) {
+        self.flash_t = 0.0;
+        self.flash_amp = strength.clamp(0.0, 1.0);
     }
 
     pub fn pose(&self) -> NukumiPose {
@@ -3113,9 +3205,41 @@ impl RustNukumi {
             self.slow_blink_at = -1.0;
         }
 
-        let drift_scale = if lip.mood == NukumiMood::Focus { 0.3 } else { 1.0 };
-        let gx_target = self.gaze_to[0] + 0.22 * drift_scale * (t * 0.43).sin();
-        let gy_target = self.gaze_to[1] + 0.14 * drift_scale * (t * 0.31).cos();
+        // 目の演技: ease toward the caller's targets (見開き quick in / slow out, 伏し目 unhurried).
+        let ease_to = |cur: f32, to: f32, rise: f32, fall: f32| {
+            cur + (to - cur) * (1.0 - (-DT / if to > cur { rise } else { fall }).exp())
+        };
+        self.eye_cur.wide = ease_to(self.eye_cur.wide, self.eye_to.wide, 0.08, 0.35);
+        self.eye_cur.down = ease_to(self.eye_cur.down, self.eye_to.down, 0.45, 0.30);
+        self.eye_cur.think = ease_to(self.eye_cur.think, self.eye_to.think, 0.28, 0.40);
+        let mut flash = 0.0f32;
+        if self.flash_t >= 0.0 {
+            let p = self.flash_t;
+            let smooth = |u: f32| {
+                let u = u.clamp(0.0, 1.0);
+                u * u * (3.0 - 2.0 * u)
+            };
+            flash = self.flash_amp
+                * if p < 0.09 {
+                    smooth(p / 0.09)
+                } else if p < 0.23 {
+                    1.0
+                } else {
+                    1.0 - smooth((p - 0.23) / 0.30)
+                };
+            self.flash_t += DT;
+            if self.flash_t > 0.53 {
+                self.flash_t = -1.0;
+            }
+        }
+        let (ew, ed, ek) = (self.eye_cur.wide, self.eye_cur.down, self.eye_cur.think);
+        // The acted look overrides the idle cue-card / stage glances (eyes lead; lids follow below).
+        let acted = ew.max(ed).max(ek).min(1.0);
+
+        let drift_scale = if lip.mood == NukumiMood::Focus { 0.3 } else { 1.0 } * (1.0 - 0.7 * acted);
+        let gx_target = self.gaze_to[0] * (1.0 - acted) - 1.9 * ek + 0.22 * drift_scale * (t * 0.43).sin();
+        let gy_target =
+            self.gaze_to[1] * (1.0 - acted) - 1.45 * ek + 2.1 * ed + 0.14 * drift_scale * (t * 0.31).cos();
         let unhurried = self.nagashime_until > t || self.look_back_until > t;
         let kg = 1.0 - (-DT * if unhurried { 5.0 } else { 9.0 }).exp();
         self.face.gaze[0] += (gx_target - self.face.gaze[0]) * kg;
@@ -3206,6 +3330,8 @@ impl RustNukumi {
             NukumiMood::Sleepy => 0.30f32.max(0.30 * self.sultry),
             _ => script_look.max(0.30 * self.sultry).max(WAIT_LID * self.wait),
         };
+        // 見開き lifts every resting lid droop away; 伏し目 lowers the lids to just above half.
+        let lid_to = (lid_to * (1.0 - ew)).max(0.42 * ed);
         self.lid_bias += (lid_to - self.lid_bias) * (1.0 - (-DT * 6.0).exp());
         blink = blink.max(b2).max(b3).max(self.lid_bias).clamp(0.0, 1.0);
 
@@ -3239,7 +3365,13 @@ impl RustNukumi {
             NukumiMood::Smile => 0.22,
             _ => 0.0,
         };
-        let brow_to = accent.max(loud).max(mood_brow).clamp(0.0, 1.0);
+        let brow_to = accent
+            .max(loud)
+            .max(mood_brow)
+            .max(0.85 * ew)
+            .max(flash)
+            .clamp(0.0, 1.0)
+            * (1.0 - 0.7 * ed);
         self.brow += (brow_to - self.brow) * if brow_to > self.brow { 0.25 } else { 0.07 };
 
         // Emphatic mora adds a gentle conversational head beat.
@@ -3262,6 +3394,9 @@ impl RustNukumi {
         self.face.smile += (sm_to.max(self.after_smile * (1.0 - tr_to)) - self.face.smile) * ke;
         self.face.trouble += (tr_to - self.face.trouble) * ke;
         self.face.focus += (fo_to - self.face.focus) * ke;
+        self.face.wide = (ew + 0.35 * flash).min(1.0);
+        self.face.downcast = ed;
+        self.face.think = ek;
 
         // Catchlight twinkle (`kira`).
         if self.kira_t > -1.0 {
@@ -4438,6 +4573,168 @@ mod tests {
         assert!(px_diff(&base, &kira, BOX_X + 240, BOX_Y + 168, BOX_X + 270, BOX_Y + 190) > 15);
         for img in [&smile, &trouble, &focus, &gaze_left, &kira] {
             assert_eq!(region_sum(img, 0, 0, BOX_X, HEIGHT as i32), 0);
+        }
+    }
+
+    /// Dark-pixel centroid (luma < `thr`) in a box: follows lash lines / brows, not skin.
+    fn dark_centroid_y(buf: &[u8], x0: i32, y0: i32, x1: i32, y1: i32, thr: f64) -> f64 {
+        let (mut wy, mut w) = (0.0f64, 0.0f64);
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let i = ((y as usize) * WIDTH + x as usize) * 3;
+                let l = 0.299 * buf[i] as f64 + 0.587 * buf[i + 1] as f64 + 0.114 * buf[i + 2] as f64;
+                if l < thr {
+                    let k = thr - l;
+                    wy += y as f64 * k;
+                    w += k;
+                }
+            }
+        }
+        wy / w.max(1e-6)
+    }
+
+    #[test]
+    fn eye_acting_shapes_lids_and_brows_only_and_keeps_open_half_morphable() {
+        let draw_face = |face: NukumiFace| {
+            let mut rn = RustNukumi::new(assets().unwrap());
+            rn.label_off = true;
+            rn.set_face(face);
+            let mut buf = vec![0u8; FRAME_BYTES];
+            rn.draw_key(&mut buf, BOX_X, BOX_Y, "-", 0.0, 0.0);
+            buf
+        };
+        let base = draw_face(NukumiFace::default());
+        let wide = draw_face(NukumiFace { wide: 1.0, ..Default::default() });
+        let down = draw_face(NukumiFace { downcast: 1.0, ..Default::default() });
+        let think = draw_face(NukumiFace { think: 1.0, ..Default::default() });
+
+        // 見開き: both upper lash lines lift off the iris.
+        for ex in [170, 250] {
+            let y0 = dark_centroid_y(&base, BOX_X + ex - 20, BOX_Y + 162, BOX_X + ex + 20, BOX_Y + 178, 120.0);
+            let y1 = dark_centroid_y(&wide, BOX_X + ex - 20, BOX_Y + 162, BOX_X + ex + 20, BOX_Y + 178, 120.0);
+            assert!(y1 < y0 - 0.4, "wide lifts the lash at eye {ex}: {y0:.2} -> {y1:.2}");
+        }
+        // 伏し目: inner brow ends rise (sorrow).
+        for (bx0, bx1) in [(176, 192), (228, 244)] {
+            let y0 = dark_centroid_y(&base, BOX_X + bx0, BOX_Y + 136, BOX_X + bx1, BOX_Y + 160, 150.0);
+            let y1 = dark_centroid_y(&down, BOX_X + bx0, BOX_Y + 136, BOX_X + bx1, BOX_Y + 160, 150.0);
+            assert!(y1 < y0 - 0.6, "inner brow rises {bx0}: {y0:.2} -> {y1:.2}");
+        }
+        // 考える目: her left brow (screen right) arches up; the other does not.
+        let r0 = dark_centroid_y(&base, BOX_X + 228, BOX_Y + 132, BOX_X + 274, BOX_Y + 160, 150.0);
+        let r1 = dark_centroid_y(&think, BOX_X + 228, BOX_Y + 132, BOX_X + 274, BOX_Y + 160, 150.0);
+        let l0 = dark_centroid_y(&base, BOX_X + 146, BOX_Y + 132, BOX_X + 192, BOX_Y + 160, 150.0);
+        let l1 = dark_centroid_y(&think, BOX_X + 146, BOX_Y + 132, BOX_X + 192, BOX_Y + 160, 150.0);
+        assert!(r1 < r0 - 1.2, "arched brow: {r0:.2} -> {r1:.2}");
+        assert!(l1 > l0 - 0.2, "other brow stays: {l0:.2} -> {l1:.2}");
+
+        // Only the eye/brow band changes: hair, mouth, collar and everything outside stay put.
+        for img in [&wide, &down, &think] {
+            assert!(px_diff(&base, img, BOX_X + 140, BOX_Y + 130, BOX_X + 280, BOX_Y + 200) > 30);
+            assert_eq!(px_diff(&base, img, BOX_X, BOX_Y + 205, BOX_X + 420, BOX_Y + 570), 0);
+            assert_eq!(px_diff(&base, img, BOX_X, BOX_Y, BOX_X + 420, BOX_Y + 120), 0);
+            assert_eq!(region_sum(img, 0, 0, BOX_X, HEIGHT as i32), 0);
+        }
+
+        // Blink sweeps open -> half must stay a vertex morph (no ghosted double lids).
+        let a = assets().unwrap();
+        for face in [
+            NukumiFace { wide: 1.0, ..Default::default() },
+            NukumiFace { downcast: 1.0, ..Default::default() },
+            NukumiFace { think: 1.0, smile: 0.6, ..Default::default() },
+        ] {
+            let o = deform_eyes(a.eyes.get("open").unwrap(), &face, false);
+            let h = deform_eyes(a.eyes.get("half").unwrap(), &face, false);
+            assert!(compatible(&o, &h), "open/half stay morphable under {face:?}");
+        }
+    }
+
+    #[test]
+    fn eye_acting_eases_in_and_out_with_its_own_timing_and_brow_flash_returns() {
+        let mut rn = RustNukumi::new(assets().unwrap());
+        let mut f = 0u64;
+        let mut run = |rn: &mut RustNukumi, frames: u64| {
+            for _ in 0..frames {
+                let lip = LipInput { speaking: true, level: 0.0, spans: &[], t_ms: None, mood: NukumiMood::Calm };
+                let _ = rn.step(f, &lip, BOX_X, BOX_Y);
+                f += 1;
+            }
+        };
+        run(&mut rn, 30);
+        // 見開き: quick in (~80 ms), slower out.
+        rn.set_eye_acting(EyeActing { wide: 1.0, ..Default::default() });
+        run(&mut rn, 3);
+        assert!(rn.face().wide > 0.6, "wide opens fast: {}", rn.face().wide);
+        run(&mut rn, 20);
+        assert!(rn.lid_bias < 0.05, "no resting lid droop while wide: {}", rn.lid_bias);
+        assert!(rn.brow() > 0.6, "brows go up with it: {}", rn.brow());
+        rn.set_eye_acting(EyeActing::default());
+        run(&mut rn, 3);
+        assert!(rn.face().wide > 0.4, "relaxes unhurriedly: {}", rn.face().wide);
+        run(&mut rn, 60);
+        assert!(rn.face().wide < 0.02);
+
+        // 伏し目: sinks slowly; gaze goes down and the lids lower.
+        rn.set_eye_acting(EyeActing { down: 1.0, ..Default::default() });
+        run(&mut rn, 3);
+        assert!(rn.face().downcast < 0.4, "unhurried: {}", rn.face().downcast);
+        run(&mut rn, 60);
+        assert!(rn.face().downcast > 0.95);
+        assert!(rn.face().gaze[1] > 1.5, "looks down: {:?}", rn.face().gaze);
+        assert!(rn.lid_bias > 0.35, "lids lowered: {}", rn.lid_bias);
+
+        // 考える目: eyes drift up and aside.
+        rn.set_eye_acting(EyeActing { think: 1.0, ..Default::default() });
+        run(&mut rn, 60);
+        let g = rn.face().gaze;
+        assert!(g[0] < -1.2 && g[1] < -0.9, "up and aside: {g:?}");
+        assert!(rn.face().think > 0.95 && rn.face().downcast < 0.05);
+
+        // 眉クイ: one quick flash that comes back down by itself.
+        rn.set_eye_acting(EyeActing::default());
+        run(&mut rn, 60);
+        let rest = rn.brow();
+        rn.brow_flash(1.0);
+        run(&mut rn, 6);
+        assert!(rn.brow() > rest + 0.4, "flash up: {rest} -> {}", rn.brow());
+        run(&mut rn, 45);
+        assert!(rn.brow() < rest + 0.1, "back down: {}", rn.brow());
+    }
+
+    /// `RUST_NUKUMI_DUMP=/dir cargo test --release dump_nukumi_eye_acting_sheet -- --ignored`
+    #[test]
+    #[ignore]
+    fn dump_nukumi_eye_acting_sheet() {
+        let Some(dir) = std::env::var_os("RUST_NUKUMI_DUMP") else { return };
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cases: [(&str, EyeActing, bool); 5] = [
+            ("rest", EyeActing::default(), false),
+            ("wide", EyeActing { wide: 1.0, ..Default::default() }, false),
+            ("down", EyeActing { down: 1.0, ..Default::default() }, false),
+            ("think", EyeActing { think: 1.0, ..Default::default() }, false),
+            ("flash", EyeActing::default(), true),
+        ];
+        for (tag, e, flash) in cases {
+            let mut rn = RustNukumi::new(assets().unwrap());
+            rn.label_off = true;
+            rn.set_eye_acting(e);
+            let lip = LipInput { speaking: true, level: 0.0, spans: &[], t_ms: None, mood: NukumiMood::Calm };
+            let frames = 60u64;
+            let mut buf = vec![0u8; FRAME_BYTES];
+            for f in 0..frames {
+                if flash && f == frames - 5 {
+                    rn.brow_flash(1.0);
+                }
+                for px in buf.chunks_mut(3) {
+                    px.copy_from_slice(&[34, 38, 52]);
+                }
+                rn.next_blink = 1e9; // keep the sheet free of random blinks
+                rn.step_and_draw(&mut buf, BOX_X, BOX_Y, f, &lip);
+            }
+            let mut out = format!("P6\n{} {}\n255\n", WIDTH, HEIGHT).into_bytes();
+            out.extend_from_slice(&buf);
+            std::fs::write(dir.join(format!("eye_{tag}.ppm")), out).unwrap();
         }
     }
 
