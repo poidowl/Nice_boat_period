@@ -381,6 +381,7 @@ fn write_state_json(
 
 #[derive(Clone, Debug, Default)]
 struct UtteranceMeta {
+    myna: Option<mini_bunshinkyoku::myna_reaction::Verdict>,
     deryou_row: u64,
     kritik_id: String,
     focus: String,
@@ -448,6 +449,7 @@ impl UtteranceMeta {
             manzai_emotion: String::new(),
             manzai_sfx_cue: String::new(),
             manzai_wav: None,
+            myna: None,
         }
     }
 }
@@ -528,7 +530,7 @@ fn append_air_log(
         .map(|w| format!("\"{}\"", json_escape(w)))
         .collect();
     let line = format!(
-        "{{\"ts\":{},\"ts_ms\":{},\"scene_seq\":{},\"scene_id\":\"{}\",\"exp_id\":\"{}\",\"line_no\":{},\"source\":\"{}\",\"state\":\"{}\",\"speaker\":\"{}\",\"subtitle\":\"{}\",\"fact_status\":\"{}\",\"measured_ts\":{},\"deryou_row\":{},\"kritik_id\":\"{}\",\"focus\":\"{}\",\"topic\":\"{}\",\"beep_words\":[{}],\"theme\":\"{}\",\"mood\":\"{}\",\"prop\":\"{}\",\"blocking\":\"{}\",\"gene\":\"{}\",\"motion_pct\":{:.1}}}\n",
+        "{{\"ts\":{},\"ts_ms\":{},\"scene_seq\":{},\"scene_id\":\"{}\",\"exp_id\":\"{}\",\"line_no\":{},\"source\":\"{}\",\"state\":\"{}\",\"speaker\":\"{}\",\"subtitle\":\"{}\",\"fact_status\":\"{}\",\"measured_ts\":{},\"deryou_row\":{},\"kritik_id\":\"{}\",\"focus\":\"{}\",\"topic\":\"{}\",\"beep_words\":[{}],\"theme\":\"{}\",\"mood\":\"{}\",\"prop\":\"{}\",\"blocking\":\"{}\",\"gene\":\"{}\",\"motion_pct\":{:.1}{}}}\n",
         ts,
         now_ms_val,
         scene_seq,
@@ -551,8 +553,12 @@ fn append_air_log(
         cue.prop.as_str(),
         cue.blocking.as_str(),
         json_escape(&cue.gene_spec),
-        motion_pct
+        motion_pct,
+        meta.myna.map(|v| v.air_fields()).unwrap_or_default()
     );
+    if let Some(v) = meta.myna {
+        eprintln!("[myna] aired {} {}", scene_id, if v.hit() { "hit" } else { "miss" });
+    }
     let air_path = work_dir.join("air_log.jsonl");
     if let Ok(mut f) = OpenOptions::new()
         .create(true)
@@ -2252,6 +2258,14 @@ fn place_gong(
     )
 }
 
+fn allow_myna_mc(work: &Path) -> bool {
+    !mini_bunshinkyoku::m1_meter::night_sleep_mode_active(work)
+        && !mini_bunshinkyoku::m1_meter::night_english_mode_active(work)
+        && std::env::var("TALK_MC").as_deref() != Ok("0")
+        && ["myna_reaction.off", "talk_mc.off", "manzai.off", "manzai_mc.off",
+            "neon.off", "summit.off", "STOP"].iter().all(|f| !work.join(f).exists())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn synth_utterance(
     air_id: u64,
@@ -2273,6 +2287,7 @@ fn synth_utterance(
     astra_rings: bool,
     is_manzai: bool,
     pre_rendered_wav: Option<mini_bunshinkyoku::kuda::TimedUtterance>,
+    myna: Option<mini_bunshinkyoku::myna_reaction::Verdict>,
 ) -> Result<Utterance, String> {
     let mut opts = voices.options_for_with_gene(speaker, &cue.gene_spec);
     if let Some(v) = voice_override {
@@ -2334,7 +2349,13 @@ fn synth_utterance(
     // Mirai scores the host only. Do not silently switch that host's voice
     // if Summit rejects a line; the caller already logs synthesis failures.
     let _ = mini_bunshinkyoku::kuda::take_join_loss();
-    let mut timed = if let Some(wav_ut) = pre_rendered_wav {
+    let mut timed = if let Some(result) = myna {
+        if !opts.talk_mc || state != AirState::Live || night_english || !allow_myna_mc(work_dir)
+            || pre_rendered_wav.is_some() || !beep_readings.is_empty() {
+            return Err("myna_not_live_mc".into());
+        }
+        solo::live_myna_mc(spoken_kana, work_dir, result)?
+    } else if let Some(wav_ut) = pre_rendered_wav {
         wav_ut
     } else if let Some(en_ut) = night_en_timed {
         en_ut
@@ -2364,7 +2385,7 @@ fn synth_utterance(
     } else {
         timed.voice_route
     };
-    let mut voice_track = VoiceTrack { body: route_body, ..Default::default() };
+    let mut voice_track = VoiceTrack { body: route_body, myna_reply: myna.is_some(), ..Default::default() };
     if matches!(route_body, "Genesis / MAXI / FS01" | "Genesis / MAXI + CLAUSE") {
         voice_track.join_loss = mini_bunshinkyoku::kuda::take_join_loss();
     }
@@ -2469,7 +2490,7 @@ fn synth_utterance(
 
     if state == AirState::Live && mini_bunshinkyoku::roles::role_of(speaker) == Role::Mc
         && !spoke_night_english && !used_pre_rendered_wav && timed.beep_ranges.is_empty()
-        && !work_dir.join("mc_ears.off").exists()
+        && myna.is_none() && !work_dir.join("mc_ears.off").exists()
     {
         voice_track.ears = mini_bunshinkyoku::ear_board::prepare(
             work_dir, spoken_kana, &timed.mora_starts_ms, total_ms, sr)
@@ -3513,6 +3534,21 @@ pub(crate) fn main() {
                         ));
                     }
                 }
+                // A revealed bet gets one short aside in a free slot. The
+                // existing text, caption and voice gates still make the call.
+                if queued == 0 && pending.is_empty() {
+                    if let Some(v) = engine.take_myna_reaction() {
+                        if manzai_gate.mc_enabled(Instant::now()) && allow_myna_mc(&cfg.work_dir) {
+                            let (line, en) = v.script();
+                            let mut meta = UtteranceMeta::empty("myna", "myna");
+                            meta.myna = Some(v);
+                            meta.line_no = 1;
+                            meta.manzai_en = en.into();
+                            pending.push_back((mini_bunshinkyoku::roles::MC_NAME.into(),
+                                line.into(), InputSource::Skit, "myna", meta));
+                        }
+                    }
+                }
                 let manzai_hold = pending.is_empty() && manzai_gate.holding(Instant::now());
 
                 if pending.is_empty() && !manzai_hold {
@@ -3776,11 +3812,16 @@ pub(crate) fn main() {
                                 astra_spot::enabled(src_tag, meta.line_no, state),
                                 meta.manzai_seq > 0,
                                 pre_rendered_wav,
+                                meta.myna,
                             ));
                             if meta.manzai_seq > 0 {
                                 manzai_gate.timing(meta.manzai_seq, "synth_end");
                             }
                             match synth_result {
+                                Ok(_) if meta.myna.is_some_and(|v| !engine.reaction_current(v)
+                                    || !allow_myna_mc(&cfg.work_dir) || cfg.repo_dir.join("work/STOP").exists()) => {
+                                    eprintln!("[myna] skipped stale verdict");
+                                }
                                 Ok(mut utt) => {
                                     if !night_sleep_now
                                         && state != AirState::NiceBoat
@@ -3814,6 +3855,7 @@ pub(crate) fn main() {
                                     }
                                     let explicit_gap_ms = meta.manzai_gap_ms;
                                     let explicit_aizuchi = meta.manzai_aizuchi.clone();
+                                    let reaction = meta.myna;
                                     let line_tendon_rate = meta.manzai_voice.as_ref().map(|v| v.rate);
                                     let subtitle_for_aizuchi = subtitle.clone();
                                     let samples_copy = utt.samples.clone();
@@ -3897,6 +3939,9 @@ pub(crate) fn main() {
                                         }
                                     }
                                     engine.enqueue(utt);
+                                    if let Some(v) = reaction {
+                                        eprintln!("[myna] reaction {} queued", if v.hit() { "hit" } else { "miss" });
+                                    }
                                 }
                                 Err(err) => {
                                     eprintln!(
@@ -4794,7 +4839,7 @@ fn manzai_solo_preserves_masks_and_other_speakers() {
             "",
             false,
             spool,
-            None,
+            None, None,
         )
         .unwrap()
     };
@@ -4817,7 +4862,7 @@ fn manzai_solo_preserves_masks_and_other_speakers() {
         "",
         false,
         true,
-        None,
+        None, None,
     );
     assert!(
         matches!(rejected, Err(ref message) if message.starts_with("summit_mc_rejected: unsupported")),
@@ -5197,7 +5242,7 @@ fn summit_mc_caller_accepts_loanwords_and_extended_holds() {
             9, Path::new("scripts"), &work, &bank, AirState::Live, "司会",
             &display, &reading, &[], "", SceneCue::default(), "", None, None, "",
             "", false, true,
-            None,
+            None, None,
         ).unwrap_or_else(|err| panic!("MC line {raw:?}: {err}"))
     };
     for raw in ["ウォーター", "うぉーたー", "ウェブ", "うぇぶ", "ウィンドウズ", "ねぇぇ", "ティ", "シェ"] {

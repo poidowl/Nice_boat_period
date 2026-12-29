@@ -732,6 +732,11 @@ impl ManzaiGate {
         self.voice_on
     }
 
+    pub fn mc_enabled(&mut self, now: Instant) -> bool {
+        self.refresh_switches(now);
+        self.on && self.mc_on
+    }
+
     pub fn enabled(&mut self, now: Instant) -> bool {
         self.refresh_switches(now);
         self.on

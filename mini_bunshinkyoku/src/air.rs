@@ -128,6 +128,7 @@ pub struct FlashFrame {
 /// Labels are generated with the actual PCM, before the line is queued.
 #[derive(Default)]
 pub struct VoiceTrack {
+    pub myna_reply: bool,
     pub ears: Option<Arc<crate::ear_board::Board>>,
     pub join_loss: Option<(u16,u16)>,
     pub body: &'static str,
@@ -556,6 +557,7 @@ struct SharedQueue {
 }
 
 pub struct AirEngine {
+    reactions: Option<crate::myna_reaction::Reactions>,
     shared: Arc<Mutex<SharedQueue>>,
     stop_flag: Arc<AtomicBool>,
     abort_io: Arc<AtomicBool>,
@@ -586,6 +588,8 @@ impl AirEngine {
     pub fn spawn(target: AirTarget, sw_encode: bool, realtime: bool) -> Result<Self, String> {
         let sender = crate::myna::sender()?;
         let blood = sender.is_some();
+        let live_target = !matches!(&target, AirTarget::LocalMp4(_));
+        let react = blood && crate::myna_reaction::enabled(live_target);
         let mut tape = if blood { crate::myna::Tape::open()? } else { None };
         let seq = NEXT_FIFO_SEQ.fetch_add(1, Ordering::Relaxed);
         let fifo_path = PathBuf::from(format!(
@@ -614,7 +618,7 @@ impl AirEngine {
 
         let encoder = resolve_ffmpeg().unwrap_or_else(|| PathBuf::from("ffmpeg"));
         let mut cmd = if let Some(path) = sender.as_ref() {
-            crate::myna::command(path, &encoder, &fifo_path, sw_encode)
+            crate::myna::command(path, &encoder, &fifo_path, sw_encode, react)
         } else {
             let mut cmd = Command::new(encoder);
             cmd.args(["-y", "-loglevel", "warning"])
@@ -745,6 +749,7 @@ impl AirEngine {
             use std::os::unix::process::CommandExt;
             cmd.process_group(0);
         }
+        if react { cmd.stdout(Stdio::piped()); }
         let mut ffmpeg = match cmd.stdin(Stdio::piped()).stderr(Stdio::inherit()).spawn() {
             Ok(child) => child,
             Err(e) => {
@@ -757,6 +762,10 @@ impl AirEngine {
                 return Err(format!("ffmpeg_spawn_failed: {}", e));
             }
         };
+        let reactions = if react {
+            ffmpeg.stdout.take().and_then(crate::myna_reaction::Reactions::open)
+        } else { None };
+        let result_clock = reactions.as_ref().map(|r| r.clock.clone());
         let mut video_in = ffmpeg.stdin.take().ok_or("missing_ffmpeg_stdin")?;
         std::mem::forget(fifo_guard); // AirEngine::shutdown_checked now owns cleanup.
 
@@ -818,6 +827,7 @@ impl AirEngine {
 
             loop {
                 let mut voice_now = "";
+                let mut myna_reply = false;
                 let mut join_loss = None;
                 let mut ear_now = None;
                 let mut playing = false;
@@ -990,6 +1000,7 @@ impl AirEngine {
                                 if fc < active.utt.samples.len() && active.pre_wait_samples == 0 {
                                     let t_ms = (fc as u64 * 1000 / SAMPLE_RATE as u64) as u32;
                                     voice_now = active.utt.voice_track.at(fc);
+                                    myna_reply = active.utt.voice_track.myna_reply;
                                     join_loss = active.utt.voice_track.join_loss;
                                     if fc == 0 && active.sample_cursor > 0 && matches!(voice_now, "Genesis / MAXI / FS01" | "Genesis / MAXI + CLAUSE") {
                                         static FIRST: std::sync::Once = std::sync::Once::new();
@@ -1142,10 +1153,11 @@ impl AirEngine {
                 let meta = if blood {
                     let shield = crate::stage::left_status_on()
                         || ear_hold.as_ref().is_some_and(|(_, until)| frame_idx <= *until)
-                        || crate::roles::role_of(&speaker) == crate::roles::Role::Mc
+                        || (!myna_reply && crate::roles::role_of(&speaker) == crate::roles::Role::Mc)
                         || en_now.as_ref().is_some_and(|card| card.width > crate::layout::CENTRE_W as usize);
                     myna.frame(state == AirState::Live, stage_world.myna_layout(), shield)
                 } else { [0; crate::myna::HEAD] };
+                if let Some(clock) = &result_clock { clock.advance(frame_idx + 1, &meta); }
                 // Send audio first (tiny 1.6 KB packet), then video (2.76 MB frame) onto independent queues
                 if !send_with_stop(&audio_tx, pcm_bytes, &stop_mixer)
                     || !send_with_stop(&video_tx, (meta, frame_buf), &stop_mixer)
@@ -1163,6 +1175,7 @@ impl AirEngine {
         });
 
         Ok(Self {
+            reactions,
             shared,
             stop_flag,
             abort_io,
@@ -1232,6 +1245,18 @@ impl AirEngine {
         st.current.is_some() || !st.queue.is_empty()
     }
 
+    pub fn take_myna_reaction(&mut self) -> Option<crate::myna_reaction::Verdict> {
+        if self.reactions.is_none() || self.queued_or_playing() || self.current_mode().0 != AirState::Live {
+            return None;
+        }
+        self.reactions.as_mut()?.take()
+    }
+
+    pub fn reaction_current(&self, v: crate::myna_reaction::Verdict) -> bool {
+        self.reactions.as_ref().is_some_and(|r| r.clock.current(v))
+            && !self.queued_or_playing() && self.current_mode().0 == AirState::Live
+    }
+
     pub fn is_ffmpeg_alive(&mut self) -> bool {
         matches!(self.ffmpeg.try_wait(), Ok(None))
     }
@@ -1242,6 +1267,7 @@ impl AirEngine {
     }
 
     pub fn trigger_nice_boat(&self, reason: &str) {
+        if let Some(r) = &self.reactions { r.clock.cancel(); }
         let mut st = self.shared.lock().unwrap();
         st.mode = AirState::NiceBoat;
         st.nice_boat_reason = Some(reason.to_string());

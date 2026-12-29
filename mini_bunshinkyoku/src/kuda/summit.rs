@@ -940,7 +940,7 @@ pub(super) fn timed(reading: &str, targets: &[&str]) -> Result<TimedUtterance, S
     timed_station(reading, targets, true)
 }
 fn timed_station(reading: &str, targets: &[&str], allow_whisper: bool) -> Result<TimedUtterance, String> {
-    station_voice(reading, targets, allow_whisper, None)
+    station_voice(reading, targets, allow_whisper, None, None)
 }
 
 #[path = "neon.rs"]
@@ -960,7 +960,13 @@ fn maxi_order(work: &std::path::Path) -> MaxiOrder {
     }
 }
 
-pub(super) fn station_voice(reading: &str, targets: &[&str], allow_whisper: bool, live_work: Option<&std::path::Path>) -> Result<TimedUtterance, String> {
+pub(super) fn station_voice(
+    reading: &str,
+    targets: &[&str],
+    allow_whisper: bool,
+    live_work: Option<&std::path::Path>,
+    myna: Option<crate::myna_reaction::Verdict>,
+) -> Result<TimedUtterance, String> {
     let cleaned = reading.replace(['/', '|'], "、").replace(['\'', '’', '#', '0'], "");
     let text = text::summit_mora_text(&cleaned);
     let sc = score(&text, 1.00)?;
@@ -998,14 +1004,16 @@ pub(super) fn station_voice(reading: &str, targets: &[&str], allow_whisper: bool
     // no-Neon (offline / neon.off) order. Never retry a failed MAXI query.
     let order = live_work.map_or(MaxiOrder::First, maxi_order);
     if live_work.is_some() && kokoro::dm02_requested() {
-        return kokoro::render(&text, &sc.timing, &events);
+        if myna.is_some() { return Err("kokoro_switch".into()); }
+        return kokoro::render(&text, &sc.timing, &events, None);
     }
+    // Only an ordinary line may follow the alternate routes below. Neither
+    // an opt-out nor a Kokoro error should turn a reaction into another voice.
+    if enable_fs01 && order == MaxiOrder::First && live_work.is_some() && kokoro::selected()? {
+        return kokoro::render(&text, &sc.timing, &events, myna);
+    }
+    if myna.is_some() { return Err("kokoro_switch".into()); }
     if enable_fs01 && order == MaxiOrder::First {
-        // A selected Kokoro owns the line, including any error. Only an
-        // intentional opt-out may continue to the existing station routes.
-        if live_work.is_some() && kokoro::selected()? {
-            return kokoro::render(&text, &sc.timing, &events);
-        }
         if let Some(voice) = maxi_voice(&text, &sc.timing, &mut events.clone()) {
             return Ok(voice);
         }

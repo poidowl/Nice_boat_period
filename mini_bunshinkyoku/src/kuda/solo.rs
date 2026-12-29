@@ -10,7 +10,20 @@ pub fn live_mc(reading: &str, targets: &[&str], work: &std::path::Path) -> Resul
     if !targets.is_empty() || work.join("neon.off").exists() {
         return summit_voice_checked(reading, targets);
     }
-    summit::station_voice(reading, targets, true, Some(work))
+    summit::station_voice(reading, targets, true, Some(work), None)
+}
+
+/// A prediction result belongs only to the selected live Kokoro FS01 voice.
+/// An opted-out line must not fall through to an offline or alternate voice.
+pub fn live_myna_mc(
+    reading: &str,
+    work: &std::path::Path,
+    result: crate::myna_reaction::Verdict,
+) -> Result<crate::kuda::TimedUtterance, String> {
+    if work.join("neon.off").try_exists().map_err(|_| "kokoro_switch")? {
+        return Err("kokoro_switch".into());
+    }
+    summit::station_voice(reading, &[], true, Some(work), Some(result))
 }
 
 pub fn summit_voice(reading: &str, targets: &[&str]) -> Option<crate::kuda::TimedUtterance> {

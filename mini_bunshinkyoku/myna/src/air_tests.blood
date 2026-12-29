@@ -32,3 +32,67 @@ test "reject incomplete pairs and out of range clock offsets" {
     }
     assert found
 }
+
+// Run a real take through the learner. Flag intros are enabled as on air.
+fn frame(mut b: myna.learn.Book, state: u8, flags: u8, ops: [u8]) -> str {
+    let h = std.bytes.Bytes.zeroed(HEAD)
+    let p = h.slice_mut(0u64,HEAD)
+    p[4] = state; p[5] = ops.len().to_u8(); p[6] = flags
+    for i in 0u64..ops.len() { p[8u64+i] = ops[i] }
+    let before = b.plays
+    myna.learn.step(mut b,p)
+    let line = std.bytes.Bytes.with_capacity(112u64)
+    reaction(b,before,mut line)
+    line.to_str() catch { std.Malformed { .. } => "invalid" }
+}
+
+fn invite(mut b: myna.learn.Book, n: u64) {
+    let intro: Vec<u8> = [18u8,22u8]
+    let rows: Vec<u8> = [1u8,4u8,3u8,1u8,4u8,3u8,1u8]
+    let quiet: Vec<u8> = Vec.new()
+    assert frame(mut b,1u8,4u8,intro).is_empty() && b.prelude > 0u64
+    assert frame(mut b,1u8,4u8,rows).is_empty()
+    for _i in 0u64..n { assert frame(mut b,1u8,4u8,quiet).is_empty() }
+}
+
+test "opt-in sender, first visible verdict only, frozen counts even on a burst" {
+    let a: Vec<str> = ["--myna-react-v1","ffmpeg","/tmp/test.pcm","cpu","file","/tmp/test.mp4"]
+    assert valid(a)
+    let b = myna.learn.empty()
+    invite(mut b,50u64)
+    let burst: Vec<u8> = [2u8,4u8,3u8,17u8]
+    assert frame(mut b,1u8,4u8,burst) == "MYR1 53 4 2 2 2\n"
+    assert b.last == 3u64 && b.recap > myna.learn.REPLAY && b.wins == 0u64
+    let quiet: Vec<u8> = Vec.new()
+    for _i in 0u64..myna.learn.REVEAL + myna.learn.REPLAY + myna.learn.LESSON {
+        assert frame(mut b,1u8,4u8,quiet).is_empty()
+    }
+    let hit = myna.learn.empty()
+    invite(mut hit,50u64)
+    let target: Vec<u8> = [4u8]
+    assert frame(mut hit,1u8,4u8,target) == "MYR1 53 4 4 2 2\n"
+    assert hit.wins == 1u64
+}
+
+test "no reaction to private, demo, protected, cut or interrupted verdicts" {
+    let target: Vec<u8> = [4u8]
+    let quiet: Vec<u8> = Vec.new()
+    let fast = myna.learn.empty()
+    invite(mut fast,49u64)
+    assert frame(mut fast,1u8,4u8,target).is_empty() && fast.matched > 0u64
+    let demo = myna.learn.empty()
+    invite(mut demo,50u64)
+    assert frame(mut demo,1u8,6u8,target).is_empty() && demo.plays == 1u64
+    assert frame(mut demo,1u8,4u8,quiet).is_empty()
+    let shield = myna.learn.empty()
+    invite(mut shield,50u64)
+    assert frame(mut shield,2u8,4u8,target).is_empty()
+    let cuts: Vec<u8> = [16u8,18u8,19u8,20u8,21u8,23u8,25u8,26u8,27u8,28u8]
+    for i in 0u64..cuts.len() {
+        let b = myna.learn.empty()
+        invite(mut b,50u64)
+        let interrupted: Vec<u8> = [4u8,cuts[i]]
+        assert frame(mut b,1u8,4u8,interrupted).is_empty() && b.plays == 1u64
+        assert frame(mut b,1u8,4u8,quiet).is_empty()
+    }
+}

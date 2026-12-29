@@ -8,7 +8,7 @@ extern service Studio {
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
     let a = std.os.args()
-    if a.len() != 0u64 && (a[0].eq("--myna-v1") || a[0].eq("--probe") ||
+    if a.len() != 0u64 && (a[0].eq("--myna-v1") || a[0].eq("--myna-react-v1") || a[0].eq("--probe") ||
         a[0].eq("--audit") || a[0].eq("--raw")) {
         return myna.dispatch(a.view_of())
     }
