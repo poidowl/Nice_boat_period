@@ -2035,6 +2035,8 @@ pub enum Chord {
     Pondering,
     /// 言いかけ: the lips part as if to speak and the brows lift a little (a line that never came).
     Unsaid,
+    /// 飲み込む: lips press to one side, lids lower and the head dips once (a line kept inside).
+    Swallow,
 }
 
 /// 九官鳥の答え合わせを、Kokoro の MIND（TTS-LABO Genesis `concepts/akina/neon/mind.mjs`
@@ -2063,31 +2065,61 @@ impl Appraisal {
     }
 }
 
+/// 答え合わせのあと、声がどうなったか（呼び出し側が分かった時点で切り替える）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Voicing {
+    /// まだ決まってへん（返事の番を待っている）。
+    Pending,
+    /// 声が出た（出ている）。口は口パクに任せる。
+    Spoken,
+    /// 声を出す機会を逃した。`at` はそれが確定した、公開判定からの秒。
+    Skipped { at: f32 },
+}
+
 /// 答え合わせを受けた顔の和音（`t` は公開判定を受けてからの秒）。驚きが先に跳ねて引き、
 /// 一拍おいて気持ち（感情価）が満ちる。自信満々で当たれば得意げ、自信なしで当たれば驚いて
 /// から本物の笑顔、自信満々で外れれば驚いてからしんみり、自信なしで外れれば困り笑い。
-/// `voiced == false`（声を出す機会を逃した）なら、言いかけた口が開いて閉じる。
-/// 約 3.2 秒で余韻に入り、ゆっくり戻る。どの瞬間に呼ぶかは呼び出し側が決める。
-pub fn reaction_chords(a: Appraisal, t: f32, voiced: bool) -> [(Chord, f32); 4] {
+///
+/// 声を出さなかったときの演技: 返事を待つ間（`Pending`）は言おうとして口がわずかに開く。
+/// 声が出れば（`Spoken`）そのまま口パクへ渡す。逃したと確定したら（`Skipped`）口を閉じて
+/// 言葉を飲み込み（小さくうなずき、まぶたが下がる）、外に出せなかった気持ちは声にした時より
+/// 長く顔に残る。言いかけを先に決め打ちせず、確定した出来事だけで切り替える。
+pub fn reaction_chords(a: Appraisal, t: f32, voice: Voicing) -> [(Chord, f32); 5] {
     if t < 0.0 {
-        return [(Chord::None, 0.0); 4];
+        return [(Chord::None, 0.0); 5];
     }
     let ar = a.arousal().clamp(0.0, 1.0);
     let jolt = ar * if t < 0.45 { 1.0 } else { (-(t - 0.45) / 0.5).exp() };
     let x = ((t - 0.15) / 0.4).clamp(0.0, 1.0);
-    let after = if t < 3.2 { 1.0 } else { (-(t - 3.2) / 0.8).exp() };
+    // Spoken feelings settle ~3.2 s after the verdict. An unsaid one stays 3.2 s past the moment
+    // it was swallowed and fades more slowly.
+    let (hold, tau) = match voice {
+        Voicing::Skipped { at } => (at.max(0.0) + 3.2, 1.4),
+        _ => (3.2, 0.8),
+    };
+    let after = if t < hold { 1.0 } else { (-(t - hold) / tau).exp() };
     let feel = x * x * (3.0 - 2.0 * x) * after;
     let (main, side) = if a.won {
         ((Chord::Joy, (0.4 + 0.6 * ar) * feel), (Chord::Proud, 0.9 * (1.0 - ar) * feel))
     } else {
         ((Chord::Sorrow, (0.25 + 0.75 * ar) * feel), (Chord::WrySmile, 0.9 * (1.0 - ar) * feel))
     };
-    let unsaid = if !voiced && (0.55..1.05).contains(&t) {
-        0.9 * (std::f32::consts::PI * (t - 0.55) / 0.5).sin()
-    } else {
-        0.0
+    let ready = ((t - 0.4) / 0.25).clamp(0.0, 1.0); // drawing breath to answer
+    let (unsaid, swallow) = match voice {
+        Voicing::Pending => (0.8 * ready, 0.0),
+        Voicing::Spoken => (0.0, 0.0),
+        Voicing::Skipped { at } => {
+            let since = t - at;
+            let close = if since < 0.0 { 1.0 } else { (1.0 - since / 0.25).max(0.0) };
+            let gulp = if (0.0..0.9).contains(&since) {
+                (std::f32::consts::PI * since / 0.9).sin()
+            } else {
+                0.0
+            };
+            (0.8 * ready * close, gulp)
+        }
     };
-    [(Chord::Surprise, jolt), main, side, (Chord::Unsaid, unsaid)]
+    [(Chord::Surprise, jolt), main, side, (Chord::Unsaid, unsaid), (Chord::Swallow, swallow)]
 }
 
 /// Per-part targets of a chord (all 0..1 except `tilt` in radians and `nod` in px).
@@ -2119,6 +2151,7 @@ impl Chord {
             Chord::WrySmile => ChordMix { smile: 0.5, trouble: 0.65, cheek: 0.3, tilt: -0.014, ..z },
             Chord::Pondering => ChordMix { think: 1.0, smirk: 0.25, tilt: 0.020, ..z },
             Chord::Unsaid => ChordMix { gape: 0.6, brow: 0.15, wide: 0.1, ..z },
+            Chord::Swallow => ChordMix { smirk: 0.35, lid: 0.18, nod: 1.4, ..z },
         }
     }
 }
@@ -5423,7 +5456,7 @@ mod tests {
         assert!((sure_miss.arousal() - 0.75).abs() < 1e-6 && sure_miss.valence() == -1.0);
         assert!((unsure_miss.arousal() - 0.25).abs() < 1e-6);
         let get = |a: Appraisal, t: f32, c: Chord| {
-            reaction_chords(a, t, true).iter().filter(|x| x.0 == c).map(|x| x.1).sum::<f32>()
+            reaction_chords(a, t, Voicing::Spoken).iter().filter(|x| x.0 == c).map(|x| x.1).sum::<f32>()
         };
         // The jolt comes first and is bigger when the result was unexpected.
         assert!(get(unsure_hit, 0.1, Chord::Surprise) > 0.7 && get(unsure_hit, 0.1, Chord::Joy) < 0.05);
@@ -5433,12 +5466,21 @@ mod tests {
         assert!(get(sure_hit, 1.5, Chord::Proud) > get(sure_hit, 1.5, Chord::Joy) * 0.9);
         assert!(get(sure_miss, 1.5, Chord::Sorrow) > get(sure_miss, 1.5, Chord::WrySmile));
         assert!(get(unsure_miss, 1.5, Chord::WrySmile) > get(unsure_miss, 1.5, Chord::Sorrow));
-        // The afterglow lets go, and only a missed chance to speak shows an unsaid mouth.
+        // The afterglow lets go once the line is spoken.
         assert!(get(unsure_hit, 7.0, Chord::Joy) < 0.05);
-        assert!(get(unsure_hit, 0.8, Chord::Unsaid) == 0.0);
-        let unsaid = reaction_chords(unsure_hit, 0.8, false)[3];
-        assert!(unsaid.0 == Chord::Unsaid && unsaid.1 > 0.8);
-        assert!(reaction_chords(unsure_hit, 1.2, false)[3].1 == 0.0);
+        // Silence: waiting for a turn parts the lips a little; nothing is decided in advance.
+        let at = |v: Voicing, t: f32, c: Chord| {
+            reaction_chords(unsure_hit, t, v).iter().filter(|x| x.0 == c).map(|x| x.1).sum::<f32>()
+        };
+        assert!(at(Voicing::Pending, 0.2, Chord::Unsaid) == 0.0);
+        assert!(at(Voicing::Pending, 1.0, Chord::Unsaid) > 0.7);
+        assert!(at(Voicing::Spoken, 1.0, Chord::Unsaid) == 0.0);
+        // A confirmed skip closes the mouth, swallows once, and the unsaid feeling lingers.
+        let skip = Voicing::Skipped { at: 2.2 };
+        assert!(at(skip, 2.0, Chord::Unsaid) > 0.7 && at(skip, 2.0, Chord::Swallow) == 0.0);
+        assert!(at(skip, 2.6, Chord::Unsaid) == 0.0 && at(skip, 2.6, Chord::Swallow) > 0.6);
+        assert!(at(skip, 4.5, Chord::Joy) > 0.8, "kept inside, it stays on the face");
+        assert!(at(skip, 4.5, Chord::Joy) > at(Voicing::Spoken, 4.5, Chord::Joy) + 0.3);
         // Blends add up per part but stay inside one chord's range.
         let mut rn = RustNukumi::new(assets().unwrap());
         rn.set_chords(&[(Chord::Surprise, 0.7), (Chord::Joy, 0.6), (Chord::Unsaid, 1.0)]);
