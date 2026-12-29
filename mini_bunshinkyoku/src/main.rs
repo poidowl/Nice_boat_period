@@ -2385,7 +2385,7 @@ fn synth_utterance(
     } else {
         timed.voice_route
     };
-    let mut voice_track = VoiceTrack { body: route_body, myna_reply: myna.is_some(), ..Default::default() };
+    let mut voice_track = VoiceTrack { body: route_body, myna_reply: myna, ..Default::default() };
     if matches!(route_body, "Genesis / MAXI / FS01" | "Genesis / MAXI + CLAUSE") {
         voice_track.join_loss = mini_bunshinkyoku::kuda::take_join_loss();
     }
@@ -3429,7 +3429,30 @@ pub(crate) fn main() {
                 }
             }
 
+            if let Some(id) = engine.skipped_myna() {
+                in_flight_logs.remove(&id);
+                eprintln!("[myna] skipped stale before playback");
+            }
+            if in_flight_logs.values().any(|l| l.meta.myna.is_some())
+                && (!allow_myna_mc(&cfg.work_dir) || !manzai_gate.mc_enabled(Instant::now())) {
+                engine.cancel_myna();
+            }
             let queued = engine.queued_len();
+            // Service a visible result even when two ordinary lines have been
+            // prepared ahead. Never remove an actor's line or cut into speech.
+            let aside = if pending.is_empty() && !spot_due {
+                engine.take_myna_reaction().filter(|_| manzai_gate.mc_enabled(Instant::now())
+                    && allow_myna_mc(&cfg.work_dir))
+            } else { None };
+            if let Some(v) = aside {
+                let (line, en) = v.script();
+                let mut meta = UtteranceMeta::empty("myna", "myna");
+                meta.myna = Some(v);
+                meta.line_no = 1;
+                meta.manzai_en = en.into();
+                pending.push_back((mini_bunshinkyoku::roles::MC_NAME.into(),
+                    line.into(), InputSource::Skit, "myna", meta));
+            }
             // Prepare the FIFO head while one line is queued, even when it follows the MC.
             let ahead = if queued == 1 && pending.is_empty() && !spot_due
                 && !mini_bunshinkyoku::m1_meter::night_english_mode_active(&cfg.work_dir)
@@ -3438,7 +3461,7 @@ pub(crate) fn main() {
             {
                 manzai_gate.take_next(Instant::now())
             } else { None };
-            if queued == 0 || ahead.is_some() {
+            if queued == 0 || ahead.is_some() || aside.is_some() {
                 if ahead.is_none() && pending.is_empty() {
                     if let Ok(c_batch) = comment_rep_rx.try_recv() {
                         for (idx, (s, r)) in c_batch.lines.into_iter().enumerate() {
@@ -3532,21 +3555,6 @@ pub(crate) fn main() {
                             ml.kind.src_tag(),
                             meta,
                         ));
-                    }
-                }
-                // A revealed bet gets one short aside in a free slot. The
-                // existing text, caption and voice gates still make the call.
-                if queued == 0 && pending.is_empty() {
-                    if let Some(v) = engine.take_myna_reaction() {
-                        if manzai_gate.mc_enabled(Instant::now()) && allow_myna_mc(&cfg.work_dir) {
-                            let (line, en) = v.script();
-                            let mut meta = UtteranceMeta::empty("myna", "myna");
-                            meta.myna = Some(v);
-                            meta.line_no = 1;
-                            meta.manzai_en = en.into();
-                            pending.push_back((mini_bunshinkyoku::roles::MC_NAME.into(),
-                                line.into(), InputSource::Skit, "myna", meta));
-                        }
                     }
                 }
                 let manzai_hold = pending.is_empty() && manzai_gate.holding(Instant::now());
@@ -3818,7 +3826,7 @@ pub(crate) fn main() {
                                 manzai_gate.timing(meta.manzai_seq, "synth_end");
                             }
                             match synth_result {
-                                Ok(_) if meta.myna.is_some_and(|v| !engine.reaction_current(v)
+                                Ok(_) if meta.myna.is_some() && (!manzai_gate.mc_enabled(Instant::now())
                                     || !allow_myna_mc(&cfg.work_dir) || cfg.repo_dir.join("work/STOP").exists()) => {
                                     eprintln!("[myna] skipped stale verdict");
                                 }
@@ -3938,9 +3946,15 @@ pub(crate) fn main() {
                                             );
                                         }
                                     }
-                                    engine.enqueue(utt);
                                     if let Some(v) = reaction {
+                                        if !engine.enqueue_myna(utt) {
+                                            in_flight_logs.remove(&air_id);
+                                            eprintln!("[myna] skipped stale verdict");
+                                            continue;
+                                        }
                                         eprintln!("[myna] reaction {} queued", if v.hit() { "hit" } else { "miss" });
+                                    } else {
+                                        engine.enqueue(utt);
                                     }
                                 }
                                 Err(err) => {
