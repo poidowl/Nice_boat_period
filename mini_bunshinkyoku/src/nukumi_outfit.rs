@@ -435,6 +435,40 @@ pub fn baked_looks(assets_dir: &Path) -> Vec<Look> {
         .collect()
 }
 
+/// 特別ローテ（銀英伝コーディング配信向け）の衣装キー列。通常ローテから外し、この5着だけで回す。
+/// `<work>/rust_nukumi_special.off` を置く（または `RUST_NUKUMI_SPECIAL=0`）と通常ローテ全着へ戻る。
+pub const SPECIAL_ROTATION: &[&str] = &[
+    "ginga_admiral",
+    "ginga_alliance",
+    "ginga_pilot",
+    "ginga_lady",
+    "ginga_noble",
+];
+
+fn special_env_allows() -> bool {
+    std::env::var("RUST_NUKUMI_SPECIAL").as_deref() != Ok("0")
+}
+
+/// Active rotation ring for this cursor: the special 5-outfit ring unless switched off via
+/// `<work>/rust_nukumi_special.off` or `RUST_NUKUMI_SPECIAL=0` (or none of its looks are baked).
+pub fn rotation_looks(paths: &NukumiPaths) -> Vec<Look> {
+    let baked = baked_looks(&paths.assets_dir);
+    let off = paths
+        .state_file
+        .parent()
+        .is_some_and(|d| d.join("rust_nukumi_special.off").exists());
+    if special_env_allows() && !off {
+        let special: Vec<Look> = SPECIAL_ROTATION
+            .iter()
+            .filter_map(|&k| baked.iter().find(|l| l.key == k).copied())
+            .collect();
+        if !special.is_empty() {
+            return special;
+        }
+    }
+    baked
+}
+
 /// Persistent wardrobe cursor: one step forward on each new on-air script, wrapping.
 #[derive(Clone, Debug)]
 pub struct OutfitCursor {
@@ -446,12 +480,12 @@ pub struct OutfitCursor {
 impl OutfitCursor {
     pub fn load(paths: NukumiPaths) -> Self {
         let (mut key, last_script) = read_state(&paths.state_file);
-        let baked = baked_looks(&paths.assets_dir);
-        if baked.is_empty() {
+        let rot = rotation_looks(&paths);
+        if rot.is_empty() {
             key = "gingham".into();
-        } else if !baked.iter().any(|l| l.key == key) {
-            // Unknown or not-yet-baked key after a restart: start at the first baked look.
-            key = baked[0].key.to_string();
+        } else if !rot.iter().any(|l| l.key == key) {
+            // Unknown, not-yet-baked, or outside the active rotation ring: start at the first look in the ring.
+            key = rot[0].key.to_string();
         }
         Self {
             paths,
@@ -480,7 +514,7 @@ impl OutfitCursor {
     ///
     /// The first script after a fresh start (empty last_script) wears the current
     /// outfit and does not advance, so a restart mid-show does not skip a look.
-    /// A later script with a different id advances by 1 (mod N baked looks).
+    /// A later script with a different id advances by 1 (mod N looks in the active ring).
     /// Empty `script_id` (comments, tests) is ignored.
     pub fn note_script(&mut self, script_id: &str) -> bool {
         if script_id.is_empty() {
@@ -509,17 +543,17 @@ impl OutfitCursor {
         advanced
     }
 
-    /// Advance to the next baked look in Canvas order, wrapping. Returns whether the key changed.
+    /// Advance to the next look in the active rotation ring, wrapping. Returns whether the key changed.
     pub fn advance(&mut self) -> bool {
-        let baked = baked_looks(&self.paths.assets_dir);
-        if baked.is_empty() {
+        let rot = rotation_looks(&self.paths);
+        if rot.is_empty() {
             return false;
         }
-        let i = baked
+        let i = rot
             .iter()
             .position(|l| l.key == self.key)
-            .unwrap_or(baked.len() - 1);
-        let next = baked[(i + 1) % baked.len()];
+            .unwrap_or(rot.len() - 1);
+        let next = rot[(i + 1) % rot.len()];
         if next.key == self.key {
             return false;
         }
@@ -1208,7 +1242,8 @@ mod tests {
         assert!(crate::rust_nukumi::load_look(&work, "itsumo").is_some());
         assert!(crate::rust_nukumi::load_look(&work, "april").is_some());
         assert!(crate::rust_nukumi::load_look(&work, "referee").is_some());
-        assert_eq!(baked_looks(&work).len(), 128);
+        assert!(crate::rust_nukumi::load_look(&work, "ginga_admiral").is_some());
+        assert_eq!(baked_looks(&work).len(), 133);
         let _ = std::fs::remove_dir_all(&work);
     }
 
@@ -1227,10 +1262,12 @@ mod tests {
         assert!(look_is_baked(&work, "itsumo"));
         assert!(look_is_baked(&work, "april"));
         assert!(look_is_baked(&work, "referee"));
+        assert!(look_is_baked(&work, "ginga_noble"));
         assert!(crate::rust_nukumi::load_look(&work, "itsumo").is_some());
         assert!(crate::rust_nukumi::load_look(&work, "april").is_some());
         assert!(crate::rust_nukumi::load_look(&work, "referee").is_some());
-        assert_eq!(baked_looks(&work).len(), 128);
+        assert!(crate::rust_nukumi::load_look(&work, "ginga_noble").is_some());
+        assert_eq!(baked_looks(&work).len(), 133);
         let _ = std::fs::remove_dir_all(&work);
     }
 
@@ -1273,7 +1310,7 @@ mod tests {
     #[test]
     fn catalog_has_canvas_looks_in_source_order_with_exact_names() {
         let l = looks();
-        assert_eq!(l.len(), 128, "Canvasぬくみ LOOKS is 128 entries");
+        assert_eq!(l.len(), 133, "Canvasぬくみ LOOKS is 133 entries (128 + 5 special)");
         assert_eq!(
             l[0],
             Look {
@@ -1293,16 +1330,16 @@ mod tests {
         assert_eq!(
             l.last().copied(),
             Some(Look {
-                key: "referee",
-                name: "リングのレフェリー",
-                name_en: "Ring referee",
+                key: "ginga_noble",
+                name: "帝国貴族風",
+                name_en: "Imperial aristocrat style",
             })
         );
         // No invented aliases: every name is the Canvas string, and keys are unique.
         let mut keys: Vec<_> = l.iter().map(|x| x.key).collect();
         keys.sort();
         keys.dedup();
-        assert_eq!(keys.len(), 128);
+        assert_eq!(keys.len(), 133);
     }
 
     #[test]
@@ -1378,16 +1415,25 @@ mod tests {
             look_is_baked(&paths.assets_dir, "border"),
             "packs must be visible via for_air(crate_dir)"
         );
-        let mut cur = OutfitCursor::load(paths);
-        assert_eq!(cur.key(), "gingham");
+        let mut cur = OutfitCursor::load(paths.clone());
+        assert_eq!(cur.key(), "ginga_admiral");
         assert!(!cur.note_script("shelf:one"));
-        assert_eq!(cur.key(), "gingham");
+        assert_eq!(cur.key(), "ginga_admiral");
         assert!(
             cur.note_script("shelf:two"),
             "must advance when packs live at <crate>/assets/rust_nukumi"
         );
-        assert_eq!(cur.key(), "border");
+        assert_eq!(cur.key(), "ginga_alliance");
+        // Switching off the special rotation restores the full catalog ring (gingham -> border).
+        let work_norm = test_work_dir("for_air_crate_norm");
+        std::fs::write(work_norm.join("rust_nukumi_special.off"), b"").unwrap();
+        let mut norm = OutfitCursor::load(NukumiPaths::for_air(&crate_dir, &work_norm));
+        assert_eq!(norm.key(), "gingham");
+        assert!(!norm.note_script("shelf:one"));
+        assert!(norm.note_script("shelf:two"));
+        assert_eq!(norm.key(), "border");
         let _ = std::fs::remove_dir_all(&work);
+        let _ = std::fs::remove_dir_all(&work_norm);
     }
 
     #[test]
@@ -1413,8 +1459,8 @@ mod tests {
     fn cursor_advances_in_canvas_order_and_wraps() {
         let work = test_work_dir("wrap");
         let mut cur = OutfitCursor::load(NukumiPaths::for_tests(&work));
-        let baked = baked_looks(&cur.paths.assets_dir);
-        assert!(!baked.is_empty());
+        let ring = rotation_looks(&cur.paths);
+        assert!(!ring.is_empty());
         // First script wears the current look and does not advance.
         let start = cur.key().to_string();
         assert!(!cur.note_script("shelf:skit_a"));
@@ -1425,26 +1471,57 @@ mod tests {
         assert_eq!(cur.key(), start);
         // A new script steps one look forward (skipping any unbaked keys).
         let did = cur.note_script("shelf:skit_b");
-        if baked.len() == 1 {
+        if ring.len() == 1 {
             assert!(!did);
             assert_eq!(cur.key(), start);
         } else {
             assert!(did);
             assert_ne!(cur.key(), start);
-            let i0 = baked.iter().position(|l| l.key == start).unwrap();
-            assert_eq!(cur.key(), baked[(i0 + 1) % baked.len()].key);
+            let i0 = ring.iter().position(|l| l.key == start).unwrap();
+            assert_eq!(cur.key(), ring[(i0 + 1) % ring.len()].key);
         }
         // Empty id (comments) is ignored.
         let mid = cur.key().to_string();
         assert!(!cur.note_script(""));
         assert_eq!(cur.key(), mid);
         // Wrap: walk the rest of the ring back to start.
-        let n = baked.len();
+        let n = ring.len();
         let already = if start == mid { 0 } else { 1 };
         for k in 0..(n - already) {
             cur.note_script(&format!("shelf:wrap_{k}"));
         }
         assert_eq!(cur.key(), start);
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn special_rotation_replaces_normal_ring_and_off_switch_restores_all_looks() {
+        let work = test_work_dir("special_rot");
+        let paths = NukumiPaths::for_tests(&work);
+        // Even if the persisted state holds a normal-rotation outfit from before, load() jumps
+        // straight into the 5-outfit special rotation.
+        std::fs::write(&paths.state_file, "look=fuyu\nscript=shelf:old\n").unwrap();
+        let mut cur = OutfitCursor::load(paths.clone());
+        assert_eq!(cur.key(), "ginga_admiral");
+        let mut seen = vec![cur.key().to_string()];
+        for i in 0..5 {
+            assert!(cur.note_script(&format!("shelf:ep_{i}")));
+            seen.push(cur.key().to_string());
+        }
+        assert_eq!(
+            seen,
+            vec![
+                "ginga_admiral",
+                "ginga_alliance",
+                "ginga_pilot",
+                "ginga_lady",
+                "ginga_noble",
+                "ginga_admiral",
+            ]
+        );
+        // Placing rust_nukumi_special.off restores the full 133-look rotation without restart.
+        std::fs::write(work.join("rust_nukumi_special.off"), b"").unwrap();
+        assert_eq!(rotation_looks(&paths).len(), 133);
         let _ = std::fs::remove_dir_all(&work);
     }
 

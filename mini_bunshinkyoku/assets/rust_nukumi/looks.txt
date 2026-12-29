@@ -128,3 +128,8 @@ heel	プロレスのヒール	Pro wrestling heel
 babyface	プロレスのベビーフェイス	Pro wrestling babyface
 ringann	リングアナウンサー	Ring announcer
 referee	リングのレフェリー	Ring referee
+ginga_admiral	帝国将官風	Imperial admiral style
+ginga_alliance	同盟軍服風	Alliance uniform style
+ginga_pilot	艦載機パイロット風	Starfighter pilot style
+ginga_lady	帝国貴婦人風	Imperial noblewoman style
+ginga_noble	帝国貴族風	Imperial aristocrat style

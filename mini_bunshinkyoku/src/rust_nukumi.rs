@@ -60,7 +60,7 @@ pub fn load_look(assets_dir: &Path, key: &str) -> Option<Arc<Assets>> {
 /// Looks whose headwear / veil / mask covers her side hair, so a loose strand makes no sense there.
 /// The automatic check in [`strand_fit`] catches most of these; this names the ones it can't
 /// tell apart from hair (e.g. a hair-coloured bonnet).
-const STRAND_OFF_LOOKS: &[&str] = &["abaya", "luchador", "sparring", "dutch"];
+const STRAND_OFF_LOOKS: &[&str] = &["abaya", "luchador", "sparring", "dutch", "ginga_pilot"];
 
 const LAYERS_TXT: &str = include_str!("../assets/rust_nukumi/gingham.rnk");
 const PARTS_TXT: &str = include_str!("../assets/rust_nukumi/gingham_parts.txt");
