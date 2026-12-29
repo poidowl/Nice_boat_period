@@ -852,6 +852,7 @@ impl AirEngine {
             let mut pcm_chunk = vec![0i16; SAMPLES_PER_FRAME];
             let mut frame_idx = 0u64;
             let mut stage_world = StageWorld::new();
+            let mut credit_voice = "";
             let mut myna = crate::myna::Gate::new();
             let mut bridge_cursor = 0usize;
             stage_world.enable_rust_nukumi();
@@ -1006,6 +1007,11 @@ impl AirEngine {
                                     filled = wait_n;
                                 }
                                 let fc = active.sample_cursor;
+                                // Follow the same line as the popup, including its entrance lead.
+                                // Keep the last route through an idle exit, never over another line.
+                                credit_voice = if crate::roles::role_of(&active.utt.speaker) == crate::roles::Role::Mc {
+                                    active.utt.voice_track.at(fc)
+                                } else { "" };
                                 if filled < SAMPLES_PER_FRAME && active.sample_cursor < active.utt.samples.len() {
                                     let room = SAMPLES_PER_FRAME - filled;
                                     let end = (active.sample_cursor + room).min(active.utt.samples.len());
@@ -1150,7 +1156,16 @@ impl AirEngine {
                 if crate::stage::left_status_on() {
                     crate::interview_status::draw(&mut frame_buf);
                 }
-                crate::m1_meter::draw_with_voice(&mut frame_buf, frame_idx, voice_now);
+                if state == AirState::NiceBoat || !voice_now.is_empty() && voice_now != credit_voice {
+                    credit_voice = "";
+                }
+                let popup = &stage_world.mc_popup;
+                if popup.hidden() && voice_now.is_empty() {
+                    credit_voice = "";
+                }
+                let visibility = if popup.hidden() { 1.0 } else { popup.visual() };
+                crate::m1_meter::draw_credit(&mut frame_buf, credit_voice, visibility);
+                crate::m1_meter::draw(&mut frame_buf, frame_idx);
                 if state != AirState::NiceBoat {
                     crate::christmas::draw(&mut frame_buf, frame_idx);
                 }

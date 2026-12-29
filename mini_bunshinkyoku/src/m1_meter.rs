@@ -774,19 +774,6 @@ pub fn paint_build_stamp(buf: &mut [u8], text: &str) -> Option<(i32, i32, i32, i
 
 const AIERU_LABEL: &str = "機械学習素材提供　VOICEVOX:あいえるたん";
 
-fn aieru_active() -> Option<bool> {
-    use crate::manzai::json_str;
-    let home = PathBuf::from(std::env::var_os("HOME")?).join(".local/share/nukumi-genesis");
-    let pointer = std::fs::read_to_string(home.join("engines/Genesis.json")).ok()?;
-    let active = pointer.split_once("\"active\"")?.1.split_once('}')?.0;
-    let key = json_str(active, "kokoro")?;
-    if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    let profile = std::fs::read_to_string(home.join("kokoro-pairs").join(format!("{key}.json"))).ok()?;
-    Some(json_str(&profile, "credit")? == "VOICEVOX:あいえるたん")
-}
-
 const CREDIT_CELL: i32 = 20;
 
 fn credit_advance(i: usize) -> i32 {
@@ -797,9 +784,14 @@ fn credit_width() -> i32 {
     AIERU_LABEL.chars().map(glyph_index).map(credit_advance).sum::<i32>() + STAMP_PAD_X * 2
 }
 
-fn paint_aieru_credit(buf: &mut [u8]) {
-    let mut x = STAMP_PAD_X;
-    fill_rect(buf, 0, STAMP_Y, credit_width(), STAMP_H, STAMP_BACK, 220);
+pub(crate) fn draw_credit(buf: &mut [u8], voice: &str, visibility: f32) {
+    if !matches!(voice, "Genesis / Kokoro / FS01 / Aieru" | "Genesis / Kokoro / FS01 / Aieru / EN+DE") || visibility <= 0.0 {
+        return;
+    }
+    let width = credit_width();
+    let left = ((visibility - 1.0) * width as f32).round() as i32;
+    let mut x = left + STAMP_PAD_X;
+    fill_rect(buf, left, STAMP_Y, width, STAMP_H, STAMP_BACK, 220);
     for i in AIERU_LABEL.chars().map(glyph_index) {
         draw_glyph_scaled(buf, i, x, STAMP_Y + (STAMP_H - CREDIT_CELL) / 2, STAMP_TEXT, CREDIT_CELL);
         x += credit_advance(i);
@@ -808,10 +800,6 @@ fn paint_aieru_credit(buf: &mut [u8]) {
 
 /// Draws whatever is switched on. Cheap: one tiny struct copy, two small blits.
 pub fn draw(buf: &mut [u8], frame_idx: u64) {
-    draw_with_voice(buf, frame_idx, "");
-}
-
-pub fn draw_with_voice(buf: &mut [u8], frame_idx: u64, voice: &str) {
     if frame_idx % FPS as u64 == 0 {
         refresh_file_switches();
     }
@@ -820,16 +808,6 @@ pub fn draw_with_voice(buf: &mut [u8], frame_idx: u64, voice: &str) {
     }
     if clock_on() {
         paint_clock(buf, &jst_now());
-    }
-    // Follow an in-flight MC line across the time boundary, including Japanese fallback.
-    let credit = match voice {
-        "MC / EN-KOE1 Night" => false,
-        "Genesis / Kokoro / FS01 / Aieru" | "Genesis / Kokoro / FS01 / Aieru / EN+DE" => true,
-        _ => WORK_DIR.get().is_some_and(|dir| !night_english_mode_active(dir))
-            && aieru_active() == Some(true),
-    };
-    if credit {
-        paint_aieru_credit(buf);
     }
     if stamp_on() {
         let (latest, _) = current_labels();
@@ -982,6 +960,36 @@ mod tests {
         for (wd, ch) in "日月火水木金土".chars().enumerate() {
             assert_eq!(GLYPHS.chars().nth(WEEKDAY_GLYPH[wd]), Some(ch));
         }
+    }
+
+    #[test]
+    fn credit_tracks_popup_pixels_and_voice() {
+        let blank = blank();
+        let mut buf = blank.clone();
+        let mut popup = crate::layout::McPopup::default();
+        let route = "Genesis / Kokoro / FS01 / Aieru";
+        for other in ["", "House Band", "MC / EN-KOE1 Night", "Genesis / Kokoro / FS01 / Tsumugi"] {
+            draw_credit(&mut buf, other, 1.0);
+            assert_eq!(buf, blank);
+        }
+        let mut widths = Vec::new();
+        for frame in 0..80 {
+            popup.tick(frame < 25, None, frame);
+            buf.copy_from_slice(&blank);
+            draw_credit(&mut buf, route, popup.visual());
+            let row = &buf[STAMP_Y as usize * WIDTH*3..][..WIDTH*3];
+            let width = row.chunks_exact(3).take_while(|p| *p != [7; 3]).count() as i32;
+            assert_eq!(width, (popup.visual()*credit_width() as f32).round() as i32);
+            widths.push(width);
+        }
+        assert!(widths[0] > 0 && widths[0] < widths[24]);
+        assert_eq!(widths[24], credit_width());
+        assert!(widths[55..].iter().any(|&w| w>0 && w<credit_width()));
+        assert_eq!(buf, blank);
+        draw_credit(&mut buf, route, 1.0);
+        let mut title = blank.clone();
+        draw_credit(&mut title, "Genesis / Kokoro / FS01 / Aieru / EN+DE", 1.0);
+        assert_eq!(buf, title);
     }
 
     #[test]
