@@ -824,7 +824,7 @@ pub fn draw_with_voice(buf: &mut [u8], frame_idx: u64, voice: &str) {
     // Follow an in-flight MC line across the time boundary, including Japanese fallback.
     let credit = match voice {
         "MC / EN-KOE1 Night" => false,
-        "Genesis / Kokoro / FS01 / Aieru" => true,
+        "Genesis / Kokoro / FS01 / Aieru" | "Genesis / Kokoro / FS01 / Aieru / EN+DE" => true,
         _ => WORK_DIR.get().is_some_and(|dir| !night_english_mode_active(dir))
             && aieru_active() == Some(true),
     };

@@ -940,7 +940,7 @@ pub(super) fn timed(reading: &str, targets: &[&str]) -> Result<TimedUtterance, S
     timed_station(reading, targets, true)
 }
 fn timed_station(reading: &str, targets: &[&str], allow_whisper: bool) -> Result<TimedUtterance, String> {
-    station_voice(reading, targets, allow_whisper, None, None)
+    station_voice(reading, targets, allow_whisper, None, None, None)
 }
 
 #[path = "neon.rs"]
@@ -966,6 +966,7 @@ pub(super) fn station_voice(
     allow_whisper: bool,
     live_work: Option<&std::path::Path>,
     myna: Option<crate::myna_reaction::Verdict>,
+    caption: Option<&str>,
 ) -> Result<TimedUtterance, String> {
     let cleaned = reading.replace(['/', '|'], "、").replace(['\'', '’', '#', '0'], "");
     let text = text::summit_mora_text(&cleaned);
@@ -1005,12 +1006,12 @@ pub(super) fn station_voice(
     let order = live_work.map_or(MaxiOrder::First, maxi_order);
     if live_work.is_some() && kokoro::dm02_requested() {
         if myna.is_some() { return Err("kokoro_switch".into()); }
-        return kokoro::render(&text, &sc.timing, &events, None);
+        return kokoro::render(&text, &sc.timing, &events, None, None);
     }
     // Only an ordinary line may follow the alternate routes below. Neither
     // an opt-out nor a Kokoro error should turn a reaction into another voice.
     if enable_fs01 && order == MaxiOrder::First && live_work.is_some() && kokoro::selected()? {
-        return kokoro::render(&text, &sc.timing, &events, myna);
+        return kokoro::render(&text, &sc.timing, &events, myna, caption);
     }
     if myna.is_some() { return Err("kokoro_switch".into()); }
     if enable_fs01 && order == MaxiOrder::First {
