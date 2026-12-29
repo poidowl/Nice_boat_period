@@ -135,15 +135,7 @@ pub(crate) fn star_chart(buf: &mut [u8], frame: u64, studio_left: i32) {
 }
 
 // Faces and gestures are composited afterward. Coordinates share the actor's anchor and scale.
-fn armor(
-    buf: &mut [u8],
-    x: i32,
-    y: i32,
-    scale: f32,
-    points: &[(i32, i32)],
-    color: [u8; 3],
-    studio_left: i32,
-) {
+fn armor(buf: &mut [u8], x: i32, y: i32, scale: f32, points: &[(i32, i32)], color: [u8; 3]) {
     let mut verts = [(0, 0); 8];
     let polygon = &mut verts[..points.len()];
     for ((px, py), &(u, v)) in polygon.iter_mut().zip(points) {
@@ -162,15 +154,14 @@ fn armor(
                 right = right.max(edge);
             }
         }
-        let left = left.max(studio_left);
-        let right = right.min(studio_left + CENTRE_W - 1);
+        // Like the face, keep overscan pixels until the camera crops the scene.
         if left <= right {
             fill_rect(buf, left, row, right - left + 1, 1, color, 255);
         }
     }
 }
 
-pub(crate) fn mac(buf: &mut [u8], x: i32, y: i32, scale: f32, studio_left: i32) {
+pub(crate) fn mac(buf: &mut [u8], x: i32, y: i32, scale: f32) {
     // The pale side planes flare toward the near, right-hand bow.
     let panels: &[(&[(i32, i32)], [u8; 3])] = &[
         (
@@ -236,7 +227,7 @@ pub(crate) fn mac(buf: &mut [u8], x: i32, y: i32, scale: f32, studio_left: i32) 
         ),
     ];
     for &(points, color) in panels {
-        armor(buf, x, y, scale, points, color, studio_left);
+        armor(buf, x, y, scale, points, color);
     }
 }
 
@@ -308,7 +299,7 @@ pub(crate) fn pc(buf: &mut [u8], x: i32, y: i32, scale: f32, studio_left: i32) {
         ),
     ];
     for &(points, color) in panels {
-        armor(buf, x, y, scale, points, color, studio_left);
+        armor(buf, x, y, scale, points, color);
     }
     // Antenna cluster rises from the aft machinery, clear of the bow face.
     let point = |u: i32, v: i32| {
@@ -390,7 +381,7 @@ mod tests {
         let start = std::time::Instant::now();
         for f in 0..600 {
             star_chart(&mut frame, f, STUDIO_X0);
-            mac(&mut frame, 985, 265, 0.95, STUDIO_X0);
+            mac(&mut frame, 985, 265, 0.95);
             pc(&mut frame, 1137, 265, 0.9, STUDIO_X0);
             std::hint::black_box(&frame);
         }

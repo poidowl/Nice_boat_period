@@ -1451,7 +1451,7 @@ impl StageWorld {
         let rx = view_x(self.robo_x, self.camera_x) + dx;
         let ry = self.robo_y as i32 + company_bow_dy;
         if fleet_on {
-            crate::fleet::mac(buf, nx, ny, self.nukumi_scale * MAC_SIZE_BOOST, studio_left);
+            crate::fleet::mac(buf, nx, ny, self.nukumi_scale * MAC_SIZE_BOOST);
             crate::fleet::pc(buf, rx, ry, self.robo_scale, studio_left);
         }
         let mac_avatar = !fleet_on
@@ -5550,8 +5550,11 @@ fn view_x(world_x: f32, camera_x: f32) -> i32 {
 fn sample_bilinear(src: &[u8], x: f32, y: f32) -> [u8; 3] {
     let max_x = (WIDTH - 1) as f32;
     let max_y = (HEIGHT - 1) as f32;
-    let x = x.clamp(0.0, max_x);
-    let y = y.clamp(0.0, max_y);
+    // A pull-back can see beyond the rendered set. Use the surrounding
+    // matte there; pinning the sample to an edge pixel smears set details.
+    if x < 0.0 || x > max_x || y < 0.0 || y > max_y {
+        return SIDE_FILL;
+    }
     let x0 = x.floor() as usize;
     let y0 = y.floor() as usize;
     let x1 = (x0 + 1).min(WIDTH - 1);
@@ -6769,6 +6772,38 @@ mod tests {
             cyan_r > 1500 && skin_r < 400,
             "ロボアンカ should fill the viewfinder, skin={skin_r} cyan={cyan_r}"
         );
+    }
+
+    #[test]
+    fn pullback_keeps_a_circle_round_and_never_repeats_the_canvas_edges() {
+        let cx = CROP_CENTRE_X + crate::layout::STUDIO_DX;
+        let cy = FACING_Y as i32;
+        for zoom in [ZOOM_PUSH, 1.12, 0.86, ZOOM_PULL] {
+            let mut frame = vec![0; FRAME_BYTES];
+            for y in cy - 21..=cy + 21 {
+                for x in cx - 21..=cx + 21 {
+                    if (x - cx).pow(2) + (y - cy).pow(2) <= 20 * 20 {
+                        blend_px(&mut frame, x, y, [255; 3], 255);
+                    }
+                }
+            }
+            fill_rect(&mut frame, 0, 0, WIDTH as i32, 1, [255, 0, 0], 255);
+            fill_rect(&mut frame, WIDTH as i32 - 1, 1, 1, HEIGHT as i32 - 1, [0, 255, 0], 255);
+            let mut world = StageWorld::new();
+            world.camera_zoom = zoom;
+            world.apply_viewfinder_zoom(&mut frame, crate::layout::STUDIO_DX);
+            let at = |x: i32, y: i32| -> &[u8] {
+                let idx = (y as usize * WIDTH + x as usize) * 3;
+                &frame[idx..idx + 3]
+            };
+            let horizontal = (cx - 40..=cx + 40).filter(|&x| at(x, cy)[0] > 127).count();
+            let vertical = (cy - 40..=cy + 40).filter(|&y| at(cx, y)[0] > 127).count();
+            assert!(horizontal > 0 && horizontal.abs_diff(vertical) <= 1, "zoom={zoom}: {horizontal}×{vertical}");
+            if zoom < 0.9 {
+                assert_eq!(at(cx, 0), SIDE_FILL);
+                assert_eq!(at(crate::layout::STUDIO_X1 - 1, cy), SIDE_FILL);
+            }
+        }
     }
 
     #[test]
