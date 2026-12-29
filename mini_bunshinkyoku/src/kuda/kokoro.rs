@@ -106,7 +106,7 @@ thread_local! {
     static WARM: std::cell::RefCell<Option<std::process::Child>> = const { std::cell::RefCell::new(None) };
 }
 
-fn fs01(input: String) -> Result<(Vec<u8>, &'static str), &'static str> {
+fn fs01(input: String, caption: Option<&str>) -> Result<(Vec<u8>, &'static str), &'static str> {
     let start = Instant::now();
     let timeout = crate::air::mc_budget();
     if input.len() > 16384 || input.contains('\n') { return Err("kokoro_request"); }
@@ -118,7 +118,10 @@ fn fs01(input: String) -> Result<(Vec<u8>, &'static str), &'static str> {
         let mut tx = child.stdin.take().unwrap();
         let mut rx = child.stdout.take().unwrap();
         let (send, recv) = std::sync::mpsc::channel();
-        let work = input.clone();
+        // The one-shot fallback still receives the original kana-only request.
+        let work = caption.filter(|s| s.len() <= 2048).map(|s|
+            format!(r#"{{"caption":"{}","reading":{}}}"#, crate::manzai::json_escape(s), input)
+        ).filter(|s| s.len() <= 16384 && !s.contains('\n')).unwrap_or_else(|| input.clone());
         let deadline = start + timeout;
         let job = thread::Builder::new().spawn(move || {
             let result = (|| -> std::io::Result<_> {
@@ -300,7 +303,8 @@ fn to_24k(x: Vec<f32>) -> Option<Vec<i16>> {
 
 fn decode(data: &[u8], timing: &[TimedMora], events: &[MoraEvent]) -> Option<TimedUtterance> {
     let word = |i: usize| Some(u32::from_le_bytes(data.get(i..i + 4)?.try_into().ok()?) as usize);
-    if data.get(..4)? != b"KKR1" {
+    let title = data.get(..4)? == b"KKT1";
+    if !title && data.get(..4)? != b"KKR1" {
         return None;
     }
     let (n, ticks) = (word(4)?, word(8)?);
@@ -316,10 +320,29 @@ fn decode(data: &[u8], timing: &[TimedMora], events: &[MoraEvent]) -> Option<Tim
     let mut events = events.to_vec();
     let mut starts = Vec::with_capacity(n);
     let mut prev = 0;
+    let mut foreign = Vec::new();
+    let mut last_foreign = None;
     for (i, (m, e)) in timing.iter().zip(events.iter_mut()).enumerate() {
         let a = 12 + i * 24;
         let (from, to) = (word(a)?, word(a + 4)?);
         let (left, c, mid, end) = (word(a + 8)?, word(a + 12)?, word(a + 16)?, word(a + 20)?);
+        // A zero consonant boundary cannot occur in KKR1 (leading pad).
+        // KKT1 uses it only for the contiguous title, with a mouth ID in mid.
+        if title && c == 0 {
+            if from != m.source.start || to != m.source.end || left == 0 || left < prev
+                || end <= left || end >= ticks || last_foreign.is_some_and(|last| last != i || left != prev) {
+                return None;
+            }
+            let shape = *["-", "a", "i", "u", "e", "o", "n", "f", "w", "s", "sh", "t", "r"].get(mid)?;
+            foreign.push(crate::kuda::MouthSpan {
+                start_ms: (left * 10) as u32, end_ms: (end * 10) as u32, shape, depth: 1.0,
+            });
+            e.raw.clear();
+            starts.push((left * 10) as u32);
+            last_foreign = Some(i + 1);
+            prev = end;
+            continue;
+        }
         if from != m.source.start
             || to != m.source.end
             || !(prev <= left && left <= c && c < mid && mid < end && end <= ticks)
@@ -330,7 +353,7 @@ fn decode(data: &[u8], timing: &[TimedMora], events: &[MoraEvent]) -> Option<Tim
         {
             return None;
         }
-        if i > 0 && ((timing[i - 1].source.end == from) != (prev == left)) {
+        if i > 0 && last_foreign != Some(i) && ((timing[i - 1].source.end == from) != (prev == left)) {
             return None;
         }
         prev = end;
@@ -343,6 +366,12 @@ fn decode(data: &[u8], timing: &[TimedMora], events: &[MoraEvent]) -> Option<Tim
         // This station score never requests pronunciation variants.
         e.devoiced = false;
     }
+    if title && foreign.is_empty() { return None; }
+    let mut mouth = mouth_spans(&events, 0);
+    if title {
+        mouth.extend(foreign);
+        mouth.sort_by_key(|span| span.start_ms);
+    }
     let x = data[12 + n * 24..]
         .chunks_exact(4)
         .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
@@ -353,7 +382,7 @@ fn decode(data: &[u8], timing: &[TimedMora], events: &[MoraEvent]) -> Option<Tim
         voice_route: ROUTE,
         beep_ranges: vec![],
         mora_starts_ms: starts,
-        mouth: mouth_spans(&events, 0),
+        mouth,
     })
 }
 
@@ -387,6 +416,7 @@ pub(super) fn render(
     timing: &[TimedMora],
     events: &[MoraEvent],
     myna: Option<Verdict>,
+    caption: Option<&str>,
 ) -> Result<TimedUtterance, String> {
     if !PathBuf::from(std::env::var_os("KOKORO_DIR").ok_or("kokoro_config")?).is_absolute()
         || std::env::var_os("KOKORO_LAWS_SHA256").is_none()
@@ -412,13 +442,17 @@ pub(super) fn render(
         let timeout = Duration::from_millis((2500 + events.len() as u64 * 100).min(20000));
         request_node(input, include_str!("kokoro_start.cjs"), timeout)?
     } else {
-        fs01(input)?
+        fs01(input, caption)?
     };
+    let title = packet.starts_with(b"KKT1");
+    if title && (caption.is_none() || dm02 || route != AIERU || myna.is_some()) {
+        return Err("kokoro_packet".into());
+    }
     let mut decoded = decode(&packet, timing, events).ok_or("kokoro_packet")?;
     if dm02 {
         decoded.voice_route = DM02_ROUTE;
     } else {
-        decoded.voice_route = route;
+        decoded.voice_route = if title { "Genesis / Kokoro / FS01 / Aieru / EN+DE" } else { route };
     }
     Ok(decoded)
 }
@@ -445,6 +479,28 @@ mod tests {
             is_phrase_start: false,
             is_phrase_end: false,
             is_utt_end: false,
+        }
+    }
+
+    #[test]
+    fn bilingual_packet_keeps_source_offsets_and_phone_mouth() {
+        let timing = super::super::score("あ、あ", 1.).unwrap().timing;
+        let events = [vowel(), vowel()];
+        let mut packet = b"KKT1".to_vec();
+        for n in [2u32, 9, 0, 3, 1, 0, 9, 4, 6, 9, 5, 5, 6, 8] {
+            packet.extend_from_slice(&n.to_le_bytes());
+        }
+        packet.resize(60 + 9 * 480 * 4, 0);
+        packet[60 + 480 * 4..64 + 480 * 4].copy_from_slice(&1f32.to_le_bytes());
+        let read = |bytes: &[u8]| decode(bytes, &timing, &events);
+        let v = read(&packet).unwrap();
+        assert_eq!(v.mora_starts_ms, [10, 50]);
+        assert_eq!(v.mouth[0].shape, "s");
+        assert_eq!(v.mouth[1].shape, "a");
+        for (i, bad) in [(12, 1), (28, 13), (32, 6), (2, b'R')] {
+            let mut broken = packet.clone();
+            broken[i] = bad;
+            assert!(read(&broken).is_none());
         }
     }
 
@@ -501,7 +557,7 @@ mod tests {
         assert_eq!(expected.1, AIERU);
         for _ in 0..3 {
             let start = Instant::now();
-            let got = fs01(input.into()).unwrap();
+            let got = fs01(input.into(), None).unwrap();
             eprintln!("FS01 {:?}", start.elapsed());
             assert!(got == expected);
         }
