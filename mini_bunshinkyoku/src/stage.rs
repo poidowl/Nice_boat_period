@@ -5073,8 +5073,13 @@ fn wrap_register_lines(text: &str, max_w: i32, max_rows: usize) -> Vec<String> {
 
 pub fn coop_topic_lines(c: &crate::selfportrait::CoopNow) -> (String, String) {
     if c.topic_en.is_empty() {
-        let ja = if c.topic_ja.is_empty() { "お題を決めとるところ".to_string() } else { c.topic_ja.clone() };
-        (ja, COOP_TOPIC_WAIT_EN.to_string())
+        // The English heading contains only ASCII. A Japanese-only title is still decided.
+        const WAIT_JA: &str = "お題を決めとるところ";
+        if c.topic_ja.is_empty() || c.topic_ja == WAIT_JA {
+            (WAIT_JA.to_string(), COOP_TOPIC_WAIT_EN.to_string())
+        } else {
+            (format!("お題：{}", c.topic_ja), String::new())
+        }
     } else {
         (format!("お題：{}", c.topic_ja), format!("Theme: {}", c.topic_en))
     }
@@ -5094,7 +5099,8 @@ fn draw_coop_topic(buf: &mut [u8]) {
     let (ja, en) = coop_topic_lines(&c);
     let x0 = crate::layout::CENTRE_X0;
     let max_w = crate::layout::CENTRE_W - 16;
-    if crate::air::blood_enabled() {
+    // With no English title, keep the Japanese plate below instead of flashing it once.
+    if crate::air::blood_enabled() && !en.is_empty() {
         let en = if en.is_ascii() { en } else { COOP_TOPIC_WAIT_EN.to_string() };
         let line_h = 24;
         let flash = !c.topic_ja.is_empty() && topic_flash(now.saturating_duration_since(c.topic_started).as_millis());
@@ -7653,6 +7659,17 @@ mod layout_p1206_tests {
         let x0 = crate::layout::CENTRE_X0 + 8;
         let drawn = crate::nukumi_outfit::draw_ui_text_fit(&mut buf, WIDTH as i32, HEIGHT as i32, x0, 28, &en, [255, 255, 255], crate::layout::CENTRE_W - 16);
         assert!(drawn > 0 && drawn <= crate::layout::CENTRE_W - 16, "{en}: {drawn}");
+        let fixed = crate::selfportrait::CoopNow {
+            topic_ja: "アスターテ会戦".into(), topic_en: String::new(), ..c.clone()
+        };
+        let (title, second) = coop_topic_lines(&fixed);
+        assert_eq!(title, "お題：アスターテ会戦");
+        assert!(second.is_empty());
+        assert!(title.chars().all(|ch| crate::nukumi_outfit::text_width_cjk(&ch.to_string()) > 0));
+        assert_eq!(crate::nukumi_outfit::draw_ui_text_wrap(
+            &mut buf, WIDTH as i32, HEIGHT as i32, x0, COOP_TOPIC_Y + 2, &title,
+            [237, 242, 247], crate::layout::CENTRE_W - 16, 22, 4,
+        ), 1);
         let wait = crate::selfportrait::CoopNow { topic_ja: "お題を決めとるところ".into(), topic_en: String::new(), ..c };
         assert_eq!(coop_topic_lines(&wait), ("お題を決めとるところ".to_string(), COOP_TOPIC_WAIT_EN.to_string()));
         // The stacked caption (model, spec, tok/s) ends above the M1 meter.
