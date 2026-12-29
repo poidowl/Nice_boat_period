@@ -1402,6 +1402,12 @@ impl StageWorld {
             }
         }
 
+        let fleet_on = crate::fleet::enabled(frame_idx);
+        let studio_left = CROP_CENTRE_X - CROP_HALF_W + dx;
+        if fleet_on {
+            crate::fleet::star_chart(buf, frame_idx, studio_left);
+        }
+
         // Studio desk
         fill_rect(buf, col0, 470, WIDTH as i32 - col0, 250, [20, 24, 38], 228);
         let desk_line = desk_line_for(cue.theme);
@@ -1442,7 +1448,14 @@ impl StageWorld {
         } else {
             0.0
         };
-        let mac_avatar = avatar_live
+        let rx = view_x(self.robo_x, self.camera_x) + dx;
+        let ry = self.robo_y as i32 + company_bow_dy;
+        if fleet_on {
+            crate::fleet::mac(buf, nx, ny, self.nukumi_scale * MAC_SIZE_BOOST, studio_left);
+            crate::fleet::pc(buf, rx, ry, self.robo_scale, studio_left);
+        }
+        let mac_avatar = !fleet_on
+            && avatar_live
             && self.avatars.draw(
                 buf,
                 Who::Mac,
@@ -1464,6 +1477,7 @@ impl StageWorld {
                 if is_nukumi { mouth_open } else { 0.0 },
                 eff_cast_mood,
                 frame_idx,
+                fleet_on,
             );
         }
         if let Some(t) = crate::selfportrait::mac_typing(std::time::Instant::now()) {
@@ -1471,9 +1485,8 @@ impl StageWorld {
         }
 
         // 3. Render ロボアンカ with spring scale, ColdData HUD visor & audio equalizer
-        let rx = view_x(self.robo_x, self.camera_x) + dx;
-        let ry = self.robo_y as i32 + company_bow_dy;
-        let pc_avatar = avatar_live
+        let pc_avatar = !fleet_on
+            && avatar_live
             && self.avatars.draw(
                 buf,
                 Who::Pc,
@@ -1503,6 +1516,7 @@ impl StageWorld {
                 state,
                 eff_robo_cue,
                 frame_idx,
+                fleet_on,
             );
         }
         if self.night_sleep_on && self.studio_sign_on {
@@ -2292,9 +2306,11 @@ fn draw_nukumi(
     mouth_open: f32,
     mood: ActingMood,
     frame_idx: u64,
+    fleet: bool,
 ) {
     // The all-in-one is drawn a little larger than the tower's unit so the pair reads at stream size.
     let scale = scale * MAC_SIZE_BOOST;
+    let (face_scale, face_y) = if fleet { (scale * 0.72, ny as f32 + 76.0 * scale) } else { (scale, ny as f32 - 6.0 * scale) };
     let s = |v: i32| scale_i(v, scale);
     let dim = if active { 255 } else { 215 };
     let rage = active && mood == ActingMood::RageBeep;
@@ -2302,26 +2318,32 @@ fn draw_nukumi(
     let screen = hex(0x14171C);
     let glow = hex(0xEAF6FF);
     let white = hex(0xFFFFFF);
-    let mut p = Pen { buf, ox: nx as f32 - 120.0 * scale, oy: ny as f32 - 6.0 * scale, k: scale };
+    let mut p = Pen { buf, ox: nx as f32 - 120.0 * face_scale + if fleet { 57.0 * scale } else { 0.0 }, oy: face_y, k: face_scale };
 
-    // Feet, shell and the gleam along the top.
-    p.rrect(52.0, 174.0, 40.0, 30.0, 14.0, hex(0xC9CED6), dim);
-    p.rrect(148.0, 174.0, 40.0, 30.0, 14.0, hex(0xC9CED6), dim);
-    p.rrect(8.0, 6.0, 224.0, 176.0, 44.0, hex(0xEEF0F3), dim);
-    p.rrect(60.0, 10.0, 120.0, 4.0, 2.0, hex(0xFAFBFC), dim);
+    if !fleet {
+        // Feet, shell and the gleam along the top.
+        p.rrect(52.0, 174.0, 40.0, 30.0, 14.0, hex(0xC9CED6), dim);
+        p.rrect(148.0, 174.0, 40.0, 30.0, 14.0, hex(0xC9CED6), dim);
+        p.rrect(8.0, 6.0, 224.0, 176.0, 44.0, hex(0xEEF0F3), dim);
+        p.rrect(60.0, 10.0, 120.0, 4.0, 2.0, hex(0xFAFBFC), dim);
 
-    // Chin band: yellow with black tiger stripes (Osaka), and a gap in the middle for the light.
-    p.rrect(40.0, 150.0, 160.0, 22.0, 11.0, hex(0xFFD21F), dim);
-    for sx in [56.0, 72.0, 88.0, 147.0, 163.0, 179.0] {
-        p.rrect_rot(sx, 153.0, 5.0, 16.0, 2.0, 18.0, sx + 2.0, 161.0, hex(0x1A1A1A), dim);
+        // Chin band: yellow with black tiger stripes (Osaka), and a gap in the middle for the light.
+        p.rrect(40.0, 150.0, 160.0, 22.0, 11.0, hex(0xFFD21F), dim);
+        for sx in [56.0, 72.0, 88.0, 147.0, 163.0, 179.0] {
+            p.rrect_rot(sx, 153.0, 5.0, 16.0, 2.0, 18.0, sx + 2.0, 161.0, hex(0x1A1A1A), dim);
+        }
+
     }
 
     // Screen face (the edge goes red when she is raging) and a faint glare.
     let frame = hex(0x8B5A2B);
     let lens = if rage { screen } else { hex(0x1A2029) };
-    p.rrect(26.0, 20.0, 188.0, 118.0, 24.0, if rage { hex(0x7F1D1D) } else { hex(0x2A2E36) }, 255);
-    p.rrect(31.0, 25.0, 178.0, 108.0, 20.0, screen, 255);
-    p.ellipse(64.0, 42.0, 26.0, 6.0, -18.0, hex(0x20252D), 255);
+    if !fleet {
+        p.rrect(26.0, 20.0, 188.0, 118.0, 24.0, if rage { hex(0x7F1D1D) } else { hex(0x2A2E36) }, 255);
+        p.rrect(31.0, 25.0, 178.0, 108.0, 20.0, screen, 255);
+        p.ellipse(64.0, 42.0, 26.0, 6.0, -18.0, hex(0x20252D), 255);
+
+    }
 
     // Tortoiseshell glasses: pushed up onto the forehead when raging ("Okoru de shikashi!").
     let gy = if rage { -24.0 } else { 0.0 };
@@ -2356,6 +2378,9 @@ fn draw_nukumi(
         p.rrect_rot(138.0, 39.0, 28.0, 5.0, 2.0, -14.0, 152.0, 41.0, glow, 255);
     }
 
+    if fleet {
+        p.circle(120.0, 88.0, 3.5, [180, 198, 208], 255);
+    }
     // Cheeks.
     p.ellipse(64.0, 102.0, 11.0, 6.0, 0.0, hex(0xFF8FA3), 255);
     p.ellipse(176.0, 102.0, 11.0, 6.0, 0.0, hex(0xFF8FA3), 255);
@@ -2364,7 +2389,7 @@ fn draw_nukumi(
     // it opens downward with the voice; at rest the tongue peeks out of the corner.
     let lip = if rage { hex(0xF87171) } else { glow };
     p.ellipse(126.0, 106.0, 17.0, 10.0, -10.0, lip, 255);
-    p.ellipse(121.0, 99.0, 22.0, 10.0, -10.0, screen, 255);
+    p.ellipse(121.0, 99.0, 22.0, 10.0, -10.0, if fleet { [56, 71, 85] } else { screen }, 255);
     let open = if active { mouth_open.clamp(0.0, 1.0) } else { 0.0 };
     if open > 0.02 {
         p.ellipse(127.0, 108.0, 16.0, 4.0 + 10.0 * open, -10.0, lip, 255);
@@ -2374,9 +2399,12 @@ fn draw_nukumi(
         p.ellipse(134.0, 111.0, 6.0, 4.0, -10.0, hex(0xFF6B81), 255);
     }
 
-    // Chin light: white like a sleep light, red when raging.
-    p.circle(120.0, 161.0, 9.0, hex(0x1A1A1A), dim);
-    p.circle(120.0, 161.0, 4.0, if rage { hex(0xEF4444) } else { white }, 255);
+    if !fleet {
+        // Chin light: white like a sleep light, red when raging.
+        p.circle(120.0, 161.0, 9.0, hex(0x1A1A1A), dim);
+        p.circle(120.0, 161.0, 4.0, if rage { hex(0xEF4444) } else { white }, 255);
+
+    }
 
     if sleepy {
         let zy = ny - s(8) - ((frame_idx % 45) as i32);
@@ -2496,6 +2524,7 @@ fn draw_robo_anka(
     state: AirState,
     cue: &SceneCue,
     frame_idx: u64,
+    fleet: bool,
 ) {
     let s = |v: i32| scale_i(v, scale);
     let beep = state == AirState::Beep;
@@ -2516,17 +2545,21 @@ fn draw_robo_anka(
     };
     let glow = if beep { [253, 224, 71] } else { hex(0x67E8F9) };
     let well = hex(0x0C0E14);
-    let panel = hex(0x14161C);
+    let panel = if fleet { [39, 48, 42] } else { hex(0x14161C) };
     let white = hex(0xFFFFFF);
-    let mut p = Pen { buf, ox: rx as f32 - 100.0 * scale, oy: ry as f32 - 126.0 * scale, k: scale };
+    let (face_scale, face_y) = if fleet { (scale * 0.78, ry as f32 + 86.0 * scale) } else { (scale, ry as f32 - 126.0 * scale) };
+    let mut p = Pen { buf, ox: rx as f32 - 100.0 * face_scale - if fleet { 60.0 * scale } else { 0.0 }, oy: face_y, k: face_scale };
 
-    // Feet, power button, case, the gleam on its top edge and the tinted glass front.
-    p.rrect(36.0, 314.0, 30.0, 14.0, 5.0, hex(0x15171C), 255);
-    p.rrect(134.0, 314.0, 30.0, 14.0, 5.0, hex(0x15171C), 255);
-    p.rrect(140.0, 3.0, 20.0, 8.0, 3.0, hex(0x4A4F5A), 255);
-    p.rrect(22.0, 8.0, 156.0, 312.0, 14.0, hex(0x262A33), 255);
-    p.rrect(44.0, 11.0, 112.0, 3.0, 1.0, hex(0x3A3F4A), 255);
-    p.rrect(30.0, 18.0, 140.0, 294.0, 10.0, panel, 255);
+    if !fleet {
+        // Feet, power button, case, the gleam on its top edge and the tinted glass front.
+        p.rrect(36.0, 314.0, 30.0, 14.0, 5.0, hex(0x15171C), 255);
+        p.rrect(134.0, 314.0, 30.0, 14.0, 5.0, hex(0x15171C), 255);
+        p.rrect(140.0, 3.0, 20.0, 8.0, 3.0, hex(0x4A4F5A), 255);
+        p.rrect(22.0, 8.0, 156.0, 312.0, 14.0, hex(0x262A33), 255);
+        p.rrect(44.0, 11.0, 112.0, 3.0, 1.0, hex(0x3A3F4A), 255);
+        p.rrect(30.0, 18.0, 140.0, 294.0, 10.0, panel, 255);
+
+    }
 
     // Eyes: two intake fans. The blades spin while it talks; the iris sits on top, looking a little inward.
     let spin = if active { frame_idx as f32 * 8.0 } else { 0.0 };
@@ -2553,6 +2586,9 @@ fn draw_robo_anka(
     p.rrect_rot(48.0, 30.0, 38.0, 6.0, 3.0, -tilt, 67.0, 33.0, hex(0xEAF6FF), 255);
     p.rrect_rot(114.0, 30.0, 38.0, 6.0, 3.0, tilt, 133.0, 33.0, hex(0xEAF6FF), 255);
 
+    if fleet {
+        p.circle(100.0, 98.0, 3.5, [138, 172, 143], 255);
+    }
     // Cheeks.
     p.ellipse(46.0, 116.0, 10.0, 5.0, 0.0, hex(0xFF8FA3), 255);
     p.ellipse(154.0, 116.0, 10.0, 5.0, 0.0, hex(0xFF8FA3), 255);
@@ -2565,32 +2601,35 @@ fn draw_robo_anka(
     p.rrect(76.0, 104.0, 48.0, 18.0, 0.0, panel, 255);
     p.rrect(80.0, 120.0, 40.0, 3.0, 1.0, glow, 255);
 
-    // Belly: a mid-range graphics card (two fans) with a light bar.
-    p.rrect(40.0, 156.0, 120.0, 48.0, 6.0, hex(0x0A0C10), 255);
-    p.rrect(40.0, 156.0, 120.0, 6.0, 3.0, hex(0x2C303A), 255);
-    for fx in [72.0, 128.0] {
-        p.circle(fx, 182.0, 17.0, hex(0x2C303A), 255);
-        p.circle(fx, 182.0, 14.0, hex(0x0E1016), 255);
-        p.circle(fx, 182.0, 5.0, hex(0x464E5E), 255);
-    }
-    p.rrect(44.0, 200.0, 112.0, 2.0, 0.0, led_col, 255);
+    if !fleet {
+        // Belly: a mid-range graphics card (two fans) with a light bar.
+        p.rrect(40.0, 156.0, 120.0, 48.0, 6.0, hex(0x0A0C10), 255);
+        p.rrect(40.0, 156.0, 120.0, 6.0, 3.0, hex(0x2C303A), 255);
+        for fx in [72.0, 128.0] {
+            p.circle(fx, 182.0, 17.0, hex(0x2C303A), 255);
+            p.circle(fx, 182.0, 14.0, hex(0x0E1016), 255);
+            p.circle(fx, 182.0, 5.0, hex(0x464E5E), 255);
+        }
+        p.rrect(44.0, 200.0, 112.0, 2.0, 0.0, led_col, 255);
 
-    // RGB belt: it flows while the PC is talking, and sits still when it is not.
-    let shift = if active { (frame_idx / 4) as usize } else { 0 };
-    for i in 0..7usize {
-        p.rrect(44.0 + 16.0 * i as f32, 214.0, 14.0, 6.0, 3.0, palette[(i + shift) % 7], 255);
-    }
+        // RGB belt: it flows while the PC is talking, and sits still when it is not.
+        let shift = if active { (frame_idx / 4) as usize } else { 0 };
+        for i in 0..7usize {
+            p.rrect(44.0 + 16.0 * i as f32, 214.0, 14.0, 6.0, 3.0, palette[(i + shift) % 7], 255);
+        }
 
-    // Bottom intake fan (pink in the normal palette), spinning the other way.
-    p.circle(100.0, 266.0, 34.0, palette[6], 255);
-    p.circle(100.0, 266.0, 31.0, well, 255);
-    for b in 0..7 {
-        p.blade(116.0, 266.0, 12.0, 3.0, -spin + b as f32 * 360.0 / 7.0, 25.0, 100.0, 266.0, hex(0x2A3240));
-    }
-    p.circle(100.0, 266.0, 8.0, hex(0x30343E), 255);
+        // Bottom intake fan (pink in the normal palette), spinning the other way.
+        p.circle(100.0, 266.0, 34.0, palette[6], 255);
+        p.circle(100.0, 266.0, 31.0, well, 255);
+        for b in 0..7 {
+            p.blade(116.0, 266.0, 12.0, 3.0, -spin + b as f32 * 360.0 / 7.0, 25.0, 100.0, 266.0, hex(0x2A3240));
+        }
+        p.circle(100.0, 266.0, 8.0, hex(0x30343E), 255);
 
-    // Power light on the button.
-    p.circle(150.0, 7.0, 2.0, led_col, 255);
+        // Power light on the button.
+        p.circle(150.0, 7.0, 2.0, led_col, 255);
+
+    }
 
     // ColdData laser HUD panel floating beside the PC.
     if cold {

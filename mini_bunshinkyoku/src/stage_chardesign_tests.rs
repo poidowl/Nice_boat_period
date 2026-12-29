@@ -7,14 +7,14 @@ fn blank() -> Vec<u8> {
 
 fn mac(active: bool, blink: bool, mouth: f32, mood: ActingMood) -> Vec<u8> {
     let mut b = blank();
-    draw_nukumi(&mut b, NUKUMI_MARK_X as i32, FACING_Y as i32, FACING_SCALE, active, blink, mouth, mood, 7);
+    draw_nukumi(&mut b, NUKUMI_MARK_X as i32, FACING_Y as i32, FACING_SCALE, active, blink, mouth, mood, 7, false);
     b
 }
 
 fn pc(active: bool, blink: bool, mouth: f32, state: AirState, mood: ActingMood, frame: u64) -> Vec<u8> {
     let mut b = blank();
     let cue = SceneCue { mood, ..SceneCue::default() };
-    draw_robo_anka(&mut b, ROBO_MARK_X as i32, FACING_Y as i32, FACING_SCALE, active, blink, mouth, state, &cue, frame);
+    draw_robo_anka(&mut b, ROBO_MARK_X as i32, FACING_Y as i32, FACING_SCALE, active, blink, mouth, state, &cue, frame, false);
     b
 }
 
@@ -132,16 +132,16 @@ fn dump_chardesign_previews() {
     }
     fill_rect(&mut b, 0, 468, WIDTH as i32, 4, [217, 119, 6], 255);
     let cue = SceneCue::default();
-    draw_nukumi(&mut b, 520, FACING_Y as i32, FACING_SCALE, true, false, 0.5, ActingMood::Calm, 12);
-    draw_robo_anka(&mut b, 800, FACING_Y as i32, FACING_SCALE, false, false, 0.0, AirState::Live, &cue, 12);
+    draw_nukumi(&mut b, 520, FACING_Y as i32, FACING_SCALE, true, false, 0.5, ActingMood::Calm, 12, false);
+    draw_robo_anka(&mut b, 800, FACING_Y as i32, FACING_SCALE, false, false, 0.0, AirState::Live, &cue, 12, false);
     std::fs::write(dir.join("impl_pair.ppm"), ppm(&b)).unwrap();
     // Same pair on a light backdrop, so the silhouette can be cut out cleanly.
     let mut l = blank();
     for px in l.chunks_mut(3) {
         px.copy_from_slice(&[235, 235, 235]);
     }
-    draw_nukumi(&mut l, 520, FACING_Y as i32, FACING_SCALE, true, false, 0.5, ActingMood::Calm, 12);
-    draw_robo_anka(&mut l, 800, FACING_Y as i32, FACING_SCALE, false, false, 0.0, AirState::Live, &cue, 12);
+    draw_nukumi(&mut l, 520, FACING_Y as i32, FACING_SCALE, true, false, 0.5, ActingMood::Calm, 12, false);
+    draw_robo_anka(&mut l, 800, FACING_Y as i32, FACING_SCALE, false, false, 0.0, AirState::Live, &cue, 12, false);
     std::fs::write(dir.join("impl_pair_light.ppm"), ppm(&l)).unwrap();
     // Every mood on both, for the contact sheet.
     for (i, (mood, state)) in [
@@ -158,8 +158,8 @@ fn dump_chardesign_previews() {
         }
         fill_rect(&mut b, 0, 468, WIDTH as i32, 4, [217, 119, 6], 255);
         let cue = SceneCue { mood, data_tag: "0.01W".into(), ..SceneCue::default() };
-        draw_nukumi(&mut b, 520, FACING_Y as i32, FACING_SCALE, true, false, 0.5, mood, 20);
-        draw_robo_anka(&mut b, 800, FACING_Y as i32, FACING_SCALE, true, false, 0.5, state, &cue, 20);
+        draw_nukumi(&mut b, 520, FACING_Y as i32, FACING_SCALE, true, false, 0.5, mood, 20, false);
+        draw_robo_anka(&mut b, 800, FACING_Y as i32, FACING_SCALE, true, false, 0.5, state, &cue, 20, false);
         std::fs::write(dir.join(format!("impl_mood{i}.ppm")), ppm(&b)).unwrap();
     }
 }
@@ -217,7 +217,7 @@ fn dump_mac_typing_preview() {
             px.copy_from_slice(&[11, 14, 22]);
         }
         fill_rect(&mut b, 0, 468, WIDTH as i32, 4, [217, 119, 6], 255);
-        draw_nukumi(&mut b, 520, FACING_Y as i32, FACING_SCALE, true, false, 0.0, ActingMood::Calm, 12);
+        draw_nukumi(&mut b, 520, FACING_Y as i32, FACING_SCALE, true, false, 0.0, ActingMood::Calm, 12, false);
         draw_mac_typing(&mut b, 520, FACING_Y as i32, FACING_SCALE, keys, since, frame);
         let mut out = format!("P6\n{} {}\n255\n", WIDTH, HEIGHT).into_bytes();
         out.extend_from_slice(&b);
