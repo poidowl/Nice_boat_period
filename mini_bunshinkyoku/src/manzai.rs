@@ -667,7 +667,7 @@ pub fn infer_manzai_entry_gap_ms(speaker: &str, text: &str, explicit_gap_ms: Opt
     }
     // Blind-derived empirical deadpan toboke pause (241 ms)
     const DEADPAN_TAILS: &[&str] = &[
-        "だけや。", "だけや", "とる。", "とる", "てるで。", "てるで",
+        "だけや。", "だけや", "だけです。", "だけやで。",
     ];
     if !is_ex && !is_q && clauses.len() <= 2 && DEADPAN_TAILS.iter().any(|t| disp.ends_with(t)) {
         return 241;
@@ -1314,6 +1314,7 @@ mod tests {
         assert_eq!(infer_manzai_entry_gap_ms("Mac", "ふむ、そらまでとびそうなきがするわ、おちろや！", None), -80);
         assert_eq!(infer_manzai_entry_gap_ms("Mac", "あたまも、ゆびも、めも、いっぺんにまわしてん！", None), -45);
         assert_eq!(infer_manzai_entry_gap_ms("PC", "おんそを、まどからながしとるだけや。", None), 241);
+        assert_eq!(infer_manzai_entry_gap_ms("Mac", "ちゃんとコード動いとる。", None), -45);
         assert_eq!(infer_manzai_entry_gap_ms("PC", "はぁ、またふりだしか、しんどいなぁ。", None), 411);
         assert_eq!(infer_manzai_entry_gap_ms("PC", "きのう、へやのかたづけしてたらな。", None), -45);
     }

@@ -7,8 +7,8 @@
 //! `E2BIG` argument limits. Any switch-off, mismatch, or timeout falls back
 //! transparently to the pure-Rust `Summit` / `KOE1` path.
 
-use crate::kuda::text::{decode_mora, MoraKind::Pau};
-use crate::kuda::{mask_ranges, mouth_spans, parse_moras, MoraEvent, TimedUtterance};
+use crate::kuda::text::{decode_mora, MoraKind::{Pau, Q}};
+use crate::kuda::{mask_ranges, mouth_spans, parse_moras, MoraEvent, MouthSpan, TimedUtterance};
 use crate::manzai::{json_escape, VoiceOverride};
 use std::cell::RefCell;
 use std::io::{Read, Write};
@@ -27,6 +27,7 @@ const PROGRAM: &str = concat!(
 
 const MAX_RESPONSE_BYTES: u64 = 13 + 400 * 12 + 3000 * 480 * 4;
 const REQUEST_TIMEOUT: Duration = Duration::from_millis(6000);
+const SHORT_CACHE_CAP: usize = 32;
 
 struct WarmWorker {
     child: Child,
@@ -39,8 +40,42 @@ impl Drop for WarmWorker {
     }
 }
 
+#[derive(Clone)]
+struct CachedUtterance {
+    voice_route: &'static str,
+    sr: u32,
+    pcm: Vec<i16>,
+    beep_ranges: Vec<(u32, u32)>,
+    mora_starts_ms: Vec<u32>,
+    mouth: Vec<MouthSpan>,
+}
+
+impl CachedUtterance {
+    fn from_timed(u: &TimedUtterance) -> Self {
+        Self {
+            voice_route: u.voice_route,
+            sr: u.sr,
+            pcm: u.pcm.clone(),
+            beep_ranges: u.beep_ranges.clone(),
+            mora_starts_ms: u.mora_starts_ms.clone(),
+            mouth: u.mouth.clone(),
+        }
+    }
+    fn to_timed(&self) -> TimedUtterance {
+        TimedUtterance {
+            voice_route: self.voice_route,
+            sr: self.sr,
+            pcm: self.pcm.clone(),
+            beep_ranges: self.beep_ranges.clone(),
+            mora_starts_ms: self.mora_starts_ms.clone(),
+            mouth: self.mouth.clone(),
+        }
+    }
+}
+
 thread_local! {
     static WARM: RefCell<Option<WarmWorker>> = const { RefCell::new(None) };
+    static SHORT_CACHE: RefCell<Vec<(String, CachedUtterance)>> = const { RefCell::new(Vec::new()) };
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -259,12 +294,10 @@ pub(super) fn infer_manzai_noemes(raw_text: &str, tokens: &[String]) -> ManzaiNo
         }
     }
 
-    if !is_ex && num_clauses <= 2 {
-        const DEADPAN_TAILS: &[&str] = &["ダケヤ", "トル", "テルデ", "マシタ"];
+    if !is_ex && !is_q && num_clauses <= 2 {
+        const DEADPAN_TAILS: &[&str] = &["ダケヤ", "ダケデス", "ダケヤデ"];
         if DEADPAN_TAILS.iter().any(|t| kata.ends_with(t))
             || disp.starts_with("えっ、")
-            || disp.starts_with("え？")
-            || disp.starts_with("ん？")
             || kata.starts_with("エッ")
         {
             return ManzaiNoemes {
@@ -286,6 +319,303 @@ pub(super) fn infer_manzai_noemes(raw_text: &str, tokens: &[String]) -> ManzaiNo
         m_terrace: 0,
         pivot_clause: None,
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TempoMode {
+    Original,
+    Variable,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct TempoConfig {
+    pub mode: TempoMode,
+    pub scale: f64,
+}
+
+fn parse_tempo_config(raw: &str) -> TempoConfig {
+    let s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() || s == "variable" || s == "auto" {
+        return TempoConfig {
+            mode: TempoMode::Variable,
+            scale: 1.0,
+        };
+    }
+    if matches!(s.as_str(), "original" | "strict" | "fixed") {
+        return TempoConfig {
+            mode: TempoMode::Original,
+            scale: 1.0,
+        };
+    }
+    if let Some((m, num_s)) = s.split_once(':') {
+        let mode = match m.trim() {
+            "original" | "strict" | "fixed" => TempoMode::Original,
+            _ => TempoMode::Variable,
+        };
+        let scale = num_s
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(1.0)
+            .clamp(0.70, 1.60);
+        return TempoConfig { mode, scale };
+    }
+    if let Ok(v) = s.parse::<f64>() {
+        if v.is_finite() && v > 0.0 {
+            return TempoConfig {
+                mode: TempoMode::Variable,
+                scale: v.clamp(0.70, 1.60),
+            };
+        }
+    }
+    TempoConfig {
+        mode: TempoMode::Variable,
+        scale: 1.0,
+    }
+}
+
+pub(super) fn load_tempo_config(work: &Path) -> TempoConfig {
+    if let Ok(txt) = std::fs::read_to_string(work.join("manzai_tempo")) {
+        return parse_tempo_config(&txt);
+    }
+    if let Ok(txt) = std::env::var("KOE_MANZAI_TEMPO") {
+        return parse_tempo_config(&txt);
+    }
+    TempoConfig {
+        mode: TempoMode::Variable,
+        scale: 1.0,
+    }
+}
+
+struct BaseMoraTiming {
+    s0: usize,
+    e0: usize,
+    gap_before0: usize,
+    nc0: usize,
+    nv0: usize,
+    is_q: bool,
+    clause_idx: usize,
+    pos_in_clause: usize,
+}
+
+/// Build the target 10 ms mora clock from `solo.rs::score`'s Yasukiyo base clock,
+/// optionally modulated by bounded 5-noeme comedic rubato and `TempoConfig`.
+pub(super) fn build_target_clock(
+    base_events: &[MoraEvent],
+    base_total_frames: usize,
+    noemes: ManzaiNoemes,
+    cfg: TempoConfig,
+    rate: f64,
+) -> Option<(usize, Vec<[usize; 4]>)> {
+    if base_events.is_empty() || base_total_frames == 0 || base_total_frames > 3000 {
+        return None;
+    }
+
+    let mut moras: Vec<BaseMoraTiming> = Vec::with_capacity(base_events.len());
+    let mut prev_e = 0usize;
+    let mut lead0 = 0usize;
+    let mut clause_idx = 0usize;
+    let mut pos_in_clause = 0usize;
+
+    for (i, ev) in base_events.iter().enumerate() {
+        let s0 = (ev.a * 100.0).round() as usize;
+        let c0 = (ev.c_end * 100.0).round() as usize;
+        let e0 = (ev.e * 100.0).round() as usize;
+        if s0 < prev_e || c0 < s0 || c0 >= e0 || e0 > base_total_frames {
+            return None;
+        }
+        let gap_before0 = if i == 0 {
+            lead0 = s0;
+            0
+        } else {
+            s0 - prev_e
+        };
+        if i > 0 && gap_before0 > 0 {
+            clause_idx += 1;
+            pos_in_clause = 0;
+        }
+        let is_q = ev.kind == Q;
+        let raw_nc0 = c0 - s0;
+        let tot0 = e0 - s0;
+        let (nc0, nv0) = if is_q {
+            (0, tot0)
+        } else if ev.devoiced && raw_nc0 > 4 {
+            let c_keep = (tot0 * 2 / 5).clamp(2, 4);
+            (c_keep, tot0.saturating_sub(c_keep).max(1))
+        } else {
+            (raw_nc0, e0 - c0)
+        };
+        moras.push(BaseMoraTiming {
+            s0,
+            e0,
+            gap_before0,
+            nc0,
+            nv0,
+            is_q,
+            clause_idx,
+            pos_in_clause,
+        });
+        pos_in_clause += 1;
+        prev_e = e0;
+    }
+    let trail0 = base_total_frames.saturating_sub(prev_e);
+
+    // Exact Original fast-path: bit-identical frame positions and total length to Summit.
+    if cfg.mode == TempoMode::Original && (cfg.scale - 1.0).abs() < 1e-6 {
+        let out: Vec<[usize; 4]> = moras
+            .into_iter()
+            .map(|m| [m.s0, m.s0 + m.nc0, m.e0, usize::from(m.is_q)])
+            .collect();
+        return Some((base_total_frames, out));
+    }
+
+    let num_clauses = clause_idx + 1;
+    let is_nori =
+        cfg.mode == TempoMode::Variable && noemes.m_pivot > 0 && noemes.m_cut > 0 && num_clauses >= 2;
+    let is_tatami = cfg.mode == TempoMode::Variable
+        && noemes.m_terrace > 0
+        && noemes.m_ride > 0
+        && num_clauses >= 2;
+    let is_kuigimi = cfg.mode == TempoMode::Variable
+        && noemes.m_ma > 0
+        && noemes.m_cut > 0
+        && noemes.m_pivot == 0;
+    let is_toboke = cfg.mode == TempoMode::Variable && noemes.m_ma < 0 && noemes.m_ride < 0;
+    let is_boyaki = cfg.mode == TempoMode::Variable
+        && noemes.m_cut < 0
+        && noemes.m_terrace < 0
+        && noemes.m_ma < 0;
+    let is_vcinema = cfg.mode == TempoMode::Variable
+        && noemes.m_ma > 0
+        && noemes.m_cut < 0
+        && noemes.m_terrace < 0;
+
+    let piv = noemes
+        .pivot_clause
+        .unwrap_or(num_clauses.saturating_sub(1))
+        .clamp(1, num_clauses.saturating_sub(1).max(1));
+
+    let lead0_adj = if is_kuigimi {
+        2.min(lead0.max(1))
+    } else {
+        lead0
+    };
+    let trail0_adj = if is_nori {
+        trail0.min(5).max(4)
+    } else if is_kuigimi {
+        5.min(trail0.max(4))
+    } else {
+        trail0
+    };
+
+    let mut cursor = if lead0_adj == 0 {
+        0
+    } else {
+        ((lead0_adj as f64) / cfg.scale).round().max(1.0) as usize
+    };
+    let last_non_q = moras.iter().rposition(|m| !m.is_q);
+    let round_accel = if cfg.mode == TempoMode::Variable {
+        ((rate - 1.15) / 0.25).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let opening_poise = if cfg.mode == TempoMode::Variable && rate < 1.12 {
+        ((1.12 - rate) / 0.14).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let mut out = Vec::with_capacity(moras.len());
+
+    for (i, m) in moras.iter().enumerate() {
+        let c = m.clause_idx;
+        let u = if num_clauses > 1 {
+            c as f64 / (num_clauses - 1) as f64
+        } else {
+            0.0
+        };
+        if m.gap_before0 > 0 {
+            let gap_adj = if is_nori && c == piv && m.pos_in_clause == 0 {
+                m.gap_before0
+                    .max(((21.0 / rate.max(0.8)).round() as usize).max(14))
+            } else if is_tatami {
+                ((m.gap_before0 as f64) * (0.98 - 0.22 * u))
+                    .round()
+                    .max(7.0) as usize
+            } else {
+                let scaled = ((m.gap_before0 as f64)
+                    * (1.0 + 0.18 * opening_poise - 0.24 * round_accel))
+                    .round() as usize;
+                if m.gap_before0 >= 7 {
+                    scaled.max(7)
+                } else {
+                    scaled.max(1)
+                }
+            };
+            let gap = ((gap_adj as f64) / cfg.scale).round().max(4.0) as usize;
+            cursor += gap;
+        }
+
+        let rubato = if is_nori {
+            if c < piv {
+                1.14
+            } else {
+                0.82
+            }
+        } else if is_tatami {
+            1.04 - 0.19 * u
+        } else if is_kuigimi {
+            0.90
+        } else if is_toboke {
+            1.07
+        } else if is_boyaki {
+            1.10
+        } else if is_vcinema {
+            1.06
+        } else if cfg.mode == TempoMode::Variable && c == 0 && m.pos_in_clause == 0 && num_clauses >= 2 {
+            1.05 * (1.0 - 0.05 * round_accel)
+        } else {
+            1.0 * (1.0 - 0.05 * round_accel)
+        };
+        let eff = rubato / cfg.scale;
+        let (nc, nv) = if m.is_q {
+            let min_q = m.nv0.min(3).max(2) as f64;
+            (0, ((m.nv0 as f64) * eff).round().max(min_q) as usize)
+        } else {
+            let nc = if m.nc0 == 0 {
+                0
+            } else {
+                ((m.nc0 as f64) * eff.sqrt())
+                    .round()
+                    .clamp(1.0, (m.nc0 + 1) as f64) as usize
+            };
+            let min_nv = m.nv0.min(3).max(1) as f64;
+            let mut nv = ((m.nv0 as f64) * eff).round().max(min_nv) as usize;
+            if is_boyaki && Some(i) == last_non_q {
+                nv += 3;
+            }
+            (nc, nv)
+        };
+        let ts = cursor;
+        let tc = ts + nc;
+        let te = tc + nv;
+        if tc >= te || te > 3000 {
+            return None;
+        }
+        out.push([ts, tc, te, usize::from(m.is_q)]);
+        cursor = te;
+    }
+
+    let trail = if trail0_adj == 0 {
+        0
+    } else {
+        ((trail0_adj as f64) / cfg.scale).round().max(2.0) as usize
+    };
+    let total_frames = cursor + trail;
+    if total_frames == 0 || total_frames > 3000 {
+        return None;
+    }
+    Some((total_frames, out))
 }
 
 fn build_canonical_reading(raw_text: &str, tokens: &[String], expected_moras: usize) -> Option<String> {
@@ -356,7 +686,7 @@ fn spawn_worker() -> Option<WarmWorker> {
 }
 
 fn call_worker(payload: &str) -> Option<Vec<u8>> {
-    if payload.len() > 16384 || payload.contains('\n') {
+    if payload.len() > 32768 || payload.contains('\n') {
         return None;
     }
     let start = Instant::now();
@@ -406,10 +736,34 @@ fn call_worker(payload: &str) -> Option<Vec<u8>> {
     })
 }
 
+fn format_target_clock_json(total_frames: usize, moras: &[[usize; 4]]) -> String {
+    let mut s = String::with_capacity(48 + moras.len() * 18);
+    s.push_str("{\"totalFrames\":");
+    s.push_str(&total_frames.to_string());
+    s.push_str(",\"moras\":[");
+    for (i, m) in moras.iter().enumerate() {
+        if i > 0 {
+            s.push(',');
+        }
+        s.push('[');
+        s.push_str(&m[0].to_string());
+        s.push(',');
+        s.push_str(&m[1].to_string());
+        s.push(',');
+        s.push_str(&m[2].to_string());
+        s.push(',');
+        s.push_str(&m[3].to_string());
+        s.push(']');
+    }
+    s.push_str("]}");
+    s
+}
+
 pub(super) fn render(
     seat_is_pc: bool,
     text: &str,
     base_events: &[MoraEvent],
+    base_total_frames: usize,
     voice: VoiceOverride,
     work: &Path,
     targets: &[&str],
@@ -420,17 +774,22 @@ pub(super) fn render(
     let tokens = parse_moras(text);
     let canonical = build_canonical_reading(text, &tokens, base_events.len())?;
     let noemes = infer_manzai_noemes(text, &tokens);
+    let tempo_cfg = load_tempo_config(work);
+    let rate = voice.rate.clamp(0.72, 1.65);
+    let (target_total_frames, target_moras) =
+        build_target_clock(base_events, base_total_frames, noemes, tempo_cfg, rate)?;
+    let target_clock_json = format_target_clock_json(target_total_frames, &target_moras);
     let seat_str = if seat_is_pc { "PC" } else { "Mac" };
     let pivot_json = match noemes.pivot_clause {
         Some(idx) => idx.to_string(),
         None => "null".to_string(),
     };
     let req = format!(
-        "{{\"seat\":\"{}\",\"text\":\"{}\",\"moraCount\":{},\"rate\":{:.4},\"hzScale\":{:.4},\"breathScale\":{:.4},\"noemes\":[{},{},{},{},{}],\"pivotClause\":{}}}",
+        "{{\"seat\":\"{}\",\"text\":\"{}\",\"moraCount\":{},\"rate\":{:.4},\"hzScale\":{:.4},\"breathScale\":{:.4},\"noemes\":[{},{},{},{},{}],\"pivotClause\":{},\"targetClock\":{}}}",
         seat_str,
         json_escape(&canonical),
         base_events.len(),
-        voice.rate.clamp(0.72, 1.65),
+        rate,
         voice.hz_scale.clamp(0.85, 1.2),
         voice.breath_scale.clamp(0.8, 1.3),
         noemes.m_ma,
@@ -439,7 +798,20 @@ pub(super) fn render(
         noemes.m_pivot,
         noemes.m_terrace,
         pivot_json,
+        target_clock_json,
     );
+
+    let cacheable = targets.is_empty() && base_events.len() <= 6;
+    if cacheable {
+        if let Some(hit) = SHORT_CACHE.with(|c| {
+            c.borrow()
+                .iter()
+                .find(|(k, _)| k == &req)
+                .map(|(_, v)| v.to_timed())
+        }) {
+            return Some(hit);
+        }
+    }
 
     let body = call_worker(&req)?;
     if body.len() < 9 || body[0] != 1 {
@@ -503,7 +875,7 @@ pub(super) fn render(
         .min(0.87 / peak);
     let pcm: Vec<i16> = y.iter().map(|s| (s * scale * 32767.0).round() as i16).collect();
 
-    Some(TimedUtterance {
+    let out = TimedUtterance {
         sr: 24000,
         pcm,
         voice_route: if seat_is_pc {
@@ -514,5 +886,15 @@ pub(super) fn render(
         beep_ranges,
         mora_starts_ms,
         mouth: mouth_spans(&events, 0),
-    })
+    };
+    if cacheable {
+        SHORT_CACHE.with(|c| {
+            let mut cache = c.borrow_mut();
+            if cache.len() >= SHORT_CACHE_CAP {
+                cache.remove(0);
+            }
+            cache.push((req, CachedUtterance::from_timed(&out)));
+        });
+    }
+    Some(out)
 }

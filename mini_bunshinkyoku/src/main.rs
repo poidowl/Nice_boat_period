@@ -3459,10 +3459,16 @@ pub(crate) fn main() {
                     line.into(), InputSource::Skit, "myna", meta));
             }
             // Prepare the FIFO head while one line is queued, even when it follows the MC.
+            let genesis_duo_on = !cfg.work_dir.join("genesis_duo.off").exists()
+                && !cfg.work_dir.join("duo_fs01.off").exists()
+                && !cfg.work_dir.join("duo_ahead.off").exists()
+                && std::env::var("KOE_GENESIS_DUO").as_deref() != Ok("0")
+                && std::env::var("KOE_DUO_FS01").as_deref() != Ok("0");
             let ahead = if queued == 1 && pending.is_empty() && !spot_due
                 && !mini_bunshinkyoku::m1_meter::night_english_mode_active(&cfg.work_dir)
-                && std::env::var("NUKUMI_KOKORO").as_deref() == Ok("1")
-                && std::env::var("KOKORO_FORMAT").as_deref() != Ok("dm02")
+                && ((std::env::var("NUKUMI_KOKORO").as_deref() == Ok("1")
+                    && std::env::var("KOKORO_FORMAT").as_deref() != Ok("dm02"))
+                    || genesis_duo_on)
             {
                 manzai_gate.take_next(Instant::now())
             } else { None };

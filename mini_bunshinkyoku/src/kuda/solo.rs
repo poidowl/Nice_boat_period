@@ -2228,7 +2228,7 @@ pub fn duo_with_masks(
         let events: Vec<_> = sc.events.iter().collect();
         crate::kuda::mask_ranges(&events, targets).ok()?
     };
-    if let Some(genesis_utt) = genesis_duo::render(seat == Seat::Pc, text, &sc.events, v, work, targets) {
+    if let Some(genesis_utt) = genesis_duo::render(seat == Seat::Pc, text, &sc.events, sc.f0_fr.len(), v, work, targets) {
         return Some(genesis_utt);
     }
     // V-cinema intimidation turns (`BEEP_WORDS`: カチコミ, シノギ, 落とし前, スジを通す)
@@ -3400,6 +3400,87 @@ fn genesis_duo_fs01_live_vessels_five_noemes_hayakuchi_and_hot_rollback() {
     assert_eq!(duo("PC", probe, None, &dir, &pc_opts).unwrap().voice_route, "PC / Summit");
     assert_eq!(duo("Mac", probe, None, &dir, &mac_opts).unwrap().voice_route, "Genesis / Mac / FS01");
     std::fs::remove_file(dir.join("pc_genesis.off")).unwrap();
+
+    // 5. Restored Yasukiyo tempo, variable 5-noeme rubato, and live <work>/manzai_tempo control
+    let opener = "いやさっきな、うらでじぶんのかいたこーどながめとったんやけど、かっこおいっことじわすれてかぜとおしようしといたわ。";
+    let vo115 = Some(VoiceOverride { rate: 1.15, hz_scale: 1.0, breath_scale: 1.0 });
+    let mac_open = duo("Mac", opener, vo115, &dir, &mac_opts).unwrap();
+    let pc_open = duo("PC", opener, vo115, &dir, &pc_opts).unwrap();
+    assert!(
+        mac_open.pcm.len() < pc_open.pcm.len(),
+        "Mac Yasukiyo tempo ({} samples) must be faster than PC ({} samples)",
+        mac_open.pcm.len(),
+        pc_open.pcm.len()
+    );
+    assert!(
+        mac_open.pcm.len() < 150_000,
+        "54-mora Mac opener must stay well under PR #274's 7.08s (< 6.25s), got {} ({:.2}s)",
+        mac_open.pcm.len(),
+        mac_open.pcm.len() as f64 / 24_000.0
+    );
+
+    let mean_step_ms = |starts: &[u32], a: usize, b: usize| -> f64 {
+        (starts[b - 1] - starts[a]) as f64 / (b - a - 1) as f64
+    };
+    let tata = "あたまも、ゆびも、めも、いっぺんにまわしてん！";
+    let tata_u = duo("Mac", tata, vo115, &dir, &mac_opts).unwrap();
+    let tata_c0 = mean_step_ms(&tata_u.mora_starts_ms, 0, 4);
+    let tata_c3 = mean_step_ms(&tata_u.mora_starts_ms, 9, tata_u.mora_starts_ms.len());
+    assert!(
+        tata_c3 < tata_c0,
+        "tatamikake must accelerate: c3={tata_c3:.1}ms/mora >= c0={tata_c0:.1}ms/mora"
+    );
+
+    let nori = "ふむ、そらまでとびそうなきがするわ、おちろや！";
+    let nori_u = duo("Mac", nori, vo115, &dir, &mac_opts).unwrap();
+    std::fs::write(dir.join("manzai_tempo"), "original\n").unwrap();
+    let nori_fixed = duo("Mac", nori, vo115, &dir, &mac_opts).unwrap();
+    std::fs::remove_file(dir.join("manzai_tempo")).unwrap();
+    let nori_tokens = crate::kuda::parse_moras(nori);
+    let nori_sc = score(nori, Seat::Mac, 1.15).unwrap();
+    let nori_noemes = genesis_duo::infer_manzai_noemes(nori, &nori_tokens);
+    let (_, nori_clock) = genesis_duo::build_target_clock(
+        &nori_sc.events,
+        nori_sc.f0_fr.len(),
+        nori_noemes,
+        genesis_duo::TempoConfig { mode: genesis_duo::TempoMode::Variable, scale: 1.0 },
+        1.15,
+    ).unwrap();
+    let piv_start_idx = nori_u.mora_starts_ms.len() - 4;
+    let piv_gap_frames = nori_clock[piv_start_idx][0] - nori_clock[piv_start_idx - 1][2];
+    let p1_var = nori_u.mora_starts_ms[piv_start_idx - 1] - nori_u.mora_starts_ms[0];
+    let p1_fix = nori_fixed.mora_starts_ms[piv_start_idx - 1] - nori_fixed.mora_starts_ms[0];
+    let p2_var = nori_u.pcm.len() - nori_u.mora_starts_ms[piv_start_idx] as usize * 24;
+    let p2_fix = nori_fixed.pcm.len() - nori_fixed.mora_starts_ms[piv_start_idx] as usize * 24;
+    assert!(piv_gap_frames >= 14, "nori pivot pause expected >= 14 frames (140 ms), got {piv_gap_frames}");
+    assert!(p1_var > p1_fix, "nori phase 1 must ride slower than original: var={p1_var}ms <= fix={p1_fix}ms");
+    assert!(p2_var < p2_fix, "nori phase 2 must snap faster than original: var={p2_var}samp >= fix={p2_fix}samp");
+
+    // Live <work>/manzai_tempo: "original" matches Summit sample-for-sample and mora_starts_ms
+    std::fs::write(dir.join("manzai_tempo"), "original\n").unwrap();
+    let g_orig = duo("Mac", opener, vo115, &dir, &mac_opts).unwrap();
+    std::fs::write(dir.join("genesis_duo.off"), b"1").unwrap();
+    let s_orig = duo("Mac", opener, vo115, &dir, &mac_opts).unwrap();
+    std::fs::remove_file(dir.join("genesis_duo.off")).unwrap();
+    assert_eq!(g_orig.voice_route, "Genesis / Mac / FS01");
+    assert_eq!(s_orig.voice_route, "Mac / Summit");
+    assert_eq!(g_orig.pcm.len(), s_orig.pcm.len(), "original mode must match Summit PCM length exactly");
+    assert_eq!(g_orig.mora_starts_ms, s_orig.mora_starts_ms, "original mode must match Summit mora_starts_ms exactly");
+    assert!(
+        (mac_open.pcm.len() as isize - s_orig.pcm.len() as isize).abs() <= (s_orig.pcm.len() as isize / 20),
+        "variable Mac opener ({}) must stay within +/-5% of Summit Yasukiyo baseline ({})",
+        mac_open.pcm.len(),
+        s_orig.pcm.len()
+    );
+
+    std::fs::write(dir.join("manzai_tempo"), "1.20\n").unwrap();
+    let t_fast = duo("Mac", probe, vo115, &dir, &mac_opts).unwrap();
+    std::fs::write(dir.join("manzai_tempo"), "0.90\n").unwrap();
+    let t_slow = duo("Mac", probe, vo115, &dir, &mac_opts).unwrap();
+    assert!(t_fast.pcm.len() < t_slow.pcm.len(), "manzai_tempo 1.20 must be shorter than 0.90");
+    std::fs::remove_file(dir.join("manzai_tempo")).unwrap();
+
+    // Global rollback switch
     std::fs::write(dir.join("genesis_duo.off"), b"1").unwrap();
     assert_eq!(duo("Mac", probe, None, &dir, &mac_opts).unwrap().voice_route, "Mac / Summit");
     assert_eq!(duo("PC", probe, None, &dir, &pc_opts).unwrap().voice_route, "PC / Summit");
