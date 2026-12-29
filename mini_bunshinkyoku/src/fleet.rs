@@ -310,6 +310,26 @@ pub(crate) fn pc(buf: &mut [u8], x: i32, y: i32, scale: f32, studio_left: i32) {
     for &(points, color) in panels {
         armor(buf, x, y, scale, points, color, studio_left);
     }
+    // Antenna cluster rises from the aft machinery, clear of the bow face.
+    let point = |u: i32, v: i32| {
+        (
+            x + (u as f32 * scale).round() as i32,
+            y + (v as f32 * scale).round() as i32,
+        )
+    };
+    for (base, tip) in [
+        ((108, 31), (102, 1)),
+        ((119, 29), (118, -10)),
+        ((130, 30), (135, -3)),
+        ((141, 32), (149, 10)),
+    ] {
+        let foot = point(base.0, base.1);
+        let tip = point(tip.0, tip.1);
+        line(buf, foot, tip, [206, 216, 204], 255, studio_left);
+        if (studio_left..studio_left + CENTRE_W).contains(&tip.0) {
+            blend_px(buf, tip.0, tip.1, [241, 245, 220], 255);
+        }
+    }
 }
 
 #[cfg(test)]
