@@ -85,6 +85,10 @@ impl Verdict {
 pub(crate) struct Clock {
     frame: AtomicU64,
     cut: AtomicU64,
+    // The latest public verdict for the face: its frame, then the won bit (63) and the
+    // expected-hit estimate as f32 bits. Written by the listener, read by the mixer.
+    seen_frame: AtomicU64,
+    seen_info: AtomicU64,
 }
 
 impl Clock {
@@ -105,6 +109,29 @@ impl Clock {
         self.can_start_after(v, 0)
     }
 
+    fn publish(&self, v: Verdict) {
+        let expected = if v.seen == 0 { 0.0f32 } else { (v.count as f64 / v.seen as f64) as f32 };
+        let info = (u64::from(v.hit()) << 63) | u64::from(expected.to_bits());
+        self.seen_info.store(info, Ordering::Release);
+        self.seen_frame.store(v.frame, Ordering::Release);
+    }
+
+    /// The latest public verdict as (reveal frame, expected-hit estimate, hit), for the face.
+    pub(crate) fn seen(&self) -> Option<(u64, f32, bool)> {
+        let frame = self.seen_frame.load(Ordering::Acquire);
+        if frame == 0 {
+            return None;
+        }
+        let info = self.seen_info.load(Ordering::Acquire);
+        Some((frame, f32::from_bits(info as u32), info >> 63 == 1))
+    }
+
+    /// No reply to the verdict revealed at `frame` can start any more (window over or cut).
+    pub(crate) fn reveal_over(&self, frame: u64) -> bool {
+        let now = self.frame.load(Ordering::Acquire);
+        frame <= self.cut.load(Ordering::Acquire) || now.saturating_sub(frame) >= REVEAL
+    }
+
     pub(crate) fn can_start_after(&self, v: Verdict, frames: u64) -> bool {
         let now = self.frame.load(Ordering::Acquire);
         v.frame > self.cut.load(Ordering::Acquire) && now >= v.frame && (now - v.frame).saturating_add(frames) < REVEAL
@@ -114,7 +141,12 @@ impl Clock {
 type Latest = Arc<Mutex<Option<Verdict>>>;
 
 // One bounded mailbox per air session. Drain to EOF even when the MC is busy.
+#[cfg(test)]
 fn listen(input: impl Read, latest: Latest) {
+    listen_into(input, latest, None);
+}
+
+fn listen_into(input: impl Read, latest: Latest, clock: Option<Arc<Clock>>) {
     let mut line = Vec::with_capacity(96);
     let mut last = 0;
     let mut overflow = false;
@@ -124,6 +156,9 @@ fn listen(input: impl Read, latest: Latest) {
                 if let Some(v) = Verdict::parse(&line).filter(|v| v.frame > last) {
                     last = v.frame;
                     eprintln!("[myna] revealed frame={} guess={} actual={}", v.frame, v.guess, v.actual);
+                    if let Some(c) = &clock {
+                        c.publish(v);
+                    }
                     if let Ok(mut slot) = latest.lock() {
                         *slot = Some(v);
                     }
@@ -150,9 +185,10 @@ impl Reactions {
     pub(crate) fn open(input: ChildStdout) -> Option<Self> {
         let result = Self::default();
         let slot = result.latest.clone();
+        let clock = result.clock.clone();
         std::thread::Builder::new()
             .name("myna-results".into())
-            .spawn(move || listen(input, slot))
+            .spawn(move || listen_into(input, slot, Some(clock)))
             .ok()?;
         Some(result)
     }
@@ -234,6 +270,20 @@ mod tests {
         ] {
             assert!(Verdict::parse(bad.as_bytes()).is_none(), "{bad}");
         }
+    }
+
+    #[test]
+    fn the_face_sees_every_public_verdict_and_when_its_reply_window_closes() {
+        let r = Reactions::default();
+        assert_eq!(r.clock.seen(), None);
+        listen_into(&b"MYR1 100 4 4 6 8\nMYR1 300 4 7 2 8\n"[..], r.latest.clone(), Some(r.clock.clone()));
+        let (f, expected, won) = r.clock.seen().unwrap();
+        assert_eq!((f, won), (300, false));
+        assert!((expected - 0.25).abs() < 1e-6);
+        frame(&r, 300 + REVEAL - 1, 2);
+        assert!(!r.clock.reveal_over(300));
+        frame(&r, 300 + REVEAL, 2);
+        assert!(r.clock.reveal_over(300));
     }
 
     #[test]

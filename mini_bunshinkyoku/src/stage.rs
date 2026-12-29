@@ -592,6 +592,10 @@ pub struct StageWorld {
     /// Tests pin the switch so the once-a-second re-read does not undo it.
     #[cfg(test)]
     avatar_pinned: bool,
+    /// ドラマ編: the face's reaction to the latest public Myna verdict (`<work>/nukumi_drama.off` stops it).
+    drama: Option<Drama>,
+    drama_now: u64,
+    drama_off: bool,
     /// T-45 layout (MC popup + relayout). Off switch restores the old stage byte-identically.
     pub mc_popup: crate::layout::McPopup,
     layout_on: bool,
@@ -627,6 +631,25 @@ pub fn set_rust_nukumi_off_file(path: PathBuf) {
 
 fn rust_nukumi_off_now() -> bool {
     RUST_NUKUMI_OFF_FILE.get().is_some_and(|p| p.exists())
+}
+
+/// `<work>/nukumi_drama.off` (next to `rust_nukumi.off`) stops only the face's verdict reactions.
+fn drama_off_now() -> bool {
+    RUST_NUKUMI_OFF_FILE
+        .get()
+        .and_then(|p| p.parent())
+        .is_some_and(|d| d.join("nukumi_drama.off").exists())
+}
+
+/// Frames the station waits for a reply to a verdict (matches `myna_reaction::REVEAL`).
+const DRAMA_REVEAL_FRAMES: u64 = 66;
+
+/// One public Myna verdict as the face lives it (frames are the Myna clock's).
+#[derive(Clone, Copy, Debug)]
+struct Drama {
+    reveal: u64,
+    appraisal: rust_nukumi::Appraisal,
+    voicing: rust_nukumi::Voicing,
 }
 
 /// `RUST_NUKUMI=0` (or off/false/no) at start keeps the experiment off for the whole run.
@@ -737,6 +760,9 @@ impl StageWorld {
             avatar_on: crate::avatar::env_allows(),
             #[cfg(test)]
             avatar_pinned: false,
+            drama: None,
+            drama_now: 0,
+            drama_off: false,
             mc_popup: crate::layout::McPopup::default(),
             #[cfg(test)]
             layout_on: false,
@@ -812,6 +838,52 @@ impl StageWorld {
 
     pub fn rust_nukumi_enabled(&self) -> bool {
         self.rust_nukumi.is_some()
+    }
+
+    /// ドラマ編: called every frame with the Myna clock's frame, the latest public verdict
+    /// `(reveal frame, expected-hit estimate, hit)`, whether the MC's reply to it is on air now,
+    /// and whether its reply window has closed. The face starts at the reveal, and only a reply
+    /// actually on air or a closed window decides between a spoken and a swallowed line.
+    pub fn note_myna(&mut self, now: u64, seen: Option<(u64, f32, bool)>, reply_on_air: bool, over: bool) {
+        self.drama_now = now;
+        if let Some((frame, expected, won)) = seen {
+            let fresh = self.drama.is_none_or(|d| d.reveal < frame);
+            if fresh && now.saturating_sub(frame) < DRAMA_REVEAL_FRAMES {
+                self.drama = Some(Drama {
+                    reveal: frame,
+                    appraisal: rust_nukumi::Appraisal { expected, won },
+                    voicing: rust_nukumi::Voicing::Pending,
+                });
+            }
+        }
+        if let Some(d) = self.drama.as_mut() {
+            if d.voicing == rust_nukumi::Voicing::Pending {
+                if reply_on_air {
+                    d.voicing = rust_nukumi::Voicing::Spoken;
+                } else if over {
+                    let at = now.saturating_sub(d.reveal) as f32 / FPS as f32;
+                    d.voicing = rust_nukumi::Voicing::Skipped { at };
+                }
+            }
+        }
+    }
+
+    /// The chords for this frame (all `None` when there is nothing to react to) and whether the
+    /// reaction still shows enough to keep the MC on screen.
+    fn drama_chords(&mut self, state: AirState) -> ([(rust_nukumi::Chord, f32); 5], bool) {
+        let none = [(rust_nukumi::Chord::None, 0.0); 5];
+        let Some(d) = self.drama else { return (none, false) };
+        let t = self.drama_now.saturating_sub(d.reveal) as f32 / FPS as f32;
+        if t > 12.0 {
+            self.drama = None;
+            return (none, false);
+        }
+        if self.drama_off || self.night_sleep_on || state != AirState::Live {
+            return (none, false);
+        }
+        let chords = rust_nukumi::reaction_chords(d.appraisal, t, d.voicing);
+        let shows = chords.iter().any(|c| c.1 > 0.08);
+        (chords, shows)
     }
 
     /// A new on-air script (shelf skit, interview, or LLM beat) has started playing.
@@ -1033,10 +1105,13 @@ impl StageWorld {
         paint_side_columns(buf);
         // Left column: the self-portrait panel (a cached picture; one row copy per frame, nothing parsed here).
         crate::selfportrait::draw_panel(buf, frame_idx);
+        let (drama, _) = self.drama_chords(state);
         if let Some(rn) = self.rust_nukumi.as_mut() {
             if frame_idx % (FPS as u64) == 0 {
                 self.rust_nukumi_off = rust_nukumi_off_now();
+                self.drama_off = drama_off_now();
             }
+            rn.set_chords(&drama);
             if !self.rust_nukumi_off {
                 let (spans, t_ms): (&[MouthSpan], Option<u32>) = match self.lip.as_ref() {
                     Some((s, t)) if is_mc => (s.as_slice(), Some(*t)),
@@ -1509,10 +1584,13 @@ impl StageWorld {
         draw_thinking_columns(buf);
 
         // MC popup: slides in from the right edge into the right column (over the studio picture, behind the M1 status display).
+        let (drama, drama_shows) = self.drama_chords(state);
         if let Some(rn) = self.rust_nukumi.as_mut() {
             if frame_idx % (FPS as u64) == 0 {
                 self.rust_nukumi_off = rust_nukumi_off_now();
+                self.drama_off = drama_off_now();
             }
+            rn.set_chords(&drama);
             if !self.rust_nukumi_off {
                 let (spans, t_ms): (&[MouthSpan], Option<u32>) = match self.lip.as_ref() {
                     Some((s, t)) if is_mc => (s.as_slice(), Some(*t)),
@@ -1525,7 +1603,9 @@ impl StageWorld {
                     t_ms,
                     mood: nukumi_mood_for(state, if self.night_sleep_on { ActingMood::SleepySink } else { cue.mood }),
                 };
-                self.mc_popup.tick(is_mc, t_ms, frame_idx);
+                // She also comes up for a Myna verdict and stays while it shows on her face, so a
+                // reaction she never voices is still seen.
+                self.mc_popup.tick(is_mc || drama_shows, t_ms, frame_idx);
                 // Keep lip-sync running even while she is off-screen.
                 let vis = self.mc_popup.visual();
                 let (bx, by) = layout::mc_box_at(vis);
@@ -6234,6 +6314,42 @@ fn bx_mast_buf(buf: &mut [u8]) -> &mut [u8] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn myna_verdict_drives_the_face_and_only_air_or_a_closed_window_decides_the_voice() {
+        use rust_nukumi::{Chord, Voicing};
+        let mut w = StageWorld::new();
+        w.night_sleep_on = false;
+        let strength = |c: &[(Chord, f32); 5], k: Chord| c.iter().filter(|x| x.0 == k).map(|x| x.1).sum::<f32>();
+        // A stale verdict from before this run is ignored.
+        w.note_myna(500, Some((100, 0.25, true)), false, true);
+        assert!(w.drama.is_none());
+        // Revealed: the face starts at once; nothing about the voice is assumed yet.
+        w.note_myna(1001, Some((1000, 0.25, true)), false, false);
+        assert_eq!(w.drama.unwrap().voicing, Voicing::Pending);
+        w.note_myna(1006, Some((1000, 0.25, true)), false, false);
+        let (c, shows) = w.drama_chords(AirState::Live);
+        assert!(shows && strength(&c, Chord::Surprise) > 0.7, "{c:?}");
+        // The reply goes on air: spoken, and it stays spoken.
+        w.note_myna(1020, Some((1000, 0.25, true)), true, false);
+        w.note_myna(1070, Some((1000, 0.25, true)), false, true);
+        assert_eq!(w.drama.unwrap().voicing, Voicing::Spoken);
+        // The next verdict never gets a reply: swallowed when its window closes.
+        w.note_myna(2001, Some((2000, 0.75, false)), false, false);
+        w.note_myna(2066, Some((2000, 0.75, false)), false, true);
+        assert!(matches!(w.drama.unwrap().voicing, Voicing::Skipped { at } if (at - 2.2).abs() < 0.01));
+        w.note_myna(2080, Some((2000, 0.75, false)), false, true);
+        let (c, _) = w.drama_chords(AirState::Live);
+        assert!(strength(&c, Chord::Swallow) > 0.5, "{c:?}");
+        // Off the live state (or switched off) the face is left alone.
+        assert!(!w.drama_chords(AirState::NiceBoat).1);
+        w.drama_off = true;
+        assert!(!w.drama_chords(AirState::Live).1);
+        w.drama_off = false;
+        // Long after, the reaction is dropped.
+        w.note_myna(2000 + 400, Some((2000, 0.75, false)), false, true);
+        assert!(!w.drama_chords(AirState::Live).1 && w.drama.is_none());
+    }
 
     #[test]
     fn mc_keeps_outfit_on_screen_through_hold_exit_and_reentry() {

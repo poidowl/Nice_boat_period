@@ -1119,6 +1119,12 @@ impl AirEngine {
                 if let Some(motif) = panda_now {
                     stage_world.trigger_motif(motif);
                 }
+                // ドラマ編: the face reacts from the public verdict, not from the reply's playback.
+                if let Some(clock) = &result_clock {
+                    let seen = clock.seen();
+                    let over = seen.is_some_and(|(f, _, _)| clock.reveal_over(f));
+                    stage_world.note_myna(frame_idx + 1, seen, myna_reply, over);
+                }
                 let render_t0 = Instant::now();
                 stage_world.step_and_render(
                     &mut frame_buf,
