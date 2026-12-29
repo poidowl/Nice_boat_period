@@ -1997,6 +1997,9 @@ pub struct NukumiFace {
     pub think: f32,
     /// 固視微動: tiny fixational saccade added on top of `gaze` (px, |v| ≲ 0.3) while she holds a look.
     pub micro: [f32; 2],
+    /// 頬の持ち上がり (0..1): the true (Duchenne) smile — cheeks rise and round, lower lids push up
+    /// into a soft 涙袋, mouth corners widen. A mouth-only smile leaves this at 0.
+    pub cheek: f32,
 }
 
 /// 目の演技: artistic eye-acting targets (0..1 each, held until changed). Deciding *when* is the
@@ -2009,6 +2012,99 @@ pub struct EyeActing {
     pub down: f32,
     /// 考える目: eyes drift up and aside, one brow arches (thinking / recalling).
     pub think: f32,
+}
+
+/// 表情の和音: one emotion played on the whole face at once — brows and eyes first, then the
+/// mouth, then the cheeks, and the head last. Deciding *when* is the caller's job.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Chord {
+    /// No chord: the face is left to mood, lip-sync and eye acting.
+    #[default]
+    None,
+    /// 本物の笑顔: smile with the cheeks and eyes (涙袋), a little head tilt and a catchlight twinkle.
+    Joy,
+    /// 驚き: eyes wide, brows up, lips part while silent.
+    Surprise,
+    /// しんみり: eyes down, inner brows up, mouth corners soften down, the head bows slightly.
+    Sorrow,
+    /// 得意げ: one-sided smile, lids a touch lowered, brows lifted, chin tilted.
+    Proud,
+    /// 困り笑い: smile under 八の字 brows, the head tilted away.
+    WrySmile,
+    /// 考え中: eyes up and aside, mouth pulled to one side, head cocked.
+    Pondering,
+}
+
+/// Per-part targets of a chord (all 0..1 except `tilt` in radians and `nod` in px).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct ChordMix {
+    wide: f32,
+    down: f32,
+    think: f32,
+    brow: f32,
+    lid: f32,
+    smile: f32,
+    cheek: f32,
+    trouble: f32,
+    smirk: f32,
+    gape: f32,
+    tilt: f32,
+    nod: f32,
+}
+
+impl Chord {
+    fn mix(self) -> ChordMix {
+        let z = ChordMix::default();
+        match self {
+            Chord::None => z,
+            Chord::Joy => ChordMix { smile: 0.9, cheek: 0.9, brow: 0.25, tilt: 0.010, ..z },
+            Chord::Surprise => ChordMix { wide: 1.0, brow: 1.0, gape: 1.0, ..z },
+            Chord::Sorrow => ChordMix { down: 1.0, trouble: 0.5, nod: 1.6, tilt: -0.008, ..z },
+            Chord::Proud => ChordMix { smirk: 0.9, lid: 0.22, brow: 0.35, cheek: 0.35, tilt: 0.016, ..z },
+            Chord::WrySmile => ChordMix { smile: 0.5, trouble: 0.65, cheek: 0.3, tilt: -0.014, ..z },
+            Chord::Pondering => ChordMix { think: 1.0, smirk: 0.25, tilt: 0.020, ..z },
+        }
+    }
+}
+
+impl ChordMix {
+    fn scaled(self, s: f32) -> Self {
+        Self {
+            wide: self.wide * s,
+            down: self.down * s,
+            think: self.think * s,
+            brow: self.brow * s,
+            lid: self.lid * s,
+            smile: self.smile * s,
+            cheek: self.cheek * s,
+            trouble: self.trouble * s,
+            smirk: self.smirk * s,
+            gape: self.gape * s,
+            tilt: self.tilt * s,
+            nod: self.nod * s,
+        }
+    }
+
+    /// Eases every part toward `to` with its own timing: brows and eyes lead, the mouth follows,
+    /// the cheeks rise after the mouth, and the head answers last.
+    fn ease_toward(&mut self, to: &ChordMix) {
+        let e = |cur: &mut f32, to: f32, rise: f32, fall: f32| {
+            let tau = if to.abs() > cur.abs() { rise } else { fall };
+            *cur += (to - *cur) * (1.0 - (-DT / tau).exp());
+        };
+        e(&mut self.wide, to.wide, 0.07, 0.30);
+        e(&mut self.brow, to.brow, 0.08, 0.30);
+        e(&mut self.down, to.down, 0.40, 0.30);
+        e(&mut self.think, to.think, 0.25, 0.40);
+        e(&mut self.lid, to.lid, 0.20, 0.30);
+        e(&mut self.gape, to.gape, 0.10, 0.25);
+        e(&mut self.smile, to.smile, 0.16, 0.35);
+        e(&mut self.trouble, to.trouble, 0.16, 0.35);
+        e(&mut self.smirk, to.smirk, 0.18, 0.35);
+        e(&mut self.cheek, to.cheek, 0.28, 0.45);
+        e(&mut self.tilt, to.tilt, 0.45, 0.55);
+        e(&mut self.nod, to.nod, 0.45, 0.55);
+    }
 }
 
 impl NukumiFace {
@@ -2027,9 +2123,11 @@ impl NukumiFace {
             && self.think < 0.01
             && self.micro[0].abs() < 0.02
             && self.micro[1].abs() < 0.02
+            && self.cheek < 0.01
             && !(0.001..0.999).contains(&self.kira)
     }
 }
+
 
 /// Lash line: dark opaque solid in the lid group (not a brow). Works across all baked looks.
 fn is_lash_paint(paint: &Paint) -> bool {
@@ -2185,6 +2283,10 @@ pub struct RustNukumi {
     /// 目の演技: caller targets, eased weights (wide, down, think) and the one-shot brow flash clock.
     eye_to: EyeActing,
     eye_cur: EyeActing,
+    /// 表情の和音: the chord as set, its per-part targets, and the staggered eased weights.
+    chord: Chord,
+    chord_to: ChordMix,
+    chord_cur: ChordMix,
     flash_t: f32,
     flash_amp: f32,
     /// R2 生っぽさ: the head's late answer to vertical gaze, and the next fixational micro-saccade.
@@ -2358,8 +2460,9 @@ fn deform_eyes(shape: &Shape, face: &NukumiFace, is_closed: bool) -> Shape {
     let mut saves: Vec<usize> = Vec::new();
     let mut clip_depth = 0usize;
     let mut ops = Vec::with_capacity(shape.ops.len() + 1);
-    // Lower-lid lift (smile crescent + thinking squint − 見開き drop) and 見開き upper-lid raise.
-    let lower = face.smile + 0.45 * face.think - 0.3 * face.wide;
+    // Lower-lid lift (smile crescent + cheek push + thinking squint − 見開き drop) and 見開き upper-lid raise.
+    let cheek = face.cheek.clamp(0.0, 1.0);
+    let lower = face.smile + 0.5 * cheek + 0.45 * face.think - 0.3 * face.wide;
     let wide = if is_closed { 0.0 } else { face.wide.clamp(0.0, 1.0) };
 
     for op in &shape.ops {
@@ -2520,7 +2623,7 @@ fn deform_eyes(shape: &Shape, face: &NukumiFace, is_closed: bool) -> Shape {
                     });
                 } else if clip_depth == 0
                     && save_depth == 0
-                    && (face.smile > 0.01 || face.trouble > 0.01 || face.liner > 0.01 || wide > 0.01)
+                    && (face.smile > 0.01 || face.trouble > 0.01 || face.liner > 0.01 || wide > 0.01 || cheek > 0.01)
                 {
                     // Upper-lid skin mask and lash line: keep mask ceiling (y < 166) anchored.
                     let next_polys: Vec<Vec<[f32; 2]>> = polys
@@ -2534,6 +2637,7 @@ fn deform_eyes(shape: &Shape, face: &NukumiFace, is_closed: bool) -> Shape {
                                         let t_out =
                                             (((x - 210.0).abs() - 18.4) / 43.2).clamp(0.0, 1.0);
                                         let dy = face.smile * (0.45 + 1.55 * t_out * t_out)
+                                            + 0.6 * cheek * t_out * t_out
                                             + face.trouble * (2.0 * t_out - 0.5 * (1.0 - t_out))
                                             - wide_lift(x, wide);
                                         [x, y + dy]
@@ -2605,6 +2709,35 @@ fn deform_eyes(shape: &Shape, face: &NukumiFace, is_closed: bool) -> Shape {
         });
     }
 
+    // 涙袋: with a true smile the cheek pushes a soft roll up under each eye — a pale highlight
+    // band riding just under the lifted lower lid, with a faint shadow crease beneath it.
+    if cheek > 0.02 {
+        for ex in [170.0f32, 250.0] {
+            let n = 11;
+            let xs: Vec<f32> = (0..n).map(|i| ex - 16.0 + 32.0 * i as f32 / (n - 1) as f32).collect();
+            let top = |x: f32| {
+                let arch21 = (1.0 - ((x - ex) / 21.0).powi(2)).max(0.0);
+                190.2 - 3.1 * lower * arch21 + 0.9
+            };
+            let thick = |x: f32| (1.0 - ((x - ex) / 16.0).powi(2)).max(0.0);
+            let band = |off0: f32, off1: f32| -> Vec<[f32; 2]> {
+                let mut p: Vec<[f32; 2]> = xs.iter().map(|&x| [x, top(x) + off0 * thick(x)]).collect();
+                p.extend(xs.iter().rev().map(|&x| [x, top(x) + off1 * thick(x)]));
+                p
+            };
+            ops.push(Op::Fill {
+                evenodd: false,
+                paint: Paint::Solid([255.0, 238.0, 230.0, 0.30 * cheek]),
+                polys: vec![band(0.0, 2.4)],
+            });
+            ops.push(Op::Fill {
+                evenodd: false,
+                paint: Paint::Solid([196.0, 128.0, 118.0, 0.26 * cheek]),
+                polys: vec![band(2.4, 3.3)],
+            });
+        }
+    }
+
     Shape {
         anchor: shape.anchor,
         ops,
@@ -2613,13 +2746,14 @@ fn deform_eyes(shape: &Shape, face: &NukumiFace, is_closed: bool) -> Shape {
 
 /// Gently curves mouth corners up for `smile` and down/inward for `trouble`.
 fn deform_mouth(shape: &Shape, face: &NukumiFace) -> Shape {
-    if face.smile <= 0.01 && face.trouble <= 0.01 && face.smirk <= 0.01 && face.gloss <= 0.01 {
+    if face.smile <= 0.01 && face.trouble <= 0.01 && face.smirk <= 0.01 && face.gloss <= 0.01 && face.cheek <= 0.01 {
         return shape.clone();
     }
     let ax = shape.anchor[0];
     let ay = shape.anchor[1];
-    let curve = 2.6 * face.smile - 2.1 * face.trouble;
-    let spread = 1.0 + 0.055 * face.smile - 0.035 * face.trouble;
+    let ck = face.cheek.clamp(0.0, 1.0);
+    let curve = 2.6 * face.smile + 0.7 * ck - 2.1 * face.trouble;
+    let spread = 1.0 + 0.055 * face.smile + 0.025 * ck - 0.035 * face.trouble;
     let sm = face.smirk.clamp(0.0, 1.0);
     let warp = |polys: &[Vec<[f32; 2]>]| -> Vec<Vec<[f32; 2]>> {
         polys
@@ -2733,36 +2867,55 @@ fn is_lip_tint(stops: &[(f32, [f32; 4])]) -> bool {
     })
 }
 
-/// Soft radial cheek warmth patches layered between `under` and `over` while smiling.
-fn make_cheek_patches(smile: f32) -> [Option<Patch>; 2] {
-    if smile <= 0.06 {
+/// Soft radial cheek warmth patches layered between `under` and `over` while smiling. With a
+/// true smile (`cheek`) the warmth rides up and rounds, and the apple of each cheek catches light.
+fn make_cheek_patches(smile: f32, cheek: f32) -> [Option<Patch>; 2] {
+    let ck = cheek.clamp(0.0, 1.0);
+    if smile <= 0.06 && ck <= 0.04 {
         return [None, None];
     }
-    let a = (0.115 * smile).clamp(0.0, 0.14);
-    let cy = 229.0 - 2.6 * smile;
+    let a = (0.115 * smile + 0.05 * ck).clamp(0.0, 0.17);
+    let cy = 229.0 - 2.6 * smile - 3.4 * ck;
     let r = 21.0f32;
+    let ry = r * (0.55 + 0.10 * ck);
     [154.0f32, 266.0].map(|cx| {
         let poly: Vec<[f32; 2]> = (0..18)
             .map(|i| {
                 let ang = i as f32 * std::f32::consts::TAU / 18.0;
-                [cx + ang.cos() * r, cy + ang.sin() * (r * 0.55)]
+                [cx + ang.cos() * r, cy + ang.sin() * ry]
             })
             .collect();
-        let s = Shape {
-            anchor: [cx, cy],
-            ops: vec![Op::Fill {
+        let mut ops = vec![Op::Fill {
+            evenodd: false,
+            paint: Paint::Radial(
+                [cx, cy, 0.0, cx, cy, r],
+                vec![
+                    (0.0, [242.0, 184.0, 174.0, a]),
+                    (0.5, [242.0, 184.0, 174.0, a * 0.65]),
+                    (1.0, [242.0, 184.0, 174.0, 0.0]),
+                ],
+            ),
+            polys: vec![poly],
+        }];
+        if ck > 0.04 {
+            // Apple highlight: up and towards the nose, where the raised cheek is roundest.
+            let (hx, hy, hr) = (cx + if cx < 210.0 { 4.0 } else { -4.0 }, cy - 4.5, 8.0f32);
+            let glint: Vec<[f32; 2]> = (0..14)
+                .map(|i| {
+                    let ang = i as f32 * std::f32::consts::TAU / 14.0;
+                    [hx + ang.cos() * hr, hy + ang.sin() * hr * 0.7]
+                })
+                .collect();
+            ops.push(Op::Fill {
                 evenodd: false,
                 paint: Paint::Radial(
-                    [cx, cy, 0.0, cx, cy, r],
-                    vec![
-                        (0.0, [242.0, 184.0, 174.0, a]),
-                        (0.5, [242.0, 184.0, 174.0, a * 0.65]),
-                        (1.0, [242.0, 184.0, 174.0, 0.0]),
-                    ],
+                    [hx, hy, 0.0, hx, hy, hr],
+                    vec![(0.0, [255.0, 247.0, 240.0, 0.20 * ck]), (1.0, [255.0, 247.0, 240.0, 0.0])],
                 ),
-                polys: vec![poly],
-            }],
-        };
+                polys: vec![glint],
+            });
+        }
+        let s = Shape { anchor: [cx, cy], ops };
         render_mix(&s, &s, 0.0)
     })
 }
@@ -2842,6 +2995,9 @@ impl RustNukumi {
             parting: 0.0,
             eye_to: EyeActing::default(),
             eye_cur: EyeActing::default(),
+            chord: Chord::None,
+            chord_to: ChordMix::default(),
+            chord_cur: ChordMix::default(),
             flash_t: -1.0,
             flash_amp: 0.0,
             gaze_nod_lag: 0.0,
@@ -2894,6 +3050,24 @@ impl RustNukumi {
     pub fn brow_flash(&mut self, strength: f32) {
         self.flash_t = 0.0;
         self.flash_amp = strength.clamp(0.0, 1.0);
+    }
+
+    /// 表情の和音: play one emotion on the whole face (`strength` 0..1, held until changed;
+    /// `Chord::None` lets it go). Brows and eyes move first, the mouth next, the cheeks after it and
+    /// the head last, so it reads as one feeling rather than parts switching. Mood, lip-sync and
+    /// `set_eye_acting` keep working underneath; each part takes the stronger of the two.
+    pub fn set_chord(&mut self, chord: Chord, strength: f32) {
+        let s = strength.clamp(0.0, 1.0);
+        if chord == Chord::Joy && self.chord != Chord::Joy && self.kira_t <= -1.0 && s > 0.5 {
+            self.kira_t = -0.18; // a catchlight twinkle as the smile reaches the eyes
+        }
+        self.chord = chord;
+        self.chord_to = chord.mix().scaled(s);
+    }
+
+    /// Current chord and its strength target (as last set).
+    pub fn chord(&self) -> Chord {
+        self.chord
     }
 
     pub fn pose(&self) -> NukumiPose {
@@ -2980,10 +3154,13 @@ impl RustNukumi {
     fn mouth_target(&self, lip: &LipInput<'_>) -> ([f32; MOUTH_KEYS.len()], f32) {
         let mut w = [0.0; MOUTH_KEYS.len()];
         let rest_or_inhale = |w: &mut [f32; MOUTH_KEYS.len()]| -> f32 {
-            if self.inhale > 0.05 {
+            // 驚き (chord `gape`): at rest the lips part into a small, rounded "o".
+            let gape = (0.42 * self.chord_cur.gape).clamp(0.0, 0.42);
+            if self.inhale > 0.05 || gape > 0.03 {
                 let k = (0.30 * self.inhale).clamp(0.0, 0.30);
-                w[0] = 1.0 - k;
+                w[0] = 1.0 - k - gape;
                 w[key_index("a")] = k;
+                w[key_index("o")] += gape;
                 TALK_OPEN_MIN
             } else {
                 w[0] = 1.0;
@@ -3090,6 +3267,11 @@ impl RustNukumi {
             // No timeline: the volume opens an あ mouth, like the old square mouth.
             w[key_index("a")] = 1.0;
             return (w, talk_open((0.25 + lip.level).min(1.0)));
+        }
+        if self.chord_cur.gape > 0.07 {
+            // 驚き between lines: the lips stay softly parted.
+            let open = rest_or_inhale(&mut w);
+            return (w, open);
         }
         w[0] = 1.0;
         (w, 1.0)
@@ -3382,7 +3564,15 @@ impl RustNukumi {
                 self.flash_t = -1.0;
             }
         }
-        let (ew, ed, ek) = (self.eye_cur.wide, self.eye_cur.down, self.eye_cur.think);
+        // 表情の和音: each part eases on its own clock (eyes lead, head last).
+        let chord_to = self.chord_to;
+        self.chord_cur.ease_toward(&chord_to);
+        let cc = self.chord_cur;
+        let (ew, ed, ek) = (
+            self.eye_cur.wide.max(cc.wide),
+            self.eye_cur.down.max(cc.down),
+            self.eye_cur.think.max(cc.think),
+        );
         // The acted look overrides the idle cue-card / stage glances (eyes lead; lids follow below).
         let acted = ew.max(ed).max(ek).min(1.0);
 
@@ -3515,7 +3705,7 @@ impl RustNukumi {
             _ => script_look.max(0.30 * self.sultry).max(WAIT_LID * self.wait),
         };
         // 見開き lifts every resting lid droop away; 伏し目 lowers the lids to just above half.
-        let lid_to = (lid_to * (1.0 - ew)).max(0.42 * ed);
+        let lid_to = (lid_to * (1.0 - ew)).max(0.42 * ed).max(cc.lid);
         self.lid_bias += (lid_to - self.lid_bias) * (1.0 - (-DT * 6.0).exp());
         // R2: the upper lid rides with the iris, frame for frame — looking down it covers a little
         // more of the eye (looking up it lifts; see `face.wide` below).
@@ -3536,6 +3726,7 @@ impl RustNukumi {
         };
         let kq = 1.0 - (-DT * if smirk_to > self.face.smirk { 2.6 } else { 3.4 }).exp();
         self.face.smirk += (smirk_to - self.face.smirk) * kq;
+        self.face.smirk = self.face.smirk.max(cc.smirk);
         let holding = self.sultry.max(if self.look_back_until > t { 1.0 } else { 0.0 });
         let wet_to = 0.55 + 0.45 * holding;
         self.face.wet += (wet_to - self.face.wet) * (1.0 - (-DT * 1.5).exp());
@@ -3557,6 +3748,7 @@ impl RustNukumi {
             .max(mood_brow)
             .max(0.85 * ew)
             .max(flash)
+            .max(cc.brow)
             .clamp(0.0, 1.0)
             * (1.0 - 0.7 * ed);
         self.brow += (brow_to - self.brow) * if brow_to > self.brow { 0.25 } else { 0.07 };
@@ -3580,6 +3772,11 @@ impl RustNukumi {
         let ke = 1.0 - (-DT * 5.5).exp();
         self.face.smile += (sm_to.max(self.after_smile * (1.0 - tr_to)) - self.face.smile) * ke;
         self.face.trouble += (tr_to - self.face.trouble) * ke;
+        // 和音 parts take the stronger of mood and chord; 崩しの品: never past an announcer's limit.
+        self.face.smile = self.face.smile.max(cc.smile).min(0.95);
+        self.face.trouble = self.face.trouble.max(cc.trouble).min(0.9);
+        // A broad smile always brings the cheeks a little; the Joy chord brings them fully.
+        self.face.cheek = (cc.cheek + 0.35 * (self.face.smile - 0.5).max(0.0)).clamp(0.0, 0.9);
         self.face.focus += (fo_to - self.face.focus) * ke;
         let up_lift = (-self.face.gaze[1] - 0.3).max(0.0) / 1.3 * 0.22;
         self.face.wide = (ew + 0.35 * flash + up_lift).min(1.0);
@@ -3711,7 +3908,7 @@ impl RustNukumi {
         // Eyes lead; the head answers late and a touch deeper (流し目 → 見つめ返し reads as one gesture).
         self.gaze_tilt_lag += (self.face.gaze[0] - self.gaze_tilt_lag) * (1.0 - (-DT * 1.8).exp());
         let gaze_tilt = self.gaze_tilt_lag * 0.0052;
-        let expr_tilt = 0.009 * self.face.smile - 0.015 * self.face.trouble;
+        let expr_tilt = 0.009 * self.face.smile - 0.015 * self.face.trouble + self.chord_cur.tilt;
         let tilt_target = (mood_sway * (idle_tilt + talk_tilt + neck_follow)
             + gaze_tilt
             + expr_tilt
@@ -3723,7 +3920,7 @@ impl RustNukumi {
         // R2: eyes drop first, the head answers ~0.45 s later (same as the sideways lag above).
         self.gaze_nod_lag += (self.face.gaze[1] - self.gaze_nod_lag) * (1.0 - (-DT * 2.2).exp());
         let script_dip = self.gaze_nod_lag.max(0.0) * 0.85;
-        let head_nod = (end_nod + self.talk_nod_cur + script_dip).clamp(0.0, 6.0);
+        let head_nod = (end_nod + self.talk_nod_cur + script_dip + self.chord_cur.nod).clamp(0.0, 6.0);
 
         // 後れ毛 swing: a soft damped spring (≈1 Hz) pushed against the way the head moves, plus a
         // faint drift of air. Never fast: a few px at most, settling in about a second.
@@ -3791,7 +3988,7 @@ impl RustNukumi {
         clip: Option<(i32, i32)>,
     ) {
         let a = &self.assets;
-        let cheeks = make_cheek_patches(self.face.smile);
+        let cheeks = make_cheek_patches(self.face.smile, self.face.cheek);
 
         // Eyes + brows: blink picks open→half→closed, brow smoothly interpolates 0..1 into `*_up`,
         // then gaze and facial expressions deform the vector polygons before rasterisation.
@@ -4997,6 +5194,147 @@ mod tests {
         }
         let s = first.expect("blink comes after the flash");
         assert!((0.48..0.75).contains(&s), "blink waits out the flash (envelope ends ~0.5 s): {s}");
+    }
+
+    #[test]
+    fn true_smile_lifts_cheeks_and_lower_lids_and_keeps_eye_keys_morphable() {
+        let draw_face = |face: NukumiFace| {
+            let mut rn = RustNukumi::new(assets().unwrap());
+            rn.label_off = true;
+            rn.set_face(face);
+            let mut buf = vec![0u8; FRAME_BYTES];
+            rn.draw_key(&mut buf, BOX_X, BOX_Y, "-", 0.0, 0.0);
+            buf
+        };
+        let mouth_only = draw_face(NukumiFace { smile: 0.9, ..Default::default() });
+        let true_smile = draw_face(NukumiFace { smile: 0.9, cheek: 0.9, ..Default::default() });
+        // Under the eyes (lower lid + 涙袋) and the mouth corners change ...
+        assert!(px_diff(&mouth_only, &true_smile, BOX_X + 145, BOX_Y + 178, BOX_X + 275, BOX_Y + 200) > 40);
+        // ... while brows, hair and everything below the chin stay exactly as they were.
+        assert_eq!(px_diff(&mouth_only, &true_smile, BOX_X, BOX_Y, BOX_X + 420, BOX_Y + 162), 0);
+        assert_eq!(px_diff(&mouth_only, &true_smile, BOX_X, BOX_Y + 300, BOX_X + 420, BOX_Y + 570), 0);
+        assert_eq!(region_sum(&true_smile, 0, 0, BOX_X, HEIGHT as i32), 0);
+        // The lower lid rises: less white sclera visible in the lower half of each eye.
+        let white = |buf: &[u8], ex: i32| {
+            let mut n = 0;
+            for y in BOX_Y + 182..BOX_Y + 192 {
+                for x in BOX_X + ex - 18..BOX_X + ex + 18 {
+                    let o = ((y as usize) * WIDTH + x as usize) * 3;
+                    if buf[o] > 235 && buf[o + 1] > 235 && buf[o + 2] > 228 {
+                        n += 1;
+                    }
+                }
+            }
+            n
+        };
+        for ex in [170, 250] {
+            assert!(white(&true_smile, ex) < white(&mouth_only, ex), "lower lid pushes up at eye {ex}");
+        }
+        // Every chord's face stays a vertex morph across the blink keys.
+        let a = assets().unwrap();
+        for c in [Chord::Joy, Chord::Surprise, Chord::Sorrow, Chord::Proud, Chord::WrySmile, Chord::Pondering] {
+            let m = c.mix();
+            let face = NukumiFace {
+                smile: m.smile,
+                cheek: m.cheek,
+                trouble: m.trouble,
+                smirk: m.smirk,
+                wide: m.wide,
+                downcast: m.down,
+                think: m.think,
+                ..Default::default()
+            };
+            let o = deform_eyes(a.eyes.get("open").unwrap(), &face, false);
+            let h = deform_eyes(a.eyes.get("half").unwrap(), &face, false);
+            assert!(compatible(&o, &h), "open/half stay morphable under {c:?}");
+        }
+    }
+
+    #[test]
+    fn chords_move_eyes_first_then_mouth_then_cheeks_and_head_and_let_go() {
+        let mut rn = RustNukumi::new(assets().unwrap());
+        let mut f = 300u64;
+        let mut run = |rn: &mut RustNukumi, frames: u64| {
+            for _ in 0..frames {
+                rn.next_blink = f as f32 * DT + 8.0;
+                let lip = LipInput { speaking: true, level: 0.0, spans: &[], t_ms: None, mood: NukumiMood::Calm };
+                let _ = rn.step(f, &lip, BOX_X, BOX_Y);
+                f += 1;
+            }
+        };
+        run(&mut rn, 30);
+        // 驚き: brows and eyes snap open before the lips finish parting.
+        rn.set_chord(Chord::Surprise, 1.0);
+        run(&mut rn, 3);
+        assert!(rn.face().wide > 0.6, "eyes lead: {}", rn.face().wide);
+        assert!(rn.chord_cur.gape < rn.chord_cur.wide, "lips follow: {:?}", rn.chord_cur);
+        run(&mut rn, 30);
+        assert!(rn.brow() > 0.8 && rn.chord_cur.gape > 0.9);
+        assert!(rn.mouth_w[key_index("o")] > 0.3, "lips part into a small o: {:?}", rn.mouth_w);
+        rn.set_chord(Chord::None, 0.0);
+        run(&mut rn, 60);
+        assert!(rn.face().wide < 0.03 && rn.chord_cur.gape < 0.02);
+
+        // 本物の笑顔: the mouth smiles first, the cheeks rise after it, the head tilts last.
+        let tilt0 = rn.chord_cur.tilt;
+        rn.set_chord(Chord::Joy, 1.0);
+        run(&mut rn, 5);
+        assert!(rn.face().smile > rn.face().cheek + 0.1, "mouth before cheeks: {:?}", rn.face());
+        assert!(rn.chord_cur.tilt - tilt0 < 0.5 * 0.010, "head answers late");
+        run(&mut rn, 45);
+        assert!(rn.face().smile > 0.85 && rn.face().cheek > 0.8, "full true smile: {:?}", rn.face());
+        rn.set_chord(Chord::None, 0.0);
+        run(&mut rn, 75);
+        assert!(rn.face().smile < 0.05 && rn.face().cheek < 0.05, "lets go: {:?}", rn.face());
+
+        // しんみり: eyes down, inner brows up, corners soften, the head bows a little.
+        let nod0 = rn.pose().head_nod;
+        rn.set_chord(Chord::Sorrow, 1.0);
+        run(&mut rn, 75);
+        assert!(rn.face().downcast > 0.9 && rn.face().trouble > 0.45, "{:?}", rn.face());
+        assert!(rn.pose().head_nod > nod0 + 1.0, "bows: {nod0} -> {}", rn.pose().head_nod);
+        // Strength scales the whole chord.
+        rn.set_chord(Chord::Joy, 0.4);
+        run(&mut rn, 75);
+        assert!((0.3..0.45).contains(&rn.face().smile), "40% smile: {}", rn.face().smile);
+        assert_eq!(rn.chord(), Chord::Joy);
+    }
+
+    /// `RUST_NUKUMI_DUMP=/dir cargo test --release dump_nukumi_chord_sheet -- --ignored`
+    #[test]
+    #[ignore]
+    fn dump_nukumi_chord_sheet() {
+        let Some(dir) = std::env::var_os("RUST_NUKUMI_DUMP") else { return };
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cases = [
+            ("none", Chord::None),
+            ("joy", Chord::Joy),
+            ("surprise", Chord::Surprise),
+            ("sorrow", Chord::Sorrow),
+            ("proud", Chord::Proud),
+            ("wry", Chord::WrySmile),
+            ("ponder", Chord::Pondering),
+        ];
+        for (tag, c) in cases {
+            let mut rn = RustNukumi::new(assets().unwrap());
+            rn.label_off = true;
+            rn.set_chord(c, 1.0);
+            let lip = LipInput { speaking: false, level: 0.0, spans: &[], t_ms: None, mood: NukumiMood::Calm };
+            let mut buf = vec![0u8; FRAME_BYTES];
+            for f in 300..375u64 {
+                rn.gaze_to = [0.0, 0.0]; // hold the lens so only the chord differs
+                rn.gaze_hold_until = f as f32 * DT + 1.0;
+                for px in buf.chunks_mut(3) {
+                    px.copy_from_slice(&[34, 38, 52]);
+                }
+                rn.next_blink = f as f32 * DT + 8.0; // keep the sheet free of random blinks
+                rn.step_and_draw(&mut buf, BOX_X, BOX_Y, f, &lip);
+            }
+            let mut out = format!("P6\n{} {}\n255\n", WIDTH, HEIGHT).into_bytes();
+            out.extend_from_slice(&buf);
+            std::fs::write(dir.join(format!("chord_{tag}.ppm")), out).unwrap();
+        }
     }
 
     /// `RUST_NUKUMI_DUMP=/dir cargo test --release dump_nukumi_eye_acting_sheet -- --ignored`
