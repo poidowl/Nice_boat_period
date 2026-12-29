@@ -649,9 +649,17 @@ pub(crate) fn sender() -> Result<Option<PathBuf>, String> {
     Ok(Some(path))
 }
 
-pub(crate) fn command(path: &Path, ffmpeg: &Path, fifo: &Path, sw: bool) -> Command {
+// Keep the decision visible through END. All take changes, cuts and protected
+// scenes invalidate any unspoken result, even if the pipe is still draining.
+pub(crate) fn breaks_reveal(h: &[u8; HEAD]) -> bool {
+    h[4] != 1 || h[6] & 2 != 0 || h[8..8 + h[5] as usize].iter().any(|v| {
+        matches!(*v & 63, BREAK | MAC | PC | LOSS | UNKNOWN | OPEN | HIDE | REJECT | REVIEW | ABORT | RESUME)
+    })
+}
+
+pub(crate) fn command(path: &Path, ffmpeg: &Path, fifo: &Path, sw: bool, react: bool) -> Command {
     let mut c = isolated(path);
-    c.arg("--myna-v1")
+    c.arg(if react { "--myna-react-v1" } else { "--myna-v1" })
         .arg(ffmpeg)
         .arg(fifo)
         .arg(if cfg!(target_os = "macos") && !sw {

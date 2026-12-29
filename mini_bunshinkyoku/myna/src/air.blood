@@ -76,7 +76,8 @@ fn local_pair(v: str) -> bool {
 }
 
 fn valid(a: [str]) -> bool {
-    if a.len() < 6u64 || !a[0].eq("--myna-v1") || a[1].is_empty() || !a[2].starts_with("/") { return false }
+    if a.len() < 6u64 || (!a[0].eq("--myna-v1") && !a[0].eq("--myna-react-v1")) ||
+        a[1].is_empty() || !a[2].starts_with("/") { return false }
     if !a[3].eq("cpu") && !a[3].eq("vt") { return false }
     if a[4].eq("file") { return a.len() == 6u64 && a[5].starts_with("/") }
     if (std.num.parse_u64(a[5]) ?? 864000u64) >= 864000u64 { return false }
@@ -219,6 +220,22 @@ pub fn inspect(raw: bool) -> u8 needs { std.sys.Stdio } {
     }
 }
 
+// Read the finished frame. A cut later in the same packet can erase the
+// verdict on screen without undoing the play in the permanent ledger.
+fn reaction(b: myna.learn.Book, previous_plays: u64, mut line: std.bytes.Bytes) {
+    line.clear()
+    if b.plays <= previous_plays || b.reveal != myna.learn.REVEAL ||
+        !b.visible || b.rehearsal || b.partial || b.prelude > 0u64 || b.correction > 0u64 { return }
+    // A replay may already be scheduled, but the live verdict still has
+    // priority. Use the frozen public bet, even if more rows have arrived.
+    line.push_str("MYR1 "); line.push_u64(b.clock)
+    line.push_str(" "); line.push_u64(b.view.next_op)
+    line.push_str(" "); line.push_u64(b.result)
+    line.push_str(" "); line.push_u64(b.view.count)
+    line.push_str(" "); line.push_u64(b.view.seen)
+    line.push_str("\n")
+}
+
 pub fn run(a: [str]) -> u8 needs { std.sys.Process, std.sys.Stdio } {
     if !valid(a) {
         std.sys.Stdio.eprintln("myna-air: expected MYNA/1 from the studio. Use --probe for the ABI.")
@@ -239,8 +256,11 @@ pub fn run(a: [str]) -> u8 needs { std.sys.Process, std.sys.Stdio } {
         }
     }
     let book = myna.learn.empty()
+    let react = a[0].eq("--myna-react-v1")
+    let line = std.bytes.Bytes.with_capacity(112u64)
     let result = 0u8
     loop {
+        let previous_plays = book.plays
         myna.learn.step(mut book, input.view_range(0u64, HEAD))
         if book.visible {
             myna.stage.draw(mut input.slice_mut(HEAD, TOTAL), book)
@@ -248,6 +268,15 @@ pub fn run(a: [str]) -> u8 needs { std.sys.Process, std.sys.Stdio } {
         let data = input.view_of()
         ff.write_all(data[HEAD..TOTAL]) catch {
             std.sys.IoError { .. } => { result = 74u8; break }
+        }
+        if react {
+            reaction(book,previous_plays,mut line)
+            if line.len() != 0u64 {
+                // The optional presenter must not take the encoder down.
+                std.sys.Stdio.write_out(line) catch {
+                    std.sys.IoError { .. } => { react = false }
+                }
+            }
         }
         let code = packet(mut input, TOTAL)
         if code != 0u8 {

@@ -12,6 +12,40 @@ The bird watches the drawing code. **My next guess** appears before the next obs
 
 字幕の語句は `tools/make_titles.py`、出す条件は `src/flash.blood`、各コマに出た見出しの番号は `--audit` の `ja_flash` にある。0 は非表示。書きかけのコードを字幕に転用しない。
 
+## 答え合わせを聞いた司会
+
+例として、九官鳥が「次は位置を決める」と予告して、実際に位置を決めたら
+**HIT →「当たった！」**。回転させたら **MISS →「あれ、外れた。」**。
+予告時に同じ条件で何回中何回その手が出たかを Genesis の `result` に渡す。
+その割合が高い予告を外すほど、最後の「た」の上がり幅を大きくする。
+台詞と声は局側で決める。コードの中身や人名を読ませる経路はない。
+
+- Blood 一体版の RTMP 配信で既定有効。`MINI_MYNA_REACT=0` で無効にできる。
+  ローカル録画は明示的に `MINI_MYNA_REACT=1` を指定した時のみ有効。既に局で選択済みの
+  日本語の Kokoro FS01 と `moraPlan` 付き規則表、`myna` を受け取れる Genesis が必要。
+  `work/myna_reaction.off` でこの一言だけ止められる。通常の司会、漫才、夜間の設定を優先する。
+- 1.2 秒以上見せた予告の答え合わせだけを対象にする。裏での採点、リハーサル、
+  読みかけの記録、保護画面は対象外。ほかの台詞を遮らず、直近の判定だけを待つ。
+  判定の表示期間は 66 フレーム。合成が間に合わなければ見送る。反応は 6 秒に最大一回。
+- 再生開始時に `work/air_log.jsonl` の `source=myna` 行へ判定フレーム、
+  予告した手・実際の手と過去の出現回数を `myna` として記録する。
+  `[myna] aired` のシーン番号で照合する。`queued` は再生確認に使わない。
+- 送出器から届く `MYR1 frame guess actual count seen` は数字だけの通知。
+  `frame` は先頭を 1 とした送出フレーム番号。予告の時点で過去の出現回数を固定する。
+  表示終了後の再生を防ぐために番号は局に残し、後ろの四つだけを演技に使う。
+  司会の通常の検査、クレジット、口パクを使い、この短い返事では耳の拡大表示を挟まない。
+
+### ローカルで当たりと外れを一度ずつ確かめる
+
+`mini_bunshinkyoku` で以下を実行する。Genesis 側は対応版をコミットした作業ツリーを指定。
+一時フォルダ内にテスト専用の人工規則表と読み解析器を作り、局内の動作を録画する。
+配信鍵や本番の規則表は使わない。
+
+```sh
+bash myna/build.sh
+python3 -B myna/tools/check_reaction.py target/myna/mini_bunshinkyoku /path/to/TTS-LABO
+```
+
 ## 一度、手元で鳴らさずに見る
 
 以下は `mini_bunshinkyoku/` で実行する。ビルドには Rust と Cargo、Blood 0.0.23、Clang、Python 3 が必要。録画には局のブラウザ環境、ffmpeg と ffprobe を使う。Apple Silicon の場合は Xcode Command Line Tools も使う。

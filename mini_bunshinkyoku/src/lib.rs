@@ -1,5 +1,6 @@
 pub mod air;
 mod myna;
+pub mod myna_reaction;
 pub mod ear_board;
 pub mod audio;
 pub mod avatar;

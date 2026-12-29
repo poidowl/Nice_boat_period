@@ -1,6 +1,7 @@
 //! Opt-in Kokoro adapter for eligible, unmasked MC lines only.
 // The existing priority, disabled switches, timing and credit checks stay in force.
 use super::{fusion, mouth_spans, MoraEvent, TimedMora, TimedUtterance};
+use crate::myna_reaction::Verdict;
 use std::{
     io::{Read, Write},
     path::PathBuf,
@@ -18,7 +19,7 @@ pub(super) fn dm02_requested() -> bool {
         && std::env::var("KOKORO_FORMAT").as_deref() == Ok("dm02")
 }
 
-fn request(text: &str, events: &[MoraEvent]) -> Option<String> {
+fn request(text: &str, events: &[MoraEvent], myna: Option<Verdict>) -> Option<String> {
     use crate::manzai::json_escape;
     if events.is_empty() || events.len() > 360 || text.chars().count() > 360 {
         return None;
@@ -27,11 +28,21 @@ fn request(text: &str, events: &[MoraEvent]) -> Option<String> {
         .iter()
         .map(|m| format!("\"{}\"", json_escape(&m.raw)))
         .collect::<Vec<_>>();
-    // The caller supplies no intention and this entry must never infer one.
+    // Never infer a result from the reading. Verdict::parse has checked
+    // JS integer precision. The reveal frame stays in the station.
+    let evidence = if let Some(v) = myna {
+        format!(
+            r#","myna":{{"guess":{},"actual":{},"count":{},"seen":{}}}"#,
+            v.guess, v.actual, v.count, v.seen
+        )
+    } else {
+        String::new()
+    };
     Some(format!(
-        "{{\"text\":\"{}\",\"moras\":[{}]}}",
+        "{{\"text\":\"{}\",\"moras\":[{}]{}}}",
         json_escape(text),
-        names.join(",")
+        names.join(","),
+        evidence
     ))
 }
 
@@ -375,6 +386,7 @@ pub(super) fn render(
     text: &str,
     timing: &[TimedMora],
     events: &[MoraEvent],
+    myna: Option<Verdict>,
 ) -> Result<TimedUtterance, String> {
     if !PathBuf::from(std::env::var_os("KOKORO_DIR").ok_or("kokoro_config")?).is_absolute()
         || std::env::var_os("KOKORO_LAWS_SHA256").is_none()
@@ -382,7 +394,11 @@ pub(super) fn render(
     {
         return Err("kokoro_config".into());
     }
-    if dm02_requested() {
+    let dm02 = dm02_requested();
+    if dm02 {
+        if myna.is_some() {
+            return Err("kokoro_switch".into());
+        }
         let root = PathBuf::from(std::env::var_os("HOME").ok_or("kokoro_config")?)
             .join(".local/share/nukumi-genesis");
         for name in ["kokoro.off", "engines/off"] {
@@ -391,15 +407,15 @@ pub(super) fn render(
             }
         }
     }
-    let input = request(text, events).ok_or("kokoro_request")?;
-    let (packet, route) = if dm02_requested() {
+    let input = request(text, events, myna).ok_or("kokoro_request")?;
+    let (packet, route) = if dm02 {
         let timeout = Duration::from_millis((2500 + events.len() as u64 * 100).min(20000));
         request_node(input, include_str!("kokoro_start.cjs"), timeout)?
     } else {
         fs01(input)?
     };
     let mut decoded = decode(&packet, timing, events).ok_or("kokoro_packet")?;
-    if dm02_requested() {
+    if dm02 {
         decoded.voice_route = DM02_ROUTE;
     } else {
         decoded.voice_route = route;
@@ -527,13 +543,22 @@ mod tests {
     }
 
     #[test]
-    fn only_station_reading_and_mora_spellings_reach_stdin() {
-        assert!(request("あ", &[]).is_none());
-        assert!(request(&"あ".repeat(361), &[vowel()]).is_none());
-        assert!(request("あ", &vec![vowel(); 361]).is_none());
+    fn ordinary_stdin_has_only_station_reading_and_mora_spellings() {
+        assert!(request("あ", &[], None).is_none());
+        assert!(request(&"あ".repeat(361), &[vowel()], None).is_none());
+        assert!(request("あ", &vec![vowel(); 361], None).is_none());
         assert_eq!(
-            request("あ", &[vowel()]).unwrap(),
+            request("あ", &[vowel()], None).unwrap(),
             r#"{"text":"あ","moras":["ア"]}"#
+        );
+    }
+
+    #[test]
+    fn reaction_stdin_adds_only_safe_prediction_evidence() {
+        let result = Verdict::parse(b"MYR1 53 4 2 2 3").unwrap();
+        assert_eq!(
+            request("あ", &[vowel()], Some(result)).unwrap(),
+            r#"{"text":"あ","moras":["ア"],"myna":{"guess":4,"actual":2,"count":2,"seen":3}}"#
         );
     }
 }
