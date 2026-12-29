@@ -134,6 +134,8 @@ pub struct VoiceTrack {
     pub body: &'static str,
     pub mask: &'static str,
     pub windows: Vec<(usize,usize)>,
+    /// 台詞の芝居: 節末（問う・つなぐ・置く）の時刻。声と同じ時間軸。
+    pub beats: Arc<Vec<crate::rust_nukumi::LineBeat>>,
 }
 
 impl VoiceTrack {
@@ -864,6 +866,7 @@ impl AirEngine {
                 let mut myna_reply = false;
                 let mut join_loss = None;
                 let mut lip_now: Option<(Arc<Vec<MouthSpan>>, u32)> = None;
+                let mut beats_now: Option<Arc<Vec<crate::rust_nukumi::LineBeat>>> = None;
                 let mut panda_now: Option<crate::panda::LangMotif> = None;
                 let mut en_now: Option<Arc<SubtitleOverlay>> = None;
                 let mut starting_script = String::new();
@@ -1045,6 +1048,7 @@ impl AirEngine {
                                         });
                                     }
                                     lip_now = Some((Arc::clone(&active.utt.mouth), t_ms));
+                                    beats_now = Some(Arc::clone(&active.utt.voice_track.beats));
                                     en_now = active.utt.en_overlay_at(fc);
                                 }
                                 let tup = (
@@ -1116,6 +1120,7 @@ impl AirEngine {
 
                 let mut frame_buf = vec![0u8; FRAME_BYTES];
                 stage_world.set_lip(lip_now);
+                stage_world.set_line_beats(beats_now);
                 if let Some(motif) = panda_now {
                     stage_world.trigger_motif(motif);
                 }

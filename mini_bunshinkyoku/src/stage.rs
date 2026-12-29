@@ -596,6 +596,12 @@ pub struct StageWorld {
     drama: Option<Drama>,
     drama_now: u64,
     drama_off: bool,
+    /// 台詞の芝居: the line's clause-end beats as passed with the lip data, the line time last seen
+    /// (ms) and frames since it stopped, so a closing beat still plays out after the last mora
+    /// (`<work>/nukumi_line_acting.off` stops it).
+    line_beats_in: Option<Arc<Vec<rust_nukumi::LineBeat>>>,
+    line_act: Option<(Arc<Vec<rust_nukumi::LineBeat>>, u32, u32)>,
+    line_act_off: bool,
     /// T-45 layout (MC popup + relayout). Off switch restores the old stage byte-identically.
     pub mc_popup: crate::layout::McPopup,
     layout_on: bool,
@@ -639,6 +645,14 @@ fn drama_off_now() -> bool {
         .get()
         .and_then(|p| p.parent())
         .is_some_and(|d| d.join("nukumi_drama.off").exists())
+}
+
+/// `<work>/nukumi_line_acting.off` (next to `rust_nukumi.off`) stops only the line acting.
+fn line_act_off_now() -> bool {
+    RUST_NUKUMI_OFF_FILE
+        .get()
+        .and_then(|p| p.parent())
+        .is_some_and(|d| d.join("nukumi_line_acting.off").exists())
 }
 
 /// Frames the station waits for a reply to a verdict (matches `myna_reaction::REVEAL`).
@@ -763,6 +777,9 @@ impl StageWorld {
             drama: None,
             drama_now: 0,
             drama_off: false,
+            line_beats_in: None,
+            line_act: None,
+            line_act_off: false,
             mc_popup: crate::layout::McPopup::default(),
             #[cfg(test)]
             layout_on: false,
@@ -884,6 +901,50 @@ impl StageWorld {
         let chords = rust_nukumi::reaction_chords(d.appraisal, t, d.voicing);
         let shows = chords.iter().any(|c| c.1 > 0.08);
         (chords, shows)
+    }
+
+    /// 台詞の芝居: the clause-end beats of the line now on air (with the lip data, same timeline).
+    pub fn set_line_beats(&mut self, beats: Option<Arc<Vec<rust_nukumi::LineBeat>>>) {
+        self.line_beats_in = beats;
+    }
+
+    /// 台詞の芝居 for this frame: the line's mood chord while she speaks, and the clause-end beat
+    /// (問う・つなぐ・置く), which keeps playing for a moment after the last mora.
+    fn line_chords(&mut self, state: AirState, is_mc: bool, mood: ActingMood) -> [(rust_nukumi::Chord, f32); 2] {
+        let none = [(rust_nukumi::Chord::None, 0.0); 2];
+        let speaking = is_mc && self.lip.is_some();
+        if speaking {
+            let t = self.lip.as_ref().map_or(0, |l| l.1);
+            let beats = self.line_beats_in.clone().unwrap_or_default();
+            self.line_act = Some((beats, t, 0));
+        } else if let Some((_, t, after)) = self.line_act.as_mut() {
+            *t += 1000 / FPS as u32;
+            *after += 1;
+            if *after > 2 * FPS as u32 {
+                self.line_act = None;
+            }
+        }
+        if self.line_act_off || self.night_sleep_on || !matches!(state, AirState::Live | AirState::Beep) {
+            return none;
+        }
+        let Some((beats, t, _)) = self.line_act.as_ref() else { return none };
+        let line = if speaking {
+            rust_nukumi::mood_chord(nukumi_mood_for(state, mood))
+        } else {
+            (rust_nukumi::Chord::None, 0.0)
+        };
+        [line, rust_nukumi::beat_chord(beats, *t)]
+    }
+
+    /// Everything the face plays this frame as one chord blend (drama reaction + line acting), and
+    /// whether the drama reaction alone should keep the MC on screen.
+    fn face_chords(&mut self, state: AirState, is_mc: bool, mood: ActingMood) -> ([(rust_nukumi::Chord, f32); 7], bool) {
+        let (drama, shows) = self.drama_chords(state);
+        let line = self.line_chords(state, is_mc, mood);
+        let mut all = [(rust_nukumi::Chord::None, 0.0); 7];
+        all[..5].copy_from_slice(&drama);
+        all[5..].copy_from_slice(&line);
+        (all, shows)
     }
 
     /// A new on-air script (shelf skit, interview, or LLM beat) has started playing.
@@ -1105,11 +1166,12 @@ impl StageWorld {
         paint_side_columns(buf);
         // Left column: the self-portrait panel (a cached picture; one row copy per frame, nothing parsed here).
         crate::selfportrait::draw_panel(buf, frame_idx);
-        let (drama, _) = self.drama_chords(state);
+        let (drama, _) = self.face_chords(state, is_mc, cue.mood);
         if let Some(rn) = self.rust_nukumi.as_mut() {
             if frame_idx % (FPS as u64) == 0 {
                 self.rust_nukumi_off = rust_nukumi_off_now();
                 self.drama_off = drama_off_now();
+                self.line_act_off = line_act_off_now();
             }
             rn.set_chords(&drama);
             if !self.rust_nukumi_off {
@@ -1584,11 +1646,12 @@ impl StageWorld {
         draw_thinking_columns(buf);
 
         // MC popup: slides in from the right edge into the right column (over the studio picture, behind the M1 status display).
-        let (drama, drama_shows) = self.drama_chords(state);
+        let (drama, drama_shows) = self.face_chords(state, is_mc, cue.mood);
         if let Some(rn) = self.rust_nukumi.as_mut() {
             if frame_idx % (FPS as u64) == 0 {
                 self.rust_nukumi_off = rust_nukumi_off_now();
                 self.drama_off = drama_off_now();
+                self.line_act_off = line_act_off_now();
             }
             rn.set_chords(&drama);
             if !self.rust_nukumi_off {
@@ -6355,6 +6418,43 @@ mod tests {
         // Long after, the reaction is dropped.
         w.note_myna(2000 + 400, Some((2000, 0.75, false)), false, true);
         assert!(!w.drama_chords(AirState::Live).1 && w.drama.is_none());
+    }
+
+    #[test]
+    fn line_acting_blends_mood_and_beats_and_carries_the_closing_beat() {
+        use rust_nukumi::{Chord, LineBeat};
+        let mut w = StageWorld::new();
+        w.night_sleep_on = false;
+        let strength = |c: &[(Chord, f32); 7], k: Chord| c.iter().filter(|x| x.0 == k).map(|x| x.1).sum::<f32>();
+
+        let beats = Arc::new(vec![LineBeat { at_ms: 900, chord: Chord::Ask }]);
+        let spans = Arc::new(vec![MouthSpan { start_ms: 0, end_ms: 900, shape: "a", depth: 1.0 }]);
+        w.set_line_beats(Some(beats));
+        w.set_lip(Some((Arc::clone(&spans), 880)));
+
+        // While speaking HypeJump near an Ask beat, both Joy and Ask appear in the blended chords.
+        let (c, shows) = w.face_chords(AirState::Live, true, ActingMood::HypeJump);
+        assert!(!shows, "line acting alone does not hold the popup open like a drama verdict");
+        assert!(strength(&c, Chord::Joy) > 0.4 && strength(&c, Chord::Ask) > 0.8, "{c:?}");
+
+        // Right after the line ends, the closing Ask beat still plays out while the mood chord drops.
+        w.set_lip(None);
+        w.set_line_beats(None);
+        let (c, _) = w.face_chords(AirState::Live, false, ActingMood::Calm);
+        assert_eq!(strength(&c, Chord::Joy), 0.0);
+        assert!(strength(&c, Chord::Ask) > 0.9, "closing beat lingers: {c:?}");
+
+        // The off switch silences line acting without breaking drama chords.
+        w.line_act_off = true;
+        let (c, _) = w.face_chords(AirState::Live, false, ActingMood::HypeJump);
+        assert_eq!(strength(&c, Chord::Ask), 0.0);
+        w.line_act_off = false;
+
+        // Long after the line ends, the tail is dropped.
+        for _ in 0..(3 * FPS) {
+            let _ = w.face_chords(AirState::Live, false, ActingMood::Calm);
+        }
+        assert!(w.line_act.is_none());
     }
 
     #[test]

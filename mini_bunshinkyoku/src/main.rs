@@ -2406,6 +2406,10 @@ fn synth_utterance(
     }
     let sr = timed.sr;
     let total_ms = (timed.pcm.len() as u64 * 1000 / sr.max(1) as u64) as u32;
+    if !spoke_night_english {
+        voice_track.beats = Arc::new(mini_bunshinkyoku::rust_nukumi::plan_line_beats(
+            spoken_kana, &timed.mora_starts_ms, &timed.mouth, total_ms));
+    }
     let mut samples = timed.pcm;
 
     // Chinese or Hangul slipped into a manzai line: gong (zh) or kkwaenggwari (ko) at about where
