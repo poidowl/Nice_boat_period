@@ -114,7 +114,7 @@ fn station_fixture() {
             );
         }
         if scope == "other" {
-            assert_eq!(host.voice_track.body, "Mac / Summit");
+            assert_eq!(host.voice_track.body, "Genesis / Mac / FS01");
         }
         if scope == "alternate" {
             assert_eq!(host.voice_track.body, "Neon / DM02");

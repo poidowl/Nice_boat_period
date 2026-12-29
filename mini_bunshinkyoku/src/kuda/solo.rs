@@ -4,6 +4,8 @@
 //! terrace-and-waterfall pitch, comedic rubato, articulation, lip-sync and masks.
 #[path = "summit.rs"]
 mod summit;
+#[path = "genesis_duo.rs"]
+mod genesis_duo;
 
 /// The live switch never changes offline Summit callers or masked audio.
 pub fn live_mc(reading: &str, targets: &[&str], work: &std::path::Path) -> Result<crate::kuda::TimedUtterance, String> {
@@ -2226,6 +2228,9 @@ pub fn duo_with_masks(
         let events: Vec<_> = sc.events.iter().collect();
         crate::kuda::mask_ranges(&events, targets).ok()?
     };
+    if let Some(genesis_utt) = genesis_duo::render(seat == Seat::Pc, text, &sc.events, v, work, targets) {
+        return Some(genesis_utt);
+    }
     // V-cinema intimidation turns (`BEEP_WORDS`: カチコミ, シノギ, 落とし前, スジを通す)
     // drop into a menacing low chest register (-1.35 st) with grittier breath tension.
     let kata_events: String = sc.events.iter().map(|e| e.raw.as_str()).collect();
@@ -2531,6 +2536,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&w_on).unwrap();
         std::fs::create_dir_all(&w_off).unwrap();
+        std::fs::write(w_on.join("genesis_duo.off"), b"1").unwrap();
+        std::fs::write(w_off.join("genesis_duo.off"), b"1").unwrap();
         std::fs::write(w_off.join("duo_fs01.off"), b"1").unwrap();
 
         let line = "いやさっきな、じぶんのかいたこーどでかぜとおしようしといたわ。";
@@ -2894,6 +2901,7 @@ mod tests {
         let line = "ちょっとまって、さっききゃっしゅぎゃくそうしてしゃべっとんねん！";
         let dir = std::env::temp_dir().join(format!("solo-hayakuchi-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("genesis_duo.off"), b"1").unwrap();
         for (who, seat) in [("Mac", Seat::Mac), ("PC", Seat::Pc)] {
             let sc_100 = score(line, seat, 1.0).unwrap();
             let sc_145 = score(line, seat, 1.45).unwrap();
@@ -3006,6 +3014,7 @@ fn live_speed_115_130_duo_voice_chemistry_expands_vowel_core_and_separates_regis
     let line = "ちょっとまってください、さっきからこつこつとけいさんしてしゃべっとんねん！";
     let dir = std::env::temp_dir().join(format!("solo-live-chem-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("genesis_duo.off"), b"1").unwrap();
     for (who, seat) in [("Mac", Seat::Mac), ("PC", Seat::Pc)] {
         for &spd in &[1.15, 1.28] {
             let sc = score(line, seat, spd).unwrap();
@@ -3288,3 +3297,112 @@ mod manzai_reading_contract_tests {
         }
     }
 }
+
+#[cfg(test)]
+#[test]
+fn genesis_duo_fs01_live_vessels_five_noemes_hayakuchi_and_hot_rollback() {
+    if std::process::Command::new("node").arg("-v").output().is_err() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("genesis-duo-live-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Default live routes, HUD badge width, and distinct PC (~158 Hz) vs Mac (~246 Hz) F0
+    let probe = "おやつわぷりんです。";
+    let mac_opts = crate::kuda::default_speaker_options("Mac");
+    let pc_opts = crate::kuda::default_speaker_options("PC");
+    let mac = duo("Mac", probe, None, &dir, &mac_opts).unwrap();
+    let pc = duo("PC", probe, None, &dir, &pc_opts).unwrap();
+    assert_eq!(mac.voice_route, "Genesis / Mac / FS01");
+    assert_eq!(pc.voice_route, "Genesis / PC / FS01");
+    for route in [mac.voice_route, pc.voice_route] {
+        assert!(44 + route.len() as i32 * crate::selfportrait_font::CELL_W <= 288);
+    }
+    assert_ne!(mac.pcm, pc.pcm);
+    let est_hz = |pcm: &[i16]| -> f64 {
+        let sr = 24_000.0;
+        let hop = 240usize;
+        let win = 480usize;
+        let mut f0s = Vec::new();
+        let mut i = 0usize;
+        while i + win <= pcm.len() {
+            let rms = (pcm[i..i + win].iter().map(|&s| (s as f64 / 32768.0).powi(2)).sum::<f64>() / win as f64).sqrt();
+            if rms >= 0.04 {
+                let mut best_lag = 0usize;
+                let mut best_r = 0.0f64;
+                for lag in 66usize..=252 {
+                    let (mut c, mut e1, mut e2) = (0.0, 0.0, 0.0);
+                    for k in 0..(win - lag) {
+                        let a = pcm[i + k] as f64;
+                        let b = pcm[i + k + lag] as f64;
+                        c += a * b;
+                        e1 += a * a;
+                        e2 += b * b;
+                    }
+                    let r = c / (e1 * e2).sqrt().max(1e-12);
+                    if r > best_r {
+                        best_r = r;
+                        best_lag = lag;
+                    }
+                }
+                if best_r > 0.65 && best_lag > 0 {
+                    f0s.push(sr / best_lag as f64);
+                }
+            }
+            i += hop;
+        }
+        f0s.sort_unstable_by(f64::total_cmp);
+        f0s.get(f0s.len() / 2).copied().unwrap_or(0.0)
+    };
+    let pc_hz = est_hz(&pc.pcm);
+    let mac_hz = est_hz(&mac.pcm);
+    assert!(pc_hz > 120.0 && pc_hz < 185.0, "PC FS01 baritone must stay unclamped below 215 Hz, got {pc_hz:.1} Hz");
+    assert!(mac_hz > 220.0 && mac_hz < 300.0, "Mac FS01 tenor expected ~246 Hz, got {mac_hz:.1} Hz");
+
+    // 2. Keyword-free 5-noeme structural planner differentiates all canonical acts
+    let plan_of = |s: &str| genesis_duo::infer_manzai_noemes(s, &crate::kuda::parse_moras(s));
+    let n_kuigimi = plan_of("それじゃ、ぜんぶまざってしまうやろ！");
+    let n_nori = plan_of("ふむ、そらまでとびそうなきがするわ、おちろや！");
+    let n_boyaki = plan_of("はぁ、またふりだしか、しんどいなぁ。");
+    let n_tata = plan_of("あたまも、ゆびも、めも、いっぺんにまわしてん！");
+    let n_toboke = plan_of("おんそを、まどからながしとるだけや。");
+    assert_eq!((n_kuigimi.m_ma, n_kuigimi.m_cut), (1, 1));
+    assert_eq!((n_nori.m_cut, n_nori.m_ride, n_nori.m_pivot), (1, 1, 1));
+    assert!(n_nori.pivot_clause.is_some());
+    assert_eq!((n_boyaki.m_ma, n_boyaki.m_cut, n_boyaki.m_terrace), (-1, -1, -1));
+    assert_eq!((n_tata.m_ride, n_tata.m_terrace), (1, 1));
+    assert_eq!((n_toboke.m_ma, n_toboke.m_ride), (-1, -1));
+
+    // 3. Hayakuchi 1.00x -> 1.35x -> 1.55x monotonic compression & sokuon closure silence
+    let haya = "きっぷとはっぴょうとしゅっせき、とうきょうとっきょきょかきょく！";
+    let u100 = duo("PC", haya, Some(VoiceOverride { rate: 1.00, hz_scale: 1.0, breath_scale: 1.0 }), &dir, &pc_opts).unwrap();
+    let u135 = duo("PC", haya, Some(VoiceOverride { rate: 1.35, hz_scale: 1.0, breath_scale: 1.0 }), &dir, &pc_opts).unwrap();
+    let u155 = duo("PC", haya, Some(VoiceOverride { rate: 1.55, hz_scale: 1.0, breath_scale: 1.0 }), &dir, &pc_opts).unwrap();
+    assert!(u135.pcm.len() < u100.pcm.len(), "1.35x must be shorter than 1.00x");
+    assert!(u155.pcm.len() <= u135.pcm.len(), "1.55x must not slow down below 1.35x");
+    let tokens = crate::kuda::parse_moras(haya);
+    let q_idx = tokens.iter().filter(|t| t.as_str() != "、").position(|t| t == "ッ").unwrap();
+    let qs = (u155.mora_starts_ms[q_idx] as usize + 10) * 24;
+    let qe = (u155.mora_starts_ms[q_idx + 1] as usize).saturating_sub(5) * 24;
+    if qe > qs + 120 && qe <= u155.pcm.len() {
+        let q_rms = (u155.pcm[qs..qe].iter().map(|&x| (x as f64).powi(2)).sum::<f64>() / (qe - qs) as f64).sqrt();
+        let all_rms = (u155.pcm.iter().map(|&x| (x as f64).powi(2)).sum::<f64>() / u155.pcm.len() as f64).sqrt();
+        assert!(q_rms < all_rms * 0.30, "1.55x sokuon closure smeared: q_rms={q_rms:.1} all_rms={all_rms:.1}");
+    }
+
+    // 4. Instant 0s hot rollback switches
+    std::fs::write(dir.join("mac_genesis.off"), b"1").unwrap();
+    assert_eq!(duo("Mac", probe, None, &dir, &mac_opts).unwrap().voice_route, "Mac / Summit");
+    assert_eq!(duo("PC", probe, None, &dir, &pc_opts).unwrap().voice_route, "Genesis / PC / FS01");
+    std::fs::remove_file(dir.join("mac_genesis.off")).unwrap();
+    std::fs::write(dir.join("pc_genesis.off"), b"1").unwrap();
+    assert_eq!(duo("PC", probe, None, &dir, &pc_opts).unwrap().voice_route, "PC / Summit");
+    assert_eq!(duo("Mac", probe, None, &dir, &mac_opts).unwrap().voice_route, "Genesis / Mac / FS01");
+    std::fs::remove_file(dir.join("pc_genesis.off")).unwrap();
+    std::fs::write(dir.join("genesis_duo.off"), b"1").unwrap();
+    assert_eq!(duo("Mac", probe, None, &dir, &mac_opts).unwrap().voice_route, "Mac / Summit");
+    assert_eq!(duo("PC", probe, None, &dir, &pc_opts).unwrap().voice_route, "PC / Summit");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+

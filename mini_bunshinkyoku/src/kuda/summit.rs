@@ -1608,7 +1608,7 @@ mod line_dance {
 // Rust adaptation of TTS-LABO Neon 081987d (MIT, (c) 2026 poidowl):
 // summit-bake, complete_akina V11 Natural and anti_artifact. Station keeps
 // the 10 ms score clock including masks. Render 48 kHz then decimate.
-mod fusion {
+pub(super) mod fusion {
     use super::{grid, hz, q, set, val, Frame, PI};
     use std::f64::consts::TAU;
     const SR: f64 = 48000.;
@@ -2091,7 +2091,7 @@ mod fusion {
         }
         Some(pcm)
     }
-    pub(super) fn decimate(x: &[f32], n: usize) -> Vec<f32> {
+    pub(in crate::kuda) fn decimate(x: &[f32], n: usize) -> Vec<f32> {
         // Symmetric 81-tap half-band Blackman low-pass centered on the 24 kHz station clock.
         let mut h: [f64; 81] = std::array::from_fn(|i| {
             let k = i as f64 - 40.;
