@@ -2310,7 +2310,7 @@ fn draw_nukumi(
 ) {
     // The all-in-one is drawn a little larger than the tower's unit so the pair reads at stream size.
     let scale = scale * MAC_SIZE_BOOST;
-    let (face_scale, face_y) = if fleet { (scale * 0.72, ny as f32 + 76.0 * scale) } else { (scale, ny as f32 - 6.0 * scale) };
+    let (face_scale, face_y) = if fleet { (scale * 0.88, ny as f32 + 47.0 * scale) } else { (scale, ny as f32 - 6.0 * scale) };
     let s = |v: i32| scale_i(v, scale);
     let dim = if active { 255 } else { 215 };
     let rage = active && mood == ActingMood::RageBeep;
@@ -2547,7 +2547,7 @@ fn draw_robo_anka(
     let well = hex(0x0C0E14);
     let panel = if fleet { [39, 48, 42] } else { hex(0x14161C) };
     let white = hex(0xFFFFFF);
-    let (face_scale, face_y) = if fleet { (scale * 0.78, ry as f32 + 86.0 * scale) } else { (scale, ry as f32 - 126.0 * scale) };
+    let (face_scale, face_y) = if fleet { (scale * 0.94, ry as f32 + 51.0 * scale) } else { (scale, ry as f32 - 126.0 * scale) };
     let mut p = Pen { buf, ox: rx as f32 - 100.0 * face_scale - if fleet { 60.0 * scale } else { 0.0 }, oy: face_y, k: face_scale };
 
     if !fleet {
