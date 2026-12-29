@@ -854,7 +854,6 @@ impl AirEngine {
             let mut stage_world = StageWorld::new();
             let mut myna = crate::myna::Gate::new();
             let mut bridge_cursor = 0usize;
-            let mut ear_hold: Option<(Arc<crate::ear_board::Board>,u64)> = None;
             stage_world.enable_rust_nukumi();
             let start_clock = Instant::now();
 
@@ -862,8 +861,6 @@ impl AirEngine {
                 let mut voice_now = "";
                 let mut myna_reply = false;
                 let mut join_loss = None;
-                let mut ear_now = None;
-                let mut playing = false;
                 let mut lip_now: Option<(Arc<Vec<MouthSpan>>, u32)> = None;
                 let mut panda_now: Option<crate::panda::LangMotif> = None;
                 let mut en_now: Option<Arc<SubtitleOverlay>> = None;
@@ -945,7 +942,6 @@ impl AirEngine {
                                 let riff = board.bridge;
                                 waiting = !ready || bridge_cursor != 0;
                                 if waiting && !riff.is_empty() {
-                                    playing = true;
                                     band = true;
                                     band_frame(&mut pcm_chunk, riff, bridge_cursor, ready);
                                     bridge_cursor += SAMPLES_PER_FRAME;
@@ -961,7 +957,6 @@ impl AirEngine {
                         if let Some(w) = st.preparing.as_mut() {
                             if let Some(cursor) = w.advance(empty, (6..22).contains(&crate::m1_meter::jst_now().hour)) {
                                 band_frame(&mut pcm_chunk, st.bridge, cursor, false);
-                                playing = true;
                                 band = true;
                                 covering = true;
                             }
@@ -1011,12 +1006,6 @@ impl AirEngine {
                                     filled = wait_n;
                                 }
                                 let fc = active.sample_cursor;
-                                playing = true;
-                                if active.pre_wait_samples == 0 && active.utt.state == AirState::Live {
-                                    if let Some(board) = &active.utt.voice_track.ears {
-                                        ear_now = Some((Arc::clone(board), fc));
-                                    }
-                                }
                                 if filled < SAMPLES_PER_FRAME && active.sample_cursor < active.utt.samples.len() {
                                     let room = SAMPLES_PER_FRAME - filled;
                                     let end = (active.sample_cursor + room).min(active.utt.samples.len());
@@ -1078,7 +1067,6 @@ impl AirEngine {
                             }
                             out_tup
                         } else if band {
-                            ear_hold = None;
                             voice_now = if covering { "House Band" } else { "ASR / House Band" };
                             (
                                 AirState::Live,
@@ -1166,15 +1154,6 @@ impl AirEngine {
                 if state != AirState::NiceBoat {
                     crate::christmas::draw(&mut frame_buf, frame_idx);
                 }
-                if playing || state != AirState::Live { ear_hold = None; }
-                if state == AirState::Live {
-                    if let Some((board, cursor)) = ear_now {
-                        board.draw(&mut frame_buf, (cursor as u64 * 1000 / SAMPLE_RATE as u64) as u32);
-                        ear_hold = Some((board,frame_idx + FPS as u64 * 2));
-                    } else if let Some((board, until)) = &ear_hold {
-                        if frame_idx <= *until { board.draw(&mut frame_buf, u32::MAX); }
-                    }
-                }
                 if frame_idx % 8 == 0 {
                     if let Ok(mut st) = shared_bg.lock() {
                         st.last_motion_pct = stage_world.last_motion_pct;
@@ -1186,7 +1165,6 @@ impl AirEngine {
                 }
                 let meta = if blood {
                     let shield = crate::stage::left_status_on()
-                        || ear_hold.as_ref().is_some_and(|(_, until)| frame_idx <= *until)
                         || (!myna_reply && crate::roles::role_of(&speaker) == crate::roles::Role::Mc)
                         || en_now.as_ref().is_some_and(|card| card.width > crate::layout::CENTRE_W as usize);
                     myna.frame(state == AirState::Live, stage_world.myna_layout(), shield)
