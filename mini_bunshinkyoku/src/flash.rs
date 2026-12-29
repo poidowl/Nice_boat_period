@@ -350,6 +350,37 @@ fn clause_fractions(display: &[String], spoken: &[String]) -> Vec<f64> {
         .collect()
 }
 
+/// manzai_guard::tts_reading turns separators inside Latin titles into a pause.
+/// Keep the printed separator on the preceding card and require a corresponding
+/// spoken comma at every added boundary before trusting the alignment.
+fn align_latin_clauses(display: &[String], spoken: &[String]) -> Option<Vec<String>> {
+    if spoken.len() <= display.len() {
+        return None;
+    }
+    let latin = |c: char| c.is_ascii_alphabetic() || matches!(c, 'Ａ'..='Ｚ' | 'ａ'..='ｚ');
+    let mut aligned = Vec::new();
+    for clause in display {
+        let mut start = 0;
+        for (i, c) in clause.char_indices() {
+            if !"：:；;／/—―–−-→⇒←↔｜|".contains(c) {
+                continue;
+            }
+            let end = i + c.len_utf8();
+            if clause[start..i].trim_end().ends_with(latin)
+                && clause[end..].trim_start().starts_with(latin)
+            {
+                if !spoken.get(aligned.len())?.ends_with('、') {
+                    return None;
+                }
+                aligned.push(clause[start..end].to_owned());
+                start = end;
+            }
+        }
+        aligned.push(clause[start..].to_owned());
+    }
+    (aligned.len() == spoken.len()).then_some(aligned)
+}
+
 /// Plan flash frames for one utterance. `mora_starts_ms` are the onsets of each spoken mora
 /// on the same timeline as the PCM, and `total_ms` is the clip length.
 pub fn plan_flash(
@@ -363,14 +394,25 @@ pub fn plan_flash(
         return Vec::new();
     }
     let spoken = split_clauses(spoken_kana);
-    let fractions = clause_fractions(&clauses, &spoken);
+    let aligned = align_latin_clauses(&clauses, &spoken);
+    let clauses = aligned.as_deref().unwrap_or(&clauses);
+    let fractions = clause_fractions(clauses, &spoken);
+    // A floating-point fraction rounded down can select the preceding mora.
+    let onset = |fraction: f64| {
+        if aligned.is_some() && !mora_starts_ms.is_empty() {
+            let i = (fraction * mora_starts_ms.len() as f64).round() as usize;
+            mora_starts_ms[i.min(mora_starts_ms.len() - 1)]
+        } else {
+            time_at_fraction(fraction, mora_starts_ms, total_ms)
+        }
+    };
 
     let mut out: Vec<FlashChunk> = Vec::new();
     let mut last_start = 0u32;
     for (i, clause) in clauses.iter().enumerate() {
-        let c_start = time_at_fraction(fractions[i], mora_starts_ms, total_ms);
+        let c_start = onset(fractions[i]);
         let c_end = match fractions.get(i + 1) {
-            Some(&f) => time_at_fraction(f, mora_starts_ms, total_ms),
+            Some(&f) => onset(f),
             None => total_ms,
         }
         .max(c_start);
@@ -521,6 +563,36 @@ mod tests {
         assert_eq!(chunks[0].start_ms, 0);
         assert_eq!(chunks[1].text, "次は電力なのだ。");
         assert_eq!(chunks[1].start_ms, 200);
+    }
+
+    #[test]
+    fn latin_title_pause_uses_actual_onsets_and_keeps_the_printed_title() {
+        let times = [80, 140, 300, 350, 400, 470, 550, 840, 910, 1130, 1250, 1390];
+        for sep in [":", "：", " / "] {
+            let title = format!("さあ。「Sea Stars{sep}Welt」、次。終わり。");
+            let chunks = plan_flash(&title, "さあ。しーすたー、べると、つぎ。お。", &times, 1500);
+            assert_eq!(chunks.iter().map(|c| c.start_ms).collect::<Vec<_>>(),
+                       [80, 300, 550, 1130, 1390]);
+            assert_eq!(chunks.iter().map(|c| c.text.as_str()).collect::<String>(),
+                       title.replace(' ', ""));
+        }
+    }
+
+    #[test]
+    fn no_extra_pause_keeps_mixed_words_masks_and_night_cards() {
+        for display in ["Go nowとGo、次。", "Go:**、次。", "Go:Now、次。"] {
+            let times = [40, 90, 230, 320, 440, 700];
+            let chunks = plan_flash(display, "ごーなう、つぎ。", &times, 900);
+            assert_eq!(chunks.last().unwrap().start_ms, 440);
+            let night = plan_flash(display, display, &times, 900);
+            for plan in [&chunks, &night] {
+                assert_eq!(plan.iter().map(|c| c.text.as_str()).collect::<String>(),
+                           display.replace(' ', ""));
+                assert_eq!(plan.last().unwrap().text, "次。");
+            }
+        }
+        assert!(align_latin_clauses(&split_clauses("Go:Now、次。"),
+                                    &split_clauses("ごー。なう、つぎ。")).is_none());
     }
 
     #[test]
