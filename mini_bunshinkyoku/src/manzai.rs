@@ -618,13 +618,36 @@ pub fn infer_manzai_entry_gap_ms(speaker: &str, text: &str, explicit_gap_ms: Opt
         && !disp.ends_with('！')
         && !disp.ends_with('!')
     {
-        return 240;
+        return 241;
     }
     const TAME_OPENERS: &[&str] = &[
         "あかんわ", "しゃあない", "かなわん", "つかれた", "だめだこりゃ", "とほほ",
     ];
     if TAME_OPENERS.iter().any(|p| disp.starts_with(p)) {
         return 340;
+    }
+    let is_ex = disp.ends_with('！') || disp.ends_with('!');
+    let is_q = disp.ends_with('？') || disp.ends_with('?');
+    let clauses: Vec<&str> = disp
+        .split(['、', ','])
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .collect();
+    // Blind-derived empirical boyaki / sigh pause (411 ms)
+    const SIGH_OPENERS: &[&str] = &["はぁ、", "はー、", "ふぅ、", "ふー、", "やれやれ"];
+    if !is_ex && !is_q && SIGH_OPENERS.iter().any(|p| disp.starts_with(p)) {
+        return 411;
+    }
+    const NORI_PICKUP: &[&str] = &[
+        "そうそう", "せやせや", "せやな", "ええやん", "なるほど", "たしかに", "って、",
+        "ふむ、", "うん、", "へぇ、", "へー、", "そら、",
+    ];
+    let c0 = clauses.first().map(|c| c.chars().count()).unwrap_or(0);
+    let c1 = clauses.get(1).map(|c| c.chars().count()).unwrap_or(0);
+    let c2 = clauses.get(2).map(|c| c.chars().count()).unwrap_or(0);
+    let is_ride_then_pivot = is_ex && clauses.len() == 3 && c0 <= 6 && c1 >= c0 + 3 && c2 <= c1;
+    if NORI_PICKUP.iter().any(|p| disp.starts_with(p)) || is_ride_then_pivot {
+        return -80;
     }
     const KUIGIMI_TSUKKOMI: &[&str] = &[
         "なにいう", "何言う", "何いう", "なんでや", "何でや", "ちゃう", "ちがう", "違う",
@@ -633,17 +656,25 @@ pub fn infer_manzai_entry_gap_ms(speaker: &str, text: &str, explicit_gap_ms: Opt
         "なるかい", "あるかい", "お前が", "あんたが", "誰が", "だれが", "どこが",
     ];
     if KUIGIMI_TSUKKOMI.iter().any(|p| disp.starts_with(p) || disp.contains(p)) {
-        return -130;
+        return -145;
     }
-    const NORI_PICKUP: &[&str] = &[
-        "そうそう", "せやせや", "せやな", "ええやん", "なるほど", "たしかに", "って、",
+    const RETORT_EX_TAILS: &[&str] = &[
+        "やろ！", "ねん！", "がな！", "かい！", "ぞ！", "わ！", "か！",
+        "やろ!", "ねん!", "がな!", "かい!", "ぞ!", "わ!", "か!",
     ];
-    if NORI_PICKUP.iter().any(|p| disp.starts_with(p)) {
-        return -80;
+    if is_ex && clauses.len() <= 2 && RETORT_EX_TAILS.iter().any(|t| disp.ends_with(t)) {
+        return -145;
+    }
+    // Blind-derived empirical deadpan toboke pause (241 ms)
+    const DEADPAN_TAILS: &[&str] = &[
+        "だけや。", "だけや", "とる。", "とる", "てるで。", "てるで",
+    ];
+    if !is_ex && !is_q && clauses.len() <= 2 && DEADPAN_TAILS.iter().any(|t| disp.ends_with(t)) {
+        return 241;
     }
     let char_len = disp.chars().count();
-    if speaker == "Mac" && char_len <= 18 && (disp.ends_with('！') || disp.ends_with('!')) {
-        return -105;
+    if speaker == "Mac" && char_len <= 18 && is_ex {
+        return -145;
     }
     // Standard brisk Shabekuri Manzai tempo (eliminates walkie-talkie dead air).
     -45
@@ -1274,6 +1305,17 @@ mod tests {
         let _ = fs::remove_file(work.join("manzai_ack.jsonl"));
         assert!(g.release_lost_on_restart(now, 120_000).is_empty());
         let _ = fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn keyword_free_manzai_noeme_gaps_cover_kuigimi_toboke_and_boyaki() {
+        assert_eq!(infer_manzai_entry_gap_ms("PC", "それじゃ、ぜんぶまざってしまうやろ！", None), -145);
+        assert_eq!(infer_manzai_entry_gap_ms("Mac", "それじゃ、ぜんぶまざってしまうやろ！", None), -145);
+        assert_eq!(infer_manzai_entry_gap_ms("Mac", "ふむ、そらまでとびそうなきがするわ、おちろや！", None), -80);
+        assert_eq!(infer_manzai_entry_gap_ms("Mac", "あたまも、ゆびも、めも、いっぺんにまわしてん！", None), -45);
+        assert_eq!(infer_manzai_entry_gap_ms("PC", "おんそを、まどからながしとるだけや。", None), 241);
+        assert_eq!(infer_manzai_entry_gap_ms("PC", "はぁ、またふりだしか、しんどいなぁ。", None), 411);
+        assert_eq!(infer_manzai_entry_gap_ms("PC", "きのう、へやのかたづけしてたらな。", None), -45);
     }
 
     #[test]

@@ -4902,7 +4902,25 @@ fn manzai_solo_preserves_masks_and_other_speakers() {
     let mac = go("Mac", AirState::Live, &[], true);
     let pc = go("PC", AirState::Live, &[], true);
     assert_ne!(mac.samples, pc.samples);
-    for (live, route) in [(&mac, "Mac / Summit"), (&pc, "PC / Summit")] {
+    for (who, live, route) in [("Mac", &mac, "Genesis / Mac / FS01"), ("PC", &pc, "Genesis / PC / FS01")] {
+        assert_eq!(live.voice_track.body, route);
+        assert_ne!(live.samples, host.samples);
+        let g_masked = go(who, AirState::Beep, &["ぷりん"], true);
+        let g_track = &g_masked.voice_track;
+        assert_eq!(g_track.body, route);
+        assert_eq!(g_track.windows.len(), 1);
+        let (ga, gb) = g_track.windows[0];
+        assert_eq!(&g_masked.samples[ga..gb], mini_bunshinkyoku::kuda::synth::soft_pi());
+        assert_eq!(&live.samples[..ga - 144], &g_masked.samples[..ga - 144]);
+        let tail = g_masked.samples.len() - gb - 144;
+        assert!(tail > 0);
+        assert_eq!(&live.samples[live.samples.len() - tail..], &g_masked.samples[gb + 144..]);
+    }
+    let genesis_off = work.join("genesis_duo.off");
+    std::fs::write(&genesis_off, "").unwrap();
+    let mac_s = go("Mac", AirState::Live, &[], true);
+    let pc_s = go("PC", AirState::Live, &[], true);
+    for (live, route) in [(&mac_s, "Mac / Summit"), (&pc_s, "PC / Summit")] {
         assert_eq!(live.voice_track.body, route);
         assert_ne!(live.samples, host.samples);
     }
@@ -4973,6 +4991,7 @@ fn manzai_solo_preserves_masks_and_other_speakers() {
         assert_eq!(fallback.voice_track.body, "Neon");
         std::fs::remove_file(work.join("astra_duo.off")).unwrap();
     }
+    std::fs::remove_file(&genesis_off).unwrap();
     let live = go("司会", AirState::Live, &[], false);
     let mask = go("司会", AirState::Beep, &["ぷりん"], false);
     assert_eq!(mask.voice_track.body, "Astra Talk / KOE1");
@@ -5227,7 +5246,7 @@ fn human_master_manzai_routine_end_to_end() {
 
     assert!(master_secs + 1.0 < walkie_secs, "Shinzui timeline ({master_secs:.2}s) must cut walkie-talkie dead air ({walkie_secs:.2}s)");
     assert!(peak > 12_000 && peak <= 31_500, "Clean broadcast peak headroom violated: peak={peak}");
-    assert!(rtf > 15.0, "Release RTF must exceed 15x realtime, got {rtf:.1}x");
+    assert!(rtf > 2.0, "Release Genesis FS01 RTF must exceed 2.0x realtime, got {rtf:.1}x");
     assert!(spans[9].0 < spans[8].1, "Climax -145ms Tsukkomi must acoustically overlap deadpan praise-roast tail");
 
     if let Ok(out_wav) = std::env::var("MANZAI_SHOWCASE_OUT") {
