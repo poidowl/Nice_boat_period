@@ -128,7 +128,7 @@ pub struct FlashFrame {
 /// Labels are generated with the actual PCM, before the line is queued.
 #[derive(Default)]
 pub struct VoiceTrack {
-    pub myna_reply: bool,
+    pub myna_reply: Option<crate::myna_reaction::Verdict>,
     pub ears: Option<Arc<crate::ear_board::Board>>,
     pub join_loss: Option<(u16,u16)>,
     pub body: &'static str,
@@ -552,8 +552,40 @@ struct SharedQueue {
     current: Option<ActiveClip>,
     overlap_tail: VecDeque<i16>,
     aired_events: VecDeque<(u64, u64, f32)>,
+    skipped_reply: Option<u64>,
     last_motion_pct: f32,
     stop_stream: bool,
+}
+
+impl SharedQueue {
+    // A prepared line is not playing yet. Keep all ordinary speech in order.
+    // Only two unprotected, non-overlapping actor turns admit a short aside.
+    fn reply_wait(&self) -> Option<u64> {
+        if self.mode != AirState::Live || self.stop_stream || !self.overlap_tail.is_empty() {
+            return None;
+        }
+        let Some(cur) = self.current.as_ref() else {
+            return self.queue.is_empty().then_some(0);
+        };
+        let next = self.queue.front()?;
+        let ordinary = |u: &Utterance| u.state == AirState::Live
+            && matches!(u.speaker.as_str(), "Mac" | "PC")
+            && u.fx_panda_sample.is_none() && u.voice_track.ears.is_none()
+            && u.voice_track.myna_reply.is_none();
+        if !ordinary(&cur.utt) || !ordinary(next) || next.entry_gap_ms < 0 { return None; }
+        let samples = cur.utt.samples.len().saturating_sub(cur.sample_cursor) + cur.pre_wait_samples;
+        Some(samples.div_ceil(SAMPLES_PER_FRAME) as u64 + u64::from(cur.pad_left))
+    }
+
+    // Do this before considering a crossover or acknowledging a line. On a
+    // cut or timeout the untouched next line is eligible on the same frame.
+    fn drop_late_reply(&mut self, clock: &crate::myna_reaction::Clock) {
+        if let Some(v) = self.queue.front().and_then(|u| u.voice_track.myna_reply) {
+            if !clock.can_start_after(v, 1) {
+                self.skipped_reply = self.queue.pop_front().map(|u| u.air_id);
+            }
+        }
+    }
 }
 
 pub struct AirEngine {
@@ -809,6 +841,7 @@ impl AirEngine {
             current: None,
             overlap_tail: VecDeque::new(),
             aired_events: VecDeque::new(),
+            skipped_reply: None,
             last_motion_pct: 0.0,
             stop_stream: false,
         }));
@@ -861,6 +894,7 @@ impl AirEngine {
                             false,
                         )
                     } else {
+                        if let Some(clock) = &result_clock { st.drop_late_reply(clock); }
                         // Check if queued partner comedian has a negative `entry_gap_ms` (kuigimi cut-in!)
                         let should_crossover = match (&st.current, st.queue.front()) {
                             (Some(cur), Some(nxt)) => {
@@ -1000,7 +1034,7 @@ impl AirEngine {
                                 if fc < active.utt.samples.len() && active.pre_wait_samples == 0 {
                                     let t_ms = (fc as u64 * 1000 / SAMPLE_RATE as u64) as u32;
                                     voice_now = active.utt.voice_track.at(fc);
-                                    myna_reply = active.utt.voice_track.myna_reply;
+                                    myna_reply = active.utt.voice_track.myna_reply.is_some();
                                     join_loss = active.utt.voice_track.join_loss;
                                     if fc == 0 && active.sample_cursor > 0 && matches!(voice_now, "Genesis / MAXI / FS01" | "Genesis / MAXI + CLAUSE") {
                                         static FIRST: std::sync::Once = std::sync::Once::new();
@@ -1246,15 +1280,28 @@ impl AirEngine {
     }
 
     pub fn take_myna_reaction(&mut self) -> Option<crate::myna_reaction::Verdict> {
-        if self.reactions.is_none() || self.queued_or_playing() || self.current_mode().0 != AirState::Live {
-            return None;
-        }
-        self.reactions.as_mut()?.take()
+        let r = self.reactions.as_mut()?;
+        let wait = self.shared.lock().unwrap().reply_wait();
+        r.take(wait.map(|n| n + 1))
     }
 
-    pub fn reaction_current(&self, v: crate::myna_reaction::Verdict) -> bool {
-        self.reactions.as_ref().is_some_and(|r| r.clock.current(v))
-            && !self.queued_or_playing() && self.current_mode().0 == AirState::Live
+    pub fn enqueue_myna(&self, utt: Utterance) -> bool {
+        let Some(r) = &self.reactions else { return false; };
+        let Some(v) = utt.voice_track.myna_reply else { return false; };
+        let mut st = self.shared.lock().unwrap();
+        let Some(wait) = st.reply_wait() else { return false; };
+        if !r.clock.can_start_after(v, wait + 1) { return false; }
+        st.queue.push_front(utt);
+        true
+    }
+
+    pub fn skipped_myna(&self) -> Option<u64> {
+        self.reactions.as_ref()?;
+        self.shared.lock().unwrap().skipped_reply.take()
+    }
+
+    pub fn cancel_myna(&self) {
+        if let Some(r) = &self.reactions { r.clock.cancel(); }
     }
 
     pub fn is_ffmpeg_alive(&mut self) -> bool {
@@ -1441,6 +1488,52 @@ mod tests {
             height: 1,
             rgb: vec![tag, tag, tag],
         })
+    }
+
+    #[test]
+    fn myna_waits_for_the_actor_and_discards_a_cut_reply_without_losing_the_queue() {
+        let line = |id, who: &str| Utterance {
+            air_id: id, state: AirState::Live, speaker: who.into(),
+            samples: vec![0; 3 * SAMPLES_PER_FRAME], overlay: None,
+            en_flash: vec![], flash: vec![], cue: SceneCue::default(),
+            brain: String::new(), voice_track: VoiceTrack::default(),
+            post_pad_frames: 0, fx_panda_sample: None,
+            fx_panda_motif: crate::panda::LangMotif::China,
+            mouth: Arc::new(vec![]), script_id: String::new(), entry_gap_ms: 0,
+        };
+        let mut st = SharedQueue {
+            bridge: &[], preparing: None, mode: AirState::Live,
+            nice_boat_reason: None, nice_boat_since: None,
+            current: Some(ActiveClip {
+                utt: line(1, "Mac"), sample_cursor: SAMPLES_PER_FRAME + 1,
+                pre_wait_samples: 0, voiced_end: 0, pad_left: 2,
+            }),
+            queue: VecDeque::from([line(2, "PC"), line(3, "Mac")]),
+            overlap_tail: VecDeque::new(), aired_events: VecDeque::new(),
+            skipped_reply: None, last_motion_pct: 0., stop_stream: false,
+        };
+        assert_eq!(st.reply_wait(), Some(4));
+        st.queue[0].entry_gap_ms = -20;
+        assert_eq!(st.reply_wait(), None);
+        st.queue[0].entry_gap_ms = 0;
+        st.queue[0].state = AirState::Beep;
+        assert_eq!(st.reply_wait(), None);
+        st.queue[0].state = AirState::Live;
+        let mut reply = line(4, crate::roles::MC_NAME);
+        reply.voice_track.myna_reply = crate::myna_reaction::Verdict::parse(b"MYR1 10 4 4 2 2");
+        st.queue.push_front(reply);
+        assert_eq!(st.reply_wait(), None);
+        let clock = crate::myna_reaction::Clock::default();
+        let mut header = [0; crate::myna::HEAD];
+        header[4] = 1;
+        clock.advance(10, &header);
+        st.drop_late_reply(&clock);
+        assert_eq!(st.queue[0].air_id, 4);
+        clock.cancel();
+        st.drop_late_reply(&clock);
+        assert_eq!(st.skipped_reply, Some(4));
+        assert_eq!(st.current.as_ref().unwrap().utt.air_id, 1);
+        assert_eq!(st.queue.iter().map(|u| u.air_id).collect::<Vec<_>>(), [2,3]);
     }
 
     #[test]

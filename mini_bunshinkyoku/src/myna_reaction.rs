@@ -102,8 +102,12 @@ impl Clock {
     }
 
     pub(crate) fn current(&self, v: Verdict) -> bool {
+        self.can_start_after(v, 0)
+    }
+
+    pub(crate) fn can_start_after(&self, v: Verdict, frames: u64) -> bool {
         let now = self.frame.load(Ordering::Acquire);
-        v.frame > self.cut.load(Ordering::Acquire) && now >= v.frame && now - v.frame < REVEAL
+        v.frame > self.cut.load(Ordering::Acquire) && now >= v.frame && (now - v.frame).saturating_add(frames) < REVEAL
     }
 }
 
@@ -119,6 +123,7 @@ fn listen(input: impl Read, latest: Latest) {
             if !overflow {
                 if let Some(v) = Verdict::parse(&line).filter(|v| v.frame > last) {
                     last = v.frame;
+                    eprintln!("[myna] revealed frame={} guess={} actual={}", v.frame, v.guess, v.actual);
                     if let Ok(mut slot) = latest.lock() {
                         *slot = Some(v);
                     }
@@ -152,11 +157,20 @@ impl Reactions {
         Some(result)
     }
 
-    pub(crate) fn take(&mut self) -> Option<Verdict> {
-        let v = self.latest.try_lock().ok()?.take()?;
+    pub(crate) fn take(&mut self, wait: Option<u64>) -> Option<Verdict> {
+        let mut slot = self.latest.try_lock().ok()?;
+        let v = (*slot)?;
         if !self.clock.current(v) || v.frame < self.next {
+            *slot = None;
+            drop(slot);
+            let reason = if v.frame < self.next { "cooldown" }
+                else if v.frame <= self.clock.cut.load(Ordering::Acquire) { "cut" }
+                else { "expired before synthesis" };
+            eprintln!("[myna] skipped frame={} {reason}", v.frame);
             return None;
         }
+        if !self.clock.can_start_after(v, wait?) { return None; }
+        *slot = None;
         self.next = v.frame.saturating_add(GAP);
         Some(v)
     }
@@ -193,17 +207,17 @@ mod tests {
         lines.extend_from_slice(b"\nMYR1 53 4 2 2 2\nMYR1 54 4 4 2 3\nMYR1 54 4 2 2 2\nMYR1 53 3 2 2 2\nMYR1 55 4 2 2 3");
         listen(&lines[..], r.latest.clone());
         frame(&r, 55, 17);
-        let hit = r.take().unwrap();
+        let hit = r.take(Some(0)).unwrap();
         assert_eq!(hit.frame, 54);
         assert!(hit.hit());
         assert!(hit.script().0.starts_with("当たった"));
-        assert_eq!(r.take(), None);
+        assert_eq!(r.take(Some(0)), None);
         listen(&b"MYR1 153 4 2 2 2\n"[..], r.latest.clone());
         frame(&r, 153, 2);
-        assert_eq!(r.take(), None);
+        assert_eq!(r.take(Some(0)), None);
         listen(&b"MYR1 234 4 2 2 2\n"[..], r.latest.clone());
         frame(&r, 234, 2);
-        let miss = r.take().unwrap();
+        let miss = r.take(Some(0)).unwrap();
         assert!(!miss.hit());
         assert!(miss.script().0.contains("外れた"));
         for bad in [
@@ -220,6 +234,17 @@ mod tests {
         ] {
             assert!(Verdict::parse(bad.as_bytes()).is_none(), "{bad}");
         }
+    }
+
+    #[test]
+    fn an_early_or_blocked_poll_does_not_consume_the_verdict() {
+        let mut r = Reactions::default();
+        frame(&r, 100, 4);
+        listen(&b"MYR1 100 4 4 2 2\n"[..], r.latest.clone());
+        assert_eq!(r.take(None), None);
+        assert_eq!(r.take(Some(66)), None);
+        assert!(r.take(Some(65)).unwrap().hit());
+        assert_eq!(r.take(Some(0)), None);
     }
 
     #[test]
@@ -248,7 +273,7 @@ mod tests {
             r.clock.advance(101, &h);
             frame(&r, 102, 68);
             listen(&b"MYR1 100 4 2 3 4\n"[..], r.latest.clone());
-            assert_eq!(r.take(), None);
+            assert_eq!(r.take(Some(0)), None);
         }
     }
 }
