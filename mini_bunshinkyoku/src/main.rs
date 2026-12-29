@@ -413,6 +413,7 @@ struct UtteranceMeta {
     manzai_facts: Vec<f64>,
     manzai_facts_ts: u64,
     manzai_gap_ms: Option<i32>,
+    manzai_tendon_rate: Option<f64>,
     manzai_aizuchi: Option<String>,
     /// Emotion & SFX cues from GALLERIA autonomy API (`emotion` / `sfx_cue`).
     manzai_emotion: String,
@@ -445,6 +446,7 @@ impl UtteranceMeta {
             manzai_facts: Vec::new(),
             manzai_facts_ts: 0,
             manzai_gap_ms: None,
+            manzai_tendon_rate: None,
             manzai_aizuchi: None,
             manzai_emotion: String::new(),
             manzai_sfx_cue: String::new(),
@@ -3524,6 +3526,7 @@ pub(crate) fn main() {
                         meta.manzai_facts = ml.facts.clone();
                         meta.manzai_facts_ts = ml.facts_ts;
                         meta.manzai_gap_ms = ml.gap_ms;
+                        meta.manzai_tendon_rate = ml.tendon_rate;
                         meta.manzai_aizuchi = ml.aizuchi.clone();
                         meta.manzai_emotion = ml.emotion.clone();
                         meta.manzai_sfx_cue = ml.sfx_cue.clone();
@@ -3875,7 +3878,7 @@ pub(crate) fn main() {
                                     let explicit_gap_ms = meta.manzai_gap_ms;
                                     let explicit_aizuchi = meta.manzai_aizuchi.clone();
                                     let reaction = meta.myna;
-                                    let line_tendon_rate = meta.manzai_voice.as_ref().map(|v| v.rate);
+                                    let line_tendon_rate = meta.manzai_tendon_rate;
                                     let subtitle_for_aizuchi = subtitle.clone();
                                     let samples_copy = utt.samples.clone();
                                     in_flight_logs.insert(
@@ -3894,7 +3897,7 @@ pub(crate) fn main() {
                                         },
                                     );
                                     if src_tag == "manzai_band" && state == AirState::Live {
-                                        let gap = explicit_gap_ms.unwrap_or(-35).clamp(-220, 1200);
+                                        let gap = explicit_gap_ms.unwrap_or(-35).clamp(-300, 1200);
                                         utt.entry_gap_ms = gap;
                                         if gap < 0 {
                                             utt.post_pad_frames = 2;
@@ -3922,7 +3925,7 @@ pub(crate) fn main() {
                                         && src_tag == "manzai_llm"
                                         && state == AirState::Live
                                         && utt.fx_panda_sample.is_none()
-                                        && utt.samples.len() >= (SAMPLE_RATE as usize * 3)
+                                        && utt.samples.len() >= (SAMPLE_RATE as usize * 24) / 10
                                         && matches!(utt.speaker.as_str(), "Mac" | "PC")
                                         && !cfg.work_dir.join("duo_aizuchi.off").exists()
                                     {
@@ -5204,6 +5207,8 @@ fn human_master_manzai_routine_end_to_end() {
         let opts = bank.options_for(spk);
         let mut timed = solo::duo_with_masks(spk, &kana, vo, &tmp_dir, &opts, &masks)
             .expect("duo_with_masks synthesis");
+        let expected_route = if spk == "PC" { "Genesis / PC / FS01" } else { "Genesis / Mac / FS01" };
+        assert_eq!(timed.voice_route, expected_route, "comedian turn {disp:?} fell off Genesis Duo");
         if mask_opt.is_some() {
             let wins = nemotan::replace(&mut timed, &opts, false).expect("Soft Pi mask");
             assert_eq!(wins.len(), 1);

@@ -1288,8 +1288,14 @@ def score_comedy_candidate_en(en: str, partner_line: str = "", *, role: str = ""
     twist_bonus = 0.25 if any(p in low_txt for p in ("like a ", "instead of", "not a ", "even though", "?!", "!")) else 0.0
     if stage == "ochi_callback" and wc <= 12:
         rhythm_bonus += 0.2
-    _ = role
-    return novel + 0.35 * rhythm_bonus + 0.30 * imagery_hits + twist_bonus - 0.45 * bland_hits
+    raw_role = (role or "").strip().lower()
+    if raw_role in ("tsukkomi", "watcher", "ツッコミ") and len(p_words) >= 13 and 4 <= wc <= 12:
+        asymmetry_bonus = 0.22
+    elif raw_role in ("boke", "drawer", "ボケ") and 10 <= wc <= 18:
+        asymmetry_bonus = 0.12
+    else:
+        asymmetry_bonus = 0.0
+    return novel + 0.35 * rhythm_bonus + 0.30 * imagery_hits + twist_bonus + asymmetry_bonus - 0.45 * bland_hits
 
 
 _KUIGIMI_TSUKKOMI_HEAD = re.compile(
@@ -1312,20 +1318,29 @@ def refine_ja_timing_gap(speaker: str, ja_text: str, planned_gap_ms: int, prev_p
         return max(int(planned_gap_ms), 240)
     if ("って、" in clean or "って、" in clean.replace(" ", "")) and clean.endswith(("！", "!", "かい", "ねん")):
         return min(int(planned_gap_ms), -80)
+    if clean.endswith(("！？", "?!", "！！", "!!")) and len(clean) <= 30:
+        return min(int(planned_gap_ms), -165)
+    if re.match(r"^(?:なんで|何で|どこが|どこの|誰が|だれが|なにいう|何言う)", clean) and clean.endswith(("？", "?")):
+        return min(int(planned_gap_ms), -125)
+    if len(prev_clean) >= 28 and len(clean) <= 18 and clean.endswith(("！", "!", "ねん", "やろ", "かい", "がな")):
+        return min(int(planned_gap_ms), -145)
     if _KUIGIMI_TSUKKOMI_HEAD.match(clean) or (speaker == "Mac" and clean.endswith(("！", "!")) and len(clean) <= 26):
         return min(int(planned_gap_ms), -125)
     return max(-220, min(1200, int(planned_gap_ms)))
 
 
 def estimate_utterance_air_ms(ja_text: str, tendon_rate: float = 1.0) -> int:
-    """関西弁セリフの実効オンエア発話長 (ms) を文字数・句読点ポーズ・話速倍率から軽量推定する。"""
+    """関西弁セリフの実効オンエア発話長 (ms) を長さ-話速圧縮曲線・句読点ポーズ・話速倍率から軽量推定する。"""
     clean = (ja_text or "").split("｜", 1)[0].strip()
     if not clean:
         return 900
     pause_chars = sum(1 for c in clean if c in "、。！？!?…・")
     spoken_chars = max(1, len(clean) - pause_chars)
     rate = max(0.80, min(1.35, float(tendon_rate or 1.0)))
-    raw_ms = (spoken_chars * 128.0 + pause_chars * 140.0 + 180.0) / rate
+    c1 = min(spoken_chars, 10)
+    c2 = min(max(0, spoken_chars - 10), 14)
+    c3 = max(0, spoken_chars - 24)
+    raw_ms = (c1 * 136.0 + c2 * 114.0 + c3 * 94.0 + pause_chars * 125.0 + 150.0) / rate
     return int(max(550, min(6800, round(raw_ms))))
 
 

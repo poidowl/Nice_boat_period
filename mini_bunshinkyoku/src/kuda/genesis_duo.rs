@@ -294,6 +294,34 @@ pub(super) fn infer_manzai_noemes(raw_text: &str, tokens: &[String]) -> ManzaiNo
         }
     }
 
+    if is_q && num_clauses <= 2 && !(disp.starts_with("えっ") || kata.starts_with("エッ")) {
+        const Q_RETORT_KEYS: &[&str] = &["ナンデ", "ドコ", "ダレ", "ナニイウ", "ショウキ", "ドンナ"];
+        const Q_RETORT_TAILS: &[&str] = &["ヤロ", "ネン", "ガナ", "カイ", "カイナ"];
+        if Q_RETORT_KEYS.iter().any(|p| kata.contains(p))
+            || Q_RETORT_TAILS.iter().any(|t| kata.ends_with(t))
+        {
+            return ManzaiNoemes {
+                m_ma: 1,
+                m_cut: 1,
+                m_ride: 0,
+                m_pivot: 0,
+                m_terrace: 0,
+                pivot_clause: None,
+            };
+        }
+    }
+
+    if is_q && num_clauses <= 3 && (disp.starts_with("えっ、") || kata.starts_with("エッ")) {
+        return ManzaiNoemes {
+            m_ma: -1,
+            m_cut: 0,
+            m_ride: -1,
+            m_pivot: 0,
+            m_terrace: 0,
+            pivot_clause: None,
+        };
+    }
+
     if !is_ex && !is_q && num_clauses <= 2 {
         const DEADPAN_TAILS: &[&str] = &["ダケヤ", "ダケデス", "ダケヤデ"];
         if DEADPAN_TAILS.iter().any(|t| kata.ends_with(t))
@@ -496,14 +524,14 @@ pub(super) fn build_target_clock(
         .unwrap_or(num_clauses.saturating_sub(1))
         .clamp(1, num_clauses.saturating_sub(1).max(1));
 
+    let n_moras = moras.len();
+    let is_long_shabekuri = cfg.mode == TempoMode::Variable && n_moras >= 24 && num_clauses >= 2;
     let lead0_adj = if is_kuigimi {
         2.min(lead0.max(1))
     } else {
         lead0
     };
-    let trail0_adj = if is_nori {
-        trail0.min(5).max(4)
-    } else if is_kuigimi {
+    let trail0_adj = if is_nori || is_kuigimi || is_tatami {
         5.min(trail0.max(4))
     } else {
         trail0
@@ -543,10 +571,13 @@ pub(super) fn build_target_clock(
                     .round()
                     .max(7.0) as usize
             } else {
+                let shabekuri_trim = if is_long_shabekuri { 0.10 * u } else { 0.0 };
                 let scaled = ((m.gap_before0 as f64)
-                    * (1.0 + 0.18 * opening_poise - 0.24 * round_accel))
+                    * (1.0 + 0.18 * opening_poise - 0.24 * round_accel - shabekuri_trim))
                     .round() as usize;
-                if m.gap_before0 >= 7 {
+                if m.gap_before0 >= 11 {
+                    scaled.max(11)
+                } else if m.gap_before0 >= 7 {
                     scaled.max(7)
                 } else {
                     scaled.max(1)
@@ -572,6 +603,10 @@ pub(super) fn build_target_clock(
             1.10
         } else if is_vcinema {
             1.06
+        } else if cfg.mode == TempoMode::Variable && n_moras <= 7 {
+            1.05 * (1.0 - 0.04 * round_accel)
+        } else if is_long_shabekuri {
+            (1.03 - 0.11 * u) * (1.0 - 0.05 * round_accel)
         } else if cfg.mode == TempoMode::Variable && c == 0 && m.pos_in_clause == 0 && num_clauses >= 2 {
             1.05 * (1.0 - 0.05 * round_accel)
         } else {
@@ -593,6 +628,11 @@ pub(super) fn build_target_clock(
             let mut nv = ((m.nv0 as f64) * eff).round().max(min_nv) as usize;
             if is_boyaki && Some(i) == last_non_q {
                 nv += 3;
+            } else if (is_kuigimi || is_tatami || (is_nori && c >= piv))
+                && Some(i) == last_non_q
+                && nv >= 7
+            {
+                nv -= 1;
             }
             (nc, nv)
         };

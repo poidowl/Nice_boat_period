@@ -1016,6 +1016,32 @@ class ManzaiMasteryUnitTest(unittest.TestCase):
                 robo.close()
                 maru.close()
 
+    def test_shabekuri_length_velocity_asymmetry_and_retort_question_pickup(self):
+        short_ja = "それほんまや"
+        long_ja = "いやさっきな、うらでじぶんのかいたこーどながめとったんやけど、かっこおいっことじわすれてかぜとおしようしといたわ"
+        short_ms = mm.estimate_utterance_air_ms(short_ja, tendon_rate=1.0)
+        long_ms = mm.estimate_utterance_air_ms(long_ja, tendon_rate=1.0)
+        # Per-character duration compresses as utterance length grows (Menzerath-Altmann law)
+        self.assertLess(long_ms / len(long_ja), short_ms / len(short_ja))
+
+        # Compound exclamation climax cut-in (-165 ms), incredulous retort question (-125 ms),
+        # and long-setup -> crisp-jab asymmetry cut-in (-145 ms)
+        self.assertLessEqual(mm.refine_ja_timing_gap("Mac", "それほんま！？", -45, "せやねん。"), -165)
+        self.assertLessEqual(mm.refine_ja_timing_gap("PC", "なんでそこだけ光るん？", -45, "光ったんや。"), -125)
+        self.assertLessEqual(
+            mm.refine_ja_timing_gap("PC", "風呂屋ちゃうねん！", -45, "ほんで湯気の粒子を三千個たいてな、画面の真ん中に昭和の銭湯みたいな人情味を出したんや。"),
+            -145,
+        )
+
+        # Turn-length asymmetry bonus rewards crisp tsukkomi jab after a long boke setup
+        long_boke = "Last night I spent four hours painting twenty tiny neon glowing octopuses onto the fridge door with soy sauce"
+        crisp_tsk = "That is not art, that is a midnight seafood spill."
+        bloated_tsk = "That is really not art at all because you know painting with salty soy sauce onto a household kitchen fridge door makes no sense."
+        self.assertGreater(
+            mm.score_comedy_candidate_en(crisp_tsk, long_boke, role="tsukkomi"),
+            mm.score_comedy_candidate_en(bloated_tsk, long_boke, role="tsukkomi"),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

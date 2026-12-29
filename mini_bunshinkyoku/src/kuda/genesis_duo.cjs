@@ -35,7 +35,7 @@ const KANA_MAP = Object.freeze({
   ふぁ:["f","a"],ふぃ:["f","i"],ふぇ:["f","e"],ふぉ:["f","o"],てぃ:["t","i"],でぃ:["d","i"],とぅ:["t","u"],どぅ:["d","u"],
   すぃ:["s","i"],ずぃ:["z","i"],
   しぇ:["sh","e"],じぇ:["j","e"],ちぇ:["ch","e"],つぁ:["ts","a"],つぃ:["ts","i"],つぇ:["ts","e"],つぉ:["ts","o"],
-  ゔぁ:["v","a"],ゔぃ:["v","i"],ゔ:["v","u"],ゔぇ:["v","e"],ゔぉ:["v","o"],うぃ:["w","i"],うぇ:["w","e"],うぉ:["w","o"],
+  ゔぁ:["v","a"],ゔぃ:["v","i"],ゔ:["v","u"],ゔぇ:["v","e"],ゔぉ:["v","o"],うぃ:["w","i"],うぇ:["w","e"],うぉ:["w","o"],いぇ:["y","e"],うぁ:["w","a"],
 });
 
 const KANJI_RULES = (
@@ -3666,15 +3666,15 @@ const MAC_VESSEL = new VesselMod.VesselOp({
   cavitySin: [0.26, -0.42, 0.44, 0.20],
   sigmaScale: [0.46, 0.58, 0.88, 0.82, 0.66],
   depthScale: 1.08,
-  pitchRangeScale: 1.24,
+  pitchRangeScale: 1.28,
   pitchMeanSt: 2.0,
   slopeSt: 0.12,
   bowSt: 0.48,
   endingSt: 0.10,
-  endingFeatherDb: -0.8,
+  endingFeatherDb: 2.25,
   logSpeed: 0.16,
-  vowelTilt: -0.32,
-  releaseGainDb: 1.85,
+  vowelTilt: -0.36,
+  releaseGainDb: 2.05,
   endingBreathLogit: -0.08,
 });
 const PC_VESSEL = new VesselMod.VesselOp({
@@ -3686,15 +3686,15 @@ const PC_VESSEL = new VesselMod.VesselOp({
   cavitySin: [0.32, -0.06, 0.22, 0.06],
   sigmaScale: [0.44, 0.56, 0.85, 0.80, 0.64],
   depthScale: 1.14,
-  pitchRangeScale: 1.22,
+  pitchRangeScale: 1.27,
   pitchMeanSt: -5.5,
-  slopeSt: -0.25,
-  bowSt: 0.22,
-  endingSt: -0.25,
-  endingFeatherDb: -1.0,
+  slopeSt: -0.20,
+  bowSt: 0.24,
+  endingSt: -0.20,
+  endingFeatherDb: 2.45,
   logSpeed: 0.10,
-  vowelTilt: -0.28,
-  releaseGainDb: 1.65,
+  vowelTilt: -0.34,
+  releaseGainDb: 1.95,
   endingBreathLogit: -0.05,
 });
 
@@ -3730,6 +3730,57 @@ function buildNoriPivotFlow(cutStrength = 0.55) {
     name: "manzai_nori_pivot_flow",
     description: "Intra-turn warm-ride to sharp-tsukkomi throat flow",
   });
+}
+
+function buildStageProjectionFlow(code, usePivot) {
+  const mCut = code.M_CUT || 0;
+  const mTerrace = code.M_TERRACE || 0;
+  if (usePivot && mCut > 0) return buildNoriPivotFlow(0.55);
+  if (mCut > 0 && !usePivot) {
+    return new FlowMod.VesselFlowOp({
+      base: VesselMod.VesselOp.neutral(),
+      modes: [
+        {
+          envelope: "attack",
+          weight: 0.48,
+          tangent: new FlowMod.VesselTangent({
+            uAlpha: -0.14,
+            uLambda: 0.02,
+            uPitchRange: 0.16,
+            uLevelShift: 0.75,
+            uCavityCos: [-0.10, 0.18, 0.10, -0.04],
+            uSigma: [-0.08, -0.05, -0.02, 0.0, 0.0],
+            name: "tsukkomi_harisen_attack",
+          }),
+        },
+      ],
+      name: "manzai_tsukkomi_attack_flow",
+      description: "Brassy stage-mic attack flow for tsukkomi and kuigimi retorts",
+    });
+  }
+  if (mTerrace > 0) {
+    return new FlowMod.VesselFlowOp({
+      base: VesselMod.VesselOp.neutral(),
+      modes: [
+        {
+          envelope: "swell",
+          weight: 0.44,
+          tangent: new FlowMod.VesselTangent({
+            uAlpha: -0.10,
+            uLambda: 0.02,
+            uPitchRange: 0.14,
+            uLevelShift: 0.65,
+            uCavityCos: [-0.08, 0.14, 0.08, -0.03],
+            uSigma: [-0.06, -0.04, -0.02, 0.0, 0.0],
+            name: "tatamikake_stage_swell",
+          }),
+        },
+      ],
+      name: "manzai_tatamikake_swell_flow",
+      description: "Escalating stage-mic swell flow for tatamikake runs",
+    });
+  }
+  return null;
 }
 
 function groupClauseIndices(events) {
@@ -4140,7 +4191,7 @@ function applyManzaiNoemeOperators(events, frames, code, params, pivotClauseIdx,
       outFrames[t].row[140] = 0.25 * origDb[t - 1] + 0.5 * origDb[t] + 0.25 * origDb[t + 1];
     }
   }
-  const flow = usePivot && mCut > 0 ? buildNoriPivotFlow(0.55) : null;
+  const flow = buildStageProjectionFlow(code, usePivot);
   return { events: outEvents, frames: outFrames, flow };
 }
 
@@ -4158,7 +4209,7 @@ function frameToVocalState(fr) {
   ).apply(OpAlgMod.VACUUM);
 }
 
-function applyDuoVesselToFrames(frames, seat, relVessel, flow, hzShiftSt, breathScale) {
+function applyDuoVesselToFrames(frames, seat, relVessel, flow, hzShiftSt, breathScale, isQuestion = false, moraCount = 0) {
   const out = frames.slice();
   if (flow && !flow.isNeutral() && !FlowMod.auditVesselFlowPrivacy(flow.toJSON()).ok) {
     throw new Error("Flow privacy audit failed");
@@ -4168,16 +4219,25 @@ function applyDuoVesselToFrames(frames, seat, relVessel, flow, hzShiftSt, breath
   const chestGain = isPc ? 1.8 : 0.9;
   const presGain = isPc ? 2.4 : 2.1;
   const presCenter = isPc ? 2050.0 : 2250.0;
+  let lastPhraseStart = -1;
+  for (let p = 0; p < out.length; ) {
+    if (!out[p]) { p++; continue; }
+    lastPhraseStart = p;
+    while (p < out.length && out[p]) p++;
+  }
   let i = 0;
   while (i < out.length) {
     if (!out[i]) { i++; continue; }
     let j = i;
     while (j < out.length && out[j]) j++;
     const pLen = j - i;
+    const isFinalQ = isQuestion && i === lastPhraseStart;
     for (let t = i; t < j; t++) {
       const fr = out[t];
       const tau = (t - i + 0.5) / pLen;
       const tail = VesselMod.endingTailBasis(tau);
+      const qLiftSt = isFinalQ ? (moraCount <= 3 ? 4.2 : 3.1) * tail : 0.0;
+      const qHoldDb = isFinalQ ? 0.55 * tail : 0.0;
       const lowAp = 0.5 * (fr.row[129] ** 2 + fr.row[130] ** 2);
       const role = lowAp < 0.35 ? "nucleus" : "obstruent";
       const inst = flow && !flow.isNeutral() ? relVessel.then(flow.at(tau)) : relVessel;
@@ -4187,6 +4247,7 @@ function applyDuoVesselToFrames(frames, seat, relVessel, flow, hzShiftSt, breath
         terms.push({ scale: 1.0, weight: clamp(inst.cavitySin[idx], -2.4, 2.4), spec: { kind: "logfourier", order: idx + 1, trig: "sin" } });
       }
       const airMul = Math.exp(clamp(inst.endingBreathLogit, -0.6, 0.85) * tail);
+      const effEndingSt = isFinalQ && inst.endingSt < 0 ? 0.0 : inst.endingSt;
       const op = new OpAlgMod.FrameOp({
         lambda: clamp(inst.lambda, 0.72, 1.38),
         kEnv: 1.0,
@@ -4203,11 +4264,13 @@ function applyDuoVesselToFrames(frames, seat, relVessel, flow, hzShiftSt, breath
           hzShiftSt +
           inst.slopeSt * VesselMod.contourP1(tau) +
           inst.bowSt * VesselMod.contourP2(tau) +
-          inst.endingSt * tail,
+          effEndingSt * tail +
+          qLiftSt,
         kLevel: 1.0,
         dLevel:
           inst.levelShiftDb +
           clamp(inst.endingFeatherDb * 0.45, -3.5, 1.5) * tail +
+          qHoldDb +
           (role === "obstruent" ? clamp(inst.releaseGainDb * 0.55, -2.5, 3.2) : 0.0),
         kDepth: clamp(inst.depthScale, 0.6, 1.45),
         dDepth: 0.0,
@@ -4359,6 +4422,7 @@ function synthesize(req) {
     if (!tuples || !tuples.length) return null;
   }
 
+  const isQuestion = req.text.endsWith("?");
   const shapedFrames = applyDuoVesselToFrames(
     applied.frames,
     seat,
@@ -4366,6 +4430,8 @@ function synthesize(req) {
     applied.flow,
     hzShiftSt,
     breathScale,
+    isQuestion,
+    tuples.length,
   );
 
   // Fixed seed 108 ensures bit-identical PCM between unmasked and masked (Soft Pi) renders.
