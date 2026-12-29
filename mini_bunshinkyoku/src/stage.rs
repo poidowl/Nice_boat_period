@@ -1402,6 +1402,12 @@ impl StageWorld {
             }
         }
 
+        let fleet_on = crate::fleet::enabled(frame_idx);
+        let studio_left = CROP_CENTRE_X - CROP_HALF_W + dx;
+        if fleet_on {
+            crate::fleet::star_chart(buf, frame_idx, studio_left);
+        }
+
         // Studio desk
         fill_rect(buf, col0, 470, WIDTH as i32 - col0, 250, [20, 24, 38], 228);
         let desk_line = desk_line_for(cue.theme);
@@ -1442,6 +1448,12 @@ impl StageWorld {
         } else {
             0.0
         };
+        let rx = view_x(self.robo_x, self.camera_x) + dx;
+        let ry = self.robo_y as i32 + company_bow_dy;
+        if fleet_on {
+            crate::fleet::mac(buf, nx, ny, self.nukumi_scale * MAC_SIZE_BOOST, studio_left);
+            crate::fleet::pc(buf, rx, ry, self.robo_scale, studio_left);
+        }
         let mac_avatar = avatar_live
             && self.avatars.draw(
                 buf,
@@ -1471,8 +1483,6 @@ impl StageWorld {
         }
 
         // 3. Render ロボアンカ with spring scale, ColdData HUD visor & audio equalizer
-        let rx = view_x(self.robo_x, self.camera_x) + dx;
-        let ry = self.robo_y as i32 + company_bow_dy;
         let pc_avatar = avatar_live
             && self.avatars.draw(
                 buf,

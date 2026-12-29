@@ -1178,7 +1178,7 @@ impl AirEngine {
                 let visibility = if popup.hidden() { 1.0 } else { popup.visual() };
                 crate::m1_meter::draw_credit(&mut frame_buf, credit_voice, visibility);
                 crate::m1_meter::draw(&mut frame_buf, frame_idx);
-                if state != AirState::NiceBoat {
+                if state != AirState::NiceBoat && !crate::fleet::enabled(frame_idx) {
                     crate::christmas::draw(&mut frame_buf, frame_idx);
                 }
                 if frame_idx % 8 == 0 {
