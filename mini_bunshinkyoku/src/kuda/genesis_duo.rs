@@ -22,6 +22,8 @@ const BOOT: &str = "let n=-1,b=Buffer.alloc(0);function g(c){b=Buffer.concat([b,
 const PROGRAM: &str = concat!(
     include_str!("sparkless_v2.cjs"),
     "\n",
+    include_str!("duo_profile.cjs"),
+    "\n",
     include_str!("genesis_duo.cjs")
 );
 
@@ -824,8 +826,14 @@ pub(super) fn render(
         Some(idx) => idx.to_string(),
         None => "null".to_string(),
     };
+    // The selector can change between short replies. Never reuse a cached
+    // response while a private pair is selected, including malformed selectors.
+    let local_profile = !work.join("duo_profile.off").exists()
+        && std::env::var_os("HOME").is_some_and(|home| {
+            Path::new(&home).join(".local/share/nukumi-genesis/duo-pairs/selected").is_file()
+        });
     let req = format!(
-        "{{\"seat\":\"{}\",\"text\":\"{}\",\"moraCount\":{},\"rate\":{:.4},\"hzScale\":{:.4},\"breathScale\":{:.4},\"noemes\":[{},{},{},{},{}],\"pivotClause\":{},\"targetClock\":{}}}",
+        "{{\"localProfile\":{local_profile},\"seat\":\"{}\",\"text\":\"{}\",\"moraCount\":{},\"rate\":{:.4},\"hzScale\":{:.4},\"breathScale\":{:.4},\"noemes\":[{},{},{},{},{}],\"pivotClause\":{},\"targetClock\":{}}}",
         seat_str,
         json_escape(&canonical),
         base_events.len(),
@@ -841,7 +849,7 @@ pub(super) fn render(
         target_clock_json,
     );
 
-    let cacheable = targets.is_empty() && base_events.len() <= 6;
+    let cacheable = !local_profile && targets.is_empty() && base_events.len() <= 6;
     if cacheable {
         if let Some(hit) = SHORT_CACHE.with(|c| {
             c.borrow()
