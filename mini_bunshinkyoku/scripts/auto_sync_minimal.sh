@@ -81,6 +81,13 @@ playout_source_changed() {
   grep -E "$pattern" >/dev/null
 }
 
+# launchd reaps the job group on exit. nohup alone cannot protect the
+# candidate verification. Wait only for this child after station delivery.
+finish_genesis() {
+  [ -n "$1" ] || return 0
+  wait "$1" || echo "[auto_sync] Genesis sync failed; see engines/status.json" >&2
+}
+
 main() {
   local repo_dir="${MINI_REPO_DIR:-$HOME/Nice_boat_period_minimal}"
   local branch="${MINI_BRANCH:-minimal}"
@@ -146,6 +153,7 @@ main() {
     fi
   fi
 
+  local genesis_pid=""
   # Independent of the broadcast binary's SHA, including up-to-date ticks.
   # A changed synchronizer must pass isolated tests before it can promote code
   # from Genesis. The existing broadcast and immutable release stay available.
@@ -164,6 +172,7 @@ main() {
       fi
     fi
     nohup python3 -B "$repo_dir/mini_bunshinkyoku/scripts/sync_genesis.py" </dev/null >/dev/null 2>&1 &
+    genesis_pid=$!
     nohup nice -n 10 python3 -B "$repo_dir/mini_bunshinkyoku/scripts/voice_lab.py" </dev/null >/dev/null 2>&1 &
     if [ -f "$HOME/.local/share/nukumi-genesis/engines/lab/plan.json" ]; then
       nohup nice -n 15 python3 -B "$repo_dir/mini_bunshinkyoku/scripts/voice_lab.py" --institute </dev/null >/dev/null 2>&1 &
@@ -190,6 +199,7 @@ main() {
     spec_changes_doc_tick "$repo_dir" "$live_work_dir" "$branch"
     python3 "$repo_dir/mini_bunshinkyoku/scripts/publish_live_gist.py" --work "$live_work_dir" --repo "$repo_dir" >/dev/null 2>&1 || true
     write_sync_status "$status_file" "ok" "$head_sha" "$deployed_sha" "up-to-date"
+    finish_genesis "$genesis_pid"
     exit 0
   fi
 
@@ -305,6 +315,7 @@ PYIMP
   spec_changes_doc_tick "$repo_dir" "$live_work_dir" "$branch"
   python3 "$repo_dir/mini_bunshinkyoku/scripts/publish_live_gist.py" --work "$live_work_dir" --repo "$repo_dir" >/dev/null 2>&1 || true
 
+  finish_genesis "$genesis_pid"
   # Release the sync lock right after the live swap so post-swap cargo tests
   # never block the next auto-sync cycle (which used to stall up to 15 min).
   rm -rf "$lock_dir" 2>/dev/null || true
