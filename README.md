@@ -71,11 +71,11 @@ python3 scripts/yt_inbox_bridge.py \
 
 長時間配信の画面はそのまま、今ある台本の言い回しだけを磨いて `mini_bunshinkyoku` の棚とお題ファイルへ置きます。手順は `mini_bunshinkyoku/README.md` の「台本を磨く」です。
 
-### 艦載機コスプレ（任意）
+### 一般艦コスプレ（任意）
 
 `mini_bunshinkyoku` の `--work` に指定したディレクトリに
-`fleet_decor.on` を置くと、スタジオの Mac に黒金の後退翼、
-PC に紺銀の短い主翼と双発ノズルが付きます。星図と機体装飾は
+`fleet_decor.on` を置くと、Mac に明灰色の長い船体、PC にオリーブ色の段付き船体が付きます。
+星図と船体装飾は
 スタジオの枠内に収まります。艦隊モード中はクリスマス装飾を休止します。
 
 - 点灯：`touch <work>/fleet_decor.on` または起動時に `FLEET_DECOR=1`
