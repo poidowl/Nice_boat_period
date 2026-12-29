@@ -414,7 +414,7 @@ pub fn parse_line(body: &str) -> Option<ManzaiLine> {
         gap_ms: if matches!(kind, LineKind::Llm | LineKind::Band) {
             json_f64(body, "gap_ms")
                 .filter(|v| v.is_finite())
-                .map(|v| (v.round() as i32).clamp(-220, 1200))
+                .map(|v| (v.round() as i32).clamp(-300, 1200))
         } else {
             None
         },
@@ -577,7 +577,9 @@ pub fn pick_musical_aizuchi(
 ) -> (&'static str, &'static str) {
     let partner_is_pc = speaker == "Mac";
     let clean = text.split('｜').next().unwrap_or(text).trim();
-    let escalated = tendon_rate.unwrap_or(1.0) >= 1.04
+    let t_rate = tendon_rate.unwrap_or(1.0);
+    let climax = t_rate >= 1.16;
+    let escalated = t_rate >= 1.04
         || clean.contains('！')
         || clean.contains('!')
         || clean.contains("千")
@@ -585,7 +587,15 @@ pub fn pick_musical_aizuchi(
         || clean.contains("完全")
         || clean.starts_with("……");
     let (def_a, def_b) = if partner_is_pc {
-        if escalated { ("ん？", "えっ？") } else { ("はい", "ええ") }
+        if climax {
+            ("いや", "ん？")
+        } else if escalated {
+            ("ん？", "えっ？")
+        } else {
+            ("はい", "ええ")
+        }
+    } else if climax {
+        ("おい", "あぁ？")
     } else if escalated {
         ("あぁ？", "おい")
     } else {
@@ -602,7 +612,7 @@ pub fn pick_musical_aizuchi(
 
 pub fn infer_manzai_entry_gap_ms(speaker: &str, text: &str, explicit_gap_ms: Option<i32>) -> i32 {
     if let Some(g) = explicit_gap_ms {
-        return g.clamp(-220, 1200);
+        return g.clamp(-300, 1200);
     }
     if !matches!(speaker, "Mac" | "PC") {
         return 0;
@@ -649,6 +659,14 @@ pub fn infer_manzai_entry_gap_ms(speaker: &str, text: &str, explicit_gap_ms: Opt
     if NORI_PICKUP.iter().any(|p| disp.starts_with(p)) || is_ride_then_pivot {
         return -80;
     }
+    if disp.ends_with("！？")
+        || disp.ends_with("?!")
+        || disp.ends_with("！！")
+        || disp.ends_with("!!")
+        || (is_ex && (disp.starts_with("おいちょっと待") || disp.starts_with("ちょっと待て")))
+    {
+        return -185;
+    }
     const KUIGIMI_TSUKKOMI: &[&str] = &[
         "なにいう", "何言う", "何いう", "なんでや", "何でや", "ちゃう", "ちがう", "違う",
         "いや待", "いや、待", "ちょっと待", "待て待て", "やかまし", "うそつけ", "嘘つけ",
@@ -665,9 +683,16 @@ pub fn infer_manzai_entry_gap_ms(speaker: &str, text: &str, explicit_gap_ms: Opt
     if is_ex && clauses.len() <= 2 && RETORT_EX_TAILS.iter().any(|t| disp.ends_with(t)) {
         return -145;
     }
+    if is_q
+        && ["なんで", "何で", "どこの", "どこが", "誰が", "だれが"]
+            .iter()
+            .any(|p| disp.starts_with(p))
+    {
+        return -145;
+    }
     // Blind-derived empirical deadpan toboke pause (241 ms)
     const DEADPAN_TAILS: &[&str] = &[
-        "だけや。", "だけや", "とる。", "とる", "てるで。", "てるで",
+        "だけや。", "だけや", "だけです。", "だけやで。",
     ];
     if !is_ex && !is_q && clauses.len() <= 2 && DEADPAN_TAILS.iter().any(|t| disp.ends_with(t)) {
         return 241;
@@ -1314,8 +1339,19 @@ mod tests {
         assert_eq!(infer_manzai_entry_gap_ms("Mac", "ふむ、そらまでとびそうなきがするわ、おちろや！", None), -80);
         assert_eq!(infer_manzai_entry_gap_ms("Mac", "あたまも、ゆびも、めも、いっぺんにまわしてん！", None), -45);
         assert_eq!(infer_manzai_entry_gap_ms("PC", "おんそを、まどからながしとるだけや。", None), 241);
+        assert_eq!(infer_manzai_entry_gap_ms("Mac", "ちゃんとコード動いとる。", None), -45);
         assert_eq!(infer_manzai_entry_gap_ms("PC", "はぁ、またふりだしか、しんどいなぁ。", None), 411);
         assert_eq!(infer_manzai_entry_gap_ms("PC", "きのう、へやのかたづけしてたらな。", None), -45);
+        assert_eq!(infer_manzai_entry_gap_ms("Mac", "それほんま！？", None), -185);
+        assert_eq!(infer_manzai_entry_gap_ms("Mac", "おいちょっと待て、それ褒めてへんやろ！", None), -185);
+        assert_eq!(infer_manzai_entry_gap_ms("PC", "なんでそこだけ光るん？", None), -145);
+        assert_eq!(infer_manzai_entry_gap_ms("PC", "テスト", Some(-380)), -300);
+        let parsed = parse_line(r#"{"seq":10,"speaker":"Mac","text":"おい！","kind":"llm","gap_ms":-280}"#).unwrap();
+        assert_eq!(parsed.gap_ms, Some(-280));
+        assert_eq!(pick_musical_aizuchi("Mac", "普通の話やで", Some(1.00), None), ("はい", "ええ"));
+        assert_eq!(pick_musical_aizuchi("Mac", "普通の話やで", Some(1.08), None), ("ん？", "えっ？"));
+        assert_eq!(pick_musical_aizuchi("Mac", "普通の話やで", Some(1.20), None), ("いや", "ん？"));
+        assert_eq!(pick_musical_aizuchi("PC", "普通の話やです", Some(1.20), None), ("おい", "あぁ？"));
     }
 
     #[test]

@@ -249,12 +249,44 @@ pub fn build_ducked_overlap_tail(tail: &[i16]) -> VecDeque<i16> {
     out
 }
 
+fn find_comma_breath_pocket(
+    samples: &[i16],
+    search_lo: usize,
+    search_hi: usize,
+    sr: usize,
+) -> Option<usize> {
+    if search_hi <= search_lo || search_hi > samples.len() {
+        return None;
+    }
+    let slice = &samples[search_lo..search_hi];
+    // Pass 1: poised/standard 1.00x comma valley (>= 165 ms).
+    // Pass 2: accelerated 1.15x..1.38x Shabekuri comma valley (>= 105 ms, wider than sokuon closures).
+    for (min_ms, thr) in [(165usize, 260u16), (105usize, 280u16)] {
+        let min_valley = (sr * min_ms) / 1000;
+        if slice.len() < min_valley {
+            continue;
+        }
+        let mut run = 0usize;
+        for (idx, &s) in slice.iter().enumerate() {
+            if s.unsigned_abs() < thr {
+                run += 1;
+                if run >= min_valley {
+                    return Some(search_lo + idx + 1 - run);
+                }
+            } else {
+                run = 0;
+            }
+        }
+    }
+    None
+}
+
 /// Injects a quiet (`-9.5 dB`) partner micro-backchannel (`相槌`: "おん", "ほう", "はい") into the
-/// first natural mid-sentence comma breath pocket (`>= 180 ms` low-energy valley) of a long
-/// (`>= 2.8 s`) setup utterance. Returns the injection sample index when mixed.
+/// first natural mid-sentence comma breath pocket (`>= 165 ms` poised or `>= 105 ms` Shabekuri) of
+/// a `>= 2.4 s` setup utterance. Returns the injection sample index when mixed.
 pub fn inject_partner_aizuchi(samples: &mut [i16], backchannel: &[i16]) -> Option<usize> {
     let sr = SAMPLE_RATE as usize;
-    if samples.len() < (sr * 28) / 10 || backchannel.is_empty() {
+    if samples.len() < (sr * 24) / 10 || backchannel.is_empty() {
         return None;
     }
     let bc_s = voiced_start_sample(backchannel);
@@ -266,23 +298,9 @@ pub fn inject_partner_aizuchi(samples: &mut [i16], backchannel: &[i16]) -> Optio
     if bc.len() > (sr * 42) / 100 {
         return None;
     }
-    let min_valley = (sr * 18) / 100; // 180 ms comma breath pocket
     let search_lo = samples.len() / 5;
     let search_hi = (samples.len() * 3) / 4;
-    let mut run = 0usize;
-    let mut pocket_start = None;
-    for (idx, &s) in samples[search_lo..search_hi].iter().enumerate() {
-        if s.unsigned_abs() < 240 {
-            run += 1;
-            if run >= min_valley {
-                pocket_start = Some(search_lo + idx + 1 - run);
-                break;
-            }
-        } else {
-            run = 0;
-        }
-    }
-    let start = pocket_start? + (sr * 3) / 100; // 30 ms after speaker pauses for breath
+    let start = find_comma_breath_pocket(samples, search_lo, search_hi, sr)? + (sr * 3) / 100; // 30 ms after speaker pauses for breath
     if start + bc.len() >= samples.len() {
         return None;
     }
@@ -302,8 +320,8 @@ pub fn inject_partner_aizuchi(samples: &mut [i16], backchannel: &[i16]) -> Optio
 }
 
 /// Musical Call-and-Response Aizuchi Mixer: injects `first_bc` (`-9.5 dB`, e.g. affirmative "はい"/"おう")
-/// into the first `>= 180 ms` comma breath pocket of a `>= 2.8 s` turn, and if the turn is an extended
-/// `>= 4.2 s` multi-clause shabekuri setup with a second comma pocket `>= 1.25 s` later, injects
+/// into the first comma breath pocket of a `>= 2.4 s` turn, and if the turn is an extended
+/// `>= 3.8 s` multi-clause shabekuri setup with a second comma pocket `>= 1.15 s` later, injects
 /// `second_bc` (`-9.0 dB`, e.g. puzzled rising "ん？"/"えっ？") to build pre-Tsukkomi tension!
 pub fn inject_partner_aizuchi_pair(
     samples: &mut [i16],
@@ -314,7 +332,7 @@ pub fn inject_partner_aizuchi_pair(
         return 0;
     };
     let sr = SAMPLE_RATE as usize;
-    if samples.len() < (sr * 42) / 10 || second_bc.is_empty() {
+    if samples.len() < (sr * 38) / 10 || second_bc.is_empty() {
         return 1;
     }
     let bc_s = voiced_start_sample(second_bc);
@@ -323,26 +341,9 @@ pub fn inject_partner_aizuchi_pair(
         return 1;
     }
     let bc = &second_bc[bc_s..bc_e];
-    let search_lo = (first_pos + (sr * 125) / 100).min(samples.len());
-    let search_hi = ((samples.len() * 82) / 100).min(samples.len());
-    if search_hi <= search_lo + (sr * 18) / 100 {
-        return 1;
-    }
-    let min_valley = (sr * 18) / 100;
-    let mut run = 0usize;
-    let mut second_pocket = None;
-    for (idx, &s) in samples[search_lo..search_hi].iter().enumerate() {
-        if s.unsigned_abs() < 240 {
-            run += 1;
-            if run >= min_valley {
-                second_pocket = Some(search_lo + idx + 1 - run);
-                break;
-            }
-        } else {
-            run = 0;
-        }
-    }
-    let Some(p2) = second_pocket else {
+    let search_lo = (first_pos + (sr * 115) / 100).min(samples.len());
+    let search_hi = ((samples.len() * 84) / 100).min(samples.len());
+    let Some(p2) = find_comma_breath_pocket(samples, search_lo, search_hi, sr) else {
         return 1;
     };
     let start = p2 + (sr * 3) / 100;
@@ -387,7 +388,7 @@ pub fn mix_duo_timeline(turns: &[(&str, AirState, &[i16], i32)]) -> (Vec<i16>, V
             let v_end_prev = voiced_end_sample(prev_pcm);
             let prev_trail_trim = prev_pcm.len().saturating_sub(v_end_prev);
             let cur_lead_trim = voiced_start_sample(pcm);
-            let overlap = ((-gap_ms as usize) * sr / 1000).min((sr * 220) / 1000);
+            let overlap = ((-gap_ms as usize) * sr / 1000).min((sr * 300) / 1000);
             let total_rewind = (prev_trail_trim + overlap).min(out.len() * 2 / 3);
             let cut_idx = out.len().saturating_sub(total_rewind);
             let tail_end_idx = out.len().saturating_sub(prev_trail_trim);
@@ -907,7 +908,7 @@ impl AirEngine {
                                     && nxt.entry_gap_ms < 0
                                     && {
                                         let ov = ((-nxt.entry_gap_ms as usize) * SAMPLE_RATE as usize / 1000)
-                                            .min((SAMPLE_RATE as usize * 220) / 1000);
+                                            .min((SAMPLE_RATE as usize * 300) / 1000);
                                         let cut_pt = cur
                                             .voiced_end
                                             .saturating_sub(ov)
@@ -1600,6 +1601,18 @@ mod tests {
         ]);
         assert!(beep_pcm.len() > a.len() + b.len());
 
+        // Deep -280ms kuigimi overlap tightens timeline strictly more than -130ms and -220ms
+        let (ov220_pcm, _) = mix_duo_timeline(&[
+            ("PC", AirState::Live, &a, 0),
+            ("Mac", AirState::Live, &b, -220),
+        ]);
+        let (ov280_pcm, _) = mix_duo_timeline(&[
+            ("PC", AirState::Live, &a, 0),
+            ("Mac", AirState::Live, &b, -280),
+        ]);
+        assert!(ov220_pcm.len() < ov_pcm.len(), "-220ms must shorten beyond -130ms");
+        assert!(ov280_pcm.len() < ov220_pcm.len(), "-280ms must shorten beyond -220ms");
+
         // Long 3.2s setup with 240ms comma valley gets quiet partner aizuchi injected cleanly
         let mut long_setup = vec![5_000i16; 24_000 * 32 / 10];
         for s in &mut long_setup[24_000..24_000 + 6_000] {
@@ -1610,6 +1623,19 @@ mod tests {
         assert!(pos.is_some(), "must find mid-utterance comma breath pocket");
         let p0 = pos.unwrap();
         assert!(long_setup[p0 + 500] > 2_000 && long_setup[p0 + 500] < 4_000);
+
+        // Accelerated Shabekuri 2.6s setup with 120ms comma valley passes via pass-2 fallback
+        let mut fast_setup = vec![5_000i16; 24_000 * 26 / 10];
+        for s in &mut fast_setup[20_000..20_000 + 2_880] {
+            *s = 0;
+        }
+        assert!(inject_partner_aizuchi(&mut fast_setup, &backchannel).is_some());
+        // Single-clause 2.6s clip with only an 80ms sokuon closure must NOT trigger pass-2 aizuchi
+        let mut sokuon_only = vec![5_000i16; 24_000 * 26 / 10];
+        for s in &mut sokuon_only[20_000..20_000 + 1_920] {
+            *s = 0;
+        }
+        assert!(inject_partner_aizuchi(&mut sokuon_only, &backchannel).is_none());
     }
 
     #[test]

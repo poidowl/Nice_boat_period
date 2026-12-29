@@ -35,7 +35,7 @@ const KANA_MAP = Object.freeze({
   ふぁ:["f","a"],ふぃ:["f","i"],ふぇ:["f","e"],ふぉ:["f","o"],てぃ:["t","i"],でぃ:["d","i"],とぅ:["t","u"],どぅ:["d","u"],
   すぃ:["s","i"],ずぃ:["z","i"],
   しぇ:["sh","e"],じぇ:["j","e"],ちぇ:["ch","e"],つぁ:["ts","a"],つぃ:["ts","i"],つぇ:["ts","e"],つぉ:["ts","o"],
-  ゔぁ:["v","a"],ゔぃ:["v","i"],ゔ:["v","u"],ゔぇ:["v","e"],ゔぉ:["v","o"],うぃ:["w","i"],うぇ:["w","e"],うぉ:["w","o"],
+  ゔぁ:["v","a"],ゔぃ:["v","i"],ゔ:["v","u"],ゔぇ:["v","e"],ゔぉ:["v","o"],うぃ:["w","i"],うぇ:["w","e"],うぉ:["w","o"],いぇ:["y","e"],うぁ:["w","a"],
 });
 
 const KANJI_RULES = (
@@ -3650,40 +3650,52 @@ const VOWEL_SET = new Set(["a", "i", "u", "e", "o", "N"]);
 const CORE_SPELL_SET = new Set(["a", "i", "u", "e", "o", "N", "cl"]);
 const STOP_SET = new Set(["k", "t", "p", "d", "b", "g"]);
 
-const ANCHOR_VESSEL = VesselMod.VesselOp.fromJSON(ANCHOR_VESSEL_JSON);
+const BASE_PITCH_ST = VOICE_LAWS.meta && Number.isFinite(VOICE_LAWS.meta.medianPitchSt)
+  ? VOICE_LAWS.meta.medianPitchSt
+  : (ANCHOR_VESSEL_JSON.P && Number.isFinite(ANCHOR_VESSEL_JSON.P.pitchMeanSt) ? ANCHOR_VESSEL_JSON.P.pitchMeanSt : 3.4765);
+const ANCHOR_VESSEL = VesselMod.VesselOp.fromJSON({
+  ...ANCHOR_VESSEL_JSON,
+  P: { ...(ANCHOR_VESSEL_JSON.P || {}), pitchMeanSt: BASE_PITCH_ST },
+});
 const MAC_VESSEL = new VesselMod.VesselOp({
-  name: "mac_osaka_tenor",
-  description: "Mac (maru3) - bright ~246 Hz Osaka tenor throat (0 B audio)",
-  lambda: 1.24,
-  dAlpha: -0.15,
-  cavityCos: [-0.35, 0.52, 0.28, -0.12],
-  cavitySin: [0.42, 0.18, -0.22, 0.08],
-  sigmaScale: [0.82, 0.86, 0.92, 1.0, 1.06],
-  depthScale: 1.06,
-  pitchRangeScale: 1.16,
-  pitchMeanSt: -1.4,
-  slopeSt: 0.15,
-  bowSt: 0.65,
-  endingSt: 0.15,
-  logSpeed: Math.log(1.15),
-  releaseGainDb: 0.85,
+  name: "mac_osaka_stage_tenor",
+  description: "Mac (maru3) - forward ~247 Hz Osaka stage-mic tenor vessel (0 B audio)",
+  lambda: 1.07,
+  dAlpha: -0.06,
+  cavityCos: [0.10, 0.46, 0.64, -0.78],
+  cavitySin: [0.26, -0.42, 0.44, 0.20],
+  sigmaScale: [0.46, 0.58, 0.88, 0.82, 0.66],
+  depthScale: 1.08,
+  pitchRangeScale: 1.28,
+  pitchMeanSt: 2.0,
+  slopeSt: 0.12,
+  bowSt: 0.48,
+  endingSt: 0.10,
+  endingFeatherDb: 2.25,
+  logSpeed: 0.16,
+  vowelTilt: -0.36,
+  releaseGainDb: 2.05,
+  endingBreathLogit: -0.08,
 });
 const PC_VESSEL = new VesselMod.VesselOp({
-  name: "pc_velvet_baritone",
-  description: "PC (robo) - warm ~158 Hz velvet chest baritone throat (0 B audio)",
-  lambda: 0.95,
-  dAlpha: 0.26,
-  cavityCos: [0.78, -0.36, -0.32, 0.16],
-  cavitySin: [-0.52, -0.26, 0.18, -0.08],
-  sigmaScale: [0.85, 0.88, 0.92, 0.95, 0.98],
-  depthScale: 1.15,
-  pitchRangeScale: 0.94,
-  pitchMeanSt: -9.8,
-  slopeSt: -0.45,
-  bowSt: 0.1,
-  endingSt: -0.35,
-  logSpeed: Math.log(1.08),
-  releaseGainDb: -0.35,
+  name: "pc_velvet_stage_baritone",
+  description: "PC (robo) - warm ~160 Hz velvet stage-mic chest baritone vessel (0 B audio)",
+  lambda: 0.90,
+  dAlpha: 0.18,
+  cavityCos: [0.24, 0.52, 0.28, -0.44],
+  cavitySin: [0.32, -0.06, 0.22, 0.06],
+  sigmaScale: [0.44, 0.56, 0.85, 0.80, 0.64],
+  depthScale: 1.14,
+  pitchRangeScale: 1.27,
+  pitchMeanSt: -5.5,
+  slopeSt: -0.20,
+  bowSt: 0.24,
+  endingSt: -0.20,
+  endingFeatherDb: 2.45,
+  logSpeed: 0.10,
+  vowelTilt: -0.34,
+  releaseGainDb: 1.95,
+  endingBreathLogit: -0.05,
 });
 
 if (!VesselMod.auditVesselPrivacy(MAC_VESSEL.toJSON()).ok) throw new Error("Mac vessel audit failed");
@@ -3694,9 +3706,6 @@ const BASE_REL = {
   PC: VesselMod.VesselOp.relative(ANCHOR_VESSEL, PC_VESSEL),
 };
 const TARGET_VESSEL = { Mac: MAC_VESSEL, PC: PC_VESSEL };
-const BASE_PITCH_ST = VOICE_LAWS.meta && Number.isFinite(VOICE_LAWS.meta.medianPitchSt)
-  ? VOICE_LAWS.meta.medianPitchSt
-  : ANCHOR_VESSEL.pitchMeanSt;
 
 function buildNoriPivotFlow(cutStrength = 0.55) {
   const w = clamp(cutStrength, 0.2, 1.6);
@@ -3721,6 +3730,57 @@ function buildNoriPivotFlow(cutStrength = 0.55) {
     name: "manzai_nori_pivot_flow",
     description: "Intra-turn warm-ride to sharp-tsukkomi throat flow",
   });
+}
+
+function buildStageProjectionFlow(code, usePivot) {
+  const mCut = code.M_CUT || 0;
+  const mTerrace = code.M_TERRACE || 0;
+  if (usePivot && mCut > 0) return buildNoriPivotFlow(0.55);
+  if (mCut > 0 && !usePivot) {
+    return new FlowMod.VesselFlowOp({
+      base: VesselMod.VesselOp.neutral(),
+      modes: [
+        {
+          envelope: "attack",
+          weight: 0.48,
+          tangent: new FlowMod.VesselTangent({
+            uAlpha: -0.14,
+            uLambda: 0.02,
+            uPitchRange: 0.16,
+            uLevelShift: 0.75,
+            uCavityCos: [-0.10, 0.18, 0.10, -0.04],
+            uSigma: [-0.08, -0.05, -0.02, 0.0, 0.0],
+            name: "tsukkomi_harisen_attack",
+          }),
+        },
+      ],
+      name: "manzai_tsukkomi_attack_flow",
+      description: "Brassy stage-mic attack flow for tsukkomi and kuigimi retorts",
+    });
+  }
+  if (mTerrace > 0) {
+    return new FlowMod.VesselFlowOp({
+      base: VesselMod.VesselOp.neutral(),
+      modes: [
+        {
+          envelope: "swell",
+          weight: 0.44,
+          tangent: new FlowMod.VesselTangent({
+            uAlpha: -0.10,
+            uLambda: 0.02,
+            uPitchRange: 0.14,
+            uLevelShift: 0.65,
+            uCavityCos: [-0.08, 0.14, 0.08, -0.03],
+            uSigma: [-0.06, -0.04, -0.02, 0.0, 0.0],
+            name: "tatamikake_stage_swell",
+          }),
+        },
+      ],
+      name: "manzai_tatamikake_swell_flow",
+      description: "Escalating stage-mic swell flow for tatamikake runs",
+    });
+  }
+  return null;
 }
 
 function groupClauseIndices(events) {
@@ -3791,7 +3851,154 @@ function computeManzaiTempoFactor(code, params) {
   return tempoFactor;
 }
 
-function applyManzaiNoemeOperators(events, frames, code, params, pivotClauseIdx) {
+function lerpFrame(a, b, t) {
+  if (!a && !b) return null;
+  if (!a) return { hz: b.hz, row: b.row.slice() };
+  if (!b || t <= 0) return { hz: a.hz, row: a.row.slice() };
+  if (t >= 1) return { hz: b.hz, row: b.row.slice() };
+  const row = new Float64Array(a.row.length);
+  for (let k = 0; k < row.length; k++) row[k] = a.row[k] + (b.row[k] - a.row[k]) * t;
+  const hz = Math.exp(Math.log(Math.max(40, a.hz)) * (1 - t) + Math.log(Math.max(40, b.hz)) * t);
+  return { hz, row };
+}
+
+function extractSourceMoras(events, expectedMoraCount) {
+  const moras = [];
+  let onsetEv = null;
+  let lastGroup = -999;
+  for (let i = 0; i < events.length; i++) {
+    const ev = events[i];
+    if (ev.group < 0) {
+      onsetEv = null;
+      lastGroup = -999;
+      continue;
+    }
+    if (ev.group !== lastGroup) {
+      onsetEv = null;
+      lastGroup = ev.group;
+    }
+    if (!CORE_SPELL_SET.has(ev.spelling)) {
+      if (!onsetEv) onsetEv = ev;
+      continue;
+    }
+    const lo0 = onsetEv ? onsetEv.lo : ev.lo;
+    const cSym = onsetEv ? onsetEv.symbol : null;
+    const cSpell = onsetEv ? onsetEv.spelling : null;
+    onsetEv = null;
+    const slots = (ev.long || 0) + 1;
+    const cuts = [];
+    for (let r = 0; r <= slots; r++) {
+      cuts.push(ev.lo + Math.floor(((ev.hi - ev.lo) * r) / slots));
+    }
+    for (let r = 0; r < slots; r++) {
+      moras.push({
+        s: r === 0 ? lo0 : cuts[r],
+        c: cuts[r],
+        e: cuts[r + 1],
+        cSym: r === 0 ? cSym : null,
+        cSpell: r === 0 ? cSpell : null,
+        vSym: ev.symbol,
+        vSpell: ev.spelling,
+        group: ev.group,
+      });
+    }
+  }
+  if (expectedMoraCount > 0 && moras.length !== expectedMoraCount) return null;
+  return moras;
+}
+
+function warpFramesToTargetClock(frames, srcMoras, targetMoras, totalFrames) {
+  if (!Array.isArray(srcMoras) || !Array.isArray(targetMoras) || srcMoras.length !== targetMoras.length) {
+    return null;
+  }
+  if (!Number.isInteger(totalFrames) || totalFrames <= 0 || totalFrames > 3000) return null;
+  const outFrames = new Array(totalFrames).fill(null);
+  const outEvents = [];
+  const tuples = [];
+  let prevEnd = 0;
+  let clauseGroup = 0;
+  for (let i = 0; i < srcMoras.length; i++) {
+    const tm = targetMoras[i];
+    if (!Array.isArray(tm) || tm.length < 4) return null;
+    const ts = tm[0] | 0;
+    const tc = tm[1] | 0;
+    const te = tm[2] | 0;
+    const isQ = Boolean(tm[3]);
+    const sm = srcMoras[i];
+    if (ts < prevEnd || tc < ts || tc >= te || te > totalFrames) return null;
+    if (ts > prevEnd) {
+      outEvents.push({ symbol: "_", spelling: undefined, group: -1, lo: prevEnd, hi: ts, long: 0 });
+      if (i > 0) clauseGroup++;
+    } else if (i > 0 && sm.group !== srcMoras[i - 1].group) {
+      clauseGroup++;
+    }
+    if (isQ) {
+      // Keep outFrames[ts..te-1] as null (pure silent sokuon closure).
+      outEvents.push({ symbol: "cl", spelling: "cl", group: clauseGroup, lo: ts, hi: te, long: 0 });
+    } else {
+      const tNc = tc - ts;
+      const gNc = sm.c - sm.s;
+      if (tNc > 0) {
+        if (gNc > 0) {
+          if (tNc === 1) {
+            let best = sm.c - 1;
+            let bestDb = -Infinity;
+            for (let f = sm.s; f < sm.c; f++) {
+              const db = frames[f] ? frames[f].row[140] : -Infinity;
+              if (db >= bestDb) {
+                bestDb = db;
+                best = f;
+              }
+            }
+            outFrames[ts] = lerpFrame(frames[best], null, 0);
+          } else {
+            for (let k = 0; k < tNc; k++) {
+              const pos = sm.s + (k * (gNc - 1)) / (tNc - 1);
+              const idx = Math.floor(pos);
+              outFrames[ts + k] = lerpFrame(frames[idx], frames[Math.min(sm.c - 1, idx + 1)], pos - idx);
+            }
+          }
+        } else {
+          for (let k = 0; k < tNc; k++) {
+            outFrames[ts + k] = lerpFrame(frames[sm.c], null, 0);
+          }
+        }
+        outEvents.push({
+          symbol: sm.cSym || "k",
+          spelling: sm.cSpell || "k",
+          group: clauseGroup,
+          lo: ts,
+          hi: tc,
+          long: 0,
+        });
+      }
+      const tNv = te - tc;
+      const srcLo = tNc === 0 && gNc > 0 ? sm.s : sm.c;
+      const gNv = Math.max(1, sm.e - srcLo);
+      for (let k = 0; k < tNv; k++) {
+        const pos = tNv === 1 ? srcLo + (gNv - 1) * 0.5 : srcLo + (k * (gNv - 1)) / (tNv - 1);
+        const idx = Math.floor(pos);
+        outFrames[tc + k] = lerpFrame(frames[idx], frames[Math.min(sm.e - 1, idx + 1)], pos - idx);
+      }
+      outEvents.push({
+        symbol: sm.vSym,
+        spelling: sm.vSpell,
+        group: clauseGroup,
+        lo: tc,
+        hi: te,
+        long: 0,
+      });
+    }
+    tuples.push([ts, tc, te]);
+    prevEnd = te;
+  }
+  if (totalFrames > prevEnd) {
+    outEvents.push({ symbol: "_", spelling: undefined, group: -1, lo: prevEnd, hi: totalFrames, long: 0 });
+  }
+  return { events: outEvents, frames: outFrames, tuples };
+}
+
+function applyManzaiNoemeOperators(events, frames, code, params, pivotClauseIdx, lockTiming = false) {
   const mCut = code.M_CUT || 0;
   const mRide = code.M_RIDE || 0;
   const mPivot = code.M_PIVOT || 0;
@@ -3862,10 +4069,12 @@ function applyManzaiNoemeOperators(events, frames, code, params, pivotClauseIdx)
       const nextClause = ei + 1 < events.length ? eventClausePos[ei + 1] : -1;
       const isPivotGap = usePivot && numClauses >= 2 && isInternal && nextClause === resolvedPivotClause;
       let newLen = origLen;
-      if (isPivotGap) newLen = Math.max(origLen, catchFrames);
-      else if (isInternal) {
-        if (mTerrace > 0) newLen = Math.max(3, Math.round(origLen * 0.32));
-        else if (mTerrace < 0 || mCut < 0) newLen = Math.round(origLen * 1.25);
+      if (!lockTiming) {
+        if (isPivotGap) newLen = Math.max(origLen, catchFrames);
+        else if (isInternal) {
+          if (mTerrace > 0) newLen = Math.max(3, Math.round(origLen * 0.32));
+          else if (mTerrace < 0 || mCut < 0) newLen = Math.round(origLen * 1.25);
+        }
       }
       const newLo = outFrames.length;
       if (isPivotGap) pivotInserted = true;
@@ -3883,13 +4092,13 @@ function applyManzaiNoemeOperators(events, frames, code, params, pivotClauseIdx)
       ? numClauses >= 2 ? (cIdx >= resolvedPivotClause ? 2 : 1) : (uMora >= 0.5 ? 2 : 1)
       : 0;
     const prevIsVowel = ei > 0 && events[ei - 1].group >= 0 && VOWEL_SET.has(events[ei - 1].symbol);
-    if (usePivot && numClauses === 1 && !pivotInserted && phase === 2 && !isVowel && prevIsVowel) {
+    if (!lockTiming && usePivot && numClauses === 1 && !pivotInserted && phase === 2 && !isVowel && prevIsVowel) {
       pivotInserted = true;
       for (let k = 0; k < catchFrames; k++) outFrames.push(null);
     }
 
     const newLo = outFrames.length;
-    const stretchTail = mCut < 0 && isLastVowel && origLen > 0;
+    const stretchTail = !lockTiming && mCut < 0 && isLastVowel && origLen > 0;
     const midIdx = ev.lo + (origLen >> 1);
     for (let fIdx = ev.lo; fIdx < ev.hi; fIdx++) {
       const copies = stretchTail && fIdx === midIdx ? 4 : 1;
@@ -3982,7 +4191,7 @@ function applyManzaiNoemeOperators(events, frames, code, params, pivotClauseIdx)
       outFrames[t].row[140] = 0.25 * origDb[t - 1] + 0.5 * origDb[t] + 0.25 * origDb[t + 1];
     }
   }
-  const flow = usePivot && mCut > 0 ? buildNoriPivotFlow(0.55) : null;
+  const flow = buildStageProjectionFlow(code, usePivot);
   return { events: outEvents, frames: outFrames, flow };
 }
 
@@ -4000,63 +4209,82 @@ function frameToVocalState(fr) {
   ).apply(OpAlgMod.VACUUM);
 }
 
-function applyDuoVesselToFrames(frames, relVessel, flow, basePitchSt, hzShiftSt, breathScale) {
+function applyDuoVesselToFrames(frames, seat, relVessel, flow, hzShiftSt, breathScale, isQuestion = false, moraCount = 0) {
   const out = frames.slice();
   if (flow && !flow.isNeutral() && !FlowMod.auditVesselFlowPrivacy(flow.toJSON()).ok) {
     throw new Error("Flow privacy audit failed");
   }
   const bScale = clamp(breathScale, 0.5, 2.0);
+  const isPc = seat === "PC";
+  const chestGain = isPc ? 1.8 : 0.9;
+  const presGain = isPc ? 2.4 : 2.1;
+  const presCenter = isPc ? 2050.0 : 2250.0;
+  let lastPhraseStart = -1;
+  for (let p = 0; p < out.length; ) {
+    if (!out[p]) { p++; continue; }
+    lastPhraseStart = p;
+    while (p < out.length && out[p]) p++;
+  }
   let i = 0;
   while (i < out.length) {
     if (!out[i]) { i++; continue; }
     let j = i;
     while (j < out.length && out[j]) j++;
     const pLen = j - i;
+    const isFinalQ = isQuestion && i === lastPhraseStart;
     for (let t = i; t < j; t++) {
       const fr = out[t];
       const tau = (t - i + 0.5) / pLen;
       const tail = VesselMod.endingTailBasis(tau);
+      const qLiftSt = isFinalQ ? (moraCount <= 3 ? 4.2 : 3.1) * tail : 0.0;
+      const qHoldDb = isFinalQ ? 0.55 * tail : 0.0;
       const lowAp = 0.5 * (fr.row[129] ** 2 + fr.row[130] ** 2);
       const role = lowAp < 0.35 ? "nucleus" : "obstruent";
-      const curSt = 12.0 * Math.log2(Math.max(40.0, fr.hz) / OpAlgMod.REF_F0_HZ);
       const inst = flow && !flow.isNeutral() ? relVessel.then(flow.at(tau)) : relVessel;
       const terms = [];
       for (let idx = 0; idx < 4; idx++) {
-        terms.push({ scale: 1.0, weight: clamp(inst.cavityCos[idx] * 0.45, -1.2, 1.2), spec: { kind: "logfourier", order: idx + 1, trig: "cos" } });
-        terms.push({ scale: 1.0, weight: clamp(inst.cavitySin[idx] * 0.45, -1.2, 1.2), spec: { kind: "logfourier", order: idx + 1, trig: "sin" } });
+        terms.push({ scale: 1.0, weight: clamp(inst.cavityCos[idx], -2.4, 2.4), spec: { kind: "logfourier", order: idx + 1, trig: "cos" } });
+        terms.push({ scale: 1.0, weight: clamp(inst.cavitySin[idx], -2.4, 2.4), spec: { kind: "logfourier", order: idx + 1, trig: "sin" } });
       }
-      const targetSt =
-        basePitchSt +
-        clamp(inst.pitchRangeScale, 0.6, 1.55) * (curSt - basePitchSt) +
-        inst.pitchMeanSt +
-        hzShiftSt +
-        inst.slopeSt * VesselMod.contourP1(tau) +
-        inst.bowSt * VesselMod.contourP2(tau) +
-        inst.endingSt * tail;
+      const airMul = Math.exp(clamp(inst.endingBreathLogit, -0.6, 0.85) * tail);
+      const effEndingSt = isFinalQ && inst.endingSt < 0 ? 0.0 : inst.endingSt;
       const op = new OpAlgMod.FrameOp({
         lambda: clamp(inst.lambda, 0.72, 1.38),
         kEnv: 1.0,
-        alpha: clamp(inst.dAlpha * 0.65, -0.85, 0.85),
-        c0: 0.0,
+        alpha: clamp(inst.dAlpha, -1.1, 1.1),
+        c0: clamp(inst.c0, -8.0, 8.0),
         terms,
-        kSigma: inst.sigmaScale.map(
-          (s) => clamp(Math.pow(s, 0.55), 0.45, 1.9) * bScale * Math.exp(clamp(inst.endingBreathLogit, -0.6, 0.85) * tail),
-        ),
+        kSigma: inst.sigmaScale.map((s) => clamp(s, 0.40, 1.35) * bScale * airMul),
         dSigma: [0, 0, 0, 0, 0],
         kBody: [inst.lambda, inst.lambda, inst.lambda, 1, 1, 1],
         dBody: [0, 0, 0, 0, 0, 0],
-        kSt: 0,
-        dSt: targetSt,
+        kSt: clamp(inst.pitchRangeScale, 0.65, 1.50),
+        dSt:
+          inst.pitchMeanSt +
+          hzShiftSt +
+          inst.slopeSt * VesselMod.contourP1(tau) +
+          inst.bowSt * VesselMod.contourP2(tau) +
+          effEndingSt * tail +
+          qLiftSt,
         kLevel: 1.0,
         dLevel:
           inst.levelShiftDb +
-          clamp(inst.endingFeatherDb * 0.35, -3.5, 1.5) * tail +
-          (role === "obstruent" ? clamp(inst.releaseGainDb * 0.35, -2.5, 2.0) : 0.0),
-        kDepth: clamp(inst.depthScale, 0.5, 1.5),
+          clamp(inst.endingFeatherDb * 0.45, -3.5, 1.5) * tail +
+          qHoldDb +
+          (role === "obstruent" ? clamp(inst.releaseGainDb * 0.55, -2.5, 3.2) : 0.0),
+        kDepth: clamp(inst.depthScale, 0.6, 1.45),
         dDepth: 0.0,
       });
       const applied = OpAlgMod.toGenesisFrame(op.apply(frameToVocalState(fr)));
       applied.hz = clamp(applied.hz, 75.0, 750.0);
+      if (role === "nucleus") {
+        for (let k = 1; k < OpAlgMod.N_ENV; k++) {
+          const f = k * OpAlgMod.BIN_HZ;
+          applied.row[k] += chestGain * Math.exp(-0.5 * (Math.log2(f / 340.0) / 0.50) ** 2);
+          applied.row[k] += presGain * Math.exp(-0.5 * (Math.log2(f / presCenter) / 0.58) ** 2);
+          applied.row[k] -= 2.4 * Math.exp(-0.5 * (Math.log2(f / 5000.0) / 0.62) ** 2);
+        }
+      }
       out[t] = applied;
     }
     i = j;
@@ -4132,41 +4360,78 @@ function synthesize(req) {
 
   const targetVessel = TARGET_VESSEL[seat];
   const relVessel = BASE_REL[seat];
-  const tempoFactor = computeManzaiTempoFactor(code, EMPIRICAL_MANZAI_PARAMS);
-  const tfScale = clamp((1.48 - rate) / 0.38, 0, 1);
-  const effSpeed = clamp(rate * (1 + (tempoFactor - 1) * tfScale), 0.68, 1.55);
   const hzShiftSt = 12.0 * Math.log2(hzScale);
+  let applied;
+  let totalFrames;
+  let tuples;
+  const tc = req.targetClock;
+  if (tc && Array.isArray(tc.moras) && tc.moras.length > 0 && Number.isInteger(tc.totalFrames)) {
+    const genSpeed = clamp(rate * (seat === "Mac" ? 1.28 : 1.15), 0.72, 1.65);
+    const gen = AkinaMod.generate(req.text, VOICE_LAWS, {
+      options: "UAP",
+      speed: genSpeed,
+      direction: "auto",
+      variants: false, // Keihan (Osaka/Kansai) high-vowel voicing preservation
+      link: Boolean(VOICE_LAWS.P && VOICE_LAWS.P.link),
+      station: true,
+    });
+    const floored = ensureMimiSafeNucleusFloor(gen.events, gen.frames, 0);
+    const srcMoras = extractSourceMoras(floored.events, tc.moras.length);
+    if (!srcMoras) return null;
+    const warped = warpFramesToTargetClock(floored.frames, srcMoras, tc.moras, tc.totalFrames);
+    if (!warped) return null;
+    applied = applyManzaiNoemeOperators(
+      warped.events,
+      warped.frames,
+      code,
+      EMPIRICAL_MANZAI_PARAMS,
+      pivotClauseIdx,
+      true,
+    );
+    totalFrames = applied.frames.length;
+    if (totalFrames !== tc.totalFrames || totalFrames <= 0 || totalFrames > 3000) return null;
+    tuples = warped.tuples;
+    if (Number(req.moraCount) > 0 && tuples.length !== Number(req.moraCount)) return null;
+  } else {
+    const tempoFactor = computeManzaiTempoFactor(code, EMPIRICAL_MANZAI_PARAMS);
+    const tfScale = clamp((1.48 - rate) / 0.38, 0, 1);
+    const effSpeed = clamp(rate * (1 + (tempoFactor - 1) * tfScale), 0.68, 1.55);
 
-  const gen = AkinaMod.generate(req.text, VOICE_LAWS, {
-    options: "UAP",
-    speed: effSpeed,
-    direction: "auto",
-    variants: false, // Keihan (Osaka/Kansai) high-vowel voicing preservation
-    link: Boolean(VOICE_LAWS.P && VOICE_LAWS.P.link),
-    station: true,
-  });
+    const gen = AkinaMod.generate(req.text, VOICE_LAWS, {
+      options: "UAP",
+      speed: effSpeed,
+      direction: "auto",
+      variants: false, // Keihan (Osaka/Kansai) high-vowel voicing preservation
+      link: Boolean(VOICE_LAWS.P && VOICE_LAWS.P.link),
+      station: true,
+    });
 
-  const floored = ensureMimiSafeNucleusFloor(gen.events, gen.frames, 8);
-  const applied = applyManzaiNoemeOperators(
-    floored.events,
-    floored.frames,
-    code,
-    EMPIRICAL_MANZAI_PARAMS,
-    pivotClauseIdx,
-  );
-  const totalFrames = applied.frames.length;
-  if (totalFrames <= 0 || totalFrames > 3000) return null;
+    const floored = ensureMimiSafeNucleusFloor(gen.events, gen.frames, 8);
+    applied = applyManzaiNoemeOperators(
+      floored.events,
+      floored.frames,
+      code,
+      EMPIRICAL_MANZAI_PARAMS,
+      pivotClauseIdx,
+      false,
+    );
+    totalFrames = applied.frames.length;
+    if (totalFrames <= 0 || totalFrames > 3000) return null;
 
-  const tuples = buildMoraTuples(applied.events, totalFrames, Number(req.moraCount) || 0);
-  if (!tuples || !tuples.length) return null;
+    tuples = buildMoraTuples(applied.events, totalFrames, Number(req.moraCount) || 0);
+    if (!tuples || !tuples.length) return null;
+  }
 
+  const isQuestion = req.text.endsWith("?");
   const shapedFrames = applyDuoVesselToFrames(
     applied.frames,
+    seat,
     relVessel,
     applied.flow,
-    BASE_PITCH_ST,
     hzShiftSt,
     breathScale,
+    isQuestion,
+    tuples.length,
   );
 
   // Fixed seed 108 ensures bit-identical PCM between unmasked and masked (Soft Pi) renders.
