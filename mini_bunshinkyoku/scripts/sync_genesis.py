@@ -245,7 +245,9 @@ def verify_genesis(folder):
     if (folder/"release.json").exists():
         data = (folder/"release.json").read_bytes()
         files, tests = manifest(data)
-        run("node", "--test", *["source/" + t for t in tests], cwd=folder, timeout=60)
+        # Keep the station reader deadline even under macOS background scheduling.
+        # Do not start competing test workers while checking this release.
+        run("node", "--test", "--test-concurrency=1", *["source/" + t for t in tests], cwd=folder, timeout=60)
         probe = json.loads(data).get("clock_probe")
         if probe is not None:
             wanted = os.environ.get("KOKORO_FORMAT", "fs01")
