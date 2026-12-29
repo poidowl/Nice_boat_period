@@ -4452,6 +4452,9 @@ function synthesize(req) {
       }
     }
   }
+  if (req.localProfile === true) {
+    shapeDuoOnsets(applied, shapedFrames, seat, VOICE_LAWS, clamp);
+  }
   // Fixed seed 108 ensures bit-identical PCM between unmasked and masked (Soft Pi) renders.
   const fs01Bytes = Fs01Mod.compileFramesToFs01_132(shapedFrames, targetVessel, {
     preShaped: true,
