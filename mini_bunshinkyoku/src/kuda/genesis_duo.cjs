@@ -4434,6 +4434,24 @@ function synthesize(req) {
     tuples.length,
   );
 
+  // Retain the source's noise spectrum on unvoiced consonants.
+  // Emphasize the release, not the preceding closure or the vowel.
+  for (const e of applied.events) {
+    const stop = /^(k|ky|t|p|py)$/.test(e.symbol);
+    const voicedStop = /^(r|ry|b|d|g|gy)$/.test(e.symbol);
+    for (let t = e.lo; t < e.hi; t++) {
+      const row = shapedFrames[t]?.row;
+      if (!row || row[140] <= -80) continue;
+      if (voicedStop && t < e.hi - 1) row[140] -= 12;
+      if (row[129] <= 0.65) continue;
+      for (let k = 0; k < 129; k++) row[k] = applied.frames[t].row[k];
+      if (stop) {
+        if (t === e.hi - 1) row[140] = Math.max(row[140], -22);
+      } else {
+        row[140] += clamp(-27 - row[140], 0, 25);
+      }
+    }
+  }
   // Fixed seed 108 ensures bit-identical PCM between unmasked and masked (Soft Pi) renders.
   const fs01Bytes = Fs01Mod.compileFramesToFs01_132(shapedFrames, targetVessel, {
     preShaped: true,
