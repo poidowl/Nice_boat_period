@@ -2037,6 +2037,12 @@ pub enum Chord {
     Unsaid,
     /// 飲み込む: lips press to one side, lids lower and the head dips once (a line kept inside).
     Swallow,
+    /// 問う（Kokoro トウ）: 眉が上がり目が開き、首を少し傾げて相手に投げる。
+    Ask,
+    /// つなぐ（Kokoro ツナグ）: 眉を少し残して、まだ続くと顔で示す。
+    Carry,
+    /// 置く（Kokoro オク）: 小さくうなずき、まぶたが少し下りて言い切る。
+    Settle,
 }
 
 /// 九官鳥の答え合わせを、Kokoro の MIND（TTS-LABO Genesis `concepts/akina/neon/mind.mjs`
@@ -2122,6 +2128,127 @@ pub fn reaction_chords(a: Appraisal, t: f32, voice: Voicing) -> [(Chord, f32); 5
     [(Chord::Surprise, jolt), main, side, (Chord::Unsaid, unsaid), (Chord::Swallow, swallow)]
 }
 
+/// 台詞の節末の芝居一つ: 声の時間軸での節末（ms）と、そこで顔が取る和音（問う・つなぐ・置く）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LineBeat {
+    pub at_ms: u32,
+    pub chord: Chord,
+}
+
+fn ends_any(s: &str, tails: &[&str]) -> bool {
+    tails.iter().any(|t| s.ends_with(t))
+}
+
+/// 節末の読み分けを Kokoro（TTS-LABO Genesis `concepts/genesis/kokoro/yamato-akina.mjs`
+/// `readContrast` / `resolveContrast`）と同じ規則で行う。`kana` はカタカナの句、`boundary` は
+/// 句の後ろの区切り（文末は空）。許された語幹だけが動き、それ以外（すいか。やんか。できたか？）は
+/// 見送り（`None`）。声側はアクセント句で読むが、顔は句読点で切った句の末尾で読む。
+pub fn kokoro_beat(kana: &str, boundary: &str) -> Option<Chord> {
+    const SETTLED: &[&str] = &["デキタ", "デキマシタ", "キマリマシタ", "カンセイデス", "カンセーデス"];
+    const PROMPT: &[&str] = &[
+        "ドウデス", "ドーデス", "ドウデシタ", "ドーデシタ", "ドウナル", "ドーナル", "イケル", "デキル",
+        "デショウ", "デショー", "ドウナルンヤロ", "ドーナルンヤロ", "ドウナルンヤロウ", "ドーナルンヤロウ",
+        "ドウナルンヤロー", "ドーナルンヤロー",
+    ];
+    const TOPIC: &[&str] = &["ナニガデキタラカンセイ", "ナニガデキタラカンセー", "ナンガデキタラカンセイ", "ナンガデキタラカンセー"];
+    let object = kana.ends_with("カヲ") || kana.ends_with("カオ");
+    let ka = object || kana.ends_with('カ');
+    let cut = if object { "カヲ".len() } else if ka { "カ".len() } else { 0 };
+    let stem = &kana[..kana.len() - cut];
+    let b = boundary.trim();
+    let terminal = b.is_empty() || b == "。" || b == ".";
+    let allowed = if object {
+        matches!(b, "、" | "," | "，") && (ends_any(stem, TOPIC) || ends_any(stem, &["ドウナル", "ドーナル"]))
+    } else {
+        terminal && (ends_any(stem, SETTLED) || (ka && ends_any(stem, PROMPT)))
+    };
+    match (allowed, ka, object) {
+        (true, true, false) => Some(Chord::Ask),
+        (true, true, true) => Some(Chord::Carry),
+        (true, false, false) => Some(Chord::Settle),
+        _ => None,
+    }
+}
+
+/// 読み上げる仮名（句読点つき）から、節末の芝居とその時刻を決める。時刻はその句の最後の
+/// 口の形が閉じるところ（次の句の最初のモーラより前）。句のモーラ数は字幕の割り付けと同じ数え方。
+pub fn plan_line_beats(spoken_kana: &str, mora_starts_ms: &[u32], mouth: &[MouthSpan], total_ms: u32) -> Vec<LineBeat> {
+    let is_break = |c: char| matches!(c, '、' | '。' | '！' | '？' | '!' | '?' | '\n' | ',' | '，' | '.');
+    let end_at = |cum: usize| -> u32 {
+        let next = mora_starts_ms.get(cum).copied();
+        mouth
+            .iter()
+            .filter(|s| s.shape != "-" && next.is_none_or(|n| s.start_ms < n))
+            .map(|s| s.end_ms)
+            .max()
+            .or(next)
+            .unwrap_or(total_ms)
+            .min(total_ms.max(1))
+    };
+    let mut out = Vec::new();
+    let (mut cum, mut clause) = (0usize, String::new());
+    let mut chars = spoken_kana.chars().peekable();
+    while let Some(c) = chars.next() {
+        let last = chars.peek().is_none();
+        if !is_break(c) {
+            clause.push(c);
+            if !last {
+                continue;
+            }
+        }
+        let boundary = if is_break(c) { c.to_string() } else { String::new() };
+        let kana: String = clause
+            .chars()
+            .map(|h| if ('ぁ'..='ゖ').contains(&h) { char::from_u32(h as u32 + 0x60).unwrap_or(h) } else { h })
+            .filter(|k| ('ァ'..='ヶ').contains(k) || *k == 'ー')
+            .collect();
+        if !kana.is_empty() {
+            cum += crate::kuda::parse_moras(&clause).iter().filter(|m| m.as_str() != "、").count();
+            if let Some(chord) = kokoro_beat(&kana, &boundary) {
+                out.push(LineBeat { at_ms: end_at(cum), chord });
+            }
+        }
+        clause.clear();
+    }
+    out
+}
+
+/// 今の節末の芝居（`t_ms` は台詞の時間軸）。節末の少し前から顔が向かい、言い終えて半拍保ち、ほどける。
+pub fn beat_chord(beats: &[LineBeat], t_ms: u32) -> (Chord, f32) {
+    let smooth = |x: f32| {
+        let x = x.clamp(0.0, 1.0);
+        x * x * (3.0 - 2.0 * x)
+    };
+    let mut best = (Chord::None, 0.0f32);
+    for b in beats {
+        let d = (t_ms as f32 - b.at_ms as f32) / 1000.0;
+        let s = if d < -0.22 {
+            0.0
+        } else if d < 0.0 {
+            smooth((d + 0.22) / 0.22)
+        } else if d < 0.45 {
+            1.0
+        } else {
+            1.0 - smooth((d - 0.45) / 0.35)
+        };
+        if s > best.1 {
+            best = (b.chord, s);
+        }
+    }
+    best
+}
+
+/// 台詞の気分が顔に乗せる和音。明るい台詞は頬と目まで笑い、困った台詞は困り笑い、
+/// データ読みは少し考える目。落ち着いた台詞と眠い台詞は気分の表情に任せる。
+pub fn mood_chord(mood: NukumiMood) -> (Chord, f32) {
+    match mood {
+        NukumiMood::Smile => (Chord::Joy, 0.45),
+        NukumiMood::Trouble => (Chord::WrySmile, 0.4),
+        NukumiMood::Focus => (Chord::Pondering, 0.2),
+        NukumiMood::Calm | NukumiMood::Sleepy => (Chord::None, 0.0),
+    }
+}
+
 /// Per-part targets of a chord (all 0..1 except `tilt` in radians and `nod` in px).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct ChordMix {
@@ -2152,6 +2279,9 @@ impl Chord {
             Chord::Pondering => ChordMix { think: 1.0, smirk: 0.25, tilt: 0.020, ..z },
             Chord::Unsaid => ChordMix { gape: 0.6, brow: 0.15, wide: 0.1, ..z },
             Chord::Swallow => ChordMix { smirk: 0.35, lid: 0.18, nod: 1.4, ..z },
+            Chord::Ask => ChordMix { brow: 0.7, wide: 0.3, tilt: 0.022, ..z },
+            Chord::Carry => ChordMix { brow: 0.3, wide: 0.12, tilt: 0.008, ..z },
+            Chord::Settle => ChordMix { nod: 1.5, lid: 0.16, smile: 0.12, ..z },
         }
     }
 }
@@ -5487,6 +5617,52 @@ mod tests {
         assert_eq!(rn.chord(), Chord::Unsaid);
         assert!(rn.chord_to.wide > 0.7 && rn.chord_to.smile > 0.5 && rn.chord_to.gape <= 1.0);
         assert!(rn.kira_t > -1.0, "a joyful blend twinkles too");
+    }
+
+    #[test]
+    fn line_acting_follows_kokoro_contrast_timing_and_mood() {
+        // Kokoro (yamato-akina.mjs readContrast): only licensed stems move; others stay untouched.
+        assert_eq!(kokoro_beat("デキタカ", "。"), Some(Chord::Ask));
+        assert_eq!(kokoro_beat("ドウナルカヲ", "、"), Some(Chord::Carry));
+        assert_eq!(kokoro_beat("デキタ", "。"), Some(Chord::Settle));
+        assert_eq!(kokoro_beat("ドウデスカ", ""), Some(Chord::Ask));
+        assert_eq!(kokoro_beat("ナニガデキタラカンセイカヲ", "、"), Some(Chord::Carry));
+        assert_eq!(kokoro_beat("スイカ", "。"), None);
+        assert_eq!(kokoro_beat("ヤンカ", "。"), None);
+        assert_eq!(kokoro_beat("デキタカ", "？"), None);
+        assert_eq!(kokoro_beat("カオ", "、"), None);
+
+        // Two-clause line: clause 1 ends before clause 2 starts, clause 2 ends at the last mouth span.
+        let starts = vec![0, 100, 200, 300, 400, 500, 900, 1000, 1100];
+        let mouth = vec![
+            MouthSpan { start_ms: 0, end_ms: 580, shape: "o", depth: 1.0 },
+            MouthSpan { start_ms: 580, end_ms: 900, shape: "-", depth: 0.0 },
+            MouthSpan { start_ms: 900, end_ms: 1220, shape: "a", depth: 1.0 },
+        ];
+        let beats = plan_line_beats("どうなるかを、できた。", &starts, &mouth, 1400);
+        assert_eq!(
+            beats,
+            vec![
+                LineBeat { at_ms: 580, chord: Chord::Carry },
+                LineBeat { at_ms: 1220, chord: Chord::Settle },
+            ]
+        );
+
+        // Beat envelope ramps in just before the boundary, holds for half a beat, then eases off.
+        assert_eq!(beat_chord(&beats, 100).1, 0.0);
+        let pre = beat_chord(&beats, 500);
+        assert!(pre.0 == Chord::Carry && pre.1 > 0.2 && pre.1 < 1.0, "{pre:?}");
+        assert_eq!(beat_chord(&beats, 600), (Chord::Carry, 1.0));
+        assert_eq!(beat_chord(&beats, 1300), (Chord::Settle, 1.0));
+        assert!(beat_chord(&beats, 1900).1 < 0.5);
+        assert_eq!(beat_chord(&beats, 2200).1, 0.0);
+
+        // Mood chords lift bright/trouble/focus lines and leave calm/sleepy lines alone.
+        assert_eq!(mood_chord(NukumiMood::Smile).0, Chord::Joy);
+        assert_eq!(mood_chord(NukumiMood::Trouble).0, Chord::WrySmile);
+        assert_eq!(mood_chord(NukumiMood::Focus).0, Chord::Pondering);
+        assert_eq!(mood_chord(NukumiMood::Calm), (Chord::None, 0.0));
+        assert_eq!(mood_chord(NukumiMood::Sleepy), (Chord::None, 0.0));
     }
 
     /// `RUST_NUKUMI_DUMP=/dir cargo test --release dump_nukumi_chord_sheet -- --ignored`
