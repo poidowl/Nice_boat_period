@@ -1995,6 +1995,8 @@ pub struct NukumiFace {
     pub downcast: f32,
     /// 考える目 (0..1): her left brow (screen right) arches up, the other settles, lower lids lift.
     pub think: f32,
+    /// 固視微動: tiny fixational saccade added on top of `gaze` (px, |v| ≲ 0.3) while she holds a look.
+    pub micro: [f32; 2],
 }
 
 /// 目の演技: artistic eye-acting targets (0..1 each, held until changed). Deciding *when* is the
@@ -2023,6 +2025,8 @@ impl NukumiFace {
             && self.wide < 0.01
             && self.downcast < 0.01
             && self.think < 0.01
+            && self.micro[0].abs() < 0.02
+            && self.micro[1].abs() < 0.02
             && !(0.001..0.999).contains(&self.kira)
     }
 }
@@ -2183,6 +2187,12 @@ pub struct RustNukumi {
     eye_cur: EyeActing,
     flash_t: f32,
     flash_amp: f32,
+    /// R2 生っぽさ: the head's late answer to vertical gaze, and the next fixational micro-saccade.
+    gaze_nod_lag: f32,
+    next_micro: f32,
+    /// R3 まばたきと話: last blink start (s) and a blink booked into the current speech pause.
+    last_blink_t: f32,
+    pause_blink_at: f32,
     /// 後れ毛: one loose strand over her right cheek (screen left). Lifecycle state, progress of
     /// the current fall/tuck, the time the next change may start, how far it hangs (0 = tucked),
     /// its spring swing (px at the tip) and the head toss that puts it back.
@@ -2320,6 +2330,17 @@ fn reshape_sclera(polys: &[Vec<[f32; 2]>], lower: f32, wide: f32) -> Vec<Vec<[f3
         .collect()
 }
 
+/// Stateless 0..1 hash (murmur3 finaliser). R2/R3 draw from this instead of `RustNukumi::rand`
+/// so the existing glance / smile / strand sequence stays exactly as before.
+fn hash01(mut h: u32) -> f32 {
+    h ^= h >> 16;
+    h = h.wrapping_mul(0x85EB_CA6B);
+    h ^= h >> 13;
+    h = h.wrapping_mul(0xC2B2_AE35);
+    h ^= h >> 16;
+    (h >> 8) as f32 / (1u32 << 24) as f32
+}
+
 /// Applies gaze `(gx, gy)`, brow expressions (`trouble` 八の字 / `focus` furrow / `smile` arch),
 /// smiling lower-lid crescent, and optional catchlight `kira` star to an eye key shape.
 fn deform_eyes(shape: &Shape, face: &NukumiFace, is_closed: bool) -> Shape {
@@ -2330,8 +2351,8 @@ fn deform_eyes(shape: &Shape, face: &NukumiFace, is_closed: bool) -> Shape {
         (0.0, 0.0)
     } else {
         (
-            face.gaze[0].clamp(-3.4, 3.4),
-            face.gaze[1].clamp(-1.6, 2.4),
+            (face.gaze[0] + face.micro[0]).clamp(-3.4, 3.4),
+            (face.gaze[1] + face.micro[1]).clamp(-1.6, 2.4),
         )
     };
     let mut saves: Vec<usize> = Vec::new();
@@ -2823,6 +2844,10 @@ impl RustNukumi {
             eye_cur: EyeActing::default(),
             flash_t: -1.0,
             flash_amp: 0.0,
+            gaze_nod_lag: 0.0,
+            next_micro: 0.0,
+            last_blink_t: -10.0,
+            pause_blink_at: -1.0,
             strand_state: StrandState::Loose,
             strand_p: 0.0,
             strand_next: 18.0,
@@ -3243,6 +3268,10 @@ impl RustNukumi {
                     }
                     if gap >= 220 && self.pause_seen_ms != Some(p_start) {
                         self.pause_seen_ms = Some(p_start);
+                        // R3: blinks gather in the breath between phrases (not mid-word).
+                        if t - self.last_blink_t > 1.0 && hash01(p_start ^ (frame_idx as u32).wrapping_mul(0x9E37_79B9)) < 0.75 {
+                            self.pause_blink_at = t + 0.03;
+                        }
                         if lip.mood != NukumiMood::Focus && self.rand() < 0.5 {
                             self.gaze_to = if self.rand() < 0.55 {
                                 [-0.3, 1.45] // quick glance down at cue card
@@ -3366,9 +3395,41 @@ impl RustNukumi {
         self.face.gaze[0] += (gx_target - self.face.gaze[0]) * kg;
         self.face.gaze[1] += (gy_target - self.face.gaze[1]) * kg;
 
+        // R2 固視微動: while the eyes hold a look they hop by a few tenths of a pixel every
+        // 0.35..1.25 s (an instant hop, then stillness), so a held gaze reads alive, not frozen.
+        let fixating = (gx_target - self.face.gaze[0]).abs() < 0.2 && (gy_target - self.face.gaze[1]).abs() < 0.2;
+        if self.next_micro > t + 5.0 || self.next_micro + 5.0 < t {
+            self.next_micro = t + 0.5;
+        }
+        if fixating && t >= self.next_micro {
+            let seed = (frame_idx as u32).wrapping_mul(0x85EB_CA6B);
+            let (rx, ry) = (hash01(seed ^ 0x27D4_EB2F) * 2.0 - 1.0, hash01(seed ^ 0x1656_67B1) * 2.0 - 1.0);
+            self.face.micro = [-0.35 * self.face.micro[0] + 0.26 * rx, -0.35 * self.face.micro[1] + 0.16 * ry];
+            self.next_micro = t + 0.35 + 0.9 * hash01(seed ^ 0x9E37_79B9);
+        } else if !fixating {
+            self.face.micro[0] *= 0.6;
+            self.face.micro[1] *= 0.6;
+        }
+
+        // R3: a regular blink that comes due mid-word (or during a brow flash) waits for the next
+        // pause, up to 1.6 s; a blink booked into a phrase pause fires there. Quick double-blink
+        // follow-ups are never held.
+        let mid_word = lip.speaking && lip.t_ms.is_some_and(|ms| Self::pause_window_at(lip.spans, ms).is_none());
+        let flashing = self.flash_t >= 0.0;
+        if self.last_blink_t > t {
+            self.last_blink_t = t - 10.0;
+        }
+        if self.pause_blink_at > t + 5.0 || (self.pause_blink_at >= 0.0 && (flashing || self.blink_t >= 0.0)) {
+            self.pause_blink_at = -1.0;
+        }
         // Blink: one 0.14 s lid sweep every 2.5..5.5 s (slightly steadier in Focus), plus post-line double-blink.
-        if self.blink_t < 0.0 && t >= self.next_blink {
+        let hold_off = (mid_word || flashing) && t - self.last_blink_t > 0.5 && t < self.next_blink + 1.6;
+        let due = t >= self.next_blink && !hold_off;
+        let pause_due = self.pause_blink_at >= 0.0 && t >= self.pause_blink_at;
+        if self.blink_t < 0.0 && (due || pause_due) {
             self.blink_t = 0.0;
+            self.pause_blink_at = -1.0;
+            self.last_blink_t = t;
         }
         let mut blink = 0.0f32;
         if self.blink_t >= 0.0 {
@@ -3405,10 +3466,12 @@ impl RustNukumi {
         }
 
         // Slow blink: 0.16 s close (eased), 0.06 s rest, 0.18 s unhurried open.
-        if self.slow_blink_at >= 0.0 && t >= self.slow_blink_at && self.slow_blink_t < 0.0 {
+        let slow_held = (mid_word || flashing) && t < self.slow_blink_at + 1.6;
+        if self.slow_blink_at >= 0.0 && t >= self.slow_blink_at && self.slow_blink_t < 0.0 && !slow_held {
             self.slow_blink_at = -1.0;
             self.slow_blink_t = 0.0;
             self.next_blink = self.next_blink.max(t + 2.4);
+            self.last_blink_t = t;
         }
         let mut b3 = 0.0f32;
         if self.slow_blink_t >= 0.0 {
@@ -3454,7 +3517,10 @@ impl RustNukumi {
         // 見開き lifts every resting lid droop away; 伏し目 lowers the lids to just above half.
         let lid_to = (lid_to * (1.0 - ew)).max(0.42 * ed);
         self.lid_bias += (lid_to - self.lid_bias) * (1.0 - (-DT * 6.0).exp());
-        blink = blink.max(b2).max(b3).max(self.lid_bias).clamp(0.0, 1.0);
+        // R2: the upper lid rides with the iris, frame for frame — looking down it covers a little
+        // more of the eye (looking up it lifts; see `face.wide` below).
+        let lid_follow = self.face.gaze[1].max(0.0) * 0.10 * (1.0 - ew);
+        blink = blink.max(b2).max(b3).max(self.lid_bias).max(lid_follow).clamp(0.0, 1.0);
 
         // Evening liner & rouge (static make-up), moist catchlight that deepens while she holds a look.
         self.face.liner = 0.85;
@@ -3515,7 +3581,8 @@ impl RustNukumi {
         self.face.smile += (sm_to.max(self.after_smile * (1.0 - tr_to)) - self.face.smile) * ke;
         self.face.trouble += (tr_to - self.face.trouble) * ke;
         self.face.focus += (fo_to - self.face.focus) * ke;
-        self.face.wide = (ew + 0.35 * flash).min(1.0);
+        let up_lift = (-self.face.gaze[1] - 0.3).max(0.0) / 1.3 * 0.22;
+        self.face.wide = (ew + 0.35 * flash + up_lift).min(1.0);
         self.face.downcast = ed;
         self.face.think = ek;
 
@@ -3653,7 +3720,9 @@ impl RustNukumi {
             .clamp(-0.042, 0.042);
         self.head_tilt_cur += (tilt_target - self.head_tilt_cur) * (1.0 - (-DT * 4.0).exp());
 
-        let script_dip = self.face.gaze[1].max(0.0) * 0.85;
+        // R2: eyes drop first, the head answers ~0.45 s later (same as the sideways lag above).
+        self.gaze_nod_lag += (self.face.gaze[1] - self.gaze_nod_lag) * (1.0 - (-DT * 2.2).exp());
+        let script_dip = self.gaze_nod_lag.max(0.0) * 0.85;
         let head_nod = (end_nod + self.talk_nod_cur + script_dip).clamp(0.0, 6.0);
 
         // 後れ毛 swing: a soft damped spring (≈1 Hz) pushed against the way the head moves, plus a
@@ -4829,6 +4898,105 @@ mod tests {
         assert!(rn.brow() > rest + 0.4, "flash up: {rest} -> {}", rn.brow());
         run(&mut rn, 45);
         assert!(rn.brow() < rest + 0.1, "back down: {}", rn.brow());
+    }
+
+    #[test]
+    fn r2_lids_ride_with_the_iris_head_follows_late_and_a_held_look_micro_hops() {
+        let mut rn = RustNukumi::new(assets().unwrap());
+        rn.next_blink = 1e9;
+        let lip = LipInput { speaking: false, level: 0.0, spans: &[], t_ms: None, mood: NukumiMood::Smile };
+        let mut f = 300u64;
+        let mut look = |rn: &mut RustNukumi, gy: f32, frames: u64| -> f32 {
+            let mut b = 0.0;
+            for _ in 0..frames {
+                rn.next_blink = f as f32 * DT + 8.0;
+                rn.gaze_to = [0.0, gy];
+                rn.gaze_hold_until = f as f32 * DT + 1.0;
+                b = rn.step(f, &lip, BOX_X, BOX_Y).2;
+                f += 1;
+            }
+            b
+        };
+        let b_level = look(&mut rn, 0.0, 60);
+        let nod_level = rn.pose().head_nod;
+        // Down: the lid comes with the eye at once, the head dips after.
+        let b_quick = look(&mut rn, 2.0, 6);
+        let nod_quick = rn.pose().head_nod - nod_level;
+        let b_down = look(&mut rn, 2.0, 60);
+        let nod_down = rn.pose().head_nod - nod_level;
+        assert!(b_down > b_level + 0.15, "lid lowers with a downward look: {b_level} -> {b_down}");
+        assert!(b_quick > b_level + 0.6 * (b_down - b_level), "lid keeps up with the eye: {b_quick} vs {b_down}");
+        assert!(nod_down > 0.8 && nod_quick < 0.5 * nod_down, "head answers late: {nod_quick} then {nod_down}");
+        // Up: the upper lid lifts a touch.
+        look(&mut rn, -1.5, 60);
+        assert!(rn.face().wide > 0.12, "lid lifts looking up: {}", rn.face().wide);
+
+        // Held look: a handful of tiny instant hops, never a drift off the lens.
+        look(&mut rn, 0.0, 60);
+        let mut prev = rn.face().micro;
+        let (mut hops, mut max_abs) = (0, 0.0f32);
+        for _ in 0..300 {
+            look(&mut rn, 0.0, 1);
+            let m = rn.face().micro;
+            if (m[0] - prev[0]).abs() + (m[1] - prev[1]).abs() > 0.02 {
+                hops += 1;
+            }
+            max_abs = max_abs.max(m[0].abs()).max(m[1].abs());
+            prev = m;
+        }
+        assert!((6..=30).contains(&hops), "micro-saccades every ~0.4..1.3 s: {hops} in 10 s");
+        assert!(max_abs > 0.05 && max_abs < 0.4, "tenths of a pixel: {max_abs}");
+    }
+
+    #[test]
+    fn r3_blinks_wait_for_the_pause_and_never_cut_a_brow_flash() {
+        let spans = [
+            MouthSpan { start_ms: 0, end_ms: 1500, shape: "a", depth: 0.8 },
+            MouthSpan { start_ms: 1500, end_ms: 1950, shape: "-", depth: 0.0 },
+            MouthSpan { start_ms: 1950, end_ms: 3600, shape: "o", depth: 0.8 },
+        ];
+        for start in [300u64, 1300, 2600] {
+            let mut rn = RustNukumi::new(assets().unwrap());
+            let idle = LipInput { speaking: false, level: 0.0, spans: &[], t_ms: None, mood: NukumiMood::Calm };
+            for f in start - 30..start {
+                rn.next_blink = f as f32 * DT + 8.0;
+                let _ = rn.step(f, &idle, BOX_X, BOX_Y);
+            }
+            // A regular blink falls due 0.3 s into a word.
+            rn.next_blink = start as f32 * DT + 0.3;
+            let mut first: Option<u32> = None;
+            for i in 0..108u64 {
+                let ms = (i * 1000 / 30) as u32;
+                let lip = LipInput { speaking: true, level: 0.5, spans: &spans, t_ms: Some(ms), mood: NukumiMood::Calm };
+                let before = rn.last_blink_t;
+                let _ = rn.step(start + i, &lip, BOX_X, BOX_Y);
+                if first.is_none() && rn.last_blink_t != before {
+                    first = Some(ms);
+                }
+            }
+            let ms = first.expect("she still blinks");
+            assert!((1500..1950).contains(&ms), "blink lands in the phrase pause, not mid-word: {ms} ms");
+        }
+
+        // A brow flash is never cut by a blink; the blink follows right after.
+        let mut rn = RustNukumi::new(assets().unwrap());
+        let idle = LipInput { speaking: false, level: 0.0, spans: &[], t_ms: None, mood: NukumiMood::Calm };
+        for f in 270..300u64 {
+            rn.next_blink = f as f32 * DT + 8.0;
+            let _ = rn.step(f, &idle, BOX_X, BOX_Y);
+        }
+        rn.next_blink = 300.0 * DT + 0.05;
+        rn.brow_flash(1.0);
+        let mut first = None;
+        for i in 0..60u64 {
+            let before = rn.last_blink_t;
+            let _ = rn.step(300 + i, &idle, BOX_X, BOX_Y);
+            if first.is_none() && rn.last_blink_t != before {
+                first = Some(i as f32 * DT);
+            }
+        }
+        let s = first.expect("blink comes after the flash");
+        assert!((0.48..0.75).contains(&s), "blink waits out the flash (envelope ends ~0.5 s): {s}");
     }
 
     /// `RUST_NUKUMI_DUMP=/dir cargo test --release dump_nukumi_eye_acting_sheet -- --ignored`
