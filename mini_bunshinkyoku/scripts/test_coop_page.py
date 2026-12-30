@@ -107,6 +107,35 @@ class PageRuntime(unittest.TestCase):
         except OSError:
             return ""
 
+    def test_stage_clear_under_camera_motion(self):
+        self.put("""
+const ctx = STAGE.canvas2d().ctx;
+return function update(t, dt) {
+  ctx.save();
+  ctx.fillStyle = STAGE.hex(0xff4433);
+  ctx.fillRect(8, 80, 40, 40);
+  ctx.translate(64, 32); ctx.scale(0.5, 0.5);
+  STAGE.clear(0x10131a);
+  ctx.fillStyle = STAGE.hex(0xff4433);
+  ctx.fillRect(8, 80, 40, 40);
+  ctx.restore();
+};
+""")
+        self.start()
+
+        def red(x, y):
+            try:
+                data = frame_rgb(self.work)
+            except FileNotFoundError:
+                return False
+            i = (390 * y + x) * 3
+            return len(data) >= 2 * 390 * 338 * 3 and all(
+                data[offset + i] > 180 for offset in (0, 390 * 338 * 3))
+
+        self.assertTrue(self.wait(lambda: red(78, 82), 15), self.status())
+        self.assertFalse(red(24, 100), "previous position must be clear")
+        self.assertFalse(red(100, 100), "keep the artwork scaled down")
+
     def test_runtime_guards_and_recovery(self):
         good_sig = self.put(GOOD)
         self.start()
