@@ -2030,7 +2030,9 @@ fn night_fs01(rows: &[Frame]) -> Option<Vec<f32>> {
     for m in rows {
         let mut row = [0u8; 132];
         let f = hz(m);
-        angle = if prev > 0. && f > 0. { (angle + 0.005 * (prev + f)) % 1. } else { 0. };
+        // KOE1 advances before sample zero. FS01 stores phase at the
+        // hop centre, 120 samples into the voiced run at 24 kHz.
+        angle = if f == 0. { 0. } else { (angle + 0.005 * (prev + f)) % 1. };
         prev = f;
         let air: [f64; 12] = std::array::from_fn(|i| val(m[40 + i]));
         let mut noise = [0.; 36];
@@ -2057,7 +2059,7 @@ fn night_fs01(rows: &[Frame]) -> Option<Vec<f32>> {
                     + if k <= 8 { (m[31 + k] as f64 / 128. - 1.) * PI } else { -PI / 2. };
                 row[off..off + 2].copy_from_slice(&((freq * 4.).round() as u16).to_le_bytes());
                 row[off + 2] = code(amp);
-                row[off + 3] = ((angle * k as f64 + phi / (2. * PI)) * 256.).round() as i32 as u8;
+                row[off + 3] = (((angle + f / 24000.) * k as f64 + phi / (2. * PI)) * 256.).round() as i32 as u8;
             }
         }
         for (b, p) in noise.iter().enumerate() { row[96 + b] = code(p.sqrt()); }
