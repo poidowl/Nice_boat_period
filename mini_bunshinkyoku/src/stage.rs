@@ -6469,10 +6469,9 @@ fn draw_coop_code_by_banner(buf: &mut [u8], coder: &str) {
     fill_rect(buf, x, y, w, 2, accent, 230);
     fill_rect(buf, x, y + h - 2, w, 2, accent, 140);
 
-    draw_hand_left(buf, x + 10, y + (h - 24) / 2, accent);
     draw_hand_up(buf, x + w - 34, y + (h - 28) / 2, accent);
 
-    let label = format!("CODE BY {}", model);
+    let label = "CODE BY LOCAL LLMs".to_string();
     let max_text_w = (w - 92).max(80);
     let tw = crate::nukumi_outfit::text_width_cjk(&label).min(max_text_w);
     let text_x = x + 44 + (max_text_w - tw).max(0) / 2;
