@@ -1,5 +1,5 @@
 // Auto-generated from poidowl/TTS-LABO (carbon/manzai-duo-genesis) — 0 B human audio.
-// Must be evaluated after sparkless_v2.cjs so global sparklessV2() is defined.
+// The station embeds Genesis on_air/sparkless-connected.cjs before this score.
 "use strict";
 
 (() => {
@@ -3110,7 +3110,7 @@ return { VesselTangent, VesselFlowOp, auditVesselFlowPrivacy };
 
 const Fs01Mod = (() => {
 const { BIN_HZ, N_ENV, SR } = OpAlgMod;
-const sparkless132 = sparklessV2();
+const sparkless132 = module.exports;
 /**
  * Pure-JS FS01 (132 B / 10 ms) Vocal Compiler & Unmodified Sparkless v2 Driver.
  *
@@ -3618,6 +3618,7 @@ function renderFs01Sparkless(fs01Bytes, vessel = null, opts = {}) {
   const depthScale = Number.isFinite(vessel?.depthScale) ? vessel.depthScale : 1.0;
   const seed = Number.isFinite(opts.seed) ? opts.seed : 108;
   const raw = sparkless132(fs01Bytes, {
+    connectHarmonics: false, // retain the seats’ original phases
     glottalDepth: clamp(0.42 * depthScale, 0.0, 0.85),
     plosiveGuard: opts.plosiveGuard ?? false,
     residualScale: 0.92,

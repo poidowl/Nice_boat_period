@@ -2,7 +2,8 @@
 //! adapter for the two Osaka Manzai seats (`Mac` = `maru3` ~246 Hz, `PC` = `robo` ~158 Hz).
 //!
 //! Uses a single stdin-bootstrapped warm Node worker running unmodified
-//! `sparkless_v2.cjs` + `genesis_duo.cjs` (0 B human audio, zero process-wide env mutation),
+//! Genesis 0229062 on_air/sparkless-connected.cjs (vendored as `sparkless_v2.cjs`)
+//! + `genesis_duo.cjs` (0 B human audio, zero process-wide env mutation),
 //! streaming `[u32le len][PROGRAM]` once over `stdin` to stay well under Linux
 //! `E2BIG` argument limits. Only explicit switches select a legacy voice.
 

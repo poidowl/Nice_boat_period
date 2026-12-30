@@ -274,6 +274,84 @@ function detectFundamentalH1(atoms, prevH1Hz) {
   return bestAtom;
 }
 
+// Optional FS01 interpolation for coherent, ordered harmonics only.
+// Position u is measured in hops from the left centre. All original centres
+// are rendered by the stock oscillator. No extra phase state across gaps.
+function fs01Slope(a,b) {
+  return a * b > 0 ? 2 * a * b / (a+b) : 0;
+}
+
+function linkAtoms(rows, i) {
+  if (i < 0 || i + 1 >= rows.length) return null;
+  const x = rows[i].atoms, y = rows[i+1].atoms;
+  // Stay on a local pitch trajectory. Never bridge potential octave switches.
+  const p = x[0], q = y[0];
+  if (Math.min(p.freqHz,q.freqHz)<70 || Math.max(p.freqHz,q.freqHz)>850 ||
+      Math.max(p.freqHz,q.freqHz)>Math.SQRT2*Math.min(p.freqHz,q.freqHz)) return null;
+  const pairs = new Array(FS01_ATOMS);
+  const pitch = TWO_PI * FS01_HOP / FS01_SR;
+  for (let k = 0; k < FS01_ATOMS; ++k) {
+    const a = x[k], b = y[k], h = k+1;
+    // Frequencies are quantized independently to 1/4 Hz. The worst error
+    // between round(h*f) and h*round(f) is (h+1)/2 code steps.
+    if (a.magQ && b.magQ && a.freqQ && b.freqQ &&
+        Math.max(a.freqHz,b.freqHz) <= 12000 &&
+        Math.abs(a.freqQ - h*p.freqQ) <= (h+1)*0.5 &&
+        Math.abs(b.freqQ - h*q.freqQ) <= (h+1)*0.5) {
+      // Remove the trapezoidal phase advance used by encode132. Only
+      // interpolate the remaining rotation on its short arc.
+      const diff = b.phaseRad-a.phaseRad-0.5*pitch*(a.freqHz+b.freqHz);
+      const dp = Math.atan2(Math.sin(diff),Math.cos(diff));
+      if (Math.abs(dp)<Math.PI/2) {
+        pairs[k] = {a, da:b.mag-a.mag, dp, start:pitch*a.freqHz,
+          bend:0.5*pitch*(b.freqHz-a.freqHz)};
+      }
+    }
+    if (k === 0 && !pairs[0]) return null;
+  }
+  return pairs;
+}
+
+function addLinks(y, offset, before, links, after) {
+  const H = FS01_HOP;
+  for (let k=0; k<FS01_ATOMS; ++k) {
+    const e = links[k];
+    if (!e) continue;
+    const left = before && before[k], right = after && after[k];
+    const {a, da, dp, start, bend} = e;
+    // Shape-preserving cubic Hermite slopes on a uniform 10 ms grid.
+    // At a broken link they become zero, as in the fallback Hann envelope.
+    const am = left ? fs01Slope(left.da,da) : 0;
+    const ap = right ? fs01Slope(da,right.da) : 0;
+    const pm = left ? fs01Slope(left.dp,dp) : 0;
+    const pp = right ? fs01Slope(dp,right.dp) : 0;
+    const A1 = am, A2 = 3*da - 2*am - ap, A3 = am + ap - 2*da;
+    const P1 = start + pm, P2 = bend + 3*dp - 2*pm - pp, P3 = pm + pp - 2*dp;
+
+    // A cubic phase has a constant third forward difference. Re-anchor
+    // at short intervals to keep the oscillator close to direct evaluation.
+    const d1=P1/H, d2=P2/(H*H), d3=P3/(H*H*H);
+    const c3=Math.cos(6*d3), s3=Math.sin(6*d3);
+    for (let j=1; j<H; j+=48) {
+      const phi = a.phaseRad + j*(d1+j*(d2+j*d3));
+      const first = d1+(2*j+1)*d2+(3*j*(j+1)+1)*d3;
+      const second = 2*d2+6*(j+1)*d3;
+      let c=Math.cos(phi), s=Math.sin(phi);
+      let c1=Math.cos(first), s1=Math.sin(first);
+      let c2=Math.cos(second), s2=Math.sin(second);
+      const end=Math.min(j+48,H);
+      for (let n=j; n<end; ++n) {
+        const u=n/H;
+        y[offset+n]+=(a.mag+u*(A1+u*(A2+u*A3)))*c;
+        const nc=c*c1-s*s1, nc1=c1*c2-s1*s2, nc2=c2*c3-s2*s3;
+        s=s*c1+c*s1; c=nc;
+        s1=s1*c2+c1*s2; c1=nc1;
+        s2=s2*c3+c2*s3; c2=nc2;
+      }
+    }
+  }
+}
+
 function decodeFs01Sparkless(buf, options = {}) {
   const {
     residualScale = 0.85,
@@ -282,7 +360,10 @@ function decodeFs01Sparkless(buf, options = {}) {
     atomsOnly = false,
     fricativeGuard = true,
     plosiveGuard = true,
+    fricativeFrames,
     restartAfterRest = true,
+    connectHarmonics = false,
+    interiorBreathSwingDb = null,
   } = options;
 
   const { sampleCount, rowCount, rows } = parseFs01Bytes(buf);
@@ -295,12 +376,26 @@ function decodeFs01Sparkless(buf, options = {}) {
   const resIm = new Float64Array(FS01_WIN);
   const toneBuf = new Float64Array(FS01_WIN);
 
+  // Optional separate control. The default leaves residual synthesis intact.
+  if (interiorBreathSwingDb !== null &&
+      (!Number.isFinite(interiorBreathSwingDb) || interiorBreathSwingDb < 0)) {
+    throw new RangeError("interiorBreathSwingDb must be null or a nonnegative number");
+  }
+  const cap = interiorBreathSwingDb === null ? 1 : 1 - 10 ** (-interiorBreathSwingDb / 20);
+  const inspectLinks = connectHarmonics || cap < 1;
+  let past = null, links = null, future = inspectLinks ? linkAtoms(rows,0) : null;
   let prevH1Hz = 0;
   let prevDepth = 0;
   let prevResRms = 0;
 
   for (let i = 0; i < rowCount; i++) {
     const row = rows[i];
+    if (inspectLinks) {
+      past = links;
+      links = future;
+      future = linkAtoms(rows,i+1);
+      if (connectHarmonics && links) addLinks(y,(i+1)*FS01_HOP,past,links,future);
+    }
     if (restartAfterRest) {
       if (row.atoms.every((a) => !a.magQ || !a.freqQ) && row.resLevels.every((v) => !v)) {
         inPhrase = false;
@@ -318,6 +413,8 @@ function decodeFs01Sparkless(buf, options = {}) {
       const a = row.atoms[k];
       if (a.magQ === 0 || a.freqQ === 0) continue;
       totalAtomPow += 0.5 * a.mag * a.mag;
+      const skipL = connectHarmonics && past && past[k];
+      const skipR = connectHarmonics && links && links[k];
       const amp = a.mag;
       const omega = TWO_PI * a.freqHz;
       const step = omega / FS01_SR;
@@ -327,7 +424,8 @@ function decodeFs01Sparkless(buf, options = {}) {
       let c = Math.cos(phi0);
       let s = Math.sin(phi0);
       for (let n = 0; n < FS01_WIN; n++) {
-        toneBuf[n] += amp * c;
+        if (n === FS01_HOP || !(n < FS01_HOP ? skipL : skipR)) toneBuf[n] += amp * c;
+        if (skipR && n === FS01_HOP) break;
         const nc = c * cStep - s * sStep;
         s = s * cStep + c * sStep;
         c = nc;
@@ -390,10 +488,19 @@ function decodeFs01Sparkless(buf, options = {}) {
           }
           targetD = glottalDepth * smoothV * magW * fricRelax;
         }
-        const d = isVoicedRow ? (0.76 * targetD + 0.24 * prevDepth) : 0;
-        prevDepth = d;
+        const originalDepth = isVoicedRow ? (0.76 * targetD + 0.24 * prevDepth) : 0;
+        prevDepth = originalDepth;
 
-        if (d > 1e-4 && h1Atom) {
+        if (originalDepth > 1e-4 && h1Atom) {
+          // Do not change the trigger, plosive branch or temporal state. A
+          // residual frame spans both adjacent intervals, so require both.
+          let d = originalDepth;
+          if (d > cap && past && links && h1Atom === row.atoms[0]) {
+            const weakest = Math.min(past[0].a.mag,h1Atom.mag,rows[i+1].atoms[0].mag);
+            const v = clamp(Math.min((weakest-0.006)/0.012,(voicedRatio-0.06)/0.28),0,1);
+            const smooth = v*v*(3-2*v);
+            d -= smooth * (d-cap);
+          }
           // Exact unit-RMS normalization for env(theta) = (1 - d) + d * (0.5 + 0.5*cos(theta))^2
           const rmsInv = 1.0 / Math.sqrt((1 - d) * (1 - d) + 0.75 * (1 - d) * d + (35 / 128) * d * d);
           const omega = TWO_PI * h1Atom.freqHz;
@@ -410,7 +517,7 @@ function decodeFs01Sparkless(buf, options = {}) {
             s = s * cStep + c * sStep;
             c = nc;
           }
-        } else if (plosiveGuard) {
+        } else if (plosiveGuard && !fricativeFrames?.has(i)) {
           // 2) Causal plosive attack-shaping guard on sharp unvoiced bursts (/p, t, k/) after silence
           const curResRms = Math.sqrt(curResPow);
           if (prevResRms < 0.0025 && curResRms > 0.008 && curResRms > prevResRms * 5.0) {
@@ -445,3 +552,5 @@ function decodeFs01Sparkless(buf, options = {}) {
 
 return decodeFs01Sparkless;
 }
+
+module.exports = sparklessV2()
