@@ -11,7 +11,9 @@ const entry = "concepts/genesis/kokoro/runtime.mjs";
 
 // Same digest as sync_genesis.release_id, including any optional sieve.
 // Reject extra files and links before importing the staged module.
-function checkRelease(dir, active) {
+function checkRelease(active) {
+  const dir = path.join(fs.realpathSync(path.join(root, "Genesis")), active.id);
+  if (fs.realpathSync(dir) !== dir) throw Error();
   const files = [];
   const visit = (prefix) => {
     for (const item of fs.readdirSync(path.join(dir, prefix), { withFileTypes: true })) {
@@ -33,16 +35,21 @@ function checkRelease(dir, active) {
   if (spec.abi !== 1 || typeof spec.clock_probe !== "string" ||
       !Array.isArray(spec.files) || !spec.files.includes(spec.clock_probe) ||
       !spec.files.includes(entry)) throw Error();
+  return dir;
 }
 
 // Reserved launcher exit codes. Never copy an exception into the station log.
 let failure = 40; // active pointer or staged release
-async function launch(line) {
+const pin = (s) => typeof s === "string" && /^[0-9a-f]{64}$/.test(s);
+function snapshot() {
   const { active } = JSON.parse(fs.readFileSync(path.join(root, "Genesis.json"), "utf8"));
-  const pin = (s) => typeof s === "string" && /^[0-9a-f]{64}$/.test(s);
   if (!active || active.manifest !== true || !pin(active.id) ||
       typeof active.model !== "boolean" || typeof active.commit !== "string" ||
       !/^[0-9a-f]{40}$/.test(active.commit)) throw Error();
+  return active;
+}
+async function launch(line) {
+  const active = snapshot();
   // The sync selector can advance while the current line is rendering.
   // Look up only the immutable approval for this line's active snapshot.
   let marker = "";
@@ -67,9 +74,7 @@ async function launch(line) {
     process.exitCode = 41; // pair not approved for this release
     return;
   }
-  const dir = path.join(fs.realpathSync(path.join(root, "Genesis")), active.id);
-  if (fs.realpathSync(dir) !== dir) throw Error();
-  checkRelease(dir, active);
+  const dir = checkRelease(active);
   // The CLI checks both private files' bytes as it reads them. No paths,
   // voice fingerprints, text or audio in the diagnostic. No playback claim.
   const report = (code) => {
@@ -149,5 +154,17 @@ async function serve() {
     if (process.exitCode) process.exit(process.exitCode);
   }
 }
-if (typeof warm !== "undefined" && warm) serve().catch(() => process.exit(failure));
+// The score worker uses the same verified module as render-connected.cjs.
+if (typeof scoreWorker !== "undefined") {
+  let id;
+  module.exports = () => {
+    const active = snapshot();
+    if (id !== active.id) {
+      const dir = checkRelease(active);
+      cache = require(path.join(dir,"source/concepts/genesis/on_air/sparkless-connected.cjs"));
+      id = active.id;
+    }
+    return cache;
+  };
+} else if (typeof warm !== "undefined" && warm) serve().catch(() => process.exit(failure));
 else launch().catch(() => { process.exitCode = failure; });
