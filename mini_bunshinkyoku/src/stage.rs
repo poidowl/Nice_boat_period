@@ -1725,8 +1725,10 @@ impl StageWorld {
         layout::flatten_under_m1_status(buf);
         layout::fill_gallery(buf);
 
-        // Left: live code. Centre: browser source (when on and fresh) else artefacts. Cached; row memcpy only.
-        crate::selfportrait::draw_code_column(buf, frame_idx);
+        // Keep the code fuse and centre canvas, retire the left source view.
+        if crate::selfportrait::is_big_scroll() {
+            crate::selfportrait::draw_code_column(buf, frame_idx);
+        }
         if !crate::browser_src::blit(buf) {
             crate::selfportrait::draw_artifacts(buf);
         }
@@ -5509,6 +5511,7 @@ static TELEMETRY_WORK_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::n
 static TELEMETRY_CACHE: std::sync::OnceLock<std::sync::Mutex<TelemetryCache>> = std::sync::OnceLock::new();
 
 pub fn set_telemetry_work_dir(dir: PathBuf) {
+    crate::drama_panel::start(dir.clone());
     let _ = TELEMETRY_WORK_DIR.set(dir);
 }
 
@@ -6333,170 +6336,7 @@ fn cb_plain_rows(speaker: &str, model: &str) -> Vec<CbRow> {
         .collect()
 }
 
-fn draw_emoji_sprite(buf: &mut [u8], x0: i32, y0: i32, scale: i32, rows: &[&str], cuff: [u8; 3]) {
-    for (ry, row) in rows.iter().enumerate() {
-        for (rx, ch) in row.bytes().enumerate() {
-            let col = match ch {
-                b'O' => [146, 92, 16],  // warm dark outline / finger crease
-                b'Y' => [253, 216, 53], // emoji yellow skin
-                b'H' => [255, 243, 140], // highlight
-                b'S' => [234, 179, 8],  // shading
-                b'C' => cuff,           // sleeve cuff matching coder accent
-                _ => continue,
-            };
-            fill_rect(
-                buf,
-                x0 + rx as i32 * scale,
-                y0 + ry as i32 * scale,
-                scale,
-                scale,
-                col,
-                255,
-            );
-        }
-    }
-}
-
-fn draw_hand_left(buf: &mut [u8], x0: i32, y0: i32, cuff: [u8; 3]) {
-    // 14x12 pixel-art 👈 pointing left at the live code column (drawn at 2x = 28x24)
-    const SPRITE: [&str; 12] = [
-        "......OOOO....",
-        ".....OHHYYO...",
-        ".OOOOOOOOYYO..",
-        "OHHHHHHHYYYYOC",
-        "OYYYYYYYYYYYOC",
-        ".OOOOOOOOSYYOC",
-        ".....OYYOSYYOC",
-        "......OOOSYYOC",
-        ".....OYYOSYYOC",
-        "......OOSSYO..",
-        "......OYYYO...",
-        ".......OOO....",
-    ];
-    draw_emoji_sprite(buf, x0, y0, 2, &SPRITE, cuff);
-}
-
-fn draw_hand_up(buf: &mut [u8], x0: i32, y0: i32, cuff: [u8; 3]) {
-    // 12x14 pixel-art ☝ pointing up at the live browser canvas (drawn at 2x = 24x28)
-    const SPRITE: [&str; 14] = [
-        "....OO......",
-        "...OHYO.....",
-        "...OHYO.....",
-        "...OYYO.....",
-        "...OYYOO....",
-        "...OYYOHO...",
-        ".OOOYYOYOO..",
-        "OHYYYYOYYYO.",
-        "OYYYYYYYYYO.",
-        "OYYYYYYYYSO.",
-        ".OYYYYYYSO..",
-        "..OYYYYSO...",
-        "..OOOOOOO...",
-        "..CCCCCCC...",
-    ];
-    draw_emoji_sprite(buf, x0, y0, 2, &SPRITE, cuff);
-}
-
-fn short_code_by_model(model: &str) -> String {
-    let lo = model.to_ascii_lowercase();
-    if lo.contains("qwen4") {
-        return "Qwen4".to_string();
-    }
-    if lo.contains("qwen3") {
-        return "Qwen3".to_string();
-    }
-    if lo.contains("inkling") {
-        if lo.contains("mini") {
-            return "Inkling2 Mini".to_string();
-        }
-        return "Inkling2".to_string();
-    }
-    if lo.contains("quark") {
-        if lo.contains("150m") {
-            return "Quark 150M".to_string();
-        }
-        return "Quark".to_string();
-    }
-    if lo.contains("nanbeige") {
-        return "Nanbeige".to_string();
-    }
-    if lo.contains("splash") {
-        return "Splash".to_string();
-    }
-    model.split_whitespace().next().unwrap_or(model).chars().take(16).collect()
-}
-
-fn active_coder_model(coder: &str) -> (String, [u8; 3]) {
-    let model = if let Ok(g) = CB_MANZAI.lock() {
-        if let Some(st) = g.as_ref() {
-            match coder {
-                "maru3" => or_default(&st.maru3.model, CB_MAC_MODEL),
-                "robo" => or_default(&st.robo.model, CB_PC_MODEL),
-                _ => String::new(),
-            }
-        } else {
-            match coder {
-                "maru3" => CB_MAC_MODEL.to_string(),
-                "robo" => CB_PC_MODEL.to_string(),
-                _ => String::new(),
-            }
-        }
-    } else {
-        match coder {
-            "maru3" => CB_MAC_MODEL.to_string(),
-            "robo" => CB_PC_MODEL.to_string(),
-            _ => String::new(),
-        }
-    };
-    let accent = match coder {
-        "maru3" => [56, 189, 248], // sky cyan for Mac (Qwen4)
-        "robo" => [52, 211, 153],  // emerald for PC (Inkling2 Mini)
-        _ => [251, 191, 36],
-    };
-    (short_code_by_model(&model), accent)
-}
-
-fn draw_coop_code_by_banner(buf: &mut [u8], coder: &str) {
-    let (model, accent) = active_coder_model(coder);
-    if model.is_empty() {
-        return;
-    }
-    let x = CB_LINEUP_X;
-    let y = CB_LINEUP_Y;
-    let w = CB_LINEUP_W;
-    let h = CB_LINEUP_H;
-    fill_rect(buf, x, y, w, h, [12, 16, 28], 238);
-    fill_rect(buf, x, y, w, 2, accent, 230);
-    fill_rect(buf, x, y + h - 2, w, 2, accent, 140);
-
-    draw_hand_left(buf, x + 10, y + (h - 24) / 2, accent);
-    draw_hand_up(buf, x + w - 34, y + (h - 28) / 2, accent);
-
-    let label = format!("CODE BY {}", model);
-    let max_text_w = (w - 92).max(80);
-    let tw = crate::nukumi_outfit::text_width_cjk(&label).min(max_text_w);
-    let text_x = x + 44 + (max_text_w - tw).max(0) / 2;
-    crate::nukumi_outfit::draw_ui_text_fit(
-        buf,
-        WIDTH as i32,
-        HEIGHT as i32,
-        text_x,
-        y + (h - 20) / 2,
-        &label,
-        [241, 245, 249],
-        max_text_w,
-    );
-}
-
 fn draw_cb_lineup(buf: &mut [u8], speaker: &str, model: &str) {
-    if !crate::selfportrait::is_big_scroll() {
-        if let Some(c) = crate::selfportrait::coop_now(std::time::Instant::now()) {
-            if c.coder == "maru3" || c.coder == "robo" {
-                draw_coop_code_by_banner(buf, &c.coder);
-                return;
-            }
-        }
-    }
     draw_cb_rows(buf, &cb_rows_now(speaker, model));
 }
 

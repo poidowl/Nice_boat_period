@@ -857,6 +857,7 @@ impl AirEngine {
             let mut stage_world = StageWorld::new();
             let mut credit_voice = "";
             let mut myna = crate::myna::Gate::new();
+            let rehearsal = std::env::var_os("MINI_MYNA_REHEARSAL").is_some_and(|v| v == "1");
             let mut bridge_cursor = 0usize;
             stage_world.enable_rust_nukumi();
             let start_clock = Instant::now();
@@ -1119,6 +1120,13 @@ impl AirEngine {
                 }
 
                 let mut frame_buf = vec![0u8; FRAME_BYTES];
+                let panel_on = !rehearsal && state == AirState::Live && stage_world.myna_layout()
+                    && !crate::selfportrait::is_big_scroll() && !crate::stage::left_status_on();
+                let t = lip_now.as_ref().map_or(0, |(_, t)| *t);
+                let shape = lip_now.as_ref().and_then(|(spans, _)| spans.iter()
+                    .find(|s| s.start_ms <= t && t < s.end_ms)).map_or("-", |s| s.shape);
+                let face = beats_now.as_ref().and_then(|beats| beats.iter().rev()
+                    .find(|b| b.at_ms <= t && t-b.at_ms < 450)).map(|b| b.chord);
                 stage_world.set_lip(lip_now);
                 stage_world.set_line_beats(beats_now);
                 if let Some(motif) = panda_now {
@@ -1141,6 +1149,9 @@ impl AirEngine {
                     overlay.as_deref(),
                     &brain,
                 );
+                if panel_on {
+                    crate::drama_panel::draw(&mut frame_buf, &speaker, shape, face);
+                }
                 if state != AirState::NiceBoat {
                     if let Some(en) = en_now.as_deref() {
                         crate::stage::draw_en_flash(&mut frame_buf, en);
@@ -1159,7 +1170,7 @@ impl AirEngine {
                         });
                         voice_badge(&mut frame_buf,&format!("SPK2 JOIN LOSS {a}->{b}"));
                     } else {
-                        voice_badge(&mut frame_buf,voice_now);
+                        if !panel_on { voice_badge(&mut frame_buf,voice_now); }
                     }
                 }
                 let render_dt = render_t0.elapsed();
@@ -1194,7 +1205,7 @@ impl AirEngine {
                     let shield = crate::stage::left_status_on()
                         || (!myna_reply && crate::roles::role_of(&speaker) == crate::roles::Role::Mc)
                         || en_now.as_ref().is_some_and(|card| card.width > crate::layout::CENTRE_W as usize);
-                    myna.frame(state == AirState::Live, stage_world.myna_layout(), shield)
+                    myna.frame(state == AirState::Live && !panel_on, stage_world.myna_layout(), shield)
                 } else { [0; crate::myna::HEAD] };
                 if let Some(clock) = &result_clock { clock.advance(frame_idx + 1, &meta); }
                 // Send audio first (tiny 1.6 KB packet), then video (2.76 MB frame) onto independent queues
