@@ -2297,6 +2297,72 @@ fn render_themed_backdrop(
     }
 }
 
+/// A single projective plane for the whole face, measured in its native canvas.
+#[derive(Clone, Copy)]
+struct FacePlane {
+    center: [f32; 2],
+    depth: f32,
+    slope: f32,
+}
+
+impl FacePlane {
+    // The port rows descend to the right on Mac's bow and rise on PC's.
+    // Mac's left edge and PC's right edge are the near edges.
+    const MAC: Self = Self {
+        center: [120.0, 77.0],
+        depth: 0.00145,
+        slope: 0.23,
+    };
+    const PC: Self = Self {
+        center: [100.0, 81.0],
+        depth: -0.00160,
+        slope: -0.23,
+    };
+
+    fn project(self, [x, y]: [f32; 2]) -> [f32; 2] {
+        let [cx, cy] = self.center;
+        let u = x - cx;
+        let v = y - cy;
+        let w = 1.0 + self.depth * u;
+        [cx + u / w, cy + (v + self.slope * u) / w]
+    }
+
+    fn unproject(self, [x, y]: [f32; 2]) -> [f32; 2] {
+        let [cx, cy] = self.center;
+        let u = x - cx;
+        let factor = (1.0 - self.depth * u).recip();
+        let ux = u * factor;
+        [cx + ux, cy + (y - cy) * factor - self.slope * ux]
+    }
+
+    fn in_pixels(self, ox: f32, oy: f32, scale: f32) -> Self {
+        Self {
+            center: [ox + self.center[0] * scale, oy + self.center[1] * scale],
+            depth: self.depth / scale,
+            slope: self.slope,
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static FLAT_FLEET_FACE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_flat_fleet_face_for_test(flat: bool) {
+    FLAT_FLEET_FACE.with(|setting| setting.set(flat));
+}
+
+fn fleet_face_plane(fleet: bool, plane: FacePlane) -> Option<FacePlane> {
+    #[cfg(test)]
+    if FLAT_FLEET_FACE.with(std::cell::Cell::get) {
+        return None;
+    }
+
+    fleet.then_some(plane)
+}
+
 /// Canvas-space painter for the Mac and PC bodies. Coordinates are the SPEC canvas units of
 /// `scripts/manzai_selfportrait.py` (Mac 240x210, PC 200x330), so the stage figure and the sheet the models
 /// draw from are the same picture. `(ox, oy)` is where canvas (0, 0) lands, `k` is pixels per unit.
@@ -2306,6 +2372,7 @@ struct Pen<'a> {
     ox: f32,
     oy: f32,
     k: f32,
+    face_plane: Option<FacePlane>,
 }
 
 /// `(x, y)` turned by `deg` (SVG sense) around `(px, py)`.
@@ -2367,6 +2434,35 @@ impl Pen<'_> {
         let r = (r * k).min(hw).min(hh).max(0.0);
         let (sn, cs) = deg.to_radians().sin_cos();
         let reach = (hw * hw + hh * hh).sqrt() + 1.0;
+        if let Some(plane) = self.face_plane {
+            let plane = plane.in_pixels(self.ox, self.oy, self.k);
+            let corners = [
+                [sx - reach, sy - reach],
+                [sx + reach, sy - reach],
+                [sx - reach, sy + reach],
+                [sx + reach, sy + reach],
+            ].map(|point| plane.project(point));
+            let x0 = corners.iter().map(|p| p[0].floor() as i32).min().unwrap_or(0).max(0);
+            let x1 = corners.iter().map(|p| p[0].ceil() as i32).max().unwrap_or(0).min(WIDTH as i32 - 1);
+            let y0 = corners.iter().map(|p| p[1].floor() as i32).min().unwrap_or(0).max(0);
+            let y1 = corners.iter().map(|p| p[1].ceil() as i32).max().unwrap_or(0).min(HEIGHT as i32 - 1);
+            for y in y0..=y1 {
+                for x in x0..=x1 {
+                    let [px, py] = plane.unproject([x as f32 + 0.5, y as f32 + 0.5]);
+                    // Smile clipping is tied to the same plane as the eyes.
+                    if py < first_row as f32 {
+                        continue;
+                    }
+                    let (dx, dy) = (px - sx, py - sy);
+                    let lx = dx * cs + dy * sn;
+                    let ly = -dx * sn + dy * cs;
+                    if inside_pen_shape(lx, ly, hw, hh, r, ellipse) {
+                        blend_px(self.buf, x, y, c, a);
+                    }
+                }
+            }
+            return;
+        }
         let x0 = ((sx - reach).floor() as i32).max(0);
         let x1 = ((sx + reach).ceil() as i32).min(WIDTH as i32 - 1);
         let y0 = ((sy - reach).floor() as i32).max(first_row).max(0);
@@ -2378,18 +2474,22 @@ impl Pen<'_> {
                 // Undo the rotation: shape-local coordinates.
                 let lx = dx * cs + dy * sn;
                 let ly = -dx * sn + dy * cs;
-                let inside = if ellipse {
-                    (lx / hw).powi(2) + (ly / hh).powi(2) <= 1.0
-                } else {
-                    let qx = lx.abs() - (hw - r);
-                    let qy = ly.abs() - (hh - r);
-                    (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) <= r
-                };
-                if inside {
+                if inside_pen_shape(lx, ly, hw, hh, r, ellipse) {
                     blend_px(self.buf, x, y, c, a);
                 }
             }
         }
+    }
+}
+
+#[inline]
+fn inside_pen_shape(lx: f32, ly: f32, hw: f32, hh: f32, r: f32, ellipse: bool) -> bool {
+    if ellipse {
+        (lx / hw).powi(2) + (ly / hh).powi(2) <= 1.0
+    } else {
+        let qx = lx.abs() - (hw - r);
+        let qy = ly.abs() - (hh - r);
+        (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) <= r
     }
 }
 
@@ -2426,7 +2526,13 @@ fn draw_nukumi(
     let screen = hex(0x14171C);
     let glow = hex(0xEAF6FF);
     let white = hex(0xFFFFFF);
-    let mut p = Pen { buf, ox: nx as f32 - 120.0 * face_scale + if fleet { 57.0 * scale } else { 0.0 }, oy: face_y, k: face_scale };
+    let mut p = Pen {
+        buf,
+        ox: nx as f32 - 120.0 * face_scale + if fleet { 57.0 * scale } else { 0.0 },
+        oy: face_y,
+        k: face_scale,
+        face_plane: fleet_face_plane(fleet, FacePlane::MAC),
+    };
 
     if !fleet {
         // Feet, shell and the gleam along the top.
@@ -2542,7 +2648,10 @@ pub fn mac_key_for(keys: u32) -> (u32, u32) {
 /// line lights yellow for a moment. Same canvas units and anchor as [`draw_nukumi`]; shapes only, no characters.
 fn draw_mac_typing(buf: &mut [u8], nx: i32, ny: i32, scale: f32, keys: u32, since_ms: u64, frame_idx: u64) {
     let scale = scale * MAC_SIZE_BOOST;
-    let mut p = Pen { buf, ox: nx as f32 - 120.0 * scale, oy: ny as f32 - 6.0 * scale, k: scale };
+    let mut p = Pen {
+        buf, ox: nx as f32 - 120.0 * scale, oy: ny as f32 - 6.0 * scale, k: scale,
+        face_plane: None,
+    };
     let yellow = hex(0xFFD21F);
 
     // The board: shell, deck, three rows of keys (the bottom row has a space bar in the middle).
@@ -2660,7 +2769,13 @@ fn draw_robo_anka(
     let panel = if fleet { [39, 48, 42] } else { hex(0x14161C) };
     let white = hex(0xFFFFFF);
     let (face_scale, face_y) = if fleet { (scale * 0.94, ry as f32 + 51.0 * scale) } else { (scale, ry as f32 - 126.0 * scale) };
-    let mut p = Pen { buf, ox: rx as f32 - 100.0 * face_scale - if fleet { 60.0 * scale } else { 0.0 }, oy: face_y, k: face_scale };
+    let mut p = Pen {
+        buf,
+        ox: rx as f32 - 100.0 * face_scale - if fleet { 60.0 * scale } else { 0.0 },
+        oy: face_y,
+        k: face_scale,
+        face_plane: fleet_face_plane(fleet, FacePlane::PC),
+    };
 
     if !fleet {
         // Feet, power button, case, the gleam on its top edge and the tinted glass front.
@@ -6921,6 +7036,50 @@ mod tests {
                 assert_eq!(at(cx, 0), SIDE_FILL);
                 assert_eq!(at(crate::layout::STUDIO_X1 - 1, cy), SIDE_FILL);
             }
+        }
+    }
+
+    #[test]
+    fn fleet_face_planes_follow_the_opposite_bows() {
+        for (plane, near_on_left) in [(FacePlane::MAC, true), (FacePlane::PC, false)] {
+            let [cx, cy] = plane.center;
+            let corners = [
+                [cx - 65.0, cy - 40.0], [cx + 65.0, cy - 40.0],
+                [cx - 65.0, cy + 40.0], [cx + 65.0, cy + 40.0],
+            ];
+            let quad = corners.map(|p| plane.project(p));
+            for (point, image) in corners.into_iter().zip(quad) {
+                let source = plane.unproject(image);
+                assert!((point[0] - source[0]).abs() < 0.001);
+                assert!((point[1] - source[1]).abs() < 0.001);
+            }
+            let left_height = quad[2][1] - quad[0][1];
+            let right_height = quad[3][1] - quad[1][1];
+            if near_on_left {
+                assert!(left_height > 1.15 * right_height);
+                assert!(quad[1][1] > quad[0][1] && quad[3][1] > quad[2][1]);
+            } else {
+                assert!(right_height > 1.15 * left_height);
+                assert!(quad[1][1] < quad[0][1] && quad[3][1] < quad[2][1]);
+            }
+        }
+    }
+
+    #[test]
+    fn projective_fleet_faces_still_blink_and_animate_the_mouth() {
+        for mac in [true, false] {
+            let render = |blink, mouth| {
+                let mut rgb = vec![0; FRAME_BYTES];
+                if mac {
+                    draw_nukumi(&mut rgb, 1000, 180, 0.9, true, blink, mouth, SceneCue::default().mood, 1, true);
+                } else {
+                    draw_robo_anka(&mut rgb, 1120, 180, 0.9, true, blink, mouth, AirState::Live, &SceneCue::default(), 1, true);
+                }
+                rgb
+            };
+            let speaking = render(false, 0.85);
+            assert!(speaking != render(true, 0.85), "blink {mac}");
+            assert!(speaking != render(false, 0.0), "mouth {mac}");
         }
     }
 
