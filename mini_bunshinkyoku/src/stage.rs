@@ -2032,7 +2032,7 @@ impl StageWorld {
     fn apply_viewfinder_zoom(&mut self, buf: &mut [u8], dx: i32, overscan: i32) {
         const EFFECT_END: i32 = 496;
         const EFFECT_FADE: f32 = 32.0;
-        const BARREL: f32 = 0.046 / (252.0 * 252.0);
+        const BARREL: f32 = 0.24 / (252.0 * 252.0);
 
         let zoom = self.camera_zoom;
         let neutral = (zoom - ZOOM_NEUTRAL).abs() < 0.0005;
@@ -2050,13 +2050,12 @@ impl StageWorld {
         let ay = FACING_Y + (self.panda_anchor.1 - FACING_Y) * focus;
         let x0 = (cx - CROP_HALF_W).max(0);
         let x1 = (cx + CROP_HALF_W).min(WIDTH as i32);
-        // Add foreground emphasis around the standard shot and leave a small
-        // safe margin for both actors at the deepest pull-back.
-        let foreground_gain = 0.06
+        // Strong foreground magnification even in the wide shot; barrel
+        // compression keeps the far edges receding.
+        let foreground_gain = 0.28 + 0.10
             * ((zoom - ZOOM_PULL) / (ZOOM_NEUTRAL - ZOOM_PULL)).clamp(0.0, 1.0)
             * ((ZOOM_PUSH - zoom) / (ZOOM_PUSH - ZOOM_NEUTRAL)).clamp(0.0, 1.0);
-        let wide_margin = 0.027 * ((0.77 - zoom) / (0.77 - ZOOM_PULL)).clamp(0.0, 1.0);
-        let gain = foreground_gain - wide_margin;
+        let gain = foreground_gain;
         let end = if neutral { EFFECT_END } else { HEIGHT as i32 };
         for y in 0..end {
             let dy = y as f32 - ay;
@@ -6864,7 +6863,7 @@ mod tests {
         world.wide_lens_on = true;
         world.apply_viewfinder_zoom(&mut frame, dx, 0);
         let bright_at = |y, side: i32| {
-            (130..=178)
+            (120..=202)
                 .find(|offset| {
                     let x = cx + side * offset;
                     frame[(y as usize * WIDTH + x as usize) * 3] > 235
@@ -6873,7 +6872,7 @@ mod tests {
         };
         let at_center = bright_at(cy, 1);
         let above = bright_at(cy - 144, 1);
-        assert!(at_center >= above + 2, "barrel bend should be visible: {at_center} vs {above}");
+        assert!(at_center >= above + 6, "barrel bend should be visible: {at_center} vs {above}");
         assert!(at_center.abs_diff(bright_at(cy, -1)) <= 1);
         assert!(frame[496 * WIDTH * 3..] == input[496 * WIDTH * 3..]);
         for (before, after) in input.chunks_exact(WIDTH * 3).zip(frame.chunks_exact(WIDTH * 3)) {
