@@ -857,6 +857,17 @@ impl StageWorld {
         }
     }
 
+    // The live clock also runs during long scripts and after a mid-day restart.
+    pub(crate) fn apply_mc_calendar(&mut self, now: crate::m1_meter::JstTime) {
+        if let Some(rn) = self.rust_nukumi.as_mut() {
+            rn.set_calendar_look(match (now.year, now.month, now.day) {
+                (2026, 12, 31) => Some("kohaku"),
+                (2027, 1, 1) => Some("furisode"),
+                _ => None,
+            });
+        }
+    }
+
     pub fn rust_nukumi_enabled(&self) -> bool {
         self.rust_nukumi.is_some()
     }
@@ -6659,6 +6670,42 @@ mod tests {
             let _ = w.face_chords(AirState::Live, false, ActingMood::Calm);
         }
         assert!(w.line_act.is_none());
+    }
+
+    #[test]
+    fn new_year_wardrobe_tracks_jst_without_advancing_the_saved_ring() {
+        use crate::nukumi_outfit::{self, NukumiPaths};
+        let work = nukumi_outfit::test_work_dir("new_year");
+        let paths = NukumiPaths::for_tests(&work);
+        let mut world = StageWorld::new();
+        world.set_layout_on_for_test(true);
+        world.set_rust_nukumi_for_test(RustNukumi::with_wardrobe(paths.clone()).unwrap());
+        world.note_script("first");
+        let original = world.rust_nukumi_look().unwrap().key;
+        let saved = std::fs::read(&paths.state_file).unwrap();
+        let mut buf = vec![0; FRAME_BYTES];
+        let start = 1_798_642_800; // 2026-12-31 00:00 JST
+        for (i, (seconds, key)) in [
+            (-1, original), (0, "kohaku"), (86399, "kohaku"),
+            (86400, "furisode"), (172799, "furisode"), (172800, original),
+        ].into_iter().enumerate() {
+            if i == 2 {
+                world.set_rust_nukumi_for_test(RustNukumi::with_wardrobe(paths.clone()).unwrap());
+            }
+            world.apply_mc_calendar(crate::m1_meter::jst_from_unix(start + seconds));
+            if key != original {
+                world.rust_nukumi.as_mut().unwrap().note_script("holiday");
+            }
+            world.step_and_render(&mut buf, AirState::Live, i as u64 + 1,
+                crate::roles::MC_NAME, 0.0, &SceneCue::default(), None, OTHER_LINE_BRAIN);
+            assert!(world.mc_drawn);
+            assert_eq!(world.rust_nukumi_look().unwrap().key, key);
+            assert_eq!(std::fs::read(&paths.state_file).unwrap(), saved);
+        }
+        let rn = world.rust_nukumi.as_mut().unwrap();
+        rn.note_script("next");
+        assert_ne!(rn.look().key, original);
+        std::fs::remove_dir_all(work).unwrap();
     }
 
     #[test]

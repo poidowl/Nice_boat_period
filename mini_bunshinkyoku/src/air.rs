@@ -1115,6 +1115,9 @@ impl AirEngine {
                     break;
                 }
 
+                if !rehearsal {
+                    stage_world.apply_mc_calendar(crate::m1_meter::jst_now());
+                }
                 if !starting_script.is_empty() {
                     stage_world.note_script(&starting_script);
                 }
