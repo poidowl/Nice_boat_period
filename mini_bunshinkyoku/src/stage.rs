@@ -6336,7 +6336,92 @@ fn cb_plain_rows(speaker: &str, model: &str) -> Vec<CbRow> {
         .collect()
 }
 
+fn draw_emoji_sprite(buf: &mut [u8], x0: i32, y0: i32, scale: i32, rows: &[&str], cuff: [u8; 3]) {
+    for (ry, row) in rows.iter().enumerate() {
+        for (rx, ch) in row.bytes().enumerate() {
+            let col = match ch {
+                b'O' => [146, 92, 16],  // warm dark outline / finger crease
+                b'Y' => [253, 216, 53], // emoji yellow skin
+                b'H' => [255, 243, 140], // highlight
+                b'S' => [234, 179, 8],  // shading
+                b'C' => cuff,           // sleeve cuff matching coder accent
+                _ => continue,
+            };
+            fill_rect(
+                buf,
+                x0 + rx as i32 * scale,
+                y0 + ry as i32 * scale,
+                scale,
+                scale,
+                col,
+                255,
+            );
+        }
+    }
+}
+
+fn draw_hand_up(buf: &mut [u8], x0: i32, y0: i32, cuff: [u8; 3]) {
+    // 12x14 pixel-art ☝ pointing up at the live browser canvas (drawn at 2x = 24x28)
+    const SPRITE: [&str; 14] = [
+        "....OO......",
+        "...OHYO.....",
+        "...OHYO.....",
+        "...OYYO.....",
+        "...OYYOO....",
+        "...OYYOHO...",
+        ".OOOYYOYOO..",
+        "OHYYYYOYYYO.",
+        "OYYYYYYYYYO.",
+        "OYYYYYYYYSO.",
+        ".OYYYYYYSO..",
+        "..OYYYYSO...",
+        "..OOOOOOO...",
+        "..CCCCCCC...",
+    ];
+    draw_emoji_sprite(buf, x0, y0, 2, &SPRITE, cuff);
+}
+
+fn draw_coop_code_by_banner(buf: &mut [u8], coder: &str) {
+    let accent = match coder {
+        "maru3" => [56, 189, 248],
+        "robo" => [52, 211, 153],
+        _ => return,
+    };
+    let x = CB_LINEUP_X;
+    let y = CB_LINEUP_Y;
+    let w = CB_LINEUP_W;
+    let h = CB_LINEUP_H;
+    fill_rect(buf, x, y, w, h, [12, 16, 28], 238);
+    fill_rect(buf, x, y, w, 2, accent, 230);
+    fill_rect(buf, x, y + h - 2, w, 2, accent, 140);
+
+    draw_hand_up(buf, x + w - 34, y + (h - 28) / 2, accent);
+
+    let label = "CODE BY LOCAL LLMs".to_string();
+    let max_text_w = (w - 92).max(80);
+    let tw = crate::nukumi_outfit::text_width_cjk(&label).min(max_text_w);
+    let text_x = x + 44 + (max_text_w - tw).max(0) / 2;
+    crate::nukumi_outfit::draw_ui_text_fit(
+        buf,
+        WIDTH as i32,
+        HEIGHT as i32,
+        text_x,
+        y + (h - 20) / 2,
+        &label,
+        [241, 245, 249],
+        max_text_w,
+    );
+}
+
 fn draw_cb_lineup(buf: &mut [u8], speaker: &str, model: &str) {
+    if !crate::selfportrait::is_big_scroll() {
+        if let Some(c) = crate::selfportrait::coop_now(std::time::Instant::now()) {
+            if c.coder == "maru3" || c.coder == "robo" {
+                draw_coop_code_by_banner(buf, &c.coder);
+                return;
+            }
+        }
+    }
     draw_cb_rows(buf, &cb_rows_now(speaker, model));
 }
 
