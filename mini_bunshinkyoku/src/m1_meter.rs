@@ -812,7 +812,7 @@ pub fn draw(buf: &mut [u8], frame_idx: u64) {
     }
     if stamp_on() {
         let (latest, _) = current_labels();
-        paint_build_stamp(buf, &latest);
+        paint_build_stamp(buf, latest.strip_suffix(" JST").unwrap_or(&latest));
     }
 }
 

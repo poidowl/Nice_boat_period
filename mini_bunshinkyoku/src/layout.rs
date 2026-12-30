@@ -1,5 +1,5 @@
 //! T-45 stage layout (P, 12/5):
-//! * left column: the live code as it is written
+//! * left column: Genesis Drama during the live trio show
 //! * centre column: the two comedians' finished (and in-progress) artefacts, with their bilingual captions
 //! * right column: today's whole studio (desk, camera pan and zoom, guest, prop, panda, Mac and PC or their drawings),
 //!   drawn by the same code slid right (P, 12/5); the M1 status display stays as it is, over a flat strip

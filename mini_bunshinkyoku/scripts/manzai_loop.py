@@ -78,6 +78,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import autonomy_client as ac  # noqa: E402
+import manzai_drama as drama
 import manzai_coop as cp  # noqa: E402
 import manzai_comments as cm  # noqa: E402
 import manzai_guard as guard  # noqa: E402
@@ -1291,6 +1292,7 @@ class Show:
     def __init__(self, args, brains: dict[str, Brain] | None = None, spool: Spool | None = None):
         self.a = args
         self.work = Path(args.work)
+        self.drama = drama.Lab(self.work)
         self.brains = brains or {
             "robo": Brain("robo", args.robo_url, args.robo_model, "PC", args.timeout,
                           args.robo_cb_model, args.robo_spec, work=self.work,
@@ -2144,11 +2146,28 @@ class Show:
         except OSError:
             pass
 
+    def _drama_local(self):
+        return (not self.a.no_mc and not getattr(self.a, "no_mc_llm", False)
+                and not self.mc_brain.enabled()
+                and not (self.work / "mc_llm.off").exists()
+                and os.getenv("MANZAI_MC_LLM", "1").lower() not in ("0", "off", "false", "no")
+                and not (self.work / "genesis_drama.off").exists())
+
     def _maybe_mc_chime(self, topic: str) -> None:
         """コード更新・裏側イベント・定期合いの手（--mc-every）があれば、Mac の発話直後に司会ぬくみが1文実況する。"""
         self._mac_spoke_count = getattr(self, "_mac_spoke_count", 0) + 1
         if self.night_sleep_on():
             self._pending_mc_code = None
+            return
+        if not self.mc_llm_on() and self._drama_local():
+            every = int(getattr(self.a, "mc_every", 4) or 0)
+            if every > 0 and self._mac_spoke_count % every == 0 and self._pending_mc_code:
+                ev, self._pending_mc_code = self._pending_mc_code, None
+                scene = self.drama.plan(ev.get("edit_added") or [])
+                if scene:
+                    line, en = drama.short_line(scene)
+                    seq = self.say_mc(line, topic, kind="llm", en=en)
+                    self.drama.queue(seq, "mc", line, scene)
             return
         if not self.mc_llm_on() or not self.mc_brain.available():
             return
@@ -2173,7 +2192,12 @@ class Show:
                 out_ja="視聴者向けに日本語+英語へ要約中...",
                 out_en="Summarizing diff for viewers...",
             )
+            lab = getattr(self, "drama", None)
+            scene = lab.plan(code_ev.get("edit_added") or []) if lab else None
+            if scene:
+                recent_banter = [f"{SPEAKER[k]}: {t}" for k, t in lab.pair]
             line, en_line = self.mc_brain.narrate_code_change_bilingual(
+                **({"stage_note": drama.instruction(scene)} if scene and scene["arm"] == "CUE" else {}),
                 title_ja=code_ev.get("title_ja") or "",
                 theme=code_ev.get("theme") or "",
                 layer=code_ev.get("layer") or "",
@@ -2199,7 +2223,9 @@ class Show:
                     out_en=(en_line or "MC narration sent")[:64],
                 )
                 self.log("mc_llm", text=line, en=en_line, layer=code_ev.get("layer") or "", summary=sm, **self.mc_brain.last_meta)
-                self.say_mc(line, topic, kind="llm")
+                seq = self.say_mc(line, topic, kind="llm", en=en_line)
+                if scene:
+                    lab.queue(seq, "mc", line, scene)
             elif self.mc_brain.last_meta and not self.mc_brain.last_meta.get("ok"):
                 self.log("mc_llm_skip", layer=code_ev.get("layer") or "", **self.mc_brain.last_meta)
             return
@@ -2777,6 +2803,13 @@ class Show:
     def gen_line(self, k: str, role: str | None, topic: str, extra="") -> dict | None:
         """英語で生成→掃除。最大 retries 回やり直し。ダメなら None。関西弁への訳しは air_llm でする。
         autonomy_url 有効時の PC ターンは GALLERIA cassette-mcp (/api/autonomy/turn) を優先し、失敗時は既存フローへフォールバック。"""
+        lab = getattr(self, "drama", None)
+        cue = lab.cue() if lab and not self.night_sleep_on() else None
+        hook = hook_ja = ""
+        if cue and cue["arm"] == "CUE":
+            target = cue["target"]
+            hook = f"Host handoff: riff on {target.lower()} with a fresh twist. "
+            hook_ja = "司会の振りを受けて" + {"COLOR":"色", "MOTION":"動き", "SHAPE":"形"}[target] + "でひとボケ。"
         if (k == "robo" and getattr(self, "autonomy", None) is not None and self.autonomy.enabled()
                 and not getattr(self, "_skip_autonomy_once", False)):
             brain, standin = self.brain_for(k)
@@ -2823,6 +2856,7 @@ class Show:
                 note_ja = ""
             if note_ja:
                 auto_input = f"{prev_txt}\n{note_ja}" if prev_txt else note_ja
+            auto_topic += hook_ja
             ares = self.autonomy.turn(
                 input_text=auto_input,
                 speaker=prev_sp,
@@ -2892,6 +2926,7 @@ class Show:
             if is_quark:
                 self.chronicle.ensure_warmup(brain.url, brain.model, should_stop=self.stop.stopped, gate=brain.gate)
                 system, user = self.prompt_for_quark(k, topic)
+                user = hook + user
                 if plan["think"]:
                     system += " Think in 1 short sentence first."
                 if attempt == 0:
@@ -2900,6 +2935,7 @@ class Show:
                         return long_hit
             else:
                 system, user = self.prompt_for(k, role, topic, extra, beep)
+                user = hook + user
             is_vis_gemma = getattr(brain, "is_vision_gemma", lambda: False)()
             user_payload: str | list[dict] = user
             if k == "robo" and is_vis_gemma:
@@ -2933,7 +2969,7 @@ class Show:
                     + "Do not repeat old metaphors or previous lines. Plain English only, no markdown, no quotes."
                     + GINEIDEN_REFERENCE_EN
                 )
-                user_payload = _live_canvas_multimodal_content(self.work, stateless_user)
+                user_payload = _live_canvas_multimodal_content(self.work, hook + stateless_user)
             t_call = time.monotonic()
             toks_fn = getattr(brain, "line_max_tokens", None)
             temp_fn = getattr(brain, "line_temperature", None)
@@ -3383,6 +3419,11 @@ class Show:
                 "voice_breath_scale": 1.25,
             }
             spool_extra.update(vo)
+        lab = getattr(self, "drama", None)
+        cue = lab.cue() if lab else None
+        if cue and cue["arm"] == "CUE" and not self.night_sleep_on():
+            # Leave room for a change of subject, answer a shared motif quickly.
+            spool_extra["gap_ms"] = {"TURN": 280, "PICK UP": 130, "ECHO": 0}[cue["move"]]
         seq = self.spool.write(self.round, SPEAKER[k], r["text"], "llm", credit, topic, k, spool_extra)
         if seq is None:
             self.log("unicode_reject", stage="spool", speaker=SPEAKER[k])
@@ -3399,6 +3440,8 @@ class Show:
                  en=r.get("en", ""), en_beep=r.get("en_beep", ""), ttft_ms=r["ttft_ms"], gen_ms=r["gen_ms"], tok_s=r["tok_s"],
                  tok_s_src=r.get("tok_s_src", ""), surprise=r.get("surprise"), regen=r.get("regen", False),
                  simmer=r.get("simmer_level", 0), **vo)
+        if getattr(self, "drama", None):
+            self.drama.queue(seq, k, r["text"])
         self.lines.append((k, r["text"]))
         en_line = r.get("en") or ""
         self.en_lines.append((k, en_line))
@@ -3434,6 +3477,8 @@ class Show:
         """M1 側が落とした（禁止語・ファクトチェック・TTS拒否）行を見つけて、会話の記録から消す。
         戻り値は作り直す番 (key, role) の並び。"""
         self.spool.poll_acks()
+        if getattr(self, "drama", None):
+            self.drama.poll(self.spool.acks)
         redo = []
         for seq in list(self.inflight):
             st = (self.spool.acks.get(seq) or {}).get("status")
@@ -4113,6 +4158,8 @@ class Show:
                 self.log("lc_coop", phase=st.get("phase"), result=st.get("result"), theme=st.get("theme"),
                          turns=st.get("turns"), turn=st.get("turn"), rolled_back=st.get("rolled_back"))
                 self.publish_tmp_heartbeat()
+                if self._drama_local() and st.get("result") == "turns" and st.get("edit_added"):
+                    self._pending_mc_code = {"edit_added": list(st["edit_added"])[:12]}
                 if self.mc_llm_on():
                     if st.get("arena_verdict_ja"):
                         self._pending_mc_action = (

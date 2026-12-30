@@ -715,6 +715,7 @@ class McBrain:
         added_lines: list[str] | None = None,
         code_lines: int = 0,
         recent_banter: list[str] | None = None,
+        stage_note: tuple[str, str] = ("", ""),
         force: bool = False,
     ) -> tuple[str | None, str]:
         """音声用の関西弁解説(1文)と、左カラム LIVE DIFFS 用の英語『作用・効果』解説(1行)を返す。"""
@@ -740,6 +741,8 @@ class McBrain:
                 en_parts.append("Snippets:\n" + "\n".join(snippets[:6]))
             if banter:
                 en_parts.append("Recent banter:\n" + "\n".join(banter))
+            if stage_note[0]:
+                en_parts.append(stage_note[0])
             en_parts.append(
                 "Explain the visible or gameplay EFFECT of this change (NO filenames, variable names, or line counts) "
                 "in ONE short energetic English sentence (under 15 words)."
@@ -761,6 +764,8 @@ class McBrain:
             self._last_spoke = time.monotonic()
             self.last_meta = {"mode": "narrate_code_change", "ok": True, **meta}
             return ja_clean, en_clean
+        if stage_note[1]:
+            parts.append(stage_note[1])
         parts.append(
             "コードのファイル名・変数名・関数名・行数は絶対に出さず、『どういう作用・効果があるか』を次の2行だけ出力して：\n"
             "JA: 画面や勝負がどう変わるか・どんな狙いの作用かを視聴者にわかりやすく自然な関西弁1文(50文字以内)\n"
