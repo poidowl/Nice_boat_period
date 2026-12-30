@@ -1564,7 +1564,7 @@ impl StageWorld {
                     buf,
                     gx,
                     gy,
-                    if self.wide_lens_on { g_scale * 0.60 } else { g_scale },
+                    if self.wide_lens_on { g_scale * 0.15 } else { g_scale },
                     &self.guest_gene_spec,
                     is_guest,
                     blink,
