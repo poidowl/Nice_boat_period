@@ -1060,7 +1060,7 @@ def live_studio_sync_en(work, *, quark_insight: str = "") -> str:
             lines.append("- Concrete Code Tokens on Screen: " + ", ".join(anchors) + " (anchor any joke or metaphor to a concrete token!)")
             mitate_en = mm.format_mitate_hints_en(anchors)
             if mitate_en:
-                lines.append(f"- Street-Level Mitate Visual Hooks (NEVER recite raw camelCase aloud; roast what it looks like!): {mitate_en}")
+                lines.append(f"- 銀英伝 Mitate Visual Hooks (NEVER recite raw camelCase aloud; roast what it looks like!): {mitate_en}")
     if d["recent_diffs"]:
         lines.append("- Latest Code Diffs: " + " | ".join(d["recent_diffs"]))
     if d["browser_health"]:
