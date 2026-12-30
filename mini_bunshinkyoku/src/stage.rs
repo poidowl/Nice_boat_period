@@ -1463,10 +1463,6 @@ impl StageWorld {
         };
         let rx = view_x(self.robo_x, self.camera_x) + dx;
         let ry = self.robo_y as i32 + company_bow_dy;
-        if fleet_on {
-            crate::fleet::mac(buf, nx, ny, self.nukumi_scale * MAC_SIZE_BOOST);
-            crate::fleet::pc(buf, rx, ry, self.robo_scale, studio_left);
-        }
         let mac_avatar = !fleet_on
             && avatar_live
             && self.avatars.draw(
@@ -1479,7 +1475,7 @@ impl StageWorld {
                 if is_nukumi { jaw_target } else { 0.0 },
             );
         let eff_cast_mood = if self.night_sleep_on { ActingMood::SleepySink } else { cue.mood };
-        if !mac_avatar {
+        if !fleet_on && !mac_avatar {
             draw_nukumi(
                 buf,
                 nx,
@@ -1509,7 +1505,7 @@ impl StageWorld {
                 255,
                 if is_robo { jaw_target } else { 0.0 },
             );
-        if !pc_avatar {
+        if !fleet_on && !pc_avatar {
             let mut sleepy_cue_buf;
             let eff_robo_cue = if self.night_sleep_on {
                 sleepy_cue_buf = cue.clone();
@@ -1610,6 +1606,71 @@ impl StageWorld {
         // that picture. Spill is covered, then the thinking columns and the HUD sit in
         // screen space so they do not pan or zoom.
         self.apply_viewfinder_zoom(buf, view_dx, overscan);
+        if fleet_on {
+            self.draw_fleet_reference(
+                buf, view_dx, company_bow_dy, frame_idx, blink, is_nukumi, is_robo,
+                mouth_open, state, cue, eff_cast_mood,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_fleet_reference(
+        &self,
+        buf: &mut [u8],
+        view_dx: i32,
+        bow_y: i32,
+        frame_idx: u64,
+        blink: bool,
+        is_nukumi: bool,
+        is_robo: bool,
+        mouth_open: f32,
+        state: AirState,
+        cue: &SceneCue,
+        mac_mood: ActingMood,
+    ) {
+        // In the ensemble shot the photographic center is fixed. On a speaker
+        // pan, move the whole reference to that face without changing its shape.
+        let pan = (self.camera_x - GUEST_MARK_X) / (ROBO_MARK_X - GUEST_MARK_X);
+        let reference_pan = 576.0 + pan * if pan < 0.0 { 83.0 } else { 129.0 };
+        let frame = crate::fleet::ReferenceFrame::new(
+            CROP_CENTRE_X + view_dx,
+            CROP_HALF_W,
+            reference_pan,
+            self.camera_zoom / ZOOM_PULL,
+            bow_y,
+        );
+        // These costume layers already contain the approved perspective. The
+        // studio lens has run, and the MC and screen-space UI still draw later.
+        frame.draw(buf);
+
+        // Match the coordinates of the approved faces on the original plane.
+        let mac_face = frame.scale * (142.0 / 144.0);
+        let mac_cast = mac_face / 0.88;
+        let nx = frame.x(422.0) + 72.0 * mac_face - 57.0 * mac_cast;
+        let ny = frame.y(263.0) - 33.0 * mac_face - 47.0 * mac_cast;
+        draw_nukumi(
+            buf, nx.round() as i32, ny.round() as i32, mac_cast / MAC_SIZE_BOOST,
+            is_nukumi || self.night_sleep_on, blink,
+            if is_nukumi { mouth_open } else { 0.0 }, mac_mood, frame_idx, true,
+        );
+
+        let pc_face = frame.scale * (171.0 / 132.0);
+        let pc_cast = pc_face / 0.94;
+        let rx = frame.x(619.0) + 66.0 * pc_face + 60.0 * pc_cast;
+        let ry = frame.y(277.0) - 24.0 * pc_face - 51.0 * pc_cast;
+        let mut sleepy_cue;
+        let pc_cue = if self.night_sleep_on {
+            sleepy_cue = cue.clone();
+            sleepy_cue.mood = ActingMood::SleepySink;
+            &sleepy_cue
+        } else {
+            cue
+        };
+        draw_robo_anka(
+            buf, rx.round() as i32, ry.round() as i32, pc_cast, is_robo, blink,
+            mouth_open, state, pc_cue, frame_idx, true,
+        );
     }
 
     /// T-45: left = live code, centre = artefacts, right = Mac & PC, MC pops up in the centre.
@@ -2272,6 +2333,11 @@ impl Pen<'_> {
         self.shape(cx, cy, rx, ry, 0.0, deg, true, c, a);
     }
 
+    fn lower_ellipse(&mut self, cx: f32, cy: f32, rx: f32, ry: f32, cut: f32, c: [u8; 3]) {
+        let first_row = (self.oy + cut * self.k).ceil() as i32;
+        self.shape_from_row(cx, cy, rx, ry, 0.0, 0.0, true, c, 255, first_row);
+    }
+
     fn circle(&mut self, cx: f32, cy: f32, r: f32, c: [u8; 3], a: u8) {
         self.shape(cx, cy, r, r, 0.0, 0.0, true, c, a);
     }
@@ -2287,6 +2353,11 @@ impl Pen<'_> {
     /// `deg`. One test per pixel centre, no anti-aliasing (same look as the rest of the stage).
     #[allow(clippy::too_many_arguments)]
     fn shape(&mut self, cx: f32, cy: f32, hw: f32, hh: f32, r: f32, deg: f32, ellipse: bool, c: [u8; 3], a: u8) {
+        self.shape_from_row(cx, cy, hw, hh, r, deg, ellipse, c, a, 0);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn shape_from_row(&mut self, cx: f32, cy: f32, hw: f32, hh: f32, r: f32, deg: f32, ellipse: bool, c: [u8; 3], a: u8, first_row: i32) {
         let k = self.k;
         let (sx, sy) = (self.ox + cx * k, self.oy + cy * k);
         let (hw, hh) = (hw * k, hh * k);
@@ -2298,7 +2369,7 @@ impl Pen<'_> {
         let reach = (hw * hw + hh * hh).sqrt() + 1.0;
         let x0 = ((sx - reach).floor() as i32).max(0);
         let x1 = ((sx + reach).ceil() as i32).min(WIDTH as i32 - 1);
-        let y0 = ((sy - reach).floor() as i32).max(0);
+        let y0 = ((sy - reach).floor() as i32).max(first_row).max(0);
         let y1 = ((sy + reach).ceil() as i32).min(HEIGHT as i32 - 1);
         for y in y0..=y1 {
             for x in x0..=x1 {
@@ -2425,8 +2496,12 @@ fn draw_nukumi(
     // Mouth: the lopsided smirk (a lit ellipse with its top cut away by the screen colour). While she talks
     // it opens downward with the voice; at rest the tongue peeks out of the corner.
     let lip = if rage { hex(0xF87171) } else { glow };
-    p.ellipse(126.0, 106.0, 17.0, 10.0, -10.0, lip, 255);
-    p.ellipse(121.0, 99.0, 22.0, 10.0, -10.0, if fleet { [56, 71, 85] } else { screen }, 255);
+    if fleet {
+        p.lower_ellipse(126.0, 106.0, 17.0, 10.0, 103.0, lip);
+    } else {
+        p.ellipse(126.0, 106.0, 17.0, 10.0, -10.0, lip, 255);
+        p.ellipse(121.0, 99.0, 22.0, 10.0, -10.0, screen, 255);
+    }
     let open = if active { mouth_open.clamp(0.0, 1.0) } else { 0.0 };
     if open > 0.02 {
         p.ellipse(127.0, 108.0, 16.0, 4.0 + 10.0 * open, -10.0, lip, 255);
@@ -2632,10 +2707,16 @@ fn draw_robo_anka(
 
     // Mouth: an open LED smile (half an ellipse under a lit upper lip). Its depth follows the voice.
     let o = if active { 0.55 + 0.6 * mouth_open.clamp(0.0, 1.0) } else { 1.0 };
-    p.ellipse(100.0, 122.0, 20.0, 17.0 * o, 0.0, glow, 255);
-    p.ellipse(100.0, 123.0, 16.0, 13.0 * o, 0.0, hex(0x0A0B10), 255);
-    p.ellipse(100.0, 122.0 + 9.0 * o, 9.0, 5.0 * o.min(1.0), 0.0, hex(0xFF6B81), 255);
-    p.rrect(76.0, 104.0, 48.0, 18.0, 0.0, panel, 255);
+    if fleet {
+        p.lower_ellipse(100.0, 122.0, 20.0, 17.0 * o, 122.0, glow);
+        p.lower_ellipse(100.0, 123.0, 16.0, 13.0 * o, 123.0, hex(0x0A0B10));
+        p.lower_ellipse(100.0, 122.0 + 9.0 * o, 9.0, 5.0 * o.min(1.0), 122.0, hex(0xFF6B81));
+    } else {
+        p.ellipse(100.0, 122.0, 20.0, 17.0 * o, 0.0, glow, 255);
+        p.ellipse(100.0, 123.0, 16.0, 13.0 * o, 0.0, hex(0x0A0B10), 255);
+        p.ellipse(100.0, 122.0 + 9.0 * o, 9.0, 5.0 * o.min(1.0), 0.0, hex(0xFF6B81), 255);
+        p.rrect(76.0, 104.0, 48.0, 18.0, 0.0, panel, 255);
+    }
     p.rrect(80.0, 120.0, 40.0, 3.0, 1.0, glow, 255);
 
     if !fleet {

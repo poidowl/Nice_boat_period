@@ -8,6 +8,9 @@ use std::sync::{
 use crate::layout::CENTRE_W;
 use crate::stage::{blend_px, fill_rect, FPS};
 
+mod reference;
+pub(crate) use reference::ReferenceFrame;
+
 static SWITCHES: OnceLock<(PathBuf, PathBuf)> = OnceLock::new();
 static ENV_ON: OnceLock<bool> = OnceLock::new();
 static ON: AtomicBool = AtomicBool::new(false);
@@ -134,195 +137,6 @@ pub(crate) fn star_chart(buf: &mut [u8], frame: u64, studio_left: i32) {
     }
 }
 
-// Faces and gestures are composited afterward. Coordinates share the actor's anchor and scale.
-fn armor(buf: &mut [u8], x: i32, y: i32, scale: f32, points: &[(i32, i32)], color: [u8; 3]) {
-    let mut verts = [(0, 0); 8];
-    let polygon = &mut verts[..points.len()];
-    for ((px, py), &(u, v)) in polygon.iter_mut().zip(points) {
-        *px = x + (u as f32 * scale).round() as i32;
-        *py = y + (v as f32 * scale).round() as i32;
-    }
-    let top = polygon.iter().map(|p| p.1).min().unwrap_or(0);
-    let bottom = polygon.iter().map(|p| p.1).max().unwrap_or(0);
-    for row in top..bottom {
-        let mut left = i32::MAX;
-        let mut right = i32::MIN;
-        for (&(ax, ay), &(bx, by)) in polygon.iter().zip(polygon.iter().cycle().skip(1)) {
-            if (ay.min(by)..ay.max(by)).contains(&row) {
-                let edge = ax + (row - ay) * (bx - ax) / (by - ay);
-                left = left.min(edge);
-                right = right.max(edge);
-            }
-        }
-        // Like the face, keep overscan pixels until the camera crops the scene.
-        if left <= right {
-            fill_rect(buf, left, row, right - left + 1, 1, color, 255);
-        }
-    }
-}
-
-pub(crate) fn mac(buf: &mut [u8], x: i32, y: i32, scale: f32) {
-    // The pale side planes flare toward the near, right-hand bow.
-    let panels: &[(&[(i32, i32)], [u8; 3])] = &[
-        (
-            &[
-                (-167, 37),
-                (-101, 32),
-                (33, 64),
-                (147, 136),
-                (134, 186),
-                (22, 190),
-                (-161, 70),
-            ],
-            [56, 71, 85],
-        ),
-        (
-            &[
-                (-162, 40),
-                (-104, 34),
-                (31, 65),
-                (153, 115),
-                (29, 154),
-                (-156, 60),
-            ],
-            [181, 192, 197],
-        ),
-        (
-            &[(-150, 51), (-96, 49), (102, 132), (52, 145), (-148, 60)],
-            [126, 146, 161],
-        ),
-        (
-            &[(-148, 26), (-95, 23), (-64, 42), (-74, 49), (-148, 44)],
-            [119, 141, 159],
-        ),
-        (
-            &[(-145, 28), (-99, 24), (-74, 41), (-116, 45)],
-            [216, 223, 226],
-        ),
-        (
-            &[
-                (-21, 95),
-                (35, 60),
-                (120, 78),
-                (153, 115),
-                (137, 181),
-                (12, 181),
-            ],
-            [158, 175, 187],
-        ),
-        (
-            &[
-                (-9, 98),
-                (32, 72),
-                (108, 86),
-                (132, 112),
-                (114, 163),
-                (16, 163),
-            ],
-            [56, 71, 85],
-        ),
-        (
-            &[(14, 169), (132, 166), (128, 181), (19, 180)],
-            [193, 202, 203],
-        ),
-    ];
-    for &(points, color) in panels {
-        armor(buf, x, y, scale, points, color);
-    }
-}
-
-pub(crate) fn pc(buf: &mut [u8], x: i32, y: i32, scale: f32, studio_left: i32) {
-    // Olive machinery blocks lead down toward a broad, squared near bow.
-    let panels: &[(&[(i32, i32)], [u8; 3])] = &[
-        (
-            &[
-                (170, 41),
-                (101, 38),
-                (20, 61),
-                (-138, 130),
-                (-139, 183),
-                (-41, 199),
-                (164, 75),
-            ],
-            [36, 47, 40],
-        ),
-        (
-            &[
-                (167, 43),
-                (100, 39),
-                (17, 64),
-                (-136, 131),
-                (-51, 148),
-                (157, 64),
-            ],
-            [116, 131, 104],
-        ),
-        (
-            &[
-                (158, 55),
-                (95, 52),
-                (15, 87),
-                (-83, 130),
-                (-44, 140),
-                (153, 66),
-            ],
-            [71, 91, 73],
-        ),
-        (
-            &[(158, 27), (101, 27), (80, 43), (85, 57), (158, 58)],
-            [118, 131, 106],
-        ),
-        (&[(150, 36), (105, 36), (98, 42), (150, 46)], [68, 84, 65]),
-        (&[(150, 51), (100, 51), (100, 57), (150, 59)], [70, 88, 67]),
-        (
-            &[
-                (-149, 104),
-                (-98, 73),
-                (-26, 68),
-                (11, 96),
-                (11, 169),
-                (-45, 187),
-                (-149, 177),
-            ],
-            [102, 121, 94],
-        ),
-        (
-            &[
-                (-122, 106),
-                (-96, 85),
-                (-31, 82),
-                (0, 103),
-                (-5, 171),
-                (-118, 171),
-            ],
-            [39, 48, 42],
-        ),
-    ];
-    for &(points, color) in panels {
-        armor(buf, x, y, scale, points, color);
-    }
-    // Antenna cluster rises from the aft machinery, clear of the bow face.
-    let point = |u: i32, v: i32| {
-        (
-            x + (u as f32 * scale).round() as i32,
-            y + (v as f32 * scale).round() as i32,
-        )
-    };
-    for (base, tip) in [
-        ((108, 31), (102, 1)),
-        ((119, 29), (118, -10)),
-        ((130, 30), (135, -3)),
-        ((141, 32), (149, 10)),
-    ] {
-        let foot = point(base.0, base.1);
-        let tip = point(tip.0, tip.1);
-        line(buf, foot, tip, [206, 216, 204], 255, studio_left);
-        if (studio_left..studio_left + CENTRE_W).contains(&tip.0) {
-            blend_px(buf, tip.0, tip.1, [241, 245, 220], 255);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -337,11 +151,15 @@ mod tests {
     #[ignore]
     fn dump_fleet_preview() {
         let dir = std::env::var("FLEET_PREVIEW_DIR").expect("set FLEET_PREVIEW_DIR");
-        let render = |on, speaker, mouth| {
+        let render = |on, speaker, mouth, blocking| {
             let mut world = StageWorld::new();
             world.set_layout_on_for_test(true);
             let mut buf = vec![0; FRAME_BYTES];
-            for frame in 1..=45 {
+            let cue = SceneCue {
+                blocking,
+                ..SceneCue::default()
+            };
+            for frame in 1..=65 {
                 ON.store(on, Ordering::Relaxed);
                 world.step_and_render(
                     &mut buf,
@@ -349,18 +167,23 @@ mod tests {
                     frame,
                     speaker,
                     mouth,
-                    &SceneCue::default(),
+                    &cue,
                     None,
                     OTHER_LINE_BRAIN,
                 );
             }
             buf
         };
-        for (cast, speaker) in [("mac", "Mac"), ("pc", "PC")] {
-            let off = render(false, speaker, 0.7);
-            let on = render(true, speaker, 0.7);
-            let closed = render(true, speaker, 0.0);
-            let face_band = 370 * WIDTH * 3..440 * WIDTH * 3;
+        use crate::stage::StageBlocking;
+        for (cast, speaker, blocking) in [
+            ("mac", "Mac", StageBlocking::Standard),
+            ("pc", "PC", StageBlocking::Standard),
+            ("wide", "Mac", StageBlocking::Wide),
+        ] {
+            let off = render(false, speaker, 0.7, blocking);
+            let on = render(true, speaker, 0.7, blocking);
+            let closed = render(true, speaker, 0.0, blocking);
+            let face_band = 235 * WIDTH * 3..370 * WIDTH * 3;
             assert!(
                 on[face_band.clone()] != closed[face_band],
                 "bow mouth should animate"
@@ -381,8 +204,7 @@ mod tests {
         let start = std::time::Instant::now();
         for f in 0..600 {
             star_chart(&mut frame, f, STUDIO_X0);
-            mac(&mut frame, 985, 265, 0.95);
-            pc(&mut frame, 1137, 265, 0.9, STUDIO_X0);
+            ReferenceFrame::new(1067, 203, 576.0, 1.0, 0).draw(&mut frame);
             std::hint::black_box(&frame);
         }
         println!(
