@@ -246,8 +246,8 @@ class ManzaiMasteryUnitTest(unittest.TestCase):
             cp.save_state(work, st)
             sync_txt = cp.live_studio_sync_en(work)
             self.assertIn("Live Show Stakes:", sync_txt)
-            self.assertIn("Street-Level Mitate Visual Hooks", sync_txt)
-            self.assertIn("konnyaku", sync_txt)
+            self.assertIn("銀英伝 Mitate Visual Hooks", sync_txt)
+            self.assertIn("a visually matching place or distinctive term you remember from 銀英伝", sync_txt)
 
         # 3) 上方の芸検問: ボケ役割崩壊・優等生ぬる相槌・強い決め語尾2連打を水際阻止
         self.assertEqual(
