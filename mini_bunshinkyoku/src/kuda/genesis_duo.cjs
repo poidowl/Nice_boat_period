@@ -1,5 +1,5 @@
 // Auto-generated from poidowl/TTS-LABO (carbon/manzai-duo-genesis) — 0 B human audio.
-// Must be evaluated after sparkless_v2.cjs so global sparklessV2() is defined.
+// Both scores read the active Genesis decoder before rendering.
 "use strict";
 
 (() => {
@@ -3110,7 +3110,7 @@ return { VesselTangent, VesselFlowOp, auditVesselFlowPrivacy };
 
 const Fs01Mod = (() => {
 const { BIN_HZ, N_ENV, SR } = OpAlgMod;
-const sparkless132 = sparklessV2();
+
 /**
  * Pure-JS FS01 (132 B / 10 ms) Vocal Compiler & Unmodified Sparkless v2 Driver.
  *
@@ -3617,7 +3617,8 @@ function compileFramesToFs01_132(frames, vessel = null, opts = {}) {
 function renderFs01Sparkless(fs01Bytes, vessel = null, opts = {}) {
   const depthScale = Number.isFinite(vessel?.depthScale) ? vessel.depthScale : 1.0;
   const seed = Number.isFinite(opts.seed) ? opts.seed : 108;
-  const raw = sparkless132(fs01Bytes, {
+  const raw = module.exports()(fs01Bytes, {
+    connectHarmonics: false, // retain the seats’ original phases
     glottalDepth: clamp(0.42 * depthScale, 0.0, 0.85),
     plosiveGuard: opts.plosiveGuard ?? false,
     residualScale: 0.92,
@@ -4412,6 +4413,13 @@ process.stdin.on("data", (chunk) => {
     pending = pending.slice(nl + 1);
     if (!line) continue;
     try {
+      if (line.startsWith("FS:")) {
+        const pcm = module.exports()(Buffer.from(line.slice(3), "hex"), {
+          glottalDepth: 0, residualScale: 1, plosiveGuard: false, connectHarmonics: true
+        });
+        writeOk({pcm, tuples: [], totalFrames: pcm.length / 480});
+        continue;
+      }
       const req = JSON.parse(line);
       const res = synthesize(req);
       if (res) writeOk(res);

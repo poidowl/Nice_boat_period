@@ -5,7 +5,7 @@
 #[path = "summit.rs"]
 mod summit;
 #[path = "genesis_duo.rs"]
-mod genesis_duo;
+pub(super) mod genesis_duo;
 
 /// One host score for ordinary lines, mixed-language spans and myna reactions.
 pub fn live_mc(

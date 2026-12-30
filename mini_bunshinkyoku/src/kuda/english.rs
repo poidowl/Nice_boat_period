@@ -1,11 +1,11 @@
-//! Zero-dependency pure-Rust English G2P & stress-timed phonetic `KOE1` (`52 Bytes / 10 ms`)
+//! Rust English G2P & stress-timed phonetic `KOE1` (`52 Bytes / 10 ms`)
 //! voice synthesizer for the 22:00–06:00 JST Overnight English Broadcast (`おやすみ英語深夜便`).
 //!
 //! Renders true English vowels (including `/æ/`, `/ʌ/`, `/ə/` schwa reduction, rhotic `/ɜɹ/`
 //! with low `F3 = 1720 Hz`, and gliding diphthongs `/eɪ, aɪ, ɔɪ, aʊ, oʊ/`) plus epenthesis-free
 //! onset and coda consonants (`/ɹ, l, θ, ð, f, v, s, z, ʃ, ʒ, tʃ, dʒ, p, t, k, b, d, g, m, n, ŋ/`)
 //! directly onto 52-byte `KOE1` frames for `PC`, `Mac`, and `司会` (`MC`), played through the
-//! station's unified `Astra / FS01` 24 kHz renderer with synchronized `MouthSpan` lip-sync.
+//! shared Genesis FS01 renderer at 48 kHz, downsampled to 24 kHz with synchronized `MouthSpan` lip-sync.
 
 use std::f64::consts::PI;
 use std::path::Path;
@@ -1980,7 +1980,11 @@ pub fn synth_english(
     let n = rows.len() * H;
     let use_fs01 = !work.join("duo_fs01.off").exists()
         && std::env::var("KOE_DUO_FS01").as_deref() != Ok("0");
-    let y = astra_fit::render_duo_line_dance_fs01(&rows, n, use_fs01)?;
+    let y = if use_fs01 {
+        night_fs01(&rows)?
+    } else {
+        astra_fit::render_duo_line_dance_fs01(&rows, n, false)?
+    };
     let peak = y.iter().map(|z| z.abs()).fold(0.0f32, f32::max);
     if peak < 1e-6 || !y.iter().all(|z| z.is_finite()) {
         return None;
@@ -2007,6 +2011,74 @@ pub fn synth_english(
         mora_starts_ms,
         mouth,
     })
+}
+
+// Convert the 10 ms KOE1 envelope, phases and noise density directly to
+// Genesis atoms. No intermediate waveform or pitch estimation.
+fn night_fs01(rows: &[Frame]) -> Option<Vec<f32>> {
+    use astra_fit::duo_astra_stage::{finish, minimum_phase_24k};
+    use std::fmt::Write;
+    let mut packet = Vec::with_capacity(16 + rows.len() * 132);
+    packet.extend_from_slice(b"FS01");
+    for v in [48000, rows.len() * 480, rows.len()] {
+        packet.extend_from_slice(&(v as u32).to_le_bytes());
+    }
+    let code = |v: f64| (210. + 40. * v.log10()).round().clamp(0., 255.) as u8;
+    let edge = |i: usize| ((400. * 30f64.powf(i as f64 / 36.) - 200.) / 50.).ceil() as usize;
+    let edges: [usize; 37] = std::array::from_fn(edge);
+    let (mut angle, mut prev) = (0., 0.);
+    for m in rows {
+        let mut row = [0u8; 132];
+        let f = hz(m);
+        // KOE1 advances before sample zero. FS01 stores phase at the
+        // hop centre, 120 samples into the voiced run at 24 kHz.
+        angle = if f == 0. { 0. } else { (angle + 0.005 * (prev + f)) % 1. };
+        prev = f;
+        let air: [f64; 12] = std::array::from_fn(|i| val(m[40 + i]));
+        let mut noise = [0.; 36];
+        // 50 Hz FS01 bins versus 24 kHz / 512 in the KOE1 noise density.
+        for (b, p) in noise.iter_mut().enumerate() {
+            for j in edges[b]..edges[b + 1] {
+                *p += (pow(interp(&air, erb(j as f64 * 50., 12, 11000.))) - pow(-95.)).max(0.) * 512. / 480.;
+            }
+        }
+        if f > 0. {
+            let env: [f64; 28] = std::array::from_fn(|i| val(m[4 + i]));
+            let phase = minimum_phase_24k(&env);
+            for k in 1..=(11000. / f) as usize {
+                let freq = f * k as f64;
+                let amp = pow(interp(&env, erb(freq, 28, 10800.)) / 2.) * ((11000. - freq) / 600.).min(1.);
+                // As in Genesis encode132, carry the energy above atom 24 in the residual.
+                if k > 24 {
+                    let b = (((freq + 200.) / 400.).ln() * 36. / 30f64.ln()) as usize;
+                    noise[b.min(35)] += amp * amp * 0.5;
+                    continue;
+                }
+                let off = 4 * (k - 1);
+                let phi = interp(&phase, freq * 512. / 24000.)
+                    + if k <= 8 { (m[31 + k] as f64 / 128. - 1.) * PI } else { -PI / 2. };
+                row[off..off + 2].copy_from_slice(&((freq * 4.).round() as u16).to_le_bytes());
+                row[off + 2] = code(amp);
+                row[off + 3] = (((angle + f / 24000.) * k as f64 + phi / (2. * PI)) * 256.).round() as i32 as u8;
+            }
+        }
+        for (b, p) in noise.iter().enumerate() { row[96 + b] = code(p.sqrt()); }
+        packet.extend_from_slice(&row);
+    }
+    let mut request = String::with_capacity(3 + 2 * packet.len());
+    request.push_str("FS:");
+    for byte in packet { write!(request, "{byte:02x}").ok()?; }
+    let body = super::solo::genesis_duo::call_worker(&request)?;
+    if body.len() != 9 + rows.len() * 480 * 4 || body[..5] != [1, 0, 0, 0, 0]
+        || u32::from_le_bytes(body[5..9].try_into().ok()?) as usize != rows.len()
+    {
+        return None;
+    }
+    let y: Vec<_> = body[9..].chunks_exact(8)
+        .map(|x| f32::from_le_bytes(x[..4].try_into().unwrap()))
+        .collect();
+    if !y.iter().all(|v| v.is_finite()) { return None; }
+    finish(rows, y)
 }
 
 fn fill_cons_air(dst: &mut [f64; 12], g_grid: &[f64; 12], center_hz: f64, width_oct: f64, peak_db: f64) {
@@ -2058,7 +2130,13 @@ mod tests {
         assert_eq!(u_pc.voice_route, "PC / EN-KOE1 Night");
         assert_eq!(u_mc.voice_route, "MC / EN-KOE1 Night");
         assert_eq!(u_mac.voice_route, "Mac / EN-KOE1 Night");
+        assert_ne!(u_pc.pcm, u_mac.pcm);
+        assert_ne!(u_mc.pcm, u_mac.pcm);
+        assert_ne!(u_pc.pcm, u_mc.pcm);
         for u in [&u_pc, &u_mc, &u_mac] {
+            assert_eq!(u.pcm.len(), 110_160); // pre-migration night clock
+            assert_eq!(u.mora_starts_ms, u_pc.mora_starts_ms);
+            assert_eq!(u.mouth, u_pc.mouth);
             assert_eq!(u.sr, 24000);
             assert!(u.pcm.len() > 24000, "utterance should span > 1 second");
             assert!(!u.mora_starts_ms.is_empty());

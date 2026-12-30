@@ -2,7 +2,8 @@
 //! adapter for the two Osaka Manzai seats (`Mac` = `maru3` ~246 Hz, `PC` = `robo` ~158 Hz).
 //!
 //! Uses a single stdin-bootstrapped warm Node worker running unmodified
-//! `sparkless_v2.cjs` + `genesis_duo.cjs` (0 B human audio, zero process-wide env mutation),
+//! active Genesis on_air/sparkless-connected.cjs (offline copy at 0229062)
+//! + `genesis_duo.cjs` (0 B human audio, zero process-wide env mutation),
 //! streaming `[u32le len][PROGRAM]` once over `stdin` to stay well under Linux
 //! `E2BIG` argument limits. Only explicit switches select a legacy voice.
 
@@ -19,14 +20,13 @@ use std::time::{Duration, Instant};
 
 const BOOT: &str = "let n=-1,b=Buffer.alloc(0);function g(c){b=Buffer.concat([b,c]);if(n<0&&b.length>=4){n=b.readUInt32LE(0);b=b.subarray(4);}if(n>=0&&b.length>=n){const s=b.subarray(0,n).toString('utf8'),r=b.subarray(n);process.stdin.off('data',g);eval(s);if(r.length)process.stdin.emit('data',r);}}process.stdin.on('data',g);";
 const PROGRAM: &str = concat!(
-    include_str!("sparkless_v2.cjs"),
     "\n",
     include_str!("duo_profile.cjs"),
     "\n",
     include_str!("genesis_duo.cjs")
 );
 
-const MAX_RESPONSE_BYTES: u64 = 13 + 400 * 12 + 3000 * 480 * 4;
+const MAX_RESPONSE_BYTES: u64 = 13 + 400 * 12 + 3600 * 480 * 4;
 const REQUEST_TIMEOUT: Duration = Duration::from_millis(6000);
 const SHORT_CACHE_CAP: usize = 32;
 
@@ -687,6 +687,16 @@ fn build_canonical_reading(raw_text: &str, tokens: &[String], expected_moras: us
 }
 
 fn spawn_worker() -> Option<WarmWorker> {
+    // Standalone installs without a Genesis release use the same pinned source.
+    // A broken installed release must never select a different engine.
+    let installed = std::env::var_os("HOME").map(std::path::PathBuf::from)?
+        .join(".local/share/nukumi-genesis/engines/Genesis.json").try_exists().ok()?;
+    let decoder = if installed {
+        concat!("const scoreWorker = true;\n", include_str!("kokoro_start.cjs"))
+    } else {
+        concat!(include_str!("sparkless_v2.cjs"), "\nconst standalone = module.exports; module.exports = () => standalone;")
+    };
+    let program = [decoder, PROGRAM].concat();
     let mut child = [
         "node",
         "/opt/homebrew/bin/node",
@@ -712,7 +722,7 @@ fn spawn_worker() -> Option<WarmWorker> {
     })?;
 
     let mut stdin = child.stdin.take()?;
-    let src_bytes = PROGRAM.as_bytes();
+    let src_bytes = program.as_bytes();
     let len_le = (src_bytes.len() as u32).to_le_bytes();
     if stdin.write_all(&len_le).is_err()
         || stdin.write_all(src_bytes).is_err()
@@ -726,8 +736,9 @@ fn spawn_worker() -> Option<WarmWorker> {
     Some(WarmWorker { child })
 }
 
-fn call_worker(payload: &str) -> Option<Vec<u8>> {
-    if payload.len() > 32768 || payload.contains('\n') {
+pub(in crate::kuda::synth::talk) fn call_worker(payload: &str) -> Option<Vec<u8>> {
+    let limit = if payload.starts_with("FS:") { 3 + (16 + 132 * 3600) * 2 } else { 32768 };
+    if payload.len() > limit || payload.contains('\n') {
         return None;
     }
     let start = Instant::now();
@@ -848,7 +859,9 @@ pub(super) fn render(
         target_clock_json,
     );
 
-    let cacheable = !local_profile && targets.is_empty() && base_events.len() <= 6;
+    let cacheable = !local_profile && targets.is_empty() && base_events.len() <= 6
+        && !std::env::var_os("HOME").is_some_and(|home|
+            Path::new(&home).join(".local/share/nukumi-genesis/engines/Genesis.json").exists());
     if cacheable {
         if let Some(hit) = SHORT_CACHE.with(|c| {
             c.borrow()

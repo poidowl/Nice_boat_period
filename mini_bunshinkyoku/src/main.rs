@@ -2364,7 +2364,7 @@ fn synth_utterance(
             .then(|| strip_factcheck_note(subtitle));
         solo::live_mc(spoken_kana, beep_readings, work_dir, myna, caption)
             .map_err(|reason| if myna.is_some() { reason } else { format!("summit_mc_rejected: {reason}") })?
-    } else if is_manzai && robot && (state == AirState::Live || masked) && solo::duo_enabled(work_dir) {
+    } else if robot && (state == AirState::Live || masked) && solo::duo_enabled(work_dir) {
         solo::duo_with_masks(speaker, spoken_kana, voice_override, work_dir, &opts, beep_readings)
             .ok_or("duo_render_rejected")?
     } else {
@@ -4945,11 +4945,12 @@ fn manzai_solo_preserves_masks_and_other_speakers() {
     std::fs::write(&rollback, "").unwrap();
     for who in ["Mac", "PC"] {
         let new = go(who, AirState::Live, &[], true);
-        let old = go(who, AirState::Live, &[], false);
+        let direct = go(who, AirState::Live, &[], false);
         let solo = solo::duo(who, kana, None, work, &bank.options_for(who)).unwrap();
         assert_eq!(new.samples, solo.pcm);
         assert_eq!(*new.mouth, solo.mouth);
-        assert_ne!(new.samples, old.samples);
+        assert_eq!(new.samples, direct.samples);
+        assert_eq!(new.mouth, direct.mouth);
         let masked = go(who, AirState::Beep, &["ぷりん"], true);
         let track = &masked.voice_track;
         assert_eq!(track.body, if who == "Mac" { "Mac / Summit" } else { "PC / Summit" });
@@ -5004,7 +5005,7 @@ fn manzai_solo_preserves_masks_and_other_speakers() {
         std::fs::remove_file(off).unwrap();
         std::fs::write(work.join("astra_duo.off"), "").unwrap();
         let fallback = go(who, AirState::Live, &[], true);
-        assert_eq!(fallback.samples, old.samples);
+        assert_eq!(fallback.samples, go(who, AirState::Live, &[], false).samples);
         assert_eq!(fallback.voice_track.body, "Neon");
         std::fs::remove_file(work.join("astra_duo.off")).unwrap();
     }

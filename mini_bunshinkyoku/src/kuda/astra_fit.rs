@@ -1819,7 +1819,10 @@ pub(super) mod duo_astra_stage {
         }
 
         let raw24 = play_duo_unified_24k(rows, n);
-        let mut y = apply_fs01_lowcore_stage(&raw24, rows, use_fs01);
+        finish(rows, apply_fs01_lowcore_stage(&raw24, rows, use_fs01))
+    }
+
+    pub(in crate::kuda::synth::talk) fn finish(rows: &[Frame], mut y: Vec<f32>) -> Option<Vec<f32>> {
 
         // 1) Neon 7-Stage Exact Unity-Magnitude High-Band Allpass Dispersion (2.75..5.85 kHz, Q=2.45)
         for f_ap in [2750.0, 3150.0, 3600.0, 4100.0, 4650.0, 5250.0, 5850.0] {
