@@ -2476,6 +2476,7 @@ pub struct LipInput<'a> {
 pub struct RustNukumi {
     assets: Arc<Assets>,
     outfit: Option<OutfitCursor>,
+    calendar_look: Option<nukumi_outfit::Look>,
     label_off: bool,
     mouth_w: [f32; MOUTH_KEYS.len()],
     open: f32,
@@ -3198,6 +3199,7 @@ impl RustNukumi {
         Self {
             assets,
             outfit,
+            calendar_look: None,
             label_off,
             mouth_w,
             open: 1.0,
@@ -3369,7 +3371,25 @@ impl RustNukumi {
         self.pose.sub_y = sub_y;
     }
 
+    // Keep the rotating cursor and its saved position intact during the two dates.
+    pub(crate) fn set_calendar_look(&mut self, key: Option<&'static str>) {
+        if self.calendar_look.map(|l| l.key) == key {
+            return;
+        }
+        let Some(cur) = self.outfit.as_ref() else { return };
+        let requested = key.and_then(nukumi_outfit::look_by_key);
+        let next = requested.unwrap_or_else(|| cur.look());
+        if let Some(assets) = load_look(&cur.paths.assets_dir, next.key) {
+            self.assets = assets;
+            self.calendar_look = requested;
+            eprintln!("[mini_bunshinkyoku] nukumi calendar: {}", next.key);
+        }
+    }
+
     pub fn look(&self) -> nukumi_outfit::Look {
+        if let Some(look) = self.calendar_look {
+            return look;
+        }
         self.outfit
             .as_ref()
             .map(|c| c.look())
@@ -3386,7 +3406,7 @@ impl RustNukumi {
         let Some(cur) = self.outfit.as_mut() else {
             return;
         };
-        if cur.note_script(script_id) {
+        if self.calendar_look.is_none() && cur.note_script(script_id) {
             if let Some(a) = load_look(&cur.paths.assets_dir, cur.key()) {
                 self.assets = a;
             }
