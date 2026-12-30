@@ -217,31 +217,13 @@ def extract_code_anchors(code: str, max_items: int = 5) -> list[str]:
 
 
 def translate_anchor_to_mitate(anchor: str) -> tuple[str, str]:
-    """真髄⑤『見立て芸』: 画面の Three.js / コード識別子をそのまま専門用語として棒読みさせず、
-    途中入場の初見視聴者が3秒で絵を思い浮かべて笑える『大阪の日常物・屋台グルメ』の見立てへ翻訳する。"""
-    a = (anchor or "").strip()
-    low = a.lower()
-    if not a:
+    """見立て芸: コード識別子から、モデル自身が覚えている銀英伝の地名・用語を引き出す。"""
+    if not (anchor or "").strip():
         return "", ""
-    if "torusknot" in low or "torus" in low:
-        return ("a tangled konnyaku knot or twisted donut", "おでんのねじりこんにゃく")
-    if "instancedmesh" in low:
-        return ("a rush-hour conveyor-belt sushi pileup", "満員御礼の回転寿司大渋滞")
-    if "sphere" in low or "icosa" in low or "dodeca" in low:
-        return ("a sizzling jumbo takoyaki ball", "屋台の大玉たこ焼き")
-    if "cylinder" in low or "capsule" in low or "cone" in low:
-        return ("an oden chikuwa tube or street pylon", "おでんのちくわ")
-    if "box" in low or "plane" in low or "ring" in low:
-        return ("a blocks-of-tofu street stall", "木綿豆腐の屋台")
-    if low.startswith("0x"):
-        return ("garish shopping-arcade neon paint", "商店街のド派手ネオン看板色")
-    if low.startswith("loop="):
-        return ("an overworked factory conveyor belt", "煙ふくフル回転コンベア")
-    if "stage." in low or "sin" in low or "cos" in low or "rot" in low:
-        return ("a rattling spin-cycle washing machine", "ガタガタ揺れる昭和の脱水洗濯機")
-    if "light" in low or "shader" in low or "emissive" in low or "material" in low:
-        return ("blinding festival-stall floodlights", "夜店の眩しすぎる裸電球")
-    return ("a handmade shopping-arcade contraption", "商店街の手作りカラクリ屋台")
+    return (
+        "a visually matching place or distinctive term you remember from 銀英伝",
+        "銀英伝の地名・用語から形に合う見立て",
+    )
 
 
 def format_mitate_hints_en(anchors: list[str]) -> str:
@@ -302,7 +284,7 @@ def build_live_appeal_stakes(
             f"（3秒訴求：人間ゼロで生制作中の「{t_ja or '新作'}」の理想と目の前の珍妙な出来栄えのギャップで初見客を3秒で掴め）",
         )
     return (
-        " 3-Second Cold-Viewer Hook: Hook any passerby within 3 seconds with a vivid first-person Osaka everyday scene "
+        " 3-Second Cold-Viewer Hook: Hook any passerby within 3 seconds with a vivid first-person scene using places or terms from 銀英伝 "
         "and shameless pride versus sharp common sense—zero dry textbook generalities!",
         f"（3秒訴求：一般論や解説を禁じ、「{t_ja or '身近な話'}」の実体験ボケと常識ツッコミの落差で初見客を一発で引き込め）",
     )
@@ -535,8 +517,8 @@ def plan_beat(
         if (anchors and mit_en) else ""
     )
     mitate_ja_clause = (
-        f"画面の専門用語は棒読みせず「{mit_ja}」のような身近な見立てで語れ。"
-        if mit_ja else "抽象論や専門用語の棒読みは避け、食べもんや商店街・銭湯の目に見える光景で語れ。"
+        f"画面の専門用語は棒読みせず「{mit_ja}」で語れ。"
+        if mit_ja else "抽象論や専門用語の棒読みは避け、銀英伝の地名・用語を自分の知識から選んで目に見える光景で語れ。"
     )
     hook_clause_en = f" Echo the earlier hook '{hook}' with a fresh twist." if hook else ""
     hook_ja_ref = f"「{hook}」" if hook else "序盤のボケ"
@@ -770,7 +752,7 @@ def plan_beat(
                 nori_tsukkomi=False, aizuchi_cue=aiz,
                 en_director_note=(
                     f"Stage Beat [3/5 TENDON SNOWBALL x{step}]: Compound the running gag one notch further like a jazz solo "
-                    "picking up speed, using a vivid everyday Osaka comparison."
+                    "picking up speed, using a vivid comparison using 銀英伝."
                     + mid_stakes_en + hook_clause_en + anchor_clause
                 ),
                 ja_translator_note=(
@@ -820,14 +802,14 @@ def plan_beat(
             nori_tsukkomi=False, aizuchi_cue=aiz,
             en_director_note=(
                 "Stage Beat [2/5 3-DEGREE LOGIC SNOWBALL + METAPHOR LEAP]: Defend your slightly warped premise with earnest "
-                "crooked logic, comparing it to an everyday Osaka scene (bathhouse, sushi belt, train gate, or shopping arcade)."
+                "crooked logic, comparing it to a place or term you recall from 銀英伝."
                 + anchor_clause + chem_clause
             ),
             ja_translator_note=(
                 " 【展開・屁理屈ボケ膨らまし】もっともらしい顔で自分勝手な職人理論を展開しろ。"
                 f"自分でツッコまず堂々と言い切り、{mitate_ja_clause}"
             ),
-            autonomy_beat_note_ja="（展開・屁理屈ボケ：銭湯や回転寿司など大阪の日常風景に見立てて自分勝手な職人理論を堂々と広げろ）",
+            autonomy_beat_note_ja="（展開・屁理屈ボケ：銀英伝の地名・用語に見立てて自分勝手な職人理論を堂々と広げろ）",
         )
     return BeatPlan(
         stage="rikutsu_boso", turn_idx=idx, total_turns=tot,
@@ -1263,9 +1245,9 @@ _BLAND_EN_FILLER = frozenset((
     "furthermore", "systematically", "effectively", "appropriately", "significant",
 ))
 _VIVID_COMEDY_IMAGERY = frozenset((
-    "ramen", "sushi", "bathhouse", "oden", "takoyaki", "pudding", "stove", "kettle",
-    "laundry", "washing", "train", "stall", "neon", "tofu", "konnyaku", "pigeon",
-    "freezer", "fridge", "umbrella", "arcade", "fan", "soup", "noodle", "octopus",
+    "planet", "star", "fleet", "ship", "bridge", "station", "fortress", "capital",
+    "orbit", "flagship", "corridor", "nebula", "galaxy", "console", "hangar",
+    "admiral", "emperor", "empire", "alliance", "academy", "colony", "port",
 ))
 
 
@@ -2215,7 +2197,7 @@ def _self_test() -> None:
 
     # 全11ビートで翻訳ノートと自律ディレクティブが空でなく、見立て芸・3秒訴求が機能していること
     assert all(bool(b.ja_translator_note.strip()) and bool(b.autonomy_beat_note_ja.strip()) for b in beats)
-    assert translate_anchor_to_mitate("TorusKnotGeometry")[1] == "おでんのねじりこんにゃく"
+    assert translate_anchor_to_mitate("TorusKnotGeometry")[1] == "銀英伝の地名・用語から形に合う見立て"
 
     # 真髄②＆上方の芸検問: 空疎ツッコミ・優等生ぬる相槌・ボケ役割崩壊・2連続なんでやねんを弾く
     assert generic_tsukkomi_reason("なんでやねん！", "ワシの冷蔵庫は毎朝オペラを歌うんや", "tsukkomi") == "generic_tsukkomi"
@@ -2224,7 +2206,7 @@ def _self_test() -> None:
     assert lukewarm_tsukkomi_reason("ボク、すごいですね！", "ワシの冷蔵庫は毎朝オペラを歌うんや", "tsukkomi") == "lukewarm_tsukkomi"
     assert boke_role_blur_reason("ワシの冷蔵庫が歌うて、なんでやねん！", "boke") == "boke_role_blur"
     assert ending_cliche_reason("どこの冷蔵庫や、なんでやねん！", ["オペラ歌手か、なんでやねん！"]) == "cliche_ending"
-    assert score_comedy_candidate_en("Your shader looks like a sizzling takoyaki stall on fire!", "I tuned the mesh.") > score_comedy_candidate_en("Basically the overall implementation functionality is interesting.", "I tuned the mesh.")
+    assert score_comedy_candidate_en("Your shader looks like a fortress floating in a nebula!", "I tuned the mesh.") > score_comedy_candidate_en("Basically the overall implementation functionality is interesting.", "I tuned the mesh.")
 
     # 真髄③: 二度見の空白の間 (+240ms) vs 食い気味裏拍 (-125ms)
     assert refine_ja_timing_gap("PC", "えっ、いま毎秒六千枚って言いました？", -60, "次の更新で皿を毎秒六千枚描きます。") >= 240
