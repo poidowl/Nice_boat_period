@@ -2000,6 +2000,14 @@ pub struct NukumiFace {
     /// 頬の持ち上がり (0..1): the true (Duchenne) smile — cheeks rise and round, lower lids push up
     /// into a soft 涙袋, mouth corners widen. A mouth-only smile leaves this at 0.
     pub cheek: f32,
+    /// 眼輪筋の締まり (0..1): orbicularis pull during a blink — dips the brows and gently lifts the cheeks.
+    pub blink_squeeze: f32,
+    /// ベル現象 (px, ≤ 0): upward iris roll during a closed/long blink, gliding down as the lids reopen.
+    pub bell_y: f32,
+    /// 視線停止直後の着地揺れ (px): brief post-saccadic iris overshoot & damped settle.
+    pub wobble: [f32; 2],
+    /// まつげ毛束の揺れ (px): `[mid, outer]` two-band inertia flutter driven by blink velocity.
+    pub lash_flutter: [f32; 2],
 }
 
 /// 目の演技: artistic eye-acting targets (0..1 each, held until changed). Deciding *when* is the
@@ -2378,6 +2386,12 @@ impl NukumiFace {
             && self.micro[0].abs() < 0.02
             && self.micro[1].abs() < 0.02
             && self.cheek < 0.01
+            && self.blink_squeeze < 0.01
+            && self.bell_y.abs() < 0.01
+            && self.wobble[0].abs() < 0.01
+            && self.wobble[1].abs() < 0.01
+            && self.lash_flutter[0].abs() < 0.01
+            && self.lash_flutter[1].abs() < 0.01
             && !(0.001..0.999).contains(&self.kira)
     }
 }
@@ -2409,7 +2423,8 @@ fn deepen_lash(paint: &Paint, liner: f32) -> Paint {
 }
 
 /// Thin, tapered outer-corner wing (cat-eye flick) grown from a lash polygon.
-fn lash_wing(poly: &[[f32; 2]], liner: f32) -> Option<Vec<[f32; 2]>> {
+/// `outer_sway` (px) bends the flick tip with the outer lash spring on blinks.
+fn lash_wing(poly: &[[f32; 2]], liner: f32, outer_sway: f32) -> Option<Vec<[f32; 2]>> {
     if poly.len() < 3 || liner <= 0.01 {
         return None;
     }
@@ -2431,7 +2446,10 @@ fn lash_wing(poly: &[[f32; 2]], liner: f32) -> Option<Vec<[f32; 2]>> {
         .copied()
         .unwrap_or([corner[0] - out * 6.0, corner[1] - 1.6]);
     let l = liner.clamp(0.0, 1.0);
-    let tip = [corner[0] + out * 5.2 * l, corner[1] - 3.0 * l];
+    let tip = [
+        corner[0] + out * (5.2 * l - 0.3 * outer_sway.abs()),
+        corner[1] - 3.0 * l + 1.55 * outer_sway,
+    ];
     let low = [corner[0] - out * 0.6, corner[1] + 0.1];
     // Pull the upper root down towards the corner so the flick tapers instead of a wedge.
     let upper = [
@@ -2439,6 +2457,45 @@ fn lash_wing(poly: &[[f32; 2]], liner: f32) -> Option<Vec<[f32; 2]>> {
         upper[1] + (corner[1] - upper[1]) * 0.35,
     ];
     Some(vec![upper, tip, low])
+}
+
+/// Delicate upper-outer lash tufts grown from a lash polygon; each clump bends with its own
+/// stiffness/lag (`flutter = [mid, outer]`) so individual lash clusters sway unevenly on blinks.
+fn lash_clumps(poly: &[[f32; 2]], liner: f32, flutter: [f32; 2]) -> Vec<Vec<[f32; 2]>> {
+    if poly.len() < 3 || liner <= 0.01 {
+        return Vec::new();
+    }
+    let cx = poly.iter().map(|v| v[0]).sum::<f32>() / poly.len() as f32;
+    let out = if cx < 210.0 { -1.0 } else { 1.0 };
+    let Some(&corner) = poly.iter().max_by(|a, b| (a[0] * out).total_cmp(&(b[0] * out))) else {
+        return Vec::new();
+    };
+    let l = liner.clamp(0.0, 1.0);
+    let mut tufts = Vec::with_capacity(2);
+    // Two slender clumps: mid-outer (driven faster by flutter[0]) and outer (lags & swings deeper by flutter[1]).
+    for &(d_lo, d_hi, len_out, len_up, sway) in &[
+        (11.0f32, 18.0f32, 2.1f32, 2.5f32, 0.90 * flutter[0]),
+        (4.5f32, 10.5f32, 3.2f32, 2.6f32, 1.35 * flutter[1]),
+    ] {
+        let Some(&anchor) = poly
+            .iter()
+            .filter(|v| {
+                let d = (corner[0] - v[0]) * out;
+                (d_lo..=d_hi).contains(&d) && v[1] >= 166.0
+            })
+            .min_by(|a, b| a[1].total_cmp(&b[1]))
+        else {
+            continue;
+        };
+        let b0 = [anchor[0] - out * 1.1, anchor[1] + 0.4];
+        let b1 = [anchor[0] + out * 1.1, anchor[1] + 0.5];
+        let tip = [
+            anchor[0] + out * (len_out * l - 0.2 * sway.abs()),
+            anchor[1] - len_up * l + sway,
+        ];
+        tufts.push(vec![b0, tip, b1]);
+    }
+    tufts
 }
 
 /// Subpixel upper-body & head pose in 420x570 sprite space (waist-anchored sway, neck tilt, breath, nod).
@@ -2551,6 +2608,18 @@ pub struct RustNukumi {
     /// R3 まばたきと話: last blink start (s) and a blink booked into the current speech pause.
     last_blink_t: f32,
     pause_blink_at: f32,
+    /// まばたき・視線の生理連動: Bell's phenomenon (closed dwell + upward iris roll), post-saccadic
+    /// landing wobble spring, and two-band (mid / outer) eyelash flutter springs.
+    closed_dur: f32,
+    bell_lift: f32,
+    saccade_peak: [f32; 2],
+    wobble: [f32; 2],
+    wobble_v: [f32; 2],
+    prev_act_blink: f32,
+    lash_mid: f32,
+    lash_mid_v: f32,
+    lash_out: f32,
+    lash_out_v: f32,
     /// 後れ毛: one loose strand over her right cheek (screen left). Lifecycle state, progress of
     /// the current fall/tuck, the time the next change may start, how far it hangs (0 = tucked),
     /// its spring swing (px at the tip) and the head toss that puts it back.
@@ -2709,8 +2778,8 @@ fn deform_eyes(shape: &Shape, face: &NukumiFace, is_closed: bool) -> Shape {
         (0.0, 0.0)
     } else {
         (
-            (face.gaze[0] + face.micro[0]).clamp(-3.4, 3.4),
-            (face.gaze[1] + face.micro[1]).clamp(-1.6, 2.4),
+            (face.gaze[0] + face.micro[0] + face.wobble[0]).clamp(-3.6, 3.6),
+            (face.gaze[1] + face.micro[1] + face.wobble[1] + face.bell_y).clamp(-2.2, 2.4),
         )
     };
     let mut saves: Vec<usize> = Vec::new();
@@ -2775,6 +2844,8 @@ fn deform_eyes(shape: &Shape, face: &NukumiFace, is_closed: bool) -> Shape {
                                         + face.smile * (-1.4 * t_mid - 0.3 * t_in + 1.1 * t_out)
                                         // 伏し目: inner ends rise softly (sorrow), outer ends relax.
                                         + face.downcast * (-4.2 * t_in - 0.3 * t_mid + 2.6 * t_out)
+                                        // 眼輪筋: closing the eye pulls the brow softly down (deeper on a slow blink).
+                                        + 2.4 * face.blink_squeeze.clamp(0.0, 1.0) * (0.45 + 0.55 * t_mid)
                                         + think_dy;
                                     [x + dx, y + dy]
                                 })
@@ -2879,8 +2950,15 @@ fn deform_eyes(shape: &Shape, face: &NukumiFace, is_closed: bool) -> Shape {
                     });
                 } else if clip_depth == 0
                     && save_depth == 0
-                    && (face.smile > 0.01 || face.trouble > 0.01 || face.liner > 0.01 || wide > 0.01 || cheek > 0.01)
+                    && (face.smile > 0.01
+                        || face.trouble > 0.01
+                        || face.liner > 0.01
+                        || wide > 0.01
+                        || cheek > 0.01
+                        || face.lash_flutter[0].abs() > 0.01
+                        || face.lash_flutter[1].abs() > 0.01)
                 {
+                    let is_lash = is_lash_paint(paint);
                     // Upper-lid skin mask and lash line: keep mask ceiling (y < 166) anchored.
                     let next_polys: Vec<Vec<[f32; 2]>> = polys
                         .iter()
@@ -2892,18 +2970,32 @@ fn deform_eyes(shape: &Shape, face: &NukumiFace, is_closed: bool) -> Shape {
                                     } else {
                                         let t_out =
                                             (((x - 210.0).abs() - 18.4) / 43.2).clamp(0.0, 1.0);
+                                        let lash_dy = if is_lash {
+                                            let [f0, f1] = face.lash_flutter;
+                                            let mid_w = 4.0 * t_out * (1.0 - t_out);
+                                            let out_w = t_out * t_out;
+                                            let clump = 1.0
+                                                + 0.28 * (t_out * 3.0 * std::f32::consts::PI).sin();
+                                            (0.22 * (1.0 - t_out) * f0
+                                                + 0.78 * mid_w * f0
+                                                + 1.15 * out_w * f1)
+                                                * clump
+                                        } else {
+                                            0.0
+                                        };
                                         let dy = face.smile * (0.45 + 1.55 * t_out * t_out)
                                             + 0.6 * cheek * t_out * t_out
                                             + face.trouble * (2.0 * t_out - 0.5 * (1.0 - t_out))
-                                            - wide_lift(x, wide);
+                                            - wide_lift(x, wide)
+                                            + lash_dy;
                                         [x, y + dy]
                                     }
                                 })
                                 .collect()
                         })
                         .collect();
-                    if face.liner > 0.01 && is_lash_paint(paint) {
-                        // Evening liner: deeper lash colour, a slightly heavier lower edge, and a wing.
+                    if face.liner > 0.01 && is_lash {
+                        // Evening liner: deeper lash colour, heavier lower edge, outer wing + per-clump tufts.
                         let lash = deepen_lash(paint, face.liner);
                         let drop = 0.8 * face.liner.clamp(0.0, 1.0);
                         let heavy: Vec<Vec<[f32; 2]>> = next_polys
@@ -2915,10 +3007,15 @@ fn deform_eyes(shape: &Shape, face: &NukumiFace, is_closed: bool) -> Shape {
                             paint: lash.clone(),
                             polys: heavy,
                         });
-                        let wings: Vec<Vec<[f32; 2]>> = next_polys
+                        let mut wings: Vec<Vec<[f32; 2]>> = next_polys
                             .iter()
-                            .filter_map(|p| lash_wing(p, face.liner))
+                            .filter_map(|p| lash_wing(p, face.liner, face.lash_flutter[1]))
                             .collect();
+                        if !is_closed {
+                            for p in &next_polys {
+                                wings.extend(lash_clumps(p, face.liner, face.lash_flutter));
+                            }
+                        }
                         ops.push(Op::Fill {
                             evenodd: *evenodd,
                             paint: lash.clone(),
@@ -3262,6 +3359,16 @@ impl RustNukumi {
             next_micro: 0.0,
             last_blink_t: -10.0,
             pause_blink_at: -1.0,
+            closed_dur: 0.0,
+            bell_lift: 0.0,
+            saccade_peak: [0.0; 2],
+            wobble: [0.0; 2],
+            wobble_v: [0.0; 2],
+            prev_act_blink: 0.0,
+            lash_mid: 0.0,
+            lash_mid_v: 0.0,
+            lash_out: 0.0,
+            lash_out_v: 0.0,
             strand_state: StrandState::Loose,
             strand_p: 0.0,
             strand_next: 18.0,
@@ -3876,8 +3983,38 @@ impl RustNukumi {
             self.gaze_to[1] * (1.0 - acted) - 1.45 * ek + 2.1 * ed + 0.14 * drift_scale * (t * 0.31).cos();
         let unhurried = self.nagashime_until > t || self.look_back_until > t;
         let kg = 1.0 - (-DT * if unhurried { 5.0 } else { 9.0 }).exp();
+        let prev_gx = self.face.gaze[0];
+        let prev_gy = self.face.gaze[1];
         self.face.gaze[0] += (gx_target - self.face.gaze[0]) * kg;
         self.face.gaze[1] += (gy_target - self.face.gaze[1]) * kg;
+
+        // 視線停止直後の着地揺れ: when a saccade decelerates to a stop, kick a brief underdamped
+        // iris spring (~0.22 s settle, slightly lengthened from real life's <0.1 s so it reads clearly).
+        let (dgx, dgy) = (self.face.gaze[0] - prev_gx, self.face.gaze[1] - prev_gy);
+        let spd = dgx.hypot(dgy);
+        let peak_mag = self.saccade_peak[0].hypot(self.saccade_peak[1]);
+        if spd > 0.075 {
+            if spd > peak_mag {
+                self.saccade_peak = [dgx, dgy];
+            }
+        } else {
+            if peak_mag > 0.11 {
+                let gain = (peak_mag * 18.0).min(11.0);
+                self.wobble_v[0] += (self.saccade_peak[0] / peak_mag) * gain;
+                self.wobble_v[1] += (self.saccade_peak[1] / peak_mag) * gain * 0.65;
+            }
+            self.saccade_peak = [0.0, 0.0];
+        }
+        let h = DT * 0.5;
+        let (w_om, w_z) = (26.0f32, 0.28f32);
+        for _ in 0..2 {
+            for k in 0..2 {
+                let a = -w_om * w_om * self.wobble[k] - 2.0 * w_z * w_om * self.wobble_v[k];
+                self.wobble_v[k] += a * h;
+                self.wobble[k] += self.wobble_v[k] * h;
+            }
+        }
+        self.face.wobble = [self.wobble[0].clamp(-0.55, 0.55), self.wobble[1].clamp(-0.35, 0.35)];
 
         // R2 固視微動: while the eyes hold a look they hop by a few tenths of a pixel every
         // 0.35..1.25 s (an instant hop, then stillness), so a held gaze reads alive, not frozen.
@@ -4004,7 +4141,43 @@ impl RustNukumi {
         // R2: the upper lid rides with the iris, frame for frame — looking down it covers a little
         // more of the eye (looking up it lifts; see `face.wide` below).
         let lid_follow = self.face.gaze[1].max(0.0) * 0.10 * (1.0 - ew);
-        blink = blink.max(b2).max(b3).max(self.lid_bias).max(lid_follow).clamp(0.0, 1.0);
+        let act_blink = blink.max(b2).max(b3).clamp(0.0, 1.0);
+        // 1. 眼輪筋: closing the lids pulls the brows softly down and lifts the cheeks (stronger on slow blinks).
+        let squeeze_to = (0.55 * blink.max(b2)).max(b3).clamp(0.0, 1.0);
+        self.face.blink_squeeze +=
+            (squeeze_to - self.face.blink_squeeze) * (1.0 - (-DT / 0.025).exp());
+        // 2. ベル現象: while closed (especially longer slow blinks) the iris rolls slightly up, then
+        // glides back down from above as the lids reopen.
+        if act_blink > 0.65 {
+            self.closed_dur = (self.closed_dur + DT).min(0.6);
+            let bell_to = -(0.35 + 1.05 * (self.closed_dur / 0.16).clamp(0.0, 1.0));
+            self.bell_lift += (bell_to - self.bell_lift) * (1.0 - (-DT / 0.04).exp());
+        } else {
+            self.closed_dur = 0.0;
+            self.bell_lift += (0.0 - self.bell_lift) * (1.0 - (-DT / 0.11).exp());
+        }
+        self.face.bell_y = self.bell_lift;
+        // 5. まつげ毛束の揺れ: two coupled underdamped springs driven by lid velocity (mid leads,
+        // longer outer lashes lag behind and swing wider on each blink rebound).
+        let blink_vel = ((act_blink - self.prev_act_blink) / DT).clamp(-12.0, 12.0);
+        self.prev_act_blink = act_blink;
+        for _ in 0..2 {
+            let a_mid = -30.0 * 30.0 * self.lash_mid
+                - 2.0 * 0.30 * 30.0 * self.lash_mid_v
+                - 14.0 * blink_vel;
+            self.lash_mid_v += a_mid * h;
+            self.lash_mid += self.lash_mid_v * h;
+            let a_out = -23.0 * 23.0 * (self.lash_out - 0.35 * self.lash_mid)
+                - 2.0 * 0.25 * 23.0 * self.lash_out_v
+                - 18.0 * blink_vel;
+            self.lash_out_v += a_out * h;
+            self.lash_out += self.lash_out_v * h;
+        }
+        self.face.lash_flutter = [
+            self.lash_mid.clamp(-1.4, 1.4),
+            self.lash_out.clamp(-1.8, 1.8),
+        ];
+        blink = act_blink.max(self.lid_bias).max(lid_follow).clamp(0.0, 1.0);
 
         // Evening liner & rouge (static make-up), moist catchlight that deepens while she holds a look.
         self.face.liner = 0.85;
@@ -4069,8 +4242,11 @@ impl RustNukumi {
         // 和音 parts take the stronger of mood and chord; 崩しの品: never past an announcer's limit.
         self.face.smile = self.face.smile.max(cc.smile).min(0.95);
         self.face.trouble = self.face.trouble.max(cc.trouble).min(0.9);
-        // A broad smile always brings the cheeks a little; the Joy chord brings them fully.
-        self.face.cheek = (cc.cheek + 0.35 * (self.face.smile - 0.5).max(0.0)).clamp(0.0, 0.9);
+        // A broad smile always brings the cheeks a little; Joy brings them fully; a blink squeezes them softly up.
+        self.face.cheek = (cc.cheek
+            + 0.35 * (self.face.smile - 0.5).max(0.0)
+            + 0.24 * self.face.blink_squeeze)
+            .clamp(0.0, 0.9);
         self.face.focus += (fo_to - self.face.focus) * ke;
         let up_lift = (-self.face.gaze[1] - 0.3).max(0.0) / 1.3 * 0.22;
         self.face.wide = (ew + 0.35 * flash + up_lift).min(1.0);
@@ -5488,6 +5664,80 @@ mod tests {
         }
         let s = first.expect("blink comes after the flash");
         assert!((0.48..0.75).contains(&s), "blink waits out the flash (envelope ends ~0.5 s): {s}");
+    }
+
+    #[test]
+    fn eye_anatomy_blinks_dip_brows_lift_cheeks_roll_iris_wobble_on_stop_and_flutter_lashes() {
+        let idle = LipInput {
+            speaking: false,
+            level: 0.0,
+            spans: &[],
+            t_ms: None,
+            mood: NukumiMood::Calm,
+        };
+        // 1 + 2 + 5: A slow blink squeezes brows down & cheeks up, rolls the iris up (Bell's
+        // phenomenon) so it descends on reopen, and excites two-band lash flutter with outer lag.
+        let mut rn = RustNukumi::new(assets().unwrap());
+        rn.next_blink = 5.0;
+        let _ = rn.step(0, &idle, BOX_X, BOX_Y);
+        let base_cheek = rn.face().cheek;
+        rn.slow_blink_t = 0.0;
+        let (mut max_sq, mut max_ck, mut min_bell_closed, mut reopen_bell) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+        let (mut max_mid, mut max_out, mut diff_bands) = (0.0f32, 0.0f32, 0.0f32);
+        let mut saw_closed = false;
+        for f in 1..40u64 {
+            let (_, _, blink) = rn.step(f, &idle, BOX_X, BOX_Y);
+            let face = rn.face();
+            max_sq = max_sq.max(face.blink_squeeze);
+            max_ck = max_ck.max(face.cheek);
+            if blink > 0.65 {
+                saw_closed = true;
+                min_bell_closed = min_bell_closed.min(face.bell_y);
+            } else if saw_closed && reopen_bell == 0.0 {
+                reopen_bell = face.bell_y;
+            }
+            max_mid = max_mid.max(face.lash_flutter[0].abs());
+            max_out = max_out.max(face.lash_flutter[1].abs());
+            diff_bands = diff_bands.max((face.lash_flutter[1] - face.lash_flutter[0]).abs());
+        }
+        assert!(max_sq > 0.85, "slow blink squeezes orbicularis: {max_sq}");
+        assert!(max_ck > base_cheek + 0.15, "blink lifts cheeks: {base_cheek} -> {max_ck}");
+        assert!(min_bell_closed < -0.5, "Bell's phenomenon rolls iris up while closed: {min_bell_closed}");
+        assert!(reopen_bell < -0.15, "iris starts above and descends as lids reopen: {reopen_bell}");
+        assert!(rn.face().bell_y.abs() < 0.08, "iris finishes descending: {}", rn.face().bell_y);
+        assert!(max_mid > 0.15 && max_out > max_mid, "outer lash swings wider than mid: mid={max_mid} out={max_out}");
+        assert!(diff_bands > 0.10, "mid and outer clumps move with distinct strength/phase: {diff_bands}");
+
+        // 4: Sharp saccade stopping triggers a brief iris wobble that then damps to rest.
+        let mut rn = RustNukumi::new(assets().unwrap());
+        rn.next_blink = 5.0;
+        rn.gaze_hold_until = 5.0;
+        rn.gaze_to = [2.6, 0.0];
+        let mut peak_wobble = 0.0f32;
+        for f in 0..45u64 {
+            let _ = rn.step(f, &idle, BOX_X, BOX_Y);
+            peak_wobble = peak_wobble.max(rn.face().wobble[0].abs());
+        }
+        assert!(peak_wobble > 0.08, "post-saccadic landing wobble should trigger: {peak_wobble}");
+        assert!(rn.face().wobble[0].abs() < 0.03, "wobble damps cleanly: {}", rn.face().wobble[0]);
+
+        // Pixel verification: blink_squeeze visibly moves brows, and lash_flutter visibly moves lashes
+        // inside the eye band without leaking into brows or mouth.
+        let draw_face = |face: NukumiFace| {
+            let mut rn = RustNukumi::new(assets().unwrap());
+            rn.label_off = true;
+            rn.set_face(face);
+            let mut buf = vec![0u8; FRAME_BYTES];
+            rn.draw_key(&mut buf, BOX_X, BOX_Y, "-", 0.0, 0.0);
+            buf
+        };
+        let rest = draw_face(NukumiFace { liner: 0.85, ..Default::default() });
+        let sq = draw_face(NukumiFace { liner: 0.85, blink_squeeze: 1.0, ..Default::default() });
+        let lash = draw_face(NukumiFace { liner: 0.85, lash_flutter: [0.6, 1.4], ..Default::default() });
+        assert!(px_diff(&rest, &sq, BOX_X + 140, BOX_Y + 135, BOX_X + 280, BOX_Y + 162) > 40);
+        assert!(px_diff(&rest, &lash, BOX_X + 136, BOX_Y + 166, BOX_X + 284, BOX_Y + 194) > 30);
+        assert_eq!(px_diff(&rest, &lash, BOX_X + 140, BOX_Y + 135, BOX_X + 280, BOX_Y + 158), 0);
+        assert_eq!(px_diff(&rest, &lash, BOX_X + 160, BOX_Y + 230, BOX_X + 260, BOX_Y + 280), 0);
     }
 
     #[test]
@@ -6956,10 +7206,12 @@ mod tests {
                     a.strand_rgb
                 );
                 // Root must sit inside hair (never floating on bare forehead skin, even on wanlen).
+                // A yellow-gold hair ornament (e.g. ginga_lady tiara, G-B > 40) sits over hair, not skin.
                 let (rx, ry) = (STRAND_HANG[0][0].round() as usize, STRAND_HANG[0][1].round() as usize);
                 if let Some(p) = straight_px(&a.base_premul, a.under.w, a.under.h, rx, ry) {
+                    let is_gold_ornament = p[1] - p[2] > 40.0;
                     assert!(
-                        colour_dist([p[0], p[1], p[2]], skin) > 48.0,
+                        colour_dist([p[0], p[1], p[2]], skin) > 48.0 || is_gold_ornament,
                         "{key}: strand root ({rx},{ry}) sits on bare skin {:?}",
                         p
                     );
