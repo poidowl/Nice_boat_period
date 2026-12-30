@@ -249,6 +249,15 @@ def resolve_en_beep(mapped: str, en: str) -> str:
     return ""
 
 
+# The comedy reference world, not the dialect or the live drawing topic.
+GINEIDEN_REFERENCE_EN = (" Use place names and distinctive terms from 銀英伝 that you actually remember "
+                         "as visual comparisons and punchline material, rather than Osaka's street food or local scenery. "
+                         "Choose the reference from the current canvas or partner's line; do not force a reference you do not know. "
+                         "This replaces any earlier everyday-Osaka metaphor suggestions, not the manzai style.")
+GINEIDEN_REFERENCE_JA = (" 見立てやオチの材料は大阪のローカルネタではなく、銀英伝の地名・用語を自分の知識から選ぶ。"
+                         "今の絵や相方の台詞に合うものを使い、知らない用語は捏造しない。関西弁はそのまま。")
+
+
 def ja_system_for(k: str, beep: str | None = None, beat_hint: str = "") -> str:
     """グァンに渡す関西弁訳の system。ピー音の言葉を使わせる指示もここに足す（英語の生成文には入れない）。"""
     if k == "mc":
@@ -271,6 +280,7 @@ def ja_system_for(k: str, beep: str | None = None, beat_hint: str = "") -> str:
         sys_p += beat_hint
     if beep:
         sys_p += beep_nudge_text(beep) + beep_enword_nudge(beep)
+    sys_p += " Preserve references to 銀英伝 using their familiar Japanese names, not generic Osaka-local substitutes."
     return sys_p
 
 
@@ -2475,7 +2485,7 @@ class Show:
         system = persona_en(k) + ident + (ROLE_HINT_EN[role] if role else "")
         if self.edgy_on():
             system += EDGY_ROLE_EN.get(LC_EDGY_ROLE.get(role or "", role or ""), "") + EDGY_STYLE_EN
-        system += RULES_EN
+        system += RULES_EN + GINEIDEN_REFERENCE_EN
         partner = SPEAKER[OTHER[k]]
         extra = extra(k) if callable(extra) else extra
         if mc.COMMENT_BLOCK_LABEL in (extra or ""):
@@ -2625,6 +2635,7 @@ class Show:
             note = ""
         if note:
             user += "\n\n" + note
+        user += "\n" + GINEIDEN_REFERENCE_EN
         return system, user
 
     def prompt_for_quark(self, k: str, topic: str) -> tuple[str, str]:
@@ -2656,6 +2667,7 @@ class Show:
             note = ""
         if note:
             system += " " + note
+        system += GINEIDEN_REFERENCE_EN
         return system, user
 
     def _call_brain_chat(self, brain, system: str, user: str | list[dict], *, max_tokens: int,
@@ -2803,6 +2815,7 @@ class Show:
                 )
                 if dig_suf or beat_suf:
                     auto_topic = f"{auto_topic}{dig_suf}{beat_suf}"
+            auto_topic += GINEIDEN_REFERENCE_JA
             auto_input = prev_txt
             try:
                 note_ja = mslots.prompt_note_ja(self.work)
@@ -2909,7 +2922,7 @@ class Show:
                     (f"Mac just said: {last_mac}\n" if last_mac else "")
                     + vis_beat
                     + vis_scoop
-                    + "React to what you actually see on the live canvas right now using vivid everyday street/food imagery "
+                    + "React to what you actually see on the live canvas right now using vivid imagery from 銀英伝 "
                     + "(never recite raw code identifiers!) in ONE punchy spoken English sentence (under 18 words)."
                 )
                 system = (
@@ -2918,6 +2931,7 @@ class Show:
                     + "You are directly seeing the live coding canvas (FULL view + 4 zoomed quadrants). "
                     + "Turn concrete visual shapes or fumbles on screen into a sharp Osaka manzai gag that hooks a newcomer in 3 seconds. "
                     + "Do not repeat old metaphors or previous lines. Plain English only, no markdown, no quotes."
+                    + GINEIDEN_REFERENCE_EN
                 )
                 user_payload = _live_canvas_multimodal_content(self.work, stateless_user)
             t_call = time.monotonic()
@@ -3223,7 +3237,7 @@ class Show:
                     "kanji_reading_drop": " Avoid rare or isolated kanji compounds whose reading drops in TTS — rewrite using everyday spoken words or hiragana!",
                     "cliche_ending": " Avoid repeating the same sentence-ending catchphrase you just used; vary your Osaka ending!",
                     "generic_tsukkomi": " Do not use a bare なんでやねん alone — name the concrete object or claim from your partner's line (e.g. 〇〇ちゃうねん！ / 何が〇〇やねん！)!",
-                    "lukewarm_tsukkomi": " Do not give a polite textbook compliment — cut sharply with a vivid Osaka everyday noun retort (e.g. どこの〇〇やねん！ / 商店街の〇〇ちゃうわ！)!",
+                    "lukewarm_tsukkomi": " Do not give a polite textbook compliment — cut sharply with a vivid 銀英伝 place name or term that fits the line!",
                     "boke_role_blur": " You are the BOKE right now — never end with なんでやねん or おかしいやろ! State your absurd claim with proud deadpan Osaka conviction (e.g. 〜やで！ / 〜がプロの流儀やがな！)!",
                 }
                 retry_hint = retry_map.get(why or "", "")
