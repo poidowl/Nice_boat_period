@@ -3837,20 +3837,6 @@ function ensureMimiSafeNucleusFloor(events, frames, minFrames = 7) {
   return { events: outEvents, frames: outFrames };
 }
 
-function computeManzaiTempoFactor(code, params) {
-  let tempoFactor = 1.0;
-  const mCut = code.M_CUT || 0;
-  const mRide = code.M_RIDE || 0;
-  const mPivot = code.M_PIVOT || 0;
-  const mTerrace = code.M_TERRACE || 0;
-  if (mTerrace > 0) tempoFactor *= clamp(1 / Math.max(0.76, params.terraceVowelScale || 0.82), 1.14, 1.22);
-  if (mTerrace < 0) tempoFactor *= 0.9;
-  if (mCut > 0 && !(mPivot > 0)) tempoFactor *= clamp(1 / Math.max(0.82, params.cutVowelScale || 0.88), 1.06, 1.14);
-  if (mCut < 0) tempoFactor *= clamp(1 / Math.min(1.26, params.boyakiVowelScale || 1.18), 0.78, 0.86);
-  if (mRide < 0) tempoFactor *= 0.93;
-  return tempoFactor;
-}
-
 function lerpFrame(a, b, t) {
   if (!a && !b) return null;
   if (!a) return { hz: b.hz, row: b.row.slice() };
@@ -4292,56 +4278,6 @@ function applyDuoVesselToFrames(frames, seat, relVessel, flow, hzShiftSt, breath
   return out;
 }
 
-function buildMoraTuples(events, totalFrames, expectedMoraCount) {
-  const tuples = [];
-  let onsetLo = null;
-  let lastGroup = -999;
-  for (let i = 0; i < events.length; i++) {
-    const ev = events[i];
-    if (ev.group < 0) {
-      onsetLo = null;
-      lastGroup = -999;
-      continue;
-    }
-    if (ev.group !== lastGroup) {
-      onsetLo = null;
-      lastGroup = ev.group;
-    }
-    if (!CORE_SPELL_SET.has(ev.spelling)) {
-      if (onsetLo === null) onsetLo = ev.lo;
-      continue;
-    }
-    const lo0 = onsetLo !== null ? onsetLo : ev.lo;
-    onsetLo = null;
-    const cEnd0 = ev.lo;
-    const hi0 = ev.hi;
-    const slots = (ev.long || 0) + 1;
-    const cuts = [];
-    for (let r = 0; r <= slots; r++) {
-      cuts.push(cEnd0 + Math.floor(((hi0 - cEnd0) * r) / slots));
-    }
-    for (let r = 0; r < slots; r++) {
-      const start = r === 0 ? lo0 : cuts[r];
-      const cEnd = r === 0 ? cEnd0 : cuts[r];
-      const end = cuts[r + 1];
-      if (end <= start || cEnd < start || cEnd >= end || end > totalFrames) {
-        return null;
-      }
-      tuples.push([start, cEnd, end]);
-    }
-  }
-  if (expectedMoraCount > 0 && tuples.length !== expectedMoraCount) return null;
-  let prevEnd = 0;
-  let prevStart = -1;
-  for (let i = 0; i < tuples.length; i++) {
-    const [s, c, e] = tuples[i];
-    if (s < prevEnd || s <= prevStart || c < s || c >= e || e > totalFrames) return null;
-    prevStart = s;
-    prevEnd = e;
-  }
-  return tuples;
-}
-
 function synthesize(req) {
   const seat = req.seat === "PC" ? "PC" : req.seat === "Mac" ? "Mac" : null;
   if (!seat || typeof req.text !== "string" || !req.text || req.text.length > 520) return null;
@@ -4361,66 +4297,35 @@ function synthesize(req) {
   const targetVessel = TARGET_VESSEL[seat];
   const relVessel = BASE_REL[seat];
   const hzShiftSt = 12.0 * Math.log2(hzScale);
-  let applied;
-  let totalFrames;
-  let tuples;
+  // One station clock for Genesis, mouth spans, captions and masks.
   const tc = req.targetClock;
-  if (tc && Array.isArray(tc.moras) && tc.moras.length > 0 && Number.isInteger(tc.totalFrames)) {
-    const genSpeed = clamp(rate * (seat === "Mac" ? 1.28 : 1.15), 0.72, 1.65);
-    const gen = AkinaMod.generate(req.text, VOICE_LAWS, {
-      options: "UAP",
-      speed: genSpeed,
-      direction: "auto",
-      variants: false, // Keihan (Osaka/Kansai) high-vowel voicing preservation
-      link: Boolean(VOICE_LAWS.P && VOICE_LAWS.P.link),
-      station: true,
-    });
-    const floored = ensureMimiSafeNucleusFloor(gen.events, gen.frames, 0);
-    const srcMoras = extractSourceMoras(floored.events, tc.moras.length);
-    if (!srcMoras) return null;
-    const warped = warpFramesToTargetClock(floored.frames, srcMoras, tc.moras, tc.totalFrames);
-    if (!warped) return null;
-    applied = applyManzaiNoemeOperators(
-      warped.events,
-      warped.frames,
-      code,
-      EMPIRICAL_MANZAI_PARAMS,
-      pivotClauseIdx,
-      true,
-    );
-    totalFrames = applied.frames.length;
-    if (totalFrames !== tc.totalFrames || totalFrames <= 0 || totalFrames > 3000) return null;
-    tuples = warped.tuples;
-    if (Number(req.moraCount) > 0 && tuples.length !== Number(req.moraCount)) return null;
-  } else {
-    const tempoFactor = computeManzaiTempoFactor(code, EMPIRICAL_MANZAI_PARAMS);
-    const tfScale = clamp((1.48 - rate) / 0.38, 0, 1);
-    const effSpeed = clamp(rate * (1 + (tempoFactor - 1) * tfScale), 0.68, 1.55);
-
-    const gen = AkinaMod.generate(req.text, VOICE_LAWS, {
-      options: "UAP",
-      speed: effSpeed,
-      direction: "auto",
-      variants: false, // Keihan (Osaka/Kansai) high-vowel voicing preservation
-      link: Boolean(VOICE_LAWS.P && VOICE_LAWS.P.link),
-      station: true,
-    });
-
-    const floored = ensureMimiSafeNucleusFloor(gen.events, gen.frames, 8);
-    applied = applyManzaiNoemeOperators(
-      floored.events,
-      floored.frames,
-      code,
-      EMPIRICAL_MANZAI_PARAMS,
-      pivotClauseIdx,
-      false,
-    );
-    totalFrames = applied.frames.length;
-    if (totalFrames <= 0 || totalFrames > 3000) return null;
-
-    tuples = buildMoraTuples(applied.events, totalFrames, Number(req.moraCount) || 0);
-    if (!tuples || !tuples.length) return null;
-  }
+  if (!tc || !Array.isArray(tc.moras) || !tc.moras.length || !Number.isInteger(tc.totalFrames)) return null;
+  const genSpeed = clamp(rate * (seat === "Mac" ? 1.28 : 1.15), 0.72, 1.65);
+  const gen = AkinaMod.generate(req.text, VOICE_LAWS, {
+    options: "UAP",
+    speed: genSpeed,
+    direction: "auto",
+    variants: false, // Keihan (Osaka/Kansai) high-vowel voicing preservation
+    link: Boolean(VOICE_LAWS.P && VOICE_LAWS.P.link),
+    station: true,
+  });
+  const floored = ensureMimiSafeNucleusFloor(gen.events, gen.frames, 0);
+  const srcMoras = extractSourceMoras(floored.events, tc.moras.length);
+  if (!srcMoras) return null;
+  const warped = warpFramesToTargetClock(floored.frames, srcMoras, tc.moras, tc.totalFrames);
+  if (!warped) return null;
+  const applied = applyManzaiNoemeOperators(
+    warped.events,
+    warped.frames,
+    code,
+    EMPIRICAL_MANZAI_PARAMS,
+    pivotClauseIdx,
+    true,
+  );
+  const totalFrames = applied.frames.length;
+  if (totalFrames !== tc.totalFrames || totalFrames <= 0 || totalFrames > 3000) return null;
+  const tuples = warped.tuples;
+  if (Number(req.moraCount) > 0 && tuples.length !== Number(req.moraCount)) return null;
 
   const isQuestion = req.text.endsWith("?");
   const shapedFrames = applyDuoVesselToFrames(

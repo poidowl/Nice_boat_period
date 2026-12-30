@@ -7,32 +7,19 @@ mod summit;
 #[path = "genesis_duo.rs"]
 mod genesis_duo;
 
-/// The live switch never changes offline Summit callers or masked audio.
-pub fn live_mc(reading: &str, targets: &[&str], work: &std::path::Path) -> Result<crate::kuda::TimedUtterance, String> {
-    if !targets.is_empty() || work.join("neon.off").exists() {
+/// One host score for ordinary lines, mixed-language spans and myna reactions.
+pub fn live_mc(
+    reading: &str,
+    targets: &[&str],
+    work: &std::path::Path,
+    myna: Option<crate::myna_reaction::Verdict>,
+    caption: Option<&str>,
+) -> Result<crate::kuda::TimedUtterance, String> {
+    if !targets.is_empty() || work.join("neon.off").try_exists().map_err(|_| "kokoro_switch")? {
+        if myna.is_some() { return Err("kokoro_switch".into()); }
         return summit_voice_checked(reading, targets);
     }
-    summit::station_voice(reading, targets, true, Some(work), None, None)
-}
-
-pub fn live_title_mc(reading: &str, work: &std::path::Path, caption: &str) -> Result<crate::kuda::TimedUtterance, String> {
-    if work.join("neon.off").exists() {
-        return live_mc(reading, &[], work);
-    }
-    summit::station_voice(reading, &[], true, Some(work), None, Some(caption))
-}
-
-/// A prediction result belongs only to the selected live Kokoro FS01 voice.
-/// An opted-out line must not fall through to an offline or alternate voice.
-pub fn live_myna_mc(
-    reading: &str,
-    work: &std::path::Path,
-    result: crate::myna_reaction::Verdict,
-) -> Result<crate::kuda::TimedUtterance, String> {
-    if work.join("neon.off").try_exists().map_err(|_| "kokoro_switch")? {
-        return Err("kokoro_switch".into());
-    }
-    summit::station_voice(reading, &[], true, Some(work), Some(result), None)
+    summit::station_voice(reading, targets, true, Some(work), myna, caption)
 }
 
 pub fn summit_voice(reading: &str, targets: &[&str]) -> Option<crate::kuda::TimedUtterance> {
@@ -2184,6 +2171,10 @@ fn inflect(
     Some(())
 }
 
+pub fn duo_enabled(work: &Path) -> bool {
+    !work.join("astra_duo.off").exists() && std::env::var("ASTRA_DUO").as_deref() != Ok("0")
+}
+
 pub fn duo(
     speaker: &str,
     text: &str,
@@ -2207,7 +2198,7 @@ pub fn duo_with_masks(
         Role::Maru3 => Seat::Mac,
         _ => return None,
     };
-    if work.join("astra_duo.off").exists() || std::env::var("ASTRA_DUO").as_deref() == Ok("0") {
+    if !duo_enabled(work) {
         return None;
     }
     let v = voice.unwrap_or(VoiceOverride {
@@ -2228,8 +2219,10 @@ pub fn duo_with_masks(
         let events: Vec<_> = sc.events.iter().collect();
         crate::kuda::mask_ranges(&events, targets).ok()?
     };
-    if let Some(genesis_utt) = genesis_duo::render(seat == Seat::Pc, text, &sc.events, sc.f0_fr.len(), v, work, targets) {
-        return Some(genesis_utt);
+    if genesis_duo::enabled(seat == Seat::Pc, work) {
+        // Genesis rechecks masks from the returned clock. A failed render
+        // must never be re-scored with a different voice or different clock.
+        return genesis_duo::render(seat == Seat::Pc, text, &sc.events, sc.f0_fr.len(), v, work, targets);
     }
     // V-cinema intimidation turns (`BEEP_WORDS`: カチコミ, シノギ, 落とし前, スジを通す)
     // drop into a menacing low chest register (-1.35 st) with grittier breath tension.
@@ -2266,30 +2259,22 @@ pub fn duo_with_masks(
     super::shared_vowel_filter_duo(&mut rows, &sc.events);
     // Keep each seat's KOE1 performance and clock. Roll back per seat
     // without switching the host, re-scoring, or moving mask boundaries.
-    let off = if seat == Seat::Pc { "pc_summit.off" } else { "mac_summit.off" };
     let n = rows.len() * H;
     let is_question = text.trim_end().ends_with(['?', '？']);
     let use_fs01 = !work.join("duo_fs01.off").exists()
         && std::env::var("KOE_DUO_FS01").as_deref() != Ok("0");
     let use_haya_eq = !work.join("hayakuchi_eq.off").exists();
-    let summit = if work.join(off).exists() {
-        None
-    } else {
+    let y = if use_summit {
         let mut summit_rows = tame_summit_scoops(&sc, &rows, is_question);
         compile_duo_line_dance_rows(&sc, &mut summit_rows, seat, v.rate, use_haya_eq);
-        super::astra_fit::render_duo_line_dance_fs01(&summit_rows, n, use_fs01).filter(|y| {
-            y.len() == n && y.iter().all(|v| v.is_finite()) && y.iter().any(|v| v.abs() > 1e-5)
-        })
-    };
-    let rendered_summit = summit.is_some();
-    let mut y = summit.unwrap_or_else(|| {
+        super::astra_fit::render_duo_line_dance_fs01(&summit_rows, n, use_fs01)
+            .filter(|y| y.len() == n && y.iter().any(|v| v.abs() > 1e-5))?
+    } else {
         let mut old = render(&rows, n);
         steady_distance(&rows, &mut old);
+        if use_haya_eq { apply_hayakuchi_eq(&mut old, seat, v.rate); }
         old
-    });
-    if !rendered_summit && use_haya_eq {
-        apply_hayakuchi_eq(&mut y, seat, v.rate);
-    }
+    };
     let peak = y.iter().map(|z| z.abs()).fold(0f32, f32::max);
     if peak < 1e-6 || !y.iter().all(|z| z.is_finite()) {
         return None;
@@ -2311,7 +2296,7 @@ pub fn duo_with_masks(
     Some(TimedUtterance {
         sr: 24000,
         pcm,
-        voice_route: if rendered_summit {
+        voice_route: if use_summit {
             if seat == Seat::Pc { "PC / Summit" } else { "Mac / Summit" }
         } else if clear {
             "Mac / Solo+ R3 / KOE1"

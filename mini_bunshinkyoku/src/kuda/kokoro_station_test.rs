@@ -60,10 +60,6 @@ fn station_fixture() {
         // The artificial Kokoro inventory lacks /s/. Use a reading that
         // the explicitly selected legacy renderer can still pronounce.
         "きって、あそい。"
-    } else if scope == "alternate" {
-        // The legacy renderer merges consecutive long marks. Exercise its
-        // successful route with a line it can actually pronounce.
-        "きって、きょと。"
     } else {
         MIXED
     };
@@ -127,7 +123,7 @@ fn station_fixture() {
         return;
     }
     assert_eq!(mode, "enabled");
-    let read = |text| solo::live_mc(text, &[], &work).unwrap();
+    let read = |text| solo::live_mc(text, &[], &work, None, None).unwrap();
     let line = read(MIXED);
     assert_eq!(line.voice_route, route());
     assert_eq!(line.sr, 24000);
@@ -182,10 +178,10 @@ fn station_fixture() {
         solo::summit_voice_checked(MIXED, &[]).unwrap().voice_route,
         route()
     );
-    let masked = solo::live_mc(MIXED, &["きって"], &work).unwrap();
+    let masked = solo::live_mc(MIXED, &["きって"], &work, None, None).unwrap();
     assert_ne!(masked.voice_route, route());
     assert_eq!(masked.beep_ranges.len(), 1);
     // The missing middle phone must not fall back or yield a partial utterance.
-    let missing = solo::live_mc("あふぁい", &[], &work);
+    let missing = solo::live_mc("あふぁい", &[], &work, None, None);
     assert_eq!(missing.err().as_deref(), Some("kokoro_render"));
 }

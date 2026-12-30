@@ -578,13 +578,15 @@ fn clause_bank(path: &std::path::Path) -> Option<std::sync::Arc<Bank>> {
     bank
 }
 
-pub(super) fn render(text: &str, count: usize) -> Option<(Vec<u8>, [usize; 4], usize)> {
-    if count == 0 || std::env::var("NUKUMI_GENESIS").as_deref() == Ok("0") {
+pub(super) fn bank_dir() -> Option<std::path::PathBuf> {
+    if std::env::var("NUKUMI_GENESIS").as_deref() == Ok("0") {
         return None;
     }
     let dir =
         std::path::PathBuf::from(std::env::var_os("HOME")?).join(".local/share/nukumi-genesis");
-    if !dir.join("current/credit.txt").is_file()
+    // Kokoro and MAXI share readiness markers. Only MAXI reads this bank.
+    if !dir.join("current/units.json").is_file()
+        || !dir.join("current/credit.txt").is_file()
         || !dir.join("current/join.ready").exists()
         || ["off", "join.off", "path.off"]
             .iter()
@@ -592,6 +594,11 @@ pub(super) fn render(text: &str, count: usize) -> Option<(Vec<u8>, [usize; 4], u
     {
         return None;
     }
+    Some(dir)
+}
+
+pub(super) fn render(dir: &std::path::Path, text: &str, count: usize) -> Option<(Vec<u8>, [usize; 4], usize)> {
+    if count == 0 { return None; }
     static BANK: OnceLock<Bank> = OnceLock::new();
     if BANK.get().is_none() {
         let _ = BANK.set(load("bank")?);

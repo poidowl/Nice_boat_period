@@ -2348,37 +2348,27 @@ fn synth_utterance(
         )?;
     }
     let robot = matches!(cast_role(speaker), Some(Role::Maru3 | Role::Robo));
-    // Mirai scores the host only. Do not silently switch that host's voice
-    // if Summit rejects a line; the caller already logs synthesis failures.
+    let live_mc = opts.talk_mc && !work_dir.join("summit.off").exists();
+    if myna.is_some() && (!live_mc || state != AirState::Live || night_english
+        || !allow_myna_mc(work_dir) || pre_rendered_wav.is_some() || masked) {
+        return Err("myna_not_live_mc".into());
+    }
     let _ = mini_bunshinkyoku::kuda::take_join_loss();
-    let mut timed = if let Some(result) = myna {
-        if !opts.talk_mc || state != AirState::Live || night_english || !allow_myna_mc(work_dir)
-            || pre_rendered_wav.is_some() || !beep_readings.is_empty() {
-            return Err("myna_not_live_mc".into());
-        }
-        solo::live_myna_mc(spoken_kana, work_dir, result)?
-    } else if let Some(wav_ut) = pre_rendered_wav {
+    let mut timed = if let Some(wav_ut) = pre_rendered_wav {
         wav_ut
     } else if let Some(en_ut) = night_en_timed {
         en_ut
-    } else if opts.talk_mc && !work_dir.join("summit.off").exists() {
-        if !night_english && !masked && state == AirState::Live
-            && subtitle.chars().any(|c| c.is_ascii_alphabetic() || matches!(c, 'Ａ'..='Ｚ' | 'ａ'..='ｚ')) {
-            solo::live_title_mc(spoken_kana, work_dir, strip_factcheck_note(subtitle))
-        } else {
-            solo::live_mc(spoken_kana, beep_readings, work_dir)
-        }
-            .map_err(|reason| format!("summit_mc_rejected: {reason}"))?
+    } else if live_mc {
+        let caption = (myna.is_none() && !night_english && state == AirState::Live
+            && subtitle.chars().any(|c| c.is_ascii_alphabetic() || matches!(c, 'Ａ'..='Ｚ' | 'ａ'..='ｚ')))
+            .then(|| strip_factcheck_note(subtitle));
+        solo::live_mc(spoken_kana, beep_readings, work_dir, myna, caption)
+            .map_err(|reason| if myna.is_some() { reason } else { format!("summit_mc_rejected: {reason}") })?
+    } else if is_manzai && robot && (state == AirState::Live || masked) && solo::duo_enabled(work_dir) {
+        solo::duo_with_masks(speaker, spoken_kana, voice_override, work_dir, &opts, beep_readings)
+            .ok_or("duo_render_rejected")?
     } else {
-        let duo = if is_manzai && (state == AirState::Live || (masked && robot)) {
-            solo::duo_with_masks(speaker, spoken_kana, voice_override, work_dir, &opts, beep_readings)
-        } else {
-            None
-        };
-        match duo {
-            Some(timed) => timed,
-            None => synth_utterance_timed(spoken_kana, &opts, beep_readings)?,
-        }
+        synth_utterance_timed(spoken_kana, &opts, beep_readings)?
     };
     let sub_model = if timed.voice_route == "Genesis / Kokoro / FS01 / Hanamaru" {
         "KOKORO_FS01_CREDIT"
@@ -4902,8 +4892,20 @@ fn manzai_solo_preserves_masks_and_other_speakers() {
         "an unsupported MC line must not fall through to another voice"
     );
 
+    // The Rust score accepts up to 400 moras. The Genesis worker accepts
+    // 360. A refused request must not turn into Summit, KOE1 or generic TTS.
+    let long = "あ".repeat(361);
+    for speaker in ["Mac", "PC"] {
+        let result = synth_utterance(
+            9, Path::new("scripts"), work, &bank, AirState::Live,
+            speaker, &long, &long, &[], "", SceneCue::default(), "",
+            None, None, "", "", false, true, None, None,
+        );
+        assert_eq!(result.err().as_deref(), Some("duo_render_rejected"));
+    }
+
     let trial = go("司会", AirState::Live, &[], true);
-    assert_eq!(trial.samples, solo::live_mc(kana, &[], work).unwrap().pcm);
+    assert_eq!(trial.samples, solo::live_mc(kana, &[], work, None, None).unwrap().pcm);
     std::fs::write(work.join("neon.off"), "").unwrap();
     let reference = solo::summit_voice(kana, &[]).unwrap();
     let host = go("司会", AirState::Live, &[], true);
