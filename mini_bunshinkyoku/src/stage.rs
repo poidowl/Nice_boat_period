@@ -2528,7 +2528,9 @@ fn draw_nukumi(
     let white = hex(0xFFFFFF);
     let mut p = Pen {
         buf,
-        ox: nx as f32 - 120.0 * face_scale + if fleet { 57.0 * scale } else { 0.0 },
+        // Center on the front armor between the side chamfer and the outside rim.
+        ox: nx as f32 - 120.0 * face_scale
+            + if fleet { 57.0 * scale + 10.0 * face_scale } else { 0.0 },
         oy: face_y,
         k: face_scale,
         face_plane: fleet_face_plane(fleet, FacePlane::MAC),
@@ -2771,7 +2773,9 @@ fn draw_robo_anka(
     let (face_scale, face_y) = if fleet { (scale * 0.94, ry as f32 + 51.0 * scale) } else { (scale, ry as f32 - 126.0 * scale) };
     let mut p = Pen {
         buf,
-        ox: rx as f32 - 100.0 * face_scale - if fleet { 60.0 * scale } else { 0.0 },
+        // Center between the middle port columns of the bow, inside the curved shoulder.
+        ox: rx as f32 - 100.0 * face_scale
+            - if fleet { 60.0 * scale + 11.0 * face_scale } else { 0.0 },
         oy: face_y,
         k: face_scale,
         face_plane: fleet_face_plane(fleet, FacePlane::PC),
