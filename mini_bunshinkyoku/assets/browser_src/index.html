@@ -584,7 +584,11 @@
         else if (typeof color === "string" && HEX_RE.test(color)) col = color;
         ctx.globalCompositeOperation = "source-over";
         ctx.fillStyle = col;
+        // Clear the entire stage even when the artwork has already moved its camera.
+        ctx.save();
+        ctx.resetTransform();
         ctx.fillRect(0, 0, W, H);
+        ctx.restore();
       },
       fade: function (alpha) {
         var ctx = ensure2d().ctx;
