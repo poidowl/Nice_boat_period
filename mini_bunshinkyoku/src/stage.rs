@@ -569,6 +569,7 @@ pub struct StageWorld {
     camera_zoom: f32,
     /// Reused copy of the frame while the lens resamples the viewfinder.
     zoom_scratch: Vec<u8>,
+    wide_lens_on: bool,
     /// 0..1: how far the lens has locked onto the panda (eased in while it is up, out after).
     panda_focus: f32,
     /// Screen position (before zoom) the lens zooms about while locked onto the panda.
@@ -760,6 +761,9 @@ impl StageWorld {
             camera_x: CROP_CENTRE_X as f32,
             camera_zoom: ZOOM_NEUTRAL,
             zoom_scratch: Vec::new(),
+            wide_lens_on: !std::env::var("STAGE_WIDE_LENS").is_ok_and(|value| {
+                matches!(value.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+            }),
             panda_focus: 0.0,
             panda_anchor: (CROP_CENTRE_X as f32, PANDA_FOCUS_Y),
             prev_subsample: Vec::new(),
@@ -1115,6 +1119,9 @@ impl StageWorld {
         } else if self.panda_frames > 0 {
             // The panda pops up between the two: the camera swings to the centre mark.
             GUEST_MARK_X
+        } else if self.wide_lens_on && self.layout_on && cue.blocking == StageBlocking::Wide {
+            // Keep both marks in the right-hand view when the speaker changes.
+            GUEST_MARK_X
         } else if is_guest {
             GUEST_MARK_X
         } else if is_robo {
@@ -1276,6 +1283,12 @@ impl StageWorld {
         is_guest: bool,
         mouth_open: f32,
     ) {
+        let view_dx = dx;
+        // Render the right-hand stage further left in the source when pulling
+        // back. The viewfinder returns it to its fixed column after sampling.
+        let overscan = self.viewfinder_overscan(view_dx);
+        let dx = view_dx - overscan;
+        let col0 = col0 - overscan;
         // 1. Render living themed background + particles + spotlight cone
         render_themed_backdrop(
             buf,
@@ -1596,7 +1609,7 @@ impl StageWorld {
         // The viewfinder is the centre band. Pan already slid the set; zoom resamples
         // that picture. Spill is covered, then the thinking columns and the HUD sit in
         // screen space so they do not pan or zoom.
-        self.apply_viewfinder_zoom(buf, dx);
+        self.apply_viewfinder_zoom(buf, view_dx, overscan);
     }
 
     /// T-45: left = live code, centre = artefacts, right = Mac & PC, MC pops up in the centre.
@@ -2007,35 +2020,60 @@ impl StageWorld {
         self.last_motion_pct = (changed as f32 * 100.0) / (n_samples.max(1) as f32);
     }
 
-    /// Magnify or shrink the picture already framed by the pan. The face mark stays put
-    /// because the lens is centred on the viewfinder. Screen-space layers are drawn later.
-    fn apply_viewfinder_zoom(&mut self, buf: &mut [u8], dx: i32) {
+    fn viewfinder_overscan(&self, dx: i32) -> i32 {
+        if !self.wide_lens_on || dx != crate::layout::STUDIO_DX {
+            return 0;
+        }
+        let pull = ((ZOOM_NEUTRAL - self.camera_zoom) / (ZOOM_NEUTRAL - ZOOM_PULL)).clamp(0.0, 1.0);
+        (132.0 * pull).round() as i32
+    }
+
+    /// Project the panned studio picture before any screen-space layers are drawn.
+    fn apply_viewfinder_zoom(&mut self, buf: &mut [u8], dx: i32, overscan: i32) {
+        const EFFECT_END: i32 = 496;
+        const EFFECT_FADE: f32 = 32.0;
+        const BARREL: f32 = 0.046 / (252.0 * 252.0);
+
         let zoom = self.camera_zoom;
-        if (zoom - ZOOM_NEUTRAL).abs() < 0.0005 {
+        let neutral = (zoom - ZOOM_NEUTRAL).abs() < 0.0005;
+        let focus = self.panda_focus.clamp(0.0, 1.0);
+        let wide = if self.wide_lens_on { 1.0 - focus } else { 0.0 };
+        if neutral && wide == 0.0 {
             return;
         }
         self.zoom_scratch.clear();
         self.zoom_scratch.extend_from_slice(buf);
+
         let inv = 1.0 / zoom;
-        // The lens zooms about the screen centre; locked onto the panda it zooms about the panda.
-        let f = self.panda_focus.clamp(0.0, 1.0);
         let cx = CROP_CENTRE_X + dx;
-        let ax = cx as f32 + (self.panda_anchor.0 - cx as f32) * f;
-        let ay = FACING_Y + (self.panda_anchor.1 - FACING_Y) * f;
+        let ax = cx as f32 + (self.panda_anchor.0 + overscan as f32 - cx as f32) * focus;
+        let ay = FACING_Y + (self.panda_anchor.1 - FACING_Y) * focus;
         let x0 = (cx - CROP_HALF_W).max(0);
         let x1 = (cx + CROP_HALF_W).min(WIDTH as i32);
-        for y in 0..HEIGHT as i32 {
-            let sy = ay + (y as f32 - ay) * inv;
+        // Add foreground emphasis around the standard shot and leave a small
+        // safe margin for both actors at the deepest pull-back.
+        let foreground_gain = 0.06
+            * ((zoom - ZOOM_PULL) / (ZOOM_NEUTRAL - ZOOM_PULL)).clamp(0.0, 1.0)
+            * ((ZOOM_PUSH - zoom) / (ZOOM_PUSH - ZOOM_NEUTRAL)).clamp(0.0, 1.0);
+        let wide_margin = 0.027 * ((0.77 - zoom) / (0.77 - ZOOM_PULL)).clamp(0.0, 1.0);
+        let gain = foreground_gain - wide_margin;
+        let end = if neutral { EFFECT_END } else { HEIGHT as i32 };
+        for y in 0..end {
+            let dy = y as f32 - ay;
+            let blend = wide * ((EFFECT_END - y) as f32 / EFFECT_FADE).clamp(0.0, 1.0);
+            let row_inv = inv / (1.0 + gain * blend);
+            let bend = BARREL * blend;
             for x in x0..x1 {
-                let sx = ax + (x as f32 - ax) * inv;
-                let px = sample_bilinear(&self.zoom_scratch, sx, sy);
+                let dx = x as f32 - ax;
+                let radial = 1.0 + bend * (dx * dx + dy * dy);
+                let factor = row_inv * radial;
+                let px = sample_bilinear(&self.zoom_scratch, ax + dx * factor - overscan as f32, ay + dy * factor);
                 let d = ((y as usize) * WIDTH + (x as usize)) * 3;
-                buf[d] = px[0];
-                buf[d + 1] = px[1];
-                buf[d + 2] = px[2];
+                buf[d..d + 3].copy_from_slice(&px);
             }
         }
     }
+
 }
 
 /// Stateless single-frame helper preserved for backward compatibility.
@@ -6791,7 +6829,7 @@ mod tests {
             fill_rect(&mut frame, WIDTH as i32 - 1, 1, 1, HEIGHT as i32 - 1, [0, 255, 0], 255);
             let mut world = StageWorld::new();
             world.camera_zoom = zoom;
-            world.apply_viewfinder_zoom(&mut frame, crate::layout::STUDIO_DX);
+            world.apply_viewfinder_zoom(&mut frame, crate::layout::STUDIO_DX, 0);
             let at = |x: i32, y: i32| -> &[u8] {
                 let idx = (y as usize * WIDTH + x as usize) * 3;
                 &frame[idx..idx + 3]
@@ -6802,6 +6840,102 @@ mod tests {
             if zoom < 0.9 {
                 assert_eq!(at(cx, 0), SIDE_FILL);
                 assert_eq!(at(crate::layout::STUDIO_X1 - 1, cy), SIDE_FILL);
+            }
+        }
+    }
+
+    #[test]
+    fn wide_lens_bows_only_the_studio_and_keeps_the_lower_band_fixed() {
+        let cx = CROP_CENTRE_X + crate::layout::STUDIO_DX;
+        let cy = FACING_Y as i32;
+        let dx = crate::layout::STUDIO_DX;
+        let mut input = vec![0; FRAME_BYTES];
+        for side in [-1, 1] {
+            fill_rect(&mut input, cx + side * 144 - 1, cy - 160, 3, 321, [255; 3], 255);
+        }
+        fill_rect(&mut input, cx - 32, 518, 64, 20, [51, 157, 239], 255);
+
+        let mut frame = input.clone();
+        let mut world = StageWorld::new();
+        world.wide_lens_on = false;
+        world.apply_viewfinder_zoom(&mut frame, dx, 0);
+        assert!(frame == input);
+
+        world.wide_lens_on = true;
+        world.apply_viewfinder_zoom(&mut frame, dx, 0);
+        let bright_at = |y, side: i32| {
+            (130..=178)
+                .find(|offset| {
+                    let x = cx + side * offset;
+                    frame[(y as usize * WIDTH + x as usize) * 3] > 235
+                })
+                .unwrap()
+        };
+        let at_center = bright_at(cy, 1);
+        let above = bright_at(cy - 144, 1);
+        assert!(at_center >= above + 2, "barrel bend should be visible: {at_center} vs {above}");
+        assert!(at_center.abs_diff(bright_at(cy, -1)) <= 1);
+        assert!(frame[496 * WIDTH * 3..] == input[496 * WIDTH * 3..]);
+        for (before, after) in input.chunks_exact(WIDTH * 3).zip(frame.chunks_exact(WIDTH * 3)) {
+            assert!(before[..crate::layout::STUDIO_X0 as usize * 3] == after[..crate::layout::STUDIO_X0 as usize * 3]);
+            assert!(before[crate::layout::STUDIO_X1 as usize * 3..] == after[crate::layout::STUDIO_X1 as usize * 3..]);
+        }
+    }
+
+    #[test]
+    fn right_studio_wide_holds_both_performers_when_the_speaker_changes() {
+        let mut world = StageWorld::new();
+        world.wide_lens_on = true;
+        world.set_layout_on_for_test(true);
+        let cue = SceneCue { blocking: StageBlocking::Wide, ..SceneCue::default() };
+        let mut frame = vec![0; FRAME_BYTES];
+        for (first, speaker) in [(0, "Mac"), (60, "PC")] {
+            for f in first..first + 60 {
+                world.step_and_render(&mut frame, AirState::Live, f, speaker, 0.6, &cue, None, OTHER_LINE_BRAIN);
+            }
+            assert!((world.camera_x - GUEST_MARK_X).abs() < 2.0);
+            let output_dx = crate::layout::STUDIO_DX;
+            let overscan = world.viewfinder_overscan(output_dx);
+            let right = view_x(ROBO_MARK_X, world.camera_x) + output_dx - overscan;
+            assert!(right + 165 < WIDTH as i32, "PC stern needs source pixels: {right}");
+            assert!(overscan >= 128);
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn dump_wide_lens_previews() {
+        let dir = std::env::var("LENS_PREVIEW_DIR").expect("set LENS_PREVIEW_DIR");
+        for (name, blocking) in [
+            ("standard", StageBlocking::Standard), ("wide", StageBlocking::Wide),
+            ("close", StageBlocking::Close),
+        ] {
+            for (mode, wide_lens_on) in [("off", false), ("on", true)] {
+                let mut world = StageWorld::new();
+                world.wide_lens_on = wide_lens_on;
+                world.set_layout_on_for_test(true);
+                let mut pixels = vec![0; FRAME_BYTES];
+                let cue = SceneCue { blocking, ..SceneCue::default() };
+                for f in 1..=65 {
+                    world.step_and_render(&mut pixels, AirState::Live, f, "Mac", 0.7, &cue, None, OTHER_LINE_BRAIN);
+                }
+                let mut ppm = format!("P6\n{WIDTH} {HEIGHT}\n255\n").into_bytes();
+                ppm.extend(pixels);
+                std::fs::write(format!("{dir}/{name}-{mode}.ppm"), ppm).unwrap();
+            }
+        }
+        let mut world = StageWorld::new();
+        let mut frame = vec![128; FRAME_BYTES];
+        for (mode, wide_lens_on) in [("off", false), ("on", true)] {
+            world.wide_lens_on = wide_lens_on;
+            for (name, zoom) in [("standard", ZOOM_NEUTRAL), ("wide", ZOOM_PULL)] {
+                world.camera_zoom = zoom;
+                let start = std::time::Instant::now();
+                for _ in 0..90 {
+                    world.apply_viewfinder_zoom(&mut frame, crate::layout::STUDIO_DX, 0);
+                    std::hint::black_box(&frame);
+                }
+                println!("{name} {mode}: {:.2} ms/frame", start.elapsed().as_secs_f64() * 1000.0 / 90.0);
             }
         }
     }
