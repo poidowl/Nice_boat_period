@@ -1106,7 +1106,8 @@ function kanaToMoras(text) {
       continue;
     }
     if (ch === "ー") {
-      if (moras.length && moras[moras.length - 1].type === "mora") moras[moras.length - 1].long = true;
+      const previous = moras[moras.length - 1];
+      if (previous?.type === "mora") previous.long = (previous.long || 0) + 1;
       continue;
     }
     if (ch === "っ") {
@@ -1185,7 +1186,7 @@ function resolveDemonDm02(text, options = {}) {
           events.push({ ms: scaleMs(55), sym: "sil" });
         }
         const baseMs = isV
-          ? (item.long ? 140 : isLast ? 95 : sym === "u" || sym === "i" ? 60 : 80)
+          ? (item.long ? 70 * (1 + item.long) : isLast ? 95 : sym === "u" || sym === "i" ? 60 : 80)
           : (CONS_MS[sym] ?? 40);
         const ev = { ms: scaleMs(baseMs), sym };
         if (!flat) {
@@ -1219,7 +1220,10 @@ function resolveDemonDm02(text, options = {}) {
     if (m.long) {
       let end = marks[i+1]?.index ?? events.length;
       while (end > m.index && events[end-1].sym === 'sil') end--;
-      starts.push(Math.floor((times[m.index]+times[end])/2));
+      // Keep the same two slots for one hold; every further hold adds a slot.
+      for (let k = 1; k <= m.long; k++) {
+        starts.push(times[m.index] + Math.floor((times[end] - times[m.index]) * k / (1 + m.long)));
+      }
     }
   }
   scoreEvents = events;

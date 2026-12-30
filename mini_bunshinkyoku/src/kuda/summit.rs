@@ -862,8 +862,8 @@ mod kokoro;
 // the binary so an atomic station update cannot pair mismatched versions.
 #[path="genesis.rs"]
 mod genesis;
-fn maxi_voice(text: &str, timing: &[TimedMora], events: &mut [MoraEvent]) -> Option<TimedUtterance> {
-    let (bytes, stats, clauses) = genesis::render(text, events.len())?;
+fn maxi_voice(dir: &std::path::Path, text: &str, timing: &[TimedMora], events: &mut [MoraEvent]) -> Option<TimedUtterance> {
+    let (bytes, stats, clauses) = genesis::render(dir, text, events.len())?;
     let voice = fs01_voice(&bytes, Some(clauses), timing, events)?;
     if stats[2] > 0 {
         crate::kuda::record_join_loss((stats[0] as u16, stats[1] as u16));
@@ -946,20 +946,6 @@ fn timed_station(reading: &str, targets: &[&str], allow_whisper: bool) -> Result
 #[path = "neon.rs"]
 mod neon;
 
-#[derive(Clone, Copy, PartialEq, Debug)]
-enum MaxiOrder { First, Backup, Off }
-
-fn maxi_order(work: &std::path::Path) -> MaxiOrder {
-    if work.join("maxi.off").exists() {
-        MaxiOrder::Off
-    } else if ["neon_three.off", "neon_8519dac.off", "neon_b.off"]
-        .iter().any(|name| work.join(name).exists()) {
-        MaxiOrder::Backup
-    } else {
-        MaxiOrder::First
-    }
-}
-
 pub(super) fn station_voice(
     reading: &str,
     targets: &[&str],
@@ -1000,36 +986,30 @@ pub(super) fn station_voice(
     let enable_fs01 = allow_whisper && targets.is_empty()
         && std::env::var("KOE_MC_WHISPER").as_deref() != Ok("0")
         && std::env::var("KOE_MC_AKINA").as_deref() != Ok("0");
-    let live_work = live_work.filter(|_| targets.is_empty());
-    // Read the priority once per line. Keep explicit Neon choices and the
-    // no-Neon (offline / neon.off) order. Never retry a failed MAXI query.
-    let order = live_work.map_or(MaxiOrder::First, maxi_order);
-    if live_work.is_some() && kokoro::dm02_requested() {
+    if let Some(work) = live_work.filter(|_| targets.is_empty()) {
+        if kokoro::dm02_requested() {
+            if myna.is_some() { return Err("kokoro_switch".into()); }
+            return kokoro::render(&text, &sc.timing, &events, None, None);
+        }
+        let selected = neon::selected(work);
+        if enable_fs01 && selected.is_none() && kokoro::selected()? {
+            return kokoro::render(&text, &sc.timing, &events, myna, caption);
+        }
         if myna.is_some() { return Err("kokoro_switch".into()); }
-        return kokoro::render(&text, &sc.timing, &events, None, None);
-    }
-    // Only an ordinary line may follow the alternate routes below. Neither
-    // an opt-out nor a Kokoro error should turn a reaction into another voice.
-    if enable_fs01 && order == MaxiOrder::First && live_work.is_some() && kokoro::selected()? {
-        return kokoro::render(&text, &sc.timing, &events, myna, caption);
-    }
-    if myna.is_some() { return Err("kokoro_switch".into()); }
-    if enable_fs01 && order == MaxiOrder::First {
-        if let Some(voice) = maxi_voice(&text, &sc.timing, &mut events.clone()) {
-            return Ok(voice);
-        }
-    }
-    if let Some(work) = live_work {
-        if let Some(voice) = neon::render(&text, events.clone(), work) {
-            return Ok(voice);
-        }
-        eprintln!("[MC] Neon DM02 unavailable or incompatible timing, retrying previous route");
-    }
-    if enable_fs01 {
-        if order == MaxiOrder::Backup {
-            if let Some(voice) = maxi_voice(&text, &sc.timing, &mut events.clone()) {
-                return Ok(voice);
+        if enable_fs01 && selected.is_none() {
+            if let Some(dir) = genesis::bank_dir() {
+                return maxi_voice(&dir, &text, &sc.timing, &mut events.clone())
+                    .ok_or_else(|| "maxi_render".into());
             }
+        }
+        return neon::synthesize(&text, events, selected.unwrap_or(neon::Engine::GenesisThree));
+    }
+    // Offline callers and explicit neon.off retain the original research path.
+    if myna.is_some() { return Err("kokoro_switch".into()); }
+    if enable_fs01 {
+        if let Some(voice) = genesis::bank_dir().and_then(|dir|
+            maxi_voice(&dir, &text, &sc.timing, &mut events.clone())) {
+            return Ok(voice);
         }
         if let Some(voice) = akina_voice(&text, &sc.timing, &mut events.clone()) { return Ok(voice); }
         eprintln!("[MC] AKINA unavailable or reading unsupported, using Summit");

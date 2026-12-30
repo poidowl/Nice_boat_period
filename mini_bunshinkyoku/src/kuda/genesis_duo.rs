@@ -4,8 +4,7 @@
 //! Uses a single stdin-bootstrapped warm Node worker running unmodified
 //! `sparkless_v2.cjs` + `genesis_duo.cjs` (0 B human audio, zero process-wide env mutation),
 //! streaming `[u32le len][PROGRAM]` once over `stdin` to stay well under Linux
-//! `E2BIG` argument limits. Any switch-off, mismatch, or timeout falls back
-//! transparently to the pure-Rust `Summit` / `KOE1` path.
+//! `E2BIG` argument limits. Only explicit switches select a legacy voice.
 
 use crate::kuda::text::{decode_mora, MoraKind::{Pau, Q}};
 use crate::kuda::{mask_ranges, mouth_spans, parse_moras, MoraEvent, MouthSpan, TimedUtterance};
@@ -810,7 +809,7 @@ pub(super) fn render(
     work: &Path,
     targets: &[&str],
 ) -> Option<TimedUtterance> {
-    if !enabled(seat_is_pc, work) || base_events.is_empty() || base_events.len() > 360 {
+    if base_events.is_empty() || base_events.len() > 360 {
         return None;
     }
     let tokens = parse_moras(text);

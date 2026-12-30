@@ -19,7 +19,7 @@ const HYBRID: &str = concat!(
     include_str!("neon_dm02.cjs")
 );
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Engine { GenesisThree, Genesis8519, LegacyB, LegacyA }
+pub(super) enum Engine { GenesisThree, Genesis8519, LegacyB, LegacyA }
 
 impl Engine {
     fn is_genesis(self) -> bool {
@@ -90,43 +90,18 @@ fn packet(text: &str, engine: Engine) -> Result<Vec<u8>, String> {
     result
 }
 
-pub(super) fn render(
-    text: &str,
-    events: Vec<MoraEvent>,
-    work: &std::path::Path,
-) -> Option<TimedUtterance> {
-    // Preserve the explicit pure-A override. Check switches once per utterance.
-    let pure_a = work.join("neon_b.off").exists();
-    if !pure_a && !work.join("neon_8519dac.off").exists() {
-        // Per-utterance rollback to the previous full S14 mix, without a restart.
-        let engine = if work.join("neon_three.off").exists() {
-            Engine::Genesis8519
-        } else {
-            Engine::GenesisThree
-        };
-        if let Some(voice) = take(text, events.clone(), engine) {
-            return Some(voice);
-        }
-        eprintln!("[MC] Genesis Neon 8519dac unavailable or timing mismatch, retrying legacy B");
-    }
-    if !pure_a {
-        if let Some(voice) = take(text, events.clone(), Engine::LegacyB) {
-            return Some(voice);
-        }
-        eprintln!("[MC] Neon B failed, retrying pure DM02");
-    }
-    take(text, events, Engine::LegacyA)
-}
-
-fn take(text: &str, events: Vec<MoraEvent>, engine: Engine) -> Option<TimedUtterance> {
-    let start = Instant::now();
-    match synthesize(text, events, engine) {
-        Ok(voice) => Some(voice),
-        Err(reason) => {
-            eprintln!("[MC] neon_reject engine={engine:?} elapsed_ms={} bytes={} stage={reason}",
-                      start.elapsed().as_millis(), text.len());
-            None
-        }
+// An explicit rollback selects one engine, never a retry chain.
+pub(super) fn selected(work: &std::path::Path) -> Option<Engine> {
+    if work.join("neon_b.off").exists() {
+        Some(Engine::LegacyA)
+    } else if work.join("neon_8519dac.off").exists() {
+        Some(Engine::LegacyB)
+    } else if work.join("neon_three.off").exists() {
+        Some(Engine::Genesis8519)
+    } else if work.join("maxi.off").exists() {
+        Some(Engine::GenesisThree)
+    } else {
+        None
     }
 }
 
@@ -144,7 +119,7 @@ fn header(data: &[u8], expected: usize) -> Result<(), String> {
     Ok(())
 }
 
-fn synthesize(text: &str, mut events: Vec<MoraEvent>, engine: Engine) -> Result<TimedUtterance, String> {
+pub(super) fn synthesize(text: &str, mut events: Vec<MoraEvent>, engine: Engine) -> Result<TimedUtterance, String> {
     // Genesis checks the resolved duration before synthesis. Keep the
     // previous bound for the two legacy workers without that preflight.
     let max_events = if engine.is_genesis() { text.len() } else { 160 };
@@ -226,12 +201,19 @@ fn neon_b_keeps_clock_and_can_revert_per_line() {
     let dir = std::env::temp_dir().join(format!("neon-b-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("neon_8519dac.off"), "").unwrap();
-    let b = live_mc("めがくりくりのこ", &[], &dir).unwrap();
+    // An explicit legacy engine is limited to 160 events. A rejection
+    // must not enqueue a different engine's recording of the line.
+    assert_eq!(live_mc(&"あ".repeat(161), &[], &dir, None, None).err().as_deref(),
+               Some("event_count observed=161"));
+    let held = live_mc("きって、きょーーと。", &[], &dir, None, None).unwrap();
+    assert!(held.voice_route.starts_with("Neon / DM02"));
+    assert_eq!(held.mora_starts_ms.len(), 7);
+    let b = live_mc("めがくりくりのこ", &[], &dir, None, None).unwrap();
     assert_eq!(b.voice_route, "Neon / DM02 + Genesis B");
-    let vowel = live_mc("あいうえお", &[], &dir).unwrap();
+    let vowel = live_mc("あいうえお", &[], &dir, None, None).unwrap();
     assert_eq!(vowel.voice_route, "Neon / DM02");
     std::fs::write(dir.join("neon_b.off"), "").unwrap();
-    let a = live_mc("めがくりくりのこ", &[], &dir).unwrap();
+    let a = live_mc("めがくりくりのこ", &[], &dir, None, None).unwrap();
     assert_eq!(a.voice_route, "Neon / DM02");
     assert_ne!(a.pcm, b.pcm);
     assert_eq!(a.pcm.len(), b.pcm.len());
@@ -265,7 +247,7 @@ fn genesis_neon_live_mora_clock_and_route() {
         "ねえねえ、きょうもいっしょにあそぼうよ？",
         "おはよー、よくねむれた？またあしたも、おしゃべりしようね。",
     ] {
-        let voice = live_mc(line, &[], &dir).unwrap();
+        let voice = live_mc(line, &[], &dir, None, None).unwrap();
         assert_eq!(voice.voice_route, "Genesis / Neon 8519dac S14T", "{line}");
         assert!(voice.mora_starts_ms.windows(2).all(|t| t[0] < t[1]));
         assert!(*voice.mora_starts_ms.last().unwrap() < voice.pcm.len() as u32 / 24);
@@ -282,15 +264,15 @@ fn genesis_neon_live_mora_clock_and_route() {
         ("あのねぇ…つぎはなにをしようか？", "あのねぇ。つぎはなにをしようか？"),
         ("まだ…まって……いまいくわ…", "まだ。まって。。いまいくわ。"),
     ] {
-        let voice = live_mc(ellipsis, &[], &dir).unwrap();
-        let control = live_mc(period, &[], &dir).unwrap();
+        let voice = live_mc(ellipsis, &[], &dir, None, None).unwrap();
+        let control = live_mc(period, &[], &dir, None, None).unwrap();
         assert_eq!(voice.voice_route, "Genesis / Neon 8519dac S14T", "{ellipsis}");
         assert_eq!(control.voice_route, "Genesis / Neon 8519dac S14T", "{period}");
         assert_eq!(voice.mora_starts_ms, control.mora_starts_ms);
         assert_eq!(voice.pcm, control.pcm);
     }
     assert!(packet("あ☃い", Engine::Genesis8519).is_err());
-    let masked = live_mc("あいうえお", &["う"], &dir).unwrap();
+    let masked = live_mc("あいうえお", &["う"], &dir, None, None).unwrap();
     assert!(!masked.beep_ranges.is_empty());
     assert!(!masked.voice_route.starts_with("Genesis / Neon 8519dac"));
     std::fs::remove_dir_all(dir).unwrap();
@@ -306,7 +288,7 @@ fn live_genesis_keeps_expressive_moras() {
     std::fs::write(dir.join("maxi.off"), "").unwrap();
     for (line, n) in [("あっ！",2),("えっ…うそっ",5),("ねーー",3),("あーーーい",5),
                       ("きょうー",3),("まってっ",4),("おっ、そっか",5)] {
-        let v = live_mc(line, &[], &dir).unwrap();
+        let v = live_mc(line, &[], &dir, None, None).unwrap();
         assert_eq!(v.voice_route, "Genesis / Neon 8519dac S14T", "{line}");
         assert_eq!(v.mora_starts_ms.len(), n, "{line}");
         assert!(v.mora_starts_ms.windows(2).all(|w| w[0]<w[1]));
@@ -334,7 +316,7 @@ fn neon_host_budget_uses_duration_across_160_moras() {
     let phrase = "それではつぎのてーま";
     let base = phrase.repeat(16);
     for (line, count) in [(base.clone(), 160), (base + "あ", 161)] {
-        let v = live_mc(&line, &[], &dir).unwrap();
+        let v = live_mc(&line, &[], &dir, None, None).unwrap();
         assert_eq!(v.voice_route, "Genesis / Neon 8519dac S14T");
         assert_eq!(v.mora_starts_ms.len(), count);
         assert!(v.mora_starts_ms.windows(2).all(|w| w[0] < w[1]));
@@ -353,7 +335,7 @@ fn neon_keeps_every_repeated_closure_in_live_mc() {
     let dir = std::env::temp_dir().join(format!("neon-repeated-closure-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("maxi.off"), "").unwrap();
-    let current_route = live_mc("あ", &[], &dir).unwrap().voice_route;
+    let current_route = live_mc("あ", &[], &dir, None, None).unwrap().voice_route;
     assert!(current_route.starts_with("Genesis / Neon 8519dac S"));
     for (line, count) in [
         ("がくって", 4), ("がくっって", 5), ("がくっっって", 6),
@@ -362,7 +344,7 @@ fn neon_keeps_every_repeated_closure_in_live_mc() {
         // Reconstructed from the 09:00:03 aired subtitle and ASR reading.
         ("いま、かんきょうとのせっしょくできゃらががくっってはねんねるようになっとるわ…", 34),
     ] {
-        let v = live_mc(line, &[], &dir).unwrap();
+        let v = live_mc(line, &[], &dir, None, None).unwrap();
         assert_eq!(v.voice_route, current_route, "{line}");
         if line == "がくっって" {
             // く includes a 20 ms singleton closure. The two written っ
@@ -381,12 +363,12 @@ fn neon_keeps_every_repeated_closure_in_live_mc() {
         ("あっ、あー", &[60, 120, 360, 430]),
         ("あっかー", &[60, 120, 230, 360]),
     ] {
-        let v = live_mc(line, &[], &dir).unwrap();
+        let v = live_mc(line, &[], &dir, None, None).unwrap();
         assert_eq!(v.voice_route, current_route, "{line}");
         assert_eq!(v.mora_starts_ms, starts, "{line}");
     }
-    let spelling = live_mc("なぁ…", &[], &dir).unwrap();
-    let hold = live_mc("なー。", &[], &dir).unwrap();
+    let spelling = live_mc("なぁ…", &[], &dir, None, None).unwrap();
+    let hold = live_mc("なー。", &[], &dir, None, None).unwrap();
     assert_eq!(spelling.pcm, hold.pcm);
     assert_eq!(spelling.mora_starts_ms, hold.mora_starts_ms);
     std::fs::remove_dir_all(dir).unwrap();
@@ -400,7 +382,7 @@ fn three_stems_switch_keeps_s14_clock_and_restores_full_mix() {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("maxi.off"), "").unwrap();
     let line = "ほしのひかり、すこしずつ、ちかづいてきたよ。";
-    let render = || live_mc(line, &[], &dir).unwrap();
+    let render = || live_mc(line, &[], &dir, None, None).unwrap();
     let three = render();
     assert_eq!(three.voice_route, "Genesis / Neon 8519dac S14T");
     // The live NOW strip starts at x=44 and is cropped at x=288.
@@ -421,20 +403,20 @@ fn three_stems_switch_keeps_s14_clock_and_restores_full_mix() {
 #[cfg(test)]
 #[test]
 fn live_maxi_priority_and_explicit_neon_switches() {
-    use super::{maxi_order, MaxiOrder};
     let dir = std::env::temp_dir().join(format!("mc-maxi-select-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    assert_eq!(maxi_order(&dir), MaxiOrder::First);
-    for name in ["neon_three.off", "neon_8519dac.off", "neon_b.off"] {
+    assert_eq!(selected(&dir), None);
+    for (name, engine) in [("neon_three.off", Engine::Genesis8519),
+        ("neon_8519dac.off", Engine::LegacyB), ("neon_b.off", Engine::LegacyA)] {
         let path = dir.join(name);
         std::fs::write(&path, "").unwrap();
-        assert_eq!(maxi_order(&dir), MaxiOrder::Backup);
+        assert_eq!(selected(&dir), Some(engine));
         std::fs::write(dir.join("maxi.off"), "").unwrap();
-        assert_eq!(maxi_order(&dir), MaxiOrder::Off);
+        assert_eq!(selected(&dir), Some(engine));
         std::fs::remove_file(path).unwrap();
-        assert_eq!(maxi_order(&dir), MaxiOrder::Off);
+        assert_eq!(selected(&dir), Some(Engine::GenesisThree));
         std::fs::remove_file(dir.join("maxi.off")).unwrap();
-        assert_eq!(maxi_order(&dir), MaxiOrder::First);
+        assert_eq!(selected(&dir), None);
     }
     std::fs::remove_dir_all(dir).unwrap();
 }

@@ -164,7 +164,11 @@ fn fs01(input: String, caption: Option<&str>) -> Result<(Vec<u8>, &'static str),
             Err(e) => Some(e),
         };
         let _ = child.kill();
-        let _ = child.wait();
+        let code = child.wait().ok().and_then(|s| s.code());
+        // The warm and one-shot launchers use the same reserved exit codes.
+        if err == Some("kokoro_io") && matches!(code, Some(40..=42)) {
+            return Err(failure(code, &[]));
+        }
         if let Some(e) = err { return Err(e); }
         request_node(input, include_str!("kokoro_start.cjs"), timeout.saturating_sub(start.elapsed()))
     })
