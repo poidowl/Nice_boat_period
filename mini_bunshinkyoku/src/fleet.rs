@@ -151,7 +151,8 @@ mod tests {
     #[ignore]
     fn dump_fleet_preview() {
         let dir = std::env::var("FLEET_PREVIEW_DIR").expect("set FLEET_PREVIEW_DIR");
-        let render = |on, speaker, mouth, blocking| {
+        let render = |on, speaker, mouth, blocking, flat| {
+            crate::stage::set_flat_fleet_face_for_test(flat);
             let mut world = StageWorld::new();
             world.set_layout_on_for_test(true);
             let mut buf = vec![0; FRAME_BYTES];
@@ -178,11 +179,18 @@ mod tests {
         for (cast, speaker, blocking) in [
             ("mac", "Mac", StageBlocking::Standard),
             ("pc", "PC", StageBlocking::Standard),
+            ("mac-close", "Mac", StageBlocking::Close),
+            ("pc-close", "PC", StageBlocking::Close),
             ("wide", "Mac", StageBlocking::Wide),
         ] {
-            let off = render(false, speaker, 0.7, blocking);
-            let on = render(true, speaker, 0.7, blocking);
-            let closed = render(true, speaker, 0.0, blocking);
+            let off = render(false, speaker, 0.7, blocking, false);
+            let flat = render(true, speaker, 0.7, blocking, true);
+            let on = render(true, speaker, 0.7, blocking, false);
+            let closed = render(true, speaker, 0.0, blocking, false);
+            let face_start = 165 * WIDTH * 3;
+            let face_end = 400 * WIDTH * 3;
+            assert_eq!(&flat[..face_start], &on[..face_start], "{cast} above faces");
+            assert_eq!(&flat[face_end..], &on[face_end..], "{cast} below faces");
             let face_band = 235 * WIDTH * 3..370 * WIDTH * 3;
             assert!(
                 on[face_band.clone()] != closed[face_band],
@@ -194,12 +202,13 @@ mod tests {
                 assert!(before[STUDIO_X1 as usize * 3..] == after[STUDIO_X1 as usize * 3..]);
             }
             assert!(off != on, "fleet must change the studio pixels");
-            for (mode, buf) in [("off", off), ("on", on)] {
+            for (mode, buf) in [("off", off), ("flat", flat), ("on", on)] {
                 let mut bytes = format!("P6\n{WIDTH} {HEIGHT}\n255\n").into_bytes();
                 bytes.extend(buf);
                 std::fs::write(format!("{dir}/fleet-{cast}-{mode}.ppm"), bytes).unwrap();
             }
         }
+        crate::stage::set_flat_fleet_face_for_test(false);
         let mut frame = vec![0; FRAME_BYTES];
         let start = std::time::Instant::now();
         for f in 0..600 {
