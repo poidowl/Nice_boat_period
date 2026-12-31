@@ -2,6 +2,7 @@
 """Render Niceboat-style lower-third Japanese speaker + LIVE/BEEP badge + subtitle overlay to binary P6 PPM (1088x148).
 Uses Pillow if available, or falls back to macOS built-in JXA AppKit (zero pip deps on M1 Mac)."""
 import os
+import json
 import re
 import subprocess
 import sys
@@ -385,23 +386,15 @@ def render_with_pillow(speaker: str, subtitle: str, state: str, out_ppm: str, en
     return True
 
 
-def render_with_macos_jxa(speaker: str, subtitle: str, state: str, out_ppm: str, english: str = "", big: bool = False, model: str = "") -> bool:
-    if sys.platform != "darwin":
-        return False
-    main_sub, fact_note = split_subtitle_and_fact_note(subtitle)
-    png_tmp = out_ppm + ".tmp.png"
+def render_macos_pngs(cards: list) -> None:
+    """Draw the same card in one AppKit process for an entire batch."""
     jxa = r"""
 ObjC.import('Foundation');
 ObjC.import('AppKit');
 const args = $.NSProcessInfo.processInfo.arguments;
-const spk  = ObjC.unwrap(args.objectAtIndex(5));
-const sub  = ObjC.unwrap(args.objectAtIndex(6));
-const note = ObjC.unwrap(args.objectAtIndex(7));
-const st   = ObjC.unwrap(args.objectAtIndex(8));
-const out  = ObjC.unwrap(args.objectAtIndex(9));
-const en   = ObjC.unwrap(args.objectAtIndex(10));
-const isBig = (ObjC.unwrap(args.objectAtIndex(11)) === '1');
-const model = (args.count > 12) ? ObjC.unwrap(args.objectAtIndex(12)) : '';
+const cards = JSON.parse(ObjC.unwrap(args.objectAtIndex(5)));
+function drawCard(card) {
+const [spk, sub, note, st, out, en, isBig, model] = card;
 const W = 386, H = 148;
 const hasNote = (note && note.length > 0);
 const rep = $.NSBitmapImageRep.alloc.initWithBitmapDataPlanesPixelsWidePixelsHighBitsPerSampleSamplesPerPixelHasAlphaIsPlanarColorSpaceNameBytesPerRowBitsPerPixel(
@@ -521,24 +514,34 @@ if (hasNote) {
 $.NSGraphicsContext.restoreGraphicsState;
 const png = rep.representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $.NSDictionary.dictionary);
 png.writeToFileAtomically(out, true);
+}
+cards.forEach(drawCard);
 """
-    rows = wrap_jp(main_sub, 14, 1 if big else (3 if fact_note else 4))
-    wrapped = "\n".join(rows)
-    marked = "\n".join(mark_zh(r) for r in rows)
-    en_line = english if len(english) <= 40 else english[:39].rstrip() + "…"
+    def build(marked: bool) -> list:
+        payload = []
+        for speaker, subtitle, state, png, english, big, model in cards:
+            main_sub, fact_note = split_subtitle_and_fact_note(subtitle)
+            rows = wrap_jp(main_sub, 14, 1 if big else (3 if fact_note else 4))
+            sub = "\n".join(mark_zh(r) if marked else r for r in rows)
+            en = english if len(english) <= 40 else english[:39].rstrip() + "…"
+            payload.append([speaker, sub, fact_note, state, png, en, big, subtitle_model_credit(speaker, model)])
+        return payload
 
-    def run_osa(sub_text: str) -> None:
-        subprocess.run(
-            ["osascript", "-l", "JavaScript", "-e", jxa, speaker, sub_text, fact_note, state, png_tmp, en_line, "1" if big else "0", subtitle_model_credit(speaker, model)],
-            check=True,
-        )
-
+    marked = build(True)
     try:
-        run_osa(marked)
+        subprocess.run(["osascript", "-l", "JavaScript", "-e", jxa, json.dumps(marked, ensure_ascii=False)], check=True)
     except subprocess.CalledProcessError:
-        if marked == wrapped:
+        plain = build(False)
+        if plain == marked:
             raise
-        run_osa(wrapped)  # 色付きで失敗したら、色なしの今までの描き方で必ず字幕を出す
+        subprocess.run(["osascript", "-l", "JavaScript", "-e", jxa, json.dumps(plain, ensure_ascii=False)], check=True)
+
+
+def render_with_macos_jxa(speaker: str, subtitle: str, state: str, out_ppm: str, english: str = "", big: bool = False, model: str = "") -> bool:
+    if sys.platform != "darwin":
+        return False
+    png_tmp = out_ppm + ".tmp.png"
+    render_macos_pngs([(speaker, subtitle, state, png_tmp, english, big, model)])
     subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", png_tmp, "-f", "image2", "-vcodec", "ppm", out_ppm], check=True)
     if os.path.exists(png_tmp):
         os.remove(png_tmp)
@@ -671,9 +674,35 @@ def render_flash(out_dir: str, speaker: str, state: str, note: str, english: str
             speaker = "Lux  /  Lami (2025)"
             english = "Lux Japanese Speech Corpus / CC BY 4.0"
             phrases = [title if title != "原音" else "原音・音量調整"] * len(phrases)
-    for i, phrase in enumerate(phrases):
-        subtitle = f"{phrase}\n{note}" if note else phrase
-        render_card(speaker, subtitle, state, os.path.join(out_dir, f"{i:04d}.ppm"), english, big=True, model=model)
+    subtitles = [f"{phrase}\n{note}" if note else phrase for phrase in phrases]
+    if ON_MAC and subtitles:
+        # Same card painter as the static path, but like the existing hold
+        # and English flash renderers: a single AppKit + FFmpeg pair.
+        cards = [(speaker, sub, state, os.path.join(out_dir, f"{i:04d}.png"), english, True, model)
+                 for i, sub in enumerate(subtitles)]
+        try:
+            render_macos_pngs(cards)
+            subprocess.run(hold_ppm_command(out_dir), check=True)
+            if all(os.path.isfile(os.path.join(out_dir, f"{i:04d}.ppm")) for i in range(len(cards))):
+                return
+        except (subprocess.CalledProcessError, OSError):
+            pass
+        finally:
+            for card in cards:
+                try:
+                    os.remove(card[3])
+                except OSError:
+                    pass
+        # Do not restart AppKit per phrase after a failed batch.
+        for i, sub in enumerate(subtitles):
+            out = os.path.join(out_dir, f"{i:04d}.ppm")
+            if not render_with_pillow(speaker, sub, state, out, english, True, model):
+                with open(out, "wb") as f:
+                    f.write(f"P6\n{CARD_W} {CARD_H}\n255\n".encode("ascii"))
+                    f.write(bytes(CARD_W * CARD_H * 3))
+        return
+    for i, sub in enumerate(subtitles):
+        render_card(speaker, sub, state, os.path.join(out_dir, f"{i:04d}.ppm"), english, big=True, model=model)
 
 
 # --- 中国語の字を鳴らしたフレーズ以降を、台詞が終わるまで残して1文字ずつ出す（--hold） ---------------

@@ -85,7 +85,7 @@ fn station_fixture() {
         "",
         "",
         false,
-        true,
+        1,
         None,
         None,
     );
