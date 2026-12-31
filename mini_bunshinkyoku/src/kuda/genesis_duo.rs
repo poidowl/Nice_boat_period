@@ -686,6 +686,37 @@ fn build_canonical_reading(raw_text: &str, tokens: &[String], expected_moras: us
     Some(canonical)
 }
 
+// Populate only the gaps in AKINA's lexicon at worker startup. The station
+// score has already normalized long vowels. Preserve the original token for
+// masks, timing and captions, including non-standard spellings.
+fn station_pairs() -> String {
+    use crate::kuda::text::{k2v, small_vowel, Consonant as C};
+    use std::fmt::Write;
+    let mut js = String::from("const stationPairs = {");
+    for base in ('ァ'..='ヶ').filter(|&c| k2v(c).is_some()) {
+        for small in ('ァ'..='ヶ').filter(|&c| small_vowel(c).is_some()) {
+            let m = decode_mora(&format!("{base}{small}"));
+            let hira = |c: char| char::from_u32(c as u32 - 0x60).unwrap();
+            let onset = match m.c {
+                C::None => "", C::K => "k", C::G => "g", C::S => "s", C::Z => "z",
+                C::Sh => "sh", C::J => "j", C::T => "t", C::D => "d", C::Ch => "ch",
+                C::Ts => "ts", C::N => "n", C::H => "h", C::F => "f", C::M => "m",
+                C::Y => "y", C::R => "r", C::W => "w", C::B => "b", C::P => "p",
+            };
+            write!(js, "{}{}:[", hira(base), hira(small)).unwrap();
+            if !onset.is_empty() {
+                write!(js, "'{onset}',").unwrap();
+            }
+            if m.pal && m.c != C::Y {
+                js.push_str("'y',");
+            }
+            write!(js, "'{}'],", m.v.unwrap().as_str()).unwrap();
+        }
+    }
+    js.push_str("};\n");
+    js
+}
+
 fn spawn_worker() -> Option<WarmWorker> {
     // Standalone installs without a Genesis release use the same pinned source.
     // A broken installed release must never select a different engine.
@@ -696,7 +727,7 @@ fn spawn_worker() -> Option<WarmWorker> {
     } else {
         concat!(include_str!("sparkless_v2.cjs"), "\nconst standalone = module.exports; module.exports = () => standalone;")
     };
-    let program = [decoder, PROGRAM].concat();
+    let program = [decoder, &station_pairs(), PROGRAM].concat();
     let mut child = [
         "node",
         "/opt/homebrew/bin/node",
@@ -957,4 +988,48 @@ pub(super) fn render(
         });
     }
     Some(out)
+}
+
+// Run the embedded planner, including long-vowel slot expansion, without
+// rendering hundreds of WAVs or needing a private voice installation.
+#[test]
+fn duo_station_pair_contract() {
+    use crate::kuda::text::{k2v, small_vowel};
+    let mut cases = Vec::new();
+    let mut add = |s: String| {
+        let tokens = parse_moras(&s);
+        let count = tokens.iter().filter(|t| *t != "、").count();
+        let input = build_canonical_reading(&s, &tokens, count).unwrap();
+        cases.push(format!("['{input}',{count}]"));
+    };
+    for base in ('ァ'..='ヶ').filter(|&c| k2v(c).is_some()) {
+        for small in ('ァ'..='ヶ').filter(|&c| small_vowel(c).is_some()) {
+            add(format!("{base}{small}"));
+        }
+    }
+    for phrase in ["ダントィン", "トィトィ、ドェー？", "テャフョ、クァッティ！", "カァ、チィー"] {
+        add(phrase.to_owned());
+    }
+    assert_eq!(cases.len(), 568 + 4);
+    let mut node = Command::new("node").arg("-").stdin(Stdio::piped()).spawn().unwrap();
+    let mut input = node.stdin.take().unwrap();
+    let (planner, _) = PROGRAM.split_once("// Warm newline-JSON").unwrap();
+    writeln!(input, "{}{}\nconst cases = [{}];", station_pairs(), planner, cases.join(",")).unwrap();
+    input.write_all(r#"
+const assert = require("node:assert/strict");
+for (const [text,n] of cases) {
+  const g = AkinaMod.generate(text, VOICE_LAWS, {
+    options:"UAP", speed:1.28, direction:"auto", variants:false,
+    link:Boolean(VOICE_LAWS.P?.link), station:true
+  });
+  assert.ok(extractSourceMoras(g.events,n), text);
+}
+const phones = t => ResolverMod.kanaToMoras(t)[0].syms;
+assert.deepEqual(phones("とぃ"), phones("てぃ"));
+assert.deepEqual(phones("くぁ"), ["k","w","a"]);
+assert.deepEqual(phones("てゃ"), ["ch","a"]);
+})();
+"#.as_bytes()).unwrap();
+    drop(input);
+    assert!(node.wait().unwrap().success());
 }

@@ -5350,3 +5350,33 @@ fn summit_mc_live_commentary_retains_its_voice() {
     assert_eq!(*a.mouth, *b.mouth);
 }
 
+
+#[test]
+fn duo_mixed_small_vowel_keeps_mask_clock() {
+    let work = std::env::temp_dir().join(format!("duo-small-{}", std::process::id()));
+    std::fs::create_dir_all(&work).unwrap();
+    let bank = VoiceBank::load_optional(Path::new("work/voices.json.example"));
+    let text = "Three.jsでトィトィ、ドェーや！";
+    let kana = mini_bunshinkyoku::kanji_kana::to_spoken_hiragana_tts(text);
+    assert!(kana.contains("とぃとぃ"));
+    for seat in ["Mac", "PC"] {
+        let go = |state, targets: &[&'static str]| synth_utterance(
+            9, Path::new("scripts"), &work, &bank, state, seat, text, &kana,
+            targets, "", SceneCue::default(), "", None, None, "", "", false, true,
+            None, None,
+        ).unwrap();
+        let live = go(AirState::Live, &[]);
+        let masked = go(AirState::Beep, &["とぃとぃ"]);
+        assert_eq!(live.voice_track.body, format!("Genesis / {seat} / FS01"));
+        assert_eq!(live.voice_track.body, masked.voice_track.body);
+        assert!(!live.mouth.is_empty());
+        assert_eq!(masked.voice_track.windows.len(), 1);
+        let (a, b) = masked.voice_track.windows[0];
+        assert_eq!(&masked.samples[a..b], mini_bunshinkyoku::kuda::synth::soft_pi());
+        assert_eq!(&live.samples[..a-144], &masked.samples[..a-144]);
+        let tail = masked.samples.len() - b - 144;
+        assert!(tail > 0);
+        assert_eq!(&live.samples[live.samples.len()-tail..], &masked.samples[b+144..]);
+    }
+    std::fs::remove_dir_all(work).unwrap();
+}
