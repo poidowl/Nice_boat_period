@@ -2287,10 +2287,18 @@ fn synth_utterance(
     en_flash_text: &str,
     sub_model: &str,
     astra_rings: bool,
-    is_manzai: bool,
+    manzai_seq: u64,
     pre_rendered_wav: Option<mini_bunshinkyoku::kuda::TimedUtterance>,
     myna: Option<mini_bunshinkyoku::myna_reaction::Verdict>,
 ) -> Result<Utterance, String> {
+    let is_manzai = manzai_seq > 0;
+    let started = Instant::now();
+    let phase = |name: &str| {
+        if is_manzai {
+            eprintln!("[prep_stage] seq={} air_id={} phase={} elapsed_ms={}",
+                manzai_seq, air_id, name, started.elapsed().as_millis());
+        }
+    };
     let mut opts = voices.options_for_with_gene(speaker, &cue.gene_spec);
     if let Some(v) = voice_override {
         mini_bunshinkyoku::kuda::apply_voice_override(&mut opts, v.rate, v.hz_scale, v.breath_scale);
@@ -2370,6 +2378,7 @@ fn synth_utterance(
     } else {
         synth_utterance_timed(spoken_kana, &opts, beep_readings)?
     };
+    phase("audio_ready");
     let sub_model = if timed.voice_route == "Genesis / Kokoro / FS01 / Hanamaru" {
         "KOKORO_FS01_CREDIT"
     } else if timed.voice_route == "Genesis / Kokoro / FS01 / Tsumugi" {
@@ -2444,6 +2453,8 @@ fn synth_utterance(
         }
         _ => None,
     };
+    phase("subtitle_start");
+    let subtitle_deadline = Instant::now() + SUBTITLE_BUDGET;
     let held_frames = hold.as_ref().and_then(|h| {
         let mut frames = render_flash_frames(
             scripts_dir,
@@ -2455,11 +2466,12 @@ fn synth_utterance(
             &chunks[..h.chunk_idx],
             sr,
             sub_model,
+            subtitle_deadline,
         );
         if frames.len() != h.chunk_idx {
             return None;
         }
-        frames.extend(render_hold_frames(scripts_dir, work_dir, speaker, state, h, sr, sub_model)?);
+        frames.extend(render_hold_frames(scripts_dir, work_dir, speaker, state, h, sr, sub_model, subtitle_deadline)?);
         Some(frames)
     });
     let flash_frames = match held_frames {
@@ -2474,21 +2486,24 @@ fn synth_utterance(
             &chunks,
             sr,
             sub_model,
+            subtitle_deadline,
         ),
     };
     let overlay = if flash_frames.is_empty() {
-        render_static_subtitle(scripts_dir, work_dir, speaker, subtitle, state, sub_model)
+        render_static_subtitle(scripts_dir, work_dir, speaker, subtitle, state, sub_model, subtitle_deadline)
     } else {
         None
     };
+    phase("jp_subtitle_ready");
     // English flash at the top centre. Live uses the original English (mild-masked in the renderer).
     // Beep uses the already B+E…+P-covered text (empty when the mapping missed → no flash).
     let en_flash = if matches!(state, AirState::Live | AirState::Beep) && !spoke_night_english {
-        render_en_flash_frames(scripts_dir, work_dir, en_flash_text, total_ms, sr)
+        render_en_flash_frames(scripts_dir, work_dir, en_flash_text, total_ms, sr, subtitle_deadline)
     } else {
         Vec::new()
     };
 
+    phase("en_subtitle_ready");
     if state == AirState::Live && mini_bunshinkyoku::roles::role_of(speaker) == Role::Mc
         && !spoke_night_english && !used_pre_rendered_wav && timed.beep_ranges.is_empty()
         && myna.is_none() && !work_dir.join("mc_ears.off").exists()
@@ -2498,6 +2513,7 @@ fn synth_utterance(
             .map(|b| b.with_route(timed.voice_route).with_band(cue.mood != mini_bunshinkyoku::stage::ActingMood::SleepySink
                 && mini_bunshinkyoku::house_band::house_band_enabled(work_dir)));
     }
+    phase("prep_ready");
     Ok(Utterance {
         voice_track,
         air_id,
@@ -2525,6 +2541,45 @@ fn push_sub_model(cmd: &mut Command, speaker: &str, model: &str) {
     }
 }
 
+// One deadline covers the entire subtitle work for a line, including the
+// existing hold/static fallback. The audio plan and speaker selection remain
+// independent of the card renderer.
+const SUBTITLE_BUDGET: Duration = Duration::from_secs(4);
+
+fn run_subtitle_command(mut cmd: Command, deadline: Instant) -> bool {
+    if Instant::now() >= deadline { return false; }
+    let mode = match cmd.get_args().nth(1).and_then(|arg| arg.to_str()) {
+        Some("--flash") => "jp_flash",
+        Some("--hold") => "zh_hold",
+        Some("--enflash") => "en_flash",
+        _ => "static",
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // The Python renderer invokes AppKit and FFmpeg. Killing only its
+        // parent would leave those children producing stale cards.
+        cmd.process_group(0);
+    }
+    let Ok(mut child) = cmd.spawn() else { return false; };
+    loop {
+        if let Ok(Some(status)) = child.try_wait() { return status.success(); }
+        if Instant::now() >= deadline {
+            #[cfg(unix)]
+            {
+                extern "C" { fn kill(pid: i32, sig: i32) -> i32; }
+                // Own process group, created above; never signal the station.
+                unsafe { kill(-(child.id() as i32), 9); }
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            eprintln!("[subtitle] mode={} line preparation deadline exceeded", mode);
+            return false;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
 fn render_flash_frames(
     scripts_dir: &Path,
     work_dir: &Path,
@@ -2535,6 +2590,7 @@ fn render_flash_frames(
     chunks: &[flash::FlashChunk],
     sr: u32,
     sub_model: &str,
+    deadline: Instant,
 ) -> Vec<FlashFrame> {
     if chunks.is_empty() {
         return Vec::new();
@@ -2553,12 +2609,12 @@ fn render_flash_frames(
     for c in chunks {
         cmd.arg(&c.text);
     }
-    let ok = cmd.status().map(|s| s.success()).unwrap_or(false);
+    let ok = run_subtitle_command(cmd, deadline);
     let frames = if ok {
         chunks
             .iter()
             .enumerate()
-            .filter_map(|(i, c)| {
+            .map(|(i, c)| {
                 let bytes = fs::read(dir.join(format!("{:04}.ppm", i))).ok()?;
                 let overlay = SubtitleOverlay::from_pnm_bytes(&bytes)?;
                 Some(FlashFrame {
@@ -2566,7 +2622,7 @@ fn render_flash_frames(
                     overlay: Arc::new(overlay),
                 })
             })
-            .collect()
+            .collect::<Option<Vec<_>>>().unwrap_or_default()
     } else {
         Vec::new()
     };
@@ -2582,6 +2638,7 @@ fn render_en_flash_frames(
     english: &str,
     total_ms: u32,
     sr: u32,
+    deadline: Instant,
 ) -> Vec<FlashFrame> {
     let Some(text) = flash::english_line(english) else {
         return Vec::new();
@@ -2605,7 +2662,7 @@ fn render_en_flash_frames(
     for &(w, pop) in &cards {
         cmd.arg(&plan.words[w]).arg(if pop { "1" } else { "0" });
     }
-    let ok = cmd.status().map(|s| s.success()).unwrap_or(false);
+    let ok = run_subtitle_command(cmd, deadline);
     let overlays: Option<Vec<Arc<SubtitleOverlay>>> = if ok {
         (0..cards.len())
             .map(|i| {
@@ -2642,6 +2699,7 @@ fn render_hold_frames(
     hold: &flash::ZhHold,
     sr: u32,
     sub_model: &str,
+    deadline: Instant,
 ) -> Option<Vec<FlashFrame>> {
     let dir = work_dir.join("flash_hold");
     let _ = fs::remove_dir_all(&dir);
@@ -2655,7 +2713,7 @@ fn render_hold_frames(
     for st in &hold.steps {
         cmd.arg(st.shown.to_string());
     }
-    let ok = cmd.status().map(|s| s.success()).unwrap_or(false);
+    let ok = run_subtitle_command(cmd, deadline);
     let frames: Option<Vec<FlashFrame>> = if ok {
         hold.steps
             .iter()
@@ -2682,6 +2740,7 @@ fn render_static_subtitle(
     subtitle: &str,
     state: AirState,
     sub_model: &str,
+    deadline: Instant,
 ) -> Option<Arc<SubtitleOverlay>> {
     let ppm_path = work_dir.join("tmp_sub.ppm");
     let mut cmd = Command::new("python3");
@@ -2689,7 +2748,11 @@ fn render_static_subtitle(
         .args([speaker, subtitle, state.as_str()])
         .arg(&ppm_path);
     push_sub_model(&mut cmd, speaker, sub_model);
-    let _ = cmd.status();
+    let _ = fs::remove_file(&ppm_path);
+    if !run_subtitle_command(cmd, deadline) {
+        let _ = fs::remove_file(&ppm_path);
+        return None;
+    }
     fs::read(&ppm_path)
         .ok()
         .and_then(|b| SubtitleOverlay::from_pnm_bytes(&b))
@@ -3827,7 +3890,7 @@ pub(crate) fn main() {
                                 &en_flash_text,
                                 &meta.manzai_model,
                                 astra_spot::enabled(src_tag, meta.line_no, state),
-                                meta.manzai_seq > 0,
+                                meta.manzai_seq,
                                 pre_rendered_wav,
                                 meta.myna,
                             ));
@@ -4115,6 +4178,61 @@ mod tests {
     use super::*;
     use std::net::TcpListener;
 
+
+    #[cfg(unix)]
+    #[test]
+    fn subtitle_deadline_is_shared_and_kills_converter_children() {
+        let tmp = std::env::temp_dir().join(format!(
+            "nb-sub-deadline-{}-{}", std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir_all(&tmp).unwrap();
+        let late = tmp.join("late");
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(400);
+        let mut first = Command::new("sh");
+        first.args(["-c", "sleep 0.1"]);
+        assert!(run_subtitle_command(first, deadline));
+        let mut second = Command::new("sh");
+        second.args(["-c", "(sleep 0.9; echo stale > \"$1\") & wait", "fixture"]).arg(&late);
+        assert!(!run_subtitle_command(second, deadline));
+        assert!(start.elapsed() < Duration::from_millis(900));
+        let mut expired = Command::new("sh");
+        expired.args(["-c", "echo unexpected > \"$1\"", "fixture"]).arg(&late);
+        assert!(!run_subtitle_command(expired, deadline));
+        thread::sleep(Duration::from_millis(950));
+        assert!(!late.exists(), "a timed-out converter survived the batch");
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn subtitle_missing_middle_card_and_stale_static_are_not_used() {
+        let tmp = std::env::temp_dir().join(format!(
+            "nb-sub-missing-{}-{}", std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir_all(&tmp).unwrap();
+        fs::write(tmp.join("render_sub_pgm.py"), r#"
+import pathlib, sys
+if sys.argv[1] == '--flash':
+    d = pathlib.Path(sys.argv[2])
+    for i in (0, 2):
+        (d / f'{i:04d}.ppm').write_bytes(b'P6\n1 1\n255\n\xff\xff\xff')
+else:
+    sys.exit(1)
+"#).unwrap();
+        let chunks = vec![
+            flash::FlashChunk {text: "あ".into(), start_ms: 0},
+            flash::FlashChunk {text: "い".into(), start_ms: 100},
+            flash::FlashChunk {text: "う".into(), start_ms: 200}];
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let frames = render_flash_frames(&tmp, &tmp, "PC", AirState::Live,
+            "", "", &chunks, 24000, "", deadline);
+        assert!(frames.is_empty(), "a missing middle card must not shift cues");
+        fs::write(tmp.join("tmp_sub.ppm"), b"P6\n1 1\n255\n\xff\xff\xff").unwrap();
+        assert!(render_static_subtitle(&tmp, &tmp, "PC", "次", AirState::Live,
+            "", deadline).is_none(), "a failed render must not reuse the old subtitle");
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
     #[test]
     fn manzai_comedians_inherit_their_drawn_characters_pronoun_rules() {
         let robo = mini_bunshinkyoku::roles::DEFAULT_ROBO_NAME;
@@ -4195,7 +4313,7 @@ mod tests {
         fs::create_dir_all(&tmp).unwrap();
         let scripts = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts");
         let covered = flash::apply_beep_mask("That is a fridge, not a hat.", "fridge").unwrap();
-        let frames = render_en_flash_frames(&scripts, &tmp, &covered, 4_000, 24_000);
+        let frames = render_en_flash_frames(&scripts, &tmp, &covered, 4_000, 24_000, Instant::now() + Duration::from_secs(30));
         let _ = fs::remove_dir_all(&tmp);
         let plan = flash::plan_en_flash(&covered, 4_000).unwrap();
         let bi = plan.steps.iter().position(|st| !st.pop && plan.words[st.word].contains("BEEEEP"));
@@ -4246,9 +4364,9 @@ mod tests {
         fs::create_dir_all(&tmp).unwrap();
         let scripts = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts");
         let sr = 24_000u32;
-        let frames = render_en_flash_frames(&scripts, &tmp, "That is a fridge, not a hat.", 4_000, sr);
-        let none = render_en_flash_frames(&scripts, &tmp, "ただいま", 4_000, sr);
-        let mild = render_en_flash_frames(&scripts, &tmp, "What the fuck", 4_000, sr);
+        let frames = render_en_flash_frames(&scripts, &tmp, "That is a fridge, not a hat.", 4_000, sr, Instant::now() + Duration::from_secs(30));
+        let none = render_en_flash_frames(&scripts, &tmp, "ただいま", 4_000, sr, Instant::now() + Duration::from_secs(30));
+        let mild = render_en_flash_frames(&scripts, &tmp, "What the fuck", 4_000, sr, Instant::now() + Duration::from_secs(30));
         assert!(none.is_empty(), "Japanese shows no English flash");
         let covered = flash::apply_beep_mask("That is a fridge, not a hat.", "fridge").unwrap();
         assert_eq!(covered, "That is a BEEEEP, not a hat.");
@@ -4271,12 +4389,12 @@ mod tests {
         let (w, h) = (frames[0].overlay.width, frames[0].overlay.height);
         assert!(w <= 405 && h > 40, "the card fits the 405 px vertical crop: {w}x{h}");
         // a beep line flashes English with the mapped word covered; no mapping hides the flash
-        let beep_frames = render_en_flash_frames(&scripts, &tmp, &covered, 4_000, sr);
+        let beep_frames = render_en_flash_frames(&scripts, &tmp, &covered, 4_000, sr, Instant::now() + Duration::from_secs(30));
         assert!(!beep_frames.is_empty(), "mapped beep lines still draw an English flash");
         let beep_plan = flash::plan_en_flash(&covered, 4_000).unwrap();
         assert!(beep_plan.words.iter().any(|w| w.contains("BEEEEP")), "{:?}", beep_plan.words);
         assert_eq!(beep_frames.len(), beep_plan.steps.len());
-        assert!(render_en_flash_frames(&scripts, &tmp, "", 4_000, sr).is_empty());
+        assert!(render_en_flash_frames(&scripts, &tmp, "", 4_000, sr, Instant::now() + Duration::from_secs(30)).is_empty());
         let _ = fs::remove_dir_all(&tmp);
     }
 
@@ -4337,7 +4455,7 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
         let scripts = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts");
-        let frames = render_hold_frames(&scripts, &tmp, "ロボアンカ", AirState::Live, &hold, sr, "");
+        let frames = render_hold_frames(&scripts, &tmp, "ロボアンカ", AirState::Live, &hold, sr, "", Instant::now() + Duration::from_secs(30));
         let _ = fs::remove_dir_all(&tmp);
         let Some(frames) = frames else {
             eprintln!("skipped: render_sub_pgm.py --hold needs Pillow and a CJK font here");
@@ -4861,7 +4979,7 @@ fn manzai_solo_preserves_masks_and_other_speakers() {
             "",
             "",
             false,
-            spool,
+            u64::from(spool),
             None, None,
         )
         .unwrap()
@@ -4884,7 +5002,7 @@ fn manzai_solo_preserves_masks_and_other_speakers() {
         "",
         "",
         false,
-        true,
+        1,
         None, None,
     );
     assert!(
@@ -4899,7 +5017,7 @@ fn manzai_solo_preserves_masks_and_other_speakers() {
         let result = synth_utterance(
             9, Path::new("scripts"), work, &bank, AirState::Live,
             speaker, &long, &long, &[], "", SceneCue::default(), "",
-            None, None, "", "", false, true, None, None,
+            None, None, "", "", false, 1, None, None,
         );
         assert_eq!(result.err().as_deref(), Some("duo_render_rejected"));
     }
@@ -5298,7 +5416,7 @@ fn summit_mc_caller_accepts_loanwords_and_extended_holds() {
         synth_utterance(
             9, Path::new("scripts"), &work, &bank, AirState::Live, "司会",
             &display, &reading, &[], "", SceneCue::default(), "", None, None, "",
-            "", false, true,
+            "", false, 1,
             None, None,
         ).unwrap_or_else(|err| panic!("MC line {raw:?}: {err}"))
     };
@@ -5362,7 +5480,7 @@ fn duo_mixed_small_vowel_keeps_mask_clock() {
     for seat in ["Mac", "PC"] {
         let go = |state, targets: &[&'static str]| synth_utterance(
             9, Path::new("scripts"), &work, &bank, state, seat, text, &kana,
-            targets, "", SceneCue::default(), "", None, None, "", "", false, true,
+            targets, "", SceneCue::default(), "", None, None, "", "", false, 1,
             None, None,
         ).unwrap();
         let live = go(AirState::Live, &[]);
