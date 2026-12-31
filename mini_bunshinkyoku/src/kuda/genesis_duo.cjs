@@ -13,6 +13,7 @@ const VOICE_LAWS = JSON.parse(zlib.gunzipSync(Buffer.from(VOICE_LAWS_GZ_B64, "ba
 
 const ResolverMod = (() => {
 const KANA_MAP = Object.freeze({
+  ...stationPairs, // Explicit AKINA spellings below take precedence.
   あ:["a"],い:["i"],う:["u"],え:["e"],お:["o"],か:["k","a"],き:["k","i"],く:["k","u"],け:["k","e"],こ:["k","o"],
   さ:["s","a"],し:["sh","i"],す:["s","u"],せ:["s","e"],そ:["s","o"],た:["t","a"],ち:["ch","i"],つ:["ts","u"],て:["t","e"],と:["t","o"],
   な:["n","a"],に:["n","i"],ぬ:["n","u"],ね:["n","e"],の:["n","o"],は:["h","a"],ひ:["h","i"],ふ:["h","u"],へ:["h","e"],ほ:["h","o"],
