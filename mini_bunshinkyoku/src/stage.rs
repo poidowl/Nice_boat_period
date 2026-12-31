@@ -5444,6 +5444,9 @@ fn topic_flash(age_ms: u128) -> bool {
     (750..2150).contains(&age_ms)
 }
 
+// 120 title characters plus the heading prefix, at least 16 full cells per row.
+const TOPIC_ROWS: usize = 8;
+
 /// Draws the お題 plate (only while a coop take is on). Both texts came through the fuse in `selfportrait`.
 fn draw_coop_topic(buf: &mut [u8]) {
     let now = std::time::Instant::now();
@@ -5456,38 +5459,38 @@ fn draw_coop_topic(buf: &mut [u8]) {
         let en = if en.is_ascii() { en } else { COOP_TOPIC_WAIT_EN.to_string() };
         let line_h = 24;
         let flash = !c.topic_ja.is_empty() && topic_flash(now.saturating_duration_since(c.topic_started).as_millis());
-        let en_lines = crate::nukumi_outfit::wrap_ui_text(&en, max_w, 4).len().max(1) as i32;
-        let ja_lines = if flash { crate::nukumi_outfit::wrap_ui_text(&ja, max_w, 3).len() as i32 } else { 0 };
+        let en_lines = crate::nukumi_outfit::wrap_ui_text(&en, max_w, TOPIC_ROWS).len().max(1) as i32;
+        let ja_lines = if flash { crate::nukumi_outfit::wrap_ui_text(&ja, max_w, TOPIC_ROWS).len() as i32 } else { 0 };
         let height = 4 + line_h * (en_lines + ja_lines);
         fill_rect(buf, x0, COOP_TOPIC_Y, crate::layout::CENTRE_W, height, [12, 16, 28], 230);
         crate::nukumi_outfit::draw_ui_text_wrap(
-            buf, WIDTH as i32, HEIGHT as i32, x0 + 8, COOP_TOPIC_Y + 1, &en, [237, 248, 255], max_w, line_h, 4,
+            buf, WIDTH as i32, HEIGHT as i32, x0 + 8, COOP_TOPIC_Y + 1, &en, [237, 248, 255], max_w, line_h, TOPIC_ROWS,
         );
         if flash {
             crate::nukumi_outfit::draw_ui_text_wrap(
                 buf, WIDTH as i32, HEIGHT as i32, x0 + 8, COOP_TOPIC_Y + 1 + en_lines * line_h,
-                &ja, [143, 239, 216], max_w, line_h, 3,
+                &ja, [143, 239, 216], max_w, line_h, TOPIC_ROWS,
             );
         }
         return;
     }
     let ja_line_h = 22;
     let en_line_h = 20;
-    let ja_lines = crate::nukumi_outfit::wrap_ui_text(&ja, max_w, 4).len().max(1) as i32;
+    let ja_lines = crate::nukumi_outfit::wrap_ui_text(&ja, max_w, TOPIC_ROWS).len().max(1) as i32;
     let en_lines = if en.is_empty() {
         0
     } else {
-        crate::nukumi_outfit::wrap_ui_text(&en, max_w, 4).len().max(1) as i32
+        crate::nukumi_outfit::wrap_ui_text(&en, max_w, TOPIC_ROWS).len().max(1) as i32
     };
     let en_y = COOP_TOPIC_Y + 2 + ja_lines * ja_line_h + 2;
     let plate_h = COOP_TOPIC_H.max((en_y - COOP_TOPIC_Y) + en_lines * en_line_h + 6);
     fill_rect(buf, x0, COOP_TOPIC_Y, crate::layout::CENTRE_W, plate_h, [12, 16, 28], 220);
     crate::nukumi_outfit::draw_ui_text_wrap(
-        buf, WIDTH as i32, HEIGHT as i32, x0 + 8, COOP_TOPIC_Y + 2, &ja, [237, 242, 247], max_w, ja_line_h, 4,
+        buf, WIDTH as i32, HEIGHT as i32, x0 + 8, COOP_TOPIC_Y + 2, &ja, [237, 242, 247], max_w, ja_line_h, TOPIC_ROWS,
     );
     if !en.is_empty() {
         crate::nukumi_outfit::draw_ui_text_wrap(
-            buf, WIDTH as i32, HEIGHT as i32, x0 + 8, en_y, &en, [148, 163, 184], max_w, en_line_h, 4,
+            buf, WIDTH as i32, HEIGHT as i32, x0 + 8, en_y, &en, [148, 163, 184], max_w, en_line_h, TOPIC_ROWS,
         );
     }
 }
@@ -8158,6 +8161,19 @@ mod char_tok_s_tests {
 #[cfg(test)]
 mod layout_p1206_tests {
     use super::*;
+
+    #[test]
+    fn coop_topic_wrap_preserves_all_published_lengths() {
+        let width = crate::layout::CENTRE_W - 16;
+        for n in 1..=120 {
+            for (prefix, ch) in [("Theme: ", "W"), ("お題：", "雨"), ("お題：", "カ"), ("Theme: ", "3")] {
+                let text = format!("{prefix}{}", ch.repeat(n));
+                let rows = crate::nukumi_outfit::wrap_ui_text(&text, width, TOPIC_ROWS);
+                assert_eq!(rows.concat(), text);
+                assert!(rows.iter().all(|s| crate::nukumi_outfit::text_width_cjk(s) <= width));
+            }
+        }
+    }
 
     #[test]
     fn full_model_names_and_the_topic_plate_fit_their_columns() {

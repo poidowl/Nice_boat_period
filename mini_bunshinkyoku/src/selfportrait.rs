@@ -805,7 +805,7 @@ fn coop_topic_en(raw: Option<&str>) -> String {
     let Some(t) = raw.map(str::trim).filter(|t| !t.is_empty()) else { return String::new() };
     // Model text: through the fuse like every on-screen line; a hit shows BEEEP (the heading rule), never the words.
     match check_english(t) {
-        Verdict::Allow => display_text(t).chars().take(60).collect(),
+        Verdict::Allow => display_text(t).chars().take(120).collect(),
         _ => "BEEEP".to_string(),
     }
 }
@@ -2987,6 +2987,29 @@ mod coop_now_tests {
                   "# Mac proposes the goal", "# PC answers the goal", ">> DONE"] {
             let (m, p) = coop_doing(l).unwrap();
             assert!(m.len() <= 16 && p.len() <= 16, "{m} / {p}");
+        }
+    }
+
+    #[test]
+    fn coop_published_topic_switch_preserves_complete_headings() {
+        let mut p = Panel::new();
+        let title = "「クラウス・フォン・リヒテンラーデ」の3Dモデル";
+        let long = "Blue ".repeat(23) + "ocean";
+        for (ja, en) in [("海", long.as_str()), (title, ""), ("空", "Sky"), ("星", "")] {
+            let event = format!(r#"{{"t":"start","who":"Mac","seg":"a","vb":"240 240","fmt":"coop","label_ja":"{ja}","topic_en":"{en}"}}"#);
+            assert!(p.apply_event(&event).is_none());
+            let c = p.coop_now.as_ref().unwrap();
+            assert_eq!(c.topic_ja, ja);
+            assert_eq!(c.topic_en, en);
+            let (primary, second) = crate::stage::coop_topic_lines(c);
+            assert_eq!(primary, format!("お題：{ja}"));
+            if en.is_empty() {
+                assert!(second.is_empty());
+                assert_eq!(crate::nukumi_outfit::wrap_ui_text(
+                    &primary, crate::layout::CENTRE_W - 16, 4).concat(), primary);
+            } else {
+                assert_eq!(second, format!("Theme: {en}"));
+            }
         }
     }
 
