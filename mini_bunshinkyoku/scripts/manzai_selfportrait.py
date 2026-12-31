@@ -155,47 +155,36 @@ def _coop_lap(work, piece: dict) -> int:
     return coopm._count_archived_laps(work, theme) + 1
 
 
-def coop_heading_ja(work) -> str:
-    """ライブコンビ漫才コーディングの左見出し。お題が決まっていれば piece の title_ja（無ければ theme）、
-    まだなら「お題を決めとるところ」。state.json が読めないときも後者。"""
+def coop_headings(work) -> tuple[str, str]:
+    """同じ作品から日英の見出しを作る。英語欄には完全な ASCII 題だけを渡す。"""
     try:
         st = coopm.load_state(work)
         piece = st.get("piece") or {}
-        fixed = st.get("phase") == "build" and bool(piece.get("goal"))
-        title = (piece.get("title_ja") or piece.get("theme") or "").strip() if fixed else ""
-        lap = _coop_lap(work, piece) if fixed else 0
+        if st.get("phase") != "build" or not piece.get("goal"):
+            return COOP_HEADING_WAIT_JA, ""
+        theme = (piece.get("theme") or "").strip()
+        title = (piece.get("title_ja") or "").strip() or theme
+        lap = _coop_lap(work, piece)
     except Exception:  # noqa: BLE001 - 見出しのために配信を止めない
-        title = ""
-        lap = 0
-    title = "".join(ch for ch in title if ch.isprintable())
-    if not title:
-        return COOP_HEADING_WAIT_JA
-    if lap >= 1:
-        suffix = f"（{lap}周目）"
-        head_max = max(8, COOP_HEADING_MAX - len(suffix))
-        return title[:head_max] + suffix
-    return title[:COOP_HEADING_MAX]
+        return COOP_HEADING_WAIT_JA, ""
+
+    def heading(text, suffix):
+        text = "".join(ch for ch in text if ch.isprintable()).strip()
+        if not text:
+            return ""
+        return text[:COOP_HEADING_MAX - len(suffix)] + suffix
+
+    ja = heading(title, f"（{lap}周目）" if lap else "")
+    en = heading(theme, f" (Lap {lap})" if lap else "") if theme.isascii() and theme.isprintable() else ""
+    return ja or COOP_HEADING_WAIT_JA, en
+
+
+def coop_heading_ja(work) -> str:
+    return coop_headings(work)[0]
 
 
 def coop_heading_en(work) -> str:
-    """お題の英語（piece の theme）。決まる前と読めないときは空（画面は「Choosing the theme」）。P 12/6 9:44 お題を日英で。"""
-    try:
-        st = coopm.load_state(work)
-        piece = st.get("piece") or {}
-        fixed = st.get("phase") == "build" and bool(piece.get("goal"))
-        title = (piece.get("theme") or "").strip() if fixed else ""
-        lap = _coop_lap(work, piece) if fixed else 0
-    except Exception:  # noqa: BLE001 - 見出しのために配信を止めない
-        title = ""
-        lap = 0
-    title = "".join(ch for ch in title if ch.isascii() and ch.isprintable())
-    if not title:
-        return ""
-    if lap >= 1:
-        suffix = f" (Lap {lap})"
-        head_max = max(8, COOP_HEADING_MAX - len(suffix))
-        return title[:head_max] + suffix
-    return title[:COOP_HEADING_MAX]
+    return coop_headings(work)[1]
 
 
 class Events:
@@ -216,8 +205,7 @@ class Events:
     def put(self, **ev) -> None:
         if ev.get("t") == "start" and ev.get("fmt") == "coop":
             # 左の見出しは、いま作っている作品のお題（P 12/5 20:14）。ターンの頭ごとに state から引く。
-            ev["label_ja"] = coop_heading_ja(self.dir.parent) or ev.get("label_ja", "")
-            ev["topic_en"] = coop_heading_en(self.dir.parent)
+            ev["label_ja"], ev["topic_en"] = coop_headings(self.dir.parent)
         line = json.dumps(ev, ensure_ascii=True) + "\n"
         with self.path.open("a", encoding="utf-8") as f:
             f.write(line)

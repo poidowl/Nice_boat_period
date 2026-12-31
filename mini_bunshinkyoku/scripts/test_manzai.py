@@ -1405,6 +1405,34 @@ class InjectEndToEndTest(unittest.TestCase):
 class CoopHeadingTest(unittest.TestCase):
     """左の見出し: 決まったお題（title_ja）、決まる前は「お題を決めとるところ」。"""
 
+    def test_whole_theme_or_no_english_across_switches(self):
+        import itertools
+        from unittest.mock import patch
+        import manzai_selfportrait as sp
+        with tempfile.TemporaryDirectory() as d, patch.object(sp.coopm, "load_state") as load:
+            work = Path(d)
+            ev = sp.Events(work)
+            title = "「クラウス・フォン・リヒテンラーデ」の3Dモデル"
+            samples = [title, "3D", "雨", "", " "]
+            for n in range(1, 5):
+                samples.extend(map("".join, itertools.product("A3カ漢", repeat=n)))
+            for special, lap, theme in itertools.product([False, True], [0, 2], samples):
+                piece = dict(theme=theme, title_ja=theme, goal="draw", special_fixed_title=special,
+                             series_mode=bool(lap), lap=lap)
+                load.return_value = dict(phase="build", piece=piece)
+                ja, en = sp.coop_headings(work)
+                t = theme.strip()
+                self.assertEqual(ja, t + ("（2周目）" if lap else "") if t else sp.COOP_HEADING_WAIT_JA)
+                self.assertEqual(en, t + (" (Lap 2)" if lap else "") if t and t.isascii() else "")
+            load.reset_mock()
+            for theme in ["Sea", title, "", "3D"]:
+                load.return_value = dict(phase="build", piece=dict(theme=theme, title_ja=" ", goal="draw"))
+                ev.put(t="start", fmt="coop")
+            self.assertEqual(load.call_count, 4)
+            rows = [json.loads(line) for line in ev.path.read_text().splitlines()]
+            self.assertEqual([(r["label_ja"], r["topic_en"]) for r in rows],
+                             [("Sea", "Sea"), (title, ""), (sp.COOP_HEADING_WAIT_JA, ""), ("3D", "3D")])
+
     def test_heading_follows_the_piece_and_events_carry_it(self):
         import tempfile
         import manzai_coop as C
