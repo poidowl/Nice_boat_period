@@ -8,6 +8,7 @@ import re
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -486,6 +487,14 @@ class ManzaiMasteryUnitTest(unittest.TestCase):
                 ),
                 -95,
             )
+
+    def test_sekibakouyougou_uses_station_reading(self):
+        # Reject unresolved kanji in the simulated OS tokenizer; the station's
+        # shared pre-normalization must remove the whole compound first.
+        with patch.object(mm, "_get_macos_cf_reader", return_value=lambda _: True):
+            self.assertIsNone(mm.kanji_reading_drop_reason("赤馬紅羊劫"))
+            self.assertIsNone(mm.kanji_reading_drop_reason("赤馬紅羊劫｜赤馬紅羊劫"))
+        self.assertIn(("赤馬紅羊劫", "せきばこうようごう"), mm._RUST_PRENORM_KANJI)
 
     def test_youtetsu_reading_preservation_and_cf_empty_latin_drop_regeneration(self):
         import sys
