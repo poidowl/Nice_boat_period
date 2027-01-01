@@ -82,7 +82,10 @@ fn file_off(dir: &Path, name: &str) -> bool {
 pub fn start(work_dir: PathBuf) {
     if let Some(rev) = option_env!("BUILD_STAMP_REVISION").filter(|s| !s.is_empty()) {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-        let _ = STATION_AT.set(station_activation(&work_dir, rev, now));
+        match std::env::current_exe().and_then(|path| station_build_identity(rev, &path)) {
+            Ok(build) => { let _ = STATION_AT.set(station_activation(&work_dir, &build, now)); }
+            Err(err) => eprintln!("station binary identity unavailable: {err}"),
+        }
     }
     let _ = WORK_DIR.set(work_dir);
     let meter = env_allows("M1_METER");
@@ -99,11 +102,29 @@ pub fn start(work_dir: PathBuf) {
 
 static STATION_AT: OnceLock<u64> = OnceLock::new();
 
-fn station_activation(dir: &Path, rev: &str, now: u64) -> u64 {
+// Same revision does not mean the same installed executable. Capture the
+// executable identity once at startup; a staged replacement must not change
+// the HUD of the still-running previous process. A restart of the same file
+// preserves its activation time, including after an ordinary stream outage.
+fn station_build_identity(rev: &str, executable: &Path) -> std::io::Result<String> {
+    let metadata = std::fs::metadata(executable)?;
+    let modified = metadata.modified()?.duration_since(UNIX_EPOCH)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+    #[cfg(unix)]
+    let file_id = {
+        use std::os::unix::fs::MetadataExt;
+        format!("{}:{}", metadata.dev(), metadata.ino())
+    };
+    #[cfg(not(unix))]
+    let file_id = metadata.len().to_string();
+    Ok(format!("{rev}:{file_id}:{}", modified.as_nanos()))
+}
+
+fn station_activation(dir: &Path, build: &str, now: u64) -> u64 {
     let file = dir.join("station-activation.txt");
     if let Ok(last) = std::fs::read_to_string(&file) {
         if let Some((old, at)) = last.split_once(' ') {
-            if old == rev {
+            if old == build {
                 if let Ok(at) = at.parse::<u64>() {
                     if at > 0 && at <= now { return at; }
                 }
@@ -111,7 +132,7 @@ fn station_activation(dir: &Path, rev: &str, now: u64) -> u64 {
         }
     }
     let tmp = file.with_extension(format!("{}.tmp", std::process::id()));
-    if let Err(err) = std::fs::write(&tmp, format!("{rev} {now}")).and_then(|_| std::fs::rename(tmp, file)) {
+    if let Err(err) = std::fs::write(&tmp, format!("{build} {now}")).and_then(|_| std::fs::rename(tmp, file)) {
         eprintln!("station activation unavailable: {err}");
     }
     now
@@ -1261,6 +1282,38 @@ mod tests {
         assert_eq!(tmp, silent);
         assert!(paint_build_stamp(&mut tmp, "5a9ee77").is_some());
         assert_ne!(tmp, silent);
+    }
+
+    #[test]
+    fn same_revision_replacement_advances_stamp_but_restart_does_not() {
+        let dir = std::env::temp_dir().join(format!("station-build-identity-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("station");
+        let next = dir.join("station.new");
+        let rev = "0456789abcdef0123456789abcdef0123456789a";
+        std::fs::write(&bin, b"binary A").unwrap();
+        let a = station_build_identity(rev, &bin).unwrap();
+        assert_eq!(station_activation(&dir, &a, 1797995570), 1797995570);
+        assert_eq!(station_activation(&dir, &a, 1797995575), 1797995570);
+        // A deterministic rebuild can yield byte-identical executables.
+        // A remote artifact can also have an older build mtime. Its actual
+        // on-air replacement, not the historical mtime, advances the HUD.
+        std::fs::write(&next, b"binary A").unwrap();
+        std::fs::File::options().write(true).open(&next).unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_secs(1797995500)).unwrap();
+        std::fs::rename(&next, &bin).unwrap();
+        let b = station_build_identity(rev, &bin).unwrap();
+        assert_ne!(a, b);
+        let second = station_activation(&dir, &b, 1797995581);
+        assert_eq!(second, 1797995581);
+        assert_eq!(station_activation(&dir, &b, 1797995590), second);
+        let build = "#228 · 0456789 · 12/13 09:48 JST";
+        assert_eq!(live_labels(build, 1797995570, "", "", "").0,
+                   "#228 · 0456789 12/23 12:12:50 JST");
+        assert_eq!(live_labels(build, second, "", "", "").0,
+                   "#228 · 0456789 12/23 12:13:01 JST");
+        assert!(live_labels(build, second, r#"{"time":1797995582}"#, "", "").0.ends_with("12:13:02 JST"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
