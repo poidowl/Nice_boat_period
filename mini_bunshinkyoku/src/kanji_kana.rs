@@ -276,6 +276,7 @@ fn to_spoken_core(input: &str) -> String {
         .replace("シノギ", "しのぎ")
         .replace("ロボアンカ", "ろぼあんか")
         .replace("文心局", "ぶんしんきょく")
+        .replace("赤馬紅羊劫", "せきばこうようごう")
         .replace("溶鉄", "ようてつ")
         .replace("溶鋼", "ようこう")
         .replace("溶銑", "ようせん")
@@ -742,6 +743,17 @@ fn convert_kanji_tokens(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn user_topic_reading_is_shared_and_preserves_the_caption() {
+        for raw in ["赤馬紅羊劫", "赤馬紅羊劫｜赤馬紅羊劫"] {
+            let (caption, kana, spoken) = crate::fuse::split_display_kana_tts(raw);
+            assert_eq!(caption, "赤馬紅羊劫");
+            assert_eq!(kana, "せきばこうようごう");
+            assert_eq!(spoken, "せきばこうようごう");
+        }
+        assert_eq!(to_spoken_hiragana_tts("赤馬紅羊劫は、"), "せきばこうようごうわ、");
+    }
 
     #[test]
     fn converts_numbers_beep_words_and_katakana() {
