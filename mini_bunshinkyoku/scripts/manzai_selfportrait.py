@@ -175,7 +175,9 @@ def coop_headings(work) -> tuple[str, str]:
         return text[:COOP_HEADING_MAX - len(suffix)] + suffix
 
     ja = heading(title, f"（{lap}周目）" if lap else "")
-    en = heading(theme, f" (Lap {lap})" if lap else "") if theme.isascii() and theme.isprintable() else ""
+    # 併記のお題は原題と一致した接頭部だけを外し、制作側の theme は変えない。
+    english = theme if theme.isascii() else theme.removeprefix(f"{title} / ")
+    en = heading(english, f" (Lap {lap})" if lap else "") if english.isascii() and english.isprintable() else ""
     return ja or COOP_HEADING_WAIT_JA, en
 
 

@@ -2074,7 +2074,7 @@ impl StageWorld {
         for (bx, tag, body, accent) in bubbles {
             let shown = if body.is_empty() { "(empty)" } else { body };
             let text_col = if body.is_empty() { [130, 140, 158] } else { [240, 244, 252] };
-            let rows = wrap_register_lines(shown, max_w, MAX_ROWS);
+            let rows = wrap_words(shown, max_w, MAX_ROWS, crate::nukumi_outfit::text_width);
             let box_h = 22 + rows.len().max(1) as i32 * LINE_H + 6;
 
             // Semi-transparent dark thought plate + coloured 2px border
@@ -5419,11 +5419,8 @@ pub const COOP_TOPIC_Y: i32 = 2;
 pub const COOP_TOPIC_H: i32 = 52;
 pub const COOP_TOPIC_WAIT_EN: &str = "Choosing the theme";
 
-/// The two lines of the お題 plate: `お題：雨の路地裏灯り` / `Theme: Rainy Cobblestone Alley`, or the waiting text while
-/// the two are still choosing it.
-/// Word-wrap register text to fit `max_w` pixels in `nukumi_outfit::draw_ui_text` (up to `max_rows` lines).
 /// Splits on whitespace first, falling back to character-level breaks only when a single token exceeds `max_w`.
-fn wrap_register_lines(text: &str, max_w: i32, max_rows: usize) -> Vec<String> {
+fn wrap_words(text: &str, max_w: i32, max_rows: usize, width: fn(&str) -> i32) -> Vec<String> {
     let mut rows: Vec<String> = Vec::new();
     let mut cur = String::new();
     for word in text.split_whitespace() {
@@ -5435,7 +5432,7 @@ fn wrap_register_lines(text: &str, max_w: i32, max_rows: usize) -> Vec<String> {
         } else {
             format!("{cur} {word}")
         };
-        if crate::nukumi_outfit::text_width(&candidate) <= max_w {
+        if width(&candidate) <= max_w {
             cur = candidate;
             continue;
         }
@@ -5445,13 +5442,13 @@ fn wrap_register_lines(text: &str, max_w: i32, max_rows: usize) -> Vec<String> {
                 break;
             }
         }
-        if crate::nukumi_outfit::text_width(word) <= max_w {
+        if width(word) <= max_w {
             cur = word.to_string();
         } else {
             // Single long token: split by char so it never overflows the bubble.
             for ch in word.chars() {
                 let trial = format!("{cur}{ch}");
-                if !cur.is_empty() && crate::nukumi_outfit::text_width(&trial) > max_w {
+                if !cur.is_empty() && width(&trial) > max_w {
                     rows.push(std::mem::take(&mut cur));
                     if rows.len() >= max_rows {
                         break;
@@ -5467,6 +5464,8 @@ fn wrap_register_lines(text: &str, max_w: i32, max_rows: usize) -> Vec<String> {
     rows
 }
 
+/// The two lines of the お題 plate: `お題：雨の路地裏灯り` / `Theme: Rainy Cobblestone Alley`, or the waiting text while
+/// the two are still choosing it.
 pub fn coop_topic_lines(c: &crate::selfportrait::CoopNow) -> (String, String) {
     if c.topic_en.is_empty() {
         // The English heading contains only ASCII. A Japanese-only title is still decided.
@@ -5491,6 +5490,15 @@ fn topic_flash(age_ms: u128) -> bool {
 // 120 title characters plus the heading prefix, at least 16 full cells per row.
 const TOPIC_ROWS: usize = 8;
 
+fn english_topic_rows(text: &str, max_w: i32) -> Vec<String> {
+    let rows = wrap_words(text, max_w, TOPIC_ROWS + 1, crate::nukumi_outfit::text_width_cjk);
+    if rows.len() > TOPIC_ROWS {
+        // Keep the complete title even if word breaks would exhaust the plate.
+        return crate::nukumi_outfit::wrap_ui_text(text, max_w, TOPIC_ROWS);
+    }
+    rows
+}
+
 /// Draws the お題 plate (only while a coop take is on). Both texts came through the fuse in `selfportrait`.
 fn draw_coop_topic(buf: &mut [u8]) {
     let now = std::time::Instant::now();
@@ -5498,18 +5506,25 @@ fn draw_coop_topic(buf: &mut [u8]) {
     let (ja, en) = coop_topic_lines(&c);
     let x0 = crate::layout::CENTRE_X0;
     let max_w = crate::layout::CENTRE_W - 16;
+    let blood = crate::air::blood_enabled() && !en.is_empty();
+    let en = if blood && !en.is_ascii() { COOP_TOPIC_WAIT_EN } else { &en };
+    let rows = english_topic_rows(en, max_w);
+    let en_lines = rows.len() as i32;
+    let draw_en = |buf: &mut [u8], y: i32, color, line_h: i32| {
+        for (i, row) in rows.iter().enumerate() {
+            crate::nukumi_outfit::draw_ui_text_cjk(
+                buf, WIDTH as i32, HEIGHT as i32, x0 + 8, y + i as i32 * line_h, row, color, None,
+            );
+        }
+    };
     // With no English title, keep the Japanese plate below instead of flashing it once.
-    if crate::air::blood_enabled() && !en.is_empty() {
-        let en = if en.is_ascii() { en } else { COOP_TOPIC_WAIT_EN.to_string() };
+    if blood {
         let line_h = 24;
         let flash = !c.topic_ja.is_empty() && topic_flash(now.saturating_duration_since(c.topic_started).as_millis());
-        let en_lines = crate::nukumi_outfit::wrap_ui_text(&en, max_w, TOPIC_ROWS).len().max(1) as i32;
         let ja_lines = if flash { crate::nukumi_outfit::wrap_ui_text(&ja, max_w, TOPIC_ROWS).len() as i32 } else { 0 };
         let height = 4 + line_h * (en_lines + ja_lines);
         fill_rect(buf, x0, COOP_TOPIC_Y, crate::layout::CENTRE_W, height, [12, 16, 28], 230);
-        crate::nukumi_outfit::draw_ui_text_wrap(
-            buf, WIDTH as i32, HEIGHT as i32, x0 + 8, COOP_TOPIC_Y + 1, &en, [237, 248, 255], max_w, line_h, TOPIC_ROWS,
-        );
+        draw_en(buf, COOP_TOPIC_Y + 1, [237, 248, 255], line_h);
         if flash {
             crate::nukumi_outfit::draw_ui_text_wrap(
                 buf, WIDTH as i32, HEIGHT as i32, x0 + 8, COOP_TOPIC_Y + 1 + en_lines * line_h,
@@ -5521,22 +5536,13 @@ fn draw_coop_topic(buf: &mut [u8]) {
     let ja_line_h = 22;
     let en_line_h = 20;
     let ja_lines = crate::nukumi_outfit::wrap_ui_text(&ja, max_w, TOPIC_ROWS).len().max(1) as i32;
-    let en_lines = if en.is_empty() {
-        0
-    } else {
-        crate::nukumi_outfit::wrap_ui_text(&en, max_w, TOPIC_ROWS).len().max(1) as i32
-    };
     let en_y = COOP_TOPIC_Y + 2 + ja_lines * ja_line_h + 2;
     let plate_h = COOP_TOPIC_H.max((en_y - COOP_TOPIC_Y) + en_lines * en_line_h + 6);
     fill_rect(buf, x0, COOP_TOPIC_Y, crate::layout::CENTRE_W, plate_h, [12, 16, 28], 220);
     crate::nukumi_outfit::draw_ui_text_wrap(
         buf, WIDTH as i32, HEIGHT as i32, x0 + 8, COOP_TOPIC_Y + 2, &ja, [237, 242, 247], max_w, ja_line_h, TOPIC_ROWS,
     );
-    if !en.is_empty() {
-        crate::nukumi_outfit::draw_ui_text_wrap(
-            buf, WIDTH as i32, HEIGHT as i32, x0 + 8, en_y, &en, [148, 163, 184], max_w, en_line_h, TOPIC_ROWS,
-        );
-    }
+    draw_en(buf, en_y, [148, 163, 184], en_line_h);
 }
 
 /// Top of the right-column telemetry strip (cumulative tokens + SwitchBot live wattage), under the JST clock.
@@ -8235,6 +8241,15 @@ mod layout_p1206_tests {
     use super::*;
 
     #[test]
+    fn english_topic_breaks_between_words_at_heading_size() {
+        let width = crate::layout::CENTRE_W - 16;
+        let rows = english_topic_rows("Theme: Carmine Steed and Crimson Sheep Calamity", width);
+        assert_eq!(rows, ["Theme: Carmine Steed and", "Crimson Sheep Calamity"]);
+        assert!(rows.iter().all(|r| crate::nukumi_outfit::text_width_cjk(r) <= width));
+        assert!(english_topic_rows("", width).is_empty());
+    }
+
+    #[test]
     fn coop_topic_wrap_preserves_all_published_lengths() {
         let width = crate::layout::CENTRE_W - 16;
         for n in 1..=120 {
@@ -8242,6 +8257,12 @@ mod layout_p1206_tests {
                 let text = format!("{prefix}{}", ch.repeat(n));
                 let rows = crate::nukumi_outfit::wrap_ui_text(&text, width, TOPIC_ROWS);
                 assert_eq!(rows.concat(), text);
+                if text.is_ascii() {
+                    let words = english_topic_rows(&text, width);
+                    assert!(words.len() <= TOPIC_ROWS);
+                    assert!(words.iter().all(|r| crate::nukumi_outfit::text_width_cjk(r) <= width));
+                    assert_eq!(words.concat().strip_prefix("Theme:").unwrap().trim_start(), ch.repeat(n));
+                }
                 assert!(rows.iter().all(|s| crate::nukumi_outfit::text_width_cjk(s) <= width));
             }
         }
@@ -8299,7 +8320,7 @@ mod layout_p1206_tests {
         let phrase = "Even after I'm gone, don't stop questioning. Yes we can do this!";
         assert_eq!(phrase.len(), 64);
         let max_w = 190;
-        let rows = wrap_register_lines(phrase, max_w, 5);
+        let rows = wrap_words(phrase, max_w, 5, crate::nukumi_outfit::text_width);
         assert!(rows.len() <= 5, "expected <= 5 rows, got {}: {:?}", rows.len(), rows);
         assert_eq!(rows.join(" "), phrase, "no words should be dropped or split mid-word");
         for row in &rows {

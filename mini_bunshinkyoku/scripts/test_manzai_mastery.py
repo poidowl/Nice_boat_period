@@ -247,8 +247,8 @@ class ManzaiMasteryUnitTest(unittest.TestCase):
             cp.save_state(work, st)
             sync_txt = cp.live_studio_sync_en(work)
             self.assertIn("Live Show Stakes:", sync_txt)
-            self.assertIn("銀英伝 Mitate Visual Hooks", sync_txt)
-            self.assertIn("a visually matching place or distinctive term you remember from 銀英伝", sync_txt)
+            self.assertIn("Mitate Visual Hooks", sync_txt)
+            self.assertIn("a comparison that fits the on-screen shape and the motif", sync_txt)
 
         # 3) 上方の芸検問: ボケ役割崩壊・優等生ぬる相槌・強い決め語尾2連打を水際阻止
         self.assertEqual(
@@ -346,6 +346,9 @@ class ManzaiMasteryUnitTest(unittest.TestCase):
                 self.assertTrue(show.air_llm("robo", "watcher", "回転寿司のレーン", ""))
                 self.assertEqual(seen_calls[1]["mode_role"], "tsukkomi")
                 self.assertIn("山場ツッコミ最大火力5/5", seen_calls[1]["topic"])
+                for call in seen_calls:
+                    self.assertEqual(call["topic"].count("米軍およびイラン革命防衛隊"), 1)
+                    self.assertNotRegex(call["topic"], r"銀英伝|ホルムズ|(?i:Hormuz)|紛争のレポート")
             finally:
                 robo.close()
                 maru.close()
@@ -840,6 +843,11 @@ class ManzaiMasteryUnitTest(unittest.TestCase):
                 show.round = 5
                 _sys_c5, usr_c5 = show.prompt_for("robo", "watcher", "ネオン城")
                 self.assertIn("LATE-NIGHT OOGIRI ZABUTON MATCH", usr_c5)
+                for system, user in ((_sys_op, usr_op), (_sys_c5, usr_c5),
+                                     show.prompt_for_quark("maru3", "ネオン城"),
+                                     show.prompt_for_quark("robo", "ネオン城")):
+                    self.assertEqual((system + user).count("米軍およびイラン革命防衛隊"), 1)
+                    self.assertNotRegex(system + user, r"銀英伝|ホルムズ|(?i:Hormuz)|紛争のレポート")
                 # Round 4 final turn receives Company Curtain-Call & Baton Pass note naming Round 5 Oogiri
                 show.round = 4
                 show._round_total_turns = 8
