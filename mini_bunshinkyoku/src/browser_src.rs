@@ -104,6 +104,40 @@ pub fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+// The gallery owns a hard link only until the next build. Its empty preparation
+// lock is not a cue. Read the deadline alongside the scene, never in the mixer.
+static VIEWING: Mutex<Option<(u64, u64)>> = Mutex::new(None);
+
+fn viewing_window(work: &Path) -> Option<(u64, u64)> {
+    let lock = work.join("sheep_gallery/cover.lock");
+    let meta = lock.symlink_metadata().ok()?;
+    if !meta.is_file() || !(1..=16).contains(&meta.len()) {
+        return None;
+    }
+    let switch = work.join("black_sheep_cover.off").symlink_metadata().ok()?;
+    if !switch.is_file() { return None; }
+    #[cfg(unix)]
+    if (meta.dev(), meta.ino()) != (switch.dev(), switch.ino()) { return None; }
+    if ["STOP", "stream.pause", "manzai.off", "sheep_gallery.off", "black_sheep.off",
+        "browser_src/showcase_hold.json"].iter().any(|p| work.join(p).exists()) {
+        return None;
+    }
+    let written = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_millis() as u64;
+    let end = fs::read_to_string(lock).ok()?.parse().ok()?;
+    Some((written, end))
+}
+
+fn seconds_left(window: Option<(u64, u64)>, now: u64) -> Option<u64> {
+    let (written, end) = window?;
+    // The producer checks its ticket every 200 ms. Expire even if either worker stops.
+    let left = end.checked_sub(now)?;
+    (now.checked_sub(written)? < 600 && (1..=12_000).contains(&left)).then(|| left.div_ceil(1000))
+}
+
+pub(crate) fn viewing_seconds() -> Option<u64> {
+    seconds_left(*VIEWING.try_lock().ok()?, now_ms())
+}
+
 // ------------------------------------------------------------------------------------------------ switch
 
 static ON_FILE: OnceLock<PathBuf> = OnceLock::new();
@@ -1593,6 +1627,8 @@ fn step_supervisor(work_dir: &Path, repo_dir: &Path, now: Instant) -> bool {
         sup.last_scene_check = Some(now);
         let standby = work_dir.join("browser_src").join("standby").is_file();
         STANDBY_ACTIVE.store(standby, Ordering::Relaxed);
+        let window = if standby { None } else { viewing_window(work_dir) };
+        if let Ok(mut slot) = VIEWING.lock() { *slot = window; }
         let sc = check_and_stage_scene_file(work_dir, &mut sup.last_scene_sig);
         if let Some(reason) = sc.nice_boat {
             if let Ok(mut g) = global_frame_slot().lock() {
@@ -1926,6 +1962,82 @@ mod tests {
             }
         }
         rgb
+    }
+
+    #[test]
+    fn viewing_requires_live_ticket_and_expires_without_a_refresh() {
+        let dir = std::env::temp_dir().join(format!("gallery-{}-{}", std::process::id(), now_ms()));
+        fs::create_dir(&dir).unwrap();
+        fs::create_dir(dir.join("sheep_gallery")).unwrap();
+        let marker = dir.join("sheep_gallery/cover.lock");
+        let switch = dir.join("black_sheep_cover.off");
+        fs::write(&marker, "").unwrap();
+        fs::hard_link(&marker, &switch).unwrap();
+        assert_eq!(viewing_window(&dir), None); // speech preparation
+        fs::write(&marker, "broken").unwrap();
+        assert_eq!(viewing_window(&dir), None);
+        fs::write(&marker, "13000").unwrap();
+        assert_eq!(viewing_window(&dir).unwrap().1, 13000);
+        for flag in ["STOP", "stream.pause", "manzai.off", "sheep_gallery.off", "black_sheep.off"] {
+            fs::write(dir.join(flag), "").unwrap();
+            assert_eq!(viewing_window(&dir), None);
+            fs::remove_file(dir.join(flag)).unwrap();
+        }
+        fs::remove_file(&switch).unwrap();
+        assert_eq!(viewing_window(&dir), None); // normal release
+        #[cfg(unix)]
+        {
+            fs::write(&switch, "").unwrap(); // manual off, not the link
+            assert_eq!(viewing_window(&dir), None);
+        }
+        fs::remove_dir_all(dir).unwrap();
+        for tick in 0..12_000 {
+            assert_eq!(seconds_left(Some((1000 + tick, 13000)), 1000 + tick), Some(12 - tick / 1000));
+        }
+        for now in [999, 1600, 13000, 16972] {
+            assert_eq!(seconds_left(Some((1000, 13000)), now), None);
+        }
+        assert_eq!(seconds_left(Some((12999, 13000)), 13000), None);
+        assert_eq!(seconds_left(Some((1000, u64::MAX)), 1000), None);
+    }
+
+    #[test]
+    fn viewing_label_uses_only_the_empty_subtitle_card_of_a_fresh_canvas() {
+        use crate::stage::SubtitleOverlay;
+        let rgb = fake_rgb_pattern();
+        let now = Instant::now();
+        let slot = Arc::new(FrameSlot { gen: 1, ts_ms: 50000, received_at: now, rgb: rgb.clone() });
+        let render = |left, state, age, night, overlay: Option<&SubtitleOverlay>| {
+            let _guard = ScopedTestOverride::set(true, Some(slot.clone()), now + Duration::from_millis(age), 50000 + age);
+            let mut world = StageWorld::new();
+            world.set_layout_on_for_test(true);
+            world.set_night_sleep_on_for_test(night);
+            world.viewing_seconds = left;
+            let mut buf = vec![0; FRAME_BYTES];
+            world.step_and_render(&mut buf, state, 1, "ぬくみ", 0.0, &SceneCue::default(), overlay, OTHER_LINE_BRAIN);
+            buf
+        };
+        for ch in "完成作品を鑑賞中残り秒0123456789".chars() {
+            assert!(crate::nukumi_outfit::text_width_cjk(&ch.to_string()) > 0, "{ch}");
+        }
+        let a = render(Some(12), AirState::Live, 5, false, None);
+        let b = render(Some(1), AirState::Live, 5, false, None);
+        let card = |f: &[u8]| f.chunks_exact(WIDTH * 3).skip(526).take(152)
+            .flat_map(|r| r[445*3..835*3].iter().copied()).collect::<Vec<_>>();
+        assert_ne!(card(&a), card(&b));
+        assert!(card(&a).chunks_exact(3).filter(|p| p[1] > 180).count() > 300);
+        for y in 0..CARD_H {
+            let offset = ((CARD_Y as usize + y) * WIDTH + CARD_X as usize) * 3;
+            assert_eq!(&a[offset..offset + CARD_W*3], &rgb[y*CARD_W*3..(y+1)*CARD_W*3]);
+        }
+        let subtitle = SubtitleOverlay { width: 1, height: 1, rgb: vec![255; 3] };
+        for (state, age, night, overlay) in [
+            (AirState::Live, 2000, false, None), (AirState::NiceBoat, 1, false, None),
+            (AirState::Beep, 1, false, None), (AirState::Live, 1, true, None),
+            (AirState::Live, 1, false, Some(&subtitle)),
+        ] {
+            assert!(card(&render(Some(8), state, age, night, overlay)) == card(&render(None, state, age, night, overlay)));
+        }
     }
 
     #[test]

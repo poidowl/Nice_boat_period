@@ -866,6 +866,7 @@ impl AirEngine {
             let start_clock = Instant::now();
 
             loop {
+                stage_world.viewing_seconds = None;
                 let mut voice_now = "";
                 let mut myna_reply = false;
                 let mut sheep_sample = None;
@@ -1132,6 +1133,9 @@ impl AirEngine {
                                 false,
                             )
                         } else {
+                            if empty && !preparing && day && !rehearsal {
+                                stage_world.viewing_seconds = crate::browser_src::viewing_seconds();
+                            }
                             pcm_chunk.fill(0);
                             for slot in pcm_chunk.iter_mut() {
                                 if let Some(under) = st.overlap_tail.pop_front() {
