@@ -1296,6 +1296,10 @@ impl AirEngine {
         })
     }
 
+    pub fn observe_sheep_context(&self, speaker: &str, text: &str) {
+        self.shared.lock().unwrap().cover.observe(speaker, text);
+    }
+
     pub fn install_sheep_stock(&self, stock: crate::sheep_cover::Stock) {
         self.shared.lock().unwrap().cover.stock = stock;
     }

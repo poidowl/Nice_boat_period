@@ -203,6 +203,9 @@ pub(crate) struct Cover {
     wait: usize,
     used: usize,
     next: usize,
+    context: u8,
+    played: u16,
+    last: Option<usize>,
 }
 pub(crate) enum Action {
     Original,
@@ -210,10 +213,60 @@ pub(crate) enum Action {
     Play(Utterance),
 }
 
+// Only classify trusted, aired dialogue. Never copy its words into a clip.
+fn subject(text: &str) -> u8 {
+    let groups: &[&[&str]] = &[
+        &["数字", "字幕", "ワット", "ミリ秒", "行目", "トークン"],
+        &["羊", "ひつじ"],
+        &["バンマス", "楽器", "演奏"],
+        &["司会", "進行"],
+        &["ボケ", "ツッコミ", "漫才", "ツッコ"],
+        &["見て", "見よ", "配信", "画面", "描画", "ブラウザ", "描い"],
+        &["笑い", "笑う"],
+    ];
+    groups.iter().position(|words| words.iter().any(|w| text.contains(w)))
+        .map_or(0, |i| i as u8 + 1)
+}
+
 impl Cover {
+    pub fn observe(&mut self, speaker: &str, text: &str) {
+        let topic = subject(text.lines().next().unwrap_or(""));
+        self.context = match speaker {
+            "バンマス" => 3,
+            "司会" if topic == 0 => 4,
+            "PC" | "Mac" if topic == 0 => 5,
+            _ => topic,
+        };
+    }
+
+    fn pick(&self) -> Option<usize> {
+        let n = self.stock.items.len();
+        let mut fallback = None;
+        let mut general = None;
+        for offset in 0..n {
+            let i = (self.next + offset) % n;
+            if self.played & (1 << i) != 0 || (n > 1 && self.last == Some(i)) {
+                continue;
+            }
+            let topic = subject(&self.stock.items[i].text);
+            if topic == self.context {
+                return Some(i);
+            }
+            // A general viewing aside can open a gap. Never start a new topic mid-gap.
+            if self.used == 0 {
+                fallback.get_or_insert(i);
+                if topic == 6 {
+                    general.get_or_insert(i);
+                }
+            }
+        }
+        general.or(fallback)
+    }
+
     pub fn reset_gap(&mut self) {
         self.wait = 0;
         self.used = 0;
+        self.played = 0;
         self.missed = false;
     }
     pub fn decide(&mut self, vacant: bool, waiting_asr: bool, preparing: bool, day: bool) -> Action {
@@ -237,7 +290,9 @@ impl Cover {
             self.wait = 0;
             return Action::Original;
         }
-        let threshold = if self.used > 0 || self.missed {
+        let threshold = if self.used > 0 {
+            FPS as usize
+        } else if self.missed {
             10
         } else if waiting_asr || preparing_actor {
             FPS as usize * 2
@@ -248,7 +303,10 @@ impl Cover {
         if self.wait < threshold {
             return Action::Quiet;
         }
-        let i = self.next;
+        let Some(i) = self.pick() else { return Action::Original };
+        self.played |= 1 << i;
+        self.last = Some(i);
+        self.context = subject(&self.stock.items[i].text);
         self.next = (i + 1) % self.stock.items.len();
         self.wait = 0;
         self.missed = false;
@@ -278,6 +336,27 @@ mod tests {
             preparing_actor: true,
             ..Default::default()
         }
+    }
+    #[test]
+    fn follow_the_aired_subject_then_yield() {
+        let mut c = fake(3);
+        let clips = Arc::get_mut(&mut c.stock.items).unwrap();
+        clips[0].text = "羊が動いた".into();
+        clips[1].text = "ツッコミ".into();
+        clips[2].text = "ボケ".into();
+        c.observe("Mac", "漫才や");
+        c.holding = true;
+        let mut out = vec![];
+        for _ in 0..300 {
+            if let Action::Play(u) = c.decide(true, false, false, true) {
+                out.push(u.air_id);
+            }
+        }
+        assert_eq!(out, [u64::MAX - 1, u64::MAX - 2]);
+        assert!(matches!(c.decide(true, false, false, true), Action::Original));
+        c.reset_gap();
+        c.observe("司会", "羊の話");
+        assert_eq!(c.pick(), Some(0));
     }
     #[test]
     fn short_lookup_and_ready_turn_never_get_a_filler() {
@@ -386,7 +465,9 @@ mod tests {
         let dir = std::env::var("SHEEP_REHEARSAL").unwrap();
         let stock = Stock::load(Path::new(&dir));
         assert_eq!(stock.items.len(), 11);
-        assert_eq!(stock.duration_ms(), 59503);
+        let index = fs::read_to_string(Path::new(&dir).join("live_onair/black_sheep_stock/index.tsv")).unwrap();
+        let samples: usize = index.lines().map(|row| row.split('\t').nth(3).unwrap().parse::<usize>().unwrap()).sum();
+        assert_eq!(stock.duration_ms(), samples * 1000 / SR);
         for (i, c) in stock.items.iter().enumerate() {
             assert_eq!(stock.get(c.utterance(i).air_id).unwrap().name, c.name);
             assert!(!c.mouth.is_empty());
