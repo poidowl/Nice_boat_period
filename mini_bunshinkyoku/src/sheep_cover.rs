@@ -221,31 +221,15 @@ impl Cover {
             self.reset_gap();
             return Action::Original;
         }
-        // A ready actor, a deliberate overlap or a regular band cue always wins.
-        if !vacant && !waiting_asr {
+        // Only a failed synthesis arms a cover. A new preparation, queued
+        // voice or ASR lookup cancels that failure even if the FIFO empties later.
+        if !vacant || waiting_asr || preparing || !self.missed || self.used != 0 {
+            self.missed = false;
             self.wait = 0;
             return Action::Original;
         }
-        let preparing_actor = preparing && self.preparing_actor;
-        if (preparing && !preparing_actor && !waiting_asr) || self.used >= self.stock.items.len() {
-            self.wait = 0;
-            return Action::Original;
-        }
-        // Don't cover an ordinary breath or the MC's normal <800 ms ASR lookup.
-        // An explicit failed synthesis is stronger evidence than an empty FIFO.
-        if !waiting_asr && !preparing_actor && !self.holding && !self.missed {
-            self.wait = 0;
-            return Action::Original;
-        }
-        let threshold = if self.used > 0 || self.missed {
-            10
-        } else if waiting_asr || preparing_actor {
-            FPS as usize * 2
-        } else {
-            FPS as usize * 4
-        };
         self.wait += 1;
-        if self.wait < threshold {
+        if self.wait < FPS as usize * 4 {
             return Action::Quiet;
         }
         let i = self.next;
@@ -280,81 +264,47 @@ mod tests {
         }
     }
     #[test]
-    fn short_lookup_and_ready_turn_never_get_a_filler() {
-        let mut c = fake(2);
-        for _ in 0..25 {
-            assert!(matches!(c.decide(false, true, false, true), Action::Quiet));
+    fn ordinary_waits_never_trigger_stock_even_after_a_long_hold() {
+        let mut c = fake(3);
+        c.holding = true;
+        for (empty, asr, prep) in [(true, false, false), (true, false, true),
+            (false, true, false), (false, false, false)] {
+            for _ in 0..900 {
+                assert!(matches!(c.decide(empty, asr, prep, true), Action::Original));
+            }
         }
-        assert!(matches!(c.decide(false, false, true, true), Action::Original));
-        for _ in 0..59 {
-            assert!(matches!(c.decide(true, false, true, true), Action::Quiet));
-        }
-        assert!(matches!(c.decide(false, false, true, true), Action::Original));
-        assert_eq!(c.used, 0);
     }
     #[test]
-    fn actors_and_long_asr_only_not_scheduled_band() {
-        for asr in [true, false] {
+    fn recovery_cancels_failure_and_discards_elapsed_time() {
+        for state in [(false,false,false,true), (true,false,true,true),
+                      (false,true,false,true), (true,false,false,false)] {
             let mut c = fake(2);
-            for _ in 0..59 {
-                assert!(matches!(c.decide(!asr, asr, !asr, true), Action::Quiet));
+            c.missed = true;
+            for _ in 1..FPS * 4 {
+                assert!(matches!(c.decide(true,false,false,true), Action::Quiet));
             }
-            let Action::Play(u) = c.decide(!asr, asr, !asr, true) else { panic!("no cover") };
-            assert_eq!((u.air_id, u.speaker.as_str(), u.samples.len()), (u64::MAX, "黒羊", 24000));
-            assert!(matches!(c.decide(false, false, false, true), Action::Original));
+            assert!(matches!(c.decide(state.0,state.1,state.2,state.3), Action::Original));
+            for _ in 0..300 {
+                assert!(matches!(c.decide(true,false,false,true), Action::Original));
+            }
+        }
+    }
+    #[test]
+    fn one_clip_per_failure_gap_then_rotate_after_return() {
+        let mut c = fake(3);
+        for id in [u64::MAX, u64::MAX - 1] {
+            c.missed = true;
+            for _ in 1..FPS * 4 {
+                assert!(matches!(c.decide(true,false,false,true), Action::Quiet));
+            }
+            let Action::Play(u) = c.decide(true,false,false,true) else { panic!() };
+            assert_eq!(u.air_id, id);
+            c.missed = true;
+            for _ in 0..900 {
+                assert!(matches!(c.decide(true,false,false,true), Action::Original));
+            }
             c.reset_gap();
-            c.preparing_actor = false;
-            for _ in 0..120 {
-                assert!(matches!(c.decide(true, false, true, true), Action::Original));
-            }
         }
-    }
-    #[test]
-    fn lost_line_then_one_pass_only_and_rotate_on_return() {
-        let mut c = fake(3);
-        c.missed = true;
-        c.holding = true;
-        let mut out = Vec::new();
-        for _ in 0..400 {
-            if let Action::Play(u) = c.decide(true, false, false, true) {
-                out.push(u.air_id);
-            }
-        }
-        assert_eq!(out, [u64::MAX, u64::MAX - 1, u64::MAX - 2]);
-        c.reset_gap();
-        c.holding = true;
-        for _ in 0..119 {
-            assert!(matches!(c.decide(true, false, false, true), Action::Quiet));
-        }
-        assert!(matches!(c.decide(true, false, false, true), Action::Play(_)));
-        c.reset_gap();
-        c.missed = true;
-        for _ in 0..9 {
-            assert!(matches!(c.decide(true, false, false, true), Action::Quiet));
-        }
-        let Action::Play(u) = c.decide(true, false, false, true) else { panic!() };
-        assert_eq!(u.air_id, u64::MAX - 1);
-    }
-    #[test]
-    fn off_night_absent_emergency_reset() {
-        let mut c = fake(3);
-        c.missed = true;
-        c.reset_gap();
-        assert!(matches!(c.decide(true, false, false, true), Action::Original));
-        c.holding = true;
-        for _ in 0..125 {
-            assert!(matches!(c.decide(true, false, true, false), Action::Original));
-        }
-        c.holding = false;
-        c.missed = true;
-        for _ in 0..9 {
-            assert!(matches!(c.decide(true, false, false, true), Action::Quiet));
-        }
-        assert!(matches!(c.decide(true, false, false, true), Action::Play(_)));
-        for _ in 0..125 {
-            assert!(matches!(c.decide(true, false, false, true), Action::Original));
-        }
-        assert!(matches!(Cover::default().decide(true, false, true, true), Action::Original));
     }
     #[test]
     fn absent_files_and_switches() {
@@ -386,7 +336,9 @@ mod tests {
         let dir = std::env::var("SHEEP_REHEARSAL").unwrap();
         let stock = Stock::load(Path::new(&dir));
         assert_eq!(stock.items.len(), 11);
-        assert_eq!(stock.duration_ms(), 59503);
+        let index = fs::read_to_string(Path::new(&dir).join("live_onair/black_sheep_stock/index.tsv")).unwrap();
+        let samples: usize = index.lines().map(|row| row.split('\t').nth(3).unwrap().parse::<usize>().unwrap()).sum();
+        assert_eq!(stock.duration_ms(), samples * 1000 / SR);
         for (i, c) in stock.items.iter().enumerate() {
             assert_eq!(stock.get(c.utterance(i).air_id).unwrap().name, c.name);
             assert!(!c.mouth.is_empty());
@@ -403,7 +355,7 @@ mod tests {
         let engine =
             AirEngine::spawn(AirTarget::LocalMp4(Path::new(&dir).join("recovery.mp4")), true, true).unwrap();
         engine.install_sheep_stock(stock.clone());
-        let wait = engine.preparing_line(10, true).unwrap();
+        engine.missed_manzai();
         let started = std::time::Instant::now();
         let mut ids = Vec::new();
         while started.elapsed() < Duration::from_secs(60) {
@@ -422,7 +374,6 @@ mod tests {
         normal.flash.clear();
         normal.overlay = None;
         engine.enqueue(normal);
-        drop(wait);
         while started.elapsed() < Duration::from_secs(90) {
             ids.extend(engine.drain_aired());
             if ids.len() > 1 {
@@ -439,7 +390,8 @@ mod tests {
         // A debug renderer can take >100 ms per frame. Only the optimized
         // clock checks wall time. Playback order above is invariant in both.
         if !cfg!(debug_assertions) {
-            assert!(ids[1].1 >= ids[0].1 + 5100 && ids[1].1 < ids[0].1 + 6700);
+            let duration = (stock.items[0].pcm.len() * 1000 / SR) as u64;
+            assert!(ids[1].1 >= ids[0].1 + duration - 100 && ids[1].1 < ids[0].1 + duration + 1200);
         }
     }
 }
