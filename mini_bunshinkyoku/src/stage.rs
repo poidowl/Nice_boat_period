@@ -1835,7 +1835,7 @@ impl StageWorld {
         // Roster and Japanese subtitle sit on top of the MC (P: 字幕は今の場所のまま).
         draw_cb_lineup(buf, active_speaker, brain);
 
-        // Current coding challenge. The Blood edition leads with English.
+        // Current coding challenge. Both languages share the space above the flash captions.
         draw_coop_topic(buf);
         // Top of the right column (under JST clock): cumulative LLM output tokens + SwitchBot live power (W).
         draw_telemetry_bar(buf, self.studio_sign_on);
@@ -5480,13 +5480,6 @@ pub fn coop_topic_lines(c: &crate::selfportrait::CoopNow) -> (String, String) {
     }
 }
 
-// In the Blood edition the topic stays in English. Show the Japanese topic
-// once on entry. No flashing opacity and
-// no change to the MC, ASR or dialogue subtitle lanes.
-fn topic_flash(age_ms: u128) -> bool {
-    (750..2150).contains(&age_ms)
-}
-
 // 120 title characters plus the heading prefix, at least 16 full cells per row.
 const TOPIC_ROWS: usize = 8;
 
@@ -5503,36 +5496,37 @@ fn english_topic_rows(text: &str, max_w: i32) -> Vec<String> {
 fn draw_coop_topic(buf: &mut [u8]) {
     let now = std::time::Instant::now();
     let Some(c) = crate::selfportrait::coop_now(now) else { return };
-    let (ja, en) = coop_topic_lines(&c);
+    draw_topic_plate(buf, &c, crate::air::blood_enabled(), now);
+}
+
+fn draw_topic_plate(buf: &mut [u8], c: &crate::selfportrait::CoopNow, blood: bool, now: std::time::Instant) {
+    use crate::nukumi_outfit::{draw_ui_text_cjk, text_width_cjk, GLYPH_CELL};
+    let (ja, en) = coop_topic_lines(c);
     let x0 = crate::layout::CENTRE_X0;
     let max_w = crate::layout::CENTRE_W - 16;
-    let blood = crate::air::blood_enabled() && !en.is_empty();
-    let en = if blood && !en.is_ascii() { COOP_TOPIC_WAIT_EN } else { &en };
-    let rows = english_topic_rows(en, max_w);
-    let en_lines = rows.len() as i32;
-    let draw_en = |buf: &mut [u8], y: i32, color, line_h: i32| {
-        for (i, row) in rows.iter().enumerate() {
-            crate::nukumi_outfit::draw_ui_text_cjk(
-                buf, WIDTH as i32, HEIGHT as i32, x0 + 8, y + i as i32 * line_h, row, color, None,
-            );
-        }
-    };
-    // With no English title, keep the Japanese plate below instead of flashing it once.
     if blood {
-        let line_h = 24;
-        let flash = !c.topic_ja.is_empty() && topic_flash(now.saturating_duration_since(c.topic_started).as_millis());
-        let ja_lines = if flash { crate::nukumi_outfit::wrap_ui_text(&ja, max_w, TOPIC_ROWS).len() as i32 } else { 0 };
-        let height = 4 + line_h * (en_lines + ja_lines);
-        fill_rect(buf, x0, COOP_TOPIC_Y, crate::layout::CENTRE_W, height, [12, 16, 28], 230);
-        draw_en(buf, COOP_TOPIC_Y + 1, [237, 248, 255], line_h);
-        if flash {
-            crate::nukumi_outfit::draw_ui_text_wrap(
-                buf, WIDTH as i32, HEIGHT as i32, x0 + 8, COOP_TOPIC_Y + 1 + en_lines * line_h,
-                &ja, [143, 239, 216], max_w, line_h, TOPIC_ROWS,
-            );
+        // Flash subtitles are drawn last at y=56. Keep the *entire* bilingual heading
+        // above them. Only titles longer than the plate need to change pages.
+        let title = match (c.topic_ja.is_empty(), c.topic_en.as_str()) {
+            (_, "") if en.is_empty() => ja,
+            (_, t) if t.is_empty() || !t.is_ascii() => format!("{ja} / {COOP_TOPIC_WAIT_EN}"),
+            (true, _) => en,
+            (false, t) => format!("{ja} / {t}"),
+        };
+        let rows = wrap_words(&title, max_w, usize::MAX, text_width_cjk);
+        let mut pages = rows.chunks(COOP_TOPIC_H as usize / GLYPH_CELL);
+        let age = now.saturating_duration_since(c.topic_started).as_secs();
+        let page_index = (age / 4) as usize % pages.len().max(1);
+        let Some(page) = pages.nth(page_index) else { return };
+        fill_rect(buf, x0, COOP_TOPIC_Y, crate::layout::CENTRE_W, COOP_TOPIC_H, [12, 16, 28], 230);
+        for (i, row) in page.iter().enumerate() {
+            draw_ui_text_cjk(buf, WIDTH as i32, HEIGHT as i32, x0 + 8,
+                COOP_TOPIC_Y + 1 + (i * GLYPH_CELL) as i32, row, [237, 248, 255], None);
         }
         return;
     }
+    let rows = english_topic_rows(&en, max_w);
+    let en_lines = rows.len() as i32;
     let ja_line_h = 22;
     let en_line_h = 20;
     let ja_lines = crate::nukumi_outfit::wrap_ui_text(&ja, max_w, TOPIC_ROWS).len().max(1) as i32;
@@ -5542,7 +5536,10 @@ fn draw_coop_topic(buf: &mut [u8]) {
     crate::nukumi_outfit::draw_ui_text_wrap(
         buf, WIDTH as i32, HEIGHT as i32, x0 + 8, COOP_TOPIC_Y + 2, &ja, [237, 242, 247], max_w, ja_line_h, TOPIC_ROWS,
     );
-    draw_en(buf, en_y, [148, 163, 184], en_line_h);
+    for (i, row) in rows.iter().enumerate() {
+        draw_ui_text_cjk(buf, WIDTH as i32, HEIGHT as i32, x0 + 8,
+            en_y + i as i32 * en_line_h, row, [148, 163, 184], None);
+    }
 }
 
 /// Top of the right-column telemetry strip (cumulative tokens + SwitchBot live wattage), under the JST clock.
@@ -8185,12 +8182,31 @@ mod frame_cost_t24 {
         println!("STAGE_FRAME_MS {spk} {:.3}", total.as_secs_f64() * 1000.0 / n as f64);
     }
     #[test]
-    fn topic_flash_appears_once_then_leaves_room_for_the_drawing() {
-        for t in [0u128, 749, 2150, 15_000, 30_000] {
-            assert!(!topic_flash(t));
+    fn blood_topic_persists_above_live_flash_captions() {
+        use crate::nukumi_outfit::{draw_ui_text_cjk, text_width_cjk, GLYPH_CELL};
+        let start = std::time::Instant::now();
+        let c = crate::selfportrait::CoopNow {
+            topic_started: start, at: start, mac: "", pc: "", coder: String::new(),
+            topic_ja: "赤馬紅羊劫".into(), topic_en: "Carmine Steed and Crimson Sheep Calamity".into(),
+        };
+        let mut expected = vec![0; FRAME_BYTES];
+        let x = crate::layout::CENTRE_X0;
+        assert!(COOP_TOPIC_Y + COOP_TOPIC_H <= EN_FLASH_Y);
+        fill_rect(&mut expected, x, COOP_TOPIC_Y, crate::layout::CENTRE_W, COOP_TOPIC_H, [12, 16, 28], 230);
+        assert!(c.topic_ja.chars().all(|ch| text_width_cjk(&ch.to_string()) > 0));
+        for (i, row) in ["お題：赤馬紅羊劫 / Carmine Steed", "and Crimson Sheep Calamity"].iter().enumerate() {
+            assert!(text_width_cjk(row) <= crate::layout::CENTRE_W - 16);
+            draw_ui_text_cjk(&mut expected, WIDTH as i32, HEIGHT as i32, x + 8,
+                COOP_TOPIC_Y + 1 + (i * GLYPH_CELL) as i32, row, [237, 248, 255], None);
         }
-        assert!(topic_flash(750));
-        assert!(topic_flash(2149));
+        let card = SubtitleOverlay { width: 396, height: 92, rgb: vec![120; 396 * 92 * 3] };
+        draw_en_flash(&mut expected, &card);
+        for ms in [0, 749, 750, 2149, 2150, 4000, 15_000, 600_000] {
+            let mut frame = vec![0; FRAME_BYTES];
+            draw_topic_plate(&mut frame, &c, true, start + std::time::Duration::from_millis(ms));
+            draw_en_flash(&mut frame, &card);
+            assert!(frame == expected, "incomplete bilingual heading at {ms}ms");
+        }
     }
 
     #[test]
@@ -8253,6 +8269,11 @@ mod layout_p1206_tests {
     fn coop_topic_wrap_preserves_all_published_lengths() {
         let width = crate::layout::CENTRE_W - 16;
         for n in 1..=120 {
+            // At maximum length neither side of the bilingual plate may be discarded.
+            let title = format!("お題：{} / {}", "雨".repeat(n), "W".repeat(n));
+            let both = wrap_words(&title, width, usize::MAX, crate::nukumi_outfit::text_width_cjk);
+            assert_eq!(both.concat().replace(' ', ""), title.replace(' ', ""));
+            assert!(both.iter().all(|row| crate::nukumi_outfit::text_width_cjk(row) <= width));
             for (prefix, ch) in [("Theme: ", "W"), ("お題：", "雨"), ("お題：", "カ"), ("Theme: ", "3")] {
                 let text = format!("{prefix}{}", ch.repeat(n));
                 let rows = crate::nukumi_outfit::wrap_ui_text(&text, width, TOPIC_ROWS);
