@@ -86,6 +86,7 @@ import manzai_mastery as mm  # noqa: E402
 import manzai_repo_dig as rd  # noqa: E402
 import llm_io_trace as iot  # noqa: E402
 import manzai_mc as mc  # noqa: E402
+import sheep_gallery as gallery
 import mc_brain as mcb  # noqa: E402
 import manzai_selfportrait as sp  # noqa: E402
 import manzai_telemetry as mt  # noqa: E402
@@ -491,7 +492,7 @@ INKLING_JA_MAX_TOKENS = 64
 INKLING_JA_MAX_TOKENS_BEEP = 76
 
 
-def _live_canvas_multimodal_content(work: Path, text: str) -> str | list[dict]:
+def _live_canvas_multimodal_content(work: Path, text: str, *, full_only=False) -> str | list[dict]:
     """<work>/browser_src/frame.bin（390x338 RGB24）を全体＋4分割（計5枚PNG）に整形し、
     OpenAI互換の multimodal content 配列を返す。読めなければ元の text をそのまま返す。"""
     import base64
@@ -525,7 +526,7 @@ def _live_canvas_multimodal_content(work: Path, text: str) -> str | list[dict]:
             )
 
         hw, hh = w // 2, h // 2
-        views = (
+        views = (("FULL", _png(rgb, w, h)),) if full_only else (
             ("FULL", _png(rgb, w, h)),
             ("TOP-LEFT", _png(_crop(rgb, w, 0, 0, hw, hh), hw, hh)),
             ("TOP-RIGHT", _png(_crop(rgb, w, hw, 0, w - hw, hh), w - hw, hh)),
@@ -537,6 +538,8 @@ def _live_canvas_multimodal_content(work: Path, text: str) -> str | list[dict]:
             content.append({"type": "text", "text": f"[LIVE CANVAS {label}]"})
             content.append({"type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.b64encode(png).decode("ascii")}})
         content.append({"type": "text", "text": text})
+        if full_only:
+            return content
         iot.write_trace(
             work,
             actor="PC_VLM",
@@ -849,6 +852,9 @@ class Spool:
         for kk, v in (extra or {}).items():
             if kk in ("voice_rate", "voice_hz_scale", "voice_breath_scale", "tendon_rate", "tok_s", "ttft_ms") and isinstance(v, (int, float)) and not isinstance(v, bool):
                 obj[kk] = v
+            elif (kk == "wav" and speaker == "黒羊" and role == "guest" and isinstance(v, str)
+                  and re.fullmatch(r"live_onair/sheep_gallery/gallery-[0-9]+-[0-9]+[.]wav", v)):
+                obj["wav"] = v
             elif kk == "gap_ms" and isinstance(v, int) and not isinstance(v, bool):
                 obj[kk] = max(-220, min(1200, int(v)))
             elif kk in ("zh_start", "zh_end") and isinstance(v, (int, float)) and not isinstance(v, bool):
@@ -1294,6 +1300,7 @@ class Show:
     def __init__(self, args, brains: dict[str, Brain] | None = None, spool: Spool | None = None):
         self.a = args
         self.work = Path(args.work)
+        gallery.restore(self.work)
         self.drama = drama.Lab(self.work)
         self.brains = brains or {
             "robo": Brain("robo", args.robo_url, args.robo_model, "PC", args.timeout,
@@ -3756,6 +3763,11 @@ class Show:
             cp.maybe_expire_showcase(self.work)
         names = {k: SPEAKER[k] for k in KEYS}
         for ev, d in self.board.pop_events():
+            ticket = getattr(d.get("subject"), "gallery_ticket", None)
+            if ev == "end" and ticket and not ticket.done.is_set():
+                gallery.present(self, ticket, topic, _live_canvas_multimodal_content)
+                self.chronicle.sync_retrospectives()
+                continue
             if ev == "end":
                 subj = d.get("subject")
                 pc_note = (getattr(subj, "outcome", None) or {}).get("pc_code_note") if subj is not None else ""
@@ -4248,12 +4260,17 @@ class Show:
             else:
                 st = sp.draw(self.work, subj.drawer, b.url, b.model, gate=b.gate, subject=subj, on_line=on_line,
                              should_stop=stop_now)
-            last = self.board.end(bool(st.get("ok")), lines)
+            ticket = gallery.prepare(self, subj)
+            try:
+                last = self.board.end(bool(st.get("ok")), lines)
+            finally:
+                if ticket:
+                    gallery.wait_for_viewers(self, ticket)
             self.log("selfportrait", score=list(last["score"]) if last.get("score") else None,
                      shapes=last.get("shapes"), **st)
             gap = float(getattr(self.a, "drawing_gap", 10.0))
             if subj.kind == "coop":
-                gap = min(gap, 3.0)
+                gap = 0.0 if ticket else min(gap, 3.0)
             self._lc_sleep(gap)
 
     def one_round(self, combo: dict | None) -> None:
