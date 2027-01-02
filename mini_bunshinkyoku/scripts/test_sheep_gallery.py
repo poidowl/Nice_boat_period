@@ -108,6 +108,8 @@ class GalleryTest(unittest.TestCase):
             now = time.monotonic()
             gallery.present(self.loop, t, "test", None)
             self.assertEqual(wait.call_count, 2)
+            self.assertFalse(wait.call_args_list[0].kwargs.get("viewing"))
+            self.assertTrue(wait.call_args_list[1].kwargs["viewing"])
             self.assertAlmostEqual(wait.call_args_list[0].args[2] - now, 5.52, delta=0.3)
             self.assertAlmostEqual(wait.call_args_list[1].args[2] - time.monotonic(), 12, delta=0.3)
         self.assertTrue(t.done.is_set())
@@ -116,6 +118,36 @@ class GalleryTest(unittest.TestCase):
         [f] = self.loop.spool.dir.glob("*.json")
         row = json.loads(f.read_text())
         self.assertEqual((row["speaker"], row["wav"]), ("黒羊", str(wav.relative_to(self.work))))
+
+    def test_viewing_deadline_tracks_ticket_and_cancel(self):
+        t = gallery.prepare(self.loop, self.subject)
+        self.assertEqual(self.switch.read_bytes(), b"")
+        t.deadline = time.monotonic() + 3
+        pulses = []
+
+        def interrupt(_):
+            pulses.append(int(self.switch.read_text()) - int(time.time() * 1000))
+            self.state.write_text('{"n":10}')
+
+        with patch.object(gallery.time, "sleep", side_effect=interrupt):
+            self.assertFalse(gallery.wait_until(self.loop, t, time.monotonic() + 12, viewing=True))
+        self.assertEqual(len(pulses), 1)
+        self.assertAlmostEqual(pulses[0], 3000, delta=150)
+        t.done.set()
+        gallery.wait_for_viewers(self.loop, t)
+        self.assertFalse(self.switch.exists())
+        # A restart within the old deadline cannot relight the next preparation.
+        self.state.write_text(json.dumps({"n": 10, "finished": [
+            {"n": 10, "code_lines": 7, "finished_at": time.time()}]}))
+        self.assertIsNotNone(gallery.prepare(self.loop, self.subject))
+        self.assertEqual(self.switch.read_bytes(), b"")
+
+    def test_display_failure_does_not_cancel_viewing(self):
+        t = gallery.prepare(self.loop, self.subject)
+        with patch.object(Path, "write_text", side_effect=OSError):
+            self.assertTrue(gallery.wait_until(self.loop, t, time.monotonic() + 0.01, viewing=True))
+        self.loop.beat.assert_called()
+        self.assertEqual(self.switch.read_bytes(), b"")
 
     def test_no_stock_line_if_model_unavailable(self):
         t = gallery.prepare(self.loop, self.subject)

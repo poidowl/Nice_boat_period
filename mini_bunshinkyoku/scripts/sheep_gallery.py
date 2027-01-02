@@ -131,6 +131,7 @@ class Ticket:
         self.stamp = self.good.stat().st_mtime_ns
         self.state = work / "coop_build/state.json"
         self.work = work
+        self.marker = work / "sheep_gallery/cover.lock"
         self.number = None
 
     def valid(self, loop):
@@ -167,9 +168,10 @@ def prepare(loop, subj):
             return None
         # A final browser trial can promote the same piece to .good.js seconds later.
         # Pause fallback chatter before the producer reaches its next line boundary.
-        marker = loop.work / "sheep_gallery/cover.lock"
-        marker.touch(exist_ok=True)
-        os.link(marker, loop.work / "black_sheep_cover.off")
+        # A new ticket owns a fresh, empty inode. Never revive an old viewing deadline.
+        t.marker.unlink(missing_ok=True)
+        t.marker.touch(exist_ok=False)
+        os.link(t.marker, loop.work / "black_sheep_cover.off")
         subj.gallery_ticket = t
         return t
     except GALLERY_ERRORS as exc:
@@ -197,10 +199,23 @@ def restore(work):
         pass
 
 
-def wait_until(loop, t, until):
+def wait_until(loop, t, until, *, viewing=False):
+    # Only the final wait advertises a deadline. A stalled producer stops refreshing
+    # the existing cover lock; display I/O must not change the quiet interval.
+    if viewing:
+        until = min(until, t.deadline)
+        try:
+            t.marker.write_text(str(int((time.time() + (until - time.monotonic())) * 1000)))
+        except OSError:
+            viewing = False
     while time.monotonic() < until:
         if not t.valid(loop):
             return False
+        if viewing:
+            try:
+                os.utime(t.marker)
+            except OSError:
+                viewing = False
         loop.beat()
         time.sleep(min(0.2, max(0, until - time.monotonic())))
     return t.valid(loop)
@@ -292,7 +307,7 @@ def present(loop, t, topic, canvas):
                     return
         if t.valid(loop):
             loop.log("gallery_quiet", piece=t.number, seconds=QUIET)
-            wait_until(loop, t, time.monotonic() + QUIET)
+            wait_until(loop, t, time.monotonic() + QUIET, viewing=True)
     except GALLERY_ERRORS as exc:
         loop.log("gallery_skip", reason=type(exc).__name__)
     finally:

@@ -576,6 +576,7 @@ pub struct StageWorld {
     panda_anchor: (f32, f32),
     prev_subsample: Vec<u8>,
     pub last_motion_pct: f32,
+    pub(crate) viewing_seconds: Option<u64>,
     /// ハイスピードRustぬくみ in the right column (experiment). `None` = not drawn.
     rust_nukumi: Option<RustNukumi>,
     rust_nukumi_off: bool,
@@ -768,6 +769,7 @@ impl StageWorld {
             panda_anchor: (CROP_CENTRE_X as f32, PANDA_FOCUS_Y),
             prev_subsample: Vec::new(),
             last_motion_pct: 0.0,
+            viewing_seconds: None,
             rust_nukumi: None,
             rust_nukumi_off: false,
             mc_drawn: false,
@@ -1748,7 +1750,8 @@ impl StageWorld {
         if crate::selfportrait::is_big_scroll() {
             crate::selfportrait::draw_code_column(buf, frame_idx);
         }
-        if !crate::browser_src::blit(buf) {
+        let live_canvas = crate::browser_src::blit(buf);
+        if !live_canvas {
             crate::selfportrait::draw_artifacts(buf);
         }
 
@@ -1842,6 +1845,17 @@ impl StageWorld {
                         if a > 8 {
                             blend_px(buf, card_x + 8 + ox as i32, 528 + oy as i32, [r, g, b], a);
                         }
+                    }
+                }
+            } else if live_canvas && state == AirState::Live && !self.night_sleep_on {
+                if let Some(seconds) = self.viewing_seconds {
+                    use crate::nukumi_outfit::{draw_ui_text_cjk, text_width_cjk};
+                    for (y, text, colour) in [
+                        (562, "完成作品を鑑賞中", [237, 248, 255]),
+                        (605, format!("残り {seconds} 秒").as_str(), [101, 235, 202]),
+                    ] {
+                        let x = CROP_CENTRE_X - text_width_cjk(text) / 2;
+                        draw_ui_text_cjk(buf, WIDTH as i32, HEIGHT as i32, x, y, text, colour, None);
                     }
                 }
             }
