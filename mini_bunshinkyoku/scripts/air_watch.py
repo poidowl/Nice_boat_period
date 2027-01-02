@@ -37,7 +37,8 @@ def parse_jst(s):
 
 def snapshot(now, d):
     """Use only evidence already present at this tick, including audit and terminal times."""
-    sc = A.scenes(d, now)
+    # A safety cut cancels both the previous nominal end and any pending diagnosis.
+    sc = A.scenes(d, now).current()
     gaps = A.gaps(sc, now - LOST_WIN_S, now)
     loop = [j for j in d["loop"] if now - LOST_WIN_S <= j["ts_ms"] / 1000 < now]
     ack = [j for j in d["ack"] if now - LOST_WIN_S <= A._ts(j) / 1000 < now]
@@ -45,8 +46,14 @@ def snapshot(now, d):
     lost = sum(j.get("ev") == "air_lost" for j in loop)
     end = max((e for _, e, _ in sc if e is not None), default=None)
     known = bool(sc and sc[-1][1] is not None)
-    last_ack = known and any(j.get("status") == "aired" and j.get("dur_ms")
-                             and j.get("aired_ts_ms") == round(sc[-1][0] * 1000) for j in ack)
+    # A mixer filler has a duration but no script ACK. Preserve the last real
+    # ACK only across a fully timed run of these clips. The gap still starts
+    # after the last clip, and any other unacknowledged scene blocks a restart.
+    covers = {j.get("ts_ms") for j in d.get("air", []) if j.get("source") == "sheep_cover"
+              and j.get("state") == "LIVE" and j.get("speaker") == "黒羊" and j.get("dur_ms")}
+    last_script = next((round(t * 1000) for t, _, _ in reversed(sc) if round(t * 1000) not in covers), None)
+    last_ack = known and last_script is not None and any(
+        j.get("status") == "aired" and j.get("dur_ms") and j.get("aired_ts_ms") == last_script for j in ack)
     ongoing = round(max(0, now - end), 3) if known else None
     recent = max((g for g in gaps if g[2] >= now - RECENT_GAP_WIN_S), default=None)
     lines = {j["seq"]: j for j in loop if j.get("ev") == "line" and j.get("seq")}
@@ -156,15 +163,18 @@ def review(now, st, d):
     if now < t + duration:
         return None
     del st["trial"]
-    after = snapshot(t + duration, d)
+    sc = A.scenes(d, t + duration)
+    if sc.last_cut is not None and sc.last_cut >= t:
+        return dict(trial, result="unconfirmed")
     if trial["cause"] == "stopped":
         # A replacement PID alone does not establish that the loop is airing again.
         issued = {j.get("seq") for j in d["loop"] if j.get("ev") in ("mc", "line")
                   and t < j["ts_ms"] / 1000 < t + duration}
         resumed = any(seq is not None and seq in issued and at > t
-                      for at, _, seq in A.scenes(d, t + duration))
+                      for at, _, seq in sc)
         return dict(trial, result="resumed" if resumed else "unconfirmed")
-    heard = {seq for start, _, seq in A.scenes(d, t + LOST_WIN_S) if start >= t}
+    after = snapshot(t + duration, d)
+    heard = {seq for start, _, seq in sc if start >= t}
     lines = [j for j in d["loop"] if t <= j["ts_ms"] / 1000 < t + LOST_WIN_S
              and j.get("ev") == "line" and j.get("seq") in heard]
     sample = [j for j in lines if (j.get("tok_s_src") == "autonomy") == (trial["cause"] == "autonomy")]

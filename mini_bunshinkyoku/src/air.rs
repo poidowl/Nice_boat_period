@@ -546,6 +546,7 @@ impl Drop for Preparing<'_> {
 }
 
 struct SharedQueue {
+    cover: crate::sheep_cover::Cover,
     bridge: &'static [i16],
     preparing: Option<Preparation>,
     mode: AirState,
@@ -835,6 +836,7 @@ impl AirEngine {
         });
 
         let shared = Arc::new(Mutex::new(SharedQueue {
+            cover: Default::default(),
             bridge: &[],
             preparing: None,
             mode: AirState::Live,
@@ -855,6 +857,7 @@ impl AirEngine {
             let mut pcm_chunk = vec![0i16; SAMPLES_PER_FRAME];
             let mut frame_idx = 0u64;
             let mut stage_world = StageWorld::new();
+            let mut sheep = None;
             let mut credit_voice = "";
             let mut myna = crate::myna::Gate::new();
             let rehearsal = std::env::var_os("MINI_MYNA_REHEARSAL").is_some_and(|v| v == "1");
@@ -865,14 +868,23 @@ impl AirEngine {
             loop {
                 let mut voice_now = "";
                 let mut myna_reply = false;
+                let mut sheep_sample = None;
+                let mut sheep_lips = None;
                 let mut join_loss = None;
                 let mut lip_now: Option<(Arc<Vec<MouthSpan>>, u32)> = None;
                 let mut beats_now: Option<Arc<Vec<crate::rust_nukumi::LineBeat>>> = None;
                 let mut panda_now: Option<crate::panda::LangMotif> = None;
                 let mut en_now: Option<Arc<SubtitleOverlay>> = None;
                 let mut starting_script = String::new();
+                let panel_available = !rehearsal && stage_world.myna_layout()
+                    && !crate::selfportrait::is_big_scroll() && !crate::stage::left_status_on();
                 let (state, speaker, mouth, cue, overlay, brain, should_stop) = {
                     let mut st = shared_bg.lock().unwrap();
+                    if sheep.is_none() {
+                        sheep = st.cover.stock.player.take();
+                        #[cfg(test)]
+                        if sheep.is_some() { stage_world.set_layout_on_for_test(true); }
+                    }
                     if st.stop_stream {
                         (
                             st.mode,
@@ -885,6 +897,8 @@ impl AirEngine {
                         )
                     } else if st.mode == AirState::NiceBoat {
                         st.overlap_tail.clear();
+                        st.cover.reset_gap();
+                        st.cover.holding = false;
                         bridge_cursor = 0;
                         pcm_chunk.fill(0);
                         (
@@ -942,6 +956,7 @@ impl AirEngine {
                         // animate its mouth or advance its sample clock during the bridge.
                         let mut waiting = false;
                         let mut band = false;
+                        let mut asr_stalled = false;
                         if st.current.is_none() {
                             if let Some(board) = st.queue.front().and_then(|u| u.voice_track.ears.as_ref()) {
                                 let ready = board.can_air(Instant::now());
@@ -949,6 +964,8 @@ impl AirEngine {
                                 waiting = !ready || bridge_cursor != 0;
                                 if waiting && !riff.is_empty() {
                                     band = true;
+                                    asr_stalled = !ready && st.overlap_tail.is_empty()
+                                        && st.queue.front().is_some_and(|u| u.entry_gap_ms <= 0);
                                     band_frame(&mut pcm_chunk, riff, bridge_cursor, ready);
                                     bridge_cursor += SAMPLES_PER_FRAME;
                                 }
@@ -960,15 +977,36 @@ impl AirEngine {
                         // Never extend a wait into the first frame of a ready line.
                         let empty = st.current.is_none() && st.queue.is_empty() && st.overlap_tail.is_empty();
                         let mut covering = false;
-                        if let Some(w) = st.preparing.as_mut() {
-                            if let Some(cursor) = w.advance(empty, (6..22).contains(&crate::m1_meter::jst_now().hour)) {
-                                band_frame(&mut pcm_chunk, st.bridge, cursor, false);
-                                band = true;
-                                covering = true;
+                        let preparing = st.preparing.is_some();
+                        let day = (6..22).contains(&crate::m1_meter::jst_now().hour);
+                        use crate::sheep_cover::Action;
+                        let decision = if st.current.is_none() {
+                            let can_cover = day && sheep.is_some() && crate::sheep_cover::visible()
+                                && crate::sheep_cover::enabled() && panel_available;
+                            st.cover.decide(empty, asr_stalled, preparing, can_cover)
+                        } else { Action::Original };
+                        if !matches!(decision, Action::Original) {
+                            // Hold the ASR head in place. No band tail over the first returning word.
+                            band = false;
+                            bridge_cursor = 0;
+                            if let Action::Play(clip) = decision {
+                                st.queue.push_front(clip);
+                                waiting = false;
+                            }
+                        } else if !st.bridge.is_empty() {
+                            if let Some(w) = st.preparing.as_mut() {
+                                if let Some(cursor) = w.advance(empty, day) {
+                                    band_frame(&mut pcm_chunk, st.bridge, cursor, false);
+                                    band = true;
+                                    covering = true;
+                                }
                             }
                         }
                         if st.current.is_none() && !waiting {
                             if let Some(next_utt) = st.queue.pop_front() {
+                                if st.cover.stock.get(next_utt.air_id).is_none() {
+                                    st.cover.reset_gap();
+                                }
                                 if let Some(b) = &next_utt.voice_track.ears { b.mark_air_start(); }
                                 let ts_ms = SystemTime::now()
                                     .duration_since(UNIX_EPOCH)
@@ -1001,8 +1039,9 @@ impl AirEngine {
                                 });
                             }
                         }
-                        if st.current.is_some() {
+                        if let Some(current) = st.current.as_ref() {
                             pcm_chunk.fill(0);
+                            sheep_lips = st.cover.stock.lips(current.utt.air_id);
                             let (frame_cursor, out_tup, done) = {
                                 let active = st.current.as_mut().unwrap();
                                 let mut filled = 0usize;
@@ -1033,6 +1072,9 @@ impl AirEngine {
                                 let primary_mouth = chunk_mouth_open(&pcm_chunk);
                                 if fc < active.utt.samples.len() && active.pre_wait_samples == 0 {
                                     let t_ms = (fc as u64 * 1000 / SAMPLE_RATE as u64) as u32;
+                                    if active.utt.speaker == crate::sheep_cover::SPEAKER {
+                                        sheep_sample = Some(fc);
+                                    }
                                     voice_now = active.utt.voice_track.at(fc);
                                     myna_reply = active.utt.voice_track.myna_reply.is_some();
                                     join_loss = active.utt.voice_track.join_loss;
@@ -1123,8 +1165,7 @@ impl AirEngine {
                 }
 
                 let mut frame_buf = vec![0u8; FRAME_BYTES];
-                let panel_on = !rehearsal && state == AirState::Live && stage_world.myna_layout()
-                    && !crate::selfportrait::is_big_scroll() && !crate::stage::left_status_on();
+                let panel_on = panel_available && state == AirState::Live;
                 let t = lip_now.as_ref().map_or(0, |(_, t)| *t);
                 let shape = lip_now.as_ref().and_then(|(spans, _)| spans.iter()
                     .find(|s| s.start_ms <= t && t < s.end_ms)).map_or("-", |s| s.shape);
@@ -1153,7 +1194,14 @@ impl AirEngine {
                     &brain,
                 );
                 if panel_on {
-                    crate::drama_panel::draw(&mut frame_buf, &speaker, shape, face);
+                    let pip = if !crate::sheep_cover::visible() || join_loss.is_some() || myna_reply
+                        || en_now.as_ref().is_some_and(|card| card.width > crate::layout::CENTRE_W as usize)
+                    { None } else { sheep.as_mut() };
+                    let slot = pip.and_then(|player| match (&sheep_lips, sheep_sample) {
+                        (Some(lips),Some(fc)) => player.stock_frame(fc, lips.as_slice()),
+                        _ => player.next(sheep_sample),
+                    });
+                    crate::drama_panel::draw(&mut frame_buf, &speaker, shape, face, slot);
                 }
                 if state != AirState::NiceBoat {
                     if let Some(en) = en_now.as_deref() {
@@ -1244,10 +1292,26 @@ impl AirEngine {
         })
     }
 
-    // Reuse only the previously prepared MC bridge. Never synthesize from the mixer.
-    pub fn preparing_line(&self, seq: u64) -> Option<Preparing<'_>> {
+    pub fn install_sheep_stock(&self, stock: crate::sheep_cover::Stock) {
+        self.shared.lock().unwrap().cover.stock = stock;
+    }
+
+    pub fn awaiting_manzai(&self, yes: bool) {
+        self.shared.lock().unwrap().cover.holding = yes;
+    }
+
+    pub fn missed_manzai(&self) {
+        let mut s = self.shared.lock().unwrap();
+        if s.mode == AirState::Live && s.queue.is_empty() && s.overlap_tail.is_empty() {
+            s.cover.missed = true;
+        }
+    }
+
+    // Reuse only preloaded audio. Never synthesize from the mixer.
+    pub fn preparing_line(&self, seq: u64, actor: bool) -> Option<Preparing<'_>> {
         let mut st = self.shared.lock().unwrap();
-        if st.mode == AirState::NiceBoat || st.bridge.is_empty() { return None; }
+        if st.mode == AirState::NiceBoat || (st.bridge.is_empty() && (!actor || st.cover.stock.duration_ms() == 0)) { return None; }
+        st.cover.preparing_actor = actor;
         st.preparing = Some(Preparation::default());
         Some(Preparing(self, seq))
     }
@@ -1335,6 +1399,8 @@ impl AirEngine {
     pub fn trigger_nice_boat(&self, reason: &str) {
         if let Some(r) = &self.reactions { r.clock.cancel(); }
         let mut st = self.shared.lock().unwrap();
+        st.cover.reset_gap();
+        st.cover.holding = false;
         st.mode = AirState::NiceBoat;
         st.nice_boat_reason = Some(reason.to_string());
         st.nice_boat_since = Some(Instant::now());
@@ -1521,6 +1587,7 @@ mod tests {
             mouth: Arc::new(vec![]), script_id: String::new(), entry_gap_ms: 0,
         };
         let mut st = SharedQueue {
+            cover: Default::default(),
             bridge: &[], preparing: None, mode: AirState::Live,
             nice_boat_reason: None, nice_boat_since: None,
             current: Some(ActiveClip {

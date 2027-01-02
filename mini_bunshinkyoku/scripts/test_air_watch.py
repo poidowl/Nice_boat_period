@@ -30,6 +30,66 @@ def underflow(t=110):
 
 
 class LedgerTest(unittest.TestCase):
+    def test_safety_event_sequences(self):
+        # All five-event streams. Compare with an independent sequential model;
+        # a dropped line is a boundary only for ack_cleared_for_nice_boat.
+        for events in itertools.product(("pop", "air", "unknown", "cut", "cleared", "drop"), repeat=5):
+            d = dict(air=[], ack=[], loop=[])
+            lines = missing = gaps = 0
+            last = None
+            for i, event in enumerate(events):
+                t = 100 + i * 10
+                if event == "cut":
+                    d["air"].append(dict(ts_ms=t*1000, state="NICE_BOAT", speaker="", scene_seq=i))
+                elif event in ("cleared", "drop"):
+                    reason = "nice_boat:fuse" if event == "cleared" else "tts:rejected"
+                    d["ack"].append(dict(seq=i, ts_ms=t*1000, status="dropped", reason=reason))
+                elif event == "pop":
+                    d["ack"].append(pop(i, t))
+                else:
+                    row = dict(ts_ms=t*1000, state="LIVE", speaker="", scene_seq=i)
+                    if event == "air":
+                        row["dur_ms"] = 1000
+                    d["air"].append(row)
+                if event in ("cut", "cleared"):
+                    last = None
+                elif event != "drop":
+                    gaps += last in ("pop", "air")
+                    lines += 1
+                    missing += event == "unknown"
+                    last = event
+            d["ack"].reverse()
+            w = A.window(d, 100, 150)
+            evidence = "partial" if missing else "unavailable" if last is None else "observed"
+            self.assertEqual((w["lines"], w["evidence"], w["sil_ge8"]), (lines, evidence, gaps), events)
+            m = W.snapshot(150, d)
+            self.assertEqual(m["open_gap_s"] is None, last in (None, "unknown"), events)
+            self.assertFalse(W.decide(150, dict(m, stale_pid=1, spool_files=0), {}, False)[1], events)
+
+    def test_cut_invalidates_nominal_tail_and_trial(self):
+        d = underflow()
+        d["ack"][1] = pop(2, 108, 100)
+        d["air"] = [dict(ts_ms=109000, state="NICE_BOAT", speaker="", scene_seq=9)]
+        d["mimi"] = [dict(scene_seq=9, audited_ts_ms=109500, dur_ms=1000)]
+        self.assertEqual(W.snapshot(109, d)["cause"], "autonomy")  # exclusive upper bound
+        self.assertIsNone(W.snapshot(110, d)["cause"])
+        self.assertEqual(A.window(d, 100, 110)["fact"], {})
+        self.assertEqual(A.window(d, 109, 110)["evidence"], "unavailable")
+        self.assertFalse(W.tick(110, d, {}, False)["actions"])
+        d["loop"].append(dict(ev="line", ts_ms=115000, seq=3))
+        d["ack"].extend([pop(3, 120), pop(4, 130)])
+        self.assertEqual(A.gaps(A.scenes(d), 109, 140), [(9, 121, 130, 4)])
+        self.assertEqual(W.snapshot(140, d)["open_gap_s"], 9)
+        for cause in ("autonomy", "stopped"):
+            st = {"trial": dict(at=105, cause=cause)}
+            self.assertEqual(W.review(410, st, d)["result"], "unconfirmed")
+        # Same millisecond: keep the pop, but it cannot establish continuity.
+        d["air"][0]["ts_ms"] = 108000
+        self.assertEqual(len(A.scenes(d)), 4)
+        self.assertEqual(A.gaps(A.scenes(d), 90, 140), [(9, 121, 130, 4)])
+        d["air"][0]["speaker"] = "mc"
+        self.assertEqual(W.snapshot(110, d)["cause"], "autonomy")
+
     def test_rotation_and_late_audit(self):
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / "manzai_ack.jsonl"
@@ -75,6 +135,25 @@ class LedgerTest(unittest.TestCase):
                          (1300, 2700, 150, 30))
         self.assertEqual(r["queued_to_pop_s"], 2)
         self.assertIsNone(r["published_s"])
+
+    def test_sheep_cover_neither_fakes_nor_hides_a_script_ack(self):
+        d = underflow()
+        d["air"] = [dict(ts_ms=t, state="LIVE", source="sheep_cover", speaker="黒羊", dur_ms=5000)
+                    for t in [113000, 119000]]
+        def action(at):
+            m = W.snapshot(at, d)
+            m.update(spool_files=0, stale_pid=9)
+            return W.decide(at, m, {}, False)[1]
+        self.assertIsNone(action(183.999))
+        self.assertEqual(action(184), "restart_manzai_loop")
+        d["air"][0]["source"] = "other"
+        self.assertIsNone(action(184))
+        d["air"][0]["source"] = "sheep_cover"
+        d["air"][0].pop("dur_ms")
+        self.assertIsNone(action(184))
+        d["air"].pop(0)
+        d["ack"].clear()
+        self.assertIsNone(action(184))
 
     def test_non_supply_causes(self):
         for fields in [dict(reply_ms=100010), dict(day=False), dict(standin=True),
@@ -301,6 +380,25 @@ class EntryTest(unittest.TestCase):
         self.assertFalse(switch.exists())
         G.guard_ab(st, cur, 2000+G.HOLD_S, actions)
         self.assertTrue(switch.exists())
+
+    def test_t44_and_deploy_share_switch_boundary(self):
+        d = dict(ack=[pop(1, 5000), pop(2, 8898), pop(3, 8901, 10), pop(4, 9450)],
+                 loop=[dict(ts_ms=5000000), dict(ts_ms=9450000)],
+                 air=[dict(ts_ms=8902000, state="NICE_BOAT", speaker="")])
+        W.replace(G.STATE, {"deploy_ts": 5000, "baseline": {}})
+        for missing in (False, True):
+            if missing:
+                d["air"].append(dict(ts_ms=8901500, state="LIVE", speaker="mc"))
+            self.save(d)
+            with mock.patch.object(G, "guard_ab") as ab, mock.patch.object(G, "guard_c") as c, \
+                    mock.patch.object(time, "time", return_value=9500):
+                G.main()
+                w = W.read(G.STATE)["current"]
+                verdict, _, _, after, _ = V.evaluate(8900, d, A.coverage(work=self.w))
+            self.assertEqual((ab.called, c.called, w["covered"]), (not missing,)*3)
+            self.assertEqual(after["evidence"], "partial" if missing else "observed")
+            self.assertEqual(verdict, "inconclusive" if missing else "not_worse")
+            self.assertEqual(after["sil_ge5"], 0)
 
     def test_t44_live_and_manual_switch(self):
         now = 9200
