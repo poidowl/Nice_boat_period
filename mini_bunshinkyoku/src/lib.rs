@@ -1,3 +1,5 @@
+mod black_sheep;
+pub mod sheep_cover;
 mod drama_panel;
 pub mod air;
 mod myna;

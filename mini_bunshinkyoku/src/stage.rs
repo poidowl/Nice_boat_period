@@ -1073,10 +1073,18 @@ impl StageWorld {
         let mouths = crate::roles::mouths_for(role, self.mouth_split);
         let is_robo = mouths.robo;
         let is_nukumi = mouths.maru3;
-        let is_guest = mouths.guest;
+        // Black Sheep speaks from its own PiP. Keep the guest voice, captions
+        // and role, but never spawn the generic studio character or its exit.
+        let in_pip = mouths.guest && spk_trimmed == crate::sheep_cover::SPEAKER;
+        let is_guest = mouths.guest && !in_pip;
         let is_mc = mouths.mc;
 
-        if is_guest {
+        if in_pip {
+            self.guest_name.clear();
+            self.guest_gene_spec.clear();
+            self.guest_hold_frames = 0;
+            self.guest_presence = 0.0;
+        } else if is_guest {
             self.guest_name = spk_trimmed.to_string();
             if !cue.gene_spec.is_empty() {
                 self.guest_gene_spec = cue.gene_spec.clone();
@@ -1124,8 +1132,8 @@ impl StageWorld {
         self.robo_x = ROBO_MARK_X;
         self.robo_y = FACING_Y;
         self.robo_scale = FACING_SCALE;
-        // The MC sits in the screen-fixed right column, so her lines hold the camera.
-        let look_at = if role == crate::roles::Role::Mc && self.mouth_split {
+        // A screen-fixed speaker does not move the camera onto an empty mark.
+        let look_at = if in_pip || (role == crate::roles::Role::Mc && self.mouth_split) {
             self.camera_x
         } else if self.panda_frames > 0 {
             // The panda pops up between the two: the camera swings to the centre mark.
@@ -8314,6 +8322,41 @@ mod layout_p1206_tests {
         assert_eq!(SPEC_LABEL_Y - MODEL_LABEL_Y, 24);
         assert!(TOK_S_LABEL_Y - SPEC_LABEL_Y >= 32);
         assert!(TOK_S_LABEL_Y + crate::nukumi_outfit::GLYPH_CELL as i32 + 3 <= crate::m1_meter::METER_Y);
+    }
+
+    #[test]
+    fn black_sheep_stays_in_pip_without_a_guest_or_exit_tail() {
+        let mut buf = vec![0; FRAME_BYTES];
+        let cue = SceneCue::default();
+        for layout in [true, false] {
+            let mut world = StageWorld::new();
+            world.set_layout_on_for_test(layout);
+            let draw = |w: &mut StageWorld, buf: &mut [u8], ix, who| {
+                w.step_and_render(buf, AirState::Live, ix, who, 0.68, &cue, None, OTHER_LINE_BRAIN);
+            };
+            draw(&mut world, &mut buf, 1, "謎ゲスト");
+            assert!(world.guest_presence > 0.0);
+            assert_eq!(world.guest_hold_frames, 75);
+            let camera = world.camera_x;
+            for f in 2..5 {
+                draw(&mut world, &mut buf, f, " 黒羊 ");
+                assert_eq!(world.guest_presence, 0.0);
+                assert_eq!(world.guest_hold_frames, 0);
+                assert!(world.guest_name.is_empty() && world.guest_gene_spec.is_empty());
+                assert_eq!(world.camera_x, camera);
+            }
+            draw(&mut world, &mut buf, 5, "Mac");
+            assert_eq!(world.guest_presence, 0.0);
+            draw(&mut world, &mut buf, 6, "バンマス");
+            assert_eq!(world.guest_name, "バンマス");
+            assert!(world.guest_presence > 0.0);
+            draw(&mut world, &mut buf, 7, "黒羊");
+            assert_eq!(world.guest_presence, 0.0);
+            draw(&mut world, &mut buf, 8, "黒羊の友人");
+            assert_eq!(world.guest_name, "黒羊の友人");
+            assert_eq!(world.guest_hold_frames, 75);
+        }
+        assert_eq!(crate::roles::role_of("黒羊"), crate::roles::Role::Guest);
     }
 
     #[test]

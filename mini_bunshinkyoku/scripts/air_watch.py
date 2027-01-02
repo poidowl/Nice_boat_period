@@ -45,8 +45,14 @@ def snapshot(now, d):
     lost = sum(j.get("ev") == "air_lost" for j in loop)
     end = max((e for _, e, _ in sc if e is not None), default=None)
     known = bool(sc and sc[-1][1] is not None)
-    last_ack = known and any(j.get("status") == "aired" and j.get("dur_ms")
-                             and j.get("aired_ts_ms") == round(sc[-1][0] * 1000) for j in ack)
+    # A mixer filler has a duration but no script ACK. Preserve the last real
+    # ACK only across a fully timed run of these clips. The gap still starts
+    # after the last clip, and any other unacknowledged scene blocks a restart.
+    covers = {j.get("ts_ms") for j in d.get("air", []) if j.get("source") == "sheep_cover"
+              and j.get("state") == "LIVE" and j.get("speaker") == "黒羊" and j.get("dur_ms")}
+    last_script = next((round(t * 1000) for t, _, _ in reversed(sc) if round(t * 1000) not in covers), None)
+    last_ack = known and last_script is not None and any(
+        j.get("status") == "aired" and j.get("dur_ms") and j.get("aired_ts_ms") == last_script for j in ack)
     ongoing = round(max(0, now - end), 3) if known else None
     recent = max((g for g in gaps if g[2] >= now - RECENT_GAP_WIN_S), default=None)
     lines = {j["seq"]: j for j in loop if j.get("ev") == "line" and j.get("seq")}

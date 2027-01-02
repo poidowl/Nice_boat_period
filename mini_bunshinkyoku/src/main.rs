@@ -399,6 +399,8 @@ struct UtteranceMeta {
     script_id: String,
     /// Manzai spool sequence number (0 = not a manzai line). Drives `manzai_ack.jsonl`.
     manzai_seq: u64,
+    /// A mixer-only filler has no spool ACK. Record its own PCM length at pop.
+    cover_ms: Option<u64>,
     /// C.B. credit for a manzai line (the model that wrote it); empty = default brain.
     manzai_brain: String,
     /// Per-line voice override from the manzai spool (tok/s → speed / pitch); None = bank voice.
@@ -438,6 +440,7 @@ impl UtteranceMeta {
             manzai_en_beep: String::new(),
             script_id: String::new(),
             manzai_seq: 0,
+            cover_ms: None,
             manzai_brain: String::new(),
             manzai_voice: None,
             manzai_zh_start: None,
@@ -479,6 +482,22 @@ struct InFlightLog {
     meta: UtteranceMeta,
     beep_labels: Vec<&'static str>,
     cue: SceneCue,
+}
+
+// Fillers have their own mixer events. No synthetic ACK is ever sent to the comedy writer.
+fn sheep_log(stock: &mini_bunshinkyoku::sheep_cover::Stock, id: u64) -> Option<InFlightLog> {
+    use mini_bunshinkyoku::sheep_cover::SPEAKER;
+    let c = stock.get(id)?;
+    let mut meta = UtteranceMeta::empty("sheep_cover", "お正月");
+    meta.line_no = 1;
+    meta.script_id = format!("sheep_cover/{}", c.name);
+    meta.manzai_brain = SPEAKER.into();
+    meta.cover_ms = Some(c.pcm.len() as u64 * 1000 / mini_bunshinkyoku::audio::SAMPLE_RATE as u64);
+    Some(InFlightLog {
+        ears: None, src_tag: "sheep_cover", state: AirState::Live, speaker: SPEAKER.into(),
+        subtitle: c.text.clone(), spoken_kana: c.kana.clone(), samples: c.pcm.clone(),
+        meta, beep_labels: vec![], cue: SceneCue::default(),
+    })
 }
 
 fn format_scene_id(seq: u64) -> String {
@@ -556,7 +575,8 @@ fn append_air_log(
         cue.blocking.as_str(),
         json_escape(&cue.gene_spec),
         motion_pct,
-        meta.myna.map(|v| v.air_fields()).unwrap_or_default()
+        meta.cover_ms.map(|ms| format!(",\"dur_ms\":{ms}"))
+            .or_else(|| meta.myna.map(|v| v.air_fields())).unwrap_or_default()
     );
     if let Some(v) = meta.myna {
         eprintln!("[myna] aired {} {}", scene_id, if v.hit() { "hit" } else { "miss" });
@@ -3277,6 +3297,8 @@ pub(crate) fn main() {
             process::exit(1);
         });
 
+    let sheep_stock = mini_bunshinkyoku::sheep_cover::Stock::load(&cfg.work_dir);
+    engine.install_sheep_stock(sheep_stock.clone());
     // Fallback shelf skits are retired: keep the stream on live manzai/coop only (no extra switches).
     let mut shelf: Option<SkitShelf> = None;
     eprintln!("[mini_bunshinkyoku] shelf fallback disabled (live manzai/coop only)");
@@ -3334,7 +3356,7 @@ pub(crate) fn main() {
     loop {
         // Harvest utterances that ACTUALLY started playing on air and notify yosouya_kouzu + mimi_kansa
         for (aid, aired_ts_ms, motion_pct) in engine.drain_aired() {
-            if let Some(item) = in_flight_logs.remove(&aid) {
+            if let Some(item) = in_flight_logs.remove(&aid).or_else(|| sheep_log(&sheep_stock, aid)) {
                 scene_seq = scene_seq.saturating_add(1);
                 if item.meta.manzai_seq > 0 {
                     let dur_ms = item.samples.len() as u64 * 1000
@@ -3630,6 +3652,7 @@ pub(crate) fn main() {
                     }
                 }
                 let manzai_hold = pending.is_empty() && manzai_gate.holding(Instant::now());
+                engine.awaiting_manzai(manzai_hold);
 
                 if pending.is_empty() && !manzai_hold {
                     let cur_dir = load_deryou_directive(&cfg.repo_dir, &cfg.work_dir);
@@ -3831,6 +3854,9 @@ pub(crate) fn main() {
                             }
                             // Only a scheduled, cleared line can request the existing bridge.
                             // Positive entry gaps (including inferred comic pauses) stay silent.
+                            let cover_actor = state == AirState::Live
+                                && matches!(speaker.as_str(), "Mac" | "PC" | "司会")
+                                && matches!(src_tag, "manzai_llm" | "manzai_mc");
                             let _bridge = if meta.manzai_seq > 0 && !night_sleep_now
                                 && !mini_bunshinkyoku::m1_meter::night_english_mode_active(&cfg.work_dir)
                                 && mini_bunshinkyoku::house_band::house_band_enabled(&cfg.work_dir)
@@ -3838,7 +3864,7 @@ pub(crate) fn main() {
                                 && mini_bunshinkyoku::manzai::infer_manzai_entry_gap_ms(
                                     &speaker, &raw_line, meta.manzai_gap_ms) <= 0
                             {
-                                engine.preparing_line(meta.manzai_seq)
+                                engine.preparing_line(meta.manzai_seq, cover_actor)
                             } else { None };
                             let mut wav_fallback_reason: Option<String> = None;
                             let pre_rendered_wav = if let Some(ref wav_spec) = meta.manzai_wav {
@@ -4043,6 +4069,9 @@ pub(crate) fn main() {
                                             0,
                                         );
                                         manzai_gate.timing(meta.manzai_seq, "dropped");
+                                        if cover_actor {
+                                            engine.missed_manzai();
+                                        }
                                     }
                                 }
                             }
@@ -4122,7 +4151,7 @@ pub(crate) fn main() {
     }
 
     for (aid, aired_ts_ms, motion_pct) in engine.drain_aired() {
-        if let Some(item) = in_flight_logs.remove(&aid) {
+        if let Some(item) = in_flight_logs.remove(&aid).or_else(|| sheep_log(&sheep_stock, aid)) {
             scene_seq = scene_seq.saturating_add(1);
             let sid = append_air_log(
                 &cfg.work_dir,
@@ -4782,6 +4811,30 @@ else:
         );
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    #[ignore = "requires a local preflight bundle"]
+    fn sheep_cover_pop_has_its_own_duration_and_no_script_ack() {
+        let work = PathBuf::from(std::env::var_os("SHEEP_REHEARSAL").unwrap());
+        let stock = mini_bunshinkyoku::sheep_cover::Stock::load(&work);
+        assert!(sheep_log(&stock, 1).is_none());
+        let tmp = std::env::temp_dir().join(format!("sheep-log-{}", process::id()));
+        fs::create_dir(&tmp).unwrap();
+        for index in 0..11 {
+            let item = sheep_log(&stock, u64::MAX - index).unwrap();
+            assert_eq!(item.meta.manzai_seq, 0);
+            let ms = item.samples.len() as u64 * 1000 / mini_bunshinkyoku::audio::SAMPLE_RATE as u64;
+            assert_eq!(item.meta.cover_ms, Some(ms));
+            append_air_log(&tmp, index + 1, 100000 + 10000 * index, item.src_tag,
+                item.state, &item.speaker, &item.subtitle, &item.meta, &[], &item.cue, 0.0);
+        }
+        let log = fs::read_to_string(tmp.join("air_log.jsonl")).unwrap();
+        assert_eq!(log.lines().count(), 11);
+        assert!(log.lines().all(|l| l.contains("\"source\":\"sheep_cover\"")
+            && l.contains("\"speaker\":\"黒羊\"") && l.contains("\"dur_ms\":")));
+        fs::remove_file(tmp.join("air_log.jsonl")).unwrap();
+        fs::remove_dir(tmp).unwrap();
     }
 
     #[test]

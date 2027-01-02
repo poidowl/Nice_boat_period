@@ -76,6 +76,25 @@ class LedgerTest(unittest.TestCase):
         self.assertEqual(r["queued_to_pop_s"], 2)
         self.assertIsNone(r["published_s"])
 
+    def test_sheep_cover_neither_fakes_nor_hides_a_script_ack(self):
+        d = underflow()
+        d["air"] = [dict(ts_ms=t, state="LIVE", source="sheep_cover", speaker="黒羊", dur_ms=5000)
+                    for t in [113000, 119000]]
+        def action(at):
+            m = W.snapshot(at, d)
+            m.update(spool_files=0, stale_pid=9)
+            return W.decide(at, m, {}, False)[1]
+        self.assertIsNone(action(183.999))
+        self.assertEqual(action(184), "restart_manzai_loop")
+        d["air"][0]["source"] = "other"
+        self.assertIsNone(action(184))
+        d["air"][0]["source"] = "sheep_cover"
+        d["air"][0].pop("dur_ms")
+        self.assertIsNone(action(184))
+        d["air"].pop(0)
+        d["ack"].clear()
+        self.assertIsNone(action(184))
+
     def test_non_supply_causes(self):
         for fields in [dict(reply_ms=100010), dict(day=False), dict(standin=True),
                        dict(who="maru3", simmer=0), dict(ev="house_band"), dict(ev="mc")]:
