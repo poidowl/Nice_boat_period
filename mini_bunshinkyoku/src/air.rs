@@ -189,12 +189,16 @@ pub struct Utterance {
     pub entry_gap_ms: i32,
 }
 
+fn audible(s: &i16) -> bool {
+    s.unsigned_abs() > 220
+}
+
 /// First sample index of audible speech onset (minus 8 ms consonant pre-roll).
 pub fn voiced_start_sample(samples: &[i16]) -> usize {
     let pre = (SAMPLE_RATE as usize * 8) / 1000;
     samples
         .iter()
-        .position(|s| s.unsigned_abs() > 220)
+        .position(audible)
         .map(|idx| idx.saturating_sub(pre))
         .unwrap_or(0)
 }
@@ -204,7 +208,7 @@ pub fn voiced_end_sample(samples: &[i16]) -> usize {
     let post = (SAMPLE_RATE as usize * 14) / 1000;
     samples
         .iter()
-        .rposition(|s| s.unsigned_abs() > 220)
+        .rposition(audible)
         .map(|idx| (idx + 1 + post).min(samples.len()))
         .unwrap_or(samples.len())
 }
@@ -508,8 +512,28 @@ struct ActiveClip {
     utt: Utterance,
     sample_cursor: usize,
     voiced_end: usize,
+    sheep_start: Option<usize>,
     pre_wait_samples: usize,
     pad_left: u32,
+}
+
+impl ActiveClip {
+    // Sheep stock, gallery and news share LIVE_WAV with unrelated guests.
+    // Only advance the credit on delivered PCM, never on queue or popup time.
+    fn sheep_credit(&mut self, from: usize) -> f32 {
+        let to = self.sample_cursor;
+        if self.utt.state != AirState::Live || self.utt.speaker != crate::sheep_cover::SPEAKER
+            || to <= from || from >= self.voiced_end
+        {
+            return 0.0;
+        }
+        if self.sheep_start.is_none() {
+            self.sheep_start = self.utt.samples[from..to].iter().position(audible).map(|i| from + i);
+        }
+        let Some(start) = self.sheep_start else { return 0.0 };
+        let ramp = (5 * SAMPLES_PER_FRAME).min((self.voiced_end - start).div_ceil(2));
+        (to - start).min(self.voiced_end - from).min(ramp) as f32 / ramp as f32
+    }
 }
 
 // A producer-scoped wait. No queued utterance, clock or ack is created.
@@ -870,6 +894,7 @@ impl AirEngine {
                 let mut voice_now = "";
                 let mut myna_reply = false;
                 let mut sheep_sample = None;
+                let mut sheep_credit = 0.0;
                 let mut sheep_lips = None;
                 let mut join_loss = None;
                 let mut lip_now: Option<(Arc<Vec<MouthSpan>>, u32)> = None;
@@ -1035,6 +1060,7 @@ impl AirEngine {
                                     utt: next_utt,
                                     sample_cursor: lead_cursor,
                                     voiced_end: v_end,
+                                    sheep_start: None,
                                     pre_wait_samples: pre_wait,
                                     pad_left: pad,
                                 });
@@ -1064,6 +1090,7 @@ impl AirEngine {
                                     pcm_chunk[filled..filled + n]
                                         .copy_from_slice(&active.utt.samples[active.sample_cursor..end]);
                                     active.sample_cursor = end;
+                                    sheep_credit = active.sheep_credit(fc);
                                     if active.utt.panda_cue_in(fc, end) {
                                         panda_now = Some(active.utt.fx_panda_motif);
                                     }
@@ -1242,7 +1269,11 @@ impl AirEngine {
                     credit_voice = "";
                 }
                 let visibility = if popup.hidden() { 1.0 } else { popup.visual() };
-                crate::m1_meter::draw_credit(&mut frame_buf, credit_voice, visibility);
+                if sheep_credit > 0.0 {
+                    crate::m1_meter::draw_sheep_credit(&mut frame_buf, sheep_credit);
+                } else {
+                    crate::m1_meter::draw_credit(&mut frame_buf, credit_voice, visibility);
+                }
                 crate::m1_meter::draw(&mut frame_buf, frame_idx);
                 if state != AirState::NiceBoat && !crate::fleet::enabled(frame_idx) {
                     crate::christmas::draw(&mut frame_buf, frame_idx);
@@ -1579,9 +1610,8 @@ mod tests {
         })
     }
 
-    #[test]
-    fn myna_waits_for_the_actor_and_discards_a_cut_reply_without_losing_the_queue() {
-        let line = |id, who: &str| Utterance {
+    fn line(id: u64, who: &str) -> Utterance {
+        Utterance {
             air_id: id, state: AirState::Live, speaker: who.into(),
             samples: vec![0; 3 * SAMPLES_PER_FRAME], overlay: None,
             en_flash: vec![], flash: vec![], cue: SceneCue::default(),
@@ -1589,14 +1619,49 @@ mod tests {
             post_pad_frames: 0, fx_panda_sample: None,
             fx_panda_motif: crate::panda::LangMotif::China,
             mouth: Arc::new(vec![]), script_id: String::new(), entry_gap_ms: 0,
+        }
+    }
+
+    #[test]
+    fn sheep_credit_tracks_speech_not_wait_silence_or_other_guests() {
+        let n = SAMPLES_PER_FRAME;
+        let mut utt = line(1, crate::sheep_cover::SPEAKER);
+        utt.voice_track.body = "LIVE_WAV";
+        utt.samples = vec![0; 20 * n];
+        utt.samples[n..16 * n].fill(500);
+        let mut clip = ActiveClip {
+            voiced_end: voiced_end_sample(&utt.samples), utt, sample_cursor: 0,
+            pre_wait_samples: 0, sheep_start: None, pad_left: 4,
         };
+        assert_eq!(clip.sheep_credit(0), 0.0); // last full frame of entry gap
+        let levels: Vec<_> = (0..20).map(|i| {
+            clip.sample_cursor += n;
+            clip.sheep_credit(i * n)
+        }).collect();
+        assert_eq!(levels[0], 0.0);
+        assert!(levels[..6].windows(2).all(|w| w[0] < w[1]));
+        assert!(levels[5..12].iter().all(|&v| v == 1.0));
+        assert!(levels[11..18].windows(2).all(|w| w[0] > w[1]));
+        assert_eq!(levels[17..], [0.0; 3]);
+        clip.sample_cursor = 7 * n;
+        for state in [AirState::NiceBoat, AirState::Beep] {
+            clip.utt.state = state;
+            assert_eq!(clip.sheep_credit(6 * n), 0.0);
+        }
+        clip.utt.state = AirState::Live;
+        clip.utt.speaker = "Mac".into();
+        assert_eq!(clip.sheep_credit(6 * n), 0.0);
+    }
+
+    #[test]
+    fn myna_waits_for_the_actor_and_discards_a_cut_reply_without_losing_the_queue() {
         let mut st = SharedQueue {
             cover: Default::default(),
             bridge: &[], preparing: None, mode: AirState::Live,
             nice_boat_reason: None, nice_boat_since: None,
             current: Some(ActiveClip {
                 utt: line(1, "Mac"), sample_cursor: SAMPLES_PER_FRAME + 1,
-                pre_wait_samples: 0, voiced_end: 0, pad_left: 2,
+                pre_wait_samples: 0, voiced_end: 0, sheep_start: None, pad_left: 2,
             }),
             queue: VecDeque::from([line(2, "PC"), line(3, "Mac")]),
             overlap_tail: VecDeque::new(), aired_events: VecDeque::new(),

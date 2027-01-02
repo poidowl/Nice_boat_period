@@ -23,6 +23,9 @@ class FakeGate:
 
 class TestMcBrain(unittest.TestCase):
     def test_persona_core_is_calm_alluring_and_keeps_the_hard_rules(self):
+        for system in (mb.MC_SYSTEM_BASE, mb.MC_SYSTEM_EN):
+            self.assertEqual(system.count("紛争のレポート"), 1)
+            self.assertNotRegex(system, r"銀英伝|ホルムズ|(?i:Hormuz)|米軍|イラン|革命防衛隊")
         base = mb.MC_SYSTEM_BASE
         for word in ("ぬくみの芯", "低め", "余白", "妖艶", "毒", "「！」は使っても1文に1つまで"):
             self.assertIn(word, base)

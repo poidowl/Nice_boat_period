@@ -1433,6 +1433,33 @@ class CoopHeadingTest(unittest.TestCase):
             self.assertEqual([(r["label_ja"], r["topic_en"]) for r in rows],
                              [("Sea", "Sea"), (title, ""), (sp.COOP_HEADING_WAIT_JA, ""), ("3D", "3D")])
 
+    def test_bilingual_special_reaches_both_models_and_the_heading(self):
+        import manzai_coop as C
+        import manzai_selfportrait as sp
+        from test_coop import BRAINS, CYCLES, Script, events, flat
+
+        ja, en = "赤馬紅羊劫", "Carmine Steed and Crimson Sheep Calamity"
+        theme = f"{ja} / {en}"
+        with tempfile.TemporaryDirectory() as d:
+            work = Path(d)
+            spec = dict(theme=theme, title_ja=ja, goal=f"Create a 3D scene of {theme}.",
+                        done_when="Finish when the 3D scene is complete.", endless=False)
+            (work / "coop_special.json").write_text(json.dumps(spec), encoding="utf-8")
+            script = Script(flat(CYCLES[:1]))
+            C.play_coop(work, sp.Subject.coop("maru3", C.snapshot(work)), BRAINS, streamer=script)
+            self.assertCountEqual([c["url"] for c in script.calls], [b[0] for b in BRAINS.values()])
+            for call in script.calls:
+                self.assertEqual(call["user"].splitlines()[0], "GOAL: " + spec["goal"])
+                for word in (ja, en):
+                    self.assertEqual((call["system"] + call["user"]).count(word), 1)
+            row = next(r for r in events(work) if r["t"] == "start")
+            self.assertEqual((row["label_ja"], row["topic_en"]), (ja, en))
+            st = C.load_state(work)
+            self.assertEqual(st["piece"]["theme"], theme)
+            st["piece"]["title_ja"] = "別のお題"
+            C.save_state(work, st)
+            self.assertEqual(sp.coop_headings(work), ("別のお題", ""))
+
     def test_heading_follows_the_piece_and_events_carry_it(self):
         import tempfile
         import manzai_coop as C

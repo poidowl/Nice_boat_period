@@ -812,10 +812,21 @@ pub(crate) fn draw_credit(buf: &mut [u8], voice: &str, visibility: f32) {
     }
     let width = credit_width();
     let left = ((visibility - 1.0) * width as f32).round() as i32;
+    paint_credit(buf, left, STAMP_Y, width);
+}
+
+pub(crate) fn draw_sheep_credit(buf: &mut [u8], visibility: f32) {
+    let rise = (visibility * STAMP_H as f32).round() as i32;
+    if rise > 0 {
+        paint_credit(buf, 0, HEIGHT as i32 - rise, credit_width());
+    }
+}
+
+fn paint_credit(buf: &mut [u8], left: i32, top: i32, width: i32) {
     let mut x = left + STAMP_PAD_X;
-    fill_rect(buf, left, STAMP_Y, width, STAMP_H, STAMP_BACK, 220);
+    fill_rect(buf, left, top, width, STAMP_H, STAMP_BACK, 220);
     for i in AIERU_LABEL.chars().map(glyph_index) {
-        draw_glyph_scaled(buf, i, x, STAMP_Y + (STAMP_H - CREDIT_CELL) / 2, STAMP_TEXT, CREDIT_CELL);
+        draw_glyph_scaled(buf, i, x, top + (STAMP_H - CREDIT_CELL) / 2, STAMP_TEXT, CREDIT_CELL);
         x += credit_advance(i);
     }
 }
@@ -1015,6 +1026,19 @@ mod tests {
         let mut english = blank.clone();
         draw_credit(&mut english, "Genesis / Kokoro / FS01 / Aieru / EN", 1.0);
         assert_eq!(buf, english);
+    }
+
+    #[test]
+    fn sheep_credit_slides_from_bottom_and_matches_mc_at_rest() {
+        let mut mc = blank();
+        draw_credit(&mut mc, "Genesis / Kokoro / FS01 / Aieru", 1.0);
+        for rows in 0..=STAMP_H {
+            let mut sheep = blank();
+            draw_sheep_credit(&mut sheep, rows as f32 / STAMP_H as f32);
+            let cut = (HEIGHT - rows as usize) * WIDTH * 3;
+            assert!(sheep[..cut].iter().all(|&v| v == 7));
+            assert_eq!(sheep[cut..], mc[STAMP_Y as usize * WIDTH * 3..][..sheep.len() - cut]);
+        }
     }
 
     #[test]

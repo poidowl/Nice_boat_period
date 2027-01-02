@@ -217,12 +217,12 @@ def extract_code_anchors(code: str, max_items: int = 5) -> list[str]:
 
 
 def translate_anchor_to_mitate(anchor: str) -> tuple[str, str]:
-    """見立て芸: コード識別子から、モデル自身が覚えている銀英伝の地名・用語を引き出す。"""
+    """見立て芸: 識別子の棒読みを避け、見えている形を台詞にする。"""
     if not (anchor or "").strip():
         return "", ""
     return (
-        "a visually matching place or distinctive term you remember from 銀英伝",
-        "銀英伝の地名・用語から形に合う見立て",
+        "a comparison that fits the on-screen shape and the motif",
+        "画面の形とモチーフに合う見立て",
     )
 
 
@@ -284,7 +284,7 @@ def build_live_appeal_stakes(
             f"（3秒訴求：人間ゼロで生制作中の「{t_ja or '新作'}」の理想と目の前の珍妙な出来栄えのギャップで初見客を3秒で掴め）",
         )
     return (
-        " 3-Second Cold-Viewer Hook: Hook any passerby within 3 seconds with a vivid first-person scene using places or terms from 銀英伝 "
+        " 3-Second Cold-Viewer Hook: Hook any passerby within 3 seconds with a vivid first-person scene inspired by the motif "
         "and shameless pride versus sharp common sense—zero dry textbook generalities!",
         f"（3秒訴求：一般論や解説を禁じ、「{t_ja or '身近な話'}」の実体験ボケと常識ツッコミの落差で初見客を一発で引き込め）",
     )
@@ -518,7 +518,7 @@ def plan_beat(
     )
     mitate_ja_clause = (
         f"画面の専門用語は棒読みせず「{mit_ja}」で語れ。"
-        if mit_ja else "抽象論や専門用語の棒読みは避け、銀英伝の地名・用語を自分の知識から選んで目に見える光景で語れ。"
+        if mit_ja else "抽象論や専門用語の棒読みは避け、目の前の絵をモチーフに見立てて語れ。"
     )
     hook_clause_en = f" Echo the earlier hook '{hook}' with a fresh twist." if hook else ""
     hook_ja_ref = f"「{hook}」" if hook else "序盤のボケ"
@@ -752,7 +752,7 @@ def plan_beat(
                 nori_tsukkomi=False, aizuchi_cue=aiz,
                 en_director_note=(
                     f"Stage Beat [3/5 TENDON SNOWBALL x{step}]: Compound the running gag one notch further like a jazz solo "
-                    "picking up speed, using a vivid comparison using 銀英伝."
+                    "picking up speed, using a vivid comparison tied to the motif."
                     + mid_stakes_en + hook_clause_en + anchor_clause
                 ),
                 ja_translator_note=(
@@ -802,14 +802,14 @@ def plan_beat(
             nori_tsukkomi=False, aizuchi_cue=aiz,
             en_director_note=(
                 "Stage Beat [2/5 3-DEGREE LOGIC SNOWBALL + METAPHOR LEAP]: Defend your slightly warped premise with earnest "
-                "crooked logic, comparing it to a place or term you recall from 銀英伝."
+                "crooked logic, using a comparison that fits the motif."
                 + anchor_clause + chem_clause
             ),
             ja_translator_note=(
                 " 【展開・屁理屈ボケ膨らまし】もっともらしい顔で自分勝手な職人理論を展開しろ。"
                 f"自分でツッコまず堂々と言い切り、{mitate_ja_clause}"
             ),
-            autonomy_beat_note_ja="（展開・屁理屈ボケ：銀英伝の地名・用語に見立てて自分勝手な職人理論を堂々と広げろ）",
+            autonomy_beat_note_ja="（展開・屁理屈ボケ：モチーフに見立てて自分勝手な職人理論を堂々と広げろ）",
         )
     return BeatPlan(
         stage="rikutsu_boso", turn_idx=idx, total_turns=tot,
@@ -2198,7 +2198,7 @@ def _self_test() -> None:
 
     # 全11ビートで翻訳ノートと自律ディレクティブが空でなく、見立て芸・3秒訴求が機能していること
     assert all(bool(b.ja_translator_note.strip()) and bool(b.autonomy_beat_note_ja.strip()) for b in beats)
-    assert translate_anchor_to_mitate("TorusKnotGeometry")[1] == "銀英伝の地名・用語から形に合う見立て"
+    assert translate_anchor_to_mitate("TorusKnotGeometry")[1] == "画面の形とモチーフに合う見立て"
 
     # 真髄②＆上方の芸検問: 空疎ツッコミ・優等生ぬる相槌・ボケ役割崩壊・2連続なんでやねんを弾く
     assert generic_tsukkomi_reason("なんでやねん！", "ワシの冷蔵庫は毎朝オペラを歌うんや", "tsukkomi") == "generic_tsukkomi"
