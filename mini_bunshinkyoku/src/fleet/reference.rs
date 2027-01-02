@@ -2,6 +2,9 @@
 //! Position, scale, and camera motion are common to the whole plane.
 use crate::stage::{MODEL_LABEL_Y, WIDTH};
 
+pub(super) const SEA_W: usize = 1344;
+pub(super) const SEA_H: usize = 756;
+
 type Crop = [u16; 4];
 
 struct Costume {
@@ -103,6 +106,36 @@ impl ReferenceFrame {
             right: center + half_width,
             origin_x: center as f32 - reference_pan * scale,
             origin_y: (262 + bow_y) as f32 - 320.0 * scale,
+        }
+    }
+
+    pub(crate) fn sea(center: i32, pan: f32, scale: f32) -> Self {
+        let origin_x = center as f32 - (SEA_W as f32 * 0.5 + pan * 40.0) * scale;
+        Self {
+            scale,
+            origin_x,
+            origin_y: 268.0 - 356.0 * scale,
+            left: (origin_x.ceil() as i32).max(0),
+            right: ((origin_x + SEA_W as f32 * scale) as i32).min(WIDTH as i32),
+        }
+    }
+
+    pub(crate) fn paint_sea(self, buf: &mut [u8], rgb: &[u8]) {
+        let inv = self.scale.recip();
+        let top = (self.origin_y.ceil() as i32).max(0);
+        let bottom = (self.y((SEA_H - 1) as f32) as i32).min(crate::stage::HEIGHT as i32);
+        // Matte beyond the proscenium. No seams with the old studio on a wide shot.
+        let width = self.right - self.left;
+        crate::stage::fill_rect(buf, self.left, 0, width, top, [33, 12, 20], 255);
+        crate::stage::fill_rect(buf, self.left, bottom, width, crate::stage::HEIGHT as i32 - bottom, [20, 24, 38], 255);
+        for y in top..bottom {
+            let v = (y as f32 - self.origin_y) * inv;
+            for x in self.left..self.right {
+                let u = (x as f32 - self.origin_x) * inv;
+                let pixel = crate::stage::sample_bilinear::<SEA_W, SEA_H>(rgb, u, v);
+                let offset = (y as usize * WIDTH + x as usize) * 3;
+                buf[offset..offset + 3].copy_from_slice(&pixel);
+            }
         }
     }
 
