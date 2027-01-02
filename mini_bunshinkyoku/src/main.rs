@@ -3378,6 +3378,15 @@ pub(crate) fn main() {
                     fb.last_motion_ts = m_ts;
                     fb.measurements.update_motion(motion_pct, m_ts);
                 }
+                if item.src_tag != "sheep_cover" {
+                    if item.state == AirState::Live && item.beep_labels.is_empty()
+                        && matches!(item.src_tag, "manzai_llm" | "manzai_mc" | "manzai_band")
+                    {
+                        engine.observe_sheep_context(&item.speaker, &item.subtitle);
+                    } else {
+                        engine.observe_sheep_context("", "");
+                    }
+                }
                 let sid = append_air_log(
                     &cfg.work_dir,
                     scene_seq,

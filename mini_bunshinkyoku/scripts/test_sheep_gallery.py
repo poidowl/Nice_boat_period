@@ -90,6 +90,33 @@ class GalleryTest(unittest.TestCase):
         (self.work / "air_log.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
         self.assertEqual(gallery.recent(self.work), ["例"])
 
+    def test_prepare_during_previous_voice_but_wait_before_publish(self):
+        t = gallery.prepare(self.loop, self.subject)
+        self.loop.last_seq.append(1)
+        events = []
+        wav = self.work / "live_onair/sheep_gallery/gallery-9-555.wav"
+
+        def synth(*args):
+            events.append("prepare")
+            return "ええ色やな。", wav
+
+        def finish(*args, **kwargs):
+            events.append("quiet" if kwargs.get("viewing") else "end")
+            return True
+
+        def publish(*args):
+            events.append("publish")
+            return 2
+
+        self.loop.spool.write = publish
+        with (
+            patch.object(gallery, "speech_end", side_effect=[time.monotonic() + 4, time.monotonic() + 7]),
+            patch.object(gallery, "generate", side_effect=synth),
+            patch.object(gallery, "wait_until", side_effect=finish),
+        ):
+            gallery.present(self.loop, t, "test", None)
+        self.assertEqual(events, ["prepare", "end", "publish", "end", "quiet"])
+
     def test_wait_for_speech_end_then_quiet(self):
         t = gallery.prepare(self.loop, self.subject)
         wav = self.work / "live_onair/sheep_gallery/gallery-9-555.wav"
